@@ -4,13 +4,11 @@ Replaces source edits on upstream prompt ``.txt`` files by injecting
 ``knowledge_language_instructions()`` into matching distillation/extraction
 system prompts on the outbound HTTP transport boundary.
 """
-import copy
-import json
+import copy, json
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import httpx
-
-from contextvars import ContextVar
-from contextlib import contextmanager
 
 LANGUAGE_MARKER = 'MEMLANE DEFAULT LANGUAGE ('
 DISTILLATION_PROMPT_SIGNATURES = (
@@ -21,22 +19,17 @@ DISTILLATION_PROMPT_SIGNATURES = (
     "You are reading one slice of a finished working session and proposing durable lessons",
     "You are deciding whether one proposed session lesson should be persisted",
 )
-
-
 DEFAULT_LANGUAGE = 'zh-CN'
 _default_language = DEFAULT_LANGUAGE
 _language = ContextVar('memlane_output_language', default=None)
-
 
 def set_default_language(lang):
     global _default_language
     _default_language = lang if lang else DEFAULT_LANGUAGE
 
-
 def current_output_language():
     selected = _language.get()
     return _default_language if selected is None else selected
-
 
 @contextmanager
 def scoped_output_language(lang):
@@ -157,32 +150,19 @@ def inject_language_in_payload(payload):
 
 def rewrite_llm_request(request):
     """Rewrite an ``httpx.Request`` in-flight if it carries a matching distillation prompt."""
-    if request.method.upper() != 'POST':
-        return request
     ctype = (request.headers.get('content-type') or '').split(';', 1)[0].strip().lower()
-    if ctype != 'application/json':
+    if request.method.upper() != 'POST' or ctype != 'application/json':
         return request
     try:
         raw = request.content
-    except httpx.RequestNotRead:
-        return request
-    if not raw:
-        return request
-    try:
-        payload = json.loads(raw)
-    except ValueError:
+        payload = json.loads(raw) if raw else None
+    except (httpx.RequestNotRead, ValueError):
         return request
     rewritten, changed = inject_language_in_payload(payload)
     if not changed:
         return request
-    body = json.dumps(rewritten, ensure_ascii=False).encode('utf-8')
     headers = httpx.Headers(request.headers)
-    if 'content-length' in headers:
-        del headers['content-length']
-    return httpx.Request(
-        method=request.method,
-        url=request.url,
-        headers=headers,
-        content=body,
-        extensions=dict(request.extensions) if request.extensions else None,
-    )
+    headers.pop('content-length', None)
+    return httpx.Request(method=request.method, url=request.url, headers=headers,
+                         content=json.dumps(rewritten, ensure_ascii=False).encode('utf-8'),
+                         extensions=dict(request.extensions) if request.extensions else None)

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -387,5 +388,338 @@ esac
 	}
 	if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
 		t.Fatalf("grandchild %d still exists: %v", pid, err)
+	}
+}
+
+func TestDefaultConcurrencyAlignedToFour(t *testing.T) {
+	if DefaultBridgeMaxConcurrency != 4 {
+		t.Fatalf("DefaultBridgeMaxConcurrency = %d, want 4", DefaultBridgeMaxConcurrency)
+	}
+	profile := setupProfile(t, "#!/bin/sh\nexit 0\n")
+	entered := make(chan struct{}, 4)
+	release := make(chan struct{})
+	var inflight, peak atomic.Int32
+	s, err := NewServer(Config{
+		Token: testToken,
+		Gate:  StaticProfileGate{profile},
+		Executor: func(ctx context.Context, _ bridge.ExecOptions, _ *bridge.ParsedRequest) (string, error) {
+			cur := inflight.Add(1)
+			for {
+				prev := peak.Load()
+				if cur <= prev || peak.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			if cur <= 4 {
+				entered <- struct{}{}
+			}
+			select {
+			case <-release:
+			case <-ctx.Done():
+				inflight.Add(-1)
+				return "", ctx.Err()
+			}
+			inflight.Add(-1)
+			return "ok", nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.effectiveLimitFor(nil) != 4 {
+		t.Fatalf("default effective limit = %d, want 4", s.effectiveLimitFor(nil))
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	results := make(chan *httptest.ResponseRecorder, 5)
+	for range 5 {
+		go func() { results <- request(s, ctx, "POST", "/v1/chat/completions", testToken, testRequest) }()
+	}
+	for range 4 {
+		select {
+		case <-entered:
+		case <-ctx.Done():
+			close(release)
+			t.Fatalf("expected 4 concurrent executions, peak=%d", peak.Load())
+		}
+	}
+	time.Sleep(30 * time.Millisecond)
+	if peak.Load() != 4 {
+		close(release)
+		t.Fatalf("peak concurrency = %d, want 4", peak.Load())
+	}
+	close(release)
+	for range 5 {
+		if w := takeResponse(t, ctx, results); w.Code != 200 {
+			t.Fatalf("unexpected completion response: %d %s", w.Code, w.Body)
+		}
+	}
+}
+
+func TestDynamicConcurrencyFollowsActiveProfile(t *testing.T) {
+	base := setupProfile(t, "#!/bin/sh\nexit 0\n")
+	var current atomic.Pointer[ActiveProfile]
+	current.Store(base)
+	gate := gateFunc(func(context.Context) (*ActiveProfile, error) { return current.Load(), nil })
+
+	var inflight, peak atomic.Int32
+	entered := make(chan struct{}, 16)
+	var releaseMu sync.Mutex
+	release := make(chan struct{})
+	s, err := NewServer(Config{
+		Token: testToken,
+		Gate:  gate,
+		Executor: func(ctx context.Context, _ bridge.ExecOptions, _ *bridge.ParsedRequest) (string, error) {
+			cur := inflight.Add(1)
+			for {
+				prev := peak.Load()
+				if cur <= prev || peak.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			entered <- struct{}{}
+			releaseMu.Lock()
+			ch := release
+			releaseMu.Unlock()
+			select {
+			case <-ch:
+			case <-ctx.Done():
+				inflight.Add(-1)
+				return "", ctx.Err()
+			}
+			inflight.Add(-1)
+			return "ok", nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	assertConcurrency := func(want int) {
+		t.Helper()
+		hw := request(s, ctx, "GET", "/health", "", "")
+		if hw.Code != 200 {
+			t.Fatalf("health = %d %s", hw.Code, hw.Body)
+		}
+		var h map[string]any
+		if err := json.Unmarshal(hw.Body.Bytes(), &h); err != nil || int(h["max_concurrency"].(float64)) != want {
+			t.Fatalf("health max_concurrency = %v, want %d", h["max_concurrency"], want)
+		}
+		peak.Store(0)
+		releaseMu.Lock()
+		release = make(chan struct{})
+		releaseMu.Unlock()
+		total := want + 1
+		res := make(chan *httptest.ResponseRecorder, total)
+		for range total {
+			go func() { res <- request(s, ctx, "POST", "/v1/chat/completions", testToken, testRequest) }()
+		}
+		for range want {
+			select {
+			case <-entered:
+			case <-ctx.Done():
+				close(release)
+				t.Fatalf("timed out waiting for %d concurrent executions (peak=%d)", want, peak.Load())
+			}
+		}
+		time.Sleep(30 * time.Millisecond)
+		if got := peak.Load(); got != int32(want) {
+			close(release)
+			t.Fatalf("peak concurrency = %d, want %d", got, want)
+		}
+		close(release)
+		for range total {
+			if w := takeResponse(t, ctx, res); w.Code != 200 {
+				t.Fatalf("completion failed: %d %s", w.Code, w.Body)
+			}
+		}
+		for len(entered) > 0 {
+			<-entered
+		}
+	}
+
+	// Default 4 -> profile override 6 -> back to default 4.
+	assertConcurrency(4)
+	p6 := *base
+	p6.MaxConcurrency = 6
+	current.Store(&p6)
+	assertConcurrency(6)
+	current.Store(base)
+	assertConcurrency(4)
+}
+
+type blockingReader struct {
+	data    string
+	offset  int
+	started chan struct{}
+	once    sync.Once
+	release <-chan struct{}
+}
+
+func (b *blockingReader) Read(p []byte) (int, error) {
+	b.once.Do(func() { close(b.started) })
+	<-b.release
+	if b.offset >= len(b.data) {
+		return 0, io.EOF
+	}
+	n := copy(p, b.data[b.offset:])
+	b.offset += n
+	return n, nil
+}
+
+func TestDynamicConcurrencyStaleRequestCannotOverwriteShrunkLimit(t *testing.T) {
+	base := setupProfile(t, "#!/bin/sh\nexit 0\n")
+	p6 := *base
+	p6.MaxConcurrency = 6
+	var current atomic.Pointer[ActiveProfile]
+	current.Store(&p6)
+
+	var blockResolveA atomic.Bool
+	resolveAEntered := make(chan struct{})
+	resolveARelease := make(chan struct{})
+	var resolveAOnce sync.Once
+	gate := gateFunc(func(ctx context.Context) (*ActiveProfile, error) {
+		prof := current.Load()
+		if blockResolveA.Load() {
+			first := false
+			resolveAOnce.Do(func() {
+				first = true
+				close(resolveAEntered)
+			})
+			if first {
+				select {
+				case <-resolveARelease:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+		}
+		return prof, nil
+	})
+
+	var inflight, peak atomic.Int32
+	entered := make(chan struct{}, 16)
+	releaseExec := make(chan struct{})
+	s, err := NewServer(Config{
+		Token: testToken,
+		Gate:  gate,
+		Executor: func(ctx context.Context, _ bridge.ExecOptions, _ *bridge.ParsedRequest) (string, error) {
+			cur := inflight.Add(1)
+			for {
+				prev := peak.Load()
+				if cur <= prev || peak.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			entered <- struct{}{}
+			select {
+			case <-releaseExec:
+			case <-ctx.Done():
+				inflight.Add(-1)
+				return "", ctx.Err()
+			}
+			inflight.Add(-1)
+			return "ok", nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Part 1: Request A resolves limit=6 at :328 and pauses while reading body before acquireSlot.
+	bodyStarted := make(chan struct{})
+	bodyRelease := make(chan struct{})
+	resA := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", &blockingReader{
+			data: testRequest, started: bodyStarted, release: bodyRelease,
+		}).WithContext(ctx)
+		req.Header.Set("Authorization", "Bearer "+testToken)
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, req)
+		resA <- w
+	}()
+	select {
+	case <-bodyStarted:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for stale request A to resolve limit=6")
+	}
+	if got := s.currentLimit(); got != 6 {
+		t.Fatalf("limit after A resolve = %d, want 6", got)
+	}
+
+	// Switch active profile to limit=4 and saturate all 4 slots + 1 queued waiter.
+	current.Store(base)
+	resB := make(chan *httptest.ResponseRecorder, 5)
+	for range 5 {
+		go func() { resB <- request(s, ctx, "POST", "/v1/chat/completions", testToken, testRequest) }()
+	}
+	for range 4 {
+		select {
+		case <-entered:
+		case <-ctx.Done():
+			close(bodyRelease)
+			close(releaseExec)
+			t.Fatalf("timed out waiting for 4 active executions (peak=%d)", peak.Load())
+		}
+	}
+	if got := s.currentLimit(); got != 4 {
+		close(bodyRelease)
+		close(releaseExec)
+		t.Fatalf("limit after shrink = %d, want 4", got)
+	}
+
+	// Resume stale Request A; it MUST NOT overwrite effectiveLimit back to 6 or allow >4 executions!
+	close(bodyRelease)
+	time.Sleep(50 * time.Millisecond)
+	if got := s.currentLimit(); got != 4 {
+		close(releaseExec)
+		t.Fatalf("stale request A overwrote shrunk limit: got %d, want 4", got)
+	}
+	if got := peak.Load(); got > 4 {
+		close(releaseExec)
+		t.Fatalf("concurrency exceeded shrunk limit 4: peak=%d", got)
+	}
+	close(releaseExec)
+	if w := takeResponse(t, ctx, resA); w.Code != 200 {
+		t.Fatalf("request A failed: %d %s", w.Code, w.Body)
+	}
+	for range 5 {
+		if w := takeResponse(t, ctx, resB); w.Code != 200 {
+			t.Fatalf("request B failed: %d %s", w.Code, w.Body)
+		}
+	}
+	if got := peak.Load(); got > 4 {
+		t.Fatalf("peak concurrency across shrink = %d, want <= 4", got)
+	}
+
+	// Part 2: Stale request paused INSIDE Gate.ResolveActive after reading limit=6 must also
+	// not overwrite effectiveLimit=4 once a newer request has synced limit=4.
+	current.Store(&p6)
+	blockResolveA.Store(true)
+	resStaleResolve := make(chan *httptest.ResponseRecorder, 1)
+	go func() { resStaleResolve <- request(s, ctx, "GET", "/health", "", "") }()
+	select {
+	case <-resolveAEntered:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for stale ResolveActive to enter")
+	}
+	current.Store(base)
+	blockResolveA.Store(false)
+	hw := request(s, ctx, "GET", "/health", "", "")
+	if hw.Code != 200 || s.currentLimit() != 4 {
+		close(resolveARelease)
+		t.Fatalf("newer health failed or limit != 4: code=%d limit=%d", hw.Code, s.currentLimit())
+	}
+	close(resolveARelease)
+	if w := takeResponse(t, ctx, resStaleResolve); w.Code != 200 {
+		t.Fatalf("stale health failed: %d %s", w.Code, w.Body)
+	}
+	if got := s.currentLimit(); got != 4 {
+		t.Fatalf("stale in-flight ResolveActive overwrote shrunk limit: got %d, want 4", got)
 	}
 }

@@ -7,11 +7,17 @@ new handler before the SDK can use it, including after eviction/expiry.
 import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager
 
-from .capacity import CapacityAsyncTransport, CapacityTransport, EndpointCapacity
+from .capacity import (
+    CapacityAsyncTransport,
+    CapacityTransport,
+    DEFAULT_CONCURRENCY_LIMIT,
+    DEFAULT_WAIT_TIMEOUT,
+    EndpointCapacity,
+)
 
 
 @asynccontextmanager
-async def generation_http_policy(*, endpoint=None, max_concurrent_requests=2, wait_timeout=300, backend_kind='unknown', request_rewriter=None, enable_capacity=False):
+async def generation_http_policy(*, endpoint=None, max_concurrent_requests=DEFAULT_CONCURRENCY_LIMIT, wait_timeout=DEFAULT_WAIT_TIMEOUT, backend_kind='unknown', request_rewriter=None, enable_capacity=False):
     import httpx
     import litellm
     from litellm.caching.llm_caching_handler import LLMClientCache

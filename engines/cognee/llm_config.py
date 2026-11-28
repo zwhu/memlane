@@ -2,6 +2,8 @@
 import hashlib
 import json
 
+from .capacity import DEFAULT_CONCURRENCY_LIMIT
+
 
 PROVIDERS = {'openai': 'openai', 'anthropic': 'anthropic', 'gemini': 'gemini',
              'custom': 'openai', 'ollama': 'ollama_chat'}
@@ -44,7 +46,9 @@ def environment_from_generation_config(config):
         env = {key: config[field] for field, key in fields.items() if config.get(field) is not None}
         if config.get('mode') == 'agent_bridge':
             env['LLM_PROVIDER'] = 'openai'
-            env.setdefault('CHUNKS_PER_BATCH', '2')
+            raw_conc = config.get('max_concurrent_requests')
+            default_batch = raw_conc if type(raw_conc) is int and 1 <= raw_conc <= 256 else DEFAULT_CONCURRENCY_LIMIT
+            env.setdefault('CHUNKS_PER_BATCH', str(default_batch))
         provider = env.get('LLM_PROVIDER')
         if provider is not None:
             if not isinstance(provider, str) or provider not in PROVIDERS:

@@ -31,6 +31,7 @@ import (
 	"github.com/zwhu/memlane/internal/bootstrap"
 	owners "github.com/zwhu/memlane/internal/supervisor"
 	"github.com/zwhu/memlane/kit/agents"
+	"github.com/zwhu/memlane/kit/agents/bridge"
 	"github.com/zwhu/memlane/kit/daemon"
 )
 
@@ -45,6 +46,8 @@ type StackConfig struct {
 	DaemonStatus                    func(context.Context) map[string]any
 	DiscoveryOptions          agents.DiscoveryOptions
 	OutputLanguage            string
+	CompletionMaxConcurrency  int
+	InboxWorkers              int
 	SessionExtractQuietWindow time.Duration
 	SessionExtractMaxWait     time.Duration
 	SessionExtractBatchSize   int
@@ -88,6 +91,9 @@ func (g activeProfileGate) ResolveActive(ctx context.Context) (*completion.Activ
 		RouteModel:          p.Model,
 		FollowAgentDefaults: true,
 	}
+	if p.MaxConcurrentRequests != nil && *p.MaxConcurrentRequests > 0 {
+		profile.MaxConcurrency = *p.MaxConcurrentRequests
+	}
 	if p.BridgeKind != "" {
 		opts := g.discovery
 		opts.Kinds = []string{p.BridgeKind}
@@ -119,8 +125,9 @@ func MountGatewayStack(cfg StackConfig) (*GatewayStack, error) {
 		cfg.CompletionToken = hex.EncodeToString(secret[:])
 	}
 	completions, err := completion.NewServer(completion.Config{
-		Token: cfg.CompletionToken,
-		Gate:  activeProfileGate{store: cfg.Store, discovery: cfg.DiscoveryOptions},
+		Token:          cfg.CompletionToken,
+		MaxConcurrency: cfg.CompletionMaxConcurrency,
+		Gate:           activeProfileGate{store: cfg.Store, discovery: cfg.DiscoveryOptions},
 	})
 	if err != nil {
 		return nil, err
@@ -142,7 +149,7 @@ func MountGatewayStack(cfg StackConfig) (*GatewayStack, error) {
 		DiscoveryOptions: cfg.DiscoveryOptions,
 		CompletionHandler: completions.Handler(), MCPHandler: mcpServer.Handler(), ProfilesHandler: profileService.Handler(),
 		OutputLanguage: cfg.OutputLanguage, BridgeEndpoint: cfg.BridgeEndpoint, BridgeTokenFile: cfg.BridgeTokenFile,
-		ProbeRuntime: cfg.ProbeRuntime,
+		ProbeRuntime: cfg.ProbeRuntime, InboxWorkers: cfg.InboxWorkers,
 		SessionExtractQuietWindow: cfg.SessionExtractQuietWindow,
 		SessionExtractMaxWait:     cfg.SessionExtractMaxWait,
 		SessionExtractBatchSize:   cfg.SessionExtractBatchSize,
@@ -250,6 +257,7 @@ func serveDaemon(ctx context.Context, cfg runtimeConfig, attach bool, stdout io.
 		stop, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		err = errors.Join(err, supervisor.Stop(stop))
+		bridge.CloseAllPools()
 	}()
 
 	// P0 + P2 #1: sweep stale daemon-run directories only after holding the
@@ -308,14 +316,19 @@ func serveDaemon(ctx context.Context, cfg runtimeConfig, attach bool, stdout io.
 		specs = append(specs, spec)
 	}
 	stackCfg.Engine = cognee.Config{Endpoint: cfg.EngineURL, TokenFile: cfg.EngineTokenFile,
-		StorePath: firstNonempty(cfg.OfficialData, cfg.StoreRoot), PythonBin: cfg.Python, WorkDir: cfg.EngineWorkDir}
+		StorePath: firstNonempty(cfg.OfficialData, cfg.StoreRoot), PythonBin: cfg.Python, WorkDir: cfg.EngineWorkDir,
+		ExtractTimeout: 2 * time.Hour}
 
 	stackCfg.DaemonStatus = func(context.Context) map[string]any {
 		s := supervisor.Snapshot()
 		return map[string]any{"owner_pid": s.OwnerPID, "phase": s.Phase, "state": s.State, "services": s.Services}
 	}
-	// Coalesce active-session Q&As into debounced session flushes and space out
-	// per-dataset extracts to prevent high-frequency Ladybug CHECKPOINT bursts.
+	// Coalesce active-session Q&As into debounced session flushes, space out
+	// per-dataset extracts to prevent Ladybug CHECKPOINT bursts, align bridge
+	// concurrency to 4 across completion/capacity/CHUNKS_PER_BATCH, and keep extra
+	// workers free so fast capture_trace/capture_qa ingests never stall behind extracts.
+	stackCfg.CompletionMaxConcurrency = completion.DefaultBridgeMaxConcurrency
+	stackCfg.InboxWorkers = 4
 	stackCfg.SessionExtractQuietWindow = 60 * time.Second
 	stackCfg.SessionExtractMaxWait = 5 * time.Minute
 	stackCfg.SessionExtractBatchSize = 8
@@ -337,7 +350,10 @@ func serveDaemon(ctx context.Context, cfg runtimeConfig, attach bool, stdout io.
 	defer func() {
 		stop, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
+		// Drain/cancel InboxWorker (including its SQLite requeue barrier) before
+		// reaping pooled bridge workers and closing SQLite.
 		err = errors.Join(err, stack.Gateway.Shutdown(stop), stack.Profiles.Close(stop))
+		bridge.CloseAllPools()
 	}()
 
 	// P1 #7: gate InboxWorker consumption until the target engine is verified

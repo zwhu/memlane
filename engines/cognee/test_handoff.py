@@ -109,17 +109,33 @@ class HandoffTests(unittest.IsolatedAsyncioTestCase):
 
         def partially_fails(endpoint, limit, kind):
             original(endpoint, limit, kind)
-            if limit == 4:
+            if limit == 6:
                 raise RuntimeError('injected reconfigure failure')
 
         with patch.object(gate, 'reconfigure', side_effect=partially_fails):
             with self.assertRaisesRegex(RuntimeError, 'injected'):
                 await handoff.apply('second', {**CONFIG, 'endpoint': 'http://localhost:45111',
-                                               'chunks_per_batch': 3, 'max_concurrent_requests': 4})
+                                               'chunks_per_batch': 3, 'max_concurrent_requests': 6})
         self.assertEqual((gate.origin, gate.limit, gate.backend_kind), previous)
         self.assertEqual(os.environ['CHUNKS_PER_BATCH'], '2')
         self.assertEqual(handoff.active_digest, active['model_digest'])
         self.assertFalse(handoff.switching)
+
+    async def test_agent_bridge_concurrency_defaults_and_profile_override(self):
+        from engines.cognee.capacity import DEFAULT_CONCURRENCY_LIMIT
+
+        gate = EndpointCapacity(None)
+        self.assertEqual(gate.limit, DEFAULT_CONCURRENCY_LIMIT)
+        self.assertEqual(DEFAULT_CONCURRENCY_LIMIT, 4)
+        handoff = self.make_controller(gate=gate)
+        self.addAsyncCleanup(handoff.close)
+        bridge_profile = {'mode': 'agent_bridge', 'bridge_kind': 'codex', 'model': 'gpt-5', 'endpoint': 'http://127.0.0.1:45110/v1'}
+        await handoff.apply('bridge-default', bridge_profile)
+        self.assertEqual(gate.limit, 4)
+        self.assertEqual(os.environ['CHUNKS_PER_BATCH'], '4')
+        await handoff.apply('bridge-override', {**bridge_profile, 'max_concurrent_requests': 6})
+        self.assertEqual(gate.limit, 6)
+        self.assertEqual(os.environ['CHUNKS_PER_BATCH'], '6')
 
     async def test_context_middleware_and_busy_guard(self):
         handoff = self.make_controller()
@@ -167,3 +183,78 @@ class CapacityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(gate.active, 0)
         gate.reconfigure('http://other', 2, 'other')
         self.assertIsNone(await gate.acquire_async(request, matching_only=True))
+
+    async def test_wait_timeout_extends_while_slots_make_progress_and_fails_when_stalled(self):
+        request = httpx.Request('POST', CONFIG['endpoint'])
+        gate = EndpointCapacity(CONFIG['endpoint'], limit=1, wait_timeout=0.06)
+
+        # 1. Active progress keeps queued waiters alive beyond 1x wait_timeout.
+        first = await gate.acquire_async(request)
+        waiters = [asyncio.create_task(gate.acquire_async(request)) for _ in range(3)]
+        await asyncio.sleep(0.01)
+
+        async def drain(current):
+            for w in waiters:
+                await asyncio.sleep(0.035)
+                gate.release(current)
+                current = await w
+            gate.release(current)
+
+        await drain(first)
+        self.assertEqual(gate.active, 0)
+
+        # 2. Failed/5xx releases and prematurely closed unread 200 streams must NEVER forge progress.
+        from engines.cognee.capacity import CapacityAsyncTransport, CapacityTransport
+
+        gate2 = EndpointCapacity(CONFIG['endpoint'], limit=1, wait_timeout=0.05)
+        h1 = await gate2.acquire_async(request)
+        p0 = gate2._progress
+        gate2.release(h1, succeeded=False)
+        self.assertEqual(gate2._progress, p0)
+
+        class _UnreadStream(httpx.AsyncByteStream, httpx.SyncByteStream):
+            async def __aiter__(self):
+                yield b'chunk'
+            def __iter__(self):
+                yield b'chunk'
+
+        async_t = CapacityAsyncTransport(gate2, httpx.MockTransport(lambda _: httpx.Response(200, stream=_UnreadStream())))
+        resp_a = await async_t.handle_async_request(request)
+        await resp_a.aclose()
+        self.assertEqual((gate2.active, gate2._progress), (0, p0))
+
+        sync_t = CapacityTransport(gate2, httpx.MockTransport(lambda _: httpx.Response(200, stream=_UnreadStream())))
+        resp_s = sync_t.handle_request(request)
+        resp_s.close()
+        self.assertEqual((gate2.active, gate2._progress), (0, p0))
+
+        # Fully reading a 200 stream DOES advance progress.
+        resp_ok = await async_t.handle_async_request(request)
+        self.assertEqual(await resp_ok.aread(), b'chunk')
+        self.assertEqual((gate2.active, gate2._progress), (0, p0 + 1))
+
+        # 3. Zero successful completions for wait_timeout still fails fast (async + sync).
+        stuck = await gate.acquire_async(request)
+        with self.assertRaisesRegex(httpx.PoolTimeout, 'generation_capacity_wait_timeout'):
+            await gate.acquire_async(request)
+        with self.assertRaisesRegex(httpx.PoolTimeout, 'generation_capacity_wait_timeout'):
+            await asyncio.to_thread(gate.acquire, request)
+        self.assertEqual(len(gate._waiting), 0)
+        gate.release(stuck)
+        self.assertEqual(gate.active, 0)
+
+    async def test_wait_timeout_strictly_below_single_llm_request_timeout(self):
+        import openai
+        from engines.cognee.capacity import DEFAULT_CONCURRENCY_LIMIT, DEFAULT_WAIT_TIMEOUT, SINGLE_LLM_REQUEST_TIMEOUT
+        from engines.cognee.http_policy import generation_http_policy
+
+        self.assertGreater(DEFAULT_WAIT_TIMEOUT, 0)
+        self.assertLess(DEFAULT_WAIT_TIMEOUT, SINGLE_LLM_REQUEST_TIMEOUT)
+        self.assertLess(DEFAULT_WAIT_TIMEOUT, openai.DEFAULT_TIMEOUT.read)
+        gate = EndpointCapacity(None)
+        self.assertEqual(gate.limit, DEFAULT_CONCURRENCY_LIMIT)
+        self.assertEqual(gate.wait_timeout, DEFAULT_WAIT_TIMEOUT)
+        async with generation_http_policy(endpoint=CONFIG['endpoint']) as policy_gate:
+            self.assertEqual(policy_gate.limit, 4)
+            self.assertEqual(policy_gate.wait_timeout, DEFAULT_WAIT_TIMEOUT)
+            self.assertLess(policy_gate.wait_timeout, SINGLE_LLM_REQUEST_TIMEOUT)

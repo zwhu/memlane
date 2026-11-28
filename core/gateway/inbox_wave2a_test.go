@@ -915,3 +915,888 @@ func TestInboxDirectSessionQABatchCoalescing(t *testing.T) {
 		}
 	}
 }
+
+func TestInboxFastIngestDrainsDuringSlowSessionFlush(t *testing.T) {
+	var eng *hybridRecallTestEngine
+	s, store, _ := testServer(t, func(cfg *Config) {
+		cfg.InboxWorkers = 3
+		cfg.InboxPollInterval = 15 * time.Millisecond
+		cfg.SessionExtractQuietWindow = 60 * time.Second
+		cfg.SessionExtractMaxWait = 5 * time.Minute
+		cfg.SessionExtractBatchSize = 8
+		eng = &hybridRecallTestEngine{fakeEngine: cfg.Engine.(*fakeEngine)}
+		cfg.Engine = eng
+	})
+	ctx := context.Background()
+	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+
+	// Seed one saved session receipt + ready session_flush_job on dataset "ds".
+	_, _, err := store.ReserveCaptureReceipt(ctx, domain.CaptureReceipt{
+		CaptureKey: "ck-slow", UserID: "agent", DatasetID: "ds", SessionID: "sess-slow",
+		MessageID: "m0", PayloadSHA256: "sha0", EntryType: "capture_qa",
+	})
+	must(t, err)
+	must(t, store.MarkCaptureReceiptSaved(ctx, "ck-slow", "e0"))
+	if !s.Inbox().ScheduleSessionFlush("ds", "sess-slow") {
+		t.Fatal("failed to schedule sess-slow flush")
+	}
+
+	flushStarted := make(chan struct{})
+	releaseFlush := make(chan struct{})
+	var extractCalls atomic.Int32
+	var activeExtracts atomic.Int32
+	var extractOverlap atomic.Bool
+	eng.mu.Lock()
+	eng.extractHook = func(_ context.Context, req engine.ExtractRequest) (engine.ExtractResult, error) {
+		if activeExtracts.Add(1) > 1 {
+			extractOverlap.Store(true)
+		}
+		defer activeExtracts.Add(-1)
+		if extractCalls.Add(1) == 1 {
+			close(flushStarted)
+			<-releaseFlush
+		}
+		return engine.ExtractResult{OK: true}, nil
+	}
+	eng.mu.Unlock()
+
+	s.Inbox().Start(ctx)
+	select {
+	case <-flushStarted:
+	case <-time.After(2 * time.Second):
+		close(releaseFlush)
+		t.Fatal("timed out waiting for slow session flush to start")
+	}
+
+	// While Worker 1 is STILL blocked inside slow Extract("ds"), enqueue fast traces,
+	// debounced owner Q&As, and a heavy document on the SAME dataset "ds".
+	var fastIDs []string
+	for i := range 5 {
+		res := agentRequest(t, s, "/ingest", fmt.Sprintf(`{
+			"project_id":"p","session_id":"sess-live","message_id":"tr-%d","kind":"capture_trace",
+			"content":{"origin_function":"Read"}
+		}`, i), http.StatusAccepted)
+		fastIDs = append(fastIDs, res["inbox_id"].(string))
+	}
+	for i := range 2 {
+		res := agentRequest(t, s, "/ingest", fmt.Sprintf(`{
+			"project_id":"p","session_id":"sess-live","message_id":"qa-%d","kind":"capture_qa",
+			"content":{"question":"q-%d","answer":"a-%d"}
+		}`, i, i, i), http.StatusAccepted)
+		fastIDs = append(fastIDs, res["inbox_id"].(string))
+	}
+	docRes := agentRequest(t, s, "/ingest", `{
+		"project_id":"p","session_id":"sess-doc","message_id":"doc-1","kind":"document",
+		"content":"heavy manual doc"
+	}`, http.StatusAccepted)
+	docID := docRes["inbox_id"].(string)
+
+	// All 7 fast items MUST drain completely while sess-slow is still blocked in Extract!
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		allDone := true
+		for _, id := range fastIDs {
+			it, getErr := store.GetInboxItem(ctx, id)
+			must(t, getErr)
+			if it.Status != "succeeded" {
+				allDone = false
+				break
+			}
+		}
+		if allDone {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	for _, id := range fastIDs {
+		it, getErr := store.GetInboxItem(ctx, id)
+		must(t, getErr)
+		if it.Status != "succeeded" {
+			close(releaseFlush)
+			t.Fatalf("fast item %s (%s) starved behind slow session flush: status=%q", id, it.Kind, it.Status)
+		}
+	}
+	// Heavy document must still be pending (serialized with active extract on ds).
+	docBefore, err := store.GetInboxItem(ctx, docID)
+	must(t, err)
+	if docBefore.Status != "pending" {
+		close(releaseFlush)
+		t.Fatalf("document item did not wait for active extract on ds: status=%q", docBefore.Status)
+	}
+
+	// Unblock slow session flush -> document must now finish cleanly with zero extract overlap.
+	close(releaseFlush)
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		docAfter, getErr := store.GetInboxItem(ctx, docID)
+		must(t, getErr)
+		if docAfter.Status == "succeeded" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	stopCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	must(t, s.Inbox().Stop(stopCtx))
+
+	if extractOverlap.Load() {
+		t.Fatal("observed overlapping Extract calls on the same dataset")
+	}
+	docFinal, err := store.GetInboxItem(ctx, docID)
+	must(t, err)
+	if docFinal.Status != "succeeded" {
+		t.Fatalf("document item status after flush release = %q, want succeeded", docFinal.Status)
+	}
+	jobSlow, err := store.GetSessionFlushJob(ctx, "ds", "sess-slow")
+	must(t, err)
+	if jobSlow.Status != "succeeded" {
+		t.Fatalf("sess-slow flush status = %+v, want succeeded", jobSlow)
+	}
+}
+
+func TestInboxFastIngestNeverStarvesWhenAllExtractSlotsSaturated(t *testing.T) {
+	var eng *hybridRecallTestEngine
+	s, store, _ := testServer(t, func(cfg *Config) {
+		cfg.InboxWorkers = 4
+		cfg.InboxPollInterval = 15 * time.Millisecond
+		cfg.SessionExtractQuietWindow = 60 * time.Second
+		cfg.SessionExtractMaxWait = 5 * time.Minute
+		cfg.SessionExtractBatchSize = 8
+		eng = &hybridRecallTestEngine{fakeEngine: cfg.Engine.(*fakeEngine)}
+		cfg.Engine = eng
+	})
+	ctx := context.Background()
+	projects := []struct{ id, ds string }{
+		{"p", "ds"},
+		{"p2", "ds-2"},
+		{"p3", "ds-3"},
+		{"p4", "ds-4"},
+	}
+	for _, pr := range projects {
+		if pr.id != "p" {
+			must(t, store.UpsertProject(ctx, domain.Project{ID: pr.id, Name: pr.id, DatasetID: pr.ds, AutoCapture: true}))
+		}
+		manage(t, s, "PUT", "/api/projects/"+pr.id+"/acl/agent", `{"access":"maintain"}`, 200)
+		key := "ck-" + pr.ds
+		_, _, err := store.ReserveCaptureReceipt(ctx, domain.CaptureReceipt{
+			CaptureKey: key, UserID: "agent", DatasetID: pr.ds, SessionID: "slow-" + pr.ds,
+			MessageID: "m0", PayloadSHA256: "sha0", EntryType: "capture_qa",
+		})
+		must(t, err)
+		must(t, store.MarkCaptureReceiptSaved(ctx, key, "e0"))
+		if !s.Inbox().ScheduleSessionFlush(pr.ds, "slow-"+pr.ds) {
+			t.Fatalf("failed to schedule slow flush for %s", pr.ds)
+		}
+	}
+
+	releaseFlushes := make(chan struct{})
+	var activeExtracts atomic.Int32
+	var maxExtracts atomic.Int32
+	threeActive := make(chan struct{})
+	var threeOnce sync.Once
+	eng.mu.Lock()
+	eng.extractHook = func(_ context.Context, _ engine.ExtractRequest) (engine.ExtractResult, error) {
+		cur := activeExtracts.Add(1)
+		for {
+			prev := maxExtracts.Load()
+			if cur <= prev || maxExtracts.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		if cur >= 3 {
+			threeOnce.Do(func() { close(threeActive) })
+		}
+		<-releaseFlushes
+		activeExtracts.Add(-1)
+		return engine.ExtractResult{OK: true}, nil
+	}
+	eng.mu.Unlock()
+
+	s.Inbox().Start(ctx)
+	select {
+	case <-threeActive:
+	case <-time.After(3 * time.Second):
+		close(releaseFlushes)
+		t.Fatalf("timed out waiting for 3 concurrent extracts (got max=%d)", maxExtracts.Load())
+	}
+	// Give workers a brief moment to verify the 4th worker is NEVER stolen by the 4th slow flush.
+	time.Sleep(60 * time.Millisecond)
+	if got := maxExtracts.Load(); got != 3 {
+		close(releaseFlushes)
+		t.Fatalf("max concurrent extracts = %d, want 3 (must reserve 1 fast-lane worker)", got)
+	}
+
+	// Seed a pending catalog publish on ds-4 AND a poisoned fast-lane row (wrong source_meta
+	// type) at the head of ds-4's queue. Neither may starve valid fast items under saturation!
+	must(t, store.MarkCatalogPublishFailed(ctx, "ds-4", "p4", "transient"))
+	_, err := store.DB().ExecContext(ctx, `UPDATE catalog_publish_state SET status='pending' WHERE dataset_id='ds-4'`)
+	must(t, err)
+	poisonItem, err := store.EnqueueInboxItem(ctx, domain.CaptureInboxItem{
+		ID: "poison-fast-head", ProjectID: "p4", DatasetID: "ds-4", AgentID: "agent",
+		SessionID: "live-ds-4", MessageID: "poison-1", Kind: "capture_trace",
+		PayloadJSON: `{"extract_mode":"default","source_meta":1,"content":{}}`,
+	})
+	must(t, err)
+
+	// Enqueue fast traces & debounced Q&As across ALL 4 datasets (both active-extract and waiting).
+	var fastIDs []string
+	for _, pr := range projects {
+		res := agentRequest(t, s, "/ingest", fmt.Sprintf(`{
+			"project_id":%q,"session_id":"live-%s","message_id":"tr-sat","kind":"capture_trace",
+			"content":{"origin_function":"Read"}
+		}`, pr.id, pr.ds), http.StatusAccepted)
+		fastIDs = append(fastIDs, res["inbox_id"].(string))
+		resQA := agentRequest(t, s, "/ingest", fmt.Sprintf(`{
+			"project_id":%q,"session_id":"live-%s","message_id":"qa-sat","kind":"capture_qa",
+			"content":{"question":"q","answer":"a"}
+		}`, pr.id, pr.ds), http.StatusAccepted)
+		fastIDs = append(fastIDs, resQA["inbox_id"].(string))
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		allDone := true
+		for _, id := range fastIDs {
+			it, err := store.GetInboxItem(ctx, id)
+			must(t, err)
+			if it.Status != "succeeded" {
+				allDone = false
+				break
+			}
+		}
+		if allDone {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	for _, id := range fastIDs {
+		it, err := store.GetInboxItem(ctx, id)
+		must(t, err)
+		if it.Status != "succeeded" {
+			close(releaseFlushes)
+			t.Fatalf("fast item %s starved under 4-dataset saturation: status=%q", id, it.Status)
+		}
+	}
+	poisonAfter, err := store.GetInboxItem(ctx, poisonItem.ID)
+	must(t, err)
+	if poisonAfter.Status != "failed" {
+		close(releaseFlushes)
+		t.Fatalf("poison fast-lane item status = %q, want failed (must not spin-lock fast lane)", poisonAfter.Status)
+	}
+
+	close(releaseFlushes)
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		done := 0
+		for _, pr := range projects {
+			j, err := store.GetSessionFlushJob(ctx, pr.ds, "slow-"+pr.ds)
+			must(t, err)
+			if j.Status == "succeeded" {
+				done++
+			}
+		}
+		if done == len(projects) {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	stopCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	must(t, s.Inbox().Stop(stopCtx))
+	if maxExtracts.Load() > 3 {
+		t.Fatalf("max concurrent extracts exceeded reserved fast-lane cap: %d", maxExtracts.Load())
+	}
+
+	// Verify a slow heavy document extract on dataset "ds" ALSO allows same-dataset fast traces.
+	docStarted := make(chan struct{})
+	releaseDoc := make(chan struct{})
+	var docOnce sync.Once
+	eng.mu.Lock()
+	eng.extractHook = func(_ context.Context, _ engine.ExtractRequest) (engine.ExtractResult, error) {
+		docOnce.Do(func() { close(docStarted) })
+		<-releaseDoc
+		return engine.ExtractResult{OK: true}, nil
+	}
+	eng.mu.Unlock()
+	agentRequest(t, s, "/ingest", `{
+		"project_id":"p","session_id":"doc-sess","message_id":"doc-heavy","kind":"document","content":"heavy doc"
+	}`, http.StatusAccepted)
+	s.Inbox().Start(ctx)
+	select {
+	case <-docStarted:
+	case <-time.After(2 * time.Second):
+		close(releaseDoc)
+		t.Fatal("timed out waiting for document extract to start")
+	}
+	traceRes := agentRequest(t, s, "/ingest", `{
+		"project_id":"p","session_id":"live-ds","message_id":"tr-during-doc","kind":"capture_trace",
+		"content":{"origin_function":"Read"}
+	}`, http.StatusAccepted)
+	traceID := traceRes["inbox_id"].(string)
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		it, getErr := store.GetInboxItem(ctx, traceID)
+		must(t, getErr)
+		if it.Status == "succeeded" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	itDocTrace, err := store.GetInboxItem(ctx, traceID)
+	must(t, err)
+	close(releaseDoc)
+	stopCtx2, cancel2 := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel2()
+	must(t, s.Inbox().Stop(stopCtx2))
+	if itDocTrace.Status != "succeeded" {
+		t.Fatalf("same-dataset trace starved behind heavy document extract: status=%q", itDocTrace.Status)
+	}
+}
+
+func TestInboxFastPathDecoupledFromModelGateAndExtractBackoff(t *testing.T) {
+	now := time.Date(2026, 11, 28, 10, 0, 0, 0, time.UTC)
+	s, store, fake := testServer(t, func(cfg *Config) {
+		cfg.InboxWorkers = 1
+		cfg.SessionExtractQuietWindow = 60 * time.Second
+		cfg.SessionExtractMaxWait = 3 * time.Minute
+		cfg.SessionExtractBatchSize = 8
+	})
+	s.Inbox().now = func() time.Time { return now }
+	ctx := context.Background()
+	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+
+	// 1. Model unverified gate closed: fast-lane capture_trace and deferred capture_qa MUST still
+	// persist to succeeded, while heavy document and session_flush_job stay safely pending.
+	s.startupModelMu.Lock()
+	s.startupModelErr = "model_unverified_test"
+	s.startupModelMu.Unlock()
+
+	docRes := agentRequest(t, s, "/ingest", `{
+		"project_id":"p","session_id":"s-gate","message_id":"doc-1","kind":"document","content":"heavy doc"
+	}`, http.StatusAccepted)
+	docID := docRes["inbox_id"].(string)
+	traceRes := agentRequest(t, s, "/ingest", `{
+		"project_id":"p","session_id":"s-gate","message_id":"tr-1","kind":"capture_trace",
+		"content":{"origin_function":"Read"}
+	}`, http.StatusAccepted)
+	traceID := traceRes["inbox_id"].(string)
+	qaRes := agentRequest(t, s, "/ingest", `{
+		"project_id":"p","session_id":"s-gate","message_id":"qa-1","kind":"capture_qa",
+		"content":{"question":"q-unverified","answer":"a-unverified"}
+	}`, http.StatusAccepted)
+	qaID := qaRes["inbox_id"].(string)
+	agentRequest(t, s, "/session-end", `{"project_id":"p","session_id":"s-gate"}`, http.StatusAccepted)
+
+	for range 2 {
+		worked, err := s.Inbox().ProcessOnce(ctx)
+		must(t, err)
+		if !worked {
+			t.Fatal("expected fast-lane item to drain while model unverified")
+		}
+	}
+	if worked, err := s.Inbox().ProcessOnce(ctx); err != nil || worked {
+		t.Fatalf("heavy items must stay paused while model unverified: worked=%v err=%v", worked, err)
+	}
+	for _, id := range []string{traceID, qaID} {
+		it, err := store.GetInboxItem(ctx, id)
+		must(t, err)
+		if it.Status != "succeeded" {
+			t.Fatalf("fast item %s (%s) blocked by unverified model: status=%q", id, it.Kind, it.Status)
+		}
+	}
+	docItem, err := store.GetInboxItem(ctx, docID)
+	must(t, err)
+	if docItem.Status != "pending" {
+		t.Fatalf("heavy document must stay pending while model unverified, got %q", docItem.Status)
+	}
+	if len(fake.extract) != 0 {
+		t.Fatalf("expected 0 extracts while model unverified, got %d", len(fake.extract))
+	}
+
+	// 2. Restore model gate, activate extractBackoff: fast items STILL drain without clearing extractBackoff.
+	s.startupModelMu.Lock()
+	s.startupModelErr = ""
+	s.startupModelMu.Unlock()
+	s.Inbox().advanceExtractBackoff()
+	if !s.Inbox().inExtractBackoff() {
+		t.Fatal("expected extractBackoff active")
+	}
+
+	trace2 := agentRequest(t, s, "/ingest", `{
+		"project_id":"p","session_id":"s-backoff","message_id":"tr-2","kind":"capture_trace",
+		"content":{"origin_function":"Edit"}
+	}`, http.StatusAccepted)["inbox_id"].(string)
+	qa2 := agentRequest(t, s, "/ingest", `{
+		"project_id":"p","session_id":"s-backoff","message_id":"qa-2","kind":"capture_qa",
+		"content":{"question":"q-backoff","answer":"a-backoff"}
+	}`, http.StatusAccepted)["inbox_id"].(string)
+
+	for range 2 {
+		worked, err := s.Inbox().ProcessOnce(ctx)
+		must(t, err)
+		if !worked {
+			t.Fatal("expected fast-lane item to drain during extractBackoff")
+		}
+	}
+	if worked, err := s.Inbox().ProcessOnce(ctx); err != nil || worked {
+		t.Fatalf("heavy items must stay paused during extractBackoff: worked=%v err=%v", worked, err)
+	}
+	for _, id := range []string{trace2, qa2} {
+		it, err := store.GetInboxItem(ctx, id)
+		must(t, err)
+		if it.Status != "succeeded" {
+			t.Fatalf("fast item %s blocked by extractBackoff: status=%q", id, it.Status)
+		}
+	}
+	if !s.Inbox().inExtractBackoff() {
+		t.Fatal("fast-lane ingest must not prematurely clear extractBackoff")
+	}
+	if len(fake.extract) != 0 {
+		t.Fatalf("expected 0 extracts during extractBackoff, got %d", len(fake.extract))
+	}
+}
+
+func TestInboxSmartCooldownSkipsLongExtractsAndAppliesToShortExtracts(t *testing.T) {
+	now := time.Date(2026, 11, 28, 11, 0, 0, 0, time.UTC)
+	var eng *hybridRecallTestEngine
+	s, store, _ := testServer(t, func(cfg *Config) {
+		cfg.InboxWorkers = 1
+		cfg.DatasetExtractCooldown = 15 * time.Second
+		eng = &hybridRecallTestEngine{fakeEngine: cfg.Engine.(*fakeEngine)}
+		cfg.Engine = eng
+	})
+	s.Inbox().now = func() time.Time { return now }
+	ctx := context.Background()
+	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+
+	seedFlush := func(sess string) {
+		key := "ck-cool-" + sess
+		_, _, err := store.ReserveCaptureReceipt(ctx, domain.CaptureReceipt{
+			CaptureKey: key, UserID: "agent", DatasetID: "ds", SessionID: sess,
+			MessageID: "m1", PayloadSHA256: "sha1", EntryType: "capture_qa",
+		})
+		must(t, err)
+		must(t, store.MarkCaptureReceiptSaved(ctx, key, "e-"+sess))
+		if !s.Inbox().ScheduleSessionFlush("ds", sess) {
+			t.Fatalf("failed to schedule flush for %s", sess)
+		}
+	}
+
+	var durations = map[string]time.Duration{
+		"sess-long":        35 * time.Second, // >= 30s -> NO cooldown
+		"sess-short":       5 * time.Second,  // < 30s  -> 15s cooldown
+		"sess-after-short": 2 * time.Second,
+	}
+	var ran []string
+	eng.mu.Lock()
+	eng.extractHook = func(_ context.Context, req engine.ExtractRequest) (engine.ExtractResult, error) {
+		sid := req.DocIDs[0]
+		ran = append(ran, sid)
+		if d := durations[sid]; d > 0 {
+			now = now.Add(d)
+		}
+		return engine.ExtractResult{OK: true}, nil
+	}
+	eng.mu.Unlock()
+
+	// 1. Long extract (>=30s) followed immediately by sess-short MUST chain with ZERO cooldown wait!
+	seedFlush("sess-long")
+	seedFlush("sess-short")
+	worked, err := s.Inbox().ProcessOnce(ctx)
+	must(t, err)
+	if !worked {
+		t.Fatal("expected sess-long to run")
+	}
+	// Do NOT advance clock: sess-short must run immediately because sess-long took 35s (>=30s).
+	worked, err = s.Inbox().ProcessOnce(ctx)
+	must(t, err)
+	if !worked {
+		t.Fatal("expected sess-short to chain immediately after 35s long extract without cooldown")
+	}
+
+	// 2. sess-short took 5s (<30s) -> 15s cooldown MUST block sess-after-short until +15s!
+	seedFlush("sess-after-short")
+	now = now.Add(10 * time.Second)
+	if worked, err := s.Inbox().ProcessOnce(ctx); err != nil || worked {
+		t.Fatalf("expected 15s cooldown after 5s short extract, got worked=%v err=%v", worked, err)
+	}
+	now = now.Add(6 * time.Second)
+	worked, err = s.Inbox().ProcessOnce(ctx)
+	must(t, err)
+	if !worked {
+		t.Fatal("expected sess-after-short to run after 15s cooldown elapsed")
+	}
+	if !slices.Equal(ran, []string{"sess-long", "sess-short", "sess-after-short"}) {
+		t.Fatalf("extract order = %v", ran)
+	}
+}
+
+func TestGatewayShutdownBarrierRequeuesBeforeStoreClose(t *testing.T) {
+	var eng *hybridRecallTestEngine
+	s, store, _ := testServer(t, func(cfg *Config) {
+		cfg.InboxWorkers = 1
+		cfg.InboxPollInterval = 15 * time.Millisecond
+		eng = &hybridRecallTestEngine{fakeEngine: cfg.Engine.(*fakeEngine)}
+		cfg.Engine = eng
+	})
+	ctx := context.Background()
+	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+
+	_, _, err := store.ReserveCaptureReceipt(ctx, domain.CaptureReceipt{
+		CaptureKey: "ck-stop", UserID: "agent", DatasetID: "ds", SessionID: "sess-stop",
+		MessageID: "m1", PayloadSHA256: "sha1", EntryType: "capture_qa",
+	})
+	must(t, err)
+	must(t, store.MarkCaptureReceiptSaved(ctx, "ck-stop", "e-stop"))
+	if !s.Inbox().ScheduleSessionFlush("ds", "sess-stop") {
+		t.Fatal("failed to schedule flush")
+	}
+	beforeJob, err := store.GetSessionFlushJob(ctx, "ds", "sess-stop")
+	must(t, err)
+
+	started := make(chan struct{})
+	var extractCancelled atomic.Bool
+	eng.mu.Lock()
+	eng.extractHook = func(extractCtx context.Context, _ engine.ExtractRequest) (engine.ExtractResult, error) {
+		close(started)
+		<-extractCtx.Done()
+		extractCancelled.Store(true)
+		return engine.ExtractResult{}, extractCtx.Err()
+	}
+	eng.mu.Unlock()
+
+	s.Inbox().Start(ctx)
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for in-flight extract")
+	}
+
+	// Even with a short 100ms Shutdown timeout (well below worker's blocked extract), Shutdown MUST
+	// cancel the worker and wait for RequeueSessionFlush to finish BEFORE returning so store.Close()
+	// never races with SQLite requeue writes.
+	stopCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	shutdownErr := s.Shutdown(stopCtx)
+	if shutdownErr != nil && !errors.Is(shutdownErr, context.DeadlineExceeded) {
+		t.Fatalf("unexpected Shutdown error: %v", shutdownErr)
+	}
+	if !extractCancelled.Load() {
+		t.Fatal("Shutdown did not cancel blocked extract")
+	}
+	afterJob, err := store.GetSessionFlushJob(ctx, "ds", "sess-stop")
+	must(t, err)
+	if afterJob.Status != "pending" || afterJob.FirstQueuedAt != beforeJob.FirstQueuedAt {
+		t.Fatalf("shutdown did not requeue flush cleanly with preserved first_queued_at: before=%+v after=%+v", beforeJob, afterJob)
+	}
+	summary, err := s.Inbox().Summary(ctx, "p")
+	must(t, err)
+	if summary.Running {
+		t.Fatal("InboxWorker still marked running after Shutdown returned")
+	}
+	s.Inbox().mu.Lock()
+	activeRun := s.Inbox().run
+	s.Inbox().mu.Unlock()
+	if activeRun != nil {
+		select {
+		case <-activeRun.done:
+		default:
+			t.Fatal("InboxWorker goroutines did not exit before Shutdown returned")
+		}
+	}
+}
+
+func TestInbox409IdempotencyConflictFailsTerminallyWhileHandoff409Requeues(t *testing.T) {
+	s, store, fake := testServer(t, func(cfg *Config) {
+		cfg.InboxWorkers = 1
+		cfg.SessionExtractQuietWindow = 60 * time.Second
+		cfg.SessionExtractMaxWait = 3 * time.Minute
+		cfg.SessionExtractBatchSize = 8
+	})
+	ctx := context.Background()
+	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+
+	// 1. Permanent 409 idempotency_key_conflict must mark failed immediately (no infinite retry loop).
+	permID := agentRequest(t, s, "/ingest", `{
+		"project_id":"p","session_id":"s-409","message_id":"m-perm","kind":"capture_trace",
+		"content":{"origin_function":"Read"}
+	}`, http.StatusAccepted)["inbox_id"].(string)
+	fake.mu.Lock()
+	fake.ingestErr = &engine.EngineError{
+		StatusCode: http.StatusConflict,
+		Code:       "idempotency_key_conflict",
+		Message:    "engine runner rejected the request",
+		Err:        engine.ErrConflict,
+	}
+	fake.mu.Unlock()
+	worked, err := s.Inbox().ProcessOnce(ctx)
+	must(t, err)
+	if !worked {
+		t.Fatal("expected permanent 409 idempotency_key_conflict to finalize attempt (worked=true)")
+	}
+	permItem, err := store.GetInboxItem(ctx, permID)
+	must(t, err)
+	if permItem.Status != "failed" || permItem.Attempts != 1 {
+		t.Fatalf("permanent 409 must transition to terminal failed, got %+v", permItem)
+	}
+	if s.Inbox().inIngestBackoff() || s.Inbox().inExtractBackoff() {
+		t.Fatal("permanent 409 must not trigger ingest/extract backoff")
+	}
+
+	// 2. Retryable model handoff 409 (generation_handoff_in_progress) must requeue pending with backoff.
+	handoffID := agentRequest(t, s, "/ingest", `{
+		"project_id":"p","session_id":"s-409-ok","message_id":"m-handoff","kind":"capture_trace",
+		"content":{"origin_function":"Edit"}
+	}`, http.StatusAccepted)["inbox_id"].(string)
+	fake.mu.Lock()
+	fake.ingestErr = &engine.EngineError{
+		StatusCode: http.StatusConflict,
+		Code:       "generation_handoff_in_progress",
+		Message:    "engine runner rejected the request",
+		Err:        engine.ErrConflict,
+	}
+	fake.mu.Unlock()
+	worked, err = s.Inbox().ProcessOnce(ctx)
+	must(t, err)
+	if worked {
+		t.Fatal("expected retryable handoff 409 to pause (worked=false)")
+	}
+	handoffItem, err := store.GetInboxItem(ctx, handoffID)
+	must(t, err)
+	if handoffItem.Status != "pending" {
+		t.Fatalf("handoff 409 must keep item pending, got %+v", handoffItem)
+	}
+	if !s.Inbox().inIngestBackoff() {
+		t.Fatal("expected ingestBackoff active after fast-lane handoff 409")
+	}
+}
+
+func TestInboxFastPathUnblockedDuringModelApplyLockAndNoIngest503Spin(t *testing.T) {
+	s, store, fake := testServer(t, func(cfg *Config) {
+		cfg.InboxWorkers = 1
+		cfg.SessionExtractQuietWindow = 60 * time.Second
+		cfg.SessionExtractMaxWait = 3 * time.Minute
+		cfg.SessionExtractBatchSize = 8
+	})
+	ctx := context.Background()
+	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+
+	// 1. Hold generationMu (simulating an in-progress model applying handoff) and verify
+	// fast-lane capture_trace and deferred capture_qa drain immediately without blocking!
+	s.generationMu.Lock()
+	traceID := agentRequest(t, s, "/ingest", `{
+		"project_id":"p","session_id":"s-apply","message_id":"tr-apply","kind":"capture_trace",
+		"content":{"origin_function":"Read"}
+	}`, http.StatusAccepted)["inbox_id"].(string)
+	qaID := agentRequest(t, s, "/ingest", `{
+		"project_id":"p","session_id":"s-apply","message_id":"qa-apply","kind":"capture_qa",
+		"content":{"question":"q-apply","answer":"a-apply"}
+	}`, http.StatusAccepted)["inbox_id"].(string)
+
+	for range 2 {
+		done := make(chan struct{})
+		var worked bool
+		var err error
+		go func() {
+			worked, err = s.Inbox().ProcessOnce(ctx)
+			close(done)
+		}()
+		select {
+		case <-done:
+			must(t, err)
+			if !worked {
+				s.generationMu.Unlock()
+				t.Fatal("expected fast item to drain while generationMu is locked")
+			}
+		case <-time.After(1 * time.Second):
+			s.generationMu.Unlock()
+			t.Fatal("ProcessOnce blocked on generationMu instead of draining fast-lane item")
+		}
+	}
+	// With no more fast items while generationMu is locked, ProcessOnce returns non-blockingly.
+	doneEmpty := make(chan struct{})
+	go func() {
+		_, _ = s.Inbox().ProcessOnce(ctx)
+		close(doneEmpty)
+	}()
+	select {
+	case <-doneEmpty:
+	case <-time.After(1 * time.Second):
+		s.generationMu.Unlock()
+		t.Fatal("ProcessOnce blocked on generationMu when idle during model switch")
+	}
+	s.generationMu.Unlock()
+	for _, id := range []string{traceID, qaID} {
+		it, err := store.GetInboxItem(ctx, id)
+		must(t, err)
+		if it.Status != "succeeded" {
+			t.Fatalf("fast item %s did not succeed while generationMu held: %+v", id, it)
+		}
+	}
+
+	// 2. With model verified (heavyGateOpen=true), fast-lane /ingest returning 503 MUST honor
+	// ingestBackoff on subsequent ProcessOnce calls (zero 0ms hot-spin re-claims!).
+	spinID := agentRequest(t, s, "/ingest", `{
+		"project_id":"p","session_id":"s-spin","message_id":"tr-spin","kind":"capture_trace",
+		"content":{"origin_function":"Bash"}
+	}`, http.StatusAccepted)["inbox_id"].(string)
+	fake.mu.Lock()
+	fake.ingestErr = &engine.EngineError{
+		StatusCode: http.StatusServiceUnavailable,
+		Code:       "engine_unavailable",
+		Message:    "temporarily unavailable",
+		Err:        engine.ErrUnavailable,
+	}
+	beforeCalls := len(fake.ingest)
+	fake.mu.Unlock()
+
+	worked, err := s.Inbox().ProcessOnce(ctx)
+	must(t, err)
+	if worked {
+		t.Fatal("expected 503 fast-lane ingest to pause")
+	}
+	// Immediate second ProcessOnce MUST NOT re-claim spinID while ingestBackoff is active.
+	worked, err = s.Inbox().ProcessOnce(ctx)
+	must(t, err)
+	if worked {
+		t.Fatal("expected ingestBackoff to suppress immediate re-claim")
+	}
+	fake.mu.Lock()
+	afterCalls := len(fake.ingest)
+	fake.mu.Unlock()
+	if afterCalls != beforeCalls+1 {
+		t.Fatalf("fast-lane /ingest spun during backoff: calls increased from %d to %d, want +1", beforeCalls, afterCalls)
+	}
+	spinItem, err := store.GetInboxItem(ctx, spinID)
+	must(t, err)
+	if spinItem.Status != "pending" || spinItem.Attempts != 1 {
+		t.Fatalf("spinItem = %+v, want pending with attempts=1", spinItem)
+	}
+}
+
+type blockingStatusModels struct {
+	*fakeEngine
+	calls   atomic.Int32
+	entered chan struct{}
+	once    sync.Once
+	release <-chan struct{}
+}
+
+func (b *blockingStatusModels) ModelStatus(ctx context.Context) (engine.ModelStatusResult, error) {
+	b.calls.Add(1)
+	b.once.Do(func() { close(b.entered) })
+	select {
+	case <-b.release:
+	case <-ctx.Done():
+		return engine.ModelStatusResult{}, ctx.Err()
+	}
+	return b.fakeEngine.ModelStatus(ctx)
+}
+
+func TestInboxReservedFastWorkerNeverStallsInExpectedDigestDuringModelApply(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var bm *blockingStatusModels
+	s, store, fake := testServer(t, func(cfg *Config) {
+		cfg.InboxWorkers = 2
+		cfg.SessionExtractQuietWindow = 60 * time.Second
+		cfg.SessionExtractMaxWait = 3 * time.Minute
+		cfg.SessionExtractBatchSize = 8
+		cfg.InboxPollInterval = 10 * time.Millisecond
+	})
+	bm = &blockingStatusModels{fakeEngine: fake, entered: entered, release: release}
+	s.cfg.Models = bm
+
+	ctx := context.Background()
+	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+
+	// Fast queue starts EMPTY; seed a pending handoff so heavy worker falls into expectedDigest
+	// and blocks inside reconcileHandoffsLocked -> ModelStatus while holding generationMu.
+	must(t, store.UpsertGenerationHandoff(ctx, domain.GenerationHandoff{
+		OperationID: "op-fast-reserve", ProfileID: "default", ProfileRevision: 1,
+		Digest: "pending-digest", PreviousProfileID: "default", PreviousRevision: 1,
+		Status: "result_unknown", Reason: "model_apply_unconfirmed",
+	}))
+
+	runCtx, runCancel := context.WithCancel(ctx)
+	defer runCancel()
+	s.Inbox().Start(runCtx)
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+		stopCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = s.Inbox().Stop(stopCtx)
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for heavy worker to enter expectedDigest/ModelStatus")
+	}
+
+	// Verify heavy slot is accounted in activeModelProbes (1 == InboxWorkers-1) and the reserved
+	// fast worker never fell into expectedDigest.
+	s.Inbox().claimMu.Lock()
+	probes := s.Inbox().activeModelProbes
+	s.Inbox().claimMu.Unlock()
+	if probes != 1 {
+		t.Fatalf("activeModelProbes = %d, want 1", probes)
+	}
+	if got := bm.calls.Load(); got != 1 {
+		t.Fatalf("ModelStatus calls = %d, want 1 (reserved fast worker must not enter expectedDigest)", got)
+	}
+
+	// Enqueue a brand-new capture_trace AFTER fast queue was empty and heavy worker stalled;
+	// reserved fast worker MUST ingest it immediately without waiting for release!
+	traceID := agentRequest(t, s, "/ingest", `{
+		"project_id":"p","session_id":"s-reserve","message_id":"tr-reserve","kind":"capture_trace",
+		"content":{"origin_function":"Read"}
+	}`, http.StatusAccepted)["inbox_id"].(string)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		it, err := store.GetInboxItem(ctx, traceID)
+		must(t, err)
+		if it.Status == "succeeded" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("newly arrived capture_trace did not drain via reserved fast worker while heavy worker stalled: %+v", it)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// Even with generationMu unlocked, if activeModelProbes already saturates InboxWorkers-1
+	// (the exact TOCTOU window before heavy worker acquires generationMu), an extra ProcessOnce
+	// on empty fast queue must return non-blockingly and NEVER enter expectedDigest!
+	close(release)
+	stopCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	must(t, s.Inbox().Stop(stopCtx))
+	s.Inbox().claimMu.Lock()
+	if s.Inbox().activeModelProbes != 0 {
+		s.Inbox().claimMu.Unlock()
+		t.Fatalf("activeModelProbes after stop = %d, want 0", s.Inbox().activeModelProbes)
+	}
+	s.Inbox().activeModelProbes = 1
+	s.Inbox().claimMu.Unlock()
+	defer func() {
+		s.Inbox().claimMu.Lock()
+		s.Inbox().activeModelProbes = 0
+		s.Inbox().claimMu.Unlock()
+	}()
+
+	beforeCalls := bm.calls.Load()
+	worked, err := s.Inbox().ProcessOnce(ctx)
+	must(t, err)
+	if worked {
+		t.Fatal("expected idle ProcessOnce with saturated model-probe slots to return worked=false")
+	}
+	if after := bm.calls.Load(); after != beforeCalls {
+		t.Fatalf("reserved fast worker fell into expectedDigest while activeModelProbes==InboxWorkers-1: calls %d -> %d", beforeCalls, after)
+	}
+}

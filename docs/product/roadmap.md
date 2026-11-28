@@ -62,6 +62,7 @@
 
 ## P2 · 性能与体积优化
 
+- [ ] **后台提炼模型推理档位独立配置（2026-11-28）**：允许用户在模型/代理配置中显式配置后台记忆提炼模型的推理档位（如 Codex `reasoning_effort`），将其与编程对话的默认推理档解耦，在保证结构化提炼质量的前提下显著降低后台提炼单次延迟与额度消耗。
 - [ ] **首次安装依赖瘦身**：按 [安装依赖瘦身调研](../research/install-dependency-slimming-20261125.md) 推进零侵入分级瘦身，压缩首次安装下载量与运行库解压体积。
 - [ ] **首屏性能深度演进**：按 [首屏 20× 性能调研](../research/native-first-screen-performance-20261122.md) 继续优化冷启动与大库列表渲染路径。
 - [x] **工程测试提速（Phase P1）与 UTM 热复用**：按 [多 Agent 耗时复盘](../engineering/agent-workflow-efficiency-retrospective-20261125.md) 重构 Go/Python Top 慢测、落地全局 LPT 调度与同版本 UTM 隔离热环境复用（`f6e82f5`、`418d06e`、`ef7bc08`、`c033a5b`）。

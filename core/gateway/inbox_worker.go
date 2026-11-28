@@ -43,7 +43,11 @@ const (
 	FlushInvalid      FlushScheduleStatus = "invalid"
 )
 
-const maxDirectSessionQABatch = 32
+const (
+	maxDirectSessionQABatch       = 32
+	shortExtractCooldownThreshold = 30 * time.Second
+	stopCancelBarrierTimeout      = 7 * time.Second
+)
 
 type InboxWorker struct {
 	cfg                    Config
@@ -54,7 +58,9 @@ type InboxWorker struct {
 	claimMu                sync.Mutex
 	preferFlush            map[string]bool
 	run                    *inboxRun
-	activeDatasets         map[string]bool
+	activeIngestDatasets   map[string]bool
+	activeExtractDatasets  map[string]bool
+	activeModelProbes      int
 	datasetExtractCooldown map[string]time.Time
 	startedAt              string
 	needsRecovery          atomic.Bool
@@ -62,6 +68,9 @@ type InboxWorker struct {
 	extractBackoffMu       sync.Mutex
 	extractBackoffNext     time.Time
 	extractBackoffDur      time.Duration
+	ingestBackoffMu        sync.Mutex
+	ingestBackoffNext      time.Time
+	ingestBackoffDur       time.Duration
 }
 
 func (w *InboxWorker) clock() time.Time {
@@ -141,8 +150,11 @@ func (w *InboxWorker) Start(ctx context.Context) {
 			return
 		}
 	}
-	if w.activeDatasets == nil {
-		w.activeDatasets = make(map[string]bool)
+	if w.activeIngestDatasets == nil {
+		w.activeIngestDatasets = make(map[string]bool)
+	}
+	if w.activeExtractDatasets == nil {
+		w.activeExtractDatasets = make(map[string]bool)
 	}
 	startedAt := domain.NowUTCMicro()
 	w.startedAt = startedAt
@@ -222,13 +234,38 @@ func (w *InboxWorker) Stop(ctx context.Context) error {
 	select {
 	case <-run.done:
 		return nil
-	case <-ctx.Done():
+	default:
+	}
+	var drainC <-chan time.Time
+	if deadline, ok := ctx.Deadline(); ok {
+		if rem := time.Until(deadline); rem > stopCancelBarrierTimeout+time.Second {
+			drainTimer := time.NewTimer(rem - stopCancelBarrierTimeout)
+			defer drainTimer.Stop()
+			drainC = drainTimer.C
+		}
+	}
+	select {
+	case <-run.done:
+		return nil
+	case <-drainC:
+		// Cancel in-flight RPCs early enough so workers complete SQLite requeues
+		// before Shutdown returns and before store.Close() executes.
 		run.cancel()
-		grace := time.NewTimer(2 * time.Second)
-		defer grace.Stop()
+		barrier := time.NewTimer(stopCancelBarrierTimeout)
+		defer barrier.Stop()
 		select {
 		case <-run.done:
-		case <-grace.C:
+			return nil
+		case <-barrier.C:
+			return context.DeadlineExceeded
+		}
+	case <-ctx.Done():
+		run.cancel()
+		barrier := time.NewTimer(stopCancelBarrierTimeout)
+		defer barrier.Stop()
+		select {
+		case <-run.done:
+		case <-barrier.C:
 		}
 		return ctx.Err()
 	}
@@ -264,9 +301,15 @@ func (w *InboxWorker) hasQueuedSessionFlushes() bool {
 	return err == nil && has
 }
 
-func (w *InboxWorker) recordDatasetExtract(datasetID string) {
+// recordDatasetExtract applies smart per-dataset cooldown: short extracts (<30s)
+// space out consecutive Ladybug CHECKPOINT bursts; long extracts (>=30s) chain immediately.
+func (w *InboxWorker) recordDatasetExtract(datasetID string, elapsed time.Duration) time.Duration {
 	if w.cfg.DatasetExtractCooldown <= 0 || datasetID == "" {
-		return
+		return 0
+	}
+	if elapsed >= shortExtractCooldownThreshold {
+		w.clearDatasetExtractCooldown(datasetID)
+		return 0
 	}
 	w.mu.Lock()
 	if w.datasetExtractCooldown == nil {
@@ -274,6 +317,7 @@ func (w *InboxWorker) recordDatasetExtract(datasetID string) {
 	}
 	w.datasetExtractCooldown[datasetID] = w.clock().Add(w.cfg.DatasetExtractCooldown)
 	w.mu.Unlock()
+	return w.cfg.DatasetExtractCooldown
 }
 
 func (w *InboxWorker) clearDatasetExtractCooldown(datasetID string) {
@@ -333,37 +377,153 @@ func mergeDatasetSets(a, b []string) []string {
 	return out
 }
 
-func (w *InboxWorker) activeDatasetsSnapshot() []string {
+func (w *InboxWorker) allActiveDatasetsSnapshot() []string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if len(w.activeDatasets) == 0 {
+	if len(w.activeIngestDatasets) == 0 && len(w.activeExtractDatasets) == 0 {
 		return nil
 	}
-	out := make([]string, 0, len(w.activeDatasets))
-	for ds := range w.activeDatasets {
+	seen := make(map[string]struct{}, len(w.activeIngestDatasets)+len(w.activeExtractDatasets))
+	out := make([]string, 0, len(w.activeIngestDatasets)+len(w.activeExtractDatasets))
+	for ds := range w.activeIngestDatasets {
+		seen[ds] = struct{}{}
+		out = append(out, ds)
+	}
+	for ds := range w.activeExtractDatasets {
+		if _, ok := seen[ds]; !ok {
+			out = append(out, ds)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+func (w *InboxWorker) fastIngestEligibleDatasetsSnapshot() []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(w.activeExtractDatasets) == 0 {
+		return nil
+	}
+	var out []string
+	for ds := range w.activeExtractDatasets {
+		if !w.activeIngestDatasets[ds] {
+			out = append(out, ds)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+func (w *InboxWorker) activeIngestDatasetsSnapshot() []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(w.activeIngestDatasets) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(w.activeIngestDatasets))
+	for ds := range w.activeIngestDatasets {
 		out = append(out, ds)
 	}
 	slices.Sort(out)
 	return out
 }
 
-func (w *InboxWorker) markDatasetActive(datasetID string) {
+func (w *InboxWorker) activeExtractCount() int {
 	w.mu.Lock()
-	if w.activeDatasets == nil {
-		w.activeDatasets = make(map[string]bool)
+	defer w.mu.Unlock()
+	return len(w.activeExtractDatasets)
+}
+
+// ActiveWorkCount reports how many dataset ingest or extract RPCs are currently in flight.
+func (w *InboxWorker) ActiveWorkCount() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return len(w.activeIngestDatasets) + len(w.activeExtractDatasets)
+}
+
+func (w *InboxWorker) markIngestActive(datasetID string) {
+	w.mu.Lock()
+	if w.activeIngestDatasets == nil {
+		w.activeIngestDatasets = make(map[string]bool)
 	}
-	w.activeDatasets[datasetID] = true
+	w.activeIngestDatasets[datasetID] = true
 	w.mu.Unlock()
 }
 
-func (w *InboxWorker) releaseDataset(datasetID string) {
+func (w *InboxWorker) releaseIngest(datasetID string) {
 	w.mu.Lock()
-	delete(w.activeDatasets, datasetID)
+	delete(w.activeIngestDatasets, datasetID)
 	stopping := w.run != nil && w.run.stopping
 	w.mu.Unlock()
 	if !stopping {
 		w.Notify()
 	}
+}
+
+func (w *InboxWorker) markExtractActive(datasetID string) {
+	w.mu.Lock()
+	if w.activeExtractDatasets == nil {
+		w.activeExtractDatasets = make(map[string]bool)
+	}
+	w.activeExtractDatasets[datasetID] = true
+	w.mu.Unlock()
+}
+
+func (w *InboxWorker) releaseExtract(datasetID string) {
+	w.mu.Lock()
+	delete(w.activeExtractDatasets, datasetID)
+	stopping := w.run != nil && w.run.stopping
+	w.mu.Unlock()
+	if !stopping {
+		w.Notify()
+	}
+}
+
+func (w *InboxWorker) markDatasetAllActive(datasetID string) {
+	w.mu.Lock()
+	if w.activeIngestDatasets == nil {
+		w.activeIngestDatasets = make(map[string]bool)
+	}
+	if w.activeExtractDatasets == nil {
+		w.activeExtractDatasets = make(map[string]bool)
+	}
+	w.activeIngestDatasets[datasetID] = true
+	w.activeExtractDatasets[datasetID] = true
+	w.mu.Unlock()
+}
+
+func (w *InboxWorker) releaseDatasetAll(datasetID string) {
+	w.mu.Lock()
+	delete(w.activeIngestDatasets, datasetID)
+	delete(w.activeExtractDatasets, datasetID)
+	stopping := w.run != nil && w.run.stopping
+	w.mu.Unlock()
+	if !stopping {
+		w.Notify()
+	}
+}
+
+func classifyFastIngestInboxItem(item domain.CaptureInboxItem, allowDeferredQA bool) (fast bool, decodeErr error) {
+	var payload inboxPayload
+	if err := json.Unmarshal([]byte(item.PayloadJSON), &payload); err != nil {
+		return false, err
+	}
+	mode := payload.ExtractMode
+	if mode == "" {
+		mode = engine.ExtractModeDefault
+	}
+	if mode != engine.ExtractModeDefault {
+		return false, nil
+	}
+	if item.Kind == string(engine.IngestKindCaptureTrace) {
+		return true, nil
+	}
+	return allowDeferredQA && item.Kind == string(engine.IngestKindCaptureQA) && item.SessionID != "" && payload.EngineUserID == "", nil
+}
+
+func isFastIngestInboxItem(item domain.CaptureInboxItem, allowDeferredQA bool) bool {
+	fast, err := classifyFastIngestInboxItem(item, allowDeferredQA)
+	return err == nil && fast
 }
 
 func (w *InboxWorker) sessionHasInFlightInbox(ctx context.Context, datasetID, sessionID string) (bool, error) {
@@ -386,18 +546,19 @@ func (w *InboxWorker) sessionNeedsConsolidation(ctx context.Context, datasetID, 
 	return exists, err
 }
 
-func (w *InboxWorker) flushSession(ctx context.Context, job domain.SessionFlushJob) error {
+func (w *InboxWorker) flushSession(ctx context.Context, job domain.SessionFlushJob) (extractDur, cooldownDur time.Duration, err error) {
 	needs, err := w.sessionNeedsConsolidation(ctx, job.DatasetID, job.SessionID)
 	if err != nil {
-		return fmt.Errorf("check session consolidation: %w", err)
+		return 0, 0, fmt.Errorf("check session consolidation: %w", err)
 	}
 	if !needs {
-		return nil
+		return 0, 0, nil
 	}
 	model, err := w.expectedDigest(ctx)
 	if err != nil {
-		return err
+		return 0, 0, err
 	}
+	extractStart := w.clock()
 	extracted, err := w.cfg.Engine.Extract(ctx, engine.ExtractRequest{
 		Scope:               engine.Scope{DatasetID: job.DatasetID},
 		DocIDs:              []string{job.SessionID},
@@ -405,22 +566,23 @@ func (w *InboxWorker) flushSession(ctx context.Context, job domain.SessionFlushJ
 		OutputLanguage:      w.cfg.OutputLanguage,
 		Mode:                engine.ExtractModeDefault,
 	})
+	extractDur = w.clock().Sub(extractStart)
 	if err != nil {
 		if isRetryableEnginePause(err) {
 			w.advanceExtractBackoff()
-			return fmt.Errorf("%w: %v", errExtractionPausedModelUnverified, err)
+			return extractDur, 0, fmt.Errorf("%w: %v", errExtractionPausedModelUnverified, err)
 		}
-		return fmt.Errorf("extract session end: %w", err)
+		return extractDur, 0, fmt.Errorf("extract session end: %w", err)
 	}
 	if !extracted.OK {
-		return errors.New("engine did not complete session-end extraction")
+		return extractDur, 0, errors.New("engine did not complete session-end extraction")
 	}
 	w.resetExtractBackoff()
-	w.recordDatasetExtract(job.DatasetID)
+	cooldownDur = w.recordDatasetExtract(job.DatasetID, extractDur)
 	if err := w.syncDatasetCatalog(ctx, job.DatasetID); err != nil {
-		return &catalogPublishError{datasetID: job.DatasetID, projectID: job.ProjectID, err: err}
+		return extractDur, cooldownDur, &catalogPublishError{datasetID: job.DatasetID, projectID: job.ProjectID, err: err}
 	}
-	return nil
+	return extractDur, cooldownDur, nil
 }
 
 func (w *InboxWorker) syncDatasetCatalog(ctx context.Context, datasetID string) error {
@@ -451,44 +613,160 @@ func (w *InboxWorker) startedAtSnapshot() string {
 	return w.startedAt
 }
 
+func (w *InboxWorker) heavySlotsAvailableLocked() bool {
+	return w.cfg.InboxWorkers <= 1 || w.activeExtractCount()+w.activeModelProbes < w.cfg.InboxWorkers-1
+}
+
 func (w *InboxWorker) ProcessOnce(ctx context.Context) (bool, error) {
 	// Pending catalog publishes read local store only (zero LLM calls), so process them
-	// before checking model verification gate or extract backoff.
+	// before checking model verification gate or extract backoff — unless all heavy slots
+	// are saturated and this worker must remain reserved exclusively for fast ingest.
 	w.claimMu.Lock()
-	excluded := w.activeDatasetsSnapshot()
-	pendingPub, pubErr := w.cfg.Store.NextPendingCatalogPublishExcludingDatasets(ctx, excluded)
-	if pubErr == nil {
-		w.markDatasetActive(pendingPub.DatasetID)
-		w.claimMu.Unlock()
-		defer w.releaseDataset(pendingPub.DatasetID)
-		return w.finishPendingCatalogPublish(ctx, pendingPub)
+	heavyAllowed := w.heavySlotsAvailableLocked()
+	if heavyAllowed {
+		excluded := w.allActiveDatasetsSnapshot()
+		pendingPub, pubErr := w.cfg.Store.NextPendingCatalogPublishExcludingDatasets(ctx, excluded)
+		if pubErr == nil {
+			w.markDatasetAllActive(pendingPub.DatasetID)
+			w.claimMu.Unlock()
+			defer w.releaseDatasetAll(pendingPub.DatasetID)
+			return w.finishPendingCatalogPublish(ctx, pendingPub)
+		}
+		if !errors.Is(pubErr, domain.ErrNotFound) {
+			w.claimMu.Unlock()
+			return false, pubErr
+		}
 	}
 	w.claimMu.Unlock()
-	if !errors.Is(pubErr, domain.ErrNotFound) {
-		return false, pubErr
-	}
 
 	if w.server != nil && !w.server.managedEngineGateOpen() {
 		return false, nil
 	}
-	if w.inExtractBackoff() {
-		return false, nil
-	}
-	if _, gateErr := w.expectedDigest(ctx); errors.Is(gateErr, errExtractionPausedModelUnverified) {
-		return false, nil
-	} else if gateErr != nil {
-		return false, gateErr
+
+	allowDeferredQA := w.cfg.SessionExtractQuietWindow > 0
+	runFastItem := func(fastItem domain.CaptureInboxItem) (bool, error) {
+		fast, decodeErr := classifyFastIngestInboxItem(fastItem, allowDeferredQA)
+		if decodeErr != nil {
+			// Un-decodable payloads fail locally with zero engine calls; fail immediately so
+			// a poisoned row at queue head can never spin-lock the fast lane.
+			w.claimMu.Unlock()
+			finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			err := fmt.Errorf("decode inbox: %w", decodeErr)
+			if persistErr := w.cfg.Store.MarkInboxFailed(finish, fastItem.ID, sanitizeError(err)); persistErr != nil {
+				return true, errors.Join(err, persistErr)
+			}
+			return true, nil
+		}
+		if !fast {
+			w.claimMu.Unlock()
+			requeueCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			if err := w.cfg.Store.RequeueInboxItem(requeueCtx, fastItem.ID); err != nil {
+				return true, err
+			}
+			return false, nil
+		}
+		w.markIngestActive(fastItem.DatasetID)
+		w.claimMu.Unlock()
+		defer w.releaseIngest(fastItem.DatasetID)
+		return w.finishInboxItem(ctx, fastItem, true)
 	}
 
+	// QI04 invariant: fast ingest (capture_trace & deferred capture_qa) MUST be claimed
+	// BEFORE any blocking expectedDigest / generationMu reconciliation when heavy slots
+	// are saturated, extractBackoff is active, datasets are mid-extract, or a model switch
+	// / unverified state is present.
+	modelBusy, modelUnverified := w.probeModelGateNonBlocking(ctx)
 	w.claimMu.Lock()
-	excluded = w.activeDatasetsSnapshot()
-	if w.needsRecovery.Load() && len(excluded) == 0 {
+	if w.needsRecovery.Load() && len(w.allActiveDatasetsSnapshot()) == 0 {
 		if _, _, err := w.cfg.Store.RecoverStaleProcessingBefore(ctx, w.startedAtSnapshot()); err == nil {
 			w.needsRecovery.Store(false)
 		}
 	}
+	heavyAllowed = w.heavySlotsAvailableLocked()
+	extractPaused := w.inExtractBackoff()
+	if !heavyAllowed || extractPaused || modelBusy || modelUnverified {
+		if !w.inIngestBackoff() {
+			fastItem, fastErr := w.cfg.Store.ClaimNextFastInboxItemExcludingDatasets(ctx, w.activeIngestDatasetsSnapshot(), allowDeferredQA)
+			if fastErr == nil {
+				return runFastItem(fastItem)
+			}
+			if !errors.Is(fastErr, domain.ErrNotFound) {
+				w.claimMu.Unlock()
+				return false, fastErr
+			}
+		}
+		if !heavyAllowed || extractPaused || modelBusy {
+			w.claimMu.Unlock()
+			return false, nil
+		}
+	} else if !w.inIngestBackoff() {
+		// Prioritize fast ingest-only items for datasets currently blocked in slow extraction so
+		// they never starve behind heavy work on other datasets.
+		if fastEligible := w.fastIngestEligibleDatasetsSnapshot(); len(fastEligible) > 0 {
+			fastItem, fastErr := w.cfg.Store.ClaimNextFastInboxItemInDatasets(ctx, fastEligible, allowDeferredQA)
+			if fastErr == nil {
+				return runFastItem(fastItem)
+			}
+			if !errors.Is(fastErr, domain.ErrNotFound) {
+				w.claimMu.Unlock()
+				return false, fastErr
+			}
+		}
+	}
+	// Reserve a model-probe slot under claimMu so at least one fast-lane worker
+	// (when InboxWorkers > 1) can never fall into blocking expectedDigest/generationMu.
+	probingModelGate := false
+	if !extractPaused && !modelBusy && w.heavySlotsAvailableLocked() {
+		w.activeModelProbes++
+		probingModelGate = true
+	}
+	w.claimMu.Unlock()
+	if probingModelGate {
+		defer func() {
+			if probingModelGate {
+				w.claimMu.Lock()
+				w.activeModelProbes--
+				w.claimMu.Unlock()
+			}
+		}()
+	}
 
+	var heavyGateErr error
+	heavyGateOpen := probingModelGate && !w.inExtractBackoff()
+	if heavyGateOpen {
+		if _, gateErr := w.expectedDigest(ctx); errors.Is(gateErr, errExtractionPausedModelUnverified) {
+			heavyGateOpen = false
+		} else if gateErr != nil {
+			heavyGateOpen = false
+			heavyGateErr = gateErr
+		}
+	}
+
+	w.claimMu.Lock()
+	if probingModelGate {
+		w.activeModelProbes--
+		probingModelGate = false
+	}
+	excluded := w.allActiveDatasetsSnapshot()
 	now := w.clock()
+	heavyAllowed = w.heavySlotsAvailableLocked()
+	if !heavyAllowed || !heavyGateOpen {
+		if !w.inIngestBackoff() {
+			fastItem, fastErr := w.cfg.Store.ClaimNextFastInboxItemExcludingDatasets(ctx, w.activeIngestDatasetsSnapshot(), allowDeferredQA)
+			if fastErr == nil {
+				return runFastItem(fastItem)
+			}
+			if !errors.Is(fastErr, domain.ErrNotFound) {
+				w.claimMu.Unlock()
+				return false, fastErr
+			}
+		}
+		w.claimMu.Unlock()
+		return false, heavyGateErr
+	}
+
 	flushExcluded := mergeDatasetSets(excluded, w.coolingDatasetsSnapshot())
 	var flushPreferred []string
 	if len(w.preferFlush) > 0 {
@@ -507,9 +785,10 @@ func (w *InboxWorker) ProcessOnce(ctx context.Context) (bool, error) {
 		job, flushErr := w.cfg.Store.ClaimNextSessionFlushInDatasetsAt(ctx, flushPreferred, now)
 		if flushErr == nil {
 			delete(w.preferFlush, job.DatasetID)
-			w.markDatasetActive(job.DatasetID)
+			w.markExtractActive(job.DatasetID)
 			w.claimMu.Unlock()
-			defer w.releaseDataset(job.DatasetID)
+			w.Notify()
+			defer w.releaseExtract(job.DatasetID)
 			return w.finishSessionFlushJob(ctx, job)
 		}
 		if errors.Is(flushErr, domain.ErrNotFound) {
@@ -522,28 +801,41 @@ func (w *InboxWorker) ProcessOnce(ctx context.Context) (bool, error) {
 		}
 	}
 
-	item, err := w.cfg.Store.ClaimNextInboxItemExcludingDatasets(ctx, excluded)
-	if err == nil {
-		if w.preferFlush == nil {
-			w.preferFlush = make(map[string]bool)
+	if !w.inIngestBackoff() {
+		item, err := w.cfg.Store.ClaimNextInboxItemExcludingDatasets(ctx, excluded)
+		if err == nil {
+			if w.preferFlush == nil {
+				w.preferFlush = make(map[string]bool)
+			}
+			w.preferFlush[item.DatasetID] = true
+			fastLane := isFastIngestInboxItem(item, allowDeferredQA)
+			if fastLane {
+				w.markIngestActive(item.DatasetID)
+				w.claimMu.Unlock()
+				defer w.releaseIngest(item.DatasetID)
+			} else {
+				// Heavy inbox items (document / tool_graph / non-deferred capture_qa) serialize
+				// on the extract lane so fast traces/QAs on the same dataset never starve.
+				w.markExtractActive(item.DatasetID)
+				w.claimMu.Unlock()
+				w.Notify()
+				defer w.releaseExtract(item.DatasetID)
+			}
+			return w.finishInboxItem(ctx, item, fastLane)
 		}
-		w.preferFlush[item.DatasetID] = true
-		w.markDatasetActive(item.DatasetID)
-		w.claimMu.Unlock()
-		defer w.releaseDataset(item.DatasetID)
-		return w.finishInboxItem(ctx, item)
-	}
-	if !errors.Is(err, domain.ErrNotFound) {
-		w.claimMu.Unlock()
-		return false, err
+		if !errors.Is(err, domain.ErrNotFound) {
+			w.claimMu.Unlock()
+			return false, err
+		}
 	}
 
 	job, flushErr := w.cfg.Store.ClaimNextSessionFlushExcludingDatasetsAt(ctx, flushExcluded, now)
 	if flushErr == nil {
 		delete(w.preferFlush, job.DatasetID)
-		w.markDatasetActive(job.DatasetID)
+		w.markExtractActive(job.DatasetID)
 		w.claimMu.Unlock()
-		defer w.releaseDataset(job.DatasetID)
+		w.Notify()
+		defer w.releaseExtract(job.DatasetID)
 		return w.finishSessionFlushJob(ctx, job)
 	}
 	w.claimMu.Unlock()
@@ -583,7 +875,12 @@ func (w *InboxWorker) pruneRetention() time.Duration {
 	return 24 * time.Hour
 }
 
-func (w *InboxWorker) finishInboxItem(ctx context.Context, item domain.CaptureInboxItem) (bool, error) {
+func (w *InboxWorker) finishInboxItem(ctx context.Context, item domain.CaptureInboxItem, fastLane bool) (bool, error) {
+	started := time.Now()
+	lane := "heavy"
+	if fastLane {
+		lane = "fast"
+	}
 	if w.cfg.SessionExtractQuietWindow <= 0 &&
 		item.Kind == string(engine.IngestKindCaptureQA) && item.SessionID != "" {
 		var primary inboxPayload
@@ -609,7 +906,7 @@ func (w *InboxWorker) finishInboxItem(ctx context.Context, item domain.CaptureIn
 			}
 		}
 	}
-	err := w.process(ctx, item)
+	cooldownDur, err := w.process(ctx, item, fastLane)
 	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	var pubErr *catalogPublishError
@@ -623,6 +920,8 @@ func (w *InboxWorker) finishInboxItem(ctx context.Context, item domain.CaptureIn
 		if persistErr := w.cfg.Store.CompleteInboxWithCatalogPublishState(finish, item.ID, pubErr.datasetID, pubErr.projectID, status, errText); persistErr != nil {
 			return true, errors.Join(pubErr, persistErr)
 		}
+		log.Printf("gateway inbox finish item=%s lane=%s kind=%s dataset=%s session=%s status=catalog_%s elapsed_ms=%d cooldown_ms=%d",
+			item.ID, lane, item.Kind, item.DatasetID, item.SessionID, status, time.Since(started).Milliseconds(), cooldownDur.Milliseconds())
 		if status == "pending" {
 			return false, nil
 		}
@@ -635,12 +934,17 @@ func (w *InboxWorker) finishInboxItem(ctx context.Context, item domain.CaptureIn
 		if requeueErr := w.cfg.Store.RequeueInboxItem(finish, item.ID); requeueErr != nil {
 			return true, requeueErr
 		}
+		log.Printf("gateway inbox finish item=%s lane=%s kind=%s dataset=%s session=%s status=requeued elapsed_ms=%d",
+			item.ID, lane, item.Kind, item.DatasetID, item.SessionID, time.Since(started).Milliseconds())
 		return false, nil
 	}
 	if err != nil {
-		if persistErr := w.cfg.Store.MarkInboxFailed(finish, item.ID, sanitizeError(err)); persistErr != nil {
+		sanitized := sanitizeError(err)
+		if persistErr := w.cfg.Store.MarkInboxFailed(finish, item.ID, sanitized); persistErr != nil {
 			return true, errors.Join(err, persistErr)
 		}
+		log.Printf("gateway inbox finish item=%s lane=%s kind=%s dataset=%s session=%s status=failed elapsed_ms=%d err=%s",
+			item.ID, lane, item.Kind, item.DatasetID, item.SessionID, time.Since(started).Milliseconds(), sanitized)
 		if w.hasQueuedSessionFlushes() {
 			w.Notify()
 		}
@@ -648,6 +952,10 @@ func (w *InboxWorker) finishInboxItem(ctx context.Context, item domain.CaptureIn
 	}
 	if err := w.cfg.Store.MarkInboxSucceeded(finish, item.ID); err != nil {
 		return true, err
+	}
+	if !fastLane {
+		log.Printf("gateway inbox finish item=%s lane=%s kind=%s dataset=%s session=%s status=succeeded elapsed_ms=%d cooldown_ms=%d",
+			item.ID, lane, item.Kind, item.DatasetID, item.SessionID, time.Since(started).Milliseconds(), cooldownDur.Milliseconds())
 	}
 	if n := w.completedSincePrune.Add(1); n%int64(w.pruneInterval()) == 0 {
 		if _, pruneErr := w.PruneSucceededPayloads(finish, w.pruneRetention()); pruneErr != nil {
@@ -661,32 +969,41 @@ func (w *InboxWorker) finishInboxItem(ctx context.Context, item domain.CaptureIn
 }
 
 func (w *InboxWorker) finishCoalescedSessionQABatch(ctx context.Context, batch []domain.CaptureInboxItem, primary inboxPayload) (bool, error) {
-	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
+	started := time.Now()
+	newFinish := func() (context.Context, context.CancelFunc) {
+		return context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	}
 	requeueAll := func(items []domain.CaptureInboxItem) (bool, error) {
+		finish, cancel := newFinish()
+		defer cancel()
 		var combined error
 		for _, it := range items {
 			combined = errors.Join(combined, w.cfg.Store.RequeueInboxItem(finish, it.ID))
 		}
 		return combined != nil, combined
 	}
+	markFailedOne := func(id, reason string) {
+		finish, cancel := newFinish()
+		defer cancel()
+		_ = w.cfg.Store.MarkInboxFailed(finish, id, reason)
+	}
 
 	ingested := make([]domain.CaptureInboxItem, 0, len(batch))
 	for i, it := range batch {
 		var payload inboxPayload
 		if err := json.Unmarshal([]byte(it.PayloadJSON), &payload); err != nil {
-			_ = w.cfg.Store.MarkInboxFailed(finish, it.ID, sanitizeError(fmt.Errorf("decode inbox: %w", err)))
+			markFailedOne(it.ID, sanitizeError(fmt.Errorf("decode inbox: %w", err)))
 			continue
 		}
 		if len(payload.Content) == 0 || string(payload.Content) == "null" {
-			_ = w.cfg.Store.MarkInboxFailed(finish, it.ID, sanitizeError(errors.New("inbox content missing")))
+			markFailedOne(it.ID, sanitizeError(errors.New("inbox content missing")))
 			continue
 		}
-		if _, _, _, err := w.ingestInboxItem(ctx, it, payload, engine.ExtractModeDefault); err != nil {
+		if _, _, _, err := w.ingestInboxItem(ctx, it, payload, engine.ExtractModeDefault, false); err != nil {
 			if errors.Is(err, errExtractionPausedModelUnverified) || (errors.Is(err, context.Canceled) && w.isStopping()) {
 				return requeueAll(append(ingested, batch[i:]...))
 			}
-			_ = w.cfg.Store.MarkInboxFailed(finish, it.ID, sanitizeError(err))
+			markFailedOne(it.ID, sanitizeError(err))
 			continue
 		}
 		ingested = append(ingested, it)
@@ -702,6 +1019,8 @@ func (w *InboxWorker) finishCoalescedSessionQABatch(ctx context.Context, batch [
 		if errors.Is(err, errExtractionPausedModelUnverified) || (errors.Is(err, context.Canceled) && w.isStopping()) {
 			return requeueAll(ingested)
 		}
+		finish, cancel := newFinish()
+		defer cancel()
 		var combined error
 		for _, it := range ingested {
 			combined = errors.Join(combined, w.cfg.Store.MarkInboxFailed(finish, it.ID, sanitizeError(err)))
@@ -709,6 +1028,7 @@ func (w *InboxWorker) finishCoalescedSessionQABatch(ctx context.Context, batch [
 		return true, combined
 	}
 	head := ingested[0]
+	extractStart := w.clock()
 	extracted, err := w.cfg.Engine.Extract(ctx, engine.ExtractRequest{
 		Scope:               engine.Scope{DatasetID: head.DatasetID, UserID: primary.EngineUserID},
 		DocIDs:              []string{head.SessionID},
@@ -716,25 +1036,36 @@ func (w *InboxWorker) finishCoalescedSessionQABatch(ctx context.Context, batch [
 		OutputLanguage:      w.cfg.OutputLanguage,
 		Mode:                engine.ExtractModeDefault,
 	})
+	extractDur := w.clock().Sub(extractStart)
 	if err != nil {
 		if isRetryableEnginePause(err) {
 			w.advanceExtractBackoff()
+			log.Printf("gateway inbox batch dataset=%s session=%s batch_size=%d status=requeued extract_ms=%d total_ms=%d",
+				head.DatasetID, head.SessionID, len(ingested), extractDur.Milliseconds(), time.Since(started).Milliseconds())
 			return requeueAll(ingested)
 		}
 		if errors.Is(err, context.Canceled) && w.isStopping() {
+			log.Printf("gateway inbox batch dataset=%s session=%s batch_size=%d status=requeued_stopping extract_ms=%d total_ms=%d",
+				head.DatasetID, head.SessionID, len(ingested), extractDur.Milliseconds(), time.Since(started).Milliseconds())
 			return requeueAll(ingested)
 		}
+		finish, cancel := newFinish()
+		defer cancel()
 		errText := sanitizeError(fmt.Errorf("extract inbox: %w", err))
 		var combined error
 		for _, it := range ingested {
 			combined = errors.Join(combined, w.cfg.Store.MarkInboxFailed(finish, it.ID, errText))
 		}
+		log.Printf("gateway inbox batch dataset=%s session=%s batch_size=%d status=failed extract_ms=%d total_ms=%d err=%s",
+			head.DatasetID, head.SessionID, len(ingested), extractDur.Milliseconds(), time.Since(started).Milliseconds(), errText)
 		if w.hasQueuedSessionFlushes() {
 			w.Notify()
 		}
 		return true, combined
 	}
 	if !extracted.OK {
+		finish, cancel := newFinish()
+		defer cancel()
 		errText := sanitizeError(errors.New("engine did not complete extraction"))
 		var combined error
 		for _, it := range ingested {
@@ -743,8 +1074,10 @@ func (w *InboxWorker) finishCoalescedSessionQABatch(ctx context.Context, batch [
 		return true, combined
 	}
 	w.resetExtractBackoff()
-	w.recordDatasetExtract(head.DatasetID)
+	cooldownDur := w.recordDatasetExtract(head.DatasetID, extractDur)
 	if pubErr := w.syncDatasetCatalog(ctx, head.DatasetID); pubErr != nil {
+		finish, cancel := newFinish()
+		defer cancel()
 		status := "failed"
 		errText := sanitizeError(pubErr)
 		if errors.Is(pubErr, context.Canceled) && w.isStopping() {
@@ -759,6 +1092,8 @@ func (w *InboxWorker) finishCoalescedSessionQABatch(ctx context.Context, batch [
 				return true, markErr
 			}
 		}
+		log.Printf("gateway inbox batch dataset=%s session=%s batch_size=%d status=catalog_%s extract_ms=%d cooldown_ms=%d total_ms=%d",
+			head.DatasetID, head.SessionID, len(ingested), status, extractDur.Milliseconds(), cooldownDur.Milliseconds(), time.Since(started).Milliseconds())
 		if status == "pending" {
 			return false, nil
 		}
@@ -767,6 +1102,8 @@ func (w *InboxWorker) finishCoalescedSessionQABatch(ctx context.Context, batch [
 		}
 		return true, nil
 	}
+	finish, cancel := newFinish()
+	defer cancel()
 	for _, it := range ingested {
 		if err := w.cfg.Store.MarkInboxSucceeded(finish, it.ID); err != nil {
 			return true, err
@@ -777,6 +1114,8 @@ func (w *InboxWorker) finishCoalescedSessionQABatch(ctx context.Context, batch [
 			}
 		}
 	}
+	log.Printf("gateway inbox batch dataset=%s session=%s batch_size=%d status=succeeded extract_ms=%d cooldown_ms=%d total_ms=%d",
+		head.DatasetID, head.SessionID, len(ingested), extractDur.Milliseconds(), cooldownDur.Milliseconds(), time.Since(started).Milliseconds())
 	if w.hasQueuedSessionFlushes() {
 		w.Notify()
 	}
@@ -784,7 +1123,10 @@ func (w *InboxWorker) finishCoalescedSessionQABatch(ctx context.Context, batch [
 }
 
 func (w *InboxWorker) finishSessionFlushJob(ctx context.Context, job domain.SessionFlushJob) (bool, error) {
-	err := w.flushSession(ctx, job)
+	started := time.Now()
+	log.Printf("gateway session_flush claim job=%s dataset=%s session=%s attempts=%d first_queued_at=%s",
+		job.ID, job.DatasetID, job.SessionID, job.Attempts, job.FirstQueuedAt)
+	extractDur, cooldownDur, err := w.flushSession(ctx, job)
 	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	var pubErr *catalogPublishError
@@ -799,6 +1141,8 @@ func (w *InboxWorker) finishSessionFlushJob(ctx context.Context, job domain.Sess
 		if persistErr != nil {
 			return true, errors.Join(pubErr, persistErr)
 		}
+		log.Printf("gateway session_flush finish job=%s dataset=%s session=%s status=catalog_%s requeued=%v extract_ms=%d cooldown_ms=%d total_ms=%d",
+			job.ID, job.DatasetID, job.SessionID, status, requeued, extractDur.Milliseconds(), cooldownDur.Milliseconds(), time.Since(started).Milliseconds())
 		if status == "pending" {
 			return false, nil
 		}
@@ -811,13 +1155,18 @@ func (w *InboxWorker) finishSessionFlushJob(ctx context.Context, job domain.Sess
 		if requeueErr := w.cfg.Store.RequeueSessionFlush(finish, job.ID); requeueErr != nil {
 			return true, requeueErr
 		}
+		log.Printf("gateway session_flush finish job=%s dataset=%s session=%s status=requeued extract_ms=%d total_ms=%d",
+			job.ID, job.DatasetID, job.SessionID, extractDur.Milliseconds(), time.Since(started).Milliseconds())
 		return false, nil
 	}
 	if err != nil {
-		requeued, persistErr := w.cfg.Store.MarkSessionFlushFailed(finish, job.ID, sanitizeError(err))
+		sanitized := sanitizeError(err)
+		requeued, persistErr := w.cfg.Store.MarkSessionFlushFailed(finish, job.ID, sanitized)
 		if persistErr != nil {
 			return true, errors.Join(err, persistErr)
 		}
+		log.Printf("gateway session_flush finish job=%s dataset=%s session=%s status=failed requeued=%v extract_ms=%d total_ms=%d err=%s",
+			job.ID, job.DatasetID, job.SessionID, requeued, extractDur.Milliseconds(), time.Since(started).Milliseconds(), sanitized)
 		if requeued {
 			w.Notify()
 		}
@@ -827,13 +1176,15 @@ func (w *InboxWorker) finishSessionFlushJob(ctx context.Context, job domain.Sess
 	if err != nil {
 		return true, err
 	}
+	log.Printf("gateway session_flush finish job=%s dataset=%s session=%s status=succeeded requeued=%v extract_ms=%d cooldown_ms=%d total_ms=%d",
+		job.ID, job.DatasetID, job.SessionID, requeued, extractDur.Milliseconds(), cooldownDur.Milliseconds(), time.Since(started).Milliseconds())
 	if requeued {
 		w.Notify()
 	}
 	return true, nil
 }
 
-func (w *InboxWorker) ingestInboxItem(ctx context.Context, item domain.CaptureInboxItem, payload inboxPayload, mode engine.ExtractMode) (docID, ingestDocID string, alreadySaved bool, err error) {
+func (w *InboxWorker) ingestInboxItem(ctx context.Context, item domain.CaptureInboxItem, payload inboxPayload, mode engine.ExtractMode, fastLane bool) (docID, ingestDocID string, alreadySaved bool, err error) {
 	// Gateway already enforced project ACL before enqueueing; Hook auto-capture and legacy v4 rows
 	// leave EngineUserID empty (owner scope), while trusted MCP fallback sets EngineUserID explicitly.
 	scope := engine.Scope{DatasetID: item.DatasetID, UserID: payload.EngineUserID}
@@ -863,7 +1214,11 @@ func (w *InboxWorker) ingestInboxItem(ctx context.Context, item domain.CaptureIn
 		IdempotencyKey: key, Content: payload.Content, SourceMeta: payload.SourceMeta})
 	if err != nil {
 		if isRetryableEnginePause(err) {
-			w.advanceExtractBackoff()
+			if fastLane {
+				w.advanceIngestBackoff()
+			} else {
+				w.advanceExtractBackoff()
+			}
 			return "", "", false, fmt.Errorf("%w: %v", errExtractionPausedModelUnverified, err)
 		}
 		return "", "", false, fmt.Errorf("ingest inbox: %w", err)
@@ -871,7 +1226,10 @@ func (w *InboxWorker) ingestInboxItem(ctx context.Context, item domain.CaptureIn
 	if !result.OK || result.DocumentID == "" && result.EntryID == "" {
 		return "", "", false, errors.New("engine did not accept inbox item")
 	}
-	w.resetExtractBackoff()
+	w.resetIngestBackoff()
+	if !fastLane {
+		w.resetExtractBackoff()
+	}
 	ingestDocID = result.DocumentID
 	docID = result.DocumentID
 	if docID == "" {
@@ -889,22 +1247,22 @@ func (w *InboxWorker) ingestInboxItem(ctx context.Context, item domain.CaptureIn
 	return docID, ingestDocID, false, nil
 }
 
-func (w *InboxWorker) process(ctx context.Context, item domain.CaptureInboxItem) error {
+func (w *InboxWorker) process(ctx context.Context, item domain.CaptureInboxItem, fastLane bool) (cooldownDur time.Duration, err error) {
 	var payload inboxPayload
 	if err := json.Unmarshal([]byte(item.PayloadJSON), &payload); err != nil {
-		return fmt.Errorf("decode inbox: %w", err)
+		return 0, fmt.Errorf("decode inbox: %w", err)
 	}
 	if len(payload.Content) == 0 || string(payload.Content) == "null" {
-		return errors.New("inbox content missing")
+		return 0, errors.New("inbox content missing")
 	}
 	mode := payload.ExtractMode
 	if mode == "" {
 		mode = engine.ExtractModeDefault
 	}
 	scope := engine.Scope{DatasetID: item.DatasetID, UserID: payload.EngineUserID}
-	docID, ingestDocID, alreadySaved, err := w.ingestInboxItem(ctx, item, payload, mode)
+	docID, ingestDocID, alreadySaved, err := w.ingestInboxItem(ctx, item, payload, mode, fastLane)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	isTraceOnly := item.Kind == string(engine.IngestKindCaptureTrace) && mode == engine.ExtractModeDefault
 	// Owner-scoped auto-captured Q&As defer heavy graph extraction into the per-session
@@ -919,61 +1277,85 @@ func (w *InboxWorker) process(ctx context.Context, item domain.CaptureInboxItem)
 			ctx, item.ProjectID, item.DatasetID, item.SessionID, w.clock(),
 			w.cfg.SessionExtractQuietWindow, w.cfg.SessionExtractMaxWait, w.cfg.SessionExtractBatchSize,
 		); flushErr != nil {
-			return fmt.Errorf("schedule debounced session flush: %w", flushErr)
+			return 0, fmt.Errorf("schedule debounced session flush: %w", flushErr)
 		} else if readyNow {
 			w.Notify()
 		}
 		if err := w.syncDatasetSessions(ctx, item.DatasetID); err != nil {
-			return &catalogPublishError{datasetID: item.DatasetID, projectID: item.ProjectID, err: err}
+			return 0, &catalogPublishError{datasetID: item.DatasetID, projectID: item.ProjectID, err: err}
 		}
-		return nil
+		return 0, nil
 	}
 	if !isTraceOnly {
 		model, err := w.expectedDigest(ctx)
 		if err != nil {
-			return err
+			return 0, err
 		}
 		if !alreadySaved && mode == engine.ExtractModeDefault && ingestDocID == "" && item.SessionID != "" &&
 			item.Kind == string(engine.IngestKindCaptureQA) {
 			docID = item.SessionID
 		}
+		extractStart := w.clock()
 		extracted, err := w.cfg.Engine.Extract(ctx, engine.ExtractRequest{Scope: scope, DocIDs: []string{docID},
 			ExpectedModelDigest: model, OutputLanguage: w.cfg.OutputLanguage, Mode: mode})
+		extractDur := w.clock().Sub(extractStart)
 		if err != nil {
 			if isRetryableEnginePause(err) {
 				w.advanceExtractBackoff()
-				return fmt.Errorf("%w: %v", errExtractionPausedModelUnverified, err)
+				return 0, fmt.Errorf("%w: %v", errExtractionPausedModelUnverified, err)
 			}
-			return fmt.Errorf("extract inbox: %w", err)
+			return 0, fmt.Errorf("extract inbox: %w", err)
 		}
 		if !extracted.OK {
-			return errors.New("engine did not complete extraction")
+			return 0, errors.New("engine did not complete extraction")
 		}
 		w.resetExtractBackoff()
-		w.recordDatasetExtract(item.DatasetID)
+		cooldownDur = w.recordDatasetExtract(item.DatasetID, extractDur)
 	}
 	if isTraceOnly {
 		if err := w.syncDatasetSessions(ctx, item.DatasetID); err != nil {
-			return &catalogPublishError{datasetID: item.DatasetID, projectID: item.ProjectID, err: err}
+			return cooldownDur, &catalogPublishError{datasetID: item.DatasetID, projectID: item.ProjectID, err: err}
 		}
 	} else {
 		if err := w.syncDatasetCatalog(ctx, item.DatasetID); err != nil {
-			return &catalogPublishError{datasetID: item.DatasetID, projectID: item.ProjectID, err: err}
+			return cooldownDur, &catalogPublishError{datasetID: item.DatasetID, projectID: item.ProjectID, err: err}
 		}
 	}
-	return nil
+	return cooldownDur, nil
+}
+
+func (w *InboxWorker) probeModelGateNonBlocking(ctx context.Context) (busy bool, unverified bool) {
+	if w.server == nil {
+		return false, false
+	}
+	if !w.server.generationMu.TryLock() {
+		return true, true
+	}
+	w.server.generationMu.Unlock()
+	if w.server.startupModelError() != "" {
+		return false, true
+	}
+	if hasPending, err := w.server.hasPendingGenerationHandoffs(ctx); err == nil && hasPending {
+		return false, true
+	}
+	return false, false
 }
 
 func isRetryableModelConflict(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, engine.ErrModelDigestMismatch) || errors.Is(err, engine.ErrConflict) {
+	if errors.Is(err, engine.ErrModelDigestMismatch) {
 		return true
 	}
 	var engErr *engine.EngineError
-	if errors.As(err, &engErr) && engErr != nil && engErr.StatusCode == http.StatusConflict {
-		return true
+	if errors.As(err, &engErr) && engErr != nil {
+		switch engErr.Code {
+		case "model_digest_mismatch", "generation_handoff_in_progress", "generation_handoff_busy":
+			return true
+		case "idempotency_key_conflict", "operation_id_conflict", "generation_stop_unconfirmed":
+			return false
+		}
 	}
 	msg := err.Error()
 	return strings.Contains(msg, "generation_handoff_in_progress") ||
@@ -1036,6 +1418,30 @@ func (w *InboxWorker) resetExtractBackoff() {
 	w.extractBackoffNext = time.Time{}
 	w.extractBackoffDur = 0
 	w.extractBackoffMu.Unlock()
+}
+
+func (w *InboxWorker) inIngestBackoff() bool {
+	w.ingestBackoffMu.Lock()
+	defer w.ingestBackoffMu.Unlock()
+	return !w.ingestBackoffNext.IsZero() && time.Now().Before(w.ingestBackoffNext)
+}
+
+func (w *InboxWorker) advanceIngestBackoff() {
+	w.ingestBackoffMu.Lock()
+	defer w.ingestBackoffMu.Unlock()
+	if w.ingestBackoffDur <= 0 {
+		w.ingestBackoffDur = time.Second
+	} else {
+		w.ingestBackoffDur = min(w.ingestBackoffDur*2, 15*time.Second)
+	}
+	w.ingestBackoffNext = time.Now().Add(w.ingestBackoffDur)
+}
+
+func (w *InboxWorker) resetIngestBackoff() {
+	w.ingestBackoffMu.Lock()
+	w.ingestBackoffNext = time.Time{}
+	w.ingestBackoffDur = 0
+	w.ingestBackoffMu.Unlock()
 }
 
 func (w *InboxWorker) expectedDigest(ctx context.Context) (string, error) {

@@ -39,6 +39,13 @@ func (c *ActivityClock) Touch() {
 	c.mu.Unlock()
 }
 
+func (c *ActivityClock) Reset(timeout time.Duration) {
+	c.mu.Lock()
+	c.timeout = timeout
+	c.deadline = time.Now().Add(timeout)
+	c.mu.Unlock()
+}
+
 func (c *ActivityClock) Remaining() time.Duration {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -270,6 +277,15 @@ func (p *IsolatedProcess) groupReaped() bool {
 	select {
 	case <-p.done:
 		return !daemon.ProcessGroupExists(p.PID)
+	default:
+		return false
+	}
+}
+
+func (p *IsolatedProcess) exited() bool {
+	select {
+	case <-p.done:
+		return true
 	default:
 		return false
 	}

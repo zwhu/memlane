@@ -21,8 +21,10 @@ import (
 const (
 	apiPrefix               = "/internal/v1"
 	defaultHTTPTimeout      = 10 * time.Second
+	defaultIngestTimeout    = 60 * time.Second
 	defaultExtractTimeout   = 30 * time.Minute
 	maxRunnerResponseBytes  = 2 << 20
+	maxGraphResponseBytes   = 8 << 20
 	maxRunnerErrorBytes       = 4096
 	maxInternalTokenBytes     = 4096
 	modelDigestMismatchCode   = "model_digest_mismatch"
@@ -36,6 +38,7 @@ type client struct {
 	origin      string
 	tokenFile   string
 	http        *http.Client
+	ingestHTTP  *http.Client
 	extractHTTP *http.Client
 }
 
@@ -52,13 +55,16 @@ func newClient(cfg Config) (*client, error) {
 	if timeout <= 0 {
 		timeout = defaultHTTPTimeout
 	}
+	ingestTimeout := max(timeout, defaultIngestTimeout)
 	extractTimeout := cfg.ExtractTimeout
 	if extractTimeout <= 0 {
 		extractTimeout = defaultExtractTimeout
 	}
 	return &client{
 		origin: origin, tokenFile: cfg.TokenFile,
-		http: daemon.NewLoopbackClient(timeout), extractHTTP: daemon.NewLoopbackClient(extractTimeout),
+		http:        daemon.NewLoopbackClient(timeout),
+		ingestHTTP:  daemon.NewLoopbackClient(ingestTimeout),
+		extractHTTP: daemon.NewLoopbackClient(extractTimeout),
 	}, nil
 }
 
@@ -131,8 +137,11 @@ func (c *client) request(ctx context.Context, method, path string, query url.Val
 	}
 
 	httpClient := c.http
-	if path == "/extract" || path == "/model/apply" || path == "/code-index" {
+	switch path {
+	case "/extract", "/model/apply", "/code-index":
 		httpClient = c.extractHTTP
+	case "/ingest":
+		httpClient = c.ingestHTTP
 	}
 	resp, err := httpClient.Do(req)
 	if err != nil {
@@ -149,14 +158,18 @@ func (c *client) request(ctx context.Context, method, path string, query url.Val
 	if result == nil {
 		return nil
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxRunnerResponseBytes+1))
+	limitBytes := int64(maxRunnerResponseBytes)
+	if path == "/graph" {
+		limitBytes = maxGraphResponseBytes
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, limitBytes+1))
 	if err != nil {
 		if isTimeoutError(err) {
 			return runnerTimeout(path, err)
 		}
 		return runnerUnavailable("read engine response", err)
 	}
-	if len(data) > maxRunnerResponseBytes {
+	if int64(len(data)) > limitBytes {
 		return runnerUnavailable("engine response exceeds size limit", nil)
 	}
 	if err := json.Unmarshal(data, result); err != nil {
@@ -211,8 +224,23 @@ func runnerStatusError(resp *http.Response) error {
 		}
 	case http.StatusConflict:
 		code, cause = "conflict", engine.ErrConflict
-		if responseContainsCode(resp.Body, modelDigestMismatchCode) {
-			code, cause = modelDigestMismatchCode, engine.ErrModelDigestMismatch
+		if data, err := io.ReadAll(io.LimitReader(resp.Body, maxRunnerErrorBytes+1)); err == nil && len(data) <= maxRunnerErrorBytes {
+			if responseContainsCode(bytes.NewReader(data), modelDigestMismatchCode) {
+				code, cause = modelDigestMismatchCode, engine.ErrModelDigestMismatch
+			} else {
+				for _, candidate := range []string{
+					"idempotency_key_conflict",
+					"generation_handoff_in_progress",
+					"generation_handoff_busy",
+					"operation_id_conflict",
+					"generation_stop_unconfirmed",
+				} {
+					if exactJSONErrorCode(bytes.NewReader(data), candidate) {
+						code = candidate
+						break
+					}
+				}
+			}
 		}
 	case http.StatusInternalServerError:
 		code, cause = engineInternalErrorCode, engine.ErrInternal

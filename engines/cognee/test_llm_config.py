@@ -66,10 +66,13 @@ class LLMConfigTests(unittest.TestCase):
 
     def test_flat_agent_bridge_defaults_and_explicit_overrides(self):
         config = {'mode': 'agent_bridge', 'bridge_kind': 'codex', 'model': 'gpt-5'}
-        expected = {**DEFAULTS, 'LLM_PROVIDER': 'openai', 'LLM_MODEL': 'openai/gpt-5', 'CHUNKS_PER_BATCH': '2'}
+        expected = {**DEFAULTS, 'LLM_PROVIDER': 'openai', 'LLM_MODEL': 'openai/gpt-5', 'CHUNKS_PER_BATCH': '4'}
         self.assertEqual(environment_from_generation_config(config), expected)
+        self.assertEqual(environment_from_generation_config({**config, 'max_concurrent_requests': 6}),
+                         {**expected, 'CHUNKS_PER_BATCH': '6'})
         self.assertEqual(environment_from_generation_config({
-            **config, 'provider': 'custom', 'chunks_per_batch': 3, 'structured_output_framework': 'instructor',
+            **config, 'provider': 'custom', 'max_concurrent_requests': 6,
+            'chunks_per_batch': 3, 'structured_output_framework': 'instructor',
         }), {**expected, 'CHUNKS_PER_BATCH': 3, 'STRUCTURED_OUTPUT_FRAMEWORK': 'instructor'})
 
     def test_ollama_keeps_explicit_key_and_base(self):

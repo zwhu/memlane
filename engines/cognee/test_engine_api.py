@@ -13,7 +13,9 @@ import httpx
 from pydantic import BaseModel
 
 from engines.cognee import PolicyError
-from engines.cognee.engine_api import CogneeBackend, Extract, Ingest, Scope, Search, SearchFilters, install_engine_api
+from engines.cognee.engine_api import (
+    CogneeBackend, Extract, Ingest, Scope, Search, SearchFilters, SourceMeta, ToolGraphPreview, install_engine_api,
+)
 from engines.cognee.handoff import ModelHandoffController
 from engines.cognee.language_egress import current_output_language, set_default_language
 from engines.cognee.runner import SetupOnlyMiddleware
@@ -61,7 +63,15 @@ class Backend:
         return {'deleted': True}
 
     async def graph(self, dataset_id, filter_text):
-        return {'nodes': [{'id': dataset_id, 'label': filter_text}], 'edges': []}
+        return {'nodes': [{'id': dataset_id, 'label': filter_text}], 'edges': [], 'color_maps': {'entity_type': {'Entity': '#2563eb'}}}
+
+    async def preview_tool_graph(self, payload):
+        sids = [s for s in payload.session_ids if s]
+        return {
+            'session_count': len(sids),
+            'tool_steps': len(sids) * 2,
+            'sessions': [{'session_id': s, 'total': 2, 'persisted': 0, 'pending': 2} for s in sids],
+        }
 
     async def ensure_dataset(self, name):
         return {'id': 'ds-ensured', 'name': name, 'created_at': '2026-11-27T00:00:00Z'}
@@ -806,7 +816,18 @@ class CogneeBackendTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(reply_err['graph_context'])
         self.assertTrue(any('cache down' in line for line in logs.output))
 
+    @staticmethod
+    def _empty_session_manager():
+        class _EmptySM:
+            is_available = True
+            async def get_session(self, **_kwargs):
+                return []
+            async def get_session_context_entries(self, **_kwargs):
+                return []
+        return _EmptySM()
+
     async def test_extract_includes_unique_improve_stage_data_ids(self):
+        user_with_id = SimpleNamespace(id=uuid4())
         doc, lesson, session = (str(uuid4()) for _ in range(3))
         document_run = SimpleNamespace(data_ids=[doc], pipeline_run_id='cognify')
         stages = [
@@ -814,11 +835,360 @@ class CogneeBackendTests(unittest.IsolatedAsyncioTestCase):
             SimpleNamespace(run=SimpleNamespace(data_ids=[doc, lesson, lesson], pipeline_run_id='improve')),
             SimpleNamespace(run=SimpleNamespace(pipeline_run_id='finalize')),
         ]
-        with (patch.object(self.backend, '_find_data', new_callable=AsyncMock, side_effect=[True, None]),
-              patch('cognee.cognify', return_value=document_run),
-              patch('cognee.improve', return_value=SimpleNamespace(status='completed', stages=stages))):
+        with (patch.object(self.backend, '_dataset', return_value=(user_with_id, self.dataset)),
+              patch.object(self.backend, '_find_data', new_callable=AsyncMock, side_effect=[True, None]),
+              patch('cognee.infrastructure.session.get_session_manager.get_session_manager', return_value=self._empty_session_manager()),
+              patch('cognee.cognify', new_callable=AsyncMock, return_value=document_run) as cognify,
+              patch('cognee.improve', new_callable=AsyncMock, return_value=SimpleNamespace(status='completed', stages=stages))):
             result = await self.backend.extract(Extract(scope=self.scope, doc_ids=[doc, session]))
         self.assertEqual(result, {'touched_doc_ids': [doc, session, lesson], 'pipeline_run_id': 'cognify'})
+        self.assertEqual(cognify.await_args.kwargs['data_per_batch'], 1)
+
+    async def test_extract_never_auto_deletes_session_docs_and_batches_improve(self):
+        user_with_id = SimpleNamespace(id=uuid4())
+        with (patch.object(self.backend, '_dataset', return_value=(user_with_id, self.dataset)),
+              patch.object(self.backend, '_find_data', new_callable=AsyncMock, return_value=None),
+              patch('cognee.infrastructure.session.get_session_manager.get_session_manager', return_value=self._empty_session_manager()),
+              patch('cognee.datasets.delete_data', new_callable=AsyncMock) as delete_data,
+              patch('cognee.cognify', new_callable=AsyncMock) as cognify,
+              patch('cognee.improve', new_callable=AsyncMock, return_value=SimpleNamespace(status='completed', stages=[])) as improve):
+            reply = await self.backend.extract(Extract(scope=self.scope, doc_ids=['s1', 's2']))
+        delete_data.assert_not_awaited()
+        cognify.assert_not_awaited()
+        improve.assert_awaited_once_with(dataset=self.dataset, user=user_with_id, session_ids=['s1', 's2'], run_in_background=False)
+        self.assertEqual(reply['touched_doc_ids'], ['s1', 's2'])
+
+    async def test_ingest_durable_idempotency_across_restarts_qa_and_trace(self):
+        import tempfile
+        from cognee.infrastructure.databases.cache.sql.SqlCacheAdapter import SqlCacheAdapter
+        from cognee.infrastructure.session.session_manager import SessionManager
+        from cognee.memory import QAEntry, TraceEntry
+        from engines.cognee.engine_api import SourceMeta
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            adapter = SqlCacheAdapter(f'sqlite+aiosqlite:///{tmpdir}/idem_cache.db')
+            sm = SessionManager(cache_engine=adapter)
+            user_with_id = SimpleNamespace(id=uuid4())
+            remember_calls = []
+
+            async def real_session_remember(entry, dataset_id, user, session_id, node_set=None):
+                remember_calls.append(entry)
+                if isinstance(entry, QAEntry):
+                    eid = await sm.add_qa(user_id=str(user.id), question=entry.question, context=entry.context,
+                                          answer=entry.answer, session_id=session_id)
+                else:
+                    assert isinstance(entry, TraceEntry)
+                    eid = await sm.add_agent_trace_step(
+                        user_id=str(user.id), session_id=session_id, origin_function=entry.origin_function,
+                        status=entry.status, memory_query=entry.memory_query, memory_context=entry.memory_context,
+                        method_params=entry.method_params, method_return_value=entry.method_return_value,
+                        error_message=entry.error_message, generate_feedback_with_llm=False,
+                    )
+                return SimpleNamespace(status='session_stored', entry_id=eid)
+
+            big_params = {f'k{i:02d}': f'v{i:02d}' for i in range(25)}
+            try:
+                with (patch.object(self.backend, '_dataset', new_callable=AsyncMock, return_value=(user_with_id, self.dataset)),
+                      patch('cognee.infrastructure.session.get_session_manager.get_session_manager', return_value=sm),
+                      patch('cognee.remember', side_effect=real_session_remember)):
+                    # 1. QA durable idempotency (3x replay -> 1 row in real SqlCacheAdapter).
+                    qa_payload = Ingest(
+                        scope=self.scope, kind='capture_qa', idempotency_key='idem-qa-1',
+                        content={'question': 'Q1', 'answer': 'A1', 'context': {'date': '2026-11-28'}},
+                        source_meta=SourceMeta(session_id='sess-idem'),
+                    )
+                    qa_res = [await self.backend.ingest(qa_payload, dict(qa_payload.content)) for _ in range(3)]
+                    self.assertEqual(len({r['entry_id'] for r in qa_res}), 1)
+                    self.assertEqual([r.get('deduplicated', False) for r in qa_res], [False, True, True])
+                    qa_id = qa_res[0]['entry_id']
+
+                    # 2. Trace with 25 top-level method_params keys (exceeds MAX_TRACE_CONTAINER_ITEMS=20)
+                    # AND a 1,560-char escaped multi-line JSON memory_context (exceeds MAX_SERIALIZED_VALUE_LENGTH=1000):
+                    # serialized JSON length stays <= 1000 so Cognee truncate_text NEVER truncates the marker!
+                    from engines.cognee.engine_api import _extract_capture_marker
+                    escaped_ctx = ('{"line":"a\\\\b\\n\\"quoted\\""}\n' * 60)
+                    self.assertGreaterEqual(len(escaped_ctx), 1540)
+                    trace_payload = Ingest(
+                        scope=self.scope, kind='capture_trace', idempotency_key='idem-trace-25',
+                        content={'origin_function': 'BigTool', 'method_params': dict(big_params),
+                                 'memory_context': escaped_ctx, 'generate_feedback_with_llm': False},
+                        source_meta=SourceMeta(session_id='sess-idem'),
+                    )
+                    tr_res = [await self.backend.ingest(trace_payload, dict(trace_payload.content)) for _ in range(3)]
+                    self.assertEqual(len({r['entry_id'] for r in tr_res}), 1)
+                    self.assertEqual([r.get('deduplicated', False) for r in tr_res], [False, True, True])
+                    trace_id = tr_res[0]['entry_id']
+                    stored_traces = await sm.get_agent_trace_session(user_id=str(user_with_id.id), session_id='sess-idem')
+                    self.assertEqual(len(stored_traces), 1)
+                    self.assertNotIn('_memlane_capture', stored_traces[0].method_params)
+                    self.assertEqual(len(stored_traces[0].method_params), 20)
+                    self.assertLessEqual(len(stored_traces[0].memory_context), 1000)
+                    self.assertIsNotNone(_extract_capture_marker(stored_traces[0].memory_context))
+
+                    # 3. Same idempotency_key in a DIFFERENT session stores a separate entry (no cross-session collision).
+                    other_sess_trace = Ingest(
+                        scope=self.scope, kind='capture_trace', idempotency_key='idem-trace-25',
+                        content={'origin_function': 'BigTool', 'method_params': dict(big_params), 'generate_feedback_with_llm': False},
+                        source_meta=SourceMeta(session_id='sess-other'),
+                    )
+                    other_res = await self.backend.ingest(other_sess_trace, dict(other_sess_trace.content))
+                    self.assertFalse(other_res.get('deduplicated', False))
+                    self.assertNotEqual(other_res['entry_id'], trace_id)
+                    self.assertEqual(len(remember_calls), 3)
+
+                    # 4. Simulated runner restart (fresh FastAPI app + empty in-memory receipts):
+                    # BOTH QA and 25-key trace replay deduplicate and reject changed payloads with 409!
+                    fresh_app = FastAPI()
+                    handoff = ModelHandoffController(factory=dict, background=lambda: ())
+                    install_engine_api(fresh_app, handoff=handoff, store_path='/isolated/store', token='local-secret', backend=self.backend)
+                    async with httpx.AsyncClient(transport=httpx.ASGITransport(fresh_app), base_url='http://runner/internal/v1/',
+                                                 headers={'Authorization': 'Bearer local-secret'}) as client:
+                        qa_replay = await client.post('ingest', json={
+                            'scope': self.scope.model_dump(), 'kind': 'capture_qa', 'idempotency_key': 'idem-qa-1',
+                            'content': {'question': 'Q1', 'answer': 'A1', 'context': {'date': '2026-11-28'}},
+                            'source_meta': {'session_id': 'sess-idem'},
+                        })
+                        self.assertEqual((qa_replay.status_code, qa_replay.json()['entry_id'], qa_replay.json()['deduplicated']),
+                                         (200, qa_id, True))
+
+                        tr_replay = await client.post('ingest', json={
+                            'scope': self.scope.model_dump(), 'kind': 'capture_trace', 'idempotency_key': 'idem-trace-25',
+                            'content': {'origin_function': 'BigTool', 'method_params': dict(big_params),
+                                        'memory_context': escaped_ctx, 'generate_feedback_with_llm': False},
+                            'source_meta': {'session_id': 'sess-idem'},
+                        })
+                        self.assertEqual((tr_replay.status_code, tr_replay.json()['entry_id'], tr_replay.json()['deduplicated']),
+                                         (200, trace_id, True))
+
+                        tr_conflict = await client.post('ingest', json={
+                            'scope': self.scope.model_dump(), 'kind': 'capture_trace', 'idempotency_key': 'idem-trace-25',
+                            'content': {'origin_function': 'BigTool', 'method_params': {**big_params, 'k00': 'CHANGED'},
+                                        'memory_context': escaped_ctx, 'generate_feedback_with_llm': False},
+                            'source_meta': {'session_id': 'sess-idem'},
+                        })
+                        self.assertEqual((tr_conflict.status_code, tr_conflict.json()['detail']), (409, 'idempotency_key_conflict'))
+
+                        # Cross-session same key in-memory on the fresh HTTP app also stays isolated.
+                        cross_sess = await client.post('ingest', json={
+                            'scope': self.scope.model_dump(), 'kind': 'capture_trace', 'idempotency_key': 'idem-trace-25',
+                            'content': {'origin_function': 'BigTool', 'method_params': {'k00': 'different'},
+                                        'generate_feedback_with_llm': False},
+                            'source_meta': {'session_id': 'sess-third'},
+                        })
+                        self.assertEqual(cross_sess.status_code, 200)
+                        self.assertFalse(cross_sess.json()['deduplicated'])
+                    self.assertEqual(len(remember_calls), 4)
+            finally:
+                await adapter.engine.dispose()
+
+    async def test_ingest_ten_plus_traces_invokes_zero_llm_while_improve_retains_extract_agent_context(self):
+        import tempfile
+        from cognee.context_global_variables import llm_config as llm_ctx
+        from cognee.infrastructure.databases.cache.sql.SqlCacheAdapter import SqlCacheAdapter
+        from cognee.infrastructure.session.session_manager import SessionManager
+        from cognee.modules.improve.stages import ExtractAgentContextStage
+        from engines.cognee.engine_api import SourceMeta
+        from engines.cognee.llm_config import native_llm_configuration
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            adapter = SqlCacheAdapter(f'sqlite+aiosqlite:///{tmpdir}/trace_zero_llm.db')
+            sm = SessionManager(cache_engine=adapter)
+            user_with_id = SimpleNamespace(id=uuid4())
+
+            try:
+                for provider_name, cfg in (
+                    ('openai', native_llm_configuration({'LLM_PROVIDER': 'openai', 'LLM_API_KEY': 'sk-live-test'})),
+                    ('ollama', native_llm_configuration({
+                        'LLM_PROVIDER': 'ollama', 'LLM_MODEL': 'ollama_chat/qwen2.5',
+                        'LLM_ENDPOINT': 'http://127.0.0.1:11434/v1', 'LLM_API_KEY': 'ollama',
+                    })),
+                ):
+                    with self.subTest(provider=provider_name):
+                        tok = llm_ctx.set(cfg)
+                        try:
+                            with (patch.dict(os.environ, {'CACHING': 'true', 'AUTO_FEEDBACK': 'true'}, clear=False),
+                                  patch.object(self.backend, '_dataset', new_callable=AsyncMock, return_value=(user_with_id, self.dataset)),
+                                  patch('cognee.infrastructure.session.get_session_manager.get_session_manager', return_value=sm),
+                                  patch('cognee.api.v1.remember.remember._resolve_entry_dataset',
+                                        new_callable=AsyncMock,
+                                        return_value=(user_with_id, SimpleNamespace(id=self.dataset, name='project'), True)),
+                                  patch('cognee.modules.session_lifecycle.metrics.ensure_and_touch_session',
+                                        new_callable=AsyncMock),
+                                  patch('cognee.infrastructure.llm.LLMGateway.LLMGateway.acreate_structured_output',
+                                        new_callable=AsyncMock, side_effect=AssertionError('LLM invoked during fast trace ingest!')) as llm_call):
+                                for i in range(12):
+                                    payload = Ingest(
+                                        scope=self.scope, kind='capture_trace', idempotency_key=f'tr-{provider_name}-{i}',
+                                        content={'origin_function': 'Read', 'status': 'success',
+                                                 'method_params': {'idx': i}, 'generate_feedback_with_llm': False},
+                                        source_meta=SourceMeta(session_id=f'sess-12-{provider_name}'),
+                                    )
+                                    res = await self.backend.ingest(payload, dict(payload.content))
+                                    self.assertTrue(res['entry_id'])
+                                llm_call.assert_not_awaited()
+                                # Outside ingest(), explicit improve()'s ExtractAgentContextStage gate stays open!
+                                self.assertIsNone(ExtractAgentContextStage().gate(SimpleNamespace()))
+                        finally:
+                            llm_ctx.reset(tok)
+            finally:
+                await adapter.engine.dispose()
+
+    async def test_extract_dual_watermark_convergence_and_half_completed_recovery(self):
+        user_with_id = SimpleNamespace(id=uuid4())
+        entry1, entry_late = SimpleNamespace(id='ctx-1'), SimpleNamespace(id='ctx-late')
+        state = {'qa_wm': 2, 'distilled': set(), 'ctx_rows': [entry1], 'ctx_err': False, 'fail_sid': None}
+
+        class FakeWatermarkSM:
+            is_available = True
+            async def get_session(self, user_id, session_id, formatted=False):
+                if session_id == state['fail_sid']:
+                    raise RuntimeError('cache busy')
+                return [SimpleNamespace(question='q1', answer='a1'), SimpleNamespace(question='q2', answer='a2')]
+            async def get_session_context_entries(self, user_id, session_id, raise_on_error=False):
+                if state['ctx_err']:
+                    if raise_on_error:
+                        raise RuntimeError('context cache unreadable')
+                    return []
+                return list(state['ctx_rows'])
+
+        fake_sm = FakeWatermarkSM()
+        fake_wm = SimpleNamespace(read_count=AsyncMock(side_effect=lambda *_: state['qa_wm']))
+        with (patch.object(self.backend, '_dataset', new_callable=AsyncMock, return_value=(user_with_id, self.dataset)),
+              patch.object(self.backend, '_find_data', new_callable=AsyncMock, return_value=None),
+              patch('cognee.infrastructure.session.get_session_manager.get_session_manager', return_value=fake_sm),
+              patch('cognee.infrastructure.session.session_persist_watermark.SESSION_PERSIST_WATERMARK', fake_wm),
+              patch('cognee.infrastructure.session.session_context_builder.coerce_active_context_entries', side_effect=lambda rows: rows),
+              patch('cognee.modules.session_distillation.distill.is_entry_distillable', return_value=True),
+              patch('cognee.infrastructure.session.session_persist_watermark.get_distilled_entry_ids',
+                    new_callable=AsyncMock, side_effect=lambda *_: set(state['distilled']))):
+            # 1. QA watermark flat (2/2) while distill watermark missing pre-run ctx-1 -> 503.
+            with patch('cognee.improve', new_callable=AsyncMock, return_value=SimpleNamespace(status='completed', stages=[])):
+                with self.assertRaisesRegex(PolicyError, 'official_extract_failed') as caught:
+                    await self.backend.extract(Extract(scope=self.scope, doc_ids=['sess-half']))
+                self.assertEqual(caught.exception.status, 503)
+
+            # 2. Stage 4 generates a new distillable entry (pre-run had none), while Stage 5 fails open
+            # leaving it undistilled -> MUST fail closed with 503; succeeds only once distilled!
+            state['ctx_rows'] = []
+            state['distilled'] = set()
+
+            async def improve_stage4_adds_but_stage5_fails_open(**_kwargs):
+                state['ctx_rows'].append(entry_late)
+                return SimpleNamespace(status='completed', stages=[])
+
+            with patch('cognee.improve', side_effect=improve_stage4_adds_but_stage5_fails_open):
+                with self.assertRaisesRegex(PolicyError, 'official_extract_failed') as caught_s4:
+                    await self.backend.extract(Extract(scope=self.scope, doc_ids=['sess-half']))
+                self.assertEqual(caught_s4.exception.status, 503)
+
+            async def improve_seals_all(**_kwargs):
+                state['distilled'].add('ctx-late')
+                return SimpleNamespace(status='completed', stages=[])
+
+            with patch('cognee.improve', side_effect=improve_seals_all):
+                ok = await self.backend.extract(Extract(scope=self.scope, doc_ids=['sess-half']))
+            self.assertEqual(ok['touched_doc_ids'], ['sess-half'])
+
+            # 3. Cache read failure during verification MUST fail closed with 503 (raise_on_error=True), never fail-open 200!
+            async def improve_then_break_cache(**_kwargs):
+                state['ctx_err'] = True
+                return SimpleNamespace(status='completed', stages=[])
+
+            state['ctx_rows'] = [entry1]
+            state['distilled'] = {'ctx-1'}
+            with patch('cognee.improve', side_effect=improve_then_break_cache):
+                with self.assertRaisesRegex(PolicyError, 'official_extract_failed') as caught_err:
+                    await self.backend.extract(Extract(scope=self.scope, doc_ids=['sess-half']))
+                self.assertEqual(caught_err.exception.status, 503)
+
+            # 4. Single-session snapshot error preserves sibling session targets and fails closed with 503.
+            state['ctx_err'] = False
+            state['fail_sid'] = 'sess-bad'
+            qa_targets, _, read_errors = await self.backend._snapshot_session_targets(user_with_id, ['sess-ok', 'sess-bad'])
+            self.assertEqual(qa_targets, {'sess-ok': 2})
+            self.assertEqual(read_errors, {'sess-bad'})
+            with patch('cognee.improve', new_callable=AsyncMock, return_value=SimpleNamespace(status='completed', stages=[])):
+                with self.assertRaisesRegex(PolicyError, 'official_extract_failed'):
+                    await self.backend.extract(Extract(scope=self.scope, doc_ids=['sess-ok', 'sess-bad']))
+
+            # 5. Silent persist_session_qa failure (qa_wm < pre_qa_count despite completed status) -> 503.
+            state['fail_sid'] = None
+            state['qa_wm'] = 1
+            with patch('cognee.improve', new_callable=AsyncMock, return_value=SimpleNamespace(status='completed', stages=[])):
+                with self.assertRaisesRegex(PolicyError, 'official_extract_failed') as caught2:
+                    await self.backend.extract(Extract(scope=self.scope, doc_ids=['sess-half']))
+                self.assertEqual(caught2.exception.status, 503)
+
+        # 6. Unavailable session manager (sm is None) MUST fail closed with 503, never fail-open 200!
+        with (patch.object(self.backend, '_dataset', new_callable=AsyncMock, return_value=(user_with_id, self.dataset)),
+              patch.object(self.backend, '_find_data', new_callable=AsyncMock, return_value=None),
+              patch('cognee.infrastructure.session.get_session_manager.get_session_manager',
+                    return_value=SimpleNamespace(is_available=False)),
+              patch('cognee.improve', new_callable=AsyncMock, return_value=SimpleNamespace(status='completed', stages=[]))):
+            with self.assertRaisesRegex(PolicyError, 'official_extract_failed') as caught_unavail:
+                await self.backend.extract(Extract(scope=self.scope, doc_ids=['sess-half']))
+            self.assertEqual(caught_unavail.exception.status, 503)
+
+    async def test_graph_uses_official_visualizer_compact_accumulator_and_color_maps(self):
+        long_desc = 'D' * 500
+        nodes_data = [
+            ('ent-1', {
+                'name': 'Gateway', 'type': 'Entity', 'entity_type': 'Service',
+                'description': long_desc, 'document_id': 'doc-1', 'text': 'HUGE_TEXT' * 500,
+                'belongs_to_set': ['backend'],
+            }),
+            ('ent-1', {'name': 'Gateway', 'type': 'Entity', 'entity_type': 'Service'}),
+            ('ent-2', {'name': 'SQLite', 'type': 'Entity', 'entity_type': 'Database', 'data_id': 'data-2'}),
+            ('chunk-1', {'name': 'chunk-1', 'type': 'DocumentChunk', 'text': 'RAW_CHUNK_BODY' * 200}),
+        ]
+        edges_data = [
+            ('ent-1', 'ent-2', 'uses', {}),
+            ('ent-1', 'missing-node', 'dangling', {}),
+            ('chunk-1', 'ent-1', 'contains', {}),
+        ]
+        with patch('cognee.api.v1.visualize.visualize.fetch_visualization_data',
+                   new_callable=AsyncMock, return_value=((nodes_data, edges_data), {'total_nodes': 3})) as fetch_vis:
+            reply = await self.backend.graph(str(self.dataset), '  gateway  ')
+        fetch_vis.assert_awaited_once_with(
+            user=self.user, dataset=self.dataset, query='gateway', max_nodes=500, include_session_events=False)
+        node_ids = [n['id'] for n in reply['nodes']]
+        self.assertEqual(len(node_ids), len(set(node_ids)))
+        self.assertIn('ent-1', node_ids)
+        self.assertIn('ent-2', node_ids)
+        ent1 = next(n for n in reply['nodes'] if n['id'] == 'ent-1')
+        self.assertEqual(ent1['label'], 'Gateway')
+        self.assertEqual(ent1['properties']['stage'], 'entity')
+        self.assertEqual(ent1['properties']['document_id'], 'doc-1')
+        self.assertEqual(len(ent1['properties']['description']), 400)
+        self.assertNotIn('text', ent1['properties'])
+        self.assertIn('importance', ent1['properties'])
+        edge_pairs = {(e['source'], e['target']) for e in reply['edges']}
+        self.assertIn(('ent-1', 'ent-2'), edge_pairs)
+        self.assertNotIn(('ent-1', 'missing-node'), edge_pairs)
+        uses_edge = next(e for e in reply['edges'] if e['source'] == 'ent-1' and e['target'] == 'ent-2')
+        self.assertEqual(uses_edge['properties']['edge_class'], 'semantic')
+        self.assertIsInstance(reply['color_maps'], dict)
+        self.assertTrue(reply['color_maps'])
+
+    async def test_preview_tool_graph_computes_pending_and_handles_watermark_reset(self):
+        with patch('engines.cognee.engine_api.read_trace_watermarks', new_callable=AsyncMock) as read_wm:
+            empty = await self.backend.preview_tool_graph(ToolGraphPreview(scope=self.scope, session_ids=['  ', '']))
+        self.assertEqual(empty, {'session_count': 0, 'tool_steps': 0, 'sessions': []})
+        read_wm.assert_not_awaited()
+
+        with patch('engines.cognee.engine_api.read_trace_watermarks', new_callable=AsyncMock,
+                   return_value={'s-new': (5, 2), 's-done': (3, 3), 's-reset': (2, 5)}) as read_wm:
+            reply = await self.backend.preview_tool_graph(
+                ToolGraphPreview(scope=self.scope, session_ids=['s-new', 's-done', 's-reset']))
+        read_wm.assert_awaited_once_with(self.user, ['s-new', 's-done', 's-reset'])
+        self.assertEqual(reply, {
+            'session_count': 2,
+            'tool_steps': 5,
+            'sessions': [
+                {'session_id': 's-new', 'total': 5, 'persisted': 2, 'pending': 3},
+                {'session_id': 's-reset', 'total': 2, 'persisted': 0, 'pending': 2},
+            ],
+        })
 
 
 class EngineAPITests(unittest.IsolatedAsyncioTestCase):
@@ -883,6 +1253,17 @@ class EngineAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.backend.received), 1)
         conflict = await self.client.post('ingest', json={**document, 'content': 'changed'})
         self.assertEqual((conflict.status_code, conflict.json()['detail']), (409, 'idempotency_key_conflict'))
+        # Document idempotency is scoped to (dataset, user, kind, key) and ignores session_id.
+        doc_s1 = await self.client.post('ingest', json={
+            'kind': 'document', 'content': 'doc-a', 'scope': self.scope,
+            'idempotency_key': 'doc-cross-sess', 'source_meta': {'session_id': 's-doc-1'},
+        })
+        self.assertEqual((doc_s1.status_code, doc_s1.json()['deduplicated']), (200, False))
+        doc_s2_conflict = await self.client.post('ingest', json={
+            'kind': 'document', 'content': 'doc-b', 'scope': self.scope,
+            'idempotency_key': 'doc-cross-sess', 'source_meta': {'session_id': 's-doc-2'},
+        })
+        self.assertEqual((doc_s2_conflict.status_code, doc_s2_conflict.json()['detail']), (409, 'idempotency_key_conflict'))
 
         qa = {'scope': self.scope, 'kind': 'capture_qa', 'content': {'question': 'Q', 'answer': 'A', 'context': 'note'}}
         for source, day in (({'context_date': '2026-11-26'}, '2026-11-26'), ({}, date.today().isoformat())):
@@ -890,11 +1271,19 @@ class EngineAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.backend.received[-1][1]['context'], {'date': day, 'text': 'note'})
 
         trace = {'scope': self.scope, 'kind': 'capture_trace', 'idempotency_key': 'trace',
+                 'source_meta': {'session_id': 's-a'},
                  'content': {'origin_function': 'check', 'generate_feedback_with_llm': True}}
         self.assertEqual((await self.client.post('ingest', json=trace)).status_code, 422)
         trace['content']['generate_feedback_with_llm'] = False
         self.assertEqual((await self.client.post('ingest', json=trace)).status_code, 200)
-        self.assertIn('_memlane_capture', self.backend.received[-1][1]['method_params'])
+        self.assertIn('_memlane_capture', self.backend.received[-1][1]['memory_context'])
+        self.assertNotIn('method_params', self.backend.received[-1][1])
+        # Same idempotency_key in a different session is NOT deduplicated or conflicted.
+        other_trace = {**trace, 'source_meta': {'session_id': 's-b'},
+                       'content': {'origin_function': 'other', 'generate_feedback_with_llm': False}}
+        other_resp = await self.client.post('ingest', json=other_trace)
+        self.assertEqual(other_resp.status_code, 200)
+        self.assertFalse(other_resp.json()['deduplicated'])
 
     async def test_capture_qa_context_date_precedence(self):
         await self.apply()
@@ -938,7 +1327,18 @@ class EngineAPITests(unittest.IsolatedAsyncioTestCase):
                          {'ok': True, 'deleted': True, 'item_id': 'one'})
         self.assertEqual((await self.client.get('items/one', params=self.scope)).status_code, 404)
         self.assertEqual((await self.client.get('graph', params={'dataset_id': 'dataset', 'filter': 'n'})).json(),
-                         {'ok': True, 'nodes': [{'id': 'dataset', 'label': 'n'}], 'edges': []})
+                         {'ok': True, 'nodes': [{'id': 'dataset', 'label': 'n'}], 'edges': [], 'color_maps': {'entity_type': {'Entity': '#2563eb'}}})
+        tg_resp = await self.client.post('tool-graph/preview', json={'scope': self.scope, 'session_ids': ['s1', 's2']})
+        self.assertEqual(tg_resp.status_code, 200)
+        self.assertEqual(tg_resp.json(), {
+            'ok': True,
+            'session_count': 2,
+            'tool_steps': 4,
+            'sessions': [
+                {'session_id': 's1', 'total': 2, 'persisted': 0, 'pending': 2},
+                {'session_id': 's2', 'total': 2, 'persisted': 0, 'pending': 2},
+            ],
+        })
 
     async def test_search_route_hybrid_graph_context_and_mode_validation(self):
         await self.apply()
@@ -994,3 +1394,84 @@ class EngineAPITests(unittest.IsolatedAsyncioTestCase):
                 raw = response.text
                 for secret in ('/Users/alice', 'sk-secret-123', 'unexpected boom'):
                     self.assertNotIn(secret, raw)
+
+    async def test_extract_cancels_in_flight_task_on_client_disconnect(self):
+        from fastapi import Request
+
+        # Exercise the REAL CogneeBackend.extract and its production per-dataset lock!
+        real_backend = CogneeBackend()
+        handoff = ModelHandoffController(factory=dict, background=lambda: ())
+        app = FastAPI()
+        install_engine_api(app, handoff=handoff, store_path='/isolated/store', token='local-secret', backend=real_backend)
+        handoff.install_context_middleware(app, config_context=ContextVar('test_cancel_llm', default=None))
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app), base_url=f'http://runner{self.prefix}/',
+            headers={'Authorization': 'Bearer local-secret'},
+        ) as client:
+            applied = (await client.post('model/apply', json={
+                'operation_id': 'cancel-op', 'generation_config': self.profile, 'output_language': 'en',
+            })).json()
+            ds_id, user = uuid4(), SimpleNamespace(id=uuid4())
+            scope = {'dataset_id': str(ds_id), 'user_id': str(user.id)}
+            started = asyncio.Event()
+            cancelled = asyncio.Event()
+            disconnected = False
+            call_num = 0
+
+            async def slow_improve(dataset, user, session_ids, run_in_background=False):
+                nonlocal call_num
+                call_num += 1
+                if call_num <= 2:
+                    started.set()
+                    try:
+                        await asyncio.Future()
+                    except asyncio.CancelledError:
+                        cancelled.set()
+                        raise
+                return SimpleNamespace(status='completed', stages=[
+                    SimpleNamespace(run=SimpleNamespace(pipeline_run_id='after-cancel', data_ids=[]))])
+
+            async def fake_is_disconnected(_self):
+                return disconnected
+
+            async def trigger_disconnect():
+                nonlocal disconnected
+                await started.wait()
+                disconnected = True
+
+            with (patch.object(real_backend, '_dataset', new_callable=AsyncMock, return_value=(user, ds_id)),
+                  patch.object(real_backend, '_find_data', new_callable=AsyncMock, return_value=None),
+                  patch('cognee.infrastructure.session.get_session_manager.get_session_manager',
+                        return_value=CogneeBackendTests._empty_session_manager()),
+                  patch('cognee.improve', side_effect=slow_improve),
+                  patch.object(Request, 'is_disconnected', fake_is_disconnected)):
+                # 1. Disconnect watcher cancels call #1 and releases real_backend._dataset_lock(ds_id).
+                trig = asyncio.create_task(trigger_disconnect())
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(client.post('extract', json={
+                        'scope': scope, 'doc_ids': ['sess-1'], 'expected_model_digest': applied['model_digest'],
+                    }), timeout=3.0)
+                await trig
+                self.assertTrue(cancelled.is_set())
+                self.assertFalse(real_backend._dataset_lock(ds_id).locked())
+
+                # 2. Outer request task cancellation also cancels inner task and releases production lock.
+                disconnected = False
+                started.clear()
+                cancelled.clear()
+                req_task = asyncio.create_task(client.post('extract', json={
+                    'scope': scope, 'doc_ids': ['sess-2'], 'expected_model_digest': applied['model_digest'],
+                }))
+                await asyncio.wait_for(started.wait(), timeout=2.0)
+                req_task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await req_task
+                self.assertTrue(cancelled.is_set())
+                self.assertFalse(real_backend._dataset_lock(ds_id).locked())
+
+                # 3. Follow-up extract on the same dataset immediately acquires production lock and succeeds.
+                resp = await asyncio.wait_for(client.post('extract', json={
+                    'scope': scope, 'doc_ids': ['sess-3'], 'expected_model_digest': applied['model_digest'],
+                }), timeout=2.0)
+                self.assertEqual(resp.status_code, 200)
+                self.assertEqual(resp.json()['pipeline_run_id'], 'after-cancel')

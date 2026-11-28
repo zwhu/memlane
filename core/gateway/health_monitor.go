@@ -20,6 +20,8 @@ const (
 	healthCacheTTL             = 2 * time.Second
 	healthBoundedWaitLimit     = 150 * time.Millisecond
 	capabilitiesFirstWaitLimit = 50 * time.Millisecond
+	engineHealthProbeTimeout   = 4 * time.Second
+	busyEngineTimeoutGrace     = 30 * time.Second
 )
 
 type engineHealth struct {
@@ -29,7 +31,7 @@ type engineHealth struct {
 
 func (s *Server) probeEngineHealth(ctx context.Context, timeout time.Duration) engineHealth {
 	if timeout <= 0 {
-		timeout = 3 * time.Second
+		timeout = engineHealthProbeTimeout
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -44,7 +46,18 @@ func (s *Server) probeEngineHealth(ctx context.Context, timeout time.Duration) e
 }
 
 func (s *Server) engineHealth(ctx context.Context) engineHealth {
-	return s.probeEngineHealth(ctx, 3*time.Second)
+	return s.probeEngineHealth(ctx, engineHealthProbeTimeout)
+}
+
+func isEngineHealthTimeoutError(errText string) bool {
+	lower := strings.ToLower(strings.TrimSpace(errText))
+	if lower == "" {
+		return false
+	}
+	return strings.Contains(lower, "engine_timeout") ||
+		strings.Contains(lower, "deadline exceeded") ||
+		strings.Contains(lower, "timed out") ||
+		strings.Contains(lower, "timeout")
 }
 
 func (s *Server) uptime() int64 { return int64(time.Since(s.since) / time.Second) }
@@ -73,8 +86,14 @@ type runtimeMonitorHistory struct {
 	hasSnapshot       bool
 	cachedHealth      engineHealth
 	cachedAt          time.Time
+	hasHealthyHealth  bool
+	lastHealthyHealth engineHealth
+	busyTimeoutSince  time.Time
+	busyTimeoutActive bool
+	busyTimeoutGrace  time.Duration
 	capabilitiesEpoch int64
 	refreshInFlight   bool
+	refreshBusyHint   bool
 	refreshGen        uint64
 	refreshCancel     context.CancelFunc
 	refreshWaiters    []chan struct{}
@@ -87,6 +106,13 @@ type runtimeMonitorHistory struct {
 
 	managedEngineGateEnforced bool
 	managedEngineGateReady    bool
+}
+
+func (h *runtimeMonitorHistory) effectiveBusyTimeoutGraceLocked() time.Duration {
+	if h.busyTimeoutGrace > 0 {
+		return h.busyTimeoutGrace
+	}
+	return busyEngineTimeoutGrace
 }
 
 func (h *runtimeMonitorHistory) record(checked, failure time.Time) (lastOK, lastError time.Time) {
@@ -108,16 +134,47 @@ func (h *runtimeMonitorHistory) storeSnapshotLocked(next engineHealth) int64 {
 	if changed && (next.OK || h.hasSnapshot) {
 		h.capabilitiesEpoch++
 	}
+	now := time.Now()
 	h.hasSnapshot = true
 	h.cachedHealth = next
-	h.cachedAt = time.Now()
+	h.cachedAt = now
+	h.busyTimeoutSince = time.Time{}
+	h.busyTimeoutActive = false
 	if next.OK {
+		h.hasHealthyHealth = true
+		h.lastHealthyHealth = next
+		if now.After(h.lastOK) {
+			h.lastOK = now
+		}
 		h.startupEngineErr = ""
 		h.hasEnginePush = true
 		h.pushedEngineOK = true
 		h.pushedEngineErr = ""
 	}
 	return h.capabilitiesEpoch
+}
+
+// applyProbeOutcomeLocked absorbs transient health-probe timeouts when the supervised
+// engine process is alive (daemonReady) and actively running in-flight extraction work,
+// preventing single-threaded Cognee event-loop spikes (e.g. build_document_index) from
+// triggering false degraded alarms while still surfacing real freezes once the grace expires.
+func (h *runtimeMonitorHistory) applyProbeOutcomeLocked(next engineHealth, daemonReady, busyWork bool, now time.Time) {
+	if !next.OK && daemonReady && busyWork && h.hasSnapshot && h.cachedHealth.OK && h.hasHealthyHealth && isEngineHealthTimeoutError(next.Error) {
+		if h.busyTimeoutSince.IsZero() {
+			h.busyTimeoutSince = now
+		}
+		if now.Sub(h.busyTimeoutSince) < h.effectiveBusyTimeoutGraceLocked() {
+			preserved := h.lastHealthyHealth
+			preserved.OK = true
+			preserved.Error = ""
+			h.hasSnapshot = true
+			h.cachedHealth = preserved
+			h.cachedAt = now
+			h.busyTimeoutActive = true
+			return
+		}
+	}
+	h.storeSnapshotLocked(next)
 }
 
 func (h *runtimeMonitorHistory) snapshot() (health engineHealth, epoch int64, fresh bool, hasSnap bool) {
@@ -127,6 +184,15 @@ func (h *runtimeMonitorHistory) snapshot() (health engineHealth, epoch int64, fr
 		return engineHealth{}, h.capabilitiesEpoch, false, false
 	}
 	return h.cachedHealth, h.capabilitiesEpoch, time.Since(h.cachedAt) < healthCacheTTL, true
+}
+
+func (h *runtimeMonitorHistory) snapshotWithBusy() (health engineHealth, busyGrace bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.hasSnapshot {
+		return engineHealth{}, false
+	}
+	return h.cachedHealth, h.busyTimeoutActive
 }
 
 func (h *runtimeMonitorHistory) startupErrors() (engineErr, prepareErr string) {
@@ -157,7 +223,7 @@ func (s *Server) managedEngineGateOpen() bool {
 // VerifyEngineReachable runs an authenticated Engine.Health probe and updates
 // the health cache. Useful in attach mode before marking the engine ready.
 func (s *Server) VerifyEngineReachable(ctx context.Context) bool {
-	health := s.probeEngineHealth(ctx, 3*time.Second)
+	health := s.probeEngineHealth(ctx, engineHealthProbeTimeout)
 	s.monitorHistory.mu.Lock()
 	s.monitorHistory.storeSnapshotLocked(health)
 	s.monitorHistory.mu.Unlock()
@@ -171,6 +237,7 @@ func (s *Server) NotifyEngineStatus(ok bool, errMsg string) {
 	if strings.TrimSpace(errMsg) != "" {
 		sanitized = sanitizeError(errors.New(errMsg))
 	}
+	now := time.Now()
 	s.monitorHistory.mu.Lock()
 	s.monitorHistory.hasEnginePush = true
 	s.monitorHistory.pushedEngineOK = ok
@@ -179,8 +246,11 @@ func (s *Server) NotifyEngineStatus(ok bool, errMsg string) {
 	staleCancel := s.monitorHistory.refreshCancel
 	s.monitorHistory.refreshCancel = nil
 	s.monitorHistory.refreshInFlight = false
+	s.monitorHistory.refreshBusyHint = false
 	staleWaiters := s.monitorHistory.refreshWaiters
 	s.monitorHistory.refreshWaiters = nil
+	s.monitorHistory.busyTimeoutSince = time.Time{}
+	s.monitorHistory.busyTimeoutActive = false
 	if ok {
 		s.monitorHistory.startupEngineErr = ""
 		s.monitorHistory.cachedAt = time.Time{}
@@ -190,13 +260,18 @@ func (s *Server) NotifyEngineStatus(ok bool, errMsg string) {
 		s.monitorHistory.cachedHealth.OK = true
 		s.monitorHistory.cachedHealth.Error = ""
 		s.monitorHistory.hasSnapshot = true
+		s.monitorHistory.hasHealthyHealth = true
+		s.monitorHistory.lastHealthyHealth = s.monitorHistory.cachedHealth
+		if now.After(s.monitorHistory.lastOK) {
+			s.monitorHistory.lastOK = now
+		}
 	} else {
 		if s.monitorHistory.hasSnapshot && s.monitorHistory.cachedHealth.OK {
 			s.monitorHistory.capabilitiesEpoch++
 		}
 		s.monitorHistory.cachedHealth.OK = false
 		s.monitorHistory.cachedHealth.Error = sanitized
-		s.monitorHistory.cachedAt = time.Now()
+		s.monitorHistory.cachedAt = now
 		s.monitorHistory.hasSnapshot = true
 	}
 	s.monitorHistory.mu.Unlock()
@@ -209,7 +284,7 @@ func (s *Server) NotifyEngineStatus(ok bool, errMsg string) {
 	}
 
 	if ok {
-		s.triggerEngineHealthRefresh(3 * time.Second)
+		s.triggerEngineHealthRefresh(engineHealthProbeTimeout)
 	}
 }
 
@@ -222,6 +297,7 @@ func (s *Server) InvalidateHealthCache() {
 	staleCancel := s.monitorHistory.refreshCancel
 	s.monitorHistory.refreshCancel = nil
 	s.monitorHistory.refreshInFlight = false
+	s.monitorHistory.refreshBusyHint = false
 	staleWaiters := s.monitorHistory.refreshWaiters
 	s.monitorHistory.refreshWaiters = nil
 	s.monitorHistory.mu.Unlock()
@@ -273,9 +349,16 @@ func (s *Server) ClearStartupPrepareFailure() {
 }
 
 func (s *Server) triggerEngineHealthRefresh(timeout time.Duration) <-chan struct{} {
+	return s.triggerEngineHealthRefreshWithHint(timeout, false)
+}
+
+func (s *Server) triggerEngineHealthRefreshWithHint(timeout time.Duration, busyHint bool) <-chan struct{} {
 	done := make(chan struct{})
 	s.monitorHistory.mu.Lock()
 	s.monitorHistory.refreshWaiters = append(s.monitorHistory.refreshWaiters, done)
+	if busyHint {
+		s.monitorHistory.refreshBusyHint = true
+	}
 	if s.monitorHistory.refreshInFlight {
 		s.monitorHistory.mu.Unlock()
 		return done
@@ -289,15 +372,24 @@ func (s *Server) triggerEngineHealthRefresh(timeout time.Duration) <-chan struct
 	go func() {
 		defer cancel()
 		next := s.probeEngineHealth(probeCtx, timeout)
+		daemonReady := false
+		busyWork := false
+		if !next.OK && isEngineHealthTimeoutError(next.Error) {
+			_, daemonPhase, _, _ := s.inspectDaemonEngine(probeCtx)
+			daemonReady = daemonPhase == "ready"
+			busyWork = s.inbox != nil && s.inbox.ActiveWorkCount() > 0
+		}
 		s.monitorHistory.mu.Lock()
 		if s.monitorHistory.refreshGen != gen {
 			s.monitorHistory.mu.Unlock()
 			return
 		}
-		s.monitorHistory.storeSnapshotLocked(next)
+		busyWork = busyWork || s.monitorHistory.refreshBusyHint
+		s.monitorHistory.applyProbeOutcomeLocked(next, daemonReady, busyWork, time.Now())
 		waiters := s.monitorHistory.refreshWaiters
 		s.monitorHistory.refreshWaiters = nil
 		s.monitorHistory.refreshInFlight = false
+		s.monitorHistory.refreshBusyHint = false
 		s.monitorHistory.refreshCancel = nil
 		s.monitorHistory.mu.Unlock()
 
@@ -308,26 +400,25 @@ func (s *Server) triggerEngineHealthRefresh(timeout time.Duration) <-chan struct
 	return done
 }
 
-func (s *Server) probeAndCacheEngineHealth(ctx context.Context, timeout time.Duration) engineHealth {
-	done := s.triggerEngineHealthRefresh(timeout)
+func (s *Server) probeAndCacheEngineHealth(ctx context.Context, timeout time.Duration, busyHint bool) (engineHealth, bool) {
+	done := s.triggerEngineHealthRefreshWithHint(timeout, busyHint)
 	select {
 	case <-done:
-		health, _, _, _ := s.monitorHistory.snapshot()
-		return health
+		return s.monitorHistory.snapshotWithBusy()
 	case <-ctx.Done():
-		return engineHealth{Error: sanitizeError(ctx.Err())}
+		return engineHealth{Error: sanitizeError(ctx.Err())}, false
 	}
 }
 
 // boundedHealthSnapshot returns a fresh cached snapshot immediately or triggers
 // an async refresh and waits at most waitLimit, preventing /api/health from
-// being stalled by a slow 3s /v1/runtime/monitor probe.
+// being stalled by a slow /v1/runtime/monitor probe.
 func (s *Server) boundedHealthSnapshot(ctx context.Context, waitLimit time.Duration) engineHealth {
 	health, _, fresh, _ := s.monitorHistory.snapshot()
 	if fresh {
 		return health
 	}
-	done := s.triggerEngineHealthRefresh(3 * time.Second)
+	done := s.triggerEngineHealthRefresh(engineHealthProbeTimeout)
 	timer := time.NewTimer(waitLimit)
 	defer timer.Stop()
 	select {
@@ -469,7 +560,7 @@ func (s *Server) capabilities(w http.ResponseWriter, r *http.Request) {
 		health.OK = false
 	default:
 		if !fresh {
-			done := s.triggerEngineHealthRefresh(3 * time.Second)
+			done := s.triggerEngineHealthRefresh(engineHealthProbeTimeout)
 			if !hasSnap {
 				timer := time.NewTimer(capabilitiesFirstWaitLimit)
 				select {
@@ -578,13 +669,18 @@ func (s *Server) monitor(w http.ResponseWriter, r *http.Request) {
 	}
 	started := time.Now()
 	var health engineHealth
+	var busyGrace bool
 	if daemonPhase != "starting" && daemonPhase != "exited" {
-		health = s.probeAndCacheEngineHealth(ctx, 3*time.Second)
+		busyHint := inbox.Processing > 0 || (s.inbox != nil && s.inbox.ActiveWorkCount() > 0)
+		health, busyGrace = s.probeAndCacheEngineHealth(ctx, engineHealthProbeTimeout, busyHint)
 	}
 	latency := float64(time.Since(started).Microseconds()) / 1000
 	checked := time.Now()
 
 	state, enginePhase, statusSummary := "ready", "ready", "提炼服务运行正常"
+	if health.OK && busyGrace {
+		statusSummary = "记忆引擎正在处理提炼任务，运行正常"
+	}
 	var failure time.Time
 	var nextAction string
 	lastErrorText := health.Error

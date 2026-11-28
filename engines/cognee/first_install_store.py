@@ -3,55 +3,40 @@
 No SDK imports occur until paths, ownership and the fixed source are verified.
 Credentials never appear on stdout or in the non-secret completion receipt.
 """
-import argparse
-import asyncio
-import json
-import os
+import argparse, asyncio, json, os, stat, sys, tempfile
 from pathlib import Path
-import stat
-import sys
-import tempfile
 from uuid import UUID, uuid4
-
 
 from . import COMPONENT_MANIFEST, private_write
 from .ladybug_extension import prepare_json_extension, probe_json_extension
 from .runner import verify_source, _install_source_only_import_hook
 
-
 class StoreInitializationError(RuntimeError):
     pass
 
-
 def read_private(path):
-    path = Path(path)
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    fd = os.open(Path(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, 'r') as stream:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
             raise StoreInitializationError('private_initialization_file_required')
         return stream.read()
 
-
 def write_private(path, value):
     private_write(path, value.encode('utf-8'))
-
 
 def validate_spec(spec):
     root = Path(spec['root'])
     if spec.get('schema') != 1 or not root.is_absolute():
         raise StoreInitializationError('invalid_first_store_specification')
-    for path in (root, *root.parents):
-        if path.is_symlink():
-            raise StoreInitializationError('first_store_path_must_not_traverse_links')
+    if any(path.is_symlink() for path in (root, *root.parents)):
+        raise StoreInitializationError('first_store_path_must_not_traverse_links')
     if not root.is_dir() or root.stat().st_mode & 0o077:
         raise StoreInitializationError('private_owned_store_required')
     marker = json.loads(read_private(root / '.memlane-first-store.json'))
-    expected = {key: spec[key] for key in ('schema', 'store_id', 'source_commit', 'model_digest')}
-    if marker != expected:
+    if marker != {key: spec[key] for key in ('schema', 'store_id', 'source_commit', 'model_digest')}:
         raise StoreInitializationError('store_ownership_or_inputs_changed')
     return root
-
 
 def configure_environment(spec, root):
     # A manual invocation must be isolated too: never inherit account/provider
@@ -59,15 +44,11 @@ def configure_environment(spec, root):
     preserved = {key: os.environ[key] for key in ('PATH', 'LANG', 'TMPDIR') if key in os.environ}
     os.environ.clear()
     os.environ.update(preserved)
-    for name in ('home', 'system', 'data', 'cache', 'logs'):
+    for name in ('home', 'system', 'system/databases', 'data', 'cache', 'logs'):
         path = root / name
         if path.is_symlink():
             raise StoreInitializationError('linked_store_destination_rejected')
         path.mkdir(mode=0o700, exist_ok=True)
-    database_directory = root / 'system/databases'
-    if database_directory.is_symlink():
-        raise StoreInitializationError('linked_store_destination_rejected')
-    database_directory.mkdir(mode=0o700, exist_ok=True)
     os.environ.update(
         HOME=str(root / 'home'), SYSTEM_ROOT_DIRECTORY=str(root / 'system'),
         DATA_ROOT_DIRECTORY=str(root / 'data'), CACHE_ROOT_DIRECTORY=str(root / 'cache'),

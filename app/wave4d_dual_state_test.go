@@ -303,3 +303,48 @@ func TestWave4DEngineFaultWithoutExtractionPauseAndStaleStartingPrecedence(t *te
 		t.Fatalf("expected consistent warn styling for model-paused extraction: dot=%q level=%q label=%q", dot, a.trayStatusLevel(), label)
 	}
 }
+
+func TestWave4DDualStateHumanizesRawEngineTimeoutReason(t *testing.T) {
+	a := settingsFixture()
+	a.Config.ConfigFile = "/synthetic/runtime.json"
+	a.Config.ProjectControl = &ProjectControlConfig{URL: "http://127.0.0.1:61293"}
+	a.syncSettingsTransport()
+	a.monitor.ControlChecked = true
+	a.monitor.ControlReachable = true
+	a.monitor.State = "degraded"
+	a.monitor.EngineStatus = "响应异常"
+	a.monitor.LastError = "engine_timeout: engine request timed out"
+
+	// 1. Prefer Chinese StatusSummary over raw English LastError when StartupError is absent.
+	a.monitor.Snapshot = &ServiceMonitorSnapshot{
+		GatewayOK:     settings.BoolPtr(true),
+		EngineOK:      settings.BoolPtr(false),
+		EnginePhase:   "degraded",
+		State:         "degraded",
+		LastError:     "engine_timeout: engine request timed out",
+		StatusSummary: "提炼服务连接超时",
+		Inbox:         &settings.MonitorInboxSummary{ExtractionPaused: false},
+	}
+	dual := a.settingsController.DualStateSummary()
+	if dual.Reason != "提炼服务连接超时" {
+		t.Fatalf("expected Chinese StatusSummary reason, got %q", dual.Reason)
+	}
+	mainTT := ui.NewTester(a.View, 1200, 820)
+	if !mainTT.HasText("原因：提炼服务连接超时") || mainTT.HasText("engine_timeout") {
+		t.Fatalf("banner leaked raw engine_timeout instead of Chinese summary: %v", mainTT.Texts())
+	}
+
+	// 2. Fallback without StatusSummary still maps raw engine_timeout to readable Chinese.
+	a.monitor.Snapshot = &ServiceMonitorSnapshot{
+		GatewayOK:   settings.BoolPtr(true),
+		EngineOK:    settings.BoolPtr(false),
+		EnginePhase: "degraded",
+		State:       "degraded",
+		LastError:   "engine_timeout: engine request timed out",
+		Inbox:       &settings.MonitorInboxSummary{ExtractionPaused: false},
+	}
+	dualFallback := a.settingsController.DualStateSummary()
+	if !strings.Contains(dualFallback.Reason, "响应超时") || strings.Contains(dualFallback.Reason, "engine_timeout") {
+		t.Fatalf("expected humanized Chinese fallback reason, got %q", dualFallback.Reason)
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"reflect"
@@ -21,10 +22,14 @@ import (
 	"github.com/zwhu/memlane/kit/agents/bridge"
 )
 
-const MaxBridgeConcurrencyLimit = 32
+const (
+	DefaultBridgeMaxConcurrency = 4
+	MaxBridgeConcurrencyLimit   = 32
+)
 
 type ActiveProfile struct {
 	Mode, BridgeKind, BridgeProvider, Model, RouteModel, Executable, LauncherDir, AuthHome, ExpectedFingerprint string
+	MaxConcurrency                                                                                              int
 	FollowAgentDefaults                                                                                         bool
 	Defaults                                                                                                    *agents.ModelDefaults
 	ExtensionBytes                                                                                              []byte
@@ -56,12 +61,17 @@ type Config struct {
 }
 
 type Server struct {
-	cfg      Config
-	slot     chan struct{}
-	admitted atomic.Int32
-	auth     []byte
-	mu       sync.Mutex
-	listener *loopbackServer
+	cfg            Config
+	slotMu         sync.Mutex
+	slotCond       *sync.Cond
+	executing      int
+	effectiveLimit int
+	appliedSeq     uint64
+	resolveSeq     atomic.Uint64
+	admitted       atomic.Int32
+	auth           []byte
+	mu             sync.Mutex
+	listener       *loopbackServer
 }
 
 type loopbackServer struct {
@@ -85,7 +95,7 @@ func NewServer(cfg Config) (*Server, error) {
 		return nil, errors.New("completion token must contain at least 24 bytes")
 	}
 	if cfg.MaxConcurrency == 0 {
-		cfg.MaxConcurrency = 2
+		cfg.MaxConcurrency = DefaultBridgeMaxConcurrency
 	}
 	if cfg.MaxInflight == 0 {
 		cfg.MaxInflight = MaxBridgeConcurrencyLimit
@@ -110,8 +120,95 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 	auth := []byte("Bearer " + cfg.Token)
 	cfg.Token = ""
-	s := &Server{cfg: cfg, slot: make(chan struct{}, cfg.MaxConcurrency), auth: auth}
+	s := &Server{cfg: cfg, effectiveLimit: cfg.MaxConcurrency, auth: auth}
+	s.slotCond = sync.NewCond(&s.slotMu)
 	return s, nil
+}
+
+func (s *Server) effectiveLimitFor(active *ActiveProfile) int {
+	limit := s.cfg.MaxConcurrency
+	if active != nil && active.MaxConcurrency > 0 {
+		limit = active.MaxConcurrency
+	}
+	if limit < 1 {
+		limit = 1
+	}
+	if limit > s.cfg.MaxInflight {
+		limit = s.cfg.MaxInflight
+	}
+	return limit
+}
+
+func (s *Server) applyEffectiveLimit(limit int, seq uint64) bool {
+	s.slotMu.Lock()
+	defer s.slotMu.Unlock()
+	if seq < s.appliedSeq {
+		return false
+	}
+	s.appliedSeq = seq
+	if limit > s.effectiveLimit {
+		s.effectiveLimit = limit
+		s.slotCond.Broadcast()
+	} else {
+		s.effectiveLimit = limit
+	}
+	return true
+}
+
+func (s *Server) currentLimit() int {
+	s.slotMu.Lock()
+	defer s.slotMu.Unlock()
+	return s.effectiveLimit
+}
+
+func (s *Server) slotExceeded(limit int) bool {
+	s.slotMu.Lock()
+	defer s.slotMu.Unlock()
+	return s.executing > limit
+}
+
+func (s *Server) resolveAndSyncLimit(ctx context.Context) (*ActiveProfile, string, int, error) {
+	for attempt := range 2 {
+		seq := s.resolveSeq.Add(1)
+		active, stamp, err := s.resolve(ctx)
+		if err != nil {
+			return nil, "", 0, err
+		}
+		limit := s.effectiveLimitFor(active)
+		if s.applyEffectiveLimit(limit, seq) || attempt == 1 {
+			return active, stamp, limit, nil
+		}
+		if s.currentLimit() == limit {
+			return active, stamp, limit, nil
+		}
+	}
+	return nil, "", 0, gatewayError("bridge_profile_mismatch", 409)
+}
+
+func (s *Server) acquireSlot(ctx context.Context) bool {
+	stop := context.AfterFunc(ctx, func() {
+		s.slotMu.Lock()
+		s.slotCond.Broadcast()
+		s.slotMu.Unlock()
+	})
+	defer stop()
+	s.slotMu.Lock()
+	defer s.slotMu.Unlock()
+	for s.executing >= s.effectiveLimit && ctx.Err() == nil {
+		s.slotCond.Wait()
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+	s.executing++
+	return true
+}
+
+func (s *Server) releaseSlot() {
+	s.slotMu.Lock()
+	s.executing--
+	s.slotCond.Signal()
+	s.slotMu.Unlock()
 }
 
 func (s *Server) Handler() http.Handler {
@@ -233,13 +330,13 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 		writeError(w, "method_not_allowed", 405)
 		return
 	}
-	active, _, err := s.resolve(r.Context())
+	active, _, limit, err := s.resolveAndSyncLimit(r.Context())
 	if err != nil {
 		writeFailure(w, err)
 		return
 	}
 	writeJSON(w, 200, map[string]any{"status": "ready", "model": active.Model, "agent_default": active.Defaults,
-		"provider": active.BridgeKind, "active_or_waiting": s.admitted.Load(), "max_concurrency": s.cfg.MaxConcurrency, "max_inflight": s.cfg.MaxInflight})
+		"provider": active.BridgeKind, "active_or_waiting": s.admitted.Load(), "max_concurrency": limit, "max_inflight": s.cfg.MaxInflight})
 }
 
 func (s *Server) admit() bool {
@@ -269,7 +366,7 @@ func (s *Server) complete(w http.ResponseWriter, r *http.Request) {
 	}
 	defer s.admitted.Add(-1)
 	ctx := r.Context()
-	active, stamp, err := s.resolve(ctx)
+	active, stamp, limit, err := s.resolveAndSyncLimit(ctx)
 	if err != nil {
 		writeFailure(w, err)
 		return
@@ -298,22 +395,42 @@ func (s *Server) complete(w http.ResponseWriter, r *http.Request) {
 		writeFailure(w, err)
 		return
 	}
-	select {
-	case <-ctx.Done():
-		writeError(w, "bridge_busy", 429)
-		return
-	case s.slot <- struct{}{}:
-		defer func() { <-s.slot }()
+	admittedAt := time.Now()
+	var queued *ActiveProfile
+	var queuedStamp string
+	var waitDur time.Duration
+	for {
+		if !s.acquireSlot(ctx) {
+			curLimit := s.currentLimit()
+			log.Printf("completion bridge status=429 code=bridge_busy bridge=%s model=%s wait_ms=%d exec_ms=0 total_ms=%d inflight=%d/%d",
+				active.BridgeKind, active.Model, time.Since(admittedAt).Milliseconds(), time.Since(admittedAt).Milliseconds(), s.admitted.Load(), curLimit)
+			writeError(w, "bridge_busy", 429)
+			return
+		}
+		waitDur = time.Since(admittedAt)
+		if ctx.Err() != nil {
+			s.releaseSlot()
+			curLimit := s.currentLimit()
+			log.Printf("completion bridge status=429 code=bridge_busy bridge=%s model=%s wait_ms=%d exec_ms=0 total_ms=%d inflight=%d/%d",
+				active.BridgeKind, active.Model, waitDur.Milliseconds(), time.Since(admittedAt).Milliseconds(), s.admitted.Load(), curLimit)
+			writeError(w, "bridge_busy", 429)
+			return
+		}
+		var queuedLimit int
+		queued, queuedStamp, queuedLimit, err = s.resolveAndSyncLimit(ctx)
+		if err != nil {
+			s.releaseSlot()
+			writeFailure(w, err)
+			return
+		}
+		limit = queuedLimit
+		if s.slotExceeded(queuedLimit) {
+			s.releaseSlot()
+			continue
+		}
+		break
 	}
-	if ctx.Err() != nil {
-		writeError(w, "bridge_busy", 429)
-		return
-	}
-	queued, queuedStamp, err := s.resolve(ctx)
-	if err != nil {
-		writeFailure(w, err)
-		return
-	}
+	defer s.releaseSlot()
 	if active.BridgeKind != queued.BridgeKind || active.AuthHome != queued.AuthHome ||
 		active.Executable != queued.Executable || active.ExpectedFingerprint != queued.ExpectedFingerprint {
 		writeError(w, "bridge_profile_mismatch", 409)
@@ -336,11 +453,18 @@ func (s *Server) complete(w http.ResponseWriter, r *http.Request) {
 	opts := bridge.ExecOptions{RequestID: id, BridgeKind: active.BridgeKind, Executable: active.Executable, LauncherDir: active.LauncherDir, AuthHome: active.AuthHome,
 		Model: active.Model, BridgeProvider: active.BridgeProvider, Defaults: active.Defaults, IdleTimeout: s.cfg.IdleTimeout, OnTrace: s.cfg.OnTrace}
 	s.cfg.BridgeOptionsCustomizer(&opts)
+	execStart := time.Now()
 	content, err := s.cfg.Executor(ctx, opts, req)
+	execDur := time.Since(execStart)
 	if err != nil {
-		writeFailure(w, err)
+		status, code := failureStatusAndCode(err)
+		log.Printf("completion bridge request_id=%s bridge=%s model=%s status=%d code=%s wait_ms=%d exec_ms=%d total_ms=%d inflight=%d/%d",
+			id, active.BridgeKind, active.Model, status, code, waitDur.Milliseconds(), execDur.Milliseconds(), time.Since(admittedAt).Milliseconds(), s.admitted.Load(), limit)
+		writeError(w, code, status)
 		return
 	}
+	log.Printf("completion bridge request_id=%s bridge=%s model=%s status=200 code=ok wait_ms=%d exec_ms=%d total_ms=%d inflight=%d/%d",
+		id, active.BridgeKind, active.Model, waitDur.Milliseconds(), execDur.Milliseconds(), time.Since(admittedAt).Milliseconds(), s.admitted.Load(), limit)
 	writeJSON(w, 200, map[string]any{"id": "chatcmpl-" + id, "object": "chat.completion", "created": time.Now().Unix(), "model": active.Model,
 		"choices": []any{map[string]any{"index": 0, "message": bridge.Message{Role: "assistant", Content: content}, "finish_reason": "stop"}}})
 }
@@ -362,16 +486,21 @@ func writeError(w http.ResponseWriter, code string, status int) {
 	writeJSON(w, status, map[string]any{"error": map[string]string{"code": code, "message": code, "type": "completion_error"}})
 }
 
-func writeFailure(w http.ResponseWriter, err error) {
+func failureStatusAndCode(err error) (int, string) {
 	var be *bridge.BridgeError
 	var ae *agents.AgentError
 	if errors.As(err, &be) && be != nil && safeCode(be.Code) && be.Status >= 400 && be.Status <= 599 {
-		writeError(w, be.Code, be.Status)
-	} else if errors.As(err, &ae) && ae != nil && safeCode(ae.Code) && ae.Status >= 400 && ae.Status <= 599 {
-		writeError(w, ae.Code, ae.Status)
-	} else {
-		writeError(w, "bridge_execution_failed", 502)
+		return be.Status, be.Code
 	}
+	if errors.As(err, &ae) && ae != nil && safeCode(ae.Code) && ae.Status >= 400 && ae.Status <= 599 {
+		return ae.Status, ae.Code
+	}
+	return 502, "bridge_execution_failed"
+}
+
+func writeFailure(w http.ResponseWriter, err error) {
+	status, code := failureStatusAndCode(err)
+	writeError(w, code, status)
 }
 
 func (s *Server) start(addr string) (string, *loopbackServer, error) {

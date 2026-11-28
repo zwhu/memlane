@@ -3,12 +3,18 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/gateway/completion"
@@ -128,5 +134,147 @@ func TestActiveProfileGateResolvesBridgeExecutableAndAuthHome(t *testing.T) {
 	srv.Handler().ServeHTTP(bw, breq)
 	if bw.Code != http.StatusBadRequest {
 		t.Fatalf("unrelated model completion = %d %s, want 400", bw.Code, bw.Body.String())
+	}
+}
+
+func TestServeDaemonShutdownClosesPooledBridgeWorkers(t *testing.T) {
+	t.Cleanup(bridge.CloseAllPools)
+
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	require(t, err)
+	pidFile := filepath.Join(root, "worker.pid")
+	quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'" }
+	script := `#!/bin/sh
+if [ "$1" = features ]; then printf 'plugins stable false\n'; exit 0; fi
+printf '%s' "$$" > ` + quote(pidFile) + `
+IFS= read -r _ || exit 3
+printf '%s\n' '{"id":1,"result":{}}'
+IFS= read -r _ || exit 3
+while IFS= read -r line; do
+  case "$line" in
+    *thread/start*)
+      printf '%s\n' '{"id":2,"result":{"thread":{"id":"t1"},"model":"test","modelProvider":"openai","runtimeWorkspaceRoots":[],"activePermissionProfile":{"id":"memlane_completion"}}}'
+      ;;
+    *turn/start*)
+      printf '%s\n' '{"id":3,"result":{"turn":{"id":"turn1"}}}'
+      printf '%s\n' '{"method":"turn/started","params":{"threadId":"t1","turn":{"id":"turn1"}}}'
+      printf '%s\n' '{"method":"item/completed","params":{"threadId":"t1","turnId":"turn1","item":{"type":"agentMessage","text":"{\"text\":\"ok\"}"}}}'
+      printf '%s\n' '{"method":"turn/completed","params":{"threadId":"t1","turn":{"id":"turn1","status":"completed","error":null}}}'
+      ;;
+  esac
+done
+`
+	authHome := filepath.Join(root, "codex-home")
+	require(t, os.MkdirAll(authHome, 0o700))
+	cliPath := filepath.Join(authHome, "codex")
+	require(t, os.WriteFile(cliPath, []byte(script), 0o700))
+	require(t, os.WriteFile(filepath.Join(authHome, "auth.json"), []byte(`{"token":"fake"}`), 0o600))
+	require(t, os.WriteFile(filepath.Join(authHome, "config.toml"), []byte("model = \"test\"\n"), 0o600))
+
+	req, err := bridge.ParseChatRequest([]byte(`{"model":"test","messages":[{"role":"user","content":"hi"}]}`), "test", bridge.MaxBodyBytes)
+	require(t, err)
+	opts := bridge.ExecOptions{
+		BridgeKind:        "codex",
+		Model:             "test",
+		Executable:        cliPath,
+		AuthHome:          authHome,
+		Defaults:          &agents.ModelDefaults{Model: "test", Provider: "openai", Source: "agent_config"},
+		IdleTimeout:       10 * time.Second,
+		ClientName:        "memlane_completion",
+		PermissionProfile: "memlane_completion",
+		AgentName:         "memlane-processing",
+		ProcessingEnvKey:  "MEMLANE_PROCESSING_SESSION",
+		SchemaEventPrefix: "memlane_schema",
+		SchemaName:        "memlane_organization",
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	out, err := bridge.Execute(ctx, opts, req)
+	require(t, err)
+	if out != "ok" {
+		t.Fatalf("bridge.Execute = %q, want ok", out)
+	}
+	rawPID, err := os.ReadFile(pidFile)
+	require(t, err)
+	pid, err := strconv.Atoi(strings.TrimSpace(string(rawPID)))
+	require(t, err)
+	if killErr := syscall.Kill(pid, 0); killErr != nil {
+		t.Fatalf("expected pooled codex worker %d alive before daemon shutdown: %v", pid, killErr)
+	}
+
+	// Reserve a loopback port for serveDaemon and run it with attach=true, then stop it.
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
+		t.Skipf("sandbox denies loopback bind: %v", err)
+	}
+	require(t, err)
+	gwAddr := ln.Addr().String()
+	require(t, ln.Close())
+
+	engSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true,"mode":"setup_ready"}`)
+	}))
+	defer engSrv.Close()
+
+	storeRoot := filepath.Join(root, "store")
+	require(t, os.MkdirAll(storeRoot, 0o700))
+	mgmtTokenFile := filepath.Join(root, "mgmt.token")
+	engTokenFile := filepath.Join(root, "eng.token")
+	require(t, os.WriteFile(mgmtTokenFile, []byte("daemon-shutdown-mgmt-token-0123456789"), 0o600))
+	require(t, os.WriteFile(engTokenFile, []byte("daemon-shutdown-eng-token-01234567890"), 0o600))
+
+	cfg := runtimeConfig{
+		Path:                filepath.Join(root, "runtime.json"),
+		StoreRoot:           storeRoot,
+		GatewayURL:          "http://" + gwAddr,
+		EngineURL:           engSrv.URL,
+		ManagementTokenFile: mgmtTokenFile,
+		EngineTokenFile:     engTokenFile,
+		raw:                 []byte(`{}`),
+	}
+	pr, pw := io.Pipe()
+	daemonCtx, stopDaemon := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() {
+		defer pw.Close()
+		done <- serveDaemon(daemonCtx, cfg, true, pw)
+	}()
+
+	ready := make(chan struct{})
+	go func() {
+		buf := make([]byte, 256)
+		for {
+			n, rerr := pr.Read(buf)
+			if n > 0 && strings.Contains(string(buf[:n]), "Memlane gateway listening on") {
+				close(ready)
+				_, _ = io.Copy(io.Discard, pr)
+				return
+			}
+			if rerr != nil {
+				return
+			}
+		}
+	}()
+	select {
+	case <-ready:
+	case err := <-done:
+		t.Fatalf("serveDaemon exited early before ready: %v", err)
+	case <-ctx.Done():
+		stopDaemon()
+		t.Fatal("timed out waiting for serveDaemon ready")
+	}
+
+	stopDaemon()
+	select {
+	case err := <-done:
+		require(t, err)
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for serveDaemon shutdown")
+	}
+	_ = pr.Close()
+
+	if killErr := syscall.Kill(pid, 0); !errors.Is(killErr, syscall.ESRCH) {
+		t.Fatalf("pooled codex worker %d survived serveDaemon shutdown: %v", pid, killErr)
 	}
 }

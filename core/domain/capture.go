@@ -427,6 +427,78 @@ func (s *Store) ClaimNextInboxItemExcludingDatasets(ctx context.Context, exclude
 	return item, nil
 }
 
+func fastInboxPredicateSQL(allowDeferredQA bool) string {
+	validDefaultMode := `json_valid(ci.payload_json)=1 AND json_type(ci.payload_json)='object'
+		AND NOT EXISTS (
+			SELECT 1 FROM json_each(ci.payload_json)
+			WHERE LOWER(key)='extract_mode' AND COALESCE(CAST(value AS TEXT),'') NOT IN ('','default')
+		)`
+	tracePred := `(ci.kind='capture_trace' AND ` + validDefaultMode + `)`
+	if !allowDeferredQA {
+		return tracePred
+	}
+	qaPred := `(ci.kind='capture_qa' AND ci.session_id<>'' AND ` + validDefaultMode + `
+		AND NOT EXISTS (
+			SELECT 1 FROM json_each(ci.payload_json)
+			WHERE LOWER(key)='engine_user_id' AND COALESCE(CAST(value AS TEXT),'')<>''
+		))`
+	return `(` + tracePred + ` OR ` + qaPred + `)`
+}
+
+func (s *Store) claimNextFastInboxWhere(ctx context.Context, allowDeferredQA bool, extraWhere string, extraArgs []any) (CaptureInboxItem, error) {
+	var item CaptureInboxItem
+	err := s.WithTx(ctx, func(tx *sql.Tx) error {
+		now := NowUTCMicro()
+		args := make([]any, 0, len(extraArgs)+1)
+		args = append(args, now)
+		args = append(args, extraArgs...)
+		var err error
+		item, err = scanInboxItem(tx.QueryRowContext(ctx, `UPDATE capture_inbox SET status='processing',attempts=attempts+1,updated_at=?
+			WHERE id=(
+				SELECT ci.id FROM capture_inbox ci
+				WHERE ci.status='pending'`+extraWhere+`
+				  AND `+fastInboxPredicateSQL(allowDeferredQA)+`
+				  AND EXISTS (
+				      SELECT 1 FROM projects p
+				      WHERE p.id=ci.project_id AND LOWER(REPLACE(p.dataset_id,'-',''))=LOWER(REPLACE(ci.dataset_id,'-',''))
+				  )
+				ORDER BY ci.created_at,ci.rowid LIMIT 1
+			)
+			RETURNING `+inboxColumns, args...))
+		return err
+	})
+	if err != nil {
+		return CaptureInboxItem{}, err
+	}
+	return item, nil
+}
+
+func (s *Store) ClaimNextFastInboxItemInDatasets(ctx context.Context, datasets []string, allowDeferredQA bool) (CaptureInboxItem, error) {
+	if len(datasets) == 0 {
+		return CaptureInboxItem{}, ErrNotFound
+	}
+	placeholders := make([]string, len(datasets))
+	args := make([]any, len(datasets))
+	for i, ds := range datasets {
+		placeholders[i] = "?"
+		args[i] = ds
+	}
+	return s.claimNextFastInboxWhere(ctx, allowDeferredQA, ` AND ci.dataset_id IN (`+strings.Join(placeholders, ",")+`)`, args)
+}
+
+func (s *Store) ClaimNextFastInboxItemExcludingDatasets(ctx context.Context, excludedDatasets []string, allowDeferredQA bool) (CaptureInboxItem, error) {
+	if len(excludedDatasets) == 0 {
+		return s.claimNextFastInboxWhere(ctx, allowDeferredQA, "", nil)
+	}
+	placeholders := make([]string, len(excludedDatasets))
+	args := make([]any, len(excludedDatasets))
+	for i, ds := range excludedDatasets {
+		placeholders[i] = "?"
+		args[i] = ds
+	}
+	return s.claimNextFastInboxWhere(ctx, allowDeferredQA, ` AND ci.dataset_id NOT IN (`+strings.Join(placeholders, ",")+`)`, args)
+}
+
 func (s *Store) ClaimPendingSessionQAItems(ctx context.Context, datasetID, sessionID string, limit int) ([]CaptureInboxItem, error) {
 	datasetID = strings.TrimSpace(datasetID)
 	sessionID = strings.TrimSpace(sessionID)
@@ -635,6 +707,8 @@ func resolveSessionFlushProjectTx(ctx context.Context, tx *sql.Tx, projectID, da
 	return projectID, nil
 }
 
+const SessionFlushAgingThreshold = 15 * time.Minute
+
 func computeDebouncedFlushWindow(now time.Time, firstQueuedAt string, prevCount int, quietWindow, maxWait time.Duration, batchThreshold int) (readyAt, firstQueued string, nextCount int) {
 	now = now.UTC()
 	nextCount = prevCount + 1
@@ -687,8 +761,8 @@ func (s *Store) ScheduleDebouncedSessionFlush(ctx context.Context, projectID, da
 				if existing.ReadyAt == "" {
 					// Already eligible for immediate flush (e.g. /session-end or batch threshold met); never delay it.
 					out, err = scanSessionFlushJob(tx.QueryRowContext(ctx,
-						`UPDATE session_flush_jobs SET project_id=?,pending_qa_count=pending_qa_count+1,updated_at=? WHERE id=? RETURNING `+sessionFlushColumns,
-						effectiveProject, nowStr, existing.ID))
+						`UPDATE session_flush_jobs SET project_id=?,first_queued_at=COALESCE(NULLIF(first_queued_at,''),?),pending_qa_count=pending_qa_count+1,updated_at=? WHERE id=? RETURNING `+sessionFlushColumns,
+						effectiveProject, nowStr, nowStr, existing.ID))
 					readyNow = false
 					return err
 				}
@@ -702,12 +776,16 @@ func (s *Store) ScheduleDebouncedSessionFlush(ctx context.Context, projectID, da
 			if existing.Status == "processing" {
 				if existing.RerunRequested && existing.ReadyAt == "" {
 					out, err = scanSessionFlushJob(tx.QueryRowContext(ctx,
-						`UPDATE session_flush_jobs SET project_id=?,pending_qa_count=pending_qa_count+1,updated_at=? WHERE id=? RETURNING `+sessionFlushColumns,
-						effectiveProject, nowStr, existing.ID))
+						`UPDATE session_flush_jobs SET project_id=?,first_queued_at=COALESCE(NULLIF(first_queued_at,''),?),pending_qa_count=pending_qa_count+1,updated_at=? WHERE id=? RETURNING `+sessionFlushColumns,
+						effectiveProject, nowStr, nowStr, existing.ID))
 					readyNow = false
 					return err
 				}
-				nextReady, firstQueued, nextCount := computeDebouncedFlushWindow(now, existing.FirstQueuedAt, existing.PendingQACount, quietWindow, maxWait, batchThreshold)
+				prevFirst, prevCount := "", 0
+				if existing.RerunRequested {
+					prevFirst, prevCount = existing.FirstQueuedAt, existing.PendingQACount
+				}
+				nextReady, firstQueued, nextCount := computeDebouncedFlushWindow(now, prevFirst, prevCount, quietWindow, maxWait, batchThreshold)
 				out, err = scanSessionFlushJob(tx.QueryRowContext(ctx,
 					`UPDATE session_flush_jobs SET project_id=?,rerun_requested=1,ready_at=?,first_queued_at=?,pending_qa_count=?,updated_at=? WHERE id=? RETURNING `+sessionFlushColumns,
 					effectiveProject, nextReady, firstQueued, nextCount, nowStr, existing.ID))
@@ -764,10 +842,11 @@ func (s *Store) EnqueueSessionFlushJob(ctx context.Context, projectID, datasetID
 			}
 			if existing.Status == "pending" {
 				if existing.ReadyAt != "" {
-					// Promote a debounced pending job to immediate flush (e.g. /session-end).
+					// Promote a debounced pending job to immediate flush (e.g. /session-end),
+					// preserving its immutable first_queued_at timestamp.
 					out, err = scanSessionFlushJob(tx.QueryRowContext(ctx,
-						`UPDATE session_flush_jobs SET project_id=?,ready_at='',updated_at=? WHERE id=? RETURNING `+sessionFlushColumns,
-						effectiveProject, now, existing.ID))
+						`UPDATE session_flush_jobs SET project_id=?,ready_at='',first_queued_at=COALESCE(NULLIF(first_queued_at,''),?),updated_at=? WHERE id=? RETURNING `+sessionFlushColumns,
+						effectiveProject, now, now, existing.ID))
 					if err != nil {
 						return err
 					}
@@ -789,8 +868,11 @@ func (s *Store) EnqueueSessionFlushJob(ctx context.Context, projectID, datasetID
 			}
 			if existing.Status == "processing" {
 				out, err = scanSessionFlushJob(tx.QueryRowContext(ctx,
-					`UPDATE session_flush_jobs SET project_id=?,rerun_requested=1,ready_at='',first_queued_at='',pending_qa_count=0,updated_at=? WHERE id=? RETURNING `+sessionFlushColumns,
-					effectiveProject, now, existing.ID))
+					`UPDATE session_flush_jobs SET project_id=?,rerun_requested=1,ready_at='',
+					 first_queued_at=CASE WHEN rerun_requested=1 AND first_queued_at<>'' THEN first_queued_at ELSE ? END,
+					 pending_qa_count=CASE WHEN rerun_requested=1 THEN pending_qa_count ELSE 0 END,
+					 updated_at=? WHERE id=? RETURNING `+sessionFlushColumns,
+					effectiveProject, now, now, existing.ID))
 				if err != nil {
 					return err
 				}
@@ -799,8 +881,8 @@ func (s *Store) EnqueueSessionFlushJob(ctx context.Context, projectID, datasetID
 			}
 			out, err = scanSessionFlushJob(tx.QueryRowContext(ctx,
 				`UPDATE session_flush_jobs SET project_id=?,status='pending',rerun_requested=0,last_error='',last_error_at='',
-				 ready_at='',first_queued_at='',pending_qa_count=0,updated_at=?
-				 WHERE id=? RETURNING `+sessionFlushColumns, effectiveProject, now, existing.ID))
+				 ready_at='',first_queued_at=?,pending_qa_count=0,updated_at=?
+				 WHERE id=? RETURNING `+sessionFlushColumns, effectiveProject, now, now, existing.ID))
 			if err != nil {
 				return err
 			}
@@ -812,8 +894,8 @@ func (s *Store) EnqueueSessionFlushJob(ctx context.Context, projectID, datasetID
 		}
 		id := "flush:" + rand.Text()
 		out, err = scanSessionFlushJob(tx.QueryRowContext(ctx,
-			`INSERT INTO session_flush_jobs (`+sessionFlushColumns+`) VALUES(?,?,?,?,'pending','','',0,0,'','',0,?,?) RETURNING `+sessionFlushColumns,
-			id, projectID, datasetID, sessionID, now, now))
+			`INSERT INTO session_flush_jobs (`+sessionFlushColumns+`) VALUES(?,?,?,?,'pending','','',0,0,'',?,0,?,?) RETURNING `+sessionFlushColumns,
+			id, projectID, datasetID, sessionID, now, now, now))
 		if err != nil {
 			return err
 		}
@@ -826,19 +908,23 @@ func (s *Store) EnqueueSessionFlushJob(ctx context.Context, projectID, datasetID
 	return out, queued, nil
 }
 
-func (s *Store) claimSessionFlushWhere(ctx context.Context, now string, extraWhere string, extraArgs []any) (SessionFlushJob, error) {
-	if strings.TrimSpace(now) == "" {
-		now = NowUTCMicro()
+func (s *Store) claimSessionFlushWhere(ctx context.Context, nowTime time.Time, extraWhere string, extraArgs []any) (SessionFlushJob, error) {
+	if nowTime.IsZero() {
+		nowTime = time.Now()
 	}
+	now := FormatUTCMicro(nowTime)
+	agingCutoff := FormatUTCMicro(nowTime.UTC().Add(-SessionFlushAgingThreshold))
 	var job SessionFlushJob
 	err := s.WithTx(ctx, func(tx *sql.Tx) error {
-		args := make([]any, 0, len(extraArgs)+2)
+		args := make([]any, 0, len(extraArgs)+4)
 		args = append(args, now)
 		args = append(args, extraArgs...)
-		args = append(args, now)
+		args = append(args, now, agingCutoff, agingCutoff)
 		var err error
 		job, err = scanSessionFlushJob(tx.QueryRowContext(ctx, `UPDATE session_flush_jobs
-			SET status='processing',attempts=attempts+1,ready_at='',first_queued_at='',pending_qa_count=0,updated_at=?
+			SET status='processing',attempts=attempts+1,ready_at='',
+			    first_queued_at=COALESCE(NULLIF(first_queued_at,''), created_at),
+			    pending_qa_count=0,updated_at=?
 			WHERE id=(
 				SELECT sf.id FROM session_flush_jobs sf
 				WHERE sf.status='pending'`+extraWhere+`
@@ -853,7 +939,13 @@ func (s *Store) claimSessionFlushWhere(ctx context.Context, now string, extraWhe
 				        AND ci.status IN ('pending','processing','failed')
 				        AND EXISTS (SELECT 1 FROM projects p2 WHERE p2.id=ci.project_id)
 				  )
-				ORDER BY sf.updated_at ASC,sf.created_at ASC,sf.id ASC LIMIT 1
+				ORDER BY
+					CASE WHEN COALESCE(NULLIF(sf.first_queued_at,''), sf.created_at) <= ? THEN 0 ELSE 1 END ASC,
+					CASE WHEN COALESCE(NULLIF(sf.first_queued_at,''), sf.created_at) <= ? THEN 0 ELSE sf.pending_qa_count END ASC,
+					COALESCE(NULLIF(sf.first_queued_at,''), sf.created_at) ASC,
+					sf.created_at ASC,
+					sf.id ASC
+				LIMIT 1
 			)
 			RETURNING `+sessionFlushColumns, args...))
 		return err
@@ -869,9 +961,8 @@ func (s *Store) ClaimNextSessionFlushExcludingDatasets(ctx context.Context, excl
 }
 
 func (s *Store) ClaimNextSessionFlushExcludingDatasetsAt(ctx context.Context, excludedDatasets []string, now time.Time) (SessionFlushJob, error) {
-	nowStr := FormatUTCMicro(now)
 	if len(excludedDatasets) == 0 {
-		return s.claimSessionFlushWhere(ctx, nowStr, "", nil)
+		return s.claimSessionFlushWhere(ctx, now, "", nil)
 	}
 	placeholders := make([]string, len(excludedDatasets))
 	args := make([]any, len(excludedDatasets))
@@ -879,7 +970,7 @@ func (s *Store) ClaimNextSessionFlushExcludingDatasetsAt(ctx context.Context, ex
 		placeholders[i] = "?"
 		args[i] = ds
 	}
-	return s.claimSessionFlushWhere(ctx, nowStr, " AND sf.dataset_id NOT IN ("+strings.Join(placeholders, ",")+")", args)
+	return s.claimSessionFlushWhere(ctx, now, " AND sf.dataset_id NOT IN ("+strings.Join(placeholders, ",")+")", args)
 }
 
 func (s *Store) ClaimNextSessionFlushInDatasets(ctx context.Context, datasets []string) (SessionFlushJob, error) {
@@ -896,7 +987,7 @@ func (s *Store) ClaimNextSessionFlushInDatasetsAt(ctx context.Context, datasets 
 		placeholders[i] = "?"
 		args[i] = ds
 	}
-	return s.claimSessionFlushWhere(ctx, FormatUTCMicro(now), " AND sf.dataset_id IN ("+strings.Join(placeholders, ",")+")", args)
+	return s.claimSessionFlushWhere(ctx, now, " AND sf.dataset_id IN ("+strings.Join(placeholders, ",")+")", args)
 }
 
 func (s *Store) transitionSessionFlushJob(ctx context.Context, id, from, to, lastError string) (SessionFlushJob, error) {
@@ -910,8 +1001,10 @@ func (s *Store) transitionSessionFlushJob(ctx context.Context, id, from, to, las
 		}
 		var err error
 		job, err = scanSessionFlushJob(tx.QueryRowContext(ctx, `UPDATE session_flush_jobs
-			SET status=?,last_error=?,last_error_at=?,ready_at='',first_queued_at='',pending_qa_count=0,updated_at=?
-			WHERE id=? AND status=? RETURNING `+sessionFlushColumns, to, lastError, lastErrorAt, now, id, from))
+			SET status=?,last_error=?,last_error_at=?,ready_at='',
+			    first_queued_at=COALESCE(NULLIF(first_queued_at,''),?),
+			    pending_qa_count=0,updated_at=?
+			WHERE id=? AND status=? RETURNING `+sessionFlushColumns, to, lastError, lastErrorAt, now, now, id, from))
 		if !errors.Is(err, ErrNotFound) {
 			return err
 		}
@@ -990,7 +1083,7 @@ func (s *Store) MarkSessionFlushFailed(ctx context.Context, id, lastError string
 		}
 		return execSQL(ctx, tx,
 			`UPDATE session_flush_jobs SET status='failed',last_error=?,last_error_at=?,
-			 ready_at='',first_queued_at='',pending_qa_count=0,updated_at=?
+			 ready_at='',pending_qa_count=0,updated_at=?
 			 WHERE id=? AND status='processing'`, lastError, now, now, id)
 	})
 	return requeued, err

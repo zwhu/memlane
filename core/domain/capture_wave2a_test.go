@@ -961,3 +961,120 @@ func TestSchemaV6ToV7AndDebouncedSessionFlush(t *testing.T) {
 		t.Fatalf("EnqueueSessionFlushJob did not promote debounced job: (%+v, queued=%v)", promoted, queued)
 	}
 }
+
+func TestClaimNextFastInboxItemInDatasets(t *testing.T) {
+	ctx := context.Background()
+	s, err := OpenStore(filepath.Join(t.TempDir(), "fast-inbox.sqlite3"))
+	must(t, err)
+	defer func() { must(t, s.Close()) }()
+	must(t, s.UpsertProject(ctx, Project{ID: "p1", Name: "P1", DatasetID: "ds-1", AutoCapture: true}))
+
+	enqueue := func(id, kind, sess, payload string) {
+		_, err := s.EnqueueInboxItem(ctx, CaptureInboxItem{
+			ID: id, ProjectID: "p1", DatasetID: "ds-1", AgentID: "agent",
+			SessionID: sess, MessageID: id, Kind: kind, PayloadJSON: payload,
+		})
+		must(t, err)
+	}
+	enqueue("doc-1", "document", "s1", `{"content":"doc","extract_mode":"default"}`)
+	enqueue("tg-1", "capture_trace", "s1", `{"content":{"origin_function":"Read"},"extract_mode":"tool_graph"}`)
+	enqueue("tg-case", "capture_trace", "s1", `{"content":{"origin_function":"Read"},"Extract_Mode":"tool_graph"}`)
+	enqueue("tg-dup", "capture_trace", "s1", `{"content":{"origin_function":"Read"},"extract_mode":"default","extract_mode":"tool_graph"}`)
+	enqueue("tg-dup-rev", "capture_trace", "s1", `{"content":{"origin_function":"Read"},"extract_mode":"tool_graph","Extract_Mode":"default"}`)
+	enqueue("qa-non-owner", "capture_qa", "s1", `{"content":{"question":"q","answer":"a"},"engine_user_id":"user-2"}`)
+	enqueue("qa-non-owner-case", "capture_qa", "s1", `{"content":{"question":"q","answer":"a"},"ENGINE_USER_ID":"user-2"}`)
+	_, err = s.DB().ExecContext(ctx, `INSERT INTO capture_inbox(id,project_id,dataset_id,agent_id,session_id,message_id,kind,payload_json,status,attempts,created_at,updated_at)
+		VALUES
+		('qa-no-sess','p1','ds-1','agent','','qa-no-sess','capture_qa','{"content":{"question":"q","answer":"a"}}','pending',0,'2026-01-01T00:00:00.000000+00:00','2026-01-01T00:00:00.000000+00:00'),
+		('trace-bad-json','p1','ds-1','agent','s1','trace-bad-json','capture_trace','{bad-json','pending',0,'2026-01-01T00:00:00.000000+00:00','2026-01-01T00:00:00.000000+00:00')`)
+	must(t, err)
+	enqueue("qa-owner", "capture_qa", "s1", `{"content":{"question":"q","answer":"a"}}`)
+	enqueue("trace-1", "capture_trace", "s1", `{"content":{"origin_function":"Read"}}`)
+
+	// With allowDeferredQA=false: only default-mode valid-JSON capture_trace is eligible.
+	got, err := s.ClaimNextFastInboxItemInDatasets(ctx, []string{"ds-1"}, false)
+	must(t, err)
+	if got.ID != "trace-1" {
+		t.Fatalf("allowDeferredQA=false claimed %q, want trace-1", got.ID)
+	}
+	if _, err := s.ClaimNextFastInboxItemInDatasets(ctx, []string{"ds-1"}, false); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("allowDeferredQA=false second claim = %v, want ErrNotFound", err)
+	}
+
+	// With allowDeferredQA=true: owner-scoped default-mode capture_qa with session_id is eligible,
+	// while document, tool_graph (including case/duplicate keys), non-owner QA, sessionless QA,
+	// and malformed JSON remain untouched.
+	got, err = s.ClaimNextFastInboxItemExcludingDatasets(ctx, []string{"ds-other"}, true)
+	must(t, err)
+	if got.ID != "qa-owner" {
+		t.Fatalf("allowDeferredQA=true claimed %q, want qa-owner", got.ID)
+	}
+	if _, err := s.ClaimNextFastInboxItemExcludingDatasets(ctx, nil, true); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("allowDeferredQA=true second claim = %v, want ErrNotFound", err)
+	}
+}
+
+func TestSessionFlushFairSchedulingAgingAndRestartPreservation(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	must(t, s.UpsertProject(ctx, Project{ID: "p-fair", Name: "Fair", DatasetID: "ds-fair"}))
+
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	seedJob := func(sess string, queuedAt, updatedAt time.Time, pendingQA int) SessionFlushJob {
+		job, _, err := s.EnqueueSessionFlushJob(ctx, "p-fair", "ds-fair", sess)
+		must(t, err)
+		must(t, s.WithTx(ctx, func(tx *sql.Tx) error {
+			return execSQL(ctx, tx, `UPDATE session_flush_jobs SET first_queued_at=?,created_at=?,updated_at=?,pending_qa_count=?,ready_at='' WHERE id=?`,
+				FormatUTCMicro(queuedAt), FormatUTCMicro(queuedAt), FormatUTCMicro(updatedAt), pendingQA, job.ID)
+		}))
+		return job
+	}
+
+	// 1. Short-session-first for young (<15m) jobs, while aged (>=15m) jobs preempt and order by oldest first_queued_at.
+	agedOldest := seedJob("sess-aged-1", now.Add(-25*time.Minute), now.Add(-1*time.Second), 12) // newest updated_at, oldest first_queued_at!
+	agedSecond := seedJob("sess-aged-2", now.Add(-16*time.Minute), now.Add(-10*time.Minute), 2)
+	youngLong := seedJob("sess-young-long", now.Add(-10*time.Minute), now.Add(-10*time.Minute), 8)
+	youngShort := seedJob("sess-young-short", now.Add(-2*time.Minute), now.Add(-1*time.Second), 1)
+
+	wantOrder := []string{agedOldest.ID, agedSecond.ID, youngShort.ID, youngLong.ID}
+	for i, wantID := range wantOrder {
+		claimed, err := s.ClaimNextSessionFlushExcludingDatasetsAt(ctx, nil, now)
+		must(t, err)
+		if claimed.ID != wantID {
+			t.Fatalf("claim #%d = %s, want %s (order=%v)", i+1, claimed.ID, wantID, wantOrder)
+		}
+		if i == 0 {
+			// Verify restart recovery & requeue preserve immutable first_queued_at (never kick to tail via updated_at).
+			must(t, s.RequeueSessionFlush(ctx, claimed.ID))
+			requeued, err := s.GetSessionFlushJob(ctx, "ds-fair", "sess-aged-1")
+			must(t, err)
+			if requeued.FirstQueuedAt != FormatUTCMicro(now.Add(-25*time.Minute)) {
+				t.Fatalf("RequeueSessionFlush overwrote first_queued_at: got %q", requeued.FirstQueuedAt)
+			}
+			// Re-claim must STILL pick agedOldest first despite fresh updated_at!
+			reclaimed, err := s.ClaimNextSessionFlushExcludingDatasetsAt(ctx, nil, now)
+			must(t, err)
+			if reclaimed.ID != agedOldest.ID {
+				t.Fatalf("requeued old job kicked to tail: claimed %s, want %s", reclaimed.ID, agedOldest.ID)
+			}
+			// RecoverStaleProcessingBefore must ALSO preserve first_queued_at.
+			_, recFlush, err := s.RecoverStaleProcessingBefore(ctx, "")
+			must(t, err)
+			if recFlush != 1 {
+				t.Fatalf("expected 1 recovered flush, got %d", recFlush)
+			}
+			recovered, err := s.GetSessionFlushJob(ctx, "ds-fair", "sess-aged-1")
+			must(t, err)
+			if recovered.FirstQueuedAt != FormatUTCMicro(now.Add(-25*time.Minute)) {
+				t.Fatalf("RecoverStaleProcessingBefore overwrote first_queued_at: got %q", recovered.FirstQueuedAt)
+			}
+			claimed, err = s.ClaimNextSessionFlushExcludingDatasetsAt(ctx, nil, now)
+			must(t, err)
+			if claimed.ID != agedOldest.ID {
+				t.Fatalf("recovered old job kicked to tail: claimed %s, want %s", claimed.ID, agedOldest.ID)
+			}
+		}
+		_, err = s.MarkSessionFlushSucceeded(ctx, claimed.ID)
+		must(t, err)
+	}
+}

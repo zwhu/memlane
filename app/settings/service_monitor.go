@@ -261,10 +261,7 @@ func (a *Controller) DualStateSummary() DualStateSummary {
 
 	reason := ""
 	if engineStarting || extractionPaused || engineFault {
-		reason = firstNonEmptyText(startupErr, snapLastErr, strings.TrimSpace(m.LastError), pauseReason, statusSummary)
-		if reason != "" {
-			reason = controlplane.RedactSecretText(reason)
-		}
+		reason = humanDualStateReason(startupErr, statusSummary, snapLastErr, strings.TrimSpace(m.LastError), pauseReason)
 	}
 	summary := DualStateSummary{
 		GatewayHealthy:   gatewayHealthy,
@@ -278,6 +275,35 @@ func (a *Controller) DualStateSummary() DualStateSummary {
 	m.dualCacheVal = summary
 	m.dualCacheValid = true
 	return summary
+}
+
+func humanDualStateReason(startupErr, statusSummary, snapLastErr, monitorLastErr, pauseReason string) string {
+	if startupErr != "" {
+		return controlplane.RedactSecretText(startupErr)
+	}
+	if statusSummary != "" &&
+		statusSummary != "提炼服务运行正常" &&
+		statusSummary != "记忆引擎正在处理提炼任务，运行正常" {
+		return controlplane.RedactSecretText(statusSummary)
+	}
+	raw := firstNonEmptyText(snapLastErr, monitorLastErr, pauseReason)
+	if raw == "" {
+		return ""
+	}
+	lower := strings.ToLower(raw)
+	switch {
+	case strings.Contains(lower, "engine_timeout") || strings.Contains(lower, "engine request timed out"):
+		return "记忆引擎响应超时，请稍后重试或查看服务日志"
+	case lower == "engine_unavailable" || strings.Contains(lower, "connection refused"):
+		return "记忆引擎暂时无法连接，请查看服务状态"
+	case lower == "engine_not_ready":
+		return "记忆引擎尚未就绪，请稍候"
+	case lower == "no_active_profile":
+		return "尚未配置或启用记忆提炼模型"
+	case lower == "handoff_unconfirmed":
+		return "正在确认模型配置切换，请稍候"
+	}
+	return controlplane.RedactSecretText(raw)
 }
 
 type ServiceMonitorState struct {

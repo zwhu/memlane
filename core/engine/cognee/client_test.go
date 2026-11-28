@@ -57,6 +57,7 @@ func openTestAdapter(t *testing.T, serve http.HandlerFunc) (*Adapter, Config) {
 		t.Logf("loopback bind unavailable, using in-process HTTP transport: %v", bindErr)
 		transport := inProcessTransport{handler: serve}
 		adapter.client.http.Transport = transport
+		adapter.client.ingestHTTP.Transport = transport
 		adapter.client.extractHTTP.Transport = transport
 	}
 	return adapter, cfg
@@ -610,6 +611,9 @@ func TestNewClientDefaultExtractTimeout(t *testing.T) {
 	if a.client.http.Timeout != 10*time.Second {
 		t.Fatalf("default http.Timeout = %v, want 10s", a.client.http.Timeout)
 	}
+	if a.client.ingestHTTP.Timeout != 60*time.Second {
+		t.Fatalf("default ingestHTTP.Timeout = %v, want 60s", a.client.ingestHTTP.Timeout)
+	}
 
 	customCfg := cfg
 	customCfg.ExtractTimeout = 45 * time.Second
@@ -673,6 +677,26 @@ func TestAdapterTimeoutClassification(t *testing.T) {
 		}
 	})
 
+	t.Run("ingest uses ingestHTTP timeout instead of 10s http timeout", func(t *testing.T) {
+		a, _ := openTestAdapter(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != apiPrefix+"/ingest" {
+				t.Fatalf("path = %q, want %q", r.URL.Path, apiPrefix+"/ingest")
+			}
+			time.Sleep(80 * time.Millisecond)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true,"entry_id":"e-slow","content_hash":"h1","deduplicated":false}`))
+		})
+		a.client.http.Timeout = 30 * time.Millisecond
+		a.client.ingestHTTP.Timeout = 2 * time.Second
+		res, err := a.Ingest(context.Background(), engine.IngestRequest{
+			Scope: engine.Scope{DatasetID: "ds"}, Kind: engine.IngestKindCaptureQA, Content: map[string]any{"question": "q", "answer": "a"},
+		})
+		requireNoError(t, err)
+		if res.EntryID != "e-slow" {
+			t.Fatalf("Ingest result = %+v, want entry_id=e-slow", res)
+		}
+	})
+
 	t.Run("net.Error timeout", func(t *testing.T) {
 		cfg := testConfig(t, "http://127.0.0.1:1")
 		a, err := New(cfg)
@@ -687,4 +711,35 @@ func TestAdapterTimeoutClassification(t *testing.T) {
 			t.Fatalf("net.Error timeout = %#v (%v), want %s wrapping DeadlineExceeded & ErrUnavailable", err, err, extractTimeoutCode)
 		}
 	})
+}
+
+func TestRunnerStatus409PreservesStructuredConflictCodes(t *testing.T) {
+	cases := []struct {
+		detail   string
+		wantCode string
+		wantErr  error
+	}{
+		{"idempotency_key_conflict", "idempotency_key_conflict", engine.ErrConflict},
+		{"generation_handoff_in_progress", "generation_handoff_in_progress", engine.ErrConflict},
+		{"generation_handoff_busy", "generation_handoff_busy", engine.ErrConflict},
+		{"model_digest_mismatch", "model_digest_mismatch", engine.ErrModelDigestMismatch},
+		{"unknown_custom_detail", "conflict", engine.ErrConflict},
+	}
+	for _, tc := range cases {
+		t.Run(tc.detail, func(t *testing.T) {
+			a, _ := openTestAdapter(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(`{"detail":"` + tc.detail + `"}`))
+			})
+			_, err := a.Ingest(context.Background(), engine.IngestRequest{
+				Scope: engine.Scope{DatasetID: "ds"}, Kind: engine.IngestKindCaptureQA,
+				Content: map[string]any{"question": "q", "answer": "a"},
+			})
+			var typed *engine.EngineError
+			if !errors.As(err, &typed) || typed.StatusCode != http.StatusConflict || typed.Code != tc.wantCode || !errors.Is(err, tc.wantErr) {
+				t.Fatalf("409 detail=%q -> %#v (%v), want code=%q err=%v", tc.detail, typed, err, tc.wantCode, tc.wantErr)
+			}
+		})
+	}
 }

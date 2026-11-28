@@ -299,27 +299,25 @@ func (a *App) trayFlyoutDualStateSection(c *ui.Context, dual settings.DualStateS
 		return
 	}
 	dotState := "warn"
-	textColor := tok.Warning
 	if dual.EngineStarting {
 		dotState = "run"
-		textColor = tok.Accent
 	} else if dual.EngineFault || a.monitor.State == "exited" || a.monitor.State == "degraded" {
 		dotState = "fail"
-		textColor = tok.Danger
 	}
+	surface := dualStateBannerSurface(dotState)
 	row := ui.ButtonBase(c.Key("tray-dual-state")).Role(ui.RoleButton).Label(label).
 		Cursor(ui.CursorPointer).FillWidth().Padding(sp2, sp3).Gap(4).
-		BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).AlignItems(ui.Stretch).Justify(ui.Start)
-	row.Background(homeHoverColor(row, "tray-dual-state-bg", tok.Fill1, tok.Hover))
+		BorderWidth(0, 0, 1, 0).BorderColor(surface.border).AlignItems(ui.Stretch).Justify(ui.Start)
+	row.Background(homeHoverColor(row, "tray-dual-state-bg", surface.bg, tok.Hover))
 	row.Children(func() {
 		ui.Column(c).FillWidth().Gap(4).Children(func() {
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 				v4StatusDot(c, dotState)
-				ui.Text(c, label).Font(fontUI).FontSize(fsCaption).FontWeight(600).TextColor(textColor).SingleLine().Grow(1).MinWidth(0)
-				ui.Icon(c, v4IconChev).FontSize(12).TextColor(tok.Text4).Shrink(0)
+				ui.Text(c, label).Font(fontUI).FontSize(fsCaption).FontWeight(500).TextColor(tok.Text1).SingleLine().Grow(1).MinWidth(0)
+				ui.Icon(c, v4IconChev).FontSize(12).TextColor(tok.Text3).Shrink(0)
 			})
 			if !dual.EngineStarting && dual.Reason != "" {
-				ui.Text(c, dual.Reason).Font(fontUI).FontSize(fsCaption).FontWeight(400).TextColor(tok.Text3).LineHeight(1.4)
+				ui.Text(c, dual.Reason).Font(fontUI).FontSize(fsCaption).FontWeight(400).TextColor(tok.Text2).LineHeight(1.4)
 			}
 		})
 	}).OnClick(func() {

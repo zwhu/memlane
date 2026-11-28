@@ -89,6 +89,7 @@ type Server struct {
 	codeIndexMu       sync.Mutex
 	codeIndexInFlight map[string]struct{}
 
+	toolGraph      toolGraphCoordinator
 	monitorHistory runtimeMonitorHistory
 }
 
@@ -181,6 +182,7 @@ func NewServer(cfg Config) (*Server, error) {
 		activeValidations: make(map[string]*activeValidation),
 	}
 	s.inbox = &InboxWorker{cfg: cfg, wake: make(chan struct{}, cfg.InboxWorkers), server: s}
+	s.reconcileStaleToolGraphJobs(context.Background())
 	s.handler = s.routes()
 	return s, nil
 }
@@ -250,6 +252,12 @@ func (s *Server) routes() http.Handler {
 	both("POST", "/reading-state/mark-read", s.markReading)
 	both("POST", "/reading-state/mark-all-read", s.markReading)
 	both("GET", "/graph", s.graph)
+	both("PUT", "/tool-graph/settings", s.updateToolGraphSettings)
+	both("PUT", "/projects/{id}/tool-graph/settings", s.updateToolGraphSettings)
+	both("GET", "/projects/{id}/tool-graph/preview", s.previewToolGraph)
+	both("POST", "/projects/{id}/tool-graph", s.startToolGraph)
+	both("GET", "/projects/{id}/tool-graph/{operation}", s.getToolGraphJob)
+	both("DELETE", "/projects/{id}/tool-graph/{operation}", s.cancelToolGraphJob)
 	both("GET", "/generation", s.generation)
 	both("PUT", "/generation/profiles/{id}", s.saveProfile)
 	mux.HandleFunc("POST /api/generation/profiles", s.saveProfile)
@@ -488,15 +496,11 @@ func (s *Server) shutdown(ctx context.Context, l *loopback) error {
 	active := s.beginValidationShutdown()
 	httpErr := l.http.Shutdown(ctx)
 	valErr := s.waitActiveValidations(ctx, active)
-	if httpErr != nil {
-		l.cancel()
-		return errors.Join(httpErr, valErr)
-	}
-	if err := s.inbox.Stop(ctx); err != nil {
-		l.cancel()
-		return errors.Join(err, valErr)
-	}
+	inboxErr := s.inbox.Stop(ctx)
 	l.cancel()
+	if httpErr != nil || inboxErr != nil {
+		return errors.Join(httpErr, inboxErr, valErr)
+	}
 	select {
 	case <-l.done:
 	case <-ctx.Done():

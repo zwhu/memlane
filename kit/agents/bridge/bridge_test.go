@@ -90,6 +90,7 @@ func makeRequest(t *testing.T, structured bool) *ParsedRequest {
 }
 
 func TestCodexAndTraeProtocol(t *testing.T) {
+	t.Cleanup(CloseAllPools)
 	for _, test := range []struct {
 		kind, scenario, code string
 		structured, retry    bool

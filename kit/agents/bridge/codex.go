@@ -7,8 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-
-	"github.com/zwhu/memlane/kit/agents"
 )
 
 type rpc struct {
@@ -123,6 +121,10 @@ func codexConfig(opts ExecOptions, provider, work string, features []string) []b
 }
 
 func ExecuteCodexOrTraeX(ctx context.Context, opts ExecOptions, req *ParsedRequest) (out string, err error) {
+	return executeCodexWithPool(ctx, opts, req, defaultCodexPool)
+}
+
+func executeCodexWithPool(ctx context.Context, opts ExecOptions, req *ParsedRequest, pool *codexWorkerPool) (out string, err error) {
 	if opts.BridgeKind == "" {
 		opts.BridgeKind = "codex"
 	}
@@ -151,37 +153,81 @@ func ExecuteCodexOrTraeX(ctx context.Context, opts ExecOptions, req *ParsedReque
 	if e != nil {
 		return "", e
 	}
-	w, e := createWorkspace(opts, "codex")
+	authBytes, authSHA256, e := readCodexAuth(opts)
 	if e != nil {
-		return "", fault("codex_process_unavailable", 503)
-	}
-	remove := true
-	defer func() {
-		if remove {
-			_ = os.RemoveAll(w.root)
-		}
-	}()
-	if e := stageCodexAuth(opts, w); e != nil {
 		return "", fault("codex_authentication_required", 409)
+	}
+	envSHA256 := codexEnvDigest(opts)
+	scope := codexPoolScope{
+		bridgeKind:    opts.BridgeKind,
+		authHome:      opts.AuthHome,
+		workspaceRoot: opts.WorkspaceRoot,
 	}
 	excluded := map[string]bool{}
 	for attempt := 0; attempt < 3; attempt++ {
 		features := selectedFeatures(key, supported, excluded)
-		if e := writePrivate(filepath.Join(w.private, config), codexConfig(opts, provider, w.task, features), 0o600); e != nil {
-			return "", fault("codex_process_unavailable", 503)
+		poolKey := buildCodexPoolKey(opts, key, authSHA256, provider, features, envSHA256)
+		worker, gen, ok := pool.acquire(scope, poolKey)
+		if !ok {
+			return "", fault("codex_cancelled", 499)
+		}
+		if worker != nil {
+			var turnSent bool
+			out, turnSent, err = worker.runTurn(ctx, opts, req, provider)
+			if err == nil {
+				worker.uses++
+				pool.release(worker)
+				return out, nil
+			}
+			if !turnSent && ctx.Err() == nil && isCodexTransportClosed(err) {
+				var cleanupErr error
+				if !pool.destroyActive(worker, &cleanupErr) {
+					return "", cleanupErr
+				}
+				// Reused idle process died before turn/start; transparently retry once with a fresh worker.
+			} else {
+				if !pool.destroyActive(worker, &err) {
+					out = ""
+				}
+				return "", err
+			}
+		}
+		gen, ok = pool.beginSpawn()
+		if !ok {
+			return "", fault("codex_cancelled", 499)
 		}
 		var unsupported string
-		out, unsupported, remove, err = codexAttempt(ctx, opts, req, w, provider, features)
-		if unsupported == "" {
-			return out, err
+		worker, unsupported, err = spawnCodexWorker(ctx, opts, poolKey, scope, gen, provider, config, features, authBytes)
+		if unsupported != "" {
+			pool.finishActive()
+			excluded[unsupported] = true
+			excludeFeature(key, unsupported)
+			continue
 		}
-		excluded[unsupported] = true
-		excludeFeature(key, unsupported)
+		if err != nil {
+			pool.finishActive()
+			return "", err
+		}
+		out, _, err = worker.runTurn(ctx, opts, req, provider)
+		if err != nil {
+			if !pool.destroyActive(worker, &err) {
+				out = ""
+			}
+			return "", err
+		}
+		worker.uses++
+		pool.release(worker)
+		return out, nil
 	}
 	return "", err
 }
 
-func stageCodexAuth(opts ExecOptions, w workspace) error {
+func isCodexTransportClosed(err error) bool {
+	var failure *BridgeError
+	return errors.As(err, &failure) && failure.Code == "codex_transport_closed"
+}
+
+func stageCodexAuth(opts ExecOptions, w workspace, authBytes []byte) error {
 	if opts.BridgeKind == "traex" {
 		target := filepath.Join(w.private, "cli")
 		if err := os.Mkdir(target, 0o700); err != nil {
@@ -189,90 +235,63 @@ func stageCodexAuth(opts ExecOptions, w workspace) error {
 		}
 		return os.Symlink(filepath.Join(opts.AuthHome, "cli", "auth.json"), filepath.Join(target, "auth.json"))
 	}
-	auth, err := agents.SafeReadFile(filepath.Join(opts.AuthHome, "auth.json"), 1<<20)
-	if err != nil {
-		return err
-	}
-	return writePrivate(filepath.Join(w.private, "auth.json"), auth, 0o600)
+	return writePrivate(filepath.Join(w.private, "auth.json"), authBytes, 0o600)
 }
 
-func codexAttempt(ctx context.Context, opts ExecOptions, req *ParsedRequest, w workspace, provider string, features []string) (out, unsupported string, clean bool, err error) {
-	t, err := startTransport(ctx, opts, w, "codex", []string{"app-server", "--strict-config", "--stdio"}, codexEnvironment(w, opts), 8<<20, 64<<20)
-	if err != nil {
-		return "", "", true, err
+func spawnCodexWorker(ctx context.Context, opts ExecOptions, poolKey codexPoolKey, scope codexPoolScope, poolGen uint64, provider, config string, features []string, authBytes []byte) (worker *codexWorker, unsupported string, err error) {
+	w, e := createWorkspace(opts, "codex")
+	if e != nil {
+		return nil, "", fault("codex_process_unavailable", 503)
+	}
+	remove := true
+	defer func() {
+		if remove {
+			_ = os.RemoveAll(w.root)
+		}
+	}()
+	if e := stageCodexAuth(opts, w, authBytes); e != nil {
+		return nil, "", fault("codex_authentication_required", 409)
+	}
+	if e := writePrivate(filepath.Join(w.private, config), codexConfig(opts, provider, w.task, features), 0o600); e != nil {
+		return nil, "", fault("codex_process_unavailable", 503)
+	}
+	t, e := startTransport(ctx, opts, w, "codex", []string{"app-server", "--strict-config", "--stdio"}, codexEnvironment(w, opts), 8<<20, 64<<20)
+	if e != nil {
+		return nil, "", e
 	}
 	r := rpc{transport: t}
 	initialized := false
-	thread := codexTurn{}
 	defer func() {
-		if r.interrupted(err) && thread.thread != "" && thread.active() != "" {
-			r.interrupt(map[string]any{"method": "turn/interrupt", "id": r.seq + 1, "params": map[string]any{"threadId": thread.thread, "turnId": thread.active()}})
+		if worker != nil {
+			return
 		}
-		clean = r.cleanup(&err)
-		if !clean {
-			out = ""
-		}
+		clean := r.cleanup(&err)
+		remove = clean
 		var failure *BridgeError
 		if clean && !initialized && r.process.waitErr != nil && errors.As(err, &failure) && failure.Code == "codex_transport_closed" {
 			unsupported = unknownStartupFeature(r.process.diagnostics(), features)
 		}
 	}()
-	_, err = r.call(ctx, "initialize", map[string]any{"clientInfo": map[string]any{"name": opts.ClientName, "version": "1"}, "capabilities": map[string]any{"experimentalApi": true}})
+	_, err = r.call(ctx, "initialize", map[string]any{
+		"clientInfo":   map[string]any{"name": opts.ClientName, "version": "1"},
+		"capabilities": map[string]any{"experimentalApi": true},
+	})
 	if err != nil {
-		return
+		return nil, "", err
 	}
 	initialized = true
 	if err = r.notify(ctx, "initialized", map[string]any{}); err != nil {
-		return
+		return nil, "", err
 	}
-	instructions := "Complete only this isolated model request."
-	if provider == "trae" {
-		instructions += " Return only the JSON object constrained by outputSchema, without Markdown. For a text envelope put the answer in its text field. Required output schema: " + encodeJSON(req.TransportSchema)
+	remove = false
+	worker = &codexWorker{
+		key:     poolKey,
+		scope:   scope,
+		poolGen: poolGen,
+		w:       w,
+		rpc:     r,
 	}
-	start, e := r.call(ctx, "thread/start", map[string]any{
-		"cwd": w.task, "runtimeWorkspaceRoots": []any{}, "permissions": opts.PermissionProfile,
-		"model": opts.Model, "modelProvider": provider, "approvalPolicy": "never", "ephemeral": true,
-		"allowProviderModelFallback": false, "dynamicTools": []any{}, "baseInstructions": req.System, "developerInstructions": instructions,
-	})
-	if e != nil {
-		err = e
-		return
-	}
-	thread.thread = text(object(start["thread"])["id"])
-	roots, ok := start["runtimeWorkspaceRoots"].([]any)
-	if thread.thread == "" || start["model"] != opts.Model || start["modelProvider"] != provider || !ok || len(roots) != 0 ||
-		object(start["activePermissionProfile"])["id"] != opts.PermissionProfile {
-		err = fault("codex_model_or_permissions_changed")
-		return
-	}
-	id, e := r.request(ctx, "turn/start", map[string]any{
-		"threadId": thread.thread, "input": []any{map[string]any{"type": "text", "text": req.Prompt, "text_elements": []any{}}},
-		"outputSchema": req.TransportSchema, "permissions": opts.PermissionProfile,
-	})
-	if e != nil {
-		err = e
-		return
-	}
-	for {
-		row, e := r.read(ctx)
-		if e != nil {
-			err = e
-			return
-		}
-		finished, e := thread.consume(row, id, opts)
-		if e != nil {
-			err = e
-			return
-		}
-		if finished {
-			break
-		}
-	}
-	out, err = ValidateOutput(thread.final, req.OriginalSchema, req.TransportSchema, MaxBodyBytes)
-	if err != nil {
-		err = fault("codex_schema_failed")
-	}
-	return
+	return worker, "", nil
 }
 
 type codexTurn struct {

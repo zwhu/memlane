@@ -308,3 +308,125 @@ func TestManagedEngineGateHoldsInboxPendingUntilReady(t *testing.T) {
 		t.Fatalf("expected item to remain pending while gated, got %+v err=%v", got, err)
 	}
 }
+
+func TestRuntimeMonitorBusyEngineTimeoutGraceAndExpiry(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	ws := t.TempDir()
+	proj := domain.Project{ID: "p-busy", Name: "Busy", DatasetID: "22222222-2222-4222-8222-222222222222", Aliases: []string{ws}, AutoCapture: true}
+	if err := store.UpsertProject(ctx, proj); err != nil {
+		t.Fatal(err)
+	}
+	eng := &controllableHealthEngine{
+		status: engine.HealthStatus{OK: true, Engine: "cognee", Capabilities: engine.Capabilities{HybridRecall: true}},
+	}
+	srv, err := NewServer(Config{
+		Store:           store,
+		Engine:          eng,
+		ManagementToken: testManagement,
+		DaemonStatus: func(context.Context) map[string]any {
+			return map[string]any{
+				"owner_pid": 100,
+				"phase":     "ready",
+				"state":     daemonkit.StateReady,
+				"services": []daemonkit.ServiceStatus{
+					{Role: "cognee-engine", PID: 4242, State: daemonkit.StateReady},
+				},
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.monitorHistory.mu.Lock()
+	srv.monitorHistory.busyTimeoutGrace = 250 * time.Millisecond
+	srv.monitorHistory.mu.Unlock()
+
+	// 1. Prime healthy snapshot.
+	mon := decodeResponse[map[string]any](t, manage(t, srv, http.MethodGet, "/v1/runtime/monitor", "", http.StatusOK))
+	if mon["state"] != "ready" || mon["engine_ok"] != true {
+		t.Fatalf("expected initial ready monitor, got %+v", mon)
+	}
+
+	// 2. Idle engine timeout must still surface degraded immediately.
+	eng.mu.Lock()
+	eng.status = engine.HealthStatus{OK: false}
+	eng.err = &engine.EngineError{Code: "engine_timeout", Message: "engine request timed out", Err: errors.Join(engine.ErrUnavailable, context.DeadlineExceeded)}
+	eng.mu.Unlock()
+	mon = decodeResponse[map[string]any](t, manage(t, srv, http.MethodGet, "/v1/runtime/monitor", "", http.StatusOK))
+	if mon["state"] != "degraded" || mon["engine_ok"] != false || mon["status_summary"] != "提炼服务连接超时" {
+		t.Fatalf("idle engine timeout must flip degraded immediately, got %+v", mon)
+	}
+
+	// 3. Recover healthy, then mark active extraction work in flight.
+	eng.mu.Lock()
+	eng.status = engine.HealthStatus{OK: true, Engine: "cognee", Capabilities: engine.Capabilities{HybridRecall: true}}
+	eng.err = nil
+	eng.mu.Unlock()
+	mon = decodeResponse[map[string]any](t, manage(t, srv, http.MethodGet, "/v1/runtime/monitor", "", http.StatusOK))
+	if mon["state"] != "ready" || mon["engine_ok"] != true {
+		t.Fatalf("expected recovery to ready, got %+v", mon)
+	}
+
+	srv.inbox.markExtractActive(proj.DatasetID)
+	defer srv.inbox.releaseExtract(proj.DatasetID)
+
+	// 4. Transient timeout while alive & actively extracting stays ready within grace window.
+	eng.mu.Lock()
+	eng.status = engine.HealthStatus{OK: false}
+	eng.err = &engine.EngineError{Code: "engine_timeout", Message: "engine request timed out", Err: errors.Join(engine.ErrUnavailable, context.DeadlineExceeded)}
+	eng.mu.Unlock()
+	mon = decodeResponse[map[string]any](t, manage(t, srv, http.MethodGet, "/v1/runtime/monitor", "", http.StatusOK))
+	if mon["state"] != "ready" || mon["engine_ok"] != true || mon["last_error"] != "" {
+		t.Fatalf("transient busy timeout should stay ready within grace, got %+v", mon)
+	}
+	if mon["status_summary"] != "记忆引擎正在处理提炼任务，运行正常" {
+		t.Fatalf("expected busy-healthy summary, got %q", mon["status_summary"])
+	}
+
+	// 5. Non-timeout connection failure while busy still flips degraded immediately, and a
+	// follow-up timeout MUST NOT resurrect the degraded snapshot back to ready.
+	eng.mu.Lock()
+	eng.err = errors.New("dial tcp 127.0.0.1:18171: connection refused")
+	eng.mu.Unlock()
+	mon = decodeResponse[map[string]any](t, manage(t, srv, http.MethodGet, "/v1/runtime/monitor", "", http.StatusOK))
+	if mon["state"] != "degraded" || mon["engine_ok"] != false {
+		t.Fatalf("non-timeout error while busy must degrade immediately, got %+v", mon)
+	}
+	eng.mu.Lock()
+	eng.err = &engine.EngineError{Code: "engine_timeout", Message: "engine request timed out", Err: errors.Join(engine.ErrUnavailable, context.DeadlineExceeded)}
+	eng.mu.Unlock()
+	mon = decodeResponse[map[string]any](t, manage(t, srv, http.MethodGet, "/v1/runtime/monitor", "", http.StatusOK))
+	if mon["state"] != "degraded" || mon["engine_ok"] != false {
+		t.Fatalf("timeout after non-timeout degradation must NOT resurrect ready, got %+v", mon)
+	}
+
+	// 6. Recover, then verify sustained timeout beyond grace window DOES degrade and stays degraded on follow-up timeouts.
+	eng.mu.Lock()
+	eng.status = engine.HealthStatus{OK: true, Engine: "cognee", Capabilities: engine.Capabilities{HybridRecall: true}}
+	eng.err = nil
+	eng.mu.Unlock()
+	mon = decodeResponse[map[string]any](t, manage(t, srv, http.MethodGet, "/v1/runtime/monitor", "", http.StatusOK))
+	if mon["state"] != "ready" {
+		t.Fatalf("expected ready before expiry check, got %+v", mon)
+	}
+
+	eng.mu.Lock()
+	eng.status = engine.HealthStatus{OK: false}
+	eng.err = &engine.EngineError{Code: "engine_timeout", Message: "engine request timed out", Err: errors.Join(engine.ErrUnavailable, context.DeadlineExceeded)}
+	eng.mu.Unlock()
+	mon = decodeResponse[map[string]any](t, manage(t, srv, http.MethodGet, "/v1/runtime/monitor", "", http.StatusOK))
+	if mon["state"] != "ready" {
+		t.Fatalf("first timeout inside grace should stay ready, got %+v", mon)
+	}
+	time.Sleep(280 * time.Millisecond)
+	mon = decodeResponse[map[string]any](t, manage(t, srv, http.MethodGet, "/v1/runtime/monitor", "", http.StatusOK))
+	if mon["state"] != "degraded" || mon["engine_ok"] != false || mon["status_summary"] != "提炼服务连接超时" {
+		t.Fatalf("sustained timeout past grace window must degrade, got %+v", mon)
+	}
+	// Immediate follow-up timeout MUST stay degraded (never re-arm a fresh grace window).
+	mon = decodeResponse[map[string]any](t, manage(t, srv, http.MethodGet, "/v1/runtime/monitor", "", http.StatusOK))
+	if mon["state"] != "degraded" || mon["engine_ok"] != false || mon["status_summary"] != "提炼服务连接超时" {
+		t.Fatalf("follow-up timeout after grace expiry must stay degraded, got %+v", mon)
+	}
+}

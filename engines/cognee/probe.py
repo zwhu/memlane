@@ -1,16 +1,9 @@
 """Isolated synthetic probe against the pinned official native LLM adapter."""
-import asyncio
-import contextlib
-import io
-import json
-import os
+import asyncio, contextlib, io, json, os, sys, tempfile
 from pathlib import Path
-import sys
-import tempfile
 
 from . import watch_owner
 from .runner import verify_source, _install_source_only_import_hook, scrub_environment
-
 
 class ProbeFailure(Exception):
     def __init__(self, reason, *, unknown=False):
@@ -166,10 +159,12 @@ class CompletionObservation:
 
 
 async def probe(config):
+    from .capacity import DEFAULT_CONCURRENCY_LIMIT
     from .http_policy import generation_http_policy
     environment = config.get('generation_environment', os.environ)
+    raw_conc = config.get('generation_max_concurrent_requests')
     async with generation_http_policy(endpoint=environment.get('LLM_ENDPOINT'),
-            max_concurrent_requests=config.get('generation_max_concurrent_requests', 2),
+            max_concurrent_requests=DEFAULT_CONCURRENCY_LIMIT if raw_conc is None else raw_conc,
             backend_kind=config.get('generation_backend_kind', 'unknown')):
         return await _probe(config)
 

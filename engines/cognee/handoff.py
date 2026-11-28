@@ -10,7 +10,7 @@ import time
 
 
 from . import PolicyError
-from .capacity import EndpointCapacity
+from .capacity import DEFAULT_CONCURRENCY_LIMIT, EndpointCapacity
 from .language_egress import DEFAULT_LANGUAGE, set_default_language
 from .llm_config import compute_model_digest, environment_from_generation_config, native_llm_configuration
 from .ollama_schema import evidence_matches, register_verified_schema
@@ -207,7 +207,8 @@ class ModelHandoffController:
                 if not all(isinstance(env.get(key), str) and env[key].strip()
                            for key in ('LLM_PROVIDER', 'LLM_MODEL', 'LLM_ENDPOINT')):
                     raise ValueError('incomplete LLM configuration')
-                limit = profile.get('max_concurrent_requests', 2)
+                raw_limit = profile.get('max_concurrent_requests')
+                limit = DEFAULT_CONCURRENCY_LIMIT if raw_limit is None else raw_limit
                 kind = profile.get('bridge_kind') or env['LLM_PROVIDER']
                 capacity = EndpointCapacity(env['LLM_ENDPOINT'], limit, backend_kind=kind)
                 if capacity.origin.scheme not in ('http', 'https') or not capacity.origin.host:
