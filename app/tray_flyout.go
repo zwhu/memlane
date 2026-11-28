@@ -330,17 +330,22 @@ func (a *App) trayFlyoutComponentsSection(c *ui.Context) {
 	cog := a.settingsController.ServiceCogneeComponent()
 	ctrl := a.settingsController.ServiceControlComponent()
 	ch := a.settingsController.ServiceChannelComponent()
-	todayCount := a.trayTodayMemoryCount(time.Now())
+	todayCount, todayKnown := a.trayTodayMemoryStatus(time.Now())
+	todayText := "—"
+	if todayKnown {
+		todayText = fmt.Sprintf("%d 条", todayCount)
+	}
 
 	ui.Column(c.Key("tray-components")).FillWidth().Padding(sp2, sp3).Gap(4).
 		BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).Children(func() {
 		trayCompRow(c, cog.Name, cog.DotState, cog.CompactStatus, cog.StatusColor)
 		trayCompRow(c, ctrl.Name, ctrl.DotState, ctrl.CompactStatus, ctrl.StatusColor)
 		trayCompRow(c, ch.Name, ch.DotState, ch.CompactStatus, ch.StatusColor)
-		ui.Row(c).FillWidth().Padding(4, 0, 0, 0).AlignItems(ui.Center).BorderWidth(1, 0, 0, 0).BorderColor(tok.Border).Children(func() {
+		ui.Row(c).FillWidth().Padding(4, 0, 0, 0).AlignItems(ui.Center).BorderWidth(1, 0, 0, 0).BorderColor(tok.Border).
+			Tooltip("按原始记录日期统计，与总览「今天新增」口径一致").Children(func() {
 			ui.Text(c, "今日新增记忆").Font(fontUI).FontSize(fsCaption).FontWeight(400).TextColor(tok.Text3).SingleLine()
 			ui.Spacer(c)
-			ui.Text(c, fmt.Sprintf("%d 条", todayCount)).Font(fontMono).FontSize(fsCaption).FontWeight(500).FontFeatures("tnum").TextColor(tok.Text1).SingleLine()
+			ui.Text(c, todayText).Font(fontMono).FontSize(fsCaption).FontWeight(500).FontFeatures("tnum").TextColor(tok.Text1).SingleLine()
 		})
 	})
 }

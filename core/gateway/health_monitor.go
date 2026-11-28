@@ -755,6 +755,42 @@ func (s *Server) monitor(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, err)
 		return
 	}
+	today := checked.Format(time.DateOnly)
+	var todayKnowledge int
+	if err := s.cfg.Store.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM catalog_docs d WHERE d.is_knowledge=1
+		AND d.effective_date=? AND d.dataset_id IN (
+			SELECT dataset_id FROM projects WHERE dataset_id<>'' UNION SELECT dataset_id FROM common_config WHERE dataset_id<>'')`,
+		today).Scan(&todayKnowledge); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	type monitorProjectQueue struct {
+		ProjectID      string `json:"project_id"`
+		DatasetID      string `json:"dataset_id"`
+		Pending        int    `json:"pending"`
+		Processing     int    `json:"processing"`
+		Failed         int    `json:"failed"`
+		PublishPending int    `json:"publish_pending"`
+		PublishFailed  int    `json:"publish_failed"`
+	}
+	projectQueues, err := readRows(ctx, s.cfg.Store.DB(), `SELECT p.id,p.dataset_id,
+		(SELECT count(*) FROM capture_inbox i WHERE i.project_id=p.id AND i.status='pending') +
+		(SELECT count(*) FROM session_flush_jobs f WHERE f.project_id=p.id AND f.status='pending'),
+		(SELECT count(*) FROM capture_inbox i WHERE i.project_id=p.id AND i.status='processing') +
+		(SELECT count(*) FROM session_flush_jobs f WHERE f.project_id=p.id AND f.status='processing'),
+		(SELECT count(*) FROM capture_inbox i WHERE i.project_id=p.id AND i.status='failed') +
+		(SELECT count(*) FROM session_flush_jobs f WHERE f.project_id=p.id AND f.status='failed'),
+		(SELECT count(*) FROM catalog_publish_state c WHERE c.project_id=p.id AND c.status='pending'),
+		(SELECT count(*) FROM catalog_publish_state c WHERE c.project_id=p.id AND c.status='failed')
+		FROM projects p ORDER BY p.name,p.id`, nil, func(row rowScanner) (monitorProjectQueue, error) {
+		var pq monitorProjectQueue
+		err := row.Scan(&pq.ProjectID, &pq.DatasetID, &pq.Pending, &pq.Processing, &pq.Failed, &pq.PublishPending, &pq.PublishFailed)
+		return pq, err
+	})
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
 
 	startupError := firstNonEmptyString(startupEngineErr, startupPrepareErr, s.startupModelError())
 	if startupError == "" {
@@ -794,9 +830,12 @@ func (s *Server) monitor(w http.ResponseWriter, r *http.Request) {
 		"next_action":    nextAction,
 		"log_tail":       logTail,
 		"summary": map[string]any{
-			"projects_count":  projects,
-			"filtered_count":  inbox.FilteredCount,
-			"recent_filtered": inbox.RecentFiltered,
+			"projects_count":        projects,
+			"today_day":             today,
+			"today_knowledge_count": todayKnowledge,
+			"project_queues":        projectQueues,
+			"filtered_count":        inbox.FilteredCount,
+			"recent_filtered":       inbox.RecentFiltered,
 		},
 	})
 }

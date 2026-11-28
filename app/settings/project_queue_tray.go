@@ -122,6 +122,7 @@ func (a *Controller) traySummaryFingerprint() uint64 {
 		h = fnvMixBool(h, q != nil)
 		if q != nil {
 			h = fnvMixBool(h, q.Loaded)
+			h = fnvMixBool(h, q.inboxLoaded)
 			h = fnvMixBool(h, q.LastError != "")
 			h = fnvMixBool(h, q.DocumentError != "")
 			h = fnvMixUint64(h, uint64(q.InboxFailed))
@@ -160,7 +161,7 @@ func (a *Controller) TrayQueueSummary() ProjectQueueSummary {
 			if q.InboxFailed > 0 || q.CatalogPublishFailed > 0 || q.LastError != "" || q.DocumentError != "" {
 				errors = max(1, q.InboxFailed+q.CatalogPublishFailed)
 			}
-			if q.Loaded && q.DocumentError == "" {
+			if (q.Loaded || q.inboxLoaded) && q.DocumentError == "" {
 				progress = max(0, q.InboxPending) + max(0, q.InboxProcessing) + max(0, q.CatalogPublishPending) + max(q.PendingDocumentsCount, len(q.Documents))
 			}
 		}
@@ -196,4 +197,45 @@ func (a *Controller) TrayQueueSummary() ProjectQueueSummary {
 	a.trayCache.summarySig, a.trayCache.summaryValid, a.trayCache.summary = sig, true, out
 	a.trayCache.summaryComputations++
 	return out
+}
+
+func (a *Controller) reconcileProjectQueuesFromMonitor(rows []MonitorProjectQueueSummary) {
+	if len(rows) == 0 || len(a.access.Directory.Projects) == 0 {
+		return
+	}
+	byID := make(map[string]MonitorProjectQueueSummary, len(rows))
+	byDataset := make(map[string]MonitorProjectQueueSummary, len(rows))
+	for _, r := range rows {
+		if r.ProjectID != "" {
+			byID[r.ProjectID] = r
+		}
+		if r.DatasetID != "" {
+			byDataset[r.DatasetID] = r
+		}
+	}
+	for _, p := range a.access.Directory.Projects {
+		row, ok := byID[p.ID]
+		if !ok && p.Dataset != "" {
+			row, ok = byDataset[p.Dataset]
+		}
+		if !ok {
+			continue
+		}
+		q := a.ProjectQueue(p)
+		changed := !q.inboxLoaded ||
+			q.InboxPending != row.Pending ||
+			q.InboxProcessing != row.Processing ||
+			q.InboxFailed != row.Failed ||
+			q.CatalogPublishPending != row.PublishPending ||
+			q.CatalogPublishFailed != row.PublishFailed
+		q.InboxPending = row.Pending
+		q.InboxProcessing = row.Processing
+		q.InboxFailed = row.Failed
+		q.CatalogPublishPending = row.PublishPending
+		q.CatalogPublishFailed = row.PublishFailed
+		q.inboxLoaded = true
+		if changed {
+			q.StateVersion++
+		}
+	}
 }

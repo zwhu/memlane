@@ -430,3 +430,75 @@ func TestRuntimeMonitorBusyEngineTimeoutGraceAndExpiry(t *testing.T) {
 		t.Fatalf("follow-up timeout after grace expiry must stay degraded, got %+v", mon)
 	}
 }
+
+func TestRuntimeMonitorReportsLiveTodayKnowledgeCountAndProjectQueues(t *testing.T) {
+	srv, store, _ := testServer(t, nil)
+	ctx := context.Background()
+	now := time.Now()
+	today := now.Format(time.DateOnly)
+	yesterday := now.AddDate(0, 0, -1)
+
+	// 1 project knowledge today + 1 common knowledge today = 2 counted.
+	// Yesterday knowledge, raw_doc today, and unmanaged dataset today must be excluded.
+	seedDoc(t, store, "ds", "today-proj", "knowledge", "code_change", now, -10)
+	seedDoc(t, store, "common", "today-common", "common", "experience", now, -20)
+	seedDoc(t, store, "ds", "yesterday-proj", "knowledge", "code_change", yesterday, -30)
+	seedDoc(t, store, "ds", "today-raw", "raw_doc", "", now, -40)
+	seedDoc(t, store, "foreign", "today-foreign", "knowledge", "code_change", now, -50)
+
+	// Seed 1 pending capture_inbox + 1 processing session_flush_job + 1 pending catalog_publish_state.
+	if _, err := store.DB().ExecContext(ctx, `INSERT INTO capture_inbox(id,project_id,dataset_id,agent_id,session_id,message_id,kind,payload_json,status,attempts,created_at,updated_at)
+		VALUES('inb-1','p','ds','agent','s1','m1','capture_qa','{}','pending',0,?,?)`, domain.NowUTCNS(), domain.NowUTCNS()); err != nil {
+		t.Fatalf("insert capture_inbox: %v", err)
+	}
+	if _, err := store.DB().ExecContext(ctx, `INSERT INTO session_flush_jobs(id,project_id,dataset_id,session_id,status,attempts,ready_at,first_queued_at,created_at,updated_at)
+		VALUES('flush-1','p','ds','s2','processing',1,?,?,?,?)`, domain.NowUTCNS(), domain.NowUTCNS(), domain.NowUTCNS(), domain.NowUTCNS()); err != nil {
+		t.Fatalf("insert session_flush_jobs: %v", err)
+	}
+	if _, err := store.DB().ExecContext(ctx, `INSERT INTO catalog_publish_state(dataset_id,project_id,status,updated_at)
+		VALUES('ds','p','pending',?)`, domain.NowUTCNS()); err != nil {
+		t.Fatalf("insert catalog_publish_state: %v", err)
+	}
+
+	mon := decodeResponse[struct {
+		Summary struct {
+			ProjectsCount       int    `json:"projects_count"`
+			TodayDay            string `json:"today_day"`
+			TodayKnowledgeCount *int   `json:"today_knowledge_count"`
+			ProjectQueues       []struct {
+				ProjectID      string `json:"project_id"`
+				DatasetID      string `json:"dataset_id"`
+				Pending        int    `json:"pending"`
+				Processing     int    `json:"processing"`
+				Failed         int    `json:"failed"`
+				PublishPending int    `json:"publish_pending"`
+				PublishFailed  int    `json:"publish_failed"`
+			} `json:"project_queues"`
+		} `json:"summary"`
+	}](t, manage(t, srv, http.MethodGet, "/v1/runtime/monitor", "", http.StatusOK))
+
+	if mon.Summary.TodayDay != today || mon.Summary.TodayKnowledgeCount == nil || *mon.Summary.TodayKnowledgeCount != 2 {
+		t.Fatalf("unexpected monitor today summary: day=%q count=%v (want day=%q count=2)", mon.Summary.TodayDay, mon.Summary.TodayKnowledgeCount, today)
+	}
+	if len(mon.Summary.ProjectQueues) != 1 {
+		t.Fatalf("expected 1 project queue summary, got %+v", mon.Summary.ProjectQueues)
+	}
+	pq := mon.Summary.ProjectQueues[0]
+	if pq.ProjectID != "p" || pq.Pending != 1 || pq.Processing != 1 || pq.Failed != 0 || pq.PublishPending != 1 || pq.PublishFailed != 0 {
+		t.Fatalf("unexpected monitor project queue counts: %+v", pq)
+	}
+
+	// Verify exact parity with /v1/overview/bootstrap day_buckets[today].
+	ov := decodeResponse[struct {
+		DayBuckets []dayBucket `json:"day_buckets"`
+	}](t, manage(t, srv, http.MethodGet, "/v1/overview/bootstrap", "", http.StatusOK))
+	ovToday := 0
+	for _, b := range ov.DayBuckets {
+		if b.Day == today {
+			ovToday = b.Count
+		}
+	}
+	if ovToday != *mon.Summary.TodayKnowledgeCount {
+		t.Fatalf("monitor today count (%d) != overview day_buckets[%s] (%d)", *mon.Summary.TodayKnowledgeCount, today, ovToday)
+	}
+}

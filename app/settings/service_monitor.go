@@ -49,18 +49,31 @@ type MonitorRecallQueryStats struct {
 	HitRate      *float64 `json:"hit_rate,omitempty"`
 }
 
+type MonitorProjectQueueSummary struct {
+	ProjectID      string `json:"project_id"`
+	DatasetID      string `json:"dataset_id"`
+	Pending        int    `json:"pending"`
+	Processing     int    `json:"processing"`
+	Failed         int    `json:"failed"`
+	PublishPending int    `json:"publish_pending"`
+	PublishFailed  int    `json:"publish_failed"`
+}
+
 type MonitorBusinessSummary struct {
-	FilteredCount             int                      `json:"filtered_count,omitempty"`
-	RecentFiltered            []api.CaptureFilterEvent `json:"recent_filtered,omitempty"`
-	ProjectsCount             int                      `json:"projects_count"`
-	GenerationMode            string                   `json:"generation_mode"`
-	GenerationReceiptVerified *bool                    `json:"generation_receipt_verified"`
-	RecentProcessingMs        *float64                 `json:"recent_processing_ms"`
-	HookErrorsCount           int                      `json:"hook_errors_count"`
-	HookErrors                []MonitorHookError       `json:"hook_errors,omitempty"`
-	BacklogFilesCount         int                      `json:"backlog_files_count,omitempty"`
-	LargestGraphDBBytes       int64                    `json:"largest_graph_db_bytes,omitempty"`
-	RecallQueries             *MonitorRecallQueryStats `json:"recall_queries,omitempty"`
+	FilteredCount             int                          `json:"filtered_count,omitempty"`
+	RecentFiltered            []api.CaptureFilterEvent     `json:"recent_filtered,omitempty"`
+	ProjectsCount             int                          `json:"projects_count"`
+	TodayDay                  string                       `json:"today_day,omitempty"`
+	TodayKnowledgeCount       *int                         `json:"today_knowledge_count,omitempty"`
+	ProjectQueues             []MonitorProjectQueueSummary `json:"project_queues,omitempty"`
+	GenerationMode            string                       `json:"generation_mode"`
+	GenerationReceiptVerified *bool                        `json:"generation_receipt_verified"`
+	RecentProcessingMs        *float64                     `json:"recent_processing_ms"`
+	HookErrorsCount           int                          `json:"hook_errors_count"`
+	HookErrors                []MonitorHookError           `json:"hook_errors,omitempty"`
+	BacklogFilesCount         int                          `json:"backlog_files_count,omitempty"`
+	LargestGraphDBBytes       int64                        `json:"largest_graph_db_bytes,omitempty"`
+	RecallQueries             *MonitorRecallQueryStats     `json:"recall_queries,omitempty"`
 }
 
 type MonitorInboxSummary struct {
@@ -531,6 +544,9 @@ func (a *Controller) ApplyServiceMonitorResult(now time.Time, healthErr error, l
 	}
 	if hasControl && controlErr == nil && snap != nil {
 		a.monitor.Snapshot = snap
+		if snap.Summary != nil && snap.Summary.ProjectQueues != nil {
+			a.reconcileProjectQueuesFromMonitor(snap.Summary.ProjectQueues)
+		}
 	}
 	a.monitor.HealthErrorKind = ""
 

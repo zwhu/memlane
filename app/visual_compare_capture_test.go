@@ -418,5 +418,37 @@ func TestCaptureGraphStatesScreenshots(t *testing.T) {
 		ls.Selected = &ls.Items[0]
 		ls.RevealItem = ls.Items[0].Key()
 		save("knowledge-anchored-locate", ui.NewTester(locApp.View, 1200, 820), dark)
+
+		// 8. Tray flyout aligned with live /v1/runtime/monitor today count (overview unloaded)
+		trayApp := settingsFixture()
+		trayApp.SetAppearancePreferenceForTest(dark)
+		trayApp.desktopPrefs.Loaded = true
+		trayApp.desktopPrefs.KeepAliveOnQuit = true
+		trayApp.monitor.EngineStatus = "已连接"
+		trayApp.monitor.State = "ready"
+		trayApp.monitor.HasLatency = true
+		trayApp.monitor.LastLatencyMs = 3
+		trayApp.monitor.ControlChecked = true
+		trayApp.monitor.ControlReachable = true
+		trayApp.monitor.HasControlLatency = true
+		trayApp.monitor.ControlLatencyMs = 8
+		trayApp.monitor.CompletionStatus = "端点已连接（登录状态以实际请求为准）"
+		trayApp.monitor.HasCompletionLatency = true
+		trayApp.monitor.CompletionLatencyMs = 3
+		trayApp.monitor.LastCheckedAt = time.Now()
+		todayCnt := 20
+		trayApp.monitor.Snapshot = &ServiceMonitorSnapshot{
+			GatewayOK:   settings.BoolPtr(true),
+			EngineOK:    settings.BoolPtr(true),
+			EnginePhase: "ready",
+			State:       "ready",
+			Summary: &settings.MonitorBusinessSummary{
+				ProjectsCount:       4,
+				TodayDay:            time.Now().Format("2006-01-02"),
+				TodayKnowledgeCount: &todayCnt,
+			},
+		}
+		trayApp.overviewState.Loaded = false
+		save("tray-aligned-live", ui.NewTester(trayApp.TrayFlyoutView, TrayFlyoutWidth, trayApp.TrayFlyoutHeight()), dark)
 	}
 }

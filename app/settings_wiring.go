@@ -131,6 +131,12 @@ func (a *App) RefreshVisibleStatus(now time.Time) {
 	}
 	a.syncSettingsTransport()
 	a.settingsController.RefreshVisibleStatus(now)
+	if snap := a.monitor.Snapshot; snap != nil && snap.Summary != nil && snap.Summary.TodayKnowledgeCount != nil &&
+		snap.Summary.TodayDay != "" && a.overviewState.V2Mode && a.overviewState.Loaded &&
+		!a.monitor.LastCheckedAt.Before(a.overviewState.V2LoadedAt) &&
+		a.overviewState.V2DayBuckets[snap.Summary.TodayDay] != *snap.Summary.TodayKnowledgeCount {
+		a.overview.RefreshAt = time.Time{}
+	}
 	a.refreshOverviewIfDue(now)
 }
 

@@ -306,6 +306,13 @@ func (a *App) applyKnowledgeDocumentDeleted(item Item, allowOptimisticStats bool
 				delete(v.V2DayBuckets, day)
 			}
 		}
+		if day != "" && a.monitor.Snapshot != nil && a.monitor.Snapshot.Summary != nil &&
+			a.monitor.Snapshot.Summary.TodayDay == day && a.monitor.Snapshot.Summary.TodayKnowledgeCount != nil &&
+			*a.monitor.Snapshot.Summary.TodayKnowledgeCount > 0 {
+			next := *a.monitor.Snapshot.Summary.TodayKnowledgeCount - 1
+			a.monitor.Snapshot.Summary.TodayKnowledgeCount = &next
+		}
+		v.V2LoadedAt = time.Now()
 		if (removedDay || (day != "" && v.Day == day)) && v.DayTotal > 0 {
 			v.DayTotal--
 		}

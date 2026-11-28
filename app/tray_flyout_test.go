@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"fmt"
 	"image/png"
+	"net/http"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/zwhu/memlane/app/settings"
 )
 
 func TestTrayIconPNGVariantsAndCaching(t *testing.T) {
@@ -498,4 +500,87 @@ func TestTrayAlertRevealsInboxFailure(t *testing.T) {
 		q.Scroll.Y = 300
 		tt.Frame()
 	}
+}
+
+func TestTrayFlyoutSyncsTodayCountAndProjectQueuesFromRuntimeMonitor(t *testing.T) {
+	t.Cleanup(func() { applyAppearance(false) })
+	dir := t.TempDir()
+	a := settingsFixture()
+	a.Config.ConfigFile = filepath.Join(dir, "runtime.json")
+	a.initDesktopPreferences()
+	a.overviewState.Loaded = false
+	a.overviewState.V2DayBuckets = nil
+	a.overviewState.Snapshot = overviewSnapshot{}
+
+	// 1. Before monitor or overview loads, show neutral placeholder instead of false "0 条".
+	tt := ui.NewTester(a.TrayFlyoutView, TrayFlyoutWidth, a.TrayFlyoutHeight())
+	if tt.HasText("0 条") || !tt.HasText("—") {
+		t.Fatalf("unloaded tray must show placeholder instead of false 0 条: texts=%v", tt.Texts())
+	}
+
+	// 2. Monitor poll delivers live today_knowledge_count & project_queues even while overview is unloaded
+	// and per-project queue q.Next is throttled far in the future.
+	today := time.Now().Format("2006-01-02")
+	p := a.access.Directory.Projects[0]
+	q := a.projectQueueStateFor(p)
+	q.Loaded = true
+	q.Next = time.Now().Add(time.Hour)
+	q.InboxProcessing = 0
+
+	var phase int
+	a.Config.ProjectControl = readingControlConfig(t, "http://127.0.0.1:18991")
+	a.Client.Config = a.Config
+	a.Client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/runtime/monitor":
+			if phase == 0 {
+				fmt.Fprintf(w, `{"gateway_ok":true,"engine_ok":true,"engine_phase":"ready","state":"ready","summary":{"projects_count":1,"today_day":%q,"today_knowledge_count":19,"project_queues":[{"project_id":%q,"dataset_id":%q,"pending":0,"processing":1,"failed":0,"publish_pending":0,"publish_failed":0}]}}`, today, p.ID, p.Dataset)
+				return
+			}
+			fmt.Fprintf(w, `{"gateway_ok":true,"engine_ok":true,"engine_phase":"ready","state":"ready","summary":{"projects_count":1,"today_day":%q,"today_knowledge_count":20,"project_queues":[{"project_id":%q,"dataset_id":%q,"pending":0,"processing":0,"failed":0,"publish_pending":0,"publish_failed":0}]}}`, today, p.ID, p.Dataset)
+		case "/v1/completion/health":
+			fmt.Fprint(w, `{"status":"ready"}`)
+		default:
+			http.NotFound(w, r)
+		}
+	})}
+	a.syncSettingsTransport()
+	a.access.Loaded = true
+	a.access.Next = time.Now().Add(time.Hour)
+	updates := make(chan func(), 16)
+	a.Update = func(fn func()) { updates <- fn }
+
+	a.RefreshForTrayClick()
+	drainReading(t, updates, func() bool { return !a.monitor.Polling })
+	tt.Frame()
+	if !tt.HasText("19 条") || !tt.HasText("1 项进行中") {
+		t.Fatalf("tray did not reflect live monitor today count and project progress: texts=%v", tt.Texts())
+	}
+
+	// 3. Stale overview state (loaded earlier with 5) must NOT downgrade newer monitor count (19),
+	// and InvalidateReading("") wiping overviewState must NOT drop tray back to 0 条.
+	a.overviewState.Loaded = true
+	a.overviewState.V2Mode = true
+	a.overviewState.V2DayBuckets = map[string]int{today: 5}
+	a.overviewState.V2LoadedAt = a.monitor.LastCheckedAt.Add(-time.Minute)
+	if got, known := a.trayTodayMemoryStatus(time.Now()); !known || got != 19 {
+		t.Fatalf("stale overview overrode newer monitor count: got=%d known=%v", got, known)
+	}
+	a.InvalidateReading("")
+	if got, known := a.trayTodayMemoryStatus(time.Now()); !known || got != 19 {
+		t.Fatalf("InvalidateReading wiped tray today count despite live monitor snapshot: got=%d known=%v", got, known)
+	}
+
+	// 4. Subsequent monitor poll immediately advances count to 20 and clears completed progress row.
+	phase = 1
+	a.RefreshForTrayClick()
+	drainReading(t, updates, func() bool { return !a.monitor.Polling })
+	tt.Frame()
+	if !tt.HasText("20 条") || tt.HasText("1 项进行中") {
+		t.Fatalf("tray did not update count to 20 and clear completed progress: texts=%v", tt.Texts())
+	}
+	if a.monitor.Snapshot == nil || a.monitor.Snapshot.Summary == nil || a.monitor.Snapshot.Summary.TodayKnowledgeCount == nil {
+		t.Fatal("expected typed monitor summary today count")
+	}
+	_ = settings.MonitorProjectQueueSummary{}
 }

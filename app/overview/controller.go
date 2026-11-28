@@ -227,6 +227,7 @@ func (a *ControllerOf[T]) applyBootstrap(data Hydration[T], err error, activityG
 	v.Snapshot = data.Snapshot
 	v.SnapshotVersion++
 	v.V2Generation, v.V2TotalKnowledge, v.V2DayBuckets = data.Generation, data.TotalKnowledge, data.Buckets
+	v.V2LoadedAt = time.Now()
 	v.V2RecallStartedAt = data.RecallStartedAt
 	if !wasLoaded {
 		a.StartEntrance(v.PageRun == 0)

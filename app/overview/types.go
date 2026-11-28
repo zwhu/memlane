@@ -71,6 +71,7 @@ type StateOf[T any] struct {
 	V2Generation                                  int64
 	V2TotalKnowledge                              int
 	V2DayBuckets                                  map[string]int
+	V2LoadedAt                                    time.Time
 	V2RecallStartedAt                             string
 	DayItems                                      []T
 	DayList                                       ui.ListState
