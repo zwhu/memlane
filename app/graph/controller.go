@@ -46,7 +46,7 @@ type Controller struct {
 	Host                                             *Host
 	Window                                           *mygo.Window
 	WindowClosed                                     bool
-	Selection, Error, CodeStatus                     string
+	Selection, Error, SourceError, CodeStatus        string
 	Loading, CodeBusy, CodeUnknown, CodeRemoteActive bool
 
 	Assets                         map[string][]byte
@@ -193,7 +193,10 @@ func (g *Controller) attachVerified() error {
 	attach := g.AttachHost
 	if attach == nil {
 		attach = func(h *Host) error {
-			return h.Attach(g.Window, func(raw json.RawMessage) { g.Selection = string(raw) })
+			return h.Attach(g.Window, func(raw json.RawMessage) {
+				g.Selection = string(raw)
+				g.SourceError = ""
+			})
 		}
 	}
 	if err := attach(h); err != nil {
@@ -222,7 +225,7 @@ func (g *Controller) ReloadAssets(dir string, graphVisible bool) {
 	if closed {
 		g.CancelLoad()
 		g.Host.Close()
-		g.Host, g.Selection = nil, ""
+		g.Host, g.Selection, g.SourceError = nil, "", ""
 	}
 	if changed || (g.AssetsErr != nil && g.Error == g.AssetsErr.Error()) ||
 		(g.AttachErr != nil && g.Error == g.AttachErr.Error()) {
@@ -264,7 +267,7 @@ func (g *Controller) Load() {
 		g.Error = "尚未配置代码数据组"
 		return
 	}
-	g.Error, g.Loading = "", true
+	g.Error, g.SourceError, g.Loading = "", "", true
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	g.cancelLoad = cancel
 	result := LoadResult{fence: shell.CaptureFence(g.Fence), request: g.LoadRequest, project: project, dataset: dataset}
@@ -352,7 +355,7 @@ func (g *Controller) applyLoad(result LoadResult, ticket *uint64) {
 func (g *Controller) ResetView(mode string) {
 	g.Mode = mode
 	g.Host.Clear()
-	g.Selection, g.Error = "", ""
+	g.Selection, g.Error, g.SourceError = "", "", ""
 	g.CancelLoad()
 }
 
@@ -369,7 +372,7 @@ func (g *Controller) InvalidateReading(dataset string) {
 	g.CancelLoad()
 	if dataset == "" || g.Host == nil || g.Host.Dataset() == "" || g.Host.Dataset() == dataset {
 		g.Host.Clear()
-		g.Selection = ""
+		g.Selection, g.SourceError = "", ""
 	}
 }
 

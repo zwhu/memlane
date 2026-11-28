@@ -58,8 +58,8 @@ function Graph({frame}: {frame: Frame}) {
       activeDatasetId={frame.dataset} pathIds={path.pathIds} pathEdgeKeys={path.pathEdgeKeys}/>
     <div className="host-toolbar"><button onClick={() => canvas.current?.fit(true)}>适应窗口</button>
       <button onClick={() => canvas.current?.goToAltimeterLevel(2)}>查看节点</button>
-      <span className="text-[11px] text-[#7E8CA6]">已加载子图 · {frame.payload.nodes.length} 个节点</span></div>
-    <div className="absolute left-3 top-14 bottom-8 w-52 overflow-y-auto pointer-events-none [&>*]:pointer-events-auto">
+      <span className="host-meta">已加载子图 · {frame.payload.nodes.length} 个节点</span></div>
+    <div className="absolute left-3 top-12 bottom-3 w-52 pb-3 overflow-y-auto pointer-events-none [&>*]:pointer-events-auto">
       <SourcesRail brainState={brain} encoding={encoding} focusSets={focusSets}
         registerCardRef={(name, el) => {cardRefs.current[name] = el;}}
         onToggleFocus={(name) => {setSource(source === name ? null : name); setSelectedId(null); setTargetId(null);}}/>

@@ -242,6 +242,12 @@ func (a *Adapter) Graph(ctx context.Context, req engine.GraphRequest) (engine.Gr
 	return result, err
 }
 
+func (a *Adapter) PreviewToolGraph(ctx context.Context, req engine.ToolGraphPreviewRequest) (engine.ToolGraphPreviewResult, error) {
+	var result engine.ToolGraphPreviewResult
+	err := a.client.request(ctx, http.MethodPost, "/tool-graph/preview", nil, req, &result)
+	return result, err
+}
+
 func (a *Adapter) ApplyModel(ctx context.Context, req engine.ApplyModelRequest) (engine.ApplyModelResult, error) {
 	var result engine.ApplyModelResult
 	err := a.client.request(ctx, http.MethodPost, "/model/apply", nil, req, &result)

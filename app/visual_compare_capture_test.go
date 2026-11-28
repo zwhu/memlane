@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/zwhu/memlane/app/settings"
 )
 
 // TestCaptureVisualCompareScreenshots renders 1200x820 @2x PNG snapshots across
@@ -176,6 +177,128 @@ func TestCaptureVisualCompareScreenshots(t *testing.T) {
 	}
 }
 
+// TestCaptureDualStateBannerScreenshots renders 1200x820 @2x PNG snapshots of the
+// dual-state and external-store banners in both light and dark appearances when
+// MEMLANE_CAPTURE_UI_DIR is set.
+func TestCaptureDualStateBannerScreenshots(t *testing.T) {
+	outDir := os.Getenv("MEMLANE_CAPTURE_UI_DIR")
+	if outDir == "" {
+		t.Skip("set MEMLANE_CAPTURE_UI_DIR to capture banner visual screenshots")
+	}
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", outDir, err)
+	}
+	save := func(name string, tt *ui.Tester, dark bool) {
+		t.Helper()
+		tt.SetScale(2)
+		tt.SetDark(dark)
+		tt.SetPreferences(ui.Preferences{ReduceMotion: true})
+		tt.Advance(time.Second)
+		tt.Frame()
+		tt.Advance(time.Second)
+		tt.Frame()
+		suffix := "light"
+		if dark {
+			suffix = "dark"
+		}
+		path := filepath.Join(outDir, name+"-"+suffix+".png")
+		f, err := os.Create(path)
+		if err != nil {
+			t.Fatalf("create %s: %v", path, err)
+		}
+		if err := png.Encode(f, tt.Image()); err != nil {
+			_ = f.Close()
+			t.Fatalf("encode %s: %v", path, err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("close %s: %v", path, err)
+		}
+	}
+
+	for _, dark := range []bool{false, true} {
+		// 1. Project 管理 tab with engine fault strip (exact layout context from user report)
+		faultApp := settingsFixture()
+		faultApp.Config.ConfigFile = "/synthetic/runtime.json"
+		faultApp.Config.ProjectControl = &ProjectControlConfig{URL: "http://127.0.0.1:18777"}
+		faultApp.syncSettingsTransport()
+		faultApp.SetAppearancePreferenceForTest(dark)
+		faultApp.page = "知识"
+		faultApp.kind = "管理"
+		faultApp.access.OpenProject = faultApp.access.Directory.Projects[0].ID
+		faultApp.monitor.ControlChecked = true
+		faultApp.monitor.ControlReachable = true
+		faultApp.monitor.State = "degraded"
+		faultApp.monitor.EngineStatus = "响应异常"
+		faultApp.monitor.LastError = "engine_timeout: engine request timed out"
+		faultApp.monitor.Snapshot = &ServiceMonitorSnapshot{
+			GatewayOK:     settings.BoolPtr(true),
+			EngineOK:      settings.BoolPtr(false),
+			EnginePhase:   "degraded",
+			State:         "degraded",
+			LastError:     "engine_timeout: engine request timed out",
+			StatusSummary: "提炼服务连接超时",
+			Inbox:         &settings.MonitorInboxSummary{Pending: 15, Processing: 1, ExtractionPaused: false},
+		}
+		save("banner-fault-manage", ui.NewTester(faultApp.View, 1200, 820), dark)
+
+		// 2. Project 管理 tab with warning-tone extraction paused strip
+		pausedApp := settingsFixture()
+		pausedApp.Config.ConfigFile = "/synthetic/runtime.json"
+		pausedApp.Config.ProjectControl = &ProjectControlConfig{URL: "http://127.0.0.1:18777"}
+		pausedApp.syncSettingsTransport()
+		pausedApp.SetAppearancePreferenceForTest(dark)
+		pausedApp.page = "知识"
+		pausedApp.kind = "管理"
+		pausedApp.access.OpenProject = pausedApp.access.Directory.Projects[0].ID
+		pausedApp.monitor.ControlChecked = true
+		pausedApp.monitor.ControlReachable = true
+		pausedApp.monitor.State = "ready"
+		pausedApp.monitor.EngineStatus = "已连接"
+		pausedApp.monitor.Snapshot = &ServiceMonitorSnapshot{
+			GatewayOK:   settings.BoolPtr(true),
+			EngineOK:    settings.BoolPtr(true),
+			EnginePhase: "ready",
+			State:       "ready",
+			Inbox:       &settings.MonitorInboxSummary{Pending: 5, ExtractionPaused: true, PauseReason: "no_active_profile"},
+		}
+		save("banner-paused-manage", ui.NewTester(pausedApp.View, 1200, 820), dark)
+
+		// 3. Project 3-column view with accent-tone engine starting strip
+		startApp := projectUIFixture()
+		startApp.Config.ConfigFile = "/synthetic/runtime.json"
+		startApp.Config.ProjectControl = &ProjectControlConfig{URL: "http://127.0.0.1:18777"}
+		startApp.syncSettingsTransport()
+		startApp.SetAppearancePreferenceForTest(dark)
+		startApp.page = "知识"
+		startApp.monitor.ControlChecked = true
+		startApp.monitor.ControlReachable = true
+		startApp.monitor.State = "starting"
+		startApp.monitor.EngineStatus = "启动中"
+		startApp.monitor.Snapshot = &ServiceMonitorSnapshot{
+			GatewayOK:   settings.BoolPtr(true),
+			EngineOK:    settings.BoolPtr(false),
+			EnginePhase: "starting",
+			State:       "starting",
+			Inbox:       &settings.MonitorInboxSummary{Pending: 3, ExtractionPaused: true, PauseReason: "engine_starting"},
+		}
+		save("banner-starting-project", ui.NewTester(startApp.View, 1200, 820), dark)
+
+		// 4. Tray flyout with fault dual-state strip
+		faultApp.desktopPrefs.KeepAliveOnQuit = true
+		faultApp.monitor.LastCheckedAt = time.Date(2026, 11, 28, 18, 52, 0, 0, time.Local)
+		save("tray-fault", ui.NewTester(faultApp.TrayFlyoutView, TrayFlyoutWidth, faultApp.TrayFlyoutHeight()), dark)
+
+		// 5. External managed store stopped warning strip
+		extApp := New(Config{
+			ConfigFile: "/Users/bytedance/work/AI/memlane/.local/daily/runtime.json",
+			ServiceURL: "http://127.0.0.1:18777",
+		}, nil)
+		extApp.SetAppearancePreferenceForTest(dark)
+		extApp.monitor.State = "exited"
+		save("banner-external-stopped", ui.NewTester(extApp.View, 1200, 820), dark)
+	}
+}
+
 func (a *App) SetAppearancePreferenceForTest(dark bool) {
 	if dark {
 		a.setAppearancePreference(appearanceDark)
@@ -183,4 +306,117 @@ func (a *App) SetAppearancePreferenceForTest(dark bool) {
 		a.setAppearancePreference(appearanceLight)
 	}
 	a.desktopPrefs.Loaded = true
+}
+
+// TestCaptureGraphStatesScreenshots renders 1200x820 @2x PNG snapshots of the
+// entity graph loading, error, and empty states in both light and dark modes
+// when MEMLANE_CAPTURE_UI_DIR is set.
+func TestCaptureGraphStatesScreenshots(t *testing.T) {
+	outDir := os.Getenv("MEMLANE_CAPTURE_UI_DIR")
+	if outDir == "" {
+		t.Skip("set MEMLANE_CAPTURE_UI_DIR to capture graph state screenshots")
+	}
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", outDir, err)
+	}
+	save := func(name string, tt *ui.Tester, dark bool) {
+		t.Helper()
+		tt.SetScale(2)
+		tt.SetDark(dark)
+		tt.SetPreferences(ui.Preferences{ReduceMotion: true})
+		tt.Advance(time.Second)
+		tt.Frame()
+		tt.Advance(time.Second)
+		tt.Frame()
+		suffix := "light"
+		if dark {
+			suffix = "dark"
+		}
+		path := filepath.Join(outDir, name+"-"+suffix+".png")
+		f, err := os.Create(path)
+		if err != nil {
+			t.Fatalf("create %s: %v", path, err)
+		}
+		if err := png.Encode(f, tt.Image()); err != nil {
+			_ = f.Close()
+			t.Fatalf("encode %s: %v", path, err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("close %s: %v", path, err)
+		}
+	}
+
+	for _, dark := range []bool{false, true} {
+		mkApp := func() *App {
+			a := projectUIFixture()
+			a.Config.ProjectControl = &ProjectControlConfig{URL: "http://127.0.0.1:18777"}
+			a.SetAppearancePreferenceForTest(dark)
+			a.page = "图谱"
+			a.graphController.Mode = "实体关系"
+			a.graphController.AssetsChecked = true
+			return a
+		}
+
+		// 1. Loading state
+		loadingApp := mkApp()
+		loadingApp.graphController.Loading = true
+		save("graph-loading", ui.NewTester(loadingApp.View, 1200, 820), dark)
+
+		// 2. Humanized error state with retry button
+		errApp := mkApp()
+		errApp.graphController.Error = "engine_unavailable: engine unavailable"
+		save("graph-error", ui.NewTester(errApp.View, 1200, 820), dark)
+
+		// 3. Empty state + selected entity node bar + updated pending hint
+		emptyApp := mkApp()
+		p, _ := emptyApp.current()
+		emptyApp.graphPending = graphPendingState{
+			Project:  p.ID,
+			Dataset:  p.Dataset,
+			Identity: emptyApp.readingIdentity,
+			Revision: emptyApp.access.Directory.Revision,
+			Preview:  &settings.ToolGraphPreview{Sessions: 79, Steps: 9113, Token: "tok"},
+		}
+		emptyApp.graphController.Selection = `{"belongs_to_set":["agent_trace_feedbacks","project-memlane-d96c239137d9f169"],"description":"Test helper accepting a testing pointer, a channel of functions, and a readiness predicate.","entity_type":"function","id":"dbc159c2-fe9e-58d1-ad82-4273300dd541","importance":0.189,"label_priority":true,"name":"drainreading","stage":"entity","type":"Entity"}`
+		save("graph-selected-entity", ui.NewTester(emptyApp.View, 1200, 820), dark)
+
+		// 4. Selected chunk node with document_id -> shows 查看来源记忆
+		chunkApp := mkApp()
+		chunkApp.graphController.Selection = `{"belongs_to_set":["user_sessions_from_cache"],"description":"Gateway graph payload normalization and limit guard.","document_id":"doc-99","id":"chunk-1","name":"图谱加载与体积限制设计","stage":"chunk","type":"DocumentChunk"}`
+		save("graph-selected-chunk", ui.NewTester(chunkApp.View, 1200, 820), dark)
+
+		// 5. Tool-message to graph confirmation dialog (explicit high-token warning)
+		dialogApp := mkApp()
+		dialogApp.settingsController.SetToolGraphDialogForTest(p.ID, 79, 9113)
+		save("graph-tool-dialog", ui.NewTester(dialogApp.View, 1200, 820), dark)
+
+		// 6. Enabled code graph with humanized V4 status strip (timestamp + manual update hint)
+		codeApp := mkApp()
+		codeApp.Config.Projects[0].CodeEnabled = true
+		codeApp.graphController.Mode = "代码结构"
+		codeApp.graphController.CodeStatus = formatCodeActivityStatus(codeActivityState{
+			Status:        "DATASET_PROCESSING_COMPLETED",
+			LatestEndedAt: "2026-11-12T18:00:12Z",
+		})
+		save("graph-code-status", ui.NewTester(codeApp.View, 1200, 820), dark)
+
+		// 7. Project knowledge list anchored cleanly on target row 0 with HasPrev banner and zero stale refresh banner
+		locApp := projectUIFixture()
+		locApp.SetAppearancePreferenceForTest(dark)
+		locApp.page = "知识"
+		locApp.kind = "知识"
+		ls := locApp.state()
+		ls.Loaded = true
+		ls.Knowledge.Initialized = true
+		ls.Knowledge.V2Mode = true
+		ls.Knowledge.HasPrev = true
+		ls.Knowledge.TotalFiltered = 126
+		ls.Items = []Item{
+			{ID: "d3af674c", Dataset: "ds", Kind: "知识", Title: "只读沙箱中，zsh here-document 无法创建临时文件", Body: "只读沙箱中，zsh here-document 无法创建临时文件 → `python3 -B -c` 可直接传入脚本读取 `.local/daily/runtime.json`。", BodyLoaded: true, Date: "2026-11-28", SourceAgent: "codex", Document: &Document{ID: "d3af674c", Dataset: "ds", Metadata: map[string]any{"category": "code_change"}}},
+			{ID: "0910f9b2", Dataset: "ds", Kind: "知识", Title: "session_flush_jobs.attempts 统计认领而非失败", Body: "head:core/domain/capture.go 中的 session_flush_jobs.attempts 统计认领而非失败，恢复回队或取消不会递减。", BodyLoaded: true, Date: "2026-11-28", SourceAgent: "codex", Document: &Document{ID: "0910f9b2", Dataset: "ds", Metadata: map[string]any{"category": "code_change"}}},
+		}
+		ls.Selected = &ls.Items[0]
+		ls.RevealItem = ls.Items[0].Key()
+		save("knowledge-anchored-locate", ui.NewTester(locApp.View, 1200, 820), dark)
+	}
 }

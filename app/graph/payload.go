@@ -55,7 +55,15 @@ func NormalizeGraphResponse(resp api.GraphResponse) (Payload, error) {
 		}
 		links = append(links, value)
 	}
-	raw, err := json.Marshal(map[string]any{"nodes": nodes, "links": links, "color_maps": map[string]any{"node_set": map[string]string{}}})
+	colorMaps := map[string]any{"node_set": map[string]string{}}
+	if len(resp.ColorMaps) > 0 {
+		for k, v := range resp.ColorMaps {
+			if v != nil {
+				colorMaps[k] = v
+			}
+		}
+	}
+	raw, err := json.Marshal(map[string]any{"nodes": nodes, "links": links, "color_maps": colorMaps})
 	if err != nil {
 		return Payload{}, err
 	}

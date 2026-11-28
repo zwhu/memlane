@@ -37,8 +37,12 @@ func (a *App) knowledgePage(c *ui.Context, s *pane) {
 	if s.More && s.Loaded && ready && s.ListScroll.MaxY > 0 && s.ListScroll.Y >= s.ListScroll.MaxY-160 {
 		a.appendKnowledgeBatch(s)
 	}
-	if s.Knowledge.V2Mode && s.Knowledge.HasPrev && !s.Knowledge.Prepending && s.Loaded && s.RevealItem == "" && s.ListScroll.MaxY > 0 && s.ListScroll.Y <= 120 {
-		a.prependKnowledgeBatch(s)
+	if s.Knowledge.V2Mode && s.Knowledge.HasPrev && s.ListScroll.Y > 160 {
+		s.Knowledge.AutoPrependArmed = true
+	}
+	if s.Knowledge.V2Mode && s.Knowledge.HasPrev && s.Knowledge.AutoPrependArmed && !s.Knowledge.Prepending && s.Loaded && s.RevealItem == "" && s.ListScroll.MaxY > 0 && s.ListScroll.Y <= 120 {
+		s.Knowledge.AutoPrependArmed = false
+		a.prependKnowledgeBatchWithReveal(s, false)
 	}
 
 	readingSplit(c, "project-reading-split", &a.layout.ProjectListWidth, func() {
@@ -57,6 +61,7 @@ func (a *App) knowledgePage(c *ui.Context, s *pane) {
 						homeLink(c, "点击刷新", func() {
 							s.Knowledge.NewCatalogAvailable = false
 							s.ListScroll.Y = 0
+							s.WidgetList.ScrollTo(0, ui.Start)
 							a.loadKnowledgeFeed(s)
 						})
 					})
@@ -68,7 +73,7 @@ func (a *App) knowledgePage(c *ui.Context, s *pane) {
 						} else {
 							homeText(c, "上方仍有更近的记忆", homeMeta)
 							ui.Spacer(c)
-							homeLink(c, "加载上一批", func() { a.prependKnowledgeBatch(s) })
+							homeLink(c, "加载上一批", func() { a.prependKnowledgeBatchWithReveal(s, true) })
 						}
 					})
 				}

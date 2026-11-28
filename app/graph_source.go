@@ -2,9 +2,9 @@ package app
 
 import (
 	"context"
-	"encoding/json"
 	"time"
 
+	appgraph "github.com/zwhu/memlane/app/graph"
 	"github.com/zwhu/memlane/app/shell"
 )
 
@@ -13,16 +13,11 @@ func (a *App) graphSource() {
 	if !ok || a.graphController.Selection == "" || a.Update == nil {
 		return
 	}
-	var node map[string]any
-	if json.Unmarshal([]byte(a.graphController.Selection), &node) != nil {
+	a.graphController.SourceError = ""
+	id := appgraph.SourceDocumentID(a.graphController.Selection)
+	if id == "" {
+		a.graphController.SourceError = "该节点为聚合概念，没有对应的单篇来源文档。"
 		return
-	}
-	id, _ := node["document_id"].(string)
-	if id == "" {
-		id, _ = node["data_id"].(string)
-	}
-	if id == "" {
-		id, _ = node["id"].(string)
 	}
 	dataset := p.Dataset
 	if a.graphController.Mode == "代码结构" {
@@ -40,9 +35,10 @@ func (a *App) graphSource() {
 				return
 			}
 			if err != nil {
-				a.graphController.Error = "该节点没有可读取的官方文档出处；节点面板保留真实来源字段。"
+				a.graphController.SourceError = "未能读取该节点的来源记忆文档，可能已被清理或尚未同步。"
 				return
 			}
+			a.graphController.SourceError = ""
 			a.navigate("知识", a.project)
 			a.selectItem(a.state(), i)
 		})

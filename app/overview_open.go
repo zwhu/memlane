@@ -38,6 +38,10 @@ func (a *App) locateOverviewItem(s *pane, item Item) {
 		// Prevent knowledgePage from launching a second competing loadKnowledgeFeed
 		// while locateOverviewItem is already fetching the target page.
 		s.Knowledge.Initialized = true
+		s.Knowledge.Appending = false
+		s.Knowledge.Prepending = false
+		s.Knowledge.AutoPrependArmed = false
+		s.Knowledge.NewCatalogAvailable = false
 	}
 	s.Loading, s.Locating, s.Reading, s.Error = true, true, false, ""
 	if s.Selected == nil || s.Selected.Key() != item.Key() {
@@ -181,6 +185,8 @@ func (a *App) locateOverviewItem(s *pane, item Item) {
 				s.Knowledge.PrevCursor = v2PrevCursor
 				s.Knowledge.HasPrev = v2HasPrev
 				s.Knowledge.Prepending = false
+				s.Knowledge.AutoPrependArmed = false
+				s.Knowledge.NewCatalogAvailable = false
 				s.Knowledge.TotalFiltered = v2TotalFiltered
 				s.Knowledge.ServerCategoryCounts = v2CatCounts
 				s.Knowledge.ServerBaseTotal = v2TotalFiltered

@@ -151,10 +151,10 @@ func (s *Server) queryKnowledge(ctx context.Context, db sqlRead, r *http.Request
 		readingJoins + recallCountJoin + ` WHERE d.is_knowledge=1`
 	args := []any{string(raw)}
 	category := "d.category"
-	first, second := "d.day_desc_key", "0"
+	first, second := "d.day_desc_key", "d.sort_ts_desc_key"
 	if in.kind == "common" {
 		from += " AND d.kind='common'"
-		category, first = "d.common_category", "d.sort_ts_desc_key"
+		category, first, second = "d.common_category", "d.sort_ts_desc_key", "0"
 	} else if in.day == "" {
 		from += " AND d.kind<>'common'"
 	}

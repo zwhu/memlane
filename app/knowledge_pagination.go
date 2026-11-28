@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/egoist/mygo/ui"
 	"github.com/zwhu/memlane/app/reading"
 	"github.com/zwhu/memlane/app/settings"
 )
@@ -90,6 +91,10 @@ func (a *App) appendKnowledgeBatch(s *pane) {
 }
 
 func (a *App) prependKnowledgeBatch(s *pane) {
+	a.prependKnowledgeBatchWithReveal(s, false)
+}
+
+func (a *App) prependKnowledgeBatchWithReveal(s *pane, centerJunction bool) {
 	if s.Loading || s.Error != "" || !s.Knowledge.V2Mode || !s.Knowledge.HasPrev || s.Knowledge.Prepending || a.Update == nil || len(s.Items) == 0 {
 		return
 	}
@@ -99,6 +104,7 @@ func (a *App) prependKnowledgeBatch(s *pane) {
 		return
 	}
 	s.Knowledge.Prepending = true
+	s.Knowledge.AutoPrependArmed = false
 	request, epoch, authEpoch := s.request, a.epoch, a.authEpoch
 	opts := v2KnowledgePageOpts{Cursor: s.Knowledge.PrevCursor, Direction: "prev"}
 	if opts.Cursor == "" {
@@ -148,6 +154,11 @@ func (a *App) prependKnowledgeBatch(s *pane) {
 					s.ListSelection += len(prefix)
 				}
 				enforceListSlidingWindowDir(s, false)
+				if centerJunction {
+					s.WidgetList.ScrollTo(min(len(prefix), len(s.Items)-1), ui.Center)
+				} else if s.ListScroll.MaxY > 0 {
+					s.WidgetList.ScrollTo(min(len(prefix), len(s.Items)-1), ui.Start)
+				}
 			}
 			s.Knowledge.PrevCursor = resp.PrevCursor
 			s.Knowledge.HasPrev = resp.HasPrev

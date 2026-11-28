@@ -110,7 +110,21 @@ func (a *App) refreshReactivatedWindow(reactivated, wasHidden bool) {
 	}
 	if reactivated && a.startupDeferred.done && a.startupDeferred.visibleDone {
 		a.PrewarmGraph()
-		a.refreshServiceMonitorIfDue(time.Now())
+		now := time.Now()
+		a.refreshServiceMonitorIfDue(now)
+		if a.page == "知识" {
+			if p, ok := a.current(); ok {
+				for _, ap := range a.access.Directory.Projects {
+					if ap.ID == p.ID {
+						if q := a.settingsController.ExistingProjectQueue(ap); q != nil {
+							q.Next = time.Time{}
+						}
+						break
+					}
+				}
+			}
+		}
+		a.refreshSidebarQueueIfDue(now)
 	}
 }
 

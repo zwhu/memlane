@@ -52,10 +52,18 @@ func TestGraphPayloadFormatsAndLimits(t *testing.T) {
 	if _, err := DecodePayload(json.RawMessage(raw)); err == nil {
 		t.Error("accepted oversized pinned graph")
 	}
-	resp := api.GraphResponse{Nodes: []api.GraphNode{{ID: "a", Label: "Alpha"}, {ID: "b"}}, Edges: []api.GraphEdge{{Source: "a", Target: "b", Relationship: "calls"}}}
+	resp := api.GraphResponse{
+		Nodes:     []api.GraphNode{{ID: "a", Label: "Alpha", Properties: map[string]any{"stage": "entity"}}, {ID: "b"}},
+		Edges:     []api.GraphEdge{{Source: "a", Target: "b", Relationship: "calls", Properties: map[string]any{"edge_class": "semantic"}}},
+		ColorMaps: map[string]map[string]string{"node_set": {"auth": "#7C86E8"}},
+	}
 	payload, err := NormalizeGraphResponse(resp)
-	if err != nil || !strings.Contains(string(payload.nodes["a"]), `"name":"Alpha"`) || !strings.Contains(string(payload.raw), `"relation":"calls"`) {
-		t.Fatalf("lost visualizer labels: %s %v", payload.raw, err)
+	if err != nil || !strings.Contains(string(payload.nodes["a"]), `"name":"Alpha"`) ||
+		!strings.Contains(string(payload.nodes["a"]), `"stage":"entity"`) ||
+		!strings.Contains(string(payload.raw), `"relation":"calls"`) ||
+		!strings.Contains(string(payload.raw), `"edge_class":"semantic"`) ||
+		!strings.Contains(string(payload.raw), `"#7C86E8"`) {
+		t.Fatalf("lost visualizer labels/metadata: %s %v", payload.raw, err)
 	}
 }
 
@@ -275,5 +283,62 @@ func TestGraphViewRendersBothAppearances(t *testing.T) {
 				t.Errorf("dark=%v missing %q", dark, title)
 			}
 		}
+
+		// Entity graph loading, error, and empty states render clean V4 feedback.
+		g.Mode = ModeEntity
+		g.Loading = true
+		g.Error = ""
+		tt.Frame()
+		if !tt.HasText("正在加载图谱…") {
+			t.Errorf("dark=%v missing loading state: %v", dark, tt.Texts())
+		}
+
+		g.Loading = false
+		g.Error = "engine unavailable"
+		tt.Frame()
+		if !tt.HasText("图谱加载失败") || !tt.HasText("记忆引擎暂不可用或返回数据异常，请稍后重试。") || !tt.HasText("重新加载") {
+			t.Errorf("dark=%v missing humanized error state: %v", dark, tt.Texts())
+		}
+
+		g.Error = ""
+		tt.Frame()
+		if !tt.HasText("当前项目还没有可展示的图谱") {
+			t.Errorf("dark=%v missing empty state: %v", dark, tt.Texts())
+		}
+
+		// Entity node selection renders clean V4 node bar (no raw JSON dump, no broken source button).
+		g.OnOpenNodeSource = func() {}
+		g.Selection = `{"belongs_to_set":["agent_trace_feedbacks","project-memlane"],"description":"Test helper for drain","entity_type":"function","id":"ent-1","name":"drainreading","stage":"entity","type":"Entity"}`
+		tt.Frame()
+		for _, want := range []string{"drainreading", "function", "来源：工具调用消息", "Test helper for drain", "概念节点 · 无直接文档出处", "收起"} {
+			if !tt.HasText(want) {
+				t.Errorf("dark=%v entity selection missing %q: %v", dark, want, tt.Texts())
+			}
+		}
+		if tt.HasText("查看来源记忆") || tt.HasText("belongs_to_set") {
+			t.Errorf("dark=%v entity selection leaked raw JSON or broken source CTA: %v", dark, tt.Texts())
+		}
+
+		// Chunk node with document_id offers 查看来源记忆 and isolates SourceError to bottom bar.
+		g.Selection = `{"id":"chunk-1","name":"认证设计笔记","stage":"chunk","type":"DocumentChunk","document_id":"doc-99"}`
+		g.SourceError = "未能读取该节点的来源记忆文档"
+		tt.Frame()
+		if !tt.HasText("认证设计笔记") || !tt.HasText("查看来源记忆") || !tt.HasText("未能读取该节点的来源记忆文档") || tt.HasText("重试") {
+			t.Errorf("dark=%v chunk selection / source error unexpected: %v", dark, tt.Texts())
+		}
+	}
+
+	// SourceDocumentID contract: entity has none; chunk/data/document resolve accurately.
+	if got := SourceDocumentID(`{"id":"ent-1","stage":"entity","type":"Entity"}`); got != "" {
+		t.Fatalf("entity node unexpectedly resolved source doc %q", got)
+	}
+	if got := SourceDocumentID(`{"id":"chunk-1","stage":"chunk","document_id":"doc-1"}`); got != "doc-1" {
+		t.Fatalf("chunk document_id got %q", got)
+	}
+	if got := SourceDocumentID(`{"id":"ctx-1","stage":"context","data_id":"data-2"}`); got != "data-2" {
+		t.Fatalf("context data_id got %q", got)
+	}
+	if got := SourceDocumentID(`{"id":"doc-3","stage":"document","type":"TextDocument"}`); got != "doc-3" {
+		t.Fatalf("document node id got %q", got)
 	}
 }

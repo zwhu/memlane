@@ -270,7 +270,38 @@ type GraphEdge struct {
 }
 
 type GraphPayload struct {
-	OK    bool        `json:"ok"`
-	Nodes []GraphNode `json:"nodes"`
-	Edges []GraphEdge `json:"edges"`
+	OK        bool                         `json:"ok"`
+	Nodes     []GraphNode                  `json:"nodes"`
+	Edges     []GraphEdge                  `json:"edges"`
+	ColorMaps map[string]map[string]string `json:"color_maps,omitempty"`
+}
+
+type ToolGraphPreviewRequest struct {
+	Scope      Scope    `json:"scope"`
+	SessionIDs []string `json:"session_ids"`
+}
+
+type ToolGraphSessionPreview struct {
+	SessionID string `json:"session_id"`
+	Total     int    `json:"total"`
+	Persisted int    `json:"persisted"`
+	Pending   int    `json:"pending"`
+}
+
+type ToolGraphPreviewResult struct {
+	OK           bool                      `json:"ok"`
+	SessionCount int                       `json:"session_count"`
+	ToolSteps    int                       `json:"tool_steps"`
+	Sessions     []ToolGraphSessionPreview `json:"sessions"`
+}
+
+// ToolGraphPreviewer is an optional MemoryEngine capability for reading pending
+// tool-trace watermarks before submitting a tool_graph extraction job.
+type ToolGraphPreviewer interface {
+	PreviewToolGraph(ctx context.Context, req ToolGraphPreviewRequest) (ToolGraphPreviewResult, error)
+}
+
+func AsToolGraphPreviewer(e MemoryEngine) (ToolGraphPreviewer, bool) {
+	p, ok := e.(ToolGraphPreviewer)
+	return p, ok
 }

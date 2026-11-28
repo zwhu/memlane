@@ -251,3 +251,99 @@ func TestOverviewLocateIgnoresCancelledDetailReply(t *testing.T) {
 		t.Fatal("location failed after cancelling detail", s.Error)
 	}
 }
+
+func TestOverviewOpenAnchoredAtIndexZeroDoesNotAutoPrependAvalanche(t *testing.T) {
+	var prevCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/capabilities":
+			json.NewEncoder(w).Encode(ControlCapabilities{ReadingContract: readingContract})
+		case strings.HasPrefix(r.URL.Path, "/v1/datasets/ds/documents/") && strings.HasSuffix(r.URL.Path, "/body"):
+			docID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/datasets/ds/documents/"), "/body")
+			body := "Body for " + docID
+			json.NewEncoder(w).Encode(v2DocumentBodyResponse{ID: docID, DatasetID: "ds", Body: &body})
+		case r.URL.Path == "/v1/projects/p/knowledge":
+			q := r.URL.Query()
+			if q.Get("direction") == "prev" {
+				prevCalls.Add(1)
+				resp := v2ProjectKnowledgeResponse{DatasetID: "ds", HasPrev: false, TotalFiltered: 126}
+				for n := 66; n < 96; n++ {
+					id := fmt.Sprintf("k-%03d", n)
+					resp.Items = append(resp.Items, v2KnowledgeItem{DocID: id, DatasetID: "ds", Title: "Knowledge " + id, PreviewText: "Knowledge " + id})
+				}
+				json.NewEncoder(w).Encode(resp)
+				return
+			}
+			if q.Get("anchor_doc_id") == "k-096" {
+				// Match real gateway behavior: anchor_doc_id starts at index 0 with HasPrev=true.
+				resp := v2ProjectKnowledgeResponse{DatasetID: "ds", HasPrev: true, PrevCursor: "prev-96", HasMore: true, NextCursor: "next-126", TotalFiltered: 126}
+				for n := 96; n < 126; n++ {
+					id := fmt.Sprintf("k-%03d", n)
+					resp.Items = append(resp.Items, v2KnowledgeItem{DocID: id, DatasetID: "ds", Title: "Knowledge " + id, PreviewText: "Knowledge " + id})
+				}
+				json.NewEncoder(w).Encode(resp)
+				return
+			}
+			json.NewEncoder(w).Encode(v2ProjectKnowledgeResponse{DatasetID: "ds"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	a := New(Config{ServiceURL: server.URL, ProjectControl: readingControlConfig(t, server.URL), Projects: []Project{{ID: "p", Name: "memlane", Dataset: "ds"}}}, nil)
+	a.access.Loaded = true
+	a.access.Next = time.Now().Add(time.Hour)
+	updates := make(chan func(), 64)
+	a.Update = func(fn func()) { updates <- fn }
+
+	// Seed a stale catalog banner before jumping from Overview.
+	a.navigate("知识", 0)
+	s := a.state()
+	drainReading(t, updates, func() bool { return !s.Loading })
+	s.Knowledge.NewCatalogAvailable = true
+
+	d := Document{ID: "k-096", Dataset: "ds", Name: "Knowledge k-096"}
+	a.openOverviewItem(Item{ID: d.ID, Dataset: d.Dataset, Kind: "知识", Title: d.Name, Document: &d})
+	s = a.state()
+	drainReading(t, updates, func() bool { return !s.Loading && !s.Reading })
+
+	if s.Knowledge.NewCatalogAvailable {
+		t.Fatal("locateOverviewItem left stale NewCatalogAvailable banner visible")
+	}
+	if !s.Knowledge.HasPrev || len(s.Items) != 30 || s.Items[0].ID != "k-096" {
+		t.Fatalf("unexpected anchored window: len=%d hasPrev=%v head=%v", len(s.Items), s.Knowledge.HasPrev, s.Items)
+	}
+
+	tt := ui.NewTester(a.View, 1200, 820)
+	for range 8 {
+		tt.Advance(100 * time.Millisecond)
+		tt.Frame()
+		for len(updates) > 0 {
+			(<-updates)()
+		}
+	}
+	if prevCalls.Load() != 0 {
+		t.Fatalf("anchored view at index 0 auto-prepended %d times without user scroll", prevCalls.Load())
+	}
+	if s.ListSelection != 0 || s.Selected == nil || s.Selected.ID != "k-096" {
+		t.Fatalf("anchored target lost selection: listSelection=%d selected=%v", s.ListSelection, s.Selected)
+	}
+	r, ok := tt.Find("Knowledge k-096")
+	if !ok || r.H <= 0 || r.Y < 96 || r.Y+r.H > 800 {
+		t.Fatalf("anchored target k-096 not visible in list: rect=%+v", r)
+	}
+
+	// Explicitly clicking "加载上一批" fetches one previous batch and keeps target selected & centered.
+	a.prependKnowledgeBatchWithReveal(s, true)
+	drainReading(t, updates, func() bool { return !s.Knowledge.Prepending })
+	tt.Advance(100 * time.Millisecond)
+	tt.Frame()
+	if prevCalls.Load() != 1 || len(s.Items) != 60 || s.ListSelection != 30 {
+		t.Fatalf("manual prepend mismatch: prevCalls=%d len=%d listSel=%d", prevCalls.Load(), len(s.Items), s.ListSelection)
+	}
+	r2, ok2 := tt.Find("Body for k-096")
+	if !ok2 || r2.H <= 0 || r2.Y < 96 || r2.Y+r2.H > 800 {
+		t.Fatalf("target k-096 drifted out of viewport after manual prepend: rect=%+v", r2)
+	}
+}

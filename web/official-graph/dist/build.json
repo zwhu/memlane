@@ -2536,7 +2536,7 @@
       "bytes": 1592
     },
     "src/main.tsx": {
-      "bytes": 6451
+      "bytes": 6439
     },
     "vendor/cognee/src/modules/business/canvas/businessAgentPresence.ts": {
       "bytes": 10555
@@ -2664,7 +2664,7 @@
       "bytes": 202921
     },
     "dist/app.js": {
-      "bytes": 418394,
+      "bytes": 418382,
       "entryPoint": "src/main.tsx"
     },
     "dist/app.js.LEGAL.txt": {

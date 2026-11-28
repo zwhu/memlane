@@ -32,25 +32,25 @@ func TestGraphPendingShowsOfficialUnprocessedScopeWithoutStartingWork(t *testing
 	a.loadGraphPending(p)
 	drainReading(t, updates, func() bool { return !a.graphPending.Busy })
 	tt := ui.NewTester(func(c *ui.Context) { ui.Column(c).Fill().Children(func() { a.graphPendingHint(c, p) }) }, 1200, 820)
-	if !tt.HasText("有 2 个会话、47 条工具记录尚未提炼为图谱。") || !tt.HasText("查看提炼范围") {
-		t.Fatal("pending official scope is not visible")
+	if !tt.HasText("另有 2 个会话、47 条工具调用消息（tool_message）未转图谱 · 体积大、耗 Token 多，一般无需转换") || !tt.HasText("查看详情") {
+		t.Fatal("pending official scope is not visible", tt.Texts())
 	}
 	fixtureImage(t, tt, "graph-pending-hint")
 	a.graphPending.Preview.Steps = 0
 	tt.Frame()
-	if tt.HasText("查看提炼范围") {
+	if tt.HasText("查看详情") {
 		t.Fatal("empty scope displayed as pending")
 	}
 	a.graphPending.Preview = nil
-	a.graphPending.Error = "待提炼工具记录暂无法核对"
+	a.graphPending.Error = "未转图谱的工具调用消息暂无法核对"
 	tt.Frame()
-	if !tt.HasText("待提炼工具记录暂无法核对") {
+	if !tt.HasText("未转图谱的工具调用消息暂无法核对") {
 		t.Fatal("failure silently shown as no pending work")
 	}
 	other := p
 	other.ID = "another"
 	tt = ui.NewTester(func(c *ui.Context) { ui.Column(c).Fill().Children(func() { a.graphPendingHint(c, other) }) }, 1200, 820)
-	if tt.HasText("待提炼工具记录暂无法核对") {
+	if tt.HasText("未转图谱的工具调用消息暂无法核对") {
 		t.Fatal("scope leaked across projects")
 	}
 
@@ -63,7 +63,7 @@ func TestGraphPendingShowsOfficialUnprocessedScopeWithoutStartingWork(t *testing
 		Busy:     true,
 	}
 	tt = ui.NewTester(func(c *ui.Context) { ui.Column(c).Fill().Children(func() { a.graphPendingHint(c, p) }) }, 1200, 820)
-	if !tt.HasText("正在核对待提炼工具记录…") || tt.HasText("查看提炼范围") {
+	if !tt.HasText("正在核对未转图谱的工具调用消息…") || tt.HasText("查看详情") {
 		t.Fatal("busy graph pending banner state unexpected")
 	}
 }

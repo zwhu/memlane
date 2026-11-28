@@ -41,11 +41,11 @@ func (a *App) loadGraphPending(p Project) {
 			}
 			s.Busy = false
 			if err != nil {
-				s.Error = "待提炼工具记录暂无法核对"
+				s.Error = "未转图谱的工具调用消息暂无法核对"
 				return
 			}
 			if preview.Sessions < 0 || preview.Steps < 0 {
-				s.Error = "待提炼工具记录暂无法核对"
+				s.Error = "未转图谱的工具调用消息暂无法核对"
 				return
 			}
 			s.Preview = &preview
@@ -61,14 +61,14 @@ func (a *App) graphPendingHint(c *ui.Context, p Project) {
 	label := s.Error
 	dotState := "fail"
 	if s.Busy {
-		label = "正在核对待提炼工具记录…"
+		label = "正在核对未转图谱的工具调用消息…"
 		dotState = "run"
 	}
 	if s.Preview != nil && s.Preview.Steps > 0 {
-		label = fmt.Sprintf("有 %d 个会话、%d 条工具记录尚未提炼为图谱。", s.Preview.Sessions, s.Preview.Steps)
-		dotState = "warn"
+		label = fmt.Sprintf("另有 %d 个会话、%d 条工具调用消息（tool_message）未转图谱 · 体积大、耗 Token 多，一般无需转换", s.Preview.Sessions, s.Preview.Steps)
+		dotState = "idle"
 		if settings.ToolGraphActive(s.Preview.Job) {
-			label += "已有提炼任务进行中。"
+			label += "（已有转换任务进行中）"
 			dotState = "run"
 		}
 	}
@@ -80,7 +80,7 @@ func (a *App) graphPendingHint(c *ui.Context, p Project) {
 		v4StatusDot(c, dotState)
 		ui.Text(c, label).Font(fontUI).FontSize(fsCaption).FontWeight(400).TextColor(tok.Text2).Grow(1).MinWidth(0).MaxLines(2)
 		if s.Preview != nil && s.Preview.Steps > 0 {
-			v4SmallButton(c, "查看提炼范围", nil, func() { a.previewToolGraph(p.ID) })
+			v4SmallButton(c, "查看详情", nil, func() { a.previewToolGraph(p.ID) })
 		}
 	})
 }

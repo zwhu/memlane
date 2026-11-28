@@ -162,7 +162,7 @@ func TestGraphToolbarAndCodeGraphEmptyV4Alignment(t *testing.T) {
 	a.graphController.Mode = "实体关系"
 	tt := ui.NewTester(a.View, 1200, 820)
 
-	if !tt.HasText("创建工具图谱") || !tt.HasText("刷新图谱") {
+	if !tt.HasText("工具消息转图谱") || !tt.HasText("刷新图谱") {
 		t.Fatal("entity graph toolbar missing V4 action buttons")
 	}
 
@@ -188,8 +188,61 @@ func TestGraphToolbarAndCodeGraphEmptyV4Alignment(t *testing.T) {
 
 	// Enable code graph -> toolbar shows V4 code index actions.
 	a.Config.Projects[0].CodeEnabled = true
+	a.graphController.Error = ""
+	a.graphController.Selection = `{"id":"ent-1","name":"drainreading","stage":"entity","type":"Entity"}`
+	a.Update = func(fn func()) { fn() }
+	a.graphSource()
+	if a.graphController.Error != "" {
+		t.Fatalf("graphSource on entity node polluted graph-level Error: %q", a.graphController.Error)
+	}
+	if a.graphController.SourceError == "" {
+		t.Fatal("graphSource on entity node did not set SourceError")
+	}
 	tt.Frame()
 	if !tt.HasText("关闭代码索引") || !tt.HasText("更新代码图谱") || !tt.HasText("刷新图谱") {
 		t.Fatal("enabled code graph toolbar missing V4 action buttons")
+	}
+}
+
+func TestCodeActivityStatusHumanizedAndScoped(t *testing.T) {
+	completed := formatCodeActivityStatus(codeActivityState{
+		Status:        "DATASET_PROCESSING_COMPLETED",
+		Run:           "807eee39-a3d0-47a6-b597-a0ad9082657f",
+		LatestEndedAt: "2026-11-12T18:00:12Z",
+	})
+	if strings.Contains(completed, "DATASET_PROCESSING_COMPLETED") || strings.Contains(completed, "807eee39") {
+		t.Fatalf("completed code status leaked raw enum or run UUID: %q", completed)
+	}
+	if !strings.Contains(completed, "代码图谱已就绪") || !strings.Contains(completed, "更新代码图谱") {
+		t.Fatalf("completed code status missing humanized manual-update hint: %q", completed)
+	}
+
+	active := formatCodeActivityStatus(codeActivityState{Active: true, Status: "DATASET_PROCESSING_STARTED"})
+	if !strings.Contains(active, "正在更新中") {
+		t.Fatalf("active code status not humanized: %q", active)
+	}
+
+	empty := formatCodeActivityStatus(codeActivityState{})
+	if !strings.Contains(empty, "尚未生成代码图谱") {
+		t.Fatalf("empty code status not humanized: %q", empty)
+	}
+
+	// Disabled project must also suppress new humanized global restored code status strings.
+	a := projectUIFixture()
+	a.Config.ProjectControl = &ProjectControlConfig{}
+	a.page = "图谱"
+	a.graphController.Mode = "代码结构"
+	a.graphController.CodeStatus = completed
+	tt := ui.NewTester(a.View, 1200, 820)
+	if tt.HasText(completed) {
+		t.Fatalf("disabled code graph leaked humanized restored status: %q", completed)
+	}
+
+	// Enabled project renders the humanized code status strip inside window bounds.
+	a.Config.Projects[0].CodeEnabled = true
+	tt.Frame()
+	strip, ok := tt.Find(completed)
+	if !ok || strip.W <= 0 || strip.X+strip.W > 1200 {
+		t.Fatalf("enabled code graph status strip missing or clipped: ok=%v rect=%+v", ok, strip)
 	}
 }

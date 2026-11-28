@@ -353,6 +353,75 @@ func TestKnowledgeWaterfallAndBody(t *testing.T) {
 	}
 }
 
+func TestKnowledgeSameDayOrderMatchesOverviewTimestampOrder(t *testing.T) {
+	s, store, _ := testServer(t, nil)
+	ctx := context.Background()
+	day := "2026-11-28"
+	dayKey := int64(-20261128)
+	// Seed three same-day docs whose UUID order (01 < 09 < d3) is opposite to
+	// their exact creation timestamp order (d3 newest, 09 middle, 01 oldest).
+	seedSameDay := func(id string, ts time.Time, sortKey int64) {
+		must(t, store.UpsertCatalogDoc(ctx, domain.CatalogDoc{
+			DatasetID:       "ds",
+			DocID:           id,
+			Kind:            "knowledge",
+			IsKnowledge:     true,
+			Category:        "code_change",
+			DocLabel:        "label " + id,
+			CreatedAtRaw:    domain.FormatUTCNS(ts),
+			CreatedAtNS:     domain.FormatUTCNS(ts),
+			EffectiveDate:   day,
+			DayDescKey:      dayKey,
+			SortTSDescKey:   sortKey,
+			RawDataLocation: "owned://" + id,
+		}))
+	}
+	base := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	seedSameDay("01f66593-older", base, -base.UnixNano())
+	seedSameDay("0910f9b2-middle", base.Add(2*time.Hour), -base.Add(2*time.Hour).UnixNano())
+	seedSameDay("d3af674c-newest", base.Add(3*time.Hour), -base.Add(3*time.Hour).UnixNano())
+
+	want := []string{"d3af674c-newest", "0910f9b2-middle", "01f66593-older"}
+	extractIDs := func(items []catalogItem) []string {
+		out := make([]string, 0, len(items))
+		for _, it := range items {
+			out = append(out, it.DocID)
+		}
+		return out
+	}
+
+	overviewResp := decodeResponse[struct {
+		RecentItems []catalogItem `json:"recent_items"`
+	}](t, manage(t, s, "GET", "/api/overview/bootstrap", "", 200))
+	if got := extractIDs(overviewResp.RecentItems); !reflect.DeepEqual(got, want) {
+		t.Fatalf("overview order = %v, want %v", got, want)
+	}
+
+	projResp := decodeResponse[pageResult[catalogItem]](t, manage(t, s, "GET", "/api/projects/p/knowledge?sort=date", "", 200))
+	if got := extractIDs(projResp.Items); !reflect.DeepEqual(got, want) {
+		t.Fatalf("project knowledge same-day order = %v, want %v", got, want)
+	}
+
+	dayResp := decodeResponse[pageResult[catalogItem]](t, manage(t, s, "GET", "/api/overview/day?day="+day, "", 200))
+	if got := extractIDs(dayResp.Items); !reflect.DeepEqual(got, want) {
+		t.Fatalf("overview day drawer same-day order = %v, want %v", got, want)
+	}
+
+	// Verify anchor & cursor pagination stay consistent within the same day.
+	anchored := decodeResponse[pageResult[catalogItem]](t, manage(t, s, "GET", "/api/projects/p/knowledge?sort=date&anchor_doc_id=d3af674c-newest", "", 200))
+	if len(anchored.Items) != 3 || anchored.Items[0].DocID != "d3af674c-newest" || anchored.HasPrev {
+		t.Fatalf("newest same-day doc should anchor at head with has_prev=false: %+v", anchored)
+	}
+	anchoredMid := decodeResponse[pageResult[catalogItem]](t, manage(t, s, "GET", "/api/projects/p/knowledge?sort=date&anchor_doc_id=0910f9b2-middle", "", 200))
+	if got := extractIDs(anchoredMid.Items); !reflect.DeepEqual(got, []string{"0910f9b2-middle", "01f66593-older"}) || !anchoredMid.HasPrev {
+		t.Fatalf("middle same-day anchor mismatch: items=%v has_prev=%v", got, anchoredMid.HasPrev)
+	}
+	prevPage := decodeResponse[pageResult[catalogItem]](t, manage(t, s, "GET", "/api/projects/p/knowledge?sort=date&direction=prev&cursor="+url.QueryEscape(anchoredMid.PrevCursor), "", 200))
+	if got := extractIDs(prevPage.Items); !reflect.DeepEqual(got, []string{"d3af674c-newest"}) || prevPage.HasPrev {
+		t.Fatalf("prev cursor from middle same-day anchor = %v has_prev=%v", got, prevPage.HasPrev)
+	}
+}
+
 func TestRawRecordsCommonAndSearch(t *testing.T) {
 	s, store, fake := testServer(t, nil)
 	ctx := context.Background()

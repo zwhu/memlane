@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS catalog_docs (
  doc_seq INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(dataset_id,doc_id)
 );
 CREATE INDEX IF NOT EXISTS idx_catalog_docs_knowledge_page ON catalog_docs(dataset_id,kind,day_desc_key,doc_id);
+CREATE INDEX IF NOT EXISTS idx_catalog_docs_knowledge_page_ts ON catalog_docs(dataset_id,kind,day_desc_key,sort_ts_desc_key,doc_id);
 CREATE INDEX IF NOT EXISTS idx_catalog_docs_knowledge_recall ON catalog_docs(dataset_id,kind,recall_desc_key,day_desc_key,doc_id);
 CREATE INDEX IF NOT EXISTS idx_catalog_docs_common_page ON catalog_docs(dataset_id,kind,common_category,sort_ts_desc_key,doc_id);
 CREATE INDEX IF NOT EXISTS idx_catalog_docs_raw_page ON catalog_docs(dataset_id,kind,sort_ts_desc_key,doc_id);
@@ -77,7 +78,7 @@ func (s *Store) ListCatalogDocs(ctx context.Context, datasetID, kind string, lim
 	var order string
 	switch kind {
 	case "knowledge":
-		order = "day_desc_key,doc_id"
+		order = "day_desc_key,sort_ts_desc_key,doc_id"
 	case "common", "raw_doc":
 		order = "sort_ts_desc_key,doc_id"
 	default:

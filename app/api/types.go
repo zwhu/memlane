@@ -488,8 +488,9 @@ type GraphEdge struct {
 }
 
 type GraphResponse struct {
-	OK        bool        `json:"ok"`
-	DatasetID string      `json:"dataset_id"`
-	Nodes     []GraphNode `json:"nodes"`
-	Edges     []GraphEdge `json:"edges"`
+	OK        bool                         `json:"ok"`
+	DatasetID string                       `json:"dataset_id"`
+	Nodes     []GraphNode                  `json:"nodes"`
+	Edges     []GraphEdge                  `json:"edges"`
+	ColorMaps map[string]map[string]string `json:"color_maps,omitempty"`
 }

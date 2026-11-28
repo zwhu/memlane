@@ -399,6 +399,14 @@ func (s *Server) graph(w http.ResponseWriter, r *http.Request) {
 		writeEngineError(w, err)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"ok": true, "dataset_id": ds, "nodes": append([]engine.GraphNode{}, payload.Nodes...),
-		"edges": append([]engine.GraphEdge{}, payload.Edges...)})
+	resp := map[string]any{
+		"ok":         true,
+		"dataset_id": ds,
+		"nodes":      append([]engine.GraphNode{}, payload.Nodes...),
+		"edges":      append([]engine.GraphEdge{}, payload.Edges...),
+	}
+	if len(payload.ColorMaps) > 0 {
+		resp["color_maps"] = payload.ColorMaps
+	}
+	writeJSON(w, 200, resp)
 }

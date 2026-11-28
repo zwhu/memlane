@@ -27,7 +27,7 @@ func TestToolGraphGlobalProjectSettingsAndCostConfirmation(t *testing.T) {
 	tt := ui.NewTester(func(c *ui.Context) {
 		ui.Column(c).Fill().Padding(24).Gap(20).Children(func() { a.globalToolGraphSettings(c); a.projectToolGraphSettings(c, p) })
 	}, 1200, 820)
-	for _, text := range []string{"自动构建关系图谱", "跟随全局", "开启", "关闭", "创建工具图谱"} {
+	for _, text := range []string{"自动将工具调用消息转为图谱", "跟随全局", "开启", "关闭", "工具消息转图谱"} {
 		if !tt.HasText(text) {
 			t.Fatal("missing setting", text)
 		}
@@ -35,8 +35,8 @@ func TestToolGraphGlobalProjectSettingsAndCostConfirmation(t *testing.T) {
 	projectOnly := ui.NewTester(func(c *ui.Context) {
 		ui.Column(c).Fill().Padding(24).Children(func() { a.projectToolGraphSettings(c, p) })
 	}, 1200, 820)
-	title, titleOK := projectOnly.Find("工具记录关系图谱")
-	action, actionOK := projectOnly.Find("创建工具图谱")
+	title, titleOK := projectOnly.Find("工具调用消息转图谱")
+	action, actionOK := projectOnly.Find("工具消息转图谱")
 	if !titleOK || !actionOK || action.X <= title.X || action.Y > title.Y+title.H {
 		t.Fatal("create action is not in the card header", title, action)
 	}
@@ -46,7 +46,7 @@ func TestToolGraphGlobalProjectSettingsAndCostConfirmation(t *testing.T) {
 	fixtureImage(t, tt, "tool-graph-settings")
 	a.toolGraph = toolGraphUIState{Open: true, Project: "p", Preview: &ToolGraphPreview{Sessions: 2, Steps: 7, Token: "reviewed"}}
 	tt = ui.NewTester(func(c *ui.Context) { ui.Column(c).Fill(); a.toolGraphDialog(c) }, 1200, 820)
-	for _, text := range []string{"创建工具图谱", "开始创建", "使用当前模型，会消耗额度。"} {
+	for _, text := range []string{"工具调用消息转图谱", "不建议开启或批量转换", "仍然转换", "会调用当前模型并消耗大量 Token。"} {
 		if !tt.HasText(text) {
 			t.Fatal("missing reviewed/cost boundary", text)
 		}

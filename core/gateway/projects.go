@@ -65,6 +65,7 @@ type projectView struct {
 	Applied         map[string]projectApplied `json:"applied"`
 	CodeConfigured  bool                      `json:"code_configured"`
 	Inbox           InboxSummary              `json:"inbox"`
+	ToolGraph       toolGraphSettingsView     `json:"tool_graph"`
 
 	RecentFiltered []CaptureFilterEventView `json:"recent_filtered,omitempty"`
 }
@@ -133,6 +134,10 @@ func (s *Server) projectView(ctx context.Context, p domain.Project) (projectView
 		view.LastError = view.Inbox.RecentFailures[0].LastError
 		view.LastErrorAt = view.Inbox.RecentFailures[0].LastErrorAt
 	}
+	if defaults, derr := s.cfg.Store.GetRegistryDefaults(ctx); derr == nil {
+		tg := p.ToolGraphJSON
+		view.ToolGraph = computeToolGraphSettings(defaults.ToolGraphJSON, &tg)
+	}
 	err = s.populateProjectAccess(ctx, &view, "project", p.AppliedJSON)
 	return view, err
 }
@@ -192,6 +197,7 @@ func (s *Server) listProjects(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"projects": views, "agents": agents, "common": common,
+		"tool_graph": computeToolGraphSettings(defaults.ToolGraphJSON, nil),
 		"defaults": map[string]any{"access": defaults.Access, "capture": defaults.Capture, "auto_process": defaults.AutoProcess}, "revision": defaults.Revision})
 }
 

@@ -46,6 +46,7 @@ type knowledgeFeedState struct {
 	PrevCursor           string
 	HasPrev              bool
 	Prepending           bool
+	AutoPrependArmed     bool
 	TotalFiltered        int
 	ServerCategoryCounts map[string]int
 	ServerBaseTotal      int
@@ -136,6 +137,7 @@ func (a *App) loadKnowledgeFeed(s *pane) {
 	s.Knowledge.Initialized, s.Loading, s.Error = true, true, ""
 	s.Knowledge.Appending = false
 	s.Knowledge.Prepending = false
+	s.Knowledge.AutoPrependArmed = false
 	s.Knowledge.NewCatalogAvailable = false
 	s.Knowledge.RecallRequest++
 	s.Knowledge.RecallPending = 0

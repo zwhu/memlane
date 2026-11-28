@@ -61,7 +61,7 @@ func (a *App) indexProjectCode(p Project) {
 		return
 	}
 	a.graphController.CodeBusy = true
-	a.graphController.CodeStatus = "官方正在索引当前仓库；等待实际结果…"
+	a.graphController.CodeStatus = "代码图谱正在更新中…（纯静态代码解析，不消耗模型 Token）"
 	client := a.Client
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
@@ -71,15 +71,21 @@ func (a *App) indexProjectCode(p Project) {
 			a.graphController.CodeBusy = false
 			if errors.Is(err, errOfficialCodeActive) {
 				a.graphController.CodeRemoteActive = true
-				a.graphController.CodeStatus = "官方已有代码索引运行中；未重复提交"
+				a.graphController.CodeStatus = "代码图谱正在后台更新中，未重复提交"
 				return
 			}
 			if err != nil {
 				a.graphController.CodeUnknown = true
-				a.graphController.CodeStatus = "索引结果未确认：" + err.Error() + "；未重发请求"
+				a.graphController.CodeStatus = "代码图谱更新未确认：" + err.Error() + "（未重发请求）"
 				return
 			}
-			a.graphController.CodeStatus = fmt.Sprintf("官方代码索引：%s · 已处理 %d 个仓库 · %s", result.Status, result.Items, result.Run)
+			a.graphController.CodeRemoteActive = false
+			a.graphController.CodeUnknown = false
+			if result.Status == "completed" {
+				a.graphController.CodeStatus = "代码图谱已就绪 · 最近更新：" + time.Now().In(time.Local).Format("2006-01-02 15:04") + " · 代码变更后需手动点击「更新代码图谱」刷新"
+			} else {
+				a.graphController.CodeStatus = "上次代码图谱更新失败 · 可点击右上角「更新代码图谱」重试"
+			}
 			if result.Status == "completed" {
 				if current, ok := a.current(); ok && current.ID == p.ID && a.page == "图谱" {
 					a.graphController.Mode = "代码结构"

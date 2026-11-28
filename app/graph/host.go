@@ -303,6 +303,7 @@ func (g *Host) ApplyParsed(p shell.ProjectRef, dataset string, data Payload, tic
 
 func (g *Host) View() *mygo.WebView             { return g.view }
 func (g *Host) HasFrame() bool                  { return g.frame != nil }
+func (g *Host) NodeCount() int                  { return len(g.nodes) }
 func (g *Host) Dataset() string                 { return g.dataset }
 func (g *Host) Project() string                 { return g.project }
 func (g *Host) Epoch() uint64                   { return g.epoch }
