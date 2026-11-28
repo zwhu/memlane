@@ -153,6 +153,16 @@ func TestAdapterRunnerWire(t *testing.T) {
 			want: engine.ExtractResult{OK: true, TouchedDocIDs: []string{"doc"}, ModelDigest: "sha", PipelineRunID: "run"},
 		},
 		{
+			method: "POST", path: "/extract",
+			body:     `{"scope":{"dataset_id":"ds & space","user_id":"user + symbol"},"doc_ids":null,"expected_model_digest":"sha","output_language":"zh-CN","mode":"conflict_review"}`,
+			response: `{"ok":true,"touched_doc_ids":[],"model_digest":"sha","pipeline_run_id":"conflict-run"}`,
+			call: func(a *Adapter) (any, error) {
+				return a.Extract(ctx, engine.ExtractRequest{Scope: scope, DocIDs: nil,
+					ExpectedModelDigest: "sha", OutputLanguage: "zh-CN", Mode: engine.ExtractMode("conflict_review")})
+			},
+			want: engine.ExtractResult{OK: true, TouchedDocIDs: []string{}, ModelDigest: "sha", PipelineRunID: "conflict-run"},
+		},
+		{
 			method: "POST", path: "/search",
 			body:     `{"scopes":[{"dataset_id":"ds & space","user_id":"user + symbol"}],"query":"text","filters":{"kind":"lesson"},"limit":5}`,
 			response: `{"ok":true,"hits":[{"dataset_id":"ds & space","document_id":"doc","score":0.5}]}`,

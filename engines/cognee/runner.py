@@ -543,6 +543,7 @@ def load_internal_token(config):
 
 def _configure_store(config, root):
     allowed = {'EMBEDDING_PROVIDER', 'EMBEDDING_MODEL', 'EMBEDDING_DIMENSIONS', 'EMBEDDING_MAX_TOKENS',
+               'EMBEDDING_MAX_COMPLETION_TOKENS',
                'EMBEDDING_ENDPOINT', 'EMBEDDING_API_KEY', 'DEFAULT_USER_EMAIL', 'DEFAULT_USER_PASSWORD',
                'HF_HOME', 'HF_HUB_OFFLINE', 'ACCEPT_LOCAL_FILE_PATH',
                'FASTAPI_USERS_JWT_SECRET', 'FASTAPI_USERS_RESET_PASSWORD_TOKEN_SECRET',
@@ -555,7 +556,17 @@ def _configure_store(config, root):
         if path.is_symlink():
             raise ValueError('linked official store destination rejected')
         path.mkdir(mode=0o700, exist_ok=True)
-    os.environ.update({key: str(value) for key, value in private.items()})
+    env = {key: str(value) for key, value in private.items()}
+    if 'EMBEDDING_MAX_COMPLETION_TOKENS' not in private and 'EMBEDDING_MAX_TOKENS' in private:
+        raw_legacy = private['EMBEDDING_MAX_TOKENS']
+        if not isinstance(raw_legacy, bool):
+            try:
+                parsed = int(str(raw_legacy).strip())
+            except ValueError:
+                parsed = 0
+            if parsed > 0:
+                env['EMBEDDING_MAX_COMPLETION_TOKENS'] = str(parsed)
+    os.environ.update(env)
     os.environ.update(HOME=str(root / 'home'), SYSTEM_ROOT_DIRECTORY=str(root / 'system'),
                       DATA_ROOT_DIRECTORY=str(root / 'data'), CACHE_ROOT_DIRECTORY=str(root / 'cache'),
                       DB_PATH=str(root / 'system/databases'), CACHE_BACKEND='sqlite', CACHING='true', SESSION_TTL_SECONDS='0',

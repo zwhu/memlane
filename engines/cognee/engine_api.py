@@ -11,7 +11,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, model_validator
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from . import ENGINE_NAME, ENGINE_VERSION, PolicyError, read_secret
@@ -30,7 +30,14 @@ class SourceMeta(BaseModel):
 class Ingest(BaseModel):
     scope: Scope; kind: Literal['capture_qa', 'capture_trace', 'document']; idempotency_key: str | None = Field(default=None, max_length=256); content: str | dict; source_meta: SourceMeta = Field(default_factory=SourceMeta)
 class Extract(BaseModel):
-    scope: Scope; doc_ids: list[str]; expected_model_digest: str | None = None; output_language: str | None = None; mode: Literal['default', 'tool_graph'] = 'default'
+    scope: Scope; doc_ids: list[str] | None = None; expected_model_digest: str | None = None; output_language: str | None = None; mode: Literal['default', 'tool_graph', 'conflict_review'] = 'default'
+    @model_validator(mode='after')
+    def _validate_doc_ids(self):
+        if self.mode == 'conflict_review':
+            self.doc_ids = [] if self.doc_ids is None else self.doc_ids
+        elif self.doc_ids is None:
+            raise ValueError('doc_ids is required for this extract mode')
+        return self
 class SearchFilters(BaseModel):
     kind: str | None = None; limit: int | None = Field(default=None, ge=1, le=100); node_sets: list[str] | None = None; session_id: str | None = None; include_session_context: bool = False
 class Search(BaseModel):
@@ -294,17 +301,59 @@ class CogneeBackend:
                 logger.warning('session watermark verification failed dataset=%s session=%s: %s', dataset, sid, err)
                 raise PolicyError('official_extract_failed', 503) from None
 
+    @staticmethod
+    async def _run_improve(improve_fn, **kwargs):
+        from cognee.exceptions import CogneeApiError
+        try:
+            return await improve_fn(**kwargs)
+        except (asyncio.CancelledError, PolicyError):
+            raise
+        except Exception as exc:
+            if isinstance(exc, CogneeApiError):
+                status = getattr(exc, 'status_code', None)
+                if status in (401, 403):
+                    raise PolicyError('dataset_access_required', status) from None
+                if status == 404:
+                    raise PolicyError('dataset_not_provisioned', 404) from None
+                if status == 422:
+                    raise PolicyError('invalid_extract_request', 422) from None
+                logger.warning('improve failed: %s', exc)
+                raise PolicyError('official_extract_failed', 503) from None
+            if getattr(exc, 'improve_result', None) is not None:
+                logger.warning('improve failed with partial result: %s', exc)
+                raise PolicyError('official_extract_failed', 503) from None
+            raise
+
     async def extract(self, payload):
         from cognee import cognify, improve
         from cognee.modules.pipelines.models import PipelineRunErrored
+        if payload.mode == 'conflict_review':
+            user, dataset = await self._dataset(payload.scope, 'write', allow_provision=False)
+            async with self._dataset_lock(dataset):
+                result = await self._run_improve(
+                    improve, dataset=dataset, user=user, session_ids=None, run_in_background=False,
+                    review_conflicts=True, build_global_context_index=False,
+                )
+                stages = result.stages or []
+                review_stage = next((st for st in stages if getattr(st, 'stage', None) == 'review_conflicts'), None)
+                review_counts = getattr(review_stage, 'counts', None) or {}
+                if (result.status in ('errored', 'skipped')
+                        or any(getattr(st, 'status', None) == 'errored' for st in stages)
+                        or review_stage is None
+                        or getattr(review_stage, 'status', None) not in ('completed', 'already_completed')
+                        or int(review_counts.get('entities_failed') or 0) > 0):
+                    raise PolicyError('official_extract_failed', 503)
+                runs = [str(st.run.pipeline_run_id) for st in stages if getattr(st, 'run', None) is not None and getattr(st.run, 'pipeline_run_id', None)]
+                return {'touched_doc_ids': [], 'pipeline_run_id': runs[0] if runs else None}
+        if not payload.doc_ids:
+            await self._dataset(payload.scope, 'write', allow_provision=False)
+            return {'touched_doc_ids': [], 'pipeline_run_id': None}
         user, dataset = await self._dataset(payload.scope, 'write', allow_provision=True)
         async with self._dataset_lock(dataset):
             if payload.mode == 'tool_graph':
                 result = await run_tool_graph_pipeline(user, dataset, payload.doc_ids)
                 runs = result['pipeline_run_ids']
                 return {'touched_doc_ids': payload.doc_ids if result['new_steps'] else [], 'pipeline_run_id': runs[0] if runs else None}
-            if not payload.doc_ids:
-                return {'touched_doc_ids': [], 'pipeline_run_id': None}
             documents, sessions = [], []
             for value in dict.fromkeys(payload.doc_ids):
                 (documents if await self._find_data(user, dataset, value) else sessions).append(value)
@@ -318,7 +367,10 @@ class CogneeBackend:
                 runs.extend(str(run.pipeline_run_id) for run in completed)
             if sessions:
                 qa_targets, pre_distill_ids, read_errors = await self._snapshot_session_targets(user, sessions)
-                result = await improve(dataset=dataset, user=user, session_ids=sessions, run_in_background=False)
+                result = await self._run_improve(
+                    improve, dataset=dataset, user=user, session_ids=sessions,
+                    run_in_background=False, review_conflicts=False,
+                )
                 stages = result.stages or []
                 if result.status == 'errored' or any(getattr(st, 'status', None) == 'errored' for st in stages):
                     raise PolicyError('official_extract_failed', 503)

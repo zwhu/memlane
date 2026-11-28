@@ -1800,3 +1800,739 @@ func TestInboxReservedFastWorkerNeverStallsInExpectedDigestDuringModelApply(t *t
 		t.Fatalf("reserved fast worker fell into expectedDigest while activeModelProbes==InboxWorkers-1: calls %d -> %d", beforeCalls, after)
 	}
 }
+
+func TestInboxIdleConflictReviewLowPriorityAndIsolation(t *testing.T) {
+	now := time.Date(2026, 11, 29, 2, 0, 0, 0, time.UTC)
+	var nowMu sync.Mutex
+	getNow := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		nowMu.Lock()
+		now = now.Add(d)
+		nowMu.Unlock()
+	}
+
+	var eng *hybridRecallTestEngine
+	s, store, _ := testServer(t, func(cfg *Config) {
+		cfg.InboxWorkers = 2
+		cfg.InboxPollInterval = 15 * time.Millisecond
+		cfg.SessionExtractQuietWindow = 60 * time.Second
+		cfg.SessionExtractMaxWait = 5 * time.Minute
+		cfg.SessionExtractBatchSize = 8
+		cfg.ConflictReviewInterval = time.Hour
+		cfg.ConflictReviewIdleDelay = 2 * time.Minute
+		eng = &hybridRecallTestEngine{fakeEngine: cfg.Engine.(*fakeEngine)}
+		cfg.Engine = eng
+	})
+	s.Inbox().now = getNow
+	ctx := context.Background()
+	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+
+	var mu sync.Mutex
+	var calls []engine.ExtractRequest
+	var nextConflictErr error
+	var conflictGate chan struct{}
+	var conflictStarted chan struct{}
+	eng.mu.Lock()
+	eng.extractHook = func(ectx context.Context, req engine.ExtractRequest) (engine.ExtractResult, error) {
+		mu.Lock()
+		calls = append(calls, req)
+		gate := conflictGate
+		started := conflictStarted
+		errToReturn := nextConflictErr
+		if req.Mode == extractModeConflictReview {
+			nextConflictErr = nil
+			conflictGate = nil
+			conflictStarted = nil
+		}
+		mu.Unlock()
+		if req.Mode == extractModeConflictReview {
+			if started != nil {
+				close(started)
+			}
+			if gate != nil {
+				select {
+				case <-gate:
+				case <-ectx.Done():
+					return engine.ExtractResult{}, ectx.Err()
+				}
+			}
+			if errToReturn != nil {
+				return engine.ExtractResult{}, errToReturn
+			}
+		}
+		return engine.ExtractResult{OK: true}, nil
+	}
+	eng.mu.Unlock()
+
+	conflictCount := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		n := 0
+		for _, c := range calls {
+			if c.Mode == extractModeConflictReview {
+				n++
+			}
+		}
+		return n
+	}
+
+	// 1. Hot-path session flush marks ds dirty; before 2m idle delay, conflict_review MUST NOT run.
+	agentRequest(t, s, "/ingest", `{
+		"project_id":"p","session_id":"s-cr-1","message_id":"m1","kind":"capture_qa",
+		"content":{"question":"q1","answer":"a1"}
+	}`, http.StatusAccepted)
+	agentRequest(t, s, "/session-end", `{"project_id":"p","session_id":"s-cr-1"}`, http.StatusAccepted)
+	for range 2 {
+		worked, err := s.Inbox().ProcessOnce(ctx)
+		must(t, err)
+		if !worked {
+			t.Fatal("expected initial QA ingest and session flush to run")
+		}
+	}
+	advance(1 * time.Minute)
+	if worked, err := s.Inbox().ProcessOnce(ctx); err != nil || worked || conflictCount() != 0 {
+		t.Fatalf("conflict_review fired before idle delay: worked=%v err=%v count=%d", worked, err, conflictCount())
+	}
+
+	// 2. Past 2m idle delay, but a regular trace is pending -> regular task MUST run before conflict_review!
+	advance(2 * time.Minute)
+	traceDuringIdle := agentRequest(t, s, "/ingest", `{
+		"project_id":"p","session_id":"s-cr-2","message_id":"tr-pri","kind":"capture_trace",
+		"content":{"origin_function":"Read"}
+	}`, http.StatusAccepted)["inbox_id"].(string)
+	worked, err := s.Inbox().ProcessOnce(ctx)
+	must(t, err)
+	if !worked || conflictCount() != 0 {
+		t.Fatalf("conflict_review preempted pending regular trace: worked=%v conflictCount=%d", worked, conflictCount())
+	}
+	trItem, err := store.GetInboxItem(ctx, traceDuringIdle)
+	must(t, err)
+	if trItem.Status != "succeeded" {
+		t.Fatalf("regular trace status = %q, want succeeded", trItem.Status)
+	}
+
+	// 3. Queue now fully idle -> conflict_review starts; while it runs, fast trace + deferred QA on the
+	//    SAME dataset MUST drain immediately (activeIngestDatasets is NOT occupied!).
+	startedCh := make(chan struct{})
+	gateCh := make(chan struct{})
+	mu.Lock()
+	conflictStarted = startedCh
+	conflictGate = gateCh
+	mu.Unlock()
+
+	s.Inbox().Start(ctx)
+	select {
+	case <-startedCh:
+	case <-time.After(2 * time.Second):
+		close(gateCh)
+		t.Fatal("timed out waiting for idle conflict_review to start")
+	}
+
+	fastTraceID := agentRequest(t, s, "/ingest", `{
+		"project_id":"p","session_id":"s-live","message_id":"tr-live","kind":"capture_trace",
+		"content":{"origin_function":"Edit"}
+	}`, http.StatusAccepted)["inbox_id"].(string)
+	fastQAID := agentRequest(t, s, "/ingest", `{
+		"project_id":"p","session_id":"s-live","message_id":"qa-live","kind":"capture_qa",
+		"content":{"question":"live q","answer":"live a"}
+	}`, http.StatusAccepted)["inbox_id"].(string)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		it1, e1 := store.GetInboxItem(ctx, fastTraceID)
+		it2, e2 := store.GetInboxItem(ctx, fastQAID)
+		must(t, e1)
+		must(t, e2)
+		if it1.Status == "succeeded" && it2.Status == "succeeded" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	for _, id := range []string{fastTraceID, fastQAID} {
+		it, err := store.GetInboxItem(ctx, id)
+		must(t, err)
+		if it.Status != "succeeded" {
+			close(gateCh)
+			t.Fatalf("fast item %s blocked during conflict_review: status=%q", id, it.Status)
+		}
+	}
+	close(gateCh)
+	stopCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	must(t, s.Inbox().Stop(stopCtx))
+
+	if conflictCount() != 1 {
+		t.Fatalf("conflict_review count = %d, want 1", conflictCount())
+	}
+	mu.Lock()
+	var lastCR engine.ExtractRequest
+	for _, c := range calls {
+		if c.Mode == extractModeConflictReview {
+			lastCR = c
+		}
+	}
+	mu.Unlock()
+	if lastCR.Scope.DatasetID != "ds" || len(lastCR.DocIDs) != 0 {
+		t.Fatalf("unexpected conflict_review request: %+v", lastCR)
+	}
+
+	// 4. Flush s-live -> ds dirty again, but inside 1h ConflictReviewInterval it MUST wait;
+	//    on 503 pause it uses per-dataset local backoff (NEVER touches global extractBackoff!);
+	//    on 500 failure it defers by 1h without blocking regular captures or polluting InboxSummary!
+	agentRequest(t, s, "/session-end", `{"project_id":"p","session_id":"s-live"}`, http.StatusAccepted)
+	worked, err = s.Inbox().ProcessOnce(ctx)
+	must(t, err)
+	if !worked {
+		t.Fatal("expected s-live session flush to run")
+	}
+	advance(30 * time.Minute)
+	if worked, err := s.Inbox().ProcessOnce(ctx); err != nil || worked || conflictCount() != 1 {
+		t.Fatalf("conflict_review violated 1h interval: worked=%v err=%v count=%d", worked, err, conflictCount())
+	}
+
+	// Advance past 1h interval, inject 503 pause -> per-dataset local backoff ONLY (global extractBackoff stays clear!).
+	advance(31 * time.Minute)
+	mu.Lock()
+	nextConflictErr = &engine.EngineError{
+		StatusCode: http.StatusServiceUnavailable,
+		Code:       "generation_not_configured",
+		Err:        engine.ErrUnavailable,
+	}
+	mu.Unlock()
+	worked, err = s.Inbox().ProcessOnce(ctx)
+	must(t, err)
+	if worked || conflictCount() != 2 {
+		t.Fatalf("paused conflict_review unexpected: worked=%v count=%d", worked, conflictCount())
+	}
+	if s.Inbox().inExtractBackoff() {
+		t.Fatal("conflict_review 503 pause must NOT advance global extractBackoff")
+	}
+	// Immediate next tick respects 1s per-dataset local backoff (no hot spin); advancing 2s retries immediately!
+	if worked, err := s.Inbox().ProcessOnce(ctx); err != nil || worked || conflictCount() != 2 {
+		t.Fatalf("conflict_review bypassed local backoff: worked=%v err=%v count=%d", worked, err, conflictCount())
+	}
+	advance(2 * time.Second)
+
+	// Next idle retries (pause did NOT defer by 1h); inject HTTP 500 -> defers by 1h!
+	mu.Lock()
+	nextConflictErr = &engine.EngineError{
+		StatusCode: http.StatusInternalServerError,
+		Code:       "engine_internal_error",
+		Err:        engine.ErrInternal,
+	}
+	mu.Unlock()
+	worked, err = s.Inbox().ProcessOnce(ctx)
+	must(t, err)
+	if !worked || conflictCount() != 3 {
+		t.Fatalf("500 conflict_review attempt unexpected: worked=%v count=%d", worked, conflictCount())
+	}
+	summary, err := s.Inbox().Summary(ctx, "p")
+	must(t, err)
+	if summary.Failed != 0 || summary.Pending != 0 || summary.Processing != 0 || len(summary.RecentFailures) != 0 {
+		t.Fatalf("conflict_review failure polluted InboxSummary: %+v", summary)
+	}
+	// Regular capture still processes immediately right after conflict_review 500.
+	afterErrTrace := agentRequest(t, s, "/ingest", `{
+		"project_id":"p","session_id":"s-after-500","message_id":"tr-ok","kind":"capture_trace",
+		"content":{"origin_function":"Read"}
+	}`, http.StatusAccepted)["inbox_id"].(string)
+	worked, err = s.Inbox().ProcessOnce(ctx)
+	must(t, err)
+	if !worked {
+		t.Fatal("regular trace blocked after conflict_review 500")
+	}
+	itAfter, err := store.GetInboxItem(ctx, afterErrTrace)
+	must(t, err)
+	if itAfter.Status != "succeeded" {
+		t.Fatalf("trace after conflict_review 500 status = %q", itAfter.Status)
+	}
+	// Inside 1h error backoff (+30m) conflict_review stays quiet; at +1h it retries and succeeds!
+	advance(30 * time.Minute)
+	if worked, err := s.Inbox().ProcessOnce(ctx); err != nil || worked || conflictCount() != 3 {
+		t.Fatalf("conflict_review retried inside 1h error backoff: worked=%v err=%v count=%d", worked, err, conflictCount())
+	}
+	advance(31 * time.Minute)
+	worked, err = s.Inbox().ProcessOnce(ctx)
+	must(t, err)
+	if !worked || conflictCount() != 4 {
+		t.Fatalf("conflict_review did not recover after 1h backoff: worked=%v count=%d", worked, conflictCount())
+	}
+	// Now clean -> advancing 2h without new extracts triggers ZERO extra reviews.
+	advance(2 * time.Hour)
+	if worked, err := s.Inbox().ProcessOnce(ctx); err != nil || worked || conflictCount() != 4 {
+		t.Fatalf("clean dataset unexpectedly re-ran conflict_review: worked=%v err=%v count=%d", worked, err, conflictCount())
+	}
+
+	// 5. S2-F2: Subsequent round (>1h after last review) MUST STILL wait full 2m idleDelay after lastDirtyAt,
+	//    respect datasetExtractCooldown (15s), and skip datasets with activeIngestDatasets!
+	s.inbox.cfg.DatasetExtractCooldown = 15 * time.Second
+	agentRequest(t, s, "/ingest", `{
+		"project_id":"p","session_id":"s-round2","message_id":"qa-r2","kind":"capture_qa",
+		"content":{"question":"q-r2","answer":"a-r2"}
+	}`, http.StatusAccepted)
+	agentRequest(t, s, "/session-end", `{"project_id":"p","session_id":"s-round2"}`, http.StatusAccepted)
+	for range 2 {
+		worked, err := s.Inbox().ProcessOnce(ctx)
+		must(t, err)
+		if !worked {
+			t.Fatal("expected round2 QA + flush to run")
+		}
+	}
+	// 0ms after round2 flush (>1h since last review!): MUST NOT run immediately!
+	if worked, err := s.Inbox().ProcessOnce(ctx); err != nil || worked || conflictCount() != 4 {
+		t.Fatalf("round2 conflict_review bypassed 2m idleDelay/15s cooldown: worked=%v err=%v count=%d", worked, err, conflictCount())
+	}
+	advance(1 * time.Minute)
+	if worked, err := s.Inbox().ProcessOnce(ctx); err != nil || worked || conflictCount() != 4 {
+		t.Fatalf("round2 conflict_review fired at +1m (<2m idleDelay): worked=%v err=%v count=%d", worked, err, conflictCount())
+	}
+	advance(2 * time.Minute)
+	// Simulate active fast ingest on ds -> conflict_review MUST skip ds while activeIngestDatasets[ds] is true!
+	s.Inbox().markIngestActive("ds")
+	if worked, err := s.Inbox().ProcessOnce(ctx); err != nil || worked || conflictCount() != 4 {
+		s.Inbox().releaseIngest("ds")
+		t.Fatalf("conflict_review ran while activeIngestDatasets[ds] was active: worked=%v err=%v count=%d", worked, err, conflictCount())
+	}
+	s.Inbox().releaseIngest("ds")
+	// Simulate datasetExtractCooldown on ds -> conflict_review MUST wait until cooldown elapses!
+	s.Inbox().recordDatasetExtract("ds", 5*time.Second)
+	if worked, err := s.Inbox().ProcessOnce(ctx); err != nil || worked || conflictCount() != 4 {
+		t.Fatalf("conflict_review bypassed active datasetExtractCooldown: worked=%v err=%v count=%d", worked, err, conflictCount())
+	}
+	advance(16 * time.Second)
+	worked, err = s.Inbox().ProcessOnce(ctx)
+	must(t, err)
+	if !worked || conflictCount() != 5 {
+		t.Fatalf("round2 conflict_review did not run after idleDelay+cooldown: worked=%v count=%d", worked, conflictCount())
+	}
+
+	// 6. S2-F1: Deleted project's dataset MUST be dropped from conflictReviews (zero Extract calls)
+	//    while another active project's dirty dataset is still reviewed cleanly!
+	must(t, store.UpsertProject(ctx, domain.Project{ID: "p-del", Name: "Deleted", DatasetID: "ds-del", AutoCapture: true}))
+	s.Inbox().markConflictReviewDirty("ds-del")
+	advance(time.Second)
+	s.Inbox().markConflictReviewDirty("ds")
+	advance(2 * time.Hour)
+	must(t, store.DeleteProject(ctx, "p-del"))
+	worked, err = s.Inbox().ProcessOnce(ctx)
+	must(t, err)
+	if !worked || conflictCount() != 6 {
+		t.Fatalf("expected active ds to be reviewed after dropping deleted ds-del: worked=%v count=%d", worked, conflictCount())
+	}
+	mu.Lock()
+	for _, c := range calls {
+		if c.Mode == extractModeConflictReview && c.Scope.DatasetID == "ds-del" {
+			mu.Unlock()
+			t.Fatalf("conflict_review ran on deleted project dataset ds-del: %+v", c)
+		}
+	}
+	mu.Unlock()
+	s.Inbox().mu.Lock()
+	_, delStillPresent := s.Inbox().conflictReviews["ds-del"]
+	s.Inbox().mu.Unlock()
+	if delStillPresent {
+		t.Fatal("deleted dataset ds-del was not pruned from conflictReviews")
+	}
+
+	// 7. S2-F2 (R3 contract): 503 official_extract_failed (e.g. Stage 8 partial entity failure)
+	//    defers by ConflictReviewInterval (1h), keeps dirty=true for retry_entity_ids, and never touches global extractBackoff.
+	s.Inbox().markConflictReviewDirty("ds")
+	advance(2 * time.Hour)
+	mu.Lock()
+	nextConflictErr = &engine.EngineError{
+		StatusCode: http.StatusServiceUnavailable,
+		Code:       "official_extract_failed",
+		Err:        engine.ErrUnavailable,
+	}
+	mu.Unlock()
+	worked, err = s.Inbox().ProcessOnce(ctx)
+	must(t, err)
+	if !worked || conflictCount() != 7 {
+		t.Fatalf("503 official_extract_failed attempt unexpected: worked=%v count=%d", worked, conflictCount())
+	}
+	if s.Inbox().inExtractBackoff() {
+		t.Fatal("503 official_extract_failed on conflict_review must NOT touch global extractBackoff")
+	}
+	advance(30 * time.Minute)
+	if worked, err := s.Inbox().ProcessOnce(ctx); err != nil || worked || conflictCount() != 7 {
+		t.Fatalf("official_extract_failed retried inside 1h ConflictReviewInterval: worked=%v err=%v count=%d", worked, err, conflictCount())
+	}
+	advance(31 * time.Minute)
+	worked, err = s.Inbox().ProcessOnce(ctx)
+	must(t, err)
+	if !worked || conflictCount() != 8 {
+		t.Fatalf("official_extract_failed did not retry after 1h ConflictReviewInterval: worked=%v count=%d", worked, conflictCount())
+	}
+
+	// 8. S2-F1: Engine 404 ErrDatasetNotProvisioned handling:
+	//    (a) If project is still managed -> clears dirty so it never spins hourly 404s;
+	//    (b) If project was concurrently deleted before engine returned 404 -> drops conflictReviews entry.
+	s.Inbox().markConflictReviewDirty("ds")
+	advance(2 * time.Hour)
+	mu.Lock()
+	nextConflictErr = &engine.EngineError{
+		StatusCode: http.StatusNotFound,
+		Code:       "dataset_not_provisioned",
+		Err:        engine.ErrDatasetNotProvisioned,
+	}
+	mu.Unlock()
+	worked, err = s.Inbox().ProcessOnce(ctx)
+	must(t, err)
+	if worked || conflictCount() != 9 {
+		t.Fatalf("managed 404 conflict_review unexpected: worked=%v count=%d", worked, conflictCount())
+	}
+	advance(3 * time.Hour)
+	if worked, err := s.Inbox().ProcessOnce(ctx); err != nil || worked || conflictCount() != 9 {
+		t.Fatalf("managed 404 spun hourly retries instead of clearing dirty: worked=%v err=%v count=%d", worked, err, conflictCount())
+	}
+	must(t, store.UpsertProject(ctx, domain.Project{ID: "p-race-del", Name: "RaceDel", DatasetID: "ds-race-del", AutoCapture: true}))
+	s.Inbox().markConflictReviewDirty("ds-race-del")
+	advance(2 * time.Hour)
+	origHook := eng.extractHook
+	eng.mu.Lock()
+	eng.extractHook = func(ectx context.Context, req engine.ExtractRequest) (engine.ExtractResult, error) {
+		if req.Mode == extractModeConflictReview && req.Scope.DatasetID == "ds-race-del" {
+			_ = store.DeleteProject(context.Background(), "p-race-del")
+			return engine.ExtractResult{}, &engine.EngineError{
+				StatusCode: http.StatusNotFound,
+				Code:       "dataset_not_provisioned",
+				Err:        engine.ErrDatasetNotProvisioned,
+			}
+		}
+		return origHook(ectx, req)
+	}
+	eng.mu.Unlock()
+	worked, err = s.Inbox().ProcessOnce(ctx)
+	must(t, err)
+	if worked {
+		t.Fatal("expected concurrently deleted 404 conflict_review to return worked=false")
+	}
+	s.Inbox().mu.Lock()
+	_, raceDelStillPresent := s.Inbox().conflictReviews["ds-race-del"]
+	s.Inbox().mu.Unlock()
+	if raceDelStillPresent {
+		t.Fatal("concurrently deleted ds-race-del was not pruned after engine 404")
+	}
+
+	// 9. S2-F2: NewServer rejects negative ConflictReviewInterval.
+	if _, err := NewServer(Config{
+		Store: store, Engine: eng, ManagementToken: "0123456789abcdef0123456789abcdef",
+		ConflictReviewInterval: -time.Second,
+	}); err == nil {
+		t.Fatal("expected NewServer to reject negative ConflictReviewInterval")
+	}
+}
+
+type gateBurstEngine struct {
+	*hybridRecallTestEngine
+	onIngest func(engine.IngestRequest)
+}
+
+func (g *gateBurstEngine) Ingest(ctx context.Context, req engine.IngestRequest) (engine.IngestResult, error) {
+	if g.onIngest != nil {
+		g.onIngest(req)
+	}
+	return g.hybridRecallTestEngine.Ingest(ctx, req)
+}
+
+func TestInboxGate1And2MultiSessionBurstAndRestartConvergence(t *testing.T) {
+	var eng *hybridRecallTestEngine
+	s, store, _ := testServer(t, func(cfg *Config) {
+		cfg.InboxWorkers = 4
+		cfg.InboxPollInterval = 15 * time.Millisecond
+		cfg.SessionExtractQuietWindow = 40 * time.Millisecond
+		cfg.SessionExtractMaxWait = 120 * time.Millisecond
+		cfg.SessionExtractBatchSize = 8
+		cfg.DatasetExtractCooldown = 25 * time.Millisecond
+		cfg.ConflictReviewInterval = 500 * time.Millisecond
+		cfg.ConflictReviewIdleDelay = 50 * time.Millisecond
+		eng = &hybridRecallTestEngine{fakeEngine: cfg.Engine.(*fakeEngine)}
+		cfg.Engine = eng
+	})
+	ctx := context.Background()
+	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+
+	var activeExtracts atomic.Int32
+	var fastIngestDuringExtract atomic.Bool
+	var conflictReviewCount atomic.Int32
+	var conflictReviewPremature atomic.Bool
+	var extractOrderMu sync.Mutex
+	completedSessions := make(map[string]bool)
+	var firstCompletedOrder []string
+	var inFlightSignalMu sync.Mutex
+	var inFlightWaiter chan struct{}
+	var blockForCancel atomic.Bool
+	var cancelledSID atomic.Value
+	cancelProbeEntered := make(chan struct{})
+	cancelHitCh := make(chan struct{})
+	var cancelHitOnce sync.Once
+	notifyInFlight := func() {
+		inFlightSignalMu.Lock()
+		if inFlightWaiter != nil {
+			close(inFlightWaiter)
+			inFlightWaiter = nil
+		}
+		inFlightSignalMu.Unlock()
+	}
+	waitInFlightExtract := func(timeout time.Duration) {
+		if activeExtracts.Load() > 0 {
+			return
+		}
+		ch := make(chan struct{})
+		inFlightSignalMu.Lock()
+		if activeExtracts.Load() > 0 {
+			inFlightSignalMu.Unlock()
+			return
+		}
+		inFlightWaiter = ch
+		inFlightSignalMu.Unlock()
+		select {
+		case <-ch:
+		case <-time.After(timeout):
+			t.Fatal("timed out waiting for an in-flight session flush before Stop")
+		}
+	}
+
+	ge := &gateBurstEngine{
+		hybridRecallTestEngine: eng,
+		onIngest: func(req engine.IngestRequest) {
+			if req.Kind == engine.IngestKindCaptureTrace && activeExtracts.Load() > 0 {
+				fastIngestDuringExtract.Store(true)
+			}
+		},
+	}
+	s.cfg.Engine = ge
+	s.inbox.cfg.Engine = ge
+
+	eng.mu.Lock()
+	eng.extractHook = func(ectx context.Context, req engine.ExtractRequest) (engine.ExtractResult, error) {
+		if req.Mode == extractModeConflictReview {
+			extractOrderMu.Lock()
+			doneCount := len(completedSessions)
+			extractOrderMu.Unlock()
+			if doneCount < 12 {
+				conflictReviewPremature.Store(true)
+			}
+			conflictReviewCount.Add(1)
+			return engine.ExtractResult{OK: true}, nil
+		}
+		activeExtracts.Add(1)
+		defer activeExtracts.Add(-1)
+		sid := ""
+		if len(req.DocIDs) > 0 {
+			sid = req.DocIDs[0]
+		}
+		shouldBlockCancel := blockForCancel.CompareAndSwap(true, false)
+		notifyInFlight()
+		if shouldBlockCancel {
+			close(cancelProbeEntered)
+			<-ectx.Done()
+			cancelledSID.Store(sid)
+			cancelHitOnce.Do(func() { close(cancelHitCh) })
+			return engine.ExtractResult{}, ectx.Err()
+		}
+		delay := 55 * time.Millisecond
+		if sid == "gate-sess-01" {
+			delay = 90 * time.Millisecond
+		}
+		select {
+		case <-time.After(delay):
+		case <-ectx.Done():
+			return engine.ExtractResult{}, ectx.Err()
+		}
+		extractOrderMu.Lock()
+		if !completedSessions[sid] {
+			completedSessions[sid] = true
+			firstCompletedOrder = append(firstCompletedOrder, sid)
+		}
+		extractOrderMu.Unlock()
+		return engine.ExtractResult{OK: true}, nil
+	}
+	eng.mu.Unlock()
+
+	// Burst-enqueue 12 independent sessions: gate-sess-01 is an aged heavy multi-QA session (6 Q&As + trace);
+	// gate-sess-02..12 each have Q&As + traces + /session-end.
+	const totalSessions = 12
+	var allInboxIDs []string
+	for i := 1; i <= totalSessions; i++ {
+		sid := fmt.Sprintf("gate-sess-%02d", i)
+		qaTurns := 1
+		if i == 1 {
+			qaTurns = 6
+		}
+		for q := 1; q <= qaTurns; q++ {
+			res := agentRequest(t, s, "/ingest", fmt.Sprintf(`{
+				"project_id":"p","session_id":%q,"message_id":"qa-%02d-%d","kind":"capture_qa",
+				"content":{"question":"q-%02d-%d","answer":"a-%02d-%d"}
+			}`, sid, i, q, i, q, i, q), http.StatusAccepted)
+			allInboxIDs = append(allInboxIDs, res["inbox_id"].(string))
+		}
+		trRes := agentRequest(t, s, "/ingest", fmt.Sprintf(`{
+			"project_id":"p","session_id":%q,"message_id":"tr-%02d","kind":"capture_trace",
+			"content":{"origin_function":"Read"}
+		}`, sid, i), http.StatusAccepted)
+		allInboxIDs = append(allInboxIDs, trRes["inbox_id"].(string))
+		agentRequest(t, s, "/session-end", fmt.Sprintf(`{"project_id":"p","session_id":%q}`, sid), http.StatusAccepted)
+	}
+	// Age gate-sess-01 beyond SessionFlushAgingThreshold so anti-starvation promotes it ahead of younger sessions.
+	agedAt := domain.FormatUTCMicro(time.Now().UTC().Add(-20 * time.Minute))
+	_, err := store.DB().ExecContext(ctx, `UPDATE session_flush_jobs SET first_queued_at=? WHERE session_id='gate-sess-01'`, agedAt)
+	must(t, err)
+
+	runCtx, runCancel := context.WithCancel(ctx)
+	defer runCancel()
+	s.Inbox().Start(runCtx)
+	defer func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = s.Inbox().Stop(stopCtx)
+	}()
+
+	waitInFlightExtract(3 * time.Second)
+
+	// While extracts are active, stream live capture_traces and verify fast path drains concurrently!
+	var liveTraceIDs []string
+	for i := range 6 {
+		res := agentRequest(t, s, "/ingest", fmt.Sprintf(`{
+			"project_id":"p","session_id":"gate-live","message_id":"live-%d","kind":"capture_trace",
+			"content":{"origin_function":"Edit"}
+		}`, i), http.StatusAccepted)
+		liveTraceIDs = append(liveTraceIDs, res["inbox_id"].(string))
+		allInboxIDs = append(allInboxIDs, res["inbox_id"].(string))
+		time.Sleep(10 * time.Millisecond)
+	}
+	// Verify all live traces drained rapidly (without waiting for all 12 sessions to finish).
+	liveDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(liveDeadline) {
+		allLiveDone := true
+		for _, id := range liveTraceIDs {
+			it, err := store.GetInboxItem(ctx, id)
+			must(t, err)
+			if it.Status != "succeeded" {
+				allLiveDone = false
+				break
+			}
+		}
+		if allLiveDone {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	for _, id := range liveTraceIDs {
+		it, err := store.GetInboxItem(ctx, id)
+		must(t, err)
+		if it.Status != "succeeded" {
+			t.Fatalf("live trace %s stalled during multi-session burst: status=%q", id, it.Status)
+		}
+	}
+
+	// Simulate 2 mid-flight worker restarts (Stop + Start), deterministically confirming:
+	// restart 1 blocks an in-flight Extract on <-ectx.Done(), force-cancels via Stop, and requeues back to pending;
+	// restart 2 hits an active in-flight Extract and drains cleanly.
+	for restart := 1; restart <= 2; restart++ {
+		if restart == 1 {
+			blockForCancel.Store(true)
+			select {
+			case <-cancelProbeEntered:
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for cancel-probe session flush to enter")
+			}
+		} else {
+			waitInFlightExtract(3 * time.Second)
+		}
+		stopTimeout := 2 * time.Second
+		if restart == 1 {
+			stopTimeout = 15 * time.Millisecond
+		}
+		stopCtx, cancel := context.WithTimeout(ctx, stopTimeout)
+		if err := s.Inbox().Stop(stopCtx); err != nil && !errors.Is(err, context.DeadlineExceeded) {
+			cancel()
+			t.Fatalf("restart %d stop error: %v", restart, err)
+		}
+		cancel()
+		if restart == 1 {
+			select {
+			case <-cancelHitCh:
+			default:
+				t.Fatal("restart 1 Stop did not force-cancel the blocked in-flight Extract")
+			}
+			sid, _ := cancelledSID.Load().(string)
+			if sid == "" {
+				t.Fatal("expected cancelled session ID to be recorded")
+			}
+			requeuedJob, err := store.GetSessionFlushJob(ctx, "ds", sid)
+			must(t, err)
+			if requeuedJob.Status != "pending" {
+				t.Fatalf("cancelled session %s flush status = %q, want pending before restart", sid, requeuedJob.Status)
+			}
+		}
+		// Inject one more live trace between restarts to confirm zero loss across restarts.
+		res := agentRequest(t, s, "/ingest", fmt.Sprintf(`{
+			"project_id":"p","session_id":"gate-live","message_id":"between-restart-%d","kind":"capture_trace",
+			"content":{"origin_function":"Bash"}
+		}`, restart), http.StatusAccepted)
+		allInboxIDs = append(allInboxIDs, res["inbox_id"].(string))
+		s.Inbox().Start(runCtx)
+	}
+
+	// Wait for 100% convergence of all 12 sessions AND 1 idle conflict_review after queue drains!
+	convDeadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(convDeadline) {
+		doneJobs := 0
+		for i := 1; i <= totalSessions; i++ {
+			j, err := store.GetSessionFlushJob(ctx, "ds", fmt.Sprintf("gate-sess-%02d", i))
+			if err == nil && j.Status == "succeeded" {
+				doneJobs++
+			}
+		}
+		if doneJobs == totalSessions && conflictReviewCount.Load() >= 1 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	// Give one extra poll tick to confirm conflict_review stays at 1 (dirty cleared, no spam).
+	time.Sleep(80 * time.Millisecond)
+	stopCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	must(t, s.Inbox().Stop(stopCtx))
+
+	if !fastIngestDuringExtract.Load() {
+		t.Fatal("expected live capture_trace Engine.Ingest to execute concurrently while extracts were active")
+	}
+	extractOrderMu.Lock()
+	sess01Idx := slices.Index(firstCompletedOrder, "gate-sess-01")
+	extractOrderMu.Unlock()
+	if sess01Idx < 0 || sess01Idx > 5 {
+		t.Fatalf("aged heavy session gate-sess-01 starved (completed at index %d of %d: %v)", sess01Idx, len(firstCompletedOrder), firstCompletedOrder)
+	}
+	for i := 1; i <= totalSessions; i++ {
+		sid := fmt.Sprintf("gate-sess-%02d", i)
+		j, err := store.GetSessionFlushJob(ctx, "ds", sid)
+		must(t, err)
+		if j.Status != "succeeded" {
+			t.Fatalf("session %s did not converge to succeeded: %+v", sid, j)
+		}
+	}
+	for _, id := range allInboxIDs {
+		it, err := store.GetInboxItem(ctx, id)
+		must(t, err)
+		if it.Status != "succeeded" {
+			t.Fatalf("inbox item %s did not converge to succeeded: %+v", id, it)
+		}
+	}
+	summary, err := s.Inbox().Summary(ctx, "p")
+	must(t, err)
+	if summary.Pending != 0 || summary.Processing != 0 || summary.Failed != 0 {
+		t.Fatalf("post-convergence summary not clean: %+v", summary)
+	}
+	if conflictReviewPremature.Load() {
+		t.Fatal("conflict_review ran prematurely while some of the 12 sessions were still pending")
+	}
+	if got := conflictReviewCount.Load(); got != 1 {
+		t.Fatalf("post-idle conflict_review count = %d, want 1", got)
+	}
+}

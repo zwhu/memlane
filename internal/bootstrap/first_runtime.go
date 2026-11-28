@@ -798,7 +798,8 @@ func writeFirstRuntimeJSON(path string, doc any) error {
 func prepareFirstServiceEnvironment(path, modelCache string) error {
 	expected := map[string]string{
 		"EMBEDDING_PROVIDER": "fastembed", "EMBEDDING_MODEL": "BAAI/bge-small-zh-v1.5",
-		"EMBEDDING_DIMENSIONS": "512", "EMBEDDING_MAX_TOKENS": "512", "HF_HOME": modelCache,
+		"EMBEDDING_DIMENSIONS": "512", "EMBEDDING_MAX_TOKENS": "512",
+		"EMBEDDING_MAX_COMPLETION_TOKENS": "512", "HF_HOME": modelCache,
 		"HF_HUB_OFFLINE": "1", "DEFAULT_USER_EMAIL": "memlane-local@example.com",
 	}
 	secretNames := []string{"FASTAPI_USERS_JWT_SECRET", "FASTAPI_USERS_RESET_PASSWORD_TOKEN_SECRET", "FASTAPI_USERS_VERIFICATION_TOKEN_SECRET"}
@@ -820,6 +821,11 @@ func prepareFirstServiceEnvironment(path, modelCache string) error {
 	if err := json.Unmarshal(raw, &existing); err != nil {
 		return err
 	}
+	upgraded := false
+	if _, ok := existing["EMBEDDING_MAX_COMPLETION_TOKENS"]; !ok && existing["EMBEDDING_MAX_TOKENS"] == expected["EMBEDDING_MAX_TOKENS"] {
+		existing["EMBEDDING_MAX_COMPLETION_TOKENS"] = expected["EMBEDDING_MAX_COMPLETION_TOKENS"]
+		upgraded = true
+	}
 	if len(existing) != len(expected)+len(secretNames) {
 		return errors.New("首次运行环境字段不同")
 	}
@@ -832,6 +838,9 @@ func prepareFirstServiceEnvironment(path, modelCache string) error {
 		if strings.TrimSpace(existing[name]) == "" {
 			return errors.New("首次运行环境凭据缺失")
 		}
+	}
+	if upgraded {
+		return writeFirstRuntimeJSON(path, existing)
 	}
 	return nil
 }

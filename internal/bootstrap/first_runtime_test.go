@@ -2443,3 +2443,105 @@ func writeFirstStoreInputFixture(t *testing.T, prepared FirstRuntime, config fir
 		Archive: filepath.Join(prepared.HostHome, "source.tar.gz"), ModelCache: filepath.Join(prepared.HostHome, "model-cache"),
 	})
 }
+
+func TestPrepareFirstServiceEnvironmentSetsAndUpgradesEmbeddingMaxCompletionTokens(t *testing.T) {
+	t.Parallel()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	modelCache := filepath.Join(dir, "models")
+
+	// 1. Fresh install writes both EMBEDDING_MAX_TOKENS and EMBEDDING_MAX_COMPLETION_TOKENS = "512".
+	freshPath := filepath.Join(dir, "fresh-env.json")
+	if err := prepareFirstServiceEnvironment(freshPath, modelCache); err != nil {
+		t.Fatalf("fresh prepareFirstServiceEnvironment: %v", err)
+	}
+	rawFresh, err := os.ReadFile(freshPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fresh map[string]string
+	if err := json.Unmarshal(rawFresh, &fresh); err != nil {
+		t.Fatal(err)
+	}
+	if fresh["EMBEDDING_MAX_TOKENS"] != "512" || fresh["EMBEDDING_MAX_COMPLETION_TOKENS"] != "512" {
+		t.Fatalf("fresh env missing embedding token caps: %+v", fresh)
+	}
+	if err := prepareFirstServiceEnvironment(freshPath, modelCache); err != nil {
+		t.Fatalf("idempotent re-check failed: %v", err)
+	}
+
+	// 2. Legacy service-environment.json with only EMBEDDING_MAX_TOKENS="512" upgrades transparently.
+	legacyPath := filepath.Join(dir, "legacy-env.json")
+	legacy := map[string]string{
+		"EMBEDDING_PROVIDER":                      "fastembed",
+		"EMBEDDING_MODEL":                         "BAAI/bge-small-zh-v1.5",
+		"EMBEDDING_DIMENSIONS":                    "512",
+		"EMBEDDING_MAX_TOKENS":                    "512",
+		"HF_HOME":                                 modelCache,
+		"HF_HUB_OFFLINE":                          "1",
+		"DEFAULT_USER_EMAIL":                      "memlane-local@example.com",
+		"FASTAPI_USERS_JWT_SECRET":                "sec-jwt",
+		"FASTAPI_USERS_RESET_PASSWORD_TOKEN_SECRET": "sec-reset",
+		"FASTAPI_USERS_VERIFICATION_TOKEN_SECRET":   "sec-verify",
+	}
+	if err := writeFirstRuntimeJSON(legacyPath, legacy); err != nil {
+		t.Fatal(err)
+	}
+	if err := prepareFirstServiceEnvironment(legacyPath, modelCache); err != nil {
+		t.Fatalf("legacy upgrade prepareFirstServiceEnvironment: %v", err)
+	}
+	rawUpgraded, err := os.ReadFile(legacyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var upgraded map[string]string
+	if err := json.Unmarshal(rawUpgraded, &upgraded); err != nil {
+		t.Fatal(err)
+	}
+	if upgraded["EMBEDDING_MAX_COMPLETION_TOKENS"] != "512" || upgraded["FASTAPI_USERS_JWT_SECRET"] != "sec-jwt" {
+		t.Fatalf("upgraded legacy env unexpected: %+v", upgraded)
+	}
+
+	// 3. Mismatched EMBEDDING_MAX_COMPLETION_TOKENS is still rejected.
+	upgraded["EMBEDDING_MAX_COMPLETION_TOKENS"] = "4096"
+	if err := writeFirstRuntimeJSON(legacyPath, upgraded); err != nil {
+		t.Fatal(err)
+	}
+	if err := prepareFirstServiceEnvironment(legacyPath, modelCache); err == nil {
+		t.Fatal("expected mismatched EMBEDDING_MAX_COMPLETION_TOKENS to fail validation")
+	}
+
+	// 4. Legacy file missing EMBEDDING_MAX_COMPLETION_TOKENS with non-512 EMBEDDING_MAX_TOKENS is rejected without rewriting disk.
+	customLegacyPath := filepath.Join(dir, "legacy-custom-env.json")
+	customLegacy := map[string]string{
+		"EMBEDDING_PROVIDER":                      "fastembed",
+		"EMBEDDING_MODEL":                         "BAAI/bge-small-zh-v1.5",
+		"EMBEDDING_DIMENSIONS":                    "512",
+		"EMBEDDING_MAX_TOKENS":                    "1024",
+		"HF_HOME":                                 modelCache,
+		"HF_HUB_OFFLINE":                          "1",
+		"DEFAULT_USER_EMAIL":                      "memlane-local@example.com",
+		"FASTAPI_USERS_JWT_SECRET":                "sec-jwt",
+		"FASTAPI_USERS_RESET_PASSWORD_TOKEN_SECRET": "sec-reset",
+		"FASTAPI_USERS_VERIFICATION_TOKEN_SECRET":   "sec-verify",
+	}
+	if err := writeFirstRuntimeJSON(customLegacyPath, customLegacy); err != nil {
+		t.Fatal(err)
+	}
+	beforeCustom, err := os.ReadFile(customLegacyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := prepareFirstServiceEnvironment(customLegacyPath, modelCache); err == nil {
+		t.Fatal("expected legacy non-512 EMBEDDING_MAX_TOKENS to fail validation")
+	}
+	afterCustom, err := os.ReadFile(customLegacyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(beforeCustom) != string(afterCustom) {
+		t.Fatalf("rejected legacy file was unexpectedly modified on disk")
+	}
+}

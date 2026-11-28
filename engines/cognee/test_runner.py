@@ -108,6 +108,76 @@ class SourceTests(unittest.TestCase):
             self.assertEqual(CacheConfig().session_ttl_seconds, 0)
             self.assertFalse(ImproveConfig().auto_enabled)
 
+    def test_configure_store_mirrors_embedding_max_tokens_to_completion_tokens(self):
+        from cognee.infrastructure.databases.vector.embeddings.config import EmbeddingConfig
+        from engines.cognee import first_install_store
+
+        store_root = self.root / 'store-emb'
+        store_root.mkdir(mode=0o700)
+        env_file = self.root / 'service-environment.json'
+
+        # 1. Legacy service-environment.json with only EMBEDDING_MAX_TOKENS='512' mirrors to EMBEDDING_MAX_COMPLETION_TOKENS.
+        private_write(env_file, json.dumps({
+            'EMBEDDING_PROVIDER': 'fastembed',
+            'EMBEDDING_MODEL': 'BAAI/bge-small-zh-v1.5',
+            'EMBEDDING_DIMENSIONS': '512',
+            'EMBEDDING_MAX_TOKENS': '512',
+        }).encode())
+        with patch.dict(os.environ, {}, clear=False):
+            runner.scrub_environment()
+            runner._configure_store({'service_environment_file': str(env_file)}, store_root)
+            self.assertEqual(os.environ['EMBEDDING_MAX_COMPLETION_TOKENS'], '512')
+            self.assertEqual(EmbeddingConfig().embedding_max_completion_tokens, 512)
+
+        # 2. Legacy EMBEDDING_MAX_TOKENS='0' stays unconfigured (never triggers EmbeddingConfig gt=0 error).
+        private_write(env_file, json.dumps({
+            'EMBEDDING_PROVIDER': 'fastembed',
+            'EMBEDDING_MODEL': 'BAAI/bge-small-zh-v1.5',
+            'EMBEDDING_DIMENSIONS': '512',
+            'EMBEDDING_MAX_TOKENS': '0',
+        }).encode())
+        with patch.dict(os.environ, {}, clear=False):
+            runner.scrub_environment()
+            runner._configure_store({'service_environment_file': str(env_file)}, store_root)
+            self.assertNotIn('EMBEDDING_MAX_COMPLETION_TOKENS', os.environ)
+            self.assertIsNone(EmbeddingConfig().embedding_max_completion_tokens)
+
+        # 3. Explicit empty EMBEDDING_MAX_COMPLETION_TOKENS='' is preserved verbatim (never overwritten by legacy key).
+        private_write(env_file, json.dumps({
+            'EMBEDDING_PROVIDER': 'fastembed',
+            'EMBEDDING_MODEL': 'BAAI/bge-small-zh-v1.5',
+            'EMBEDDING_DIMENSIONS': '512',
+            'EMBEDDING_MAX_TOKENS': '512',
+            'EMBEDDING_MAX_COMPLETION_TOKENS': '',
+        }).encode())
+        with patch.dict(os.environ, {}, clear=False):
+            runner.scrub_environment()
+            runner._configure_store({'service_environment_file': str(env_file)}, store_root)
+            self.assertEqual(os.environ['EMBEDDING_MAX_COMPLETION_TOKENS'], '')
+
+        # 4. Explicit positive EMBEDDING_MAX_COMPLETION_TOKENS takes precedence over legacy EMBEDDING_MAX_TOKENS.
+        private_write(env_file, json.dumps({
+            'EMBEDDING_PROVIDER': 'fastembed',
+            'EMBEDDING_MODEL': 'BAAI/bge-small-zh-v1.5',
+            'EMBEDDING_DIMENSIONS': '512',
+            'EMBEDDING_MAX_TOKENS': '512',
+            'EMBEDDING_MAX_COMPLETION_TOKENS': '1024',
+        }).encode())
+        with patch.dict(os.environ, {}, clear=False):
+            runner.scrub_environment()
+            runner._configure_store({'service_environment_file': str(env_file)}, store_root)
+            self.assertEqual(os.environ['EMBEDDING_MAX_COMPLETION_TOKENS'], '1024')
+            self.assertEqual(EmbeddingConfig().embedding_max_completion_tokens, 1024)
+
+        # 5. Fresh install store initialization explicitly writes EMBEDDING_MAX_COMPLETION_TOKENS='512'.
+        init_root = self.root / 'init-store'
+        init_root.mkdir(mode=0o700)
+        with patch.dict(os.environ, {}, clear=False):
+            first_install_store.configure_environment({'model_cache': str(self.root / 'cache')}, init_root)
+            self.assertEqual(os.environ['EMBEDDING_MAX_TOKENS'], '512')
+            self.assertEqual(os.environ['EMBEDDING_MAX_COMPLETION_TOKENS'], '512')
+            self.assertEqual(EmbeddingConfig().embedding_max_completion_tokens, 512)
+
     def test_recover_corrupted_ladybug_wals_quarantines_broken_checkpoint_and_shadow(self):
         import ladybug
 

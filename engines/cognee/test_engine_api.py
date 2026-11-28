@@ -855,8 +855,180 @@ class CogneeBackendTests(unittest.IsolatedAsyncioTestCase):
             reply = await self.backend.extract(Extract(scope=self.scope, doc_ids=['s1', 's2']))
         delete_data.assert_not_awaited()
         cognify.assert_not_awaited()
-        improve.assert_awaited_once_with(dataset=self.dataset, user=user_with_id, session_ids=['s1', 's2'], run_in_background=False)
+        improve.assert_awaited_once_with(dataset=self.dataset, user=user_with_id, session_ids=['s1', 's2'],
+                                         run_in_background=False, review_conflicts=False)
         self.assertEqual(reply['touched_doc_ids'], ['s1', 's2'])
+
+    async def test_extract_conflict_review_mode_runs_only_conflict_stage_and_skips_watermarks(self):
+        from cognee.exceptions import CogneeSystemError
+        from cognee.infrastructure.llm.exceptions import LLMPaymentRequiredError
+        from cognee.modules.improve.capabilities import GraphCapabilities
+        from cognee.modules.improve.config import ImproveConfig
+        from cognee.modules.improve.inputs import ImproveRunInputs
+        from cognee.modules.improve.registry import DEFAULT_STAGES
+        from cognee.modules.improve.result import ImproveResult, StageResult
+        from cognee.modules.improve.stage import evaluate_gate
+        from cognee.modules.pipelines.models import PipelineRunCompleted
+        from pydantic import ValidationError
+
+        user_with_id = SimpleNamespace(id=uuid4())
+        run_id = uuid4()
+        completed_run = PipelineRunCompleted(pipeline_run_id=run_id, pipeline_name='review_conflicts', dataset_id=self.dataset, dataset_name='ds')
+        completed_result = ImproveResult(dataset_id=self.dataset, stages=[
+            StageResult.skipped('persist_session_qa', 'no_session_ids'),
+            StageResult(stage='review_conflicts', status='completed', counts={'entities_failed': 0, 'entities_skipped': 0}, run=completed_run),
+            StageResult.skipped('global_context_index', 'turned_off'),
+        ])
+        with (patch.object(self.backend, '_dataset', return_value=(user_with_id, self.dataset)) as resolve_ds,
+              patch.object(self.backend, '_snapshot_session_targets', new_callable=AsyncMock) as snap,
+              patch.object(self.backend, '_verify_session_watermarks', new_callable=AsyncMock) as verify,
+              patch('cognee.cognify', new_callable=AsyncMock) as cognify,
+              patch('cognee.improve', new_callable=AsyncMock, return_value=completed_result) as improve):
+            payload = Extract(scope=self.scope, doc_ids=None, mode='conflict_review')
+            self.assertEqual(payload.doc_ids, [])
+            reply = await self.backend.extract(payload)
+        self.assertEqual(reply, {'touched_doc_ids': [], 'pipeline_run_id': str(run_id)})
+        resolve_ds.assert_awaited_once_with(self.scope, 'write', allow_provision=False)
+        improve.assert_awaited_once_with(
+            dataset=self.dataset, user=user_with_id, session_ids=None,
+            run_in_background=False, review_conflicts=True, build_global_context_index=False,
+        )
+        snap.assert_not_awaited()
+        verify.assert_not_awaited()
+        cognify.assert_not_awaited()
+
+        # Legitimate no-new-facts run: top-level ImproveResult.status == 'completed', StageResult.status == 'already_completed'.
+        noop_result = ImproveResult(dataset_id=self.dataset, stages=[
+            StageResult.skipped('persist_session_qa', 'no_session_ids'),
+            StageResult(stage='review_conflicts', status='already_completed', reason='no_new_facts'),
+            StageResult.skipped('global_context_index', 'turned_off'),
+        ])
+        self.assertEqual(noop_result.status, 'completed')
+        with (patch.object(self.backend, '_dataset', return_value=(user_with_id, self.dataset)),
+              patch('cognee.improve', new_callable=AsyncMock, return_value=noop_result)):
+            noop_reply = await self.backend.extract(Extract(scope=self.scope, mode='conflict_review'))
+        self.assertEqual(noop_reply, {'touched_doc_ids': [], 'pipeline_run_id': None})
+
+        # Partial entity failure (Stage 8 status=='completed' but entities_failed > 0) MUST fail closed with 503!
+        partial_fail = ImproveResult(dataset_id=self.dataset, stages=[
+            StageResult.skipped('persist_session_qa', 'no_session_ids'),
+            StageResult(stage='review_conflicts', status='completed', counts={'entities_failed': 2, 'entities_skipped': 0}, run=completed_run),
+            StageResult.skipped('global_context_index', 'turned_off'),
+        ])
+        self.assertEqual(partial_fail.status, 'completed')
+        with (patch.object(self.backend, '_dataset', return_value=(user_with_id, self.dataset)),
+              patch('cognee.improve', new_callable=AsyncMock, return_value=partial_fail)):
+            with self.assertRaisesRegex(PolicyError, 'official_extract_failed') as raised:
+                await self.backend.extract(Extract(scope=self.scope, mode='conflict_review'))
+            self.assertEqual(raised.exception.status, 503)
+
+        # Gate-skipped Stage 8 (e.g. no_llm_configured / edge_evidence_disabled) MUST fail closed with 503!
+        gated_skip = ImproveResult(dataset_id=self.dataset, stages=[
+            StageResult.skipped('persist_session_qa', 'no_session_ids'),
+            StageResult.skipped('review_conflicts', 'no_llm_configured'),
+            StageResult.skipped('global_context_index', 'turned_off'),
+        ])
+        self.assertEqual(gated_skip.status, 'skipped')
+        with (patch.object(self.backend, '_dataset', return_value=(user_with_id, self.dataset)),
+              patch('cognee.improve', new_callable=AsyncMock, return_value=gated_skip)):
+            with self.assertRaisesRegex(PolicyError, 'official_extract_failed') as raised:
+                await self.backend.extract(Extract(scope=self.scope, mode='conflict_review'))
+            self.assertEqual(raised.exception.status, 503)
+
+        # Errored Stage 8 fails closed with 503.
+        errored_result = ImproveResult(dataset_id=self.dataset, stages=[
+            StageResult.errored('review_conflicts', 'boom'),
+        ])
+        with (patch.object(self.backend, '_dataset', return_value=(user_with_id, self.dataset)),
+              patch('cognee.improve', new_callable=AsyncMock, return_value=errored_result)):
+            with self.assertRaisesRegex(PolicyError, 'official_extract_failed') as raised:
+                await self.backend.extract(Extract(scope=self.scope, mode='conflict_review'))
+            self.assertEqual(raised.exception.status, 503)
+
+        # Direct improve() exceptions (CogneeSystemError, LLMPaymentRequiredError, fatal-stage exception with improve_result) map to 503.
+        from cognee.exceptions import CogneeValidationError
+        from cognee.modules.users.exceptions import PermissionDeniedError
+
+        fatal_exc = RuntimeError('fatal qa failure')
+        fatal_exc.improve_result = errored_result
+        for exc in (CogneeSystemError('system failure', log=False), LLMPaymentRequiredError('budget exhausted'), fatal_exc):
+            with self.subTest(exc=type(exc).__name__):
+                with (patch.object(self.backend, '_dataset', return_value=(user_with_id, self.dataset)),
+                      patch('cognee.improve', new_callable=AsyncMock, side_effect=exc)):
+                    with self.assertRaisesRegex(PolicyError, 'official_extract_failed') as raised:
+                        await self.backend.extract(Extract(scope=self.scope, mode='conflict_review'))
+                    self.assertEqual(raised.exception.status, 503)
+
+        # Auth/validation CogneeApiError preserve their HTTP status even when improve_result is attached.
+        perm_with_result = PermissionDeniedError('no write permission')
+        perm_with_result.improve_result = errored_result
+        for exc, expected_code, expected_status in (
+            (perm_with_result, 'dataset_access_required', 403),
+            (CogneeValidationError('bad params', log=False), 'invalid_extract_request', 422),
+        ):
+            with self.subTest(preserved=type(exc).__name__):
+                with (patch.object(self.backend, '_dataset', return_value=(user_with_id, self.dataset)),
+                      patch('cognee.improve', new_callable=AsyncMock, side_effect=exc)):
+                    with self.assertRaises(PolicyError) as raised:
+                        await self.backend.extract(Extract(scope=self.scope, mode='conflict_review'))
+                    self.assertEqual((raised.exception.code, raised.exception.status), (expected_code, expected_status))
+
+        # Unexpected non-Cognee RuntimeError without improve_result stays unclassified for 500 handler; CancelledError propagates.
+        for passthrough in (RuntimeError('unexpected wal bug'), asyncio.CancelledError()):
+            with (patch.object(self.backend, '_dataset', return_value=(user_with_id, self.dataset)),
+                  patch('cognee.improve', new_callable=AsyncMock, side_effect=passthrough)):
+                with self.assertRaises(type(passthrough)):
+                    await self.backend.extract(Extract(scope=self.scope, mode='conflict_review'))
+
+        # S2-F5: default / tool_graph still require non-null doc_ids; empty [] short-circuits with allow_provision=False.
+        for mode in ('default', 'tool_graph'):
+            for bad in ({'scope': self.scope, 'mode': mode}, {'scope': self.scope, 'mode': mode, 'doc_ids': None}):
+                with self.assertRaises(ValidationError):
+                    Extract(**bad)
+            with patch.object(self.backend, '_dataset', return_value=(user_with_id, self.dataset)) as resolve_empty:
+                empty_reply = await self.backend.extract(Extract(scope=self.scope, doc_ids=[], mode=mode))
+            self.assertEqual(empty_reply, {'touched_doc_ids': [], 'pipeline_run_id': None})
+            resolve_empty.assert_awaited_once_with(self.scope, 'write', allow_provision=False)
+
+        # Missing dataset in conflict_review raises 404 dataset_not_provisioned and NEVER auto-provisions.
+        real_backend, _, _, _, session, grant = self.dataset_access(existing=None)
+        with self.assertRaises(PolicyError) as missing_err:
+            await real_backend.extract(Extract(scope=self.scope, mode='conflict_review'))
+        self.assertEqual((missing_err.exception.code, missing_err.exception.status), ('dataset_not_provisioned', 404))
+        session.add.assert_not_called()
+        grant.assert_not_awaited()
+
+        # Pin real Cognee 1.6.7 DEFAULT_STAGES gating:
+        # 1) Hot path (session_ids=['s1'], review_conflicts=False) skips review_conflicts with 'turned_off'.
+        # 2) Idle batch (session_ids=(), review_conflicts=True, build_global_context_index=False) skips
+        #    all 7 session stages + global_context_index and opens ONLY review_conflicts!
+        cfg = ImproveConfig(stages_disabled=['persist_agent_traces'])
+        with patch('cognee.modules.improve.stages.llm_available', return_value=True):
+            hot_inputs = ImproveRunInputs(
+                user=user_with_id, dataset_id=self.dataset, dataset=SimpleNamespace(id=self.dataset),
+                improve_operation_id=uuid4(), session_ids=('s1',), config=cfg,
+                capabilities=GraphCapabilities.assume_supported(), feedback_alpha=0.1,
+                build_global_context_index=True, build_truth_subspace=False, review_conflicts=False,
+            )
+            hot_gates = {st.name: evaluate_gate(st, hot_inputs) for st in DEFAULT_STAGES}
+            self.assertEqual(hot_gates['review_conflicts'], 'turned_off')
+            self.assertIsNone(hot_gates['persist_session_qa'])
+            self.assertIsNone(hot_gates['distill_sessions'])
+            self.assertIsNone(hot_gates['global_context_index'])
+
+            idle_inputs = ImproveRunInputs(
+                user=user_with_id, dataset_id=self.dataset, dataset=SimpleNamespace(id=self.dataset),
+                improve_operation_id=uuid4(), session_ids=(), config=cfg,
+                capabilities=GraphCapabilities.assume_supported(), feedback_alpha=0.1,
+                build_global_context_index=False, build_truth_subspace=False, review_conflicts=True,
+            )
+            idle_gates = {st.name: evaluate_gate(st, idle_inputs) for st in DEFAULT_STAGES}
+            open_stages = [name for name, reason in idle_gates.items() if reason is None]
+            self.assertEqual(open_stages, ['review_conflicts'])
+            self.assertEqual(idle_gates['global_context_index'], 'turned_off')
+            for sess_stage in ('feedback_weights', 'persist_session_qa', 'extract_agent_context',
+                               'distill_sessions', 'update_user_preferences', 'build_truth_subspace'):
+                self.assertEqual(idle_gates[sess_stage], 'no_session_ids')
 
     async def test_ingest_durable_idempotency_across_restarts_qa_and_trace(self):
         import tempfile
@@ -1306,6 +1478,20 @@ class EngineAPITests(unittest.IsolatedAsyncioTestCase):
                 'expected_model_digest': applied['model_digest']})
             self.assertEqual(response.json(), {'ok': True, 'touched_doc_ids': ['one'],
                               'pipeline_run_id': f'{mode}-de', 'model_digest': applied['model_digest']})
+            for bad_doc_ids in ({}, {'doc_ids': None}):
+                bad_resp = await self.client.post('extract', json={
+                    'scope': self.scope, 'mode': mode, 'output_language': 'de',
+                    'expected_model_digest': applied['model_digest'], **bad_doc_ids,
+                })
+                self.assertEqual(bad_resp.status_code, 422)
+        for doc_ids_field in ({'doc_ids': None}, {'doc_ids': []}, {}):
+            response = await self.client.post('extract', json={
+                'scope': self.scope, 'mode': 'conflict_review', 'output_language': 'de',
+                'expected_model_digest': applied['model_digest'], **doc_ids_field,
+            })
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json(), {'ok': True, 'touched_doc_ids': [],
+                              'pipeline_run_id': 'conflict_review-de', 'model_digest': applied['model_digest']})
         self.assertEqual(current_output_language(), 'es')
 
     async def test_search_items_pagination_delete_and_graph(self):
@@ -1418,7 +1604,8 @@ class EngineAPITests(unittest.IsolatedAsyncioTestCase):
             disconnected = False
             call_num = 0
 
-            async def slow_improve(dataset, user, session_ids, run_in_background=False):
+            async def slow_improve(dataset, user, session_ids, run_in_background=False, review_conflicts=False):
+                self.assertFalse(review_conflicts)
                 nonlocal call_num
                 call_num += 1
                 if call_num <= 2:

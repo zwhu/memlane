@@ -52,6 +52,8 @@ type StackConfig struct {
 	SessionExtractMaxWait     time.Duration
 	SessionExtractBatchSize   int
 	DatasetExtractCooldown    time.Duration
+	ConflictReviewInterval    time.Duration
+	ConflictReviewIdleDelay   time.Duration
 }
 
 type GatewayStack struct {
@@ -154,6 +156,8 @@ func MountGatewayStack(cfg StackConfig) (*GatewayStack, error) {
 		SessionExtractMaxWait:     cfg.SessionExtractMaxWait,
 		SessionExtractBatchSize:   cfg.SessionExtractBatchSize,
 		DatasetExtractCooldown:    cfg.DatasetExtractCooldown,
+		ConflictReviewInterval:    cfg.ConflictReviewInterval,
+		ConflictReviewIdleDelay:   cfg.ConflictReviewIdleDelay,
 	})
 	if err != nil {
 		return nil, errors.Join(err, profileService.Close(context.Background()))
@@ -333,6 +337,8 @@ func serveDaemon(ctx context.Context, cfg runtimeConfig, attach bool, stdout io.
 	stackCfg.SessionExtractMaxWait = 5 * time.Minute
 	stackCfg.SessionExtractBatchSize = 8
 	stackCfg.DatasetExtractCooldown = 15 * time.Second
+	stackCfg.ConflictReviewInterval = gateway.DefaultConflictReviewInterval
+	stackCfg.ConflictReviewIdleDelay = gateway.DefaultConflictReviewIdleDelay
 	dbPath := filepath.Join(cfg.StoreRoot, "memlane.sqlite3")
 	if err := importLegacyStore(cfg, dbPath); err != nil {
 		return err

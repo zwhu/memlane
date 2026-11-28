@@ -44,10 +44,23 @@ const (
 )
 
 const (
-	maxDirectSessionQABatch       = 32
-	shortExtractCooldownThreshold = 30 * time.Second
-	stopCancelBarrierTimeout      = 7 * time.Second
+	maxDirectSessionQABatch        = 32
+	shortExtractCooldownThreshold  = 30 * time.Second
+	stopCancelBarrierTimeout       = 7 * time.Second
+	extractModeConflictReview      = engine.ExtractMode("conflict_review")
+	DefaultConflictReviewInterval  = time.Hour
+	DefaultConflictReviewIdleDelay = 2 * time.Minute
 )
+
+type conflictReviewState struct {
+	dirty                bool
+	dirtyGen             uint64
+	dirtySince           time.Time
+	lastDirtyAt          time.Time
+	lastConflictReviewAt time.Time
+	retryAfter           time.Time
+	retryBackoffDur      time.Duration
+}
 
 type InboxWorker struct {
 	cfg                    Config
@@ -62,6 +75,7 @@ type InboxWorker struct {
 	activeExtractDatasets  map[string]bool
 	activeModelProbes      int
 	datasetExtractCooldown map[string]time.Time
+	conflictReviews        map[string]*conflictReviewState
 	startedAt              string
 	needsRecovery          atomic.Bool
 	completedSincePrune    atomic.Int64
@@ -579,6 +593,7 @@ func (w *InboxWorker) flushSession(ctx context.Context, job domain.SessionFlushJ
 	}
 	w.resetExtractBackoff()
 	cooldownDur = w.recordDatasetExtract(job.DatasetID, extractDur)
+	w.markConflictReviewDirty(job.DatasetID)
 	if err := w.syncDatasetCatalog(ctx, job.DatasetID); err != nil {
 		return extractDur, cooldownDur, &catalogPublishError{datasetID: job.DatasetID, projectID: job.ProjectID, err: err}
 	}
@@ -838,11 +853,312 @@ func (w *InboxWorker) ProcessOnce(ctx context.Context) (bool, error) {
 		defer w.releaseExtract(job.DatasetID)
 		return w.finishSessionFlushJob(ctx, job)
 	}
+	if !errors.Is(flushErr, domain.ErrNotFound) {
+		w.claimMu.Unlock()
+		return false, flushErr
+	}
+	if w.heavySlotsAvailableLocked() && !w.inExtractBackoff() && !w.isStopping() {
+		candidates := w.eligibleConflictReviewCandidates(now)
+		if len(candidates) > 0 {
+			hasRegular, regErr := w.hasClaimableRegularWork(ctx, now)
+			if regErr != nil {
+				w.claimMu.Unlock()
+				return false, regErr
+			}
+			if !hasRegular {
+				for _, candDS := range candidates {
+					managed, mgErr := w.isManagedProjectDataset(ctx, candDS)
+					if mgErr != nil {
+						w.claimMu.Unlock()
+						return false, mgErr
+					}
+					if !managed {
+						w.dropConflictReview(candDS)
+						continue
+					}
+					if dirtyGen, ok := w.claimConflictReviewDatasetLocked(candDS, now); ok {
+						w.claimMu.Unlock()
+						w.Notify()
+						defer w.releaseExtract(candDS)
+						return w.runConflictReview(ctx, candDS, dirtyGen)
+					}
+				}
+			}
+		}
+	}
 	w.claimMu.Unlock()
-	if errors.Is(flushErr, domain.ErrNotFound) {
+	return false, nil
+}
+
+func (w *InboxWorker) conflictReviewIdleDelay() time.Duration {
+	if w.cfg.ConflictReviewIdleDelay > 0 {
+		return w.cfg.ConflictReviewIdleDelay
+	}
+	if w.cfg.ConflictReviewInterval > 0 && w.cfg.ConflictReviewInterval < DefaultConflictReviewIdleDelay {
+		return w.cfg.ConflictReviewInterval
+	}
+	return DefaultConflictReviewIdleDelay
+}
+
+func (w *InboxWorker) markConflictReviewDirty(datasetID string) {
+	if w.cfg.ConflictReviewInterval <= 0 || datasetID == "" {
+		return
+	}
+	now := w.clock()
+	w.mu.Lock()
+	if w.conflictReviews == nil {
+		w.conflictReviews = make(map[string]*conflictReviewState)
+	}
+	st := w.conflictReviews[datasetID]
+	if st == nil {
+		st = &conflictReviewState{}
+		w.conflictReviews[datasetID] = st
+	}
+	st.dirtyGen++
+	st.lastDirtyAt = now
+	if !st.dirty {
+		st.dirty = true
+		st.dirtySince = now
+	}
+	w.mu.Unlock()
+}
+
+func (w *InboxWorker) isConflictReviewEligibleLocked(ds string, st *conflictReviewState, now time.Time, idleDelay time.Duration) bool {
+	if st == nil || !st.dirty || w.activeExtractDatasets[ds] || w.activeIngestDatasets[ds] {
+		return false
+	}
+	if until, cooling := w.datasetExtractCooldown[ds]; cooling && now.Before(until) {
+		return false
+	}
+	if !st.retryAfter.IsZero() && now.Before(st.retryAfter) {
+		return false
+	}
+	if now.Sub(st.lastDirtyAt) < idleDelay {
+		return false
+	}
+	if !st.lastConflictReviewAt.IsZero() && now.Sub(st.lastConflictReviewAt) < w.cfg.ConflictReviewInterval {
+		return false
+	}
+	return true
+}
+
+func (w *InboxWorker) eligibleConflictReviewCandidates(now time.Time) []string {
+	if w.cfg.ConflictReviewInterval <= 0 {
+		return nil
+	}
+	idleDelay := w.conflictReviewIdleDelay()
+	type candidate struct {
+		ds         string
+		dirtySince time.Time
+	}
+	w.mu.Lock()
+	var list []candidate
+	for ds, st := range w.conflictReviews {
+		if w.isConflictReviewEligibleLocked(ds, st, now, idleDelay) {
+			list = append(list, candidate{ds: ds, dirtySince: st.dirtySince})
+		}
+	}
+	w.mu.Unlock()
+	if len(list) == 0 {
+		return nil
+	}
+	slices.SortFunc(list, func(a, b candidate) int {
+		if a.dirtySince.Before(b.dirtySince) {
+			return -1
+		}
+		if a.dirtySince.After(b.dirtySince) {
+			return 1
+		}
+		return strings.Compare(a.ds, b.ds)
+	})
+	out := make([]string, len(list))
+	for i, c := range list {
+		out[i] = c.ds
+	}
+	return out
+}
+
+func (w *InboxWorker) claimConflictReviewDatasetLocked(ds string, now time.Time) (uint64, bool) {
+	if w.cfg.ConflictReviewInterval <= 0 {
+		return 0, false
+	}
+	idleDelay := w.conflictReviewIdleDelay()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	st := w.conflictReviews[ds]
+	if !w.isConflictReviewEligibleLocked(ds, st, now, idleDelay) {
+		return 0, false
+	}
+	if w.activeExtractDatasets == nil {
+		w.activeExtractDatasets = make(map[string]bool)
+	}
+	w.activeExtractDatasets[ds] = true
+	return st.dirtyGen, true
+}
+
+func (w *InboxWorker) dropConflictReview(datasetID string) {
+	w.mu.Lock()
+	delete(w.conflictReviews, datasetID)
+	w.mu.Unlock()
+}
+
+func (w *InboxWorker) isManagedProjectDataset(ctx context.Context, datasetID string) (bool, error) {
+	var exists bool
+	err := w.cfg.Store.DB().QueryRowContext(ctx,
+		`SELECT EXISTS(SELECT 1 FROM projects WHERE LOWER(REPLACE(dataset_id,'-',''))=LOWER(REPLACE(?,'-','')))`,
+		datasetID).Scan(&exists)
+	return exists, err
+}
+
+func (w *InboxWorker) completeConflictReview(datasetID string, gen uint64) {
+	now := w.clock()
+	w.mu.Lock()
+	if st := w.conflictReviews[datasetID]; st != nil {
+		st.lastConflictReviewAt = now
+		st.retryAfter = time.Time{}
+		st.retryBackoffDur = 0
+		if st.dirtyGen == gen {
+			st.dirty = false
+		}
+	}
+	w.mu.Unlock()
+}
+
+func (w *InboxWorker) deferConflictReview(datasetID string) {
+	now := w.clock()
+	w.mu.Lock()
+	if st := w.conflictReviews[datasetID]; st != nil {
+		st.lastConflictReviewAt = now
+		st.retryAfter = time.Time{}
+		st.retryBackoffDur = 0
+	}
+	w.mu.Unlock()
+}
+
+func (w *InboxWorker) advanceConflictReviewBackoff(datasetID string) {
+	now := w.clock()
+	w.mu.Lock()
+	if st := w.conflictReviews[datasetID]; st != nil {
+		if st.retryBackoffDur <= 0 {
+			st.retryBackoffDur = time.Second
+		} else {
+			st.retryBackoffDur = min(st.retryBackoffDur*2, 15*time.Second)
+		}
+		if w.cfg.ConflictReviewInterval > 0 && st.retryBackoffDur > w.cfg.ConflictReviewInterval {
+			st.retryBackoffDur = w.cfg.ConflictReviewInterval
+		}
+		st.retryAfter = now.Add(st.retryBackoffDur)
+	}
+	w.mu.Unlock()
+}
+
+func (w *InboxWorker) hasClaimableRegularWork(ctx context.Context, now time.Time) (bool, error) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	nowStr := domain.FormatUTCMicro(now)
+	var exists bool
+	err := w.cfg.Store.DB().QueryRowContext(ctx, `SELECT (
+		EXISTS (
+			SELECT 1 FROM capture_inbox ci
+			WHERE ci.status='pending'
+			  AND EXISTS (
+				  SELECT 1 FROM projects p
+				  WHERE p.id=ci.project_id AND LOWER(REPLACE(p.dataset_id,'-',''))=LOWER(REPLACE(ci.dataset_id,'-',''))
+			  )
+		)
+		OR EXISTS (
+			SELECT 1 FROM session_flush_jobs sf
+			WHERE sf.status='pending'
+			  AND (sf.ready_at='' OR sf.ready_at<=?)
+			  AND EXISTS (
+				  SELECT 1 FROM projects p
+				  WHERE p.id=sf.project_id AND LOWER(REPLACE(p.dataset_id,'-',''))=LOWER(REPLACE(sf.dataset_id,'-',''))
+			  )
+			  AND NOT EXISTS (
+				  SELECT 1 FROM capture_inbox ci
+				  WHERE ci.dataset_id=sf.dataset_id AND ci.session_id=sf.session_id
+					AND ci.status IN ('pending','processing','failed')
+					AND EXISTS (SELECT 1 FROM projects p2 WHERE p2.id=ci.project_id)
+			  )
+		)
+		OR EXISTS (
+			SELECT 1 FROM catalog_publish_state cps
+			WHERE cps.status='pending' AND (
+				LOWER(REPLACE(cps.dataset_id,'-','')) IN (SELECT LOWER(REPLACE(dataset_id,'-','')) FROM projects WHERE dataset_id<>'')
+				OR LOWER(REPLACE(cps.dataset_id,'-','')) IN (SELECT LOWER(REPLACE(code_dataset_id,'-','')) FROM projects WHERE code_dataset_id<>'')
+				OR LOWER(REPLACE(cps.dataset_id,'-','')) IN (SELECT LOWER(REPLACE(dataset_id,'-','')) FROM common_config WHERE dataset_id<>'')
+			)
+		)
+	)`, nowStr).Scan(&exists)
+	return exists, err
+}
+
+func (w *InboxWorker) runConflictReview(ctx context.Context, datasetID string, dirtyGen uint64) (bool, error) {
+	model, err := w.expectedDigest(ctx)
+	if err != nil {
+		if errors.Is(err, context.Canceled) && w.isStopping() {
+			return false, nil
+		}
+		if errors.Is(err, errExtractionPausedModelUnverified) {
+			w.advanceConflictReviewBackoff(datasetID)
+			return false, nil
+		}
+		w.deferConflictReview(datasetID)
+		log.Printf("gateway inbox conflict review failed: dataset=%s duration_ms=0 err=%s", datasetID, sanitizeError(err))
+		return true, nil
+	}
+	managed, mgErr := w.isManagedProjectDataset(ctx, datasetID)
+	if mgErr != nil {
+		return false, mgErr
+	}
+	if !managed {
+		w.dropConflictReview(datasetID)
 		return false, nil
 	}
-	return false, flushErr
+	started := w.clock()
+	extracted, err := w.cfg.Engine.Extract(ctx, engine.ExtractRequest{
+		Scope:               engine.Scope{DatasetID: datasetID},
+		DocIDs:              nil,
+		ExpectedModelDigest: model,
+		OutputLanguage:      w.cfg.OutputLanguage,
+		Mode:                extractModeConflictReview,
+	})
+	dur := w.clock().Sub(started)
+	if err != nil {
+		if errors.Is(err, context.Canceled) && w.isStopping() {
+			return false, nil
+		}
+		if errors.Is(err, engine.ErrDatasetNotProvisioned) || errors.Is(err, engine.ErrNotFound) {
+			if stillManaged, checkErr := w.isManagedProjectDataset(ctx, datasetID); checkErr == nil {
+				if !stillManaged {
+					w.dropConflictReview(datasetID)
+				} else {
+					w.completeConflictReview(datasetID, dirtyGen)
+					log.Printf("gateway inbox conflict review skipped: dataset=%s reason=dataset_not_provisioned", datasetID)
+				}
+				return false, nil
+			}
+		}
+		if isRetryableEnginePause(err) {
+			w.advanceConflictReviewBackoff(datasetID)
+			return false, nil
+		}
+		// Non-pause failures (including 503 official_extract_failed from Stage 8 partial entity
+		// failures) defer by ConflictReviewInterval while keeping dirty=true so Cognee retries
+		// retry_entity_ids next cycle without hammering a failing model or global extractBackoff.
+		w.deferConflictReview(datasetID)
+		log.Printf("gateway inbox conflict review failed: dataset=%s duration_ms=%d err=%s", datasetID, dur.Milliseconds(), sanitizeError(err))
+		return true, nil
+	}
+	if !extracted.OK {
+		w.deferConflictReview(datasetID)
+		log.Printf("gateway inbox conflict review failed: dataset=%s duration_ms=%d err=engine_incomplete", datasetID, dur.Milliseconds())
+		return true, nil
+	}
+	w.completeConflictReview(datasetID, dirtyGen)
+	log.Printf("gateway inbox conflict review: dataset=%s duration_ms=%d", datasetID, dur.Milliseconds())
+	return true, nil
 }
 
 func (w *InboxWorker) finishPendingCatalogPublish(ctx context.Context, st domain.CatalogPublishState) (bool, error) {
@@ -1075,6 +1391,7 @@ func (w *InboxWorker) finishCoalescedSessionQABatch(ctx context.Context, batch [
 	}
 	w.resetExtractBackoff()
 	cooldownDur := w.recordDatasetExtract(head.DatasetID, extractDur)
+	w.markConflictReviewDirty(head.DatasetID)
 	if pubErr := w.syncDatasetCatalog(ctx, head.DatasetID); pubErr != nil {
 		finish, cancel := newFinish()
 		defer cancel()
@@ -1311,6 +1628,9 @@ func (w *InboxWorker) process(ctx context.Context, item domain.CaptureInboxItem,
 		}
 		w.resetExtractBackoff()
 		cooldownDur = w.recordDatasetExtract(item.DatasetID, extractDur)
+		if mode == engine.ExtractModeDefault && item.Kind == string(engine.IngestKindCaptureQA) {
+			w.markConflictReviewDirty(item.DatasetID)
+		}
 	}
 	if isTraceOnly {
 		if err := w.syncDatasetSessions(ctx, item.DatasetID); err != nil {
