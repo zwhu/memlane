@@ -32,7 +32,7 @@ type IntegrationState struct {
 	PinnedAgentKinds                                                                                            []string
 	CaptureReview                                                                                               map[string]string
 	ReceiptCheckLoading                                                                                         bool
-	NextReceiptCheck                                                                                            time.Time
+	NextReceiptCheck, NextHandoffCheck                                                                          time.Time
 	Loaded, Loading, Busy                                                                                       bool
 	Request                                                                                                     uint64
 	GenerationLoaded, ConnectionsLoaded                                                                         bool

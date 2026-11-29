@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 )
@@ -324,9 +325,12 @@ func TestSwitchAgentBridgeResultUnknownShowsConfirmingModel(t *testing.T) {
 		},
 	}
 
+	var applied atomic.Bool
+	var posts atomic.Int32
 	server := newTestHTTP(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/generation/handoffs":
+			posts.Add(1)
 			var body struct {
 				OperationID string `json:"operation_id"`
 			}
@@ -341,6 +345,10 @@ func TestSwitchAgentBridgeResultUnknownShowsConfirmingModel(t *testing.T) {
 			})
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/generation/handoffs/"):
 			op := strings.TrimPrefix(r.URL.Path, "/v1/generation/handoffs/")
+			if applied.Load() {
+				_ = json.NewEncoder(w).Encode(GenerationHandoffDirectory{Handoff: &GenerationHandoffReceipt{Operation: op, Reference: targetRef, Status: "applied"}})
+				return
+			}
 			_ = json.NewEncoder(w).Encode(GenerationHandoffDirectory{
 				Handoff: &GenerationHandoffReceipt{
 					Operation: op,
@@ -351,6 +359,12 @@ func TestSwitchAgentBridgeResultUnknownShowsConfirmingModel(t *testing.T) {
 			})
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/generation":
 			out := directory
+			if applied.Load() {
+				out.Active = &targetRef
+				out.Revision++
+				_ = json.NewEncoder(w).Encode(out)
+				return
+			}
 			out.ActiveHandoff = &GenerationHandoffReceipt{
 				Operation: "op-active",
 				Reference: targetRef,
@@ -404,6 +418,16 @@ func TestSwitchAgentBridgeResultUnknownShowsConfirmingModel(t *testing.T) {
 	}
 	if tt.HasText("切换未生效，仍使用原模型") {
 		t.Fatalf("Settings UI falsely claimed old model is still active: texts=%v", tt.Texts())
+	}
+	// The gateway commits later, while the original settings window stays open.
+	applied.Store(true)
+	a.RefreshVisibleStatus(time.Now().Add(time.Minute))
+	drainReading(t, updates, func() bool { return !a.integrations.Busy })
+	tt.Frame()
+	if !tt.HasText("使用中") || tt.HasText("切换目标") || a.integrations.HandoffOperation != "" ||
+		a.integrations.Generation.Active == nil || *a.integrations.Generation.Active != targetRef ||
+		a.integrations.Message != "" || len(a.integrations.PendingOperations) != 0 || posts.Load() != 1 {
+		t.Fatalf("foreground refresh did not finish original switch: active=%v op=%q text=%v posts=%d", a.integrations.Generation.Active, a.integrations.HandoffOperation, tt.Texts(), posts.Load())
 	}
 }
 
@@ -685,9 +709,10 @@ func TestGenerationHandoffConfirmsThenRecoversOriginalOperationWithoutResending(
 	reopened.client.HTTP = server.client
 	reopened.integrations.Generation = directory
 	reopened.dispatch = a.dispatch
-	reopened.reviewPendingGeneration(pending[0])
+	reopened.integrations.PendingOperations = pending
+	reopened.RefreshVisibleStatus(time.Now())
 	drainReading(t, updates, func() bool { return !reopened.integrations.Busy })
-	if posts.Load() != 1 || reopened.integrations.HandoffOperation != "" || reopened.integrations.Generation.Active == nil || *reopened.integrations.Generation.Active != ref {
+	if posts.Load() != 1 || reopened.integrations.HandoffOperation != "" || reopened.integrations.Generation.Active == nil || *reopened.integrations.Generation.Active != ref || len(reopened.integrations.PendingOperations) != 0 {
 		t.Fatal("reopen did not reconcile without another POST")
 	}
 	reopened.integrations.Handoff.Handoff = &GenerationHandoffReceipt{Operation: "op-reconciling", Reference: ref, Status: "reconciling"}

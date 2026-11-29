@@ -210,6 +210,31 @@ func (a *Controller) startGenerationHandoff() {
 	}()
 }
 
+// A switch can finish in the gateway after the desktop receives an unknown result.
+func (a *Controller) refreshGenerationHandoffIfDue(now time.Time) {
+	s := &a.integrations
+	if s.Busy || s.Loading || now.Before(s.NextHandoffCheck) || !a.canDispatch() {
+		return
+	}
+	op := s.HandoffOperation
+	if op == "" {
+		if receipt := s.activeHandoffReceipt(); receipt != nil && isConfirmingHandoffStatus(receipt.Status) {
+			op = receipt.Operation
+		}
+	}
+	if op == "" {
+		for _, pending := range s.PendingOperations {
+			if pending.Kind == "handoffs" {
+				op = pending.Operation
+				break
+			}
+		}
+	}
+	if op != "" {
+		a.pollGenerationHandoff(op)
+	}
+}
+
 func (a *Controller) pollGenerationHandoff(operation string) {
 	s := &a.integrations
 	client, ok := a.accessClient()
@@ -218,6 +243,7 @@ func (a *Controller) pollGenerationHandoff(operation string) {
 	}
 	s.Busy = true
 	s.HandoffOperation = operation
+	s.NextHandoffCheck = time.Now().Add(10 * time.Second)
 	go func() {
 		var value GenerationHandoffDirectory
 		var directory GenerationDirectory
@@ -231,7 +257,7 @@ func (a *Controller) pollGenerationHandoff(operation string) {
 			}
 			snapshot := value
 			a.dispatch(func() { s.Handoff = snapshot })
-			if value.Handoff.Status == "applied" || value.Handoff.Status == "not_applied" || value.Handoff.Status == "unknown" {
+			if value.Handoff.Status == "applied" || value.Handoff.Status == "not_applied" || value.Handoff.Status == "unknown" || value.Handoff.Status == "result_unknown" {
 				break
 			}
 			time.Sleep(time.Second)
@@ -249,20 +275,25 @@ func (a *Controller) pollGenerationHandoff(operation string) {
 				return
 			}
 			s.Handoff = value
-			if value.Handoff.Status == "applied" || value.Handoff.Status == "not_applied" {
-				if a.finishGenerationOperation(operation) {
-					s.HandoffOperation = ""
-				}
-				s.HandoffOpen = false
-				s.Error = ""
-			} else if readErr == nil && directory.ActiveHandoff == nil && directory.Active != nil && *directory.Active == value.Handoff.Reference {
-				if a.finishGenerationOperation(operation) {
-					s.HandoffOperation = ""
+			if readErr != nil {
+				s.Error = "暂时无法读取当前模型，将继续核对切换结果"
+				return
+			}
+			terminal := value.Handoff.Status == "applied" || value.Handoff.Status == "not_applied"
+			if !terminal {
+				if directory.ActiveHandoff != nil || directory.Active == nil || *directory.Active != value.Handoff.Reference {
+					return
 				}
 				s.Handoff = GenerationHandoffDirectory{}
-				s.HandoffOpen = false
-				s.Error = ""
-				s.Message = ""
+			}
+			if !a.finishGenerationOperation(operation) {
+				return
+			}
+			s.HandoffOperation = ""
+			s.HandoffOpen = false
+			s.Error = ""
+			if s.MessageScope == "generation" {
+				s.Message, s.MessageScope = "", ""
 			}
 		})
 	}()

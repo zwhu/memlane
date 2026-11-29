@@ -391,6 +391,7 @@ func (a *Controller) RefreshVisibleStatus(now time.Time) {
 	if !now.Before(a.access.Next) {
 		a.RefreshProjectDirectory()
 	}
+	a.refreshGenerationHandoffIfDue(now)
 	a.refreshCurrentProjectQueueIfDue(now)
 	a.RefreshSidebarQueueIfDue(now)
 	a.RefreshServiceMonitorIfDue(now)
