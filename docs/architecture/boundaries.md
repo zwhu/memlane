@@ -80,6 +80,7 @@
 
 ### 3.1 宿主接入原则
 - **唯一决策点**：是否允许采集、项目权限校验（`none` / `read` / `maintain`，坚持电脑级连接零默认项目授权红线）、去重与入队，100% 在 Go 接入网关（`core/gateway`）一处裁决；宿主侧保持无状态哑转发。
+- Hook 自动采集与 MCP `remember` 分别校验各自的授权条件，随后由 `core/domain` 在同一事务中核对采集回执、检查新增积压的条数与字节数并登记任务。相同请求重放可取回已有任务；MCP 可在原请求内执行新任务并返回保存结果。
 - **Agent 模型代理归 Go**：`agent_bridge` 作为本地 OpenAI 兼容 HTTP 接口转发至本机 Agent CLI 子进程，已由 `kit/agents/bridge` 与 `core/gateway/completion` 实现，不再依赖 Python 补全端点。
 - **仅改受管项**：安装与配置写入只修改明确带有 Memlane 受管标识的条目，严禁触碰用户无关第三方插件、MCP、密钥与历史会话。
 
@@ -101,7 +102,7 @@
 
 1. `Health()`：进程存活、引擎版本、运行模式、模型摘要、存储路径与能力标记。
 2. `Ingest(scope, kind, idempotency_key, content, source_meta)`：写入原始采集材料（`capture_qa` / `capture_trace` / `document`），返回引擎侧稳定标识与去重结果。
-3. `Extract(scope, doc_ids, expected_model_digest, output_language, mode)`：按当前唯一激活的提炼配置（Agent 模型代理或直连 Provider / Ollama）从原始材料抽取结构化记忆与关系（支持默认模式与 `tool_graph` 模式）。
+3. `Extract` 按当前激活的模型配置提炼指定目标。`documents` 接收 `doc_ids`，Cognee 适配器确认文档属于目标数据集后调用上游按数据集执行的 `cognify`，文档缺失时报告错误。`sessions` 和 `tool_graph` 接收 `session_ids`；`conflict_review` 以整个数据集为目标。
 4. `Search(scopes, query, filters, limit)`：语义、关键词或图谱联合召回，返回标准化命中列表与出处引用。
 5. `ListItems / GetItem / DeleteItem(scope, item_id)`：原始记录与结构化记忆条目的受授权读取与删除。
 6. `Graph(scope, filter)`：返回引擎无关的标准 `{nodes, edges}` 图谱载荷供 `web/official-graph` 沙箱渲染。

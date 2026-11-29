@@ -21,10 +21,19 @@ func TestReadingOfficialReadonly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	client := Client{Config: config}
-	loader := newReadingTitles()
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
+	desktop := New(config, nil)
+	control, ok := desktop.accessClient()
+	if !ok {
+		t.Fatal("official reading check requires the project directory")
+	}
+	directory, err := control.directory(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	desktop.applyAccessDirectory(directory)
+	loader := newReadingTitles()
 	type receipt struct {
 		Document     string `json:"document_id"`
 		Hash         string `json:"raw_sha256"`
@@ -34,13 +43,13 @@ func TestReadingOfficialReadonly(t *testing.T) {
 		CopiesDiffer bool   `json:"copies_differ"`
 	}
 	receipts := []receipt{}
-	for _, project := range config.Projects {
-		items, _, err := client.documents(ctx, project, 0, false)
+	for _, project := range desktop.Config.Projects {
+		items, _, err := desktop.Client.documents(ctx, project, 0, false)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("list knowledge for project %s: %v", project.ID, err)
 		}
 		for _, item := range items {
-			read, err := loader.read(ctx, client, item, "official-readonly", false, false)
+			read, err := loader.read(ctx, desktop.Client, item, "official-readonly", false, false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -52,5 +61,6 @@ func TestReadingOfficialReadonly(t *testing.T) {
 		}
 	}
 	encoded, _ := json.Marshal(receipts)
+	t.Logf("read %d documents across %d registered projects", len(receipts), len(desktop.Config.Projects))
 	t.Log("READING_OFFICIAL_METADATA " + string(encoded))
 }

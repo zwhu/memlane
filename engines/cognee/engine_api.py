@@ -30,13 +30,15 @@ class SourceMeta(BaseModel):
 class Ingest(BaseModel):
     scope: Scope; kind: Literal['capture_qa', 'capture_trace', 'document']; idempotency_key: str | None = Field(default=None, max_length=256); content: str | dict; source_meta: SourceMeta = Field(default_factory=SourceMeta)
 class Extract(BaseModel):
-    scope: Scope; doc_ids: list[str] | None = None; expected_model_digest: str | None = None; output_language: str | None = None; mode: Literal['default', 'tool_graph', 'conflict_review'] = 'default'
+    scope: Scope; mode: Literal['documents', 'sessions', 'tool_graph', 'conflict_review']; doc_ids: list[str] | None = None; session_ids: list[str] | None = None; expected_model_digest: str | None = None; output_language: str | None = None
     @model_validator(mode='after')
-    def _validate_doc_ids(self):
-        if self.mode == 'conflict_review':
-            self.doc_ids = [] if self.doc_ids is None else self.doc_ids
-        elif self.doc_ids is None:
-            raise ValueError('doc_ids is required for this extract mode')
+    def _validate_targets(self):
+        if self.mode == 'documents' and (self.doc_ids is None or self.session_ids is not None):
+            raise ValueError('documents requires doc_ids only')
+        if self.mode in ('sessions', 'tool_graph') and (self.session_ids is None or self.doc_ids is not None):
+            raise ValueError('sessions and tool_graph require session_ids only')
+        if self.mode == 'conflict_review' and (self.doc_ids or self.session_ids):
+            raise ValueError('conflict_review does not accept target IDs')
         return self
 class SearchFilters(BaseModel):
     kind: str | None = None; limit: int | None = Field(default=None, ge=1, le=100); node_sets: list[str] | None = None; session_id: str | None = None; include_session_context: bool = False
@@ -345,43 +347,40 @@ class CogneeBackend:
                     raise PolicyError('official_extract_failed', 503)
                 runs = [str(st.run.pipeline_run_id) for st in stages if getattr(st, 'run', None) is not None and getattr(st.run, 'pipeline_run_id', None)]
                 return {'touched_doc_ids': [], 'pipeline_run_id': runs[0] if runs else None}
-        if not payload.doc_ids:
+        targets = payload.doc_ids if payload.mode == 'documents' else payload.session_ids
+        if not targets:
             await self._dataset(payload.scope, 'write', allow_provision=False)
             return {'touched_doc_ids': [], 'pipeline_run_id': None}
-        user, dataset = await self._dataset(payload.scope, 'write', allow_provision=True)
+        user, dataset = await self._dataset(payload.scope, 'write', allow_provision=payload.mode != 'documents')
         async with self._dataset_lock(dataset):
             if payload.mode == 'tool_graph':
-                result = await run_tool_graph_pipeline(user, dataset, payload.doc_ids)
+                result = await run_tool_graph_pipeline(user, dataset, targets)
                 runs = result['pipeline_run_ids']
-                return {'touched_doc_ids': payload.doc_ids if result['new_steps'] else [], 'pipeline_run_id': runs[0] if runs else None}
-            documents, sessions = [], []
-            for value in dict.fromkeys(payload.doc_ids):
-                (documents if await self._find_data(user, dataset, value) else sessions).append(value)
-            runs, touched = [], []
-            if documents:
+                return {'touched_doc_ids': targets if result['new_steps'] else [], 'pipeline_run_id': runs[0] if runs else None}
+            targets = list(dict.fromkeys(targets))
+            if payload.mode == 'documents':
+                for document_id in targets:
+                    if await self._find_data(user, dataset, document_id) is None:
+                        raise PolicyError('item_not_found', 404)
                 result = await cognify(datasets=[dataset], user=user, data_per_batch=1, run_in_background=False)
                 completed = list(result.values()) if isinstance(result, dict) else [result]
                 if any(isinstance(run, PipelineRunErrored) for run in completed):
                     raise PolicyError('official_extract_failed', 503)
-                touched.extend(str(doc) for run in completed for doc in (run.data_ids or []))
-                runs.extend(str(run.pipeline_run_id) for run in completed)
-            if sessions:
-                qa_targets, pre_distill_ids, read_errors = await self._snapshot_session_targets(user, sessions)
-                result = await self._run_improve(
-                    improve, dataset=dataset, user=user, session_ids=sessions,
-                    run_in_background=False, review_conflicts=False,
-                )
-                stages = result.stages or []
-                if result.status == 'errored' or any(getattr(st, 'status', None) == 'errored' for st in stages):
-                    raise PolicyError('official_extract_failed', 503)
-                await self._verify_session_watermarks(user, dataset, sessions, qa_targets, pre_distill_ids, read_errors, stages)
-                if result.status == 'completed':
-                    touched.extend(sessions)
-                for stage in stages:
-                    if stage.run is not None:
-                        runs.append(str(stage.run.pipeline_run_id))
-                        touched.extend(str(doc) for doc in (getattr(stage.run, 'data_ids', None) or []))
-            return {'touched_doc_ids': list(dict.fromkeys(touched)), 'pipeline_run_id': runs[0] if runs else None}
+                touched = list(dict.fromkeys(str(doc) for run in completed for doc in (run.data_ids or [])))
+                return {'touched_doc_ids': touched, 'pipeline_run_id': str(completed[0].pipeline_run_id) if completed else None}
+            qa_targets, pre_distill_ids, read_errors = await self._snapshot_session_targets(user, targets)
+            result = await self._run_improve(
+                improve, dataset=dataset, user=user, session_ids=targets,
+                run_in_background=False, review_conflicts=False,
+            )
+            stages = result.stages or []
+            if result.status == 'errored' or any(getattr(st, 'status', None) == 'errored' for st in stages):
+                raise PolicyError('official_extract_failed', 503)
+            await self._verify_session_watermarks(user, dataset, targets, qa_targets, pre_distill_ids, read_errors, stages)
+            runs = [stage.run for stage in stages if stage.run is not None]
+            touched = list(targets) if result.status == 'completed' else []
+            touched.extend(str(doc) for run in runs for doc in (getattr(run, 'data_ids', None) or []))
+            return {'touched_doc_ids': list(dict.fromkeys(touched)), 'pipeline_run_id': str(runs[0].pipeline_run_id) if runs else None}
 
     async def search(self, payload, limit):
         from cognee import SearchType, search

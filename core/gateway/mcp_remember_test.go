@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -147,14 +148,19 @@ func callMCPTool(t *testing.T, h http.Handler, token, name string, args map[stri
 
 func TestMCPRememberFastPathSyncAndRecallable(t *testing.T) {
 	ctx := context.Background()
+	var store *domain.Store
 	var ingested []engine.IngestRequest
 	var extracted []engine.ExtractRequest
 	syncCalls := 0
 	readyDocs := map[string]string{}
 
 	eng := &mcpFastPathEngine{fakeEngine: &fakeEngine{}}
-	eng.ingestFn = func(_ context.Context, req engine.IngestRequest) (engine.IngestResult, error) {
+	eng.ingestFn = func(ctx context.Context, req engine.IngestRequest) (engine.IngestResult, error) {
 		ingested = append(ingested, req)
+		receipt, err := store.GetCaptureReceipt(ctx, req.IdempotencyKey)
+		if err != nil || receipt.Status != "pending" {
+			t.Fatalf("engine invoked without a pending receipt: %+v (%v)", receipt, err)
+		}
 		return engine.IngestResult{OK: true, EntryID: "doc-fast-1", DocumentID: "doc-fast-1"}, nil
 	}
 	eng.extractFn = func(_ context.Context, req engine.ExtractRequest) (engine.ExtractResult, error) {
@@ -195,7 +201,8 @@ func TestMCPRememberFastPathSyncAndRecallable(t *testing.T) {
 		t.Fatalf("ingest did not preserve user_id: %+v", ingested)
 	}
 	if len(extracted) != 1 || extracted[0].ExpectedModelDigest != wantDigest ||
-		extracted[0].Scope.UserID != "11111111-1111-4111-8111-111111111111" {
+		extracted[0].Mode != engine.ExtractModeDocuments || !slices.Equal(extracted[0].DocIDs, []string{"doc-fast-1"}) ||
+		len(extracted[0].SessionIDs) != 0 || extracted[0].Scope.UserID != "11111111-1111-4111-8111-111111111111" {
 		t.Fatalf("extract mismatch: got %+v want digest %q", extracted, wantDigest)
 	}
 	if syncCalls != 1 {
@@ -230,6 +237,11 @@ func TestMCPRememberFastPathSyncAndRecallable(t *testing.T) {
 	if errMsg != "" || replay["deduplicated"] != true || replay["status"] != "saved" || replay["task_id"] != taskID {
 		t.Fatalf("unexpected replay result: %+v (%q)", replay, errMsg)
 	}
+	if _, msg := callMCPTool(t, h, token, "remember", map[string]any{
+		"project_id": "p", "content": "changed content", "idempotency_key": res["idempotency_key"],
+	}); !strings.Contains(msg, "conflicts") {
+		t.Fatalf("changed replay should conflict: %q", msg)
+	}
 	if len(ingested) != 1 || len(extracted) != 1 {
 		t.Fatalf("replay should not re-invoke engine: ingested=%d extracted=%d", len(ingested), len(extracted))
 	}
@@ -237,6 +249,63 @@ func TestMCPRememberFastPathSyncAndRecallable(t *testing.T) {
 	must(t, err)
 	if inboxItem.Status != "succeeded" {
 		t.Fatalf("inbox item status = %q, want succeeded", inboxItem.Status)
+	}
+	receipt, err := store.GetCaptureReceipt(ctx, inboxItem.CaptureKey)
+	must(t, err)
+	if receipt.Status != "saved" || receipt.EntryID != "doc-fast-1" {
+		t.Fatalf("final receipt: %+v", receipt)
+	}
+}
+
+func TestMCPRememberSharesHookInboxCapacity(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		activate    bool
+		limitBySize bool
+	}{
+		{name: "inline item limit", activate: true},
+		{name: "queued byte limit", limitBySize: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			eng := &mcpFastPathEngine{fakeEngine: &fakeEngine{}}
+			srv, store, h, token := setupMCPGateway(t, tc.activate, eng)
+			hook := httptest.NewRequest(http.MethodPost, "/ingest", strings.NewReader(`{
+				"project_id":"p","session_id":"s-capacity","message_id":"m-capacity",
+				"kind":"capture_qa","content":{"question":"q","answer":"a"}
+			}`))
+			hook.Header.Set("X-Api-Key", token)
+			hook.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, hook)
+			if rec.Code != http.StatusAccepted {
+				t.Fatalf("hook HTTP %d: %s", rec.Code, rec.Body.String())
+			}
+			var admitted struct {
+				InboxID string `json:"inbox_id"`
+			}
+			must(t, json.Unmarshal(rec.Body.Bytes(), &admitted))
+			filler, err := store.GetInboxItem(ctx, admitted.InboxID)
+			must(t, err)
+			if tc.limitBySize {
+				srv.cfg.InboxMaxPendingBytes = int64(len(filler.PayloadJSON))
+			} else {
+				srv.cfg.InboxMaxPendingItems = 1
+			}
+
+			_, msg := callMCPTool(t, h, token, "remember", map[string]any{
+				"project_id": "p", "content": "would exceed capacity", "idempotency_key": "mcp-capacity",
+			})
+			if msg != "Capture inbox capacity limit reached" {
+				t.Fatalf("unexpected capacity error: %q", msg)
+			}
+			if _, err := store.GetCaptureReceipt(ctx, "mcp-capacity"); !errors.Is(err, domain.ErrNotFound) {
+				t.Fatalf("rejected remember left a receipt: %v", err)
+			}
+			if got := countRows(t, store, "capture_inbox"); got != 1 || len(eng.calls) != 0 {
+				t.Fatalf("rejected remember changed the inbox or reached Cognee: rows=%d calls=%v", got, eng.calls)
+			}
+		})
 	}
 }
 
@@ -386,6 +455,74 @@ func TestMCPRememberFallbackOnEngineFailureAndResumeWithoutDoubleIngest(t *testi
 	statusRes, errMsg := callMCPTool(t, h, token, "remember_status", map[string]any{"task_id": taskID})
 	if errMsg != "" || statusRes["status"] != "succeeded" || statusRes["saved"] != true || statusRes["entry_id"] != "entry-resume-1" {
 		t.Fatalf("expected succeeded after worker resume, got %+v (%q)", statusRes, errMsg)
+	}
+}
+
+func TestMCPRememberTemporaryFailureAfterProjectRemoval(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	entered, release := make(chan struct{}), make(chan struct{})
+	eng := &mcpFastPathEngine{fakeEngine: &fakeEngine{}}
+	eng.ingestFn = func(ctx context.Context, _ engine.IngestRequest) (engine.IngestResult, error) {
+		close(entered)
+		select {
+		case <-release:
+			return engine.IngestResult{}, engine.ErrUnavailable
+		case <-ctx.Done():
+			return engine.IngestResult{}, ctx.Err()
+		}
+	}
+	srv, store, h, token := setupMCPGateway(t, true, eng)
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/mcp", strings.NewReader(`{
+		"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+			"name":"remember","arguments":{"project_id":"p","content":"note","idempotency_key":"removed-inline"}
+		}
+	}`))
+	req.Header.Set("X-Api-Key", token)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		h.ServeHTTP(rec, req)
+	}()
+	defer func() {
+		cancel()
+		<-finished
+	}()
+
+	select {
+	case <-entered:
+	case <-finished:
+		t.Fatalf("remember did not reach the engine: %s", rec.Body.String())
+	}
+	taskID := tupleDigest("mcp", "agent-a", "ds", "removed-inline")
+	item, err := store.GetInboxItem(ctx, taskID)
+	must(t, err)
+	if item.Status != "processing" {
+		t.Fatalf("inline task before removal: %+v", item)
+	}
+	request(t, srv, http.MethodDelete, "/api/projects/p", "", map[string]string{
+		"Authorization": "Bearer " + srv.cfg.ManagementToken, "X-Memlane-Reading-Identity": readIdentity,
+	}, http.StatusNoContent)
+	close(release)
+	<-finished
+
+	response := decodeResponse[struct {
+		Result struct {
+			IsError bool `json:"isError"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+	}](t, rec)
+	if rec.Code != http.StatusOK || !response.Result.IsError ||
+		len(response.Result.Content) != 1 || response.Result.Content[0].Text != "Access denied" {
+		t.Fatalf("remember incorrectly reported work on the removed project: %d %s", rec.Code, rec.Body.String())
+	}
+	item, err = store.GetInboxItem(ctx, taskID)
+	must(t, err)
+	if item.Status != "cancelled_project_removed" {
+		t.Fatalf("inline task after temporary failure: %+v", item)
 	}
 }
 
@@ -581,7 +718,10 @@ func TestMCPRememberR1Fixes(t *testing.T) {
 			return engine.IngestResult{OK: true, EntryID: "qa-entry-1"}, nil
 		}
 		eng.extractFn = func(_ context.Context, req engine.ExtractRequest) (engine.ExtractResult, error) {
-			return engine.ExtractResult{OK: true, TouchedDocIDs: req.DocIDs}, nil
+			if req.Mode != engine.ExtractModeSessions || len(req.DocIDs) != 0 || !slices.Equal(req.SessionIDs, []string{"r1-07-key"}) {
+				t.Fatalf("capture QA extraction must use the persisted session: %+v", req)
+			}
+			return engine.ExtractResult{OK: true, TouchedDocIDs: req.SessionIDs}, nil
 		}
 		eng.snapshotCatalogFn = func(_ context.Context, _ []engine.CatalogDatasetTarget, _ engine.CatalogSnapshotOptions) (*engine.CatalogSnapshot, error) {
 			return nil, fmt.Errorf("official db missing: %w", os.ErrNotExist)

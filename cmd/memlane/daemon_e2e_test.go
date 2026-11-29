@@ -65,15 +65,15 @@ class Backend(CogneeBackend):
         assert payload.expected_model_digest == handoff.active_digest
         ds_items = self.items.get(payload.scope.dataset_id, {})
         touched = []
-        for doc in payload.doc_ids:
-            if doc in ds_items:
+        if payload.mode == 'documents':
+            for doc in payload.doc_ids:
                 ds_items[doc]['ready'] = True
                 touched.append(doc)
-            else:
-                for item_id, item in ds_items.items():
-                    if item.get('session_id') == doc:
-                        item['ready'] = True
-                        touched.append(item_id)
+        elif payload.mode == 'sessions':
+            for item_id, item in ds_items.items():
+                if item.get('session_id') in payload.session_ids:
+                    item['ready'] = True
+                    touched.append(item_id)
         return {'touched_doc_ids': touched}
 
     async def search(self, payload, limit):

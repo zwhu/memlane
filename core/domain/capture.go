@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -91,10 +92,12 @@ type EnqueueCaptureInput struct {
 }
 
 type EnqueueCaptureResult struct {
-	Receipt      CaptureReceipt
-	InboxItem    CaptureInboxItem
-	HasInboxItem bool
-	Deduplicated bool
+	Receipt        CaptureReceipt
+	InboxItem      CaptureInboxItem
+	HasInboxItem   bool
+	Deduplicated   bool
+	ClaimedInline  bool
+	NeedsInboxWake bool
 }
 
 const receiptColumns = "capture_key,user_id,dataset_id,session_id,message_id,payload_sha256,entry_type,entry_id,baseline_count,status,updated_at"
@@ -115,9 +118,10 @@ func (s *Store) GetCaptureReceipt(ctx context.Context, captureKey string) (Captu
 	return getCaptureReceipt(ctx, s.db, captureKey)
 }
 
-func receiptScopeMatches(a, b CaptureReceipt) bool {
+func receiptScopeMatches(a, b CaptureReceipt, legacyDigests ...string) bool {
 	return a.UserID == b.UserID && a.DatasetID == b.DatasetID && a.SessionID == b.SessionID &&
-		a.MessageID == b.MessageID && a.PayloadSHA256 == b.PayloadSHA256 && a.EntryType == b.EntryType
+		a.MessageID == b.MessageID && a.EntryType == b.EntryType &&
+		(a.PayloadSHA256 == b.PayloadSHA256 || slices.Contains(legacyDigests, a.PayloadSHA256))
 }
 
 func (s *Store) ReserveCaptureReceipt(ctx context.Context, r CaptureReceipt) (string, CaptureReceipt, error) {
@@ -138,18 +142,22 @@ func (s *Store) ReserveCaptureReceipt(ctx context.Context, r CaptureReceipt) (st
 		if !errors.Is(err, ErrNotFound) {
 			return err
 		}
-		r.Status, r.EntryID, r.UpdatedAt = "pending", "", NowUTCMicro()
-		if err := execSQL(ctx, tx, `INSERT INTO capture_receipts (`+receiptColumns+`) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-			r.CaptureKey, r.UserID, r.DatasetID, r.SessionID, r.MessageID, r.PayloadSHA256, r.EntryType, r.EntryID, r.BaselineCount, r.Status, r.UpdatedAt); err != nil {
-			return err
-		}
-		state, result = "reserved", r
-		return nil
+		state = "reserved"
+		result, err = insertCaptureReceiptTx(ctx, tx, r, NowUTCMicro())
+		return err
 	})
 	if err != nil {
 		return "", CaptureReceipt{}, err
 	}
 	return state, result, nil
+}
+
+func insertCaptureReceiptTx(ctx context.Context, tx *sql.Tx, r CaptureReceipt, now string) (CaptureReceipt, error) {
+	r.Status, r.EntryID, r.UpdatedAt = "pending", "", now
+	err := execSQL(ctx, tx, `INSERT INTO capture_receipts (`+receiptColumns+`) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+		r.CaptureKey, r.UserID, r.DatasetID, r.SessionID, r.MessageID, r.PayloadSHA256, r.EntryType,
+		r.EntryID, r.BaselineCount, r.Status, r.UpdatedAt)
+	return r, err
 }
 
 func checkInboxCapacityTx(ctx context.Context, tx *sql.Tx, limits CaptureLimits, payloadBytes int) error {
@@ -178,6 +186,24 @@ func projectMatchesDatasetTx(ctx context.Context, tx *sql.Tx, projectID, dataset
 }
 
 func (s *Store) ReserveAndEnqueueCapture(ctx context.Context, in EnqueueCaptureInput) (EnqueueCaptureResult, error) {
+	return s.submitCapture(ctx, in, nil)
+}
+
+type rememberCaptureOptions struct {
+	legacyDigests []string
+	claimInline   bool
+}
+
+// SubmitRememberCapture gives explicit saves a pollable task and optionally claims
+// a newly submitted task for immediate processing. Replays stay with the inbox worker.
+func (s *Store) SubmitRememberCapture(ctx context.Context, in EnqueueCaptureInput, legacyDigests []string, claimInline bool) (EnqueueCaptureResult, error) {
+	return s.submitCapture(ctx, in, &rememberCaptureOptions{
+		legacyDigests: legacyDigests,
+		claimInline:   claimInline,
+	})
+}
+
+func (s *Store) submitCapture(ctx context.Context, in EnqueueCaptureInput, remember *rememberCaptureOptions) (EnqueueCaptureResult, error) {
 	r := in.Receipt
 	item := in.Inbox
 	if err := requireIDs(r.CaptureKey, r.UserID, r.DatasetID, r.SessionID, r.MessageID, r.PayloadSHA256, r.EntryType); err != nil {
@@ -186,16 +212,23 @@ func (s *Store) ReserveAndEnqueueCapture(ctx context.Context, in EnqueueCaptureI
 	if err := requireIDs(item.ProjectID, item.DatasetID, item.AgentID, item.SessionID, item.MessageID, item.Kind); err != nil {
 		return EnqueueCaptureResult{}, err
 	}
+	if item.CaptureKey != r.CaptureKey || item.DatasetID != r.DatasetID || item.SessionID != r.SessionID ||
+		item.MessageID != r.MessageID || item.Kind != r.EntryType {
+		return EnqueueCaptureResult{}, fmt.Errorf("capture receipt and inbox scope must agree: %w", ErrInvalidArgument)
+	}
 	if !json.Valid([]byte(item.PayloadJSON)) {
 		return EnqueueCaptureResult{}, fmt.Errorf("invalid capture inbox JSON: %w", ErrInvalidArgument)
 	}
-	if in.SessionRelation != nil && (strings.TrimSpace(in.SessionRelation.ParentSessionID) != "" || strings.TrimSpace(in.SessionRelation.SubagentRole) != "") {
-		if strings.TrimSpace(in.SessionRelation.ParentSessionID) == strings.TrimSpace(in.SessionRelation.SessionID) {
-			return EnqueueCaptureResult{}, fmt.Errorf("session cannot be its own parent: %w", ErrInvalidArgument)
-		}
+	writeRelation := in.SessionRelation != nil && (strings.TrimSpace(in.SessionRelation.ParentSessionID) != "" || strings.TrimSpace(in.SessionRelation.SubagentRole) != "")
+	if writeRelation && strings.TrimSpace(in.SessionRelation.ParentSessionID) == strings.TrimSpace(in.SessionRelation.SessionID) {
+		return EnqueueCaptureResult{}, fmt.Errorf("session cannot be its own parent: %w", ErrInvalidArgument)
 	}
 	if item.ID == "" {
 		item.ID = rand.Text()
+	}
+	var legacyDigests []string
+	if remember != nil {
+		legacyDigests = remember.legacyDigests
 	}
 	var out EnqueueCaptureResult
 	err := s.WithTx(ctx, func(tx *sql.Tx) error {
@@ -207,93 +240,110 @@ func (s *Store) ReserveAndEnqueueCapture(ctx context.Context, in EnqueueCaptureI
 			return fmt.Errorf("project %s removed or dataset mismatched: %w", item.ProjectID, ErrNotFound)
 		}
 		existing, err := getCaptureReceipt(ctx, tx, r.CaptureKey)
-		if err == nil {
-			if !receiptScopeMatches(existing, r) {
-				return fmt.Errorf("capture receipt scope or payload changed: %w", ErrConflict)
-			}
-			if in.SessionBinding != nil && strings.TrimSpace(in.SessionBinding.SessionKey) != "" {
-				if err := upsertSessionBindingTx(ctx, tx, in.SessionBinding.SessionKey, in.SessionBinding.ProjectID, in.SessionBinding.UpdatedAt); err != nil {
-					return err
-				}
-			}
-			if in.SessionRelation != nil && (strings.TrimSpace(in.SessionRelation.ParentSessionID) != "" || strings.TrimSpace(in.SessionRelation.SubagentRole) != "") {
-				if err := upsertSessionRelationTx(ctx, tx, *in.SessionRelation); err != nil {
-					return err
-				}
-			}
-			if found, findErr := getInboxItemByCaptureKey(ctx, tx, r.CaptureKey, item.ID); findErr == nil {
-				out = EnqueueCaptureResult{
-					Receipt:      existing,
-					InboxItem:    found,
-					HasInboxItem: true,
-					Deduplicated: true,
-				}
-				return nil
-			} else if !errors.Is(findErr, ErrNotFound) {
-				return findErr
-			}
-			if existing.Status == "saved" {
-				out = EnqueueCaptureResult{
-					Receipt:      existing,
-					HasInboxItem: false,
-					Deduplicated: true,
-				}
-				return nil
-			}
-			// Repair legacy v4 pending receipt that never had a capture_inbox row committed.
-			if err := checkInboxCapacityTx(ctx, tx, in.Limits, len(item.PayloadJSON)); err != nil {
-				return err
-			}
-			queued, err := enqueueInboxItemTx(ctx, tx, item, NowUTCMicro())
-			if err != nil {
-				return err
-			}
-			out = EnqueueCaptureResult{
-				Receipt:      existing,
-				InboxItem:    queued,
-				HasInboxItem: true,
-				Deduplicated: false,
-			}
-			return nil
-		}
-		if !errors.Is(err, ErrNotFound) {
+		replay := err == nil
+		if err != nil && !errors.Is(err, ErrNotFound) {
 			return err
 		}
-		if err := checkInboxCapacityTx(ctx, tx, in.Limits, len(item.PayloadJSON)); err != nil {
-			return err
-		}
-		now := NowUTCMicro()
-		r.Status, r.EntryID, r.UpdatedAt = "pending", "", now
-		if err := execSQL(ctx, tx, `INSERT INTO capture_receipts (`+receiptColumns+`) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-			r.CaptureKey, r.UserID, r.DatasetID, r.SessionID, r.MessageID, r.PayloadSHA256, r.EntryType, r.EntryID, r.BaselineCount, r.Status, r.UpdatedAt); err != nil {
-			return err
+		if replay && !receiptScopeMatches(existing, r, legacyDigests...) {
+			return fmt.Errorf("capture receipt scope or payload changed: %w", ErrConflict)
 		}
 		if in.SessionBinding != nil && strings.TrimSpace(in.SessionBinding.SessionKey) != "" {
 			if err := upsertSessionBindingTx(ctx, tx, in.SessionBinding.SessionKey, in.SessionBinding.ProjectID, in.SessionBinding.UpdatedAt); err != nil {
 				return err
 			}
 		}
-		if in.SessionRelation != nil && (strings.TrimSpace(in.SessionRelation.ParentSessionID) != "" || strings.TrimSpace(in.SessionRelation.SubagentRole) != "") {
+		if writeRelation {
 			if err := upsertSessionRelationTx(ctx, tx, *in.SessionRelation); err != nil {
 				return err
 			}
 		}
-		queued, err := enqueueInboxItemTx(ctx, tx, item, now)
-		if err != nil {
+		now := NowUTCMicro()
+		if replay {
+			out.Receipt = existing
+			out.Deduplicated = true
+			var found CaptureInboxItem
+			if remember != nil {
+				found, err = findRememberInboxItemTx(ctx, tx, item, existing.Status == "saved")
+			} else {
+				found, err = getInboxItemByCaptureKey(ctx, tx, r.CaptureKey, item.ID)
+			}
+			if err == nil {
+				if found.AgentID != item.AgentID || found.CaptureKey != item.CaptureKey {
+					return fmt.Errorf("capture inbox owner or key changed: %w", ErrConflict)
+				}
+				if remember != nil && (found.Status == "failed" || found.Status == "cancelled_project_removed") {
+					if found.Status == "cancelled_project_removed" {
+						if err := checkInboxCapacityTx(ctx, tx, in.Limits, len(found.PayloadJSON)); err != nil {
+							return err
+						}
+					}
+					found, err = transitionInboxItemTx(ctx, tx, found.ID, found.Status, "pending", "", item.ProjectID, now)
+					if err != nil {
+						return err
+					}
+					out.NeedsInboxWake = true
+				}
+				out.InboxItem, out.HasInboxItem = found, true
+				return nil
+			}
+			if !errors.Is(err, ErrNotFound) {
+				return err
+			}
+			if existing.Status == "saved" {
+				// Tool callers need a real task ID even for a pre-inbox saved receipt.
+				if remember != nil {
+					out.InboxItem, err = insertInboxItemTx(ctx, tx, item, "succeeded", 0, now, true)
+					out.HasInboxItem = err == nil
+					return err
+				}
+				return nil
+			}
+			// Older pending receipts may predate the inbox.
+			out.Deduplicated = remember != nil
+		}
+		if err := checkInboxCapacityTx(ctx, tx, in.Limits, len(item.PayloadJSON)); err != nil {
 			return err
 		}
-		out = EnqueueCaptureResult{
-			Receipt:      r,
-			InboxItem:    queued,
-			HasInboxItem: true,
-			Deduplicated: false,
+		if !replay {
+			out.Receipt, err = insertCaptureReceiptTx(ctx, tx, r, now)
+			if err != nil {
+				return err
+			}
 		}
-		return nil
+		status, attempts := "pending", 0
+		out.ClaimedInline = !replay && remember != nil && remember.claimInline
+		if out.ClaimedInline {
+			status, attempts = "processing", 1
+		}
+		out.InboxItem, err = insertInboxItemTx(ctx, tx, item, status, attempts, now, remember != nil)
+		out.HasInboxItem = err == nil
+		out.NeedsInboxWake = err == nil && !out.ClaimedInline
+		return err
 	})
 	if err != nil {
 		return EnqueueCaptureResult{}, err
 	}
 	return out, nil
+}
+
+func findRememberInboxItemTx(ctx context.Context, tx *sql.Tx, item CaptureInboxItem, saved bool) (CaptureInboxItem, error) {
+	found, err := getInboxItem(ctx, tx, item.ID)
+	if !errors.Is(err, ErrNotFound) {
+		return found, err
+	}
+	// A task belonging to another agent must never be returned or requeued.
+	// Synthetic pollable rows for old saved receipts may coexist across agents.
+	var foreignTask bool
+	err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM capture_inbox WHERE capture_key=? AND agent_id<>?
+		AND NOT (? AND status='succeeded' AND attempts=0))`, item.CaptureKey, item.AgentID, saved).Scan(&foreignTask)
+	if err != nil {
+		return CaptureInboxItem{}, err
+	}
+	if foreignTask {
+		return CaptureInboxItem{}, ErrConflict
+	}
+	return scanInboxItem(tx.QueryRowContext(ctx, `SELECT `+inboxColumns+` FROM capture_inbox
+		WHERE capture_key=? AND agent_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1`, item.CaptureKey, item.AgentID))
 }
 
 func (s *Store) MarkCaptureReceiptSaved(ctx context.Context, captureKey, entryID string) error {
@@ -317,6 +367,21 @@ func (s *Store) MarkCaptureReceiptSaved(ctx context.Context, captureKey, entryID
 
 func (s *Store) AbortPendingCaptureReceipt(ctx context.Context, captureKey string) error {
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
+		return execSQL(ctx, tx, `DELETE FROM capture_receipts WHERE capture_key=? AND status='pending'`, captureKey)
+	})
+}
+
+// AbortInlineCapture drops a rejected in-flight capture and its pending receipt.
+func (s *Store) AbortInlineCapture(ctx context.Context, taskID, captureKey string) error {
+	return s.WithTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `DELETE FROM capture_inbox WHERE id=? AND capture_key=? AND status='processing'`, taskID, captureKey)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil || n == 0 {
+			return err
+		}
 		return execSQL(ctx, tx, `DELETE FROM capture_receipts WHERE capture_key=? AND status='pending'`, captureKey)
 	})
 }
@@ -349,10 +414,24 @@ func (s *Store) GetInboxItem(ctx context.Context, id string) (CaptureInboxItem, 
 }
 
 func enqueueInboxItemTx(ctx context.Context, tx *sql.Tx, item CaptureInboxItem, now string) (CaptureInboxItem, error) {
-	if err := execSQL(ctx, tx, `INSERT INTO capture_inbox (`+inboxColumns+`) VALUES(?,?,?,?,?,?,?,?,?,'pending','','',0,?,?)
+	return insertInboxItemTx(ctx, tx, item, "pending", 0, now, false)
+}
+
+func insertInboxItemTx(ctx context.Context, tx *sql.Tx, item CaptureInboxItem, status string, attempts int, now string, mustInsert bool) (CaptureInboxItem, error) {
+	res, err := tx.ExecContext(ctx, `INSERT INTO capture_inbox (`+inboxColumns+`) VALUES(?,?,?,?,?,?,?,?,?,?,'','',?,?,?)
 		ON CONFLICT(id) DO NOTHING`, item.ID, item.ProjectID, item.DatasetID, item.AgentID, item.SessionID,
-		item.MessageID, item.CaptureKey, item.Kind, item.PayloadJSON, defaultText(item.CreatedAt, now), now); err != nil {
+		item.MessageID, item.CaptureKey, item.Kind, item.PayloadJSON, status, attempts, defaultText(item.CreatedAt, now), now)
+	if err != nil {
 		return CaptureInboxItem{}, err
+	}
+	if mustInsert {
+		n, err := res.RowsAffected()
+		if err != nil {
+			return CaptureInboxItem{}, err
+		}
+		if n == 0 {
+			return CaptureInboxItem{}, fmt.Errorf("capture inbox task ID already in use: %w", ErrConflict)
+		}
 	}
 	queued, err := getInboxItem(ctx, tx, item.ID)
 	if err != nil {
@@ -543,25 +622,31 @@ func (s *Store) ClaimPendingSessionQAItems(ctx context.Context, datasetID, sessi
 	return items, nil
 }
 
+func transitionInboxItemTx(ctx context.Context, tx *sql.Tx, id, from, to, lastError, projectID, now string) (CaptureInboxItem, error) {
+	lastErrorAt := ""
+	if to == "failed" {
+		lastErrorAt = now
+	} else {
+		lastError = ""
+	}
+	item, err := scanInboxItem(tx.QueryRowContext(ctx, `UPDATE capture_inbox
+		SET project_id=COALESCE(NULLIF(?,''),project_id),status=?,last_error=?,last_error_at=?,updated_at=?
+		WHERE id=? AND status=? RETURNING `+inboxColumns, projectID, to, lastError, lastErrorAt, now, id, from))
+	if !errors.Is(err, ErrNotFound) {
+		return item, err
+	}
+	if _, err := getInboxItem(ctx, tx, id); err != nil {
+		return CaptureInboxItem{}, err
+	}
+	return CaptureInboxItem{}, fmt.Errorf("capture inbox item is not %s: %w", from, ErrConflict)
+}
+
 func (s *Store) transitionInboxItem(ctx context.Context, id, from, to, lastError string) (CaptureInboxItem, error) {
 	var item CaptureInboxItem
 	err := s.WithTx(ctx, func(tx *sql.Tx) error {
-		now, lastErrorAt := NowUTCMicro(), ""
-		if to == "failed" {
-			lastErrorAt = now
-		} else {
-			lastError = ""
-		}
 		var err error
-		item, err = scanInboxItem(tx.QueryRowContext(ctx, `UPDATE capture_inbox SET status=?,last_error=?,last_error_at=?,updated_at=?
-			WHERE id=? AND status=? RETURNING `+inboxColumns, to, lastError, lastErrorAt, now, id, from))
-		if !errors.Is(err, ErrNotFound) {
-			return err
-		}
-		if _, err := getInboxItem(ctx, tx, id); err != nil {
-			return err
-		}
-		return fmt.Errorf("capture inbox item is not %s: %w", from, ErrConflict)
+		item, err = transitionInboxItemTx(ctx, tx, id, from, to, lastError, "", NowUTCMicro())
+		return err
 	})
 	if err != nil {
 		return CaptureInboxItem{}, err
@@ -598,26 +683,41 @@ func (s *Store) MarkInboxFailed(ctx context.Context, id, lastError string) error
 }
 
 func (s *Store) RequeueInboxItem(ctx context.Context, id string) error {
-	return s.WithTx(ctx, func(tx *sql.Tx) error {
+	_, err := s.RequeueInboxItemWithStatus(ctx, id)
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	return err
+}
+
+// RequeueInboxItemWithStatus reports the task state observed or set by the transaction.
+func (s *Store) RequeueInboxItemWithStatus(ctx context.Context, id string) (string, error) {
+	var status string
+	err := s.WithTx(ctx, func(tx *sql.Tx) error {
 		existing, err := getInboxItem(ctx, tx, id)
-		if errors.Is(err, ErrNotFound) || (err == nil && existing.Status != "processing") {
-			return nil
-		}
 		if err != nil {
 			return err
+		}
+		status = existing.Status
+		if status != "processing" {
+			return nil
 		}
 		active, err := projectMatchesDatasetTx(ctx, tx, existing.ProjectID, existing.DatasetID)
 		if err != nil {
 			return err
 		}
-		nextStatus := "pending"
+		status = "pending"
 		if !active {
-			nextStatus = "cancelled_project_removed"
+			status = "cancelled_project_removed"
 		}
 		return execSQL(ctx, tx,
 			`UPDATE capture_inbox SET status=?,updated_at=? WHERE id=? AND status='processing'`,
-			nextStatus, NowUTCMicro(), id)
+			status, NowUTCMicro(), id)
 	})
+	if err != nil {
+		return "", err
+	}
+	return status, nil
 }
 
 func (s *Store) RetryInboxItem(ctx context.Context, id string) (CaptureInboxItem, error) {

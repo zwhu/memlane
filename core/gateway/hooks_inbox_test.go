@@ -236,7 +236,7 @@ func TestInboxFailureAndRetry(t *testing.T) {
 	}
 	wantDigest, err := s.expectedActiveModelDigest(ctx)
 	must(t, err)
-	if d := fake.extract[0]; d.OutputLanguage != "fr" || d.ExpectedModelDigest != wantDigest || d.ExpectedModelDigest == "live-digest" || len(d.DocIDs) != 1 {
+	if d := fake.extract[0]; d.OutputLanguage != "fr" || d.ExpectedModelDigest != wantDigest || d.ExpectedModelDigest == "live-digest" || len(d.SessionIDs) != 1 {
 		t.Fatal(d)
 	}
 	fake.extractErr = nil
@@ -600,8 +600,8 @@ func TestInboxRetrySkipsIngestWhenReceiptAlreadySaved(t *testing.T) {
 	if fmt.Sprint(fake.calls) != "[extract sync]" || len(fake.extract) != 2 {
 		t.Fatalf("attempt 2 calls = %v, extracts = %+v", fake.calls, fake.extract)
 	}
-	if !slices.Equal(fake.extract[1].DocIDs, []string{"sess-retry"}) {
-		t.Fatalf("attempt 2 extract DocIDs = %v, want [sess-retry]", fake.extract[1].DocIDs)
+	if !slices.Equal(fake.extract[1].SessionIDs, []string{"sess-retry"}) {
+		t.Fatalf("attempt 2 extract SessionIDs = %v, want [sess-retry]", fake.extract[1].SessionIDs)
 	}
 	item, err := store.GetInboxItem(ctx, inboxID)
 	must(t, err)
@@ -1496,7 +1496,7 @@ func TestSessionEndACLFlushDeduplicationAndStopSafety(t *testing.T) {
 	stopCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	must(t, s.Inbox().Stop(stopCtx))
-	if len(fake.extract) != 1 || !slices.Equal(fake.extract[0].DocIDs, []string{"s-flush"}) || fake.extract[0].Scope.DatasetID != "ds" {
+	if len(fake.extract) != 1 || !slices.Equal(fake.extract[0].SessionIDs, []string{"s-flush"}) || fake.extract[0].Scope.DatasetID != "ds" {
 		t.Fatalf("session-end extract calls = %+v", fake.extract)
 	}
 

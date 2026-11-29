@@ -425,8 +425,8 @@ func TestContractHalfFailedRetryZeroReceiptConflict(t *testing.T) {
 	if extractCalls != 2 || len(retryExtractReqs) != 2 {
 		t.Fatalf("extractCalls=%d, want 2", extractCalls)
 	}
-	if !slices.Equal(retryExtractReqs[1].DocIDs, []string{"sess-half"}) {
-		t.Fatalf("attempt 2 extract DocIDs = %v, want [sess-half] (must not fall back to receipt EntryID)", retryExtractReqs[1].DocIDs)
+	if !slices.Equal(retryExtractReqs[1].SessionIDs, []string{"sess-half"}) {
+		t.Fatalf("attempt 2 extract SessionIDs = %v, want [sess-half] (must not fall back to receipt EntryID)", retryExtractReqs[1].SessionIDs)
 	}
 
 	status, projAfter := doHTTPJSON(t, srv, http.MethodGet, "/api/projects/proj-retry", "", mgmtHeaders())
@@ -514,8 +514,8 @@ func TestContractBatchCaptureTraceFastPathAndQASessionExtract(t *testing.T) {
 	if extractCalls != 1 {
 		t.Fatalf("extractCalls = %d, want 1 (only capture_qa should trigger Extract)", extractCalls)
 	}
-	if !slices.Equal(extractReqs[0].DocIDs, []string{"sess-batch"}) {
-		t.Fatalf("capture_qa extract DocIDs = %v, want [sess-batch]", extractReqs[0].DocIDs)
+	if !slices.Equal(extractReqs[0].SessionIDs, []string{"sess-batch"}) {
+		t.Fatalf("capture_qa extract SessionIDs = %v, want [sess-batch]", extractReqs[0].SessionIDs)
 	}
 
 	status, proj := doHTTPJSON(t, srv, http.MethodGet, "/api/projects/proj-batch", "", mgmtHeaders())

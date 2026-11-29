@@ -144,21 +144,21 @@ func TestAdapterRunnerWire(t *testing.T) {
 		},
 		{
 			method: "POST", path: "/extract",
-			body:     `{"scope":{"dataset_id":"ds & space","user_id":"user + symbol"},"doc_ids":["doc"],"expected_model_digest":"sha","output_language":"zh-CN","mode":"tool_graph"}`,
+			body:     `{"scope":{"dataset_id":"ds & space","user_id":"user + symbol"},"doc_ids":null,"session_ids":["session"],"expected_model_digest":"sha","output_language":"zh-CN","mode":"tool_graph"}`,
 			response: `{"ok":true,"touched_doc_ids":["doc"],"model_digest":"sha","pipeline_run_id":"run"}`,
 			call: func(a *Adapter) (any, error) {
-				return a.Extract(ctx, engine.ExtractRequest{Scope: scope, DocIDs: []string{"doc"},
+				return a.Extract(ctx, engine.ExtractRequest{Scope: scope, SessionIDs: []string{"session"},
 					ExpectedModelDigest: "sha", OutputLanguage: "zh-CN", Mode: engine.ExtractModeToolGraph})
 			},
 			want: engine.ExtractResult{OK: true, TouchedDocIDs: []string{"doc"}, ModelDigest: "sha", PipelineRunID: "run"},
 		},
 		{
 			method: "POST", path: "/extract",
-			body:     `{"scope":{"dataset_id":"ds & space","user_id":"user + symbol"},"doc_ids":null,"expected_model_digest":"sha","output_language":"zh-CN","mode":"conflict_review"}`,
+			body:     `{"scope":{"dataset_id":"ds & space","user_id":"user + symbol"},"doc_ids":null,"session_ids":null,"expected_model_digest":"sha","output_language":"zh-CN","mode":"conflict_review"}`,
 			response: `{"ok":true,"touched_doc_ids":[],"model_digest":"sha","pipeline_run_id":"conflict-run"}`,
 			call: func(a *Adapter) (any, error) {
 				return a.Extract(ctx, engine.ExtractRequest{Scope: scope, DocIDs: nil,
-					ExpectedModelDigest: "sha", OutputLanguage: "zh-CN", Mode: engine.ExtractMode("conflict_review")})
+					ExpectedModelDigest: "sha", OutputLanguage: "zh-CN", Mode: engine.ExtractModeConflictReview})
 			},
 			want: engine.ExtractResult{OK: true, TouchedDocIDs: []string{}, ModelDigest: "sha", PipelineRunID: "conflict-run"},
 		},

@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -29,7 +28,7 @@ type mcpInboxPayload struct {
 	SourceMeta     engine.SourceMeta  `json:"source_meta"`
 	UserID         string             `json:"user_id,omitempty"`
 	EngineUserID   string             `json:"engine_user_id,omitempty"`
-	ExtractMode    engine.ExtractMode `json:"extract_mode"`
+	ExtractMode    captureExtractMode `json:"extract_mode"`
 	IdempotencyKey string             `json:"idempotency_key,omitempty"`
 }
 
@@ -148,7 +147,7 @@ func (m *mcpRememberService) Remember(ctx context.Context, req mcp.RememberReque
 		SourceMeta:     sourceMeta,
 		UserID:         req.UserID,
 		EngineUserID:   req.UserID,
-		ExtractMode:    engine.ExtractModeDefault,
+		ExtractMode:    captureExtractDefault,
 		IdempotencyKey: req.IdempotencyKey,
 	}
 	payloadJSON, err := json.Marshal(payload)
@@ -180,248 +179,60 @@ func (m *mcpRememberService) Remember(ctx context.Context, req mcp.RememberReque
 
 	modelDigest, canFastPath := m.fastPathModelDigest(ctx)
 
-	var dedupResult *mcp.RememberResult
-	var notifyInbox bool
-	err = func() error {
-		s.registryMu.Lock()
-		defer s.registryMu.Unlock()
-		proj, projErr := s.cfg.Store.GetProject(ctx, req.Project.ID)
-		if projErr != nil {
-			if errors.Is(projErr, domain.ErrNotFound) {
-				return domain.ErrForbidden
-			}
-			return projErr
-		}
-		if canonicalDatasetID(proj.DatasetID) != canonicalDatasetID(req.Project.DatasetID) ||
-			domain.IsProtectedProject(proj.Name, proj.DatasetName) ||
-			domain.IsProtectedProject(proj.ID, proj.DatasetID) {
-			return domain.ErrForbidden
-		}
-		acl, aclErr := s.cfg.Store.EvaluateProjectACL(ctx, proj.ID, req.Agent.ID)
-		if aclErr != nil {
-			return aclErr
-		}
-		if acl.Access != domain.AccessMaintain {
-			return domain.ErrForbidden
-		}
-		return s.cfg.Store.WithTx(ctx, func(tx *sql.Tx) error {
-			var projectExists int
-			if err := tx.QueryRowContext(ctx,
-				`SELECT 1 FROM projects WHERE id=? AND dataset_id=?`,
-				req.Project.ID, req.Project.DatasetID,
-			).Scan(&projectExists); err != nil {
-				if errors.Is(err, sql.ErrNoRows) {
-					return domain.ErrForbidden
-				}
-				return err
-			}
-			now := domain.NowUTCMicro()
-		var existing domain.CaptureReceipt
-		var entryID sql.NullString
-		receiptErr := tx.QueryRowContext(ctx,
-			`SELECT capture_key,user_id,dataset_id,session_id,message_id,payload_sha256,entry_type,entry_id,status,updated_at
-			 FROM capture_receipts WHERE capture_key=?`,
-			req.IdempotencyKey,
-		).Scan(&existing.CaptureKey, &existing.UserID, &existing.DatasetID, &existing.SessionID,
-			&existing.MessageID, &existing.PayloadSHA256, &existing.EntryType, &entryID, &existing.Status, &existing.UpdatedAt)
-		existing.EntryID = entryID.String
-
-		if receiptErr == nil {
-			shaMatches := existing.PayloadSHA256 == payloadSHA ||
-				existing.PayloadSHA256 == legacyCanonicalSHA ||
-				(legacyRawSHA != "" && existing.PayloadSHA256 == legacyRawSHA)
-			if existing.UserID != req.ReceiptUser || existing.DatasetID != req.Project.DatasetID ||
-				existing.SessionID != receiptSessionID || existing.MessageID != receiptMessageID ||
-				!shaMatches || existing.EntryType != string(req.Kind) {
-				return domain.ErrConflict
-			}
-
-			// First check this agent's own inbox row by deterministic taskID.
-			var inboxID, inboxAgentID, inboxStatus string
-			inboxFound := false
-			ownErr := tx.QueryRowContext(ctx,
-				`SELECT id,agent_id,status FROM capture_inbox WHERE id=? LIMIT 1`,
-				taskID,
-			).Scan(&inboxID, &inboxAgentID, &inboxStatus)
-			if ownErr == nil {
-				if inboxAgentID != req.Agent.ID {
-					return domain.ErrConflict
-				}
-				inboxFound = true
-			} else if !errors.Is(ownErr, sql.ErrNoRows) {
-				return ownErr
-			}
-
-			// If this agent has no row yet, inspect other rows for capture_key.
-			// Any real Wave 2B task owned by another agent conflicts; synthetic
-			// read-only mirror rows (status='succeeded', attempts=0) created for
-			// legacy saved receipts do not block other agents sharing principal_id.
-			if !inboxFound {
-				rows, qErr := tx.QueryContext(ctx,
-					`SELECT id,agent_id,status,attempts FROM capture_inbox WHERE capture_key=? ORDER BY created_at DESC`,
-					req.IdempotencyKey,
-				)
-				if qErr != nil {
-					return qErr
-				}
-				for rows.Next() {
-					var rowID, rowAgentID, rowStatus string
-					var rowAttempts int
-					if scanErr := rows.Scan(&rowID, &rowAgentID, &rowStatus, &rowAttempts); scanErr != nil {
-						_ = rows.Close()
-						return scanErr
-					}
-					if rowAgentID == req.Agent.ID {
-						if !inboxFound {
-							inboxID, inboxStatus, inboxFound = rowID, rowStatus, true
-						}
-						continue
-					}
-					isLegacyMirror := existing.Status == "saved" && rowStatus == "succeeded" && rowAttempts == 0
-					if !isLegacyMirror {
-						_ = rows.Close()
-						return domain.ErrConflict
-					}
-				}
-				if iterErr := rows.Err(); iterErr != nil {
-					_ = rows.Close()
-					return iterErr
-				}
-				_ = rows.Close()
-			}
-
-			if inboxID == "" {
-				inboxID = taskID
-			}
-			if existing.Status == "saved" && (!inboxFound || inboxStatus == "succeeded") {
-				if !inboxFound {
-					if _, err := tx.ExecContext(ctx,
-						`INSERT INTO capture_inbox (id,project_id,dataset_id,agent_id,session_id,message_id,capture_key,kind,payload_json,status,last_error,last_error_at,attempts,created_at,updated_at)
-						 VALUES(?,?,?,?,?,?,?,?,?,'succeeded','','',0,?,?)`,
-						taskID, req.Project.ID, req.Project.DatasetID, req.Agent.ID, receiptSessionID, receiptMessageID,
-						req.IdempotencyKey, string(req.Kind), string(payloadJSON), now, now,
-					); err != nil {
-						return err
-					}
-				}
-				res := mcp.RememberResult{
-					OK:             true,
-					Status:         "saved",
-					Saved:          true,
-					TaskID:         inboxID,
-					EntryID:        existing.EntryID,
-					DocumentID:     rememberDocumentID(req.Kind, "", existing.EntryID),
-					IdempotencyKey: req.IdempotencyKey,
-					DatasetID:      req.Project.DatasetID,
-					Deduplicated:   true,
-				}
-				dedupResult = &res
-				return nil
-			}
-			if !inboxFound {
-				if _, err := tx.ExecContext(ctx,
-					`INSERT INTO capture_inbox (id,project_id,dataset_id,agent_id,session_id,message_id,capture_key,kind,payload_json,status,last_error,last_error_at,attempts,created_at,updated_at)
-					 VALUES(?,?,?,?,?,?,?,?,?,'pending','','',0,?,?)`,
-					taskID, req.Project.ID, req.Project.DatasetID, req.Agent.ID, receiptSessionID, receiptMessageID,
-					req.IdempotencyKey, string(req.Kind), string(payloadJSON), now, now,
-				); err != nil {
-					return err
-				}
-				notifyInbox = true
-			} else if inboxStatus == "failed" {
-				if _, err := tx.ExecContext(ctx,
-					`UPDATE capture_inbox SET status='pending',last_error='',last_error_at='',updated_at=? WHERE id=? AND agent_id=? AND status='failed'`,
-					now, inboxID, req.Agent.ID,
-				); err != nil {
-					return err
-				}
-				notifyInbox = true
-			} else if inboxStatus == "cancelled_project_removed" {
-				if _, err := tx.ExecContext(ctx,
-					`UPDATE capture_inbox SET project_id=?,status='pending',last_error='',last_error_at='',updated_at=? WHERE id=? AND agent_id=? AND status='cancelled_project_removed'`,
-					req.Project.ID, now, inboxID, req.Agent.ID,
-				); err != nil {
-					return err
-				}
-				notifyInbox = true
-			}
-			res := mcp.RememberResult{
-				OK:             true,
-				Status:         "queued",
-				Saved:          false,
-				TaskID:         inboxID,
-				EntryID:        existing.EntryID,
-				DocumentID:     rememberDocumentID(req.Kind, "", existing.EntryID),
-				IdempotencyKey: req.IdempotencyKey,
-				DatasetID:      req.Project.DatasetID,
-				Deduplicated:   true,
-				Message:        mcpQueuedMessage,
-			}
-			dedupResult = &res
-			return nil
-		}
-		if !errors.Is(receiptErr, sql.ErrNoRows) {
-			return receiptErr
-		}
-
-		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO capture_receipts (capture_key,user_id,dataset_id,session_id,message_id,payload_sha256,entry_type,entry_id,baseline_count,status,updated_at)
-			 VALUES(?,?,?,?,?,?,?,'',NULL,'pending',?)`,
-			req.IdempotencyKey, req.ReceiptUser, req.Project.DatasetID, receiptSessionID, receiptMessageID,
-			payloadSHA, string(req.Kind), now,
-		); err != nil {
-			return err
-		}
-
-		initialStatus := "pending"
-		initialAttempts := 0
-		if canFastPath {
-			initialStatus = "processing"
-			initialAttempts = 1
-		}
-		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO capture_inbox (id,project_id,dataset_id,agent_id,session_id,message_id,capture_key,kind,payload_json,status,last_error,last_error_at,attempts,created_at,updated_at)
-			 VALUES(?,?,?,?,?,?,?,?,?,?,?,'',?,?,?)`,
-			taskID, req.Project.ID, req.Project.DatasetID, req.Agent.ID, receiptSessionID, receiptMessageID,
-			req.IdempotencyKey, string(req.Kind), string(payloadJSON), initialStatus, "", initialAttempts, now, now,
-		); err != nil {
-			return err
-		}
-		return nil
-	})
-	}()
+	legacyDigests := []string{legacyCanonicalSHA}
+	if legacyRawSHA != "" {
+		legacyDigests = append(legacyDigests, legacyRawSHA)
+	}
+	result, err := m.submitCapture(ctx, req, domain.EnqueueCaptureInput{
+		Receipt: domain.CaptureReceipt{
+			CaptureKey: req.IdempotencyKey, UserID: req.ReceiptUser, DatasetID: req.Project.DatasetID,
+			SessionID: receiptSessionID, MessageID: receiptMessageID, PayloadSHA256: payloadSHA, EntryType: string(req.Kind),
+		},
+		Inbox: domain.CaptureInboxItem{
+			ID: taskID, ProjectID: req.Project.ID, DatasetID: req.Project.DatasetID, AgentID: req.Agent.ID,
+			SessionID: receiptSessionID, MessageID: receiptMessageID, CaptureKey: req.IdempotencyKey,
+			Kind: string(req.Kind), PayloadJSON: string(payloadJSON),
+		},
+		Limits: s.captureLimits(),
+	}, legacyDigests, canFastPath)
 	if err != nil {
 		return mcp.RememberResult{}, err
 	}
-	if dedupResult != nil {
-		if notifyInbox {
-			s.inbox.Notify()
-		}
-		return *dedupResult, nil
-	}
-	if !canFastPath {
+	if result.NeedsInboxWake {
 		s.inbox.Notify()
-		return mcp.RememberResult{
+	}
+	taskID = result.InboxItem.ID
+	if !result.ClaimedInline {
+		reply := mcp.RememberResult{
 			OK:             true,
 			Status:         "queued",
-			Saved:          false,
 			TaskID:         taskID,
+			EntryID:        result.Receipt.EntryID,
+			DocumentID:     rememberDocumentID(req.Kind, "", result.Receipt.EntryID),
 			IdempotencyKey: req.IdempotencyKey,
 			DatasetID:      req.Project.DatasetID,
+			Deduplicated:   result.Deduplicated,
 			Message:        mcpQueuedMessage,
-		}, nil
+		}
+		if result.Receipt.Status == "saved" && result.InboxItem.Status == "succeeded" {
+			reply.Status, reply.Saved, reply.Message = "saved", true, ""
+		}
+		return reply, nil
 	}
 
 	requeue := func(entryID, docID string) (mcp.RememberResult, error) {
 		finish, cancel := m.newFinalizeContext(ctx)
 		defer cancel()
-		if err := s.cfg.Store.WithTx(finish, func(tx *sql.Tx) error {
-			_, err := tx.ExecContext(finish,
-				`UPDATE capture_inbox SET status='pending', updated_at=? WHERE id=? AND status='processing'`,
-				domain.NowUTCMicro(), taskID)
-			return err
-		}); err != nil {
+		status, err := s.cfg.Store.RequeueInboxItemWithStatus(finish, taskID)
+		if err != nil {
 			return mcp.RememberResult{}, err
+		}
+		switch status {
+		case "cancelled_project_removed":
+			return mcp.RememberResult{}, domain.ErrForbidden
+		case "pending":
+		default:
+			return mcp.RememberResult{}, domain.ErrConflict
 		}
 		s.inbox.Notify()
 		return mcp.RememberResult{
@@ -445,13 +256,7 @@ func (m *mcpRememberService) Remember(ctx context.Context, req mcp.RememberReque
 		if isMCPClientRejection(err) {
 			abortCtx, cancel := m.newFinalizeContext(ctx)
 			defer cancel()
-			cleanupErr := s.cfg.Store.WithTx(abortCtx, func(tx *sql.Tx) error {
-				if _, err := tx.ExecContext(abortCtx, `DELETE FROM capture_inbox WHERE id=? AND status='processing'`, taskID); err != nil {
-					return err
-				}
-				_, err := tx.ExecContext(abortCtx, `DELETE FROM capture_receipts WHERE capture_key=? AND status='pending'`, req.IdempotencyKey)
-				return err
-			})
+			cleanupErr := s.cfg.Store.AbortInlineCapture(abortCtx, taskID, req.IdempotencyKey)
 			return mcp.RememberResult{}, errors.Join(err, cleanupErr)
 		}
 		return requeue("", "")
@@ -473,21 +278,13 @@ func (m *mcpRememberService) Remember(ctx context.Context, req mcp.RememberReque
 	}
 
 	if req.Kind != engine.IngestKindCaptureTrace {
-		extractDocID := ingestRes.DocumentID
-		if extractDocID == "" {
-			if req.Kind == engine.IngestKindCaptureQA && sessionID != "" {
-				extractDocID = sessionID
-			} else {
-				extractDocID = entryID
-			}
-		}
-		extracted, err := s.cfg.Engine.Extract(fastCtx, engine.ExtractRequest{
+		extractReq := engine.ExtractRequest{
 			Scope:               engine.Scope{DatasetID: req.Project.DatasetID, UserID: req.UserID},
-			DocIDs:              []string{extractDocID},
 			ExpectedModelDigest: modelDigest,
 			OutputLanguage:      s.cfg.OutputLanguage,
-			Mode:                engine.ExtractModeDefault,
-		})
+		}
+		targetCaptureExtraction(&extractReq, req.Kind, sessionID, resultDocID)
+		extracted, err := s.cfg.Engine.Extract(fastCtx, extractReq)
 		if err != nil || !extracted.OK {
 			return requeue(entryID, resultDocID)
 		}
@@ -551,6 +348,36 @@ func (m *mcpRememberService) Remember(ctx context.Context, req mcp.RememberReque
 		DatasetID:      req.Project.DatasetID,
 		Deduplicated:   ingestRes.Deduplicated,
 	}, nil
+}
+
+func (m *mcpRememberService) submitCapture(ctx context.Context, req mcp.RememberRequest, in domain.EnqueueCaptureInput, legacyDigests []string, claimInline bool) (domain.EnqueueCaptureResult, error) {
+	s := m.server
+	s.registryMu.Lock()
+	defer s.registryMu.Unlock()
+	proj, err := s.cfg.Store.GetProject(ctx, req.Project.ID)
+	if errors.Is(err, domain.ErrNotFound) {
+		return domain.EnqueueCaptureResult{}, domain.ErrForbidden
+	}
+	if err != nil {
+		return domain.EnqueueCaptureResult{}, err
+	}
+	if proj.DatasetID != req.Project.DatasetID ||
+		domain.IsProtectedProject(proj.Name, proj.DatasetName) ||
+		domain.IsProtectedProject(proj.ID, proj.DatasetID) {
+		return domain.EnqueueCaptureResult{}, domain.ErrForbidden
+	}
+	acl, err := s.cfg.Store.EvaluateProjectACL(ctx, proj.ID, req.Agent.ID)
+	if err != nil {
+		return domain.EnqueueCaptureResult{}, err
+	}
+	if acl.Access != domain.AccessMaintain {
+		return domain.EnqueueCaptureResult{}, domain.ErrForbidden
+	}
+	result, err := s.cfg.Store.SubmitRememberCapture(ctx, in, legacyDigests, claimInline)
+	if errors.Is(err, domain.ErrNotFound) {
+		return domain.EnqueueCaptureResult{}, domain.ErrForbidden
+	}
+	return result, err
 }
 
 func (m *mcpRememberService) LookupTask(ctx context.Context, agent domain.Agent, taskID string) (mcp.TaskStatusResult, error) {

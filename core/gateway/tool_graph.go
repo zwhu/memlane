@@ -427,7 +427,7 @@ func (s *Server) runToolGraphJob(ctx context.Context, cancel context.CancelFunc,
 	}()
 	_, err := s.cfg.Engine.Extract(ctx, engine.ExtractRequest{
 		Scope:               engine.Scope{DatasetID: job.DatasetID},
-		DocIDs:              sessionIDs,
+		SessionIDs:          sessionIDs,
 		ExpectedModelDigest: digest,
 		OutputLanguage:      s.cfg.OutputLanguage,
 		Mode:                engine.ExtractModeToolGraph,

@@ -294,6 +294,78 @@ func TestReserveAndEnqueueCaptureAtomicAndNoFakeInboxID(t *testing.T) {
 	}
 }
 
+func TestSubmitRememberCaptureCapacityOnReplay(t *testing.T) {
+	ctx := t.Context()
+	s := newTestStore(t)
+	must(t, s.UpsertProject(ctx, Project{ID: "p", Name: "Project", DatasetID: "ds"}))
+	submission := func(key string) EnqueueCaptureInput {
+		return EnqueueCaptureInput{
+			Receipt: CaptureReceipt{
+				CaptureKey: key, UserID: "user", DatasetID: "ds", SessionID: key, MessageID: key,
+				PayloadSHA256: "digest", EntryType: "document",
+			},
+			Inbox: CaptureInboxItem{
+				ID: key, ProjectID: "p", DatasetID: "ds", AgentID: "agent", CaptureKey: key,
+				SessionID: key, MessageID: key, Kind: "document", PayloadJSON: `{"content":"document"}`,
+			},
+			Limits: CaptureLimits{MaxPendingItems: 1},
+		}
+	}
+	filler := submission("filler")
+	res, err := s.SubmitRememberCapture(ctx, filler, nil, true)
+	must(t, err)
+	if !res.ClaimedInline || res.InboxItem.Status != "processing" || res.InboxItem.Attempts != 1 {
+		t.Fatalf("expected newly claimed inline task: %+v", res)
+	}
+
+	legacyPending := submission("legacy-pending")
+	_, _, err = s.ReserveCaptureReceipt(ctx, legacyPending.Receipt)
+	must(t, err)
+	_, err = s.SubmitRememberCapture(ctx, legacyPending, nil, true)
+	wantError(t, err, ErrInboxCapacityExceeded)
+	_, err = s.GetInboxItem(ctx, legacyPending.Inbox.ID)
+	wantError(t, err, ErrNotFound)
+
+	legacySaved := submission("legacy-saved")
+	_, _, err = s.ReserveCaptureReceipt(ctx, legacySaved.Receipt)
+	must(t, err)
+	must(t, s.MarkCaptureReceiptSaved(ctx, legacySaved.Receipt.CaptureKey, "saved-entry"))
+	res, err = s.SubmitRememberCapture(ctx, legacySaved, nil, true)
+	must(t, err)
+	if !res.Deduplicated || res.ClaimedInline || res.NeedsInboxWake || res.InboxItem.Status != "succeeded" {
+		t.Fatalf("legacy saved receipt must remain queryable at capacity: %+v", res)
+	}
+
+	must(t, s.MarkInboxFailed(ctx, filler.Inbox.ID, "test failure"))
+	res, err = s.SubmitRememberCapture(ctx, filler, nil, true)
+	must(t, err)
+	if !res.Deduplicated || res.ClaimedInline || !res.NeedsInboxWake || res.InboxItem.Status != "pending" {
+		t.Fatalf("already-counted failed task must requeue at capacity: %+v", res)
+	}
+	res, err = s.SubmitRememberCapture(ctx, filler, nil, true)
+	must(t, err)
+	if !res.Deduplicated || res.ClaimedInline || res.NeedsInboxWake || res.InboxItem.Status != "pending" {
+		t.Fatalf("queued duplicate must not reserve a second slot: %+v", res)
+	}
+
+	// A cancelled row is outside current backlog, so restoring it needs room.
+	cancelled := submission("cancelled")
+	_, _, err = s.ReserveCaptureReceipt(ctx, cancelled.Receipt)
+	must(t, err)
+	_, err = s.EnqueueInboxItem(ctx, cancelled.Inbox)
+	must(t, err)
+	must(t, s.WithTx(ctx, func(tx *sql.Tx) error {
+		return execSQL(ctx, tx, `UPDATE capture_inbox SET status='cancelled_project_removed' WHERE id=?`, cancelled.Inbox.ID)
+	}))
+	_, err = s.SubmitRememberCapture(ctx, cancelled, nil, true)
+	wantError(t, err, ErrInboxCapacityExceeded)
+	item, err := s.GetInboxItem(ctx, cancelled.Inbox.ID)
+	must(t, err)
+	if item.Status != "cancelled_project_removed" {
+		t.Fatalf("capacity rejection changed cancelled task: %+v", item)
+	}
+}
+
 func TestPruneSucceededInboxPayloads(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()

@@ -152,7 +152,7 @@ func TestToolGraphSettingsPreviewStartCancelAndGraphColorMaps(t *testing.T) {
 	// Wait for background Extract(ModeToolGraph) to finish and check GET status == completed.
 	select {
 	case req := <-eng.extractDone:
-		if req.Mode != engine.ExtractModeToolGraph || req.ExpectedModelDigest != "digest-tool-graph" || len(req.DocIDs) != 2 {
+		if req.Mode != engine.ExtractModeToolGraph || req.ExpectedModelDigest != "digest-tool-graph" || len(req.SessionIDs) != 2 {
 			t.Fatalf("unexpected tool_graph extract request: %+v", req)
 		}
 	case <-time.After(3 * time.Second):

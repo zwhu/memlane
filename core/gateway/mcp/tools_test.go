@@ -33,22 +33,24 @@ func configureScopes(t *testing.T, store *domain.Store) {
 	requireOK(t, store.UpsertCommonConfig(t.Context(), domain.CommonConfig{ID: "common", Name: "Common", DatasetID: "common-dataset"}))
 }
 
-func TestToolACLAndRememberReceipts(t *testing.T) {
+type rememberToolStub struct {
+	requests []RememberRequest
+	err      error
+}
+
+func (s *rememberToolStub) Remember(_ context.Context, req RememberRequest) (RememberResult, error) {
+	s.requests = append(s.requests, req)
+	return RememberResult{OK: true, Status: "queued", TaskID: "task", IdempotencyKey: req.IdempotencyKey}, s.err
+}
+
+func (*rememberToolStub) LookupTask(_ context.Context, agent domain.Agent, taskID string) (TaskStatusResult, error) {
+	return TaskStatusResult{OK: true, TaskID: taskID, Status: "pending"}, nil
+}
+
+func TestToolACLAndRememberRouting(t *testing.T) {
 	store, eng := fixture(t)
 	configureScopes(t, store)
-	ctx := t.Context()
-	var ingests []engine.IngestRequest
-	eng.ingest = func(ctx context.Context, req engine.IngestRequest) (engine.IngestResult, error) {
-		ingests = append(ingests, req)
-		if req.IdempotencyKey == "abort" {
-			return engine.IngestResult{}, engine.ErrUnavailable
-		}
-		r, err := store.GetCaptureReceipt(ctx, req.IdempotencyKey)
-		if err != nil || r.Status != "pending" {
-			t.Errorf("engine invoked without pending receipt: %+v (%v)", r, err)
-		}
-		return engine.IngestResult{OK: true, DocumentID: "entry"}, nil
-	}
+	svc := &rememberToolStub{}
 	var deleted string
 	eng.delete = func(_ context.Context, scope engine.Scope, id string) error {
 		if scope != (engine.Scope{DatasetID: "write-dataset", UserID: activePrincipalID}) {
@@ -57,7 +59,7 @@ func TestToolACLAndRememberReceipts(t *testing.T) {
 		deleted = id
 		return nil
 	}
-	h := newTestServer(t, Config{Store: store, Engine: eng})
+	h := newTestServer(t, Config{Store: store, Engine: eng, RememberService: svc})
 	for _, project := range []string{"none", "read", "protected"} {
 		args := fmt.Sprintf(`{"project_id":%q,"content":"remember it"}`, project)
 		if _, msg := callTool(t, h, "remember", args); msg != "Access denied" {
@@ -69,37 +71,21 @@ func TestToolACLAndRememberReceipts(t *testing.T) {
 			t.Fatalf("recall %s: %s", project, msg)
 		}
 	}
-	if _, msg := callTool(t, h, "remember", `{"project_id":"write","auto_capture":true,"content":"blocked"}`); msg != "Access denied" || len(ingests) != 0 {
-		t.Fatalf("auto capture should be denied: %q, %+v", msg, ingests)
+	if _, msg := callTool(t, h, "remember", `{"project_id":"write","auto_capture":true,"content":"blocked"}`); msg != "Access denied" || len(svc.requests) != 0 {
+		t.Fatalf("auto capture should be denied: %q, %+v", msg, svc.requests)
 	}
 
 	const input = `{"project_path":"/tmp/mcp/write/subdir","content":" \nwrite it ","idempotency_key":"save","session_id":"sess","message_id":"msg","context_date":"2026-11-26","metadata":{"origin":"cli"}}`
 	data, msg := callTool(t, h, "remember", input)
-	if msg != "" || !strings.Contains(string(data), `"entry_id":"entry"`) || len(ingests) != 1 {
-		t.Fatalf("explicit remember: %s %q, %+v", data, msg, ingests)
+	if msg != "" || !strings.Contains(string(data), `"task_id":"task"`) || len(svc.requests) != 1 {
+		t.Fatalf("remember: %s %q, requests=%+v", data, msg, svc.requests)
 	}
-	req := ingests[0]
-	if req.Scope != (engine.Scope{DatasetID: "write-dataset", UserID: activePrincipalID}) || req.Kind != engine.IngestKindDocument ||
-		req.Content != " \nwrite it " || req.SourceMeta.SessionID != "sess" || req.SourceMeta.ContextDate != "2026-11-26" ||
-		req.SourceMeta.ExternalMetadata["origin"] != "cli" {
-		t.Fatalf("ingest request: %+v", req)
-	}
-	r, err := store.GetCaptureReceipt(ctx, "save")
-	if err != nil || r.Status != "saved" || r.EntryID != "entry" || r.MessageID != "msg" {
-		t.Fatalf("receipt %+v (%v)", r, err)
-	}
-	data, msg = callTool(t, h, "remember", input)
-	if msg != "" || !strings.Contains(string(data), `"deduplicated":true`) || len(ingests) != 1 {
-		t.Fatalf("remember replay: %s %q, %+v", data, msg, ingests)
-	}
-	if _, msg := callTool(t, h, "remember", strings.Replace(input, "write it", "change it", 1)); !strings.Contains(msg, "conflicts") {
-		t.Fatalf("changed replay: %s", msg)
-	}
-	if _, msg := callTool(t, h, "remember", `{"project_id":"write","content":"fails","idempotency_key":"abort"}`); msg != "Engine unavailable" {
-		t.Fatalf("engine error: %s", msg)
-	}
-	if _, err := store.GetCaptureReceipt(ctx, "abort"); !errors.Is(err, domain.ErrNotFound) {
-		t.Fatalf("failed receipt was not aborted: %v", err)
+	req := svc.requests[0]
+	if req.Agent.ID != "active" || req.Project.DatasetID != "write-dataset" || req.UserID != activePrincipalID ||
+		req.ReceiptUser != activePrincipalID || req.Kind != engine.IngestKindDocument ||
+		req.Content != " \nwrite it " || req.SessionID != "sess" || req.MessageID != "msg" || req.ContextDate != "2026-11-26" ||
+		req.Metadata["origin"] != "cli" || req.IdempotencyKey != "save" {
+		t.Fatalf("remember request: %+v", req)
 	}
 	forgetReply := rpc(t, h, `{"jsonrpc":"2.0","id":99,"method":"tools/call","params":{"name":"forget","arguments":{"project_id":"write","item_id":"item"}}}`)
 	if forgetReply.Error == nil || forgetReply.Error.Code != -32602 || deleted != "" {
@@ -121,13 +107,9 @@ func TestToolsUseOwnerForInvalidPrincipal(t *testing.T) {
 			if principal == " "+activePrincipalID+" " {
 				want.UserID, receiptUser = activePrincipalID, activePrincipalID
 			}
-			var captureKey string
-			var ingested, deleted engine.Scope
+			svc := &rememberToolStub{}
+			var deleted engine.Scope
 			var searched []engine.Scope
-			eng.ingest = func(_ context.Context, req engine.IngestRequest) (engine.IngestResult, error) {
-				ingested, captureKey = req.Scope, req.IdempotencyKey
-				return engine.IngestResult{OK: true, DocumentID: "entry"}, nil
-			}
 			eng.search = func(_ context.Context, req engine.SearchRequest) (engine.SearchResult, error) {
 				searched = req.Scopes
 				return engine.SearchResult{OK: true}, nil
@@ -137,16 +119,16 @@ func TestToolsUseOwnerForInvalidPrincipal(t *testing.T) {
 				return nil
 			}
 
-			h := newTestServer(t, Config{Store: store, Engine: eng})
-			if _, msg := callTool(t, h, "remember", `{"project_id":"write","content":"note","session_id":"session","message_id":"message"}`); msg != "" || ingested != want {
-				t.Fatalf("remember: %q, scope %+v, want %+v", msg, ingested, want)
+			h := newTestServer(t, Config{Store: store, Engine: eng, RememberService: svc})
+			if _, msg := callTool(t, h, "remember", `{"project_id":"write","content":"note","session_id":"session","message_id":"message"}`); msg != "" || len(svc.requests) != 1 {
+				t.Fatalf("remember: %q, requests=%+v", msg, svc.requests)
 			}
 			identity, err := json.Marshal([]string{receiptUser, want.DatasetID, "session", "message", string(engine.IngestKindDocument)})
 			requireOK(t, err)
-			receipt, err := store.GetCaptureReceipt(t.Context(), captureKey)
-			requireOK(t, err)
-			if captureKey != "mcp:"+hash(identity) || receipt.UserID != receiptUser {
-				t.Fatalf("receipt = %+v, want user %q and a key scoped to that user", receipt, receiptUser)
+			req := svc.requests[0]
+			if req.Project.DatasetID != want.DatasetID || req.UserID != want.UserID || req.ReceiptUser != receiptUser ||
+				req.IdempotencyKey != "mcp:"+hash(identity) {
+				t.Fatalf("remember request = %+v, want scope %+v, user %q and a key scoped to that user", req, want, receiptUser)
 			}
 			if _, msg := callTool(t, h, "recall", `{"project_id":"write","query":"note"}`); msg != "" || !slices.Equal(searched, []engine.Scope{want}) {
 				t.Fatalf("recall: %q, scopes %+v, want %+v", msg, searched, want)
@@ -305,26 +287,18 @@ func TestRememberCaptureKinds(t *testing.T) {
 	configureScopes(t, store)
 	_, err := store.SetProjectAutoCapture(t.Context(), "write", true)
 	requireOK(t, err)
-	var ingests []engine.IngestRequest
-	eng.ingest = func(_ context.Context, req engine.IngestRequest) (engine.IngestResult, error) {
-		ingests = append(ingests, req)
-		return engine.IngestResult{OK: true, EntryID: string(req.Kind)}, nil
-	}
-	h := newTestServer(t, Config{Store: store, Engine: eng})
+	svc := &rememberToolStub{}
+	h := newTestServer(t, Config{Store: store, Engine: eng, RememberService: svc})
 	for _, kind := range []engine.IngestKind{engine.IngestKindCaptureQA, engine.IngestKindCaptureTrace} {
 		const payload = `{"text":"record"}`
 		args := fmt.Sprintf(`{"project_id":"write","kind":%q,"content":%q,"auto_capture":true,"idempotency_key":%q}`, kind, payload, kind)
 		if _, msg := callTool(t, h, "remember", args); msg != "" {
 			t.Fatalf("%s capture: %q", kind, msg)
 		}
-		req := ingests[len(ingests)-1]
+		req := svc.requests[len(svc.requests)-1]
 		raw, ok := req.Content.(json.RawMessage)
-		if !ok || string(raw) != payload || req.Kind != kind || req.SourceMeta.SessionID != string(kind) {
+		if !ok || string(raw) != payload || req.Kind != kind || req.IdempotencyKey != string(kind) {
 			t.Fatalf("capture request: %+v", req)
-		}
-		r, err := store.GetCaptureReceipt(t.Context(), string(kind))
-		if err != nil || r.Status != "saved" || r.EntryType != string(kind) {
-			t.Fatalf("capture receipt: %+v (%v)", r, err)
 		}
 	}
 }
@@ -513,12 +487,8 @@ func TestRecallModesAndAuthorizedGraphContext(t *testing.T) {
 func TestRememberDeterministicIdempotencyKeyWithoutSessionOrMessage(t *testing.T) {
 	store, eng := fixture(t)
 	configureScopes(t, store)
-	var keys []string
-	eng.ingest = func(_ context.Context, req engine.IngestRequest) (engine.IngestResult, error) {
-		keys = append(keys, req.IdempotencyKey)
-		return engine.IngestResult{OK: true, DocumentID: "doc-det"}, nil
-	}
-	h := newTestServer(t, Config{Store: store, Engine: eng})
+	svc := &rememberToolStub{}
+	h := newTestServer(t, Config{Store: store, Engine: eng, RememberService: svc})
 
 	first, msg := callTool(t, h, "remember", `{"project_id":"write","content":"retry safe note","context_date":"2026-11-27","metadata":{"b":2,"a":1}}`)
 	if msg != "" {
@@ -534,9 +504,6 @@ func TestRememberDeterministicIdempotencyKeyWithoutSessionOrMessage(t *testing.T
 	if out1["idempotency_key"] != out2["idempotency_key"] || !strings.HasPrefix(fmt.Sprint(out1["idempotency_key"]), "mcp:") {
 		t.Fatalf("expected identical deterministic mcp key, got %v vs %v", out1["idempotency_key"], out2["idempotency_key"])
 	}
-	if out2["deduplicated"] != true || len(keys) != 1 {
-		t.Fatalf("expected deduplicated replay with 1 ingest, got out2=%+v keys=%v", out2, keys)
-	}
 
 	third, msg := callTool(t, h, "remember", `{"project_id":"write","content":"different note","context_date":"2026-11-27","metadata":{"a":1,"b":2}}`)
 	if msg != "" {
@@ -544,77 +511,46 @@ func TestRememberDeterministicIdempotencyKeyWithoutSessionOrMessage(t *testing.T
 	}
 	var out3 map[string]any
 	requireOK(t, json.Unmarshal(third, &out3))
-	if out3["idempotency_key"] == out1["idempotency_key"] || len(keys) != 2 {
+	if out3["idempotency_key"] == out1["idempotency_key"] {
 		t.Fatalf("different content must produce distinct key: %v vs %v", out3["idempotency_key"], out1["idempotency_key"])
 	}
 }
 
-func TestRememberStatusToolDirectACL(t *testing.T) {
+func TestRememberToolsRequireService(t *testing.T) {
 	store, eng := fixture(t)
 	configureScopes(t, store)
-	addAgent(t, store, domain.Agent{ID: "other", Name: "Other", DefaultAccess: domain.AccessMaintain}, "other-secret", 0o600)
-	ctx := t.Context()
-	item, err := store.EnqueueInboxItem(ctx, domain.CaptureInboxItem{
-		ID:          "task-direct-1",
-		ProjectID:   "write",
-		DatasetID:   "write-dataset",
-		AgentID:     "active",
-		SessionID:   "sess-1",
-		MessageID:   "msg-1",
-		CaptureKey:  "key-direct-1",
-		Kind:        string(engine.IngestKindDocument),
-		PayloadJSON: `{"content":"hello"}`,
-	})
-	requireOK(t, err)
+	eng.ingest = func(_ context.Context, req engine.IngestRequest) (engine.IngestResult, error) {
+		t.Errorf("unconfigured remember reached engine: %+v", req)
+		return engine.IngestResult{OK: true, DocumentID: "entry"}, nil
+	}
 	h := newTestServer(t, Config{Store: store, Engine: eng})
-
-	// Empty task_id -> JSON-RPC Invalid params (-32602).
+	const unavailable = "Remember service unavailable"
+	if _, msg := callTool(t, h, "remember", `{"project_id":"write","content":"note","idempotency_key":"unconfigured"}`); msg != unavailable {
+		t.Fatalf("remember without service: %q", msg)
+	}
+	if _, err := store.GetCaptureReceipt(t.Context(), "unconfigured"); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("remember without service created receipt: %v", err)
+	}
+	if _, msg := callTool(t, h, "remember_status", `{"task_id":"task"}`); msg != unavailable {
+		t.Fatalf("remember_status without service: %q", msg)
+	}
 	bad := rpc(t, h, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"remember_status","arguments":{"task_id":"  "}}}`)
 	if bad.Error == nil || bad.Error.Code != -32602 {
 		t.Fatalf("expected -32602 for blank task_id, got %+v", bad)
-	}
-	// Owner with maintain access succeeds.
-	data, msg := callTool(t, h, "remember_status", fmt.Sprintf(`{"task_id":%q}`, item.ID))
-	if msg != "" {
-		t.Fatalf("remember_status owner failed: %s", msg)
-	}
-	var statusOut TaskStatusResult
-	requireOK(t, json.Unmarshal(data, &statusOut))
-	if !statusOut.OK || statusOut.TaskID != item.ID || statusOut.Status != "pending" || statusOut.Saved {
-		t.Fatalf("unexpected statusOut: %+v", statusOut)
-	}
-	// Another agent cannot read active's task even with maintain access.
-	otherRec := request(h, http.MethodPost, "/", "X-Api-Key", "other-secret",
-		fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"remember_status","arguments":{"task_id":%q}}}`, item.ID))
-	status(t, otherRec, 200)
-	if !strings.Contains(otherRec.Body.String(), "Access denied") {
-		t.Fatalf("other agent should be denied: %s", otherRec.Body.String())
-	}
-	// Revoking active's project access denies status lookup.
-	allow(t, store, "project", "write", domain.AccessNone)
-	if _, msg := callTool(t, h, "remember_status", fmt.Sprintf(`{"task_id":%q}`, item.ID)); msg != "Access denied" {
-		t.Fatalf("revoked agent should be denied, got %q", msg)
 	}
 }
 
 func TestRememberR1SingleSidedSessionAndCanonicalJSON(t *testing.T) {
 	store, eng := fixture(t)
 	configureScopes(t, store)
-	var seen []engine.IngestRequest
-	eng.ingest = func(_ context.Context, req engine.IngestRequest) (engine.IngestResult, error) {
-		if req.IdempotencyKey == "engine-invalid" {
-			return engine.IngestResult{}, engine.ErrInvalidArgument
-		}
-		seen = append(seen, req)
-		return engine.IngestResult{OK: true, EntryID: fmt.Sprintf("e-%d", len(seen))}, nil
-	}
-	h := newTestServer(t, Config{Store: store, Engine: eng})
+	svc := &rememberToolStub{}
+	h := newTestServer(t, Config{Store: store, Engine: eng, RememberService: svc})
 
 	// 1. Single-sided session_id (no message_id) produces distinct keys across different sessions.
 	d1, msg1 := callTool(t, h, "remember", `{"project_id":"write","content":"same body","session_id":"sess-A"}`)
 	d2, msg2 := callTool(t, h, "remember", `{"project_id":"write","content":"same body","session_id":"sess-B"}`)
-	if msg1 != "" || msg2 != "" || len(seen) != 2 {
-		t.Fatalf("single-sided session_id should not collide: %q / %q / len=%d", msg1, msg2, len(seen))
+	if msg1 != "" || msg2 != "" || len(svc.requests) != 2 {
+		t.Fatalf("single-sided session_id should not collide: %q / %q / len=%d", msg1, msg2, len(svc.requests))
 	}
 	var out1, out2 map[string]any
 	requireOK(t, json.Unmarshal(d1, &out1))
@@ -623,21 +559,23 @@ func TestRememberR1SingleSidedSessionAndCanonicalJSON(t *testing.T) {
 		t.Fatalf("distinct session_ids produced identical key: %v", out1["idempotency_key"])
 	}
 
-	// 2. JSON object content with different key orders produces identical key & canonical payload (no ErrConflict).
-	beforeJSON := len(seen)
+	// 2. JSON object content with different key orders produces the same key and canonical payload.
+	beforeJSON := len(svc.requests)
 	qa1, m1 := callTool(t, h, "remember", `{"project_id":"write","kind":"capture_qa","content":"{\"b\":2,\"a\":1}"}`)
 	qa2, m2 := callTool(t, h, "remember", `{"project_id":"write","kind":"capture_qa","content":"{\"a\":1,\"b\":2}"}`)
-	if m1 != "" || m2 != "" || len(seen) != beforeJSON+1 {
-		t.Fatalf("reordered JSON content should deduplicate cleanly: m1=%q m2=%q calls=%d", m1, m2, len(seen)-beforeJSON)
+	if m1 != "" || m2 != "" || len(svc.requests) != beforeJSON+2 {
+		t.Fatalf("reordered JSON content should reach the service: m1=%q m2=%q calls=%d", m1, m2, len(svc.requests)-beforeJSON)
 	}
 	var qOut1, qOut2 map[string]any
 	requireOK(t, json.Unmarshal(qa1, &qOut1))
 	requireOK(t, json.Unmarshal(qa2, &qOut2))
-	if qOut1["idempotency_key"] != qOut2["idempotency_key"] || qOut2["deduplicated"] != true {
-		t.Fatalf("expected deduplicated canonical JSON replay: %+v vs %+v", qOut1, qOut2)
+	if qOut1["idempotency_key"] != qOut2["idempotency_key"] || string(svc.requests[beforeJSON].Content.(json.RawMessage)) != string(svc.requests[beforeJSON+1].Content.(json.RawMessage)) ||
+		string(svc.requests[beforeJSON].RawContent.(json.RawMessage)) == string(svc.requests[beforeJSON+1].RawContent.(json.RawMessage)) {
+		t.Fatalf("expected identical canonical JSON and distinct raw legacy content: %+v vs %+v", qOut1, qOut2)
 	}
 
 	// 3. Engine invalid argument maps to JSON-RPC -32602 (Invalid params), not -32603.
+	svc.err = engine.ErrInvalidArgument
 	bad := rpc(t, h, `{"jsonrpc":"2.0","id":77,"method":"tools/call","params":{"name":"remember","arguments":{"project_id":"write","content":"bad","idempotency_key":"engine-invalid"}}}`)
 	if bad.Error == nil || bad.Error.Code != -32602 {
 		t.Fatalf("engine.ErrInvalidArgument should map to -32602, got %+v", bad)

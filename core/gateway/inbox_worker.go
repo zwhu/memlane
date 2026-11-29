@@ -47,7 +47,6 @@ const (
 	maxDirectSessionQABatch        = 32
 	shortExtractCooldownThreshold  = 30 * time.Second
 	stopCancelBarrierTimeout       = 7 * time.Second
-	extractModeConflictReview      = engine.ExtractMode("conflict_review")
 	DefaultConflictReviewInterval  = time.Hour
 	DefaultConflictReviewIdleDelay = 2 * time.Minute
 )
@@ -524,9 +523,9 @@ func classifyFastIngestInboxItem(item domain.CaptureInboxItem, allowDeferredQA b
 	}
 	mode := payload.ExtractMode
 	if mode == "" {
-		mode = engine.ExtractModeDefault
+		mode = captureExtractDefault
 	}
-	if mode != engine.ExtractModeDefault {
+	if mode != captureExtractDefault {
 		return false, nil
 	}
 	if item.Kind == string(engine.IngestKindCaptureTrace) {
@@ -575,10 +574,10 @@ func (w *InboxWorker) flushSession(ctx context.Context, job domain.SessionFlushJ
 	extractStart := w.clock()
 	extracted, err := w.cfg.Engine.Extract(ctx, engine.ExtractRequest{
 		Scope:               engine.Scope{DatasetID: job.DatasetID},
-		DocIDs:              []string{job.SessionID},
+		SessionIDs:          []string{job.SessionID},
 		ExpectedModelDigest: model,
 		OutputLanguage:      w.cfg.OutputLanguage,
-		Mode:                engine.ExtractModeDefault,
+		Mode:                engine.ExtractModeSessions,
 	})
 	extractDur = w.clock().Sub(extractStart)
 	if err != nil {
@@ -1122,7 +1121,7 @@ func (w *InboxWorker) runConflictReview(ctx context.Context, datasetID string, d
 		DocIDs:              nil,
 		ExpectedModelDigest: model,
 		OutputLanguage:      w.cfg.OutputLanguage,
-		Mode:                extractModeConflictReview,
+		Mode:                engine.ExtractModeConflictReview,
 	})
 	dur := w.clock().Sub(started)
 	if err != nil {
@@ -1201,13 +1200,13 @@ func (w *InboxWorker) finishInboxItem(ctx context.Context, item domain.CaptureIn
 		item.Kind == string(engine.IngestKindCaptureQA) && item.SessionID != "" {
 		var primary inboxPayload
 		if json.Unmarshal([]byte(item.PayloadJSON), &primary) == nil &&
-			(primary.ExtractMode == "" || primary.ExtractMode == engine.ExtractModeDefault) {
+			(primary.ExtractMode == "" || primary.ExtractMode == captureExtractDefault) {
 			if siblings, claimErr := w.cfg.Store.ClaimPendingSessionQAItems(ctx, item.DatasetID, item.SessionID, maxDirectSessionQABatch-1); claimErr == nil && len(siblings) > 0 {
 				var matching []domain.CaptureInboxItem
 				for _, sib := range siblings {
 					var p inboxPayload
 					if json.Unmarshal([]byte(sib.PayloadJSON), &p) == nil &&
-						(p.ExtractMode == "" || p.ExtractMode == engine.ExtractModeDefault) &&
+						(p.ExtractMode == "" || p.ExtractMode == captureExtractDefault) &&
 						p.EngineUserID == primary.EngineUserID {
 						matching = append(matching, sib)
 					} else {
@@ -1315,7 +1314,7 @@ func (w *InboxWorker) finishCoalescedSessionQABatch(ctx context.Context, batch [
 			markFailedOne(it.ID, sanitizeError(errors.New("inbox content missing")))
 			continue
 		}
-		if _, _, _, err := w.ingestInboxItem(ctx, it, payload, engine.ExtractModeDefault, false); err != nil {
+		if _, err := w.ingestInboxItem(ctx, it, payload, false); err != nil {
 			if errors.Is(err, errExtractionPausedModelUnverified) || (errors.Is(err, context.Canceled) && w.isStopping()) {
 				return requeueAll(append(ingested, batch[i:]...))
 			}
@@ -1347,10 +1346,10 @@ func (w *InboxWorker) finishCoalescedSessionQABatch(ctx context.Context, batch [
 	extractStart := w.clock()
 	extracted, err := w.cfg.Engine.Extract(ctx, engine.ExtractRequest{
 		Scope:               engine.Scope{DatasetID: head.DatasetID, UserID: primary.EngineUserID},
-		DocIDs:              []string{head.SessionID},
+		SessionIDs:          []string{head.SessionID},
 		ExpectedModelDigest: model,
 		OutputLanguage:      w.cfg.OutputLanguage,
-		Mode:                engine.ExtractModeDefault,
+		Mode:                engine.ExtractModeSessions,
 	})
 	extractDur := w.clock().Sub(extractStart)
 	if err != nil {
@@ -1501,7 +1500,7 @@ func (w *InboxWorker) finishSessionFlushJob(ctx context.Context, job domain.Sess
 	return true, nil
 }
 
-func (w *InboxWorker) ingestInboxItem(ctx context.Context, item domain.CaptureInboxItem, payload inboxPayload, mode engine.ExtractMode, fastLane bool) (docID, ingestDocID string, alreadySaved bool, err error) {
+func (w *InboxWorker) ingestInboxItem(ctx context.Context, item domain.CaptureInboxItem, payload inboxPayload, fastLane bool) (string, error) {
 	// Gateway already enforced project ACL before enqueueing; Hook auto-capture and legacy v4 rows
 	// leave EngineUserID empty (owner scope), while trusted MCP fallback sets EngineUserID explicitly.
 	scope := engine.Scope{DatasetID: item.DatasetID, UserID: payload.EngineUserID}
@@ -1515,16 +1514,9 @@ func (w *InboxWorker) ingestInboxItem(ctx context.Context, item domain.CaptureIn
 	if item.CaptureKey != "" {
 		receipt, rErr := w.cfg.Store.GetCaptureReceipt(ctx, item.CaptureKey)
 		if rErr == nil && receipt.Status == "saved" && receipt.EntryID != "" {
-			alreadySaved = true
-			if mode == engine.ExtractModeDefault && item.SessionID != "" &&
-				(item.Kind == string(engine.IngestKindCaptureQA) || item.Kind == string(engine.IngestKindCaptureTrace)) {
-				docID = item.SessionID
-			} else {
-				docID = receipt.EntryID
-			}
-			return docID, "", true, nil
+			return receipt.EntryID, nil
 		} else if rErr != nil && !errors.Is(rErr, domain.ErrNotFound) {
-			return "", "", false, fmt.Errorf("lookup capture receipt: %w", rErr)
+			return "", fmt.Errorf("lookup capture receipt: %w", rErr)
 		}
 	}
 	result, err := w.cfg.Engine.Ingest(ctx, engine.IngestRequest{Scope: scope, Kind: engine.IngestKind(item.Kind),
@@ -1536,19 +1528,18 @@ func (w *InboxWorker) ingestInboxItem(ctx context.Context, item domain.CaptureIn
 			} else {
 				w.advanceExtractBackoff()
 			}
-			return "", "", false, fmt.Errorf("%w: %v", errExtractionPausedModelUnverified, err)
+			return "", fmt.Errorf("%w: %v", errExtractionPausedModelUnverified, err)
 		}
-		return "", "", false, fmt.Errorf("ingest inbox: %w", err)
+		return "", fmt.Errorf("ingest inbox: %w", err)
 	}
 	if !result.OK || result.DocumentID == "" && result.EntryID == "" {
-		return "", "", false, errors.New("engine did not accept inbox item")
+		return "", errors.New("engine did not accept inbox item")
 	}
 	w.resetIngestBackoff()
 	if !fastLane {
 		w.resetExtractBackoff()
 	}
-	ingestDocID = result.DocumentID
-	docID = result.DocumentID
+	docID := result.DocumentID
 	if docID == "" {
 		docID = result.EntryID
 	}
@@ -1558,10 +1549,18 @@ func (w *InboxWorker) ingestInboxItem(ctx context.Context, item domain.CaptureIn
 			entry = docID
 		}
 		if err := w.cfg.Store.MarkCaptureReceiptSaved(ctx, item.CaptureKey, entry); err != nil {
-			return "", "", false, err
+			return "", err
 		}
 	}
-	return docID, ingestDocID, false, nil
+	return docID, nil
+}
+
+func targetCaptureExtraction(req *engine.ExtractRequest, kind engine.IngestKind, sessionID, docID string) {
+	if kind == engine.IngestKindDocument {
+		req.Mode, req.DocIDs = engine.ExtractModeDocuments, []string{docID}
+	} else {
+		req.Mode, req.SessionIDs = engine.ExtractModeSessions, []string{sessionID}
+	}
 }
 
 func (w *InboxWorker) process(ctx context.Context, item domain.CaptureInboxItem, fastLane bool) (cooldownDur time.Duration, err error) {
@@ -1573,20 +1572,24 @@ func (w *InboxWorker) process(ctx context.Context, item domain.CaptureInboxItem,
 		return 0, errors.New("inbox content missing")
 	}
 	mode := payload.ExtractMode
-	if mode == "" {
-		mode = engine.ExtractModeDefault
+	switch mode {
+	case "":
+		mode = captureExtractDefault
+	case captureExtractDefault, captureExtractToolGraph, captureExtractConflictReview:
+	default:
+		return 0, fmt.Errorf("invalid persisted capture extract mode: %w", engine.ErrInvalidArgument)
 	}
 	scope := engine.Scope{DatasetID: item.DatasetID, UserID: payload.EngineUserID}
-	docID, ingestDocID, alreadySaved, err := w.ingestInboxItem(ctx, item, payload, mode, fastLane)
+	docID, err := w.ingestInboxItem(ctx, item, payload, fastLane)
 	if err != nil {
 		return 0, err
 	}
-	isTraceOnly := item.Kind == string(engine.IngestKindCaptureTrace) && mode == engine.ExtractModeDefault
+	isTraceOnly := item.Kind == string(engine.IngestKindCaptureTrace) && mode == captureExtractDefault
 	// Owner-scoped auto-captured Q&As defer heavy graph extraction into the per-session
 	// debounced flush job so active sessions and backlogs coalesce into one improve() call.
 	deferSessionQA := w.cfg.SessionExtractQuietWindow > 0 &&
 		item.Kind == string(engine.IngestKindCaptureQA) &&
-		mode == engine.ExtractModeDefault &&
+		mode == captureExtractDefault &&
 		item.SessionID != "" &&
 		payload.EngineUserID == ""
 	if deferSessionQA {
@@ -1608,13 +1611,23 @@ func (w *InboxWorker) process(ctx context.Context, item domain.CaptureInboxItem,
 		if err != nil {
 			return 0, err
 		}
-		if !alreadySaved && mode == engine.ExtractModeDefault && ingestDocID == "" && item.SessionID != "" &&
-			item.Kind == string(engine.IngestKindCaptureQA) {
-			docID = item.SessionID
+		sessionID := payload.SourceMeta.SessionID
+		if sessionID == "" {
+			sessionID = item.SessionID
+		}
+		extractReq := engine.ExtractRequest{
+			Scope: scope, ExpectedModelDigest: model, OutputLanguage: w.cfg.OutputLanguage,
+		}
+		switch mode {
+		case captureExtractDefault:
+			targetCaptureExtraction(&extractReq, engine.IngestKind(item.Kind), sessionID, docID)
+		case captureExtractToolGraph:
+			extractReq.Mode, extractReq.SessionIDs = engine.ExtractModeToolGraph, []string{sessionID}
+		case captureExtractConflictReview:
+			extractReq.Mode = engine.ExtractModeConflictReview
 		}
 		extractStart := w.clock()
-		extracted, err := w.cfg.Engine.Extract(ctx, engine.ExtractRequest{Scope: scope, DocIDs: []string{docID},
-			ExpectedModelDigest: model, OutputLanguage: w.cfg.OutputLanguage, Mode: mode})
+		extracted, err := w.cfg.Engine.Extract(ctx, extractReq)
 		extractDur := w.clock().Sub(extractStart)
 		if err != nil {
 			if isRetryableEnginePause(err) {
@@ -1628,7 +1641,7 @@ func (w *InboxWorker) process(ctx context.Context, item domain.CaptureInboxItem,
 		}
 		w.resetExtractBackoff()
 		cooldownDur = w.recordDatasetExtract(item.DatasetID, extractDur)
-		if mode == engine.ExtractModeDefault && item.Kind == string(engine.IngestKindCaptureQA) {
+		if mode == captureExtractDefault && item.Kind == string(engine.IngestKindCaptureQA) {
 			w.markConflictReviewDirty(item.DatasetID)
 		}
 	}

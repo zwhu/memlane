@@ -98,7 +98,8 @@ MCP 链路分为「宿主侧轻量 stdio 桥接」与「接入网关内嵌 MCP S
 2. **单事务入账与去重**：持有 `RegistryLocker` 二次复核项目与 `maintain` 权限后，在 `memlane.sqlite3` 单事务内核对 `capture_receipts` 与 `capture_inbox`（生成确定性 `task_id`）：
    - 同幂等键但载荷或归属不一致 → 返回冲突错误（`ErrConflict`）。
    - 同幂等键且已持久化成功 → 直接返回 `status: "saved", saved: true, deduplicated: true`。
-   - 同幂等键仍在排队/处理（或之前失败/因项目移除取消后重排）→ 返回 `status: "queued", saved: false, deduplicated: true` 并唤醒 `InboxWorker`。
+   - 排队中或处理中的重复请求返回原任务的 `task_id` 和 `queued` 状态。之前失败或因项目移除而取消的任务，成功重排后会唤醒 `InboxWorker`。
+   - 新建任务、补建待处理任务或恢复已取消任务时，与 Hook 共用收件箱容量。超过条数或字节数上限时，MCP 返回工具错误 `Capture inbox capacity limit reached`，事务回滚。已计入积压的失败任务原位重排，已保存的旧回执仍可补建用于查询的完成记录。
 3. **3 秒快路径（Fast-Path）**：当当前无在途模型热切换且存在有效 `active` 模型摘要时，尝试在 3 秒预算内（且为上游 context 预留 500ms 余量）连续完成：
    - `MemoryEngine.Ingest` 写入原始记录 → 标记 `capture_receipts` 已保存；
    - `MemoryEngine.Extract` 触发记忆提炼（`capture_trace` 除外）；

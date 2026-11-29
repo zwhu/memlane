@@ -81,13 +81,16 @@ type IngestResult struct {
 type ExtractMode string
 
 const (
-	ExtractModeDefault   ExtractMode = "default"
-	ExtractModeToolGraph ExtractMode = "tool_graph"
+	ExtractModeDocuments      ExtractMode = "documents"
+	ExtractModeSessions       ExtractMode = "sessions"
+	ExtractModeToolGraph      ExtractMode = "tool_graph"
+	ExtractModeConflictReview ExtractMode = "conflict_review"
 )
 
 type ExtractRequest struct {
 	Scope               Scope       `json:"scope"`
 	DocIDs              []string    `json:"doc_ids"`
+	SessionIDs          []string    `json:"session_ids"`
 	ExpectedModelDigest string      `json:"expected_model_digest"`
 	OutputLanguage      string      `json:"output_language"`
 	Mode                ExtractMode `json:"mode"`

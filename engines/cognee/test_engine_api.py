@@ -32,7 +32,7 @@ class Backend:
         return {'entry_id': 'entry', 'document_id': 'one' if payload.kind == 'document' else None}
 
     async def extract(self, payload):
-        return {'touched_doc_ids': payload.doc_ids,
+        return {'touched_doc_ids': payload.doc_ids or payload.session_ids or [],
                 'pipeline_run_id': f'{payload.mode}-{current_output_language()}'}
 
     async def search(self, payload, limit):
@@ -829,30 +829,49 @@ class CogneeBackendTests(unittest.IsolatedAsyncioTestCase):
     async def test_extract_includes_unique_improve_stage_data_ids(self):
         user_with_id = SimpleNamespace(id=uuid4())
         doc, lesson, session = (str(uuid4()) for _ in range(3))
-        document_run = SimpleNamespace(data_ids=[doc], pipeline_run_id='cognify')
         stages = [
             SimpleNamespace(run=None),
             SimpleNamespace(run=SimpleNamespace(data_ids=[doc, lesson, lesson], pipeline_run_id='improve')),
             SimpleNamespace(run=SimpleNamespace(pipeline_run_id='finalize')),
         ]
         with (patch.object(self.backend, '_dataset', return_value=(user_with_id, self.dataset)),
-              patch.object(self.backend, '_find_data', new_callable=AsyncMock, side_effect=[True, None]),
+              patch.object(self.backend, '_find_data', new_callable=AsyncMock, return_value=True) as find_data,
               patch('cognee.infrastructure.session.get_session_manager.get_session_manager', return_value=self._empty_session_manager()),
-              patch('cognee.cognify', new_callable=AsyncMock, return_value=document_run) as cognify,
+              patch('cognee.cognify', new_callable=AsyncMock) as cognify,
               patch('cognee.improve', new_callable=AsyncMock, return_value=SimpleNamespace(status='completed', stages=stages))):
-            result = await self.backend.extract(Extract(scope=self.scope, doc_ids=[doc, session]))
-        self.assertEqual(result, {'touched_doc_ids': [doc, session, lesson], 'pipeline_run_id': 'cognify'})
-        self.assertEqual(cognify.await_args.kwargs['data_per_batch'], 1)
+            result = await self.backend.extract(Extract(scope=self.scope, mode='sessions', session_ids=[session, session]))
+        self.assertEqual(result, {'touched_doc_ids': [session, doc, lesson], 'pipeline_run_id': 'improve'})
+        find_data.assert_not_awaited()
+        cognify.assert_not_awaited()
+
+    async def test_extract_documents_checks_existence_without_falling_back_to_sessions(self):
+        user = SimpleNamespace(id=uuid4())
+        doc = str(uuid4())
+        completed = SimpleNamespace(data_ids=[doc], pipeline_run_id='cognify')
+        with (patch.object(self.backend, '_dataset', return_value=(user, self.dataset)) as dataset,
+              patch.object(self.backend, '_find_data', new_callable=AsyncMock, side_effect=[True, None]) as find_data,
+              patch('cognee.cognify', new_callable=AsyncMock, return_value=completed) as cognify,
+              patch('cognee.improve', new_callable=AsyncMock) as improve):
+            payload = Extract(scope=self.scope, mode='documents', doc_ids=[doc, doc])
+            result = await self.backend.extract(payload)
+            self.assertEqual(result, {'touched_doc_ids': [doc], 'pipeline_run_id': 'cognify'})
+            find_data.assert_awaited_once_with(user, self.dataset, doc)
+            dataset.assert_awaited_once_with(self.scope, 'write', allow_provision=False)
+            cognify.assert_awaited_once_with(datasets=[self.dataset], user=user, data_per_batch=1, run_in_background=False)
+            with self.assertRaises(PolicyError) as missing:
+                await self.backend.extract(payload)
+            self.assertEqual((missing.exception.code, missing.exception.status), ('item_not_found', 404))
+            self.assertEqual(cognify.await_count, 1)
+            improve.assert_not_awaited()
 
     async def test_extract_never_auto_deletes_session_docs_and_batches_improve(self):
         user_with_id = SimpleNamespace(id=uuid4())
         with (patch.object(self.backend, '_dataset', return_value=(user_with_id, self.dataset)),
-              patch.object(self.backend, '_find_data', new_callable=AsyncMock, return_value=None),
               patch('cognee.infrastructure.session.get_session_manager.get_session_manager', return_value=self._empty_session_manager()),
               patch('cognee.datasets.delete_data', new_callable=AsyncMock) as delete_data,
               patch('cognee.cognify', new_callable=AsyncMock) as cognify,
               patch('cognee.improve', new_callable=AsyncMock, return_value=SimpleNamespace(status='completed', stages=[])) as improve):
-            reply = await self.backend.extract(Extract(scope=self.scope, doc_ids=['s1', 's2']))
+            reply = await self.backend.extract(Extract(scope=self.scope, mode='sessions', session_ids=['s1', 's2']))
         delete_data.assert_not_awaited()
         cognify.assert_not_awaited()
         improve.assert_awaited_once_with(dataset=self.dataset, user=user_with_id, session_ids=['s1', 's2'],
@@ -885,7 +904,8 @@ class CogneeBackendTests(unittest.IsolatedAsyncioTestCase):
               patch('cognee.cognify', new_callable=AsyncMock) as cognify,
               patch('cognee.improve', new_callable=AsyncMock, return_value=completed_result) as improve):
             payload = Extract(scope=self.scope, doc_ids=None, mode='conflict_review')
-            self.assertEqual(payload.doc_ids, [])
+            self.assertIsNone(payload.doc_ids)
+            self.assertIsNone(payload.session_ids)
             reply = await self.backend.extract(payload)
         self.assertEqual(reply, {'touched_doc_ids': [], 'pipeline_run_id': str(run_id)})
         resolve_ds.assert_awaited_once_with(self.scope, 'write', allow_provision=False)
@@ -980,13 +1000,13 @@ class CogneeBackendTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(type(passthrough)):
                     await self.backend.extract(Extract(scope=self.scope, mode='conflict_review'))
 
-        # S2-F5: default / tool_graph still require non-null doc_ids; empty [] short-circuits with allow_provision=False.
-        for mode in ('default', 'tool_graph'):
-            for bad in ({'scope': self.scope, 'mode': mode}, {'scope': self.scope, 'mode': mode, 'doc_ids': None}):
+        # S2-F5: explicit targets are required. Empty arrays check access without provisioning.
+        for mode, field in (('documents', 'doc_ids'), ('sessions', 'session_ids'), ('tool_graph', 'session_ids')):
+            for bad in ({'scope': self.scope, 'mode': mode}, {'scope': self.scope, 'mode': mode, field: None}):
                 with self.assertRaises(ValidationError):
                     Extract(**bad)
             with patch.object(self.backend, '_dataset', return_value=(user_with_id, self.dataset)) as resolve_empty:
-                empty_reply = await self.backend.extract(Extract(scope=self.scope, doc_ids=[], mode=mode))
+                empty_reply = await self.backend.extract(Extract(scope=self.scope, mode=mode, **{field: []}))
             self.assertEqual(empty_reply, {'touched_doc_ids': [], 'pipeline_run_id': None})
             resolve_empty.assert_awaited_once_with(self.scope, 'write', allow_provision=False)
 
@@ -1226,7 +1246,6 @@ class CogneeBackendTests(unittest.IsolatedAsyncioTestCase):
         fake_sm = FakeWatermarkSM()
         fake_wm = SimpleNamespace(read_count=AsyncMock(side_effect=lambda *_: state['qa_wm']))
         with (patch.object(self.backend, '_dataset', new_callable=AsyncMock, return_value=(user_with_id, self.dataset)),
-              patch.object(self.backend, '_find_data', new_callable=AsyncMock, return_value=None),
               patch('cognee.infrastructure.session.get_session_manager.get_session_manager', return_value=fake_sm),
               patch('cognee.infrastructure.session.session_persist_watermark.SESSION_PERSIST_WATERMARK', fake_wm),
               patch('cognee.infrastructure.session.session_context_builder.coerce_active_context_entries', side_effect=lambda rows: rows),
@@ -1236,7 +1255,7 @@ class CogneeBackendTests(unittest.IsolatedAsyncioTestCase):
             # 1. QA watermark flat (2/2) while distill watermark missing pre-run ctx-1 -> 503.
             with patch('cognee.improve', new_callable=AsyncMock, return_value=SimpleNamespace(status='completed', stages=[])):
                 with self.assertRaisesRegex(PolicyError, 'official_extract_failed') as caught:
-                    await self.backend.extract(Extract(scope=self.scope, doc_ids=['sess-half']))
+                    await self.backend.extract(Extract(scope=self.scope, mode='sessions', session_ids=['sess-half']))
                 self.assertEqual(caught.exception.status, 503)
 
             # 2. Stage 4 generates a new distillable entry (pre-run had none), while Stage 5 fails open
@@ -1250,7 +1269,7 @@ class CogneeBackendTests(unittest.IsolatedAsyncioTestCase):
 
             with patch('cognee.improve', side_effect=improve_stage4_adds_but_stage5_fails_open):
                 with self.assertRaisesRegex(PolicyError, 'official_extract_failed') as caught_s4:
-                    await self.backend.extract(Extract(scope=self.scope, doc_ids=['sess-half']))
+                    await self.backend.extract(Extract(scope=self.scope, mode='sessions', session_ids=['sess-half']))
                 self.assertEqual(caught_s4.exception.status, 503)
 
             async def improve_seals_all(**_kwargs):
@@ -1258,7 +1277,7 @@ class CogneeBackendTests(unittest.IsolatedAsyncioTestCase):
                 return SimpleNamespace(status='completed', stages=[])
 
             with patch('cognee.improve', side_effect=improve_seals_all):
-                ok = await self.backend.extract(Extract(scope=self.scope, doc_ids=['sess-half']))
+                ok = await self.backend.extract(Extract(scope=self.scope, mode='sessions', session_ids=['sess-half']))
             self.assertEqual(ok['touched_doc_ids'], ['sess-half'])
 
             # 3. Cache read failure during verification MUST fail closed with 503 (raise_on_error=True), never fail-open 200!
@@ -1270,7 +1289,7 @@ class CogneeBackendTests(unittest.IsolatedAsyncioTestCase):
             state['distilled'] = {'ctx-1'}
             with patch('cognee.improve', side_effect=improve_then_break_cache):
                 with self.assertRaisesRegex(PolicyError, 'official_extract_failed') as caught_err:
-                    await self.backend.extract(Extract(scope=self.scope, doc_ids=['sess-half']))
+                    await self.backend.extract(Extract(scope=self.scope, mode='sessions', session_ids=['sess-half']))
                 self.assertEqual(caught_err.exception.status, 503)
 
             # 4. Single-session snapshot error preserves sibling session targets and fails closed with 503.
@@ -1281,24 +1300,23 @@ class CogneeBackendTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(read_errors, {'sess-bad'})
             with patch('cognee.improve', new_callable=AsyncMock, return_value=SimpleNamespace(status='completed', stages=[])):
                 with self.assertRaisesRegex(PolicyError, 'official_extract_failed'):
-                    await self.backend.extract(Extract(scope=self.scope, doc_ids=['sess-ok', 'sess-bad']))
+                    await self.backend.extract(Extract(scope=self.scope, mode='sessions', session_ids=['sess-ok', 'sess-bad']))
 
             # 5. Silent persist_session_qa failure (qa_wm < pre_qa_count despite completed status) -> 503.
             state['fail_sid'] = None
             state['qa_wm'] = 1
             with patch('cognee.improve', new_callable=AsyncMock, return_value=SimpleNamespace(status='completed', stages=[])):
                 with self.assertRaisesRegex(PolicyError, 'official_extract_failed') as caught2:
-                    await self.backend.extract(Extract(scope=self.scope, doc_ids=['sess-half']))
+                    await self.backend.extract(Extract(scope=self.scope, mode='sessions', session_ids=['sess-half']))
                 self.assertEqual(caught2.exception.status, 503)
 
         # 6. Unavailable session manager (sm is None) MUST fail closed with 503, never fail-open 200!
         with (patch.object(self.backend, '_dataset', new_callable=AsyncMock, return_value=(user_with_id, self.dataset)),
-              patch.object(self.backend, '_find_data', new_callable=AsyncMock, return_value=None),
               patch('cognee.infrastructure.session.get_session_manager.get_session_manager',
                     return_value=SimpleNamespace(is_available=False)),
               patch('cognee.improve', new_callable=AsyncMock, return_value=SimpleNamespace(status='completed', stages=[]))):
             with self.assertRaisesRegex(PolicyError, 'official_extract_failed') as caught_unavail:
-                await self.backend.extract(Extract(scope=self.scope, doc_ids=['sess-half']))
+                await self.backend.extract(Extract(scope=self.scope, mode='sessions', session_ids=['sess-half']))
             self.assertEqual(caught_unavail.exception.status, 503)
 
     async def test_graph_uses_official_visualizer_compact_accumulator_and_color_maps(self):
@@ -1469,19 +1487,20 @@ class EngineAPITests(unittest.IsolatedAsyncioTestCase):
 
     async def test_digest_and_extract_scoped_language(self):
         applied = await self.apply()
-        base = {'scope': self.scope, 'doc_ids': ['one'], 'output_language': 'de'}
+        base = {'scope': self.scope, 'output_language': 'de'}
         for wrong in ({}, {'expected_model_digest': 'wrong'}, {'expected_model_digest': ''}):
-            response = await self.client.post('extract', json={**base, **wrong})
+            response = await self.client.post('extract', json={**base, 'mode': 'documents', 'doc_ids': ['one'], **wrong})
             self.assertEqual((response.status_code, response.json()), (409, {'detail': 'model_digest_mismatch'}))
-        for mode in ('default', 'tool_graph'):
-            response = await self.client.post('extract', json={**base, 'mode': mode,
+        for mode, field in (('documents', 'doc_ids'), ('sessions', 'session_ids'), ('tool_graph', 'session_ids')):
+            response = await self.client.post('extract', json={**base, 'mode': mode, field: ['one'],
                 'expected_model_digest': applied['model_digest']})
             self.assertEqual(response.json(), {'ok': True, 'touched_doc_ids': ['one'],
                               'pipeline_run_id': f'{mode}-de', 'model_digest': applied['model_digest']})
-            for bad_doc_ids in ({}, {'doc_ids': None}):
+            other_field = 'session_ids' if field == 'doc_ids' else 'doc_ids'
+            for bad_targets in ({}, {field: None}, {other_field: ['one']}, {field: ['one'], other_field: ['one']}):
                 bad_resp = await self.client.post('extract', json={
                     'scope': self.scope, 'mode': mode, 'output_language': 'de',
-                    'expected_model_digest': applied['model_digest'], **bad_doc_ids,
+                    'expected_model_digest': applied['model_digest'], **bad_targets,
                 })
                 self.assertEqual(bad_resp.status_code, 422)
         for doc_ids_field in ({'doc_ids': None}, {'doc_ids': []}, {}):
@@ -1571,7 +1590,7 @@ class EngineAPITests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(expected_category=expected_category):
                 with patch.object(self.backend, 'extract', new_callable=AsyncMock, side_effect=exc):
                     response = await self.client.post('extract', json={
-                        'scope': self.scope, 'doc_ids': ['one'], 'expected_model_digest': applied['model_digest'],
+                        'scope': self.scope, 'mode': 'documents', 'doc_ids': ['one'], 'expected_model_digest': applied['model_digest'],
                     })
                 self.assertEqual(response.status_code, 500)
                 body = response.json()
@@ -1627,7 +1646,6 @@ class EngineAPITests(unittest.IsolatedAsyncioTestCase):
                 disconnected = True
 
             with (patch.object(real_backend, '_dataset', new_callable=AsyncMock, return_value=(user, ds_id)),
-                  patch.object(real_backend, '_find_data', new_callable=AsyncMock, return_value=None),
                   patch('cognee.infrastructure.session.get_session_manager.get_session_manager',
                         return_value=CogneeBackendTests._empty_session_manager()),
                   patch('cognee.improve', side_effect=slow_improve),
@@ -1636,7 +1654,7 @@ class EngineAPITests(unittest.IsolatedAsyncioTestCase):
                 trig = asyncio.create_task(trigger_disconnect())
                 with self.assertRaises(asyncio.CancelledError):
                     await asyncio.wait_for(client.post('extract', json={
-                        'scope': scope, 'doc_ids': ['sess-1'], 'expected_model_digest': applied['model_digest'],
+                        'scope': scope, 'mode': 'sessions', 'session_ids': ['sess-1'], 'expected_model_digest': applied['model_digest'],
                     }), timeout=3.0)
                 await trig
                 self.assertTrue(cancelled.is_set())
@@ -1647,7 +1665,7 @@ class EngineAPITests(unittest.IsolatedAsyncioTestCase):
                 started.clear()
                 cancelled.clear()
                 req_task = asyncio.create_task(client.post('extract', json={
-                    'scope': scope, 'doc_ids': ['sess-2'], 'expected_model_digest': applied['model_digest'],
+                    'scope': scope, 'mode': 'sessions', 'session_ids': ['sess-2'], 'expected_model_digest': applied['model_digest'],
                 }))
                 await asyncio.wait_for(started.wait(), timeout=2.0)
                 req_task.cancel()
@@ -1658,7 +1676,7 @@ class EngineAPITests(unittest.IsolatedAsyncioTestCase):
 
                 # 3. Follow-up extract on the same dataset immediately acquires production lock and succeeds.
                 resp = await asyncio.wait_for(client.post('extract', json={
-                    'scope': scope, 'doc_ids': ['sess-3'], 'expected_model_digest': applied['model_digest'],
+                    'scope': scope, 'mode': 'sessions', 'session_ids': ['sess-3'], 'expected_model_digest': applied['model_digest'],
                 }), timeout=2.0)
                 self.assertEqual(resp.status_code, 200)
                 self.assertEqual(resp.json()['pipeline_run_id'], 'after-cancel')

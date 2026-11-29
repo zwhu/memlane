@@ -386,6 +386,10 @@ func toolErrorMessage(err error) string {
 		return "Access denied"
 	case errors.Is(err, domain.ErrConflict), errors.Is(err, engine.ErrConflict):
 		return "Operation conflicts with an existing request"
+	case errors.Is(err, errRememberUnavailable):
+		return "Remember service unavailable"
+	case errors.Is(err, domain.ErrInboxCapacityExceeded):
+		return "Capture inbox capacity limit reached"
 	case errors.Is(err, context.DeadlineExceeded):
 		return "Operation timed out"
 	case errors.Is(err, engine.ErrUnavailable):

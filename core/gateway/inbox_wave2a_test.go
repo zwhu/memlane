@@ -69,7 +69,7 @@ func TestIngestPromptPeekAckAndNoFakeInboxID(t *testing.T) {
 	var payload inboxPayload
 	payload.Content = json.RawMessage(`{"answer":"a","question":"q"}`)
 	payload.SourceMeta.SessionID = "s-legacy"
-	payload.ExtractMode = engine.ExtractModeDefault
+	payload.ExtractMode = captureExtractDefault
 	canonical, err := json.Marshal(payload)
 	must(t, err)
 	payloadHash := digest(canonical)
@@ -323,7 +323,7 @@ func TestInboxEngineUnavailablePauseBackoffAndUserIDPassthrough(t *testing.T) {
 		Content:      json.RawMessage(`{"question":"mcp q","answer":"mcp a"}`),
 		SourceMeta:   engine.SourceMeta{SessionID: "s-mcp"},
 		EngineUserID: "mcp-user-42",
-		ExtractMode:  engine.ExtractModeDefault,
+		ExtractMode:  captureExtractDefault,
 	})
 	must(t, err)
 	_, err = store.EnqueueInboxItem(ctx, domain.CaptureInboxItem{
@@ -852,7 +852,7 @@ func TestInboxDebouncedSessionQACoalescingAndDatasetCooldown(t *testing.T) {
 	}
 	worked, err = s.Inbox().ProcessOnce(ctx)
 	must(t, err)
-	if !worked || len(fake.extract) != 1 || len(fake.extract[0].DocIDs) != 1 || fake.extract[0].DocIDs[0] != "sess-deb" {
+	if !worked || len(fake.extract) != 1 || len(fake.extract[0].SessionIDs) != 1 || fake.extract[0].SessionIDs[0] != "sess-deb" {
 		t.Fatalf("batch-threshold flush unexpected: worked=%v extracts=%+v", worked, fake.extract)
 	}
 
@@ -874,7 +874,7 @@ func TestInboxDebouncedSessionQACoalescingAndDatasetCooldown(t *testing.T) {
 	now = now.Add(11 * time.Second)
 	worked, err = s.Inbox().ProcessOnce(ctx)
 	must(t, err)
-	if !worked || len(fake.extract) != 2 || fake.extract[1].DocIDs[0] != "sess-next" {
+	if !worked || len(fake.extract) != 2 || fake.extract[1].SessionIDs[0] != "sess-next" {
 		t.Fatalf("flush after cooldown unexpected: worked=%v extracts=%+v", worked, fake.extract)
 	}
 	jobNext, err := store.GetSessionFlushJob(ctx, "ds", "sess-next")
@@ -1390,7 +1390,7 @@ func TestInboxSmartCooldownSkipsLongExtractsAndAppliesToShortExtracts(t *testing
 	var ran []string
 	eng.mu.Lock()
 	eng.extractHook = func(_ context.Context, req engine.ExtractRequest) (engine.ExtractResult, error) {
-		sid := req.DocIDs[0]
+		sid := req.SessionIDs[0]
 		ran = append(ran, sid)
 		if d := durations[sid]; d > 0 {
 			now = now.Add(d)
@@ -1843,13 +1843,13 @@ func TestInboxIdleConflictReviewLowPriorityAndIsolation(t *testing.T) {
 		gate := conflictGate
 		started := conflictStarted
 		errToReturn := nextConflictErr
-		if req.Mode == extractModeConflictReview {
+		if req.Mode == engine.ExtractModeConflictReview {
 			nextConflictErr = nil
 			conflictGate = nil
 			conflictStarted = nil
 		}
 		mu.Unlock()
-		if req.Mode == extractModeConflictReview {
+		if req.Mode == engine.ExtractModeConflictReview {
 			if started != nil {
 				close(started)
 			}
@@ -1873,7 +1873,7 @@ func TestInboxIdleConflictReviewLowPriorityAndIsolation(t *testing.T) {
 		defer mu.Unlock()
 		n := 0
 		for _, c := range calls {
-			if c.Mode == extractModeConflictReview {
+			if c.Mode == engine.ExtractModeConflictReview {
 				n++
 			}
 		}
@@ -1971,12 +1971,12 @@ func TestInboxIdleConflictReviewLowPriorityAndIsolation(t *testing.T) {
 	mu.Lock()
 	var lastCR engine.ExtractRequest
 	for _, c := range calls {
-		if c.Mode == extractModeConflictReview {
+		if c.Mode == engine.ExtractModeConflictReview {
 			lastCR = c
 		}
 	}
 	mu.Unlock()
-	if lastCR.Scope.DatasetID != "ds" || len(lastCR.DocIDs) != 0 {
+	if lastCR.Scope.DatasetID != "ds" || len(lastCR.DocIDs) != 0 || len(lastCR.SessionIDs) != 0 {
 		t.Fatalf("unexpected conflict_review request: %+v", lastCR)
 	}
 
@@ -2125,7 +2125,7 @@ func TestInboxIdleConflictReviewLowPriorityAndIsolation(t *testing.T) {
 	}
 	mu.Lock()
 	for _, c := range calls {
-		if c.Mode == extractModeConflictReview && c.Scope.DatasetID == "ds-del" {
+		if c.Mode == engine.ExtractModeConflictReview && c.Scope.DatasetID == "ds-del" {
 			mu.Unlock()
 			t.Fatalf("conflict_review ran on deleted project dataset ds-del: %+v", c)
 		}
@@ -2195,7 +2195,7 @@ func TestInboxIdleConflictReviewLowPriorityAndIsolation(t *testing.T) {
 	origHook := eng.extractHook
 	eng.mu.Lock()
 	eng.extractHook = func(ectx context.Context, req engine.ExtractRequest) (engine.ExtractResult, error) {
-		if req.Mode == extractModeConflictReview && req.Scope.DatasetID == "ds-race-del" {
+		if req.Mode == engine.ExtractModeConflictReview && req.Scope.DatasetID == "ds-race-del" {
 			_ = store.DeleteProject(context.Background(), "p-race-del")
 			return engine.ExtractResult{}, &engine.EngineError{
 				StatusCode: http.StatusNotFound,
@@ -2310,7 +2310,7 @@ func TestInboxGate1And2MultiSessionBurstAndRestartConvergence(t *testing.T) {
 
 	eng.mu.Lock()
 	eng.extractHook = func(ectx context.Context, req engine.ExtractRequest) (engine.ExtractResult, error) {
-		if req.Mode == extractModeConflictReview {
+		if req.Mode == engine.ExtractModeConflictReview {
 			extractOrderMu.Lock()
 			doneCount := len(completedSessions)
 			extractOrderMu.Unlock()
@@ -2323,8 +2323,8 @@ func TestInboxGate1And2MultiSessionBurstAndRestartConvergence(t *testing.T) {
 		activeExtracts.Add(1)
 		defer activeExtracts.Add(-1)
 		sid := ""
-		if len(req.DocIDs) > 0 {
-			sid = req.DocIDs[0]
+		if len(req.SessionIDs) > 0 {
+			sid = req.SessionIDs[0]
 		}
 		shouldBlockCancel := blockForCancel.CompareAndSwap(true, false)
 		notifyInFlight()

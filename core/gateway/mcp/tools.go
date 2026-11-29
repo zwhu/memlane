@@ -14,6 +14,8 @@ import (
 	"github.com/zwhu/memlane/core/engine"
 )
 
+var errRememberUnavailable = errors.New("remember service unavailable")
+
 type toolDefinition struct {
 	Name        string         `json:"name"`
 	Description string         `json:"description"`
@@ -210,82 +212,24 @@ func (s *Server) remember(ctx context.Context, agent domain.Agent, raw json.RawM
 		rawContent = json.RawMessage(args.Content)
 	}
 	key := deterministicRememberKey(agent.ID, receiptUser, project.DatasetID, args, canonicalForKey)
-	if svc := s.rememberService(); svc != nil {
-		return svc.Remember(ctx, RememberRequest{
-			Agent:          agent,
-			Project:        project,
-			UserID:         userID,
-			ReceiptUser:    receiptUser,
-			Kind:           args.Kind,
-			Content:        content,
-			RawContent:     rawContent,
-			SessionID:      args.SessionID,
-			MessageID:      args.MessageID,
-			IdempotencyKey: key,
-			ContextDate:    args.ContextDate,
-			Metadata:       args.Metadata,
-		})
+	svc := s.rememberService()
+	if svc == nil {
+		return nil, errRememberUnavailable
 	}
-	return s.rememberDirect(ctx, project, userID, receiptUser, key, content, args)
-}
-
-func (s *Server) rememberDirect(ctx context.Context, project domain.Project, userID, receiptUser, key string, content any, args rememberArgs) (any, error) {
-	session := args.SessionID
-	if session == "" && args.Kind != engine.IngestKindDocument {
-		session = key
-	}
-	req := engine.IngestRequest{Scope: engine.Scope{DatasetID: project.DatasetID, UserID: userID},
-		Kind: args.Kind, IdempotencyKey: key, Content: content, SourceMeta: engine.SourceMeta{
-			SessionID: session, ContextDate: args.ContextDate, ExternalMetadata: args.Metadata,
-		}}
-	payload, err := json.Marshal(req)
-	if err != nil {
-		return nil, err
-	}
-	receipt := domain.CaptureReceipt{CaptureKey: key, UserID: receiptUser, DatasetID: project.DatasetID,
-		SessionID: args.SessionID, MessageID: args.MessageID, PayloadSHA256: hash(payload), EntryType: string(args.Kind)}
-	if receipt.SessionID == "" {
-		receipt.SessionID = key
-	}
-	if receipt.MessageID == "" {
-		receipt.MessageID = key
-	}
-	unlock := s.lockRegistry()
-	if _, err := s.cfg.Store.GetProject(ctx, project.ID); err != nil {
-		unlock()
-		return nil, err
-	}
-	state, prior, err := s.cfg.Store.ReserveCaptureReceipt(ctx, receipt)
-	unlock()
-	if err != nil {
-		return nil, err
-	}
-	reply := map[string]any{"ok": true, "status": "saved", "saved": true, "idempotency_key": key, "dataset_id": project.DatasetID}
-	switch state {
-	case "saved":
-		reply["entry_id"], reply["document_id"], reply["deduplicated"] = prior.EntryID, prior.EntryID, true
-		return reply, nil
-	case "reserved":
-	default:
-		return nil, domain.ErrConflict
-	}
-	result, err := s.cfg.Engine.Ingest(ctx, req)
-	entryID := result.EntryID
-	if entryID == "" {
-		entryID = result.DocumentID
-	}
-	finalize := context.WithoutCancel(ctx)
-	if err != nil || !result.OK || strings.TrimSpace(entryID) == "" {
-		if err == nil {
-			err = engine.ErrUnavailable
-		}
-		return nil, errors.Join(err, s.cfg.Store.AbortPendingCaptureReceipt(finalize, key))
-	}
-	if err := s.cfg.Store.MarkCaptureReceiptSaved(finalize, key, entryID); err != nil {
-		return nil, err
-	}
-	reply["entry_id"], reply["document_id"], reply["deduplicated"] = entryID, result.DocumentID, result.Deduplicated
-	return reply, nil
+	return svc.Remember(ctx, RememberRequest{
+		Agent:          agent,
+		Project:        project,
+		UserID:         userID,
+		ReceiptUser:    receiptUser,
+		Kind:           args.Kind,
+		Content:        content,
+		RawContent:     rawContent,
+		SessionID:      args.SessionID,
+		MessageID:      args.MessageID,
+		IdempotencyKey: key,
+		ContextDate:    args.ContextDate,
+		Metadata:       args.Metadata,
+	})
 }
 
 func (s *Server) rememberStatus(ctx context.Context, agent domain.Agent, raw json.RawMessage) (any, error) {
@@ -295,52 +239,9 @@ func (s *Server) rememberStatus(ctx context.Context, agent domain.Agent, raw jso
 	if json.Unmarshal(raw, &args) != nil || strings.TrimSpace(args.TaskID) == "" {
 		return nil, domain.ErrInvalidArgument
 	}
-	taskID := strings.TrimSpace(args.TaskID)
-	if svc := s.rememberService(); svc != nil {
-		return svc.LookupTask(ctx, agent, taskID)
+	svc := s.rememberService()
+	if svc == nil {
+		return nil, errRememberUnavailable
 	}
-	return s.lookupTaskDirect(ctx, agent, taskID)
-}
-
-func (s *Server) lookupTaskDirect(ctx context.Context, agent domain.Agent, taskID string) (TaskStatusResult, error) {
-	item, err := s.cfg.Store.GetInboxItem(ctx, taskID)
-	if err != nil {
-		return TaskStatusResult{}, err
-	}
-	if item.AgentID != agent.ID {
-		return TaskStatusResult{}, domain.ErrForbidden
-	}
-	project, err := s.cfg.Store.GetProject(ctx, item.ProjectID)
-	if err != nil {
-		return TaskStatusResult{}, domain.ErrForbidden
-	}
-	if protected(project) {
-		return TaskStatusResult{}, domain.ErrForbidden
-	}
-	acl, err := s.cfg.Store.EvaluateProjectACL(ctx, project.ID, agent.ID)
-	if err != nil {
-		return TaskStatusResult{}, err
-	}
-	if acl.Access != domain.AccessRead && acl.Access != domain.AccessMaintain {
-		return TaskStatusResult{}, domain.ErrForbidden
-	}
-	var entryID string
-	if item.CaptureKey != "" {
-		if receipt, err := s.cfg.Store.GetCaptureReceipt(ctx, item.CaptureKey); err == nil {
-			entryID = receipt.EntryID
-		}
-	}
-	return TaskStatusResult{
-		OK:             true,
-		TaskID:         item.ID,
-		ProjectID:      item.ProjectID,
-		DatasetID:      item.DatasetID,
-		Status:         item.Status,
-		Saved:          item.Status == "succeeded",
-		EntryID:        entryID,
-		DocumentID:     entryID,
-		IdempotencyKey: item.CaptureKey,
-		LastError:      item.LastError,
-		UpdatedAt:      item.UpdatedAt,
-	}, nil
+	return svc.LookupTask(ctx, agent, strings.TrimSpace(args.TaskID))
 }

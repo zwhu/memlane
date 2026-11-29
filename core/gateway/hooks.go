@@ -353,12 +353,22 @@ func (s *Server) hookProject(ctx context.Context, scope hookScope, agentID strin
 	}
 }
 
+// captureExtractMode is the persisted inbox policy. Default tasks resolve
+// their extraction target from the stored ingest kind.
+type captureExtractMode string
+
+const (
+	captureExtractDefault        captureExtractMode = "default"
+	captureExtractToolGraph      captureExtractMode = "tool_graph"
+	captureExtractConflictReview captureExtractMode = "conflict_review"
+)
+
 type inboxPayload struct {
 	Content        json.RawMessage    `json:"content"`
 	SourceMeta     engine.SourceMeta  `json:"source_meta"`
 	UserID         string             `json:"user_id"`
 	EngineUserID   string             `json:"engine_user_id,omitempty"`
-	ExtractMode    engine.ExtractMode `json:"extract_mode"`
+	ExtractMode    captureExtractMode `json:"extract_mode"`
 	IdempotencyKey string             `json:"idempotency_key,omitempty"`
 }
 
@@ -506,7 +516,7 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Age
 	}
 	req.SourceMeta.SessionID = req.SessionID
 	if req.ExtractMode == "" {
-		req.ExtractMode = engine.ExtractModeDefault
+		req.ExtractMode = captureExtractDefault
 	}
 	requestKey := req.CaptureKey
 	if requestKey == "" {
@@ -548,10 +558,7 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Age
 			SessionID: req.SessionID, MessageID: req.MessageID, CaptureKey: captureKey,
 			Kind: string(req.Kind), PayloadJSON: string(encoded),
 		},
-		Limits: domain.CaptureLimits{
-			MaxPendingItems: s.cfg.InboxMaxPendingItems,
-			MaxPendingBytes: s.cfg.InboxMaxPendingBytes,
-		},
+		Limits: s.captureLimits(),
 	}
 	if explicitSession != "" {
 		enqueueInput.SessionBinding = &domain.SessionBinding{
@@ -623,6 +630,13 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Age
 		}
 	}
 	writeJSON(w, status, response)
+}
+
+func (s *Server) captureLimits() domain.CaptureLimits {
+	return domain.CaptureLimits{
+		MaxPendingItems: s.cfg.InboxMaxPendingItems,
+		MaxPendingBytes: s.cfg.InboxMaxPendingBytes,
+	}
 }
 
 func sessionBindingKey(agentID, sessionID string) string {
