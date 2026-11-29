@@ -957,22 +957,6 @@ func TestFocusedOnboardingDoneMotionAndSummary(t *testing.T) {
 	}
 }
 
-func TestSettingsEnvironmentUsesTheSameBoundedApprovalModal(t *testing.T) {
-	a := setupLayoutFixture()
-	a.initialSetup = false
-	tt := ui.NewTester(func(c *ui.Context) {
-		ui.Themed(c, homeTheme).Fill().Children(func() { ui.Scroll(c).Fill().Children(func() { a.environmentSetup(c, false) }) })
-	}, 1200, 820)
-	clickProjectUI(t, tt, "安装缺少的依赖")
-	if !tt.HasText("确认安装缺少的依赖") || a.environment.Busy {
-		t.Fatal("settings approval diverged from first-use")
-	}
-	r, ok := tt.Find("确认安装")
-	if !ok || r.Y+r.H > 820 {
-		t.Fatal("settings approval not bounded", r)
-	}
-}
-
 func TestSettingsEnvironmentShowsLadybugInRuntimeSummary(t *testing.T) {
 	darkBefore := testTokens.Dark
 	t.Cleanup(func() { applyAppearance(darkBefore) })

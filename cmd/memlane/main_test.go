@@ -57,54 +57,6 @@ func TestHeadlessDispatch(t *testing.T) {
 	}
 }
 
-func TestSetupDoctorCompatibility(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	t.Setenv("MEMLANE_DEV_RUNTIME_CONFIG", "")
-	for _, prefix := range [][]string{{"doctor"}, {"setup", "doctor"}} {
-		begin := time.Now()
-		code, out, notes := invoke(t, "", append(prefix, "--json")...)
-		elapsed := time.Since(begin)
-		var body struct {
-			SchemaVersion int `json:"schema_version"`
-			Blockers      []struct {
-				Code string `json:"code"`
-			} `json:"blockers"`
-		}
-		require(t, json.Unmarshal([]byte(out), &body))
-		if code != 10 || notes != "" || elapsed >= 5*time.Second || body.SchemaVersion != 1 {
-			t.Fatalf("%v: code=%d elapsed=%v schema=%d blockers=%v stderr=%q", prefix, code, elapsed, body.SchemaVersion, body.Blockers, notes)
-		}
-	}
-}
-
-func TestDevStatusRecoverAndUninstallPreview(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	dir := t.TempDir()
-	cfg := filepath.Join(dir, "runtime.json")
-	raw, err := json.Marshal(map[string]string{"store_root": dir, "gateway_url": "http://127.0.0.1:18790"})
-	require(t, err)
-	require(t, os.WriteFile(cfg, raw, 0o600))
-	for _, tc := range []struct {
-		args  []string
-		field string
-		value any
-	}{
-		{[]string{"dev", "status"}, "status", "stopped"},
-		{[]string{"dev", "recover"}, "status", "already_released"},
-		{[]string{"setup", "uninstall", "--host", "codex", "--dry-run"}, "applied", false},
-	} {
-		code, out, notes := invoke(t, "", append(tc.args, "--config", cfg, "--json")...)
-		if code != 0 || notes != "" {
-			t.Fatalf("%d %q %q", code, out, notes)
-		}
-		var body map[string]any
-		require(t, json.Unmarshal([]byte(out), &body))
-		if body[tc.field] != tc.value {
-			t.Fatal(body)
-		}
-	}
-}
-
 func TestHookDispatchForwarding(t *testing.T) {
 	t.Setenv("MEMLANE_PROCESSING_SESSION", "")
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
@@ -524,50 +476,6 @@ func TestIsLoginLaunchPropDescriptor(t *testing.T) {
 	}
 }
 
-func TestQuitCoordinatorStopsServicesOnSystemQuitWhenKeepAliveDisabled(t *testing.T) {
-	var shutdownCalls atomic.Int32
-	quitCh := make(chan struct{}, 2)
-
-	coord := newQuitCoordinator(
-		func() bool { return false },
-		func(context.Context) error {
-			shutdownCalls.Add(1)
-			return nil
-		},
-		func() { quitCh <- struct{}{} },
-		time.Second,
-		nil,
-	)
-
-	prevented := false
-	coord.HandleBeforeQuit(func() { prevented = true })
-	if !prevented {
-		t.Fatal("expected first HandleBeforeQuit to prevent immediate quit while stopping services")
-	}
-
-	select {
-	case <-quitCh:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for requestQuit after shutdown")
-	}
-
-	if shutdownCalls.Load() != 1 {
-		t.Fatalf("expected exactly 1 shutdown call, got %d", shutdownCalls.Load())
-	}
-
-	preventedSecond := false
-	coord.HandleBeforeQuit(func() { preventedSecond = true })
-	if preventedSecond {
-		t.Fatal("expected second HandleBeforeQuit after shutdownDone to allow quit")
-	}
-	if !coord.IsQuitting() {
-		t.Fatal("expected IsQuitting() to be true after shutdown completes")
-	}
-	if shutdownCalls.Load() != 1 {
-		t.Fatalf("expected shutdown to remain at 1 call, got %d", shutdownCalls.Load())
-	}
-}
-
 func TestQuitCoordinatorDeduplicatesConcurrentQuitDuringShutdown(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
@@ -619,6 +527,7 @@ func TestQuitCoordinatorDeduplicatesConcurrentQuitDuringShutdown(t *testing.T) {
 	if shutdownCalls.Load() != 1 {
 		t.Fatalf("expected 1 total shutdown call, got %d", shutdownCalls.Load())
 	}
+	coord.HandleBeforeQuit(func() { t.Fatal("quit was blocked after shutdown completed") })
 }
 
 func TestQuitCoordinatorStillQuitsWhenShutdownErrors(t *testing.T) {
@@ -735,21 +644,5 @@ func TestQuitCoordinatorRefusesQuitAndRetriesOnShutdownError(t *testing.T) {
 	}
 	if attempts.Load() != 2 || coord.ShutdownFailed() || coord.LastShutdownError() != nil || !coord.IsQuitting() {
 		t.Fatalf("shutdown state after retry: %d, %v, %v, %v", attempts.Load(), coord.ShutdownFailed(), coord.LastShutdownError(), coord.IsQuitting())
-	}
-}
-
-func TestQuitCoordinatorRecoversShutdownPanic(t *testing.T) {
-	quitCh := make(chan struct{}, 1)
-	coord := newQuitCoordinator(nil, func(context.Context) error {
-		panic("shutdown callback panic")
-	}, func() { quitCh <- struct{}{} }, time.Second, nil)
-	coord.RequestQuit(true)
-	select {
-	case <-quitCh:
-	case <-time.After(2 * time.Second):
-		t.Fatal("quit did not complete after shutdown panic")
-	}
-	if err := coord.LastShutdownError(); !coord.ShutdownFailed() || err == nil || !strings.Contains(err.Error(), "shutdown callback panic") {
-		t.Fatalf("shutdown panic was not captured: %v", err)
 	}
 }

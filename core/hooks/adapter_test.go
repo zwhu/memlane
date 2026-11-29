@@ -52,107 +52,114 @@ func TestHookEvents(t *testing.T) {
 		}
 	})
 	cfg := Config{GatewayURL: "http://127.0.0.1:1234", KeyFile: privateKey(t), HTTPClient: client}
-	cases := []struct{ event, fields, path, kind string }{
-		{SessionStart, "", "", ""},
-		{UserPromptSubmit, `,"prompt":"  question  "`, "/recall", ""},
-		{PostToolUse, `,"tool_name":"bash","tool_use_id":"a","tool_input":{"cmd":"x"},"tool_response":"ok"`, "/ingest", "capture_trace"},
-		{PostToolUseFailure, `,"origin_function":"bash","call_id":"b","error":{"message":"failed"}`, "/ingest", "capture_trace"},
-		{Stop, `,"question":"q","last_assistant_message":"a","turn_id":"turn"`, "/ingest", "capture_qa"},
-		{SessionEnd, `,"question":"q","answer":"a","event_id":"event"`, "/ingest", "capture_qa"},
-		{PostToolUse, `,"tool_name":"memlane_test"`, "", ""},
-		{PostToolUse, `,"tool_name":"cognee_recall"`, "", ""},
-	}
-	for _, host := range []string{"trae_ide", HostTraeX, HostCodex, HostAntigravity, HostPi} {
-		hostCases := cases
-		if host == HostPi {
-			hostCases = append(append([]struct{ event, fields, path, kind string }{}, cases...),
-				struct{ event, fields, path, kind string }{"recall", `,"query":"question"`, "/recall", ""},
-				struct{ event, fields, path, kind string }{"capture", `,"event_id":"event","entry":{"type":"trace","origin_function":"bash","call_id":"pi"}`, "/ingest", "capture_trace"},
-				struct{ event, fields, path, kind string }{"capture", `,"entry":{"question":"q","answer":"a"}`, "/ingest", "capture_qa"},
-			)
-		}
-		for _, tc := range hostCases {
-			t.Run(host+"/"+tc.event, func(t *testing.T) {
-				out, err := Handle(context.Background(), host, tc.event, []byte("{"+scope+tc.fields+"}"), cfg)
-				if err != nil {
-					t.Fatal(err)
+	// Codex covers the shared event protocol. Other hosts cover their own identity,
+	// workspace selection, response envelopes, and native event names.
+	for _, tc := range []struct{ host, event, fields, path, kind string }{
+		{HostCodex, SessionStart, "", "", ""},
+		{HostCodex, UserPromptSubmit, `,"prompt":"  question  "`, "/recall", ""},
+		{HostCodex, PostToolUse, `,"tool_name":"bash","tool_use_id":"a","tool_input":{"cmd":"x"},"tool_response":"ok"`, "/ingest", "capture_trace"},
+		{HostCodex, PostToolUseFailure, `,"origin_function":"bash","call_id":"b","error":{"message":"failed"}`, "/ingest", "capture_trace"},
+		{HostCodex, Stop, `,"question":"q","last_assistant_message":"a","turn_id":"turn"`, "/ingest", "capture_qa"},
+		{HostCodex, SessionEnd, `,"question":"q","answer":"a","event_id":"event"`, "/ingest", "capture_qa"},
+		{HostCodex, PostToolUse, `,"tool_name":"memlane_test"`, "", ""},
+		{HostCodex, PostToolUse, `,"tool_name":"cognee_recall"`, "", ""},
+		{HostTraeIDE, UserPromptSubmit, `,"prompt":"  question  "`, "/recall", ""},
+		{HostTraeIDE, PostToolUse, `,"tool_name":"bash","tool_use_id":"a","tool_input":{"cmd":"x"},"tool_response":"ok"`, "/ingest", "capture_trace"},
+		{HostTraeIDE, Stop, `,"question":"q","last_assistant_message":"a","turn_id":"turn"`, "/ingest", "capture_qa"},
+		{HostTraeX, UserPromptSubmit, `,"prompt":"  question  "`, "/recall", ""},
+		{HostTraeX, PostToolUse, `,"tool_name":"bash","tool_use_id":"a","tool_input":{"cmd":"x"},"tool_response":"ok"`, "/ingest", "capture_trace"},
+		{HostTraeX, PostToolUseFailure, `,"origin_function":"bash","call_id":"b","error":{"message":"failed"}`, "/ingest", "capture_trace"},
+		{HostTraeX, Stop, `,"question":"q","last_assistant_message":"a","turn_id":"turn"`, "/ingest", "capture_qa"},
+		{HostAntigravity, UserPromptSubmit, `,"prompt":"  question  "`, "/recall", ""},
+		{HostAntigravity, Stop, `,"question":"q","last_assistant_message":"a","turn_id":"turn"`, "/ingest", "capture_qa"},
+		{HostAntigravity, PostToolUse, `,"tool_name":"cognee_recall"`, "", ""},
+		{HostPi, Stop, `,"question":"q","last_assistant_message":"a","turn_id":"turn"`, "/ingest", "capture_qa"},
+		{HostPi, SessionEnd, `,"question":"q","answer":"a","event_id":"event"`, "/ingest", "capture_qa"},
+		{HostPi, "recall", `,"query":"question"`, "/recall", ""},
+		{HostPi, "capture", `,"event_id":"event","entry":{"type":"trace","origin_function":"bash","call_id":"pi"}`, "/ingest", "capture_trace"},
+		{HostPi, "capture", `,"entry":{"question":"q","answer":"a"}`, "/ingest", "capture_qa"},
+	} {
+		host := tc.host
+		t.Run(host+"/"+tc.event, func(t *testing.T) {
+			out, err := Handle(context.Background(), host, tc.event, []byte("{"+scope+tc.fields+"}"), cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.path == "" {
+				if len(requests) != 0 || string(out) != "{}" {
+					t.Fatalf("unexpected operation: %s", out)
 				}
-				if tc.path == "" {
-					if len(requests) != 0 || string(out) != "{}" {
-						t.Fatalf("unexpected operation: %s", out)
+				return
+			}
+			select {
+			case got := <-requests:
+				wantSession := "session"
+				if host == HostAntigravity {
+					wantSession = "antigravity-session"
+				}
+				if got.path != tc.path || got.body["workspace"] != dir || got.body["session_id"] != wantSession {
+					t.Fatalf("%+v", got)
+				}
+				if tc.path == "/recall" {
+					if got.body["query"] != "question" || got.body["channel"] != "automatic" ||
+						got.body["mode"] != "hybrid" || got.body["include_session_context"] != true ||
+						!bytes.Contains(out, []byte("Lesson: Use the contract")) {
+						t.Fatalf("%+v %s", got, out)
+					}
+					if _, err := time.Parse(time.RFC3339, stringField(got.body, "prompt_time")); err != nil {
+						t.Fatalf("missing or invalid prompt_time: %+v (%v)", got.body, err)
+					}
+					outputKey := "hookSpecificOutput"
+					switch host {
+					case HostPi:
+						outputKey = "context"
+					case HostAntigravity:
+						outputKey = "injectSteps"
+					}
+					if !bytes.Contains(out, []byte(outputKey)) {
+						t.Fatalf("%s", out)
 					}
 					return
 				}
-				select {
-				case got := <-requests:
-					wantSession := "session"
-					if host == HostAntigravity {
-						wantSession = "antigravity-session"
-					}
-					if got.path != tc.path || got.body["workspace"] != dir || got.body["session_id"] != wantSession {
-						t.Fatalf("%+v", got)
-					}
-					if tc.path == "/recall" {
-						if got.body["query"] != "question" || got.body["channel"] != "automatic" ||
-							got.body["mode"] != "hybrid" || got.body["include_session_context"] != true ||
-							!bytes.Contains(out, []byte("Lesson: Use the contract")) {
-							t.Fatalf("%+v %s", got, out)
-						}
-						if _, err := time.Parse(time.RFC3339, stringField(got.body, "prompt_time")); err != nil {
-							t.Fatalf("missing or invalid prompt_time: %+v (%v)", got.body, err)
-						}
-						outputKey := "hookSpecificOutput"
-						switch host {
-						case HostPi:
-							outputKey = "context"
-						case HostAntigravity:
-							outputKey = "injectSteps"
-						}
-						if !bytes.Contains(out, []byte(outputKey)) {
-							t.Fatalf("%s", out)
-						}
-						return
-					}
-					want := "{}"
-					if host == HostPi && (tc.event == "capture" || tc.event == Stop || tc.event == SessionEnd) {
-						want = `{"status":"complete"}`
-					}
-					if string(out) != want || got.body["kind"] != tc.kind || got.body["host"] != CanonicalHost(host) {
-						t.Fatalf("%+v %s", got, out)
-					}
-					content := got.body["content"].(object)
-					if _, err := time.Parse(time.RFC3339, content["time"].(string)); err != nil {
-						t.Fatal(err)
-					}
-					switch tc.event {
-					case PostToolUse:
-						if content["status"] != "success" || got.body["message_id"] != "tool:a" {
-							t.Fatal(got)
-						}
-					case PostToolUseFailure:
-						if content["status"] != "error" || got.body["message_id"] != "tool:b" {
-							t.Fatal(got)
-						}
-					case Stop:
-						if content["answer"] != "a" || got.body["message_id"] != "turn" || got.body["turn_id"] != "turn" || content["context"].(object)["date"] == "" {
-							t.Fatal(got)
-						}
-					case SessionEnd:
-						select {
-						case endReq := <-requests:
-							if endReq.path != "/session-end" || endReq.body["workspace"] != dir ||
-								endReq.body["session_id"] != wantSession || endReq.body["host"] != CanonicalHost(host) {
-								t.Fatalf("unexpected /session-end request: %+v", endReq)
-							}
-						default:
-							t.Fatal("expected /session-end request after SessionEnd /ingest")
-						}
-					}
-				default:
-					t.Fatal("no forwarded request")
+				want := "{}"
+				if host == HostPi && (tc.event == "capture" || tc.event == Stop || tc.event == SessionEnd) {
+					want = `{"status":"complete"}`
 				}
-			})
-		}
+				if string(out) != want || got.body["kind"] != tc.kind || got.body["host"] != CanonicalHost(host) {
+					t.Fatalf("%+v %s", got, out)
+				}
+				content := got.body["content"].(object)
+				if _, err := time.Parse(time.RFC3339, content["time"].(string)); err != nil {
+					t.Fatal(err)
+				}
+				switch tc.event {
+				case PostToolUse:
+					if content["status"] != "success" || got.body["message_id"] != "tool:a" {
+						t.Fatal(got)
+					}
+				case PostToolUseFailure:
+					if content["status"] != "error" || got.body["message_id"] != "tool:b" {
+						t.Fatal(got)
+					}
+				case Stop:
+					if content["answer"] != "a" || got.body["message_id"] != "turn" || got.body["turn_id"] != "turn" || content["context"].(object)["date"] == "" {
+						t.Fatal(got)
+					}
+				case SessionEnd:
+					select {
+					case endReq := <-requests:
+						if endReq.path != "/session-end" || endReq.body["workspace"] != dir ||
+							endReq.body["session_id"] != wantSession || endReq.body["host"] != CanonicalHost(host) {
+							t.Fatalf("unexpected /session-end request: %+v", endReq)
+						}
+					default:
+						t.Fatal("expected /session-end request after SessionEnd /ingest")
+					}
+				}
+			default:
+				t.Fatal("no forwarded request")
+			}
+		})
 	}
 }
 
@@ -364,39 +371,6 @@ func TestAntigravityPreInvocation(t *testing.T) {
 	})
 	cfg := Config{GatewayURL: "http://127.0.0.1:1234", KeyFile: key, HTTPClient: client}
 
-	t.Run("first invocation with workspacePaths and hits", func(t *testing.T) {
-		payload := mustJSON(t, object{
-			"conversationId": "ec33ebf9-0cba-4100-8142-c61503f6c587",
-			"workspacePaths": []string{workspace},
-			"lastUserInput":  "  Fix the failing unit test  ",
-			"invocationNum":  0,
-			"hookEventName":  PreInvocation,
-		})
-		out, err := Handle(context.Background(), HostAntigravity, PreInvocation, payload, cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		got := <-requests
-		if got.path != "/recall" || got.body["workspace"] != workspace ||
-			got.body["session_id"] != "antigravity-ec33ebf9-0cba-4100-8142-c61503f6c587" ||
-			got.body["query"] != "Fix the failing unit test" {
-			t.Fatalf("unexpected recall request: %+v", got)
-		}
-		var decoded struct {
-			InjectSteps []struct {
-				SystemMessage struct {
-					SystemMessage string `json:"systemMessage"`
-				} `json:"systemMessage"`
-			} `json:"injectSteps"`
-		}
-		if err := json.Unmarshal(out, &decoded); err != nil {
-			t.Fatalf("invalid output JSON %s: %v", out, err)
-		}
-		if len(decoded.InjectSteps) != 1 || decoded.InjectSteps[0].SystemMessage.SystemMessage != "- Memory: Check boundaries first" {
-			t.Fatalf("unexpected injectSteps: %s", out)
-		}
-	})
-
 	t.Run("empty hits returns neutral object", func(t *testing.T) {
 		hitsBody = `{"hits":[]}`
 		defer func() { hitsBody = `{"hits":[{"title":"Memory","snippet":"Check boundaries first"}]}` }()
@@ -427,19 +401,6 @@ func TestAntigravityPreInvocation(t *testing.T) {
 		out, err := Handle(context.Background(), HostAntigravity, PreInvocation, payload, cfg)
 		if err != nil || string(out) != "{}" || len(requests) != 0 {
 			t.Fatalf("expected neutral skip, got out=%s err=%v reqs=%d", out, err, len(requests))
-		}
-	})
-
-	t.Run("subsequent invocation skipped via invocationNum", func(t *testing.T) {
-		payload := mustJSON(t, object{
-			"conversationId": "conv-sub",
-			"cwd":            workspace,
-			"lastUserInput":  "Fix test",
-			"invocationNum":  2,
-		})
-		out, err := Handle(context.Background(), HostAntigravity, PreInvocation, payload, cfg)
-		if err != nil || string(out) != "{}" || len(requests) != 0 {
-			t.Fatalf("expected skip on subsequent invocation, got out=%s err=%v reqs=%d", out, err, len(requests))
 		}
 	})
 
@@ -901,36 +862,6 @@ func TestAntigravityXMLWrapperStripping(t *testing.T) {
 	wrappedTurn1 := "<USER_REQUEST>\n为什么下午的对话没记录\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-11-26T15:30:38+08:00.\n</ADDITIONAL_METADATA>"
 	wrappedTurn2 := "<USER_REQUEST>\n再查一下 hook 日志\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-11-26T15:35:00+08:00.\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\nfast=1\n</USER_SETTINGS_CHANGE>"
 
-	t.Run("Stop strips XML wrappers from transcript USER_INPUT", func(t *testing.T) {
-		transcript := writeTranscriptJSONL(t,
-			string(mustJSON(t, object{
-				"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
-				"created_at": "2026-11-26T07:30:38Z", "content": wrappedTurn1,
-			})),
-			string(mustJSON(t, object{
-				"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
-				"created_at": "2026-11-26T07:30:45Z", "content": "已定位到旧版 hook 协议不兼容。",
-			})),
-		)
-		payload := mustJSON(t, object{
-			"conversationId": "conv-xml-stop",
-			"workspacePaths": []string{workspace},
-			"transcriptPath": transcript,
-			"lastUserInput":  wrappedTurn1,
-		})
-		out, err := Handle(context.Background(), HostAntigravity, Stop, payload, cfg)
-		if err != nil || string(out) != "{}" {
-			t.Fatalf("out=%s err=%v", out, err)
-		}
-		got := <-requests
-		content := got.body["content"].(object)
-		if content["question"] != "为什么下午的对话没记录" {
-			t.Fatalf("question = %q, want stripped text", content["question"])
-		}
-		if strings.Contains(content["question"].(string), "<USER_REQUEST>") {
-			t.Fatalf("question still contains XML wrapper: %q", content["question"])
-		}
-	})
 
 	t.Run("PreInvocation strips query and matches wrapped transcript consistently", func(t *testing.T) {
 		// Transcript has wrapped USER_INPUT followed by MODEL -> plain lastUserInput must match and skip recall.

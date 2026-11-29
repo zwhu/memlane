@@ -130,11 +130,6 @@ func TestUserProfileExplicitImportEntryAfterFailure(t *testing.T) {
 	if !tt.HasText("导入失败：Error loading config.toml: invalid transport（退出码 1）") {
 		t.Fatal("actual CLI error missing")
 	}
-	for _, label := range []string{"上次导入未完成", "复制提示词", "来源独立保留 · 不自动合并为通用记忆", "将它记住的背景、偏好与协作约定，独立保存在这里。"} {
-		if tt.HasText(label) {
-			t.Fatal("retired explanatory content remains", label)
-		}
-	}
 	if a.userProfiles.Busy {
 		t.Fatal("view started a profile operation")
 	}

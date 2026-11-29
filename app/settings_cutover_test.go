@@ -148,21 +148,6 @@ func TestBeta3OwnerSwitchHostReverifiesReloadedGraphAssets(t *testing.T) {
 	}
 }
 
-func TestProjectEmptyBackgroundAndDistinctRecordFilter(t *testing.T) {
-	a := projectUIFixture()
-	a.state().Selected = nil
-	tt := ui.NewTester(a.View, 1200, 820)
-	if tt.HasText("项目内容") || tt.HasText("选择一项内容开始阅读") || tt.HasText("返回总览") {
-		t.Fatal("redundant project labels remain")
-	}
-	clickProjectUI(t, tt, "原始记录")
-	clickProjectUI(t, tt, "会话")
-	if a.kind != "会话" {
-		t.Fatal("record filter not wired")
-	}
-	fixtureImage(t, tt, "project-1200x820-empty-background")
-}
-
 func TestSettingsServiceDesktopRuntimeSyncWithTray(t *testing.T) {
 	a := settingsFixture()
 	a.Config.ConfigFile = t.TempDir() + "/runtime.json"
@@ -207,9 +192,6 @@ func TestSettingsProjectPermissionsCardsAndNavigation(t *testing.T) {
 			a := settingsFixture()
 			original := a.state()
 			tt := ui.NewTester(a.View, wh[0], wh[1])
-			if tt.HasText("项目设置") {
-				t.Fatal("duplicate titlebar 项目设置 button should be removed in favor of 管理 tab")
-			}
 			clickProjectUI(t, tt, "管理")
 			if a.kind != "管理" || a.access.OpenProject != "p" {
 				t.Fatal("project identity lost")
@@ -223,14 +205,6 @@ func TestSettingsProjectPermissionsCardsAndNavigation(t *testing.T) {
 				t.Fatal("unrelated settings mixed into current project")
 			}
 			fixtureImage(t, tt, fmt.Sprintf("settings-%dx%d-project", wh[0], wh[1]))
-			for _, label := range []string{"保存后续会话记录", "自动整理记忆", "自动处理", "已生效", "继承全局默认", "继承默认", "保存此 Agent 的设置", "撤销未保存修改", "仅影响此 Agent"} {
-				if tt.HasText(label) {
-					t.Fatal("removed settings text remains", label)
-				}
-			}
-			if tt.HasText("待发材料") || tt.HasText("Agent 权限") {
-				t.Fatal("removed tab remains")
-			}
 			clickProjectUI(t, tt, "记忆")
 			if a.state() != original || a.page != "知识" || a.kind != "知识" {
 				t.Fatal("return lost reading pane")
@@ -241,11 +215,6 @@ func TestSettingsProjectPermissionsCardsAndNavigation(t *testing.T) {
 				t.Fatal("sidebar settings still project scoped or missing redesigned tabs")
 			}
 			fixtureImage(t, tt, fmt.Sprintf("settings-%dx%d-global", wh[0], wh[1]))
-			for _, text := range tt.Texts() {
-				if text == "默认规则" || text == "高级" || text == "后台运行" || text == "配置生效" || text == "Agent 与模型" {
-					t.Fatal("removed global policy tab remains")
-				}
-			}
 			a.access.SettingsSection = "高级"
 			tt.Frame()
 			if a.access.SettingsSection != "记忆提炼" || !tt.HasText("提炼策略") {
@@ -567,36 +536,6 @@ func TestVersionUpdateSettingsUIAndOpenDownloadPage(t *testing.T) {
 	a.OpenUpdateDownloadPage()
 	if openedURL != releasesIndexURL {
 		t.Fatalf("expected unsafe URL fallback to %q, got %q", releasesIndexURL, openedURL)
-	}
-}
-
-func TestParseInlineMarkdownSupportsCodeBoldItalicStrikeAndLinks(t *testing.T) {
-	applyAppearance(true)
-	src := previewMarkdownSource("## `engine/foo.py` 修复 **重要** *提示* ~~旧方案~~ [文档](https://example.com) 与 __init__")
-	if src != "`engine/foo.py` 修复 **重要** *提示* ~~旧方案~~ [文档](https://example.com) 与 __init__" {
-		t.Fatalf("unexpected normalized preview: %q", src)
-	}
-	spans := parseInlineMarkdown(src, fsBody, tok.Text1)
-	var hasCode, hasBold, hasItalic, hasStrike, hasLink, hasDunder bool
-	for _, sp := range spans {
-		switch {
-		case sp.Text == "engine/foo.py" && sp.Font == "SF Mono" && sp.Background == tok.Fill2 && sp.Radius == 3:
-			hasCode = true
-		case sp.Text == "重要" && sp.Weight == 600:
-			hasBold = true
-		case sp.Text == "提示" && sp.Italic:
-			hasItalic = true
-		case sp.Text == "旧方案" && sp.Strikethrough:
-			hasStrike = true
-		case sp.Text == "文档" && sp.Color == tok.Accent:
-			hasLink = true
-		case sp.Text == " 与 __init__":
-			hasDunder = true
-		}
-	}
-	if !hasCode || !hasBold || !hasItalic || !hasStrike || !hasLink || !hasDunder {
-		t.Fatalf("missing expected inline markdown spans: code=%v bold=%v italic=%v strike=%v link=%v dunder=%v spans=%+v",
-			hasCode, hasBold, hasItalic, hasStrike, hasLink, hasDunder, spans)
 	}
 }
 

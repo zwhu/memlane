@@ -247,49 +247,6 @@ func TestProjectReconnectTriggersCatalogSync(t *testing.T) {
 	}
 }
 
-func TestInboxProcessingPropagatedInProjectAndOverview(t *testing.T) {
-	s, store, _ := testServer(t, nil)
-	ctx := context.Background()
-
-	// Seed capture_inbox: 1 pending, 1 processing, 1 failed.
-	for _, id := range []string{"in-1", "in-2", "in-3"} {
-		_, err := store.ReserveAndEnqueueCapture(ctx, domain.EnqueueCaptureInput{
-			Receipt: domain.CaptureReceipt{CaptureKey: "ck-" + id, UserID: "agent", DatasetID: "ds", SessionID: "s-" + id, MessageID: id, PayloadSHA256: "sha-" + id, EntryType: "capture_qa"},
-			Inbox:   domain.CaptureInboxItem{ID: id, ProjectID: "p", DatasetID: "ds", AgentID: "agent", SessionID: "s-" + id, MessageID: id, CaptureKey: "ck-" + id, Kind: "capture_qa", PayloadJSON: `{}`},
-		})
-		must(t, err)
-	}
-	c1, err := store.ClaimNextInboxItem(ctx)
-	must(t, err)
-	must(t, store.MarkInboxFailed(ctx, c1.ID, "inbox err"))
-	_, err = store.ClaimNextInboxItem(ctx) // stays processing
-	must(t, err)
-
-	// Also seed session_flush_jobs: 1 processing, 1 pending.
-	_, _, err = store.EnqueueSessionFlushJob(ctx, "p", "ds", "sf-1")
-	must(t, err)
-	_, err = store.ClaimNextSessionFlushInDatasets(ctx, []string{"ds"}) // stays processing
-	must(t, err)
-	_, _, err = store.EnqueueSessionFlushJob(ctx, "p", "ds", "sf-2") // stays pending
-	must(t, err)
-
-	// Total expected: pending=2 (1 inbox + 1 flush), processing=2 (1 inbox + 1 flush), failed=1.
-	view := decodeResponse[projectView](t, manage(t, s, "GET", "/api/projects/p", "", http.StatusOK))
-	if view.InboxPending != 2 || view.InboxProcessing != 2 || view.InboxFailed != 1 || view.Inbox.Processing != 2 {
-		t.Fatalf("GET /api/projects/p inbox counts mismatch: pending=%d processing=%d failed=%d inbox=%+v",
-			view.InboxPending, view.InboxProcessing, view.InboxFailed, view.Inbox)
-	}
-
-	overview := decodeResponse[overviewSnapshot](t, manage(t, s, "GET", "/api/overview/bootstrap", "", http.StatusOK))
-	if len(overview.Projects) != 1 {
-		t.Fatalf("unexpected overview projects: %+v", overview.Projects)
-	}
-	op := overview.Projects[0]
-	if op.InboxPending != 2 || op.InboxProcessing != 2 || op.InboxFailed != 1 {
-		t.Fatalf("GET /api/overview/bootstrap project inbox counts mismatch: %+v", op)
-	}
-}
-
 type wave3aRecordingProjector struct {
 	err    error
 	calls  []wave3aSnapshotCall

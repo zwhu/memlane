@@ -40,6 +40,12 @@ func (body smokeJSON) field(t *testing.T, key string, want any) {
 	}
 }
 
+func (body smokeJSON) cliHeader(t *testing.T, code int) {
+	t.Helper()
+	body.field(t, "schema_version", float64(1))
+	body.field(t, "exit_code", float64(code))
+}
+
 func (body smokeJSON) object(t *testing.T, key string) smokeJSON {
 	t.Helper()
 	value, ok := body[key].(map[string]any)
@@ -184,8 +190,7 @@ func TestReleaseContractSmoke(t *testing.T) {
 
 	t.Run("version", func(t *testing.T) {
 		body := scenario(t).json(t, 0, nil, "version", "--json")
-		body.field(t, "schema_version", float64(1))
-		body.field(t, "exit_code", float64(0))
+		body.cliHeader(t, 0)
 		body.object(t, "capabilities")
 		app := body.object(t, "app")
 		want := os.Getenv("MEMLANE_RELEASE_SMOKE_VERSION")
@@ -206,6 +211,12 @@ func TestReleaseContractSmoke(t *testing.T) {
 	t.Run("cold-doctor", func(t *testing.T) {
 		for _, args := range [][]string{{"doctor", "--json"}, {"setup", "doctor", "--json"}} {
 			body := scenario(t).jsonWithin(t, 5*time.Second, 10, nil, args...)
+			body.cliHeader(t, 10)
+			body.field(t, "command", "doctor")
+			items, _ := body.object(t, "components")["items"].([]any)
+			if len(items) != 5 {
+				t.Fatalf("doctor returned %d components, want 5", len(items))
+			}
 			body.field(t, "status", "action_required")
 			body.field(t, "ok", false)
 		}
@@ -214,7 +225,9 @@ func TestReleaseContractSmoke(t *testing.T) {
 	t.Run("secret-input", func(t *testing.T) {
 		s := scenario(t)
 		s.json(t, 50, nil, "doctor", "--api-key", "sk-smoke-secret", "--json").blocker(t, "secret_input_forbidden")
-		s.json(t, 50, []string{"MEMLANE_TOKEN=smoke-forbidden"}, "doctor", "--json").blocker(t, "secret_input_forbidden")
+		body := s.json(t, 50, []string{"MEMLANE_TOKEN=smoke-forbidden"}, "doctor", "--json")
+		body.cliHeader(t, 50)
+		body.blocker(t, "secret_input_forbidden")
 	})
 
 	t.Run("external-config", func(t *testing.T) {
@@ -235,6 +248,7 @@ func TestReleaseContractSmoke(t *testing.T) {
 	t.Run("install-plan", func(t *testing.T) {
 		s := scenario(t)
 		body := s.json(t, 10, nil, "install", "--plan", "--json")
+		body.cliHeader(t, 10)
 		components := body.object(t, "components")
 		components.hexField(t, "plan_digest", 64)
 		body.object(t, "artifacts").field(t, "plan_digest", components["plan_digest"])

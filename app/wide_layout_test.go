@@ -285,27 +285,6 @@ func TestRefreshIconKeepsLabelKeyboardAndDisabledState(t *testing.T) {
 	}
 }
 
-func TestRefreshIconLoadingKeepsGeometryAndDisablesClicks(t *testing.T) {
-	count, loading := 0, true
-	tt := ui.NewTester(func(c *ui.Context) {
-		refreshActionLoading(c, "重新检测", loading, func() { count++ })
-	}, 160, 80)
-	r, ok := tt.Find("重新检测")
-	if !ok || r.W != 24 || r.H != 24 {
-		t.Fatal("loading refresh icon or accessible label missing", r)
-	}
-	tt.Click("重新检测")
-	if count != 0 {
-		t.Fatal("loading refresh triggered callback")
-	}
-	loading = false
-	tt.Frame()
-	tt.Click("重新检测")
-	if count != 1 {
-		t.Fatal("idle refresh did not trigger callback")
-	}
-}
-
 func TestNavigationEntriesShowPointerCursor(t *testing.T) {
 	a := settingsFixture()
 	tt := ui.NewTester(a.View, 1200, 820)

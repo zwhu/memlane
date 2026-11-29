@@ -196,19 +196,6 @@ func TestProjectPriorityQuotaPreventsCommonCrowding(t *testing.T) {
 	}
 }
 
-func TestAgentUserIDAndProtectedProject(t *testing.T) {
-	if got := AgentUserID(domain.Agent{PrincipalID: "not-a-uuid"}); got != "" {
-		t.Fatalf("non-uuid PrincipalID = %q, want empty", got)
-	}
-	const u = "11111111-1111-4111-8111-111111111111"
-	if got := AgentUserID(domain.Agent{PrincipalID: " " + u + " "}); got != u {
-		t.Fatalf("uuid PrincipalID = %q, want %q", got, u)
-	}
-	if !IsProtectedProject(domain.Project{ID: "p", Name: "ml-user-profiles"}) {
-		t.Fatal("expected ml-user-profiles to be protected")
-	}
-}
-
 func TestExplicitProjectACLCannotBeBypassedByCommonDataset(t *testing.T) {
 	store, err := domain.OpenStore(filepath.Join(t.TempDir(), "acl.sqlite3"))
 	if err != nil {

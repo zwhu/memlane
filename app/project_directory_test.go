@@ -126,25 +126,6 @@ func TestAllProjectsOpenKeepsCurrentProjectAndReadingPosition(t *testing.T) {
 	}
 }
 
-func TestAllProjectsRestoreButtonKeepsListOpen(t *testing.T) {
-	a := overviewFixture(t)
-	a.Update = nil
-	p := a.Config.Projects[0]
-	if err := a.setProjectHidden(p, true); err != nil {
-		t.Fatal(err)
-	}
-	tt := ui.NewTester(a.View, 1200, 820)
-	if err := tt.Click(fmt.Sprintf("全部 %d", len(a.Config.Projects))); err != nil {
-		t.Fatal(err)
-	}
-	if err := tt.Click("取消隐藏项目：" + p.Name); err != nil {
-		t.Fatal(err)
-	}
-	if a.projectIsHidden(p) || !a.allProjectsOpen || a.page != "总览" {
-		t.Fatal("restoring project navigated or closed the list")
-	}
-}
-
 func TestAllProjectsDismissPreservesOverviewScroll(t *testing.T) {
 	for _, method := range []string{"escape", "outside"} {
 		t.Run(method, func(t *testing.T) {
@@ -450,9 +431,6 @@ func TestProjectMenuOwnsCreationAndCommonOwnsStorage(t *testing.T) {
 	fixtureImage(t, tt, "project-edit-name-only")
 	tt.Key(0, ui.KeyEscape)
 	clickProjectUI(t, tt, "设置")
-	if tt.HasText("高级") {
-		t.Fatal("retired advanced tab remains")
-	}
 	for _, label := range []string{"项目关联", "检查未保存的会话", "准备／核对通用记忆", "通用记忆存储"} {
 		if tt.HasText(label) {
 			t.Fatal("scoped action remains global", label)

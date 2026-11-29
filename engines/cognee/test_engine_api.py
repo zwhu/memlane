@@ -828,7 +828,7 @@ class CogneeBackendTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_extract_includes_unique_improve_stage_data_ids(self):
         user_with_id = SimpleNamespace(id=uuid4())
-        doc, lesson, session = (str(uuid4()) for _ in range(3))
+        doc, lesson, first, second = (str(uuid4()) for _ in range(4))
         stages = [
             SimpleNamespace(run=None),
             SimpleNamespace(run=SimpleNamespace(data_ids=[doc, lesson, lesson], pipeline_run_id='improve')),
@@ -838,9 +838,13 @@ class CogneeBackendTests(unittest.IsolatedAsyncioTestCase):
               patch.object(self.backend, '_find_data', new_callable=AsyncMock, return_value=True) as find_data,
               patch('cognee.infrastructure.session.get_session_manager.get_session_manager', return_value=self._empty_session_manager()),
               patch('cognee.cognify', new_callable=AsyncMock) as cognify,
-              patch('cognee.improve', new_callable=AsyncMock, return_value=SimpleNamespace(status='completed', stages=stages))):
-            result = await self.backend.extract(Extract(scope=self.scope, mode='sessions', session_ids=[session, session]))
-        self.assertEqual(result, {'touched_doc_ids': [session, doc, lesson], 'pipeline_run_id': 'improve'})
+              patch('cognee.datasets.delete_data', new_callable=AsyncMock) as delete_data,
+              patch('cognee.improve', new_callable=AsyncMock, return_value=SimpleNamespace(status='completed', stages=stages)) as improve):
+            result = await self.backend.extract(Extract(scope=self.scope, mode='sessions', session_ids=[first, first, second]))
+        self.assertEqual(result, {'touched_doc_ids': [first, second, doc, lesson], 'pipeline_run_id': 'improve'})
+        improve.assert_awaited_once_with(dataset=self.dataset, user=user_with_id, session_ids=[first, second],
+                                        run_in_background=False, review_conflicts=False)
+        delete_data.assert_not_awaited()
         find_data.assert_not_awaited()
         cognify.assert_not_awaited()
 
@@ -863,20 +867,6 @@ class CogneeBackendTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((missing.exception.code, missing.exception.status), ('item_not_found', 404))
             self.assertEqual(cognify.await_count, 1)
             improve.assert_not_awaited()
-
-    async def test_extract_never_auto_deletes_session_docs_and_batches_improve(self):
-        user_with_id = SimpleNamespace(id=uuid4())
-        with (patch.object(self.backend, '_dataset', return_value=(user_with_id, self.dataset)),
-              patch('cognee.infrastructure.session.get_session_manager.get_session_manager', return_value=self._empty_session_manager()),
-              patch('cognee.datasets.delete_data', new_callable=AsyncMock) as delete_data,
-              patch('cognee.cognify', new_callable=AsyncMock) as cognify,
-              patch('cognee.improve', new_callable=AsyncMock, return_value=SimpleNamespace(status='completed', stages=[])) as improve):
-            reply = await self.backend.extract(Extract(scope=self.scope, mode='sessions', session_ids=['s1', 's2']))
-        delete_data.assert_not_awaited()
-        cognify.assert_not_awaited()
-        improve.assert_awaited_once_with(dataset=self.dataset, user=user_with_id, session_ids=['s1', 's2'],
-                                         run_in_background=False, review_conflicts=False)
-        self.assertEqual(reply['touched_doc_ids'], ['s1', 's2'])
 
     async def test_extract_conflict_review_mode_runs_only_conflict_stage_and_skips_watermarks(self):
         from cognee.exceptions import CogneeSystemError

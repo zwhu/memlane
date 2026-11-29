@@ -79,25 +79,6 @@ func projectQueueFixture() (*testHost, *ProjectQueueState) {
 	return a, q
 }
 
-func TestProjectQueueActionsStayCloseToTheirText(t *testing.T) {
-	for _, width := range []int{1200, 1512, 2400} {
-		t.Run(fmt.Sprint(width), func(t *testing.T) {
-			a, _ := projectQueueFixture()
-			tt := ui.NewTester(func(c *ui.Context) {
-				ui.Column(c).FillWidth().MaxWidth(900).Children(func() { a.projectQueueSection(c, a.access.Directory.Projects[0]) })
-			}, width, 1200)
-			details, ok := tt.Find("一键重试")
-			if !ok || details.X+details.W > 900 {
-				t.Fatal("retry drifted outside bounded V4 container", details)
-			}
-			if tt.HasText("归档此异常") || tt.HasText("继续采集") {
-				t.Fatal("ambiguous recovery controls remain")
-			}
-			fixtureImage(t, tt, fmt.Sprintf("message-status-%d", width))
-		})
-	}
-}
-
 func TestProjectQueueBothTypesAndCompactPermissionFeedback(t *testing.T) {
 	for _, wh := range [][2]int{{1200, 820}, {1440, 900}} {
 		t.Run(fmt.Sprint(wh), func(t *testing.T) {
@@ -421,72 +402,6 @@ func TestProjectQueueGatewayUnreadPreviewAndSummaryDateNormalization(t *testing.
 	}
 	if items[1].Date != "2026-11-22" || items[1].Title != "记忆 · 2026-11-22" {
 		t.Fatalf("summary machine title or calendar date placeholder failed: %+v", items[1])
-	}
-}
-
-func TestBacklogUIStartsOneOwnedJobThenOnlyPollsAndShowsIsolatedCounts(t *testing.T) {
-	a, q := projectQueueFixture()
-	token := filepath.Join(t.TempDir(), "control.token")
-	os.WriteFile(token, []byte("private-test-control-credential-1234567890"), 0600)
-	posts := 0
-	job := &BacklogJob{Operation: "server-operation", Status: "running", Saved: 20, Remaining: 75, Total: 95, Isolated: 20}
-	transport := queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer private-test-control-credential-1234567890" {
-			t.Error("wrong management identity")
-		}
-		if r.Method == "POST" {
-			posts++
-			var input map[string]string
-			json.NewDecoder(r.Body).Decode(&input)
-			if len(input["operation_id"]) != 36 {
-				t.Error("missing stable operation identity")
-			}
-		}
-		json.NewEncoder(w).Encode(map[string]any{"job": job})
-	})
-	a.config.ProjectControl = &ProjectControlConfig{URL: coldStartTestURL, ManagementTokenFile: token}
-	a.client.HTTP = &http.Client{Transport: transport}
-	updates := make(chan func(), 20)
-	a.dispatch = func(fn func()) { updates <- fn }
-	p := a.access.Directory.Projects[0]
-	a.changeBacklog(q, p, false)
-	drainReading(t, updates, func() bool { return !q.BacklogBusy })
-	if posts != 1 || q.Backlog == nil || !q.Backlog.active() {
-		t.Fatal("job not started")
-	}
-	for n := 0; n < 2; n++ {
-		q.BacklogOperation = job.Operation
-		a.refreshBacklog(q, p)
-		drainReading(t, updates, func() bool { return !q.BacklogLoading })
-		if q.BacklogOperation != "" {
-			t.Fatal("confirmed original job left a stale start request")
-		}
-	}
-	if posts != 1 {
-		t.Fatal("polling restarted a content job")
-	}
-	q.Next = time.Now().Add(time.Hour)
-	q.BacklogNext = time.Now().Add(time.Hour)
-	q.InboxPending, q.InboxFailed = 75, 20
-	tt := ui.NewTester(a.View, 1200, 820)
-	for _, label := range []string{"自动采集", "有 75 条原始记录等待提炼", "采集队列有 20 项失败"} {
-		if !tt.HasText(label) {
-			t.Fatal("missing inbox status", label)
-		}
-	}
-	if tt.HasText("保存一批") {
-		t.Fatal("manual batch controls remain")
-	}
-	q.Backlog = &BacklogJob{Operation: "server-operation", Status: "completed", Saved: 95, Total: 95}
-	q.InboxPending = 0
-	tt.Frame()
-	if tt.HasText("有 75 条原始记录等待提炼") || !tt.HasText("采集队列有 20 项失败") {
-		t.Fatal("completion replaced the separate inbox failure")
-	}
-	q.Backlog = job
-	a.page = "总览"
-	if !q.Backlog.active() || posts != 1 {
-		t.Fatal("leaving page cancelled or restarted background job")
 	}
 }
 

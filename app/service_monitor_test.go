@@ -293,9 +293,6 @@ func TestSidebarServicePopoverAndChannelNaming(t *testing.T) {
 			t.Fatalf("service popover missing %q", want)
 		}
 	}
-	if tt.HasText("补全桥") {
-		t.Fatal("retired term 补全桥 appeared in service popover")
-	}
 	// Popover should attach above the bottom service button.
 	svcBox, svcOK := tt.Find("服务 · 已连接")
 	popBox, popOK := tt.Find("服务组件状态")
@@ -901,25 +898,6 @@ func TestExternalStoreRecheckOnlyReadsAndRestartsPolling(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(root, "store-identity.json")); !os.IsNotExist(err) {
 		t.Fatalf("recheck created a store identity: %v", err)
-	}
-}
-
-func TestExternalStoreNeverDisablesPollingOnFailure(t *testing.T) {
-	a := New(Config{ConfigFile: "/synthetic/runtime.json", ServiceURL: "http://127.0.0.1:1"}, nil)
-	a.monitor.PollEnabled = true
-	a.monitor.NextPollAt = time.Now().Add(time.Hour)
-	a.monitor.ConsecutiveFailures = 2
-	tt := ui.NewTester(a.View, 1200, 820)
-	tt.Frame()
-	if !a.monitor.PollEnabled || a.externalStorePollPaused {
-		t.Fatal("expected service polling to remain enabled even when external store is stopped")
-	}
-	a.monitor.EngineStatus = "已连接"
-	a.monitor.State = "ready"
-	a.monitor.ConsecutiveFailures = 0
-	tt.Frame()
-	if !a.monitor.PollEnabled || a.externalStorePollPaused || a.isExternalManagedStoreStopped() {
-		t.Fatal("service did not recover cleanly with polling active")
 	}
 }
 

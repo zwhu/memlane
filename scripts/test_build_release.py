@@ -220,22 +220,6 @@ class BuildReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'missingLicenseTexts'):
                 build_release.verify_graph_assets(bad_lic)
 
-    def test_dry_run_validates_without_writing_output_directory(self):
-        with tempfile.TemporaryDirectory() as raw_tmp:
-            root = Path(raw_tmp).resolve()
-            self._write_fake_repo(root)
-            out_dir = root / 'custom-out'
-            code, res = build_release.run_build(
-                ['--out-dir', str(out_dir), '--dry-run', '--json'],
-                root=root,
-                prepare_sdk_fn=lambda: '/tmp/fake-patched.mod',
-            )
-            self.assertEqual(code, 0)
-            self.assertEqual(res['status'], 'dry_run')
-            self.assertEqual(res['license_files'], list(build_release.REQUIRED_LICENSE_FILES))
-            self.assertTrue(res['planned_dmg'].endswith('darwin-arm64/Memlane-0.1.0-beta.2-arm64.dmg'))
-            self.assertFalse(out_dir.exists())
-
     def test_license_files_declared_present_and_bundled(self):
         with tempfile.TemporaryDirectory() as raw_tmp:
             root = Path(raw_tmp).resolve()
@@ -337,6 +321,9 @@ class BuildReleaseTests(unittest.TestCase):
             )
             self.assertEqual(code, 0)
             self.assertEqual(res['git_ref'], 'HEAD')
+            self.assertEqual(res['status'], 'dry_run')
+            self.assertEqual(res['license_files'], list(build_release.REQUIRED_LICENSE_FILES))
+            self.assertTrue(res['planned_dmg'].endswith('darwin-arm64/Memlane-0.1.0-beta.2-arm64.dmg'))
             self.assertEqual(res['commit'], head_sha)
             self.assertEqual(res['manifest']['version'], '0.1.0-beta.2')
             self.assertFalse(out_dir.exists())

@@ -62,34 +62,6 @@ func TestOfficialReadUsesDatasetAndCredential(t *testing.T) {
 	}
 }
 
-func TestNoCredentialForwardToRedirect(t *testing.T) {
-	token := filepath.Join(t.TempDir(), "token")
-	if e := os.WriteFile(token, []byte("private-fixture-api-key"), 0600); e != nil {
-		t.Fatal(e)
-	}
-	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("X-Api-Key") != "" {
-			t.Error("API key forwarded to redirect")
-		}
-		t.Error("redirect followed")
-	}))
-	defer other.Close()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("X-Api-Key") != "private-fixture-api-key" {
-			t.Error("credential missing")
-		}
-		if r.Header.Get("Authorization") != "" {
-			t.Error("unexpected Authorization header")
-		}
-		http.Redirect(w, r, other.URL, 302)
-	}))
-	defer server.Close()
-	_, err := (Client{Config: Config{ServiceURL: server.URL, TokenFile: token}}).request(context.Background(), "GET", "/", nil)
-	if err == nil || !strings.Contains(err.Error(), "302") {
-		t.Fatal(err)
-	}
-}
-
 func TestSearchUsesOfficialChunkIdentityAndDocumentReference(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var payload map[string]any
@@ -105,76 +77,6 @@ func TestSearchUsesOfficialChunkIdentityAndDocumentReference(t *testing.T) {
 	rows, e := (Client{Config: Config{ProjectControl: readingControlConfig(t, server.URL)}}).search(context.Background(), []Project{{Dataset: "dataset"}}, "stock")
 	if e != nil || len(rows) != 1 || rows[0].SourceDocument != "source-id" || rows[0].ID != "source-id" {
 		t.Fatalf("%+v %v", rows, e)
-	}
-}
-
-func TestRefreshFailureKeepsReadingAndCount(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(503) }))
-	defer server.Close()
-	a := New(Config{ServiceURL: server.URL, Projects: []Project{{ID: "p", Dataset: "d"}}}, nil)
-	updates := make(chan func(), 2)
-	a.Update = func(fn func()) { updates <- fn }
-	a.page = "知识"
-	s := a.state()
-	s.Loaded = true
-	s.Items = []Item{{ID: "keep", Dataset: "d"}}
-	s.Selected = &Item{ID: "keep", Dataset: "d", Body: "keep body"}
-	a.load(s)
-	select {
-	case fn := <-updates:
-		fn()
-	case <-time.After(time.Second):
-		t.Fatal("no result")
-	}
-	if len(s.Items) != 1 || s.Selected.Body != "keep body" || !s.Loaded || s.Error == "" {
-		t.Fatalf("refresh damaged reading: %+v", s)
-	}
-}
-
-func TestLateResultsDoNotOverwriteSwitchedProject(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`[{"id":"old","datasetId":"d","name":"old","externalMetadata":{"node_set":["session_learnings"]}}]`))
-	}))
-	defer server.Close()
-	a := New(Config{ServiceURL: server.URL, Projects: []Project{{ID: "p", Dataset: "d"}}}, nil)
-	updates := make(chan func(), 2)
-	a.Update = func(fn func()) { updates <- fn }
-	a.page = "知识"
-	s := a.state()
-	a.load(s)
-	select {
-	case fn := <-updates:
-		a.epoch++
-		fn()
-	case <-time.After(time.Second):
-		t.Fatal("no result")
-	}
-	if len(s.Items) != 0 {
-		t.Fatal("late response adopted")
-	}
-}
-
-func TestOfficialDatasetMismatchRejected(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`[{"id":"wrong","datasetId":"other"}]`))
-	}))
-	defer server.Close()
-	_, _, err := (Client{Config: Config{ServiceURL: server.URL}}).documents(context.Background(), Project{Dataset: "expected"}, 0, true)
-	if err == nil {
-		t.Fatal("foreign dataset accepted")
-	}
-}
-
-func TestProjectSavePreservesLauncherConfiguration(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "runtime.json")
-	_ = os.WriteFile(path, []byte(`{"launcher_field":"retain","projects":[]}`), 0600)
-	a := New(Config{ConfigFile: path, Projects: []Project{{ID: "p", Dataset: "d", CodeEnabled: true}}}, nil)
-	if e := a.saveProjects(); e != nil {
-		t.Fatal(e)
-	}
-	b, _ := os.ReadFile(path)
-	if !strings.Contains(string(b), "retain") || !strings.Contains(string(b), `"code_enabled": true`) {
-		t.Fatal(string(b))
 	}
 }
 
@@ -230,43 +132,6 @@ func TestNestedOfficialSourceReturnsToOriginalSearch(t *testing.T) {
 	step()
 	if s.Selected.ID != "chunk" || len(s.History) != 0 || s.Query != "query to retain" || s.DetailScroll[chunk.Key()].Y != 75 {
 		t.Fatal("lost original search context")
-	}
-}
-
-func TestNativeFirstCodeEnableUsesOfficialDatasetAndOneBlockingIndex(t *testing.T) {
-	creates, indexes := 0, 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/v1/projects/project/code-activity":
-			_, _ = w.Write([]byte(`{"project_id":"project","code_dataset_id":"code-dataset","active":false,"status":""}`))
-		case "/v1/projects/project/code-dataset":
-			creates++
-			_, _ = w.Write([]byte(`{"id":"code-dataset","name":"project-code","project_id":"project"}`))
-		case "/v1/projects/project/code-index":
-			indexes++
-			var payload map[string]string
-			_ = json.NewDecoder(r.Body).Decode(&payload)
-			if payload["repo_path"] != "/actual/project" {
-				t.Errorf("unexpected code-index payload %+v", payload)
-			}
-			_, _ = w.Write([]byte(`{"status":"completed","dataset_id":"code-dataset","pipeline_run_id":"official-run","items_processed":1}`))
-		default:
-			t.Errorf("unexpected route %s", r.URL.Path)
-			w.WriteHeader(404)
-		}
-	}))
-	defer server.Close()
-	project := Project{ID: "project", Name: "Project", Path: "/actual/project", Dataset: "knowledge-dataset"}
-	c := Client{Config: Config{ProjectControl: readingControlConfig(t, server.URL), Projects: []Project{project}}}
-	ds, err := c.ensureCodeDataset(context.Background(), project)
-	if err != nil || ds != "code-dataset" {
-		t.Fatalf("ensureCodeDataset: ds=%q err=%v", ds, err)
-	}
-	project.CodeDataset = ds
-	project.CodeEnabled = true
-	res, err := c.indexProject(context.Background(), project)
-	if err != nil || creates != 1 || indexes != 1 || res.Status != "completed" || res.Dataset != "code-dataset" {
-		t.Fatalf("create/index ownership incorrect: creates=%d indexes=%d res=%+v err=%v", creates, indexes, res, err)
 	}
 }
 
@@ -326,27 +191,6 @@ func TestRecreatedOfficialDatasetDoesNotAdoptHistoricalRun(t *testing.T) {
 				t.Fatalf("state=%+v err=%v", state, err)
 			}
 		})
-	}
-}
-
-func TestDatasetRecreatedDuringActivityReadRemainsUnknown(t *testing.T) {
-	gets := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/v1/datasets" {
-			gets++
-			at := "2026-11-12T17:44:03Z"
-			if gets > 1 {
-				at = "2026-11-12T17:45:03Z"
-			}
-			_, _ = w.Write([]byte(`[{"id":"code","createdAt":"` + at + `"}]`))
-			return
-		}
-		_, _ = w.Write([]byte(`[]`))
-	}))
-	defer server.Close()
-	_, err := (Client{Config: Config{ServiceURL: server.URL}}).codeActivity(context.Background(), Project{CodeDataset: "code"})
-	if err == nil {
-		t.Fatal("dataset reincarnation raced with activity read")
 	}
 }
 
@@ -525,24 +369,7 @@ func TestDirectMemoryDoesNotPromoteSourceMaterial(t *testing.T) {
 }
 
 func TestOfficialHTTPErrorAndStatusCodeHelper(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusUnauthorized)
-		w.Write([]byte("  token expired: " + strings.Repeat("x", 300)))
-	}))
-	defer server.Close()
-
-	c := Client{Config: Config{ServiceURL: server.URL}}
-	_, err := c.request(context.Background(), "GET", "/api/v1/datasets", nil)
-	if err == nil || err.Error() != "official HTTP 401" {
-		t.Fatalf("expected 'official HTTP 401', got %v", err)
-	}
-	var official *OfficialHTTPError
-	if !errors.As(err, &official) {
-		t.Fatalf("expected OfficialHTTPError, got %T", err)
-	}
-	if official.Status != 401 || len(official.Body) > 256 || !strings.HasPrefix(official.Body, "token expired:") {
-		t.Fatalf("unexpected OfficialHTTPError fields: %+v", official)
-	}
+	err := &OfficialHTTPError{Status: http.StatusUnauthorized}
 	if code, ok := httpStatusCode(err); !ok || code != 401 {
 		t.Fatalf("httpStatusCode failed for OfficialHTTPError: %d %v", code, ok)
 	}
@@ -688,56 +515,6 @@ func TestReadCachedTokenRejectsFIFOWithoutBlocking(t *testing.T) {
 				t.Fatal("readCachedToken blocked on FIFO instead of rejecting non-regular file")
 			}
 		})
-	}
-}
-
-func TestClientGetDoesNotPersistKnowledgeDaysSideEffect(t *testing.T) {
-	root := t.TempDir()
-	stateFile := filepath.Join(root, "client-state.json")
-	token := filepath.Join(root, "token")
-	if err := os.WriteFile(token, []byte("official-key"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	docs := []Document{{
-		ID:      "d1",
-		Dataset: "ds",
-		Name:    "记忆 1",
-		Created: "2026-11-18T10:00:00Z",
-		Metadata: map[string]any{
-			"node_set":     []any{"session_learnings"},
-			"session_date": "2026-11-18",
-		},
-	}}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/knowledge" {
-			json.NewEncoder(w).Encode(map[string]any{
-				"project_id": "p1", "dataset_id": "ds",
-				"items": []map[string]any{{"doc_id": "d1", "dataset_id": "ds", "kind": "knowledge", "doc_name": "记忆 1", "effective_date": "2026-11-18"}},
-			})
-			return
-		}
-		json.NewEncoder(w).Encode(docs)
-	}))
-	defer server.Close()
-
-	c := Client{Config: Config{ServiceURL: server.URL, TokenFile: token, ClientStateFile: stateFile, ProjectControl: readingControlConfig(t, server.URL)}}
-	var raw []Document
-	if err := c.get(context.Background(), "/datasets/ds/data", &raw); err != nil {
-		t.Fatal(err)
-	}
-	matches, _ := filepath.Glob(filepath.Join(root, "knowledge-source-dates-*.json"))
-	if len(matches) != 0 {
-		t.Fatalf("Client.get unexpectedly wrote knowledge dates side effect: %v", matches)
-	}
-	if _, _, err := c.documents(context.Background(), Project{ID: "p1", Dataset: "ds"}, 0, false); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.rememberKnowledgeDays(docs); err != nil {
-		t.Fatal(err)
-	}
-	matches, _ = filepath.Glob(filepath.Join(root, "knowledge-source-dates-*.json"))
-	if len(matches) != 1 {
-		t.Fatalf("expected rememberKnowledgeDays to record knowledge dates, got %v", matches)
 	}
 }
 

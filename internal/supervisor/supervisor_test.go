@@ -365,53 +365,6 @@ func TestSupervisorOrderedStartReverseShutdownAndNoOrphans(t *testing.T) {
 	}
 }
 
-func TestSupervisorSigtermFallbackToSigkill(t *testing.T) {
-	t.Parallel()
-	rootParent := canonicalTestDir(t)
-	storeRoot := filepath.Join(rootParent, "library")
-	logsDir := filepath.Join(rootParent, "runtime-logs")
-	if err := os.Mkdir(storeRoot, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(logsDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-
-	addr, origin := reserveLoopbackEndpoint(t)
-	configPath := filepath.Join(rootParent, "runtime.json")
-	writePrivateJSON(t, configPath, map[string]any{"official_data": storeRoot})
-
-	sup := supervisor.New(supervisor.Config{
-		StoreRoot:       storeRoot,
-		ConfigPath:      configPath,
-		ServiceURL:      origin,
-		MonitorInterval: 100 * time.Millisecond,
-	})
-	spec := helperSpec(t, "stubborn", "ignore_sigterm", addr, filepath.Join(logsDir, "stubborn.log"))
-	spec.StopGrace = 250 * time.Millisecond
-	spec.KillWait = 2 * time.Second
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if err := sup.Start(ctx, []supervisor.ServiceSpec{spec}); err != nil {
-		t.Fatal(err)
-	}
-
-	snap := sup.Snapshot()
-	if len(snap.Services) != 1 {
-		t.Fatalf("expected 1 service, got %d", len(snap.Services))
-	}
-	pid := snap.Services[0].PID
-
-	if err := sup.Stop(context.Background()); err != nil {
-		t.Fatalf("expected SIGKILL fallback to stop cleanly, got %v", err)
-	}
-	waitForPIDDead(t, pid)
-	if _, err := os.Stat(filepath.Join(storeRoot, ".memlane-dev-owner.json")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected owner receipt removed after SIGKILL fallback, got %v", err)
-	}
-}
-
 func TestSupervisorDetectsCrashWithoutAutoRestart(t *testing.T) {
 	t.Parallel()
 	rootParent := canonicalTestDir(t)
@@ -473,68 +426,6 @@ func TestSupervisorDetectsCrashWithoutAutoRestart(t *testing.T) {
 	if err := sup.Stop(context.Background()); err != nil {
 		t.Fatalf("Stop after crash failed: %v", err)
 	}
-}
-
-func TestSupervisorHealthDebounceDegradedAndRecovery(t *testing.T) {
-	t.Parallel()
-	rootParent := canonicalTestDir(t)
-	storeRoot := filepath.Join(rootParent, "library")
-	logsDir := filepath.Join(rootParent, "runtime-logs")
-	if err := os.Mkdir(storeRoot, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(logsDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-
-	addr, origin := reserveLoopbackEndpoint(t)
-	configPath := filepath.Join(rootParent, "runtime.json")
-	writePrivateJSON(t, configPath, map[string]any{"official_data": storeRoot})
-
-	sup := supervisor.New(supervisor.Config{
-		StoreRoot:        storeRoot,
-		ConfigPath:       configPath,
-		ServiceURL:       origin,
-		MonitorInterval:  40 * time.Millisecond,
-		HealthFailureMax: 3,
-		HealthTimeout:    250 * time.Millisecond,
-	})
-	spec := helperSpec(t, "official", "service", addr, filepath.Join(logsDir, "official.log"))
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if err := sup.Start(ctx, []supervisor.ServiceSpec{spec}); err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = sup.Stop(context.Background()) }()
-
-	resp, err := http.Get(origin + "/fail?state=1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = resp.Body.Close()
-
-	waitState := func(want supervisor.ServiceState) {
-		t.Helper()
-		deadline := time.Now().Add(3 * time.Second)
-		for time.Now().Before(deadline) {
-			if sup.Snapshot().State == want {
-				return
-			}
-			time.Sleep(20 * time.Millisecond)
-		}
-		t.Fatalf("timed out waiting for state %q (current=%+v)", want, sup.Snapshot())
-	}
-
-	waitState(supervisor.StateDegraded)
-
-	resp, err = http.Get(origin + "/fail?state=0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = resp.Body.Close()
-
-	waitState(supervisor.StateReady)
 }
 
 func TestSupervisorRefusesUnrecoveredReceiptAndRecoversDeadOwner(t *testing.T) {

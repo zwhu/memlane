@@ -252,6 +252,11 @@ func TestInboxFailureAndRetry(t *testing.T) {
 	if item.Status != "succeeded" || item.Attempts != 2 || item.LastError != "" {
 		t.Fatal(item)
 	}
+	after, err := store.GetCaptureReceipt(ctx, receipt.CaptureKey)
+	must(t, err)
+	if after.EntryID != receipt.EntryID || after.Status != "saved" {
+		t.Fatalf("retry changed saved receipt: %+v", after)
+	}
 }
 
 func TestRetryFailedProjectScope(t *testing.T) {
@@ -533,86 +538,6 @@ func (m *mintingIngestEngine) Ingest(_ context.Context, in engine.IngestRequest)
 		docID = entryID
 	}
 	return engine.IngestResult{OK: true, EntryID: entryID, DocumentID: docID}, nil
-}
-
-func TestInboxRetrySkipsIngestWhenReceiptAlreadySaved(t *testing.T) {
-	var eng *mintingIngestEngine
-	s, store, fake := testServer(t, func(cfg *Config) {
-		eng = &mintingIngestEngine{fakeEngine: cfg.Engine.(*fakeEngine)}
-		cfg.Engine = eng
-	})
-	ctx := context.Background()
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
-
-	// Attempt 1: Ingest succeeds (saving receipt with minted-entry-1), then Extract times out.
-	fake.extractErr = &engine.EngineError{
-		Code:    "extract_timeout",
-		Message: "engine request timed out",
-		Err:     errors.Join(engine.ErrUnavailable, context.DeadlineExceeded),
-	}
-	out := agentRequest(t, s, "/ingest", `{
-		"project_id":"p","session_id":"sess-retry","message_id":"m-retry",
-		"kind":"capture_qa","content":{"question":"q","answer":"a"}
-	}`, http.StatusAccepted)
-	inboxID := out["inbox_id"].(string)
-	captureKey := out["capture_key"].(string)
-
-	worked, err := s.Inbox().ProcessOnce(ctx)
-	must(t, err)
-	if !worked {
-		t.Fatal("expected attempt 1 to claim inbox item")
-	}
-	if eng.ingestCalls != 1 || len(fake.extract) != 1 {
-		t.Fatalf("attempt 1 calls: ingest=%d extract=%d", eng.ingestCalls, len(fake.extract))
-	}
-	receipt, err := store.GetCaptureReceipt(ctx, captureKey)
-	must(t, err)
-	if receipt.Status != "saved" || receipt.EntryID != "minted-entry-1" {
-		t.Fatalf("unexpected saved receipt after attempt 1: %+v", receipt)
-	}
-	summary, err := s.Inbox().Summary(ctx, "p")
-	must(t, err)
-	if summary.Failed != 1 || len(summary.RecentFailures) != 1 {
-		t.Fatalf("expected 1 failed inbox item in summary: %+v", summary)
-	}
-	failure := summary.RecentFailures[0]
-	if failure.ErrorCode != "extract_timeout" || strings.Contains(failure.Summary, "暂时无法连接") ||
-		!strings.Contains(failure.Summary, "超时") || !strings.Contains(failure.NextAction, "一键重试") {
-		t.Fatalf("unexpected timeout failure classification: %+v", failure)
-	}
-
-	// Attempt 2 after RetryFailed: must skip Ingest (avoiding receipt conflict) and extract using session ID.
-	fake.extractErr = nil
-	fake.calls = nil
-	retried, err := s.Inbox().RetryFailed(ctx, "p")
-	must(t, err)
-	if len(retried) != 1 || retried[0] != inboxID {
-		t.Fatalf("RetryFailed = %v, want [%s]", retried, inboxID)
-	}
-	worked, err = s.Inbox().ProcessOnce(ctx)
-	must(t, err)
-	if !worked {
-		t.Fatal("expected attempt 2 to claim retried inbox item")
-	}
-	if eng.ingestCalls != 1 {
-		t.Fatalf("retry called Ingest again: ingestCalls=%d, want 1", eng.ingestCalls)
-	}
-	if fmt.Sprint(fake.calls) != "[extract sync]" || len(fake.extract) != 2 {
-		t.Fatalf("attempt 2 calls = %v, extracts = %+v", fake.calls, fake.extract)
-	}
-	if !slices.Equal(fake.extract[1].SessionIDs, []string{"sess-retry"}) {
-		t.Fatalf("attempt 2 extract SessionIDs = %v, want [sess-retry]", fake.extract[1].SessionIDs)
-	}
-	item, err := store.GetInboxItem(ctx, inboxID)
-	must(t, err)
-	if item.Status != "succeeded" || item.Attempts != 2 || item.LastError != "" {
-		t.Fatalf("unexpected item state after retry: %+v", item)
-	}
-	receiptAfter, err := store.GetCaptureReceipt(ctx, captureKey)
-	must(t, err)
-	if receiptAfter.Status != "saved" || receiptAfter.EntryID != "minted-entry-1" {
-		t.Fatalf("receipt changed on retry: %+v", receiptAfter)
-	}
 }
 
 func TestInboxRetrySavedCaptureTraceSkipsIngestAndExtract(t *testing.T) {

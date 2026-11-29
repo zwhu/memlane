@@ -635,17 +635,21 @@ func TestBeta3SetupOnlyMonitorAndOverview(t *testing.T) {
 	if !service.HasText("待配置提炼") {
 		t.Fatal("service settings did not render the neutral model channel")
 	}
-	q := &ProjectQueueState{BacklogError: "old warning"}
 	p := AccessProject{ID: "demo"}
 	snap := projectQueueSnapshot{setupOnly: true, v2SummaryOK: true, summaryBacklogErr: "not_found"}
 	if rec := reconcileProjectQueueState(p, snap); rec.BacklogError != "" {
 		t.Fatal("setup mode misreported a missing backlog")
 	}
-	a.refreshBacklog(q, p)
-	if q.BacklogLoading || q.BacklogError != "" || unexpected.Load() != 0 {
-		t.Fatal("setup mode read the backlog or kept a stale error")
-	}
 	a.dispatch = nil
+	queue := ui.NewTester(func(c *ui.Context) { a.projectQueueSection(c, p) }, 1200, 820)
+	if !queue.HasText("待配置记忆提炼") || queue.HasText("自动采集") {
+		t.Fatalf("setup-only project offered capture controls: %v", queue.Texts())
+	}
+	clickProjectUI(t, queue, "立即配置")
+	if a.page != "设置" || a.access.SettingsSection != "记忆提炼" {
+		t.Fatal("project queue did not open generation settings")
+	}
+	a.navigate("总览", 0)
 	a.access.OpenProject = "demo"
 	tt := ui.NewTester(a.View, 1200, 820)
 	if tt.HasText("使用时间暂不可用。") || !tt.HasText("尚未配置记忆提炼模型，新会话暂不自动提炼") {
@@ -682,36 +686,6 @@ func TestBeta3DeferredAndEmptyCLIStayWithinV4Window(t *testing.T) {
 				fixtureImage(t, fixture.tester, "beta3-"+fixture.name+"-"+mode)
 			}
 		})
-	}
-}
-
-func TestBeta3SetupOnlyQueueDoesNotOfferBacklogActions(t *testing.T) {
-	root := t.TempDir()
-	a := newTestHost(Config{GenerationSetupOnly: true, ProjectControl: beta3ControlConfig(t, root)}, nil)
-	a.initialSetup, a.setupDeferredMode = false, true
-	var requests atomic.Int32
-	a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
-		requests.Add(1)
-		t.Errorf("unexpected queue request %s %s", r.Method, r.URL.Path)
-		http.NotFound(w, r)
-	})}
-	p := AccessProject{ID: "demo"}
-	q := a.projectQueue(p)
-	q.Loaded, q.Next = true, time.Now().Add(time.Hour)
-	a.dispatch = func(func()) {}
-	tt := ui.NewTester(func(c *ui.Context) { a.projectQueueSection(c, p) }, 1200, 820)
-	if !tt.HasText("待配置记忆提炼") || tt.HasText("自动采集已暂停") || tt.HasText("自动采集") {
-		t.Fatalf("unexpected setup-only queue: %v", tt.Texts())
-	}
-
-	a.changeBacklog(q, p, false)
-	if q.BacklogBusy || q.BacklogOperation != "" || requests.Load() != 0 {
-		t.Fatal("setup-only runtime scheduled a backlog mutation")
-	}
-	a.dispatch = nil // The CTA may refresh the generation directory on entry to Settings.
-	clickProjectUI(t, tt, "立即配置")
-	if a.page != "设置" || a.access.SettingsSection != "记忆提炼" {
-		t.Fatal("queue CTA did not navigate to generation settings")
 	}
 }
 

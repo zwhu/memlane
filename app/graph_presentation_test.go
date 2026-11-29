@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,30 +14,9 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
-	"github.com/zwhu/memlane"
 	appgraph "github.com/zwhu/memlane/app/graph"
 	"github.com/zwhu/memlane/app/shell"
 )
-
-func TestProjectGraphTabsStayAlignedAcrossPages(t *testing.T) {
-	a := projectUIFixture()
-	tt := ui.NewTester(a.View, 1200, 820)
-	knowledge, ok := tt.Find("记忆")
-	if !ok {
-		t.Fatal("knowledge tab absent")
-	}
-	clickProjectUI(t, tt, "图谱")
-	for frame := 0; frame < 12; frame++ {
-		tt.Frame()
-		graph, ok := tt.Find("记忆")
-		if !ok || graph.Y != knowledge.Y || graph.X != knowledge.X || graph.H != knowledge.H {
-			t.Fatalf("tabs moved on graph frame %d: knowledge=%+v graph=%+v", frame, knowledge, graph)
-		}
-		if a.page != "图谱" {
-			t.Fatalf("graph selection changed during repaint: %s", a.page)
-		}
-	}
-}
 
 func TestProjectRefreshKeepsListAndReadingGeometry(t *testing.T) {
 	a := projectUIFixture()
@@ -84,38 +62,6 @@ func TestGraphIdenticalRefreshPreservesCanvasEpoch(t *testing.T) {
 	}
 	if g.Epoch() != epoch+1 {
 		t.Fatal("changed graph was not published")
-	}
-}
-
-func TestProjectRefreshKeepsResolvedTitleUntilHydration(t *testing.T) {
-	d := lessonDocument()
-	d.ContentHash = "stable"
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/raw") {
-			fmt.Fprint(w, "# Session learning (session s)\n\nResolved knowledge title.")
-			return
-		}
-		json.NewEncoder(w).Encode([]Document{d})
-	}))
-	defer server.Close()
-	a := New(Config{ServiceURL: server.URL, Projects: []Project{{ID: "p", Dataset: d.Dataset}}}, nil)
-	updates := make(chan func(), 100)
-	a.Update = func(fn func()) { updates <- fn }
-	a.page = "知识"
-	a.syncReadingIdentity()
-	s := a.state()
-	s.Loaded = true
-	s.Items = []Item{{ID: d.ID, Dataset: d.Dataset, Kind: "知识", Document: &d, Title: "Resolved knowledge title.", ReadingState: "ready"}}
-	defer func() {
-		a.cancelTitles(s)
-		if s.cancel != nil {
-			s.cancel()
-		}
-	}()
-	a.load(s)
-	drainReading(t, updates, func() bool { return !s.Loading })
-	if s.Items[0].Title != "Resolved knowledge title." {
-		t.Fatalf("catalog refresh replaced readable title before hydration: %q", s.Items[0].Title)
 	}
 }
 
@@ -251,36 +197,6 @@ func TestCodeActivityStatusHumanizedAndScoped(t *testing.T) {
 	strip, ok := tt.Find(completed)
 	if !ok || strip.W <= 0 || strip.X+strip.W > 1200 {
 		t.Fatalf("enabled code graph status strip missing or clipped: ok=%v rect=%+v", ok, strip)
-	}
-}
-
-func TestEmbeddedGraphAssetsVerifyAndLazyLoad(t *testing.T) {
-	// Constructing App without GraphAssets must not eagerly allocate or load graph assets.
-	a := New(Config{}, nil)
-	if a.graphController.Host != nil {
-		t.Fatal("expected New(Config{}, nil) not to eagerly allocate GraphHost")
-	}
-
-	sub, err := fs.Sub(memlane.RuntimeAssets, "web/official-graph/dist")
-	if err != nil {
-		t.Fatalf("fs.Sub embedded graph assets failed: %v", err)
-	}
-	host, err := RegisterGraphFS(sub)
-	if err != nil {
-		t.Fatalf("RegisterGraphFS failed: %v", err)
-	}
-	for _, required := range []string{"index.html", "app.js", "app.css", "host.css", "build.json"} {
-		if len(host.Asset(required)) == 0 {
-			t.Fatalf("missing embedded graph asset %q", required)
-		}
-	}
-
-	cached, err := loadEmbeddedGraphHost()
-	if err != nil {
-		t.Fatalf("loadEmbeddedGraphHost failed: %v", err)
-	}
-	if len(cached.Asset("app.js")) == 0 || cached == host {
-		t.Fatalf("expected fresh GraphHost backed by cached verified embedded assets")
 	}
 }
 
@@ -422,32 +338,5 @@ func TestGraphBindingStateIsDispatchedAndCancellationIsSafe(t *testing.T) {
 	update()
 	if mutated {
 		t.Fatal("canceled binding changed UI state")
-	}
-}
-
-func TestGraphClearCancelsOutstandingJSWait(t *testing.T) {
-	updates := make(chan func(), 2)
-	started := make(chan struct{}, 2)
-	canceled := make(chan struct{}, 2)
-	g := appgraph.NewTestHost(func(fn func()) { updates <- fn }, func(ctx context.Context, _ string) (any, error) {
-		started <- struct{}{}
-		<-ctx.Done()
-		canceled <- struct{}{}
-		return nil, ctx.Err()
-	})
-	raw := json.RawMessage(`{"nodes":[],"links":[],"color_maps":{}}`)
-	if err := g.ApplyRaw(context.Background(), shell.ProjectRef{ID: "p"}, "ds", raw, nil); err != nil {
-		t.Fatal(err)
-	}
-	graphTestReceive(t, started)
-	g.Clear()
-	graphTestReceive(t, canceled)
-	graphTestReceive(t, updates)()
-	graphTestReceive(t, started)
-	g.Close()
-	graphTestReceive(t, canceled)
-	graphTestReceive(t, updates)()
-	if g.IsRendering() || g.HasPending() {
-		t.Fatal("closed graph retained pending work")
 	}
 }

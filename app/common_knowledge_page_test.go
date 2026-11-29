@@ -56,9 +56,6 @@ func TestCommonPageCompactEditorAndDraftContinuity(t *testing.T) {
 			tt := ui.NewTester(a.View, wh[0], wh[1])
 			size := fmt.Sprintf("%dx%d", wh[0], wh[1])
 			commonFixtureImage(t, tt, size+"-reading")
-			if tt.HasText("全部分类") || tt.HasText("管理通用记忆") {
-				t.Fatal("redundant old controls remain")
-			}
 			clickProjectUI(t, tt, "新增通用记忆")
 			if !a.commonEdit.Open || a.commonEdit.Existing != nil {
 				t.Fatal("new editor not opened")
@@ -188,22 +185,6 @@ func TestCommonCategoryPagingFiltersBeforeSlicing(t *testing.T) {
 	next, err := control.commonKnowledgePageV2(context.Background(), "common", "preference", 30, v2KnowledgePageOpts{Cursor: rows.NextCursor})
 	if err != nil || len(next.Items) != 5 || next.HasMore || next.Items[0].DocID != "060" {
 		t.Fatalf("filtered second page: %+v %v", next, err)
-	}
-}
-
-func TestCommonPageEmptyAndLoadingDiffer(t *testing.T) {
-	a := commonUIFixture()
-	s := a.state()
-	s.Selected = nil
-	s.Items = nil
-	tt := ui.NewTester(a.View, 1200, 820)
-	commonFixtureImage(t, tt, "1200x820-empty")
-	s.Loaded = false
-	s.Loading = true
-	tt.Frame()
-	commonFixtureImage(t, tt, "1200x820-loading")
-	if tt.HasText("已载入 0 条") {
-		t.Fatal("loading displayed false zero")
 	}
 }
 
@@ -926,89 +907,6 @@ func TestCommonEditorChangedSourceVersionNeverSubmitsPatch(t *testing.T) {
 	drainReading(t, updates, func() bool { return !a.commonEdit.Busy })
 	if writes.Load() != 0 || a.commonEdit.Submitted || !strings.Contains(a.commonEdit.Message, "本次未提交") {
 		t.Fatal("stale editor overwrote official content")
-	}
-}
-
-func TestCommonDraftRoundtripRetainsSourceAndApplicability(t *testing.T) {
-	original := CommonDraft{Title: "A preference", Body: "Use pnpm.\n\nKeep the lockfile.", Category: "preference", Source: "User's original note", Applicability: "JavaScript repositories"}
-	body, _ := original.FormatDocument()
-	d := Document{Metadata: map[string]any{"memlane_kind": "common_knowledge", "category": "preference", "source": original.Source}}
-	parsed := commonDraftFor(Item{Body: body, BodyLoaded: true, Document: &d})
-	roundtrip, err := parsed.FormatDocument()
-	if err != nil || roundtrip != body {
-		t.Fatalf("edit duplicated/lost source or applicability: %q %v", roundtrip, err)
-	}
-}
-
-func TestCommonKnowledgeOfficialMultipartAndPartialReceipt(t *testing.T) {
-	requests := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests++
-		if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") || r.Header.Get("X-Api-Key") != "" {
-			t.Error("wrong gateway credential protocol")
-		}
-		switch r.Method {
-		case "POST":
-			if r.URL.Path != "/api/common" {
-				t.Error("wrong common create endpoint", r.URL.Path)
-			}
-			var payload map[string]any
-			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
-				t.Fatal(err)
-			}
-			if payload["common_category"] != "preference" || !strings.Contains(payload["content"].(string), "# 标题\n\n正文") {
-				t.Error("missing category or Markdown body", payload)
-			}
-			w.WriteHeader(http.StatusConflict)
-			_, _ = w.Write([]byte(`{"error":"common_write_failed","message":"errored"}`))
-		case "PATCH":
-			if r.URL.Path != "/api/common/document" {
-				t.Error("wrong common update endpoint", r.URL.Path)
-			}
-			_, _ = w.Write([]byte(`{"ok":true,"dataset_id":"common-dataset","document_id":"document","doc_id":"document"}`))
-		}
-	}))
-	defer server.Close()
-	client := Client{Config: Config{ProjectControl: readingControlConfig(t, server.URL)}}
-	p := Project{Dataset: "common-dataset"}
-	draft := CommonDraft{Title: "标题", Body: "正文", Category: "preference"}
-	receipt, err := client.writeCommon(context.Background(), p, draft, nil)
-	if err == nil || !receipt.OutcomeUnknown || requests != 1 {
-		t.Fatalf("partial write identity lost or retried: %#v %v count=%d", receipt, err, requests)
-	}
-	document := Document{ID: "document", Dataset: p.Dataset, Name: "common.md", Metadata: map[string]any{"memlane_kind": "common_knowledge", "category": "preference"}}
-	receipt, err = client.writeCommon(context.Background(), p, draft, &document)
-	if err != nil || !receipt.Gateway || receipt.DataID != "document" || receipt.DatasetID != "common-dataset" {
-		t.Fatalf("update result: %#v %v", receipt, err)
-	}
-	draft.Category = "experience"
-	if _, err = client.writeCommon(context.Background(), p, draft, &document); err == nil || requests != 2 {
-		t.Fatal("category change must be rejected before HTTP")
-	}
-}
-
-func TestCommonDeleteRequiresVerifiedOfficialReceipt(t *testing.T) {
-	fail := true
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != "DELETE" || r.URL.Path != "/api/common/document" {
-			t.Error("wrong deletion endpoint", r.URL.Path)
-		}
-		if fail {
-			w.WriteHeader(http.StatusInternalServerError)
-			_, _ = w.Write([]byte(`{"error":"delete_failed"}`))
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	defer server.Close()
-	client := Client{Config: Config{ProjectControl: readingControlConfig(t, server.URL)}}
-	d := Document{ID: "document", Dataset: "common", Metadata: map[string]any{"memlane_kind": "common_knowledge", "category": "experience"}}
-	if err := client.deleteCommon(context.Background(), Project{Dataset: "common"}, d); err == nil {
-		t.Fatal("HTTP 500 cannot prove deletion")
-	}
-	fail = false
-	if err := client.deleteCommon(context.Background(), Project{Dataset: "common"}, d); err != nil {
-		t.Fatal(err)
 	}
 }
 

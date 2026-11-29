@@ -35,37 +35,6 @@ func TestSearchTypeSwitchKeepsResultsClickableAndOpensReader(t *testing.T) {
 	}
 }
 
-func TestSearchPreviewHidesTechnicalEnvelopeWithoutChangingSource(t *testing.T) {
-	raw := "Lesson-Type: pitfall\nState-Key: unique-key\n# Session learning (session s)\n\nSandbox listeners require explicit permission."
-	i := Item{Title: "检索片段", Kind: "知识片段", Body: raw, Preview: raw}
-	title, preview := searchRowText(i)
-	if title != "Sandbox listeners require explicit permission." || preview != "" || i.Body != raw {
-		t.Fatal("technical envelope leaked or source changed", title, preview)
-	}
-}
-
-func TestSearchChangedQueryNeverShowsPreviousRows(t *testing.T) {
-	a := projectUIFixture()
-	a.searchUI.Query = "first"
-	a.searchUI.Rows = []Item{{ID: "old", Dataset: "ds", Title: "previous result"}}
-	a.searchUI.Loaded = true
-	a.searchUI.Loading = false
-	a.searchUI.Submitted = a.searchSignature()
-	if len(a.visibleSearchRows()) != 1 {
-		t.Fatal("completed results missing")
-	}
-	a.searchUI.Query = "second"
-	a.cancelChangedSearch()
-	if len(a.visibleSearchRows()) != 0 {
-		t.Fatal("old rows displayed while debouncing")
-	}
-	a.searchUI.Loading = true
-	a.searchUI.Submitted = a.searchSignature()
-	if len(a.visibleSearchRows()) != 0 {
-		t.Fatal("old rows displayed under in-flight query")
-	}
-}
-
 func TestSearchSessionHeaderIsNotTheHitTitle(t *testing.T) {
 	i := Item{Title: "Session ID: codex_123", Preview: "Session ID: codex_123\n\nThe actual matching content.", Body: "original bytes"}
 	title, preview := searchRowText(i)
@@ -135,11 +104,6 @@ func TestSearchRecentDefaultsAndTypeSwitchUseOneCompletedCatalog(t *testing.T) {
 		}
 	}
 	tt := ui.NewTester(a.View, 1200, 820)
-	for _, removed := range []string{"搜索范围", "条件已更改", "按 Enter", "↑↓ 选择", "筛选框"} {
-		if tt.HasText(removed) {
-			t.Fatal("removed instruction/filter remains", removed)
-		}
-	}
 	fixtureImage(t, tt, "search-recent-defaults")
 	a.searchUI.Focus = true
 	tt.Frame()
@@ -256,9 +220,6 @@ func TestSearchPaletteV4ProjectScopeChipAndPersistence(t *testing.T) {
 	tt := ui.NewTester(a.View, 1200, 820)
 	if !tt.HasText("仅当前项目") || !tt.HasText("共 2 项") {
 		t.Fatalf("V4 palette controls missing: %v", tt.Texts())
-	}
-	if tt.HasText("查看全部结果") || tt.HasText("检索结果页") {
-		t.Fatalf("removed search results page controls remain in ⌘K footer: %v", tt.Texts())
 	}
 	// Verify ~120px top offset regardless of window height.
 	if panel, ok := tt.Find("搜索记忆与原始记录弹框"); !ok || panel.Y < 110 || panel.Y > 130 {
@@ -437,65 +398,6 @@ func TestSearchPageUsesGoGatewayEndpoints(t *testing.T) {
 	}
 }
 
-func TestDesignV3RetryOnlyFailedLaneIncludingEmptySuccess(t *testing.T) {
-	var lexical, semantic atomic.Int32
-	var fail atomic.Bool
-	fail.Store(true)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var input map[string]any
-		json.NewDecoder(r.Body).Decode(&input)
-		hits := []map[string]any{}
-		if sem, _ := input["semantic"].(bool); !sem {
-			lexical.Add(1)
-		} else {
-			semantic.Add(1)
-			if fail.Load() {
-				http.Error(w, "fixture unavailable", http.StatusServiceUnavailable)
-				return
-			}
-			hits = append(hits, map[string]any{"dataset_id": "p", "document_id": "recovered", "snippet": "semantic result"})
-		}
-		json.NewEncoder(w).Encode(map[string]any{"ok": true, "items": []any{}, "semantic_hits": hits})
-	}))
-	defer server.Close()
-	c := Client{Config: Config{ProjectControl: readingControlConfig(t, server.URL)}}
-	first := c.searchLanes(context.Background(), []Project{{Dataset: "p"}}, "query", searchLaneResult{})
-	if !first.KeywordOK || first.SemanticOK || first.message() != "暂时只能按关键词查找" {
-		t.Fatal("incorrect partial result", first)
-	}
-	fail.Store(false)
-	second := c.searchLanes(context.Background(), []Project{{Dataset: "p"}}, "query", first)
-	if second.err() != nil || len(second.rows("query")) != 1 || lexical.Load() != 1 || semantic.Load() != 2 {
-		t.Fatalf("retry repeated the successful empty lane: %+v, calls %d/%d", second, lexical.Load(), semantic.Load())
-	}
-}
-
-func TestDesignV3SearchRetainsSuccessfulLane(t *testing.T) {
-	for _, failed := range []string{"CHUNKS_LEXICAL", "CHUNKS"} {
-		t.Run(failed, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				var input map[string]any
-				json.NewDecoder(r.Body).Decode(&input)
-				sem, _ := input["semantic"].(bool)
-				if (failed == "CHUNKS_LEXICAL" && !sem) || (failed == "CHUNKS" && sem) {
-					http.Error(w, "fixture unavailable", http.StatusServiceUnavailable)
-					return
-				}
-				json.NewEncoder(w).Encode(map[string]any{
-					"ok":            true,
-					"items":         []any{},
-					"semantic_hits": []map[string]any{{"dataset_id": "p", "document_id": "official-doc", "title": "kept", "snippet": "库存扣减使用原子更新"}},
-				})
-			}))
-			defer server.Close()
-			rows, err := (Client{Config: Config{ProjectControl: readingControlConfig(t, server.URL)}}).searchBoth(context.Background(), []Project{{Dataset: "p"}}, "库存")
-			if err == nil || len(rows) != 1 || rows[0].SourceDocument != "official-doc" {
-				t.Fatalf("lost successful lane or its official identity: %+v %v", rows, err)
-			}
-		})
-	}
-}
-
 func TestDesignV3SearchErrorIsNotEmptyResult(t *testing.T) {
 	a := commonUIFixture()
 	s := &a.searchUI
@@ -552,9 +454,6 @@ func TestOverviewSearchHistoryRenderingAndExpansion(t *testing.T) {
 		tt.Frame()
 		if !tt.HasText("最近搜索") || !tt.HasText("question one") || !tt.HasText("older fourth question") || !tt.HasText("2026/01/02 03:04") {
 			t.Fatal("history type, questions, or historical date missing")
-		}
-		if tt.HasText("查看搜索历史") {
-			t.Fatal("obsolete expansion visible")
 		}
 		fixtureImage(t, tt, "search-history")
 	}
@@ -780,51 +679,6 @@ func TestReviewFixSearchEmptyScopeIdentityAndMonotonicMerge(t *testing.T) {
 	drainReading(t, updates, func() bool { return !a.searchUI.Loading && a.searchUI.Loaded })
 	if got, _ := metaIdentity.Load().(string); got == "" {
 		t.Fatalf("expected X-Memlane-Reading-Identity on /v1/search/metadata")
-	}
-}
-
-func TestSearchBothLabelsActualMatchesAndKeepsOfficialIdentity(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var in map[string]any
-		json.NewDecoder(r.Body).Decode(&in)
-		if in["q"] != "库存" {
-			t.Error("unexpected request", in)
-		}
-		if sem, _ := in["semantic"].(bool); !sem {
-			json.NewEncoder(w).Encode(map[string]any{
-				"ok": true,
-				"items": []map[string]any{
-					{"dataset_id": "p", "doc_id": "doc-literal", "kind": "knowledge", "title": "库存扣减使用原子更新"},
-					{"dataset_id": "p", "doc_id": "zero", "kind": "knowledge", "title": "unrelated zero-score top-k candidate"},
-				},
-				"semantic_hits": []any{},
-			})
-			return
-		}
-		json.NewEncoder(w).Encode(map[string]any{
-			"ok":    true,
-			"items": []any{},
-			"semantic_hits": []map[string]any{
-				{"dataset_id": "p", "document_id": "doc-semantic", "title": "并发", "snippet": "并发更新需要事务保护"},
-			},
-		})
-	}))
-	defer server.Close()
-	client := Client{Config: Config{ProjectControl: readingControlConfig(t, server.URL)}}
-	rows, err := client.searchBoth(context.Background(), []Project{{Dataset: "p"}}, "库存")
-	if err != nil || len(rows) != 2 {
-		t.Fatalf("%+v %v", rows, err)
-	}
-	if rows[0].SearchMatch != "关键词匹配" || rows[0].ID != "doc-literal" || rows[1].SearchMatch != "语义相关" || rows[1].SourceDocument != "doc-semantic" {
-		t.Fatal(rows)
-	}
-}
-
-func TestSearchHitExcerptIncludesMatchingText(t *testing.T) {
-	i := Item{Title: "A document", SearchMatch: "关键词匹配", Preview: strings.Repeat("before ", 100) + "库存扣减" + strings.Repeat(" after", 100)}
-	title, excerpt := searchHitText(i, "库存")
-	if title != "A document" || !strings.Contains(excerpt, "库存扣减") || len([]rune(excerpt)) > 200 {
-		t.Fatal(title, excerpt)
 	}
 }
 

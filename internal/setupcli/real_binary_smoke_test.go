@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"flag"
-	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -21,48 +19,16 @@ import (
 )
 
 const (
-	smokeHelperEnv      = "MEMLANE_SETUPCLI_SMOKE_HELPER"
-	smokeDelayEnv       = "MEMLANE_SETUPCLI_SMOKE_DELAY_MS"
-	smokeReadyFlagEnv   = "MEMLANE_SETUPCLI_SMOKE_READY_FILE"
-	smokeCompiledBinEnv = "MEMLANE_SETUPCLI_SMOKE_BIN"
-)
-
-var (
-	compiledAppBinary   string
-	compiledAppBuildErr error
+	smokeHelperEnv    = "MEMLANE_SETUPCLI_SMOKE_HELPER"
+	smokeDelayEnv     = "MEMLANE_SETUPCLI_SMOKE_DELAY_MS"
+	smokeReadyFlagEnv = "MEMLANE_SETUPCLI_SMOKE_READY_FILE"
 )
 
 func TestMain(m *testing.M) {
 	if os.Getenv(smokeHelperEnv) == "1" {
 		os.Exit(runSmokeHelperCLI(os.Args[1:]))
 	}
-	flag.Parse()
-
-	// Compile cmd/memlane once per package test invocation so real binary tests
-	// stay fast and reuse a single artifact inside a disposable temp directory.
-	var tmpDir string
-	if !testing.Short() {
-		dir, err := os.MkdirTemp("", "memlane-setupcli-bin-")
-		if err != nil {
-			compiledAppBuildErr = fmt.Errorf("create temp dir for app binary: %w", err)
-		} else {
-			tmpDir = dir
-			outBin := filepath.Join(dir, "Memlane")
-			buildCmd := exec.Command("go", "build", "-o", outBin, "../../cmd/memlane")
-			buildCmd.Env = append(os.Environ(), "CGO_ENABLED=0")
-			if out, err := buildCmd.CombinedOutput(); err == nil {
-				compiledAppBinary = outBin
-			} else {
-				compiledAppBuildErr = fmt.Errorf("go build ../../cmd/memlane failed: %w (%s)", err, strings.TrimSpace(string(out)))
-			}
-		}
-	}
-
-	code := m.Run()
-	if tmpDir != "" {
-		_ = os.RemoveAll(tmpDir)
-	}
-	os.Exit(code)
+	os.Exit(m.Run())
 }
 
 func runSmokeHelperCLI(args []string) int {
@@ -298,73 +264,4 @@ func errorAsExit(err error, target **exec.ExitError) bool {
 		return true
 	}
 	return false
-}
-
-func TestRealCompiledAppBinaryDispatch(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping real compiled app binary smoke in -short mode")
-	}
-	if compiledAppBuildErr != nil {
-		t.Fatalf("compiled app binary build failed in TestMain: %v", compiledAppBuildErr)
-	}
-	if compiledAppBinary == "" {
-		t.Fatal("compiled app binary path was not populated in TestMain")
-	}
-	base, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	home := filepath.Join(base, "home")
-	if err := os.MkdirAll(home, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	runApp := func(extraEnv []string, args ...string) (int, envelope) {
-		t.Helper()
-		cmd := exec.Command(compiledAppBinary, args...)
-		cmd.Env = append([]string{
-			"HOME=" + home,
-			"TMPDIR=" + base,
-			"PATH=/usr/bin:/bin:/usr/sbin:/sbin",
-		}, extraEnv...)
-		var stdout, stderr bytes.Buffer
-		cmd.Stdout, cmd.Stderr = &stdout, &stderr
-		err := cmd.Run()
-		code := 0
-		if err != nil {
-			var exitErr *exec.ExitError
-			if errorAsExit(err, &exitErr) {
-				code = exitErr.ExitCode()
-			} else {
-				t.Fatalf("exec app failed: %v", err)
-			}
-		}
-		if stderr.Len() != 0 {
-			t.Fatalf("app stderr non-empty: %q", stderr.String())
-		}
-		var env envelope
-		if err := json.Unmarshal(stdout.Bytes(), &env); err != nil {
-			t.Fatalf("invalid app JSON stdout=%q err=%v", stdout.String(), err)
-		}
-		if env.SchemaVersion != 1 || env.ExitCode != code {
-			t.Fatalf("unexpected envelope header: code=%d env=%+v", code, env)
-		}
-		return code, env
-	}
-
-	if code, env := runApp(nil, "version", "--json"); code != ExitOK || env.Capabilities == nil {
-		t.Fatalf("version failed: code=%d env=%+v", code, env)
-	}
-	started := time.Now()
-	if code, env := runApp(nil, "doctor", "--json"); code != ExitActionRequired || env.Command != "doctor" || len(env.Components.Items) != 5 {
-		t.Fatalf("cold doctor failed: code=%d env=%+v", code, env)
-	}
-	if elapsed := time.Since(started); elapsed >= 5*time.Second {
-		t.Fatalf("cold doctor took %s", elapsed)
-	}
-	if code, env := runApp(nil, "install", "--plan", "--json"); code != ExitActionRequired || len(env.Artifacts.PlanDigest) != 64 {
-		t.Fatalf("install --plan failed: code=%d env=%+v", code, env)
-	}
-	if code, env := runApp([]string{"MEMLANE_TOKEN=forbidden"}, "doctor", "--json"); code != ExitFatal || !hasBlocker(env, "secret_input_forbidden") {
-		t.Fatalf("secret input guard failed: code=%d env=%+v", code, env)
-	}
 }

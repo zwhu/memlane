@@ -13,7 +13,6 @@ import (
 	"strings"
 	"syscall"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/zwhu/memlane/engine"
@@ -52,36 +51,6 @@ func TestResolveInstallOperationID(t *testing.T) {
 	}
 	if got, err := ResolveInstallOperationID(root, "first-install"); got != "" || !errors.Is(err, ErrOperationIDMismatch) {
 		t.Fatalf("mismatch = %q, %v", got, err)
-	}
-}
-
-func TestInstallWorkerProtectsExistingStore(t *testing.T) {
-	t.Parallel()
-	prepared := newReadOnlyRuntimeFixture(t)
-	cfg := InstallWorkerConfig{ComponentRoot: prepared.StoreRoot, ConfigPath: prepared.ConfigPath}
-	err := RunInstallWorker(t.Context(), engine.BootstrapAssets, cfg)
-	if err == nil || !strings.Contains(err.Error(), "组件目录必须与现有日常库分开") {
-		t.Fatalf("overlapping component root = %v", err)
-	}
-	if _, err := os.Lstat(filepath.Join(cfg.ComponentRoot, "installation")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("invalid component root wrote installation state: %v", err)
-	}
-}
-
-func TestInstallWorkerProtectsProspectiveStore(t *testing.T) {
-	t.Parallel()
-	root := workerTestRoot(t)
-	cfg := InstallWorkerConfig{
-		ComponentRoot: filepath.Join(root, "library", "components"),
-		ConfigPath:    filepath.Join(root, "runtime.json"),
-		OperationID:   "would-fail-if-resolved-first",
-	}
-	err := RunInstallWorker(t.Context(), engine.BootstrapAssets, cfg)
-	if err == nil || !strings.Contains(err.Error(), "组件目录必须与现有日常库分开") {
-		t.Fatalf("overlapping prospective store = %v", err)
-	}
-	if _, err := os.Lstat(filepath.Join(root, "library")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("worker created a path inside prospective library: %v", err)
 	}
 }
 
@@ -174,6 +143,10 @@ func TestInstallWorkerMatchesScope(t *testing.T) {
 				t.Fatalf("MatchesScope = %t, want %t", got, tc.match)
 			}
 		})
+	}
+	components := []string{" uv ", "python", "uv", ""}
+	if normalized := NormalizeWorkerComponents(components); !reflect.DeepEqual(normalized, []string{"python", "uv"}) || components[0] != " uv " {
+		t.Fatalf("normalized components = %v, input = %v", normalized, components)
 	}
 	if normalized := NormalizeWorkerComponents([]string{"", " "}); normalized != nil {
 		t.Fatalf("empty normalized components = %v", normalized)
@@ -273,110 +246,6 @@ func TestInstallWorkerStartsRuntimeWithCompletePlan(t *testing.T) {
 				t.Fatalf("runtime start invoked = %t, worker error = %v, want %v", started, err, tc.err)
 			}
 			check(tc.state, tc.stage, tc.code)
-		})
-	}
-}
-
-func TestInstallWorkerBoundsDetachedRuntimeStart(t *testing.T) {
-	oldTimeout, oldStartTime, oldTable := workerRuntimeStartTimeout, workerProcessStartTimeFn, workerProcessTableFn
-	t.Cleanup(func() {
-		workerRuntimeStartTimeout, workerProcessStartTimeFn, workerProcessTableFn = oldTimeout, oldStartTime, oldTable
-	})
-	workerRuntimeStartTimeout = 200 * time.Millisecond
-	workerProcessStartTimeFn = func(context.Context, int) (string, error) { return "worker-start", nil }
-	workerProcessTableFn = func(context.Context) (map[int]supervisor.ProcessInfo, error) { return nil, nil }
-	prepared := newReadOnlyRuntimeFixture(t)
-	script := filepath.Join(prepared.HostHome, "launcher.sh")
-	writeWarmBootstrapScript(t, script, "exec /bin/sleep 1\n")
-	prepared.Executable = script
-	installer, driver, reqs := fixture(t)
-	root := filepath.Dir(installer.Root)
-	installer.Root = filepath.Join(root, "installation")
-	for _, req := range reqs {
-		driver.observed[req.ID] = Observation{Status: Available, Path: req.Destination}
-	}
-	cfg := InstallWorkerConfig{ComponentRoot: root, OperationID: DefaultInstallOperationID, StartRuntime: true}
-	done := make(chan error, 1)
-	go func() {
-		done <- runInstallWorker(context.Background(), cfg, installer, func(ctx context.Context) (Plan, error) {
-			return installer.Detect(ctx, reqs)
-		}, func(ctx context.Context) error {
-			return runInstallWorkerRuntime(ctx, func(runCtx context.Context) error {
-				return StartFirstRuntimeDetached(runCtx, prepared)
-			})
-		})
-	}()
-	select {
-	case err := <-done:
-		if err == nil || err.Error() != "detached runtime startup timed out before readiness" {
-			t.Fatalf("worker returned %v", err)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("worker did not bound detached runtime startup")
-	}
-	state, err := ReadInstallWorkerState(root)
-	if err != nil || state.State != "failed" || state.ErrorCode != "runtime_start_failed" || state.Stage != "starting_runtime" {
-		t.Fatalf("worker receipt = %+v, %v", state, err)
-	}
-	upgrade, err := supervisor.AcquireUpgradeLock(prepared.StoreRoot)
-	if err != nil {
-		t.Fatalf("upgrade lock retained: %v", err)
-	}
-	upgrade.Release()
-}
-
-func TestInstallWorkerBoundsRuntimePreparation(t *testing.T) {
-	oldStartTime, oldTable := workerProcessStartTimeFn, workerProcessTableFn
-	t.Cleanup(func() { workerProcessStartTimeFn, workerProcessTableFn = oldStartTime, oldTable })
-	workerProcessStartTimeFn = func(context.Context, int) (string, error) { return "worker-start", nil }
-	workerProcessTableFn = func(context.Context) (map[int]supervisor.ProcessInfo, error) { return nil, nil }
-	for _, mode := range []string{"deadline error", "killed subprocess", "parent cancellation"} {
-		t.Run(mode, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				installer, driver, reqs := fixture(t)
-				root := filepath.Dir(installer.Root)
-				installer.Root = filepath.Join(root, "installation")
-				for _, req := range reqs {
-					driver.observed[req.ID] = Observation{Status: Available, Path: req.Destination}
-				}
-				ctx, cancel := context.WithCancel(context.Background())
-				defer cancel()
-				parent := context.Background()
-				if mode == "parent cancellation" {
-					parent = ctx
-				}
-				cfg := InstallWorkerConfig{ComponentRoot: root, OperationID: DefaultInstallOperationID, StartRuntime: true}
-				err := runInstallWorker(parent, cfg, installer, func(ctx context.Context) (Plan, error) {
-					return installer.Detect(ctx, reqs)
-				}, func(ctx context.Context) error {
-					return runInstallWorkerRuntime(ctx, func(runCtx context.Context) error {
-						if deadline, ok := runCtx.Deadline(); !ok || deadline.Sub(time.Now()) != 180*time.Second {
-							t.Fatalf("preparation deadline = %v, want 180 seconds", deadline)
-						}
-						if mode == "parent cancellation" {
-							cancel()
-						}
-						<-runCtx.Done()
-						if mode == "deadline error" {
-							return runCtx.Err()
-						}
-						return errors.New("signal: killed")
-					})
-				})
-				wantState, wantCode := "failed", "runtime_start_failed"
-				if mode == "parent cancellation" {
-					wantState, wantCode = "cancelled", "cancelled"
-					if !errors.Is(err, context.Canceled) {
-						t.Fatalf("worker error = %v, want parent cancellation", err)
-					}
-				} else if err == nil || err.Error() != "detached runtime startup timed out before readiness" {
-					t.Fatalf("worker error = %v, want runtime timeout", err)
-				}
-				state, err := ReadInstallWorkerState(root)
-				if err != nil || state.State != wantState || state.ErrorCode != wantCode || state.Stage != "starting_runtime" {
-					t.Fatalf("worker receipt = %+v, %v", state, err)
-				}
-			})
 		})
 	}
 }

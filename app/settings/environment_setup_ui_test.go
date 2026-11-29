@@ -141,15 +141,6 @@ func TestOnboardingEnvironmentRecordsPageConsentForDisplayedPlan(t *testing.T) {
 	}
 }
 
-func TestAvailableEnvironmentContinuesWithoutInstallAction(t *testing.T) {
-	a, _ := environmentFixture()
-	a.environment.Plan.Items[0].Observation.Status = bootstrap.Available
-	tt := environmentTester(a)
-	if !tt.HasText("无需下载") || !tt.HasText("启动服务并继续") || tt.HasText("下载并安装") {
-		t.Fatalf("compatible environment requires duplicate installation: %v", tt.Texts())
-	}
-}
-
 func TestOnboardingEnvironmentStartsAndRetriesAfterOwnerCheck(t *testing.T) {
 	config, _ := beta3SetupRuntimeConfig(t)
 	a, item := environmentFixture()
@@ -355,36 +346,6 @@ func TestExplicitMissingRuntimeDoesNotBecomeAnotherFirstInstallation(t *testing.
 	}
 }
 
-func TestFirstWizardKeepsEnvironmentAndConnectionActionsSeparate(t *testing.T) {
-	app, _ := environmentFixture()
-	app.initialSetup = true
-	app.environment.InitialStep = 2
-	app.environment.RuntimeStarted = true
-	app.environment.Plan.Items[0].Observation.Status = bootstrap.Available
-	tester := ui.NewTester(app.View, 1200, 820)
-	if tester.HasText("验证并启用") || !tester.HasText("本地记忆引擎") {
-		t.Fatal("wizard showed generation UI before environment completed")
-	}
-	clickProjectUI(t, tester, "继续")
-	if app.environment.InitialStep != 3 || app.onboardingPage() != onboardingConnect || tester.HasText("验证并启用") {
-		t.Fatal("environment did not advance to the separate connection step")
-	}
-}
-
-func TestDependencyBrandIconsIncludeRuntimeAndDistinctAgentPlugin(t *testing.T) {
-	for _, id := range []string{"python", "uv", "runtime", "cognee-source", "embedding", "agent-plugin"} {
-		if dependencyBrandIcons[id] == nil {
-			t.Fatalf("missing embedded dependency SVG for %q", id)
-		}
-	}
-	if dependencyBrandIcons["agent-plugin"] == dependencyBrandIcons["cognee-source"] {
-		t.Fatal("agent-plugin icon must be distinct from cognee-source icon")
-	}
-	if dependencyBrandIcons["runtime"] == dependencyBrandIcons["cognee-source"] {
-		t.Fatal("runtime icon must be distinct from cognee-source icon")
-	}
-}
-
 func TestIncompatibleAgentPluginExplainsReasonAndDailyScope(t *testing.T) {
 	makeApp := func(initial bool, service string) *testHost {
 		a := newTestHost(Config{
@@ -434,6 +395,9 @@ func TestIncompatibleAgentPluginExplainsReasonAndDailyScope(t *testing.T) {
 		t.Fatalf("missing technical details after expanding details: %v", tt.Texts())
 	}
 	clickProjectUI(t, tt, "更新 Agent 插件")
+	if button, ok := tt.Find("确认更新"); !ok || button.Y+button.H > 820 || daily.environment.Busy {
+		t.Fatal("update confirmation must be visible before installation begins", button)
+	}
 	if !tt.HasText("确认更新 Agent 插件") || !tt.HasText("确认更新") || !tt.HasText("暂不更新") {
 		t.Fatalf("missing update confirmation modal copy: %v", tt.Texts())
 	}
@@ -467,23 +431,6 @@ func TestIncompatibleAgentPluginExplainsReasonAndDailyScope(t *testing.T) {
 				t.Fatalf("%s did not preserve strict incompatible UI: %v", tc.name, tester.Texts())
 			}
 		})
-	}
-}
-
-func TestSettingsEnvironmentUsesV4SkeletonWhileLoading(t *testing.T) {
-	a := newTestHost(Config{}, nil)
-	a.environment.Loading = true
-	a.environment.Loaded = false
-	tt := ui.NewTester(func(c *ui.Context) {
-		ui.Themed(c, homeTheme).Fill().Children(func() {
-			ui.Scroll(c).Fill().Children(func() { a.environmentSetup(c, false) })
-		})
-	}, 1200, 820)
-	if !tt.HasText("运行环境") || !tt.HasText("重新检测") || !tt.HasText("查看详情") {
-		t.Fatalf("missing V4 group header controls: %v", tt.Texts())
-	}
-	if tt.HasText("检测中…") {
-		t.Fatalf("settings environment still renders legacy plain text loading state: %v", tt.Texts())
 	}
 }
 

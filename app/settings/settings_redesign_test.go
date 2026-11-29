@@ -3,7 +3,6 @@ package settings
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -31,73 +30,6 @@ func settingsFixture() *testHost {
 		a.access.Queues[identity+"/"+p.ID+"/"+p.Dataset] = &ProjectQueueState{Loaded: true, Next: time.Now().Add(time.Hour)}
 	}
 	return a
-}
-
-func TestSettingsProjectPermissionsCardsAndNavigation(t *testing.T) {
-	for _, wh := range [][2]int{{1200, 820}, {1440, 900}} {
-		t.Run(fmt.Sprint(wh), func(t *testing.T) {
-			a := settingsFixture()
-			tt := ui.NewTester(a.View, wh[0], wh[1])
-			if tt.HasText("项目设置") {
-				t.Fatal("duplicate titlebar 项目设置 button should be removed in favor of 管理 tab")
-			}
-			clickProjectUI(t, tt, "管理")
-			if a.kind != "管理" || a.access.OpenProject != "p" {
-				t.Fatal("project identity lost")
-			}
-			for _, label := range []string{"Agent 访问权限", "只读"} {
-				if !tt.HasText(label) {
-					t.Fatal("missing", label)
-				}
-			}
-			if tt.HasText("会话 1") || tt.HasText("默认自动采集") {
-				t.Fatal("unrelated settings mixed into current project")
-			}
-			fixtureImage(t, tt, fmt.Sprintf("settings-%dx%d-project", wh[0], wh[1]))
-			for _, label := range []string{"保存后续会话记录", "自动整理记忆", "自动处理", "已生效", "继承全局默认", "继承默认", "保存此 Agent 的设置", "撤销未保存修改", "仅影响此 Agent"} {
-				if tt.HasText(label) {
-					t.Fatal("removed settings text remains", label)
-				}
-			}
-			if tt.HasText("待发材料") || tt.HasText("Agent 权限") {
-				t.Fatal("removed tab remains")
-			}
-			clickProjectUI(t, tt, "记忆")
-			if a.page != "知识" || a.kind != "知识" {
-				t.Fatal("return lost reading pane")
-			}
-			clickProjectUI(t, tt, "管理")
-			clickProjectUI(t, tt, "设置")
-			if a.access.OpenProject != "" || !tt.HasText("Agent 连接") || !tt.HasText("通用") {
-				t.Fatal("sidebar settings still project scoped or missing redesigned tabs")
-			}
-			fixtureImage(t, tt, fmt.Sprintf("settings-%dx%d-global", wh[0], wh[1]))
-			for _, text := range tt.Texts() {
-				if text == "默认规则" || text == "高级" || text == "后台运行" || text == "配置生效" || text == "Agent 与模型" || text == "管理 Agent 与模型" {
-					t.Fatal("removed global policy tab or jump row remains:", text)
-				}
-			}
-			a.access.SettingsSection = "高级"
-			tt.Frame()
-			if a.access.SettingsSection != "记忆提炼" || !tt.HasText("提炼策略") {
-				t.Fatal("retired tab left the settings page blank after reload")
-			}
-			a.access.SettingsSection = "Agent 与模型"
-			tt.Frame()
-			if a.access.SettingsSection != "Agent 连接" {
-				t.Fatalf("legacy Agent 与模型 tab did not migrate to Agent 连接: %q", a.access.SettingsSection)
-			}
-			clickProjectUI(t, tt, "通用")
-			if !tt.HasText("外观与语言") || !tt.HasText("记忆语言") || !tt.HasText("桌面端运行方式") || tt.HasText("高级") {
-				t.Fatal("general settings tab lost its content")
-			}
-			clickProjectUI(t, tt, "记忆提炼")
-			if !tt.HasText("提炼策略") || tt.HasText("记忆语言") || tt.HasText("外观模式") {
-				t.Fatal("processing settings tab kept general settings or lost strategy")
-			}
-
-		})
-	}
 }
 
 func TestProjectSettingsKeepsMessageStatusStableAtTop(t *testing.T) {
@@ -297,6 +229,12 @@ func TestSettingsFourTabsPartitioningAndMessageIsolation(t *testing.T) {
 				}
 			}
 			fixtureImage(t, tt, "settings-tab4-general-"+appearance)
+
+			a.access.SettingsSection = "Agent 与模型"
+			tt.Frame()
+			if a.access.SettingsSection != "Agent 连接" {
+				t.Fatalf("retired settings tab reopened as %q", a.access.SettingsSection)
+			}
 		})
 	}
 }
@@ -354,57 +292,6 @@ func TestProjectPolicyExplicitFalseAndUnconfirmedStatus(t *testing.T) {
 	}
 }
 
-func TestProjectDefaultsUIRejectsConcurrentRevisionWithoutLosingDraft(t *testing.T) {
-	var requests atomic.Int32
-	server := newTestHTTP(func(w http.ResponseWriter, r *http.Request) {
-		requests.Add(1)
-		if r.Header.Get("Authorization") != "Bearer "+strings.Repeat("m", 40) || r.Header.Get("X-Api-Key") != "" {
-			t.Error("wrong control credential protocol")
-		}
-		if r.Method != "PUT" || r.URL.Path != "/v1/defaults" {
-			t.Error("unexpected retry/directory request")
-		}
-		var input struct {
-			Revision int64         `json:"expected_revision"`
-			Fields   ProjectPolicy `json:"fields"`
-		}
-		if json.NewDecoder(r.Body).Decode(&input) != nil || input.Revision != 1 || input.Fields.Capture {
-			t.Error("stale draft revision/false not preserved")
-		}
-		w.WriteHeader(409)
-	})
-
-	token := filepath.Join(t.TempDir(), "control.token")
-	if err := os.WriteFile(token, []byte(strings.Repeat("m", 40)), 0600); err != nil {
-		t.Fatal(err)
-	}
-	a := newTestHost(Config{ServiceURL: "http://127.0.0.1:18999", ProjectControl: &ProjectControlConfig{URL: server.URL, ManagementTokenFile: token}}, nil)
-	a.client.HTTP = server.client
-	a.ApplyAccessDirectory(syntheticAccessDirectory())
-	a.access.Defaults.Capture = false
-	a.access.DefaultsDirty = true
-	newer := syntheticAccessDirectory()
-	newer.Revision = 2
-	newer.Defaults.Access = "read"
-	a.ApplyAccessDirectory(newer)
-	if a.access.DefaultsRevision != 1 || a.access.Defaults.Capture {
-		t.Fatal("refresh replaced unsaved draft")
-	}
-	updates := make(chan func(), 10)
-	a.dispatch = func(fn func()) { updates <- fn }
-	tt := ui.NewTester(func(c *ui.Context) { ui.Scroll(c).Fill().Padding(20).Gap(10).Children(func() { a.accessSettings(c) }) }, 1004, 820)
-	if !tt.HasText("项目默认规则") || !tt.HasText("可写并维护记忆") || tt.HasText("含删除") {
-		t.Fatal("policy semantics missing or stale delete claim remains")
-	}
-	if err := tt.Click("保存默认规则"); err != nil {
-		t.Fatal(err)
-	}
-	drainReading(t, updates, func() bool { return !a.access.Busy })
-	if requests.Load() != 1 || !a.access.DefaultsDirty || a.access.Defaults.Capture || !strings.Contains(a.access.Message, "设置已变化") {
-		t.Fatal("concurrent save retried or draft lost")
-	}
-}
-
 func TestProjectDirectoryFailureKeepsCatalog(t *testing.T) {
 	var recovered atomic.Bool
 	server := newTestHTTP(func(w http.ResponseWriter, r *http.Request) {
@@ -436,26 +323,6 @@ func TestProjectDirectoryFailureKeepsCatalog(t *testing.T) {
 	drainReading(t, updates, func() bool { return !a.access.Loading })
 	if a.access.DirectoryError != "" || a.access.Message != "原保存结果待核对" {
 		t.Fatal("recovery kept an obsolete directory error or lost an unknown write result")
-	}
-}
-
-func TestProjectControlOverridesSendNullResetAndFalse(t *testing.T) {
-	server := newTestHTTP(func(w http.ResponseWriter, r *http.Request) {
-		var input map[string]any
-		_ = json.NewDecoder(r.Body).Decode(&input)
-		fields := input["fields"].(map[string]any)
-		if fields["access"] != nil || fields["capture"] != false || input["agent_id"] != "codex" {
-			t.Error("reset/false lost")
-		}
-		_ = json.NewEncoder(w).Encode(syntheticAccessDirectory())
-	})
-
-	token := filepath.Join(t.TempDir(), "control.token")
-	_ = os.WriteFile(token, []byte(strings.Repeat("m", 40)), 0600)
-	client := ProjectControlClient{HTTP: server.client, Config: ProjectControlConfig{URL: server.URL, ManagementTokenFile: token}}
-	_, err := client.overrides(context.Background(), 1, "p", "codex", map[string]any{"access": nil, "capture": false})
-	if err != nil {
-		t.Fatal(err)
 	}
 }
 

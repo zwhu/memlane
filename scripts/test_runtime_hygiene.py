@@ -23,49 +23,20 @@ disk = _load_module('runtime_hygiene_disk', 'disk-space.py')
 
 
 class DiskSpaceHygieneTests(unittest.TestCase):
-    def test_prune_cleanup_receipts_keeps_latest_n_and_preserves_metadata_files(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            log_dir = Path(tmp) / 'disk-cleanup'
-            log_dir.mkdir()
-            retained_pkg = log_dir / 'retained-package.txt'
-            retained_deps = log_dir / 'retained-dependencies.txt'
-            custom_json = log_dir / 'manual-audit.json'
-            subdir = log_dir / '20261101-000000.json'
-            subdir.mkdir()
-            retained_pkg.write_text('build/keep\n')
-            retained_deps.write_text('/abs/dep\n')
-            custom_json.write_text('{"note": true}\n')
-
-            created = []
-            for idx in range(125):
-                name = f'202611{idx // 60 + 10:02d}-12{idx % 60:02d}00.json'
-                path = log_dir / name
-                path.write_text('{}')
-                created.append(name)
-            expected_kept = set(sorted(created)[-100:])
-
-            removed = disk.prune_cleanup_receipts(log_dir, keep=100)
-            self.assertEqual(len(removed), 25)
-            remaining_receipts = {
-                p.name for p in log_dir.iterdir()
-                if p.is_file() and disk.RECEIPT_NAME_RE.match(p.name)
-            }
-            self.assertEqual(remaining_receipts, expected_kept)
-            self.assertTrue(retained_pkg.is_file())
-            self.assertTrue(retained_deps.is_file())
-            self.assertTrue(custom_json.is_file())
-            self.assertTrue(subdir.is_dir())
-
     def test_finish_deferred_noop_skips_new_receipt_and_prunes_existing_receipts(self):
         usage = namedtuple('Usage', 'total used free')(500 * disk.GIB, 350 * disk.GIB, 150 * disk.GIB)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             log_dir = root / 'build/disk-cleanup'
             log_dir.mkdir(parents=True)
-            retained = log_dir / 'retained-package.txt'
-            retained.write_text('keep\n')
-            for idx in range(105):
-                (log_dir / f'20261110-00{idx // 60:02d}{idx % 60:02d}.json').write_text('{}')
+            metadata = ['retained-package.txt', 'retained-dependencies.txt', 'manual-audit.json']
+            for name in metadata:
+                (log_dir / name).write_text('keep\n')
+            receipt_named_dir = log_dir / '20261101-000000.json'
+            receipt_named_dir.mkdir()
+            names = [f'20261110-00{i // 60:02d}{i % 60:02d}.json' for i in range(105)]
+            for name in names:
+                (log_dir / name).write_text('{}')
 
             with patch('sys.argv', ['disk-space.py', '--finish']), \
                  patch.object(disk, 'ROOT', root), \
@@ -74,9 +45,8 @@ class DiskSpaceHygieneTests(unittest.TestCase):
                  patch.object(disk, 'active_arguments', return_value=[]):
                 disk.main()
 
-            receipts = [p for p in log_dir.iterdir() if p.is_file() and disk.RECEIPT_NAME_RE.match(p.name)]
-            self.assertEqual(len(receipts), 100)
-            self.assertTrue(retained.is_file())
+            self.assertEqual({p.name for p in log_dir.iterdir() if p.is_file()}, set(names[-100:] + metadata))
+            self.assertTrue(receipt_named_dir.is_dir())
 
     def test_other_tasks_ignores_long_lived_dev_start_but_detects_competing_tasks_and_compilers(self):
         task_abs = str(disk.ROOT / 'scripts/task.py')

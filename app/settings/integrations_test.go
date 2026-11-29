@@ -49,37 +49,6 @@ func TestFirstGenerationSetupReadsOnlyConfigurationAndReusesProviderEditor(t *te
 	}
 }
 
-func TestGenerationTerminalValidationClearsObsoleteRunningMessage(t *testing.T) {
-	root := t.TempDir()
-	token := filepath.Join(root, "manager")
-	if err := os.WriteFile(token, []byte(strings.Repeat("x", 40)), 0600); err != nil {
-		t.Fatal(err)
-	}
-	server := newTestHTTP(func(w http.ResponseWriter, r *http.Request) {
-		json.NewEncoder(w).Encode(GenerationValidation{Status: "passed", Plain: true, Schema: true, Quality: true})
-	})
-
-	a := newTestHost(Config{GenerationSetupOnly: true, GenerationFile: filepath.Join(root, "generation.json"),
-		ProjectControl: &ProjectControlConfig{URL: server.URL, ManagementTokenFile: token}}, nil)
-	a.client.HTTP = server.client
-	updates := make(chan func(), 10)
-	a.dispatch = func(fn func()) { updates <- fn }
-	operation := "ui-first-validation"
-	if err := a.recordGenerationOperation(generationUIOperation{Operation: operation, Kind: "validations", Profile: "api", Revision: 1}); err != nil {
-		t.Fatal(err)
-	}
-	a.integrations.ValidationOperation = operation
-	a.integrations.Message = "正在验证，会使用所选 Provider 的额度"
-	a.pollGenerationValidation(operation)
-	generationUpdate(t, updates)
-	if a.integrations.Validation.Status != "passed" || a.integrations.Message != "" {
-		t.Fatal("completed validation still claims a model call is running")
-	}
-	if a.integrations.ValidationCancel != nil {
-		a.integrations.ValidationCancel()
-	}
-}
-
 func TestGenerationEditingSeparatesActiveRevisionAndInvalidatesDraftValidation(t *testing.T) {
 	s := IntegrationState{Generation: GenerationDirectory{Active: &GenerationRef{ID: "old", Revision: 1}, Profiles: map[string][]GenerationRow{
 		"api": {{Revision: 2, Digest: "verified", Profile: GenerationProfile{Mode: "provider", Provider: "custom", Model: "test-model", Endpoint: "https://example.test/v1", CredentialConfigured: true, CredentialVersion: "version"}}}},
@@ -300,37 +269,6 @@ func TestAgentConnectionRowRegisteredAndHealthyShowBalancedBadges(t *testing.T) 
 	badgeBox, bOK := tt.Find("已登记")
 	if !tOK || !bOK || badgeBox.X <= titleBox.X+200 {
 		t.Fatalf("expected registered status badge in right control column: title=%+v badge=%+v", titleBox, badgeBox)
-	}
-}
-
-func TestGenerationSourceEmptyGuideHasSpacingWithoutOverlap(t *testing.T) {
-	for _, dark := range []bool{false, true} {
-		a := settingsFixture()
-		if dark {
-			a.appearance = "dark"
-		} else {
-			a.appearance = "light"
-		}
-		applyAppearance(dark)
-		t.Cleanup(func() { applyAppearance(false) })
-		a.page = "设置"
-		a.access.SettingsSection = "记忆提炼"
-		a.integrations = IntegrationState{
-			Loaded:           true,
-			GenerationLoaded: true,
-			Editor:           true,
-			DraftMode:        "agent_bridge",
-			Generation:       GenerationDirectory{},
-		}
-		tt := ui.NewTester(a.View, 1200, 820)
-		titleBox, tOK := tt.Find("提炼来源")
-		guideBox, gOK := tt.Find("未检测到可用于记忆提炼的本地 CLI 工具")
-		if !tOK || !gOK {
-			t.Fatalf("dark=%v missing source row or empty guide: %v", dark, tt.Texts())
-		}
-		if guideBox.Y <= titleBox.Y+titleBox.H+20 {
-			t.Fatalf("dark=%v empty guide too close to source row: title=%+v guide=%+v", dark, titleBox, guideBox)
-		}
 	}
 }
 

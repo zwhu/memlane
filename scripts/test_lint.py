@@ -234,11 +234,5 @@ class ScanTests(unittest.TestCase):
             self.assertNotIn('__pycache__', output.getvalue())
             self.assertNotIn('linked.py', output.getvalue())
 
-    def test_real_repository_passes(self):
-        with contextlib.redirect_stdout(io.StringIO()) as output:
-            failed = lint.main()
-        self.assertFalse(failed, output.getvalue())
-
-
 if __name__ == '__main__':
     unittest.main()

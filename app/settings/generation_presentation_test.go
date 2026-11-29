@@ -115,47 +115,6 @@ func TestProcessingSourcesKeepDraftsAndDoNotEnableWhileConfiguring(t *testing.T)
 	}
 }
 
-func TestSettingsSeparateProcessingSelectionFromConfigurationAndService(t *testing.T) {
-	a := settingsFixture()
-	a.page = "设置"
-	a.integrations = IntegrationState{Loaded: true, GenerationLoaded: true, Generation: GenerationDirectory{
-		Active: &GenerationRef{ID: "api", Revision: 1}, Profiles: map[string][]GenerationRow{
-			"api": {{Revision: 1, Profile: GenerationProfile{Mode: "provider", Provider: "openai", Model: "fixture-model"}}},
-		}}}
-	tt := ui.NewTester(a.View, 1200, 820)
-	if a.access.SettingsSection != "记忆提炼" || !tt.HasText("使用中") || !tt.HasText("添加配置") || tt.HasText("API Key") || tt.HasText("下次启动") || tt.HasText("管理 Agent 与模型") {
-		t.Fatalf("first tab mixes inline editor or missing merged provider controls: %v", tt.Texts())
-	}
-	fixtureImage(t, tt, "settings-processing-selection")
-	clickProjectUI(t, tt, "配置模型：api")
-	if !a.integrations.GenerationProviderDialog {
-		t.Fatal("model configuration did not open a dialog")
-	}
-	if !tt.HasText("保存配置") || !tt.HasText("API Key") || tt.HasText("切换") || tt.HasText("选择本机 Agent CLI") {
-		t.Fatalf("provider dialog mixes activation or hides editable fields: %v", tt.Texts())
-	}
-	fixtureImage(t, tt, "settings-provider-dialog")
-	clickProjectUI(t, tt, "关闭 Provider 配置")
-	clickProjectUI(t, tt, "Agent 连接")
-	if !tt.HasText("Agent 连接") || tt.HasText("模型配置") || tt.HasText("API Key") {
-		t.Fatalf("agent connection tab should not embed model configuration: %v", tt.Texts())
-	}
-	fixtureImage(t, tt, "settings-agent-connections")
-	clickProjectUI(t, tt, "服务")
-	if !tt.HasText("运行环境") || !tt.HasText("组件状态") || tt.HasText("API Key") || tt.HasText("桌面端运行方式") {
-		t.Fatalf("service tab includes unrelated controls: %v", tt.Texts())
-	}
-	fixtureImage(t, tt, "settings-service")
-	clickProjectUI(t, tt, "通用")
-	if !tt.HasText("外观与语言") || !tt.HasText("外观模式") || !tt.HasText("记忆语言") || !tt.HasText("桌面端运行方式") {
-		t.Fatalf("general tab missing expected controls: %v", tt.Texts())
-	}
-	fixtureImage(t, tt, "settings-general")
-	if a.integrations.Generation.Active.ID != "api" {
-		t.Fatal("tab browsing changed active configuration")
-	}
-}
-
 func TestProcessingAgentChoiceShowsAvailabilityAndValidationSeparately(t *testing.T) {
 	a := newTestHost(Config{}, nil)
 	a.integrations = IntegrationState{Loaded: true, GenerationLoaded: true, Connections: ConnectionsDirectory{Connections: []AgentConnection{
@@ -266,27 +225,6 @@ func TestSwitchAgentBridgeAutoSavesUpdatedDefaultModelAndActivatesDirectly(t *te
 	if a.integrations.Generation.Active == nil || *a.integrations.Generation.Active != handoffRef {
 		t.Fatalf("expected active updated to %+v, got %+v", handoffRef, a.integrations.Generation.Active)
 	}
-}
-
-func TestAgentChoiceOrderIsStableAcrossSaveAndRefresh(t *testing.T) {
-	g := GenerationDirectory{AgentBridges: map[string]GenerationProfile{
-		"codex": {Mode: "agent_bridge", BridgeKind: "codex"}, "pi": {Mode: "agent_bridge", BridgeKind: "pi"}, "traex": {Mode: "agent_bridge", BridgeKind: "traex"}}}
-	check := func() {
-		t.Helper()
-		items := generationWorkspaceGroups(g, "agent_bridge")[0].Items
-		for i, kind := range []string{"codex", "pi", "traex"} {
-			if items[i].Icon != kind {
-				t.Fatal("Agent order changed", items)
-			}
-		}
-	}
-	check()
-	g.Profiles = map[string][]GenerationRow{"agent-pi": {{Revision: 1, Profile: g.AgentBridges["pi"]}}}
-	check()
-	g.Active = &GenerationRef{ID: "agent-pi", Revision: 1}
-	check()
-	g.Profiles["existing-codex"] = []GenerationRow{{Revision: 1, Profile: g.AgentBridges["codex"]}}
-	check()
 }
 
 func TestGenerationAgentBridgeRoundTripKeepsKindProviderAndValidationIdentity(t *testing.T) {

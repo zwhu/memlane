@@ -247,12 +247,6 @@ func (h handlerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 func TestHTTPCodexRetryAndCancel(t *testing.T) {
-	for _, mode := range []string{"handler", "loopback"} {
-		t.Run(mode, func(t *testing.T) { runHTTPCodex(t, mode == "loopback") })
-	}
-}
-
-func runHTTPCodex(t *testing.T, loopback bool) {
 	ready := filepath.Join(t.TempDir(), "ready")
 	quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'" }
 	script := `#!/bin/sh
@@ -295,16 +289,16 @@ esac
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	client := &http.Client{Transport: handlerTransport{s.Handler()}}
+	client := &http.Client{}
 	base := "http://127.0.0.1"
-	if loopback {
-		addr, err := s.StartLoopback("127.0.0.1:0")
-		if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
-			t.Skipf("sandbox denies loopback bind: %v", err)
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
+	addr, err := s.StartLoopback("127.0.0.1:0")
+	switch {
+	case errors.Is(err, syscall.EPERM), errors.Is(err, syscall.EACCES):
+		t.Logf("loopback bind unavailable, using in-process HTTP transport: %v", err)
+		client.Transport = handlerTransport{s.Handler()}
+	case err != nil:
+		t.Fatal(err)
+	default:
 		defer func() {
 			if err := s.Shutdown(ctx); err != nil {
 				t.Error(err)

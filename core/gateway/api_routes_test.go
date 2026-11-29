@@ -1098,6 +1098,8 @@ func TestOverviewSnapshotParityAndLatency(t *testing.T) {
 	_, err = store.EnqueueInboxItem(ctx, domain.CaptureInboxItem{ProjectID: "p", DatasetID: "ds", AgentID: "agent",
 		SessionID: "s", MessageID: "m2", Kind: "capture_qa", PayloadJSON: `{}`})
 	must(t, err)
+	_, _, err = store.EnqueueSessionFlushJob(ctx, "p", "ds", "pending-session")
+	must(t, err)
 	manage(t, s, "POST", "/api/search", `{"q":"snap","limit":2}`, 200)
 	before := overviewTableCounts(t, store)
 	var changesBefore, changesAfter int
@@ -1117,8 +1119,8 @@ func TestOverviewSnapshotParityAndLatency(t *testing.T) {
 		t.Fatal(out)
 	}
 	p := out.Projects[0]
-	if p.UnreadStateRev != 8 || p.UnreadCount != 99 || p.CatalogVersion != "sync-version" || p.InboxPending != 1 || p.InboxFailed != 1 ||
-		p.SessionCount != 240 || p.LastError != "pipeline rejected" || out.Inbox.Pending != 1 || out.Inbox.Failed != 1 {
+	if p.UnreadStateRev != 8 || p.UnreadCount != 99 || p.CatalogVersion != "sync-version" || p.InboxPending != 2 || p.InboxFailed != 1 ||
+		p.SessionCount != 240 || p.LastError != "pipeline rejected" || out.Inbox.Pending != 2 || out.Inbox.Failed != 1 {
 		t.Fatal(p, out.Inbox)
 	}
 	if len(out.RecallEvents) != 3 || !out.RecallEventsMore || len(out.RecallStats) != 1 || out.RecallStats[0].TotalQueries != 10 ||

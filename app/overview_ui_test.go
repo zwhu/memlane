@@ -154,9 +154,6 @@ func TestOverviewLayoutAndContinuousUIFixture(t *testing.T) {
 			if knowledge.X+knowledge.W > dynamic.X || knowledge.W < 200 || dynamic.X > float32(size[0]-200) {
 				t.Fatalf("columns overlap or squeeze: knowledge=%+v dynamic=%+v", knowledge, dynamic)
 			}
-			if tt.HasText("下一页") || tt.HasText("上一页") {
-				t.Fatal("obsolete pagination visible")
-			}
 			day := time.Now().Format("2006-01-02")
 			if err := tt.Click(day + " · 新增 4 条记忆"); err != nil {
 				t.Fatal(err)
@@ -197,9 +194,6 @@ func TestOverviewLayoutAndContinuousUIFixture(t *testing.T) {
 			}
 			if a.overviewState.ExpandedEvent != "" || tt.HasText("任务失败详情") {
 				t.Fatal("failure detail dialog did not close")
-			}
-			if tt.HasText("项目入口") {
-				t.Fatal("obsolete project grid visible on V4 overview")
 			}
 			footer, _ := tt.Find("服务 · 已连接")
 			if footer.Y > float32(size[1]) || footer.Y < float32(size[1]-70) {
@@ -277,9 +271,6 @@ func TestOverviewFixedListsAreCappedAndScrollIndependently(t *testing.T) {
 			}
 			if len(a.overviewDisplayedRows(time.Now())) != 20 || !tt.HasText("Synthetic event 49") || tt.HasText("Synthetic event 50") {
 				t.Fatal("list caps incorrect")
-			}
-			if tt.HasText("下一页") || tt.HasText("查看全部动态") || tt.HasText("加载更多动态") {
-				t.Fatal("obsolete footer controls visible")
 			}
 			tt.Scroll(right.X+20, right.Y+80, 0, 180)
 			if v.ActivityScroll.Y <= 0 || v.KnowledgeScroll.Y != 0 {

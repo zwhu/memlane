@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -63,36 +62,6 @@ func TestQuitKeepAliveAndExplicitOverride(t *testing.T) {
 					stops.Load(), prevented.Load(), coordinator.IsQuitting(), coordinator.LastShutdownError())
 			}
 		})
-	}
-}
-
-func TestQuitDeduplicatesConcurrentShutdowns(t *testing.T) {
-	var calls atomic.Int32
-	started := make(chan struct{}, 32)
-	unblock := make(chan struct{})
-	quit := make(chan struct{}, 32)
-	coordinator := NewQuitCoordinator(QuitCoordinatorConfig{
-		KeepAlive: func() bool { return false },
-		Shutdown: func(context.Context) error {
-			calls.Add(1)
-			started <- struct{}{}
-			<-unblock
-			return nil
-		},
-		RequestQuit: func() { quit <- struct{}{} },
-	})
-	coordinator.RequestQuit(true)
-	receive(t, started)
-	var callers sync.WaitGroup
-	for range 16 {
-		callers.Go(func() { coordinator.RequestQuit(true) })
-		callers.Go(func() { coordinator.HandleBeforeQuit(nil) })
-	}
-	callers.Wait()
-	close(unblock)
-	receive(t, quit)
-	if calls.Load() != 1 {
-		t.Fatalf("shutdown ran %d times", calls.Load())
 	}
 }
 

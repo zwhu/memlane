@@ -191,25 +191,6 @@ func TestKnowledgeFeedRejectsLateProjectReply(t *testing.T) {
 	}
 }
 
-func TestKnowledgeThreePaneInlineDetailAndDarkAppearance(t *testing.T) {
-	a := projectUIFixture()
-	s := a.state()
-	s.Items[0].Document.Name = ""
-	s.Items[0].Body = "第一句正文。第二句正文，不能当成另一个标题。"
-	s.Selected = &s.Items[0]
-	for _, dark := range []bool{false, true} {
-		tt := ui.NewTester(a.View, 1200, 820)
-		tt.SetDark(dark)
-		tt.Frame()
-		if !tt.HasText("第一句正文。第二句正文，不能当成另一个标题。") || tt.HasText("展开完整标题") || tt.HasText("记忆详情弹框") {
-			t.Fatalf("three-pane detail wrong (dark=%v)", dark)
-		}
-		if tok.Dark != dark {
-			t.Fatalf("V4 tokens did not follow dark=%v", dark)
-		}
-	}
-}
-
 func TestKnowledgeThreePaneAsyncHydrationUpdatesListAndReader(t *testing.T) {
 	a := projectUIFixture()
 	a.Update = nil

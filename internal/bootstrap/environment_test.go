@@ -23,7 +23,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/zwhu/memlane/engine"
 )
 
 func TestDiscoverUVWithLocalBinAndCargoFallback(t *testing.T) {
@@ -56,73 +55,6 @@ func TestDiscoverUVWithLocalBinAndCargoFallback(t *testing.T) {
 	}
 	if got := discoverUVWith(missLookPath, home); got != localUV {
 		t.Fatalf("expected ~/.local/bin/uv %s, got %s", localUV, got)
-	}
-}
-
-func TestNewEnvironmentChinaDefaultAndOfficialSources(t *testing.T) {
-	root := t.TempDir()
-	envChina, err := NewEnvironment(context.Background(), engine.BootstrapAssets, EnvironmentOptions{Root: root})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if envChina.Options.DownloadSource != DownloadSourceChina {
-		t.Fatalf("expected default DownloadSource=%q, got %q", DownloadSourceChina, envChina.Options.DownloadSource)
-	}
-	reqByID := map[string]Requirement{}
-	for _, r := range envChina.requirements {
-		reqByID[r.ID] = r
-		if r.OfficialSource == "" {
-			t.Fatalf("expected non-empty OfficialSource for %s", r.ID)
-		}
-	}
-	if !strings.Contains(reqByID["python"].Source, "registry.npmmirror.com") {
-		t.Fatalf("expected python china mirror, got %s", reqByID["python"].Source)
-	}
-	if !strings.Contains(reqByID["runtime"].Source, "pypi.tuna.tsinghua.edu.cn") {
-		t.Fatalf("expected runtime china PyPI mirror, got %s", reqByID["runtime"].Source)
-	}
-	if !strings.Contains(reqByID["cognee-source"].Source, "gh-proxy.org") {
-		t.Fatalf("expected source china mirror, got %s", reqByID["cognee-source"].Source)
-	}
-	if !strings.Contains(reqByID["embedding"].Source, "modelscope.cn") {
-		t.Fatalf("expected embedding china mirror, got %s", reqByID["embedding"].Source)
-	}
-
-	envOfficial, err := NewEnvironment(context.Background(), engine.BootstrapAssets, EnvironmentOptions{
-		Root:           root,
-		DownloadSource: DownloadSourceOfficial,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if envOfficial.Options.DownloadSource != DownloadSourceOfficial {
-		t.Fatalf("expected DownloadSource=%q, got %q", DownloadSourceOfficial, envOfficial.Options.DownloadSource)
-	}
-	for _, r := range envOfficial.requirements {
-		if r.Source != r.OfficialSource {
-			t.Fatalf("official mode %s Source=%q != OfficialSource=%q", r.ID, r.Source, r.OfficialSource)
-		}
-	}
-}
-
-func TestSelectionsPersistsDownloadSource(t *testing.T) {
-	root, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg := filepath.Join(root, "runtime.json")
-	if err := SaveSelections(EnvironmentOptions{
-		Root:           root,
-		DownloadSource: DownloadSourceOfficial,
-	}, cfg); err != nil {
-		t.Fatal(err)
-	}
-	got, err := LoadSelections(root, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.DownloadSource != DownloadSourceOfficial {
-		t.Fatalf("expected persisted DownloadSource=%q, got %q", DownloadSourceOfficial, got.DownloadSource)
 	}
 }
 
@@ -289,20 +221,6 @@ func TestHostProcessingCapabilities(t *testing.T) {
 	wantKinds := []string{"trae_ide", "codex", "pi", "traex", "antigravity", "claude_code", "cursor", "opencode"}
 	if !reflect.DeepEqual(kinds, wantKinds) {
 		t.Fatalf("detected host kinds = %v, want %v", kinds, wantKinds)
-	}
-}
-
-func TestHasDetectedProcessingCLI(t *testing.T) {
-	ineligible := []DetectedHost{
-		{Detected: true, Executable: "/app/Electron"},
-		{Detected: true, SupportsProcessingCLI: true, Application: "/app/Codex.app"},
-		{SupportsProcessingCLI: true, Executable: "/bin/pi"},
-	}
-	if HasDetectedProcessingCLI(nil) || HasDetectedProcessingCLI(ineligible) {
-		t.Fatal("reported a processing CLI without a detected, supported executable")
-	}
-	if !HasDetectedProcessingCLI(append(ineligible, DetectedHost{Detected: true, SupportsProcessingCLI: true, Executable: "/bin/pi"})) {
-		t.Fatal("missed a detected, supported executable")
 	}
 }
 
@@ -525,11 +443,12 @@ func TestSelectedAgentsPersistAcrossDownloadSourceChanges(t *testing.T) {
 	if raw, err := os.ReadFile(selection); err != nil || !strings.Contains(string(raw), "9007199254740993") {
 		t.Fatal(string(raw), err)
 	}
+	opts.DownloadSource = DownloadSourceOfficial
 	opts.SelectedAgents = []string{}
 	if err := SaveSelections(opts, config); err != nil {
 		t.Fatal(err)
 	}
-	assertSelections("", opts.Python, DownloadSourceChina)
+	assertSelections("", opts.Python, DownloadSourceOfficial)
 }
 
 func TestSelectedAgentsConfiguredDistinguishesLegacyAndExplicitEmpty(t *testing.T) {

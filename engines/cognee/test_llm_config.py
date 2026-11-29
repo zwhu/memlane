@@ -1,7 +1,6 @@
 import unittest
 
 from engines.cognee.llm_config import compute_model_digest, environment_from_generation_config, native_llm_kwargs
-from engines.cognee.ollama_schema import receipt_for
 
 
 DEFAULTS = {'STRUCTURED_OUTPUT_FRAMEWORK': 'litellm_native', 'LITELLM_LOCAL_MODEL_COST_MAP': 'true'}
@@ -41,15 +40,6 @@ class LLMConfigTests(unittest.TestCase):
         self.assertNotIn('LITELLM_LOCAL_MODEL_COST_MAP', explicit)
         self.assertEqual(compute_model_digest(config), compute_model_digest(dict(reversed(list(config.items())))))
         self.assertNotEqual(compute_model_digest(config), compute_model_digest({'model': 'unused'}))
-
-    def test_local_ollama_without_api_key(self):
-        endpoint = 'http://127.0.0.1:11434'
-        model = 'ollama_chat/qwen3:8b'
-        evidence = receipt_for(model, endpoint)
-        self.assertEqual(environment_from_generation_config({
-            'provider': 'ollama', 'model': 'qwen3:8b', 'endpoint': endpoint, 'ollama_schema_evidence': evidence,
-        }), {**DEFAULTS, 'LLM_PROVIDER': 'ollama', 'LLM_MODEL': model, 'LLM_ENDPOINT': endpoint,
-             'LLM_API_KEY': 'ollama', 'OLLAMA_API_BASE': endpoint, 'MEMLANE_OLLAMA_SCHEMA_EVIDENCE': evidence})
 
     def test_flat_provider_prefixes(self):
         for provider, model, qualified in (

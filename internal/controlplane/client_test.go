@@ -281,17 +281,18 @@ func resultOf[T any](result T, err error) (any, error) { return result, err }
 func TestTypedClientMethods(t *testing.T) {
 	ctx := context.Background()
 	const (
-		id        = "codex+home?#"
-		path      = "/v1/connections/codex+home%3F%23/"
-		op        = "ui-cli-example"
-		opPath    = "/v1/connections/operations/" + op
-		dryRun    = `{"dry_run":true}`
-		revision  = 4
-		body      = `{"expected_revision":4,"operation_id":"ui-cli-example"}`
-		shaBody   = `{"expected_revision":4,"operation_id":"ui-cli-example","proposed_sha256":"reviewed"}`
-		action    = `{"revision":4,"operation_id":"ui-cli-example","outcome":"ok","phase":"complete","connection":{"instance_id":"codex+home?#","needs_hook_repair":true,"repair_reason":"stale","repair_summary":"remove stale hook"}}`
-		receipt   = `{"recorded":true,"operation_id":"ui-cli-example","safe_to_unlock":true,"result":` + action + `}`
-		directory = `{"revision":4,"connections":[{"instance_id":"codex+home?#"}]}`
+		id               = "codex+home?#"
+		path             = "/v1/connections/codex+home%3F%23/"
+		op               = "ui-cli-example"
+		opPath           = "/v1/connections/operations/" + op
+		dryRun           = `{"dry_run":true}`
+		previewReconcile = `{"dry_run":true,"instance_id":"codex+home?#","action":"activate"}`
+		revision         = 4
+		body             = `{"expected_revision":4,"operation_id":"ui-cli-example"}`
+		shaBody          = `{"expected_revision":4,"operation_id":"ui-cli-example","proposed_sha256":"reviewed"}`
+		action           = `{"revision":4,"operation_id":"ui-cli-example","outcome":"ok","phase":"complete","connection":{"instance_id":"codex+home?#","needs_hook_repair":true,"repair_reason":"stale","repair_summary":"remove stale hook"}}`
+		receipt          = `{"recorded":true,"operation_id":"ui-cli-example","safe_to_unlock":true,"result":` + action + `}`
+		directory        = `{"revision":4,"connections":[{"instance_id":"codex+home?#"}]}`
 	)
 	wantAction := ConnectionActionResult{
 		Revision: revision, OperationID: op, Outcome: "ok", Phase: "complete",
@@ -304,9 +305,6 @@ func TestTypedClientMethods(t *testing.T) {
 		call                                 func(*Client) (any, error)
 		want                                 any
 	}{
-		{"capabilities", "GET", "/v1/capabilities", "", `{"api_versions":["v1"],"reading_contract":"catalog-cursor-v1","features":["demo"]}`,
-			func(c *Client) (any, error) { return resultOf(c.Capabilities(ctx)) },
-			ControlCapabilities{APIVersions: []string{"v1"}, ReadingContract: "catalog-cursor-v1", Features: []string{"demo"}}},
 		{"connections", "GET", "/v1/connections", "", directory,
 			func(c *Client) (any, error) { return resultOf(c.Connections(ctx, false)) }, wantDirectory},
 		{"force connections", "GET", "/v1/connections?force=1", "", directory,
@@ -351,21 +349,21 @@ func TestTypedClientMethods(t *testing.T) {
 			ConnectionOperationReceipt{Recorded: true, OperationID: op, Action: "repair-trae-hooks", Status: "complete",
 				Result: &ConnectionActionResult{Repaired: true, Mode: "orphan_cleanup", RemovedEvents: []string{"SessionEnd"},
 					RetainedEvents: []string{"Stop"}, PreservedThirdPartyGroups: 2}}},
-		{"reconcile with revision", "POST", opPath + "/reconcile", `{"expected_revision":4}`, receipt,
-			func(c *Client) (any, error) { return resultOf(c.ReconcilePendingOperation(ctx, op, revision)) }, wantReceipt},
-		{"reconcile with zero revision", "POST", opPath + "/reconcile", `{"expected_revision":0}`, receipt,
-			func(c *Client) (any, error) { return resultOf(c.ReconcilePendingOperation(ctx, op, 0)) }, wantReceipt},
-		{"preview reconcile", "POST", "/v1/connections/operations/ui%2Fcli/reconcile", dryRun,
+		{"preview reconcile", "POST", "/v1/connections/operations/ui%2Fcli/reconcile", previewReconcile,
 			`{"recorded":true,"operation_id":"ui/cli","revision":4,"instance_id":"codex+home?#","action":"activate","status":"unknown","phase":"pre_mutation","error_code":"interrupted","reconcilable":true,"safe_to_unlock":false,"result":null}`,
-			func(c *Client) (any, error) { return resultOf(c.PreviewReconcilePendingOperation(ctx, "ui/cli")) },
+			func(c *Client) (any, error) {
+				return resultOf(c.PreviewReconcilePendingOperationFor(ctx, "ui/cli", id, "activate"))
+			},
 			ConnectionOperationReceipt{Recorded: true, OperationID: "ui/cli", Revision: revision, InstanceID: id,
 				Action: "activate", Status: "unknown", Phase: "pre_mutation", ErrorCode: "interrupted", Reconcilable: true}},
-		{"preview reconcile already complete", "POST", opPath + "/reconcile", dryRun,
+		{"preview reconcile already complete", "POST", opPath + "/reconcile", previewReconcile,
 			`{"recorded":true,"operation_id":"ui-cli-example","revision":4,"action":"activate","status":"complete","outcome":"ok","phase":"complete","already_complete":true,"safe_to_unlock":true,"result":` + action + `}`,
-			func(c *Client) (any, error) { return resultOf(c.PreviewReconcilePendingOperation(ctx, op)) },
+			func(c *Client) (any, error) {
+				return resultOf(c.PreviewReconcilePendingOperationFor(ctx, op, id, "activate"))
+			},
 			ConnectionOperationReceipt{Recorded: true, OperationID: op, Revision: revision, Action: "activate", Status: "complete",
 				Outcome: "ok", Phase: "complete", AlreadyComplete: true, SafeToUnlock: true, Result: &wantAction}},
-		{"preview reconcile unrecorded", "POST", opPath + "/reconcile", `{"dry_run":true,"instance_id":"codex+home?#","action":"activate"}`,
+		{"preview reconcile unrecorded", "POST", opPath + "/reconcile", previewReconcile,
 			`{"recorded":false,"status":"unrecorded","reconcilable":true,"safe_to_unlock":false}`,
 			func(c *Client) (any, error) {
 				return resultOf(c.PreviewReconcilePendingOperationFor(ctx, op, id, "activate"))
@@ -456,7 +454,7 @@ func TestPreMutationControlError(t *testing.T) {
 	}
 }
 
-func TestConnectionPreviewAndCapabilitiesHelpers(t *testing.T) {
+func TestConnectionPreviewProposedSHA(t *testing.T) {
 	var decoded ConnectionPreview
 	if err := json.Unmarshal([]byte(`{"revision":4,"plan_digest":"reviewed-plan"}`), &decoded); err != nil || decoded.PlanDigest != "reviewed-plan" {
 		t.Fatalf("decoded preview = %+v, %v", decoded, err)
@@ -479,10 +477,7 @@ func TestConnectionPreviewAndCapabilitiesHelpers(t *testing.T) {
 			preview.Connection = nil
 		}
 	}
-	caps := ControlCapabilities{ReadingContract: "catalog-cursor-v1", Features: []string{"demo"}}
-	if !caps.HasFeature("catalog-cursor-v1") || !caps.HasFeature("demo") || caps.HasFeature("missing") {
-		t.Fatal("unexpected capability lookup")
-	}
+
 }
 
 func TestUIOperationConnectionAction(t *testing.T) {

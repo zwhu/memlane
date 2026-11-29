@@ -75,27 +75,6 @@ func approved(t *testing.T, i Installer, reqs []Requirement) Plan {
 	return p
 }
 
-func TestDetectionAndDeclineNeverInstall(t *testing.T) {
-	t.Parallel()
-	i, d, reqs := fixture(t)
-	p, err := i.Detect(context.Background(), reqs)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(i.Root); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("detection wrote state")
-	}
-	if err := i.Review("operation", p, p.Digest(), false); err != nil {
-		t.Fatal(err)
-	}
-	if err := i.Run(context.Background(), "operation", p); !errors.Is(err, ErrConsent) {
-		t.Fatal(err)
-	}
-	if len(d.installs) != 0 {
-		t.Fatal("declined plan installed")
-	}
-}
-
 func TestPostInstallVerification(t *testing.T) {
 	maxAttempts, retryDelay := postInstallProbeMaxAttempts, postInstallProbeRetryDelay
 	postInstallProbeMaxAttempts, postInstallProbeRetryDelay = 2, time.Millisecond

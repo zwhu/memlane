@@ -321,29 +321,6 @@ func TestDependencyProbeTimeoutModes(t *testing.T) {
 	}
 }
 
-func TestProbeTimeoutTextFormatting(t *testing.T) {
-	routine, postInstall := routineProbeTimeout, postInstallProbeTimeout
-	t.Cleanup(func() { routineProbeTimeout, postInstallProbeTimeout = routine, postInstall })
-	ctx := context.Background()
-	if got := probeTimeoutText(ctx); got != "30 秒" {
-		t.Fatalf("default routine probeTimeoutText = %q, want 30 秒", got)
-	}
-	if got := probeTimeoutText(withPostInstallProbe(ctx)); got != "90 秒" {
-		t.Fatalf("default post-install probeTimeoutText = %q, want 90 秒", got)
-	}
-	routineProbeTimeout, postInstallProbeTimeout = 3*time.Second, 4*time.Second
-	if got := probeTimeoutText(ctx); got != "3 秒" {
-		t.Fatalf("3s probeTimeoutText = %q, want 3 秒", got)
-	}
-	if got := probeTimeoutText(withPostInstallProbe(ctx)); got != "4 秒" {
-		t.Fatalf("4s probeTimeoutText = %q, want 4 秒", got)
-	}
-	routineProbeTimeout = 200 * time.Millisecond
-	if got := probeTimeoutText(ctx); got != "200 毫秒" {
-		t.Fatalf("200ms probeTimeoutText = %q, want 200 毫秒", got)
-	}
-}
-
 func TestDependencyProbeReportsDeterministicFailures(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {

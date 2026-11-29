@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -418,6 +419,10 @@ func TestRunnerStatusMapping(t *testing.T) {
 		{404, `{"detail":"dataset_not_provisioned: extra"}`, "not_found", "", engine.ErrNotFound},
 		{404, `{"detail":"dataset_not_provisioned"}`, datasetNotProvisionedCode, "", engine.ErrDatasetNotProvisioned},
 		{409, `{"code":"write_conflict"}`, "conflict", "", engine.ErrConflict},
+		{409, `{"detail":"unknown_custom_detail"}`, "conflict", "", engine.ErrConflict},
+		{409, `{"detail":"generation_handoff_busy"}`, "generation_handoff_busy", "", engine.ErrConflict},
+		{409, `{"detail":"generation_handoff_in_progress"}`, "generation_handoff_in_progress", "", engine.ErrConflict},
+		{409, `{"detail":"idempotency_key_conflict"}`, "idempotency_key_conflict", "", engine.ErrConflict},
 		{409, `{"code":"model_digest_mismatch"}`, modelDigestMismatchCode, "", engine.ErrModelDigestMismatch},
 		{409, `{"error":"model_digest_mismatch"}`, modelDigestMismatchCode, "", engine.ErrModelDigestMismatch},
 		{409, `{"detail":"model_digest_mismatch: active model changed"}`, modelDigestMismatchCode, "", engine.ErrModelDigestMismatch},
@@ -454,8 +459,11 @@ func TestRunnerStatusMapping(t *testing.T) {
 			if tc.status == http.StatusInternalServerError && errors.Is(err, engine.ErrUnavailable) {
 				t.Fatalf("HTTP 500 must not wrap ErrUnavailable: %#v", err)
 			}
-			if tc.wantMsg != "" && typed.Message != tc.wantMsg {
-				t.Fatalf("message = %q, want %q", typed.Message, tc.wantMsg)
+			if tc.wantMsg != "" {
+				wantError := fmt.Sprintf("HTTP %d: %s: %s", tc.status, tc.code, tc.wantMsg)
+				if typed.Message != tc.wantMsg || typed.Error() != wantError {
+					t.Fatalf("error = %q, want %q", typed.Error(), wantError)
+				}
 			}
 			if tc.body != "" && strings.Contains(err.Error(), tc.body) {
 				t.Error("engine error exposes response body")
@@ -725,37 +733,6 @@ func TestAdapterTimeoutClassification(t *testing.T) {
 			t.Fatalf("net.Error timeout = %#v (%v), want %s wrapping DeadlineExceeded & ErrUnavailable", err, err, extractTimeoutCode)
 		}
 	})
-}
-
-func TestRunnerStatus409PreservesStructuredConflictCodes(t *testing.T) {
-	cases := []struct {
-		detail   string
-		wantCode string
-		wantErr  error
-	}{
-		{"idempotency_key_conflict", "idempotency_key_conflict", engine.ErrConflict},
-		{"generation_handoff_in_progress", "generation_handoff_in_progress", engine.ErrConflict},
-		{"generation_handoff_busy", "generation_handoff_busy", engine.ErrConflict},
-		{"model_digest_mismatch", "model_digest_mismatch", engine.ErrModelDigestMismatch},
-		{"unknown_custom_detail", "conflict", engine.ErrConflict},
-	}
-	for _, tc := range cases {
-		t.Run(tc.detail, func(t *testing.T) {
-			a, _ := openTestAdapter(t, func(w http.ResponseWriter, _ *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusConflict)
-				_, _ = w.Write([]byte(`{"detail":"` + tc.detail + `"}`))
-			})
-			_, err := a.Ingest(context.Background(), engine.IngestRequest{
-				Scope: engine.Scope{DatasetID: "ds"}, Kind: engine.IngestKindCaptureQA,
-				Content: map[string]any{"question": "q", "answer": "a"},
-			})
-			var typed *engine.EngineError
-			if !errors.As(err, &typed) || typed.StatusCode != http.StatusConflict || typed.Code != tc.wantCode || !errors.Is(err, tc.wantErr) {
-				t.Fatalf("409 detail=%q -> %#v (%v), want code=%q err=%v", tc.detail, typed, err, tc.wantCode, tc.wantErr)
-			}
-		})
-	}
 }
 
 func TestAdapterEnsureDatasetAndIndexCode(t *testing.T) {

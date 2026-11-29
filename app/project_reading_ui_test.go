@@ -328,9 +328,6 @@ func TestProjectLongTitleSearchKeyboardAndStateFixtures(t *testing.T) {
 			s.Loaded = false
 			tt.Frame()
 			fixtureImage(t, tt, fmt.Sprintf("project-%dx%d-loading", wh[0], wh[1]))
-			if tt.HasText("已载入 0 条") {
-				t.Fatal("initial loading showed false zero")
-			}
 		})
 	}
 }

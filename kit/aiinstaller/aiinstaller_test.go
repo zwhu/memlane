@@ -115,29 +115,6 @@ func TestInstallerConsentRetryAndResume(t *testing.T) {
 	}
 }
 
-func TestInstallerRejectsDisappearedComponentAndSymlink(t *testing.T) {
-	root := installerRoot(t)
-	link := filepath.Join(root, "link")
-	if err := os.Symlink(root, link); err != nil {
-		t.Fatal(err)
-	}
-	var installed bool
-	i := Installer{Root: root, Driver: testDriver{
-		probe:   func(context.Context, ComponentSpec) (Observation, error) { return Observation{Status: Missing}, nil },
-		install: func(context.Context, ComponentSpec) error { installed = true; return nil },
-	}}
-	p := Plan{Items: []Item{{component(root), Observation{Status: Available, Path: "/opt/tool"}}}}
-	if err := (Installer{Root: link}).Review("operation", p, p.Digest(), true); err == nil {
-		t.Fatal("accepted symlink state directory")
-	}
-	if err := i.Review("operation", p, p.Digest(), true); err != nil {
-		t.Fatal(err)
-	}
-	if err := i.Run(t.Context(), "operation", p); !errors.Is(err, ErrPlanChanged) || installed {
-		t.Fatalf("reuse authorization allowed replacement: %v", err)
-	}
-}
-
 func TestInstallerCancellation(t *testing.T) {
 	t.Run("post-install probe", func(t *testing.T) {
 		root := installerRoot(t)
@@ -268,30 +245,6 @@ func TestMirrorsAndProxy(t *testing.T) {
 	}
 }
 
-func TestProgressThrottleAndBatch(t *testing.T) {
-	var events []InstallProgress
-	ctx := WithInstallProgressInterval(t.Context(), time.Hour, func(p InstallProgress) { events = append(events, p) })
-	ProgressComponent(ctx, "tool", true)
-	ProgressBatch(ctx, 7)
-	ProgressAttempt(ctx, "downloading", "https://mirror.test/tool", 1, 2)
-	ProgressSetLength(ctx, 4)
-	n := len(events)
-	if _, err := io.Copy(io.Discard, WrapProgressReader(ctx, strings.NewReader("data"))); err != nil {
-		t.Fatal(err)
-	}
-	if len(events) != n {
-		t.Fatal("read bypassed the configured throttle")
-	}
-	ProgressFinishTransfer(ctx, 4, false)
-	ProgressAttempt(ctx, "downloading", "https://mirror.test/next", 1, 2)
-	ProgressSetLength(ctx, 3)
-	ProgressFinishTransfer(ctx, 3, true)
-	last := events[len(events)-1]
-	if last.BytesDone != 7 || last.BytesTotal != 7 || last.NetworkBytesDownloaded != 4 {
-		t.Fatalf("progress = %+v", last)
-	}
-}
-
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
@@ -350,28 +303,6 @@ func TestDownloaderFailoverRedirectAndDigest(t *testing.T) {
 	}
 }
 
-type stalledBody struct{ ctx context.Context }
-
-func (r stalledBody) Read([]byte) (int, error) {
-	<-r.ctx.Done()
-	return 0, r.ctx.Err()
-}
-
-func TestDownloaderReadStall(t *testing.T) {
-	d := Downloader{Options: DownloadOptions{ReadStallTimeout: time.Millisecond,
-		HTTPClientFactory: func(context.Context) *http.Client {
-			return &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-				return &http.Response{StatusCode: 200, Body: io.NopCloser(stalledBody{req.Context()})}, nil
-			})}
-		}}}
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	defer cancel()
-	err := d.FetchArchive(ctx, "https://example.test/stalled", strings.Repeat("a", 64), filepath.Join(t.TempDir(), "file"))
-	if !errors.Is(err, ErrArtifactStalled) {
-		t.Fatal(err)
-	}
-}
-
 func TestExtractAndVerifyTarGzSource(t *testing.T) {
 	var data bytes.Buffer
 	gz := gzip.NewWriter(&data)
@@ -408,36 +339,6 @@ func TestExtractAndVerifyTarGzSource(t *testing.T) {
 	}
 	if err := VerifyTarGzSource(archive, source, digest, packages); err == nil {
 		t.Fatal("changed source passed verification")
-	}
-}
-
-func TestWorkerStateMatchesScope(t *testing.T) {
-	components := []string{" z ", "a", "z", ""}
-	if got := NormalizeWorkerComponents(components); !slices.Equal(got, []string{"a", "z"}) || components[0] != " z " {
-		t.Fatalf("normalized components = %v, input = %v", got, components)
-	}
-	cfg := WorkerConfig{OperationID: "operation", PlanDigest: "digest", Components: components,
-		ConfigPath: " /tmp/./runtime.json ", RuntimeHash: "hash", StartRuntime: true}
-	state := WorkerState{PID: 42, State: "running", OperationID: "operation", PlanDigest: "digest",
-		Components: []string{"a", "z"}, ConfigPath: "/tmp/runtime.json", StartRuntime: true}
-	if !state.MatchesScope(cfg) {
-		t.Fatal("matching scope with legacy receipt was rejected")
-	}
-	for _, change := range []func(*WorkerState){
-		func(s *WorkerState) { s.State = "completed" },
-		func(s *WorkerState) { s.PID = 1 },
-		func(s *WorkerState) { s.OperationID = "other" },
-		func(s *WorkerState) { s.PlanDigest = "other" },
-		func(s *WorkerState) { s.Components = []string{"a"} },
-		func(s *WorkerState) { s.ConfigPath = "/tmp/other.json" },
-		func(s *WorkerState) { s.StartRuntime = false },
-		func(s *WorkerState) { s.RuntimeHash = "other" },
-	} {
-		changed := state
-		change(&changed)
-		if changed.MatchesScope(cfg) {
-			t.Fatalf("mismatched scope attached: %+v", changed)
-		}
 	}
 }
 

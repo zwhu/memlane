@@ -3,34 +3,11 @@ package engine
 import (
 	"context"
 	"errors"
-	"fmt"
 	"slices"
 	"testing"
 )
 
 type basicEngine struct{ MemoryEngine }
-
-type capableEngine struct{ basicEngine }
-
-func (capableEngine) ApplyModel(context.Context, ApplyModelRequest) (ApplyModelResult, error) {
-	return ApplyModelResult{}, nil
-}
-
-func (capableEngine) ModelStatus(context.Context) (ModelStatusResult, error) {
-	return ModelStatusResult{}, nil
-}
-
-func (capableEngine) ProbeModel(context.Context, ProbeRequest) (ProbeResult, error) {
-	return ProbeResult{}, nil
-}
-
-func (capableEngine) SnapshotCatalog(context.Context, []CatalogDatasetTarget, CatalogSnapshotOptions) (*CatalogSnapshot, error) {
-	return &CatalogSnapshot{}, nil
-}
-
-func (capableEngine) ReadLocalBody(context.Context, LocalBodyRef) (string, error) {
-	return "", nil
-}
 
 func TestRegistry(t *testing.T) {
 	ctx := t.Context()
@@ -67,35 +44,13 @@ func TestRegistry(t *testing.T) {
 	if err != nil || got != want {
 		t.Fatalf("Open = %v, %v", got, err)
 	}
-	if names := Registered(); !slices.IsSorted(names) || !slices.Contains(names, cfg.Engine) {
-		t.Fatalf("Registered = %v", names)
-	}
-}
-
-func TestOptionalCapabilities(t *testing.T) {
-	if _, ok := AsModelController(basicEngine{}); ok {
+	if _, ok := AsModelController(got); ok {
 		t.Fatal("basic engine appeared to support model control")
 	}
-	if _, ok := AsCatalogProjector(basicEngine{}); ok {
+	if _, ok := AsCatalogProjector(got); ok {
 		t.Fatal("basic engine appeared to support catalog projection")
 	}
-	value := &capableEngine{}
-	if got, ok := AsModelController(value); !ok || got != value {
-		t.Fatal("model control capability missing")
-	}
-	if got, ok := AsCatalogProjector(value); !ok || got != value {
-		t.Fatal("catalog projection capability missing")
-	}
-}
-
-func TestEngineErrorUnwrap(t *testing.T) {
-	engineErr := &EngineError{StatusCode: 409, Code: "model_digest_mismatch", Message: "digest changed", Err: ErrModelDigestMismatch}
-	wrapped := fmt.Errorf("extract: %w", engineErr)
-	var got *EngineError
-	if !errors.Is(wrapped, ErrModelDigestMismatch) || !errors.As(wrapped, &got) || got != engineErr {
-		t.Fatalf("engine error lost in %v", wrapped)
-	}
-	if actual := engineErr.Error(); actual != "HTTP 409: model_digest_mismatch: digest changed" {
-		t.Fatalf("Error() = %q", actual)
+	if names := Registered(); !slices.IsSorted(names) || !slices.Contains(names, cfg.Engine) {
+		t.Fatalf("Registered = %v", names)
 	}
 }

@@ -108,32 +108,6 @@ func TestPreparedAgentConnectionUsesFreshPreviewBeforeConfirmation(t *testing.T)
 	fixtureImage(t, tt, "agent-connection-waiting-session")
 }
 
-func TestAgentConnectionDefaultShowsClearStatusesAndCollapsesUnavailable(t *testing.T) {
-	a := newTestHost(Config{}, nil)
-	a.integrations = IntegrationState{Loaded: true, Connections: ConnectionsDirectory{Connections: []AgentConnection{
-		{ID: "codex", Kind: "codex", Status: "configured_pending_new_session", NewSessions: 1},
-		{ID: "pi", Kind: "pi", Detected: true, Status: "not_connected"},
-		{ID: "traex", Kind: "traex", Detected: true, Status: "not_connected"},
-		{ID: "antigravity", Kind: "antigravity", Detected: false, Status: "not_connected"},
-		{ID: "claude", Kind: "claude_code", Detected: true, Status: "not_connected"},
-		{ID: "cursor", Kind: "cursor", Status: "not_connected"},
-		{ID: "opencode", Kind: "opencode", Detected: true, Status: "integration_pending"},
-	}}}
-	tt := ui.NewTester(func(c *ui.Context) {
-		ui.Column(c).Fill().Padding(24).Gap(12).Children(func() { a.agentConnectionSettings(c) })
-	}, 900, 560)
-	if !tt.HasText("等待采集验证") || !tt.HasText("其他 Agent（1）") {
-		t.Fatal("simple statuses absent")
-	}
-	if _, ok := tt.Find("选择 Codex"); ok {
-		t.Fatal("connected Agent shows a selection box")
-	}
-	if tt.HasText("Gemini App") || tt.HasText("Claude Code") || tt.HasText("Cursor") || tt.HasText("OpenCode") || tt.HasText("准备所选 Agent") || tt.HasText("启用已准备项") {
-		t.Fatal("unavailable/unreleased or internal controls visible")
-	}
-	fixtureImage(t, tt, "agent-connection-default")
-}
-
 func TestBetaHiddenHostsStayVisibleWhenAlreadyConfiguredOrPending(t *testing.T) {
 	a := settingsFixture()
 	a.page = "设置"
@@ -550,37 +524,6 @@ func TestAgentEnvironmentChoiceBlocksWrongTargetAndExplainsReceipt(t *testing.T)
 	row.Status, row.NewSessions = "environment_receipt_unconfirmed", 1
 	if connectionStatus(row) == "已连接" {
 		t.Fatal("unverified environment receipt was treated as verified")
-	}
-}
-
-func TestWaitingAgentReceiptsRefreshWithoutInstallingOrLosingSelection(t *testing.T) {
-	requests := 0
-	server := newTestHTTP(func(w http.ResponseWriter, r *http.Request) {
-		requests++
-		if r.Method != "GET" || r.URL.Path != "/v1/connections" {
-			t.Error("receipt polling attempted a mutation")
-		}
-		json.NewEncoder(w).Encode(ConnectionsDirectory{Revision: 8, Connections: []AgentConnection{{ID: "daily", Kind: "traex", Status: "configured_pending_new_session", NewSessions: 1, EnvironmentVerified: true}}})
-	})
-
-	a := settingsFixture()
-	a.config.ProjectControl.URL = server.URL
-	a.client.HTTP = server.client
-	key := filepath.Join(t.TempDir(), "manager.token")
-	if err := os.WriteFile(key, []byte(strings.Repeat("x", 40)), 0600); err != nil {
-		t.Fatal(err)
-	}
-	a.config.ProjectControl.ManagementTokenFile = key
-	a.integrations = IntegrationState{Loaded: true, Selected: map[string]bool{"other": true}, Connections: ConnectionsDirectory{Connections: []AgentConnection{{ID: "daily", Kind: "traex", Status: "configured_pending_new_session"}}}}
-	updates := make(chan func(), 10)
-	a.dispatch = func(fn func()) { updates <- fn }
-	now := time.Now()
-	a.refreshAgentReceiptsIfDue(now)
-	a.refreshAgentReceiptsIfDue(now)
-	drainReading(t, updates, func() bool { return !a.integrations.ReceiptCheckLoading })
-	a.refreshAgentReceiptsIfDue(now.Add(time.Second))
-	if requests != 1 || !a.integrations.Selected["other"] || a.integrations.Connections.Revision != 8 || connectionStatus(a.integrations.Connections.Connections[0]) != "等待采集验证" {
-		t.Fatal("receipt refresh did not preserve selection and settle the real connection")
 	}
 }
 
