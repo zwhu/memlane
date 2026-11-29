@@ -3,7 +3,9 @@ package gateway
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -15,11 +17,11 @@ import (
 
 type controllableHealthEngine struct {
 	fakeEngine
-	mu      sync.Mutex
-	delay   time.Duration
-	status  engine.HealthStatus
-	err     error
-	probes  int
+	mu     sync.Mutex
+	delay  time.Duration
+	status engine.HealthStatus
+	err    error
+	probes int
 }
 
 func (e *controllableHealthEngine) Health(ctx context.Context) (engine.HealthStatus, error) {
@@ -500,5 +502,37 @@ func TestRuntimeMonitorReportsLiveTodayKnowledgeCountAndProjectQueues(t *testing
 	}
 	if ovToday != *mon.Summary.TodayKnowledgeCount {
 		t.Fatalf("monitor today count (%d) != overview day_buckets[%s] (%d)", *mon.Summary.TodayKnowledgeCount, today, ovToday)
+	}
+}
+
+func TestRuntimeMonitorEventTimes(t *testing.T) {
+	var e *monitorTestEngine
+	var service daemonkit.ServiceStatus
+	s, _, _ := testServer(t, func(cfg *Config) {
+		e = &monitorTestEngine{MemoryEngine: cfg.Engine, err: context.DeadlineExceeded}
+		cfg.Engine = e
+		cfg.DaemonStatus = func(context.Context) map[string]any {
+			return map[string]any{"services": []daemonkit.ServiceStatus{service}}
+		}
+	})
+	probe := func() map[string]any {
+		return decodeResponse[map[string]any](t, manage(t, s, "GET", "/v1/runtime/monitor?include_logs=1", "", 200))
+	}
+	first := probe()
+	if first["state"] != "degraded" || first["last_ok_at_iso"] != "" || first["last_error_at"] != first["checked_at_iso"] ||
+		!strings.Contains(fmt.Sprint(first["status_summary"]), "超时") || first["next_action"] == "" {
+		t.Fatal(first)
+	}
+	e.err = nil
+	healthy := probe()
+	if healthy["state"] != "ready" || healthy["last_ok_at_iso"] != healthy["checked_at_iso"] || healthy["last_error_at"] != first["last_error_at"] {
+		t.Fatal(healthy)
+	}
+	exit := time.Now().UTC()
+	service = daemonkit.ServiceStatus{Role: "cognee-engine", ExitedAt: &exit, TailLines: []string{"error with Bearer test-private-token"}}
+	got := probe()
+	if got["state"] != "exited" || got["last_error_at"] != exit.Format(time.RFC3339Nano) || got["last_ok_at_iso"] != healthy["last_ok_at_iso"] ||
+		!strings.Contains(fmt.Sprint(got["log_tail"]), "[REDACTED]") || strings.Contains(fmt.Sprint(got), "test-private-token") {
+		t.Fatal(got)
 	}
 }

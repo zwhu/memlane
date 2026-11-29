@@ -1,14 +1,19 @@
 package app
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/zwhu/memlane"
@@ -267,5 +272,376 @@ func TestProjectHeaderSettingsTargetsCurrentProjectAndReturnsToReading(t *testin
 	clickProjectUI(t, tt, "记忆")
 	if a.project != 1 || a.state() != original || a.kind != "知识" {
 		t.Fatal("management tab lost project reading state")
+	}
+}
+
+func TestDesktopPreferencesDefaultAndAtomicPersistence(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Config{ConfigFile: filepath.Join(dir, "runtime.json")}
+
+	a := New(cfg, nil)
+	if !a.KeepAliveOnQuit() {
+		t.Fatal("KeepAliveOnQuit should default to true")
+	}
+
+	a.SetKeepAliveOnQuit(false)
+	if a.KeepAliveOnQuit() {
+		t.Fatal("KeepAliveOnQuit should be false after SetKeepAliveOnQuit(false)")
+	}
+
+	prefPath := filepath.Join(dir, "desktop-preferences.json")
+	info, err := os.Stat(prefPath)
+	if err != nil {
+		t.Fatalf("expected %s to exist: %v", prefPath, err)
+	}
+	if perm := info.Mode().Perm(); perm != 0600 {
+		t.Fatalf("expected 0600 permissions, got %o", perm)
+	}
+
+	// Reload into a fresh App instance eagerly via New().
+	reloaded := New(cfg, nil)
+	if reloaded.KeepAliveOnQuit() {
+		t.Fatal("reloaded App should preserve KeepAliveOnQuit=false")
+	}
+}
+
+func TestDesktopPreferencesRejectsSymlinkReadAndWrite(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "outside.json")
+	if err := os.WriteFile(target, []byte(`{"version":1,"keep_alive_on_quit":false}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(dir, "desktop-preferences.json")
+	if err := os.Symlink(target, linkPath); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+
+	cfg := Config{ConfigFile: filepath.Join(dir, "runtime.json")}
+	a := New(cfg, nil)
+	if !a.KeepAliveOnQuit() {
+		t.Fatal("symlink desktop-preferences.json must be ignored and fall back to default true")
+	}
+
+	a.SetKeepAliveOnQuit(true)
+	got, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(got), `"keep_alive_on_quit":false`) {
+		t.Fatalf("symlink target should not have been overwritten, got: %s", string(got))
+	}
+}
+
+func TestDesktopPreferencesToggleOpenAtLoginRollbackOnError(t *testing.T) {
+	a := New(Config{}, nil)
+	osEnabled := false
+	a.ReadOpenAtLoginFn = func() bool { return osEnabled }
+	a.SetOpenAtLoginFn = func(enable bool) error {
+		return errors.New("SMAppService requires an .app bundle")
+	}
+
+	if a.OpenAtLogin() {
+		t.Fatal("expected initial OpenAtLogin=false")
+	}
+	a.ToggleOpenAtLogin(true)
+	if a.OpenAtLogin() {
+		t.Fatal("OpenAtLogin must NOT fake enabled state when SetOpenAtLoginFn returns an error")
+	}
+	if a.desktopPrefs.LoginError == "" || !strings.Contains(a.desktopPrefs.LoginError, "SMAppService") {
+		t.Fatalf("expected honest LoginError message, got %q", a.desktopPrefs.LoginError)
+	}
+
+	// Succeeding clears LoginError and updates state.
+	a.SetOpenAtLoginFn = func(enable bool) error {
+		osEnabled = enable
+		return nil
+	}
+	a.ToggleOpenAtLogin(true)
+	if !a.OpenAtLogin() {
+		t.Fatal("expected OpenAtLogin=true after successful enable")
+	}
+	if a.desktopPrefs.LoginError != "" {
+		t.Fatalf("expected LoginError cleared on success, got %q", a.desktopPrefs.LoginError)
+	}
+}
+
+func TestForceQuitConfirmDialogRejectsEnterAndConfirmsOnClick(t *testing.T) {
+	a := settingsFixture()
+	var quitCalled bool
+	var quitStop bool
+	a.QuitAppFn = func(stopServices bool) {
+		quitCalled = true
+		quitStop = stopServices
+	}
+	a.openForceQuitConfirm()
+
+	tt := ui.NewTester(a.View, 1200, 820)
+	if !tt.HasText("彻底停止并退出 Memlane？") {
+		t.Fatal("expected force-quit danger dialog to be visible")
+	}
+	// Danger dialog must NOT confirm on Enter.
+	tt.Key(0, ui.KeyEnter)
+	if quitCalled {
+		t.Fatal("danger force-quit dialog must not trigger on Enter")
+	}
+	a.desktopPrefs.ForceQuitOpen = true
+	tt.Frame()
+
+	// Clicking the explicit danger confirm button stops services and quits.
+	if err := tt.Click("彻底停止并退出"); err != nil {
+		t.Fatalf("failed to click danger confirm button: %v", err)
+	}
+	if !quitCalled || !quitStop {
+		t.Fatalf("expected QuitApp(true) on explicit confirm click, got called=%v stop=%v", quitCalled, quitStop)
+	}
+}
+
+type queueTestTransport http.HandlerFunc
+
+func (handler queueTestTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Body != nil {
+		defer r.Body.Close()
+	}
+	w := httptest.NewRecorder()
+	handler(w, r)
+	return w.Result(), nil
+}
+
+func TestReviewFixQueueReadingAuthorizationIsolation(t *testing.T) {
+	var denySummary atomic.Bool
+	transport := queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/capabilities":
+			_ = json.NewEncoder(w).Encode(ControlCapabilities{
+				APIVersions: []string{"v1"}, ReadingContract: readingContract,
+				Features: []string{v2FeatureReadingState, v2FeatureMessageSummary},
+			})
+		case "/v1/projects/p1/message-summary":
+			if denySummary.Load() {
+				http.Error(w, `{"error":"project_unconfirmed"}`, http.StatusForbidden)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(v2MessageSummaryResponse{
+				ProjectID: "p1", DatasetID: "ds-1", UnreadCount: 3, UnreadStateRev: 1,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	const endpoint = "http://127.0.0.1:16129"
+	a, updates := p1TestApp(t, endpoint, endpoint, p1TempToken(t))
+	a.Client.HTTP = &http.Client{Transport: transport}
+	a.access.Directory.Projects = append(a.access.Directory.Projects, AccessProject{
+		ID: "stale", Dataset: "ds-stale", Status: "verified",
+	})
+	p := a.access.Directory.Projects[0]
+	q := a.projectQueueStateFor(p)
+	a.loadProjectQueue(q, p)
+	drainReading(t, updates, func() bool { return !q.Loading })
+	if q.DocumentError != "" || !q.ServerUnreadKnown || q.ServerUnreadCount != 3 {
+		t.Fatalf("unrelated project blocked queue: err=%q known=%t count=%d",
+			q.DocumentError, q.ServerUnreadKnown, q.ServerUnreadCount)
+	}
+
+	denySummary.Store(true)
+	q.Activity = []overviewEvent{{Title: "cached activity"}}
+	q.Documents = []Item{{ID: "cached document"}}
+	q.UnreadPreview = []Item{{ID: "cached unread"}}
+	a.loadProjectQueue(q, p)
+	a.InvalidateReading("ds-stale")
+	drainReading(t, updates, func() bool { return !q.Loading })
+	if len(q.Activity) != 0 || len(q.Documents) != 0 || len(q.UnreadPreview) != 0 ||
+		q.ServerUnreadKnown || q.ServerUnreadCount != 0 || q.DocumentError == "" {
+		t.Fatalf("403 after unrelated invalidation left stale queue state: %+v", q)
+	}
+}
+
+func TestCompareSemverHandlesBetaPrereleasesAndMultiDigitParts(t *testing.T) {
+	cases := []struct {
+		a, b string
+		want int
+	}{
+		{"v0.1.0-beta.3", "v0.1.0-beta.2", 1},
+		{"v0.1.0-beta.2", "0.1.0-beta.1", 1},
+		{"v0.1.0-beta.10", "v0.1.0-beta.2", 1},
+		{"0.1.0", "0.1.0-beta.9", 1},
+		{"0.1.0-beta.2", "0.1.0", -1},
+		{"v0.1.0-beta.2", "0.1.0-beta.2", 0},
+		{"v0.2.0-beta.1", "v0.1.9", 1},
+	}
+	for _, tc := range cases {
+		if got := compareSemver(tc.a, tc.b); got != tc.want {
+			t.Fatalf("compareSemver(%q, %q) = %d, want %d", tc.a, tc.b, got, tc.want)
+		}
+	}
+}
+
+func TestFetchLatestReleaseFiltersDraftsAndUnsafeURLs(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode([]githubReleaseRecord{
+			{
+				TagName:    "v0.9.0",
+				Name:       "Draft higher version",
+				HTMLURL:    "https://github.com/zwhu/memlane/releases/tag/v0.9.0",
+				Draft:      true,
+				Prerelease: false,
+			},
+			{
+				TagName:    "v0.5.0",
+				Name:       "Spoofed external URL",
+				HTMLURL:    "https://evil.example.com/memlane/releases/tag/v0.5.0",
+				Draft:      false,
+				Prerelease: false,
+			},
+			{
+				TagName:    "v0.1.0-beta.3",
+				Name:       "Beta 3",
+				HTMLURL:    "https://github.com/zwhu/memlane/releases/tag/v0.1.0-beta.3",
+				Draft:      false,
+				Prerelease: true,
+			},
+			{
+				TagName:    "v0.1.0-beta.2",
+				Name:       "Beta 2",
+				HTMLURL:    "https://github.com/zwhu/memlane/releases/tag/v0.1.0-beta.2",
+				Draft:      false,
+				Prerelease: true,
+			},
+		})
+	}))
+	defer srv.Close()
+
+	latest, relURL, _, hasUpdate, err := fetchLatestRelease(context.Background(), srv.Client(), srv.URL, AppVersion)
+	if err != nil {
+		t.Fatalf("fetchLatestRelease failed: %v", err)
+	}
+	if !hasUpdate || latest != "v0.1.0-beta.3" || relURL != "https://github.com/zwhu/memlane/releases/tag/v0.1.0-beta.3" {
+		t.Fatalf("unexpected release result: latest=%q url=%q hasUpdate=%v", latest, relURL, hasUpdate)
+	}
+
+	errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "upstream down", http.StatusInternalServerError)
+	}))
+	defer errSrv.Close()
+	if _, _, _, _, err := fetchLatestRelease(context.Background(), errSrv.Client(), errSrv.URL, AppVersion); err == nil {
+		t.Fatal("expected error for HTTP 500 response")
+	}
+}
+
+func TestVersionUpdateSettingsUIAndOpenDownloadPage(t *testing.T) {
+	a := New(Config{}, nil)
+	var openedURL string
+	a.OpenExternalURL = func(raw string) error {
+		openedURL = raw
+		return nil
+	}
+	a.updateCheck = updateCheckState{
+		Checked:       true,
+		HasUpdate:     true,
+		LatestVersion: "v0.1.0-beta.3",
+		ReleaseURL:    "https://github.com/zwhu/memlane/releases/tag/v0.1.0-beta.3",
+		CheckedAt:     time.Now(),
+	}
+
+	tt := ui.NewTester(func(c *ui.Context) {
+		ui.Themed(c, homeTheme).Fill().Children(func() {
+			ui.Scroll(c).Fill().Children(func() {
+				a.versionUpdateSettings(c)
+			})
+		})
+	}, 1200, 820)
+
+	if !tt.HasText("版本与更新") || !tt.HasText("v0.1.0-beta.2") || !tt.HasText("发现新版本") || !tt.HasText("前往下载页面") {
+		t.Fatalf("missing version update settings UI text: %v", tt.Texts())
+	}
+
+	clickProjectUI(t, tt, "前往下载页面")
+	if openedURL != "https://github.com/zwhu/memlane/releases/tag/v0.1.0-beta.3" {
+		t.Fatalf("expected validated GitHub release URL opened, got %q", openedURL)
+	}
+
+	// Spoofed ReleaseURL falls back safely to releasesIndexURL.
+	openedURL = ""
+	a.updateCheck.ReleaseURL = "https://phishing.example.invalid/download"
+	a.OpenUpdateDownloadPage()
+	if openedURL != releasesIndexURL {
+		t.Fatalf("expected unsafe URL fallback to %q, got %q", releasesIndexURL, openedURL)
+	}
+}
+
+func TestParseInlineMarkdownSupportsCodeBoldItalicStrikeAndLinks(t *testing.T) {
+	applyAppearance(true)
+	src := previewMarkdownSource("## `engine/foo.py` 修复 **重要** *提示* ~~旧方案~~ [文档](https://example.com) 与 __init__")
+	if src != "`engine/foo.py` 修复 **重要** *提示* ~~旧方案~~ [文档](https://example.com) 与 __init__" {
+		t.Fatalf("unexpected normalized preview: %q", src)
+	}
+	spans := parseInlineMarkdown(src, fsBody, tok.Text1)
+	var hasCode, hasBold, hasItalic, hasStrike, hasLink, hasDunder bool
+	for _, sp := range spans {
+		switch {
+		case sp.Text == "engine/foo.py" && sp.Font == "SF Mono" && sp.Background == tok.Fill2 && sp.Radius == 3:
+			hasCode = true
+		case sp.Text == "重要" && sp.Weight == 600:
+			hasBold = true
+		case sp.Text == "提示" && sp.Italic:
+			hasItalic = true
+		case sp.Text == "旧方案" && sp.Strikethrough:
+			hasStrike = true
+		case sp.Text == "文档" && sp.Color == tok.Accent:
+			hasLink = true
+		case sp.Text == " 与 __init__":
+			hasDunder = true
+		}
+	}
+	if !hasCode || !hasBold || !hasItalic || !hasStrike || !hasLink || !hasDunder {
+		t.Fatalf("missing expected inline markdown spans: code=%v bold=%v italic=%v strike=%v link=%v dunder=%v spans=%+v",
+			hasCode, hasBold, hasItalic, hasStrike, hasLink, hasDunder, spans)
+	}
+}
+
+func TestAppearanceTogglePersistsAndUpdatesPaletteLive(t *testing.T) {
+	stateFile := filepath.Join(t.TempDir(), "client-state.json")
+	a := New(Config{ClientStateFile: stateFile}, nil)
+	var applied []string
+	a.ApplyAppearanceSource = func(mode string) { applied = append(applied, mode) }
+
+	// Default preference is system.
+	if got := a.AppearancePreference(); got != appearanceSystem {
+		t.Fatalf("default appearance=%q, want system", got)
+	}
+
+	// Render in light mode, click sidebar toggle -> switches to dark immediately.
+	tt := ui.NewTester(a.View, 1200, 820)
+	clickProjectUI(t, tt, "外观模式")
+	if got := a.AppearancePreference(); got != appearanceDark {
+		t.Fatalf("after sidebar click appearance=%q, want dark", got)
+	}
+	if !tok.Dark {
+		t.Fatal("expected palette to switch to dark immediately")
+	}
+	if homeTheme.Inverse != darkPalette.TooltipBg || homeTheme.InverseText != darkPalette.TooltipText {
+		t.Fatalf("dark tooltip theme mismatch: inverse=%v text=%v", homeTheme.Inverse, homeTheme.InverseText)
+	}
+
+	// Verify persistence on a fresh App instance.
+	reloaded := New(Config{ClientStateFile: stateFile}, nil)
+	if got := reloaded.AppearancePreference(); got != appearanceDark {
+		t.Fatalf("persisted appearance=%q, want dark", got)
+	}
+
+	// Settings page Segmented switches back to light and system.
+	a.page = "设置"
+	a.access.SettingsSection = "通用"
+	tt.Frame()
+	if !tt.HasText("外观与语言") || !tt.HasText("跟随系统") || !tt.HasText("浅色") || !tt.HasText("深色") {
+		t.Fatal("settings page missing appearance segmented control")
+	}
+	clickProjectUI(t, tt, "浅色")
+	if got := a.AppearancePreference(); got != appearanceLight || tok.Dark {
+		t.Fatalf("expected light appearance after settings click, got mode=%q dark=%v", got, tok.Dark)
+	}
+	if len(applied) < 2 || applied[len(applied)-1] != appearanceLight {
+		t.Fatalf("expected ApplyAppearanceSource callback, got %v", applied)
 	}
 }

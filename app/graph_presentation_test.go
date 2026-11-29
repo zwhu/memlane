@@ -3,13 +3,20 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/zwhu/memlane"
+	appgraph "github.com/zwhu/memlane/app/graph"
 	"github.com/zwhu/memlane/app/shell"
 )
 
@@ -244,5 +251,203 @@ func TestCodeActivityStatusHumanizedAndScoped(t *testing.T) {
 	strip, ok := tt.Find(completed)
 	if !ok || strip.W <= 0 || strip.X+strip.W > 1200 {
 		t.Fatalf("enabled code graph status strip missing or clipped: ok=%v rect=%+v", ok, strip)
+	}
+}
+
+func TestEmbeddedGraphAssetsVerifyAndLazyLoad(t *testing.T) {
+	// Constructing App without GraphAssets must not eagerly allocate or load graph assets.
+	a := New(Config{}, nil)
+	if a.graphController.Host != nil {
+		t.Fatal("expected New(Config{}, nil) not to eagerly allocate GraphHost")
+	}
+
+	sub, err := fs.Sub(memlane.RuntimeAssets, "web/official-graph/dist")
+	if err != nil {
+		t.Fatalf("fs.Sub embedded graph assets failed: %v", err)
+	}
+	host, err := RegisterGraphFS(sub)
+	if err != nil {
+		t.Fatalf("RegisterGraphFS failed: %v", err)
+	}
+	for _, required := range []string{"index.html", "app.js", "app.css", "host.css", "build.json"} {
+		if len(host.Asset(required)) == 0 {
+			t.Fatalf("missing embedded graph asset %q", required)
+		}
+	}
+
+	cached, err := loadEmbeddedGraphHost()
+	if err != nil {
+		t.Fatalf("loadEmbeddedGraphHost failed: %v", err)
+	}
+	if len(cached.Asset("app.js")) == 0 || cached == host {
+		t.Fatalf("expected fresh GraphHost backed by cached verified embedded assets")
+	}
+}
+
+func TestGraphPendingShowsOfficialUnprocessedScopeWithoutStartingWork(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" || r.URL.Path != "/v1/projects/p/tool-graph/preview" {
+			t.Error("unexpected mutation or project", r.Method, r.URL.Path)
+		}
+		fmt.Fprint(w, `{"session_count":2,"tool_steps":47,"review_token":"scope"}`)
+	}))
+	defer server.Close()
+	token := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(token, []byte(strings.Repeat("synthetic", 5)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a := projectUIFixture()
+	a.Config.ProjectControl = &ProjectControlConfig{URL: server.URL, ManagementTokenFile: token}
+	updates := make(chan func(), 4)
+	a.Update = func(fn func()) { updates <- fn }
+	p, _ := a.current()
+	a.loadGraphPending(p)
+	drainReading(t, updates, func() bool { return !a.graphPending.Busy })
+	tt := ui.NewTester(func(c *ui.Context) { ui.Column(c).Fill().Children(func() { a.graphPendingHint(c, p) }) }, 1200, 820)
+	if !tt.HasText("另有 2 个会话、47 条工具调用消息（tool_message）未转图谱 · 体积大、耗 Token 多，一般无需转换") || !tt.HasText("查看详情") {
+		t.Fatal("pending official scope is not visible", tt.Texts())
+	}
+	fixtureImage(t, tt, "graph-pending-hint")
+	a.graphPending.Preview.Steps = 0
+	tt.Frame()
+	if tt.HasText("查看详情") {
+		t.Fatal("empty scope displayed as pending")
+	}
+	a.graphPending.Preview = nil
+	a.graphPending.Error = "未转图谱的工具调用消息暂无法核对"
+	tt.Frame()
+	if !tt.HasText("未转图谱的工具调用消息暂无法核对") {
+		t.Fatal("failure silently shown as no pending work")
+	}
+	other := p
+	other.ID = "another"
+	tt = ui.NewTester(func(c *ui.Context) { ui.Column(c).Fill().Children(func() { a.graphPendingHint(c, other) }) }, 1200, 820)
+	if tt.HasText("未转图谱的工具调用消息暂无法核对") {
+		t.Fatal("scope leaked across projects")
+	}
+
+	// Busy state renders compact V4 banner without action button.
+	a.graphPending = graphPendingState{
+		Project:  p.ID,
+		Dataset:  p.Dataset,
+		Identity: a.readingIdentity,
+		Revision: a.access.Directory.Revision,
+		Busy:     true,
+	}
+	tt = ui.NewTester(func(c *ui.Context) { ui.Column(c).Fill().Children(func() { a.graphPendingHint(c, p) }) }, 1200, 820)
+	if !tt.HasText("正在核对未转图谱的工具调用消息…") || tt.HasText("查看详情") {
+		t.Fatal("busy graph pending banner state unexpected")
+	}
+}
+
+func graphTestReceive[T any](t *testing.T, ch <-chan T) T {
+	t.Helper()
+	select {
+	case value := <-ch:
+		return value
+	case <-time.After(time.Second):
+		t.Fatal("graph worker failed to progress")
+		var zero T
+		return zero
+	}
+}
+
+// The real failure was UI clear waiting for a renderer that itself needs UI
+// progress. Keep the renderer stuck while exercising the actual state methods.
+func TestGraphBlockedJSDoesNotBlockUIAndCoalescesLatest(t *testing.T) {
+	updates := make(chan func(), 20)
+	sent := make(chan string, 20)
+	release := make(chan struct{})
+	g := appgraph.NewTestHost(func(fn func()) { updates <- fn }, func(ctx context.Context, code string) (any, error) {
+		sent <- code
+		<-release // Model JS which has not completed, even after cancellation.
+		return nil, errors.New("old renderer failed")
+	})
+	raw := json.RawMessage(`{"nodes":[{"id":"node"}],"links":[],"color_maps":{}}`)
+	if err := g.ApplyRaw(context.Background(), shell.ProjectRef{ID: "old"}, "old-dataset", raw, nil); err != nil {
+		t.Fatal(err)
+	}
+	graphTestReceive(t, sent)
+	done := make(chan struct{})
+	go func() {
+		// This goroutine is the fixture's single UI owner; workers only enqueue updates.
+		for n := 0; n < 50; n++ {
+			g.Clear()
+		}
+		_ = g.ApplyRaw(context.Background(), shell.ProjectRef{ID: "latest"}, "latest-dataset", raw, nil)
+		close(done)
+	}()
+	graphTestReceive(t, done)
+	if !g.IsRendering() || !g.HasPending() {
+		t.Fatal("latest frame not retained")
+	}
+	if len(sent) != 0 {
+		t.Fatal("started overlapping render workers")
+	}
+	var reported []error
+	g.SetOnRenderError(func(err error) { reported = append(reported, err) })
+	close(release)
+	graphTestReceive(t, updates)()
+	code := graphTestReceive(t, sent)
+	if !strings.Contains(code, `"project":"latest"`) || !strings.Contains(code, `"dataset":"latest-dataset"`) {
+		t.Fatalf("stale pending frame rendered: %s", code)
+	}
+	if len(reported) != 0 {
+		t.Fatal("old render error leaked into new scope")
+	}
+	graphTestReceive(t, updates)()
+	if g.IsRendering() || g.HasPending() {
+		t.Fatal("render queue did not settle")
+	}
+	if len(reported) != 1 {
+		t.Fatal("current render failure was not reported")
+	}
+}
+
+func TestGraphBindingStateIsDispatchedAndCancellationIsSafe(t *testing.T) {
+	updates := make(chan func(), 1)
+	g := appgraph.NewTestHost(func(fn func()) { updates <- fn }, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	mutated := false
+	go func() { done <- g.OnUI(ctx, func() error { mutated = true; return nil }) }()
+	update := graphTestReceive(t, updates)
+	if mutated {
+		t.Fatal("binding modified UI state on SDK worker")
+	}
+	cancel()
+	if !errors.Is(graphTestReceive(t, done), context.Canceled) {
+		t.Fatal("binding did not cancel")
+	}
+	update()
+	if mutated {
+		t.Fatal("canceled binding changed UI state")
+	}
+}
+
+func TestGraphClearCancelsOutstandingJSWait(t *testing.T) {
+	updates := make(chan func(), 2)
+	started := make(chan struct{}, 2)
+	canceled := make(chan struct{}, 2)
+	g := appgraph.NewTestHost(func(fn func()) { updates <- fn }, func(ctx context.Context, _ string) (any, error) {
+		started <- struct{}{}
+		<-ctx.Done()
+		canceled <- struct{}{}
+		return nil, ctx.Err()
+	})
+	raw := json.RawMessage(`{"nodes":[],"links":[],"color_maps":{}}`)
+	if err := g.ApplyRaw(context.Background(), shell.ProjectRef{ID: "p"}, "ds", raw, nil); err != nil {
+		t.Fatal(err)
+	}
+	graphTestReceive(t, started)
+	g.Clear()
+	graphTestReceive(t, canceled)
+	graphTestReceive(t, updates)()
+	graphTestReceive(t, started)
+	g.Close()
+	graphTestReceive(t, canceled)
+	graphTestReceive(t, updates)()
+	if g.IsRendering() || g.HasPending() {
+		t.Fatal("closed graph retained pending work")
 	}
 }

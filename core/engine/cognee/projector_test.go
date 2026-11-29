@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/zwhu/memlane/core/engine"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -432,4 +433,385 @@ func TestProjectorReadableTitles(t *testing.T) {
 	execProjectionTestSQL(t, src, "UPDATE data SET content_hash='changed' WHERE id='wrapper'")
 	tests[1].want = "Updated title"
 	check()
+}
+
+func seedOfficialActivityDB(t *testing.T, storePath string) *sql.DB {
+	t.Helper()
+	dbPath := filepath.Join(storePath, "system", "databases", "cognee_db")
+	requireNoError(t, os.MkdirAll(filepath.Dir(dbPath), 0o700))
+	db, err := sql.Open("sqlite", dbPath)
+	requireNoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	_, err = db.Exec(`
+		CREATE TABLE datasets (
+			id TEXT PRIMARY KEY,
+			name TEXT,
+			created_at TEXT
+		);
+		CREATE TABLE pipeline_runs (
+			id TEXT PRIMARY KEY,
+			pipeline_run_id TEXT,
+			parent_operation_id TEXT,
+			dataset_id TEXT,
+			pipeline_name TEXT,
+			operation_name TEXT,
+			status TEXT,
+			outcome TEXT,
+			background INTEGER,
+			error_class TEXT,
+			origin TEXT,
+			created_at TEXT,
+			started_at TEXT,
+			ended_at TEXT
+		);
+	`)
+	requireNoError(t, err)
+	return db
+}
+
+func TestProjectCodeActivityAndPipelineRuns(t *testing.T) {
+	storePath := t.TempDir()
+	db := seedOfficialActivityDB(t, storePath)
+
+	const (
+		codeDS  = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+		otherDS = "11111111-2222-4333-8444-555555555555"
+	)
+	_, err := db.Exec(`INSERT INTO datasets (id, name, created_at) VALUES (?, ?, ?), (?, ?, ?)`,
+		"aaaaaaaabbbb4ccc8dddeeeeeeeeeeee", "demo-code", "2026-11-27T10:00:00Z",
+		otherDS, "other", "2026-11-27T09:00:00Z",
+	)
+	requireNoError(t, err)
+
+	// Insert an older run predating dataset creation (must be ignored by generation filter),
+	// a completed run after creation, and a run for otherDS (real Cognee schema has no kind column).
+	_, err = db.Exec(`INSERT INTO pipeline_runs
+		(id, pipeline_run_id, parent_operation_id, dataset_id, pipeline_name, operation_name, status, outcome, background, error_class, origin, created_at, started_at, ended_at)
+		VALUES
+		('old-row', 'old-run', '', ?, 'code_graph_pipeline', 'remember', 'DATASET_PROCESSING_STARTED', '', 0, '', 'api', '2026-11-27T09:00:00Z', '2026-11-27T09:00:00Z', ''),
+		('done-row', 'done-run', '', ?, 'code_graph_pipeline', 'remember', 'DATASET_PROCESSING_COMPLETED', 'succeeded', 0, '', 'api', '2026-11-27T10:05:00Z', '2026-11-27T10:05:00Z', '2026-11-27T10:06:00Z'),
+		('other-row', 'other-run', '', ?, 'cognify_pipeline', 'cognify', 'DATASET_PROCESSING_COMPLETED', 'succeeded', 1, '', 'api', '2026-11-27T10:10:00Z', '2026-11-27T10:10:00Z', '2026-11-27T10:11:00Z')
+	`, "aaaaaaaabbbb4ccc8dddeeeeeeeeeeee", "aaaaaaaabbbb4ccc8dddeeeeeeeeeeee", otherDS)
+	requireNoError(t, err)
+
+	proj := NewProjector(storePath, time.UTC)
+
+	// 1. ProjectCodeActivity ignores old-run predating generation and sees done-run.
+	snap, err := proj.ProjectCodeActivity(t.Context(), codeDS)
+	requireNoError(t, err)
+	if snap.Active || snap.RunID != "done-run" || snap.Status != "DATASET_PROCESSING_COMPLETED" || snap.CodeDatasetID != codeDS {
+		t.Fatalf("unexpected completed code activity: %+v", snap)
+	}
+
+	// 2. Insert an active operation run (empty pipeline_name -> derived kind="operation") -> Active=true, Status="running".
+	_, err = db.Exec(`INSERT INTO pipeline_runs
+		(id, pipeline_run_id, parent_operation_id, dataset_id, pipeline_name, operation_name, status, outcome, background, error_class, origin, created_at, started_at, ended_at)
+		VALUES ('act-row', 'act-run', '', ?, '', 'remember', '', '', 0, '', 'api', '2026-11-27T10:15:00Z', '2026-11-27T10:15:00Z', '')`,
+		"aaaaaaaabbbb4ccc8dddeeeeeeeeeeee")
+	requireNoError(t, err)
+
+	snap, err = proj.ProjectCodeActivity(t.Context(), codeDS)
+	requireNoError(t, err)
+	if !snap.Active || snap.RunID != "act-run" || snap.Status != "running" {
+		t.Fatalf("unexpected active code activity: %+v", snap)
+	}
+
+	// 3. Missing dataset returns ErrNotFound.
+	if _, err := proj.ProjectCodeActivity(t.Context(), "99999999-9999-4999-8999-999999999999"); !errors.Is(err, engine.ErrNotFound) {
+		t.Fatalf("missing dataset err = %v, want ErrNotFound", err)
+	}
+
+	// 4. ListPipelineRuns derives kind ("pipeline" vs "operation") and supports filtering + pagination.
+	byDS, err := proj.ListPipelineRuns(t.Context(), engine.PipelineRunsQuery{DatasetID: otherDS, Limit: 10})
+	requireNoError(t, err)
+	if len(byDS) != 1 || byDS[0].PipelineRunID != "other-run" || !byDS[0].Background || byDS[0].Kind != "pipeline" {
+		t.Fatalf("ListPipelineRuns(otherDS) = %+v", byDS)
+	}
+	codeRuns, err := proj.ListPipelineRuns(t.Context(), engine.PipelineRunsQuery{DatasetID: codeDS, Limit: 10})
+	requireNoError(t, err)
+	if len(codeRuns) < 1 || codeRuns[0].Kind != "operation" {
+		t.Fatalf("expected derived kind=operation for act-run, got %+v", codeRuns)
+	}
+
+	// 5. Unparseable dataset created_at fails closed.
+	const badDS = "22222222-3333-4444-8555-666666666666"
+	_, err = db.Exec(`INSERT INTO datasets (id, name, created_at) VALUES (?, ?, ?)`, badDS, "bad-ts", "not-a-timestamp")
+	requireNoError(t, err)
+	if _, err := proj.ProjectCodeActivity(t.Context(), badDS); err == nil {
+		t.Fatal("expected fail-closed error for unparseable dataset created_at")
+	}
+
+	allAllowed, err := proj.ListPipelineRuns(t.Context(), engine.PipelineRunsQuery{AllowedDatasetIDs: []string{codeDS, otherDS}, Limit: 2, Offset: 1})
+	requireNoError(t, err)
+	if len(allAllowed) != 2 || allAllowed[0].PipelineRunID != "other-run" {
+		t.Fatalf("ListPipelineRuns(paginated) = %+v", allAllowed)
+	}
+
+	emptyAllowed, err := proj.ListPipelineRuns(t.Context(), engine.PipelineRunsQuery{AllowedDatasetIDs: []string{}})
+	requireNoError(t, err)
+	if len(emptyAllowed) != 0 {
+		t.Fatalf("expected empty runs for empty allowed set, got %+v", emptyAllowed)
+	}
+}
+
+func TestReadBody(t *testing.T) {
+	t.Setenv("FILE_ENCRYPTION_ENABLED", "")
+	root := t.TempDir()
+	data := filepath.Join(root, "data")
+	mkdirBodyDir(t, data)
+	doc := filepath.Join(data, "hello space.txt")
+	writeBody(t, doc, "a界🙂z")
+	resolved, err := filepath.EvalSymlinks(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reader := NewBodyReader(root, nil)
+	for _, location := range []string{
+		"hello space.txt", doc, resolved,
+		(&url.URL{Scheme: "file", Path: doc}).String(),
+		(&url.URL{Scheme: "file", Host: "localhost", Path: doc}).String(),
+	} {
+		t.Run(location, func(t *testing.T) {
+			got, err := reader.ReadBody(t.Context(), engine.LocalBodyRef{Location: location, MimeType: "Text/plain; charset=UTF-8"})
+			if err != nil || got.Body != "a界🙂z" || got.Truncated || got.BytesTotal != int64(len("a界🙂z")) {
+				t.Fatalf("ReadBody = %+v, %v", got, err)
+			}
+		})
+	}
+	for limit, want := range map[int]string{2: "a", 4: "a界", 7: "a界", 8: "a界🙂"} {
+		got, err := reader.ReadBody(t.Context(), engine.LocalBodyRef{Location: doc, MaxBytes: limit})
+		if err != nil || !got.Truncated || got.Body != want {
+			t.Errorf("ReadBody with limit %d = %+v, %v", limit, got, err)
+		}
+	}
+}
+
+func TestReadBodyFromRelocatedStore(t *testing.T) {
+	t.Setenv("FILE_ENCRYPTION_ENABLED", "")
+	root := t.TempDir()
+	mkdirBodyDir(t, filepath.Join(root, "data", "sub"))
+	writeBody(t, filepath.Join(root, "data", "text_abc.txt"), "one")
+	writeBody(t, filepath.Join(root, "data", "sub", "doc.md"), "two")
+	reader := NewBodyReader(root, nil)
+	for location, want := range map[string]string{
+		"/old/location/official-store/data/text_abc.txt":      "one",
+		"file:///old/location/official-store/data/sub/doc.md": "two",
+	} {
+		got, err := reader.ReadBody(t.Context(), engine.LocalBodyRef{Location: location})
+		if err != nil || got.Body != want {
+			t.Errorf("ReadBody(%q) = %+v, %v", location, got, err)
+		}
+	}
+}
+
+func TestReadBodyWithSymlinkedStore(t *testing.T) {
+	t.Setenv("FILE_ENCRYPTION_ENABLED", "")
+	root := t.TempDir()
+	data := filepath.Join(root, "data")
+	mkdirBodyDir(t, data)
+	writeBody(t, filepath.Join(data, "text"), "hello")
+	storePath := filepath.Join(t.TempDir(), "store")
+	symlinkBody(t, root, storePath)
+	reader := NewBodyReader(storePath, nil)
+	ref := engine.LocalBodyRef{Location: filepath.Join(storePath, "data", "text")}
+	if got, err := reader.ReadBody(t.Context(), ref); err != nil || got.Body != "hello" {
+		t.Fatalf("ReadBody through linked store = %+v, %v", got, err)
+	}
+
+	movedData := filepath.Join(root, "moved-data")
+	if err := os.Rename(data, movedData); err != nil {
+		t.Fatal(err)
+	}
+	symlinkBody(t, movedData, data)
+	if _, err := reader.ReadBody(t.Context(), ref); !errors.Is(err, engine.ErrPathDenied) {
+		t.Fatalf("ReadBody through linked store and linked data error = %v", err)
+	}
+}
+
+func TestReadBodyPathDenied(t *testing.T) {
+	t.Setenv("FILE_ENCRYPTION_ENABLED", "")
+	root := t.TempDir()
+	data := filepath.Join(root, "data")
+	mkdirBodyDir(t, data)
+	outside := t.TempDir()
+	outsideDoc := filepath.Join(outside, "text")
+	writeBody(t, outsideDoc, "outside root")
+	symlinkBody(t, outsideDoc, filepath.Join(data, "leaf-symlink"))
+	symlinkBody(t, outside, filepath.Join(data, "dir-symlink"))
+	fifo := filepath.Join(data, "fifo")
+	if err := unix.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	reader := NewBodyReader(root, nil)
+	for _, path := range []string{
+		"", ".", data, "leaf-symlink", "dir-symlink/text", "../text", "a/../text",
+		"dir\\text", "bad\x00name", "fifo", outsideDoc, "s3://bucket/text",
+		"/old/../store/data/text", "/old/store/data/../secret", "/old/store/data/a/../text",
+		"/old/store/data/leaf-symlink", "/old/store/data/dir-symlink/text", "/old/store/data/",
+		"/old/store/data/sub//doc.md", "/old/store/text",
+		"file://remote" + outsideDoc, "file://" + data + "/%00", "file://" + data + "/%2E%2E/text",
+	} {
+		t.Run(path, func(t *testing.T) {
+			if _, err := reader.ReadBody(t.Context(), engine.LocalBodyRef{Location: path}); !errors.Is(err, engine.ErrPathDenied) {
+				t.Fatalf("ReadBody(%q) error = %v", path, err)
+			}
+		})
+	}
+
+	linkedRoot := t.TempDir()
+	symlinkBody(t, data, filepath.Join(linkedRoot, "data"))
+	if _, err := NewBodyReader(linkedRoot, nil).ReadBody(t.Context(), engine.LocalBodyRef{Location: "fifo"}); !errors.Is(err, engine.ErrPathDenied) {
+		t.Fatalf("ReadBody through linked data error = %v", err)
+	}
+}
+
+func TestReadBodyTextAndEncryption(t *testing.T) {
+	t.Setenv("FILE_ENCRYPTION_ENABLED", "")
+	root := t.TempDir()
+	data := filepath.Join(root, "data")
+	mkdirBodyDir(t, data)
+	writeBody(t, filepath.Join(data, "nul"), "a\x00b")
+	writeBody(t, filepath.Join(data, "binary"), "a\xffb")
+	writeBody(t, filepath.Join(data, "text"), "hello")
+
+	reader := NewBodyReader(root, nil)
+	for _, ref := range []engine.LocalBodyRef{
+		{Location: "nul"}, {Location: "binary"}, {Location: "binary", MaxBytes: 2},
+		{Location: "text", MimeType: "application/octet-stream"},
+	} {
+		if _, err := reader.ReadBody(t.Context(), ref); !errors.Is(err, engine.ErrNotUTF8Text) {
+			t.Errorf("ReadBody(%+v) error = %v", ref, err)
+		}
+	}
+	ref := engine.LocalBodyRef{Location: "text"}
+	for _, encrypted := range []string{"1", "true", " yes ", "ON"} {
+		t.Setenv("FILE_ENCRYPTION_ENABLED", encrypted)
+		if _, err := reader.ReadBody(t.Context(), ref); !errors.Is(err, engine.ErrUnsupportedCapability) {
+			t.Errorf("ReadBody with encryption %q error = %v", encrypted, err)
+		}
+	}
+	disabled := false
+	got, err := NewBodyReader(root, &disabled).ReadBody(t.Context(), ref)
+	if err != nil || got.Body != "hello" {
+		t.Fatalf("ReadBody with explicit override = %+v, %v", got, err)
+	}
+}
+
+func mkdirBodyDir(t *testing.T, path string) {
+	t.Helper()
+	if err := os.MkdirAll(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeBody(t *testing.T, path, text string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func symlinkBody(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReadSessionHistoryPaginatesQAAndTraces(t *testing.T) {
+	storeRoot := t.TempDir()
+	cachePath := filepath.Join(storeRoot, "system", "databases", "cache.db")
+	if err := os.MkdirAll(filepath.Dir(cachePath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	db := openProjectionTestDB(t, cachePath, `
+		CREATE TABLE cache_qa_entries (seq INTEGER PRIMARY KEY, user_id TEXT, session_id TEXT, qa_id TEXT, payload TEXT, created_at TEXT, expires_at TEXT);
+		CREATE TABLE cache_trace_entries (seq INTEGER PRIMARY KEY, user_id TEXT, session_id TEXT, payload TEXT, created_at TEXT, expires_at TEXT);
+		INSERT INTO cache_qa_entries VALUES
+			(1, 'cfff15f2-b69c-4f02-bfb3-6e64ea5de031', 'antigravity-s1', 'qa1', '{"question":"本次重构的目标是什么","answer":"高内聚低耦合"}', '2026-11-26', '2099-01-01 00:00:00'),
+			(2, 'cfff15f2-b69c-4f02-bfb3-6e64ea5de031', 'antigravity-s1', 'qa2', '{"question":"第二步做什么","answer":"验收并替换本地App"}', '2026-11-26', '2099-01-01 00:00:00'),
+			(3, 'cfff15f2-b69c-4f02-bfb3-6e64ea5de031', 'antigravity-s1', 'qa3', '{"question":"expired","answer":"ignored"}', '2026-11-26', '2000-01-01 00:00:00');
+		INSERT INTO cache_trace_entries VALUES
+			(1, 'cfff15f2-b69c-4f02-bfb3-6e64ea5de031', 'antigravity-s1', '{"trace_id":"t1","origin_function":"Bash","status":"success","method_params":{"command":"pwd"},"method_return_value":"/tmp"}', '2026-11-26', '2099-01-01 00:00:00'),
+			(2, 'cfff15f2-b69c-4f02-bfb3-6e64ea5de031', 'antigravity-s1', '{"trace_id":"t2","origin_function":"Edit","status":"error","error_message":"failed"}', '2026-11-26', '2099-01-01 00:00:00');
+	`)
+	_ = db
+
+	projector := NewProjector(storeRoot, nil)
+	page, err := projector.ReadSessionHistory(context.Background(), engine.SessionHistoryRequest{
+		UserID:      "cfff15f2-b69c-4f02-bfb3-6e64ea5de031",
+		SessionID:   "antigravity-s1",
+		QAOffset:    0,
+		TraceOffset: 1,
+		Limit:       1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page.Label != "本次重构的目标是什么" || page.MsgCount != 2 || page.ToolCalls != 2 {
+		t.Fatalf("unexpected totals/label: %+v", page)
+	}
+	if len(page.QAs) != 1 || page.QAs[0].ID != "qa1" || page.QAs[0].Answer != "高内聚低耦合" {
+		t.Fatalf("unexpected QAs: %+v", page.QAs)
+	}
+	if len(page.Traces) != 1 || page.Traces[0].ID != "t2" || page.Traces[0].Name != "Edit" || page.Traces[0].Error != "failed" {
+		t.Fatalf("unexpected Traces: %+v", page.Traces)
+	}
+}
+
+func TestCacheStripsAntigravityRequestTagsFromSessionLabel(t *testing.T) {
+	storeRoot := t.TempDir()
+	cachePath := filepath.Join(storeRoot, "system", "databases", "cache.db")
+	if err := os.MkdirAll(filepath.Dir(cachePath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	db := openProjectionTestDB(t, cachePath, `
+		CREATE TABLE cache_qa_entries (seq INTEGER PRIMARY KEY, user_id TEXT, session_id TEXT, qa_id TEXT, payload TEXT, created_at TEXT, expires_at TEXT);
+		CREATE TABLE cache_trace_entries (seq INTEGER PRIMARY KEY, user_id TEXT, session_id TEXT, payload TEXT, created_at TEXT, expires_at TEXT);
+	`)
+	uid := "cfff15f2-b69c-4f02-bfb3-6e64ea5de031"
+	_, err := db.Exec(`
+		INSERT INTO cache_qa_entries VALUES
+			(1, ?, 's-wrapped', 'q1', '{"question":"<USER_REQUEST>\n实现子会话聚合后端\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nworkspace: /tmp\n</ADDITIONAL_METADATA>","answer":"好的"}', '2026-11-26', '2099-01-01 00:00:00'),
+			(2, ?, 's-meta-first', 'q2', '{"question":"<ADDITIONAL_METADATA>\nfoo: bar\n</ADDITIONAL_METADATA>\n<USER_REQUEST>\n  排查缓存标签  \n</USER_REQUEST>","answer":"ok"}', '2026-11-26', '2099-01-01 00:00:00'),
+			(3, ?, 's-truncated', 'q3', '{"question":"<USER_REQUEST>\n未闭合的提问内容","answer":"ok"}', '2026-11-26', '2099-01-01 00:00:00'),
+			(4, ?, 's-settings', 'q4', '{"question":"<USER_SETTINGS_CHANGE>\nmodel: gemini\n</USER_SETTINGS_CHANGE>\n真正的问题内容","answer":"ok"}', '2026-11-26', '2099-01-01 00:00:00');
+	`, uid, uid, uid, uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	projector := NewProjector(storeRoot, nil)
+	ctx := context.Background()
+	want := map[string]string{
+		"s-wrapped":    "实现子会话聚合后端",
+		"s-meta-first": "排查缓存标签",
+		"s-truncated":  "未闭合的提问内容",
+		"s-settings":   "真正的问题内容",
+	}
+	refs := []SessionRef{
+		{UserID: uid, SessionID: "s-wrapped"},
+		{UserID: uid, SessionID: "s-meta-first"},
+		{UserID: uid, SessionID: "s-truncated"},
+		{UserID: uid, SessionID: "s-settings"},
+	}
+	hydrated, err := projector.HydrateSessionsFromCache(ctx, refs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for sid, wantLabel := range want {
+		got := hydrated[SessionRef{UserID: uid, SessionID: sid}]
+		if got.Label != wantLabel {
+			t.Fatalf("HydrateSessionsFromCache(%s) label = %q, want %q", sid, got.Label, wantLabel)
+		}
+		page, err := projector.ReadSessionHistory(ctx, engine.SessionHistoryRequest{UserID: uid, SessionID: sid, Limit: 5})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if page.Label != wantLabel {
+			t.Fatalf("ReadSessionHistory(%s) label = %q, want %q", sid, page.Label, wantLabel)
+		}
+	}
 }

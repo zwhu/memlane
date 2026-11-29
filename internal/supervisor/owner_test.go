@@ -2,10 +2,15 @@ package supervisor
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"syscall"
 	"testing"
 	"time"
@@ -279,5 +284,239 @@ func TestStopVerifiedOwnerBoundRefusesEscalationAfterReceiptReplacement(t *testi
 	current, _, err := ReadOwnerRecord(store)
 	if err != nil || current.PID != 2 {
 		t.Fatalf("replacement receipt changed: %+v, %v", current, err)
+	}
+}
+
+func TestTrackAndStopDescendantsProtectsAgainstPIDReuse(t *testing.T) {
+	known := map[int]string{
+		7001: "Sat Nov 21 10:00:00 2026", // still owned under parent 500
+		7002: "Sat Nov 21 10:00:00 2026", // reparented to PID 1 (detached setsid grandchild)
+		7003: "Sat Nov 21 09:00:00 2026", // exited and PID reused with newer lstart!
+	}
+	table := map[int]ProcessInfo{
+		500:  {PID: 500, PPID: 1, PGID: 500, Started: "Sat Nov 21 09:59:00 2026"},
+		7001: {PID: 7001, PPID: 500, PGID: 7001, Started: "Sat Nov 21 10:00:00 2026"},
+		7002: {PID: 7002, PPID: 1, PGID: 7002, Started: "Sat Nov 21 10:00:00 2026"},
+		7003: {PID: 7003, PPID: 1, PGID: 7003, Started: "Sat Nov 21 11:30:00 2026"}, // reused!
+		7004: {PID: 7004, PPID: 7001, PGID: 7004, Started: "Sat Nov 21 10:05:00 2026"},
+	}
+
+	changed := trackDescendantsFromTable([]int{500}, known, table)
+	if !changed {
+		t.Fatal("expected known map to change after adding 7004 and pruning reused 7003")
+	}
+	if _, reusedKept := known[7003]; reusedKept {
+		t.Fatal("expected reused PID 7003 with mismatched lstart to be pruned")
+	}
+	if known[7002] != "Sat Nov 21 10:00:00 2026" {
+		t.Fatalf("expected detached reparented descendant 7002 preserved, got %q", known[7002])
+	}
+	if known[7004] != "Sat Nov 21 10:05:00 2026" {
+		t.Fatalf("expected nested descendant 7004 captured, got %q", known[7004])
+	}
+
+	// Verify stopTrackedDescendantsWith never signals a reused PID even if caller passes it.
+	signaled := make(map[int][]syscall.Signal)
+	targetKnown := map[int]string{
+		7001: "Sat Nov 21 10:00:00 2026",
+		7003: "Sat Nov 21 09:00:00 2026", // stale lstart; table holds newer 11:30:00
+	}
+	live7001 := true
+	err := stopTrackedDescendantsWith(
+		context.Background(),
+		targetKnown,
+		150*time.Millisecond,
+		150*time.Millisecond,
+		func(context.Context) (map[int]ProcessInfo, error) {
+			out := map[int]ProcessInfo{
+				7003: {PID: 7003, PPID: 1, PGID: 7003, Started: "Sat Nov 21 11:30:00 2026"},
+			}
+			if live7001 {
+				out[7001] = ProcessInfo{PID: 7001, PPID: 500, PGID: 7001, Started: "Sat Nov 21 10:00:00 2026"}
+			}
+			return out, nil
+		},
+		func(pid int, sig syscall.Signal) error {
+			signaled[pid] = append(signaled[pid], sig)
+			if pid == 7001 && sig == syscall.SIGKILL {
+				live7001 = false
+			}
+			return nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("stopTrackedDescendantsWith failed: %v", err)
+	}
+	if len(signaled[7003]) != 0 {
+		t.Fatalf("PID reuse guard failed: signaled mismatched PID 7003 with %v", signaled[7003])
+	}
+	if len(signaled[7001]) != 2 || signaled[7001][0] != syscall.SIGTERM || signaled[7001][1] != syscall.SIGKILL {
+		t.Fatalf("expected SIGTERM then SIGKILL on 7001, got %v", signaled[7001])
+	}
+}
+
+func TestLoopbackClientDisablesProxy(t *testing.T) {
+	proxy := startIPv4TestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("loopback request reached the proxy or followed a redirect")
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	for _, key := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"} {
+		t.Setenv(key, proxy.URL)
+	}
+	target := startIPv4TestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Api-Key") != "test-key" || r.Header.Get("Authorization") != "Bearer test-token" {
+			t.Error("target did not receive authentication headers")
+		}
+		if r.URL.Path == "/redirect" {
+			http.Redirect(w, r, proxy.URL, http.StatusFound)
+			return
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	headers := map[string]string{"X-Api-Key": "test-key", "Authorization": "Bearer test-token"}
+	client := NewLoopbackClient(time.Second)
+	// net/http bypasses proxies for literal loopback hosts by default, so
+	// also verify that this client has explicitly disabled proxy selection.
+	tr, ok := client.Transport.(*http.Transport)
+	if !ok || tr.Proxy != nil {
+		t.Fatalf("client transport does not explicitly disable proxying: %T", client.Transport)
+	}
+	for _, tc := range []struct {
+		path   string
+		status int
+	}{{"/ok", http.StatusOK}, {"/redirect", http.StatusFound}} {
+		req, err := http.NewRequest(http.MethodGet, target.URL+tc.path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for key, value := range headers {
+			req.Header.Set(key, value)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != tc.status {
+			t.Fatalf("GET %s returned HTTP %d, want %d", tc.path, resp.StatusCode, tc.status)
+		}
+	}
+	result, err := LoopbackGetJSON(context.Background(), target.URL, "/ok", headers, time.Second)
+	if err != nil || result["ok"] != true {
+		t.Fatalf("LoopbackGetJSON: %v, %v", result, err)
+	}
+	_, err = LoopbackGetJSON(context.Background(), target.URL, "/redirect", headers, time.Second)
+	var statusErr *HTTPStatusError
+	if !errors.As(err, &statusErr) || statusErr.StatusCode != http.StatusFound {
+		t.Fatalf("LoopbackGetJSON redirect: %v", err)
+	}
+}
+
+// LoopbackGetJSON requires an explicit IPv4 loopback origin.
+func startIPv4TestServer(t *testing.T, handler http.Handler) *httptest.Server {
+	t.Helper()
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &httptest.Server{Listener: listener, Config: &http.Server{Handler: handler}}
+	server.Start()
+	t.Cleanup(server.Close)
+	return server
+}
+
+func TestLegacyOwnerReceiptRoundTrip(t *testing.T) {
+	store := t.TempDir()
+	record := OwnerRecord{
+		PID: 1234, Started: "example start", Phase: "ready",
+		Config: filepath.Join(store, "runtime.json"), OfficialData: store,
+		ServiceURL: "http://127.0.0.1:4001", CompletionURL: "http://127.0.0.1:4002",
+		ProjectControlURL: "http://127.0.0.1:4003", ResourcesDir: "/example/resources",
+		ResourcesHash: "hash", RuntimeConfig: "/example/runtime.json", GenerationMode: "mode",
+		GenerationReference: &GenerationReference{ID: "profile", Revision: 3},
+		Children:            []int{1235}, ServiceChildren: map[string]int{"worker": 1235},
+		ChildStartTimes:     map[string]string{"1235": "child start"},
+		ObservedDescendants: map[string]string{"1236": "descendant start"},
+	}
+
+	lock, err := AcquireOwner(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = lock.Release() })
+	if err := lock.WriteRecord(record); err != nil {
+		t.Fatal(err)
+	}
+	receipt := lock.ReceiptPath()
+	if filepath.Base(receipt) != ".memlane-dev-owner.json" {
+		t.Fatalf("unexpected receipt path: %s", receipt)
+	}
+	raw, err := os.ReadFile(receipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var data map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &data); err != nil {
+		t.Fatal(err)
+	}
+	wantKeys := []string{
+		"pid", "started", "phase", "config", "official_data", "service_url",
+		"completion_url", "project_control_url", "resources_dir", "resources_hash",
+		"runtime_config", "generation_mode", "generation_reference", "children",
+		"service_children", "child_start_times", "observed_descendants",
+	}
+	if len(data) != len(wantKeys) {
+		t.Fatalf("unexpected receipt schema: %s", raw)
+	}
+	for _, key := range wantKeys {
+		if _, ok := data[key]; !ok {
+			t.Errorf("receipt missing %q", key)
+		}
+	}
+	var reference GenerationReference
+	if err := json.Unmarshal(data["generation_reference"], &reference); err != nil || reference != *record.GenerationReference {
+		t.Fatalf("generation reference = %+v, %v", reference, err)
+	}
+	read, _, err := ReadOwnerRecord(store)
+	if err != nil || !reflect.DeepEqual(record, read) {
+		t.Fatalf("receipt round trip = %+v, %v", read, err)
+	}
+}
+
+func TestSupervisorNewPreservesResourcesAndMetadata(t *testing.T) {
+	store := t.TempDir()
+	cfgPath := filepath.Join(store, "runtime.json")
+	ref := &GenerationReference{ID: "profile-a", Revision: 7}
+	sup := New(Config{
+		StoreRoot:           store,
+		ConfigPath:          cfgPath,
+		PhaseOnReady:        "ready",
+		ServiceURL:          "http://127.0.0.1:4101",
+		CompletionURL:       "http://127.0.0.1:4102",
+		ControlURL:          "http://127.0.0.1:4103",
+		ResourcesDir:        "/opt/memlane/runtime-abc123",
+		ResourcesHash:       "abc123",
+		RuntimeConfig:       cfgPath,
+		GenerationMode:      "agent_bridge",
+		GenerationReference: ref,
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := sup.Start(ctx, nil); err != nil {
+		t.Fatalf("supervisor start: %v", err)
+	}
+	defer func() { _ = sup.Stop(context.Background()) }()
+
+	rec, _, err := ReadOwnerRecord(store)
+	if err != nil {
+		t.Fatalf("read owner record: %v", err)
+	}
+	if rec.ResourcesDir != "/opt/memlane/runtime-abc123" ||
+		rec.ResourcesHash != "abc123" ||
+		rec.RuntimeConfig != cfgPath ||
+		rec.GenerationMode != "agent_bridge" ||
+		rec.GenerationReference == nil ||
+		*rec.GenerationReference != *ref {
+		t.Fatalf("metadata lost in supervisor owner record: %+v", rec)
 	}
 }

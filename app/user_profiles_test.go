@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -313,5 +314,88 @@ func TestUserProfileV4UnifiedMarkdownFormatsAndVerbatimCopy(t *testing.T) {
 	tt.Frame()
 	if !tt.HasText("重新导入") {
 		t.Fatalf("failed profile without document should show 重新导入, got: %v", tt.Texts())
+	}
+}
+
+func TestUserProfileLargeMarkdownVirtualizedRenderingLightAndDark(t *testing.T) {
+	t.Cleanup(func() { applyAppearance(false) })
+
+	// Build an ~80 KiB Markdown profile with headings, prose, lists, and fenced code blocks.
+	var sb strings.Builder
+	sb.WriteString("# 大篇幅用户画像基线\n\n")
+	for sec := 0; sec < 60; sec++ {
+		fmt.Fprintf(&sb, "## 第 %d 节：工程实践与协作习惯\n\n", sec)
+		fmt.Fprintf(&sb, "- [2026-11-20] - 保持零侵入外置扩展与严格权限边界，段落索引 %d。\n", sec)
+		sb.WriteString(strings.Repeat("这是一段用于验证 256 KiB 画像分块虚拟化渲染性能与正确性的长中文说明文本。", 12))
+		sb.WriteString("\n\n```go\n")
+		fmt.Fprintf(&sb, "func section%d() {\n\t// blank line inside fence must not split chunk\n\n\tprintln(%d)\n}\n", sec, sec)
+		sb.WriteString("```\n\n")
+	}
+	largeBody := sb.String()
+	if len(largeBody) < 40*1024 {
+		t.Fatalf("expected large profile body > 40KiB, got %d", len(largeBody))
+	}
+
+	chunks := splitProfileMarkdownChunks(largeBody)
+	if len(chunks) < 10 {
+		t.Fatalf("expected large profile split into multiple chunks, got %d", len(chunks))
+	}
+	for idx, ch := range chunks {
+		// Every chunk must have balanced ``` fences (never split inside a code block).
+		if count := strings.Count(ch, "```"); count%2 != 0 {
+			t.Fatalf("chunk %d split inside a fenced code block (``` count=%d):\n%s", idx, count, ch)
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		dark bool
+	}{
+		{name: "light", dark: false},
+		{name: "dark", dark: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := profileUIFixture(t)
+			if tc.dark {
+				a.setAppearancePreference(appearanceDark)
+			} else {
+				a.setAppearancePreference(appearanceLight)
+			}
+			a.userProfiles.Body = largeBody
+			a.userProfiles.BodyKey = "codex/synthetic/large-" + tc.name
+			tt := ui.NewTester(a.View, 1200, 820)
+			tt.SetDark(tc.dark)
+			// Warm up 2 frames.
+			tt.Frame()
+			tt.Frame()
+
+			if !tt.HasText("Codex 对你的了解") || !tt.HasText("大篇幅用户画像基线") {
+				t.Fatalf("[%s] virtualized large profile missing header/title text", tc.name)
+			}
+			firstVis, lastVis := a.userProfiles.ReaderList.Visible()
+			if lastVis < firstVis || lastVis >= len(chunks) {
+				t.Fatalf("[%s] expected virtualized subset of %d chunks, got visible=[%d,%d]", tc.name, len(chunks), firstVis, lastVis)
+			}
+
+			// Measure 10 frames and verify virtualized rendering stays well within 16ms budget.
+			samples := make([]time.Duration, 0, 10)
+			for n := 0; n < 10; n++ {
+				start := time.Now()
+				tt.Frame()
+				samples = append(samples, time.Since(start))
+			}
+			sort.Slice(samples, func(i, j int) bool { return samples[i] < samples[j] })
+			if !raceDetectorEnabled {
+				if median := samples[len(samples)/2]; median > 16*time.Millisecond {
+					t.Fatalf("[%s] large virtualized profile median frame %v exceeds 16ms budget", tc.name, median)
+				}
+			}
+
+			// Verbatim copy still copies the entire raw body.
+			clickProjectUI(t, tt, "复制正文")
+			if tt.Clipboard() != largeBody {
+				t.Fatalf("[%s] verbatim copy truncated or altered large body (got %d bytes want %d)", tc.name, len(tt.Clipboard()), len(largeBody))
+			}
+		})
 	}
 }

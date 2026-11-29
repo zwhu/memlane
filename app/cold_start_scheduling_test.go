@@ -805,3 +805,77 @@ func TestColdStartManagementTokenRemovalInvalidatesReadingOnUnhide(t *testing.T)
 		t.Fatalf("missing ManagementTokenFile failed to withdraw cached reading content: selected=%v item=%+v", p.Selected, p.Items)
 	}
 }
+
+func TestOnWindowFocusDebouncesAsyncIntegrationRefresh(t *testing.T) {
+	requests := make(chan struct{}, 1)
+	release := make(chan struct{}, 1)
+	defer close(release)
+	transport := queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/v1/generation" {
+			t.Errorf("unexpected focus request %s %s", r.Method, r.URL.Path)
+		}
+		requests <- struct{}{}
+		<-release
+		w.Write([]byte("{}"))
+	})
+	a := New(Config{GenerationSetupOnly: true, ProjectControl: &ProjectControlConfig{
+		URL: coldStartTestURL, ManagementTokenFile: p1TestTokenFile(t),
+	}}, nil)
+	a.Client.HTTP = &http.Client{Transport: transport}
+	updates := make(chan func(), 8)
+	a.Update = func(fn func()) { updates <- fn }
+	a.page = "设置"
+	now := time.Date(2026, 11, 25, 10, 0, 0, 0, time.UTC)
+	a.focusRefreshNow = func() time.Time { return now }
+	a.windowInactive = true
+	a.OnWindowFocus()
+	if a.windowInactive || !a.settingsController.IntegrationState().Loading || a.settingsController.IntegrationState().Request != 1 {
+		t.Fatal("focus did not start an asynchronous refresh")
+	}
+	waitRequest := func() {
+		t.Helper()
+		select {
+		case <-requests:
+			release <- struct{}{}
+		case <-time.After(3 * time.Second):
+			t.Fatal("focus did not send an integration refresh")
+		}
+		drainReading(t, updates, func() bool { return !a.settingsController.IntegrationState().Loading })
+	}
+	waitRequest()
+	now = now.Add(focusRefreshDebounce - time.Nanosecond)
+	a.OnWindowFocus()
+	if a.settingsController.IntegrationState().Request != 1 {
+		t.Fatal("focus inside the debounce window refreshed")
+	}
+	now = now.Add(time.Nanosecond)
+	a.OnWindowFocus()
+	if a.settingsController.IntegrationState().Request != 2 {
+		t.Fatal("focus at the debounce boundary did not refresh")
+	}
+	waitRequest()
+}
+
+func TestOnWindowFocusRefreshesIdleSetupEnvironment(t *testing.T) {
+	a := New(Config{ServiceEnvironmentFile: t.TempDir() + "/missing.json"}, nil)
+	updates := make(chan func(), 4)
+	a.Update = func(fn func()) { updates <- fn }
+	a.settingsController.SetInitialSetupForHost(true)
+	a.settingsController.EnvironmentState().Busy = true
+	now := time.Now()
+	a.focusRefreshNow = func() time.Time { return now }
+	a.OnWindowFocus()
+	if a.settingsController.EnvironmentState().Loading {
+		t.Fatal("focus interrupted the setup worker")
+	}
+	a.settingsController.EnvironmentState().Busy = false
+	now = now.Add(focusRefreshDebounce)
+	a.OnWindowFocus()
+	if !a.settingsController.EnvironmentState().Loading || a.settingsController.EnvironmentState().Loaded {
+		t.Fatal("environment read did not run asynchronously")
+	}
+	drainReading(t, updates, func() bool { return !a.settingsController.EnvironmentState().Loading })
+	if !a.settingsController.EnvironmentState().Loaded || a.settingsController.EnvironmentState().Error == "" {
+		t.Fatal("environment refresh did not report the fixture's missing file")
+	}
+}

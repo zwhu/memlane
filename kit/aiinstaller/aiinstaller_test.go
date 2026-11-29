@@ -29,6 +29,7 @@ type testDriver struct {
 func (d testDriver) Probe(ctx context.Context, s ComponentSpec) (Observation, error) {
 	return d.probe(ctx, s)
 }
+
 func (d testDriver) Install(ctx context.Context, s ComponentSpec) error {
 	return d.install(ctx, s)
 }
@@ -437,26 +438,6 @@ func TestWorkerStateMatchesScope(t *testing.T) {
 		if changed.MatchesScope(cfg) {
 			t.Fatalf("mismatched scope attached: %+v", changed)
 		}
-	}
-}
-
-func TestWorkerResolveOperationID(t *testing.T) {
-	i := Installer{Root: installerRoot(t)}
-	if got, err := ResolveOperationID(i, ""); got != DefaultInstallOperationID || err != nil {
-		t.Fatalf("new operation = %q, %v", got, err)
-	}
-	if _, err := ResolveOperationID(i, "arbitrary"); !errors.Is(err, ErrOperationIDMismatch) {
-		t.Fatalf("arbitrary new operation = %v", err)
-	}
-	p := Plan{Items: []Item{{component(i.Root), Observation{Status: Missing}}}}
-	if err := i.Review("retained", p, p.Digest(), true); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := ResolveOperationID(i, ""); got != "retained" || err != nil {
-		t.Fatalf("retained operation = %q, %v", got, err)
-	}
-	if _, err := ResolveOperationID(i, DefaultInstallOperationID); !errors.Is(err, ErrOperationIDMismatch) {
-		t.Fatalf("mismatched retained operation = %v", err)
 	}
 }
 

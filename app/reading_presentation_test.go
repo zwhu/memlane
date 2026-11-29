@@ -1,15 +1,20 @@
 package app
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"github.com/egoist/mygo/ui"
 )
 
 func lessonDocument() Document {
 	return Document{ID: "doc", Dataset: "dataset", Name: "text_0123456789abcdef0123456789abcdef", Updated: "2026-11-13T00:00:00Z", Metadata: map[string]any{"node_set": []any{"session_learnings", "session_learnings:s"}, "session_id": "s", "lesson_type": "pitfall", "state_key": "k"}}
 }
+
 func TestReadingPresentationStrictWrapperAndRaw(t *testing.T) {
 	d := lessonDocument()
 	raw := "Lesson-Type: pitfall\nState-Key: k\n# Session learning (session s)\n\nKeep docs/development.md intact. Next sentence.\n\nLesson-Type: actual user content\n```go\nx := 1\n```\n"
@@ -51,6 +56,7 @@ func TestReadingPresentationStrictWrapperAndRaw(t *testing.T) {
 		t.Fatal("ordinary document stripped")
 	}
 }
+
 func TestReadingTitlePriorityAndUnicode(t *testing.T) {
 	d := lessonDocument()
 	label := "Readable label"
@@ -153,5 +159,154 @@ func TestKnowledgePlaceholderFormatsCalendarDateAndTimestamp(t *testing.T) {
 	}
 	if p := presentKnowledge(commonDoc, ""); p.DisplayTitle != "记忆 · "+wantLocalDay {
 		t.Fatalf("common knowledge placeholder = %q, want %q", p.DisplayTitle, "记忆 · "+wantLocalDay)
+	}
+}
+
+func TestKnowledgeBasisRecordedDataOnly(t *testing.T) {
+	d := Document{Metadata: map[string]any{"node_set": []any{"session_learnings"}, "lesson_type": "state", "state_key": "test-baseline", "why_learned": "While fixing retry_limit=0."}}
+	i := Item{Kind: "知识", Document: &d}
+	fields := knowledgeBasisFields(i)
+	if len(fields) != 4 || fields[0].Value != "项目状态" || fields[2].Value != "While fixing retry_limit=0." || fields[3].Value != "未记录" {
+		t.Fatal(fields)
+	}
+	delete(d.Metadata, "why_learned")
+	d.Metadata["lesson_type"] = "pitfall"
+	fields = knowledgeBasisFields(i)
+	if len(fields) != 3 || fields[0].Value != "踩坑经验" || fields[1].Value != "未记录" {
+		t.Fatal("stale state key or missing context fabricated a reason", fields)
+	}
+	d.Metadata["lesson_type"] = "future-kind"
+	if fields = knowledgeBasisFields(i); fields[0].Value != "未识别分类（future-kind）" {
+		t.Fatal(fields)
+	}
+	i.Kind = "原始记录"
+	if knowledgeBasisFields(i) != nil {
+		t.Fatal("raw record acquired knowledge classification")
+	}
+}
+
+func TestKnowledgeBasisReader(t *testing.T) {
+	a := projectUIFixture()
+	s := a.state()
+	s.Knowledge.Detail = true
+	i := s.Selected
+	i.Document.Metadata["node_set"] = []any{"session_learnings", "session_learnings:s"}
+	i.Document.Metadata["lesson_type"] = "state"
+	i.Document.Metadata["state_key"] = "test-baseline"
+	i.Document.Name = ""
+	i.Title = "python3 -m unittest -v passes 4 tests with 0 failures"
+	i.Body = i.Title
+	s.Items = []Item{*i}
+	tt := ui.NewTester(a.View, 1200, 820)
+	for _, want := range []string{"记忆点", "项目状态", "测试基线：", "学习情境、接受理由未记录", "查看来源会话"} {
+		if !tt.HasText(want) {
+			t.Fatal("reader missing", want)
+		}
+	}
+	if tt.HasText("测试结果：") || projectDisplayTitle(*i) != "" || i.Body != i.Title {
+		t.Fatal("source statement was rewritten")
+	}
+	fixtureImage(t, tt, "knowledge-basis")
+}
+
+func sourceLesson(id, day string) Document {
+	return Document{ID: id, Dataset: "project-a", Created: "2026-11-16T04:30:00Z",
+		Metadata: map[string]any{"node_set": []any{"session_learnings"}, "session_date": day,
+			"state_key": "example-state", "lesson_type": "state"}}
+}
+
+func TestKnowledgeOptionBDatePriorityAndCreatedAtFallback(t *testing.T) {
+	d := sourceLesson("unlinked", "2026-11-15")
+	d.Metadata["source_date_status"] = "unconfirmed"
+	if day, ok := documentKnowledgeDay(d, time.Local); !ok || day != "2026-11-15" {
+		t.Fatalf("legacy unconfirmed session_date was blocked under Option B: day=%q ok=%v", day, ok)
+	}
+	d.Metadata["first_source_date"] = "2026-11-14"
+	d.Metadata["source_date_status"] = "linked_qa"
+	if day, ok := documentKnowledgeDay(d, time.Local); !ok || day != "2026-11-14" {
+		t.Fatal("explicit QA origin was ignored", day)
+	}
+}
+
+func TestKnowledgeDayUsesOwnTurnDateAndFallsBackToLocalCreatedTime(t *testing.T) {
+	d := sourceLesson("lesson", "2026-11-15")
+	location := time.FixedZone("UTC-10", -10*3600)
+	day, ok := documentKnowledgeDay(d, location)
+	if !ok || day != "2026-11-15" {
+		t.Fatalf("source day = %q, %v", day, ok)
+	}
+	if d.Created != "2026-11-16T04:30:00Z" {
+		t.Fatal("actual creation time changed")
+	}
+	buckets := overviewBuckets(overviewSnapshot{Knowledge: []Item{{Document: &d}}}, location)
+	if buckets["2026-11-15"] != 1 || buckets["2026-11-16"] != 0 {
+		t.Fatalf("buckets = %#v", buckets)
+	}
+	for _, missing := range []string{"", "2026-02-30", "not-a-date"} {
+		x := sourceLesson("fallback", missing)
+		if day, ok := documentKnowledgeDay(x, location); !ok || day != "2026-11-15" {
+			t.Fatalf("expected createdAt local fallback 2026-11-15, got %q %v", day, ok)
+		}
+		x.Created = ""
+		if _, ok := documentKnowledgeDay(x, location); ok {
+			t.Fatal("empty createdAt produced a date")
+		}
+	}
+}
+
+func TestKnowledgeFirstSourceSurvivesReprocessingAndProjectBoundaries(t *testing.T) {
+	root := t.TempDir()
+	c := Client{Config: Config{ClientStateFile: filepath.Join(root, "client-state.json"), ServiceURL: "http://127.0.0.1:1"}}
+	rows := []Document{sourceLesson("first-id", "2026-11-15")}
+	if err := c.rememberKnowledgeDays(rows); err != nil {
+		t.Fatal(err)
+	}
+	rows = []Document{sourceLesson("replacement-id", "2026-11-16"), sourceLesson("other-project", "2026-11-16")}
+	rows[1].Dataset = "project-b"
+	if err := c.rememberKnowledgeDays(rows); err != nil {
+		t.Fatal(err)
+	}
+	if rows[0].FirstSourceDate != "2026-11-15" || rows[1].FirstSourceDate != "2026-11-16" {
+		t.Fatalf("source dates = %#v", rows)
+	}
+	for _, path := range mustGlob(t, root, "knowledge-source-dates-*.json") {
+		data, _ := os.ReadFile(path)
+		if strings.Contains(string(data), "example-state") || strings.Contains(string(data), "replacement-id") {
+			t.Fatal("date cache retained original identifiers/text instead of hashed identity")
+		}
+	}
+}
+
+func mustGlob(t *testing.T, root, pattern string) []string {
+	t.Helper()
+	paths, err := filepath.Glob(filepath.Join(root, pattern))
+	if err != nil || len(paths) != 1 {
+		t.Fatalf("date cache: %v %v", paths, err)
+	}
+	return paths
+}
+
+func TestUntitledKnowledgeRendersOnlyOriginalBody(t *testing.T) {
+	a := projectUIFixture()
+	s := a.state()
+	d := lessonDocument()
+	body := "app/tool_graph_ui.go 的创建弹框已精简文案并移除重新核对范围按钮，待处理数量仅在打开弹框时读取，无手动刷新入口。"
+	raw := "Lesson-Type: pitfall\nState-Key: k\n# Session learning (session s)\n\n" + body
+	i := Item{ID: d.ID, Dataset: d.Dataset, Kind: "知识", Title: body, Document: &d, Body: raw, BodyLoaded: true}
+	s.Selected = &i
+	tt := ui.NewTester(func(c *ui.Context) { a.projectDetail(c, s) }, 1200, 820)
+	if projectDisplayTitle(i) != "" || tt.HasText("展开完整标题") || tt.HasText("原文") {
+		t.Fatal("body-derived title still rendered")
+	}
+	if i.Body != raw || itemPresentation(i).VisibleBody != body {
+		t.Fatal("original knowledge content changed")
+	}
+	if !strings.Contains(strings.Join(tt.Texts(), "\n"), "tool_graph_ui.go") {
+		t.Fatal("knowledge body disappeared")
+	}
+	label := "真实独立标题"
+	i.Document.Label = &label
+	if projectDisplayTitle(i) != label {
+		t.Fatal("official title was removed")
 	}
 }

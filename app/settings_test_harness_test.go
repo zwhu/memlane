@@ -1,20 +1,30 @@
 package app
 
 import (
+	"os"
+	"path/filepath"
+	"testing"
 	"time"
 
 	"github.com/zwhu/memlane/app/settings"
 )
 
 type v2MessageSummaryResponse = settings.ProjectMessageSummary
+
 type v2UnreadPreviewItem = settings.UnreadPreviewItem
+
 type BacklogJob = settings.BacklogJob
 
 type ServiceMonitorSnapshot = settings.ServiceMonitorSnapshot
+
 type MonitoredProcess = settings.MonitoredProcess
+
 type DiskMonitorState = settings.DiskMonitorState
+
 type MonitorBusinessSummary = settings.MonitorBusinessSummary
+
 type MonitorRecallQueryStats = settings.MonitorRecallQueryStats
+
 type MonitorHookError = settings.MonitorHookError
 
 func (a *App) loadProjectQueue(q *ProjectQueueState, p AccessProject) {
@@ -57,4 +67,52 @@ func projectQueueFixture() (*App, *ProjectQueueState) {
 	q.BacklogLoaded = true
 	q.Loaded, q.InboxPending, q.InboxFailed = true, 2, 1
 	return a, q
+}
+
+func p1TestTokenFile(t *testing.T) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "manager.token")
+	if err := os.WriteFile(p, []byte("synthetic-p1-management-token-"+p), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func p1TestApp(t *testing.T, serviceURL, controlURL, tokenFile string) (*App, chan func()) {
+	t.Helper()
+	stateFile := filepath.Join(t.TempDir(), "client-state.json")
+	cfg := Config{
+		ServiceURL:      serviceURL,
+		ClientStateFile: stateFile,
+		ProjectControl:  &ProjectControlConfig{URL: controlURL, ManagementTokenFile: tokenFile},
+		Projects:        []Project{{ID: "p1", Name: "memlane", Path: "/synthetic/memlane", Dataset: "ds-1"}},
+		Common:          []Project{{ID: "common-1", Name: "通用记忆", Dataset: "ds-common"}},
+	}
+	a := New(cfg, nil)
+	a.access.Loaded = true
+	a.access.Next = time.Now().Add(time.Hour)
+	a.access.Directory = AccessDirectory{
+		Projects: []AccessProject{{ID: "p1", Name: "memlane", Dataset: "ds-1", Status: "verified"}},
+		Common:   &AccessProject{ID: "common-1", Name: "通用记忆", Dataset: "ds-common", Status: "verified"},
+	}
+	a.monitor.EngineStatus = "已连接"
+	updates := make(chan func(), 256)
+	a.Update = func(fn func()) { updates <- fn }
+	t.Cleanup(func() { a.cancelAndResetPanes() })
+	return a, updates
+}
+
+func strPtr(s string) *string { return &s }
+
+func boolPtr(b bool) *bool { return &b }
+
+func intPtr(v int) *int { return &v }
+
+func p1TempToken(t *testing.T) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(p, []byte("synthetic-management-test-token-"+p), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return p
 }

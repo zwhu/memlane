@@ -1,7 +1,15 @@
 package settings
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -89,51 +97,6 @@ func TestSettingsProjectPermissionsCardsAndNavigation(t *testing.T) {
 			}
 
 		})
-	}
-}
-
-func TestProjectHeaderSettingsTargetsCurrentProjectAndReturnsToReading(t *testing.T) {
-	a := settingsFixture()
-	a.navigate("知识", 1)
-	tt := ui.NewTester(a.View, 1200, 820)
-	clickProjectUI(t, tt, "管理")
-	if a.access.OpenProject != "same" || a.project != 1 || a.kind != "管理" {
-		t.Fatal("management tab lost current project")
-	}
-	clickProjectUI(t, tt, "记忆")
-	if a.project != 1 || a.kind != "知识" {
-		t.Fatal("management tab lost project reading state")
-	}
-}
-
-func TestSettingsServiceDesktopRuntimeSyncWithTray(t *testing.T) {
-	a := settingsFixture()
-	a.config.ConfigFile = t.TempDir() + "/runtime.json"
-	a.SetOpenAtLoginFn = func(enable bool) error { return fmt.Errorf("non-.app binary") }
-	a.access.SettingsSection = "通用"
-	a.navigate("设置", 0)
-
-	mainTT := ui.NewTester(a.View, 1200, 820)
-	if !mainTT.HasText("桌面端运行方式") || !mainTT.HasText("退出时保持后台运行") || !mainTT.HasText("登录时静默启动") {
-		t.Fatalf("missing 桌面端运行方式 section in 设置 › 通用; texts=%v", mainTT.Texts())
-	}
-
-	if err := mainTT.Click("退出时保持后台运行开关"); err != nil {
-		t.Fatalf("failed to click 退出时保持后台运行开关 in 设置 › 通用: %v", err)
-	}
-	if a.KeepAliveOnQuit() {
-		t.Fatal("expected KeepAliveOnQuit=false after toggling in settings")
-	}
-
-	// Toggling open-at-login in settings records honest error without faking enabled.
-	if err := mainTT.Click("登录时静默启动开关"); err != nil {
-		t.Fatalf("failed to click 登录时静默启动开关 in 设置 › 通用: %v", err)
-	}
-	if a.OpenAtLogin() {
-		t.Fatal("OpenAtLogin must stay false when OS hook fails")
-	}
-	if !mainTT.HasText("non-.app binary") {
-		t.Fatalf("expected inline LoginError in settings, got %v", mainTT.Texts())
 	}
 }
 
@@ -335,5 +298,483 @@ func TestSettingsFourTabsPartitioningAndMessageIsolation(t *testing.T) {
 			}
 			fixtureImage(t, tt, "settings-tab4-general-"+appearance)
 		})
+	}
+}
+
+func syntheticAccessDirectory() AccessDirectory {
+	return AccessDirectory{Revision: 1, Defaults: ProjectPolicy{Access: "maintain", Capture: true, AutoProcess: true}, Agents: []AccessAgent{{ID: "codex", Name: "Codex"}}, Projects: []AccessProject{{ID: "p", Name: "Project", Dataset: "dataset", Aliases: []string{"/synthetic/project"}, Status: "verified", DesiredRevision: 1, Applied: map[string]AccessApplied{"codex": {Status: "verified", Revision: 1}}}}}
+}
+
+func TestProjectDiscoveryKeepsReadingAndPolicyChangeInvalidates(t *testing.T) {
+	a := newTestHost(Config{ServiceURL: "http://127.0.0.1:18999", Projects: []Project{{ID: "p", Name: "Project", Dataset: "dataset", CodeDataset: "code", CodeEnabled: true}}}, nil)
+	first := syntheticAccessDirectory()
+	first.Projects[0].CodeConfigured, first.Projects[0].CodeEnabled, first.Projects[0].CodeDataset = true, true, "code"
+	a.ApplyAccessDirectory(first)
+	initialAuth := a.authVersion
+	discovered := syntheticAccessDirectory()
+	discovered.Projects[0].CodeConfigured, discovered.Projects[0].CodeEnabled, discovered.Projects[0].CodeDataset = true, true, "code"
+	discovered.Revision = 2
+	discovered.Projects = append(discovered.Projects, AccessProject{ID: "new", Name: "New", Dataset: "new-dataset", Status: "verified", DesiredRevision: 2})
+	a.ApplyAccessDirectory(discovered)
+	if len(a.config.Projects) != 2 || !a.config.Projects[0].CodeEnabled || a.config.Projects[1].CodeEnabled {
+		t.Fatal("code defaults or original association changed")
+	}
+	a.ApplyAccessDirectory(discovered)
+	if a.authVersion != initialAuth {
+		t.Fatal("unchanged permissions invalidated reading")
+	}
+	changed := syntheticAccessDirectory()
+	changed.Revision = 3
+	changed.Defaults.Access = "none"
+	changed.Projects[0].DesiredRevision = 3
+	a.ApplyAccessDirectory(changed)
+	if a.authVersion != initialAuth+1 {
+		t.Fatal("changed permissions did not invalidate reading")
+	}
+
+}
+
+func TestProjectPolicyExplicitFalseAndUnconfirmedStatus(t *testing.T) {
+	no := false
+	none := "none"
+	actual := (ProjectOverride{Access: &none, Capture: &no}).Effective(ProjectPolicy{Access: "maintain", Capture: true, AutoProcess: true})
+	if actual.Capture || actual.Access != "none" || !actual.AutoProcess {
+		t.Fatal("explicit false was treated as inheritance")
+	}
+	p := syntheticAccessDirectory().Projects[0]
+	if p.SyncLabel() != "已生效" {
+		t.Fatal(p.SyncLabel())
+	}
+	if p.SyncLabel(AccessAgent{ID: "new-agent"}) == "已生效" {
+		t.Fatal("missing principal receipt was displayed as Effective")
+	}
+	p.Applied["codex"] = AccessApplied{Status: "verified", Revision: 0}
+	if p.SyncLabel() == "已生效" {
+		t.Fatal("accepted configuration mistaken for Effective ACL")
+	}
+}
+
+func TestProjectDefaultsUIRejectsConcurrentRevisionWithoutLosingDraft(t *testing.T) {
+	var requests atomic.Int32
+	server := newTestHTTP(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if r.Header.Get("Authorization") != "Bearer "+strings.Repeat("m", 40) || r.Header.Get("X-Api-Key") != "" {
+			t.Error("wrong control credential protocol")
+		}
+		if r.Method != "PUT" || r.URL.Path != "/v1/defaults" {
+			t.Error("unexpected retry/directory request")
+		}
+		var input struct {
+			Revision int64         `json:"expected_revision"`
+			Fields   ProjectPolicy `json:"fields"`
+		}
+		if json.NewDecoder(r.Body).Decode(&input) != nil || input.Revision != 1 || input.Fields.Capture {
+			t.Error("stale draft revision/false not preserved")
+		}
+		w.WriteHeader(409)
+	})
+
+	token := filepath.Join(t.TempDir(), "control.token")
+	if err := os.WriteFile(token, []byte(strings.Repeat("m", 40)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a := newTestHost(Config{ServiceURL: "http://127.0.0.1:18999", ProjectControl: &ProjectControlConfig{URL: server.URL, ManagementTokenFile: token}}, nil)
+	a.client.HTTP = server.client
+	a.ApplyAccessDirectory(syntheticAccessDirectory())
+	a.access.Defaults.Capture = false
+	a.access.DefaultsDirty = true
+	newer := syntheticAccessDirectory()
+	newer.Revision = 2
+	newer.Defaults.Access = "read"
+	a.ApplyAccessDirectory(newer)
+	if a.access.DefaultsRevision != 1 || a.access.Defaults.Capture {
+		t.Fatal("refresh replaced unsaved draft")
+	}
+	updates := make(chan func(), 10)
+	a.dispatch = func(fn func()) { updates <- fn }
+	tt := ui.NewTester(func(c *ui.Context) { ui.Scroll(c).Fill().Padding(20).Gap(10).Children(func() { a.accessSettings(c) }) }, 1004, 820)
+	if !tt.HasText("项目默认规则") || !tt.HasText("可写并维护记忆") || tt.HasText("含删除") {
+		t.Fatal("policy semantics missing or stale delete claim remains")
+	}
+	if err := tt.Click("保存默认规则"); err != nil {
+		t.Fatal(err)
+	}
+	drainReading(t, updates, func() bool { return !a.access.Busy })
+	if requests.Load() != 1 || !a.access.DefaultsDirty || a.access.Defaults.Capture || !strings.Contains(a.access.Message, "设置已变化") {
+		t.Fatal("concurrent save retried or draft lost")
+	}
+}
+
+func TestProjectDirectoryFailureKeepsCatalog(t *testing.T) {
+	var recovered atomic.Bool
+	server := newTestHTTP(func(w http.ResponseWriter, r *http.Request) {
+		if !recovered.Load() {
+			w.WriteHeader(503)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(syntheticAccessDirectory())
+	})
+
+	token := filepath.Join(t.TempDir(), "control.token")
+	_ = os.WriteFile(token, []byte(strings.Repeat("m", 40)), 0600)
+	a := newTestHost(Config{ServiceURL: "http://127.0.0.1:18999", ProjectControl: &ProjectControlConfig{URL: server.URL, ManagementTokenFile: token}}, nil)
+	a.client.HTTP = server.client
+	a.ApplyAccessDirectory(syntheticAccessDirectory())
+	updates := make(chan func(), 10)
+	a.dispatch = func(fn func()) { updates <- fn }
+	a.access.Message = "原保存结果待核对"
+	a.RefreshProjectDirectory()
+	drainReading(t, updates, func() bool { return !a.access.Loading })
+	if len(a.config.Projects) != 1 || !a.access.Loaded || a.access.DirectoryError == "" {
+		t.Fatal("failed refresh cleared known project")
+	}
+	if time.Until(a.access.Next) > 16*time.Second || time.Until(a.access.Next) < 0 {
+		t.Fatal("unbounded directory retry")
+	}
+	recovered.Store(true)
+	a.RefreshProjectDirectory()
+	drainReading(t, updates, func() bool { return !a.access.Loading })
+	if a.access.DirectoryError != "" || a.access.Message != "原保存结果待核对" {
+		t.Fatal("recovery kept an obsolete directory error or lost an unknown write result")
+	}
+}
+
+func TestProjectControlOverridesSendNullResetAndFalse(t *testing.T) {
+	server := newTestHTTP(func(w http.ResponseWriter, r *http.Request) {
+		var input map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&input)
+		fields := input["fields"].(map[string]any)
+		if fields["access"] != nil || fields["capture"] != false || input["agent_id"] != "codex" {
+			t.Error("reset/false lost")
+		}
+		_ = json.NewEncoder(w).Encode(syntheticAccessDirectory())
+	})
+
+	token := filepath.Join(t.TempDir(), "control.token")
+	_ = os.WriteFile(token, []byte(strings.Repeat("m", 40)), 0600)
+	client := ProjectControlClient{HTTP: server.client, Config: ProjectControlConfig{URL: server.URL, ManagementTokenFile: token}}
+	_, err := client.overrides(context.Background(), 1, "p", "codex", map[string]any{"access": nil, "capture": false})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestProjectControlConflictMessagesPreserveSafeCodesAndPhases(t *testing.T) {
+	token := strings.Repeat("m", 40)
+	for _, tc := range []struct {
+		code, phase, hint string
+	}{
+		{"revision_conflict", "pre_mutation", "设置已被其他窗口或命令行更新，请刷新后再试"},
+		{"reviewed_preview_required", "pre_mutation", "接入预览已过期，请重新预览确认后再继续"},
+		{"host_configuration_changed", "pre_mutation", "宿主配置文件已变化，请刷新后核对"},
+		{"host_configuration_changed", "post_mutation", "写入后检测到宿主配置文件变化，需人工核对"},
+		{"codex_configuration_changed", "pre_mutation", "Codex 配置已变动，请刷新后核对"},
+		{"trae_ide_hook_changed_requires_review", "", "TRAE CN Hooks 配置与记录不一致，请使用「一键修复 TRAE Hooks」或核对连接"},
+		{"trae_ide_unsupported_hook_events", "", "TRAE CN Hooks 包含旧版不兼容事件，请点击「一键修复 TRAE Hooks」"},
+		{"connection_operation_ambiguous_requires_review", "post_mutation", "该次历史连接操作存在写入风险，需人工核对后处理"},
+		{"host_executable_changed", "", "Agent 应用版本已更新，请点击「核对连接」确认"},
+		{"project_workspace_conflict", "", "该项目目录已关联到其他项目，请检查目录后重试"},
+		{"project_binding_conflict", "", "该项目目录已关联到其他项目，请检查目录后重试"},
+		{"project_already_exists", "", "同名项目已存在，请更换名称后重试"},
+		{"dataset_already_linked", "", "该记忆库已关联到其他项目，请刷新后核对"},
+		{"new_conflict", "pre_mutation", "操作在写入前已拦截，请刷新核对原操作"},
+		{"new_conflict", "post_mutation", "写入后状态待核对，请人工核对原操作"},
+		{"new_conflict", "", "操作存在冲突，请刷新核对原操作"},
+		{"", "", "设置已变化或存在冲突，请刷新核对原操作"},
+	} {
+		t.Run(tc.code+"/"+tc.phase, func(t *testing.T) {
+			transport := queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusConflict)
+				json.NewEncoder(w).Encode(map[string]string{"code": tc.code, "error": "untrusted raw text /" + token, "phase": tc.phase})
+			})
+			tokenFile := filepath.Join(t.TempDir(), "token")
+			if err := os.WriteFile(tokenFile, []byte(token), 0600); err != nil {
+				t.Fatal(err)
+			}
+			client := ProjectControlClient{HTTP: &http.Client{Transport: transport}, Config: ProjectControlConfig{URL: coldStartTestURL, ManagementTokenFile: tokenFile}}
+			err := client.request(context.Background(), http.MethodPost, "/v1/projects", nil, nil)
+			response, ok := err.(*ControlResponseError)
+			want := tc.hint
+			if tc.code != "" {
+				want += "（" + tc.code + "）"
+			}
+			if !ok || response.Code != tc.code || response.Phase != tc.phase || response.Error() != want || ControlUserError(err) != want {
+				t.Fatalf("unexpected control conflict %+v, want %q", err, want)
+			}
+		})
+	}
+	if code, phase := parseControlError([]byte(`{"error":"`+token+`","phase":"`+token+`"}`), token); code != "" || phase != "" {
+		t.Fatal("identifier-shaped credential escaped sanitization")
+	}
+	if code, phase := parseControlError([]byte(`{"error":"server_conflict","phase":"post_mutation"}`), token); code != "server_conflict" || phase != "post_mutation" {
+		t.Fatal("error field was not accepted as a fallback")
+	}
+	if code, phase := parseControlError([]byte(`{"error":{"code":"bridge_inactive","message":"bridge_inactive","type":"completion_error"}}`), token); code != "bridge_inactive" || phase != "" {
+		t.Fatalf("nested completion error code = (%q, %q), want (bridge_inactive, \"\")", code, phase)
+	}
+	for _, empty := range [][]byte{nil, []byte(""), []byte(`{"error":null}`)} {
+		if code, phase := parseControlError(empty, token); code != "" || phase != "" {
+			t.Fatalf("parseControlError(%q) = (%q, %q), want empty", string(empty), code, phase)
+		}
+	}
+}
+
+func TestEffectiveForAgentMatchesDomainACLSemantics(t *testing.T) {
+	defaultsMaintain := ProjectPolicy{Access: "maintain", Capture: true, AutoProcess: true}
+	defaultsNone := ProjectPolicy{Access: "none", Capture: false, AutoProcess: false}
+	none, read, maintain := "none", "read", "maintain"
+	captureFalse := false
+
+	// 1. defaults=maintain, agent default_access=maintain, no override -> maintain.
+	got := (ProjectOverride{}).EffectiveForAgent(defaultsMaintain, "maintain")
+	if got.Access != "maintain" || !got.Capture || !got.AutoProcess {
+		t.Fatalf("maintain agent without override should inherit maintain defaults, got %+v", got)
+	}
+
+	// 2. defaults=maintain, agent default_access=none (e.g. TRAE CN / newly connected), no override -> none.
+	got = (ProjectOverride{}).EffectiveForAgent(defaultsMaintain, "none")
+	if got.Access != "none" || !got.Capture || !got.AutoProcess {
+		t.Fatalf("none default_access agent without override must resolve to none, got %+v", got)
+	}
+
+	// 3. Explicit overrides (none / read / maintain) always win over both defaults and agent.DefaultAccess.
+	for _, tc := range []struct {
+		name         string
+		defaults     ProjectPolicy
+		agentDefault string
+		override     ProjectOverride
+		wantAccess   string
+		wantCapture  bool
+	}{
+		{"override read over none agent", defaultsMaintain, "none", ProjectOverride{Access: &read}, "read", true},
+		{"override maintain over none agent and none defaults", defaultsNone, "none", ProjectOverride{Access: &maintain}, "maintain", false},
+		{"override none over maintain agent and maintain defaults", defaultsMaintain, "maintain", ProjectOverride{Access: &none, Capture: &captureFalse}, "none", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			actual := tc.override.EffectiveForAgent(tc.defaults, tc.agentDefault)
+			if actual.Access != tc.wantAccess || actual.Capture != tc.wantCapture {
+				t.Fatalf("got %+v, want access=%q capture=%v", actual, tc.wantAccess, tc.wantCapture)
+			}
+		})
+	}
+
+	// 4. Protected project forces defaults to none unless explicitly overridden.
+	protected := AccessProject{ID: "profiles", Name: "ml-user-profiles"}
+	if eff := protected.EffectivePolicy(defaultsMaintain, AccessAgent{ID: "gemini", DefaultAccess: "maintain"}); eff.Access != "none" || eff.Capture || eff.AutoProcess {
+		t.Fatalf("protected project leaked defaults: %+v", eff)
+	}
+	protected.Overrides = map[string]ProjectOverride{"gemini": {Access: &read}}
+	if eff := protected.EffectivePolicy(defaultsMaintain, AccessAgent{ID: "gemini", DefaultAccess: "maintain"}); eff.Access != "read" {
+		t.Fatalf("explicit override on protected project did not win: %+v", eff)
+	}
+
+	// 5. Common knowledge collapses any non-none effective access to read, honoring defaults and agent.DefaultAccess.
+	common := AccessProject{
+		ID: "common-1",
+		Overrides: map[string]ProjectOverride{
+			"override-none": {Access: &none},
+			"override-read": {Access: &read},
+		},
+	}
+	if got := CommonAgentAccessForAgent(common, defaultsMaintain, AccessAgent{ID: "gemini", DefaultAccess: "maintain"}); got != "read" {
+		t.Fatalf("common maintain default + maintain agent = %q, want read", got)
+	}
+	if got := CommonAgentAccessForAgent(common, defaultsMaintain, AccessAgent{ID: "trae-cn", DefaultAccess: "none"}); got != "none" {
+		t.Fatalf("common maintain default + none agent = %q, want none", got)
+	}
+	if got := CommonAgentAccessForAgent(common, defaultsNone, AccessAgent{ID: "gemini", DefaultAccess: "maintain"}); got != "none" {
+		t.Fatalf("common none default + maintain agent = %q, want none", got)
+	}
+	if got := CommonAgentAccessForAgent(common, defaultsMaintain, AccessAgent{ID: "override-none", DefaultAccess: "maintain"}); got != "none" {
+		t.Fatalf("common explicit none override = %q, want none", got)
+	}
+	if got := CommonAgentAccessForAgent(common, defaultsNone, AccessAgent{ID: "override-read", DefaultAccess: "none"}); got != "read" {
+		t.Fatalf("common explicit read override = %q, want read", got)
+	}
+}
+
+func TestProjectCheckboxPreservesCaptureAndConfirmsUnknownWithoutRetry(t *testing.T) {
+	a := settingsFixture()
+	var directory AccessDirectory
+	// Decode into a zero value so slices and nested maps cannot alias UI state.
+	encoded, _ := json.Marshal(a.access.Directory)
+	json.Unmarshal(encoded, &directory)
+	capture, process := false, true
+	override := directory.Projects[0].Overrides["agent"]
+	override.Capture, override.AutoProcess = &capture, &process
+	directory.Projects[0].Overrides["agent"] = override
+	var writes atomic.Int32
+	var fail atomic.Bool
+	var lastFields map[string]any
+	var fixtureLock sync.Mutex
+	transport := queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
+		fixtureLock.Lock()
+		defer fixtureLock.Unlock()
+		if r.Method == "PUT" {
+			writes.Add(1)
+			var input struct {
+				Revision int64          `json:"expected_revision"`
+				Agent    string         `json:"agent_id"`
+				Fields   map[string]any `json:"fields"`
+			}
+			json.NewDecoder(r.Body).Decode(&input)
+			if r.URL.Path != "/v1/projects/p/overrides" || input.Agent != "agent" || input.Revision != directory.Revision || len(input.Fields) != 1 {
+				t.Error("wrong target, stale revision or unrelated fields written")
+			}
+			value, ok := input.Fields["access"].(string)
+			if !ok {
+				t.Error("access update is missing")
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			lastFields = input.Fields
+			o := directory.Projects[0].Overrides["agent"]
+			o.Access = &value
+			directory.Projects[0].Overrides["agent"] = o
+			directory.Revision++
+			directory.Projects[0].DesiredRevision = directory.Revision
+			directory.Projects[0].Applied["agent"] = AccessApplied{Status: "verified", Revision: directory.Revision}
+			if fail.Load() {
+				w.WriteHeader(500)
+				return
+			}
+		}
+		json.NewEncoder(w).Encode(directory)
+	})
+	token := filepath.Join(t.TempDir(), "control.token")
+	os.WriteFile(token, []byte(strings.Repeat("m", 40)), 0600)
+	a.config.ProjectControl = &ProjectControlConfig{URL: coldStartTestURL, ManagementTokenFile: token}
+	a.client.HTTP = &http.Client{Transport: transport}
+	updates := make(chan func(), 20)
+	a.dispatch = func(fn func()) { updates <- fn }
+	a.page = "设置"
+	a.access.OpenProject = "p"
+	tt := ui.NewTester(a.View, 1200, 820)
+	if !tt.HasText("只读") {
+		t.Fatal("missing initial tri-access value")
+	}
+	for _, nextVal := range []string{"none", "read", "maintain"} {
+		a.saveProjectCheckbox("p", "agent", "access", nextVal)
+		drainReading(t, updates, func() bool { return !a.access.Busy })
+		tt.Frame()
+		if a.access.CheckboxPending["p/agent"] != nil {
+			t.Fatal("confirmed change stayed locked")
+		}
+	}
+	fixtureLock.Lock()
+	policy := directory.Projects[0].Overrides["agent"].Effective(directory.Defaults)
+	valid := writes.Load() == 3 && lastFields["access"] == "maintain" && policy.Access == "maintain" && !policy.Capture && policy.AutoProcess
+	fixtureLock.Unlock()
+	if !valid || !tt.HasText("读写") {
+		t.Fatal("access update changed an independent capture or processing setting")
+	}
+	fail.Store(true)
+	a.saveProjectCheckbox("p", "agent", "access", "read")
+	drainReading(t, updates, func() bool { return !a.access.Busy })
+	tt.Frame()
+	if a.access.CheckboxPending["p/agent"] == nil {
+		t.Fatal("unknown modification unlocked controls")
+	}
+	a.saveProjectCheckbox("p", "agent", "access", "none")
+	if writes.Load() != 4 {
+		t.Fatal("unknown operation resent")
+	}
+	clickProjectUI(t, tt, "重新核对")
+	drainReading(t, updates, func() bool { return !a.access.Loading })
+	if a.access.CheckboxPending["p/agent"] != nil || writes.Load() != 4 {
+		t.Fatal("GET confirmation did not resolve original operation")
+	}
+}
+
+func TestSameNameProjectsHaveDistinctChoicesAndNeverShareSearchScope(t *testing.T) {
+	projects := []Project{{ID: "one", Name: "same", Path: "/work/one/same", Dataset: "data-one"}, {ID: "two", Name: "same", Path: "/work/two/same", Dataset: "data-two"}, {ID: "all", Name: "全部项目", Path: "/work/all", Dataset: "data-all"}}
+	labels := ProjectLabels(projects)
+	if labels[0] != "same · one" || labels[1] != "same · two" || labels[2] == "全部项目" {
+		t.Fatalf("ambiguous choices: %v", labels)
+	}
+	rows := SearchProjects(projects, "two")
+	if len(rows) != 1 || rows[0].Dataset != "data-two" {
+		t.Fatalf("same names combined search scopes: %v", rows)
+	}
+	if len(SearchProjects(projects, "")) != 3 || len(SearchProjects(projects, "missing")) != 0 {
+		t.Fatal("unknown identity fell back to another project")
+	}
+}
+
+func TestToolGraphSettingsDoNotInvalidateReadingPermissions(t *testing.T) {
+	a := AccessDirectory{Projects: []AccessProject{{ID: "p"}}}
+	b := AccessDirectory{ToolGraph: ToolGraphSettings{GlobalEnabled: true}, Projects: []AccessProject{{ID: "p", ToolGraph: ToolGraphSettings{Effective: true}}}}
+	if accessPolicyChanged(a, b) {
+		t.Fatal("graph preference invalidated reading policy")
+	}
+}
+
+func TestToolGraphGlobalProjectSettingsAndCostConfirmation(t *testing.T) {
+	a := projectUIFixture()
+	a.access.Loaded = true
+	p := AccessProject{ID: "p", Name: "项目", ToolGraph: ToolGraphSettings{Source: "global"}}
+	tt := ui.NewTester(func(c *ui.Context) {
+		ui.Column(c).Fill().Padding(24).Gap(20).Children(func() { a.globalToolGraphSettings(c); a.projectToolGraphSettings(c, p) })
+	}, 1200, 820)
+	for _, text := range []string{"自动将工具调用消息转为图谱", "跟随全局", "开启", "关闭", "工具消息转图谱"} {
+		if !tt.HasText(text) {
+			t.Fatal("missing setting", text)
+		}
+	}
+	projectOnly := ui.NewTester(func(c *ui.Context) {
+		ui.Column(c).Fill().Padding(24).Children(func() { a.projectToolGraphSettings(c, p) })
+	}, 1200, 820)
+	title, titleOK := projectOnly.Find("工具调用消息转图谱")
+	action, actionOK := projectOnly.Find("工具消息转图谱")
+	if !titleOK || !actionOK || action.X <= title.X || action.Y > title.Y+title.H {
+		t.Fatal("create action is not in the card header", title, action)
+	}
+	if tt.HasText("记忆提炼完成后，在后台构建当前项目的实体关系图谱。") || tt.HasText("更改仅影响后续任务，不会删除已有图谱或打断当前任务。") {
+		t.Fatal("project card still repeats explanatory paragraphs")
+	}
+	fixtureImage(t, tt, "tool-graph-settings")
+	a.toolGraph = toolGraphUIState{Open: true, Project: "p", Preview: &ToolGraphPreview{Sessions: 2, Steps: 7, Token: "reviewed"}}
+	tt = ui.NewTester(func(c *ui.Context) { ui.Column(c).Fill(); a.toolGraphDialog(c) }, 1200, 820)
+	for _, text := range []string{"工具调用消息转图谱", "不建议开启或批量转换", "仍然转换", "会调用当前模型并消耗大量 Token。"} {
+		if !tt.HasText(text) {
+			t.Fatal("missing reviewed/cost boundary", text)
+		}
+	}
+	if tt.HasText("重新核对范围") || tt.HasText("刷新数量") || !tt.HasText("取消") {
+		t.Fatal("creation confirmation contains an unnecessary refresh action")
+	}
+	fixtureImage(t, tt, "tool-graph-confirmation")
+}
+
+func TestToolGraphStartPreservesOriginalOperationAndDoesNotRepeat(t *testing.T) {
+	var posts atomic.Int32
+	server := newTestHTTP(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "POST" || r.URL.Path != "/v1/projects/p/tool-graph" {
+			t.Error("unexpected graph operation", r.Method, r.URL.Path)
+		}
+		posts.Add(1)
+		var body map[string]any
+		json.NewDecoder(r.Body).Decode(&body)
+		if body["review_token"] != "reviewed" {
+			t.Error("reviewed scope was dropped")
+		}
+		json.NewEncoder(w).Encode(map[string]any{"operation_id": body["operation_id"], "status": "queued"})
+	})
+
+	token := filepath.Join(t.TempDir(), "manager-token")
+	if err := os.WriteFile(token, []byte(strings.Repeat("synthetic", 5)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a := projectUIFixture()
+	a.config.ProjectControl = &ProjectControlConfig{URL: server.URL, ManagementTokenFile: token}
+	a.client.HTTP = server.client
+	updates := make(chan func(), 10)
+	a.dispatch = func(fn func()) { updates <- fn }
+	a.toolGraph = toolGraphUIState{Open: true, Project: "p", Preview: &ToolGraphPreview{Sessions: 1, Steps: 3, Token: "reviewed"}}
+	a.toolGraphAction("start")
+	a.toolGraphAction("start") // In-flight re-entry cannot allocate another job.
+	drainReading(t, updates, func() bool { return !a.toolGraph.Busy })
+	if posts.Load() != 1 || a.toolGraph.Job == nil || a.toolGraph.Job.Operation == "" || a.toolGraph.Job.Status != "queued" {
+		t.Fatal("job identity/re-entry", posts.Load(), a.toolGraph.Job)
 	}
 }

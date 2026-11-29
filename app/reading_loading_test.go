@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -50,6 +51,7 @@ func drainReading(t *testing.T, updates chan func(), ready func() bool) {
 		}
 	}
 }
+
 func TestReadingPaneAutomaticBoundedAndContinuous(t *testing.T) {
 	var rawCalls atomic.Int32
 	var deny atomic.Bool
@@ -136,6 +138,7 @@ func TestReadingPaneAutomaticBoundedAndContinuous(t *testing.T) {
 		t.Fatal("policy revision not invalidated")
 	}
 }
+
 func TestReadingLateReplyDoesNotCrossPaneOrRefillCache(t *testing.T) {
 	entered := make(chan struct{}, 1)
 	release := make(chan struct{})
@@ -178,6 +181,7 @@ func TestReadingLateReplyDoesNotCrossPaneOrRefillCache(t *testing.T) {
 		t.Fatal("canceled result refilled cache")
 	}
 }
+
 func TestReadingVersionlessRefreshAndOversize(t *testing.T) {
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -1015,4 +1019,298 @@ func graphFixtureHost(t *testing.T, dataset string) *GraphHost {
 		t.Fatal(err)
 	}
 	return h
+}
+
+// TestReviewFixInvalidateReadingFencesInFlightCallbacks verifies GO-P0-02:
+// in-flight overview, day, knowledge, queue, and search callbacks arriving after
+// InvalidateReading must NOT repopulate revoked content or state under -race.
+func TestReviewFixInvalidateReadingFencesInFlightCallbacks(t *testing.T) {
+
+	release := make(chan struct{})
+	inFlight := make(chan string, 3)
+	var handlersWG sync.WaitGroup
+	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/capabilities":
+			_ = json.NewEncoder(w).Encode(ControlCapabilities{
+				APIVersions: []string{"v1"}, ReadingContract: readingContract,
+				Features: []string{
+					v2FeatureOverview, v2FeatureKnowledgeCursor,
+					v2FeatureMessageSummary, v2FeatureSearch,
+				},
+			})
+			return
+		case "/v1/overview/bootstrap", "/v1/projects/p1/knowledge", "/v1/projects/p1/message-summary":
+			handlersWG.Add(1)
+			defer handlersWG.Done()
+			inFlight <- r.URL.Path
+		default:
+			http.NotFound(w, r)
+			return
+		}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+		switch r.URL.Path {
+		case "/v1/overview/bootstrap":
+			_ = json.NewEncoder(w).Encode(v2OverviewBootstrapResponse{
+				Generation:          1,
+				TotalKnowledgeCount: 99,
+				RecentItems: []v2KnowledgeItem{
+					{DocID: "revoked-1", DatasetID: "ds-1", ProjectID: "p1", Title: "Secret", PreviewText: "Top Secret", Kind: "knowledge"},
+				},
+			})
+		case "/v1/projects/p1/knowledge":
+			_ = json.NewEncoder(w).Encode(v2ProjectKnowledgeResponse{
+				ProjectID: "p1", DatasetID: "ds-1", TotalFiltered: 1, UnreadCount: 7,
+				Items: []v2KnowledgeItem{
+					{DocID: "revoked-1", DatasetID: "ds-1", ProjectID: "p1", Title: "Secret", PreviewText: "Top Secret", Kind: "knowledge"},
+				},
+			})
+		case "/v1/projects/p1/message-summary":
+			_ = json.NewEncoder(w).Encode(v2MessageSummaryResponse{
+				ProjectID: "p1", DatasetID: "ds-1", UnreadCount: 7,
+				UnreadPreview:         []v2UnreadPreviewItem{{DocID: "revoked-1", Title: "Secret"}},
+				PendingDocumentsCount: 1,
+			})
+		}
+	}))
+	defer control.Close()
+
+	token := p1TempToken(t)
+	a, updates := p1TestApp(t, control.URL, control.URL, token)
+
+	// Seed pre-revocation sensitive state.
+	a.page, a.kind = "知识", "知识"
+	s := a.state()
+	anchor := Item{ID: "anchor-1", Dataset: "ds-1", Kind: "知识", Body: "secret"}
+	s.HomeAnchor = &anchor
+	s.SubagentParent = &Item{ID: "parent-1", Dataset: "ds-1", Kind: "会话", Detail: &SessionDetail{Count: 1}}
+	a.searchAnchor = &anchor
+	a.searchPane = s
+	q := a.projectQueueStateFor(a.access.Directory.Projects[0])
+	q.UnreadPreview = []Item{anchor}
+	q.ServerUnreadKnown = true
+	q.ServerUnreadCount = 5
+	q.Documents = []Item{{ID: "pending-0", Dataset: "ds-1", Kind: "文档"}}
+
+	// Launch concurrent in-flight requests.
+	a.loadOverview()
+	a.loadKnowledgeFeed(s)
+	a.loadProjectQueue(q, a.access.Directory.Projects[0])
+
+	seenInFlight := map[string]bool{}
+	timeout := time.NewTimer(2 * time.Second)
+	defer timeout.Stop()
+	for len(seenInFlight) < 3 {
+		select {
+		case path := <-inFlight:
+			seenInFlight[path] = true
+		case <-timeout.C:
+			close(release)
+			t.Fatalf("expected all 3 data requests in flight before InvalidateReading, got %v", seenInFlight)
+		}
+	}
+
+	// Revoke access while all three requests are genuinely in flight!
+	a.InvalidateReading("")
+	close(release)
+	handlersWG.Wait()
+
+	// Both loadKnowledgeFeed and loadProjectQueue always enqueue an update callback
+	// (loadOverview skips a.Update when canceled before decoding). Wait for both
+	// guaranteed callbacks, then drain any optional third callback before asserting.
+	drainDeadline := time.NewTimer(2 * time.Second)
+	defer drainDeadline.Stop()
+	for i := 0; i < 2; i++ {
+		select {
+		case fn := <-updates:
+			fn()
+		case <-drainDeadline.C:
+			t.Fatalf("timed out waiting for in-flight callbacks to enqueue after release (received %d/2)", i)
+		}
+	}
+	for {
+		select {
+		case fn := <-updates:
+			fn()
+		default:
+			goto checked
+		}
+	}
+checked:
+	if len(a.overviewState.Snapshot.Knowledge) != 0 || a.overviewState.V2TotalKnowledge != 0 {
+		t.Fatalf("overview repopulated after InvalidateReading: %+v", a.overviewState.Snapshot.Knowledge)
+	}
+	if len(s.Items) != 0 || s.HomeAnchor != nil || s.SubagentParent != nil || a.searchAnchor != nil {
+		t.Fatalf("pane leaked state after InvalidateReading: items=%d home=%v sub=%v search=%v", len(s.Items), s.HomeAnchor, s.SubagentParent, a.searchAnchor)
+	}
+	if q.ServerUnreadKnown || q.ServerUnreadCount != 0 || len(q.UnreadPreview) != 0 || len(q.Documents) != 0 {
+		t.Fatalf("queue repopulated after InvalidateReading: known=%v cnt=%d unread=%d docs=%d", q.ServerUnreadKnown, q.ServerUnreadCount, len(q.UnreadPreview), len(q.Documents))
+	}
+}
+
+// TestReviewFixR2InvalidateQueuedCallbacksAndSubagents verifies R2-GO-P0-02 & R2-GO-P2-01:
+//  1. Callbacks ALREADY queued in updates channel before InvalidateReading cannot repopulate
+//     overview activity, DayItems, knowledge, queue, or openSubagentSession.
+//  2. Per-dataset InvalidateReading("ds-1") removes ds-1 DayItems while retaining ds-2.
+//  3. project_queue.go 401 triggers InvalidateReading clearing cached UnreadKnowledge/Documents.
+//  4. loadMoreSubagents clears Subagents/cursor on 401/403 and clears dead cursor on 400 invalid_cursor.
+func TestReviewFixR2InvalidateQueuedCallbacksAndSubagents(t *testing.T) {
+
+	var queueStatus atomic.Int32
+	queueStatus.Store(http.StatusOK)
+	var childStatus atomic.Int32
+	childStatus.Store(http.StatusOK)
+
+	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/capabilities":
+			_ = json.NewEncoder(w).Encode(ControlCapabilities{
+				APIVersions: []string{"v1"}, ReadingContract: readingContract,
+				Features: []string{
+					v2FeatureOverview, v2FeatureKnowledgeCursor,
+					v2FeatureMessageSummary, v2FeatureRawRecords,
+				},
+			})
+		case "/api/v1/search/history":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"id": "sh-1", "text": "secret query", "createdAt": "2026-11-21T10:00:00Z"},
+			})
+		case "/v1/projects/p1/message-summary":
+			if st := int(queueStatus.Load()); st != http.StatusOK {
+				w.WriteHeader(st)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(v2MessageSummaryResponse{
+				ProjectID: "p1", DatasetID: "ds-1", UnreadCount: 3, UnreadStateRev: 2,
+				UnreadPreview: []v2UnreadPreviewItem{{DocID: "u-1", Title: "未读 1"}},
+			})
+		case "/v1/raw-records/session-history":
+			_ = json.NewEncoder(w).Encode(SessionHistoryPage{
+				Paging: true, Limit: 20,
+				SessionDetail: SessionDetail{
+					Session: Session{ID: "sub-1", Dataset: "ds-1", User: "u1", IsSubagent: true},
+					Label:   "子代理会话",
+				},
+			})
+		case "/v1/projects/p1/raw-records/sessions/parent-1/children":
+			switch int(childStatus.Load()) {
+			case http.StatusUnauthorized:
+				w.WriteHeader(http.StatusUnauthorized)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized"})
+			case http.StatusBadRequest:
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid_cursor"})
+			default:
+				_ = json.NewEncoder(w).Encode(v2SessionChildrenResponse{
+					ProjectID: "p1", DatasetID: "ds-1", ParentSessionID: "parent-1", TotalCount: 2,
+					Items:      []rawSessionEntry{{Session: Session{ID: "sub-1", Dataset: "ds-1", User: "u1", IsSubagent: true}, Label: "子 1"}},
+					NextCursor: "dead-cur", HasMore: true,
+				})
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer control.Close()
+
+	token := p1TempToken(t)
+	a, updates := p1TestApp(t, control.URL, control.URL, token)
+	a.Config.Projects[0].CodeDataset = "code-1"
+
+	// Seed DayItems from two datasets; InvalidateReading("ds-1") must remove only ds-1.
+	a.overviewState.DayItems = []Item{
+		{ID: "d1", Dataset: "ds-1", Kind: "知识", Title: "Secret ds-1"},
+		{ID: "d2", Dataset: "ds-2", Kind: "知识", Title: "Keep ds-2"},
+	}
+
+	// Launch overview activity + openSubagentSession and wait until BOTH have queued
+	// their a.Update(fn) callbacks in `updates` BEFORE calling InvalidateReading!
+	a.page, a.kind = "知识", "原始记录"
+	s := a.state()
+	parent := Item{ID: "parent-1", Dataset: "ds-1", Kind: "会话", Session: &Session{ID: "parent-1", Dataset: "ds-1", User: "u1"}}
+	sub := Item{ID: "sub-1", Dataset: "ds-1", Kind: "会话", Session: &Session{ID: "sub-1", Dataset: "ds-1", User: "u1", IsSubagent: true}}
+	s.Selected = &parent
+
+	a.overviewState.SearchHistory = true
+	a.startOverviewActivity()
+	a.openSubagentSession(s, parent, sub)
+
+	deadline := time.Now().Add(3 * time.Second)
+	for len(updates) < 2 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if len(updates) < 2 {
+		t.Fatalf("expected >=2 queued callbacks before InvalidateReading, got %d", len(updates))
+	}
+
+	// Now revoke ds-1 while those 200-OK callbacks are ALREADY sitting in `updates`!
+	a.InvalidateReading("ds-1")
+
+	// Per-dataset DayItems filtering must drop ds-1 and retain ds-2.
+	if len(a.overviewState.DayItems) != 1 || a.overviewState.DayItems[0].Dataset != "ds-2" {
+		t.Fatalf("InvalidateReading(ds-1) did not cleanly filter DayItems: %+v", a.overviewState.DayItems)
+	}
+
+	// Drain the already-queued callbacks: NONE may repopulate revoked state!
+	for {
+		select {
+		case fn := <-updates:
+			fn()
+		default:
+			goto drainedQueued
+		}
+	}
+drainedQueued:
+	if len(a.overviewState.History) != 0 || len(a.overviewState.Events) != 0 {
+		t.Fatalf("queued startOverviewActivity callback repopulated activity after InvalidateReading: history=%+v events=%+v", a.overviewState.History, a.overviewState.Events)
+	}
+	if s.Selected != nil && s.Selected.ID == "sub-1" {
+		t.Fatalf("queued openSubagentSession callback repopulated revoked subagent after InvalidateReading")
+	}
+
+	// 3. project_queue.go 401 on message-summary must trigger InvalidateReading clearing UnreadKnowledge.
+	p := a.access.Directory.Projects[0]
+	q := a.projectQueueStateFor(p)
+	q.UnreadPreview = []Item{{ID: "old-u", Dataset: "ds-1", Kind: "知识"}}
+	q.ServerUnreadKnown = true
+	q.ServerUnreadCount = 4
+	queueStatus.Store(http.StatusUnauthorized)
+	a.loadProjectQueue(q, p)
+	drainReading(t, updates, func() bool { return !q.Loading })
+	if len(q.UnreadPreview) != 0 || q.ServerUnreadKnown || q.ServerUnreadCount != 0 {
+		t.Fatalf("project_queue 401 failed to invalidate cached unread state: known=%v cnt=%d items=%d", q.ServerUnreadKnown, q.ServerUnreadCount, len(q.UnreadPreview))
+	}
+
+	// 4a. loadMoreSubagents 400 invalid_cursor clears dead cursor.
+	parentLoaded := parent
+	parentLoaded.Subagents = []Item{sub}
+	parentLoaded.SubagentsHasMore = true
+	parentLoaded.SubagentsNextCursor = "dead-cur"
+	s.Items = []Item{parentLoaded}
+	s.Selected = &parentLoaded
+	childStatus.Store(http.StatusBadRequest)
+	a.loadMoreSubagents(s, parentLoaded)
+	drainReading(t, updates, func() bool { return s.Selected == nil || !s.Selected.SubagentsLoading })
+	if s.Selected == nil || s.Selected.SubagentsNextCursor != "" || s.Error == "" {
+		t.Fatalf("loadMoreSubagents 400 invalid_cursor must clear cursor and surface error: sel=%+v err=%q", s.Selected, s.Error)
+	}
+
+	// 4b. loadMoreSubagents 401 clears Selected AND scrubs cached Subagents/cursor/count on pane item.
+	parentLoaded.Subagents = []Item{sub}
+	parentLoaded.SubagentsHasMore = true
+	parentLoaded.SubagentsNextCursor = "cur-2"
+	parentLoaded.SubagentTotalCount = 5
+	s.Items = []Item{parentLoaded}
+	s.Selected = &parentLoaded
+	childStatus.Store(http.StatusUnauthorized)
+	a.loadMoreSubagents(s, parentLoaded)
+	drainReading(t, updates, func() bool { return s.Selected == nil || !s.Selected.SubagentsLoading })
+	if s.Selected != nil || len(s.Items) != 1 || s.Items[0].ReadingState != "unavailable" || len(s.Items[0].Subagents) != 0 || s.Items[0].SubagentsHasMore || s.Items[0].SubagentsNextCursor != "" || s.Items[0].SubagentTotalCount != 0 {
+		t.Fatalf("loadMoreSubagents 401 must clear Selected and scrub item Subagents, got sel=%v item=%+v", s.Selected, s.Items[0])
+	}
 }

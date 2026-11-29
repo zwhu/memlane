@@ -2,10 +2,14 @@ package app
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"image/png"
 	"net/http"
+	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -583,4 +587,787 @@ func TestTrayFlyoutSyncsTodayCountAndProjectQueuesFromRuntimeMonitor(t *testing.
 		t.Fatal("expected typed monitor summary today count")
 	}
 	_ = settings.MonitorProjectQueueSummary{}
+}
+
+func TestTrayFlyoutCachesSummaryAndTodayCountAcrossFrames(t *testing.T) {
+	dir := t.TempDir()
+	a := settingsFixture()
+	a.Config.ConfigFile = filepath.Join(dir, "runtime.json")
+	a.initDesktopPreferences()
+	a.monitor.EngineStatus = "已连接"
+	a.monitor.State = "ready"
+
+	now := time.Now()
+	nowRFC := now.Format(time.RFC3339)
+	a.overviewState.Loaded = true
+	a.overviewState.Generation = 1
+	a.overviewState.Snapshot = overviewSnapshot{
+		Knowledge: []Item{
+			{ID: "k1", Dataset: "ds", Kind: "知识", Date: nowRFC, Document: &Document{ID: "k1", Created: nowRFC}},
+			{ID: "k2", Dataset: "ds", Kind: "知识", Date: nowRFC, Document: &Document{ID: "k2", Created: nowRFC}},
+		},
+	}
+
+	p := a.access.Directory.Projects[0]
+	q := a.projectQueueStateFor(p)
+	q.Loaded = true
+	q.InboxFailed = 1
+
+	// Warm both tray status level and full flyout body: must share a single summary computation.
+	_ = a.trayStatusLevel()
+	tt := ui.NewTester(a.TrayFlyoutView, 300, 480)
+	for i := 0; i < 8; i++ {
+		_ = a.trayStatusLevel()
+		_, _, _ = a.TrayIconState()
+		_ = a.settingsController.TrayQueueSummary().Alerts
+		_ = a.settingsController.TrayQueueSummary().Progress
+		_ = a.trayTodayMemoryCount(now)
+		tt.Frame()
+	}
+	if a.settingsController.TraySummaryComputations() != 1 {
+		t.Fatalf("expected single cached summary computation across trayStatusLevel + flyout frames, got %d", a.settingsController.TraySummaryComputations())
+	}
+	if a.trayCache.todayComputations != 1 {
+		t.Fatalf("expected single cached todayCount computation across frames, got %d", a.trayCache.todayComputations)
+	}
+
+	// Mutating queue state invalidates the cached summary immediately.
+	q.InboxFailed = 0
+	if level := a.trayStatusLevel(); level != "ok" {
+		t.Fatalf("expected trayStatusLevel=ok after observe cleared anomaly, got %q", level)
+	}
+	if a.settingsController.TraySummaryComputations() != 2 {
+		t.Fatalf("expected summary cache invalidation after observe, got %d computations", a.settingsController.TraySummaryComputations())
+	}
+
+	// Advancing overview generation invalidates todayCount cache.
+	a.overviewState.Generation++
+	a.overviewState.Snapshot.Knowledge = append(a.overviewState.Snapshot.Knowledge,
+		Item{ID: "k3", Dataset: "ds", Kind: "知识", Date: nowRFC, Document: &Document{ID: "k3", Created: nowRFC}})
+	if got := a.trayTodayMemoryCount(now); got != 3 {
+		t.Fatalf("expected updated today count=3, got %d", got)
+	}
+	if a.trayCache.todayComputations != 2 {
+		t.Fatalf("expected today cache invalidation on generation bump, got %d", a.trayCache.todayComputations)
+	}
+}
+
+func receiveTrayUpdate(t *testing.T, updates <-chan func()) func() {
+	t.Helper()
+	select {
+	case fn := <-updates:
+		return fn
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for tray update")
+		return nil
+	}
+}
+
+func TestTrayClickRefreshesMonitorAndRecoversDirectoryDuringHiddenColdStart(t *testing.T) {
+	token := filepath.Join(t.TempDir(), "management.token")
+	if err := os.WriteFile(token, []byte("synthetic-tray-management-token-for-tests"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a := New(Config{
+		ServiceURL:     "http://tray-service.test",
+		ProjectControl: &ProjectControlConfig{URL: "http://127.0.0.1:61257", ManagementTokenFile: token},
+	}, nil)
+	a.Client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.RequestURI() {
+		case "/v1/runtime/monitor":
+			fmt.Fprint(w, `{"state":"ready","gateway_ok":true,"engine_ok":true,"engine_phase":"ready"}`)
+		case "/v1/completion/health":
+			fmt.Fprint(w, `{"status":"ready"}`)
+		case "/v1/projects":
+			json.NewEncoder(w).Encode(AccessDirectory{})
+		default:
+			t.Errorf("unexpected request during tray click: %s %s", r.Method, r.URL.RequestURI())
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})}
+	a.page = "总览"
+	a.windowHidden, a.windowInactive = true, true
+	a.startupDeferred.armed = true
+	a.monitor.NextPollAt = time.Now().Add(time.Hour)
+	a.monitor.Expanded = true
+	updates := make(chan func(), 8)
+	a.Update = func(fn func()) { updates <- fn }
+	if !a.coldStartOverviewPending() {
+		t.Fatal("fixture must start before the overview is ready")
+	}
+
+	a.RefreshForTrayClick()
+	if !a.access.Loading || !a.monitor.Polling {
+		t.Fatal("tray click did not bypass the normal refresh guards")
+	}
+	drainReading(t, updates, func() bool { return !a.access.Loading && !a.monitor.Polling })
+	if !a.access.Loaded || a.monitor.State != "ready" || !a.monitor.ControlReachable {
+		t.Fatalf("tray click did not recover live status: directory=%t (%s) monitor=%s control=%t (%s)",
+			a.access.Loaded, a.access.DirectoryError, a.monitor.State, a.monitor.ControlReachable, a.monitor.ControlError)
+	}
+	if a.overviewFirstScreenReady || a.overviewState.Loading || a.monitor.PollEnabled || !a.coldStartOverviewPending() {
+		t.Fatal("tray click changed cold-start scheduling")
+	}
+}
+
+func TestTrayBackgroundPollingWaitsForTickAndOnlyRefreshesHiddenMainWindow(t *testing.T) {
+	setTrayBackgroundPollInterval(time.Hour)
+	t.Cleanup(func() { setTrayBackgroundPollInterval(0) })
+
+	a := New(Config{ServiceURL: "http://tray-service.test"}, nil)
+	a.Client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/health" {
+			t.Errorf("unexpected background read: %s", r.URL)
+		}
+		fmt.Fprint(w, `{"ok":true}`)
+	})}
+	updates := make(chan func(), 16)
+	a.Update = func(fn func()) { updates <- fn }
+	t.Cleanup(a.StopTrayBackgroundPolling)
+	a.windowHidden = true
+	a.StartTrayBackgroundPolling()
+	select {
+	case <-updates:
+		t.Fatal("tray polled before the first tick")
+	case <-time.After(20 * time.Millisecond):
+	}
+	a.StopTrayBackgroundPolling()
+
+	setTrayBackgroundPollInterval(10 * time.Millisecond)
+	a.StartTrayBackgroundPolling()
+	stop := a.trayPoll.stop
+	a.StartTrayBackgroundPolling()
+	if stop != a.trayPoll.stop {
+		t.Fatal("starting twice replaced the active poller")
+	}
+	a.windowHidden = false
+	receiveTrayUpdate(t, updates)()
+	a.windowHidden = true
+	a.settingsController.SetInitialSetupForHost(true)
+	receiveTrayUpdate(t, updates)()
+	a.settingsController.SetInitialSetupForHost(false)
+	a.Config.GenerationSetupOnly = true
+	receiveTrayUpdate(t, updates)()
+	if a.monitor.Request != 0 {
+		t.Fatal("background poll ran while visible or during setup")
+	}
+	a.Config.GenerationSetupOnly = false
+	receiveTrayUpdate(t, updates)()
+	a.StopTrayBackgroundPolling()
+	drainReading(t, updates, func() bool { return !a.monitor.Polling })
+	if a.monitor.Request != 1 || a.monitor.State != "ready" || a.monitor.PollEnabled || a.overviewState.Loading {
+		t.Fatalf("unexpected background poll outcome: requests=%d state=%s", a.monitor.Request, a.monitor.State)
+	}
+}
+
+func TestTrayBackgroundPollingStopDoesNotWaitForUISynchronousUpdate(t *testing.T) {
+	setTrayBackgroundPollInterval(5 * time.Millisecond)
+	t.Cleanup(func() { setTrayBackgroundPollInterval(0) })
+
+	a := New(Config{ServiceURL: "http://tray-service.test"}, nil)
+	a.windowHidden = true
+	updates := make(chan func())
+	release := make(chan struct{})
+	done := make(chan struct{})
+	a.Update = func(fn func()) {
+		updates <- fn
+		<-release
+		close(done)
+	}
+	t.Cleanup(a.StopTrayBackgroundPolling)
+	a.StartTrayBackgroundPolling()
+	fn := receiveTrayUpdate(t, updates)
+	a.StopTrayBackgroundPolling()
+	a.StopTrayBackgroundPolling()
+	fn()
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("update did not return after UI was released")
+	}
+	if a.monitor.Request != 0 {
+		t.Fatal("a queued poll refreshed after shutdown")
+	}
+}
+
+func TestTrayClickRefreshesDueQueuesWithBoundedConcurrency(t *testing.T) {
+	a := settingsFixture()
+	a.Config.ServiceURL, a.Config.ProjectControl = "", nil
+	a.Client.Config = a.Config
+	a.Client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})}
+	a.access.Directory.Bindings = nil
+	a.access.Directory.Projects = nil
+	for i := 0; i < 5; i++ {
+		id := fmt.Sprintf("project-%d", i)
+		a.access.Directory.Projects = append(a.access.Directory.Projects, AccessProject{ID: id, Dataset: id})
+	}
+	updates := make(chan func(), 8)
+	a.Update = func(fn func()) { updates <- fn }
+	a.windowHidden, a.windowInactive = true, true
+	alreadyFresh := a.projectQueueStateForAsync(a.access.Directory.Projects[0])
+	alreadyFresh.Loaded, alreadyFresh.Next = true, time.Now().Add(time.Hour)
+
+	a.RefreshForTrayClick()
+	a.RefreshForTrayClick()
+	loading := func() int {
+		count := 0
+		for _, q := range a.access.Queues {
+			if q.Loading {
+				count++
+			}
+		}
+		return count
+	}
+	if loading() != 3 || alreadyFresh.Loading || a.monitor.Request != 0 {
+		t.Fatalf("tray queue fanout=%d, fresh queue loading=%t, monitor requests=%d", loading(), alreadyFresh.Loading, a.monitor.Request)
+	}
+	drainReading(t, updates, func() bool { return loading() == 0 })
+	a.RefreshForTrayClick()
+	if loading() != 1 {
+		t.Fatalf("tray did not continue from the next due project: fanout=%d", loading())
+	}
+	drainReading(t, updates, func() bool { return loading() == 0 })
+}
+
+func TestForegroundPollingRefreshesActiveInboxAndStopsCleanly(t *testing.T) {
+	setForegroundPollInterval(15 * time.Millisecond)
+	t.Cleanup(func() { setForegroundPollInterval(0) })
+
+	a := settingsFixture()
+	a.page = "设置"
+	a.access.OpenProject = "p"
+	a.access.Loaded = true
+	a.access.Next = time.Now().Add(time.Hour)
+	a.monitor.PollEnabled = false
+
+	var projectCalls atomic.Int32
+	transport := queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/capabilities":
+			fmt.Fprint(w, `{"reading_contract":"catalog-cursor-v1","features":{"async_capture":true}}`)
+		case "/api/reading-state":
+			fmt.Fprint(w, `{"projects":[{"project_id":"p","dataset_id":"ds","unread_count":1,"state_rev":1}]}`)
+		case "/api/projects/p":
+			n := projectCalls.Add(1)
+			pending := 2
+			if n >= 2 {
+				pending = 1
+			}
+			fmt.Fprintf(w, `{"id":"p","dataset_id":"ds","inbox_pending":%d,"inbox_failed":0}`, pending)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	a.Config.ProjectControl = readingControlConfig(t, "http://127.0.0.1:16531")
+	a.Client.Config = a.Config
+	a.Client.HTTP = &http.Client{Transport: transport}
+	a.syncSettingsTransport()
+
+	p := a.access.Directory.Projects[0]
+	q := a.projectQueueStateFor(p)
+	q.Loaded = true
+	q.InboxPending = 2
+	q.Next = time.Now().Add(-time.Second)
+
+	updates := make(chan func(), 32)
+	a.Update = func(fn func()) { updates <- fn }
+	t.Cleanup(a.StopForegroundPolling)
+
+	a.StartForegroundPolling()
+	stop := a.foregroundPoll.stop
+	done := a.foregroundPoll.done
+	a.StartForegroundPolling()
+	if stop != a.foregroundPoll.stop {
+		t.Fatal("starting foreground polling twice replaced the active poller")
+	}
+
+	// Visible & active: next tick must refresh the due project queue and keep 5s cadence.
+	receiveTrayUpdate(t, updates)()
+	drainReading(t, updates, func() bool { return !q.Loading && projectCalls.Load() >= 1 })
+	if got := time.Until(q.Next); got <= 0 || got > 6*time.Second {
+		t.Fatalf("active inbox queue Next=%v, want <= 5s cadence", got)
+	}
+
+	// Hidden window: completely silent, zero UI wakeups and zero queue requests.
+	a.SetWindowHidden(true)
+	q.Next = time.Now().Add(-time.Second)
+	// Wait past one tick boundary and drain any in-flight callback that checked
+	// foregroundSilent before Store(true), eliminating TOCTOU timing flakes.
+	time.Sleep(25 * time.Millisecond)
+	for len(updates) > 0 {
+		(<-updates)()
+	}
+	beforeHidden := projectCalls.Load()
+	select {
+	case fn := <-updates:
+		fn()
+		t.Fatalf("hidden window woke UI thread for foreground polling")
+	case <-time.After(45 * time.Millisecond):
+	}
+	if projectCalls.Load() != beforeHidden {
+		t.Fatalf("hidden window triggered project queue refresh: %d -> %d", beforeHidden, projectCalls.Load())
+	}
+
+	// Visible but inactive (blurred): also completely silent.
+	a.SetWindowHidden(false)
+	a.SetWindowActive(false)
+	// Let the unhide directory revalidation finish and cross one tick boundary
+	// before draining any in-flight callback and asserting silence.
+	drainReading(t, updates, func() bool { return !a.access.Loading })
+	q.Next = time.Now().Add(-time.Second)
+	time.Sleep(25 * time.Millisecond)
+	for len(updates) > 0 {
+		(<-updates)()
+	}
+	beforeInactive := projectCalls.Load()
+	select {
+	case fn := <-updates:
+		fn()
+		t.Fatalf("inactive window woke UI thread for foreground polling")
+	case <-time.After(45 * time.Millisecond):
+	}
+	if projectCalls.Load() != beforeInactive {
+		t.Fatalf("inactive window triggered project queue refresh: %d -> %d", beforeInactive, projectCalls.Load())
+	}
+
+	// StopForegroundPolling must be idempotent and exit the goroutine cleanly.
+	a.StopForegroundPolling()
+	a.StopForegroundPolling()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("foreground poller goroutine did not exit after StopForegroundPolling")
+	}
+}
+
+func TestTrayAndForegroundPollingConcurrentStartStopNoLeak(t *testing.T) {
+	setTrayBackgroundPollInterval(10 * time.Millisecond)
+	setForegroundPollInterval(10 * time.Millisecond)
+	t.Cleanup(func() {
+		setTrayBackgroundPollInterval(0)
+		setForegroundPollInterval(0)
+	})
+
+	a := New(Config{}, nil)
+	a.windowHidden = true
+	a.Update = func(fn func()) {
+		if fn != nil {
+			fn()
+		}
+	}
+	for i := 0; i < 8; i++ {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			a.StopTrayBackgroundPolling()
+		}()
+		a.StartTrayBackgroundPolling()
+		<-done
+		a.StopTrayBackgroundPolling()
+		foregroundPollMu.Lock()
+		var fgDone chan struct{}
+		if a.foregroundPoll != nil {
+			fgDone = a.foregroundPoll.done
+		}
+		foregroundPollMu.Unlock()
+		if fgDone != nil {
+			select {
+			case <-fgDone:
+			case <-time.After(time.Second):
+				t.Fatalf("iteration %d: foreground poller leaked after concurrent stop", i)
+			}
+		}
+	}
+}
+
+func TestTrayClickRefreshesGatewayOnlyConfigFromStartingToReady(t *testing.T) {
+	token := filepath.Join(t.TempDir(), "management.token")
+	if err := os.WriteFile(token, []byte("synthetic-tray-gateway-only-token-for-tests"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var ready atomic.Bool
+	a := New(Config{
+		ServiceURL:     "",
+		ProjectControl: &ProjectControlConfig{URL: "http://127.0.0.1:61258", ManagementTokenFile: token},
+	}, nil)
+	a.Client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/runtime/monitor":
+			if !ready.Load() {
+				fmt.Fprint(w, `{"gateway_ok":true,"engine_ok":false,"engine_phase":"starting","state":"starting","inbox":{"pending":2,"processing":0,"extraction_paused":true,"pause_reason":"engine_starting"}}`)
+				return
+			}
+			fmt.Fprint(w, `{"gateway_ok":true,"engine_ok":true,"engine_phase":"ready","state":"ready","inbox":{"pending":0,"processing":0,"extraction_paused":false}}`)
+		case "/v1/completion/health":
+			w.WriteHeader(http.StatusNotFound)
+			fmt.Fprint(w, `{"error":{"code":"not_configured"}}`)
+		case "/v1/projects":
+			json.NewEncoder(w).Encode(AccessDirectory{})
+		default:
+			t.Errorf("unexpected gateway-only tray request: %s %s", r.Method, r.URL.RequestURI())
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})}
+	a.windowHidden, a.windowInactive = true, true
+	updates := make(chan func(), 16)
+	a.Update = func(fn func()) { updates <- fn }
+
+	a.RefreshForTrayClick()
+	if !a.monitor.Polling {
+		t.Fatal("RefreshForTrayClick skipped gateway-only config with empty ServiceURL")
+	}
+	drainReading(t, updates, func() bool { return !a.monitor.Polling && !a.access.Loading })
+	if a.monitor.State != "starting" || a.monitor.EngineStatus != "启动中" || a.trayStatusLevel() == "danger" {
+		t.Fatalf("unexpected starting tray state: state=%q engine=%q level=%q", a.monitor.State, a.monitor.EngineStatus, a.trayStatusLevel())
+	}
+
+	ready.Store(true)
+	a.RefreshForTrayClick()
+	drainReading(t, updates, func() bool { return !a.monitor.Polling && !a.access.Loading })
+	if a.monitor.State != "ready" || a.monitor.EngineStatus != "已连接" || a.trayStatusLevel() != "ok" {
+		t.Fatalf("tray did not transition starting->ready on gateway-only config: state=%q engine=%q level=%q",
+			a.monitor.State, a.monitor.EngineStatus, a.trayStatusLevel())
+	}
+}
+
+func TestWave4DDualStateMainWindowAndTrayAcrossAppearances(t *testing.T) {
+	for _, appearance := range []struct {
+		name string
+		dark bool
+	}{{"light", false}, {"dark", true}} {
+		t.Run(appearance.name, func(t *testing.T) {
+			a := settingsFixture()
+			a.Config.ConfigFile = "/synthetic/runtime.json"
+			a.Config.ServiceURL = ""
+			a.Config.ProjectControl = &ProjectControlConfig{URL: "http://127.0.0.1:61290"}
+			a.syncSettingsTransport()
+			a.monitor.ControlChecked = true
+			a.monitor.ControlReachable = true
+			t.Cleanup(func() { applyAppearance(false) })
+
+			// 1. Engine starting: main window shows progress without blocking; tray does not report danger.
+			a.monitor.State = "starting"
+			a.monitor.EngineStatus = "启动中"
+			a.monitor.Snapshot = &ServiceMonitorSnapshot{
+				GatewayOK:     settings.BoolPtr(true),
+				EngineOK:      settings.BoolPtr(false),
+				EnginePhase:   "starting",
+				State:         "starting",
+				StatusSummary: "记忆引擎启动中，已可正常浏览和采集",
+				Inbox: &settings.MonitorInboxSummary{
+					Pending:          2,
+					Processing:       0,
+					ExtractionPaused: true,
+					PauseReason:      "engine_starting",
+				},
+			}
+
+			mainTT := ui.NewTester(a.View, 1200, 820)
+			mainTT.SetDark(appearance.dark)
+			mainTT.Frame()
+			if !mainTT.HasText("记忆引擎正在启动，已可正常浏览历史记忆并继续采集对话。") {
+				t.Fatalf("missing starting progress banner in %s mode: %v", appearance.name, mainTT.Texts())
+			}
+			if mainTT.HasText("外部托管记忆库服务尚未运行") {
+				t.Fatalf("must not show stopped banner while gateway is reachable and engine starting: %v", mainTT.Texts())
+			}
+			if level := a.trayStatusLevel(); level == "danger" {
+				t.Fatalf("starting engine must not report tray danger level")
+			}
+			_, _, tip := a.TrayIconState()
+			if !strings.Contains(tip, "采集正常，引擎启动中") {
+				t.Fatalf("unexpected starting tray tooltip: %q", tip)
+			}
+			trayTT := ui.NewTester(a.TrayFlyoutView, TrayFlyoutWidth, a.TrayFlyoutHeight())
+			trayTT.SetDark(appearance.dark)
+			trayTT.Frame()
+			if !trayTT.HasText("采集正常，引擎启动中，2 条待处理") || !trayTT.HasText("启动中") {
+				t.Fatalf("missing starting dual-state copy in tray flyout (%s): %v", appearance.name, trayTT.Texts())
+			}
+
+			// 2. Extraction paused + backlog N=5 + startup/fault reason.
+			a.monitor.State = "exited"
+			a.monitor.EngineStatus = "服务已退出"
+			a.monitor.LastError = "cognee_boot_failed: port 18171 in use"
+			a.monitor.Snapshot = &ServiceMonitorSnapshot{
+				GatewayOK:     settings.BoolPtr(true),
+				EngineOK:      settings.BoolPtr(false),
+				EnginePhase:   "exited",
+				State:         "exited",
+				StartupError:  "cognee_boot_failed: port 18171 in use",
+				LastError:     "cognee_boot_failed: port 18171 in use",
+				StatusSummary: "Cognee 进程已退出，服务未自动重启",
+				Inbox: &settings.MonitorInboxSummary{
+					Pending:          4,
+					Processing:       1,
+					Failed:           0,
+					ExtractionPaused: true,
+					PauseReason:      "cognee_boot_failed",
+				},
+			}
+			pausedHeight := a.TrayFlyoutHeight()
+			mainTT.Frame()
+			for _, want := range []string{
+				"提炼已暂停，采集仍在继续。已有 5 条记录等待提炼。",
+				"原因：cognee_boot_failed: port 18171 in use",
+				"查看服务与日志",
+			} {
+				if !mainTT.HasText(want) {
+					t.Fatalf("missing paused dual-state text %q in %s main window: %v", want, appearance.name, mainTT.Texts())
+				}
+			}
+			if mainTT.HasText("外部托管记忆库服务尚未运行") {
+				t.Fatalf("must not show stopped banner when gateway is healthy and engine exited: %v", mainTT.Texts())
+			}
+
+			_, _, pausedTip := a.TrayIconState()
+			if !strings.Contains(pausedTip, "采集正常，提炼暂停，5 条待处理") {
+				t.Fatalf("unexpected paused tray tooltip: %q", pausedTip)
+			}
+			trayPausedTT := ui.NewTester(a.TrayFlyoutView, TrayFlyoutWidth, pausedHeight)
+			trayPausedTT.SetDark(appearance.dark)
+			trayPausedTT.Frame()
+			if !trayPausedTT.HasText("采集正常，提炼暂停，5 条待处理") {
+				t.Fatalf("missing paused dual-state text in %s tray flyout: %v", appearance.name, trayPausedTT.Texts())
+			}
+
+			// Click shortcut to Settings -> 服务.
+			clickProjectUI(t, mainTT, "查看服务与日志")
+			if a.page != "设置" || a.access.SettingsSection != "服务" {
+				t.Fatalf("shortcut did not jump to 设置 › 服务: page=%q section=%q", a.page, a.access.SettingsSection)
+			}
+
+			// 3. Engine recovers -> dual-state banner disappears automatically and tray height shrinks back.
+			a.monitor.State = "ready"
+			a.monitor.EngineStatus = "已连接"
+			a.monitor.LastError = ""
+			a.monitor.Snapshot = &ServiceMonitorSnapshot{
+				GatewayOK:   settings.BoolPtr(true),
+				EngineOK:    settings.BoolPtr(true),
+				EnginePhase: "ready",
+				State:       "ready",
+				Inbox: &settings.MonitorInboxSummary{
+					Pending:          0,
+					Processing:       0,
+					ExtractionPaused: false,
+				},
+			}
+			recoveredHeight := a.TrayFlyoutHeight()
+			if recoveredHeight >= pausedHeight {
+				t.Fatalf("expected TrayFlyoutHeight to account for dual-state strip: paused=%d recovered=%d", pausedHeight, recoveredHeight)
+			}
+			mainTT.Frame()
+			if mainTT.HasText("提炼已暂停，采集仍在继续。") || mainTT.HasText("记忆引擎正在启动") {
+				t.Fatalf("dual-state banner did not clear after engine recovery: %v", mainTT.Texts())
+			}
+		})
+	}
+}
+
+func TestWave4DFirstProbeFailureDoesNotDeadlockPolling(t *testing.T) {
+	a := New(Config{
+		ConfigFile:     "/synthetic/runtime.json",
+		ProjectControl: &ProjectControlConfig{URL: "http://127.0.0.1:61291"},
+	}, nil)
+	a.Client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "gateway down", http.StatusBadGateway)
+	})}
+	updates := make(chan func(), 16)
+	a.Update = func(fn func()) { updates <- fn }
+	a.monitor.PollEnabled = true
+	a.monitor.NextPollAt = time.Now().Add(-time.Second)
+
+	// Simulate first probe failing before any prior OK.
+	a.settingsController.ApplyServiceMonitorResult(
+		time.Now(), http.ErrHandlerTimeout, 0, "未配置", 0, false,
+		true, nil, http.ErrHandlerTimeout, 0, false,
+	)
+	if !a.isExternalManagedStoreStopped() {
+		t.Fatal("expected external store stopped state when gateway probe fails")
+	}
+
+	tt := ui.NewTester(a.View, 1200, 820)
+	tt.Frame()
+	if !a.monitor.PollEnabled {
+		t.Fatal("first probe failure must never disable PollEnabled")
+	}
+	if a.monitor.Request == 0 {
+		t.Fatal("expected due service monitor poll to fire automatically while gateway is down")
+	}
+	drainReading(t, updates, func() bool { return !a.monitor.Polling })
+	if !a.monitor.PollEnabled {
+		t.Fatal("polling became disabled after failed retry")
+	}
+}
+
+func TestWave4DEngineFaultWithoutExtractionPauseAndStaleStartingPrecedence(t *testing.T) {
+	a := settingsFixture()
+	a.Config.ConfigFile = "/synthetic/runtime.json"
+	a.Config.ProjectControl = &ProjectControlConfig{URL: "http://127.0.0.1:61292"}
+	a.syncSettingsTransport()
+	a.monitor.ControlChecked = true
+	a.monitor.ControlReachable = true
+
+	// 1. engine_phase=degraded with extraction_paused=false must NOT misreport "提炼已暂停".
+	a.monitor.State = "degraded"
+	a.monitor.EngineStatus = "响应异常"
+	a.monitor.LastError = "engine health timeout"
+	a.monitor.Snapshot = &ServiceMonitorSnapshot{
+		GatewayOK:   settings.BoolPtr(true),
+		EngineOK:    settings.BoolPtr(false),
+		EnginePhase: "degraded",
+		State:       "degraded",
+		LastError:   "engine health timeout",
+		Inbox: &settings.MonitorInboxSummary{
+			Pending:          0,
+			Processing:       0,
+			ExtractionPaused: false,
+		},
+	}
+	dual := a.settingsController.DualStateSummary()
+	if dual.ExtractionPaused || !dual.EngineFault {
+		t.Fatalf("expected EngineFault=true and ExtractionPaused=false, got %+v", dual)
+	}
+	mainTT := ui.NewTester(a.View, 1200, 820)
+	if !mainTT.HasText("记忆引擎连接异常，历史浏览与对话采集仍可继续。") || mainTT.HasText("提炼已暂停") {
+		t.Fatalf("unexpected main window copy for engine fault without pause: %v", mainTT.Texts())
+	}
+	trayTT := ui.NewTester(a.TrayFlyoutView, TrayFlyoutWidth, a.TrayFlyoutHeight())
+	if !trayTT.HasText("采集正常，引擎异常") || trayTT.HasText("提炼暂停") {
+		t.Fatalf("unexpected tray copy for engine fault without pause: %v", trayTT.Texts())
+	}
+
+	// 2. Long fault reason increases TrayFlyoutHeight relative to no/short reason and clamps at TrayFlyoutMaxHeight.
+	a.SetKeepAliveOnQuit(false)
+	a.monitor.LastError = ""
+	a.monitor.Snapshot = &ServiceMonitorSnapshot{
+		GatewayOK:   settings.BoolPtr(true),
+		EngineOK:    settings.BoolPtr(false),
+		EnginePhase: "degraded",
+		State:       "degraded",
+		Inbox:       &settings.MonitorInboxSummary{ExtractionPaused: false},
+	}
+	noReasonHeight := a.TrayFlyoutHeight()
+	a.monitor.Snapshot = &ServiceMonitorSnapshot{
+		GatewayOK:   settings.BoolPtr(true),
+		EngineOK:    settings.BoolPtr(false),
+		EnginePhase: "degraded",
+		State:       "degraded",
+		LastError:   "engine timeout",
+		Inbox:       &settings.MonitorInboxSummary{ExtractionPaused: false},
+	}
+	shortHeight := a.TrayFlyoutHeight()
+	a.monitor.Snapshot = &ServiceMonitorSnapshot{
+		GatewayOK:   settings.BoolPtr(true),
+		EngineOK:    settings.BoolPtr(false),
+		EnginePhase: "degraded",
+		State:       "degraded",
+		LastError:   strings.Repeat("记忆引擎连接超时且端口不可达，请检查本地后台服务日志。", 3),
+		Inbox:       &settings.MonitorInboxSummary{ExtractionPaused: false},
+	}
+	longHeight := a.TrayFlyoutHeight()
+	if !(noReasonHeight < shortHeight && shortHeight < longHeight && longHeight <= TrayFlyoutMaxHeight) {
+		t.Fatalf("expected fault reason height progression and clamp: none=%d short=%d long=%d max=%d",
+			noReasonHeight, shortHeight, longHeight, TrayFlyoutMaxHeight)
+	}
+
+	// 3. Stale starting snapshot must NOT suppress gateway disconnect -> danger.
+	a.monitor.State = "starting"
+	a.monitor.EngineStatus = "启动中"
+	a.monitor.Snapshot = &ServiceMonitorSnapshot{
+		GatewayOK:   settings.BoolPtr(true),
+		EngineOK:    settings.BoolPtr(false),
+		EnginePhase: "starting",
+		State:       "starting",
+	}
+	a.monitor.ControlChecked = true
+	a.monitor.ControlReachable = false
+	if level := a.trayStatusLevel(); level != "danger" {
+		t.Fatalf("gateway disconnect with stale starting snapshot must return danger, got %q", level)
+	}
+
+	// 4. Starting engine + project error alert must still return danger.
+	a.monitor.ControlReachable = true
+	p := a.access.Directory.Projects[0]
+	q := a.projectQueueStateFor(p)
+	q.Loaded = true
+	q.InboxFailed = 2
+	if level := a.trayStatusLevel(); level != "danger" {
+		t.Fatalf("starting engine with project error alert must return danger, got %q", level)
+	}
+
+	// 5. engine_ok=true + model startup_error + extraction_paused=true -> EngineFault=false, tray header & icon both warn (yellow).
+	q.InboxFailed = 0
+	a.monitor.State = "ready"
+	a.monitor.EngineStatus = "已连接"
+	a.monitor.ControlReachable = true
+	a.monitor.Snapshot = &ServiceMonitorSnapshot{
+		GatewayOK:    settings.BoolPtr(true),
+		EngineOK:     settings.BoolPtr(true),
+		EnginePhase:  "ready",
+		State:        "ready",
+		StartupError: "no_active_profile",
+		Inbox: &settings.MonitorInboxSummary{
+			Pending:          3,
+			Processing:       0,
+			ExtractionPaused: true,
+			PauseReason:      "no_active_profile",
+		},
+	}
+	modelPaused := a.settingsController.DualStateSummary()
+	if modelPaused.EngineFault || !modelPaused.ExtractionPaused {
+		t.Fatalf("model startup_error with engine_ok=true must not set EngineFault: %+v", modelPaused)
+	}
+	dot, label := a.trayOverallServiceStatus()
+	if dot != "warn" || a.trayStatusLevel() != "warn" || label != "采集正常，提炼暂停，3 条待处理" {
+		t.Fatalf("expected consistent warn styling for model-paused extraction: dot=%q level=%q label=%q", dot, a.trayStatusLevel(), label)
+	}
+}
+
+func TestWave4DDualStateHumanizesRawEngineTimeoutReason(t *testing.T) {
+	a := settingsFixture()
+	a.Config.ConfigFile = "/synthetic/runtime.json"
+	a.Config.ProjectControl = &ProjectControlConfig{URL: "http://127.0.0.1:61293"}
+	a.syncSettingsTransport()
+	a.monitor.ControlChecked = true
+	a.monitor.ControlReachable = true
+	a.monitor.State = "degraded"
+	a.monitor.EngineStatus = "响应异常"
+	a.monitor.LastError = "engine_timeout: engine request timed out"
+
+	// 1. Prefer Chinese StatusSummary over raw English LastError when StartupError is absent.
+	a.monitor.Snapshot = &ServiceMonitorSnapshot{
+		GatewayOK:     settings.BoolPtr(true),
+		EngineOK:      settings.BoolPtr(false),
+		EnginePhase:   "degraded",
+		State:         "degraded",
+		LastError:     "engine_timeout: engine request timed out",
+		StatusSummary: "提炼服务连接超时",
+		Inbox:         &settings.MonitorInboxSummary{ExtractionPaused: false},
+	}
+	dual := a.settingsController.DualStateSummary()
+	if dual.Reason != "提炼服务连接超时" {
+		t.Fatalf("expected Chinese StatusSummary reason, got %q", dual.Reason)
+	}
+	mainTT := ui.NewTester(a.View, 1200, 820)
+	if !mainTT.HasText("原因：提炼服务连接超时") || mainTT.HasText("engine_timeout") {
+		t.Fatalf("banner leaked raw engine_timeout instead of Chinese summary: %v", mainTT.Texts())
+	}
+
+	// 2. Fallback without StatusSummary still maps raw engine_timeout to readable Chinese.
+	a.monitor.Snapshot = &ServiceMonitorSnapshot{
+		GatewayOK:   settings.BoolPtr(true),
+		EngineOK:    settings.BoolPtr(false),
+		EnginePhase: "degraded",
+		State:       "degraded",
+		LastError:   "engine_timeout: engine request timed out",
+		Inbox:       &settings.MonitorInboxSummary{ExtractionPaused: false},
+	}
+	dualFallback := a.settingsController.DualStateSummary()
+	if !strings.Contains(dualFallback.Reason, "响应超时") || strings.Contains(dualFallback.Reason, "engine_timeout") {
+		t.Fatalf("expected humanized Chinese fallback reason, got %q", dualFallback.Reason)
+	}
 }
