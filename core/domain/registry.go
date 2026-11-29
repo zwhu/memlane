@@ -277,13 +277,15 @@ func (s *Store) DeleteProject(ctx context.Context, id string) error {
 				return err
 			}
 		}
-		if err := execSQL(ctx, tx, `UPDATE capture_inbox SET status='cancelled_project_removed',updated_at=? WHERE project_id=? AND status IN ('pending','failed')`, now, id); err != nil {
+		if err := execSQL(ctx, tx, `UPDATE capture_messages SET status='cancelled_project_removed',updated_at=?,
+			capture_phase=CASE WHEN capture_phase='saved' THEN 'saved' ELSE 'cancelled_project_removed' END,
+			capture_phase_at=CASE WHEN capture_phase='saved' THEN capture_phase_at ELSE ? END
+			WHERE project_id=? AND status IN ('pending','failed')`, now, now, id); err != nil {
 			return err
 		}
-		if err := execSQL(ctx, tx, `UPDATE session_flush_jobs SET rerun_requested=0,updated_at=? WHERE project_id=? AND rerun_requested<>0`, now, id); err != nil {
-			return err
-		}
-		if err := execSQL(ctx, tx, `UPDATE session_flush_jobs SET status='cancelled_project_removed',rerun_requested=0,updated_at=? WHERE project_id=? AND status IN ('pending','failed')`, now, id); err != nil {
+		if err := execSQL(ctx, tx, `UPDATE capture_messages SET extract_work_phase='cancelled_project_removed',
+			extract_work_phase_at=?,extract_result_unknown=0 WHERE project_id=?
+			AND extract_work_phase IN ('awaiting_capture','queued','debouncing','claimed','dispatched','engine_waiting','engine_started','failed')`, now, id); err != nil {
 			return err
 		}
 		return nil

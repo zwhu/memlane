@@ -1,0 +1,1817 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>消息与采集状态｜Memlane 实现设计图</title><style>
+*{box-sizing:border-box}html{scroll-behavior:smooth;scroll-padding-top:78px}body{margin:0;color:#172c39;background:#f7f9f8;font:16px/1.65 "Instrument Sans","PingFang SC",system-ui,sans-serif}main,.navinside,header>div{width:min(1192px,100%);margin:auto}header{background:#e9f2ef;border-bottom:1px solid #cbdad5}header>div{padding:40px 32px 30px}h1,h2,h3,p,figure{margin:0}h1{line-height:1.22;font-size:clamp(30px,4vw,50px);letter-spacing:-.04em}header p{max-width:900px;color:#40594f;margin-top:15px}.bar{position:sticky;top:0;z-index:4;background:#fcfdfcf5;border-bottom:1px solid #d0dcd8}.navinside{display:flex;align-items:center;gap:28px;padding:11px 32px;overflow:auto;white-space:nowrap}.navinside a{font-weight:600;text-decoration:none;color:#26574f}.navinside a:focus-visible,button:focus-visible,summary:focus-visible{outline:3px solid #d98a2b;outline-offset:3px}.navinside a:hover,.navinside a.active{text-decoration:underline;text-underline-offset:6px}main{padding:0 32px 55px}section{margin-top:40px;scroll-margin-top:18px}h2{font-size:30px;letter-spacing:-.03em}h3{font-size:21px;margin:27px 0 8px}.lead{color:#455d65;margin:4px 0 16px}.figure{border:1px solid #c6d5d0;border-radius:10px;overflow:hidden;background:white;position:relative;margin:14px 0 8px}.canvas{overflow-x:auto}.canvas svg{display:block;width:100%;height:auto;min-width:760px}.expand{display:block;margin:0 10px 8px auto;border:1px solid #b8cbc4;border-radius:5px;background:#f2f7f4;color:#154e43;cursor:pointer;font:600 13px/1.45 inherit;padding:4px 11px}.scroll{overflow-x:auto;margin:10px 0 16px}table{border-collapse:collapse;width:100%;background:#fff;font-size:14px;line-height:1.55}td,th{border-bottom:1px solid #d7e0dc;text-align:left;padding:10px 12px;vertical-align:top}th{background:#eaf1ed;color:#26483f;font-weight:650}td:first-child{font-weight:600}a{color:#176455;text-underline-offset:3px}.sources,.note{font-size:14px;color:#50665e;margin:8px 0 16px}.note{padding:10px 14px;border-left:3px solid #82a99a;background:#eef4f0}.sources a{white-space:normal}details{background:#fff;border:1px solid #d2ded8;border-radius:6px;margin:7px 0;overflow:hidden}summary{padding:11px 15px;font-weight:650;cursor:pointer;overflow-wrap:anywhere}summary small{font-size:13px;color:#526963;margin-left:14px;font-weight:450}details[open]>summary{background:#edf4f0}.fold{padding:2px 15px 13px}.fold p{font-size:14px;color:#435c54}.fold td:first-child{font-family:Menlo,monospace;font-size:13px}.fold .scroll{margin-bottom:8px}pre{border-radius:6px;background:#182e35;color:#e0f2ed;padding:15px 18px;line-height:1.6;overflow:auto;font-size:13px;tab-size:2;margin:11px 0}code{font-family:"IBM Plex Mono",Menlo,monospace}p code,li code{color:#234f43;font-size:.91em}dialog{width:96vw;max-width:none;height:92vh;border:1px solid #ccd8d2;border-radius:10px;padding:12px;box-shadow:0 16px 80px #13232444}dialog::backdrop{background:#172d2bb0}dialog .tools{display:flex;align-items:center;gap:10px;padding:2px 4px 10px}dialog .tools strong{margin-right:auto}dialog button{padding:5px 9px;background:#eff5f1;color:inherit;border:1px solid #adc0b7;border-radius:4px;cursor:pointer}#large{overflow:auto;height:calc(100% - 48px)}#large svg{display:block;height:auto;max-width:none}footer{margin:38px 0 0;padding-top:15px;border-top:1px solid #cfdbd5;color:#52645c;font-size:14px}@media(max-width:680px){header>div{padding:24px 16px}.navinside{padding:9px 16px;gap:19px}main{padding:0 14px 35px}section{margin-top:30px}h2{font-size:24px}td,th{padding:7px}summary small{display:block;margin-left:16px}.canvas svg{min-width:850px}.scroll table{min-width:550px}}@media print{.bar,.expand,dialog{display:none}main{max-width:none;padding:0}.canvas svg{min-width:0}section{break-before:page}details{break-inside:avoid}}@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+.seq-case{scroll-margin-top:70px}</style>
+</head>
+<body>
+<header>
+<div>
+<h1>消息与采集状态（v8 现场与重构讨论）</h1>
+<p>图示保留合表前的现场。v9 已将回执、收件项和会话提炼作业合入消息表。<a href="../architecture/boundaries.md#database-state-rules">查看 v9 存储契约</a>。</p>
+</div></header>
+<nav aria-label="设计导航" class="bar">
+<div class="navinside"><a href="#layers">分层设计</a><a href="#tables">表设计</a><a href="#messages">消息结构</a><a href="#sequence">时序图</a>
+</div></nav>
+<main>
+<section id="layers">
+<h2>分层设计</h2>
+<p class="lead">左侧跟踪消息写入，右侧跟踪桌面读取。下排 worker 归属 Go 网关，与业务库各自承担执行和持久化职责。</p>
+<div class="figure">
+<div class="canvas">
+<svg xmlns="http://www.w3.org/2000/svg" id="fig-layers" viewBox="0 0 1140 550" width="1140" height="550" role="img" aria-labelledby="title-layers">
+<title id="title-layers">宿主、网关、业务持久层、异步执行与桌面读取</title>
+<defs>
+<marker id="layers-155aa2" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+<path d="M0 0L8 4L0 8Z" fill="#155aa2"/></marker>
+<marker id="layers-12695e" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+<path d="M0 0L8 4L0 8Z" fill="#12695e"/></marker>
+<marker id="layers-75459c" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+<path d="M0 0L8 4L0 8Z" fill="#75459c"/></marker>
+<marker id="layers-a03a36" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+<path d="M0 0L8 4L0 8Z" fill="#a03a36"/></marker></defs>
+<rect x="0" y="0" width="1140" height="550" rx="0" fill="#fff" stroke="none"/>
+<text x="20" y="51" fill="#172c39" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="18" font-weight="650" text-anchor="start">客户端</text>
+<text x="20" y="75" fill="#526471" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="13" font-weight="400" text-anchor="start">接入 / 展示</text>
+<text x="20" y="197" fill="#172c39" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="18" font-weight="650" text-anchor="start">接入网关</text>
+<text x="20" y="221" fill="#526471" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="13" font-weight="400" text-anchor="start">策略 / 查询</text>
+<text x="20" y="343" fill="#172c39" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="18" font-weight="650" text-anchor="start">业务持久层</text>
+<text x="20" y="367" fill="#526471" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="13" font-weight="400" text-anchor="start">Go · SQLite</text>
+<text x="20" y="491" fill="#172c39" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="18" font-weight="650" text-anchor="start">异步执行</text>
+<text x="20" y="515" fill="#526471" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="13" font-weight="400" text-anchor="start">写引擎 / 发布</text>
+<rect x="162" y="25" width="410" height="67" rx="7" fill="#fff" stroke="#c2cfd3"/>
+<rect x="163" y="34" width="4" height="49" rx="2" fill="#155aa2" stroke="none"/>
+<text x="179" y="53" fill="#172c39" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="19" font-weight="650" text-anchor="start">宿主适配</text>
+<text x="179" y="76" fill="#526471" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="14" font-weight="400" text-anchor="start">memlane hook · pi 扩展 · MCP 工具</text>
+<rect x="670" y="25" width="445" height="67" rx="7" fill="#fff" stroke="#c2cfd3"/>
+<rect x="671" y="34" width="4" height="49" rx="2" fill="#12695e" stroke="none"/>
+<text x="687" y="53" fill="#172c39" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="19" font-weight="650" text-anchor="start">桌面端</text>
+<text x="687" y="76" fill="#526471" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="14" font-weight="400" text-anchor="start">app/api · app/settings · 项目详情与托盘</text>
+<rect x="162" y="171" width="410" height="67" rx="7" fill="#fff" stroke="#c2cfd3"/>
+<rect x="163" y="180" width="4" height="49" rx="2" fill="#155aa2" stroke="none"/>
+<text x="179" y="199" fill="#172c39" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="19" font-weight="650" text-anchor="start">准入与去重</text>
+<text x="179" y="222" fill="#526471" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="14" font-weight="400" text-anchor="start">core/gateway · 解析归属、检查 ACL、过滤、组装任务</text>
+<rect x="670" y="171" width="445" height="67" rx="7" fill="#fff" stroke="#c2cfd3"/>
+<rect x="671" y="180" width="4" height="49" rx="2" fill="#12695e" stroke="none"/>
+<text x="687" y="199" fill="#172c39" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="19" font-weight="650" text-anchor="start">项目详情与运行监控</text>
+<text x="687" y="222" fill="#526471" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="14" font-weight="400" text-anchor="start">core/gateway · 按项目聚合任务状态</text>
+<rect x="162" y="465" width="410" height="67" rx="7" fill="#fff" stroke="#c2cfd3"/>
+<rect x="163" y="474" width="4" height="49" rx="2" fill="#75459c" stroke="none"/>
+<text x="179" y="493" fill="#172c39" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="19" font-weight="650" text-anchor="start">InboxWorker</text>
+<text x="179" y="516" fill="#526471" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="14" font-weight="400" text-anchor="start">core/gateway · 认领、入库、会话合并、提炼和发布</text>
+<rect x="754" y="465" width="361" height="67" rx="7" fill="#fff" stroke="#c2cfd3"/>
+<rect x="755" y="474" width="4" height="49" rx="2" fill="#155aa2" stroke="none"/>
+<text x="771" y="493" fill="#172c39" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="19" font-weight="650" text-anchor="start">MemoryEngine → Cognee</text>
+<text x="771" y="516" fill="#526471" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="14" font-weight="400" text-anchor="start">Go 适配器 → Python 薄壳 → 官方引擎</text>
+<rect x="162" y="317" width="953" height="67" rx="7" fill="#f0f8f5" stroke="#c2cfd3"/>
+<rect x="163" y="326" width="4" height="49" rx="2" fill="#12695e" stroke="none"/>
+<text x="179" y="345" fill="#172c39" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="19" font-weight="650" text-anchor="start">core/domain · memlane.sqlite3</text>
+<text x="179" y="368" fill="#526471" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="14" font-weight="400" text-anchor="start">回执、逐条收件任务、会话提炼作业、目录发布状态及目录投影</text>
+<path d="M350 92 L350 169" fill="none" stroke="#155aa2" stroke-width="2" marker-end="url(#layers-155aa2)"/>
+<text x="361" y="135.5" fill="#155aa2" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="14" font-weight="400" text-anchor="start">POST /ingest 或 MCP remember</text>
+<path d="M888 92 L888 169" fill="none" stroke="#12695e" stroke-width="2" marker-end="url(#layers-12695e)"/>
+<text x="899" y="135.5" fill="#12695e" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="14" font-weight="400" text-anchor="start">GET 项目 / 运行监控</text>
+<path d="M350 238 L350 315" fill="none" stroke="#155aa2" stroke-width="2" marker-end="url(#layers-155aa2)"/>
+<text x="361" y="281.5" fill="#155aa2" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="14" font-weight="400" text-anchor="start">同一事务提交回执及任务</text>
+<path d="M888 238 L888 315" fill="none" stroke="#12695e" stroke-width="2" marker-end="url(#layers-12695e)"/>
+<text x="899" y="281.5" fill="#12695e" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="14" font-weight="400" text-anchor="start">读取项目状态</text>
+<path d="M350 465 L350 386" fill="none" stroke="#75459c" stroke-width="2" marker-end="url(#layers-75459c)"/>
+<text x="361" y="430.5" fill="#75459c" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="14" font-weight="400" text-anchor="start">认领任务、保存结果、发布目录</text>
+<path d="M574 502 L751 502" fill="none" stroke="#155aa2" stroke-width="2" marker-end="url(#layers-155aa2)"/>
+<text x="662" y="490" fill="#155aa2" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="14" font-weight="500" text-anchor="middle">Ingest / Extract</text></svg>
+</div><button type="button" class="expand" aria-label="放大宿主、网关、业务持久层、异步执行与桌面读取">放大图 ↗</button>
+</div>
+<div class="scroll">
+<table>
+<thead>
+<tr>
+<th>边界</th>
+<th>持有的事实</th>
+<th>对外结果</th>
+</tr></thead>
+<tbody>
+<tr>
+<td>core/hooks · pi 扩展</td>
+<td>宿主事件、工具调用身份、问答配对所需原始字段</td>
+<td>转发 /ingest。SessionEnd 可另发 /session-end。收到不完整答案时仅部分宿主路径可由网关补配。</td>
+</tr>
+<tr>
+<td>core/gateway · /ingest 与 /mcp</td>
+<td>已认证主体、有效项目权限、项目采集策略、规则命中结果</td>
+<td>接收与否、稳定身份、入队回执。MCP remember 支持同事务准入后尝试同步处理，超预算可回队。</td>
+</tr>
+<tr>
+<td>core/domain · SQLite</td>
+<td>收件任务、原始写入回执、按会话合并的作业及可重建的目录</td>
+<td>事务提交、按前置状态认领、重试或取消。一次 Go 事务覆盖本地变更。</td>
+</tr>
+<tr>
+<td>core/gateway · InboxWorker</td>
+<td>调度状态、执行槽、重试和退避</td>
+<td>通过 core/engine 端口调用 Ingest 与 Extract；调度投影器读取引擎源，再向 domain 发布目录。</td>
+</tr>
+<tr>
+<td>core/engine/cognee · engines/cognee</td>
+<td>Go 适配器与受管 Cognee 1.6.7 的内部 HTTP 协议</td>
+<td>cache.db 存 QA / trace，cognee_db 定位文档，内容、Ladybug 图和 LanceDB 索引各有存储。</td>
+</tr>
+<tr>
+<td>app/api · app/settings</td>
+<td>项目和运行监控响应、本次客户端刷新状态</td>
+<td>项目页文案、过滤原因、失败与重试入口、托盘摘要。</td>
+</tr></tbody>
+</table>
+</div>
+<p class="sources"><a href="../../core/hooks/adapter.go">宿主事件</a> · <a href="../../core/gateway/hooks.go">网关准入</a> · <a href="../../core/gateway/mcp_remember.go">MCP 快路径</a> · <a href="../../core/gateway/inbox_worker.go">worker</a> · <a href="../../core/gateway/catalog_sync.go">目录投影</a> · <a href="../../engines/cognee/engine_api.py">引擎 API</a> · <a href="../../app/settings/project_queue_ui.go">桌面展示</a></p>
+</section>
+<section id="tables">
+<h2>表设计</h2>
+<h3 id="message-table-proposal">合表建议：一条采集消息占一行（尚未实施）</h3>
+<p>一条消息同时记录采集进度和提炼进度。提炼 worker 仍按会话取一批消息执行，每条消息只按本次覆盖证据更新。桌面列表的刷新结果按数据集独立记录。</p>
+<details id="proposed-table-list"><summary>三表归并后整个业务库的 36 张表及用途</summary><div class="fold"><p>按本次核对的 schema v8，假定现有回执、收件项和会话提炼作业三张表最终归并为一张，且不另增物理表。当前日常业务库有 38 张应用表，此处不计 SQLite 内部表与 Cognee 引擎库。</p><div class="scroll"><table><thead><tr><th>用途</th><th>表名</th><th>记录什么</th></tr></thead><tbody>
+<tr><td>普通问答的处理状态</td><td><code>capture_messages</code></td><td>建议表名。每条消息一行，记录归属、去重键、引擎条目 ID、采集状态、提炼状态与本次提炼的批次标识。</td></tr>
+<tr><td>普通问答的处理状态</td><td><code>catalog_publish_state</code></td><td>每个数据集一行，记录本地知识或会话列表是否已更新，以及需重试的错误。</td></tr>
+<tr><td>过滤、会话归属与跨项目活动</td><td><code>capture_filter_events</code></td><td>记录被过滤规则拦截的采集事件及原因。</td></tr>
+<tr><td>过滤、会话归属与跨项目活动</td><td><code>session_bindings</code></td><td>记录宿主会话绑定到哪个项目。</td></tr>
+<tr><td>过滤、会话归属与跨项目活动</td><td><code>session_relations</code></td><td>记录同一数据集内的父子会话关系。</td></tr>
+<tr><td>过滤、会话归属与跨项目活动</td><td><code>removed_session_owners</code></td><td>记录已移除归属的数据集和会话，供后续归属判定使用。</td></tr>
+<tr><td>过滤、会话归属与跨项目活动</td><td><code>session_project_hits</code></td><td>统计一个已绑定会话对其他项目的读、写和命令活动。</td></tr>
+<tr><td>过滤、会话归属与跨项目活动</td><td><code>session_drift_seen</code></td><td>按消息去重，避免同一活动重复计入跨项目统计。</td></tr>
+<tr><td>过滤、会话归属与跨项目活动</td><td><code>session_drift_disposition</code></td><td>记录已忽略的会话归属偏移提示及其目标项目。</td></tr>
+<tr><td>桌面列表与知识来源</td><td><code>catalog_docs</code></td><td>保存桌面文档和知识列表所需的条目标识、标题、日期、排序等元数据。</td></tr>
+<tr><td>桌面列表与知识来源</td><td><code>catalog_sessions</code></td><td>保存桌面会话列表所需的会话标识、Agent、活动时间和层级等元数据。</td></tr>
+<tr><td>桌面列表与知识来源</td><td><code>catalog_sync_state</code></td><td>记录每个数据集的列表版本、同步时间和内容摘要。</td></tr>
+<tr><td>桌面列表与知识来源</td><td><code>catalog_doc_redirects</code></td><td>记录同数据集内旧文档 ID 到新文档 ID 的映射。</td></tr>
+<tr><td>桌面列表与知识来源</td><td><code>document_provenance</code></td><td>按文档记录来源日期与来源问答 ID。</td></tr>
+<tr><td>桌面列表与知识来源</td><td><code>keyed_provenance</code></td><td>按数据集、知识类型和稳定键保存首次来源日期。</td></tr>
+<tr><td>项目、Agent 与服务配置</td><td><code>projects</code></td><td>注册项目，记录关联数据集和项目设置。</td></tr>
+<tr><td>项目、Agent 与服务配置</td><td><code>project_aliases</code></td><td>记录用于识别项目的别名。</td></tr>
+<tr><td>项目、Agent 与服务配置</td><td><code>project_acl_overrides</code></td><td>记录项目对特定主体的权限覆盖。</td></tr>
+<tr><td>项目、Agent 与服务配置</td><td><code>agents</code></td><td>记录已注册的 Agent 身份及连接信息。</td></tr>
+<tr><td>项目、Agent 与服务配置</td><td><code>registry_connection_operations</code></td><td>按操作 ID 保存 Agent 连接操作记录。</td></tr>
+<tr><td>项目、Agent 与服务配置</td><td><code>registry_connection_receipts</code></td><td>按 Agent 保存连接结果回执。</td></tr>
+<tr><td>项目、Agent 与服务配置</td><td><code>defaults</code></td><td>保存默认权限、采集和处理设置。</td></tr>
+<tr><td>项目、Agent 与服务配置</td><td><code>common_config</code></td><td>保存通用知识区的数据集及配置。</td></tr>
+<tr><td>项目、Agent 与服务配置</td><td><code>schema_meta</code></td><td>记录业务数据库的结构版本。</td></tr>
+<tr><td>模型配置与切换</td><td><code>generation_profiles</code></td><td>保存模型配置及各版本。</td></tr>
+<tr><td>模型配置与切换</td><td><code>generation_validations</code></td><td>记录模型配置的验证结果。</td></tr>
+<tr><td>模型配置与切换</td><td><code>generation_state</code></td><td>记录当前生效及待启用的模型配置。</td></tr>
+<tr><td>模型配置与切换</td><td><code>generation_handoffs</code></td><td>记录一次模型配置切换的进度、原因和结果。</td></tr>
+<tr><td>召回统计</td><td><code>recall_events</code></td><td>记录召回事件。</td></tr>
+<tr><td>召回统计</td><td><code>recall_hits</code></td><td>记录各次召回命中的条目。</td></tr>
+<tr><td>召回统计</td><td><code>recall_doc_counts</code></td><td>按文档累计召回次数。</td></tr>
+<tr><td>召回统计</td><td><code>recall_query_stats</code></td><td>按自动或显式召回渠道累计查询与命中数量。</td></tr>
+<tr><td>工具图谱与用户画像</td><td><code>tool_graph_jobs</code></td><td>记录工具图谱作业及状态。</td></tr>
+<tr><td>工具图谱与用户画像</td><td><code>tool_graph_watermarks</code></td><td>按用户和会话记录工具步骤的处理进度。</td></tr>
+<tr><td>工具图谱与用户画像</td><td><code>user_profiles</code></td><td>保存用户画像的登记信息。</td></tr>
+<tr><td>工具图谱与用户画像</td><td><code>user_profile_attempts</code></td><td>记录画像操作的尝试、状态及关联文档。</td></tr>
+</tbody></table></div></div></details>
+<p>假设 Codex 在会话 S 里完成了两轮问答。第一轮记为 M1，第二轮记为 M2。先看第一轮保存后，同一个问题在现状和方案里各怎么查。</p>
+<div class="scroll"><table><thead><tr><th>想知道什么</th><th>现有实现</th><th>合表方案</th></tr></thead><tbody>
+<tr><td>网关接到了 M1 吗？</td><td>首次接收时，同一事务写入一条回执和一个收件项，两处都填会话、消息 ID 和采集键。</td><td>插入一条采集消息，记录归属、类型、待写入内容和去重键，写入状态为「待写入」。</td></tr>
+<tr><td>M1 存进 Cognee 了吗？</td><td>回执记 saved 和引擎编号 E1；收件项还可处于 processing，继续处理后续工作。</td><td>在 M1 这一行记录「已写入」和 E1。按消息 ID 查询即可同时看到写入状态和引擎编号。</td></tr>
+<tr><td>M1 被提炼了吗？</td><td>按数据集和会话查会话作业，只得到整轮结果。</td><td>读 M1 的提炼状态。worker 按会话认领消息，回写本次已确认覆盖的成员。</td></tr>
+</tbody></table></div>
+<p>例如同一会话第一条问答已被领取，第二条刚保存。编号为示意。</p>
+<div class="scroll"><table><thead><tr><th>采集消息 ID</th><th>会话</th><th>采集结果</th><th>引擎条目 ID</th><th>数据库提炼阶段</th><th>前台标签</th></tr></thead><tbody><tr><td>M1</td><td>S</td><td>成功</td><td>E1</td><td><code>dispatched</code> 请求已发出</td><td>提炼中</td></tr><tr><td>M2</td><td>S</td><td>成功</td><td>E2</td><td><code>debouncing</code> 等待会话静默</td><td>待提炼</td></tr></tbody></table></div>
+<h4>同样显示“提炼中”，数据库如何区分卡在哪一步？</h4>
+<div class="scroll"><table><thead><tr><th>数据库提炼阶段（建议值）</th><th>这次尝试能确认什么</th><th>前台标签</th></tr></thead><tbody>
+<tr><td><code>claimed</code> 已领取</td><td>worker 领取了本批消息。可查领取时间和提交前检查。</td><td>提炼中</td></tr>
+<tr><td><code>dispatched</code> 请求已发出</td><td>Go 已发出请求。可按尝试标识核对 Cognee 是否接收。</td><td>提炼中</td></tr>
+<tr><td><code>engine_waiting</code> 引擎内排队</td><td>Cognee 已确认接收，并报告本批正在等待执行。</td><td>提炼中</td></tr>
+<tr><td><code>engine_started</code> 引擎已开始</td><td>Cognee 已确认本批开始执行。可按同一尝试查询执行时间和结果。</td><td>提炼中</td></tr>
+</tbody></table></div>
+<p class="note">当前会话提炼接口在执行后返回结果。方案中的引擎排队、开始执行都需要引擎侧证据。若只知道请求已发出，数据库保留 <code>dispatched</code>。整轮成功后，还要核对本轮覆盖了哪些消息才能逐条结项。</p>
+<p class="sources"><a href="../architecture/boundaries.md#database-state-rules">数据库状态字段设计准则</a> · <a href="message-capture-status-20261130.md#discussion-record">讨论记录与重构理由</a> · <a href="message-capture-status-20261130.md#message-state-impact">影响评估与验收顺序</a></p>
+<h3>当前实现的表关系</h3>
+<p class="lead">回执以采集键为单位，收件箱以任务为单位，会话提炼以数据集和会话为单位，目录发布以数据集为单位。</p>
+<div class="figure">
+<div class="canvas">
+<svg xmlns="http://www.w3.org/2000/svg" id="fig-tables" viewBox="0 0 1140 400" width="1140" height="400" role="img" aria-labelledby="title-tables">
+<title id="title-tables">采集核心表的键与关系</title>
+<defs>
+<marker id="tables-155aa2" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+<path d="M0 0L8 4L0 8Z" fill="#155aa2"/></marker>
+<marker id="tables-12695e" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+<path d="M0 0L8 4L0 8Z" fill="#12695e"/></marker>
+<marker id="tables-75459c" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+<path d="M0 0L8 4L0 8Z" fill="#75459c"/></marker>
+<marker id="tables-a03a36" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+<path d="M0 0L8 4L0 8Z" fill="#a03a36"/></marker></defs>
+<rect x="0" y="0" width="1140" height="400" rx="0" fill="#fff" stroke="none"/>
+<rect x="16" y="27" width="277" height="121" rx="7" fill="white" stroke="#c2cfd3"/>
+<rect x="17" y="28" width="275" height="36" rx="5" fill="#eff5f6" stroke="none"/>
+<text x="28" y="51" fill="#155aa2" font-family="Menlo,monospace" font-size="16" font-weight="650" text-anchor="start">capture_receipts</text>
+<text x="28" y="86" fill="#172c39" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="14" font-weight="400" text-anchor="start">PK   capture_key</text>
+<text x="28" y="109" fill="#526471" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="14" font-weight="400" text-anchor="start">一行 / 采集身份</text>
+<text x="28" y="132" fill="#526471" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="14" font-weight="400" text-anchor="start">pending → saved</text>
+<rect x="430" y="27" width="277" height="121" rx="7" fill="white" stroke="#c2cfd3"/>
+<rect x="431" y="28" width="275" height="36" rx="5" fill="#eff5f6" stroke="none"/>
+<text x="442" y="51" fill="#155aa2" font-family="Menlo,monospace" font-size="16" font-weight="650" text-anchor="start">capture_inbox</text>
+<text x="442" y="86" fill="#172c39" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="14" font-weight="400" text-anchor="start">PK   id</text>
+<text x="442" y="109" fill="#526471" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="14" font-weight="400" text-anchor="start">一行 / 执行任务</text>
+<text x="442" y="132" fill="#526471" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="14" font-weight="400" text-anchor="start">capture_key 有普通索引</text>
+<rect x="846" y="27" width="277" height="121" rx="7" fill="white" stroke="#c2cfd3"/>
+<rect x="847" y="28" width="275" height="36" rx="5" fill="#eff5f6" stroke="none"/>
+<text x="858" y="51" fill="#75459c" font-family="Menlo,monospace" font-size="16" font-weight="650" text-anchor="start">session_flush_jobs</text>
+<text x="858" y="86" fill="#172c39" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="14" font-weight="400" text-anchor="start">PK   id</text>
+<text x="858" y="109" fill="#526471" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="14" font-weight="400" text-anchor="start">UNIQUE (dataset_id, session_id)</text>
+<text x="858" y="132" fill="#526471" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="14" font-weight="400" text-anchor="start">一行 / 会话，可复用多轮</text>
+<rect x="16" y="220" width="277" height="121" rx="7" fill="white" stroke="#c2cfd3"/>
+<rect x="17" y="221" width="275" height="36" rx="5" fill="#eff5f6" stroke="none"/>
+<text x="28" y="244" fill="#a03a36" font-family="Menlo,monospace" font-size="16" font-weight="650" text-anchor="start">capture_filter_events</text>
+<text x="28" y="279" fill="#172c39" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="14" font-weight="400" text-anchor="start">PK   id</text>
+<text x="28" y="302" fill="#526471" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="14" font-weight="400" text-anchor="start">FK   project_id → projects.id</text>
+<text x="28" y="325" fill="#526471" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="14" font-weight="400" text-anchor="start">一行 / 一次规则拦截</text>
+<rect x="430" y="220" width="277" height="121" rx="7" fill="white" stroke="#c2cfd3"/>
+<rect x="431" y="221" width="275" height="36" rx="5" fill="#eff5f6" stroke="none"/>
+<text x="442" y="244" fill="#12695e" font-family="Menlo,monospace" font-size="16" font-weight="650" text-anchor="start">projects</text>
+<text x="442" y="279" fill="#172c39" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="14" font-weight="400" text-anchor="start">PK   id</text>
+<text x="442" y="302" fill="#526471" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="14" font-weight="400" text-anchor="start">项目身份与 dataset_id</text>
+<text x="442" y="325" fill="#526471" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="14" font-weight="400" text-anchor="start">auto_capture + 策略版本</text>
+<rect x="846" y="220" width="277" height="121" rx="7" fill="white" stroke="#c2cfd3"/>
+<rect x="847" y="221" width="275" height="36" rx="5" fill="#eff5f6" stroke="none"/>
+<text x="858" y="244" fill="#12695e" font-family="Menlo,monospace" font-size="16" font-weight="650" text-anchor="start">catalog_publish_state</text>
+<text x="858" y="279" fill="#172c39" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="14" font-weight="400" text-anchor="start">PK   dataset_id</text>
+<text x="858" y="302" fill="#526471" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="14" font-weight="400" text-anchor="start">一行 / 数据集发布</text>
+<text x="858" y="325" fill="#526471" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="14" font-weight="400" text-anchor="start">pending · failed · ok</text>
+<path d="M428 94 L295 94" fill="none" stroke="#155aa2" stroke-width="2" marker-end="url(#tables-155aa2)" stroke-dasharray="5 4"/>
+<text x="361" y="80" fill="#155aa2" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="13" font-weight="500" text-anchor="middle">capture_key</text>
+<path d="M709 94 L844 94" fill="none" stroke="#75459c" stroke-width="2" marker-end="url(#tables-75459c)" stroke-dasharray="5 4"/>
+<text x="776" y="71" fill="#75459c" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="13" font-weight="500" text-anchor="middle">dataset_id</text>
+<text x="776" y="88" fill="#75459c" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="13" font-weight="500" text-anchor="middle">+ session_id</text>
+<path d="M294 284 L428 284" fill="none" stroke="#12695e" stroke-width="2" marker-end="url(#tables-12695e)"/>
+<text x="361" y="269" fill="#12695e" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="13" font-weight="500" text-anchor="middle">project_id</text>
+<path d="M709 284 L844 284" fill="none" stroke="#12695e" stroke-width="2" marker-end="url(#tables-12695e)" stroke-dasharray="5 4"/>
+<text x="777" y="269" fill="#12695e" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="13" font-weight="500" text-anchor="middle">dataset_id</text>
+<path d="M568 150 L568 218" fill="none" stroke="#155aa2" stroke-width="2" marker-end="url(#tables-155aa2)" stroke-dasharray="5 4"/>
+<text x="581" y="190" fill="#155aa2" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="13" font-weight="400" text-anchor="start">project_id</text>
+<text x="18" y="380" fill="#526471" font-family="Helvetica Neue,PingFang SC,sans-serif" font-size="16" font-weight="400" text-anchor="start">实线表示已声明的外键。虚线表示业务匹配。上下两排分别按消息、项目组织。</text></svg>
+</div><button type="button" class="expand" aria-label="放大采集核心表的键与关系">放大图 ↗</button>
+</div>
+<div class="scroll">
+<table>
+<thead>
+<tr>
+<th>关联</th>
+<th>基数与约束</th>
+<th>读数含义</th>
+</tr></thead>
+<tbody>
+<tr>
+<td>capture_inbox → capture_receipts</td>
+<td>按 capture_key 查回执。receipts 端主键唯一，inbox 端为普通索引，无显式外键或 UNIQUE(capture_key)。</td>
+<td>新 Hook 正常接收时同事务各写一行。迁移来的 saved 回执可能没有 inbox；两表行数不宜直接相减来算丢失。</td>
+</tr>
+<tr>
+<td>capture_inbox → session_flush_jobs</td>
+<td>按 (dataset_id, session_id) 对齐。flush 表声明复合唯一键，普通自动 QA 的多条 inbox 行可合并到同一作业。</td>
+<td>默认 trace 只更新会话目录。没有相关 flush 或属于同会话，不足以说明某条 trace 正在独立提炼。</td>
+</tr>
+<tr>
+<td>projects → capture_filter_events</td>
+<td>一项目对应多条事件。project_id 是实际外键，ON DELETE CASCADE。</td>
+<td>被规则截获的事件在准入前单独提交，不会生成这次的收件任务。每项目保留近期 200 次。</td>
+</tr>
+<tr>
+<td>flush / inbox → catalog_publish_state</td>
+<td>通过目标数据集关联；没有逐条任务到发布行的外键。每个数据集最多一行发布状态。</td>
+<td>多个任务可能共享一次目录更新。目录行会随新进展改写，仅反映当前结果。</td>
+</tr>
+<tr>
+<td>引擎缓存 → 桌面目录</td>
+<td>cache.db 按 user_id + session_id 读 QA / trace；catalog_sessions 的主键同时含 dataset_id。</td>
+<td>先核实项目的会话归属，后读取指定主体的正文。cache_qa_entries 有 qa_id，cache_trace_entries 没有独立 trace_id 列。</td>
+</tr></tbody>
+</table>
+</div>
+<h3>字段字典与实际建表 SQL</h3>
+<p class="lead">展开查看字段类型、主键顺序、显式非空约束、默认值、建表语句与索引。业务库取自日常库 schema v7，引擎表分别取自 cache.db 和 cognee_db。这里只读取 SQLite 元数据。</p>
+<details open>
+<summary>capture_receipts<small>一次采集身份 · 写入回执</small></summary>
+<div class="fold">
+<div class="scroll">
+<table>
+<thead>
+<tr>
+<th>字段</th>
+<th>类型</th>
+<th>键 / 显式约束</th>
+<th>默认值</th>
+<th>含义</th>
+</tr></thead>
+<tbody>
+<tr>
+<td>capture_key</td>
+<td>TEXT</td>
+<td>PK 1 </td>
+<td>—</td>
+<td>采集回执键，供重新投递时对账。</td>
+</tr>
+<tr>
+<td>user_id</td>
+<td>TEXT</td>
+<td>NOT NULL</td>
+<td>—</td>
+<td>回执归属主体。自动 Hook 默认取 Agent principal，缺失时回退到 Agent ID。</td>
+</tr>
+<tr>
+<td>dataset_id</td>
+<td>TEXT</td>
+<td>NOT NULL</td>
+<td>—</td>
+<td>引擎数据集 ID。用于内容归属、调度和发布。</td>
+</tr>
+<tr>
+<td>session_id</td>
+<td>TEXT</td>
+<td>NOT NULL</td>
+<td>—</td>
+<td>宿主或引擎会话身份。</td>
+</tr>
+<tr>
+<td>message_id</td>
+<td>TEXT</td>
+<td>NOT NULL</td>
+<td>—</td>
+<td>这一材料的来源消息身份。Hook 缺省时由显式键或载荷摘要补齐。</td>
+</tr>
+<tr>
+<td>payload_sha256</td>
+<td>TEXT</td>
+<td>NOT NULL</td>
+<td>—</td>
+<td>网关归一化入参的 SHA-256，用于发现同键不同内容。</td>
+</tr>
+<tr>
+<td>entry_type</td>
+<td>TEXT</td>
+<td>NOT NULL</td>
+<td>—</td>
+<td>原始类型。当前如 capture_qa、capture_trace、document。</td>
+</tr>
+<tr>
+<td>entry_id</td>
+<td>TEXT</td>
+<td>—</td>
+<td>&#x27;&#x27;</td>
+<td>引擎确认返回的条目 ID。文档路径可取文档 ID。</td>
+</tr>
+<tr>
+<td>baseline_count</td>
+<td>INTEGER</td>
+<td>—</td>
+<td>—</td>
+<td>兼容旧回执的基线计数。当前普通 Hook 准入不填。</td>
+</tr>
+<tr>
+<td>status</td>
+<td>TEXT</td>
+<td>NOT NULL</td>
+<td>—</td>
+<td>pending / saved。saved 表示已取得引擎写入回执。</td>
+</tr>
+<tr>
+<td>updated_at</td>
+<td>TEXT</td>
+<td>NOT NULL</td>
+<td>—</td>
+<td>此行最后更新时间。</td>
+</tr></tbody>
+</table>
+</div>
+<details>
+<summary>建表 SQL 与显式索引<small>日常库实际 DDL</small></summary>
+<div class="fold">
+<pre><code data-lang="sql">CREATE TABLE capture_receipts (
+ capture_key TEXT PRIMARY KEY, user_id TEXT NOT NULL, dataset_id TEXT NOT NULL, session_id TEXT NOT NULL,
+ message_id TEXT NOT NULL, payload_sha256 TEXT NOT NULL, entry_type TEXT NOT NULL, entry_id TEXT DEFAULT &#x27;&#x27;,
+ baseline_count INTEGER, status TEXT NOT NULL CHECK(status IN (&#x27;pending&#x27;,&#x27;saved&#x27;)), updated_at TEXT NOT NULL
+);
+CREATE INDEX idx_capture_receipts_status_updated ON capture_receipts(status,updated_at);</code></pre>
+</div>
+</details>
+</div>
+</details>
+<details>
+<summary>capture_inbox<small>一条可执行材料 · 临时正文</small></summary>
+<div class="fold">
+<div class="scroll">
+<table>
+<thead>
+<tr>
+<th>字段</th>
+<th>类型</th>
+<th>键 / 显式约束</th>
+<th>默认值</th>
+<th>含义</th>
+</tr></thead>
+<tbody>
+<tr>
+<td>id</td>
+<td>TEXT</td>
+<td>PK 1 </td>
+<td>—</td>
+<td>Hook 路径下由 Agent、数据集与 capture_key 派生。</td>
+</tr>
+<tr>
+<td>project_id</td>
+<td>TEXT</td>
+<td>NOT NULL</td>
+<td>—</td>
+<td>Memlane 项目 ID。用于项目队列汇总和授权范围。</td>
+</tr>
+<tr>
+<td>dataset_id</td>
+<td>TEXT</td>
+<td>NOT NULL</td>
+<td>—</td>
+<td>引擎数据集 ID。用于内容归属、调度和发布。</td>
+</tr>
+<tr>
+<td>agent_id</td>
+<td>TEXT</td>
+<td>NOT NULL</td>
+<td>—</td>
+<td>登记的 Agent 身份。</td>
+</tr>
+<tr>
+<td>session_id</td>
+<td>TEXT</td>
+<td>NOT NULL</td>
+<td>—</td>
+<td>宿主或引擎会话身份。</td>
+</tr>
+<tr>
+<td>message_id</td>
+<td>TEXT</td>
+<td>NOT NULL</td>
+<td>—</td>
+<td>这一材料的来源消息身份。Hook 缺省时由显式键或载荷摘要补齐。</td>
+</tr>
+<tr>
+<td>capture_key</td>
+<td>TEXT</td>
+<td>NOT NULL</td>
+<td>&#x27;&#x27;</td>
+<td>采集回执键，供重新投递时对账。</td>
+</tr>
+<tr>
+<td>kind</td>
+<td>TEXT</td>
+<td>NOT NULL</td>
+<td>—</td>
+<td>工作项的材料类型。</td>
+</tr>
+<tr>
+<td>payload_json</td>
+<td>TEXT</td>
+<td>NOT NULL</td>
+<td>—</td>
+<td>执行输入序列化 JSON。成功项默认满 24 小时后可裁成空对象。</td>
+</tr>
+<tr>
+<td>status</td>
+<td>TEXT</td>
+<td>NOT NULL</td>
+<td>—</td>
+<td>pending / processing / succeeded / failed / cancelled_project_removed。</td>
+</tr>
+<tr>
+<td>last_error</td>
+<td>TEXT</td>
+<td>NOT NULL</td>
+<td>&#x27;&#x27;</td>
+<td>最近一次失败的脱敏错误。</td>
+</tr>
+<tr>
+<td>last_error_at</td>
+<td>TEXT</td>
+<td>NOT NULL</td>
+<td>&#x27;&#x27;</td>
+<td>该失败的记录时间。</td>
+</tr>
+<tr>
+<td>attempts</td>
+<td>INTEGER</td>
+<td>NOT NULL</td>
+<td>0</td>
+<td>处理尝试计数。认领次数不能直接换算成失败次数。</td>
+</tr>
+<tr>
+<td>created_at</td>
+<td>TEXT</td>
+<td>NOT NULL</td>
+<td>—</td>
+<td>创建时间。</td>
+</tr>
+<tr>
+<td>updated_at</td>
+<td>TEXT</td>
+<td>NOT NULL</td>
+<td>—</td>
+<td>此行最后更新时间。</td>
+</tr></tbody>
+</table>
+</div>
+<details>
+<summary>建表 SQL 与显式索引<small>日常库实际 DDL</small></summary>
+<div class="fold">
+<pre><code data-lang="sql">CREATE TABLE &quot;capture_inbox&quot; (
+ id TEXT PRIMARY KEY, project_id TEXT NOT NULL, dataset_id TEXT NOT NULL, agent_id TEXT NOT NULL, session_id TEXT NOT NULL,
+ message_id TEXT NOT NULL, capture_key TEXT NOT NULL DEFAULT &#x27;&#x27;, kind TEXT NOT NULL, payload_json TEXT NOT NULL,
+ status TEXT NOT NULL CHECK(status IN (&#x27;pending&#x27;,&#x27;processing&#x27;,&#x27;succeeded&#x27;,&#x27;failed&#x27;,&#x27;cancelled_project_removed&#x27;)),
+ last_error TEXT NOT NULL DEFAULT &#x27;&#x27;, last_error_at TEXT NOT NULL DEFAULT &#x27;&#x27;,
+ attempts INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE INDEX idx_capture_inbox_capture_key ON capture_inbox(capture_key);
+CREATE INDEX idx_capture_inbox_claim ON capture_inbox(status,created_at);
+CREATE INDEX idx_capture_inbox_dataset_session_agent ON capture_inbox(dataset_id,session_id,updated_at DESC,agent_id);
+CREATE INDEX idx_capture_inbox_dataset_session_status ON capture_inbox(dataset_id,session_id,status);
+CREATE INDEX idx_capture_inbox_project_status ON capture_inbox(project_id,status);
+CREATE INDEX idx_capture_inbox_status_updated ON capture_inbox(status,updated_at);</code></pre>
+</div>
+</details>
+</div>
+</details>
+<details>
+<summary>session_flush_jobs<small>一场会话的可复用提炼任务</small></summary>
+<div class="fold">
+<div class="scroll">
+<table>
+<thead>
+<tr>
+<th>字段</th>
+<th>类型</th>
+<th>键 / 显式约束</th>
+<th>默认值</th>
+<th>含义</th>
+</tr></thead>
+<tbody>
+<tr>
+<td>id</td>
+<td>TEXT</td>
+<td>PK 1 </td>
+<td>—</td>
+<td>初次建作业分配 flush: 前缀的 ID。新一批可复用原行。</td>
+</tr>
+<tr>
+<td>project_id</td>
+<td>TEXT</td>
+<td>NOT NULL</td>
+<td>—</td>
+<td>Memlane 项目 ID。用于项目队列汇总和授权范围。</td>
+</tr>
+<tr>
+<td>dataset_id</td>
+<td>TEXT</td>
+<td>NOT NULL</td>
+<td>—</td>
+<td>引擎数据集 ID。用于内容归属、调度和发布。</td>
+</tr>
+<tr>
+<td>session_id</td>
+<td>TEXT</td>
+<td>NOT NULL</td>
+<td>—</td>
+<td>宿主或引擎会话身份。</td>
+</tr>
+<tr>
+<td>status</td>
+<td>TEXT</td>
+<td>NOT NULL</td>
+<td>—</td>
+<td>pending / processing / succeeded / failed / cancelled_project_removed。</td>
+</tr>
+<tr>
+<td>last_error</td>
+<td>TEXT</td>
+<td>NOT NULL</td>
+<td>&#x27;&#x27;</td>
+<td>最近一次失败的脱敏错误。</td>
+</tr>
+<tr>
+<td>last_error_at</td>
+<td>TEXT</td>
+<td>NOT NULL</td>
+<td>&#x27;&#x27;</td>
+<td>该失败的记录时间。</td>
+</tr>
+<tr>
+<td>attempts</td>
+<td>INTEGER</td>
+<td>NOT NULL</td>
+<td>0</td>
+<td>处理尝试计数。认领次数不能直接换算成失败次数。</td>
+</tr>
+<tr>
+<td>rerun_requested</td>
+<td>INTEGER</td>
+<td>NOT NULL</td>
+<td>0</td>
+<td>处理期间有新输入或再次触发，当前批结束后需要再跑。</td>
+</tr>
+<tr>
+<td>created_at</td>
+<td>TEXT</td>
+<td>NOT NULL</td>
+<td>—</td>
+<td>创建时间。</td>
+</tr>
+<tr>
+<td>updated_at</td>
+<td>TEXT</td>
+<td>NOT NULL</td>
+<td>—</td>
+<td>此行最后更新时间。</td>
+</tr>
+<tr>
+<td>ready_at</td>
+<td>TEXT</td>
+<td>NOT NULL</td>
+<td>&#x27;&#x27;</td>
+<td>下一批最早可认领的时间。空串可立即进入候选。</td>
+</tr>
+<tr>
+<td>first_queued_at</td>
+<td>TEXT</td>
+<td>NOT NULL</td>
+<td>&#x27;&#x27;</td>
+<td>本批首次排队时间，参与最大等待和公平排序。</td>
+</tr>
+<tr>
+<td>pending_qa_count</td>
+<td>INTEGER</td>
+<td>NOT NULL</td>
+<td>0</td>
+<td>本批累积问答数。认领时清零。</td>
+</tr></tbody>
+</table>
+</div>
+<details>
+<summary>建表 SQL 与显式索引<small>日常库实际 DDL</small></summary>
+<div class="fold">
+<pre><code data-lang="sql">CREATE TABLE &quot;session_flush_jobs&quot; (
+ id TEXT PRIMARY KEY, project_id TEXT NOT NULL, dataset_id TEXT NOT NULL, session_id TEXT NOT NULL,
+ status TEXT NOT NULL CHECK(status IN (&#x27;pending&#x27;,&#x27;processing&#x27;,&#x27;succeeded&#x27;,&#x27;failed&#x27;,&#x27;cancelled_project_removed&#x27;)),
+ last_error TEXT NOT NULL DEFAULT &#x27;&#x27;, last_error_at TEXT NOT NULL DEFAULT &#x27;&#x27;,
+ attempts INTEGER NOT NULL DEFAULT 0, rerun_requested INTEGER NOT NULL DEFAULT 0,
+ created_at TEXT NOT NULL, updated_at TEXT NOT NULL, ready_at TEXT NOT NULL DEFAULT &#x27;&#x27;, first_queued_at TEXT NOT NULL DEFAULT &#x27;&#x27;, pending_qa_count INTEGER NOT NULL DEFAULT 0,
+ UNIQUE(dataset_id,session_id)
+);
+CREATE INDEX idx_session_flush_jobs_claim ON session_flush_jobs(status,created_at);
+CREATE INDEX idx_session_flush_jobs_project_status ON session_flush_jobs(project_id,status);
+CREATE INDEX idx_session_flush_jobs_ready ON session_flush_jobs(status,ready_at,updated_at);
+CREATE INDEX idx_session_flush_jobs_status_updated ON session_flush_jobs(status,updated_at);</code></pre>
+</div>
+</details>
+</div>
+</details>
+<details>
+<summary>catalog_publish_state<small>一个数据集的目录发布状态</small></summary>
+<div class="fold">
+<div class="scroll">
+<table>
+<thead>
+<tr>
+<th>字段</th>
+<th>类型</th>
+<th>键 / 显式约束</th>
+<th>默认值</th>
+<th>含义</th>
+</tr></thead>
+<tbody>
+<tr>
+<td>dataset_id</td>
+<td>TEXT</td>
+<td>PK 1 </td>
+<td>—</td>
+<td>引擎数据集 ID。用于内容归属、调度和发布。</td>
+</tr>
+<tr>
+<td>project_id</td>
+<td>TEXT</td>
+<td>NOT NULL</td>
+<td>&#x27;&#x27;</td>
+<td>Memlane 项目 ID。用于项目队列汇总和授权范围。</td>
+</tr>
+<tr>
+<td>status</td>
+<td>TEXT</td>
+<td>NOT NULL</td>
+<td>—</td>
+<td>pending / failed / ok。</td>
+</tr>
+<tr>
+<td>last_error</td>
+<td>TEXT</td>
+<td>NOT NULL</td>
+<td>&#x27;&#x27;</td>
+<td>最近一次失败的脱敏错误。</td>
+</tr>
+<tr>
+<td>last_error_at</td>
+<td>TEXT</td>
+<td>NOT NULL</td>
+<td>&#x27;&#x27;</td>
+<td>该失败的记录时间。</td>
+</tr>
+<tr>
+<td>attempts</td>
+<td>INTEGER</td>
+<td>NOT NULL</td>
+<td>0</td>
+<td>处理尝试计数。认领次数不能直接换算成失败次数。</td>
+</tr>
+<tr>
+<td>updated_at</td>
+<td>TEXT</td>
+<td>NOT NULL</td>
+<td>&#x27;&#x27;</td>
+<td>此行最后更新时间。</td>
+</tr></tbody>
+</table>
+</div>
+<details>
+<summary>建表 SQL 与显式索引<small>日常库实际 DDL</small></summary>
+<div class="fold">
+<pre><code data-lang="sql">CREATE TABLE catalog_publish_state (
+ dataset_id TEXT PRIMARY KEY, project_id TEXT NOT NULL DEFAULT &#x27;&#x27;,
+ status TEXT NOT NULL CHECK(status IN (&#x27;ok&#x27;,&#x27;pending&#x27;,&#x27;failed&#x27;)),
+ last_error TEXT NOT NULL DEFAULT &#x27;&#x27;, last_error_at TEXT NOT NULL DEFAULT &#x27;&#x27;,
+ attempts INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL DEFAULT &#x27;&#x27;
+);
+CREATE INDEX idx_catalog_publish_state_status ON catalog_publish_state(status,project_id);</code></pre>
+</div>
+</details>
+</div>
+</details>
+<details>
+<summary>capture_filter_events<small>一次规则命中 · 只记元数据</small></summary>
+<div class="fold">
+<div class="scroll">
+<table>
+<thead>
+<tr>
+<th>字段</th>
+<th>类型</th>
+<th>键 / 显式约束</th>
+<th>默认值</th>
+<th>含义</th>
+</tr></thead>
+<tbody>
+<tr>
+<td>id</td>
+<td>TEXT</td>
+<td>PK 1 </td>
+<td>—</td>
+<td>事件 ID，独立于被放行材料的 capture_key。</td>
+</tr>
+<tr>
+<td>project_id</td>
+<td>TEXT</td>
+<td>NOT NULL</td>
+<td>—</td>
+<td>Memlane 项目 ID。用于项目队列汇总和授权范围。</td>
+</tr>
+<tr>
+<td>agent_id</td>
+<td>TEXT</td>
+<td>NOT NULL</td>
+<td>—</td>
+<td>登记的 Agent 身份。</td>
+</tr>
+<tr>
+<td>host_kind</td>
+<td>TEXT</td>
+<td>NOT NULL</td>
+<td>—</td>
+<td>来源宿主类型。</td>
+</tr>
+<tr>
+<td>session_id</td>
+<td>TEXT</td>
+<td>NOT NULL</td>
+<td>—</td>
+<td>宿主或引擎会话身份。</td>
+</tr>
+<tr>
+<td>tool_name</td>
+<td>TEXT</td>
+<td>NOT NULL</td>
+<td>—</td>
+<td>规则捕获的工具名称。</td>
+</tr>
+<tr>
+<td>rule</td>
+<td>TEXT</td>
+<td>NOT NULL</td>
+<td>—</td>
+<td>命中规则的标识。</td>
+</tr>
+<tr>
+<td>category</td>
+<td>TEXT</td>
+<td>NOT NULL</td>
+<td>—</td>
+<td>规则所属类别。</td>
+</tr>
+<tr>
+<td>source</td>
+<td>TEXT</td>
+<td>NOT NULL</td>
+<td>—</td>
+<td>命中内容的来源类别。</td>
+</tr>
+<tr>
+<td>reason</td>
+<td>TEXT</td>
+<td>NOT NULL</td>
+<td>—</td>
+<td>可展示的过滤原因。</td>
+</tr>
+<tr>
+<td>next_action</td>
+<td>TEXT</td>
+<td>NOT NULL</td>
+<td>—</td>
+<td>可展示的下一步说明。</td>
+</tr>
+<tr>
+<td>occurred_at</td>
+<td>TEXT</td>
+<td>NOT NULL</td>
+<td>—</td>
+<td>过滤发生时间。</td>
+</tr></tbody>
+</table>
+</div>
+<details>
+<summary>建表 SQL 与显式索引<small>日常库实际 DDL</small></summary>
+<div class="fold">
+<pre><code data-lang="sql">CREATE TABLE capture_filter_events (
+ id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+ agent_id TEXT NOT NULL, host_kind TEXT NOT NULL, session_id TEXT NOT NULL,
+ tool_name TEXT NOT NULL, rule TEXT NOT NULL, category TEXT NOT NULL, source TEXT NOT NULL,
+ reason TEXT NOT NULL, next_action TEXT NOT NULL, occurred_at TEXT NOT NULL
+);
+CREATE INDEX idx_capture_filter_project_time ON capture_filter_events(project_id,occurred_at DESC,id);
+CREATE INDEX idx_capture_filter_time ON capture_filter_events(occurred_at DESC,id);</code></pre>
+</div>
+</details>
+</div>
+</details>
+<details>
+<summary>cache_qa_entries<small>Cognee cache.db · 一条原始问答</small></summary>
+<div class="fold">
+<div class="scroll">
+<table>
+<thead>
+<tr>
+<th>字段</th>
+<th>类型</th>
+<th>键 / 显式约束</th>
+<th>默认值</th>
+<th>含义</th>
+</tr></thead>
+<tbody>
+<tr>
+<td>seq</td>
+<td>INTEGER</td>
+<td>PK 1 NOT NULL</td>
+<td>—</td>
+<td>该缓存表的顺序主键。</td>
+</tr>
+<tr>
+<td>user_id</td>
+<td>TEXT</td>
+<td>NOT NULL</td>
+<td>—</td>
+<td>主体身份。具体取值由所在表及写入路径决定。</td>
+</tr>
+<tr>
+<td>session_id</td>
+<td>TEXT</td>
+<td>NOT NULL</td>
+<td>—</td>
+<td>宿主或引擎会话身份。</td>
+</tr>
+<tr>
+<td>qa_id</td>
+<td>TEXT</td>
+<td>NOT NULL</td>
+<td>—</td>
+<td>问答条目的引擎身份。</td>
+</tr>
+<tr>
+<td>payload</td>
+<td>JSON</td>
+<td>NOT NULL</td>
+<td>—</td>
+<td>引擎序列化的原始条目。</td>
+</tr>
+<tr>
+<td>created_at</td>
+<td>DATETIME</td>
+<td>NOT NULL</td>
+<td>CURRENT_TIMESTAMP</td>
+<td>创建时间。</td>
+</tr>
+<tr>
+<td>expires_at</td>
+<td>DATETIME</td>
+<td>—</td>
+<td>—</td>
+<td>可为空的过期时间，读取时过滤过期行。</td>
+</tr></tbody>
+</table>
+</div>
+<details>
+<summary>建表 SQL 与显式索引<small>日常库实际 DDL</small></summary>
+<div class="fold">
+<pre><code data-lang="sql">CREATE TABLE cache_qa_entries (
+	seq INTEGER NOT NULL,
+	user_id TEXT NOT NULL,
+	session_id TEXT NOT NULL,
+	qa_id TEXT NOT NULL,
+	payload JSON NOT NULL,
+	created_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL,
+	expires_at DATETIME,
+	PRIMARY KEY (seq),
+	CONSTRAINT uq_cache_qa_entry UNIQUE (user_id, session_id, qa_id)
+);
+CREATE INDEX idx_cache_qa_expires ON cache_qa_entries (expires_at) WHERE expires_at IS NOT NULL;
+CREATE INDEX idx_cache_qa_session ON cache_qa_entries (user_id, session_id, seq);</code></pre>
+</div>
+</details>
+</div>
+</details>
+<details>
+<summary>cache_trace_entries<small>Cognee cache.db · 一条工具轨迹</small></summary>
+<div class="fold">
+<div class="scroll">
+<table>
+<thead>
+<tr>
+<th>字段</th>
+<th>类型</th>
+<th>键 / 显式约束</th>
+<th>默认值</th>
+<th>含义</th>
+</tr></thead>
+<tbody>
+<tr>
+<td>seq</td>
+<td>INTEGER</td>
+<td>PK 1 NOT NULL</td>
+<td>—</td>
+<td>该缓存表的顺序主键。</td>
+</tr>
+<tr>
+<td>user_id</td>
+<td>TEXT</td>
+<td>NOT NULL</td>
+<td>—</td>
+<td>主体身份。具体取值由所在表及写入路径决定。</td>
+</tr>
+<tr>
+<td>session_id</td>
+<td>TEXT</td>
+<td>NOT NULL</td>
+<td>—</td>
+<td>宿主或引擎会话身份。</td>
+</tr>
+<tr>
+<td>payload</td>
+<td>JSON</td>
+<td>NOT NULL</td>
+<td>—</td>
+<td>引擎序列化的原始条目。</td>
+</tr>
+<tr>
+<td>created_at</td>
+<td>DATETIME</td>
+<td>NOT NULL</td>
+<td>CURRENT_TIMESTAMP</td>
+<td>创建时间。</td>
+</tr>
+<tr>
+<td>expires_at</td>
+<td>DATETIME</td>
+<td>—</td>
+<td>—</td>
+<td>可为空的过期时间，读取时过滤过期行。</td>
+</tr></tbody>
+</table>
+</div>
+<details>
+<summary>建表 SQL 与显式索引<small>日常库实际 DDL</small></summary>
+<div class="fold">
+<pre><code data-lang="sql">CREATE TABLE cache_trace_entries (
+	seq INTEGER NOT NULL,
+	user_id TEXT NOT NULL,
+	session_id TEXT NOT NULL,
+	payload JSON NOT NULL,
+	created_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL,
+	expires_at DATETIME,
+	PRIMARY KEY (seq)
+);
+CREATE INDEX idx_cache_trace_expires ON cache_trace_entries (expires_at) WHERE expires_at IS NOT NULL;
+CREATE INDEX idx_cache_trace_session ON cache_trace_entries (user_id, session_id, seq);</code></pre>
+</div>
+</details>
+</div>
+</details>
+<details>
+<summary>归属、投影和引擎文档表<small>8 张配套表的原始 DDL</small></summary>
+<div class="fold">
+<details>
+<summary>projects<small>项目、数据集与自动采集策略版本</small></summary>
+<div class="fold">
+<details>
+<summary>建表 SQL 与显式索引<small>日常库实际 DDL</small></summary>
+<div class="fold">
+<pre><code data-lang="sql">CREATE TABLE projects (
+ id TEXT PRIMARY KEY, name TEXT NOT NULL, dataset_id TEXT NOT NULL DEFAULT &#x27;&#x27;, dataset_name TEXT NOT NULL DEFAULT &#x27;&#x27;,
+ code_dataset_id TEXT NOT NULL DEFAULT &#x27;&#x27;, code_enabled INTEGER NOT NULL DEFAULT 0, code_configured INTEGER NOT NULL DEFAULT 0,
+ auto_capture INTEGER NOT NULL DEFAULT 1, auto_capture_version INTEGER NOT NULL DEFAULT 1, auto_capture_updated_at TEXT NOT NULL DEFAULT &#x27;&#x27;,
+ source TEXT NOT NULL DEFAULT &#x27;&#x27;, status TEXT NOT NULL DEFAULT &#x27;&#x27;, desired_revision INTEGER NOT NULL DEFAULT 0,
+ operation_id TEXT NOT NULL DEFAULT &#x27;&#x27;, import_acl INTEGER NOT NULL DEFAULT 0, tool_graph_json TEXT NOT NULL DEFAULT &#x27;{}&#x27;,
+ applied_json TEXT NOT NULL DEFAULT &#x27;{}&#x27;, extra_json TEXT NOT NULL DEFAULT &#x27;{}&#x27;
+, auto_capture_reason TEXT NOT NULL DEFAULT &#x27;&#x27;, auto_capture_actor TEXT NOT NULL DEFAULT &#x27;&#x27;);
+</code></pre>
+</div>
+</details>
+</div>
+</details>
+<details>
+<summary>session_bindings<small>宿主会话到项目的归属</small></summary>
+<div class="fold">
+<details>
+<summary>建表 SQL 与显式索引<small>日常库实际 DDL</small></summary>
+<div class="fold">
+<pre><code data-lang="sql">CREATE TABLE session_bindings (
+ session_key TEXT PRIMARY KEY, project_id TEXT NOT NULL, updated_at REAL NOT NULL
+);
+CREATE INDEX idx_session_bindings_project ON session_bindings(project_id);</code></pre>
+</div>
+</details>
+</div>
+</details>
+<details>
+<summary>session_relations<small>父子会话关系</small></summary>
+<div class="fold">
+<details>
+<summary>建表 SQL 与显式索引<small>日常库实际 DDL</small></summary>
+<div class="fold">
+<pre><code data-lang="sql">CREATE TABLE session_relations (
+ dataset_id TEXT NOT NULL, session_id TEXT NOT NULL, parent_session_id TEXT NOT NULL DEFAULT &#x27;&#x27;,
+ root_session_id TEXT NOT NULL DEFAULT &#x27;&#x27;, subagent_role TEXT NOT NULL DEFAULT &#x27;&#x27;, updated_at TEXT NOT NULL DEFAULT &#x27;&#x27;,
+ PRIMARY KEY(dataset_id,session_id)
+);
+CREATE INDEX idx_session_relations_parent ON session_relations(dataset_id,parent_session_id);</code></pre>
+</div>
+</details>
+</div>
+</details>
+<details>
+<summary>catalog_sessions<small>按 dataset_id + user_id + session_id 投影会话</small></summary>
+<div class="fold">
+<details>
+<summary>建表 SQL 与显式索引<small>日常库实际 DDL</small></summary>
+<div class="fold">
+<pre><code data-lang="sql">CREATE TABLE catalog_sessions (
+ dataset_id TEXT NOT NULL, user_id TEXT NOT NULL DEFAULT &#x27;&#x27;, session_id TEXT NOT NULL,
+ agent_id TEXT NOT NULL DEFAULT &#x27;&#x27;, status TEXT NOT NULL DEFAULT &#x27;&#x27;, started_at TEXT NOT NULL DEFAULT &#x27;&#x27;,
+ last_activity_at TEXT NOT NULL DEFAULT &#x27;&#x27;, sort_ts_desc_key INTEGER NOT NULL DEFAULT 0,
+ parent_session_id TEXT NOT NULL DEFAULT &#x27;&#x27;, root_session_id TEXT NOT NULL DEFAULT &#x27;&#x27;, subagent_role TEXT NOT NULL DEFAULT &#x27;&#x27;,
+ nesting_depth INTEGER NOT NULL DEFAULT 0, is_top_level INTEGER NOT NULL DEFAULT 1 CHECK(is_top_level IN (0,1)),
+ child_count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(dataset_id,user_id,session_id)
+);
+CREATE INDEX idx_catalog_sessions_dataset_session ON catalog_sessions(dataset_id,session_id,sort_ts_desc_key,user_id,agent_id);
+CREATE INDEX idx_catalog_sessions_page ON catalog_sessions(dataset_id,sort_ts_desc_key,user_id,session_id);</code></pre>
+</div>
+</details>
+</div>
+</details>
+<details>
+<summary>catalog_docs<small>按 dataset_id + doc_id 投影目录文档</small></summary>
+<div class="fold">
+<details>
+<summary>建表 SQL 与显式索引<small>日常库实际 DDL</small></summary>
+<div class="fold">
+<pre><code data-lang="sql">CREATE TABLE catalog_docs (
+ dataset_id TEXT NOT NULL, doc_id TEXT NOT NULL, cognee_rowid INTEGER NOT NULL DEFAULT 0,
+ kind TEXT NOT NULL CHECK(kind IN (&#x27;knowledge&#x27;,&#x27;common&#x27;,&#x27;raw_doc&#x27;)),
+ is_knowledge INTEGER NOT NULL CHECK(is_knowledge IN (0,1)),
+ common_category TEXT NOT NULL DEFAULT &#x27;&#x27; CHECK(common_category IN (&#x27;&#x27;,&#x27;preference&#x27;,&#x27;experience&#x27;)),
+ lesson_type TEXT NOT NULL DEFAULT &#x27;&#x27;, state_key TEXT NOT NULL DEFAULT &#x27;&#x27;, category TEXT NOT NULL DEFAULT &#x27;&#x27;,
+ session_id TEXT NOT NULL DEFAULT &#x27;&#x27;, doc_name TEXT NOT NULL DEFAULT &#x27;&#x27;, doc_label TEXT NOT NULL DEFAULT &#x27;&#x27;,
+ raw_data_location TEXT NOT NULL DEFAULT &#x27;&#x27;, content_hash TEXT NOT NULL DEFAULT &#x27;&#x27;, created_at_raw TEXT NOT NULL DEFAULT &#x27;&#x27;,
+ created_at_ns TEXT NOT NULL DEFAULT &#x27;&#x27;, created_at_invalid INTEGER NOT NULL DEFAULT 0 CHECK(created_at_invalid IN (0,1)),
+ updated_at_ns TEXT NOT NULL DEFAULT &#x27;&#x27;, effective_date TEXT NOT NULL DEFAULT &#x27;&#x27;, effective_date_source TEXT NOT NULL DEFAULT &#x27;&#x27;,
+ day_desc_key INTEGER NOT NULL DEFAULT 0, sort_ts_desc_key INTEGER NOT NULL DEFAULT 0, recall_count INTEGER NOT NULL DEFAULT 0,
+ recall_desc_key INTEGER NOT NULL DEFAULT 0, pipeline_status TEXT NOT NULL DEFAULT &#x27;&#x27;, source_updated_at TEXT NOT NULL DEFAULT &#x27;&#x27;,
+ doc_seq INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(dataset_id,doc_id)
+);
+CREATE INDEX idx_catalog_docs_common_page ON catalog_docs(dataset_id,kind,common_category,sort_ts_desc_key,doc_id);
+CREATE INDEX idx_catalog_docs_knowledge_page ON catalog_docs(dataset_id,kind,day_desc_key,doc_id);
+CREATE INDEX idx_catalog_docs_knowledge_page_ts ON catalog_docs(dataset_id,kind,day_desc_key,sort_ts_desc_key,doc_id);
+CREATE INDEX idx_catalog_docs_knowledge_recall ON catalog_docs(dataset_id,kind,recall_desc_key,day_desc_key,doc_id);
+CREATE INDEX idx_catalog_docs_raw_page ON catalog_docs(dataset_id,kind,sort_ts_desc_key,doc_id);
+CREATE INDEX idx_catalog_docs_unread ON catalog_docs(dataset_id,is_knowledge,created_at_invalid,created_at_ns,doc_id);</code></pre>
+</div>
+</details>
+</div>
+</details>
+<details>
+<summary>catalog_sync_state<small>按数据集记录目录版本与计数</small></summary>
+<div class="fold">
+<details>
+<summary>建表 SQL 与显式索引<small>日常库实际 DDL</small></summary>
+<div class="fold">
+<pre><code data-lang="sql">CREATE TABLE catalog_sync_state (
+ dataset_id TEXT PRIMARY KEY, dataset_hex TEXT NOT NULL DEFAULT &#x27;&#x27;, doc_count INTEGER NOT NULL DEFAULT 0,
+ max_rowid INTEGER NOT NULL DEFAULT 0, sum_rowid INTEGER NOT NULL DEFAULT 0, max_updated_at TEXT NOT NULL DEFAULT &#x27;&#x27;,
+ id_checksum INTEGER NOT NULL DEFAULT 0, data_hash TEXT NOT NULL DEFAULT &#x27;&#x27;, knowledge_count INTEGER NOT NULL DEFAULT 0,
+ raw_doc_count INTEGER NOT NULL DEFAULT 0, common_count INTEGER NOT NULL DEFAULT 0, session_count INTEGER NOT NULL DEFAULT 0,
+ session_sig TEXT NOT NULL DEFAULT &#x27;&#x27;, catalog_version TEXT NOT NULL DEFAULT &#x27;&#x27;, synced_at TEXT NOT NULL DEFAULT &#x27;&#x27;
+);
+</code></pre>
+</div>
+</details>
+</div>
+</details>
+<details>
+<summary>data<small>Cognee cognee_db · 文档元数据及原文位置</small></summary>
+<div class="fold">
+<details>
+<summary>建表 SQL 与显式索引<small>日常库实际 DDL</small></summary>
+<div class="fold">
+<pre><code data-lang="sql">CREATE TABLE data (
+	id CHAR(32) NOT NULL,
+	label VARCHAR,
+	name VARCHAR,
+	extension VARCHAR,
+	mime_type VARCHAR,
+	original_extension VARCHAR,
+	original_mime_type VARCHAR,
+	loader_engine VARCHAR,
+	raw_data_location VARCHAR,
+	original_data_location VARCHAR,
+	owner_id CHAR(32),
+	tenant_id CHAR(32),
+	dataset_id CHAR(32),
+	legacy_id CHAR(32),
+	content_hash VARCHAR,
+	raw_content_hash VARCHAR,
+	external_metadata JSON,
+	system_metadata JSON,
+	node_set JSON,
+	pipeline_status JSON,
+	token_count INTEGER,
+	data_size INTEGER,
+	created_at DATETIME,
+	updated_at DATETIME,
+	last_accessed DATETIME,
+	importance_weight FLOAT,
+	PRIMARY KEY (id)
+);
+CREATE INDEX data_dataset_content_lookup ON data (dataset_id, owner_id, content_hash);
+CREATE INDEX ix_data_dataset_created ON data (dataset_id, created_at DESC, id);
+CREATE INDEX ix_data_dataset_id ON data (dataset_id);
+CREATE INDEX ix_data_legacy_id ON data (legacy_id);
+CREATE INDEX ix_data_owner_id ON data (owner_id);
+CREATE INDEX ix_data_tenant_id ON data (tenant_id);</code></pre>
+</div>
+</details>
+</div>
+</details>
+<details>
+<summary>session_records<small>Cognee cognee_db · 会话注册与活动</small></summary>
+<div class="fold">
+<details>
+<summary>建表 SQL 与显式索引<small>日常库实际 DDL</small></summary>
+<div class="fold">
+<pre><code data-lang="sql">CREATE TABLE session_records (
+	session_id VARCHAR NOT NULL,
+	user_id CHAR(32) NOT NULL,
+	dataset_id CHAR(32),
+	status VARCHAR NOT NULL,
+	started_at DATETIME NOT NULL,
+	last_activity_at DATETIME NOT NULL,
+	ended_at DATETIME,
+	tokens_in INTEGER NOT NULL,
+	tokens_out INTEGER NOT NULL,
+	cost_usd FLOAT NOT NULL,
+	error_count INTEGER NOT NULL,
+	last_model TEXT, agent_id VARCHAR, embedding_tokens INTEGER DEFAULT &#x27;0&#x27; NOT NULL, embedding_cost_usd FLOAT DEFAULT &#x27;0&#x27; NOT NULL,
+	PRIMARY KEY (session_id, user_id)
+);
+CREATE INDEX ix_session_records_agent_id ON session_records (agent_id);
+CREATE INDEX ix_session_records_dataset_id ON session_records (dataset_id);
+CREATE INDEX ix_session_records_last_activity_at ON session_records (last_activity_at);
+CREATE INDEX ix_session_records_status ON session_records (status);
+CREATE INDEX ix_session_records_user_id ON session_records (user_id);</code></pre>
+</div>
+</details>
+</div>
+</details>
+</div>
+</details>
+<p class="sources"><a href="../../core/domain/capture.go">回执、收件箱与 flush</a> · <a href="../../core/domain/catalog.go">目录及发布状态</a> · <a href="../../core/domain/capture_filter.go">过滤事件</a> · <a href="../../core/domain/migrate_legacy_readers.go">旧回执导入</a> · <a href="../../core/engine/cognee/cache.go">缓存读取</a> · <a href="../../core/gateway/raw_records.go">会话归属核对</a></p>
+</section>
+<section id="messages">
+<h2>消息结构</h2>
+<p class="lead">同一轮示意问答依次出现在接入请求、收件箱 JSON 和引擎请求中。会话、项目和正文均为合成示例，K₁ 和 K₂ 是根据示例字段实际计算的哈希。</p>
+<h3>消息身份如何传递</h3>
+<div class="scroll">
+<table>
+<thead>
+<tr>
+<th>字段</th>
+<th>示例 / 生成规则</th>
+<th>用途</th>
+</tr></thead>
+<tbody>
+<tr>
+<td>session_id / message_id</td>
+<td>session-17 / turn-03</td>
+<td>分别标识会话、该会话中的一次来源输入，单独的 turn_id 不能唯一表示跨宿主的所有消息。</td>
+</tr>
+<tr>
+<td>capture_key（K₁）</td>
+<td>H([agent, dataset, receiptUser, session, message, kind])</td>
+<td>Hook 默认的采集身份。显式请求键存在时改用 H([agent, dataset, requestKey])。</td>
+</tr>
+<tr>
+<td>payload_sha256</td>
+<td>对归一化 inboxPayload 取 SHA-256</td>
+<td>验证同一身份下的载荷。网关在派生引擎幂等键和自动补入 QA 来源日期之前计算这个摘要。</td>
+</tr>
+<tr>
+<td>id / idempotency_key（K₂）</td>
+<td>H([agent, dataset, K₁])</td>
+<td>自动 Hook 路径在这两个位置使用同一个派生值。前者用于认领 inbox，后者用于引擎重放去重。</td>
+</tr>
+<tr>
+<td>entry_id（E）</td>
+<td>由引擎成功写入后返回</td>
+<td>QA 对应引擎问答身份；trace 也有返回身份，官方缓存表没有独立的 trace_id 列。</td>
+</tr>
+<tr>
+<td>session_flush_jobs.id</td>
+<td>数据库内初次插入时生成 flush:…</td>
+<td>同一 (dataset_id, session_id) 的多次触发复用同一会话作业。</td>
+</tr></tbody>
+</table>
+</div>
+<p class="note">H 是紧凑 JSON 字符串数组的 SHA-256 十六进制值。示例使用默认自动 Hook。MCP 显式保存采用自己的幂等键与任务 ID 派生规则，同样进入事务准入。</p>
+<h3>同一条问答的六种表示</h3>
+<details open>
+<summary>① 宿主 → 网关<small>POST /ingest · 自动问答</small></summary>
+<div class="fold">
+<pre><code data-lang="json">{
+  &quot;project_id&quot;: &quot;project-demo&quot;,
+  &quot;workspace&quot;: &quot;/example/demo&quot;,
+  &quot;session_id&quot;: &quot;session-17&quot;,
+  &quot;turn_id&quot;: &quot;turn-03&quot;,
+  &quot;message_id&quot;: &quot;turn-03&quot;,
+  &quot;host&quot;: &quot;codex&quot;,
+  &quot;kind&quot;: &quot;capture_qa&quot;,
+  &quot;content&quot;: {
+    &quot;question&quot;: &quot;这个项目用什么命令跑测试？&quot;,
+    &quot;answer&quot;: &quot;使用 go test ./...。&quot;,
+    &quot;time&quot;: &quot;2026-11-30T00:10:00+08:00&quot;,
+    &quot;context&quot;: {
+      &quot;date&quot;: &quot;2026-11-30&quot;
+    }
+  }
+}</code></pre>
+<p>认证身份由请求凭据解析。这里假设登记的 Agent 为 agent-demo、principal 为 user-demo，项目通过归属与权限检查。turn_id 用于问答配对，message_id 参与消息身份判定。凭据省略。</p>
+</div>
+</details>
+<details>
+<summary>② 网关 → 收件箱<small>capture_inbox.payload_json</small></summary>
+<div class="fold">
+<pre><code data-lang="json">{
+  &quot;content&quot;: {
+    &quot;question&quot;: &quot;这个项目用什么命令跑测试？&quot;,
+    &quot;answer&quot;: &quot;使用 go test ./...。&quot;,
+    &quot;time&quot;: &quot;2026-11-30T00:10:00+08:00&quot;,
+    &quot;context&quot;: {
+      &quot;date&quot;: &quot;2026-11-30&quot;
+    }
+  },
+  &quot;source_meta&quot;: {
+    &quot;session_id&quot;: &quot;session-17&quot;,
+    &quot;context_date&quot;: &quot;2026-11-30&quot;
+  },
+  &quot;user_id&quot;: &quot;user-demo&quot;,
+  &quot;extract_mode&quot;: &quot;default&quot;,
+  &quot;idempotency_key&quot;: &quot;9fb7cffeba8ce2f389e81faf3572d573253e13b7e0ba06baecf945fd0940a7cc&quot;
+}</code></pre>
+<p>project_id、dataset_id、agent_id、session_id、message_id、capture_key、kind、status 是表列。执行器所需的内容、来源和幂等键在 JSON 里。自动 Hook 由网关指定引擎 owner 范围，engine_user_id 为空时从 JSON 省略。</p>
+</div>
+</details>
+<details>
+<summary>③ 网关 → 宿主<small>新接收 HTTP 202</small></summary>
+<div class="fold">
+<pre><code data-lang="json">{
+  &quot;ok&quot;: true,
+  &quot;accepted&quot;: true,
+  &quot;capture_key&quot;: &quot;590de4f8c24cb36fcdb275124b77abd986dbe45205b65f2f8693b3c980db9d2d&quot;,
+  &quot;project_id&quot;: &quot;project-demo&quot;,
+  &quot;dataset_id&quot;: &quot;82b3ee27-1779-4700-9a78-459e269bfd30&quot;,
+  &quot;inbox_id&quot;: &quot;9fb7cffeba8ce2f389e81faf3572d573253e13b7e0ba06baecf945fd0940a7cc&quot;,
+  &quot;status&quot;: &quot;pending&quot;,
+  &quot;deduplicated&quot;: false
+}</code></pre>
+<p>两行都已持久化。相同材料重放走 HTTP 200，携带 deduplicated=true，返回找到的原任务状态。旧 saved 回执没有 inbox 行时可只返回回执状态。相同键但身份范围或载荷摘要不同返回 409 capture_conflict。</p>
+</div>
+</details>
+<details>
+<summary>④ worker → 引擎 → worker<small>POST /internal/v1/ingest</small></summary>
+<div class="fold">
+<pre><code data-lang="json">{
+  &quot;scope&quot;: {
+    &quot;dataset_id&quot;: &quot;82b3ee27-1779-4700-9a78-459e269bfd30&quot;
+  },
+  &quot;kind&quot;: &quot;capture_qa&quot;,
+  &quot;idempotency_key&quot;: &quot;9fb7cffeba8ce2f389e81faf3572d573253e13b7e0ba06baecf945fd0940a7cc&quot;,
+  &quot;content&quot;: {
+    &quot;question&quot;: &quot;这个项目用什么命令跑测试？&quot;,
+    &quot;answer&quot;: &quot;使用 go test ./...。&quot;,
+    &quot;time&quot;: &quot;2026-11-30T00:10:00+08:00&quot;,
+    &quot;context&quot;: {
+      &quot;date&quot;: &quot;2026-11-30&quot;
+    }
+  },
+  &quot;source_meta&quot;: {
+    &quot;session_id&quot;: &quot;session-17&quot;,
+    &quot;context_date&quot;: &quot;2026-11-30&quot;
+  }
+}</code></pre>
+<p>下方只列引擎返回的关键字段。worker 取得条目 ID 后，将 capture_receipts.status 更新为 saved。两次写入分属不同数据库。</p>
+<pre><code data-lang="json">{
+  &quot;ok&quot;: true,
+  &quot;entry_id&quot;: &quot;5b5793db-af22-42d1-9b11-2b3ef2a13037&quot;,
+  &quot;document_id&quot;: null,
+  &quot;deduplicated&quot;: false
+}</code></pre>
+</div>
+</details>
+<details>
+<summary>⑤ worker → 引擎<small>POST /internal/v1/extract · 会话批次</small></summary>
+<div class="fold">
+<pre><code data-lang="json">{
+  &quot;scope&quot;: {
+    &quot;dataset_id&quot;: &quot;82b3ee27-1779-4700-9a78-459e269bfd30&quot;
+  },
+  &quot;doc_ids&quot;: null,
+  &quot;session_ids&quot;: [
+    &quot;session-17&quot;
+  ],
+  &quot;expected_model_digest&quot;: &quot;example-model-digest&quot;,
+  &quot;output_language&quot;: &quot;zh&quot;,
+  &quot;mode&quot;: &quot;sessions&quot;
+}</code></pre>
+<p>示意中的模型摘要和输出语言来自运行配置。这里传 session_ids。一批里可能有多条已采集问答，因此不会把当前消息的 entry_id 当成待提炼文档 ID。</p>
+</div>
+</details>
+<details>
+<summary>⑥ 网关 → 项目页<small>GET /api/projects/{id} · 状态字段节选</small></summary>
+<div class="fold">
+<pre><code data-lang="json">{
+  &quot;id&quot;: &quot;project-demo&quot;,
+  &quot;dataset_id&quot;: &quot;82b3ee27-1779-4700-9a78-459e269bfd30&quot;,
+  &quot;auto_capture&quot;: true,
+  &quot;inbox_pending&quot;: 5,
+  &quot;inbox_processing&quot;: 1,
+  &quot;inbox_failed&quot;: 0,
+  &quot;inbox&quot;: {
+    &quot;pending&quot;: 5,
+    &quot;processing&quot;: 1,
+    &quot;failed&quot;: 0
+  }
+}</code></pre>
+<p>这是独立的项目快照示例。头部兼容字段与嵌套 inbox 都携带合计。它没有把 pending 拆成逐条收件任务和按会话的提炼作业；零值的目录发布字段可省略。</p>
+</div>
+</details>
+<h3>三种材料的正文结构</h3>
+<div class="scroll">
+<table>
+<thead>
+<tr>
+<th>kind</th>
+<th>content 的形状</th>
+<th>默认执行路径</th>
+</tr></thead>
+<tbody>
+<tr>
+<td>capture_qa</td>
+<td>对象。question、answer，可附 time、prompt_time、context。</td>
+<td>保存 QA。符合自动采集条件时排入会话合并提炼。</td>
+</tr>
+<tr>
+<td>capture_trace</td>
+<td>对象。origin_function、method_params、method_return_value、status、time。</td>
+<td>保存 trace，刷新会话目录。默认的单条工具记录路径不调用提炼模型。</td>
+</tr>
+<tr>
+<td>document</td>
+<td>文本或对象。引擎将对象序列化为文档正文。</td>
+<td>调用 add，拿 document_id，按 doc_ids 提炼文档。</td>
+</tr></tbody>
+</table>
+</div>
+<details>
+<summary>查看工具记录和文档示例<small>两种不同的 content</small></summary>
+<div class="fold">
+<pre><code data-lang="json">{
+  &quot;kind&quot;: &quot;capture_trace&quot;,
+  &quot;message_id&quot;: &quot;tool:call-7&quot;,
+  &quot;content&quot;: {
+    &quot;origin_function&quot;: &quot;read_file&quot;,
+    &quot;method_params&quot;: {
+      &quot;path&quot;: &quot;README.md&quot;
+    },
+    &quot;method_return_value&quot;: &quot;测试命令见说明。&quot;,
+    &quot;status&quot;: &quot;success&quot;,
+    &quot;time&quot;: &quot;2026-11-30T00:09:00+08:00&quot;
+  }
+}</code></pre>
+<pre><code data-lang="json">{
+  &quot;kind&quot;: &quot;document&quot;,
+  &quot;message_id&quot;: &quot;doc-01&quot;,
+  &quot;content&quot;: &quot;项目测试命令为 go test ./...。&quot;
+}</code></pre>
+<p>这里只展示变化字段，其余作用域字段沿用第一份请求。工具的 content.status 记录工具自身是否成功，capture_inbox.status 则记录 Memlane 是否处理完这条材料。</p>
+</div>
+</details>
+<h3>入口回执如何解释</h3>
+<div class="scroll">
+<table>
+<thead>
+<tr>
+<th>入口结果</th>
+<th>关键字段 / 错误码</th>
+<th>本次持久影响</th>
+</tr></thead>
+<tbody>
+<tr>
+<td>202 首次接收</td>
+<td>accepted=true, deduplicated=false, inbox_id</td>
+<td>回执与任务已提交；引擎写入和提炼在后面。</td>
+</tr>
+<tr>
+<td>200 重放</td>
+<td>deduplicated=true, status</td>
+<td>核对原回执和任务。存量 pending 回执缺任务时有专门兼容路径。</td>
+</tr>
+<tr>
+<td>200 被规则拦截</td>
+<td>accepted=false, filtered=true, filter_id</td>
+<td>新建过滤事件。</td>
+</tr>
+<tr>
+<td>200 问题未配对</td>
+<td>accepted=false, status=skipped_missing_question</td>
+<td>未产生这次的回执、收件项和过滤行。</td>
+</tr>
+<tr>
+<td>403 / 409 / 507</td>
+<td>capture_paused（或权限错误） / capture_conflict / inbox_capacity_exceeded</td>
+<td>当前请求被拒。若已有相同键的历史条目，保留此前状态。</td>
+</tr></tbody>
+</table>
+</div>
+<p class="sources"><a href="../../core/gateway/hooks.go">captureRequest / inboxPayload / 键派生</a> · <a href="../../core/gateway/mcp/tools.go">MCP 幂等键</a> · <a href="../../core/engine/engine.go">Ingest / Extract 类型</a> · <a href="../../core/engine/cognee/adapter.go">引擎适配</a> · <a href="../../engines/cognee/engine_api.py">引擎回执</a> · <a href="../../core/gateway/capture_filter.go">过滤回执</a></p>
+</section>
+<section id="sequence"><h2>当前实现的时序图</h2><p class="lead">一轮问答先成为收件项，多轮问答可以并入同一个会话作业。前面三幅图分别从 HTTP 请求、收件项认领、会话作业认领开始。</p><p><a href="#seq-main">接收问答</a> · <a href="#seq-save">保存原文</a> · <a href="#seq-flush">提炼会话</a> · <a href="#seq-recover">中断恢复</a> · <a href="#seq-reading">读取状态</a></p><p class="note"><strong>worker 在哪里？</strong> Go 网关启动时创建后台循环，标准 daemon 配置为 4 个。每个循环主动从业务库认领可执行的任务，空闲时等待唤醒信号或定时轮询。同一轮问答的保存与后续提炼可以由不同循环完成。</p><p class="sources">实心箭头表示调用，绿色虚线表示返回，棕色空心箭头表示异步信号或启动。par 框内的分支可以交错，alt 框按方括号中的条件择一。各图只绘与该场景相关的交互。 <a href="../../cmd/memlane/daemon.go">daemon 配置</a> · <a href="../../core/gateway/server.go">网关启动</a> · <a href="../../core/gateway/inbox_worker.go">后台循环</a></p><article id="seq-main" class="seq-case">
+<h3>宿主入队与后台认领怎样交接</h3><p>以 Codex Stop 已取得完整问答、项目允许采集且这次首次入队为例。图从宿主适配命令开始，HTTP 响应交给这个命令，Codex 收到的 Hook 标准输出是 <code>{}</code>。</p>
+<div class="figure"><div class="canvas"><svg xmlns="http://www.w3.org/2000/svg" id="fig-main" width="1140" height="693" viewBox="0 0 1140 693" role="img" aria-labelledby="title-main desc-main"><title id="title-main">宿主入队与后台认领怎样交接</title><desc id="desc-main">以 Codex Stop 已取得完整问答、项目允许采集且这次首次入队为例。图从宿主适配命令开始，HTTP 响应交给这个命令，Codex 收到的 Hook 标准输出是 &lt;code&gt;{}&lt;/code&gt;。</desc><defs>
+<marker id="main-call" markerWidth="9" markerHeight="9" refX="9" refY="5" viewBox="0 0 10 10" orient="auto"><path d="M1 1 L9 5 L1 9 Z" fill="#234c68"/></marker>
+<marker id="main-return" markerWidth="9" markerHeight="9" refX="9" refY="5" viewBox="0 0 10 10" orient="auto"><path d="M1 1 L9 5 L1 9" fill="none" stroke="#17695d" stroke-width="1.5"/></marker>
+<marker id="main-signal" markerWidth="9" markerHeight="9" refX="9" refY="5" viewBox="0 0 10 10" orient="auto"><path d="M1 1 L9 5 L1 9" fill="none" stroke="#8c501d" stroke-width="1.5"/></marker>
+</defs>
+<rect x="0" y="0" width="1140" height="693" rx="0" fill="#fff" stroke="none"/>
+<text x="143" y="23" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="14" font-weight="600" fill="#4d655f">宿主侧命令</text>
+<path d="M27 36 v-4 H259 v4" fill="none" stroke="#a9bcb5" stroke-width="1.3"/>
+<text x="570" y="23" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="14" font-weight="600" fill="#4d655f">同一个 memlane daemon 进程</text>
+<path d="M312 36 v-4 H828 v4" fill="none" stroke="#a9bcb5" stroke-width="1.3"/>
+<text x="997" y="23" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="14" font-weight="600" fill="#4d655f">Memlane 持久存储</text>
+<path d="M881 36 v-4 H1113 v4" fill="none" stroke="#a9bcb5" stroke-width="1.3"/>
+<rect x="17" y="402" width="1106" height="264" rx="2" fill="none" stroke="#91a7a1"/>
+<path d="M143 92 V677" stroke="#a3b4b9" stroke-width="1.4" stroke-dasharray="5 6"/>
+<rect x="29" y="42" width="228" height="50" rx="5" fill="#f1f6f4" stroke="#b8cac3"/>
+<text x="143" y="64" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="19" font-weight="650" fill="#203846">Codex Stop Hook</text>
+<text x="143" y="83" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="13" font-weight="480" fill="#4e6566">memlane hook</text>
+<path d="M428 92 V677" stroke="#a3b4b9" stroke-width="1.4" stroke-dasharray="5 6"/>
+<rect x="314" y="42" width="228" height="50" rx="5" fill="#f1f6f4" stroke="#b8cac3"/>
+<text x="428" y="64" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="19" font-weight="650" fill="#203846">采集请求处理</text>
+<text x="428" y="83" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="13" font-weight="480" fill="#4e6566">/ingest handler</text>
+<path d="M712 92 V677" stroke="#a3b4b9" stroke-width="1.4" stroke-dasharray="5 6"/>
+<rect x="598" y="42" width="228" height="50" rx="5" fill="#f1f6f4" stroke="#b8cac3"/>
+<text x="712" y="64" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="19" font-weight="650" fill="#203846">后台执行池</text>
+<text x="712" y="83" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="13" font-weight="480" fill="#4e6566">InboxWorker · wake / runLoop</text>
+<path d="M997 92 V677" stroke="#a3b4b9" stroke-width="1.4" stroke-dasharray="5 6"/>
+<rect x="883" y="42" width="228" height="50" rx="5" fill="#f1f6f4" stroke="#b8cac3"/>
+<text x="997" y="64" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="19" font-weight="650" fill="#203846">业务库</text>
+<text x="997" y="83" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="13" font-weight="480" fill="#4e6566">memlane.sqlite3</text>
+<path d="M144 133 H426" fill="none" stroke="#234c68" stroke-width="2" marker-end="url(#main-call)"/>
+<text x="285.5" y="124" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#234c68" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">POST /ingest · 问题与回答</text>
+<path d="M429 182 H995" fill="none" stroke="#234c68" stroke-width="2" marker-end="url(#main-call)"/>
+<text x="712.5" y="173" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#234c68" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">查询项目归属、权限与采集策略</text>
+<path d="M996 231 H430" fill="none" stroke="#17695d" stroke-width="2" marker-end="url(#main-return)" stroke-dasharray="7 5"/>
+<text x="712.5" y="222" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#17695d" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">准入所需的项目与策略数据</text>
+<path d="M428 268 h37 v19 h-35" fill="none" stroke="#234c68" stroke-width="2" marker-end="url(#main-call)"/>
+<text x="476" y="283" text-anchor="start" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#234c68" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">检查请求与过滤规则</text>
+<path d="M429 329 H995" fill="none" stroke="#234c68" stroke-width="2" marker-end="url(#main-call)"/>
+<text x="712.5" y="320" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#234c68" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">首次接收：同一事务写回执、收件项及会话绑定</text>
+<path d="M996 378 H430" fill="none" stroke="#17695d" stroke-width="2" marker-end="url(#main-return)" stroke-dasharray="7 5"/>
+<text x="712.5" y="369" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#17695d" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">事务已提交，返回入队结果</text>
+<rect x="17" y="402" width="60" height="24" rx="2" fill="#e8efed" stroke="#91a7a1"/>
+<text x="47" y="419" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="14" font-weight="650" fill="#34544b">par</text>
+<text x="88" y="420" text-anchor="start" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="15" font-weight="620" fill="#405d54" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">[请求处理继续返回]</text>
+<path d="M429 462 H710" fill="none" stroke="#8c501d" stroke-width="2" marker-end="url(#main-signal)"/>
+<text x="570" y="453" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#8c501d" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">Notify() 尝试写入空信号</text>
+<path d="M427 511 H145" fill="none" stroke="#17695d" stroke-width="2" marker-end="url(#main-return)" stroke-dasharray="7 5"/>
+<text x="285.5" y="502" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#17695d" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">202 · accepted，包含 inbox_id</text>
+<path d="M17 535 H1123" stroke="#92a6a2" stroke-dasharray="5 5" fill="none"/>
+<text x="32" y="553" text-anchor="start" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="15" font-weight="620" fill="#405d54" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">[后台循环独立推进，两个分支可交错]</text>
+<path d="M713 595 H995" fill="none" stroke="#234c68" stroke-width="2" marker-end="url(#main-call)"/>
+<text x="854.5" y="586" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#234c68" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">从 capture_inbox 认领收件项</text>
+<path d="M996 644 H714" fill="none" stroke="#17695d" stroke-width="2" marker-end="url(#main-return)" stroke-dasharray="7 5"/>
+<text x="854.5" y="635" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#17695d" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">已改为 processing，返回任务</text>
+</svg></div><button type="button" class="expand" aria-label="放大宿主入队与后台认领怎样交接">放大图 ↗</button></div>
+<p class="note"><strong>异步边界在事务提交。</strong> 首次入队同时产生 pending 回执和 pending 收件项，有显式会话时也写绑定。提交后后台就可以认领，即使 Hook 还没收到 202。唤醒通道只传空信号，任务正文留在业务库。同键、同内容的普通重发返回 200 和已有状态。</p><p class="sources"><a href="../../core/hooks/adapter.go">宿主转发</a> · <a href="../../core/gateway/hooks.go">HTTP 响应与通知</a> · <a href="../../core/domain/capture.go">入队事务</a> · <a href="../../core/gateway/inbox_worker.go">非阻塞通知</a></p></article>
+<article id="seq-save" class="seq-case">
+<h3>后台按收件项保存原文</h3><p>图中取首次保存、带会话 ID、启用会话防抖的 owner 自动问答。后台循环从 SQLite 认领任务，认领会把该收件项从 pending 改为 processing。</p>
+<div class="figure"><div class="canvas"><svg xmlns="http://www.w3.org/2000/svg" id="fig-save" width="1140" height="807" viewBox="0 0 1140 807" role="img" aria-labelledby="title-save desc-save"><title id="title-save">后台按收件项保存原文</title><desc id="desc-save">图中取首次保存、带会话 ID、启用会话防抖的 owner 自动问答。后台循环从 SQLite 认领任务，认领会把该收件项从 pending 改为 processing。</desc><defs>
+<marker id="save-call" markerWidth="9" markerHeight="9" refX="9" refY="5" viewBox="0 0 10 10" orient="auto"><path d="M1 1 L9 5 L1 9 Z" fill="#234c68"/></marker>
+<marker id="save-return" markerWidth="9" markerHeight="9" refX="9" refY="5" viewBox="0 0 10 10" orient="auto"><path d="M1 1 L9 5 L1 9" fill="none" stroke="#17695d" stroke-width="1.5"/></marker>
+<marker id="save-signal" markerWidth="9" markerHeight="9" refX="9" refY="5" viewBox="0 0 10 10" orient="auto"><path d="M1 1 L9 5 L1 9" fill="none" stroke="#8c501d" stroke-width="1.5"/></marker>
+</defs>
+<rect x="0" y="0" width="1140" height="807" rx="0" fill="#fff" stroke="none"/>
+<text x="143" y="23" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="14" font-weight="600" fill="#4d655f">memlane daemon</text>
+<path d="M27 36 v-4 H259 v4" fill="none" stroke="#a9bcb5" stroke-width="1.3"/>
+<text x="428" y="23" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="14" font-weight="600" fill="#4d655f">Memlane 持久存储</text>
+<path d="M312 36 v-4 H544 v4" fill="none" stroke="#a9bcb5" stroke-width="1.3"/>
+<text x="712" y="23" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="14" font-weight="600" fill="#4d655f">引擎子进程</text>
+<path d="M596 36 v-4 H828 v4" fill="none" stroke="#a9bcb5" stroke-width="1.3"/>
+<text x="997" y="23" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="14" font-weight="600" fill="#4d655f">Cognee 持久存储</text>
+<path d="M881 36 v-4 H1113 v4" fill="none" stroke="#a9bcb5" stroke-width="1.3"/>
+<path d="M143 92 V791" stroke="#a3b4b9" stroke-width="1.4" stroke-dasharray="5 6"/>
+<rect x="29" y="42" width="228" height="50" rx="5" fill="#f1f6f4" stroke="#b8cac3"/>
+<text x="143" y="64" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="19" font-weight="650" fill="#203846">任一后台循环</text>
+<text x="143" y="83" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="13" font-weight="480" fill="#4e6566">InboxWorker.runLoop</text>
+<path d="M428 92 V791" stroke="#a3b4b9" stroke-width="1.4" stroke-dasharray="5 6"/>
+<rect x="314" y="42" width="228" height="50" rx="5" fill="#f1f6f4" stroke="#b8cac3"/>
+<text x="428" y="64" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="19" font-weight="650" fill="#203846">业务库</text>
+<text x="428" y="83" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="13" font-weight="480" fill="#4e6566">memlane.sqlite3</text>
+<path d="M712 92 V791" stroke="#a3b4b9" stroke-width="1.4" stroke-dasharray="5 6"/>
+<rect x="598" y="42" width="228" height="50" rx="5" fill="#f1f6f4" stroke="#b8cac3"/>
+<text x="712" y="64" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="19" font-weight="650" fill="#203846">引擎 API</text>
+<text x="712" y="83" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="13" font-weight="480" fill="#4e6566">Cognee 薄壳</text>
+<path d="M997 92 V791" stroke="#a3b4b9" stroke-width="1.4" stroke-dasharray="5 6"/>
+<rect x="883" y="42" width="228" height="50" rx="5" fill="#f1f6f4" stroke="#b8cac3"/>
+<text x="997" y="64" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="19" font-weight="650" fill="#203846">引擎官方存储</text>
+<text x="997" y="83" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="13" font-weight="480" fill="#4e6566">会话缓存及关系库</text>
+<path d="M144 133 H426" fill="none" stroke="#234c68" stroke-width="2" marker-end="url(#save-call)"/>
+<text x="285.5" y="124" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#234c68" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">原子认领一条待保存收件项</text>
+<path d="M427 182 H145" fill="none" stroke="#17695d" stroke-width="2" marker-end="url(#save-return)" stroke-dasharray="7 5"/>
+<text x="285.5" y="173" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#17695d" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">收件项、正文和幂等键</text>
+<path d="M144 231 H426" fill="none" stroke="#234c68" stroke-width="2" marker-end="url(#save-call)"/>
+<text x="285.5" y="222" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#234c68" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">按 capture_key 查回执</text>
+<path d="M427 280 H145" fill="none" stroke="#17695d" stroke-width="2" marker-end="url(#save-return)" stroke-dasharray="7 5"/>
+<text x="285.5" y="271" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#17695d" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">本例回执为 pending</text>
+<path d="M144 329 H710" fill="none" stroke="#234c68" stroke-width="2" marker-end="url(#save-call)"/>
+<text x="427.5" y="320" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#234c68" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">Engine.Ingest · 问答和原幂等键</text>
+<path d="M713 378 H995" fill="none" stroke="#234c68" stroke-width="2" marker-end="url(#save-call)"/>
+<text x="854.5" y="369" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#234c68" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">remember · 保存会话问答</text>
+<path d="M996 427 H714" fill="none" stroke="#17695d" stroke-width="2" marker-end="url(#save-return)" stroke-dasharray="7 5"/>
+<text x="854.5" y="418" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#17695d" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">已保存，得到 entry_id</text>
+<path d="M711 476 H145" fill="none" stroke="#17695d" stroke-width="2" marker-end="url(#save-return)" stroke-dasharray="7 5"/>
+<text x="427.5" y="467" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#17695d" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">返回 entry_id</text>
+<path d="M144 525 H426" fill="none" stroke="#234c68" stroke-width="2" marker-end="url(#save-call)"/>
+<text x="285.5" y="516" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#234c68" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">回执写入 saved 和 entry_id</text>
+<path d="M144 574 H426" fill="none" stroke="#234c68" stroke-width="2" marker-end="url(#save-call)"/>
+<text x="285.5" y="565" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#234c68" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">按数据集、会话合并提炼作业</text>
+<path d="M144 623 H995" fill="none" stroke="#234c68" stroke-width="2" marker-end="url(#save-call)"/>
+<text x="570" y="614" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#234c68" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">Go 投影器读取该数据集的会话目录快照</text>
+<path d="M996 672 H145" fill="none" stroke="#17695d" stroke-width="2" marker-end="url(#save-return)" stroke-dasharray="7 5"/>
+<text x="570" y="663" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#17695d" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">仅会话元数据</text>
+<path d="M144 721 H426" fill="none" stroke="#234c68" stroke-width="2" marker-end="url(#save-call)"/>
+<text x="285.5" y="712" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#234c68" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">刷新 catalog_sessions</text>
+<path d="M144 770 H426" fill="none" stroke="#234c68" stroke-width="2" marker-end="url(#save-call)"/>
+<text x="285.5" y="761" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#234c68" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">收件项标记 succeeded</text>
+</svg></div><button type="button" class="expand" aria-label="放大后台按收件项保存原文">放大图 ↗</button></div>
+<p class="note"><strong>原文已保存与收件项处理完毕是两个时点。</strong> 回执先记 saved，之后才合并会话作业、更新会话目录并结束收件项。到这一步，提炼仍可能在等待。</p><p class="sources"><a href="../../core/gateway/inbox_worker.go">保存与回执</a> · <a href="../../engines/cognee/engine_api.py">官方会话写入</a> · <a href="../../core/gateway/catalog_sync.go">会话目录刷新</a></p></article>
+<article id="seq-flush" class="seq-case">
+<h3>后台另行认领会话提炼作业</h3><p>与保存原文共用后台池。一次认领针对一个会话作业，可覆盖多轮问答。普通路径要求作业已到期、项目仍有效，同一会话没有 pending、processing 或 failed 的有效收件项，还要等调度允许执行。</p>
+<div class="figure"><div class="canvas"><svg xmlns="http://www.w3.org/2000/svg" id="fig-flush" width="1140" height="742" viewBox="0 0 1140 742" role="img" aria-labelledby="title-flush desc-flush"><title id="title-flush">后台另行认领会话提炼作业</title><desc id="desc-flush">与保存原文共用后台池。一次认领针对一个会话作业，可覆盖多轮问答。普通路径要求作业已到期、项目仍有效，同一会话没有 pending、processing 或 failed 的有效收件项，还要等调度允许执行。</desc><defs>
+<marker id="flush-call" markerWidth="9" markerHeight="9" refX="9" refY="5" viewBox="0 0 10 10" orient="auto"><path d="M1 1 L9 5 L1 9 Z" fill="#234c68"/></marker>
+<marker id="flush-return" markerWidth="9" markerHeight="9" refX="9" refY="5" viewBox="0 0 10 10" orient="auto"><path d="M1 1 L9 5 L1 9" fill="none" stroke="#17695d" stroke-width="1.5"/></marker>
+<marker id="flush-signal" markerWidth="9" markerHeight="9" refX="9" refY="5" viewBox="0 0 10 10" orient="auto"><path d="M1 1 L9 5 L1 9" fill="none" stroke="#8c501d" stroke-width="1.5"/></marker>
+</defs>
+<rect x="0" y="0" width="1140" height="742" rx="0" fill="#fff" stroke="none"/>
+<text x="143" y="23" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="14" font-weight="600" fill="#4d655f">memlane daemon</text>
+<path d="M27 36 v-4 H259 v4" fill="none" stroke="#a9bcb5" stroke-width="1.3"/>
+<text x="428" y="23" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="14" font-weight="600" fill="#4d655f">Memlane 持久存储</text>
+<path d="M312 36 v-4 H544 v4" fill="none" stroke="#a9bcb5" stroke-width="1.3"/>
+<text x="712" y="23" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="14" font-weight="600" fill="#4d655f">引擎子进程</text>
+<path d="M596 36 v-4 H828 v4" fill="none" stroke="#a9bcb5" stroke-width="1.3"/>
+<text x="997" y="23" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="14" font-weight="600" fill="#4d655f">Cognee 持久存储</text>
+<path d="M881 36 v-4 H1113 v4" fill="none" stroke="#a9bcb5" stroke-width="1.3"/>
+<rect x="17" y="402" width="1106" height="313" rx="2" fill="none" stroke="#91a7a1"/>
+<path d="M143 92 V726" stroke="#a3b4b9" stroke-width="1.4" stroke-dasharray="5 6"/>
+<rect x="29" y="42" width="228" height="50" rx="5" fill="#f1f6f4" stroke="#b8cac3"/>
+<text x="143" y="64" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="19" font-weight="650" fill="#203846">任一后台循环</text>
+<text x="143" y="83" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="13" font-weight="480" fill="#4e6566">InboxWorker.runLoop</text>
+<path d="M428 92 V726" stroke="#a3b4b9" stroke-width="1.4" stroke-dasharray="5 6"/>
+<rect x="314" y="42" width="228" height="50" rx="5" fill="#f1f6f4" stroke="#b8cac3"/>
+<text x="428" y="64" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="19" font-weight="650" fill="#203846">业务库</text>
+<text x="428" y="83" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="13" font-weight="480" fill="#4e6566">memlane.sqlite3</text>
+<path d="M712 92 V726" stroke="#a3b4b9" stroke-width="1.4" stroke-dasharray="5 6"/>
+<rect x="598" y="42" width="228" height="50" rx="5" fill="#f1f6f4" stroke="#b8cac3"/>
+<text x="712" y="64" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="19" font-weight="650" fill="#203846">引擎 API</text>
+<text x="712" y="83" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="13" font-weight="480" fill="#4e6566">Cognee 薄壳</text>
+<path d="M997 92 V726" stroke="#a3b4b9" stroke-width="1.4" stroke-dasharray="5 6"/>
+<rect x="883" y="42" width="228" height="50" rx="5" fill="#f1f6f4" stroke="#b8cac3"/>
+<text x="997" y="64" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="19" font-weight="650" fill="#203846">引擎官方存储</text>
+<text x="997" y="83" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="13" font-weight="480" fill="#4e6566">会话缓存及关系库</text>
+<path d="M144 133 H426" fill="none" stroke="#234c68" stroke-width="2" marker-end="url(#flush-call)"/>
+<text x="285.5" y="124" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#234c68" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">原子认领到期的会话作业</text>
+<path d="M427 182 H145" fill="none" stroke="#17695d" stroke-width="2" marker-end="url(#flush-return)" stroke-dasharray="7 5"/>
+<text x="285.5" y="173" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#17695d" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">作业 ID、数据集和会话 ID</text>
+<path d="M144 231 H710" fill="none" stroke="#234c68" stroke-width="2" marker-end="url(#flush-call)"/>
+<text x="427.5" y="222" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#234c68" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">Engine.Extract · mode=sessions，指定会话</text>
+<path d="M712 268 h-37 v19 h35" fill="none" stroke="#234c68" stroke-width="2" marker-end="url(#flush-call)"/>
+<text x="664" y="283" text-anchor="end" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#234c68" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">提炼并核对会话处理水位</text>
+<path d="M711 329 H145" fill="none" stroke="#17695d" stroke-width="2" marker-end="url(#flush-return)" stroke-dasharray="7 5"/>
+<text x="427.5" y="320" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#17695d" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">提炼完成，返回 ok</text>
+<path d="M144 378 H995" fill="none" stroke="#234c68" stroke-width="2" marker-end="url(#flush-call)"/>
+<text x="570" y="369" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#234c68" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">Go 投影器读取该数据集的目录快照</text>
+<rect x="17" y="402" width="60" height="24" rx="2" fill="#e8efed" stroke="#91a7a1"/>
+<text x="47" y="419" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="14" font-weight="650" fill="#34544b">alt</text>
+<text x="88" y="420" text-anchor="start" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="15" font-weight="620" fill="#405d54" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">[读到有效快照，目录成功发布]</text>
+<path d="M996 462 H145" fill="none" stroke="#17695d" stroke-width="2" marker-end="url(#flush-return)" stroke-dasharray="7 5"/>
+<text x="570" y="453" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#17695d" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">数据集目录快照</text>
+<path d="M144 511 H426" fill="none" stroke="#234c68" stroke-width="2" marker-end="url(#flush-call)"/>
+<text x="285.5" y="502" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#234c68" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">发布目录并记录发布结果</text>
+<path d="M144 560 H426" fill="none" stroke="#234c68" stroke-width="2" marker-end="url(#flush-call)"/>
+<text x="285.5" y="551" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#234c68" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">结束本次会话作业</text>
+<path d="M17 584 H1123" stroke="#92a6a2" stroke-dasharray="5 5" fill="none"/>
+<text x="32" y="602" text-anchor="start" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="15" font-weight="620" fill="#405d54" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">[示例失败点：读取快照出错]</text>
+<path d="M996 644 H145" fill="none" stroke="#17695d" stroke-width="2" marker-end="url(#flush-return)" stroke-dasharray="7 5"/>
+<text x="570" y="635" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#17695d" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">返回读取错误</text>
+<path d="M144 693 H426" fill="none" stroke="#234c68" stroke-width="2" marker-end="url(#flush-call)"/>
+<text x="285.5" y="684" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#234c68" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">同一事务记录发布失败并结束本次提炼作业</text>
+</svg></div><button type="button" class="expand" aria-label="放大后台另行认领会话提炼作业">放大图 ↗</button></div>
+<p class="note"><strong>引擎返回 ok 后，目录仍可能发布失败。</strong> 发布状态按数据集记录，可独立重试。项目有效且没有重跑请求时，本次提炼作业结为 succeeded；处理期间又有重跑请求时，作业回到 pending。</p><p class="sources"><a href="../../core/gateway/inbox_worker.go">提炼与结项</a> · <a href="../../core/domain/capture.go">认领条件</a> · <a href="../../engines/cognee/engine_api.py">引擎水位</a> · <a href="../../core/domain/catalog_publish.go">发布与结项事务</a></p></article>
+<article id="seq-recover" class="seq-case">
+<h3>daemon 在引擎写入后退出，怎样恢复</h3><p>起点是旧 daemon 已退出，Cognee 的原文写入已经成功，Memlane 的收件项仍为 processing。图从新 daemon 启动开始，对照退出发生在本地回执提交前、后两种情况。</p>
+<div class="figure"><div class="canvas"><svg xmlns="http://www.w3.org/2000/svg" id="fig-recover" width="1140" height="791" viewBox="0 0 1140 791" role="img" aria-labelledby="title-recover desc-recover"><title id="title-recover">daemon 在引擎写入后退出，怎样恢复</title><desc id="desc-recover">起点是旧 daemon 已退出，Cognee 的原文写入已经成功，Memlane 的收件项仍为 processing。图从新 daemon 启动开始，对照退出发生在本地回执提交前、后两种情况。</desc><defs>
+<marker id="recover-call" markerWidth="9" markerHeight="9" refX="9" refY="5" viewBox="0 0 10 10" orient="auto"><path d="M1 1 L9 5 L1 9 Z" fill="#234c68"/></marker>
+<marker id="recover-return" markerWidth="9" markerHeight="9" refX="9" refY="5" viewBox="0 0 10 10" orient="auto"><path d="M1 1 L9 5 L1 9" fill="none" stroke="#17695d" stroke-width="1.5"/></marker>
+<marker id="recover-signal" markerWidth="9" markerHeight="9" refX="9" refY="5" viewBox="0 0 10 10" orient="auto"><path d="M1 1 L9 5 L1 9" fill="none" stroke="#8c501d" stroke-width="1.5"/></marker>
+</defs>
+<rect x="0" y="0" width="1140" height="791" rx="0" fill="#fff" stroke="none"/>
+<text x="285.5" y="23" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="14" font-weight="600" fill="#4d655f">重启后的 memlane daemon</text>
+<path d="M27 36 v-4 H544 v4" fill="none" stroke="#a9bcb5" stroke-width="1.3"/>
+<text x="712" y="23" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="14" font-weight="600" fill="#4d655f">Memlane 持久存储</text>
+<path d="M596 36 v-4 H828 v4" fill="none" stroke="#a9bcb5" stroke-width="1.3"/>
+<text x="997" y="23" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="14" font-weight="600" fill="#4d655f">引擎子进程</text>
+<path d="M881 36 v-4 H1113 v4" fill="none" stroke="#a9bcb5" stroke-width="1.3"/>
+<rect x="17" y="402" width="1106" height="362" rx="2" fill="none" stroke="#91a7a1"/>
+<path d="M143 92 V775" stroke="#a3b4b9" stroke-width="1.4" stroke-dasharray="5 6"/>
+<rect x="29" y="42" width="228" height="50" rx="5" fill="#f1f6f4" stroke="#b8cac3"/>
+<text x="143" y="64" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="19" font-weight="650" fill="#203846">启动逻辑</text>
+<text x="143" y="83" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="13" font-weight="480" fill="#4e6566">InboxWorker.Start</text>
+<path d="M428 92 V775" stroke="#a3b4b9" stroke-width="1.4" stroke-dasharray="5 6"/>
+<rect x="314" y="42" width="228" height="50" rx="5" fill="#f1f6f4" stroke="#b8cac3"/>
+<text x="428" y="64" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="19" font-weight="650" fill="#203846">新实例的后台循环</text>
+<text x="428" y="83" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="13" font-weight="480" fill="#4e6566">InboxWorker.runLoop</text>
+<path d="M712 92 V775" stroke="#a3b4b9" stroke-width="1.4" stroke-dasharray="5 6"/>
+<rect x="598" y="42" width="228" height="50" rx="5" fill="#f1f6f4" stroke="#b8cac3"/>
+<text x="712" y="64" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="19" font-weight="650" fill="#203846">业务库</text>
+<text x="712" y="83" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="13" font-weight="480" fill="#4e6566">memlane.sqlite3</text>
+<path d="M997 92 V775" stroke="#a3b4b9" stroke-width="1.4" stroke-dasharray="5 6"/>
+<rect x="883" y="42" width="228" height="50" rx="5" fill="#f1f6f4" stroke="#b8cac3"/>
+<text x="997" y="64" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="19" font-weight="650" fill="#203846">引擎 API</text>
+<text x="997" y="83" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="13" font-weight="480" fill="#4e6566">Cognee 薄壳</text>
+<path d="M144 133 H710" fill="none" stroke="#234c68" stroke-width="2" marker-end="url(#recover-call)"/>
+<text x="427.5" y="124" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#234c68" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">恢复本次启动前遗留的 processing 任务</text>
+<path d="M711 182 H145" fill="none" stroke="#17695d" stroke-width="2" marker-end="url(#recover-return)" stroke-dasharray="7 5"/>
+<text x="427.5" y="173" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#17695d" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">本例项目有效，收件项已回到 pending</text>
+<path d="M144 231 H426" fill="none" stroke="#8c501d" stroke-width="2" marker-end="url(#recover-signal)"/>
+<text x="285.5" y="222" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#8c501d" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">启动后台循环</text>
+<path d="M429 280 H710" fill="none" stroke="#234c68" stroke-width="2" marker-end="url(#recover-call)"/>
+<text x="570" y="271" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#234c68" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">重新认领收件项</text>
+<path d="M711 329 H430" fill="none" stroke="#17695d" stroke-width="2" marker-end="url(#recover-return)" stroke-dasharray="7 5"/>
+<text x="570" y="320" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#17695d" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">原收件项与持久化幂等键</text>
+<path d="M429 378 H710" fill="none" stroke="#234c68" stroke-width="2" marker-end="url(#recover-call)"/>
+<text x="570" y="369" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#234c68" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">读取保存回执</text>
+<rect x="17" y="402" width="60" height="24" rx="2" fill="#e8efed" stroke="#91a7a1"/>
+<text x="47" y="419" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="14" font-weight="650" fill="#34544b">alt</text>
+<text x="88" y="420" text-anchor="start" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="15" font-weight="620" fill="#405d54" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">[上次退出时，回执还在 pending]</text>
+<path d="M711 462 H430" fill="none" stroke="#17695d" stroke-width="2" marker-end="url(#recover-return)" stroke-dasharray="7 5"/>
+<text x="570" y="453" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#17695d" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">pending</text>
+<path d="M429 511 H995" fill="none" stroke="#234c68" stroke-width="2" marker-end="url(#recover-call)"/>
+<text x="712.5" y="502" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#234c68" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">Engine.Ingest · 复用原幂等键与内容</text>
+<path d="M997 548 h-37 v19 h35" fill="none" stroke="#234c68" stroke-width="2" marker-end="url(#recover-call)"/>
+<text x="949" y="563" text-anchor="end" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#234c68" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">按持久标记查到原会话条目</text>
+<path d="M996 609 H430" fill="none" stroke="#17695d" stroke-width="2" marker-end="url(#recover-return)" stroke-dasharray="7 5"/>
+<text x="712.5" y="600" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#17695d" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">返回已有 entry_id</text>
+<path d="M429 658 H710" fill="none" stroke="#234c68" stroke-width="2" marker-end="url(#recover-call)"/>
+<text x="570" y="649" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#234c68" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">回执写入 saved 和原 entry_id</text>
+<path d="M17 682 H1123" stroke="#92a6a2" stroke-dasharray="5 5" fill="none"/>
+<text x="32" y="700" text-anchor="start" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="15" font-weight="620" fill="#405d54" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">[上次退出时，回执已是 saved 且带有 entry_id]</text>
+<path d="M711 742 H430" fill="none" stroke="#17695d" stroke-width="2" marker-end="url(#recover-return)" stroke-dasharray="7 5"/>
+<text x="570" y="733" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#17695d" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">saved，复用回执中的 entry_id</text>
+</svg></div><button type="button" class="expand" aria-label="放大daemon 在引擎写入后退出，怎样恢复">放大图 ↗</button></div>
+<p class="note">两条分支随后都回到保存流程，继续会话作业调度和收件项结项。第一条分支复用引擎条目的前提是原持久标记仍可读取，且作用域与内容匹配。宿主无需重新上报。</p><p class="sources"><a href="../../core/gateway/inbox_worker.go">启动和重放</a> · <a href="../../core/domain/capture.go">恢复事务</a> · <a href="../../engines/cognee/engine_api.py">引擎持久标记比对</a></p></article>
+<article id="seq-reading" class="seq-case">
+<h3>项目页、运行监控和托盘各自怎样读取</h3><p>三个分支各表示一次可能的触发。项目请求和监控请求可以独立完成，托盘可在任一时点渲染。画出的是异步采集启用时与队列有关的读取。</p>
+<div class="figure"><div class="canvas"><svg xmlns="http://www.w3.org/2000/svg" id="fig-reading" width="1140" height="875" viewBox="0 0 1140 875" role="img" aria-labelledby="title-reading desc-reading"><title id="title-reading">项目页、运行监控和托盘各自怎样读取</title><desc id="desc-reading">三个分支各表示一次可能的触发。项目请求和监控请求可以独立完成，托盘可在任一时点渲染。画出的是异步采集启用时与队列有关的读取。</desc><defs>
+<marker id="reading-call" markerWidth="9" markerHeight="9" refX="9" refY="5" viewBox="0 0 10 10" orient="auto"><path d="M1 1 L9 5 L1 9 Z" fill="#234c68"/></marker>
+<marker id="reading-return" markerWidth="9" markerHeight="9" refX="9" refY="5" viewBox="0 0 10 10" orient="auto"><path d="M1 1 L9 5 L1 9" fill="none" stroke="#17695d" stroke-width="1.5"/></marker>
+<marker id="reading-signal" markerWidth="9" markerHeight="9" refX="9" refY="5" viewBox="0 0 10 10" orient="auto"><path d="M1 1 L9 5 L1 9" fill="none" stroke="#8c501d" stroke-width="1.5"/></marker>
+</defs>
+<rect x="0" y="0" width="1140" height="875" rx="0" fill="#fff" stroke="none"/>
+<text x="285.5" y="23" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="14" font-weight="600" fill="#4d655f">MyGo 桌面进程</text>
+<path d="M27 36 v-4 H544 v4" fill="none" stroke="#a9bcb5" stroke-width="1.3"/>
+<text x="712" y="23" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="14" font-weight="600" fill="#4d655f">memlane daemon</text>
+<path d="M596 36 v-4 H828 v4" fill="none" stroke="#a9bcb5" stroke-width="1.3"/>
+<text x="997" y="23" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="14" font-weight="600" fill="#4d655f">Memlane 持久存储</text>
+<path d="M881 36 v-4 H1113 v4" fill="none" stroke="#a9bcb5" stroke-width="1.3"/>
+<rect x="17" y="108" width="1106" height="740" rx="2" fill="none" stroke="#91a7a1"/>
+<path d="M143 92 V859" stroke="#a3b4b9" stroke-width="1.4" stroke-dasharray="5 6"/>
+<rect x="29" y="42" width="228" height="50" rx="5" fill="#f1f6f4" stroke="#b8cac3"/>
+<text x="143" y="64" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="19" font-weight="650" fill="#203846">桌面控制器</text>
+<text x="143" y="83" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="13" font-weight="480" fill="#4e6566">项目页 / 监控 / 托盘</text>
+<path d="M428 92 V859" stroke="#a3b4b9" stroke-width="1.4" stroke-dasharray="5 6"/>
+<rect x="314" y="42" width="228" height="50" rx="5" fill="#f1f6f4" stroke="#b8cac3"/>
+<text x="428" y="64" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="19" font-weight="650" fill="#203846">项目队列缓存</text>
+<text x="428" y="83" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="13" font-weight="480" fill="#4e6566">ProjectQueueState</text>
+<path d="M712 92 V859" stroke="#a3b4b9" stroke-width="1.4" stroke-dasharray="5 6"/>
+<rect x="598" y="42" width="228" height="50" rx="5" fill="#f1f6f4" stroke="#b8cac3"/>
+<text x="712" y="64" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="19" font-weight="650" fill="#203846">HTTP 网关</text>
+<text x="712" y="83" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="13" font-weight="480" fill="#4e6566">项目与监控接口</text>
+<path d="M997 92 V859" stroke="#a3b4b9" stroke-width="1.4" stroke-dasharray="5 6"/>
+<rect x="883" y="42" width="228" height="50" rx="5" fill="#f1f6f4" stroke="#b8cac3"/>
+<text x="997" y="64" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="19" font-weight="650" fill="#203846">业务库</text>
+<text x="997" y="83" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="13" font-weight="480" fill="#4e6566">memlane.sqlite3</text>
+<rect x="17" y="108" width="60" height="24" rx="2" fill="#e8efed" stroke="#91a7a1"/>
+<text x="47" y="125" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="14" font-weight="650" fill="#34544b">alt</text>
+<text x="88" y="126" text-anchor="start" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="15" font-weight="620" fill="#405d54" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">[本次触发项目详情刷新]</text>
+<path d="M144 168 H710" fill="none" stroke="#234c68" stroke-width="2" marker-end="url(#reading-call)"/>
+<text x="427.5" y="159" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#234c68" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">GET /api/projects/{id}</text>
+<path d="M713 217 H995" fill="none" stroke="#234c68" stroke-width="2" marker-end="url(#reading-call)"/>
+<text x="854.5" y="208" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#234c68" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">查询本项目的队列和目录发布状态</text>
+<path d="M996 266 H714" fill="none" stroke="#17695d" stroke-width="2" marker-end="url(#reading-return)" stroke-dasharray="7 5"/>
+<text x="854.5" y="257" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#17695d" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">本项目的统计结果</text>
+<path d="M711 315 H145" fill="none" stroke="#17695d" stroke-width="2" marker-end="url(#reading-return)" stroke-dasharray="7 5"/>
+<text x="427.5" y="306" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#17695d" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">ProjectView</text>
+<path d="M144 364 H426" fill="none" stroke="#234c68" stroke-width="2" marker-end="url(#reading-call)"/>
+<text x="285.5" y="355" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#234c68" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">应用本次项目队列快照</text>
+<path d="M17 388 H1123" stroke="#92a6a2" stroke-dasharray="5 5" fill="none"/>
+<text x="32" y="406" text-anchor="start" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="15" font-weight="620" fill="#405d54" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">[本次触发运行监控刷新]</text>
+<path d="M144 448 H710" fill="none" stroke="#234c68" stroke-width="2" marker-end="url(#reading-call)"/>
+<text x="427.5" y="439" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#234c68" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">GET /v1/runtime/monitor</text>
+<path d="M713 497 H995" fill="none" stroke="#234c68" stroke-width="2" marker-end="url(#reading-call)"/>
+<text x="854.5" y="488" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#234c68" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">按项目汇总收件项、会话作业、发布状态</text>
+<path d="M996 546 H714" fill="none" stroke="#17695d" stroke-width="2" marker-end="url(#reading-return)" stroke-dasharray="7 5"/>
+<text x="854.5" y="537" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#17695d" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">各项目的统计结果</text>
+<path d="M711 595 H145" fill="none" stroke="#17695d" stroke-width="2" marker-end="url(#reading-return)" stroke-dasharray="7 5"/>
+<text x="427.5" y="586" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#17695d" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">summary.project_queues</text>
+<path d="M144 644 H426" fill="none" stroke="#234c68" stroke-width="2" marker-end="url(#reading-call)"/>
+<text x="285.5" y="635" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#234c68" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">按项目匹配并更新计数</text>
+<path d="M17 668 H1123" stroke="#92a6a2" stroke-dasharray="5 5" fill="none"/>
+<text x="32" y="686" text-anchor="start" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="15" font-weight="620" fill="#405d54" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">[本次托盘渲染需要重新计算摘要]</text>
+<path d="M144 728 H426" fill="none" stroke="#234c68" stroke-width="2" marker-end="url(#reading-call)"/>
+<text x="285.5" y="719" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#234c68" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">读取已有项目队列状态</text>
+<path d="M427 777 H145" fill="none" stroke="#17695d" stroke-width="2" marker-end="url(#reading-return)" stroke-dasharray="7 5"/>
+<text x="285.5" y="768" text-anchor="middle" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#17695d" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">缓存中的各项目计数</text>
+<path d="M143 814 h37 v19 h-35" fill="none" stroke="#234c68" stroke-width="2" marker-end="url(#reading-call)"/>
+<text x="191" y="829" text-anchor="start" font-family="PingFang SC,Helvetica Neue,sans-serif" font-size="17" font-weight="500" fill="#234c68" paint-order="stroke" stroke="white" stroke-width="6" stroke-linejoin="round">TrayQueueSummary 汇总并展示</text>
+</svg></div><button type="button" class="expand" aria-label="放大项目页、运行监控和托盘各自怎样读取">放大图 ↗</button></div>
+<p class="note"><strong>项目 pending 的单位是后台工作项。</strong> 例如 3 个工具收件项和 2 个待提炼会话作业合计为 5。目录发布另行计数。托盘汇总已有快照，命中摘要缓存时直接复用上次计算结果。</p><p class="sources"><a href="../../app/settings/project_queue_fetch.go">项目详情刷新</a> · <a href="../../core/gateway/projects.go">项目接口</a> · <a href="../../core/gateway/health_monitor.go">监控统计</a> · <a href="../../app/settings/service_monitor.go">监控回写</a> · <a href="../../app/settings/project_queue_tray.go">托盘汇总</a></p></article></section>
+<footer>核对日期 2026-11-30。业务主链参照提交 206547f7 与当日工作区，表定义来自本地只读快照，时序图按 bc7c567c 及当日工作区的调用关系绘制。<a href="message-capture-status-20261130.md">查看历史缺陷及现场对账报告</a></footer>
+</main>
+<dialog id="zoom">
+<div class="tools"><strong>图表查看</strong><button id="smaller" type="button">缩小</button><button id="bigger" type="button">放大</button><button id="close" type="button">关闭</button>
+</div>
+<div id="large">
+</div></dialog>
+<script>
+const dlg=document.getElementById('zoom'),large=document.getElementById('large');let w=1140;
+function resize(mult){w=Math.max(680,Math.min(3600,Math.round(w*mult)));const img=large.firstElementChild;if(img)img.style.width=w+'px'}
+for(const b of document.querySelectorAll('.expand')) b.onclick=()=>{const s=b.parentElement.querySelector('svg'),img=document.createElement('img');img.alt=s.querySelector('title').textContent;img.src='data:image/svg+xml;charset=utf-8,'+encodeURIComponent(new XMLSerializer().serializeToString(s));large.replaceChildren(img);dlg.showModal();w=Math.max(1140,large.clientWidth);resize(1);large.scrollTo(0,0)};
+document.getElementById('smaller').onclick=()=>resize(0.8);document.getElementById('bigger').onclick=()=>resize(1.25);document.getElementById('close').onclick=()=>dlg.close();
+const nav=[...document.querySelectorAll('nav a')];function current(){const active=[...document.querySelectorAll('main section')].filter(s=>s.getBoundingClientRect().top<innerHeight*.43).at(-1);for(const a of nav)a.classList.toggle('active',a.hash==='#'+(active?.id||'layers'))}addEventListener('scroll',current,{passive:true});current();
+</script>
+</body>
+</html>

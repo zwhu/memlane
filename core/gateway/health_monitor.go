@@ -773,12 +773,12 @@ func (s *Server) monitor(w http.ResponseWriter, r *http.Request) {
 		PublishFailed  int    `json:"publish_failed"`
 	}
 	projectQueues, err := readRows(ctx, s.cfg.Store.DB(), `SELECT p.id,p.dataset_id,
-		(SELECT count(*) FROM capture_inbox i WHERE i.project_id=p.id AND i.status='pending') +
-		(SELECT count(*) FROM session_flush_jobs f WHERE f.project_id=p.id AND f.status='pending'),
-		(SELECT count(*) FROM capture_inbox i WHERE i.project_id=p.id AND i.status='processing') +
-		(SELECT count(*) FROM session_flush_jobs f WHERE f.project_id=p.id AND f.status='processing'),
-		(SELECT count(*) FROM capture_inbox i WHERE i.project_id=p.id AND i.status='failed') +
-		(SELECT count(*) FROM session_flush_jobs f WHERE f.project_id=p.id AND f.status='failed'),
+		(SELECT count(*) FROM capture_messages i WHERE i.project_id=p.id AND i.status='pending') +
+		(SELECT count(*) FROM capture_messages f WHERE f.project_id=p.id AND f.extract_target IN ('session','session_end') AND f.extract_work_phase IN ('queued','debouncing')),
+		(SELECT count(*) FROM capture_messages i WHERE i.project_id=p.id AND i.status='processing') +
+		(SELECT count(*) FROM capture_messages f WHERE f.project_id=p.id AND f.extract_target IN ('session','session_end') AND f.extract_work_phase IN ('claimed','dispatched','engine_waiting','engine_started') AND f.extract_result_unknown=0),
+		(SELECT count(*) FROM capture_messages i WHERE i.project_id=p.id AND i.status='failed' AND i.extract_result_unknown=0) +
+		(SELECT count(*) FROM capture_messages f WHERE f.project_id=p.id AND f.extract_target IN ('session','session_end') AND f.extract_work_phase='failed'),
 		(SELECT count(*) FROM catalog_publish_state c WHERE c.project_id=p.id AND c.status='pending'),
 		(SELECT count(*) FROM catalog_publish_state c WHERE c.project_id=p.id AND c.status='failed')
 		FROM projects p ORDER BY p.name,p.id`, nil, func(row rowScanner) (monitorProjectQueue, error) {

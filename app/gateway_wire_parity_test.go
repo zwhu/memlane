@@ -831,6 +831,10 @@ func (e *timeoutRetryEngine) Extract(_ context.Context, req engine.ExtractReques
 	return engine.ExtractResult{OK: true, TouchedDocIDs: req.DocIDs}, nil
 }
 
+func (e *timeoutRetryEngine) ConfirmSessionEntryCoverage(_ context.Context, req engine.ExtractRequest) ([]string, error) {
+	return req.ExpectedEntryIDs, nil
+}
+
 func TestGatewayWireParityInboxTimeoutAndRetryRecovery(t *testing.T) {
 	ctx := context.Background()
 	check := func(err error) {
@@ -911,8 +915,8 @@ func TestGatewayWireParityInboxTimeoutAndRetryRecovery(t *testing.T) {
 	// Verify GET /api/projects/{id} reports extract_timeout with "超时" summary (NOT "提炼服务暂时无法连接").
 	projFailed, err := apiClient.GetProject(ctx, projectID)
 	check(err)
-	if projFailed.Inbox.Failed != 1 || len(projFailed.Inbox.RecentFailures) != 1 {
-		t.Fatalf("expected inbox.failed == 1 after attempt 1, got %+v", projFailed.Inbox)
+	if projFailed.Inbox.Failed != 0 || projFailed.Inbox.ExtractionUnconfirmed != 1 || len(projFailed.Inbox.RecentFailures) != 1 {
+		t.Fatalf("expected one unconfirmed extraction, got %+v", projFailed.Inbox)
 	}
 	failure := projFailed.Inbox.RecentFailures[0]
 	if failure.ErrorCode != "extract_timeout" {
@@ -931,8 +935,8 @@ func TestGatewayWireParityInboxTimeoutAndRetryRecovery(t *testing.T) {
 
 	worked, err = server.Inbox().ProcessOnce(ctx)
 	check(err)
-	if !worked {
-		t.Fatal("attempt 2 did not claim retried inbox item")
+	if worked {
+		t.Fatal("reconciliation submitted another extraction")
 	}
 
 	// Verify GET /api/projects/{id} reports failed==0, succeeded==1, zero conflict, and ingestCalls==1.
@@ -947,8 +951,8 @@ func TestGatewayWireParityInboxTimeoutAndRetryRecovery(t *testing.T) {
 	if got := eng.ingestCalls.Load(); got != 1 {
 		t.Fatalf("retry re-ingested item: ingestCalls = %d, want 1", got)
 	}
-	if got := eng.extractCalls.Load(); got != 2 {
-		t.Fatalf("extractCalls = %d, want 2", got)
+	if got := eng.extractCalls.Load(); got != 1 {
+		t.Fatalf("extractCalls = %d, want 1", got)
 	}
 }
 
@@ -1749,6 +1753,9 @@ func TestGatewayWireParityInboxProcessingAndProjectRemoval(t *testing.T) {
 	}
 	claimedInbox, err := store.ClaimNextInboxItem(ctx) // processing
 	check(err)
+	_, _, err = store.ReserveCaptureReceipt(ctx, domain.CaptureReceipt{CaptureKey: "ck-sf-1", UserID: "agent", DatasetID: "ds-live", SessionID: "sf-1", MessageID: "trace", PayloadSHA256: "sha-trace", EntryType: "capture_trace"})
+	check(err)
+	check(store.MarkCaptureReceiptSaved(ctx, "ck-sf-1", "saved-trace"))
 	_, _, err = store.EnqueueSessionFlushJob(ctx, "p-live", "ds-live", "sf-1")
 	check(err)
 	_, err = store.ClaimNextSessionFlushInDatasets(ctx, []string{"ds-live"}) // processing

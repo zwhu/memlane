@@ -852,9 +852,9 @@ func (s *Server) verifyAuthorizedSession(ctx context.Context, _ domain.Agent, se
 	}
 
 	captureDatasets, err := readRows(ctx, s.cfg.Store.DB(),
-		`SELECT DISTINCT dataset_id FROM capture_receipts WHERE session_id=?
+		`SELECT DISTINCT dataset_id FROM capture_messages WHERE session_id=?
 		 UNION
-		 SELECT DISTINCT dataset_id FROM capture_inbox WHERE session_id=?`,
+		 SELECT DISTINCT dataset_id FROM capture_messages WHERE session_id=?`,
 		[]any{sid, sid}, func(row rowScanner) (string, error) {
 			var datasetID string
 			err := row.Scan(&datasetID)

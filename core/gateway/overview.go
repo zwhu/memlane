@@ -124,21 +124,21 @@ func (out *overviewSnapshot) loadProjects(ctx context.Context, tx *sql.Tx) error
 	var err error
 	out.Projects, err = readRows(ctx, tx, `SELECT p.id,p.name,p.dataset_id,p.dataset_name,p.auto_capture,p.auto_capture_version,
 		p.auto_capture_updated_at,p.auto_capture_reason,p.auto_capture_actor,
-		(SELECT count(*) FROM capture_inbox i WHERE i.project_id=p.id AND i.status='pending') +
-		(SELECT count(*) FROM session_flush_jobs f WHERE f.project_id=p.id AND f.status='pending'),
-		(SELECT count(*) FROM capture_inbox i WHERE i.project_id=p.id AND i.status='processing') +
-		(SELECT count(*) FROM session_flush_jobs f WHERE f.project_id=p.id AND f.status='processing'),
-		(SELECT count(*) FROM capture_inbox i WHERE i.project_id=p.id AND i.status='failed') +
-		(SELECT count(*) FROM session_flush_jobs f WHERE f.project_id=p.id AND f.status='failed'),
+		(SELECT count(*) FROM capture_messages i WHERE i.project_id=p.id AND i.status='pending') +
+		(SELECT count(*) FROM capture_messages f WHERE f.project_id=p.id AND f.extract_target IN ('session','session_end') AND f.extract_work_phase IN ('queued','debouncing')),
+		(SELECT count(*) FROM capture_messages i WHERE i.project_id=p.id AND i.status='processing') +
+		(SELECT count(*) FROM capture_messages f WHERE f.project_id=p.id AND f.extract_target IN ('session','session_end') AND f.extract_work_phase IN ('claimed','dispatched','engine_waiting','engine_started') AND f.extract_result_unknown=0),
+		(SELECT count(*) FROM capture_messages i WHERE i.project_id=p.id AND i.status='failed' AND i.extract_result_unknown=0) +
+		(SELECT count(*) FROM capture_messages f WHERE f.project_id=p.id AND f.extract_target IN ('session','session_end') AND f.extract_work_phase='failed'),
 		COALESCE((SELECT last_error FROM (
-			SELECT last_error,updated_at,id FROM capture_inbox WHERE project_id=p.id AND status='failed'
+			SELECT last_error,updated_at,id FROM capture_messages WHERE project_id=p.id AND status='failed' AND extract_result_unknown=0
 			UNION ALL
-			SELECT last_error,updated_at,id FROM session_flush_jobs WHERE project_id=p.id AND status='failed'
+			SELECT extract_error,extract_work_phase_at,id FROM capture_messages WHERE project_id=p.id AND extract_target IN ('session','session_end') AND extract_work_phase='failed'
 		) ORDER BY updated_at DESC,id LIMIT 1),''),
 		COALESCE((SELECT last_error_at FROM (
-			SELECT last_error_at,updated_at,id FROM capture_inbox WHERE project_id=p.id AND status='failed'
+			SELECT last_error_at,updated_at,id FROM capture_messages WHERE project_id=p.id AND status='failed' AND extract_result_unknown=0
 			UNION ALL
-			SELECT last_error_at,updated_at,id FROM session_flush_jobs WHERE project_id=p.id AND status='failed'
+			SELECT extract_error_at,extract_work_phase_at,id FROM capture_messages WHERE project_id=p.id AND extract_target IN ('session','session_end') AND extract_work_phase='failed'
 		) ORDER BY updated_at DESC,id LIMIT 1),''),
 		(SELECT count(*) FROM capture_filter_events f WHERE f.project_id=p.id) FROM projects p ORDER BY p.name,p.id`, nil, func(row rowScanner) (projectSummary, error) {
 		var p projectSummary

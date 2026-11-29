@@ -6,8 +6,11 @@ import (
 	"encoding/json"
 	"maps"
 	"net/http"
+	"net/http/httptrace"
+	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/zwhu/memlane/core/engine"
@@ -101,8 +104,66 @@ func (a *Adapter) Ingest(ctx context.Context, req engine.IngestRequest) (engine.
 
 func (a *Adapter) Extract(ctx context.Context, req engine.ExtractRequest) (engine.ExtractResult, error) {
 	var result engine.ExtractResult
+	var dispatchErr error
+	var once sync.Once
+	progressContext, stopProgress := context.WithCancel(ctx)
+	progressDone := make(chan struct{})
+	defer func() {
+		stopProgress()
+		<-progressDone
+	}()
+	go func() {
+		defer close(progressDone)
+		if req.AttemptID != "" && req.OnEnginePhase != nil {
+			a.pollExtractionProgress(progressContext, req)
+		}
+	}()
+	if req.OnDispatched != nil {
+		ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if info.Err == nil {
+				once.Do(func() { dispatchErr = req.OnDispatched() })
+			}
+		}})
+	}
 	err := a.client.request(ctx, http.MethodPost, "/extract", nil, req, &result)
+	once.Do(func() {})
+	if err == nil {
+		err = dispatchErr
+	}
 	return result, err
+}
+
+func (a *Adapter) pollExtractionProgress(ctx context.Context, req engine.ExtractRequest) {
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
+	var previous string
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			var result struct {
+				Phase string `json:"phase"`
+			}
+			if err := a.client.request(ctx, http.MethodGet, "/extract/progress/"+url.PathEscape(req.AttemptID), nil, nil, &result); err != nil {
+				continue
+			}
+			if (result.Phase == "engine_waiting" || result.Phase == "engine_started") && result.Phase != previous {
+				if err := req.OnEnginePhase(result.Phase); err == nil {
+					previous = result.Phase
+				}
+			}
+			if previous == "engine_started" {
+				return
+			}
+		}
+	}
+}
+
+func (a *Adapter) ConfirmSessionEntryCoverage(ctx context.Context, req engine.ExtractRequest) ([]string, error) {
+	var result engine.ExtractResult
+	err := a.client.request(ctx, http.MethodPost, "/extract/coverage", nil, req, &result)
+	return result.CoveredEntryIDs, err
 }
 
 func (a *Adapter) Search(ctx context.Context, req engine.SearchRequest) (engine.SearchResult, error) {

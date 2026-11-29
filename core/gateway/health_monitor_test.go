@@ -449,12 +449,12 @@ func TestRuntimeMonitorReportsLiveTodayKnowledgeCountAndProjectQueues(t *testing
 	seedDoc(t, store, "foreign", "today-foreign", "knowledge", "code_change", now, -50)
 
 	// Seed 1 pending capture_inbox + 1 processing session_flush_job + 1 pending catalog_publish_state.
-	if _, err := store.DB().ExecContext(ctx, `INSERT INTO capture_inbox(id,project_id,dataset_id,agent_id,session_id,message_id,kind,payload_json,status,attempts,created_at,updated_at)
+	if _, err := store.DB().ExecContext(ctx, `INSERT INTO capture_messages(id,project_id,dataset_id,agent_id,session_id,message_id,kind,payload_json,status,attempts,created_at,updated_at)
 		VALUES('inb-1','p','ds','agent','s1','m1','capture_qa','{}','pending',0,?,?)`, domain.NowUTCNS(), domain.NowUTCNS()); err != nil {
 		t.Fatalf("insert capture_inbox: %v", err)
 	}
-	if _, err := store.DB().ExecContext(ctx, `INSERT INTO session_flush_jobs(id,project_id,dataset_id,session_id,status,attempts,ready_at,first_queued_at,created_at,updated_at)
-		VALUES('flush-1','p','ds','s2','processing',1,?,?,?,?)`, domain.NowUTCNS(), domain.NowUTCNS(), domain.NowUTCNS(), domain.NowUTCNS()); err != nil {
+	if _, err := store.DB().ExecContext(ctx, `INSERT INTO capture_messages(id,project_id,dataset_id,session_id,extract_work_phase,extract_attempts,extract_ready_at,extract_first_queued_at,created_at,updated_at,message_id,kind,extract_target,extract_batch_id)
+		VALUES('flush-1','p','ds','s2','claimed',1,?,?,?,?,'m2','capture_qa','session','flush:1')`, domain.NowUTCNS(), domain.NowUTCNS(), domain.NowUTCNS(), domain.NowUTCNS()); err != nil {
 		t.Fatalf("insert session_flush_jobs: %v", err)
 	}
 	if _, err := store.DB().ExecContext(ctx, `INSERT INTO catalog_publish_state(dataset_id,project_id,status,updated_at)

@@ -12,141 +12,85 @@ import (
 	"time"
 )
 
-func TestSchemaV4ToV5MigrationAndSessionFlushJobs(t *testing.T) {
+func TestSchemaV4CaptureMigrationAndSessionEnd(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "v4.sqlite3")
 	db, err := OpenPrivateSQLite(path)
 	must(t, err)
 	v4Capture := strings.ReplaceAll(captureDDL, captureInboxV5IndexesDDL+sessionFlushDDL, "")
-	v4Schema := strings.ReplaceAll(schemaDDL, captureDDL, v4Capture)
+	v4Schema := strings.ReplaceAll(schemaDDL, captureMessagesDDL, v4Capture)
 	must(t, execSQL(ctx, db, v4Schema+`
 		INSERT INTO schema_meta VALUES(1,4,'created','updated');
 		INSERT INTO projects(id,name,dataset_id) VALUES('p1','Project 1','ds-1');
 	`))
 	must(t, db.Close())
-
 	for range 2 {
 		store, err := OpenStore(path)
 		must(t, err)
 		version, err := store.SchemaVersion()
 		must(t, err)
 		if version != SchemaVersion {
-			t.Fatalf("migrated version = %d, want %d", version, SchemaVersion)
+			t.Fatalf("migrated version = %d", version)
 		}
 		must(t, store.Close())
 	}
-
 	s, err := OpenStore(path)
 	must(t, err)
 	defer func() { must(t, s.Close()) }()
-
-	// Enqueue, dedupe, claim, fail, retry, succeed, re-enqueue.
+	_, queued, err := s.EnqueueSessionFlushJob(ctx, "p1", "ds-1", "sess-1")
+	must(t, err)
+	if queued {
+		t.Fatal("empty session queued")
+	}
+	item, err := s.EnqueueInboxItem(ctx, CaptureInboxItem{ID: "i1", ProjectID: "p1", DatasetID: "ds-1", AgentID: "agent", SessionID: "sess-1", MessageID: "m1", Kind: "capture_trace", PayloadJSON: `{}`})
+	must(t, err)
 	job, queued, err := s.EnqueueSessionFlushJob(ctx, "p1", "ds-1", "sess-1")
 	must(t, err)
-	if !queued || job.Status != "pending" || job.ProjectID != "p1" || !strings.HasPrefix(job.ID, "flush:") {
-		t.Fatalf("first enqueue = (%+v, %v)", job, queued)
+	if !queued {
+		t.Fatal("unflushed session not queued")
 	}
-	dup, queued, err := s.EnqueueSessionFlushJob(ctx, "p1", "ds-1", "sess-1")
-	must(t, err)
-	if queued || dup.ID != job.ID {
-		t.Fatalf("duplicate pending enqueue = (%+v, %v)", dup, queued)
-	}
-
-	// An in-flight or failed inbox item for the same session must block claiming its flush job.
-	inboxItem, err := s.EnqueueInboxItem(ctx, CaptureInboxItem{
-		ID: "in-1", ProjectID: "p1", DatasetID: "ds-1", AgentID: "agent",
-		SessionID: "sess-1", MessageID: "m1", Kind: "capture_trace", PayloadJSON: `{"content":{}}`,
-	})
-	must(t, err)
 	_, err = s.ClaimNextSessionFlushExcludingDatasets(ctx, nil)
 	wantError(t, err, ErrNotFound)
-
-	// Mark inbox item failed: flush must still wait until failed item is retried & succeeded.
 	_, err = s.ClaimNextInboxItem(ctx)
 	must(t, err)
-	must(t, s.MarkInboxFailed(ctx, inboxItem.ID, "trace failed"))
+	must(t, s.MarkInboxFailed(ctx, item.ID, "trace failed"))
 	_, err = s.ClaimNextSessionFlushExcludingDatasets(ctx, nil)
 	wantError(t, err, ErrNotFound)
-
-	// Retry and succeed the inbox item; now flush job is claimable (unless dataset excluded).
-	_, err = s.RetryInboxItem(ctx, inboxItem.ID)
+	_, err = s.RetryInboxItem(ctx, item.ID)
 	must(t, err)
 	_, err = s.ClaimNextInboxItem(ctx)
 	must(t, err)
-	must(t, s.MarkInboxSucceeded(ctx, inboxItem.ID))
-
+	must(t, s.MarkInboxSucceeded(ctx, item.ID))
 	_, err = s.ClaimNextSessionFlushExcludingDatasets(ctx, []string{"ds-1"})
 	wantError(t, err, ErrNotFound)
-
-	claimed, err := s.ClaimNextSessionFlushExcludingDatasets(ctx, []string{"ds-other"})
+	claimed, err := s.ClaimNextSessionFlushExcludingDatasets(ctx, nil)
 	must(t, err)
 	if claimed.ID != job.ID || claimed.Status != "processing" || claimed.Attempts != 1 {
-		t.Fatalf("claimed flush = %+v", claimed)
+		t.Fatalf("claimed: %+v", claimed)
 	}
-
-	// RecoverStaleProcessing transitions processing -> pending.
-	recInbox, recFlush, err := s.RecoverStaleProcessing(ctx)
+	_, recovered, err := s.RecoverStaleProcessing(ctx)
 	must(t, err)
-	if recInbox != 0 || recFlush != 1 {
-		t.Fatalf("recovered = (%d, %d), want (0, 1)", recInbox, recFlush)
+	if recovered != 1 {
+		t.Fatalf("recovered %d", recovered)
 	}
-	claimed, err = s.ClaimNextSessionFlushExcludingDatasets(ctx, nil)
+	next, err := s.ClaimNextSessionFlushExcludingDatasets(ctx, nil)
 	must(t, err)
-	failedRequeued, err := s.MarkSessionFlushFailed(ctx, claimed.ID, "summary failed")
-	must(t, err)
-	if failedRequeued {
-		t.Fatal("expected failedRequeued=false without rerun_requested")
-	}
+	wantError(t, s.CompleteSessionExtraction(ctx, claimed, "succeeded", "", "late", nil), ErrNotFound)
+	must(t, s.CompleteSessionExtraction(ctx, next, "failed", "summary failed", "", nil))
 	failed, err := s.GetSessionFlushJob(ctx, "ds-1", "sess-1")
 	must(t, err)
 	if failed.Status != "failed" || failed.LastError != "summary failed" || failed.LastErrorAt == "" {
-		t.Fatalf("failed flush = %+v", failed)
+		t.Fatalf("failed: %+v", failed)
 	}
-
-	retried, err := s.RetrySessionFlushJob(ctx, claimed.ID)
+	_, err = s.RetrySessionFlushJob(ctx, next.ID)
 	must(t, err)
-	if retried.Status != "pending" || retried.LastError != "" {
-		t.Fatalf("retried flush = %+v", retried)
-	}
-	claimed, err = s.ClaimNextSessionFlushExcludingDatasets(ctx, nil)
+	next, err = s.ClaimNextSessionFlushExcludingDatasets(ctx, nil)
 	must(t, err)
-	requeuedFlag, err := s.MarkSessionFlushSucceeded(ctx, claimed.ID)
+	must(t, s.CompleteSessionExtraction(ctx, next, "succeeded", "", "run", nil))
+	_, queued, err = s.EnqueueSessionFlushJob(ctx, "p1", "ds-1", "sess-1")
 	must(t, err)
-	if requeuedFlag {
-		t.Fatal("expected requeued=false when rerun was not requested")
-	}
-
-	// New session-end after succeeded re-enqueues cleanly.
-	requeued, queued, err := s.EnqueueSessionFlushJob(ctx, "p1", "ds-1", "sess-1")
-	must(t, err)
-	if !queued || requeued.Status != "pending" || requeued.ID != job.ID {
-		t.Fatalf("re-enqueued flush = (%+v, %v)", requeued, queued)
-	}
-
-	// Enqueue while processing sets rerun_requested=1 and re-queues atomically on completion.
-	claimed, err = s.ClaimNextSessionFlushExcludingDatasets(ctx, nil)
-	must(t, err)
-	inFlight, queued, err := s.EnqueueSessionFlushJob(ctx, "p1", "ds-1", "sess-1")
-	must(t, err)
-	if queued || !inFlight.RerunRequested || inFlight.Status != "processing" {
-		t.Fatalf("in-flight enqueue = (%+v, %v)", inFlight, queued)
-	}
-	requeuedFlag, err = s.MarkSessionFlushSucceeded(ctx, claimed.ID)
-	must(t, err)
-	if !requeuedFlag {
-		t.Fatal("expected requeued=true when rerun_requested=1")
-	}
-	pendingAgain, err := s.GetSessionFlushJob(ctx, "ds-1", "sess-1")
-	must(t, err)
-	if pendingAgain.Status != "pending" || pendingAgain.RerunRequested {
-		t.Fatalf("expected pending with rerun_requested=false, got %+v", pendingAgain)
-	}
-	claimed, err = s.ClaimNextSessionFlushExcludingDatasets(ctx, nil)
-	must(t, err)
-	requeuedFlag, err = s.MarkSessionFlushSucceeded(ctx, claimed.ID)
-	must(t, err)
-	if requeuedFlag {
-		t.Fatal("expected final completion requeued=false")
+	if queued {
+		t.Fatal("duplicate SessionEnd repeated completed work")
 	}
 }
 
@@ -355,7 +299,7 @@ func TestSubmitRememberCaptureCapacityOnReplay(t *testing.T) {
 	_, err = s.EnqueueInboxItem(ctx, cancelled.Inbox)
 	must(t, err)
 	must(t, s.WithTx(ctx, func(tx *sql.Tx) error {
-		return execSQL(ctx, tx, `UPDATE capture_inbox SET status='cancelled_project_removed' WHERE id=?`, cancelled.Inbox.ID)
+		return execSQL(ctx, tx, `UPDATE capture_messages SET status='cancelled_project_removed' WHERE id=?`, cancelled.Inbox.ID)
 	}))
 	_, err = s.SubmitRememberCapture(ctx, cancelled, nil, true)
 	wantError(t, err, ErrInboxCapacityExceeded)
@@ -499,7 +443,7 @@ func TestRecoverStaleProcessingBeforeAndFlushFailedRerunAndQueueOrder(t *testing
 	_, err = s.ClaimNextInboxItem(ctx)
 	must(t, err)
 	must(t, s.WithTx(ctx, func(tx *sql.Tx) error {
-		return execSQL(ctx, tx, `UPDATE capture_inbox SET updated_at='9999-12-31T23:59:59.000000+00:00' WHERE id='fresh-in'`)
+		return execSQL(ctx, tx, `UPDATE capture_messages SET updated_at='9999-12-31T23:59:59.000000+00:00' WHERE id='fresh-in'`)
 	}))
 
 	recInbox, recFlush, err := s.RecoverStaleProcessingBefore(ctx, cutoff)
@@ -515,40 +459,6 @@ func TestRecoverStaleProcessingBeforeAndFlushFailedRerunAndQueueOrder(t *testing
 		t.Fatalf("unexpected statuses: stale=%s fresh=%s", staleItem.Status, freshItem.Status)
 	}
 
-	// 2. MarkSessionFlushFailed with rerun_requested=1 must requeue to pending (not drop to failed).
-	must(t, s.UpsertProject(ctx, Project{ID: "p-order", Name: "Order Project", DatasetID: "ds-order"}))
-	jobA, _, err := s.EnqueueSessionFlushJob(ctx, "p-order", "ds-order", "sess-a")
-	must(t, err)
-	jobB, _, err := s.EnqueueSessionFlushJob(ctx, "p-order", "ds-order", "sess-b")
-	must(t, err)
-	// Ensure deterministic updated_at ordering: sess-a earlier than sess-b.
-	must(t, s.WithTx(ctx, func(tx *sql.Tx) error {
-		if err := execSQL(ctx, tx, `UPDATE session_flush_jobs SET created_at='2026-01-01T00:00:01.000000+00:00',updated_at='2026-01-01T00:00:01.000000+00:00' WHERE id=?`, jobA.ID); err != nil {
-			return err
-		}
-		return execSQL(ctx, tx, `UPDATE session_flush_jobs SET created_at='2026-01-01T00:00:02.000000+00:00',updated_at='2026-01-01T00:00:02.000000+00:00' WHERE id=?`, jobB.ID)
-	}))
-
-	claimed, err := s.ClaimNextSessionFlushInDatasets(ctx, []string{"ds-order"})
-	must(t, err)
-	if claimed.ID != jobA.ID {
-		t.Fatalf("first claimed = %s, want %s", claimed.ID, jobA.ID)
-	}
-	// While sess-a is processing, a second /session-end arrives -> rerun_requested=1.
-	_, _, err = s.EnqueueSessionFlushJob(ctx, "p-order", "ds-order", "sess-a")
-	must(t, err)
-	// First flush fails -> must requeue sess-a to pending (at tail of updated_at), NOT leave it failed.
-	requeued, err := s.MarkSessionFlushFailed(ctx, jobA.ID, "transient error")
-	must(t, err)
-	if !requeued {
-		t.Fatal("expected MarkSessionFlushFailed to requeue when rerun_requested=1")
-	}
-	// 3. Requeued sess-a has newer updated_at, so sess-b MUST be claimed next (no starvation by sess-a's older created_at!).
-	nextClaimed, err := s.ClaimNextSessionFlushInDatasets(ctx, []string{"ds-order"})
-	must(t, err)
-	if nextClaimed.ID != jobB.ID {
-		t.Fatalf("expected sess-b (%s) next after sess-a requeue, got %s", jobB.ID, nextClaimed.ID)
-	}
 }
 
 func TestSchemaV5ToV6MigrationPreservesRowsAndAcceptsCancelledStatus(t *testing.T) {
@@ -556,7 +466,7 @@ func TestSchemaV5ToV6MigrationPreservesRowsAndAcceptsCancelledStatus(t *testing.
 	path := filepath.Join(t.TempDir(), "v5.sqlite3")
 	db, err := OpenPrivateSQLite(path)
 	must(t, err)
-	v5Schema := strings.ReplaceAll(schemaDDL,
+	v5Schema := strings.ReplaceAll(strings.ReplaceAll(schemaDDL, captureMessagesDDL, captureDDL),
 		"CHECK(status IN ('pending','processing','succeeded','failed','cancelled_project_removed'))",
 		"CHECK(status IN ('pending','processing','succeeded','failed'))")
 	must(t, execSQL(ctx, db, v5Schema+`
@@ -647,10 +557,12 @@ func TestDeleteProjectAtomicCleanupAndProtectedGuard(t *testing.T) {
 	must(t, err)
 	// c2 stays processing, 3rd item stays pending.
 
+	seedCaptureTrace(t, s, "p-del", "ds-del", "sf-proc")
 	fl1, _, err := s.EnqueueSessionFlushJob(ctx, "p-del", "ds-del", "sf-proc")
 	must(t, err)
 	_, err = s.ClaimNextSessionFlushInDatasets(ctx, []string{"ds-del"})
 	must(t, err)
+	seedCaptureTrace(t, s, "p-del", "ds-del", "sf-pend")
 	fl2, _, err := s.EnqueueSessionFlushJob(ctx, "p-del", "ds-del", "sf-pend")
 	must(t, err)
 
@@ -693,7 +605,7 @@ func TestDeleteProjectAtomicCleanupAndProtectedGuard(t *testing.T) {
 	must(t, err)
 	gotFl2, err := s.GetSessionFlushJob(ctx, "ds-del", "sf-pend")
 	must(t, err)
-	if gotFl1.ID != fl1.ID || gotFl1.Status != "processing" || gotFl2.ID != fl2.ID || gotFl2.Status != "cancelled_project_removed" {
+	if gotFl1.ID != fl1.ID || gotFl1.Status != "cancelled_project_removed" || gotFl2.ID != fl2.ID || gotFl2.Status != "cancelled_project_removed" {
 		t.Fatalf("unexpected flush statuses after delete: fl1=%+v fl2=%+v", gotFl1, gotFl2)
 	}
 
@@ -724,98 +636,32 @@ func TestDeletedProjectProcessingTasksNeverRequeueOrClaim(t *testing.T) {
 		must(t, err)
 	}
 
-	// Seed 4 processing flush jobs (with rerun_requested=1) to test DeleteProject, MarkSucceeded, MarkFailed, Requeue, and RecoverStale.
-	flSucc, _, err := s.EnqueueSessionFlushJob(ctx, "p-gone", "ds-gone", "sf-succ")
+	seedCaptureTrace(t, s, "p-gone", "ds-gone", "sf-succ")
+	_, _, err := s.EnqueueSessionFlushJob(ctx, "p-gone", "ds-gone", "sf-succ")
 	must(t, err)
-	flFail, _, err := s.EnqueueSessionFlushJob(ctx, "p-gone", "ds-gone", "sf-fail")
+	claim, err := s.ClaimNextSessionFlushInDatasets(ctx, []string{"ds-gone"})
 	must(t, err)
-	flReq, _, err := s.EnqueueSessionFlushJob(ctx, "p-gone", "ds-gone", "sf-req")
-	must(t, err)
-	flStale, _, err := s.EnqueueSessionFlushJob(ctx, "p-gone", "ds-gone", "sf-stale")
-	must(t, err)
-	for range 4 {
-		_, err = s.ClaimNextSessionFlushInDatasets(ctx, []string{"ds-gone"})
-		must(t, err)
-	}
-	// Trigger rerun_requested=1 while processing.
-	for _, sid := range []string{"sf-succ", "sf-fail", "sf-req", "sf-stale"} {
-		_, _, err = s.EnqueueSessionFlushJob(ctx, "p-gone", "ds-gone", sid)
-		must(t, err)
-	}
-
-	// DeleteProject must clear rerun_requested=0 immediately.
 	must(t, s.DeleteProject(ctx, "p-gone"))
-	for _, sid := range []string{"sf-succ", "sf-fail", "sf-req", "sf-stale"} {
-		got, err := s.GetSessionFlushJob(ctx, "ds-gone", sid)
+	must(t, s.RequeueInboxItem(ctx, "in-requeue"))
+	_, _, err = s.RecoverStaleProcessing(ctx)
+	must(t, err)
+	for _, id := range []string{"in-requeue", "in-stale"} {
+		item, err := s.GetInboxItem(ctx, id)
 		must(t, err)
-		if got.RerunRequested {
-			t.Fatalf("DeleteProject did not clear rerun_requested on %s: %+v", sid, got)
+		if item.Status != "cancelled_project_removed" {
+			t.Fatalf("orphan became claimable: %+v", item)
 		}
 	}
-
-	// RequeueInboxItem -> cancelled_project_removed, never pending/claimable.
-	must(t, s.RequeueInboxItem(ctx, "in-requeue"))
-	gotInReq, err := s.GetInboxItem(ctx, "in-requeue")
+	wantError(t, s.CompleteSessionExtraction(ctx, claim, "succeeded", "", "late", nil), ErrNotFound)
+	job, err := s.GetSessionFlushJob(ctx, "ds-gone", "sf-succ")
 	must(t, err)
-	if gotInReq.Status != "cancelled_project_removed" {
-		t.Fatalf("RequeueInboxItem status = %q, want cancelled_project_removed", gotInReq.Status)
+	if job.Status != "cancelled_project_removed" {
+		t.Fatalf("orphan extract: %+v", job)
 	}
-
-	// MarkSessionFlushSucceeded -> requeued=false, cancelled_project_removed.
-	requeued, err := s.MarkSessionFlushSucceeded(ctx, flSucc.ID)
-	must(t, err)
-	if requeued {
-		t.Fatal("MarkSessionFlushSucceeded must not requeue deleted project flush")
-	}
-	gotSucc, err := s.GetSessionFlushJob(ctx, "ds-gone", "sf-succ")
-	must(t, err)
-	if gotSucc.Status != "cancelled_project_removed" {
-		t.Fatalf("MarkSessionFlushSucceeded status = %q", gotSucc.Status)
-	}
-
-	// MarkSessionFlushFailed -> requeued=false, cancelled_project_removed.
-	requeued, err = s.MarkSessionFlushFailed(ctx, flFail.ID, "err")
-	must(t, err)
-	if requeued {
-		t.Fatal("MarkSessionFlushFailed must not requeue deleted project flush")
-	}
-	gotFail, err := s.GetSessionFlushJob(ctx, "ds-gone", "sf-fail")
-	must(t, err)
-	if gotFail.Status != "cancelled_project_removed" {
-		t.Fatalf("MarkSessionFlushFailed status = %q", gotFail.Status)
-	}
-
-	// RequeueSessionFlush -> cancelled_project_removed.
-	must(t, s.RequeueSessionFlush(ctx, flReq.ID))
-	gotFlReq, err := s.GetSessionFlushJob(ctx, "ds-gone", "sf-req")
-	must(t, err)
-	if gotFlReq.Status != "cancelled_project_removed" {
-		t.Fatalf("RequeueSessionFlush status = %q", gotFlReq.Status)
-	}
-
-	// RecoverStaleProcessingBefore -> cancels orphaned processing rows (not recovered to pending).
-	recIn, recFl, err := s.RecoverStaleProcessingBefore(ctx, "")
-	must(t, err)
-	if recIn != 0 || recFl != 0 {
-		t.Fatalf("RecoverStaleProcessingBefore recovered deleted project rows: (%d, %d)", recIn, recFl)
-	}
-	gotStaleIn, err := s.GetInboxItem(ctx, "in-stale")
-	must(t, err)
-	gotStaleFl, err := s.GetSessionFlushJob(ctx, "ds-gone", "sf-stale")
-	must(t, err)
-	if gotStaleIn.Status != "cancelled_project_removed" || gotStaleFl.ID != flStale.ID || gotStaleFl.Status != "cancelled_project_removed" {
-		t.Fatalf("stale orphan statuses: inbox=%s flush=%s", gotStaleIn.Status, gotStaleFl.Status)
-	}
-
-	// Even if a pending row somehow existed in DB for a removed project, ClaimNext* must never claim it.
-	must(t, s.WithTx(ctx, func(tx *sql.Tx) error {
-		return execSQL(ctx, tx, `UPDATE capture_inbox SET status='pending' WHERE id='in-requeue'`)
-	}))
+	must(t, execSQL(ctx, s.DB(), `UPDATE capture_messages SET status='pending' WHERE id='in-requeue'`))
 	_, err = s.ClaimNextInboxItem(ctx)
 	wantError(t, err, ErrNotFound)
-	must(t, s.WithTx(ctx, func(tx *sql.Tx) error {
-		return execSQL(ctx, tx, `UPDATE session_flush_jobs SET status='pending' WHERE id=?`, flReq.ID)
-	}))
+	must(t, execSQL(ctx, s.DB(), `UPDATE capture_messages SET extract_work_phase='queued' WHERE extract_batch_id=?`, claim.ID))
 	_, err = s.ClaimNextSessionFlushExcludingDatasets(ctx, nil)
 	wantError(t, err, ErrNotFound)
 }
@@ -862,32 +708,22 @@ func TestReconnectedProjectFlushOwnershipHandoverAndOrphanInboxNonBlocking(t *te
 	s := newTestStore(t)
 	ctx := context.Background()
 
-	// 1. 3B-R2-01: Old project A has a processing flush; A is removed and B reconnects same dataset;
-	// B calls EnqueueSessionFlushJob -> takes ownership of project_id and sets rerun_requested=1 ->
-	// when A's in-flight flush completes, it atomically requeues to pending for B instead of cancelling!
 	must(t, s.UpsertProject(ctx, Project{ID: "p-a", Name: "A", DatasetID: "ds-reconn"}))
-	fl, _, err := s.EnqueueSessionFlushJob(ctx, "p-a", "ds-reconn", "sess-handover")
+	seedCaptureTrace(t, s, "p-a", "ds-reconn", "sess-handover")
+	_, _, err := s.EnqueueSessionFlushJob(ctx, "p-a", "ds-reconn", "sess-handover")
 	must(t, err)
-	_, err = s.ClaimNextSessionFlushInDatasets(ctx, []string{"ds-reconn"})
+	old, err := s.ClaimNextSessionFlushInDatasets(ctx, []string{"ds-reconn"})
 	must(t, err)
-
 	must(t, s.DeleteProject(ctx, "p-a"))
 	must(t, s.UpsertProject(ctx, Project{ID: "p-b", Name: "B", DatasetID: "ds-reconn"}))
-
-	handed, queued, err := s.EnqueueSessionFlushJob(ctx, "p-b", "ds-reconn", "sess-handover")
+	seedCaptureTrace(t, s, "p-b", "ds-reconn", "sess-handover")
+	_, _, err = s.EnqueueSessionFlushJob(ctx, "p-b", "ds-reconn", "sess-handover")
 	must(t, err)
-	if queued || handed.ProjectID != "p-b" || !handed.RerunRequested || handed.Status != "processing" {
-		t.Fatalf("flush ownership handover failed: job=%+v queued=%v", handed, queued)
-	}
-	requeued, err := s.MarkSessionFlushSucceeded(ctx, fl.ID)
+	wantError(t, s.CompleteSessionExtraction(ctx, old, "succeeded", "", "late", nil), ErrNotFound)
+	current, err := s.ClaimNextSessionFlushInDatasets(ctx, []string{"ds-reconn"})
 	must(t, err)
-	if !requeued {
-		t.Fatal("expected flush to requeue for active reconnected project B")
-	}
-	claimedByB, err := s.ClaimNextSessionFlushInDatasets(ctx, []string{"ds-reconn"})
-	must(t, err)
-	if claimedByB.ProjectID != "p-b" || claimedByB.ID != fl.ID {
-		t.Fatalf("requeued flush not claimed for project B: %+v", claimedByB)
+	if current.ProjectID != "p-b" || old.ID == current.ID {
+		t.Fatalf("ownership handover attached stale attempt: %+v", current)
 	}
 
 	// 2. 3B-R2-02: Removed project's in-flight inbox failure marks cancelled_project_removed (not failed)
@@ -910,9 +746,10 @@ func TestReconnectedProjectFlushOwnershipHandoverAndOrphanInboxNonBlocking(t *te
 
 	// Even if a legacy failed row from p-old existed, B's flush must not be blocked.
 	must(t, s.WithTx(ctx, func(tx *sql.Tx) error {
-		return execSQL(ctx, tx, `UPDATE capture_inbox SET status='failed' WHERE id='in-old'`)
+		return execSQL(ctx, tx, `UPDATE capture_messages SET status='failed' WHERE id='in-old'`)
 	}))
 	must(t, s.UpsertProject(ctx, Project{ID: "p-new", Name: "New", DatasetID: "ds-unblock"}))
+	seedCaptureTrace(t, s, "p-new", "ds-unblock", "sess-unblock")
 	flNew, _, err := s.EnqueueSessionFlushJob(ctx, "p-new", "ds-unblock", "sess-unblock")
 	must(t, err)
 	claimedNew, err := s.ClaimNextSessionFlushInDatasets(ctx, []string{"ds-unblock"})
@@ -927,7 +764,7 @@ func TestSchemaV5ToV6NormalizesBraceAndUrnUUIDs(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "v5-uuid.sqlite3")
 	db, err := OpenPrivateSQLite(path)
 	must(t, err)
-	v5Schema := strings.ReplaceAll(schemaDDL,
+	v5Schema := strings.ReplaceAll(strings.ReplaceAll(schemaDDL, captureMessagesDDL, captureDDL),
 		"CHECK(status IN ('pending','processing','succeeded','failed','cancelled_project_removed'))",
 		"CHECK(status IN ('pending','processing','succeeded','failed'))")
 	must(t, execSQL(ctx, db, v5Schema+`
@@ -959,10 +796,11 @@ func TestSchemaV6ToV7AndDebouncedSessionFlush(t *testing.T) {
 	must(t, err)
 	v6Flush := strings.Replace(sessionFlushDDL,
 		" ready_at TEXT NOT NULL DEFAULT '', first_queued_at TEXT NOT NULL DEFAULT '', pending_qa_count INTEGER NOT NULL DEFAULT 0,\n", "", 1)
-	v6DDL := strings.Replace(schemaDDL, sessionFlushDDL, v6Flush, 1)
+	v6DDL := strings.Replace(strings.ReplaceAll(schemaDDL, captureMessagesDDL, captureDDL), sessionFlushDDL, v6Flush, 1)
 	must(t, execSQL(ctx, db, v6DDL+`
 		INSERT INTO schema_meta VALUES(1,6,'created','updated');
 		INSERT INTO projects(id,name,dataset_id) VALUES('p1','P1','ds-1');
+		INSERT INTO capture_receipts VALUES('legacy-key','u','ds-1','sess-legacy','legacy','digest','capture_qa','entry',NULL,'saved','2026-01-01T00:00:00.000000+00:00');
 		INSERT INTO session_flush_jobs(id,project_id,dataset_id,session_id,status,last_error,last_error_at,attempts,rerun_requested,created_at,updated_at)
 			VALUES('flush:legacy','p1','ds-1','sess-legacy','pending','','',0,0,'2026-01-01T00:00:00.000000+00:00','2026-01-01T00:00:00.000000+00:00');
 	`))
@@ -983,55 +821,68 @@ func TestSchemaV6ToV7AndDebouncedSessionFlush(t *testing.T) {
 	if legacy.ID != "flush:legacy" {
 		t.Fatalf("claimed legacy job = %+v", legacy)
 	}
-	_, err = s.MarkSessionFlushSucceeded(ctx, legacy.ID)
-	must(t, err)
+	must(t, s.CompleteSessionExtraction(ctx, legacy, "succeeded", "", "", nil))
 
 	base := time.Date(2026, 11, 28, 4, 0, 0, 0, time.UTC)
-	// 1. Quiet window defers claim until ready_at <= now.
-	j1, readyNow, err := s.ScheduleDebouncedSessionFlush(ctx, "p1", "ds-1", "sess-deb", base, 60*time.Second, 2*time.Minute, 3)
-	must(t, err)
-	if readyNow || j1.PendingQACount != 1 || j1.ReadyAt != FormatUTCMicro(base.Add(60*time.Second)) {
-		t.Fatalf("first debounced flush = (%+v, ready=%v)", j1, readyNow)
+	add := func(id string, offset time.Duration) (SessionFlushJob, bool) {
+		item := seedCaptureQA(t, s, "p1", "ds-1", "sess-deb", id)
+		ready, err := s.ScheduleDebouncedMessageExtraction(ctx, item, base.Add(offset), time.Minute, 2*time.Minute, 3)
+		must(t, err)
+		must(t, s.MarkInboxSucceeded(ctx, item.ID))
+		job, err := scanSessionFlushJob(s.DB().QueryRowContext(ctx, `SELECT * FROM (`+batchRows+`) WHERE
+		 dataset_id='ds-1' AND session_id='sess-deb' AND status='pending'`))
+		must(t, err)
+		return job, ready
 	}
-	if _, err := s.ClaimNextSessionFlushExcludingDatasetsAt(ctx, nil, base.Add(30*time.Second)); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("debounced job claimed early: err=%v", err)
+	j1, ready := add("one", 0)
+	if ready || j1.ReadyAt != FormatUTCMicro(base.Add(time.Minute)) {
+		t.Fatalf("first: %+v", j1)
 	}
-	// 2. Second Q&A at +90s pushes ready_at to maxWait (+120s), not +150s.
-	j2, readyNow, err := s.ScheduleDebouncedSessionFlush(ctx, "p1", "ds-1", "sess-deb", base.Add(90*time.Second), 60*time.Second, 2*time.Minute, 3)
-	must(t, err)
-	if readyNow || j2.PendingQACount != 2 || j2.ReadyAt != FormatUTCMicro(base.Add(2*time.Minute)) {
-		t.Fatalf("maxWait cap broken: (%+v, ready=%v)", j2, readyNow)
+	_, err = s.ClaimNextSessionFlushExcludingDatasetsAt(ctx, nil, base.Add(30*time.Second))
+	wantError(t, err, ErrNotFound)
+	j2, ready := add("two", 90*time.Second)
+	if ready || j2.ReadyAt != FormatUTCMicro(base.Add(2*time.Minute)) {
+		t.Fatalf("maxWait: %+v", j2)
 	}
-	// 3. Third Q&A hits batchThreshold=3 -> snaps ready_at='' immediately!
-	j3, readyNow, err := s.ScheduleDebouncedSessionFlush(ctx, "p1", "ds-1", "sess-deb", base.Add(95*time.Second), 60*time.Second, 2*time.Minute, 3)
-	must(t, err)
-	if !readyNow || j3.ReadyAt != "" || j3.PendingQACount != 3 {
-		t.Fatalf("batchThreshold did not promote to immediate: (%+v, ready=%v)", j3, readyNow)
+	j3, ready := add("three", 95*time.Second)
+	if !ready || j3.PendingQACount != 3 {
+		t.Fatalf("threshold: %+v", j3)
 	}
-	claimed, err := s.ClaimNextSessionFlushExcludingDatasetsAt(ctx, nil, base.Add(95*time.Second))
+	first, err := s.ClaimNextSessionFlushExcludingDatasetsAt(ctx, nil, base.Add(95*time.Second))
 	must(t, err)
-	if claimed.ID != j3.ID || claimed.PendingQACount != 0 || claimed.ReadyAt != "" {
-		t.Fatalf("claimed job state unexpected: %+v", claimed)
+	late, _ := add("four", 100*time.Second)
+	must(t, s.CompleteSessionExtraction(ctx, first, "succeeded", "", "run", first.EntryIDs))
+	if late.ID == first.ID || late.ReadyAt != FormatUTCMicro(base.Add(160*time.Second)) {
+		t.Fatalf("late member: %+v", late)
 	}
-	// 4. Q&A arriving while processing sets rerun_requested=1 with debounced ready_at preserved after completion.
-	_, _, err = s.ScheduleDebouncedSessionFlush(ctx, "p1", "ds-1", "sess-deb", base.Add(100*time.Second), 60*time.Second, 2*time.Minute, 3)
-	must(t, err)
-	requeuedNow, err := s.MarkSessionFlushSucceeded(ctx, claimed.ID)
-	must(t, err)
-	if requeuedNow {
-		t.Fatal("debounced rerun should not report immediate wakeup")
-	}
-	got, err := s.GetSessionFlushJob(ctx, "ds-1", "sess-deb")
-	must(t, err)
-	if got.Status != "pending" || got.ReadyAt != FormatUTCMicro(base.Add(160*time.Second)) {
-		t.Fatalf("debounced rerun after processing = %+v", got)
-	}
-	// 5. Immediate EnqueueSessionFlushJob (/session-end) promotes debounced pending job immediately.
 	promoted, queued, err := s.EnqueueSessionFlushJob(ctx, "p1", "ds-1", "sess-deb")
 	must(t, err)
-	if !queued || promoted.ReadyAt != "" {
-		t.Fatalf("EnqueueSessionFlushJob did not promote debounced job: (%+v, queued=%v)", promoted, queued)
+	if !queued || promoted.ID != late.ID || promoted.ReadyAt != "" {
+		t.Fatalf("SessionEnd: %+v", promoted)
 	}
+}
+
+func seedCaptureTrace(t *testing.T, s *Store, project, dataset, session string) {
+	t.Helper()
+	now := NowUTCMicro()
+	must(t, execSQL(context.Background(), s.DB(), `INSERT INTO capture_messages
+	 (id,project_id,dataset_id,agent_id,session_id,message_id,kind,status,capture_phase,extract_work_phase,created_at,updated_at)
+	 VALUES(?,?,?,?,?,?,'capture_trace','succeeded','saved','not_required',?,?)`,
+		project+":"+session, project, dataset, "agent", session, session, now, now))
+}
+
+func seedCaptureQA(t *testing.T, s *Store, project, dataset, session, id string) CaptureInboxItem {
+	t.Helper()
+	ctx := context.Background()
+	_, err := s.ReserveAndEnqueueCapture(ctx, EnqueueCaptureInput{
+		Receipt: CaptureReceipt{CaptureKey: id, UserID: "u", DatasetID: dataset, SessionID: session, MessageID: id, PayloadSHA256: "digest-" + id, EntryType: "capture_qa"},
+		Inbox:   CaptureInboxItem{ID: id, ProjectID: project, DatasetID: dataset, AgentID: "agent", SessionID: session, MessageID: id, CaptureKey: id, Kind: "capture_qa", PayloadJSON: `{}`},
+	})
+	must(t, err)
+	item, err := s.ClaimNextInboxItem(ctx)
+	must(t, err)
+	must(t, s.ConfirmCaptureStored(ctx, item, "entry-"+id, ""))
+	return item
 }
 
 func TestClaimNextFastInboxItemInDatasets(t *testing.T) {
@@ -1055,7 +906,7 @@ func TestClaimNextFastInboxItemInDatasets(t *testing.T) {
 	enqueue("tg-dup-rev", "capture_trace", "s1", `{"content":{"origin_function":"Read"},"extract_mode":"tool_graph","Extract_Mode":"default"}`)
 	enqueue("qa-non-owner", "capture_qa", "s1", `{"content":{"question":"q","answer":"a"},"engine_user_id":"user-2"}`)
 	enqueue("qa-non-owner-case", "capture_qa", "s1", `{"content":{"question":"q","answer":"a"},"ENGINE_USER_ID":"user-2"}`)
-	_, err = s.DB().ExecContext(ctx, `INSERT INTO capture_inbox(id,project_id,dataset_id,agent_id,session_id,message_id,kind,payload_json,status,attempts,created_at,updated_at)
+	_, err = s.DB().ExecContext(ctx, `INSERT INTO capture_messages(id,project_id,dataset_id,agent_id,session_id,message_id,kind,payload_json,status,attempts,created_at,updated_at)
 		VALUES
 		('qa-no-sess','p1','ds-1','agent','','qa-no-sess','capture_qa','{"content":{"question":"q","answer":"a"}}','pending',0,'2026-01-01T00:00:00.000000+00:00','2026-01-01T00:00:00.000000+00:00'),
 		('trace-bad-json','p1','ds-1','agent','s1','trace-bad-json','capture_trace','{bad-json','pending',0,'2026-01-01T00:00:00.000000+00:00','2026-01-01T00:00:00.000000+00:00')`)
@@ -1093,12 +944,15 @@ func TestSessionFlushFairSchedulingAgingAndRestartPreservation(t *testing.T) {
 
 	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
 	seedJob := func(sess string, queuedAt, updatedAt time.Time, pendingQA int) SessionFlushJob {
-		job, _, err := s.EnqueueSessionFlushJob(ctx, "p-fair", "ds-fair", sess)
+		for i := range pendingQA {
+			item := seedCaptureQA(t, s, "p-fair", "ds-fair", sess, fmt.Sprintf("%s-%d", sess, i))
+			_, err := s.ScheduleDebouncedMessageExtraction(ctx, item, queuedAt, 0, 0, 0)
+			must(t, err)
+			must(t, s.MarkInboxSucceeded(ctx, item.ID))
+		}
+		job, err := s.GetSessionFlushJob(ctx, "ds-fair", sess)
 		must(t, err)
-		must(t, s.WithTx(ctx, func(tx *sql.Tx) error {
-			return execSQL(ctx, tx, `UPDATE session_flush_jobs SET first_queued_at=?,created_at=?,updated_at=?,pending_qa_count=?,ready_at='' WHERE id=?`,
-				FormatUTCMicro(queuedAt), FormatUTCMicro(queuedAt), FormatUTCMicro(updatedAt), pendingQA, job.ID)
-		}))
+		must(t, execSQL(ctx, s.DB(), `UPDATE capture_messages SET extract_work_phase_at=? WHERE extract_batch_id=?`, FormatUTCMicro(updatedAt), job.ID))
 		return job
 	}
 
@@ -1117,7 +971,7 @@ func TestSessionFlushFairSchedulingAgingAndRestartPreservation(t *testing.T) {
 		}
 		if i == 0 {
 			// Verify restart recovery & requeue preserve immutable first_queued_at (never kick to tail via updated_at).
-			must(t, s.RequeueSessionFlush(ctx, claimed.ID))
+			must(t, s.CompleteSessionExtraction(ctx, claimed, "queued", "", "", nil))
 			requeued, err := s.GetSessionFlushJob(ctx, "ds-fair", "sess-aged-1")
 			must(t, err)
 			if requeued.FirstQueuedAt != FormatUTCMicro(now.Add(-25*time.Minute)) {
@@ -1132,8 +986,8 @@ func TestSessionFlushFairSchedulingAgingAndRestartPreservation(t *testing.T) {
 			// RecoverStaleProcessingBefore must ALSO preserve first_queued_at.
 			_, recFlush, err := s.RecoverStaleProcessingBefore(ctx, "")
 			must(t, err)
-			if recFlush != 1 {
-				t.Fatalf("expected 1 recovered flush, got %d", recFlush)
+			if recFlush != 12 {
+				t.Fatalf("expected 12 recovered batch members, got %d", recFlush)
 			}
 			recovered, err := s.GetSessionFlushJob(ctx, "ds-fair", "sess-aged-1")
 			must(t, err)
@@ -1146,7 +1000,7 @@ func TestSessionFlushFairSchedulingAgingAndRestartPreservation(t *testing.T) {
 				t.Fatalf("recovered old job kicked to tail: claimed %s, want %s", claimed.ID, agedOldest.ID)
 			}
 		}
-		_, err = s.MarkSessionFlushSucceeded(ctx, claimed.ID)
+		err = s.CompleteSessionExtraction(ctx, claimed, "succeeded", "", "", claimed.EntryIDs)
 		must(t, err)
 	}
 }

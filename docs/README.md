@@ -43,6 +43,7 @@
 | [native-first-screen-performance-20261122.md](research/native-first-screen-performance-20261122.md) | Native 客户端首屏 20× 性能基线拆解、启动并发风暴归因与优化路线研究 |
 | [install-dependency-slimming-20261125.md](research/install-dependency-slimming-20261125.md) | 首次安装 7 项依赖体积实测、171 包导入链路与零侵入分级瘦身研究 |
 | [docker-deployment-architecture-20261125.md](research/docker-deployment-architecture-20261125.md) | 本机/远程 Docker 部署边界选型、安全穿透、数据卷锁语义与分阶段落地路线图 |
+| [消息与采集状态设计图解](research/message-capture-design-20261130.html) · [历史缺陷与现场对账](research/message-capture-status-20261130.md) · [重构讨论记录](research/message-capture-status-20261130.md#discussion-record) | 分层与表关系、字段及 DDL、消息 JSON、入库与恢复时序，以及项目页和托盘计数。相关设计遵循[数据库状态字段准则](architecture/boundaries.md#database-state-rules)。 |
 
 ## 5. 工程规范、复盘与模板 (`engineering/`)
 

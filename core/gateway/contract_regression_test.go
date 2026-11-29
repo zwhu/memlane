@@ -93,7 +93,7 @@ func (m *contractMockEngine) Extract(_ context.Context, req engine.ExtractReques
 	if m.extractErr != nil {
 		return engine.ExtractResult{}, m.extractErr
 	}
-	return engine.ExtractResult{OK: true, ModelDigest: m.modelDigest}, nil
+	return engine.ExtractResult{OK: true, ModelDigest: m.modelDigest, CoveredEntryIDs: req.ExpectedEntryIDs}, nil
 }
 
 func (m *contractMockEngine) Search(_ context.Context, req engine.SearchRequest) (engine.SearchResult, error) {
@@ -357,9 +357,10 @@ func TestContractHalfFailedRetryZeroReceiptConflict(t *testing.T) {
 		return engine.IngestResult{OK: true, EntryID: "e1"}, nil
 	}
 	eng.extractErr = &engine.EngineError{
-		Code:    "extract_timeout",
-		Message: "engine request timed out",
-		Err:     errors.Join(engine.ErrUnavailable, context.DeadlineExceeded),
+		Code:       "official_extract_failed",
+		StatusCode: http.StatusServiceUnavailable,
+		Message:    "engine reported extraction failure",
+		Err:        engine.ErrUnavailable,
 	}
 
 	agentToken := "tok-retry-agent"
@@ -389,7 +390,7 @@ func TestContractHalfFailedRetryZeroReceiptConflict(t *testing.T) {
 		t.Fatalf("POST /ingest = %d, want 202", status)
 	}
 
-	// Attempt 1: Ingest succeeds (e1, receipt saved), Extract fails with extract_timeout.
+	// Attempt 1: Ingest succeeds (e1, receipt saved), Extract reports a confirmed failure.
 	worked, err := srv.Inbox().ProcessOnce(ctx)
 	if err != nil || !worked {
 		t.Fatalf("attempt 1 ProcessOnce = (%v, %v), want (true, nil)", worked, err)

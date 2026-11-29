@@ -53,7 +53,7 @@ MCP 链路分为「宿主侧轻量 stdio 桥接」与「接入网关内嵌 MCP S
    │
    ├─ 统一主体鉴权：core/gateway/agentauth（与 /ingest /recall 共用 Authenticator）
    ├─ 协议分发层：core/gateway/mcp（JSON-RPC 2.0 单条/批量，GET 能力探针）
-   │    ├─ remember / remember_status ──▶ core/gateway/mcp_remember.go（3s 快路径 + capture_inbox 异步回退）
+   │    ├─ remember / remember_status ──▶ core/gateway/mcp_remember.go（3s 快路径 + 采集消息异步回退）
    │    ├─ recall / health            ──▶ core/gateway/recall（多范围并发故障隔离 + 配额合并 + 授权过滤）
    │    └─ 单点状态与 ACL             ──▶ core/domain（memlane.sqlite3）
    ▼
@@ -85,8 +85,8 @@ MCP 链路分为「宿主侧轻量 stdio 桥接」与「接入网关内嵌 MCP S
 
 | 工具 | 定位 | 必填参数 | 所需权限 | 关键输出 |
 | --- | --- | --- | --- | --- |
-| `remember` | 显式保存内容到指定授权项目 | `content` +（`project_id` 或 `project_path`） | 项目 `maintain`（仅当 `auto_capture=true` 时额外校验自动采集开关） | `status`（`saved` / `queued`）、`saved`、`task_id`、`entry_id`、`document_id`、`idempotency_key`、`deduplicated` |
-| `remember_status` | 查询之前提交的 `remember` 任务进度 | `task_id` | 任务所属 Agent 本人 + 项目 `read`/`maintain` | `status`（`pending`/`processing`/`succeeded`/`failed`/`cancelled_project_removed`）、`saved`、`entry_id`、`document_id`、`last_error`（脱敏） |
+| `remember` | 显式保存内容到指定授权项目 | `content` +（`project_id` 或 `project_path`） | 项目 `maintain`（仅当 `auto_capture=true` 时额外校验自动采集开关） | `status`（`saved` / `queued` / `unconfirmed`）、`saved`、`task_id`、`entry_id`、`document_id`、`idempotency_key`、`deduplicated` |
+| `remember_status` | 查询之前提交的 `remember` 任务进度 | `task_id` | 任务所属 Agent 本人 + 项目 `read`/`maintain` | `status`（`pending`/`processing`/`succeeded`/`failed`/`unconfirmed`/`cancelled_project_removed`）、`saved`、`entry_id`、`document_id`、`last_error`（脱敏） |
 | `recall` | 主动按自然语言检索授权记忆与图谱 | `query`（可选 `project_id`/`project_path`、`kind`、`mode`、`limit`） | 项目与/或通用记忆 `read`/`maintain` | `hits`、`graph_context`、`mode`、`degraded_to_chunks`、`partial`、`scope_errors` |
 | `health` | 查看记忆引擎状态与当前主体授权范围 | 无（`{}`） | 已注册且未退役的 Agent 身份 | `engine`（不含本机 `StorePath`）、`scopes`（`project`/`code`/`common` 列表） |
 
@@ -95,19 +95,20 @@ MCP 链路分为「宿主侧轻量 stdio 桥接」与「接入网关内嵌 MCP S
 完整实现位于 [core/gateway/mcp/tools.go](../../core/gateway/mcp/tools.go) 与 [core/gateway/mcp_remember.go](../../core/gateway/mcp_remember.go)：
 
 1. **输入与确定性幂等键**：支持 `kind` 为 `document`（默认）、`capture_qa` 或 `capture_trace`，以及可选 `session_id`、`message_id`、`idempotency_key`、`context_date`、`metadata`。若调用方未显式传入 `idempotency_key`，当 `session_id` 与 `message_id` 齐全时按 `(receiptUser, datasetID, sessionID, messageID, kind)` 计算 `mcp:<sha256>`；否则对完整规范化内容与元数据计算确定性 `mcp:<sha256>`，确保客户端重试不产生重复入库。
-2. **单事务入账与去重**：持有 `RegistryLocker` 二次复核项目与 `maintain` 权限后，在 `memlane.sqlite3` 单事务内核对 `capture_receipts` 与 `capture_inbox`（生成确定性 `task_id`）：
+2. **单事务入账与去重**：持有 `RegistryLocker` 二次复核项目与 `maintain` 权限后，在 `memlane.sqlite3` 单事务内按采集键核对 `capture_messages` 的消息归属、引擎回执与任务状态（生成确定性 `task_id`）：
    - 同幂等键但载荷或归属不一致 → 返回冲突错误（`ErrConflict`）。
-   - 同幂等键且已持久化成功 → 直接返回 `status: "saved", saved: true, deduplicated: true`。
+   - 同幂等键且任务已经确认完成 → 直接返回 `status: "saved", saved: true, deduplicated: true`。
    - 排队中或处理中的重复请求返回原任务的 `task_id` 和 `queued` 状态。之前失败或因项目移除而取消的任务，成功重排后会唤醒 `InboxWorker`。
    - 新建任务、补建待处理任务或恢复已取消任务时，与 Hook 共用收件箱容量。超过条数或字节数上限时，MCP 返回工具错误 `Capture inbox capacity limit reached`，事务回滚。已计入积压的失败任务原位重排，已保存的旧回执仍可补建用于查询的完成记录。
 3. **3 秒快路径（Fast-Path）**：当当前无在途模型热切换且存在有效 `active` 模型摘要时，尝试在 3 秒预算内（且为上游 context 预留 500ms 余量）连续完成：
-   - `MemoryEngine.Ingest` 写入原始记录 → 标记 `capture_receipts` 已保存；
+   - `MemoryEngine.Ingest` 写入原始记录 → 在消息行记下引擎条目 ID 和采集成功；
    - `MemoryEngine.Extract` 触发记忆提炼（`capture_trace` 除外）；
    - 按目标 `dataset_id` 增量发布目录投影（`SyncDatasetCatalog` / `SyncDatasetSessions`）；
-   - 标记 `capture_inbox` 为 `succeeded`，向调用方返回 `status: "saved", saved: true`。
+   - 在该消息行标记任务为 `succeeded`，向调用方返回 `status: "saved", saved: true`。
 4. **分层回退（零丢单、零重复调模型）**：
-   - **明确 4xx 客户端拒绝**（参数非法、非 UTF-8、内容超限、权限拒绝等，不含 408/409/429）：立刻回滚 `capture_inbox` 与 `pending` 回执并返回错误，不入重试队列。
-   - **无有效模型摘要、正处模型切换、快路径超时或引擎暂时不可用**：将 `capture_inbox` 置回 `pending` 并唤醒 `InboxWorker` 后台异步续跑，向调用方返回 `status: "queued", saved: false, task_id, message: "已接收，等待保存"`，宿主可按 `task_id` 轮询 `remember_status`。
+   - **明确 4xx 客户端拒绝**（参数非法、非 UTF-8、内容超限、权限拒绝等，不含 408/409/429）：移除该次被拒绝且仍待保存的消息并返回错误，不入重试队列。
+   - **无有效模型摘要、正处模型切换、快路径超时或引擎暂时不可用**：将可安全续跑的任务置回 `pending` 并唤醒 `InboxWorker` 后台异步续跑，向调用方返回 `status: "queued", saved: false, task_id, message: "已接收，等待保存"`，宿主可按 `task_id` 轮询 `remember_status`。
+   - **原文已保存，提炼结果待核对**。已提交的请求中断，或者引擎返回的覆盖集合未包含本条时，返回 `status: "unconfirmed"`、`saved: false` 和原任务 ID。调用方可用 `entry_id` 核对原文回执；同键重放仍指向原任务。
    - **仅目录投影发布超时或失败**：因 `Ingest` + `Extract` 已经完成，原位标记收件箱完成并登记独立 `catalog_publish_state`（返回 `status: "queued", saved: false, message: "记忆已生成，目录待更新"`），后台重试仅重跑目录发布，**不再重复调用大模型**。
 
 ### 3.2 `recall`：共享召回引擎、故障隔离与项目优先配额
@@ -140,6 +141,6 @@ MCP 链路分为「宿主侧轻量 stdio 桥接」与「接入网关内嵌 MCP S
 | CLI stdio 桥接 | [cmd/memlane/mcp.go](../../cmd/memlane/mcp.go) | `memlane mcp` 子命令、私钥读取、Loopback 转发、并发限流与 `MEMLANE_PROCESSING_SESSION=1` 本地熔断 |
 | 网关装配与路由 | [cmd/memlane/daemon.go](../../cmd/memlane/daemon.go)、[core/gateway/server.go](../../core/gateway/server.go) | 创建 `mcp.Server`、注入统一 `Authenticator` / `MCPRememberService` / `RegistryLocker` 并挂载 `/mcp` |
 | MCP 协议与工具 | [core/gateway/mcp/server.go](../../core/gateway/mcp/server.go)、[tools.go](../../core/gateway/mcp/tools.go)、[recall.go](../../core/gateway/mcp/recall.go)、[auth.go](../../core/gateway/mcp/auth.go) | JSON-RPC 2.0 协议分发、`remember`/`remember_status`/`recall`/`health` 工具封装与鉴权适配 |
-| 显式保存编排 | [core/gateway/mcp_remember.go](../../core/gateway/mcp_remember.go) | 3 秒快路径（`Ingest` → `Extract` → 目录发布）与 `capture_inbox` / `catalog_publish_state` 零丢单回退 |
+| 显式保存编排 | [core/gateway/mcp_remember.go](../../core/gateway/mcp_remember.go) | 3 秒快路径（`Ingest` → `Extract` → 目录发布）与 `capture_messages` / `catalog_publish_state` 零丢单回退 |
 | 统一鉴权与召回引擎 | [core/gateway/agentauth/auth.go](../../core/gateway/agentauth/auth.go)、[core/gateway/recall/recall.go](../../core/gateway/recall/recall.go) | 跨 Hook 与 MCP 共享的主体鉴权、授权范围解析、并发故障隔离检索与项目优先配额合并 |
 | 宿主配置与扩展 | [core/hooks/install.go](../../core/hooks/install.go)、[engine/agents/pi/tools.ts](../../engine/agents/pi/tools.ts) | 受管 MCP 配置预览与原子写入、外部 `mcp.json` 冲突扫描及 `pi` 宿主工具转发 |

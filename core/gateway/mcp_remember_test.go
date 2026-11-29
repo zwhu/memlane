@@ -302,7 +302,7 @@ func TestMCPRememberSharesHookInboxCapacity(t *testing.T) {
 			if _, err := store.GetCaptureReceipt(ctx, "mcp-capacity"); !errors.Is(err, domain.ErrNotFound) {
 				t.Fatalf("rejected remember left a receipt: %v", err)
 			}
-			if got := countRows(t, store, "capture_inbox"); got != 1 || len(eng.calls) != 0 {
+			if got := countRows(t, store, "capture_messages"); got != 1 || len(eng.calls) != 0 {
 				t.Fatalf("rejected remember changed the inbox or reached Cognee: rows=%d calls=%v", got, eng.calls)
 			}
 		})
@@ -390,7 +390,7 @@ func TestMCPRememberFallbackOnEngineFailureAndResumeWithoutDoubleIngest(t *testi
 	eng.extractFn = func(_ context.Context, req engine.ExtractRequest) (engine.ExtractResult, error) {
 		extractCalls++
 		if failExtract {
-			return engine.ExtractResult{}, context.DeadlineExceeded
+			return engine.ExtractResult{}, &engine.EngineError{Code: "official_extract_failed", StatusCode: 503, Err: engine.ErrUnavailable}
 		}
 		return engine.ExtractResult{OK: true, TouchedDocIDs: req.DocIDs}, nil
 	}
@@ -408,7 +408,7 @@ func TestMCPRememberFallbackOnEngineFailureAndResumeWithoutDoubleIngest(t *testi
 	}
 	// Mark this first item succeeded so ProcessOnce picks up the second item below.
 	downTaskID := queuedRes["task_id"].(string)
-	_, err := store.DB().ExecContext(ctx, `UPDATE capture_inbox SET status='succeeded' WHERE id=?`, downTaskID)
+	_, err := store.DB().ExecContext(ctx, `UPDATE capture_messages SET status='succeeded' WHERE id=?`, downTaskID)
 	must(t, err)
 
 	// 2. 4xx validation rejection -> NOT queued, receipt cleaned up.
@@ -428,7 +428,7 @@ func TestMCPRememberFallbackOnEngineFailureAndResumeWithoutDoubleIngest(t *testi
 		t.Fatalf("expected 4xx rejected receipt aborted, got %v", err)
 	}
 
-	// 3. Ingest succeeds, Extract times out -> receipt saved, inbox pending; worker resumes Extract without re-ingesting.
+	// 3. Ingest succeeds, Extract reports failure -> receipt saved, inbox pending; worker resumes Extract without re-ingesting.
 	ingestCalls = 0
 	extractCalls = 0
 	res, errMsg := callMCPTool(t, h, token, "remember", map[string]any{
@@ -437,7 +437,7 @@ func TestMCPRememberFallbackOnEngineFailureAndResumeWithoutDoubleIngest(t *testi
 		"idempotency_key": "resume-extract",
 	})
 	if errMsg != "" || res["status"] != "queued" || res["saved"] != false || res["entry_id"] != "entry-resume-1" {
-		t.Fatalf("expected queued after extract timeout, got %+v (%q)", res, errMsg)
+		t.Fatalf("expected queued after extract failure, got %+v (%q)", res, errMsg)
 	}
 	if ingestCalls != 1 || extractCalls != 1 {
 		t.Fatalf("expected 1 ingest and 1 failed extract, got %d/%d", ingestCalls, extractCalls)
@@ -656,7 +656,7 @@ func TestMCPRememberR1Fixes(t *testing.T) {
 			t.Fatalf("agent A remember failed: %s", errMsg)
 		}
 		taskA := fmt.Sprint(resA["task_id"])
-		_, err := store.DB().ExecContext(ctx, `UPDATE capture_inbox SET status='failed', last_error='boom' WHERE id=?`, taskA)
+		_, err := store.DB().ExecContext(ctx, `UPDATE capture_messages SET status='failed', last_error='boom' WHERE id=?`, taskA)
 		must(t, err)
 
 		// Agent C (same principal_id) with the same explicit key must get conflict and NOT reset Agent A's task.
@@ -707,8 +707,8 @@ func TestMCPRememberR1Fixes(t *testing.T) {
 		if elapsed := time.Since(start); elapsed > 300*time.Millisecond {
 			t.Fatalf("fast path did not respect server timeout budget: took %v", elapsed)
 		}
-		if res.Status != "queued" || res.Saved || res.TaskID == "" {
-			t.Fatalf("expected queued degradation on budget timeout: %+v", res)
+		if res.Status != "unconfirmed" || res.Saved || res.TaskID == "" {
+			t.Fatalf("expected unconfirmed result on budget timeout: %+v", res)
 		}
 	})
 
@@ -721,7 +721,7 @@ func TestMCPRememberR1Fixes(t *testing.T) {
 			if req.Mode != engine.ExtractModeSessions || len(req.DocIDs) != 0 || !slices.Equal(req.SessionIDs, []string{"r1-07-key"}) {
 				t.Fatalf("capture QA extraction must use the persisted session: %+v", req)
 			}
-			return engine.ExtractResult{OK: true, TouchedDocIDs: req.SessionIDs}, nil
+			return engine.ExtractResult{OK: true, TouchedDocIDs: req.SessionIDs, CoveredEntryIDs: req.ExpectedEntryIDs}, nil
 		}
 		eng.snapshotCatalogFn = func(_ context.Context, _ []engine.CatalogDatasetTarget, _ engine.CatalogSnapshotOptions) (*engine.CatalogSnapshot, error) {
 			return nil, fmt.Errorf("official db missing: %w", os.ErrNotExist)
@@ -888,4 +888,82 @@ func TestMCPRememberR1Fixes(t *testing.T) {
 			t.Fatalf("expected queued on SyncCatalog timeout: %+v", resB)
 		}
 	})
+}
+
+func TestMCPRememberUncoveredDocumentStaysUnconfirmedAcrossReplay(t *testing.T) {
+	ctx := context.Background()
+	eng := &mcpFastPathEngine{fakeEngine: &fakeEngine{}}
+	var ingests, extracts int
+	eng.ingestFn = func(context.Context, engine.IngestRequest) (engine.IngestResult, error) {
+		ingests++
+		return engine.IngestResult{OK: true, EntryID: "raw-entry", DocumentID: "doc-a"}, nil
+	}
+	eng.extractFn = func(_ context.Context, req engine.ExtractRequest) (engine.ExtractResult, error) {
+		extracts++
+		must(t, req.OnDispatched())
+		return engine.ExtractResult{OK: true, TouchedDocIDs: []string{"unrelated-doc"}}, nil
+	}
+	srv, store, h, token := setupMCPGateway(t, true, eng)
+	args := map[string]any{"project_id": "p", "content": "document", "idempotency_key": "uncovered"}
+	result, msg := callMCPTool(t, h, token, "remember", args)
+	if msg != "" || result["status"] != "unconfirmed" || result["saved"] != false || result["entry_id"] != "raw-entry" || result["document_id"] != "doc-a" {
+		t.Fatalf("remember = %+v, %q", result, msg)
+	}
+	taskID := result["task_id"].(string)
+	_, _, err := store.RecoverStaleProcessing(ctx)
+	must(t, err)
+	replay, msg := callMCPTool(t, h, token, "remember", args)
+	if msg != "" || replay["status"] != "unconfirmed" || replay["task_id"] != taskID || replay["saved"] != false {
+		t.Fatalf("remember replay = %+v, %q", replay, msg)
+	}
+	status, msg := callMCPTool(t, h, token, "remember_status", map[string]any{"task_id": taskID})
+	if msg != "" || status["status"] != "unconfirmed" || status["saved"] != false || status["entry_id"] != "raw-entry" {
+		t.Fatalf("remember_status = %+v, %q", status, msg)
+	}
+	worked, err := srv.Inbox().ProcessOnce(ctx)
+	must(t, err)
+	if worked || extracts != 1 || ingests != 1 {
+		t.Fatalf("unknown result reran work: worked=%t ingests=%d extracts=%d", worked, ingests, extracts)
+	}
+}
+
+func TestImmediateExtractionKeepsPartialBatchOutcomesSeparate(t *testing.T) {
+	ctx := context.Background()
+	_, store, _ := testServer(t, nil)
+	items := make([]domain.CaptureInboxItem, 0, 2)
+	for _, id := range []string{"qa-covered", "qa-uncovered"} {
+		_, err := store.EnqueueInboxItem(ctx, domain.CaptureInboxItem{
+			ID: id, ProjectID: "p", DatasetID: "ds", AgentID: "agent", SessionID: "same-session",
+			MessageID: id, Kind: "capture_qa", PayloadJSON: `{}`,
+		})
+		must(t, err)
+		item, err := store.ClaimNextInboxItem(ctx)
+		must(t, err)
+		must(t, store.ConfirmCaptureStored(ctx, item, "entry-"+id, ""))
+		items = append(items, item)
+	}
+	eng := &mcpFastPathEngine{fakeEngine: newFakeEngine()}
+	var extracts int
+	eng.extractFn = func(context.Context, engine.ExtractRequest) (engine.ExtractResult, error) {
+		extracts++
+		return engine.ExtractResult{OK: true, CoveredEntryIDs: []string{"entry-qa-covered"}}, nil
+	}
+	req := engine.ExtractRequest{Mode: engine.ExtractModeSessions}
+	confirmed, err := runImmediateCaptureExtraction(ctx, store, eng, items, req, false)
+	must(t, err)
+	if len(confirmed) != 1 || confirmed[0].ID != items[0].ID {
+		t.Fatalf("confirmed = %+v", confirmed)
+	}
+	must(t, store.MarkInboxSucceeded(ctx, confirmed[0].ID))
+	status, err := store.GetInboxItem(ctx, items[1].ID)
+	must(t, err)
+	if status.Status != "unconfirmed" {
+		t.Fatalf("uncovered member = %+v", status)
+	}
+	if _, err := runImmediateCaptureExtraction(ctx, store, eng, items[1:], req, false); !errors.Is(err, errExtractionResultUnconfirmed) {
+		t.Fatalf("unknown member replay = %v", err)
+	}
+	if extracts != 1 {
+		t.Fatalf("extract calls = %d, want 1", extracts)
+	}
 }

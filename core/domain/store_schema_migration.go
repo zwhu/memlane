@@ -68,6 +68,9 @@ func migrateStoreSchema(ctx context.Context, tx *sql.Tx, version int) error {
 			return err
 		}
 	}
+	if version < 9 {
+		return migrateCaptureMessages(ctx, tx)
+	}
 	return nil
 }
 

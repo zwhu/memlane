@@ -298,7 +298,7 @@ func (s *Store) MarkCatalogPublishOKAfterSnapshot(ctx context.Context, datasetID
 	})
 }
 
-// CompleteInboxWithCatalogPublishState atomically marks a capture_inbox item succeeded and
+// CompleteInboxWithCatalogPublishState atomically marks a capture_messages item succeeded and
 // records the independent catalog_publish_state ('pending' or 'failed') in a single transaction,
 // preventing duplicate LLM extraction on catalog publish failure or shutdown cancellation.
 func (s *Store) CompleteInboxWithCatalogPublishState(ctx context.Context, inboxID, datasetID, projectID, status, lastError string) error {
@@ -311,7 +311,7 @@ func (s *Store) CompleteInboxWithCatalogPublishState(ctx context.Context, inboxI
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
 		now := NowUTCMicro()
 		if err := requireAffected(tx.ExecContext(ctx,
-			`UPDATE capture_inbox SET status='succeeded',last_error='',last_error_at='',updated_at=? WHERE id=?`,
+			`UPDATE capture_messages SET status='succeeded',last_error='',last_error_at='',updated_at=? WHERE id=?`,
 			now, inboxID)); err != nil {
 			return err
 		}
@@ -327,51 +327,6 @@ func (s *Store) CompleteInboxWithCatalogPublishState(ctx context.Context, inboxI
 		}
 		return upsertCatalogPublishStateTx(ctx, tx, datasetID, projectID, status, lastError)
 	})
-}
-
-// CompleteSessionFlushWithCatalogPublishState atomically completes a session_flush_job
-// (respecting rerun_requested) and records the independent catalog_publish_state in one transaction.
-func (s *Store) CompleteSessionFlushWithCatalogPublishState(ctx context.Context, jobID, datasetID, projectID, status, lastError string) (bool, error) {
-	if err := requireIDs(jobID, datasetID); err != nil {
-		return false, err
-	}
-	if status != "pending" && status != "failed" {
-		return false, fmt.Errorf("catalog publish state must be pending or failed: %w", ErrInvalidArgument)
-	}
-	requeued := false
-	err := s.WithTx(ctx, func(tx *sql.Tx) error {
-		var rerun int
-		if err := tx.QueryRowContext(ctx, `SELECT rerun_requested FROM session_flush_jobs WHERE id=?`, jobID).Scan(&rerun); err != nil {
-			return rowError(err)
-		}
-		now := NowUTCMicro()
-		if rerun != 0 {
-			if err := execSQL(ctx, tx,
-				`UPDATE session_flush_jobs SET status='pending',last_error='',last_error_at='',rerun_requested=0,updated_at=? WHERE id=?`,
-				now, jobID); err != nil {
-				return err
-			}
-			requeued = true
-		} else {
-			if err := execSQL(ctx, tx,
-				`UPDATE session_flush_jobs SET status='succeeded',last_error='',last_error_at='',updated_at=? WHERE id=?`,
-				now, jobID); err != nil {
-				return err
-			}
-		}
-		managed, resolvedProject, err := isDatasetManagedTx(ctx, tx, datasetID)
-		if err != nil {
-			return err
-		}
-		if !managed {
-			return deleteCatalogForDatasetTx(ctx, tx, datasetID)
-		}
-		if projectID == "" {
-			projectID = resolvedProject
-		}
-		return upsertCatalogPublishStateTx(ctx, tx, datasetID, projectID, status, lastError)
-	})
-	return requeued, err
 }
 
 func (s *Store) DeleteCatalogForDataset(ctx context.Context, datasetID string) error {
@@ -891,7 +846,7 @@ func listSessionRelationsTx(ctx context.Context, tx *sql.Tx, datasetID string) (
 }
 
 // enrichSessionAgentsTx fills empty CatalogSession.AgentID values in bulk during
-// catalog sync using capture_inbox (latest non-empty agent_id per dataset+session)
+// catalog sync using capture_messages (latest non-empty agent_id per dataset+session)
 // and unambiguous agents.principal_id matches for session user_id.
 func enrichSessionAgentsTx(ctx context.Context, tx *sql.Tx, datasetID string, sessions []CatalogSession) error {
 	if len(sessions) == 0 {
@@ -926,10 +881,10 @@ func enrichSessionAgentsTx(ctx context.Context, tx *sql.Tx, datasetID string, se
 	var args []any
 	if hexDS != "" && hexDS != datasetID {
 		query = `SELECT ref.value, COALESCE(
-			(SELECT i.agent_id FROM capture_inbox i
+			(SELECT i.agent_id FROM capture_messages i
 			 WHERE i.dataset_id=?1 AND i.session_id=ref.value AND i.agent_id<>''
 			 ORDER BY i.updated_at DESC LIMIT 1),
-			(SELECT i.agent_id FROM capture_inbox i
+			(SELECT i.agent_id FROM capture_messages i
 			 WHERE i.dataset_id=?2 AND i.session_id=ref.value AND i.agent_id<>''
 			 ORDER BY i.updated_at DESC LIMIT 1),
 			''
@@ -937,7 +892,7 @@ func enrichSessionAgentsTx(ctx context.Context, tx *sql.Tx, datasetID string, se
 		args = []any{datasetID, hexDS, string(raw)}
 	} else {
 		query = `SELECT ref.value, COALESCE(
-			(SELECT i.agent_id FROM capture_inbox i
+			(SELECT i.agent_id FROM capture_messages i
 			 WHERE i.dataset_id=?1 AND i.session_id=ref.value AND i.agent_id<>''
 			 ORDER BY i.updated_at DESC LIMIT 1),
 			''

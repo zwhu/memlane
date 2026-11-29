@@ -1,7 +1,7 @@
 """Loopback-only internal v1 transport and pinned Cognee SDK adapter."""
 import asyncio
 from collections import OrderedDict
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import date
 import hashlib, hmac, json, logging, os, re
 from typing import Any, Literal, Protocol
@@ -17,12 +17,11 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from . import ENGINE_NAME, ENGINE_VERSION, PolicyError, read_secret
 from .language_egress import scoped_output_language
 from .tool_graph import read_trace_watermarks, run_tool_graph_pipeline
-
 logger = logging.getLogger(__name__)
+_EXTRACT_PROGRESS = {}
 _SUPERSEDED_TAG_RE = re.compile(r'\[superseded(?:;|\])', re.IGNORECASE)
 _SEARCH_MODES = ['hybrid', 'graph', 'chunks', 'code']
 _HYBRID_EXTERNAL_METADATA_KEYS = ('kind', 'memlane_kind', 'lesson_type', 'state_key', 'category', 'common_category', 'session_id', 'session_date', 'node_set')
-
 class Scope(BaseModel):
     dataset_id: str; user_id: str | None = None
 class SourceMeta(BaseModel):
@@ -30,7 +29,7 @@ class SourceMeta(BaseModel):
 class Ingest(BaseModel):
     scope: Scope; kind: Literal['capture_qa', 'capture_trace', 'document']; idempotency_key: str | None = Field(default=None, max_length=256); content: str | dict; source_meta: SourceMeta = Field(default_factory=SourceMeta)
 class Extract(BaseModel):
-    scope: Scope; mode: Literal['documents', 'sessions', 'tool_graph', 'conflict_review']; doc_ids: list[str] | None = None; session_ids: list[str] | None = None; expected_model_digest: str | None = None; output_language: str | None = None
+    scope: Scope; mode: Literal['documents', 'sessions', 'tool_graph', 'conflict_review']; doc_ids: list[str] | None = None; session_ids: list[str] | None = None; expected_model_digest: str | None = None; output_language: str | None = None; expected_entry_ids: list[str] | None = None; attempt_id: str | None = None
     @model_validator(mode='after')
     def _validate_targets(self):
         if self.mode == 'documents' and (self.doc_ids is None or self.session_ids is not None):
@@ -63,7 +62,6 @@ class EngineBackend(Protocol):
     async def preview_tool_graph(self, payload: ToolGraphPreview) -> dict: ...
     async def ensure_dataset(self, name: str) -> dict: ...
     async def index_code(self, payload: CodeIndex) -> dict: ...
-
 
 def _uuid(value):
     try:
@@ -326,12 +324,51 @@ class CogneeBackend:
                 raise PolicyError('official_extract_failed', 503) from None
             raise
 
+    @classmethod
+    async def _session_qa_ids(cls, user, sessions):
+        uid, sm = cls._session_manager_for(user)
+        return {sid: [_text(getattr(qa, 'qa_id', None)) for qa in
+                      (await sm.get_session(user_id=uid, session_id=sid, formatted=False) or [])]
+                for sid in sessions}
+    @classmethod
+    async def _covered_session_entries(cls, user, sessions, before, expected):
+        from cognee.infrastructure.session.session_persist_watermark import SESSION_PERSIST_WATERMARK
+        uid, sm = cls._session_manager_for(user)
+        after = await cls._session_qa_ids(user, sessions)
+        covered = set()
+        for sid in sessions:
+            old, new = before[sid], after[sid]
+            count = await SESSION_PERSIST_WATERMARK.read_count(sm, uid, sid)
+            if new[:len(old)] == old and 0 <= count <= len(new):
+                covered.update(old[:count])
+        return sorted(covered.intersection(expected))
+    async def confirm_session_entry_coverage(self, payload):
+        user, dataset = await self._dataset(payload.scope, 'write', allow_provision=False)
+        targets = payload.session_ids or []
+        async with self._dataset_lock(dataset):
+            before = await self._session_qa_ids(user, targets)
+            _, distill_ids, errors = await self._snapshot_session_targets(user, targets)
+            try:
+                await self._verify_session_watermarks(user, dataset, targets, {}, distill_ids, errors, [])
+            except PolicyError:
+                if errors: raise
+                return []
+            return await self._covered_session_entries(user, targets, before, payload.expected_entry_ids or [])
+    @asynccontextmanager
+    async def _extract_slot(self, dataset, payload):
+        attempt = getattr(payload, 'attempt_id', None)
+        if attempt:
+            _EXTRACT_PROGRESS[attempt] = 'engine_waiting'
+        async with self._dataset_lock(dataset):
+            if attempt:
+                _EXTRACT_PROGRESS[attempt] = 'engine_started'
+            yield
     async def extract(self, payload):
         from cognee import cognify, improve
         from cognee.modules.pipelines.models import PipelineRunErrored
         if payload.mode == 'conflict_review':
             user, dataset = await self._dataset(payload.scope, 'write', allow_provision=False)
-            async with self._dataset_lock(dataset):
+            async with self._extract_slot(dataset, payload):
                 result = await self._run_improve(
                     improve, dataset=dataset, user=user, session_ids=None, run_in_background=False,
                     review_conflicts=True, build_global_context_index=False,
@@ -352,7 +389,7 @@ class CogneeBackend:
             await self._dataset(payload.scope, 'write', allow_provision=False)
             return {'touched_doc_ids': [], 'pipeline_run_id': None}
         user, dataset = await self._dataset(payload.scope, 'write', allow_provision=payload.mode != 'documents')
-        async with self._dataset_lock(dataset):
+        async with self._extract_slot(dataset, payload):
             if payload.mode == 'tool_graph':
                 result = await run_tool_graph_pipeline(user, dataset, targets)
                 runs = result['pipeline_run_ids']
@@ -368,6 +405,8 @@ class CogneeBackend:
                     raise PolicyError('official_extract_failed', 503)
                 touched = list(dict.fromkeys(str(doc) for run in completed for doc in (run.data_ids or [])))
                 return {'touched_doc_ids': touched, 'pipeline_run_id': str(completed[0].pipeline_run_id) if completed else None}
+            expected_entries = getattr(payload, 'expected_entry_ids', None)
+            before = await self._session_qa_ids(user, targets) if expected_entries else {}
             qa_targets, pre_distill_ids, read_errors = await self._snapshot_session_targets(user, targets)
             result = await self._run_improve(
                 improve, dataset=dataset, user=user, session_ids=targets,
@@ -380,7 +419,9 @@ class CogneeBackend:
             runs = [stage.run for stage in stages if stage.run is not None]
             touched = list(targets) if result.status == 'completed' else []
             touched.extend(str(doc) for run in runs for doc in (getattr(run, 'data_ids', None) or []))
-            return {'touched_doc_ids': list(dict.fromkeys(touched)), 'pipeline_run_id': str(runs[0].pipeline_run_id) if runs else None}
+            covered = await self._covered_session_entries(user, targets, before, expected_entries) if expected_entries else []
+            return {'touched_doc_ids': list(dict.fromkeys(touched)), 'pipeline_run_id': str(runs[0].pipeline_run_id) if runs else None,
+                    **({'covered_entry_ids': covered} if expected_entries else {})}
 
     async def search(self, payload, limit):
         from cognee import SearchType, search
@@ -577,22 +618,18 @@ class CogneeBackend:
 
 def _empty_scope_result() -> dict:
     return {'hits': [], 'entities': [], 'facts': [], 'conflicts': [], 'code_facts': [], 'degraded_to_chunks': False}
-
 def _text(value: Any) -> str:
     if value is None or isinstance(value, bool):
         return ''
     return str(value).strip() if isinstance(value, (str, int, float, UUID)) else ''
-
 def _clean_strings(values: Any) -> list[str]:
     if not isinstance(values, (list, tuple, set)):
         return []
     return list(dict.fromkeys(text for value in values if (text := _text(value))))
-
 def _as_dict(value: Any) -> dict | None:
     if isinstance(value, BaseModel):
         return value.model_dump()
     return value if isinstance(value, dict) else None
-
 def _chunk_dict(chunk: Any) -> dict | None:
     raw = _as_dict(chunk)
     if raw is None:
@@ -890,7 +927,6 @@ def _parse_code_results(result: Any, dataset: UUID, limit: int) -> list[dict]:
 
 def _json(value):
     return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
-
 def _content_hash(content):
     return hashlib.sha256((content if isinstance(content, str) else _json(content)).encode()).hexdigest()
 
@@ -908,7 +944,6 @@ def _no_llm_context():
         yield
     finally:
         llm_ctx.reset(token)
-
 def _capture_marker(payload, content_hash):
     base = [payload.scope.model_dump(), payload.source_meta.session_id or '', payload.kind, payload.idempotency_key]
     return {'id': hashlib.sha256(_json(base).encode()).hexdigest(), 'key': hashlib.sha256(_json([*base, content_hash]).encode()).hexdigest()}
@@ -939,7 +974,6 @@ def _embed_trace_marker(existing, marker: dict) -> str:
         if best:
             return best
     return _json({'_memlane_capture': marker})
-
 def _normalize_qa_context(context):
     if isinstance(context, str):
         try:
@@ -947,7 +981,6 @@ def _normalize_qa_context(context):
         except ValueError:
             context = {'text': context}
     return context if isinstance(context, dict) else ({} if context is None else {'text': context})
-
 def _capture_content(payload, content_hash):
     if payload.kind == 'document':
         return payload.content
@@ -1011,7 +1044,6 @@ class _InternalRoute(APIRoute):
                 category = _classify_internal_error(exc)
                 return JSONResponse({'detail': 'engine_internal_error', 'category': category} if category else {'detail': 'engine_internal_error'}, status_code=500)
         return handler
-
 def install_engine_api(app, *, handoff, store_path, token=None, token_file=None, backend: EngineBackend | None = None):
     if token is None and token_file is not None:
         token = read_secret(token_file)
@@ -1075,9 +1107,21 @@ def install_engine_api(app, *, handoff, store_path, token=None, token_file=None,
     @router.post('/extract')
     async def extract(request: Request, payload: Extract):
         handoff.verify_expected_digest(payload.expected_model_digest)
-        with scoped_output_language(payload.output_language):
-            result = await _run_cancellable(request, backend.extract(payload))
-        return {**result, 'ok': True, 'model_digest': payload.expected_model_digest}
+        try:
+            with scoped_output_language(payload.output_language):
+                result = await _run_cancellable(request, backend.extract(payload))
+            return {**result, 'ok': True, 'model_digest': payload.expected_model_digest}
+        finally:
+            _EXTRACT_PROGRESS.pop(payload.attempt_id, None)
+    @router.get('/extract/progress/{attempt_id}')
+    async def extract_progress(attempt_id: str):
+        return {'phase': _EXTRACT_PROGRESS.get(attempt_id, '')}
+    @router.post('/extract/coverage')
+    async def confirm_session_entry_coverage(payload: Extract):
+        if payload.mode != 'sessions':
+            raise PolicyError('invalid_argument', 422)
+        return {'ok': True, 'covered_entry_ids': await backend.confirm_session_entry_coverage(payload)}
+
     @router.post('/search')
     async def search(payload: Search):
         result = await backend.search(payload, payload.limit or payload.filters.limit or 50)

@@ -564,7 +564,7 @@ func TestCaptureFilterGatewayFlow(t *testing.T) {
 			t.Fatal("filter receipt disclosed private content")
 		}
 	}
-	if countRows(t, store, "capture_inbox") != 1 || countRows(t, store, "capture_receipts") != 1 {
+	if countRows(t, store, "capture_messages") != 1 || countRows(t, store, "capture_messages") != 1 {
 		t.Fatal("filtered records reached inbox or receipts")
 	}
 	if processed, err := s.inbox.ProcessOnce(ctx); err != nil || !processed {
@@ -1075,8 +1075,8 @@ func TestOverviewSnapshotParityAndLatency(t *testing.T) {
 		t.Fatal(out)
 	}
 	p := out.Projects[0]
-	if p.CatalogVersion != "sync-version" || p.InboxPending != 2 || p.InboxFailed != 1 ||
-		p.SessionCount != 240 || p.LastError != "pipeline rejected" || out.Inbox.Pending != 2 || out.Inbox.Failed != 1 {
+	if p.CatalogVersion != "sync-version" || p.InboxPending != 1 || p.InboxFailed != 1 ||
+		p.SessionCount != 240 || p.LastError != "pipeline rejected" || out.Inbox.Pending != 1 || out.Inbox.Failed != 1 {
 		t.Fatal(p, out.Inbox)
 	}
 	if len(out.RecallEvents) != 3 || !out.RecallEventsMore || len(out.RecallStats) != 1 || out.RecallStats[0].TotalQueries != 10 ||
@@ -1096,7 +1096,7 @@ func TestOverviewSnapshotParityAndLatency(t *testing.T) {
 
 func overviewTableCounts(t *testing.T, store *domain.Store) [3]int {
 	t.Helper()
-	return [3]int{countRows(t, store, "capture_inbox"), countRows(t, store, "recall_events"), countRows(t, store, "recall_query_stats")}
+	return [3]int{countRows(t, store, "capture_messages"), countRows(t, store, "recall_events"), countRows(t, store, "recall_query_stats")}
 }
 
 func TestOverviewImportedDailyShadow(t *testing.T) {

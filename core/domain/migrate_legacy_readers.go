@@ -319,6 +319,8 @@ func (m *legacyImport) mergeDynamic(db *sql.DB, table legacyDynamicTable, entrie
 	}
 }
 
+const legacyCaptureReceiptColumns = "capture_key,user_id,dataset_id,session_id,message_id,payload_sha256,entry_type,entry_id,baseline_count,status,updated_at"
+
 type legacyTable struct{ source, target, columns string }
 
 var legacyTableGroups = []struct {
@@ -335,7 +337,7 @@ var legacyTableGroups = []struct {
 		{"recall_doc_counts", "recall_doc_counts", recallDocColumns},
 		{"recall_query_stats", "recall_query_stats", "channel,total_queries,hit_queries,empty_queries,total_hits,last_query_at"},
 	}},
-	{"capture-receipts.sqlite3", []legacyTable{{"capture_receipts", "capture_receipts", receiptColumns}}},
+	{"capture-receipts.sqlite3", []legacyTable{{"capture_receipts", "capture_messages", legacyCaptureReceiptColumns}}},
 	{"session-drift.sqlite3", []legacyTable{
 		{"session_project_hits", "session_project_hits", "bound_dataset_id,session_id,target_project_id,read_count,write_count,command_count,updated_at"},
 		{"session_drift_seen", "session_drift_seen", "bound_dataset_id,session_id,message_id,recorded_at"},
@@ -390,9 +392,21 @@ func (m *legacyImport) copyTable(db *sql.DB, table legacyTable) error {
 		if err := rows.Scan(destinations...); err != nil {
 			return err
 		}
-		m.put(table.target, table.columns, values...)
+		if table.target == "capture_messages" {
+			phase := "historical_unknown"
+			if values[9] == "saved" {
+				phase = "saved"
+			}
+			m.put(table.target, receiptColumns+",created_at,updated_at,capture_phase,capture_phase_at",
+				append(values, values[10], values[10], phase, values[10])...)
+		} else {
+			m.put(table.target, table.columns, values...)
+		}
 	}
 	m.counts[table.target] = sourceCount
+	if table.target == "capture_messages" {
+		m.counts[table.source] = sourceCount
+	}
 	return errors.Join(m.err, rows.Err())
 }
 

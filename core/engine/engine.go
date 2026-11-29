@@ -88,19 +88,24 @@ const (
 )
 
 type ExtractRequest struct {
-	Scope               Scope       `json:"scope"`
-	DocIDs              []string    `json:"doc_ids"`
-	SessionIDs          []string    `json:"session_ids"`
-	ExpectedModelDigest string      `json:"expected_model_digest"`
-	OutputLanguage      string      `json:"output_language"`
-	Mode                ExtractMode `json:"mode"`
+	Scope               Scope              `json:"scope"`
+	DocIDs              []string           `json:"doc_ids"`
+	SessionIDs          []string           `json:"session_ids"`
+	ExpectedModelDigest string             `json:"expected_model_digest"`
+	OutputLanguage      string             `json:"output_language"`
+	Mode                ExtractMode        `json:"mode"`
+	ExpectedEntryIDs    []string           `json:"expected_entry_ids,omitempty"`
+	OnDispatched        func() error       `json:"-"`
+	AttemptID           string             `json:"attempt_id,omitempty"`
+	OnEnginePhase       func(string) error `json:"-"`
 }
 
 type ExtractResult struct {
-	OK            bool     `json:"ok"`
-	TouchedDocIDs []string `json:"touched_doc_ids"`
-	ModelDigest   string   `json:"model_digest"`
-	PipelineRunID string   `json:"pipeline_run_id"`
+	OK              bool     `json:"ok"`
+	TouchedDocIDs   []string `json:"touched_doc_ids"`
+	ModelDigest     string   `json:"model_digest"`
+	PipelineRunID   string   `json:"pipeline_run_id"`
+	CoveredEntryIDs []string `json:"covered_entry_ids,omitempty"`
 }
 
 type SearchMode string

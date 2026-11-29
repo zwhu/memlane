@@ -199,12 +199,9 @@ func TestClearCatalogProjection(t *testing.T) {
 		INSERT INTO recall_hits VALUES('a','e','d','doc');
 		INSERT INTO recall_doc_counts(dataset_id,document_id) VALUES('d','doc');
 		INSERT INTO recall_query_stats(channel) VALUES('explicit');
-		INSERT INTO capture_receipts(capture_key,user_id,dataset_id,session_id,message_id,payload_sha256,entry_type,status,updated_at)
-			VALUES('key','u','d','s','m','sha','qa','pending','');
-		INSERT INTO capture_inbox(id,project_id,dataset_id,agent_id,session_id,message_id,kind,payload_json,status,created_at,updated_at)
-			VALUES('in','p','d','a','s','m','qa','{}','pending','','');
-		INSERT INTO session_flush_jobs(id,project_id,dataset_id,session_id,status,created_at,updated_at)
-			VALUES('flush:1','p','d','s','pending','','');
+		INSERT INTO capture_messages(id,project_id,dataset_id,agent_id,session_id,message_id,kind,status,
+			capture_key,user_id,payload_sha256,receipt_status,created_at,updated_at)
+			VALUES('in','p','d','a','s','m','qa','pending','key','u','sha','pending','','');
 		INSERT INTO session_project_hits(bound_dataset_id,session_id,target_project_id,updated_at) VALUES('d','s','p','');
 		INSERT INTO removed_session_owners(dataset_id,session_id,removed_at) VALUES('d-removed','s-removed','');
 		INSERT INTO session_drift_seen VALUES('d','s','m','');

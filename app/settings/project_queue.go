@@ -12,6 +12,7 @@ type ProjectQueueState struct {
 	InboxPending          int
 	InboxProcessing       int
 	InboxFailed           int
+	ExtractionUnconfirmed int
 	LastError             string
 	LastErrorAt           string
 	RecentFailures        []api.InboxFailure

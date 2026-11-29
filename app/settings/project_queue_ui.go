@@ -47,7 +47,7 @@ func (a *Controller) projectQueueSection(c *ui.Context, p AccessProject) {
 	publishPending := q.CatalogPublishPending > 0
 	publishFailed := q.CatalogPublishFailed > 0
 	healthy := !setupOnly && q.Loaded && !failed && !publishPending && !publishFailed &&
-		q.InboxPending == 0 && q.InboxProcessing == 0 && max(q.PendingDocumentsCount, len(q.Documents)) == 0 &&
+		q.InboxPending == 0 && q.InboxProcessing == 0 && q.ExtractionUnconfirmed == 0 && max(q.PendingDocumentsCount, len(q.Documents)) == 0 &&
 		q.DocumentError == "" && q.AutoCaptureError == "" && !p.PolicySyncUnconfirmed()
 	filteredCount, filtered := q.FilteredCount, q.RecentFiltered
 	if !q.inboxLoaded && filteredCount == 0 && len(filtered) == 0 && q.DocumentError == "" {
@@ -134,14 +134,24 @@ func (a *Controller) projectQueueSection(c *ui.Context, p AccessProject) {
 			var pendingTitle string
 			switch {
 			case q.InboxProcessing > 0 && q.InboxPending > 0:
-				pendingTitle = fmt.Sprintf("正在提炼 %d 条，另有 %d 条等待提炼", q.InboxProcessing, q.InboxPending)
+				pendingTitle = fmt.Sprintf("正在处理 %d 条，另有 %d 条等待处理", q.InboxProcessing, q.InboxPending)
 			case q.InboxProcessing > 0:
-				pendingTitle = fmt.Sprintf("有 %d 条原始记录正在提炼", q.InboxProcessing)
+				pendingTitle = fmt.Sprintf("有 %d 条原始记录正在处理", q.InboxProcessing)
 			default:
-				pendingTitle = fmt.Sprintf("有 %d 条原始记录等待提炼", q.InboxPending)
+				pendingTitle = fmt.Sprintf("有 %d 条原始记录等待处理", q.InboxPending)
 			}
 			kitui.Row(c, tok, kitui.RowOptions{Key: "proj-inbox-pending-" + p.ID, Title: pendingTitle,
 				Leading: func() { kitui.StatusDot(c, tok, "run") },
+			})
+		}
+		if q.ExtractionUnconfirmed > 0 {
+			kitui.Row(c, tok, kitui.RowOptions{
+				Key: "proj-extract-unconfirmed-" + p.ID, Title: fmt.Sprintf("有 %d 条消息的提炼结果待核对", q.ExtractionUnconfirmed),
+				Error: q.InboxRetryError,
+				Control: func() {
+					kitui.SmallPrimaryButton(c, tok, "核对并重试失败项", func() { a.RetryProjectInbox(q, p) }).
+						Disabled(q.InboxRetryBusy || a.access.Busy || a.config.ProjectControl == nil || !a.canDispatch())
+				},
 			})
 		}
 		if publishPending {

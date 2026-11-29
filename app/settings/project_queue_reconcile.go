@@ -67,6 +67,7 @@ func reconcileProjectQueueState(p AccessProject, snap projectQueueSnapshot) proj
 func (q *ProjectQueueState) clearInboxStatus() {
 	q.InboxPending, q.InboxProcessing, q.InboxFailed, q.LastError, q.InboxRetryError = 0, 0, 0, "", ""
 	q.LastErrorAt, q.RecentFailures = "", nil
+	q.ExtractionUnconfirmed = 0
 	q.CatalogPublishPending, q.CatalogPublishFailed, q.CatalogPublishError, q.CatalogPublishErrorAt = 0, 0, "", ""
 	q.FilteredCount, q.RecentFiltered, q.inboxLoaded = 0, nil, false
 	q.ShowFailureTech, q.ShowFilteredDetails = false, false
@@ -103,6 +104,7 @@ func (a *Controller) applyProjectQueueResult(q *ProjectQueueState, p AccessProje
 		q.InboxPending = snap.inbox.InboxPending
 		q.InboxProcessing = max(snap.inbox.InboxProcessing, snap.inbox.Inbox.Processing)
 		q.InboxFailed = snap.inbox.InboxFailed
+		q.ExtractionUnconfirmed = snap.inbox.Inbox.ExtractionUnconfirmed
 		q.LastError = snap.inbox.LastError
 		q.LastErrorAt, q.RecentFailures = snap.inbox.LastErrorAt, snap.inbox.Inbox.RecentFailures
 		q.CatalogPublishPending = snap.inbox.Inbox.CatalogPublishPending

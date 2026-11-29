@@ -238,7 +238,7 @@ func TestImportLegacyDailyStore(t *testing.T) {
 		{`SELECT retired_at || ':' || json_extract(extra_json,'$.project_policies.p') FROM agents WHERE id='old'`, "123:read"},
 		{`SELECT access || ':' || revision || ':' || json_extract(extra_json,'$.enrollments.agent.status') FROM defaults`, "read:7:ready"},
 		{`SELECT source_qa_ids_json || ':' || sync_seq || ':' || first_source_date || ':' || source_date_status FROM document_provenance`, `["qa"]:18:2026-01-01:linked_qa`},
-		{`SELECT entry_id IS NULL AND baseline_count IS NULL FROM capture_receipts`, "1"},
+		{`SELECT entry_id IS NULL AND baseline_count IS NULL FROM capture_messages`, "1"},
 		{`SELECT last_recalled_at IS NULL FROM recall_doc_counts`, "1"},
 		{`SELECT last_query_at IS NULL FROM recall_query_stats`, "1"},
 		{`SELECT max_output_tokens || ':' || max_concurrent_requests FROM generation_profiles WHERE profile_id='ollama' AND revision=2`, "64:1"},
@@ -528,7 +528,11 @@ func assertShadowSourceCounts(t *testing.T, report *MigrationReport) {
 		for _, table := range group.tables {
 			var count int
 			must(t, db.QueryRow("SELECT count(*) FROM "+table.source).Scan(&count))
-			want[table.target] = count
+			if table.target == "capture_messages" {
+				want[table.source] = count
+			} else {
+				want[table.target] = count
+			}
 		}
 	}
 	registryDB := filepath.Join(sqliteSnapshot, "registry-sessions.sqlite3")

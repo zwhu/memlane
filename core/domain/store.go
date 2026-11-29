@@ -12,7 +12,7 @@ import (
 	"modernc.org/sqlite"
 )
 
-const SchemaVersion = 8
+const SchemaVersion = 9
 const utcNSLayout = "2006-01-02T15:04:05.000000000Z"
 const utcMicroLayout = "2006-01-02T15:04:05.000000+00:00"
 
@@ -38,7 +38,7 @@ CREATE TABLE IF NOT EXISTS schema_meta (
 `
 
 const schemaDDL = schemaMetaDDL + registryDDL + provenanceDDL + recallDDL +
-	captureDDL + driftDDL + generationDDL + profilesToolgraphDDL + catalogDDL + captureFilterDDL
+	captureMessagesDDL + driftDDL + generationDDL + profilesToolgraphDDL + catalogDDL + captureFilterDDL
 
 func OpenStore(path string) (*Store, error) {
 	db, err := OpenPrivateSQLite(path)
@@ -63,12 +63,12 @@ func OpenStore(path string) (*Store, error) {
 			return err
 		}
 		if version > 0 && version < SchemaVersion {
+			if err := execSQL(ctx, tx, captureDDL); err != nil {
+				return err
+			}
 			if err := migrateStoreSchema(ctx, tx, version); err != nil {
 				return err
 			}
-		}
-		if err := execSQL(ctx, tx, sessionFlushV7IndexesDDL); err != nil {
-			return err
 		}
 		now := NowUTCNS()
 		if err := execSQL(ctx, tx, `INSERT INTO generation_state(singleton,updated_at) VALUES(1,?)

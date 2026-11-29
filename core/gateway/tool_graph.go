@@ -190,7 +190,7 @@ func (s *Server) projectTraceSessionIDs(ctx context.Context, projectID, datasetI
 		SELECT DISTINCT session_id FROM (
 			SELECT session_id FROM catalog_sessions WHERE dataset_id=? AND session_id<>''
 			UNION
-			SELECT session_id FROM capture_inbox WHERE project_id=? AND kind='capture_trace' AND session_id<>''
+			SELECT session_id FROM capture_messages WHERE project_id=? AND kind='capture_trace' AND session_id<>''
 		) ORDER BY session_id`, datasetID, projectID)
 	if err != nil {
 		return nil, err

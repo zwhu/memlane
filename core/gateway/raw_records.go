@@ -17,35 +17,35 @@ import (
 )
 
 type rawItem struct {
-	DatasetID       string `json:"dataset_id"`
-	ProjectID       string `json:"project_id,omitempty"`
-	Kind            string `json:"kind"`
-	DocID           string `json:"doc_id,omitempty"`
-	DocumentID      string `json:"document_id,omitempty"`
-	SessionID       string `json:"session_id,omitempty"`
-	UserID          string `json:"user_id,omitempty"`
-	AgentID         string `json:"agent_id,omitempty"`
-	Title           string `json:"title"`
-	Label           string `json:"label,omitempty"`
-	MsgCount        int    `json:"msg_count"`
-	ToolCalls       int    `json:"tool_calls"`
-	IsSubagent      bool   `json:"is_subagent,omitempty"`
-	DocName         string `json:"doc_name,omitempty"`
-	DocLabel        string `json:"doc_label,omitempty"`
-	Status          string `json:"status,omitempty"`
-	StartedAt       string `json:"started_at,omitempty"`
-	LastActivityAt  string `json:"last_activity_at,omitempty"`
-	ParentSessionID string `json:"parent_session_id,omitempty"`
-	RootSessionID   string `json:"root_session_id,omitempty"`
-	SubagentRole    string `json:"subagent_role,omitempty"`
+	DatasetID       string    `json:"dataset_id"`
+	ProjectID       string    `json:"project_id,omitempty"`
+	Kind            string    `json:"kind"`
+	DocID           string    `json:"doc_id,omitempty"`
+	DocumentID      string    `json:"document_id,omitempty"`
+	SessionID       string    `json:"session_id,omitempty"`
+	UserID          string    `json:"user_id,omitempty"`
+	AgentID         string    `json:"agent_id,omitempty"`
+	Title           string    `json:"title"`
+	Label           string    `json:"label,omitempty"`
+	MsgCount        int       `json:"msg_count"`
+	ToolCalls       int       `json:"tool_calls"`
+	IsSubagent      bool      `json:"is_subagent,omitempty"`
+	DocName         string    `json:"doc_name,omitempty"`
+	DocLabel        string    `json:"doc_label,omitempty"`
+	Status          string    `json:"status,omitempty"`
+	StartedAt       string    `json:"started_at,omitempty"`
+	LastActivityAt  string    `json:"last_activity_at,omitempty"`
+	ParentSessionID string    `json:"parent_session_id,omitempty"`
+	RootSessionID   string    `json:"root_session_id,omitempty"`
+	SubagentRole    string    `json:"subagent_role,omitempty"`
 	NestingDepth    int       `json:"nesting_depth,omitempty"`
 	IsTopLevel      bool      `json:"is_top_level"`
 	ChildCount      int       `json:"child_count"`
 	ChildrenPreview []rawItem `json:"children_preview,omitempty"`
 	ChildrenHasMore bool      `json:"children_has_more"`
 	EffectiveDate   string    `json:"effective_date,omitempty"`
-	CreatedAt       string `json:"created_at,omitempty"`
-	UpdatedAt       string `json:"updated_at,omitempty"`
+	CreatedAt       string    `json:"created_at,omitempty"`
+	UpdatedAt       string    `json:"updated_at,omitempty"`
 }
 
 const rawSessions = `SELECT x.dataset_id,project_id,'session','','',x.session_id,x.user_id,x.agent_id,x.session_id,'','',
@@ -543,7 +543,7 @@ func lookupUniquePrincipalAgents(ctx context.Context, db sqlRead) (map[string]st
 
 // backfillRawSessionAgents fills empty AgentID fields on session items (including
 // nested children_preview rows) with a single covering-index batch lookup against
-// capture_inbox and an optional unambiguous agents.principal_id fallback.
+// capture_messages and an optional unambiguous agents.principal_id fallback.
 func backfillRawSessionAgents(ctx context.Context, db sqlRead, items []rawItem) error {
 	if len(items) == 0 {
 		return nil
@@ -588,11 +588,11 @@ func backfillRawSessionAgents(ctx context.Context, db sqlRead, items []rawItem) 
 	}
 	resolved, err := readRows(ctx, db, `SELECT json_extract(ref.value,'$[0]'), json_extract(ref.value,'$[1]'),
 		COALESCE(
-			(SELECT i.agent_id FROM capture_inbox i
+			(SELECT i.agent_id FROM capture_messages i
 			 WHERE i.dataset_id=json_extract(ref.value,'$[0]') AND i.session_id=json_extract(ref.value,'$[1]') AND i.agent_id<>''
 			 ORDER BY i.updated_at DESC LIMIT 1),
 			CASE WHEN json_extract(ref.value,'$[2]')<>'' AND json_extract(ref.value,'$[2]')<>json_extract(ref.value,'$[0]') THEN
-				(SELECT i.agent_id FROM capture_inbox i
+				(SELECT i.agent_id FROM capture_messages i
 				 WHERE i.dataset_id=json_extract(ref.value,'$[2]') AND i.session_id=json_extract(ref.value,'$[1]') AND i.agent_id<>''
 				 ORDER BY i.updated_at DESC LIMIT 1)
 			END,
@@ -682,11 +682,11 @@ func backfillCatalogItemAgents(ctx context.Context, db sqlRead, items []catalogI
 			(SELECT s.agent_id FROM catalog_sessions s
 			 WHERE s.dataset_id=json_extract(ref.value,'$[0]') AND s.session_id=json_extract(ref.value,'$[1]') AND s.agent_id<>''
 			 ORDER BY s.sort_ts_desc_key, s.user_id LIMIT 1),
-			(SELECT i.agent_id FROM capture_inbox i
+			(SELECT i.agent_id FROM capture_messages i
 			 WHERE i.dataset_id=json_extract(ref.value,'$[0]') AND i.session_id=json_extract(ref.value,'$[1]') AND i.agent_id<>''
 			 ORDER BY i.updated_at DESC LIMIT 1),
 			CASE WHEN json_extract(ref.value,'$[2]')<>'' AND json_extract(ref.value,'$[2]')<>json_extract(ref.value,'$[0]') THEN
-				(SELECT i.agent_id FROM capture_inbox i
+				(SELECT i.agent_id FROM capture_messages i
 				 WHERE i.dataset_id=json_extract(ref.value,'$[2]') AND i.session_id=json_extract(ref.value,'$[1]') AND i.agent_id<>''
 				 ORDER BY i.updated_at DESC LIMIT 1)
 			END,

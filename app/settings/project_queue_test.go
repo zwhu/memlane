@@ -84,7 +84,7 @@ func TestProjectQueueBothTypesAndCompactPermissionFeedback(t *testing.T) {
 		t.Run(fmt.Sprint(wh), func(t *testing.T) {
 			a, q := projectQueueFixture()
 			tt := ui.NewTester(a.View, wh[0], wh[1])
-			for _, label := range []string{"Agent 访问权限", "消息与采集状态", "采集队列有 1 项失败", "有 2 条原始记录等待提炼", "一键重试"} {
+			for _, label := range []string{"Agent 访问权限", "消息与采集状态", "采集队列有 1 项失败", "有 2 条原始记录等待处理", "一键重试"} {
 				if !tt.HasText(label) {
 					t.Fatal("missing queue distinction", label)
 				}
@@ -646,7 +646,7 @@ func TestProjectQueueUIProcessingAndCatalogPublishStates(t *testing.T) {
 	tt := ui.NewTester(func(c *ui.Context) { a.projectQueueSection(c, p) }, 1200, 820)
 	tt.Frame()
 	for _, want := range []string{
-		"正在提炼 1 条，另有 2 条等待提炼",
+		"正在处理 1 条，另有 2 条等待处理",
 		"记忆已生成，目录待更新",
 		"记忆已保存，列表更新失败",
 		"sqlite busy",
@@ -675,7 +675,7 @@ func TestProjectQueueUIProcessingAndCatalogPublishStates(t *testing.T) {
 	q.CatalogPublishPending = 0
 	q.CatalogPublishFailed = 0
 	tt.Frame()
-	if !tt.HasText("有 2 条原始记录正在提炼") {
+	if !tt.HasText("有 2 条原始记录正在处理") {
 		t.Fatalf("processing-only copy missing: %v", tt.Texts())
 	}
 }

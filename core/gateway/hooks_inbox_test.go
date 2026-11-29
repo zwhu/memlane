@@ -96,7 +96,7 @@ func TestCapturePauseAndIdempotency(t *testing.T) {
 	}
 	request(t, s, "POST", "/ingest", `{"session_id":"session","message_id":"another","content":{"question":"q","answer":"a"}}`,
 		map[string]string{"Authorization": "Bearer " + testAgent, "X-Memlane-Capture-Mode": "MANUAL"}, 202)
-	if n := countRows(t, store, "capture_inbox"); n != 2 {
+	if n := countRows(t, store, "capture_messages"); n != 2 {
 		t.Fatalf("inbox rows = %d", n)
 	}
 	manage(t, s, "PUT", "/api/projects/p/acl", `{"agent_id":"agent","access":"read"}`, 200)
@@ -124,7 +124,7 @@ func TestIngestRejectsProtectedProjects(t *testing.T) {
 		}
 		manage(t, s, "DELETE", "/api/projects/"+tc.id, "", 403)
 	}
-	if countRows(t, store, "capture_inbox") != 0 || countRows(t, store, "capture_receipts") != 0 {
+	if countRows(t, store, "capture_messages") != 0 || countRows(t, store, "capture_messages") != 0 {
 		t.Fatal("protected ingest persisted capture data")
 	}
 }
@@ -316,7 +316,7 @@ func TestInboxBoundedWorkersAndDuplicateRequests(t *testing.T) {
 	must(t, s.Inbox().Stop(stop))
 	summary, err := s.Inbox().Summary(ctx, "p")
 	must(t, err)
-	if summary.Succeeded != 1 || summary.Pending != 0 || summary.Processing != 0 || summary.Running || countRows(t, store, "capture_receipts") != 1 {
+	if summary.Succeeded != 1 || summary.Pending != 0 || summary.Processing != 0 || summary.Running || countRows(t, store, "capture_messages") != 1 {
 		t.Fatal(summary)
 	}
 }
@@ -720,10 +720,17 @@ func (h *hybridRecallTestEngine) Extract(ctx context.Context, in engine.ExtractR
 	h.mu.Lock()
 	hook := h.extractHook
 	h.mu.Unlock()
+	var result engine.ExtractResult
+	var err error
 	if hook != nil {
-		return hook(ctx, in)
+		result, err = hook(ctx, in)
+	} else {
+		result, err = h.fakeEngine.Extract(ctx, in)
 	}
-	return h.fakeEngine.Extract(ctx, in)
+	if result.OK && result.CoveredEntryIDs == nil {
+		result.CoveredEntryIDs = in.ExpectedEntryIDs
+	}
+	return result, err
 }
 
 func (h *hybridRecallTestEngine) HydrateSessionsFromCache(_ context.Context, _ []engine.SessionRef) (map[engine.SessionRef]engine.SessionCacheInfo, error) {
@@ -1116,8 +1123,8 @@ func TestIngestPendingPromptPairingAndCaptureFilter(t *testing.T) {
 	if unpaired["ok"] != true || unpaired["accepted"] != false || unpaired["status"] != "skipped_missing_question" {
 		t.Fatalf("unpaired ingest = %+v", unpaired)
 	}
-	if countRows(t, store, "capture_inbox") != 1 {
-		t.Fatalf("unpaired ingest leaked into capture_inbox: %d", countRows(t, store, "capture_inbox"))
+	if countRows(t, store, "capture_messages") != 1 {
+		t.Fatalf("unpaired ingest leaked into capture_inbox: %d", countRows(t, store, "capture_messages"))
 	}
 
 	// 3. Sensitive recovered prompt must still be blocked by filterCapture!
@@ -1132,7 +1139,7 @@ func TestIngestPendingPromptPairingAndCaptureFilter(t *testing.T) {
 	if filtered["accepted"] != false || filtered["filtered"] != true || filtered["filter_rule"] != "api_token" {
 		t.Fatalf("recovered secret prompt bypassed capture filter: %+v", filtered)
 	}
-	if countRows(t, store, "capture_inbox") != 1 || countRows(t, store, "capture_receipts") != 1 {
+	if countRows(t, store, "capture_messages") != 1 || countRows(t, store, "capture_messages") != 1 {
 		t.Fatal("filtered recovered prompt reached capture_inbox or capture_receipts")
 	}
 

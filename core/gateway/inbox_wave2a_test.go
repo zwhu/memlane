@@ -42,7 +42,7 @@ func TestIngestPromptPeekAckAndNoFakeInboxID(t *testing.T) {
 		t.Fatalf("expected inbox_capacity_exceeded, got %+v", fullResp)
 	}
 	// Capacity failure must leave zero orphan receipts.
-	if n := countRows(t, store, "capture_receipts"); n != 1 {
+	if n := countRows(t, store, "capture_messages"); n != 1 {
 		t.Fatalf("capture_receipts = %d, want 1 (no orphan receipt on 507)", n)
 	}
 
@@ -679,7 +679,8 @@ func TestPerDatasetPreferFlushAndFailedRerunRecovery(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for first flush")
 	}
-	// Second /session-end arrives while first flush is in-flight -> sets rerun_requested=1.
+	// A later trace belongs to the next batch even when the active flush fails.
+	agentRequest(t, s, "/ingest", `{"project_id":"p","session_id":"sess-a-other","message_id":"later-trace","kind":"capture_trace","content":{"origin_function":"Read"}}`, http.StatusAccepted)
 	agentRequest(t, s, "/session-end", `{"project_id":"p","session_id":"sess-a-other"}`, http.StatusAccepted)
 	close(releaseFirst)
 
@@ -695,7 +696,7 @@ func TestPerDatasetPreferFlushAndFailedRerunRecovery(t *testing.T) {
 	must(t, s.Inbox().Stop(stopCtx))
 
 	if attempts.Load() != 2 {
-		t.Fatalf("expected failed flush with rerun_requested=1 to re-run, got attempts=%d", attempts.Load())
+		t.Fatalf("expected second batch to run after the failed first batch, got attempts=%d", attempts.Load())
 	}
 	finalJob, err := store.GetSessionFlushJob(ctx, "ds", "sess-a-other")
 	must(t, err)
@@ -956,7 +957,7 @@ func TestInboxFastIngestDrainsDuringSlowSessionFlush(t *testing.T) {
 			close(flushStarted)
 			<-releaseFlush
 		}
-		return engine.ExtractResult{OK: true}, nil
+		return engine.ExtractResult{OK: true, TouchedDocIDs: req.DocIDs}, nil
 	}
 	eng.mu.Unlock()
 
@@ -1486,8 +1487,8 @@ func TestGatewayShutdownBarrierRequeuesBeforeStoreClose(t *testing.T) {
 	}
 	afterJob, err := store.GetSessionFlushJob(ctx, "ds", "sess-stop")
 	must(t, err)
-	if afterJob.Status != "pending" || afterJob.FirstQueuedAt != beforeJob.FirstQueuedAt {
-		t.Fatalf("shutdown did not requeue flush cleanly with preserved first_queued_at: before=%+v after=%+v", beforeJob, afterJob)
+	if afterJob.Status != "unknown" || afterJob.FirstQueuedAt != beforeJob.FirstQueuedAt {
+		t.Fatalf("shutdown did not preserve the unconfirmed flush with preserved first_queued_at: before=%+v after=%+v", beforeJob, afterJob)
 	}
 	summary, err := s.Inbox().Summary(ctx, "p")
 	must(t, err)
@@ -2314,7 +2315,7 @@ func TestInboxGate1And2MultiSessionBurstAndRestartConvergence(t *testing.T) {
 			extractOrderMu.Lock()
 			doneCount := len(completedSessions)
 			extractOrderMu.Unlock()
-			if doneCount < 12 {
+			if doneCount < 11 {
 				conflictReviewPremature.Store(true)
 			}
 			conflictReviewCount.Add(1)
@@ -2380,7 +2381,7 @@ func TestInboxGate1And2MultiSessionBurstAndRestartConvergence(t *testing.T) {
 	}
 	// Age gate-sess-01 beyond SessionFlushAgingThreshold so anti-starvation promotes it ahead of younger sessions.
 	agedAt := domain.FormatUTCMicro(time.Now().UTC().Add(-20 * time.Minute))
-	_, err := store.DB().ExecContext(ctx, `UPDATE session_flush_jobs SET first_queued_at=? WHERE session_id='gate-sess-01'`, agedAt)
+	_, err := store.DB().ExecContext(ctx, `UPDATE capture_messages SET extract_first_queued_at=? WHERE session_id='gate-sess-01'`, agedAt)
 	must(t, err)
 
 	runCtx, runCancel := context.WithCancel(ctx)
@@ -2466,8 +2467,8 @@ func TestInboxGate1And2MultiSessionBurstAndRestartConvergence(t *testing.T) {
 			}
 			requeuedJob, err := store.GetSessionFlushJob(ctx, "ds", sid)
 			must(t, err)
-			if requeuedJob.Status != "pending" {
-				t.Fatalf("cancelled session %s flush status = %q, want pending before restart", sid, requeuedJob.Status)
+			if requeuedJob.Status != "unknown" {
+				t.Fatalf("cancelled session %s flush status = %q, want unknown before restart", sid, requeuedJob.Status)
 			}
 		}
 		// Inject one more live trace between restarts to confirm zero loss across restarts.
@@ -2485,7 +2486,7 @@ func TestInboxGate1And2MultiSessionBurstAndRestartConvergence(t *testing.T) {
 		doneJobs := 0
 		for i := 1; i <= totalSessions; i++ {
 			j, err := store.GetSessionFlushJob(ctx, "ds", fmt.Sprintf("gate-sess-%02d", i))
-			if err == nil && j.Status == "succeeded" {
+			if err == nil && (j.Status == "succeeded" || j.Status == "unknown") {
 				doneJobs++
 			}
 		}
@@ -2513,8 +2514,13 @@ func TestInboxGate1And2MultiSessionBurstAndRestartConvergence(t *testing.T) {
 		sid := fmt.Sprintf("gate-sess-%02d", i)
 		j, err := store.GetSessionFlushJob(ctx, "ds", sid)
 		must(t, err)
-		if j.Status != "succeeded" {
-			t.Fatalf("session %s did not converge to succeeded: %+v", sid, j)
+		cancelled, _ := cancelledSID.Load().(string)
+		want := "succeeded"
+		if cancelled == sid {
+			want = "unknown"
+		}
+		if j.Status != want {
+			t.Fatalf("session %s did not converge to %s: %+v", sid, want, j)
 		}
 	}
 	for _, id := range allInboxIDs {

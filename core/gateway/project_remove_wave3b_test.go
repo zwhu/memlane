@@ -590,7 +590,7 @@ func TestR10304PendingCatalogPublishDrainsWithZeroLLMCallsAndShutdownCancel(t *t
 	var extractCalls atomic.Int32
 	eng.extractFn = func(_ context.Context, req engine.ExtractRequest) (engine.ExtractResult, error) {
 		extractCalls.Add(1)
-		return engine.ExtractResult{OK: true, TouchedDocIDs: req.DocIDs}, nil
+		return engine.ExtractResult{OK: true, TouchedDocIDs: req.DocIDs, CoveredEntryIDs: req.ExpectedEntryIDs}, nil
 	}
 	var failSnapshot atomic.Bool
 	failSnapshot.Store(true)

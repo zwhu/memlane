@@ -214,6 +214,12 @@ func (m *mcpRememberService) Remember(ctx context.Context, req mcp.RememberReque
 			Deduplicated:   result.Deduplicated,
 			Message:        mcpQueuedMessage,
 		}
+		if result.InboxItem.Status == "unconfirmed" {
+			reply.Status, reply.Message = "unconfirmed", "原文已保存，提炼结果待核对"
+			if docID, err := s.cfg.Store.CaptureDocumentID(ctx, taskID); err == nil {
+				reply.DocumentID = rememberDocumentID(req.Kind, docID, result.Receipt.EntryID)
+			}
+		}
 		if result.Receipt.Status == "saved" && result.InboxItem.Status == "succeeded" {
 			reply.Status, reply.Saved, reply.Message = "saved", true, ""
 		}
@@ -271,7 +277,7 @@ func (m *mcpRememberService) Remember(ctx context.Context, req mcp.RememberReque
 	}
 
 	saveCtx, cancelSave := m.newFinalizeContext(ctx)
-	saveErr := s.cfg.Store.MarkCaptureReceiptSaved(saveCtx, req.IdempotencyKey, entryID)
+	saveErr := s.cfg.Store.ConfirmCaptureStored(saveCtx, result.InboxItem, entryID, ingestRes.DocumentID)
 	cancelSave()
 	if saveErr != nil {
 		return requeue(entryID, resultDocID)
@@ -284,8 +290,12 @@ func (m *mcpRememberService) Remember(ctx context.Context, req mcp.RememberReque
 			OutputLanguage:      s.cfg.OutputLanguage,
 		}
 		targetCaptureExtraction(&extractReq, req.Kind, sessionID, resultDocID)
-		extracted, err := s.cfg.Engine.Extract(fastCtx, extractReq)
-		if err != nil || !extracted.OK {
+		_, err := runImmediateCaptureExtraction(fastCtx, s.cfg.Store, s.cfg.Engine, []domain.CaptureInboxItem{result.InboxItem}, extractReq, s.cfg.Projector != nil)
+		if errors.Is(err, errExtractionResultUnconfirmed) {
+			return mcp.RememberResult{OK: true, Status: "unconfirmed", TaskID: taskID, EntryID: entryID,
+				DocumentID: resultDocID, IdempotencyKey: req.IdempotencyKey, DatasetID: req.Project.DatasetID, Message: "原文已保存，提炼结果待核对"}, nil
+		}
+		if err != nil {
 			return requeue(entryID, resultDocID)
 		}
 	}
@@ -410,6 +420,7 @@ func (m *mcpRememberService) LookupTask(ctx context.Context, agent domain.Agent,
 			entryID = receipt.EntryID
 		}
 	}
+	docID, _ := s.cfg.Store.CaptureDocumentID(ctx, taskID)
 	lastError := ""
 	if item.LastError != "" {
 		lastError = sanitizeError(errors.New(item.LastError))
@@ -422,7 +433,7 @@ func (m *mcpRememberService) LookupTask(ctx context.Context, agent domain.Agent,
 		Status:         item.Status,
 		Saved:          item.Status == "succeeded",
 		EntryID:        entryID,
-		DocumentID:     rememberDocumentID(engine.IngestKind(item.Kind), "", entryID),
+		DocumentID:     rememberDocumentID(engine.IngestKind(item.Kind), docID, entryID),
 		IdempotencyKey: item.CaptureKey,
 		LastError:      lastError,
 		UpdatedAt:      item.UpdatedAt,

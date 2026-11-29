@@ -47,6 +47,7 @@ Memlane 是面向程序员的 macOS 记忆客户端，采用 **Go 单二进制�
 ## 4. 协作原则与不可碰红线
 
 - **架构与零侵入红线**：严格遵守 [boundaries.md](docs/architecture/boundaries.md) 的单向分层边界（`kit/*` 零业务、`core/*` 无 UI、引擎隔离）、Python 冻结与 Cognee 上游源码零侵入红线（严禁修改上游源码、绕过 `verify_source` SHA-256 校验、在源码目录留 `.pyc`/`.pyo` 或做无契约 monkey-patch）；具体数据模型、模型参数与界面细则以第 3 节对应契约文档为准。
+- **数据库状态字段**：设计表时，状态字段要尽可能详细，足以区分实际运行中的各种情况，便于直接查库定位问题。前台可以合并展示多个数据库状态。设计审查按[数据库状态字段准则](docs/architecture/boundaries.md#database-state-rules)核对。
 - **全局最优决策**：从全局出发思考当前最优解，不被过时文档约束；若与旧文档冲突，先提出最优解并标明冲突原因，经用户确认后同步更新文档。
 - **论证举证底线**：回应用户的技术观点、直觉或质疑时，先给结论再给依据，禁止空口附和或纯抽象反驳——赞同必举具体正例、反对必举具体反例并标明边界；当前工作区源码或本地运行库可只读核验时，优先以真实数据做控制变量实测对照。
 - **任务分级与双审收敛**：常规编排严格 ≤2 层（反嵌套），按 [workflow.md](docs/engineering/workflow.md) 的 T0–T3 选最小层级；在 `agy` 发起 T2/T3 双审或 Swarm 审波前必读 [dual-code-review](.agent/skills/dual-code-review/SKILL.md)（审稿人禁跑全量测试）；开发与审改跑 `check.py --changed`，冻结后单一节点跑 `--full`。

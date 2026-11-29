@@ -90,7 +90,7 @@ func (f *fakeEngine) Extract(_ context.Context, in engine.ExtractRequest) (engin
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, "extract")
 	f.extract = append(f.extract, in)
-	return engine.ExtractResult{OK: f.extractErr == nil}, f.extractErr
+	return engine.ExtractResult{OK: f.extractErr == nil, CoveredEntryIDs: in.ExpectedEntryIDs, TouchedDocIDs: in.DocIDs}, f.extractErr
 }
 
 func (f *fakeEngine) Search(ctx context.Context, in engine.SearchRequest) (engine.SearchResult, error) {

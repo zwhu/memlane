@@ -543,14 +543,14 @@ func (s *Server) loadCaptureActivity(ctx context.Context) (map[string]captureAct
 		return r, err
 	}
 	inboxRows, err := readRows(ctx, s.cfg.Store.DB(),
-		`SELECT agent_id, COUNT(DISTINCT session_id), COUNT(*), COALESCE(MAX(updated_at), '')
-		 FROM capture_inbox WHERE status='succeeded' GROUP BY agent_id`, nil, scanRow)
+		`SELECT agent_id, COUNT(DISTINCT session_id), COUNT(*), COALESCE(MAX(COALESCE(NULLIF(capture_phase_at,''),updated_at)), '')
+		 FROM capture_messages WHERE agent_id<>'' AND (capture_phase='saved' OR status='succeeded') GROUP BY agent_id`, nil, scanRow)
 	if err != nil {
 		return nil, nil, err
 	}
 	receiptRows, err := readRows(ctx, s.cfg.Store.DB(),
-		`SELECT user_id, COUNT(DISTINCT session_id), COUNT(*), COALESCE(MAX(updated_at), '')
-		 FROM capture_receipts WHERE status='saved' GROUP BY user_id`, nil, scanRow)
+		`SELECT user_id, COUNT(DISTINCT session_id), COUNT(*), COALESCE(MAX(receipt_updated_at), '')
+		 FROM capture_messages WHERE receipt_status='saved' GROUP BY user_id`, nil, scanRow)
 	if err != nil {
 		return nil, nil, err
 	}

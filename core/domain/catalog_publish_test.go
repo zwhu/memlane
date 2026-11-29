@@ -653,7 +653,7 @@ func TestCatalogPublishBackfillsSessionAgentIDsAndUsesCoveringIndexes(t *testing
 		{"in-3", ds, "", traeUUID, "2026-11-27T03:00:00.000000+00:00"},
 		{"in-4", dsHex, "codex-2564787a11223344", hexDSUUID, "2026-11-27T02:00:00.000000+00:00"},
 	} {
-		if _, err := store.DB().ExecContext(ctx, `INSERT INTO capture_inbox
+		if _, err := store.DB().ExecContext(ctx, `INSERT INTO capture_messages
 			(id,project_id,dataset_id,agent_id,session_id,message_id,capture_key,kind,payload_json,status,last_error,last_error_at,attempts,created_at,updated_at)
 			VALUES(?,'p-agent',?,?,?,'m1','','capture_qa','{}','succeeded','','',0,?,?)`,
 			row.id, row.rowDS, row.agent, row.sid, row.updated, row.updated); err != nil {
@@ -729,12 +729,12 @@ func TestCatalogPublishBackfillsSessionAgentIDsAndUsesCoveringIndexes(t *testing
 		wantIndex string
 	}{
 		{
-			name: "capture_inbox covering index",
-			query: `EXPLAIN QUERY PLAN SELECT i.agent_id FROM capture_inbox i
+			name: "capture_messages covering index",
+			query: `EXPLAIN QUERY PLAN SELECT i.agent_id FROM capture_messages i
 				WHERE i.dataset_id=? AND i.session_id=? AND i.agent_id<>''
 				ORDER BY i.updated_at DESC LIMIT 1`,
 			args:      []any{ds, traeUUID},
-			wantIndex: "idx_capture_inbox_dataset_session_agent",
+			wantIndex: "idx_capture_messages_dataset_session_agent",
 		},
 		{
 			name: "catalog_sessions covering index",

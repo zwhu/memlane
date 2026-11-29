@@ -26,12 +26,13 @@ type CaptureFilterEvent struct {
 }
 
 type InboxSummary struct {
-	Running        bool           `json:"running"`
-	Pending        int            `json:"pending"`
-	Processing     int            `json:"processing"`
-	Succeeded      int            `json:"succeeded"`
-	Failed         int            `json:"failed"`
-	RecentFailures []InboxFailure `json:"recent_failures"`
+	Running               bool           `json:"running"`
+	Pending               int            `json:"pending"`
+	Processing            int            `json:"processing"`
+	Succeeded             int            `json:"succeeded"`
+	Failed                int            `json:"failed"`
+	RecentFailures        []InboxFailure `json:"recent_failures"`
+	ExtractionUnconfirmed int            `json:"extraction_unconfirmed,omitempty"`
 
 	FilteredCount  int                  `json:"filtered_count,omitempty"`
 	RecentFiltered []CaptureFilterEvent `json:"recent_filtered,omitempty"`

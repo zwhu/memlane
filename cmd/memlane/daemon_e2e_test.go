@@ -78,7 +78,7 @@ class Backend(CogneeBackend):
                 if item.get('session_id') in payload.session_ids:
                     item['ready'] = True
                     touched.append(item_id)
-        return {'touched_doc_ids': touched}
+        return {'touched_doc_ids': touched, 'covered_entry_ids': [doc for doc in (payload.expected_entry_ids or []) if doc in touched]}
 
     async def search(self, payload, limit):
         for scope in payload.scopes:

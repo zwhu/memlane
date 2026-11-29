@@ -382,6 +382,9 @@ func (m *legacyImport) verify() (map[string]TableCounts, error) {
 		if name == "agents" || name == "archived_agents" {
 			query = "SELECT COUNT(*) FROM agents WHERE archived=" + map[string]string{"agents": "0", "archived_agents": "1"}[name]
 		}
+		if name == "capture_receipts" {
+			query = "SELECT COUNT(*) FROM capture_messages WHERE receipt_status<>''"
+		}
 		var count int
 		if err := m.tx.QueryRow(query).Scan(&count); err != nil {
 			return nil, err
