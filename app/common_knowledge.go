@@ -22,7 +22,7 @@ func (c Client) commonAPI() (reading.CommonController, bool, error) {
 	if !ok {
 		return reading.CommonController{}, false, nil
 	}
-	client, err := newAppAPIClient(control, "")
+	client, err := newAppAPIClient(control)
 	return reading.CommonController{Client: client}, true, err
 }
 

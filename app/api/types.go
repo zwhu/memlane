@@ -112,8 +112,6 @@ type ProjectSummary struct {
 	KnowledgeCount     int    `json:"knowledge_count"`
 	RawDocCount        int    `json:"raw_doc_count"`
 	SessionCount       int    `json:"session_count"`
-	UnreadCount        int    `json:"unread_count"`
-	UnreadStateRev     int64  `json:"unread_state_rev"`
 	CatalogVersion     string `json:"catalog_version"`
 	InboxPending       int    `json:"inbox_pending"`
 	InboxProcessing    int    `json:"inbox_processing"`
@@ -209,7 +207,6 @@ type OverviewSnapshot struct {
 	LocalTZName      string               `json:"local_tz_name"`
 	TotalKnowledge   int                  `json:"total_knowledge_count"`
 	TotalRaw         int                  `json:"total_raw_count"`
-	TotalUnread      int                  `json:"total_unread_count"`
 	DayBuckets       []DayBucket          `json:"day_buckets"`
 	Projects         []ProjectSummary     `json:"projects"`
 	Common           *ProjectSummary      `json:"common"`
@@ -268,7 +265,6 @@ type CatalogItem struct {
 	Category       string `json:"category"`
 	CommonCategory string `json:"common_category"`
 	RecallCount    int    `json:"recall_count"`
-	IsUnread       bool   `json:"is_unread"`
 	CreatedAt      string `json:"created_at"`
 	UpdatedAt      string `json:"updated_at"`
 	LessonType     string `json:"lesson_type"`
@@ -283,7 +279,6 @@ type KnowledgePageOptions struct {
 	ProjectID, Sort, Category, CommonCategory, RecallAgentID, RecallEventID string
 	Cursor, Direction, AnchorDocID                                          string
 	Limit                                                                   int
-	UnreadOnly                                                              bool
 }
 
 type KnowledgePage struct {
@@ -299,8 +294,6 @@ type KnowledgePage struct {
 	TotalFiltered  int            `json:"total_filtered"`
 	TotalCount     int            `json:"total_count"`
 	CategoryCounts map[string]int `json:"category_counts"`
-	UnreadCount    int            `json:"unread_count"`
-	UnreadStateRev int64          `json:"unread_state_rev"`
 	CatalogVersion string         `json:"catalog_version"`
 }
 
@@ -318,16 +311,16 @@ type DocumentBody struct {
 }
 
 type RawItem struct {
-	DatasetID       string `json:"dataset_id"`
-	ProjectID       string `json:"project_id,omitempty"`
-	Kind            string `json:"kind"`
-	DocID           string `json:"doc_id,omitempty"`
-	DocumentID      string `json:"document_id,omitempty"`
-	SessionID       string `json:"session_id,omitempty"`
-	UserID          string `json:"user_id,omitempty"`
-	AgentID         string `json:"agent_id,omitempty"`
-	Title           string `json:"title"`
-	Label           string `json:"label,omitempty"`
+	DatasetID       string    `json:"dataset_id"`
+	ProjectID       string    `json:"project_id,omitempty"`
+	Kind            string    `json:"kind"`
+	DocID           string    `json:"doc_id,omitempty"`
+	DocumentID      string    `json:"document_id,omitempty"`
+	SessionID       string    `json:"session_id,omitempty"`
+	UserID          string    `json:"user_id,omitempty"`
+	AgentID         string    `json:"agent_id,omitempty"`
+	Title           string    `json:"title"`
+	Label           string    `json:"label,omitempty"`
 	MsgCount        int       `json:"msg_count"`
 	ToolCalls       int       `json:"tool_calls"`
 	IsSubagent      bool      `json:"is_subagent,omitempty"`
@@ -345,8 +338,8 @@ type RawItem struct {
 	ChildrenPreview []RawItem `json:"children_preview,omitempty"`
 	ChildrenHasMore bool      `json:"children_has_more"`
 	EffectiveDate   string    `json:"effective_date,omitempty"`
-	CreatedAt       string `json:"created_at,omitempty"`
-	UpdatedAt       string `json:"updated_at,omitempty"`
+	CreatedAt       string    `json:"created_at,omitempty"`
+	UpdatedAt       string    `json:"updated_at,omitempty"`
 }
 
 type RawRecordsOptions struct {
@@ -444,31 +437,6 @@ type SearchResponse struct {
 type RecentSearchResponse struct {
 	RecentSearches []SearchHistoryEntry `json:"recent_searches"`
 	RecentItems    []CatalogItem        `json:"recent_items"`
-}
-
-type ReadingStateView struct {
-	ProjectID   string `json:"project_id"`
-	DatasetID   string `json:"dataset_id"`
-	ScopeHash   string `json:"scope_hash"`
-	UnreadCount int    `json:"unread_count"`
-	StateRev    int64  `json:"state_rev"`
-	ReadHorizon string `json:"read_horizon_at_ns"`
-}
-
-type ReadingStateResponse struct {
-	Projects []ReadingStateView `json:"projects"`
-}
-
-type MarkReadRequest struct {
-	ReadingIdentity string   `json:"reading_identity,omitempty"`
-	ProjectID       string   `json:"project_id"`
-	DatasetID       string   `json:"dataset_id"`
-	DocIDs          []string `json:"doc_ids,omitempty"`
-}
-
-type MarkReadResponse struct {
-	ReadingStateView
-	Marked int `json:"marked"`
 }
 
 type GraphNode struct {

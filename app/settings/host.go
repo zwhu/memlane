@@ -40,7 +40,6 @@ type Host struct {
 	ReadingPolicyChanged    func(revision string)
 	InvalidateDataset       func(datasetID string)
 	KnowledgeCatalogChanged func(projectID, datasetID, version string)
-	UnreadWritePending      func(projectID, datasetID string) bool
 
 	// The graph controller owns code indexing. ProjectCodeStatus reports the
 	// settings phase, which prepares the dataset and verifies its permissions.

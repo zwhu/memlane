@@ -172,7 +172,7 @@ type FailureDetail struct {
 type Item struct {
 	ID, ProjectID, Dataset, Kind, Title, Date, Preview, SourceDocument string
 	ReadingState                                                       string
-	TitlePending, Unread                                               bool
+	TitlePending                                                       bool
 	RecallCount                                                        int
 	Category                                                           string
 }

@@ -189,7 +189,7 @@ func spliceDeletedItem(items []Item, key string) ([]Item, bool) {
 	return kept, true
 }
 
-// applyKnowledgeDocumentDeleted synchronizes panes, unread counts, overview totals/heatmap,
+// applyKnowledgeDocumentDeleted synchronizes panes, overview totals/heatmap,
 // and advances authEpoch to fence any in-flight reads after a confirmed knowledge deletion.
 // When allowOptimisticStats is false (e.g. reconciliation after an unknown delete response)
 // or the item was no longer in local snapshots, overview counts are refreshed authoritatively
@@ -214,7 +214,6 @@ func (a *App) applyKnowledgeDocumentDeleted(item Item, allowOptimisticStats bool
 	}
 
 	a.authEpoch++
-	a.unreadAuthEpoch.Store(a.authEpoch)
 	a.unavailableReadingItem(item)
 
 	key := item.Key()
@@ -244,43 +243,6 @@ func (a *App) applyKnowledgeDocumentDeleted(item Item, allowOptimisticStats bool
 		}
 	}
 	a.recent, _ = spliceDeletedItem(a.recent, key)
-
-	if a.access != nil && item.Dataset != "" {
-		suffix := "/" + item.Dataset
-		for qKey, q := range a.access.Queues {
-			if q == nil || !strings.HasSuffix(qKey, suffix) {
-				continue
-			}
-			removedPreview := false
-			if len(q.UnreadPreview) > 0 {
-				kept := q.UnreadPreview[:0]
-				for _, row := range q.UnreadPreview {
-					if row.ID == item.ID && row.Dataset == item.Dataset {
-						removedPreview = true
-						continue
-					}
-					kept = append(kept, row)
-				}
-				clear(q.UnreadPreview[len(kept):])
-				if len(kept) == 0 {
-					q.UnreadPreview = nil
-				} else {
-					q.UnreadPreview = kept
-				}
-			}
-			// Compute unread status at completion time (not pre-delete) and mark ReadIDs
-			// immediately so any concurrent/late body-read callback cannot double-decrement.
-			alreadyRead := q.ReadIDs != nil && q.ReadIDs[item.ID]
-			isUnreadNow := !alreadyRead && (removedPreview || a.itemIsUnread(item))
-			if q.ReadIDs == nil {
-				q.ReadIDs = map[string]bool{}
-			}
-			q.ReadIDs[item.ID] = true
-			if q.ServerUnreadKnown && q.ServerUnreadCount > 0 && isUnreadNow {
-				q.ServerUnreadCount--
-			}
-		}
-	}
 
 	v := &a.overviewState
 	day, ok := overviewItemDate(item, time.Local)

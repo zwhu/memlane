@@ -383,7 +383,7 @@ func TestReviewFixQueueReadingAuthorizationIsolation(t *testing.T) {
 		case "/v1/capabilities":
 			_ = json.NewEncoder(w).Encode(ControlCapabilities{
 				APIVersions: []string{"v1"}, ReadingContract: readingContract,
-				Features: []string{v2FeatureReadingState, v2FeatureMessageSummary},
+				Features: []string{v2FeatureMessageSummary},
 			})
 		case "/v1/projects/p1/message-summary":
 			if denySummary.Load() {
@@ -391,7 +391,7 @@ func TestReviewFixQueueReadingAuthorizationIsolation(t *testing.T) {
 				return
 			}
 			_ = json.NewEncoder(w).Encode(v2MessageSummaryResponse{
-				ProjectID: "p1", DatasetID: "ds-1", UnreadCount: 3, UnreadStateRev: 1,
+				ProjectID: "p1", DatasetID: "ds-1", PendingDocumentsCount: 3,
 			})
 		default:
 			http.NotFound(w, r)
@@ -408,20 +408,19 @@ func TestReviewFixQueueReadingAuthorizationIsolation(t *testing.T) {
 	q := a.projectQueueStateFor(p)
 	a.loadProjectQueue(q, p)
 	drainReading(t, updates, func() bool { return !q.Loading })
-	if q.DocumentError != "" || !q.ServerUnreadKnown || q.ServerUnreadCount != 3 {
-		t.Fatalf("unrelated project blocked queue: err=%q known=%t count=%d",
-			q.DocumentError, q.ServerUnreadKnown, q.ServerUnreadCount)
+	if q.DocumentError != "" || q.PendingDocumentsCount != 3 {
+		t.Fatalf("unrelated project blocked queue: err=%q count=%d",
+			q.DocumentError, q.PendingDocumentsCount)
 	}
 
 	denySummary.Store(true)
 	q.Activity = []overviewEvent{{Title: "cached activity"}}
 	q.Documents = []Item{{ID: "cached document"}}
-	q.UnreadPreview = []Item{{ID: "cached unread"}}
 	a.loadProjectQueue(q, p)
 	a.InvalidateReading("ds-stale")
 	drainReading(t, updates, func() bool { return !q.Loading })
-	if len(q.Activity) != 0 || len(q.Documents) != 0 || len(q.UnreadPreview) != 0 ||
-		q.ServerUnreadKnown || q.ServerUnreadCount != 0 || q.DocumentError == "" {
+	if len(q.Activity) != 0 || len(q.Documents) != 0 ||
+		q.DocumentError == "" {
 		t.Fatalf("403 after unrelated invalidation left stale queue state: %+v", q)
 	}
 }

@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -37,7 +36,7 @@ type MigrationReport struct {
 
 var legacySQLiteFiles = []string{
 	"registry-sessions.sqlite3", "lesson-provenance.sqlite3", "knowledge-recall.sqlite3",
-	"ui-reading-state.sqlite3", "capture-receipts.sqlite3", "session-drift.sqlite3",
+	"capture-receipts.sqlite3", "session-drift.sqlite3",
 }
 
 var legacyJSONFiles = []string{
@@ -48,7 +47,7 @@ var legacyJSONFiles = []string{
 var legacyCountQueries = strings.Fields(`
 	projects project_aliases agents archived_agents project_acl_overrides session_bindings
 	registry_connection_operations registry_connection_receipts keyed_provenance document_provenance
-	recall_events recall_hits recall_doc_counts recall_query_stats ui_read_scopes ui_read_items
+	recall_events recall_hits recall_doc_counts recall_query_stats
 	capture_receipts session_project_hits session_drift_seen session_drift_disposition
 	generation_profiles generation_validations generation_handoffs user_profiles user_profile_attempts
 	tool_graph_jobs tool_graph_watermarks
@@ -376,8 +375,6 @@ func buildLegacyTarget(r *MigrationReport, tmp string) error {
 	return nil
 }
 
-var legacyScopeHash = regexp.MustCompile(`^[a-f0-9]{64}$`)
-
 func (m *legacyImport) verify() (map[string]TableCounts, error) {
 	report := make(map[string]TableCounts, len(legacyCountQueries))
 	for _, name := range legacyCountQueries {
@@ -394,8 +391,7 @@ func (m *legacyImport) verify() (map[string]TableCounts, error) {
 		}
 		report[name] = TableCounts{Source: m.counts[name], Imported: count}
 	}
-	rows, err := m.tx.Query(`SELECT 'scope',scope_hash,enabled_at_ns,read_horizon_at_ns,'' FROM ui_read_scopes
-		UNION ALL SELECT 'date',first_source_date,'','','' FROM keyed_provenance
+	rows, err := m.tx.Query(`SELECT 'date',first_source_date,'','','' FROM keyed_provenance
 		UNION ALL SELECT 'date',first_source_date,'','','' FROM document_provenance
 		UNION ALL SELECT 'generation',payload_json,'','','' FROM generation_validations
 		UNION ALL SELECT 'generation',payload_json,runtime_payload_json,'','' FROM generation_handoffs
@@ -419,18 +415,11 @@ func (m *legacyImport) verify() (map[string]TableCounts, error) {
 }
 
 func verifyLegacyFields(kind string, fields [4]string) error {
-	if kind == "scope" && !legacyScopeHash.MatchString(fields[0]) {
-		return fmt.Errorf("invalid legacy scope hash: %w", ErrInvalidArgument)
-	}
-	for i, value := range fields {
-		if value == "" || (kind == "scope" && i == 0) {
+	for _, value := range fields {
+		if value == "" {
 			continue
 		}
 		switch kind {
-		case "scope":
-			if !IsValidUTCNS(value) {
-				return fmt.Errorf("invalid legacy reading timestamp: %w", ErrInvalidArgument)
-			}
 		case "date":
 			if CalendarDate(value) != value {
 				return fmt.Errorf("invalid legacy provenance date: %w", ErrInvalidArgument)
@@ -476,8 +465,6 @@ func legacySelectColumns(db *sql.DB, table legacyTable) (string, error) {
 	switch table.source {
 	case "document_provenance":
 		defaults = map[string]string{"sync_seq": "rowid"}
-	case "ui_read_scopes":
-		defaults = map[string]string{"horizon_max_rowid": "0", "state_rev": "1", "is_auto_baseline": "0"}
 	default:
 		return table.columns, nil
 	}

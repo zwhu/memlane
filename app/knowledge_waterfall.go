@@ -40,7 +40,6 @@ type knowledgeFeedState struct {
 	RecallAgentID        string
 	RecallEventID        string
 	CategoryFilter       string
-	UnreadOnly           bool
 	V2Mode               bool
 	NextCursor           string
 	PrevCursor           string
@@ -142,14 +141,11 @@ func (a *App) loadKnowledgeFeed(s *pane) {
 	s.Knowledge.RecallRequest++
 	s.Knowledge.RecallPending = 0
 	s.Knowledge.RecallChecked = nil
-	client := a.Client
 	control, hasControl := a.accessClient()
 	sortByRecalls := s.Knowledge.SortByRecalls
 	categoryFilter := s.Knowledge.CategoryFilter
-	unreadOnly := s.Knowledge.UnreadOnly
 	recallAgentID := s.Knowledge.RecallAgentID
 	recallEventID := s.Knowledge.RecallEventID
-	readingID, _ := readingIdentity(Client{Config: client.Config})
 	recallStartedAt := a.overviewState.V2RecallStartedAt
 	go func() {
 		defer cancel()
@@ -178,7 +174,7 @@ func (a *App) loadKnowledgeFeed(s *pane) {
 		if sortByRecalls {
 			sortParam = "recall"
 		}
-		v2Resp, v2Err := control.listKnowledgePage(ctx, readingID, p.ID, sortParam, categoryFilter, unreadOnly, recallAgentID, recallEventID, knowledgeBatch, v2KnowledgePageOpts{})
+		v2Resp, v2Err := control.listKnowledgePage(ctx, p.ID, sortParam, categoryFilter, recallAgentID, recallEventID, knowledgeBatch, v2KnowledgePageOpts{})
 		if v2Err == nil {
 			mapped := mapKnowledgePage(v2Resp.Items, recallStartedAt)
 			baseTotal := v2Resp.TotalFiltered
@@ -212,7 +208,7 @@ func (a *App) loadKnowledgeFeed(s *pane) {
 				s.Items = mapped
 				s.More = v2Resp.HasMore
 				s.Loaded = true
-				a.syncV2ProjectUnreadCount(p.ID, p.Dataset, v2Resp.UnreadCount, v2Resp.UnreadStateRev, v2Resp.CatalogVersion)
+				a.syncProjectCatalogVersion(p.ID, p.Dataset, v2Resp.CatalogVersion)
 				a.hydrateKnowledgeCards(s)
 				if s.Selected == nil && len(s.Items) > 0 && !s.Locating {
 					a.selectReadingItem(s, s.Items[0], false)

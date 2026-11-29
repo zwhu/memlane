@@ -56,7 +56,6 @@
         cat: m.cat,
         recall: m.recall,
         date: m.date,
-        unread: !!m.unread,
         body: m.body,
         rule: m.rule,
         source: m.source,
@@ -306,7 +305,6 @@
           <span class="cmdk-row-body">
             <span class="cmdk-row-text">${fmtHighlight(ctx, it.body, q)}</span>
             <span class="cmdk-row-meta">
-              ${it.unread ? '<span class="unread" title="未读"></span>' : ""}
               <span>${ctx.esc(it.project)}</span>
               ${ctx.recallTag(it.recall)}
               <span class="chip">${ctx.esc(it.cat)}</span>

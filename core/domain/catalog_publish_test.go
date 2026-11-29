@@ -82,8 +82,7 @@ func TestPublishDatasetCatalogIncrementalIsolationAndMonotonicVersion(t *testing
 		t.Fatalf("dataset B sync state altered = %+v vs %+v", stateBAfter, stateB1)
 	}
 
-	// Republish dataset A with identical content -> CatalogVersion stays "1", doc_seq preserved.
-	docsA1, _ := store.ListCatalogDocs(ctx, dsA, "knowledge", 10)
+	// Republish dataset A with identical content -> CatalogVersion stays "1".
 	if _, err := store.PublishDatasetCatalog(ctx, CatalogPublishInput{
 		DatasetID: dsA,
 		Exists:    true,
@@ -94,10 +93,6 @@ func TestPublishDatasetCatalogIncrementalIsolationAndMonotonicVersion(t *testing
 	stateAUnchanged, err := store.GetCatalogSyncState(ctx, dsA)
 	if err != nil || stateAUnchanged.CatalogVersion != "1" {
 		t.Fatalf("unchanged republish bumped version: %+v", stateAUnchanged)
-	}
-	docsAUnchanged, _ := store.ListCatalogDocs(ctx, dsA, "knowledge", 10)
-	if docsAUnchanged[0].DocSeq != docsA1[0].DocSeq {
-		t.Fatalf("doc_seq changed on republish: %d vs %d", docsAUnchanged[0].DocSeq, docsA1[0].DocSeq)
 	}
 
 	// Modify title of doc-a1 -> CatalogVersion bumps to "2".
@@ -141,7 +136,7 @@ func TestPublishDatasetCatalogIncrementalIsolationAndMonotonicVersion(t *testing
 	}
 }
 
-func TestGate11StatePitfallReplacementDateRecallAndReadMigration(t *testing.T) {
+func TestGate11StatePitfallReplacementPreservesSourceDateAndMigratesRecall(t *testing.T) {
 	ctx := context.Background()
 	store := openCatalogPublishTestStore(t)
 
@@ -213,29 +208,6 @@ func TestGate11StatePitfallReplacementDateRecallAndReadMigration(t *testing.T) {
 		AgentID: "agent", EventID: "ev-conv-1", Channel: "automatic",
 		Hits: []RecallHit{{DatasetID: ds, DocumentID: convDoc1}},
 	}); err != nil {
-		t.Fatal(err)
-	}
-
-	// Set up read scope:
-	// - oldStateDoc explicitly marked read (is_read=1)
-	// - oldPitfallDoc implicitly read via horizon (2026-10-10 > 2026-10-05)
-	// - convDoc1 explicitly marked unread (is_read=0)
-	scopeHash := KnowledgeReadScopeHash("reader-1", "proj-1", ds)
-	if err := store.UpsertReadScope(ctx, ReadScope{
-		ScopeHash: scopeHash, ProjectID: "proj-1", DatasetID: ds,
-		Initialized: true, EnabledAtNS: "2026-10-10T00:00:00.000000000Z",
-		ReadHorizonAtNS: "2026-10-10T00:00:00.000000000Z", StateRev: 1,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.SetReadItem(ctx, scopeHash, oldStateDoc, true); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.SetReadItem(ctx, scopeHash, convDoc1, false); err != nil {
-		t.Fatal(err)
-	}
-	scopeBefore, err := store.GetReadScope(ctx, scopeHash)
-	if err != nil {
 		t.Fatal(err)
 	}
 
@@ -335,34 +307,10 @@ func TestGate11StatePitfallReplacementDateRecallAndReadMigration(t *testing.T) {
 		t.Fatalf("historical recall_events should remain intact (4), got %d, %v", eventCount, err)
 	}
 
-	// 3. Read states migrated (explicit + horizon-implicit), old rows deleted, state_rev bumped.
-	riNewState, err := store.GetReadItem(ctx, scopeHash, newStateDoc)
-	if err != nil || !riNewState.IsRead {
-		t.Fatalf("migrated explicit read item(state) = %+v, %v", riNewState, err)
-	}
-	if _, err := store.GetReadItem(ctx, scopeHash, oldStateDoc); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("old ui_read_items row should be deleted, got %v", err)
-	}
-	riNewPitfall, err := store.GetReadItem(ctx, scopeHash, newPitfallDoc)
-	if err != nil || !riNewPitfall.IsRead {
-		t.Fatalf("migrated horizon-implicit read item(pitfall) = %+v, %v", riNewPitfall, err)
-	}
-	scopeAfter, err := store.GetReadScope(ctx, scopeHash)
-	if err != nil || scopeAfter.StateRev <= scopeBefore.StateRev {
-		t.Fatalf("state_rev should bump: before=%d after=%d", scopeBefore.StateRev, scopeAfter.StateRev)
-	}
-
 	// 4. Conventions coexist without migration.
 	if byID[convDoc1].RecallCount != 1 || byID[convDoc2].RecallCount != 0 {
 		t.Fatalf("convention recall counts unexpectedly migrated: c1=%d c2=%d", byID[convDoc1].RecallCount, byID[convDoc2].RecallCount)
 	}
-	if riConv1, err := store.GetReadItem(ctx, scopeHash, convDoc1); err != nil || riConv1.IsRead {
-		t.Fatalf("convDoc1 read state altered: %+v, %v", riConv1, err)
-	}
-	if _, err := store.GetReadItem(ctx, scopeHash, convDoc2); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("convDoc2 should not inherit read state: %v", err)
-	}
-
 	// 5. Re-scanning the SAME doc_id still locks its own earliest date.
 	_, err = store.PublishDatasetCatalog(ctx, CatalogPublishInput{
 		DatasetID: ds,
@@ -512,7 +460,7 @@ func TestR1DomainFixes(t *testing.T) {
 		}
 	})
 
-	t.Run("R1-06_07_08_09_uppercase_uuid_recall_redirects_atomic_read_and_version_bump", func(t *testing.T) {
+	t.Run("R1-06_07_09_uppercase_uuid_recall_redirects_and_version_bump", func(t *testing.T) {
 		store := openCatalogPublishTestStore(t)
 		ds := "11111111-2222-4333-8444-555555555555"
 		docOld := "aaaa1111-2222-4333-8444-555555555555"
@@ -520,13 +468,13 @@ func TestR1DomainFixes(t *testing.T) {
 		if err := store.UpsertProject(ctx, Project{ID: "p1", Name: "P1", DatasetID: ds}); err != nil {
 			t.Fatal(err)
 		}
-		// Seed initial docOld with invalid created_at (implicit unread).
+		// Seed initial docOld.
 		_, err := store.PublishDatasetCatalog(ctx, CatalogPublishInput{
 			DatasetID: ds, Exists: true,
 			Docs: []CatalogPublishDoc{{
 				CatalogDoc: CatalogDoc{
 					DocID: docOld, Kind: "knowledge", IsKnowledge: true,
-					LessonType: "state", StateKey: "k-mig", CreatedAtInvalid: true,
+					LessonType: "state", StateKey: "k-mig",
 				},
 			}},
 		})
@@ -540,16 +488,7 @@ func TestR1DomainFixes(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		// Set up read scope with horizon > new doc's created_at_ns to test P2 invalid-date implicit unread preservation.
-		scopeHash := KnowledgeReadScopeHash("reader", "p1", ds)
-		if err := store.UpsertReadScope(ctx, ReadScope{
-			ScopeHash: scopeHash, ProjectID: "p1", DatasetID: ds, Initialized: true,
-			EnabledAtNS: "2026-11-27T00:00:00.000000000Z", ReadHorizonAtNS: "2026-11-27T00:00:00.000000000Z", StateRev: 1,
-		}); err != nil {
-			t.Fatal(err)
-		}
-
-		// Replace docOld -> docNew (new doc has created_at_ns <= horizon).
+		// Replace docOld -> docNew.
 		docNewInput := CatalogPublishDoc{
 			CatalogDoc: CatalogDoc{
 				DocID: docNew, Kind: "knowledge", IsKnowledge: true,
@@ -568,12 +507,6 @@ func TestR1DomainFixes(t *testing.T) {
 		if err != nil || rc.TotalHits != 2 {
 			t.Fatalf("uppercase UUID recall migration failed: %+v, %v", rc, err)
 		}
-		// P2: invalid-date implicit unread preserved as explicit is_read=0 so docNew is still unread.
-		ri, err := store.GetReadItem(ctx, scopeHash, docNew)
-		if err != nil || ri.IsRead {
-			t.Fatalf("implicit unread not preserved across replacement: %+v, %v", ri, err)
-		}
-
 		// R1-07 & R1-09: in-flight recall against old docOld follows redirect to docNew and bumps CatalogVersion!
 		stBeforeRecall, _ := store.GetCatalogSyncState(ctx, ds)
 		if _, err := store.RecordRecallEvent(ctx, RecallEventInput{
@@ -603,17 +536,9 @@ func TestR1DomainFixes(t *testing.T) {
 				stAfterRecall.CatalogVersion, stAfterNoop.CatalogVersion)
 		}
 
-		// R1-08: MarkCatalogDocsRead using old docOld follows redirect atomically and marks docNew read.
-		if err := store.MarkCatalogDocsRead(ctx, scopeHash, ds, []string{docOld}); err != nil {
-			t.Fatalf("MarkCatalogDocsRead(docOld) failed: %v", err)
-		}
-		riAfterRead, err := store.GetReadItem(ctx, scopeHash, docNew)
-		if err != nil || !riAfterRead.IsRead {
-			t.Fatalf("MarkCatalogDocsRead did not mark redirected docNew read: %+v, %v", riAfterRead, err)
-		}
 	})
 
-	t.Run("R2_01_02_03_06_07_surgical_edge_cases", func(t *testing.T) {
+	t.Run("R2_01_02_03_06_surgical_edge_cases", func(t *testing.T) {
 		store := openCatalogPublishTestStore(t)
 		ds := "11111111-2222-4333-8444-555555555555"
 		dsHex := "11111111222243338444555555555555"
@@ -650,14 +575,6 @@ func TestR1DomainFixes(t *testing.T) {
 			t.Fatalf("DeleteCatalogForDataset deleted managed dataset docs: %+v", docs)
 		}
 
-		// 3A-R2-07: old valid doc (> horizon, implicitly unread) replaced by new doc (<= horizon) must remain unread via explicit is_read=0.
-		scopeHash := KnowledgeReadScopeHash("reader-r2", "p-r2", ds)
-		if err := store.UpsertReadScope(ctx, ReadScope{
-			ScopeHash: scopeHash, ProjectID: "p-r2", DatasetID: ds, Initialized: true,
-			EnabledAtNS: "2026-11-27T00:00:00.000000000Z", ReadHorizonAtNS: "2026-11-27T00:00:00.000000000Z", StateRev: 1,
-		}); err != nil {
-			t.Fatal(err)
-		}
 		// 3A-R2-06: non-canonical variant row on newDocID itself gets merged into canonical (ds, d-new) on migration.
 		newDoc := "cccccccc-2222-4333-8444-555555555555"
 		if _, err := store.DB().ExecContext(ctx,
@@ -674,10 +591,6 @@ func TestR1DomainFixes(t *testing.T) {
 			Docs: []CatalogPublishDoc{{CatalogDoc: CatalogDoc{DocID: newDoc, Kind: "knowledge", IsKnowledge: true, LessonType: "state", StateKey: "k-horizon", CreatedAtNS: "2026-11-26T00:00:00.000000000Z"}}},
 		}); err != nil {
 			t.Fatal(err)
-		}
-		ri, err := store.GetReadItem(ctx, scopeHash, newDoc)
-		if err != nil || ri.IsRead {
-			t.Fatalf("3A-R2-07 valid-date >horizon unread not preserved across <=horizon replacement: %+v, %v", ri, err)
 		}
 		rc, err := store.GetRecallDocCount(ctx, ds, newDoc)
 		if err != nil || rc.TotalHits != 3 {

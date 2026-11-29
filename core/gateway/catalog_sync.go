@@ -154,7 +154,6 @@ func toDomainPublishInput(ds engine.CatalogDatasetSnapshot) domain.CatalogPublis
 				ContentHash:         d.ContentHash,
 				CreatedAtRaw:        d.CreatedAtRaw,
 				CreatedAtNS:         d.CreatedAtNS,
-				CreatedAtInvalid:    d.CreatedAtInvalid,
 				UpdatedAtNS:         d.UpdatedAtNS,
 				EffectiveDate:       d.EffectiveDate,
 				EffectiveDateSource: d.EffectiveDateSource,

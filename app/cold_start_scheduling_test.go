@@ -181,7 +181,7 @@ func TestColdStartDeferredTasksFollowBootstrap(t *testing.T) {
 					})
 				case "/v1/generation", "/v1/connections", "/health", "/v1/runtime/monitor", "/v1/projects/p/message-summary":
 					requests <- r.URL.Path
-					_, _ = w.Write([]byte(`{"project_id":"p","unread_count":0}`))
+					_, _ = w.Write([]byte(`{"project_id":"p"}`))
 				default:
 					http.NotFound(w, r)
 				}
@@ -710,7 +710,7 @@ func TestColdStartHiddenRevealNeverDeadlocksVisibleStartup(t *testing.T) {
 					RecentItems: []v2KnowledgeItem{{DocID: "k", DatasetID: "ds", ProjectID: "p", Title: "settled while hidden"}},
 				})
 			case "/health", "/v1/runtime/monitor", "/v1/generation", "/v1/connections", "/v1/projects/p/message-summary":
-				_, _ = w.Write([]byte(`{"project_id":"p","unread_count":0}`))
+				_, _ = w.Write([]byte(`{"project_id":"p"}`))
 			default:
 				http.NotFound(w, r)
 			}

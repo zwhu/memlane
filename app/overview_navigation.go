@@ -118,14 +118,11 @@ func (a *App) overviewNavigation(c *ui.Context) {
 						item := ui.SidebarItem(c.Key("project-nav-"+proj.ID), id, icon, middleProjectName(labels[index])).
 							Label(labels[index]).Tooltip(proj.Name+" · "+proj.Path).
 							MinHeight(rowHeight1).Height(rowHeight1).FillWidth().MinWidth(0).Gap(8).Padding(0, sp2)
-						a.projectNotificationMenu(c, item, proj)
+						a.projectVisibilityMenu(c, item, proj)
 						if on {
 							activeItem = item
 						}
 						sidebarSelection(item, on, activeItem.Bounds().H > 0)
-						item.Children(func() {
-							a.unreadProjectBadge(c, proj, index, on)
-						})
 					}
 					itemTheme := sidebarTheme
 					if on {

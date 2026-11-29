@@ -209,7 +209,7 @@ func (a *Controller) authEpoch() uint64 {
 	return a.host.Session.AuthEpoch()
 }
 
-// ClearProjectQueues withdraws cached queue and unread data after the host advances its session fence.
+// ClearProjectQueues withdraws cached queue data after the host advances its session fence.
 func (a *Controller) ClearProjectQueues(dataset string) {
 	for key, q := range a.access.Queues {
 		if dataset != "" && !strings.HasSuffix(key, "/"+dataset) {
@@ -266,10 +266,6 @@ func (a *Controller) handleKnowledgeCatalogVersionChanged(projectID, datasetID, 
 	if a.host.KnowledgeCatalogChanged != nil {
 		a.host.KnowledgeCatalogChanged(projectID, datasetID, version)
 	}
-}
-
-func (a *Controller) knowledgeWriterHasPending(projectID, datasetID string) bool {
-	return a.host.UnreadWritePending != nil && a.host.UnreadWritePending(projectID, datasetID)
 }
 
 func (a *Controller) reportCodeStatus(status, problem string) {

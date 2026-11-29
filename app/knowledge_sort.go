@@ -68,13 +68,13 @@ func (a *App) knowledgeBaseRows(s *pane) []Item {
 		rows = s.Items
 	}
 	return reading.FilterKnowledge(rows, reading.KnowledgeFilter{
-		RecallFilter: s.Knowledge.RecallFilter, UnreadOnly: s.Knowledge.UnreadOnly,
-	}, func(i Item) string { return i.ID }, knowledgeCategoryLabel, a.itemIsUnread)
+		RecallFilter: s.Knowledge.RecallFilter,
+	}, func(i Item) string { return i.ID }, knowledgeCategoryLabel)
 }
 
 func (a *App) filteredKnowledgeCatalog(s *pane) []Item {
 	return reading.FilterKnowledge(a.knowledgeBaseRows(s), reading.KnowledgeFilter{CategoryFilter: s.Knowledge.CategoryFilter},
-		func(i Item) string { return i.ID }, knowledgeCategoryLabel, a.itemIsUnread)
+		func(i Item) string { return i.ID }, knowledgeCategoryLabel)
 }
 
 func (a *App) knowledgeCategoryCounts(s *pane) (int, map[string]int) {
@@ -134,7 +134,7 @@ func (a *App) reorderKnowledgeRange(s *pane, limit int, resetScroll bool) {
 }
 
 // knowledgeFilterBar renders the V4 single-line filter toolbar (category dropdown
-// with counts + unread-only switch + sort dropdown) and optional recall filter bar.
+// with counts + sort dropdown) and optional recall filter bar.
 func (a *App) knowledgeFilterBar(c *ui.Context, s *pane) {
 	ui.Column(c).FillWidth().Padding(sp3, sp4, sp2, sp4).Gap(sp2).Shrink(0).Children(func() {
 		ui.Row(c).FillWidth().MinWidth(0).AlignItems(ui.Center).Gap(sp2).Children(func() {
@@ -164,10 +164,6 @@ func (a *App) knowledgeFilterBar(c *ui.Context, s *pane) {
 							a.reorderKnowledge(s)
 						}
 					}
-				})
-
-				v4Switch(c, "knowledge-unread-sw", &s.Knowledge.UnreadOnly, "仅未读", func() {
-					a.reorderKnowledge(s)
 				})
 			})
 
@@ -210,7 +206,7 @@ func (a *App) knowledgeFilterBar(c *ui.Context, s *pane) {
 					if s.Knowledge.V2Mode {
 						shown = s.Knowledge.TotalFiltered
 					}
-					if missing := len(s.Knowledge.RecallFilter) - shown; missing > 0 && s.Knowledge.CategoryFilter == "" && !s.Knowledge.UnreadOnly {
+					if missing := len(s.Knowledge.RecallFilter) - shown; missing > 0 && s.Knowledge.CategoryFilter == "" {
 						homeText(c, fmt.Sprintf("%d 条暂不可用", missing), homeMeta)
 					}
 				}

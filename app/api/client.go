@@ -20,7 +20,6 @@ type Config struct {
 	BaseURL             string
 	ManagementToken     string
 	ManagementTokenFile string
-	ReadingIdentity     string
 	HTTPClient          *http.Client
 	Timeout             time.Duration
 	MaxResponseBytes    int64
@@ -46,7 +45,6 @@ func (e *APIError) IsUnavailable() bool  { return e.Status == http.StatusService
 type Client struct {
 	baseURL          string
 	token            string
-	readingIdentity  string
 	http             *http.Client
 	maxResponseBytes int64
 }
@@ -66,11 +64,8 @@ func NewClient(cfg Config) (*Client, error) {
 			return nil, fmt.Errorf("read management token: %w", err)
 		}
 	}
-	identity := strings.TrimSpace(cfg.ReadingIdentity)
-	for _, value := range []string{token, identity} {
-		if strings.ContainsFunc(value, func(r rune) bool { return r < ' ' || r == 0x7f }) {
-			return nil, errors.New("invalid gateway credential or reading identity")
-		}
+	if strings.ContainsFunc(token, func(r rune) bool { return r < ' ' || r == 0x7f }) {
+		return nil, errors.New("invalid gateway credential")
 	}
 
 	hc := http.Client{Timeout: cfg.Timeout}
@@ -85,7 +80,7 @@ func NewClient(cfg Config) (*Client, error) {
 	if limit == 0 {
 		limit = 24 << 20
 	}
-	return &Client{u.Scheme + "://" + u.Host, token, identity, &hc, limit}, nil
+	return &Client{u.Scheme + "://" + u.Host, token, &hc, limit}, nil
 }
 
 func isLoopbackOrigin(u *url.URL) bool {
@@ -144,9 +139,6 @@ func (c *Client) request(ctx context.Context, method, endpoint string, query url
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
 		req.Header.Set("X-Memlane-Management", c.token)
-	}
-	if c.readingIdentity != "" {
-		req.Header.Set("X-Memlane-Reading-Identity", c.readingIdentity)
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")

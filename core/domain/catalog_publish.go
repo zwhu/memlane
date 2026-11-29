@@ -437,13 +437,7 @@ func (s *Store) PublishDatasetCatalog(ctx context.Context, input CatalogPublishI
 		if !managed {
 			return deleteCatalogForDatasetTx(ctx, tx, datasetID)
 		}
-		var maxSeq int64
-		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(doc_seq),0) FROM catalog_docs`).Scan(&maxSeq); err != nil {
-			return err
-		}
-		maxSeq, err = publishSingleDatasetTx(ctx, tx, input, maxSeq, stats, users)
-		_ = maxSeq
-		if err != nil {
+		if err := publishSingleDatasetTx(ctx, tx, input, stats, users); err != nil {
 			return err
 		}
 		return markCatalogPublishOKAfterSnapshotTx(ctx, tx, datasetID, projectID, input.SnapshotAt)
@@ -466,10 +460,6 @@ func (s *Store) PublishFullCatalog(ctx context.Context, inputs []CatalogPublishI
 		}
 	}
 	err := s.WithTx(ctx, func(tx *sql.Tx) error {
-		var maxSeq int64
-		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(doc_seq),0) FROM catalog_docs`).Scan(&maxSeq); err != nil {
-			return err
-		}
 		for _, input := range inputs {
 			if input.DatasetID == "" {
 				continue
@@ -485,8 +475,7 @@ func (s *Store) PublishFullCatalog(ctx context.Context, inputs []CatalogPublishI
 				}
 				continue
 			}
-			maxSeq, err = publishSingleDatasetTx(ctx, tx, input, maxSeq, stats, users)
-			if err != nil {
+			if err := publishSingleDatasetTx(ctx, tx, input, stats, users); err != nil {
 				return err
 			}
 			if err := markCatalogPublishOKAfterSnapshotTx(ctx, tx, input.DatasetID, projectID, input.SnapshotAt); err != nil {
@@ -586,12 +575,9 @@ func (s *Store) PublishDatasetSessions(ctx context.Context, datasetID string, se
 }
 
 type existingCatalogDocInfo struct {
-	DocID            string
-	DocSeq           int64
-	LessonType       string
-	StateKey         string
-	CreatedAtNS      string
-	CreatedAtInvalid bool
+	DocID      string
+	LessonType string
+	StateKey   string
 }
 
 type keyedLessonKey struct {
@@ -657,7 +643,7 @@ func bumpCatalogVersionTx(ctx context.Context, tx *sql.Tx, datasetID string) err
 		next, NowUTCNS(), datasetID)
 }
 
-func publishSingleDatasetTx(ctx context.Context, tx *sql.Tx, input CatalogPublishInput, maxSeq int64, stats *CatalogPublishStats, users map[string]struct{}) (int64, error) {
+func publishSingleDatasetTx(ctx context.Context, tx *sql.Tx, input CatalogPublishInput, stats *CatalogPublishStats, users map[string]struct{}) error {
 	datasetID := input.DatasetID
 	if !input.Exists && len(input.Docs) == 0 && len(input.Sessions) == 0 {
 		for _, stmt := range []string{
@@ -666,21 +652,21 @@ func publishSingleDatasetTx(ctx context.Context, tx *sql.Tx, input CatalogPublis
 			`DELETE FROM catalog_sync_state WHERE dataset_id=?`,
 		} {
 			if err := execSQL(ctx, tx, stmt, datasetID); err != nil {
-				return maxSeq, err
+				return err
 			}
 		}
-		return maxSeq, nil
+		return nil
 	}
 
 	existingDocs, err := loadExistingDatasetDocsTx(ctx, tx, datasetID)
 	if err != nil {
-		return maxSeq, err
+		return err
 	}
 	prevState, err := scanCatalogSyncState(tx.QueryRowContext(ctx,
 		`SELECT `+catalogSyncColumns+` FROM catalog_sync_state WHERE dataset_id=?`, datasetID))
 	hasPrev := err == nil
 	if err != nil && !errors.Is(err, ErrNotFound) {
-		return maxSeq, err
+		return err
 	}
 
 	docs := slices.Clone(input.Docs)
@@ -694,11 +680,11 @@ func publishSingleDatasetTx(ctx context.Context, tx *sql.Tx, input CatalogPublis
 
 	relations, err := listSessionRelationsTx(ctx, tx, datasetID)
 	if err != nil {
-		return maxSeq, err
+		return err
 	}
 	applySessionRelations(sessions, relations)
 	if err := enrichSessionAgentsTx(ctx, tx, datasetID, sessions); err != nil {
-		return maxSeq, err
+		return err
 	}
 
 	// Gate 1-1: detect auto-replaced state/pitfall keyed docs (old disappeared, new appeared with same key).
@@ -730,14 +716,12 @@ func publishSingleDatasetTx(ctx context.Context, tx *sql.Tx, input CatalogPublis
 			migratedKeys[k] = true
 			for _, old := range oldList {
 				if err := recordDocRedirectTx(ctx, tx, datasetID, old.DocID, d.DocID); err != nil {
-					return maxSeq, err
+					return err
 				}
 				if err := migrateRecallDocCountTx(ctx, tx, datasetID, old.DocID, d.DocID); err != nil {
-					return maxSeq, err
+					return err
 				}
-				if err := migrateReadStateTx(ctx, tx, datasetID, old.DocID, d.DocID, old.CreatedAtNS, old.CreatedAtInvalid, d.CreatedAtNS, d.CreatedAtInvalid); err != nil {
-					return maxSeq, err
-				}
+
 			}
 		}
 	}
@@ -753,7 +737,7 @@ func publishSingleDatasetTx(ctx context.Context, tx *sql.Tx, input CatalogPublis
 		prov.DocumentID = d.DocID
 		locked, changed, err := lockDocumentProvenanceTx(ctx, tx, prov)
 		if err != nil {
-			return maxSeq, err
+			return err
 		}
 		if changed {
 			stats.ProvenanceLocked++
@@ -765,7 +749,7 @@ func publishSingleDatasetTx(ctx context.Context, tx *sql.Tx, input CatalogPublis
 			if err == nil && keyed.FirstSourceDate != "" && (day == "" || keyed.FirstSourceDate < day) {
 				day = keyed.FirstSourceDate
 			} else if err != nil && !errors.Is(err, ErrNotFound) {
-				return maxSeq, err
+				return err
 			}
 		}
 		if day != "" {
@@ -778,23 +762,23 @@ func publishSingleDatasetTx(ctx context.Context, tx *sql.Tx, input CatalogPublis
 	// Read recall counts after migration so new docs immediately reflect migrated counts.
 	counts, err := loadDatasetRecallCountsTx(ctx, tx, datasetID)
 	if err != nil {
-		return maxSeq, err
+		return err
 	}
 
 	if err := execSQL(ctx, tx, `DELETE FROM catalog_docs WHERE dataset_id=?`, datasetID); err != nil {
-		return maxSeq, err
+		return err
 	}
 	if err := execSQL(ctx, tx, `DELETE FROM catalog_sessions WHERE dataset_id=?`, datasetID); err != nil {
-		return maxSeq, err
+		return err
 	}
 
 	docStmt, err := tx.PrepareContext(ctx, `INSERT INTO catalog_docs(dataset_id,doc_id,cognee_rowid,kind,is_knowledge,
 		common_category,lesson_type,state_key,category,session_id,doc_name,doc_label,raw_data_location,content_hash,
-		created_at_raw,created_at_ns,created_at_invalid,updated_at_ns,effective_date,effective_date_source,day_desc_key,
-		sort_ts_desc_key,recall_count,recall_desc_key,pipeline_status,source_updated_at,doc_seq)
-		VALUES(?,?,0,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+		created_at_raw,created_at_ns,updated_at_ns,effective_date,effective_date_source,day_desc_key,
+		sort_ts_desc_key,recall_count,recall_desc_key,pipeline_status,source_updated_at)
+		VALUES(?,?,0,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
 	if err != nil {
-		return maxSeq, err
+		return err
 	}
 	defer docStmt.Close()
 
@@ -807,12 +791,6 @@ func publishSingleDatasetTx(ctx context.Context, tx *sql.Tx, input CatalogPublis
 	}
 	for i := range docs {
 		d := &docs[i]
-		if prev, ok := existingDocs[d.DocID]; ok && prev.DocSeq > 0 {
-			d.DocSeq = prev.DocSeq
-		} else {
-			maxSeq++
-			d.DocSeq = maxSeq
-		}
 		d.RecallCount = counts[normalizedUUIDHex(d.DocID)]
 		d.RecallDescKey = -int64(d.RecallCount)
 		state.MaxUpdatedAt = max(state.MaxUpdatedAt, d.SourceUpdatedAt)
@@ -832,14 +810,14 @@ func publishSingleDatasetTx(ctx context.Context, tx *sql.Tx, input CatalogPublis
 		}
 		if _, err := docStmt.ExecContext(ctx, d.DatasetID, d.DocID, d.Kind, boolToInt(d.IsKnowledge), d.CommonCategory,
 			d.LessonType, d.StateKey, d.Category, d.SessionID, d.DocName, d.DocLabel, d.RawDataLocation, d.ContentHash,
-			d.CreatedAtRaw, d.CreatedAtNS, boolToInt(d.CreatedAtInvalid), d.UpdatedAtNS, d.EffectiveDate, d.EffectiveDateSource,
-			d.DayDescKey, d.SortTSDescKey, d.RecallCount, d.RecallDescKey, d.PipelineStatus, d.SourceUpdatedAt, d.DocSeq); err != nil {
-			return maxSeq, err
+			d.CreatedAtRaw, d.CreatedAtNS, d.UpdatedAtNS, d.EffectiveDate, d.EffectiveDateSource,
+			d.DayDescKey, d.SortTSDescKey, d.RecallCount, d.RecallDescKey, d.PipelineStatus, d.SourceUpdatedAt); err != nil {
+			return err
 		}
 	}
 
 	if err := insertCatalogSessionsTx(ctx, tx, sessions); err != nil {
-		return maxSeq, err
+		return err
 	}
 	for _, sess := range sessions {
 		if sess.UserID != "" {
@@ -860,18 +838,18 @@ func publishSingleDatasetTx(ctx context.Context, tx *sql.Tx, input CatalogPublis
 	state.CatalogVersion = nextCatalogVersion(prevState.CatalogVersion, hasPrev, changed)
 
 	if err := upsertCatalogSyncStateTx(ctx, tx, state); err != nil {
-		return maxSeq, err
+		return err
 	}
 
 	stats.Datasets++
 	stats.DocsProjected += len(docs)
 	stats.SessionsProjected += len(sessions)
-	return maxSeq, nil
+	return nil
 }
 
 func loadExistingDatasetDocsTx(ctx context.Context, tx *sql.Tx, datasetID string) (map[string]existingCatalogDocInfo, error) {
 	rows, err := tx.QueryContext(ctx,
-		`SELECT doc_id,doc_seq,lesson_type,state_key,created_at_ns,created_at_invalid FROM catalog_docs WHERE dataset_id=?`, datasetID)
+		`SELECT doc_id,lesson_type,state_key FROM catalog_docs WHERE dataset_id=?`, datasetID)
 	if err != nil {
 		return nil, err
 	}
@@ -879,7 +857,7 @@ func loadExistingDatasetDocsTx(ctx context.Context, tx *sql.Tx, datasetID string
 	out := make(map[string]existingCatalogDocInfo)
 	for rows.Next() {
 		var info existingCatalogDocInfo
-		if err := rows.Scan(&info.DocID, &info.DocSeq, &info.LessonType, &info.StateKey, &info.CreatedAtNS, &info.CreatedAtInvalid); err != nil {
+		if err := rows.Scan(&info.DocID, &info.LessonType, &info.StateKey); err != nil {
 			return nil, err
 		}
 		out[info.DocID] = info

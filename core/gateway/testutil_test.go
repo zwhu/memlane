@@ -19,7 +19,6 @@ import (
 
 const testManagement = "management-token-for-gateway-tests"
 const testAgent = "registered-agent-key"
-const readIdentity = "desktop-reader"
 
 type fakeEngine struct {
 	mu                                                  sync.Mutex
@@ -223,7 +222,6 @@ func (f *fakeEngine) SnapshotCatalog(ctx context.Context, targets []engine.Catal
 						ContentHash:         d.ContentHash,
 						CreatedAtRaw:        d.CreatedAtRaw,
 						CreatedAtNS:         d.CreatedAtNS,
-						CreatedAtInvalid:    d.CreatedAtInvalid,
 						UpdatedAtNS:         d.UpdatedAtNS,
 						EffectiveDate:       d.EffectiveDate,
 						EffectiveDateSource: d.EffectiveDateSource,
@@ -366,8 +364,7 @@ func request(t *testing.T, s *Server, method, path, body string, headers map[str
 
 func manage(t *testing.T, s *Server, method, path, body string, want int) *httptest.ResponseRecorder {
 	t.Helper()
-	return request(t, s, method, path, body, map[string]string{"Authorization": "Bearer " + testManagement,
-		"X-Memlane-Reading-Identity": readIdentity}, want)
+	return request(t, s, method, path, body, map[string]string{"Authorization": "Bearer " + testManagement}, want)
 }
 
 func decodeResponse[T any](t *testing.T, w *httptest.ResponseRecorder) T {
@@ -386,7 +383,7 @@ func requireCode(t *testing.T, w *httptest.ResponseRecorder, code string) {
 
 func seedDoc(t *testing.T, store *domain.Store, ds, id, kind, category string, at time.Time, key int64) {
 	t.Helper()
-	doc := domain.CatalogDoc{DatasetID: ds, DocID: id, DocSeq: -key, Kind: kind, Category: category, IsKnowledge: kind != "raw_doc",
+	doc := domain.CatalogDoc{DatasetID: ds, DocID: id, Kind: kind, Category: category, IsKnowledge: kind != "raw_doc",
 		DocLabel: "match " + id, CreatedAtRaw: domain.FormatUTCNS(at), CreatedAtNS: domain.FormatUTCNS(at), EffectiveDate: at.In(time.Local).Format(time.DateOnly),
 		DayDescKey: key, SortTSDescKey: key, RawDataLocation: "owned://" + id}
 	if kind == "common" {

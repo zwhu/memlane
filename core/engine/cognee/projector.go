@@ -223,7 +223,7 @@ func (p *Projector) projectDocument(d *engine.CatalogSnapshotDoc, protected bool
 	d.CreatedAtRaw, d.SourceUpdatedAt = isoText(d.CreatedAtRaw), isoText(d.SourceUpdatedAt)
 	createdNS, createdEpoch, createdInvalid := normalizeUTCNS(d.CreatedAtRaw)
 	updatedNS, updatedEpoch, updatedInvalid := normalizeUTCNS(d.SourceUpdatedAt)
-	d.CreatedAtNS, d.UpdatedAtNS, d.CreatedAtInvalid = createdNS, updatedNS, createdInvalid
+	d.CreatedAtNS, d.UpdatedAtNS = createdNS, updatedNS
 	if !createdInvalid {
 		d.EffectiveDate, d.EffectiveDateSource = localDayFromUTCNS(createdNS, p.loc), "created_at"
 	}

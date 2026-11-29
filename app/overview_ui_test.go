@@ -461,7 +461,7 @@ func TestOverviewCurrentRuntimeReadOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.applyAccessDirectory(directory)
-	resp, err := control.overviewBootstrap(ctx, "", 365, 20, 50, 50)
+	resp, err := control.overviewBootstrap(ctx, 365, 20, 50, 50)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -502,7 +502,7 @@ func TestMCPRememberTemporaryFailureAfterProjectRemoval(t *testing.T) {
 		t.Fatalf("inline task before removal: %+v", item)
 	}
 	request(t, srv, http.MethodDelete, "/api/projects/p", "", map[string]string{
-		"Authorization": "Bearer " + srv.cfg.ManagementToken, "X-Memlane-Reading-Identity": readIdentity,
+		"Authorization": "Bearer " + srv.cfg.ManagementToken,
 	}, http.StatusNoContent)
 	close(release)
 	<-finished

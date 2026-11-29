@@ -36,7 +36,7 @@ func (c ProjectControlClient) RequestWithHeaders(ctx context.Context, method, pa
 		case route == "/v1/overview/bootstrap":
 			requiredReadingField = "generation"
 		case strings.HasPrefix(route, "/v1/projects/") && strings.HasSuffix(route, "/message-summary"):
-			requiredReadingField = "unread_count"
+			requiredReadingField = "project_id"
 		}
 	}
 	if requiredReadingField != "" {

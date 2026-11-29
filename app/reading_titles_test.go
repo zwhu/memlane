@@ -262,25 +262,12 @@ func TestBaseReadingIdentityCachedAndSyncedOnTokenChange(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a.access.Queues = map[string]*ProjectQueueState{
-		baseIdentity + "/" + project.ID + "/" + project.Dataset: {
-			Loaded: true,
-			UnreadState: UnreadState{
-				ServerUnreadKnown: true, ServerUnreadCount: 1, ReadIDs: map[string]bool{"doc-2": true},
-			},
-		},
-	}
-
 	if err := os.Remove(tokenPath); err != nil {
 		t.Fatal(err)
 	}
-	if count := a.projectUnread(project); count != 1 {
-		t.Fatalf("expected cached unread count 1 after token file removal, got %d", count)
+	if got := a.cachedBaseReadingIdentity(); got != baseIdentity {
+		t.Fatalf("cached base identity changed on render-path lookup: got %q", got)
 	}
-	if !a.itemIsUnread(Item{ID: "doc-1", Dataset: project.Dataset, Kind: "知识", ServerUnreadKnown: true, ServerUnread: true}) {
-		t.Fatal("expected cached unread status for doc-1")
-	}
-
 	if err := os.WriteFile(tokenPath, []byte("rotated-token\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -344,14 +331,11 @@ func TestRenderPathQueueHelpersAvoidSyncTokenAndLocalJSONReads(t *testing.T) {
 
 	// projectQueueStateForAsync allocates without reading local JSON synchronously.
 	q := a.projectQueueStateForAsync(accessProject)
-	if q == nil || q.ServerUnreadKnown || len(q.ReadIDs) != 0 {
+	if q == nil {
 		t.Fatalf("projectQueueStateForAsync unexpectedly read disk synchronously: %+v", q)
 	}
 	q.Next = time.Now().Add(time.Hour)
 	a.refreshSidebarQueueIfDue(time.Now())
-	if q.ServerUnreadKnown || len(q.ReadIDs) != 0 {
-		t.Fatal("refreshSidebarQueueIfDue performed synchronous local JSON read")
-	}
 
 	// Meanwhile syncReadingIdentity must immediately detect the removed token file via readCachedToken.
 	if a.syncReadingIdentity() {
@@ -492,27 +476,21 @@ func TestStartTitlesCapsAt30EvenWithRawCatalogAndInvalidateReadingClearsPreviewA
 
 func TestScalingP1BodyFastpathAndPreviewDecoupling(t *testing.T) {
 	token := p1TestTokenFile(t)
-	var bodyFastCalls, officialRawCalls, markReadCalls atomic.Int32
-	var markedDocIDs []string
-	var markMu sync.Mutex
+	var bodyFastCalls, officialRawCalls atomic.Int32
 
 	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/capabilities":
 			_ = json.NewEncoder(w).Encode(ControlCapabilities{
 				APIVersions: []string{"v1"}, ReadingContract: readingContract,
-				Features: []string{v2FeatureLocalBodyFastpath, v2FeatureKnowledgeCursor, v2FeatureReadingState},
+				Features: []string{v2FeatureLocalBodyFastpath, v2FeatureKnowledgeCursor},
 			})
 		case "/v1/projects/p1/knowledge":
-			if r.Header.Get(v2HeaderReadingIdentity) == "" {
-				t.Errorf("missing %s header on knowledge v2", v2HeaderReadingIdentity)
-			}
 			_ = json.NewEncoder(w).Encode(v2ProjectKnowledgeResponse{
 				ProjectID:      "p1",
 				DatasetID:      "ds-1",
 				CatalogVersion: "v1",
 				TotalFiltered:  3,
-				UnreadCount:    2,
 				CategoryCounts: map[string]int{"项目约定": 3},
 				Items: []v2KnowledgeItem{
 					{
@@ -530,7 +508,6 @@ func TestScalingP1BodyFastpathAndPreviewDecoupling(t *testing.T) {
 						LessonType:       "convention",
 						SessionID:        "codex_s1",
 						RecallCount:      3,
-						IsUnread:         true,
 						PreviewText:      "服务端截断预览文本，绝对不能当作完整正文或触发已读。",
 						PreviewTruncated: true,
 					},
@@ -560,7 +537,6 @@ func TestScalingP1BodyFastpathAndPreviewDecoupling(t *testing.T) {
 						Kind:             "knowledge",
 						Category:         "项目约定",
 						LessonType:       "convention",
-						IsUnread:         true,
 						PreviewText:      "超大文档预览",
 						PreviewTruncated: true,
 					},
@@ -595,18 +571,6 @@ func TestScalingP1BodyFastpathAndPreviewDecoupling(t *testing.T) {
 		case "/v1/datasets/ds-1/documents/doc-denied/body":
 			w.WriteHeader(http.StatusForbidden)
 			_ = json.NewEncoder(w).Encode(map[string]string{"error": "document_path_denied"})
-		case "/v1/reading-state/mark-read":
-			markReadCalls.Add(1)
-			var req v2ReadingStateMarkReadRequest
-			_ = json.NewDecoder(r.Body).Decode(&req)
-			markMu.Lock()
-			markedDocIDs = append(markedDocIDs, req.DocIDs...)
-			markMu.Unlock()
-			_ = json.NewEncoder(w).Encode(v2ReadingStateMarkReadResponse{
-				ScopeHash:   "h1",
-				Marked:      len(req.DocIDs),
-				UnreadCount: 0,
-			})
 		default:
 			http.NotFound(w, r)
 		}
@@ -637,18 +601,7 @@ func TestScalingP1BodyFastpathAndPreviewDecoupling(t *testing.T) {
 	if unselected.Preview == "" || unselected.Body != "" || unselected.BodyLoaded {
 		t.Fatalf("preview/body decoupling violated on unselected item: preview=%q body=%q loaded=%v", unselected.Preview, unselected.Body, unselected.BodyLoaded)
 	}
-	// Auto-selection and preheating must never clear unread.
-	a.waitKnowledgeReadFlush()
-	beforeMarks := markReadCalls.Load()
-	if beforeMarks != 0 {
-		t.Fatal("background selected content was marked read")
-	}
-	a.markKnowledgeRead(unselected)
-	a.waitKnowledgeReadFlush()
-	if markReadCalls.Load() != beforeMarks {
-		t.Fatalf("markKnowledgeRead fired for BodyLoaded==false item!")
-	}
-	// Selected item 0 loaded via /v1/.../body fastpath (0 official /raw calls) and triggered mark-read.
+	// Selected item 0 loaded via /v1/.../body fastpath (0 official /raw calls).
 	if bodyFastCalls.Load() != 1 || officialRawCalls.Load() != 0 {
 		t.Fatalf("expected 1 fastpath body call and 0 official /raw calls, got fast=%d official=%d", bodyFastCalls.Load(), officialRawCalls.Load())
 	}
@@ -657,30 +610,14 @@ func TestScalingP1BodyFastpathAndPreviewDecoupling(t *testing.T) {
 	}
 	a.selectItem(s, s.Items[0])
 	drainReading(t, updates, func() bool { return !s.Reading })
-	a.waitKnowledgeReadFlush()
 	drainReading(t, updates, func() bool { return true })
-	markMu.Lock()
-	gotMarked := append([]string(nil), markedDocIDs...)
-	markMu.Unlock()
-	if len(gotMarked) != 1 || gotMarked[0] != "doc-1" {
-		t.Fatalf("expected mark-read for doc-1 after BodyLoaded=true && !BodyTruncated, got %v", gotMarked)
-	}
-
 	// Selecting a truncated (>8 MiB) item loads via fastpath, renders the truncation notice
-	// in both Light and Dark modes, and MUST NOT trigger markKnowledgeRead!
+	// in both Light and Dark modes!
 	a.selectItem(s, s.Items[2])
 	drainReading(t, updates, func() bool { return !s.Reading && s.Selected != nil && s.Selected.ID == "doc-trunc" })
 	if s.Selected == nil || !s.Selected.BodyLoaded || !s.Selected.BodyTruncated {
 		t.Fatalf("expected truncated item loaded with BodyTruncated=true, got %+v", s.Selected)
 	}
-	a.waitKnowledgeReadFlush()
-	markMu.Lock()
-	gotMarkedAfterTrunc := append([]string(nil), markedDocIDs...)
-	markMu.Unlock()
-	if len(gotMarkedAfterTrunc) != 1 || gotMarkedAfterTrunc[0] != "doc-1" {
-		t.Fatalf("truncated body MUST NOT mark read, got marked=%v", gotMarkedAfterTrunc)
-	}
-
 	// Render both Light and Dark modes to verify preview card & truncation notice UI build cleanly.
 	for _, pref := range []string{appearanceLight, appearanceDark} {
 		a.setAppearancePreference(pref)

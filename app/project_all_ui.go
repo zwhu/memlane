@@ -39,7 +39,7 @@ func (a *App) allProjectsDialog(c *ui.Context) {
 						row := ui.Row(c.Key("all-project-"+project.ID)).Label("全部项目："+project.Name).
 							FillWidth().MinHeight(56).AlignItems(ui.Center).Gap(sp3).
 							BorderWidth(0, 0, 1, 0).BorderColor(tok.Border)
-						a.projectNotificationMenu(c, row, project)
+						a.projectVisibilityMenu(c, row, project)
 						row.Children(func() {
 							open := ui.ButtonBase(c.Key("all-project-open-"+project.ID)).Role(ui.RoleButton).Label("打开项目："+project.Name).
 								Grow(1).MinWidth(0).Justify(ui.Start).AlignItems(ui.Center).

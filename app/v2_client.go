@@ -9,10 +9,7 @@ import (
 )
 
 const (
-	v2HeaderReadingIdentity = "X-Memlane-Reading-Identity"
-
 	v2FeatureCatalogIndex          = "catalog_index_v2"
-	v2FeatureReadingState          = "reading_state_v2"
 	v2FeatureLocalBodyFastpath     = "local_body_fastpath_v2"
 	v2FeatureOverview              = "overview_v2"
 	v2FeatureKnowledgeCursor       = "knowledge_cursor_v2"
@@ -65,7 +62,6 @@ type v2KnowledgeItem struct {
 	SessionID        string `json:"session_id"`
 	AgentID          string `json:"agent_id,omitempty"`
 	RecallCount      int64  `json:"recall_count"`
-	IsUnread         bool   `json:"is_unread"`
 	PreviewText      string `json:"preview_text"`
 	PreviewTruncated bool   `json:"preview_truncated"`
 	MatchField       string `json:"match_field,omitempty"`
@@ -164,22 +160,20 @@ func (row v2KnowledgeItem) toItem(recallStartedAt string) Item {
 	// list cards display Preview directly while Body remains empty and BodyLoaded=false
 	// until the full document is fetched via /v1/datasets/{ds}/documents/{doc}/body.
 	return Item{
-		ID:                row.DocID,
-		Dataset:           row.DatasetID,
-		Kind:              kind,
-		Title:             title,
-		Date:              date,
-		Preview:           row.PreviewText,
-		PreviewTruncated:  row.PreviewTruncated,
-		Body:              "",
-		BodyLoaded:        false,
-		Source:            row.SessionID,
-		SourceAgent:       strings.TrimSpace(row.AgentID),
-		CommonCategory:    row.CommonCategory,
-		Document:          &doc,
-		RecallStats:       stats,
-		ReadingState:      readingState,
-		ServerUnread:      row.IsUnread,
-		ServerUnreadKnown: true,
+		ID:               row.DocID,
+		Dataset:          row.DatasetID,
+		Kind:             kind,
+		Title:            title,
+		Date:             date,
+		Preview:          row.PreviewText,
+		PreviewTruncated: row.PreviewTruncated,
+		Body:             "",
+		BodyLoaded:       false,
+		Source:           row.SessionID,
+		SourceAgent:      strings.TrimSpace(row.AgentID),
+		CommonCategory:   row.CommonCategory,
+		Document:         &doc,
+		RecallStats:      stats,
+		ReadingState:     readingState,
 	}
 }

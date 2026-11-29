@@ -94,9 +94,6 @@ func (a *App) selectReadingItem(s *pane, i Item, human bool) {
 			if subagentDefaultTools(result, sessionPage) {
 				s.SessionTools = true
 			}
-			if human {
-				a.markKnowledgeRead(result)
-			}
 			a.publishOverviewTitle(result)
 			for idx, row := range s.Items {
 				if row.Key() == result.Key() {

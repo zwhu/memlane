@@ -169,7 +169,7 @@ func TestSearchSourceDocumentUsesNormalThreePaneReader(t *testing.T) {
 	a.closeUnifiedSearch()
 	// Recent catalog is metadata-only when readable titles already exist.
 	control, _ := a.accessClient()
-	rows, err := searchRecentItemsV2(context.Background(), control, []Project{{ID: "p", Dataset: "ds"}}, "p", "", "")
+	rows, err := searchRecentItemsV2(context.Background(), control, []Project{{ID: "p", Dataset: "ds"}}, "p", "")
 	if err != nil || len(rows) != 1 || rows[0].Title != "Readable title" || rows[0].BodyLoaded {
 		t.Fatal("recent catalog should remain metadata-only", rows, err)
 	}
@@ -615,10 +615,9 @@ func TestScalingP1ThreeLaneProgressiveSearchAndLexicalSoftTimeout(t *testing.T) 
 	}
 }
 
-// TestReviewFixSearchEmptyScopeIdentityAndMonotonicMerge verifies GO-P1-10.
-func TestReviewFixSearchEmptyScopeIdentityAndMonotonicMerge(t *testing.T) {
+// TestSearchEmptyScopeStaysLocal verifies GO-P1-10.
+func TestSearchEmptyScopeStaysLocal(t *testing.T) {
 
-	var recentIdentity, metaIdentity atomic.Value
 	var searchCalls atomic.Int32
 	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -629,15 +628,13 @@ func TestReviewFixSearchEmptyScopeIdentityAndMonotonicMerge(t *testing.T) {
 			})
 		case "/v1/search/recent":
 			searchCalls.Add(1)
-			recentIdentity.Store(r.Header.Get(v2HeaderReadingIdentity))
 			_ = json.NewEncoder(w).Encode(v2SearchRecentResponse{
 				KnowledgeItems: []v2KnowledgeItem{
-					{DocID: "r-1", DatasetID: "ds-1", ProjectID: "p1", Title: "最近记忆 1", Kind: "knowledge", PreviewText: "最近摘要", IsUnread: true},
+					{DocID: "r-1", DatasetID: "ds-1", ProjectID: "p1", Title: "最近记忆 1", Kind: "knowledge", PreviewText: "最近摘要"},
 				},
 			})
 		case "/v1/search/metadata":
 			searchCalls.Add(1)
-			metaIdentity.Store(r.Header.Get(v2HeaderReadingIdentity))
 			_ = json.NewEncoder(w).Encode(v2SearchMetadataResponse{
 				Query: r.URL.Query().Get("q"),
 				Items: []v2KnowledgeItem{
@@ -664,21 +661,18 @@ func TestReviewFixSearchEmptyScopeIdentityAndMonotonicMerge(t *testing.T) {
 		t.Fatalf("invalid project scope must return empty without hitting backend: rows=%d calls=%d", len(a.searchUI.Rows), searchCalls.Load())
 	}
 
-	// 2. Valid empty query -> sends X-Memlane-Reading-Identity to /v1/search/recent.
+	// A valid empty query reaches the recent search endpoint.
 	a.searchUI.Scope = ""
 	a.searchUI.Query = ""
 	a.runUnifiedSearch(false)
 	drainReading(t, updates, func() bool { return !a.searchUI.Loading && a.searchUI.Loaded })
-	if got, _ := recentIdentity.Load().(string); got == "" {
-		t.Fatalf("expected X-Memlane-Reading-Identity on /v1/search/recent")
-	}
 
-	// 3. Valid keyword query -> sends X-Memlane-Reading-Identity to /v1/search/metadata.
+	// A valid keyword query reaches the metadata endpoint.
 	a.searchUI.Query = "命中"
 	a.runUnifiedSearch(false)
 	drainReading(t, updates, func() bool { return !a.searchUI.Loading && a.searchUI.Loaded })
-	if got, _ := metaIdentity.Load().(string); got == "" {
-		t.Fatalf("expected X-Memlane-Reading-Identity on /v1/search/metadata")
+	if len(a.searchUI.Rows) == 0 || searchCalls.Load() != 2 {
+		t.Fatalf("valid scope did not load search results: rows=%d calls=%d", len(a.searchUI.Rows), searchCalls.Load())
 	}
 }
 

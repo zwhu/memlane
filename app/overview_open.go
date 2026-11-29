@@ -53,9 +53,8 @@ func (a *App) locateOverviewItem(s *pane, item Item) {
 			s.Selected = nil
 		}
 	}
-	client, category := a.Client, a.commonCategoryFilter()
+	category := a.commonCategoryFilter()
 	control, hasControl := a.accessClient()
-	readingID, _ := readingIdentity(Client{Config: client.Config})
 	recallStartedAt := a.overviewState.V2RecallStartedAt
 	go func() {
 		defer cancel()
@@ -69,13 +68,11 @@ func (a *App) locateOverviewItem(s *pane, item Item) {
 		var v2TotalFiltered int
 		var v2CatCounts map[string]int
 		var v2CatalogVersion string
-		var v2UnreadCount int
-		var v2UnreadStateRev int64
 		if !hasControl {
 			err = fmt.Errorf("控制面服务不可用，无法定位这条记忆")
 		} else if !common {
 			if err == nil {
-				v2Resp, v2Err := control.listKnowledgePage(ctx, readingID, p.ID, "date", "", false, "", "", knowledgeBatch, v2KnowledgePageOpts{
+				v2Resp, v2Err := control.listKnowledgePage(ctx, p.ID, "date", "", "", "", knowledgeBatch, v2KnowledgePageOpts{
 					AnchorDocID: item.ID,
 				})
 				if v2Err == nil {
@@ -85,8 +82,6 @@ func (a *App) locateOverviewItem(s *pane, item Item) {
 					v2TotalFiltered = v2Resp.TotalFiltered
 					v2CatCounts = v2Resp.CategoryCounts
 					v2CatalogVersion = v2Resp.CatalogVersion
-					v2UnreadCount = v2Resp.UnreadCount
-					v2UnreadStateRev = v2Resp.UnreadStateRev
 					more = v2Resp.HasMore
 					rows = make([]Item, 0, len(v2Resp.Items))
 					for _, r := range v2Resp.Items {
@@ -194,7 +189,7 @@ func (a *App) locateOverviewItem(s *pane, item Item) {
 				s.Knowledge.CountsLoaded = true
 				s.Knowledge.CountsError = ""
 				s.Knowledge.Catalog = nil
-				a.syncV2ProjectUnreadCount(p.ID, p.Dataset, v2UnreadCount, v2UnreadStateRev, v2CatalogVersion)
+				a.syncProjectCatalogVersion(p.ID, p.Dataset, v2CatalogVersion)
 			}
 			s.HomeAnchor = &found
 			if !preservePosition || previousOffset != 0 {

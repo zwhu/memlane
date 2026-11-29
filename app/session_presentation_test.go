@@ -518,7 +518,6 @@ func TestRawRecordsBareUUIDAgentIconGatewayParity(t *testing.T) {
 	const (
 		token        = "raw-agent-icon-parity-management-token"
 		gatewayURL   = "http://127.0.0.1:61256"
-		identity     = "desktop-agent-icon-parity"
 		projectID    = "proj-native-hooks"
 		datasetID    = "11111111-1111-4111-8111-111111111111"
 		traeAgentID  = "traex-7859e85d2cf88d393366e77e"
@@ -564,8 +563,6 @@ func TestRawRecordsBareUUIDAgentIconGatewayParity(t *testing.T) {
 		DocLabel: "TRAE CLI 原生 Hook 会话归属修复", EffectiveDate: now.Format(time.DateOnly),
 		DayDescKey: -20261128, SortTSDescKey: -50, CreatedAtRaw: domain.FormatUTCNS(now), CreatedAtNS: domain.FormatUTCNS(now),
 	}))
-	_, err = store.EnsureReadScope(ctx, identity, projectID, datasetID)
-	check(err)
 
 	eng := rawAgentParityEngine{
 		cache: map[engine.SessionRef]engine.SessionCacheInfo{
@@ -599,7 +596,7 @@ func TestRawRecordsBareUUIDAgentIconGatewayParity(t *testing.T) {
 		HTTP:   httpClient,
 	})
 	apiClient, err := api.NewClient(api.Config{
-		BaseURL: gatewayURL, ManagementToken: token, ReadingIdentity: identity, HTTPClient: httpClient,
+		BaseURL: gatewayURL, ManagementToken: token, HTTPClient: httpClient,
 	})
 	check(err)
 
@@ -651,7 +648,7 @@ func TestRawRecordsBareUUIDAgentIconGatewayParity(t *testing.T) {
 	}
 
 	// 4. Knowledge list + Overview bootstrap -> bare-UUID knowledge item resolves TRAE icon & source identity.
-	kPage, err := control.listKnowledgePage(ctx, identity, projectID, "date", "", false, "", "", 10, v2KnowledgePageOpts{})
+	kPage, err := control.listKnowledgePage(ctx, projectID, "date", "", "", "", 10, v2KnowledgePageOpts{})
 	check(err)
 	if len(kPage.Items) != 1 {
 		t.Fatalf("knowledge items = %d, want 1", len(kPage.Items))
@@ -662,7 +659,7 @@ func TestRawRecordsBareUUIDAgentIconGatewayParity(t *testing.T) {
 		t.Fatalf("knowledge item source agent mismatch: source=%q agent=%q name=%q", kItem.Source, kItem.SourceAgent, sourceAgentName(kItem))
 	}
 
-	ovResp, err := control.overviewBootstrap(ctx, identity, 30, 10, 10, 10)
+	ovResp, err := control.overviewBootstrap(ctx, 30, 10, 10, 10)
 	check(err)
 	ovSnap, _, _, _ := buildOverviewFromV2Bootstrap([]Project{{ID: projectID, Name: "Memlane", Dataset: datasetID}}, ovResp, 10)
 	if len(ovSnap.Knowledge) != 1 || recentAgentIcon(ovSnap.Knowledge[0]) != traeIcon || sourceAgentName(ovSnap.Knowledge[0]) != "TRAE CLI" {

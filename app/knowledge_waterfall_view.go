@@ -126,7 +126,7 @@ func (a *App) knowledgeList(c *ui.Context, s *pane) {
 		switch {
 		case len(s.Knowledge.RecallFilter) > 0:
 			label = "本次召回的记忆暂不可用"
-		case s.Knowledge.CategoryFilter != "" || s.Knowledge.UnreadOnly:
+		case s.Knowledge.CategoryFilter != "":
 			label = "没有符合筛选条件的记忆"
 		}
 		v4EmptyState(c, "knowledge-empty", label, "")
@@ -213,9 +213,6 @@ func (a *App) knowledgeListItem(c *ui.Context, s *pane, i Item, index int, selec
 		}
 		ui.Row(c).FillWidth().MinWidth(0).AlignItems(ui.Center).Gap(sp2).Children(func() {
 			ui.Row(c).Grow(1).MinWidth(0).Clip().AlignItems(ui.Center).Gap(sp2).Children(func() {
-				if a.itemIsUnread(i) {
-					v4UnreadDot(c)
-				}
 				agentLogo(c, recentAgentIcon(i), 16).Shrink(0).Tooltip("来源 Agent：" + sourceAgentName(i))
 				v4RecallChip(c, i)
 				if fields := knowledgeBasisFields(i); len(fields) > 0 {

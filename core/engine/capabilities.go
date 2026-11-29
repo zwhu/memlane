@@ -106,7 +106,6 @@ type CatalogSnapshotDoc struct {
 	ContentHash         string
 	CreatedAtRaw        string
 	CreatedAtNS         string
-	CreatedAtInvalid    bool
 	UpdatedAtNS         string
 	EffectiveDate       string
 	EffectiveDateSource string

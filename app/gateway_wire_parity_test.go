@@ -95,9 +95,6 @@ func TestGatewayWireParity(t *testing.T) {
 	check(store.UpsertCatalogSession(ctx, domain.CatalogSession{DatasetID: "project-ds", UserID: "user", AgentID: "agent", SessionID: "child", ParentSessionID: "root", LastActivityAt: domain.FormatUTCNS(now)}))
 	_, err = store.RecordRecallEvent(ctx, domain.RecallEventInput{AgentID: "agent", EventID: "event", Channel: "explicit", Hits: []domain.RecallHit{{DatasetID: "project-ds", DocumentID: "lesson"}}})
 	check(err)
-	const identity = "desktop-reader"
-	_, err = store.EnsureReadScope(ctx, identity, "project", "project-ds")
-	check(err)
 
 	model := wireEngine{}
 	profileService, err := profiles.NewService(profiles.Config{Store: store, Engine: model})
@@ -110,7 +107,7 @@ func TestGatewayWireParity(t *testing.T) {
 	httpClient := &http.Client{Transport: queueTestTransport(server.Handler().ServeHTTP)}
 	control := settings.ProjectControlClient{Config: settings.ProjectControlConfig{URL: gatewayURL, ManagementTokenFile: tokenFile}, HTTP: httpClient}
 	desktop := ProjectControlClient(control)
-	apiClient, err := api.NewClient(api.Config{BaseURL: gatewayURL, ManagementToken: token, ReadingIdentity: identity, HTTPClient: httpClient})
+	apiClient, err := api.NewClient(api.Config{BaseURL: gatewayURL, ManagementToken: token, HTTPClient: httpClient})
 	check(err)
 	directory, err := desktop.directory(ctx)
 	check(err)
@@ -202,7 +199,7 @@ func TestGatewayWireParity(t *testing.T) {
 		}
 	}
 
-	snapshot, err := desktop.overviewBootstrap(ctx, identity, 7, 10, 10, 10)
+	snapshot, err := desktop.overviewBootstrap(ctx, 7, 10, 10, 10)
 	check(err)
 	if snapshot.Generation == 0 || snapshot.TotalKnowledgeCount != 2 || len(snapshot.DayBuckets) != 1 ||
 		len(snapshot.RecentItems) != 2 || len(snapshot.RecallEvents) != 1 || len(snapshot.RecallEvents[0].Hits) != 1 {
@@ -221,7 +218,7 @@ func TestGatewayWireParity(t *testing.T) {
 	if typedOverview.Generation == 0 || hydrated.TotalKnowledge != 2 || hydrated.Buckets[day] != 2 || len(hydrated.Events) != 1 {
 		t.Fatalf("API overview: %+v", hydrated)
 	}
-	knowledge, err := desktop.projectKnowledgeV2(ctx, identity, "project", "date", "", false, "", "", 10, "")
+	knowledge, err := desktop.projectKnowledgeV2(ctx, "project", "date", "", "", "", 10, "")
 	check(err)
 	if knowledge.Generation == 0 || knowledge.TotalFiltered != 1 || knowledge.Items[0].DocID != "lesson" || knowledge.Items[0].RecallCount != 1 {
 		t.Fatalf("knowledge: %+v", knowledge)
@@ -259,16 +256,9 @@ func TestGatewayWireParity(t *testing.T) {
 	if len(rawPage.Items) != 2 {
 		t.Fatal(rawPage)
 	}
-	mark, err := desktop.readingStateMarkReadV2(ctx, v2ReadingStateMarkReadRequest{ReadingIdentity: identity, ProjectID: "project", DatasetID: "project-ds", DocIDs: []string{"lesson"}})
+	recent, err := desktop.searchRecentV2(ctx, 10, "", "")
 	check(err)
-	state, err := apiClient.ReadingState(ctx, "project")
-	check(err)
-	if mark.Marked != 1 || len(state.Projects) != 1 || mark.ScopeHash != state.Projects[0].ScopeHash || mark.StateRev != state.Projects[0].StateRev {
-		t.Fatal(mark, state)
-	}
-	recent, err := desktop.searchRecentV2(ctx, identity, 10, "", "")
-	check(err)
-	metadata, err := desktop.searchMetadataV2(ctx, identity, "needle", "knowledge", 10, "project", "")
+	metadata, err := desktop.searchMetadataV2(ctx, "needle", "knowledge", 10, "project", "")
 	check(err)
 	results, err := apiClient.Search(ctx, api.SearchRequest{Query: "needle", Filter: "knowledge"})
 	check(err)

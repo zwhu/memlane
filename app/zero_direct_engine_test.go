@@ -462,11 +462,7 @@ func TestZeroDirectEngineEndToEndThroughGateway(t *testing.T) {
 
 	// 9. Graph loading via gateway GET /api/graph.
 	control, _ := client.controlClient()
-	identity, err := readingIdentity(client)
-	if err != nil {
-		t.Fatal(err)
-	}
-	apiClient, err := newAppAPIClient(control, identity)
+	apiClient, err := newAppAPIClient(control)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -574,41 +570,6 @@ func TestR1ReviewRegressionFixes(t *testing.T) {
 		idAfter, err := readingIdentity(b.Client)
 		if err != nil || idAfter != idBefore {
 			t.Fatalf("removing unused legacy TokenFile broke dual-URL readingIdentity: before=%q after=%q err=%v", idBefore, idAfter, err)
-		}
-	})
-
-	t.Run("base_identity_matches_across_list_search_and_mark_read", func(t *testing.T) {
-		var listID, searchID string
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			switch r.URL.Path {
-			case "/api/knowledge":
-				listID = r.Header.Get("X-Memlane-Reading-Identity")
-				_ = json.NewEncoder(w).Encode(map[string]any{"project_id": "p", "dataset_id": "ds", "items": []any{}})
-			case "/api/search":
-				searchID = r.Header.Get("X-Memlane-Reading-Identity")
-				_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "items": []any{}, "semantic_hits": []any{}})
-			default:
-				http.NotFound(w, r)
-			}
-		}))
-		defer server.Close()
-
-		c := Client{
-			Config:         Config{ProjectControl: readingControlConfig(t, server.URL)},
-			PolicyRevision: "rev-42",
-		}
-		full, base, err := readingIdentityPair(c)
-		if err != nil || full == base {
-			t.Fatalf("expected full != base with PolicyRevision: full=%q base=%q err=%v", full, base, err)
-		}
-		if _, _, err := c.documents(context.Background(), Project{ID: "p", Dataset: "ds"}, 0, false); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := c.search(context.Background(), []Project{{ID: "p", Dataset: "ds"}}, "q"); err != nil {
-			t.Fatal(err)
-		}
-		if listID != base || searchID != base {
-			t.Fatalf("list/search sent PolicyRevision-polluted identity: list=%q search=%q want base=%q", listID, searchID, base)
 		}
 	})
 
@@ -868,10 +829,10 @@ func TestR3ReviewConvergenceFixes(t *testing.T) {
 
 // TestReviewFixR3ConvergenceClosure verifies all 4 items of #64 §二 (R3 Codex findings):
 //  1. P0-3: project_queue 403 on processing-notices returns immediately without writing concurrent
-//     official Documents/UnreadKnowledge; InvalidateReading withdraws commonEdit and clears Events/History.
+//     official documents; InvalidateReading withdraws commonEdit and clears Events/History.
 //  2. P1-1: partial InvalidateReading(ds-1) never leaves unrelated project ds-2 q.Loading stuck true.
 //  3. P1-2: pending projects do not block overview for verified projects.
-//  4. P1-5/P1-6: stale mark-all-read state_rev never wipes newer unread preview; equal-length same-mtime
+//  4. P1-6: equal-length same-mtime
 //     token file replacement immediately busts controlCapabilitiesCache.
 func TestReviewFixR3ConvergenceClosure(t *testing.T) {
 
@@ -923,8 +884,8 @@ func TestReviewFixR3ConvergenceClosure(t *testing.T) {
 	q1 := a0.projectQueueStateFor(p1)
 	a0.loadProjectQueue(q1, p1)
 	drainReading(t, updates0, func() bool { return !q1.Loading })
-	if len(q1.Documents) != 0 || len(q1.UnreadPreview) != 0 || q1.DocumentError == "" {
-		t.Fatalf("P0-3 VIOLATION: 403 processing-notices wrote concurrent official docs/unread: docs=%d unread=%d err=%q", len(q1.Documents), len(q1.UnreadPreview), q1.DocumentError)
+	if len(q1.Documents) != 0 || q1.DocumentError == "" {
+		t.Fatalf("P0-3 VIOLATION: 403 processing-notices wrote concurrent official documents: docs=%d err=%q", len(q1.Documents), q1.DocumentError)
 	}
 
 	// A successful parallel document response must also be discarded on activity 403.
@@ -933,9 +894,9 @@ func TestReviewFixR3ConvergenceClosure(t *testing.T) {
 	q1.Activity = []overviewEvent{{Title: "cached activity"}}
 	a0.loadProjectQueue(q1, p1)
 	drainReading(t, updates0, func() bool { return !q1.Loading })
-	if len(q1.Activity) != 0 || len(q1.Documents) != 0 || len(q1.UnreadPreview) != 0 || q1.DocumentError == "" {
-		t.Fatalf("activity denial leaked queue data: activity=%d docs=%d unread=%d err=%q",
-			len(q1.Activity), len(q1.Documents), len(q1.UnreadPreview), q1.DocumentError)
+	if len(q1.Activity) != 0 || len(q1.Documents) != 0 || q1.DocumentError == "" {
+		t.Fatalf("activity denial leaked queue data: activity=%d docs=%d err=%q",
+			len(q1.Activity), len(q1.Documents), q1.DocumentError)
 	}
 
 	// --- 1b. P0-3: InvalidateReading withdraws commonEdit and clears Events/History ---
@@ -995,7 +956,7 @@ func TestReviewFixR3ConvergenceClosure(t *testing.T) {
 				<-p2Release
 			}
 			_ = json.NewEncoder(w).Encode(v2MessageSummaryResponse{
-				ProjectID: "p2", DatasetID: "ds-2", UnreadCount: 2, UnreadStateRev: 1,
+				ProjectID: "p2", DatasetID: "ds-2", PendingDocumentsCount: 2,
 			})
 		default:
 			http.NotFound(w, r)
@@ -1019,10 +980,7 @@ func TestReviewFixR3ConvergenceClosure(t *testing.T) {
 	}
 	// Verify p2 can immediately be polled again and loads cleanly.
 	a1.loadProjectQueue(q2, p2)
-	drainReading(t, updates1, func() bool { return !q2.Loading && q2.ServerUnreadKnown })
-	if q2.ServerUnreadCount != 2 {
-		t.Fatalf("p2 follow-up poll failed after recovery: known=%v count=%d", q2.ServerUnreadKnown, q2.ServerUnreadCount)
-	}
+	drainReading(t, updates1, func() bool { return !q2.Loading && q2.PendingDocumentsCount == 2 })
 
 	// --- 3. P1-2: transitional project B does not block overview for verified A ---
 	var overviewHits atomic.Int32
@@ -1031,13 +989,13 @@ func TestReviewFixR3ConvergenceClosure(t *testing.T) {
 		case "/v1/capabilities":
 			_ = json.NewEncoder(w).Encode(ControlCapabilities{
 				APIVersions: []string{"v1"}, ReadingContract: readingContract,
-				Features: []string{v2FeatureOverview, v2FeatureReadingState},
+				Features: []string{v2FeatureOverview},
 			})
 		case "/v1/overview/bootstrap":
 			overviewHits.Add(1)
 			_ = json.NewEncoder(w).Encode(v2OverviewBootstrapResponse{
 				Generation: 1, TotalKnowledgeCount: 10,
-				Projects: []v2OverviewProjectSummary{{ProjectID: "p1", DatasetID: "ds-1", KnowledgeCount: 10, UnreadCount: 1, UnreadStateRev: 1}},
+				Projects: []v2OverviewProjectSummary{{ProjectID: "p1", DatasetID: "ds-1", KnowledgeCount: 10}},
 			})
 		default:
 			http.NotFound(w, r)
@@ -1066,42 +1024,7 @@ func TestReviewFixR3ConvergenceClosure(t *testing.T) {
 	if overviewHits.Load() != 2 {
 		t.Fatal("config fallback did not load overview")
 	}
-	// --- 4a. P1-5: stale mark-all-read (state_rev=5) must NOT clear newer unread preview (state_rev=10) ---
-	controlP5 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/v1/capabilities":
-			_ = json.NewEncoder(w).Encode(ControlCapabilities{
-				APIVersions: []string{"v1"}, ReadingContract: readingContract,
-				Features: []string{v2FeatureReadingState},
-			})
-		case "/v1/reading-state/mark-all-read":
-			_ = json.NewEncoder(w).Encode(v2ReadingStateMarkAllReadResponse{
-				ScopeHash: "sh-5", UnreadCount: 0, UnreadCountKnown: boolPtr(true), StateRev: 5,
-			})
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer controlP5.Close()
-
-	tokenP5 := p1TempToken(t)
-	a5, updates5 := p1TestApp(t, controlP5.URL, controlP5.URL, tokenP5)
-	p5 := a5.access.Directory.Projects[0]
-	q5 := a5.projectQueueStateFor(p5)
-	q5.Loaded = true
-	q5.ServerUnreadKnown = true
-	q5.ServerUnreadStateRev = 10
-	q5.ServerUnreadCount = 3
-	q5.UnreadHasMore = true
-	q5.UnreadPreview = []Item{{ID: "newer-unread", Dataset: "ds-1", Kind: "知识", Title: "新到达未读"}}
-	a5.clearProjectNotificationsAsync(q5, p5)
-	drainReading(t, updates5, func() bool { return q5.StateVersion > 0 })
-	if q5.ServerUnreadStateRev != 10 || q5.ServerUnreadCount != 3 || len(q5.UnreadPreview) != 1 || !q5.UnreadHasMore {
-		t.Fatalf("P1-5 VIOLATION: stale mark-all-read rev=5 clobbered newer unread rev=10: rev=%d cnt=%d unread=%d more=%v",
-			q5.ServerUnreadStateRev, q5.ServerUnreadCount, len(q5.UnreadPreview), q5.UnreadHasMore)
-	}
-
-	// --- 4b. P1-6: equal-length, identical-mtime token replacement immediately busts capabilities cache ---
+	// --- 4. P1-6: equal-length, identical-mtime token replacement immediately busts capabilities cache ---
 	sameMtimeTokFile := filepath.Join(t.TempDir(), "same-mtime.token")
 	tokA := strings.Repeat("x", 40)
 	tokB := strings.Repeat("y", 40)

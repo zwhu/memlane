@@ -48,7 +48,7 @@ func (f searchTransport) RoundTrip(r *http.Request) (*http.Response, error) { re
 
 func searchAPI(t *testing.T, handler http.Handler) *api.Client {
 	t.Helper()
-	cfg := api.Config{BaseURL: "http://127.0.0.1", ReadingIdentity: "test-reader"}
+	cfg := api.Config{BaseURL: "http://127.0.0.1"}
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err == nil {
 		_ = listener.Close()
@@ -98,9 +98,6 @@ func TestSearchExplicitEnterRecentAndContext(t *testing.T) {
 	var searches atomic.Int32
 	requests := make(chan api.SearchRequest, 8)
 	client := searchAPI(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("X-Memlane-Reading-Identity") != "test-reader" {
-			t.Error("reading identity missing")
-		}
 		switch r.URL.Path {
 		case "/api/search/recent":
 			fmt.Fprint(w, `{"recent_items":[{"dataset_id":"ds","doc_id":"recent","kind":"knowledge","title":"Recent"}]}`)

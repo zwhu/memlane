@@ -24,7 +24,6 @@ type overviewSnapshot struct {
 	FirstUseDays     int                  `json:"first_use_days"`
 	TotalKnowledge   int                  `json:"total_knowledge_count"`
 	TotalRaw         int                  `json:"total_raw_count"`
-	TotalUnread      int                  `json:"total_unread_count"`
 	DayBuckets       []dayBucket          `json:"day_buckets"`
 	Projects         []projectSummary     `json:"projects"`
 	Common           *projectSummary      `json:"common"`
@@ -62,11 +61,11 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 	now := time.Now()
 	out := overviewSnapshot{Generation: catalogGeneration, LocalTZName: localZone(now), Searches: s.searches.recent(parseLimit(q.Get("search_limit"), 20, 50))}
 	err := snapshot(ctx, s.cfg.Store, func(tx *sql.Tx) error {
-		refs, err := datasetRefs(ctx, tx, readingIdentity(r))
+		refs, err := datasetRefs(ctx, tx)
 		if err != nil {
 			return err
 		}
-		if err := out.loadProjects(ctx, tx, refs); err != nil {
+		if err := out.loadProjects(ctx, tx); err != nil {
 			return err
 		}
 		out.Common, err = commonSummary(ctx, tx)
@@ -76,7 +75,6 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 		for _, p := range out.Projects {
 			out.TotalKnowledge += p.KnowledgeCount
 			out.TotalRaw += p.RawDocCount + p.SessionCount
-			out.TotalUnread += p.UnreadCount
 		}
 		if out.Common != nil {
 			out.TotalKnowledge += out.Common.KnowledgeCount
@@ -122,7 +120,7 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, out)
 }
 
-func (out *overviewSnapshot) loadProjects(ctx context.Context, tx *sql.Tx, refs []datasetRef) error {
+func (out *overviewSnapshot) loadProjects(ctx context.Context, tx *sql.Tx) error {
 	var err error
 	out.Projects, err = readRows(ctx, tx, `SELECT p.id,p.name,p.dataset_id,p.dataset_name,p.auto_capture,p.auto_capture_version,
 		p.auto_capture_updated_at,p.auto_capture_reason,p.auto_capture_actor,
@@ -156,22 +154,12 @@ func (out *overviewSnapshot) loadProjects(ctx context.Context, tx *sql.Tx, refs 
 	if err != nil {
 		return err
 	}
-	scopeByProject := make(map[string]datasetRef)
-	for _, ref := range refs {
-		if ref.Kind == "project" {
-			scopeByProject[ref.ProjectID] = ref
-		}
-	}
 	for i := range out.Projects {
 		p := &out.Projects[i]
 		if err := catalogCounts(ctx, tx, p.DatasetID, p); err != nil {
 			return err
 		}
-		state, err := readStateFor(ctx, tx, scopeByProject[p.ProjectID])
-		if err != nil {
-			return err
-		}
-		p.UnreadCount, p.UnreadStateRev = state.UnreadCount, state.StateRev
+
 	}
 	return nil
 }
@@ -186,8 +174,8 @@ func recentKnowledge(ctx context.Context, db sqlRead, refs []datasetRef, limit i
 		JOIN catalog_docs d ON d.dataset_id=json_extract(ref.value,'$.id')
 		WHERE d.is_knowledge=1 AND json_extract(ref.value,'$.kind')<>'code'
 		ORDER BY d.day_desc_key,d.sort_ts_desc_key,d.dataset_id,d.doc_id LIMIT ?
-	) SELECT ` + docFields + "," + unreadExpr + "," + projectField +
-		` FROM recent ref JOIN catalog_docs d USING(dataset_id,doc_id)` + readingJoins + recallCountJoin +
+	) SELECT ` + docFields + "," + projectField +
+		` FROM recent ref JOIN catalog_docs d USING(dataset_id,doc_id)` + recallCountJoin +
 		` ORDER BY ref.day_desc_key,ref.sort_ts_desc_key,ref.dataset_id,ref.doc_id`
 	items, err := readRows(ctx, db, query, []any{string(raw), limit}, func(row rowScanner) (catalogItem, error) { return scanCatalog(row) })
 	if err != nil {

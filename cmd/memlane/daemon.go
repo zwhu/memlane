@@ -717,7 +717,7 @@ func importLegacyStore(cfg runtimeConfig, dbPath string) error {
 	// Legacy daily installations commonly kept control metadata beside runtime.json.
 	names := []string{"project-registry.json", "generation.json", "generation-handoff-runtime.json", "user-profiles.json",
 		"tool-graph-control-jobs.json", "tool-graph-service-jobs.json", "tool-graph-trace-watermarks.json", "registry-sessions.sqlite3",
-		"lesson-provenance.sqlite3", "knowledge-recall.sqlite3", "ui-reading-state.sqlite3", "capture-receipts.sqlite3", "session-drift.sqlite3"}
+		"lesson-provenance.sqlite3", "knowledge-recall.sqlite3", "capture-receipts.sqlite3", "session-drift.sqlite3"}
 	roots := []string{cfg.StoreRoot}
 	if cfg.Control.RegistryFile != "" {
 		legacy := filepath.Dir(cfg.localPath(cfg.Control.RegistryFile))

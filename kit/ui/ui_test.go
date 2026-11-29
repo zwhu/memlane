@@ -151,7 +151,6 @@ func TestButtonsTabsAndSelect(t *testing.T) {
 			TextButton(c, tok, "Text action ›", click)
 			UnderlineTabs(c, tok, "tabs", "Tabs", &tab, []string{"First tab", "Second tab"}, func() { tabChanges++ })
 			Segmented(c, tok, "segments", "Segments", &segment, []string{"First segment", "Second segment"}, func() { segmentChanges++ })
-			CountBadge(c, tok, FormatBadgeCount(120), true)
 			RefreshActionLoading(c, tok, "Refresh", loading, click)
 		})
 	}, 600, 650)
@@ -180,9 +179,6 @@ func TestButtonsTabsAndSelect(t *testing.T) {
 	if clicks != 7 || !on || switches != 1 || tab != 1 || segment != 1 || tabChanges != 1 || segmentChanges != 1 || value != "two" {
 		t.Fatalf("incorrect control state: clicks=%d on=%v switches=%d tab=%d/%d segment=%d/%d value=%q",
 			clicks, on, switches, tab, tabChanges, segment, segmentChanges, value)
-	}
-	if !tt.HasText("99+") {
-		t.Fatal("count badge did not render the capped count")
 	}
 }
 

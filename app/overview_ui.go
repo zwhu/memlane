@@ -54,7 +54,7 @@ func (a *App) initOverview() {
 		Reload:   func() { a.loadOverview(true) },
 		Describe: describeOverviewItem, ItemDate: overviewItemDate, WithdrawItem: clearUnavailableItem,
 		OpenItem: a.openOverviewItem, RetryTitle: a.retryRecentTitle, OpenRecalled: a.openRecalledCards,
-		ItemIsUnread: a.itemIsUnread, SourceName: a.overviewSourceName, PrepareTitles: a.startRecentTitles,
+		SourceName: a.overviewSourceName, PrepareTitles: a.startRecentTitles,
 		RenderAgentIcon: func(c *ui.Context, item Item) { agentLogo(c, recentAgentIcon(item), 20) },
 		RenderItemBadges: func(c *ui.Context, item Item) {
 			v4RecallChip(c, item)
@@ -112,18 +112,16 @@ func (a *App) loadOverview(identityChecked ...bool) {
 }
 
 func (a *App) overviewBootstrap(control ProjectControlClient, hasControl bool) func(context.Context) (appoverview.Hydration[Item], error) {
-	client := a.Client
 	projects := overviewProjects(a.Config)
 	return func(ctx context.Context) (appoverview.Hydration[Item], error) {
 		var result appoverview.Hydration[Item]
 		if !hasControl {
 			return result, errors.New("控制面服务不可用，请确认服务已启动")
 		}
-		readingID, _ := readingIdentity(Client{Config: client.Config})
 		if err := control.requireReadingContract(ctx); err != nil {
 			return result, err
 		}
-		resp, err := control.overviewBootstrap(ctx, readingID, 365, 20, 50, 50)
+		resp, err := control.overviewBootstrap(ctx, 365, 20, 50, 50)
 		if err != nil {
 			return result, err
 		}
@@ -132,7 +130,7 @@ func (a *App) overviewBootstrap(control ProjectControlClient, hasControl bool) f
 		result.Generation, result.TotalKnowledge, result.RecallStartedAt = resp.Generation, resp.TotalKnowledgeCount, resp.RecallStartedAt
 		for _, project := range resp.Projects {
 			result.Projects = append(result.Projects, api.ProjectSummary{ProjectID: project.ProjectID,
-				UnreadCount: project.UnreadCount, UnreadStateRev: project.UnreadStateRev, CatalogVersion: project.CatalogVersion})
+				CatalogVersion: project.CatalogVersion})
 		}
 		return result, nil
 	}
@@ -140,14 +138,13 @@ func (a *App) overviewBootstrap(control ProjectControlClient, hasControl bool) f
 
 func (a *App) overviewDayFetcher() func(context.Context, string, string) (appoverview.DayPage[Item], error) {
 	control, ok := a.accessClient()
-	client, recallStartedAt := a.Client, a.overviewState.V2RecallStartedAt
+	recallStartedAt := a.overviewState.V2RecallStartedAt
 	return func(ctx context.Context, day, cursor string) (appoverview.DayPage[Item], error) {
 		var result appoverview.DayPage[Item]
 		if !ok {
 			return result, errors.New("控制面服务不可用，请确认服务已启动")
 		}
-		readingID, _ := readingIdentity(Client{Config: client.Config})
-		resp, err := control.overviewDayV2(ctx, readingID, day, 30, cursor)
+		resp, err := control.overviewDayV2(ctx, day, 30, cursor)
 		if err != nil {
 			return result, err
 		}
@@ -162,8 +159,8 @@ func (a *App) overviewDayFetcher() func(context.Context, string, string) (appove
 }
 
 func (a *App) overviewActivityFetcher() func(context.Context) (appoverview.ActivityPage, error) {
-	client := a.Client
 	control, hasControl := a.accessClient()
+	client := a.Client
 	return func(ctx context.Context) (appoverview.ActivityPage, error) {
 		const want = 50
 		var recalls []RecallEvent
@@ -283,7 +280,6 @@ func (a *App) applyOverviewV2ProjectSummaries(summaries []api.ProjectSummary) {
 			continue
 		}
 		q := a.projectQueueStateForAsync(p)
-		applyServerUnreadSnapshot(q, summary.UnreadCount, summary.UnreadStateRev, a.knowledgeWriterHasPending(p.ID, p.Dataset))
 		if summary.CatalogVersion != "" {
 			q.KnowledgeCatalogVersion = summary.CatalogVersion
 		}

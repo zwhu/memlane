@@ -47,7 +47,7 @@ func overviewTestClient(t *testing.T, handler http.HandlerFunc) *api.Client {
 	t.Helper()
 	// Exercise real HTTP where the runner permits loopback sockets.
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
-	cfg := api.Config{ReadingIdentity: "reading-id"}
+	cfg := api.Config{}
 	switch {
 	case err == nil:
 		srv := &httptest.Server{Listener: listener, Config: &http.Server{Handler: handler}}
@@ -96,7 +96,7 @@ func TestBootstrapAndSearchHistoryFromAPI(t *testing.T) {
 	at := now.UTC().Format(time.RFC3339Nano)
 	var bootstrapCalls, historyCalls atomic.Int32
 	client := overviewTestClient(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || r.Header.Get("X-Memlane-Reading-Identity") != "reading-id" {
+		if r.Method != http.MethodGet {
 			t.Errorf("unexpected request: %s %s", r.Method, r.URL)
 		}
 		switch r.URL.Path {

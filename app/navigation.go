@@ -24,10 +24,6 @@ func (a *App) current() (Project, bool) {
 }
 func (a *App) navigate(page string, index int) { a.navigateKind(page, index, "") }
 func (a *App) navigateKind(page string, index int, kind string) {
-	a.navigateWithUnreadFilter(page, index, kind, false)
-}
-
-func (a *App) navigateWithUnreadFilter(page string, index int, kind string, unreadOnly bool) {
 	a.cancelOverviewRecall()
 	a.commonPage.MenuOpen = false
 	a.projectUI.InfoOpen = false
@@ -56,7 +52,6 @@ func (a *App) navigateWithUnreadFilter(page string, index int, kind string, unre
 		p.Knowledge.RecallAgentID = ""
 		p.Knowledge.RecallEventID = ""
 		p.Knowledge.CategoryFilter = ""
-		p.Knowledge.UnreadOnly = false
 		p.Knowledge.Detail = false
 		p.HomeAnchor, p.Locating, p.RevealItem = nil, false, ""
 		a.cancelTitles(p)
@@ -120,7 +115,6 @@ func (a *App) navigateWithUnreadFilter(page string, index int, kind string, unre
 	if page != "总览" && page != "设置" && page != "图谱" && page != "用户画像" && !(page == "知识" && a.kind == "管理") {
 		s := a.state()
 		if page == "知识" && a.kind == "知识" {
-			s.Knowledge.UnreadOnly = unreadOnly
 			if s.Loaded && len(s.Items) > 0 {
 				a.motionRuns.projectList++
 			} else {

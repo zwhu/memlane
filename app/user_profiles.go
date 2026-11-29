@@ -24,7 +24,7 @@ func (a *App) selectedUserProfile() (userProfile, bool) {
 }
 
 func profileController(control ProjectControlClient) (reading.ProfilesController, error) {
-	client, err := newAppAPIClient(control, "")
+	client, err := newAppAPIClient(control)
 	return reading.ProfilesController{Client: client}, err
 }
 

@@ -581,7 +581,6 @@ func (s *Server) capabilities(w http.ResponseWriter, r *http.Request) {
 		"capabilities_epoch": epoch,
 		"features": map[string]bool{
 			"catalog_cursor":   true,
-			"reading_state":    true,
 			"async_capture":    true,
 			"model_controller": s.cfg.Models != nil,
 			"local_body":       s.cfg.Projector != nil,

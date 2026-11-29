@@ -41,7 +41,7 @@ func TestProjectDetailDeleteDialogFailureAndSuccessSync(t *testing.T) {
 	s := a.state()
 	s.Knowledge.Detail = true
 
-	// Seed unread, overview totals & heatmap, and recent list.
+	// Seed overview totals, heatmap, and recent list.
 	day, ok := overviewItemDate(s.Items[0], time.Local)
 	if !ok {
 		day = "2026-11-12"
@@ -50,14 +50,6 @@ func TestProjectDetailDeleteDialogFailureAndSuccessSync(t *testing.T) {
 	s.Selected.Date = day
 	s.Knowledge.Catalog = []Item{s.Items[0]}
 	a.recent = []Item{s.Items[0], {ID: "other-doc", Dataset: "other", Kind: "知识"}}
-	q := &ProjectQueueState{
-		UnreadState: UnreadState{
-			ServerUnreadKnown: true,
-			ServerUnreadCount: 3,
-			UnreadPreview:     []Item{s.Items[0]},
-		},
-	}
-	a.access.Queues = map[string]*ProjectQueueState{"p/ds": q}
 	a.overviewState.V2Mode = true
 	a.overviewState.V2TotalKnowledge = 10
 	a.overviewState.V2DayBuckets = map[string]int{day: 2}
@@ -86,11 +78,11 @@ func TestProjectDetailDeleteDialogFailureAndSuccessSync(t *testing.T) {
 	if deleteCalls.Load() != 1 || a.projectUI.DeleteError == "" {
 		t.Fatalf("expected failed delete with error, calls=%d err=%q", deleteCalls.Load(), a.projectUI.DeleteError)
 	}
-	if s.Selected == nil || len(s.Items) != 1 || a.overviewState.V2TotalKnowledge != 10 || q.ServerUnreadCount != 3 || a.authEpoch != authBefore {
+	if s.Selected == nil || len(s.Items) != 1 || a.overviewState.V2TotalKnowledge != 10 || a.authEpoch != authBefore {
 		t.Fatal("failed delete mutated UI state")
 	}
 
-	// 2. Succeeding delete must remove item, sync unread + overview + heatmap, and advance authEpoch.
+	// 2. Succeeding delete must remove item, sync overview + heatmap, and advance authEpoch.
 	failDelete.Store(false)
 	tt.Frame()
 	clickProjectUI(t, tt, "确认删除记忆")
@@ -101,21 +93,18 @@ func TestProjectDetailDeleteDialogFailureAndSuccessSync(t *testing.T) {
 	if s.Selected != nil || len(s.Items) != 0 || len(s.Knowledge.Catalog) != 0 {
 		t.Fatalf("deleted item remained in project pane: selected=%v items=%d catalog=%d", s.Selected, len(s.Items), len(s.Knowledge.Catalog))
 	}
-	if q.ServerUnreadCount != 2 || len(q.UnreadPreview) != 0 {
-		t.Fatalf("unread state not synced after delete: count=%d preview=%d", q.ServerUnreadCount, len(q.UnreadPreview))
-	}
 	if a.overviewState.V2TotalKnowledge != 9 || a.overviewState.V2DayBuckets[day] != 1 || a.overviewState.DayTotal != 0 || len(a.overviewState.DayItems) != 0 {
 		t.Fatalf("overview state not synced after delete: total=%d buckets=%v dayTotal=%d", a.overviewState.V2TotalKnowledge, a.overviewState.V2DayBuckets, a.overviewState.DayTotal)
 	}
 	if len(a.recent) != 1 || a.recent[0].ID != "other-doc" {
 		t.Fatalf("recent list not synced after delete: %+v", a.recent)
 	}
-	if a.authEpoch <= authBefore || a.unreadAuthEpoch.Load() != a.authEpoch {
-		t.Fatalf("authEpoch did not advance: before=%d after=%d unread=%d", authBefore, a.authEpoch, a.unreadAuthEpoch.Load())
+	if a.authEpoch <= authBefore {
+		t.Fatalf("authEpoch did not advance: before=%d after=%d", authBefore, a.authEpoch)
 	}
 }
 
-func TestCommonDeleteSyncsOverviewHeatmapUnreadAndAuthEpoch(t *testing.T) {
+func TestCommonDeleteSyncsOverviewHeatmapAndAuthEpoch(t *testing.T) {
 	var deletedPath string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/api/common/") {
@@ -149,8 +138,6 @@ func TestCommonDeleteSyncsOverviewHeatmapUnreadAndAuthEpoch(t *testing.T) {
 	a.overviewState.V2DayBuckets = map[string]int{"2026-11-20": 1}
 	a.overviewState.DayItems = []Item{item}
 	a.overviewState.DayTotal = 1
-	q := &ProjectQueueState{UnreadState: UnreadState{ServerUnreadKnown: true, ServerUnreadCount: 1, UnreadPreview: []Item{item}}}
-	a.access.Queues = map[string]*ProjectQueueState{"common/common-ds": q}
 
 	authBefore := a.authEpoch
 	a.deleteCommonKnowledge(commonDoc)
@@ -163,10 +150,7 @@ func TestCommonDeleteSyncsOverviewHeatmapUnreadAndAuthEpoch(t *testing.T) {
 		t.Fatalf("overview stats not synced after common delete: total=%d buckets=%v dayTotal=%d",
 			a.overviewState.V2TotalKnowledge, a.overviewState.V2DayBuckets, a.overviewState.DayTotal)
 	}
-	if q.ServerUnreadCount != 0 || len(q.UnreadPreview) != 0 {
-		t.Fatalf("unread state not synced after common delete: count=%d preview=%d", q.ServerUnreadCount, len(q.UnreadPreview))
-	}
-	if a.authEpoch <= authBefore || a.unreadAuthEpoch.Load() != a.authEpoch {
+	if a.authEpoch <= authBefore {
 		t.Fatalf("authEpoch did not advance on common delete: before=%d after=%d", authBefore, a.authEpoch)
 	}
 }
@@ -256,9 +240,8 @@ func TestReadingInvalidationClosesAllThreeLeaks(t *testing.T) {
 	}
 }
 
-func TestDeleteSyncFencesOtherLoadingPaneAndAvoidsUnreadDoubleDecrement(t *testing.T) {
+func TestDeleteSyncFencesOtherLoadingPane(t *testing.T) {
 	// R1-04 + R1-05: Deleting on project A must reset loading on project B (never stuck)
-	// and must compute unread status at completion time (not double-decrement if already marked read).
 	a := projectUIFixture()
 	a.Update = func(func()) {}
 	paneA := a.state()
@@ -270,16 +253,6 @@ func TestDeleteSyncFencesOtherLoadingPaneAndAvoidsUnreadDoubleDecrement(t *testi
 	paneB.Loading = true
 	paneBCanceled := false
 	paneB.cancel = func() { paneBCanceled = true }
-
-	// Mark deletedItem as already read before delete completes (simulating concurrent mark-read).
-	qA := &ProjectQueueState{
-		UnreadState: UnreadState{
-			ServerUnreadKnown: true,
-			ServerUnreadCount: 2,
-			ReadIDs:           map[string]bool{deletedItem.ID: true},
-		},
-	}
-	a.access.Queues = map[string]*ProjectQueueState{"p/ds": qA}
 
 	// Also seed in-flight overview bootstrap & activity loads to verify R1-04 overview reset.
 	a.overviewState.Loading = true
@@ -301,9 +274,6 @@ func TestDeleteSyncFencesOtherLoadingPaneAndAvoidsUnreadDoubleDecrement(t *testi
 		t.Fatalf("R1-04: overview in-flight loading not reset and restarted on authEpoch++: bootCancel=%v actCancel=%v gen=%d/%d actRun=%d/%d",
 			overviewBootstrapCanceled, overviewActivityCanceled,
 			a.overviewState.Generation, genBefore, a.overviewState.ActivityRun, actRunBefore)
-	}
-	if qA.ServerUnreadCount != 2 {
-		t.Fatalf("R1-05: already-read item double-decremented unread count to %d", qA.ServerUnreadCount)
 	}
 }
 
@@ -486,4 +456,3 @@ func TestSubmittedCommonDraftVerifiesBySHA256AfterWithdrawal(t *testing.T) {
 func sha256SumTrimmed(s string) [32]byte {
 	return reading.BaselineSHA256(strings.TrimSuffix(s, "\n"))
 }
-

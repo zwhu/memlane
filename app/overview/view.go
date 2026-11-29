@@ -154,9 +154,6 @@ func (a *ControllerOf[T]) knowledgeRow(c *ui.Context, now time.Time, item T, idx
 				date = "来源日期未知"
 			}
 			ui.Row(c).AlignItems(ui.Center).Gap(sp2).Children(func() {
-				if a.unread(item) {
-					kitui.UnreadDot(c, tok, "未读", "未读记忆")
-				}
 				source := a.sourceName(item)
 				kitui.Text(c, tok, MiddleProjectName(source), homeReadableMeta).Tooltip("所属项目：" + source).MaxLines(1)
 				if a.RenderItemBadges != nil {
@@ -260,13 +257,6 @@ func (a *ControllerOf[T]) retryTitle(item T) {
 	if a.RetryTitle != nil {
 		a.RetryTitle(item)
 	}
-}
-
-func (a *ControllerOf[T]) unread(item T) bool {
-	if a.ItemIsUnread != nil {
-		return a.ItemIsUnread(item)
-	}
-	return a.Describe(item).Unread
 }
 
 func (a *ControllerOf[T]) sourceName(item T) string {

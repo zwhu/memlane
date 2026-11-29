@@ -363,9 +363,6 @@ func (a *ControllerOf[T, L]) cmdkResultRow(c *ui.Context, tok *kitui.Tokens, row
 			highlightInlineMarkdown(c, tok, displayBody, query, kitui.FSBody, 400, 1.5, tok.Text1).MaxLines(2)
 
 			ui.Row(c).FillWidth().MinWidth(0).AlignItems(ui.Center).Gap(kitui.Sp2).Children(func() {
-				if i.knowledge() && i.Unread {
-					kitui.UnreadDot(c, tok, "未读标记", "未读")
-				}
 				if a.ProjectName != nil {
 					if name := a.ProjectName(i.DatasetID); name != "" {
 						ui.Text(c, name).Font(kitui.FontUI).FontSize(kitui.FSCaption).TextColor(tok.Text3).SingleLine().Shrink(0)

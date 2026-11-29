@@ -29,7 +29,6 @@ type catalogItem struct {
 	Category       string `json:"category"`
 	CommonCategory string `json:"common_category"`
 	RecallCount    int    `json:"recall_count"`
-	IsUnread       bool   `json:"is_unread"`
 	CreatedAt      string `json:"created_at"`
 	UpdatedAt      string `json:"updated_at"`
 	LessonType     string `json:"lesson_type"`
@@ -49,18 +48,11 @@ const projectField = `CASE WHEN json_extract(ref.value,'$.kind')='common' THEN '
 
 const recallCountJoin = ` LEFT JOIN recall_doc_counts rc ON rc.dataset_id=d.dataset_id AND rc.document_id=d.doc_id `
 
-// Match the domain's explicit override, invalid date and horizon precedence.
-const unreadExpr = `CASE WHEN rs.initialized=1 THEN COALESCE(1-ri.is_read,
-	(d.created_at_invalid=1 OR d.created_at_ns>rs.read_horizon_at_ns)) ELSE 0 END`
-const readingJoins = ` LEFT JOIN ui_read_scopes rs ON rs.scope_hash=json_extract(ref.value,'$.scope')
-	AND rs.dataset_id=d.dataset_id AND rs.project_id=json_extract(ref.value,'$.project')
-	LEFT JOIN ui_read_items ri ON ri.scope_hash=rs.scope_hash AND ri.doc_id=d.doc_id `
-
 func scanCatalog(row rowScanner, tail ...any) (catalogItem, error) {
 	var item catalogItem
 	values := []any{&item.DatasetID, &item.DocID, &item.Kind, &item.Title, &item.DocName, &item.DocLabel,
 		&item.EffectiveDate, &item.Category, &item.CommonCategory, &item.RecallCount, &item.CreatedAt, &item.UpdatedAt,
-		&item.LessonType, &item.StateKey, &item.SessionID, &item.ContentHash, &item.location, &item.PipelineStatus, &item.IsUnread, &item.ProjectID}
+		&item.LessonType, &item.StateKey, &item.SessionID, &item.ContentHash, &item.location, &item.PipelineStatus, &item.ProjectID}
 	err := row.Scan(append(values, tail...)...)
 	item.DocumentID = item.DocID
 	return item, err
@@ -73,8 +65,7 @@ func scanCatalogPage(row rowScanner) (pageRow[catalogItem], error) {
 }
 
 type knowledgeOptions struct {
-	project, kind, sort, category, day, agent, event, identity string
-	unread                                                     bool
+	project, kind, sort, category, day, agent, event string
 }
 
 func (s *Server) knowledge(w http.ResponseWriter, r *http.Request) {
@@ -84,8 +75,7 @@ func (s *Server) knowledge(w http.ResponseWriter, r *http.Request) {
 func (s *Server) knowledgePage(w http.ResponseWriter, r *http.Request, kind, day string) {
 	q := r.URL.Query()
 	in := knowledgeOptions{project: r.PathValue("id"), kind: kind, sort: q.Get("sort"), category: q.Get("category"),
-		day: day, agent: q.Get("recall_agent_id"), event: q.Get("recall_event_id"), identity: readingIdentity(r),
-		unread: parseBool(q.Get("unread_only"))}
+		day: day, agent: q.Get("recall_agent_id"), event: q.Get("recall_event_id")}
 	if in.project == "" {
 		in.project = q.Get("project_id")
 	}
@@ -103,12 +93,6 @@ func (s *Server) knowledgePage(w http.ResponseWriter, r *http.Request, kind, day
 			return
 		}
 	}
-	switch strings.ToLower(q.Get("unread_only")) {
-	case "", "0", "1", "true", "false":
-	default:
-		writeDomainError(w, domain.ErrInvalidArgument)
-		return
-	}
 	if in.sort != "date" && in.sort != "recall" || (in.agent == "") != (in.event == "") {
 		writeDomainError(w, domain.ErrInvalidArgument)
 		return
@@ -116,7 +100,7 @@ func (s *Server) knowledgePage(w http.ResponseWriter, r *http.Request, kind, day
 	ctx := r.Context()
 	var result map[string]any
 	err := snapshot(ctx, s.cfg.Store, func(tx *sql.Tx) error {
-		refs, err := datasetRefs(ctx, tx, in.identity)
+		refs, err := datasetRefs(ctx, tx)
 		if err != nil {
 			return err
 		}
@@ -148,7 +132,7 @@ func (s *Server) queryKnowledge(ctx context.Context, db sqlRead, r *http.Request
 		return nil, err
 	}
 	from := ` FROM json_each(?) ref JOIN catalog_docs d ON d.dataset_id=json_extract(ref.value,'$.id') ` +
-		readingJoins + recallCountJoin + ` WHERE d.is_knowledge=1`
+		recallCountJoin + ` WHERE d.is_knowledge=1`
 	args := []any{string(raw)}
 	category := "d.category"
 	first, second := "d.day_desc_key", "d.sort_ts_desc_key"
@@ -168,9 +152,6 @@ func (s *Server) queryKnowledge(ctx context.Context, db sqlRead, r *http.Request
 	if in.agent != "" {
 		from += ` AND EXISTS(SELECT 1 FROM recall_hits h WHERE h.agent_id=? AND h.event_id=? AND h.dataset_id=d.dataset_id AND h.document_id=d.doc_id)`
 		args = append(args, in.agent, in.event)
-	}
-	if in.unread {
-		from += " AND (" + unreadExpr + ")=1"
 	}
 	type count struct {
 		category string
@@ -200,12 +181,12 @@ func (s *Server) queryKnowledge(ctx context.Context, db sqlRead, r *http.Request
 		args = append(args, in.category)
 	}
 	binding := cursorBinding{Endpoint: r.URL.Path, Dataset: digest(raw), Sort: in.sort,
-		Filter: tupleDigest(in.kind, in.category, in.day, in.agent, in.event, r.URL.Query().Get("unread_only"))}
+		Filter: tupleDigest(in.kind, in.category, in.day, in.agent, in.event)}
 	opts, err := newPageOptions(r, binding)
 	if err != nil {
 		return nil, err
 	}
-	query := "SELECT " + docFields + "," + unreadExpr + "," + projectField + "," + first + " AS k1," + second + " AS k2,d.dataset_id AS k3,d.doc_id AS k4" + from
+	query := "SELECT " + docFields + "," + projectField + "," + first + " AS k1," + second + " AS k2,d.dataset_id AS k3,d.doc_id AS k4" + from
 	result, err := page(ctx, db, s.cursors, opts, query, args, scanCatalogPage)
 	if err != nil {
 		return nil, err
@@ -213,17 +194,7 @@ func (s *Server) queryKnowledge(ctx context.Context, db sqlRead, r *http.Request
 	if err := backfillCatalogItemAgents(ctx, db, result.Items); err != nil {
 		return nil, err
 	}
-	var unread int
-	var revision int64
 	var version string
-	for _, ref := range refs {
-		state, err := readStateFor(ctx, db, ref)
-		if err != nil {
-			return nil, err
-		}
-		unread += state.UnreadCount
-		revision = max(revision, state.StateRev)
-	}
 	dataset := ""
 	if len(refs) == 1 {
 		dataset = refs[0].ID
@@ -235,13 +206,13 @@ func (s *Server) queryKnowledge(ctx context.Context, db sqlRead, r *http.Request
 	return map[string]any{"generation": catalogGeneration, "common_category": in.category, "project_id": in.project, "dataset_id": dataset, "sort": in.sort, "day": in.day,
 		"items": result.Items, "next_cursor": result.NextCursor, "prev_cursor": result.PrevCursor,
 		"has_more": result.HasMore, "has_prev": result.HasPrev, "total_filtered": total, "total_count": total,
-		"category_counts": counts, "unread_count": unread, "unread_state_rev": revision, "catalog_version": version}, nil
+		"category_counts": counts, "catalog_version": version}, nil
 }
 
 const maxDocumentBody = 1 << 20
 
 func (s *Server) loadDocument(ctx context.Context, ds, doc string) (catalogItem, string, string, error) {
-	query := "SELECT " + docFields + ",0,COALESCE((SELECT id FROM projects WHERE dataset_id=d.dataset_id ORDER BY id LIMIT 1),'') FROM catalog_docs d" + recallCountJoin + " WHERE d.dataset_id=? AND d.doc_id=?"
+	query := "SELECT " + docFields + ",COALESCE((SELECT id FROM projects WHERE dataset_id=d.dataset_id ORDER BY id LIMIT 1),'') FROM catalog_docs d" + recallCountJoin + " WHERE d.dataset_id=? AND d.doc_id=?"
 	item, err := scanCatalog(s.cfg.Store.DB().QueryRowContext(ctx, query, ds, doc))
 	missing := errors.Is(err, sql.ErrNoRows)
 	if err != nil && !missing {

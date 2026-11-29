@@ -122,3 +122,16 @@ func (c KnowledgeController) SourceSession(ctx context.Context, dataset, session
 	}
 	return c.Client.GetSession(ctx, dataset, session, user)
 }
+
+func Status(err error, codes ...int) bool {
+	var e *api.APIError
+	if !errors.As(err, &e) {
+		return false
+	}
+	for _, code := range codes {
+		if e.Status == code {
+			return true
+		}
+	}
+	return false
+}

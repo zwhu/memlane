@@ -62,7 +62,6 @@ func (a *App) invalidateProjectUI(dataset string) {
 // It withdraws cached content and fences in-flight callbacks before any reset.
 func (a *App) InvalidateReading(dataset string) {
 	a.authEpoch++
-	a.unreadAuthEpoch.Store(a.authEpoch)
 	for _, entry := range a.ensureReadingInvalidators() {
 		entry.invalidator.invalidateReading(dataset)
 	}

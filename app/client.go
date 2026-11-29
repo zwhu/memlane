@@ -170,13 +170,12 @@ func (c Client) documents(ctx context.Context, p Project, offset int, raw bool) 
 		more := end < len(collected) || hasMore
 		return collected[offset:end], more, nil
 	}
-	_, baseIdentity, _ := readingIdentityPair(c)
 	cursor := ""
 	seenCursors := map[string]bool{}
 	collected := make([]Item, 0, offset+pageSize)
 	hasMore := false
 	for page := 0; page <= offset/pageSize+10; page++ {
-		resp, err := control.listKnowledgePage(ctx, baseIdentity, p.ID, "date", "", false, "", "", pageSize, v2KnowledgePageOpts{Cursor: cursor})
+		resp, err := control.listKnowledgePage(ctx, p.ID, "date", "", "", "", pageSize, v2KnowledgePageOpts{Cursor: cursor})
 		if err != nil {
 			return nil, false, err
 		}

@@ -219,11 +219,10 @@ func (a *App) deleteProjectKnowledge(s *pane, target Item) {
 	a.projectUI.DeleteGeneration++
 	gen := a.projectUI.DeleteGeneration
 	authEpoch := a.authEpoch
-	identity := a.cachedBaseReadingIdentity()
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
-		client, err := newAppAPIClient(control, identity)
+		client, err := newAppAPIClient(control)
 		if err == nil {
 			err = client.DeleteKnowledgeDocument(ctx, target.Dataset, target.ID)
 		}

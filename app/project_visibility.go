@@ -7,9 +7,6 @@ import (
 	"path/filepath"
 
 	"github.com/egoist/mygo/ui"
-	"github.com/zwhu/memlane/app/api"
-	"github.com/zwhu/memlane/app/reading"
-	"github.com/zwhu/memlane/app/shell"
 )
 
 type projectVisibilityState struct {
@@ -115,48 +112,14 @@ func writePrivateJSONFile(path string, b []byte) error {
 	return err
 }
 
-func (a *App) projectNotificationMenu(c *ui.Context, item ui.Element, project Project) {
+func (a *App) projectVisibilityMenu(c *ui.Context, item ui.Element, project Project) {
 	item.ContextMenu(func(m *ui.Menu) {
-		var target *AccessProject
-		for _, p := range a.access.Directory.Projects {
-			if p.ID == project.ID && p.Dataset == project.Dataset {
-				copy := p
-				target = &copy
-				break
-			}
-		}
-		var q *ProjectQueueState
-		if target != nil {
-			q = a.existingProjectQueueState(*target)
-		}
 		hidden := a.projectIsHidden(project)
 		label := "隐藏项目"
 		if hidden {
 			label = "取消隐藏"
 		}
 		v4BuildMenu(m, []v4MenuItem{
-			{
-				Label:    "清空未读",
-				Disabled: !a.access.Loaded || q == nil || !q.Loaded,
-				OnSelect: func() {
-					if a.Update == nil {
-						if err := a.clearProjectNotifications(q, *target); err != nil {
-							c.Toast(err.Error())
-						} else {
-							c.Toast("已清空「" + project.Name + "」的未读记忆")
-						}
-						return
-					}
-					a.clearProjectNotificationsAsync(q, *target, func(err error) {
-						if err != nil {
-							c.Toast(err.Error())
-						} else {
-							c.Toast("已清空「" + project.Name + "」的未读记忆")
-						}
-					})
-				},
-			},
-			{Separator: true},
 			{
 				Label: label,
 				OnSelect: func() {
@@ -171,81 +134,4 @@ func (a *App) projectNotificationMenu(c *ui.Context, item ui.Element, project Pr
 			},
 		})
 	})
-}
-
-func (a *App) applyMarkAllReadReceipt(q *ProjectQueueState, dataset string, resp api.MarkReadResponse, unreadSnapshot uint64, catalogVersion string) {
-	q.UnreadState.Error = ""
-	if resp.StateRev < q.ServerUnreadStateRev || q.KnowledgeCatalogVersion != catalogVersion ||
-		(resp.StateRev == q.ServerUnreadStateRev && q.ServerUnreadSnapshot != unreadSnapshot) {
-		return
-	}
-	if resp.UnreadCount < 0 || !applyServerUnreadSnapshot(q, resp.UnreadCount, resp.StateRev, false) {
-		return
-	}
-	if resp.UnreadCount != 0 {
-		return
-	}
-	q.UnreadHasMore = false
-	q.UnreadPreview = nil
-	a.clearDatasetServerUnread(dataset)
-}
-
-func (a *App) clearProjectNotifications(q *ProjectQueueState, p AccessProject) error {
-	return a.markProjectUnreadCleared(q, p, nil, nil)
-}
-
-func (a *App) clearProjectNotificationsAsync(q *ProjectQueueState, p AccessProject, completion ...func(error)) {
-	var report func(error)
-	if len(completion) > 0 {
-		report = completion[0]
-	}
-	if a.Update != nil {
-		err := a.markProjectUnreadCleared(q, p, a.Update, report)
-		if err != nil && report != nil {
-			report(err)
-		}
-	}
-}
-
-func (a *App) markProjectUnreadCleared(q *ProjectQueueState, p AccessProject, dispatch func(func()), report func(error)) error {
-	if q == nil {
-		return nil
-	}
-	transport, req, err := a.projectUnreadTransport(p)
-	if err != nil {
-		return err
-	}
-	fence := shell.CaptureFence(appShellAdapter{a})
-	snapshot, catalog := q.ServerUnreadSnapshot, q.KnowledgeCatalogVersion
-	done := make(chan error, 1)
-	apply := func(resp api.MarkReadResponse, err error) {
-		if !fence.Valid(appShellAdapter{a}) {
-			return
-		}
-		if reading.Status(err, 401, 403) {
-			appShellAdapter{a}.InvalidateReading()
-		}
-		q.StateVersion++
-		if err == nil {
-			a.applyMarkAllReadReceipt(q, p.Dataset, resp, snapshot, catalog)
-		}
-		if report != nil {
-			report(err)
-		}
-	}
-	var receipt api.MarkReadResponse
-	a.ensureKnowledgeWriter().MarkAllRead(transport, req, func(resp api.MarkReadResponse, err error) {
-		if dispatch != nil {
-			dispatch(func() { apply(resp, err) })
-			return
-		}
-		receipt = resp
-		done <- err
-	})
-	if dispatch != nil {
-		return nil
-	}
-	err = <-done
-	apply(receipt, err)
-	return err
 }

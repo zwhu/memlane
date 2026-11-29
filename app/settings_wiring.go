@@ -5,7 +5,6 @@ import (
 	"time"
 
 	"github.com/zwhu/memlane"
-	"github.com/zwhu/memlane/app/reading"
 	"github.com/zwhu/memlane/app/settings"
 	"github.com/zwhu/memlane/engine"
 )
@@ -42,7 +41,6 @@ func (a *App) settingsHost() settings.Host {
 		ReadingPolicyChanged:    a.SetReadingPolicyRevision,
 		InvalidateDataset:       a.InvalidateReading,
 		KnowledgeCatalogChanged: a.handleKnowledgeCatalogVersionChanged,
-		UnreadWritePending:      a.knowledgeWriterHasPending,
 		ReloadGraphAssets:       a.reloadGraphAssetsAfterOwnerSwitch,
 		RefreshGraph:            a.loadGraph,
 		IndexProjectCode:        a.indexProjectCode,
@@ -173,4 +171,3 @@ func (a *App) isSetupOnlyRuntime() bool {
 }
 
 type ProjectQueueState = settings.ProjectQueueState
-type UnreadState = reading.UnreadScopeStateOf[Item]

@@ -104,7 +104,7 @@ func TestAllProjectsSidebarClickRevealsRestorableHiddenCard(t *testing.T) {
 }
 
 func TestAllProjectsOpenKeepsCurrentProjectAndReadingPosition(t *testing.T) {
-	a, _, _ := notificationMenuFixture(t)
+	a, _, _ := projectVisibilityFixture(t)
 	a.page, a.kind = "知识", "知识"
 	s := a.state()
 	s.Loaded, s.Knowledge.Initialized = true, true
@@ -487,15 +487,14 @@ func TestProjectSettingsBackLabelMatchesCommonKnowledgeOrigin(t *testing.T) {
 }
 
 func TestProjectVisibilityPersistsWithoutChangingProjectsOrNotices(t *testing.T) {
-	a, q, _ := notificationMenuFixture(t)
+	a, q, _ := projectVisibilityFixture(t)
 	p := a.Config.Projects[0]
 	before := append([]Project(nil), a.Config.Projects...)
-	unread := q.UnreadCount()
 	failed, job := q.InboxFailed, q.Backlog
 	if err := a.setProjectHidden(p, true); err != nil {
 		t.Fatal(err)
 	}
-	if !a.projectIsHidden(p) || !reflect.DeepEqual(before, a.Config.Projects) || unread != q.UnreadCount() || failed != q.InboxFailed || job != q.Backlog {
+	if !a.projectIsHidden(p) || !reflect.DeepEqual(before, a.Config.Projects) || failed != q.InboxFailed || job != q.Backlog {
 		t.Fatal("hiding changed project, notification or task data")
 	}
 	other := p
@@ -524,6 +523,15 @@ func TestProjectVisibilityPersistsWithoutChangingProjectsOrNotices(t *testing.T)
 	if err != nil || info.Mode().Perm() != 0600 {
 		t.Fatal("visibility state is not private", err)
 	}
+}
+
+func projectVisibilityFixture(t *testing.T) (*App, *ProjectQueueState, AccessProject) {
+	t.Helper()
+	a, q := projectQueueFixture()
+	a.Config.ClientStateFile = filepath.Join(t.TempDir(), "client-state.json")
+	a.Update = nil
+	q.Next, q.BacklogNext = time.Now().Add(time.Hour), time.Now().Add(time.Hour)
+	return a, q, a.access.Directory.Projects[0]
 }
 
 func projectVisibilityTester(a *App) *ui.Tester {
@@ -662,87 +670,11 @@ func TestWritePrivateJSONFileRejectsSymlink(t *testing.T) {
 	}
 }
 
-func notificationMenuFixture(t *testing.T) (*App, *ProjectQueueState, AccessProject) {
-	t.Helper()
-	a, q := projectQueueFixture()
-	a.Config.ClientStateFile = filepath.Join(t.TempDir(), "client-state.json")
-	a.Config.ProjectControl = &ProjectControlConfig{URL: "http://127.0.0.1:16135", ManagementTokenFile: p1TempToken(t)}
-	a.Client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/reading-state/mark-all-read" {
-			http.NotFound(w, r)
-			return
-		}
-		_ = json.NewEncoder(w).Encode(api.MarkReadResponse{ReadingStateView: api.ReadingStateView{StateRev: 2}})
-	})}
-	t.Cleanup(a.waitKnowledgeReadFlush)
-	p := a.access.Directory.Projects[0]
-	a.Update = nil
-	q.Next, q.BacklogNext = time.Now().Add(time.Hour), time.Now().Add(time.Hour)
-	applyServerUnreadSnapshot(q, 1, 1, false)
-	q.UnreadPreview = []Item{{ID: "new", Dataset: p.Dataset}}
-	return a, q, p
-}
-
-func TestProjectClearNotificationsServerIsolationAndNewContent(t *testing.T) {
-	a, q, p := notificationMenuFixture(t)
-	other := AccessProject{ID: "other-project", Dataset: "other-dataset"}
-	otherQ := a.projectQueueStateFor(other)
-	applyServerUnreadSnapshot(otherQ, 1, 1, false)
-	beforeFailed := q.InboxFailed
-	if err := a.clearProjectNotifications(q, p); err != nil {
-		t.Fatal(err)
-	}
-	if q.UnreadCount() != 0 || len(q.UnreadPreview) != 0 || q.ServerUnreadStateRev != 2 || q.InboxFailed != beforeFailed || otherQ.UnreadCount() != 1 {
-		t.Fatal("mark-all changed another scope or retained unread knowledge")
-	}
-	applyServerUnreadSnapshot(q, 1, 2, false)
-	if q.UnreadCount() != 1 {
-		t.Fatal("new content should be unread after mark-all")
-	}
-}
-
-func TestProjectNotificationContextMenuCloseAndChoose(t *testing.T) {
-	a, q, _ := notificationMenuFixture(t)
-	tt := ui.NewTester(a.View, 1200, 820)
-	if err := tt.RightClick("memlane"); err != nil {
-		t.Fatal(err)
-	}
-	tt.CloseMenu()
-	if q.UnreadCount() != 1 || q.InboxFailed == 0 {
-		t.Fatal("closing menu cleared notifications")
-	}
-	page, project, origin := a.page, a.project, a.settingsOrigin
-	if err := tt.RightClick("memlane"); err != nil {
-		t.Fatal(err)
-	}
-	if err := tt.ChooseMenuItem("清空未读"); err != nil {
-		t.Fatal(err)
-	}
-	if q.UnreadCount() != 0 || a.page != page || a.project != project || a.settingsOrigin != origin {
-		t.Fatal("context menu failed to clear only the project's unread notifications")
-	}
-	if !tt.HasText("已清空「memlane」的未读记忆") {
-		t.Fatal("success feedback missing")
-	}
-}
-
-func TestProjectClearNotificationsReportsWriteFailure(t *testing.T) {
-	a, q, p := notificationMenuFixture(t)
-	a.Client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
-		http.Error(w, "unavailable", http.StatusServiceUnavailable)
-	})}
-	if err := a.clearProjectNotifications(q, p); err == nil || q.UnreadCount() != 1 || q.InboxFailed == 0 {
-		t.Fatal("write failure reported success or cleared state")
-	}
-}
-
-func TestScalingP1ServerUnreadPopupAndNonDisruptiveRefresh(t *testing.T) {
+func TestProjectCatalogNonDisruptiveRefresh(t *testing.T) {
 	token := p1TestTokenFile(t)
-	var markAllCalls atomic.Int32
 	var catalogVersion atomic.Value
 	catalogVersion.Store("cv-1")
 	var knowledgeV2Calls atomic.Int32
-	var sawUnreadOnly atomic.Bool
 
 	const endpoint = "http://127.0.0.1:16231"
 	a, updates := p1TestApp(t, endpoint, endpoint, token)
@@ -752,39 +684,13 @@ func TestScalingP1ServerUnreadPopupAndNonDisruptiveRefresh(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(ControlCapabilities{
 				APIVersions: []string{"v1"}, ReadingContract: readingContract, Features: []string{"async_capture"},
 			})
-		case "/api/reading-state":
-			if r.URL.Query().Get("project_id") != "p1" {
-				t.Error("reading-state request did not scope to the project")
-			}
-			_ = json.NewEncoder(w).Encode(api.ReadingStateResponse{Projects: []api.ReadingStateView{
-				{ProjectID: "p1", DatasetID: "ds-1", UnreadCount: 25, StateRev: 1},
-			}})
-		case "/v1/reading-state/migrate-local", "/v1/reading-state/import/begin", "/v1/reading-state/import/chunk", "/v1/reading-state/import/commit":
-			t.Errorf("retired reading-state route called: %s", r.URL.Path)
-			http.NotFound(w, r)
-		case "/api/reading-state/mark-all-read":
-			markAllCalls.Add(1)
-			_ = json.NewEncoder(w).Encode(api.MarkReadResponse{ReadingStateView: api.ReadingStateView{StateRev: 2}})
 		case "/api/projects/p1":
 			_ = json.NewEncoder(w).Encode(api.ProjectView{ID: "p1", DatasetID: "ds-1", CatalogVersion: catalogVersion.Load().(string)})
 		case "/api/knowledge":
-			query := r.URL.Query()
-			limit := 10
-			if query.Get("limit") != "10" {
-				knowledgeV2Calls.Add(1)
-				if query.Get("unread_only") == "true" {
-					sawUnreadOnly.Store(true)
-				}
-				limit = 1
-			}
-			rows := make([]api.CatalogItem, 0, limit)
-			for i := range limit {
-				rows = append(rows, api.CatalogItem{DocID: fmt.Sprintf("u-%d", i), DatasetID: "ds-1", ProjectID: "p1",
-					Title: fmt.Sprintf("未读记忆 %d", i), EffectiveDate: "2026-11-21", Kind: "knowledge", IsUnread: true})
-			}
+			knowledgeV2Calls.Add(1)
 			_ = json.NewEncoder(w).Encode(api.KnowledgePage{
 				ProjectID: "p1", DatasetID: "ds-1", CatalogVersion: catalogVersion.Load().(string), TotalFiltered: 25,
-				UnreadCount: 25, UnreadStateRev: 1, Items: rows,
+				Items: []api.CatalogItem{{DocID: "u-0", DatasetID: "ds-1", ProjectID: "p1", Title: "项目记忆", EffectiveDate: "2026-11-21", Kind: "knowledge"}},
 			})
 		case "/api/knowledge/ds-1/u-0/body":
 			_ = json.NewEncoder(w).Encode(api.DocumentBody{DatasetID: "ds-1", DocumentID: "u-0", Content: "正文"})
@@ -798,29 +704,11 @@ func TestScalingP1ServerUnreadPopupAndNonDisruptiveRefresh(t *testing.T) {
 	a.loadProjectQueue(q, p)
 	drainReading(t, updates, func() bool { return q.Loaded && !q.Loading })
 
-	if q.UnreadCount() != 25 || !q.UnreadHasMore || len(q.UnreadPreview) != 10 {
-		t.Fatalf("unexpected gateway unread state: count=%d more=%v preview=%d", q.UnreadCount(), q.UnreadHasMore, len(q.UnreadPreview))
-	}
-
-	// 2. Verify sidebar unread badge (>10) popover opens and displays "查看全部 25 条未读记忆" closure!
-	for _, pref := range []string{appearanceLight, appearanceDark} {
-		a.setAppearancePreference(pref)
-		a.projectUI.UnreadPopoverOpen = true
-		a.projectUI.UnreadPopoverProject = "p1"
-		tt := ui.NewTester(a.View, 1200, 820)
-		tt.Frame()
-		if !tt.HasText("查看全部 25 条未读记忆") {
-			t.Fatalf("[%s] missing '查看全部 25 条未读记忆' jump button in unread popover", pref)
-		}
-	}
-	a.openProjectUnreadFeed(0)
+	a.navigateKind("知识", 0, "知识")
 	s := a.state()
 	drainReading(t, updates, func() bool { return s.Loaded && !s.Loading })
-	if !s.Knowledge.UnreadOnly || !sawUnreadOnly.Load() {
-		t.Fatalf("expected UnreadOnly=true and unread_only=true server request")
-	}
 
-	// 3. Non-disruptive refresh Case A: user scrolled down -> banner appears, viewport stays fixed!
+	// A: user scrolled down -> banner appears, viewport stays fixed!
 	s.ListScroll.Y = 320
 	s.Knowledge.NewCatalogAvailable = false
 	beforeCalls := knowledgeV2Calls.Load()
@@ -836,7 +724,7 @@ func TestScalingP1ServerUnreadPopupAndNonDisruptiveRefresh(t *testing.T) {
 		t.Fatalf("expected non-disruptive new-catalog banner in UI")
 	}
 
-	// 4. Non-disruptive refresh Case B: user at top & not deep-reading -> silently refreshes!
+	// B: user at top & not deep-reading -> silently refreshes!
 	s.ListScroll.Y = 0
 	s.Knowledge.Detail = false
 	s.Knowledge.NewCatalogAvailable = false
@@ -847,11 +735,4 @@ func TestScalingP1ServerUnreadPopupAndNonDisruptiveRefresh(t *testing.T) {
 		t.Fatalf("top-of-list silent refresh should clear NewCatalogAvailable")
 	}
 
-	// 5. clearProjectNotifications calls POST /api/reading-state/mark-all-read and zeroes unreadCount.
-	if err := a.clearProjectNotifications(q, p); err != nil {
-		t.Fatalf("clearProjectNotifications v2 failed: %v", err)
-	}
-	if markAllCalls.Load() != 1 || q.UnreadCount() != 0 {
-		t.Fatalf("expected mark-all-read=1 and unread=0, got calls=%d unread=%d", markAllCalls.Load(), q.UnreadCount())
-	}
 }

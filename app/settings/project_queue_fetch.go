@@ -37,12 +37,12 @@ func (a *Controller) fetchProjectQueueSnapshot(ctx context.Context, in projectQu
 }
 
 func fetchProjectInbox(ctx context.Context, in projectQueueFetchInput) (*api.ProjectView, error) {
-	identity, err := readingIdentity(in.client)
+	_, err := readingIdentity(in.client)
 	if err != nil {
 		return nil, err
 	}
 	manager := ProjectControlClient{Config: *in.control, HTTP: in.client.HTTP}
-	client, err := newAppAPIClient(manager, identity)
+	client, err := newAppAPIClient(manager)
 	if err != nil {
 		return nil, err
 	}
@@ -65,7 +65,6 @@ func (a *Controller) fetchProjectQueueSummary(ctx context.Context, in projectQue
 		return
 	}
 	client, p := in.client, in.project
-	identity, _ := readingIdentity(Client{Config: client.Config})
 	summaryCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	manager := ProjectControlClient{Config: *in.control, HTTP: client.HTTP}
@@ -81,30 +80,10 @@ func (a *Controller) fetchProjectQueueSummary(ctx context.Context, in projectQue
 		}
 		if gateway {
 			snap.gateway = true
-			snap.readingState, err = fetchGatewayQueueReadingState(summaryCtx, manager, identity, p)
-			if err == nil && snap.readingState.UnreadCount > 10 {
-				apiClient, pageErr := newAppAPIClient(manager, identity)
-				var page api.KnowledgePage
-				if pageErr == nil {
-					page, pageErr = apiClient.ListKnowledge(summaryCtx, api.KnowledgePageOptions{
-						ProjectID: p.ID, Sort: "date", UnreadOnly: true, Limit: 10,
-					})
-				}
-				if readingAuthDenied(pageErr) {
-					err = pageErr
-				} else if pageErr == nil && page.UnreadStateRev == snap.readingState.StateRev && page.UnreadCount == snap.readingState.UnreadCount {
-					snap.unreadPage = &page
-				}
-			}
-			if readingAuthDenied(err) {
-				snap.documentErr = err
-			} else if err != nil {
-				snap.v2ReadStateErr = err.Error()
-			}
 			return
 		}
 	}
-	v2Res, v2Err := manager.projectMessageSummaryV2(summaryCtx, identity, p.ID)
+	v2Res, v2Err := manager.projectMessageSummaryV2(summaryCtx, p.ID)
 	cancel()
 	if v2Err == nil {
 		snap.v2Summary = v2Res
@@ -121,21 +100,7 @@ func (a *Controller) fetchProjectQueueSummary(ctx context.Context, in projectQue
 			snap.activity = v2Res.Activity
 		}
 		snap.summaryBacklogErr = v2Res.Errors["backlog"]
-		snap.v2ReadStateErr = v2Res.Errors["reading_state"]
 		return
 	}
 	snap.documentErr, snap.activityErr = v2Err, v2Err
-}
-
-func fetchGatewayQueueReadingState(ctx context.Context, manager ProjectControlClient, identity string, p AccessProject) (*api.ReadingStateView, error) {
-	response, err := (projectUnreadAPI{manager, identity}).ReadingState(ctx, p.ID)
-	if err != nil {
-		return nil, err
-	}
-	for _, state := range response.Projects {
-		if state.ProjectID == p.ID && state.DatasetID == p.Dataset {
-			return &state, nil
-		}
-	}
-	return nil, fmt.Errorf("项目未读状态暂时无法读取")
 }

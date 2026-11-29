@@ -7,7 +7,6 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
-	"github.com/zwhu/memlane/app/reading"
 	"github.com/zwhu/memlane/app/settings"
 )
 
@@ -126,8 +125,6 @@ type App struct {
 	settingsController      *settings.Controller
 	settingsCodeBusy        bool
 	trayCache               trayFlyoutCache
-	knowledgeWriter         *reading.ReadWriter
-	unreadAuthEpoch         atomic.Uint64
 	configError             string
 	externalStoreNotice     string
 	externalStorePollPaused bool

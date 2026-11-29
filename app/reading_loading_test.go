@@ -792,8 +792,7 @@ func TestInvalidateReadingUnifiedHooks(t *testing.T) {
 	a.panes["first"], a.panes["alias"], a.panes["second"] = p1, p1, p2
 	newQueue := func() *ProjectQueueState {
 		return &ProjectQueueState{
-			Loading: true, UnreadState: UnreadState{UnreadPreview: []Item{first}, UnreadHasMore: true,
-				ServerUnreadKnown: true, ServerUnreadCount: 4, ServerUnreadStateRev: 7},
+			Loading:   true,
 			Activity:  []overviewEvent{{Key: "event"}},
 			Documents: []Item{first}, PendingDocumentsCount: 1,
 		}
@@ -895,14 +894,13 @@ func TestInvalidateReadingUnifiedHooks(t *testing.T) {
 	checkQueueReset := func(q *ProjectQueueState, version uint64) {
 		t.Helper()
 		if q.Loading || q.Request != version || q.StateVersion != version ||
-			q.UnreadPreview != nil || q.UnreadHasMore || q.ServerUnreadKnown || q.ServerUnreadCount != 0 || q.ServerUnreadStateRev != 0 ||
 			q.Activity != nil || q.Documents != nil || q.PendingDocumentsCount != 0 {
 			t.Fatalf("queue did not reset at generation %d", version)
 		}
 	}
 	checkQueueReset(q1, 1)
 	checkQueueReset(qAlias, 1)
-	if !q2.Loading || q2.Request != 0 || q2.StateVersion != 0 || q2.ServerUnreadCount != 4 || len(q2.Documents) != 1 {
+	if !q2.Loading || q2.Request != 0 || q2.StateVersion != 0 || len(q2.Documents) != 1 {
 		t.Fatal("unrelated queue changed")
 	}
 
@@ -1064,15 +1062,14 @@ func TestReviewFixInvalidateReadingFencesInFlightCallbacks(t *testing.T) {
 			})
 		case "/v1/projects/p1/knowledge":
 			_ = json.NewEncoder(w).Encode(v2ProjectKnowledgeResponse{
-				ProjectID: "p1", DatasetID: "ds-1", TotalFiltered: 1, UnreadCount: 7,
+				ProjectID: "p1", DatasetID: "ds-1", TotalFiltered: 1,
 				Items: []v2KnowledgeItem{
 					{DocID: "revoked-1", DatasetID: "ds-1", ProjectID: "p1", Title: "Secret", PreviewText: "Top Secret", Kind: "knowledge"},
 				},
 			})
 		case "/v1/projects/p1/message-summary":
 			_ = json.NewEncoder(w).Encode(v2MessageSummaryResponse{
-				ProjectID: "p1", DatasetID: "ds-1", UnreadCount: 7,
-				UnreadPreview:         []v2UnreadPreviewItem{{DocID: "revoked-1", Title: "Secret"}},
+				ProjectID: "p1", DatasetID: "ds-1",
 				PendingDocumentsCount: 1,
 			})
 		}
@@ -1091,9 +1088,6 @@ func TestReviewFixInvalidateReadingFencesInFlightCallbacks(t *testing.T) {
 	a.searchAnchor = &anchor
 	a.searchPane = s
 	q := a.projectQueueStateFor(a.access.Directory.Projects[0])
-	q.UnreadPreview = []Item{anchor}
-	q.ServerUnreadKnown = true
-	q.ServerUnreadCount = 5
 	q.Documents = []Item{{ID: "pending-0", Dataset: "ds-1", Kind: "文档"}}
 
 	// Launch concurrent in-flight requests.
@@ -1147,8 +1141,8 @@ checked:
 	if len(s.Items) != 0 || s.HomeAnchor != nil || s.SubagentParent != nil || a.searchAnchor != nil {
 		t.Fatalf("pane leaked state after InvalidateReading: items=%d home=%v sub=%v search=%v", len(s.Items), s.HomeAnchor, s.SubagentParent, a.searchAnchor)
 	}
-	if q.ServerUnreadKnown || q.ServerUnreadCount != 0 || len(q.UnreadPreview) != 0 || len(q.Documents) != 0 {
-		t.Fatalf("queue repopulated after InvalidateReading: known=%v cnt=%d unread=%d docs=%d", q.ServerUnreadKnown, q.ServerUnreadCount, len(q.UnreadPreview), len(q.Documents))
+	if len(q.Documents) != 0 {
+		t.Fatalf("queue repopulated after InvalidateReading: docs=%d", len(q.Documents))
 	}
 }
 
@@ -1156,7 +1150,7 @@ checked:
 //  1. Callbacks ALREADY queued in updates channel before InvalidateReading cannot repopulate
 //     overview activity, DayItems, knowledge, queue, or openSubagentSession.
 //  2. Per-dataset InvalidateReading("ds-1") removes ds-1 DayItems while retaining ds-2.
-//  3. project_queue.go 401 triggers InvalidateReading clearing cached UnreadKnowledge/Documents.
+//  3. project_queue.go 401 triggers InvalidateReading clearing cached documents.
 //  4. loadMoreSubagents clears Subagents/cursor on 401/403 and clears dead cursor on 400 invalid_cursor.
 func TestReviewFixR2InvalidateQueuedCallbacksAndSubagents(t *testing.T) {
 
@@ -1186,8 +1180,7 @@ func TestReviewFixR2InvalidateQueuedCallbacksAndSubagents(t *testing.T) {
 				return
 			}
 			_ = json.NewEncoder(w).Encode(v2MessageSummaryResponse{
-				ProjectID: "p1", DatasetID: "ds-1", UnreadCount: 3, UnreadStateRev: 2,
-				UnreadPreview: []v2UnreadPreviewItem{{DocID: "u-1", Title: "未读 1"}},
+				ProjectID: "p1", DatasetID: "ds-1",
 			})
 		case "/v1/raw-records/session-history":
 			_ = json.NewEncoder(w).Encode(SessionHistoryPage{
@@ -1273,17 +1266,15 @@ drainedQueued:
 		t.Fatalf("queued openSubagentSession callback repopulated revoked subagent after InvalidateReading")
 	}
 
-	// 3. project_queue.go 401 on message-summary must trigger InvalidateReading clearing UnreadKnowledge.
+	// 3. project_queue.go 401 on message-summary must trigger InvalidateReading clearing cached documents.
 	p := a.access.Directory.Projects[0]
 	q := a.projectQueueStateFor(p)
-	q.UnreadPreview = []Item{{ID: "old-u", Dataset: "ds-1", Kind: "知识"}}
-	q.ServerUnreadKnown = true
-	q.ServerUnreadCount = 4
+	q.Documents = []Item{{ID: "old-document", Dataset: "ds-1", Kind: "文档"}}
 	queueStatus.Store(http.StatusUnauthorized)
 	a.loadProjectQueue(q, p)
 	drainReading(t, updates, func() bool { return !q.Loading })
-	if len(q.UnreadPreview) != 0 || q.ServerUnreadKnown || q.ServerUnreadCount != 0 {
-		t.Fatalf("project_queue 401 failed to invalidate cached unread state: known=%v cnt=%d items=%d", q.ServerUnreadKnown, q.ServerUnreadCount, len(q.UnreadPreview))
+	if len(q.Documents) != 0 {
+		t.Fatalf("project_queue 401 failed to invalidate cached documents: %d", len(q.Documents))
 	}
 
 	// 4a. loadMoreSubagents 400 invalid_cursor clears dead cursor.

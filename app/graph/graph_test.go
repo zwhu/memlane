@@ -205,7 +205,7 @@ func (f graphTransport) RoundTrip(req *http.Request) (*http.Response, error) { r
 
 func graphAPI(t *testing.T, handler http.Handler) *api.Client {
 	t.Helper()
-	cfg := api.Config{BaseURL: "http://127.0.0.1", ReadingIdentity: "test-reader"}
+	cfg := api.Config{BaseURL: "http://127.0.0.1"}
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err == nil {
 		_ = listener.Close()
@@ -232,7 +232,7 @@ func TestControllerLoadsAPIAndDropsStaleEpoch(t *testing.T) {
 	client := graphAPI(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		dataset := r.URL.Query().Get("dataset_id")
 		requests <- dataset
-		if r.URL.Path != "/api/graph" || r.URL.Query().Get("project_id") != "p" || r.Header.Get("X-Memlane-Reading-Identity") != "test-reader" {
+		if r.URL.Path != "/api/graph" || r.URL.Query().Get("project_id") != "p" {
 			t.Errorf("unexpected graph request: %s %v", r.URL, r.Header)
 		}
 		fmt.Fprintf(w, `{"ok":true,"dataset_id":%q,"nodes":[{"id":"node"}],"edges":[]}`, dataset)

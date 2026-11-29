@@ -18,11 +18,6 @@ type projectQueueReconciled struct {
 	Activity                []overviewEvent
 	DocumentError           string
 	PendingDocumentsCount   int
-	KnowledgeReadError      string
-	ServerUnreadCount       int
-	ServerUnreadStateRev    int64
-	UnreadHasMore           bool
-	UnreadKnowledge         []Item
 	KnowledgeCatalogVersion string
 }
 
@@ -63,38 +58,8 @@ func reconcileProjectQueueState(p AccessProject, snap projectQueueSnapshot) proj
 	}
 	rec.PendingDocumentsCount = snap.pendingDocumentsCount
 	rec.KnowledgeCatalogVersion = snap.knowledgeVersion
-	if snap.v2SummaryOK {
-		if snap.v2ReadStateErr != "" {
-			rec.KnowledgeReadError = "未读状态暂时无法读取"
-		} else {
-			summary := snap.v2Summary
-			rec.ServerUnreadCount = summary.UnreadCount
-			rec.ServerUnreadStateRev = summary.UnreadStateRev
-			rec.UnreadHasMore = summary.UnreadHasMore || summary.UnreadCount > len(summary.UnreadPreview)
-			rec.UnreadKnowledge = summary.unreadPreviewItems(p.Dataset)
-		}
-	}
-	if snap.gateway {
-		if snap.v2ReadStateErr != "" {
-			rec.KnowledgeReadError = "未读状态暂时无法读取"
-		} else if snap.readingState != nil {
-			rec.ServerUnreadCount = snap.readingState.UnreadCount
-			rec.ServerUnreadStateRev = snap.readingState.StateRev
-			if snap.unreadPage != nil {
-				for _, row := range snap.unreadPage.Items {
-					if row.DatasetID != p.Dataset {
-						continue
-					}
-					if item := unreadCatalogItem(row); item.ID != "" {
-						rec.UnreadKnowledge = append(rec.UnreadKnowledge, item)
-					}
-				}
-			}
-			rec.UnreadHasMore = rec.ServerUnreadCount > len(rec.UnreadKnowledge)
-		}
-		if snap.inbox != nil {
-			rec.KnowledgeCatalogVersion = snap.inbox.CatalogVersion
-		}
+	if snap.gateway && snap.inbox != nil {
+		rec.KnowledgeCatalogVersion = snap.inbox.CatalogVersion
 	}
 	return rec
 }
@@ -183,27 +148,8 @@ func (a *Controller) applyProjectQueueResult(q *ProjectQueueState, p AccessProje
 				q.Documents, q.Offset = nil, 0
 			}
 		}
-		if snap.v2SummaryOK || snap.gateway {
-			q.UnreadState.Error = rec.KnowledgeReadError
-			if rec.KnowledgeReadError == "" &&
-				applyServerUnreadSnapshot(q, rec.ServerUnreadCount, rec.ServerUnreadStateRev, a.knowledgeWriterHasPending(p.ID, p.Dataset)) {
-				q.UnreadHasMore = rec.UnreadHasMore
-				q.UnreadPreview = rec.UnreadKnowledge
-				if len(q.ReadIDs) > 0 {
-					// Pending local marks remain hidden from a racing server preview.
-					filtered := q.UnreadPreview[:0]
-					for _, item := range q.UnreadPreview {
-						if !q.ReadIDs[item.ID] {
-							filtered = append(filtered, item)
-						}
-					}
-					q.UnreadPreview = filtered
-				}
-			}
-			if rec.KnowledgeCatalogVersion != "" {
-				q.KnowledgeCatalogVersion = rec.KnowledgeCatalogVersion
-			}
-
+		if rec.KnowledgeCatalogVersion != "" {
+			q.KnowledgeCatalogVersion = rec.KnowledgeCatalogVersion
 		}
 	}
 	if q.InboxPending > 0 || q.InboxProcessing > 0 || q.CatalogPublishPending > 0 || q.Backlog.active() {
@@ -237,7 +183,7 @@ func (a *Controller) RetryProjectInbox(q *ProjectQueueState, p AccessProject) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		client, err := newAppAPIClient(control, identity)
+		client, err := newAppAPIClient(control)
 		if err == nil {
 			_, err = client.RetryProject(ctx, p.ID)
 		}

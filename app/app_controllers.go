@@ -285,9 +285,9 @@ func desktopProject(p shell.ProjectRef) Project {
 	return Project{ID: p.ID, Name: p.Name, Dataset: p.DatasetID, CodeDataset: p.CodeDatasetID, CodeEnabled: p.CodeEnabled, Path: p.Path}
 }
 
-func newAppAPIClient(control ProjectControlClient, identity string) (*api.Client, error) {
+func newAppAPIClient(control ProjectControlClient) (*api.Client, error) {
 	return api.NewClient(api.Config{
 		BaseURL: control.Config.URL, ManagementTokenFile: control.Config.ManagementTokenFile,
-		ReadingIdentity: identity, HTTPClient: control.HTTP,
+		HTTPClient: control.HTTP,
 	})
 }

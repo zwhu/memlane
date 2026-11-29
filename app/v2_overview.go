@@ -17,8 +17,6 @@ type v2OverviewProjectSummary struct {
 	KnowledgeCount int    `json:"knowledge_count"`
 	RawDocCount    int    `json:"raw_doc_count"`
 	SessionCount   int    `json:"session_count"`
-	UnreadCount    int    `json:"unread_count"`
-	UnreadStateRev int64  `json:"unread_state_rev,omitempty"`
 	CatalogVersion string `json:"catalog_version"`
 }
 
@@ -46,14 +44,7 @@ type v2OverviewBootstrapResponse struct {
 	RecallStartedAt     string                     `json:"recall_started_at"`
 }
 
-func v2IdentityHeaders(readingID string) map[string]string {
-	if readingID == "" {
-		return nil
-	}
-	return map[string]string{v2HeaderReadingIdentity: readingID}
-}
-
-func (c ProjectControlClient) overviewBootstrap(ctx context.Context, readingID string, days, recentLimit, activityLimit, recallLimit int) (v2OverviewBootstrapResponse, error) {
+func (c ProjectControlClient) overviewBootstrap(ctx context.Context, days, recentLimit, activityLimit, recallLimit int) (v2OverviewBootstrapResponse, error) {
 	var out v2OverviewBootstrapResponse
 	q := url.Values{}
 	if days > 0 {
@@ -72,7 +63,7 @@ func (c ProjectControlClient) overviewBootstrap(ctx context.Context, readingID s
 	if enc := q.Encode(); enc != "" {
 		path += "?" + enc
 	}
-	err := c.requestWithHeaders(ctx, "GET", path, v2IdentityHeaders(readingID), nil, &out, 512*1024)
+	err := c.requestWithHeaders(ctx, "GET", path, nil, nil, &out, 512*1024)
 	return out, err
 }
 
@@ -85,7 +76,7 @@ type v2OverviewDayResponse struct {
 	HasMore    bool              `json:"has_more"`
 }
 
-func (c ProjectControlClient) overviewDayV2(ctx context.Context, readingID, day string, limit int, cursor string) (v2OverviewDayResponse, error) {
+func (c ProjectControlClient) overviewDayV2(ctx context.Context, day string, limit int, cursor string) (v2OverviewDayResponse, error) {
 	var out v2OverviewDayResponse
 	q := url.Values{}
 	q.Set("day", day)
@@ -96,7 +87,7 @@ func (c ProjectControlClient) overviewDayV2(ctx context.Context, readingID, day 
 		q.Set("cursor", cursor)
 	}
 	path := "/v1/overview/day?" + q.Encode()
-	err := c.requestWithHeaders(ctx, "GET", path, v2IdentityHeaders(readingID), nil, &out, 512*1024)
+	err := c.requestWithHeaders(ctx, "GET", path, nil, nil, &out, 512*1024)
 	return out, err
 }
 

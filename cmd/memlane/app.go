@@ -14,7 +14,6 @@ import (
 	"strings"
 	"sync"
 	"syscall"
-	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -307,9 +306,6 @@ func runApp(args []string, stderr io.Writer) int {
 			func(ctx context.Context) error {
 				desktop.StopTrayBackgroundPolling()
 				desktop.StopForegroundPolling()
-				if flushErr := desktop.FlushPendingState(2 * time.Second); flushErr != nil {
-					log.Printf("退出前保存客户端状态未完成：%v", flushErr)
-				}
 				return shutdownAppRuntimeOnQuit(
 					ctx,
 					ownsInstance,
@@ -347,9 +343,6 @@ func runApp(args []string, stderr io.Writer) int {
 		mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
 			desktop.StopTrayBackgroundPolling()
 			desktop.StopForegroundPolling()
-			if flushErr := desktop.FlushPendingState(2 * time.Second); flushErr != nil {
-				log.Printf("退出前保存客户端状态未完成：%v", flushErr)
-			}
 			if tray != nil {
 				tray.Destroy()
 			}

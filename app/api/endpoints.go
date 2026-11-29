@@ -39,9 +39,6 @@ func (opts KnowledgePageOptions) query() url.Values {
 		"common_category", opts.CommonCategory, "recall_agent_id", opts.RecallAgentID, "recall_event_id", opts.RecallEventID,
 		"cursor", opts.Cursor, "direction", opts.Direction, "anchor_doc_id", opts.AnchorDocID)
 	setPositive(q, "limit", opts.Limit)
-	if opts.UnreadOnly {
-		q.Set("unread_only", "true")
-	}
 	return q
 }
 
@@ -192,18 +189,6 @@ func (c *Client) RecentSearch(ctx context.Context, limit int) (RecentSearchRespo
 	q := url.Values{}
 	setPositive(q, "limit", limit)
 	return requestValue[RecentSearchResponse](ctx, c, http.MethodGet, "/api/search/recent", q, nil)
-}
-
-func (c *Client) ReadingState(ctx context.Context, projectID string) (ReadingStateResponse, error) {
-	return requestValue[ReadingStateResponse](ctx, c, http.MethodGet, "/api/reading-state", queryStrings("project_id", projectID), nil)
-}
-
-func (c *Client) MarkRead(ctx context.Context, input MarkReadRequest) (MarkReadResponse, error) {
-	return requestValue[MarkReadResponse](ctx, c, http.MethodPost, "/api/reading-state/mark-read", nil, input)
-}
-
-func (c *Client) MarkAllRead(ctx context.Context, input MarkReadRequest) (MarkReadResponse, error) {
-	return requestValue[MarkReadResponse](ctx, c, http.MethodPost, "/api/reading-state/mark-all-read", nil, input)
 }
 
 func (c *Client) Graph(ctx context.Context, projectID, datasetID, filter string) (GraphResponse, error) {

@@ -322,44 +322,6 @@ func TestColdStartOverviewPerformanceBudget(t *testing.T) {
 	}
 }
 
-func TestKnowledgeUnreadToggleKeepsFirstItemVisible(t *testing.T) {
-	a := perfFixture(t)
-	a.navigate("知识", 0)
-	s := a.state()
-	p := a.Config.Projects[0]
-	identity := a.cachedBaseReadingIdentity()
-	if a.access.Queues == nil {
-		a.access.Queues = map[string]*ProjectQueueState{}
-	}
-	for n := range s.Knowledge.Catalog {
-		s.Knowledge.Catalog[n].ServerUnreadKnown = true
-		s.Knowledge.Catalog[n].ServerUnread = n >= 5
-	}
-	a.access.Queues[identity+"/"+p.ID+"/"+p.Dataset] = &ProjectQueueState{
-		UnreadState: UnreadState{ServerUnreadKnown: true, ServerUnreadCount: len(s.Knowledge.Catalog) - 5},
-	}
-	a.reorderKnowledge(s)
-	tt := ui.NewTester(a.View, 1200, 820)
-	tt.Frame()
-
-	for _, unread := range []bool{true, false} {
-		s.Knowledge.UnreadOnly = unread
-		a.reorderKnowledge(s)
-		tt.Frame()
-		tt.Frame()
-		if len(s.Items) == 0 {
-			t.Fatalf("unread=%v produced empty list", unread)
-		}
-		if s.ListScroll.Y > 1 {
-			t.Fatalf("unread=%v left list scrolled down: scrollY=%v", unread, s.ListScroll.Y)
-		}
-		first, _ := s.WidgetList.Visible()
-		if first != 0 {
-			t.Fatalf("unread=%v top visible row=%d, expected 0", unread, first)
-		}
-	}
-}
-
 func TestSwitchProjectToOverviewIsPaintOnlyAndZeroTitleStorm(t *testing.T) {
 	a := overviewFixture(t)
 	now := time.Now()
@@ -565,7 +527,6 @@ func TestScale50kDesktopSLABudgets(t *testing.T) {
 			DatasetID:      ds,
 			KnowledgeCount: kCount,
 			RawDocCount:    1250,
-			UnreadCount:    (i + 1) * 3,
 			CatalogVersion: "cv-50k-1",
 		})
 	}
@@ -586,7 +547,6 @@ func TestScale50kDesktopSLABudgets(t *testing.T) {
 			LessonType:       "convention",
 			SessionID:        fmt.Sprintf("codex_s50k-%d", i),
 			RecallCount:      int64(i % 9),
-			IsUnread:         i < 3,
 			PreviewText:      fmt.Sprintf("`app/v2_client.go` 第 %d 条 50k 规模零正文预览摘要。", i),
 			PreviewTruncated: true,
 		})
@@ -627,7 +587,6 @@ func TestScale50kDesktopSLABudgets(t *testing.T) {
 				APIVersions: []string{"v1"}, ReadingContract: readingContract,
 				Features: []string{
 					v2FeatureCatalogIndex,
-					v2FeatureReadingState,
 					v2FeatureLocalBodyFastpath,
 					v2FeatureOverview,
 					v2FeatureKnowledgeCursor,
@@ -673,7 +632,6 @@ func TestScale50kDesktopSLABudgets(t *testing.T) {
 				CatalogVersion: "cv-50k-1",
 				Sort:           "date",
 				TotalFiltered:  36000,
-				UnreadCount:    3,
 				CategoryCounts: map[string]int{"踩坑经验": 20000, "项目约定": 16000},
 				Items:          items,
 				NextCursor:     fmt.Sprintf("p50k-%d", pageIdx+1),
@@ -724,16 +682,12 @@ func TestScale50kDesktopSLABudgets(t *testing.T) {
 					Label:   "50k 原始会话详情",
 				},
 			})
-		case r.URL.Path == "/v1/reading-state/mark-read":
-			_ = json.NewEncoder(w).Encode(v2ReadingStateMarkReadResponse{ScopeHash: "s1", Marked: 1, UnreadCount: 2, ReadHorizonAtNS: now.UTC().Format(time.RFC3339Nano)})
-		case r.URL.Path == "/v1/provenance/backfill-legacy-dates":
 			_ = json.NewEncoder(w).Encode(v2ProvenanceBackfillResponse{Status: "absent"})
 		case strings.HasPrefix(r.URL.Path, "/v1/projects/") && strings.HasSuffix(r.URL.Path, "/message-summary"):
 			_ = json.NewEncoder(w).Encode(v2MessageSummaryResponse{
 				ProjectID:               "p-50k-0",
 				DatasetID:               "ds-50k-0",
 				KnowledgeCatalogVersion: "cv-50k-1",
-				UnreadCount:             3,
 			})
 		case r.URL.Path == "/v1/user-profiles":
 			_ = json.NewEncoder(w).Encode(userProfilesDirectory{

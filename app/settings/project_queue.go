@@ -8,10 +8,7 @@ import (
 	"github.com/zwhu/memlane/app/api"
 )
 
-type UnreadState = api.UnreadScopeStateOf[Item]
-
 type ProjectQueueState struct {
-	UnreadState
 	InboxPending          int
 	InboxProcessing       int
 	InboxFailed           int
@@ -23,13 +20,13 @@ type ProjectQueueState struct {
 	CatalogPublishError   string
 	CatalogPublishErrorAt string
 	FilteredCount         int
-	RecentFiltered      []api.CaptureFilterEvent
-	ShowFailureTech     bool
-	ShowFilteredDetails bool
-	inboxLoaded         bool
-	InboxRetryBusy      bool
-	InboxRetryError     string
-	inboxRevision       uint64
+	RecentFiltered        []api.CaptureFilterEvent
+	ShowFailureTech       bool
+	ShowFilteredDetails   bool
+	inboxLoaded           bool
+	InboxRetryBusy        bool
+	InboxRetryError       string
+	inboxRevision         uint64
 
 	KnowledgeCatalogVersion string
 
@@ -142,14 +139,11 @@ type projectQueueFetchInput struct {
 type projectQueueSnapshot struct {
 	setupOnly             bool
 	gateway               bool
-	readingState          *api.ReadingStateView
-	unreadPage            *api.KnowledgePage
 	inbox                 *api.ProjectView
 	authDenied            bool
 	v2Summary             ProjectMessageSummary
 	v2SummaryOK           bool
 	summaryBacklogErr     string
-	v2ReadStateErr        string
 	pendingDocumentsCount int
 	knowledgeVersion      string
 	documentErr           error
@@ -202,19 +196,8 @@ func resetProjectQueue(q *ProjectQueueState) {
 	}
 	q.Request++
 	q.Loading = false
-	q.UnreadState = UnreadState{}
 	q.Activity = nil
 	q.Documents = nil
 	q.PendingDocumentsCount = 0
 	q.StateVersion++
-}
-
-func (q *ProjectQueueState) UnreadCount() int {
-	if q.UnreadState.Error != "" {
-		return 0
-	}
-	if q.ServerUnreadKnown {
-		return max(0, q.ServerUnreadCount)
-	}
-	return 0
 }

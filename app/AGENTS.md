@@ -12,7 +12,7 @@
 - **唯一色彩令牌源**：严禁在 `app/` 直接写 `ui.Hex` / `ui.RGBA`（`brand_icons/` 除外），全部复用 `kit/ui.Tokens`：
   - 浅色：`Bg #FFFFFF`、`Sidebar #F4F4F6`、`Fill1 #F5F5F7`、`Fill2 #EDEDF0`、`Border #E6E6EA`、`Text1 #1B1B1F`、`Text2 #55585F`、`Text3 #7A7D85`、`Accent #5E6AD2`。
   - 深色：`Bg #1C1C1F`、`Sidebar/BgElevated #242428`、`Fill1 #26262A`、`Fill2 #2D2D32`、`Border #2E2E33`、`Text1 #EDEDF0`、`Text2 #A8A9B0`、`Text3 #808189`、`Accent #7C86E8`。
-- **颜色只承载含义**：中性灰阶为主 + 单一 `Accent`（仅用于选中态、主按钮、链接、未读点、进行中状态与热力图阶梯）；分类标签一律中性灰（`Fill2 + Text2`），严禁按分类配色；状态色（`OK`/`Warning`/`Danger`）只表状态；仅 Agent 品牌图标保留品牌色。
+- **颜色只承载含义**：中性灰阶为主 + 单一 `Accent`（仅用于选中态、主按钮、链接、进行中状态与热力图阶梯）；分类标签一律中性灰（`Fill2 + Text2`），严禁按分类配色；状态色（`OK`/`Warning`/`Danger`）只表状态；仅 Agent 品牌图标保留品牌色。
 - **克制装饰**：禁止高饱和霓虹色与装饰性重阴影卡片。
 - **分级留白节奏**：按容器层级使用 `kit/ui` 留白令牌（`PageInset=32`、`PageTopInset=24`、`PaneInset=24`、`ModuleInset=16`、`SectionGap=24`、`ControlGap=16`、`ListItemInset=8`、`GroupWrap Gap=32`），区块间留白明确大于区块内间距。
 

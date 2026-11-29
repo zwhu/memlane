@@ -12,7 +12,7 @@ import (
 	"modernc.org/sqlite"
 )
 
-const SchemaVersion = 7
+const SchemaVersion = 8
 const utcNSLayout = "2006-01-02T15:04:05.000000000Z"
 const utcMicroLayout = "2006-01-02T15:04:05.000000+00:00"
 
@@ -37,7 +37,7 @@ CREATE TABLE IF NOT EXISTS schema_meta (
 );
 `
 
-const schemaDDL = schemaMetaDDL + registryDDL + provenanceDDL + recallDDL + readingDDL +
+const schemaDDL = schemaMetaDDL + registryDDL + provenanceDDL + recallDDL +
 	captureDDL + driftDDL + generationDDL + profilesToolgraphDDL + catalogDDL + captureFilterDDL
 
 func OpenStore(path string) (*Store, error) {
@@ -133,11 +133,6 @@ func ParseUTCMicro(s string) (time.Time, bool) {
 		return time.Time{}, false
 	}
 	return t.UTC(), true
-}
-
-func IsValidUTCNS(s string) bool {
-	t, err := time.Parse(utcNSLayout, s)
-	return err == nil && t.Year() > 0 && FormatUTCNS(t) == s
 }
 
 func boolToInt(b bool) int {

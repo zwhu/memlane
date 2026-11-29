@@ -15,8 +15,6 @@ import (
 	"time"
 )
 
-const migrationNS = "2026-11-01T01:02:03.123456789Z"
-
 var excludedLegacyFiles = []string{"backlog/jobs.json", "incremental-processing.json", "cold-pending-watch.json", "catalog-index.sqlite3"}
 
 func TestImportLegacyShadowClone(t *testing.T) {
@@ -65,7 +63,7 @@ func assertMigration(t *testing.T, dir, target string, names []string) *Migratio
 	r, err := ImportLegacyDailyStore(dir, target)
 	must(t, err)
 	if r.AlreadyMigrated || !r.InvariantsVerified || r.LegacyDir != dir || r.TargetPath != target ||
-		r.OwnerMarkerPath != filepath.Join(dir, V2OwnerMarkerName) || len(r.Counts) != 27 {
+		r.OwnerMarkerPath != filepath.Join(dir, V2OwnerMarkerName) || len(r.Counts) != len(legacyCountQueries) {
 		t.Fatalf("unexpected report: %+v", r)
 	}
 	if !strings.HasPrefix(filepath.Base(r.BackupDir), "migration-backup-") {
@@ -82,7 +80,8 @@ func assertMigration(t *testing.T, dir, target string, names []string) *Migratio
 	}
 	markerData := readMigrationFiles(t, dir, []string{V2OwnerMarkerName})[V2OwnerMarkerName]
 	must(t, json.Unmarshal(markerData, &marker))
-	if marker.SchemaVersion != SchemaVersion || marker.Target != target || marker.Backup != r.BackupDir || !IsValidUTCNS(marker.MigratedAt) {
+	migratedAt, err := time.Parse(utcNSLayout, marker.MigratedAt)
+	if marker.SchemaVersion != SchemaVersion || marker.Target != target || marker.Backup != r.BackupDir || err != nil || FormatUTCNS(migratedAt) != marker.MigratedAt {
 		t.Fatalf("unexpected marker: %+v", marker)
 	}
 	for name, data := range before {
@@ -201,8 +200,7 @@ func TestImportLegacyDailyStore(t *testing.T) {
 	for _, name := range excludedLegacyFiles {
 		writeLegacyJSON(t, dir, name, "excluded bytes "+name)
 	}
-	hash := KnowledgeReadScopeHash("identity/", "p", "d")
-	legacySQLiteHarness(t, dir, hash)
+	legacySQLiteHarness(t, dir)
 	names := append(legacySnapshotNames(), excludedLegacyFiles...)
 	makeLegacyReadOnly(t, dir, names)
 	target := filepath.Join(dir, "target #1.sqlite3")
@@ -239,8 +237,6 @@ func TestImportLegacyDailyStore(t *testing.T) {
 		{`SELECT auto_capture || ':' || auto_capture_version FROM projects WHERE id='off'`, "0:4"},
 		{`SELECT retired_at || ':' || json_extract(extra_json,'$.project_policies.p') FROM agents WHERE id='old'`, "123:read"},
 		{`SELECT access || ':' || revision || ':' || json_extract(extra_json,'$.enrollments.agent.status') FROM defaults`, "read:7:ready"},
-		{`SELECT enabled_at_ns || ':' || read_horizon_at_ns || ':' || horizon_max_rowid || ':' || state_rev || ':' || is_auto_baseline || ':' || legacy_file_sha256 || ':' || legacy_mtime_ns || ':' || updated_at FROM ui_read_scopes`,
-			migrationNS + ":" + migrationNS + ":20:4:1:checksum:123:legacy-update"},
 		{`SELECT source_qa_ids_json || ':' || sync_seq || ':' || first_source_date || ':' || source_date_status FROM document_provenance`, `["qa"]:18:2026-01-01:linked_qa`},
 		{`SELECT entry_id IS NULL AND baseline_count IS NULL FROM capture_receipts`, "1"},
 		{`SELECT last_recalled_at IS NULL FROM recall_doc_counts`, "1"},
@@ -317,7 +313,7 @@ func writeLegacyJSON(t *testing.T, dir, name, data string) {
 	must(t, os.WriteFile(filepath.Join(dir, name), []byte(data), 0o600))
 }
 
-func legacySQLiteHarness(t *testing.T, dir, hash string) {
+func legacySQLiteHarness(t *testing.T, dir string) {
 	t.Helper()
 	registry := filepath.Join(dir, "project-registry.json")
 	mtime := time.Unix(100, 0)
@@ -342,9 +338,6 @@ func legacySQLiteHarness(t *testing.T, dir, hash string) {
 			INSERT INTO recall_hit VALUES('agent','event','d','doc');
 			INSERT INTO recall_doc_counts VALUES('d','doc',1,1,0,NULL,9);
 			INSERT INTO recall_query_stats VALUES('automatic',2,1,1,1,NULL);`},
-		{"ui-reading-state.sqlite3", readingDDL, fmt.Sprintf(`
-			INSERT INTO ui_read_scopes VALUES('%s','p','d',1,'%s','%s',20,4,1,'checksum',123,'legacy-update');
-			INSERT INTO ui_read_items VALUES('%s','doc',0,'legacy-update');`, hash, migrationNS, migrationNS, hash)},
 		{"capture-receipts.sqlite3", captureDDL, `INSERT INTO capture_receipts VALUES('capture','u','d','s','m','digest','qa',NULL,NULL,'pending','when');`},
 		{"session-drift.sqlite3", driftDDL,
 			`INSERT INTO session_project_hits VALUES('d','s','p',1,2,3,'when');

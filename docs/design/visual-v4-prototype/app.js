@@ -79,7 +79,6 @@
     project: "memlane",
     tab: 0,
     cat: "",
-    unreadOnly: false,
     sort: "time",
     recall: null,
     selected: {},
@@ -104,7 +103,6 @@
     commonMemories: deepClone(D.commonMemories || []),
     graphData: deepClone(D.graphData || {}),
   };
-  const unreadCount = p => state.memories.filter(m => m.project === p && m.unread).length;
 
   function getAllProjectAlerts() {
     const res = [];
@@ -394,8 +392,7 @@
     }).join("");
     $("#navProjects").innerHTML = D.projects.map(p => {
       const on = state.page === "project" && state.project === p.id;
-      const n = unreadCount(p.id);
-      return `<button class="nav-item ${on ? "on" : ""}" data-nav="project" data-project="${p.id}" title="${esc(p.path)}"><span class="ico">${icon("folder", on)}</span><span class="label">${esc(p.name)}</span>${n ? `<span class="badge" data-unread="${p.id}" title="${n} 条未读记忆，点击查看">${n}</span>` : ""}</button>`;
+      return `<button class="nav-item ${on ? "on" : ""}" data-nav="project" data-project="${p.id}" title="${esc(p.path)}"><span class="ico">${icon("folder", on)}</span><span class="label">${esc(p.name)}</span></button>`;
     }).join("");
 
     const settingsBtn = $("#navSettings");
@@ -403,18 +400,14 @@
     settingsBtn.classList.toggle("on", settingsOn);
     $("#settingsIco").innerHTML = icon("settings", settingsOn);
 
-    $$(".nav-item").forEach(b => b.onclick = e => {
+    $$(".nav-item").forEach(b => b.onclick = () => {
       const nav = b.dataset.nav;
-      if (e.target.dataset.unread) {
-        state.unreadOnly = true; state.cat = ""; state.recall = null;
-        return go("project", { project: e.target.dataset.unread, tab: 0, force: true });
-      }
       if (nav === "overview") go("overview");
       else if (nav === "common") go("common");
       else if (nav === "profile") go("profile");
       else if (nav === "settings") go("settings");
       else if (nav === "project") {
-        state.unreadOnly = false; state.recall = null; state.cat = "";
+        state.recall = null; state.cat = "";
         go("project", { project: b.dataset.project, tab: 0 });
       }
     });
@@ -626,7 +619,7 @@
   }
   const rowHTML = (m, i) => `<button class="row" style="--i:${i}" data-open="${m.id}">${logo(m.agent, 22)}
       <span class="body"><span class="t">${fmt(m.body)}</span>
-      <span class="m">${m.unread ? '<span class="unread" title="未读"></span>' : ""}<span>${esc(m.project)}</span>${recallTag(m.recall)}<span class="chip">${esc(m.cat)}</span><span>${esc(m.date)}</span></span></span>
+      <span class="m"><span>${esc(m.project)}</span>${recallTag(m.recall)}<span class="chip">${esc(m.cat)}</span><span>${esc(m.date)}</span></span></span>
       <span class="chev">${icon("chev")}</span></button>`;
   function actHTML() {
     const list = state.actTab ? D.searches : state.activity;
@@ -644,7 +637,6 @@
     let list = state.memories.filter(m => m.project === state.project);
     if (state.recall) list = list.filter(m => state.recall.includes(m.id));
     if (state.cat) list = list.filter(m => m.cat === state.cat);
-    if (state.unreadOnly) list = list.filter(m => m.unread);
     if (state.sort === "recall") list = list.slice().sort((a, b) => b.recall - a.recall);
     return list;
   }
@@ -652,7 +644,6 @@
     const sortLabel = state.sort === "time" ? "按时间" : "按召回次数";
     return `<div class="toolbar">
       <div class="dd"><button class="dd-btn ${state.cat ? "active" : ""}" id="catBtn"><span class="k">分类</span>${esc(state.cat || "全部")}${icon("down")}</button></div>
-      <button class="switch ${state.unreadOnly ? "on" : ""}" id="unreadSw" role="switch" aria-checked="${state.unreadOnly}"><span class="track"><span class="knob"></span></span>仅未读</button>
       <span class="spacer"></span>
       ${compact ? "" : `<span class="meta">${filtered().length} 条</span>`}
       <div class="dd"><button class="dd-btn" id="sortBtn">${sortLabel}${icon("down")}</button></div>
@@ -694,7 +685,7 @@
   }
   const itemHTML = (m, i, on) => `<button class="item ${on ? "on" : ""}" style="--i:${i}" data-sel="${m.id}">
       <span class="s">${fmt(m.body)}</span>
-      <span class="m">${m.unread ? '<span class="unread"></span>' : ""}${logo(m.agent, 16)}${recallTag(m.recall)}<span class="chip">${esc(m.cat)}</span><span class="r">${esc(m.date)}</span></span></button>`;
+      <span class="m">${logo(m.agent, 16)}${recallTag(m.recall)}<span class="chip">${esc(m.cat)}</span><span class="r">${esc(m.date)}</span></span></button>`;
   function detailHTML(m) {
     const a = D.agents[m.agent];
     return `<article class="detail">
@@ -1017,13 +1008,6 @@
     }
   }
 
-  function markRead(m) {
-    if (!m.unread) return;
-    m.unread = false;
-    $$(`[data-sel="${m.id}"] .unread, [data-open="${m.id}"] .unread`).forEach(x => x.remove());
-    renderNav();
-  }
-
   /* ---------- 绑定 ---------- */
   function rerenderProject() { render(false); restagger($("#items")); }
   function bind() {
@@ -1081,7 +1065,7 @@
 
     const catBtn = $("#catBtn", main);
     if (catBtn) {
-      const base = state.memories.filter(m => m.project === state.project && (!state.recall || state.recall.includes(m.id)) && (!state.unreadOnly || m.unread));
+      const base = state.memories.filter(m => m.project === state.project && (!state.recall || state.recall.includes(m.id)));
       catBtn.onclick = () => UI.openMenu(catBtn, [
         { v: "", label: "全部", n: base.length, on: !state.cat },
         "-",
@@ -1091,11 +1075,6 @@
         { v: "time", label: "按时间", on: state.sort === "time" },
         { v: "recall", label: "按召回次数", on: state.sort === "recall" },
       ], v => { state.sort = v; rerenderProject(); }, { align: "right", minWidth: 164 });
-      $("#unreadSw", main).onclick = () => {
-        state.unreadOnly = !state.unreadOnly;
-        $("#unreadSw", main).classList.toggle("on", state.unreadOnly);
-        setTimeout(rerenderProject, reduce.checked ? 0 : 160);
-      };
     }
 
     const cr = $("#clearRecall", main); if (cr) cr.onclick = () => { state.recall = null; rerenderProject(); };
@@ -1121,7 +1100,7 @@
     $$("[data-recall]").forEach(ev => ev.onclick = e => {
       if (e.target.closest(".more")) return;
       const a = state.activity[+ev.dataset.recall];
-      state.recall = a.hits; state.cat = ""; state.unreadOnly = false;
+      state.recall = a.hits; state.cat = "";
       go("project", { project: a.project, tab: 0, force: true });
     });
     $$(".ev .more").forEach(b => b.onclick = () => {
@@ -1140,8 +1119,7 @@
     const m = state.memories.find(x => x.id === id);
     if (!m) return;
     state.selected[m.project] = id;
-    markRead(m);
-    state.recall = null; state.cat = ""; state.unreadOnly = false;
+    state.recall = null; state.cat = "";
     go("project", { project: m.project, tab: 0, force: true });
   }
 
@@ -1165,7 +1143,7 @@
     if (!m) return;
     state.selected[m.project] = id;
     $$("[data-sel]").forEach(it => it.classList.toggle("on", it.dataset.sel === id));
-    markRead(m); placeSel();
+    placeSel();
     const doc = $("#doc");
     if (doc) { doc.innerHTML = `<div class="doc-enter">${detailHTML(m)}</div>`; doc.scrollTop = 0; }
   }
@@ -1235,14 +1213,13 @@
   $("#simulate").onclick = () => {
     if (busy) return; busy = true;
     const [project, agent, cat, body] = incoming[inc++ % incoming.length];
-    const m = { id: "n" + Date.now(), project, agent, cat, body, recall: 0, date: "刚刚", unread: true, source: "来源会话 · 刚刚", rule: "新入库的记忆。" };
+    const m = { id: "n" + Date.now(), project, agent, cat, body, recall: 0, date: "刚刚", source: "来源会话 · 刚刚", rule: "新入库的记忆。" };
     state.activity.unshift({ state: "run", title: "正在提炼", meta: `${project} · 提炼中`, time: "现在" });
     if (state.page === "overview" && !state.actTab) { $("#actList").innerHTML = actHTML(); bindAct(); }
     setTimeout(() => {
       state.activity[0] = { state: "ok", title: "提炼完成", meta: `${project} · 1 条记忆`, time: "现在" };
       state.memories.unshift(m); state.todayExtra++;
       notifyExternalStateChange({ rerender: false });
-      const badge = $(`[data-unread="${project}"]`); if (badge) badge.classList.add("bump");
       if (state.page === "overview") {
         if (!state.actTab) { $("#actList").innerHTML = actHTML(); bindAct(); }
         if (!state.day) {

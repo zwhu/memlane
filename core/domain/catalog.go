@@ -25,18 +25,17 @@ CREATE TABLE IF NOT EXISTS catalog_docs (
  lesson_type TEXT NOT NULL DEFAULT '', state_key TEXT NOT NULL DEFAULT '', category TEXT NOT NULL DEFAULT '',
  session_id TEXT NOT NULL DEFAULT '', doc_name TEXT NOT NULL DEFAULT '', doc_label TEXT NOT NULL DEFAULT '',
  raw_data_location TEXT NOT NULL DEFAULT '', content_hash TEXT NOT NULL DEFAULT '', created_at_raw TEXT NOT NULL DEFAULT '',
- created_at_ns TEXT NOT NULL DEFAULT '', created_at_invalid INTEGER NOT NULL DEFAULT 0 CHECK(created_at_invalid IN (0,1)),
+ created_at_ns TEXT NOT NULL DEFAULT '',
  updated_at_ns TEXT NOT NULL DEFAULT '', effective_date TEXT NOT NULL DEFAULT '', effective_date_source TEXT NOT NULL DEFAULT '',
  day_desc_key INTEGER NOT NULL DEFAULT 0, sort_ts_desc_key INTEGER NOT NULL DEFAULT 0, recall_count INTEGER NOT NULL DEFAULT 0,
  recall_desc_key INTEGER NOT NULL DEFAULT 0, pipeline_status TEXT NOT NULL DEFAULT '', source_updated_at TEXT NOT NULL DEFAULT '',
- doc_seq INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(dataset_id,doc_id)
+ PRIMARY KEY(dataset_id,doc_id)
 );
 CREATE INDEX IF NOT EXISTS idx_catalog_docs_knowledge_page ON catalog_docs(dataset_id,kind,day_desc_key,doc_id);
 CREATE INDEX IF NOT EXISTS idx_catalog_docs_knowledge_page_ts ON catalog_docs(dataset_id,kind,day_desc_key,sort_ts_desc_key,doc_id);
 CREATE INDEX IF NOT EXISTS idx_catalog_docs_knowledge_recall ON catalog_docs(dataset_id,kind,recall_desc_key,day_desc_key,doc_id);
 CREATE INDEX IF NOT EXISTS idx_catalog_docs_common_page ON catalog_docs(dataset_id,kind,common_category,sort_ts_desc_key,doc_id);
 CREATE INDEX IF NOT EXISTS idx_catalog_docs_raw_page ON catalog_docs(dataset_id,kind,sort_ts_desc_key,doc_id);
-CREATE INDEX IF NOT EXISTS idx_catalog_docs_unread ON catalog_docs(dataset_id,is_knowledge,created_at_invalid,created_at_ns,doc_id);
 CREATE TABLE IF NOT EXISTS catalog_sessions (
  dataset_id TEXT NOT NULL, user_id TEXT NOT NULL DEFAULT '', session_id TEXT NOT NULL,
  agent_id TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT '', started_at TEXT NOT NULL DEFAULT '',
@@ -113,7 +112,6 @@ type CatalogDoc struct {
 	ContentHash         string
 	CreatedAtRaw        string
 	CreatedAtNS         string
-	CreatedAtInvalid    bool
 	UpdatedAtNS         string
 	EffectiveDate       string
 	EffectiveDateSource string
@@ -123,20 +121,19 @@ type CatalogDoc struct {
 	RecallDescKey       int64
 	PipelineStatus      string
 	SourceUpdatedAt     string
-	DocSeq              int64
 }
 
 const catalogDocColumns = `dataset_id, doc_id, kind, is_knowledge, common_category, lesson_type,
 		state_key, category, session_id, doc_name, doc_label, raw_data_location, content_hash,
-		created_at_raw, created_at_ns, created_at_invalid, updated_at_ns, effective_date, effective_date_source, day_desc_key,
-		sort_ts_desc_key, recall_count, recall_desc_key, pipeline_status, source_updated_at, doc_seq`
+		created_at_raw, created_at_ns, updated_at_ns, effective_date, effective_date_source, day_desc_key,
+		sort_ts_desc_key, recall_count, recall_desc_key, pipeline_status, source_updated_at`
 
 func scanCatalogDoc(row scanner) (CatalogDoc, error) {
 	var p CatalogDoc
 	err := row.Scan(&p.DatasetID, &p.DocID, &p.Kind, &p.IsKnowledge, &p.CommonCategory, &p.LessonType,
 		&p.StateKey, &p.Category, &p.SessionID, &p.DocName, &p.DocLabel, &p.RawDataLocation, &p.ContentHash,
-		&p.CreatedAtRaw, &p.CreatedAtNS, &p.CreatedAtInvalid, &p.UpdatedAtNS, &p.EffectiveDate, &p.EffectiveDateSource, &p.DayDescKey,
-		&p.SortTSDescKey, &p.RecallCount, &p.RecallDescKey, &p.PipelineStatus, &p.SourceUpdatedAt, &p.DocSeq)
+		&p.CreatedAtRaw, &p.CreatedAtNS, &p.UpdatedAtNS, &p.EffectiveDate, &p.EffectiveDateSource, &p.DayDescKey,
+		&p.SortTSDescKey, &p.RecallCount, &p.RecallDescKey, &p.PipelineStatus, &p.SourceUpdatedAt)
 	return p, rowError(err)
 }
 
@@ -146,20 +143,19 @@ func (s *Store) UpsertCatalogDoc(ctx context.Context, p CatalogDoc) error {
 	}
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
 		return execSQL(ctx, tx, `INSERT INTO catalog_docs (cognee_rowid, `+catalogDocColumns+`)
-			VALUES(0,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(dataset_id,doc_id) DO UPDATE SET
+			VALUES(0,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(dataset_id,doc_id) DO UPDATE SET
 			cognee_rowid=0, kind=excluded.kind, is_knowledge=excluded.is_knowledge,
 			common_category=excluded.common_category, lesson_type=excluded.lesson_type, state_key=excluded.state_key,
 			category=excluded.category, session_id=excluded.session_id, doc_name=excluded.doc_name,
 			doc_label=excluded.doc_label, raw_data_location=excluded.raw_data_location, content_hash=excluded.content_hash,
-			created_at_raw=excluded.created_at_raw, created_at_ns=excluded.created_at_ns, created_at_invalid=excluded.created_at_invalid,
+			created_at_raw=excluded.created_at_raw, created_at_ns=excluded.created_at_ns,
 			updated_at_ns=excluded.updated_at_ns, effective_date=excluded.effective_date, effective_date_source=excluded.effective_date_source,
 			day_desc_key=excluded.day_desc_key, sort_ts_desc_key=excluded.sort_ts_desc_key, recall_count=excluded.recall_count,
-			recall_desc_key=excluded.recall_desc_key, pipeline_status=excluded.pipeline_status, source_updated_at=excluded.source_updated_at,
-			doc_seq=excluded.doc_seq`,
+			recall_desc_key=excluded.recall_desc_key, pipeline_status=excluded.pipeline_status, source_updated_at=excluded.source_updated_at`,
 			p.DatasetID, p.DocID, p.Kind, boolToInt(p.IsKnowledge), p.CommonCategory, p.LessonType,
 			p.StateKey, p.Category, p.SessionID, p.DocName, p.DocLabel, p.RawDataLocation, p.ContentHash,
-			p.CreatedAtRaw, p.CreatedAtNS, boolToInt(p.CreatedAtInvalid), p.UpdatedAtNS, p.EffectiveDate, p.EffectiveDateSource, p.DayDescKey,
-			p.SortTSDescKey, p.RecallCount, p.RecallDescKey, p.PipelineStatus, p.SourceUpdatedAt, p.DocSeq)
+			p.CreatedAtRaw, p.CreatedAtNS, p.UpdatedAtNS, p.EffectiveDate, p.EffectiveDateSource, p.DayDescKey,
+			p.SortTSDescKey, p.RecallCount, p.RecallDescKey, p.PipelineStatus, p.SourceUpdatedAt)
 	})
 }
 

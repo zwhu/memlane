@@ -53,7 +53,6 @@ async function runDefault(baseUrl, out) {
   await open("theme=dark&page=overview"); await win("overview-dark");
   await open("theme=light&page=project"); await win("three-light");
   await page.click("#catBtn"); await page.waitForTimeout(500); await win("three-menu"); await page.mouse.click(5, 5);
-  await page.click("#unreadSw"); await page.waitForTimeout(900); await win("three-unread");
   await open("theme=dark&page=project"); await win("three-dark");
   await open("theme=light&page=overview");
   await page.click("[data-recall]"); await page.waitForTimeout(1000); await win("three-recall");
@@ -150,12 +149,11 @@ async function runRound2(baseUrl, out) {
     }
   };
 
-  // Verify the project row keeps its unread count and reminders stay accessible from the menu bar.
-  await check("sidebar-unread-and-menubar-alert-jump", async () => {
+  // Verify project reminders stay accessible from the menu bar.
+  await check("menubar-project-alert-jump", async () => {
     for (const theme of ["light", "dark"]) {
       await open(`theme=${theme}&page=overview`, 500);
       const projectRow = page.locator('#navProjects [data-project="memlane"]');
-      assert.strictEqual(await projectRow.locator('[data-unread="memlane"]').count(), 1);
       assert.strictEqual(await projectRow.locator(".proj-alert-dot").count(), 0);
     }
 

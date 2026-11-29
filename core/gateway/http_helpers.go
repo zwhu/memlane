@@ -281,11 +281,3 @@ func readRows[T any](ctx context.Context, db sqlRead, query string, args []any, 
 	}
 	return result, rows.Err()
 }
-
-func readingIdentity(r *http.Request) string {
-	value := strings.TrimSpace(r.Header.Get("X-Memlane-Reading-Identity"))
-	if value == "" {
-		value = strings.TrimSpace(r.URL.Query().Get("reading_identity"))
-	}
-	return value
-}

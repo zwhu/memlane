@@ -8,20 +8,18 @@ import (
 )
 
 type projectReadingState struct {
-	MenuOpen, InfoOpen   bool
-	SidebarMenuOpen      bool
-	SidebarProject       string
-	UnreadPopoverOpen    bool
-	UnreadPopoverProject string
-	InfoKey              string
-	Expanded             map[string]bool
-	Copied               string
-	CopyUntil            time.Time
-	InfoScroll           ui.ScrollState
-	DeleteTarget         *Item
-	DeleteBusy           bool
-	DeleteError          string
-	DeleteGeneration     uint64
+	MenuOpen, InfoOpen bool
+	SidebarMenuOpen    bool
+	SidebarProject     string
+	InfoKey            string
+	Expanded           map[string]bool
+	Copied             string
+	CopyUntil          time.Time
+	InfoScroll         ui.ScrollState
+	DeleteTarget       *Item
+	DeleteBusy         bool
+	DeleteError        string
+	DeleteGeneration   uint64
 }
 type readingLocation struct {
 	Page, Kind, ProjectID string

@@ -36,15 +36,13 @@ func (a *App) appendKnowledgeBatch(s *pane) {
 			sortParam = "recall"
 		}
 		categoryFilter := s.Knowledge.CategoryFilter
-		unreadOnly := s.Knowledge.UnreadOnly
 		recallAgentID := s.Knowledge.RecallAgentID
 		recallEventID := s.Knowledge.RecallEventID
-		readingID, _ := readingIdentity(Client{Config: a.Client.Config})
 		recallStartedAt := a.overviewState.V2RecallStartedAt
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			resp, err := control.listKnowledgePage(ctx, readingID, p.ID, sortParam, categoryFilter, unreadOnly, recallAgentID, recallEventID, knowledgeBatch, opts)
+			resp, err := control.listKnowledgePage(ctx, p.ID, sortParam, categoryFilter, recallAgentID, recallEventID, knowledgeBatch, opts)
 			a.Update(func() {
 				if epoch != a.epoch || authEpoch != a.authEpoch || request != s.request || !a.syncReadingIdentity() {
 					return
@@ -115,15 +113,13 @@ func (a *App) prependKnowledgeBatchWithReveal(s *pane, centerJunction bool) {
 		sortParam = "recall"
 	}
 	categoryFilter := s.Knowledge.CategoryFilter
-	unreadOnly := s.Knowledge.UnreadOnly
 	recallAgentID := s.Knowledge.RecallAgentID
 	recallEventID := s.Knowledge.RecallEventID
-	readingID, _ := readingIdentity(Client{Config: a.Client.Config})
 	recallStartedAt := a.overviewState.V2RecallStartedAt
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		resp, err := control.listKnowledgePage(ctx, readingID, p.ID, sortParam, categoryFilter, unreadOnly, recallAgentID, recallEventID, knowledgeBatch, opts)
+		resp, err := control.listKnowledgePage(ctx, p.ID, sortParam, categoryFilter, recallAgentID, recallEventID, knowledgeBatch, opts)
 		a.Update(func() {
 			if epoch != a.epoch || authEpoch != a.authEpoch || request != s.request || !a.syncReadingIdentity() {
 				return

@@ -635,9 +635,6 @@ func TestScalingP1OverviewV2BootstrapAndDayDrilldown(t *testing.T) {
 				_ = json.NewEncoder(w).Encode(map[string]string{"error": "catalog_index_rebuilding"})
 				return
 			}
-			if r.Header.Get(v2HeaderReadingIdentity) == "" {
-				t.Errorf("missing reading identity header on /v1/overview/bootstrap")
-			}
 			if al := r.URL.Query().Get("activity_limit"); al != "50" {
 				t.Errorf("expected activity_limit=50 (<=50), got %q", al)
 			}
@@ -650,10 +647,10 @@ func TestScalingP1OverviewV2BootstrapAndDayDrilldown(t *testing.T) {
 					{Day: "2026-11-20", Count: 35},
 				},
 				Projects: []v2OverviewProjectSummary{
-					{ProjectID: "p1", DatasetID: "ds-1", KnowledgeCount: 50000, RawDocCount: 1200, UnreadCount: 14, CatalogVersion: "cv-9"},
+					{ProjectID: "p1", DatasetID: "ds-1", KnowledgeCount: 50000, RawDocCount: 1200, CatalogVersion: "cv-9"},
 				},
 				RecentItems: []v2KnowledgeItem{
-					{DocID: "r1", DatasetID: "ds-1", ProjectID: "p1", Title: "最近记忆一", EffectiveDate: today, CreatedAt: today + "T08:00:00Z", Kind: "knowledge", PreviewText: "摘要一", IsUnread: true, RecallCount: 2},
+					{DocID: "r1", DatasetID: "ds-1", ProjectID: "p1", Title: "最近记忆一", EffectiveDate: today, CreatedAt: today + "T08:00:00Z", Kind: "knowledge", PreviewText: "摘要一", RecallCount: 2},
 				},
 				RecallStartedAt: "2026-10-01T00:00:00Z",
 			})
@@ -698,9 +695,6 @@ func TestScalingP1OverviewV2BootstrapAndDayDrilldown(t *testing.T) {
 	}
 	if got := a.trayTodayMemoryCount(time.Now()); got != 17 {
 		t.Fatalf("expected trayTodayMemoryCount=17 from V2DayBuckets, got %d", got)
-	}
-	if got := a.projectUnread(a.Config.Projects[0]); got != 14 {
-		t.Fatalf("expected sidebar unread=14 from overview v2 project summary, got %d", got)
 	}
 
 	// Day drilldown page 1 + cursor page 2.

@@ -426,14 +426,12 @@ func TestKnowledgeCardMetadataRowFitsNarrowAndDefaultPane(t *testing.T) {
 				ID: docHit.ID, Dataset: "ds", Kind: "知识",
 				Title: docHit.Name, Date: docHit.Created, Document: &docHit,
 				BodyLoaded: true, Body: "左侧卡片在窄栏下保持紧凑召回标签、分类标签与日期完整显示，不被裁切。",
-				ServerUnread: true, ServerUnreadKnown: true,
 				RecallStats: &KnowledgeRecallStats{Count: 4, StartedAt: "2026-11-14T00:00:00Z", LastRecalledAt: "2026-11-21T09:15:00Z"},
 			},
 			{
 				ID: docZero.ID, Dataset: "ds", Kind: "知识",
 				Title: docZero.Name, Date: docZero.Created, Document: &docZero,
 				BodyLoaded: true, Body: "即使出现极长分类标签，分类胶囊也会在左半区内优雅省略，绝不把右侧日期挤出边界。",
-				ServerUnread: true, ServerUnreadKnown: true,
 				RecallStats: &KnowledgeRecallStats{Count: 0, StartedAt: "2026-11-14T00:00:00Z"},
 			},
 			{
@@ -671,44 +669,8 @@ func TestKnowledgeSortAndRecallBadgeUI(t *testing.T) {
 	fixtureImage(t, tt, "recall-sorted-three-pane")
 }
 
-func unreadDoc(id string) Document {
+func knowledgeTestDoc(id string) Document {
 	return Document{ID: id, Dataset: "ds", Name: "记忆 " + id, Created: time.Now().Add(time.Hour).UTC().Format(time.RFC3339Nano), Metadata: map[string]any{"node_set": []any{"session_learnings"}, "session_date": "2026-11-16"}}
-}
-
-func TestKnowledgeUnreadServerStateAndHumanOpen(t *testing.T) {
-	const endpoint = "http://127.0.0.1:16132"
-	a, updates := p1TestApp(t, endpoint, endpoint, p1TempToken(t))
-	project := a.access.Directory.Projects[0]
-	a.Client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/reading-state/mark-read" {
-			t.Errorf("unexpected request %s", r.URL.Path)
-			http.NotFound(w, r)
-			return
-		}
-		_ = json.NewEncoder(w).Encode(api.MarkReadResponse{ReadingStateView: api.ReadingStateView{UnreadCount: 0, StateRev: 2}})
-	})}
-	q := a.projectQueueStateFor(project)
-	applyServerUnreadSnapshot(q, 1, 1, false)
-	q.InboxFailed = 2
-	d := unreadDoc("doc")
-	d.Dataset = project.Dataset
-	i := Item{ID: d.ID, Dataset: d.Dataset, Kind: "知识", Document: &d, BodyLoaded: true, ServerUnreadKnown: true, ServerUnread: true}
-	a.publishOverviewTitle(i)
-	if !a.itemIsUnread(i) || q.UnreadCount() != 1 {
-		t.Fatal("a background publication marked full content as read")
-	}
-	i.BodyTruncated = true
-	a.markKnowledgeRead(i)
-	if !a.itemIsUnread(i) || q.UnreadCount() != 1 {
-		t.Fatal("truncated content was marked as read")
-	}
-	i.BodyTruncated = false
-	a.markKnowledgeRead(i)
-	a.waitKnowledgeReadFlush()
-	drainReading(t, updates, func() bool { return q.ServerUnreadStateRev == 2 })
-	if a.itemIsUnread(i) || q.UnreadCount() != 0 || q.InboxFailed != 2 {
-		t.Fatal("human open did not clear only the unread knowledge")
-	}
 }
 
 func TestKnowledgeCatalogVersionWithdrawsOnlyChangedBody(t *testing.T) {
@@ -716,7 +678,7 @@ func TestKnowledgeCatalogVersionWithdrawsOnlyChangedBody(t *testing.T) {
 	a, updates := p1TestApp(t, endpoint, endpoint, p1TempToken(t))
 	a.page, a.kind = "知识", "知识"
 	s := a.state()
-	doc := unreadDoc("doc")
+	doc := knowledgeTestDoc("doc")
 	doc.Dataset, doc.ContentHash = "ds-1", "old"
 	s.Selected = &Item{ID: doc.ID, Dataset: doc.Dataset, Kind: "知识", Document: &doc, BodyLoaded: true, Body: "旧正文"}
 	s.Loaded, s.Knowledge.Detail = true, true
@@ -763,62 +725,6 @@ func TestKnowledgeCatalogVersionWithdrawsOnlyChangedBody(t *testing.T) {
 	}
 	if s.Selected == nil || s.Selected.BodyLoaded || s.Selected.Body != "" {
 		t.Fatal("previous version stayed copyable while the new body was loading")
-	}
-}
-
-func TestMarkKnowledgeReadAsyncCoalescedThroughGateway(t *testing.T) {
-	const url = "http://127.0.0.1:16141"
-	a, updates := p1TestApp(t, url, url, p1TempToken(t))
-	project := a.access.Directory.Projects[0]
-	q := a.projectQueueStateFor(project)
-	started, release := make(chan struct{}), make(chan struct{})
-	var calls atomic.Int32
-	batches := make(chan []string, 3)
-	a.Client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/reading-state/mark-read" {
-			t.Errorf("unexpected route %s", r.URL.Path)
-			http.NotFound(w, r)
-			return
-		}
-		var req api.MarkReadRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			t.Error(err)
-		}
-		if calls.Add(1) == 1 {
-			close(started)
-			<-release
-		}
-		batches <- req.DocIDs
-		_ = json.NewEncoder(w).Encode(api.MarkReadResponse{ReadingStateView: api.ReadingStateView{StateRev: int64(calls.Load())}})
-	})}
-	mark := func(id string, loaded, truncated bool) {
-		doc := unreadDoc(id)
-		a.markKnowledgeRead(Item{ID: id, Dataset: project.Dataset, Kind: "知识", Document: &doc, BodyLoaded: loaded, BodyTruncated: truncated})
-	}
-	mark("unloaded", false, false)
-	mark("truncated", true, true)
-	if len(q.ReadIDs) != 0 {
-		t.Fatal("partial body changed unread state")
-	}
-	mark("first", true, false)
-	select {
-	case <-started:
-	case <-time.After(time.Second):
-		t.Fatal("mark-read did not start")
-	}
-	mark("second", true, false)
-	mark("third", true, false)
-	if !q.ReadIDs["third"] {
-		t.Fatal("optimistic update did not happen on the UI thread")
-	}
-	close(release)
-	a.waitKnowledgeReadFlush()
-	for len(updates) > 0 {
-		(<-updates)()
-	}
-	first, second := <-batches, <-batches
-	if calls.Load() != 2 || len(first) != 1 || len(second) != 2 || q.ServerUnreadStateRev != 2 {
-		t.Fatalf("unexpected batches %v %v, revision %d", first, second, q.ServerUnreadStateRev)
 	}
 }
 
@@ -879,7 +785,6 @@ func TestScalingP1ProjectKnowledgeCursorV2AndSlidingWindow(t *testing.T) {
 				CatalogVersion: "v10",
 				Sort:           q.Get("sort"),
 				TotalFiltered:  450,
-				UnreadCount:    5,
 				CategoryCounts: map[string]int{"踩坑经验": 300, "项目约定": 150},
 				Items:          items,
 				NextCursor:     nextCursor,
@@ -953,203 +858,5 @@ func TestScalingP1ProjectKnowledgeCursorV2AndSlidingWindow(t *testing.T) {
 	mu.Unlock()
 	if gotAgent != "ag-codex" || gotEvent != "ev-99" {
 		t.Fatalf("expected paired recall_agent_id/recall_event_id, got agent=%q event=%q", gotAgent, gotEvent)
-	}
-}
-
-// TestReviewFixReadingStateBatch200StateRevAndNoLegacyFile verifies GO-P0-03 / GO-P1-02:
-// 1. mark-read batches strictly cap at <=200 doc_ids per POST.
-// 2. Out-of-order state_rev and unread_count_known=false never regress unread count.
-// 3. FlushPendingState drains pending async mark-read writes within bounded timeout.
-func TestReviewFixReadingStateBatch200StateRevAndNoLegacyFile(t *testing.T) {
-
-	var mu sync.Mutex
-	var batchSizes []int
-	var callIdx int
-
-	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/v1/capabilities":
-			_ = json.NewEncoder(w).Encode(ControlCapabilities{
-				APIVersions: []string{"v1"}, ReadingContract: readingContract,
-				Features: []string{v2FeatureReadingState},
-			})
-		case "/v1/reading-state/mark-read":
-			var req v2ReadingStateMarkReadRequest
-			_ = json.NewDecoder(r.Body).Decode(&req)
-			mu.Lock()
-			batchSizes = append(batchSizes, len(req.DocIDs))
-			callIdx++
-			cur := callIdx
-			mu.Unlock()
-			if len(req.DocIDs) > 200 {
-				w.WriteHeader(http.StatusBadRequest)
-				_ = json.NewEncoder(w).Encode(map[string]string{"error": "batch_too_large"})
-				return
-			}
-			// Simulate: chunk 1 -> rev=10 count=55 known=true;
-			// chunk 2 -> rev=11 count=0 known=false (unsynced catalog must not clobber!);
-			// chunk 3 -> stale rev=5 count=99 known=true (must be ignored!).
-			resp := v2ReadingStateMarkReadResponse{ScopeHash: "sh-1", Marked: len(req.DocIDs)}
-			switch cur {
-			case 1:
-				resp.UnreadCount = 55
-				resp.UnreadCountKnown = boolPtr(true)
-				resp.StateRev = 10
-			case 2:
-				resp.UnreadCount = 0
-				resp.UnreadCountKnown = boolPtr(false)
-				resp.StateRev = 11
-			default:
-				resp.UnreadCount = 99
-				resp.UnreadCountKnown = boolPtr(true)
-				resp.StateRev = 5
-			}
-			_ = json.NewEncoder(w).Encode(resp)
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer control.Close()
-
-	token := p1TempToken(t)
-	a, updates := p1TestApp(t, control.URL, control.URL, token)
-	p := a.access.Directory.Projects[0]
-	q := a.projectQueueStateFor(p)
-	q.ServerUnreadKnown = true
-	q.ServerUnreadCount = 300
-	ids := make([]string, 255)
-	for n := range ids {
-		ids[n] = fmt.Sprintf("doc-%03d", n)
-	}
-	a.enqueueKnowledgeReadMarks(ids, q, p)
-
-	a.FlushPendingState(2 * time.Second)
-	for {
-		select {
-		case fn := <-updates:
-			fn()
-		default:
-			goto afterFirst
-		}
-	}
-afterFirst:
-	mu.Lock()
-	sizes := append([]int(nil), batchSizes...)
-	mu.Unlock()
-	if len(sizes) != 2 || sizes[0] != 200 || sizes[1] != 55 {
-		t.Fatalf("expected chunked batch sizes [200 55], got %v", sizes)
-	}
-	// Chunk 2 returned unread_count_known=false so count must remain 300 (not clobbered to 0) and rev=11!
-	if q.ServerUnreadStateRev != 11 || q.ServerUnreadCount != 300 {
-		t.Fatalf("unread_count_known=false clobbered count: rev=%d count=%d", q.ServerUnreadStateRev, q.ServerUnreadCount)
-	}
-
-	// Send a third mark-read that receives stale state_rev=5 with count=99 -> must NOT overwrite rev=11!
-	a.enqueueKnowledgeReadMark("doc-extra", q, p)
-	a.FlushPendingState(2 * time.Second)
-	for {
-		select {
-		case fn := <-updates:
-			fn()
-		default:
-			goto afterSecond
-		}
-	}
-afterSecond:
-	if q.ServerUnreadStateRev != 11 || q.ServerUnreadCount != 300 {
-		t.Fatalf("stale state_rev=5 regressed unread state: rev=%d count=%d", q.ServerUnreadStateRev, q.ServerUnreadCount)
-	}
-}
-
-// TestReviewFixR2UnreadStateRevMonotonicFlushAndMarkAllRace verifies R2-GO-P1-02, R2-GO-P1-03, R2-GO-P1-08:
-// 1. GET snapshots with stale unread_state_rev cannot overwrite newer ServerUnreadCount.
-// 2. FlushPendingState returns error when mark-read or cold-store write fails.
-// 3. Concurrent clearProjectNotificationsAsync runs cleanly with knowledge writer serialization.
-func TestReviewFixR2UnreadStateRevMonotonicFlushAndMarkAllRace(t *testing.T) {
-
-	var markFail atomic.Bool
-	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/v1/capabilities":
-			_ = json.NewEncoder(w).Encode(ControlCapabilities{
-				APIVersions: []string{"v1"}, ReadingContract: readingContract,
-				Features: []string{v2FeatureReadingState, v2FeatureMessageSummary},
-			})
-		case "/v1/reading-state/mark-read":
-			if markFail.Load() {
-				w.WriteHeader(http.StatusInternalServerError)
-				_ = json.NewEncoder(w).Encode(map[string]string{"error": "boom"})
-				return
-			}
-			_ = json.NewEncoder(w).Encode(v2ReadingStateMarkReadResponse{ScopeHash: "sh", Marked: 1, UnreadCount: 2, StateRev: 10})
-		case "/v1/reading-state/mark-all-read":
-			_ = json.NewEncoder(w).Encode(v2ReadingStateMarkAllReadResponse{ScopeHash: "sh", UnreadCount: 0, StateRev: 11})
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer control.Close()
-
-	token := p1TempToken(t)
-	a, updates := p1TestApp(t, control.URL, control.URL, token)
-	p := a.access.Directory.Projects[0]
-	q := a.projectQueueStateFor(p)
-
-	// 1. Monotonic unread_state_rev snapshot protection.
-	if !applyServerUnreadSnapshot(q, 5, 10, false) || q.ServerUnreadCount != 5 || q.ServerUnreadStateRev != 10 {
-		t.Fatalf("expected rev=10 count=5 applied, got rev=%d cnt=%d", q.ServerUnreadStateRev, q.ServerUnreadCount)
-	}
-	if applyServerUnreadSnapshot(q, 99, 8, false) || q.ServerUnreadCount != 5 {
-		t.Fatalf("stale rev=8 overwrote count: rev=%d cnt=%d", q.ServerUnreadStateRev, q.ServerUnreadCount)
-	}
-	if applyServerUnreadSnapshot(q, 88, 0, false) || q.ServerUnreadCount != 5 {
-		t.Fatalf("rev=0 snapshot overwrote tracked rev=10: rev=%d cnt=%d", q.ServerUnreadStateRev, q.ServerUnreadCount)
-	}
-	if applyServerUnreadSnapshot(q, 4, 10, true) || q.ServerUnreadCount != 5 {
-		t.Fatalf("same-rev snapshot while writer pending overwrote count: rev=%d cnt=%d", q.ServerUnreadStateRev, q.ServerUnreadCount)
-	}
-	if !applyServerUnreadSnapshot(q, 3, 12, false) || q.ServerUnreadCount != 3 || q.ServerUnreadStateRev != 12 {
-		t.Fatalf("newer rev=12 failed to apply: rev=%d cnt=%d", q.ServerUnreadStateRev, q.ServerUnreadCount)
-	}
-
-	// 2. FlushPendingState returns error on unsaved mark-read failure, and retries cleanly on next flush.
-	markFail.Store(true)
-	a.enqueueKnowledgeReadMark("doc-fail", q, p)
-	if err := a.FlushPendingState(2 * time.Second); err == nil {
-		t.Fatalf("FlushPendingState must return error when mark-read failed")
-	}
-	markFail.Store(false)
-	if err := a.FlushPendingState(2 * time.Second); err != nil {
-		t.Fatalf("FlushPendingState retry after recovery must succeed, got %v", err)
-	}
-
-	// 3. Double-click concurrent clearProjectNotificationsAsync under -race.
-	// Flush waits for writes, but their UI updates can still be buffered.
-	for len(updates) > 0 {
-		(<-updates)()
-	}
-	q.Loaded = true
-	version := q.StateVersion
-	a.clearProjectNotificationsAsync(q, p)
-	a.clearProjectNotificationsAsync(q, p)
-	drainReading(t, updates, func() bool { return q.StateVersion >= version+2 })
-	if q.UnreadState.Error != "" {
-		t.Fatalf("concurrent clearProjectNotificationsAsync failed: read=%q", q.UnreadState.Error)
-	}
-}
-
-func TestReviewFixR4MarkAllReceiptPreservesSameRevisionUnread(t *testing.T) {
-	t.Parallel()
-	a := &App{}
-	q := &ProjectQueueState{UnreadState: UnreadState{ServerUnreadStateRev: 5}}
-	before := q.ServerUnreadSnapshot
-	if !applyServerUnreadSnapshot(q, 1, 5, false) {
-		t.Fatal("expected same-revision unread snapshot to be accepted")
-	}
-	q.UnreadPreview = []Item{{ID: "late"}}
-
-	a.applyMarkAllReadReceipt(q, "ds-1", api.MarkReadResponse{ReadingStateView: api.ReadingStateView{StateRev: 5}}, before, q.KnowledgeCatalogVersion)
-	if q.ServerUnreadCount != 1 || len(q.UnreadPreview) != 1 || q.UnreadPreview[0].ID != "late" {
-		t.Fatal("delayed mark-all cleared a new unread at the same reading revision")
 	}
 }

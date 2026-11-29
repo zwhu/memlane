@@ -177,10 +177,3 @@ func (a *App) cancelAndResetPanes() {
 	a.startupDeferred.stopAllTimers()
 	a.readingController.cancelAndResetPanes()
 }
-
-func (a *App) FlushPendingState(timeout time.Duration) error {
-	if timeout <= 0 {
-		timeout = 2 * time.Second
-	}
-	return a.flushKnowledgeReadWithTimeout(timeout)
-}

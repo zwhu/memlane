@@ -334,15 +334,6 @@ func TestKnowledgeWaterfallAndBody(t *testing.T) {
 	if len(event.Items) != 1 || event.Items[0].DocID != "old" {
 		t.Fatal(event)
 	}
-	if countRows(t, store, "ui_read_scopes") != 0 {
-		t.Fatal("GET inserted reading scopes")
-	}
-	must(t, store.UpsertReadScope(ctx, domain.ReadScope{ScopeHash: domain.KnowledgeReadScopeHash(readIdentity, "p", "ds"),
-		ProjectID: "p", DatasetID: "ds", Initialized: true, ReadHorizonAtNS: domain.FormatUTCNS(base.Add(time.Hour))}))
-	unread := decodeResponse[pageResult[catalogItem]](t, manage(t, s, "GET", "/api/knowledge?unread_only=true", "", 200))
-	if len(unread.Items) != 1 || unread.Items[0].DocID != "new" || !unread.Items[0].IsUnread {
-		t.Fatal(unread)
-	}
 	for _, route := range []string{"/api/knowledge/ds/new", "/api/datasets/ds/documents/new", "/v1/datasets/ds/documents/new/body"} {
 		got := decodeResponse[map[string]any](t, manage(t, s, "GET", route, "", 200))
 		if got["content"] != "projector body" || got["document_id"] != "new" {
@@ -504,39 +495,8 @@ func TestRawRecordsCommonAndSearch(t *testing.T) {
 	}
 }
 
-func TestReadingStateAndGraph(t *testing.T) {
-	s, store, fake := testServer(t, nil)
-	ctx := context.Background()
-	seedDoc(t, store, "ds", "a", "knowledge", "", time.Now().Add(time.Hour), -10)
-	seedDoc(t, store, "ds", "b", "knowledge", "", time.Now().Add(2*time.Hour), -20)
-	hash := domain.KnowledgeReadScopeHash(readIdentity, "p", "ds")
-	must(t, store.UpsertReadScope(ctx, domain.ReadScope{ScopeHash: hash, ProjectID: "p", DatasetID: "ds", Initialized: true,
-		ReadHorizonAtNS: domain.NowUTCNS()}))
-	scopes := decodeResponse[struct{ Projects []readingStateView }](t, manage(t, s, "GET", "/v1/reading-state", "", 200))
-	if len(scopes.Projects) != 1 || scopes.Projects[0].ScopeHash != hash || scopes.Projects[0].UnreadCount != 2 ||
-		!domain.IsValidUTCNS(scopes.Projects[0].ReadHorizon) {
-		t.Fatal(scopes)
-	}
-	request(t, s, "GET", "/api/reading-state", "", map[string]string{"Authorization": "Bearer " + testManagement}, 400)
-	manage(t, s, "POST", "/api/reading-state/mark-read", `{"project_id":"p","dataset_id":"common","doc_ids":["a"]}`, 403)
-	manage(t, s, "POST", "/api/reading-state/mark-read", `{"project_id":"p","dataset_id":"ds","doc_ids":["a","missing"]}`, 404)
-	if countRows(t, store, "ui_read_items") != 0 {
-		t.Fatal("invalid mark-read changed state")
-	}
-	body := `{"reading_identity":"desktop-reader","project_id":"p","dataset_id":"ds","doc_ids":["a"]}`
-	marked := decodeResponse[readingStateView](t, manage(t, s, "POST", "/api/reading-state/mark-read", body, 200))
-	if marked.ScopeHash != hash || marked.UnreadCount != 1 || marked.StateRev < 2 {
-		t.Fatal(marked)
-	}
-	all := decodeResponse[readingStateView](t, manage(t, s, "POST", "/v1/reading-state/mark-all-read", `{"project_id":"p","dataset_id":"ds"}`, 200))
-	if all.ScopeHash != hash || all.UnreadCount != 0 || !domain.IsValidUTCNS(all.ReadHorizon) {
-		t.Fatal(all)
-	}
-	scope, err := store.GetReadScope(ctx, hash)
-	must(t, err)
-	if scope.HorizonMaxRowID != 20 {
-		t.Fatal(scope)
-	}
+func TestGraphAuthorization(t *testing.T) {
+	s, _, fake := testServer(t, nil)
 	graph := decodeResponse[engine.GraphPayload](t, manage(t, s, "GET", "/v1/graph?project_id=p&filter=topic", "", 200))
 	if !graph.OK || len(graph.Nodes) != 1 || graph.Edges == nil || fake.graph[0].Filter != "topic" {
 		t.Fatal(graph)
@@ -1050,9 +1010,6 @@ func TestOverviewSnapshotParityAndLatency(t *testing.T) {
 	s, store, _ := testServer(t, nil)
 	ctx := context.Background()
 	now := time.Now()
-	hash := domain.KnowledgeReadScopeHash(readIdentity, "p", "ds")
-	must(t, store.UpsertReadScope(ctx, domain.ReadScope{ScopeHash: hash, ProjectID: "p", DatasetID: "ds", Initialized: true,
-		ReadHorizonAtNS: domain.FormatUTCNS(now.Add(-time.Hour)), StateRev: 7}))
 	day := now.Format(time.DateOnly)
 	must(t, store.WithTx(ctx, func(tx *sql.Tx) error {
 		for i := 1; i <= 800; i++ {
@@ -1081,7 +1038,6 @@ func TestOverviewSnapshotParityAndLatency(t *testing.T) {
 	}))
 	seedDoc(t, store, "common", "general01", "common", "preference", now, -1000)
 	seedDoc(t, store, "outside", "foreign", "knowledge", "tips", now, -2000)
-	must(t, store.SetReadItem(ctx, hash, "doc-0510", true))
 	must(t, store.UpsertCatalogSyncState(ctx, domain.CatalogSyncState{DatasetID: "ds", CatalogVersion: "sync-version"}))
 	for i := range 10 {
 		_, err := store.RecordRecallEvent(ctx, domain.RecallEventInput{AgentID: "agent", EventID: fmt.Sprint("recall-", i), Channel: "automatic",
@@ -1112,14 +1068,14 @@ func TestOverviewSnapshotParityAndLatency(t *testing.T) {
 	}
 	t.Logf("bootstrap for 802 documents and 240 sessions took %s", d)
 	out := decodeResponse[overviewSnapshot](t, response)
-	if out.LocalTZName == "" || out.TotalKnowledge != 601 || out.TotalRaw != 440 || out.TotalUnread != 99 ||
+	if out.LocalTZName == "" || out.TotalKnowledge != 601 || out.TotalRaw != 440 ||
 		len(out.DayBuckets) != 1 || out.DayBuckets[0] != (dayBucket{day, 601}) || len(out.Projects) != 1 ||
 		out.Common == nil || out.Common.KnowledgeCount != 1 || len(out.RecentItems) != 4 || out.RecentItems[1].DocID != "doc-0600" ||
-		out.RecentItems[1].RecallCount != 10 || !out.RecentItems[1].IsUnread {
+		out.RecentItems[1].RecallCount != 10 {
 		t.Fatal(out)
 	}
 	p := out.Projects[0]
-	if p.UnreadStateRev != 8 || p.UnreadCount != 99 || p.CatalogVersion != "sync-version" || p.InboxPending != 2 || p.InboxFailed != 1 ||
+	if p.CatalogVersion != "sync-version" || p.InboxPending != 2 || p.InboxFailed != 1 ||
 		p.SessionCount != 240 || p.LastError != "pipeline rejected" || out.Inbox.Pending != 2 || out.Inbox.Failed != 1 {
 		t.Fatal(p, out.Inbox)
 	}
@@ -1138,10 +1094,9 @@ func TestOverviewSnapshotParityAndLatency(t *testing.T) {
 	}
 }
 
-func overviewTableCounts(t *testing.T, store *domain.Store) [5]int {
+func overviewTableCounts(t *testing.T, store *domain.Store) [3]int {
 	t.Helper()
-	return [5]int{countRows(t, store, "ui_read_scopes"), countRows(t, store, "ui_read_items"),
-		countRows(t, store, "capture_inbox"), countRows(t, store, "recall_events"), countRows(t, store, "recall_query_stats")}
+	return [3]int{countRows(t, store, "capture_inbox"), countRows(t, store, "recall_events"), countRows(t, store, "recall_query_stats")}
 }
 
 func TestOverviewImportedDailyShadow(t *testing.T) {
@@ -1157,7 +1112,7 @@ func TestOverviewImportedDailyShadow(t *testing.T) {
 	names := strings.Fields("project-registry.json generation.json generation-handoff-runtime.json user-profiles.json " +
 		"tool-graph-control-jobs.json tool-graph-service-jobs.json tool-graph-trace-watermarks.json")
 	for _, db := range strings.Fields("registry-sessions.sqlite3 lesson-provenance.sqlite3 knowledge-recall.sqlite3 " +
-		"ui-reading-state.sqlite3 capture-receipts.sqlite3 session-drift.sqlite3") {
+		"capture-receipts.sqlite3 session-drift.sqlite3") {
 		names = append(names, db, db+"-wal", db+"-shm")
 	}
 	for _, name := range names {

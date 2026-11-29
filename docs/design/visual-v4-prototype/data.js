@@ -31,20 +31,20 @@ window.MEMLANE_DATA = (() => {
     "其他": "未归入以上分类的记忆。",
   };
 
-  const M = (id, project, agent, cat, recall, date, body, source, unread = false) => ({ id, project, agent, cat, recall, date, body, source, unread, rule: rules[cat] });
+  const M = (id, project, agent, cat, recall, date, body, source) => ({ id, project, agent, cat, recall, date, body, source, rule: rules[cat] });
   const memories = [
     M("m1", "memlane", "gemini", "项目状态", 1, "今天", "`engine/python/antigravity_hook_policy.py` 和 `engine/python/antigravity_plugin.py` 原子写入权限为 `0600`、仅含元数据的 `last-hook-error.json`，由 `engine/python/antigravity_connection.py` 转交 `internal/simpledesktop/agent_capture_ui.go` 展示，不放宽 Hook 策略。", "来源会话 · Antigravity · 今天 19:12"),
     M("m2", "memlane", "gemini", "代码位置与关联", 0, "今天", "`engine/python/lesson_provenance_patch.py` 在 `.local/daily/engine-components/` 下生成 Cognee 源码副本，中文提炼提示词和服务端补丁只应用于副本，不修改原始安装。", "来源会话 · Antigravity · 今天 18:40"),
-    M("m3", "memlane", "gemini", "踩坑经验", 48, "今天", "`internal/simpledesktop/overview_ui_test.go` 的 `overviewFixture` 直接执行 `a.Update` 回调时与后台刷新发生数据竞争 → 同步回调可通过 `-race` 检查。", "来源会话 · Antigravity · 今天 17:55", true),
-    M("m4", "memlane", "codex", "代码位置与关联", 1, "今天", "`engine/python/antigravity_hook_policy.py` 将 `COGNEE_SESSION_PREFIX` 设为 `codex`，匹配 `engine/python/connection_capture.py` 查询 ID 的 `codex_` 前缀；`codex_antigravity-` 前缀的历史会话仍按旧规则归档。", "来源会话 · Codex · 今天 16:20", true),
-    M("m5", "memlane", "codex", "项目状态", 0, "今天", "应用入口接入 `internal/supervisor`，`internal/bootstrap/first_runtime.go` 将首次运行的进程、日志和轮询交由其管理，同时保留 `bootstrap` 公开 API、`.service-owner` 兼容性和 `scripts/dev.py` 开发流程。", "来源会话 · Codex · 今天 15:02", true),
-    M("m6", "memlane", "gemini", "代码位置与关联", 0, "今天", "`scripts/dev.py` 日常模式启动 `internal/simpledesktop` 和三个回环服务：`engine/python/official_service_dev.py` 是知识与图谱的唯一数据源，`engine/python/project_control_server.py` 负责项目映射和访问控制，Agent 模型代理独立运行。", "来源会话 · Antigravity · 今天 14:31", true),
-    M("m7", "memlane", "claude", "项目约定", 12, "今天", "未配置的模型选项保持未配置，不补客户端显式采样／输出默认值；用户显式填写的 `0` 必须保留。启动、验证和切换统一使用 `generation_config.native_llm_configuration`。", "来源会话 · Claude Code · 今天 11:08", true),
+    M("m3", "memlane", "gemini", "踩坑经验", 48, "今天", "`internal/simpledesktop/overview_ui_test.go` 的 `overviewFixture` 直接执行 `a.Update` 回调时与后台刷新发生数据竞争 → 同步回调可通过 `-race` 检查。", "来源会话 · Antigravity · 今天 17:55"),
+    M("m4", "memlane", "codex", "代码位置与关联", 1, "今天", "`engine/python/antigravity_hook_policy.py` 将 `COGNEE_SESSION_PREFIX` 设为 `codex`，匹配 `engine/python/connection_capture.py` 查询 ID 的 `codex_` 前缀；`codex_antigravity-` 前缀的历史会话仍按旧规则归档。", "来源会话 · Codex · 今天 16:20"),
+    M("m5", "memlane", "codex", "项目状态", 0, "今天", "应用入口接入 `internal/supervisor`，`internal/bootstrap/first_runtime.go` 将首次运行的进程、日志和轮询交由其管理，同时保留 `bootstrap` 公开 API、`.service-owner` 兼容性和 `scripts/dev.py` 开发流程。", "来源会话 · Codex · 今天 15:02"),
+    M("m6", "memlane", "gemini", "代码位置与关联", 0, "今天", "`scripts/dev.py` 日常模式启动 `internal/simpledesktop` 和三个回环服务：`engine/python/official_service_dev.py` 是知识与图谱的唯一数据源，`engine/python/project_control_server.py` 负责项目映射和访问控制，Agent 模型代理独立运行。", "来源会话 · Antigravity · 今天 14:31"),
+    M("m7", "memlane", "claude", "项目约定", 12, "今天", "未配置的模型选项保持未配置，不补客户端显式采样／输出默认值；用户显式填写的 `0` 必须保留。启动、验证和切换统一使用 `generation_config.native_llm_configuration`。", "来源会话 · Claude Code · 今天 11:08"),
     M("m8", "memlane", "codex", "约束条件", 5, "昨天", "开发阶段至少保留 50 GiB 可用空间；所有验收／组件准备经 `python3 scripts/task.py -- <命令>` 执行，运行中余量低于 55 GiB 停止受管任务，禁止清空 `build/`。", "来源会话 · Codex · 昨天 21:40"),
-    M("m9", "memlane", "claude", "踩坑经验", 3, "昨天", "MyGo 自绘循环在窗口遮挡时仍请求 `AnimationFrame()` 会持续占用 CPU；改为只在确有运动时请求下一帧，减少动态效果开启时直接跳到终态。", "来源会话 · Claude Code · 昨天 18:02", true),
+    M("m9", "memlane", "claude", "踩坑经验", 3, "昨天", "MyGo 自绘循环在窗口遮挡时仍请求 `AnimationFrame()` 会持续占用 CPU；改为只在确有运动时请求下一帧，减少动态效果开启时直接跳到终态。", "来源会话 · Claude Code · 昨天 18:02"),
     M("m10", "memlane", "gemini", "代码变更", 0, "11月18日", "`internal/simpledesktop/knowledge_waterfall.go` 卡片高度改为按正文行数与字段数预估，`cardHeight` 缓存宽度变化前的结果，避免瀑布流重排时跳动。", "来源会话 · Antigravity · 11月18日"),
     M("m11", "memlane", "codex", "其他", 0, "11月17日", "设置页按「记忆提炼 → Agent 与模型 → 服务」组织，列表卡片外用 `Segmented` 切换提炼来源，编辑与确认使用 `Modal`。", "来源会话 · Codex · 11月17日"),
-    M("m12", "item-fe", "codex", "踩坑经验", 9, "今天", "并发下先查库存再扣减会产生竞争窗口；把条件写进 `UPDATE stock SET quantity = quantity - :count WHERE sku = :sku AND quantity >= :count`，按影响行数判断成功。", "来源会话 · Codex · 今天 10:58", true),
+    M("m12", "item-fe", "codex", "踩坑经验", 9, "今天", "并发下先查库存再扣减会产生竞争窗口；把条件写进 `UPDATE stock SET quantity = quantity - :count WHERE sku = :sku AND quantity >= :count`，按影响行数判断成功。", "来源会话 · Codex · 今天 10:58"),
     M("m13", "item-fe", "claude", "项目约定", 2, "昨天", "统一使用 `pnpm` 管理依赖，`pnpm-lock.yaml` 随变更提交，CI 使用 `pnpm install --frozen-lockfile`。", "来源会话 · Claude Code · 昨天"),
     M("m14", "daily-cli", "gemini", "代码位置与关联", 0, "11月16日", "`cmd/daily/main.go` 解析子命令后交给 `internal/report/render.go`，Markdown 与终端输出共用同一份 `Section` 模型。", "来源会话 · Antigravity · 11月16日"),
     M("m15", "dcim-fe", "codex", "约束条件", 1, "11月15日", "机柜视图的 U 位坐标以底部为 1 起算，`src/rack/layout.ts` 中所有换算必须经过 `toRackUnit`，禁止直接用像素反推。", "来源会话 · Codex · 11月15日"),
@@ -402,7 +402,7 @@ Disk: free=118.4GiB | threshold=55GiB`,
           title: "V4 视觉规范与侧栏状态栏联动决议",
           date: "今天 19:30",
           status: "等待提炼",
-          body: "项目侧栏右侧仅显示未读记忆数。项目消息提醒在「管理」标签和 macOS 状态栏弹层查看。从状态栏弹层点击项目提醒可直达「消息与采集状态」。",
+          body: "项目消息提醒在「管理」标签和 macOS 状态栏弹层查看。从状态栏弹层点击项目提醒可直达「消息与采集状态」。",
         },
         {
           id: "qdoc-memlane-2",

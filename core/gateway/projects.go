@@ -30,8 +30,6 @@ type projectSummary struct {
 	KnowledgeCount     int    `json:"knowledge_count"`
 	RawDocCount        int    `json:"raw_doc_count"`
 	SessionCount       int    `json:"session_count"`
-	UnreadCount        int    `json:"unread_count"`
-	UnreadStateRev     int64  `json:"unread_state_rev"`
 	CatalogVersion     string `json:"catalog_version"`
 	InboxPending       int    `json:"inbox_pending"`
 	InboxProcessing    int    `json:"inbox_processing"`
@@ -198,7 +196,7 @@ func (s *Server) listProjects(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, map[string]any{"projects": views, "agents": agents, "common": common,
 		"tool_graph": computeToolGraphSettings(defaults.ToolGraphJSON, nil),
-		"defaults": map[string]any{"access": defaults.Access, "capture": defaults.Capture, "auto_process": defaults.AutoProcess}, "revision": defaults.Revision})
+		"defaults":   map[string]any{"access": defaults.Access, "capture": defaults.Capture, "auto_process": defaults.AutoProcess}, "revision": defaults.Revision})
 }
 
 func (s *Server) updateDefaults(w http.ResponseWriter, r *http.Request) {
@@ -618,18 +616,14 @@ type datasetRef struct {
 	ID        string `json:"id"`
 	ProjectID string `json:"project"`
 	Kind      string `json:"kind"`
-	ScopeHash string `json:"scope"`
 }
 
-func datasetRefs(ctx context.Context, db sqlRead, identity string) ([]datasetRef, error) {
+func datasetRefs(ctx context.Context, db sqlRead) ([]datasetRef, error) {
 	return readRows(ctx, db, `SELECT dataset_id,id,'project' FROM projects WHERE dataset_id<>''
 		UNION ALL SELECT code_dataset_id,id,'code' FROM projects WHERE code_enabled=1 AND code_dataset_id<>''
 		UNION ALL SELECT dataset_id,id,'common' FROM common_config WHERE dataset_id<>'' ORDER BY 1,2,3`, nil, func(row rowScanner) (datasetRef, error) {
 		var ref datasetRef
 		err := row.Scan(&ref.ID, &ref.ProjectID, &ref.Kind)
-		if ref.Kind == "project" && identity != "" {
-			ref.ScopeHash = domain.KnowledgeReadScopeHash(identity, ref.ProjectID, ref.ID)
-		}
 		return ref, err
 	})
 }

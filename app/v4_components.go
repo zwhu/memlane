@@ -36,10 +36,6 @@ func v4SubagentChip(c *ui.Context, label, tip string) ui.Element {
 	return kitui.AccentChip(c, &tok.Tokens, label, tip)
 }
 
-func v4UnreadDot(c *ui.Context) ui.Element {
-	return kitui.UnreadDot(c, &tok.Tokens, "未读标记", "未读")
-}
-
 func v4Switch(c *ui.Context, key string, on *bool, label string, onChange func()) ui.Element {
 	return kitui.Switch(c, &tok.Tokens, key, on, label, onChange)
 }
@@ -62,14 +58,6 @@ func v4UnderlineTabs(c *ui.Context, key, label string, selected *int, labels []s
 
 func v4Segmented(c *ui.Context, key, label string, selected *int, labels []string, onChange func()) ui.Element {
 	return kitui.Segmented(c, &tok.Tokens, key, label, selected, labels, onChange)
-}
-
-func v4CountBadge(c *ui.Context, label string, active bool) ui.Element {
-	return kitui.CountBadge(c, &tok.Tokens, label, active)
-}
-
-func formatBadgeCount(count int) string {
-	return kitui.FormatBadgeCount(count)
 }
 
 func stripInlineBackticks(s string) string {

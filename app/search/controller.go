@@ -14,10 +14,10 @@ import (
 )
 
 type ResultItem struct {
-	ID, ProjectID, DatasetID, Kind, Title, Date, Preview   string
-	SourceDocument, UserID, AgentID, SessionID             string
-	Category, Summary, SearchMatch                         string
-	Unread, IsSession, Unavailable                         bool
+	ID, ProjectID, DatasetID, Kind, Title, Date, Preview string
+	SourceDocument, UserID, AgentID, SessionID           string
+	Category, Summary, SearchMatch                       string
+	IsSession, Unavailable                               bool
 }
 
 func (i ResultItem) key() string {

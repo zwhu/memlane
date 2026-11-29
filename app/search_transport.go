@@ -18,16 +18,15 @@ func (a *App) searchFetch(scope string) appsearch.Fetcher[Item, searchLaneResult
 	page := a.searchPage
 	if hasControl {
 		page.ClientFactory = func() (appsearch.Searcher, error) {
-			identity, err := readingIdentity(Client{Config: client.Config})
+			_, err := readingIdentity(Client{Config: client.Config})
 			if err != nil {
 				return nil, err
 			}
-			return newAppAPIClient(control, identity)
+			return newAppAPIClient(control)
 		}
 	}
 	modern := page.APIFetcher(scope)
 	return func(ctx context.Context, query string, previous searchLaneResult, publish func(appsearch.Publication[Item, searchLaneResult])) {
-		readingID, _ := readingIdentity(Client{Config: client.Config})
 		publishRows := func(seq uint64, lanes searchLaneResult, rows []Item, err error, done bool) {
 			message := ""
 			if err != nil {
@@ -49,7 +48,7 @@ func (a *App) searchFetch(scope string) appsearch.Fetcher[Item, searchLaneResult
 				publishRows(1, searchLaneResult{}, nil, fmt.Errorf("控制面服务不可用，无法加载最近记忆"), true)
 				return
 			}
-			rows, err := searchRecentItemsV2(ctx, control, projects, scope, readingID, recallStartedAt)
+			rows, err := searchRecentItemsV2(ctx, control, projects, scope, recallStartedAt)
 			if errors.Is(err, errGatewaySearchResponse) || isControlNotFound(err) {
 				modern(ctx, query, previous, publish)
 				return
@@ -104,7 +103,7 @@ func (a *App) searchFetch(scope string) appsearch.Fetcher[Item, searchLaneResult
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
-					resp, err := control.searchMetadataV2(ctx, readingID, query, "all", 30, projectID, datasetID)
+					resp, err := control.searchMetadataV2(ctx, query, "all", 30, projectID, datasetID)
 					var items []Item
 					if err == nil {
 						items = make([]Item, 0, len(resp.Items))
@@ -116,10 +115,6 @@ func (a *App) searchFetch(scope string) appsearch.Fetcher[Item, searchLaneResult
 								continue
 							}
 							item := row.toItem(recallStartedAt)
-							if readingID == "" {
-								item.ServerUnreadKnown = false
-								item.ServerUnread = false
-							}
 							items = append(items, item)
 						}
 					}
@@ -172,7 +167,7 @@ func (a *App) searchFetch(scope string) appsearch.Fetcher[Item, searchLaneResult
 
 var errGatewaySearchResponse = errors.New("search recent uses the gateway response contract")
 
-func searchRecentItemsV2(ctx context.Context, control ProjectControlClient, projects []Project, scope, readingID, recallStartedAt string) ([]Item, error) {
+func searchRecentItemsV2(ctx context.Context, control ProjectControlClient, projects []Project, scope, recallStartedAt string) ([]Item, error) {
 	if len(projects) == 0 {
 		return []Item{}, nil
 	}
@@ -189,7 +184,7 @@ func searchRecentItemsV2(ctx context.Context, control ProjectControlClient, proj
 	for _, p := range projects {
 		allowed[p.Dataset] = true
 	}
-	resp, err := control.searchRecentV2(ctx, readingID, 20, projectID, datasetID)
+	resp, err := control.searchRecentV2(ctx, 20, projectID, datasetID)
 	if err == nil && len(resp.RecentItems) != 0 && string(resp.RecentItems) != "null" {
 		return nil, errGatewaySearchResponse
 	}
@@ -202,10 +197,6 @@ func searchRecentItemsV2(ctx context.Context, control ProjectControlClient, proj
 				continue
 			}
 			item := row.toItem(recallStartedAt)
-			if readingID == "" {
-				item.ServerUnreadKnown = false
-				item.ServerUnread = false
-			}
 			if seen[item.Key()] {
 				continue
 			}

@@ -18,7 +18,7 @@ func catalogRowFromAPI(row api.CatalogItem) v2KnowledgeItem {
 		EffectiveDate: row.EffectiveDate, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
 		ContentHash: row.ContentHash, Kind: row.Kind, Category: row.Category,
 		CommonCategory: row.CommonCategory, LessonType: row.LessonType, StateKey: row.StateKey,
-		SessionID: row.SessionID, AgentID: row.AgentID, RecallCount: int64(row.RecallCount), IsUnread: row.IsUnread,
+		SessionID: row.SessionID, AgentID: row.AgentID, RecallCount: int64(row.RecallCount),
 	}
 }
 
@@ -33,23 +33,23 @@ func catalogRowsFromAPI(rows []api.CatalogItem) []v2KnowledgeItem {
 	return out
 }
 
-func (c ProjectControlClient) knowledgePage(ctx context.Context, identity string, opts api.KnowledgePageOptions) (v2ProjectKnowledgeResponse, error) {
+func (c ProjectControlClient) knowledgePage(ctx context.Context, opts api.KnowledgePageOptions) (v2ProjectKnowledgeResponse, error) {
 	return reading.FetchKnowledgePage(ctx, opts, func(ctx context.Context, opts api.KnowledgePageOptions) (v2ProjectKnowledgeResponse, error) {
-		client, err := newAppAPIClient(c, identity)
+		client, err := newAppAPIClient(c)
 		if err != nil {
 			return v2ProjectKnowledgeResponse{}, err
 		}
 		controller := reading.KnowledgeController{KnowledgeDeps: reading.KnowledgeDeps{Client: client}}
 		page, err := controller.List(ctx, opts)
 		if legacyReadingRouteMissing(err) {
-			return c.projectKnowledgePageV2(ctx, identity, opts.ProjectID, opts.Sort, opts.Category, opts.UnreadOnly,
+			return c.projectKnowledgePageV2(ctx, opts.ProjectID, opts.Sort, opts.Category,
 				opts.RecallAgentID, opts.RecallEventID, opts.Limit, v2KnowledgePageOpts{
 					Cursor: opts.Cursor, Direction: opts.Direction, AnchorDocID: opts.AnchorDocID,
 				})
 		}
 		return v2ProjectKnowledgeResponse{
 			ProjectID: page.ProjectID, DatasetID: page.DatasetID, CatalogVersion: page.CatalogVersion,
-			TotalFiltered: page.TotalFiltered, UnreadCount: page.UnreadCount, UnreadStateRev: page.UnreadStateRev,
+			TotalFiltered:  page.TotalFiltered,
 			CategoryCounts: page.CategoryCounts, Items: catalogRowsFromAPI(page.Items),
 			NextCursor: page.NextCursor, HasMore: page.HasMore, PrevCursor: page.PrevCursor, HasPrev: page.HasPrev,
 		}, err
@@ -57,7 +57,7 @@ func (c ProjectControlClient) knowledgePage(ctx context.Context, identity string
 }
 
 func (c ProjectControlClient) commonPage(ctx context.Context, dataset, category string, limit int, opts v2KnowledgePageOpts) (v2CommonKnowledgeResponse, error) {
-	client, err := newAppAPIClient(c, "")
+	client, err := newAppAPIClient(c)
 	if err != nil {
 		return v2CommonKnowledgeResponse{}, err
 	}
@@ -75,16 +75,16 @@ func (c ProjectControlClient) commonPage(ctx context.Context, dataset, category 
 	}, err
 }
 
-func (c ProjectControlClient) listKnowledgePage(ctx context.Context, identity, project, sort, category string, unreadOnly bool, agent, event string, limit int, opts v2KnowledgePageOpts) (v2ProjectKnowledgeResponse, error) {
-	return c.knowledgePage(ctx, identity, api.KnowledgePageOptions{
-		ProjectID: project, Sort: sort, Category: category, UnreadOnly: unreadOnly,
+func (c ProjectControlClient) listKnowledgePage(ctx context.Context, project, sort, category string, agent, event string, limit int, opts v2KnowledgePageOpts) (v2ProjectKnowledgeResponse, error) {
+	return c.knowledgePage(ctx, api.KnowledgePageOptions{
+		ProjectID: project, Sort: sort, Category: category,
 		RecallAgentID: agent, RecallEventID: event, Limit: limit, Cursor: opts.Cursor,
 		Direction: opts.Direction, AnchorDocID: opts.AnchorDocID,
 	})
 }
 
 func (c ProjectControlClient) readingBody(ctx context.Context, dataset, id string) (v2DocumentBodyResponse, error) {
-	client, err := newAppAPIClient(c, "")
+	client, err := newAppAPIClient(c)
 	if err != nil {
 		return v2DocumentBodyResponse{}, err
 	}
@@ -113,7 +113,7 @@ func rawSessionFromAPI(row api.RawItem) rawSessionEntry {
 }
 
 func (c ProjectControlClient) rawPage(ctx context.Context, project, kind, cursor string) (v2RawRecordsResponse, error) {
-	client, err := newAppAPIClient(c, "")
+	client, err := newAppAPIClient(c)
 	if err != nil {
 		return v2RawRecordsResponse{}, err
 	}
@@ -160,7 +160,7 @@ func (c ProjectControlClient) rawPage(ctx context.Context, project, kind, cursor
 }
 
 func (c ProjectControlClient) rawChildren(ctx context.Context, project, dataset, session, user, cursor string) (v2SessionChildrenResponse, error) {
-	client, err := newAppAPIClient(c, "")
+	client, err := newAppAPIClient(c)
 	if err != nil {
 		return v2SessionChildrenResponse{}, err
 	}
@@ -178,12 +178,12 @@ func (c ProjectControlClient) rawChildren(ctx context.Context, project, dataset,
 }
 
 func commonControllerFor(control ProjectControlClient) (reading.CommonController, error) {
-	client, err := newAppAPIClient(control, "")
+	client, err := newAppAPIClient(control)
 	return reading.CommonController{Client: client}, err
 }
 
 func (c ProjectControlClient) readingSourceSession(ctx context.Context, dataset, session, user string) (Session, error) {
-	client, err := newAppAPIClient(c, "")
+	client, err := newAppAPIClient(c)
 	if err != nil {
 		return Session{}, err
 	}

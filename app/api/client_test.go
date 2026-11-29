@@ -32,7 +32,7 @@ func TestClientHeadersAndTokenFile(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		for key, value := range map[string]string{
 			"Authorization": "Bearer " + token, "X-Memlane-Management": token,
-			"X-Memlane-Reading-Identity": "reader", "Content-Type": "application/json",
+			"Content-Type": "application/json",
 		} {
 			if got := r.Header.Get(key); got != value {
 				t.Errorf("%s = %q, want %q", key, got, value)
@@ -49,8 +49,8 @@ func TestClientHeadersAndTokenFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, cfg := range []Config{
-		{BaseURL: server.URL, ManagementTokenFile: path, ReadingIdentity: "reader"},
-		{BaseURL: server.URL, ManagementToken: token, ManagementTokenFile: "unused", ReadingIdentity: "reader"},
+		{BaseURL: server.URL, ManagementTokenFile: path},
+		{BaseURL: server.URL, ManagementToken: token, ManagementTokenFile: "unused"},
 	} {
 		resp, err := testClient(t, cfg).Search(context.Background(), SearchRequest{Query: "q"})
 		if err != nil || !resp.OK {
@@ -218,10 +218,10 @@ func TestRoutes(t *testing.T) {
 		{"DELETE", "/api/projects/p/acl/a", 204,
 			``, ``,
 			func(c *Client) (any, error) { return nil, c.DeleteProjectACL(ctx, "p", "a") }},
-		{"GET", "/api/knowledge?category=design&cursor=a%2Bb&direction=prev&project_id=p&recall_agent_id=a&recall_event_id=e&sort=recall&unread_only=true", 200,
-			``, `{"items":[{"document_id":"d","is_unread":true}],"prev_cursor":"opaque","category_counts":{"design":4}}`,
+		{"GET", "/api/knowledge?category=design&cursor=a%2Bb&direction=prev&project_id=p&recall_agent_id=a&recall_event_id=e&sort=recall", 200,
+			``, `{"items":[{"document_id":"d"}],"prev_cursor":"opaque","category_counts":{"design":4}}`,
 			func(c *Client) (any, error) {
-				return c.ListKnowledge(ctx, KnowledgePageOptions{Category: "design", Cursor: "a+b", Direction: "prev", ProjectID: "p", RecallAgentID: "a", RecallEventID: "e", Sort: "recall", UnreadOnly: true})
+				return c.ListKnowledge(ctx, KnowledgePageOptions{Category: "design", Cursor: "a+b", Direction: "prev", ProjectID: "p", RecallAgentID: "a", RecallEventID: "e", Sort: "recall"})
 			}},
 		{"GET", "/api/knowledge/ds/d", 200,
 			``, `{"document_id":"d","content":"body","mime_type":"text/plain"}`,
@@ -275,19 +275,6 @@ func TestRoutes(t *testing.T) {
 		{"GET", "/api/search/recent?limit=9", 200,
 			``, `{"recent_searches":[{"query":"words","hit_count":2}],"recent_items":[{"doc_id":"d"}]}`,
 			func(c *Client) (any, error) { return c.RecentSearch(ctx, 9) }},
-		{"GET", "/api/reading-state?project_id=p", 200,
-			``, `{"projects":[{"state_rev":2,"read_horizon_at_ns":"when"}]}`,
-			func(c *Client) (any, error) { return c.ReadingState(ctx, "p") }},
-		{"POST", "/api/reading-state/mark-read", 200,
-			`{"project_id":"p","dataset_id":"ds","doc_ids":["d"]}`, `{"unread_count":2,"marked":1}`,
-			func(c *Client) (any, error) {
-				return c.MarkRead(ctx, MarkReadRequest{ProjectID: "p", DatasetID: "ds", DocIDs: []string{"d"}})
-			}},
-		{"POST", "/api/reading-state/mark-all-read", 200,
-			`{"reading_identity":"reader","project_id":"p","dataset_id":"ds"}`, `{"unread_count":0,"marked":3}`,
-			func(c *Client) (any, error) {
-				return c.MarkAllRead(ctx, MarkReadRequest{ReadingIdentity: "reader", ProjectID: "p", DatasetID: "ds"})
-			}},
 		{"GET", "/api/graph?dataset_id=ds&filter=a+b&project_id=p", 200,
 			``, `{"nodes":[{"id":"n"}],"edges":[{"source":"n","target":"m","relationship":"related"}]}`,
 			func(c *Client) (any, error) { return c.Graph(ctx, "p", "ds", "a b") }},

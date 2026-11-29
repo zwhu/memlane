@@ -63,6 +63,33 @@ func migrateStoreSchema(ctx context.Context, tx *sql.Tx, version int) error {
 			return err
 		}
 	}
+	if version < 8 {
+		if err := migrateCatalogToV8(ctx, tx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func migrateCatalogToV8(ctx context.Context, tx *sql.Tx) error {
+	if err := execSQL(ctx, tx, `
+DROP TABLE IF EXISTS ui_read_items;
+DROP TABLE IF EXISTS ui_read_scopes;
+DROP INDEX IF EXISTS idx_catalog_docs_unread;
+`); err != nil {
+		return fmt.Errorf("remove retired reading state: %w", err)
+	}
+	for _, column := range []string{"created_at_invalid", "doc_seq"} {
+		var exists bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('catalog_docs') WHERE name=?)", column).Scan(&exists); err != nil {
+			return fmt.Errorf("inspect catalog_docs.%s: %w", column, err)
+		}
+		if exists {
+			if err := execSQL(ctx, tx, "ALTER TABLE catalog_docs DROP COLUMN "+column); err != nil {
+				return fmt.Errorf("migrate catalog_docs.%s: %w", column, err)
+			}
+		}
+	}
 	return nil
 }
 

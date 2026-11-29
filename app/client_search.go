@@ -26,8 +26,7 @@ func (c Client) searchType(ctx context.Context, projects []Project, q, searchTyp
 	if !ok {
 		return nil, fmt.Errorf("本地网关尚未配置")
 	}
-	_, baseIdentity, _ := readingIdentityPair(c)
-	apiClient, err := newAppAPIClient(control, baseIdentity)
+	apiClient, err := newAppAPIClient(control)
 	if err != nil {
 		return nil, err
 	}

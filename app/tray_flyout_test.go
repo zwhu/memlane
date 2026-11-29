@@ -176,14 +176,12 @@ func TestV4BadgeAndTrayAlertVerticalAlignment(t *testing.T) {
 		return v
 	}
 
-	var badgeBox, countBox, kbdBox ui.Rect
+	var badgeBox, kbdBox ui.Rect
 	tt := ui.NewTester(func(c *ui.Context) {
 		ui.Row(c).Padding(10).Gap(12).AlignItems(ui.Center).Children(func() {
 			b := v4Badge(c, "提炼异常", "danger")
-			cnt := v4CountBadge(c, "3", true)
 			k := ui.Row(c).Children(func() { v4KbdHint(c, "↵", "打开") })
 			badgeBox = b.Bounds()
-			countBox = cnt.Bounds()
 			kbdBox = k.Bounds()
 		})
 	}, 400, 100)
@@ -196,7 +194,6 @@ func TestV4BadgeAndTrayAlertVerticalAlignment(t *testing.T) {
 		outer ui.Rect
 	}{
 		{"v4Badge", "提炼异常", badgeBox},
-		{"v4CountBadge", "3", countBox},
 		{"v4KbdHint", "↵", kbdBox},
 	} {
 		tr, ok := tt.Find(tc.text)
@@ -454,11 +451,10 @@ func TestSlowSidebarProjectDoesNotBlockOtherProjectBadges(t *testing.T) {
 	}
 }
 
-func TestSidebarShowsUnreadCountWithoutProjectAlertDot(t *testing.T) {
+func TestProjectInboxFailureShowsTrayAndManagementAlerts(t *testing.T) {
 	t.Cleanup(func() { applyAppearance(false) })
 	a, q := projectQueueFixture()
 	q.Loaded = true
-	q.UnreadState = UnreadState{ServerUnreadKnown: true, ServerUnreadCount: 1}
 	if _, isTemplate, _ := a.TrayIconState(); isTemplate {
 		t.Fatal("project anomaly did not mark the macOS status icon")
 	}
@@ -469,8 +465,8 @@ func TestSidebarShowsUnreadCountWithoutProjectAlertDot(t *testing.T) {
 		applyAppearance(dark)
 		tt.SetDark(dark)
 		tt.Frame()
-		if !tt.HasText("未读记忆：memlane") || tt.HasText("待处理文档：memlane") {
-			t.Fatalf("sidebar did not show only the unread badge in dark=%t", dark)
+		if tt.HasText("待处理文档：memlane") {
+			t.Fatalf("sidebar showed a project alert in dark=%t", dark)
 		}
 		name := "project-sidebar-no-alert-dot-light"
 		if dark {
@@ -526,10 +522,6 @@ func TestTrayFlyoutSyncsTodayCountAndProjectQueuesFromRuntimeMonitor(t *testing.
 	// and per-project queue q.Next is throttled far in the future.
 	today := time.Now().Format("2006-01-02")
 	p := a.access.Directory.Projects[0]
-	q := a.projectQueueStateFor(p)
-	q.Loaded = true
-	q.Next = time.Now().Add(time.Hour)
-	q.InboxProcessing = 0
 
 	var phase int
 	a.Config.ProjectControl = readingControlConfig(t, "http://127.0.0.1:18991")
@@ -549,6 +541,11 @@ func TestTrayFlyoutSyncsTodayCountAndProjectQueuesFromRuntimeMonitor(t *testing.
 		}
 	})}
 	a.syncSettingsTransport()
+	for _, project := range a.access.Directory.Projects {
+		q := a.projectQueueStateFor(project)
+		q.Loaded = true
+		q.Next = time.Now().Add(time.Hour)
+	}
 	a.access.Loaded = true
 	a.access.Next = time.Now().Add(time.Hour)
 	updates := make(chan func(), 16)
@@ -848,8 +845,6 @@ func TestForegroundPollingRefreshesActiveInboxAndStopsCleanly(t *testing.T) {
 		switch r.URL.Path {
 		case "/v1/capabilities":
 			fmt.Fprint(w, `{"reading_contract":"catalog-cursor-v1","features":{"async_capture":true}}`)
-		case "/api/reading-state":
-			fmt.Fprint(w, `{"projects":[{"project_id":"p","dataset_id":"ds","unread_count":1,"state_rev":1}]}`)
 		case "/api/projects/p":
 			n := projectCalls.Add(1)
 			pending := 2

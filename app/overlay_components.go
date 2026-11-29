@@ -142,9 +142,6 @@ func (a *App) itemList(c *ui.Context, s *pane, common bool) {
 					kind = commonCategoryLabel(i.CommonCategory)
 				}
 				ui.Row(c).FillWidth().MinWidth(0).Height(18).Shrink(0).AlignItems(ui.Center).Gap(sp2).Children(func() {
-					if a.itemIsUnread(i) {
-						v4UnreadDot(c)
-					}
 					agentLogo(c, recentAgentIcon(i), 16).Tooltip("来源 Agent：" + sourceAgentName(i))
 					v4CategoryChip(c, kind)
 					ui.Spacer(c)

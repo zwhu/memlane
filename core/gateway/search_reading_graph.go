@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"slices"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	"github.com/zwhu/memlane/core/domain"
@@ -51,7 +50,7 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 	var refs []datasetRef
 	err := snapshot(ctx, s.cfg.Store, func(tx *sql.Tx) error {
 		var err error
-		refs, err = datasetRefs(ctx, tx, readingIdentity(r))
+		refs, err = datasetRefs(ctx, tx)
 		if err != nil {
 			return err
 		}
@@ -173,8 +172,8 @@ func catalogSearch(ctx context.Context, db sqlRead, in searchInput, refs []datas
 	}
 	match := `(instr(lower(d.doc_name),lower(?2))>0 OR instr(lower(d.doc_label),lower(?2))>0 OR instr(lower(d.category),lower(?2))>0
 		OR instr(lower(d.common_category),lower(?2))>0 OR d.doc_id=?2 OR d.session_id=?2)`
-	query := "SELECT " + docFields + "," + unreadExpr + "," + projectField + ` FROM json_each(?1) ref JOIN catalog_docs d ON d.dataset_id=json_extract(ref.value,'$.id')` +
-		readingJoins + recallCountJoin + " WHERE " + match
+	query := "SELECT " + docFields + "," + projectField + ` FROM json_each(?1) ref JOIN catalog_docs d ON d.dataset_id=json_extract(ref.value,'$.id')` +
+		recallCountJoin + " WHERE " + match
 	switch in.Filter {
 	case "knowledge":
 		query += " AND d.is_knowledge=1 AND d.kind<>'common'"
@@ -207,7 +206,7 @@ func (s *Server) searchRecent(w http.ResponseWriter, r *http.Request) {
 	var items []catalogItem
 	var sessions []rawItem
 	err := snapshot(ctx, s.cfg.Store, func(tx *sql.Tx) error {
-		refs, err := datasetRefs(ctx, tx, readingIdentity(r))
+		refs, err := datasetRefs(ctx, tx)
 		if err != nil {
 			return err
 		}
@@ -235,138 +234,6 @@ func (s *Server) searchRecent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"recent_searches": s.searches.recent(limit), "recent_items": items, "generation": catalogGeneration, "knowledge_items": items, "session_items": sessions})
-}
-
-type readingStateView struct {
-	ProjectID   string `json:"project_id"`
-	DatasetID   string `json:"dataset_id"`
-	ScopeHash   string `json:"scope_hash"`
-	UnreadCount int    `json:"unread_count"`
-	StateRev    int64  `json:"state_rev"`
-	ReadHorizon string `json:"read_horizon_at_ns"`
-}
-
-func readStateFor(ctx context.Context, db sqlRead, ref datasetRef) (readingStateView, error) {
-	v := readingStateView{ProjectID: ref.ProjectID, DatasetID: ref.ID, ScopeHash: ref.ScopeHash, ReadHorizon: domain.FormatUTCNS(time.Time{})}
-	if ref.ScopeHash == "" {
-		return v, nil
-	}
-	err := db.QueryRowContext(ctx, `SELECT state_rev,COALESCE(NULLIF(read_horizon_at_ns,''),?),
-		CASE WHEN initialized=1 THEN
-		 (SELECT count(*) FROM catalog_docs d WHERE d.dataset_id=rs.dataset_id AND d.is_knowledge=1
-		  AND d.created_at_invalid=0 AND d.created_at_ns>rs.read_horizon_at_ns
-		  AND NOT EXISTS(SELECT 1 FROM ui_read_items i WHERE i.scope_hash=rs.scope_hash AND i.doc_id=d.doc_id))
-		 +(SELECT count(*) FROM catalog_docs d WHERE d.dataset_id=rs.dataset_id AND d.is_knowledge=1
-		  AND d.created_at_invalid=1
-		  AND NOT EXISTS(SELECT 1 FROM ui_read_items i WHERE i.scope_hash=rs.scope_hash AND i.doc_id=d.doc_id))
-		 +(SELECT count(*) FROM ui_read_items i JOIN catalog_docs d ON d.dataset_id=rs.dataset_id AND d.doc_id=i.doc_id
-		  WHERE i.scope_hash=rs.scope_hash AND i.is_read=0 AND d.is_knowledge=1)
-		ELSE 0 END
-		FROM ui_read_scopes rs WHERE rs.scope_hash=? AND rs.project_id=? AND rs.dataset_id=?`,
-		v.ReadHorizon, ref.ScopeHash, ref.ProjectID, ref.ID).Scan(&v.StateRev, &v.ReadHorizon, &v.UnreadCount)
-	if errors.Is(err, sql.ErrNoRows) {
-		err = nil
-	}
-	return v, err
-}
-
-func (s *Server) readingState(w http.ResponseWriter, r *http.Request) {
-	identity := readingIdentity(r)
-	if identity == "" {
-		writeError(w, 400, "reading_identity_required", "reading identity required")
-		return
-	}
-	ctx := r.Context()
-	out := []readingStateView{}
-	err := snapshot(ctx, s.cfg.Store, func(tx *sql.Tx) error {
-		refs, err := datasetRefs(ctx, tx, identity)
-		if err != nil {
-			return err
-		}
-		for _, ref := range refs {
-			if ref.Kind != "project" || r.URL.Query().Get("project_id") != "" && ref.ProjectID != r.URL.Query().Get("project_id") {
-				continue
-			}
-			state, err := readStateFor(ctx, tx, ref)
-			if err != nil {
-				return err
-			}
-			out = append(out, state)
-		}
-		return nil
-	})
-	if err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	writeJSON(w, 200, map[string]any{"projects": out})
-}
-
-func (s *Server) markReading(w http.ResponseWriter, r *http.Request) {
-	var in struct {
-		Identity  string   `json:"reading_identity"`
-		ProjectID string   `json:"project_id"`
-		DatasetID string   `json:"dataset_id"`
-		DocIDs    []string `json:"doc_ids"`
-	}
-	if !decodeJSON(w, r, s.cfg.MaxBodyBytes, &in) {
-		return
-	}
-	if in.Identity == "" {
-		in.Identity = readingIdentity(r)
-	}
-	in.Identity = strings.TrimSpace(in.Identity)
-	all := strings.HasSuffix(r.Pattern, "/mark-all-read")
-	if in.Identity == "" || in.ProjectID == "" || in.DatasetID == "" || !all && (len(in.DocIDs) < 1 || len(in.DocIDs) > 200) {
-		writeDomainError(w, domain.ErrInvalidArgument)
-		return
-	}
-	ctx := r.Context()
-	s.registryMu.Lock()
-	defer s.registryMu.Unlock()
-	p, err := s.cfg.Store.GetProject(ctx, in.ProjectID)
-	if err == nil && p.DatasetID != in.DatasetID {
-		err = domain.ErrForbidden
-	}
-	if err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	slices.Sort(in.DocIDs)
-	ids := slices.Compact(in.DocIDs)
-	scope, err := s.cfg.Store.EnsureReadScope(ctx, in.Identity, in.ProjectID, in.DatasetID)
-	if err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	if all {
-		var horizon string
-		var rowID int64
-		err = s.cfg.Store.DB().QueryRowContext(ctx, `SELECT MAX(?,COALESCE(MAX(created_at_ns) FILTER(WHERE created_at_invalid=0),'')),
-			COALESCE(MAX(doc_seq),0) FROM catalog_docs WHERE dataset_id=? AND is_knowledge=1`,
-			domain.NowUTCNS(), in.DatasetID).Scan(&horizon, &rowID)
-		if err == nil {
-			err = s.cfg.Store.MarkAllReadInScope(ctx, scope.ScopeHash, horizon, max(0, rowID))
-		}
-		if err != nil {
-			writeDomainError(w, err)
-			return
-		}
-	} else {
-		if err := s.cfg.Store.MarkCatalogDocsRead(ctx, scope.ScopeHash, in.DatasetID, ids); err != nil {
-			writeDomainError(w, err)
-			return
-		}
-	}
-	view, err := readStateFor(ctx, s.cfg.Store.DB(), datasetRef{ID: in.DatasetID, ProjectID: in.ProjectID, ScopeHash: scope.ScopeHash})
-	if err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	writeJSON(w, 200, struct {
-		readingStateView
-		Marked int `json:"marked"`
-	}{view, len(ids)})
 }
 
 func (s *Server) graph(w http.ResponseWriter, r *http.Request) {

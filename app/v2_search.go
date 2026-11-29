@@ -54,7 +54,7 @@ type v2SearchRecentResponse struct {
 	RecentItems    json.RawMessage       `json:"recent_items,omitempty"`
 }
 
-func (c ProjectControlClient) searchRecentV2(ctx context.Context, readingID string, limit int, projectID, datasetID string) (v2SearchRecentResponse, error) {
+func (c ProjectControlClient) searchRecentV2(ctx context.Context, limit int, projectID, datasetID string) (v2SearchRecentResponse, error) {
 	var out v2SearchRecentResponse
 	q := url.Values{}
 	if limit > 0 {
@@ -67,7 +67,7 @@ func (c ProjectControlClient) searchRecentV2(ctx context.Context, readingID stri
 		q.Set("dataset_id", datasetID)
 	}
 	path := "/v1/search/recent?" + q.Encode()
-	err := c.requestWithHeaders(ctx, "GET", path, v2IdentityHeaders(readingID), nil, &out, 512*1024)
+	err := c.requestWithHeaders(ctx, "GET", path, nil, nil, &out, 512*1024)
 	return out, err
 }
 
@@ -78,7 +78,7 @@ type v2SearchMetadataResponse struct {
 	HasMore    bool              `json:"has_more"`
 }
 
-func (c ProjectControlClient) searchMetadataV2(ctx context.Context, readingID, query, filter string, limit int, projectID, datasetID string) (v2SearchMetadataResponse, error) {
+func (c ProjectControlClient) searchMetadataV2(ctx context.Context, query, filter string, limit int, projectID, datasetID string) (v2SearchMetadataResponse, error) {
 	var out v2SearchMetadataResponse
 	q := url.Values{}
 	q.Set("q", query)
@@ -96,6 +96,6 @@ func (c ProjectControlClient) searchMetadataV2(ctx context.Context, readingID, q
 		q.Set("dataset_id", datasetID)
 	}
 	path := "/v1/search/metadata?" + q.Encode()
-	err := c.requestWithHeaders(ctx, "GET", path, v2IdentityHeaders(readingID), nil, &out, 512*1024)
+	err := c.requestWithHeaders(ctx, "GET", path, nil, nil, &out, 512*1024)
 	return out, err
 }

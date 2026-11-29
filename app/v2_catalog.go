@@ -20,8 +20,6 @@ type v2ProjectKnowledgeResponse struct {
 	CatalogVersion string            `json:"catalog_version"`
 	Sort           string            `json:"sort"`
 	TotalFiltered  int               `json:"total_filtered"`
-	UnreadCount    int               `json:"unread_count"`
-	UnreadStateRev int64             `json:"unread_state_rev,omitempty"`
 	CategoryCounts map[string]int    `json:"category_counts"`
 	Items          []v2KnowledgeItem `json:"items"`
 	NextCursor     string            `json:"next_cursor"`
@@ -30,11 +28,11 @@ type v2ProjectKnowledgeResponse struct {
 	HasPrev        bool              `json:"has_prev"`
 }
 
-func (c ProjectControlClient) projectKnowledgeV2(ctx context.Context, readingID, projectID, sortBy, category string, unreadOnly bool, recallAgentID, recallEventID string, limit int, cursor string) (v2ProjectKnowledgeResponse, error) {
-	return c.projectKnowledgePageV2(ctx, readingID, projectID, sortBy, category, unreadOnly, recallAgentID, recallEventID, limit, v2KnowledgePageOpts{Cursor: cursor})
+func (c ProjectControlClient) projectKnowledgeV2(ctx context.Context, projectID, sortBy, category string, recallAgentID, recallEventID string, limit int, cursor string) (v2ProjectKnowledgeResponse, error) {
+	return c.projectKnowledgePageV2(ctx, projectID, sortBy, category, recallAgentID, recallEventID, limit, v2KnowledgePageOpts{Cursor: cursor})
 }
 
-func (c ProjectControlClient) projectKnowledgePageV2(ctx context.Context, readingID, projectID, sortBy, category string, unreadOnly bool, recallAgentID, recallEventID string, limit int, opts v2KnowledgePageOpts) (v2ProjectKnowledgeResponse, error) {
+func (c ProjectControlClient) projectKnowledgePageV2(ctx context.Context, projectID, sortBy, category string, recallAgentID, recallEventID string, limit int, opts v2KnowledgePageOpts) (v2ProjectKnowledgeResponse, error) {
 	var out v2ProjectKnowledgeResponse
 	q := url.Values{}
 	if sortBy != "" {
@@ -42,9 +40,6 @@ func (c ProjectControlClient) projectKnowledgePageV2(ctx context.Context, readin
 	}
 	if category != "" {
 		q.Set("category", category)
-	}
-	if unreadOnly {
-		q.Set("unread_only", "1")
 	}
 	if recallAgentID != "" && recallEventID != "" {
 		q.Set("recall_agent_id", recallAgentID)
@@ -66,7 +61,7 @@ func (c ProjectControlClient) projectKnowledgePageV2(ctx context.Context, readin
 	if enc := q.Encode(); enc != "" {
 		path += "?" + enc
 	}
-	err := c.requestWithHeaders(ctx, "GET", path, v2IdentityHeaders(readingID), nil, &out, 512*1024)
+	err := c.requestWithHeaders(ctx, "GET", path, nil, nil, &out, 512*1024)
 	return out, err
 }
 

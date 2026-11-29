@@ -53,26 +53,24 @@ type SessionDetail struct {
 	HistoryMissingReason string  `json:"history_missing_reason,omitempty"`
 }
 type Item struct {
-	RecallStats                                                           *KnowledgeRecallStats
-	SearchMatch                                                           string
-	SessionSummary                                                        string
+	RecallStats                                                                        *KnowledgeRecallStats
+	SearchMatch                                                                        string
+	SessionSummary                                                                     string
 	CommonCategory                                                                     string
 	ParentTitle                                                                        string
 	ID, Dataset, Kind, Title, Date, Preview, Body, Source, SourceAgent, SourceDocument string
-	Document                                                              *Document
-	Session                                                               *Session
-	Detail                                                                *SessionDetail
-	Subagents                                                             []Item
-	SubagentTotalCount                                                    int
-	SubagentsHasMore                                                      bool
-	SubagentsNextCursor                                                   string
-	SubagentsLoading                                                      bool
-	ReadingState, ReadingError                                            string
-	BodyLoaded                                                            bool
-	PreviewTruncated                                                      bool
-	BodyTruncated                                                         bool
-	ServerUnread                                                          bool
-	ServerUnreadKnown                                                     bool
+	Document                                                                           *Document
+	Session                                                                            *Session
+	Detail                                                                             *SessionDetail
+	Subagents                                                                          []Item
+	SubagentTotalCount                                                                 int
+	SubagentsHasMore                                                                   bool
+	SubagentsNextCursor                                                                string
+	SubagentsLoading                                                                   bool
+	ReadingState, ReadingError                                                         string
+	BodyLoaded                                                                         bool
+	PreviewTruncated                                                                   bool
+	BodyTruncated                                                                      bool
 }
 
 type KnowledgeRecallStats struct {

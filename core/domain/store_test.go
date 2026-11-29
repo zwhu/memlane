@@ -90,6 +90,54 @@ func TestStoreSchema(t *testing.T) {
 	}
 }
 
+func TestStoreSchemaV8RemovesPersonalReadingHistory(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "v7.sqlite3")
+	store, err := OpenStore(path)
+	must(t, err)
+	want := CatalogDoc{
+		DatasetID: "ds", DocID: "memory", Kind: "knowledge", IsKnowledge: true, DocLabel: "Keep this memory",
+		CreatedAtNS: "2026-11-29T10:00:00.000000000Z", EffectiveDate: "2026-11-29", SortTSDescKey: -42, RecallCount: 3,
+	}
+	must(t, store.UpsertCatalogDoc(ctx, want))
+	must(t, execSQL(ctx, store.DB(), `
+		ALTER TABLE catalog_docs ADD COLUMN created_at_invalid INTEGER NOT NULL DEFAULT 0 CHECK(created_at_invalid IN (0,1));
+		ALTER TABLE catalog_docs ADD COLUMN doc_seq INTEGER NOT NULL DEFAULT 0;
+		CREATE INDEX idx_catalog_docs_unread ON catalog_docs(dataset_id,is_knowledge,created_at_invalid,created_at_ns,doc_id);
+		CREATE TABLE ui_read_scopes(scope_hash TEXT PRIMARY KEY);
+		CREATE TABLE ui_read_items(scope_hash TEXT REFERENCES ui_read_scopes(scope_hash),doc_id TEXT);
+		INSERT INTO ui_read_scopes VALUES('scope');
+		INSERT INTO ui_read_items VALUES('scope','memory');
+		UPDATE schema_meta SET schema_version=7;
+	`))
+	must(t, store.Close())
+
+	for range 2 {
+		reopened, err := OpenStore(path)
+		must(t, err)
+		func() {
+			defer func() { must(t, reopened.Close()) }()
+			version, err := reopened.SchemaVersion()
+			must(t, err)
+			if version != SchemaVersion {
+				t.Fatalf("migrated version = %d, want %d", version, SchemaVersion)
+			}
+			var legacyObjects int
+			must(t, reopened.DB().QueryRowContext(ctx, `SELECT
+				(SELECT COUNT(*) FROM sqlite_schema WHERE name IN ('ui_read_scopes','ui_read_items','idx_catalog_docs_unread')) +
+				(SELECT COUNT(*) FROM pragma_table_info('catalog_docs') WHERE name IN ('created_at_invalid','doc_seq'))`).Scan(&legacyObjects))
+			if legacyObjects != 0 {
+				t.Fatalf("v8 migration retained %d retired schema objects", legacyObjects)
+			}
+			docs, err := reopened.ListCatalogDocs(ctx, want.DatasetID, "knowledge", 10)
+			must(t, err)
+			if len(docs) != 1 || docs[0] != want {
+				t.Fatalf("v8 migration changed catalog data: %+v, want %+v", docs, want)
+			}
+		}()
+	}
+}
+
 func TestConcurrentStoreReadWrites(t *testing.T) {
 	s := newTestStore(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -151,9 +199,6 @@ func TestClearCatalogProjection(t *testing.T) {
 		INSERT INTO recall_hits VALUES('a','e','d','doc');
 		INSERT INTO recall_doc_counts(dataset_id,document_id) VALUES('d','doc');
 		INSERT INTO recall_query_stats(channel) VALUES('explicit');
-		INSERT INTO ui_read_scopes(scope_hash,project_id,dataset_id,initialized,enabled_at_ns,read_horizon_at_ns,updated_at)
-			VALUES('hash','p','d',1,'','','');
-		INSERT INTO ui_read_items VALUES('hash','doc',1,'');
 		INSERT INTO capture_receipts(capture_key,user_id,dataset_id,session_id,message_id,payload_sha256,entry_type,status,updated_at)
 			VALUES('key','u','d','s','m','sha','qa','pending','');
 		INSERT INTO capture_inbox(id,project_id,dataset_id,agent_id,session_id,message_id,kind,payload_json,status,created_at,updated_at)
@@ -237,56 +282,6 @@ func TestRecallMaterialization(t *testing.T) {
 	if len(stats) != 1 || stats[0] != (RecallQueryStat{"explicit", 2, 1, 1, 2, "last"}) {
 		t.Fatalf("recall query stats: %+v", stats)
 	}
-}
-
-func TestReadingScopeAndUnreadBranches(t *testing.T) {
-	s := newTestStore(t)
-	ctx := context.Background()
-	scopeHash := KnowledgeReadScopeHash("identity/", "project", "dataset")
-	if scopeHash != "ba9e583bce83771f0adeaf1a2c48f618d49f9f6b865f610d7cc081b4e81d50d0" {
-		t.Fatalf("legacy double slash hash = %s", scopeHash)
-	}
-	for _, stamp := range []string{"2026-11-01T01:02:03.123456Z", "2026-11-01T01:02:03.123456789+00:00", "2026-02-30T01:02:03.123456789Z"} {
-		if IsValidUTCNS(stamp) {
-			t.Errorf("accepted invalid ns timestamp %s", stamp)
-		}
-	}
-	if !IsValidUTCNS(migrationNS) {
-		t.Fatal("rejected ns timestamp")
-	}
-	scope := ReadScope{ScopeHash: scopeHash, ProjectID: "project", DatasetID: "dataset", Initialized: true,
-		EnabledAtNS: migrationNS, ReadHorizonAtNS: migrationNS}
-	must(t, s.UpsertReadScope(ctx, scope))
-	scope.EnabledAtNS = "2026-01-01"
-	wantError(t, s.UpsertReadScope(ctx, scope), ErrInvalidArgument)
-	newer := "2026-11-01T01:02:03.123456790Z"
-	add := func(id, stamp string, invalid bool) {
-		t.Helper()
-		must(t, s.UpsertCatalogDoc(ctx, CatalogDoc{DatasetID: "dataset", DocID: id, Kind: "knowledge", IsKnowledge: true,
-			CreatedAtNS: stamp, CreatedAtInvalid: invalid}))
-	}
-	unread := func(want int) {
-		t.Helper()
-		got, err := s.CountUnreadInScope(ctx, scopeHash)
-		must(t, err)
-		if got != want {
-			t.Fatalf("unread = %d, want %d", got, want)
-		}
-	}
-	add("horizon", migrationNS, false)
-	add("explicit-unread", migrationNS, false)
-	unread(0)
-	add("new", newer, false)
-	unread(1)
-	add("invalid", "", true)
-	unread(2)
-	must(t, s.SetReadItem(ctx, scopeHash, "explicit-unread", false))
-	unread(3)
-	must(t, s.SetReadItem(ctx, scopeHash, "new", true))
-	must(t, s.SetReadItem(ctx, scopeHash, "invalid", true))
-	unread(1)
-	must(t, s.MarkAllReadInScope(ctx, scopeHash, newer, 20))
-	unread(0)
 }
 
 func TestSessionDrift(t *testing.T) {

@@ -55,7 +55,7 @@ func catalogItem(row api.CatalogItem) Item {
 	}
 	return Item{ID: id, ProjectID: row.ProjectID, Dataset: row.DatasetID, Kind: row.Kind,
 		Title: row.Title, Date: row.EffectiveDate, SourceDocument: row.DocName,
-		Unread: row.IsUnread, RecallCount: row.RecallCount, Category: row.Category}
+		RecallCount: row.RecallCount, Category: row.Category}
 }
 
 func catalogItems[T any](rows []api.CatalogItem, convert func(Item) T) []T {

@@ -53,7 +53,6 @@ type DepsOf[T any] struct {
 	OpenItem, RetryTitle              func(T)
 	OpenRecalled                      func(RecallEvent, string)
 	NavigateProject                   func(string)
-	ItemIsUnread                      func(T) bool
 	SourceName                        func(T) string
 	ItemDate                          func(T, *time.Location) (string, bool)
 	WithdrawItem                      func(*T)

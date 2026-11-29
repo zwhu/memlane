@@ -335,10 +335,6 @@ var legacyTableGroups = []struct {
 		{"recall_doc_counts", "recall_doc_counts", recallDocColumns},
 		{"recall_query_stats", "recall_query_stats", "channel,total_queries,hit_queries,empty_queries,total_hits,last_query_at"},
 	}},
-	{"ui-reading-state.sqlite3", []legacyTable{
-		{"ui_read_scopes", "ui_read_scopes", readScopeColumns},
-		{"ui_read_items", "ui_read_items", "scope_hash,doc_id,is_read,updated_at"},
-	}},
 	{"capture-receipts.sqlite3", []legacyTable{{"capture_receipts", "capture_receipts", receiptColumns}}},
 	{"session-drift.sqlite3", []legacyTable{
 		{"session_project_hits", "session_project_hits", "bound_dataset_id,session_id,target_project_id,read_count,write_count,command_count,updated_at"},

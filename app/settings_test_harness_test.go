@@ -11,8 +11,6 @@ import (
 
 type v2MessageSummaryResponse = settings.ProjectMessageSummary
 
-type v2UnreadPreviewItem = settings.UnreadPreviewItem
-
 type BacklogJob = settings.BacklogJob
 
 type ServiceMonitorSnapshot = settings.ServiceMonitorSnapshot

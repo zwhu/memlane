@@ -101,11 +101,6 @@ func RecallChip(c *mygoui.Context, tok *Tokens, label, tip string, count int) my
 	return mygoui.Text(c, label).Font(FontUI).FontSize(FSCaption).FontWeight(400).FontFeatures("tnum").TextColor(tok.Text4).SingleLine().Tooltip(tip).Shrink(0)
 }
 
-// UnreadDot draws the 6px accent indicator dot for unread knowledge.
-func UnreadDot(c *mygoui.Context, tok *Tokens, label, tooltip string) mygoui.Element {
-	return mygoui.Box(c).Label(label).Size(6, 6).Radius(3).Background(tok.Accent).Shrink(0).Tooltip(tooltip)
-}
-
 // Switch renders a compact V4 toggle switch (26x16) with a bouncy spring knob.
 func Switch(c *mygoui.Context, tok *Tokens, key string, on *bool, label string, onChange func()) mygoui.Element {
 	btn := mygoui.ButtonBase(c.Key(key)).Role(mygoui.RoleSwitch).Label(label).
@@ -287,29 +282,6 @@ func Segmented(c *mygoui.Context, tok *Tokens, key, label string, selected *int,
 		track.OnChange(onChange)
 	}
 	return host
-}
-
-func CountBadge(c *mygoui.Context, tok *Tokens, label string, active bool) mygoui.Element {
-	bg, fg := tok.Fill2, tok.Text2
-	if active {
-		bg, fg = tok.Accent, tok.OnAccent
-	}
-	return mygoui.Row(c).
-		MinWidth(20).Height(20).Padding(0, Sp2).Radius(10).
-		Background(bg).AlignItems(mygoui.Center).Justify(mygoui.Center).Shrink(0).
-		Children(func() {
-			mygoui.Text(c, label).
-				Font(FontUI).FontSize(FSCaption).FontWeight(600).FontFeatures("tnum").
-				TextColor(fg).SingleLine()
-		})
-}
-
-// FormatBadgeCount formats unread counts for sidebar badges.
-func FormatBadgeCount(count int) string {
-	if count > 99 {
-		return "99+"
-	}
-	return fmt.Sprint(count)
 }
 
 // StripInlineBackticks removes markdown backtick wrappers from single/multi-line

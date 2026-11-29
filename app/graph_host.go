@@ -65,11 +65,11 @@ func (a *App) configureGraphTransport() {
 	client := a.Client
 	if control, ok := a.accessClient(); ok {
 		g.ClientFactory = func() (*api.Client, error) {
-			identity, err := readingIdentity(Client{Config: client.Config})
+			_, err := readingIdentity(Client{Config: client.Config})
 			if err != nil {
 				return nil, err
 			}
-			return newAppAPIClient(control, identity)
+			return newAppAPIClient(control)
 		}
 	}
 }
