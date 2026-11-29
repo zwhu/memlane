@@ -1079,7 +1079,7 @@ func TestWave4DDualStateMainWindowAndTrayAcrossAppearances(t *testing.T) {
 			trayTT := ui.NewTester(a.TrayFlyoutView, TrayFlyoutWidth, a.TrayFlyoutHeight())
 			trayTT.SetDark(appearance.dark)
 			trayTT.Frame()
-			if !trayTT.HasText("采集正常，引擎启动中，2 条待处理") || !trayTT.HasText("启动中") {
+			if !trayTT.HasText("采集正常，引擎启动中 · 2 项待处理，0 项处理中") || !trayTT.HasText("启动中") {
 				t.Fatalf("missing starting dual-state copy in tray flyout (%s): %v", appearance.name, trayTT.Texts())
 			}
 
@@ -1106,7 +1106,7 @@ func TestWave4DDualStateMainWindowAndTrayAcrossAppearances(t *testing.T) {
 			pausedHeight := a.TrayFlyoutHeight()
 			mainTT.Frame()
 			for _, want := range []string{
-				"提炼已暂停，采集仍在继续。已有 5 条记录等待提炼。",
+				"继续接收新消息，暂缓启动新提炼任务。采集与提炼队列中，4 项待处理，1 项处理中。",
 				"原因：cognee_boot_failed: port 18171 in use",
 				"查看服务与日志",
 			} {
@@ -1119,13 +1119,13 @@ func TestWave4DDualStateMainWindowAndTrayAcrossAppearances(t *testing.T) {
 			}
 
 			_, _, pausedTip := a.TrayIconState()
-			if !strings.Contains(pausedTip, "采集正常，提炼暂停，5 条待处理") {
+			if !strings.Contains(pausedTip, "新提炼暂缓 · 4 项待处理，1 项处理中") {
 				t.Fatalf("unexpected paused tray tooltip: %q", pausedTip)
 			}
 			trayPausedTT := ui.NewTester(a.TrayFlyoutView, TrayFlyoutWidth, pausedHeight)
 			trayPausedTT.SetDark(appearance.dark)
 			trayPausedTT.Frame()
-			if !trayPausedTT.HasText("采集正常，提炼暂停，5 条待处理") {
+			if !trayPausedTT.HasText("新提炼暂缓 · 4 项待处理，1 项处理中") {
 				t.Fatalf("missing paused dual-state text in %s tray flyout: %v", appearance.name, trayPausedTT.Texts())
 			}
 
@@ -1155,7 +1155,7 @@ func TestWave4DDualStateMainWindowAndTrayAcrossAppearances(t *testing.T) {
 				t.Fatalf("expected TrayFlyoutHeight to account for dual-state strip: paused=%d recovered=%d", pausedHeight, recoveredHeight)
 			}
 			mainTT.Frame()
-			if mainTT.HasText("提炼已暂停，采集仍在继续。") || mainTT.HasText("记忆引擎正在启动") {
+			if mainTT.HasText("继续接收新消息，暂缓启动新提炼任务。") || mainTT.HasText("记忆引擎正在启动") {
 				t.Fatalf("dual-state banner did not clear after engine recovery: %v", mainTT.Texts())
 			}
 		})
@@ -1317,7 +1317,7 @@ func TestWave4DEngineFaultWithoutExtractionPauseAndStaleStartingPrecedence(t *te
 		t.Fatalf("model startup_error with engine_ok=true must not set EngineFault: %+v", modelPaused)
 	}
 	dot, label := a.trayOverallServiceStatus()
-	if dot != "warn" || a.trayStatusLevel() != "warn" || label != "采集正常，提炼暂停，3 条待处理" {
+	if dot != "warn" || a.trayStatusLevel() != "warn" || label != "继续采集，新提炼暂缓" {
 		t.Fatalf("expected consistent warn styling for model-paused extraction: dot=%q level=%q label=%q", dot, a.trayStatusLevel(), label)
 	}
 }

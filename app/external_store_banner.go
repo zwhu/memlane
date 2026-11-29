@@ -1,7 +1,6 @@
 package app
 
 import (
-	"fmt"
 	"strings"
 
 	"github.com/egoist/mygo/ui"
@@ -146,8 +145,8 @@ func (a *App) serviceDualStateBanner(c *ui.Context) {
 				ui.Column(c).Grow(1).MinWidth(0).Gap(sp1).Children(func() {
 					ui.Text(c, "记忆引擎正在启动，已可正常浏览历史记忆并继续采集对话。").
 						Font(fontUI).FontSize(fsBody).FontWeight(500).TextColor(tok.Text1).LineHeight(1.4)
-					if summary.BacklogCount > 0 {
-						ui.Text(c, fmt.Sprintf("当前有 %d 条记录等待引擎就绪后自动提炼。", summary.BacklogCount)).
+					if counts := summary.QueueCountsText(); counts != "" {
+						ui.Text(c, "采集与提炼队列中，"+counts+"。").
 							Font(fontUI).FontSize(fsFootnote).FontWeight(400).TextColor(tok.Text2).LineHeight(1.45)
 					}
 				})
@@ -166,9 +165,9 @@ func (a *App) serviceDualStateBanner(c *ui.Context) {
 	key := "service-engine-fault"
 	if summary.ExtractionPaused {
 		key = "service-extraction-paused"
-		headline = "提炼已暂停，采集仍在继续。"
-		if summary.BacklogCount > 0 {
-			headline = fmt.Sprintf("提炼已暂停，采集仍在继续。已有 %d 条记录等待提炼。", summary.BacklogCount)
+		headline = "继续接收新消息，暂缓启动新提炼任务。"
+		if counts := summary.QueueCountsText(); counts != "" {
+			headline += "采集与提炼队列中，" + counts + "。"
 		}
 		if a.monitor.State != "exited" && a.monitor.State != "degraded" {
 			dotState = "warn"

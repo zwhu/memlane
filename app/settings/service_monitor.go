@@ -135,8 +135,17 @@ type DualStateSummary struct {
 	EngineStarting   bool
 	ExtractionPaused bool
 	EngineFault      bool
-	BacklogCount     int
+	Pending          int
+	Processing       int
 	Reason           string
+}
+
+// QueueCountsText describes capture and extraction work across both queue states.
+func (s DualStateSummary) QueueCountsText() string {
+	if s.Pending == 0 && s.Processing == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%d 项待处理，%d 项处理中", s.Pending, s.Processing)
 }
 
 type dualStateCacheKey struct {
@@ -242,7 +251,7 @@ func (a *Controller) DualStateSummary() DualStateSummary {
 	engineStarting := gatewayHealthy && (m.State == "starting" ||
 		(m.State == "" && snap != nil && (snap.State == "starting" || snap.EnginePhase == "starting")))
 
-	backlog := 0
+	var pending, processing int
 	var startupErr, snapLastErr, pauseReason, statusSummary string
 	hasInbox := false
 	inboxPaused := false
@@ -252,12 +261,8 @@ func (a *Controller) DualStateSummary() DualStateSummary {
 		statusSummary = strings.TrimSpace(snap.StatusSummary)
 		if snap.Inbox != nil {
 			hasInbox = true
-			if snap.Inbox.Pending > 0 {
-				backlog += snap.Inbox.Pending
-			}
-			if snap.Inbox.Processing > 0 {
-				backlog += snap.Inbox.Processing
-			}
+			pending = max(0, snap.Inbox.Pending)
+			processing = max(0, snap.Inbox.Processing)
 			inboxPaused = snap.Inbox.ExtractionPaused
 			pauseReason = strings.TrimSpace(snap.Inbox.PauseReason)
 		}
@@ -281,7 +286,8 @@ func (a *Controller) DualStateSummary() DualStateSummary {
 		EngineStarting:   engineStarting,
 		ExtractionPaused: extractionPaused,
 		EngineFault:      engineFault,
-		BacklogCount:     backlog,
+		Pending:          pending,
+		Processing:       processing,
 		Reason:           reason,
 	}
 	m.dualCacheKey = key
@@ -314,7 +320,7 @@ func humanDualStateReason(startupErr, statusSummary, snapLastErr, monitorLastErr
 	case lower == "no_active_profile":
 		return "尚未配置或启用记忆提炼模型"
 	case lower == "handoff_unconfirmed":
-		return "正在确认模型配置切换，请稍候"
+		return "切换前需等旧模型的任务结束。引擎尚未确认新模型已生效。"
 	}
 	return controlplane.RedactSecretText(raw)
 }

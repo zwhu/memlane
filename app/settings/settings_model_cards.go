@@ -71,10 +71,8 @@ func (a *Controller) generationProfileCards(c *ui.Context, editable ...bool) {
 	}
 	groups := generationWorkspaceGroups(s.Generation, s.DraftMode)
 	setup := a.initialSetup || a.canActivateFirstRuntimeFromSettings()
-	confirmingModel := false
-	if row := s.activeHandoffReceipt(); row != nil && isConfirmingHandoffStatus(row.Status) {
-		confirmingModel = true
-	}
+	handoff := s.activeHandoffReceipt()
+	confirmingModel := handoff != nil && isConfirmingHandoffStatus(handoff.Status)
 	busy := a.environment.Busy || s.Busy || s.HandoffOpen || s.HandoffOperation != "" || s.SaveOperation != "" || confirmingModel
 
 	renderRows := func() {
@@ -100,6 +98,7 @@ func (a *Controller) generationProfileCards(c *ui.Context, editable ...bool) {
 				ref := &GenerationRef{ID: id, Revision: row.Revision}
 				isActive := s.Generation.Active != nil && *s.Generation.Active == *ref
 				isSelected := s.ProfileID == id
+				isTarget := confirmingModel && handoff.Reference == *ref
 				if item.Icon != "" {
 					iconKind := item.Icon
 					available := s.availableProcessingBridge(iconKind)
@@ -118,9 +117,11 @@ func (a *Controller) generationProfileCards(c *ui.Context, editable ...bool) {
 							})
 						},
 						Control: func() {
-							if isActive {
+							if isTarget {
+								kitui.Badge(c, tok, "切换目标", "warn")
+							} else if isActive {
 								if confirmingModel {
-									kitui.Badge(c, tok, "正在确认使用的模型", "warn")
+									kitui.Badge(c, tok, "上次确认使用", "warn")
 								} else {
 									kitui.Badge(c, tok, "使用中", "ok")
 								}
@@ -146,9 +147,11 @@ func (a *Controller) generationProfileCards(c *ui.Context, editable ...bool) {
 				if s.Generation.validated(ref) {
 					state, tone = "已验证", "ok"
 				}
-				if isActive {
+				if isTarget {
+					state, tone = "切换目标", "warn"
+				} else if isActive {
 					if confirmingModel {
-						state, tone = "正在确认使用的模型", "warn"
+						state, tone = "上次确认使用", "warn"
 					} else if edit {
 						state, tone = "当前使用", "ok"
 					} else {

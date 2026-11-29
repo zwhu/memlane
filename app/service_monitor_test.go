@@ -618,7 +618,7 @@ func TestServiceMonitorGatewayOnlyStartingInboxAndCapabilitiesInvalidation(t *te
 		t.Fatalf("ServiceCogneeStatus = (%q, %q), want (\"run\", \"启动中\")", dot, status)
 	}
 	dual := a.settingsController.DualStateSummary()
-	if !dual.GatewayHealthy || !dual.EngineStarting || dual.BacklogCount != 4 {
+	if !dual.GatewayHealthy || !dual.EngineStarting || dual.Pending != 3 || dual.Processing != 1 {
 		t.Fatalf("unexpected starting DualStateSummary: %+v", dual)
 	}
 

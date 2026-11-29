@@ -281,9 +281,7 @@ func (a *Controller) generationWorkspaceContent(c *ui.Context, edit, enable bool
 	activeHandoff := s.activeHandoffReceipt()
 	if enable {
 		title = "提炼方式"
-		if activeHandoff != nil && isConfirmingHandoffStatus(activeHandoff.Status) {
-			desc = "正在确认使用的模型"
-		} else {
+		if activeHandoff == nil || !isConfirmingHandoffStatus(activeHandoff.Status) {
 			desc = "当前：" + generationLabel(s.Generation, s.Generation.Active)
 		}
 	}

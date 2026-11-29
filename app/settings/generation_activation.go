@@ -230,7 +230,7 @@ func (a *Controller) switchAgentBridge() {
 				}
 				// Transport or 5xx error: outcome is unknown, enter confirming state and reconcile.
 				s.Error = ""
-				s.Message = "正在确认使用的模型"
+				s.Message = "正在查询切换到 " + label + " 的结果"
 				s.MessageScope = "generation"
 				s.HandoffOperation = handoffOp
 				s.Handoff = GenerationHandoffDirectory{
@@ -265,7 +265,7 @@ func (a *Controller) switchAgentBridge() {
 						break
 					}
 					s.Error = ""
-					s.Message = "正在确认使用的模型"
+					s.Message = "正在查询切换到 " + label + " 的结果"
 					s.MessageScope = "generation"
 					s.HandoffOperation = handoffOp
 					s.Handoff = handoffDir
@@ -273,7 +273,7 @@ func (a *Controller) switchAgentBridge() {
 					return
 				default:
 					s.Error = ""
-					s.Message = "正在确认使用的模型"
+					s.Message = "正在查询切换到 " + label + " 的结果"
 					s.MessageScope = "generation"
 					s.HandoffOperation = handoffOp
 					s.Handoff = handoffDir

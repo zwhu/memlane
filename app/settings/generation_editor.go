@@ -88,8 +88,12 @@ func (a *Controller) generationPendingOperations(c *ui.Context) {
 		for _, o := range visible {
 			op := o
 			label := map[string]string{"save": "保存配置", "next": "下次启动设置", "handoffs": "切换提炼模型", "delete": "删除配置", "validations": "验证配置"}[op.Kind]
+			name := op.Profile
+			if op.Kind == "handoffs" {
+				name = s.Generation.handoffTarget(GenerationRef{ID: op.Profile, Revision: op.Revision})
+			}
 			ui.Row(c.Key("pending-generation-" + op.Operation)).Gap(12).Children(func() {
-				kitui.Text(c, tok, label+" · "+op.Profile, kitui.RoleMeta).Grow(1)
+				kitui.Text(c, tok, label+" · "+name, kitui.RoleMeta).Grow(1)
 				kitui.TextButton(c, tok, "核对原操作", nil).Label("核对原操作：" + op.Operation).Disabled(s.Busy).OnClick(func() { a.reviewPendingGeneration(op) })
 			})
 		}

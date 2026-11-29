@@ -397,8 +397,10 @@ func TestSwitchAgentBridgeResultUnknownShowsConfirmingModel(t *testing.T) {
 		ui.Column(c).Fill().Padding(24).Children(func() { a.generationWorkspaceFor(c, false, true) })
 	}, 1200, 820)
 	tt.Frame()
-	if !tt.HasText("正在确认使用的模型") {
-		t.Fatalf("expected Settings UI to show 正在确认使用的模型, texts=%v", tt.Texts())
+	for _, want := range []string{"等待引擎确认 TRAE CLI 是否已生效", "查询切换结果", "上次确认使用", "切换目标"} {
+		if !tt.HasText(want) {
+			t.Fatalf("missing handoff text %q: %v", want, tt.Texts())
+		}
 	}
 	if tt.HasText("切换未生效，仍使用原模型") {
 		t.Fatalf("Settings UI falsely claimed old model is still active: texts=%v", tt.Texts())

@@ -39,16 +39,16 @@ func trayDualStateLabelFor(dual settings.DualStateSummary) string {
 		return ""
 	}
 	if dual.EngineStarting {
-		if dual.BacklogCount > 0 {
-			return fmt.Sprintf("采集正常，引擎启动中，%d 条待处理", dual.BacklogCount)
+		if counts := dual.QueueCountsText(); counts != "" {
+			return "采集正常，引擎启动中 · " + counts
 		}
 		return "采集正常，引擎启动中"
 	}
 	if dual.ExtractionPaused {
-		if dual.BacklogCount > 0 {
-			return fmt.Sprintf("采集正常，提炼暂停，%d 条待处理", dual.BacklogCount)
+		if counts := dual.QueueCountsText(); counts != "" {
+			return "新提炼暂缓 · " + counts
 		}
-		return "采集正常，提炼暂停"
+		return "继续接收消息，新提炼暂缓"
 	}
 	if dual.EngineFault {
 		return "采集正常，引擎异常"
@@ -109,19 +109,18 @@ func (a *App) TrayIconState() (pngBytes []byte, isTemplate bool, tooltip string)
 }
 
 func (a *App) trayOverallServiceStatusFor(dual settings.DualStateSummary) (dotState, label string) {
-	dualLabel := trayDualStateLabelFor(dual)
 	if dual.GatewayHealthy && dual.EngineStarting {
-		return "run", dualLabel
+		return "run", "采集正常，引擎启动中"
 	}
 	if dual.GatewayHealthy && dual.ExtractionPaused {
 		dot := "warn"
 		if a.monitor.State == "exited" || a.monitor.State == "degraded" {
 			dot = "fail"
 		}
-		return dot, dualLabel
+		return dot, "继续采集，新提炼暂缓"
 	}
 	if dual.GatewayHealthy && dual.EngineFault {
-		return "fail", dualLabel
+		return "fail", trayDualStateLabelFor(dual)
 	}
 	hookErrors := 0
 	if a.monitor.Snapshot != nil && a.monitor.Snapshot.Summary != nil {

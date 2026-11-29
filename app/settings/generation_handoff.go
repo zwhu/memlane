@@ -120,6 +120,21 @@ func (s *IntegrationState) activeHandoffReceipt() *GenerationHandoffReceipt {
 	return s.Handoff.Handoff
 }
 
+func (g GenerationDirectory) handoffTarget(ref GenerationRef) string {
+	if row, ok := g.row(&ref); ok {
+		if row.Profile.Mode == "agent_bridge" {
+			return generationBridgeLabel(row.Profile.BridgeKind)
+		}
+		if row.Profile.Model != "" {
+			return row.Profile.Model
+		}
+	}
+	if ref.ID != "" {
+		return ref.ID
+	}
+	return "新模型"
+}
+
 func (a *Controller) generationHandoffStatus(c *ui.Context) {
 	tok := a.tokens()
 	s := &a.integrations
@@ -127,16 +142,17 @@ func (a *Controller) generationHandoffStatus(c *ui.Context) {
 	if row == nil {
 		return
 	}
+	target := s.Generation.handoffTarget(row.Reference)
 	label := map[string]string{
 		"queued":         "切换已登记",
 		"preparing":      "正在准备新模型",
-		"stopping":       "正在停止旧任务并核对结果",
-		"applying":       "正在确认使用的模型",
+		"stopping":       "正在等待旧模型任务结束",
+		"applying":       "正在切换到 " + target,
 		"reconciling":    "正在恢复剩余会话提炼",
 		"applied":        "已切换，剩余会话继续提炼",
 		"not_applied":    "未切换，仍使用原模型",
-		"unknown":        "正在确认使用的模型",
-		"result_unknown": "正在确认使用的模型",
+		"unknown":        "等待引擎确认 " + target + " 是否已生效",
+		"result_unknown": "等待引擎确认 " + target + " 是否已生效",
 	}[row.Status]
 	if label == "" {
 		return
@@ -147,7 +163,7 @@ func (a *Controller) generationHandoffStatus(c *ui.Context) {
 	ui.Row(c).FillWidth().Gap(12).AlignItems(ui.Center).Children(func() {
 		kitui.Text(c, tok, label, kitui.RoleMeta)
 		if (row.Status == "unknown" || row.Status == "result_unknown") && row.Operation != "" {
-			kitui.TextButton(c, tok, "核对结果", func() { a.pollGenerationHandoff(row.Operation) }).Disabled(s.Busy)
+			kitui.TextButton(c, tok, "查询切换结果", func() { a.pollGenerationHandoff(row.Operation) }).Disabled(s.Busy)
 		}
 	})
 }
