@@ -457,7 +457,7 @@ func TestRuntimeMonitorReportsLiveTodayKnowledgeCountAndProjectQueues(t *testing
 		VALUES('flush-1','p','ds','s2','claimed',1,?,?,?,?,'m2','capture_qa','session','flush:1')`, domain.NowUTCNS(), domain.NowUTCNS(), domain.NowUTCNS(), domain.NowUTCNS()); err != nil {
 		t.Fatalf("insert session_flush_jobs: %v", err)
 	}
-	if _, err := store.DB().ExecContext(ctx, `INSERT INTO catalog_publish_state(dataset_id,project_id,status,updated_at)
+	if _, err := store.DB().ExecContext(ctx, `INSERT INTO catalog(dataset_id,project_id,publish_phase,publish_updated_at)
 		VALUES('ds','p','pending',?)`, domain.NowUTCNS()); err != nil {
 		t.Fatalf("insert catalog_publish_state: %v", err)
 	}

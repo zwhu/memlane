@@ -46,20 +46,21 @@ CREATE TABLE IF NOT EXISTS catalog_sessions (
 );
 CREATE INDEX IF NOT EXISTS idx_catalog_sessions_page ON catalog_sessions(dataset_id,sort_ts_desc_key,user_id,session_id);
 CREATE INDEX IF NOT EXISTS idx_catalog_sessions_dataset_session ON catalog_sessions(dataset_id,session_id,sort_ts_desc_key,user_id,agent_id);
-CREATE TABLE IF NOT EXISTS catalog_sync_state (
- dataset_id TEXT PRIMARY KEY, dataset_hex TEXT NOT NULL DEFAULT '', doc_count INTEGER NOT NULL DEFAULT 0,
+CREATE TABLE IF NOT EXISTS catalog (
+ dataset_id TEXT PRIMARY KEY,
+ has_snapshot INTEGER NOT NULL DEFAULT 0 CHECK(has_snapshot IN (0,1)), dataset_hex TEXT NOT NULL DEFAULT '', doc_count INTEGER NOT NULL DEFAULT 0,
  max_rowid INTEGER NOT NULL DEFAULT 0, sum_rowid INTEGER NOT NULL DEFAULT 0, max_updated_at TEXT NOT NULL DEFAULT '',
  id_checksum INTEGER NOT NULL DEFAULT 0, data_hash TEXT NOT NULL DEFAULT '', knowledge_count INTEGER NOT NULL DEFAULT 0,
  raw_doc_count INTEGER NOT NULL DEFAULT 0, common_count INTEGER NOT NULL DEFAULT 0, session_count INTEGER NOT NULL DEFAULT 0,
- session_sig TEXT NOT NULL DEFAULT '', catalog_version TEXT NOT NULL DEFAULT '', synced_at TEXT NOT NULL DEFAULT ''
+ session_sig TEXT NOT NULL DEFAULT '', catalog_version TEXT NOT NULL DEFAULT '', synced_at TEXT NOT NULL DEFAULT '',
+ project_id TEXT NOT NULL DEFAULT '',
+ publish_phase TEXT CHECK(publish_phase IN ('ok','pending','failed')),
+ publish_error TEXT NOT NULL DEFAULT '', publish_error_at TEXT NOT NULL DEFAULT '',
+ publish_attempts INTEGER NOT NULL DEFAULT 0, publish_updated_at TEXT NOT NULL DEFAULT '',
+ publish_revision TEXT NOT NULL DEFAULT ''
 );
-CREATE TABLE IF NOT EXISTS catalog_publish_state (
- dataset_id TEXT PRIMARY KEY, project_id TEXT NOT NULL DEFAULT '',
- status TEXT NOT NULL CHECK(status IN ('ok','pending','failed')),
- last_error TEXT NOT NULL DEFAULT '', last_error_at TEXT NOT NULL DEFAULT '',
- attempts INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL DEFAULT ''
-);
-CREATE INDEX IF NOT EXISTS idx_catalog_publish_state_status ON catalog_publish_state(status,project_id);
+CREATE INDEX IF NOT EXISTS idx_catalog_publish_queue ON catalog(publish_phase,publish_updated_at,dataset_id);
+CREATE INDEX IF NOT EXISTS idx_catalog_publish_project ON catalog(project_id,publish_phase);
 CREATE TABLE IF NOT EXISTS catalog_doc_redirects (
  dataset_id TEXT NOT NULL, old_doc_id TEXT NOT NULL, new_doc_id TEXT NOT NULL,
  updated_at TEXT NOT NULL DEFAULT '', PRIMARY KEY(dataset_id,old_doc_id)
@@ -69,8 +70,21 @@ CREATE INDEX IF NOT EXISTS idx_catalog_doc_redirects_new ON catalog_doc_redirect
 
 func (s *Store) ClearCatalogProjection(ctx context.Context) error {
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
-		return execSQL(ctx, tx, "DELETE FROM catalog_docs; DELETE FROM catalog_sessions; DELETE FROM catalog_sync_state;")
+		if err := execSQL(ctx, tx, "DELETE FROM catalog_docs; DELETE FROM catalog_sessions;"); err != nil {
+			return err
+		}
+		return clearCatalogSnapshotsTx(ctx, tx, "")
 	})
+}
+
+func clearCatalogSnapshotsTx(ctx context.Context, tx *sql.Tx, filter string, args ...any) error {
+	if err := execSQL(ctx, tx, `DELETE FROM catalog WHERE publish_phase IS NULL AND publish_revision=''`+filter, args...); err != nil {
+		return err
+	}
+	return execSQL(ctx, tx, `UPDATE catalog SET has_snapshot=0,
+		dataset_hex='', doc_count=0, max_rowid=0, sum_rowid=0, max_updated_at='', id_checksum=0,
+		data_hash='', knowledge_count=0, raw_doc_count=0, common_count=0, session_count=0, session_sig='',
+		catalog_version='', synced_at='' WHERE has_snapshot=1`+filter, args...)
 }
 
 func (s *Store) ListCatalogDocs(ctx context.Context, datasetID, kind string, limit int) ([]CatalogDoc, error) {
@@ -93,7 +107,7 @@ func (s *Store) ListCatalogSessions(ctx context.Context, datasetID string, limit
 }
 
 func (s *Store) GetCatalogSyncState(ctx context.Context, datasetID string) (CatalogSyncState, error) {
-	return scanCatalogSyncState(s.db.QueryRowContext(ctx, `SELECT `+catalogSyncColumns+` FROM catalog_sync_state WHERE dataset_id=?`, datasetID))
+	return scanCatalogSyncState(s.db.QueryRowContext(ctx, `SELECT `+catalogSyncColumns+` FROM catalog WHERE has_snapshot=1 AND dataset_id=?`, datasetID))
 }
 
 type CatalogDoc struct {
@@ -246,16 +260,7 @@ func (s *Store) UpsertCatalogSyncState(ctx context.Context, p CatalogSyncState) 
 		return err
 	}
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
-		return execSQL(ctx, tx, `INSERT INTO catalog_sync_state (`+catalogSyncColumns+`)
-			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(dataset_id) DO UPDATE SET
-			dataset_hex=excluded.dataset_hex, doc_count=excluded.doc_count, max_rowid=excluded.max_rowid,
-			sum_rowid=excluded.sum_rowid, max_updated_at=excluded.max_updated_at, id_checksum=excluded.id_checksum,
-			data_hash=excluded.data_hash, knowledge_count=excluded.knowledge_count, raw_doc_count=excluded.raw_doc_count,
-			common_count=excluded.common_count, session_count=excluded.session_count, session_sig=excluded.session_sig,
-			catalog_version=excluded.catalog_version, synced_at=excluded.synced_at`,
-			p.DatasetID, p.DatasetHex, p.DocCount, p.MaxRowID, p.SumRowID, p.MaxUpdatedAt, p.IDChecksum,
-			p.DataHash, p.KnowledgeCount, p.RawDocCount, p.CommonCount, p.SessionCount, p.SessionSig, p.CatalogVersion,
-			p.SyncedAt)
+		return upsertCatalogSyncStateTx(ctx, tx, p)
 	})
 }
 

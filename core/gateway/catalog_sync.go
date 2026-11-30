@@ -14,6 +14,22 @@ import (
 	"github.com/zwhu/memlane/core/engine"
 )
 
+type catalogRefreshError struct {
+	err     error
+	attempt domain.CatalogPublishAttempt
+}
+
+func (e *catalogRefreshError) Error() string { return e.err.Error() }
+func (e *catalogRefreshError) Unwrap() error { return e.err }
+
+func catalogAttemptFromError(err error) domain.CatalogPublishAttempt {
+	var refresh *catalogRefreshError
+	if errors.As(err, &refresh) {
+		return refresh.attempt
+	}
+	return domain.CatalogPublishAttempt{}
+}
+
 // catalogSyncCoordinator serializes same-dataset snapshot+publish end-to-end while
 // allowing cross-dataset publishes to run in parallel and full catalog sync to run exclusively.
 type catalogSyncCoordinator struct {
@@ -254,7 +270,14 @@ func (s *Server) SyncCatalog(ctx context.Context) (*engine.SyncStats, error) {
 	if err != nil {
 		return nil, err
 	}
-	snapshotAt := domain.NowUTCMicro()
+	attempts := make(map[string]domain.CatalogPublishAttempt, len(targets))
+	for _, target := range targets {
+		attempt, err := s.cfg.Store.BeginCatalogPublishAttempt(ctx, target.DatasetID, false)
+		if err != nil {
+			return nil, err
+		}
+		attempts[canonicalDatasetID(target.DatasetID)] = attempt
+	}
 	snap, err := s.cfg.Projector.SnapshotCatalog(ctx, targets, engine.CatalogSnapshotOptions{
 		TitleHints: toEngineTitleHints(hints),
 	})
@@ -266,8 +289,12 @@ func (s *Server) SyncCatalog(ctx context.Context) (*engine.SyncStats, error) {
 	}
 	inputs := make([]domain.CatalogPublishInput, 0, len(snap.Datasets))
 	for _, ds := range snap.Datasets {
+		attempt := attempts[canonicalDatasetID(ds.DatasetID)]
+		if !attempt.Started() {
+			continue
+		}
 		in := toDomainPublishInput(ds)
-		in.SnapshotAt = snapshotAt
+		in.Attempt = attempt
 		inputs = append(inputs, in)
 	}
 	stats, err := s.cfg.Store.PublishFullCatalog(ctx, inputs)
@@ -280,7 +307,7 @@ func (s *Server) SyncCatalog(ctx context.Context) (*engine.SyncStats, error) {
 // SyncDatasetCatalog incrementally refreshes a single dataset's catalog projection.
 // If the dataset is no longer managed (e.g. project removed while a job was in flight),
 // it cleans up any residual catalog rows instead of resurrecting a ghost catalog.
-func (s *Server) SyncDatasetCatalog(ctx context.Context, datasetID string) (*engine.SyncStats, error) {
+func (s *Server) SyncDatasetCatalog(ctx context.Context, datasetID string) (statsOut *engine.SyncStats, err error) {
 	if s.cfg.Projector == nil {
 		return &engine.SyncStats{}, nil
 	}
@@ -290,11 +317,20 @@ func (s *Server) SyncDatasetCatalog(ctx context.Context, datasetID string) (*eng
 	}
 	defer s.catalogSync.lockDataset(dsID)()
 	started := time.Now()
+	attempt, err := s.cfg.Store.BeginCatalogPublishAttempt(ctx, dsID, false)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			err = &catalogRefreshError{err: err, attempt: attempt}
+		}
+	}()
 	target, managed, err := s.resolveManagedDatasetTarget(ctx, dsID)
 	if err != nil {
 		return nil, err
 	}
-	if !managed {
+	if !managed || !attempt.Started() {
 		if err := s.cfg.Store.DeleteCatalogForDataset(ctx, dsID); err != nil {
 			return nil, err
 		}
@@ -304,7 +340,6 @@ func (s *Server) SyncDatasetCatalog(ctx context.Context, datasetID string) (*eng
 	if err != nil {
 		return nil, err
 	}
-	snapshotAt := domain.NowUTCMicro()
 	snap, err := s.cfg.Projector.SnapshotCatalog(ctx, []engine.CatalogDatasetTarget{target.Target}, engine.CatalogSnapshotOptions{
 		TitleHints: toEngineTitleHints(hints),
 	})
@@ -323,7 +358,7 @@ func (s *Server) SyncDatasetCatalog(ctx context.Context, datasetID string) (*eng
 		return &engine.SyncStats{Duration: time.Since(started)}, nil
 	}
 	if snap == nil || len(snap.Datasets) == 0 {
-		if err := s.cfg.Store.MarkCatalogPublishOKAfterSnapshot(ctx, targetAfter.Target.DatasetID, targetAfter.ProjectID, snapshotAt); err != nil {
+		if err := s.cfg.Store.FinishCatalogPublishAttempt(ctx, targetAfter.Target.DatasetID, targetAfter.ProjectID, "ok", "", attempt); err != nil {
 			return nil, err
 		}
 		return &engine.SyncStats{Duration: time.Since(started)}, nil
@@ -341,7 +376,7 @@ func (s *Server) SyncDatasetCatalog(ctx context.Context, datasetID string) (*eng
 	if !found {
 		pubInput = domain.CatalogPublishInput{DatasetID: targetAfter.Target.DatasetID, Exists: false}
 	}
-	pubInput.SnapshotAt = snapshotAt
+	pubInput.Attempt = attempt
 	stats, err := s.cfg.Store.PublishDatasetCatalog(ctx, pubInput)
 	if err != nil {
 		return nil, err
@@ -350,7 +385,7 @@ func (s *Server) SyncDatasetCatalog(ctx context.Context, datasetID string) (*eng
 }
 
 // SyncDatasetSessions refreshes only catalog_sessions for a single dataset without rewriting catalog_docs.
-func (s *Server) SyncDatasetSessions(ctx context.Context, datasetID string) (*engine.SyncStats, error) {
+func (s *Server) SyncDatasetSessions(ctx context.Context, datasetID string) (statsOut *engine.SyncStats, err error) {
 	if s.cfg.Projector == nil {
 		return &engine.SyncStats{}, nil
 	}
@@ -360,11 +395,20 @@ func (s *Server) SyncDatasetSessions(ctx context.Context, datasetID string) (*en
 	}
 	defer s.catalogSync.lockDataset(dsID)()
 	started := time.Now()
+	attempt, err := s.cfg.Store.BeginCatalogPublishAttempt(ctx, dsID, true)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			err = &catalogRefreshError{err: err, attempt: attempt}
+		}
+	}()
 	target, managed, err := s.resolveManagedDatasetTarget(ctx, dsID)
 	if err != nil {
 		return nil, err
 	}
-	if !managed {
+	if !managed || !attempt.Started() {
 		if err := s.cfg.Store.DeleteCatalogForDataset(ctx, dsID); err != nil {
 			return nil, err
 		}

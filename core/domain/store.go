@@ -12,7 +12,7 @@ import (
 	"modernc.org/sqlite"
 )
 
-const SchemaVersion = 13
+const SchemaVersion = 14
 const utcNSLayout = "2006-01-02T15:04:05.000000000Z"
 const utcMicroLayout = "2006-01-02T15:04:05.000000+00:00"
 
@@ -90,6 +90,11 @@ func OpenStore(path string) (*Store, error) {
 		}
 		if version < 13 {
 			if err := migrateAgentModelSelection(ctx, tx); err != nil {
+				return err
+			}
+		}
+		if version > 0 && version < 14 {
+			if err := migrateCatalogStates(ctx, tx); err != nil {
 				return err
 			}
 		}

@@ -198,7 +198,7 @@ func (s *Server) queryKnowledge(ctx context.Context, db sqlRead, r *http.Request
 	dataset := ""
 	if len(refs) == 1 {
 		dataset = refs[0].ID
-		err := db.QueryRowContext(ctx, `SELECT catalog_version FROM catalog_sync_state WHERE dataset_id=?`, dataset).Scan(&version)
+		err := db.QueryRowContext(ctx, `SELECT catalog_version FROM catalog WHERE has_snapshot=1 AND dataset_id=?`, dataset).Scan(&version)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return nil, err
 		}

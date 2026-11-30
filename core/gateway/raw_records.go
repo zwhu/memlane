@@ -310,7 +310,7 @@ func (s *Server) rawRecords(w http.ResponseWriter, r *http.Request) {
 	}
 	ready := hydratedReady
 	if !hydratedAttempted && dataset != "" {
-		if err := s.cfg.Store.DB().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM catalog_sync_state WHERE dataset_id=?)", dataset).Scan(&ready); err != nil {
+		if err := s.cfg.Store.DB().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM catalog WHERE has_snapshot=1 AND dataset_id=?)", dataset).Scan(&ready); err != nil {
 			writeDomainError(w, err)
 			return
 		}

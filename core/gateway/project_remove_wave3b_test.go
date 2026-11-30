@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -274,12 +275,36 @@ func (p *wave3aRecordingProjector) ReadLocalBody(context.Context, engine.LocalBo
 }
 
 func TestCatalogPublishFailureRetriesWithZeroLLMCalls(t *testing.T) {
-	proj := &wave3aRecordingProjector{err: errors.New("cognee sqlite temporarily busy")}
+	snapshot := func(docID string) func([]engine.CatalogDatasetTarget, engine.CatalogSnapshotOptions) (*engine.CatalogSnapshot, error) {
+		return func(targets []engine.CatalogDatasetTarget, _ engine.CatalogSnapshotOptions) (*engine.CatalogSnapshot, error) {
+			ds := targets[0].DatasetID
+			return &engine.CatalogSnapshot{Datasets: []engine.CatalogDatasetSnapshot{{
+				DatasetID: ds, Exists: true,
+				Docs: []engine.CatalogSnapshotDoc{{DatasetID: ds, DocID: docID, Kind: "knowledge", IsKnowledge: true, DocLabel: docID}},
+			}}}, nil
+		}
+	}
+	proj := &wave3aRecordingProjector{onCall: snapshot("previous-doc")}
 	s, store, fake := testServer(t, func(cfg *Config) {
 		cfg.Projector = proj
 	})
 	ctx := context.Background()
 	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+	_, err := s.SyncDatasetCatalog(ctx, "ds")
+	must(t, err)
+	type knowledgePage struct {
+		Items   []catalogItem `json:"items"`
+		Version string        `json:"catalog_version"`
+	}
+	page := func() knowledgePage {
+		return decodeResponse[knowledgePage](t, manage(t, s, "GET", "/api/knowledge?project_id=p", "", http.StatusOK))
+	}
+	original := page()
+	if len(original.Items) != 1 || original.Items[0].DocID != "previous-doc" || original.Version == "" {
+		t.Fatalf("initial snapshot not visible through knowledge list: %+v", original)
+	}
+	proj.onCall = nil
+	proj.err = errors.New("cognee sqlite temporarily busy")
 
 	// Enqueue a capture_qa item.
 	resp := agentRequest(t, s, "/ingest", `{
@@ -317,8 +342,13 @@ func TestCatalogPublishFailureRetriesWithZeroLLMCalls(t *testing.T) {
 		t.Fatalf("global summary = %+v, want catalog_publish_failed=1", globalSummary)
 	}
 
+	visible := page()
+	if len(visible.Items) != 1 || visible.Items[0].DocID != "previous-doc" || visible.Version != original.Version {
+		t.Fatalf("failed publication changed the visible snapshot: %+v", visible)
+	}
+
 	// Clear projector error and retry via POST /api/projects/p/retry -> ZERO LLM calls!
-	proj.err = nil
+	proj.err, proj.onCall = nil, snapshot("replacement-doc")
 	retryResp := decodeResponse[map[string]any](t, manage(t, s, "POST", "/api/projects/p/retry", "", http.StatusOK))
 	if retryResp["retried_count"] != float64(1) {
 		t.Fatalf("retryResp = %+v, want retried_count=1", retryResp)
@@ -330,6 +360,258 @@ func TestCatalogPublishFailureRetriesWithZeroLLMCalls(t *testing.T) {
 	must(t, err)
 	if summaryAfter.CatalogPublishFailed != 0 || summaryAfter.CatalogPublishError != "" {
 		t.Fatalf("summary after retry = %+v, want catalog_publish_failed=0", summaryAfter)
+	}
+	replacement := page()
+	if len(replacement.Items) != 1 || replacement.Items[0].DocID != "replacement-doc" || replacement.Version == original.Version {
+		t.Fatalf("retry did not publish the replacement snapshot: %+v", replacement)
+	}
+}
+
+func TestCatalogNewRequestSurvivesFailedGatewayRefresh(t *testing.T) {
+	for _, path := range []string{"worker", "manual retry", "inbox completion"} {
+		t.Run(path, func(t *testing.T) {
+			ctx := context.Background()
+			proj := &wave3aRecordingProjector{}
+			s, store, fake := testServer(t, func(cfg *Config) { cfg.Projector = proj })
+			must(t, store.MarkCatalogPublishPending(ctx, "ds", "p"))
+			old, err := store.GetCatalogPublishState(ctx, "ds")
+			must(t, err)
+			proj.onCall = func(_ []engine.CatalogDatasetTarget, _ engine.CatalogSnapshotOptions) (*engine.CatalogSnapshot, error) {
+				if err := store.MarkCatalogPublishPending(ctx, "ds", "p"); err != nil {
+					return nil, err
+				}
+				// Force equal clock timestamps, as can happen on two requests in the
+				// same clock tick. A request owns its state by identity.
+				if _, err := store.DB().ExecContext(ctx, `UPDATE catalog SET publish_updated_at=? WHERE dataset_id='ds'`, old.UpdatedAt); err != nil {
+					return nil, err
+				}
+				return nil, errors.New("older snapshot failed")
+			}
+
+			switch path {
+			case "worker":
+				worked, err := s.Inbox().ProcessOnce(ctx)
+				must(t, err)
+				if !worked {
+					t.Fatal("expected the older request to be attempted")
+				}
+			case "manual retry":
+				if _, err := s.Inbox().RetryFailed(ctx, "p"); err == nil {
+					t.Fatal("manual retry did not report the snapshot error")
+				}
+			case "inbox completion":
+				manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, http.StatusOK)
+				reply := agentRequest(t, s, "/ingest", `{
+					"project_id":"p","session_id":"sess-new-catalog","message_id":"m","kind":"capture_qa",
+					"content":{"question":"which request was published?","answer":"the older one failed"}
+				}`, http.StatusAccepted)
+				item, err := store.ClaimNextInboxItem(ctx)
+				must(t, err)
+				if item.ID != reply["inbox_id"].(string) {
+					t.Fatalf("claimed wrong inbox item: %q", item.ID)
+				}
+				worked, err := s.Inbox().finishInboxItem(ctx, item, false)
+				must(t, err)
+				if !worked || len(fake.extract) != 1 {
+					t.Fatalf("expected one extraction and inbox completion: worked=%v extracts=%d", worked, len(fake.extract))
+				}
+				item, err = store.GetInboxItem(ctx, item.ID)
+				must(t, err)
+				if item.Status != "succeeded" {
+					t.Fatalf("inbox status after catalog failure = %q", item.Status)
+				}
+			}
+			next, err := store.NextPendingCatalogPublishExcludingDatasets(ctx, nil)
+			must(t, err)
+			if next.DatasetID != "ds" || next.Attempts != old.Attempts || next.LastError != old.LastError {
+				t.Fatalf("older error changed the newer ready request: %+v", next)
+			}
+			proj.onCall = nil
+			retried, err := s.Inbox().RetryFailed(ctx, "p")
+			must(t, err)
+			if !slices.Equal(retried, []string{"catalog:ds"}) {
+				t.Fatalf("new request was not retryable: %v", retried)
+			}
+			current, err := store.GetCatalogPublishState(ctx, "ds")
+			must(t, err)
+			if current.Status != "ok" || current.LastError != "" {
+				t.Fatalf("new request did not settle successfully: %+v", current)
+			}
+		})
+	}
+}
+
+func TestCatalogPendingRequestSurvivesOlderGatewaySnapshot(t *testing.T) {
+	ctx := context.Background()
+	proj := &wave3aRecordingProjector{}
+	s, store, _ := testServer(t, func(cfg *Config) { cfg.Projector = proj })
+	proj.onCall = func(targets []engine.CatalogDatasetTarget, _ engine.CatalogSnapshotOptions) (*engine.CatalogSnapshot, error) {
+		ds := targets[0].DatasetID
+		// The gateway recorded the snapshot start before calling the projector.
+		if err := store.MarkCatalogPublishPending(ctx, ds, "p"); err != nil {
+			return nil, err
+		}
+		return &engine.CatalogSnapshot{Datasets: []engine.CatalogDatasetSnapshot{{
+			DatasetID: ds, Exists: true,
+			Docs: []engine.CatalogSnapshotDoc{{DatasetID: ds, DocID: "visible-doc", Kind: "knowledge", IsKnowledge: true}},
+		}}}, nil
+	}
+
+	_, err := s.SyncDatasetCatalog(ctx, "ds")
+	must(t, err)
+	publish, err := store.GetCatalogPublishState(ctx, "ds")
+	must(t, err)
+	snapshot, err := store.GetCatalogSyncState(ctx, "ds")
+	must(t, err)
+	if publish.Status != "pending" || snapshot.CatalogVersion == "" || snapshot.KnowledgeCount != 1 {
+		t.Fatalf("older snapshot must update the visible catalog and preserve the newer request: snapshot=%+v publish=%+v", snapshot, publish)
+	}
+}
+
+func TestCatalogFullRefreshPreservesRequestsForOmittedManagedDataset(t *testing.T) {
+	ctx := context.Background()
+	proj := &wave3aRecordingProjector{}
+	s, store, _ := testServer(t, func(cfg *Config) { cfg.Projector = proj })
+	must(t, store.UpsertProject(ctx, domain.Project{ID: "p-extra", Name: "Extra", DatasetID: "ds-extra"}))
+	proj.onCall = func(_ []engine.CatalogDatasetTarget, _ engine.CatalogSnapshotOptions) (*engine.CatalogSnapshot, error) {
+		if err := store.MarkCatalogPublishPending(ctx, "ds-extra", "p-extra"); err != nil {
+			return nil, err
+		}
+		return &engine.CatalogSnapshot{Datasets: []engine.CatalogDatasetSnapshot{{DatasetID: "ds", Exists: true}}}, nil
+	}
+
+	_, err := s.SyncCatalog(ctx)
+	must(t, err)
+	next, err := store.NextPendingCatalogPublishExcludingDatasets(ctx, nil)
+	must(t, err)
+	if next.DatasetID != "ds-extra" {
+		t.Fatalf("omitted managed dataset lost its request: %+v", next)
+	}
+}
+
+func claimCatalogTrace(t *testing.T, s *Server, store *domain.Store) domain.CaptureInboxItem {
+	t.Helper()
+	enableToolEvidence(t, store)
+	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, http.StatusOK)
+	reply := agentRequest(t, s, "/ingest", `{
+		"project_id":"p","session_id":"s-trace-fence","message_id":"m-trace","kind":"capture_trace",
+		"content":{"origin_function":"read_file"}
+	}`, http.StatusAccepted)
+	item, err := store.ClaimNextInboxItem(context.Background())
+	must(t, err)
+	if item.ID != reply["inbox_id"].(string) {
+		t.Fatalf("claimed another inbox item: %q", item.ID)
+	}
+	return item
+}
+
+func TestCatalogShutdownBeforeAttemptRetainsPendingWork(t *testing.T) {
+	for _, name := range []string{"no request", "existing request"} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			proj := &wave3aRecordingProjector{}
+			s, store, _ := testServer(t, func(cfg *Config) { cfg.Projector = proj })
+			item := claimCatalogTrace(t, s, store)
+			var previous string
+			if name == "existing request" {
+				must(t, store.MarkCatalogPublishPending(ctx, "ds", "p"))
+				must(t, store.DB().QueryRow(`SELECT publish_revision FROM catalog WHERE dataset_id='ds'`).Scan(&previous))
+			}
+			worker := s.Inbox()
+			worker.mu.Lock()
+			worker.run = &inboxRun{stopping: true, done: make(chan struct{})}
+			worker.mu.Unlock()
+			defer func() {
+				worker.mu.Lock()
+				worker.run = nil
+				worker.mu.Unlock()
+			}()
+			release := sync.OnceFunc(s.catalogSync.lockDataset("ds"))
+			defer release()
+			run, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				_, err := worker.finishInboxItem(run, item, true)
+				done <- err
+			}()
+			ticker := time.NewTicker(time.Millisecond)
+			defer ticker.Stop()
+			for {
+				receipt, err := store.GetCaptureReceipt(ctx, item.CaptureKey)
+				must(t, err)
+				if receipt.Status == "saved" {
+					break
+				}
+				select {
+				case err := <-done:
+					t.Fatalf("worker stopped before saving: %v", err)
+				case <-run.Done():
+					t.Fatal("worker did not save the trace")
+				case <-ticker.C:
+				}
+			}
+			cancel()
+			release()
+			select {
+			case err := <-done:
+				must(t, err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("worker did not settle the accepted message on shutdown")
+			}
+			if len(proj.calls) != 0 {
+				t.Fatal("projection started before the attempt could be claimed")
+			}
+			saved, err := store.GetInboxItem(ctx, item.ID)
+			must(t, err)
+			pending, err := store.NextPendingCatalogPublishExcludingDatasets(ctx, nil)
+			must(t, err)
+			if saved.Status != "succeeded" || pending.DatasetID != "ds" {
+				t.Fatalf("accepted trace state=%q pending=%+v", saved.Status, pending)
+			}
+			var current string
+			must(t, store.DB().QueryRow(`SELECT publish_revision FROM catalog WHERE dataset_id='ds'`).Scan(&current))
+			if previous != "" && current != previous {
+				t.Fatalf("shutdown replaced an existing pending identity: %q → %q", previous, current)
+			}
+		})
+	}
+}
+
+func TestCatalogSessionsFailurePreservesQueuedFullRefresh(t *testing.T) {
+	ctx := context.Background()
+	proj := &wave3aRecordingProjector{
+		onCall: func(_ []engine.CatalogDatasetTarget, opts engine.CatalogSnapshotOptions) (*engine.CatalogSnapshot, error) {
+			if opts.SessionsOnly {
+				return nil, errors.New("sessions-only snapshot failed")
+			}
+			return &engine.CatalogSnapshot{}, nil
+		},
+	}
+	s, store, fake := testServer(t, func(cfg *Config) { cfg.Projector = proj })
+	item := claimCatalogTrace(t, s, store)
+	must(t, store.MarkCatalogPublishPending(ctx, "ds", "p"))
+	var revision string
+	must(t, store.DB().QueryRow(`SELECT publish_revision FROM catalog WHERE dataset_id='ds'`).Scan(&revision))
+	worked, err := s.Inbox().finishInboxItem(ctx, item, true)
+	must(t, err)
+	if !worked {
+		t.Fatal("trace completion stalled")
+	}
+	pending, err := store.NextPendingCatalogPublishExcludingDatasets(ctx, nil)
+	must(t, err)
+	var current string
+	must(t, store.DB().QueryRow(`SELECT publish_revision FROM catalog WHERE dataset_id='ds'`).Scan(&current))
+	if pending.DatasetID != "ds" || current != revision {
+		t.Fatalf("sessions-only failure changed the full request: %+v", pending)
+	}
+	worked, err = s.Inbox().ProcessOnce(ctx)
+	must(t, err)
+	settled, err := store.GetCatalogPublishState(ctx, "ds")
+	must(t, err)
+	if !worked || settled.Status != "ok" || len(proj.calls) != 2 || proj.calls[1].sessionsOnly || len(fake.extract) != 0 {
+		t.Fatalf("full worker did not settle pending without extraction: worked=%v state=%+v calls=%+v extractions=%d",
+			worked, settled, proj.calls, len(fake.extract))
 	}
 }
 
@@ -378,11 +660,8 @@ func TestSyncDatasetCatalogAndSessionsPreventGhostCatalogResurrection(t *testing
 	if n := countRows(t, store, "catalog_sessions"); n != 0 {
 		t.Fatalf("ghost catalog_sessions resurrected: count=%d", n)
 	}
-	if n := countRows(t, store, "catalog_sync_state"); n != 0 {
-		t.Fatalf("ghost catalog_sync_state resurrected: count=%d", n)
-	}
-	if n := countRows(t, store, "catalog_publish_state"); n != 0 {
-		t.Fatalf("ghost catalog_publish_state left behind: count=%d", n)
+	if n := countRows(t, store, "catalog"); n != 0 {
+		t.Fatalf("ghost catalog state resurrected: count=%d", n)
 	}
 
 	// Case 2: SyncDatasetSessions on already-removed project skips SnapshotCatalog and leaves zero rows.
@@ -697,7 +976,7 @@ func TestR1SQLPrecedenceInInboxSummary(t *testing.T) {
 	must(t, store.MarkCatalogPublishOK(ctx, "ds", "p"))
 	must(t, store.MarkCatalogPublishFailed(ctx, "ds2", "p2", "p2 real failure"))
 	// Inject a non-empty last_error on an 'ok' row to prove SQL precedence filters by status='failed' AND (project_id OR dataset_id).
-	_, err := store.DB().ExecContext(ctx, `UPDATE catalog_publish_state SET last_error='stale-ok-err' WHERE dataset_id='ds'`)
+	_, err := store.DB().ExecContext(ctx, `UPDATE catalog SET publish_error='stale-ok-err' WHERE dataset_id='ds'`)
 	must(t, err)
 
 	sumP, err := s.Inbox().Summary(ctx, "p")

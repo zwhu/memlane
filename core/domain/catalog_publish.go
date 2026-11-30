@@ -2,6 +2,7 @@ package domain
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -36,6 +37,7 @@ type CatalogPublishInput struct {
 	DatasetID  string
 	Exists     bool
 	SnapshotAt string
+	Attempt    CatalogPublishAttempt
 	Docs       []CatalogPublishDoc
 	Sessions   []CatalogSession
 }
@@ -62,7 +64,7 @@ type CatalogPublishState struct {
 	UpdatedAt   string
 }
 
-const catalogPublishStateColumns = `dataset_id, project_id, status, last_error, last_error_at, attempts, updated_at`
+const catalogPublishStateColumns = `dataset_id, project_id, publish_phase, publish_error, publish_error_at, publish_attempts, publish_updated_at`
 
 func scanCatalogPublishState(row scanner) (CatalogPublishState, error) {
 	var st CatalogPublishState
@@ -110,8 +112,7 @@ func deleteCatalogForDatasetTx(ctx context.Context, tx *sql.Tx, datasetID string
 	for _, stmt := range []string{
 		`DELETE FROM catalog_docs WHERE LOWER(REPLACE(dataset_id,'-',''))=?`,
 		`DELETE FROM catalog_sessions WHERE LOWER(REPLACE(dataset_id,'-',''))=?`,
-		`DELETE FROM catalog_sync_state WHERE LOWER(REPLACE(dataset_id,'-',''))=?`,
-		`DELETE FROM catalog_publish_state WHERE LOWER(REPLACE(dataset_id,'-',''))=?`,
+		`DELETE FROM catalog WHERE LOWER(REPLACE(dataset_id,'-',''))=?`,
 		`DELETE FROM catalog_doc_redirects WHERE LOWER(REPLACE(dataset_id,'-',''))=?`,
 	} {
 		if err := execSQL(ctx, tx, stmt, norm); err != nil {
@@ -127,45 +128,125 @@ func upsertCatalogPublishStateTx(ctx context.Context, tx *sql.Tx, datasetID, pro
 		return err
 	}
 	norm := normalizedUUIDHex(datasetID)
+	// A legacy spelling may still own a snapshot. Replacing its publish
+	// marker must keep that exact snapshot key and its projected records.
 	if err := execSQL(ctx, tx,
-		`DELETE FROM catalog_publish_state WHERE LOWER(REPLACE(dataset_id,'-',''))=? AND dataset_id<>?`,
+		`DELETE FROM catalog WHERE LOWER(REPLACE(dataset_id,'-',''))=? AND dataset_id<>?
+			AND has_snapshot=0`, norm, datasetID); err != nil {
+		return err
+	}
+	if err := execSQL(ctx, tx,
+		`UPDATE catalog SET publish_phase=NULL, project_id='', publish_error='', publish_error_at='',
+			publish_attempts=0, publish_updated_at='', publish_revision=''
+			WHERE LOWER(REPLACE(dataset_id,'-',''))=? AND dataset_id<>? AND publish_phase IS NOT NULL`,
 		norm, datasetID); err != nil {
 		return err
 	}
-	now := NowUTCMicro()
+	now, revision := NowUTCMicro(), rand.Text()
 	switch status {
 	case "ok":
-		return execSQL(ctx, tx, `INSERT INTO catalog_publish_state(`+catalogPublishStateColumns+`)
-			VALUES(?,?,'ok','','',0,?)
+		return execSQL(ctx, tx, `INSERT INTO catalog(`+catalogPublishStateColumns+`,publish_revision)
+			VALUES(?,?,'ok','','',0,?,?)
 			ON CONFLICT(dataset_id) DO UPDATE SET
-				project_id=CASE WHEN excluded.project_id<>'' THEN excluded.project_id ELSE catalog_publish_state.project_id END,
-				status='ok',
-				last_error='',
-				last_error_at='',
-				updated_at=excluded.updated_at`,
-			datasetID, projectID, now)
+				project_id=CASE WHEN excluded.project_id<>'' THEN excluded.project_id ELSE catalog.project_id END,
+				publish_phase='ok',
+				publish_error='',
+				publish_error_at='',
+				publish_updated_at=excluded.publish_updated_at,publish_revision=excluded.publish_revision`,
+			datasetID, projectID, now, revision)
 	case "pending":
-		return execSQL(ctx, tx, `INSERT INTO catalog_publish_state(`+catalogPublishStateColumns+`)
-			VALUES(?,?,'pending','','',0,?)
+		return execSQL(ctx, tx, `INSERT INTO catalog(`+catalogPublishStateColumns+`,publish_revision)
+			VALUES(?,?,'pending','','',0,?,?)
 			ON CONFLICT(dataset_id) DO UPDATE SET
-				project_id=CASE WHEN excluded.project_id<>'' THEN excluded.project_id ELSE catalog_publish_state.project_id END,
-				status='pending',
-				updated_at=excluded.updated_at`,
-			datasetID, projectID, now)
+				project_id=CASE WHEN excluded.project_id<>'' THEN excluded.project_id ELSE catalog.project_id END,
+				publish_phase='pending',
+				publish_updated_at=excluded.publish_updated_at,publish_revision=excluded.publish_revision`,
+			datasetID, projectID, now, revision)
 	case "failed":
-		return execSQL(ctx, tx, `INSERT INTO catalog_publish_state(`+catalogPublishStateColumns+`)
-			VALUES(?,?,'failed',?,?,1,?)
+		return execSQL(ctx, tx, `INSERT INTO catalog(`+catalogPublishStateColumns+`,publish_revision)
+			VALUES(?,?,'failed',?,?,1,?,?)
 			ON CONFLICT(dataset_id) DO UPDATE SET
-				project_id=CASE WHEN excluded.project_id<>'' THEN excluded.project_id ELSE catalog_publish_state.project_id END,
-				status='failed',
-				last_error=excluded.last_error,
-				last_error_at=excluded.last_error_at,
-				attempts=catalog_publish_state.attempts+1,
-				updated_at=excluded.updated_at`,
-			datasetID, projectID, lastError, now, now)
+				project_id=CASE WHEN excluded.project_id<>'' THEN excluded.project_id ELSE catalog.project_id END,
+				publish_phase='failed',
+				publish_error=excluded.publish_error,
+				publish_error_at=excluded.publish_error_at,
+				publish_attempts=catalog.publish_attempts+1,
+				publish_updated_at=excluded.publish_updated_at,publish_revision=excluded.publish_revision`,
+			datasetID, projectID, lastError, now, now, revision)
 	default:
 		return fmt.Errorf("invalid catalog publish status %q: %w", status, ErrInvalidArgument)
 	}
+}
+
+// CatalogPublishAttempt identifies the catalog work visible when a refresh started.
+type CatalogPublishAttempt struct {
+	revision     string
+	sessionsOnly bool
+}
+
+func (a CatalogPublishAttempt) Started() bool {
+	return a.revision != ""
+}
+
+// BeginCatalogPublishAttempt is called under the gateway's dataset lock.
+// A sessions-only refresh observes the current full refresh identity, since
+// reading session rows cannot take ownership of work for the knowledge list.
+func (s *Store) BeginCatalogPublishAttempt(ctx context.Context, datasetID string, sessionsOnly bool) (CatalogPublishAttempt, error) {
+	datasetID = catalogUUIDText(datasetID)
+	attempt := CatalogPublishAttempt{sessionsOnly: sessionsOnly}
+	err := s.WithTx(ctx, func(tx *sql.Tx) error {
+		managed, _, err := isDatasetManagedTx(ctx, tx, datasetID)
+		if err != nil || !managed {
+			return err
+		}
+		if sessionsOnly {
+			err := tx.QueryRowContext(ctx, `SELECT publish_revision FROM catalog WHERE dataset_id=?`, datasetID).Scan(&attempt.revision)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			if attempt.Started() {
+				return nil
+			}
+		}
+		attempt.revision = rand.Text()
+		return execSQL(ctx, tx, `INSERT INTO catalog(dataset_id,publish_revision) VALUES(?,?)
+			ON CONFLICT(dataset_id) DO UPDATE SET publish_revision=excluded.publish_revision`, datasetID, attempt.revision)
+	})
+	return attempt, err
+}
+
+func finishCatalogPublishAttemptTx(ctx context.Context, tx *sql.Tx, datasetID, projectID, status, lastError string, attempt CatalogPublishAttempt) error {
+	if !attempt.Started() {
+		return nil
+	}
+	datasetID = catalogUUIDText(datasetID)
+	var owned bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM catalog WHERE dataset_id=? AND publish_revision=?
+		AND (?=0 OR publish_phase IS NOT 'pending'))`, datasetID, attempt.revision, attempt.sessionsOnly).Scan(&owned)
+	if err != nil || !owned {
+		return err
+	}
+	return upsertCatalogPublishStateTx(ctx, tx, datasetID, projectID, status, lastError)
+}
+
+func (s *Store) FinishCatalogPublishAttempt(ctx context.Context, datasetID, projectID, status, lastError string, attempt CatalogPublishAttempt) error {
+	return s.WithTx(ctx, func(tx *sql.Tx) error {
+		managed, resolvedProject, err := isDatasetManagedTx(ctx, tx, datasetID)
+		if err != nil {
+			return err
+		}
+		if !managed {
+			return deleteCatalogForDatasetTx(ctx, tx, datasetID)
+		}
+		return finishCatalogPublishAttemptTx(ctx, tx, datasetID, defaultText(projectID, resolvedProject), status, lastError, attempt)
+	})
+}
+
+func completeCatalogSnapshotTx(ctx context.Context, tx *sql.Tx, in CatalogPublishInput, projectID string) error {
+	if in.Attempt.Started() {
+		return finishCatalogPublishAttemptTx(ctx, tx, in.DatasetID, projectID, "ok", "", in.Attempt)
+	}
+	return markCatalogPublishOKAfterSnapshotTx(ctx, tx, in.DatasetID, projectID, in.SnapshotAt)
 }
 
 // markCatalogPublishOKAfterSnapshotTx marks a dataset's publish state 'ok' unless a newer
@@ -180,18 +261,12 @@ func markCatalogPublishOKAfterSnapshotTx(ctx context.Context, tx *sql.Tx, datase
 	if strings.TrimSpace(snapshotAt) != "" {
 		var newerPending int
 		err := tx.QueryRowContext(ctx,
-			`SELECT EXISTS(SELECT 1 FROM catalog_publish_state WHERE LOWER(REPLACE(dataset_id,'-',''))=? AND status='pending' AND updated_at>?)`,
+			`SELECT EXISTS(SELECT 1 FROM catalog WHERE LOWER(REPLACE(dataset_id,'-',''))=? AND publish_phase='pending' AND publish_updated_at>?)`,
 			norm, snapshotAt).Scan(&newerPending)
 		if err != nil {
 			return err
 		}
 		if newerPending != 0 {
-			// Normalize any non-canonical pending row without overwriting status='pending'.
-			if err := execSQL(ctx, tx,
-				`DELETE FROM catalog_publish_state WHERE LOWER(REPLACE(dataset_id,'-',''))=? AND dataset_id<>?`,
-				norm, datasetID); err != nil {
-				return err
-			}
 			return nil
 		}
 	}
@@ -201,25 +276,25 @@ func markCatalogPublishOKAfterSnapshotTx(ctx context.Context, tx *sql.Tx, datase
 func (s *Store) GetCatalogPublishState(ctx context.Context, datasetID string) (CatalogPublishState, error) {
 	datasetID = catalogUUIDText(datasetID)
 	return scanCatalogPublishState(s.db.QueryRowContext(ctx,
-		`SELECT `+catalogPublishStateColumns+` FROM catalog_publish_state WHERE dataset_id=?`, datasetID))
+		`SELECT `+catalogPublishStateColumns+` FROM catalog WHERE publish_phase IS NOT NULL AND dataset_id=?`, datasetID))
 }
 
 func (s *Store) ListFailedCatalogPublishStates(ctx context.Context, projectID string) ([]CatalogPublishState, error) {
 	if strings.TrimSpace(projectID) != "" {
 		return queryList(ctx, s.db, scanCatalogPublishState,
-			`SELECT `+catalogPublishStateColumns+` FROM catalog_publish_state
-			 WHERE status IN ('failed','pending') AND (project_id=? OR LOWER(REPLACE(dataset_id,'-','')) IN (SELECT LOWER(REPLACE(dataset_id,'-','')) FROM projects WHERE id=? AND dataset_id<>''))
-			 ORDER BY updated_at, dataset_id`, projectID, projectID)
+			`SELECT `+catalogPublishStateColumns+` FROM catalog
+			 WHERE publish_phase IN ('failed','pending') AND (project_id=? OR LOWER(REPLACE(dataset_id,'-','')) IN (SELECT LOWER(REPLACE(dataset_id,'-','')) FROM projects WHERE id=? AND dataset_id<>''))
+			 ORDER BY publish_updated_at, dataset_id`, projectID, projectID)
 	}
 	return queryList(ctx, s.db, scanCatalogPublishState,
-		`SELECT `+catalogPublishStateColumns+` FROM catalog_publish_state
-		 WHERE status IN ('failed','pending') AND LOWER(REPLACE(dataset_id,'-','')) IN (SELECT LOWER(REPLACE(dataset_id,'-','')) FROM projects WHERE dataset_id<>'')
-		 ORDER BY updated_at, dataset_id`)
+		`SELECT `+catalogPublishStateColumns+` FROM catalog
+		 WHERE publish_phase IN ('failed','pending') AND LOWER(REPLACE(dataset_id,'-','')) IN (SELECT LOWER(REPLACE(dataset_id,'-','')) FROM projects WHERE dataset_id<>'')
+		 ORDER BY publish_updated_at, dataset_id`)
 }
 
 func (s *Store) NextPendingCatalogPublishExcludingDatasets(ctx context.Context, excluded []string) (CatalogPublishState, error) {
-	query := `SELECT ` + catalogPublishStateColumns + ` FROM catalog_publish_state
-		WHERE status='pending' AND (
+	query := `SELECT ` + catalogPublishStateColumns + ` FROM catalog
+		WHERE publish_phase='pending' AND (
 			LOWER(REPLACE(dataset_id,'-','')) IN (SELECT LOWER(REPLACE(dataset_id,'-','')) FROM projects WHERE dataset_id<>'')
 			OR LOWER(REPLACE(dataset_id,'-','')) IN (SELECT LOWER(REPLACE(code_dataset_id,'-','')) FROM projects WHERE code_dataset_id<>'')
 			OR LOWER(REPLACE(dataset_id,'-','')) IN (SELECT LOWER(REPLACE(dataset_id,'-','')) FROM common_config WHERE dataset_id<>'')
@@ -232,7 +307,7 @@ func (s *Store) NextPendingCatalogPublishExcludingDatasets(ctx context.Context, 
 			args = append(args, normalizedUUIDHex(ds))
 		}
 	}
-	query += ` ORDER BY updated_at, dataset_id LIMIT 1`
+	query += ` ORDER BY publish_updated_at, dataset_id LIMIT 1`
 	return scanCatalogPublishState(s.db.QueryRowContext(ctx, query, args...))
 }
 
@@ -299,9 +374,17 @@ func (s *Store) MarkCatalogPublishOKAfterSnapshot(ctx context.Context, datasetID
 }
 
 // CompleteInboxWithCatalogPublishState atomically marks a capture_messages item succeeded and
-// records the independent catalog_publish_state ('pending' or 'failed') in a single transaction,
+// records the independent catalog publish phase ('pending' or 'failed') in a single transaction,
 // preventing duplicate LLM extraction on catalog publish failure or shutdown cancellation.
 func (s *Store) CompleteInboxWithCatalogPublishState(ctx context.Context, inboxID, datasetID, projectID, status, lastError string) error {
+	return s.completeInboxWithCatalogPublishState(ctx, inboxID, datasetID, projectID, status, lastError, nil)
+}
+
+func (s *Store) CompleteInboxAfterCatalogAttempt(ctx context.Context, inboxID, datasetID, projectID, status, lastError string, attempt CatalogPublishAttempt) error {
+	return s.completeInboxWithCatalogPublishState(ctx, inboxID, datasetID, projectID, status, lastError, &attempt)
+}
+
+func (s *Store) completeInboxWithCatalogPublishState(ctx context.Context, inboxID, datasetID, projectID, status, lastError string, attempt *CatalogPublishAttempt) error {
 	if err := requireIDs(inboxID, datasetID); err != nil {
 		return err
 	}
@@ -325,7 +408,21 @@ func (s *Store) CompleteInboxWithCatalogPublishState(ctx context.Context, inboxI
 		if projectID == "" {
 			projectID = resolvedProject
 		}
-		return upsertCatalogPublishStateTx(ctx, tx, datasetID, projectID, status, lastError)
+		if attempt == nil {
+			return upsertCatalogPublishStateTx(ctx, tx, datasetID, projectID, status, lastError)
+		}
+		if attempt.Started() {
+			return finishCatalogPublishAttemptTx(ctx, tx, datasetID, projectID, status, lastError, *attempt)
+		}
+		// The inbox already committed its content, but no refresh began. Preserve
+		// a pending request if one already exists; otherwise leave a durable retry.
+		var pending bool
+		err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM catalog WHERE
+			LOWER(REPLACE(dataset_id,'-',''))=? AND publish_phase='pending')`, normalizedUUIDHex(datasetID)).Scan(&pending)
+		if err != nil || pending {
+			return err
+		}
+		return upsertCatalogPublishStateTx(ctx, tx, datasetID, projectID, "pending", "")
 	})
 }
 
@@ -395,7 +492,7 @@ func (s *Store) PublishDatasetCatalog(ctx context.Context, input CatalogPublishI
 		if err := publishSingleDatasetTx(ctx, tx, input, stats, users); err != nil {
 			return err
 		}
-		return markCatalogPublishOKAfterSnapshotTx(ctx, tx, datasetID, projectID, input.SnapshotAt)
+		return completeCatalogSnapshotTx(ctx, tx, input, projectID)
 	})
 	if err != nil {
 		return nil, err
@@ -433,7 +530,7 @@ func (s *Store) PublishFullCatalog(ctx context.Context, inputs []CatalogPublishI
 			if err := publishSingleDatasetTx(ctx, tx, input, stats, users); err != nil {
 				return err
 			}
-			if err := markCatalogPublishOKAfterSnapshotTx(ctx, tx, input.DatasetID, projectID, input.SnapshotAt); err != nil {
+			if err := completeCatalogSnapshotTx(ctx, tx, input, projectID); err != nil {
 				return err
 			}
 		}
@@ -444,6 +541,13 @@ func (s *Store) PublishFullCatalog(ctx context.Context, inputs []CatalogPublishI
 		}
 		for _, ds := range existingDatasets {
 			if keep[ds] {
+				continue
+			}
+			managed, _, err := isDatasetManagedTx(ctx, tx, ds)
+			if err != nil {
+				return err
+			}
+			if managed {
 				continue
 			}
 			if err := deleteCatalogForDatasetTx(ctx, tx, ds); err != nil {
@@ -503,7 +607,7 @@ func (s *Store) PublishDatasetSessions(ctx context.Context, datasetID string, se
 
 		sessionSig := computeSessionsSig(cloned)
 		prev, err := scanCatalogSyncState(tx.QueryRowContext(ctx,
-			`SELECT `+catalogSyncColumns+` FROM catalog_sync_state WHERE dataset_id=?`, datasetID))
+			`SELECT `+catalogSyncColumns+` FROM catalog WHERE has_snapshot=1 AND dataset_id=?`, datasetID))
 		hasPrev := err == nil
 		if err != nil && !errors.Is(err, ErrNotFound) {
 			return err
@@ -579,7 +683,7 @@ func resolveDocRedirectTx(ctx context.Context, tx *sql.Tx, datasetID, docID stri
 
 func bumpCatalogVersionTx(ctx context.Context, tx *sql.Tx, datasetID string) error {
 	var prevVersion string
-	err := tx.QueryRowContext(ctx, `SELECT catalog_version FROM catalog_sync_state WHERE dataset_id=?`, datasetID).Scan(&prevVersion)
+	err := tx.QueryRowContext(ctx, `SELECT catalog_version FROM catalog WHERE has_snapshot=1 AND dataset_id=?`, datasetID).Scan(&prevVersion)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -594,7 +698,7 @@ func bumpCatalogVersionTx(ctx context.Context, tx *sql.Tx, datasetID string) err
 		}
 	}
 	next := nextCatalogVersion(prevVersion, true, true)
-	return execSQL(ctx, tx, `UPDATE catalog_sync_state SET catalog_version=?,synced_at=? WHERE dataset_id=?`,
+	return execSQL(ctx, tx, `UPDATE catalog SET catalog_version=?,synced_at=? WHERE has_snapshot=1 AND dataset_id=?`,
 		next, NowUTCNS(), datasetID)
 }
 
@@ -604,13 +708,12 @@ func publishSingleDatasetTx(ctx context.Context, tx *sql.Tx, input CatalogPublis
 		for _, stmt := range []string{
 			`DELETE FROM catalog_docs WHERE dataset_id=?`,
 			`DELETE FROM catalog_sessions WHERE dataset_id=?`,
-			`DELETE FROM catalog_sync_state WHERE dataset_id=?`,
 		} {
 			if err := execSQL(ctx, tx, stmt, datasetID); err != nil {
 				return err
 			}
 		}
-		return nil
+		return clearCatalogSnapshotsTx(ctx, tx, " AND dataset_id=?", datasetID)
 	}
 
 	existingDocs, err := loadExistingDatasetDocsTx(ctx, tx, datasetID)
@@ -618,7 +721,7 @@ func publishSingleDatasetTx(ctx context.Context, tx *sql.Tx, input CatalogPublis
 		return err
 	}
 	prevState, err := scanCatalogSyncState(tx.QueryRowContext(ctx,
-		`SELECT `+catalogSyncColumns+` FROM catalog_sync_state WHERE dataset_id=?`, datasetID))
+		`SELECT `+catalogSyncColumns+` FROM catalog WHERE has_snapshot=1 AND dataset_id=?`, datasetID))
 	hasPrev := err == nil
 	if err != nil && !errors.Is(err, ErrNotFound) {
 		return err
@@ -1018,9 +1121,9 @@ func insertCatalogSessionsTx(ctx context.Context, tx *sql.Tx, sessions []Catalog
 }
 
 func upsertCatalogSyncStateTx(ctx context.Context, tx *sql.Tx, p CatalogSyncState) error {
-	return execSQL(ctx, tx, `INSERT INTO catalog_sync_state (`+catalogSyncColumns+`)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(dataset_id) DO UPDATE SET
-		dataset_hex=excluded.dataset_hex, doc_count=excluded.doc_count, max_rowid=excluded.max_rowid,
+	return execSQL(ctx, tx, `INSERT INTO catalog (has_snapshot, `+catalogSyncColumns+`)
+		VALUES(1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(dataset_id) DO UPDATE SET
+		has_snapshot=1, dataset_hex=excluded.dataset_hex, doc_count=excluded.doc_count, max_rowid=excluded.max_rowid,
 		sum_rowid=excluded.sum_rowid, max_updated_at=excluded.max_updated_at, id_checksum=excluded.id_checksum,
 		data_hash=excluded.data_hash, knowledge_count=excluded.knowledge_count, raw_doc_count=excluded.raw_doc_count,
 		common_count=excluded.common_count, session_count=excluded.session_count, session_sig=excluded.session_sig,
@@ -1031,10 +1134,9 @@ func upsertCatalogSyncStateTx(ctx context.Context, tx *sql.Tx, p CatalogSyncStat
 }
 
 func listCatalogDatasetIDsTx(ctx context.Context, tx *sql.Tx) ([]string, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT dataset_id FROM catalog_sync_state
+	rows, err := tx.QueryContext(ctx, `SELECT dataset_id FROM catalog
 		UNION SELECT DISTINCT dataset_id FROM catalog_docs
 		UNION SELECT DISTINCT dataset_id FROM catalog_sessions
-		UNION SELECT dataset_id FROM catalog_publish_state
 		UNION SELECT DISTINCT dataset_id FROM catalog_doc_redirects`)
 	if err != nil {
 		return nil, err

@@ -1209,8 +1209,8 @@ func (w *InboxWorker) hasClaimableRegularWork(ctx context.Context, now time.Time
 			  )
 		)
 		OR EXISTS (
-			SELECT 1 FROM catalog_publish_state cps
-			WHERE cps.status='pending' AND (
+			SELECT 1 FROM catalog cps
+			WHERE cps.publish_phase='pending' AND (
 				LOWER(REPLACE(cps.dataset_id,'-','')) IN (SELECT LOWER(REPLACE(dataset_id,'-','')) FROM projects WHERE dataset_id<>'')
 				OR LOWER(REPLACE(cps.dataset_id,'-','')) IN (SELECT LOWER(REPLACE(code_dataset_id,'-','')) FROM projects WHERE code_dataset_id<>'')
 				OR LOWER(REPLACE(cps.dataset_id,'-','')) IN (SELECT LOWER(REPLACE(dataset_id,'-','')) FROM common_config WHERE dataset_id<>'')
@@ -1297,7 +1297,7 @@ func (w *InboxWorker) finishPendingCatalogPublish(ctx context.Context, st domain
 	}
 	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	if markErr := w.cfg.Store.MarkCatalogPublishFailed(finish, st.DatasetID, st.ProjectID, sanitizeError(err)); markErr != nil {
+	if markErr := w.cfg.Store.FinishCatalogPublishAttempt(finish, st.DatasetID, st.ProjectID, "failed", sanitizeError(err), catalogAttemptFromError(err)); markErr != nil {
 		return true, errors.Join(err, markErr)
 	}
 	return true, nil
@@ -1362,7 +1362,7 @@ func (w *InboxWorker) finishInboxItem(ctx context.Context, item domain.CaptureIn
 			status = "pending"
 			errText = ""
 		}
-		if persistErr := w.cfg.Store.CompleteInboxWithCatalogPublishState(finish, item.ID, pubErr.datasetID, pubErr.projectID, status, errText); persistErr != nil {
+		if persistErr := w.cfg.Store.CompleteInboxAfterCatalogAttempt(finish, item.ID, pubErr.datasetID, pubErr.projectID, status, errText, catalogAttemptFromError(pubErr.err)); persistErr != nil {
 			return true, errors.Join(pubErr, persistErr)
 		}
 		log.Printf("gateway inbox finish item=%s lane=%s kind=%s dataset=%s session=%s status=catalog_%s elapsed_ms=%d cooldown_ms=%d",
@@ -1527,7 +1527,7 @@ func (w *InboxWorker) finishCoalescedSessionQABatch(ctx context.Context, batch [
 			status = "pending"
 			errText = ""
 		}
-		if persistErr := w.cfg.Store.CompleteInboxWithCatalogPublishState(finish, head.ID, head.DatasetID, head.ProjectID, status, errText); persistErr != nil {
+		if persistErr := w.cfg.Store.CompleteInboxAfterCatalogAttempt(finish, head.ID, head.DatasetID, head.ProjectID, status, errText, catalogAttemptFromError(pubErr)); persistErr != nil {
 			return true, errors.Join(pubErr, persistErr)
 		}
 		for _, it := range ingested[1:] {
@@ -1591,9 +1591,9 @@ func (w *InboxWorker) finishSessionFlushJob(ctx context.Context, job domain.Sess
 	w.markConflictReviewDirty(job.DatasetID)
 	if err := w.syncDatasetCatalog(ctx, job.DatasetID); err != nil {
 		if errors.Is(err, context.Canceled) && w.isStopping() {
-			return false, w.cfg.Store.MarkCatalogPublishPending(finish, job.DatasetID, job.ProjectID)
+			return false, w.cfg.Store.FinishCatalogPublishAttempt(finish, job.DatasetID, job.ProjectID, "pending", "", catalogAttemptFromError(err))
 		}
-		return true, w.cfg.Store.MarkCatalogPublishFailed(finish, job.DatasetID, job.ProjectID, sanitizeError(err))
+		return true, w.cfg.Store.FinishCatalogPublishAttempt(finish, job.DatasetID, job.ProjectID, "failed", sanitizeError(err), catalogAttemptFromError(err))
 	}
 	return true, nil
 }
@@ -2024,7 +2024,7 @@ func (w *InboxWorker) retryKnownFailures(ctx context.Context, projectID string) 
 	var publishRetryErr error
 	for _, st := range failedPubs {
 		if err := w.syncDatasetCatalog(ctx, st.DatasetID); err != nil {
-			_ = w.cfg.Store.MarkCatalogPublishFailed(ctx, st.DatasetID, st.ProjectID, sanitizeError(err))
+			_ = w.cfg.Store.FinishCatalogPublishAttempt(ctx, st.DatasetID, st.ProjectID, "failed", sanitizeError(err), catalogAttemptFromError(err))
 			publishRetryErr = errors.Join(publishRetryErr, fmt.Errorf("%w: %w", errRetryEngine, err))
 			continue
 		}
@@ -2154,13 +2154,13 @@ func (w *InboxWorker) summary(ctx context.Context, db sqlRead, projectID string)
 	} else {
 		pubWhere = " WHERE (dataset_id IN (SELECT dataset_id FROM projects WHERE dataset_id<>''))"
 	}
-	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FILTER(WHERE status='pending'),COUNT(*) FILTER(WHERE status='failed')
-		FROM catalog_publish_state`+pubWhere, pubArgs...).Scan(&out.CatalogPublishPending, &out.CatalogPublishFailed); err != nil {
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FILTER(WHERE publish_phase='pending'),COUNT(*) FILTER(WHERE publish_phase='failed')
+		FROM catalog`+pubWhere, pubArgs...).Scan(&out.CatalogPublishPending, &out.CatalogPublishFailed); err != nil {
 		return out, err
 	}
 	if out.CatalogPublishFailed > 0 {
 		var pubErr, pubErrAt string
-		q := `SELECT last_error,last_error_at FROM catalog_publish_state` + pubWhere + ` AND status='failed' ORDER BY updated_at DESC,dataset_id LIMIT 1`
+		q := `SELECT publish_error,publish_error_at FROM catalog` + pubWhere + ` AND publish_phase='failed' ORDER BY publish_updated_at DESC,dataset_id LIMIT 1`
 		if err := db.QueryRowContext(ctx, q, pubArgs...).Scan(&pubErr, &pubErrAt); err == nil {
 			if pubErr != "" {
 				out.CatalogPublishError = sanitizeError(errors.New(pubErr))

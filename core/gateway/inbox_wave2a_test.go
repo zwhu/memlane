@@ -1127,7 +1127,7 @@ func TestInboxFastIngestNeverStarvesWhenAllExtractSlotsSaturated(t *testing.T) {
 	// Seed a pending catalog publish on ds-4 AND a poisoned fast-lane row (wrong source_meta
 	// type) at the head of ds-4's queue. Neither may starve valid fast items under saturation!
 	must(t, store.MarkCatalogPublishFailed(ctx, "ds-4", "p4", "transient"))
-	_, err := store.DB().ExecContext(ctx, `UPDATE catalog_publish_state SET status='pending' WHERE dataset_id='ds-4'`)
+	_, err := store.DB().ExecContext(ctx, `UPDATE catalog SET publish_phase='pending' WHERE dataset_id='ds-4'`)
 	must(t, err)
 	poisonItem, err := store.EnqueueInboxItem(ctx, domain.CaptureInboxItem{
 		ID: "poison-fast-head", ProjectID: "p4", DatasetID: "ds-4", AgentID: "agent",

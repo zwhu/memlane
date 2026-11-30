@@ -254,7 +254,7 @@ func TestClearCatalogProjection(t *testing.T) {
 	must(t, rows.Close())
 	for _, name := range tables {
 		want := 1
-		if strings.HasPrefix(name, "catalog_") {
+		if name == "catalog" || strings.HasPrefix(name, "catalog_") {
 			want = 0
 		}
 		var got int

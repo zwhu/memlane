@@ -267,13 +267,10 @@ func (s *Store) DeleteProject(ctx context.Context, id string) error {
 			if err := execSQL(ctx, tx, `DELETE FROM catalog_sessions WHERE dataset_id=? OR dataset_id=? OR LOWER(REPLACE(dataset_id,'-',''))=?`, trimmed, canon, norm); err != nil {
 				return err
 			}
-			if err := execSQL(ctx, tx, `DELETE FROM catalog_sync_state WHERE dataset_id=? OR dataset_id=? OR LOWER(REPLACE(dataset_id,'-',''))=?`, trimmed, canon, norm); err != nil {
+			if err := execSQL(ctx, tx, `DELETE FROM catalog WHERE dataset_id=? OR dataset_id=? OR LOWER(REPLACE(dataset_id,'-',''))=?`, trimmed, canon, norm); err != nil {
 				return err
 			}
 			if err := execSQL(ctx, tx, `DELETE FROM session_relations WHERE dataset_id=? OR dataset_id=? OR LOWER(REPLACE(dataset_id,'-',''))=?`, trimmed, canon, norm); err != nil {
-				return err
-			}
-			if err := execSQL(ctx, tx, `DELETE FROM catalog_publish_state WHERE dataset_id=? OR dataset_id=? OR LOWER(REPLACE(dataset_id,'-',''))=?`, trimmed, canon, norm); err != nil {
 				return err
 			}
 		}
