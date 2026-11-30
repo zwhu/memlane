@@ -482,8 +482,9 @@ func TestFirstRuntimeHelperProcess(t *testing.T) {
 		cfgMap["generation_mode"] = "provider"
 		cfgMap["model"] = "synthetic-model"
 		cfgMap["generation_file"] = filepath.Join(storeRoot, "generation.json")
-		updatedCfg, _ := json.Marshal(cfgMap)
-		_ = os.WriteFile(configPath, updatedCfg, 0o600)
+		if err := writeFirstRuntimeJSON(configPath, cfgMap); err != nil {
+			os.Exit(9)
+		}
 
 		generationPath := filepath.Join(storeRoot, "generation.json")
 		if _, err := os.Stat(generationPath); err == nil {
@@ -508,8 +509,9 @@ func TestFirstRuntimeHelperProcess(t *testing.T) {
 			"first_used_date":             "2026-11-20",
 			"first_used_timezone":         "UTC",
 		}
-		csBytes, _ := json.Marshal(clientState)
-		_ = os.WriteFile(filepath.Join(storeRoot, "client-state.json"), csBytes, 0o600)
+		if err := writeFirstRuntimeJSON(filepath.Join(storeRoot, "client-state.json"), clientState); err != nil {
+			os.Exit(9)
+		}
 		rec.Phase = "ready"
 	} else {
 		rec.Phase = "first_install_setup"
@@ -2218,8 +2220,8 @@ func TestStartFirstRuntimeDetachedObservesOwnerAfterLauncherExit(t *testing.T) {
 func TestStartFirstRuntimeDetachedCompetingOwner(t *testing.T) {
 	t.Parallel()
 	for _, mode := range []string{"releases lock", "different config", "different process", "invalid receipt", "unexpected phase"} {
-		t.Run(mode, func(t *testing.T) {
-			t.Parallel()
+		verify := func(t *testing.T) {
+			t.Helper()
 			prepared := newReadOnlyRuntimeFixture(t)
 			lock, err := supervisor.AcquireOwner(prepared.StoreRoot)
 			if err != nil {
@@ -2261,21 +2263,12 @@ func TestStartFirstRuntimeDetachedCompetingOwner(t *testing.T) {
 			done := make(chan error, 1)
 			go func() { done <- StartFirstRuntimeDetached(ctx, prepared) }()
 			if mode == "releases lock" {
-				for {
-					locked, _, err := supervisor.ProbeFileLockedReadOnly(filepath.Join(prepared.StoreRoot, ".memlane-upgrade.lock"))
-					if err != nil {
-						t.Fatal(err)
-					}
-					if locked {
-						break
-					}
-					select {
-					case err := <-done:
-						t.Fatalf("detached startup exited before attaching: %v", err)
-					case <-ctx.Done():
-						t.Fatal("detached startup never acquired the upgrade lock")
-					case <-time.After(5 * time.Millisecond):
-					}
+				// Let startup observe the existing owner and block at the readiness poll before releasing it.
+				synctest.Wait()
+				select {
+				case err := <-done:
+					t.Fatalf("detached startup exited before observing the competing owner: %v", err)
+				default:
 				}
 				lock.Release()
 			}
@@ -2292,6 +2285,14 @@ func TestStartFirstRuntimeDetachedCompetingOwner(t *testing.T) {
 				t.Fatalf("upgrade lock retained: %v", err)
 			}
 			upgrade.Release()
+		}
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			if mode == "releases lock" {
+				synctest.Test(t, verify)
+				return
+			}
+			verify(t)
 		})
 	}
 }
