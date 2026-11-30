@@ -157,6 +157,10 @@ func Handle(ctx context.Context, host, event string, rawInput []byte, cfg Config
 		}
 		return recall(ctx, host, SessionStart, scope, cfg)
 	case event == PreCompact:
+		// Codex accepts context from SessionStart after compaction.
+		if host == HostCodex {
+			return []byte(neutral), nil
+		}
 		query := []rune(stringField(in, "prompt", "query"))
 		scope["project_id"], scope["query"] = projectID, string(query[:min(len(query), 16000)])
 		scope["channel"], scope["limit"] = "automatic", 5

@@ -1450,6 +1450,35 @@ func TestSessionStartCompactRestore(t *testing.T) {
 	})
 }
 
+func TestCodexPreCompactReturnsNeutralWithoutRecall(t *testing.T) {
+	t.Setenv("MEMLANE_PROCESSING_SESSION", "")
+	payload := mustJSON(t, object{"cwd": t.TempDir(), "session_id": "s-precompact"})
+	key := privateKey(t)
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"available memory", `{"context":"Available memory"}`},
+		{"empty memory", `{"context":"","hits":[]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			client := localHandler(func(w http.ResponseWriter, _ *http.Request) {
+				calls++
+				if _, err := io.WriteString(w, tc.body); err != nil {
+					t.Error(err)
+				}
+			})
+			cfg := Config{GatewayURL: "http://127.0.0.1:1234", KeyFile: key, HTTPClient: client}
+			var out bytes.Buffer
+			err := Run(context.Background(), HostCodex, PreCompact, bytes.NewReader(payload), &out, cfg)
+			if err != nil || out.String() != "{}\n" || calls != 0 {
+				t.Fatalf("expected neutral Codex response without gateway calls, got out=%q err=%v calls=%d", out.String(), err, calls)
+			}
+		})
+	}
+}
+
 func TestPreCompactAnchor(t *testing.T) {
 	t.Setenv("MEMLANE_PROCESSING_SESSION", "")
 	workspace := t.TempDir()
@@ -1481,7 +1510,7 @@ func TestPreCompactAnchor(t *testing.T) {
 			"session_id": "s-precompact",
 			"prompt":     "keep current refactor state",
 		})
-		out, err := Handle(context.Background(), HostCodex, PreCompact, payload, cfg)
+		out, err := Handle(context.Background(), HostTraeX, PreCompact, payload, cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1531,7 +1560,7 @@ func TestPreCompactAnchor(t *testing.T) {
 	t.Run("empty context returns neutral object and errors fail open", func(t *testing.T) {
 		responseBody = `{"context":"","hits":[]}`
 		payload := mustJSON(t, object{"cwd": workspace, "session_id": "s-precompact"})
-		out, err := Handle(context.Background(), HostCodex, PreCompact, payload, cfg)
+		out, err := Handle(context.Background(), HostTraeX, PreCompact, payload, cfg)
 		if err != nil || string(out) != "{}" {
 			t.Fatalf("expected {}, got out=%s err=%v", out, err)
 		}
@@ -1540,7 +1569,7 @@ func TestPreCompactAnchor(t *testing.T) {
 		statusCode = http.StatusServiceUnavailable
 		defer func() { statusCode = http.StatusOK }()
 		var runOut bytes.Buffer
-		if err := Run(context.Background(), HostCodex, PreCompact, bytes.NewReader(payload), &runOut, cfg); err != nil || runOut.String() != "{}\n" {
+		if err := Run(context.Background(), HostTraeX, PreCompact, bytes.NewReader(payload), &runOut, cfg); err != nil || runOut.String() != "{}\n" {
 			t.Fatalf("expected fail-open {}, got out=%q err=%v", runOut.String(), err)
 		}
 		<-requests

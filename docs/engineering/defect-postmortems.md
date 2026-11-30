@@ -4,6 +4,20 @@
 
 ---
 
+## 2026-11-30 Codex 压缩上下文前报告 Memlane hook 输出无效
+
+使用 Codex CLI 0.172.0 的 app-server 发起压缩，同一个已信任的 Memlane `PreCompact` hook 在召回有内容时被宿主标为 `failed`，提示 `hook returned invalid PreCompact hook JSON output`。召回为空时返回 `{}`，宿主将 hook 标为 `completed`。两次命令均以状态码 0 退出且没有标准错误。
+
+**当时为什么会引入。** 11 月 26 日的提交 `4fc4ae7a` 希望在压缩对话时保住当前会话的工作状态。此前 `recall()` 给 Codex 返回上下文时，事件名写死为 `UserPromptSubmit`。这次改动把事件名改为参数，又把 `PreCompact` 接到同一个函数上，给召回文本加上 `Memlane Memory Anchor` 标题。这个实现隐含了一个假设：换掉事件名，同一份上下文输出就能在压缩前使用。Codex 按事件校验字段，`UserPromptSubmit` 支持的 `additionalContext` 在 `PreCompact` 上会被拒收。
+
+**当时为什么没发现。** 同一提交新增的 `TestPreCompactAnchor` 用模拟网关返回一段记忆，随后用 Memlane 自己定义的 Go 结构解析标准输出，并要求事件名、记忆标题和正文匹配。错误的协议格式恰好满足了这些断言。空结果用例返回 `{}`，也暴露不了问题。这组测试缺少有记忆时由 Codex 自己解析输出的那一步。
+
+**修复。** Codex 的 `PreCompact` 现在直接返回 `{}` 并跳过召回。压缩后从 `SessionStart(source=compact)` 恢复上下文，TRAE X 仍可在 `PreCompact` 返回记忆锚点。
+
+命令输出的回归断言覆盖网关可返回记忆和返回空结果两种情况，均要求 `{}` 且零网关请求。在本机 Codex 0.172.0 上使用测试召回端点和模型端点走完对话、手动压缩和继续对话，两种情况下宿主均将 `PreCompact` 标为 `completed`，每次只在压缩后发出一次 `compact_restore` 请求。有记忆时，下一次模型请求携带了测试文本。[Codex Hooks](https://developers.openai.com/codex/hooks/#precompact) · [Hook 适配](../../core/hooks/adapter.go) · [回归用例](../../core/hooks/adapter_test.go)
+
+---
+
 ## 2026-11-30 切换提炼模型成功后，设置页仍显示正在确认
 
 日常库记录了从 Codex CLI 切到 TRAE CLI 的同一笔操作。02:56:15 发起，03:01:40 网关提交成功，当前模型为 TRAE CLI。03:12 的设置页截图仍显示「正在确认使用的模型」，服务恢复后顶部暂停横幅已消失。
