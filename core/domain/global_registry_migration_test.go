@@ -13,7 +13,7 @@ func openV21GlobalFixture(t *testing.T) (string, *sql.DB) {
 	path := filepath.Join(t.TempDir(), "presence-v21.sqlite3")
 	db, err := OpenPrivateSQLite(path)
 	must(t, err)
-	must(t, execSQL(t.Context(), db, schemaMetaDDL+registryRowsDDL+registryViews+registryConversationDDL+
+	must(t, execSQL(t.Context(), db, schemaMetaDDL+catalogDocumentsDDL+catalogDocumentIndexes+catalogDocumentViews+registryRowsDDL+registryViews+registryConversationDDL+
 		registryConversationIndexes+captureConversationViews+operationsWorkDDL+recallViewsDDL+operationsWorkViews+`
 		INSERT INTO schema_meta VALUES(1,21,'original-created','previous-update');
 	`))

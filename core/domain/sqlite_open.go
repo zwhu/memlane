@@ -34,13 +34,25 @@ func init() {
 
 // OpenPrivateSQLite opens a private WAL database with one pooled connection.
 func OpenPrivateSQLite(path string) (*sql.DB, error) {
+	return openPrivateSQLite(path, false)
+}
+
+func sqliteAbsolutePath(path string) (string, error) {
 	trimmed := strings.TrimSpace(path)
 	if trimmed == "" {
-		return nil, errors.New("SQLite path is empty")
+		return "", errors.New("SQLite path is empty")
 	}
 	absPath, err := filepath.Abs(filepath.Clean(trimmed))
 	if err != nil {
-		return nil, fmt.Errorf("resolve SQLite path: %w", err)
+		return "", fmt.Errorf("resolve SQLite path: %w", err)
+	}
+	return absPath, nil
+}
+
+func openPrivateSQLite(path string, immediate bool) (*sql.DB, error) {
+	absPath, err := sqliteAbsolutePath(path)
+	if err != nil {
+		return nil, err
 	}
 	if err := os.MkdirAll(filepath.Dir(absPath), 0o700); err != nil {
 		return nil, fmt.Errorf("create SQLite directory: %w", err)
@@ -63,6 +75,9 @@ func OpenPrivateSQLite(path string) (*sql.DB, error) {
 		"journal_size_limit=" + strconv.Itoa(DefaultSQLiteJournalSizeLimit),
 		"synchronous=NORMAL",
 	}}
+	if immediate {
+		q.Set("_txlock", "immediate")
+	}
 	dsn := url.URL{Scheme: "file", Path: filepath.ToSlash(absPath), RawQuery: q.Encode()}
 	db, err := sql.Open("sqlite", dsn.String())
 	if err != nil {

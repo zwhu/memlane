@@ -78,8 +78,9 @@ func TestStoreSchema(t *testing.T) {
 	_, err = store.GetProject(ctx, "project")
 	must(t, err)
 	futureVersion := SchemaVersion + 1
-	_, err = store.DB().Exec("UPDATE schema_meta SET schema_version=?", futureVersion)
-	must(t, err)
+	must(t, store.WithTx(ctx, func(tx *sql.Tx) error {
+		return publishStoreVersion(ctx, tx, futureVersion, "future")
+	}))
 	must(t, store.Close())
 	_, err = OpenStore(path)
 	wantError(t, err, ErrConflict)

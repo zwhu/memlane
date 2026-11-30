@@ -187,13 +187,7 @@ func checkMigratedTarget(path string, info os.FileInfo) error {
 	if !info.Mode().IsRegular() {
 		return fmt.Errorf("migration target is not a regular file: %w", ErrConflict)
 	}
-	db, err := openMigrationSQLite(path, "ro")
-	if err != nil {
-		return errors.Join(ErrConflict, err)
-	}
-	defer db.Close()
-	var version int
-	err = db.QueryRow("SELECT schema_version FROM schema_meta WHERE singleton=1").Scan(&version)
+	version, err := readStoreVersion(context.Background(), path)
 	// Legacy imports first published v2. OpenStore upgrades an existing target.
 	if err != nil || version < 2 || version > SchemaVersion {
 		return fmt.Errorf("existing migration target schema version %d: %w", version, errors.Join(ErrConflict, err))

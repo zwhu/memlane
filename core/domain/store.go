@@ -12,7 +12,7 @@ import (
 	"modernc.org/sqlite"
 )
 
-const SchemaVersion = 22
+const SchemaVersion = 23
 const utcNSLayout = "2006-01-02T15:04:05.000000000Z"
 const utcMicroLayout = "2006-01-02T15:04:05.000000+00:00"
 
@@ -42,24 +42,32 @@ const storeBaseDDL = schemaMetaDDL + registryDDL + generationDDL
 const schemaDDL = storeBaseDDL + operationsWorkSourcesDDL + recallDDL + operationsHistoryDDL + captureMessagesDDL + conversationSessionsDDL + catalogDDL + provenanceDDL + recallDocCountsDDL
 
 func OpenStore(path string) (*Store, error) {
-	db, err := OpenPrivateSQLite(path)
+	ctx := context.Background()
+	absPath, err := sqliteAbsolutePath(path)
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{path: path, db: db}
-	ctx := context.Background()
-	err = s.WithTx(ctx, func(tx *sql.Tx) error {
-		if err := execSQL(ctx, tx, schemaMetaDDL); err != nil {
+	if err := preflightStoreVersion(ctx, absPath); err != nil {
+		return nil, fmt.Errorf("initialize domain store: %w", err)
+	}
+	migrationDB, err := openPrivateSQLite(absPath, true)
+	if err != nil {
+		return nil, err
+	}
+	err = (&Store{db: migrationDB}).WithTx(ctx, func(tx *sql.Tx) error {
+		version, published, err := inspectStoreVersion(ctx, tx)
+		if err != nil {
 			return err
 		}
-		var version int
-		err := tx.QueryRow("SELECT schema_version FROM schema_meta WHERE singleton=1").Scan(&version)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return err
+		if published {
+			if version == SchemaVersion {
+				return nil
+			}
+			// Future migrations from a published schema must run here before
+			// publishing the new version.
+			return fmt.Errorf("schema version %d requires a migration to %d: %w", version, SchemaVersion, ErrConflict)
 		}
-		if version > SchemaVersion {
-			return fmt.Errorf("schema version %d exceeds supported version %d: %w", version, SchemaVersion, ErrConflict)
-		}
+
 		if version < 21 {
 			if err := execSQL(ctx, tx, storeBaseDDL); err != nil {
 				return err
@@ -177,25 +185,24 @@ func OpenStore(path string) (*Store, error) {
 				return err
 			}
 		}
-		if version >= SchemaVersion {
-			return nil
+		if version < 22 {
+			if err := migrateRegistryGlobal(ctx, tx); err != nil {
+				return err
+			}
 		}
-		if err := migrateRegistryGlobal(ctx, tx); err != nil {
+		if err := migrateStoreVersionMarker(ctx, tx, now); err != nil {
 			return err
 		}
-		if err := execSQL(ctx, tx, `INSERT INTO schema_meta VALUES(1,?,?,?)
-			ON CONFLICT(singleton) DO UPDATE SET schema_version=excluded.schema_version, updated_at=excluded.updated_at
-			WHERE schema_meta.schema_version <> excluded.schema_version`, SchemaVersion, now, now); err != nil {
-			return err
-		}
-		return execSQL(ctx, tx, `UPDATE registry SET (schema_created_at,schema_updated_at) =
-			(SELECT created_at,updated_at FROM schema_meta WHERE singleton=1) WHERE record_kind='global'`)
-
+		return validatePublishedStore(ctx, tx, SchemaVersion)
 	})
-	if err != nil {
-		return nil, errors.Join(fmt.Errorf("initialize domain store: %w", err), db.Close())
+	if err := errors.Join(err, migrationDB.Close()); err != nil {
+		return nil, fmt.Errorf("initialize domain store: %w", err)
 	}
-	return s, nil
+	db, err := OpenPrivateSQLite(absPath)
+	if err != nil {
+		return nil, err
+	}
+	return &Store{path: path, db: db}, nil
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -204,7 +211,7 @@ func (s *Store) DB() *sql.DB  { return s.db }
 
 func (s *Store) SchemaVersion() (int, error) {
 	var version int
-	err := s.db.QueryRow("SELECT schema_version FROM schema_meta WHERE singleton=1").Scan(&version)
+	err := s.db.QueryRow("PRAGMA user_version").Scan(&version)
 	return version, rowError(err)
 }
 

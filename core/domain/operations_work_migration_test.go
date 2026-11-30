@@ -11,7 +11,8 @@ func TestMigrateOperationsWorkPreservesNamespacesAndHistoricalKeys(t *testing.T)
 	path := filepath.Join(t.TempDir(), "operations-v19.sqlite3")
 	legacy, err := OpenPrivateSQLite(path)
 	must(t, err)
-	must(t, execSQL(ctx, legacy, storeBaseDDL+conversationUnifiedDDL+conversationUnifiedIndexes+captureConversationViews+operationsRecallDDL+recallViewsDDL+operationsWorkSourcesDDL+`
+	must(t, execSQL(ctx, legacy, storeBaseDDL+catalogDocumentsDDL+catalogDocumentIndexes+catalogDocumentViews+
+		conversationUnifiedDDL+conversationUnifiedIndexes+captureConversationViews+operationsRecallDDL+recallViewsDDL+operationsWorkSourcesDDL+`
 		INSERT INTO schema_meta VALUES(1,19,'created','updated');
 		INSERT INTO generation_validations(operation_id,digest,status,updated_at) VALUES
 			('shared','digest','passed','validation-time'),(NULL,'null-1','first',''),(NULL,'null-2','second',''),('','blank','blank','');
