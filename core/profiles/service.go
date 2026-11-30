@@ -110,7 +110,7 @@ func NewService(cfg Config) (*Service, error) {
 		return nil, err
 	}
 	for _, row := range rows {
-		if !inFlight(row.Status) {
+		if strings.TrimSpace(row.InstanceID) == "" || !inFlight(row.Status) {
 			continue
 		}
 		row.Status = "unknown"
@@ -168,7 +168,7 @@ func (s *Service) persist(ctx context.Context, row domain.UserProfile, failure e
 	}
 	raw, _ := json.Marshal(extra)
 	row.ExtraJSON, a.ExtraJSON = string(raw), string(raw)
-	if row.OperationID != "" {
+	if strings.TrimSpace(row.OperationID) != "" {
 		if err := s.cfg.Store.UpsertUserProfileAttempt(ctx, a); err != nil {
 			return err
 		}

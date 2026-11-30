@@ -6,10 +6,14 @@ import (
 	"strings"
 )
 
-const operationsRecallDDL = `
+const operationsRecallKinds = `'legacy_history','recall','hit','recall_stats'`
+
+const operationsTableStart = `
 CREATE TABLE operations (
  rid INTEGER PRIMARY KEY,
- kind TEXT NOT NULL CHECK(kind IN ('legacy_history','recall','hit','recall_stats')),
+ kind TEXT NOT NULL CHECK(kind IN (`
+
+const operationsRecallFields = `
  namespace TEXT,
  operation_id TEXT,
  legacy_updated_at REAL,
@@ -22,7 +26,10 @@ CREATE TABLE operations (
  header_agent TEXT GENERATED ALWAYS AS (CASE WHEN kind='recall' THEN agent_id END) VIRTUAL,
  header_event TEXT GENERATED ALWAYS AS (CASE WHEN kind='recall' THEN event_id END) VIRTUAL,
  total_queries INTEGER NOT NULL DEFAULT 0, hit_queries INTEGER NOT NULL DEFAULT 0,
- empty_queries INTEGER NOT NULL DEFAULT 0, total_hits INTEGER NOT NULL DEFAULT 0, last_query_at TEXT DEFAULT '',
+ empty_queries INTEGER NOT NULL DEFAULT 0, total_hits INTEGER NOT NULL DEFAULT 0, last_query_at TEXT DEFAULT ''
+`
+
+const operationsRecallConstraints = `
  UNIQUE(header_agent,header_event),
  FOREIGN KEY(agent_id,parent_event) REFERENCES operations(header_agent,header_event) ON DELETE CASCADE,
  CHECK(kind<>'legacy_history' OR (
@@ -37,6 +44,12 @@ CREATE TABLE operations (
  CHECK(kind<>'hit' OR (agent_id IS NOT NULL AND event_id IS NOT NULL AND dataset_id IS NOT NULL AND document_id IS NOT NULL)),
  CHECK(kind IN ('recall','hit') OR event_id IS NULL),
  CHECK(kind='recall' OR query_hit_count IS NULL)
+`
+
+const operationsRecallDDL = operationsTableStart + operationsRecallKinds + `)),` +
+	operationsRecallFields + `,` + operationsRecallConstraints + operationsRecallIndexes
+
+const operationsRecallIndexes = `
 );
 CREATE UNIQUE INDEX idx_operations_legacy_identity ON operations(kind,namespace,operation_id) WHERE kind='legacy_history';
 CREATE UNIQUE INDEX idx_operations_recall_hit ON operations(agent_id,event_id,dataset_id,document_id) WHERE kind='hit';

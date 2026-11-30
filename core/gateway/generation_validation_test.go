@@ -17,6 +17,7 @@ import (
 
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/engine"
+	"github.com/zwhu/memlane/core/profiles"
 	"github.com/zwhu/memlane/kit/agents"
 	"github.com/zwhu/memlane/kit/agents/bridge"
 )
@@ -1628,5 +1629,145 @@ func TestApplyActiveGenerationStartup(t *testing.T) {
 	evidence, ok := fake.apply[2].GenerationConfig["ollama_schema_evidence"].(map[string]string)
 	if !ok || evidence["status"] != "verified" {
 		t.Fatal("missing imported Ollama evidence")
+	}
+}
+
+func TestHistoricalWorkWithoutIdentityDoesNotBlockProfilesOrModels(t *testing.T) {
+	s, store, fake := testServer(t, nil)
+	ctx := t.Context()
+	target, err := store.PutGenerationProfile(ctx, domain.GenerationProfile{
+		ProfileID: "remove-after-legacy", Mode: "agent_bridge", BridgeKind: "traex", Model: "traex-test",
+	})
+	must(t, err)
+	_, err = store.DB().Exec(`
+		INSERT INTO operations(kind,instance_id,operation_id,op_status,dataset_id) VALUES
+			('profile_current',NULL,'orphan-1','queued',''),('profile_current',NULL,'orphan-2','ready',''),
+			('profile_current','','orphan-blank','queued',''),('profile_current','codex','restart-profile','queued',''),
+			('profile_attempt','codex',NULL,'failed',''),('profile_attempt','codex',NULL,'unknown',''),
+			('profile_attempt','codex','','failed','');
+		INSERT INTO operations(kind,operation_id,op_status,digest,registered_revision,plain_passed,schema_passed,quality_passed) VALUES
+			('validation',NULL,'unknown','digest',99,0,0,0),('validation',NULL,'failed','digest',98,0,0,0),
+			('validation','','unknown','digest',0,0,0,0),('validation','valid-receipt','passed','digest',1,1,1,1);
+		INSERT INTO operations(kind,operation_id,profile_id,op_status,started_epoch) VALUES
+			('handoff',NULL,'remove-after-legacy','applying',1),('handoff',NULL,'remove-after-legacy','result_unknown',2),
+			('handoff','','remove-after-legacy','applying',3),('handoff',char(9)||'  ','remove-after-legacy','result_unknown',4);
+	`)
+	must(t, err)
+	t.Run("profiles startup and listing", func(t *testing.T) {
+		service, err := profiles.NewService(profiles.Config{Store: store, Engine: fake})
+		must(t, err)
+		res := httptest.NewRecorder()
+		service.Handler().ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/api/profiles", nil))
+		if res.Code != http.StatusOK {
+			t.Fatalf("profile listing failed: %d %s", res.Code, res.Body.String())
+		}
+		current, err := store.GetUserProfile(ctx, "codex")
+		must(t, err)
+		attempts, err := store.ListUserProfileAttempts(ctx, "codex")
+		must(t, err)
+		if current.Status != "unknown" || len(attempts) != 2 || attempts[0].OperationID != "" ||
+			attempts[1].OperationID != "restart-profile" || attempts[1].Status != "unknown" {
+			t.Fatalf("startup lost current or historical profiles: %+v %+v", current, attempts)
+		}
+	})
+	t.Run("models settings", func(t *testing.T) {
+		validated, err := store.IsGenerationDigestValidated(ctx, "digest")
+		must(t, err)
+		if !validated {
+			t.Fatal("unidentified newer records replaced a valid model validation")
+		}
+
+		settings := decodeResponse[struct {
+			Validations map[string]validationView `json:"validations"`
+		}](t, manage(t, s, "GET", "/api/generation", "", http.StatusOK))
+		if len(settings.Validations) != 1 || settings.Validations["valid-receipt"].Status != "passed" {
+			t.Fatalf("settings omitted the identified validation: %+v", settings.Validations)
+		}
+	})
+	t.Run("pending gates and recovery", func(t *testing.T) {
+		pending, err := s.hasPendingGenerationHandoffs(ctx)
+		must(t, err)
+		if pending {
+			t.Fatal("unidentified historical rows blocked model activity")
+		}
+		if row, found, err := s.latestPendingHandoff(ctx); err != nil || found {
+			t.Fatalf("unidentified handoff was selected for recovery: %+v found=%v err=%v", row, found, err)
+		}
+		manage(t, s, "DELETE", "/api/generation/profiles/"+target.ProfileID, "", http.StatusNoContent)
+		must(t, store.UpsertGenerationHandoff(ctx, domain.GenerationHandoff{OperationID: "recoverable", Status: "applying"}))
+		if row, found, err := s.latestPendingHandoff(ctx); err != nil || !found || row.OperationID != "recoverable" {
+			t.Fatalf("identified handoff was not selected for recovery: %+v found=%v err=%v", row, found, err)
+		}
+		var unchanged int
+		must(t, store.DB().QueryRow(`SELECT COUNT(*) FROM generation_handoffs WHERE profile_id='remove-after-legacy'`).Scan(&unchanged))
+		if unchanged != 4 {
+			t.Fatalf("historical pending rows were discarded: %d", unchanged)
+		}
+	})
+}
+
+func TestGenerationValidationIgnoresUnidentifiedRevisionsAndOllamaEvidence(t *testing.T) {
+	for _, realPasses := range []bool{true, false} {
+		t.Run(fmt.Sprintf("identified_passes=%t", realPasses), func(t *testing.T) {
+			s, store, _ := testServer(t, nil)
+			ctx := t.Context()
+			status, other := "failed", "passed"
+			if realPasses {
+				status, other = other, status
+			}
+			must(t, store.RecordGenerationValidation(ctx, domain.GenerationValidation{
+				OperationID: "actual", Digest: "validation-digest", RegisteredRevision: 1,
+				Status: status, PlainPassed: realPasses, SchemaPassed: realPasses, QualityPassed: realPasses,
+				PayloadJSON: `{"ollama_schema_evidence":{"source":"actual"}}`,
+			}))
+			for i, orphanID := range []any{nil, "", "\t", " \u2003\n"} {
+				orphanPassed := !realPasses
+				_, err := store.DB().Exec(`INSERT INTO operations(kind,operation_id,op_status,digest,registered_revision,
+					plain_passed,schema_passed,quality_passed,payload_json) VALUES('validation',?,?,?,?,?,?,?,?)`,
+					orphanID, other, "validation-digest", 90+i, orphanPassed, orphanPassed, orphanPassed,
+					`{"ollama_schema_evidence":{"source":"orphan"}}`)
+				must(t, err)
+			}
+			currentlyPassed, err := store.IsGenerationDigestValidated(ctx, "validation-digest")
+			must(t, err)
+			if currentlyPassed != realPasses {
+				t.Errorf("identified validation passed=%v, digest accepted=%v", realPasses, currentlyPassed)
+			}
+			evidence, err := s.latestOllamaSchemaEvidence(ctx, "validation-digest")
+			must(t, err)
+			if (realPasses && evidence["source"] != "actual") || (!realPasses && len(evidence) != 0) {
+				t.Errorf("identified validation passed=%v, evidence=%v", realPasses, evidence)
+			}
+			next, err := store.RecordGenerationValidationAutoRevision(ctx, domain.GenerationValidation{
+				OperationID: "interrupted", Digest: "validation-digest", Status: "failed",
+			}, true)
+			must(t, err)
+			wantRevision := 2
+			if realPasses {
+				wantRevision = 0
+			}
+			if next.RegisteredRevision != wantRevision {
+				t.Errorf("next registered revision=%d, want %d", next.RegisteredRevision, wantRevision)
+			}
+		})
+	}
+}
+
+func TestLatestAppliedHandoffKeepsIdentifiedDigestAndEvidence(t *testing.T) {
+	s, store, _ := testServer(t, nil)
+	ctx := t.Context()
+	must(t, store.UpsertGenerationHandoff(ctx, domain.GenerationHandoff{
+		OperationID: "applied", ProfileID: "p", ProfileRevision: 1, Status: "applied", StartedAt: 1,
+		PayloadJSON: `{"applied_model_digest":"expected","ollama_schema_evidence":{"source":"expected"}}`,
+	}))
+	for i, orphanID := range []any{nil, "", "\t", " \u2003\n"} {
+		_, err := store.DB().Exec(`INSERT INTO operations(kind,operation_id,profile_id,profile_revision,op_status,started_epoch,payload_json)
+			VALUES('handoff',?,'p',1,'applied',?,?)`, orphanID, i+2,
+			`{"applied_model_digest":"orphan","ollama_schema_evidence":{"source":"orphan"}}`)
+		must(t, err)
+	}
+	payload := s.latestAppliedPayloadForProfile(ctx, "p", 1)
+	if payload.AppliedModelDigest != "expected" || payload.OllamaSchemaEvidence["source"] != "expected" {
+		t.Fatalf("unidentified handoff replaced the identified applied model or evidence: %+v", payload)
 	}
 }

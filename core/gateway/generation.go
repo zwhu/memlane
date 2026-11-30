@@ -612,10 +612,8 @@ func (s *Server) removeProfile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 409, "active_profile_cannot_be_removed", "selected generation profile cannot be removed")
 		return
 	}
-	var pendingRef bool
-	if err := s.cfg.Store.DB().QueryRowContext(ctx,
-		`SELECT EXISTS(SELECT 1 FROM generation_handoffs WHERE profile_id=? AND status IN ('applying','result_unknown'))`,
-		id).Scan(&pendingRef); err != nil {
+	pendingRef, err := s.hasPendingGenerationHandoffsForProfile(ctx, id)
+	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
@@ -1261,7 +1259,7 @@ func (s *Server) applyConfigWithEvidence(ctx context.Context, p domain.Generatio
 
 func (s *Server) latestOllamaSchemaEvidence(ctx context.Context, digest string) (map[string]string, error) {
 	rows, err := readRows(ctx, s.cfg.Store.DB(), `SELECT status,schema_passed,payload_json FROM generation_validations
-		WHERE digest=? ORDER BY registered_revision DESC`, []any{digest},
+		WHERE memlane_has_operation_id(operation_id) AND digest=? ORDER BY registered_revision DESC`, []any{digest},
 		func(row rowScanner) (struct {
 			status       string
 			schemaPassed bool
@@ -1346,7 +1344,7 @@ func (s *Server) serveHandoffs(w http.ResponseWriter, r *http.Request) {
 			writeDomainError(w, err)
 			return
 		}
-		if row.Status == "result_unknown" || row.Status == "applying" {
+		if isPendingGenerationHandoff(row) {
 			s.maybeReconcileHandoffs(ctx, true)
 			if refreshed, refreshErr := s.cfg.Store.GetGenerationHandoff(ctx, op); refreshErr == nil {
 				row = refreshed
@@ -1729,7 +1727,7 @@ func (s *Server) latestAppliedPayloadForProfile(ctx context.Context, profileID s
 		return handoffStoredPayload{}
 	}
 	for i := len(rows) - 1; i >= 0; i-- {
-		if rows[i].ProfileID == profileID && rows[i].ProfileRevision == revision && rows[i].Status == "applied" {
+		if domain.HasOperationID(rows[i].OperationID) && rows[i].ProfileID == profileID && rows[i].ProfileRevision == revision && rows[i].Status == "applied" {
 			return decodeHandoffPayload(rows[i].PayloadJSON)
 		}
 	}
@@ -1975,10 +1973,30 @@ func (s *Server) expectedProfileDigestWithEvidence(ctx context.Context, profileI
 }
 
 func (s *Server) hasPendingGenerationHandoffs(ctx context.Context) (bool, error) {
-	var exists bool
-	err := s.cfg.Store.DB().QueryRowContext(ctx,
-		`SELECT EXISTS(SELECT 1 FROM generation_handoffs WHERE status IN ('applying','result_unknown'))`).Scan(&exists)
-	return exists, err
+	return s.hasPendingGenerationHandoffsForProfile(ctx, "")
+}
+
+func (s *Server) hasPendingGenerationHandoffsForProfile(ctx context.Context, profileID string) (bool, error) {
+	rows, err := s.cfg.Store.DB().QueryContext(ctx, `SELECT operation_id FROM generation_handoffs
+		WHERE operation_id IS NOT NULL AND status IN ('applying','result_unknown') AND (?='' OR profile_id=?)`, profileID, profileID)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var operationID string
+		if err := rows.Scan(&operationID); err != nil {
+			return false, err
+		}
+		if domain.HasOperationID(operationID) {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
+func isPendingGenerationHandoff(row domain.GenerationHandoff) bool {
+	return domain.HasOperationID(row.OperationID) && (row.Status == "applying" || row.Status == "result_unknown")
 }
 
 func (s *Server) latestPendingHandoff(ctx context.Context) (domain.GenerationHandoff, bool, error) {
@@ -1987,7 +2005,7 @@ func (s *Server) latestPendingHandoff(ctx context.Context) (domain.GenerationHan
 		return domain.GenerationHandoff{}, false, err
 	}
 	for i := len(rows) - 1; i >= 0; i-- {
-		if rows[i].Status == "applying" || rows[i].Status == "result_unknown" {
+		if isPendingGenerationHandoff(rows[i]) {
 			return rows[i], true, nil
 		}
 	}
@@ -2048,7 +2066,7 @@ func (s *Server) reconcileHandoffsLocked(ctx context.Context, force bool) {
 	}
 	var pending []domain.GenerationHandoff
 	for _, row := range rows {
-		if row.Status == "result_unknown" || row.Status == "applying" {
+		if isPendingGenerationHandoff(row) {
 			pending = append(pending, row)
 		}
 	}

@@ -26,13 +26,6 @@ CREATE TABLE IF NOT EXISTS generation_profiles (
  temperature REAL, max_output_tokens INTEGER, max_concurrent_requests INTEGER, removed INTEGER NOT NULL DEFAULT 0,
  created_at TEXT NOT NULL, PRIMARY KEY(profile_id,revision)
 );
-CREATE TABLE IF NOT EXISTS generation_validations (
- operation_id TEXT PRIMARY KEY, profile_id TEXT NOT NULL DEFAULT '', profile_revision INTEGER NOT NULL DEFAULT 0,
- digest TEXT NOT NULL, registered_revision INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, plain_passed INTEGER NOT NULL DEFAULT 0,
- schema_passed INTEGER NOT NULL DEFAULT 0, quality_passed INTEGER NOT NULL DEFAULT 0, structured_mode TEXT NOT NULL DEFAULT '',
- error_code TEXT NOT NULL DEFAULT '', payload_json TEXT NOT NULL DEFAULT '{}', updated_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_generation_validations_digest ON generation_validations(digest,registered_revision);
 CREATE TABLE IF NOT EXISTS generation_state (
  singleton INTEGER PRIMARY KEY CHECK(singleton=1), schema_version INTEGER NOT NULL DEFAULT 2, revision INTEGER NOT NULL DEFAULT 0,
  active_profile_id TEXT NOT NULL DEFAULT '', active_revision INTEGER NOT NULL DEFAULT 0,
@@ -40,6 +33,16 @@ CREATE TABLE IF NOT EXISTS generation_state (
  connected_agent_selections_json TEXT NOT NULL DEFAULT '{}', operations_json TEXT NOT NULL DEFAULT '{}',
  removed_profiles_json TEXT NOT NULL DEFAULT '{}', updated_at TEXT NOT NULL
 );
+`
+
+const generationOperationSourcesDDL = `
+CREATE TABLE IF NOT EXISTS generation_validations (
+ operation_id TEXT PRIMARY KEY, profile_id TEXT NOT NULL DEFAULT '', profile_revision INTEGER NOT NULL DEFAULT 0,
+ digest TEXT NOT NULL, registered_revision INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, plain_passed INTEGER NOT NULL DEFAULT 0,
+ schema_passed INTEGER NOT NULL DEFAULT 0, quality_passed INTEGER NOT NULL DEFAULT 0, structured_mode TEXT NOT NULL DEFAULT '',
+ error_code TEXT NOT NULL DEFAULT '', payload_json TEXT NOT NULL DEFAULT '{}', updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_generation_validations_digest ON generation_validations(digest,registered_revision);
 CREATE TABLE IF NOT EXISTS generation_handoffs (
  operation_id TEXT PRIMARY KEY, profile_id TEXT NOT NULL DEFAULT '', profile_revision INTEGER NOT NULL DEFAULT 0,
  digest TEXT NOT NULL DEFAULT '', previous_profile_id TEXT NOT NULL DEFAULT '', previous_revision INTEGER NOT NULL DEFAULT 0,
@@ -273,6 +276,11 @@ func scanGenerationValidation(row scanner) (GenerationValidation, error) {
 	return v, rowError(err)
 }
 
+// HasOperationID reports whether an operation has an identity usable for lookup or recovery.
+func HasOperationID(value string) bool {
+	return strings.TrimSpace(value) != ""
+}
+
 func (s *Store) GetGenerationValidation(ctx context.Context, operationID string) (GenerationValidation, error) {
 	if strings.TrimSpace(operationID) == "" {
 		return GenerationValidation{}, ErrNotFound
@@ -282,7 +290,7 @@ func (s *Store) GetGenerationValidation(ctx context.Context, operationID string)
 }
 
 func (s *Store) ListGenerationValidations(ctx context.Context) ([]GenerationValidation, error) {
-	return queryList(ctx, s.db, scanGenerationValidation, `SELECT `+generationValidationColumns+` FROM generation_validations`)
+	return queryList(ctx, s.db, scanGenerationValidation, `SELECT `+generationValidationColumns+` FROM generation_validations WHERE operation_id IS NOT NULL`)
 }
 
 func (s *Store) RecordGenerationValidation(ctx context.Context, v GenerationValidation) error {
@@ -311,7 +319,7 @@ func (s *Store) RecordGenerationValidationAutoRevision(ctx context.Context, v Ge
 	}
 	err := s.WithTx(ctx, func(tx *sql.Tx) error {
 		var maxRev int
-		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(registered_revision),0) FROM generation_validations WHERE digest=?`, v.Digest).Scan(&maxRev); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(registered_revision),0) FROM generation_validations WHERE memlane_has_operation_id(operation_id) AND digest=?`, v.Digest).Scan(&maxRev); err != nil {
 			return err
 		}
 		rev := maxRev + 1
@@ -319,7 +327,7 @@ func (s *Store) RecordGenerationValidationAutoRevision(ctx context.Context, v Ge
 			var currentlyPassed bool
 			if err := tx.QueryRowContext(ctx,
 				`SELECT COALESCE(MIN(status='passed' AND plain_passed=1 AND schema_passed=1 AND quality_passed=1),0)
-				 FROM generation_validations WHERE digest=? AND registered_revision=?`,
+				 FROM generation_validations WHERE memlane_has_operation_id(operation_id) AND digest=? AND registered_revision=?`,
 				v.Digest, maxRev).Scan(&currentlyPassed); err != nil {
 				return err
 			}
@@ -339,9 +347,9 @@ func (s *Store) RecordGenerationValidationAutoRevision(ctx context.Context, v Ge
 }
 
 func upsertGenerationValidationTx(ctx context.Context, tx *sql.Tx, v GenerationValidation) error {
-	return execSQL(ctx, tx, `INSERT INTO generation_validations VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
-		ON CONFLICT(operation_id) DO UPDATE SET profile_id=excluded.profile_id,profile_revision=excluded.profile_revision,
-		digest=excluded.digest,registered_revision=excluded.registered_revision,status=excluded.status,plain_passed=excluded.plain_passed,
+	return execSQL(ctx, tx, `INSERT INTO operations(kind,`+validationOperationColumns+`) VALUES('validation',?,?,?,?,?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(operation_id) WHERE kind='validation' DO UPDATE SET profile_id=excluded.profile_id,profile_revision=excluded.profile_revision,
+		digest=excluded.digest,registered_revision=excluded.registered_revision,op_status=excluded.op_status,plain_passed=excluded.plain_passed,
 		schema_passed=excluded.schema_passed,quality_passed=excluded.quality_passed,structured_mode=excluded.structured_mode,
 		error_code=excluded.error_code,payload_json=excluded.payload_json,updated_at=excluded.updated_at`,
 		v.OperationID, v.ProfileID, v.ProfileRevision, v.Digest, v.RegisteredRevision, v.Status, boolToInt(v.PlainPassed),
@@ -352,7 +360,7 @@ func upsertGenerationValidationTx(ctx context.Context, tx *sql.Tx, v GenerationV
 func (s *Store) IsGenerationDigestValidated(ctx context.Context, digest string) (bool, error) {
 	var passed bool
 	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MIN(status='passed' AND plain_passed=1 AND schema_passed=1 AND quality_passed=1),0)
-		FROM generation_validations WHERE digest=? AND registered_revision=(SELECT MAX(registered_revision) FROM generation_validations WHERE digest=?)`,
+		FROM generation_validations WHERE memlane_has_operation_id(operation_id) AND digest=? AND registered_revision=(SELECT MAX(registered_revision) FROM generation_validations WHERE memlane_has_operation_id(operation_id) AND digest=?)`,
 		digest, digest).Scan(&passed)
 	return passed, err
 }
@@ -484,11 +492,11 @@ func (s *Store) UpsertGenerationHandoff(ctx context.Context, p GenerationHandoff
 		}
 	}
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
-		return execSQL(ctx, tx, `INSERT INTO generation_handoffs (`+generationHandoffColumns+`)
-			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(operation_id) DO UPDATE SET
+		return execSQL(ctx, tx, `INSERT INTO operations(kind,`+handoffOperationColumns+`)
+			VALUES('handoff',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(operation_id) WHERE kind='handoff' DO UPDATE SET
 			profile_id=excluded.profile_id, profile_revision=excluded.profile_revision, digest=excluded.digest,
-			previous_profile_id=excluded.previous_profile_id, previous_revision=excluded.previous_revision, status=excluded.status,
-			reason=excluded.reason, started_at=excluded.started_at, ended_at=excluded.ended_at,
+			previous_profile_id=excluded.previous_profile_id, previous_revision=excluded.previous_revision, op_status=excluded.op_status,
+			reason=excluded.reason, started_epoch=excluded.started_epoch, ended_epoch=excluded.ended_epoch,
 			active_committed=excluded.active_committed, cancelled_sessions=excluded.cancelled_sessions, pending_sessions=excluded.pending_sessions,
 			unconfirmed_sessions=excluded.unconfirmed_sessions, payload_json=excluded.payload_json, runtime_payload_json=excluded.runtime_payload_json`,
 			p.OperationID, p.ProfileID, p.ProfileRevision, p.Digest, p.PreviousProfileID, p.PreviousRevision, p.Status,
@@ -502,5 +510,5 @@ func (s *Store) GetGenerationHandoff(ctx context.Context, op string) (Generation
 }
 
 func (s *Store) ListGenerationHandoffs(ctx context.Context) ([]GenerationHandoff, error) {
-	return queryList(ctx, s.db, scanGenerationHandoff, `SELECT `+generationHandoffColumns+` FROM generation_handoffs ORDER BY started_at,operation_id`)
+	return queryList(ctx, s.db, scanGenerationHandoff, `SELECT `+generationHandoffColumns+` FROM generation_handoffs WHERE operation_id IS NOT NULL ORDER BY started_at,operation_id`)
 }

@@ -71,12 +71,12 @@ func (s *Store) UpsertUserProfile(ctx context.Context, p UserProfile) error {
 		return err
 	}
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
-		return execSQL(ctx, tx, `INSERT INTO user_profiles (`+userProfileColumns+`)
-			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(instance_id) DO UPDATE SET
-			kind=excluded.kind, operation_id=excluded.operation_id, method=excluded.method,
-			status=excluded.status, dataset_id=excluded.dataset_id, document_dataset_id=excluded.document_dataset_id,
+		return execSQL(ctx, tx, `INSERT INTO operations(kind,`+currentProfileOperationColumns+`)
+			VALUES('profile_current',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(instance_id) WHERE kind='profile_current' DO UPDATE SET
+			profile_kind=excluded.profile_kind, operation_id=excluded.operation_id, method=excluded.method,
+			op_status=excluded.op_status, dataset_id=excluded.dataset_id, document_dataset_id=excluded.document_dataset_id,
 			document_data_id=excluded.document_data_id, previous_dataset_id=excluded.previous_dataset_id, previous_data_id=excluded.previous_data_id,
-			content_hash=excluded.content_hash, started_at=excluded.started_at, updated_at=excluded.updated_at,
+			content_hash=excluded.content_hash, started_epoch=excluded.started_epoch, updated_epoch=excluded.updated_epoch,
 			progress_json=excluded.progress_json, extra_json=excluded.extra_json`,
 			p.InstanceID, p.Kind, p.OperationID, p.Method, p.Status, p.DatasetID, p.Document.DatasetID,
 			p.Document.DataID, p.Previous.DatasetID, p.Previous.DataID, p.ContentHash, p.StartedAt, p.UpdatedAt, defaultText(p.ProgressJSON, "{}"),
@@ -89,12 +89,12 @@ func (s *Store) GetUserProfile(ctx context.Context, instanceID string) (UserProf
 }
 
 func (s *Store) ListUserProfiles(ctx context.Context) ([]UserProfile, error) {
-	return queryList(ctx, s.db, scanUserProfile, `SELECT `+userProfileColumns+` FROM user_profiles ORDER BY instance_id`)
+	return queryList(ctx, s.db, scanUserProfile, `SELECT `+userProfileColumns+` FROM user_profiles WHERE instance_id IS NOT NULL ORDER BY instance_id`)
 }
 
 func (s *Store) DeleteUserProfile(ctx context.Context, instanceID string) error {
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
-		return requireAffected(tx.ExecContext(ctx, `DELETE FROM user_profiles`+` WHERE instance_id=?`, instanceID))
+		return requireAffected(tx.ExecContext(ctx, `DELETE FROM operations WHERE kind='profile_current' AND instance_id=?`, instanceID))
 	})
 }
 
@@ -115,13 +115,13 @@ func (s *Store) UpsertUserProfileAttempt(ctx context.Context, p UserProfileAttem
 		return err
 	}
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
-		return execSQL(ctx, tx, `INSERT INTO user_profile_attempts (`+userProfileAttemptColumns+`)
-			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(operation_id) DO UPDATE SET
-			instance_id=excluded.instance_id, kind=excluded.kind, method=excluded.method,
-			status=excluded.status, dataset_id=excluded.dataset_id, document_dataset_id=excluded.document_dataset_id,
+		return execSQL(ctx, tx, `INSERT INTO operations(kind,`+profileAttemptOperationColumns+`)
+			VALUES('profile_attempt',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(operation_id) WHERE kind='profile_attempt' DO UPDATE SET
+			instance_id=excluded.instance_id, profile_kind=excluded.profile_kind, method=excluded.method,
+			op_status=excluded.op_status, dataset_id=excluded.dataset_id, document_dataset_id=excluded.document_dataset_id,
 			document_data_id=excluded.document_data_id, previous_dataset_id=excluded.previous_dataset_id, previous_data_id=excluded.previous_data_id,
 			content_hash=excluded.content_hash, error_code=excluded.error_code, exit_code=excluded.exit_code,
-			failure_reason=excluded.failure_reason, started_at=excluded.started_at, updated_at=excluded.updated_at,
+			failure_reason=excluded.failure_reason, started_epoch=excluded.started_epoch, updated_epoch=excluded.updated_epoch,
 			progress_json=excluded.progress_json, extra_json=excluded.extra_json`,
 			p.OperationID, p.InstanceID, p.Kind, p.Method, p.Status, p.DatasetID, p.Document.DatasetID,
 			p.Document.DataID, p.Previous.DatasetID, p.Previous.DataID, p.ContentHash, p.ErrorCode, p.ExitCode, p.FailureReason,
@@ -134,12 +134,12 @@ func (s *Store) GetUserProfileAttempt(ctx context.Context, operationID string) (
 }
 
 func (s *Store) ListUserProfileAttempts(ctx context.Context, instanceID string) ([]UserProfileAttempt, error) {
-	return queryList(ctx, s.db, scanUserProfileAttempt, `SELECT `+userProfileAttemptColumns+` FROM user_profile_attempts WHERE (?='' OR instance_id=?) ORDER BY operation_id`, instanceID, instanceID)
+	return queryList(ctx, s.db, scanUserProfileAttempt, `SELECT `+userProfileAttemptColumns+` FROM user_profile_attempts WHERE operation_id IS NOT NULL AND (?='' OR instance_id=?) ORDER BY operation_id`, instanceID, instanceID)
 }
 
 func (s *Store) DeleteUserProfileAttempt(ctx context.Context, operationID string) error {
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
-		return requireAffected(tx.ExecContext(ctx, `DELETE FROM user_profile_attempts`+` WHERE operation_id=?`, operationID))
+		return requireAffected(tx.ExecContext(ctx, `DELETE FROM operations WHERE kind='profile_attempt' AND operation_id=?`, operationID))
 	})
 }
 
@@ -175,9 +175,9 @@ func (s *Store) UpsertToolGraphJob(ctx context.Context, p ToolGraphJob) error {
 		return fmt.Errorf("tool graph scope: %w", ErrInvalidArgument)
 	}
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
-		return execSQL(ctx, tx, `INSERT INTO tool_graph_jobs (`+toolGraphJobColumns+`)
-			VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(scope,operation_id) DO UPDATE SET
-			dataset_id=excluded.dataset_id, user_id=excluded.user_id, status=excluded.status,
+		return execSQL(ctx, tx, `INSERT INTO operations(kind,`+toolGraphOperationColumns+`)
+			VALUES('tool_graph',?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(namespace,operation_id) WHERE kind='tool_graph' DO UPDATE SET
+			dataset_id=excluded.dataset_id, user_id=excluded.user_id, op_status=excluded.op_status,
 			signature=excluded.signature, error_code=excluded.error_code, created_at=excluded.created_at,
 			started_at=excluded.started_at, ended_at=excluded.ended_at, payload_json=excluded.payload_json`,
 			p.Scope, p.OperationID, p.DatasetID, p.UserID, p.Status, p.Signature, p.ErrorCode,
@@ -195,7 +195,7 @@ func (s *Store) ListToolGraphJobs(ctx context.Context, scope string) ([]ToolGrap
 
 func (s *Store) DeleteToolGraphJob(ctx context.Context, scope string, operationID string) error {
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
-		return requireAffected(tx.ExecContext(ctx, `DELETE FROM tool_graph_jobs`+` WHERE scope=? AND operation_id=?`, scope, operationID))
+		return requireAffected(tx.ExecContext(ctx, `DELETE FROM operations WHERE kind='tool_graph' AND namespace=? AND operation_id=?`, scope, operationID))
 	})
 }
 

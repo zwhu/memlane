@@ -224,11 +224,11 @@ func TestClearCatalogProjection(t *testing.T) {
 			VALUES('in','p','d','a','s','m','qa','pending','key','u','sha','pending','','');
 		INSERT INTO conversation(record_kind,dataset_id,session_id,removed_at) VALUES('removed_owner','d-removed','s-removed','');
 		INSERT INTO generation_profiles(profile_id,revision,digest,mode,model,created_at) VALUES('gp',1,'digest','provider','model','');
-		INSERT INTO generation_validations(operation_id,digest,status,updated_at) VALUES('v','digest','passed','');
-		INSERT INTO generation_handoffs(operation_id) VALUES('h');
-		INSERT INTO user_profiles(instance_id) VALUES('source');
-		INSERT INTO user_profile_attempts(operation_id) VALUES('attempt');
-		INSERT INTO tool_graph_jobs(scope,operation_id) VALUES('control','op');
+		INSERT INTO operations(kind,operation_id,digest,op_status,updated_at) VALUES('validation','v','digest','passed','');
+		INSERT INTO operations(kind,operation_id,op_status) VALUES('handoff','h','');
+		INSERT INTO operations(kind,instance_id,operation_id,op_status,dataset_id) VALUES('profile_current','source','','','');
+		INSERT INTO operations(kind,operation_id,instance_id,op_status,dataset_id) VALUES('profile_attempt','attempt','','','');
+		INSERT INTO operations(kind,namespace,operation_id,op_status,dataset_id) VALUES('tool_graph','control','op','','');
 		INSERT INTO operations(kind,namespace,operation_id,op_details_json)
 			VALUES('legacy_history','registry_connection_operations','["op"]','{}');`)
 	must(t, err)
@@ -259,7 +259,7 @@ func TestClearCatalogProjection(t *testing.T) {
 			want = 5 // Binding, relation, removed owner, filter, and capture message survive projection clearing.
 		}
 		if name == "operations" {
-			want = 4 // Legacy history, recall event, its hit, and query stats.
+			want = 9 // Retired history, recall records, and five model, profile, and tool graph records.
 		}
 		var got int
 		must(t, s.DB().QueryRow("SELECT COUNT(*) FROM "+name).Scan(&got))
