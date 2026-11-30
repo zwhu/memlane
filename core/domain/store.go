@@ -12,7 +12,7 @@ import (
 	"modernc.org/sqlite"
 )
 
-const SchemaVersion = 11
+const SchemaVersion = 13
 const utcNSLayout = "2006-01-02T15:04:05.000000000Z"
 const utcMicroLayout = "2006-01-02T15:04:05.000000+00:00"
 
@@ -77,6 +77,19 @@ func OpenStore(path string) (*Store, error) {
 		}
 		if version < 11 {
 			if err := migrateAuxiliaryArchive(ctx, tx); err != nil {
+				return err
+			}
+		}
+		if version < 12 {
+			if err := execSQL(ctx, tx, `
+				ALTER TABLE capture_messages ADD COLUMN extract_reminder_ignored_at TEXT NOT NULL DEFAULT '';
+				ALTER TABLE capture_messages ADD COLUMN extract_reminder_ignored_fingerprint TEXT NOT NULL DEFAULT '';
+			`); err != nil {
+				return err
+			}
+		}
+		if version < 13 {
+			if err := migrateAgentModelSelection(ctx, tx); err != nil {
 				return err
 			}
 		}

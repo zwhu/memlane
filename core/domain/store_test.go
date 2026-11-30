@@ -126,6 +126,8 @@ func TestStoreSchemaV8RemovesPersonalReadingHistory(t *testing.T) {
 		ALTER TABLE capture_messages DROP COLUMN event_at;
 		ALTER TABLE capture_messages DROP COLUMN delivery_purpose;
 		ALTER TABLE capture_messages DROP COLUMN delivery_policy_version;
+		ALTER TABLE capture_messages DROP COLUMN extract_reminder_ignored_at;
+		ALTER TABLE capture_messages DROP COLUMN extract_reminder_ignored_fingerprint;
 		UPDATE schema_meta SET schema_version=7;
 	`))
 	must(t, store.Close())

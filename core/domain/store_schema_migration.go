@@ -252,3 +252,18 @@ func normalizeStoredProjectUUIDsTx(ctx context.Context, tx *sql.Tx) error {
 	}
 	return nil
 }
+
+func migrateAgentModelSelection(ctx context.Context, tx *sql.Tx) error {
+	for _, column := range []string{"agent_model_mode", "reasoning_effort"} {
+		var exists bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('generation_profiles') WHERE name=?)", column).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			if err := execSQL(ctx, tx, "ALTER TABLE generation_profiles ADD COLUMN "+column+" TEXT NOT NULL DEFAULT ''"); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
