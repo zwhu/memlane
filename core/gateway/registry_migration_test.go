@@ -106,6 +106,34 @@ func TestRegistryArchiveReconnectKeepsUUIDHistoryAndCleanup(t *testing.T) {
 	})
 }
 
+func TestArchiveListMergesDatasetSpellingsBeforeChoosingTitle(t *testing.T) {
+	const canonical = "12345678-1234-1234-abcd-123456789abc"
+	const compact = "1234567812341234ABCD123456789ABC"
+	s, store, _ := testServer(t, nil)
+	project, err := store.GetProject(t.Context(), "p")
+	must(t, err)
+	project.DatasetID = canonical
+	must(t, store.UpsertProject(t.Context(), project))
+	_, err = store.DB().Exec(`INSERT INTO conversation(id,dataset_id,session_id,agent_id,user_id,
+		kind,archive_state,archive_auxiliary_kind,archive_title,event_at) VALUES
+		('auxiliary',?1,'shared','agent','user','capture_qa','available','codex_title','Earlier auxiliary','2026-11-01'),
+		('ordinary',?2,'shared','agent','user','capture_qa','available','','First ordinary','2026-11-02'),
+		('tie',?1,'shared','agent','user','capture_qa','available','','Later row at the same time','2026-11-02'),
+		('trace',?1,'shared','agent','user','capture_trace','available','','','2026-11-03'),
+		('missing',?2,'shared','agent','user','capture_qa','legacy_missing','','Missing','2026-11-04'),
+		('deleted',?1,'shared','agent','user','capture_qa','deleted','','Deleted','2026-11-05')`, compact, canonical)
+	must(t, err)
+	list := decodeResponse[pageResult[rawItem]](t, manage(t, s, "GET", "/api/projects/p/raw-records?kind=session", "", 200))
+	if len(list.Items) != 1 {
+		t.Fatalf("expected one merged session, got %+v", list.Items)
+	}
+	item := list.Items[0]
+	if item.Title != "First ordinary" || item.AuxiliaryKind != "" || item.MsgCount != 3 || item.ToolCalls != 1 ||
+		item.StartedAt != "2026-11-01" || item.LastActivityAt != "2026-11-04" {
+		t.Fatalf("merged archive summary = %+v", item)
+	}
+}
+
 func TestRegistryManualArchiveQueueKeepsAuthorizedSharedOwner(t *testing.T) {
 	s, store, _ := testServer(t, nil)
 	ctx := t.Context()
