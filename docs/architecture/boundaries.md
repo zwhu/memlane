@@ -23,8 +23,8 @@
    - 升级 Memlane 二进制即自动升级全部 Hook 逻辑，彻底消灭多代旧插件降级兼容分支与历史插件清单快照。
 3. **产品与状态模型边界（极简两层模型，砍掉重型消息/补采状态机）**
    - 内容流收敛为极简两层：**原始采集记录（Capture） → 结构化记忆（Memory）**。
-   - 宿主上报后，Go 网关校验项目与权限，在同一事务中将获准的问答、工具原文及当时的投递决定写入 `capture_messages`。schema v10 起，桌面可立即阅读已接收的会话。待投递材料由 worker 按消息领取，同一数据集的重提炼串行，不同项目可并行。多 worker 配置给快写入保留至少一个执行槽。关闭「工具消息参与会话提炼」时，新工具只在本地归档。开启时，工具作为本会话证据投递到 Cognee。手动工具建图限于缓存中仍可处理的已预览范围。桌面知识目录由 `catalog_publish_state` 按数据集独立跟踪。
-   - 异常仅表达“最近失败原因 + 一键重试”，不再维护重型消息运营后台；当 `Ingest` + `Extract` 已全部成功、仅最后的目录发布失败时，独立记录至 `catalog_publish_state`（重试仅重跑目录发布，零重调 LLM）。
+   - 宿主上报后，Go 网关校验项目与权限，在同一事务中将获准的问答、工具原文及当时的投递决定写入 `conversation` 的消息行。schema v10 起，桌面可立即阅读已接收的会话。待投递材料由 worker 按消息领取，同一数据集的重提炼串行，不同项目可并行。多 worker 配置给快写入保留至少一个执行槽。关闭「工具消息参与会话提炼」时，新工具只在本地归档。开启时，工具作为本会话证据投递到 Cognee。手动工具建图限于缓存中仍可处理的已预览范围。桌面知识目录的发布阶段与最近可见快照记在 `catalog` 的同一条数据集记录。
+   - 异常仅表达“最近失败原因 + 一键重试”，不再维护重型消息运营后台；当 `Ingest` + `Extract` 已全部成功、仅最后的目录发布失败时，独立记录至 `catalog.publish_phase` 和 `catalog.publish_error`（重试仅重跑目录发布，零重调 LLM）。
 4. **记忆引擎边界（引擎无关 6 原语接口，保留替换 Cognee 能力）**
    - Go 领域层与接入网关不向上暴露 Cognee 的原生路由、Dataset 内部结构或私有概念；所有引擎交互经由统一的 `core/engine` `MemoryEngine` 接口完成。
    - Cognee `1.6.7`（继续遵守上游源码零侵入与逐文件 SHA-256 校验红线）仅作为 `MemoryEngine` 的 1 号实现（`core/engine/cognee` + `engines/cognee`），未来可无缝替换为其他本地或远程记忆引擎，而不影响 Go 领域层、桌面 UI 与任何宿主接入。
@@ -110,7 +110,8 @@
 **存储真相与记忆日期边界**：
 - **内容唯一真相**：当前生效记忆引擎的日常存储目录（Cognee 实现下仍为 `.local/daily/official-store`，遵守 Cognee 上游源码零侵入与逐文件 SHA-256 校验红线）；通用记忆与用户画像按来源独立保存，不自动合并为通用记忆。
 - **Memlane 自有治理状态**：统一收敛为 **1 个由 Go 网关单点独占读写的私有 SQLite**（`memlane.sqlite3`，`0600` + WAL + `journal_size_limit`），消除跨进程多写者竞态与文件锁复杂度（`core/domain/migrate_legacy.go` 负责从早期多文件外置账本一次性平滑迁移）。
-- **记忆日期口径与同键刷新契约**：目录展示日期优先取 `core/domain`（`memlane.sqlite3`）锁定日期（`system_metadata` 优先于用户可编辑 `external_metadata`，GET 目录纯只读无写副作用），其次取原生 `session_date`，缺失时回退 `createdAt` 对应本地日历日（`createdAt` 单独保留）。对同 `doc_id` 重扫/回填锁定该文档自身最早来源日期；对 `state` / `pitfall` 且带 `state_key` 的同键自动替换，新 `doc_id` 采用本次来源证据日期并同步更新 `keyed_provenance`，同时原子平滑迁移旧文档的召回计数（`recall_doc_counts`），避免「新内容、新出处、旧日期」倒挂；其他类型（`convention` / `constraint` / `location` / `change`）自然并存不自动替换。除上述 `state`/`pitfall` 同键自动刷新外，AI 提出的合并、覆盖、删除或跨项目移动，在用户明确确认前不得改变已有有效记忆。
+- **物理表与版本**。schema v23 共四张物理表。`registry` 保存项目、Agent、授权、模型配置和全局设置。`catalog` 保存数据集快照与发布、文档、来源证据和召回计数。`conversation` 保存会话归属、消息和过滤记录。`operations` 保存操作、回执及命中明细。SQLite 的 `PRAGMA user_version` 记录库版本，`registry` 全局行保存建库与升级时间。旧名称作为只读视图提供现有字段，模型操作回执按各自的编号和命名空间索引。[可执行表结构](../engineering/database-four-table-design.sql) · [迁移与读写成本](../engineering/database-consolidation-todo.md)
+- **记忆日期口径与同键刷新契约**：目录展示日期优先取 `core/domain`（`memlane.sqlite3`）锁定日期（`system_metadata` 优先于用户可编辑 `external_metadata`，GET 目录纯只读无写副作用），其次取原生 `session_date`，缺失时回退 `createdAt` 对应本地日历日（`createdAt` 单独保留）。对同 `doc_id` 重扫/回填锁定该文档自身最早来源日期；对 `state` / `pitfall` 且带 `state_key` 的同键自动替换，新 `doc_id` 采用本次来源证据日期并同步更新 `catalog` 中的同键来源证据，同时原子迁移旧文档的召回计数，避免「新内容、新出处、旧日期」倒挂。旧读接口分别通过 `keyed_provenance` 和 `recall_doc_counts` 视图取数。其他类型（`convention` / `constraint` / `location` / `change`）自然并存不自动替换。除上述 `state`/`pitfall` 同键自动刷新外，AI 提出的合并、覆盖、删除或跨项目移动，在用户明确确认前不得改变已有有效记忆。
 
 ---
 
@@ -126,14 +127,14 @@
 
 设计审查时，选两条前台显示相同、实际需要不同处理的记录。例如一条被 worker 领取后尚未发出，另一条已由引擎确认开始。只查数据库就应能区分两者，指出各自应从哪一步排查。如果两条都只能查到 `processing`，状态字段还需要细化。
 
-### 4.2 采集消息的存储与调度（schema v9）
+### 4.2 采集消息的存储与调度
 
 | 要查的问题 | 查哪里 |
 | --- | --- |
-| 原文有没有保存，属于谁 | `capture_messages` 按 `capture_key` 查消息，按 `id` 查已发给宿主的任务。核对项目、数据集、Agent、原始消息 ID、采集阶段和引擎条目 ID。 |
+| 原文有没有保存，属于谁 | `conversation` 的消息行按 `capture_key` 查消息，按 `id` 查已发给宿主的任务。核对项目、数据集、Agent、原始消息 ID、采集阶段和引擎条目 ID。 |
 | 这条问答是否已经提炼 | 同一行的 `extract_phase` 记录消息本身的提炼阶段。会话可以一次处理多条问答。只有本次认领且有对应引擎证据的成员才能确认成功。 |
 | 为什么还在等待 | 查本次作业的到期时间、批次和尝试标识、最后确认阶段与错误。同一会话中新到的消息可以进入后一批。 |
-| 为什么已保存的内容还没有出现在列表 | 查该数据集的 `catalog_publish_state`。发布失败后只刷新目录。 |
+| 为什么已保存的内容还没有出现在列表 | 按 `dataset_id` 查 `catalog` 的 `dataset` 行，读取 `catalog_version`、`publish_phase` 与 `publish_error`。发布失败后只刷新目录。 |
 | 旧记录能证明什么 | v8 的回执、收件项与会话作业升级时归并。只有保存回执的旧记录仍可去重；缺少逐条提炼证据的历史材料保留未知。 |
 
 查一条消息时，采集键能定位同一份保存回执。下面的只读查询同时给出消息结果、批次尝试及最后一次引擎确认。
@@ -143,15 +144,15 @@ SELECT message_id, capture_phase, entry_id, extract_phase,
        extract_work_phase, extract_batch_id, extract_attempt_id,
        extract_ready_at, extract_dispatched_at, extract_engine_waiting_at,
        extract_engine_started_at, extract_result_unknown, extract_error
-FROM capture_messages
-WHERE capture_key = ? AND capture_key <> '';
+FROM conversation
+WHERE record_kind = 'message' AND capture_key = ? AND capture_key <> '';
 ```
 
 `dispatched` 表示 Go 已发出请求。`engine_waiting` 表示引擎已收到该次请求，正在等待数据集执行锁。`engine_started` 表示引擎确认已取得锁并进入该次执行。Go 按尝试标识采样进度，极短的阶段可能在两次读取之间结束。请求中断时，`extract_result_unknown` 与最后确认的阶段一起解释结果。会话收尾可以借用已有消息关联批次，`extract_phase` 仍单独表示这条消息的提炼事实。
 
 项目页的“核对并重试失败项”会核对问答的官方处理进度，并重试该项目已明确失败的任务。引擎能够给问答提供逐条进度证据。直接文档和显式工具图谱请求发生超时后，若缺少足以确认该次完成的证据，记录保持待核对。
 
-字段及索引以 [消息表定义与迁移](../../core/domain/capture_messages_schema.go) 为准，认领与结项见 [会话批次调度](../../core/domain/capture_batches.go)。
+字段及索引以 [四表字段与索引](../engineering/database-four-table-design.sql)和[消息迁移](../../core/domain/conversation_messages_migration.go) 为准，认领与结项见 [会话批次调度](../../core/domain/capture_batches.go)。
 
 ---
 

@@ -4,11 +4,11 @@
 
 ---
 
-## 待排期 · 业务数据库收敛
+## 业务数据库
+
+- [x] 2026-11-30 日常库已从 36 张物理表收敛到 **四张**。库版本为 v23，旧数据、权限与模型回执已对账，真实 Pi 采集、提炼、召回及重启读回通过。[分批记录与读写成本](../engineering/database-consolidation-todo.md)
 
 - [ ] 将数据库整体迁入用户目录 `~/.memlane/`，先盘点 Memlane、记忆引擎和宿主集成产生的文件，确定各自去向。验收覆盖旧数据读回、权限、Agent 新写入和重启后的库位置。[现有文件清单与搬库待办](../engineering/database-location-todo.md)
-
-- [ ] 将 Memlane 业务库从 v9 的 36 张物理表收敛到 10 张。第一项是用真实 v9 快照核对会话归属、目录外文档、历史画像和操作 ID，再确定迁移结构。[目标表、旧表去向与五阶段验收](../engineering/database-consolidation-todo.md)
 
 ## P1 · 近期缺陷与体验
 
