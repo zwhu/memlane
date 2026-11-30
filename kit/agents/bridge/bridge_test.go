@@ -100,15 +100,26 @@ func TestCodexAndTraeProtocol(t *testing.T) {
 		{"codex", "nonretry-before-start", "codex_stream_disconnected", false, false},
 		{"codex", "retry-silence", "codex_timeout", false, true}, {"codex", "tool", "codex_unexpected_tool_execution", false, false},
 		{"codex", "unknown-feature", "", false, false}, {"traex", "normal", "", true, false}, {"traex", "retry-before-reply", "", false, true},
+		{"traex", "tool", "codex_unexpected_tool_execution", false, false},
+		{"traex", "unrecognized-item", "codex_event_unrecognized", false, false},
+		{"codex", "unrecognized-notification", "codex_event_unrecognized", false, false},
+		{"codex", "compaction", "", true, false}, {"traex", "compaction", "", true, false},
+		{"codex", "compaction-failed", "codex_stream_disconnected", true, false},
+		{"codex", "compaction-interrupted", "codex_cancelled", true, false},
+		{"codex", "compaction-timeout", "codex_timeout", true, false},
+		{"traex", "compaction-wrong-turn", "codex_event_identity_invalid", true, false},
+		{"traex", "compaction-wrong-thread", "codex_event_identity_invalid", true, false},
+		{"traex", "compaction-invalid-answer", "codex_schema_failed", true, false},
+		{"traex", "tool-request", "codex_unexpected_tool_execution", true, false},
 	} {
 		t.Run(test.kind+"/"+test.scenario, func(t *testing.T) {
 			opts, _ := cliOptions(t, test.kind, test.scenario)
-			if test.scenario == "retry-silence" {
+			if test.scenario == "retry-silence" || test.scenario == "compaction-timeout" {
 				opts.IdleTimeout = 300 * time.Millisecond
 			}
 			var traces []TraceEvent
 			opts.OnTrace = func(event TraceEvent) { traces = append(traces, event) }
-			value, err := Execute(context.Background(), opts, makeRequest(t, test.structured))
+			value, err := executeCodexWithPool(context.Background(), opts, makeRequest(t, test.structured), defaultCodexPool)
 			if test.code != "" {
 				requireBridgeError(t, err, test.code)
 			} else {
@@ -120,8 +131,38 @@ func TestCodexAndTraeProtocol(t *testing.T) {
 					t.Fatalf("%q %v", value, err)
 				}
 			}
-			if test.retry || strings.HasPrefix(test.scenario, "nonretry") {
-				if len(traces) != 1 || traces[0] != (TraceEvent{"test-id", test.kind, "codex_turn_error", "codex_stream_disconnected", test.retry}) {
+			if strings.HasPrefix(test.scenario, "compaction") {
+				var methods []string
+				switch test.scenario {
+				case "compaction", "compaction-invalid-answer":
+					methods = []string{"item/started", "thread/compacted", "item/completed"}
+				case "compaction-failed", "compaction-interrupted", "compaction-timeout":
+					methods = []string{"item/started"}
+				}
+				if len(traces) != len(methods) {
+					t.Fatalf("trace: %+v", traces)
+				}
+				for i, method := range methods {
+					expected := TraceEvent{RequestID: "test-id", BridgeKind: test.kind, Event: "codex_context_compaction", Method: method}
+					if traces[i] != expected {
+						t.Fatalf("trace: %+v", traces)
+					}
+				}
+			} else if test.retry || strings.HasPrefix(test.scenario, "nonretry") {
+				if len(traces) != 1 || traces[0] != (TraceEvent{RequestID: "test-id", BridgeKind: test.kind, Event: "codex_turn_error", Code: "codex_stream_disconnected", WillRetry: test.retry}) {
+					t.Fatalf("trace: %+v", traces)
+				}
+			} else if test.code == "codex_unexpected_tool_execution" || test.code == "codex_event_unrecognized" {
+				expected := TraceEvent{RequestID: "test-id", BridgeKind: test.kind, Event: "codex_item_rejected", Code: test.code, Method: "item/completed", ItemType: "commandExecution"}
+				switch test.scenario {
+				case "unrecognized-item":
+					expected.ItemType = "unknown"
+				case "unrecognized-notification":
+					expected.Method, expected.ItemType = "unknown", "none"
+				case "tool-request":
+					expected.Method, expected.ItemType = "item/tool/call", "none"
+				}
+				if len(traces) != 1 || traces[0] != expected {
 					t.Fatalf("trace: %+v", traces)
 				}
 			} else if len(traces) != 0 {
@@ -138,9 +179,16 @@ func TestPiAndAntigravityProtocol(t *testing.T) {
 	}{
 		{"pi", "normal", "", true}, {"pi", "normal", "", false}, {"pi", "bad-binding", "pi_native_schema_unconfirmed", false},
 		{"pi", "tool", "pi_tool_or_retry_rejected", false}, {"pi", "credential", "pi_command_credential_unsupported", false},
+		{"pi", "compaction_start", "pi_auto_compaction_unexpected", false},
+		{"pi", "compaction_end", "pi_auto_compaction_unexpected", false},
+		{"pi", "compaction-config-rejected", "pi_rpc_rejected", false},
+		{"pi", "compaction-still-enabled", "pi_auto_compaction_unexpected", false},
 		{"antigravity", "normal", "", true}, {"antigravity", "normal", "", false},
 		{"antigravity", "tools-init", "antigravity_tools_not_isolated", false}, {"antigravity", "model-init", "antigravity_model_or_context_changed", false},
 		{"antigravity", "schema-init", "antigravity_schema_not_bound", false}, {"antigravity", "tool", "antigravity_tool_rejected", false},
+		{"antigravity", "tool-step-metadata", "antigravity_tool_rejected", false},
+		{"antigravity", "progress-wrong-conversation", "antigravity_conversation_changed", false},
+		{"antigravity", "unrecognized-event", "antigravity_transport_invalid", false},
 		{"antigravity", "location", "antigravity_account_location_unavailable", false}, {"antigravity", "auth", "antigravity_authentication_required", false},
 	} {
 		t.Run(test.kind+"/"+test.scenario, func(t *testing.T) {
@@ -229,7 +277,20 @@ func TestBridgeCLIHelper(t *testing.T) {
 	h := cliHarness{os.Args[3], os.Args[4], os.Args[5], os.Args[6:], bufio.NewScanner(os.Stdin)}
 	h.input.Buffer(make([]byte, 4096), 8<<20)
 	switch h.kind {
-	case "codex", "traex":
+	case "traex":
+		switch h.args[0] {
+		case "--version":
+			if h.scenario == "exec-unknown-version" {
+				fmt.Println("traecli 0.218.0")
+			} else {
+				fmt.Println("traecli 0.217.0")
+			}
+		case "exec":
+			h.traeExec()
+		default:
+			h.codex()
+		}
+	case "codex":
 		h.codex()
 	case "pi":
 		h.pi()
@@ -345,11 +406,52 @@ func (h cliHarness) codex() {
 		reply()
 	}
 	announce()
+	terminal := func(status string, failure any) {
+		cliNotify("turn/completed", map[string]any{"threadId": "thread", "turn": map[string]any{"id": "turn", "status": status, "error": failure}})
+	}
+	if strings.HasPrefix(h.scenario, "compaction") {
+		thread, turn := "thread", "turn"
+		if h.scenario == "compaction-wrong-turn" {
+			turn = "other"
+		}
+		if h.scenario == "compaction-wrong-thread" {
+			thread = "other"
+		}
+		cliNotify("item/started", map[string]any{"threadId": thread, "turnId": turn, "item": map[string]any{"id": "compact", "type": "contextCompaction"}})
+		switch h.scenario {
+		case "compaction-wrong-turn", "compaction-wrong-thread":
+			return
+		case "compaction-failed":
+			terminal("failed", map[string]any{"codexErrorInfo": map[string]any{"responseStreamDisconnected": map[string]any{}}, "message": "Bearer raw-provider-secret"})
+			return
+		case "compaction-interrupted":
+			terminal("interrupted", nil)
+			return
+		case "compaction-timeout":
+			cliRequire(h.read()["method"] == "turn/interrupt")
+			return
+		}
+		cliNotify("thread/compacted", map[string]any{"threadId": "thread", "turnId": "turn"})
+		cliNotify("item/completed", map[string]any{"threadId": "thread", "turnId": "turn", "item": map[string]any{"id": "compact", "type": "contextCompaction"}})
+	}
 	switch h.scenario {
 	case "cancel":
 		h.spawnGrandchild()
 	case "tool":
-		item("commandExecution", "")
+		item("commandExecution", "Bearer raw-provider-secret")
+		return
+	case "unrecognized-item":
+		item("privateProtocolMarker", "Bearer raw-provider-secret")
+		return
+	case "unrecognized-notification":
+		cliNotify("item/reasoning/privateProtocolMarker", map[string]any{"threadId": "thread", "turnId": "turn"})
+		return
+	case "tool-request":
+		cliEmit(map[string]any{"id": 99, "method": "item/tool/call", "params": map[string]any{"threadId": "thread", "turnId": "turn", "arguments": "Bearer raw-provider-secret"}})
+		return
+	case "compaction-invalid-answer":
+		item("agentMessage", `{"ok":"wrong"}`)
+		terminal("completed", nil)
 		return
 	case "retry-before-reply", "retry-after-reply", "wrong-turn", "nonretry", "retry-silence":
 		item("agentMessage", `{"text":"partial"}`)
@@ -367,7 +469,7 @@ func (h cliHarness) codex() {
 		reply()
 	}
 	item("agentMessage", encodeJSON(outputValue(params["outputSchema"])))
-	cliNotify("turn/completed", map[string]any{"threadId": "thread", "turn": map[string]any{"id": "turn", "status": "completed", "error": nil}})
+	terminal("completed", nil)
 }
 
 var extensionValue = regexp.MustCompile(`(?m)^const (digest|prefix) = "([^"]+)";$`)
@@ -389,10 +491,19 @@ func (h cliHarness) pi() {
 		}
 		cliEmit(map[string]any{"type": "response", "command": command, "success": true, "id": row["id"], "data": data})
 	}
-	state := map[string]any{"model": map[string]any{"provider": "ollama", "id": "model-1"}, "isStreaming": false, "isCompacting": false, "pendingMessageCount": 0}
+	state := map[string]any{"model": map[string]any{"provider": "ollama", "id": "model-1"}, "isStreaming": false, "isCompacting": false, "pendingMessageCount": 0, "autoCompactionEnabled": h.scenario == "compaction-still-enabled"}
 	step("set_auto_retry", nil)
+	if h.scenario == "compaction-config-rejected" {
+		row := h.read()
+		cliRequire(row["type"] == "set_auto_compaction" && row["enabled"] == false)
+		cliEmit(map[string]any{"type": "response", "command": "set_auto_compaction", "success": false, "id": row["id"]})
+		return
+	}
 	step("set_auto_compaction", nil)
 	step("get_state", state)
+	if h.scenario == "compaction-still-enabled" {
+		return
+	}
 	prompt := h.read()
 	cliRequire(prompt["type"] == "prompt")
 	cliEmit(map[string]any{"type": "response", "command": "prompt", "id": prompt["id"], "success": true})
@@ -401,6 +512,9 @@ func (h cliHarness) pi() {
 		h.spawnGrandchild()
 	case "tool":
 		cliEmit(map[string]any{"type": "tool_execution_start"})
+		return
+	case "compaction_start", "compaction_end":
+		cliEmit(map[string]any{"type": h.scenario})
 		return
 	}
 	message := text(prompt["message"])
@@ -453,7 +567,17 @@ func (h cliHarness) agy() {
 	case "tool":
 		cliEmit(map[string]any{"event": "step_update", "step_update": map[string]any{"conversation_id": "conversation", "step_type": "SUBAGENT"}})
 		return
+	case "tool-step-metadata":
+		cliEmit(map[string]any{"event": "step_update", "step_update": map[string]any{"conversation_id": "conversation", "tool_info": map[string]any{"private": "Bearer raw-provider-secret"}}})
+		return
+	case "progress-wrong-conversation":
+		cliEmit(map[string]any{"event": "step_update", "step_update": map[string]any{"conversation_id": "other"}})
+		return
+	case "unrecognized-event":
+		cliEmit(map[string]any{"event": "privateProtocolMarker"})
+		return
 	}
+	cliEmit(map[string]any{"event": "step_update", "step_update": map[string]any{"conversation_id": "conversation"}})
 	cliEmit(map[string]any{"event": "result", "result": map[string]any{"status": "SUCCESS", "conversation_id": "conversation", "structured_output": outputValue(schema)}})
 }
 

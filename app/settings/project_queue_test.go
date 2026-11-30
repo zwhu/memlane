@@ -788,6 +788,44 @@ func TestCaptureStatusFormatting(t *testing.T) {
 	}
 }
 
+func TestProjectQueueShowsExtractionAttemptEvidence(t *testing.T) {
+	a, q := projectQueueFixture()
+	q.InboxFailed = 1
+	q.LastError = "HTTP 502: codex_event_unrecognized: bridge_request_id=0123abcd1234abcd0123abcd1234abcd"
+	q.RecentFailures = []api.InboxFailure{{
+		ID: "flush:EXAMPLE", ExtractAttemptID: "ABCDEF2468", ExtractFailedPhase: "engine_started", Attempts: 2, LastError: q.LastError,
+		LastErrorAt: sampleStatusTime, ErrorCode: "codex_event_unrecognized", Summary: "提炼时收到无法识别的宿主协议事件。原文已保存在本机",
+	}}
+	project := a.access.Directory.Projects[0]
+	t.Cleanup(func() { applyAppearance(false) })
+	tt := ui.NewTester(func(c *ui.Context) {
+		applyAppearance(a.effectiveDark(c.Theme().Dark))
+		ui.Themed(c, homeTheme).Fill().Background(a.tokens().Bg).Children(func() { a.projectQueueSection(c, project) })
+	}, 1200, 820)
+	tt.SetScale(2)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true})
+	if !tt.HasText("原文已保存在本机") || tt.HasText("ABCDEF2468") {
+		t.Fatalf("unexpected failure summary: %v", tt.Texts())
+	}
+	clickProjectUI(t, tt, "查看技术详情")
+	for _, text := range []string{"提炼尝试 ABCDEF2468 · engine_started", "bridge_request_id=0123abcd1234abcd0123abcd1234abcd", "一键重试"} {
+		if !tt.HasText(text) {
+			t.Fatalf("missing %q from %v", text, tt.Texts())
+		}
+	}
+	fixtureImage(t, tt, "extraction-evidence-light")
+	a.appearance = "dark"
+	tt.SetDark(true)
+	tt.Advance(time.Second)
+	tt.Frame()
+	fixtureImage(t, tt, "extraction-evidence-dark")
+
+	headline, _, _ := formatInboxFailureUI("HTTP 503: official_extract_failed", "", nil)
+	if headline != "记忆提炼失败，原因未记录" {
+		t.Fatalf("legacy cause = %q", headline)
+	}
+}
+
 func TestProjectQueueShowsReadableFilterAndExpandableFailure(t *testing.T) {
 	a, q := projectQueueFixture()
 	q.InboxPending, q.InboxFailed = 0, 1

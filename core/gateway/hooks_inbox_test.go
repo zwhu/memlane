@@ -740,8 +740,8 @@ func TestDescribeInboxFailureEngineInternalError(t *testing.T) {
 		},
 		{
 			raw:         "extract inbox: HTTP 503: official_extract_failed: engine runner rejected the request",
-			wantCode:    "engine_internal_error",
-			wantSummary: "记忆提炼内部出错",
+			wantCode:    "official_extract_failed",
+			wantSummary: "记忆提炼失败，原因未记录",
 		},
 		{
 			raw:         "extract inbox: HTTP 502: unavailable: engine runner rejected the request",

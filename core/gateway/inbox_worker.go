@@ -128,10 +128,12 @@ type InboxFailure struct {
 	Attempts  int    `json:"attempts"`
 	UpdatedAt string `json:"updated_at"`
 
-	LastErrorAt string `json:"last_error_at,omitempty"`
-	ErrorCode   string `json:"error_code,omitempty"`
-	Summary     string `json:"summary,omitempty"`
-	NextAction  string `json:"next_action,omitempty"`
+	ExtractAttemptID   string `json:"extract_attempt_id,omitempty"`
+	ExtractFailedPhase string `json:"extract_failed_phase,omitempty"`
+	LastErrorAt        string `json:"last_error_at,omitempty"`
+	ErrorCode          string `json:"error_code,omitempty"`
+	Summary            string `json:"summary,omitempty"`
+	NextAction         string `json:"next_action,omitempty"`
 }
 
 func (w *InboxWorker) Notify() {
@@ -1605,7 +1607,7 @@ func extractionTransportUnconfirmed(err error) bool {
 	var failure *engine.EngineError
 	if errors.As(err, &failure) {
 		switch failure.Code {
-		case "engine_timeout", "extract_timeout", "provider_timeout", "session_materials_expired":
+		case "engine_timeout", "extract_timeout", "provider_timeout", "session_materials_expired", "codex_process_cleanup_unknown":
 			return true
 		}
 	}
@@ -2175,20 +2177,20 @@ func (w *InboxWorker) summary(ctx context.Context, db sqlRead, projectID string)
 	unionArgs := make([]any, 0, len(args)*2)
 	unionArgs = append(unionArgs, args...)
 	unionArgs = append(unionArgs, args...)
-	out.RecentFailures, err = readRows(ctx, db, `SELECT id,project_id,last_error,attempts,updated_at,last_error_at,archive_available FROM (
-		SELECT id,project_id,last_error,attempts,updated_at,last_error_at,archive_state='available' AS archive_available
+	out.RecentFailures, err = readRows(ctx, db, `SELECT id,project_id,last_error,attempts,updated_at,last_error_at,archive_available,saved,extract_attempt_id,extract_failed_phase FROM (
+		SELECT id,project_id,last_error,attempts,updated_at,last_error_at,archive_state='available' AS archive_available, capture_phase='saved' AND archive_state<>'deleted' AND COALESCE(entry_id,'')<>'' AS saved,extract_attempt_id,extract_failed_phase
 		 FROM capture_work_messages m WHERE status='failed' AND extract_result_unknown=0`+where+`
 		UNION ALL
-		SELECT extract_batch_id,project_id,extract_error,extract_attempts,extract_work_phase_at,extract_error_at,0
+		SELECT extract_batch_id,project_id,extract_error,extract_attempts,extract_work_phase_at,extract_error_at,archive_state='available',capture_phase='saved' AND archive_state<>'deleted' AND COALESCE(entry_id,'')<>'',extract_attempt_id,extract_failed_phase
 		 FROM capture_work_messages m WHERE extract_work_phase='failed' AND status<>'failed' AND extract_result_unknown=0`+where+`
 	) ORDER BY updated_at DESC,id LIMIT 20`, unionArgs, func(row rowScanner) (InboxFailure, error) {
 		var f InboxFailure
-		var archiveAvailable bool
-		err := row.Scan(&f.ID, &f.ProjectID, &f.LastError, &f.Attempts, &f.UpdatedAt, &f.LastErrorAt, &archiveAvailable)
+		var archiveAvailable, saved bool
+		err := row.Scan(&f.ID, &f.ProjectID, &f.LastError, &f.Attempts, &f.UpdatedAt, &f.LastErrorAt, &archiveAvailable, &saved, &f.ExtractAttemptID, &f.ExtractFailedPhase)
 		if f.LastError != "" {
 			f.LastError = sanitizeError(errors.New(f.LastError))
 			f.ErrorCode, f.Summary, f.NextAction = describeInboxFailure(f.LastError)
-			if archiveAvailable && isInboxDeliveryTimeout(f.LastError) {
+			if archiveAvailable && isInboxDeliveryTimeout(f.LastError) || f.ExtractAttemptID != "" && (saved || archiveAvailable) {
 				f.Summary += "。原文已保存在本机"
 			}
 		}

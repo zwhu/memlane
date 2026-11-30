@@ -1310,9 +1310,14 @@ class CogneeBackendTests(unittest.IsolatedAsyncioTestCase):
                 error = rate
             wrapped = RuntimeError('opaque wrapper')
             wrapped.__cause__ = error
-            with self.subTest(code=code), self.assertRaises(PolicyError) as raised:
-                await self.backend._run_improve(AsyncMock(side_effect=wrapped))
-            self.assertEqual((raised.exception.code, raised.exception.status), (code, status))
+            stage = SimpleNamespace(status='errored', exception=None)
+            for stages in ([], [stage], [stage, stage],
+                           [SimpleNamespace(status='errored', counts={'sessions_failed': 2})]):
+                wrapped.improve_result = SimpleNamespace(stages=stages)
+                with self.subTest(code=code, stages=stages), self.assertRaises(PolicyError) as raised:
+                    await self.backend._run_official_extraction(AsyncMock(side_effect=wrapped))
+                self.assertEqual((raised.exception.code, raised.exception.status), (code, status))
+                self.assertEqual(raised.exception.bridge_request_id, '')
 
     async def test_tool_graph_unknown_scope_proof_requires_prefix_and_watermark(self):
         from engines.cognee.tool_graph import trace_prefix
@@ -1551,6 +1556,103 @@ class EngineAPITests(unittest.IsolatedAsyncioTestCase):
             'operation_id': operation_id, 'generation_config': self.profile, 'output_language': 'es'})
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()
+
+    async def test_extract_bridge_failure_requires_the_exact_terminal_request(self):
+        from cognee.modules.operations import scrub_error_message
+        from openai import AsyncOpenAI, APIStatusError
+        from engines.cognee.engine_api import _extract_failure, observe_extraction_bridge_reply
+
+        self.profile = {**self.profile, 'mode': 'agent_bridge', 'endpoint': 'http://127.0.0.1:44321/v1'}
+        digest = (await self.apply())['model_digest']
+        ids = ['0123abcd1234abcd' * 2, '89ef456789ab4567' * 2, 'abcd123489ef1234' * 2]
+        codes = ['codex_unexpected_tool_execution', 'codex_event_unrecognized', 'codex_event_unrecognized']
+
+        def message(index):
+            ref = '.'.join(ids[index][start:start + 4] for start in range(0, 32, 4))
+            return f'memlane-bridge {codes[index]} ref:{ref}'
+
+        def response(request):
+            marker = request.read().decode()
+            index = next(index for index, name in enumerate(('first', 'second', 'sibling')) if f'"{name}"' in marker)
+            return httpx.Response(502, headers={'X-Memlane-Bridge-Receipt': message(index)},
+                json={'error': {'message': message(index), 'code': codes[index], 'type': 'completion_error'}})
+
+        http = httpx.AsyncClient(transport=httpx.MockTransport(response),
+            event_hooks={'response': [observe_extraction_bridge_reply]})
+        async with AsyncOpenAI(base_url=self.profile['endpoint'], api_key='synthetic', max_retries=0, http_client=http) as sdk:
+            async def failed_call(text):
+                try:
+                    await sdk.chat.completions.create(model='synthetic', messages=[{'role': 'user', 'content': text}])
+                except APIStatusError as error:
+                    return scrub_error_message(error)
+                self.fail('synthetic bridge error was unexpectedly successful')
+
+            async def extract(payload):
+                session = payload.session_ids[0]
+                detail = await failed_call('first' if session != 'sibling' else 'sibling')
+                if session == 'retry':
+                    detail = await failed_call('second')
+                elif session == 'unattributed':
+                    detail = message(2)  # A marker observed only in a sibling attempt.
+                elif session == 'forged':
+                    detail = detail.replace(codes[0], codes[1])
+                elif session == 'succeeded':
+                    return {'touched_doc_ids': ['succeeded']}
+                raise _extract_failure([SimpleNamespace(status='errored', error=detail)])
+
+            async def request(session):
+                return await self.client.post('extract', json={
+                    'scope': self.scope, 'mode': 'sessions', 'session_ids': [session], 'attempt_id': session, 'expected_model_digest': digest})
+
+            with patch.object(self.backend, 'extract', side_effect=extract):
+                retry, sibling, unattributed, forged, succeeded = await asyncio.gather(
+                    *(request(name) for name in ('retry', 'sibling', 'unattributed', 'forged', 'succeeded')))
+
+        for index, reply in enumerate((retry, sibling), start=1):
+            self.assertEqual((reply.status_code, reply.json()),
+                (502, {'detail': codes[index], 'bridge_request_id': ids[index]}))
+        for reply in (unattributed, forged):
+            self.assertEqual((reply.status_code, reply.json()), (503, {'detail': 'official_extract_failed'}))
+        self.assertEqual(succeeded.status_code, 200)
+
+    async def test_direct_provider_extract_context_limit_and_structured_reply(self):
+        from openai import AsyncOpenAI
+        from engines.cognee.engine_api import observe_extraction_bridge_reply
+
+        digest = (await self.apply())['model_digest']
+
+        class Result(BaseModel):
+            rule: str
+
+        def response(request):
+            if b'"too long"' in request.read():
+                return httpx.Response(400, json={'error': {
+                    'message': 'provider private test marker', 'code': 'context_length_exceeded',
+                    'type': 'invalid_request_error',
+                }})
+            return httpx.Response(200, json={
+                'id': 'synthetic', 'object': 'chat.completion', 'created': 1, 'model': 'synthetic',
+                'choices': [{'index': 0, 'finish_reason': 'stop', 'message': {
+                    'role': 'assistant', 'content': '{"rule":"pnpm"}',
+                }}],
+            })
+
+        http = httpx.AsyncClient(transport=httpx.MockTransport(response),
+            event_hooks={'response': [observe_extraction_bridge_reply]})
+        async with AsyncOpenAI(base_url=self.profile['endpoint'], api_key='synthetic', max_retries=0, http_client=http) as sdk:
+            async def extract(payload):
+                reply = await CogneeBackend._run_official_extraction(
+                    sdk.chat.completions.parse, model='synthetic', response_format=Result,
+                    messages=[{'role': 'user', 'content': payload.session_ids[0]}])
+                return {'touched_doc_ids': [reply.choices[0].message.parsed.rule]}
+
+            with patch.object(self.backend, 'extract', side_effect=extract):
+                failed, succeeded = [await self.client.post('extract', json={
+                    'scope': self.scope, 'mode': 'sessions', 'session_ids': [name], 'expected_model_digest': digest,
+                }) for name in ('too long', 'valid')]
+
+        self.assertEqual((failed.status_code, failed.json()), (422, {'detail': 'model_context_window_exceeded'}))
+        self.assertEqual((succeeded.status_code, succeeded.json()['touched_doc_ids']), (200, ['pnpm']))
 
     async def test_health_auth_and_model_transition(self):
         for authorization, code in (('', 401), ('Bearer', 401), ('Basic local-secret', 401),

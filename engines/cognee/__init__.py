@@ -19,10 +19,11 @@ def cognee_adapter_rules():
 
 
 class PolicyError(Exception):
-    def __init__(self, code: str, status: int = 400):
+    def __init__(self, code: str, status: int = 400, *, bridge_request_id: str = ''):
         super().__init__(code)
         self.code = code
         self.status = status
+        self.bridge_request_id = bridge_request_id
 
 
 def private_write(path, data):

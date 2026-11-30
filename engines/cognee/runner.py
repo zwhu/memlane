@@ -562,7 +562,7 @@ def _configure_store(config, root):
 async def _serve(config, root, token):
     import uvicorn
     from cognee.api.client import app
-    from .engine_api import install_engine_api
+    from .engine_api import install_engine_api, observe_extraction_bridge_reply
     from .handoff import ModelHandoffController
     from .http_policy import generation_http_policy
     from .language_egress import rewrite_llm_request
@@ -570,7 +570,7 @@ async def _serve(config, root, token):
     port = config['port'] if 'port' in config else urlparse(config['service_url']).port
     if type(port) is not int or not 1 <= port <= 65535:
         raise ValueError('invalid runner port')
-    async with generation_http_policy(request_rewriter=rewrite_llm_request, enable_capacity=True) as gate:
+    async with generation_http_policy(request_rewriter=rewrite_llm_request, enable_capacity=True, response_hook=observe_extraction_bridge_reply) as gate:
         handoff = ModelHandoffController(gate=gate)
         try:
             generation = config.get('generation_config')

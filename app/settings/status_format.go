@@ -73,7 +73,7 @@ func readableFailure(raw, fallback string) string {
 
 func formatInboxFailureUI(rawErr, lastErrorAt string, recent []api.InboxFailure) (headline, detail, tech string) {
 	headline = readableFailure(rawErr, "采集记录暂未处理完成")
-	const retry = "点击右侧「一键重试」重新处理，或展开技术详情排查。"
+	detail = "点击右侧「一键重试」重新处理，或展开技术详情排查。"
 	var diagnostics []string
 	if len(recent) > 0 {
 		failure := recent[0]
@@ -84,16 +84,30 @@ func formatInboxFailureUI(rawErr, lastErrorAt string, recent []api.InboxFailure)
 			lastErrorAt = failure.LastErrorAt
 		}
 		if failure.NextAction != "" {
-			detail = " " + failure.NextAction
+			detail = failure.NextAction
 		}
 		for _, f := range recent {
-			diagnostics = append(diagnostics, fmt.Sprintf("%s · 尝试 %d 次 · %s\n%s %s", f.ID, f.Attempts,
-				formatEventTimeLocal(f.LastErrorAt), f.ErrorCode, controlplane.RedactSecretText(f.LastError)))
+			attempt := ""
+			if f.ExtractAttemptID != "" {
+				attempt = "\n提炼尝试 " + f.ExtractAttemptID
+				if f.ExtractFailedPhase != "" {
+					attempt += " · " + f.ExtractFailedPhase
+				}
+			}
+			technical := controlplane.RedactSecretText(f.LastError)
+			if f.ErrorCode != "" && !strings.Contains(technical, f.ErrorCode) {
+				technical = f.ErrorCode + " · " + technical
+			}
+			diagnostics = append(diagnostics, fmt.Sprintf("%s · 尝试 %d 次 · %s%s\n%s", f.ID, f.Attempts,
+				formatEventTimeLocal(f.LastErrorAt), attempt, technical))
 		}
 	} else if rawErr != "" {
+		if strings.Contains(rawErr, "official_extract_failed") {
+			headline = "记忆提炼失败，原因未记录"
+		}
 		diagnostics = append(diagnostics, controlplane.RedactSecretText(rawErr))
 	}
-	return headline, formatEventTimeLocal(lastErrorAt) + " · " + retry + detail, strings.Join(diagnostics, "\n\n")
+	return headline, formatEventTimeLocal(lastErrorAt) + " · " + detail, strings.Join(diagnostics, "\n\n")
 }
 
 func formatFilteredCaptureLine(ev api.CaptureFilterEvent) string {

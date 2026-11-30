@@ -121,6 +121,9 @@ func codexConfig(opts ExecOptions, provider, work string, features []string) []b
 }
 
 func ExecuteCodexOrTraeX(ctx context.Context, opts ExecOptions, req *ParsedRequest) (out string, err error) {
+	if opts.BridgeKind == "traex" {
+		return executeTraeCompletion(ctx, opts, req)
+	}
 	return executeCodexWithPool(ctx, opts, req, defaultCodexPool)
 }
 
@@ -310,7 +313,36 @@ func (t *codexTurn) consume(row map[string]any, id int, opts ExecOptions) (bool,
 	identity := fault("codex_event_identity_invalid")
 	method := text(row["method"])
 	params := object(row["params"])
+	matchesTurn := func() bool {
+		active := t.active()
+		return active != "" && params["threadId"] == t.thread && params["turnId"] == active
+	}
 	if value, ok := row["id"]; ok {
+		switch method {
+		case "item/commandExecution/requestApproval", "item/fileChange/requestApproval",
+			"item/tool/requestUserInput", "item/permissions/requestApproval", "item/tool/call":
+			if !matchesTurn() {
+				return false, identity
+			}
+			return false, traceRejectedCodexItem(method, nil, fault("codex_unexpected_tool_execution"), opts)
+		case "mcpServer/elicitation/request":
+			turn := params["turnId"]
+			if params["threadId"] != t.thread || turn != nil && !matchesTurn() {
+				return false, identity
+			}
+			return false, traceRejectedCodexItem(method, nil, fault("codex_unexpected_tool_execution"), opts)
+		case "applyPatchApproval", "execCommandApproval":
+			if params["conversationId"] != t.thread {
+				return false, identity
+			}
+			return false, traceRejectedCodexItem(method, nil, fault("codex_unexpected_tool_execution"), opts)
+		}
+		if strings.HasPrefix(method, "item/") {
+			if !matchesTurn() {
+				return false, identity
+			}
+			return false, traceRejectedCodexItem(method, nil, fault("codex_event_unrecognized"), opts)
+		}
 		if method != "" || !sameRPCID(value, id) || truth(row["error"]) || t.id != "" {
 			return false, fault("codex_tool_or_rpc_rejected")
 		}
@@ -338,7 +370,7 @@ func (t *codexTurn) consume(row map[string]any, id int, opts ExecOptions) (bool,
 			}
 		}
 		if opts.OnTrace != nil {
-			opts.OnTrace(TraceEvent{opts.RequestID, opts.BridgeKind, "codex_turn_error", remote.Code, retry})
+			opts.OnTrace(TraceEvent{RequestID: opts.RequestID, BridgeKind: opts.BridgeKind, Event: "codex_turn_error", Code: remote.Code, WillRetry: retry})
 		}
 		if retry {
 			t.final, t.hasFinal = "", false
@@ -351,27 +383,114 @@ func (t *codexTurn) consume(row map[string]any, id int, opts ExecOptions) (bool,
 			return false, identity
 		}
 		t.announced = announced
-	case strings.HasPrefix(method, "item/"):
-		if params["threadId"] != t.thread || t.active() == "" || params["turnId"] != t.active() {
+	case method == "thread/compacted":
+		// Both hosts can emit this legacy notification alongside the item lifecycle.
+		if !matchesTurn() {
 			return false, identity
 		}
-		if err := t.item(method, object(params["item"])); err != nil {
-			return false, err
+		traceCompaction(opts, method)
+	case method == "thread/tokenUsage/updated":
+		// A pooled worker may still emit telemetry for a previous thread.
+		if opts.OnTrace != nil && matchesTurn() {
+			usage := object(params["tokenUsage"])
+			opts.OnTrace(TraceEvent{RequestID: opts.RequestID, BridgeKind: opts.BridgeKind, Event: "codex_token_usage",
+				LastInputTokens:    traceTokenCount(object(usage["last"])["inputTokens"]),
+				ModelContextWindow: traceTokenCount(usage["modelContextWindow"]), AutoCompactTokenLimit: traceTokenCount(usage["autoCompactTokenLimit"])})
+		}
+	case method == "command/exec/outputDelta":
+		return false, traceRejectedCodexItem(method, nil, fault("codex_unexpected_tool_execution"), opts)
+	case strings.HasPrefix(method, "item/"):
+		if !matchesTurn() {
+			return false, identity
+		}
+		item := object(params["item"])
+		if failure := t.item(method, item); failure != nil {
+			return false, traceRejectedCodexItem(method, item, failure, opts)
+		}
+		if item["type"] == "contextCompaction" && (method == "item/started" || method == "item/completed") {
+			traceCompaction(opts, method)
 		}
 	case method == "turn/completed":
 		turn := object(params["turn"])
 		if params["threadId"] != t.thread || t.id == "" || turn["id"] != t.id {
 			return false, identity
 		}
-		if turn["status"] != "completed" || turn["error"] != nil {
+		if turn["error"] != nil {
 			return false, remoteError(turn["error"])
 		}
-		return true, nil
+		switch turn["status"] {
+		case "completed":
+			return true, nil
+		case "interrupted":
+			return false, fault("codex_cancelled", 499)
+		case "failed":
+			return false, fault("codex_model_failed")
+		default:
+			return false, fault("codex_event_unrecognized")
+		}
 	}
 	return false, nil
 }
 
-func (t *codexTurn) item(method string, item map[string]any) error {
+func traceCompaction(opts ExecOptions, method string) {
+	if opts.OnTrace != nil {
+		opts.OnTrace(TraceEvent{RequestID: opts.RequestID, BridgeKind: opts.BridgeKind, Event: "codex_context_compaction", Method: method})
+	}
+}
+
+func traceTokenCount(value any) string {
+	n, ok := value.(json.Number)
+	count, err := n.Int64()
+	if !ok || err != nil || count < 0 {
+		return "unknown"
+	}
+	return n.String()
+}
+
+func traceRejectedCodexItem(method string, item map[string]any, failure *BridgeError, opts ExecOptions) *BridgeError {
+	if opts.OnTrace != nil && (failure.Code == "codex_unexpected_tool_execution" || failure.Code == "codex_event_unrecognized") {
+		opts.OnTrace(TraceEvent{
+			RequestID: opts.RequestID, BridgeKind: opts.BridgeKind,
+			Event: "codex_item_rejected", Code: failure.Code,
+			Method: codexTraceItemMethod(method), ItemType: codexTraceItemType(text(item["type"])),
+		})
+	}
+	return failure
+}
+
+// Only generated protocol names can reach traces. Unrecognized wire values may
+// contain arbitrary text, even when they occupy the method or type fields.
+func codexTraceItemMethod(method string) string {
+	switch method {
+	case "item/started", "item/completed", "item/plan/delta",
+		"item/autoApprovalReview/started", "item/autoApprovalReview/completed",
+		"item/commandExecution/outputDelta", "item/commandExecution/terminalInteraction",
+		"item/fileChange/outputDelta", "item/fileChange/patchUpdated", "item/mcpToolCall/progress",
+		"item/commandExecution/requestApproval", "item/fileChange/requestApproval",
+		"item/tool/requestUserInput", "item/permissions/requestApproval", "item/tool/call",
+		"mcpServer/elicitation/request", "applyPatchApproval", "execCommandApproval", "command/exec/outputDelta":
+		return method
+	default:
+		return "unknown"
+	}
+}
+
+func codexTraceItemType(kind string) string {
+	switch kind {
+	case "":
+		return "none"
+	case "agentMessage", "reasoning", "userMessage",
+		"plan", "contextCompaction", "functionCallOutput", "taskNotification", "hookPrompt", "sessionPeerMessage",
+		"commandExecution", "terminalInteraction", "fileChange", "mcpToolCall", "dynamicToolCall",
+		"collabAgentToolCall", "subAgentActivity", "webSearch", "imageView", "imageGeneration",
+		"enteredReviewMode", "exitedReviewMode", "worktreeSessionEntered", "worktreeSessionExited", "sleep":
+		return kind
+	default:
+		return "unknown"
+	}
+}
+
+func (t *codexTurn) item(method string, item map[string]any) *BridgeError {
 	switch method {
 	case "item/started", "item/completed":
 		switch item["type"] {
@@ -387,14 +506,23 @@ func (t *codexTurn) item(method string, item map[string]any) error {
 				}
 				t.hasFinal = true
 			}
-		case "reasoning", "userMessage":
+		case "reasoning", "userMessage", "contextCompaction":
+		case "commandExecution", "terminalInteraction", "fileChange", "mcpToolCall", "dynamicToolCall",
+			"collabAgentToolCall", "subAgentActivity", "webSearch", "imageView", "imageGeneration", "sleep", "functionCallOutput":
+			return fault("codex_unexpected_tool_execution")
 		default:
-			return fault("codex_unexpected_tool_execution")
+			return fault("codex_event_unrecognized")
 		}
+	case "item/agentMessage/delta", "item/reasoning/summaryTextDelta",
+		"item/reasoning/summaryPartAdded", "item/reasoning/textDelta":
+	case "item/autoApprovalReview/started", "item/autoApprovalReview/completed",
+		"item/commandExecution/outputDelta", "item/commandExecution/terminalInteraction",
+		"item/fileChange/outputDelta", "item/fileChange/patchUpdated", "item/mcpToolCall/progress",
+		"item/commandExecution/requestApproval", "item/fileChange/requestApproval",
+		"item/tool/requestUserInput", "item/permissions/requestApproval", "item/tool/call":
+		return fault("codex_unexpected_tool_execution")
 	default:
-		if !strings.HasPrefix(method, "item/agentMessage/") && !strings.HasPrefix(method, "item/reasoning/") {
-			return fault("codex_unexpected_tool_execution")
-		}
+		return fault("codex_event_unrecognized")
 	}
 	return nil
 }
