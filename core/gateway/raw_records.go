@@ -161,9 +161,9 @@ func (s *Server) rawRecords(w http.ResponseWriter, r *http.Request) {
 	err := snapshot(ctx, s.cfg.Store, func(tx *sql.Tx) error {
 		args := []any{}
 		var cursorDatasets []string
-		scope := ` JOIN (SELECT dataset_id,id AS project_id FROM projects WHERE dataset_id<>''`
+		scope := ` JOIN (SELECT dataset_id,id AS project_id FROM registered_projects WHERE dataset_id<>''`
 		if project != "" {
-			if err := tx.QueryRowContext(ctx, "SELECT dataset_id FROM projects WHERE id=?", project).Scan(&dataset); err != nil {
+			if err := tx.QueryRowContext(ctx, "SELECT dataset_id FROM registered_projects WHERE id=?", project).Scan(&dataset); err != nil {
 				return err
 			}
 			if dataset == "" {
@@ -175,7 +175,7 @@ func (s *Server) rawRecords(w http.ResponseWriter, r *http.Request) {
 		} else {
 			var err error
 			cursorDatasets, err = readRows(ctx, tx,
-				"SELECT dataset_id FROM projects WHERE dataset_id<>'' ORDER BY dataset_id,id", nil,
+				"SELECT dataset_id FROM registered_projects WHERE dataset_id<>'' ORDER BY dataset_id,id", nil,
 				func(row rowScanner) (string, error) {
 					var dataset string
 					err := row.Scan(&dataset)
@@ -185,8 +185,9 @@ func (s *Server) rawRecords(w http.ResponseWriter, r *http.Request) {
 				return err
 			}
 		}
-		scope += ") p ON p.dataset_id=x.dataset_id"
-		sessions, docs := rawSessions+scope+` WHERE x.is_top_level=1`, rawDocuments+scope+` WHERE x.kind='raw_doc'`
+		sessionScope := scope + ") p ON memlane_catalog_identity(p.dataset_id)=memlane_catalog_identity(x.dataset_id)"
+		docScope := scope + ") p ON p.dataset_id=x.dataset_id"
+		sessions, docs := rawSessions+sessionScope+` WHERE x.is_top_level=1`, rawDocuments+docScope+` WHERE x.kind='raw_doc'`
 		source := docs
 		switch kind {
 		case "all":
@@ -195,7 +196,7 @@ func (s *Server) rawRecords(w http.ResponseWriter, r *http.Request) {
 		case "session":
 			source = sessions
 			if parent != "" {
-				source = rawSessions + scope + " WHERE x.parent_session_id=? AND x.is_top_level=0"
+				source = rawSessions + sessionScope + " WHERE x.parent_session_id=? AND x.is_top_level=0"
 				args = append(args, parent)
 				agentID := q.Get("agent_id")
 				if agentID != "" {
@@ -207,7 +208,7 @@ func (s *Server) rawRecords(w http.ResponseWriter, r *http.Request) {
 					if !filterUser {
 						// Archived children belong to the parent's subject. A unique legacy parent may have cross-user children.
 						if err := tx.QueryRowContext(ctx, `SELECT EXISTS (
-							SELECT 1 FROM capture_messages WHERE dataset_id=? AND session_id=? AND archive_state IN ('available','legacy_missing')
+							SELECT 1 FROM capture_messages WHERE memlane_catalog_identity(dataset_id)=memlane_catalog_identity(?) AND session_id=? AND archive_state IN ('available','legacy_missing')
 						) OR (SELECT COUNT(DISTINCT user_id) > 1 FROM conversation WHERE record_kind='session' AND dataset_id=? AND session_id=?)`,
 							dataset, parent, dataset, parent).Scan(&filterUser); err != nil {
 							return err
@@ -236,7 +237,7 @@ func (s *Server) rawRecords(w http.ResponseWriter, r *http.Request) {
 		}
 		if parent == "" {
 			const childrenPreviewLimit = 5
-			childQuery := rawSessions + " CROSS JOIN (SELECT ? AS project_id) WHERE x.dataset_id=? AND x.parent_session_id=? AND x.is_top_level=0"
+			childQuery := rawSessions + " CROSS JOIN (SELECT ? AS project_id) WHERE memlane_catalog_identity(x.dataset_id)=memlane_catalog_identity(?) AND x.parent_session_id=? AND x.is_top_level=0"
 			for i := range out.Items {
 				if out.Items[i].Kind != "session" || out.Items[i].ChildCount <= 0 {
 					continue
@@ -331,7 +332,7 @@ func parseNonNegativeInt(raw string) (int, error) {
 }
 
 func (s *Server) lookupRawSession(ctx context.Context, ds, sid, user, agent string) (rawItem, error) {
-	base := rawSessions + " CROSS JOIN (SELECT '' AS project_id) WHERE x.dataset_id=? AND x.session_id=?"
+	base := rawSessions + " CROSS JOIN (SELECT '' AS project_id) WHERE memlane_catalog_identity(x.dataset_id)=memlane_catalog_identity(?) AND x.session_id=?"
 	query, args := base, []any{ds, sid}
 	if user != "" {
 		query += " AND x.user_id=?"
@@ -477,7 +478,7 @@ func (s *Server) rawSessionHistory(w http.ResponseWriter, r *http.Request) {
 	var parentLabel string
 	if sess.Archived && sess.ParentSessionID != "" {
 		_ = s.cfg.Store.DB().QueryRowContext(ctx, "SELECT archive_title FROM "+rawSessionSource+
-			" WHERE dataset_id=? AND session_id=? AND agent_id=? AND user_id=?",
+			" WHERE memlane_catalog_identity(dataset_id)=memlane_catalog_identity(?) AND session_id=? AND agent_id=? AND user_id=?",
 			ds, sess.ParentSessionID, sess.AgentID, sess.UserID).Scan(&parentLabel)
 	} else if reader != nil && sess.ParentSessionID != "" {
 		parentUserID := sess.UserID
@@ -497,7 +498,7 @@ func (s *Server) rawSessionHistory(w http.ResponseWriter, r *http.Request) {
 
 	var subagents []rawItem
 	if sess.ChildCount > 0 {
-		childQuery := rawSessions + " CROSS JOIN (SELECT '' AS project_id) WHERE x.dataset_id=? AND x.parent_session_id=? AND x.is_top_level=0"
+		childQuery := rawSessions + " CROSS JOIN (SELECT '' AS project_id) WHERE memlane_catalog_identity(x.dataset_id)=memlane_catalog_identity(?) AND x.parent_session_id=? AND x.is_top_level=0"
 		childArgs := []any{ds, sid}
 		if sess.Archived {
 			childQuery += " AND x.agent_id=? AND x.user_id=?"
@@ -568,7 +569,7 @@ func (s *Server) session(w http.ResponseWriter, r *http.Request) {
 	if errors.Is(err, domain.ErrNotFound) && s.hasLegacySessionProvenance(ctx, ds, sid) {
 		var hidden bool
 		if err := s.cfg.Store.DB().QueryRowContext(ctx, `SELECT
-			EXISTS(SELECT 1 FROM capture_messages WHERE dataset_id=?1 AND session_id=?2 AND archive_state='deleted')`, ds, sid).Scan(&hidden); err != nil {
+			EXISTS(SELECT 1 FROM capture_messages WHERE memlane_catalog_identity(dataset_id)=memlane_catalog_identity(?1) AND session_id=?2 AND archive_state='deleted')`, ds, sid).Scan(&hidden); err != nil {
 			writeDomainError(w, err)
 			return
 		}
@@ -611,7 +612,7 @@ func lookupUniquePrincipalAgents(ctx context.Context, db sqlRead) (map[string]st
 	type rowData struct {
 		id, principalID string
 	}
-	rows, err := readRows(ctx, db, `SELECT id, principal_id FROM agents WHERE principal_id<>''`, nil,
+	rows, err := readRows(ctx, db, `SELECT id, principal_id FROM registered_agents WHERE principal_id<>''`, nil,
 		func(row rowScanner) (rowData, error) {
 			var r rowData
 			err := row.Scan(&r.id, &r.principalID)

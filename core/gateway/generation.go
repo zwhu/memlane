@@ -632,7 +632,7 @@ func (s *Server) removeProfile(w http.ResponseWriter, r *http.Request) {
 				return domain.ErrConflict
 			}
 		}
-		result, err := tx.ExecContext(ctx, "UPDATE generation_profiles SET removed=1 WHERE profile_id=?", id)
+		result, err := tx.ExecContext(ctx, "UPDATE registry SET removed=1 WHERE record_kind='model' AND profile_id=?", id)
 		if err != nil {
 			return err
 		}
@@ -1402,8 +1402,8 @@ func (s *Server) selectNextGeneration(w http.ResponseWriter, r *http.Request, in
 	}
 	receipt := map[string]any{"next": generationRef{p.ProfileID, p.Revision}}
 	err = s.cfg.Store.WithTx(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `UPDATE generation_state SET next_profile_id=?,next_revision=?,revision=revision+1,updated_at=?
-   WHERE singleton=1 AND (next_profile_id<>? OR next_revision<>?)`, p.ProfileID, p.Revision, domain.NowUTCMicro(), p.ProfileID, p.Revision)
+		_, err := tx.ExecContext(ctx, `UPDATE registry SET next_profile_id=?,next_revision=?,revision=revision+1,updated_at=?
+   WHERE record_kind='generation_state' AND (next_profile_id<>? OR next_revision<>?)`, p.ProfileID, p.Revision, domain.NowUTCMicro(), p.ProfileID, p.Revision)
 		if err != nil {
 			return err
 		}

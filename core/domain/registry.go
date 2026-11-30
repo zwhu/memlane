@@ -125,26 +125,26 @@ func (s *Store) UpsertProject(ctx context.Context, p Project) error {
 		return err
 	}
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
-		inserted, err := tx.ExecContext(ctx, `INSERT INTO projects(id,name) VALUES(?,?) ON CONFLICT(id) DO NOTHING`, p.ID, p.Name)
+		inserted, err := tx.ExecContext(ctx, `INSERT INTO registry(record_kind,id,name) VALUES('project',?,?) ON CONFLICT(id) WHERE record_kind='project' DO NOTHING`, p.ID, p.Name)
 		if err != nil {
 			return err
 		}
-		if err := execSQL(ctx, tx, `UPDATE projects SET name=?,dataset_id=?,dataset_name=?,code_dataset_id=?,code_enabled=?,
+		if err := execSQL(ctx, tx, `UPDATE registry SET name=?,dataset_id=?,dataset_name=?,code_dataset_id=?,code_enabled=?,
 			code_configured=?,auto_capture=?,auto_capture_version=?,auto_capture_updated_at=?,auto_capture_reason=?,auto_capture_actor=?,source=?,status=?,desired_revision=?,
-			operation_id=?,import_acl=?,tool_graph_json=?,applied_json=?,extra_json=? WHERE id=?`, p.Name, p.DatasetID, p.DatasetName, p.CodeDatasetID,
+			operation_id=?,import_acl=?,tool_graph_json=?,applied_json=?,extra_json=? WHERE record_kind='project' AND id=?`, p.Name, p.DatasetID, p.DatasetName, p.CodeDatasetID,
 			boolToInt(p.CodeEnabled), boolToInt(p.CodeConfigured), boolToInt(p.AutoCapture), max(1, p.AutoCaptureVersion), p.AutoCaptureUpdatedAt,
 			p.AutoCaptureReason, p.AutoCaptureActor, p.Source, p.Status, p.DesiredRevision, p.OperationID, boolToInt(p.ImportACL), defaultText(p.ToolGraphJSON, "{}"),
 			defaultText(p.AppliedJSON, "{}"), defaultText(p.ExtraJSON, "{}"), p.ID); err != nil {
 			return err
 		}
-		if err := execSQL(ctx, tx, `DELETE FROM project_aliases WHERE project_id=?`, p.ID); err != nil {
+		if err := execSQL(ctx, tx, `DELETE FROM registry WHERE record_kind='alias' AND project_id=?`, p.ID); err != nil {
 			return err
 		}
 		for _, alias := range p.Aliases {
 			if !filepath.IsAbs(alias) {
 				return fmt.Errorf("project alias must be absolute: %w", ErrInvalidArgument)
 			}
-			if err := execSQL(ctx, tx, `INSERT INTO project_aliases VALUES(?,?) ON CONFLICT DO NOTHING`, p.ID, filepath.Clean(alias)); err != nil {
+			if err := execSQL(ctx, tx, `INSERT INTO registry(record_kind,project_id,alias_path) VALUES('alias',?,?) ON CONFLICT DO NOTHING`, p.ID, filepath.Clean(alias)); err != nil {
 				return err
 			}
 		}
@@ -152,14 +152,14 @@ func (s *Store) UpsertProject(ctx context.Context, p Project) error {
 		if err != nil || n == 0 {
 			return err
 		}
-		return execSQL(ctx, tx, `INSERT INTO project_acl_overrides(target_kind,target_id,agent_id,access)
-			SELECT 'project',?,id,'none' FROM agents WHERE archived=0 AND retired_at='' AND (? OR default_access='none')
+		return execSQL(ctx, tx, `INSERT INTO registry(record_kind,target_kind,target_id,agent_id,access)
+			SELECT 'acl','project',?,id,'none' FROM registered_agents WHERE archived=0 AND retired_at='' AND (? OR default_access='none')
 			ON CONFLICT DO NOTHING`, p.ID, IsProtectedProject(p.Name, p.DatasetName))
 	})
 }
 
 func projectWithAliases(ctx context.Context, db sqlReader, id string) (Project, error) {
-	p, err := scanProject(db.QueryRowContext(ctx, `SELECT `+projectColumns+` FROM projects WHERE id=?`, id))
+	p, err := scanProject(db.QueryRowContext(ctx, `SELECT `+projectColumns+` FROM registered_projects WHERE id=?`, id))
 	if err != nil {
 		return p, err
 	}
@@ -185,7 +185,7 @@ func (s *Store) ListProjects(ctx context.Context) ([]Project, error) {
 	var projects []Project
 	err := s.readTx(ctx, func(tx *sql.Tx) error {
 		var err error
-		projects, err = queryList(ctx, tx, scanProject, `SELECT `+projectColumns+` FROM projects ORDER BY id`)
+		projects, err = queryList(ctx, tx, scanProject, `SELECT `+projectColumns+` FROM registered_projects ORDER BY id`)
 		if err != nil {
 			return err
 		}
@@ -217,20 +217,17 @@ func (s *Store) ListProjects(ctx context.Context) ([]Project, error) {
 func (s *Store) DeleteProject(ctx context.Context, id string) error {
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
 		var name, datasetID, datasetName, codeDatasetID string
-		if err := tx.QueryRowContext(ctx, `SELECT name,dataset_id,dataset_name,code_dataset_id FROM projects WHERE id=?`, id).
+		if err := tx.QueryRowContext(ctx, `SELECT name,dataset_id,dataset_name,code_dataset_id FROM registered_projects WHERE id=?`, id).
 			Scan(&name, &datasetID, &datasetName, &codeDatasetID); err != nil {
 			return rowError(err)
 		}
 		if IsProtectedProject(name, datasetName) || IsProtectedProject(id, datasetID) {
 			return fmt.Errorf("cannot delete protected project %s: %w", id, ErrForbidden)
 		}
-		if err := requireAffected(tx.ExecContext(ctx, `DELETE FROM projects WHERE id=?`, id)); err != nil {
+		if err := requireAffected(tx.ExecContext(ctx, `DELETE FROM registry WHERE record_kind='project' AND id=?`, id)); err != nil {
 			return err
 		}
-		if err := execSQL(ctx, tx, `DELETE FROM project_aliases WHERE project_id=?`, id); err != nil {
-			return err
-		}
-		if err := execSQL(ctx, tx, `DELETE FROM project_acl_overrides WHERE target_kind='project' AND target_id=?`, id); err != nil {
+		if err := execSQL(ctx, tx, `DELETE FROM registry WHERE record_kind='acl' AND target_kind='project' AND target_id=?`, id); err != nil {
 			return err
 		}
 		referenced := make(map[string]bool)
@@ -243,8 +240,8 @@ func (s *Store) DeleteProject(ctx context.Context, id string) error {
 			var ref datasetReference
 			err := row.Scan(&ref.datasetID, &ref.project)
 			return ref, err
-		}, `SELECT dataset_id,1 FROM projects WHERE dataset_id<>''
-			UNION ALL SELECT code_dataset_id,1 FROM projects WHERE code_dataset_id<>''
+		}, `SELECT dataset_id,1 FROM registered_projects WHERE dataset_id<>''
+			UNION ALL SELECT code_dataset_id,1 FROM registered_projects WHERE code_dataset_id<>''
 			UNION ALL SELECT dataset_id,0 FROM common_config WHERE dataset_id<>''`)
 		if err != nil {
 			return err
@@ -404,7 +401,8 @@ func (s *Store) MatchProjectByPath(ctx context.Context, rawPath string) (Project
 	err := s.readTx(ctx, func(tx *sql.Tx) error {
 		for path := filepath.Clean(rawPath); ; path = filepath.Dir(path) {
 			var id string
-			err := tx.QueryRowContext(ctx, `SELECT project_id FROM project_aliases WHERE alias_path=? ORDER BY project_id LIMIT 1`, path).Scan(&id)
+			err := tx.QueryRowContext(ctx, `SELECT a.project_id FROM project_aliases a JOIN registered_projects p ON p.id=a.project_id
+				WHERE a.alias_path=? ORDER BY a.project_id LIMIT 1`, path).Scan(&id)
 			if err == nil {
 				p, err = projectWithAliases(ctx, tx, id)
 				return err
@@ -434,8 +432,8 @@ func (s *Store) SetProjectAutoCaptureWithMeta(ctx context.Context, projectID str
 	}
 	var p Project
 	err := s.WithTx(ctx, func(tx *sql.Tx) error {
-		if err := execSQL(ctx, tx, `UPDATE projects SET auto_capture=?,auto_capture_version=auto_capture_version+1,
-			auto_capture_updated_at=?,auto_capture_reason=?,auto_capture_actor=? WHERE id=? AND auto_capture<>?`,
+		if err := execSQL(ctx, tx, `UPDATE registry SET auto_capture=?,auto_capture_version=auto_capture_version+1,
+			auto_capture_updated_at=?,auto_capture_reason=?,auto_capture_actor=? WHERE record_kind='project' AND id=? AND auto_capture<>?`,
 			boolToInt(enabled), NowUTCMicro(), reason, actor, projectID, boolToInt(enabled)); err != nil {
 			return err
 		}
@@ -452,8 +450,9 @@ func (s *Store) ConnectAgent(ctx context.Context, a Agent) error {
 		if err := writeAgent(ctx, tx, a, false); err != nil {
 			return err
 		}
-		return execSQL(ctx, tx, `INSERT INTO project_acl_overrides(target_kind,target_id,agent_id,access)
-			SELECT 'project',id,?,'none' FROM projects UNION ALL SELECT 'common',id,?,'none' FROM common_config WHERE singleton=1
+		return execSQL(ctx, tx, `INSERT INTO registry(record_kind,target_kind,target_id,agent_id,access)
+			SELECT 'acl','project',id,?,'none' FROM registered_projects
+			UNION ALL SELECT 'acl','common',id,?,'none' FROM common_config WHERE singleton=1
 			ON CONFLICT DO NOTHING`, a.ID, a.ID)
 	})
 }
@@ -474,9 +473,9 @@ func writeAgent(ctx context.Context, db sqlExecer, a Agent, upsert bool) error {
 	if err := ValidateAccessLevel(a.DefaultAccess); err != nil {
 		return err
 	}
-	query := `INSERT INTO agents (` + agentColumns + `) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+	query := `INSERT INTO registry (record_kind,` + agentColumns + `) VALUES('agent',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
 	if upsert {
-		query += ` ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,name=excluded.name,principal_id=excluded.principal_id,
+		query += ` ON CONFLICT(id) WHERE record_kind='agent' DO UPDATE SET kind=excluded.kind,name=excluded.name,principal_id=excluded.principal_id,
 			key_file=excluded.key_file,control_token_file=excluded.control_token_file,default_access=excluded.default_access,
 			host_profile=excluded.host_profile,host_profile_fingerprint=excluded.host_profile_fingerprint,
 			capabilities_json=excluded.capabilities_json,entrypoints_json=excluded.entrypoints_json,installation_json=excluded.installation_json,
@@ -488,11 +487,11 @@ func writeAgent(ctx context.Context, db sqlExecer, a Agent, upsert bool) error {
 }
 
 func (s *Store) GetAgent(ctx context.Context, id string) (Agent, error) {
-	return scanAgent(s.db.QueryRowContext(ctx, `SELECT `+agentColumns+` FROM agents WHERE id=?`, id))
+	return scanAgent(s.db.QueryRowContext(ctx, `SELECT `+agentColumns+` FROM registered_agents WHERE id=?`, id))
 }
 
 func (s *Store) ListAgents(ctx context.Context, includeArchived bool) ([]Agent, error) {
-	return queryList(ctx, s.db, scanAgent, `SELECT `+agentColumns+` FROM agents WHERE ? OR archived=0 ORDER BY id`, includeArchived)
+	return queryList(ctx, s.db, scanAgent, `SELECT `+agentColumns+` FROM registered_agents WHERE (? OR archived=0) ORDER BY id`, includeArchived)
 }
 
 const aclColumns = "target_kind,target_id,agent_id,access,capture,auto_process"
@@ -511,7 +510,7 @@ func (s *Store) SetACLOverride(ctx context.Context, a ACLOverride) error {
 
 func (s *Store) UpdateACLOverride(ctx context.Context, a ACLOverride, expected *int) error {
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
-		result, err := tx.ExecContext(ctx, `UPDATE defaults SET revision=revision+1 WHERE singleton=1 AND (? IS NULL OR revision=?)`, expected, expected)
+		result, err := tx.ExecContext(ctx, `UPDATE registry SET revision=revision+1 WHERE record_kind='defaults' AND (? IS NULL OR revision=?)`, expected, expected)
 		if err != nil {
 			return err
 		}
@@ -538,8 +537,8 @@ func writeACLOverride(ctx context.Context, db sqlExecer, a ACLOverride) error {
 			return err
 		}
 	}
-	return execSQL(ctx, db, `INSERT INTO project_acl_overrides (`+aclColumns+`) VALUES(?,?,?,?,?,?)
-		ON CONFLICT(target_kind,target_id,agent_id) DO UPDATE SET access=excluded.access,capture=excluded.capture,
+	return execSQL(ctx, db, `INSERT INTO registry(record_kind,`+aclColumns+`) VALUES('acl',?,?,?,?,?,?)
+		ON CONFLICT(target_kind,target_id,agent_id) WHERE record_kind='acl' DO UPDATE SET access=excluded.access,capture=excluded.capture,
 		auto_process=excluded.auto_process`, a.TargetKind, a.TargetID, a.AgentID, a.Access, a.Capture, a.AutoProcess)
 }
 
@@ -553,7 +552,7 @@ func (s *Store) GetACLOverride(ctx context.Context, kind, id, agentID string) (A
 
 func (s *Store) DeleteACLOverride(ctx context.Context, kind, id, agentID string) error {
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
-		return execSQL(ctx, tx, `DELETE FROM project_acl_overrides WHERE target_kind=? AND target_id=? AND agent_id=?`, kind, id, agentID)
+		return execSQL(ctx, tx, `DELETE FROM registry WHERE record_kind='acl' AND target_kind=? AND target_id=? AND agent_id=?`, kind, id, agentID)
 	})
 }
 
@@ -572,7 +571,7 @@ func (s *Store) GetCommonConfig(ctx context.Context) (CommonConfig, error) {
 func (s *Store) EvaluateProjectACL(ctx context.Context, projectID, agentID string) (EffectiveACL, error) {
 	var result EffectiveACL
 	err := s.readTx(ctx, func(tx *sql.Tx) error {
-		p, err := scanProject(tx.QueryRowContext(ctx, `SELECT `+projectColumns+` FROM projects WHERE id=?`, projectID))
+		p, err := scanProject(tx.QueryRowContext(ctx, `SELECT `+projectColumns+` FROM registered_projects WHERE id=?`, projectID))
 		if err != nil {
 			return err
 		}
@@ -607,7 +606,7 @@ func evaluateACL(ctx context.Context, tx *sql.Tx, kind, id, agentID string, p Pr
 	var agentDefault AccessLevel
 	var archived bool
 	var retiredAt string
-	err = tx.QueryRowContext(ctx, `SELECT default_access, archived, retired_at FROM agents WHERE id=?`, agentID).
+	err = tx.QueryRowContext(ctx, `SELECT default_access, archived, retired_at FROM registered_agents WHERE id=?`, agentID).
 		Scan(&agentDefault, &archived, &retiredAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return EffectiveACL{}, fmt.Errorf("agent not registered: %w", ErrForbidden)
@@ -740,8 +739,8 @@ func (s *Store) UpsertRegistryDefaults(ctx context.Context, p RegistryDefaults) 
 		return err
 	}
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
-		return execSQL(ctx, tx, `INSERT INTO defaults (`+`singleton,`+registryDefaultsColumns+`)
-			VALUES(1,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(singleton) DO UPDATE SET
+		return execSQL(ctx, tx, `INSERT INTO registry(record_kind,`+registryDefaultsColumns+`)
+			VALUES('defaults',?,?,?,?,?,?,?,?,?,?) `+registrySingletonConflict+` DO UPDATE SET
 			access=excluded.access, capture=excluded.capture, auto_process=excluded.auto_process,
 			revision=excluded.revision, service_namespace=excluded.service_namespace, runtime_catalog_imported=excluded.runtime_catalog_imported,
 			reserved_datasets_json=excluded.reserved_datasets_json, tool_graph_json=excluded.tool_graph_json, host_targets_json=excluded.host_targets_json,
@@ -766,8 +765,8 @@ func (s *Store) UpsertCommonConfig(ctx context.Context, p CommonConfig) error {
 		return err
 	}
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
-		return execSQL(ctx, tx, `INSERT INTO common_config (`+`singleton,`+commonConfigColumns+`)
-			VALUES(1,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(singleton) DO UPDATE SET
+		return execSQL(ctx, tx, `INSERT INTO registry(record_kind,`+commonConfigColumns+`)
+			VALUES('common',?,?,?,?,?,?,?,?,?,?,?) `+registrySingletonConflict+` DO UPDATE SET
 			id=excluded.id, name=excluded.name, kind=excluded.kind,
 			dataset_id=excluded.dataset_id, dataset_name=excluded.dataset_name, code_enabled=excluded.code_enabled,
 			status=excluded.status, desired_revision=excluded.desired_revision, operation_id=excluded.operation_id,

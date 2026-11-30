@@ -12,7 +12,7 @@ import (
 	"modernc.org/sqlite"
 )
 
-const SchemaVersion = 20
+const SchemaVersion = 21
 const utcNSLayout = "2006-01-02T15:04:05.000000000Z"
 const utcMicroLayout = "2006-01-02T15:04:05.000000+00:00"
 
@@ -60,8 +60,10 @@ func OpenStore(path string) (*Store, error) {
 		if version > SchemaVersion {
 			return fmt.Errorf("schema version %d exceeds supported version %d: %w", version, SchemaVersion, ErrConflict)
 		}
-		if err := execSQL(ctx, tx, storeBaseDDL); err != nil {
-			return err
+		if version < 21 {
+			if err := execSQL(ctx, tx, storeBaseDDL); err != nil {
+				return err
+			}
 		}
 		if version < 20 {
 			if err := execSQL(ctx, tx, operationsWorkSourcesDDL); err != nil {
@@ -162,9 +164,17 @@ func OpenStore(path string) (*Store, error) {
 				return err
 			}
 		}
+		if version < 21 {
+			if err := migrateRegistryRows(ctx, tx); err != nil {
+				return err
+			}
+		}
 		now := NowUTCNS()
-		if err := execSQL(ctx, tx, `INSERT INTO generation_state(singleton,updated_at) VALUES(1,?)
-			ON CONFLICT(singleton) DO NOTHING`, now); err != nil {
+		if err := execSQL(ctx, tx, `
+			INSERT INTO registry(record_kind,access,capture,auto_process) VALUES('defaults','maintain',1,1)
+				`+registrySingletonConflict+` DO NOTHING;
+			INSERT INTO registry(record_kind,updated_at) VALUES('generation_state',?)
+				`+registrySingletonConflict+` DO NOTHING;`, now); err != nil {
 			return err
 		}
 		_, err = tx.Exec(`INSERT INTO schema_meta VALUES(1,?,?,?)

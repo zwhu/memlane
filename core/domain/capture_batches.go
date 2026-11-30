@@ -14,7 +14,7 @@ import (
 func resolveSessionFlushProjectTx(ctx context.Context, tx *sql.Tx, projectID, datasetID string) (string, error) {
 	if projectID == "" {
 		var resolved string
-		if err := tx.QueryRowContext(ctx, `SELECT id FROM projects WHERE LOWER(REPLACE(dataset_id,'-',''))=LOWER(REPLACE(?,'-','')) LIMIT 1`, datasetID).Scan(&resolved); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT id FROM registered_projects WHERE memlane_catalog_identity(dataset_id)=memlane_catalog_identity(?) ORDER BY (dataset_id=?) DESC,id LIMIT 1`, datasetID, datasetID).Scan(&resolved); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return "", fmt.Errorf("project for dataset %s not found: %w", datasetID, ErrNotFound)
 			}
@@ -70,9 +70,9 @@ func (s *Store) ClaimNextSessionFlushExcludingDatasetsAt(ctx context.Context, ex
 	args := make([]any, len(excludedDatasets))
 	for i, ds := range excludedDatasets {
 		placeholders[i] = "?"
-		args[i] = ds
+		args[i] = CatalogIdentityKey(ds)
 	}
-	return s.claimSessionFlushWhere(ctx, now, " AND sf.dataset_id NOT IN ("+strings.Join(placeholders, ",")+")", args)
+	return s.claimSessionFlushWhere(ctx, now, " AND memlane_catalog_identity(sf.dataset_id) NOT IN ("+strings.Join(placeholders, ",")+")", args)
 }
 
 func (s *Store) ClaimNextSessionFlushInDatasets(ctx context.Context, datasets []string) (SessionFlushJob, error) {
@@ -87,9 +87,9 @@ func (s *Store) ClaimNextSessionFlushInDatasetsAt(ctx context.Context, datasets 
 	args := make([]any, len(datasets))
 	for i, ds := range datasets {
 		placeholders[i] = "?"
-		args[i] = ds
+		args[i] = CatalogIdentityKey(ds)
 	}
-	return s.claimSessionFlushWhere(ctx, now, " AND sf.dataset_id IN ("+strings.Join(placeholders, ",")+")", args)
+	return s.claimSessionFlushWhere(ctx, now, " AND memlane_catalog_identity(sf.dataset_id) IN ("+strings.Join(placeholders, ",")+")", args)
 }
 
 const extractionActive = `('claimed','dispatched','engine_waiting','engine_started')`
@@ -301,8 +301,8 @@ func (s *Store) claimSessionFlushWhere(ctx context.Context, nowTime time.Time, e
 		candidate, err := scanSessionFlushJob(tx.QueryRowContext(ctx, `SELECT sf.* FROM (`+batchRows+`) sf
 		 WHERE sf.status='pending'`+extraWhere+` AND (sf.ready_at='' OR sf.ready_at<=?)
          AND NOT EXISTS(SELECT 1 FROM tool_graph_jobs WHERE dataset_id=sf.dataset_id AND `+unresolvedToolGraphBatches+`)
-		 AND EXISTS (SELECT 1 FROM projects p WHERE p.id=sf.project_id
-		  AND LOWER(REPLACE(p.dataset_id,'-',''))=LOWER(REPLACE(sf.dataset_id,'-','')))
+		 AND EXISTS (SELECT 1 FROM registered_projects p WHERE p.id=sf.project_id
+		  AND memlane_catalog_identity(p.dataset_id)=memlane_catalog_identity(sf.dataset_id))
 		 AND NOT EXISTS(SELECT 1 FROM capture_messages m WHERE m.dataset_id=sf.dataset_id AND m.session_id=sf.session_id
 		  AND m.project_id=sf.project_id AND m.status IN ('pending','processing','failed') AND m.receipt_status<>'saved'
 		  AND m.last_error NOT LIKE '%engine_session_scope_requires_review%')
@@ -444,7 +444,7 @@ func (s *Store) RetrySessionFlushJob(ctx context.Context, id string) (out Sessio
 		res, err := tx.ExecContext(ctx, `UPDATE conversation AS capture_messages SET extract_work_phase='queued',extract_work_phase_at=?,
 		 extract_ready_at='',extract_attempt_id='',extract_error='',extract_error_at='',extract_failed_phase=''
 		 WHERE capture_messages.record_kind='message' AND extract_batch_id=? AND extract_work_phase='failed' AND extract_result_unknown=0 AND `+captureWorkAllowed+`
-		 AND EXISTS(SELECT 1 FROM projects p WHERE p.id=capture_messages.project_id AND p.dataset_id=capture_messages.dataset_id)`, NowUTCMicro(), id)
+		 AND EXISTS(SELECT 1 FROM registered_projects p WHERE p.id=capture_messages.project_id AND memlane_catalog_identity(p.dataset_id)=memlane_catalog_identity(capture_messages.dataset_id))`, NowUTCMicro(), id)
 		if err := requireAffected(res, err); err != nil {
 			return err
 		}
@@ -485,7 +485,8 @@ func (s *Store) PromoteDueSessionExtractions(ctx context.Context, now time.Time)
 
 func (s *Store) HasPendingSessionFlushJobs(ctx context.Context) (bool, error) {
 	var exists bool
-	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM capture_work_messages WHERE extract_target IN ('session','session_end') AND extract_work_phase IN `+extractionWaiting+`)`).Scan(&exists)
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM capture_work_messages m WHERE extract_target IN ('session','session_end') AND extract_work_phase IN `+extractionWaiting+`
+	 AND EXISTS(SELECT 1 FROM registered_projects p WHERE p.id=m.project_id AND memlane_catalog_identity(p.dataset_id)=memlane_catalog_identity(m.dataset_id)))`).Scan(&exists)
 	return exists, err
 }
 
@@ -494,8 +495,9 @@ func (s *Store) HasReadySessionFlushJobs(ctx context.Context, now time.Time) (bo
 		now = time.Now()
 	}
 	var exists bool
-	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM capture_work_messages WHERE extract_target IN ('session','session_end') AND extract_work_phase IN `+extractionWaiting+`
-	 AND (extract_ready_at='' OR extract_ready_at<=?))`, FormatUTCMicro(now)).Scan(&exists)
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM capture_work_messages m WHERE extract_target IN ('session','session_end') AND extract_work_phase IN `+extractionWaiting+`
+	 AND (extract_ready_at='' OR extract_ready_at<=?)
+	 AND EXISTS(SELECT 1 FROM registered_projects p WHERE p.id=m.project_id AND memlane_catalog_identity(p.dataset_id)=memlane_catalog_identity(m.dataset_id)))`, FormatUTCMicro(now)).Scan(&exists)
 	return exists, err
 }
 
@@ -505,8 +507,8 @@ func (s *Store) RecoverStaleProcessing(ctx context.Context) (int, int, error) {
 
 func (s *Store) RecoverStaleProcessingBefore(ctx context.Context, cutoff string) (inbox, extract int, err error) {
 	err = s.WithTx(ctx, func(tx *sql.Tx) error {
-		active := `EXISTS(SELECT 1 FROM projects p WHERE p.id=capture_messages.project_id
-		 AND LOWER(REPLACE(p.dataset_id,'-',''))=LOWER(REPLACE(capture_messages.dataset_id,'-','')))`
+		active := `EXISTS(SELECT 1 FROM registered_projects p WHERE p.id=capture_messages.project_id
+		 AND memlane_catalog_identity(p.dataset_id)=memlane_catalog_identity(capture_messages.dataset_id))`
 		now := NowUTCMicro()
 		res, err := tx.ExecContext(ctx, `UPDATE conversation AS capture_messages SET status=CASE WHEN `+active+` THEN 'pending' ELSE 'cancelled_project_removed' END,
 		 capture_phase=CASE WHEN receipt_status='saved' THEN 'saved' WHEN `+active+` THEN 'pending' ELSE 'cancelled_project_removed' END,
@@ -607,7 +609,7 @@ func (s *Store) ListUnknownSessionExtractions(ctx context.Context, projectID str
 	 CASE WHEN json_valid(payload_json) THEN COALESCE(json_extract(payload_json,'$.engine_user_id'),'') ELSE '' END,
 	 COALESCE(entry_id,''),kind,extract_target FROM capture_work_messages m
 	 WHERE extract_result_unknown<>0 AND (extract_target IN ('session','session_end') OR kind='capture_qa' OR delivery_purpose='tool_evidence')
-	 AND (?='' OR project_id=?) AND EXISTS(SELECT 1 FROM projects p WHERE p.id=m.project_id)
+	 AND (?='' OR project_id=?) AND EXISTS(SELECT 1 FROM registered_projects p WHERE p.id=m.project_id AND memlane_catalog_identity(p.dataset_id)=memlane_catalog_identity(m.dataset_id))
 	 ORDER BY extract_work_phase_at,message_row_id`, projectID, projectID)
 }
 

@@ -75,7 +75,7 @@ func TestMigrateCatalogPreservesNullableDatasetStateKeys(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "catalog-v17.sqlite3")
 	legacy, err := OpenPrivateSQLite(path)
 	must(t, err)
-	_, err = legacy.Exec(schemaMetaDDL + catalogDDL + `
+	_, err = legacy.Exec(storeBaseDDL + conversationUnifiedDDL + conversationUnifiedIndexes + captureConversationViews + catalogDDL + `
 		INSERT INTO schema_meta VALUES(1,17,'created','updated');
 		INSERT INTO catalog(dataset_id,has_snapshot,doc_count,publish_phase,publish_error) VALUES
 			(NULL,1,4,'failed','first'), (NULL,0,0,'pending','second'), ('',1,7,'ok','blank');

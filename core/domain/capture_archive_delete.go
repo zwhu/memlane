@@ -10,7 +10,7 @@ type CaptureArchiveScope struct {
 	DatasetID, SessionID, AgentID, UserID string
 }
 
-const captureArchiveScopeSQL = `dataset_id=? AND session_id=? AND agent_id=? AND user_id=?`
+const captureArchiveScopeSQL = `memlane_catalog_identity(dataset_id)=memlane_catalog_identity(?) AND session_id=? AND agent_id=? AND user_id=?`
 const captureArchiveCleanupStateSQL = `SELECT archive_cleanup_state FROM capture_messages
 	WHERE ` + captureArchiveScopeSQL + ` AND archive_state='deleted' LIMIT 1`
 
@@ -70,8 +70,8 @@ func captureArchiveCleanupAmbiguous(ctx context.Context, tx *sql.Tx, a CaptureAr
 	args = append(args, a.SessionID, a.DatasetID, a.DatasetID, a.SessionID)
 	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM capture_messages WHERE session_id=?
 		AND NOT (`+captureArchiveScopeSQL+`) AND (attempts>0 OR receipt_status='saved'))
-		OR EXISTS(SELECT 1 FROM conversation WHERE record_kind='session' AND session_id=? AND dataset_id<>?)
-		OR (SELECT COUNT(*) FROM conversation WHERE record_kind='session' AND dataset_id=? AND session_id=?)>1`, args...).Scan(&ambiguous)
+		OR EXISTS(SELECT 1 FROM conversation WHERE record_kind='session' AND session_id=? AND memlane_catalog_identity(dataset_id)<>memlane_catalog_identity(?))
+		OR (SELECT COUNT(*) FROM conversation WHERE record_kind='session' AND memlane_catalog_identity(dataset_id)=memlane_catalog_identity(?) AND session_id=?)>1`, args...).Scan(&ambiguous)
 	return ambiguous, err
 }
 
@@ -96,10 +96,10 @@ func (s *Store) ClaimDueCaptureArchiveCleanup(ctx context.Context, before, now s
 		return scope, false, err
 	}
 	err = s.WithTx(ctx, func(tx *sql.Tx) error {
-		if err := tx.QueryRowContext(ctx, `SELECT dataset_id,session_id,agent_id,user_id FROM capture_messages m
+		if err := tx.QueryRowContext(ctx, `SELECT memlane_catalog_identity(dataset_id),session_id,agent_id,user_id FROM capture_messages m
 			WHERE archive_state='deleted' AND archive_cleanup_state='pending' AND updated_at<=?
-			AND EXISTS(SELECT 1 FROM projects p WHERE p.dataset_id=m.dataset_id)
-			AND NOT EXISTS(SELECT 1 FROM json_each(?) WHERE value=m.dataset_id)
+			AND EXISTS(SELECT 1 FROM registered_projects p WHERE memlane_catalog_identity(p.dataset_id)=memlane_catalog_identity(m.dataset_id))
+			AND NOT EXISTS(SELECT 1 FROM json_each(?) WHERE memlane_catalog_identity(value)=memlane_catalog_identity(m.dataset_id))
 			ORDER BY updated_at,message_row_id LIMIT 1`, before, string(excluded)).Scan(&scope.DatasetID, &scope.SessionID, &scope.AgentID, &scope.UserID); err != nil {
 			return rowError(err)
 		}
@@ -118,19 +118,32 @@ func (s *Store) ClaimDueCaptureArchiveCleanup(ctx context.Context, before, now s
 	return scope, ready, err
 }
 
-func (s *Store) QueueArchivedQA(ctx context.Context, scope CaptureArchiveScope, archiveIDs []string, limits CaptureLimits) (int, error) {
+func (s *Store) QueueArchivedQA(ctx context.Context, projectID string, scope CaptureArchiveScope, archiveIDs []string, limits CaptureLimits) (int, error) {
 	var queued int
 	err := s.WithTx(ctx, func(tx *sql.Tx) error {
+		matches, err := projectMatchesDatasetTx(ctx, tx, projectID, scope.DatasetID)
+		if err != nil {
+			return err
+		}
+		if !matches {
+			return ErrNotFound
+		}
 		for _, id := range archiveIDs {
 			var payloadBytes int
-			var alreadyQueued bool
+			var alreadyQueued, activeOwner bool
+			var owner string
 			args := append(scope.args(), id)
 			if err := tx.QueryRowContext(ctx, `SELECT LENGTH(CAST(payload_json AS BLOB)),
-			  archive_manual_requested_at<>'' OR delivery_purpose<>'archive_only' OR archive_auxiliary_kind<>''
-			  FROM capture_messages WHERE `+captureArchiveScopeSQL+` AND message_row_id=?
+			  archive_manual_requested_at<>'' OR delivery_purpose<>'archive_only' OR archive_auxiliary_kind<>'',
+			  project_id, EXISTS(SELECT 1 FROM registered_projects p WHERE p.id=m.project_id
+			    AND memlane_catalog_identity(p.dataset_id)=memlane_catalog_identity(m.dataset_id))
+			  FROM capture_messages m WHERE `+captureArchiveScopeSQL+` AND message_row_id=?
 			  AND archive_state='available' AND kind='capture_qa' AND id<>''
-			  ORDER BY message_row_id LIMIT 1`, args...).Scan(&payloadBytes, &alreadyQueued); err != nil {
+			  ORDER BY message_row_id LIMIT 1`, args...).Scan(&payloadBytes, &alreadyQueued, &owner, &activeOwner); err != nil {
 				return rowError(err)
+			}
+			if activeOwner && owner != projectID {
+				return ErrForbidden
 			}
 			if alreadyQueued {
 				continue
@@ -139,10 +152,10 @@ func (s *Store) QueueArchivedQA(ctx context.Context, scope CaptureArchiveScope, 
 				return err
 			}
 			now := NowUTCMicro()
-			args = append([]any{now, now, now}, args...)
+			args = append([]any{now, now, now, projectID}, args...)
 			result, err := tx.ExecContext(ctx, `UPDATE conversation AS capture_messages SET archive_manual_requested_at=?,status='pending',
 			  capture_phase='pending',capture_phase_at=?,extract_work_phase='awaiting_capture',updated_at=?,
-			  project_id=COALESCE((SELECT p.id FROM projects p WHERE p.dataset_id=capture_messages.dataset_id ORDER BY p.id LIMIT 1),project_id)
+			  project_id=?
 			  WHERE capture_messages.record_kind='message' AND `+captureArchiveScopeSQL+` AND message_row_id=? AND archive_state='available' AND kind='capture_qa'
 			  AND archive_manual_requested_at='' AND delivery_purpose='archive_only' AND receipt_status<>'saved'`, args...)
 			if err != nil {

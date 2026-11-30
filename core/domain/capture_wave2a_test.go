@@ -1004,3 +1004,89 @@ func TestSessionFlushFairSchedulingAgingAndRestartPreservation(t *testing.T) {
 		must(t, err)
 	}
 }
+
+func TestCaptureUsesExactNonUUIDProjectOwnership(t *testing.T) {
+	ctx := t.Context()
+	s := newTestStore(t)
+	must(t, s.UpsertProject(ctx, Project{ID: "a", Name: "A", DatasetID: "scope-a"}))
+	must(t, s.UpsertProject(ctx, Project{ID: "b", Name: "B", DatasetID: "scopea"}))
+	t.Run("implicit owner", func(t *testing.T) {
+		err := s.WithTx(ctx, func(tx *sql.Tx) error {
+			owner, err := resolveSessionFlushProjectTx(ctx, tx, "", "scopea")
+			if err == nil && owner != "b" {
+				t.Errorf("resolved unrelated owner %q for scopea", owner)
+			}
+			return err
+		})
+		must(t, err)
+	})
+	t.Run("explicit enqueue", func(t *testing.T) {
+		receipt := CaptureReceipt{CaptureKey: "scope-check", UserID: "user", DatasetID: "scopea",
+			SessionID: "session", MessageID: "message", PayloadSHA256: "digest", EntryType: "capture_qa"}
+		in := EnqueueCaptureInput{Receipt: receipt, Inbox: CaptureInboxItem{ID: "task-scope-check",
+			ProjectID: "a", DatasetID: "scopea", AgentID: "agent", CaptureKey: receipt.CaptureKey,
+			SessionID: receipt.SessionID, MessageID: receipt.MessageID, Kind: "capture_qa", PayloadJSON: `{}`}}
+		_, err := s.ReserveAndEnqueueCapture(ctx, in)
+		wantError(t, err, ErrNotFound)
+	})
+	t.Run("rebind cannot revive old inbox", func(t *testing.T) {
+		s := newTestStore(t)
+		must(t, s.UpsertProject(ctx, Project{ID: "rebound", Name: "Rebound", DatasetID: "old-scope"}))
+		item, err := s.EnqueueInboxItem(ctx, CaptureInboxItem{ID: "old-ready", ProjectID: "rebound", DatasetID: "old-scope",
+			AgentID: "agent", SessionID: "s", MessageID: "m", Kind: "capture_qa", PayloadJSON: `{}`})
+		must(t, err)
+		claimed, err := s.ClaimNextInboxItem(ctx)
+		must(t, err)
+		if claimed.ID != item.ID {
+			t.Fatalf("initial claim picked %s", claimed.ID)
+		}
+		_, err = s.EnqueueInboxItem(ctx, CaptureInboxItem{ID: "old-second", ProjectID: "rebound", DatasetID: "old-scope",
+			AgentID: "agent", SessionID: "s", MessageID: "n", Kind: "capture_qa", PayloadJSON: `{}`})
+		must(t, err)
+		must(t, s.UpsertProject(ctx, Project{ID: "rebound", Name: "Rebound", DatasetID: "oldscope"}))
+		_, err = s.ClaimNextInboxItem(ctx)
+		if !errors.Is(err, ErrNotFound) {
+			t.Errorf("ordinary claim treated old-dataset tasks as active after rebind: %v", err)
+		}
+		_, _, err = s.RecoverStaleProcessing(ctx)
+		must(t, err)
+		item, err = s.GetInboxItem(ctx, item.ID)
+		must(t, err)
+		if item.Status != "cancelled_project_removed" {
+			t.Errorf("stale processing recovered as %q after dataset rebind", item.Status)
+		}
+	})
+	t.Run("rebind cannot revive queued extraction", func(t *testing.T) {
+		s := newTestStore(t)
+		must(t, s.UpsertProject(ctx, Project{ID: "rebound", Name: "Rebound", DatasetID: "old-scope"}))
+		_, err := s.EnqueueInboxItem(ctx, CaptureInboxItem{ID: "will-flush", ProjectID: "rebound", DatasetID: "old-scope",
+			AgentID: "agent", SessionID: "flush", MessageID: "message", Kind: "capture_qa", PayloadJSON: `{}`})
+		must(t, err)
+		_, queued, err := s.EnqueueSessionFlushJob(ctx, "rebound", "old-scope", "flush")
+		must(t, err)
+		if !queued {
+			t.Fatal("capture did not queue its extraction before rebind")
+		}
+		must(t, s.UpsertProject(ctx, Project{ID: "rebound", Name: "Rebound", DatasetID: "oldscope"}))
+		ready, err := s.HasReadySessionFlushJobs(ctx, time.Now())
+		must(t, err)
+		pending, err := s.HasPendingSessionFlushJobs(ctx)
+		must(t, err)
+		if ready || pending {
+			t.Fatalf("old extraction remains active after rebind: ready=%v pending=%v", ready, pending)
+		}
+		_, err = s.ClaimNextSessionFlushExcludingDatasets(ctx, nil)
+		wantError(t, err, ErrNotFound)
+	})
+	t.Run("legacy UUID spellings still match", func(t *testing.T) {
+		must(t, s.UpsertProject(ctx, Project{ID: "uuid", Name: "UUID", DatasetID: "{12345678-1234-1234-ABCD-123456789ABC}"}))
+		err := s.WithTx(ctx, func(tx *sql.Tx) error {
+			owner, err := resolveSessionFlushProjectTx(ctx, tx, "", "1234567812341234abcd123456789abc")
+			if err == nil && owner != "uuid" {
+				t.Errorf("UUID owner=%q", owner)
+			}
+			return err
+		})
+		must(t, err)
+	})
+}

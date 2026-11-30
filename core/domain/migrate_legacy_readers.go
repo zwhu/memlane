@@ -467,7 +467,7 @@ func (m *legacyImport) generationProfile(p GenerationProfile) {
 	}
 	m.put("generation_profiles", generationProfileColumns, p.ProfileID, p.Revision, p.Digest, p.Mode,
 		p.Provider, p.BridgeKind, p.BridgeProvider, p.Model, p.Endpoint, p.CredentialRef, p.CredentialVersion,
-		p.Temperature, p.MaxOutputTokens, p.MaxConcurrentRequests, p.Removed, defaultText(p.CreatedAt, NowUTCMicro()))
+		p.Temperature, p.MaxOutputTokens, p.MaxConcurrentRequests, p.Removed, defaultText(p.CreatedAt, NowUTCMicro()), p.AgentModelMode, p.ReasoningEffort)
 	if m.err != nil {
 		return
 	}

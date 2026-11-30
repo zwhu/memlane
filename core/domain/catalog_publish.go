@@ -77,7 +77,7 @@ func isDatasetManagedTx(ctx context.Context, tx *sql.Tx, datasetID string) (bool
 	}
 	var projectID string
 	err := tx.QueryRowContext(ctx,
-		`SELECT id FROM projects WHERE memlane_catalog_identity(dataset_id)=? OR memlane_catalog_identity(code_dataset_id)=? ORDER BY id LIMIT 1`,
+		`SELECT id FROM registered_projects WHERE memlane_catalog_identity(dataset_id)=? OR memlane_catalog_identity(code_dataset_id)=? ORDER BY id LIMIT 1`,
 		norm, norm).Scan(&projectID)
 	if err == nil {
 		return true, projectID, nil
@@ -279,20 +279,20 @@ func (s *Store) ListFailedCatalogPublishStates(ctx context.Context, projectID st
 	if strings.TrimSpace(projectID) != "" {
 		return queryList(ctx, s.db, scanCatalogPublishState,
 			`SELECT `+catalogPublishStateColumns+` FROM catalog_dataset_states
-			 WHERE publish_phase IN ('failed','pending') AND (project_id=? OR memlane_catalog_identity(dataset_id) IN (SELECT memlane_catalog_identity(dataset_id) FROM projects WHERE id=? AND dataset_id<>''))
+			 WHERE publish_phase IN ('failed','pending') AND (project_id=? OR memlane_catalog_identity(dataset_id) IN (SELECT memlane_catalog_identity(dataset_id) FROM registered_projects WHERE id=? AND dataset_id<>''))
 			 ORDER BY publish_updated_at, dataset_id`, projectID, projectID)
 	}
 	return queryList(ctx, s.db, scanCatalogPublishState,
 		`SELECT `+catalogPublishStateColumns+` FROM catalog_dataset_states
-		 WHERE publish_phase IN ('failed','pending') AND memlane_catalog_identity(dataset_id) IN (SELECT memlane_catalog_identity(dataset_id) FROM projects WHERE dataset_id<>'')
+		 WHERE publish_phase IN ('failed','pending') AND memlane_catalog_identity(dataset_id) IN (SELECT memlane_catalog_identity(dataset_id) FROM registered_projects WHERE dataset_id<>'')
 		 ORDER BY publish_updated_at, dataset_id`)
 }
 
 func (s *Store) NextPendingCatalogPublishExcludingDatasets(ctx context.Context, excluded []string) (CatalogPublishState, error) {
 	query := `SELECT ` + catalogPublishStateColumns + ` FROM catalog_dataset_states
 		WHERE publish_phase='pending' AND (
-			memlane_catalog_identity(dataset_id) IN (SELECT memlane_catalog_identity(dataset_id) FROM projects WHERE dataset_id<>'')
-			OR memlane_catalog_identity(dataset_id) IN (SELECT memlane_catalog_identity(code_dataset_id) FROM projects WHERE code_dataset_id<>'')
+			memlane_catalog_identity(dataset_id) IN (SELECT memlane_catalog_identity(dataset_id) FROM registered_projects WHERE dataset_id<>'')
+			OR memlane_catalog_identity(dataset_id) IN (SELECT memlane_catalog_identity(code_dataset_id) FROM registered_projects WHERE code_dataset_id<>'')
 			OR memlane_catalog_identity(dataset_id) IN (SELECT memlane_catalog_identity(dataset_id) FROM common_config WHERE dataset_id<>'')
 		)`
 	var args []any
@@ -1057,7 +1057,7 @@ func enrichSessionAgentsTx(ctx context.Context, tx *sql.Tx, datasetID string, se
 
 func loadUniquePrincipalAgentsTx(ctx context.Context, db sqlReader) (map[string]string, error) {
 	byPrincipal := make(map[string][]string)
-	rows, err := db.QueryContext(ctx, `SELECT id, principal_id FROM agents WHERE principal_id<>''`)
+	rows, err := db.QueryContext(ctx, `SELECT id, principal_id FROM registered_agents WHERE principal_id<>''`)
 	if err != nil {
 		return nil, err
 	}

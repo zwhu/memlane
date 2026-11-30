@@ -309,8 +309,8 @@ func (s *Server) validProject(ctx context.Context, p domain.Project) error {
 	if canonDS == "" && canonCodeDS == "" {
 		return nil
 	}
-	existingRows, err := readRows(ctx, s.cfg.Store.DB(), `SELECT dataset_id FROM projects WHERE id<>? AND dataset_id<>''
-		UNION ALL SELECT code_dataset_id FROM projects WHERE id<>? AND code_dataset_id<>''
+	existingRows, err := readRows(ctx, s.cfg.Store.DB(), `SELECT dataset_id FROM registered_projects WHERE id<>? AND dataset_id<>''
+		UNION ALL SELECT code_dataset_id FROM registered_projects WHERE id<>? AND code_dataset_id<>''
 		UNION ALL SELECT dataset_id FROM common_config WHERE dataset_id<>''`,
 		[]any{p.ID, p.ID}, func(row rowScanner) (string, error) {
 			var ds string
@@ -630,8 +630,8 @@ type datasetRef struct {
 }
 
 func datasetRefs(ctx context.Context, db sqlRead) ([]datasetRef, error) {
-	return readRows(ctx, db, `SELECT dataset_id,id,'project' FROM projects WHERE dataset_id<>''
-		UNION ALL SELECT code_dataset_id,id,'code' FROM projects WHERE code_enabled=1 AND code_dataset_id<>''
+	return readRows(ctx, db, `SELECT dataset_id,id,'project' FROM registered_projects WHERE dataset_id<>''
+		UNION ALL SELECT code_dataset_id,id,'code' FROM registered_projects WHERE code_enabled=1 AND code_dataset_id<>''
 		UNION ALL SELECT dataset_id,id,'common' FROM common_config WHERE dataset_id<>'' ORDER BY 1,2,3`, nil, func(row rowScanner) (datasetRef, error) {
 		var ref datasetRef
 		err := row.Scan(&ref.ID, &ref.ProjectID, &ref.Kind)
@@ -644,9 +644,10 @@ func (s *Server) managedDataset(ctx context.Context, ds string) error {
 		return domain.ErrForbidden
 	}
 	var found bool
-	err := s.cfg.Store.DB().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM projects
-		WHERE dataset_id=?1 OR (code_enabled=1 AND code_dataset_id=?1)
-		UNION ALL SELECT 1 FROM common_config WHERE dataset_id=?1)`, ds).Scan(&found)
+	err := s.cfg.Store.DB().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM registered_projects
+		WHERE memlane_catalog_identity(dataset_id)=memlane_catalog_identity(?1)
+		OR (code_enabled=1 AND memlane_catalog_identity(code_dataset_id)=memlane_catalog_identity(?1))
+		UNION ALL SELECT 1 FROM common_config WHERE memlane_catalog_identity(dataset_id)=memlane_catalog_identity(?1))`, ds).Scan(&found)
 	if err != nil {
 		return err
 	}

@@ -82,7 +82,7 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 		}
 		out.DayBuckets, err = readRows(ctx, tx, `SELECT effective_date,count(*) FROM catalog_docs d WHERE d.is_knowledge=1
 			AND d.effective_date<>'' AND d.effective_date BETWEEN ? AND ? AND d.dataset_id IN (
-				SELECT dataset_id FROM projects WHERE dataset_id<>'' UNION SELECT dataset_id FROM common_config WHERE dataset_id<>'')
+				SELECT dataset_id FROM registered_projects WHERE dataset_id<>'' UNION SELECT dataset_id FROM common_config WHERE dataset_id<>'')
 			GROUP BY effective_date ORDER BY effective_date`,
 			[]any{now.AddDate(0, 0, 1-days).Format(time.DateOnly), now.Format(time.DateOnly)}, func(row rowScanner) (dayBucket, error) {
 				var bucket dayBucket
@@ -95,7 +95,7 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 		var firstDay string
 		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MIN(d.effective_date),'') FROM catalog_docs d
 			WHERE d.is_knowledge=1 AND d.effective_date<>'' AND d.effective_date=date(d.effective_date,'+0 days')
-			AND d.dataset_id IN (SELECT dataset_id FROM projects WHERE dataset_id<>''
+			AND d.dataset_id IN (SELECT dataset_id FROM registered_projects WHERE dataset_id<>''
 				UNION SELECT dataset_id FROM common_config WHERE dataset_id<>'')`).Scan(&firstDay); err != nil {
 			return err
 		}
@@ -140,7 +140,7 @@ func (out *overviewSnapshot) loadProjects(ctx context.Context, tx *sql.Tx) error
 			UNION ALL
 			SELECT extract_error_at,extract_work_phase_at,id FROM capture_work_messages WHERE project_id=p.id AND extract_target IN ('session','session_end') AND extract_work_phase='failed'
 		) ORDER BY updated_at DESC,id LIMIT 1),''),
-		(SELECT count(*) FROM conversation f WHERE f.record_kind='filter' AND f.project_id=p.id) FROM projects p ORDER BY p.name,p.id`, nil, func(row rowScanner) (projectSummary, error) {
+		(SELECT count(*) FROM conversation f WHERE f.record_kind='filter' AND f.project_id=p.id) FROM registered_projects p ORDER BY p.name,p.id`, nil, func(row rowScanner) (projectSummary, error) {
 		var p projectSummary
 		var datasetName string
 		err := row.Scan(&p.ProjectID, &p.Name, &p.DatasetID, &datasetName, &p.AutoCapture, &p.AutoCaptureVersion,
@@ -216,7 +216,7 @@ func (out *overviewSnapshot) loadRecall(ctx context.Context, db sqlRead, limit i
 	out.RecallEvents, err = readRows(ctx, db, `SELECT e.agent_id,e.event_id,e.channel,e.received_at,COALESCE(a.name,''),COALESCE(a.kind,''),
 		(SELECT json_group_array(json_object('dataset_id',h.dataset_id,'document_id',h.document_id))
 		 FROM recall_hits h WHERE h.agent_id=e.agent_id AND h.event_id=e.event_id)
-		FROM recall_events e LEFT JOIN agents a ON a.id=e.agent_id
+		FROM recall_events e LEFT JOIN registered_agents a ON a.id=e.agent_id
 		WHERE EXISTS(SELECT 1 FROM recall_hits h WHERE h.agent_id=e.agent_id AND h.event_id=e.event_id)
 		ORDER BY e.received_at DESC,e.agent_id,e.event_id LIMIT ?`, []any{limit + 1},
 		func(row rowScanner) (overviewRecall, error) {

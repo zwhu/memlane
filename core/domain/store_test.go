@@ -206,11 +206,11 @@ func TestClearCatalogProjection(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()
 	_, err := s.DB().Exec(`
-		INSERT INTO projects(id,name) VALUES('p','p');
-		INSERT INTO project_aliases VALUES('p','/p');
-		INSERT INTO agents(id,name) VALUES('a','a');
-		INSERT INTO project_acl_overrides(target_kind,target_id,agent_id) VALUES('project','p','a');
-		INSERT INTO common_config(singleton,id,name) VALUES(1,'c','common');
+		INSERT INTO registry(record_kind,id,name) VALUES('project','p','p');
+		INSERT INTO registry(record_kind,project_id,alias_path) VALUES('alias','p','/p');
+		INSERT INTO registry(record_kind,id,name) VALUES('agent','a','a');
+		INSERT INTO registry(record_kind,target_kind,target_id,agent_id) VALUES('acl','project','p','a');
+		INSERT INTO registry(record_kind,id,name,kind) VALUES('common','c','common','common');
 		INSERT INTO conversation(record_kind,session_key,project_id,binding_updated_at) VALUES('binding','s','p',1);
 		INSERT INTO catalog(record_kind,dataset_id,provenance_type,provenance_key,first_source_date,source_date_status)
 		 VALUES('key_evidence','d','lesson','key','2026-01-01','session_date');
@@ -223,7 +223,7 @@ func TestClearCatalogProjection(t *testing.T) {
 			capture_key,user_id,payload_sha256,receipt_status,created_at,updated_at)
 			VALUES('in','p','d','a','s','m','qa','pending','key','u','sha','pending','','');
 		INSERT INTO conversation(record_kind,dataset_id,session_id,removed_at) VALUES('removed_owner','d-removed','s-removed','');
-		INSERT INTO generation_profiles(profile_id,revision,digest,mode,model,created_at) VALUES('gp',1,'digest','provider','model','');
+		INSERT INTO registry(record_kind,profile_id,revision,digest,mode,model,created_at) VALUES('model','gp',1,'digest','provider','model','');
 		INSERT INTO operations(kind,operation_id,digest,op_status,updated_at) VALUES('validation','v','digest','passed','');
 		INSERT INTO operations(kind,operation_id,op_status) VALUES('handoff','h','');
 		INSERT INTO operations(kind,instance_id,operation_id,op_status,dataset_id) VALUES('profile_current','source','','','');
@@ -257,6 +257,9 @@ func TestClearCatalogProjection(t *testing.T) {
 		}
 		if name == "conversation" {
 			want = 5 // Binding, relation, removed owner, filter, and capture message survive projection clearing.
+		}
+		if name == "registry" {
+			want = 8 // Project, alias, agent, ACL, common, model, defaults, and generation state.
 		}
 		if name == "operations" {
 			want = 9 // Retired history, recall records, and five model, profile, and tool graph records.

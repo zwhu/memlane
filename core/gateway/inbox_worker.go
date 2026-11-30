@@ -1131,7 +1131,7 @@ func (w *InboxWorker) dropConflictReview(datasetID string) {
 func (w *InboxWorker) isManagedProjectDataset(ctx context.Context, datasetID string) (bool, error) {
 	var exists bool
 	err := w.cfg.Store.DB().QueryRowContext(ctx,
-		`SELECT EXISTS(SELECT 1 FROM projects WHERE memlane_catalog_identity(dataset_id)=memlane_catalog_identity(?))`,
+		`SELECT EXISTS(SELECT 1 FROM registered_projects WHERE memlane_catalog_identity(dataset_id)=memlane_catalog_identity(?))`,
 		datasetID).Scan(&exists)
 	return exists, err
 }
@@ -1189,8 +1189,8 @@ func (w *InboxWorker) hasClaimableRegularWork(ctx context.Context, now time.Time
 			SELECT 1 FROM capture_messages ci
 			WHERE ci.status='pending'
 			  AND EXISTS (
-				  SELECT 1 FROM projects p
-				  WHERE p.id=ci.project_id AND LOWER(REPLACE(p.dataset_id,'-',''))=LOWER(REPLACE(ci.dataset_id,'-',''))
+				  SELECT 1 FROM registered_projects p
+				  WHERE p.id=ci.project_id AND memlane_catalog_identity(p.dataset_id)=memlane_catalog_identity(ci.dataset_id)
 			  )
 		)
 		OR EXISTS (
@@ -1198,21 +1198,21 @@ func (w *InboxWorker) hasClaimableRegularWork(ctx context.Context, now time.Time
 			WHERE sf.extract_target IN ('session','session_end') AND sf.extract_work_phase IN ('queued','debouncing')
 			  AND (sf.extract_ready_at='' OR sf.extract_ready_at<=?)
 			  AND EXISTS (
-				  SELECT 1 FROM projects p
-				  WHERE p.id=sf.project_id AND LOWER(REPLACE(p.dataset_id,'-',''))=LOWER(REPLACE(sf.dataset_id,'-',''))
+				  SELECT 1 FROM registered_projects p
+				  WHERE p.id=sf.project_id AND memlane_catalog_identity(p.dataset_id)=memlane_catalog_identity(sf.dataset_id)
 			  )
 			  AND NOT EXISTS (
 				  SELECT 1 FROM capture_messages ci
 				  WHERE ci.dataset_id=sf.dataset_id AND ci.session_id=sf.session_id
 					AND ci.status IN ('pending','processing','failed') AND ci.receipt_status<>'saved'
-					AND EXISTS (SELECT 1 FROM projects p2 WHERE p2.id=ci.project_id)
+					AND EXISTS (SELECT 1 FROM registered_projects p2 WHERE p2.id=ci.project_id AND memlane_catalog_identity(p2.dataset_id)=memlane_catalog_identity(ci.dataset_id))
 			  )
 		)
 		OR EXISTS (
 			SELECT 1 FROM catalog_dataset_states cps
 			WHERE cps.publish_phase='pending' AND (
-				memlane_catalog_identity(cps.dataset_id) IN (SELECT memlane_catalog_identity(dataset_id) FROM projects WHERE dataset_id<>'')
-				OR memlane_catalog_identity(cps.dataset_id) IN (SELECT memlane_catalog_identity(code_dataset_id) FROM projects WHERE code_dataset_id<>'')
+				memlane_catalog_identity(cps.dataset_id) IN (SELECT memlane_catalog_identity(dataset_id) FROM registered_projects WHERE dataset_id<>'')
+				OR memlane_catalog_identity(cps.dataset_id) IN (SELECT memlane_catalog_identity(code_dataset_id) FROM registered_projects WHERE code_dataset_id<>'')
 				OR memlane_catalog_identity(cps.dataset_id) IN (SELECT memlane_catalog_identity(dataset_id) FROM common_config WHERE dataset_id<>'')
 			)
 		)
@@ -2032,8 +2032,8 @@ func (w *InboxWorker) retryKnownFailures(ctx context.Context, projectID string) 
 	}
 
 	// 2. Retry failed capture_messages and session_flush_jobs entries.
-	query := `SELECT id FROM capture_work_messages WHERE status='failed' AND extract_result_unknown=0
-	 AND last_error NOT LIKE '%engine_session_scope_requires_review%'`
+	query := `SELECT id FROM capture_work_messages m WHERE status='failed' AND extract_result_unknown=0
+	 AND last_error NOT LIKE '%engine_session_scope_requires_review%' AND ` + activeCaptureProject
 	var args []any
 	if projectID != "" {
 		query += ` AND project_id=?`
@@ -2047,8 +2047,8 @@ func (w *InboxWorker) retryKnownFailures(ctx context.Context, projectID string) 
 	if err != nil {
 		return retried, err
 	}
-	flushQuery := `SELECT DISTINCT extract_batch_id FROM capture_work_messages WHERE extract_work_phase='failed' AND extract_result_unknown=0
-	 AND extract_batch_id<>'' AND extract_target IN ('session','session_end')`
+	flushQuery := `SELECT DISTINCT extract_batch_id FROM capture_work_messages m WHERE extract_work_phase='failed' AND extract_result_unknown=0
+	 AND extract_batch_id<>'' AND extract_target IN ('session','session_end') AND ` + activeCaptureProject
 	var flushArgs []any
 	if projectID != "" {
 		flushQuery += ` AND project_id=?`
@@ -2100,6 +2100,9 @@ func (w *InboxWorker) PruneSucceededPayloads(ctx context.Context, retention time
 	return w.cfg.Store.PruneSucceededInboxPayloads(ctx, olderThan)
 }
 
+const activeCaptureProject = `EXISTS (SELECT 1 FROM registered_projects p WHERE p.id=m.project_id
+	AND memlane_catalog_identity(p.dataset_id)=memlane_catalog_identity(m.dataset_id))`
+
 func (w *InboxWorker) Summary(ctx context.Context, projectID string) (InboxSummary, error) {
 	return w.summary(ctx, w.cfg.Store.DB(), projectID)
 }
@@ -2116,16 +2119,14 @@ func (w *InboxWorker) summary(ctx context.Context, db sqlRead, projectID string)
 		default:
 		}
 	}
-	var where string
+	where := " AND " + activeCaptureProject
 	var args []any
 	if projectID != "" {
-		where = " AND project_id=?"
+		where += " AND project_id=?"
 		args = append(args, projectID)
-	} else {
-		where = " AND project_id IN (SELECT id FROM projects)"
 	}
 	err := db.QueryRowContext(ctx, `SELECT COUNT(*) FILTER(WHERE status='pending'),COUNT(*) FILTER(WHERE status='processing'),
-		COUNT(*) FILTER(WHERE status='succeeded'),COUNT(*) FILTER(WHERE status='failed' AND extract_result_unknown=0) FROM capture_work_messages WHERE 1=1`+where, args...).
+		COUNT(*) FILTER(WHERE status='succeeded'),COUNT(*) FILTER(WHERE status='failed' AND extract_result_unknown=0) FROM capture_work_messages m WHERE 1=1`+where, args...).
 		Scan(&out.Pending, &out.Processing, &out.Succeeded, &out.Failed)
 	if err != nil {
 		return out, err
@@ -2137,7 +2138,7 @@ func (w *InboxWorker) summary(ctx context.Context, db sqlRead, projectID string)
 		COUNT(*) FILTER(WHERE extract_result_unknown<>0),
 		COUNT(*) FILTER(WHERE extract_result_unknown<>0 AND extract_checked_at<>''),
 		COUNT(*) FILTER(WHERE extract_result_unknown<>0 AND extract_checked_at<>'' AND archive_state='available')
-		FROM capture_work_messages WHERE 1=1`+where, args...).
+		FROM capture_work_messages m WHERE 1=1`+where, args...).
 		Scan(&flushPending, &flushProcessing, &flushFailed, &out.ExtractionUnconfirmed, &out.ExtractionChecked, &out.ExtractionCheckedArchived)
 	if err != nil {
 		return out, err
@@ -2149,10 +2150,10 @@ func (w *InboxWorker) summary(ctx context.Context, db sqlRead, projectID string)
 	var pubWhere string
 	var pubArgs []any
 	if projectID != "" {
-		pubWhere = " WHERE (project_id=? OR dataset_id IN (SELECT dataset_id FROM projects WHERE id=? AND dataset_id<>''))"
+		pubWhere = " WHERE (project_id=? OR dataset_id IN (SELECT dataset_id FROM registered_projects WHERE id=? AND dataset_id<>''))"
 		pubArgs = []any{projectID, projectID}
 	} else {
-		pubWhere = " WHERE (dataset_id IN (SELECT dataset_id FROM projects WHERE dataset_id<>''))"
+		pubWhere = " WHERE (dataset_id IN (SELECT dataset_id FROM registered_projects WHERE dataset_id<>''))"
 	}
 	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FILTER(WHERE publish_phase='pending'),COUNT(*) FILTER(WHERE publish_phase='failed')
 		FROM catalog_dataset_states`+pubWhere, pubArgs...).Scan(&out.CatalogPublishPending, &out.CatalogPublishFailed); err != nil {
@@ -2176,10 +2177,10 @@ func (w *InboxWorker) summary(ctx context.Context, db sqlRead, projectID string)
 	unionArgs = append(unionArgs, args...)
 	out.RecentFailures, err = readRows(ctx, db, `SELECT id,project_id,last_error,attempts,updated_at,last_error_at,archive_available FROM (
 		SELECT id,project_id,last_error,attempts,updated_at,last_error_at,archive_state='available' AS archive_available
-		 FROM capture_work_messages WHERE status='failed' AND extract_result_unknown=0`+where+`
+		 FROM capture_work_messages m WHERE status='failed' AND extract_result_unknown=0`+where+`
 		UNION ALL
 		SELECT extract_batch_id,project_id,extract_error,extract_attempts,extract_work_phase_at,extract_error_at,0
-		 FROM capture_work_messages WHERE extract_work_phase='failed' AND status<>'failed' AND extract_result_unknown=0`+where+`
+		 FROM capture_work_messages m WHERE extract_work_phase='failed' AND status<>'failed' AND extract_result_unknown=0`+where+`
 	) ORDER BY updated_at DESC,id LIMIT 20`, unionArgs, func(row rowScanner) (InboxFailure, error) {
 		var f InboxFailure
 		var archiveAvailable bool

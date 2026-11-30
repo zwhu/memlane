@@ -997,9 +997,9 @@ func (s *Server) verifyAuthorizedSession(ctx context.Context, agent domain.Agent
 	}
 
 	activeRows, err := readRows(ctx, s.cfg.Store.DB(),
-		`SELECT dataset_id FROM projects WHERE dataset_id<>''
+		`SELECT dataset_id FROM registered_projects WHERE dataset_id<>''
 		 UNION
-		 SELECT code_dataset_id FROM projects WHERE code_dataset_id<>''`,
+		 SELECT code_dataset_id FROM registered_projects WHERE code_dataset_id<>''`,
 		nil, func(row rowScanner) (string, error) {
 			var ds string
 			err := row.Scan(&ds)
@@ -1127,11 +1127,18 @@ func (s *Server) authorizedRecentArchive(ctx context.Context, agent domain.Agent
 	if userID == "" {
 		userID = agent.ID
 	}
-	for _, ds := range projectScopeDatasets(scopes, commonDatasetID) {
+	seen := make(map[string]bool, len(scopes))
+	for _, rawDS := range projectScopeDatasets(scopes, commonDatasetID) {
+		ds := domain.CatalogIdentityKey(rawDS)
+		if seen[ds] {
+			continue
+		}
+		seen[ds] = true
 		var exists bool
 		if err := s.cfg.Store.DB().QueryRowContext(ctx, `SELECT EXISTS(
-			SELECT 1 FROM capture_messages m JOIN projects p ON p.dataset_id=m.dataset_id
-			WHERE m.dataset_id=?1 AND m.session_id=?2 AND m.archive_state<>'')`, ds, sid).Scan(&exists); err != nil {
+			SELECT 1 FROM capture_messages m
+			WHERE m.session_id=?2 AND m.archive_state<>'' AND memlane_catalog_identity(m.dataset_id)=?1
+			  AND EXISTS(SELECT 1 FROM registered_projects p WHERE memlane_catalog_identity(p.dataset_id)=?1))`, ds, sid).Scan(&exists); err != nil {
 			return nil, true
 		}
 		if !exists {
@@ -1446,7 +1453,7 @@ func (s *Server) sessionEnd(w http.ResponseWriter, r *http.Request, agent domain
 			userID = agent.ID
 		}
 		scope := domain.CaptureArchiveScope{DatasetID: project.DatasetID, SessionID: req.SessionID, AgentID: agent.ID, UserID: userID}
-		manualQueued, err = s.cfg.Store.QueueArchivedQA(ctx, scope, dedupeTrimmedStrings(req.ArchiveIDs), s.captureLimits())
+		manualQueued, err = s.cfg.Store.QueueArchivedQA(ctx, project.ID, scope, dedupeTrimmedStrings(req.ArchiveIDs), s.captureLimits())
 		if err != nil {
 			if errors.Is(err, domain.ErrInboxCapacityExceeded) {
 				writeError(w, http.StatusInsufficientStorage, "inbox_capacity_exceeded", "capture inbox capacity limit reached")

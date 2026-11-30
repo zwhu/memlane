@@ -451,7 +451,7 @@ func (s *Server) managedDatasetOrCode(ctx context.Context, ds string) error {
 		return nil
 	}
 	var found bool
-	err := s.cfg.Store.DB().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM projects WHERE code_dataset_id=?1)`, ds).Scan(&found)
+	err := s.cfg.Store.DB().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM registered_projects WHERE code_dataset_id=?1)`, ds).Scan(&found)
 	if err != nil {
 		return err
 	}
@@ -462,8 +462,8 @@ func (s *Server) managedDatasetOrCode(ctx context.Context, ds string) error {
 }
 
 func (s *Server) allManagedDatasetIDs(ctx context.Context) ([]string, error) {
-	rows, err := readRows(ctx, s.cfg.Store.DB(), `SELECT dataset_id FROM projects WHERE dataset_id<>''
-		UNION SELECT code_dataset_id FROM projects WHERE code_dataset_id<>''
+	rows, err := readRows(ctx, s.cfg.Store.DB(), `SELECT dataset_id FROM registered_projects WHERE dataset_id<>''
+		UNION SELECT code_dataset_id FROM registered_projects WHERE code_dataset_id<>''
 		UNION SELECT dataset_id FROM common_config WHERE dataset_id<>''`, nil, func(row rowScanner) (string, error) {
 		var ds string
 		err := row.Scan(&ds)

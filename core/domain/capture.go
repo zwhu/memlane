@@ -190,7 +190,7 @@ func checkInboxCapacityTx(ctx context.Context, tx *sql.Tx, limits CaptureLimits,
 	return nil
 }
 
-const projectDatasetMatchSQL = `EXISTS(SELECT 1 FROM projects p WHERE p.id=? AND LOWER(REPLACE(p.dataset_id,'-',''))=LOWER(REPLACE(?,'-','')))`
+const projectDatasetMatchSQL = `EXISTS(SELECT 1 FROM registered_projects p WHERE p.id=? AND memlane_catalog_identity(p.dataset_id)=memlane_catalog_identity(?))`
 
 func projectMatchesDatasetTx(ctx context.Context, tx *sql.Tx, projectID, datasetID string) (bool, error) {
 	var exists bool
@@ -272,7 +272,7 @@ func (s *Store) submitCapture(ctx context.Context, in EnqueueCaptureInput, remem
 		}
 		if in.Archive != nil {
 			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM capture_messages
-				WHERE dataset_id=? AND session_id=? AND agent_id=? AND user_id=? AND archive_state='deleted')`,
+				WHERE `+captureArchiveScopeSQL+` AND archive_state='deleted')`,
 				item.DatasetID, item.SessionID, item.AgentID, r.UserID).Scan(&out.Deleted); err != nil {
 				return err
 			}
@@ -634,9 +634,9 @@ func (s *Store) ClaimNextInboxItemExcludingDatasets(ctx context.Context, exclude
 			placeholders := make([]string, len(excludedDatasets))
 			for i, ds := range excludedDatasets {
 				placeholders[i] = "?"
-				args = append(args, ds)
+				args = append(args, CatalogIdentityKey(ds))
 			}
-			excludeClause = " AND dataset_id NOT IN (" + strings.Join(placeholders, ",") + ")"
+			excludeClause = " AND memlane_catalog_identity(dataset_id) NOT IN (" + strings.Join(placeholders, ",") + ")"
 		}
 		var err error
 		item, err = scanInboxItem(tx.QueryRowContext(ctx, `UPDATE conversation AS capture_messages SET status='processing',attempts=attempts+1,updated_at=?,
@@ -646,8 +646,8 @@ func (s *Store) ClaimNextInboxItemExcludingDatasets(ctx context.Context, exclude
 				SELECT ci.id FROM capture_work_messages ci
 				WHERE ci.status='pending'`+excludeClause+`
 				  AND EXISTS (
-				      SELECT 1 FROM projects p
-				      WHERE p.id=ci.project_id AND LOWER(REPLACE(p.dataset_id,'-',''))=LOWER(REPLACE(ci.dataset_id,'-',''))
+				      SELECT 1 FROM registered_projects p
+				      WHERE p.id=ci.project_id AND memlane_catalog_identity(p.dataset_id)=memlane_catalog_identity(ci.dataset_id)
 				  )
 				ORDER BY ci.created_at,ci.message_row_id LIMIT 1
 			)
@@ -694,8 +694,8 @@ func (s *Store) claimNextFastInboxWhere(ctx context.Context, allowDeferredQA boo
 				WHERE ci.status='pending'`+extraWhere+`
 				  AND `+fastInboxPredicateSQL(allowDeferredQA)+`
 				  AND EXISTS (
-				      SELECT 1 FROM projects p
-				      WHERE p.id=ci.project_id AND LOWER(REPLACE(p.dataset_id,'-',''))=LOWER(REPLACE(ci.dataset_id,'-',''))
+				      SELECT 1 FROM registered_projects p
+				      WHERE p.id=ci.project_id AND memlane_catalog_identity(p.dataset_id)=memlane_catalog_identity(ci.dataset_id)
 				  )
 				ORDER BY ci.created_at,ci.message_row_id LIMIT 1
 			)
@@ -716,9 +716,9 @@ func (s *Store) ClaimNextFastInboxItemInDatasets(ctx context.Context, datasets [
 	args := make([]any, len(datasets))
 	for i, ds := range datasets {
 		placeholders[i] = "?"
-		args[i] = ds
+		args[i] = CatalogIdentityKey(ds)
 	}
-	return s.claimNextFastInboxWhere(ctx, allowDeferredQA, ` AND ci.dataset_id IN (`+strings.Join(placeholders, ",")+`)`, args)
+	return s.claimNextFastInboxWhere(ctx, allowDeferredQA, ` AND memlane_catalog_identity(ci.dataset_id) IN (`+strings.Join(placeholders, ",")+`)`, args)
 }
 
 func (s *Store) ClaimNextFastInboxItemExcludingDatasets(ctx context.Context, excludedDatasets []string, allowDeferredQA bool) (CaptureInboxItem, error) {
@@ -729,9 +729,9 @@ func (s *Store) ClaimNextFastInboxItemExcludingDatasets(ctx context.Context, exc
 	args := make([]any, len(excludedDatasets))
 	for i, ds := range excludedDatasets {
 		placeholders[i] = "?"
-		args[i] = ds
+		args[i] = CatalogIdentityKey(ds)
 	}
-	return s.claimNextFastInboxWhere(ctx, allowDeferredQA, ` AND ci.dataset_id NOT IN (`+strings.Join(placeholders, ",")+`)`, args)
+	return s.claimNextFastInboxWhere(ctx, allowDeferredQA, ` AND memlane_catalog_identity(ci.dataset_id) NOT IN (`+strings.Join(placeholders, ",")+`)`, args)
 }
 
 func (s *Store) ClaimPendingSessionQAItems(ctx context.Context, datasetID, sessionID string, limit int) ([]CaptureInboxItem, error) {
@@ -749,8 +749,8 @@ func (s *Store) ClaimPendingSessionQAItems(ctx context.Context, datasetID, sessi
 		}, `SELECT ci.id FROM capture_work_messages ci
 			WHERE ci.status='pending' AND ci.dataset_id=? AND ci.session_id=? AND ci.kind='capture_qa'
 			  AND EXISTS (
-			      SELECT 1 FROM projects p
-			      WHERE p.id=ci.project_id AND LOWER(REPLACE(p.dataset_id,'-',''))=LOWER(REPLACE(ci.dataset_id,'-',''))
+			      SELECT 1 FROM registered_projects p
+			      WHERE p.id=ci.project_id AND memlane_catalog_identity(p.dataset_id)=memlane_catalog_identity(ci.dataset_id)
 			  )
 			ORDER BY ci.created_at,ci.message_row_id LIMIT ?`, datasetID, sessionID, limit)
 		if err != nil || len(ids) == 0 {
@@ -791,7 +791,11 @@ func transitionInboxItemTx(ctx context.Context, tx *sql.Tx, id, from, to, lastEr
 		SET project_id=COALESCE(NULLIF(?,''),project_id),status=?,last_error=?,last_error_at=?,updated_at=?,
 		capture_phase=CASE WHEN capture_phase='saved' THEN 'saved' WHEN ?='pending' THEN 'pending' ELSE capture_phase END,
 		capture_phase_at=CASE WHEN capture_phase='saved' THEN capture_phase_at ELSE ? END
-		WHERE capture_messages.record_kind='message' AND id=? AND id<>'' AND status=? AND `+captureWorkAllowed+` RETURNING `+inboxColumns, projectID, to, lastError, lastErrorAt, now, to, now, id, from))
+		WHERE capture_messages.record_kind='message' AND id=? AND id<>'' AND status=? AND `+captureWorkAllowed+`
+		AND (?<>'pending' OR EXISTS(SELECT 1 FROM registered_projects p
+		  WHERE p.id=COALESCE(NULLIF(?,''),capture_messages.project_id)
+		    AND memlane_catalog_identity(p.dataset_id)=memlane_catalog_identity(capture_messages.dataset_id)))
+		RETURNING `+inboxColumns, projectID, to, lastError, lastErrorAt, now, to, now, id, from, to, projectID))
 	if !errors.Is(err, ErrNotFound) {
 		return item, err
 	}

@@ -20,16 +20,28 @@ const rawSessionCleanupRetryInterval = time.Minute
 // Legacy directory rows remain available for knowledge provenance. An archive
 // row represents a host identity and never shares its history with a cache owner.
 const rawSessionSource = `(
-	WITH RECURSIVE archived AS (
-		SELECT m.dataset_id,m.session_id,m.agent_id,m.user_id,
+	WITH RECURSIVE managed_datasets AS MATERIALIZED (
+		SELECT DISTINCT memlane_catalog_identity(dataset_id) AS identity FROM registered_projects WHERE dataset_id<>''
+	), raw_datasets(dataset_id) AS (
+		-- The first column of the message index can find the next dataset without visiting every message.
+		SELECT MIN(dataset_id) FROM capture_messages
+		UNION ALL
+		SELECT (SELECT MIN(m.dataset_id) FROM capture_messages m WHERE m.dataset_id>d.dataset_id)
+		FROM raw_datasets d WHERE d.dataset_id IS NOT NULL
+	), archive_datasets AS MATERIALIZED (
+		SELECT d.dataset_id,memlane_catalog_identity(d.dataset_id) AS identity
+		FROM raw_datasets d
+		WHERE memlane_catalog_identity(d.dataset_id) IN (SELECT identity FROM managed_datasets)
+	), archived AS (
+		SELECT d.identity AS dataset_id,m.session_id,m.agent_id,m.user_id,
 			MIN(m.event_at) AS started_at,MAX(m.event_at) AS last_activity_at,
 			SUM(m.kind='capture_qa' AND m.archive_state='available') AS msg_count,
 			SUM(m.kind='capture_trace' AND m.archive_state='available') AS tool_calls,
 			MAX(m.archive_parent_id) AS parent_session_id, MAX(m.archive_subagent_role) AS subagent_role,
 			CASE WHEN COUNT(DISTINCT m.archive_auxiliary_kind)=1 THEN MAX(m.archive_auxiliary_kind) ELSE '' END AS auxiliary_kind
-		FROM capture_messages m JOIN projects p ON p.dataset_id=m.dataset_id
+		FROM archive_datasets d JOIN capture_messages m ON m.dataset_id=d.dataset_id
 		WHERE m.archive_state IN ('available','legacy_missing')
-		GROUP BY m.dataset_id,m.session_id,m.agent_id,m.user_id
+		GROUP BY d.identity,m.session_id,m.agent_id,m.user_id
 	), ancestors AS (
 		SELECT a.dataset_id,a.agent_id,a.user_id,a.session_id,a.session_id AS root_id,a.parent_session_id,
 			0 AS depth,json_array(a.session_id) AS visited
@@ -53,8 +65,8 @@ const rawSessionSource = `(
 		  WHERE child.dataset_id=a.dataset_id AND child.agent_id=a.agent_id AND child.user_id=a.user_id
 		  AND child.parent_session_id=a.session_id) AS child_count,
 		'' AS status, a.msg_count,a.tool_calls,1 AS archived,
-		COALESCE((SELECT m.archive_title FROM capture_messages m
-		  WHERE m.dataset_id=a.dataset_id AND m.session_id=a.session_id AND m.agent_id=a.agent_id AND m.user_id=a.user_id
+		COALESCE((SELECT m.archive_title FROM archive_datasets d JOIN capture_messages m USING(dataset_id)
+		  WHERE d.identity=a.dataset_id AND m.session_id=a.session_id AND m.agent_id=a.agent_id AND m.user_id=a.user_id
 		  AND m.kind='capture_qa' AND m.archive_state='available' AND m.archive_title<>''
 		  ORDER BY (m.archive_auxiliary_kind<>'') ASC,m.event_at,m.message_row_id LIMIT 1),'') AS archive_title, a.auxiliary_kind
 	FROM archived a JOIN roots r ON r.dataset_id=a.dataset_id AND r.agent_id=a.agent_id AND r.user_id=a.user_id
@@ -63,13 +75,13 @@ const rawSessionSource = `(
 	SELECT c.dataset_id,c.session_id,c.agent_id,c.user_id,c.started_at,c.last_activity_at,c.sort_ts_desc_key,
 		c.parent_session_id,c.root_session_id,c.subagent_role,c.nesting_depth,c.is_top_level,c.child_count,c.status,0,0,0,'',''
 	FROM conversation c
-	WHERE c.record_kind='session' AND NOT EXISTS (SELECT 1 FROM archived a WHERE a.dataset_id=c.dataset_id AND a.session_id=c.session_id)
-	AND NOT EXISTS (SELECT 1 FROM capture_messages m WHERE m.dataset_id=c.dataset_id AND m.session_id=c.session_id AND m.archive_state='deleted')
+	WHERE c.record_kind='session' AND NOT EXISTS (SELECT 1 FROM archived a WHERE a.dataset_id=memlane_catalog_identity(c.dataset_id) AND a.session_id=c.session_id)
+	AND NOT EXISTS (SELECT 1 FROM capture_messages m WHERE memlane_catalog_identity(m.dataset_id)=memlane_catalog_identity(c.dataset_id) AND m.session_id=c.session_id AND m.archive_state='deleted')
 )`
 
 const archivedSessionRows = ` FROM capture_messages m
-	JOIN projects p ON p.dataset_id=m.dataset_id
-	WHERE m.dataset_id=? AND m.session_id=? AND m.agent_id=? AND m.user_id=?
+	WHERE memlane_catalog_identity(m.dataset_id)=memlane_catalog_identity(?)
+	AND EXISTS(SELECT 1 FROM registered_projects p WHERE memlane_catalog_identity(p.dataset_id)=memlane_catalog_identity(m.dataset_id)) AND m.session_id=? AND m.agent_id=? AND m.user_id=?
 	AND m.archive_state='available'`
 
 func (s *Server) readArchivedSession(ctx context.Context, sess rawItem, qaOffset, traceOffset, limit int, cursor string) (engine.SessionHistoryResult, string, error) {
@@ -156,8 +168,8 @@ func (s *Server) readArchivedSession(ctx context.Context, sess rawItem, qaOffset
 
 func (s *Server) recentArchivedQA(ctx context.Context, datasetID, sessionID, agentID, userID string) ([]engine.SessionQA, error) {
 	return readRows(ctx, s.cfg.Store.DB(), `SELECT json_extract(m.payload_json,'$.content') FROM capture_work_messages m
-		JOIN projects p ON p.dataset_id=m.dataset_id
-		WHERE m.dataset_id=? AND m.session_id=? AND m.agent_id=? AND m.user_id=? AND m.kind='capture_qa' AND m.archive_state='available'
+		WHERE memlane_catalog_identity(m.dataset_id)=memlane_catalog_identity(?)
+		AND EXISTS(SELECT 1 FROM registered_projects p WHERE memlane_catalog_identity(p.dataset_id)=memlane_catalog_identity(m.dataset_id)) AND m.session_id=? AND m.agent_id=? AND m.user_id=? AND m.kind='capture_qa' AND m.archive_state='available'
 		ORDER BY m.event_at DESC,m.message_row_id DESC LIMIT 6`,
 		[]any{datasetID, sessionID, agentID, userID}, func(row rowScanner) (engine.SessionQA, error) {
 			var body string
@@ -197,7 +209,7 @@ func (s *Server) rawSessionMessage(w http.ResponseWriter, r *http.Request) {
 func (s *Server) rawSessionCleanup(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	query := r.URL.Query()
-	expectedDataset := domain.CanonicalUUID(query.Get("dataset_id"))
+	expectedDataset := domain.CatalogIdentityKey(query.Get("dataset_id"))
 	scope := domain.CaptureArchiveScope{SessionID: r.PathValue("sid"), AgentID: query.Get("agent_id"), UserID: query.Get("user_id")}
 	if expectedDataset == "" || scope.SessionID == "" || scope.AgentID == "" || scope.UserID == "" {
 		writeDomainError(w, domain.ErrInvalidArgument)
@@ -210,7 +222,7 @@ func (s *Server) rawSessionCleanup(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, err)
 		return
 	}
-	if expectedDataset != domain.CanonicalUUID(project.DatasetID) {
+	if expectedDataset != domain.CatalogIdentityKey(project.DatasetID) {
 		writeDomainError(w, domain.ErrConflict)
 		return
 	}
@@ -331,7 +343,7 @@ func (s *Server) extractArchivedQA(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	scope := domain.CaptureArchiveScope{DatasetID: project.DatasetID, SessionID: r.PathValue("sid"), AgentID: input.AgentID, UserID: input.UserID}
-	queued, err := s.cfg.Store.QueueArchivedQA(ctx, scope, []string{input.ArchiveID}, s.captureLimits())
+	queued, err := s.cfg.Store.QueueArchivedQA(ctx, project.ID, scope, []string{input.ArchiveID}, s.captureLimits())
 	if errors.Is(err, domain.ErrInboxCapacityExceeded) {
 		writeError(w, http.StatusInsufficientStorage, "inbox_capacity_exceeded", "capture inbox capacity limit reached")
 		return

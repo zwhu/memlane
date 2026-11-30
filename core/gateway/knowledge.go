@@ -213,7 +213,7 @@ func (s *Server) queryKnowledge(ctx context.Context, db sqlRead, r *http.Request
 const maxDocumentBody = 1 << 20
 
 func (s *Server) loadDocument(ctx context.Context, ds, doc string) (catalogItem, string, string, error) {
-	query := "SELECT " + docFields + ",COALESCE((SELECT id FROM projects WHERE dataset_id=d.dataset_id ORDER BY id LIMIT 1),'') FROM catalog d WHERE " + visibleDocument + " AND d.dataset_id=? AND d.doc_id=?"
+	query := "SELECT " + docFields + ",COALESCE((SELECT id FROM registered_projects WHERE dataset_id=d.dataset_id ORDER BY id LIMIT 1),'') FROM catalog d WHERE " + visibleDocument + " AND d.dataset_id=? AND d.doc_id=?"
 	item, err := scanCatalog(s.cfg.Store.DB().QueryRowContext(ctx, query, ds, doc))
 	missing := errors.Is(err, sql.ErrNoRows)
 	if err != nil && !missing {

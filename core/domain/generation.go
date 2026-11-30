@@ -24,7 +24,7 @@ CREATE TABLE IF NOT EXISTS generation_profiles (
  bridge_kind TEXT NOT NULL DEFAULT '', bridge_provider TEXT NOT NULL DEFAULT '', model TEXT NOT NULL,
  endpoint TEXT NOT NULL DEFAULT '', credential_ref TEXT NOT NULL DEFAULT '', credential_version TEXT NOT NULL DEFAULT '',
  temperature REAL, max_output_tokens INTEGER, max_concurrent_requests INTEGER, removed INTEGER NOT NULL DEFAULT 0,
- created_at TEXT NOT NULL, PRIMARY KEY(profile_id,revision)
+ created_at TEXT NOT NULL, agent_model_mode TEXT NOT NULL DEFAULT '', reasoning_effort TEXT NOT NULL DEFAULT '', PRIMARY KEY(profile_id,revision)
 );
 CREATE TABLE IF NOT EXISTS generation_state (
  singleton INTEGER PRIMARY KEY CHECK(singleton=1), schema_version INTEGER NOT NULL DEFAULT 2, revision INTEGER NOT NULL DEFAULT 0,
@@ -62,6 +62,8 @@ type GenerationProfile struct {
 	BridgeKind            string   `json:"bridge_kind,omitempty"`
 	BridgeProvider        string   `json:"bridge_provider,omitempty"`
 	Model                 string   `json:"model"`
+	AgentModelMode        string   `json:"agent_model_mode,omitempty"`
+	ReasoningEffort       string   `json:"reasoning_effort,omitempty"`
 	Endpoint              string   `json:"endpoint,omitempty"`
 	CredentialRef         string   `json:"credential_ref,omitempty"`
 	CredentialVersion     string   `json:"credential_version,omitempty"`
@@ -121,6 +123,12 @@ func ValidateGenerationProfile(p GenerationProfile) error {
 	}
 	if p.MaxConcurrentRequests != nil && (*p.MaxConcurrentRequests < 1 || *p.MaxConcurrentRequests > maxCapacity) {
 		return fmt.Errorf("invalid generation capacity: %w", ErrInvalidArgument)
+	}
+	if p.AgentModelMode != "" || p.ReasoningEffort != "" {
+		if p.AgentModelMode != "custom" || p.Mode != "agent_bridge" || p.BridgeKind == "antigravity" ||
+			(p.ReasoningEffort != "" && !generationIdentifier.MatchString(p.ReasoningEffort)) {
+			return fmt.Errorf("invalid extraction model selection: %w", ErrInvalidArgument)
+		}
 	}
 	switch p.Mode {
 	case "agent_bridge":
@@ -201,12 +209,12 @@ func (s *Store) checkGenerationCredential(p GenerationProfile) error {
 	return nil
 }
 
-const generationProfileColumns = "profile_id,revision,digest,mode,provider,bridge_kind,bridge_provider,model,endpoint,credential_ref,credential_version,temperature,max_output_tokens,max_concurrent_requests,removed,created_at"
+const generationProfileColumns = "profile_id,revision,digest,mode,provider,bridge_kind,bridge_provider,model,endpoint,credential_ref,credential_version,temperature,max_output_tokens,max_concurrent_requests,removed,created_at,agent_model_mode,reasoning_effort"
 
 func scanGenerationProfile(row scanner) (GenerationProfile, error) {
 	var p GenerationProfile
 	err := row.Scan(&p.ProfileID, &p.Revision, &p.Digest, &p.Mode, &p.Provider, &p.BridgeKind, &p.BridgeProvider, &p.Model,
-		&p.Endpoint, &p.CredentialRef, &p.CredentialVersion, &p.Temperature, &p.MaxOutputTokens, &p.MaxConcurrentRequests, &p.Removed, &p.CreatedAt)
+		&p.Endpoint, &p.CredentialRef, &p.CredentialVersion, &p.Temperature, &p.MaxOutputTokens, &p.MaxConcurrentRequests, &p.Removed, &p.CreatedAt, &p.AgentModelMode, &p.ReasoningEffort)
 	return p, rowError(err)
 }
 
@@ -243,9 +251,9 @@ func (s *Store) SaveGenerationProfile(ctx context.Context, p GenerationProfile, 
 				return err
 			}
 		}
-		err := insertError(execSQL(ctx, tx, `INSERT INTO generation_profiles (`+generationProfileColumns+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		err := insertError(execSQL(ctx, tx, `INSERT INTO registry(record_kind,`+generationProfileColumns+`) VALUES('model',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			p.ProfileID, p.Revision, p.Digest, p.Mode, p.Provider, p.BridgeKind, p.BridgeProvider, p.Model, p.Endpoint, p.CredentialRef,
-			p.CredentialVersion, p.Temperature, p.MaxOutputTokens, p.MaxConcurrentRequests, boolToInt(p.Removed), p.CreatedAt))
+			p.CredentialVersion, p.Temperature, p.MaxOutputTokens, p.MaxConcurrentRequests, boolToInt(p.Removed), p.CreatedAt, p.AgentModelMode, p.ReasoningEffort))
 		if err != nil {
 			return err
 		}
@@ -383,8 +391,8 @@ func (s *Store) SetActiveGeneration(ctx context.Context, profileID string, revis
 		if removed {
 			return fmt.Errorf("generation profile removed: %w", ErrForbidden)
 		}
-		return execSQL(ctx, tx, `UPDATE generation_state SET active_profile_id=?,active_revision=?,revision=revision+1,updated_at=?
-			WHERE singleton=1 AND (active_profile_id<>? OR active_revision<>?)`, profileID, revision, NowUTCMicro(), profileID, revision)
+		return execSQL(ctx, tx, `UPDATE registry SET active_profile_id=?,active_revision=?,revision=revision+1,updated_at=?
+			WHERE record_kind='generation_state' AND (active_profile_id<>? OR active_revision<>?)`, profileID, revision, NowUTCMicro(), profileID, revision)
 	})
 }
 
@@ -410,9 +418,9 @@ func RecordGenerationOperation(ctx context.Context, tx *sql.Tx, id string, resul
 	if err != nil {
 		return err
 	}
-	update, err := tx.ExecContext(ctx, `UPDATE generation_state
+	update, err := tx.ExecContext(ctx, `UPDATE registry
   SET operations_json=json_patch(operations_json,?)
-  WHERE singleton=1 AND NOT EXISTS(SELECT 1 FROM json_each(operations_json) WHERE key=?)`, string(record), id)
+  WHERE record_kind='generation_state' AND NOT EXISTS(SELECT 1 FROM json_each(operations_json) WHERE key=?)`, string(record), id)
 	if err != nil {
 		return err
 	}
@@ -425,8 +433,8 @@ func RecordGenerationOperation(ctx context.Context, tx *sql.Tx, id string, resul
 
 func (s *Store) SetGenerationStartupError(ctx context.Context, code string) error {
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
-		return execSQL(ctx, tx, `UPDATE generation_state SET startup_error=?,updated_at=?
-  WHERE singleton=1 AND startup_error<>?`, code, NowUTCMicro(), code)
+		return execSQL(ctx, tx, `UPDATE registry SET startup_error=?,updated_at=?
+  WHERE record_kind='generation_state' AND startup_error<>?`, code, NowUTCMicro(), code)
 	})
 }
 

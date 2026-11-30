@@ -13,7 +13,7 @@ func TestMigrateRecallOperationsPreservesEventIdentityAndForeignKeys(t *testing.
 	path := filepath.Join(t.TempDir(), "operations-v18.sqlite3")
 	legacy, err := OpenPrivateSQLite(path)
 	must(t, err)
-	must(t, execSQL(ctx, legacy, schemaMetaDDL+operationsHistoryDDL+recallDDL+catalogDocumentsDDL+catalogDocumentIndexes+catalogDocumentViews+`
+	must(t, execSQL(ctx, legacy, storeBaseDDL+conversationUnifiedDDL+conversationUnifiedIndexes+captureConversationViews+operationsHistoryDDL+recallDDL+catalogDocumentsDDL+catalogDocumentIndexes+catalogDocumentViews+`
 		INSERT INTO schema_meta VALUES(1,18,'created','updated');
 		INSERT INTO operations(rid,kind,namespace,operation_id,legacy_updated_at,op_details_json)
 		  VALUES(12,'legacy_history','registry_connection_operations','["original"]',10,'{"payload_json":"original"}');
