@@ -10,15 +10,11 @@ from contextvars import ContextVar
 
 import httpx
 
+from . import COMPONENT_MANIFEST, cognee_adapter_rules
+
 LANGUAGE_MARKER = 'MEMLANE DEFAULT LANGUAGE ('
-DISTILLATION_PROMPT_SIGNATURES = (
-    "You read a batch of a coding agent's tool traces from one session in a software repository",
-    "You are reading one slice of a finished coding session in a software repository",
-    "You are deciding whether one proposed lesson from a coding session should be persisted",
-    "You receive a numbered list of lessons proposed from one coding session.",
-    "You are reading one slice of a finished working session and proposing durable lessons",
-    "You are deciding whether one proposed session lesson should be persisted",
-)
+DISTILLATION_PROMPT_SIGNATURES = tuple(cognee_adapter_rules()['distillation_prompt_signatures'])
+_KNOWLEDGE_LANGUAGE_PROMPT = (COMPONENT_MANIFEST.parent / 'prompts' / 'cognee-knowledge-language.txt').read_text(encoding='utf-8')
 DEFAULT_LANGUAGE = 'zh-CN'
 _default_language = DEFAULT_LANGUAGE
 _language = ContextVar('memlane_output_language', default=None)
@@ -44,23 +40,9 @@ def knowledge_language_instructions(language=None):
     language = current_output_language() if language is None else language
     if not language or language in ('passthrough', 'none'):
         return ''
-    instructions = '''
-
-MEMLANE DEFAULT LANGUAGE (zh-CN):
-Write all natural-language candidate lessons, working_statement, statement,
-why_learned and explanatory summaries in Simplified Chinese (简体中文), even when
-the conversation, tool output, existing lessons or instructions above are English.
-Keep JSON field names, enum values, state keys, entity identifiers, file paths,
-commands, function names and code exactly as required by the original schema.
-Express the explanation in concise Chinese; do not translate technical identifiers.
-An existing English lesson stating the same fact is still already known: a language
-change alone is not new knowledge and must not bypass the original durability,
-evidence, deduplication or acceptance rules. Do not add a translation-only lesson.
-'''
-
     if language == DEFAULT_LANGUAGE:
-        return instructions
-    return (instructions.replace('(zh-CN)', f'({language})')
+        return _KNOWLEDGE_LANGUAGE_PROMPT
+    return (_KNOWLEDGE_LANGUAGE_PROMPT.replace('(zh-CN)', f'({language})')
             .replace('Simplified Chinese (简体中文)', language)
             .replace('concise Chinese', f'concise {language}'))
 

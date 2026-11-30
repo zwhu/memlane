@@ -2174,17 +2174,22 @@ func (w *InboxWorker) summary(ctx context.Context, db sqlRead, projectID string)
 	unionArgs := make([]any, 0, len(args)*2)
 	unionArgs = append(unionArgs, args...)
 	unionArgs = append(unionArgs, args...)
-	out.RecentFailures, err = readRows(ctx, db, `SELECT id,project_id,last_error,attempts,updated_at,last_error_at FROM (
-		SELECT id,project_id,last_error,attempts,updated_at,last_error_at FROM capture_work_messages WHERE status='failed' AND extract_result_unknown=0`+where+`
+	out.RecentFailures, err = readRows(ctx, db, `SELECT id,project_id,last_error,attempts,updated_at,last_error_at,archive_available FROM (
+		SELECT id,project_id,last_error,attempts,updated_at,last_error_at,archive_state='available' AS archive_available
+		 FROM capture_work_messages WHERE status='failed' AND extract_result_unknown=0`+where+`
 		UNION ALL
-		SELECT extract_batch_id,project_id,extract_error,extract_attempts,extract_work_phase_at,extract_error_at
+		SELECT extract_batch_id,project_id,extract_error,extract_attempts,extract_work_phase_at,extract_error_at,0
 		 FROM capture_work_messages WHERE extract_work_phase='failed' AND status<>'failed' AND extract_result_unknown=0`+where+`
 	) ORDER BY updated_at DESC,id LIMIT 20`, unionArgs, func(row rowScanner) (InboxFailure, error) {
 		var f InboxFailure
-		err := row.Scan(&f.ID, &f.ProjectID, &f.LastError, &f.Attempts, &f.UpdatedAt, &f.LastErrorAt)
+		var archiveAvailable bool
+		err := row.Scan(&f.ID, &f.ProjectID, &f.LastError, &f.Attempts, &f.UpdatedAt, &f.LastErrorAt, &archiveAvailable)
 		if f.LastError != "" {
 			f.LastError = sanitizeError(errors.New(f.LastError))
 			f.ErrorCode, f.Summary, f.NextAction = describeInboxFailure(f.LastError)
+			if archiveAvailable && isInboxDeliveryTimeout(f.LastError) {
+				f.Summary += "。原文已保存在本机"
+			}
 		}
 		return f, err
 	})

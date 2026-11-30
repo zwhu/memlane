@@ -18,6 +18,12 @@
 
 ---
 
+## 2026-11-30 手工补图让同会话问答连续投递超时
+
+为固定用户预览过的工具记录，旧实现把 98 个会话的采集写锁一直持有到整批建图结束，导致同一 Codex 会话的 7 条问答逐条等满 60 秒。原测试只检查补图完成后的状态，漏掉了补图进行时能否保存新记录。修复将待建图正文固定在已校验的记录上，短锁只保护会话写入和进度核对。日常实例已通过真实 Codex 会话验证，原来的 7 条问答已各恢复一份。[现场、修复与验收记录](tool-graph-capture-timeout-20261130.md)
+
+---
+
 ## 2026-11-30 Codex 压缩上下文前报告 Memlane hook 输出无效
 
 使用 Codex CLI 0.172.0 的 app-server 发起压缩，同一个已信任的 Memlane `PreCompact` hook 在召回有内容时被宿主标为 `failed`，提示 `hook returned invalid PreCompact hook JSON output`。召回为空时返回 `{}`，宿主将 hook 标为 `completed`。两次命令均以状态码 0 退出且没有标准错误。

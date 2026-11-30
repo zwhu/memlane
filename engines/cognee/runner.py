@@ -18,7 +18,7 @@ import tarfile
 from urllib.parse import urlparse
 
 
-from . import COMPONENT_MANIFEST, private_write, read_secret, watch_owner
+from . import COMPONENT_MANIFEST, cognee_adapter_rules, private_write, read_secret, watch_owner
 _VERIFY_CACHE_SCHEMA_VERSION = 2
 _BYTECODE_SUFFIXES = ('.pyc', '.pyo')
 _DEFAULT_NOFILE_TARGET = 65536
@@ -29,14 +29,7 @@ _LADYBUG_PROBE_SCRIPT = (
     'db = ladybug.Database(sys.argv[1], buffer_pool_size=64*1024*1024, max_db_size=int(sys.argv[2])); '
     'db.close()'
 )
-_LADYBUG_WAL_ERROR_MARKERS = (
-    'corrupted wal',
-    'wal file is corrupted',
-    'invalid wal record',
-    'replay shadow pages',
-    '.lbug.shadow',
-    'shadow file',
-)
+_LADYBUG_WAL_ERROR_MARKERS = tuple(cognee_adapter_rules()['ladybug_wal_error_markers'])
 
 
 def _darwin_maxfilesperproc():
@@ -383,24 +376,17 @@ def verify_source(config):
 def setup_request_allowed(method, path):
     if '//' in path or any(part in ('.', '..') for part in path.split('/')):
         return False
-    if (method, path) in {('GET', '/internal/v1/health'), ('GET', '/internal/v1/model/status'),
-                           ('POST', '/internal/v1/model/apply'), ('POST', '/internal/v1/datasets'),
-                           ('POST', '/internal/v1/ingest')}:
-        return True
-    if method == 'GET' and path.rstrip('/') in ('/health', '/api/v1/users/me'):
+    rules = cognee_adapter_rules()
+    if method in rules['setup_exact_routes'].get(path, ()):
         return True
     dataset_path = path.rstrip('/')
-    if dataset_path == '/api/v1/datasets':
-        return method in ('GET', 'POST')
+    if methods := rules['setup_normalized_routes'].get(dataset_path):
+        return method in methods
     if method == 'GET' and dataset_path.startswith('/api/v1/datasets/'):
         return (dataset_path in ('/api/v1/datasets/status', '/api/v1/datasets/status/progress')
                 or re.fullmatch(r'/api/v1/datasets/[^/]+/(?:data(?:/count)?|processing-status)', dataset_path) is not None)
     if path.startswith('/api/v1/permissions/'):
         return method in ('GET', 'POST', 'PUT', 'DELETE')
-    if path.rstrip('/') == '/api/v1/agents/create':
-        return method == 'POST'
-    if path.rstrip('/') == '/api/v1/agents':
-        return method == 'GET'
     return False
 
 
@@ -438,15 +424,10 @@ class SetupOnlyMiddleware:
 
 
 def scrub_environment():
-    prefixes = ('LLM_', 'EMBEDDING_', 'COGNEE_', 'MEMLANE_', 'FALLBACK_', 'TRANSCRIPTION_',
-                'IMAGE_TRANSCRIBE_', 'OPENAI_', 'ANTHROPIC_', 'GEMINI_', 'GOOGLE_', 'OLLAMA_',
-                'FASTAPI_USERS_', 'LITELLM_', 'DB_', 'GRAPH_DATABASE_', 'VECTOR_DB_', 'VECTOR_DATABASE_',
-                'KUZU_', 'AWS_', 'AZURE_', 'HF_', 'TRANSFORMERS_', 'DEFAULT_USER_', 'RELATIONAL_DB_', 'DYNAMIC_')
+    prefixes = tuple(cognee_adapter_rules()['environment_scrub_prefixes'])
+    keys = set(cognee_adapter_rules()['environment_scrub_keys'])
     for key in list(os.environ):
-        if key.upper().startswith(prefixes) or key.upper() in {
-            'CHUNKS_PER_BATCH', 'STRUCTURED_OUTPUT_FRAMEWORK', 'IMPROVE_STAGES_DISABLED',
-            'REQUIRE_AUTHENTICATION', 'ENABLE_BACKEND_ACCESS_CONTROL', 'CACHE_CONFIG', 'SESSION_TTL_SECONDS',
-        }:
+        if key.upper().startswith(prefixes) or key.upper() in keys:
             del os.environ[key]
 
 
@@ -558,12 +539,7 @@ def configure_store_paths(root):
 
 
 def _configure_store(config, root):
-    allowed = {'EMBEDDING_PROVIDER', 'EMBEDDING_MODEL', 'EMBEDDING_DIMENSIONS', 'EMBEDDING_MAX_TOKENS',
-               'EMBEDDING_MAX_COMPLETION_TOKENS',
-               'EMBEDDING_ENDPOINT', 'EMBEDDING_API_KEY', 'DEFAULT_USER_EMAIL', 'DEFAULT_USER_PASSWORD',
-               'HF_HOME', 'HF_HUB_OFFLINE', 'ACCEPT_LOCAL_FILE_PATH',
-               'FASTAPI_USERS_JWT_SECRET', 'FASTAPI_USERS_RESET_PASSWORD_TOKEN_SECRET',
-               'FASTAPI_USERS_VERIFICATION_TOKEN_SECRET'}
+    allowed = set(cognee_adapter_rules()['service_environment_allowlist'])
     private = json.loads(read_secret(config['service_environment_file'])) if config.get('service_environment_file') else {}
     if not isinstance(private, dict) or set(private) - allowed:
         raise ValueError('unsupported service environment keys')

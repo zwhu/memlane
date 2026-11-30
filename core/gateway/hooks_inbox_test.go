@@ -641,7 +641,6 @@ func TestDescribeInboxFailureExtractTimeout(t *testing.T) {
 	}
 	for _, raw := range []string{
 		"engine_timeout: engine request timed out",
-		"ingest inbox: engine_timeout: engine request timed out",
 		"engine request timed out",
 		"context deadline exceeded",
 	} {
@@ -653,6 +652,42 @@ func TestDescribeInboxFailureExtractTimeout(t *testing.T) {
 	code, summary, _ := describeInboxFailure("dial tcp: connection refused")
 	if code != "engine_unavailable" || summary != "提炼服务暂时无法连接" {
 		t.Errorf("connection refused = (%q, %q), want engine_unavailable", code, summary)
+	}
+}
+
+func TestInboxDeliveryTimeoutReportsArchiveEvidence(t *testing.T) {
+	ctx := context.Background()
+	s, store, fake := testServer(t, nil)
+	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+	fake.ingestErr = errors.New("engine_timeout: engine request timed out")
+	out := agentRequest(t, s, "/ingest", `{"project_id":"p","session_id":"s","message_id":"m","content":{"question":"q","answer":"a"}}`, http.StatusAccepted)
+	worked, err := s.Inbox().ProcessOnce(ctx)
+	must(t, err)
+	if !worked {
+		t.Fatal("no pending capture claimed")
+	}
+
+	code, summary, _ := describeInboxFailure("ingest inbox: engine_timeout: engine request timed out")
+	if code != "engine_timeout" || summary != "采集投递超时，尚未收到引擎保存回执" {
+		t.Fatalf("delivery timeout = (%q, %q)", code, summary)
+	}
+	stats, err := s.Inbox().Summary(ctx, "p")
+	must(t, err)
+	if len(stats.RecentFailures) != 1 {
+		t.Fatalf("recent failures = %+v, want one", stats.RecentFailures)
+	}
+	failure := stats.RecentFailures[0]
+	if failure.ID != out["inbox_id"] || failure.ErrorCode != code || failure.Summary != summary+"。原文已保存在本机" ||
+		!strings.Contains(failure.LastError, "engine_timeout") {
+		t.Fatalf("archived delivery failure = %+v", failure)
+	}
+
+	_, err = store.DB().ExecContext(ctx, "UPDATE capture_messages SET archive_state='legacy_missing' WHERE id=?", failure.ID)
+	must(t, err)
+	stats, err = s.Inbox().Summary(ctx, "p")
+	must(t, err)
+	if len(stats.RecentFailures) != 1 || stats.RecentFailures[0].Summary != summary {
+		t.Fatalf("delivery failure without archive evidence = %+v", stats.RecentFailures)
 	}
 }
 

@@ -3,8 +3,6 @@ package app
 import (
 	"context"
 	"fmt"
-	"time"
-
 	"github.com/egoist/mygo/ui"
 	"github.com/zwhu/memlane/app/api"
 	appgraph "github.com/zwhu/memlane/app/graph"
@@ -13,6 +11,7 @@ import (
 	"github.com/zwhu/memlane/app/settings"
 	"github.com/zwhu/memlane/app/shell"
 	kitui "github.com/zwhu/memlane/kit/ui"
+	"time"
 )
 
 // searchController owns unified search modal state, result-origin navigation,
@@ -38,14 +37,12 @@ func (c *searchController) clearSearchOrigin() {
 	c.searchPane = nil
 	c.searchAnchor = nil
 }
-
 func (c *searchController) invalidateReading(dataset string) {
 	c.invalidateUnifiedSearch(dataset)
 	if dataset == "" || (c.searchAnchor != nil && c.searchAnchor.Dataset == dataset) {
 		c.clearSearchOrigin()
 	}
 }
-
 func (c *searchController) hasSearchOriginFor(p *pane) bool {
 	return c.searchOrigin != nil && c.searchPane == p
 }
@@ -86,7 +83,6 @@ func (c *readingController) initReading(client Client) {
 		c.updateBaseReadingIdentity(base, endpointURL, tokenFile)
 	}
 }
-
 func (c *readingController) updateBaseReadingIdentity(base, serviceURL, tokenFile string) {
 	if c.baseReadingIdentity != base || c.baseIdentityURL != serviceURL || c.baseIdentityTokenFile != tokenFile {
 		c.baseReadingIdentity = base
@@ -94,7 +90,6 @@ func (c *readingController) updateBaseReadingIdentity(base, serviceURL, tokenFil
 		c.baseIdentityTokenFile = tokenFile
 	}
 }
-
 func (c *readingController) paneFor(key string) *pane {
 	if c.panes == nil {
 		c.panes = map[string]*pane{}
@@ -111,14 +106,12 @@ func (c *readingController) paneFor(key string) *pane {
 	}
 	return s
 }
-
 func (c *readingController) cancelRecentTitles() {
 	if c.recentCancel != nil {
 		c.recentCancel()
 		c.recentRequest++
 	}
 }
-
 func (c *readingController) cancelAndResetPanes() {
 	for _, state := range c.panes {
 		if state.cancel != nil {
@@ -130,7 +123,6 @@ func (c *readingController) cancelAndResetPanes() {
 	}
 	c.panes = map[string]*pane{}
 }
-
 func (c *readingController) invalidateReading(dataset string) {
 	if c.titles != nil {
 		c.titles.Invalidate(dataset)
@@ -196,7 +188,6 @@ func (c *overviewController) cancelOverviewRecall() {
 		c.overviewState.RecallCancel = nil
 	}
 }
-
 func (c *overviewController) leaveOverview(panes map[string]*pane) {
 	c.overview.CancelAll()
 	c.fromOverview = true
@@ -205,18 +196,15 @@ func (c *overviewController) leaveOverview(panes map[string]*pane) {
 		c.overviewSourceFloor[p] = len(p.History)
 	}
 }
-
 func (c *overviewController) enterOverview() {
 	c.fromOverview = false
 	c.overviewSourceFloor = nil
 }
-
 func (c *overviewController) resetOverviewFloor(s *pane) {
 	if c.fromOverview {
 		c.overviewSourceFloor[s] = 0
 	}
 }
-
 func (c *overviewController) clampOverviewFloor(s *pane, floor, historyLen int) {
 	if c.fromOverview {
 		c.overviewSourceFloor[s] = min(floor, historyLen)
@@ -276,15 +264,12 @@ func (s appShellAdapter) OpenItem(target shell.ItemTarget) error {
 	return s.app.openSearchResult(Item{ID: target.ItemID, Dataset: target.DatasetID, Kind: target.Kind,
 		SourceDocument: target.SourceDocument, Title: target.Title, Date: target.Date, Preview: target.Preview})
 }
-
 func projectRef(p Project) shell.ProjectRef {
 	return shell.ProjectRef{ID: p.ID, Name: p.Name, DatasetID: p.Dataset, CodeDatasetID: p.CodeDataset, CodeEnabled: p.CodeEnabled, Path: p.Path}
 }
-
 func desktopProject(p shell.ProjectRef) Project {
 	return Project{ID: p.ID, Name: p.Name, Dataset: p.DatasetID, CodeDataset: p.CodeDatasetID, CodeEnabled: p.CodeEnabled, Path: p.Path}
 }
-
 func newAppAPIClient(control ProjectControlClient) (*api.Client, error) {
 	return api.NewClient(api.Config{
 		BaseURL: control.Config.URL, ManagementTokenFile: control.Config.ManagementTokenFile,

@@ -75,6 +75,8 @@ func describeInboxFailure(rawErr string) (code, summary, nextAction string) {
 		strings.Contains(errText, "deadline") ||
 		strings.Contains(errText, "超时")
 	switch {
+	case isInboxDeliveryTimeout(errText):
+		return "engine_timeout", "采集投递超时，尚未收到引擎保存回执", "请稍后点击「一键重试」。"
 	case strings.Contains(errText, "extract_timeout") || (strings.Contains(errText, "extract") && isTimeout):
 		code, summary, nextAction = "extract_timeout", "记忆提炼超时（耗时超过上限）", "引擎可能仍在处理大数据集，请稍后刷新或点击「一键重试」。"
 	case isTimeout:
@@ -120,6 +122,11 @@ func describeInboxFailure(rawErr string) (code, summary, nextAction string) {
 		summary = rawErr
 	}
 	return code, summary, nextAction
+}
+
+func isInboxDeliveryTimeout(rawErr string) bool {
+	errText := strings.ToLower(rawErr)
+	return strings.Contains(errText, "ingest inbox") && strings.Contains(errText, "engine_timeout")
 }
 
 func plainFailureMessage(raw string) bool {

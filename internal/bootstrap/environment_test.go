@@ -22,7 +22,6 @@ import (
 	"syscall"
 	"testing"
 	"time"
-
 )
 
 func TestDiscoverUVWithLocalBinAndCargoFallback(t *testing.T) {

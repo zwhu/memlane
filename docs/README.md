@@ -18,9 +18,11 @@
 | [overview.md](architecture/overview.md) | 现行系统分层、Go 单二进制 + `kit/*`/`core/*`/`app/*`/`engines/cognee` 源码映射、五条核心数据流与架构全景图 |
 | [boundaries.md](architecture/boundaries.md) | 现行生效架构边界契约（Go 单二进制收口、Python ≤3.5k 无状态引擎薄壳、方案 C `memlane hook` 与三级冲突策略、6 原语 `MemoryEngine`、`kit/*` 跨 App 复用边界与机械门禁） |
 | [mcp.md](architecture/mcp.md) | MCP 在方案 C 架构中的职责定位、`memlane mcp` stdio 桥接与网关 `/mcp` 两段式架构、4 项工具契约（`remember` 快路径/收件箱回退、`remember_status`、`recall` 故障隔离配额、`health`）与安全边界 |
-| [Agent 会话采集规则设计](architecture/agent-capture-policy.md) | Codex 标题与摘要在原始会话中的标识、归档和提炼策略，以及其他宿主的接入规则。 |
 | [development.md](architecture/development.md) | 日常开发入口 `cmd/memlane dev`、统一门禁（`check.py` / `lint.py` / `diff_guard.py`）、运行配置与凭据隔离、多 Agent/Provider 调试及国内镜像源手工终端兜底 |
 | [agent-effective-model-contract-20261118.md](architecture/agent-effective-model-contract-20261118.md) | 多 Agent 有效模型读取、Bridge 与 Provider 互斥激活及调用契约 |
+| [Agent 会话采集规则设计](architecture/agent-capture-policy.md) | Codex 标题与摘要在原始会话中的标识、归档和提炼策略，以及其他宿主的接入规则。 |
+| [memory-extraction-pipeline.md](architecture/memory-extraction-pipeline.md) | 记忆提炼三层拆分（防抖攒批、512 token 切块抽图、经验蒸馏分批）、设计动机、`review_conflicts` 空闲批处理调度与已知权衡 |
+| [cognee-llm-roles.md](architecture/cognee-llm-roles.md) | LLM 在记忆引擎（Cognee `1.6.7`）中的 4 类核心职责、全链路调用矩阵、`improve()` 精确执行顺序（为何原文先抽图再生成记忆）、零 LLM 路径与外置边界治理 |
 | [memory-flow-3d/](architecture/memory-flow-3d/) | Memlane × Cognee 3D / 2D 记忆流转交互动画图解（离线 WebGL 3D + 零依赖 2D Canvas 双版本一键互切，均支持浅色/深空双风格，含切段/分词、GPT 代理提炼、三库与零大模型召回演示） |
 
 ## 3. 界面、视觉与动效设计 (`design/`)
@@ -52,9 +54,11 @@
 | --- | --- |
 | [workflow.md](engineering/workflow.md) | 工程执行节奏、任务分级与垂直切片、双审 2+1 收敛、Go/MyGo 检查、Level 0/1/2a/2b 发版门禁、模型参数留证契约、“四次失败停止”规则与文档生命周期清理标准 |
 | [architecture-governance-and-py-freeze.md](engineering/architecture-governance-and-py-freeze.md) | 架构守护硬门禁（`diff_guard.py` `DG001–DG006`、`arch_guard_test.go`、`ML023` 无状态 `engines/cognee` 护栏）、Wave 0–4 收口状态及定时 Loop 巡检规划 |
+| [管理页核对提炼结果超时](engineering/project-extraction-reconcile-timeout-20261130.md) | 项目级重试的引入与漏验原因、历史提炼回执的判断依据，以及长提炼期间 22 条原记录的日常实窗验收 |
+| [工具补图阻塞采集](engineering/tool-graph-capture-timeout-20261130.md) | 会话锁冲突的引入与漏检原因、日常实例并发验收、7 条超时问答恢复结果，以及取消状态提前完成的待办 |
+| [数据库位置迁移待办](engineering/database-location-todo.md) | 将数据库迁入 `~/.memlane/` 的任务、现有数据库和其他落盘文件清单、切换后的验收条件 |
 | [agent-workflow-efficiency-retrospective-20261125.md](engineering/agent-workflow-efficiency-retrospective-20261125.md) | `v0.1.0-beta.3` 多 Agent 研发、双审与 UTM 验收耗时复盘及提速改进方案 |
 | [beta-install-issues.md](engineering/beta-install-issues.md) | Beta 安装问题、根因、修复与 UTM 复验边界 |
-| [管理页核对提炼结果超时](engineering/project-extraction-reconcile-timeout-20261130.md) | 项目级重试的引入与漏验原因、历史提炼回执的判断依据，以及长提炼期间 22 条原记录的日常实窗验收 |
 | [defect-postmortems.md](engineering/defect-postmortems.md) | 近期关键缺陷复盘汇总（登录启动窗、画像文档误入项目队列、Codex 重试通知） |
 | [runtime-package-cleanup-incident-20261111.md](engineering/runtime-package-cleanup-incident-20261111.md) | 运行中后台所属运行包被误清理复盘与依赖保护规则 |
 | [task-brief-template.md](engineering/templates/task-brief-template.md) | 跨模块任务影响范围与验证说明填写模板 |

@@ -1,7 +1,7 @@
 """Loopback-only internal v1 transport and pinned Cognee SDK adapter."""
 import asyncio
 from collections import OrderedDict
-from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import date
 import hashlib, hmac, json, logging, os, re
 from typing import Any, Literal, Protocol
@@ -14,9 +14,9 @@ from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field, ValidationError, model_validator
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from . import ENGINE_NAME, ENGINE_VERSION, PolicyError, read_secret
+from . import ENGINE_NAME, ENGINE_VERSION, PolicyError, cognee_adapter_rules, read_secret
 from .language_egress import scoped_output_language
-from .tool_graph import run_tool_graph_pipeline, session_in_dataset, session_trace_state, trace_prefix
+from .tool_graph import run_tool_graph_pipeline, session_in_dataset, session_trace_state, trace_prefix, trace_prefix_matches
 logger = logging.getLogger(__name__)
 _EXTRACT_PROGRESS = {}
 _SUPERSEDED_TAG_RE = re.compile(r'\[superseded(?:;|\])', re.IGNORECASE)
@@ -198,8 +198,9 @@ class CogneeBackend:
         meta = payload.source_meta
         if payload.kind == 'document':
             body = content if isinstance(content, str) else _json(content)
-            run = await add(DataItem(body, external_metadata=meta.external_metadata, literal_text=True, node_set=meta.node_set),
-                            dataset_id=dataset, user=user, run_in_background=False)
+            async with self._dataset_lock(dataset):
+                run = await add(DataItem(body, external_metadata=meta.external_metadata, literal_text=True, node_set=meta.node_set),
+                                dataset_id=dataset, user=user, run_in_background=False)
             if isinstance(run, PipelineRunErrored) or not getattr(run, 'data_ids', None):
                 raise PolicyError('official_document_ingest_unconfirmed', 503)
             return {'entry_id': str(run.data_ids[0]), 'document_id': str(run.data_ids[0])}
@@ -220,9 +221,9 @@ class CogneeBackend:
         async def persist():
             with _no_llm_context():
                 return await remember(entry, dataset_id=dataset, user=user, session_id=session, node_set=meta.node_set)
-        if marker and uid:
+        if uid:
             async with self._session_lock(uid, session):
-                if existing_id := await self._find_existing_capture(user, session, payload.kind, marker):
+                if marker and (existing_id := await self._find_existing_capture(user, session, payload.kind, marker)):
                     return {'entry_id': existing_id, 'document_id': None, 'deduplicated': True}
                 result = await persist()
         else:
@@ -272,8 +273,8 @@ class CogneeBackend:
         if sm is None or not callable(getattr(sm, 'get_session_context_entries', None)):
             logger.warning('session manager unavailable while verifying watermarks for %s', dataset)
             raise PolicyError('official_extract_failed', 503)
-        from cognee.infrastructure.session.session_context_builder import coerce_active_context_entries
         from cognee.infrastructure.session.session_persist_watermark import SESSION_PERSIST_WATERMARK, get_distilled_entry_ids
+        from cognee.infrastructure.session.session_context_builder import coerce_active_context_entries
         from cognee.modules.session_distillation.distill import is_entry_distillable
         by_name = {getattr(st, 'stage', ''): st for st in (stages or [])}
         qa_skipped = getattr(by_name.get('persist_session_qa'), 'status', None) == 'skipped'
@@ -308,8 +309,7 @@ class CogneeBackend:
             raise
         except Exception as exc:
             _, code = failure(exc, structured=True)
-            statuses = {'model_context_window_exceeded': 422, 'schema_validation_failed': 422,
-                        'rate_or_quota_limit': 429, 'provider_timeout': 504}
+            statuses = cognee_adapter_rules()['improve_provider_error_statuses']
             if code in statuses:
                 raise PolicyError(code, statuses[code]) from None
             if isinstance(exc, CogneeApiError):
@@ -392,18 +392,18 @@ class CogneeBackend:
         if not targets:
             await self._dataset(payload.scope, 'write', allow_provision=False)
             return {'touched_doc_ids': [], 'pipeline_run_id': None}
+        targets = list(dict.fromkeys(targets))
+        if payload.mode == 'tool_graph':
+            async with self._extract_slot(_uuid(payload.scope.dataset_id), payload):
+                user, dataset = await self._dataset(payload.scope, 'write', allow_provision=True)
+                scope = None if payload.tool_graph_scope is None else {
+                    item.session_id: (item.total, item.prefix, item.persisted) for item in payload.tool_graph_scope
+                }
+                if scope is not None and scope.keys() != set(targets):
+                    raise PolicyError('tool_graph_source_changed', 409)
+                return await run_tool_graph_pipeline(user, dataset, targets, scope, self._session_lock)
         user, dataset = await self._dataset(payload.scope, 'write', allow_provision=payload.mode != 'documents')
         async with self._extract_slot(dataset, payload):
-            if payload.mode == 'tool_graph':
-                reviewed = getattr(payload, 'tool_graph_scope', None)
-                scope = None if reviewed is None else {item.session_id: (item.total, item.prefix, item.persisted) for item in reviewed}
-                if scope is not None and set(scope) != set(targets):
-                    raise PolicyError('tool_graph_source_changed', 409)
-                async with AsyncExitStack() as locks:
-                    for target in sorted(set(targets)):
-                        await locks.enter_async_context(self._session_lock(str(user.id), target))
-                    return await run_tool_graph_pipeline(user, dataset, targets, scope)
-            targets = list(dict.fromkeys(targets))
             if payload.mode == 'documents':
                 for document_id in targets:
                     if await self._find_data(user, dataset, document_id) is None:
@@ -425,9 +425,7 @@ class CogneeBackend:
             )
             stages = result.stages or []
             if result.status == 'errored' or any(getattr(st, 'status', None) == 'errored' for st in stages):
-                reasons = {'ContextWindowExceededError': ('model_context_window_exceeded', 422),
-                           'ValidationError': ('schema_validation_failed', 422), 'JSONDecodeError': ('schema_validation_failed', 422),
-                           'RateLimitError': ('rate_or_quota_limit', 429), 'APITimeoutError': ('provider_timeout', 504)}
+                reasons = cognee_adapter_rules()['improve_stage_errors']
                 for stage in stages:
                     if classified := reasons.get(getattr(getattr(stage, 'run', None), 'error_class', None)):
                         raise PolicyError(*classified)
@@ -582,7 +580,7 @@ class CogneeBackend:
         for sid in authorized:
             ids, stored = await session_trace_state(user, sid)
             covered.extend(scope.model_dump() for scope in payload.reviewed_scope
-                           if scope.session_id == sid and scope.total <= stored and trace_prefix(ids[:scope.total]) == scope.prefix)
+                           if scope.session_id == sid and scope.total <= stored and trace_prefix_matches(ids, scope.total, scope.prefix))
             if (pending := len(ids) - stored) > 0:
                 sessions.append({'session_id': sid, 'total': len(ids), 'persisted': stored,
                                  'pending': pending, 'prefix': trace_prefix(ids)})
@@ -1013,18 +1011,7 @@ def _capture_content(payload, content_hash):
             content['memory_context'] = _embed_trace_marker(content.get('memory_context'), _capture_marker(payload, content_hash))
     return content
 
-_INTERNAL_ERROR_RULES = (
-    ('graph_wal_corrupted', ('corrupted wal', 'wal file is corrupted', 'invalid wal record', '.wal.checkpoint', '.lbug.shadow', 'replay shadow pages')),
-    ('graph_db_size_limit', ('maximum database size', 'max_db_size', 'buffer manager exception')),
-    ('fd_limit_exceeded', ('too many open files', 'os error 24', 'errno 24', 'emfile')),
-    ('disk_full', ('no space left on device', 'os error 28', 'errno 28', 'enospc')),
-    ('database_locked', ('database is locked', 'database table is locked', 'could not set lock on file')),
-    ('vector_store_error', ('lanceerror', 'lance error', 'lancedb')),
-    ('graph_store_error', ('ladybug', 'kuzu', '.lbug')),
-    ('storage_io_error', ('disk i/o error', 'sqlite', 'operationalerror')),
-    ('broken_pipe', ('broken pipe', 'brokenpipeerror')),
-    ('out_of_memory', ('memoryerror', 'out of memory', 'cannot allocate memory')),
-)
+_INTERNAL_ERROR_RULES = cognee_adapter_rules()['engine_error_markers']
 
 def _classify_internal_error(exc: BaseException) -> str:
     parts, seen, cur = [], set(), exc

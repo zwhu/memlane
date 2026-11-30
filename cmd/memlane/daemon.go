@@ -44,16 +44,16 @@ type StackConfig struct {
 	ProbeRuntime                    map[string]any
 	AgentTokens                     map[string]string
 	DaemonStatus                    func(context.Context) map[string]any
-	DiscoveryOptions          agents.DiscoveryOptions
-	OutputLanguage            string
-	CompletionMaxConcurrency  int
-	InboxWorkers              int
-	SessionExtractQuietWindow time.Duration
-	SessionExtractMaxWait     time.Duration
-	SessionExtractBatchSize   int
-	DatasetExtractCooldown    time.Duration
-	ConflictReviewInterval    time.Duration
-	ConflictReviewIdleDelay   time.Duration
+	DiscoveryOptions                agents.DiscoveryOptions
+	OutputLanguage                  string
+	CompletionMaxConcurrency        int
+	InboxWorkers                    int
+	SessionExtractQuietWindow       time.Duration
+	SessionExtractMaxWait           time.Duration
+	SessionExtractBatchSize         int
+	DatasetExtractCooldown          time.Duration
+	ConflictReviewInterval          time.Duration
+	ConflictReviewIdleDelay         time.Duration
 }
 
 type GatewayStack struct {
@@ -148,7 +148,7 @@ func MountGatewayStack(cfg StackConfig) (*GatewayStack, error) {
 	server, err := gateway.NewServer(gateway.Config{
 		Store: cfg.Store, Engine: memEngine, Models: adapter, Projector: projector,
 		ManagementToken: cfg.ManagementToken, AgentTokens: cfg.AgentTokens, DaemonStatus: cfg.DaemonStatus,
-		DiscoveryOptions: cfg.DiscoveryOptions,
+		DiscoveryOptions:  cfg.DiscoveryOptions,
 		CompletionHandler: completions.Handler(), MCPHandler: mcpServer.Handler(), ProfilesHandler: profileService.Handler(),
 		OutputLanguage: cfg.OutputLanguage, BridgeEndpoint: cfg.BridgeEndpoint, BridgeTokenFile: cfg.BridgeTokenFile,
 		ProbeRuntime: cfg.ProbeRuntime, InboxWorkers: cfg.InboxWorkers,

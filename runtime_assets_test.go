@@ -26,7 +26,7 @@ func TestRuntimeAssetsMaterializeAndEmbedLocalScriptImports(t *testing.T) {
 	}
 	for _, pattern := range []string{
 		"engines/cognee/*.py", "engine/first-install-components.json", "engine/coding-memory-components.json",
-		"engine/embedding-components.json", "engine/agents/pi/*.ts",
+		"engine/embedding-components.json", "engine/cognee-adapter-rules.json", "engine/agents/pi/*.ts",
 		"engine/agents/pi/LICENSE.pi-cognee", "engine/prompts/*",
 		"web/official-graph/dist/*", "deps/models/*.json", "deps/cognee-rs/patches.json",
 		"deps/cognee-rs/Cargo.lock", "deps/cognee-rs/onnx-input-contract.patch",
@@ -52,6 +52,11 @@ func TestRuntimeAssetsMaterializeAndEmbedLocalScriptImports(t *testing.T) {
 			if _, err := os.Stat(filepath.Join(destination, name)); err != nil {
 				t.Fatal(err)
 			}
+		}
+	}
+	for _, name := range []string{"engine/cognee-adapter-rules.json", "engine/prompts/cognee-knowledge-language.txt"} {
+		if _, err := fs.Stat(memlane.GoEngineAssets, name); err != nil {
+			t.Fatal(err)
 		}
 	}
 	// Verify embedded graph build.json reports zero missing distribution license texts.

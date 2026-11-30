@@ -1,5 +1,7 @@
 """Private Cognee runner and isolated installation entry points."""
 import errno
+from functools import cache
+import json
 import os
 from pathlib import Path
 import signal
@@ -10,6 +12,10 @@ import threading
 ENGINE_NAME = 'cognee'
 ENGINE_VERSION = '1.6.7'
 COMPONENT_MANIFEST = Path(__file__).resolve().parents[2] / 'engine' / 'coding-memory-components.json'
+
+@cache
+def cognee_adapter_rules():
+    return json.loads(COMPONENT_MANIFEST.with_name('cognee-adapter-rules.json').read_text(encoding='utf-8'))
 
 
 class PolicyError(Exception):

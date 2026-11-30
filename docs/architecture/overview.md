@@ -35,5 +35,7 @@ Memlane 是面向程序员的 macOS 记忆客户端，坚持 **Go 单二进制�
 - [MCP 架构与工具契约（stdio 桥接、4 项工具与安全边界）](mcp.md)
 - [本地开发与运维说明](development.md)
 - [Agent 有效模型读取与调用契约](agent-effective-model-contract-20261118.md)
+- [记忆提炼拆分、切块与冲突审查设计](memory-extraction-pipeline.md)
+- [LLM 在记忆引擎（Cognee）中的角色与执行顺序设计](cognee-llm-roles.md)
 - [Memlane × Cognee 3D / 2D 记忆流转交互图解](memory-flow-3d/README.md)
 - [架构守护、Python 冻结与定时巡检规划](../engineering/architecture-governance-and-py-freeze.md)
