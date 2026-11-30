@@ -17,7 +17,7 @@ from .capacity import (
 
 
 @asynccontextmanager
-async def generation_http_policy(*, endpoint=None, max_concurrent_requests=DEFAULT_CONCURRENCY_LIMIT, wait_timeout=DEFAULT_WAIT_TIMEOUT, backend_kind='unknown', request_rewriter=None, enable_capacity=False):
+async def generation_http_policy(*, endpoint=None, max_concurrent_requests=DEFAULT_CONCURRENCY_LIMIT, wait_timeout=DEFAULT_WAIT_TIMEOUT, backend_kind='unknown', request_rewriter=None, enable_capacity=False, response_hook=None):
     import httpx
     import litellm
     from litellm.caching.llm_caching_handler import LLMClientCache
@@ -37,6 +37,7 @@ async def generation_http_policy(*, endpoint=None, max_concurrent_requests=DEFAU
     if endpoint or enable_capacity:
         gate = EndpointCapacity(endpoint, max_concurrent_requests, wait_timeout, backend_kind=backend_kind)
     use_transport = gate is not None or request_rewriter is not None
+    loopback_direct = {"all://127.0.0.1": None, "all://[::1]": None}
 
     class ClientCache(LLMClientCache):
         def set_cache(self, key, value, **kwargs):
@@ -65,14 +66,15 @@ async def generation_http_policy(*, endpoint=None, max_concurrent_requests=DEFAU
 
     async with AsyncExitStack() as stack:
         async_client = await stack.enter_async_context(httpx.AsyncClient(follow_redirects=False,
+            event_hooks={'response': [response_hook]} if response_hook else None,
             **({'transport': CapacityAsyncTransport(gate, request_rewriter=request_rewriter),
                 'mounts': _environment_proxy_mounts(lambda proxy: CapacityAsyncTransport(
-                    gate, httpx.AsyncHTTPTransport(proxy=proxy), request_rewriter=request_rewriter))}
+                    gate, httpx.AsyncHTTPTransport(proxy=proxy), request_rewriter=request_rewriter)) | loopback_direct}
                if use_transport else {})))
         sync_client = stack.enter_context(httpx.Client(follow_redirects=False,
             **({'transport': CapacityTransport(gate, request_rewriter=request_rewriter),
                 'mounts': _environment_proxy_mounts(lambda proxy: CapacityTransport(
-                    gate, httpx.HTTPTransport(proxy=proxy), request_rewriter=request_rewriter))}
+                    gate, httpx.HTTPTransport(proxy=proxy), request_rewriter=request_rewriter)) | loopback_direct}
                if use_transport else {})))
         # Ollama model metadata uses these handlers outside the cache.
         metadata_sync = HTTPHandler(follow_redirects=False)

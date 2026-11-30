@@ -103,8 +103,9 @@ func (a *Controller) projectQueueSection(c *ui.Context, p AccessProject) {
 			}
 			headline, detail, tech := formatInboxFailureUI(q.LastError, q.LastErrorAt, q.RecentFailures)
 			ui.Column(c.Key("proj-inbox-failure-item-" + p.ID)).FillWidth().Gap(0).Children(func() {
-				kitui.Row(c, tok, kitui.RowOptions{Key: "proj-inbox-failure-" + p.ID, Title: title, Desc: headline + " · " + detail, Error: q.InboxRetryError,
-					Leading: func() { kitui.StatusDot(c, tok, "fail") },
+				kitui.Row(c, tok, kitui.RowOptions{Key: "proj-inbox-failure-" + p.ID, Title: title, Error: q.InboxRetryError,
+					DescExtra: func() { kitui.Text(c, tok, headline+" · "+detail, kitui.RoleBody).FillWidth().MinWidth(0) },
+					Leading:   func() { kitui.StatusDot(c, tok, "fail") },
 					Control: func() {
 						if tech != "" {
 							label := "查看技术详情"
@@ -122,7 +123,7 @@ func (a *Controller) projectQueueSection(c *ui.Context, p AccessProject) {
 						ui.Column(c).FillWidth().Padding(sp2, sp3).Gap(sp1).Background(tok.Bg).Border(1, tok.Border).Radius(radius).Children(func() {
 							for _, line := range strings.Split(tech, "\n") {
 								if line != "" {
-									kitui.Text(c, tok, line, kitui.RoleMeta)
+									kitui.Text(c, tok, line, kitui.RoleBody)
 								}
 							}
 						})

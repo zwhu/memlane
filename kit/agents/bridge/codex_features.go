@@ -20,6 +20,8 @@ var disabledFeatures = []string{
 	"skill_mcp_dependency_install", "workspace_dependencies", "code_mode_host", "view_image", "remote_plugin",
 }
 
+var traeExecDisabledFeatures = []string{"code_mode", "code_mode_only", "model_fallback_scheduler", "step_model_switching"}
+
 func traeFeatureFallback(name string) bool { return name != "view_image" && name != "remote_plugin" }
 
 type featureKey struct {
@@ -30,6 +32,7 @@ type featureKey struct {
 type featureEntry struct {
 	key                 featureKey
 	supported, excluded map[string]bool
+	traeExecVersion     string
 }
 
 var featureCache = struct {
@@ -84,7 +87,7 @@ func getFeatures(ctx context.Context, opts ExecOptions, key featureKey) (map[str
 		supported, err := probeFeatures(ctx, opts)
 		featureCache.Lock()
 		if err == nil && ctx.Err() == nil {
-			cacheFeatureEntry(&featureEntry{key, supported, map[string]bool{}})
+			cacheFeatureEntry(&featureEntry{key: key, supported: supported, excluded: map[string]bool{}})
 		}
 		delete(featureCache.probes, key)
 		close(done)

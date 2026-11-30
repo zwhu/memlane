@@ -1,10 +1,12 @@
 package completion
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -57,8 +59,42 @@ func request(s *Server, ctx context.Context, method, path, token, body string) *
 func failCode(t *testing.T, w *httptest.ResponseRecorder, status int, code string) {
 	t.Helper()
 	var body struct{ Error map[string]string }
-	if w.Code != status || json.Unmarshal(w.Body.Bytes(), &body) != nil || body.Error["code"] != code || body.Error["message"] != code || body.Error["type"] != "completion_error" {
+	if w.Code != status || json.Unmarshal(w.Body.Bytes(), &body) != nil || body.Error["code"] != code || body.Error["type"] != "completion_error" {
 		t.Fatalf("response %d %s, want %d %s", w.Code, w.Body, status, code)
+	}
+	message := body.Error["message"]
+	id := w.Header().Get("X-Memlane-Bridge-Request-Id")
+	if id == "" && message != code || id != "" && (len(id) != 32 || strings.ReplaceAll(message, ".", "") != "memlane-bridge "+code+" ref:"+id) {
+		t.Fatalf("error message %q does not match code %q and request ID %q", message, code, id)
+	}
+}
+
+func TestDefaultCompletionLogsRejectedProtocolItem(t *testing.T) {
+	t.Cleanup(bridge.CloseAllPools)
+	profile := setupProfile(t, `#!/bin/sh
+if [ "$1" = features ]; then printf 'plugins stable false\n'; exit 0; fi
+IFS= read -r line || exit 3
+printf '%s\n' '{"id":1,"result":{}}'
+IFS= read -r line || exit 3
+IFS= read -r line || exit 3
+printf '%s\n' '{"id":2,"result":{"thread":{"id":"t"},"model":"test","modelProvider":"openai","runtimeWorkspaceRoots":[],"activePermissionProfile":{"id":"memlane_completion"}}}'
+IFS= read -r line || exit 3
+printf '%s\n' '{"id":3,"result":{"turn":{"id":"turn"}}}'
+printf '%s\n' '{"method":"item/commandExecution/outputDelta","params":{"threadId":"t","turnId":"turn","delta":"private-output-marker"}}'
+`)
+	s, err := NewServer(Config{Token: testToken, Gate: StaticProfileGate{profile}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var output bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&output)
+	t.Cleanup(func() { log.SetOutput(previous) })
+	response := request(s, context.Background(), "POST", "/v1/chat/completions", testToken, testRequest)
+	failCode(t, response, 502, "codex_unexpected_tool_execution")
+	id := response.Header().Get("X-Memlane-Bridge-Request-Id")
+	if got := output.String(); id == "" || !strings.Contains(got, "request_id="+id+" ") || !strings.Contains(got, "event=codex_item_rejected code=codex_unexpected_tool_execution method=item/commandExecution/outputDelta item_type=none") || strings.Contains(got, "private-output-marker") {
+		t.Fatalf("unexpected bridge logs: %s", got)
 	}
 }
 

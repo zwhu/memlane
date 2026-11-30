@@ -52,10 +52,12 @@ type InboxFailure struct {
 	Attempts  int    `json:"attempts"`
 	UpdatedAt string `json:"updated_at"`
 
-	LastErrorAt string `json:"last_error_at,omitempty"`
-	ErrorCode   string `json:"error_code,omitempty"`
-	Summary     string `json:"summary,omitempty"`
-	NextAction  string `json:"next_action,omitempty"`
+	ExtractAttemptID   string `json:"extract_attempt_id,omitempty"`
+	ExtractFailedPhase string `json:"extract_failed_phase,omitempty"`
+	LastErrorAt        string `json:"last_error_at,omitempty"`
+	ErrorCode          string `json:"error_code,omitempty"`
+	Summary            string `json:"summary,omitempty"`
+	NextAction         string `json:"next_action,omitempty"`
 }
 
 type EngineCapabilities struct {

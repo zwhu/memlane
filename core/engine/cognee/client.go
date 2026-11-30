@@ -3,6 +3,7 @@ package cognee
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -153,6 +154,9 @@ func (c *client) request(ctx context.Context, method, path string, query url.Val
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if path == "/extract" {
+			return extractionStatusError(resp)
+		}
 		return runnerStatusError(resp)
 	}
 	if result == nil {
@@ -204,6 +208,48 @@ func runnerUnavailable(message string, err error) error {
 
 func invalidArgument(message string, err error) error {
 	return &engine.EngineError{Code: "invalid_argument", Message: message, Err: errors.Join(engine.ErrInvalidArgument, err)}
+}
+
+func extractionStatusError(resp *http.Response) error {
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxRunnerErrorBytes+1))
+	if err != nil || len(data) > maxRunnerErrorBytes {
+		return runnerStatusError(resp)
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(data))
+	var receipt struct {
+		Detail          string `json:"detail"`
+		BridgeRequestID string `json:"bridge_request_id"`
+	}
+	if json.Unmarshal(data, &receipt) != nil {
+		return runnerStatusError(resp)
+	}
+	failure := &engine.EngineError{StatusCode: resp.StatusCode, Code: receipt.Detail, Err: engine.ErrUnavailable}
+	switch resp.StatusCode {
+	case http.StatusBadGateway:
+		if _, err := hex.DecodeString(receipt.BridgeRequestID); err == nil && len(receipt.BridgeRequestID) == 32 && engine.IsBridgeExtractionFailure(receipt.Detail) {
+			failure.Message = "bridge_request_id=" + receipt.BridgeRequestID
+			return failure
+		}
+	case http.StatusUnprocessableEntity:
+		if receipt.Detail == "model_context_window_exceeded" || receipt.Detail == "schema_validation_failed" {
+			failure.Err = engine.ErrInvalidArgument
+			return failure
+		}
+	case http.StatusTooManyRequests:
+		if receipt.Detail == "rate_or_quota_limit" {
+			return failure
+		}
+	case http.StatusGatewayTimeout:
+		if receipt.Detail == "provider_timeout" {
+			return failure
+		}
+	case http.StatusConflict:
+		if receipt.Detail == "session_materials_expired" {
+			failure.Err = engine.ErrConflict
+			return failure
+		}
+	}
+	return runnerStatusError(resp)
 }
 
 func runnerStatusError(resp *http.Response) error {

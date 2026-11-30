@@ -8,6 +8,7 @@ import (
 	"unicode"
 
 	"github.com/zwhu/memlane/core/domain"
+	"github.com/zwhu/memlane/core/engine"
 	"github.com/zwhu/memlane/core/hooks"
 )
 
@@ -68,13 +69,31 @@ func (s *Server) listFilteredCaptures(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"items": items, "filtered_count": count})
 }
 
+var bridgeFailureReceipt = regexp.MustCompile(`(?m)(?:^|: )HTTP 502: ([a-z0-9_]+): bridge_request_id=[a-f0-9]{32}$`)
+
 func describeInboxFailure(rawErr string) (code, summary, nextAction string) {
+	if match := bridgeFailureReceipt.FindStringSubmatch(rawErr); len(match) != 0 && engine.IsBridgeExtractionFailure(match[1]) {
+		code = match[1]
+		switch code {
+		case "traex_tools_not_isolated":
+			return code, "当前 TRAE 版本的工具隔离尚未验证", "已验证 TRAE CLI 0.217.0。可改用已验证版本或选择其他已验证的提炼方式后重试。"
+		case "codex_context_exceeded":
+			return code, "提炼请求超过模型上下文上限", "请切换到上下文更大的模型，再点击「一键重试」。"
+		}
+		return code, bridgeExtractionSummary(code), "请检查提炼配置后重试，技术详情包含桥接请求 ID。"
+	}
 	errText := strings.ToLower(rawErr)
 	isTimeout := strings.Contains(errText, "timed out") ||
 		strings.Contains(errText, "timeout") ||
 		strings.Contains(errText, "deadline") ||
 		strings.Contains(errText, "超时")
 	switch {
+	case strings.Contains(errText, "official_extract_failed"):
+		return "official_extract_failed", "记忆提炼失败，原因未记录", "请点击「一键重试」，或展开技术详情查看回执。"
+	case strings.Contains(errText, "model_context_window_exceeded"):
+		return "model_context_window_exceeded", "提炼请求超过模型上下文上限", "请切换到上下文更大的模型，再点击「一键重试」。"
+	case strings.Contains(errText, "schema_validation_failed"):
+		return "schema_validation_failed", "模型返回的内容未通过提炼格式校验", "请检查提炼模型设置后重试。"
 	case isInboxDeliveryTimeout(errText):
 		return "engine_timeout", "采集投递超时，尚未收到引擎保存回执", "请稍后点击「一键重试」。"
 	case strings.Contains(errText, "extract_timeout") || (strings.Contains(errText, "extract") && isTimeout):
@@ -99,7 +118,7 @@ func describeInboxFailure(rawErr string) (code, summary, nextAction string) {
 		code, summary, nextAction = "engine_internal_error", "记忆提炼内部出错（本地存储异常）", "引擎服务仍在运行，请展开技术详情或服务日志排查存储状态后再重试。"
 	case strings.Contains(errText, "out_of_memory"), strings.Contains(errText, "out of memory"):
 		code, summary, nextAction = "engine_internal_error", "记忆提炼内部出错（内存不足）", "请释放本机内存后点击「一键重试」。"
-	case strings.Contains(errText, "engine_internal_error"), strings.Contains(errText, "official_extract_failed"),
+	case strings.Contains(errText, "engine_internal_error"),
 		strings.Contains(errText, "http 500"), strings.Contains(errText, "internal server error"):
 		code, summary, nextAction = "engine_internal_error", "记忆提炼内部出错", "引擎服务仍在运行，请展开技术详情或服务日志排查后点击「一键重试」。"
 	case strings.Contains(errText, "connection refused"), strings.Contains(errText, "engine_unavailable"),
@@ -122,6 +141,29 @@ func describeInboxFailure(rawErr string) (code, summary, nextAction string) {
 		summary = rawErr
 	}
 	return code, summary, nextAction
+}
+
+func bridgeExtractionSummary(code string) string {
+	switch code {
+	case "antigravity_authentication_required", "codex_authentication_required":
+		return "宿主尚未登录，提炼无法继续"
+	case "codex_unexpected_tool_execution", "codex_tool_or_rpc_rejected", "pi_tool_rejected", "pi_tool_or_retry_rejected", "antigravity_tool_rejected":
+		return "提炼时宿主请求执行工具或发起交互"
+	case "antigravity_tools_not_isolated":
+		return "当前提炼配置无法隔离宿主工具"
+	case "codex_model_or_permissions_changed":
+		return "宿主实际使用的模型或权限与提炼配置不一致"
+	case "codex_process_cleanup_unknown":
+		return "无法确认宿主提炼进程是否已退出"
+	case "codex_event_unrecognized", "pi_event_unrecognized":
+		return "提炼时收到无法识别的宿主协议事件"
+	case "pi_auto_compaction_unexpected":
+		return "Pi 在提炼时意外触发上下文压缩"
+	case "codex_timeout", "pi_timeout", "antigravity_timeout":
+		return "等待宿主提炼响应超时"
+	default:
+		return "宿主返回的内容未通过提炼格式校验"
+	}
 }
 
 func isInboxDeliveryTimeout(rawErr string) bool {

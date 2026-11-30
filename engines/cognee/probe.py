@@ -102,16 +102,13 @@ def failure(error, *, structured=False):
         if isinstance(code, int) and 300 <= code < 400:
             return 'failed', 'provider_redirect_rejected'
         if code in (401, 403, 402):
-            return 'failed', {401: 'authentication_failed', 403: 'permission_denied',
-                              402: 'payment_required'}[code]
-        if name == 'LLMQuotaExceededError':
-            return 'failed', 'quota_exhausted'
-        if name in ('ContentPolicyViolationError', 'ContentPolicyFilterError'):
-            return 'failed', 'provider_refusal'
+            return 'failed', {401: 'authentication_failed', 403: 'permission_denied', 402: 'payment_required'}[code]
+        provider_causes = {'LLMQuotaExceededError': 'quota_exhausted', 'UnsupportedParamsError': 'unsupported_model_parameters',
+                           'ContentPolicyViolationError': 'provider_refusal', 'ContentPolicyFilterError': 'provider_refusal'}
+        if reason := provider_causes.get(name):
+            return 'failed', reason
         if name in ('APIConnectionError', 'ConnectError'):
             return 'result_unknown', 'provider_connection_unconfirmed'
-        if name == 'UnsupportedParamsError':
-            return 'failed', 'unsupported_model_parameters'
         if code == 400:
             # The fixed adapter itself uses this narrow text signal to choose
             # its same-model schema fallback. Text is inspected, never emitted.

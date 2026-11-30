@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"reflect"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -117,6 +118,20 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 	if cfg.BridgeOptionsCustomizer == nil {
 		cfg.BridgeOptionsCustomizer = DefaultMemlaneBridgeOptions
+	}
+	if cfg.OnTrace == nil {
+		cfg.OnTrace = func(event bridge.TraceEvent) {
+			switch event.Event {
+			case "codex_item_rejected":
+				log.Printf("completion bridge request_id=%s bridge=%s event=%s code=%s method=%s item_type=%s",
+					event.RequestID, event.BridgeKind, event.Event, event.Code, event.Method, event.ItemType)
+			case "codex_context_compaction":
+				log.Printf("completion bridge request_id=%s bridge=%s event=%s method=%s", event.RequestID, event.BridgeKind, event.Event, event.Method)
+			case "codex_token_usage":
+				log.Printf("completion bridge request_id=%s bridge=%s event=%s last_input_tokens=%s model_context_window=%s auto_compact_limit=%s",
+					event.RequestID, event.BridgeKind, event.Event, event.LastInputTokens, event.ModelContextWindow, event.AutoCompactTokenLimit)
+			}
+		}
 	}
 	auth := []byte("Bearer " + cfg.Token)
 	cfg.Token = ""
@@ -458,13 +473,28 @@ func (s *Server) complete(w http.ResponseWriter, r *http.Request) {
 	execDur := time.Since(execStart)
 	if err != nil {
 		status, code := failureStatusAndCode(err)
-		log.Printf("completion bridge request_id=%s bridge=%s model=%s status=%d code=%s wait_ms=%d exec_ms=%d total_ms=%d inflight=%d/%d",
-			id, active.BridgeKind, active.Model, status, code, waitDur.Milliseconds(), execDur.Milliseconds(), time.Since(admittedAt).Milliseconds(), s.admitted.Load(), limit)
-		writeError(w, code, status)
+		log.Printf("completion bridge request_id=%s bridge=%s model=%s status=%d code=%s wait_ms=%d exec_ms=%d total_ms=%d inflight=%d/%d request_bytes=%d",
+			id, active.BridgeKind, active.Model, status, code, waitDur.Milliseconds(), execDur.Milliseconds(), time.Since(admittedAt).Milliseconds(), s.admitted.Load(), limit, len(raw))
+		// Preserve the request reference across Cognee's error-text scrubber.
+		if len(id) != 32 {
+			writeError(w, code, status)
+			return
+		}
+		parts := make([]string, 0, 8)
+		for start := 0; start < len(id); start += 4 {
+			parts = append(parts, id[start:start+4])
+		}
+		ref := strings.Join(parts, ".")
+		w.Header().Set("X-Memlane-Bridge-Request-Id", id)
+		receipt := "memlane-bridge " + code + " ref:" + ref
+		w.Header().Set("X-Memlane-Bridge-Receipt", receipt)
+		writeJSON(w, status, map[string]any{"error": map[string]string{
+			"code": code, "message": receipt, "type": "completion_error",
+		}})
 		return
 	}
-	log.Printf("completion bridge request_id=%s bridge=%s model=%s status=200 code=ok wait_ms=%d exec_ms=%d total_ms=%d inflight=%d/%d",
-		id, active.BridgeKind, active.Model, waitDur.Milliseconds(), execDur.Milliseconds(), time.Since(admittedAt).Milliseconds(), s.admitted.Load(), limit)
+	log.Printf("completion bridge request_id=%s bridge=%s model=%s status=200 code=ok wait_ms=%d exec_ms=%d total_ms=%d inflight=%d/%d request_bytes=%d",
+		id, active.BridgeKind, active.Model, waitDur.Milliseconds(), execDur.Milliseconds(), time.Since(admittedAt).Milliseconds(), s.admitted.Load(), limit, len(raw))
 	writeJSON(w, 200, map[string]any{"id": "chatcmpl-" + id, "object": "chat.completion", "created": time.Now().Unix(), "model": active.Model,
 		"choices": []any{map[string]any{"index": 0, "message": bridge.Message{Role: "assistant", Content: content}, "finish_reason": "stop"}}})
 }

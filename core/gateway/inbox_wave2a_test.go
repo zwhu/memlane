@@ -165,7 +165,13 @@ func TestInboxRestartRecoveryAndSessionFlushFailureRetry(t *testing.T) {
 		t.Fatalf("session-end = %+v", endResp)
 	}
 	fake.mu.Lock()
-	fake.extractErr = errors.New("llm summary parse failure")
+	const bridgeID = "0123abcd1234abcd0123abcd1234abcd"
+	fake.extractErr = &engine.EngineError{
+		StatusCode: http.StatusBadGateway,
+		Code:       "codex_event_unrecognized",
+		Message:    "bridge_request_id=" + bridgeID,
+		Err:        engine.ErrUnavailable,
+	}
 	fake.mu.Unlock()
 	worked, err = s.Inbox().ProcessOnce(ctx)
 	must(t, err)
@@ -181,6 +187,15 @@ func TestInboxRestartRecoveryAndSessionFlushFailureRetry(t *testing.T) {
 		t.Fatalf("summary did not expose the failed batch for both QA and evidence: %+v", summary)
 	}
 
+	failedAttempt := fake.extract[len(fake.extract)-1].AttemptID
+	ingestsBeforeRetry := len(fake.ingest)
+	for _, item := range summary.RecentFailures {
+		if item.ExtractAttemptID != failedAttempt || item.ExtractFailedPhase != "claimed" ||
+			item.ErrorCode != "codex_event_unrecognized" || !strings.Contains(item.LastError, bridgeID) ||
+			!strings.Contains(item.Summary, "原文已保存在本机") {
+			t.Fatalf("failure evidence does not match its attempt and confirmed save: %+v", item)
+		}
+	}
 	fake.mu.Lock()
 	fake.extractErr = nil
 	fake.mu.Unlock()
@@ -188,10 +203,14 @@ func TestInboxRestartRecoveryAndSessionFlushFailureRetry(t *testing.T) {
 	if retryResp["retried_count"] != float64(1) {
 		t.Fatalf("retryResp = %+v, want retried_count=1", retryResp)
 	}
-	worked, err = s.Inbox().ProcessOnce(ctx)
-	must(t, err)
-	if !worked {
-		t.Fatal("expected retried flush job to succeed")
+	repeated := decodeResponse[map[string]any](t, manage(t, s, "POST", "/api/projects/p/retry", "", http.StatusOK))
+	if repeated["retried_count"] != float64(0) {
+		t.Fatalf("repeated retry enqueued the same attempt: %+v", repeated)
+	}
+	s.Inbox().Start(ctx)
+	must(t, s.Inbox().Stop(stopCtx))
+	if len(fake.ingest) != ingestsBeforeRetry || fake.extract[len(fake.extract)-1].AttemptID == failedAttempt {
+		t.Fatalf("retry duplicated ingestion or used an old attempt: %+v", fake.calls)
 	}
 	summaryAfter, err := s.Inbox().Summary(ctx, "p")
 	must(t, err)
@@ -746,7 +765,7 @@ func TestInboxHTTP500AndOfficialExtractFailedMarkFailedInsteadOfInfiniteRetry(t 
 	}
 
 	// 2. HTTP 503 official_extract_failed must also mark item failed (not pause/requeue forever)
-	// and classify as engine_internal_error rather than unavailable.
+	// and display the reason as unrecorded.
 	id503Extract := enqueueQA("m-503-extract")
 	fake.mu.Lock()
 	fake.extractErr = &engine.EngineError{
@@ -772,7 +791,7 @@ func TestInboxHTTP500AndOfficialExtractFailedMarkFailedInsteadOfInfiniteRetry(t 
 	for _, f := range summary503.RecentFailures {
 		if f.ID == id503Extract {
 			found503 = true
-			if f.ErrorCode != "engine_internal_error" || strings.Contains(f.Summary, "暂时无法连接") {
+			if f.ErrorCode != "official_extract_failed" || !strings.Contains(f.Summary, "原因未记录") {
 				t.Fatalf("503 official_extract_failed misclassified: %+v", f)
 			}
 		}

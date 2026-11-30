@@ -104,6 +104,8 @@ func (p *piRPC) call(ctx context.Context, command string, fields map[string]any)
 		return object(row["data"]), nil
 	case "extension_ui_request":
 		return nil, fault("pi_interactive_request_rejected")
+	case "compaction_start", "compaction_end":
+		return nil, fault("pi_auto_compaction_unexpected")
 	default:
 		return nil, fault("pi_unexpected_startup_event")
 	}
@@ -115,6 +117,9 @@ func (p *piRPC) checkState(ctx context.Context, opts ExecOptions) error {
 		return err
 	}
 	model := object(row["model"])
+	if row["autoCompactionEnabled"] != false || row["isCompacting"] == true {
+		return fault("pi_auto_compaction_unexpected")
+	}
 	pending, exists := row["pendingMessageCount"]
 	if model["provider"] != opts.BridgeProvider || model["id"] != opts.Model ||
 		row["isStreaming"] != false || row["isCompacting"] != false || exists && !equalJSON(pending, 0) {
@@ -279,6 +284,8 @@ func (p *piRPC) finish(ctx context.Context, id string) (string, error) {
 			}
 			return final, nil
 		case "agent_start", "turn_start", "turn_end", "message_start", "message_update":
+		case "compaction_start", "compaction_end":
+			return "", fault("pi_auto_compaction_unexpected")
 		default:
 			if kind == "extension_ui_request" || kind == "error" || strings.HasPrefix(kind, "tool_") ||
 				strings.HasPrefix(kind, "auto_") || strings.HasPrefix(kind, "summarization_") {

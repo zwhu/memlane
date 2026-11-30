@@ -50,3 +50,15 @@ func (e *EngineError) Error() string {
 }
 
 func (e *EngineError) Unwrap() error { return e.Err }
+
+// IsBridgeExtractionFailure reports which terminal bridge codes may leave the
+// runner's extraction route with a request reference.
+func IsBridgeExtractionFailure(code string) bool {
+	switch code {
+	case "antigravity_authentication_required", "antigravity_schema_failed", "antigravity_timeout", "antigravity_tool_rejected", "antigravity_tools_not_isolated",
+		"codex_authentication_required", "codex_context_exceeded", "codex_event_unrecognized", "codex_model_or_permissions_changed", "codex_process_cleanup_unknown", "codex_schema_failed", "codex_timeout", "codex_tool_or_rpc_rejected", "codex_unexpected_tool_execution",
+		"pi_auto_compaction_unexpected", "pi_event_unrecognized", "pi_schema_failed", "pi_timeout", "pi_tool_or_retry_rejected", "pi_tool_rejected", "traex_tools_not_isolated":
+		return true
+	}
+	return false
+}

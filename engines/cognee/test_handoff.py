@@ -243,6 +243,17 @@ class CapacityTests(unittest.IsolatedAsyncioTestCase):
         gate.release(stuck)
         self.assertEqual(gate.active, 0)
 
+    async def test_managed_loopback_bypasses_ambient_proxies(self):
+        import litellm
+        from engines.cognee.http_policy import generation_http_policy
+
+        with patch.dict(os.environ, {'ALL_PROXY': 'http://proxy.invalid:9090'}, clear=True):
+            async with generation_http_policy(endpoint='http://127.0.0.1:7777/v1'):
+                for client in (litellm.aclient_session, litellm.client_session):
+                    for endpoint in ('http://127.0.0.1:7777/v1', 'http://[::1]:7777/v1'):
+                        self.assertIs(client._transport_for_url(httpx.URL(endpoint)), client._transport)
+                    self.assertIsNot(client._transport_for_url(httpx.URL('https://provider.invalid/v1')), client._transport)
+
     async def test_wait_timeout_strictly_below_single_llm_request_timeout(self):
         import openai
         from engines.cognee.capacity import DEFAULT_CONCURRENCY_LIMIT, DEFAULT_WAIT_TIMEOUT, SINGLE_LLM_REQUEST_TIMEOUT

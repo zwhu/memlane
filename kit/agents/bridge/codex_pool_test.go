@@ -453,7 +453,7 @@ func TestCodexPoolReuseSingleInitializeAndMultiTurn(t *testing.T) {
 					structured = false
 				}
 				req := makeTaggedRequest(t, "model-1", fmt.Sprintf("sys-%d", i), prompt, structured)
-				out, err := Execute(context.Background(), callOpts, req)
+				out, err := executeCodexWithPool(context.Background(), callOpts, req, defaultCodexPool)
 				if err != nil {
 					t.Fatalf("turn %d failed: %v", i, err)
 				}
@@ -824,7 +824,7 @@ func TestCodexPoolFingerprintInvalidationAndEviction(t *testing.T) {
 			CloseAllPools()
 			opts, logPath, _, _ := poolCLIOptions(t, tc.kind, "normal")
 
-			if _, err := Execute(context.Background(), opts, makeTaggedRequest(t, opts.Model, "s1", "before", false)); err != nil {
+			if _, err := executeCodexWithPool(context.Background(), opts, makeTaggedRequest(t, opts.Model, "s1", "before", false), defaultCodexPool); err != nil {
 				t.Fatalf("before mutation failed: %v", err)
 			}
 			events1 := readPoolEvents(t, logPath)
@@ -833,7 +833,7 @@ func TestCodexPoolFingerprintInvalidationAndEviction(t *testing.T) {
 
 			tc.mutate(t, &opts)
 
-			if _, err := Execute(context.Background(), opts, makeTaggedRequest(t, opts.Model, "s2", "after", false)); err != nil {
+			if _, err := executeCodexWithPool(context.Background(), opts, makeTaggedRequest(t, opts.Model, "s2", "after", false), defaultCodexPool); err != nil {
 				t.Fatalf("after mutation failed: %v", err)
 			}
 			events2 := readPoolEvents(t, logPath)

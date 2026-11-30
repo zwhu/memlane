@@ -1,10 +1,12 @@
 """Loopback-only internal v1 transport and pinned Cognee SDK adapter."""
 import asyncio
+from bisect import bisect_right
 from collections import OrderedDict
 from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from datetime import date
 import hashlib, hmac, json, logging, os, re
-from typing import Any, Literal, Protocol
+from typing import Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
@@ -22,6 +24,42 @@ _EXTRACT_PROGRESS = {}
 _SUPERSEDED_TAG_RE = re.compile(r'\[superseded(?:;|\])', re.IGNORECASE)
 _SEARCH_MODES = ['hybrid', 'graph', 'chunks', 'code']
 _HYBRID_EXTERNAL_METADATA_KEYS = ('kind', 'memlane_kind', 'lesson_type', 'state_key', 'category', 'common_category', 'session_id', 'session_date', 'node_set')
+_BRIDGE_REPLY = re.compile(r'\bmemlane-bridge ([a-z0-9_]+) ref:((?:[a-f0-9]{4}\.){7}[a-f0-9]{4})\b')
+_EXTRACT_BRIDGE_REPLIES = ContextVar('extract_bridge_replies', default=None)
+
+
+async def observe_extraction_bridge_reply(response):
+    observation = _EXTRACT_BRIDGE_REPLIES.get()
+    if (observation and response.is_error and str(response.request.url) == observation[0]
+            and len(observation[1]) < 1024):
+        if receipt := _BRIDGE_REPLY.fullmatch(response.headers.get('X-Memlane-Bridge-Receipt', '')):
+            observation[1].add(receipt.groups())
+
+
+def _extract_failure(stages=(), error=None, run=None):
+    from .probe import failure
+    failed = [stage for stage in stages if getattr(stage, 'status', None) == 'errored']
+    unknown = PolicyError('official_extract_failed', 503)
+    stage = next(iter(failed), None)
+    ambiguous = len(failed) > 1 or (getattr(stage, 'counts', None) or {}).get('sessions_failed', 0) > 1
+    if stage is not None and not ambiguous:
+        error, run = error or getattr(stage, 'exception', None), getattr(stage, 'run', None)
+    observation = _EXTRACT_BRIDGE_REPLIES.get()
+    if observation and not ambiguous:
+        evidence = ' '.join(str(item)[:4096] for item in (error, getattr(stage, 'error', None), getattr(run, 'error_message', None)))
+        confirmed = observation[1].intersection(_BRIDGE_REPLY.findall(evidence))
+        if len(confirmed) == 1:
+            code, reference = confirmed.pop()
+            return PolicyError(code, 502, bridge_request_id=reference.replace('.', ''))
+    rules = cognee_adapter_rules()
+    if error is not None:
+        _, code = failure(error, structured=True)
+        if status := rules['improve_provider_error_statuses'].get(code):
+            return PolicyError(code, status)
+    classified = rules['improve_stage_errors'].get(getattr(run, 'error_class', None))
+    return PolicyError(*classified) if classified else unknown
+
+
 class Scope(BaseModel):
     dataset_id: str; user_id: str | None = None
 class SourceMeta(BaseModel):
@@ -57,18 +95,6 @@ class SessionCacheDelete(BaseModel):
 
 class ToolGraphPreview(BaseModel):
     scope: Scope; session_ids: list[str] = Field(default_factory=list); reviewed_scope: list[ToolGraphTraceScope] = Field(default_factory=list)
-class EngineBackend(Protocol):
-    async def ingest(self, payload: Ingest, content: str | dict) -> dict: ...
-    async def extract(self, payload: Extract) -> dict: ...
-    async def search(self, payload: Search, limit: int) -> list[dict] | dict: ...
-    async def list_items(self, scope: Scope, limit: int, offset: int) -> list[dict]: ...
-    async def get_item(self, scope: Scope, item_id: str) -> dict: ...
-    async def delete_item(self, scope: Scope, item_id: str) -> dict: ...
-    async def graph(self, dataset_id: str, filter_text: str | None) -> dict: ...
-    async def preview_tool_graph(self, payload: ToolGraphPreview) -> dict: ...
-    async def ensure_dataset(self, name: str) -> dict: ...
-    async def index_code(self, payload: CodeIndex) -> dict: ...
-
 def _uuid(value):
     try:
         return UUID(value)
@@ -233,25 +259,31 @@ class CogneeBackend:
         return {'entry_id': str(result.entry_id), 'document_id': None}
 
     @classmethod
+    def _watermark_manager(cls, user):
+        uid, manager = cls._session_manager_for(user)
+        if not callable(getattr(manager, 'get_session_context_entries', None)):
+            raise RuntimeError('session context manager unavailable')
+        return uid, manager
+
+    @staticmethod
+    async def _distillable_entry_ids(manager, uid, session):
+        from cognee.infrastructure.session.session_context_builder import coerce_active_context_entries
+        from cognee.modules.session_distillation.distill import is_entry_distillable
+        rows = await manager.get_session_context_entries(user_id=uid, session_id=session, raise_on_error=True)
+        return {entry.id for entry in coerce_active_context_entries(rows) if is_entry_distillable(entry)}
+
+    @classmethod
     async def _snapshot_session_targets(cls, user, sessions: list[str]) -> tuple[dict[str, int], dict[str, set[str]], set[str]]:
-        if not sessions:
-            return {}, {}, set()
         try:
-            uid, sm = cls._session_manager_for(user)
+            uid, sm = cls._watermark_manager(user)
         except Exception as err:
             logger.warning('session manager unavailable while snapshotting %s: %s', sessions, err)
             return {}, {}, set(sessions)
-        if sm is None or not callable(getattr(sm, 'get_session_context_entries', None)):
-            logger.warning('session manager unavailable while snapshotting %s', sessions)
-            return {}, {}, set(sessions)
-        from cognee.infrastructure.session.session_context_builder import coerce_active_context_entries
-        from cognee.modules.session_distillation.distill import is_entry_distillable
         qa_targets, pre_distill_ids, read_errors = {}, {}, set()
         for sid in sessions:
             try:
                 qa_targets[sid] = len(await sm.get_session(user_id=uid, session_id=sid, formatted=False) or [])
-                ctx_rows = await sm.get_session_context_entries(user_id=uid, session_id=sid, raise_on_error=True)
-                pre_distill_ids[sid] = {e.id for e in coerce_active_context_entries(ctx_rows) if is_entry_distillable(e)}
+                pre_distill_ids[sid] = await cls._distillable_entry_ids(sm, uid, sid)
             except Exception as err:
                 read_errors.add(sid)
                 logger.warning('failed to snapshot session targets for %s: %s', sid, err)
@@ -260,22 +292,15 @@ class CogneeBackend:
     @classmethod
     async def _verify_session_watermarks(cls, user, dataset, sessions: list[str], qa_targets: dict[str, int],
                                          pre_distill_ids: dict[str, set[str]], read_errors: set[str], stages) -> None:
-        if not sessions:
-            return
         if read_errors:
             logger.warning('session snapshot read failed dataset=%s sessions=%s', dataset, sorted(read_errors))
             raise PolicyError('official_extract_failed', 503)
         try:
-            uid, sm = cls._session_manager_for(user)
+            uid, sm = cls._watermark_manager(user)
         except Exception as err:
             logger.warning('session manager unavailable while verifying watermarks for %s: %s', dataset, err)
             raise PolicyError('official_extract_failed', 503) from None
-        if sm is None or not callable(getattr(sm, 'get_session_context_entries', None)):
-            logger.warning('session manager unavailable while verifying watermarks for %s', dataset)
-            raise PolicyError('official_extract_failed', 503)
         from cognee.infrastructure.session.session_persist_watermark import SESSION_PERSIST_WATERMARK, get_distilled_entry_ids
-        from cognee.infrastructure.session.session_context_builder import coerce_active_context_entries
-        from cognee.modules.session_distillation.distill import is_entry_distillable
         by_name = {getattr(st, 'stage', ''): st for st in (stages or [])}
         qa_skipped = getattr(by_name.get('persist_session_qa'), 'status', None) == 'skipped'
         distill_skipped = getattr(by_name.get('distill_sessions'), 'status', None) == 'skipped'
@@ -286,8 +311,7 @@ class CogneeBackend:
                         logger.warning('session persist watermark incomplete dataset=%s session=%s persisted=%d expected=%d', dataset, sid, persisted, expected)
                         raise PolicyError('official_extract_failed', 503)
                 if not distill_skipped:
-                    post_rows = await sm.get_session_context_entries(user_id=uid, session_id=sid, raise_on_error=True)
-                    post_ids = {e.id for e in coerce_active_context_entries(post_rows) if is_entry_distillable(e)}
+                    post_ids = await cls._distillable_entry_ids(sm, uid, sid)
                     if expected_ids := (pre_distill_ids.get(sid, set()) | post_ids):
                         distilled = await get_distilled_entry_ids(sm, uid, sid, dataset)
                         if not expected_ids.issubset(distilled):
@@ -300,26 +324,23 @@ class CogneeBackend:
                 raise PolicyError('official_extract_failed', 503) from None
 
     @staticmethod
-    async def _run_improve(improve_fn, **kwargs):
+    async def _run_official_extraction(improve_fn, **kwargs):
         from cognee.exceptions import CogneeApiError
-        from .probe import failure
         try:
             return await improve_fn(**kwargs)
-        except (asyncio.CancelledError, PolicyError):
+        except PolicyError:
             raise
         except Exception as exc:
-            _, code = failure(exc, structured=True)
-            statuses = cognee_adapter_rules()['improve_provider_error_statuses']
-            if code in statuses:
-                raise PolicyError(code, statuses[code]) from None
-            if isinstance(exc, CogneeApiError):
-                status = exc.status_code
-                if status in (401, 403, 404, 422):
-                    code = {401: 'dataset_access_required', 403: 'dataset_access_required',
-                            404: 'dataset_not_provisioned', 422: 'invalid_extract_request'}[status]
-                    raise PolicyError(code, status) from None
-            if isinstance(exc, CogneeApiError) or getattr(exc, 'improve_result', None) is not None:
-                raise PolicyError('official_extract_failed', 503) from None
+            partial = getattr(exc, 'improve_result', None)
+            classified = _extract_failure(getattr(partial, 'stages', None) or (), error=exc)
+            if classified.code != 'official_extract_failed':
+                raise classified from None
+            statuses = {401: 'dataset_access_required', 403: 'dataset_access_required',
+                        404: 'dataset_not_provisioned', 422: 'invalid_extract_request'}
+            if isinstance(exc, CogneeApiError) and (code := statuses.get(exc.status_code)):
+                raise PolicyError(code, exc.status_code) from None
+            if isinstance(exc, CogneeApiError) or partial is not None:
+                raise classified from None
             raise
 
     @classmethod
@@ -351,8 +372,7 @@ class CogneeBackend:
         return []
     @asynccontextmanager
     async def _extract_slot(self, dataset, payload):
-        attempt = getattr(payload, 'attempt_id', None)
-        if attempt:
+        if attempt := payload.attempt_id:
             _EXTRACT_PROGRESS[attempt] = 'engine_waiting'
         async with self._dataset_lock(dataset):
             if attempt:
@@ -369,31 +389,10 @@ class CogneeBackend:
 
     async def extract(self, payload):
         from cognee import cognify, improve
-        from cognee.modules.pipelines.models import PipelineRunErrored
-        if payload.mode == 'conflict_review':
-            user, dataset = await self._dataset(payload.scope, 'write', allow_provision=False)
-            async with self._extract_slot(dataset, payload):
-                result = await self._run_improve(
-                    improve, dataset=dataset, user=user, session_ids=None, run_in_background=False,
-                    review_conflicts=True, build_global_context_index=False,
-                )
-                stages = result.stages or []
-                review_stage = next((st for st in stages if getattr(st, 'stage', None) == 'review_conflicts'), None)
-                review_counts = getattr(review_stage, 'counts', None) or {}
-                if (result.status in ('errored', 'skipped')
-                        or any(getattr(st, 'status', None) == 'errored' for st in stages)
-                        or review_stage is None
-                        or getattr(review_stage, 'status', None) not in ('completed', 'already_completed')
-                        or int(review_counts.get('entities_failed') or 0) > 0):
-                    raise PolicyError('official_extract_failed', 503)
-                runs = [str(st.run.pipeline_run_id) for st in stages if getattr(st, 'run', None) is not None and getattr(st.run, 'pipeline_run_id', None)]
-                return {'touched_doc_ids': [], 'pipeline_run_id': runs[0] if runs else None}
-        targets = payload.doc_ids if payload.mode == 'documents' else payload.session_ids
-        if not targets:
-            await self._dataset(payload.scope, 'write', allow_provision=False)
-            return {'touched_doc_ids': [], 'pipeline_run_id': None}
-        targets = list(dict.fromkeys(targets))
-        if payload.mode == 'tool_graph':
+        from cognee.modules.pipelines.models.PipelineRunInfo import get_errored_run_info
+        review = payload.mode == 'conflict_review'
+        targets = list(dict.fromkeys((payload.doc_ids if payload.mode == 'documents' else payload.session_ids) or ()))
+        if payload.mode == 'tool_graph' and targets:
             async with self._extract_slot(_uuid(payload.scope.dataset_id), payload):
                 user, dataset = await self._dataset(payload.scope, 'write', allow_provision=True)
                 scope = None if payload.tool_graph_scope is None else {
@@ -402,35 +401,43 @@ class CogneeBackend:
                 if scope is not None and scope.keys() != set(targets):
                     raise PolicyError('tool_graph_source_changed', 409)
                 return await run_tool_graph_pipeline(user, dataset, targets, scope, self._session_lock)
-        user, dataset = await self._dataset(payload.scope, 'write', allow_provision=payload.mode != 'documents')
+        user, dataset = await self._dataset(payload.scope, 'write', allow_provision=bool(targets and payload.mode == 'sessions'))
+        if not targets and not review:
+            return {'touched_doc_ids': [], 'pipeline_run_id': None}
         async with self._extract_slot(dataset, payload):
             if payload.mode == 'documents':
                 for document_id in targets:
                     if await self._find_data(user, dataset, document_id) is None:
                         raise PolicyError('item_not_found', 404)
-                result = await cognify(datasets=[dataset], user=user, data_per_batch=1, run_in_background=False)
+                result = await self._run_official_extraction(cognify, datasets=[dataset], user=user, data_per_batch=1, run_in_background=False)
                 completed = list(result.values()) if isinstance(result, dict) else [result]
-                if any(isinstance(run, PipelineRunErrored) for run in completed):
-                    raise PolicyError('official_extract_failed', 503)
-                touched = list(dict.fromkeys(str(doc) for run in completed for doc in (run.data_ids or [])))
-                return {'touched_doc_ids': touched, 'pipeline_run_id': str(completed[0].pipeline_run_id) if completed else None}
-            expected_entries = getattr(payload, 'expected_entry_ids', None)
+                if failed := get_errored_run_info(result):
+                    raise _extract_failure(run=failed)
+                return {'touched_doc_ids': list(dict.fromkeys(str(doc) for run in completed for doc in (run.data_ids or []))),
+                        'pipeline_run_id': str(completed[0].pipeline_run_id) if completed else None}
+            expected_entries = None if review else getattr(payload, 'expected_entry_ids', None)
             before, missing = await self._session_evidence_ids(user, targets, expected_entries) if expected_entries else (None, ())
             if missing:
                 raise PolicyError('session_materials_expired', 409)
-            qa_targets, pre_distill_ids, read_errors = await self._snapshot_session_targets(user, targets)
-            result = await self._run_improve(
-                improve, dataset=dataset, user=user, session_ids=targets,
-                run_in_background=False, review_conflicts=False,
+            snapshot = await self._snapshot_session_targets(user, targets) if not review else None
+            options = {'build_global_context_index': False} if review else {}
+            result = await self._run_official_extraction(
+                improve, dataset=dataset, user=user, session_ids=None if review else targets,
+                run_in_background=False, review_conflicts=review, **options,
             )
             stages = result.stages or []
             if result.status == 'errored' or any(getattr(st, 'status', None) == 'errored' for st in stages):
-                reasons = cognee_adapter_rules()['improve_stage_errors']
-                for stage in stages:
-                    if classified := reasons.get(getattr(getattr(stage, 'run', None), 'error_class', None)):
-                        raise PolicyError(*classified)
-                raise PolicyError('official_extract_failed', 503)
-            await self._verify_session_watermarks(user, dataset, targets, qa_targets, pre_distill_ids, read_errors, stages)
+                raise _extract_failure(stages)
+            if review:
+                stage = next((stage for stage in stages if getattr(stage, 'stage', None) == 'review_conflicts'), None)
+                counts = getattr(stage, 'counts', None) or {}
+                if (result.status == 'skipped' or getattr(stage, 'status', None) not in ('completed', 'already_completed')
+                        or int(counts.get('entities_failed') or 0) > 0):
+                    raise PolicyError('official_extract_failed', 503)
+                run_id = next((str(stage.run.pipeline_run_id) for stage in stages
+                               if getattr(getattr(stage, 'run', None), 'pipeline_run_id', None)), None)
+                return {'touched_doc_ids': [], 'pipeline_run_id': run_id}
+            await self._verify_session_watermarks(user, dataset, targets, *snapshot, stages)
             runs = [stage.run for stage in stages if stage.run is not None]
             touched = list(targets) if result.status == 'completed' else []
             touched.extend(str(doc) for run in runs for doc in (getattr(run, 'data_ids', None) or []))
@@ -537,16 +544,15 @@ class CogneeBackend:
         (nodes_data, edges_data), _ = await fetch_visualization_data(
             user=user, dataset=dataset, query=(filter_text or '').strip() or None,
             max_nodes=500, include_session_events=False)
-        raw_by_id: dict[str, dict] = {}
+        raw_by_id, nodes_by_id = {}, {}
         for nid, props in nodes_data:
             if isinstance(props, dict):
                 raw_by_id.setdefault(str(nid), props)
         nodes, links = compact_chunk(nodes_data, edges_data)
-        deduped, seen = [], set()
-        for n in nodes:
-            if n['id'] not in seen:
-                seen.add(n['id']); deduped.append(n)
-        links = [l for l in links if l['source'] in seen and l['target'] in seen]
+        for node in nodes:
+            nodes_by_id.setdefault(node['id'], node)
+        deduped = list(nodes_by_id.values())
+        links = [link for link in links if link['source'] in nodes_by_id and link['target'] in nodes_by_id]
         acc = CompactGraphAccumulator()
         acc.add(deduped, links)
         summary = acc.summary()
@@ -653,6 +659,12 @@ def _chunk_dict(chunk: Any) -> dict | None:
         return merged
     return raw
 
+def _read_json(value, fallback=None):
+    try:
+        return json.loads(value)
+    except ValueError:
+        return fallback
+
 def _chunk_to_hit(chunk: Any, dataset_str: str, kind_filter: str | None,
                   evidence_by_chunk: dict[str, dict] | None = None) -> tuple[dict | None, list[dict]]:
     item = _chunk_dict(chunk)
@@ -660,10 +672,7 @@ def _chunk_to_hit(chunk: Any, dataset_str: str, kind_filter: str | None,
         return None, []
     metadata = item.get('external_metadata')
     if isinstance(metadata, str):
-        try:
-            metadata = json.loads(metadata)
-        except ValueError:
-            metadata = None
+        metadata = _read_json(metadata)
     metadata = dict(metadata) if isinstance(metadata, dict) else dict(item.get('metadata') or {})
     if not metadata.get('node_set') and (belongs := _clean_strings(item.get('belongs_to_set'))):
         metadata['node_set'] = belongs
@@ -710,10 +719,7 @@ def _read_conflict_marks(attrs: dict) -> list[dict]:
     if marks is None:
         marks = attrs.get('conflict_marks_json')
     if isinstance(marks, str):
-        try:
-            marks = json.loads(marks)
-        except ValueError:
-            return []
+        marks = _read_json(marks)
     return [mark for mark in marks if isinstance(mark, dict)] if isinstance(marks, list) else []
 
 def _edge_is_superseded(attrs: dict, text: str) -> bool:
@@ -955,36 +961,25 @@ def _capture_marker(payload, content_hash):
 
 def _extract_capture_marker(raw) -> dict | None:
     if isinstance(raw, str) and raw.startswith('{'):
-        try:
-            raw = json.loads(raw)
-        except ValueError:
-            return None
+        raw = _read_json(raw)
     marker = raw.get('_memlane_capture') if isinstance(raw, dict) else None
     return marker if isinstance(marker, dict) else None
 
 def _embed_trace_marker(existing, marker: dict) -> str:
     if isinstance(existing, str) and (text := existing.strip()):
-        if isinstance(parsed := _extract_capture_marker(text), dict) and parsed == marker and len(text) <= 1000:
+        if _extract_capture_marker(text) == marker and len(text) <= 1000:
             return text
-        if len(encoded := _json({'_memlane_capture': marker, 'text': text})) <= 1000:
-            return encoded
-        lo, hi, best = 1, len(text), ''
-        while lo <= hi:
-            mid = (lo + hi) // 2
-            cand = _json({'_memlane_capture': marker, 'text': text[:mid]})
-            if len(cand) <= 1000:
-                best, lo = cand, mid + 1
-            else:
-                hi = mid - 1
-        if best:
-            return best
+
+        def encode(length):
+            return _json({'_memlane_capture': marker, 'text': text[:length]})
+
+        kept = bisect_right(range(len(text) + 1), 1000, key=lambda length: len(encode(length))) - 1
+        if kept > 0:
+            return encode(kept)
     return _json({'_memlane_capture': marker})
 def _normalize_qa_context(context):
     if isinstance(context, str):
-        try:
-            context = json.loads(context)
-        except ValueError:
-            context = {'text': context}
+        context = _read_json(context, {'text': context})
     return context if isinstance(context, dict) else ({} if context is None else {'text': context})
 def _capture_content(payload, content_hash):
     if payload.kind == 'document':
@@ -1020,10 +1015,7 @@ def _classify_internal_error(exc: BaseException) -> str:
         parts.append(f'{type(cur).__name__}: {cur}')
         cur = cur.__cause__ if cur.__cause__ is not None else cur.__context__
     lower = '\n'.join(parts).lower()
-    for category, markers in _INTERNAL_ERROR_RULES:
-        if any(marker in lower for marker in markers):
-            return category
-    return ''
+    return next((category for category, markers in _INTERNAL_ERROR_RULES if any(marker in lower for marker in markers)), '')
 
 class _InternalRoute(APIRoute):
     def get_route_handler(self):
@@ -1038,7 +1030,7 @@ class _InternalRoute(APIRoute):
                 category = _classify_internal_error(exc)
                 return JSONResponse({'detail': 'engine_internal_error', 'category': category} if category else {'detail': 'engine_internal_error'}, status_code=500)
         return handler
-def install_engine_api(app, *, handoff, store_path, token=None, token_file=None, backend: EngineBackend | None = None):
+def install_engine_api(app, *, handoff, store_path, token=None, token_file=None, backend=None):
     if token is None and token_file is not None:
         token = read_secret(token_file)
     if not isinstance(token, str) or not re.fullmatch(r'[A-Za-z0-9._~+/-]+=*', token):
@@ -1052,7 +1044,10 @@ def install_engine_api(app, *, handoff, store_path, token=None, token_file=None,
             raise HTTPException(403, 'internal_bearer_invalid')
     @app.exception_handler(PolicyError)
     async def policy_error(_request, error):
-        return JSONResponse({'detail': error.code}, status_code=error.status)
+        body = {'detail': error.code}
+        if error.bridge_request_id:
+            body['bridge_request_id'] = error.bridge_request_id
+        return JSONResponse(body, status_code=error.status)
     router = APIRouter(prefix='/internal/v1', dependencies=[Depends(authorize)], route_class=_InternalRoute)
     @router.get('/health')
     async def health():
@@ -1101,11 +1096,15 @@ def install_engine_api(app, *, handoff, store_path, token=None, token_file=None,
     @router.post('/extract')
     async def extract(request: Request, payload: Extract):
         handoff.verify_expected_digest(payload.expected_model_digest)
+        endpoint = handoff.environment.get('LLM_ENDPOINT', '').rstrip('/')
+        bridge = handoff.profile.get('mode') == 'agent_bridge' and re.match(r'^http://(?:127\.0\.0\.1|\[::1\]):[0-9]+/', endpoint)
+        observation = _EXTRACT_BRIDGE_REPLIES.set((endpoint + '/chat/completions', set()) if bridge else None)
         try:
             with scoped_output_language(payload.output_language):
                 result = await _run_cancellable(request, backend.extract(payload))
             return {**result, 'ok': True, 'model_digest': payload.expected_model_digest}
         finally:
+            _EXTRACT_BRIDGE_REPLIES.reset(observation)
             _EXTRACT_PROGRESS.pop(payload.attempt_id, None)
     @router.get('/extract/progress/{attempt_id}')
     async def extract_progress(attempt_id: str):

@@ -58,8 +58,10 @@ type ParsedRequest struct {
 	Sampling                        SamplingParams
 }
 type TraceEvent struct {
-	RequestID, BridgeKind, Event, Code string
-	WillRetry                          bool
+	RequestID, BridgeKind, Event, Code                         string
+	WillRetry                                                  bool
+	Method, ItemType                                           string
+	LastInputTokens, ModelContextWindow, AutoCompactTokenLimit string
 }
 type ExecOptions struct {
 	RequestID, BridgeKind, Executable, LauncherDir, AuthHome, Model, BridgeProvider string

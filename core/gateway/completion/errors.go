@@ -43,6 +43,7 @@ func safeCode(code string) bool {
 		"codex_connection_failed",
 		"codex_context_exceeded",
 		"codex_event_identity_invalid",
+		"codex_event_unrecognized",
 		"codex_isolation_failed",
 		"codex_messages_invalid",
 		"codex_model_failed",
@@ -73,6 +74,7 @@ func safeCode(code string) bool {
 		"generation_bridge_authentication_required",
 		"generation_bridge_changed_revalidate",
 		"invalid_request",
+		"pi_auto_compaction_unexpected",
 		"pi_cancelled",
 		"pi_command_credential_unsupported",
 		"pi_event_unrecognized",
@@ -98,6 +100,7 @@ func safeCode(code string) bool {
 		"pi_transport_invalid",
 		"pi_unexpected_startup_event",
 		"request_body_too_large",
+		"traex_tools_not_isolated",
 		"unsupported_generation_bridge":
 		return true
 	default:
