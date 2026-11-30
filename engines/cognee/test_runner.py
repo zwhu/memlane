@@ -90,7 +90,7 @@ class SourceTests(unittest.TestCase):
         with self.assertRaisesRegex(PolicyError, 'private_credential_required'):
             read_secret(path)
 
-    def test_configure_store_disables_session_ttl(self):
+    def test_configure_store_uses_official_session_ttl(self):
         store_root = self.root / 'store'
         store_root.mkdir(mode=0o700)
         with patch.dict(os.environ, {'SESSION_TTL_SECONDS': '604800', 'KUZU_MAX_DB_SIZE': '1024'}, clear=False):
@@ -99,13 +99,13 @@ class SourceTests(unittest.TestCase):
             runner._configure_store({}, store_root)
             self.assertEqual(os.environ['CACHE_BACKEND'], 'sqlite')
             self.assertEqual(os.environ['CACHING'], 'true')
-            self.assertEqual(os.environ['SESSION_TTL_SECONDS'], '0')
+            self.assertNotIn('SESSION_TTL_SECONDS', os.environ)
             self.assertEqual(os.environ['IMPROVE_AUTO_ENABLED'], 'false')
             self.assertGreaterEqual(int(os.environ['KUZU_MAX_DB_SIZE']), 1 << 40)
             from cognee.infrastructure.databases.cache.config import CacheConfig
             from cognee.modules.improve.config import ImproveConfig
 
-            self.assertEqual(CacheConfig().session_ttl_seconds, 0)
+            self.assertEqual(CacheConfig().session_ttl_seconds, 604800)
             self.assertFalse(ImproveConfig().auto_enabled)
 
     def test_configure_store_mirrors_embedding_max_tokens_to_completion_tokens(self):

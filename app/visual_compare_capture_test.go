@@ -109,6 +109,30 @@ func TestCaptureVisualCompareScreenshots(t *testing.T) {
 		ttPr := ui.NewTester(pr.View, 1200, 820)
 		save("project", ttPr, dark)
 
+		archive := projectUIFixture()
+		archive.SetAppearancePreferenceForTest(dark)
+		archive.kind = "原始记录"
+		archive.Config.ProjectControl = &ProjectControlConfig{}
+		panel := archive.state()
+		session := Session{ID: "archived", Dataset: "ds", Agent: "codex", User: "owner", ArchiveBacked: true}
+		history := SessionHistoryPage{Paging: true, SessionDetail: SessionDetail{Session: session, Count: 1,
+			QAs: []QA{{ArchiveID: "109", ID: "turn-1", Question: "怎样验证受理后原文仍可阅读？",
+				Answer: "从本地归档打开会话，核对问答、分页和来源。", ManualExtractState: "available"}},
+		}}
+		panel.Loaded = true
+		record, page := sessionItemFromHistoryPage(Item{Session: &session}, history)
+		panel.Items, panel.Selected, panel.SourcePage = []Item{record}, &record, page
+		tArchive := ui.NewTester(archive.View, 1200, 820)
+		save("session-archive", tArchive, dark)
+		if !tArchive.HasText("Memlane 本地归档") || !tArchive.HasText("提炼这条问答") {
+			t.Fatal("archived read surface is missing its source label or per-QA action")
+		}
+		archive.projectUI.DeleteTarget = panel.Selected
+		save("session-archive-clear-confirmation", tArchive, dark)
+		if !tArchive.HasText("清除会话原文？") || !tArchive.HasText("已生成的记忆会保留。") {
+			t.Fatal("archive clear confirmation is missing its scope")
+		}
+
 		// 3. Common knowledge 3-column
 		cm := commonUIFixture()
 		cm.SetAppearancePreferenceForTest(dark)

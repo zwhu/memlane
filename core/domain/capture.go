@@ -71,6 +71,7 @@ type SessionFlushJob struct {
 	ID, ProjectID, DatasetID, SessionID string
 	AttemptID                           string
 	EntryIDs                            []string
+	ToolEvidenceIDs                     []string
 	Status, LastError, LastErrorAt      string
 	Attempts                            int
 	RerunRequested                      bool
@@ -84,21 +85,32 @@ type CaptureLimits struct {
 	MaxPendingBytes int64
 }
 
+type CaptureArchiveInput struct {
+	EventAt, Title, DeliveryPurpose, PolicyVersion      string
+	ParentSessionID, SubagentRole, AuxiliaryKind        string
+	AuxiliaryTurnID, StopHash, AnswerHash, QuestionHash string
+	ExplicitManual                                      bool
+}
+
 type EnqueueCaptureInput struct {
 	Receipt         CaptureReceipt
 	Inbox           CaptureInboxItem
 	SessionBinding  *SessionBinding
 	SessionRelation *SessionRelation
+	Archive         *CaptureArchiveInput
 	Limits          CaptureLimits
 }
 
 type EnqueueCaptureResult struct {
-	Receipt        CaptureReceipt
-	InboxItem      CaptureInboxItem
-	HasInboxItem   bool
-	Deduplicated   bool
-	ClaimedInline  bool
-	NeedsInboxWake bool
+	Receipt         CaptureReceipt
+	InboxItem       CaptureInboxItem
+	HasInboxItem    bool
+	DeliveryPurpose string
+	ArchiveID       string
+	Deleted         bool
+	Deduplicated    bool
+	ClaimedInline   bool
+	NeedsInboxWake  bool
 }
 
 const receiptColumns = "capture_key,user_id,dataset_id,session_id,message_id,payload_sha256,kind,entry_id,baseline_count,receipt_status,receipt_updated_at"
@@ -248,12 +260,33 @@ func (s *Store) submitCapture(ctx context.Context, in EnqueueCaptureInput, remem
 		if replay && !receiptScopeMatches(existing, r, legacyDigests...) {
 			return fmt.Errorf("capture receipt scope or payload changed: %w", ErrConflict)
 		}
-		if in.SessionBinding != nil && strings.TrimSpace(in.SessionBinding.SessionKey) != "" {
+		if replay && in.Archive != nil {
+			var parent, role, policy string
+			if err := tx.QueryRowContext(ctx, `SELECT delivery_purpose,archive_parent_id,archive_subagent_role,delivery_policy_version,CAST(message_row_id AS TEXT) FROM capture_messages WHERE capture_key=?`,
+				r.CaptureKey).Scan(&out.DeliveryPurpose, &parent, &role, &policy, &out.ArchiveID); err != nil {
+				return err
+			}
+			if policy != "" && (parent != in.Archive.ParentSessionID || role != in.Archive.SubagentRole) {
+				return fmt.Errorf("capture session relation changed: %w", ErrConflict)
+			}
+		}
+		if in.Archive != nil {
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM capture_messages
+				WHERE dataset_id=? AND session_id=? AND agent_id=? AND user_id=? AND archive_state='deleted')`,
+				item.DatasetID, item.SessionID, item.AgentID, r.UserID).Scan(&out.Deleted); err != nil {
+				return err
+			}
+			if out.Deleted && !replay {
+				return fmt.Errorf("capture session was deleted: %w", ErrConflict)
+			}
+		}
+
+		if !replay && in.SessionBinding != nil && strings.TrimSpace(in.SessionBinding.SessionKey) != "" {
 			if err := upsertSessionBindingTx(ctx, tx, in.SessionBinding.SessionKey, in.SessionBinding.ProjectID, in.SessionBinding.UpdatedAt); err != nil {
 				return err
 			}
 		}
-		if writeRelation {
+		if !replay && writeRelation {
 			if err := upsertSessionRelationTx(ctx, tx, *in.SessionRelation); err != nil {
 				return err
 			}
@@ -302,8 +335,11 @@ func (s *Store) submitCapture(ctx context.Context, in EnqueueCaptureInput, remem
 			// Older pending receipts may predate the inbox.
 			out.Deduplicated = remember != nil
 		}
-		if err := checkInboxCapacityTx(ctx, tx, in.Limits, len(item.PayloadJSON)); err != nil {
-			return err
+		archiveOnly := in.Archive != nil && in.Archive.DeliveryPurpose == "archive_only"
+		if !archiveOnly {
+			if err := checkInboxCapacityTx(ctx, tx, in.Limits, len(item.PayloadJSON)); err != nil {
+				return err
+			}
 		}
 		status, attempts := "pending", 0
 		out.ClaimedInline = !replay && remember != nil && remember.claimInline
@@ -315,14 +351,44 @@ func (s *Store) submitCapture(ctx context.Context, in EnqueueCaptureInput, remem
 		} else {
 			out.Receipt, out.InboxItem, err = insertNewCaptureTx(ctx, tx, r, item, status, attempts, now)
 		}
-		out.HasInboxItem = err == nil
-		out.NeedsInboxWake = err == nil && !out.ClaimedInline
-		return err
+		if err != nil {
+			return err
+		}
+		if in.Archive != nil {
+			out.DeliveryPurpose = in.Archive.DeliveryPurpose
+			out.ArchiveID, err = recordCaptureArchiveTx(ctx, tx, out.InboxItem.ID, now, *in.Archive)
+			if err != nil {
+				return err
+			}
+			if archiveOnly {
+				out.InboxItem.Status = "succeeded"
+			}
+		}
+
+		out.HasInboxItem = true
+		out.NeedsInboxWake = !archiveOnly && !out.ClaimedInline
+		return nil
 	})
 	if err != nil {
 		return EnqueueCaptureResult{}, err
 	}
 	return out, nil
+}
+
+func recordCaptureArchiveTx(ctx context.Context, tx *sql.Tx, id, now string, archive CaptureArchiveInput) (string, error) {
+	var manualRequestedAt string
+	if archive.ExplicitManual && archive.DeliveryPurpose != "archive_only" {
+		manualRequestedAt = now
+	}
+	var archiveID string
+	err := tx.QueryRowContext(ctx, `UPDATE capture_messages SET archive_state='available',archived_at=?,event_at=?,archive_title=?,archive_parent_id=?,archive_subagent_role=?,archive_auxiliary_kind=?,auxiliary_turn_id=?,auxiliary_stop_hash=?,auxiliary_answer_hash=?,auxiliary_question_hash=?,
+		delivery_purpose=?,delivery_policy_version=?,archive_manual_requested_at=?,
+		status=CASE WHEN ?='archive_only' THEN 'succeeded' ELSE status END,
+		capture_phase=CASE WHEN ?='archive_only' THEN 'historical_unknown' ELSE capture_phase END,
+		extract_work_phase=CASE WHEN ?='archive_only' THEN 'not_required' ELSE extract_work_phase END WHERE id=? AND id<>'' RETURNING CAST(message_row_id AS TEXT)`,
+		now, defaultText(archive.EventAt, now), archive.Title, archive.ParentSessionID, archive.SubagentRole, archive.AuxiliaryKind, archive.AuxiliaryTurnID, archive.StopHash, archive.AnswerHash, archive.QuestionHash, archive.DeliveryPurpose, archive.PolicyVersion, manualRequestedAt,
+		archive.DeliveryPurpose, archive.DeliveryPurpose, archive.DeliveryPurpose, id).Scan(&archiveID)
+	return archiveID, rowError(err)
 }
 
 func findRememberInboxItemTx(ctx context.Context, tx *sql.Tx, item CaptureInboxItem, saved bool) (CaptureInboxItem, error) {
@@ -419,13 +485,13 @@ func getInboxItem(ctx context.Context, db sqlReader, id string) (CaptureInboxIte
 	if id == "" {
 		return CaptureInboxItem{}, ErrNotFound
 	}
-	item, err := scanInboxItem(db.QueryRowContext(ctx, `SELECT `+inboxColumns+` FROM capture_messages WHERE id=? AND id<>''`, id))
+	item, err := scanInboxItem(db.QueryRowContext(ctx, `SELECT `+inboxColumns+` FROM capture_work_messages WHERE id=? AND id<>''`, id))
 	if !errors.Is(err, ErrNotFound) {
 		return item, err
 	}
 	return scanInboxItem(db.QueryRowContext(ctx, `SELECT ?,m.project_id,m.dataset_id,json_extract(a.value,'$.agent_id'),
 		m.session_id,m.message_id,m.capture_key,m.kind,'{}','succeeded','','',0,m.created_at,m.updated_at
-		FROM capture_messages m,json_each(m.legacy_task_aliases) a WHERE m.legacy_task_aliases<>'[]' AND json_extract(a.value,'$.id')=?`, id, id))
+		FROM capture_work_messages m,json_each(m.legacy_task_aliases) a WHERE m.legacy_task_aliases<>'[]' AND json_extract(a.value,'$.id')=?`, id, id))
 }
 
 func getInboxItemByCaptureKey(ctx context.Context, db sqlReader, captureKey, preferredID string) (CaptureInboxItem, error) {
@@ -437,7 +503,7 @@ func getInboxItemByCaptureKey(ctx context.Context, db sqlReader, captureKey, pre
 		}
 	}
 	return scanInboxItem(db.QueryRowContext(ctx,
-		`SELECT `+inboxColumns+` FROM capture_messages WHERE capture_key=? AND capture_key<>'' AND id<>''`, captureKey))
+		`SELECT `+inboxColumns+` FROM capture_work_messages WHERE capture_key=? AND capture_key<>'' AND id<>''`, captureKey))
 }
 
 func (s *Store) GetInboxItem(ctx context.Context, id string) (CaptureInboxItem, error) {
@@ -577,13 +643,13 @@ func (s *Store) ClaimNextInboxItemExcludingDatasets(ctx context.Context, exclude
 			capture_phase=CASE WHEN capture_phase='saved' THEN 'saved' ELSE 'claimed' END,
 			capture_phase_at=CASE WHEN capture_phase='saved' THEN capture_phase_at ELSE strftime('%Y-%m-%dT%H:%M:%f000+00:00','now') END
 			WHERE id=(
-				SELECT ci.id FROM capture_messages ci
+				SELECT ci.id FROM capture_work_messages ci
 				WHERE ci.status='pending'`+excludeClause+`
 				  AND EXISTS (
 				      SELECT 1 FROM projects p
 				      WHERE p.id=ci.project_id AND LOWER(REPLACE(p.dataset_id,'-',''))=LOWER(REPLACE(ci.dataset_id,'-',''))
 				  )
-				ORDER BY ci.created_at,ci.rowid LIMIT 1
+				ORDER BY ci.created_at,ci.message_row_id LIMIT 1
 			)
 			RETURNING `+inboxColumns, args...))
 		return err
@@ -624,14 +690,14 @@ func (s *Store) claimNextFastInboxWhere(ctx context.Context, allowDeferredQA boo
 			capture_phase=CASE WHEN capture_phase='saved' THEN 'saved' ELSE 'claimed' END,
 			capture_phase_at=CASE WHEN capture_phase='saved' THEN capture_phase_at ELSE strftime('%Y-%m-%dT%H:%M:%f000+00:00','now') END
 			WHERE id=(
-				SELECT ci.id FROM capture_messages ci
+				SELECT ci.id FROM capture_work_messages ci
 				WHERE ci.status='pending'`+extraWhere+`
 				  AND `+fastInboxPredicateSQL(allowDeferredQA)+`
 				  AND EXISTS (
 				      SELECT 1 FROM projects p
 				      WHERE p.id=ci.project_id AND LOWER(REPLACE(p.dataset_id,'-',''))=LOWER(REPLACE(ci.dataset_id,'-',''))
 				  )
-				ORDER BY ci.created_at,ci.rowid LIMIT 1
+				ORDER BY ci.created_at,ci.message_row_id LIMIT 1
 			)
 			RETURNING `+inboxColumns, args...))
 		return err
@@ -680,13 +746,13 @@ func (s *Store) ClaimPendingSessionQAItems(ctx context.Context, datasetID, sessi
 			var id string
 			err := row.Scan(&id)
 			return id, err
-		}, `SELECT ci.id FROM capture_messages ci
+		}, `SELECT ci.id FROM capture_work_messages ci
 			WHERE ci.status='pending' AND ci.dataset_id=? AND ci.session_id=? AND ci.kind='capture_qa'
 			  AND EXISTS (
 			      SELECT 1 FROM projects p
 			      WHERE p.id=ci.project_id AND LOWER(REPLACE(p.dataset_id,'-',''))=LOWER(REPLACE(ci.dataset_id,'-',''))
 			  )
-			ORDER BY ci.created_at,ci.rowid LIMIT ?`, datasetID, sessionID, limit)
+			ORDER BY ci.created_at,ci.message_row_id LIMIT ?`, datasetID, sessionID, limit)
 		if err != nil || len(ids) == 0 {
 			return err
 		}
@@ -725,7 +791,7 @@ func transitionInboxItemTx(ctx context.Context, tx *sql.Tx, id, from, to, lastEr
 		SET project_id=COALESCE(NULLIF(?,''),project_id),status=?,last_error=?,last_error_at=?,updated_at=?,
 		capture_phase=CASE WHEN capture_phase='saved' THEN 'saved' WHEN ?='pending' THEN 'pending' ELSE capture_phase END,
 		capture_phase_at=CASE WHEN capture_phase='saved' THEN capture_phase_at ELSE ? END
-		WHERE id=? AND id<>'' AND status=? RETURNING `+inboxColumns, projectID, to, lastError, lastErrorAt, now, to, now, id, from))
+		WHERE id=? AND id<>'' AND status=? AND `+captureWorkAllowed+` RETURNING `+inboxColumns, projectID, to, lastError, lastErrorAt, now, to, now, id, from))
 	if !errors.Is(err, ErrNotFound) {
 		return item, err
 	}
@@ -751,6 +817,17 @@ func (s *Store) transitionInboxItem(ctx context.Context, id, from, to, lastError
 func (s *Store) MarkInboxSucceeded(ctx context.Context, id string) error {
 	_, err := s.transitionInboxItem(ctx, id, "processing", "succeeded", "")
 	return err
+}
+
+func (s *Store) MarkArchiveDeliveryUnconfirmed(ctx context.Context, item CaptureInboxItem) error {
+	return s.WithTx(ctx, func(tx *sql.Tx) error {
+		now := NowUTCMicro()
+		return requireAffected(tx.ExecContext(ctx, `UPDATE capture_messages
+			SET status='unconfirmed',capture_phase='historical_unknown',capture_phase_at=?,
+			    last_error='capture_delivery_result_unknown',last_error_at=?,updated_at=?
+			WHERE id=? AND status='processing' AND attempts=? AND archive_state='available' AND receipt_status<>'saved'`,
+			now, now, now, item.ID, item.Attempts))
+	})
 }
 
 func (s *Store) MarkInboxFailed(ctx context.Context, id, lastError string) error {
@@ -823,7 +900,7 @@ func (s *Store) RetryInboxItem(ctx context.Context, id string) (CaptureInboxItem
 }
 
 func (s *Store) ListInboxItems(ctx context.Context, projectID, status string, limit int) ([]CaptureInboxItem, error) {
-	query := `SELECT ` + inboxColumns + ` FROM capture_messages WHERE id<>''`
+	query := `SELECT ` + inboxColumns + ` FROM capture_work_messages WHERE id<>''`
 	var args []any
 	if projectID != "" {
 		query += " AND project_id=?"
@@ -845,11 +922,11 @@ func (s *Store) PruneSucceededInboxPayloads(ctx context.Context, olderThan strin
 		var err error
 		if strings.TrimSpace(olderThan) == "" {
 			res, err = tx.ExecContext(ctx,
-				`UPDATE capture_messages SET payload_json='{}',updated_at=? WHERE status='succeeded' AND extract_result_unknown=0 AND payload_json<>'{}'`,
+				`UPDATE capture_messages SET payload_json='{}',updated_at=? WHERE status='succeeded' AND archive_state<>'available'  AND extract_result_unknown=0 AND payload_json<>'{}'`,
 				now)
 		} else {
 			res, err = tx.ExecContext(ctx,
-				`UPDATE capture_messages SET payload_json='{}',updated_at=? WHERE status='succeeded' AND extract_result_unknown=0 AND payload_json<>'{}' AND updated_at<?`,
+				`UPDATE capture_messages SET payload_json='{}',updated_at=? WHERE status='succeeded' AND archive_state<>'available'  AND extract_result_unknown=0 AND payload_json<>'{}' AND updated_at<?`,
 				now, olderThan)
 		}
 		if err != nil {

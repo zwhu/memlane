@@ -45,6 +45,7 @@ func (a *App) sessionHistoryControls(c *ui.Context, s *pane, item Item) bool {
 	if page == nil || page.ID != item.ID || page.Dataset != item.Dataset {
 		return false
 	}
+	subagentTotal := max(item.SubagentTotalCount, len(item.Subagents))
 	hasSubs := len(item.Subagents) > 0
 	if !hasSubs && s.SessionSubagents {
 		s.SessionSubagents = false
@@ -57,12 +58,12 @@ func (a *App) sessionHistoryControls(c *ui.Context, s *pane, item Item) bool {
 	}
 	labels := []string{"问答", "工具记录"}
 	if hasSubs {
-		labels = append(labels, fmt.Sprintf("子会话 (%d)", len(item.Subagents)))
+		labels = append(labels, fmt.Sprintf("子会话 (%d)", subagentTotal))
 	}
 	var statusText string
 	switch {
 	case hasSubs && s.SessionSubagents:
-		statusText = fmt.Sprintf("共 %d 个关联子会话", len(item.Subagents))
+		statusText = fmt.Sprintf("共 %d 个关联子会话", subagentTotal)
 	case s.SessionTools:
 		statusText = fmt.Sprintf("工具记录 · 已加载 %d / %d", len(page.Traces), page.ToolCount)
 	default:

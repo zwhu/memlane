@@ -14,7 +14,7 @@ from pydantic import BaseModel
 
 from engines.cognee import PolicyError
 from engines.cognee.engine_api import (
-    CogneeBackend, Extract, Ingest, Scope, Search, SearchFilters, SourceMeta, ToolGraphPreview, install_engine_api,
+    CogneeBackend, Extract, Ingest, Scope, Search, SearchFilters, SessionCacheDelete, SourceMeta, ToolGraphPreview, install_engine_api,
 )
 from engines.cognee.handoff import ModelHandoffController
 from engines.cognee.language_egress import current_output_language, set_default_language
@@ -713,108 +713,15 @@ class CogneeBackendTests(unittest.IsolatedAsyncioTestCase):
                 empty = await self.backend.search(Search(scopes=[self.scope], query='missing', mode='code'), limit=5)
             self.assertEqual(empty, {'hits': [], 'graph_context': None})
 
-    async def test_search_session_context_requires_authorized_scope_read_only_and_fail_open(self):
-        user_with_id = SimpleNamespace(id=uuid4())
-        sm_available = SimpleNamespace(is_available=True)
-        with (patch.object(self.backend, '_dataset', return_value=(user_with_id, self.dataset)),
-              patch('cognee.search', return_value=[]) as search,
-              patch('cognee.infrastructure.session.get_session_manager.get_session_manager', return_value=sm_available),
+    async def test_search_does_not_read_engine_recent_session_context(self):
+        from cognee.modules.retrieval.exceptions.exceptions import NoDataError
+        with (patch('cognee.search', side_effect=NoDataError),
               patch('cognee.infrastructure.session.session_context_builder.build_active_context_block',
-                    new_callable=AsyncMock, return_value=('## Active session guidance\n- Rule 1', ['e1'])) as build_block):
-            reply = await self.backend.search(
-                Search(
-                    scopes=[self.scope],
-                    query='rules',
-                    mode='hybrid',
-                    filters=SearchFilters(session_id='sess-9', include_session_context=True),
-                ),
-                limit=5,
-            )
-        self.assertNotIn('session_id', search.call_args.kwargs)
-        build_block.assert_awaited_once_with(
-            session_manager=sm_available,
-            user_id=str(user_with_id.id),
-            session_id='sess-9',
-            query='rules',
-            stamp_served=False,
-        )
-        self.assertEqual(reply['graph_context'], {'session_guidance': '## Active session guidance\n- Rule 1'})
-
-        # Empty scopes must NEVER fall back to default user or read session context.
-        with (patch('cognee.infrastructure.session.get_session_manager.get_session_manager', return_value=sm_available),
-              patch('cognee.infrastructure.session.session_context_builder.build_active_context_block',
-                    new_callable=AsyncMock) as build_block,
-              patch('cognee.modules.users.methods.get_default_user.get_default_user',
-                    new_callable=AsyncMock) as default_user):
-            empty_scope_reply = await self.backend.search(
-                Search(
-                    scopes=[],
-                    query='rules',
-                    mode='hybrid',
-                    filters=SearchFilters(session_id='sess-other', include_session_context=True),
-                ),
-                limit=5,
-            )
-        build_block.assert_not_awaited()
-        default_user.assert_not_awaited()
-        self.assertEqual(empty_scope_reply, {'hits': [], 'graph_context': None})
-
-        # Authorized user lacking id must NOT fall back to default user either.
-        with (patch.object(self.backend, '_dataset', return_value=(object(), self.dataset)),
-              patch('cognee.search', return_value=[]),
-              patch('cognee.infrastructure.session.get_session_manager.get_session_manager', return_value=sm_available),
-              patch('cognee.infrastructure.session.session_context_builder.build_active_context_block',
-                    new_callable=AsyncMock) as build_block,
-              patch('cognee.modules.users.methods.get_default_user.get_default_user',
-                    new_callable=AsyncMock) as default_user):
-            no_id_reply = await self.backend.search(
-                Search(
-                    scopes=[self.scope],
-                    query='rules',
-                    mode='hybrid',
-                    filters=SearchFilters(session_id='sess-9', include_session_context=True),
-                ),
-                limit=5,
-            )
-        build_block.assert_not_awaited()
-        default_user.assert_not_awaited()
-        self.assertIsNone(no_id_reply['graph_context'])
-
-        sm_unavailable = SimpleNamespace(is_available=False)
-        with (patch.object(self.backend, '_dataset', return_value=(user_with_id, self.dataset)),
-              patch('cognee.search', return_value=[]),
-              patch('cognee.infrastructure.session.get_session_manager.get_session_manager', return_value=sm_unavailable),
-              patch('cognee.infrastructure.session.session_context_builder.build_active_context_block',
-                    new_callable=AsyncMock) as build_block):
-            reply_unavail = await self.backend.search(
-                Search(
-                    scopes=[self.scope],
-                    query='rules',
-                    mode='hybrid',
-                    filters=SearchFilters(session_id='sess-9', include_session_context=True),
-                ),
-                limit=5,
-            )
-        build_block.assert_not_awaited()
-        self.assertIsNone(reply_unavail['graph_context'])
-
-        with (patch.object(self.backend, '_dataset', return_value=(user_with_id, self.dataset)),
-              patch('cognee.search', return_value=[]),
-              patch('cognee.infrastructure.session.get_session_manager.get_session_manager', return_value=sm_available),
-              patch('cognee.infrastructure.session.session_context_builder.build_active_context_block',
-                    new_callable=AsyncMock, side_effect=RuntimeError('cache down')),
-              self.assertLogs('engines.cognee.engine_api', level='WARNING') as logs):
-            reply_err = await self.backend.search(
-                Search(
-                    scopes=[self.scope],
-                    query='rules',
-                    mode='hybrid',
-                    filters=SearchFilters(session_id='sess-9', include_session_context=True),
-                ),
-                limit=5,
-            )
-        self.assertIsNone(reply_err['graph_context'])
-        self.assertTrue(any('cache down' in line for line in logs.output))
+                    new_callable=AsyncMock) as read):
+            await self.backend.search(Search(
+                scopes=[self.scope], query='q', mode='chunks',
+                filters=SearchFilters(session_id='session', include_session_context=True)), 8)
+        read.assert_not_awaited()
 
     @staticmethod
     def _empty_session_manager():
@@ -1350,6 +1257,77 @@ class CogneeBackendTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(reply['color_maps'], dict)
         self.assertTrue(reply['color_maps'])
 
+    async def test_session_extraction_rejects_missing_expected_trace_before_improve(self):
+        request = Extract(scope=self.scope, mode='sessions', session_ids=['s'], expected_entry_ids=['qa', 'expired-trace'])
+        with (patch.object(CogneeBackend, '_session_qa_ids', new_callable=AsyncMock, return_value={'s': ['qa']}),
+              patch('engines.cognee.engine_api.session_trace_state', new_callable=AsyncMock, return_value=([], 0)),
+              patch('cognee.improve', new_callable=AsyncMock) as improve):
+            with self.assertRaisesRegex(PolicyError, 'session_materials_expired'):
+                await self.backend.extract(request)
+        improve.assert_not_awaited()
+
+    async def test_session_extraction_reports_only_sealed_expected_trace_prefix(self):
+        from cognee.infrastructure.session.session_persist_watermark import StateRowWatermark
+
+        request = Extract(scope=self.scope, mode='sessions', session_ids=['s'],
+                          expected_entry_ids=['qa', 'paired', 'unsealed'])
+        with (patch.object(CogneeBackend, '_session_qa_ids', new_callable=AsyncMock, return_value={'s': ['qa']}),
+              patch.object(CogneeBackend, '_session_manager_for', return_value=('u', object())),
+              patch.object(self.backend, '_snapshot_session_targets', new_callable=AsyncMock, return_value=({}, {}, set())),
+              patch.object(self.backend, '_verify_session_watermarks', new_callable=AsyncMock),
+              patch.object(StateRowWatermark, 'read_count', new_callable=AsyncMock, return_value=1),
+              patch('engines.cognee.engine_api.session_trace_state', new_callable=AsyncMock,
+                    side_effect=[(['paired', 'unsealed'], 0), (['paired', 'unsealed', 'late'], 1)]),
+              patch('cognee.improve', new_callable=AsyncMock, return_value=SimpleNamespace(status='completed', stages=[]))):
+            result = await self.backend.extract(request)
+        self.assertEqual(result['covered_entry_ids'], ['paired', 'qa'])
+
+    async def test_delete_session_cache_allows_missing_but_rejects_other_dataset(self):
+        user = SimpleNamespace(id=uuid4())
+        payload = SessionCacheDelete(scope=self.scope, session_id='s')
+        from cognee.modules.session_lifecycle import metrics
+
+        with (patch.object(self.backend, '_dataset', return_value=(user, self.dataset)),
+              patch.object(metrics, 'get_session_row', new_callable=AsyncMock,
+                    side_effect=[None, SimpleNamespace(dataset_id=uuid4())]),
+              patch('cognee.api.v1.session.session.delete_session', new_callable=AsyncMock, return_value=False) as erase):
+            await self.backend.delete_session_cache(payload)
+            with self.assertRaisesRegex(PolicyError, 'session_cache_scope_unverified'):
+                await self.backend.delete_session_cache(payload)
+        erase.assert_awaited_once_with('s', user=user)
+
+    async def test_improve_error_code_separates_context_schema_rate_and_timeout(self):
+        cases = [
+            (type('ContextWindowExceededError', (RuntimeError,), {})(), 'model_context_window_exceeded', 422),
+            (type('ValidationError', (RuntimeError,), {})(), 'schema_validation_failed', 422),
+            (SimpleNamespace(status_code=429), 'rate_or_quota_limit', 429),
+            (TimeoutError(), 'provider_timeout', 504),
+        ]
+        for error, code, status in cases:
+            if not isinstance(error, BaseException):
+                rate = RuntimeError()
+                rate.status_code = error.status_code
+                error = rate
+            wrapped = RuntimeError('opaque wrapper')
+            wrapped.__cause__ = error
+            with self.subTest(code=code), self.assertRaises(PolicyError) as raised:
+                await self.backend._run_improve(AsyncMock(side_effect=wrapped))
+            self.assertEqual((raised.exception.code, raised.exception.status), (code, status))
+
+    async def test_tool_graph_unknown_scope_proof_requires_prefix_and_watermark(self):
+        from engines.cognee.tool_graph import trace_prefix
+
+        reviewed = [
+            {'session_id': 's', 'total': 1, 'prefix': trace_prefix(['a'])},
+            {'session_id': 's', 'total': 1, 'prefix': trace_prefix(['other'])},
+            {'session_id': 's', 'total': 2, 'prefix': trace_prefix(['a', 'b'])},
+        ]
+        with (patch('engines.cognee.engine_api.session_in_dataset', new_callable=AsyncMock, return_value=True),
+              patch('engines.cognee.engine_api.session_trace_state', new_callable=AsyncMock, return_value=(['a', 'b'], 1))):
+            reply = await self.backend.preview_tool_graph(ToolGraphPreview(scope=self.scope, session_ids=['s'], reviewed_scope=reviewed))
+        self.assertEqual(reply['covered_reviewed'], [{**reviewed[0], 'persisted': 0}])
+        self.assertEqual(reply['sessions'][0]['pending'], 1)
+
     async def test_coverage_reconciliation_refuses_distillation_inferences_without_waiting(self):
         from cognee.infrastructure.session.session_persist_watermark import distill_watermark
 
@@ -1371,25 +1349,20 @@ class CogneeBackendTests(unittest.IsolatedAsyncioTestCase):
                 get_manager.assert_not_called()
                 manager.get_session_context_entries.assert_not_awaited()
 
-    async def test_preview_tool_graph_computes_pending_and_handles_watermark_reset(self):
-        with patch('engines.cognee.engine_api.read_trace_watermarks', new_callable=AsyncMock) as read_wm:
-            empty = await self.backend.preview_tool_graph(ToolGraphPreview(scope=self.scope, session_ids=['  ', '']))
-        self.assertEqual(empty, {'session_count': 0, 'tool_steps': 0, 'sessions': []})
-        read_wm.assert_not_awaited()
+    async def test_preview_tool_graph_uses_only_pending_sessions_in_dataset(self):
+        from engines.cognee.tool_graph import trace_prefix
 
-        with patch('engines.cognee.engine_api.read_trace_watermarks', new_callable=AsyncMock,
-                   return_value={'s-new': (5, 2), 's-done': (3, 3), 's-reset': (2, 5)}) as read_wm:
-            reply = await self.backend.preview_tool_graph(
-                ToolGraphPreview(scope=self.scope, session_ids=['s-new', 's-done', 's-reset']))
-        read_wm.assert_awaited_once_with(self.user, ['s-new', 's-done', 's-reset'])
-        self.assertEqual(reply, {
-            'session_count': 2,
-            'tool_steps': 5,
-            'sessions': [
-                {'session_id': 's-new', 'total': 5, 'persisted': 2, 'pending': 3},
-                {'session_id': 's-reset', 'total': 2, 'persisted': 0, 'pending': 2},
-            ],
-        })
+        with (patch('engines.cognee.engine_api.session_in_dataset', new_callable=AsyncMock,
+                    side_effect=[True, True, False]),
+              patch('engines.cognee.engine_api.session_trace_state', new_callable=AsyncMock,
+                    side_effect=[(['a', 'b', 'c'], 1), (['done'], 1)]) as read):
+            reply = await self.backend.preview_tool_graph(ToolGraphPreview(
+                scope=self.scope, session_ids=['s-new', 's-done', 'other-project', '']))
+        self.assertEqual([call.args[1] for call in read.await_args_list], ['s-new', 's-done'])
+        self.assertEqual(reply, {'session_count': 1, 'tool_steps': 2, 'sessions': [
+            {'session_id': 's-new', 'total': 3, 'persisted': 1, 'pending': 2,
+             'prefix': trace_prefix(['a', 'b', 'c'])},
+        ]})
 
 
 class EngineAPITests(unittest.IsolatedAsyncioTestCase):

@@ -12,7 +12,7 @@ import (
 	"modernc.org/sqlite"
 )
 
-const SchemaVersion = 9
+const SchemaVersion = 11
 const utcNSLayout = "2006-01-02T15:04:05.000000000Z"
 const utcMicroLayout = "2006-01-02T15:04:05.000000+00:00"
 
@@ -62,11 +62,21 @@ func OpenStore(path string) (*Store, error) {
 		if err := execSQL(ctx, tx, schemaDDL); err != nil {
 			return err
 		}
-		if version > 0 && version < SchemaVersion {
+		if version > 0 && version < 9 {
 			if err := execSQL(ctx, tx, captureDDL); err != nil {
 				return err
 			}
 			if err := migrateStoreSchema(ctx, tx, version); err != nil {
+				return err
+			}
+		}
+		if version < 10 {
+			if err := migrateCaptureArchive(ctx, tx); err != nil {
+				return err
+			}
+		}
+		if version < 11 {
+			if err := migrateAuxiliaryArchive(ctx, tx); err != nil {
 				return err
 			}
 		}
@@ -122,10 +132,10 @@ func (s *Store) transact(ctx context.Context, options *sql.TxOptions, fn func(tx
 	return tx.Commit()
 }
 
-func NowUTCNS() string                 { return FormatUTCNS(time.Now()) }
-func NowUTCMicro() string              { return FormatUTCMicro(time.Now()) }
+func NowUTCNS() string                  { return FormatUTCNS(time.Now()) }
+func NowUTCMicro() string               { return FormatUTCMicro(time.Now()) }
 func FormatUTCMicro(t time.Time) string { return t.UTC().Format(utcMicroLayout) }
-func FormatUTCNS(t time.Time) string   { return t.UTC().Format(utcNSLayout) }
+func FormatUTCNS(t time.Time) string    { return t.UTC().Format(utcNSLayout) }
 
 func ParseUTCMicro(s string) (time.Time, bool) {
 	t, err := time.Parse(utcMicroLayout, strings.TrimSpace(s))

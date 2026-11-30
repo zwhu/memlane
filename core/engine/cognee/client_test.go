@@ -109,6 +109,38 @@ func writeTestResponse(t *testing.T, w http.ResponseWriter, body string) {
 	}
 }
 
+func TestDeleteSessionCacheUsesLongOperationTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		configured time.Duration
+		want       time.Duration
+	}{
+		{"adapter_default", 0, 30 * time.Minute},
+		{"daemon_configured", 2 * time.Hour, 2 * time.Hour},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			transport := inProcessTransport{handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || r.URL.Path != apiPrefix+"/session-cache/delete" {
+					t.Errorf("unexpected cleanup request: %s %s", r.Method, r.URL.Path)
+				}
+				deadline, bounded := r.Context().Deadline()
+				if budget := time.Until(deadline); !bounded || budget < tc.want-time.Second || budget > tc.want {
+					t.Errorf("cleanup timeout = %v, want %v", budget, tc.want)
+				}
+				writeTestResponse(t, w, `{"ok":true}`)
+			})}
+			cfg := testConfig(t, "http://127.0.0.1:1")
+			cfg.ExtractTimeout = tc.configured
+			adapter, err := New(cfg)
+			requireNoError(t, err)
+			adapter.client.http.Transport = transport
+			adapter.client.ingestHTTP.Transport = transport
+			adapter.client.extractHTTP.Transport = transport
+			requireNoError(t, adapter.DeleteSessionCache(t.Context(), engine.Scope{DatasetID: "ds"}, "session"))
+		})
+	}
+}
+
 func TestAdapterHistoricalReconciliationDoesNotRequestRunnerEvidence(t *testing.T) {
 	// A zero-value adapter has no runner client. Historical coverage cannot
 	// depend on a runner, including older runners that returned inferred IDs.

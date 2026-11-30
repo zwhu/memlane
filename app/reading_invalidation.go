@@ -54,6 +54,7 @@ func (a *App) invalidateProjectUI(dataset string) {
 		a.projectUI.DeleteTarget = nil
 		a.projectUI.DeleteBusy = false
 		a.projectUI.DeleteError = ""
+		a.projectUI.ArchiveCleanup = ""
 		a.projectUI.DeleteGeneration++
 	}
 }

@@ -1,7 +1,7 @@
 """Loopback-only internal v1 transport and pinned Cognee SDK adapter."""
 import asyncio
 from collections import OrderedDict
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from datetime import date
 import hashlib, hmac, json, logging, os, re
 from typing import Any, Literal, Protocol
@@ -16,7 +16,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from . import ENGINE_NAME, ENGINE_VERSION, PolicyError, read_secret
 from .language_egress import scoped_output_language
-from .tool_graph import read_trace_watermarks, run_tool_graph_pipeline
+from .tool_graph import run_tool_graph_pipeline, session_in_dataset, session_trace_state, trace_prefix
 logger = logging.getLogger(__name__)
 _EXTRACT_PROGRESS = {}
 _SUPERSEDED_TAG_RE = re.compile(r'\[superseded(?:;|\])', re.IGNORECASE)
@@ -28,8 +28,11 @@ class SourceMeta(BaseModel):
     session_id: str | None = None; context_date: date | None = None; external_metadata: dict | None = None; node_set: list[str] | None = None
 class Ingest(BaseModel):
     scope: Scope; kind: Literal['capture_qa', 'capture_trace', 'document']; idempotency_key: str | None = Field(default=None, max_length=256); content: str | dict; source_meta: SourceMeta = Field(default_factory=SourceMeta)
+class ToolGraphTraceScope(BaseModel):
+    session_id: str; total: int = Field(ge=1); prefix: str; persisted: int = Field(default=0, ge=0)
+
 class Extract(BaseModel):
-    scope: Scope; mode: Literal['documents', 'sessions', 'tool_graph', 'conflict_review']; doc_ids: list[str] | None = None; session_ids: list[str] | None = None; expected_model_digest: str | None = None; output_language: str | None = None; expected_entry_ids: list[str] | None = None; attempt_id: str | None = None
+    scope: Scope; mode: Literal['documents', 'sessions', 'tool_graph', 'conflict_review']; doc_ids: list[str] | None = None; session_ids: list[str] | None = None; expected_model_digest: str | None = None; output_language: str | None = None; expected_entry_ids: list[str] | None = None; attempt_id: str | None = None; tool_graph_scope: list[ToolGraphTraceScope] | None = None
     @model_validator(mode='after')
     def _validate_targets(self):
         if self.mode == 'documents' and (self.doc_ids is None or self.session_ids is not None):
@@ -49,8 +52,11 @@ class DatasetEnsure(BaseModel):
     name: str = Field(min_length=1)
 class CodeIndex(BaseModel):
     dataset_id: str; repo_path: str = Field(min_length=1)
+class SessionCacheDelete(BaseModel):
+    scope: Scope; session_id: str = Field(min_length=1)
+
 class ToolGraphPreview(BaseModel):
-    scope: Scope; session_ids: list[str] = Field(default_factory=list)
+    scope: Scope; session_ids: list[str] = Field(default_factory=list); reviewed_scope: list[ToolGraphTraceScope] = Field(default_factory=list)
 class EngineBackend(Protocol):
     async def ingest(self, payload: Ingest, content: str | dict) -> dict: ...
     async def extract(self, payload: Extract) -> dict: ...
@@ -200,21 +206,12 @@ class CogneeBackend:
         entry_model, session = (QAEntry if payload.kind == 'capture_qa' else TraceEntry), meta.session_id
         if not session:
             raise PolicyError('capture_session_required', 422)
-        marker = None
+        content = _capture_content(payload, _content_hash(payload.content))
         if payload.kind == 'capture_qa':
-            ctx = content.get('context')
-            if isinstance(ctx, dict) or payload.idempotency_key:
-                ctx_dict = _normalize_qa_context(ctx)
-                marker = ctx_dict.get('_memlane_capture') if isinstance(ctx_dict.get('_memlane_capture'), dict) else None
-                if marker is None and payload.idempotency_key:
-                    marker = _capture_marker(payload, _content_hash(payload.content))
-                    ctx_dict = {**ctx_dict, '_memlane_capture': marker}
-                content = {**content, 'context': _json(ctx_dict)}
+            marker = _extract_capture_marker(content['context'])
+            content['context'] = _json(content['context'])
         else:
             marker = _extract_capture_marker(content.get('memory_context'))
-            if marker is None and payload.idempotency_key:
-                marker = _capture_marker(payload, _content_hash(payload.content))
-                content = {**content, 'memory_context': _embed_trace_marker(content.get('memory_context'), marker)}
         try:
             entry = entry_model.model_validate(content)
         except ValidationError:
@@ -304,23 +301,24 @@ class CogneeBackend:
     @staticmethod
     async def _run_improve(improve_fn, **kwargs):
         from cognee.exceptions import CogneeApiError
+        from .probe import failure
         try:
             return await improve_fn(**kwargs)
         except (asyncio.CancelledError, PolicyError):
             raise
         except Exception as exc:
+            _, code = failure(exc, structured=True)
+            statuses = {'model_context_window_exceeded': 422, 'schema_validation_failed': 422,
+                        'rate_or_quota_limit': 429, 'provider_timeout': 504}
+            if code in statuses:
+                raise PolicyError(code, statuses[code]) from None
             if isinstance(exc, CogneeApiError):
-                status = getattr(exc, 'status_code', None)
-                if status in (401, 403):
-                    raise PolicyError('dataset_access_required', status) from None
-                if status == 404:
-                    raise PolicyError('dataset_not_provisioned', 404) from None
-                if status == 422:
-                    raise PolicyError('invalid_extract_request', 422) from None
-                logger.warning('improve failed: %s', exc)
-                raise PolicyError('official_extract_failed', 503) from None
-            if getattr(exc, 'improve_result', None) is not None:
-                logger.warning('improve failed with partial result: %s', exc)
+                status = exc.status_code
+                if status in (401, 403, 404, 422):
+                    code = {401: 'dataset_access_required', 403: 'dataset_access_required',
+                            404: 'dataset_not_provisioned', 422: 'invalid_extract_request'}[status]
+                    raise PolicyError(code, status) from None
+            if isinstance(exc, CogneeApiError) or getattr(exc, 'improve_result', None) is not None:
                 raise PolicyError('official_extract_failed', 503) from None
             raise
 
@@ -334,13 +332,17 @@ class CogneeBackend:
     async def _covered_session_entries(cls, user, sessions, before, expected):
         from cognee.infrastructure.session.session_persist_watermark import SESSION_PERSIST_WATERMARK
         uid, sm = cls._session_manager_for(user)
+        old_qa, old_traces = before
         after = await cls._session_qa_ids(user, sessions)
         covered = set()
         for sid in sessions:
-            old, new = before[sid], after[sid]
             count = await SESSION_PERSIST_WATERMARK.read_count(sm, uid, sid)
-            if new[:len(old)] == old and 0 <= count <= len(new):
-                covered.update(old[:count])
+            if after[sid][:len(old_qa[sid])] == old_qa[sid] and 0 <= count <= len(after[sid]):
+                covered.update(old_qa[sid][:count])
+            if sid in old_traces:
+                ids, sealed = await session_trace_state(user, sid, extraction=True)
+                if ids[:len(old_traces[sid])] == old_traces[sid]:
+                    covered.update(old_traces[sid][:sealed])
         return sorted(covered.intersection(expected))
     async def confirm_session_entry_coverage(self, payload):
         # Compatibility for older clients. Cache and distill state do not prove
@@ -356,6 +358,15 @@ class CogneeBackend:
             if attempt:
                 _EXTRACT_PROGRESS[attempt] = 'engine_started'
             yield
+    @classmethod
+    async def _session_evidence_ids(cls, user, targets, expected):
+        qa = await cls._session_qa_ids(user, targets)
+        missing = set(expected).difference(entry for ids in qa.values() for entry in ids)
+        traces = {sid: (await session_trace_state(user, sid, extraction=True))[0]
+                  for sid in targets} if missing else {}
+        missing.difference_update(entry for ids in traces.values() for entry in ids)
+        return (qa, traces), missing
+
     async def extract(self, payload):
         from cognee import cognify, improve
         from cognee.modules.pipelines.models import PipelineRunErrored
@@ -384,9 +395,14 @@ class CogneeBackend:
         user, dataset = await self._dataset(payload.scope, 'write', allow_provision=payload.mode != 'documents')
         async with self._extract_slot(dataset, payload):
             if payload.mode == 'tool_graph':
-                result = await run_tool_graph_pipeline(user, dataset, targets)
-                runs = result['pipeline_run_ids']
-                return {'touched_doc_ids': targets if result['new_steps'] else [], 'pipeline_run_id': runs[0] if runs else None}
+                reviewed = getattr(payload, 'tool_graph_scope', None)
+                scope = None if reviewed is None else {item.session_id: (item.total, item.prefix, item.persisted) for item in reviewed}
+                if scope is not None and set(scope) != set(targets):
+                    raise PolicyError('tool_graph_source_changed', 409)
+                async with AsyncExitStack() as locks:
+                    for target in sorted(set(targets)):
+                        await locks.enter_async_context(self._session_lock(str(user.id), target))
+                    return await run_tool_graph_pipeline(user, dataset, targets, scope)
             targets = list(dict.fromkeys(targets))
             if payload.mode == 'documents':
                 for document_id in targets:
@@ -399,7 +415,9 @@ class CogneeBackend:
                 touched = list(dict.fromkeys(str(doc) for run in completed for doc in (run.data_ids or [])))
                 return {'touched_doc_ids': touched, 'pipeline_run_id': str(completed[0].pipeline_run_id) if completed else None}
             expected_entries = getattr(payload, 'expected_entry_ids', None)
-            before = await self._session_qa_ids(user, targets) if expected_entries else {}
+            before, missing = await self._session_evidence_ids(user, targets, expected_entries) if expected_entries else (None, ())
+            if missing:
+                raise PolicyError('session_materials_expired', 409)
             qa_targets, pre_distill_ids, read_errors = await self._snapshot_session_targets(user, targets)
             result = await self._run_improve(
                 improve, dataset=dataset, user=user, session_ids=targets,
@@ -407,6 +425,12 @@ class CogneeBackend:
             )
             stages = result.stages or []
             if result.status == 'errored' or any(getattr(st, 'status', None) == 'errored' for st in stages):
+                reasons = {'ContextWindowExceededError': ('model_context_window_exceeded', 422),
+                           'ValidationError': ('schema_validation_failed', 422), 'JSONDecodeError': ('schema_validation_failed', 422),
+                           'RateLimitError': ('rate_or_quota_limit', 429), 'APITimeoutError': ('provider_timeout', 504)}
+                for stage in stages:
+                    if classified := reasons.get(getattr(getattr(stage, 'run', None), 'error_class', None)):
+                        raise PolicyError(*classified)
                 raise PolicyError('official_extract_failed', 503)
             await self._verify_session_watermarks(user, dataset, targets, qa_targets, pre_distill_ids, read_errors, stages)
             runs = [stage.run for stage in stages if stage.run is not None]
@@ -456,13 +480,7 @@ class CogneeBackend:
             except (NoDataError, CodeSeedNotFoundError):
                 return _empty_scope_result()
             return {'hits': [], 'entities': [], 'facts': [], 'conflicts': [], 'code_facts': _parse_code_results(result, dataset, limit), 'degraded_to_chunks': False}
-        session_id = (payload.filters.session_id or '').strip()
-        scope_tasks = [search_scope(user, dataset) for user, dataset in authorized]
-        if authorized and payload.filters.include_session_context and session_id:
-            gathered = await asyncio.gather(*scope_tasks, self._read_session_context(authorized[0][0], session_id, payload.query))
-            scope_results, session_guidance = gathered[:-1], gathered[-1]
-        else:
-            scope_results, session_guidance = await asyncio.gather(*scope_tasks), ''
+        scope_results = await asyncio.gather(*(search_scope(user, dataset) for user, dataset in authorized))
         hits, entities, facts, conflicts, code_facts = [], [], [], [], []
         seen_facts, seen_conflicts, seen_code_facts, degraded_to_chunks = set(), set(), set(), False
         for part in scope_results:
@@ -479,22 +497,8 @@ class CogneeBackend:
             degraded_to_chunks = degraded_to_chunks or part['degraded_to_chunks']
         hits.sort(key=lambda hit: hit['score'] if hit['score'] is not None else float('inf'))
         graph_context = {k: v for k, v in (('entities', entities), ('facts', facts), ('conflicts', conflicts),
-                                           ('session_guidance', session_guidance), ('code_facts', code_facts[:limit]), ('degraded_to_chunks', degraded_to_chunks)) if v}
+                                           ('code_facts', code_facts[:limit]), ('degraded_to_chunks', degraded_to_chunks)) if v}
         return {'hits': hits[:limit], 'graph_context': graph_context or None}
-
-    @classmethod
-    async def _read_session_context(cls, user, session_id: str, query_text: str) -> str:
-        try:
-            uid, sm = cls._session_manager_for(user)
-            if sm is None:
-                return ''
-            from cognee.infrastructure.session.session_context_builder import build_active_context_block
-            block, _served = await build_active_context_block(
-                session_manager=sm, user_id=uid, session_id=session_id, query=query_text, stamp_served=False)
-            return block.strip() if isinstance(block, str) else ''
-        except Exception as error:
-            logger.warning('Failed to load read-only session context for %s: %s', session_id, error)
-            return ''
 
     async def list_items(self, scope, limit, offset):
         from cognee.modules.data.methods import get_dataset_data
@@ -562,18 +566,28 @@ class CogneeBackend:
                      for l in links]
         return {'nodes': out_nodes, 'edges': out_edges, 'color_maps': summary['color_maps']}
 
+    async def delete_session_cache(self, payload: SessionCacheDelete):
+        from cognee.api.v1.session.session import delete_session
+        user, dataset = await self._dataset(payload.scope, 'write', allow_provision=False)
+        async with self._dataset_lock(dataset), self._session_lock(str(user.id), payload.session_id):
+            if not await session_in_dataset(user, dataset, payload.session_id, allow_absent=True):
+                raise PolicyError('session_cache_scope_unverified', 409)
+            await delete_session(payload.session_id, user=user)
+
     async def preview_tool_graph(self, payload: ToolGraphPreview) -> dict:
-        user, _dataset = await self._dataset(payload.scope)
-        sids = [s.strip() for s in payload.session_ids if isinstance(s, str) and s.strip()]
-        if not sids:
-            return {'session_count': 0, 'tool_steps': 0, 'sessions': []}
-        sessions, total_steps = [], 0
-        for sid, (total, stored) in (await read_trace_watermarks(user, sids)).items():
-            effective = 0 if stored > total else stored
-            if (pending := max(0, total - effective)) > 0:
-                total_steps += pending
-                sessions.append({'session_id': sid, 'total': total, 'persisted': effective, 'pending': pending})
-        return {'session_count': len(sessions), 'tool_steps': total_steps, 'sessions': sessions}
+        user, dataset = await self._dataset(payload.scope)
+        sids = dict.fromkeys(s.strip() for s in payload.session_ids if s.strip())
+        authorized = [sid for sid in sids if await session_in_dataset(user, dataset, sid)]
+        sessions, covered = [], []
+        for sid in authorized:
+            ids, stored = await session_trace_state(user, sid)
+            covered.extend(scope.model_dump() for scope in payload.reviewed_scope
+                           if scope.session_id == sid and scope.total <= stored and trace_prefix(ids[:scope.total]) == scope.prefix)
+            if (pending := len(ids) - stored) > 0:
+                sessions.append({'session_id': sid, 'total': len(ids), 'persisted': stored,
+                                 'pending': pending, 'prefix': trace_prefix(ids)})
+        return {'session_count': len(sessions), 'tool_steps': sum(row['pending'] for row in sessions),
+                'sessions': sessions, **({'covered_reviewed': covered} if covered else {})}
 
     async def ensure_dataset(self, name: str) -> dict:
         from cognee.infrastructure.databases.exceptions import DatabaseNotCreatedError
@@ -1136,6 +1150,11 @@ def install_engine_api(app, *, handoff, store_path, token=None, token_file=None,
     @router.get('/graph')
     async def graph(dataset_id: str, filter: str | None = None):
         return {'ok': True, **await backend.graph(dataset_id, filter)}
+    @router.post('/session-cache/delete')
+    async def delete_session_cache(payload: SessionCacheDelete):
+        await backend.delete_session_cache(payload)
+        return {'ok': True}
+
     @router.post('/tool-graph/preview')
     async def preview_tool_graph(payload: ToolGraphPreview):
         return {'ok': True, **await backend.preview_tool_graph(payload)}

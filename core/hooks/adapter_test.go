@@ -138,7 +138,7 @@ func TestHookEvents(t *testing.T) {
 						t.Fatal(got)
 					}
 				case PostToolUseFailure:
-					if content["status"] != "error" || got.body["message_id"] != "tool:b" {
+					if content["status"] != "error" || content["error_message"] != "failed" || got.body["message_id"] != "tool:b" {
 						t.Fatal(got)
 					}
 				case Stop:
@@ -861,7 +861,6 @@ func TestAntigravityXMLWrapperStripping(t *testing.T) {
 
 	wrappedTurn1 := "<USER_REQUEST>\n为什么下午的对话没记录\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-11-26T15:30:38+08:00.\n</ADDITIONAL_METADATA>"
 	wrappedTurn2 := "<USER_REQUEST>\n再查一下 hook 日志\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-11-26T15:35:00+08:00.\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\nfast=1\n</USER_SETTINGS_CHANGE>"
-
 
 	t.Run("PreInvocation strips query and matches wrapped transcript consistently", func(t *testing.T) {
 		// Transcript has wrapped USER_INPUT followed by MODEL -> plain lastUserInput must match and skip recall.

@@ -95,9 +95,12 @@ export default function (pi: ExtensionAPI) {
     const args = inputs.get(event.toolCallId);
     inputs.delete(event.toolCallId);
     if (processing() || /^(cognee|memlane)_/.test(event.toolName)) return;
+    const errorText = event.isError
+      ? (event.result?.content ?? []).filter(part => part.type === "text").map(part => part.text).join("\n").slice(-1000)
+      : "";
     await call("/ingest", { kind: "capture_trace", workspace: ctx.cwd, session_id: ctx.sessionManager.getSessionId(),
       message_id: "tool:" + event.toolCallId, content: { origin_function: event.toolName, method_params: args && typeof args === "object" && !Array.isArray(args) ? args : args === undefined ? {} : { input: args },
-        method_return_value: event.result, status: event.isError ? "error" : "success", time: new Date().toISOString() } });
+        method_return_value: event.result, ...(errorText ? { error_message: errorText } : {}), status: event.isError ? "error" : "success", time: new Date().toISOString() } });
   });
   registerTools(pi, call);
 }

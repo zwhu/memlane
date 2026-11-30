@@ -212,10 +212,10 @@ func TestProjectReconciliationChecksLegacyUnknownWithoutReplayingIt(t *testing.T
 	ctx := context.Background()
 	s, store, _ := testServer(t, nil)
 	_, err := store.DB().ExecContext(ctx, `INSERT INTO capture_messages
-		(id,kind,project_id,dataset_id,session_id,message_id,created_at,updated_at,status,payload_json,extract_result_unknown,extract_batch_id,
+		(id,kind,project_id,dataset_id,session_id,message_id,created_at,updated_at,status,archive_state,payload_json,extract_result_unknown,extract_batch_id,
 		 extract_attempt_id,extract_attempts,extract_target,extract_work_phase)
-		VALUES('legacy','capture_qa','p','ds','s','legacy','2026-11-29','2026-11-29','succeeded','{"content":{"question":"q","answer":"a"}}',1,'old-batch','old-attempt',1,'session','engine_started'),
-		      ('next','capture_qa','p','ds','s','next','2026-11-30','2026-11-30','succeeded','{"content":{"question":"q","answer":"a"}}',0,'new-batch','',0,'session','queued')`)
+		VALUES('legacy','capture_qa','p','ds','s','legacy','2026-11-29','2026-11-29','succeeded','available','{"content":{"question":"q","answer":"a"}}',1,'old-batch','old-attempt',1,'session','engine_started'),
+		      ('next','capture_qa','p','ds','s','next','2026-11-30','2026-11-30','succeeded','available','{"content":{"question":"q","answer":"a"}}',0,'new-batch','',0,'session','queued')`)
 	must(t, err)
 	if _, err := store.ClaimNextSessionFlushExcludingDatasets(ctx, nil); !errors.Is(err, domain.ErrNotFound) {
 		t.Fatalf("unchecked legacy extraction should hold the next batch, got %v", err)
@@ -470,6 +470,7 @@ func TestIngestPersistsSessionRelationBeforeInboxWorkerSync(t *testing.T) {
 	})
 	proj.store = store
 	ctx := context.Background()
+	enableToolEvidence(t, store)
 	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
 	s.Inbox().Start(ctx)
 	agentRequest(t, s, "/ingest", `{
@@ -489,6 +490,7 @@ func TestIngestPersistsSessionRelationBeforeInboxWorkerSync(t *testing.T) {
 func TestInboxSkipsDefaultExtractForCaptureTrace(t *testing.T) {
 	s, store, fake := testServer(t, nil)
 	ctx := context.Background()
+	enableToolEvidence(t, store)
 	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
 
 	// 1. Default capture_trace ingests + marks receipt saved + syncs catalog, WITHOUT calling Extract.
@@ -515,7 +517,7 @@ func TestInboxSkipsDefaultExtractForCaptureTrace(t *testing.T) {
 		t.Fatalf("trace inbox item = %+v", item)
 	}
 
-	// 2. capture_trace with explicit tool_graph extract_mode still runs Extract.
+	// 2. A host request cannot invoke standalone graph persistence.
 	fake.calls = nil
 	agentRequest(t, s, "/ingest", `{
 		"project_id":"p","session_id":"s1","message_id":"trace-tg","kind":"capture_trace",
@@ -523,8 +525,8 @@ func TestInboxSkipsDefaultExtractForCaptureTrace(t *testing.T) {
 	}`, http.StatusAccepted)
 	worked, err = s.Inbox().ProcessOnce(ctx)
 	must(t, err)
-	if !worked || fmt.Sprint(fake.calls) != "[ingest extract sync]" || len(fake.extract) != 1 || fake.extract[0].Mode != engine.ExtractModeToolGraph {
-		t.Fatalf("tool_graph trace should call Extract: calls=%v extract=%+v", fake.calls, fake.extract)
+	if !worked || fmt.Sprint(fake.calls) != "[ingest sync]" || len(fake.extract) != 0 {
+		t.Fatalf("host trace escaped typed remember: calls=%v extract=%+v", fake.calls, fake.extract)
 	}
 
 	// 3. capture_qa and document still trigger Extract.
@@ -579,6 +581,7 @@ func TestInboxRetrySavedCaptureTraceSkipsIngestAndExtract(t *testing.T) {
 		cfg.Engine = eng
 	})
 	ctx := context.Background()
+	enableToolEvidence(t, store)
 	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
 
 	// Attempt 1: capture_trace ingests + saves receipt, skips Extract, then fails in catalog publish.
@@ -1036,11 +1039,10 @@ func TestRecallContextBudgetAndPrecompactKeepsCurrentSession(t *testing.T) {
 
 func TestRecallCompactEmptyQueryResolution(t *testing.T) {
 	var eng *hybridRecallTestEngine
-	s, store, fake := testServer(t, func(cfg *Config) {
+	s, _, fake := testServer(t, func(cfg *Config) {
 		eng = &hybridRecallTestEngine{fakeEngine: cfg.Engine.(*fakeEngine)}
 		cfg.Engine = eng
 	})
-	ctx := context.Background()
 
 	// Unauthorized agent gets 403 and never stores pending/last prompt.
 	agentRequest(t, s, "/recall", `{"project_id":"p","session_id":"s-unauth","query":"secret prompt"}`, 403)
@@ -1085,19 +1087,11 @@ func TestRecallCompactEmptyQueryResolution(t *testing.T) {
 		t.Fatalf("compact_restore context missing expected hit: %+v", restoreOut)
 	}
 
-	// When in-memory prompt is absent, fall back to SessionHistoryReader for authorized session.
-	must(t, store.UpsertCatalogSession(ctx, domain.CatalogSession{
-		DatasetID: "ds", SessionID: "s-hist", UserID: "u-hist", SortTSDescKey: -10, IsTopLevel: true,
-	}))
-	eng.mu.Lock()
-	eng.history = engine.SessionHistoryResult{
-		Label: "fallback label",
-		QAs: []engine.SessionQA{
-			{ID: "q1", Question: "older topic", Answer: "a1"},
-			{ID: "q2", Question: "latest history question", Answer: "a2"},
-		},
-	}
-	eng.mu.Unlock()
+	// An archived QA can resolve compact restore before the engine stores the session.
+	agentRequest(t, s, "/ingest", `{"project_id":"p","session_id":"s-hist","message_id":"first","kind":"capture_qa",
+		"content":{"question":"older topic","answer":"a1"}}`, 202)
+	agentRequest(t, s, "/ingest", `{"project_id":"p","session_id":"s-hist","message_id":"second","kind":"capture_qa",
+		"content":{"question":"latest history question","answer":"a2"}}`, 202)
 	beforeHist := len(fake.search)
 	agentRequest(t, s, "/recall", `{"project_id":"p","session_id":"s-hist","purpose":"compact_restore"}`, 200)
 	if len(fake.search) != beforeHist+1 || fake.search[beforeHist].Query != "latest history question" {
@@ -1235,7 +1229,7 @@ func TestRecallSessionOwnershipACLAndPromptScopeIsolation(t *testing.T) {
 		DatasetID: "ds-b", SessionID: "sess-b", UserID: "u-owner", SortTSDescKey: -20, IsTopLevel: true,
 	}))
 	must(t, store.UpsertCatalogSession(ctx, domain.CatalogSession{
-		DatasetID: "ds", SessionID: "sess-p-cat", UserID: "u-owner", SortTSDescKey: -10, IsTopLevel: true,
+		DatasetID: "ds", SessionID: "sess-p-cat", UserID: "u-owner", AgentID: "agent", SortTSDescKey: -10, IsTopLevel: true,
 	}))
 	// Seed session_binding for authorized project p (no catalog_sessions row yet).
 	must(t, store.UpsertSessionBinding(ctx, sessionBindingKey("agent", "sess-p-bound"), "p", 100))
@@ -1396,8 +1390,10 @@ func TestSessionEndACLFlushDeduplicationAndStopSafety(t *testing.T) {
 	s, store, fake := testServer(t, func(cfg *Config) {
 		eng = &hybridRecallTestEngine{fakeEngine: cfg.Engine.(*fakeEngine)}
 		cfg.Engine = eng
+		cfg.SessionExtractQuietWindow = time.Hour
 	})
 	ctx := context.Background()
+	enableToolEvidence(t, store)
 
 	// Auth & validation checks.
 	requireCode(t, request(t, s, "POST", "/session-end", `{"project_id":"p","session_id":"s1"}`, nil, 401), "unauthorized")
@@ -1429,7 +1425,7 @@ func TestSessionEndACLFlushDeduplicationAndStopSafety(t *testing.T) {
 	}
 	manage(t, s, "PUT", "/api/projects/p/auto-capture", `{"auto_capture":true}`, 200)
 
-	// Session with pending prompt + captured trace: /session-end clears prompt cache, deduplicates flush, and triggers Extract once.
+	// A trace alone does not qualify for extraction, even after /session-end.
 	agentRequest(t, s, "/recall", `{"project_id":"p","session_id":"s-flush","query":"trace session prompt"}`, 200)
 	agentRequest(t, s, "/ingest", `{
 		"project_id":"p","session_id":"s-flush","message_id":"trace-1","kind":"capture_trace",
@@ -1440,6 +1436,16 @@ func TestSessionEndACLFlushDeduplicationAndStopSafety(t *testing.T) {
 	if !worked || len(fake.extract) != 0 {
 		t.Fatalf("trace setup failed: worked=%v extracts=%d", worked, len(fake.extract))
 	}
+
+	traceOnlyEnd := agentRequest(t, s, "/session-end", `{"project_id":"p","session_id":"s-flush"}`, 202)
+	worked, err = s.Inbox().ProcessOnce(ctx)
+	must(t, err)
+	if traceOnlyEnd["queued"] != false || worked || len(fake.extract) != 0 {
+		t.Fatalf("unanswered trace ran extraction: end=%+v worked=%t extracts=%d", traceOnlyEnd, worked, len(fake.extract))
+	}
+	agentRequest(t, s, "/recall", `{"project_id":"p","session_id":"s-flush","query":"completed turn prompt"}`, 200)
+	captureCompletedQA(t, s, "p", "s-flush", "qa-final")
+	processExpectedInboxWork(t, s)
 
 	firstEnd := agentRequest(t, s, "/session-end", `{"project_id":"p","session_id":"s-flush","host":"codex"}`, 202)
 	if firstEnd["ok"] != true || firstEnd["queued"] != true || firstEnd["project_id"] != "p" ||
@@ -1474,6 +1480,8 @@ func TestSessionEndACLFlushDeduplicationAndStopSafety(t *testing.T) {
 	if !worked {
 		t.Fatal("expected trace-cancel to be processed")
 	}
+	captureCompletedQA(t, s, "p", "s-cancel", "qa-cancel")
+	processExpectedInboxWork(t, s)
 	extractStarted := make(chan struct{})
 	extractCanceled := make(chan struct{})
 	eng.mu.Lock()

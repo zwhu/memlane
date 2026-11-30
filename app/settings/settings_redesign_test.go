@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
+	kitui "github.com/zwhu/memlane/kit/ui"
 )
 
 func settingsFixture() *testHost {
@@ -583,7 +584,7 @@ func TestToolGraphGlobalProjectSettingsAndCostConfirmation(t *testing.T) {
 	tt := ui.NewTester(func(c *ui.Context) {
 		ui.Column(c).Fill().Padding(24).Gap(20).Children(func() { a.globalToolGraphSettings(c); a.projectToolGraphSettings(c, p) })
 	}, 1200, 820)
-	for _, text := range []string{"自动将工具调用消息转为图谱", "跟随全局", "开启", "关闭", "工具消息转图谱"} {
+	for _, text := range []string{"工具消息参与会话提炼", "跟随全局", "开启", "关闭", "预览建图范围", "当前关闭 · 开启后，新收到的工具记录可作为会话提炼证据。"} {
 		if !tt.HasText(text) {
 			t.Fatal("missing setting", text)
 		}
@@ -591,8 +592,8 @@ func TestToolGraphGlobalProjectSettingsAndCostConfirmation(t *testing.T) {
 	projectOnly := ui.NewTester(func(c *ui.Context) {
 		ui.Column(c).Fill().Padding(24).Children(func() { a.projectToolGraphSettings(c, p) })
 	}, 1200, 820)
-	title, titleOK := projectOnly.Find("工具调用消息转图谱")
-	action, actionOK := projectOnly.Find("工具消息转图谱")
+	title, titleOK := projectOnly.Find("工具记录与图谱")
+	action, actionOK := projectOnly.Find("预览建图范围")
 	if !titleOK || !actionOK || action.X <= title.X || action.Y > title.Y+title.H {
 		t.Fatal("create action is not in the card header", title, action)
 	}
@@ -602,7 +603,7 @@ func TestToolGraphGlobalProjectSettingsAndCostConfirmation(t *testing.T) {
 	fixtureImage(t, tt, "tool-graph-settings")
 	a.toolGraph = toolGraphUIState{Open: true, Project: "p", Preview: &ToolGraphPreview{Sessions: 2, Steps: 7, Token: "reviewed"}}
 	tt = ui.NewTester(func(c *ui.Context) { ui.Column(c).Fill(); a.toolGraphDialog(c) }, 1200, 820)
-	for _, text := range []string{"工具调用消息转图谱", "不建议开启或批量转换", "仍然转换", "会调用当前模型并消耗大量 Token。"} {
+	for _, text := range []string{"工具记录建图", "采集到的工具记录会自动保存在「原始记录」中。需要在图谱中查看工具、文件等关系时，可以手动建图。", "可建图：2 个会话 · 7 条工具记录", "仅统计 Cognee 缓存中仍可用且尚未建图的工具记录。", "开始建图", "开始建图会调用当前模型并消耗 Token。"} {
 		if !tt.HasText(text) {
 			t.Fatal("missing reviewed/cost boundary", text)
 		}
@@ -643,5 +644,143 @@ func TestToolGraphStartPreservesOriginalOperationAndDoesNotRepeat(t *testing.T) 
 	drainReading(t, updates, func() bool { return !a.toolGraph.Busy })
 	if posts.Load() != 1 || a.toolGraph.Job == nil || a.toolGraph.Job.Operation == "" || a.toolGraph.Job.Status != "queued" {
 		t.Fatal("job identity/re-entry", posts.Load(), a.toolGraph.Job)
+	}
+}
+
+func TestToolGraphCompletedScopeClosesOldConfirmation(t *testing.T) {
+	var posts atomic.Int32
+	server := newTestHTTP(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "GET" && r.URL.Path == "/v1/projects/p/tool-graph/old":
+			json.NewEncoder(w).Encode(ToolGraphJob{
+				Operation: "old", Status: "completed", ReviewToken: "reviewed", Sessions: 1, Steps: 3,
+			})
+		case r.Method == "GET" && r.URL.Path == "/v1/projects/p/tool-graph/preview":
+			json.NewEncoder(w).Encode(ToolGraphPreview{
+				Sessions: 1, Steps: 1, Token: "new-range",
+				Job: &ToolGraphJob{Operation: "old", Status: "completed", ReviewToken: "reviewed", Sessions: 1, Steps: 3},
+			})
+		case r.Method == "POST" && r.URL.Path == "/v1/projects/p/tool-graph":
+			posts.Add(1)
+			var body map[string]any
+			json.NewDecoder(r.Body).Decode(&body)
+			if body["review_token"] != "new-range" {
+				t.Errorf("stale range was submitted: %+v", body)
+			}
+			json.NewEncoder(w).Encode(map[string]any{"operation_id": body["operation_id"], "status": "queued"})
+		default:
+			t.Error("unexpected graph operation", r.Method, r.URL.Path)
+			w.WriteHeader(404)
+		}
+	})
+	tokenPath := filepath.Join(t.TempDir(), "manager-token")
+	if err := os.WriteFile(tokenPath, []byte(strings.Repeat("synthetic", 5)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a := projectUIFixture()
+	a.config.ProjectControl = &ProjectControlConfig{URL: server.URL, ManagementTokenFile: tokenPath}
+	a.client.HTTP = server.client
+	updates := make(chan func(), 10)
+	a.dispatch = func(fn func()) { updates <- fn }
+	a.toolGraph = toolGraphUIState{Open: true, Project: "p", Job: &ToolGraphJob{Operation: "old", Status: "running"},
+		Preview: &ToolGraphPreview{Sessions: 1, Steps: 3, Token: "reviewed"}}
+	a.toolGraphAction("review")
+	drainReading(t, updates, func() bool { return !a.toolGraph.Busy })
+	tt := ui.NewTester(func(c *ui.Context) { ui.Column(c).Fill(); a.toolGraphDialog(c) }, 1200, 820)
+	if !tt.HasText("本次已处理：1 个会话 · 3 条工具记录") ||
+		tt.HasText("可建图：1 个会话 · 3 条工具记录") || tt.HasText("开始建图会调用当前模型并消耗 Token。") || tt.HasText("开始建图") || !tt.HasText("重新预览") {
+		t.Fatal("completed scope is still displayed as actionable", tt.Texts())
+	}
+	if os.Getenv("MEMLANE_OVERVIEW_UI_EVIDENCE") != "" {
+		a.host.Theme = nil
+		tt.SetScale(2)
+		tt.SetPreferences(ui.Preferences{ReduceMotion: true})
+		for _, theme := range []struct {
+			name string
+			dark bool
+		}{{"light", false}, {"dark", true}} {
+			a.fallbackTokens = kitui.TokensFor(theme.dark)
+			tt.SetDark(theme.dark)
+			tt.Advance(time.Second)
+			tt.Frame()
+			fixtureImage(t, tt, "tool-graph-completed-"+theme.name)
+		}
+	}
+	a.toolGraphAction("start")
+	if a.toolGraph.Busy || posts.Load() != 0 {
+		t.Fatal("completed scope generated another operation")
+	}
+
+	a.PreviewToolGraph("p")
+	drainReading(t, updates, func() bool { return !a.toolGraph.Busy })
+	tt.Frame()
+	if !tt.HasText("可建图：1 个会话 · 1 条工具记录") || !tt.HasText("开始建图") {
+		t.Fatal("new preview did not expose newly available tools", tt.Texts())
+	}
+	a.toolGraphAction("start")
+	drainReading(t, updates, func() bool { return !a.toolGraph.Busy })
+	if posts.Load() != 1 || a.toolGraph.Job.Operation == "old" {
+		t.Fatal("new range was not submitted once with a new operation")
+	}
+}
+
+func TestToolGraphScopeChangedDiscardsPreviewAndAllowsIndependentUnknownScope(t *testing.T) {
+	var posts atomic.Int32
+	server := newTestHTTP(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/tool-graph/preview"):
+			json.NewEncoder(w).Encode(ToolGraphPreview{Sessions: 1, Steps: 2, Token: "independent",
+				IndependentScope: true, Job: &ToolGraphJob{Operation: "prior", Status: "result_unknown"}})
+		case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/tool-graph"):
+			var body struct {
+				Token     string `json:"review_token"`
+				Operation string `json:"operation_id"`
+			}
+			json.NewDecoder(r.Body).Decode(&body)
+			if posts.Add(1) == 1 {
+				w.WriteHeader(http.StatusConflict)
+				json.NewEncoder(w).Encode(map[string]string{"error": "tool_graph_scope_changed", "message": "请重新预览"})
+				return
+			}
+			if body.Token != "independent" {
+				t.Errorf("sent stale scope: %+v", body)
+			}
+			json.NewEncoder(w).Encode(ToolGraphJob{Operation: body.Operation, Status: "result_unknown"})
+		default:
+			t.Error("unexpected graph operation", r.Method, r.URL.Path)
+		}
+	})
+	tokenPath := filepath.Join(t.TempDir(), "manager-token")
+	if err := os.WriteFile(tokenPath, []byte(strings.Repeat("synthetic", 5)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a := projectUIFixture()
+	a.config.ProjectControl = &ProjectControlConfig{URL: server.URL, ManagementTokenFile: tokenPath}
+	a.client.HTTP = server.client
+	updates := make(chan func(), 10)
+	a.dispatch = func(fn func()) { updates <- fn }
+	a.toolGraph = toolGraphUIState{Open: true, Project: "p", Preview: &ToolGraphPreview{Sessions: 1, Steps: 1, Token: "stale"}}
+	a.toolGraphAction("start")
+	drainReading(t, updates, func() bool { return !a.toolGraph.Busy })
+	tt := ui.NewTester(func(c *ui.Context) { ui.Column(c).Fill(); a.toolGraphDialog(c) }, 1200, 820)
+	if a.toolGraph.Preview != nil || !tt.HasText("重新预览") || tt.HasText("开始建图") {
+		t.Fatal("stale response left a stale submission action", tt.Texts())
+	}
+	a.toolGraphAction("start")
+	if a.toolGraph.Busy || posts.Load() != 1 {
+		t.Fatal("stale preview was submitted again")
+	}
+
+	a.PreviewToolGraph("p")
+	drainReading(t, updates, func() bool { return !a.toolGraph.Busy })
+	tt.Frame()
+	if !tt.HasText("开始建图") || !tt.HasText("结果待核对") {
+		t.Fatal("independent scope was hidden by the prior unknown job", tt.Texts())
+	}
+	a.toolGraphAction("start")
+	drainReading(t, updates, func() bool { return !a.toolGraph.Busy })
+	a.toolGraphAction("start")
+	if a.toolGraph.Busy || posts.Load() != 2 {
+		t.Fatal("newly unknown scope was submitted again")
 	}
 }

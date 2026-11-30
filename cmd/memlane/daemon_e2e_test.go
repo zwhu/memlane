@@ -65,7 +65,7 @@ class Backend(CogneeBackend):
         return {'entry_id': doc, 'document_id': doc}
 
     async def extract(self, payload):
-        await self._dataset(payload.scope, 'write', allow_provision=True)
+        user, _ = await self._dataset(payload.scope, 'write', allow_provision=True)
         assert payload.expected_model_digest == handoff.active_digest
         ds_items = self.items.get(payload.scope.dataset_id, {})
         touched = []
@@ -78,7 +78,13 @@ class Backend(CogneeBackend):
                 if item.get('session_id') in payload.session_ids:
                     item['ready'] = True
                     touched.append(item_id)
-        return {'touched_doc_ids': touched, 'covered_entry_ids': [doc for doc in (payload.expected_entry_ids or []) if doc in touched]}
+        covered = set(touched)
+        if payload.mode == 'sessions':
+            uid, manager = self._session_manager_for(user)
+            for sid in payload.session_ids:
+                traces = await manager.get_agent_trace_session(user_id=uid, session_id=sid)
+                covered.update(str(row.trace_id) for row in traces)
+        return {'touched_doc_ids': touched, 'covered_entry_ids': [doc for doc in (payload.expected_entry_ids or []) if doc in covered]}
 
     async def search(self, payload, limit):
         for scope in payload.scopes:
@@ -419,6 +425,20 @@ func TestLiveGoPythonGatewayE2E(t *testing.T) {
 		t.Fatal(denied)
 	}
 	manage("PUT", "/api/projects/fresh/acl/agent", map[string]any{"access": "maintain", "capture": true, "auto_process": false}, 200)
+	archived := agent("/ingest", map[string]any{"kind": "capture_qa", "workspace": freshWorkspace, "session_id": "fresh-local-only",
+		"message_id": "paused", "content": map[string]string{"question": "Locally archived while paused", "answer": "Read before provisioning"}}, 202)
+	if archived["status"] != "archived_only" {
+		t.Fatalf("paused automatic processing receipt: %v", archived)
+	}
+	pausedHistory := manage("GET", "/api/raw-records/session-history?dataset_id="+freshDataset+"&session_id=fresh-local-only", nil, 200)
+	if pausedHistory["msg_count"] != float64(1) || pausedHistory["history_available"] != true {
+		t.Fatalf("paused history: %v", pausedHistory)
+	}
+	if stillUnavailable := internal("GET", "/items?dataset_id="+freshDataset, nil, 404); stillUnavailable["detail"] != "dataset_not_provisioned" {
+		t.Fatal("archive-only capture provisioned the engine dataset")
+	}
+	manage("PUT", "/api/projects/fresh/acl/agent", map[string]any{"access": "maintain", "capture": true, "auto_process": true}, 200)
+	manage("PUT", "/api/projects/fresh/tool-graph/settings", map[string]any{"enabled": true}, 200)
 	for _, capture := range []struct {
 		kind    string
 		content map[string]string

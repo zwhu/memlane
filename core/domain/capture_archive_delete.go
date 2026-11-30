@@ -1,0 +1,160 @@
+package domain
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+)
+
+type CaptureArchiveScope struct {
+	DatasetID, SessionID, AgentID, UserID string
+}
+
+const captureArchiveScopeSQL = `dataset_id=? AND session_id=? AND agent_id=? AND user_id=?`
+const captureArchiveCleanupStateSQL = `SELECT archive_cleanup_state FROM capture_messages
+	WHERE ` + captureArchiveScopeSQL + ` AND archive_state='deleted' LIMIT 1`
+
+func (a CaptureArchiveScope) args() []any {
+	return []any{a.DatasetID, a.SessionID, a.AgentID, a.UserID}
+}
+
+func (s *Store) CaptureArchiveCleanupState(ctx context.Context, a CaptureArchiveScope) (string, error) {
+	var state string
+	err := s.db.QueryRowContext(ctx, captureArchiveCleanupStateSQL, a.args()...).Scan(&state)
+	return state, rowError(err)
+}
+
+// EraseCaptureArchive retains the stable identity as a tombstone. A retry can
+// conclude cache cleanup independently of the already hidden local history.
+func (s *Store) EraseCaptureArchive(ctx context.Context, a CaptureArchiveScope) (string, error) {
+	var cleanup string
+	err := s.WithTx(ctx, func(tx *sql.Tx) error {
+		var available, pending, alternativeOwner bool
+		if err := tx.QueryRowContext(ctx, `SELECT
+			COALESCE(MAX(archive_state IN ('available','legacy_missing')),0),
+			COALESCE(MAX(archive_cleanup_state IN ('pending','needs_review') OR archive_state IN ('available','legacy_missing')
+			 AND (attempts>0 OR receipt_status='saved')),0),
+			COALESCE(MAX(archive_cleanup_state='needs_review' OR archive_state IN ('available','legacy_missing')
+			 AND json_valid(payload_json) AND COALESCE(json_extract(payload_json,'$.engine_user_id'),'')<>''),0)
+			FROM capture_messages WHERE `+captureArchiveScopeSQL, a.args()...).Scan(&available, &pending, &alternativeOwner); err != nil {
+			return err
+		}
+		if !available {
+			return rowError(tx.QueryRowContext(ctx, captureArchiveCleanupStateSQL, a.args()...).Scan(&cleanup))
+		}
+		cleanup = "complete"
+		if pending {
+			cleanup = "pending"
+			ambiguous, err := captureArchiveCleanupAmbiguous(ctx, tx, a)
+			if err != nil {
+				return err
+			}
+			if alternativeOwner || ambiguous {
+				cleanup = "needs_review"
+			}
+		}
+		args := append([]any{cleanup, NowUTCMicro()}, a.args()...)
+		return execSQL(ctx, tx, `UPDATE capture_messages
+			SET archive_state='deleted',archive_cleanup_state=?,updated_at=?,payload_json='{}',archive_title='',
+			status='succeeded',last_error='',last_error_at='',extract_error='',extract_error_at='',
+			extract_target='',extract_batch_id='',extract_attempt_id='',
+			extract_result_unknown=0,extract_work_phase='not_required',extract_ready_at=''
+			WHERE `+captureArchiveScopeSQL+` AND archive_state IN ('available','legacy_missing','deleted')`, args...)
+	})
+	return cleanup, err
+}
+
+func captureArchiveCleanupAmbiguous(ctx context.Context, tx *sql.Tx, a CaptureArchiveScope) (bool, error) {
+	var ambiguous bool
+	args := append([]any{a.SessionID}, a.args()...)
+	args = append(args, a.SessionID, a.DatasetID, a.DatasetID, a.SessionID)
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM capture_messages WHERE session_id=?
+		AND NOT (`+captureArchiveScopeSQL+`) AND (attempts>0 OR receipt_status='saved'))
+		OR EXISTS(SELECT 1 FROM catalog_sessions WHERE session_id=? AND dataset_id<>?)
+		OR (SELECT COUNT(*) FROM catalog_sessions WHERE dataset_id=? AND session_id=?)>1`, args...).Scan(&ambiguous)
+	return ambiguous, err
+}
+
+func (s *Store) SetCaptureArchiveCleanupOutcome(ctx context.Context, a CaptureArchiveScope, state string) error {
+	if state != "complete" && state != "needs_review" {
+		return ErrInvalidArgument
+	}
+	return s.WithTx(ctx, func(tx *sql.Tx) error {
+		return execSQL(ctx, tx, `UPDATE capture_messages SET archive_cleanup_state=?
+			WHERE `+captureArchiveScopeSQL+` AND archive_state='deleted' AND archive_cleanup_state='pending'`, append([]any{state}, a.args()...)...)
+	})
+}
+
+// ClaimDueCaptureArchiveCleanup records the attempt before engine I/O so
+// shutdown and connection loss return to the same bounded retry schedule.
+// It moves an ambiguous claim to needs_review and reports it as not ready.
+func (s *Store) ClaimDueCaptureArchiveCleanup(ctx context.Context, before, now string, activeDatasets []string) (CaptureArchiveScope, bool, error) {
+	var scope CaptureArchiveScope
+	var ready bool
+	excluded, err := json.Marshal(activeDatasets)
+	if err != nil {
+		return scope, false, err
+	}
+	err = s.WithTx(ctx, func(tx *sql.Tx) error {
+		if err := tx.QueryRowContext(ctx, `SELECT dataset_id,session_id,agent_id,user_id FROM capture_messages m
+			WHERE archive_state='deleted' AND archive_cleanup_state='pending' AND updated_at<=?
+			AND EXISTS(SELECT 1 FROM projects p WHERE p.dataset_id=m.dataset_id)
+			AND NOT EXISTS(SELECT 1 FROM json_each(?) WHERE value=m.dataset_id)
+			ORDER BY updated_at,message_row_id LIMIT 1`, before, string(excluded)).Scan(&scope.DatasetID, &scope.SessionID, &scope.AgentID, &scope.UserID); err != nil {
+			return rowError(err)
+		}
+		ambiguous, err := captureArchiveCleanupAmbiguous(ctx, tx, scope)
+		if err != nil {
+			return err
+		}
+		ready = !ambiguous
+		state := "pending"
+		if ambiguous {
+			state = "needs_review"
+		}
+		return execSQL(ctx, tx, `UPDATE capture_messages SET updated_at=?,archive_cleanup_state=? WHERE `+captureArchiveScopeSQL+
+			` AND archive_state='deleted' AND archive_cleanup_state='pending'`, append([]any{now, state}, scope.args()...)...)
+	})
+	return scope, ready, err
+}
+
+func (s *Store) QueueArchivedQA(ctx context.Context, scope CaptureArchiveScope, archiveIDs []string, limits CaptureLimits) (int, error) {
+	var queued int
+	err := s.WithTx(ctx, func(tx *sql.Tx) error {
+		for _, id := range archiveIDs {
+			var payloadBytes int
+			var alreadyQueued bool
+			args := append(scope.args(), id)
+			if err := tx.QueryRowContext(ctx, `SELECT LENGTH(CAST(payload_json AS BLOB)),
+			  archive_manual_requested_at<>'' OR delivery_purpose<>'archive_only' OR archive_auxiliary_kind<>''
+			  FROM capture_messages WHERE `+captureArchiveScopeSQL+` AND message_row_id=?
+			  AND archive_state='available' AND kind='capture_qa' AND id<>''
+			  ORDER BY message_row_id LIMIT 1`, args...).Scan(&payloadBytes, &alreadyQueued); err != nil {
+				return rowError(err)
+			}
+			if alreadyQueued {
+				continue
+			}
+			if err := checkInboxCapacityTx(ctx, tx, limits, payloadBytes); err != nil {
+				return err
+			}
+			now := NowUTCMicro()
+			args = append([]any{now, now, now}, args...)
+			result, err := tx.ExecContext(ctx, `UPDATE capture_messages SET archive_manual_requested_at=?,status='pending',
+			  capture_phase='pending',capture_phase_at=?,extract_work_phase='awaiting_capture',updated_at=?,
+			  project_id=COALESCE((SELECT p.id FROM projects p WHERE p.dataset_id=capture_messages.dataset_id ORDER BY p.id LIMIT 1),project_id)
+			  WHERE `+captureArchiveScopeSQL+` AND message_row_id=? AND archive_state='available' AND kind='capture_qa'
+			  AND archive_manual_requested_at='' AND delivery_purpose='archive_only' AND receipt_status<>'saved'`, args...)
+			if err != nil {
+				return err
+			}
+			n, err := result.RowsAffected()
+			if err != nil {
+				return err
+			}
+			queued += int(n)
+		}
+		return nil
+	})
+	return queued, err
+}

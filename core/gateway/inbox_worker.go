@@ -44,6 +44,7 @@ const (
 )
 
 const (
+	captureCacheRetention          = 7 * 24 * time.Hour
 	maxDirectSessionQABatch        = 32
 	shortExtractCooldownThreshold  = 30 * time.Second
 	stopCancelBarrierTimeout       = 7 * time.Second
@@ -78,6 +79,7 @@ type InboxWorker struct {
 	startedAt              string
 	needsRecovery          atomic.Bool
 	completedSincePrune    atomic.Int64
+	nextArchiveCleanupScan atomic.Int64
 	extractBackoffMu       sync.Mutex
 	extractBackoffNext     time.Time
 	extractBackoffDur      time.Duration
@@ -550,12 +552,14 @@ func (w *InboxWorker) sessionHasInFlightInbox(ctx context.Context, datasetID, se
 	return exists, err
 }
 
-func (w *InboxWorker) sessionNeedsConsolidation(ctx context.Context, datasetID, sessionID string) (bool, error) {
+func (w *InboxWorker) sessionNeedsConsolidation(ctx context.Context, datasetID, sessionID, agentID string) (bool, error) {
 	var exists bool
 	err := w.cfg.Store.DB().QueryRowContext(ctx,
-		`SELECT EXISTS(SELECT 1 FROM capture_messages WHERE dataset_id=? AND session_id=?
+		`SELECT EXISTS(SELECT 1 FROM capture_work_messages WHERE dataset_id=? AND session_id=?
+			AND (agent_id='' OR agent_id=?) AND archive_state<>'deleted'
+			AND (delivery_purpose<>'archive_only' OR archive_manual_requested_at<>'')
 			AND (receipt_status<>'' OR status IN ('pending','processing','succeeded')))`,
-		datasetID, sessionID).Scan(&exists)
+		datasetID, sessionID, agentID).Scan(&exists)
 	return exists, err
 }
 
@@ -577,8 +581,39 @@ func (w *InboxWorker) flushSession(ctx context.Context, job domain.SessionFlushJ
 }
 
 var errExtractionResultUnconfirmed = errors.New("extraction result unconfirmed")
+var errArchiveDeliveryUnconfirmed = errors.New("capture delivery result unconfirmed")
+
+func authorizeArchivedExtraction(ctx context.Context, store *domain.Store, job domain.SessionFlushJob) error {
+	type actor struct {
+		ID     string
+		Manual bool
+	}
+	actors, err := readRows(ctx, store.DB(), `SELECT DISTINCT agent_id,archive_manual_requested_at<>''
+		FROM capture_messages WHERE extract_batch_id=? AND extract_attempt_id=? AND delivery_policy_version<>''
+		AND archive_state='available'`, []any{job.ID, job.AttemptID}, func(row rowScanner) (actor, error) {
+		var item actor
+		err := row.Scan(&item.ID, &item.Manual)
+		return item, err
+	})
+	if err != nil {
+		return err
+	}
+	for _, actor := range actors {
+		acl, err := store.EvaluateProjectACL(ctx, job.ProjectID, actor.ID)
+		if err != nil {
+			return err
+		}
+		if acl.Access != domain.AccessMaintain || !actor.Manual && !acl.CanAutoProcess {
+			return domain.ErrForbidden
+		}
+	}
+	return nil
+}
 
 func runCaptureExtraction(ctx context.Context, store *domain.Store, runner engine.MemoryEngine, job domain.SessionFlushJob, req engine.ExtractRequest) (engine.ExtractResult, error) {
+	if err := authorizeArchivedExtraction(ctx, store, job); err != nil {
+		return engine.ExtractResult{}, err
+	}
 	if err := store.BeginSessionExtractionRequest(ctx, job); err != nil {
 		return engine.ExtractResult{}, err
 	}
@@ -599,6 +634,13 @@ func runCaptureExtraction(ctx context.Context, store *domain.Store, runner engin
 		return store.MarkSessionExtractionDispatched(finish, job)
 	}
 	result, err := runner.Extract(ctx, req)
+	if err == nil && result.OK && req.Mode == engine.ExtractModeSessions {
+		for _, id := range job.ToolEvidenceIDs {
+			if !slices.Contains(result.CoveredEntryIDs, id) {
+				return result, fmt.Errorf("tool evidence coverage unconfirmed: %w", errExtractionResultUnconfirmed)
+			}
+		}
+	}
 	var failure *engine.EngineError
 	if dispatched.Load() && errors.As(err, &failure) && failure.StatusCode == 0 && failure.Code == "unavailable" {
 		err = errors.Join(errExtractionResultUnconfirmed, err)
@@ -729,6 +771,17 @@ func (w *InboxWorker) ProcessOnce(ctx context.Context) (bool, error) {
 
 	if w.server != nil && !w.server.managedEngineGateOpen() {
 		return false, nil
+	}
+	if w.server != nil {
+		if _, supported := w.cfg.Engine.(engine.SessionCacheCleaner); supported {
+			now := w.clock()
+			next := w.nextArchiveCleanupScan.Load()
+			if now.UnixNano() >= next && w.nextArchiveCleanupScan.CompareAndSwap(next, now.Add(5*time.Second).UnixNano()) {
+				if worked, err := w.server.retryDueRawSessionCleanup(ctx, now); worked || err != nil {
+					return worked, err
+				}
+			}
+		}
 	}
 
 	allowDeferredQA := w.cfg.SessionExtractQuietWindow > 0
@@ -1298,7 +1351,7 @@ func (w *InboxWorker) finishInboxItem(ctx context.Context, item domain.CaptureIn
 	cooldownDur, err := w.process(ctx, item, fastLane)
 	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	if errors.Is(err, errExtractionResultUnconfirmed) {
+	if errors.Is(err, errExtractionResultUnconfirmed) || errors.Is(err, errArchiveDeliveryUnconfirmed) {
 		return true, nil
 	}
 	var pubErr *catalogPublishError
@@ -1395,7 +1448,9 @@ func (w *InboxWorker) finishCoalescedSessionQABatch(ctx context.Context, batch [
 			if errors.Is(err, errExtractionPausedModelUnverified) || (errors.Is(err, context.Canceled) && w.isStopping()) {
 				return requeueAll(append(ingested, batch[i:]...))
 			}
-			markFailedOne(it.ID, sanitizeError(err))
+			if !errors.Is(err, errArchiveDeliveryUnconfirmed) {
+				markFailedOne(it.ID, sanitizeError(err))
+			}
 			continue
 		}
 		ingested = append(ingested, it)
@@ -1550,11 +1605,40 @@ func extractionTransportUnconfirmed(err error) bool {
 	var failure *engine.EngineError
 	if errors.As(err, &failure) {
 		switch failure.Code {
-		case "engine_timeout", "extract_timeout":
+		case "engine_timeout", "extract_timeout", "provider_timeout", "session_materials_expired":
 			return true
 		}
 	}
 	return false
+}
+
+var errCaptureSessionScopeConflict = errors.New("engine_session_scope_requires_review")
+
+// chooseCaptureSessionOwner prevents two host identities from writing to one
+// official owner/session pair. Existing receipts take priority, followed by the
+// first eligible business row. The row order stays stable across retries.
+func (w *InboxWorker) chooseCaptureSessionOwner(ctx context.Context, item domain.CaptureInboxItem) error {
+	var valid bool
+	err := w.cfg.Store.DB().QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM capture_messages current
+		WHERE current.id=? AND current.status='processing' AND current.attempts=?
+		AND current.archive_state<>'deleted'
+		AND (current.delivery_purpose='' OR EXISTS (
+			SELECT 1 FROM (
+				SELECT first.dataset_id, first.agent_id, first.user_id
+				FROM capture_messages first
+				WHERE first.session_id=current.session_id AND first.kind IN ('capture_qa','capture_trace')
+				AND (first.receipt_status='saved' OR first.delivery_purpose IN ('qa','tool_evidence') OR first.archive_manual_requested_at<>'')
+				ORDER BY (first.receipt_status='saved') DESC,first.message_row_id LIMIT 1
+			) owner WHERE owner.dataset_id=current.dataset_id AND owner.agent_id=current.agent_id AND owner.user_id=current.user_id
+		)))`, item.ID, item.Attempts).Scan(&valid)
+	if err != nil {
+		return err
+	}
+	if !valid {
+		return errCaptureSessionScopeConflict
+	}
+	return nil
 }
 
 func (w *InboxWorker) ingestInboxItem(ctx context.Context, item domain.CaptureInboxItem, payload inboxPayload, fastLane bool) (string, error) {
@@ -1577,6 +1661,32 @@ func (w *InboxWorker) ingestInboxItem(ctx context.Context, item domain.CaptureIn
 			return receipt.EntryID, nil
 		} else if rErr != nil && !errors.Is(rErr, domain.ErrNotFound) {
 			return "", fmt.Errorf("lookup capture receipt: %w", rErr)
+		}
+	}
+	if item.Kind == string(engine.IngestKindCaptureQA) || item.Kind == string(engine.IngestKindCaptureTrace) {
+		if err := w.chooseCaptureSessionOwner(ctx, item); err != nil {
+			return "", err
+		}
+		acl, err := w.cfg.Store.EvaluateProjectACL(ctx, item.ProjectID, item.AgentID)
+		if err != nil {
+			return "", err
+		}
+		var archived, manual bool
+		if err := w.cfg.Store.DB().QueryRowContext(ctx, `SELECT delivery_policy_version<>'',archive_manual_requested_at<>''
+			FROM capture_messages WHERE id=?`, item.ID).Scan(&archived, &manual); err != nil {
+			return "", err
+		}
+		if acl.Access != domain.AccessMaintain || archived && !manual && !acl.CanAutoProcess {
+			return "", domain.ErrForbidden
+		}
+		// After the cache's retention interval, absence of the original marker
+		// can no longer prove a prior write never happened.
+		if acceptedAt, ok := domain.ParseUTCMicro(item.CreatedAt); archived && item.Attempts > 1 &&
+			ok && w.clock().Sub(acceptedAt) >= captureCacheRetention {
+			if err := w.cfg.Store.MarkArchiveDeliveryUnconfirmed(ctx, item); err != nil {
+				return "", err
+			}
+			return "", errArchiveDeliveryUnconfirmed
 		}
 	}
 	result, err := w.cfg.Engine.Ingest(ctx, engine.IngestRequest{Scope: scope, Kind: engine.IngestKind(item.Kind),
@@ -1767,6 +1877,9 @@ func isRetryableEnginePause(err error) bool {
 		if engErr.Code == "official_extract_failed" {
 			return false
 		}
+		if engErr.StatusCode == http.StatusTooManyRequests && engErr.Code == "rate_or_quota_limit" {
+			return true
+		}
 		if engErr.StatusCode == http.StatusServiceUnavailable ||
 			engErr.Code == "generation_not_configured" ||
 			engErr.Code == "engine_unavailable" {
@@ -1919,7 +2032,8 @@ func (w *InboxWorker) retryKnownFailures(ctx context.Context, projectID string) 
 	}
 
 	// 2. Retry failed capture_messages and session_flush_jobs entries.
-	query := `SELECT id FROM capture_messages WHERE status='failed' AND extract_result_unknown=0`
+	query := `SELECT id FROM capture_work_messages WHERE status='failed' AND extract_result_unknown=0
+	 AND last_error NOT LIKE '%engine_session_scope_requires_review%'`
 	var args []any
 	if projectID != "" {
 		query += ` AND project_id=?`
@@ -1933,7 +2047,7 @@ func (w *InboxWorker) retryKnownFailures(ctx context.Context, projectID string) 
 	if err != nil {
 		return retried, err
 	}
-	flushQuery := `SELECT DISTINCT extract_batch_id FROM capture_messages WHERE extract_work_phase='failed' AND extract_result_unknown=0
+	flushQuery := `SELECT DISTINCT extract_batch_id FROM capture_work_messages WHERE extract_work_phase='failed' AND extract_result_unknown=0
 	 AND extract_batch_id<>'' AND extract_target IN ('session','session_end')`
 	var flushArgs []any
 	if projectID != "" {
@@ -2011,7 +2125,7 @@ func (w *InboxWorker) summary(ctx context.Context, db sqlRead, projectID string)
 		where = " AND project_id IN (SELECT id FROM projects)"
 	}
 	err := db.QueryRowContext(ctx, `SELECT COUNT(*) FILTER(WHERE status='pending'),COUNT(*) FILTER(WHERE status='processing'),
-		COUNT(*) FILTER(WHERE status='succeeded'),COUNT(*) FILTER(WHERE status='failed' AND extract_result_unknown=0) FROM capture_messages WHERE 1=1`+where, args...).
+		COUNT(*) FILTER(WHERE status='succeeded'),COUNT(*) FILTER(WHERE status='failed' AND extract_result_unknown=0) FROM capture_work_messages WHERE 1=1`+where, args...).
 		Scan(&out.Pending, &out.Processing, &out.Succeeded, &out.Failed)
 	if err != nil {
 		return out, err
@@ -2022,8 +2136,8 @@ func (w *InboxWorker) summary(ctx context.Context, db sqlRead, projectID string)
 		COUNT(*) FILTER(WHERE extract_work_phase='failed' AND status<>'failed' AND extract_result_unknown=0),
 		COUNT(*) FILTER(WHERE extract_result_unknown<>0),
 		COUNT(*) FILTER(WHERE extract_result_unknown<>0 AND extract_checked_at<>''),
-		COUNT(*) FILTER(WHERE extract_result_unknown<>0 AND extract_checked_at<>'' AND CASE WHEN json_valid(payload_json) THEN json_type(payload_json,'$.content') END='object')
-		FROM capture_messages WHERE 1=1`+where, args...).
+		COUNT(*) FILTER(WHERE extract_result_unknown<>0 AND extract_checked_at<>'' AND archive_state='available')
+		FROM capture_work_messages WHERE 1=1`+where, args...).
 		Scan(&flushPending, &flushProcessing, &flushFailed, &out.ExtractionUnconfirmed, &out.ExtractionChecked, &out.ExtractionCheckedArchived)
 	if err != nil {
 		return out, err
@@ -2061,10 +2175,10 @@ func (w *InboxWorker) summary(ctx context.Context, db sqlRead, projectID string)
 	unionArgs = append(unionArgs, args...)
 	unionArgs = append(unionArgs, args...)
 	out.RecentFailures, err = readRows(ctx, db, `SELECT id,project_id,last_error,attempts,updated_at,last_error_at FROM (
-		SELECT id,project_id,last_error,attempts,updated_at,last_error_at FROM capture_messages WHERE status='failed' AND extract_result_unknown=0`+where+`
+		SELECT id,project_id,last_error,attempts,updated_at,last_error_at FROM capture_work_messages WHERE status='failed' AND extract_result_unknown=0`+where+`
 		UNION ALL
 		SELECT extract_batch_id,project_id,extract_error,extract_attempts,extract_work_phase_at,extract_error_at
-		 FROM capture_messages WHERE extract_work_phase='failed' AND status<>'failed' AND extract_result_unknown=0`+where+`
+		 FROM capture_work_messages WHERE extract_work_phase='failed' AND status<>'failed' AND extract_result_unknown=0`+where+`
 	) ORDER BY updated_at DESC,id LIMIT 20`, unionArgs, func(row rowScanner) (InboxFailure, error) {
 		var f InboxFailure
 		err := row.Scan(&f.ID, &f.ProjectID, &f.LastError, &f.Attempts, &f.UpdatedAt, &f.LastErrorAt)

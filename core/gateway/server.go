@@ -23,20 +23,20 @@ import (
 )
 
 type Config struct {
-	Store             *domain.Store
-	Engine            engine.MemoryEngine
-	Models            engine.ModelController
-	Projector         engine.CatalogProjector
-	CompletionHandler http.Handler
-	MCPHandler        http.Handler
-	ProfilesHandler   http.Handler
-	ManagementToken   string
-	AgentTokens       map[string]string
-	OutputLanguage    string
-	MaxBodyBytes      int64
-	SearchTimeout        time.Duration
-	InboxWorkers         int
-	InboxPollInterval    time.Duration
+	Store                     *domain.Store
+	Engine                    engine.MemoryEngine
+	Models                    engine.ModelController
+	Projector                 engine.CatalogProjector
+	CompletionHandler         http.Handler
+	MCPHandler                http.Handler
+	ProfilesHandler           http.Handler
+	ManagementToken           string
+	AgentTokens               map[string]string
+	OutputLanguage            string
+	MaxBodyBytes              int64
+	SearchTimeout             time.Duration
+	InboxWorkers              int
+	InboxPollInterval         time.Duration
 	InboxMaxPendingItems      int
 	InboxMaxPendingBytes      int64
 	InboxPruneInterval        int
@@ -48,12 +48,12 @@ type Config struct {
 	ConflictReviewInterval    time.Duration
 	ConflictReviewIdleDelay   time.Duration
 	DiscoveryOptions          agents.DiscoveryOptions
-	ConflictPolicy    *agents.ConflictPolicy
-	DaemonStatus      func(context.Context) map[string]any
-	CursorSecret      []byte
-	ProbeRuntime      map[string]any
-	BridgeEndpoint    string
-	BridgeTokenFile   string
+	ConflictPolicy            *agents.ConflictPolicy
+	DaemonStatus              func(context.Context) map[string]any
+	CursorSecret              []byte
+	ProbeRuntime              map[string]any
+	BridgeEndpoint            string
+	BridgeTokenFile           string
 }
 
 type Server struct {
@@ -174,7 +174,9 @@ func NewServer(cfg Config) (*Server, error) {
 		Store:       cfg.Store,
 		AgentTokens: cfg.AgentTokens,
 	})
-	if setter, ok := cfg.MCPHandler.(interface{ SetAuthenticator(*agentauth.Authenticator) }); ok {
+	if setter, ok := cfg.MCPHandler.(interface {
+		SetAuthenticator(*agentauth.Authenticator)
+	}); ok {
 		setter.SetAuthenticator(auth)
 	}
 	s := &Server{
@@ -240,6 +242,10 @@ func (s *Server) routes() http.Handler {
 	both("GET", "/projects/{id}/raw-records", s.rawRecords)
 	both("GET", "/projects/{id}/raw-records/sessions/{sid}/children", s.rawRecords)
 	both("GET", "/raw-records/session-history", s.rawSessionHistory)
+	both("GET", "/raw-records/session-message", s.rawSessionMessage)
+	both("DELETE", "/projects/{id}/raw-records/sessions/{sid}", s.rawSessionCleanup)
+	both("GET", "/projects/{id}/raw-records/sessions/{sid}", s.rawSessionCleanup)
+	both("POST", "/projects/{id}/raw-records/sessions/{sid}/extract-qa", s.extractArchivedQA)
 	both("GET", "/datasets/{ds}/sessions/{sid}", s.session)
 	mux.HandleFunc("GET /api/common", s.commonList)
 	mux.HandleFunc("GET /v1/common/knowledge", s.commonList)

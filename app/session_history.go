@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
 
 type SessionHistoryPage struct {
+	HistoryCursor string `json:"history_cursor,omitempty"`
 	SessionDetail
 	Paging      bool              `json:"history_paging"`
 	QAOffset    int               `json:"qa_offset"`
@@ -91,6 +93,13 @@ func mergeSessionHistoryMeta(item *Item, page SessionHistoryPage, refreshChildre
 	}
 }
 
+func sessionHistoryUnavailable(reason string) string {
+	if reason == "legacy_missing" {
+		return "早期原文不可用"
+	}
+	return "原始会话原文已过期或未留存"
+}
+
 func sessionItemFromHistoryPage(item Item, page SessionHistoryPage) (Item, *SessionHistoryPage) {
 	if page.Dataset != "" {
 		item.Dataset = page.Dataset
@@ -107,7 +116,7 @@ func sessionItemFromHistoryPage(item Item, page SessionHistoryPage) (Item, *Sess
 	mergeSessionHistoryMeta(&item, page, true)
 	item.Detail, item.Body = &page.SessionDetail, sessionPageBody(page.SessionDetail)
 	if page.HistoryAvailable != nil && !*page.HistoryAvailable {
-		item.SessionSummary = "原始会话原文已过期或未留存"
+		item.SessionSummary = sessionHistoryUnavailable(page.HistoryMissingReason)
 	} else {
 		item.SessionSummary = sessionCoverage(page.SessionDetail)
 	}
@@ -161,6 +170,116 @@ func (c Client) readSessionHistory(ctx context.Context, item Item) (Item, *Sessi
 	return out, pagePtr, nil
 }
 
+func (a *App) extractRawSessionQA(s *pane, item Item, archiveID string) {
+	p, project := a.current()
+	control, configured := a.accessClient()
+	if !project || !configured || p.Dataset != item.Dataset || p.ID == "" ||
+		item.Session == nil || !item.Session.ArchiveBacked || s.SourcePage == nil || s.Reading {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	if s.readCancel != nil {
+		s.readCancel()
+	}
+	s.readCancel = cancel
+	s.readRequest++
+	request, epoch, authEpoch := s.readRequest, a.epoch, a.authEpoch
+	s.Reading, s.Error = true, ""
+	go func() {
+		defer cancel()
+		err := control.extractRawSessionQA(ctx, p.ID, item, archiveID)
+		a.Update(func() {
+			if epoch != a.epoch || authEpoch != a.authEpoch || request != s.readRequest || s.Selected == nil ||
+				s.Selected.Key() != item.Key() || s.SourcePage == nil || !a.syncReadingIdentity() {
+				return
+			}
+			s.Reading = false
+			if err != nil {
+				s.Error = "问答提交提炼失败：" + err.Error()
+				return
+			}
+			page := *s.SourcePage
+			page.QAs = slices.Clone(page.QAs)
+			for i := range page.QAs {
+				if page.QAs[i].ArchiveID == archiveID {
+					page.QAs[i].ManualExtractState = "queued"
+					break
+				}
+			}
+			result := *s.Selected
+			result.Detail = &page.SessionDetail
+			s.SourcePage, s.Selected = &page, &result
+		})
+	}()
+}
+
+func (a *App) readFullSessionMessage(s *pane, item Item, id, kind string) {
+	if s.Reading || s.SourcePage == nil || item.Session == nil || !item.Session.ArchiveBacked {
+		return
+	}
+	control, ok := a.accessClient()
+	if !ok {
+		return
+	}
+	if s.readCancel != nil {
+		s.readCancel()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	s.readCancel = cancel
+	s.readRequest++
+	request, epoch, authEpoch := s.readRequest, a.epoch, a.authEpoch
+	s.Reading, s.Error = true, ""
+	go func() {
+		defer cancel()
+		body, err := control.fullSessionMessage(ctx, item, id, kind)
+		a.Update(func() {
+			if epoch != a.epoch || authEpoch != a.authEpoch || request != s.readRequest || s.Selected == nil ||
+				s.Selected.Key() != item.Key() || s.SourcePage == nil || !a.syncReadingIdentity() {
+				return
+			}
+			s.Reading = false
+			if err != nil {
+				s.Error = "完整原文读取失败：" + err.Error()
+				return
+			}
+			page := *s.SourcePage
+			switch kind {
+			case "capture_qa":
+				var full QA
+				if err = json.Unmarshal(body, &full); err == nil {
+					page.QAs = slices.Clone(page.QAs)
+					for n := range page.QAs {
+						if page.QAs[n].ArchiveID == id {
+							full.ID, full.ArchiveID = page.QAs[n].ID, id
+							full.ManualExtractState = page.QAs[n].ManualExtractState
+							page.QAs[n] = full
+						}
+					}
+				}
+			case "capture_trace":
+				var full Trace
+				if err = json.Unmarshal(body, &full); err == nil {
+					full.Truncated = false
+					page.Traces = slices.Clone(page.Traces)
+					for n := range page.Traces {
+						if page.Traces[n].ArchiveID == id {
+							full.ID, full.ArchiveID = page.Traces[n].ID, id
+							page.Traces[n] = full
+						}
+					}
+				}
+			}
+			if err != nil {
+				s.Error = "完整原文格式无法读取"
+				return
+			}
+			result := *s.Selected
+			result.Detail, result.Body = &page.SessionDetail, sessionPageBody(page.SessionDetail)
+			s.SourcePage, s.Selected = &page, &result
+		})
+	}()
+}
+
 func sourceSession(s *pane) bool {
 	return s != nil && len(s.History) > 0 && s.Selected != nil && s.Selected.Session != nil
 }
@@ -181,12 +300,16 @@ func (a *App) readSessionBatch(s *pane, qa, trace int, appendRows bool) {
 	request, epoch, authEpoch := s.readRequest, a.epoch, a.authEpoch
 	s.Reading, s.Error = true, ""
 	control, hasControl := a.accessClient()
+	var historyCursor string
+	if s.SourcePage != nil && (qa > 0 || trace > 0) {
+		historyCursor = s.SourcePage.HistoryCursor
+	}
 	go func() {
 		defer cancel()
 		var page SessionHistoryPage
 		var err error
 		if hasControl {
-			page, err = control.rawSessionHistory(ctx, item, qa, trace)
+			page, err = control.rawSessionHistory(ctx, item, qa, trace, historyCursor)
 		} else {
 			err = fmt.Errorf("本地网关尚未配置")
 		}
@@ -209,7 +332,7 @@ func (a *App) readSessionBatch(s *pane, qa, trace int, appendRows bool) {
 				page.QAMore, page.TraceMore = false, false
 				mergeSessionHistoryMeta(&item, page, qa == 0 && trace == 0)
 				item.Detail, item.Body = &page.SessionDetail, ""
-				item.SessionSummary = "原始会话原文已过期或未留存"
+				item.SessionSummary = sessionHistoryUnavailable(page.HistoryMissingReason)
 				s.SessionTools = false
 				s.Selected, s.SourcePage = &item, &page
 				return

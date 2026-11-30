@@ -71,7 +71,7 @@ try {
   context = await emit('context', { messages: context.messages });
   assert.deepEqual(context.messages, []);
   await emit('tool_execution_start', { toolCallId: 'tool-1', toolName: 'bash', args: { command: 'synthetic' } });
-  await emit('tool_execution_end', { toolCallId: 'tool-1', toolName: 'bash', result: { text: 'failed' }, isError: true });
+  await emit('tool_execution_end', { toolCallId: 'tool-1', toolName: 'bash', result: { content: [{ type: 'text', text: 'x'.repeat(1100) + '\nfailed' }] }, isError: true });
   await emit('message_end', { message: { role: 'assistant', stopReason: 'toolUse', content: [{ type: 'text', text: 'intermediate tool commentary' }] } });
   await emit('message_end', { message: { role: 'assistant', stopReason: 'length', content: [{ type: 'text', text: 'truncated answer' }] } });
   await emit('message_end', { message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'synthetic answer' }] } });
@@ -82,6 +82,8 @@ try {
   assert.equal(traces.length, 1);
   assert.equal(traces[0].message_id, 'tool:tool-1');
   assert.equal(traces[0].content.status, 'error');
+  assert.equal(traces[0].content.error_message.length, 1000);
+  assert.ok(traces[0].content.error_message.endsWith('failed'));
   assert.deepEqual(traces[0].content.method_params, { command: 'synthetic' });
   const qa = calls.filter(c => c.path === '/ingest' && c.kind === 'capture_qa');
   assert.equal(qa.length, 1);

@@ -392,19 +392,19 @@ func TestGatewayWireParityRawRecordsSubagentsAndLabelCleanup(t *testing.T) {
 		{
 			DatasetID: datasetID, UserID: userID, AgentID: "antigravity-1", SessionID: verifSID, Status: "active",
 			StartedAt: domain.FormatUTCNS(baseTime.Add(time.Minute)), LastActivityAt: domain.FormatUTCNS(baseTime.Add(3 * time.Minute)),
-			SortTSDescKey: -baseTime.Add(3 * time.Minute).UnixNano(),
+			SortTSDescKey:   -baseTime.Add(3 * time.Minute).UnixNano(),
 			ParentSessionID: parentSID, RootSessionID: parentSID, SubagentRole: "verifier", NestingDepth: 1, IsTopLevel: false,
 		},
 		{
 			DatasetID: datasetID, UserID: userID, AgentID: "antigravity-1", SessionID: monSID, Status: "active",
 			StartedAt: domain.FormatUTCNS(baseTime.Add(2 * time.Minute)), LastActivityAt: domain.FormatUTCNS(baseTime.Add(2 * time.Minute)),
-			SortTSDescKey: -baseTime.Add(2 * time.Minute).UnixNano(),
+			SortTSDescKey:   -baseTime.Add(2 * time.Minute).UnixNano(),
 			ParentSessionID: parentSID, RootSessionID: parentSID, SubagentRole: "monitor", NestingDepth: 1, IsTopLevel: false,
 		},
 		{
 			DatasetID: datasetID, UserID: userID, AgentID: "antigravity-1", SessionID: orphanSID, Status: "active",
 			StartedAt: domain.FormatUTCNS(baseTime), LastActivityAt: domain.FormatUTCNS(baseTime.Add(time.Minute)),
-			SortTSDescKey: -baseTime.Add(time.Minute).UnixNano(),
+			SortTSDescKey:   -baseTime.Add(time.Minute).UnixNano(),
 			ParentSessionID: "missing-parent-999", RootSessionID: "missing-parent-999", SubagentRole: "explorer", NestingDepth: 1, IsTopLevel: true,
 		},
 	} {
@@ -788,7 +788,7 @@ func TestGatewayWireParityProjectAndCommonACLMatrix(t *testing.T) {
 		if idx < 0 || idx+2 >= len(texts) {
 			t.Fatalf("agent card %q not found cleanly in rendered texts: %v", card.name, texts)
 		}
-		window := texts[idx : min(len(texts), idx+5)]
+		window := texts[idx:min(len(texts), idx+5)]
 		foundDesc, foundTier := false, false
 		for _, txt := range window {
 			if txt == card.desc {
@@ -1254,16 +1254,16 @@ func TestGatewayWireParityGenerationBridgesAndConnections(t *testing.T) {
 	check(os.WriteFile(filepath.Join(traeApp, "Contents", "Info.plist"), []byte(plist), 0o600))
 
 	files := map[string]string{
-		filepath.Join(home, ".codex", "auth.json"):                                          `{"token":"wire-codex-secret-never-leak"}`,
-		filepath.Join(home, ".codex", "config.toml"):                                        "model = \"gpt-5.4\"\nmodel_reasoning_effort = \"high\"\nservice_tier = \"fast\"\n",
-		filepath.Join(home, ".codex", "hooks.json"):                                         `{"hooks":{"Stop":[{"_memlane_managed":"memlane-hook","hooks":[{"type":"command","command":"/bin/memlane hook codex Stop --gateway-url http://127.0.0.1:18174 --key-file /tmp/k","_memlane_managed":"memlane-hook"}]}]}}`,
-		filepath.Join(home, ".pi", "agent", "auth.json"):                                    `{"token":"wire-pi-secret-never-leak"}`,
-		filepath.Join(home, ".pi", "agent", "settings.json"):                                `{"defaultProvider":"deepseek","defaultModel":"deepseek-reasoner","defaultThinkingLevel":"medium"}`,
+		filepath.Join(home, ".codex", "auth.json"):                                               `{"token":"wire-codex-secret-never-leak"}`,
+		filepath.Join(home, ".codex", "config.toml"):                                             "model = \"gpt-5.4\"\nmodel_reasoning_effort = \"high\"\nservice_tier = \"fast\"\n",
+		filepath.Join(home, ".codex", "hooks.json"):                                              `{"hooks":{"Stop":[{"_memlane_managed":"memlane-hook","hooks":[{"type":"command","command":"/bin/memlane hook codex Stop --gateway-url http://127.0.0.1:18174 --key-file /tmp/k","_memlane_managed":"memlane-hook"}]}]}}`,
+		filepath.Join(home, ".pi", "agent", "auth.json"):                                         `{"token":"wire-pi-secret-never-leak"}`,
+		filepath.Join(home, ".pi", "agent", "settings.json"):                                     `{"defaultProvider":"deepseek","defaultModel":"deepseek-reasoner","defaultThinkingLevel":"medium"}`,
 		filepath.Join(home, ".pi", "agent", "extensions", "memlane-cognee", "host-binding.json"): `{"managed_by":"memlane","gateway_url":"http://127.0.0.1:18174","token_file":"/tmp/k"}`,
-		filepath.Join(home, ".trae", "cli", "auth.json"):                                    `{"token":"wire-traex-secret-never-leak"}`,
-		filepath.Join(home, ".trae", "traecli.toml"):                                        "model = \"doubao-seed-code\"\n",
-		filepath.Join(home, ".trae-cn", "hooks.json"):                                       `{"version":1,"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"python3 '/home/.trae/managed-marketplaces/trae_ide-0123456789abcdef01234567/0123456789abcdef0123/plugins/cognee/scripts/trae_ide_hook.py' UserPromptSubmit"}]}]}}`,
-		filepath.Join(home, ".gemini", "antigravity-cli", "settings.json"):                  `{"model":"gemini-2.5-pro"}`,
+		filepath.Join(home, ".trae", "cli", "auth.json"):                                         `{"token":"wire-traex-secret-never-leak"}`,
+		filepath.Join(home, ".trae", "traecli.toml"):                                             "model = \"doubao-seed-code\"\n",
+		filepath.Join(home, ".trae-cn", "hooks.json"):                                            `{"version":1,"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"python3 '/home/.trae/managed-marketplaces/trae_ide-0123456789abcdef01234567/0123456789abcdef0123/plugins/cognee/scripts/trae_ide_hook.py' UserPromptSubmit"}]}]}}`,
+		filepath.Join(home, ".gemini", "antigravity-cli", "settings.json"):                       `{"model":"gemini-2.5-pro"}`,
 	}
 	check(os.MkdirAll(filepath.Join(home, ".gemini", "config"), 0o700))
 	check(os.MkdirAll(filepath.Join(home, ".claude"), 0o700))
@@ -2448,5 +2448,199 @@ done
 	tt.Frame()
 	if !tt.HasText("自动采集正常") {
 		t.Fatalf("expected Codex to flip to 自动采集正常 after trusting hooks and clicking 重新检测: %v", tt.Texts())
+	}
+}
+
+func TestGatewayWireParityArchivedHistoryAndManagement(t *testing.T) {
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir := t.TempDir()
+	store, err := domain.OpenStore(filepath.Join(dir, "memlane.sqlite3"))
+	check(err)
+	t.Cleanup(func() { check(store.Close()) })
+	check(store.UpsertRegistryDefaults(ctx, domain.RegistryDefaults{Access: domain.AccessMaintain, Capture: true}))
+	check(store.UpsertProject(ctx, domain.Project{ID: "p", Name: "Project", DatasetID: "ds", AutoCapture: true}))
+	check(store.ConnectAgent(ctx, domain.Agent{ID: "agent", Name: "Codex", Kind: "codex"}))
+	maintain := domain.AccessMaintain
+	check(store.SetACLOverride(ctx, domain.ACLOverride{TargetKind: "project", TargetID: "p", AgentID: "agent", Access: &maintain}))
+	const management, agentToken = "wire-parity-archive-management-token", "wire-parity-archive-agent"
+	tokenFile := filepath.Join(dir, "management.token")
+	check(os.WriteFile(tokenFile, []byte(management), 0o600))
+	server, err := gateway.NewServer(gateway.Config{
+		Store: store, Engine: wireEngine{}, ManagementToken: management, AgentTokens: map[string]string{"agent": agentToken},
+	})
+	check(err)
+	t.Cleanup(func() { check(server.Shutdown(context.Background())) })
+	const base = "http://127.0.0.1:61261"
+	httpClient := &http.Client{Transport: queueTestTransport(server.Handler().ServeHTTP)}
+	apiClient, err := api.NewClient(api.Config{BaseURL: base, ManagementToken: management, HTTPClient: httpClient})
+	check(err)
+	control := ProjectControlClient{Config: ProjectControlConfig{URL: base, ManagementTokenFile: tokenFile}, HTTP: httpClient}
+	capture := func(id, question, when string) string {
+		t.Helper()
+		body := fmt.Sprintf(`{"project_id":"p","session_id":"s","message_id":%q,"kind":"capture_qa",
+			"content":{"question":%q,"answer":"A","time":%q}}`, id, question, when)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/ingest", strings.NewReader(body))
+		check(err)
+		req.Header.Set("X-Api-Key", agentToken)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := httpClient.Do(req)
+		check(err)
+		defer resp.Body.Close()
+		var out struct {
+			ArchiveID string `json:"archive_id"`
+			Status    string `json:"status"`
+		}
+		check(json.NewDecoder(resp.Body).Decode(&out))
+		if resp.StatusCode != http.StatusAccepted || out.Status != "archived_only" || out.ArchiveID == "" {
+			t.Fatalf("capture status=%d receipt=%+v", resp.StatusCode, out)
+		}
+		return out.ArchiveID
+	}
+	firstID := capture("1", "first", "2026-11-29T01:00:00Z")
+	secondID := capture("2", "second", "2026-11-29T02:00:00Z")
+	items, err := control.rawPage(ctx, "p", "session", "")
+	check(err)
+	if len(items.Items) != 1 || items.Items[0].Session == nil || !items.Items[0].Session.ArchiveBacked {
+		t.Fatalf("Native raw page lost archive_backed: %+v", items.Items)
+	}
+	session := items.Items[0].Session.Session
+	item := Item{ID: session.ID, Dataset: session.Dataset, Session: &session}
+	first, err := control.rawSessionHistory(ctx, item, 0, 0)
+	check(err)
+	if !first.ArchiveBacked || first.HistoryCursor == "" || first.Count != 2 || first.QAs[0].ArchiveID != firstID {
+		t.Fatalf("Native archive history lost identity or cursor: %+v", first)
+	}
+	capture("late", "arrived late", "2026-11-29T00:30:00Z")
+	page, err := apiClient.RawSessionHistory(ctx, api.SessionHistoryOptions{
+		DatasetID: "ds", SessionID: "s", UserID: session.User, AgentID: session.Agent,
+		HistoryCursor: first.HistoryCursor, QAOffset: 1, Limit: 1,
+	})
+	check(err)
+	if !page.ArchiveBacked || page.Count != 2 || len(page.QAs) != 1 || page.QAs[0].ArchiveID != secondID {
+		t.Fatalf("client follow-up lost the original snapshot: %+v", page)
+	}
+	body, err := control.fullSessionMessage(ctx, item, secondID, "capture_qa")
+	check(err)
+	if !bytes.Contains(body, []byte("second")) {
+		t.Fatalf("full message did not resolve the selected archive id: %s", body)
+	}
+	check(control.extractRawSessionQA(ctx, "p", item, secondID))
+	queued, err := control.rawSessionHistory(ctx, item, 0, 0)
+	check(err)
+	if queued.QAs[1].ManualExtractState != "available" || queued.QAs[2].ManualExtractState != "queued" {
+		t.Fatalf("manual extraction touched an unselected QA: %+v", queued.QAs)
+	}
+	if _, err := control.rawSessionCleanupStatus(ctx, "p", item); !settings.IsControlErrorCode(err, http.StatusNotFound, "not_found") {
+		t.Fatalf("status before deletion = %v", err)
+	}
+	state, err := control.deleteRawSession(ctx, "p", item)
+	check(err)
+	if state != "complete" {
+		t.Fatalf("local-only cleanup=%q", state)
+	}
+	state, err = control.rawSessionCleanupStatus(ctx, "p", item)
+	check(err)
+	if state != "complete" {
+		t.Fatalf("local-only cleanup status=%q", state)
+	}
+	items, err = control.rawPage(ctx, "p", "session", "")
+	check(err)
+	if len(items.Items) != 0 {
+		t.Fatalf("cleared archive remains discoverable: %+v", items.Items)
+	}
+	project, err := store.GetProject(ctx, "p")
+	check(err)
+	project.DatasetID = "new-dataset"
+	check(store.UpsertProject(ctx, project))
+	newID := capture("new-message", "keep the rebound project's record", "2026-11-29T03:00:00Z")
+	if _, err := control.deleteRawSession(ctx, "p", item); !settings.IsControlErrorCode(err, http.StatusConflict, "conflict") {
+		t.Fatalf("stale Native delete=%v", err)
+	}
+	if _, err := control.rawSessionCleanupStatus(ctx, "p", item); !settings.IsControlErrorCode(err, http.StatusConflict, "conflict") {
+		t.Fatalf("stale Native status=%v", err)
+	}
+	currentItem := item
+	currentItem.Dataset = project.DatasetID
+	body, err = control.fullSessionMessage(ctx, currentItem, newID, "capture_qa")
+	check(err)
+	if !bytes.Contains(body, []byte("keep the rebound project's record")) {
+		t.Fatalf("stale request changed current archive: %s", body)
+	}
+}
+
+func TestGatewayWireParityRawRecordsShowsCodexTypeBeforeOpeningSession(t *testing.T) {
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir := t.TempDir()
+	store, err := domain.OpenStore(filepath.Join(dir, "memlane.sqlite3"))
+	check(err)
+	t.Cleanup(func() { check(store.Close()) })
+	check(store.UpsertProject(ctx, domain.Project{ID: "project", Name: "Project", DatasetID: "dataset"}))
+	wantLabel := map[string]string{"title": "Codex 标题", "summary": "Codex 摘要", "ordinary": ""}
+	kindBySession := map[string]string{"title": "codex_title", "summary": "codex_summary", "ordinary": ""}
+	for id, kind := range kindBySession {
+		_, err := store.DB().ExecContext(ctx, `INSERT INTO capture_messages(id,capture_key,project_id,dataset_id,agent_id,user_id,session_id,message_id,
+			kind,created_at,updated_at,event_at,archive_title,archive_state,archive_auxiliary_kind)
+			VALUES(?,?,'project','dataset','agent','user',?,?,'capture_qa',?,?,?,?,'available',?)`,
+			id, id, id, id, domain.NowUTCMicro(), domain.NowUTCMicro(), domain.NowUTCMicro(), "Original "+id, kind)
+		check(err)
+	}
+	const token = "wire-parity-auxiliary-management-token"
+	tokenFile := filepath.Join(dir, "management.token")
+	check(os.WriteFile(tokenFile, []byte(token), 0o600))
+	server, err := gateway.NewServer(gateway.Config{Store: store, Engine: wireEngine{}, ManagementToken: token})
+	check(err)
+	control := ProjectControlClient{
+		Config: settings.ProjectControlConfig{URL: "http://127.0.0.1:61256", ManagementTokenFile: tokenFile},
+		HTTP:   &http.Client{Transport: queueTestTransport(server.Handler().ServeHTTP)},
+	}
+	for _, filter := range []struct{ desktop, wire string }{{"原始记录", "all"}, {"会话", "session"}} {
+		t.Run(filter.wire, func(t *testing.T) {
+			var wire struct {
+				Items []struct {
+					ID   string `json:"session_id"`
+					Kind string `json:"auxiliary_kind"`
+				} `json:"items"`
+			}
+			if err := control.request(ctx, "GET", "/api/raw-records?project_id=project&kind="+filter.wire, nil, &wire); err != nil {
+				t.Fatal(err)
+			}
+			if len(wire.Items) != len(kindBySession) {
+				t.Fatalf("normal list response: %+v", wire)
+			}
+			for _, row := range wire.Items {
+				if kind, ok := kindBySession[row.ID]; !ok || kind != row.Kind {
+					t.Fatalf("normal list response lost kind: %+v", row)
+				}
+			}
+			page, err := control.rawPage(ctx, "project", filter.desktop, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			items, err := v2RawRecordsToItems("dataset", page)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(items) != len(wantLabel) {
+				t.Fatalf("desktop first page: %+v", items)
+			}
+			for _, item := range items {
+				if label, ok := wantLabel[item.ID]; !ok || item.Session == nil ||
+					codexAuxiliaryLabel(item.Session.AuxiliaryKind) != label || item.Detail != nil {
+					t.Errorf("first page item %q missing its initial label, session: %+v", item.ID, item.Session)
+				}
+			}
+		})
 	}
 }

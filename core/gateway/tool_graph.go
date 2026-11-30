@@ -33,22 +33,37 @@ type toolGraphStoredConfig struct {
 type toolGraphJobView struct {
 	OperationID string `json:"operation_id"`
 	Status      string `json:"status"`
+	ReviewToken string `json:"review_token,omitempty"`
+	Sessions    int    `json:"session_count,omitempty"`
+	Steps       int    `json:"tool_steps,omitempty"`
+}
+
+func graphJobView(job domain.ToolGraphJob) toolGraphJobView {
+	view := toolGraphJobView{OperationID: job.OperationID, Status: job.Status, ReviewToken: job.Signature}
+	var payload toolGraphJobPayload
+	if json.Unmarshal([]byte(job.PayloadJSON), &payload) == nil {
+		view.Sessions, view.Steps = len(payload.SessionIDs), payload.ToolSteps
+	}
+	return view
 }
 
 type toolGraphJobPayload struct {
-	ProjectID  string   `json:"project_id"`
-	SessionIDs []string `json:"session_ids,omitempty"`
-	ToolSteps  int      `json:"tool_steps,omitempty"`
+	ProjectID  string                           `json:"project_id"`
+	SessionIDs []string                         `json:"session_ids,omitempty"`
+	ToolSteps  int                              `json:"tool_steps,omitempty"`
+	Scope      []engine.ToolGraphSessionPreview `json:"scope,omitempty"`
 }
 
 type toolGraphPreviewPlan struct {
-	ProjectID    string
-	DatasetID    string
-	SessionIDs   []string
-	SessionCount int
-	ToolSteps    int
-	ReviewToken  string
-	CreatedAt    time.Time
+	ProjectID       string
+	DatasetID       string
+	SessionIDs      []string
+	SessionCount    int
+	Scope           []engine.ToolGraphSessionPreview
+	CoveredReviewed []engine.ToolGraphSessionPreview
+	ToolSteps       int
+	ReviewToken     string
+	CreatedAt       time.Time
 }
 
 type toolGraphCoordinator struct {
@@ -187,11 +202,22 @@ func (s *Server) updateToolGraphSettings(w http.ResponseWriter, r *http.Request)
 
 func (s *Server) projectTraceSessionIDs(ctx context.Context, projectID, datasetID string) ([]string, error) {
 	rows, err := s.cfg.Store.DB().QueryContext(ctx, `
-		SELECT DISTINCT session_id FROM (
+		SELECT DISTINCT t.session_id FROM (
 			SELECT session_id FROM catalog_sessions WHERE dataset_id=? AND session_id<>''
 			UNION
 			SELECT session_id FROM capture_messages WHERE project_id=? AND kind='capture_trace' AND session_id<>''
-		) ORDER BY session_id`, datasetID, projectID)
+			AND delivery_purpose<>'archive_only' AND archive_state<>'deleted'
+		) t WHERE NOT EXISTS (
+			SELECT 1 FROM capture_messages other WHERE other.session_id=t.session_id AND other.dataset_id<>?
+			AND (other.receipt_status='saved' OR other.status='processing')
+		) AND NOT EXISTS (SELECT 1 FROM capture_messages deleted WHERE deleted.dataset_id=? AND deleted.session_id=t.session_id
+			AND deleted.archive_state='deleted')
+		AND NOT EXISTS (
+			SELECT 1 FROM capture_messages aux WHERE aux.dataset_id=? AND aux.session_id=t.session_id AND aux.archive_auxiliary_kind<>''
+			AND aux.archive_state='available' AND aux.delivery_purpose='archive_only' AND aux.archive_manual_requested_at='' AND NOT EXISTS (SELECT 1 FROM capture_messages normal
+				WHERE normal.dataset_id=aux.dataset_id AND normal.session_id=aux.session_id AND normal.archive_auxiliary_kind=''
+				AND normal.archive_state='available'))
+		ORDER BY t.session_id`, datasetID, projectID, datasetID, datasetID, datasetID)
 	if err != nil {
 		return nil, err
 	}
@@ -209,36 +235,74 @@ func (s *Server) projectTraceSessionIDs(ctx context.Context, projectID, datasetI
 	return out, rows.Err()
 }
 
-func (s *Server) latestProjectToolGraphJob(ctx context.Context, projectID, datasetID string) (*toolGraphJobView, error) {
+func (s *Server) projectToolGraphJobs(ctx context.Context, projectID, datasetID string) ([]domain.ToolGraphJob, error) {
 	jobs, err := s.cfg.Store.ListToolGraphJobs(ctx, toolGraphJobScopeControl)
-	if err != nil {
-		return nil, err
-	}
-	var latest *domain.ToolGraphJob
-	for i := range jobs {
-		job := jobs[i]
-		if !toolGraphJobBelongsToProject(job, projectID, datasetID) {
-			continue
-		}
-		if latest == nil || job.CreatedAt > latest.CreatedAt || (job.CreatedAt == latest.CreatedAt && job.OperationID > latest.OperationID) {
-			j := job
-			latest = &j
-		}
-	}
-	if latest == nil {
-		return nil, nil
-	}
-	return &toolGraphJobView{OperationID: latest.OperationID, Status: latest.Status}, nil
+	jobs = slices.DeleteFunc(jobs, func(job domain.ToolGraphJob) bool {
+		return !toolGraphJobBelongsToProject(job, projectID, datasetID)
+	})
+	return jobs, err
 }
 
 func toolGraphJobBelongsToProject(job domain.ToolGraphJob, projectID, datasetID string) bool {
-	if job.PayloadJSON != "" && job.PayloadJSON != "{}" {
-		var p toolGraphJobPayload
-		if json.Unmarshal([]byte(job.PayloadJSON), &p) == nil && p.ProjectID != "" {
-			return p.ProjectID == projectID
+	if datasetID == "" || job.DatasetID != datasetID {
+		return false
+	}
+	var payload toolGraphJobPayload
+	return json.Unmarshal([]byte(job.PayloadJSON), &payload) == nil && (payload.ProjectID == "" || payload.ProjectID == projectID)
+}
+
+func graphJobPriority(status string) int {
+	switch status {
+	case "queued", "running", "stopping":
+		return 2
+	case "result_unknown":
+		return 1
+	default:
+		return 0
+	}
+}
+
+func latestGraphJob(jobs []domain.ToolGraphJob) *toolGraphJobView {
+	var latest *domain.ToolGraphJob
+	for i := range jobs {
+		job := &jobs[i]
+		if latest == nil || graphJobPriority(job.Status) > graphJobPriority(latest.Status) ||
+			(graphJobPriority(job.Status) == graphJobPriority(latest.Status) &&
+				(job.CreatedAt > latest.CreatedAt || job.CreatedAt == latest.CreatedAt && job.OperationID > latest.OperationID)) {
+			latest = job
 		}
 	}
-	return datasetID != "" && job.DatasetID == datasetID
+	if latest == nil {
+		return nil
+	}
+	view := graphJobView(*latest)
+	return &view
+}
+
+func graphScopeCovered(scope engine.ToolGraphSessionPreview, proofs []engine.ToolGraphSessionPreview) bool {
+	return scope.Total > 0 && scope.Prefix != "" && slices.ContainsFunc(proofs, func(proof engine.ToolGraphSessionPreview) bool {
+		return proof.SessionID == scope.SessionID && proof.Total == scope.Total && proof.Prefix == scope.Prefix
+	})
+}
+
+func traceSessionBlocked(sid string, jobs []domain.ToolGraphJob, proofs []engine.ToolGraphSessionPreview) bool {
+	for _, job := range jobs {
+		if job.Status != "result_unknown" {
+			continue
+		}
+		var payload toolGraphJobPayload
+		if json.Unmarshal([]byte(job.PayloadJSON), &payload) != nil || len(payload.SessionIDs) == 0 {
+			return true
+		}
+		if !slices.Contains(payload.SessionIDs, sid) {
+			continue
+		}
+		reviewed := slices.IndexFunc(payload.Scope, func(scope engine.ToolGraphSessionPreview) bool { return scope.SessionID == sid })
+		if reviewed < 0 || !graphScopeCovered(payload.Scope[reviewed], proofs) {
+			return true
+		}
+	}
+	return false
 }
 
 func toolGraphReviewToken(projectID, datasetID string, sessions []engine.ToolGraphSessionPreview) string {
@@ -249,7 +313,7 @@ func toolGraphReviewToken(projectID, datasetID string, sessions []engine.ToolGra
 		return strings.Compare(a.SessionID, b.SessionID)
 	})
 	for _, item := range sorted {
-		_, _ = fmt.Fprintf(h, "%s:%d:%d:%d;", item.SessionID, item.Total, item.Persisted, item.Pending)
+		_, _ = fmt.Fprintf(h, "%q:%d:%d:%d:%q;", item.SessionID, item.Total, item.Persisted, item.Pending, item.Prefix)
 	}
 	return hex.EncodeToString(h.Sum(nil))[:24]
 }
@@ -272,12 +336,25 @@ func (s *Server) previewToolGraph(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, err)
 		return
 	}
+	jobs, err := s.projectToolGraphJobs(ctx, proj.ID, proj.DatasetID)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	var reviewed []engine.ToolGraphSessionPreview
+	for _, job := range jobs {
+		if job.Status == "result_unknown" {
+			var payload toolGraphJobPayload
+			if json.Unmarshal([]byte(job.PayloadJSON), &payload) == nil {
+				reviewed = append(reviewed, payload.Scope...)
+			}
+		}
+	}
 	var previewRes engine.ToolGraphPreviewResult
 	if len(sessionIDs) > 0 {
 		if previewer, ok := engine.AsToolGraphPreviewer(s.cfg.Engine); ok {
 			previewRes, err = previewer.PreviewToolGraph(ctx, engine.ToolGraphPreviewRequest{
-				Scope:      engine.Scope{DatasetID: proj.DatasetID},
-				SessionIDs: sessionIDs,
+				Scope: engine.Scope{DatasetID: proj.DatasetID}, SessionIDs: sessionIDs, ReviewedScope: reviewed,
 			})
 			if err != nil {
 				writeEngineError(w, err)
@@ -285,47 +362,76 @@ func (s *Server) previewToolGraph(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	pendingSessions := make([]string, 0, len(previewRes.Sessions))
-	for _, item := range previewRes.Sessions {
-		if item.Pending > 0 && strings.TrimSpace(item.SessionID) != "" {
-			pendingSessions = append(pendingSessions, strings.TrimSpace(item.SessionID))
-		}
-	}
-	slices.Sort(pendingSessions)
-	token := toolGraphReviewToken(proj.ID, proj.DatasetID, previewRes.Sessions)
-	s.toolGraph.mu.Lock()
-	if s.toolGraph.previews == nil {
-		s.toolGraph.previews = map[string]toolGraphPreviewPlan{}
-	}
-	s.toolGraph.previews[proj.ID] = toolGraphPreviewPlan{
-		ProjectID:    proj.ID,
-		DatasetID:    proj.DatasetID,
-		SessionIDs:   pendingSessions,
-		SessionCount: len(pendingSessions),
-		ToolSteps:    previewRes.ToolSteps,
-		ReviewToken:  token,
-		CreatedAt:    time.Now(),
-	}
-	s.toolGraph.mu.Unlock()
 
-	latestJob, err := s.latestProjectToolGraphJob(ctx, proj.ID, proj.DatasetID)
+	s.registryMu.Lock()
+	defer s.registryMu.Unlock()
+	current, err := s.cfg.Store.GetProject(ctx, proj.ID)
+	if err != nil || current.DatasetID != proj.DatasetID {
+		writeError(w, http.StatusConflict, "tool_graph_scope_changed", "项目数据集已变化，请重新预览")
+		return
+	}
+	s.toolGraph.mu.Lock()
+	defer s.toolGraph.mu.Unlock()
+	jobs, err = s.projectToolGraphJobs(ctx, proj.ID, proj.DatasetID)
 	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
-	resp := map[string]any{
-		"session_count": len(pendingSessions),
-		"tool_steps":    previewRes.ToolSteps,
-		"review_token":  token,
+	for i := range jobs {
+		job := &jobs[i]
+		if job.Status != "result_unknown" {
+			continue
+		}
+		var payload toolGraphJobPayload
+		if json.Unmarshal([]byte(job.PayloadJSON), &payload) != nil || len(payload.Scope) == 0 ||
+			len(payload.Scope) != len(payload.SessionIDs) {
+			continue
+		}
+		if slices.ContainsFunc(payload.Scope, func(scope engine.ToolGraphSessionPreview) bool {
+			return !graphScopeCovered(scope, previewRes.CoveredReviewed)
+		}) {
+			continue
+		}
+		job.Status, job.ErrorCode, job.EndedAt = "completed", "", toolGraphNowUTC()
+		if err := s.cfg.Store.UpsertToolGraphJob(ctx, *job); err != nil {
+			writeDomainError(w, err)
+			return
+		}
 	}
-	if latestJob != nil {
+	pendingSessions := make([]string, 0, len(previewRes.Sessions))
+	var pendingScope []engine.ToolGraphSessionPreview
+	var steps int
+	for _, item := range previewRes.Sessions {
+		if item.Pending > 0 && item.SessionID != "" && !traceSessionBlocked(item.SessionID, jobs, previewRes.CoveredReviewed) {
+			pendingSessions = append(pendingSessions, item.SessionID)
+			pendingScope = append(pendingScope, item)
+			steps += item.Pending
+		}
+	}
+	slices.Sort(pendingSessions)
+	token := toolGraphReviewToken(proj.ID, proj.DatasetID, pendingScope)
+	if s.toolGraph.previews == nil {
+		s.toolGraph.previews = map[string]toolGraphPreviewPlan{}
+	}
+	s.toolGraph.previews[proj.ID] = toolGraphPreviewPlan{
+		ProjectID: proj.ID, DatasetID: proj.DatasetID, SessionIDs: pendingSessions, SessionCount: len(pendingSessions),
+		Scope: pendingScope, CoveredReviewed: previewRes.CoveredReviewed, ToolSteps: steps,
+		ReviewToken: token, CreatedAt: time.Now(),
+	}
+	resp := map[string]any{
+		"session_count": len(pendingSessions), "tool_steps": steps, "review_token": token,
+	}
+	if latestJob := latestGraphJob(jobs); latestJob != nil {
 		resp["job"] = latestJob
+		resp["independent_scope"] = latestJob.Status == "result_unknown" && len(pendingSessions) > 0
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) startToolGraph(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	s.registryMu.Lock()
+	defer s.registryMu.Unlock()
 	projectID := strings.TrimSpace(r.PathValue("id"))
 	proj, err := s.cfg.Store.GetProject(ctx, projectID)
 	if err != nil {
@@ -346,41 +452,53 @@ func (s *Server) startToolGraph(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.toolGraph.mu.Lock()
+	defer s.toolGraph.mu.Unlock()
+
 	// Idempotent replay check for the same operation_id.
 	if existing, err := s.cfg.Store.GetToolGraphJob(ctx, toolGraphJobScopeControl, opID); err == nil {
 		if !toolGraphJobBelongsToProject(existing, proj.ID, proj.DatasetID) {
 			writeError(w, http.StatusConflict, "tool_graph_operation_conflict", "operation belongs to another project")
 			return
 		}
-		writeJSON(w, http.StatusOK, toolGraphJobView{OperationID: existing.OperationID, Status: existing.Status})
+		writeJSON(w, http.StatusOK, graphJobView(existing))
 		return
 	} else if !errors.Is(err, domain.ErrNotFound) {
 		writeDomainError(w, err)
 		return
 	}
 
-	s.toolGraph.mu.Lock()
 	plan, ok := s.toolGraph.previews[proj.ID]
-	if !ok || plan.ReviewToken != reviewToken || time.Since(plan.CreatedAt) > toolGraphPreviewTTL {
-		s.toolGraph.mu.Unlock()
+	if !ok || plan.ProjectID != proj.ID || plan.DatasetID != proj.DatasetID || plan.ReviewToken != reviewToken || time.Since(plan.CreatedAt) > toolGraphPreviewTTL {
 		writeError(w, http.StatusConflict, "tool_graph_scope_changed", "请重新预览待提炼的工具记录范围")
 		return
 	}
 	if len(plan.SessionIDs) == 0 {
-		s.toolGraph.mu.Unlock()
 		writeError(w, http.StatusConflict, "tool_graph_empty_scope", "当前没有需要提炼的新工具记录")
 		return
 	}
-	if latest, err := s.latestProjectToolGraphJob(ctx, proj.ID, proj.DatasetID); err == nil && latest != nil &&
-		(latest.Status == "queued" || latest.Status == "running" || latest.Status == "stopping") {
-		s.toolGraph.mu.Unlock()
-		writeError(w, http.StatusConflict, "tool_graph_job_active", "该项目已有工具图谱任务正在运行")
+	jobs, err := s.projectToolGraphJobs(ctx, proj.ID, proj.DatasetID)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	for _, job := range jobs {
+		switch {
+		case job.Status == "queued" || job.Status == "running" || job.Status == "stopping":
+			writeError(w, http.StatusConflict, "tool_graph_job_active", "该项目已有工具图谱任务正在运行")
+			return
+		case job.Status == "completed" && job.Signature == reviewToken:
+			writeError(w, http.StatusConflict, "tool_graph_scope_changed", "该范围已处理，请重新预览")
+			return
+		}
+	}
+	if slices.ContainsFunc(plan.SessionIDs, func(sid string) bool { return traceSessionBlocked(sid, jobs, plan.CoveredReviewed) }) {
+		writeError(w, http.StatusConflict, "tool_graph_scope_changed", "原范围结果待核对，请重新预览")
 		return
 	}
 
 	digest, err := s.expectedActiveModelDigest(ctx)
 	if err != nil {
-		s.toolGraph.mu.Unlock()
 		writeError(w, http.StatusServiceUnavailable, "generation_not_configured", "尚未配置可用的记忆提炼模型")
 		return
 	}
@@ -390,6 +508,7 @@ func (s *Server) startToolGraph(w http.ResponseWriter, r *http.Request) {
 		ProjectID:  proj.ID,
 		SessionIDs: plan.SessionIDs,
 		ToolSteps:  plan.ToolSteps,
+		Scope:      plan.Scope,
 	})
 	job := domain.ToolGraphJob{
 		Scope:       toolGraphJobScopeControl,
@@ -402,7 +521,6 @@ func (s *Server) startToolGraph(w http.ResponseWriter, r *http.Request) {
 		PayloadJSON: string(payloadRaw),
 	}
 	if err := s.cfg.Store.UpsertToolGraphJob(ctx, job); err != nil {
-		s.toolGraph.mu.Unlock()
 		writeDomainError(w, err)
 		return
 	}
@@ -411,14 +529,12 @@ func (s *Server) startToolGraph(w http.ResponseWriter, r *http.Request) {
 		s.toolGraph.cancels = map[string]context.CancelFunc{}
 	}
 	s.toolGraph.cancels[opID] = cancel
-	sessionIDs := slices.Clone(plan.SessionIDs)
-	s.toolGraph.mu.Unlock()
 
-	go s.runToolGraphJob(jobCtx, cancel, job, sessionIDs, digest)
-	writeJSON(w, http.StatusOK, toolGraphJobView{OperationID: opID, Status: "running"})
+	go s.runToolGraphJob(jobCtx, cancel, job, plan, digest)
+	writeJSON(w, http.StatusOK, graphJobView(job))
 }
 
-func (s *Server) runToolGraphJob(ctx context.Context, cancel context.CancelFunc, job domain.ToolGraphJob, sessionIDs []string, digest string) {
+func (s *Server) runToolGraphJob(ctx context.Context, cancel context.CancelFunc, job domain.ToolGraphJob, plan toolGraphPreviewPlan, digest string) {
 	defer func() {
 		cancel()
 		s.toolGraph.mu.Lock()
@@ -427,7 +543,8 @@ func (s *Server) runToolGraphJob(ctx context.Context, cancel context.CancelFunc,
 	}()
 	_, err := s.cfg.Engine.Extract(ctx, engine.ExtractRequest{
 		Scope:               engine.Scope{DatasetID: job.DatasetID},
-		SessionIDs:          sessionIDs,
+		SessionIDs:          plan.SessionIDs,
+		ToolGraphScope:      plan.Scope,
 		ExpectedModelDigest: digest,
 		OutputLanguage:      s.cfg.OutputLanguage,
 		Mode:                engine.ExtractModeToolGraph,
@@ -476,7 +593,7 @@ func (s *Server) getToolGraphJob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "tool_graph_job_not_found", "tool graph job not found")
 		return
 	}
-	writeJSON(w, http.StatusOK, toolGraphJobView{OperationID: job.OperationID, Status: job.Status})
+	writeJSON(w, http.StatusOK, graphJobView(job))
 }
 
 func (s *Server) cancelToolGraphJob(w http.ResponseWriter, r *http.Request) {
@@ -511,5 +628,5 @@ func (s *Server) cancelToolGraphJob(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	writeJSON(w, http.StatusOK, toolGraphJobView{OperationID: job.OperationID, Status: job.Status})
+	writeJSON(w, http.StatusOK, graphJobView(job))
 }

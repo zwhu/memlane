@@ -19,12 +19,12 @@ import (
 )
 
 const (
-	apiPrefix               = "/internal/v1"
-	defaultHTTPTimeout      = 10 * time.Second
-	defaultIngestTimeout    = 60 * time.Second
-	defaultExtractTimeout   = 30 * time.Minute
-	maxRunnerResponseBytes  = 2 << 20
-	maxGraphResponseBytes   = 8 << 20
+	apiPrefix                 = "/internal/v1"
+	defaultHTTPTimeout        = 10 * time.Second
+	defaultIngestTimeout      = 60 * time.Second
+	defaultExtractTimeout     = 30 * time.Minute
+	maxRunnerResponseBytes    = 2 << 20
+	maxGraphResponseBytes     = 8 << 20
 	maxRunnerErrorBytes       = 4096
 	maxInternalTokenBytes     = 4096
 	modelDigestMismatchCode   = "model_digest_mismatch"
@@ -138,7 +138,7 @@ func (c *client) request(ctx context.Context, method, path string, query url.Val
 
 	httpClient := c.http
 	switch path {
-	case "/extract", "/model/apply", "/code-index":
+	case "/extract", "/model/apply", "/code-index", "/session-cache/delete":
 		httpClient = c.extractHTTP
 	case "/ingest":
 		httpClient = c.ingestHTTP

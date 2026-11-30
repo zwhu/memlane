@@ -30,13 +30,17 @@ func (a *App) loadMoreSubagents(s *pane, parent Item) {
 	cursor := parent.SubagentsNextCursor
 	parentTitle := sessionReadableParentTitle(parent)
 	userID := parent.Session.User
+	var agentID string
+	if parent.Session.ArchiveBacked {
+		agentID = parent.Session.Agent
+	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		resp, err := control.rawChildren(ctx, p.ID, p.Dataset, parent.ID, userID, cursor)
+		resp, err := control.rawChildren(ctx, p.ID, p.Dataset, parent.ID, userID, agentID, cursor)
 		reloaded := cursor != "" && isControlInvalidCursor(err)
 		if reloaded {
-			resp, err = control.rawChildren(ctx, p.ID, p.Dataset, parent.ID, userID, "")
+			resp, err = control.rawChildren(ctx, p.ID, p.Dataset, parent.ID, userID, agentID, "")
 		}
 		a.Update(func() {
 			if epoch != a.epoch || authEpoch != a.authEpoch || request != s.readRequest || !a.syncReadingIdentity() {

@@ -22,6 +22,7 @@ func TestIngestPromptPeekAckAndNoFakeInboxID(t *testing.T) {
 		cfg.InboxMaxPendingItems = 1
 	})
 	ctx := context.Background()
+	enableToolEvidence(t, store)
 	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
 
 	// Fill the single allowed inbox slot.
@@ -97,9 +98,17 @@ func TestInboxRestartRecoveryAndSessionFlushFailureRetry(t *testing.T) {
 	s, store, fake := testServer(t, func(cfg *Config) {
 		cfg.InboxWorkers = 1
 		cfg.InboxPollInterval = 20 * time.Millisecond
+		cfg.SessionExtractQuietWindow = time.Hour
 	})
 	ctx := context.Background()
+	enableToolEvidence(t, store)
 	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+
+	// Seed a stale extraction claim for a completed QA and its tool evidence.
+	captureAndQueuePairedSession(t, s, "p", "s-flush-rec")
+	flushJob, err := store.ClaimNextSessionFlushExcludingDatasets(ctx, nil)
+	must(t, err)
+	beforeRestartIngests := len(fake.ingest)
 
 	// 1. Seed a stale 'processing' inbox item whose receipt is already 'saved' (crash between Ingest and Extract).
 	enq := agentRequest(t, s, "/ingest", `{
@@ -108,24 +117,12 @@ func TestInboxRestartRecoveryAndSessionFlushFailureRetry(t *testing.T) {
 	}`, http.StatusAccepted)
 	inboxID := enq["inbox_id"].(string)
 	captureKey := enq["capture_key"].(string)
-	_, err := store.ClaimNextInboxItem(ctx)
+	_, err = store.ClaimNextInboxItem(ctx)
 	must(t, err)
 	must(t, store.MarkCaptureReceiptSaved(ctx, captureKey, "already-ingested-entry"))
 
-	// 2. Also seed a stale 'processing' session_flush_job for another session.
-	_, _, err = store.ReserveCaptureReceipt(ctx, domain.CaptureReceipt{
-		CaptureKey: "ck-flush-rec", UserID: "agent", DatasetID: "ds", SessionID: "s-flush-rec",
-		MessageID: "m-f1", PayloadSHA256: "sha-f1", EntryType: "capture_trace",
-	})
-	must(t, err)
-	must(t, store.MarkCaptureReceiptSaved(ctx, "ck-flush-rec", "entry-f1"))
-	flushJob, queued, err := store.EnqueueSessionFlushJob(ctx, "p", "ds", "s-flush-rec")
-	must(t, err)
-	if !queued {
-		t.Fatal("expected flush job queued")
-	}
-	_, err = store.ClaimNextSessionFlushExcludingDatasets(ctx, nil)
-	must(t, err)
+	// Keep the separate recovered inbox item on the immediate path.
+	s.Inbox().cfg.SessionExtractQuietWindow = 0
 
 	// Start recovers both stale processing rows; s-recover skips duplicate Ingest and runs Extract; s-flush-rec flushes.
 	s.Inbox().Start(ctx)
@@ -133,8 +130,8 @@ func TestInboxRestartRecoveryAndSessionFlushFailureRetry(t *testing.T) {
 	defer cancel()
 	must(t, s.Inbox().Stop(stopCtx))
 
-	if len(fake.ingest) != 0 {
-		t.Fatalf("recovered item with saved receipt should skip Ingest, got %d ingests", len(fake.ingest))
+	if len(fake.ingest) != beforeRestartIngests {
+		t.Fatalf("recovery replayed saved materials: before=%d after=%d", beforeRestartIngests, len(fake.ingest))
 	}
 	if len(fake.extract) != 2 {
 		t.Fatalf("expected 2 extracts (1 recovered QA + 1 recovered flush), got %d", len(fake.extract))
@@ -150,6 +147,7 @@ func TestInboxRestartRecoveryAndSessionFlushFailureRetry(t *testing.T) {
 		t.Fatalf("recovered flush job = %+v", gotFlush)
 	}
 
+	s.Inbox().cfg.SessionExtractQuietWindow = time.Hour
 	// 3. Session flush failure surfaces in InboxSummary and retries cleanly via POST /api/projects/{id}/retry.
 	agentRequest(t, s, "/ingest", `{
 		"project_id":"p","session_id":"s-fail-flush","message_id":"m-ff","kind":"capture_trace",
@@ -160,6 +158,8 @@ func TestInboxRestartRecoveryAndSessionFlushFailureRetry(t *testing.T) {
 	if !worked {
 		t.Fatal("expected trace to process")
 	}
+	captureCompletedQA(t, s, "p", "s-fail-flush", "failed-flush-final")
+	processExpectedInboxWork(t, s)
 	endResp := agentRequest(t, s, "/session-end", `{"project_id":"p","session_id":"s-fail-flush"}`, http.StatusAccepted)
 	if endResp["queued"] != true || endResp["flush_status"] != "queued" {
 		t.Fatalf("session-end = %+v", endResp)
@@ -175,8 +175,10 @@ func TestInboxRestartRecoveryAndSessionFlushFailureRetry(t *testing.T) {
 
 	summary, err := s.Inbox().Summary(ctx, "p")
 	must(t, err)
-	if summary.Failed != 1 || len(summary.RecentFailures) != 1 || !strings.HasPrefix(summary.RecentFailures[0].ID, "flush:") {
-		t.Fatalf("summary did not expose failed session flush: %+v", summary)
+	if summary.Failed != 2 || len(summary.RecentFailures) != 2 ||
+		!strings.HasPrefix(summary.RecentFailures[0].ID, "flush:") ||
+		summary.RecentFailures[0].ID != summary.RecentFailures[1].ID {
+		t.Fatalf("summary did not expose the failed batch for both QA and evidence: %+v", summary)
 	}
 
 	fake.mu.Lock()
@@ -263,6 +265,7 @@ func TestInboxCrossProjectParallelSameProjectSerial(t *testing.T) {
 		cfg.Engine = barrier
 	})
 	ctx := context.Background()
+	enableToolEvidence(t, store)
 	must(t, store.UpsertProject(ctx, domain.Project{ID: "p-b", Name: "Project B", DatasetID: "ds-b", AutoCapture: true}))
 	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
 	manage(t, s, "PUT", "/api/projects/p-b/acl/agent", `{"access":"maintain"}`, 200)
@@ -450,22 +453,19 @@ func TestSessionFlushFairnessAndInFlightRerun(t *testing.T) {
 	s, store, fake := testServer(t, func(cfg *Config) {
 		cfg.InboxWorkers = 1
 		cfg.InboxPollInterval = 15 * time.Millisecond
+		cfg.SessionExtractQuietWindow = time.Hour
 		eng = &hybridRecallTestEngine{fakeEngine: cfg.Engine.(*fakeEngine)}
 		cfg.Engine = eng
 	})
 	ctx := context.Background()
+	enableToolEvidence(t, store)
 	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
 
 	// 1. Fairness: Session A has a ready session_flush_job while Session B has 5 pending traces in the same project.
-	_, _, err := store.ReserveCaptureReceipt(ctx, domain.CaptureReceipt{
-		CaptureKey: "ck-fair-a", UserID: "agent", DatasetID: "ds", SessionID: "sess-a",
-		MessageID: "ma1", PayloadSHA256: "sha-a1", EntryType: "capture_trace",
-	})
-	must(t, err)
-	must(t, store.MarkCaptureReceiptSaved(ctx, "ck-fair-a", "entry-a1"))
-	if !s.Inbox().ScheduleSessionFlush("ds", "sess-a") {
-		t.Fatal("failed to schedule sess-a flush")
-	}
+	captureAndQueuePairedSession(t, s, "p", "sess-a")
+	s.Inbox().claimMu.Lock()
+	clear(s.Inbox().preferFlush)
+	s.Inbox().claimMu.Unlock()
 	for i := range 5 {
 		agentRequest(t, s, "/ingest", fmt.Sprintf(`{
 			"project_id":"p","session_id":"sess-b","message_id":"mb-%d","kind":"capture_trace",
@@ -495,7 +495,7 @@ func TestSessionFlushFairnessAndInFlightRerun(t *testing.T) {
 		}
 	}
 
-	// 2. In-flight flush + new trace + second /session-end must trigger an automatic second flush after the first completes.
+	// 2. In-flight flush + new completed turn + second /session-end must trigger an automatic second flush after the first completes.
 	firstFlushStarted := make(chan struct{})
 	releaseFirstFlush := make(chan struct{})
 	var flushCalls atomic.Int32
@@ -510,6 +510,8 @@ func TestSessionFlushFairnessAndInFlightRerun(t *testing.T) {
 	}
 	eng.mu.Unlock()
 
+	captureCompletedQA(t, s, "p", "sess-b", "first-final")
+	processExpectedInboxWork(t, s)
 	agentRequest(t, s, "/session-end", `{"project_id":"p","session_id":"sess-b"}`, http.StatusAccepted)
 	s.Inbox().Start(ctx)
 	select {
@@ -518,11 +520,12 @@ func TestSessionFlushFairnessAndInFlightRerun(t *testing.T) {
 		t.Fatal("timed out waiting for first flush to start")
 	}
 
-	// While first flush is processing, add a new trace and send a second /session-end.
+	// While first flush is processing, finish another turn and send a second /session-end.
 	agentRequest(t, s, "/ingest", `{
 		"project_id":"p","session_id":"sess-b","message_id":"mb-late","kind":"capture_trace",
 		"content":{"origin_function":"Edit"}
 	}`, http.StatusAccepted)
+	captureCompletedQA(t, s, "p", "sess-b", "second-final")
 	agentRequest(t, s, "/session-end", `{"project_id":"p","session_id":"sess-b"}`, http.StatusAccepted)
 
 	close(releaseFirstFlush)
@@ -548,7 +551,7 @@ func TestSessionFlushFairnessAndInFlightRerun(t *testing.T) {
 	_ = fake
 }
 
-func TestInboxAutoPruneSucceededPayloads(t *testing.T) {
+func TestInboxAutoPrunePreservesArchivedPayload(t *testing.T) {
 	s, store, _ := testServer(t, func(cfg *Config) {
 		cfg.InboxWorkers = 1
 		cfg.InboxPruneInterval = 1
@@ -568,11 +571,11 @@ func TestInboxAutoPruneSucceededPayloads(t *testing.T) {
 	if !worked {
 		t.Fatal("expected item to process")
 	}
-	// Auto-prune ran at completion; item metadata & receipt remain intact while payload_json is trimmed.
+	// Auto-prune retains archived content at completion.
 	item, err := store.GetInboxItem(ctx, id)
 	must(t, err)
-	if item.Status != "succeeded" || item.PayloadJSON != "{}" {
-		t.Fatalf("expected auto-pruned succeeded item, got %+v", item)
+	if item.Status != "succeeded" || !strings.Contains(item.PayloadJSON, "prune me") {
+		t.Fatalf("expected preserved archive on succeeded item, got %+v", item)
 	}
 	// Resending the same /ingest must still deduplicate cleanly via capture_receipts.
 	dup := agentRequest(t, s, "/ingest", `{
@@ -589,31 +592,22 @@ func TestPerDatasetPreferFlushAndFailedRerunRecovery(t *testing.T) {
 	s, store, _ := testServer(t, func(cfg *Config) {
 		cfg.InboxWorkers = 2
 		cfg.InboxPollInterval = 15 * time.Millisecond
+		cfg.SessionExtractQuietWindow = time.Hour
 		eng = &hybridRecallTestEngine{fakeEngine: cfg.Engine.(*fakeEngine)}
 		cfg.Engine = eng
 	})
 	ctx := context.Background()
+	enableToolEvidence(t, store)
 	must(t, store.UpsertProject(ctx, domain.Project{ID: "p-b", Name: "Project B", DatasetID: "ds-b", AutoCapture: true}))
 	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
 	manage(t, s, "PUT", "/api/projects/p-b/acl/agent", `{"access":"maintain"}`, 200)
 
 	// Seed ready flush in ds (sess-a) AND ready flush in ds-b (sess-b-flush), plus 3 traces in ds (sess-a-other).
-	for _, seed := range []struct {
-		key, ds, sess, proj string
-	}{
-		{"ck-ds-a", "ds", "sess-a", "p"},
-		{"ck-ds-b", "ds-b", "sess-b-flush", "p-b"},
-	} {
-		_, _, err := store.ReserveCaptureReceipt(ctx, domain.CaptureReceipt{
-			CaptureKey: seed.key, UserID: "agent", DatasetID: seed.ds, SessionID: seed.sess,
-			MessageID: "m1", PayloadSHA256: "sha1", EntryType: "capture_trace",
-		})
-		must(t, err)
-		must(t, store.MarkCaptureReceiptSaved(ctx, seed.key, "e1"))
-		if !s.Inbox().ScheduleSessionFlush(seed.ds, seed.sess) {
-			t.Fatalf("failed to schedule flush for %s", seed.sess)
-		}
-	}
+	captureAndQueuePairedSession(t, s, "p", "sess-a")
+	captureAndQueuePairedSession(t, s, "p-b", "sess-b-flush")
+	s.Inbox().claimMu.Lock()
+	clear(s.Inbox().preferFlush)
+	s.Inbox().claimMu.Unlock()
 	for i := range 3 {
 		agentRequest(t, s, "/ingest", fmt.Sprintf(`{
 			"project_id":"p","session_id":"sess-a-other","message_id":"mo-%d","kind":"capture_trace",
@@ -672,6 +666,8 @@ func TestPerDatasetPreferFlushAndFailedRerunRecovery(t *testing.T) {
 	}
 	eng.mu.Unlock()
 
+	captureCompletedQA(t, s, "p", "sess-a-other", "first-final")
+	processExpectedInboxWork(t, s)
 	agentRequest(t, s, "/session-end", `{"project_id":"p","session_id":"sess-a-other"}`, http.StatusAccepted)
 	s.Inbox().Start(ctx)
 	select {
@@ -681,6 +677,7 @@ func TestPerDatasetPreferFlushAndFailedRerunRecovery(t *testing.T) {
 	}
 	// A later trace belongs to the next batch even when the active flush fails.
 	agentRequest(t, s, "/ingest", `{"project_id":"p","session_id":"sess-a-other","message_id":"later-trace","kind":"capture_trace","content":{"origin_function":"Read"}}`, http.StatusAccepted)
+	captureCompletedQA(t, s, "p", "sess-a-other", "second-final")
 	agentRequest(t, s, "/session-end", `{"project_id":"p","session_id":"sess-a-other"}`, http.StatusAccepted)
 	close(releaseFirst)
 
@@ -1264,6 +1261,7 @@ func TestInboxFastPathDecoupledFromModelGateAndExtractBackoff(t *testing.T) {
 	})
 	s.Inbox().now = func() time.Time { return now }
 	ctx := context.Background()
+	enableToolEvidence(t, store)
 	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
 
 	// 1. Model unverified gate closed: fast-lane capture_trace and deferred capture_qa MUST still
@@ -1515,6 +1513,7 @@ func TestInbox409IdempotencyConflictFailsTerminallyWhileHandoff409Requeues(t *te
 		cfg.SessionExtractBatchSize = 8
 	})
 	ctx := context.Background()
+	enableToolEvidence(t, store)
 	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
 
 	// 1. Permanent 409 idempotency_key_conflict must mark failed immediately (no infinite retry loop).
@@ -1580,6 +1579,7 @@ func TestInboxFastPathUnblockedDuringModelApplyLockAndNoIngest503Spin(t *testing
 		cfg.SessionExtractBatchSize = 8
 	})
 	ctx := context.Background()
+	enableToolEvidence(t, store)
 	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
 
 	// 1. Hold generationMu (simulating an in-progress model applying handoff) and verify
@@ -1830,6 +1830,7 @@ func TestInboxIdleConflictReviewLowPriorityAndIsolation(t *testing.T) {
 	})
 	s.Inbox().now = getNow
 	ctx := context.Background()
+	enableToolEvidence(t, store)
 	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
 
 	var mu sync.Mutex
@@ -2255,6 +2256,7 @@ func TestInboxGate1And2MultiSessionBurstAndRestartConvergence(t *testing.T) {
 		cfg.Engine = eng
 	})
 	ctx := context.Background()
+	enableToolEvidence(t, store)
 	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
 
 	var activeExtracts atomic.Int32

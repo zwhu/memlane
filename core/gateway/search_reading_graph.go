@@ -194,7 +194,11 @@ func catalogSearch(ctx context.Context, db sqlRead, in searchInput, refs []datas
 	if in.Filter == "raw" || in.Filter == "all" {
 		scope := ` JOIN (SELECT json_extract(value,'$.project') AS project_id,json_extract(value,'$.id') AS dataset
 			FROM json_each(?1) WHERE json_extract(value,'$.kind')='project') p ON p.dataset=x.dataset_id
-			WHERE (instr(lower(x.session_id),lower(?2))>0 OR instr(lower(x.agent_id),lower(?2))>0)`
+			WHERE (instr(lower(x.session_id),lower(?2))>0 OR instr(lower(x.agent_id),lower(?2))>0
+				OR instr(lower(x.archive_title),lower(?2))>0 OR EXISTS (
+				SELECT 1 FROM capture_messages m WHERE m.dataset_id=x.dataset_id AND m.session_id=x.session_id
+				 AND m.agent_id=x.agent_id AND m.user_id=x.user_id AND m.archive_state='available'
+				 AND instr(lower(json_extract(m.payload_json,'$.content')),lower(?2))>0))`
 		sessions, err = rawSessionSearch(ctx, db, scope, []any{string(raw), in.Query}, in.Limit-len(items))
 	}
 	return items, sessions, err

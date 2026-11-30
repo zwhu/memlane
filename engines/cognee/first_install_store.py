@@ -7,23 +7,12 @@ import argparse, asyncio, json, os, stat, sys, tempfile
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from . import COMPONENT_MANIFEST, private_write
+from . import COMPONENT_MANIFEST, private_write, read_secret as read_private
 from .ladybug_extension import prepare_json_extension, probe_json_extension
-from .runner import verify_source, _install_source_only_import_hook
+from .runner import verify_source, _install_source_only_import_hook, configure_store_paths
 
 class StoreInitializationError(RuntimeError):
     pass
-
-def read_private(path):
-    fd = os.open(Path(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, 'r') as stream:
-        info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
-            raise StoreInitializationError('private_initialization_file_required')
-        return stream.read()
-
-def write_private(path, value):
-    private_write(path, value.encode('utf-8'))
 
 def validate_spec(spec):
     root = Path(spec['root'])
@@ -44,23 +33,12 @@ def configure_environment(spec, root):
     preserved = {key: os.environ[key] for key in ('PATH', 'LANG', 'TMPDIR') if key in os.environ}
     os.environ.clear()
     os.environ.update(preserved)
-    for name in ('home', 'system', 'system/databases', 'data', 'cache', 'logs'):
-        path = root / name
-        if path.is_symlink():
-            raise StoreInitializationError('linked_store_destination_rejected')
-        path.mkdir(mode=0o700, exist_ok=True)
+    configure_store_paths(root)
     os.environ.update(
-        HOME=str(root / 'home'), SYSTEM_ROOT_DIRECTORY=str(root / 'system'),
-        DATA_ROOT_DIRECTORY=str(root / 'data'), CACHE_ROOT_DIRECTORY=str(root / 'cache'),
-        DB_PATH=str(root / 'system/databases'), CACHE_BACKEND='sqlite', CACHING='true',
-        LOGS_ROOT_DIRECTORY=str(root / 'logs'), COGNEE_LOGS_DIR=str(root / 'logs'),
-        TELEMETRY_DISABLED='true', COGNEE_TRACING_ENABLED='false', PYTHON_DOTENV_DISABLED='1',
         HF_HOME=spec['model_cache'], HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1',
         EMBEDDING_PROVIDER='fastembed', EMBEDDING_MODEL='BAAI/bge-small-zh-v1.5',
         EMBEDDING_DIMENSIONS='512', EMBEDDING_MAX_TOKENS='512', EMBEDDING_MAX_COMPLETION_TOKENS='512',
-        DEFAULT_USER_EMAIL='memlane-local@example.com', ENABLE_BACKEND_ACCESS_CONTROL='true',
-        REQUIRE_AUTHENTICATION='true', COGNEE_AGENT_MODE='false', DISTILLATION_MODE='coding',
-        LITELLM_LOCAL_MODEL_COST_MAP='true',
+        DEFAULT_USER_EMAIL='memlane-local@example.com',
     )
 
 
@@ -160,7 +138,7 @@ async def initialize(spec, sdk=None, after_step=None):
         row, raw = sdk.new_key(user)
         pending = {'schema': 1, 'store_id': spec['store_id'], 'owner_id': owner_id,
                    'key_id': str(row.id), 'raw_key': raw}
-        write_private(pending_path, json.dumps(pending))
+        private_write(pending_path, json.dumps(pending).encode('utf-8'))
     after_step('pending_key')
     matching = [key for key in keys if str(key.id) == pending['key_id']]
     if matching:
@@ -173,12 +151,12 @@ async def initialize(spec, sdk=None, after_step=None):
     after_step('key_committed')
     if token_path.exists() and read_private(token_path).strip() != raw:
         raise StoreInitializationError('existing_owner_token_differs')
-    write_private(token_path, raw + '\n')
+    private_write(token_path, (raw + '\n').encode('utf-8'))
     after_step('token_saved')
     receipt = {'schema': 1, 'store_id': spec['store_id'], 'owner_id': owner_id,
                'key_id': pending['key_id'], 'source_commit': spec['source_commit'],
                'storage_initialized': True}
-    write_private(receipt_path, json.dumps(receipt))
+    private_write(receipt_path, json.dumps(receipt).encode('utf-8'))
     after_step('identity_saved')
     pending_path.unlink()
     return receipt
@@ -194,7 +172,7 @@ def main():
         json.loads(COMPONENT_MANIFEST.read_text())['service']
         with tempfile.TemporaryDirectory() as root:
             probe = Path(root) / 'private-write-probe'
-            write_private(probe, 'memlane-first-store')
+            private_write(probe, b'memlane-first-store')
             if read_private(probe) != 'memlane-first-store' or stat.S_IMODE(probe.stat().st_mode) != 0o600:
                 raise StoreInitializationError('first_store_resource_check_failed')
         return

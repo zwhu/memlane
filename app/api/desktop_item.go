@@ -16,6 +16,8 @@ type Document struct {
 }
 
 type Session struct {
+	AuxiliaryKind   string `json:"auxiliary_kind,omitempty"`
+	ArchiveBacked   bool   `json:"archive_backed,omitempty"`
 	ID              string `json:"session_id"`
 	Dataset         string `json:"dataset_id"`
 	User            string `json:"user_id"`
@@ -28,19 +30,24 @@ type Session struct {
 	NestingDepth    int    `json:"nesting_depth,omitempty"`
 }
 type QA struct {
-	ID                string `json:"qa_id"`
-	Question          string `json:"question"`
-	Answer            string `json:"answer"`
-	QuestionTruncated bool   `json:"question_truncated"`
-	AnswerTruncated   bool   `json:"answer_truncated"`
+	AuxiliaryKind      string `json:"auxiliary_kind,omitempty"`
+	ManualExtractState string `json:"manual_extract_state,omitempty"`
+	ArchiveID          string `json:"archive_id,omitempty"`
+	ID                 string `json:"qa_id"`
+	Question           string `json:"question"`
+	Answer             string `json:"answer"`
+	QuestionTruncated  bool   `json:"question_truncated"`
+	AnswerTruncated    bool   `json:"answer_truncated"`
 }
 type Trace struct {
-	ID     string          `json:"trace_id"`
-	Name   string          `json:"origin_function"`
-	Status string          `json:"status"`
-	Params json.RawMessage `json:"method_params"`
-	Result json.RawMessage `json:"method_return_value"`
-	Error  string          `json:"error_message"`
+	ArchiveID string          `json:"archive_id,omitempty"`
+	Truncated bool            `json:"truncated,omitempty"`
+	ID        string          `json:"trace_id"`
+	Name      string          `json:"origin_function"`
+	Status    string          `json:"status"`
+	Params    json.RawMessage `json:"method_params"`
+	Result    json.RawMessage `json:"method_return_value"`
+	Error     string          `json:"error_message"`
 }
 type SessionDetail struct {
 	Session
@@ -80,6 +87,9 @@ type KnowledgeRecallStats struct {
 }
 
 func (i Item) Key() string {
+	if i.Session != nil && i.Session.ArchiveBacked {
+		return i.Dataset + "/" + i.Kind + "/" + i.Session.Agent + "/" + i.Session.User + "/" + i.ID
+	}
 	if i.Session != nil && i.Session.User != "" {
 		return i.Dataset + "/" + i.Kind + "/" + i.Session.User + "/" + i.ID
 	}

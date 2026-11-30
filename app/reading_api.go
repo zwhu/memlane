@@ -102,8 +102,9 @@ func rawSessionFromAPI(row api.RawItem) rawSessionEntry {
 	}
 	return rawSessionEntry{
 		Session: Session{
-			ID: row.SessionID, Dataset: row.DatasetID, User: row.UserID, Agent: row.AgentID,
-			Started: row.StartedAt, Updated: row.LastActivityAt, IsSubagent: row.IsSubagent || row.ParentSessionID != "",
+			ID: row.SessionID, Dataset: row.DatasetID, User: row.UserID, Agent: row.AgentID, ArchiveBacked: row.ArchiveBacked,
+			AuxiliaryKind: row.AuxiliaryKind,
+			Started:       row.StartedAt, Updated: row.LastActivityAt, IsSubagent: row.IsSubagent || row.ParentSessionID != "",
 			ParentSessionID: row.ParentSessionID, SubagentRole: row.SubagentRole, NestingDepth: row.NestingDepth,
 		},
 		Label:     label,
@@ -159,13 +160,13 @@ func (c ProjectControlClient) rawPage(ctx context.Context, project, kind, cursor
 	return out, err
 }
 
-func (c ProjectControlClient) rawChildren(ctx context.Context, project, dataset, session, user, cursor string) (v2SessionChildrenResponse, error) {
+func (c ProjectControlClient) rawChildren(ctx context.Context, project, dataset, session, user, agent, cursor string) (v2SessionChildrenResponse, error) {
 	client, err := newAppAPIClient(c)
 	if err != nil {
 		return v2SessionChildrenResponse{}, err
 	}
 	reader := reading.RawRecordsController{Client: client}
-	page, err := reader.Page(ctx, session, api.RawRecordsOptions{ProjectID: project, UserID: user, Cursor: cursor})
+	page, err := reader.Page(ctx, session, api.RawRecordsOptions{ProjectID: project, UserID: user, AgentID: agent, Cursor: cursor})
 	if legacyReadingRouteMissing(err) {
 		return c.sessionChildrenV2(ctx, project, session, user, reading.RawBatchSize, cursor)
 	}

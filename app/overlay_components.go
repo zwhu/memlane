@@ -111,13 +111,15 @@ func (a *App) itemList(c *ui.Context, s *pane, common bool) {
 					})
 					ui.Row(c).FillWidth().MinWidth(0).Height(18).Shrink(0).AlignItems(ui.Center).Gap(sp2).Children(func() {
 						agentLogo(c, recentAgentIcon(i), 16).Tooltip(idLabel)
-						if i.Session.IsSubagent {
+						if label := codexAuxiliaryLabel(i.Session.AuxiliaryKind); label != "" {
+							v4CategoryChip(c, label)
+						} else if i.Session.IsSubagent {
 							v4SubagentChip(c, "子会话", subagentBadgeLabel(i.Session))
 						} else {
 							v4CategoryChip(c, "会话")
 						}
-						if len(i.Subagents) > 0 {
-							v4SubagentChip(c, fmt.Sprintf("含 %d 子会话", len(i.Subagents)), fmt.Sprintf("关联了 %d 个子会话，点击右侧「子会话」标签查看", len(i.Subagents)))
+						if total := max(i.SubagentTotalCount, len(i.Subagents)); total > 0 {
+							v4SubagentChip(c, fmt.Sprintf("含 %d 子会话", total), fmt.Sprintf("关联了 %d 个子会话", total))
 						}
 						summary := sessionDisplaySummary(i)
 						if summary != "" {

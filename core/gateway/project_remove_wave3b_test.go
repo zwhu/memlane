@@ -413,6 +413,7 @@ func TestCaptureTraceSessionsOnlyDoesNotRewriteCatalogDocs(t *testing.T) {
 	s, store, _ := testServer(t, func(cfg *Config) {
 		cfg.Projector = proj
 	})
+	enableToolEvidence(t, store)
 	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
 
 	// Pre-seed a knowledge doc in catalog_docs.

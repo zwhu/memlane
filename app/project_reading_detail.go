@@ -56,7 +56,7 @@ func (a *App) projectDetail(c *ui.Context, s *pane) {
 				if a.kind == "知识" {
 					homeText(c, "Cognee 提供", homeMeta)
 				} else {
-					homeText(c, "Cognee 提供 · 只读", homeMeta)
+					homeText(c, "本地原始记录", homeMeta)
 				}
 			})
 			return
@@ -145,6 +145,8 @@ func (a *App) projectDetail(c *ui.Context, s *pane) {
 		appFooter(c, "项目阅读栏").Padding(0, sp6).Gap(sp2).Children(func() {
 			if i.Kind == "知识" {
 				homeText(c, "Cognee 提供", homeMeta)
+			} else if i.Session != nil && i.Session.ArchiveBacked {
+				homeText(c, "Memlane 本地归档", homeMeta)
 			} else {
 				homeText(c, "Cognee 提供 · 只读", homeMeta)
 			}
@@ -170,27 +172,51 @@ func (a *App) projectDeleteDialog(c *ui.Context, s *pane, i Item) {
 	}
 	open := true
 	target := *a.projectUI.DeleteTarget
+	archived := target.Session != nil && target.Session.ArchiveBacked
+	title, cancel, confirm, label := fmt.Sprintf("删除『%s』？", projectDeleteTitle(target)), "保留记忆", "确认删除", "确认删除记忆"
+	description := "产生这条记忆的原始对话会保留。"
+	if archived {
+		title, cancel, confirm, label = "清除会话原文？", "保留原文", "确认清除原文", "确认清除会话原文"
+		description = "清除本地归档的问答、工具记录与对应的引擎缓存。已生成的记忆会保留。"
+		switch a.projectUI.ArchiveCleanup {
+		case "pending":
+			title, cancel, confirm, label = "引擎缓存待清除", "关闭", "查看清除进度", "查看引擎缓存清除进度"
+			description = "本地原文已清除。引擎缓存由后台清除，可在这里查看进度。"
+		case "needs_review":
+			title, cancel = "引擎缓存待核对", "关闭"
+			description = "本地原文已清除。引擎会话的归属待核对，缓存清除尚未完成。"
+		}
+	}
 	v4Dialog(c, &open, v4DialogOptions{
 		Key:             "project-memory-delete-" + target.Key(),
-		Title:           fmt.Sprintf("删除『%s』？", projectDeleteTitle(target)),
+		Title:           title,
 		Width:           v4DialogSmall,
 		Danger:          true,
-		CancelText:      "保留记忆",
+		CancelText:      cancel,
 		CancelDisabled:  a.projectUI.DeleteBusy,
-		ConfirmText:     "确认删除",
-		ConfirmLabel:    "确认删除记忆",
-		ConfirmDisabled: a.projectUI.DeleteBusy,
+		ConfirmText:     confirm,
+		ConfirmLabel:    label,
+		ConfirmDisabled: a.projectUI.DeleteBusy || a.projectUI.ArchiveCleanup == "needs_review",
 		OnCancel: func() {
 			if !a.projectUI.DeleteBusy {
+				if a.projectUI.ArchiveCleanup != "" {
+					s.Selected = nil
+					a.load(s)
+				}
 				a.projectUI.DeleteTarget = nil
 				a.projectUI.DeleteError = ""
+				a.projectUI.ArchiveCleanup = ""
 			}
 		},
 		OnConfirm: func() {
-			a.deleteProjectKnowledge(s, target)
+			if archived {
+				a.deleteProjectRawSession(s, target)
+			} else {
+				a.deleteProjectKnowledge(s, target)
+			}
 		},
 		Body: func() {
-			ui.Text(c, "产生这条记忆的原始对话会保留。").Font(fontUI).FontSize(fsBody).TextColor(tok.Text2).LineHeight(1.6)
+			ui.Text(c, description).Font(fontUI).FontSize(fsBody).TextColor(tok.Text2).LineHeight(1.6)
 			if a.projectUI.DeleteError != "" {
 				ui.Text(c, a.projectUI.DeleteError).Font(fontUI).FontSize(fsCaption).TextColor(tok.Danger).LineHeight(1.5)
 			}
@@ -199,6 +225,7 @@ func (a *App) projectDeleteDialog(c *ui.Context, s *pane, i Item) {
 	if !open && !a.projectUI.DeleteBusy {
 		a.projectUI.DeleteTarget = nil
 		a.projectUI.DeleteError = ""
+		a.projectUI.ArchiveCleanup = ""
 	}
 }
 
@@ -260,6 +287,53 @@ func (a *App) deleteProjectKnowledge(s *pane, target Item) {
 	}()
 }
 
+func (a *App) deleteProjectRawSession(s *pane, target Item) {
+	project, isProject := a.current()
+	control, hasControl := a.accessClient()
+	if !isProject || !hasControl || project.ID == "" || project.Dataset != target.Dataset ||
+		target.Session == nil || !target.Session.ArchiveBacked || a.projectUI.DeleteBusy || !a.syncReadingIdentity() {
+		return
+	}
+	requestCleanup := control.deleteRawSession
+	if a.projectUI.ArchiveCleanup == "pending" {
+		requestCleanup = control.rawSessionCleanupStatus
+	}
+	a.projectUI.DeleteBusy = true
+	a.projectUI.DeleteError = ""
+	a.projectUI.DeleteGeneration++
+	generation, authEpoch := a.projectUI.DeleteGeneration, a.authEpoch
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		state, err := requestCleanup(ctx, project.ID, target)
+		a.Update(func() {
+			if generation != a.projectUI.DeleteGeneration {
+				return
+			}
+			a.projectUI.DeleteBusy = false
+			if authEpoch != a.authEpoch || !a.syncReadingIdentity() {
+				return
+			}
+			if err != nil {
+				a.projectUI.DeleteError = settings.ControlUserError(err)
+				if a.projectUI.DeleteError == "" {
+					a.projectUI.DeleteError = err.Error()
+				}
+				return
+			}
+			a.InvalidateReading(target.Dataset)
+			if state == "complete" {
+				a.load(s)
+			} else {
+				tombstone := Item{ID: target.ID, Dataset: target.Dataset, Kind: target.Kind,
+					Session: target.Session, ReadingState: "unavailable"}
+				s.Selected = &tombstone
+				a.projectUI.DeleteTarget, a.projectUI.ArchiveCleanup = &tombstone, state
+			}
+		})
+	}()
+}
+
 func (a *App) projectDetailHeader(c *ui.Context, s *pane, i *Item, paged bool) {
 	key := i.Key()
 	if sourceSession(s) {
@@ -277,6 +351,11 @@ func (a *App) projectDetailHeader(c *ui.Context, s *pane, i *Item, paged bool) {
 		row := ui.Row(c).MinWidth(0).AlignItems(ui.Center).Gap(4)
 		row.Children(func() {
 			homeText(c, status, homeBody).SingleLine()
+			if i.Session != nil {
+				if label := codexAuxiliaryLabel(i.Session.AuxiliaryKind); label != "" {
+					v4CategoryChip(c, label)
+				}
+			}
 			hoverCopyAction(c, row, "复制内容", func() { c.WriteClipboard(sessionCopyBody(s, *i)); a.copyFeedback("内容") }).Disabled(!(i.BodyLoaded || i.Detail != nil || i.Preview != ""))
 		})
 		knowledgeRecallLabel(c, *i)
@@ -298,6 +377,15 @@ func (a *App) projectDetailHeader(c *ui.Context, s *pane, i *Item, paged bool) {
 				a.projectUI.DeleteTarget = &itemCopy
 				a.projectUI.DeleteError = ""
 			}).Label("删除记忆").Disabled(a.projectUI.DeleteBusy)
+		}
+		if p, ok := a.current(); ok && p.Dataset == i.Dataset && p.ID != "" &&
+			i.Session != nil && i.Session.ArchiveBacked && a.Config.ProjectControl != nil && i.ReadingState != "unavailable" {
+			v4DangerOutlineButton(c, "清除原文", true, func() {
+				itemCopy := *i
+				a.projectUI.InfoOpen = false
+				a.projectUI.DeleteTarget = &itemCopy
+				a.projectUI.DeleteError, a.projectUI.ArchiveCleanup = "", ""
+			}).Disabled(a.projectUI.DeleteBusy)
 		}
 	})
 	title := projectDisplayTitle(*i)

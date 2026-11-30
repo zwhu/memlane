@@ -473,3 +473,10 @@ func jsonString(raw json.RawMessage) string {
 	}
 	return value
 }
+
+func (a *Adapter) DeleteSessionCache(ctx context.Context, scope engine.Scope, sessionID string) error {
+	return a.client.request(ctx, http.MethodPost, "/session-cache/delete", nil, struct {
+		Scope     engine.Scope `json:"scope"`
+		SessionID string       `json:"session_id"`
+	}{scope, sessionID}, nil)
+}

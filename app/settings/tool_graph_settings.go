@@ -40,17 +40,17 @@ func (a *Controller) globalToolGraphSettings(c *ui.Context) {
 		return
 	}
 	enabled := a.access.Directory.ToolGraph.GlobalEnabled
-	desc := "默认关闭（不建议开启）。工具调用消息（tool_message）体积大、消耗 Token 多；关闭不影响普通对话采集与记忆图谱，项目可单独覆盖"
+	desc := "开启后，新收到的工具记录可作为会话提炼证据。默认关闭，项目可单独设置。"
 	if a.access.Message != "" {
 		message := a.access.Message
 		if message == "设置已保存；生效状态以官方核对结果为准" {
-			message = "已保存，后续任务按新设置执行。"
+			message = "已保存，新设置适用于以后接收的工具记录。"
 		}
 		desc = message
 	}
 	kitui.Row(c, tok, kitui.RowOptions{
 		Key:   "settings-global-tool-graph",
-		Title: "自动将工具调用消息转为图谱",
+		Title: "工具消息参与会话提炼",
 		Desc:  desc,
 		Error: a.access.DirectoryError,
 		Control: func() {
@@ -62,7 +62,7 @@ func (a *Controller) globalToolGraphSettings(c *ui.Context) {
 					return
 				}
 				a.saveToolGraphSetting("", &enabled)
-			}).Label("自动将工具调用消息转为图谱").Disabled(!a.access.Loaded || a.access.Busy)
+			}).Label("工具消息参与会话提炼").Disabled(!a.access.Loaded || a.access.Busy)
 		},
 	})
 }
@@ -70,11 +70,11 @@ func (a *Controller) globalToolGraphSettings(c *ui.Context) {
 func (a *Controller) projectToolGraphSettings(c *ui.Context, project AccessProject) {
 	tok := a.tokens()
 	if a.isSetupOnlyRuntime() {
-		kitui.Group(c, tok, "工具调用消息转图谱", "", nil, func() {
+		kitui.Group(c, tok, "工具记录与图谱", "", nil, func() {
 			kitui.Row(c, tok, kitui.RowOptions{
 				Key:     "project-tool-graph-setup-" + project.ID,
 				Title:   "待配置记忆提炼",
-				Desc:    "配置并启用记忆提炼后可将工具调用消息（tool_message）转为图谱（不建议开启）",
+				Desc:    "启用记忆提炼后可选择让工具消息作为会话证据，缓存中的工具记录也可手动建图",
 				Control: func() { kitui.SmallButton(c, tok, "前往配置记忆提炼", nil, a.openSettingsFromDeferredBanner) },
 			})
 		})
@@ -91,15 +91,15 @@ func (a *Controller) projectToolGraphSettings(c *ui.Context, project AccessProje
 	if project.ToolGraph.Effective {
 		state = "当前开启"
 	}
-	kitui.Group(c, tok, "工具调用消息转图谱", "", func() {
-		kitui.SmallButton(c, tok, "工具消息转图谱", nil, func() { a.PreviewToolGraph(project.ID) })
+	kitui.Group(c, tok, "工具记录与图谱", "", func() {
+		kitui.SmallButton(c, tok, "预览建图范围", nil, func() { a.PreviewToolGraph(project.ID) })
 	}, func() {
 		kitui.Row(c, tok, kitui.RowOptions{
 			Key:   "project-tool-graph-row-" + project.ID,
-			Title: "自动转换策略",
-			Desc:  state + " · 不建议开启（工具消息体积大、耗 Token 多）；仅影响后续任务",
+			Title: "工具消息参与会话提炼",
+			Desc:  state + " · 开启后，新收到的工具记录可作为会话提炼证据。",
 			Control: func() {
-				kitui.Segmented(c, tok, "project-tool-graph-"+project.ID, "工具调用消息转图谱策略", &selected, []string{"跟随全局", "开启", "关闭"}, func() {
+				kitui.Segmented(c, tok, "project-tool-graph-"+project.ID, "工具消息参与会话提炼", &selected, []string{"跟随全局", "开启", "关闭"}, func() {
 					if a.access.Busy {
 						return
 					}

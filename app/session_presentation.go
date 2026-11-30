@@ -186,3 +186,14 @@ func sessionSourceAgentDisplay(i Item) string {
 	}
 	return name
 }
+
+func codexAuxiliaryLabel(kind string) string {
+	switch kind {
+	case "codex_title":
+		return "Codex 标题"
+	case "codex_summary":
+		return "Codex 摘要"
+	default:
+		return ""
+	}
+}

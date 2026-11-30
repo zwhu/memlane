@@ -445,7 +445,7 @@ def scrub_environment():
     for key in list(os.environ):
         if key.upper().startswith(prefixes) or key.upper() in {
             'CHUNKS_PER_BATCH', 'STRUCTURED_OUTPUT_FRAMEWORK', 'IMPROVE_STAGES_DISABLED',
-            'REQUIRE_AUTHENTICATION', 'ENABLE_BACKEND_ACCESS_CONTROL', 'CACHE_CONFIG',
+            'REQUIRE_AUTHENTICATION', 'ENABLE_BACKEND_ACCESS_CONTROL', 'CACHE_CONFIG', 'SESSION_TTL_SECONDS',
         }:
             del os.environ[key]
 
@@ -541,6 +541,22 @@ def load_internal_token(config):
     return read_secret(path)
 
 
+def configure_store_paths(root):
+    for name in ('home', 'system', 'system/databases', 'data', 'cache', 'logs'):
+        path = root / name
+        if path.is_symlink():
+            raise ValueError('linked official store destination rejected')
+        path.mkdir(mode=0o700, exist_ok=True)
+    os.environ.update(
+        HOME=str(root / 'home'), SYSTEM_ROOT_DIRECTORY=str(root / 'system'),
+        DATA_ROOT_DIRECTORY=str(root / 'data'), CACHE_ROOT_DIRECTORY=str(root / 'cache'),
+        DB_PATH=str(root / 'system/databases'), CACHE_BACKEND='sqlite', CACHING='true',
+        LOGS_ROOT_DIRECTORY=str(root / 'logs'), COGNEE_LOGS_DIR=str(root / 'logs'),
+        TELEMETRY_DISABLED='true', COGNEE_TRACING_ENABLED='false', PYTHON_DOTENV_DISABLED='1',
+        ENABLE_BACKEND_ACCESS_CONTROL='true', REQUIRE_AUTHENTICATION='true',
+        COGNEE_AGENT_MODE='false', DISTILLATION_MODE='coding', LITELLM_LOCAL_MODEL_COST_MAP='true')
+
+
 def _configure_store(config, root):
     allowed = {'EMBEDDING_PROVIDER', 'EMBEDDING_MODEL', 'EMBEDDING_DIMENSIONS', 'EMBEDDING_MAX_TOKENS',
                'EMBEDDING_MAX_COMPLETION_TOKENS',
@@ -551,11 +567,6 @@ def _configure_store(config, root):
     private = json.loads(read_secret(config['service_environment_file'])) if config.get('service_environment_file') else {}
     if not isinstance(private, dict) or set(private) - allowed:
         raise ValueError('unsupported service environment keys')
-    for name in ('home', 'system', 'system/databases', 'data', 'cache', 'logs'):
-        path = root / name
-        if path.is_symlink():
-            raise ValueError('linked official store destination rejected')
-        path.mkdir(mode=0o700, exist_ok=True)
     env = {key: str(value) for key, value in private.items()}
     if 'EMBEDDING_MAX_COMPLETION_TOKENS' not in private and 'EMBEDDING_MAX_TOKENS' in private:
         raw_legacy = private['EMBEDDING_MAX_TOKENS']
@@ -567,15 +578,9 @@ def _configure_store(config, root):
             if parsed > 0:
                 env['EMBEDDING_MAX_COMPLETION_TOKENS'] = str(parsed)
     os.environ.update(env)
-    os.environ.update(HOME=str(root / 'home'), SYSTEM_ROOT_DIRECTORY=str(root / 'system'),
-                      DATA_ROOT_DIRECTORY=str(root / 'data'), CACHE_ROOT_DIRECTORY=str(root / 'cache'),
-                      DB_PATH=str(root / 'system/databases'), CACHE_BACKEND='sqlite', CACHING='true', SESSION_TTL_SECONDS='0',
-                      KUZU_MAX_DB_SIZE=str(_DEFAULT_KUZU_MAX_DB_SIZE),
-                      LOGS_ROOT_DIRECTORY=str(root / 'logs'), COGNEE_LOGS_DIR=str(root / 'logs'),
-                      TELEMETRY_DISABLED='true', COGNEE_TRACING_ENABLED='false', PYTHON_DOTENV_DISABLED='1',
-                      ENABLE_BACKEND_ACCESS_CONTROL='true', REQUIRE_AUTHENTICATION='true',
-                      COGNEE_AGENT_MODE='false', DISTILLATION_MODE='coding', IMPROVE_AUTO_ENABLED='false',
-                      IMPROVE_STAGES_DISABLED='persist_agent_traces', LITELLM_LOCAL_MODEL_COST_MAP='true')
+    configure_store_paths(root)
+    os.environ.update(KUZU_MAX_DB_SIZE=str(_DEFAULT_KUZU_MAX_DB_SIZE), IMPROVE_AUTO_ENABLED='false',
+                      IMPROVE_STAGES_DISABLED='persist_agent_traces')
 
 
 async def _serve(config, root, token):

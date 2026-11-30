@@ -19,6 +19,7 @@ type projectReadingState struct {
 	DeleteTarget       *Item
 	DeleteBusy         bool
 	DeleteError        string
+	ArchiveCleanup     string
 	DeleteGeneration   uint64
 }
 type readingLocation struct {

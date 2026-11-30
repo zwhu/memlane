@@ -207,6 +207,16 @@ func Handle(ctx context.Context, host, event string, rawInput []byte, cfg Config
 			promptTime = time.Now().UTC().Format(time.RFC3339)
 		}
 		scope["prompt_time"] = promptTime
+		if host == HostCodex {
+			facts := codexCaptureProvenance(in)
+			if facts.Transcript == "null" && len(query) > 16000 && len(query) <= MaxCodexCapturePromptRunes {
+				scope["capture_prompt"] = prompt
+			}
+			if len(query) > MaxCodexCapturePromptRunes {
+				facts.Incomplete = true
+			}
+			scope["capture_provenance"] = facts
+		}
 		return recall(ctx, host, UserPromptSubmit, scope, cfg)
 	case event == PostToolUse || event == PostToolUseFailure || event == Stop || event == SessionEnd || host == HostPi && event == "capture":
 		payload := in
@@ -243,6 +253,9 @@ func Handle(ctx context.Context, host, event string, rawInput []byte, cfg Config
 				}
 				ingestScope["kind"], ingestScope["message_id"], ingestScope["content"] = kind, id, content
 				ingestScope["host"] = host
+				if host == HostCodex && event == Stop {
+					ingestScope["capture_provenance"] = codexCaptureProvenance(in)
+				}
 				if turnID := stringField(payload, "turn_id", "turnId"); turnID != "" {
 					ingestScope["turn_id"] = turnID
 				}
@@ -326,18 +339,31 @@ func captureWithOptions(in object, event string, allowEmptyQuestion bool) (kind,
 		if !ok {
 			response = fields["method_return_value"]
 		}
-		failure := event == PostToolUseFailure || fields["is_error"] == true || stringField(fields, "status") == "error"
+		errorMessage := stringField(fields, "error_message", "errorMessage")
+		failure := event == PostToolUseFailure || fields["is_error"] == true || stringField(fields, "status") == "error" || errorMessage != ""
 		if detail := fields["error"]; detail != nil && detail != false && detail != "" {
 			failure = true
 			if response == nil {
 				response = detail
+			}
+			if errorMessage == "" {
+				switch value := detail.(type) {
+				case string:
+					errorMessage = value
+				case object:
+					errorMessage = stringField(value, "message", "detail")
+				}
 			}
 		}
 		status := "success"
 		if failure {
 			status = "error"
 		}
-		return "capture_trace", id, object{"origin_function": name, "method_params": params, "method_return_value": response, "status": status, "time": timestamp}
+		content = object{"origin_function": name, "method_params": params, "method_return_value": response, "status": status, "time": timestamp}
+		if errorMessage != "" {
+			content["error_message"] = errorMessage
+		}
+		return "capture_trace", id, content
 	}
 	question, answer := stringField(fields, "question", "prompt"), stringField(fields, "answer", "last_assistant_message")
 	if answer == "" || (!allowEmptyQuestion && question == "") {

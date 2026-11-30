@@ -12,24 +12,34 @@ import (
 )
 
 type ToolGraphJob struct {
-	Operation string `json:"operation_id"`
-	Status    string `json:"status"`
+	Operation   string `json:"operation_id"`
+	Status      string `json:"status"`
+	ReviewToken string `json:"review_token"`
+	Sessions    int    `json:"session_count"`
+	Steps       int    `json:"tool_steps"`
 }
 
 type ToolGraphPreview struct {
-	Sessions int           `json:"session_count"`
-	Steps    int           `json:"tool_steps"`
-	Token    string        `json:"review_token"`
-	Job      *ToolGraphJob `json:"job"`
+	Sessions         int           `json:"session_count"`
+	Steps            int           `json:"tool_steps"`
+	Token            string        `json:"review_token"`
+	Job              *ToolGraphJob `json:"job"`
+	IndependentScope bool          `json:"independent_scope"`
 }
 
 type toolGraphUIState struct {
 	Open, Busy     bool
+	ScopeChanged   bool
 	Project, Error string
 	Request        uint64
 	Preview        *ToolGraphPreview
 	Job            *ToolGraphJob
 	Next           time.Time
+}
+
+func (s toolGraphUIState) completedReview() bool {
+	return s.Job != nil && s.Job.Status == "completed" &&
+		(s.Preview == nil || s.Preview.Sessions == 0 || s.Job.ReviewToken == s.Preview.Token)
 }
 
 func ToolGraphActive(job *ToolGraphJob) bool {
@@ -49,7 +59,7 @@ func toolGraphStatus(job *ToolGraphJob) string {
 	if job == nil {
 		return ""
 	}
-	labels := map[string]string{"queued": "等待开始", "running": "正在将工具调用消息转为图谱", "completed": "工具调用消息图谱已更新", "cancelled": "已停止", "stopping": "正在停止", "result_unknown": "结果待核对"}
+	labels := map[string]string{"queued": "等待开始", "running": "正在为工具记录建图", "completed": "工具记录图谱已更新", "cancelled": "已停止", "stopping": "正在停止", "result_unknown": "结果待核对"}
 	if label := labels[job.Status]; label != "" {
 		return label
 	}
@@ -100,12 +110,14 @@ func (a *Controller) toolGraphAction(action string) {
 	var body any
 	operation := ""
 	if action == "start" {
-		if s.Preview == nil || s.Preview.Sessions == 0 {
+		if s.Preview == nil || s.Preview.Sessions == 0 || s.completedReview() ||
+			ToolGraphActive(s.Job) || s.Job != nil && s.Job.Status == "result_unknown" && !s.Preview.IndependentScope {
 			return
 		}
 		operation = backlogOperation()
 		method = "POST"
 		body = map[string]any{"operation_id": operation, "review_token": s.Preview.Token}
+		s.Preview.IndependentScope = false
 	} else {
 		if s.Job == nil {
 			return
@@ -133,6 +145,10 @@ func (a *Controller) toolGraphAction(action string) {
 				var rejected *ControlResponseError
 				if method == "POST" && errors.As(err, &rejected) && rejected.Status >= 400 && rejected.Status < 500 {
 					a.toolGraph.Job = nil
+					if rejected.Code == "tool_graph_scope_changed" {
+						a.toolGraph.Preview = nil
+						a.toolGraph.ScopeChanged = true
+					}
 				} else if method != "GET" {
 					a.toolGraph.Job = &ToolGraphJob{Operation: operation, Status: "result_unknown"}
 				}
@@ -140,6 +156,7 @@ func (a *Controller) toolGraphAction(action string) {
 			}
 			a.toolGraph.Job = &job
 			if job.Status == "completed" {
+				a.toolGraph.Preview = nil
 				if current, ok := a.currentProject(); ok && current.ID == project {
 					if a.host.RefreshGraph != nil {
 						a.host.RefreshGraph()
@@ -163,51 +180,59 @@ func (a *Controller) toolGraphDialog(c *ui.Context) {
 	if s.Job != nil {
 		closeLabel = "关闭"
 	}
-	inProgress := s.Job != nil && (ToolGraphActive(s.Job) || s.Job.Status == "result_unknown")
+	unknown := s.Job != nil && s.Job.Status == "result_unknown"
+	inProgress := ToolGraphActive(s.Job) || unknown
+	blocked := ToolGraphActive(s.Job) || unknown && (s.Preview == nil || !s.Preview.IndependentScope)
+	completed := s.completedReview()
+	hint := ""
+	if !blocked && !completed && !s.ScopeChanged && s.Preview != nil && s.Preview.Sessions > 0 {
+		hint = "开始建图会调用当前模型并消耗 Token。"
+	}
 	kitui.Dialog(c, tok, &s.Open, kitui.DialogOptions{
 		Key:             "tool-graph-modal",
-		Title:           "工具调用消息转图谱",
-		Label:           "工具调用消息转图谱确认",
+		Title:           "工具记录建图",
+		Label:           "工具记录建图预览",
 		Width:           kitui.DialogSmall,
 		CancelText:      closeLabel,
-		ConfirmText:     "仍然转换",
-		HideConfirm:     inProgress,
+		ConfirmText:     "开始建图",
+		HideConfirm:     blocked || completed || s.ScopeChanged,
 		ConfirmDisabled: s.Busy || s.Preview == nil || s.Preview.Sessions == 0,
-		Hint:            "会调用当前模型并消耗大量 Token。",
+		Hint:            hint,
 		OnCancel:        func() { s.Open = false },
 		OnConfirm:       func() { a.toolGraphAction("start") },
 		ExtraFooter: func() {
+			if completed || unknown || s.ScopeChanged {
+				kitui.OutlineButton(c, tok, "重新预览", nil, func() { a.PreviewToolGraph(s.Project) }).Disabled(s.Busy)
+			}
 			if !inProgress {
 				return
 			}
 			kitui.OutlineButton(c, tok, "核对进度", nil, func() { a.toolGraphAction("review") }).Disabled(s.Busy)
-			kitui.DangerOutlineButton(c, tok, "停止本次转换", false, func() { a.toolGraphAction("cancel") }).Disabled(s.Busy)
+			kitui.DangerOutlineButton(c, tok, "停止本次建图", false, func() { a.toolGraphAction("cancel") }).Disabled(s.Busy)
 		},
 		Body: func() {
-			kitui.Text(c, tok, "将 Agent 会话中的工具调用消息（tool_message，如文件读取、终端输出等）额外提炼成实体关系图谱。普通对话记忆已自动建图，不受此项影响。", kitui.RoleBody).TextColor(tok.Text2).LineHeight(1.5)
-			ui.Column(c.Key("tool-graph-cost-warning")).FillWidth().Padding(sp3).Gap(sp1).
-				Background(tok.Warning.Alpha(0.10)).Border(1, tok.Warning.Alpha(0.32)).Radius(radius).Children(func() {
-				ui.Row(c).AlignItems(ui.Center).Gap(sp2).Children(func() {
-					kitui.StatusDot(c, tok, "warn")
-					ui.Text(c, "不建议开启或批量转换").Font(kitui.FontUI).FontSize(kitui.FSFootnote).FontWeight(600).TextColor(tok.Warning)
-				})
-				ui.Text(c, "工具调用消息单条体积较大且数量很多，转成图谱会消耗大量模型 Token 并耗时较长；日常在「原始记录」中直接查看工具记录已够用。").
-					Font(kitui.FontUI).FontSize(kitui.FSCaption).FontWeight(400).TextColor(tok.Text2).LineHeight(1.5)
-			})
+			if completed {
+				kitui.Text(c, tok, toolGraphStatus(s.Job), kitui.RoleHeading).FontSize(fsBody)
+				if s.Job.Sessions > 0 {
+					kitui.Text(c, tok, fmt.Sprintf("本次已处理：%d 个会话 · %d 条工具记录", s.Job.Sessions, s.Job.Steps), kitui.RoleBody)
+				}
+				return
+			}
+			kitui.Text(c, tok, "采集到的工具记录会自动保存在「原始记录」中。需要在图谱中查看工具、文件等关系时，可以手动建图。", kitui.RoleBody).TextColor(tok.Text2).LineHeight(1.5)
 			if s.Preview != nil {
 				ui.Column(c).FillWidth().Padding(sp3).Gap(sp1).Background(tok.Fill1).Radius(radius).Children(func() {
-					kitui.Text(c, tok, fmt.Sprintf("待转换：%d 个会话 · %d 条工具调用消息", s.Preview.Sessions, s.Preview.Steps), kitui.RoleBody).FontSize(fsBody).FontWeight(500).TextColor(tok.Text1)
-					kitui.Text(c, tok, "已转换的会自动跳过；未转换的记录仍保留在「原始记录」中。", kitui.RoleMeta)
+					kitui.Text(c, tok, fmt.Sprintf("可建图：%d 个会话 · %d 条工具记录", s.Preview.Sessions, s.Preview.Steps), kitui.RoleBody).FontSize(fsBody).FontWeight(500).TextColor(tok.Text1)
+					kitui.Text(c, tok, "仅统计 Cognee 缓存中仍可用且尚未建图的工具记录。", kitui.RoleMeta)
 				})
 				if s.Preview.Sessions == 0 {
-					kitui.Text(c, tok, "没有需要转换的新工具调用消息。", kitui.RoleMeta)
+					kitui.Text(c, tok, "当前没有可建图的工具记录。", kitui.RoleMeta)
 				}
 			}
-			if s.Job != nil {
+			if s.Job != nil && s.Job.Status != "completed" {
 				kitui.Text(c, tok, toolGraphStatus(s.Job), kitui.RoleHeading).FontSize(fsBody)
 			} else if s.Busy {
 				kitui.SkeletonRow(c, tok, 1, false, false)
-				kitui.Text(c, tok, "正在核对待转换的工具调用消息…", kitui.RoleMeta)
+				kitui.Text(c, tok, "正在核对可建图的工具记录…", kitui.RoleMeta)
 			}
 			if s.Error != "" {
 				kitui.Text(c, tok, s.Error, kitui.RoleMeta).TextColor(tok.Danger).LineHeight(1.5)

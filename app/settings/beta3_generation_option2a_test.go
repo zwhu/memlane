@@ -777,7 +777,7 @@ func TestBeta3SetupOnlyToolGraphSettingsAndActions(t *testing.T) {
 		a.projectToolGraphSettings(c, AccessProject{ID: "p1"})
 		a.toolGraphDialog(c)
 	}, 1200, 820)
-	if !tt.HasText("待配置记忆提炼") || !tt.HasText("配置并启用记忆提炼后可将工具调用消息（tool_message）转为图谱（不建议开启）") || tt.HasText("工具消息转图谱") {
+	if !tt.HasText("待配置记忆提炼") || !tt.HasText("启用记忆提炼后可选择让工具消息作为会话证据，缓存中的工具记录也可手动建图") || tt.HasText("预览建图范围") {
 		t.Fatalf("unexpected setup-only tool graph settings: %v", tt.Texts())
 	}
 	a.PreviewToolGraph("p1")
@@ -864,7 +864,7 @@ func TestBeta3DeferredGlobalToolGraphSettingsCannotMutate(t *testing.T) {
 			tt := ui.NewTester(func(c *ui.Context) {
 				ui.Column(c).Fill().Children(func() { a.globalSettingsPage(c) })
 			}, 1200, 820)
-			if !tt.HasText("自动将工具调用消息转为图谱") {
+			if !tt.HasText("工具消息参与会话提炼") {
 				t.Fatal("global tool graph setting was absent before entering deferred setup")
 			}
 			if mode == "deferred" {
@@ -880,7 +880,7 @@ func TestBeta3DeferredGlobalToolGraphSettingsCannotMutate(t *testing.T) {
 			})}
 			a.dispatch = func(func()) {}
 			tt.Frame()
-			if !tt.HasText("记忆提炼") || tt.HasText("自动将工具调用消息转为图谱") {
+			if !tt.HasText("记忆提炼") || tt.HasText("工具消息参与会话提炼") {
 				t.Fatalf("unexpected global settings in setup-only runtime: %v", tt.Texts())
 			}
 			enabled := true

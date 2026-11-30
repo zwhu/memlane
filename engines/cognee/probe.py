@@ -82,6 +82,14 @@ def failure(error, *, structured=False):
         code = getattr(current, 'status_code', None) or getattr(response, 'status_code', None)
         if isinstance(code, int) and 300 <= code < 400:
             return 'failed', 'provider_redirect_rejected'
+        if type(current).__name__ == 'ContextWindowExceededError' or getattr(current, 'code', None) == 'context_length_exceeded':
+            return 'failed', 'model_context_window_exceeded'
+        if structured and type(current).__name__ in ('ValidationError', 'JSONDecodeError'):
+            return 'failed', 'schema_validation_failed'
+        if code == 429:
+            return 'failed', 'rate_or_quota_limit'
+        if code in (408, 504) or isinstance(current, TimeoutError) or type(current).__name__ in ('Timeout', 'ReadTimeout', 'APITimeoutError'):
+            return 'result_unknown', 'provider_timeout'
         pending.extend((current.__cause__, current.__context__))
     seen = set()
     link = error
@@ -93,19 +101,15 @@ def failure(error, *, structured=False):
         code = getattr(link, 'status_code', None)
         if isinstance(code, int) and 300 <= code < 400:
             return 'failed', 'provider_redirect_rejected'
-        if code in (401, 403, 402, 429):
+        if code in (401, 403, 402):
             return 'failed', {401: 'authentication_failed', 403: 'permission_denied',
-                              402: 'payment_required', 429: 'rate_or_quota_limit'}[code]
+                              402: 'payment_required'}[code]
         if name == 'LLMQuotaExceededError':
             return 'failed', 'quota_exhausted'
         if name in ('ContentPolicyViolationError', 'ContentPolicyFilterError'):
             return 'failed', 'provider_refusal'
-        if code in (408, 504) or isinstance(link, (TimeoutError, asyncio.TimeoutError)) or name in ('Timeout', 'ReadTimeout', 'APITimeoutError'):
-            return 'result_unknown', 'provider_timeout'
         if name in ('APIConnectionError', 'ConnectError'):
             return 'result_unknown', 'provider_connection_unconfirmed'
-        if structured and name in ('ValidationError', 'JSONDecodeError'):
-            return 'failed', 'schema_validation_failed'
         if name == 'UnsupportedParamsError':
             return 'failed', 'unsupported_model_parameters'
         if code == 400:

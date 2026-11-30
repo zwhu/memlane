@@ -107,3 +107,30 @@ FROM anchors a WHERE a.message_row=m.rowid;
 	}
 	return execSQL(ctx, tx, `DROP TABLE capture_inbox; DROP TABLE capture_receipts; DROP TABLE session_flush_jobs;`)
 }
+
+func migrateCaptureArchive(ctx context.Context, tx *sql.Tx) error {
+	return execSQL(ctx, tx, `
+ALTER TABLE capture_messages ADD COLUMN archive_state TEXT NOT NULL DEFAULT '' CHECK(archive_state IN ('','available','legacy_missing','deleted'));
+ALTER TABLE capture_messages ADD COLUMN archive_manual_requested_at TEXT NOT NULL DEFAULT '';
+ALTER TABLE capture_messages ADD COLUMN archive_cleanup_state TEXT NOT NULL DEFAULT '' CHECK(archive_cleanup_state IN ('','pending','needs_review','complete'));
+ALTER TABLE capture_messages ADD COLUMN archive_parent_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE capture_messages ADD COLUMN archive_subagent_role TEXT NOT NULL DEFAULT '';
+ALTER TABLE capture_messages ADD COLUMN archive_title TEXT NOT NULL DEFAULT '';
+ALTER TABLE capture_messages ADD COLUMN archived_at TEXT NOT NULL DEFAULT '';
+ALTER TABLE capture_messages ADD COLUMN event_at TEXT NOT NULL DEFAULT '';
+ALTER TABLE capture_messages ADD COLUMN delivery_purpose TEXT NOT NULL DEFAULT '' CHECK(delivery_purpose IN ('','qa','tool_evidence','archive_only'));
+ALTER TABLE capture_messages ADD COLUMN delivery_policy_version TEXT NOT NULL DEFAULT '';
+UPDATE capture_messages SET
+ archive_state=CASE WHEN CASE WHEN json_valid(payload_json) THEN json_type(payload_json,'$.content') END='object' THEN 'available' ELSE 'legacy_missing' END,
+ archive_title=CASE WHEN kind='capture_qa' AND json_valid(payload_json)
+  THEN substr(COALESCE(json_extract(payload_json,'$.content.question'),''),1,160) ELSE '' END,
+ archive_parent_id=COALESCE((SELECT r.parent_session_id FROM session_relations r WHERE r.dataset_id=capture_messages.dataset_id AND r.session_id=capture_messages.session_id),''),
+ archive_subagent_role=COALESCE((SELECT r.subagent_role FROM session_relations r WHERE r.dataset_id=capture_messages.dataset_id AND r.session_id=capture_messages.session_id),''),
+ archived_at=created_at,event_at=created_at
+WHERE kind IN ('capture_qa','capture_trace') AND agent_id<>'' AND project_id<>'' AND user_id<>'';
+CREATE INDEX idx_capture_messages_archive ON capture_messages(dataset_id,session_id,agent_id,user_id,kind,event_at,message_row_id)
+ WHERE archive_state IN ('available','legacy_missing');
+CREATE INDEX idx_capture_archive_cleanup ON capture_messages(updated_at,message_row_id)
+ WHERE archive_state='deleted' AND archive_cleanup_state='pending';
+`)
+}

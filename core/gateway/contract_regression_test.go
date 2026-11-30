@@ -26,12 +26,12 @@ import (
 const contractMgmtToken = "contract-regression-management-token-2026"
 
 type contractMockEngine struct {
-	mu           sync.Mutex
-	modelDigest  string
-	healthErr    error
-	ingestErr    error
-	extractErr   error
-	searchErr    error
+	mu               sync.Mutex
+	modelDigest      string
+	healthErr        error
+	ingestErr        error
+	extractErr       error
+	searchErr        error
 	ingestCalls      int
 	extractCalls     int
 	syncCalls        int
@@ -40,7 +40,7 @@ type contractMockEngine struct {
 	fullSyncCalls    int
 	ingestReqs       []engine.IngestRequest
 	extractReqs      []engine.ExtractRequest
-	ingestFunc   func(call int, req engine.IngestRequest) (engine.IngestResult, error)
+	ingestFunc       func(call int, req engine.IngestRequest) (engine.IngestResult, error)
 }
 
 func newContractMockEngine() *contractMockEngine {
@@ -450,7 +450,7 @@ func TestContractBatchCaptureTraceFastPathAndQASessionExtract(t *testing.T) {
 	store, srv := openContractStoreAndServer(t, eng, map[string]string{"agent-batch": agentToken})
 
 	if err := store.UpsertRegistryDefaults(ctx, domain.RegistryDefaults{
-		Access: domain.AccessMaintain, Capture: true, AutoProcess: true, Revision: 1,
+		Access: domain.AccessMaintain, Capture: true, AutoProcess: true, Revision: 1, ToolGraphJSON: `{"enabled":true}`,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -642,7 +642,7 @@ func TestContractCompletionHealthEndpoint(t *testing.T) {
 	dir := t.TempDir()
 	cliPath := filepath.Join(dir, "codex-cli")
 	for file, data := range map[string]string{
-		cliPath:                        "#!/bin/sh\nexit 0\n",
+		cliPath:                           "#!/bin/sh\nexit 0\n",
 		filepath.Join(dir, "auth.json"):   "{}",
 		filepath.Join(dir, "config.toml"): `model = "gpt-test"`,
 	} {
@@ -809,13 +809,13 @@ func TestContractGenerationReturnsDetectedBridgesAndDefaults(t *testing.T) {
 	agyBin := writeSyntheticExecutable(t, filepath.Join(binDir, "agy"))
 
 	fixtures := map[string]string{
-		filepath.Join(home, ".codex", "auth.json"):                        `{"token":"synthetic-secret-codex-never-leak"}`,
-		filepath.Join(home, ".codex", "config.toml"):                      "model = \"gpt-5.4\"\nmodel_reasoning_effort = \"high\"\nservice_tier = \"fast\"\n",
-		filepath.Join(home, ".codex", "state_1.sqlite"):                   "not-a-valid-sqlite-file-if-read-this-fails",
-		filepath.Join(home, ".pi", "agent", "auth.json"):                  `{"token":"synthetic-secret-pi-never-leak"}`,
-		filepath.Join(home, ".pi", "agent", "settings.json"):              `{"defaultProvider":"deepseek","defaultModel":"deepseek-reasoner","defaultThinkingLevel":"medium"}`,
-		filepath.Join(home, ".trae", "cli", "auth.json"):                  `{"token":"synthetic-secret-traex-never-leak"}`,
-		filepath.Join(home, ".trae", "traecli.toml"):                      "model = \"doubao-seed-code\"\n",
+		filepath.Join(home, ".codex", "auth.json"):                         `{"token":"synthetic-secret-codex-never-leak"}`,
+		filepath.Join(home, ".codex", "config.toml"):                       "model = \"gpt-5.4\"\nmodel_reasoning_effort = \"high\"\nservice_tier = \"fast\"\n",
+		filepath.Join(home, ".codex", "state_1.sqlite"):                    "not-a-valid-sqlite-file-if-read-this-fails",
+		filepath.Join(home, ".pi", "agent", "auth.json"):                   `{"token":"synthetic-secret-pi-never-leak"}`,
+		filepath.Join(home, ".pi", "agent", "settings.json"):               `{"defaultProvider":"deepseek","defaultModel":"deepseek-reasoner","defaultThinkingLevel":"medium"}`,
+		filepath.Join(home, ".trae", "cli", "auth.json"):                   `{"token":"synthetic-secret-traex-never-leak"}`,
+		filepath.Join(home, ".trae", "traecli.toml"):                       "model = \"doubao-seed-code\"\n",
 		filepath.Join(home, ".gemini", "antigravity-cli", "settings.json"): `{"model":"gemini-2.5-pro"}`,
 	}
 	if err := os.MkdirAll(filepath.Join(home, ".gemini", "config"), 0o700); err != nil {

@@ -108,6 +108,24 @@ func TestStoreSchemaV8RemovesPersonalReadingHistory(t *testing.T) {
 		CREATE TABLE ui_read_items(scope_hash TEXT REFERENCES ui_read_scopes(scope_hash),doc_id TEXT);
 		INSERT INTO ui_read_scopes VALUES('scope');
 		INSERT INTO ui_read_items VALUES('scope','memory');
+		DROP VIEW capture_work_messages;
+		ALTER TABLE capture_messages DROP COLUMN archive_auxiliary_kind;
+		ALTER TABLE capture_messages DROP COLUMN auxiliary_turn_id;
+		ALTER TABLE capture_messages DROP COLUMN auxiliary_stop_hash;
+		ALTER TABLE capture_messages DROP COLUMN auxiliary_answer_hash;
+		ALTER TABLE capture_messages DROP COLUMN auxiliary_question_hash;
+		DROP INDEX idx_capture_messages_archive;
+		DROP INDEX idx_capture_archive_cleanup;
+		ALTER TABLE capture_messages DROP COLUMN archive_state;
+		ALTER TABLE capture_messages DROP COLUMN archive_manual_requested_at;
+		ALTER TABLE capture_messages DROP COLUMN archive_cleanup_state;
+		ALTER TABLE capture_messages DROP COLUMN archive_title;
+		ALTER TABLE capture_messages DROP COLUMN archive_parent_id;
+		ALTER TABLE capture_messages DROP COLUMN archive_subagent_role;
+		ALTER TABLE capture_messages DROP COLUMN archived_at;
+		ALTER TABLE capture_messages DROP COLUMN event_at;
+		ALTER TABLE capture_messages DROP COLUMN delivery_purpose;
+		ALTER TABLE capture_messages DROP COLUMN delivery_policy_version;
 		UPDATE schema_meta SET schema_version=7;
 	`))
 	must(t, store.Close())

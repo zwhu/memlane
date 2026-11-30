@@ -15,6 +15,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	appgraph "github.com/zwhu/memlane/app/graph"
+	"github.com/zwhu/memlane/app/settings"
 	"github.com/zwhu/memlane/app/shell"
 )
 
@@ -115,7 +116,7 @@ func TestGraphToolbarAndCodeGraphEmptyV4Alignment(t *testing.T) {
 	a.graphController.Mode = "实体关系"
 	tt := ui.NewTester(a.View, 1200, 820)
 
-	if !tt.HasText("工具消息转图谱") || !tt.HasText("刷新图谱") {
+	if !tt.HasText("预览建图范围") || !tt.HasText("刷新图谱") {
 		t.Fatal("entity graph toolbar missing V4 action buttons")
 	}
 
@@ -217,28 +218,45 @@ func TestGraphPendingShowsOfficialUnprocessedScopeWithoutStartingWork(t *testing
 	updates := make(chan func(), 4)
 	a.Update = func(fn func()) { updates <- fn }
 	p, _ := a.current()
+	a.page = "图谱"
+	a.graphController.Mode = "实体关系"
 	a.loadGraphPending(p)
 	drainReading(t, updates, func() bool { return !a.graphPending.Busy })
-	tt := ui.NewTester(func(c *ui.Context) { ui.Column(c).Fill().Children(func() { a.graphPendingHint(c, p) }) }, 1200, 820)
-	if !tt.HasText("另有 2 个会话、47 条工具调用消息（tool_message）未转图谱 · 体积大、耗 Token 多，一般无需转换") || !tt.HasText("查看详情") {
+	tt := ui.NewTester(a.View, 1200, 820)
+	// MyGo Texts includes both the button's accessibility label and its visible text.
+	hasSinglePreviewButton := func() bool { return strings.Count(strings.Join(tt.Texts(), "\n"), "预览建图范围") == 2 }
+	const pending = "当前可建图：缓存中的 2 个会话 · 47 条工具记录"
+	if !tt.HasText(pending) || !hasSinglePreviewButton() {
 		t.Fatal("pending official scope is not visible", tt.Texts())
 	}
 	fixtureImage(t, tt, "graph-pending-hint")
+	for _, status := range []string{"queued", "running", "stopping"} {
+		a.graphPending.Preview.Job = &settings.ToolGraphJob{Status: status}
+		tt.Frame()
+		if !tt.HasText(pending+"（已有建图任务进行中）") || !hasSinglePreviewButton() {
+			t.Fatalf("active scope %s did not retain a single preview action: %v", status, tt.Texts())
+		}
+	}
 	a.graphPending.Preview.Steps = 0
 	tt.Frame()
-	if tt.HasText("查看详情") {
-		t.Fatal("empty scope displayed as pending")
+	if !tt.HasText("已有建图任务进行中") || !hasSinglePreviewButton() {
+		t.Fatal("active job should remain visible when there is no new scope", tt.Texts())
+	}
+	a.graphPending.Preview.Job = nil
+	tt.Frame()
+	if tt.HasText(pending) || tt.HasText("已有建图任务进行中") || !hasSinglePreviewButton() {
+		t.Fatal("empty scope should keep only the toolbar preview action", tt.Texts())
 	}
 	a.graphPending.Preview = nil
-	a.graphPending.Error = "未转图谱的工具调用消息暂无法核对"
+	a.graphPending.Error = "暂无法核对可建图的工具记录"
 	tt.Frame()
-	if !tt.HasText("未转图谱的工具调用消息暂无法核对") {
+	if !tt.HasText("暂无法核对可建图的工具记录") {
 		t.Fatal("failure silently shown as no pending work")
 	}
 	other := p
 	other.ID = "another"
 	tt = ui.NewTester(func(c *ui.Context) { ui.Column(c).Fill().Children(func() { a.graphPendingHint(c, other) }) }, 1200, 820)
-	if tt.HasText("未转图谱的工具调用消息暂无法核对") {
+	if tt.HasText("暂无法核对可建图的工具记录") {
 		t.Fatal("scope leaked across projects")
 	}
 
@@ -251,7 +269,7 @@ func TestGraphPendingShowsOfficialUnprocessedScopeWithoutStartingWork(t *testing
 		Busy:     true,
 	}
 	tt = ui.NewTester(func(c *ui.Context) { ui.Column(c).Fill().Children(func() { a.graphPendingHint(c, p) }) }, 1200, 820)
-	if !tt.HasText("正在核对未转图谱的工具调用消息…") || tt.HasText("查看详情") {
+	if !tt.HasText("正在核对可建图的工具记录…") || tt.HasText("预览建图范围") {
 		t.Fatal("busy graph pending banner state unexpected")
 	}
 }

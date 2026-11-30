@@ -693,24 +693,26 @@ func TestSubagentUILinkingQAsToolsAndReturnLightDark(t *testing.T) {
 		},
 	}
 
+	childrenPreview := append([]rawSessionEntry(nil), rawResp.Sessions[1:4]...)
+	for _, id := range []string{"child-extra-1", "child-extra-2"} {
+		child := rawResp.Sessions[1]
+		child.ID, child.Label = id, id
+		childrenPreview = append(childrenPreview, child)
+	}
 	feed := v2RawRecordsResponse{DatasetID: "ds-sub", CacheReady: true}
 	for _, index := range []int{0, 4} {
 		row := rawResp.Sessions[index]
 		entry := v2RawSessionEntry{Session: row.Session, Label: row.Label, MsgCount: row.MsgCount, ToolCalls: row.ToolCalls}
 		if index == 0 {
-			entry.ChildCount, entry.ChildrenPreview = 3, rawResp.Sessions[1:4]
+			entry.ChildCount, entry.ChildrenPreview, entry.ChildrenHasMore = 13, childrenPreview, true
 		}
 		feed.Items = append(feed.Items, v2RawRecordItem{ItemKind: "session", Session: &entry})
 	}
 	histories := map[string]SessionHistoryPage{
 		parentID: {
-			Paging: true,
-			Limit:  20,
-			Subagents: []rawSessionEntry{
-				rawResp.Sessions[1],
-				rawResp.Sessions[2],
-				rawResp.Sessions[3],
-			},
+			Paging:    true,
+			Limit:     20,
+			Subagents: childrenPreview,
 			SessionDetail: SessionDetail{
 				Session:   rawResp.Sessions[0].Session,
 				Label:     "多 Agent 主会话规划与验证",
@@ -807,22 +809,34 @@ func TestSubagentUILinkingQAsToolsAndReturnLightDark(t *testing.T) {
 			s := a.state()
 			drainReading(t, updates, func() bool { return s.Loaded && !s.Loading && !s.Reading })
 			tt := ui.NewTester(a.View, 1200, 820)
+			tt.SetScale(2)
+			tt.SetDark(appearance == "dark")
+			tt.SetPreferences(ui.Preferences{ReduceMotion: true})
 			tt.Frame()
 
 			// 1. Left list collapses linked children under parent badge and keeps orphan flagged cleanly.
 			if len(s.Items) != 2 {
 				t.Fatalf("[%s] expected 2 items in list (parent + orphan), got %d", appearance, len(s.Items))
 			}
-			if !tt.HasText("含 3 子会话") || !tt.HasText("子会话 · explorer") {
+			if len(s.Items[0].Subagents) != 5 {
+				t.Fatalf("[%s] expected five preview children: %+v", appearance, s.Items[0].Subagents)
+			}
+			if !tt.HasText("含 13 子会话") || tt.HasText("含 5 子会话") || !tt.HasText("子会话 · explorer") {
 				t.Fatalf("[%s] missing subagent badges in left list: %v", appearance, tt.Texts())
 			}
-			if !tt.HasText("子会话 (3)") {
-				t.Fatalf("[%s] expected 3-way tab with 子会话 (3) on parent session: %v", appearance, tt.Texts())
+			if !tt.HasText("子会话 (13)") {
+				t.Fatalf("[%s] expected 3-way tab with 子会话 (13) on parent session: %v", appearance, tt.Texts())
 			}
 
-			// 2. Switch to 子会话 (3) tab -> see BOTH QA+tool subagent and 0-QA tool-only subagent.
-			clickProjectUI(t, tt, "子会话 (3)")
-			if !s.SessionSubagents || !tt.HasText("排查子会话并发") || !tt.HasText("已保存 1 轮问答 · 2 条工具记录") || !tt.HasText("已保存 0 轮问答 · 1 条工具记录") {
+			tt.Advance(time.Second)
+			tt.Frame()
+			tt.Advance(time.Second)
+			tt.Frame()
+			fixtureImage(t, tt, "raw-child-total-"+appearance)
+
+			// 2. Switch to 子会话 (13) tab -> see BOTH QA+tool subagent and 0-QA tool-only subagent.
+			clickProjectUI(t, tt, "子会话 (13)")
+			if !s.SessionSubagents || !tt.HasText("共 13 个关联子会话") || !tt.HasText("排查子会话并发") || !tt.HasText("已保存 1 轮问答 · 2 条工具记录") || !tt.HasText("已保存 0 轮问答 · 1 条工具记录") {
 				t.Fatalf("[%s] subagents list view missing QA/tool subagent cards: %v", appearance, tt.Texts())
 			}
 
@@ -844,7 +858,7 @@ func TestSubagentUILinkingQAsToolsAndReturnLightDark(t *testing.T) {
 				t.Fatalf("[%s] failed switching to 工具记录 on QA+tools subagent: %v", appearance, tt.Texts())
 			}
 
-			// 4. Click 返回主会话 -> instantaneously returns to parent's 子会话 (3) tab.
+			// 4. Click 返回主会话 -> instantaneously returns to parent's 子会话 (13) tab.
 			clickProjectUI(t, tt, "返回主会话")
 			tt.Frame()
 			if s.Selected == nil || s.Selected.ID != parentID || !s.SessionSubagents {

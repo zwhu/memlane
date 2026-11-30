@@ -201,20 +201,25 @@ type SessionCacheInfo struct {
 }
 
 type SessionQA struct {
-	ID                string `json:"qa_id"`
-	Question          string `json:"question"`
-	Answer            string `json:"answer"`
-	QuestionTruncated bool   `json:"question_truncated"`
-	AnswerTruncated   bool   `json:"answer_truncated"`
+	AuxiliaryKind      string `json:"auxiliary_kind,omitempty"`
+	ManualExtractState string `json:"manual_extract_state,omitempty"`
+	ArchiveID          string `json:"archive_id,omitempty"`
+	ID                 string `json:"qa_id"`
+	Question           string `json:"question"`
+	Answer             string `json:"answer"`
+	QuestionTruncated  bool   `json:"question_truncated"`
+	AnswerTruncated    bool   `json:"answer_truncated"`
 }
 
 type SessionTrace struct {
-	ID     string          `json:"trace_id"`
-	Name   string          `json:"origin_function"`
-	Status string          `json:"status"`
-	Params json.RawMessage `json:"method_params"`
-	Result json.RawMessage `json:"method_return_value"`
-	Error  string          `json:"error_message"`
+	ArchiveID string          `json:"archive_id,omitempty"`
+	Truncated bool            `json:"truncated,omitempty"`
+	ID        string          `json:"trace_id"`
+	Name      string          `json:"origin_function"`
+	Status    string          `json:"status"`
+	Params    json.RawMessage `json:"method_params"`
+	Result    json.RawMessage `json:"method_return_value"`
+	Error     string          `json:"error_message"`
 }
 
 type SessionHistoryRequest struct {
@@ -316,4 +321,8 @@ type ActivityReader interface {
 func AsActivityReader(e MemoryEngine) (ActivityReader, bool) {
 	reader, ok := e.(ActivityReader)
 	return reader, ok
+}
+
+type SessionCacheCleaner interface {
+	DeleteSessionCache(ctx context.Context, scope Scope, sessionID string) error
 }

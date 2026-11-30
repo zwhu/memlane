@@ -538,6 +538,7 @@ command = "ordinary"
 func TestCaptureFilterGatewayFlow(t *testing.T) {
 	ctx := context.Background()
 	s, store, fake := testServer(t, nil)
+	enableToolEvidence(t, store)
 	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
 	patchRequest := func(id, target, line string) string {
 		return fmt.Sprintf(`{"project_id":"p","host":"traex","kind":"capture_trace","session_id":"session","message_id":%q,"content":{"origin_function":"apply_patch","method_params":{"command":%q}}}`,
@@ -1414,11 +1415,28 @@ func TestToolGraphSettingsPreviewStartCancelAndGraphColorMaps(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	st := decodeResponse[map[string]any](t, manage(t, s, http.MethodGet, "/v1/projects/p/tool-graph/op-1", "", http.StatusOK))
-	if st["status"] != "completed" {
-		t.Fatalf("expected completed job, got %+v", st)
+	if st["status"] != "completed" || st["session_count"] != float64(2) ||
+		st["tool_steps"] != float64(7) || st["review_token"] != token {
+		t.Fatalf("completed receipt lost its submitted scope: %+v", st)
 	}
 
-	// 7. DELETE /v1/projects/p/tool-graph/{op} cancels an in-flight job cleanly.
+	// The original preview is still in memory. A new operation ID cannot reuse the completed scope.
+	manage(t, s, http.MethodPost, "/v1/projects/p/tool-graph",
+		`{"operation_id":"op-stale","review_token":"`+token+`"}`, http.StatusConflict)
+
+	_, err = store.GetToolGraphJob(ctx, toolGraphJobScopeControl, "op-stale")
+	if !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("stale preview created a job: %v", err)
+	}
+	completedReplay := decodeResponse[map[string]any](t, manage(t, s, http.MethodPost, "/v1/projects/p/tool-graph",
+		`{"operation_id":"op-1","review_token":"`+token+`"}`, http.StatusOK))
+	if completedReplay["status"] != "completed" || completedReplay["tool_steps"] != float64(7) {
+		t.Fatalf("original operation did not replay its completion: %+v", completedReplay)
+	}
+
+	// 7. Newly arrived evidence can be submitted after a fresh preview and cancelled.
+	eng.previewRes = engine.ToolGraphPreviewResult{OK: true, SessionCount: 1, ToolSteps: 1,
+		Sessions: []engine.ToolGraphSessionPreview{{SessionID: "sess-a", Total: 5, Persisted: 4, Pending: 1, Prefix: "new-trace"}}}
 	eng.extractGate = make(chan struct{})
 	prev2 := decodeResponse[map[string]any](t, manage(t, s, http.MethodGet, "/v1/projects/p/tool-graph/preview", "", http.StatusOK))
 	tok2 := prev2["review_token"].(string)
@@ -1428,6 +1446,11 @@ func TestToolGraphSettingsPreviewStartCancelAndGraphColorMaps(t *testing.T) {
 		t.Fatalf("expected cancelled job, got %+v", cancelled)
 	}
 	close(eng.extractGate)
+
+	// A project ID reused for a different dataset cannot reuse either the old job or the old preview.
+	must(t, store.UpsertProject(ctx, domain.Project{ID: "p", Name: "Rebound", DatasetID: "ds-2", AutoCapture: true}))
+	manage(t, s, http.MethodPost, "/v1/projects/p/tool-graph", `{"operation_id":"op-1","review_token":"`+token+`"}`, http.StatusConflict)
+	manage(t, s, http.MethodPost, "/v1/projects/p/tool-graph", `{"operation_id":"op-rebound","review_token":"`+tok2+`"}`, http.StatusConflict)
 }
 
 func itoa(v int) string {
@@ -1440,4 +1463,64 @@ func itoa(v int) string {
 		v /= 10
 	}
 	return string(digits)
+}
+
+func TestToolGraphUnknownScopeRequiresProofOrIndependentSession(t *testing.T) {
+	ctx := t.Context()
+	old := engine.ToolGraphSessionPreview{SessionID: "same", Total: 1, Pending: 1, Prefix: "original-prefix"}
+	tail := engine.ToolGraphSessionPreview{SessionID: "same", Total: 2, Pending: 2, Prefix: "different-prefix"}
+	independent := engine.ToolGraphSessionPreview{SessionID: "other", Total: 1, Pending: 1, Prefix: "unrelated-prefix"}
+	eng := &toolGraphTestEngine{
+		extractDone: make(chan engine.ExtractRequest, 2),
+		previewRes:  engine.ToolGraphPreviewResult{OK: true, Sessions: []engine.ToolGraphSessionPreview{tail, independent}},
+	}
+	s, store, _ := testServer(t, func(cfg *Config) { cfg.Engine = eng })
+	for _, sid := range []string{"same", "other"} {
+		must(t, store.UpsertCatalogSession(ctx, domain.CatalogSession{DatasetID: "ds", UserID: "owner", SessionID: sid}))
+	}
+	payload, err := json.Marshal(toolGraphJobPayload{SessionIDs: []string{"same"}, Scope: []engine.ToolGraphSessionPreview{old}, ToolSteps: 1})
+	must(t, err)
+	unknown := domain.ToolGraphJob{Scope: toolGraphJobScopeControl, OperationID: "unknown", DatasetID: "ds",
+		Status: "result_unknown", Signature: "old-token", PayloadJSON: string(payload), CreatedAt: "2026-11-29T00:00:00Z"}
+	must(t, store.UpsertToolGraphJob(ctx, unknown))
+	const path = "/v1/projects/p/tool-graph"
+	s.toolGraph.previews = map[string]toolGraphPreviewPlan{"p": {
+		ProjectID: "p", DatasetID: "ds", ReviewToken: "old-token", SessionIDs: []string{"same"},
+		Scope: []engine.ToolGraphSessionPreview{old}, CreatedAt: time.Now(),
+	}}
+	manage(t, s, http.MethodPost, path, `{"operation_id":"force-unknown","review_token":"old-token"}`, 409)
+	preview := decodeResponse[map[string]any](t, manage(t, s, "GET", path+"/preview", "", 200))
+	if preview["independent_scope"] != true || preview["session_count"] != float64(1) || preview["tool_steps"] != float64(1) {
+		t.Fatalf("a changed prefix allowed overlap or hid independent evidence: %+v", preview)
+	}
+	manage(t, s, "POST", path, `{"operation_id":"other-job","review_token":"`+preview["review_token"].(string)+`"}`, 200)
+	select {
+	case req := <-eng.extractDone:
+		if !reflect.DeepEqual(req.SessionIDs, []string{"other"}) {
+			t.Fatalf("unknown job scope was replayed: %v", req.SessionIDs)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("independent scope did not start")
+	}
+	unknown, err = store.GetToolGraphJob(ctx, toolGraphJobScopeControl, "unknown")
+	must(t, err)
+	if unknown.Status != "result_unknown" {
+		t.Fatalf("unverified scope was reconciled: %+v", unknown)
+	}
+
+	// Only after a matching prefix is proven by the official watermark does the same-session tail become eligible.
+	tail.Persisted, tail.Pending = 1, 1
+	eng.previewRes = engine.ToolGraphPreviewResult{OK: true, Sessions: []engine.ToolGraphSessionPreview{tail},
+		CoveredReviewed: []engine.ToolGraphSessionPreview{old}}
+	preview = decodeResponse[map[string]any](t, manage(t, s, "GET", path+"/preview", "", 200))
+	if preview["session_count"] != float64(1) || preview["tool_steps"] != float64(1) {
+		t.Fatalf("verified new tail was not offered: %+v", preview)
+	}
+	unknown, err = store.GetToolGraphJob(ctx, toolGraphJobScopeControl, "unknown")
+	must(t, err)
+	if unknown.Status != "completed" {
+		t.Fatalf("covered scope was not reconciled: %+v", unknown)
+	}
+	must(t, store.UpsertProject(ctx, domain.Project{ID: "p", Name: "Rebound", DatasetID: "ds-2", AutoCapture: true}))
+	manage(t, s, "POST", path, `{"operation_id":"unknown","review_token":"old-token"}`, 409)
 }

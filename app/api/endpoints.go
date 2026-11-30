@@ -43,7 +43,7 @@ func (opts KnowledgePageOptions) query() url.Values {
 }
 
 func (opts RawRecordsOptions) query() url.Values {
-	q := queryStrings("project_id", opts.ProjectID, "kind", opts.Kind, "user_id", opts.UserID,
+	q := queryStrings("project_id", opts.ProjectID, "kind", opts.Kind, "user_id", opts.UserID, "agent_id", opts.AgentID,
 		"cursor", opts.Cursor, "direction", opts.Direction, "anchor_doc_id", opts.AnchorDocID)
 	setPositive(q, "limit", opts.Limit)
 	return q
@@ -154,7 +154,7 @@ func (c *Client) GetSession(ctx context.Context, ds, sessionID, userID string) (
 }
 
 func (c *Client) RawSessionHistory(ctx context.Context, opts SessionHistoryOptions) (SessionHistoryResponse, error) {
-	q := queryStrings("dataset_id", opts.DatasetID, "session_id", opts.SessionID, "user_id", opts.UserID)
+	q := queryStrings("dataset_id", opts.DatasetID, "session_id", opts.SessionID, "user_id", opts.UserID, "agent_id", opts.AgentID, "history_cursor", opts.HistoryCursor)
 	if opts.QAOffset > 0 {
 		q.Set("qa_offset", strconv.Itoa(opts.QAOffset))
 	}

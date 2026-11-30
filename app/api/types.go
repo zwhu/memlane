@@ -315,6 +315,8 @@ type DocumentBody struct {
 }
 
 type RawItem struct {
+	AuxiliaryKind   string    `json:"auxiliary_kind,omitempty"`
+	ArchiveBacked   bool      `json:"archive_backed,omitempty"`
 	DatasetID       string    `json:"dataset_id"`
 	ProjectID       string    `json:"project_id,omitempty"`
 	Kind            string    `json:"kind"`
@@ -347,8 +349,8 @@ type RawItem struct {
 }
 
 type RawRecordsOptions struct {
-	ProjectID, Kind, UserID, Cursor, Direction, AnchorDocID string
-	Limit                                                   int
+	ProjectID, Kind, UserID, AgentID, Cursor, Direction, AnchorDocID string
+	Limit                                                            int
 }
 
 type RawRecordsPage struct {
@@ -360,15 +362,18 @@ type RawRecordsPage struct {
 }
 
 type SessionHistoryOptions struct {
-	DatasetID   string
-	SessionID   string
-	UserID      string
-	QAOffset    int
-	TraceOffset int
-	Limit       int
+	DatasetID     string
+	SessionID     string
+	UserID        string
+	AgentID       string
+	HistoryCursor string
+	QAOffset      int
+	TraceOffset   int
+	Limit         int
 }
 
 type SessionHistoryResponse struct {
+	HistoryCursor string `json:"history_cursor,omitempty"`
 	SessionDetail
 	Paging      bool      `json:"history_paging"`
 	QAOffset    int       `json:"qa_offset"`

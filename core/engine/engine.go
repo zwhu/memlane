@@ -88,16 +88,17 @@ const (
 )
 
 type ExtractRequest struct {
-	Scope               Scope              `json:"scope"`
-	DocIDs              []string           `json:"doc_ids"`
-	SessionIDs          []string           `json:"session_ids"`
-	ExpectedModelDigest string             `json:"expected_model_digest"`
-	OutputLanguage      string             `json:"output_language"`
-	Mode                ExtractMode        `json:"mode"`
-	ExpectedEntryIDs    []string           `json:"expected_entry_ids,omitempty"`
-	OnDispatched        func() error       `json:"-"`
-	AttemptID           string             `json:"attempt_id,omitempty"`
-	OnEnginePhase       func(string) error `json:"-"`
+	Scope               Scope                     `json:"scope"`
+	DocIDs              []string                  `json:"doc_ids"`
+	SessionIDs          []string                  `json:"session_ids"`
+	ExpectedModelDigest string                    `json:"expected_model_digest"`
+	OutputLanguage      string                    `json:"output_language"`
+	Mode                ExtractMode               `json:"mode"`
+	ExpectedEntryIDs    []string                  `json:"expected_entry_ids,omitempty"`
+	ToolGraphScope      []ToolGraphSessionPreview `json:"tool_graph_scope,omitempty"`
+	OnDispatched        func() error              `json:"-"`
+	AttemptID           string                    `json:"attempt_id,omitempty"`
+	OnEnginePhase       func(string) error        `json:"-"`
 }
 
 type ExtractResult struct {
@@ -285,8 +286,9 @@ type GraphPayload struct {
 }
 
 type ToolGraphPreviewRequest struct {
-	Scope      Scope    `json:"scope"`
-	SessionIDs []string `json:"session_ids"`
+	Scope         Scope                     `json:"scope"`
+	SessionIDs    []string                  `json:"session_ids"`
+	ReviewedScope []ToolGraphSessionPreview `json:"reviewed_scope,omitempty"`
 }
 
 type ToolGraphSessionPreview struct {
@@ -294,13 +296,15 @@ type ToolGraphSessionPreview struct {
 	Total     int    `json:"total"`
 	Persisted int    `json:"persisted"`
 	Pending   int    `json:"pending"`
+	Prefix    string `json:"prefix,omitempty"`
 }
 
 type ToolGraphPreviewResult struct {
-	OK           bool                      `json:"ok"`
-	SessionCount int                       `json:"session_count"`
-	ToolSteps    int                       `json:"tool_steps"`
-	Sessions     []ToolGraphSessionPreview `json:"sessions"`
+	OK              bool                      `json:"ok"`
+	SessionCount    int                       `json:"session_count"`
+	ToolSteps       int                       `json:"tool_steps"`
+	Sessions        []ToolGraphSessionPreview `json:"sessions"`
+	CoveredReviewed []ToolGraphSessionPreview `json:"covered_reviewed,omitempty"`
 }
 
 // ToolGraphPreviewer is an optional MemoryEngine capability for reading pending

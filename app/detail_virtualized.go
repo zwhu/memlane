@@ -56,19 +56,21 @@ const (
 )
 
 type detailRow struct {
-	kind         detailRowKind
-	key          string
-	text         string
-	roleLabel    string
-	toolKey      string
-	trace        Trace
-	child        Item
-	expanded     bool
-	first        bool
-	last         bool
-	truncated    bool
-	showLoadFull bool
-	codeSplit    bool
+	kind               detailRowKind
+	key                string
+	text               string
+	roleLabel          string
+	toolKey            string
+	messageID          string
+	manualExtractState string
+	trace              Trace
+	child              Item
+	expanded           bool
+	first              bool
+	last               bool
+	truncated          bool
+	showLoadFull       bool
+	codeSplit          bool
 }
 
 func hasDetailTail(i Item) bool {
@@ -104,7 +106,11 @@ func buildDocumentDetailRows(a *App, i Item, pres Presentation) []detailRow {
 func appendTraceRows(rows []detailRow, a *App, s *pane, i Item, traces []Trace, uniqueKey func(string) string) []detailRow {
 	for _, trace := range traces {
 		t := trace
-		toolKey := i.Key() + "/" + t.ID
+		toolID := t.ID
+		if t.ArchiveID != "" {
+			toolID = t.ArchiveID
+		}
+		toolKey := i.Key() + "/" + toolID
 		expanded := s.Tools != nil && s.Tools[toolKey]
 		headKey := uniqueKey("th:" + t.ID)
 		rows = append(rows, detailRow{
@@ -207,15 +213,20 @@ func buildSessionDetailRows(a *App, s *pane, i Item, paged bool) []detailRow {
 		} else {
 			qChunks = []string{q.Question}
 		}
+		role := promptRole
+		if label := codexAuxiliaryLabel(q.AuxiliaryKind); label != "" && (i.Session == nil || i.Session.AuxiliaryKind == "") {
+			role = label
+		}
 		for idx, ch := range qChunks {
 			rows = append(rows, detailRow{
 				kind:      detailRowQAPrompt,
 				key:       fmt.Sprintf("%s:%d", qBase, idx),
 				text:      ch,
-				roleLabel: promptRole,
+				roleLabel: role,
 				first:     idx == 0,
 				last:      idx == len(qChunks)-1,
 				truncated: q.QuestionTruncated,
+				messageID: q.ArchiveID,
 			})
 		}
 		aBase := uniqueKey("a:" + q.ID)
@@ -227,12 +238,14 @@ func buildSessionDetailRows(a *App, s *pane, i Item, paged bool) []detailRow {
 		}
 		for idx, ch := range aChunks {
 			rows = append(rows, detailRow{
-				kind:      detailRowQAAnswer,
-				key:       fmt.Sprintf("%s:%d", aBase, idx),
-				text:      ch,
-				first:     idx == 0,
-				last:      idx == len(aChunks)-1,
-				truncated: q.AnswerTruncated,
+				kind:               detailRowQAAnswer,
+				key:                fmt.Sprintf("%s:%d", aBase, idx),
+				text:               ch,
+				first:              idx == 0,
+				last:               idx == len(aChunks)-1,
+				truncated:          q.AnswerTruncated,
+				messageID:          q.ArchiveID,
+				manualExtractState: q.ManualExtractState,
 			})
 		}
 	}
@@ -313,7 +326,11 @@ func (a *App) renderDetailRow(c *ui.Context, s *pane, i Item, r detailRow, mdOpt
 				}
 				markdown.View(c.Key(r.key), r.text, mdOpts)
 				if r.last && r.truncated {
-					ui.Text(c, "官方内容已截断").FontSize(fsCaption).TextColor(tok.Text3)
+					if i.Session != nil && i.Session.ArchiveBacked {
+						projectLink(c, "读取完整问答", func() { a.readFullSessionMessage(s, i, r.messageID, "capture_qa") }).Disabled(s.Reading)
+					} else {
+						ui.Text(c, "官方内容已截断").FontSize(fsCaption).TextColor(tok.Text3)
+					}
 				}
 			})
 		})
@@ -328,7 +345,21 @@ func (a *App) renderDetailRow(c *ui.Context, s *pane, i Item, r detailRow, mdOpt
 			}
 			markdown.View(c.Key(r.key), r.text, mdOpts)
 			if r.last && r.truncated {
-				ui.Text(c, "官方内容已截断").FontSize(fsCaption).TextColor(tok.Text3)
+				if i.Session != nil && i.Session.ArchiveBacked {
+					projectLink(c, "读取完整问答", func() { a.readFullSessionMessage(s, i, r.messageID, "capture_qa") }).Disabled(s.Reading)
+				} else {
+					ui.Text(c, "官方内容已截断").FontSize(fsCaption).TextColor(tok.Text3)
+				}
+			}
+			if r.last && r.messageID != "" {
+				switch r.manualExtractState {
+				case "available":
+					if p, ok := a.current(); ok && p.Dataset == i.Dataset && a.Config.ProjectControl != nil {
+						projectLink(c, "提炼这条问答", func() { a.extractRawSessionQA(s, i, r.messageID) }).Disabled(s.Reading)
+					}
+				case "queued":
+					homeText(c, "已提交提炼", homeMeta)
+				}
 			}
 		})
 	case detailRowTraceHeader:
@@ -377,6 +408,9 @@ func (a *App) renderDetailRow(c *ui.Context, s *pane, i Item, r detailRow, mdOpt
 					}
 					s.Tools[toolKey] = !s.Tools[toolKey]
 				})
+				if r.expanded && t.Truncated && i.Session != nil && i.Session.ArchiveBacked {
+					projectLink(c, "读取完整工具记录", func() { a.readFullSessionMessage(s, i, t.ArchiveID, "capture_trace") }).Disabled(s.Reading)
+				}
 			})
 		})
 	case detailRowTraceBody:

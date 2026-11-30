@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"slices"
@@ -312,6 +313,46 @@ func openTestStore(t *testing.T) *domain.Store {
 	must(t, err)
 	t.Cleanup(func() { must(t, store.Close()) })
 	return store
+}
+
+// captureCompletedQA saves a final answer for traces already received in
+// the session. The caller chooses when the debounced batch should be flushed.
+func captureCompletedQA(t *testing.T, s *Server, project, session, message string) {
+	t.Helper()
+	agentRequest(t, s, "/ingest", fmt.Sprintf(`{"project_id":%q,"session_id":%q,"message_id":%q,
+		"kind":"capture_qa","content":{"question":"What happened?","answer":"The tool finished."}}`,
+		project, session, message), http.StatusAccepted)
+}
+
+func processExpectedInboxWork(t *testing.T, s *Server) {
+	t.Helper()
+	worked, err := s.Inbox().ProcessOnce(t.Context())
+	must(t, err)
+	if !worked {
+		t.Fatal("expected inbox work to be processed")
+	}
+}
+
+func captureAndQueuePairedSession(t *testing.T, s *Server, project, session string) {
+	t.Helper()
+	agentRequest(t, s, "/ingest", fmt.Sprintf(`{"project_id":%q,"session_id":%q,"message_id":"trace",
+		"kind":"capture_trace","content":{"origin_function":"Read"}}`, project, session), http.StatusAccepted)
+	processExpectedInboxWork(t, s)
+	captureCompletedQA(t, s, project, session, "final")
+	processExpectedInboxWork(t, s)
+	out := agentRequest(t, s, "/session-end", fmt.Sprintf(`{"project_id":%q,"session_id":%q}`, project, session), http.StatusAccepted)
+	if out["queued"] != true {
+		t.Fatalf("completed turn did not queue extraction: %+v", out)
+	}
+}
+
+func enableToolEvidence(t *testing.T, store *domain.Store) {
+	t.Helper()
+	ctx := t.Context()
+	defaults, err := store.GetRegistryDefaults(ctx)
+	must(t, err)
+	defaults.ToolGraphJSON = `{"enabled":true}`
+	must(t, store.UpsertRegistryDefaults(ctx, defaults))
 }
 
 func testServer(t *testing.T, configure func(*Config)) (*Server, *domain.Store, *fakeEngine) {

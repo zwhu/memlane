@@ -17,6 +17,8 @@ import (
 )
 
 type rawItem struct {
+	AuxiliaryKind   string    `json:"auxiliary_kind,omitempty"`
+	Archived        bool      `json:"archive_backed,omitempty"`
 	DatasetID       string    `json:"dataset_id"`
 	ProjectID       string    `json:"project_id,omitempty"`
 	Kind            string    `json:"kind"`
@@ -48,14 +50,15 @@ type rawItem struct {
 	UpdatedAt       string    `json:"updated_at,omitempty"`
 }
 
-const rawSessions = `SELECT x.dataset_id,project_id,'session','','',x.session_id,x.user_id,x.agent_id,x.session_id,'','',
+const rawSessions = `SELECT x.dataset_id,project_id,'session','','',x.session_id,x.user_id,x.agent_id,COALESCE(NULLIF(x.archive_title,''),x.session_id),'','',
 	x.status,x.started_at,x.last_activity_at,x.parent_session_id,x.root_session_id,x.subagent_role,x.nesting_depth,x.is_top_level,
-	x.child_count,'','','',x.sort_ts_desc_key AS k1,0 AS k2,json_array(x.dataset_id,x.user_id) AS k3,x.session_id AS k4
-	FROM catalog_sessions x`
+	x.child_count,'','','',x.msg_count,x.tool_calls,x.archived,x.archive_title,x.auxiliary_kind,
+	x.sort_ts_desc_key AS k1,0 AS k2,json_array(x.dataset_id,x.user_id,x.agent_id) AS k3,x.session_id AS k4
+	FROM ` + rawSessionSource + ` x`
 
 const rawDocuments = `SELECT x.dataset_id,project_id,'document',x.doc_id,x.doc_id,x.session_id,'','',
 	COALESCE(NULLIF(x.doc_label,''),x.doc_name),x.doc_name,x.doc_label,x.pipeline_status,'','','','','',0,0,0,
-	x.effective_date,x.created_at_raw,x.updated_at_ns,x.sort_ts_desc_key AS k1,1 AS k2,json_array(x.dataset_id) AS k3,x.doc_id AS k4
+	x.effective_date,x.created_at_raw,x.updated_at_ns,0,0,0,'','',x.sort_ts_desc_key AS k1,1 AS k2,json_array(x.dataset_id) AS k3,x.doc_id AS k4
 	FROM catalog_docs x`
 
 func scanRaw(row rowScanner) (pageRow[rawItem], error) {
@@ -63,7 +66,7 @@ func scanRaw(row rowScanner) (pageRow[rawItem], error) {
 	var k pageKey
 	err := row.Scan(&i.DatasetID, &i.ProjectID, &i.Kind, &i.DocID, &i.DocumentID, &i.SessionID, &i.UserID, &i.AgentID,
 		&i.Title, &i.DocName, &i.DocLabel, &i.Status, &i.StartedAt, &i.LastActivityAt, &i.ParentSessionID, &i.RootSessionID,
-		&i.SubagentRole, &i.NestingDepth, &i.IsTopLevel, &i.ChildCount, &i.EffectiveDate, &i.CreatedAt, &i.UpdatedAt,
+		&i.SubagentRole, &i.NestingDepth, &i.IsTopLevel, &i.ChildCount, &i.EffectiveDate, &i.CreatedAt, &i.UpdatedAt, &i.MsgCount, &i.ToolCalls, &i.Archived, &i.Label, &i.AuxiliaryKind,
 		&k.first, &k.second, &k.dataset, &k.id)
 	if i.Kind != "session" {
 		i.Label = i.Title
@@ -85,13 +88,13 @@ func (s *Server) sessionHistoryReader() engine.SessionHistoryReader {
 
 func (s *Server) hydrateRawSessions(ctx context.Context, items []rawItem) (attempted bool, ready bool) {
 	reader := s.sessionHistoryReader()
-	if reader == nil {
-		return false, false
-	}
 	refs := make([]engine.SessionRef, 0, len(items))
 	collectRefs := func(list []rawItem) {
 		for _, item := range list {
-			if item.Kind == "session" && item.UserID != "" && item.SessionID != "" {
+			if item.Archived {
+				ready = true
+			}
+			if item.Kind == "session" && !item.Archived && item.UserID != "" && item.SessionID != "" {
 				refs = append(refs, engine.SessionRef{UserID: item.UserID, SessionID: item.SessionID})
 			}
 		}
@@ -102,16 +105,16 @@ func (s *Server) hydrateRawSessions(ctx context.Context, items []rawItem) (attem
 			collectRefs(items[i].ChildrenPreview)
 		}
 	}
-	if len(refs) == 0 {
-		return false, false
+	if len(refs) == 0 || reader == nil {
+		return ready, ready
 	}
 	hydrated, err := reader.HydrateSessionsFromCache(ctx, refs)
 	if err != nil {
-		return true, false
+		return true, ready
 	}
 	apply := func(list []rawItem) {
 		for i := range list {
-			if list[i].Kind != "session" {
+			if list[i].Kind != "session" || list[i].Archived {
 				continue
 			}
 			info, ok := hydrated[engine.SessionRef{UserID: list[i].UserID, SessionID: list[i].SessionID}]
@@ -194,14 +197,23 @@ func (s *Server) rawRecords(w http.ResponseWriter, r *http.Request) {
 			if parent != "" {
 				source = rawSessions + scope + " WHERE x.parent_session_id=? AND x.is_top_level=0"
 				args = append(args, parent)
+				agentID := q.Get("agent_id")
+				if agentID != "" {
+					source += " AND x.agent_id=?"
+					args = append(args, agentID)
+				}
 				if userID := q.Get("user_id"); userID != "" {
-					var distinctParentUsers int
-					if err := tx.QueryRowContext(ctx,
-						"SELECT COUNT(DISTINCT user_id) FROM catalog_sessions WHERE dataset_id=? AND session_id=?",
-						dataset, parent).Scan(&distinctParentUsers); err != nil {
-						return err
+					filterUser := agentID != ""
+					if !filterUser {
+						// Archived children belong to the parent's subject. A unique legacy parent may have cross-user children.
+						if err := tx.QueryRowContext(ctx, `SELECT EXISTS (
+							SELECT 1 FROM capture_messages WHERE dataset_id=? AND session_id=? AND archive_state IN ('available','legacy_missing')
+						) OR (SELECT COUNT(DISTINCT user_id) > 1 FROM catalog_sessions WHERE dataset_id=? AND session_id=?)`,
+							dataset, parent, dataset, parent).Scan(&filterUser); err != nil {
+							return err
+						}
 					}
-					if distinctParentUsers > 1 {
+					if filterUser {
 						source += " AND x.user_id=?"
 						args = append(args, userID)
 					}
@@ -209,7 +221,7 @@ func (s *Server) rawRecords(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		opts, err := newPageOptions(r, cursorBinding{Endpoint: r.URL.Path, Dataset: tupleDigest(cursorDatasets...), Sort: "date",
-			Filter: tupleDigest(kind, parent, q.Get("user_id"))})
+			Filter: tupleDigest(kind, parent, q.Get("user_id"), q.Get("agent_id"))})
 		if err != nil {
 			return err
 		}
@@ -224,12 +236,18 @@ func (s *Server) rawRecords(w http.ResponseWriter, r *http.Request) {
 		}
 		if parent == "" {
 			const childrenPreviewLimit = 5
-			childQuery := rawSessions + " CROSS JOIN (SELECT ? AS project_id) WHERE x.dataset_id=? AND x.parent_session_id=? AND x.is_top_level=0 ORDER BY k1,k3,k4 LIMIT ?"
+			childQuery := rawSessions + " CROSS JOIN (SELECT ? AS project_id) WHERE x.dataset_id=? AND x.parent_session_id=? AND x.is_top_level=0"
 			for i := range out.Items {
 				if out.Items[i].Kind != "session" || out.Items[i].ChildCount <= 0 {
 					continue
 				}
-				rows, err := readRows(ctx, tx, childQuery, []any{out.Items[i].ProjectID, out.Items[i].DatasetID, out.Items[i].SessionID, childrenPreviewLimit}, scanRaw)
+				query := childQuery
+				args := []any{out.Items[i].ProjectID, out.Items[i].DatasetID, out.Items[i].SessionID}
+				if out.Items[i].Archived {
+					query += " AND x.agent_id=? AND x.user_id=?"
+					args = append(args, out.Items[i].AgentID, out.Items[i].UserID)
+				}
+				rows, err := readRows(ctx, tx, query+" ORDER BY k1,k3,k4 LIMIT ?", append(args, childrenPreviewLimit), scanRaw)
 				if err != nil {
 					return err
 				}
@@ -312,6 +330,62 @@ func parseNonNegativeInt(raw string) (int, error) {
 	return n, nil
 }
 
+func (s *Server) lookupRawSession(ctx context.Context, ds, sid, user, agent string) (rawItem, error) {
+	base := rawSessions + " CROSS JOIN (SELECT '' AS project_id) WHERE x.dataset_id=? AND x.session_id=?"
+	query, args := base, []any{ds, sid}
+	if user != "" {
+		query += " AND x.user_id=?"
+		args = append(args, user)
+	}
+	if agent != "" {
+		query += " AND x.agent_id=?"
+		args = append(args, agent)
+	}
+	rows, err := readRows(ctx, s.cfg.Store.DB(), query+" ORDER BY x.user_id,x.agent_id LIMIT 2", args, scanRaw)
+	if err != nil {
+		return rawItem{}, err
+	}
+	if len(rows) > 1 && rows[0].item.Archived {
+		return rawItem{}, domain.ErrConflict
+	}
+	if len(rows) > 0 {
+		return rows[0].item, nil
+	}
+	// A knowledge document may still carry the official owner instead of
+	// the authenticated host subject. Map only when the directory proves the
+	// old identity and exactly one compatible host identity remains.
+	if user != "" && agent == "" {
+		var catalogAgent string
+		err = s.cfg.Store.DB().QueryRowContext(ctx, `SELECT agent_id FROM catalog_sessions
+			WHERE dataset_id=? AND session_id=? AND user_id=?`, ds, sid, user).Scan(&catalogAgent)
+		if errors.Is(err, sql.ErrNoRows) {
+			return rawItem{}, domain.ErrNotFound
+		}
+		if err != nil {
+			return rawItem{}, err
+		}
+		rows, err = readRows(ctx, s.cfg.Store.DB(), base+" AND x.archived=1 AND (?='' OR x.agent_id=?) LIMIT 2",
+			[]any{ds, sid, catalogAgent, catalogAgent}, scanRaw)
+		if err != nil {
+			return rawItem{}, err
+		}
+		if len(rows) == 1 {
+			return rows[0].item, nil
+		}
+		if len(rows) > 1 {
+			return rawItem{}, domain.ErrConflict
+		}
+	}
+	return rawItem{}, domain.ErrNotFound
+}
+
+func (s *Server) hasLegacySessionProvenance(ctx context.Context, dataset, sessionID string) bool {
+	var exists bool
+	_ = s.cfg.Store.DB().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM catalog_docs WHERE dataset_id=? AND session_id=?)`,
+		dataset, sessionID).Scan(&exists)
+	return exists
+}
+
 func (s *Server) rawSessionHistory(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	ds := strings.TrimSpace(q.Get("dataset_id"))
@@ -337,28 +411,13 @@ func (s *Server) rawSessionHistory(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, err)
 		return
 	}
-	query := rawSessions + " CROSS JOIN (SELECT '' AS project_id) WHERE x.dataset_id=? AND x.session_id=?"
-	args := []any{ds, sid}
-	if user != "" {
-		query += " AND x.user_id=?"
-		args = append(args, user)
-	}
-	var sess rawItem
-	catalogFound := true
-	row, err := scanRaw(s.cfg.Store.DB().QueryRowContext(ctx, query+" ORDER BY x.user_id LIMIT 1", args...))
-	if errors.Is(err, sql.ErrNoRows) {
-		catalogFound = false
-		sess = rawItem{
-			Kind:      "session",
-			DatasetID: ds,
-			SessionID: sid,
-			UserID:    user,
-		}
+	sess, err := s.lookupRawSession(ctx, ds, sid, user, strings.TrimSpace(q.Get("agent_id")))
+	catalogFound := err == nil
+	if errors.Is(err, domain.ErrNotFound) {
+		sess = rawItem{Kind: "session", DatasetID: ds, SessionID: sid, UserID: user}
 	} else if err != nil {
 		writeDomainError(w, err)
 		return
-	} else {
-		sess = row.item
 	}
 	if strings.TrimSpace(sess.AgentID) == "" {
 		single := []rawItem{sess}
@@ -374,10 +433,27 @@ func (s *Server) rawSessionHistory(w http.ResponseWriter, r *http.Request) {
 	}
 	historyAvailable := false
 	historyMissingReason := "expired_or_missing"
+	if !catalogFound && s.hasLegacySessionProvenance(ctx, ds, sid) {
+		historyMissingReason = "legacy_missing"
+	}
 	reader := s.sessionHistoryReader()
+	var historyCursor string
+	if sess.Archived {
+		var readErr error
+		history, historyCursor, readErr = s.readArchivedSession(ctx, sess, qaOffset, traceOffset, limit, q.Get("history_cursor"))
+		if readErr != nil {
+			writeDomainError(w, readErr)
+			return
+		}
+		historyAvailable = history.MsgCount > 0 || history.ToolCalls > 0
+		historyMissingReason = "legacy_missing"
+	} else if q.Get("history_cursor") != "" {
+		writeDomainError(w, domain.ErrNotFound)
+		return
+	}
 	// Never query cache.db without a verified catalog_sessions row: an empty
 	// UserID would scan globally across datasets/users in cache.db.
-	if catalogFound && reader != nil {
+	if catalogFound && !sess.Archived && reader != nil {
 		readResult, readErr := reader.ReadSessionHistory(ctx, engine.SessionHistoryRequest{
 			UserID:      sess.UserID,
 			SessionID:   sess.SessionID,
@@ -399,7 +475,11 @@ func (s *Server) rawSessionHistory(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var parentLabel string
-	if reader != nil && sess.ParentSessionID != "" {
+	if sess.Archived && sess.ParentSessionID != "" {
+		_ = s.cfg.Store.DB().QueryRowContext(ctx, "SELECT archive_title FROM "+rawSessionSource+
+			" WHERE dataset_id=? AND session_id=? AND agent_id=? AND user_id=?",
+			ds, sess.ParentSessionID, sess.AgentID, sess.UserID).Scan(&parentLabel)
+	} else if reader != nil && sess.ParentSessionID != "" {
 		parentUserID := sess.UserID
 		var resolvedParentUser string
 		if err := s.cfg.Store.DB().QueryRowContext(ctx,
@@ -419,6 +499,10 @@ func (s *Server) rawSessionHistory(w http.ResponseWriter, r *http.Request) {
 	if sess.ChildCount > 0 {
 		childQuery := rawSessions + " CROSS JOIN (SELECT '' AS project_id) WHERE x.dataset_id=? AND x.parent_session_id=? AND x.is_top_level=0"
 		childArgs := []any{ds, sid}
+		if sess.Archived {
+			childQuery += " AND x.agent_id=? AND x.user_id=?"
+			childArgs = append(childArgs, sess.AgentID, sess.UserID)
+		}
 		if rows, err := readRows(ctx, s.cfg.Store.DB(), childQuery+" ORDER BY k1,k3,k4 LIMIT 50", childArgs, scanRaw); err == nil {
 			subagents = make([]rawItem, 0, len(rows))
 			for _, child := range rows {
@@ -432,10 +516,14 @@ func (s *Server) rawSessionHistory(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	responseUser := sess.UserID
+	if user != "" && user != sess.UserID && sess.Archived {
+		responseUser = user
+	}
 	resp := map[string]any{
 		"session_id":        sess.SessionID,
 		"dataset_id":        sess.DatasetID,
-		"user_id":           sess.UserID,
+		"user_id":           responseUser,
 		"agent_id":          sess.AgentID,
 		"status":            sess.Status,
 		"started_at":        sess.StartedAt,
@@ -451,6 +539,9 @@ func (s *Server) rawSessionHistory(w http.ResponseWriter, r *http.Request) {
 		"tool_calls":        history.ToolCalls,
 		"history_available": historyAvailable,
 		"history_paging":    true,
+		"archive_backed":    sess.Archived,
+		"auxiliary_kind":    sess.AuxiliaryKind,
+		"history_cursor":    historyCursor,
 		"qa_offset":         qaOffset,
 		"trace_offset":      traceOffset,
 		"page_limit":        limit,
@@ -472,18 +563,26 @@ func (s *Server) session(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, err)
 		return
 	}
-	query := rawSessions + " CROSS JOIN (SELECT '' AS project_id) WHERE x.dataset_id=? AND x.session_id=?"
-	args := []any{ds, sid}
-	if user := r.URL.Query().Get("user_id"); user != "" {
-		query += " AND x.user_id=?"
-		args = append(args, user)
+	q := r.URL.Query()
+	item, err := s.lookupRawSession(ctx, ds, sid, q.Get("user_id"), q.Get("agent_id"))
+	if errors.Is(err, domain.ErrNotFound) && s.hasLegacySessionProvenance(ctx, ds, sid) {
+		var hidden bool
+		if err := s.cfg.Store.DB().QueryRowContext(ctx, `SELECT
+			EXISTS(SELECT 1 FROM capture_messages WHERE dataset_id=?1 AND session_id=?2 AND archive_state='deleted')`, ds, sid).Scan(&hidden); err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		item, err = rawItem{Kind: "session", DatasetID: ds, SessionID: sid, UserID: q.Get("user_id"), IsTopLevel: true}, nil
+		if hidden {
+			writeJSON(w, http.StatusOK, item)
+			return
+		}
 	}
-	item, err := scanRaw(s.cfg.Store.DB().QueryRowContext(ctx, query+" ORDER BY x.user_id LIMIT 1", args...))
 	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
-	items := []rawItem{item.item}
+	items := []rawItem{item}
 	if err := backfillRawSessionAgents(ctx, s.cfg.Store.DB(), items); err != nil {
 		writeDomainError(w, err)
 		return
