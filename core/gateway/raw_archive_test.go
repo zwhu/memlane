@@ -411,7 +411,7 @@ func TestArchivedSessionPendingCleanupRechecksOwnership(t *testing.T) {
 	path := "/api/projects/p/raw-records/sessions/shared?dataset_id=ds&agent_id=agent&user_id=agent"
 	manage(t, s, "DELETE", path, "", 202)
 	// A legacy delivery for another subject started while cleanup was pending.
-	_, err = store.DB().ExecContext(ctx, `INSERT INTO capture_messages
+	_, err = store.DB().ExecContext(ctx, `INSERT INTO conversation
 		(id,project_id,dataset_id,agent_id,session_id,message_id,user_id,kind,attempts,created_at,updated_at,archive_state)
 		VALUES('other-message','p','ds','other','shared','another','other','capture_qa',1,'','', 'available')`)
 	must(t, err)

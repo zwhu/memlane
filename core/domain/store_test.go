@@ -93,8 +93,10 @@ func TestStoreSchema(t *testing.T) {
 func TestStoreSchemaV8RemovesPersonalReadingHistory(t *testing.T) {
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "v7.sqlite3")
-	store, err := OpenStore(path)
+	db, err := OpenPrivateSQLite(path)
 	must(t, err)
+	store := &Store{path: path, db: db}
+	must(t, execSQL(ctx, db, schemaDDL))
 	want := CatalogDoc{
 		DatasetID: "ds", DocID: "memory", Kind: "knowledge", IsKnowledge: true, DocLabel: "Keep this memory",
 		CreatedAtNS: "2026-11-29T10:00:00.000000000Z", EffectiveDate: "2026-11-29", SortTSDescKey: -42, RecallCount: 3,
@@ -108,27 +110,7 @@ func TestStoreSchemaV8RemovesPersonalReadingHistory(t *testing.T) {
 		CREATE TABLE ui_read_items(scope_hash TEXT REFERENCES ui_read_scopes(scope_hash),doc_id TEXT);
 		INSERT INTO ui_read_scopes VALUES('scope');
 		INSERT INTO ui_read_items VALUES('scope','memory');
-		DROP VIEW capture_work_messages;
-		ALTER TABLE capture_messages DROP COLUMN archive_auxiliary_kind;
-		ALTER TABLE capture_messages DROP COLUMN auxiliary_turn_id;
-		ALTER TABLE capture_messages DROP COLUMN auxiliary_stop_hash;
-		ALTER TABLE capture_messages DROP COLUMN auxiliary_answer_hash;
-		ALTER TABLE capture_messages DROP COLUMN auxiliary_question_hash;
-		DROP INDEX idx_capture_messages_archive;
-		DROP INDEX idx_capture_archive_cleanup;
-		ALTER TABLE capture_messages DROP COLUMN archive_state;
-		ALTER TABLE capture_messages DROP COLUMN archive_manual_requested_at;
-		ALTER TABLE capture_messages DROP COLUMN archive_cleanup_state;
-		ALTER TABLE capture_messages DROP COLUMN archive_title;
-		ALTER TABLE capture_messages DROP COLUMN archive_parent_id;
-		ALTER TABLE capture_messages DROP COLUMN archive_subagent_role;
-		ALTER TABLE capture_messages DROP COLUMN archived_at;
-		ALTER TABLE capture_messages DROP COLUMN event_at;
-		ALTER TABLE capture_messages DROP COLUMN delivery_purpose;
-		ALTER TABLE capture_messages DROP COLUMN delivery_policy_version;
-		ALTER TABLE capture_messages DROP COLUMN extract_reminder_ignored_at;
-		ALTER TABLE capture_messages DROP COLUMN extract_reminder_ignored_fingerprint;
-		UPDATE schema_meta SET schema_version=7;
+		INSERT INTO schema_meta VALUES(1,7,'created','updated');
 	`))
 	must(t, store.Close())
 
@@ -156,6 +138,23 @@ func TestStoreSchemaV8RemovesPersonalReadingHistory(t *testing.T) {
 			}
 		}()
 	}
+}
+
+// Migration fixtures starting at v11 need the original capture table with its
+// archive and auxiliary columns, before reminder fields and the conversation merge.
+func prepareCaptureV11Fixture(t *testing.T, db *sql.DB) {
+	t.Helper()
+	ctx := t.Context()
+	store := Store{db: db}
+	must(t, store.WithTx(ctx, func(tx *sql.Tx) error {
+		if err := execSQL(ctx, tx, registryDDL+captureMessagesDDL+conversationSessionsDDL); err != nil {
+			return err
+		}
+		if err := migrateCaptureArchive(ctx, tx); err != nil {
+			return err
+		}
+		return migrateAuxiliaryArchiveSchema(ctx, tx)
+	}))
 }
 
 func TestConcurrentStoreReadWrites(t *testing.T) {
@@ -217,7 +216,7 @@ func TestClearCatalogProjection(t *testing.T) {
 		INSERT INTO recall_hits VALUES('a','e','d','doc');
 		INSERT INTO recall_doc_counts(dataset_id,document_id) VALUES('d','doc');
 		INSERT INTO recall_query_stats(channel) VALUES('explicit');
-		INSERT INTO capture_messages(id,project_id,dataset_id,agent_id,session_id,message_id,kind,status,
+		INSERT INTO conversation(id,project_id,dataset_id,agent_id,session_id,message_id,kind,status,
 			capture_key,user_id,payload_sha256,receipt_status,created_at,updated_at)
 			VALUES('in','p','d','a','s','m','qa','pending','key','u','sha','pending','','');
 		INSERT INTO conversation(record_kind,dataset_id,session_id,removed_at) VALUES('removed_owner','d-removed','s-removed','');
@@ -254,7 +253,7 @@ func TestClearCatalogProjection(t *testing.T) {
 			want = 0
 		}
 		if name == "conversation" {
-			want = 4 // Binding, session relation, removed owner, and filter survive projection clearing.
+			want = 5 // Binding, relation, removed owner, filter, and capture message survive projection clearing.
 		}
 		var got int
 		must(t, s.DB().QueryRow("SELECT COUNT(*) FROM "+name).Scan(&got))

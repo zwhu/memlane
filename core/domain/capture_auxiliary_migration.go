@@ -15,8 +15,8 @@ type legacyAuxiliaryRecord struct {
 	Kind, Status, CreatedAt, ArchiveID, PayloadJSON, PayloadHash, ReceiptHash, StopHash, AnswerHash, QuestionHash string
 }
 
-func migrateAuxiliaryArchive(ctx context.Context, tx *sql.Tx) error {
-	if err := execSQL(ctx, tx, `
+func migrateAuxiliaryArchiveSchema(ctx context.Context, tx *sql.Tx) error {
+	return execSQL(ctx, tx, `
 DROP VIEW IF EXISTS capture_work_messages;
 DROP VIEW IF EXISTS held_historical_sessions;
 ALTER TABLE capture_messages ADD COLUMN archive_auxiliary_kind TEXT NOT NULL DEFAULT ''
@@ -26,9 +26,10 @@ ALTER TABLE capture_messages ADD COLUMN auxiliary_stop_hash TEXT NOT NULL DEFAUL
 ALTER TABLE capture_messages ADD COLUMN auxiliary_answer_hash TEXT NOT NULL DEFAULT '';
 ALTER TABLE capture_messages ADD COLUMN auxiliary_question_hash TEXT NOT NULL DEFAULT '';
 CREATE VIEW capture_work_messages AS SELECT * FROM capture_messages WHERE `+captureWorkAllowed+`;
-`); err != nil {
-		return err
-	}
+`)
+}
+
+func migrateAuxiliaryArchiveRows(ctx context.Context, tx *sql.Tx) error {
 	var legacy bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='capture_candidates')`).Scan(&legacy); err != nil || !legacy {
 		return err
@@ -85,11 +86,11 @@ func migrateAuxiliaryRecord(ctx context.Context, tx *sql.Tx, c legacyAuxiliaryRe
 		// An explicit restore already granted its original delivery policy.
 		// A pending historical row keeps its evidence and becomes archive-only.
 		pending := c.Status == "pending"
-		return requireAffected(tx.ExecContext(ctx, `UPDATE capture_messages SET archive_auxiliary_kind=?,auxiliary_turn_id=?,
+		return requireAffected(tx.ExecContext(ctx, `UPDATE conversation SET archive_auxiliary_kind=?,auxiliary_turn_id=?,
 			auxiliary_stop_hash=?,auxiliary_answer_hash=?,auxiliary_question_hash=?,
 			archive_state='available',
 			delivery_purpose=CASE WHEN ? THEN 'archive_only' ELSE delivery_purpose END
-			WHERE capture_key=? AND message_row_id=? AND archive_state=CASE WHEN ? THEN '' ELSE 'available' END`,
+			WHERE record_kind='message' AND capture_key=? AND message_row_id=? AND archive_state=CASE WHEN ? THEN '' ELSE 'available' END`,
 			c.Kind, c.TurnID, c.StopHash, c.AnswerHash, c.QuestionHash, pending, c.CaptureKey, c.ArchiveID, pending))
 	}
 	if c.Status != "pending" {
@@ -117,10 +118,10 @@ func migrateAuxiliaryTombstone(ctx context.Context, tx *sql.Tx, c legacyAuxiliar
 	if c.ArchiveID != "" && c.PayloadJSON != "" && auxiliaryArchiveDigest(c.PayloadJSON) != c.PayloadHash {
 		return ErrConflict
 	}
-	res, err := tx.ExecContext(ctx, `UPDATE capture_messages SET archive_auxiliary_kind=?,auxiliary_turn_id=?,
+	res, err := tx.ExecContext(ctx, `UPDATE conversation SET archive_auxiliary_kind=?,auxiliary_turn_id=?,
 		auxiliary_stop_hash=?,auxiliary_answer_hash=?,auxiliary_question_hash=?,archive_state='deleted',
 		archive_cleanup_state=CASE WHEN archive_state='' THEN 'needs_review' ELSE archive_cleanup_state END,payload_json='{}',archive_title=''
-		WHERE capture_key=? AND project_id=? AND `+captureArchiveScopeSQL+` AND message_id=? AND kind='capture_qa'
+		WHERE record_kind='message' AND capture_key=? AND project_id=? AND `+captureArchiveScopeSQL+` AND message_id=? AND kind='capture_qa'
 		AND ((archive_state='deleted' AND (?='' OR message_row_id=?)) OR (archive_state='' AND message_row_id=? AND payload_json=?))`,
 		c.Kind, c.TurnID, c.StopHash, c.AnswerHash, c.QuestionHash, c.CaptureKey, c.ProjectID, c.DatasetID, c.SessionID, c.AgentID, c.UserID, c.MessageID, c.ArchiveID, c.ArchiveID, c.ArchiveID, c.PayloadJSON)
 	if err != nil {
@@ -133,7 +134,7 @@ func migrateAuxiliaryTombstone(ctx context.Context, tx *sql.Tx, c legacyAuxiliar
 	if c.ArchiveID != "" {
 		return ErrConflict
 	}
-	return execSQL(ctx, tx, `INSERT INTO capture_messages(capture_key,project_id,dataset_id,agent_id,user_id,session_id,message_id,kind,
+	return execSQL(ctx, tx, `INSERT INTO conversation(capture_key,project_id,dataset_id,agent_id,user_id,session_id,message_id,kind,
 		archive_auxiliary_kind,auxiliary_turn_id,auxiliary_stop_hash,auxiliary_answer_hash,auxiliary_question_hash,created_at,updated_at)
 		VALUES(?,?,?,?,?,?,?,'capture_qa',?,?,?,?,?,?,?)`, c.CaptureKey, c.ProjectID, c.DatasetID, c.AgentID, c.UserID, c.SessionID, c.MessageID,
 		c.Kind, c.TurnID, c.StopHash, c.AnswerHash, c.QuestionHash, c.CreatedAt, c.CreatedAt)

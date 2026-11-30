@@ -19,6 +19,7 @@ func TestUpgradeArchivesRetiredHistoryByOriginalIdentity(t *testing.T) {
 		INSERT INTO tool_graph_watermarks VALUES('u','s',6,7,8,9,'watermark');
 	`)
 	must(t, err)
+	prepareCaptureV11Fixture(t, legacy)
 	must(t, legacy.Close())
 
 	for _, step := range []string{"upgrade", "reopen"} {

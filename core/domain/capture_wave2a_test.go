@@ -299,7 +299,7 @@ func TestSubmitRememberCaptureCapacityOnReplay(t *testing.T) {
 	_, err = s.EnqueueInboxItem(ctx, cancelled.Inbox)
 	must(t, err)
 	must(t, s.WithTx(ctx, func(tx *sql.Tx) error {
-		return execSQL(ctx, tx, `UPDATE capture_messages SET status='cancelled_project_removed' WHERE id=?`, cancelled.Inbox.ID)
+		return execSQL(ctx, tx, `UPDATE conversation SET status='cancelled_project_removed' WHERE id=?`, cancelled.Inbox.ID)
 	}))
 	_, err = s.SubmitRememberCapture(ctx, cancelled, nil, true)
 	wantError(t, err, ErrInboxCapacityExceeded)
@@ -443,7 +443,7 @@ func TestRecoverStaleProcessingBeforeAndFlushFailedRerunAndQueueOrder(t *testing
 	_, err = s.ClaimNextInboxItem(ctx)
 	must(t, err)
 	must(t, s.WithTx(ctx, func(tx *sql.Tx) error {
-		return execSQL(ctx, tx, `UPDATE capture_messages SET updated_at='9999-12-31T23:59:59.000000+00:00' WHERE id='fresh-in'`)
+		return execSQL(ctx, tx, `UPDATE conversation SET updated_at='9999-12-31T23:59:59.000000+00:00' WHERE id='fresh-in'`)
 	}))
 
 	recInbox, recFlush, err := s.RecoverStaleProcessingBefore(ctx, cutoff)
@@ -658,10 +658,10 @@ func TestDeletedProjectProcessingTasksNeverRequeueOrClaim(t *testing.T) {
 	if job.Status != "cancelled_project_removed" {
 		t.Fatalf("orphan extract: %+v", job)
 	}
-	must(t, execSQL(ctx, s.DB(), `UPDATE capture_messages SET status='pending' WHERE id='in-requeue'`))
+	must(t, execSQL(ctx, s.DB(), `UPDATE conversation SET status='pending' WHERE id='in-requeue'`))
 	_, err = s.ClaimNextInboxItem(ctx)
 	wantError(t, err, ErrNotFound)
-	must(t, execSQL(ctx, s.DB(), `UPDATE capture_messages SET extract_work_phase='queued' WHERE extract_batch_id=?`, claim.ID))
+	must(t, execSQL(ctx, s.DB(), `UPDATE conversation SET extract_work_phase='queued' WHERE extract_batch_id=?`, claim.ID))
 	_, err = s.ClaimNextSessionFlushExcludingDatasets(ctx, nil)
 	wantError(t, err, ErrNotFound)
 }
@@ -746,7 +746,7 @@ func TestReconnectedProjectFlushOwnershipHandoverAndOrphanInboxNonBlocking(t *te
 
 	// Even if a legacy failed row from p-old existed, B's flush must not be blocked.
 	must(t, s.WithTx(ctx, func(tx *sql.Tx) error {
-		return execSQL(ctx, tx, `UPDATE capture_messages SET status='failed' WHERE id='in-old'`)
+		return execSQL(ctx, tx, `UPDATE conversation SET status='failed' WHERE id='in-old'`)
 	}))
 	must(t, s.UpsertProject(ctx, Project{ID: "p-new", Name: "New", DatasetID: "ds-unblock"}))
 	seedCaptureTrace(t, s, "p-new", "ds-unblock", "sess-unblock")
@@ -865,7 +865,7 @@ func TestSchemaV6ToV7AndDebouncedSessionFlush(t *testing.T) {
 func seedCaptureTrace(t *testing.T, s *Store, project, dataset, session string) {
 	t.Helper()
 	now := NowUTCMicro()
-	must(t, execSQL(context.Background(), s.DB(), `INSERT INTO capture_messages
+	must(t, execSQL(context.Background(), s.DB(), `INSERT INTO conversation
 	 (id,project_id,dataset_id,agent_id,session_id,message_id,kind,status,capture_phase,extract_work_phase,created_at,updated_at)
 	 VALUES(?,?,?,?,?,?,'capture_trace','succeeded','saved','not_required',?,?)`,
 		project+":"+session, project, dataset, "agent", session, session, now, now))
@@ -906,7 +906,7 @@ func TestClaimNextFastInboxItemInDatasets(t *testing.T) {
 	enqueue("tg-dup-rev", "capture_trace", "s1", `{"content":{"origin_function":"Read"},"extract_mode":"tool_graph","Extract_Mode":"default"}`)
 	enqueue("qa-non-owner", "capture_qa", "s1", `{"content":{"question":"q","answer":"a"},"engine_user_id":"user-2"}`)
 	enqueue("qa-non-owner-case", "capture_qa", "s1", `{"content":{"question":"q","answer":"a"},"ENGINE_USER_ID":"user-2"}`)
-	_, err = s.DB().ExecContext(ctx, `INSERT INTO capture_messages(id,project_id,dataset_id,agent_id,session_id,message_id,kind,payload_json,status,attempts,created_at,updated_at)
+	_, err = s.DB().ExecContext(ctx, `INSERT INTO conversation(id,project_id,dataset_id,agent_id,session_id,message_id,kind,payload_json,status,attempts,created_at,updated_at)
 		VALUES
 		('qa-no-sess','p1','ds-1','agent','','qa-no-sess','capture_qa','{"content":{"question":"q","answer":"a"}}','pending',0,'2026-01-01T00:00:00.000000+00:00','2026-01-01T00:00:00.000000+00:00'),
 		('trace-bad-json','p1','ds-1','agent','s1','trace-bad-json','capture_trace','{bad-json','pending',0,'2026-01-01T00:00:00.000000+00:00','2026-01-01T00:00:00.000000+00:00')`)
@@ -952,7 +952,7 @@ func TestSessionFlushFairSchedulingAgingAndRestartPreservation(t *testing.T) {
 		}
 		job, err := s.GetSessionFlushJob(ctx, "ds-fair", sess)
 		must(t, err)
-		must(t, execSQL(ctx, s.DB(), `UPDATE capture_messages SET extract_work_phase_at=? WHERE extract_batch_id=?`, FormatUTCMicro(updatedAt), job.ID))
+		must(t, execSQL(ctx, s.DB(), `UPDATE conversation SET extract_work_phase_at=? WHERE extract_batch_id=?`, FormatUTCMicro(updatedAt), job.ID))
 		return job
 	}
 

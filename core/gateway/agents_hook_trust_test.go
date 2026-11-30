@@ -324,7 +324,7 @@ func TestConnectionsStaleReceiptDowngradesAfterHookRewrite(t *testing.T) {
 	}
 	// Backdate receipts by 10 minutes so hooks.json mtime is clearly newer than last receipt.
 	oldTimestamp := domain.FormatUTCNS(time.Now().Add(-10 * time.Minute))
-	if _, err := store.DB().ExecContext(ctx, `UPDATE capture_messages SET receipt_updated_at = ?`, oldTimestamp); err != nil {
+	if _, err := store.DB().ExecContext(ctx, `UPDATE conversation SET receipt_updated_at = ?`, oldTimestamp); err != nil {
 		t.Fatal(err)
 	}
 

@@ -117,8 +117,12 @@ func (m *legacyImport) put(table, columns string, values ...any) {
 		}
 		return
 	}
+	target := table
+	if table == "capture_messages" {
+		target = "conversation"
+	}
 	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(values)), ",")
-	_, err := m.tx.Exec(verb+table+"("+columns+") VALUES("+placeholders+")", values...)
+	_, err := m.tx.Exec(verb+target+"("+columns+") VALUES("+placeholders+")", values...)
 	if err != nil {
 		m.fail(fmt.Errorf("import %s: %w", table, err))
 		return

@@ -408,7 +408,7 @@ func TestMCPRememberFallbackOnEngineFailureAndResumeWithoutDoubleIngest(t *testi
 	}
 	// Mark this first item succeeded so ProcessOnce picks up the second item below.
 	downTaskID := queuedRes["task_id"].(string)
-	_, err := store.DB().ExecContext(ctx, `UPDATE capture_messages SET status='succeeded' WHERE id=?`, downTaskID)
+	_, err := store.DB().ExecContext(ctx, `UPDATE conversation SET status='succeeded' WHERE id=?`, downTaskID)
 	must(t, err)
 
 	// 2. 4xx validation rejection -> NOT queued, receipt cleaned up.
@@ -656,7 +656,7 @@ func TestMCPRememberR1Fixes(t *testing.T) {
 			t.Fatalf("agent A remember failed: %s", errMsg)
 		}
 		taskA := fmt.Sprint(resA["task_id"])
-		_, err := store.DB().ExecContext(ctx, `UPDATE capture_messages SET status='failed', last_error='boom' WHERE id=?`, taskA)
+		_, err := store.DB().ExecContext(ctx, `UPDATE conversation SET status='failed', last_error='boom' WHERE id=?`, taskA)
 		must(t, err)
 
 		// Agent C (same principal_id) with the same explicit key must get conflict and NOT reset Agent A's task.

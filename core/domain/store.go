@@ -12,7 +12,7 @@ import (
 	"modernc.org/sqlite"
 )
 
-const SchemaVersion = 16
+const SchemaVersion = 17
 const utcNSLayout = "2006-01-02T15:04:05.000000000Z"
 const utcMicroLayout = "2006-01-02T15:04:05.000000+00:00"
 
@@ -37,8 +37,10 @@ CREATE TABLE IF NOT EXISTS schema_meta (
 );
 `
 
-const schemaDDL = schemaMetaDDL + registryDDL + provenanceDDL + recallDDL +
-	captureMessagesDDL + generationDDL + profilesToolgraphDDL + catalogDDL + operationsHistoryDDL + conversationSessionsDDL
+const storeBaseDDL = schemaMetaDDL + registryDDL + provenanceDDL + recallDDL +
+	generationDDL + profilesToolgraphDDL + catalogDDL + operationsHistoryDDL
+
+const schemaDDL = storeBaseDDL + captureMessagesDDL + conversationSessionsDDL
 
 func OpenStore(path string) (*Store, error) {
 	db, err := OpenPrivateSQLite(path)
@@ -59,8 +61,13 @@ func OpenStore(path string) (*Store, error) {
 		if version > SchemaVersion {
 			return fmt.Errorf("schema version %d exceeds supported version %d: %w", version, SchemaVersion, ErrConflict)
 		}
-		if err := execSQL(ctx, tx, schemaDDL); err != nil {
+		if err := execSQL(ctx, tx, storeBaseDDL); err != nil {
 			return err
+		}
+		if version < 17 {
+			if err := execSQL(ctx, tx, captureMessagesDDL+conversationSessionsDDL); err != nil {
+				return err
+			}
 		}
 		if version < 16 {
 			if err := execSQL(ctx, tx, legacySessionDDL); err != nil {
@@ -86,7 +93,7 @@ func OpenStore(path string) (*Store, error) {
 			}
 		}
 		if version < 11 {
-			if err := migrateAuxiliaryArchive(ctx, tx); err != nil {
+			if err := migrateAuxiliaryArchiveSchema(ctx, tx); err != nil {
 				return err
 			}
 		}
@@ -113,6 +120,16 @@ func OpenStore(path string) (*Store, error) {
 				return err
 			}
 			if err := archiveRetiredHistory(ctx, tx); err != nil {
+				return err
+			}
+		}
+		if version < 17 {
+			if err := migrateConversationMessages(ctx, tx); err != nil {
+				return err
+			}
+		}
+		if version < 11 {
+			if err := migrateAuxiliaryArchiveRows(ctx, tx); err != nil {
 				return err
 			}
 		}

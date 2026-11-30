@@ -938,7 +938,7 @@ func TestGatewayWireParityInboxTimeoutAndRetryRecovery(t *testing.T) {
 	if stillUnknown.Inbox.ExtractionUnconfirmed != 1 || eng.extractCalls.Load() != 1 {
 		t.Fatalf("timeout changed the unconfirmed extraction or sent another request: %+v", stillUnknown.Inbox)
 	}
-	_, err = store.DB().ExecContext(ctx, `INSERT INTO capture_messages
+	_, err = store.DB().ExecContext(ctx, `INSERT INTO conversation
 		(id,kind,project_id,dataset_id,session_id,message_id,created_at,updated_at,entry_id,receipt_updated_at,extract_result_unknown,
 		 extract_batch_id,extract_attempt_id,extract_target,extract_work_phase_at)
 		VALUES('next-unknown','capture_trace',?,'memlane-ds','another-session','next-message',?,?,'next-entry','',1,
@@ -2590,7 +2590,7 @@ func TestGatewayWireParityRawRecordsShowsCodexTypeBeforeOpeningSession(t *testin
 	wantLabel := map[string]string{"title": "Codex 标题", "summary": "Codex 摘要", "ordinary": ""}
 	kindBySession := map[string]string{"title": "codex_title", "summary": "codex_summary", "ordinary": ""}
 	for id, kind := range kindBySession {
-		_, err := store.DB().ExecContext(ctx, `INSERT INTO capture_messages(id,capture_key,project_id,dataset_id,agent_id,user_id,session_id,message_id,
+		_, err := store.DB().ExecContext(ctx, `INSERT INTO conversation(id,capture_key,project_id,dataset_id,agent_id,user_id,session_id,message_id,
 			kind,created_at,updated_at,event_at,archive_title,archive_state,archive_auxiliary_kind)
 			VALUES(?,?,'project','dataset','agent','user',?,?,'capture_qa',?,?,?,?,'available',?)`,
 			id, id, id, id, domain.NowUTCMicro(), domain.NowUTCMicro(), domain.NowUTCMicro(), "Original "+id, kind)

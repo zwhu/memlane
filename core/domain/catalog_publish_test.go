@@ -653,7 +653,7 @@ func TestCatalogPublishBackfillsSessionAgentIDsAndUsesCoveringIndexes(t *testing
 		{"in-3", ds, "", traeUUID, "2026-11-27T03:00:00.000000+00:00"},
 		{"in-4", dsHex, "codex-2564787a11223344", hexDSUUID, "2026-11-27T02:00:00.000000+00:00"},
 	} {
-		if _, err := store.DB().ExecContext(ctx, `INSERT INTO capture_messages
+		if _, err := store.DB().ExecContext(ctx, `INSERT INTO conversation
 			(id,project_id,dataset_id,agent_id,session_id,message_id,capture_key,kind,payload_json,status,last_error,last_error_at,attempts,created_at,updated_at)
 			VALUES(?,'p-agent',?,?,?,'m1','','capture_qa','{}','succeeded','','',0,?,?)`,
 			row.id, row.rowDS, row.agent, row.sid, row.updated, row.updated); err != nil {

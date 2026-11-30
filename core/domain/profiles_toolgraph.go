@@ -198,3 +198,35 @@ func (s *Store) DeleteToolGraphJob(ctx context.Context, scope string, operationI
 		return requireAffected(tx.ExecContext(ctx, `DELETE FROM tool_graph_jobs`+` WHERE scope=? AND operation_id=?`, scope, operationID))
 	})
 }
+
+// ToolGraphCleanupPending blocks extraction while its dataset contains a batch
+// whose outcome and cleanup have not yet been recorded.
+func (s *Store) ToolGraphCleanupPending(ctx context.Context, datasetID string) (bool, error) {
+	var pending bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM tool_graph_jobs WHERE dataset_id=? AND `+unresolvedToolGraphBatches+`
+	)`, datasetID).Scan(&pending)
+	return pending, err
+}
+
+const unresolvedToolGraphBatches = `scope='control' AND status IN ('running','stopping')
+    AND CASE WHEN json_valid(payload_json) THEN json_type(payload_json, '$.current_batch') = 'object' ELSE 0 END`
+
+func (s *Store) ToolGraphCleanupDatasets(ctx context.Context) ([]string, error) {
+	return queryList(ctx, s.db, func(row scanner) (string, error) {
+		var datasetID string
+		err := row.Scan(&datasetID)
+		return datasetID, err
+	}, `SELECT DISTINCT dataset_id FROM tool_graph_jobs WHERE `+unresolvedToolGraphBatches)
+}
+
+func (s *Store) DeferToolGraphBlockedExtraction(ctx context.Context, job SessionFlushJob) error {
+	return s.WithTx(ctx, func(tx *sql.Tx) error {
+		if err := execSQL(ctx, tx, `UPDATE conversation SET extract_attempts=MAX(extract_attempts-1,0)
+			WHERE record_kind='message' AND extract_batch_id=? AND extract_attempt_id=? AND extract_engine_started_at=''
+			AND extract_work_phase IN `+extractionActive, job.ID, job.AttemptID); err != nil {
+			return err
+		}
+		return completeSessionExtractionTx(ctx, tx, job, "queued", "", "", nil)
+	})
+}

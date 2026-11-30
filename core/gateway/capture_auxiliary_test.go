@@ -168,13 +168,13 @@ func TestPreviouslyRestoredCodexStopReplayReportsExistingInboxState(t *testing.T
 	const answer = `{"title":"Existing title"}`
 	original := agentRequest(t, s, "/ingest", codexCaptureBody(t, map[string]any{"project_id": "p", "session_id": "previously-restored",
 		"message_id": "turn", "content": map[string]any{"question": question, "answer": answer}}), 202)
-	_, err := store.DB().Exec(`UPDATE capture_messages SET archive_auxiliary_kind='codex_title',auxiliary_turn_id='turn',
+	_, err := store.DB().Exec(`UPDATE conversation SET archive_auxiliary_kind='codex_title',auxiliary_turn_id='turn',
 		auxiliary_question_hash=?,auxiliary_answer_hash=? WHERE capture_key=?`, digest([]byte(question)), digest([]byte(answer)), original["capture_key"])
 	must(t, err)
 	stop := codexCaptureBody(t, map[string]any{"project_id": "p", "session_id": "previously-restored", "turn_id": "turn", "message_id": "turn",
 		"host": "codex", "content": map[string]any{"answer": answer}, "capture_provenance": map[string]any{"transcript": "null"}})
 	for _, status := range []string{"pending", "succeeded"} {
-		_, err := store.DB().Exec(`UPDATE capture_messages SET status=? WHERE capture_key=?`, status, original["capture_key"])
+		_, err := store.DB().Exec(`UPDATE conversation SET status=? WHERE capture_key=?`, status, original["capture_key"])
 		must(t, err)
 		got := agentRequest(t, s, "/ingest", stop, 200)
 		if got["status"] != status || got["inbox_id"] != original["inbox_id"] || got["archive_id"] != original["archive_id"] ||

@@ -54,12 +54,12 @@ func (s *Store) EraseCaptureArchive(ctx context.Context, a CaptureArchiveScope) 
 			}
 		}
 		args := append([]any{cleanup, NowUTCMicro()}, a.args()...)
-		return execSQL(ctx, tx, `UPDATE capture_messages
+		return execSQL(ctx, tx, `UPDATE conversation AS capture_messages
 			SET archive_state='deleted',archive_cleanup_state=?,updated_at=?,payload_json='{}',archive_title='',
 			status='succeeded',last_error='',last_error_at='',extract_error='',extract_error_at='',
 			extract_target='',extract_batch_id='',extract_attempt_id='',
 			extract_result_unknown=0,extract_work_phase='not_required',extract_ready_at=''
-			WHERE `+captureArchiveScopeSQL+` AND archive_state IN ('available','legacy_missing','deleted')`, args...)
+			WHERE capture_messages.record_kind='message' AND `+captureArchiveScopeSQL+` AND archive_state IN ('available','legacy_missing','deleted')`, args...)
 	})
 	return cleanup, err
 }
@@ -80,8 +80,8 @@ func (s *Store) SetCaptureArchiveCleanupOutcome(ctx context.Context, a CaptureAr
 		return ErrInvalidArgument
 	}
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
-		return execSQL(ctx, tx, `UPDATE capture_messages SET archive_cleanup_state=?
-			WHERE `+captureArchiveScopeSQL+` AND archive_state='deleted' AND archive_cleanup_state='pending'`, append([]any{state}, a.args()...)...)
+		return execSQL(ctx, tx, `UPDATE conversation AS capture_messages SET archive_cleanup_state=?
+			WHERE capture_messages.record_kind='message' AND `+captureArchiveScopeSQL+` AND archive_state='deleted' AND archive_cleanup_state='pending'`, append([]any{state}, a.args()...)...)
 	})
 }
 
@@ -112,7 +112,7 @@ func (s *Store) ClaimDueCaptureArchiveCleanup(ctx context.Context, before, now s
 		if ambiguous {
 			state = "needs_review"
 		}
-		return execSQL(ctx, tx, `UPDATE capture_messages SET updated_at=?,archive_cleanup_state=? WHERE `+captureArchiveScopeSQL+
+		return execSQL(ctx, tx, `UPDATE conversation AS capture_messages SET updated_at=?,archive_cleanup_state=? WHERE capture_messages.record_kind='message' AND `+captureArchiveScopeSQL+
 			` AND archive_state='deleted' AND archive_cleanup_state='pending'`, append([]any{now, state}, scope.args()...)...)
 	})
 	return scope, ready, err
@@ -140,10 +140,10 @@ func (s *Store) QueueArchivedQA(ctx context.Context, scope CaptureArchiveScope, 
 			}
 			now := NowUTCMicro()
 			args = append([]any{now, now, now}, args...)
-			result, err := tx.ExecContext(ctx, `UPDATE capture_messages SET archive_manual_requested_at=?,status='pending',
+			result, err := tx.ExecContext(ctx, `UPDATE conversation AS capture_messages SET archive_manual_requested_at=?,status='pending',
 			  capture_phase='pending',capture_phase_at=?,extract_work_phase='awaiting_capture',updated_at=?,
 			  project_id=COALESCE((SELECT p.id FROM projects p WHERE p.dataset_id=capture_messages.dataset_id ORDER BY p.id LIMIT 1),project_id)
-			  WHERE `+captureArchiveScopeSQL+` AND message_row_id=? AND archive_state='available' AND kind='capture_qa'
+			  WHERE capture_messages.record_kind='message' AND `+captureArchiveScopeSQL+` AND message_row_id=? AND archive_state='available' AND kind='capture_qa'
 			  AND archive_manual_requested_at='' AND delivery_purpose='archive_only' AND receipt_status<>'saved'`, args...)
 			if err != nil {
 				return err

@@ -171,12 +171,12 @@ func (s *Store) ScheduleDebouncedMessageExtraction(ctx context.Context, item Cap
 		if ready {
 			phase = "queued"
 		}
-		if err := execSQL(ctx, tx, `UPDATE capture_messages SET extract_work_phase=?,extract_work_phase_at=?,extract_ready_at=?
-		 WHERE extract_batch_id=? AND extract_work_phase IN `+extractionWaiting, phase, stamp, readyAt, batch.ID); err != nil {
+		if err := execSQL(ctx, tx, `UPDATE conversation AS capture_messages SET extract_work_phase=?,extract_work_phase_at=?,extract_ready_at=?
+		 WHERE capture_messages.record_kind='message' AND extract_batch_id=? AND extract_work_phase IN `+extractionWaiting, phase, stamp, readyAt, batch.ID); err != nil {
 			return err
 		}
-		return execSQL(ctx, tx, `UPDATE capture_messages SET extract_work_phase=?,extract_work_phase_at=?,extract_ready_at=?,
-		 extract_first_queued_at=?,extract_batch_id=?,extract_target='session' WHERE id=?`, phase, stamp, readyAt, first, batch.ID, item.ID)
+		return execSQL(ctx, tx, `UPDATE conversation AS capture_messages SET extract_work_phase=?,extract_work_phase_at=?,extract_ready_at=?,
+		 extract_first_queued_at=?,extract_batch_id=?,extract_target='session' WHERE capture_messages.record_kind='message' AND id=?`, phase, stamp, readyAt, first, batch.ID, item.ID)
 	})
 	return
 }
@@ -200,8 +200,8 @@ func (s *Store) EnqueueSessionFlushJob(ctx context.Context, projectID, datasetID
 				return nil
 			}
 			if j.Status == "pending" {
-				if err := execSQL(ctx, tx, `UPDATE capture_messages SET extract_work_phase='queued',extract_work_phase_at=?,extract_ready_at=''
-			 WHERE extract_batch_id=? AND extract_work_phase IN `+extractionWaiting+` AND `+captureWorkAllowed, now, j.ID); err != nil {
+				if err := execSQL(ctx, tx, `UPDATE conversation AS capture_messages SET extract_work_phase='queued',extract_work_phase_at=?,extract_ready_at=''
+			 WHERE capture_messages.record_kind='message' AND extract_batch_id=? AND extract_work_phase IN `+extractionWaiting+` AND `+captureWorkAllowed, now, j.ID); err != nil {
 					return err
 				}
 				out.ReadyAt = ""
@@ -213,16 +213,16 @@ func (s *Store) EnqueueSessionFlushJob(ctx context.Context, projectID, datasetID
 			return err
 		}
 		id := "flush:" + rand.Text()
-		res, err := tx.ExecContext(ctx, `UPDATE capture_messages SET project_id=?,extract_target='session_end',session_end_phase=extract_work_phase,
+		res, err := tx.ExecContext(ctx, `UPDATE conversation AS capture_messages SET project_id=?,extract_target='session_end',session_end_phase=extract_work_phase,
 		 extract_batch_id=?,extract_work_phase='queued',extract_work_phase_at=?,extract_first_queued_at=?,extract_ready_at='',
 		 extract_attempt_id='',extract_attempts=0
-		 WHERE rowid=(SELECT m.rowid FROM capture_messages m WHERE dataset_id=? AND session_id=? AND (m.delivery_purpose<>'archive_only' OR m.archive_manual_requested_at<>'') AND m.archive_state<>'deleted'
+		 WHERE capture_messages.record_kind='message' AND rowid=(SELECT m.message_row_id FROM capture_messages m WHERE dataset_id=? AND session_id=? AND (m.delivery_purpose<>'archive_only' OR m.archive_manual_requested_at<>'') AND m.archive_state<>'deleted'
 		   AND `+captureWorkAllowed+`
 		   AND m.delivery_purpose<>'tool_evidence' AND project_id IN ('',?) AND (receipt_status<>'' OR status IN ('pending','processing','succeeded'))
 		   AND extract_target='' AND extract_work_phase IN ('not_required','historical_unknown','awaiting_capture')
 		   AND NOT EXISTS (SELECT 1 FROM capture_messages a WHERE a.dataset_id=m.dataset_id AND a.session_id=m.session_id
-		    AND a.project_id=? AND a.extract_target='session_end' AND a.rowid>=m.rowid)
-		   ORDER BY (kind='capture_qa') DESC,updated_at DESC,rowid DESC LIMIT 1)`,
+		    AND a.project_id=? AND a.extract_target='session_end' AND a.message_row_id>=m.message_row_id)
+		   ORDER BY (kind='capture_qa') DESC,updated_at DESC,message_row_id DESC LIMIT 1)`,
 			project, id, now, now, datasetID, sessionID, project, project)
 		if err != nil {
 			return err
@@ -247,12 +247,12 @@ func pinToolEvidenceTx(ctx context.Context, tx *sql.Tx, job SessionFlushJob, tar
 	 AND COALESCE(entry_id,'')<>'' AND TRIM(COALESCE(json_extract(payload_json,'$.content.answer'),''))<>''
 	 GROUP BY agent_id,user_id
 	)
-	UPDATE capture_messages AS t SET extract_work_phase='claimed',extract_work_phase_at=?,extract_claimed_at=?,
+	UPDATE conversation AS t SET extract_work_phase='claimed',extract_work_phase_at=?,extract_claimed_at=?,
 	 extract_target=?,extract_batch_id=?,extract_attempt_id=?,extract_attempts=extract_attempts+1,
 	 extract_request_started_at='',extract_dispatched_at='',extract_checked_at='',extract_engine_waiting_at='',
 	 extract_engine_started_at='',extract_engine_result_at='',extract_engine_run_id='',extract_error='',extract_error_at=''
 	FROM closed_turns qa
-	WHERE t.dataset_id=? AND t.project_id=? AND t.session_id=? AND t.agent_id=qa.agent_id AND t.user_id=qa.user_id
+	WHERE t.record_kind='message' AND t.dataset_id=? AND t.project_id=? AND t.session_id=? AND t.agent_id=qa.agent_id AND t.user_id=qa.user_id
 	 AND t.kind='capture_trace' AND t.delivery_purpose='tool_evidence' AND t.archive_state='available'
 	 AND t.receipt_status='saved' AND COALESCE(t.entry_id,'')<>'' AND t.extract_result_unknown=0
 	 AND (t.extract_work_phase IN ('not_required','failed') OR
@@ -300,6 +300,7 @@ func (s *Store) claimSessionFlushWhere(ctx context.Context, nowTime time.Time, e
 		args := append(append([]any{}, extraArgs...), now, aging, aging)
 		candidate, err := scanSessionFlushJob(tx.QueryRowContext(ctx, `SELECT sf.* FROM (`+batchRows+`) sf
 		 WHERE sf.status='pending'`+extraWhere+` AND (sf.ready_at='' OR sf.ready_at<=?)
+         AND NOT EXISTS(SELECT 1 FROM tool_graph_jobs WHERE dataset_id=sf.dataset_id AND `+unresolvedToolGraphBatches+`)
 		 AND EXISTS (SELECT 1 FROM projects p WHERE p.id=sf.project_id
 		  AND LOWER(REPLACE(p.dataset_id,'-',''))=LOWER(REPLACE(sf.dataset_id,'-','')))
 		 AND NOT EXISTS(SELECT 1 FROM capture_messages m WHERE m.dataset_id=sf.dataset_id AND m.session_id=sf.session_id
@@ -308,7 +309,7 @@ func (s *Store) claimSessionFlushWhere(ctx context.Context, nowTime time.Time, e
 		 AND NOT EXISTS(SELECT 1 FROM capture_messages m WHERE m.dataset_id=sf.dataset_id
 		  AND m.extract_work_phase IN `+extractionActive+` AND m.extract_result_unknown=0)
 		 AND NOT EXISTS(SELECT 1 FROM capture_messages m WHERE m.dataset_id=sf.dataset_id AND m.session_id=sf.session_id
-		  AND m.extract_result_unknown<>0 AND m.extract_checked_at=''
+		  AND m.extract_result_unknown<>0 AND m.extract_checked_at='' AND m.extract_reminder_ignored_at=''
 		  AND m.extract_target IN ('session','session_end') AND m.extract_work_phase IN `+extractionActive+`)
 		 ORDER BY CASE WHEN sf.first_queued_at<=? THEN 0 ELSE 1 END,
 		 CASE WHEN sf.first_queued_at<=? THEN 0 ELSE sf.pending_qa_count END,
@@ -317,10 +318,10 @@ func (s *Store) claimSessionFlushWhere(ctx context.Context, nowTime time.Time, e
 			return err
 		}
 		attempt := rand.Text()
-		if err := execSQL(ctx, tx, `UPDATE capture_messages SET extract_work_phase='claimed',extract_work_phase_at=?,
+		if err := execSQL(ctx, tx, `UPDATE conversation AS capture_messages SET extract_work_phase='claimed',extract_work_phase_at=?,
 		 extract_claimed_at=?,extract_request_started_at='',extract_dispatched_at='',extract_checked_at='',extract_engine_waiting_at='',extract_engine_started_at='',extract_engine_result_at='',extract_engine_run_id='',
 		 extract_attempt_id=?,extract_attempts=extract_attempts+1,extract_ready_at=''
-		 WHERE extract_batch_id=? AND extract_work_phase IN `+extractionWaiting+` AND `+captureWorkAllowed, now, now, attempt, candidate.ID); err != nil {
+		 WHERE capture_messages.record_kind='message' AND extract_batch_id=? AND extract_work_phase IN `+extractionWaiting+` AND `+captureWorkAllowed, now, now, attempt, candidate.ID); err != nil {
 			return err
 		}
 		job, err = getSessionFlushJobByID(ctx, tx, candidate.ID)
@@ -337,8 +338,8 @@ func (s *Store) claimSessionFlushWhere(ctx context.Context, nowTime time.Time, e
 
 func (s *Store) BeginSessionExtractionRequest(ctx context.Context, job SessionFlushJob) error {
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
-		return requireAffected(tx.ExecContext(ctx, `UPDATE capture_messages SET extract_request_started_at=?
-		 WHERE extract_batch_id=? AND extract_attempt_id=? AND extract_result_unknown=0 AND extract_work_phase='claimed'
+		return requireAffected(tx.ExecContext(ctx, `UPDATE conversation AS capture_messages SET extract_request_started_at=?
+		 WHERE capture_messages.record_kind='message' AND extract_batch_id=? AND extract_attempt_id=? AND extract_result_unknown=0 AND extract_work_phase='claimed'
 		 AND `+projectDatasetMatchSQL, NowUTCMicro(), job.ID, job.AttemptID, job.ProjectID, job.DatasetID))
 	})
 }
@@ -346,8 +347,8 @@ func (s *Store) BeginSessionExtractionRequest(ctx context.Context, job SessionFl
 func (s *Store) MarkSessionExtractionDispatched(ctx context.Context, job SessionFlushJob) error {
 	now := NowUTCMicro()
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
-		return requireAffected(tx.ExecContext(ctx, `UPDATE capture_messages SET extract_work_phase='dispatched',
-		 extract_work_phase_at=?,extract_dispatched_at=? WHERE extract_batch_id=? AND extract_attempt_id=?
+		return requireAffected(tx.ExecContext(ctx, `UPDATE conversation AS capture_messages SET extract_work_phase='dispatched',
+		 extract_work_phase_at=?,extract_dispatched_at=? WHERE capture_messages.record_kind='message' AND extract_batch_id=? AND extract_attempt_id=?
 		 AND extract_result_unknown=0 AND extract_work_phase='claimed'
 		 AND `+projectDatasetMatchSQL, now, now, job.ID, job.AttemptID, job.ProjectID, job.DatasetID))
 	})
@@ -359,10 +360,10 @@ func (s *Store) MarkSessionExtractionEnginePhase(ctx context.Context, job Sessio
 	}
 	now := NowUTCMicro()
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
-		return requireAffected(tx.ExecContext(ctx, `UPDATE capture_messages SET extract_work_phase=?,extract_work_phase_at=?,
+		return requireAffected(tx.ExecContext(ctx, `UPDATE conversation AS capture_messages SET extract_work_phase=?,extract_work_phase_at=?,
 		 extract_engine_waiting_at=CASE WHEN ?='engine_waiting' THEN ? ELSE extract_engine_waiting_at END,
 		 extract_engine_started_at=CASE WHEN ?='engine_started' THEN ? ELSE extract_engine_started_at END
-		 WHERE extract_batch_id=? AND extract_attempt_id=? AND extract_result_unknown=0
+		 WHERE capture_messages.record_kind='message' AND extract_batch_id=? AND extract_attempt_id=? AND extract_result_unknown=0
 		 AND (extract_work_phase='dispatched' OR (extract_work_phase='engine_waiting' AND ?='engine_started'))
 		 AND `+projectDatasetMatchSQL, phase, now, phase, now, phase, now, job.ID, job.AttemptID, phase, job.ProjectID, job.DatasetID))
 	})
@@ -381,17 +382,18 @@ func completeSessionExtractionTx(ctx context.Context, tx *sql.Tx, job SessionFlu
 	// SQLite evaluates the old phase for every assignment. Uncovered members stay
 	// attached to this attempt and retain their last confirmed execution phase.
 	return requireAffected(tx.ExecContext(ctx, `WITH members AS (
-	  SELECT rowid, CASE WHEN ?='succeeded' AND (extract_target<>'session_end' OR kind='capture_qa' AND COALESCE(entry_id,'')<>'') AND NOT EXISTS
+	  SELECT message_row_id AS rowid, CASE WHEN ?='succeeded' AND (extract_target<>'session_end' OR kind='capture_qa' AND COALESCE(entry_id,'')<>'') AND NOT EXISTS
 	    (SELECT 1 FROM json_each(?) WHERE value=CASE WHEN capture_messages.kind='document'
 	      THEN COALESCE(NULLIF(capture_messages.document_id,''),capture_messages.entry_id)
 	      ELSE capture_messages.entry_id END) THEN 'unknown' ELSE ? END AS result
 	  FROM capture_messages WHERE extract_batch_id=? AND extract_attempt_id=?
 	    AND extract_work_phase IN `+extractionActive+` AND extract_result_unknown=0
 	 )
-	 UPDATE capture_messages AS m SET
+	 UPDATE conversation AS m SET
 	 extract_work_phase=CASE WHEN NOT (`+projectDatasetMatchSQL+`) THEN 'cancelled_project_removed'
 	    WHEN members.result='unknown' THEN m.extract_work_phase ELSE members.result END,
 	 extract_result_unknown=CASE WHEN (`+projectDatasetMatchSQL+`) AND members.result='unknown' THEN 1 ELSE 0 END,
+	 extract_reminder_ignored_at='',extract_reminder_ignored_fingerprint='',
 	 status=CASE WHEN m.extract_target='message' AND members.result='unknown' AND (`+projectDatasetMatchSQL+`)
 	   THEN 'unconfirmed' ELSE m.status END,
 	 extract_failed_phase=CASE WHEN members.result='failed' THEN m.extract_work_phase ELSE '' END,
@@ -399,7 +401,7 @@ func completeSessionExtractionTx(ctx context.Context, tx *sql.Tx, job SessionFlu
 	 extract_error_at=CASE WHEN members.result IN ('unknown','failed') THEN ? ELSE '' END,
 	 extract_engine_result_at=CASE WHEN ?='succeeded' THEN ? ELSE m.extract_engine_result_at END,
 	 extract_engine_run_id=?,extract_attempt_id=CASE WHEN members.result='queued' THEN '' ELSE m.extract_attempt_id END
-	 FROM members WHERE m.rowid=members.rowid`,
+	 FROM members WHERE m.record_kind='message' AND m.rowid=members.rowid`,
 		result, coveredJSON, result, job.ID, job.AttemptID,
 		job.ProjectID, job.DatasetID, job.ProjectID, job.DatasetID, job.ProjectID, job.DatasetID, now, errText, errText, now, result, now, runID))
 }
@@ -439,9 +441,9 @@ func (s *Store) MessageExtractionOutcome(ctx context.Context, item CaptureInboxI
 
 func (s *Store) RetrySessionFlushJob(ctx context.Context, id string) (out SessionFlushJob, err error) {
 	err = s.WithTx(ctx, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, `UPDATE capture_messages SET extract_work_phase='queued',extract_work_phase_at=?,
+		res, err := tx.ExecContext(ctx, `UPDATE conversation AS capture_messages SET extract_work_phase='queued',extract_work_phase_at=?,
 		 extract_ready_at='',extract_attempt_id='',extract_error='',extract_error_at='',extract_failed_phase=''
-		 WHERE extract_batch_id=? AND extract_work_phase='failed' AND extract_result_unknown=0 AND `+captureWorkAllowed+`
+		 WHERE capture_messages.record_kind='message' AND extract_batch_id=? AND extract_work_phase='failed' AND extract_result_unknown=0 AND `+captureWorkAllowed+`
 		 AND EXISTS(SELECT 1 FROM projects p WHERE p.id=capture_messages.project_id AND p.dataset_id=capture_messages.dataset_id)`, NowUTCMicro(), id)
 		if err := requireAffected(res, err); err != nil {
 			return err
@@ -476,8 +478,8 @@ func (s *Store) PromoteDueSessionExtractions(ctx context.Context, now time.Time)
 		return err
 	}
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
-		return execSQL(ctx, tx, `UPDATE capture_messages SET extract_work_phase='queued',extract_work_phase_at=?
-		 WHERE `+due, stamp, stamp)
+		return execSQL(ctx, tx, `UPDATE conversation AS capture_messages SET extract_work_phase='queued',extract_work_phase_at=?
+		 WHERE capture_messages.record_kind='message' AND `+due, stamp, stamp)
 	})
 }
 
@@ -506,10 +508,10 @@ func (s *Store) RecoverStaleProcessingBefore(ctx context.Context, cutoff string)
 		active := `EXISTS(SELECT 1 FROM projects p WHERE p.id=capture_messages.project_id
 		 AND LOWER(REPLACE(p.dataset_id,'-',''))=LOWER(REPLACE(capture_messages.dataset_id,'-','')))`
 		now := NowUTCMicro()
-		res, err := tx.ExecContext(ctx, `UPDATE capture_messages SET status=CASE WHEN `+active+` THEN 'pending' ELSE 'cancelled_project_removed' END,
+		res, err := tx.ExecContext(ctx, `UPDATE conversation AS capture_messages SET status=CASE WHEN `+active+` THEN 'pending' ELSE 'cancelled_project_removed' END,
 		 capture_phase=CASE WHEN receipt_status='saved' THEN 'saved' WHEN `+active+` THEN 'pending' ELSE 'cancelled_project_removed' END,
 		 capture_phase_at=CASE WHEN receipt_status='saved' THEN capture_phase_at ELSE ? END,updated_at=?
-		 WHERE status='processing' AND (?='' OR updated_at<=?)`, now, now, cutoff, cutoff)
+		 WHERE capture_messages.record_kind='message' AND status='processing' AND (?='' OR updated_at<=?)`, now, now, cutoff, cutoff)
 		if err != nil {
 			return err
 		}
@@ -518,12 +520,13 @@ func (s *Store) RecoverStaleProcessingBefore(ctx context.Context, cutoff string)
 			return err
 		}
 		inbox = int(n)
-		res, err = tx.ExecContext(ctx, `UPDATE capture_messages SET
+		res, err = tx.ExecContext(ctx, `UPDATE conversation AS capture_messages SET
 		 extract_work_phase=CASE WHEN NOT `+active+` THEN 'cancelled_project_removed'
 		 WHEN extract_work_phase='claimed' AND extract_request_started_at='' THEN 'queued' ELSE extract_work_phase END,
 		 extract_result_unknown=((extract_work_phase<>'claimed' OR extract_request_started_at<>'') AND `+active+`),extract_work_phase_at=?,
+		 extract_reminder_ignored_at='',extract_reminder_ignored_fingerprint='',
 		 extract_ready_at='',extract_attempt_id=CASE WHEN extract_work_phase='claimed' AND extract_request_started_at='' THEN '' ELSE extract_attempt_id END
-		 WHERE extract_work_phase IN `+extractionActive+` AND extract_result_unknown=0
+		 WHERE capture_messages.record_kind='message' AND extract_work_phase IN `+extractionActive+` AND extract_result_unknown=0
 		 AND (?='' OR extract_work_phase_at<=?)`, now, cutoff, cutoff)
 		if err != nil {
 			return err
@@ -533,8 +536,8 @@ func (s *Store) RecoverStaleProcessingBefore(ctx context.Context, cutoff string)
 		if err != nil {
 			return err
 		}
-		return execSQL(ctx, tx, `UPDATE capture_messages SET status='unconfirmed'
-		 WHERE extract_target='message' AND extract_result_unknown<>0 AND status IN ('pending','processing')`)
+		return execSQL(ctx, tx, `UPDATE conversation AS capture_messages SET status='unconfirmed'
+		 WHERE capture_messages.record_kind='message' AND extract_target='message' AND extract_result_unknown<>0 AND status IN ('pending','processing')`)
 	})
 	return
 }
@@ -556,11 +559,11 @@ func (s *Store) ClaimMessageExtraction(ctx context.Context, items []CaptureInbox
 				return ErrInvalidArgument
 			}
 			var entryID string
-			err := tx.QueryRowContext(ctx, `UPDATE capture_messages SET extract_work_phase=
+			err := tx.QueryRowContext(ctx, `UPDATE conversation AS capture_messages SET extract_work_phase=
 			 'claimed',extract_work_phase_at=?,extract_target='message',extract_batch_id=?,extract_attempt_id=?,
 			 extract_claimed_at=?,extract_request_started_at='',extract_dispatched_at='',extract_checked_at='',extract_engine_waiting_at='',extract_engine_started_at='',extract_error='',extract_error_at='',
 			 extract_attempts=extract_attempts+1
-			 WHERE id=? AND id<>'' AND status='processing' AND attempts=? AND extract_result_unknown=0
+			 WHERE capture_messages.record_kind='message' AND id=? AND id<>'' AND status='processing' AND attempts=? AND extract_result_unknown=0
 			 AND extract_work_phase IN ('awaiting_capture','historical_unknown','queued','failed') AND extract_target<>'session_end'
 			 AND extract_engine_result_at='' AND `+projectDatasetMatchSQL+`
 			 RETURNING COALESCE(entry_id,'')`, now, job.ID, job.AttemptID, now, item.ID, item.Attempts, job.ProjectID, job.DatasetID).Scan(&entryID)
@@ -611,14 +614,14 @@ func (s *Store) ListUnknownSessionExtractions(ctx context.Context, projectID str
 func (s *Store) ReconcileUnknownSessionExtraction(ctx context.Context, item UnknownExtraction, covered, publish bool) error {
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
 		now := NowUTCMicro()
-		res, err := tx.ExecContext(ctx, `UPDATE capture_messages SET extract_checked_at=?,
+		res, err := tx.ExecContext(ctx, `UPDATE conversation AS capture_messages SET extract_checked_at=?,
 		 extract_work_phase=CASE WHEN ? THEN 'succeeded' ELSE extract_work_phase END,
 		 extract_work_phase_at=CASE WHEN ? THEN ? ELSE extract_work_phase_at END,
 		 extract_engine_result_at=CASE WHEN ? THEN ? ELSE extract_engine_result_at END,
 		 extract_result_unknown=NOT ?,extract_error=CASE WHEN ? THEN '' ELSE extract_error END,
 		 extract_error_at=CASE WHEN ? THEN '' ELSE extract_error_at END,
 		 status=CASE WHEN ? AND extract_target='message' THEN 'succeeded' ELSE status END
-		 WHERE rowid=? AND `+captureWorkAllowed+` AND extract_result_unknown<>0 AND extract_batch_id=? AND extract_attempt_id=?
+		 WHERE capture_messages.record_kind='message' AND rowid=? AND `+captureWorkAllowed+` AND extract_result_unknown<>0 AND extract_batch_id=? AND extract_attempt_id=?
 		 AND `+projectDatasetMatchSQL, now, covered, covered, now, covered, now, covered, covered, covered, covered,
 			item.RowID, item.BatchID, item.AttemptID, item.ProjectID, item.DatasetID)
 		if err := requireAffected(res, err); err != nil {

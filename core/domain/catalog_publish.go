@@ -394,7 +394,7 @@ func (s *Store) completeInboxWithCatalogPublishState(ctx context.Context, inboxI
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
 		now := NowUTCMicro()
 		if err := requireAffected(tx.ExecContext(ctx,
-			`UPDATE capture_messages SET status='succeeded',last_error='',last_error_at='',updated_at=? WHERE id=?`,
+			`UPDATE conversation AS capture_messages SET status='succeeded',last_error='',last_error_at='',updated_at=? WHERE capture_messages.record_kind='message' AND id=?`,
 			now, inboxID)); err != nil {
 			return err
 		}

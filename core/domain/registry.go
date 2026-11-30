@@ -288,14 +288,14 @@ func (s *Store) DeleteProject(ctx context.Context, id string) error {
 		if err := execSQL(ctx, tx, `DELETE FROM conversation WHERE record_kind='binding' AND project_id=?`, id); err != nil {
 			return err
 		}
-		if err := execSQL(ctx, tx, `UPDATE capture_messages SET status='cancelled_project_removed',updated_at=?,
+		if err := execSQL(ctx, tx, `UPDATE conversation AS capture_messages SET status='cancelled_project_removed',updated_at=?,
 			capture_phase=CASE WHEN capture_phase='saved' THEN 'saved' ELSE 'cancelled_project_removed' END,
 			capture_phase_at=CASE WHEN capture_phase='saved' THEN capture_phase_at ELSE ? END
-			WHERE project_id=? AND status IN ('pending','failed')`, now, now, id); err != nil {
+			WHERE capture_messages.record_kind='message' AND project_id=? AND status IN ('pending','failed')`, now, now, id); err != nil {
 			return err
 		}
-		if err := execSQL(ctx, tx, `UPDATE capture_messages SET extract_work_phase='cancelled_project_removed',
-			extract_work_phase_at=?,extract_result_unknown=0 WHERE project_id=?
+		if err := execSQL(ctx, tx, `UPDATE conversation AS capture_messages SET extract_work_phase='cancelled_project_removed',
+			extract_work_phase_at=?,extract_result_unknown=0 WHERE capture_messages.record_kind='message' AND project_id=?
 			AND extract_work_phase IN ('awaiting_capture','queued','debouncing','claimed','dispatched','engine_waiting','engine_started','failed')`, now, id); err != nil {
 			return err
 		}

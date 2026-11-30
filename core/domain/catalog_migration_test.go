@@ -22,6 +22,7 @@ func TestMigrateCatalogStatesPreservesIndependentSnapshotAndPublish(t *testing.T
 			('pending-only','p','pending','','',0,'queued');
 	`)
 	must(t, err)
+	prepareCaptureV11Fixture(t, legacy)
 	must(t, legacy.Close())
 
 	wantSnapshot := CatalogSyncState{

@@ -166,7 +166,7 @@ func (s *Store) ReserveCaptureReceipt(ctx context.Context, r CaptureReceipt) (st
 
 func insertCaptureReceiptTx(ctx context.Context, tx *sql.Tx, r CaptureReceipt, now string) (CaptureReceipt, error) {
 	r.Status, r.EntryID, r.UpdatedAt = "pending", "", now
-	err := execSQL(ctx, tx, `INSERT INTO capture_messages (`+receiptColumns+`,created_at,updated_at,capture_phase,capture_phase_at)
+	err := execSQL(ctx, tx, `INSERT INTO conversation (`+receiptColumns+`,created_at,updated_at,capture_phase,capture_phase_at)
 		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',?)`,
 		r.CaptureKey, r.UserID, r.DatasetID, r.SessionID, r.MessageID, r.PayloadSHA256, r.EntryType,
 		r.EntryID, r.BaselineCount, r.Status, r.UpdatedAt, now, now, now)
@@ -381,11 +381,11 @@ func recordCaptureArchiveTx(ctx context.Context, tx *sql.Tx, id, now string, arc
 		manualRequestedAt = now
 	}
 	var archiveID string
-	err := tx.QueryRowContext(ctx, `UPDATE capture_messages SET archive_state='available',archived_at=?,event_at=?,archive_title=?,archive_parent_id=?,archive_subagent_role=?,archive_auxiliary_kind=?,auxiliary_turn_id=?,auxiliary_stop_hash=?,auxiliary_answer_hash=?,auxiliary_question_hash=?,
+	err := tx.QueryRowContext(ctx, `UPDATE conversation AS capture_messages SET archive_state='available',archived_at=?,event_at=?,archive_title=?,archive_parent_id=?,archive_subagent_role=?,archive_auxiliary_kind=?,auxiliary_turn_id=?,auxiliary_stop_hash=?,auxiliary_answer_hash=?,auxiliary_question_hash=?,
 		delivery_purpose=?,delivery_policy_version=?,archive_manual_requested_at=?,
 		status=CASE WHEN ?='archive_only' THEN 'succeeded' ELSE status END,
 		capture_phase=CASE WHEN ?='archive_only' THEN 'historical_unknown' ELSE capture_phase END,
-		extract_work_phase=CASE WHEN ?='archive_only' THEN 'not_required' ELSE extract_work_phase END WHERE id=? AND id<>'' RETURNING CAST(message_row_id AS TEXT)`,
+		extract_work_phase=CASE WHEN ?='archive_only' THEN 'not_required' ELSE extract_work_phase END WHERE capture_messages.record_kind='message' AND id=? AND id<>'' RETURNING CAST(message_row_id AS TEXT)`,
 		now, defaultText(archive.EventAt, now), archive.Title, archive.ParentSessionID, archive.SubagentRole, archive.AuxiliaryKind, archive.AuxiliaryTurnID, archive.StopHash, archive.AnswerHash, archive.QuestionHash, archive.DeliveryPurpose, archive.PolicyVersion, manualRequestedAt,
 		archive.DeliveryPurpose, archive.DeliveryPurpose, archive.DeliveryPurpose, id).Scan(&archiveID)
 	return archiveID, rowError(err)
@@ -408,10 +408,10 @@ func findRememberInboxItemTx(ctx context.Context, tx *sql.Tx, item CaptureInboxI
 }
 
 func addLegacyCaptureTaskTx(ctx context.Context, tx *sql.Tx, item CaptureInboxItem) (CaptureInboxItem, error) {
-	result, err := tx.ExecContext(ctx, `UPDATE capture_messages
+	result, err := tx.ExecContext(ctx, `UPDATE conversation AS capture_messages
 		SET legacy_task_aliases=json_insert(legacy_task_aliases,'$[#]',json_object('id',?,'agent_id',?)),
 		    project_id=COALESCE(NULLIF(project_id,''),?)
-		WHERE capture_key=? AND capture_key<>'' AND receipt_status='saved'`, item.ID, item.AgentID, item.ProjectID, item.CaptureKey)
+		WHERE capture_messages.record_kind='message' AND capture_key=? AND capture_key<>'' AND receipt_status='saved'`, item.ID, item.AgentID, item.ProjectID, item.CaptureKey)
 	if err := requireAffected(result, err); err != nil {
 		return CaptureInboxItem{}, err
 	}
@@ -434,7 +434,7 @@ func (s *Store) MarkCaptureReceiptSaved(ctx context.Context, captureKey, entryID
 			return nil
 		}
 		now := NowUTCMicro()
-		return execSQL(ctx, tx, `UPDATE capture_messages SET receipt_status='saved',entry_id=?,receipt_updated_at=?,capture_phase='saved',capture_phase_at=? WHERE capture_key=? AND capture_key<>''`, entryID, now, now, captureKey)
+		return execSQL(ctx, tx, `UPDATE conversation AS capture_messages SET receipt_status='saved',entry_id=?,receipt_updated_at=?,capture_phase='saved',capture_phase_at=? WHERE capture_messages.record_kind='message' AND capture_key=? AND capture_key<>''`, entryID, now, now, captureKey)
 	})
 }
 
@@ -445,10 +445,10 @@ func (s *Store) ConfirmCaptureStored(ctx context.Context, item CaptureInboxItem,
 	}
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
 		now := NowUTCMicro()
-		return requireAffected(tx.ExecContext(ctx, `UPDATE capture_messages SET
+		return requireAffected(tx.ExecContext(ctx, `UPDATE conversation AS capture_messages SET
 		 receipt_status=CASE WHEN receipt_status='' THEN '' ELSE 'saved' END,
 		 receipt_updated_at=?,entry_id=?,document_id=?,capture_phase='saved',capture_phase_at=?
-		 WHERE id=? AND id<>'' AND status='processing' AND attempts=?
+		 WHERE capture_messages.record_kind='message' AND id=? AND id<>'' AND status='processing' AND attempts=?
 		 AND (COALESCE(entry_id,'')='' OR entry_id=?) AND `+projectDatasetMatchSQL,
 			now, entryID, documentID, now, item.ID, item.Attempts, entryID, item.ProjectID, item.DatasetID))
 	})
@@ -462,15 +462,15 @@ func (s *Store) CaptureDocumentID(ctx context.Context, id string) (string, error
 
 func (s *Store) AbortPendingCaptureReceipt(ctx context.Context, captureKey string) error {
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
-		return execSQL(ctx, tx, `DELETE FROM capture_messages WHERE capture_key=? AND capture_key<>'' AND receipt_status='pending' AND id=''`, captureKey)
+		return execSQL(ctx, tx, `DELETE FROM conversation AS capture_messages WHERE capture_messages.record_kind='message' AND capture_key=? AND capture_key<>'' AND receipt_status='pending' AND id=''`, captureKey)
 	})
 }
 
 // AbortInlineCapture drops a rejected in-flight capture and its pending receipt.
 func (s *Store) AbortInlineCapture(ctx context.Context, taskID, captureKey string) error {
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
-		return execSQL(ctx, tx, `DELETE FROM capture_messages
-			WHERE id=? AND id<>'' AND capture_key=? AND status='processing' AND receipt_status='pending'`, taskID, captureKey)
+		return execSQL(ctx, tx, `DELETE FROM conversation AS capture_messages
+			WHERE capture_messages.record_kind='message' AND id=? AND id<>'' AND capture_key=? AND status='processing' AND receipt_status='pending'`, taskID, captureKey)
 	})
 }
 
@@ -533,7 +533,7 @@ func insertNewCaptureTx(ctx context.Context, tx *sql.Tx, r CaptureReceipt, item 
 	capturePhase, extractPhase := initialCapturePhases(item, status)
 	r.Status, r.EntryID, r.UpdatedAt = "pending", "", now
 	item.Status, item.Attempts, item.CreatedAt, item.UpdatedAt = status, attempts, defaultText(item.CreatedAt, now), now
-	err := execSQL(ctx, tx, `INSERT INTO capture_messages (`+inboxColumns+`,
+	err := execSQL(ctx, tx, `INSERT INTO conversation (`+inboxColumns+`,
 	 user_id,payload_sha256,baseline_count,receipt_status,receipt_updated_at,
 	 capture_phase,capture_phase_at,extract_work_phase,extract_work_phase_at)
 	 VALUES(?,?,?,?,?,?,?,?,?,?,'','',?,?,?,?,?,?,'pending',?,?,?,?,?)`,
@@ -548,12 +548,12 @@ func insertInboxItemTx(ctx context.Context, tx *sql.Tx, item CaptureInboxItem, s
 	var res sql.Result
 	var err error
 	if item.CaptureKey != "" {
-		res, err = tx.ExecContext(ctx, `UPDATE capture_messages SET
+		res, err = tx.ExecContext(ctx, `UPDATE conversation AS capture_messages SET
 			id=?,project_id=?,agent_id=?,payload_json=?,status=?,attempts=?,created_at=?,updated_at=?,
 			capture_phase=CASE WHEN receipt_status='saved' THEN capture_phase ELSE ? END,
 			capture_phase_at=CASE WHEN receipt_status='saved' THEN capture_phase_at ELSE ? END,
 			extract_work_phase=?,extract_work_phase_at=?
-			WHERE capture_key=? AND capture_key<>'' AND id=''`, item.ID, item.ProjectID, item.AgentID, item.PayloadJSON, status, attempts,
+			WHERE capture_messages.record_kind='message' AND capture_key=? AND capture_key<>'' AND id=''`, item.ID, item.ProjectID, item.AgentID, item.PayloadJSON, status, attempts,
 			defaultText(item.CreatedAt, now), now, phase, now, extractPhase, now, item.CaptureKey)
 		if err != nil {
 			return CaptureInboxItem{}, insertError(err)
@@ -567,7 +567,7 @@ func insertInboxItemTx(ctx context.Context, tx *sql.Tx, item CaptureInboxItem, s
 		}
 	}
 	if updated == 0 {
-		res, err = tx.ExecContext(ctx, `INSERT INTO capture_messages (`+inboxColumns+`,
+		res, err = tx.ExecContext(ctx, `INSERT INTO conversation (`+inboxColumns+`,
 			capture_phase,capture_phase_at,extract_work_phase,extract_work_phase_at)
 			VALUES(?,?,?,?,?,?,?,?,?,?,'','',?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`,
 			item.ID, item.ProjectID, item.DatasetID, item.AgentID, item.SessionID, item.MessageID, item.CaptureKey,
@@ -639,10 +639,10 @@ func (s *Store) ClaimNextInboxItemExcludingDatasets(ctx context.Context, exclude
 			excludeClause = " AND dataset_id NOT IN (" + strings.Join(placeholders, ",") + ")"
 		}
 		var err error
-		item, err = scanInboxItem(tx.QueryRowContext(ctx, `UPDATE capture_messages SET status='processing',attempts=attempts+1,updated_at=?,
+		item, err = scanInboxItem(tx.QueryRowContext(ctx, `UPDATE conversation AS capture_messages SET status='processing',attempts=attempts+1,updated_at=?,
 			capture_phase=CASE WHEN capture_phase='saved' THEN 'saved' ELSE 'claimed' END,
 			capture_phase_at=CASE WHEN capture_phase='saved' THEN capture_phase_at ELSE strftime('%Y-%m-%dT%H:%M:%f000+00:00','now') END
-			WHERE id=(
+			WHERE capture_messages.record_kind='message' AND id=(
 				SELECT ci.id FROM capture_work_messages ci
 				WHERE ci.status='pending'`+excludeClause+`
 				  AND EXISTS (
@@ -686,10 +686,10 @@ func (s *Store) claimNextFastInboxWhere(ctx context.Context, allowDeferredQA boo
 		args = append(args, now)
 		args = append(args, extraArgs...)
 		var err error
-		item, err = scanInboxItem(tx.QueryRowContext(ctx, `UPDATE capture_messages SET status='processing',attempts=attempts+1,updated_at=?,
+		item, err = scanInboxItem(tx.QueryRowContext(ctx, `UPDATE conversation AS capture_messages SET status='processing',attempts=attempts+1,updated_at=?,
 			capture_phase=CASE WHEN capture_phase='saved' THEN 'saved' ELSE 'claimed' END,
 			capture_phase_at=CASE WHEN capture_phase='saved' THEN capture_phase_at ELSE strftime('%Y-%m-%dT%H:%M:%f000+00:00','now') END
-			WHERE id=(
+			WHERE capture_messages.record_kind='message' AND id=(
 				SELECT ci.id FROM capture_work_messages ci
 				WHERE ci.status='pending'`+extraWhere+`
 				  AND `+fastInboxPredicateSQL(allowDeferredQA)+`
@@ -760,10 +760,10 @@ func (s *Store) ClaimPendingSessionQAItems(ctx context.Context, datasetID, sessi
 		items = make([]CaptureInboxItem, 0, len(ids))
 		for _, id := range ids {
 			item, err := scanInboxItem(tx.QueryRowContext(ctx,
-				`UPDATE capture_messages SET status='processing',attempts=attempts+1,updated_at=?,
+				`UPDATE conversation AS capture_messages SET status='processing',attempts=attempts+1,updated_at=?,
 			capture_phase=CASE WHEN capture_phase='saved' THEN 'saved' ELSE 'claimed' END,
 			capture_phase_at=CASE WHEN capture_phase='saved' THEN capture_phase_at ELSE strftime('%Y-%m-%dT%H:%M:%f000+00:00','now') END
-				 WHERE id=? AND id<>'' AND status='pending' RETURNING `+inboxColumns, now, id))
+				 WHERE capture_messages.record_kind='message' AND id=? AND id<>'' AND status='pending' RETURNING `+inboxColumns, now, id))
 			if errors.Is(err, ErrNotFound) {
 				continue
 			}
@@ -787,11 +787,11 @@ func transitionInboxItemTx(ctx context.Context, tx *sql.Tx, id, from, to, lastEr
 	} else {
 		lastError = ""
 	}
-	item, err := scanInboxItem(tx.QueryRowContext(ctx, `UPDATE capture_messages
+	item, err := scanInboxItem(tx.QueryRowContext(ctx, `UPDATE conversation AS capture_messages
 		SET project_id=COALESCE(NULLIF(?,''),project_id),status=?,last_error=?,last_error_at=?,updated_at=?,
 		capture_phase=CASE WHEN capture_phase='saved' THEN 'saved' WHEN ?='pending' THEN 'pending' ELSE capture_phase END,
 		capture_phase_at=CASE WHEN capture_phase='saved' THEN capture_phase_at ELSE ? END
-		WHERE id=? AND id<>'' AND status=? AND `+captureWorkAllowed+` RETURNING `+inboxColumns, projectID, to, lastError, lastErrorAt, now, to, now, id, from))
+		WHERE capture_messages.record_kind='message' AND id=? AND id<>'' AND status=? AND `+captureWorkAllowed+` RETURNING `+inboxColumns, projectID, to, lastError, lastErrorAt, now, to, now, id, from))
 	if !errors.Is(err, ErrNotFound) {
 		return item, err
 	}
@@ -822,10 +822,10 @@ func (s *Store) MarkInboxSucceeded(ctx context.Context, id string) error {
 func (s *Store) MarkArchiveDeliveryUnconfirmed(ctx context.Context, item CaptureInboxItem) error {
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
 		now := NowUTCMicro()
-		return requireAffected(tx.ExecContext(ctx, `UPDATE capture_messages
+		return requireAffected(tx.ExecContext(ctx, `UPDATE conversation AS capture_messages
 			SET status='unconfirmed',capture_phase='historical_unknown',capture_phase_at=?,
 			    last_error='capture_delivery_result_unknown',last_error_at=?,updated_at=?
-			WHERE id=? AND status='processing' AND attempts=? AND archive_state='available' AND receipt_status<>'saved'`,
+			WHERE capture_messages.record_kind='message' AND id=? AND status='processing' AND attempts=? AND archive_state='available' AND receipt_status<>'saved'`,
 			now, now, now, item.ID, item.Attempts))
 	})
 }
@@ -848,10 +848,10 @@ func (s *Store) MarkInboxFailed(ctx context.Context, id, lastError string) error
 		if !active {
 			nextStatus = "cancelled_project_removed"
 		}
-		return execSQL(ctx, tx, `UPDATE capture_messages SET status=?,last_error=?,last_error_at=?,updated_at=?,
+		return execSQL(ctx, tx, `UPDATE conversation AS capture_messages SET status=?,last_error=?,last_error_at=?,updated_at=?,
 			capture_phase=CASE WHEN capture_phase='saved' THEN 'saved' ELSE ? END,
 			capture_phase_at=CASE WHEN capture_phase='saved' THEN capture_phase_at ELSE ? END
-			WHERE id=? AND id<>'' AND status='processing'`, nextStatus, lastError, now, now, nextStatus, now, id)
+			WHERE capture_messages.record_kind='message' AND id=? AND id<>'' AND status='processing'`, nextStatus, lastError, now, now, nextStatus, now, id)
 	})
 }
 
@@ -865,6 +865,15 @@ func (s *Store) RequeueInboxItem(ctx context.Context, id string) error {
 
 // RequeueInboxItemWithStatus reports the task state observed or set by the transaction.
 func (s *Store) RequeueInboxItemWithStatus(ctx context.Context, id string) (string, error) {
+	return s.requeueInboxItem(ctx, id, false)
+}
+
+func (s *Store) DeferToolGraphBlockedInboxItem(ctx context.Context, id string) error {
+	_, err := s.requeueInboxItem(ctx, id, true)
+	return err
+}
+
+func (s *Store) requeueInboxItem(ctx context.Context, id string, restoreAttempt bool) (string, error) {
 	var status string
 	err := s.WithTx(ctx, func(tx *sql.Tx) error {
 		existing, err := getInboxItem(ctx, tx, id)
@@ -884,10 +893,10 @@ func (s *Store) RequeueInboxItemWithStatus(ctx context.Context, id string) (stri
 			status = "cancelled_project_removed"
 		}
 		return execSQL(ctx, tx,
-			`UPDATE capture_messages SET status=?,updated_at=?,
+			`UPDATE conversation AS capture_messages SET status=?,updated_at=?,attempts=MAX(attempts-?,0),
 			capture_phase=CASE WHEN capture_phase='saved' THEN 'saved' ELSE ? END,
-			capture_phase_at=CASE WHEN capture_phase='saved' THEN capture_phase_at ELSE ? END WHERE id=? AND id<>'' AND status='processing'`,
-			status, NowUTCMicro(), status, NowUTCMicro(), id)
+			capture_phase_at=CASE WHEN capture_phase='saved' THEN capture_phase_at ELSE ? END WHERE capture_messages.record_kind='message' AND id=? AND id<>'' AND status='processing'`,
+			status, NowUTCMicro(), boolToInt(restoreAttempt), status, NowUTCMicro(), id)
 	})
 	if err != nil {
 		return "", err
@@ -922,11 +931,11 @@ func (s *Store) PruneSucceededInboxPayloads(ctx context.Context, olderThan strin
 		var err error
 		if strings.TrimSpace(olderThan) == "" {
 			res, err = tx.ExecContext(ctx,
-				`UPDATE capture_messages SET payload_json='{}',updated_at=? WHERE status='succeeded' AND archive_state<>'available'  AND extract_result_unknown=0 AND payload_json<>'{}'`,
+				`UPDATE conversation AS capture_messages SET payload_json='{}',updated_at=? WHERE capture_messages.record_kind='message' AND status='succeeded' AND archive_state<>'available'  AND extract_result_unknown=0 AND payload_json<>'{}'`,
 				now)
 		} else {
 			res, err = tx.ExecContext(ctx,
-				`UPDATE capture_messages SET payload_json='{}',updated_at=? WHERE status='succeeded' AND archive_state<>'available'  AND extract_result_unknown=0 AND payload_json<>'{}' AND updated_at<?`,
+				`UPDATE conversation AS capture_messages SET payload_json='{}',updated_at=? WHERE capture_messages.record_kind='message' AND status='succeeded' AND archive_state<>'available'  AND extract_result_unknown=0 AND payload_json<>'{}' AND updated_at<?`,
 				now, olderThan)
 		}
 		if err != nil {

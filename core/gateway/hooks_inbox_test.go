@@ -211,7 +211,7 @@ func TestCaptureQAContextDate(t *testing.T) {
 func TestProjectReconciliationChecksLegacyUnknownWithoutReplayingIt(t *testing.T) {
 	ctx := context.Background()
 	s, store, _ := testServer(t, nil)
-	_, err := store.DB().ExecContext(ctx, `INSERT INTO capture_messages
+	_, err := store.DB().ExecContext(ctx, `INSERT INTO conversation
 		(id,kind,project_id,dataset_id,session_id,message_id,created_at,updated_at,status,archive_state,payload_json,extract_result_unknown,extract_batch_id,
 		 extract_attempt_id,extract_attempts,extract_target,extract_work_phase)
 		VALUES('legacy','capture_qa','p','ds','s','legacy','2026-11-29','2026-11-29','succeeded','available','{"content":{"question":"q","answer":"a"}}',1,'old-batch','old-attempt',1,'session','engine_started'),
@@ -682,7 +682,7 @@ func TestInboxDeliveryTimeoutReportsArchiveEvidence(t *testing.T) {
 		t.Fatalf("archived delivery failure = %+v", failure)
 	}
 
-	_, err = store.DB().ExecContext(ctx, "UPDATE capture_messages SET archive_state='legacy_missing' WHERE id=?", failure.ID)
+	_, err = store.DB().ExecContext(ctx, "UPDATE conversation SET archive_state='legacy_missing' WHERE id=?", failure.ID)
 	must(t, err)
 	stats, err = s.Inbox().Summary(ctx, "p")
 	must(t, err)

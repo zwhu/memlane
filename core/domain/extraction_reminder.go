@@ -1,0 +1,110 @@
+package domain
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/base64"
+	"encoding/hex"
+	"io"
+	"strconv"
+	"strings"
+)
+
+type ExtractionReminder struct {
+	Fingerprint string `json:"fingerprint"`
+	Count       int    `json:"count"`
+	Interrupted int    `json:"interrupted"`
+	Archived    int    `json:"archived"`
+}
+
+const extractionReminderScope = `project_id=? AND extract_result_unknown<>0 AND ` + captureWorkAllowed
+const extractionReminderBound = ` AND (extract_work_phase_at,message_row_id)<=(?,?)`
+
+type extractionReminderBoundary struct {
+	phaseAt string
+	rowID   int64
+}
+
+func (b extractionReminderBoundary) fingerprint(sum []byte) string {
+	return base64.RawURLEncoding.EncodeToString([]byte(b.phaseAt)) + "." + strconv.FormatInt(b.rowID, 10) + "." + hex.EncodeToString(sum)
+}
+
+func parseExtractionReminderBoundary(fingerprint string) (extractionReminderBoundary, error) {
+	phaseAt, rest, _ := strings.Cut(fingerprint, ".")
+	row, sum, ok := strings.Cut(rest, ".")
+	if !ok {
+		return extractionReminderBoundary{}, ErrInvalidArgument
+	}
+	at, phaseErr := base64.RawURLEncoding.DecodeString(phaseAt)
+	id, idErr := strconv.ParseInt(row, 10, 64)
+	hash, sumErr := hex.DecodeString(sum)
+	if phaseErr != nil || idErr != nil || id <= 0 || sumErr != nil || len(hash) != sha256.Size {
+		return extractionReminderBoundary{}, ErrInvalidArgument
+	}
+	return extractionReminderBoundary{phaseAt: string(at), rowID: id}, nil
+}
+
+func readExtractionReminder(ctx context.Context, db sqlReader, projectID string, bound extractionReminderBoundary, fingerprint string) (*ExtractionReminder, error) {
+	// The runner uses different messages for contact failures, body read errors
+	// and invalid responses. Only a contact failure after dispatch proves this cause.
+	where := extractionReminderScope + ` AND extract_reminder_ignored_at=''`
+	args := []any{projectID}
+	if fingerprint != "" {
+		// Include members already dismissed by this exact request so a retry
+		// can distinguish an applied dismissal from a replaced attempt.
+		where = extractionReminderScope + ` AND (extract_reminder_ignored_at='' OR extract_reminder_ignored_fingerprint=?)` + extractionReminderBound
+		args = append(args, fingerprint, bound.phaseAt, bound.rowID)
+	}
+	rows, err := db.QueryContext(ctx, `SELECT json_array(message_row_id,id,capture_key,dataset_id,
+		extract_batch_id,extract_attempt_id,extract_work_phase_at), extract_work_phase_at,message_row_id,archive_state='available',
+		extract_dispatched_at<>'' AND extract_error='extraction result unconfirmed'||char(10)||'unavailable: contact engine runner'
+		FROM capture_messages WHERE `+where+` ORDER BY extract_work_phase_at,message_row_id`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	hash := sha256.New()
+	_, _ = io.WriteString(hash, projectID)
+	var reminder ExtractionReminder
+	var last extractionReminderBoundary
+	for rows.Next() {
+		var key string
+		var archived, interrupted int
+		if err := rows.Scan(&key, &last.phaseAt, &last.rowID, &archived, &interrupted); err != nil {
+			return nil, err
+		}
+		_, _ = io.WriteString(hash, "\n"+key)
+		reminder.Count++
+		reminder.Interrupted += interrupted
+		reminder.Archived += archived
+	}
+	if err := rows.Err(); err != nil || reminder.Count == 0 {
+		return nil, err
+	}
+	reminder.Fingerprint = last.fingerprint(hash.Sum(nil))
+	return &reminder, nil
+}
+
+func (s *Store) ReadExtractionReminder(ctx context.Context, projectID string) (*ExtractionReminder, error) {
+	return readExtractionReminder(ctx, s.db, projectID, extractionReminderBoundary{}, "")
+}
+
+func (s *Store) DismissExtractionReminder(ctx context.Context, projectID, fingerprint string) error {
+	bound, err := parseExtractionReminderBoundary(fingerprint)
+	if err != nil {
+		return err
+	}
+	return s.WithTx(ctx, func(tx *sql.Tx) error {
+		reminder, err := readExtractionReminder(ctx, tx, projectID, bound, fingerprint)
+		if err != nil {
+			return err
+		}
+		if reminder == nil || reminder.Fingerprint != fingerprint {
+			return ErrConflict
+		}
+		return execSQL(ctx, tx, `UPDATE conversation SET extract_reminder_ignored_at=?,extract_reminder_ignored_fingerprint=?
+			WHERE record_kind='message' AND `+extractionReminderScope+` AND extract_reminder_ignored_at=''`+extractionReminderBound,
+			NowUTCMicro(), fingerprint, projectID, bound.phaseAt, bound.rowID)
+	})
+}

@@ -2383,7 +2383,7 @@ func TestInboxGate1And2MultiSessionBurstAndRestartConvergence(t *testing.T) {
 	}
 	// Age gate-sess-01 beyond SessionFlushAgingThreshold so anti-starvation promotes it ahead of younger sessions.
 	agedAt := domain.FormatUTCMicro(time.Now().UTC().Add(-20 * time.Minute))
-	_, err := store.DB().ExecContext(ctx, `UPDATE capture_messages SET extract_first_queued_at=? WHERE session_id='gate-sess-01'`, agedAt)
+	_, err := store.DB().ExecContext(ctx, `UPDATE conversation SET extract_first_queued_at=? WHERE session_id='gate-sess-01'`, agedAt)
 	must(t, err)
 
 	runCtx, runCancel := context.WithCancel(ctx)
