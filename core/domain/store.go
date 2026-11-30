@@ -12,7 +12,7 @@ import (
 	"modernc.org/sqlite"
 )
 
-const SchemaVersion = 14
+const SchemaVersion = 15
 const utcNSLayout = "2006-01-02T15:04:05.000000000Z"
 const utcMicroLayout = "2006-01-02T15:04:05.000000+00:00"
 
@@ -38,7 +38,7 @@ CREATE TABLE IF NOT EXISTS schema_meta (
 `
 
 const schemaDDL = schemaMetaDDL + registryDDL + provenanceDDL + recallDDL +
-	captureMessagesDDL + driftDDL + generationDDL + profilesToolgraphDDL + catalogDDL + captureFilterDDL
+	captureMessagesDDL + generationDDL + profilesToolgraphDDL + catalogDDL + captureFilterDDL + operationsHistoryDDL
 
 func OpenStore(path string) (*Store, error) {
 	db, err := OpenPrivateSQLite(path)
@@ -95,6 +95,14 @@ func OpenStore(path string) (*Store, error) {
 		}
 		if version > 0 && version < 14 {
 			if err := migrateCatalogStates(ctx, tx); err != nil {
+				return err
+			}
+		}
+		if version > 0 && version < 15 {
+			if err := execSQL(ctx, tx, retiredHistorySourceDDL); err != nil {
+				return err
+			}
+			if err := archiveRetiredHistory(ctx, tx); err != nil {
 				return err
 			}
 		}
@@ -308,10 +316,4 @@ CREATE TABLE IF NOT EXISTS removed_session_owners (
  PRIMARY KEY(dataset_id, session_id)
 );
 CREATE INDEX IF NOT EXISTS idx_removed_session_owners_session ON removed_session_owners(session_id);
-CREATE TABLE IF NOT EXISTS registry_connection_operations (
- operation_id TEXT PRIMARY KEY, payload_json TEXT NOT NULL, updated_at REAL NOT NULL
-);
-CREATE TABLE IF NOT EXISTS registry_connection_receipts (
- agent_id TEXT PRIMARY KEY, payload_json TEXT NOT NULL, updated_at REAL NOT NULL
-);
 `

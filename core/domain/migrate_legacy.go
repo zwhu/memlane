@@ -354,8 +354,14 @@ func buildLegacyTarget(r *MigrationReport, tmp string) error {
 	}
 	ctx := context.Background()
 	err = store.WithTx(ctx, func(tx *sql.Tx) error {
+		if err := stageRetiredHistoryImport(ctx, tx); err != nil {
+			return err
+		}
 		m := legacyImport{tx: tx, dir: r.BackupDir, readDir: readDir, counts: make(map[string]int)}
 		if err := m.run(); err != nil {
+			return err
+		}
+		if err := archiveRetiredHistory(ctx, tx); err != nil {
 			return err
 		}
 		r.Counts, err = m.verify()
@@ -384,6 +390,9 @@ func (m *legacyImport) verify() (map[string]TableCounts, error) {
 		}
 		if name == "capture_receipts" {
 			query = "SELECT COUNT(*) FROM capture_messages WHERE receipt_status<>''"
+		}
+		if historyQuery := retiredHistoryCountSQL(name); historyQuery != "" {
+			query = historyQuery
 		}
 		var count int
 		if err := m.tx.QueryRow(query).Scan(&count); err != nil {

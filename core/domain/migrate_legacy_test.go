@@ -230,9 +230,9 @@ func TestImportLegacyDailyStore(t *testing.T) {
 		{`SELECT project_id FROM session_bindings WHERE session_key='sqlite'`, "db-newer"},
 		{`SELECT project_id FROM session_bindings WHERE session_key='json'`, "json-newer"},
 		{`SELECT updated_at FROM session_bindings WHERE session_key='equal'`, "200"},
-		{`SELECT json_extract(payload_json,'$.which') FROM registry_connection_operations WHERE operation_id='op'`, "json"},
-		{`SELECT json_extract(payload_json,'$.which') FROM registry_connection_operations WHERE operation_id='op-ts'`, "db"},
-		{`SELECT json_extract(payload_json,'$.which') FROM registry_connection_receipts WHERE agent_id='agent'`, "db"},
+		{`SELECT json_extract(op_details_json->>'$.payload_json','$.which') FROM operations WHERE kind='legacy_history' AND namespace='registry_connection_operations' AND operation_id=json_array('op')`, "json"},
+		{`SELECT json_extract(op_details_json->>'$.payload_json','$.which') FROM operations WHERE kind='legacy_history' AND namespace='registry_connection_operations' AND operation_id=json_array('op-ts')`, "db"},
+		{`SELECT json_extract(op_details_json->>'$.payload_json','$.which') FROM operations WHERE kind='legacy_history' AND namespace='registry_connection_receipts' AND operation_id=json_array('agent')`, "db"},
 		{`SELECT auto_capture || ':' || auto_capture_version FROM projects WHERE id='p'`, "1:1"},
 		{`SELECT auto_capture || ':' || auto_capture_version FROM projects WHERE id='off'`, "0:4"},
 		{`SELECT retired_at || ':' || json_extract(extra_json,'$.project_policies.p') FROM agents WHERE id='old'`, "123:read"},
@@ -251,7 +251,7 @@ func TestImportLegacyDailyStore(t *testing.T) {
 		{`SELECT document_data_id || ':' || previous_data_id || ':' || json_extract(progress_json,'$.phase') FROM user_profiles`, "new:old:saved"},
 		{`SELECT exit_code || ':' || failure_reason || ':' || json_extract(extra_json,'$.extra') FROM user_profile_attempts`, "0:x:5"},
 		{`SELECT json_extract(payload_json,'$.result.count') FROM tool_graph_jobs WHERE scope='control'`, "3"},
-		{`SELECT persisted_max_seq FROM tool_graph_watermarks WHERE user_id='u' AND session_id='s'`, "4"},
+		{`SELECT op_details_json->>'$.persisted_max_seq' FROM operations WHERE kind='legacy_history' AND namespace='tool_graph_watermarks' AND operation_id=json_array('u','s')`, "4"},
 	} {
 		var got string
 		must(t, db.QueryRow(check.query).Scan(&got))
@@ -339,7 +339,7 @@ func legacySQLiteHarness(t *testing.T, dir string) {
 			INSERT INTO recall_doc_counts VALUES('d','doc',1,1,0,NULL,9);
 			INSERT INTO recall_query_stats VALUES('automatic',2,1,1,1,NULL);`},
 		{"capture-receipts.sqlite3", captureDDL, `INSERT INTO capture_receipts VALUES('capture','u','d','s','m','digest','qa',NULL,NULL,'pending','when');`},
-		{"session-drift.sqlite3", driftDDL,
+		{"session-drift.sqlite3", retiredDriftDDL,
 			`INSERT INTO session_project_hits VALUES('d','s','p',1,2,3,'when');
 			INSERT INTO session_drift_seen VALUES('d','s','m','when');
 			INSERT INTO session_drift_disposition VALUES('d','s','dismissed','p','when');`},

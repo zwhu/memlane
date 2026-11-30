@@ -211,8 +211,6 @@ func TestClearCatalogProjection(t *testing.T) {
 		INSERT INTO project_acl_overrides(target_kind,target_id,agent_id) VALUES('project','p','a');
 		INSERT INTO common_config(singleton,id,name) VALUES(1,'c','common');
 		INSERT INTO session_bindings VALUES('s','p',1);
-		INSERT INTO registry_connection_operations VALUES('op','{}',0);
-		INSERT INTO registry_connection_receipts VALUES('a','{}',0);
 		INSERT INTO keyed_provenance VALUES('d','lesson','key','2026-01-01','session_date','');
 		INSERT INTO document_provenance VALUES('d','doc','lesson','key','2026-01-01','session_date','[]','',1);
 		INSERT INTO recall_events VALUES('a','e','explicit','','hash');
@@ -222,17 +220,15 @@ func TestClearCatalogProjection(t *testing.T) {
 		INSERT INTO capture_messages(id,project_id,dataset_id,agent_id,session_id,message_id,kind,status,
 			capture_key,user_id,payload_sha256,receipt_status,created_at,updated_at)
 			VALUES('in','p','d','a','s','m','qa','pending','key','u','sha','pending','','');
-		INSERT INTO session_project_hits(bound_dataset_id,session_id,target_project_id,updated_at) VALUES('d','s','p','');
 		INSERT INTO removed_session_owners(dataset_id,session_id,removed_at) VALUES('d-removed','s-removed','');
-		INSERT INTO session_drift_seen VALUES('d','s','m','');
-		INSERT INTO session_drift_disposition VALUES('d','s','dismissed','p','');
 		INSERT INTO generation_profiles(profile_id,revision,digest,mode,model,created_at) VALUES('gp',1,'digest','provider','model','');
 		INSERT INTO generation_validations(operation_id,digest,status,updated_at) VALUES('v','digest','passed','');
 		INSERT INTO generation_handoffs(operation_id) VALUES('h');
 		INSERT INTO user_profiles(instance_id) VALUES('source');
 		INSERT INTO user_profile_attempts(operation_id) VALUES('attempt');
 		INSERT INTO tool_graph_jobs(scope,operation_id) VALUES('control','op');
-		INSERT INTO tool_graph_watermarks(user_id,session_id) VALUES('u','s');`)
+		INSERT INTO operations(kind,namespace,operation_id,op_details_json)
+			VALUES('legacy_history','registry_connection_operations','["op"]','{}');`)
 	must(t, err)
 	must(t, s.UpsertSessionRelation(ctx, SessionRelation{DatasetID: "d", SessionID: "child", ParentSessionID: "parent", SubagentRole: "worker"}))
 	_, err = s.RecordCaptureFilterEvent(ctx, CaptureFilterEvent{ProjectID: "p", Rule: "*.key"})
@@ -301,34 +297,6 @@ func TestRecallMaterialization(t *testing.T) {
 	}
 }
 
-func TestSessionDrift(t *testing.T) {
-	s := newTestStore(t)
-	ctx := context.Background()
-	input := []DriftHitDelta{{TargetProjectID: "target", ReadCount: 2, WriteCount: 3, CommandCount: 1}}
-	for _, message := range []string{" m ", "m", "other"} {
-		got, err := s.RecordSessionDriftHits(ctx, "dataset", "session", message, input)
-		must(t, err)
-		if got != (message != "m") {
-			t.Fatalf("unexpected drift dedup for %q: %v", message, got)
-		}
-	}
-	hits, err := s.ListSessionDriftHits(ctx, "dataset", "session")
-	must(t, err)
-	if len(hits) != 1 || hits[0].ReadCount != 4 || hits[0].WriteCount != 6 || hits[0].CommandCount != 2 {
-		t.Fatalf("drift hits: %+v", hits)
-	}
-	_, err = s.GetSessionDriftDisposition(ctx, "dataset", "session")
-	wantError(t, err, ErrNotFound)
-	must(t, s.DismissSessionDrift(ctx, "dataset", "session", "target"))
-	disposition, err := s.GetSessionDriftDisposition(ctx, "dataset", "session")
-	must(t, err)
-	if disposition.Status != "dismissed" || disposition.TargetProjectID != "target" {
-		t.Fatalf("drift disposition: %+v", disposition)
-	}
-	_, err = s.GetSessionDriftDisposition(ctx, "other-dataset", "session")
-	wantError(t, err, ErrNotFound)
-}
-
 func TestUserProfilesAndToolGraph(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()
@@ -381,23 +349,6 @@ func TestUserProfilesAndToolGraph(t *testing.T) {
 	_, err = s.GetToolGraphJob(ctx, "service", "op")
 	must(t, err)
 
-	for _, user := range []string{"one", "two"} {
-		must(t, s.UpsertToolGraphWatermark(ctx, ToolGraphWatermark{UserID: user, SessionID: "s", Count: 2, MinSeq: 1, MaxSeq: 3, PersistedMaxSeq: 2}))
-	}
-	must(t, s.UpsertToolGraphWatermark(ctx, ToolGraphWatermark{UserID: "one", SessionID: "s", Count: 3, MinSeq: 1, MaxSeq: 4, PersistedMaxSeq: 3}))
-	watermarks, err := s.ListToolGraphWatermarks(ctx, "one")
-	must(t, err)
-	if len(watermarks) != 1 || watermarks[0].Count != 3 || watermarks[0].PersistedMaxSeq != 3 {
-		t.Fatalf("watermarks: %+v", watermarks)
-	}
-	must(t, s.DeleteToolGraphWatermark(ctx, "one", "s"))
-	_, err = s.GetToolGraphWatermark(ctx, "one", "s")
-	wantError(t, err, ErrNotFound)
-	wm, err := s.GetToolGraphWatermark(ctx, "two", "s")
-	must(t, err)
-	if wm.PersistedMaxSeq != 2 {
-		t.Fatalf("other user's watermark: %+v", wm)
-	}
 }
 
 func TestSessionRelationsCRUDMigrationAndProjectDelete(t *testing.T) {

@@ -32,11 +32,6 @@ CREATE TABLE IF NOT EXISTS tool_graph_jobs (
  started_at TEXT NOT NULL DEFAULT '', ended_at TEXT NOT NULL DEFAULT '', payload_json TEXT NOT NULL DEFAULT '{}',
  PRIMARY KEY(scope,operation_id)
 );
-CREATE TABLE IF NOT EXISTS tool_graph_watermarks (
- user_id TEXT NOT NULL, session_id TEXT NOT NULL, count INTEGER NOT NULL DEFAULT 0, min_seq INTEGER NOT NULL DEFAULT 0,
- max_seq INTEGER NOT NULL DEFAULT 0, persisted_max_seq INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL DEFAULT '',
- PRIMARY KEY(user_id,session_id)
-);
 `
 
 type DocumentRef struct{ DatasetID, DataID string }
@@ -201,50 +196,5 @@ func (s *Store) ListToolGraphJobs(ctx context.Context, scope string) ([]ToolGrap
 func (s *Store) DeleteToolGraphJob(ctx context.Context, scope string, operationID string) error {
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
 		return requireAffected(tx.ExecContext(ctx, `DELETE FROM tool_graph_jobs`+` WHERE scope=? AND operation_id=?`, scope, operationID))
-	})
-}
-
-type ToolGraphWatermark struct {
-	UserID          string
-	SessionID       string
-	Count           int
-	MinSeq          int64
-	MaxSeq          int64
-	PersistedMaxSeq int64
-	UpdatedAt       string
-}
-
-const toolGraphWatermarkColumns = `user_id, session_id, count, min_seq, max_seq, persisted_max_seq, updated_at`
-
-func scanToolGraphWatermark(row scanner) (ToolGraphWatermark, error) {
-	var p ToolGraphWatermark
-	err := row.Scan(&p.UserID, &p.SessionID, &p.Count, &p.MinSeq, &p.MaxSeq, &p.PersistedMaxSeq, &p.UpdatedAt)
-	return p, rowError(err)
-}
-
-func (s *Store) UpsertToolGraphWatermark(ctx context.Context, p ToolGraphWatermark) error {
-	if err := requireIDs(p.UserID, p.SessionID); err != nil {
-		return err
-	}
-	return s.WithTx(ctx, func(tx *sql.Tx) error {
-		return execSQL(ctx, tx, `INSERT INTO tool_graph_watermarks (`+toolGraphWatermarkColumns+`)
-			VALUES(?,?,?,?,?,?,?) ON CONFLICT(user_id,session_id) DO UPDATE SET
-			count=excluded.count, min_seq=excluded.min_seq, max_seq=excluded.max_seq,
-			persisted_max_seq=excluded.persisted_max_seq, updated_at=excluded.updated_at`,
-			p.UserID, p.SessionID, p.Count, p.MinSeq, p.MaxSeq, p.PersistedMaxSeq, p.UpdatedAt)
-	})
-}
-
-func (s *Store) GetToolGraphWatermark(ctx context.Context, userID string, sessionID string) (ToolGraphWatermark, error) {
-	return scanToolGraphWatermark(s.db.QueryRowContext(ctx, `SELECT `+toolGraphWatermarkColumns+` FROM tool_graph_watermarks`+` WHERE user_id=? AND session_id=?`, userID, sessionID))
-}
-
-func (s *Store) ListToolGraphWatermarks(ctx context.Context, userID string) ([]ToolGraphWatermark, error) {
-	return queryList(ctx, s.db, scanToolGraphWatermark, `SELECT `+toolGraphWatermarkColumns+` FROM tool_graph_watermarks WHERE (?='' OR user_id=?) ORDER BY user_id,session_id`, userID, userID)
-}
-
-func (s *Store) DeleteToolGraphWatermark(ctx context.Context, userID string, sessionID string) error {
-	return s.WithTx(ctx, func(tx *sql.Tx) error {
-		return requireAffected(tx.ExecContext(ctx, `DELETE FROM tool_graph_watermarks`+` WHERE user_id=? AND session_id=?`, userID, sessionID))
 	})
 }
