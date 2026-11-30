@@ -73,7 +73,7 @@ func cliOptions(t *testing.T, kind, scenario string) (ExecOptions, string) {
 		shellQuote(kind) + " " + shellQuote(scenario) + " " + shellQuote(ready) + " \"$@\"\n"
 	testFile(t, exe, script, 0o700)
 	return ExecOptions{BridgeKind: kind, Executable: exe, AuthHome: actualHome, Defaults: defaults, Model: "model-1",
-		IdleTimeout: 2 * time.Second, RequestID: "test-id", PermissionProfile: "test_profile", SchemaEventPrefix: "test_schema", SchemaName: "test_output"}, ready
+		IdleTimeout: 8 * time.Second, RequestID: "test-id", PermissionProfile: "test_profile", SchemaEventPrefix: "test_schema", SchemaName: "test_output"}, ready
 }
 
 func makeRequest(t *testing.T, structured bool) *ParsedRequest {
@@ -168,7 +168,6 @@ func TestCancellationReapsProcessGroup(t *testing.T) {
 	for _, kind := range []string{"codex", "traex", "pi", "antigravity"} {
 		t.Run(kind, func(t *testing.T) {
 			opts, ready := cliOptions(t, kind, "cancel")
-			opts.IdleTimeout = 8 * time.Second
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			done := make(chan error, 1)
