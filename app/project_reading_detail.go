@@ -77,12 +77,13 @@ func (a *App) projectDetail(c *ui.Context, s *pane) {
 		}
 		bodyLoading := !i.BodyLoaded && i.Detail == nil && i.Preview == "" && i.Body == "" && s.Reading
 		bodyState := scrollKey + ":ready"
-		if bodyLoading {
+		previewOnly := a.kind == "知识" && i.Document != nil && !i.BodyLoaded && s.Reading
+		if bodyLoading || previewOnly {
 			bodyState = scrollKey + ":loading"
 		}
 		if a.motionRuns.docBodyKey != bodyState {
 			a.motionRuns.docBodyKey = bodyState
-			if !bodyLoading {
+			if !bodyLoading && !previewOnly {
 				a.motionRuns.docBodyFade++
 			}
 		}
@@ -106,7 +107,7 @@ func (a *App) projectDetail(c *ui.Context, s *pane) {
 
 		fadeKey := fmt.Sprintf("project-detail-body-%d", a.motionRuns.docBodyFade)
 		bodyHost := ui.Column(c.Key(fadeKey)).Grow(1).MinHeight(0).FillWidth()
-		if !bodyLoading {
+		if !bodyLoading && !previewOnly {
 			a.v4ContentFade(c, bodyHost, "detail-body", a.motionRuns.docBodyFade)
 		}
 		bodyHost.Children(func() {

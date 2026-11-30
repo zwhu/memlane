@@ -96,7 +96,6 @@ func (a *App) knowledgeCategoryCounts(s *pane) (int, map[string]int) {
 }
 
 func (a *App) reorderKnowledge(s *pane) {
-	a.motionRuns.projectList++
 	if s.Knowledge.V2Mode {
 		s.ListScroll.Y = 0
 		s.Knowledge.NextCursor = ""
@@ -105,6 +104,7 @@ func (a *App) reorderKnowledge(s *pane) {
 		a.loadKnowledgeFeed(s)
 		return
 	}
+	a.startKnowledgeListEntrance(s)
 	a.reorderKnowledgeRange(s, knowledgeBatch, true)
 }
 

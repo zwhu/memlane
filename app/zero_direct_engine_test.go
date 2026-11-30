@@ -817,7 +817,10 @@ func TestR3ReviewConvergenceFixes(t *testing.T) {
 		s := a.state()
 		doc := Document{ID: "k-zero", Dataset: "ds", Name: "zero.md"}
 		a.selectItem(s, Item{ID: "k-zero", Dataset: "ds", Kind: "知识", Document: &doc})
-		drainReading(t, updates, func() bool { return !s.Reading })
+		// The selected body may be published while its recall request is still in flight.
+		drainReading(t, updates, func() bool {
+			return !s.Reading && s.Selected != nil && s.Selected.RecallStats != nil
+		})
 		if s.Selected == nil || s.Selected.RecallStats == nil || s.Selected.RecallStats.Count != 0 {
 			t.Fatalf("expected valid zero RecallStats on empty ledger, got %+v", s.Selected)
 		}

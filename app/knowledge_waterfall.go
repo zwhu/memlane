@@ -21,8 +21,15 @@ const (
 
 // Only presentation metadata is retained beyond the displayed batch. Bodies
 // remain process-local and use the existing shared, four-slot reading scheduler.
+type knowledgeFeedQuery struct {
+	SortByRecalls          bool
+	Category, Agent, Event string
+}
+
 type knowledgeFeedState struct {
 	Initialized, Detail  bool
+	ListEnter            uint64
+	ListEnterAt          time.Time
 	Catalog              []Item
 	Columns              map[string]int
 	Measurements         map[string]knowledgeCardMeasurement
@@ -50,6 +57,7 @@ type knowledgeFeedState struct {
 	ServerCategoryCounts map[string]int
 	ServerBaseTotal      int
 	CatalogVersion       string
+	LoadedQuery          knowledgeFeedQuery
 	CatalogCheck         uint64
 	NewCatalogAvailable  bool
 	Appending            bool
@@ -118,7 +126,17 @@ type knowledgeCardMeasurement struct {
 var knowledgeQuote = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M3 13c0-6 3-9 8-10v4c-3 1-4 3-4 5h4v9H3zm12 0c0-6 3-9 8-10v4c-3 1-4 3-4 5h4v9h-8z"/></svg>`))
 var knowledgeSource = homeSVG(`<path d="m10 13 4-4M8 16l-2 2a4 4 0 0 1-6-6l5-5a4 4 0 0 1 6 0M16 8l2-2a4 4 0 0 1 6 6l-5 5a4 4 0 0 1-6 0" transform="translate(1 0) scale(.9)"/>`)
 
+func (a *App) startKnowledgeListEntrance(s *pane) {
+	a.motionRuns.projectList++
+	s.Knowledge.ListEnter = a.motionRuns.projectList
+	s.Knowledge.ListEnterAt = time.Now()
+}
+
 func (a *App) loadKnowledgeFeed(s *pane) {
+	a.requestKnowledgeFeed(s, false)
+}
+
+func (a *App) requestKnowledgeFeed(s *pane, keepCurrentRange bool) {
 	a.syncReadingIdentity()
 	p, ok := a.current()
 	update := a.Update
@@ -142,10 +160,10 @@ func (a *App) loadKnowledgeFeed(s *pane) {
 	s.Knowledge.RecallPending = 0
 	s.Knowledge.RecallChecked = nil
 	control, hasControl := a.accessClient()
-	sortByRecalls := s.Knowledge.SortByRecalls
-	categoryFilter := s.Knowledge.CategoryFilter
-	recallAgentID := s.Knowledge.RecallAgentID
-	recallEventID := s.Knowledge.RecallEventID
+	query := knowledgeFeedQuery{
+		SortByRecalls: s.Knowledge.SortByRecalls, Category: s.Knowledge.CategoryFilter,
+		Agent: s.Knowledge.RecallAgentID, Event: s.Knowledge.RecallEventID,
+	}
 	recallStartedAt := a.overviewState.V2RecallStartedAt
 	go func() {
 		defer cancel()
@@ -171,14 +189,14 @@ func (a *App) loadKnowledgeFeed(s *pane) {
 			return
 		}
 		sortParam := "date"
-		if sortByRecalls {
+		if query.SortByRecalls {
 			sortParam = "recall"
 		}
-		v2Resp, v2Err := control.listKnowledgePage(ctx, p.ID, sortParam, categoryFilter, recallAgentID, recallEventID, knowledgeBatch, v2KnowledgePageOpts{})
+		v2Resp, v2Err := control.listKnowledgePage(ctx, p.ID, sortParam, query.Category, query.Agent, query.Event, knowledgeBatch, v2KnowledgePageOpts{})
 		if v2Err == nil {
 			mapped := mapKnowledgePage(v2Resp.Items, recallStartedAt)
 			baseTotal := v2Resp.TotalFiltered
-			if categoryFilter != "" && len(v2Resp.CategoryCounts) > 0 {
+			if query.Category != "" && len(v2Resp.CategoryCounts) > 0 {
 				sum := 0
 				for _, cnt := range v2Resp.CategoryCounts {
 					sum += cnt
@@ -191,7 +209,20 @@ func (a *App) loadKnowledgeFeed(s *pane) {
 				}
 				s.Loading = false
 				s.Error = ""
+				// A warm revalidation of the same catalog keeps the loaded cursor
+				// range and its hydrated rows, including the current scroll position.
+				emptyProject := v2Resp.DatasetID == p.Dataset && len(mapped) == 0 && v2Resp.TotalFiltered == 0 &&
+					!v2Resp.HasMore && !v2Resp.HasPrev && !s.Locating && query.Category == "" && query.Agent == "" && query.Event == "" && len(s.Knowledge.RecallFilter) == 0
+				if emptyProject {
+					a.clearEmptyProjectReading(s)
+				}
+				if !emptyProject && keepCurrentRange && s.Loaded && s.Knowledge.V2Mode && query == s.Knowledge.LoadedQuery &&
+					v2Resp.CatalogVersion != "" && v2Resp.CatalogVersion == s.Knowledge.CatalogVersion {
+					a.ensureKnowledgeSelection(s)
+					return
+				}
 				s.Knowledge.V2Mode = true
+				s.Knowledge.LoadedQuery = query
 				s.Knowledge.NextCursor = v2Resp.NextCursor
 				s.Knowledge.PrevCursor = v2Resp.PrevCursor
 				s.Knowledge.HasPrev = v2Resp.HasPrev
@@ -205,19 +236,43 @@ func (a *App) loadKnowledgeFeed(s *pane) {
 				s.Knowledge.CountsError = ""
 				s.Knowledge.Catalog = nil
 				a.withdrawChangedReadingBody(s, mapped)
+				if !s.Loaded && len(s.Items) == 0 && len(mapped) > 0 {
+					a.startKnowledgeListEntrance(s)
+				}
 				s.Items = mapped
 				s.More = v2Resp.HasMore
 				s.Loaded = true
 				a.syncProjectCatalogVersion(p.ID, p.Dataset, v2Resp.CatalogVersion)
+				a.ensureKnowledgeSelection(s)
 				a.hydrateKnowledgeCards(s)
-				if s.Selected == nil && len(s.Items) > 0 && !s.Locating {
-					a.selectReadingItem(s, s.Items[0], false)
-				}
 			})
 			return
 		}
 		failClosed(v2Err)
 	}()
+}
+
+func (a *App) clearEmptyProjectReading(s *pane) {
+	if s.readCancel != nil {
+		s.readCancel()
+		s.readCancel = nil
+	}
+	s.readRequest++
+	s.Selected, s.HomeAnchor, s.History, s.SourcePage, s.SourceReturn = nil, nil, nil, nil, nil
+	s.Reading, s.ReadingSource, s.Knowledge.Detail = false, false, false
+	a.projectUI.InfoOpen = false
+}
+
+func (a *App) ensureKnowledgeSelection(s *pane) {
+	if s.Locating {
+		return
+	}
+	if s.Selected == nil && len(s.Items) > 0 {
+		a.selectReadingItem(s, s.Items[0], false)
+	} else if s.Selected != nil && s.Selected.Document != nil && !s.Selected.BodyLoaded && !s.Reading {
+		// Leaving the project cancels its reader. Resume that selection on return.
+		a.selectReadingItem(s, *s.Selected, false)
+	}
 }
 
 func mapKnowledgePage(rows []v2KnowledgeItem, recallStartedAt string) []Item {

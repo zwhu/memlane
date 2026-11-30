@@ -45,6 +45,10 @@ func (a *App) selectReadingItem(s *pane, i Item, human bool) {
 	client, titles := a.Client, a.titles
 	control, hasControl := a.accessClient()
 	revision := a.readingRevisions[i.Key()]
+	valid := func() bool {
+		return epoch == a.epoch && authEpoch == a.authEpoch && request == s.readRequest &&
+			revision == a.readingRevisions[i.Key()] && a.syncReadingIdentity()
+	}
 	go func() {
 		defer cancel()
 		var result Item
@@ -66,16 +70,11 @@ func (a *App) selectReadingItem(s *pane, i Item, human bool) {
 		} else {
 			result, err = client.read(ctx, i)
 		}
-		if err == nil && result.Kind == "知识" && hasControl {
-			statsCtx, statsCancel := context.WithTimeout(ctx, 2*time.Second)
-			result.RecallStats, _ = control.knowledgeRecall(statsCtx, result)
-			statsCancel()
+		if result.RecallStats == nil {
+			result.RecallStats = i.RecallStats
 		}
 		a.Update(func() {
-			if epoch != a.epoch || authEpoch != a.authEpoch || request != s.readRequest || revision != a.readingRevisions[i.Key()] {
-				return
-			}
-			if !a.syncReadingIdentity() {
+			if !valid() {
 				return
 			}
 			s.Reading = false
@@ -117,6 +116,20 @@ func (a *App) selectReadingItem(s *pane, i Item, human bool) {
 				}
 			}
 		})
+		// The catalog already supplies available recall counts. Revalidate them
+		// independently so a slow stats request cannot hold back readable text.
+		if err == nil && result.Kind == "知识" && hasControl {
+			statsCtx, statsCancel := context.WithTimeout(ctx, 2*time.Second)
+			stats, statsErr := control.knowledgeRecall(statsCtx, result)
+			statsCancel()
+			if statsErr == nil {
+				a.Update(func() {
+					if valid() && s.Selected != nil && s.Selected.Key() == result.Key() {
+						s.Selected.RecallStats = stats
+					}
+				})
+			}
+		}
 	}()
 }
 func (a *App) source(s *pane) {

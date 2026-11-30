@@ -14,8 +14,8 @@ import (
 var errOfficialCodeActive = errors.New("official code index already active")
 
 type codeActivityState struct {
-	Active                                       bool
-	Status, Run                                  string
+	Active                                          bool
+	Status, Run                                     string
 	LatestCreatedAt, LatestStartedAt, LatestEndedAt string
 }
 

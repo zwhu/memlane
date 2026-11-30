@@ -97,7 +97,6 @@ type App struct {
 	updateCheck           updateCheckState
 
 	motionRuns struct {
-		projectPage  uint64
 		projectList  uint64
 		rawPage      uint64
 		rawList      uint64

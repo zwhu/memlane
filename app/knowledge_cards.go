@@ -54,7 +54,7 @@ func (a *App) hydrateKnowledgeCards(s *pane) {
 						} else {
 							s.Items[idx].Body, s.Items[idx].BodyLoaded, s.Items[idx].BodyTruncated, s.Items[idx].ReadingState = result.Body, true, result.BodyTruncated, "ready"
 						}
-						if s.Selected != nil && s.Selected.Key() == i.Key() && !s.Selected.BodyLoaded {
+						if s.Selected != nil && s.Selected.Key() == i.Key() && !s.Selected.BodyLoaded && !s.Reading {
 							updated := result
 							s.Selected = &updated
 						}

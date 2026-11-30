@@ -195,8 +195,8 @@ func (a *App) locateOverviewItem(s *pane, item Item) {
 			if !preservePosition || previousOffset != 0 {
 				s.RevealItem = found.Key()
 			}
-			if !wasLoaded {
-				a.motionRuns.projectList++
+			if !common && !wasLoaded {
+				a.startKnowledgeListEntrance(s)
 			}
 			if !common {
 				a.hydrateKnowledgeCards(s)

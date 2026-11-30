@@ -27,6 +27,7 @@ func (a *App) switchProjectKind(kind string) {
 	if old.readCancel != nil {
 		old.readCancel()
 	}
+	old.Knowledge.ListEnter = 0
 	old.Loading = false
 	old.Reading = false
 	a.epoch++
@@ -42,14 +43,7 @@ func (a *App) switchProjectKind(kind string) {
 	// Each filter keeps its reading position, but its metadata snapshot can be
 	// older than another filter's. Revalidate on entry while retaining content.
 	if kind == "知识" {
-		if n.Loaded && len(n.Items) > 0 {
-			a.motionRuns.projectPage++
-			a.motionRuns.projectList++
-		} else {
-			a.motionRuns.projectPage = 0
-			a.motionRuns.projectList = 0
-		}
-		a.loadKnowledgeFeed(n)
+		a.requestKnowledgeFeed(n, true)
 		return
 	}
 	if isRawRecordKind(kind) {

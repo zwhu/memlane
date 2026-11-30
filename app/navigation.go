@@ -40,9 +40,6 @@ func (a *App) navigateKind(page string, index int, kind string) {
 		a.enterOverview()
 		a.overviewPageController().StartEntrance(false)
 	}
-	if page == "知识" {
-		a.motionRuns.projectPage++
-	}
 	a.cancelRecentTitles()
 	a.epoch++
 	a.cancelGraphLoad()
@@ -53,6 +50,7 @@ func (a *App) navigateKind(page string, index int, kind string) {
 		p.Knowledge.RecallEventID = ""
 		p.Knowledge.CategoryFilter = ""
 		p.Knowledge.Detail = false
+		p.Knowledge.ListEnter = 0
 		p.HomeAnchor, p.Locating, p.RevealItem = nil, false, ""
 		a.cancelTitles(p)
 		if p.readCancel != nil {
@@ -115,14 +113,7 @@ func (a *App) navigateKind(page string, index int, kind string) {
 	if page != "总览" && page != "设置" && page != "图谱" && page != "用户画像" && !(page == "知识" && a.kind == "管理") {
 		s := a.state()
 		if page == "知识" && a.kind == "知识" {
-			if s.Loaded && len(s.Items) > 0 {
-				a.motionRuns.projectList++
-			} else {
-				// Avoid a second staggered bounce when items load asynchronously
-				// after knowledge-list-body has already completed Page Rise.
-				a.motionRuns.projectList = 0
-			}
-			a.loadKnowledgeFeed(s)
+			a.requestKnowledgeFeed(s, true)
 		} else {
 			if page == "知识" && a.kind != "知识" && a.kind != "管理" {
 				if s.Loaded && len(s.Items) > 0 {

@@ -87,7 +87,7 @@
 ### 新项目记忆冷启动交互效果优化（2026-11-21）
 
 - **来源**：2026-11-21 用户反馈「冷启动新的项目记忆的时候，那个交互效果非常突兀」。
-- [ ] 排查并优化冷启动首次进入尚未加载的项目「记忆」页（`!s.Loaded`）时 `Page Rise`、骨架占位、首批预热渲染与 `Stagger Cascade` 入场、以及右侧阅读区空态/首条选中过渡之间的衔接，在浅色与深色两套外观下实窗验收。
+- [x] **项目记忆页首次进入已修复。** 筛选栏保持固定，首批列表只入场一次，已选正文可先于召回统计显示；热返回后项目已空会撤下旧正文。已在 macOS 浅、深色原生窗口验收。[动效契约](../design/motion-implementation.md) · [入口回归](../../app/project_memory_entry_test.go)
 - **参考位置**：[app/app.go](../../app/app.go)、[app/reading/](../../app/reading/)、[motion_tokens.go](../../kit/ui/motion_tokens.go)、[MyGo 动效契约](../design/motion-implementation.md)。
 
 ### 向量 + 图谱 + 关系库混合检索升级（2026-11-26）
