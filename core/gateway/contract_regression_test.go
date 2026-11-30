@@ -594,17 +594,15 @@ func TestContractTimeoutClassificationSeparation(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("GET /api/projects/proj-to = %d", status)
 	}
-	failures := proj["inbox"].(map[string]any)["recent_failures"].([]any)
-	if len(failures) != 2 {
-		t.Fatalf("expected 2 failures (extract_timeout + engine_timeout), got: %+v", failures)
+	inbox := proj["inbox"].(map[string]any)
+	failures := inbox["recent_failures"].([]any)
+	if len(failures) != 1 || inbox["extraction_unconfirmed"] != float64(1) {
+		t.Fatalf("expected one delivery failure and one unconfirmed extraction, got: %+v", inbox)
 	}
 	byCode := map[string]string{}
 	for _, raw := range failures {
 		f := raw.(map[string]any)
 		byCode[f["error_code"].(string)] = f["summary"].(string)
-	}
-	if summary, ok := byCode["extract_timeout"]; !ok || !strings.Contains(summary, "记忆提炼超时") {
-		t.Fatalf("extract timeout misclassified: %+v", byCode)
 	}
 	if summary, ok := byCode["engine_timeout"]; !ok || strings.Contains(summary, "记忆提炼超时") || !strings.Contains(summary, "超时") {
 		t.Fatalf("ingest timeout misclassified: %+v", byCode)

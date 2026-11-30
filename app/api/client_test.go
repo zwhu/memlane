@@ -27,6 +27,33 @@ func testClient(t *testing.T, cfg Config) *Client {
 	return c
 }
 
+func TestProjectRetryActionsDoNotFallBackToLegacyCombinedRetry(t *testing.T) {
+	var combinedCalls int
+	legacy := http.NewServeMux()
+	legacy.HandleFunc("POST /api/projects/{id}/retry", func(w http.ResponseWriter, r *http.Request) {
+		combinedCalls++
+		fmt.Fprint(w, `{"project_id":"p","retried_count":1,"item_ids":["legacy"]}`)
+	})
+	server := httptest.NewServer(legacy)
+	defer server.Close()
+	client := testClient(t, Config{BaseURL: server.URL})
+	for _, action := range []func(context.Context, string) (RetryProjectResponse, error){
+		client.ReconcileProjectExtractions, client.RetryProjectFailures,
+	} {
+		_, err := action(context.Background(), "p")
+		var rejected *APIError
+		if !errors.As(err, &rejected) || rejected.Status != http.StatusNotFound {
+			t.Fatalf("unsupported action returned %v, want 404", err)
+		}
+	}
+	if combinedCalls != 0 {
+		t.Fatalf("new actions invoked the legacy combined retry %d times", combinedCalls)
+	}
+	if _, err := client.RetryProject(context.Background(), "p"); err != nil || combinedCalls != 1 {
+		t.Fatalf("legacy retry compatibility failed, calls=%d err=%v", combinedCalls, err)
+	}
+}
+
 func TestClientHeadersAndTokenFile(t *testing.T) {
 	const token = "management-test-token"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

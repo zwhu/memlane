@@ -26,13 +26,15 @@ type CaptureFilterEvent struct {
 }
 
 type InboxSummary struct {
-	Running               bool           `json:"running"`
-	Pending               int            `json:"pending"`
-	Processing            int            `json:"processing"`
-	Succeeded             int            `json:"succeeded"`
-	Failed                int            `json:"failed"`
-	RecentFailures        []InboxFailure `json:"recent_failures"`
-	ExtractionUnconfirmed int            `json:"extraction_unconfirmed,omitempty"`
+	Running                   bool           `json:"running"`
+	Pending                   int            `json:"pending"`
+	Processing                int            `json:"processing"`
+	Succeeded                 int            `json:"succeeded"`
+	Failed                    int            `json:"failed"`
+	RecentFailures            []InboxFailure `json:"recent_failures"`
+	ExtractionUnconfirmed     int            `json:"extraction_unconfirmed,omitempty"`
+	ExtractionChecked         int            `json:"extraction_checked,omitempty"`
+	ExtractionCheckedArchived int            `json:"extraction_checked_archived,omitempty"`
 
 	FilteredCount  int                  `json:"filtered_count,omitempty"`
 	RecentFiltered []CaptureFilterEvent `json:"recent_filtered,omitempty"`
@@ -192,6 +194,7 @@ type RetryProjectResponse struct {
 	ProjectID    string   `json:"project_id"`
 	RetriedCount int      `json:"retried_count"`
 	ItemIDs      []string `json:"item_ids"`
+	Partial      bool     `json:"partial,omitempty"`
 }
 
 type OverviewOptions struct {

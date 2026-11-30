@@ -9,25 +9,28 @@ import (
 )
 
 type ProjectQueueState struct {
-	InboxPending          int
-	InboxProcessing       int
-	InboxFailed           int
-	ExtractionUnconfirmed int
-	LastError             string
-	LastErrorAt           string
-	RecentFailures        []api.InboxFailure
-	CatalogPublishPending int
-	CatalogPublishFailed  int
-	CatalogPublishError   string
-	CatalogPublishErrorAt string
-	FilteredCount         int
-	RecentFiltered        []api.CaptureFilterEvent
-	ShowFailureTech       bool
-	ShowFilteredDetails   bool
-	inboxLoaded           bool
-	InboxRetryBusy        bool
-	InboxRetryError       string
-	inboxRevision         uint64
+	InboxPending              int
+	InboxProcessing           int
+	InboxFailed               int
+	ExtractionUnconfirmed     int
+	ExtractionChecked         int
+	ExtractionCheckedArchived int
+	LastError                 string
+	LastErrorAt               string
+	RecentFailures            []api.InboxFailure
+	CatalogPublishPending     int
+	CatalogPublishFailed      int
+	CatalogPublishError       string
+	CatalogPublishErrorAt     string
+	FilteredCount             int
+	RecentFiltered            []api.CaptureFilterEvent
+	ShowFailureTech           bool
+	ShowFilteredDetails       bool
+	inboxLoaded               bool
+	InboxRetryBusy            bool
+	InboxRetryError           string
+	ExtractionCheckError      string
+	inboxRevision             uint64
 
 	KnowledgeCatalogVersion string
 

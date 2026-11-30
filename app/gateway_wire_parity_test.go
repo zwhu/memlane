@@ -806,8 +806,9 @@ func TestGatewayWireParityProjectAndCommonACLMatrix(t *testing.T) {
 
 type timeoutRetryEngine struct {
 	wireEngine
-	ingestCalls  atomic.Int32
-	extractCalls atomic.Int32
+	ingestCalls   atomic.Int32
+	extractCalls  atomic.Int32
+	coverageCalls atomic.Int32
 }
 
 func (e *timeoutRetryEngine) Ingest(_ context.Context, _ engine.IngestRequest) (engine.IngestResult, error) {
@@ -832,6 +833,9 @@ func (e *timeoutRetryEngine) Extract(_ context.Context, req engine.ExtractReques
 }
 
 func (e *timeoutRetryEngine) ConfirmSessionEntryCoverage(_ context.Context, req engine.ExtractRequest) ([]string, error) {
+	if call := e.coverageCalls.Add(1); call == 1 || call == 3 {
+		return nil, &engine.EngineError{Code: "engine_timeout", Err: context.DeadlineExceeded}
+	}
 	return req.ExpectedEntryIDs, nil
 }
 
@@ -912,25 +916,48 @@ func TestGatewayWireParityInboxTimeoutAndRetryRecovery(t *testing.T) {
 		t.Fatalf("attempt 1 extractCalls = %d, want 1", got)
 	}
 
-	// Verify GET /api/projects/{id} reports extract_timeout with "超时" summary (NOT "提炼服务暂时无法连接").
+	// An interrupted extraction appears only in the unconfirmed section.
 	projFailed, err := apiClient.GetProject(ctx, projectID)
 	check(err)
-	if projFailed.Inbox.Failed != 0 || projFailed.Inbox.ExtractionUnconfirmed != 1 || len(projFailed.Inbox.RecentFailures) != 1 {
+	if projFailed.Inbox.Failed != 0 || projFailed.Inbox.ExtractionUnconfirmed != 1 || len(projFailed.Inbox.RecentFailures) != 0 {
 		t.Fatalf("expected one unconfirmed extraction, got %+v", projFailed.Inbox)
 	}
-	failure := projFailed.Inbox.RecentFailures[0]
-	if failure.ErrorCode != "extract_timeout" {
-		t.Fatalf("failure.ErrorCode = %q, want \"extract_timeout\"", failure.ErrorCode)
-	}
-	if !strings.Contains(failure.Summary, "超时") || strings.Contains(failure.Summary, "提炼服务暂时无法连接") {
-		t.Fatalf("failure.Summary = %q, want contains \"超时\" and NOT \"提炼服务暂时无法连接\"", failure.Summary)
-	}
 
-	// 3. Call real POST /api/projects/{id}/retry and process attempt 2.
-	retryResp, err := apiClient.RetryProject(ctx, projectID)
+	knownRetry, err := apiClient.RetryProjectFailures(ctx, projectID)
 	check(err)
-	if retryResp.RetriedCount != 1 {
-		t.Fatalf("POST /api/projects/%s/retry retried_count = %d, want 1", projectID, retryResp.RetriedCount)
+	if knownRetry.RetriedCount != 0 || eng.coverageCalls.Load() != 0 {
+		t.Fatalf("known failures retry ran a reconciliation: %+v", knownRetry)
+	}
+	_, err = apiClient.ReconcileProjectExtractions(ctx, projectID)
+	var rejected *api.APIError
+	if !errors.As(err, &rejected) || rejected.Status != http.StatusGatewayTimeout || rejected.Code != "engine_timeout" {
+		t.Fatalf("reconciliation timeout = %v, want gateway timeout", err)
+	}
+	stillUnknown, err := apiClient.GetProject(ctx, projectID)
+	check(err)
+	if stillUnknown.Inbox.ExtractionUnconfirmed != 1 || eng.extractCalls.Load() != 1 {
+		t.Fatalf("timeout changed the unconfirmed extraction or sent another request: %+v", stillUnknown.Inbox)
+	}
+	_, err = store.DB().ExecContext(ctx, `INSERT INTO capture_messages
+		(id,kind,project_id,dataset_id,session_id,message_id,created_at,updated_at,entry_id,receipt_updated_at,extract_result_unknown,
+		 extract_batch_id,extract_attempt_id,extract_target,extract_work_phase_at)
+		VALUES('next-unknown','capture_trace',?,'memlane-ds','another-session','next-message',?,?,'next-entry','',1,
+		       'next-batch','next-attempt','session','9999-01-01')`, projectID, domain.NowUTCMicro(), domain.NowUTCMicro())
+	check(err)
+	retryResp, err := apiClient.ReconcileProjectExtractions(ctx, projectID)
+	check(err)
+	if retryResp.RetriedCount != 1 || !retryResp.Partial {
+		t.Fatalf("partial reconciliation response = %+v", retryResp)
+	}
+	partialState, err := apiClient.GetProject(ctx, projectID)
+	check(err)
+	if partialState.Inbox.Succeeded != 1 || partialState.Inbox.ExtractionUnconfirmed != 1 {
+		t.Fatalf("partial reconciliation state = %+v", partialState.Inbox)
+	}
+	retryResp, err = apiClient.ReconcileProjectExtractions(ctx, projectID)
+	check(err)
+	if retryResp.RetriedCount != 1 || retryResp.Partial {
+		t.Fatalf("final reconciliation response = %+v", retryResp)
 	}
 
 	worked, err = server.Inbox().ProcessOnce(ctx)
@@ -942,7 +969,8 @@ func TestGatewayWireParityInboxTimeoutAndRetryRecovery(t *testing.T) {
 	// Verify GET /api/projects/{id} reports failed==0, succeeded==1, zero conflict, and ingestCalls==1.
 	projRecovered, err := apiClient.GetProject(ctx, projectID)
 	check(err)
-	if projRecovered.Inbox.Failed != 0 || projRecovered.Inbox.Succeeded != 1 || len(projRecovered.Inbox.RecentFailures) != 0 {
+	if projRecovered.Inbox.Failed != 0 || projRecovered.Inbox.Succeeded != 1 ||
+		projRecovered.Inbox.ExtractionUnconfirmed != 0 || len(projRecovered.Inbox.RecentFailures) != 0 {
 		t.Fatalf("unexpected inbox state after retry recovery: %+v", projRecovered.Inbox)
 	}
 	if strings.Contains(strings.ToLower(projRecovered.LastError), "conflict") || projRecovered.LastError != "" {

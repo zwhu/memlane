@@ -101,13 +101,15 @@ type inboxRun struct {
 }
 
 type InboxSummary struct {
-	Running               bool           `json:"running"`
-	Pending               int            `json:"pending"`
-	Processing            int            `json:"processing"`
-	Succeeded             int            `json:"succeeded"`
-	Failed                int            `json:"failed"`
-	RecentFailures        []InboxFailure `json:"recent_failures"`
-	ExtractionUnconfirmed int            `json:"extraction_unconfirmed,omitempty"`
+	Running                   bool           `json:"running"`
+	Pending                   int            `json:"pending"`
+	Processing                int            `json:"processing"`
+	Succeeded                 int            `json:"succeeded"`
+	Failed                    int            `json:"failed"`
+	RecentFailures            []InboxFailure `json:"recent_failures"`
+	ExtractionUnconfirmed     int            `json:"extraction_unconfirmed,omitempty"`
+	ExtractionChecked         int            `json:"extraction_checked,omitempty"`
+	ExtractionCheckedArchived int            `json:"extraction_checked_archived,omitempty"`
 
 	FilteredCount  int                      `json:"filtered_count,omitempty"`
 	RecentFiltered []CaptureFilterEventView `json:"recent_filtered,omitempty"`
@@ -1851,29 +1853,35 @@ func (w *InboxWorker) expectedDigest(ctx context.Context) (string, error) {
 	return profile.Digest, nil
 }
 
+var errRetryEngine = errors.New("project retry engine operation")
+
 func (w *InboxWorker) reconcileUnknownExtractions(ctx context.Context, projectID string) ([]string, error) {
 	reader, ok := w.cfg.Engine.(interface {
 		ConfirmSessionEntryCoverage(context.Context, engine.ExtractRequest) ([]string, error)
 	})
-	if !ok {
-		return nil, nil
-	}
 	items, err := w.cfg.Store.ListUnknownSessionExtractions(ctx, projectID)
 	if err != nil {
 		return nil, err
 	}
+	defer w.Notify()
 	var confirmed []string
 	var resultErr error
 	for _, item := range items {
-		entries, err := reader.ConfirmSessionEntryCoverage(ctx, engine.ExtractRequest{
-			Mode: engine.ExtractModeSessions, Scope: engine.Scope{DatasetID: item.DatasetID, UserID: item.UserID},
-			SessionIDs: []string{item.SessionID}, ExpectedEntryIDs: []string{item.EntryID},
-		})
-		if err != nil {
-			resultErr = errors.Join(resultErr, err)
-			continue
+		covered := false
+		if item.EntryID != "" {
+			if !ok {
+				continue
+			}
+			entries, err := reader.ConfirmSessionEntryCoverage(ctx, engine.ExtractRequest{
+				Mode: engine.ExtractModeSessions, Scope: engine.Scope{DatasetID: item.DatasetID, UserID: item.UserID},
+				SessionIDs: []string{item.SessionID}, ExpectedEntryIDs: []string{item.EntryID},
+			})
+			if err != nil {
+				resultErr = errors.Join(resultErr, fmt.Errorf("%w: %w", errRetryEngine, err))
+				continue
+			}
+			covered = slices.Contains(entries, item.EntryID)
 		}
-		covered := item.Kind == "capture_qa" && item.EntryID != "" && slices.Contains(entries, item.EntryID)
 		if err := w.cfg.Store.ReconcileUnknownSessionExtraction(ctx, item, covered, w.cfg.Projector != nil); err != nil {
 			if !errors.Is(err, domain.ErrNotFound) {
 				resultErr = errors.Join(resultErr, err)
@@ -1888,17 +1896,23 @@ func (w *InboxWorker) reconcileUnknownExtractions(ctx context.Context, projectID
 }
 
 func (w *InboxWorker) RetryFailed(ctx context.Context, projectID string) ([]string, error) {
+	checked, checkErr := w.reconcileUnknownExtractions(ctx, projectID)
+	retried, retryErr := w.retryKnownFailures(ctx, projectID)
+	return append(checked, retried...), errors.Join(checkErr, retryErr)
+}
+
+func (w *InboxWorker) retryKnownFailures(ctx context.Context, projectID string) ([]string, error) {
 	// 1. Prioritize retrying failed catalog publish states (zero LLM calls).
 	failedPubs, err := w.cfg.Store.ListFailedCatalogPublishStates(ctx, projectID)
 	if err != nil {
 		return nil, err
 	}
-	retried, reconciliationErr := w.reconcileUnknownExtractions(ctx, projectID)
+	var retried []string
 	var publishRetryErr error
 	for _, st := range failedPubs {
 		if err := w.syncDatasetCatalog(ctx, st.DatasetID); err != nil {
 			_ = w.cfg.Store.MarkCatalogPublishFailed(ctx, st.DatasetID, st.ProjectID, sanitizeError(err))
-			publishRetryErr = errors.Join(publishRetryErr, err)
+			publishRetryErr = errors.Join(publishRetryErr, fmt.Errorf("%w: %w", errRetryEngine, err))
 			continue
 		}
 		retried = append(retried, "catalog:"+st.DatasetID)
@@ -1919,7 +1933,8 @@ func (w *InboxWorker) RetryFailed(ctx context.Context, projectID string) ([]stri
 	if err != nil {
 		return retried, err
 	}
-	flushQuery := `SELECT DISTINCT extract_batch_id FROM capture_messages WHERE extract_work_phase='failed' AND extract_batch_id<>'' AND extract_target IN ('session','session_end')`
+	flushQuery := `SELECT DISTINCT extract_batch_id FROM capture_messages WHERE extract_work_phase='failed' AND extract_result_unknown=0
+	 AND extract_batch_id<>'' AND extract_target IN ('session','session_end')`
 	var flushArgs []any
 	if projectID != "" {
 		flushQuery += ` AND project_id=?`
@@ -1941,7 +1956,7 @@ func (w *InboxWorker) RetryFailed(ctx context.Context, projectID string) ([]stri
 	defer w.Notify()
 	for _, id := range ids {
 		if _, err := w.cfg.Store.RetryInboxItem(ctx, id); err != nil {
-			if errors.Is(err, domain.ErrConflict) {
+			if errors.Is(err, domain.ErrConflict) || errors.Is(err, domain.ErrNotFound) {
 				continue
 			}
 			return retried, err
@@ -1950,7 +1965,7 @@ func (w *InboxWorker) RetryFailed(ctx context.Context, projectID string) ([]stri
 	}
 	for _, id := range flushIDs {
 		if _, err := w.cfg.Store.RetrySessionFlushJob(ctx, id); err != nil {
-			if errors.Is(err, domain.ErrConflict) {
+			if errors.Is(err, domain.ErrConflict) || errors.Is(err, domain.ErrNotFound) {
 				continue
 			}
 			return retried, err
@@ -1960,7 +1975,7 @@ func (w *InboxWorker) RetryFailed(ctx context.Context, projectID string) ([]stri
 	if publishRetryErr != nil {
 		return retried, publishRetryErr
 	}
-	return retried, reconciliationErr
+	return retried, nil
 }
 
 func (w *InboxWorker) PruneSucceededPayloads(ctx context.Context, retention time.Duration) (int64, error) {
@@ -2002,11 +2017,14 @@ func (w *InboxWorker) summary(ctx context.Context, db sqlRead, projectID string)
 		return out, err
 	}
 	var flushPending, flushProcessing, flushFailed int
-	err = db.QueryRowContext(ctx, `SELECT COUNT(*) FILTER(WHERE extract_target IN ('session','session_end') AND extract_work_phase IN ('queued','debouncing')),
+	err = db.QueryRowContext(ctx, `SELECT COUNT(*) FILTER(WHERE extract_target IN ('session','session_end') AND extract_work_phase IN ('queued','debouncing') AND extract_result_unknown=0),
 		COUNT(*) FILTER(WHERE extract_target IN ('session','session_end') AND extract_work_phase IN ('claimed','dispatched','engine_waiting','engine_started') AND extract_result_unknown=0),
-		COUNT(*) FILTER(WHERE extract_work_phase='failed' AND status<>'failed'),
-		COUNT(*) FILTER(WHERE extract_result_unknown<>0) FROM capture_messages WHERE 1=1`+where, args...).
-		Scan(&flushPending, &flushProcessing, &flushFailed, &out.ExtractionUnconfirmed)
+		COUNT(*) FILTER(WHERE extract_work_phase='failed' AND status<>'failed' AND extract_result_unknown=0),
+		COUNT(*) FILTER(WHERE extract_result_unknown<>0),
+		COUNT(*) FILTER(WHERE extract_result_unknown<>0 AND extract_checked_at<>''),
+		COUNT(*) FILTER(WHERE extract_result_unknown<>0 AND extract_checked_at<>'' AND CASE WHEN json_valid(payload_json) THEN json_type(payload_json,'$.content') END='object')
+		FROM capture_messages WHERE 1=1`+where, args...).
+		Scan(&flushPending, &flushProcessing, &flushFailed, &out.ExtractionUnconfirmed, &out.ExtractionChecked, &out.ExtractionCheckedArchived)
 	if err != nil {
 		return out, err
 	}
@@ -2046,7 +2064,7 @@ func (w *InboxWorker) summary(ctx context.Context, db sqlRead, projectID string)
 		SELECT id,project_id,last_error,attempts,updated_at,last_error_at FROM capture_messages WHERE status='failed' AND extract_result_unknown=0`+where+`
 		UNION ALL
 		SELECT extract_batch_id,project_id,extract_error,extract_attempts,extract_work_phase_at,extract_error_at
-		 FROM capture_messages WHERE ((extract_work_phase='failed' AND status<>'failed') OR extract_result_unknown<>0)`+where+`
+		 FROM capture_messages WHERE extract_work_phase='failed' AND status<>'failed' AND extract_result_unknown=0`+where+`
 	) ORDER BY updated_at DESC,id LIMIT 20`, unionArgs, func(row rowScanner) (InboxFailure, error) {
 		var f InboxFailure
 		err := row.Scan(&f.ID, &f.ProjectID, &f.LastError, &f.Attempts, &f.UpdatedAt, &f.LastErrorAt)

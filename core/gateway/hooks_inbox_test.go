@@ -208,6 +208,38 @@ func TestCaptureQAContextDate(t *testing.T) {
 	}
 }
 
+func TestProjectReconciliationChecksLegacyUnknownWithoutReplayingIt(t *testing.T) {
+	ctx := context.Background()
+	s, store, _ := testServer(t, nil)
+	_, err := store.DB().ExecContext(ctx, `INSERT INTO capture_messages
+		(id,kind,project_id,dataset_id,session_id,message_id,created_at,updated_at,status,payload_json,extract_result_unknown,extract_batch_id,
+		 extract_attempt_id,extract_attempts,extract_target,extract_work_phase)
+		VALUES('legacy','capture_qa','p','ds','s','legacy','2026-11-29','2026-11-29','succeeded','{"content":{"question":"q","answer":"a"}}',1,'old-batch','old-attempt',1,'session','engine_started'),
+		      ('next','capture_qa','p','ds','s','next','2026-11-30','2026-11-30','succeeded','{"content":{"question":"q","answer":"a"}}',0,'new-batch','',0,'session','queued')`)
+	must(t, err)
+	if _, err := store.ClaimNextSessionFlushExcludingDatasets(ctx, nil); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("unchecked legacy extraction should hold the next batch, got %v", err)
+	}
+	manage(t, s, http.MethodPost, "/api/projects/p/reconcile-extractions", "", http.StatusOK)
+	var checked, attempt string
+	var unknown, attempts int
+	must(t, store.DB().QueryRowContext(ctx, `SELECT extract_checked_at,extract_result_unknown,extract_attempt_id,extract_attempts
+		FROM capture_messages WHERE id='legacy'`).Scan(&checked, &unknown, &attempt, &attempts))
+	if checked == "" || unknown != 1 || attempt != "old-attempt" || attempts != 1 {
+		t.Fatalf("legacy row changed outside check marker: checked=%q unknown=%d attempt=%q attempts=%d", checked, unknown, attempt, attempts)
+	}
+	summary, err := s.Inbox().Summary(ctx, "p")
+	must(t, err)
+	if summary.ExtractionUnconfirmed != 1 || summary.ExtractionChecked != 1 || summary.ExtractionCheckedArchived != 1 {
+		t.Fatalf("checked unknown was not visible after refresh: %+v", summary)
+	}
+	job, err := store.ClaimNextSessionFlushExcludingDatasets(ctx, nil)
+	must(t, err)
+	if job.ID != "new-batch" {
+		t.Fatalf("claimed %q, want the new batch", job.ID)
+	}
+}
+
 func TestInboxFailureAndRetry(t *testing.T) {
 	s, store, fake := testServer(t, func(c *Config) { c.OutputLanguage = "fr" })
 	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)

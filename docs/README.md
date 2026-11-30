@@ -53,6 +53,7 @@
 | [architecture-governance-and-py-freeze.md](engineering/architecture-governance-and-py-freeze.md) | 架构守护硬门禁（`diff_guard.py` `DG001–DG006`、`arch_guard_test.go`、`ML023` 无状态 `engines/cognee` 护栏）、Wave 0–4 收口状态及定时 Loop 巡检规划 |
 | [agent-workflow-efficiency-retrospective-20261125.md](engineering/agent-workflow-efficiency-retrospective-20261125.md) | `v0.1.0-beta.3` 多 Agent 研发、双审与 UTM 验收耗时复盘及提速改进方案 |
 | [beta-install-issues.md](engineering/beta-install-issues.md) | Beta 安装问题、根因、修复与 UTM 复验边界 |
+| [管理页核对提炼结果超时](engineering/project-extraction-reconcile-timeout-20261130.md) | 项目级重试的引入与漏验原因、历史提炼回执的判断依据，以及长提炼期间 22 条原记录的日常实窗验收 |
 | [defect-postmortems.md](engineering/defect-postmortems.md) | 近期关键缺陷复盘汇总（登录启动窗、画像文档误入项目队列、Codex 重试通知） |
 | [runtime-package-cleanup-incident-20261111.md](engineering/runtime-package-cleanup-incident-20261111.md) | 运行中后台所属运行包被误清理复盘与依赖保护规则 |
 | [task-brief-template.md](engineering/templates/task-brief-template.md) | 跨模块任务影响范围与验证说明填写模板 |

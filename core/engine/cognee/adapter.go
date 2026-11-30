@@ -160,10 +160,10 @@ func (a *Adapter) pollExtractionProgress(ctx context.Context, req engine.Extract
 	}
 }
 
-func (a *Adapter) ConfirmSessionEntryCoverage(ctx context.Context, req engine.ExtractRequest) ([]string, error) {
-	var result engine.ExtractResult
-	err := a.client.request(ctx, http.MethodPost, "/extract/coverage", nil, req, &result)
-	return result.CoveredEntryIDs, err
+func (*Adapter) ConfirmSessionEntryCoverage(context.Context, engine.ExtractRequest) ([]string, error) {
+	// Cognee's context and watermarks do not record successful publication for
+	// an exact entry in the original extraction attempt.
+	return nil, nil
 }
 
 func (a *Adapter) Search(ctx context.Context, req engine.SearchRequest) (engine.SearchResult, error) {

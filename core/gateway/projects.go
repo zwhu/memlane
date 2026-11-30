@@ -598,18 +598,29 @@ func (s *Server) projectACL(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, in)
 }
 
-func (s *Server) retryProject(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	if _, err := s.cfg.Store.GetProject(r.Context(), id); err != nil {
-		writeDomainError(w, err)
-		return
+func (s *Server) projectRetryHandler(action func(context.Context, string) ([]string, error), reportPartial bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		if _, err := s.cfg.Store.GetProject(r.Context(), id); err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		ids, err := action(r.Context(), id)
+		if err != nil && (!reportPartial || len(ids) == 0) {
+			if errors.Is(err, errRetryEngine) {
+				writeEngineError(w, err)
+			} else {
+				writeDomainError(w, err)
+			}
+			return
+		}
+		reply := map[string]any{"project_id": id, "retried_count": len(ids), "item_ids": ids}
+		if err != nil {
+			log.Printf("gateway project retry partially completed: %s", sanitizeError(err))
+			reply["partial"] = true
+		}
+		writeJSON(w, http.StatusOK, reply)
 	}
-	ids, err := s.inbox.RetryFailed(r.Context(), id)
-	if err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	writeJSON(w, 200, map[string]any{"project_id": id, "retried_count": len(ids), "item_ids": ids})
 }
 
 type datasetRef struct {

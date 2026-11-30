@@ -209,10 +209,13 @@ func TestProjectInboxShowsFailureAndRetriesThroughGateway(t *testing.T) {
 			} else {
 				fmt.Fprint(w, `{"id":"p","dataset_id":"ds","inbox_pending":5,"inbox_failed":0,"last_error":""}`)
 			}
-		case "/api/projects/p/retry":
+		case "/api/projects/p/retry-failures":
 			if r.Method != http.MethodPost || r.Header.Get("Authorization") != "Bearer "+token ||
 				r.Header.Get("X-Memlane-Management") != token {
 				t.Error("retry did not send the expected method and management credential")
+			}
+			if r.URL.RawQuery != "" {
+				t.Error("normal retry sent unexpected query parameters")
 			}
 			retryCalls <- struct{}{}
 			if len(retryCalls) == 1 {
@@ -261,6 +264,81 @@ func TestProjectInboxShowsFailureAndRetriesThroughGateway(t *testing.T) {
 	if len(retryCalls) != 2 || q.InboxPending != 5 || q.InboxFailed != 0 || q.LastError != "" ||
 		q.InboxRetryError != "" || tt.HasText(reason) || tt.HasText("一键重试") {
 		t.Fatalf("successful retry did not refresh the failure row: pending=%d failed=%d texts=%v", q.InboxPending, q.InboxFailed, tt.Texts())
+	}
+}
+
+func TestProjectInboxReconciliationShowsOnlyItsOwnTimeout(t *testing.T) {
+	a, q := projectQueueFixture()
+	p := a.access.Directory.Projects[0]
+	q.ExtractionUnconfirmed = 2
+	q.InboxFailed = 0
+	q.BacklogNext = time.Now().Add(time.Hour)
+	a.config.ProjectControl = readingControlConfig(t, "http://127.0.0.1:16529")
+	a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/capabilities":
+			fmt.Fprint(w, `{"reading_contract":"catalog-cursor-v1","features":{"async_capture":true}}`)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/projects/p":
+			fmt.Fprint(w, `{"id":"p","dataset_id":"ds","inbox":{"extraction_unconfirmed":2,"extraction_checked":1,"extraction_checked_archived":1}}`)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/projects/p/reconcile-extractions" && r.URL.RawQuery == "":
+			w.WriteHeader(http.StatusGatewayTimeout)
+			fmt.Fprint(w, `{"error":"engine_timeout","message":"engine request timed out"}`)
+		default:
+			t.Errorf("unexpected reconciliation request %s %s", r.Method, r.URL)
+		}
+	})}
+	updates := make(chan func(), 10)
+	a.dispatch = func(fn func()) { updates <- fn }
+	tt := ui.NewTester(func(c *ui.Context) { a.projectQueueSection(c, p) }, 1200, 820)
+	clickProjectUI(t, tt, "核对提炼结果")
+	drainReading(t, updates, func() bool { return !q.InboxRetryBusy && !q.Loading })
+	tt.Frame()
+	if q.InboxRetryError != "" || tt.HasText("最近采集失败") || tt.HasText("一键重试") ||
+		!tt.HasText("读取引擎回执超时，原结果仍待核对。") || q.ExtractionChecked != 1 ||
+		!tt.HasText("已核对 1 条，原文均已保存，未找到对应的提炼回执。") {
+		t.Fatalf("unexpected reconciliation display %v", tt.Texts())
+	}
+}
+
+func TestProjectInboxSuccessfulReconciliationRefreshesRowsWithoutErrors(t *testing.T) {
+	for name, response := range map[string]string{
+		"no_receipt": `{"project_id":"p","retried_count":0,"item_ids":[]}`,
+		"partial":    `{"project_id":"p","retried_count":1,"item_ids":["checked"],"partial":true}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			a, q := projectQueueFixture()
+			p := a.access.Directory.Projects[0]
+			q.ExtractionUnconfirmed, q.InboxFailed = 2, 0
+			q.BacklogNext = time.Now().Add(time.Hour)
+			a.config.ProjectControl = readingControlConfig(t, "http://127.0.0.1:16529")
+			a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/projects/p/reconcile-extractions":
+					fmt.Fprint(w, response)
+				case "/api/projects/p":
+					fmt.Fprint(w, `{"id":"p","dataset_id":"ds","inbox":{"extraction_unconfirmed":1,"extraction_checked":1,"extraction_checked_archived":1}}`)
+				case "/v1/capabilities":
+					fmt.Fprint(w, `{"reading_contract":"catalog-cursor-v1","features":{"async_capture":true}}`)
+				default:
+					http.NotFound(w, r)
+				}
+			})}
+			updates := make(chan func(), 10)
+			a.dispatch = func(fn func()) { updates <- fn }
+			tt := ui.NewTester(func(c *ui.Context) { a.projectQueueSection(c, p) }, 1200, 820)
+			clickProjectUI(t, tt, "核对提炼结果")
+			drainReading(t, updates, func() bool { return !q.InboxRetryBusy && !q.Loading })
+			tt.Frame()
+			if q.ExtractionUnconfirmed != 1 || q.ExtractionCheckError != "" ||
+				!tt.HasText("有 1 条消息缺少提炼回执") || !tt.HasText("已核对，原文已保存，未找到这条记录的提炼回执。") {
+				t.Fatalf("partial update did not refresh remaining rows: %v", tt.Texts())
+			}
+			q.ExtractionUnconfirmed, q.ExtractionChecked, q.ExtractionCheckedArchived = 2, 2, 2
+			tt.Frame()
+			if !tt.HasText("有 2 条消息缺少提炼回执") || !tt.HasText("已核对 2 条，原文均已保存，未找到对应的提炼回执。") {
+				t.Fatalf("checked records did not show their archived source: %v", tt.Texts())
+			}
+		})
 	}
 }
 
@@ -605,7 +683,7 @@ func TestProjectQueueUIProcessingAndCatalogPublishStates(t *testing.T) {
 	}, nil)
 	a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/retry") {
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/retry-failures") {
 			retryCalls++
 			_, _ = w.Write([]byte(`{"project_id":"p-q","retried_count":1,"item_ids":["pub-1"]}`))
 			return
@@ -662,7 +740,7 @@ func TestProjectQueueUIProcessingAndCatalogPublishStates(t *testing.T) {
 		t.Fatalf("TrayQueueSummary did not reflect InboxProcessing/CatalogPublish states: %+v", tray)
 	}
 
-	// Clicking "重试更新列表" invokes RetryProjectInbox -> POST /api/projects/p-q/retry.
+	// Clicking "重试更新列表" invokes RetryProjectInbox -> POST /api/projects/p-q/retry-failures.
 	clickProjectUI(t, tt, "重试更新列表")
 	drainReading(t, updates, func() bool { return !q.InboxRetryBusy })
 	if retryCalls != 1 {

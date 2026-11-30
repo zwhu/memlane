@@ -4,6 +4,12 @@
 
 ---
 
+## 2026-11-30 项目管理页核对提炼结果时超时
+
+核对提炼回执和重新投递共用一个入口，只读核对也等待长提炼的数据集锁。10 秒后引擎超时，网关将其包装成存储错误，管理页在两个区块重复显示。此前用单条 API 恢复原问答，漏验了项目管理页的按钮。修复拆分两种操作，按原尝试记录核对结果。日常窗口在同项目提炼已运行 130.6 秒时完成核对，22 条原文、保存回执和原尝试均保留。[根因、证据边界与实窗验收](project-extraction-reconcile-timeout-20261130.md)
+
+---
+
 ## 2026-11-30 Codex 压缩上下文前报告 Memlane hook 输出无效
 
 使用 Codex CLI 0.172.0 的 app-server 发起压缩，同一个已信任的 Memlane `PreCompact` hook 在召回有内容时被宿主标为 `failed`，提示 `hook returned invalid PreCompact hook JSON output`。召回为空时返回 `{}`，宿主将 hook 标为 `completed`。两次命令均以状态码 0 退出且没有标准错误。

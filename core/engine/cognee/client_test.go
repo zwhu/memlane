@@ -109,6 +109,18 @@ func writeTestResponse(t *testing.T, w http.ResponseWriter, body string) {
 	}
 }
 
+func TestAdapterHistoricalReconciliationDoesNotRequestRunnerEvidence(t *testing.T) {
+	// A zero-value adapter has no runner client. Historical coverage cannot
+	// depend on a runner, including older runners that returned inferred IDs.
+	var adapter Adapter
+	covered, err := adapter.ConfirmSessionEntryCoverage(context.Background(), engine.ExtractRequest{
+		Mode: engine.ExtractModeSessions, ExpectedEntryIDs: []string{"entry"},
+	})
+	if err != nil || len(covered) != 0 {
+		t.Fatalf("coverage=%v err=%v, want no original receipt evidence", covered, err)
+	}
+}
+
 func TestAdapterRunnerWire(t *testing.T) {
 	scope := engine.Scope{DatasetID: "ds & space", UserID: "user + symbol"}
 	itemID := "item?# 中文"

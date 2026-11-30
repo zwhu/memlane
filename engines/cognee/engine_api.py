@@ -343,17 +343,10 @@ class CogneeBackend:
                 covered.update(old[:count])
         return sorted(covered.intersection(expected))
     async def confirm_session_entry_coverage(self, payload):
-        user, dataset = await self._dataset(payload.scope, 'write', allow_provision=False)
-        targets = payload.session_ids or []
-        async with self._dataset_lock(dataset):
-            before = await self._session_qa_ids(user, targets)
-            _, distill_ids, errors = await self._snapshot_session_targets(user, targets)
-            try:
-                await self._verify_session_watermarks(user, dataset, targets, {}, distill_ids, errors, [])
-            except PolicyError:
-                if errors: raise
-                return []
-            return await self._covered_session_entries(user, targets, before, payload.expected_entry_ids or [])
+        # Compatibility for older clients. Cache and distill state do not prove
+        # that the original attempt published an exact entry successfully.
+        await self._dataset(payload.scope, 'write', allow_provision=False)
+        return []
     @asynccontextmanager
     async def _extract_slot(self, dataset, payload):
         attempt = getattr(payload, 'attempt_id', None)

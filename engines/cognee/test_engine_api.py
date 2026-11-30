@@ -1350,6 +1350,27 @@ class CogneeBackendTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(reply['color_maps'], dict)
         self.assertTrue(reply['color_maps'])
 
+    async def test_coverage_reconciliation_refuses_distillation_inferences_without_waiting(self):
+        from cognee.infrastructure.session.session_persist_watermark import distill_watermark
+
+        user = SimpleNamespace(id=uuid4())
+        distilled = distill_watermark(self.dataset)
+        request = Extract(scope=self.scope, mode='sessions', session_ids=['s'], expected_entry_ids=['receipt'])
+        for scenario in ('no_proposed_lesson', 'writer_failed_after_watermark', 'new_source_on_old_lesson'):
+            with self.subTest(scenario=scenario):
+                rows = [
+                    {'id': distilled.state_id, distilled.field: ['lesson']},
+                    {'id': 'lesson', 'kind': 'context', 'source_trace_ids': ['receipt']},
+                ]
+                manager = SimpleNamespace(is_available=True, get_session_context_entries=AsyncMock(return_value=rows))
+                with (patch.object(self.backend, '_dataset', return_value=(user, self.dataset)) as authorize,
+                      patch('cognee.infrastructure.session.get_session_manager.get_session_manager', return_value=manager) as get_manager):
+                    async with self.backend._dataset_lock(self.dataset), self.backend._session_lock(str(user.id), 's'):
+                        self.assertEqual(await asyncio.wait_for(self.backend.confirm_session_entry_coverage(request), 2), [])
+                authorize.assert_awaited_once_with(self.scope, 'write', allow_provision=False)
+                get_manager.assert_not_called()
+                manager.get_session_context_entries.assert_not_awaited()
+
     async def test_preview_tool_graph_computes_pending_and_handles_watermark_reset(self):
         with patch('engines.cognee.engine_api.read_trace_watermarks', new_callable=AsyncMock) as read_wm:
             empty = await self.backend.preview_tool_graph(ToolGraphPreview(scope=self.scope, session_ids=['  ', '']))

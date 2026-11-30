@@ -68,6 +68,8 @@ func (q *ProjectQueueState) clearInboxStatus() {
 	q.InboxPending, q.InboxProcessing, q.InboxFailed, q.LastError, q.InboxRetryError = 0, 0, 0, "", ""
 	q.LastErrorAt, q.RecentFailures = "", nil
 	q.ExtractionUnconfirmed = 0
+	q.ExtractionChecked, q.ExtractionCheckedArchived = 0, 0
+	q.ExtractionCheckError = ""
 	q.CatalogPublishPending, q.CatalogPublishFailed, q.CatalogPublishError, q.CatalogPublishErrorAt = 0, 0, "", ""
 	q.FilteredCount, q.RecentFiltered, q.inboxLoaded = 0, nil, false
 	q.ShowFailureTech, q.ShowFilteredDetails = false, false
@@ -105,6 +107,10 @@ func (a *Controller) applyProjectQueueResult(q *ProjectQueueState, p AccessProje
 		q.InboxProcessing = max(snap.inbox.InboxProcessing, snap.inbox.Inbox.Processing)
 		q.InboxFailed = snap.inbox.InboxFailed
 		q.ExtractionUnconfirmed = snap.inbox.Inbox.ExtractionUnconfirmed
+		q.ExtractionChecked, q.ExtractionCheckedArchived = snap.inbox.Inbox.ExtractionChecked, snap.inbox.Inbox.ExtractionCheckedArchived
+		if q.ExtractionUnconfirmed == 0 {
+			q.ExtractionCheckError = ""
+		}
 		q.LastError = snap.inbox.LastError
 		q.LastErrorAt, q.RecentFailures = snap.inbox.LastErrorAt, snap.inbox.Inbox.RecentFailures
 		q.CatalogPublishPending = snap.inbox.Inbox.CatalogPublishPending
@@ -164,9 +170,20 @@ func (a *Controller) applyProjectQueueResult(q *ProjectQueueState, p AccessProje
 	if prevCatalogVersion != "" && q.KnowledgeCatalogVersion != "" && prevCatalogVersion != q.KnowledgeCatalogVersion {
 		a.handleKnowledgeCatalogVersionChanged(p.ID, p.Dataset, q.KnowledgeCatalogVersion)
 	}
+	if meta.inboxRevision != q.inboxRevision {
+		a.LoadProjectQueue(q, p)
+	}
 }
 
 func (a *Controller) RetryProjectInbox(q *ProjectQueueState, p AccessProject) {
+	a.runProjectInboxAction(q, p, false)
+}
+
+func (a *Controller) ReconcileProjectInbox(q *ProjectQueueState, p AccessProject) {
+	a.runProjectInboxAction(q, p, true)
+}
+
+func (a *Controller) runProjectInboxAction(q *ProjectQueueState, p AccessProject, reconcile bool) {
 	if a.isSetupOnlyRuntime() || q.InboxRetryBusy || a.access.Busy || !a.canDispatch() {
 		return
 	}
@@ -174,20 +191,29 @@ func (a *Controller) RetryProjectInbox(q *ProjectQueueState, p AccessProject) {
 	if !ok {
 		return
 	}
+	message := &q.InboxRetryError
+	if reconcile {
+		message = &q.ExtractionCheckError
+	}
 	identity, baseIdentity, err := readingIdentityPair(a.client)
 	if err != nil {
-		q.InboxRetryError = "读取身份暂不可用"
+		*message = "读取身份暂不可用"
 		return
 	}
 	q.InboxRetryBusy = true
-	q.InboxRetryError = ""
+	*message = ""
 	authEpoch, update := a.authEpoch(), a.dispatch
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		client, err := newAppAPIClient(control)
+		var response api.RetryProjectResponse
 		if err == nil {
-			_, err = client.RetryProject(ctx, p.ID)
+			if reconcile {
+				response, err = client.ReconcileProjectExtractions(ctx, p.ID)
+			} else {
+				response, err = client.RetryProjectFailures(ctx, p.ID)
+			}
 		}
 		update(func() {
 			q.InboxRetryBusy = false
@@ -198,12 +224,22 @@ func (a *Controller) RetryProjectInbox(q *ProjectQueueState, p AccessProject) {
 				return
 			}
 			if err != nil {
-				q.InboxRetryError = "重试结果未确认，请刷新后核对。"
-				var rejected *api.APIError
-				if errors.As(err, &rejected) && rejected.Message != "" {
-					q.InboxRetryError = "重试未确认：" + rejected.Message
+				*message = "重试未确认，请刷新后查看队列。"
+				if reconcile {
+					*message = "暂时无法核对提炼结果，请稍后再核对。"
 				}
-				return
+				var rejected *api.APIError
+				if errors.As(err, &rejected) && rejected.Code == "engine_timeout" {
+					if reconcile {
+						*message = "读取引擎回执超时，原结果仍待核对。"
+					} else {
+						*message = "请求引擎超时，请稍后重试。"
+					}
+				} else if !reconcile && rejected != nil && rejected.Code == "engine_unavailable" {
+					*message = "采集服务暂不可用，请稍后重试。"
+				}
+			} else if response.Partial && !reconcile {
+				*message = "部分失败项已重新排队，其余项目请刷新后重试。"
 			}
 			q.inboxRevision++
 			q.Next = time.Time{}

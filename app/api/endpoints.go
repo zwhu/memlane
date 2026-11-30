@@ -102,6 +102,14 @@ func (c *Client) RetryProject(ctx context.Context, id string) (RetryProjectRespo
 	return requestValue[RetryProjectResponse](ctx, c, http.MethodPost, projectPath(id)+"/retry", nil, nil)
 }
 
+func (c *Client) RetryProjectFailures(ctx context.Context, id string) (RetryProjectResponse, error) {
+	return requestValue[RetryProjectResponse](ctx, c, http.MethodPost, projectPath(id)+"/retry-failures", nil, nil)
+}
+
+func (c *Client) ReconcileProjectExtractions(ctx context.Context, id string) (RetryProjectResponse, error) {
+	return requestValue[RetryProjectResponse](ctx, c, http.MethodPost, projectPath(id)+"/reconcile-extractions", nil, nil)
+}
+
 func (c *Client) SetProjectACL(ctx context.Context, id, agentID string, input ACLOverride) (ACLOverride, error) {
 	input.AgentID = agentID
 	return requestValue[ACLOverride](ctx, c, http.MethodPut, projectPath(id)+"/acl/"+segment(agentID), nil, input)

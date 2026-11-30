@@ -145,11 +145,25 @@ func (a *Controller) projectQueueSection(c *ui.Context, p AccessProject) {
 			})
 		}
 		if q.ExtractionUnconfirmed > 0 {
+			title := fmt.Sprintf("有 %d 条消息的提炼结果待核对", q.ExtractionUnconfirmed)
+			if q.ExtractionChecked == q.ExtractionUnconfirmed {
+				title = fmt.Sprintf("有 %d 条消息缺少提炼回执", q.ExtractionUnconfirmed)
+			}
+			description := ""
+			if q.ExtractionChecked > 0 {
+				description = fmt.Sprintf("已核对 %d 条，未找到对应的提炼回执。", q.ExtractionChecked)
+				if q.ExtractionUnconfirmed == 1 && q.ExtractionChecked == 1 && q.ExtractionCheckedArchived == 1 {
+					description = "已核对，原文已保存，未找到这条记录的提炼回执。"
+				} else if q.ExtractionCheckedArchived == q.ExtractionChecked {
+					description = fmt.Sprintf("已核对 %d 条，原文均已保存，未找到对应的提炼回执。", q.ExtractionChecked)
+				}
+			}
 			kitui.Row(c, tok, kitui.RowOptions{
-				Key: "proj-extract-unconfirmed-" + p.ID, Title: fmt.Sprintf("有 %d 条消息的提炼结果待核对", q.ExtractionUnconfirmed),
-				Error: q.InboxRetryError,
+				Key: "proj-extract-unconfirmed-" + p.ID, Title: title,
+				Desc:  description,
+				Error: q.ExtractionCheckError,
 				Control: func() {
-					kitui.SmallPrimaryButton(c, tok, "核对并重试失败项", func() { a.RetryProjectInbox(q, p) }).
+					kitui.SmallPrimaryButton(c, tok, "核对提炼结果", func() { a.ReconcileProjectInbox(q, p) }).
 						Disabled(q.InboxRetryBusy || a.access.Busy || a.config.ProjectControl == nil || !a.canDispatch())
 				},
 			})
