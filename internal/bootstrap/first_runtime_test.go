@@ -448,9 +448,7 @@ func TestFirstRuntimeHelperProcess(t *testing.T) {
 		for {
 			if b, readErr := os.ReadFile(triggerFile); readErr == nil {
 				if strings.TrimSpace(string(b)) == "crash" {
-					_ = svcSrv.Close()
-					_ = ctlSrv.Close()
-					_ = lock.Release()
+					// Simulate an abrupt failure. The kernel releases the owner's lock and sockets on exit.
 					os.Exit(23)
 				}
 				break
