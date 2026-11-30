@@ -353,6 +353,42 @@ func TestGatewayFirstSurvivesEngineFailureAndAcceptsIngest(t *testing.T) {
 	}
 }
 
+func TestDefaultStoreAppLockSurvivesLibraryCreationAcrossConfigDirectories(t *testing.T) {
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	require(t, err)
+	t.Setenv("HOME", home)
+	config, err := bootstrap.DefaultRuntimeConfig()
+	require(t, err)
+	store, err := resolveAppStoreRoot(config, "", "", true)
+	require(t, err)
+	if want := filepath.Join(home, ".memlane", "library"); store != want {
+		t.Fatalf("store = %q, want %q", store, want)
+	}
+	lock, acquired, err := acquireAppInstanceLock(config, store)
+	require(t, err)
+	if !acquired || lock == nil {
+		t.Fatal("could not acquire app lock before initialization")
+	}
+	defer func() { _ = lock.Release() }()
+	if _, err := os.Stat(store); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("locking created the library: %v", err)
+	}
+	require(t, os.Mkdir(store, 0o700))
+	other := filepath.Join(home, "custom", "runtime.json")
+	otherLock, acquired, err := acquireAppInstanceLock(other, store)
+	require(t, err)
+	if acquired || otherLock != nil {
+		t.Fatal("second config acquired lock for the same library")
+	}
+	require(t, lock.Release())
+	otherLock, acquired, err = acquireAppInstanceLock(other, store)
+	require(t, err)
+	if !acquired || otherLock == nil {
+		t.Fatal("second config could not acquire lock after the first app released it")
+	}
+	require(t, otherLock.Release())
+}
+
 func TestAppInstanceLockIsolationAndQuitGuard(t *testing.T) {
 	storeA := t.TempDir()
 	storeB := t.TempDir()
@@ -394,7 +430,8 @@ func TestAppInstanceLockIsolationAndQuitGuard(t *testing.T) {
 	// library/, then a second launch via --config must hit the same configDir anchor lock.
 	firstDir := t.TempDir()
 	firstCfg := filepath.Join(firstDir, "runtime.json")
-	firstStore := resolveAppStoreRoot(firstCfg, "", "", true)
+	firstStore, err := resolveAppStoreRoot(firstCfg, "", "", true)
+	require(t, err)
 	if firstStore != filepath.Join(firstDir, "library") {
 		t.Fatalf("unexpected deterministic first-install store root: %q", firstStore)
 	}

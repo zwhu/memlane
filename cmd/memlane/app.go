@@ -79,10 +79,12 @@ func canonicalPathForLockKey(path string) string {
 	return cleaned
 }
 
-// acquireAppInstanceLock acquires dual-anchor non-blocking locks for a store:
+// acquireAppInstanceLock acquires non-blocking locks for a store:
 //  1. <configDir>/.app-instance-<sha256(storeRoot)[:16]>.lock (always acquired,
 //     even before first-install creates library/), and
 //  2. <storeRoot>/.app-instance.lock (acquired whenever storeRoot already exists).
+//  3. ~/.memlane/.app-instance.lock for the default library, including before
+//     initialization, so entrypoints with different config directories contend.
 //
 // Different stores remain completely isolated while .app and --config targeting
 // the same store share the same anchor before and after first-install setup.
@@ -118,6 +120,19 @@ func acquireAppInstanceLock(configuration, storeRoot string) (*appInstanceLock, 
 	}
 
 	if storeRoot != "" {
+		parent, err := bootstrap.PrepareDefaultStoreParent(canonicalPathForLockKey(storeRoot))
+		if err != nil {
+			rollback()
+			return nil, false, err
+		}
+		if parent != "" {
+			f, acquired, err := lockSingleInstanceFile(filepath.Join(parent, appInstanceLockFilename))
+			if err != nil || !acquired {
+				rollback()
+				return nil, false, err
+			}
+			lock.files = append(lock.files, f)
+		}
 		resolved, err := filepath.EvalSymlinks(storeRoot)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
@@ -180,24 +195,25 @@ func (l *appInstanceLock) Release() error {
 	return errors.Join(errs...)
 }
 
-func resolveAppStoreRoot(configuration, runtimeStoreRoot, officialData string, firstDefault bool) string {
+func resolveAppStoreRoot(configuration, runtimeStoreRoot, officialData string, firstDefault bool) (string, error) {
 	if strings.TrimSpace(runtimeStoreRoot) != "" {
-		return runtimeStoreRoot
+		return runtimeStoreRoot, nil
+	}
+	if configuration == "" {
+		return officialData, nil
+	}
+	if rt, err := readRuntime(configuration); err == nil && strings.TrimSpace(rt.StoreRoot) != "" {
+		return rt.StoreRoot, nil
 	}
 	if strings.TrimSpace(officialData) != "" {
-		return officialData
+		return officialData, nil
 	}
-	if strings.TrimSpace(configuration) != "" {
-		if rt, err := readRuntime(configuration); err == nil && strings.TrimSpace(rt.StoreRoot) != "" {
-			return rt.StoreRoot
+	if firstDefault {
+		if _, err := os.Lstat(configuration); errors.Is(err, os.ErrNotExist) {
+			return bootstrap.ProspectiveStoreRoot(configuration)
 		}
-		if firstDefault {
-			// Match internal/bootstrap/first_runtime.go:579 deterministic default library root.
-			return filepath.Join(filepath.Dir(configuration), "library")
-		}
-		return filepath.Dir(configuration)
 	}
-	return ""
+	return filepath.Dir(configuration), nil
 }
 
 func shutdownAppRuntimeOnQuit(
@@ -267,7 +283,10 @@ func runApp(args []string, stderr io.Writer) int {
 			return 0
 		}
 	}
-	storeRoot := resolveAppStoreRoot(configuration, runtimeStoreRoot, cfg.OfficialData, firstDefault)
+	storeRoot, lockErr := resolveAppStoreRoot(configuration, runtimeStoreRoot, cfg.OfficialData, firstDefault)
+	if lockErr != nil {
+		return reportError(stderr, lockErr)
+	}
 	instanceLock, acquired, lockErr := acquireAppInstanceLock(configuration, storeRoot)
 	if lockErr != nil {
 		return reportError(stderr, lockErr)

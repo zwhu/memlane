@@ -12,6 +12,7 @@ import (
 	"github.com/zwhu/memlane/core/hooks"
 	"github.com/zwhu/memlane/core/setup"
 	"github.com/zwhu/memlane/engine"
+	"github.com/zwhu/memlane/internal/bootstrap"
 	"github.com/zwhu/memlane/internal/setupcli"
 	"github.com/zwhu/memlane/kit/agents"
 	"github.com/zwhu/memlane/kit/daemon"
@@ -50,9 +51,26 @@ func runUninstall(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	} else if err != nil || flags.NArg() != 0 || *apply && *dryRun {
 		return 2
 	}
-	cfg, err := readRuntime(*path)
-	if err != nil && (!errors.Is(err, os.ErrNotExist) || *path != "" || *apply) {
-		return reportError(stderr, err)
+	configPath := firstNonempty(*path, os.Getenv("MEMLANE_DEV_RUNTIME_CONFIG"))
+	if configPath == "" {
+		var err error
+		configPath, err = bootstrap.DefaultRuntimeConfig()
+		if err != nil {
+			return reportError(stderr, err)
+		}
+	}
+	cfg, err := readRuntime(configPath)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) || *apply {
+			return reportError(stderr, err)
+		}
+		if _, statErr := os.Lstat(cfg.Path); !errors.Is(statErr, os.ErrNotExist) {
+			return reportError(stderr, err)
+		}
+		cfg.StoreRoot, err = bootstrap.ProspectiveStoreRoot(cfg.Path)
+		if err != nil {
+			return reportError(stderr, err)
+		}
 	}
 	var targets []hooks.InstallOptions
 	home, _ := os.UserHomeDir()
@@ -121,6 +139,11 @@ func runUninstall(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		count += len(item.Files)
 		results = append(results, item)
 	}
-	return printResult(stdout, stderr, *jsonOut, fmt.Sprintf("Memlane configuration files affected: %d", count),
-		map[string]any{"schema_version": 1, "applied": *apply, "hosts": results})
+	storePath := setupcli.SanitizeString(cfg.StoreRoot, home)
+	summary := fmt.Sprintf("Memlane configuration files affected: %d", count)
+	if storePath != "" {
+		summary += "\nPreserved memory library: " + storePath
+	}
+	return printResult(stdout, stderr, *jsonOut, summary,
+		map[string]any{"schema_version": 1, "applied": *apply, "store_root": storePath, "hosts": results})
 }

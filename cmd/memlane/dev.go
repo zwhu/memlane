@@ -182,6 +182,9 @@ func gatewayReady(ctx context.Context, cfg runtimeConfig) bool {
 }
 
 func startDev(ctx context.Context, cfg runtimeConfig, lockConfig daemon.LockConfig, noUI bool) error {
+	if err := cfg.validateMigratedStore(); err != nil {
+		return err
+	}
 	inspection, err := lockConfig.InspectOwnerReadOnly(cfg.StoreRoot)
 	if err != nil {
 		return err
@@ -241,6 +244,9 @@ func openDev(cfg runtimeConfig) error {
 }
 
 func launchDetached(cfg runtimeConfig, command string, args ...string) (*exec.Cmd, error) {
+	if err := cfg.validateMigratedStore(); err != nil {
+		return nil, err
+	}
 	executable, err := os.Executable()
 	if err != nil {
 		return nil, err

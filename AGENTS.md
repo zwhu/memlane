@@ -30,7 +30,7 @@ Memlane 是面向程序员的 macOS 记忆客户端，采用 **Go 单二进制�
 | 模型路径回归（改模型参数/探针/切换/代理时必跑） | `sh scripts/go.sh test ./core/... ./kit/agents/...` + 上述 `engines/cognee` 单测 |
 
 运行边界：
-- **单一日常库与工具链**：日常运行、UI 与真实链路验收统一连接 `.local/daily/official-store`，不另建独立测试库；`engines/cognee` 运行与单测统一使用受管虚拟环境 `.local/cognee-python/bin/python`。
+- **单一日常库与工具链**：日常运行、UI 与真实链路验收统一连接运行配置中的同一库（默认物理目录 `~/.memlane/library`，旧 `.local/daily/official-store` 为兼容入口），不另建独立测试库；`engines/cognee` 运行与单测统一使用受管虚拟环境 `.local/cognee-python/bin/python`。
 - **磁盘门禁与目录保护**：受管开发任务经 `scripts/task.py` 至少保留 `50 GiB`（运行中低于 `55 GiB` 自动停止；独立 `.app` 阈值 `2 GiB` / 告警 `5 GiB`）。**禁止清空 `build/`**（`scripts/disk-space.py` 依赖 `build/disk-cleanup/`，清理旧运行包前须核对 daemon/helper 所属完整包与配置依赖，依赖未知则保留；复盘见 [11-11 事故](docs/engineering/runtime-package-cleanup-incident-20261111.md)）。
 - **隐私、发版与提交身份**：运行配置、凭据与真实库留在 `.local/`，严禁提交；除非用户明确要求，不构建 DMG 或执行签名、公证、更新与 helper 安装。提交身份固定为 `zwhu <331946763@qq.com>`（仅写仓库配置、不改全局 `~/.gitconfig`），新克隆或独立工作区首次提交前执行 `sh scripts/install-hooks.sh`。
 - **过程产物隔离与文档生命周期**：临时草稿、截图、录屏与验收日志一律放 `docs/process/`（本地忽略），临时 `.app`/二进制走 `$TMPDIR` 并在退出时清理；单次超时与环境插曲仅在会话汇报，正式 `docs/` 严禁引用 `docs/process/`（`ML018` 拦截）。正式文档坚持「无 `docs/archive/`、唯一事实源、淘汰即 `git rm`、变更必同步」，细则见 [docs/process/README.md](docs/process/README.md) 与 [工程规范](docs/engineering/workflow.md#文档生命周期与清理标准2026-11-26-起执行)。

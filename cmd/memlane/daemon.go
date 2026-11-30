@@ -197,6 +197,9 @@ func runDaemon(ctx context.Context, args []string, stdout, stderr io.Writer) int
 }
 
 func serveDaemon(ctx context.Context, cfg runtimeConfig, attach bool, stdout io.Writer) (err error) {
+	if err := cfg.validateMigratedStore(); err != nil {
+		return err
+	}
 	if cur, rlimitErr := daemon.EnsureFileDescriptorLimit(daemon.DefaultTargetNoFileLimit); rlimitErr != nil {
 		log.Printf("daemon rlimit nofile raise skipped: current=%d err=%v", cur, rlimitErr)
 	}
@@ -318,6 +321,9 @@ func serveDaemon(ctx context.Context, cfg runtimeConfig, attach bool, stdout io.
 	stackCfg.DatasetExtractCooldown = 15 * time.Second
 	stackCfg.ConflictReviewInterval = gateway.DefaultConflictReviewInterval
 	stackCfg.ConflictReviewIdleDelay = gateway.DefaultConflictReviewIdleDelay
+	if err := cfg.validateMigratedStore(); err != nil {
+		return err
+	}
 	dbPath := filepath.Join(cfg.StoreRoot, "memlane.sqlite3")
 	if err := importLegacyStore(cfg, dbPath); err != nil {
 		return err

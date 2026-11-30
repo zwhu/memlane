@@ -33,14 +33,25 @@ func (s *session) environment() (*bootstrap.Environment, error) {
 		Python: sel.Python, UV: sel.UV, Source: sel.Source, Archive: sel.Archive, ModelCache: sel.ModelCache, Plugin: sel.Plugin,
 		SelectedAgents: sel.SelectedAgents,
 	}
-	if s.config.Root != "" {
-		opts.ProtectedStore = s.config.Root
-	} else if s.configPath != "" {
+	protected := s.config.Root
+	if !s.firstInstall() && s.config.StoreRoot != "" {
+		protected = s.config.StoreRoot
+	}
+	if protected != "" {
+		if !filepath.IsAbs(protected) {
+			protected = filepath.Join(filepath.Dir(s.configPath), protected)
+		}
+		opts.ProtectedStore = protected
+	} else if s.configPath != "" && s.Environment.StoreMode == "uninitialized" {
 		root, err := resolveSafePath(s.root)
 		if err != nil {
 			return nil, err
 		}
-		store, err := resolveSafePath(filepath.Join(filepath.Dir(s.configPath), "library"))
+		prospective, err := bootstrap.ProspectiveStoreRoot(s.configPath)
+		if err != nil {
+			return nil, err
+		}
+		store, err := resolveSafePath(prospective)
 		if err != nil {
 			return nil, err
 		}

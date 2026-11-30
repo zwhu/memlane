@@ -148,8 +148,7 @@ func RunInstallWorkerWith(ctx context.Context, env *Environment, assets fs.FS, c
 				return err
 			}
 		} else if errors.Is(err, os.ErrNotExist) {
-			prospectiveStore := filepath.Join(filepath.Dir(cfg.ConfigPath), "library")
-			if err := validateComponentLocation(EnvironmentOptions{Root: root, ProtectedStore: prospectiveStore}); err != nil {
+			if err := CheckProspectiveStoreLocation(root, cfg.ConfigPath); err != nil {
 				return err
 			}
 		} else {

@@ -109,6 +109,13 @@ func loadEnvironmentOptions(tok *kitui.Tokens, config Config, s EnvironmentSetup
 		}
 	}
 	options.DownloadSource = bootstrap.NormalizeDownloadSource(options.DownloadSource)
+	if config.OfficialData == "" && config.ConfigFile != "" {
+		if _, err := os.Lstat(config.ConfigFile); errors.Is(err, os.ErrNotExist) {
+			if err := bootstrap.CheckProspectiveStoreLocation(options.Root, config.ConfigFile); err != nil {
+				return options, err
+			}
+		}
+	}
 	if options.Root != "" && config.OfficialData != "" {
 		root, _ := filepath.Abs(options.Root)
 		store, _ := filepath.Abs(config.OfficialData)

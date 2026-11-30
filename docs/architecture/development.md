@@ -31,7 +31,7 @@ sh scripts/go.sh run ./cmd/memlane setup doctor --json
 
 ### 开发态运维约束
 
-- **单一日常库与重启边界**：日常运行、Native 界面与真机验证统一使用同一 `.local/daily/official-store`，不静默新建空库；服务源码、模型或配置变更时先用原配置 `dev stop`，再修改并 `dev start`。电脑重启后手动启动，开发态不注册 helper。
+- **单一日常库与重启边界**：日常运行、Native 界面与真机验证统一使用同一物理库 `~/.memlane/library`（旧日常路径为兼容链接），不静默新建空库；服务源码、模型或配置变更时先用原配置 `dev stop`，再修改并 `dev start`。电脑重启后手动启动，开发态不注册 helper。
 - **磁盘门禁与仓库钩子**：受管开发任务经 `scripts/task.py` 执行，至少保留 `50 GiB` 可用磁盘空间（运行中低于 `55 GiB` 自动停止；独立 `.app` 安装态监控阈值为最低 `2 GiB` / 告警线 `5 GiB`）。首次提交前执行 `sh scripts/install-hooks.sh` 启用局部 `.githooks` 与仓库级提交身份守卫（不改全局 `~/.gitconfig`）。除非用户明确要求，开发阶段不执行 DMG 打包、签名、公证、更新或 helper 安装。
 - **MyGo 字体抗锯齿补丁**：首页字体抗锯齿通过 `scripts/patches/mygo-antialiased.json` 固定 MyGo 0.7.4 两个源文件及其 SHA，`scripts/go.sh` 经 `scripts/mygo_sdk.py` 在 `.local/mygo-sdk/` 准备私有 SDK 并通过 `-modfile` 编译（不改模块缓存与 `go.mod`/`go.sum`）；升级 MyGo 前需先评审该补丁，上游支持等价主题标志后移除。
 - **代码图谱配置**：使用根目录 `mcp-arch.yaml` 的官方 Enola 配置，保留除 `manifests` 外全部默认源码解析器（停用 `manifests` 以防绕过忽略规则扫描 `build/`），更改索引配置后在项目图谱页手动更新，不启动文件监听。
@@ -74,7 +74,7 @@ python3 scripts/task.py -- python3 -m unittest discover -s scripts -p "test_*.py
 
 | 关键字段 | 配置含义 |
 | --- | --- |
-| `store_root` / `official_data` | 日常存储根目录（须为持久绝对路径，如 `.local/daily/official-store`），持有 `.service-owner` 单实例锁、`memlane.sqlite3` 与官方 `system/`、`data/` 目录；严禁指向 `$TMPDIR` 临时目录。 |
+| `store_root` / `official_data` | 日常存储根目录（须为持久绝对路径，默认用户目录下的 `.memlane/library`），持有 `.service-owner` 单实例锁、`memlane.sqlite3` 与官方 `system/`、`data/` 目录；严禁指向 `$TMPDIR` 临时目录。 |
 | `official_source`、`official_archive`、`service_commit` | 固定上游 Cognee 源码目录、原始归档与提交哈希（须匹配 [`engine/coding-memory-components.json`](../../engine/coding-memory-components.json)）；启动前经 `engines/cognee/runner.py` `verify_source` v2 校验，禁止修改上游源码或在源码目录留 `.pyc`/`.pyo`。 |
 | `python` | 受管 Python 3.12 虚拟环境入口（供 `engines/cognee` 子进程加载依赖），保留 venv 路径，不替换为符号链接指向的基础解释器。 |
 | `gateway_url` / `project_control.url` | Go 接入网关唯一 loopback origin（默认 `http://127.0.0.1:18790`），承接 `/api/*`、`/ingest`、`/recall`、`/mcp` 与 `/v1/chat/completions`。 |

@@ -88,6 +88,9 @@ func (e *Environment) InitializeStore(ctx context.Context, root string, assets f
 			return err
 		}
 		identity := StoreIdentity{Schema: 1, SourceCommit: e.Source.Managed.Spec.Commit, ModelDigest: e.Model.Spec.Digest()}
+		if _, err := PrepareDefaultStoreParent(root); err != nil {
+			return err
+		}
 		marker := filepath.Join(root, ".memlane-first-store.json")
 		b, err := privateRead(marker)
 		if err == nil {

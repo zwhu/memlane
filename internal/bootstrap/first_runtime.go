@@ -490,12 +490,14 @@ func ShutdownExternalRuntime(ctx context.Context, configPath string) error {
 	return supervisor.StopVerifiedOwner(ctx, cfg.Root, configPath, opts.stopGrace, opts.killWait)
 }
 
+const defaultRuntimeConfigRelativePath = "Library/Application Support/Memlane/runtime.json"
+
 func DefaultRuntimeConfig() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(home, "Library/Application Support/Memlane/runtime.json"), nil
+	return filepath.Join(home, defaultRuntimeConfigRelativePath), nil
 }
 
 func loadFirstRuntimeConfig(path string) (firstRuntimeConfig, error) {
@@ -576,7 +578,6 @@ func (e *Environment) prepareFirstRuntime(ctx context.Context, configPath string
 	if !filepath.IsAbs(configPath) {
 		return prepared, errors.New("首次运行配置需要绝对路径")
 	}
-	root := filepath.Join(filepath.Dir(configPath), "library")
 	_, statErr := os.Lstat(configPath)
 	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
 		return prepared, statErr
@@ -586,6 +587,7 @@ func (e *Environment) prepareFirstRuntime(ctx context.Context, configPath string
 	if err != nil && (upgrade || statErr == nil || !errors.Is(err, os.ErrNotExist)) {
 		return prepared, err
 	}
+	var root string
 	if existing {
 		root = config.Root
 		if e.Options.ProtectedStore != root || config.Commit != e.Source.Managed.Spec.Commit {
@@ -593,6 +595,14 @@ func (e *Environment) prepareFirstRuntime(ctx context.Context, configPath string
 		}
 	} else if e.Options.ProtectedStore != "" {
 		return prepared, errors.New("已有内容库缺少原运行配置，请恢复配置后继续")
+	} else {
+		root, err = ProspectiveStoreRoot(configPath)
+		if err != nil {
+			return prepared, err
+		}
+		if err := validateComponentLocation(EnvironmentOptions{Root: e.Options.Root, ProtectedStore: root}); err != nil {
+			return prepared, err
+		}
 	}
 	plan, err := e.Detect(ctx)
 	prepared.Plan = plan

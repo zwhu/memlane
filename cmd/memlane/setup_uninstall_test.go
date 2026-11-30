@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -45,10 +46,14 @@ func TestUninstallReportsRetainedHooks(t *testing.T) {
 		t.Fatalf("uninstall exited %d: %s", code, stderr.String())
 	}
 	var result struct {
-		Hosts []uninstalledHost `json:"hosts"`
+		Hosts     []uninstalledHost `json:"hosts"`
+		StoreRoot string            `json:"store_root"`
 	}
 	if err := json.Unmarshal(stdout.Bytes(), &result); err != nil || len(result.Hosts) != 1 {
 		t.Fatalf("uninstall result %s: %v", stdout.String(), err)
+	}
+	if result.StoreRoot != filepath.Join(dir, "store") {
+		t.Fatalf("uninstall did not preserve the configured library: %q", result.StoreRoot)
 	}
 	host := result.Hosts[0]
 	if host.Host != "codex" || !host.Applied || len(host.RetainedHooks) != 1 ||
@@ -58,5 +63,27 @@ func TestUninstallReportsRetainedHooks(t *testing.T) {
 	data, err := os.ReadFile(path)
 	if err != nil || strings.Contains(string(data), "/opt/memlane") || !strings.Contains(string(data), "/opt/user-lint") {
 		t.Fatalf("unexpected hooks after uninstall: %s, %v", data, err)
+	}
+}
+
+func TestUninstallPreviewResolvesUninitializedDefaultStoreReadOnly(t *testing.T) {
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	require(t, err)
+	t.Setenv("HOME", home)
+	t.Setenv("CODEX_HOME", home)
+	t.Setenv("MEMLANE_DEV_RUNTIME_CONFIG", "")
+	var stdout, stderr bytes.Buffer
+	if code := runUninstall(t.Context(), []string{"--host", "codex", "--dry-run", "--json"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("preview exited %d: %s", code, stderr.String())
+	}
+	var result struct {
+		StoreRoot string `json:"store_root"`
+	}
+	require(t, json.Unmarshal(stdout.Bytes(), &result))
+	if want := "~/.memlane/library"; result.StoreRoot != want {
+		t.Fatalf("preserved library = %q, want %q", result.StoreRoot, want)
+	}
+	if _, err := os.Stat(filepath.Join(home, ".memlane")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("preview created the default library parent: %v", err)
 	}
 }

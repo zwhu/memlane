@@ -8,7 +8,7 @@
 
 - [x] 2026-11-30 日常库已从 36 张物理表收敛到 **四张**。库版本为 v23，旧数据、权限与模型回执已对账，真实 Pi 采集、提炼、召回及重启读回通过。[分批记录与读写成本](../engineering/database-consolidation-todo.md)
 
-- [ ] 将数据库整体迁入用户目录 `~/.memlane/`，先盘点 Memlane、记忆引擎和宿主集成产生的文件，确定各自去向。验收覆盖旧数据读回、权限、Agent 新写入和重启后的库位置。[现有文件清单与搬库待办](../engineering/database-location-todo.md)
+- [x] **日常库已迁入 `~/.memlane/library`。** 开发与桌面配置共用原库，旧路径仍可读。已验证旧正文、历史问答、项目权限、真实 Pi 新写入、重启读回及跨会话召回。[迁移与回滚](../engineering/database-location-todo.md)
 
 ## P1 · 近期缺陷与体验
 

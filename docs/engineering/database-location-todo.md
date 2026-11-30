@@ -1,8 +1,8 @@
-# TODO · 将 Memlane 数据库整体迁入 `~/.memlane/`
+# Memlane 用户库位置与迁移
 
-状态为待排期。目标是让现有数据库随用户目录保存，桌面端和已连接的 Agent 继续共用同一份数据。业务库按整库迁移，保留全部表、索引及记录。具体子目录和非数据库文件的去向在实施前确定。[表结构收敛待办](database-consolidation-todo.md)另行跟踪。
+默认用户库为 `~/.memlane/library`。桌面、Agent、网关与 Cognee 共用这个目录。已有安装按运行配置中的绑定启动。四张物理业务表的设计见[业务库结构与迁移记录](database-consolidation-todo.md)。
 
-## 现有数据库位置
+## 迁移前的数据库位置
 
 2026-11-30 本机只读核对，仓库的 `.local/daily/runtime.json` 与 `~/Library/Application Support/Memlane/runtime.json` 都通过 `official_data` 指向仓库的 `.local/daily/official-store/`。当时 `~/.memlane/` 尚不存在。下表把该日常库根目录简写为 `<库根>`。[配置路径解析](../../cmd/memlane/runtime.go) · [业务库打开位置](../../cmd/memlane/daemon.go)
 
@@ -27,8 +27,28 @@
 | 写入宿主的集成内容 | Codex 的 `~/.codex/hooks.json`、`config.toml`；TRAE 的 `~/.trae/cli/hooks.json`、`~/.trae-cn/hooks.json` 及 TRAE CN 的 `User/mcp.json`；Pi 的 `~/.pi/agent/extensions/memlane-cognee/` 中有 `index.ts` 和 `host-binding.json` | 区分 Memlane 管理的文件和宿主共享配置里的条目。核对可执行文件、密钥的旧绝对路径，并以原有宿主验证连接。[宿主安装逻辑](../../core/hooks/install.go) |
 | 历史备份、迁移与诊断产物 | `.local/daily/backups/`、`migration-backup-*/`、`store-recovery-*/`、`*.migrated.bak`，以及旧插件目录、诊断 JSON 和验收日志 | 记录来源、最后使用方和恢复用途；待确认的历史文件单列。 |
 
-## 待办与完成条件
+## 首装和已有安装
 
-- [ ] 定稿文件清单。按日常开发和独立安装两种入口补查首装、升级、重启及各已连接宿主，记录每一类文件的产生方、实际路径、引用方，以及迁移、原地保留或重建的决定。
-- [ ] 将数据库整体迁入 `~/.memlane/`。实施前确定 Memlane 和 Cognee 各库及原始材料的落点，核对文件内和库内的旧路径，准备一致性备份、切换与回滚步骤。
-- [ ] 验证原有项目、会话、权限、各表记录和数据库完整性。由桌面端读回旧原文，再用已连接的 Agent 写入一条新记录并召回；重启后复核两端仍指向同一库，旧位置不再产生数据库写入。
+正常首装由桌面、安装 worker 与 CLI 共用默认库解析规则。新目录的父目录权限为 `0700`。自定义配置保留独立的库位置。原有运行配置继续决定库位置；缺少配置且旧版同级 `library/` 尚在时沿用原库。如果新旧位置均存在，只有两者指向同一份库才可自动继续。
+
+## 开发日常库迁移
+
+1. 确认两份外部运行配置均绑定同一库，项目权限及已知旧正文能读回。在提炼、补图与采集写入空闲时退出桌面并正常停止实际持锁的 daemon。
+2. 在 macOS 本机同一 APFS 卷上，由迁移工具获取服务和桌面锁，检查其他存储文件占用，克隆整棵库目录和两份配置，验证备份中的 SQLite 可以读回。备份和迁移身份保存在 `~/.memlane/.library-migration/`。
+3. 运行下面的 `move`。工具交换目录项，原库保持相同 inode，旧绝对路径通过兼容链接到达同一数据。配置按字段更新，保留两份配置各自的网络地址、模型、凭据和其他设置。老宿主、Cognee 已落盘的文档链接以及历史回执可继续引用旧路径。
+4. 用原运行配置启动，核对新旧路径指向同一库、SQLite 完整性、项目及权限、已知旧正文和历史问答。用已有 Agent 写入一条真实问答，核对原文、召回回执及重启后的读回结果。
+5. 需要撤回时先停止写入，用相同参数将 `move` 换成 `rollback`。回滚移动现用库并保留切换以后的新写入；两端已产生的文档绝对路径都需要继续可读。异常中断后使用相同参数恢复。
+
+```sh
+sh scripts/go.sh run ./scripts/store-move move \
+  "$PWD/.local/daily/official-store" "$HOME/.memlane/library" \
+  "$PWD/.local/daily/runtime.json" "$HOME/Library/Application Support/Memlane/runtime.json"
+```
+
+库内的 `data/`、`system/`、Agent 密钥、锁、运行缓存和日志随库整体迁移。库外的运行配置、组件、旧账本、历史备份与宿主自有配置保留在原位置。开发库迁移工具面向两份显式外部配置的同卷场景；带首装身份回执的既有安装继续使用自己的配置绑定。
+
+## 2026-12-01 日常库验收
+
+两份运行配置现已指向 `~/.memlane/library`。旧路径 `.local/daily/official-store` 与新路径解析到相同目录和同一 v23 业务库文件，迁移前后 inode 一致。切换时有 1,474 条可见文档记录仍引用旧路径。迁移前备份中的业务库、Cognee 关系库及缓存库均通过 SQLite 完整性快检。
+
+网关重启后，旧文档正文、历史问答、项目配置与权限摘要和切换前逐项一致。使用现有 Pi 接入产生的新问答与工具记录均已保存，问答提炼成功。重启后可读回新问答及先前召回的全部 8 条命中。随后从全新会话关闭会话上下文进行混合检索，返回的正文片段中包含本次 Pi 问答的唯一验收编号。

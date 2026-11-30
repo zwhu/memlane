@@ -102,46 +102,31 @@ xattr -dr com.apple.quarantine /Applications/Memlane.app
 
 ### 7.1 依赖与数据存放位置
 
-Memlane 默认将运行依赖与本地数据库全部隔离存放在 `~/Library/Application Support/Memlane/` 中，**不会修改系统自带或 Homebrew / pyenv 中的 Python 环境**：
+当前开发版首装把个人记忆库放在 `~/.memlane/library/`，运行配置和受管依赖放在 `~/Library/Application Support/Memlane/`。已有安装以运行配置中的库位置为准。
 
 | 类别 | 包含内容 | 默认路径 | 卸载说明 |
 | --- | --- | --- | --- |
-| **桌面应用与登录项** | `Memlane.app`、macOS 登录项（`SMAppService`）与旧版 LaunchAgent | `/Applications/Memlane.app`、`~/Library/LaunchAgents/io.github.zwhu.memlane.plist`（及旧版 `com.memlane.desktop.plist`） | 传 `--remove-app` 移除 `.app`（系统会自动清理登录项），脚本同时清理 LaunchAgent |
-| **记忆引擎与运行依赖** | 官方 **Cognee**（`1.6.7`）源码与运行包、**LanceDB**（`0.39.0`）、**Ladybug**（`0.19.0`，含 `kuzu` 兼容层）、`fastembed` / `onnxruntime`、本地向量模型 `BAAI/bge-small-zh-v1.5`、独立 OpenSSL（`3.5.9`）、隔离安装的 Python 3.12 / `uv` 与 Agent 插件 | `~/Library/Application Support/Memlane/components/`（`cognee-*`、`runtime-*`、`embedding-*`、`python-*`、`uv-*`、`plugin-integrations-*`、`installation/`） | 运行 `--apply` **自动全部移除** |
+| **桌面应用与登录项** | `Memlane.app`、macOS 登录项（`SMAppService`）与旧版 LaunchAgent | `/Applications/Memlane.app`、`~/Library/LaunchAgents/io.github.zwhu.memlane.plist`（及旧版 `com.memlane.desktop.plist`） | 退出后可单独移除桌面应用；在 macOS 设置核对登录项 |
+| **记忆引擎与运行依赖** | 官方 **Cognee**（`1.6.7`）源码与运行包、**LanceDB**（`0.39.0`）、**Ladybug**（`0.19.0`，含 `kuzu` 兼容层）、`fastembed` / `onnxruntime`、本地向量模型 `BAAI/bge-small-zh-v1.5`、独立 OpenSSL（`3.5.9`）、隔离安装的 Python 3.12 / `uv` 与 Agent 插件 | `~/Library/Application Support/Memlane/components/`（`cognee-*`、`runtime-*`、`embedding-*`、`python-*`、`uv-*`、`plugin-integrations-*`、`installation/`） | 卸载宿主接入时保留这些组件 |
 | **宿主 Agent 接入项** | Codex、Antigravity、pi、TraeX、TRAE IDE 中的 Memlane 插件/Hook 配置及插件运行态缓冲 | `~/.codex/`、`~/.gemini/config/`、`~/.pi/agent/extensions/memlane-cognee`、`~/.traecli/`、`~/.trae/`、`~/.trae-cn/hooks.json`、`~/.cognee-plugin/` 中 Memlane 条目 | 运行 `--apply` **仅移除 Memlane 条目并生成时间戳备份**，不删除其他插件或 MCP 配置 |
-| **个人记忆库与运行配置** | **Cognee** 关系库（`cognee_db` / `cache.db`）、**LanceDB** 向量库（`cognee.lancedb`）、**Ladybug** 图数据库（`cognee_graph_kuzu`）及其隔离的 JSON 扩展（`home/.lbdb/`）、外置状态库与 `runtime.json` | `~/Library/Application Support/Memlane/library/`（或旧版 `official-store/`）及同级配置文件与日志 | 默认**保留**以便重装恢复；传 `--remove-data --confirm-remove-data` 可一并彻底删除（不可逆） |
+| **个人记忆库与运行配置** | **Cognee** 关系库（`cognee_db` / `cache.db`）、**LanceDB** 向量库（`cognee.lancedb`）、**Ladybug** 图数据库（`cognee_graph_kuzu`）及其隔离的 JSON 扩展（`home/.lbdb/`）、外置状态库与 `runtime.json` | 新装库位于 `~/.memlane/library/`，旧安装保留原库位置。默认运行配置为 `~/Library/Application Support/Memlane/runtime.json` | 当前程序的 `setup uninstall --dry-run --json` 显示保留的库路径。重装恢复须同时保留库和运行配置 |
 
-### 7.2 使用安全卸载脚本（推荐）
+### 7.2 预览保留的库和宿主配置
 
-卸载脚本 `scripts/uninstall.py`（发版分支提供）仅使用 macOS 自带 Python 3 标准库（零第三方依赖），内置 `.service-owner` 运行锁 / 残留进程端口检测与防符号链接逃逸保护：服务仍在运行时会自动拒绝执行。
-
-如果你仅安装了 `.dmg`（本地未克隆仓库），可先下载该脚本到临时目录再运行（如已克隆仓库，将下方 `/tmp/memlane-uninstall.py` 替换为 `scripts/uninstall.py` 即可）：
+用正在使用的 Memlane 程序查看卸载预览。当前开发版输出会列出受影响的宿主配置和保留的个人记忆库。通过自定义配置启动时，在同一命令附加 `--config` 和原配置的绝对路径。
 
 ```sh
-# 获取安全卸载脚本（仅需执行一次）
-curl -fsSL https://raw.githubusercontent.com/zwhu/memlane/main/scripts/uninstall.py -o /tmp/memlane-uninstall.py
-
-# 1. 先运行 dry-run（默认模式，仅预览计划操作，不修改任何文件）
-python3 /tmp/memlane-uninstall.py
-
-# 2. 卸载应用与全部隔离依赖（移除 Memlane.app、Cognee/LanceDB/Ladybug 等运行库、向量模型、LaunchAgent 及宿主 Memlane 条目；保留个人记忆数据库）
-python3 /tmp/memlane-uninstall.py --apply --remove-app
-
-# 3. 如需彻底清除所有个人记忆库与运行配置（含 Cognee / LanceDB / Ladybug 数据库与隔离扩展，不可逆，需双重确认）
-python3 /tmp/memlane-uninstall.py --apply --remove-app --remove-data --confirm-remove-data
-
-# 完成后可清理临时脚本
-rm -f /tmp/memlane-uninstall.py
+/Applications/Memlane.app/Contents/MacOS/Memlane setup uninstall --dry-run --json
 ```
 
-> 若仅想重装运行依赖、暂时保留 `Memlane.app` 与记忆库，去掉 `--remove-app` 直接运行 `python3 /tmp/memlane-uninstall.py --apply` 即可。
+确认预览后，使用 `setup uninstall --apply` 停止服务并移除属于 Memlane 的宿主接入项。运行配置、个人数据库和组件文件保留在各自的位置。
 
 ### 7.3 可选：手动清理外部共享依赖与缓存
 
-出于安全考虑，卸载脚本**不会删除**可能被其他开发工具共用的系统级或用户级组件。如果你仅因试用 Memlane 手动安装了以下组件并确认不再需要，可按需手动卸载：
+出于安全考虑，卸载命令保留系统级和用户级共享组件。如果你仅因试用 Memlane 手动安装了以下组件并确认不再需要，可按需手动卸载：
 
 - **手动安装的 `uv`**：若通过 Homebrew 安装可执行 `brew uninstall uv`；若通过官网脚本安装可移除 `~/.local/bin/uv`（及 `~/.local/bin/uvx`）。
 - **手动安装的 Python 3.12**：若通过 `uv` 安装可执行 `uv python uninstall 3.12.12`；若通过 Homebrew 安装可执行 `brew uninstall python@3.12`。
-- **用户目录残留的 Ladybug / Cognee 缓存**：Memlane 独立 `.app` 默认将 Ladybug JSON 扩展隔离在 `~/Library/Application Support/Memlane/library/home/.lbdb/`；若本机曾单独运行过 Ladybug、Cognee 或早期开发版本，确认没有其他项目依赖后，可检查并清理 `~/.lbdb` 以及已为空或不再需要的 `~/.cognee-plugin` 目录。
+- **用户目录残留的 Ladybug / Cognee 缓存**：Memlane 独立 `.app` 默认将 Ladybug JSON 扩展隔离在个人库中的 `home/.lbdb/`；若本机曾单独运行过 Ladybug、Cognee 或早期开发版本，确认没有其他项目依赖后，可检查并清理 `~/.lbdb` 以及已为空或不再需要的 `~/.cognee-plugin` 目录。
 
-> 如果不想使用脚本，也可在完全退出 Memlane 后手动将 `/Applications/Memlane.app` 移入废纸篓，删除 `~/Library/Application Support/Memlane`（即会一并移除隔离安装的 Cognee、LanceDB、Ladybug 运行库、向量模型与本地记忆库），并按上表检查清理对应宿主配置文件中的 Memlane 条目。
+> 移除桌面应用可在退出 Memlane 后将 `/Applications/Memlane.app` 移入废纸篓。保留实际库目录及 `runtime.json` 可供重装时读回原库。
