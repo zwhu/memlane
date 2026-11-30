@@ -72,7 +72,7 @@ type activeProfileGate struct {
 }
 
 func (g activeProfileGate) ResolveActive(ctx context.Context) (*completion.ActiveProfile, error) {
-	state, err := g.store.GetGenerationState(ctx)
+	state, err := g.store.GetGenerationConfiguration(ctx)
 	if err != nil {
 		return nil, err
 	}

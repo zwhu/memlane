@@ -8,8 +8,9 @@ import (
 
 const operationsWorkSourcesDDL = generationOperationSourcesDDL + profilesToolgraphDDL
 
-const operationsWorkDDL = operationsTableStart + operationsRecallKinds + `,'validation','handoff','profile_current','profile_attempt','tool_graph')),` +
-	operationsRecallFields + `,
+const operationsWorkKinds = operationsRecallKinds + `,'validation','handoff','profile_current','profile_attempt','tool_graph'`
+
+const operationsWorkFields = operationsRecallFields + `,
  profile_id TEXT NOT NULL DEFAULT '', profile_revision INTEGER NOT NULL DEFAULT 0,
  digest TEXT NOT NULL DEFAULT '', registered_revision INTEGER NOT NULL DEFAULT 0,
  plain_passed INTEGER NOT NULL DEFAULT 0, schema_passed INTEGER NOT NULL DEFAULT 0, quality_passed INTEGER NOT NULL DEFAULT 0,
@@ -26,14 +27,21 @@ const operationsWorkDDL = operationsTableStart + operationsRecallKinds + `,'vali
  created_at TEXT NOT NULL DEFAULT '', started_at TEXT NOT NULL DEFAULT '', ended_at TEXT NOT NULL DEFAULT '',
  updated_at TEXT NOT NULL DEFAULT '',
  payload_json TEXT NOT NULL DEFAULT '{}', runtime_payload_json TEXT NOT NULL DEFAULT '{}',
- progress_json TEXT NOT NULL DEFAULT '{}', extra_json TEXT NOT NULL DEFAULT '{}',
-` + operationsRecallConstraints + `,
+ progress_json TEXT NOT NULL DEFAULT '{}', extra_json TEXT NOT NULL DEFAULT '{}'
+`
+
+const operationsWorkConstraints = operationsRecallConstraints + `,
  CHECK(kind NOT IN ('validation','handoff','profile_current','profile_attempt','tool_graph') OR op_status IS NOT NULL),
  CHECK(kind NOT IN ('profile_current','profile_attempt','tool_graph') OR dataset_id IS NOT NULL),
  CHECK(kind<>'profile_current' OR operation_id IS NOT NULL),
  CHECK(kind<>'profile_attempt' OR instance_id IS NOT NULL),
  CHECK(kind<>'tool_graph' OR (operation_id IS NOT NULL AND namespace IS NOT NULL AND namespace IN ('control','service')))
-` + operationsRecallIndexes + `
+`
+
+const operationsWorkDDL = operationsTableStart + operationsWorkKinds + `)),` +
+	operationsWorkFields + `,` + operationsWorkConstraints + operationsWorkIndexes
+
+const operationsWorkIndexes = operationsRecallIndexes + `
 CREATE UNIQUE INDEX idx_operations_validation ON operations(operation_id) WHERE kind='validation';
 CREATE INDEX idx_operations_validation_digest ON operations(digest,registered_revision) WHERE kind='validation';
 CREATE UNIQUE INDEX idx_operations_handoff ON operations(operation_id) WHERE kind='handoff';

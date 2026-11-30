@@ -1203,7 +1203,7 @@ func TestR204PendingCatalogPublishNotBlockedByUnverifiedModelAndRetryable(t *tes
 	s, store, _ := testServer(t, func(cfg *Config) { cfg.Projector = proj })
 
 	// Force model unverified (startup error) so LLM extraction is paused.
-	_, err := store.DB().ExecContext(ctx, `UPDATE registry SET startup_error='model_unverified' WHERE record_kind='generation_state'`)
+	_, err := store.DB().ExecContext(ctx, `UPDATE registry SET startup_error='model_unverified' WHERE record_kind='global' AND generation_present=1`)
 	must(t, err)
 	must(t, store.MarkCatalogPublishPending(ctx, "ds", "p"))
 

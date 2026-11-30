@@ -12,7 +12,7 @@ func TestMigrateRegistryPreservesRawIdentitiesAndDormantACL(t *testing.T) {
 	old, err := OpenPrivateSQLite(path)
 	must(t, err)
 	must(t, execSQL(ctx, old, storeBaseDDL+catalogDocumentsDDL+catalogDocumentIndexes+catalogDocumentViews+
-		conversationUnifiedDDL+conversationUnifiedIndexes+`
+		conversationUnifiedDDL+conversationUnifiedIndexes+operationsWorkDDL+recallViewsDDL+operationsWorkViews+`
 		INSERT INTO schema_meta VALUES(1,20,'created','updated');
 		INSERT INTO projects(id,name,dataset_id) VALUES
 			('same','Project','main'),('other','Other','other'),(NULL,'historical project 1','old1'),

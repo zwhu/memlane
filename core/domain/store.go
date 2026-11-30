@@ -12,7 +12,7 @@ import (
 	"modernc.org/sqlite"
 )
 
-const SchemaVersion = 21
+const SchemaVersion = 22
 const utcNSLayout = "2006-01-02T15:04:05.000000000Z"
 const utcMicroLayout = "2006-01-02T15:04:05.000000+00:00"
 
@@ -164,23 +164,33 @@ func OpenStore(path string) (*Store, error) {
 				return err
 			}
 		}
+		now := NowUTCNS()
 		if version < 21 {
 			if err := migrateRegistryRows(ctx, tx); err != nil {
 				return err
 			}
+			if err := execSQL(ctx, tx, `
+				INSERT INTO registry(record_kind,access,capture,auto_process) VALUES('defaults','maintain',1,1)
+					`+registrySingletonConflict+` DO NOTHING;
+				INSERT INTO registry(record_kind,updated_at) VALUES('generation_state',?)
+					`+registrySingletonConflict+` DO NOTHING;`, now); err != nil {
+				return err
+			}
 		}
-		now := NowUTCNS()
-		if err := execSQL(ctx, tx, `
-			INSERT INTO registry(record_kind,access,capture,auto_process) VALUES('defaults','maintain',1,1)
-				`+registrySingletonConflict+` DO NOTHING;
-			INSERT INTO registry(record_kind,updated_at) VALUES('generation_state',?)
-				`+registrySingletonConflict+` DO NOTHING;`, now); err != nil {
+		if version >= SchemaVersion {
+			return nil
+		}
+		if err := migrateRegistryGlobal(ctx, tx); err != nil {
 			return err
 		}
-		_, err = tx.Exec(`INSERT INTO schema_meta VALUES(1,?,?,?)
+		if err := execSQL(ctx, tx, `INSERT INTO schema_meta VALUES(1,?,?,?)
 			ON CONFLICT(singleton) DO UPDATE SET schema_version=excluded.schema_version, updated_at=excluded.updated_at
-			WHERE schema_meta.schema_version <> excluded.schema_version`, SchemaVersion, now, now)
-		return err
+			WHERE schema_meta.schema_version <> excluded.schema_version`, SchemaVersion, now, now); err != nil {
+			return err
+		}
+		return execSQL(ctx, tx, `UPDATE registry SET (schema_created_at,schema_updated_at) =
+			(SELECT created_at,updated_at FROM schema_meta WHERE singleton=1) WHERE record_kind='global'`)
+
 	})
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("initialize domain store: %w", err), db.Close())

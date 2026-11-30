@@ -259,7 +259,7 @@ func TestClearCatalogProjection(t *testing.T) {
 			want = 5 // Binding, relation, removed owner, filter, and capture message survive projection clearing.
 		}
 		if name == "registry" {
-			want = 8 // Project, alias, agent, ACL, common, model, defaults, and generation state.
+			want = 7 // Project, alias, agent, ACL, common, model, and global.
 		}
 		if name == "operations" {
 			want = 9 // Retired history, recall records, and five model, profile, and tool graph records.

@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/url"
@@ -373,12 +374,29 @@ func (s *Store) IsGenerationDigestValidated(ctx context.Context, digest string) 
 	return passed, err
 }
 
+const generationConfigurationColumns = `schema_version,revision,active_profile_id,active_revision,next_profile_id,next_revision,startup_error,
+	connected_agent_selections_json,removed_profiles_json,updated_at`
+
 func (s *Store) GetGenerationState(ctx context.Context) (GenerationState, error) {
+	return s.getGenerationState(ctx, true)
+}
+
+// GetGenerationConfiguration reads settings without joining historical operation receipts.
+func (s *Store) GetGenerationConfiguration(ctx context.Context) (GenerationState, error) {
+	return s.getGenerationState(ctx, false)
+}
+
+func (s *Store) getGenerationState(ctx context.Context, withReceipts bool) (GenerationState, error) {
 	var state GenerationState
-	err := s.db.QueryRowContext(ctx, `SELECT schema_version,revision,active_profile_id,active_revision,next_profile_id,next_revision,startup_error,
-		connected_agent_selections_json,operations_json,removed_profiles_json,updated_at FROM generation_state WHERE singleton=1`).
-		Scan(&state.SchemaVersion, &state.Revision, &state.ActiveProfileID, &state.ActiveRevision, &state.NextProfileID, &state.NextRevision,
-			&state.StartupError, &state.ConnectedAgentSelectionsJSON, &state.OperationsJSON, &state.RemovedProfilesJSON, &state.UpdatedAt)
+	columns := generationConfigurationColumns
+	targets := []any{&state.SchemaVersion, &state.Revision, &state.ActiveProfileID, &state.ActiveRevision,
+		&state.NextProfileID, &state.NextRevision, &state.StartupError, &state.ConnectedAgentSelectionsJSON,
+		&state.RemovedProfilesJSON, &state.UpdatedAt}
+	if withReceipts {
+		columns += ",operations_json"
+		targets = append(targets, &state.OperationsJSON)
+	}
+	err := s.db.QueryRowContext(ctx, "SELECT "+columns+" FROM generation_state WHERE singleton=1").Scan(targets...)
 	return state, rowError(err)
 }
 
@@ -391,18 +409,24 @@ func (s *Store) SetActiveGeneration(ctx context.Context, profileID string, revis
 		if removed {
 			return fmt.Errorf("generation profile removed: %w", ErrForbidden)
 		}
-		return execSQL(ctx, tx, `UPDATE registry SET active_profile_id=?,active_revision=?,revision=revision+1,updated_at=?
-			WHERE record_kind='generation_state' AND (active_profile_id<>? OR active_revision<>?)`, profileID, revision, NowUTCMicro(), profileID, revision)
+		return execSQL(ctx, tx, `UPDATE registry SET active_profile_id=?,active_revision=?,generation_revision=generation_revision+1,updated_at=?
+			WHERE record_kind='global' AND generation_present=1 AND (active_profile_id<>? OR active_revision<>?)`, profileID, revision, NowUTCMicro(), profileID, revision)
 	})
 }
 
 func (s *Store) GetGenerationOperation(ctx context.Context, id string) (json.RawMessage, error) {
 	var value json.RawMessage
 	var raw string
-	err := s.db.QueryRowContext(ctx, `SELECT value FROM generation_state, json_each(operations_json)
-  WHERE singleton=1 AND key=? AND type='object'`, id).Scan(&raw)
+	err := s.db.QueryRowContext(ctx, `SELECT payload_json FROM operations
+		WHERE kind='model_receipt' AND namespace='generation' AND operation_id=? AND op_status IN ('recorded','legacy_object')`, id).Scan(&raw)
 	if err == nil {
 		value = json.RawMessage(raw)
+	} else if errors.Is(err, sql.ErrNoRows) {
+		// A malformed source used to reject lookups rather than report a missing receipt.
+		var sourceType string
+		if sourceErr := s.db.QueryRowContext(ctx, `SELECT json_type(COALESCE(`+archivedReceiptMap+`,'{}'))`).Scan(&sourceType); sourceErr != nil {
+			return nil, sourceErr
+		}
 	}
 	return value, rowError(err)
 }
@@ -414,13 +438,15 @@ func RecordGenerationOperation(ctx context.Context, tx *sql.Tx, id string, resul
 	if !generationIdentifier.MatchString(id) {
 		return ErrInvalidArgument
 	}
-	record, err := json.Marshal(map[string]any{id: map[string]any{"recorded": true, "result": result}})
+	record, err := json.Marshal(map[string]any{"recorded": true, "result": result})
 	if err != nil {
 		return err
 	}
-	update, err := tx.ExecContext(ctx, `UPDATE registry
-  SET operations_json=json_patch(operations_json,?)
-  WHERE record_kind='generation_state' AND NOT EXISTS(SELECT 1 FROM json_each(operations_json) WHERE key=?)`, string(record), id)
+	update, err := tx.ExecContext(ctx, `INSERT INTO operations(kind,namespace,operation_id,op_status,payload_json)
+		SELECT 'model_receipt','generation',?,'recorded',json_patch('{}',?) FROM registry
+		WHERE record_kind='global' AND generation_present=1
+		  AND json_type(COALESCE(`+archivedReceiptMap+`,'{}')) IS NOT NULL
+		ON CONFLICT(namespace,operation_id) WHERE kind='model_receipt' DO NOTHING`, id, string(record))
 	if err != nil {
 		return err
 	}
@@ -434,7 +460,7 @@ func RecordGenerationOperation(ctx context.Context, tx *sql.Tx, id string, resul
 func (s *Store) SetGenerationStartupError(ctx context.Context, code string) error {
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
 		return execSQL(ctx, tx, `UPDATE registry SET startup_error=?,updated_at=?
-  WHERE record_kind='generation_state' AND startup_error<>?`, code, NowUTCMicro(), code)
+  WHERE record_kind='global' AND generation_present=1 AND startup_error<>?`, code, NowUTCMicro(), code)
 	})
 }
 

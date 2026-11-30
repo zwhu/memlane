@@ -632,7 +632,7 @@ func (s *Server) extractionPauseState(ctx context.Context, enginePhase, startupE
 	if hasPending, err := s.hasPendingGenerationHandoffs(ctx); err == nil && hasPending {
 		return true, "handoff_unconfirmed"
 	}
-	if state, err := s.cfg.Store.GetGenerationState(ctx); err == nil {
+	if state, err := s.cfg.Store.GetGenerationConfiguration(ctx); err == nil {
 		if strings.TrimSpace(state.StartupError) != "" {
 			return true, strings.TrimSpace(state.StartupError)
 		}
@@ -793,7 +793,7 @@ func (s *Server) monitor(w http.ResponseWriter, r *http.Request) {
 
 	startupError := firstNonEmptyString(startupEngineErr, startupPrepareErr, s.startupModelError())
 	if startupError == "" {
-		if genState, genErr := s.cfg.Store.GetGenerationState(ctx); genErr == nil {
+		if genState, genErr := s.cfg.Store.GetGenerationConfiguration(ctx); genErr == nil {
 			startupError = strings.TrimSpace(genState.StartupError)
 		}
 	}

@@ -1428,7 +1428,7 @@ func TestRemoveProfileBlockedByPendingHandoffAndOrphanUnlocked(t *testing.T) {
 func TestGenerationValidationAndActivation(t *testing.T) {
 	s, store, fake := testServer(t, nil)
 	ctx := context.Background()
-	_, err := store.DB().ExecContext(ctx, `UPDATE registry SET active_profile_id='', active_revision=0, revision=0 WHERE record_kind='generation_state'`)
+	_, err := store.DB().ExecContext(ctx, `UPDATE registry SET active_profile_id='', active_revision=0, generation_revision=0 WHERE record_kind='global' AND generation_present=1`)
 	must(t, err)
 	secret := "privatecredentialabc123"
 	profile := fmt.Sprintf(`{"mode":"provider","provider":"openai","model":"model","endpoint":"https://provider.invalid/v1","api_key":%q,"temperature":0}`, secret)
@@ -1582,7 +1582,7 @@ func TestGenerationModelStatusOutputLanguage(t *testing.T) {
 func TestApplyActiveGenerationStartup(t *testing.T) {
 	s, store, fake := testServer(t, nil)
 	ctx := context.Background()
-	_, err := store.DB().ExecContext(ctx, `UPDATE registry SET active_profile_id='', active_revision=0 WHERE record_kind='generation_state'`)
+	_, err := store.DB().ExecContext(ctx, `UPDATE registry SET active_profile_id='', active_revision=0 WHERE record_kind='global' AND generation_present=1`)
 	must(t, err)
 	must(t, s.ApplyActiveGeneration(ctx))
 	if len(fake.apply) != 0 {

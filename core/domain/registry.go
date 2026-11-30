@@ -510,7 +510,7 @@ func (s *Store) SetACLOverride(ctx context.Context, a ACLOverride) error {
 
 func (s *Store) UpdateACLOverride(ctx context.Context, a ACLOverride, expected *int) error {
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
-		result, err := tx.ExecContext(ctx, `UPDATE registry SET revision=revision+1 WHERE record_kind='defaults' AND (? IS NULL OR revision=?)`, expected, expected)
+		result, err := tx.ExecContext(ctx, `UPDATE registry SET revision=revision+1 WHERE record_kind='global' AND defaults_present=1 AND (? IS NULL OR revision=?)`, expected, expected)
 		if err != nil {
 			return err
 		}
@@ -739,8 +739,9 @@ func (s *Store) UpsertRegistryDefaults(ctx context.Context, p RegistryDefaults) 
 		return err
 	}
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
-		return execSQL(ctx, tx, `INSERT INTO registry(record_kind,`+registryDefaultsColumns+`)
-			VALUES('defaults',?,?,?,?,?,?,?,?,?,?) `+registrySingletonConflict+` DO UPDATE SET
+		return execSQL(ctx, tx, `INSERT INTO registry(record_kind,defaults_present,`+registryDefaultsColumns+`)
+			VALUES('global',1,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(record_kind) WHERE record_kind='global' DO UPDATE SET
+			defaults_present=1,
 			access=excluded.access, capture=excluded.capture, auto_process=excluded.auto_process,
 			revision=excluded.revision, service_namespace=excluded.service_namespace, runtime_catalog_imported=excluded.runtime_catalog_imported,
 			reserved_datasets_json=excluded.reserved_datasets_json, tool_graph_json=excluded.tool_graph_json, host_targets_json=excluded.host_targets_json,
@@ -766,7 +767,7 @@ func (s *Store) UpsertCommonConfig(ctx context.Context, p CommonConfig) error {
 	}
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
 		return execSQL(ctx, tx, `INSERT INTO registry(record_kind,`+commonConfigColumns+`)
-			VALUES('common',?,?,?,?,?,?,?,?,?,?,?) `+registrySingletonConflict+` DO UPDATE SET
+			VALUES('common',?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(record_kind) WHERE record_kind='common' DO UPDATE SET
 			id=excluded.id, name=excluded.name, kind=excluded.kind,
 			dataset_id=excluded.dataset_id, dataset_name=excluded.dataset_name, code_enabled=excluded.code_enabled,
 			status=excluded.status, desired_revision=excluded.desired_revision, operation_id=excluded.operation_id,

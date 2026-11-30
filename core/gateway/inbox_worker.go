@@ -1949,7 +1949,7 @@ func (w *InboxWorker) expectedDigest(ctx context.Context) (string, error) {
 	if w.server != nil {
 		return w.server.expectedActiveModelDigest(ctx)
 	}
-	state, err := w.cfg.Store.GetGenerationState(ctx)
+	state, err := w.cfg.Store.GetGenerationConfiguration(ctx)
 	if err != nil {
 		return "", err
 	}

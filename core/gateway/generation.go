@@ -170,7 +170,7 @@ func (s *Server) generation(w http.ResponseWriter, r *http.Request) {
 	if hasPending, err := s.hasPendingGenerationHandoffs(ctx); err == nil && hasPending {
 		s.maybeReconcileHandoffs(ctx, false)
 	}
-	state, err := s.cfg.Store.GetGenerationState(ctx)
+	state, err := s.cfg.Store.GetGenerationConfiguration(ctx)
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -508,7 +508,7 @@ func (s *Server) saveProfile(w http.ResponseWriter, r *http.Request) {
 	s.generationMu.Lock()
 	defer s.generationMu.Unlock()
 	if in.ExpectedRevision != nil {
-		state, err := s.cfg.Store.GetGenerationState(r.Context())
+		state, err := s.cfg.Store.GetGenerationConfiguration(r.Context())
 		if err != nil {
 			writeDomainError(w, err)
 			return
@@ -600,7 +600,7 @@ func (s *Server) removeProfile(w http.ResponseWriter, r *http.Request) {
 	}
 	s.generationMu.Lock()
 	defer s.generationMu.Unlock()
-	state, err := s.cfg.Store.GetGenerationState(ctx)
+	state, err := s.cfg.Store.GetGenerationConfiguration(ctx)
 	if err == nil {
 		err = checkGenerationRevision(state, in.ExpectedRevision)
 	}
@@ -767,7 +767,7 @@ func (s *Server) prepareValidation(w http.ResponseWriter, r *http.Request, async
 	// Hold generationMu only for reading state, profile snapshot, and credentials.
 	// Release it before checking/registering validation execution or probing models.
 	s.generationMu.Lock()
-	state, err := s.cfg.Store.GetGenerationState(ctx)
+	state, err := s.cfg.Store.GetGenerationConfiguration(ctx)
 	if err == nil {
 		err = checkGenerationRevision(state, in.ExpectedRevision)
 	}
@@ -1376,7 +1376,7 @@ func (s *Server) selectNextGeneration(w http.ResponseWriter, r *http.Request, in
 	ctx := r.Context()
 	s.generationMu.Lock()
 	defer s.generationMu.Unlock()
-	state, err := s.cfg.Store.GetGenerationState(ctx)
+	state, err := s.cfg.Store.GetGenerationConfiguration(ctx)
 	if err == nil {
 		err = checkGenerationRevision(state, in.ExpectedRevision)
 	}
@@ -1402,8 +1402,8 @@ func (s *Server) selectNextGeneration(w http.ResponseWriter, r *http.Request, in
 	}
 	receipt := map[string]any{"next": generationRef{p.ProfileID, p.Revision}}
 	err = s.cfg.Store.WithTx(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `UPDATE registry SET next_profile_id=?,next_revision=?,revision=revision+1,updated_at=?
-   WHERE record_kind='generation_state' AND (next_profile_id<>? OR next_revision<>?)`, p.ProfileID, p.Revision, domain.NowUTCMicro(), p.ProfileID, p.Revision)
+		_, err := tx.ExecContext(ctx, `UPDATE registry SET next_profile_id=?,next_revision=?,generation_revision=generation_revision+1,updated_at=?
+   WHERE record_kind='global' AND generation_present=1 AND (next_profile_id<>? OR next_revision<>?)`, p.ProfileID, p.Revision, domain.NowUTCMicro(), p.ProfileID, p.Revision)
 		if err != nil {
 			return err
 		}
@@ -1453,7 +1453,7 @@ func (s *Server) activateProfile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 503, "generation_credential_unavailable", "model configuration unavailable")
 		return
 	}
-	prior, err := s.cfg.Store.GetGenerationState(ctx)
+	prior, err := s.cfg.Store.GetGenerationConfiguration(ctx)
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -1517,7 +1517,7 @@ func (s *Server) activateProfile(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// Reload prior state if reconciliation just committed a different active profile.
-		prior, err = s.cfg.Store.GetGenerationState(ctx)
+		prior, err = s.cfg.Store.GetGenerationConfiguration(ctx)
 		if err != nil {
 			writeDomainError(w, err)
 			return
@@ -1605,7 +1605,7 @@ func (s *Server) ApplyActiveGeneration(ctx context.Context) error {
 	if hasPending, err := s.hasPendingGenerationHandoffs(ctx); err == nil && hasPending {
 		s.reconcileHandoffsLocked(ctx, true)
 	}
-	state, err := s.cfg.Store.GetGenerationState(ctx)
+	state, err := s.cfg.Store.GetGenerationConfiguration(ctx)
 	if err != nil {
 		s.setStartupModelError("startup_state_unavailable")
 		return errors.New("could not read active generation selection")
@@ -2222,7 +2222,7 @@ func (s *Server) expectedActiveModelDigest(ctx context.Context) (string, error) 
 	if code := s.startupModelError(); code != "" {
 		return "", fmt.Errorf("%w: %s", errExtractionPausedModelUnverified, code)
 	}
-	state, err := s.cfg.Store.GetGenerationState(ctx)
+	state, err := s.cfg.Store.GetGenerationConfiguration(ctx)
 	if err != nil {
 		return "", err
 	}
