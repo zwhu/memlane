@@ -36,16 +36,6 @@ CREATE INDEX IF NOT EXISTS idx_catalog_docs_knowledge_page_ts ON catalog_docs(da
 CREATE INDEX IF NOT EXISTS idx_catalog_docs_knowledge_recall ON catalog_docs(dataset_id,kind,recall_desc_key,day_desc_key,doc_id);
 CREATE INDEX IF NOT EXISTS idx_catalog_docs_common_page ON catalog_docs(dataset_id,kind,common_category,sort_ts_desc_key,doc_id);
 CREATE INDEX IF NOT EXISTS idx_catalog_docs_raw_page ON catalog_docs(dataset_id,kind,sort_ts_desc_key,doc_id);
-CREATE TABLE IF NOT EXISTS catalog_sessions (
- dataset_id TEXT NOT NULL, user_id TEXT NOT NULL DEFAULT '', session_id TEXT NOT NULL,
- agent_id TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT '', started_at TEXT NOT NULL DEFAULT '',
- last_activity_at TEXT NOT NULL DEFAULT '', sort_ts_desc_key INTEGER NOT NULL DEFAULT 0,
- parent_session_id TEXT NOT NULL DEFAULT '', root_session_id TEXT NOT NULL DEFAULT '', subagent_role TEXT NOT NULL DEFAULT '',
- nesting_depth INTEGER NOT NULL DEFAULT 0, is_top_level INTEGER NOT NULL DEFAULT 1 CHECK(is_top_level IN (0,1)),
- child_count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(dataset_id,user_id,session_id)
-);
-CREATE INDEX IF NOT EXISTS idx_catalog_sessions_page ON catalog_sessions(dataset_id,sort_ts_desc_key,user_id,session_id);
-CREATE INDEX IF NOT EXISTS idx_catalog_sessions_dataset_session ON catalog_sessions(dataset_id,session_id,sort_ts_desc_key,user_id,agent_id);
 CREATE TABLE IF NOT EXISTS catalog (
  dataset_id TEXT PRIMARY KEY,
  has_snapshot INTEGER NOT NULL DEFAULT 0 CHECK(has_snapshot IN (0,1)), dataset_hex TEXT NOT NULL DEFAULT '', doc_count INTEGER NOT NULL DEFAULT 0,
@@ -66,11 +56,11 @@ CREATE TABLE IF NOT EXISTS catalog_doc_redirects (
  updated_at TEXT NOT NULL DEFAULT '', PRIMARY KEY(dataset_id,old_doc_id)
 );
 CREATE INDEX IF NOT EXISTS idx_catalog_doc_redirects_new ON catalog_doc_redirects(dataset_id,new_doc_id);
-` + sessionRelationsDDL
+`
 
 func (s *Store) ClearCatalogProjection(ctx context.Context) error {
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
-		if err := execSQL(ctx, tx, "DELETE FROM catalog_docs; DELETE FROM catalog_sessions;"); err != nil {
+		if err := execSQL(ctx, tx, "DELETE FROM catalog_docs; DELETE FROM conversation WHERE record_kind='session';"); err != nil {
 			return err
 		}
 		return clearCatalogSnapshotsTx(ctx, tx, "")
@@ -102,8 +92,8 @@ func (s *Store) ListCatalogDocs(ctx context.Context, datasetID, kind string, lim
 }
 
 func (s *Store) ListCatalogSessions(ctx context.Context, datasetID string, limit int) ([]CatalogSession, error) {
-	return queryList(ctx, s.db, scanCatalogSession, `SELECT `+catalogSessionColumns+` FROM catalog_sessions
-		WHERE dataset_id=? ORDER BY sort_ts_desc_key,user_id,session_id LIMIT ?`, datasetID, pageLimit(limit))
+	return queryList(ctx, s.db, scanCatalogSession, `SELECT `+catalogSessionColumns+` FROM conversation
+		WHERE record_kind='session' AND dataset_id=? ORDER BY sort_ts_desc_key,user_id,session_id LIMIT ?`, datasetID, pageLimit(limit))
 }
 
 func (s *Store) GetCatalogSyncState(ctx context.Context, datasetID string) (CatalogSyncState, error) {
@@ -214,8 +204,8 @@ func (s *Store) UpsertCatalogSession(ctx context.Context, p CatalogSession) erro
 		return err
 	}
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
-		return execSQL(ctx, tx, `INSERT INTO catalog_sessions (`+catalogSessionColumns+`)
-			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(dataset_id,user_id,session_id) DO UPDATE SET
+		return execSQL(ctx, tx, `INSERT INTO conversation (record_kind,`+catalogSessionColumns+`)
+			VALUES('session',?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(dataset_id,user_id,session_id) WHERE record_kind='session' DO UPDATE SET
 			agent_id=excluded.agent_id, status=excluded.status, started_at=excluded.started_at,
 			last_activity_at=excluded.last_activity_at, sort_ts_desc_key=excluded.sort_ts_desc_key, parent_session_id=excluded.parent_session_id,
 			root_session_id=excluded.root_session_id, subagent_role=excluded.subagent_role, nesting_depth=excluded.nesting_depth,
@@ -296,11 +286,11 @@ func upsertSessionRelationTx(ctx context.Context, tx *sql.Tx, rel SessionRelatio
 	if rel.UpdatedAt == "" {
 		rel.UpdatedAt = NowUTCNS()
 	}
-	return execSQL(ctx, tx, `INSERT INTO session_relations (`+sessionRelationColumns+`)
-		VALUES(?,?,?,?,?,?) ON CONFLICT(dataset_id,session_id) DO UPDATE SET
-		parent_session_id=CASE WHEN excluded.parent_session_id<>'' THEN excluded.parent_session_id ELSE session_relations.parent_session_id END,
-		root_session_id=CASE WHEN excluded.root_session_id<>'' THEN excluded.root_session_id ELSE session_relations.root_session_id END,
-		subagent_role=CASE WHEN excluded.subagent_role<>'' THEN excluded.subagent_role ELSE session_relations.subagent_role END,
+	return execSQL(ctx, tx, `INSERT INTO conversation (record_kind,`+sessionRelationColumns+`)
+		VALUES('relation',?,?,?,?,?,?) ON CONFLICT(dataset_id,session_id) WHERE record_kind='relation' DO UPDATE SET
+		parent_session_id=CASE WHEN excluded.parent_session_id<>'' THEN excluded.parent_session_id ELSE conversation.parent_session_id END,
+		root_session_id=CASE WHEN excluded.root_session_id<>'' THEN excluded.root_session_id ELSE conversation.root_session_id END,
+		subagent_role=CASE WHEN excluded.subagent_role<>'' THEN excluded.subagent_role ELSE conversation.subagent_role END,
 		updated_at=excluded.updated_at`,
 		rel.DatasetID, rel.SessionID, rel.ParentSessionID, rel.RootSessionID, rel.SubagentRole, rel.UpdatedAt)
 }
@@ -315,8 +305,8 @@ func (s *Store) ListSessionRelations(ctx context.Context, datasetID string) ([]S
 	datasetID = strings.TrimSpace(datasetID)
 	if datasetID == "" {
 		return queryList(ctx, s.db, scanSessionRelation,
-			`SELECT `+sessionRelationColumns+` FROM session_relations ORDER BY dataset_id, session_id`)
+			`SELECT `+sessionRelationColumns+` FROM conversation WHERE record_kind='relation' ORDER BY dataset_id, session_id`)
 	}
 	return queryList(ctx, s.db, scanSessionRelation,
-		`SELECT `+sessionRelationColumns+` FROM session_relations WHERE dataset_id=? ORDER BY session_id`, datasetID)
+		`SELECT `+sessionRelationColumns+` FROM conversation WHERE record_kind='relation' AND dataset_id=? ORDER BY session_id`, datasetID)
 }

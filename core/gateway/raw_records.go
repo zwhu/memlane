@@ -208,7 +208,7 @@ func (s *Server) rawRecords(w http.ResponseWriter, r *http.Request) {
 						// Archived children belong to the parent's subject. A unique legacy parent may have cross-user children.
 						if err := tx.QueryRowContext(ctx, `SELECT EXISTS (
 							SELECT 1 FROM capture_messages WHERE dataset_id=? AND session_id=? AND archive_state IN ('available','legacy_missing')
-						) OR (SELECT COUNT(DISTINCT user_id) > 1 FROM catalog_sessions WHERE dataset_id=? AND session_id=?)`,
+						) OR (SELECT COUNT(DISTINCT user_id) > 1 FROM conversation WHERE record_kind='session' AND dataset_id=? AND session_id=?)`,
 							dataset, parent, dataset, parent).Scan(&filterUser); err != nil {
 							return err
 						}
@@ -356,8 +356,8 @@ func (s *Server) lookupRawSession(ctx context.Context, ds, sid, user, agent stri
 	// old identity and exactly one compatible host identity remains.
 	if user != "" && agent == "" {
 		var catalogAgent string
-		err = s.cfg.Store.DB().QueryRowContext(ctx, `SELECT agent_id FROM catalog_sessions
-			WHERE dataset_id=? AND session_id=? AND user_id=?`, ds, sid, user).Scan(&catalogAgent)
+		err = s.cfg.Store.DB().QueryRowContext(ctx, `SELECT agent_id FROM conversation
+			WHERE record_kind='session' AND dataset_id=? AND session_id=? AND user_id=?`, ds, sid, user).Scan(&catalogAgent)
 		if errors.Is(err, sql.ErrNoRows) {
 			return rawItem{}, domain.ErrNotFound
 		}
@@ -483,7 +483,7 @@ func (s *Server) rawSessionHistory(w http.ResponseWriter, r *http.Request) {
 		parentUserID := sess.UserID
 		var resolvedParentUser string
 		if err := s.cfg.Store.DB().QueryRowContext(ctx,
-			`SELECT user_id FROM catalog_sessions WHERE dataset_id=? AND session_id=? ORDER BY (user_id=?) DESC, user_id LIMIT 1`,
+			`SELECT user_id FROM conversation WHERE record_kind='session' AND dataset_id=? AND session_id=? ORDER BY (user_id=?) DESC, user_id LIMIT 1`,
 			ds, sess.ParentSessionID, sess.UserID).Scan(&resolvedParentUser); err == nil && resolvedParentUser != "" {
 			parentUserID = resolvedParentUser
 		}
@@ -778,8 +778,8 @@ func backfillCatalogItemAgents(ctx context.Context, db sqlRead, items []catalogI
 	}
 	resolved, err := readRows(ctx, db, `SELECT json_extract(ref.value,'$[0]'), json_extract(ref.value,'$[1]'),
 		COALESCE(
-			(SELECT s.agent_id FROM catalog_sessions s
-			 WHERE s.dataset_id=json_extract(ref.value,'$[0]') AND s.session_id=json_extract(ref.value,'$[1]') AND s.agent_id<>''
+			(SELECT s.agent_id FROM conversation s
+			 WHERE s.record_kind='session' AND s.dataset_id=json_extract(ref.value,'$[0]') AND s.session_id=json_extract(ref.value,'$[1]') AND s.agent_id<>''
 			 ORDER BY s.sort_ts_desc_key, s.user_id LIMIT 1),
 			(SELECT i.agent_id FROM capture_messages i
 			 WHERE i.dataset_id=json_extract(ref.value,'$[0]') AND i.session_id=json_extract(ref.value,'$[1]') AND i.agent_id<>''
@@ -792,8 +792,8 @@ func backfillCatalogItemAgents(ctx context.Context, db sqlRead, items []catalogI
 			''
 		),
 		COALESCE(
-			(SELECT s.user_id FROM catalog_sessions s
-			 WHERE s.dataset_id=json_extract(ref.value,'$[0]') AND s.session_id=json_extract(ref.value,'$[1]') AND s.user_id<>''
+			(SELECT s.user_id FROM conversation s
+			 WHERE s.record_kind='session' AND s.dataset_id=json_extract(ref.value,'$[0]') AND s.session_id=json_extract(ref.value,'$[1]') AND s.user_id<>''
 			 ORDER BY s.sort_ts_desc_key, s.user_id LIMIT 1),
 			''
 		)

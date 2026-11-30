@@ -70,8 +70,8 @@ func captureArchiveCleanupAmbiguous(ctx context.Context, tx *sql.Tx, a CaptureAr
 	args = append(args, a.SessionID, a.DatasetID, a.DatasetID, a.SessionID)
 	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM capture_messages WHERE session_id=?
 		AND NOT (`+captureArchiveScopeSQL+`) AND (attempts>0 OR receipt_status='saved'))
-		OR EXISTS(SELECT 1 FROM catalog_sessions WHERE session_id=? AND dataset_id<>?)
-		OR (SELECT COUNT(*) FROM catalog_sessions WHERE dataset_id=? AND session_id=?)>1`, args...).Scan(&ambiguous)
+		OR EXISTS(SELECT 1 FROM conversation WHERE record_kind='session' AND session_id=? AND dataset_id<>?)
+		OR (SELECT COUNT(*) FROM conversation WHERE record_kind='session' AND dataset_id=? AND session_id=?)>1`, args...).Scan(&ambiguous)
 	return ambiguous, err
 }
 

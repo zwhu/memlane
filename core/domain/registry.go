@@ -3,6 +3,7 @@ package domain
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -222,29 +223,34 @@ func (s *Store) DeleteProject(ctx context.Context, id string) error {
 		if err := execSQL(ctx, tx, `DELETE FROM project_acl_overrides WHERE target_kind='project' AND target_id=?`, id); err != nil {
 			return err
 		}
-		if err := execSQL(ctx, tx, `DELETE FROM session_bindings WHERE project_id=?`, id); err != nil {
-			return err
-		}
 		referenced := make(map[string]bool)
-		refRows, err := queryList(ctx, tx, func(row scanner) (string, error) {
-			var ds string
-			err := row.Scan(&ds)
-			return ds, err
-		}, `SELECT dataset_id FROM projects WHERE dataset_id<>''
-			UNION ALL SELECT code_dataset_id FROM projects WHERE code_dataset_id<>''
-			UNION ALL SELECT dataset_id FROM common_config WHERE dataset_id<>''`)
+		activeProjects := make(map[string]bool)
+		type datasetReference struct {
+			datasetID string
+			project   bool
+		}
+		refRows, err := queryList(ctx, tx, func(row scanner) (datasetReference, error) {
+			var ref datasetReference
+			err := row.Scan(&ref.datasetID, &ref.project)
+			return ref, err
+		}, `SELECT dataset_id,1 FROM projects WHERE dataset_id<>''
+			UNION ALL SELECT code_dataset_id,1 FROM projects WHERE code_dataset_id<>''
+			UNION ALL SELECT dataset_id,0 FROM common_config WHERE dataset_id<>''`)
 		if err != nil {
 			return err
 		}
-		for _, rawRef := range refRows {
-			if canon := CanonicalUUID(rawRef); canon != "" {
+		for _, ref := range refRows {
+			if canon := CanonicalUUID(ref.datasetID); canon != "" {
 				referenced[canon] = true
+				if ref.project {
+					activeProjects[normalizedUUIDHex(canon)] = true
+				}
 			}
 		}
 
 		now := NowUTCMicro()
 		seenDatasets := make(map[string]bool, 2)
-		for _, rawDS := range []string{datasetID, codeDatasetID} {
+		for i, rawDS := range []string{datasetID, codeDatasetID} {
 			trimmed := strings.TrimSpace(rawDS)
 			canon := CanonicalUUID(trimmed)
 			if canon == "" || seenDatasets[canon] {
@@ -254,25 +260,33 @@ func (s *Store) DeleteProject(ctx context.Context, id string) error {
 			if referenced[canon] {
 				continue
 			}
+			if i == 0 {
+				if err := rememberRemovedBindingOwnersTx(ctx, tx, id, canon, now, activeProjects); err != nil {
+					return err
+				}
+			}
 			norm := strings.ToLower(strings.ReplaceAll(canon, "-", ""))
-			if err := execSQL(ctx, tx, `INSERT OR IGNORE INTO removed_session_owners(dataset_id,session_id,removed_at)
-				SELECT ?,session_id,? FROM catalog_sessions
-				WHERE dataset_id=? OR dataset_id=? OR LOWER(REPLACE(dataset_id,'-',''))=?`,
+			if err := execSQL(ctx, tx, `INSERT OR IGNORE INTO conversation(record_kind,dataset_id,session_id,removed_at)
+				SELECT 'removed_owner',?,session_id,? FROM conversation
+				WHERE record_kind='session' AND (dataset_id=? OR dataset_id=? OR LOWER(REPLACE(dataset_id,'-',''))=?)`,
 				canon, now, trimmed, canon, norm); err != nil {
 				return err
 			}
 			if err := execSQL(ctx, tx, `DELETE FROM catalog_docs WHERE dataset_id=? OR dataset_id=? OR LOWER(REPLACE(dataset_id,'-',''))=?`, trimmed, canon, norm); err != nil {
 				return err
 			}
-			if err := execSQL(ctx, tx, `DELETE FROM catalog_sessions WHERE dataset_id=? OR dataset_id=? OR LOWER(REPLACE(dataset_id,'-',''))=?`, trimmed, canon, norm); err != nil {
+			if err := execSQL(ctx, tx, `DELETE FROM conversation WHERE record_kind='session' AND (dataset_id=? OR dataset_id=? OR LOWER(REPLACE(dataset_id,'-',''))=?)`, trimmed, canon, norm); err != nil {
 				return err
 			}
 			if err := execSQL(ctx, tx, `DELETE FROM catalog WHERE dataset_id=? OR dataset_id=? OR LOWER(REPLACE(dataset_id,'-',''))=?`, trimmed, canon, norm); err != nil {
 				return err
 			}
-			if err := execSQL(ctx, tx, `DELETE FROM session_relations WHERE dataset_id=? OR dataset_id=? OR LOWER(REPLACE(dataset_id,'-',''))=?`, trimmed, canon, norm); err != nil {
+			if err := execSQL(ctx, tx, `DELETE FROM conversation WHERE record_kind='relation' AND (dataset_id=? OR dataset_id=? OR LOWER(REPLACE(dataset_id,'-',''))=?)`, trimmed, canon, norm); err != nil {
 				return err
 			}
+		}
+		if err := execSQL(ctx, tx, `DELETE FROM conversation WHERE record_kind='binding' AND project_id=?`, id); err != nil {
+			return err
 		}
 		if err := execSQL(ctx, tx, `UPDATE capture_messages SET status='cancelled_project_removed',updated_at=?,
 			capture_phase=CASE WHEN capture_phase='saved' THEN 'saved' ELSE 'cancelled_project_removed' END,
@@ -289,6 +303,81 @@ func (s *Store) DeleteProject(ctx context.Context, id string) error {
 	})
 }
 
+// A project binding identifies the main dataset. The code dataset's ownership
+// can only be recovered from its own catalog or capture evidence.
+func rememberRemovedBindingOwnersTx(ctx context.Context, tx *sql.Tx, projectID, datasetID, removedAt string, activeProjects map[string]bool) error {
+	keys, err := queryList(ctx, tx, func(row scanner) (string, error) {
+		var key string
+		err := row.Scan(&key)
+		return key, err
+	}, `SELECT session_key FROM conversation WHERE record_kind='binding' AND project_id=? AND session_key IS NOT NULL`, projectID)
+	if err != nil {
+		return err
+	}
+	bindings := make(map[string][]string)
+	for _, key := range keys {
+		if key == "" {
+			continue
+		}
+		bindings[key] = append(bindings[key], key)
+		if decoded := SessionIDForBindingKey(key); decoded != "" && decoded != key {
+			bindings[decoded] = append(bindings[decoded], key)
+		}
+	}
+	if len(bindings) == 0 {
+		return nil
+	}
+	sessionIDs := make([]string, 0, len(bindings))
+	for id := range bindings {
+		sessionIDs = append(sessionIDs, id)
+	}
+	encoded, err := json.Marshal(sessionIDs)
+	if err != nil {
+		return err
+	}
+	type ownerEvidence struct{ sessionID, datasetID, kind string }
+	evidence, err := queryList(ctx, tx, func(row scanner) (ownerEvidence, error) {
+		var owner ownerEvidence
+		err := row.Scan(&owner.sessionID, &owner.datasetID, &owner.kind)
+		return owner, err
+	}, `WITH wanted(session_id) AS (SELECT value FROM json_each(?))
+		SELECT session_id,dataset_id,record_kind FROM conversation
+		WHERE record_kind IN ('session','removed_owner','removed_binding') AND session_id IN (SELECT session_id FROM wanted)
+		UNION SELECT session_id,dataset_id,'capture' FROM capture_messages WHERE session_id IN (SELECT session_id FROM wanted)`, string(encoded))
+	if err != nil {
+		return err
+	}
+	for _, owner := range evidence {
+		normalized := normalizedUUIDHex(CanonicalUUID(owner.datasetID))
+		if normalized == "" {
+			continue
+		}
+		// Own evidence already covers the session. An earlier retired owner
+		// makes a later binding ambiguous. A competing live scope does not
+		// erase the binding being removed.
+		if normalized == normalizedUUIDHex(datasetID) || owner.kind == "removed_owner" || owner.kind == "removed_binding" || !activeProjects[normalized] {
+			delete(bindings, owner.sessionID)
+		}
+	}
+	if len(bindings) == 0 {
+		return nil
+	}
+	stmt, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO conversation(record_kind,dataset_id,session_id,session_key,removed_at)
+		VALUES('removed_binding',?,?,?,?)`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, sessionID := range sessionIDs {
+		for _, key := range bindings[sessionID] {
+			if _, err := stmt.ExecContext(ctx, datasetID, sessionID, key, removedAt); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func (s *Store) ClearRemovedSessionOwners(ctx context.Context, datasetID string) error {
 	trimmed := strings.TrimSpace(datasetID)
 	canon := CanonicalUUID(trimmed)
@@ -297,7 +386,7 @@ func (s *Store) ClearRemovedSessionOwners(ctx context.Context, datasetID string)
 	}
 	norm := strings.ToLower(strings.ReplaceAll(canon, "-", ""))
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
-		return execSQL(ctx, tx, `DELETE FROM removed_session_owners WHERE dataset_id=? OR dataset_id=? OR LOWER(REPLACE(dataset_id,'-',''))=?`, trimmed, canon, norm)
+		return execSQL(ctx, tx, `DELETE FROM conversation WHERE record_kind IN ('removed_owner','removed_binding') AND (dataset_id=? OR dataset_id=? OR LOWER(REPLACE(dataset_id,'-',''))=?)`, trimmed, canon, norm)
 	})
 }
 
@@ -567,6 +656,16 @@ func evaluateACL(ctx context.Context, tx *sql.Tx, kind, id, agentID string, p Pr
 		AutoCaptureVersion: p.AutoCaptureVersion, AutoCaptureUpdatedAt: p.AutoCaptureUpdatedAt, AutoCaptureReason: p.AutoCaptureReason, AutoCaptureActor: p.AutoCaptureActor, CanAutoProcess: d.AutoProcess && d.Access == AccessMaintain}, nil
 }
 
+// SessionIDForBindingKey decodes the current agent/session tuple and the
+// original binding format, in which the complete key was the session ID.
+func SessionIDForBindingKey(key string) string {
+	var tuple []string
+	if json.Unmarshal([]byte(key), &tuple) == nil && len(tuple) == 2 {
+		return tuple[1]
+	}
+	return key
+}
+
 func scanSessionBinding(row scanner) (SessionBinding, error) {
 	var b SessionBinding
 	err := row.Scan(&b.SessionKey, &b.ProjectID, &b.UpdatedAt)
@@ -576,8 +675,9 @@ func upsertSessionBindingTx(ctx context.Context, tx *sql.Tx, sessionKey, project
 	if err := requireIDs(sessionKey, projectID); err != nil {
 		return err
 	}
-	return execSQL(ctx, tx, `INSERT INTO session_bindings VALUES(?,?,?) ON CONFLICT(session_key) DO UPDATE SET
-		project_id=excluded.project_id,updated_at=excluded.updated_at`, sessionKey, projectID, updatedAt)
+	return execSQL(ctx, tx, `INSERT INTO conversation(record_kind,session_key,project_id,binding_updated_at) VALUES('binding',?,?,?)
+		ON CONFLICT(session_key) WHERE record_kind='binding' DO UPDATE SET
+		project_id=excluded.project_id,binding_updated_at=excluded.binding_updated_at`, sessionKey, projectID, updatedAt)
 }
 
 func (s *Store) UpsertSessionBinding(ctx context.Context, sessionKey, projectID string, updatedAt float64) error {
@@ -589,10 +689,10 @@ func (s *Store) UpsertSessionBinding(ctx context.Context, sessionKey, projectID 
 	})
 }
 func (s *Store) GetSessionBinding(ctx context.Context, sessionKey string) (SessionBinding, error) {
-	return scanSessionBinding(s.db.QueryRowContext(ctx, `SELECT session_key,project_id,updated_at FROM session_bindings WHERE session_key=?`, sessionKey))
+	return scanSessionBinding(s.db.QueryRowContext(ctx, `SELECT session_key,project_id,binding_updated_at FROM conversation WHERE record_kind='binding' AND session_key=?`, sessionKey))
 }
 func (s *Store) ListProjectSessions(ctx context.Context, projectID string) ([]SessionBinding, error) {
-	return queryList(ctx, s.db, scanSessionBinding, `SELECT session_key,project_id,updated_at FROM session_bindings WHERE project_id=? ORDER BY session_key`, projectID)
+	return queryList(ctx, s.db, scanSessionBinding, `SELECT session_key,project_id,binding_updated_at FROM conversation WHERE record_kind='binding' AND project_id=? ORDER BY session_key`, projectID)
 }
 
 const projectColumns = `id, name, dataset_id, dataset_name, code_dataset_id, code_enabled, code_configured,

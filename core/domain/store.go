@@ -12,7 +12,7 @@ import (
 	"modernc.org/sqlite"
 )
 
-const SchemaVersion = 15
+const SchemaVersion = 16
 const utcNSLayout = "2006-01-02T15:04:05.000000000Z"
 const utcMicroLayout = "2006-01-02T15:04:05.000000+00:00"
 
@@ -38,7 +38,7 @@ CREATE TABLE IF NOT EXISTS schema_meta (
 `
 
 const schemaDDL = schemaMetaDDL + registryDDL + provenanceDDL + recallDDL +
-	captureMessagesDDL + generationDDL + profilesToolgraphDDL + catalogDDL + captureFilterDDL + operationsHistoryDDL
+	captureMessagesDDL + generationDDL + profilesToolgraphDDL + catalogDDL + operationsHistoryDDL + conversationSessionsDDL
 
 func OpenStore(path string) (*Store, error) {
 	db, err := OpenPrivateSQLite(path)
@@ -62,11 +62,21 @@ func OpenStore(path string) (*Store, error) {
 		if err := execSQL(ctx, tx, schemaDDL); err != nil {
 			return err
 		}
+		if version < 16 {
+			if err := execSQL(ctx, tx, legacySessionDDL); err != nil {
+				return err
+			}
+		}
 		if version > 0 && version < 9 {
 			if err := execSQL(ctx, tx, captureDDL); err != nil {
 				return err
 			}
 			if err := migrateStoreSchema(ctx, tx, version); err != nil {
+				return err
+			}
+		}
+		if version < 16 {
+			if err := migrateConversationSessions(ctx, tx); err != nil {
 				return err
 			}
 		}
@@ -307,13 +317,4 @@ CREATE TABLE IF NOT EXISTS common_config (
  status TEXT NOT NULL DEFAULT '', desired_revision INTEGER NOT NULL DEFAULT 0, operation_id TEXT NOT NULL DEFAULT '',
  applied_json TEXT NOT NULL DEFAULT '{}', extra_json TEXT NOT NULL DEFAULT '{}'
 );
-CREATE TABLE IF NOT EXISTS session_bindings (
- session_key TEXT PRIMARY KEY, project_id TEXT NOT NULL, updated_at REAL NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_session_bindings_project ON session_bindings(project_id);
-CREATE TABLE IF NOT EXISTS removed_session_owners (
- dataset_id TEXT NOT NULL, session_id TEXT NOT NULL, removed_at TEXT NOT NULL,
- PRIMARY KEY(dataset_id, session_id)
-);
-CREATE INDEX IF NOT EXISTS idx_removed_session_owners_session ON removed_session_owners(session_id);
 `

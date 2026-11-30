@@ -140,7 +140,7 @@ func (out *overviewSnapshot) loadProjects(ctx context.Context, tx *sql.Tx) error
 			UNION ALL
 			SELECT extract_error_at,extract_work_phase_at,id FROM capture_work_messages WHERE project_id=p.id AND extract_target IN ('session','session_end') AND extract_work_phase='failed'
 		) ORDER BY updated_at DESC,id LIMIT 1),''),
-		(SELECT count(*) FROM capture_filter_events f WHERE f.project_id=p.id) FROM projects p ORDER BY p.name,p.id`, nil, func(row rowScanner) (projectSummary, error) {
+		(SELECT count(*) FROM conversation f WHERE f.record_kind='filter' AND f.project_id=p.id) FROM projects p ORDER BY p.name,p.id`, nil, func(row rowScanner) (projectSummary, error) {
 		var p projectSummary
 		var datasetName string
 		err := row.Scan(&p.ProjectID, &p.Name, &p.DatasetID, &datasetName, &p.AutoCapture, &p.AutoCaptureVersion,

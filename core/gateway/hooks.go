@@ -945,14 +945,7 @@ const (
 )
 
 func sessionBindingMatchesSession(sessionKey, sessionID string) bool {
-	if sessionKey == sessionID {
-		return true
-	}
-	var tuple []string
-	if err := json.Unmarshal([]byte(sessionKey), &tuple); err == nil && len(tuple) == 2 && tuple[1] == sessionID {
-		return true
-	}
-	return false
+	return sessionKey == sessionID || domain.SessionIDForBindingKey(sessionKey) == sessionID
 }
 
 func normalizeDatasetIDKey(raw string) string {
@@ -984,7 +977,7 @@ func (s *Server) verifyAuthorizedSession(ctx context.Context, agent domain.Agent
 		agentID   string
 	}
 	owners, err := readRows(ctx, s.cfg.Store.DB(),
-		`SELECT dataset_id, user_id, agent_id FROM catalog_sessions WHERE session_id=? ORDER BY sort_ts_desc_key ASC, dataset_id, user_id`,
+		`SELECT dataset_id, user_id, agent_id FROM conversation WHERE record_kind='session' AND session_id=? ORDER BY sort_ts_desc_key ASC, dataset_id, user_id`,
 		[]any{sid}, func(row rowScanner) (sessionOwner, error) {
 			var owner sessionOwner
 			err := row.Scan(&owner.datasetID, &owner.userID, &owner.agentID)
@@ -1058,7 +1051,8 @@ func (s *Server) verifyAuthorizedSession(ctx context.Context, agent domain.Agent
 	}
 
 	removedOwnerDatasets, err := readRows(ctx, s.cfg.Store.DB(),
-		`SELECT DISTINCT dataset_id FROM removed_session_owners WHERE session_id=?`,
+		`SELECT dataset_id FROM conversation WHERE record_kind='removed_owner' AND session_id=?1
+		 UNION SELECT dataset_id FROM conversation WHERE record_kind='removed_binding' AND session_id=?1`,
 		[]any{sid}, func(row rowScanner) (string, error) {
 			var datasetID string
 			err := row.Scan(&datasetID)
@@ -1087,7 +1081,7 @@ func (s *Server) verifyAuthorizedSession(ctx context.Context, agent domain.Agent
 		projectID  string
 	}
 	bindings, err := readRows(ctx, s.cfg.Store.DB(),
-		`SELECT session_key, project_id FROM session_bindings WHERE session_key=? OR substr(session_key, -length(?))=?`,
+		`SELECT session_key, project_id FROM conversation WHERE record_kind='binding' AND (session_key=? OR substr(session_key, -length(?))=?)`,
 		[]any{sid, bindingSuffix, bindingSuffix}, func(row rowScanner) (bindingRow, error) {
 			var b bindingRow
 			err := row.Scan(&b.sessionKey, &b.projectID)

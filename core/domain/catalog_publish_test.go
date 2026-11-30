@@ -737,12 +737,12 @@ func TestCatalogPublishBackfillsSessionAgentIDsAndUsesCoveringIndexes(t *testing
 			wantIndex: "idx_capture_messages_dataset_session_agent",
 		},
 		{
-			name: "catalog_sessions covering index",
-			query: `EXPLAIN QUERY PLAN SELECT s.agent_id FROM catalog_sessions s
-				WHERE s.dataset_id=? AND s.session_id=? AND s.agent_id<>''
+			name: "conversation session covering index",
+			query: `EXPLAIN QUERY PLAN SELECT s.agent_id FROM conversation s
+				WHERE s.record_kind='session' AND s.dataset_id=? AND s.session_id=? AND s.agent_id<>''
 				ORDER BY s.sort_ts_desc_key, s.user_id LIMIT 1`,
 			args:      []any{ds, traeUUID},
-			wantIndex: "idx_catalog_sessions_dataset_session",
+			wantIndex: "idx_conversation_session_lookup",
 		},
 	} {
 		rows, err := store.DB().QueryContext(ctx, tc.query, tc.args...)

@@ -227,9 +227,9 @@ func TestImportLegacyDailyStore(t *testing.T) {
 	assertMigratedTemperature(t, db, "ollama", 1, nil)
 	assertMigratedTemperature(t, db, "ollama", 2, new(float64))
 	for _, check := range []struct{ query, want string }{
-		{`SELECT project_id FROM session_bindings WHERE session_key='sqlite'`, "db-newer"},
-		{`SELECT project_id FROM session_bindings WHERE session_key='json'`, "json-newer"},
-		{`SELECT updated_at FROM session_bindings WHERE session_key='equal'`, "200"},
+		{`SELECT project_id FROM conversation WHERE record_kind='binding' AND session_key='sqlite'`, "db-newer"},
+		{`SELECT project_id FROM conversation WHERE record_kind='binding' AND session_key='json'`, "json-newer"},
+		{`SELECT binding_updated_at FROM conversation WHERE record_kind='binding' AND session_key='equal'`, "200"},
 		{`SELECT json_extract(op_details_json->>'$.payload_json','$.which') FROM operations WHERE kind='legacy_history' AND namespace='registry_connection_operations' AND operation_id=json_array('op')`, "json"},
 		{`SELECT json_extract(op_details_json->>'$.payload_json','$.which') FROM operations WHERE kind='legacy_history' AND namespace='registry_connection_operations' AND operation_id=json_array('op-ts')`, "db"},
 		{`SELECT json_extract(op_details_json->>'$.payload_json','$.which') FROM operations WHERE kind='legacy_history' AND namespace='registry_connection_receipts' AND operation_id=json_array('agent')`, "db"},

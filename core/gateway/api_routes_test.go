@@ -1031,7 +1031,7 @@ func TestOverviewSnapshotParityAndLatency(t *testing.T) {
 			}
 		}
 		for i := 1; i <= 240; i++ {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_sessions(dataset_id,session_id,is_top_level) VALUES('ds',?,1)`, fmt.Sprintf("session-%d", i)); err != nil {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO conversation(record_kind,dataset_id,session_id,is_top_level) VALUES('session','ds',?,1)`, fmt.Sprintf("session-%d", i)); err != nil {
 				return err
 			}
 		}
@@ -1329,7 +1329,7 @@ func TestToolGraphSettingsPreviewStartCancelAndGraphColorMaps(t *testing.T) {
 	s, store, _ := testServer(t, func(c *Config) { c.Engine = eng })
 	must(t, store.UpsertProject(ctx, domain.Project{ID: "p", Name: "Memlane", DatasetID: "ds-1", AutoCapture: true}))
 	// Seed a session in catalog_sessions and a configured active generation profile.
-	_, err := store.DB().ExecContext(ctx, `INSERT INTO catalog_sessions(dataset_id,user_id,session_id,agent_id,status) VALUES('ds-1','','sess-a','codex','active'),('ds-1','','sess-b','codex','active')`)
+	_, err := store.DB().ExecContext(ctx, `INSERT INTO conversation(record_kind,dataset_id,user_id,session_id,agent_id,status) VALUES('session','ds-1','','sess-a','codex','active'),('session','ds-1','','sess-b','codex','active')`)
 	must(t, err)
 	prof, err := store.PutGenerationProfile(ctx, domain.GenerationProfile{
 		ProfileID: "prof-1", Mode: "agent_bridge", BridgeKind: "codex", Model: "gpt-4o",

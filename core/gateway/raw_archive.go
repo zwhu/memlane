@@ -62,8 +62,8 @@ const rawSessionSource = `(
 	UNION ALL
 	SELECT c.dataset_id,c.session_id,c.agent_id,c.user_id,c.started_at,c.last_activity_at,c.sort_ts_desc_key,
 		c.parent_session_id,c.root_session_id,c.subagent_role,c.nesting_depth,c.is_top_level,c.child_count,c.status,0,0,0,'',''
-	FROM catalog_sessions c
-	WHERE NOT EXISTS (SELECT 1 FROM archived a WHERE a.dataset_id=c.dataset_id AND a.session_id=c.session_id)
+	FROM conversation c
+	WHERE c.record_kind='session' AND NOT EXISTS (SELECT 1 FROM archived a WHERE a.dataset_id=c.dataset_id AND a.session_id=c.session_id)
 	AND NOT EXISTS (SELECT 1 FROM capture_messages m WHERE m.dataset_id=c.dataset_id AND m.session_id=c.session_id AND m.archive_state='deleted')
 )`
 

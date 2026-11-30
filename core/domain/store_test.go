@@ -210,7 +210,7 @@ func TestClearCatalogProjection(t *testing.T) {
 		INSERT INTO agents(id,name) VALUES('a','a');
 		INSERT INTO project_acl_overrides(target_kind,target_id,agent_id) VALUES('project','p','a');
 		INSERT INTO common_config(singleton,id,name) VALUES(1,'c','common');
-		INSERT INTO session_bindings VALUES('s','p',1);
+		INSERT INTO conversation(record_kind,session_key,project_id,binding_updated_at) VALUES('binding','s','p',1);
 		INSERT INTO keyed_provenance VALUES('d','lesson','key','2026-01-01','session_date','');
 		INSERT INTO document_provenance VALUES('d','doc','lesson','key','2026-01-01','session_date','[]','',1);
 		INSERT INTO recall_events VALUES('a','e','explicit','','hash');
@@ -220,7 +220,7 @@ func TestClearCatalogProjection(t *testing.T) {
 		INSERT INTO capture_messages(id,project_id,dataset_id,agent_id,session_id,message_id,kind,status,
 			capture_key,user_id,payload_sha256,receipt_status,created_at,updated_at)
 			VALUES('in','p','d','a','s','m','qa','pending','key','u','sha','pending','','');
-		INSERT INTO removed_session_owners(dataset_id,session_id,removed_at) VALUES('d-removed','s-removed','');
+		INSERT INTO conversation(record_kind,dataset_id,session_id,removed_at) VALUES('removed_owner','d-removed','s-removed','');
 		INSERT INTO generation_profiles(profile_id,revision,digest,mode,model,created_at) VALUES('gp',1,'digest','provider','model','');
 		INSERT INTO generation_validations(operation_id,digest,status,updated_at) VALUES('v','digest','passed','');
 		INSERT INTO generation_handoffs(operation_id) VALUES('h');
@@ -252,6 +252,9 @@ func TestClearCatalogProjection(t *testing.T) {
 		want := 1
 		if name == "catalog" || strings.HasPrefix(name, "catalog_") {
 			want = 0
+		}
+		if name == "conversation" {
+			want = 4 // Binding, session relation, removed owner, and filter survive projection clearing.
 		}
 		var got int
 		must(t, s.DB().QueryRow("SELECT COUNT(*) FROM "+name).Scan(&got))

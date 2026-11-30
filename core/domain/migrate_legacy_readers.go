@@ -108,6 +108,15 @@ func (m *legacyImport) put(table, columns string, values ...any) {
 	if strings.HasPrefix(table, "=") {
 		verb, table = "INSERT OR REPLACE INTO ", table[1:]
 	}
+	if table == "session_bindings" {
+		_, err := m.tx.Exec(`INSERT INTO conversation(record_kind,session_key,project_id,binding_updated_at)
+			VALUES('binding',?,?,?)`, values...)
+		m.fail(err)
+		if err == nil {
+			m.counts[table]++
+		}
+		return
+	}
 	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(values)), ",")
 	_, err := m.tx.Exec(verb+table+"("+columns+") VALUES("+placeholders+")", values...)
 	if err != nil {

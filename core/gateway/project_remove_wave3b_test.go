@@ -136,6 +136,143 @@ func TestRemovedCogneeImportedSessionTombstoneIsolation(t *testing.T) {
 	}
 }
 
+func TestDeleteProjectRetainsBindingOnlyOwnersAcrossDatasetReconnect(t *testing.T) {
+	for _, kind := range []string{"plain", "agent tuple"} {
+		t.Run(kind, func(t *testing.T) {
+			ctx := context.Background()
+			s, store, fake := testServer(t, nil)
+			project, err := store.GetProject(ctx, "p")
+			must(t, err)
+			project.CodeDatasetID = "code-ds"
+			must(t, store.UpsertProject(ctx, project))
+			key := func(session string) string {
+				if kind == "plain" {
+					return session
+				}
+				return sessionBindingKey("agent", session)
+			}
+			must(t, store.UpsertSessionBinding(ctx, key("same-session"), "p", 10))
+			must(t, store.UpsertSessionBinding(ctx, key("original-only"), "p", 11))
+			manage(t, s, "DELETE", "/api/projects/p", "", http.StatusNoContent)
+
+			manage(t, s, "POST", "/api/projects", `{"id":"new","name":"New","dataset_id":"new-ds"}`, http.StatusCreated)
+			manage(t, s, "PUT", "/api/projects/new/acl/agent", `{"access":"maintain"}`, http.StatusOK)
+			must(t, store.UpsertSessionBinding(ctx, key("same-session"), "new", 20))
+			fake.hits = []engine.SearchHit{{DatasetID: "new-ds", DocumentID: "new-doc", Title: "New"}}
+			reply := agentRequest(t, s, "/recall", `{"project_id":"new","session_id":"same-session","query":"ordinary recall","include_session_context":true}`, http.StatusOK)
+			if reply["ok"] != true || len(fake.search) != 1 {
+				t.Fatalf("ordinary recall was not available: %+v", reply)
+			}
+			if filter := fake.search[0].Filters; filter.SessionID != "" || filter.IncludeSessionContext {
+				t.Fatalf("different dataset recalled session context: %+v", filter)
+			}
+			var main, fabricatedCode int
+			must(t, store.DB().QueryRow(`SELECT
+				COALESCE(SUM(dataset_id='ds'),0),COALESCE(SUM(dataset_id='code-ds'),0) FROM conversation
+				WHERE record_kind IN ('removed_owner','removed_binding') AND session_id IN ('same-session','original-only')`).Scan(&main, &fabricatedCode))
+			if main != 2 || fabricatedCode != 0 {
+				t.Fatalf("binding-only evidence: original=%d code=%d", main, fabricatedCode)
+			}
+
+			manage(t, s, "DELETE", "/api/projects/new", "", http.StatusNoContent)
+			manage(t, s, "POST", "/api/projects", `{"id":"reconnect","name":"Reconnect","dataset_id":"ds"}`, http.StatusCreated)
+			manage(t, s, "PUT", "/api/projects/reconnect/acl/agent", `{"access":"maintain"}`, http.StatusOK)
+			must(t, store.UpsertSessionBinding(ctx, key("same-session"), "reconnect", 30))
+			fake.hits = []engine.SearchHit{{DatasetID: "ds", DocumentID: "original-doc", Title: "Original"}}
+			agentRequest(t, s, "/recall", `{"project_id":"reconnect","session_id":"same-session","query":"reconnected","include_session_context":true}`, http.StatusOK)
+			if filter := fake.search[len(fake.search)-1].Filters; filter.SessionID != "same-session" || !filter.IncludeSessionContext {
+				t.Fatalf("original dataset lost session context on reconnect: %+v", filter)
+			}
+			must(t, store.DB().QueryRow(`SELECT count(*) FROM conversation WHERE record_kind IN ('removed_owner','removed_binding') AND dataset_id='ds'`).Scan(&main))
+			if main != 0 {
+				t.Fatalf("original dataset reconnect retained %d removed owners", main)
+			}
+		})
+	}
+}
+
+func TestDeleteProjectKeepsConflictWithOtherLiveSessionEvidence(t *testing.T) {
+	for _, evidence := range []string{"catalog", "capture", "capture dataset alias"} {
+		t.Run(evidence, func(t *testing.T) {
+			ctx := context.Background()
+			s, store, fake := testServer(t, nil)
+			must(t, store.UpsertSessionBinding(ctx, sessionBindingKey("agent", "live-overlap"), "p", 10))
+			manage(t, s, "POST", "/api/projects", `{"id":"other","name":"Other","dataset_id":"other-ds"}`, http.StatusCreated)
+			manage(t, s, "PUT", "/api/projects/other/acl/agent", `{"access":"maintain"}`, http.StatusOK)
+			if evidence == "catalog" {
+				must(t, store.UpsertCatalogSession(ctx, domain.CatalogSession{DatasetID: "other-ds", SessionID: "live-overlap"}))
+			} else {
+				datasetID := "other-ds"
+				if evidence == "capture dataset alias" {
+					datasetID = "OTHER-DS"
+				}
+				_, _, err := store.ReserveCaptureReceipt(ctx, domain.CaptureReceipt{
+					CaptureKey: "overlap", UserID: "agent", DatasetID: datasetID, SessionID: "live-overlap",
+					MessageID: "m", PayloadSHA256: "hash", EntryType: "capture_qa",
+				})
+				must(t, err)
+			}
+			scopes := []engine.Scope{{DatasetID: "other-ds"}}
+			agent := domain.Agent{ID: "agent"}
+			if before, _ := s.verifyAuthorizedSession(ctx, agent, "live-overlap", scopes, "common"); before != sessionOwnershipConflict {
+				t.Fatalf("expected the competing project binding before deletion, got %v", before)
+			}
+			manage(t, s, "DELETE", "/api/projects/p", "", http.StatusNoContent)
+			fake.hits = []engine.SearchHit{{DatasetID: "other-ds", DocumentID: "doc", Title: "Ordinary"}}
+			reply := agentRequest(t, s, "/recall", `{"project_id":"other","session_id":"live-overlap","query":"ordinary recall","include_session_context":true}`, http.StatusOK)
+			if reply["ok"] != true || len(fake.search) != 1 {
+				t.Fatalf("ordinary recall not available: %+v", reply)
+			}
+			if filter := fake.search[0].Filters; filter.SessionID != "" || filter.IncludeSessionContext {
+				t.Fatalf("deleting the competing project unlocked session context: %+v", filter)
+			}
+		})
+	}
+}
+
+func TestDeleteProjectRetainsLiteralAndDecodedBindingKeyMatches(t *testing.T) {
+	ctx := context.Background()
+	s, store, fake := testServer(t, nil)
+	raw := sessionBindingKey("agent", "decoded-session")
+	must(t, store.UpsertSessionBinding(ctx, raw, "p", 10))
+	manage(t, s, "DELETE", "/api/projects/p", "", http.StatusNoContent)
+	var originalKeys int
+	must(t, store.DB().QueryRow(`SELECT count(*) FROM conversation WHERE record_kind='removed_binding' AND dataset_id='ds' AND session_key=?`, raw).Scan(&originalKeys))
+	if originalKeys != 2 {
+		t.Fatalf("expected both match forms to keep the original binding key, found %d", originalKeys)
+	}
+	manage(t, s, "POST", "/api/projects", `{"id":"other","name":"Other","dataset_id":"other-ds"}`, http.StatusCreated)
+	manage(t, s, "PUT", "/api/projects/other/acl/agent", `{"access":"maintain"}`, http.StatusOK)
+	must(t, store.UpsertSessionBinding(ctx, raw, "other", 20))
+	fake.hits = []engine.SearchHit{{DatasetID: "other-ds", DocumentID: "doc", Title: "Ordinary"}}
+	for _, sessionID := range []string{raw, "decoded-session"} {
+		body, err := json.Marshal(map[string]any{
+			"project_id": "other", "session_id": sessionID, "query": "ordinary recall", "include_session_context": true,
+		})
+		must(t, err)
+		reply := agentRequest(t, s, "/recall", string(body), http.StatusOK)
+		if reply["ok"] != true || len(fake.search) == 0 {
+			t.Fatalf("ordinary recall not available: %+v", reply)
+		}
+		if filter := fake.search[len(fake.search)-1].Filters; filter.SessionID != "" || filter.IncludeSessionContext {
+			t.Fatalf("another dataset could use original binding key %q for context: %+v", sessionID, filter)
+		}
+	}
+}
+
+func TestDeleteProjectDoesNotTombstoneBindingOnSharedDataset(t *testing.T) {
+	ctx := context.Background()
+	s, store, _ := testServer(t, nil)
+	must(t, store.UpsertProject(ctx, domain.Project{ID: "shared", Name: "Shared", DatasetID: "ds"}))
+	must(t, store.UpsertSessionBinding(ctx, sessionBindingKey("agent", "shared-session"), "p", 10))
+	manage(t, s, "DELETE", "/api/projects/p", "", http.StatusNoContent)
+	var owners int
+	must(t, store.DB().QueryRow(`SELECT count(*) FROM conversation WHERE record_kind IN ('removed_owner','removed_binding') AND dataset_id='ds'`).Scan(&owners))
+	if owners != 0 {
+		t.Fatalf("shared live dataset acquired %d removed owners", owners)
+	}
+}
+
 func TestDeleteProjectDatasetIDGuardPreventsStaleRemoval(t *testing.T) {
 	s, store, _ := testServer(t, nil)
 	ctx := context.Background()
@@ -657,7 +794,11 @@ func TestSyncDatasetCatalogAndSessionsPreventGhostCatalogResurrection(t *testing
 	if n := countRows(t, store, "catalog_docs"); n != 0 {
 		t.Fatalf("ghost catalog_docs resurrected: count=%d", n)
 	}
-	if n := countRows(t, store, "catalog_sessions"); n != 0 {
+	var sessionCount int
+	if err := store.DB().QueryRow(`SELECT count(*) FROM conversation WHERE record_kind='session'`).Scan(&sessionCount); err != nil {
+		t.Fatal(err)
+	}
+	if n := sessionCount; n != 0 {
 		t.Fatalf("ghost catalog_sessions resurrected: count=%d", n)
 	}
 	if n := countRows(t, store, "catalog"); n != 0 {

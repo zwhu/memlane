@@ -17,7 +17,7 @@ CREATE INDEX IF NOT EXISTS idx_capture_filter_project_time ON capture_filter_eve
 CREATE INDEX IF NOT EXISTS idx_capture_filter_time ON capture_filter_events(occurred_at DESC,id);
 `
 
-const captureFilterColumns = "id,project_id,agent_id,host_kind,session_id,tool_name,rule,category,source,reason,next_action,occurred_at"
+const captureFilterColumns = "filter_id,project_id,agent_id,host_kind,session_id,tool_name,rule,category,source,reason,next_action,occurred_at"
 const captureFilterRetention = 200
 
 type CaptureFilterEvent struct {
@@ -42,13 +42,13 @@ func (s *Store) RecordCaptureFilterEvent(ctx context.Context, event CaptureFilte
 	event.ID = defaultText(event.ID, rand.Text())
 	event.OccurredAt = defaultText(event.OccurredAt, NowUTCMicro())
 	err := s.WithTx(ctx, func(tx *sql.Tx) error {
-		if err := execSQL(ctx, tx, `INSERT INTO capture_filter_events (`+captureFilterColumns+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+		if err := execSQL(ctx, tx, `INSERT INTO conversation (record_kind,`+captureFilterColumns+`) VALUES('filter',?,?,?,?,?,?,?,?,?,?,?,?)`,
 			event.ID, event.ProjectID, event.AgentID, event.HostKind, event.SessionID, event.ToolName, event.Rule,
 			event.Category, event.Source, event.Reason, event.NextAction, event.OccurredAt); err != nil {
 			return insertError(err)
 		}
-		return execSQL(ctx, tx, `DELETE FROM capture_filter_events WHERE id IN (
-			SELECT id FROM capture_filter_events WHERE project_id=? ORDER BY occurred_at DESC,id LIMIT -1 OFFSET ?
+		return execSQL(ctx, tx, `DELETE FROM conversation WHERE record_kind='filter' AND filter_id IN (
+			SELECT filter_id FROM conversation WHERE record_kind='filter' AND project_id=? ORDER BY occurred_at DESC,filter_id LIMIT -1 OFFSET ?
 		)`, event.ProjectID, captureFilterRetention)
 	})
 	if err != nil {
@@ -67,9 +67,9 @@ func (s *Store) CountCaptureFilterEvents(ctx context.Context, projectID string) 
 
 func captureFilterScope(projectID string) (string, []any) {
 	if projectID == "" {
-		return "", nil
+		return " WHERE record_kind='filter'", nil
 	}
-	return " WHERE project_id=?", []any{projectID}
+	return " WHERE record_kind='filter' AND project_id=?", []any{projectID}
 }
 
 // ReadCaptureFilterEvents supports reads inside the caller's snapshot transaction.
@@ -80,12 +80,12 @@ func ReadCaptureFilterEvents(ctx context.Context, db sqlReader, projectID string
 		err := row.Scan(&event.ID, &event.ProjectID, &event.AgentID, &event.HostKind, &event.SessionID, &event.ToolName,
 			&event.Rule, &event.Category, &event.Source, &event.Reason, &event.NextAction, &event.OccurredAt)
 		return event, err
-	}, "SELECT "+captureFilterColumns+" FROM capture_filter_events"+where+" ORDER BY occurred_at DESC,id LIMIT ?", append(args, pageLimit(limit))...)
+	}, "SELECT "+captureFilterColumns+" FROM conversation"+where+" ORDER BY occurred_at DESC,filter_id LIMIT ?", append(args, pageLimit(limit))...)
 }
 
 func ReadCaptureFilterCount(ctx context.Context, db sqlReader, projectID string) (int, error) {
 	where, args := captureFilterScope(projectID)
 	var count int
-	err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM capture_filter_events"+where, args...).Scan(&count)
+	err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM conversation"+where, args...).Scan(&count)
 	return count, err
 }

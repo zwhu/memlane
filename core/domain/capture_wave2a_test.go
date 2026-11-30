@@ -586,7 +586,7 @@ func TestDeleteProjectAtomicCleanupAndProtectedGuard(t *testing.T) {
 	var docsCount, sessCount, syncCount int
 	must(t, s.DB().QueryRowContext(ctx, `SELECT
 		(SELECT count(*) FROM catalog_docs WHERE dataset_id IN ('ds-del','ds-code')),
-		(SELECT count(*) FROM catalog_sessions WHERE dataset_id='ds-del'),
+		(SELECT count(*) FROM conversation WHERE record_kind='session' AND dataset_id='ds-del'),
 		(SELECT count(*) FROM catalog WHERE has_snapshot=1 AND dataset_id='ds-del')`).Scan(&docsCount, &sessCount, &syncCount))
 	if docsCount != 0 || sessCount != 0 || syncCount != 0 {
 		t.Fatalf("catalog residue after delete: docs=%d sess=%d sync=%d", docsCount, sessCount, syncCount)
@@ -691,9 +691,9 @@ func TestDeleteProjectNormalizedUUIDCatalogCleanupAndSharedProtection(t *testing
 	var delDocs, delSess, delSync, delRel, sharedDocs int
 	must(t, s.DB().QueryRowContext(ctx, `SELECT
 		(SELECT count(*) FROM catalog_docs WHERE LOWER(REPLACE(dataset_id,'-',''))=?1),
-		(SELECT count(*) FROM catalog_sessions WHERE LOWER(REPLACE(dataset_id,'-',''))=?1),
+		(SELECT count(*) FROM conversation WHERE record_kind='session' AND LOWER(REPLACE(dataset_id,'-',''))=?1),
 		(SELECT count(*) FROM catalog WHERE has_snapshot=1 AND LOWER(REPLACE(dataset_id,'-',''))=?1),
-		(SELECT count(*) FROM session_relations WHERE LOWER(REPLACE(dataset_id,'-',''))=?1),
+		(SELECT count(*) FROM conversation WHERE record_kind='relation' AND LOWER(REPLACE(dataset_id,'-',''))=?1),
 		(SELECT count(*) FROM catalog_docs WHERE LOWER(REPLACE(dataset_id,'-',''))=?2)`,
 		unformattedDS, sharedCompactDS).Scan(&delDocs, &delSess, &delSync, &delRel, &sharedDocs))
 	if delDocs != 0 || delSess != 0 || delSync != 0 || delRel != 0 {

@@ -111,7 +111,7 @@ func deleteCatalogForDatasetTx(ctx context.Context, tx *sql.Tx, datasetID string
 	}
 	for _, stmt := range []string{
 		`DELETE FROM catalog_docs WHERE LOWER(REPLACE(dataset_id,'-',''))=?`,
-		`DELETE FROM catalog_sessions WHERE LOWER(REPLACE(dataset_id,'-',''))=?`,
+		`DELETE FROM conversation WHERE record_kind='session' AND LOWER(REPLACE(dataset_id,'-',''))=?`,
 		`DELETE FROM catalog WHERE LOWER(REPLACE(dataset_id,'-',''))=?`,
 		`DELETE FROM catalog_doc_redirects WHERE LOWER(REPLACE(dataset_id,'-',''))=?`,
 	} {
@@ -591,7 +591,7 @@ func (s *Store) PublishDatasetSessions(ctx context.Context, datasetID string, se
 			return err
 		}
 
-		if err := execSQL(ctx, tx, `DELETE FROM catalog_sessions WHERE dataset_id=?`, datasetID); err != nil {
+		if err := execSQL(ctx, tx, `DELETE FROM conversation WHERE record_kind='session' AND dataset_id=?`, datasetID); err != nil {
 			return err
 		}
 		if err := insertCatalogSessionsTx(ctx, tx, cloned); err != nil {
@@ -707,7 +707,7 @@ func publishSingleDatasetTx(ctx context.Context, tx *sql.Tx, input CatalogPublis
 	if !input.Exists && len(input.Docs) == 0 && len(input.Sessions) == 0 {
 		for _, stmt := range []string{
 			`DELETE FROM catalog_docs WHERE dataset_id=?`,
-			`DELETE FROM catalog_sessions WHERE dataset_id=?`,
+			`DELETE FROM conversation WHERE record_kind='session' AND dataset_id=?`,
 		} {
 			if err := execSQL(ctx, tx, stmt, datasetID); err != nil {
 				return err
@@ -826,7 +826,7 @@ func publishSingleDatasetTx(ctx context.Context, tx *sql.Tx, input CatalogPublis
 	if err := execSQL(ctx, tx, `DELETE FROM catalog_docs WHERE dataset_id=?`, datasetID); err != nil {
 		return err
 	}
-	if err := execSQL(ctx, tx, `DELETE FROM catalog_sessions WHERE dataset_id=?`, datasetID); err != nil {
+	if err := execSQL(ctx, tx, `DELETE FROM conversation WHERE record_kind='session' AND dataset_id=?`, datasetID); err != nil {
 		return err
 	}
 
@@ -945,7 +945,7 @@ func loadDatasetRecallCountsTx(ctx context.Context, tx *sql.Tx, datasetID string
 
 func listSessionRelationsTx(ctx context.Context, tx *sql.Tx, datasetID string) ([]SessionRelation, error) {
 	return queryList(ctx, tx, scanSessionRelation,
-		`SELECT `+sessionRelationColumns+` FROM session_relations WHERE dataset_id=? ORDER BY session_id`, datasetID)
+		`SELECT `+sessionRelationColumns+` FROM conversation WHERE record_kind='relation' AND dataset_id=? ORDER BY session_id`, datasetID)
 }
 
 // enrichSessionAgentsTx fills empty CatalogSession.AgentID values in bulk during
@@ -1103,9 +1103,9 @@ func insertCatalogSessionsTx(ctx context.Context, tx *sql.Tx, sessions []Catalog
 	if len(sessions) == 0 {
 		return nil
 	}
-	stmt, err := tx.PrepareContext(ctx, `INSERT INTO catalog_sessions(dataset_id,user_id,session_id,agent_id,status,
+	stmt, err := tx.PrepareContext(ctx, `INSERT INTO conversation(record_kind,dataset_id,user_id,session_id,agent_id,status,
 		started_at,last_activity_at,sort_ts_desc_key,parent_session_id,root_session_id,subagent_role,nesting_depth,is_top_level,child_count)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+		VALUES('session',?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
 	if err != nil {
 		return err
 	}
@@ -1136,7 +1136,7 @@ func upsertCatalogSyncStateTx(ctx context.Context, tx *sql.Tx, p CatalogSyncStat
 func listCatalogDatasetIDsTx(ctx context.Context, tx *sql.Tx) ([]string, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT dataset_id FROM catalog
 		UNION SELECT DISTINCT dataset_id FROM catalog_docs
-		UNION SELECT DISTINCT dataset_id FROM catalog_sessions
+		UNION SELECT DISTINCT dataset_id FROM conversation WHERE record_kind='session'
 		UNION SELECT DISTINCT dataset_id FROM catalog_doc_redirects`)
 	if err != nil {
 		return nil, err
