@@ -333,7 +333,7 @@ func legacySQLiteHarness(t *testing.T, dir string) {
 		{"lesson-provenance.sqlite3", provenanceDDL,
 			`INSERT INTO keyed_provenance VALUES('d','lesson','key','2026-01-01','linked_qa','date');
 			INSERT INTO document_provenance VALUES('d','doc','lesson','key','2026-01-01','linked_qa','["qa"]','date',18);`},
-		{"knowledge-recall.sqlite3", strings.NewReplacer("recall_events", "recall_event", "recall_hits", "recall_hit").Replace(recallDDL),
+		{"knowledge-recall.sqlite3", strings.NewReplacer("recall_events", "recall_event", "recall_hits", "recall_hit").Replace(recallDDL + recallDocCountsDDL),
 			`INSERT INTO recall_event VALUES('agent','event','automatic','when','digest');
 			INSERT INTO recall_hit VALUES('agent','event','d','doc');
 			INSERT INTO recall_doc_counts VALUES('d','doc',1,1,0,NULL,9);

@@ -9,7 +9,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/engine"
 )
@@ -68,11 +67,7 @@ type managedCatalogTarget struct {
 }
 
 func canonicalDatasetID(raw string) string {
-	raw = strings.TrimSpace(raw)
-	if id, err := uuid.Parse(raw); err == nil {
-		return id.String()
-	}
-	return raw
+	return domain.CanonicalUUID(raw)
 }
 
 func (s *Server) listManagedCatalogTargets(ctx context.Context) ([]managedCatalogTarget, error) {
@@ -452,10 +447,6 @@ type linkableDatasetView struct {
 	Name string `json:"name"`
 }
 
-func normalizedDatasetKey(raw string) string {
-	return strings.ToLower(strings.ReplaceAll(strings.TrimSpace(raw), "-", ""))
-}
-
 func (s *Server) listLinkableDatasets(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	var discoverer engine.DatasetDiscoverer
@@ -484,7 +475,7 @@ func (s *Server) listLinkableDatasets(w http.ResponseWriter, r *http.Request) {
 	}
 	occupied := make(map[string]bool, len(managed))
 	for _, m := range managed {
-		if k := normalizedDatasetKey(m.Target.DatasetID); k != "" {
+		if k := domain.CatalogIdentityKey(m.Target.DatasetID); k != "" {
 			occupied[k] = true
 		}
 	}
@@ -494,7 +485,7 @@ func (s *Server) listLinkableDatasets(w http.ResponseWriter, r *http.Request) {
 		if id == "" || ds.Protected || domain.IsProtectedProject(ds.Name, ds.Name) {
 			continue
 		}
-		if occupied[normalizedDatasetKey(id)] {
+		if occupied[domain.CatalogIdentityKey(id)] {
 			continue
 		}
 		name := strings.TrimSpace(ds.Name)

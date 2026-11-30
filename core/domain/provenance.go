@@ -241,9 +241,10 @@ func lockDocumentProvenanceTx(ctx context.Context, tx *sql.Tx, p DocumentProvena
 
 	p.UpdatedAt = NowUTCMicro()
 	if needKeyUpdate {
-		if err := execSQL(ctx, tx, `INSERT INTO keyed_provenance VALUES(?,?,?,?,?,?)
-			ON CONFLICT(dataset_id,lesson_type,state_key) DO UPDATE SET first_source_date=excluded.first_source_date,
-			source_date_status=excluded.source_date_status,updated_at=excluded.updated_at`,
+		if err := execSQL(ctx, tx, `INSERT INTO catalog(record_kind,dataset_id,provenance_type,provenance_key,first_source_date,source_date_status,provenance_updated_at)
+			VALUES('key_evidence',?,?,?,?,?,?)
+			ON CONFLICT(dataset_id,provenance_type,provenance_key) WHERE record_kind='key_evidence' DO UPDATE SET first_source_date=excluded.first_source_date,
+			source_date_status=excluded.source_date_status,provenance_updated_at=excluded.provenance_updated_at`,
 			p.DatasetID, p.LessonType, p.StateKey, p.FirstSourceDate, p.SourceDateStatus, p.UpdatedAt); err != nil {
 			return DocumentProvenance{}, false, err
 		}
@@ -255,10 +256,10 @@ func lockDocumentProvenanceTx(ctx context.Context, tx *sql.Tx, p DocumentProvena
 	if err != nil {
 		return DocumentProvenance{}, false, err
 	}
-	if err := tx.QueryRowContext(ctx, `INSERT INTO document_provenance VALUES(?,?,?,?,?,?,?,?,(SELECT COALESCE(MAX(sync_seq),0)+1 FROM document_provenance))
-		ON CONFLICT(dataset_id,document_id) DO UPDATE SET lesson_type=excluded.lesson_type,state_key=excluded.state_key,
-		first_source_date=excluded.first_source_date,source_date_status=excluded.source_date_status,source_qa_ids_json=excluded.source_qa_ids_json,
-		updated_at=excluded.updated_at,sync_seq=excluded.sync_seq RETURNING sync_seq`,
+	if err := tx.QueryRowContext(ctx, `INSERT INTO catalog(record_kind,has_provenance,dataset_id,doc_id,provenance_type,provenance_key,
+		first_source_date,source_date_status,source_qa_ids_json,provenance_updated_at,sync_seq)
+		VALUES('document',1,?,?,?,?,?,?,?,?,(SELECT COALESCE(MAX(sync_seq),0)+1 FROM document_provenance))
+		ON CONFLICT(dataset_id,doc_id) WHERE record_kind='document' DO UPDATE SET `+catalogProvenanceFields+` RETURNING sync_seq`,
 		p.DatasetID, p.DocumentID, p.LessonType, p.StateKey, p.FirstSourceDate, p.SourceDateStatus, string(qaJSON), p.UpdatedAt).Scan(&p.SyncSeq); err != nil {
 		return DocumentProvenance{}, false, err
 	}

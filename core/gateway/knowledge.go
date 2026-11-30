@@ -40,13 +40,14 @@ type catalogItem struct {
 	location       string
 }
 
+const documentRecallCount = `CASE WHEN d.has_recall=1 THEN d.total_hits ELSE d.recall_count END`
+const visibleDocument = `d.record_kind='document' AND d.visible=1`
+
 const docFields = `d.dataset_id,d.doc_id,d.kind,COALESCE(NULLIF(d.doc_label,''),d.doc_name),
-	d.doc_name,d.doc_label,d.effective_date,d.category,d.common_category,COALESCE(rc.total_hits,d.recall_count),
+	d.doc_name,d.doc_label,d.effective_date,d.category,d.common_category,` + documentRecallCount + `,
 	d.created_at_raw,d.updated_at_ns,d.lesson_type,d.state_key,d.session_id,d.content_hash,d.raw_data_location,d.pipeline_status`
 
 const projectField = `CASE WHEN json_extract(ref.value,'$.kind')='common' THEN '' ELSE json_extract(ref.value,'$.project') END`
-
-const recallCountJoin = ` LEFT JOIN recall_doc_counts rc ON rc.dataset_id=d.dataset_id AND rc.document_id=d.doc_id `
 
 func scanCatalog(row rowScanner, tail ...any) (catalogItem, error) {
 	var item catalogItem
@@ -131,8 +132,8 @@ func (s *Server) queryKnowledge(ctx context.Context, db sqlRead, r *http.Request
 	if err != nil {
 		return nil, err
 	}
-	from := ` FROM json_each(?) ref JOIN catalog_docs d ON d.dataset_id=json_extract(ref.value,'$.id') ` +
-		recallCountJoin + ` WHERE d.is_knowledge=1`
+	from := ` FROM json_each(?) ref JOIN catalog d ON d.dataset_id=json_extract(ref.value,'$.id') WHERE ` +
+		visibleDocument + ` AND d.is_knowledge=1`
 	args := []any{string(raw)}
 	category := "d.category"
 	first, second := "d.day_desc_key", "d.sort_ts_desc_key"
@@ -143,7 +144,7 @@ func (s *Server) queryKnowledge(ctx context.Context, db sqlRead, r *http.Request
 		from += " AND d.kind<>'common'"
 	}
 	if in.sort == "recall" {
-		first, second = "-COALESCE(rc.total_hits,d.recall_count)", "d.day_desc_key"
+		first, second = "-("+documentRecallCount+")", "d.day_desc_key"
 	}
 	if in.day != "" {
 		from += " AND d.effective_date=?"
@@ -198,7 +199,7 @@ func (s *Server) queryKnowledge(ctx context.Context, db sqlRead, r *http.Request
 	dataset := ""
 	if len(refs) == 1 {
 		dataset = refs[0].ID
-		err := db.QueryRowContext(ctx, `SELECT catalog_version FROM catalog WHERE has_snapshot=1 AND dataset_id=?`, dataset).Scan(&version)
+		err := db.QueryRowContext(ctx, `SELECT catalog_version FROM catalog_dataset_states WHERE has_snapshot=1 AND dataset_id=?`, dataset).Scan(&version)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return nil, err
 		}
@@ -212,7 +213,7 @@ func (s *Server) queryKnowledge(ctx context.Context, db sqlRead, r *http.Request
 const maxDocumentBody = 1 << 20
 
 func (s *Server) loadDocument(ctx context.Context, ds, doc string) (catalogItem, string, string, error) {
-	query := "SELECT " + docFields + ",COALESCE((SELECT id FROM projects WHERE dataset_id=d.dataset_id ORDER BY id LIMIT 1),'') FROM catalog_docs d" + recallCountJoin + " WHERE d.dataset_id=? AND d.doc_id=?"
+	query := "SELECT " + docFields + ",COALESCE((SELECT id FROM projects WHERE dataset_id=d.dataset_id ORDER BY id LIMIT 1),'') FROM catalog d WHERE " + visibleDocument + " AND d.dataset_id=? AND d.doc_id=?"
 	item, err := scanCatalog(s.cfg.Store.DB().QueryRowContext(ctx, query, ds, doc))
 	missing := errors.Is(err, sql.ErrNoRows)
 	if err != nil && !missing {

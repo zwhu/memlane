@@ -1022,9 +1022,9 @@ func TestOverviewSnapshotParityAndLatency(t *testing.T) {
 			if i <= 500 {
 				at = now.Add(-2 * time.Hour)
 			}
-			_, err := tx.ExecContext(ctx, `INSERT INTO catalog_docs(dataset_id,doc_id,cognee_rowid,kind,is_knowledge,doc_label,
+			_, err := tx.ExecContext(ctx, `INSERT INTO catalog(record_kind,visible,dataset_id,doc_id,cognee_rowid,kind,is_knowledge,doc_label,
 				created_at_ns,created_at_raw,effective_date,category,day_desc_key,sort_ts_desc_key)
-				VALUES('ds',?,?,?,?,?,?,?,?,?,?,?)`, fmt.Sprintf("doc-%04d", i), i, kind, isKnowledge, "snap match",
+				VALUES('document',1,'ds',?,?,?,?,?,?,?,?,?,?,?)`, fmt.Sprintf("doc-%04d", i), i, kind, isKnowledge, "snap match",
 				domain.FormatUTCNS(at), domain.FormatUTCNS(at), day, "tips", -i, -i)
 			if err != nil {
 				return err
@@ -1523,4 +1523,48 @@ func TestToolGraphUnknownScopeRequiresProofOrIndependentSession(t *testing.T) {
 	}
 	must(t, store.UpsertProject(ctx, domain.Project{ID: "p", Name: "Rebound", DatasetID: "ds-2", AutoCapture: true}))
 	manage(t, s, "POST", path, `{"operation_id":"unknown","review_token":"old-token"}`, 409)
+}
+
+func TestKnowledgeRecallCountFallbackAndExplicitZero(t *testing.T) {
+	s, store, _ := testServer(t, nil)
+	now := time.Now()
+	seedDoc(t, store, "ds", "counts-fallback", "knowledge", "tips", now, -10)
+	seedDoc(t, store, "ds", "counts-zero", "knowledge", "tips", now, -20)
+	_, err := store.DB().Exec(`UPDATE catalog SET recall_count=CASE doc_id WHEN 'counts-fallback' THEN 3 ELSE 99 END,
+		has_recall=(doc_id='counts-zero'),total_hits=0 WHERE record_kind='document' AND dataset_id='ds'`)
+	must(t, err)
+
+	assertCounts := func(items []catalogItem) {
+		t.Helper()
+		want := map[string]int{"counts-fallback": 3, "counts-zero": 0}
+		for _, item := range items {
+			if count, ok := want[item.DocID]; !ok || count != item.RecallCount {
+				t.Fatalf("unexpected recall count for %s: %d", item.DocID, item.RecallCount)
+			}
+			delete(want, item.DocID)
+		}
+		if len(want) != 0 {
+			t.Fatalf("missing items: %v", want)
+		}
+	}
+	path := "/api/projects/p/knowledge?sort=recall&limit=1"
+	first := decodeResponse[pageResult[catalogItem]](t, manage(t, s, "GET", path, "", 200))
+	if len(first.Items) != 1 || first.Items[0].DocID != "counts-fallback" || !first.HasMore {
+		t.Fatalf("first recall page: %+v", first)
+	}
+	next := decodeResponse[pageResult[catalogItem]](t, manage(t, s, "GET", path+"&cursor="+url.QueryEscape(first.NextCursor), "", 200))
+	assertCounts(append(first.Items, next.Items...))
+
+	assertCounts(decodeResponse[struct {
+		Recent []catalogItem `json:"recent_items"`
+	}](t, manage(t, s, "GET", "/api/overview/bootstrap", "", 200)).Recent)
+	assertCounts(decodeResponse[struct {
+		Items []catalogItem `json:"items"`
+	}](t, manage(t, s, "GET", "/api/search?q=counts&filter=knowledge", "", 200)).Items)
+	for id, want := range map[string]int{"counts-fallback": 3, "counts-zero": 0} {
+		item := decodeResponse[catalogItem](t, manage(t, s, "GET", "/api/knowledge/ds/"+id, "", 200))
+		if item.DocID != id || item.RecallCount != want {
+			t.Fatalf("document %s: %+v", id, item)
+		}
+	}
 }

@@ -8,6 +8,11 @@ import (
 	"testing"
 )
 
+const seedCatalogRecallCountsSQL = `INSERT INTO catalog(record_kind,has_recall,dataset_id,doc_id,total_hits,auto_hits,explicit_hits,last_recalled_at,rev)
+	VALUES('document',1,?,?,?,?,?,?,?) ON CONFLICT(dataset_id,doc_id) WHERE record_kind='document' DO UPDATE SET
+	has_recall=1,total_hits=excluded.total_hits,auto_hits=excluded.auto_hits,explicit_hits=excluded.explicit_hits,
+	last_recalled_at=excluded.last_recalled_at,rev=excluded.rev`
+
 func openCatalogPublishTestStore(t *testing.T) *Store {
 	t.Helper()
 	store, err := OpenStore(filepath.Join(t.TempDir(), "catalog_publish.sqlite3"))
@@ -386,8 +391,11 @@ func TestR1DomainFixes(t *testing.T) {
 		}
 		// Simulate v5 polluted record: doc-b received old doc-a's 2026-11-01 session_date (no own early linked_qa).
 		_, err := store.DB().ExecContext(ctx, `
-			INSERT INTO keyed_provenance VALUES(?,'state','k1','2026-11-01','session_date','2026-11-01T00:00:00Z');
-			INSERT INTO document_provenance VALUES(?,'doc-b','state','k1','2026-11-01','session_date','[]','2026-11-01T00:00:00Z',1);
+			INSERT INTO catalog(record_kind,dataset_id,provenance_type,provenance_key,first_source_date,source_date_status,provenance_updated_at)
+			 VALUES('key_evidence',?,'state','k1','2026-11-01','session_date','2026-11-01T00:00:00Z');
+			INSERT INTO catalog(record_kind,has_provenance,dataset_id,doc_id,provenance_type,provenance_key,first_source_date,
+			  source_date_status,source_qa_ids_json,provenance_updated_at,sync_seq)
+			 VALUES('document',1,?,'doc-b','state','k1','2026-11-01','session_date','[]','2026-11-01T00:00:00Z',1);
 		`, ds, ds)
 		if err != nil {
 			t.Fatal(err)
@@ -435,8 +443,11 @@ func TestR1DomainFixes(t *testing.T) {
 
 		// 3A-R2-05: v5 polluted record with linked_qa and non-empty SourceQAIDs also self-heals on authoritative incoming evidence.
 		_, err = store.DB().ExecContext(ctx, `
-			INSERT INTO keyed_provenance VALUES(?,'pitfall','k2','2026-10-01','linked_qa','2026-10-01T00:00:00Z');
-			INSERT INTO document_provenance VALUES(?,'doc-c','pitfall','k2','2026-10-01','linked_qa','["qa-old"]','2026-10-01T00:00:00Z',2);
+			INSERT INTO catalog(record_kind,dataset_id,provenance_type,provenance_key,first_source_date,source_date_status,provenance_updated_at)
+			 VALUES('key_evidence',?,'pitfall','k2','2026-10-01','linked_qa','2026-10-01T00:00:00Z');
+			INSERT INTO catalog(record_kind,has_provenance,dataset_id,doc_id,provenance_type,provenance_key,first_source_date,
+			  source_date_status,source_qa_ids_json,provenance_updated_at,sync_seq)
+			 VALUES('document',1,?,'doc-c','pitfall','k2','2026-10-01','linked_qa','["qa-old"]','2026-10-01T00:00:00Z',2);
 		`, ds, ds)
 		if err != nil {
 			t.Fatal(err)
@@ -483,8 +494,7 @@ func TestR1DomainFixes(t *testing.T) {
 		}
 		// Seed uppercase UUID recall_doc_counts row (R1-06).
 		_, err = store.DB().ExecContext(ctx,
-			`INSERT INTO recall_doc_counts VALUES(?,?,2,1,1,'2026-11-20T00:00:00Z',1)`,
-			"11111111-2222-4333-8444-555555555555", "AAAA1111-2222-4333-8444-555555555555")
+			seedCatalogRecallCountsSQL, "11111111-2222-4333-8444-555555555555", "AAAA1111-2222-4333-8444-555555555555", 2, 1, 1, "2026-11-20T00:00:00Z", 1)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -578,12 +588,11 @@ func TestR1DomainFixes(t *testing.T) {
 		// 3A-R2-06: non-canonical variant row on newDocID itself gets merged into canonical (ds, d-new) on migration.
 		newDoc := "cccccccc-2222-4333-8444-555555555555"
 		if _, err := store.DB().ExecContext(ctx,
-			`INSERT INTO recall_doc_counts VALUES(?,'d-old',1,1,0,'2026-11-20T00:00:00Z',1)`, ds); err != nil {
+			seedCatalogRecallCountsSQL, ds, "d-old", 1, 1, 0, "2026-11-20T00:00:00Z", 1); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := store.DB().ExecContext(ctx,
-			`INSERT INTO recall_doc_counts VALUES(?,?,2,0,2,'2026-11-21T00:00:00Z',2)`,
-			dsHex, "CCCCCCCC-2222-4333-8444-555555555555"); err != nil {
+			seedCatalogRecallCountsSQL, dsHex, "CCCCCCCC-2222-4333-8444-555555555555", 2, 0, 2, "2026-11-21T00:00:00Z", 2); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := store.PublishDatasetCatalog(ctx, CatalogPublishInput{
@@ -597,7 +606,7 @@ func TestR1DomainFixes(t *testing.T) {
 			t.Fatalf("3A-R2-06 non-canonical newDocID variant not consolidated: %+v, %v", rc, err)
 		}
 		var variantCount int
-		if err := store.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM recall_doc_counts WHERE LOWER(REPLACE(document_id,'-',''))=?`, normalizedUUIDHex(newDoc)).Scan(&variantCount); err != nil || variantCount != 1 {
+		if err := store.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM recall_doc_counts WHERE LOWER(REPLACE(document_id,'-',''))=?`, catalogUUIDHex(newDoc)).Scan(&variantCount); err != nil || variantCount != 1 {
 			t.Fatalf("expected single canonical recall_doc_counts row, got %d, %v", variantCount, err)
 		}
 	})

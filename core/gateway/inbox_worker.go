@@ -1131,7 +1131,7 @@ func (w *InboxWorker) dropConflictReview(datasetID string) {
 func (w *InboxWorker) isManagedProjectDataset(ctx context.Context, datasetID string) (bool, error) {
 	var exists bool
 	err := w.cfg.Store.DB().QueryRowContext(ctx,
-		`SELECT EXISTS(SELECT 1 FROM projects WHERE LOWER(REPLACE(dataset_id,'-',''))=LOWER(REPLACE(?,'-','')))`,
+		`SELECT EXISTS(SELECT 1 FROM projects WHERE memlane_catalog_identity(dataset_id)=memlane_catalog_identity(?))`,
 		datasetID).Scan(&exists)
 	return exists, err
 }
@@ -1209,11 +1209,11 @@ func (w *InboxWorker) hasClaimableRegularWork(ctx context.Context, now time.Time
 			  )
 		)
 		OR EXISTS (
-			SELECT 1 FROM catalog cps
+			SELECT 1 FROM catalog_dataset_states cps
 			WHERE cps.publish_phase='pending' AND (
-				LOWER(REPLACE(cps.dataset_id,'-','')) IN (SELECT LOWER(REPLACE(dataset_id,'-','')) FROM projects WHERE dataset_id<>'')
-				OR LOWER(REPLACE(cps.dataset_id,'-','')) IN (SELECT LOWER(REPLACE(code_dataset_id,'-','')) FROM projects WHERE code_dataset_id<>'')
-				OR LOWER(REPLACE(cps.dataset_id,'-','')) IN (SELECT LOWER(REPLACE(dataset_id,'-','')) FROM common_config WHERE dataset_id<>'')
+				memlane_catalog_identity(cps.dataset_id) IN (SELECT memlane_catalog_identity(dataset_id) FROM projects WHERE dataset_id<>'')
+				OR memlane_catalog_identity(cps.dataset_id) IN (SELECT memlane_catalog_identity(code_dataset_id) FROM projects WHERE code_dataset_id<>'')
+				OR memlane_catalog_identity(cps.dataset_id) IN (SELECT memlane_catalog_identity(dataset_id) FROM common_config WHERE dataset_id<>'')
 			)
 		)
 	)`, nowStr).Scan(&exists)
@@ -2155,12 +2155,12 @@ func (w *InboxWorker) summary(ctx context.Context, db sqlRead, projectID string)
 		pubWhere = " WHERE (dataset_id IN (SELECT dataset_id FROM projects WHERE dataset_id<>''))"
 	}
 	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FILTER(WHERE publish_phase='pending'),COUNT(*) FILTER(WHERE publish_phase='failed')
-		FROM catalog`+pubWhere, pubArgs...).Scan(&out.CatalogPublishPending, &out.CatalogPublishFailed); err != nil {
+		FROM catalog_dataset_states`+pubWhere, pubArgs...).Scan(&out.CatalogPublishPending, &out.CatalogPublishFailed); err != nil {
 		return out, err
 	}
 	if out.CatalogPublishFailed > 0 {
 		var pubErr, pubErrAt string
-		q := `SELECT publish_error,publish_error_at FROM catalog` + pubWhere + ` AND publish_phase='failed' ORDER BY publish_updated_at DESC,dataset_id LIMIT 1`
+		q := `SELECT publish_error,publish_error_at FROM catalog_dataset_states` + pubWhere + ` AND publish_phase='failed' ORDER BY publish_updated_at DESC,dataset_id LIMIT 1`
 		if err := db.QueryRowContext(ctx, q, pubArgs...).Scan(&pubErr, &pubErrAt); err == nil {
 			if pubErr != "" {
 				out.CatalogPublishError = sanitizeError(errors.New(pubErr))

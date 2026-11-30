@@ -357,11 +357,17 @@ func buildLegacyTarget(r *MigrationReport, tmp string) error {
 		if err := stageRetiredHistoryImport(ctx, tx); err != nil {
 			return err
 		}
+		if err := stageLegacyCatalogEvidence(ctx, tx); err != nil {
+			return err
+		}
 		m := legacyImport{tx: tx, dir: r.BackupDir, readDir: readDir, counts: make(map[string]int)}
 		if err := m.run(); err != nil {
 			return err
 		}
 		if err := archiveRetiredHistory(ctx, tx); err != nil {
+			return err
+		}
+		if err := mergeCatalogEvidenceTx(ctx, tx); err != nil {
 			return err
 		}
 		r.Counts, err = m.verify()

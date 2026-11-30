@@ -172,8 +172,8 @@ func catalogSearch(ctx context.Context, db sqlRead, in searchInput, refs []datas
 	}
 	match := `(instr(lower(d.doc_name),lower(?2))>0 OR instr(lower(d.doc_label),lower(?2))>0 OR instr(lower(d.category),lower(?2))>0
 		OR instr(lower(d.common_category),lower(?2))>0 OR d.doc_id=?2 OR d.session_id=?2)`
-	query := "SELECT " + docFields + "," + projectField + ` FROM json_each(?1) ref JOIN catalog_docs d ON d.dataset_id=json_extract(ref.value,'$.id')` +
-		recallCountJoin + " WHERE " + match
+	query := "SELECT " + docFields + "," + projectField + ` FROM json_each(?1) ref JOIN catalog d ON d.dataset_id=json_extract(ref.value,'$.id') WHERE ` +
+		visibleDocument + " AND " + match
 	switch in.Filter {
 	case "knowledge":
 		query += " AND d.is_knowledge=1 AND d.kind<>'common'"

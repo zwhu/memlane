@@ -148,7 +148,7 @@ func catalogCounts(ctx context.Context, db sqlRead, ds string, out *projectSumma
 		(SELECT count(*) FROM catalog_docs WHERE dataset_id=?1 AND is_knowledge=1),
 		(SELECT count(*) FROM catalog_docs WHERE dataset_id=?1 AND kind='raw_doc'),
 		(SELECT count(*) FROM conversation WHERE record_kind='session' AND dataset_id=?1),
-		COALESCE((SELECT catalog_version FROM catalog WHERE has_snapshot=1 AND dataset_id=?1),'')`, ds).
+		COALESCE((SELECT catalog_version FROM catalog_dataset_states WHERE has_snapshot=1 AND dataset_id=?1),'')`, ds).
 		Scan(&out.KnowledgeCount, &out.RawDocCount, &out.SessionCount, &out.CatalogVersion)
 }
 

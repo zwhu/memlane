@@ -779,8 +779,8 @@ func (s *Server) monitor(w http.ResponseWriter, r *http.Request) {
 		(SELECT count(*) FROM capture_work_messages f WHERE f.project_id=p.id AND f.extract_target IN ('session','session_end') AND f.extract_work_phase IN ('claimed','dispatched','engine_waiting','engine_started') AND f.extract_result_unknown=0),
 		(SELECT count(*) FROM capture_work_messages i WHERE i.project_id=p.id AND i.status='failed' AND i.extract_result_unknown=0) +
 		(SELECT count(*) FROM capture_work_messages f WHERE f.project_id=p.id AND f.extract_target IN ('session','session_end') AND f.extract_work_phase='failed'),
-		(SELECT count(*) FROM catalog c WHERE c.project_id=p.id AND c.publish_phase='pending'),
-		(SELECT count(*) FROM catalog c WHERE c.project_id=p.id AND c.publish_phase='failed')
+		(SELECT count(*) FROM catalog_dataset_states c WHERE c.project_id=p.id AND c.publish_phase='pending'),
+		(SELECT count(*) FROM catalog_dataset_states c WHERE c.project_id=p.id AND c.publish_phase='failed')
 		FROM projects p ORDER BY p.name,p.id`, nil, func(row rowScanner) (monitorProjectQueue, error) {
 		var pq monitorProjectQueue
 		err := row.Scan(&pq.ProjectID, &pq.DatasetID, &pq.Pending, &pq.Processing, &pq.Failed, &pq.PublishPending, &pq.PublishFailed)

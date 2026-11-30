@@ -175,7 +175,7 @@ func recentKnowledge(ctx context.Context, db sqlRead, refs []datasetRef, limit i
 		WHERE d.is_knowledge=1 AND json_extract(ref.value,'$.kind')<>'code'
 		ORDER BY d.day_desc_key,d.sort_ts_desc_key,d.dataset_id,d.doc_id LIMIT ?
 	) SELECT ` + docFields + "," + projectField +
-		` FROM recent ref JOIN catalog_docs d USING(dataset_id,doc_id)` + recallCountJoin +
+		` FROM recent ref JOIN catalog d USING(dataset_id,doc_id) WHERE ` + visibleDocument +
 		` ORDER BY ref.day_desc_key,ref.sort_ts_desc_key,ref.dataset_id,ref.doc_id`
 	items, err := readRows(ctx, db, query, []any{string(raw), limit}, func(row rowScanner) (catalogItem, error) { return scanCatalog(row) })
 	if err != nil {

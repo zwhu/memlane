@@ -101,7 +101,9 @@ func TestStoreSchemaV8RemovesPersonalReadingHistory(t *testing.T) {
 		DatasetID: "ds", DocID: "memory", Kind: "knowledge", IsKnowledge: true, DocLabel: "Keep this memory",
 		CreatedAtNS: "2026-11-29T10:00:00.000000000Z", EffectiveDate: "2026-11-29", SortTSDescKey: -42, RecallCount: 3,
 	}
-	must(t, store.UpsertCatalogDoc(ctx, want))
+	must(t, execSQL(ctx, db, `INSERT INTO catalog_docs(dataset_id,doc_id,kind,is_knowledge,doc_label,created_at_ns,effective_date,sort_ts_desc_key,recall_count)
+		VALUES(?,?,?,?,?,?,?,?,?)`, want.DatasetID, want.DocID, want.Kind, want.IsKnowledge, want.DocLabel, want.CreatedAtNS,
+		want.EffectiveDate, want.SortTSDescKey, want.RecallCount))
 	must(t, execSQL(ctx, store.DB(), `
 		ALTER TABLE catalog_docs ADD COLUMN created_at_invalid INTEGER NOT NULL DEFAULT 0 CHECK(created_at_invalid IN (0,1));
 		ALTER TABLE catalog_docs ADD COLUMN doc_seq INTEGER NOT NULL DEFAULT 0;
@@ -210,11 +212,12 @@ func TestClearCatalogProjection(t *testing.T) {
 		INSERT INTO project_acl_overrides(target_kind,target_id,agent_id) VALUES('project','p','a');
 		INSERT INTO common_config(singleton,id,name) VALUES(1,'c','common');
 		INSERT INTO conversation(record_kind,session_key,project_id,binding_updated_at) VALUES('binding','s','p',1);
-		INSERT INTO keyed_provenance VALUES('d','lesson','key','2026-01-01','session_date','');
-		INSERT INTO document_provenance VALUES('d','doc','lesson','key','2026-01-01','session_date','[]','',1);
+		INSERT INTO catalog(record_kind,dataset_id,provenance_type,provenance_key,first_source_date,source_date_status)
+		 VALUES('key_evidence','d','lesson','key','2026-01-01','session_date');
+		INSERT INTO catalog(record_kind,has_provenance,has_recall,dataset_id,doc_id,provenance_type,provenance_key,first_source_date,source_date_status,sync_seq)
+		 VALUES('document',1,1,'d','doc','lesson','key','2026-01-01','session_date',1);
 		INSERT INTO recall_events VALUES('a','e','explicit','','hash');
 		INSERT INTO recall_hits VALUES('a','e','d','doc');
-		INSERT INTO recall_doc_counts(dataset_id,document_id) VALUES('d','doc');
 		INSERT INTO recall_query_stats(channel) VALUES('explicit');
 		INSERT INTO conversation(id,project_id,dataset_id,agent_id,session_id,message_id,kind,status,
 			capture_key,user_id,payload_sha256,receipt_status,created_at,updated_at)
@@ -249,8 +252,8 @@ func TestClearCatalogProjection(t *testing.T) {
 	must(t, rows.Close())
 	for _, name := range tables {
 		want := 1
-		if name == "catalog" || strings.HasPrefix(name, "catalog_") {
-			want = 0
+		if name == "catalog" {
+			want = 2 // Key evidence and the document's independent source and recall records.
 		}
 		if name == "conversation" {
 			want = 5 // Binding, relation, removed owner, filter, and capture message survive projection clearing.

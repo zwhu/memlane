@@ -60,21 +60,36 @@ CREATE INDEX IF NOT EXISTS idx_catalog_doc_redirects_new ON catalog_doc_redirect
 
 func (s *Store) ClearCatalogProjection(ctx context.Context) error {
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
-		if err := execSQL(ctx, tx, "DELETE FROM catalog_docs; DELETE FROM conversation WHERE record_kind='session';"); err != nil {
+		if err := clearCatalogDocumentsTx(ctx, tx, ""); err != nil {
+			return err
+		}
+		if err := execSQL(ctx, tx, `DELETE FROM conversation WHERE record_kind='session'`); err != nil {
 			return err
 		}
 		return clearCatalogSnapshotsTx(ctx, tx, "")
 	})
 }
 
+// Discard the projection, keeping independently retained source or recall evidence.
+func clearCatalogDocumentsTx(ctx context.Context, tx *sql.Tx, filter string, args ...any) error {
+	const visibleDocuments = `WHERE record_kind='document' AND visible=1`
+	if err := execSQL(ctx, tx, `DELETE FROM catalog `+visibleDocuments+` AND has_provenance=0 AND has_recall=0`+filter, args...); err != nil {
+		return err
+	}
+	return execSQL(ctx, tx, `UPDATE catalog SET visible=0,cognee_rowid=0,kind='',is_knowledge=0,common_category='',
+		lesson_type='',state_key='',category='',session_id='',doc_name='',doc_label='',raw_data_location='',content_hash='',
+		created_at_raw='',created_at_ns='',updated_at_ns='',effective_date='',effective_date_source='',day_desc_key=0,sort_ts_desc_key=0,
+		recall_count=0,recall_desc_key=0,pipeline_status='',source_updated_at='' `+visibleDocuments+filter, args...)
+}
+
 func clearCatalogSnapshotsTx(ctx context.Context, tx *sql.Tx, filter string, args ...any) error {
-	if err := execSQL(ctx, tx, `DELETE FROM catalog WHERE publish_phase IS NULL AND publish_revision=''`+filter, args...); err != nil {
+	if err := execSQL(ctx, tx, `DELETE FROM catalog WHERE record_kind='dataset' AND publish_phase IS NULL AND publish_revision=''`+filter, args...); err != nil {
 		return err
 	}
 	return execSQL(ctx, tx, `UPDATE catalog SET has_snapshot=0,
 		dataset_hex='', doc_count=0, max_rowid=0, sum_rowid=0, max_updated_at='', id_checksum=0,
 		data_hash='', knowledge_count=0, raw_doc_count=0, common_count=0, session_count=0, session_sig='',
-		catalog_version='', synced_at='' WHERE has_snapshot=1`+filter, args...)
+		catalog_version='', synced_at='' WHERE record_kind='dataset' AND has_snapshot=1`+filter, args...)
 }
 
 func (s *Store) ListCatalogDocs(ctx context.Context, datasetID, kind string, limit int) ([]CatalogDoc, error) {
@@ -97,7 +112,7 @@ func (s *Store) ListCatalogSessions(ctx context.Context, datasetID string, limit
 }
 
 func (s *Store) GetCatalogSyncState(ctx context.Context, datasetID string) (CatalogSyncState, error) {
-	return scanCatalogSyncState(s.db.QueryRowContext(ctx, `SELECT `+catalogSyncColumns+` FROM catalog WHERE has_snapshot=1 AND dataset_id=?`, datasetID))
+	return scanCatalogSyncState(s.db.QueryRowContext(ctx, `SELECT `+catalogSyncColumns+` FROM catalog_dataset_states WHERE has_snapshot=1 AND dataset_id=?`, datasetID))
 }
 
 type CatalogDoc struct {
@@ -127,7 +142,9 @@ type CatalogDoc struct {
 	SourceUpdatedAt     string
 }
 
-const catalogDocColumns = `dataset_id, doc_id, kind, is_knowledge, common_category, lesson_type,
+const catalogDocColumns = `dataset_id, doc_id,` + catalogDocProjectionColumns
+
+const catalogDocProjectionColumns = `kind, is_knowledge, common_category, lesson_type,
 		state_key, category, session_id, doc_name, doc_label, raw_data_location, content_hash,
 		created_at_raw, created_at_ns, updated_at_ns, effective_date, effective_date_source, day_desc_key,
 		sort_ts_desc_key, recall_count, recall_desc_key, pipeline_status, source_updated_at`
@@ -141,13 +158,8 @@ func scanCatalogDoc(row scanner) (CatalogDoc, error) {
 	return p, rowError(err)
 }
 
-func (s *Store) UpsertCatalogDoc(ctx context.Context, p CatalogDoc) error {
-	if err := requireIDs(p.DatasetID, p.DocID); err != nil {
-		return err
-	}
-	return s.WithTx(ctx, func(tx *sql.Tx) error {
-		return execSQL(ctx, tx, `INSERT INTO catalog_docs (cognee_rowid, `+catalogDocColumns+`)
-			VALUES(0,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(dataset_id,doc_id) DO UPDATE SET
+const catalogProjectionUpsert = `INSERT INTO catalog (record_kind,visible,cognee_rowid, ` + catalogDocColumns + `)
+			VALUES('document',1,0,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(dataset_id,doc_id) WHERE record_kind='document' DO UPDATE SET visible=1,
 			cognee_rowid=0, kind=excluded.kind, is_knowledge=excluded.is_knowledge,
 			common_category=excluded.common_category, lesson_type=excluded.lesson_type, state_key=excluded.state_key,
 			category=excluded.category, session_id=excluded.session_id, doc_name=excluded.doc_name,
@@ -155,7 +167,14 @@ func (s *Store) UpsertCatalogDoc(ctx context.Context, p CatalogDoc) error {
 			created_at_raw=excluded.created_at_raw, created_at_ns=excluded.created_at_ns,
 			updated_at_ns=excluded.updated_at_ns, effective_date=excluded.effective_date, effective_date_source=excluded.effective_date_source,
 			day_desc_key=excluded.day_desc_key, sort_ts_desc_key=excluded.sort_ts_desc_key, recall_count=excluded.recall_count,
-			recall_desc_key=excluded.recall_desc_key, pipeline_status=excluded.pipeline_status, source_updated_at=excluded.source_updated_at`,
+			recall_desc_key=excluded.recall_desc_key, pipeline_status=excluded.pipeline_status, source_updated_at=excluded.source_updated_at`
+
+func (s *Store) UpsertCatalogDoc(ctx context.Context, p CatalogDoc) error {
+	if err := requireIDs(p.DatasetID, p.DocID); err != nil {
+		return err
+	}
+	return s.WithTx(ctx, func(tx *sql.Tx) error {
+		return execSQL(ctx, tx, catalogProjectionUpsert,
 			p.DatasetID, p.DocID, p.Kind, boolToInt(p.IsKnowledge), p.CommonCategory, p.LessonType,
 			p.StateKey, p.Category, p.SessionID, p.DocName, p.DocLabel, p.RawDataLocation, p.ContentHash,
 			p.CreatedAtRaw, p.CreatedAtNS, p.UpdatedAtNS, p.EffectiveDate, p.EffectiveDateSource, p.DayDescKey,
@@ -168,7 +187,7 @@ func (s *Store) DeleteCatalogDoc(ctx context.Context, datasetID, docID string) e
 		return err
 	}
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
-		return execSQL(ctx, tx, `DELETE FROM catalog_docs WHERE dataset_id=? AND doc_id=?`, datasetID, docID)
+		return clearCatalogDocumentsTx(ctx, tx, " AND dataset_id=? AND doc_id=?", datasetID, docID)
 	})
 }
 

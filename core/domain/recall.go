@@ -25,17 +25,20 @@ CREATE TABLE IF NOT EXISTS recall_hits (
 );
 CREATE INDEX IF NOT EXISTS idx_recall_hits_document ON recall_hits(dataset_id,document_id);
 CREATE INDEX IF NOT EXISTS idx_recall_hits_dataset_event ON recall_hits(dataset_id,agent_id,event_id);
+CREATE TABLE IF NOT EXISTS recall_query_stats (
+ channel TEXT PRIMARY KEY CHECK(channel IN ('automatic','explicit')), total_queries INTEGER NOT NULL DEFAULT 0,
+ hit_queries INTEGER NOT NULL DEFAULT 0, empty_queries INTEGER NOT NULL DEFAULT 0, total_hits INTEGER NOT NULL DEFAULT 0,
+ last_query_at TEXT DEFAULT ''
+);
+`
+
+const recallDocCountsDDL = `
 CREATE TABLE IF NOT EXISTS recall_doc_counts (
  dataset_id TEXT NOT NULL, document_id TEXT NOT NULL, total_hits INTEGER NOT NULL DEFAULT 0,
  auto_hits INTEGER NOT NULL DEFAULT 0, explicit_hits INTEGER NOT NULL DEFAULT 0, last_recalled_at TEXT DEFAULT '',
  rev INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(dataset_id,document_id)
 );
 CREATE INDEX IF NOT EXISTS idx_recall_doc_counts_rev ON recall_doc_counts(rev);
-CREATE TABLE IF NOT EXISTS recall_query_stats (
- channel TEXT PRIMARY KEY CHECK(channel IN ('automatic','explicit')), total_queries INTEGER NOT NULL DEFAULT 0,
- hit_queries INTEGER NOT NULL DEFAULT 0, empty_queries INTEGER NOT NULL DEFAULT 0, total_hits INTEGER NOT NULL DEFAULT 0,
- last_query_at TEXT DEFAULT ''
-);
 `
 
 type RecallHit struct{ DatasetID, DocumentID string }
@@ -116,18 +119,19 @@ func (s *Store) RecordRecallEvent(ctx context.Context, in RecallEventInput) (boo
 			if err != nil {
 				return err
 			}
-			targetDS = catalogUUIDText(targetDS)
-			targetDoc = catalogUUIDText(targetDoc)
-			if err := execSQL(ctx, tx, `INSERT INTO recall_doc_counts VALUES(?,?,1,?,?,?,?)
-				ON CONFLICT(dataset_id,document_id) DO UPDATE SET total_hits=total_hits+1,auto_hits=auto_hits+excluded.auto_hits,
+			targetDS = CatalogIdentityKey(targetDS)
+			targetDoc = CatalogIdentityKey(targetDoc)
+			if err := execSQL(ctx, tx, `INSERT INTO catalog(record_kind,has_recall,dataset_id,doc_id,total_hits,auto_hits,explicit_hits,last_recalled_at,rev)
+				VALUES('document',1,?,?,1,?,?,?,?)
+				ON CONFLICT(dataset_id,doc_id) WHERE record_kind='document' DO UPDATE SET has_recall=1, total_hits=total_hits+1,auto_hits=auto_hits+excluded.auto_hits,
 				explicit_hits=explicit_hits+excluded.explicit_hits,last_recalled_at=MAX(COALESCE(last_recalled_at,''),excluded.last_recalled_at),rev=excluded.rev`,
 				targetDS, targetDoc, boolToInt(in.Channel == "automatic"), boolToInt(in.Channel == "explicit"), at, rev); err != nil {
 				return err
 			}
 			var catalogDS string
-			err = tx.QueryRowContext(ctx, `UPDATE catalog_docs SET recall_count=recall_count+1,recall_desc_key=-(recall_count+1)
-				WHERE LOWER(REPLACE(dataset_id,'-',''))=? AND LOWER(REPLACE(doc_id,'-',''))=? RETURNING dataset_id`,
-				normalizedUUIDHex(targetDS), normalizedUUIDHex(targetDoc)).Scan(&catalogDS)
+			err = tx.QueryRowContext(ctx, `UPDATE catalog SET recall_count=recall_count+1,recall_desc_key=-(recall_count+1)
+				WHERE record_kind='document' AND visible=1 AND memlane_catalog_identity(dataset_id)=? AND memlane_catalog_identity(doc_id)=? RETURNING dataset_id`,
+				CatalogIdentityKey(targetDS), CatalogIdentityKey(targetDoc)).Scan(&catalogDS)
 			if err == nil && catalogDS != "" {
 				bumpedDatasets[catalogDS] = true
 			} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -217,14 +221,14 @@ func (s *Store) GetRecallQueryStats(ctx context.Context) ([]RecallQueryStat, err
 // old/non-canonical rows to avoid double counting, while leaving historical recall_events and
 // recall_hits untouched.
 func migrateRecallDocCountTx(ctx context.Context, tx *sql.Tx, datasetID, oldDocID, newDocID string) error {
-	datasetID = catalogUUIDText(datasetID)
-	newDocID = catalogUUIDText(newDocID)
-	if oldDocID == "" || newDocID == "" || normalizedUUIDHex(oldDocID) == normalizedUUIDHex(newDocID) {
+	datasetID = CatalogIdentityKey(datasetID)
+	newDocID = CatalogIdentityKey(newDocID)
+	if oldDocID == "" || newDocID == "" || CatalogIdentityKey(oldDocID) == CatalogIdentityKey(newDocID) {
 		return nil
 	}
-	normDS := normalizedUUIDHex(datasetID)
-	normOldDoc := normalizedUUIDHex(oldDocID)
-	normNewDoc := normalizedUUIDHex(newDocID)
+	normDS := CatalogIdentityKey(datasetID)
+	normOldDoc := CatalogIdentityKey(oldDocID)
+	normNewDoc := CatalogIdentityKey(newDocID)
 	if normDS == "" || normOldDoc == "" || normNewDoc == "" {
 		return nil
 	}
@@ -241,9 +245,9 @@ func migrateRecallDocCountTx(ctx context.Context, tx *sql.Tx, datasetID, oldDocI
 		return r, err
 	}, `SELECT dataset_id,document_id,total_hits,auto_hits,explicit_hits,last_recalled_at
 		FROM recall_doc_counts
-		WHERE LOWER(REPLACE(dataset_id,'-',''))=?
-		  AND (LOWER(REPLACE(document_id,'-',''))=?
-		       OR (LOWER(REPLACE(document_id,'-',''))=? AND (dataset_id<>? OR document_id<>?)))`,
+		WHERE memlane_catalog_identity(dataset_id)=?
+		  AND (memlane_catalog_identity(document_id)=?
+		       OR (memlane_catalog_identity(document_id)=? AND (dataset_id<>? OR document_id<>?)))`,
 		normDS, normOldDoc, normNewDoc, datasetID, newDocID)
 	if err != nil {
 		return err
@@ -265,8 +269,9 @@ func migrateRecallDocCountTx(ctx context.Context, tx *sql.Tx, datasetID, oldDocI
 	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(rev),0)+1 FROM recall_doc_counts`).Scan(&rev); err != nil {
 		return err
 	}
-	if err := execSQL(ctx, tx, `INSERT INTO recall_doc_counts VALUES(?,?,?,?,?,?,?)
-		ON CONFLICT(dataset_id,document_id) DO UPDATE SET
+	if err := execSQL(ctx, tx, `INSERT INTO catalog(record_kind,has_recall,dataset_id,doc_id,total_hits,auto_hits,explicit_hits,last_recalled_at,rev)
+		VALUES('document',1,?,?,?,?,?,?,?)
+		ON CONFLICT(dataset_id,doc_id) WHERE record_kind='document' DO UPDATE SET has_recall=1,
 		total_hits=total_hits+excluded.total_hits,
 		auto_hits=auto_hits+excluded.auto_hits,
 		explicit_hits=explicit_hits+excluded.explicit_hits,
@@ -279,7 +284,12 @@ func migrateRecallDocCountTx(ctx context.Context, tx *sql.Tx, datasetID, oldDocI
 		if r.ds == datasetID && r.doc == newDocID {
 			continue
 		}
-		if err := execSQL(ctx, tx, `DELETE FROM recall_doc_counts WHERE dataset_id=? AND document_id=?`, r.ds, r.doc); err != nil {
+		if err := execSQL(ctx, tx, `DELETE FROM catalog WHERE record_kind='document'
+			AND dataset_id=? AND doc_id=? AND visible=0 AND has_provenance=0`, r.ds, r.doc); err != nil {
+			return err
+		}
+		if err := execSQL(ctx, tx, `UPDATE catalog SET has_recall=0,total_hits=0,auto_hits=0,explicit_hits=0,last_recalled_at='',rev=0
+			WHERE record_kind='document' AND dataset_id=? AND doc_id=?`, r.ds, r.doc); err != nil {
 			return err
 		}
 	}

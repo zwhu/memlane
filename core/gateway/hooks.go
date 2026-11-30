@@ -948,10 +948,6 @@ func sessionBindingMatchesSession(sessionKey, sessionID string) bool {
 	return sessionKey == sessionID || domain.SessionIDForBindingKey(sessionKey) == sessionID
 }
 
-func normalizeDatasetIDKey(raw string) string {
-	return strings.ToLower(strings.ReplaceAll(domain.CanonicalUUID(raw), "-", ""))
-}
-
 // verifyAuthorizedSession checks whether sessionID belongs to an authorized project dataset in scopes
 // and has no conflicting ownership in an unauthorized dataset before allowing session-scoped reads.
 func (s *Server) verifyAuthorizedSession(ctx context.Context, agent domain.Agent, sessionID string, scopes []engine.Scope, commonDatasetID string) (sessionOwnership, string) {
@@ -959,10 +955,10 @@ func (s *Server) verifyAuthorizedSession(ctx context.Context, agent domain.Agent
 	if sid == "" || len(scopes) == 0 {
 		return sessionOwnershipUnknown, ""
 	}
-	commonNorm := normalizeDatasetIDKey(commonDatasetID)
+	commonNorm := domain.CatalogIdentityKey(commonDatasetID)
 	allowed := make(map[string]bool, len(scopes))
 	for _, scope := range scopes {
-		norm := normalizeDatasetIDKey(scope.DatasetID)
+		norm := domain.CatalogIdentityKey(scope.DatasetID)
 		if norm != "" && norm != commonNorm {
 			allowed[norm] = true
 		}
@@ -990,7 +986,7 @@ func (s *Server) verifyAuthorizedSession(ctx context.Context, agent domain.Agent
 	catalogAuthorized := false
 	catalogUserID := ""
 	for _, owner := range owners {
-		if !allowed[normalizeDatasetIDKey(owner.datasetID)] {
+		if !allowed[domain.CatalogIdentityKey(owner.datasetID)] {
 			return sessionOwnershipConflict, ""
 		}
 		catalogAuthorized = true
@@ -1015,7 +1011,7 @@ func (s *Server) verifyAuthorizedSession(ctx context.Context, agent domain.Agent
 	}
 	activeProjectDatasets := make(map[string]bool, len(activeRows))
 	for _, ds := range activeRows {
-		if norm := normalizeDatasetIDKey(ds); norm != "" {
+		if norm := domain.CatalogIdentityKey(ds); norm != "" {
 			activeProjectDatasets[norm] = true
 		}
 	}
@@ -1036,7 +1032,7 @@ func (s *Server) verifyAuthorizedSession(ctx context.Context, agent domain.Agent
 	captureAuthorized := false
 	hasRemovedProjectResidual := false
 	for _, rawDataset := range captureDatasets {
-		norm := normalizeDatasetIDKey(rawDataset)
+		norm := domain.CatalogIdentityKey(rawDataset)
 		if norm == "" {
 			continue
 		}
@@ -1063,7 +1059,7 @@ func (s *Server) verifyAuthorizedSession(ctx context.Context, agent domain.Agent
 		return sessionOwnershipConflict, ""
 	}
 	for _, rawDataset := range removedOwnerDatasets {
-		norm := normalizeDatasetIDKey(rawDataset)
+		norm := domain.CatalogIdentityKey(rawDataset)
 		if norm == "" || allowed[norm] {
 			continue
 		}
@@ -1103,7 +1099,7 @@ func (s *Server) verifyAuthorizedSession(ctx context.Context, agent domain.Agent
 			}
 			return sessionOwnershipConflict, ""
 		}
-		if !allowed[normalizeDatasetIDKey(project.DatasetID)] {
+		if !allowed[domain.CatalogIdentityKey(project.DatasetID)] {
 			return sessionOwnershipConflict, ""
 		}
 		bindingAuthorized = true

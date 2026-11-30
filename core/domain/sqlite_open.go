@@ -2,6 +2,7 @@ package domain
 
 import (
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"net/url"
@@ -10,13 +11,22 @@ import (
 	"strconv"
 	"strings"
 
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
 )
 
 const (
 	DefaultSQLiteJournalSizeLimit = 4 * 1024 * 1024
 	DefaultSQLiteBusyTimeoutMS    = 5000
 )
+
+func init() {
+	sqlite.MustRegisterDeterministicScalarFunction("memlane_catalog_identity", 1, func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
+		if raw, ok := args[0].(string); ok {
+			return CatalogIdentityKey(raw), nil
+		}
+		return args[0], nil
+	})
+}
 
 // OpenPrivateSQLite opens a private WAL database with one pooled connection.
 func OpenPrivateSQLite(path string) (*sql.DB, error) {

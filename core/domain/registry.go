@@ -16,14 +16,24 @@ import (
 // brace-wrapped, and urn:uuid: forms) to standard lowercase hyphenated UUIDs.
 // Non-UUID dataset identifiers are returned trimmed unchanged.
 func CanonicalUUID(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return ""
+	return CatalogIdentityKey(strings.TrimSpace(raw))
+}
+
+// CatalogIdentityKey equates valid UUID spellings and preserves every other identifier exactly.
+func CatalogIdentityKey(raw string) string {
+	if id, err := parseIdentityUUID(raw); err == nil {
+		return id.String()
 	}
-	if parsed, err := uuid.Parse(trimmed); err == nil {
-		return parsed.String()
+	return raw
+}
+
+func parseIdentityUUID(raw string) (uuid.UUID, error) {
+	value := strings.TrimSpace(raw)
+	// uuid.Parse accepts any outer characters for 38-byte input.
+	if len(value) == 38 && (value[0] != '{' || value[37] != '}') {
+		return uuid.Nil, ErrInvalidArgument
 	}
-	return trimmed
+	return uuid.Parse(value)
 }
 
 type AccessLevel string
@@ -240,10 +250,10 @@ func (s *Store) DeleteProject(ctx context.Context, id string) error {
 			return err
 		}
 		for _, ref := range refRows {
-			if canon := CanonicalUUID(ref.datasetID); canon != "" {
+			if canon := CatalogIdentityKey(ref.datasetID); canon != "" {
 				referenced[canon] = true
 				if ref.project {
-					activeProjects[normalizedUUIDHex(canon)] = true
+					activeProjects[canon] = true
 				}
 			}
 		}
@@ -251,8 +261,7 @@ func (s *Store) DeleteProject(ctx context.Context, id string) error {
 		now := NowUTCMicro()
 		seenDatasets := make(map[string]bool, 2)
 		for i, rawDS := range []string{datasetID, codeDatasetID} {
-			trimmed := strings.TrimSpace(rawDS)
-			canon := CanonicalUUID(trimmed)
+			canon := CatalogIdentityKey(rawDS)
 			if canon == "" || seenDatasets[canon] {
 				continue
 			}
@@ -265,23 +274,22 @@ func (s *Store) DeleteProject(ctx context.Context, id string) error {
 					return err
 				}
 			}
-			norm := strings.ToLower(strings.ReplaceAll(canon, "-", ""))
 			if err := execSQL(ctx, tx, `INSERT OR IGNORE INTO conversation(record_kind,dataset_id,session_id,removed_at)
 				SELECT 'removed_owner',?,session_id,? FROM conversation
-				WHERE record_kind='session' AND (dataset_id=? OR dataset_id=? OR LOWER(REPLACE(dataset_id,'-',''))=?)`,
-				canon, now, trimmed, canon, norm); err != nil {
+				WHERE record_kind='session' AND memlane_catalog_identity(dataset_id)=?`,
+				canon, now, canon); err != nil {
 				return err
 			}
-			if err := execSQL(ctx, tx, `DELETE FROM catalog_docs WHERE dataset_id=? OR dataset_id=? OR LOWER(REPLACE(dataset_id,'-',''))=?`, trimmed, canon, norm); err != nil {
+			if err := clearCatalogDocumentsTx(ctx, tx, " AND memlane_catalog_identity(dataset_id)=?", canon); err != nil {
 				return err
 			}
-			if err := execSQL(ctx, tx, `DELETE FROM conversation WHERE record_kind='session' AND (dataset_id=? OR dataset_id=? OR LOWER(REPLACE(dataset_id,'-',''))=?)`, trimmed, canon, norm); err != nil {
+			if err := execSQL(ctx, tx, `DELETE FROM conversation WHERE record_kind='session' AND memlane_catalog_identity(dataset_id)=?`, canon); err != nil {
 				return err
 			}
-			if err := execSQL(ctx, tx, `DELETE FROM catalog WHERE dataset_id=? OR dataset_id=? OR LOWER(REPLACE(dataset_id,'-',''))=?`, trimmed, canon, norm); err != nil {
+			if err := execSQL(ctx, tx, `DELETE FROM catalog WHERE record_kind='dataset' AND memlane_catalog_identity(dataset_id)=?`, canon); err != nil {
 				return err
 			}
-			if err := execSQL(ctx, tx, `DELETE FROM conversation WHERE record_kind='relation' AND (dataset_id=? OR dataset_id=? OR LOWER(REPLACE(dataset_id,'-',''))=?)`, trimmed, canon, norm); err != nil {
+			if err := execSQL(ctx, tx, `DELETE FROM conversation WHERE record_kind='relation' AND memlane_catalog_identity(dataset_id)=?`, canon); err != nil {
 				return err
 			}
 		}
@@ -348,14 +356,14 @@ func rememberRemovedBindingOwnersTx(ctx context.Context, tx *sql.Tx, projectID, 
 		return err
 	}
 	for _, owner := range evidence {
-		normalized := normalizedUUIDHex(CanonicalUUID(owner.datasetID))
+		normalized := CatalogIdentityKey(owner.datasetID)
 		if normalized == "" {
 			continue
 		}
 		// Own evidence already covers the session. An earlier retired owner
 		// makes a later binding ambiguous. A competing live scope does not
 		// erase the binding being removed.
-		if normalized == normalizedUUIDHex(datasetID) || owner.kind == "removed_owner" || owner.kind == "removed_binding" || !activeProjects[normalized] {
+		if normalized == CatalogIdentityKey(datasetID) || owner.kind == "removed_owner" || owner.kind == "removed_binding" || !activeProjects[normalized] {
 			delete(bindings, owner.sessionID)
 		}
 	}
@@ -379,14 +387,12 @@ func rememberRemovedBindingOwnersTx(ctx context.Context, tx *sql.Tx, projectID, 
 }
 
 func (s *Store) ClearRemovedSessionOwners(ctx context.Context, datasetID string) error {
-	trimmed := strings.TrimSpace(datasetID)
-	canon := CanonicalUUID(trimmed)
-	if canon == "" {
+	key := CatalogIdentityKey(datasetID)
+	if key == "" {
 		return nil
 	}
-	norm := strings.ToLower(strings.ReplaceAll(canon, "-", ""))
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
-		return execSQL(ctx, tx, `DELETE FROM conversation WHERE record_kind IN ('removed_owner','removed_binding') AND (dataset_id=? OR dataset_id=? OR LOWER(REPLACE(dataset_id,'-',''))=?)`, trimmed, canon, norm)
+		return execSQL(ctx, tx, `DELETE FROM conversation WHERE record_kind IN ('removed_owner','removed_binding') AND memlane_catalog_identity(dataset_id)=?`, key)
 	})
 }
 

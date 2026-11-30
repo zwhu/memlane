@@ -310,7 +310,7 @@ func (s *Server) rawRecords(w http.ResponseWriter, r *http.Request) {
 	}
 	ready := hydratedReady
 	if !hydratedAttempted && dataset != "" {
-		if err := s.cfg.Store.DB().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM catalog WHERE has_snapshot=1 AND dataset_id=?)", dataset).Scan(&ready); err != nil {
+		if err := s.cfg.Store.DB().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM catalog_dataset_states WHERE has_snapshot=1 AND dataset_id=?)", dataset).Scan(&ready); err != nil {
 			writeDomainError(w, err)
 			return
 		}
@@ -643,6 +643,11 @@ func lookupUniquePrincipalAgents(ctx context.Context, db sqlRead) (map[string]st
 // backfillRawSessionAgents fills empty AgentID fields on session items (including
 // nested children_preview rows) with a single covering-index batch lookup against
 // capture_messages and an optional unambiguous agents.principal_id fallback.
+const captureDatasetIdentities = `WITH identities AS MATERIALIZED (
+	SELECT dataset_id,memlane_catalog_identity(dataset_id) AS identity
+	FROM (SELECT DISTINCT dataset_id FROM capture_messages)
+)`
+
 func backfillRawSessionAgents(ctx context.Context, db sqlRead, items []rawItem) error {
 	if len(items) == 0 {
 		return nil
@@ -664,7 +669,7 @@ func backfillRawSessionAgents(ctx context.Context, db sqlRead, items []rawItem) 
 			k := [2]string{it.DatasetID, it.SessionID}
 			if _, ok := seen[k]; !ok {
 				seen[k] = struct{}{}
-				pairs = append(pairs, [3]string{it.DatasetID, it.SessionID, normalizedDatasetKey(it.DatasetID)})
+				pairs = append(pairs, [3]string{it.DatasetID, it.SessionID, domain.CatalogIdentityKey(it.DatasetID)})
 			}
 		}
 	}
@@ -685,16 +690,15 @@ func backfillRawSessionAgents(ctx context.Context, db sqlRead, items []rawItem) 
 	type resolvedRow struct {
 		ds, sid, agentID string
 	}
-	resolved, err := readRows(ctx, db, `SELECT json_extract(ref.value,'$[0]'), json_extract(ref.value,'$[1]'),
+	resolved, err := readRows(ctx, db, captureDatasetIdentities+` SELECT json_extract(ref.value,'$[0]'), json_extract(ref.value,'$[1]'),
 		COALESCE(
 			(SELECT i.agent_id FROM capture_messages i
 			 WHERE i.dataset_id=json_extract(ref.value,'$[0]') AND i.session_id=json_extract(ref.value,'$[1]') AND i.agent_id<>''
 			 ORDER BY i.updated_at DESC LIMIT 1),
-			CASE WHEN json_extract(ref.value,'$[2]')<>'' AND json_extract(ref.value,'$[2]')<>json_extract(ref.value,'$[0]') THEN
-				(SELECT i.agent_id FROM capture_messages i
-				 WHERE i.dataset_id=json_extract(ref.value,'$[2]') AND i.session_id=json_extract(ref.value,'$[1]') AND i.agent_id<>''
-				 ORDER BY i.updated_at DESC LIMIT 1)
-			END,
+			(SELECT i.agent_id FROM identities alternate JOIN capture_messages i USING(dataset_id)
+			 WHERE alternate.identity=json_extract(ref.value,'$[2]') AND alternate.dataset_id<>json_extract(ref.value,'$[0]')
+			   AND i.session_id=json_extract(ref.value,'$[1]') AND i.agent_id<>''
+			 ORDER BY i.updated_at DESC LIMIT 1),
 			''
 		)
 		FROM json_each(?) ref`, []any{string(raw)}, func(row rowScanner) (resolvedRow, error) {
@@ -763,7 +767,7 @@ func backfillCatalogItemAgents(ctx context.Context, db sqlRead, items []catalogI
 		k := [2]string{it.DatasetID, sid}
 		if _, ok := seen[k]; !ok {
 			seen[k] = struct{}{}
-			pairs = append(pairs, [3]string{it.DatasetID, sid, normalizedDatasetKey(it.DatasetID)})
+			pairs = append(pairs, [3]string{it.DatasetID, sid, domain.CatalogIdentityKey(it.DatasetID)})
 		}
 	}
 	if len(targets) == 0 {
@@ -776,7 +780,7 @@ func backfillCatalogItemAgents(ctx context.Context, db sqlRead, items []catalogI
 	type resolvedRow struct {
 		ds, sid, agentID, userID string
 	}
-	resolved, err := readRows(ctx, db, `SELECT json_extract(ref.value,'$[0]'), json_extract(ref.value,'$[1]'),
+	resolved, err := readRows(ctx, db, captureDatasetIdentities+` SELECT json_extract(ref.value,'$[0]'), json_extract(ref.value,'$[1]'),
 		COALESCE(
 			(SELECT s.agent_id FROM conversation s
 			 WHERE s.record_kind='session' AND s.dataset_id=json_extract(ref.value,'$[0]') AND s.session_id=json_extract(ref.value,'$[1]') AND s.agent_id<>''
@@ -784,11 +788,10 @@ func backfillCatalogItemAgents(ctx context.Context, db sqlRead, items []catalogI
 			(SELECT i.agent_id FROM capture_messages i
 			 WHERE i.dataset_id=json_extract(ref.value,'$[0]') AND i.session_id=json_extract(ref.value,'$[1]') AND i.agent_id<>''
 			 ORDER BY i.updated_at DESC LIMIT 1),
-			CASE WHEN json_extract(ref.value,'$[2]')<>'' AND json_extract(ref.value,'$[2]')<>json_extract(ref.value,'$[0]') THEN
-				(SELECT i.agent_id FROM capture_messages i
-				 WHERE i.dataset_id=json_extract(ref.value,'$[2]') AND i.session_id=json_extract(ref.value,'$[1]') AND i.agent_id<>''
-				 ORDER BY i.updated_at DESC LIMIT 1)
-			END,
+			(SELECT i.agent_id FROM identities alternate JOIN capture_messages i USING(dataset_id)
+			 WHERE alternate.identity=json_extract(ref.value,'$[2]') AND alternate.dataset_id<>json_extract(ref.value,'$[0]')
+			   AND i.session_id=json_extract(ref.value,'$[1]') AND i.agent_id<>''
+			 ORDER BY i.updated_at DESC LIMIT 1),
 			''
 		),
 		COALESCE(

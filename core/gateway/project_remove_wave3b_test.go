@@ -197,14 +197,14 @@ func TestDeleteProjectKeepsConflictWithOtherLiveSessionEvidence(t *testing.T) {
 			ctx := context.Background()
 			s, store, fake := testServer(t, nil)
 			must(t, store.UpsertSessionBinding(ctx, sessionBindingKey("agent", "live-overlap"), "p", 10))
-			manage(t, s, "POST", "/api/projects", `{"id":"other","name":"Other","dataset_id":"other-ds"}`, http.StatusCreated)
+			manage(t, s, "POST", "/api/projects", `{"id":"other","name":"Other","dataset_id":"12345678-1234-1234-abcd-123456789abc"}`, http.StatusCreated)
 			manage(t, s, "PUT", "/api/projects/other/acl/agent", `{"access":"maintain"}`, http.StatusOK)
 			if evidence == "catalog" {
-				must(t, store.UpsertCatalogSession(ctx, domain.CatalogSession{DatasetID: "other-ds", SessionID: "live-overlap"}))
+				must(t, store.UpsertCatalogSession(ctx, domain.CatalogSession{DatasetID: "12345678-1234-1234-abcd-123456789abc", SessionID: "live-overlap"}))
 			} else {
-				datasetID := "other-ds"
+				datasetID := "12345678-1234-1234-abcd-123456789abc"
 				if evidence == "capture dataset alias" {
-					datasetID = "OTHER-DS"
+					datasetID = "1234567812341234ABCD123456789ABC"
 				}
 				_, _, err := store.ReserveCaptureReceipt(ctx, domain.CaptureReceipt{
 					CaptureKey: "overlap", UserID: "agent", DatasetID: datasetID, SessionID: "live-overlap",
@@ -212,13 +212,13 @@ func TestDeleteProjectKeepsConflictWithOtherLiveSessionEvidence(t *testing.T) {
 				})
 				must(t, err)
 			}
-			scopes := []engine.Scope{{DatasetID: "other-ds"}}
+			scopes := []engine.Scope{{DatasetID: "12345678-1234-1234-abcd-123456789abc"}}
 			agent := domain.Agent{ID: "agent"}
 			if before, _ := s.verifyAuthorizedSession(ctx, agent, "live-overlap", scopes, "common"); before != sessionOwnershipConflict {
 				t.Fatalf("expected the competing project binding before deletion, got %v", before)
 			}
 			manage(t, s, "DELETE", "/api/projects/p", "", http.StatusNoContent)
-			fake.hits = []engine.SearchHit{{DatasetID: "other-ds", DocumentID: "doc", Title: "Ordinary"}}
+			fake.hits = []engine.SearchHit{{DatasetID: "12345678-1234-1234-abcd-123456789abc", DocumentID: "doc", Title: "Ordinary"}}
 			reply := agentRequest(t, s, "/recall", `{"project_id":"other","session_id":"live-overlap","query":"ordinary recall","include_session_context":true}`, http.StatusOK)
 			if reply["ok"] != true || len(fake.search) != 1 {
 				t.Fatalf("ordinary recall not available: %+v", reply)
@@ -1226,4 +1226,66 @@ func TestR204PendingCatalogPublishNotBlockedByUnverifiedModelAndRetryable(t *tes
 	if len(retried) != 1 || retried[0] != "catalog:ds" {
 		t.Fatalf("RetryFailed did not retry pending catalog publish: %v", retried)
 	}
+}
+
+func TestSimilarNonUUIDDatasetsKeepSeparateSessionOwnershipAndDisplay(t *testing.T) {
+	ctx := t.Context()
+	proj := &discoverableProjector{datasets: []engine.DiscoveredDataset{{ID: "scopea", Name: "B"}}}
+	s, store, _ := testServer(t, func(cfg *Config) { cfg.Projector = proj })
+	manage(t, s, "POST", "/api/projects", `{"id":"a","name":"A","dataset_id":"scope-a"}`, http.StatusCreated)
+	t.Run("linkable", func(t *testing.T) {
+		items := decodeResponse[[]linkableDatasetView](t, manage(t, s, "GET", "/api/linkable-datasets", "", 200))
+		if len(items) != 1 || items[0].ID != "scopea" {
+			t.Fatalf("available dataset hidden by similar ID: %+v", items)
+		}
+	})
+	manage(t, s, "POST", "/api/projects", `{"id":"b","name":"B","dataset_id":"scopea"}`, http.StatusCreated)
+	_, err := store.EnqueueInboxItem(ctx, domain.CaptureInboxItem{
+		ID: "similar-capture", ProjectID: "b", DatasetID: "scopea", AgentID: "foreign-agent", SessionID: "same", MessageID: "m",
+		Kind: "capture_qa", PayloadJSON: `{"question":"q","answer":"a"}`,
+	})
+	must(t, err)
+	must(t, store.UpsertCatalogSession(ctx, domain.CatalogSession{
+		DatasetID: "scope-a", SessionID: "same", UserID: "a-user", IsTopLevel: true,
+	}))
+	must(t, store.UpsertCatalogDoc(ctx, domain.CatalogDoc{
+		DatasetID: "scope-a", DocID: "project-a-doc", Kind: "knowledge", IsKnowledge: true, SessionID: "same",
+	}))
+	t.Run("display", func(t *testing.T) {
+		knowledge := decodeResponse[pageResult[catalogItem]](t, manage(t, s, "GET", "/api/projects/a/knowledge", "", 200))
+		raw := decodeResponse[pageResult[rawItem]](t, manage(t, s, "GET", "/api/projects/a/raw-records?kind=session", "", 200))
+		if len(knowledge.Items) != 1 || knowledge.Items[0].AgentID != "" {
+			t.Errorf("knowledge assigned a foreign agent: %+v", knowledge.Items)
+		}
+		if len(raw.Items) != 1 || raw.Items[0].AgentID != "" {
+			t.Errorf("raw session assigned a foreign agent: %+v", raw.Items)
+		}
+	})
+	t.Run("access", func(t *testing.T) {
+		owner, _ := s.verifyAuthorizedSession(ctx, domain.Agent{ID: "agent"}, "same", []engine.Scope{{DatasetID: "scope-a"}}, "")
+		if owner != sessionOwnershipConflict {
+			t.Fatalf("foreign live capture did not veto session authorization: %v", owner)
+		}
+	})
+	must(t, store.UpsertSessionBinding(ctx, "old-binding", "a", 10))
+	manage(t, s, "DELETE", "/api/projects/a", "", 204)
+	countEvidence := func() int {
+		var count int
+		must(t, store.DB().QueryRow(`SELECT count(*) FROM conversation WHERE record_kind='removed_binding' AND dataset_id='scope-a' AND session_id='old-binding'`).Scan(&count))
+		return count
+	}
+	if got := countEvidence(); got != 1 {
+		t.Fatalf("missing original binding evidence: %d", got)
+	}
+	t.Run("reconnect", func(t *testing.T) {
+		manage(t, s, "DELETE", "/api/projects/b", "", 204)
+		manage(t, s, "POST", "/api/projects", `{"id":"b-new","name":"B Again","dataset_id":"scopea"}`, 201)
+		if got := countEvidence(); got != 1 {
+			t.Errorf("unrelated reconnect cleared original binding evidence: %d", got)
+		}
+		manage(t, s, "POST", "/api/projects", `{"id":"a-new","name":"A Again","dataset_id":"scope-a"}`, 201)
+		if got := countEvidence(); got != 0 {
+			t.Errorf("original reconnect retained removed binding evidence: %d", got)
+		}
+	})
 }
