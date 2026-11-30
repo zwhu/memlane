@@ -31,9 +31,10 @@ func runSetup(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 }
 
 type uninstalledHost struct {
-	Host    string   `json:"host"`
-	Applied bool     `json:"applied"`
-	Files   []string `json:"files"`
+	Host          string               `json:"host"`
+	Applied       bool                 `json:"applied"`
+	Files         []string             `json:"files"`
+	RetainedHooks []hooks.RetainedHook `json:"retained_hooks,omitempty"`
 }
 
 func runUninstall(ctx context.Context, args []string, stdout, stderr io.Writer) int {
@@ -105,7 +106,15 @@ func runUninstall(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		if err != nil {
 			return reportError(stderr, err)
 		}
-		item := uninstalledHost{Host: out.Host, Applied: out.Applied, Files: make([]string, 0, len(out.Previews))}
+		item := uninstalledHost{
+			Host: out.Host, Applied: out.Applied, Files: make([]string, 0, len(out.Previews)),
+			RetainedHooks: out.RetainedHooks,
+		}
+		if !*jsonOut {
+			for _, hook := range item.RetainedHooks {
+				fmt.Fprintf(stderr, "Retained Hook with uncertain Memlane ownership in %s (%s %s). Review it in the host configuration.\n", hook.Path, item.Host, hook.Event)
+			}
+		}
 		for _, p := range out.Previews {
 			item.Files = append(item.Files, p.Path)
 		}

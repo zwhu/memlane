@@ -2,8 +2,11 @@ package hooks
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -391,7 +394,7 @@ func TestInstallAntigravityMigration(t *testing.T) {
 		}
 	})
 
-	t.Run("refuses to overwrite unmanaged memlane hook", func(t *testing.T) {
+	t.Run("coexists with an unmanaged memlane named group", func(t *testing.T) {
 		dir := t.TempDir()
 		hooksPath := filepath.Join(dir, "hooks.json")
 		const orig = `{"memlane":{"Stop":[{"type":"command","command":"echo user-owned"}]}}`
@@ -400,17 +403,23 @@ func TestInstallAntigravityMigration(t *testing.T) {
 			Host: HostAntigravity, ProfileDir: dir,
 			BinaryPath: "/bin/memlane", GatewayURL: "http://127.0.0.1:18777", KeyFile: "/tmp/k", Apply: true,
 		}
-		if _, err := InstallHostConfig(opts); err == nil {
-			t.Fatal("expected error when unmanaged memlane hook exists")
+		if _, err := InstallHostConfig(opts); err != nil {
+			t.Fatal(err)
 		}
-		if readConfig(t, hooksPath) != orig {
-			t.Fatal("unmanaged memlane hook was modified")
+		installed := readConfig(t, hooksPath)
+		if !strings.Contains(installed, "echo user-owned") || !strings.Contains(installed, "hook antigravity Stop") {
+			t.Fatalf("install did not preserve the unmanaged command alongside Memlane: %s", installed)
 		}
 		if _, err := UninstallHostConfig(opts); err != nil {
 			t.Fatal(err)
 		}
-		if readConfig(t, hooksPath) != orig {
-			t.Fatal("uninstall modified unmanaged memlane hook")
+		before, err := agents.ParseJSONC([]byte(orig))
+		if err != nil {
+			t.Fatal(err)
+		}
+		after, err := agents.ParseJSONC([]byte(readConfig(t, hooksPath)))
+		if err != nil || !reflect.DeepEqual(before, after) {
+			t.Fatalf("uninstall modified unmanaged memlane hook: %+v, %v", after, err)
 		}
 	})
 }
@@ -565,5 +574,102 @@ func TestInstallTraeIDEMCPConfig(t *testing.T) {
 	afterUninstall := readConfig(t, mcpPath)
 	if !strings.Contains(afterUninstall, "LarkDocs") || strings.Contains(afterUninstall, marker) || strings.Contains(afterUninstall, `"memlane"`) {
 		t.Fatalf("unexpected mcp.json after uninstall: %s", afterUninstall)
+	}
+}
+
+func TestManagedHooksPreserveMixedGroups(t *testing.T) {
+	for _, host := range []string{HostCodex, HostTraeX, HostAntigravity} {
+		t.Run(host, func(t *testing.T) {
+			profile := t.TempDir()
+			path := filepath.Join(profile, "hooks.json")
+			if host == HostTraeX {
+				// Exercise the active file. Legacy root cleanup is covered by the contract tests.
+				cli := filepath.Join(profile, "cli")
+				if err := os.Mkdir(cli, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				path = filepath.Join(cli, "hooks.json")
+			}
+			old := "'/old path/Memlane' hook " + host + " Stop --gateway-url 'http://localhost:18789' --key-file '/old key'"
+			opts := InstallOptions{
+				Host: host, ProfileDir: profile, BinaryPath: "/new's path/Memlane",
+				GatewayURL: "http://127.0.0.1:18790", KeyFile: "/new's key/file", Apply: true,
+			}
+			groupMarker := `"_memlane_managed":"memlane-hook",`
+			key := "hooks"
+			if host == HostAntigravity {
+				key = "memlane"
+			}
+			writeConfig(t, path, fmt.Sprintf(`{%q:{
+				"Stop":[
+					{%s"matcher":"user-scope","description":"keep group","hooks":[
+						{"type":"command","command":"echo memlane hook --gateway-url here --key-file here","timeout":8},
+						{"type":"command","command":%q,"timeout":17},
+						{"type":"command","command":"/other/binary hook %s Stop --gateway-url http://localhost:18789 --key-file /old.key"},
+						{"type":"command","command":"/other/binary hook %s Stop --gateway-url http://localhost:18789 --key-file /old.key","_memlane_managed":"memlane-hook"},
+						{"type":"command","command":%q,"_memlane_managed":"memlane-hook"}
+					]},
+					{"matcher":"keep empty","hooks":[]}
+				]
+			}}`, key, groupMarker, old, host, host, old+"; echo keep-custom"))
+			if _, err := InstallHostConfig(opts); err != nil {
+				t.Fatal(err)
+			}
+			first := readConfig(t, path)
+			if repeat, err := InstallHostConfig(opts); err != nil || len(repeat.Previews) != 0 || readConfig(t, path) != first {
+				t.Fatalf("repeat install changed configuration: %+v, %v", repeat, err)
+			}
+			doc, err := agents.ParseJSONC([]byte(first))
+			if err != nil {
+				t.Fatal(err)
+			}
+			edited := doc[key].(object)[Stop].([]any)[0].(object)
+			rows := edited["hooks"].([]any)
+			command := rows[1].(object)
+			want := "'/new'\"'\"'s path/Memlane' hook " + host + " Stop --gateway-url 'http://127.0.0.1:18790' --key-file '/new'\"'\"'s key/file'"
+			if command["command"] != want || command["timeout"] != float64(17) {
+				t.Fatalf("installation did not update the matched command in place: %+v", rows)
+			}
+
+			preview := opts
+			preview.Apply = false
+			for _, options := range []InstallOptions{preview, opts, opts} {
+				result, err := UninstallHostConfig(options)
+				if err != nil || !slices.Equal(result.RetainedHooks, []RetainedHook{{Path: path, Event: Stop}}) {
+					t.Fatalf("retained hooks: %+v, %v", result.RetainedHooks, err)
+				}
+				if !options.Apply && readConfig(t, path) != first {
+					t.Fatal("preview modified configuration")
+				}
+			}
+			after, err := agents.ParseJSONC([]byte(readConfig(t, path)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			expected := doc[key].(object)[Stop].([]any)
+			edited["hooks"] = []any{rows[0], rows[2], rows[3], rows[4]}
+			delete(edited, "_memlane_managed")
+			if !reflect.DeepEqual(after, object{key: object{Stop: expected}}) {
+				t.Fatalf("uninstall altered unrelated rows or attributes: %+v", after)
+			}
+			if _, err := InstallHostConfig(opts); err != nil {
+				t.Fatalf("reinstall after uninstall: %v", err)
+			}
+			again, err := agents.ParseJSONC([]byte(readConfig(t, path)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			reinstalled := again[key].(object)[Stop].([]any)
+			if len(reinstalled) != len(expected)+1 || !reflect.DeepEqual(reinstalled[:len(expected)], expected) {
+				t.Fatalf("reinstall changed the user rows or failed to add a Memlane row: %+v", reinstalled)
+			}
+			ownRow := reinstalled[len(expected)].(object)
+			if children, grouped := ownRow["hooks"].([]any); grouped {
+				ownRow = children[0].(object)
+			}
+			if ownRow["command"] != want {
+				t.Fatalf("reinstall did not restore the Memlane command: %+v", ownRow)
+			}
+		})
 	}
 }

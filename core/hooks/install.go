@@ -38,12 +38,14 @@ func DefaultHostMCPConfigPath(host, home string) string {
 	}
 	return filepath.Join(userDir, "mcp.json")
 }
+
 type InstallResult struct {
-	Host      string
-	Blocked   bool
-	Conflicts *agents.ConflictReport
-	Previews  []agents.EditPreview
-	Applied   bool
+	Host          string
+	Blocked       bool
+	Conflicts     *agents.ConflictReport
+	Previews      []agents.EditPreview
+	Applied       bool
+	RetainedHooks []RetainedHook `json:"retained_hooks,omitempty"`
 }
 
 var ErrConflictBlocked = errors.New("third-party Cognee integration blocks host configuration")
@@ -53,7 +55,6 @@ func UninstallHostConfig(opts InstallOptions) (InstallResult, error) { return ed
 
 const marker = "memlane-hook"
 
-var legacyIDEHook = regexp.MustCompile(`/managed-marketplaces/trae_ide-[a-f0-9]{24}/[a-f0-9]{20}/plugins/cognee/scripts/trae_ide_hook\.py(?:['" ]|$)`)
 var legacyMarketplace = regexp.MustCompile(`^cognee@memlane-[a-f0-9]{12}-[a-f0-9]{20}$`)
 var legacyNames = []string{"memlane-cognee", "memlane_cognee", "memlane-memory"}
 
@@ -112,24 +113,35 @@ func editHost(opts InstallOptions, remove bool) (InstallResult, error) {
 			}
 			return nil
 		}))
-	} else if host == HostAntigravity {
-		err = add(jsonPreview(filepath.Join(opts.ProfileDir, "hooks.json"), remove, func(doc object) error {
-			return editAntigravityHooks(doc, opts, remove)
-		}))
-	} else if host == HostTraeX {
-		err = add(jsonPreview(filepath.Join(opts.ProfileDir, "cli", "hooks.json"), remove, func(doc object) error {
-			return editHookGroups(doc, host, opts, remove)
-		}))
-		if err == nil {
-			// Clean any Memlane-managed entries from the deprecated root hooks.json without creating it.
-			err = add(jsonPreview(filepath.Join(opts.ProfileDir, "hooks.json"), true, func(doc object) error {
-				return editHookGroups(doc, host, opts, true)
+	} else {
+		editHooks := func(path string, removeFromFile bool) error {
+			reportRetained := func(event string) {
+				if !remove {
+					return
+				}
+				hook := RetainedHook{Path: path, Event: event}
+				if !slices.Contains(result.RetainedHooks, hook) {
+					result.RetainedHooks = append(result.RetainedHooks, hook)
+				}
+			}
+			return add(jsonPreview(path, removeFromFile, func(doc object) error {
+				edit := hookEdit{host: host, opts: opts, retained: reportRetained}
+				if host == HostAntigravity {
+					return edit.antigravity(doc, removeFromFile)
+				}
+				return edit.grouped(doc, removeFromFile)
 			}))
 		}
-	} else {
-		err = add(jsonPreview(filepath.Join(opts.ProfileDir, "hooks.json"), remove, func(doc object) error {
-			return editHookGroups(doc, host, opts, remove)
-		}))
+		path := filepath.Join(opts.ProfileDir, "hooks.json")
+		if host == HostTraeX {
+			err = editHooks(filepath.Join(opts.ProfileDir, "cli", "hooks.json"), remove)
+			if err == nil {
+				// Remove old entries from the deprecated root file without creating it.
+				err = editHooks(path, true)
+			}
+		} else {
+			err = editHooks(path, remove)
+		}
 	}
 	if err != nil {
 		return result, err
@@ -235,159 +247,6 @@ func configGroup(doc object, key string, create bool) (object, error) {
 	return group, nil
 }
 
-func editAntigravityHooks(doc object, opts InstallOptions, remove bool) error {
-	if rawHooks, hasLegacyWrapper := doc["hooks"]; hasLegacyWrapper {
-		if wrapper, ok := rawHooks.(object); ok {
-			changed, err := stripManagedHookGroups(wrapper)
-			if err != nil {
-				return err
-			}
-			if changed && len(wrapper) == 0 {
-				delete(doc, "hooks")
-			}
-		}
-	}
-	for _, name := range legacyNames {
-		delete(doc, name)
-	}
-	if old, exists := doc["memlane"]; exists {
-		if !managedAntigravityHookGroup(old) {
-			if remove {
-				return nil
-			}
-			return errors.New("hook named memlane already exists")
-		}
-		delete(doc, "memlane")
-	}
-	if remove {
-		return nil
-	}
-	commandFor := func(event string) string {
-		return shellWord(opts.BinaryPath) + " hook " + HostAntigravity + " " + event + " --gateway-url " + shellWord(opts.GatewayURL) + " --key-file " + shellWord(opts.KeyFile)
-	}
-	doc["memlane"] = object{
-		SessionStart: []any{
-			object{"type": "command", "command": commandFor(SessionStart)},
-		},
-		PreInvocation: []any{
-			object{"type": "command", "command": commandFor(PreInvocation)},
-		},
-		PostToolUse: []any{
-			object{
-				"matcher": "*",
-				"hooks": []any{
-					object{"type": "command", "command": commandFor(PostToolUse)},
-				},
-			},
-		},
-		Stop: []any{
-			object{"type": "command", "command": commandFor(Stop)},
-		},
-	}
-	return nil
-}
-
-func stripManagedHookGroups(groups object) (bool, error) {
-	changed := false
-	for _, event := range []string{SessionStart, UserPromptSubmit, PreInvocation, PostToolUse, PostToolUseFailure, Stop, PreCompact, SessionEnd} {
-		raw, exists := groups[event]
-		if !exists {
-			continue
-		}
-		rows, ok := raw.([]any)
-		if !ok {
-			return false, fmt.Errorf("invalid %s hook list", event)
-		}
-		kept := make([]any, 0, len(rows))
-		eventChanged := false
-		for _, row := range rows {
-			group, _ := row.(object)
-			if group["_memlane_managed"] == marker {
-				eventChanged = true
-				continue
-			}
-			if nested, ok := group["hooks"].([]any); ok {
-				children := make([]any, 0, len(nested))
-				for _, child := range nested {
-					if !managedAntigravityHookHandler(child) {
-						children = append(children, child)
-					}
-				}
-				if len(children) != len(nested) {
-					eventChanged = true
-					if len(children) == 0 {
-						continue
-					}
-					group["hooks"] = children
-				}
-			} else if managedAntigravityHookHandler(row) {
-				eventChanged = true
-				continue
-			}
-			kept = append(kept, row)
-		}
-		if eventChanged {
-			changed = true
-			if len(kept) == 0 {
-				delete(groups, event)
-			} else {
-				groups[event] = kept
-			}
-		}
-	}
-	return changed, nil
-}
-
-func managedAntigravityHookGroup(entry any) bool {
-	group, ok := entry.(object)
-	if !ok {
-		return false
-	}
-	if group["_memlane_managed"] == marker {
-		return true
-	}
-	foundHandler := false
-	for key, raw := range group {
-		if key == "enabled" {
-			if _, ok := raw.(bool); ok {
-				continue
-			}
-			return false
-		}
-		rows, ok := raw.([]any)
-		if !ok {
-			return false
-		}
-		for _, row := range rows {
-			item, ok := row.(object)
-			if !ok {
-				return false
-			}
-			if nested, hasNested := item["hooks"].([]any); hasNested {
-				if len(nested) == 0 {
-					return false
-				}
-				for _, child := range nested {
-					if !managedAntigravityHookHandler(child) {
-						return false
-					}
-					foundHandler = true
-				}
-			} else {
-				if !managedAntigravityHookHandler(item) {
-					return false
-				}
-				foundHandler = true
-			}
-		}
-	}
-	return foundHandler
-}
-
-func managedAntigravityHookHandler(entry any) bool {
-	return managedHook(entry, HostAntigravity)
-}
-
 func antigravityLegacyPluginPreview(profileDir string) (agents.EditPreview, error) {
 	installedDirs := map[string]bool{}
 	for _, name := range legacyNames {
@@ -424,98 +283,6 @@ func antigravityLegacyPluginPreview(profileDir string) (agents.EditPreview, erro
 		}
 		return nil
 	})
-}
-
-func editHookGroups(doc object, host string, opts InstallOptions, remove bool) error {
-	if host == HostTraeIDE && !remove {
-		if version, ok := doc["version"]; !ok {
-			doc["version"] = float64(1)
-			if len(doc) == 1 {
-				doc["hooks"] = object{}
-			}
-		} else if version != float64(1) && version != json.Number("1") {
-			return errors.New("unsupported Trae IDE hooks version")
-		}
-	}
-	groups := doc
-	if _, nested := doc["hooks"]; nested || len(doc) == 0 && !remove {
-		var err error
-		groups, err = configGroup(doc, "hooks", !remove)
-		if err != nil {
-			return err
-		}
-	}
-	events := []string{SessionStart, UserPromptSubmit, PostToolUse, Stop}
-	if host != HostTraeIDE {
-		events = append(events, PostToolUseFailure, PreCompact, SessionEnd)
-	}
-	for _, event := range []string{SessionStart, UserPromptSubmit, PostToolUse, PostToolUseFailure, Stop, PreCompact, SessionEnd} {
-		if raw, exists := groups[event]; exists {
-			rows, ok := raw.([]any)
-			if !ok {
-				return fmt.Errorf("invalid %s hook list", event)
-			}
-			kept := make([]any, 0, len(rows))
-			for _, row := range rows {
-				group, _ := row.(object)
-				if group["_memlane_managed"] == marker {
-					continue
-				}
-				if nested, ok := group["hooks"].([]any); ok {
-					children := make([]any, 0, len(nested))
-					for _, child := range nested {
-						if !managedHook(child, host) {
-							children = append(children, child)
-						}
-					}
-					if len(children) != len(nested) {
-						if len(children) == 0 {
-							continue
-						}
-						group["hooks"] = children
-					}
-				} else if managedHook(row, host) {
-					continue
-				}
-				kept = append(kept, row)
-			}
-			if len(kept) != len(rows) && len(kept) == 0 {
-				delete(groups, event)
-			} else {
-				groups[event] = kept
-			}
-		}
-	}
-	if remove {
-		return nil
-	}
-	for _, event := range events {
-		rows, _ := groups[event].([]any)
-		command := shellWord(opts.BinaryPath) + " hook " + host + " " + event + " --gateway-url " + shellWord(opts.GatewayURL) + " --key-file " + shellWord(opts.KeyFile)
-		groups[event] = append(rows, object{"hooks": []any{object{"type": "command", "command": command, "_memlane_managed": marker}}, "_memlane_managed": marker})
-	}
-	return nil
-}
-
-func shellWord(value string) string { return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'" }
-
-func managedHook(entry any, host string) bool {
-	row, _ := entry.(object)
-	if row["_memlane_managed"] == marker {
-		return true
-	}
-	command := stringField(row, "command")
-	if host != "" && strings.Contains(command, " hook "+host+" ") &&
-		strings.Contains(command, "--gateway-url ") &&
-		strings.Contains(command, "--key-file ") {
-		return true
-	}
-	for _, name := range legacyNames {
-		if strings.Contains(command, "/"+name+"/") {
-			return true
-		}
-	}
-	return legacyIDEHook.MatchString(command)
 }
 
 func managedServer(entry any) bool {

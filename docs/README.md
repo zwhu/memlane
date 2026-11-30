@@ -40,6 +40,7 @@
 | 文档 | 说明 |
 | --- | --- |
 | [agent-driving-protocols-20261118.md](research/agent-driving-protocols-20261118.md) | 多宿主 Coding Agent 驱动协议与接入参考 |
+| [社区项目如何卸载自己的 Hook](research/agent-hook-ownership-20261130.md) | 共享配置的逐条匹配、混合组保留及来源不确定时的卸载提示 |
 | [hindsight-vs-memlane-20261117.md](research/hindsight-vs-memlane-20261117.md) | Hindsight 能力边界与替换可行性审计 |
 | [macos-updater-20261119.md](research/macos-updater-20261119.md) | macOS 应用更新机制调研与方案建议 |
 | [trae-ide-memory-processing-20261119.md](research/trae-ide-memory-processing-20261119.md) | TRAE IDE 场景下记忆整理模型执行入口调研 |

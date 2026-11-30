@@ -2420,7 +2420,10 @@ func TestOptionCHostConfiguration(t *testing.T) {
 			case agents.HostTraeIDE:
 				args = []string{"repair", "trae-hooks"}
 				config = filepath.Join(profile, "hooks.json")
-				writeFile(t, config, []byte(`{"version":1,"hooks":{"SessionStart":[{"hooks":[{"command":"/tmp/memlane-cognee/old"}]},{"hooks":[{"command":"keep-user-command"}]}]}}`))
+				writeFile(t, config, []byte(`{"version":1,"hooks":{"SessionStart":[{"hooks":[
+					{"type":"command","command":"python3 -B '/synthetic/.trae/managed-marketplaces/trae_ide-0123456789abcdef01234567/0123456789abcdef0123/plugins/cognee/scripts/trae_ide_hook.py' SessionStart"},
+					{"type":"command","command":"/opt/memlane-cognee/custom-review SessionStart"}
+				]},{"hooks":[{"command":"keep-user-command"}]}]}}`))
 			case agents.HostPi:
 				config = filepath.Join(profile, "extensions", "memlane-cognee", "host-binding.json")
 			case agents.HostAntigravity:
@@ -2496,7 +2499,8 @@ func TestOptionCHostConfiguration(t *testing.T) {
 				}
 			case agents.HostTraeIDE:
 				if !bytes.Contains(raw, []byte(" hook trae-ide ")) || !bytes.Contains(raw, []byte("keep-user-command")) ||
-					bytes.Contains(raw, []byte("memlane-cognee/old")) {
+					!bytes.Contains(raw, []byte("memlane-cognee/custom-review")) ||
+					bytes.Contains(raw, []byte("scripts/trae_ide_hook.py")) {
 					t.Fatal("TRAE migration altered the wrong hook or omitted the new hook")
 				}
 			case agents.HostPi:
