@@ -117,6 +117,9 @@ func (p *piRPC) checkState(ctx context.Context, opts ExecOptions) error {
 		return err
 	}
 	model := object(row["model"])
+	if opts.Defaults.Source == agents.ExplicitModelSource && opts.Defaults.ThinkingLevel != "" && row["thinkingLevel"] != opts.Defaults.ThinkingLevel {
+		return fault("pi_thinking_level_changed")
+	}
 	if row["autoCompactionEnabled"] != false || row["isCompacting"] == true {
 		return fault("pi_auto_compaction_unexpected")
 	}
@@ -128,17 +131,24 @@ func (p *piRPC) checkState(ctx context.Context, opts ExecOptions) error {
 	return nil
 }
 
-func stagePi(opts ExecOptions, w workspace, req *ParsedRequest) (string, string, error) {
+func stagePiIdentity(opts ExecOptions, w workspace) error {
 	models, err := agents.ReadPiModels(opts.AuthHome)
 	if err != nil {
-		return "", "", err
+		return err
 	}
 	if models != nil {
 		if err := writePrivate(filepath.Join(w.private, "models.json"), models, 0o400); err != nil {
-			return "", "", err
+			return err
 		}
 	}
 	if err := os.Symlink(filepath.Join(opts.AuthHome, "auth.json"), filepath.Join(w.private, "auth.json")); err != nil {
+		return err
+	}
+	return nil
+}
+
+func stagePi(opts ExecOptions, w workspace, req *ParsedRequest) (string, string, error) {
+	if err := stagePiIdentity(opts, w); err != nil {
 		return "", "", err
 	}
 	settings := map[string]any{"retry": map[string]any{"enabled": false}, "compaction": map[string]any{"enabled": false}}

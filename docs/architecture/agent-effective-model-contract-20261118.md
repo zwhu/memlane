@@ -4,9 +4,21 @@
 
 ## 选择规则
 
-每个请求进入执行槽时解析所选 Agent 的有效模型，形成不可变快照；在途请求不随配置变化，后续请求重新读取。启动、验证、切换、后台处理和用户画像导入使用同一读取入口。Memlane 保存的旧模型字段仅作路由与历史记录，不能覆盖 Agent 当前设置。
+常规「设置 › 记忆提炼」提供「跟随 CLI 设置」和「为提炼单独选择」。已有配置依旧跟随 CLI。画像导入独立读取宿主的原生设置。
 
-优先级：
+**跟随 CLI 设置。** 桥接请求在进入执行槽时读取宿主有效模型并冻结本次调用。Memlane 存储的型号用于引擎路由和历史记录。
+
+**为提炼单独选择。** Codex、TRAE 与 pi 的行内编辑器读取宿主账号可用的模型和各模型的思考强度。Codex/TRAE 使用 app-server 的 `model/list` 并遍历分页。pi 在临时 RPC 会话中调用 `get_available_models`，逐个切到桥接支持的 DeepSeek/Ollama 模型后读取 `get_available_thinking_levels`。目录查询不发送推理请求。常规设置中 Gemini CLI（agy）整行置灰，仍可查看历史已生效的配置。
+
+用户选择的型号、pi 的供应商与显式强度随提炼配置修订保存。选择「模型默认」时省略强度。验证先核对当前目录，再用目标配置进行结构化输出探测。只有经过验证的专用修订可以启用，切换沿用现有交接与结果核对流程。后台通过任务私有的 CLI 环境传入参数，用户在宿主中继续编程时沿用其原配置。模型或强度的单独修改都会改变配置摘要。
+
+常规设置以单选列表展示本机 Agent。初始选中正在使用的 Agent，点击可用行或行尾圆圈只改变待选项。选中另一个可用 Agent 后，点击列表底部「切换」按该行配置完成必要验证，确认框列出目标 Agent 和模型，点击「确认启用」后提交。「配置」独立打开该行的模型与思考强度设置，打开或取消编辑都保留列表的选择。
+
+「直接调用模型 API」同样使用单选列表。点行选定配置，列表底部的「切换」按该配置的当前修订执行；通过验证后可以切换。「配置」和「删除」分别打开对应操作。
+
+用户确认切换后，常规设置在目标 Agent 行展示该次确认的模型、思考强度及进度。桌面自动查询原操作，离开页面后仍可恢复。成功后同一行标记「使用中」。若引擎明确拒绝，保留当前模型并提供重试；若服务确认未登记，则重试须沿用原操作 ID。其他模型版本的草稿不覆盖切换目标。
+
+跟随模式的读取优先级：
 
 1. 有明确会话身份且属于所选 Agent home 时，读取官方会话元数据中的模型、供应商及显式思考设置。
 2. 对会话元数据未提供的字段，继承所选 Agent 配置文件中的显式配置；命名 profile 按官方配置层覆盖。
@@ -32,7 +44,7 @@
 认证继续引用原 Agent 的登录，不读取、展示或复制密钥到 Provider。Agent 模型代理（`agent_bridge`）由 Go 网关内嵌的 OpenAI 兼容端点（`core/gateway/completion/server.go` + `kit/agents/bridge`）承载，只建立任务私有配置，继承已解析的模型标量，禁用工具、hooks、插件和采集，防止提炼结果回采与循环。并发请求上限在 `core/domain/generation.go` 与 `core/gateway/completion/server.go` 统一收敛为 `MaxBridgeConcurrencyLimit = 32`；LLM 出站改写与并发闸门在无状态引擎薄壳 `engines/cognee/` 生效。
 
 **运行期跟随本机 CLI 默认模型（`FollowAgentDefaults: true`）**：
-- `cmd/memlane/daemon.go` 的 `activeProfileGate` 对处于 `active` 状态的 `agent_bridge` 配置统一设置 `FollowAgentDefaults: true` 并保留 `RouteModel = p.Model`。
+- `cmd/memlane/daemon.go` 的 `activeProfileGate` 对处于 `active` 状态且跟随 CLI 的 `agent_bridge` 配置设置 `FollowAgentDefaults: true` 并保留 `RouteModel = p.Model`。
 - 当用户在本机更改 Codex / TRAE CLI / Gemini CLI / pi 的默认模型时，`core/gateway/completion/server.go` 接收来自引擎的 `RouteModel` 路由占位并在进入执行槽时实时冻结该 Agent 当前的默认模型快照执行推理，不因本机默认模型升级而返回 `409 bridge_profile_mismatch` 卡死后台提炼；无关联的未知模型名仍返回 `400` 拒绝。
 - 验证探测（`POST /v1/generation/validations`）使用独立临时 completion 端点且 `FollowAgentDefaults: false`，严格按待验证配置精确核对。
 
@@ -44,7 +56,7 @@ Codex 画像使用官方 `exec --ignore-user-config` 后显式传入所需模型
 
 ## 状态与错误
 
-设置及初始化共用解析结果展示模型、显式思考级别与服务 tier，不再让用户在 Memlane 重填 Agent 模型。
+设置及初始化共用解析结果展示宿主模型、显式思考级别与服务 tier。常规设置另行展示已启用的提炼专用修订与编辑中的候选。
 
 **统一启动、防脑裂门控与热切换状态机契约（2026-11-27 同步）**：
 - **Store 单一真相与 `expectedDigest` 防脑裂门控**：`core/gateway/inbox_worker.go` 的 `expectedDigest()` 严禁向引擎调用 `ModelStatus`/`Health` 取回引擎自身 digest 反向背书；必须仅基于 `core/domain`（`memlane.sqlite3`）已提交的 `active` 配置按与 `engines/cognee/llm_config.py:compute_model_digest` 一致的规范计算预期 digest，并核查 `startup_error == ""` 且 `generation_handoffs` 中无在途 `applying`/`result_unknown` 交接。若无有效 `active`、启动应用失败或存在未核实交接，后台必须暂停 `Extract`（保留收件箱任务为 `pending` 待核实后自动恢复，不丢失数据、不使用未确认模型）。在 `agent_bridge` 启用 `FollowAgentDefaults: true` 时，预期 digest 按 Store 中已提交的 `active` 路由配置计算，不因本机 CLI 默认模型切换而误判卡死。

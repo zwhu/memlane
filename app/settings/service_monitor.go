@@ -296,6 +296,18 @@ func (a *Controller) DualStateSummary() DualStateSummary {
 	return summary
 }
 
+const handoffPauseReason = "切换前需等旧模型的任务结束。引擎尚未确认新模型已生效。"
+
+// ShowsHandoffPauseInline reports whether the visible settings list already explains this pause.
+func (a *Controller) ShowsHandoffPauseInline(summary DualStateSummary) bool {
+	if summary.EngineFault || !summary.ExtractionPaused || summary.Reason != handoffPauseReason ||
+		a.access.SettingsSection != "记忆提炼" || !a.integrations.generationReady() {
+		return false
+	}
+	row := a.inlineAgentHandoff()
+	return row != nil && isConfirmingHandoffStatus(row.Status)
+}
+
 func humanDualStateReason(startupErr, statusSummary, snapLastErr, monitorLastErr, pauseReason string) string {
 	if startupErr != "" {
 		return controlplane.RedactSecretText(startupErr)
@@ -320,7 +332,7 @@ func humanDualStateReason(startupErr, statusSummary, snapLastErr, monitorLastErr
 	case lower == "no_active_profile":
 		return "尚未配置或启用记忆提炼模型"
 	case lower == "handoff_unconfirmed":
-		return "切换前需等旧模型的任务结束。引擎尚未确认新模型已生效。"
+		return handoffPauseReason
 	}
 	return controlplane.RedactSecretText(raw)
 }

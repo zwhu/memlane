@@ -18,6 +18,8 @@ type GenerationProfile struct {
 	BridgeKind            string   `json:"bridge_kind,omitempty"`
 	BridgeProvider        string   `json:"bridge_provider,omitempty"`
 	Model                 string   `json:"model"`
+	AgentModelMode        string   `json:"agent_model_mode,omitempty"`
+	ReasoningEffort       string   `json:"reasoning_effort,omitempty"`
 	Endpoint              string   `json:"endpoint,omitempty"`
 	Temperature           *float64 `json:"temperature,omitempty"`
 	MaxConcurrentRequests *int     `json:"max_concurrent_requests,omitempty"`
@@ -70,6 +72,7 @@ type AgentModelDefaults struct {
 type GenerationDirectory struct {
 	OutputLanguage         string                        `json:"output_language"`
 	ModelStatus            *api.ModelStatus              `json:"model_status"`
+	AgentCatalogKinds      []string                      `json:"agent_catalog_kinds,omitempty"`
 	DetectedProcessingCLIs []string                      `json:"detected_processing_clis,omitempty"`
 	AgentDefaults          map[string]AgentModelDefaults `json:"agent_defaults"`
 	AgentBridges           map[string]GenerationProfile  `json:"agent_bridges"`
@@ -236,7 +239,7 @@ func (g GenerationDirectory) validated(ref *GenerationRef) bool {
 		if v.Status != "passed" || !v.Plain || !v.Schema || !v.Quality {
 			return false
 		}
-		if row.Profile.Mode == "agent_bridge" {
+		if row.Profile.Mode == "agent_bridge" && row.Profile.AgentModelMode != "custom" {
 			if actual, present := g.AgentDefaults[row.Profile.BridgeKind]; present &&
 				(v.AgentDefaults == nil || actual != *v.AgentDefaults) {
 				return false

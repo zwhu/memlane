@@ -29,6 +29,7 @@ const (
 )
 
 type ActiveProfile struct {
+	SelectionDigest                                                                                             string
 	Mode, BridgeKind, BridgeProvider, Model, RouteModel, Executable, LauncherDir, AuthHome, ExpectedFingerprint string
 	MaxConcurrency                                                                                              int
 	FollowAgentDefaults                                                                                         bool
@@ -446,7 +447,8 @@ func (s *Server) complete(w http.ResponseWriter, r *http.Request) {
 		break
 	}
 	defer s.releaseSlot()
-	if active.BridgeKind != queued.BridgeKind || active.AuthHome != queued.AuthHome ||
+	if active.FollowAgentDefaults != queued.FollowAgentDefaults || active.SelectionDigest != queued.SelectionDigest ||
+		active.BridgeKind != queued.BridgeKind || active.AuthHome != queued.AuthHome ||
 		active.Executable != queued.Executable || active.ExpectedFingerprint != queued.ExpectedFingerprint {
 		writeError(w, "bridge_profile_mismatch", 409)
 		return

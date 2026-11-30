@@ -62,7 +62,7 @@ func (a *Controller) onboardingProcess(c *ui.Context) {
 		}
 		ui.Row(c.Key("onboarding-generation-operation-" + op.Operation)).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
 			kitui.Text(c, tok, "配置操作结果待确认", kitui.RoleMeta).Grow(1)
-			kitui.SmallButton(c, tok, "核对原操作", kitui.IconRefresh, func() {
+			kitui.SmallButton(c, tok, s.pendingActionLabel(op), kitui.IconRefresh, func() {
 				a.reviewPendingGeneration(op)
 			}).Disabled(s.Busy)
 		})

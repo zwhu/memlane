@@ -71,12 +71,24 @@ func TestStoreSchema(t *testing.T) {
 		t.Fatalf("schema version = %d, want %d", version, SchemaVersion)
 	}
 	ctx := context.Background()
+	defaults, err := store.GetRegistryDefaults(ctx)
+	must(t, err)
+	if defaults.ToolGraphJSON != `{"enabled":true}` {
+		t.Fatalf("new store tool participation = %s", defaults.ToolGraphJSON)
+	}
+	defaults.ToolGraphJSON = `{"enabled":false}`
+	must(t, store.UpsertRegistryDefaults(ctx, defaults))
 	must(t, store.UpsertProject(ctx, Project{ID: "project", Name: "project"}))
 	must(t, store.Close())
 	store, err = OpenStore(path)
 	must(t, err)
 	_, err = store.GetProject(ctx, "project")
 	must(t, err)
+	defaults, err = store.GetRegistryDefaults(ctx)
+	must(t, err)
+	if defaults.ToolGraphJSON != `{"enabled":false}` {
+		t.Fatalf("reopening changed the saved tool policy: %s", defaults.ToolGraphJSON)
+	}
 	futureVersion := SchemaVersion + 1
 	must(t, store.WithTx(ctx, func(tx *sql.Tx) error {
 		return publishStoreVersion(ctx, tx, futureVersion, "future")

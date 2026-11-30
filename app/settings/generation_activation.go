@@ -13,7 +13,7 @@ func (a *Controller) generationAction(action string) {
 	if !ok || s.Busy || !s.cleanSaved() || (action != "validations" && action != "next") {
 		return
 	}
-	if s.DraftMode == "agent_bridge" && !s.availableProcessingBridge(s.BridgeKind) {
+	if s.DraftMode == "agent_bridge" && !s.Generation.agentProfileAvailable(s.draftProfile()) {
 		return
 	}
 	if action == "next" && !a.generationCanUse(s.Saved) {
@@ -79,8 +79,10 @@ func (a *Controller) generationAction(action string) {
 				s.Validation = validationReceipt
 				s.Message = ""
 				s.MessageScope = ""
-				if generationValidationCanFinish(validationReceipt) {
-					a.finishGenerationOperation(op)
+				if generationValidationCanFinish(validationReceipt) && a.finishGenerationOperation(op) {
+					a.finishAgentModelValidation(op, validationReceipt)
+				} else {
+					s.GenerationAgentApply = false
 				}
 				return
 			} else {
@@ -97,6 +99,7 @@ func (a *Controller) generationAction(action string) {
 						return
 					}
 					s.Validation = GenerationValidation{Status: "failed"}
+					s.GenerationAgentApply = false
 					return
 				}
 				a.pollGenerationValidation(op)

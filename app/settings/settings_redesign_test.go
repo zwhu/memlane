@@ -195,6 +195,10 @@ func TestSettingsFourTabsPartitioningAndMessageIsolation(t *testing.T) {
 
 			// Switch source to 直接调用模型 API -> merged Provider management right in 记忆提炼.
 			clickProjectUI(t, tt, "直接调用模型 API")
+			if _, visible := tt.Find("切换"); visible {
+				t.Fatalf("[%s] a provider was selected before choosing a model", appearance)
+			}
+			clickProjectUI(t, tt, "选择模型：ollama-1")
 			for _, want := range []string{"添加配置", "qwen3:4b-instruct", "qwen3:4b-thinking", "切换", "配置", "删除"} {
 				if !tt.HasText(want) {
 					t.Fatalf("[%s] 记忆提炼 API view missing %q; texts=%v", appearance, want, tt.Texts())
@@ -588,6 +592,16 @@ func TestToolGraphGlobalProjectSettingsAndCostConfirmation(t *testing.T) {
 		if !tt.HasText(text) {
 			t.Fatal("missing setting", text)
 		}
+	}
+	const enabled = "当前开启，新收到的工具记录可作为会话提炼证据。项目可单独设置。"
+	const disabled = "当前关闭，新收到的工具记录只在本地归档。项目可单独设置。"
+	if !tt.HasText(disabled) {
+		t.Fatal("global policy does not explain archive-only tools")
+	}
+	a.access.Directory.ToolGraph.GlobalEnabled = true
+	tt.Frame()
+	if !tt.HasText(enabled) || tt.HasText(disabled) {
+		t.Fatal("global policy does not reflect enabled tool evidence")
 	}
 	projectOnly := ui.NewTester(func(c *ui.Context) {
 		ui.Column(c).Fill().Padding(24).Children(func() { a.projectToolGraphSettings(c, p) })

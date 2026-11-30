@@ -12,11 +12,17 @@ import (
 )
 
 func (s *IntegrationState) draftProfile() GenerationProfile {
-	profile := GenerationProfile{Mode: s.DraftMode, Model: strings.TrimSpace(s.Model)}
+	profile := GenerationProfile{Mode: s.DraftMode, Model: strings.TrimSpace(s.Model), MaxConcurrentRequests: s.MaxConcurrentRequests}
 	if s.DraftMode == "agent_bridge" {
 		profile.BridgeKind = s.BridgeKind
 		if profile.BridgeKind == "" {
 			profile.BridgeKind = "codex"
+		}
+		if s.AgentModelMode == "custom" {
+			profile.AgentModelMode = s.AgentModelMode
+			profile.BridgeProvider = s.BridgeProvider
+			profile.ReasoningEffort = s.ReasoningEffort
+			return profile
 		}
 		if profile.BridgeKind == "pi" {
 			profile.BridgeProvider = s.BridgeProvider
@@ -42,7 +48,7 @@ func (s *IntegrationState) signature() string {
 	if p.Mode == "provider" {
 		base += "|" + strings.TrimSpace(s.Temperature) + "|" + strings.TrimSpace(s.MaxOutputTokens)
 	} else {
-		base += "|" + p.BridgeKind + "|" + p.BridgeProvider
+		base += "|" + p.BridgeKind + "|" + p.BridgeProvider + "|" + p.AgentModelMode + "|" + p.ReasoningEffort
 	}
 	return base
 }
@@ -62,6 +68,8 @@ func (s *IntegrationState) editProfile(id string, row GenerationRow) {
 	s.DraftMode = row.Profile.Mode
 	s.BridgeKind, s.BridgeProvider = row.Profile.BridgeKind, row.Profile.BridgeProvider
 	s.Model = row.Profile.Model
+	s.MaxConcurrentRequests = row.Profile.MaxConcurrentRequests
+	s.AgentModelMode, s.ReasoningEffort = row.Profile.AgentModelMode, row.Profile.ReasoningEffort
 	s.Endpoint = row.Profile.Endpoint
 	s.Temperature, s.MaxOutputTokens = "", ""
 	if row.Profile.Temperature != nil {
@@ -82,6 +90,10 @@ func (s *IntegrationState) editProfile(id string, row GenerationRow) {
 }
 
 func (a *Controller) saveGeneration() {
+	a.saveGenerationCandidate(false)
+}
+
+func (a *Controller) saveGenerationCandidate(agentApply bool) {
 	client, ok := a.accessClient()
 	s := &a.integrations
 	s.GenerationAgentApply = false
@@ -145,9 +157,15 @@ func (a *Controller) saveGeneration() {
 						return
 					}
 					s.SaveOperation = ""
-					s.Error = "保存未通过，请检查配置后再次保存；新密钥需要重新填写。"
+					s.Error = "保存未通过，请检查配置后再次保存。"
+					if profile.Mode == "provider" {
+						s.Error += "新密钥需要重新填写。"
+					}
 					if rejected.Status == http.StatusConflict || rejected.Code != "" {
-						s.Error = "保存未通过：" + ControlUserError(err) + "；新密钥需要重新填写。"
+						s.Error = "保存未通过：" + ControlUserError(err)
+						if profile.Mode == "provider" {
+							s.Error += "；新密钥需要重新填写。"
+						}
 					}
 					return
 				}
@@ -168,6 +186,9 @@ func (a *Controller) saveGeneration() {
 			s.editProfile(id, row)
 			s.Message = "配置已保存，当前使用未改变"
 			s.MessageScope = "generation"
+			if agentApply && s.AgentModelPicker.ID == id {
+				a.validateAgentModelCandidate()
+			}
 		})
 	}()
 }

@@ -383,7 +383,7 @@ CREATE TABLE IF NOT EXISTS defaults (
  reserved_datasets_json TEXT NOT NULL DEFAULT '[]', tool_graph_json TEXT NOT NULL DEFAULT '{}',
  host_targets_json TEXT NOT NULL DEFAULT '{}', extra_json TEXT NOT NULL DEFAULT '{}'
 );
-INSERT INTO defaults(singleton) VALUES(1) ON CONFLICT(singleton) DO NOTHING;
+INSERT INTO defaults(singleton,tool_graph_json) VALUES(1,'{"enabled":true}') ON CONFLICT(singleton) DO NOTHING;
 CREATE TABLE IF NOT EXISTS common_config (
  singleton INTEGER PRIMARY KEY CHECK(singleton=1), id TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'common',
  dataset_id TEXT NOT NULL DEFAULT '', dataset_name TEXT NOT NULL DEFAULT '', code_enabled INTEGER NOT NULL DEFAULT 0,

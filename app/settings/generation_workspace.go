@@ -57,7 +57,9 @@ func (a *Controller) selectGenerationProfile(id string, row GenerationRow) {
 	if d, ok := s.GenerationDrafts[id]; ok {
 		s.DraftMode = d.Profile.Mode
 		s.BridgeKind, s.BridgeProvider = d.Profile.BridgeKind, d.Profile.BridgeProvider
+		s.AgentModelMode, s.ReasoningEffort = d.Profile.AgentModelMode, d.Profile.ReasoningEffort
 		s.Model, s.Endpoint, s.ProviderLabel, s.APIKey = d.Model, d.Endpoint, d.ProviderLabel, d.APIKey
+		s.MaxConcurrentRequests = d.Profile.MaxConcurrentRequests
 		s.Temperature, s.MaxOutputTokens = d.Temperature, d.MaxOutputTokens
 		s.CredentialVersion = d.Profile.CredentialVersion
 		s.CredentialConfigured = d.CredentialConfigured
@@ -79,6 +81,9 @@ func (a *Controller) selectGenerationProfile(id string, row GenerationRow) {
 func (a *Controller) chooseGenerationSource(mode string) {
 	s := &a.integrations
 	s.GenerationAgentApply = false
+	if s.DraftMode != mode {
+		a.closeAgentModelPicker()
+	}
 	if s.Busy || (s.Editor && s.DraftMode == mode) {
 		return
 	}
@@ -89,9 +94,11 @@ func (a *Controller) chooseGenerationSource(mode string) {
 			return
 		}
 	}
-	for _, group := range generationWorkspaceGroups(s.Generation, mode) {
+	regular := !a.initialSetup && !a.canActivateFirstRuntimeFromSettings()
+	for _, group := range generationWorkspaceGroups(s.Generation, mode, regular) {
 		for _, item := range group.Items {
-			if mode == "agent_bridge" && !s.availableProcessingBridge(item.Icon) {
+			if mode == "agent_bridge" && ((!s.availableProcessingBridge(item.Icon) && !(regular && s.Generation.hasAgentModelCatalog(item.Icon))) ||
+				(regular && !supportsAgentModelPicker(item.Icon))) {
 				continue
 			}
 			a.selectGenerationProfile(item.ID, item.Row)
@@ -156,6 +163,14 @@ func (s *IntegrationState) hasAvailableProcessingBridge() bool {
 	return len(s.Generation.AgentBridges) > 0
 }
 
+func (s *IntegrationState) showProcessingAgentRows(regular bool) bool {
+	if s.hasAvailableProcessingBridge() {
+		return true
+	}
+	active, ok := s.Generation.row(s.Generation.Active)
+	return regular && (len(s.Generation.AgentCatalogKinds) > 0 || (ok && active.Profile.Mode == "agent_bridge"))
+}
+
 func (a *Controller) generationCanUse(ref *GenerationRef) bool {
 	s := &a.integrations
 	row, ok := s.Generation.row(ref)
@@ -163,27 +178,14 @@ func (a *Controller) generationCanUse(ref *GenerationRef) bool {
 		return false
 	}
 	if row.Profile.Mode == "agent_bridge" {
-		if !s.availableProcessingBridge(row.Profile.BridgeKind) {
+		if !s.Generation.agentProfileAvailable(row.Profile) {
 			return false
 		}
-		if !a.initialSetup && !a.canActivateFirstRuntimeFromSettings() {
+		if row.Profile.AgentModelMode != "custom" && !a.initialSetup && !a.canActivateFirstRuntimeFromSettings() {
 			return true
 		}
 	}
 	return s.Generation.validated(ref)
-}
-
-func (a *Controller) agentBridgeMatchesActive() bool {
-	s := &a.integrations
-	if s.Generation.Active == nil || s.Saved == nil || *s.Generation.Active != *s.Saved {
-		return false
-	}
-	row, ok := s.Generation.row(s.Saved)
-	if !ok || row.Profile.Mode != "agent_bridge" {
-		return false
-	}
-	draft := s.draftProfile()
-	return row.Profile.BridgeKind == draft.BridgeKind
 }
 
 func (a *Controller) generationCandidateStatus(c *ui.Context) {
@@ -197,7 +199,7 @@ func (a *Controller) generationCandidateStatus(c *ui.Context) {
 	saved := s.cleanSaved()
 	current := saved && s.Generation.Active != nil && *s.Generation.Active == *s.Saved
 	if bridge && !setup {
-		current = a.agentBridgeMatchesActive()
+		return
 	}
 	nextSelected := saved && s.Generation.Next != nil && *s.Generation.Next == *s.Saved
 	needsValidation := bridge && setup && !s.Generation.validated(s.Saved)
@@ -210,8 +212,6 @@ func (a *Controller) generationCandidateStatus(c *ui.Context) {
 		ui.Row(c).FillWidth().MinHeight(44).Padding(sp2, sp4).AlignItems(ui.Center).Justify(ui.End).Children(func() {
 			available := !bridge || s.availableProcessingBridge(s.BridgeKind)
 			switch {
-			case bridge && !setup:
-				kitui.SmallPrimaryButton(c, tok, "切换", a.switchAgentBridge).Disabled(busy || !available)
 			case bridge && !saved:
 				kitui.SmallPrimaryButton(c, tok, "保存配置", a.saveGeneration).Disabled(busy || !available)
 			case needsValidation:
@@ -270,7 +270,11 @@ func (a *Controller) generationWorkspaceContent(c *ui.Context, edit, enable bool
 		mode := s.GenerationDraftMode
 		if mode == "" {
 			mode = "provider"
-			if row, ok := s.Generation.row(s.Generation.Active); ok {
+			ref := s.Generation.Active
+			if pending := s.activeHandoffReceipt(); !edit && pending != nil && (isConfirmingHandoffStatus(pending.Status) || pending.Status == "not_registered") {
+				ref = &pending.Reference
+			}
+			if row, ok := s.Generation.row(ref); ok {
 				mode = row.Profile.Mode
 			}
 		}
@@ -282,7 +286,10 @@ func (a *Controller) generationWorkspaceContent(c *ui.Context, edit, enable bool
 	if enable {
 		title = "提炼方式"
 		if activeHandoff == nil || !isConfirmingHandoffStatus(activeHandoff.Status) {
-			desc = "当前：" + generationLabel(s.Generation, s.Generation.Active)
+			active, ok := s.Generation.row(s.Generation.Active)
+			if edit || !ok || active.Profile.Mode != "agent_bridge" || s.DraftMode != "agent_bridge" || !supportsAgentModelPicker(active.Profile.BridgeKind) {
+				desc = "当前：" + generationLabel(s.Generation, s.Generation.Active)
+			}
 		}
 	}
 	selected := 0
@@ -293,7 +300,8 @@ func (a *Controller) generationWorkspaceContent(c *ui.Context, edit, enable bool
 	if s.DraftMode == "provider" {
 		sourceDesc = "直连 OpenAI 兼容或 Ollama 接口"
 	}
-	showingEmptyGuide := s.DraftMode == "agent_bridge" && !s.hasAvailableProcessingBridge()
+	regular := !edit && !a.initialSetup && !a.canActivateFirstRuntimeFromSettings()
+	showingEmptyGuide := s.DraftMode == "agent_bridge" && !s.showProcessingAgentRows(regular)
 	var groupActions func()
 	if !edit && s.DraftMode == "provider" {
 		groupActions = func() {
@@ -304,12 +312,18 @@ func (a *Controller) generationWorkspaceContent(c *ui.Context, edit, enable bool
 		}
 	}
 
+	var inline *GenerationHandoffReceipt
 	if !edit && enable {
-		a.generationPendingOperations(c)
+		inline = a.inlineAgentHandoff()
+		covered := inline
+		if activeHandoff != nil && isConfirmingHandoffStatus(activeHandoff.Status) {
+			covered = activeHandoff
+		}
+		a.generationPendingExcept(c, covered)
 	}
 
 	kitui.Group(c, tok, title, desc, groupActions, func() {
-		if enable && activeHandoff != nil {
+		if enable && activeHandoff != nil && inline == nil {
 			ui.Row(c).FillWidth().Padding(sp2, sp4).Children(func() {
 				a.generationHandoffStatus(c)
 			})

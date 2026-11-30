@@ -26,6 +26,7 @@ func (a *Controller) pollGenerationValidationWithTiming(operation string, interv
 	// beyond that budget without cancelling or resubmitting the model operation.
 	parent, stop := context.WithTimeout(context.Background(), budget)
 	a.integrations.ValidationCancel = stop
+	agentApply := a.integrations.GenerationAgentApply
 	go func() {
 		defer stop()
 		defer func() {
@@ -33,6 +34,7 @@ func (a *Controller) pollGenerationValidationWithTiming(operation string, interv
 				a.dispatch(func() {
 					s := &a.integrations
 					if s.ValidationOperation == operation && (s.Validation.Status == "running" || s.Validation.Status == "queued") {
+						s.GenerationAgentApply = false
 						s.Error = "等待验证回执超时，请核对原验证；不会重新发起验证。"
 					}
 				})
@@ -46,6 +48,15 @@ func (a *Controller) pollGenerationValidationWithTiming(operation string, interv
 			if parent.Err() != nil {
 				return
 			}
+			var refreshed *GenerationDirectory
+			if agentApply && err == nil && receipt.Status == "passed" {
+				ctx, cancel := context.WithTimeout(parent, 15*time.Second)
+				var directory GenerationDirectory
+				if client.request(ctx, "GET", "/v1/generation", nil, &directory) == nil {
+					refreshed = &directory
+				}
+				cancel()
+			}
 			terminal := err != nil || (receipt.Status != "running" && receipt.Status != "queued")
 			a.dispatch(func() {
 				if a.integrations.ValidationOperation != operation {
@@ -55,6 +66,7 @@ func (a *Controller) pollGenerationValidationWithTiming(operation string, interv
 					a.integrations.Message = ""
 				}
 				if err != nil {
+					a.integrations.GenerationAgentApply = false
 					var rejected *ControlResponseError
 					if errors.As(err, &rejected) && rejected.Status == 404 {
 						a.integrations.Validation = GenerationValidation{Status: "result_unknown", ErrorCode: "validation_not_recorded"}
@@ -69,11 +81,16 @@ func (a *Controller) pollGenerationValidationWithTiming(operation string, interv
 					}
 				} else {
 					a.integrations.Validation = receipt
-					if generationValidationCanFinish(receipt) {
-						a.finishGenerationOperation(operation)
+					if generationValidationCanFinish(receipt) && a.finishGenerationOperation(operation) {
+						if refreshed != nil {
+							a.integrations.Generation = *refreshed
+						}
+						a.finishAgentModelValidation(operation, receipt)
+					} else if terminal {
+						a.integrations.GenerationAgentApply = false
 					}
 				}
-				if terminal {
+				if terminal && refreshed == nil {
 					a.RefreshIntegrations()
 				}
 			})
@@ -95,6 +112,7 @@ func (a *Controller) cancelGenerationValidation() {
 	if !ok || s.Busy || s.ValidationOperation == "" {
 		return
 	}
+	s.GenerationAgentApply = false
 	if s.ValidationCancel != nil {
 		s.ValidationCancel()
 		s.ValidationCancel = nil

@@ -16,6 +16,8 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+const ExplicitModelSource = "explicit"
+
 type ModelDefaults struct {
 	Model               string `json:"model"`
 	Provider            string `json:"provider"`

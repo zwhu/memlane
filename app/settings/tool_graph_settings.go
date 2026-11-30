@@ -40,7 +40,14 @@ func (a *Controller) globalToolGraphSettings(c *ui.Context) {
 		return
 	}
 	enabled := a.access.Directory.ToolGraph.GlobalEnabled
-	desc := "开启后，新收到的工具记录可作为会话提炼证据。默认关闭，项目可单独设置。"
+	desc := "正在读取工具消息的提炼设置。"
+	if a.access.Loaded {
+		if enabled {
+			desc = "当前开启，新收到的工具记录可作为会话提炼证据。项目可单独设置。"
+		} else {
+			desc = "当前关闭，新收到的工具记录只在本地归档。项目可单独设置。"
+		}
+	}
 	if a.access.Message != "" {
 		message := a.access.Message
 		if message == "设置已保存；生效状态以官方核对结果为准" {
@@ -55,14 +62,15 @@ func (a *Controller) globalToolGraphSettings(c *ui.Context) {
 		Error: a.access.DirectoryError,
 		Control: func() {
 			if !a.access.Loaded {
-				kitui.SmallButton(c, tok, "读取图谱设置", kitui.IconRefresh, a.RefreshProjectDirectory)
+				kitui.SmallButton(c, tok, "重新读取", kitui.IconRefresh, a.RefreshProjectDirectory)
+				return
 			}
 			kitui.Switch(c, tok, "global-tool-graph", &enabled, "", func() {
 				if !a.access.Loaded || a.access.Busy {
 					return
 				}
 				a.saveToolGraphSetting("", &enabled)
-			}).Label("工具消息参与会话提炼").Disabled(!a.access.Loaded || a.access.Busy)
+			}).Label("工具消息参与会话提炼").Disabled(a.access.Busy)
 		},
 	})
 }

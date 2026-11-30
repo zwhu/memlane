@@ -73,7 +73,7 @@ func generationProfileGroups(g GenerationDirectory) []generationProfileGroup {
 	return result
 }
 
-func generationWorkspaceGroups(g GenerationDirectory, mode string) []generationProfileGroup {
+func generationWorkspaceGroups(g GenerationDirectory, mode string, includeCatalog ...bool) []generationProfileGroup {
 	groups := []generationProfileGroup{}
 	seen := map[string]bool{}
 	for _, group := range generationProfileGroups(g) {
@@ -91,6 +91,9 @@ func generationWorkspaceGroups(g GenerationDirectory, mode string) []generationP
 		}
 		for _, kind := range []string{"codex", "traex", "pi", "antigravity"} {
 			profile, ok := g.AgentBridges[kind]
+			if !ok && len(includeCatalog) > 0 && includeCatalog[0] && g.hasAgentModelCatalog(kind) {
+				profile, ok = GenerationProfile{Mode: "agent_bridge", BridgeKind: kind}, true
+			}
 			if !ok || seen[kind] {
 				continue
 			}

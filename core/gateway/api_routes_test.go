@@ -1370,33 +1370,33 @@ func TestToolGraphSettingsPreviewStartCancelAndGraphColorMaps(t *testing.T) {
 		t.Fatalf("expected color_maps.node_set.auth=#7C86E8, got %+v", graphResp)
 	}
 
-	// 2. /v1/projects includes global & project tool_graph settings (default disabled).
+	// 2. /v1/projects includes global & project tool_graph settings (enabled for new stores).
 	dir := decodeResponse[map[string]any](t, manage(t, s, http.MethodGet, "/v1/projects", "", http.StatusOK))
 	topTG, _ := dir["tool_graph"].(map[string]any)
-	if topTG["global_enabled"] != false || topTG["effective"] != false || topTG["source"] != "global" {
+	if topTG["global_enabled"] != true || topTG["effective"] != true || topTG["source"] != "global" {
 		t.Fatalf("unexpected default global tool_graph: %+v", topTG)
 	}
 	rev := int(dir["revision"].(float64))
 
 	// 3. PUT /v1/tool-graph/settings updates global setting & bumps revision; stale revision -> 409.
-	manage(t, s, http.MethodPut, "/v1/tool-graph/settings", `{"expected_revision":999,"enabled":true}`, http.StatusConflict)
-	dir = decodeResponse[map[string]any](t, manage(t, s, http.MethodPut, "/v1/tool-graph/settings", `{"expected_revision":`+itoa(rev)+`,"enabled":true}`, http.StatusOK))
+	manage(t, s, http.MethodPut, "/v1/tool-graph/settings", `{"expected_revision":999,"enabled":false}`, http.StatusConflict)
+	dir = decodeResponse[map[string]any](t, manage(t, s, http.MethodPut, "/v1/tool-graph/settings", `{"expected_revision":`+itoa(rev)+`,"enabled":false}`, http.StatusOK))
 	topTG = dir["tool_graph"].(map[string]any)
-	if topTG["global_enabled"] != true || topTG["effective"] != true {
-		t.Fatalf("expected global tool_graph enabled=true, got %+v", topTG)
+	if topTG["global_enabled"] != false || topTG["effective"] != false || int(dir["revision"].(float64)) <= rev {
+		t.Fatalf("expected disabled global policy and new revision: %+v", dir)
 	}
 	rev = int(dir["revision"].(float64))
 
-	// 4. PUT /v1/projects/p/tool-graph/settings overrides per project to false, then resets to null (follow global).
-	dir = decodeResponse[map[string]any](t, manage(t, s, http.MethodPut, "/v1/projects/p/tool-graph/settings", `{"expected_revision":`+itoa(rev)+`,"enabled":false}`, http.StatusOK))
+	// 4. PUT /v1/projects/p/tool-graph/settings overrides per project to true, then resets to null (follow global).
+	dir = decodeResponse[map[string]any](t, manage(t, s, http.MethodPut, "/v1/projects/p/tool-graph/settings", `{"expected_revision":`+itoa(rev)+`,"enabled":true}`, http.StatusOK))
 	projTG := dir["projects"].([]any)[0].(map[string]any)["tool_graph"].(map[string]any)
-	if projTG["effective"] != false || projTG["source"] != "project" || projTG["override"] != false {
+	if projTG["effective"] != true || projTG["source"] != "project" || projTG["override"] != true {
 		t.Fatalf("expected project override=false, got %+v", projTG)
 	}
 	rev = int(dir["revision"].(float64))
 	dir = decodeResponse[map[string]any](t, manage(t, s, http.MethodPut, "/v1/projects/p/tool-graph/settings", `{"expected_revision":`+itoa(rev)+`,"enabled":null}`, http.StatusOK))
 	projTG = dir["projects"].([]any)[0].(map[string]any)["tool_graph"].(map[string]any)
-	if projTG["effective"] != true || projTG["source"] != "global" || projTG["override"] != nil {
+	if projTG["effective"] != false || projTG["source"] != "global" || projTG["override"] != nil {
 		t.Fatalf("expected project reset to global effective=true, got %+v", projTG)
 	}
 

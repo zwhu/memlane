@@ -157,6 +157,9 @@ func (a *App) serviceDualStateBanner(c *ui.Context) {
 		})
 		return
 	}
+	if a.page == "设置" && a.settingsController.ShowsHandoffPauseInline(summary) {
+		return
+	}
 	if !summary.ExtractionPaused && !summary.EngineFault {
 		return
 	}

@@ -131,6 +131,9 @@ func (a *Controller) deleteGeneration() {
 func (a *Controller) applyGenerationDeletion(o generationUIOperation) {
 	s := &a.integrations
 	delete(s.Generation.Profiles, o.Profile)
+	if s.ProviderChoiceID == o.Profile {
+		s.ProviderChoiceID = ""
+	}
 	delete(s.GenerationDrafts, o.Profile)
 	for mode, id := range s.GenerationModeSelection {
 		if id == o.Profile {

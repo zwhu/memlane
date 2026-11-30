@@ -1306,7 +1306,7 @@ func TestGenerationStopUnconfirmedMarksNotApplied(t *testing.T) {
 		http.StatusOK)
 	body := decodeResponse[map[string]any](t, res)
 	handoff := body["handoff"].(map[string]any)
-	if handoff["status"] != "not_applied" || handoff["reason"] != "model_apply_failed" {
+	if handoff["status"] != "not_applied" || handoff["reason"] != "generation_stop_unconfirmed" {
 		t.Fatalf("expected 409 generation_stop_unconfirmed -> not_applied, got %+v", handoff)
 	}
 }

@@ -19,6 +19,7 @@ func TestArchivedSessionToolPolicyAndFixedHistorySnapshot(t *testing.T) {
 	s, store, fake := testServer(t, nil)
 	ctx := t.Context()
 	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+	manage(t, s, http.MethodPut, "/api/tool-graph/settings", `{"enabled":false}`, http.StatusOK)
 	const offTrace = `{"project_id":"p","session_id":"archive","message_id":"off","kind":"capture_trace","extract_mode":"tool_graph",
 		"content":{"origin_function":"read","method_return_value":"archived while off","time":"2026-11-29T01:00:00Z"}}`
 	off := agentRequest(t, s, "/ingest", offTrace, http.StatusAccepted)

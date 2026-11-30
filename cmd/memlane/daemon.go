@@ -86,28 +86,7 @@ func (g activeProfileGate) ResolveActive(ctx context.Context) (*completion.Activ
 	if p.Removed || p.Mode != "agent_bridge" {
 		return nil, nil
 	}
-	profile := &completion.ActiveProfile{
-		Mode:                p.Mode,
-		BridgeKind:          p.BridgeKind,
-		BridgeProvider:      p.BridgeProvider,
-		RouteModel:          p.Model,
-		FollowAgentDefaults: true,
-	}
-	if p.MaxConcurrentRequests != nil && *p.MaxConcurrentRequests > 0 {
-		profile.MaxConcurrency = *p.MaxConcurrentRequests
-	}
-	if p.BridgeKind != "" {
-		opts := g.discovery
-		opts.Kinds = []string{p.BridgeKind}
-		if hosts := agents.DetectHosts(opts); len(hosts) > 0 {
-			profile.Executable = hosts[0].Executable
-			profile.AuthHome = hosts[0].ProfileDir
-		}
-		if profile.AuthHome == "" {
-			profile.AuthHome = agents.DefaultProfileDir(p.BridgeKind, g.discovery)
-		}
-	}
-	return profile, nil
+	return gateway.AgentCompletionProfile(p, g.discovery, true), nil
 }
 
 func MountGatewayStack(cfg StackConfig) (*GatewayStack, error) {

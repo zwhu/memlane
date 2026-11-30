@@ -14,7 +14,7 @@ func generationLabel(g GenerationDirectory, ref *GenerationRef) string {
 		return "尚未配置"
 	}
 	if row.Profile.Mode == "agent_bridge" {
-		return generationBridgeLabel(row.Profile.BridgeKind) + " · " + generationDefaultModel(g, row.Profile.BridgeKind)
+		return generationBridgeLabel(row.Profile.BridgeKind) + " · " + generationAgentModelLabel(g, row.Profile)
 	}
 	provider := map[string]string{"openai": "OpenAI", "anthropic": "Anthropic", "gemini": "Gemini", "custom": "OpenAI 兼容", "ollama": "Ollama"}[row.Profile.Provider]
 	return provider + " · " + row.Profile.Model
@@ -67,11 +67,15 @@ func (a *Controller) generationLoadPrompt(c *ui.Context) {
 }
 
 func (a *Controller) generationPendingOperations(c *ui.Context) {
+	a.generationPendingExcept(c, nil)
+}
+
+func (a *Controller) generationPendingExcept(c *ui.Context, covered *GenerationHandoffReceipt) {
 	tok := a.tokens()
 	s := &a.integrations
 	var visible []generationUIOperation
 	for _, pending := range s.PendingOperations {
-		if pending.connection() {
+		if pending.connection() || (covered != nil && pending.Kind == "handoffs" && pending.Operation == covered.Operation) {
 			continue
 		}
 		if pending.Kind == "validations" &&
@@ -94,7 +98,8 @@ func (a *Controller) generationPendingOperations(c *ui.Context) {
 			}
 			ui.Row(c.Key("pending-generation-" + op.Operation)).Gap(12).Children(func() {
 				kitui.Text(c, tok, label+" · "+name, kitui.RoleMeta).Grow(1)
-				kitui.TextButton(c, tok, "核对原操作", nil).Label("核对原操作：" + op.Operation).Disabled(s.Busy).OnClick(func() { a.reviewPendingGeneration(op) })
+				action := s.pendingActionLabel(op)
+				kitui.TextButton(c, tok, action, nil).Label(action + "：" + op.Operation).Disabled(s.Busy).OnClick(func() { a.reviewPendingGeneration(op) })
 			})
 		}
 	})
@@ -205,6 +210,10 @@ func (a *Controller) generationEditorContent(c *ui.Context) {
 }
 
 func (a *Controller) generationValidationStatus(c *ui.Context) {
+	a.generationValidationStatusFor(c, true)
+}
+
+func (a *Controller) generationValidationStatusFor(c *ui.Context, retry bool) {
 	tok := a.tokens()
 	s := &a.integrations
 	if s.ValidationOperation == "" {
@@ -250,9 +259,11 @@ func (a *Controller) generationValidationStatus(c *ui.Context) {
 				kitui.Text(c, tok, mode, kitui.RoleMeta).LineHeight(1.5)
 			}
 		}
-		ui.Row(c).Gap(sp2).AlignItems(ui.Center).Children(func() {
-			kitui.SmallButton(c, tok, "重新验证", kitui.IconRefresh, a.retryGenerationValidation).Disabled(!s.canRetryGenerationValidation())
-		})
+		if retry {
+			ui.Row(c).Gap(sp2).AlignItems(ui.Center).Children(func() {
+				kitui.SmallButton(c, tok, "重新验证", kitui.IconRefresh, a.retryGenerationValidation).Disabled(!s.canRetryGenerationValidation())
+			})
+		}
 	}
 }
 

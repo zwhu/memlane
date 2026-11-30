@@ -2,6 +2,7 @@ package settings
 
 import (
 	"encoding/json"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -67,6 +68,91 @@ func TestGenerationProviderEndpointsRemainDistinct(t *testing.T) {
 	groups := generationProfileGroups(g)
 	if len(groups) != 2 || groups[0].Title == groups[1].Title {
 		t.Fatal("different provider connections collapsed", groups)
+	}
+}
+
+func providerChoiceFixture() GenerationDirectory {
+	return GenerationDirectory{
+		Active: &GenerationRef{ID: "current-api", Revision: 1}, HandoffAvailable: true,
+		Profiles: map[string][]GenerationRow{
+			"current-api":   {{Revision: 1, Digest: "current", Profile: GenerationProfile{Mode: "provider", Provider: "ollama", Model: "current-model", Endpoint: "http://localhost:11434"}}},
+			"candidate-api": {{Revision: 2, Digest: "ready", Profile: GenerationProfile{Mode: "provider", Provider: "ollama", Model: "candidate-model", Endpoint: "http://localhost:11434"}}},
+			"unchecked-api": {{Revision: 3, Digest: "unchecked", Profile: GenerationProfile{Mode: "provider", Provider: "ollama", Model: "unchecked-model", Endpoint: "http://localhost:11434"}}},
+		},
+		Validations: map[string]GenerationValidation{
+			"v": {Digest: "ready", Status: "passed", Plain: true, Schema: true, Quality: true},
+		},
+	}
+}
+
+func TestProviderRadioKeepsConfigurationAndDeletionIndependent(t *testing.T) {
+	a := newTestHost(Config{}, nil)
+	g := providerChoiceFixture()
+	s := &a.integrations
+	s.Loaded, s.GenerationLoaded, s.Generation = true, true, g
+	tt := ui.NewTester(func(c *ui.Context) {
+		ui.Column(c).Fill().Children(func() { a.generationConfigurationFor(c, false, true) })
+	}, 1200, 820)
+	if _, visible := tt.Find("切换"); visible || s.ProviderChoiceID != "" {
+		t.Fatalf("active provider should be the default radio without a switch button: %v", tt.Texts())
+	}
+	clickProjectUI(t, tt, "选择模型：unchecked-api")
+	if _, visible := tt.Find("切换"); visible {
+		clickProjectUI(t, tt, "切换")
+	}
+	if s.HandoffOpen || s.Busy || *s.Generation.Active != *g.Active {
+		t.Fatal("unchecked provider could be used")
+	}
+	clickProjectUI(t, tt, "选择模型：candidate-api")
+	if s.ProviderChoiceID != "candidate-api" || s.HandoffOpen || *s.Generation.Active != *g.Active {
+		t.Fatal("radio selection changed the active provider")
+	}
+	if _, visible := tt.Find("切换"); !visible {
+		t.Fatalf("validated candidate did not show a bottom switch: %v", tt.Texts())
+	}
+	clickProjectUI(t, tt, "配置模型：current-api")
+	if !s.GenerationProviderDialog || s.ProviderChoiceID != "candidate-api" || *s.Generation.Active != *g.Active {
+		t.Fatal("configuration changed the radio choice")
+	}
+	s.Model = "unsaved-model"
+	tt.Frame()
+	clickProjectUI(t, tt, "取消修改")
+	if s.Model != "current-model" || s.ProviderChoiceID != "candidate-api" {
+		t.Fatal("discarding edits changed the pending radio or retained the draft")
+	}
+	clickProjectUI(t, tt, "关闭 Provider 配置")
+	if s.GenerationProviderDialog || s.ProviderChoiceID != "candidate-api" {
+		t.Fatal("cancelling configuration lost the pending radio")
+	}
+	clickProjectUI(t, tt, "删除模型：unchecked-api")
+	if !s.DeleteOpen || s.DeleteProfile == nil || s.DeleteProfile.ID != "unchecked-api" || s.ProviderChoiceID != "candidate-api" {
+		t.Fatal("delete review changed the pending radio or targeted the wrong profile")
+	}
+	clickProjectUI(t, tt, "取消")
+	if s.DeleteOpen || s.ProviderChoiceID != "candidate-api" || *s.Generation.Active != *g.Active || len(s.Generation.Profiles["unchecked-api"]) != 1 {
+		t.Fatal("cancelling delete changed a profile or radio selection")
+	}
+	clickProjectUI(t, tt, "选择模型：current-api")
+	if _, visible := tt.Find("切换"); visible || s.ProviderChoiceID != "" {
+		t.Fatal("returning to active provider should remove the pending choice")
+	}
+}
+
+func TestProviderFirstSetupKeepsExplicitCandidateSelection(t *testing.T) {
+	a := newTestHost(Config{}, nil)
+	a.initialSetup = true
+	g := providerChoiceFixture()
+	g.Active = nil
+	a.integrations = IntegrationState{Loaded: true, GenerationLoaded: true, Generation: g}
+	tt := ui.NewTester(func(c *ui.Context) {
+		ui.Column(c).Fill().Children(func() { a.generationConfigurationFor(c, true, true) })
+	}, 1200, 820)
+	clickProjectUI(t, tt, "配置模型：candidate-api")
+	if a.integrations.ProfileID != "candidate-api" || !tt.HasText("设为待启用") || !tt.HasText("供应商协议") {
+		t.Fatalf("first setup lost explicit candidate selection and setup controls: %v", tt.Texts())
+	}
+	if _, visible := tt.Find("选择模型：candidate-api"); visible || a.integrations.ProviderChoiceID != "" || a.integrations.Generation.Active != nil {
+		t.Fatal("regular provider radio leaked into first setup")
 	}
 }
 
@@ -142,31 +228,32 @@ func TestProcessingAgentChoiceShowsAvailabilityAndValidationSeparately(t *testin
 		t.Fatalf("regular Settings Agent CLI list should not clutter with validation badges: %v", tt.Texts())
 	}
 	clickProjectUI(t, tt, "配置模型：agent-pi")
-	if a.integrations.BridgeKind != "pi" || !tt.HasText("切换") || a.integrations.Generation.Active != nil {
-		t.Fatalf("locally detected Agent could not switch directly without pre-validation: bridge=%q texts=%v", a.integrations.BridgeKind, tt.Texts())
+	if a.integrations.BridgeKind != "pi" || !tt.HasText("验证并启用") || a.integrations.Generation.Active != nil {
+		t.Fatalf("locally detected Agent did not open its candidate editor: bridge=%q texts=%v", a.integrations.BridgeKind, tt.Texts())
 	}
 	clickProjectUI(t, tt, "配置模型：agent-traex")
 	if a.integrations.BridgeKind != "pi" {
 		t.Fatal("unavailable CLI could be selected")
 	}
 	clickProjectUI(t, tt, "配置模型：agent-codex")
-	if a.integrations.BridgeKind != "codex" || !tt.HasText("切换") || a.integrations.Generation.Active != nil {
-		t.Fatal("available Codex CLI lost its direct switch action")
+	if a.integrations.BridgeKind != "codex" || !tt.HasText("验证并启用") || a.integrations.Generation.Active != nil {
+		t.Fatal("available Codex CLI did not open its candidate editor")
 	}
 }
 
-func TestSwitchAgentBridgeAutoSavesUpdatedDefaultModelAndActivatesDirectly(t *testing.T) {
+func TestAgentPickerFollowSavesAndValidatesUpdatedDefaultBeforeHandoff(t *testing.T) {
 	root := t.TempDir()
 	a := newTestHost(Config{GenerationFile: filepath.Join(root, "generation.json"), ProjectControl: beta3ControlConfig(t, root)}, nil)
-	var savedModel string
-	var handoffRef GenerationRef
 	active := GenerationRef{ID: "agent-traex", Revision: 1}
+	candidate := GenerationRef{ID: "existing-codex", Revision: 3}
+	defaults := AgentModelDefaults{Model: "gpt-6.2-sol", ReasoningEffort: "low"}
 	directory := GenerationDirectory{
 		Revision:         4,
 		HandoffAvailable: true,
 		Active:           &active,
+		AgentDefaults:    map[string]AgentModelDefaults{"codex": defaults},
 		AgentBridges: map[string]GenerationProfile{
-			"codex": {Mode: "agent_bridge", BridgeKind: "codex", Model: "gpt-6.2-sol"},
+			"codex": {Mode: "agent_bridge", BridgeKind: "codex", Model: defaults.Model},
 			"traex": {Mode: "agent_bridge", BridgeKind: "traex", Model: "GPT-6.1-Sol"},
 		},
 		Profiles: map[string][]GenerationRow{
@@ -174,57 +261,139 @@ func TestSwitchAgentBridgeAutoSavesUpdatedDefaultModelAndActivatesDirectly(t *te
 			"agent-traex":    {{Revision: 1, Digest: "traex", Profile: GenerationProfile{Mode: "agent_bridge", BridgeKind: "traex", Model: "GPT-6.1-Sol"}}},
 		},
 	}
+	var saved GenerationProfile
+	var saves, validations, posts int
+	var validated GenerationRef
+	var handoff GenerationHandoffReceipt
 	a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodPut && r.URL.Path == "/v1/generation/profiles/existing-codex":
+		switch r.Method + " " + r.URL.Path {
+		case "GET /v1/generation/agent-models":
+			// A failure to enumerate custom models must still allow follow mode.
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case "PUT /v1/generation/profiles/existing-codex":
+			saves++
 			var body struct {
 				Profile GenerationProfile `json:"profile"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
-			savedModel = body.Profile.Model
-			directory.Profiles["existing-codex"] = append(directory.Profiles["existing-codex"], GenerationRow{
-				Revision: 3, Digest: "new-codex", Profile: body.Profile,
+			saved = body.Profile
+			directory.Profiles = maps.Clone(directory.Profiles)
+			directory.Profiles[candidate.ID] = append(directory.Profiles[candidate.ID], GenerationRow{
+				Revision: candidate.Revision, Digest: "new-codex", Profile: saved,
 			})
-			_ = json.NewEncoder(w).Encode(map[string]any{"result": GenerationRef{ID: "existing-codex", Revision: 3}})
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/generation/handoffs":
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": candidate})
+		case "POST /v1/generation/validations":
+			validations++
 			var body struct {
-				Profile GenerationRef `json:"profile"`
+				Operation string        `json:"operation_id"`
+				Profile   GenerationRef `json:"profile"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
-			handoffRef = body.Profile
-			directory.Active = &handoffRef
-			_ = json.NewEncoder(w).Encode(GenerationHandoffDirectory{
-				Handoff: &GenerationHandoffReceipt{Operation: "op-1", Reference: handoffRef, Status: "applied"},
-			})
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/generation":
+			validated = body.Profile
+			receipt := GenerationValidation{
+				Status: "passed", Reference: &validated, Digest: "new-codex", AgentDefaults: &defaults,
+				Plain: true, Schema: true, Quality: true,
+			}
+			directory.Validations = map[string]GenerationValidation{body.Operation: receipt}
+			_ = json.NewEncoder(w).Encode(receipt)
+		case "GET /v1/generation/handoffs":
+			_ = json.NewEncoder(w).Encode(GenerationHandoffDirectory{})
+		case "POST /v1/generation/handoffs":
+			posts++
+			var body struct {
+				Operation string        `json:"operation_id"`
+				Profile   GenerationRef `json:"profile"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			handoff = GenerationHandoffReceipt{Operation: body.Operation, Reference: body.Profile, Status: "applied"}
+			directory.Active = &handoff.Reference
+			_ = json.NewEncoder(w).Encode(GenerationHandoffDirectory{Handoff: &handoff})
+		case "GET /v1/generation/handoffs/" + handoff.Operation:
+			_ = json.NewEncoder(w).Encode(GenerationHandoffDirectory{Handoff: &handoff})
+		case "GET /v1/generation":
 			_ = json.NewEncoder(w).Encode(directory)
 		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
 			http.NotFound(w, r)
 		}
 	})}
 	updates := make(chan func(), 16)
 	a.dispatch = func(fn func()) { updates <- fn }
-	a.integrations.Loaded, a.integrations.GenerationLoaded = true, true
-	a.integrations.Generation = directory
+	s := &a.integrations
+	s.Loaded, s.GenerationLoaded = true, true
+	s.Generation = directory
 	a.chooseGenerationSource("agent_bridge")
 
 	tt := ui.NewTester(func(c *ui.Context) {
-		ui.Column(c).Fill().Children(func() { a.generationSettings(c) })
+		ui.Column(c).Fill().Children(func() { a.generationConfigurationFor(c, false, true) })
 	}, 1200, 820)
+	if _, visible := tt.Find("切换"); visible || s.AgentChoiceID != "" {
+		t.Fatalf("active row should be the initial selection: %v", tt.Texts())
+	}
 	clickProjectUI(t, tt, "配置模型：existing-codex")
-	if !tt.HasText("切换") || tt.HasText("待核对操作") || tt.HasText("验证（会消耗额度）") {
-		t.Fatalf("unexpected direct switch UI: %v", tt.Texts())
+	drainReading(t, updates, func() bool { return !s.AgentModelPicker.Loading })
+	tt.Frame()
+	if !tt.HasText("当前 CLI 设置为 gpt-6.2-sol / low") || !tt.HasText("验证并启用") {
+		t.Fatalf("updated CLI default was not offered as a follow candidate: %v", tt.Texts())
 	}
+	clickProjectUI(t, tt, "取消")
+	if s.AgentModelPicker.ID != "" || s.AgentChoiceID != "" || s.Busy || *s.Generation.Active != active {
+		t.Fatal("configuration alone started a switch")
+	}
+	clickProjectUI(t, tt, "选择 Codex CLI")
+	tt.Frame()
+	if s.AgentChoiceID != candidate.ID || *s.Generation.Active != active || s.Busy || s.AgentModelPicker.ID != "" {
+		t.Fatalf("radio selection should only update the pending choice: %v", tt.Texts())
+	}
+	if _, visible := tt.Find("切换"); !visible {
+		t.Fatalf("missing bottom switch for selected Codex: %v", tt.Texts())
+	}
+	clickProjectUI(t, tt, "配置模型：agent-traex")
+	drainReading(t, updates, func() bool { return !s.AgentModelPicker.Loading })
+	tt.Frame()
+	if s.AgentModelPicker.ID != active.ID || s.AgentChoiceID != candidate.ID {
+		t.Fatalf("opening the active model configuration changed the pending radio: %v", tt.Texts())
+	}
+	clickProjectUI(t, tt, "取消")
+	if s.AgentModelPicker.ID != "" || s.AgentChoiceID != candidate.ID {
+		t.Fatal("cancelling configuration lost the pending radio")
+	}
+	clickProjectUI(t, tt, "选择 TRAE CLI")
+	tt.Frame()
+	if _, visible := tt.Find("切换"); visible || *s.Generation.Active != active {
+		t.Fatalf("returning to the active radio should remove the switch: %v", tt.Texts())
+	}
+	clickProjectUI(t, tt, "选择 Codex CLI")
 	clickProjectUI(t, tt, "切换")
-	drainReading(t, updates, func() bool { return !a.integrations.Busy })
-	if savedModel != "gpt-6.2-sol" {
-		t.Fatalf("expected updated codex default model saved before switch, got %q", savedModel)
+	if _, visible := tt.Find("切换"); visible {
+		clickProjectUI(t, tt, "切换")
 	}
-	if handoffRef != (GenerationRef{ID: "existing-codex", Revision: 3}) {
-		t.Fatalf("expected handoff to new revision 3, got %+v", handoffRef)
+	drainReading(t, updates, func() bool { return !s.Busy && s.HandoffReady })
+	tt.Frame()
+	if saved.Model != defaults.Model || saved.AgentModelMode != "" || saved.ReasoningEffort != "" || validated != candidate {
+		t.Fatalf("expected latest CLI default saved and validated in follow mode: saved=%+v validated=%+v", saved, validated)
 	}
-	if a.integrations.Generation.Active == nil || *a.integrations.Generation.Active != handoffRef {
-		t.Fatalf("expected active updated to %+v, got %+v", handoffRef, a.integrations.Generation.Active)
+	if s.Generation.Active == nil || *s.Generation.Active != active || handoff.Operation != "" {
+		t.Fatalf("review prematurely changed the active generation: %v", s.Generation.Active)
+	}
+	if tt.HasText("模型设置") {
+		t.Fatalf("switching the selected row opened its configuration editor: %v", tt.Texts())
+	}
+	clickProjectUI(t, tt, "取消")
+	if s.HandoffOpen || *s.Generation.Active != active {
+		t.Fatal("cancelling confirmation changed the current revision")
+	}
+	clickProjectUI(t, tt, "选择 Codex CLI")
+	clickProjectUI(t, tt, "切换")
+	drainReading(t, updates, func() bool { return !s.Busy && s.HandoffReady })
+	tt.Frame()
+	clickProjectUI(t, tt, "确认启用")
+	drainReading(t, updates, func() bool { return !s.Busy && s.HandoffOperation == "" })
+	if saves != 1 || validations != 1 || posts != 1 {
+		t.Fatalf("choice repeated requests: saves=%d validations=%d handoffs=%d", saves, validations, posts)
+	}
+	if handoff.Reference != candidate || s.Generation.Active == nil || *s.Generation.Active != candidate {
+		t.Fatalf("expected confirmed handoff to revision 3, got handoff=%+v active=%+v", handoff.Reference, s.Generation.Active)
 	}
 }
 
@@ -327,6 +496,7 @@ func TestSwitchAgentBridgeResultUnknownShowsConfirmingModel(t *testing.T) {
 
 	var applied atomic.Bool
 	var posts atomic.Int32
+	var operation atomic.Value
 	server := newTestHTTP(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/generation/handoffs":
@@ -335,6 +505,7 @@ func TestSwitchAgentBridgeResultUnknownShowsConfirmingModel(t *testing.T) {
 				OperationID string `json:"operation_id"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
+			operation.Store(body.OperationID)
 			_ = json.NewEncoder(w).Encode(GenerationHandoffDirectory{
 				Handoff: &GenerationHandoffReceipt{
 					Operation: body.OperationID,
@@ -366,7 +537,7 @@ func TestSwitchAgentBridgeResultUnknownShowsConfirmingModel(t *testing.T) {
 				return
 			}
 			out.ActiveHandoff = &GenerationHandoffReceipt{
-				Operation: "op-active",
+				Operation: operation.Load().(string),
 				Reference: targetRef,
 				Status:    "unknown",
 				Reason:    "model_apply_unconfirmed",
@@ -411,12 +582,12 @@ func TestSwitchAgentBridgeResultUnknownShowsConfirmingModel(t *testing.T) {
 		ui.Column(c).Fill().Padding(24).Children(func() { a.generationWorkspaceFor(c, false, true) })
 	}, 1200, 820)
 	tt.Frame()
-	for _, want := range []string{"等待引擎确认 TRAE CLI 是否已生效", "查询切换结果", "上次确认使用", "切换目标"} {
+	for _, want := range []string{"正在切换到 gpt-6.2，可离开此页", "上次使用 · gpt-5.4"} {
 		if !tt.HasText(want) {
 			t.Fatalf("missing handoff text %q: %v", want, tt.Texts())
 		}
 	}
-	if tt.HasText("切换未生效，仍使用原模型") {
+	if tt.HasText("切换未生效，仍使用原模型") || tt.HasText("核对原操作") || tt.HasText("查询切换结果") || tt.HasText("切换目标") {
 		t.Fatalf("Settings UI falsely claimed old model is still active: texts=%v", tt.Texts())
 	}
 	// The gateway commits later, while the original settings window stays open.
@@ -424,7 +595,7 @@ func TestSwitchAgentBridgeResultUnknownShowsConfirmingModel(t *testing.T) {
 	a.RefreshVisibleStatus(time.Now().Add(time.Minute))
 	drainReading(t, updates, func() bool { return !a.integrations.Busy })
 	tt.Frame()
-	if !tt.HasText("使用中") || tt.HasText("切换目标") || a.integrations.HandoffOperation != "" ||
+	if !tt.HasText("使用中 · gpt-6.2") || tt.HasText("切换目标") || a.integrations.HandoffOperation != "" ||
 		a.integrations.Generation.Active == nil || *a.integrations.Generation.Active != targetRef ||
 		a.integrations.Message != "" || len(a.integrations.PendingOperations) != 0 || posts.Load() != 1 {
 		t.Fatalf("foreground refresh did not finish original switch: active=%v op=%q text=%v posts=%d", a.integrations.Generation.Active, a.integrations.HandoffOperation, tt.Texts(), posts.Load())
@@ -615,9 +786,12 @@ func TestGeminiProcessingChoiceKeepsOrderAndCurrentProcessor(t *testing.T) {
 		Connections: ConnectionsDirectory{Connections: []AgentConnection{{Kind: "codex", Status: "configured_pending_new_session"}, {Kind: "antigravity", Status: "configured_pending_new_session"}}}}
 	a.chooseGenerationSource("agent_bridge")
 	tt := ui.NewTester(func(c *ui.Context) { ui.Column(c).Fill().Children(func() { a.generationWorkspaceFor(c, false, true) }) }, 1200, 820)
-	clickProjectUI(t, tt, "配置模型：agent-antigravity")
-	if a.integrations.BridgeKind != "antigravity" || a.integrations.draftProfile().Model != "current antigravity" {
-		t.Fatal("Gemini selection lost the native bridge profile")
+	clickProjectUI(t, tt, "Gemini CLI")
+	if _, visible := tt.Find("配置模型：agent-antigravity"); visible {
+		clickProjectUI(t, tt, "配置模型：agent-antigravity")
+	}
+	if a.integrations.AgentChoiceID != "" || a.integrations.AgentModelPicker.ID != "" || tt.HasText("切换") {
+		t.Fatalf("Gemini row became selectable: %v", tt.Texts())
 	}
 	if *a.integrations.Generation.Active != *g.Active {
 		t.Fatal("browsing Gemini changed the current processor")
@@ -625,6 +799,28 @@ func TestGeminiProcessingChoiceKeepsOrderAndCurrentProcessor(t *testing.T) {
 	a.integrations.Connections.Connections[1].Status = "not_connected"
 	if a.integrations.connectedProcessingAgent("antigravity") {
 		t.Fatal("disconnected Gemini can be applied")
+	}
+
+	active := GenerationRef{ID: "agent-antigravity", Revision: 4}
+	legacy := g.AgentBridges["antigravity"]
+	a.integrations.Generation.Active = &active
+	a.integrations.Generation.Profiles = map[string][]GenerationRow{
+		active.ID: {{Revision: active.Revision, Profile: legacy}},
+	}
+	a.integrations.Generation.AgentBridges = nil
+	tt.Frame()
+	if !tt.HasText("Gemini CLI") || !tt.HasText("使用中") || tt.HasText("切换") {
+		t.Fatalf("historical active Gemini was hidden or could be selected: %v", tt.Texts())
+	}
+
+	a.initialSetup = true
+	a.integrations.Generation.AgentBridges = map[string]GenerationProfile{"antigravity": legacy}
+	setup := ui.NewTester(func(c *ui.Context) {
+		ui.Column(c).Fill().Children(func() { a.generationWorkspaceFor(c, true, true) })
+	}, 1200, 820)
+	clickProjectUI(t, setup, "配置模型：agent-antigravity")
+	if a.integrations.BridgeKind != "antigravity" {
+		t.Fatal("first setup lost its existing Gemini option")
 	}
 }
 
@@ -680,7 +876,10 @@ func TestGenerationHandoffConfirmsThenRecoversOriginalOperationWithoutResending(
 	a.integrations.Generation = directory
 	updates := make(chan func(), 32)
 	a.dispatch = func(f func()) { updates <- f }
-	tt := ui.NewTester(func(c *ui.Context) { ui.Column(c).Fill().Padding(24).Children(func() { a.generationSettings(c) }) }, 1200, 820)
+	tt := ui.NewTester(func(c *ui.Context) {
+		ui.Column(c).Fill().Padding(24).Children(func() { a.generationConfigurationFor(c, false, true) })
+	}, 1200, 820)
+	clickProjectUI(t, tt, "选择模型：fast")
 	clickProjectUI(t, tt, "切换")
 	drainReading(t, updates, func() bool { return !a.integrations.HandoffLoading })
 	tt.Frame()
@@ -692,6 +891,7 @@ func TestGenerationHandoffConfirmsThenRecoversOriginalOperationWithoutResending(
 	if posts.Load() != 0 || a.integrations.HandoffOpen {
 		t.Fatal("cancelling preview mutated model")
 	}
+	clickProjectUI(t, tt, "选择模型：fast")
 	clickProjectUI(t, tt, "切换")
 	drainReading(t, updates, func() bool { return !a.integrations.HandoffLoading })
 	tt.Frame()
@@ -699,6 +899,13 @@ func TestGenerationHandoffConfirmsThenRecoversOriginalOperationWithoutResending(
 	drainReading(t, updates, func() bool { return !a.integrations.Busy })
 	if posts.Load() != 1 || a.integrations.HandoffOperation == "" {
 		t.Fatal("lost reply discarded original handoff")
+	}
+	if a.integrations.HandoffOpen {
+		t.Fatal("confirmation dialog stayed open after submission")
+	}
+	a.startGenerationHandoff()
+	if a.integrations.Busy {
+		t.Fatal("accepted duplicate confirmation during reconciliation")
 	}
 	pending, err := a.loadGenerationOperations()
 	if err != nil || len(pending) != 1 || pending[0].Kind != "handoffs" {
@@ -733,5 +940,64 @@ func TestGenerationParameterDraftLabelsSavedValidation(t *testing.T) {
 	tt := ui.NewTester(a.View, 1200, 820)
 	if !tt.HasText("已保存配置的原验证：验证通过") {
 		t.Fatal("changed parameters displayed an unqualified validation success")
+	}
+}
+
+func TestGenerationHandoffMissingAtGatewayRetriesOnlyOnClickWithOriginalID(t *testing.T) {
+	root := t.TempDir()
+	token := filepath.Join(root, "token")
+	if err := os.WriteFile(token, []byte(strings.Repeat("m", 40)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	op := generationUIOperation{Operation: "ui-original", Kind: "handoffs", Profile: "next", Revision: 2}
+	ref := GenerationRef{ID: op.Profile, Revision: op.Revision}
+	var posts atomic.Int32
+	server := newTestHTTP(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/generation":
+			directory := GenerationDirectory{Revision: 5, HandoffAvailable: true}
+			if posts.Load() > 0 {
+				directory.Active = &ref
+			}
+			json.NewEncoder(w).Encode(directory)
+			return
+		case r.Method == "POST" && r.URL.Path == "/v1/generation/handoffs":
+			var body struct {
+				Profile   GenerationRef `json:"profile"`
+				Operation string        `json:"operation_id"`
+			}
+			json.NewDecoder(r.Body).Decode(&body)
+			if body.Profile != ref || body.Operation != op.Operation {
+				t.Error("retried a different operation")
+			}
+			posts.Add(1)
+		case r.Method == "GET" && r.URL.Path == "/v1/generation/handoffs/"+op.Operation:
+			if posts.Load() == 0 {
+				w.WriteHeader(http.StatusNotFound)
+				json.NewEncoder(w).Encode(map[string]string{"error": "not_found"})
+				return
+			}
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+		json.NewEncoder(w).Encode(GenerationHandoffDirectory{Handoff: &GenerationHandoffReceipt{Operation: op.Operation, Reference: ref, Status: "applied"}})
+	})
+	a := newTestHost(Config{GenerationFile: filepath.Join(root, "generation.json"), ProjectControl: &ProjectControlConfig{URL: server.URL, ManagementTokenFile: token}}, nil)
+	a.client.HTTP = server.client
+	updates := make(chan func(), 16)
+	a.dispatch = func(f func()) { updates <- f }
+	if err := a.recordGenerationOperation(op); err != nil {
+		t.Fatal(err)
+	}
+	a.refreshGenerationHandoffIfDue(time.Now())
+	drainReading(t, updates, func() bool { return !a.integrations.Busy })
+	tt := ui.NewTester(func(c *ui.Context) { ui.Column(c).Fill().Children(func() { a.generationPendingOperations(c) }) }, 1200, 820)
+	if posts.Load() != 0 || !tt.HasText("重试原切换") {
+		t.Fatal("gateway has no operation, but no explicit retry offered", tt.Texts())
+	}
+	clickProjectUI(t, tt, "重试原切换")
+	drainReading(t, updates, func() bool { return !a.integrations.Busy })
+	if posts.Load() != 1 || len(a.integrations.PendingOperations) != 0 || a.integrations.Generation.Active == nil || *a.integrations.Generation.Active != ref {
+		t.Fatal("original switch was not recovered")
 	}
 }

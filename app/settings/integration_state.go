@@ -49,8 +49,12 @@ type IntegrationState struct {
 	GenerationDrafts                                                                                            map[string]generationEditorDraft
 	GenerationModeSelection                                                                                     map[string]string
 	GenerationDraftMode                                                                                         string
+	AgentModelMode, ReasoningEffort                                                                             string
+	AgentChoiceID, ProviderChoiceID                                                                             string
+	AgentModelPicker                                                                                            agentModelPicker
 	GenerationAgentApply                                                                                        bool
 	GenerationProviderDialog                                                                                    bool
+	MaxConcurrentRequests                                                                                       *int
 	Temperature, MaxOutputTokens                                                                                string
 	CredentialConfigured                                                                                        bool
 	Saved                                                                                                       *GenerationRef

@@ -122,8 +122,9 @@ func readHostModelDefaults(host agents.DetectedHost, opts agents.DiscoveryOption
 	}, credentials)
 }
 
-func detectGenerationBridges(opts agents.DiscoveryOptions, credentials []string) ([]string, map[string]agentModelDefaultsView, map[string]agentBridgeProfileView) {
+func detectGenerationBridges(opts agents.DiscoveryOptions, credentials []string) ([]string, map[string]agentModelDefaultsView, map[string]agentBridgeProfileView, []string) {
 	processing := []string{}
+	catalogKinds := []string{}
 	agentDefaults := map[string]agentModelDefaultsView{}
 	agentBridges := map[string]agentBridgeProfileView{}
 	// Always isolate session environment variables so GET /api/generation reads
@@ -135,6 +136,17 @@ func detectGenerationBridges(opts agents.DiscoveryOptions, credentials []string)
 		}
 		processing = append(processing, host.Kind)
 		defaults, ok := readHostModelDefaults(host, opts, modelOpts, credentials)
+		if host.Kind == agents.HostCodex || host.Kind == agents.HostTraeX || host.Kind == agents.HostPi {
+			// A usable login can enumerate its catalogue even without a usable default model.
+			authenticated := ok
+			if !authenticated {
+				_, err := agents.CheckBridgeRuntime(host.Kind, host.Executable, host.ProfileDir, modelOpts)
+				authenticated = err == nil
+			}
+			if authenticated {
+				catalogKinds = append(catalogKinds, host.Kind)
+			}
+		}
 		if !ok {
 			continue
 		}
@@ -151,7 +163,7 @@ func detectGenerationBridges(opts agents.DiscoveryOptions, credentials []string)
 		}
 		agentBridges[host.Kind] = bridge
 	}
-	return processing, agentDefaults, agentBridges
+	return processing, agentDefaults, agentBridges, catalogKinds
 }
 
 func detectBridgeDefaultsForKind(opts agents.DiscoveryOptions, kind string, credentials []string) (agentModelDefaultsView, bool) {
@@ -160,7 +172,7 @@ func detectBridgeDefaultsForKind(opts agents.DiscoveryOptions, kind string, cred
 	}
 	scoped := opts
 	scoped.Kinds = []string{kind}
-	_, defaults, _ := detectGenerationBridges(scoped, credentials)
+	_, defaults, _, _ := detectGenerationBridges(scoped, credentials)
 	val, ok := defaults[kind]
 	return val, ok
 }
@@ -198,7 +210,7 @@ func (s *Server) generation(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, err)
 		return
 	}
-	processing, agentDefaults, agentBridges := detectGenerationBridges(s.cfg.DiscoveryOptions, credentials)
+	processing, agentDefaults, agentBridges, catalogKinds := detectGenerationBridges(s.cfg.DiscoveryOptions, credentials)
 	var model any
 	outputLanguage := s.cfg.OutputLanguage
 	if !languageTag.MatchString(outputLanguage) || containsCredential(outputLanguage, credentials) {
@@ -235,7 +247,7 @@ func (s *Server) generation(w http.ResponseWriter, r *http.Request) {
 		"active_revision": state.ActiveRevision, "next_profile_id": state.NextProfileID, "next_revision": state.NextRevision,
 		"revision": state.Revision, "startup_error": startup}, "profiles": out, "model_status": model, "validations": validations,
 		"handoff_available": s.cfg.Models != nil, "output_language": outputLanguage, "detected_processing_clis": processing,
-		"agent_defaults": agentDefaults, "agent_bridges": agentBridges}
+		"agent_defaults": agentDefaults, "agent_bridges": agentBridges, "agent_catalog_kinds": catalogKinds}
 	if pending, ok, err := s.latestPendingHandoff(ctx); err == nil && ok {
 		resp["active_handoff"] = publicHandoff(pending)
 	}
@@ -879,23 +891,7 @@ func (s *Server) startEphemeralProbeBridge(p domain.GenerationProfile) (*complet
 		return nil, "", "", nil, randErr
 	}
 	probeToken := hex.EncodeToString(secret[:])
-	candidate := &completion.ActiveProfile{
-		Mode:           p.Mode,
-		BridgeKind:     p.BridgeKind,
-		BridgeProvider: p.BridgeProvider,
-		Model:          p.Model,
-	}
-	if p.BridgeKind != "" {
-		opts := s.cfg.DiscoveryOptions
-		opts.Kinds = []string{p.BridgeKind}
-		if hosts := agents.DetectHosts(opts); len(hosts) > 0 {
-			candidate.Executable = hosts[0].Executable
-			candidate.AuthHome = hosts[0].ProfileDir
-		}
-		if candidate.AuthHome == "" {
-			candidate.AuthHome = agents.DefaultProfileDir(p.BridgeKind, s.cfg.DiscoveryOptions)
-		}
-	}
+	candidate := AgentCompletionProfile(p, s.cfg.DiscoveryOptions, false)
 	baseExecutor := s.probeBridgeExecutor
 	if baseExecutor == nil {
 		baseExecutor = bridge.Execute
@@ -971,9 +967,24 @@ func (s *Server) executeValidation(pv *preparedValidation) (engine.ProbeResult, 
 	// When validating an agent_bridge candidate in daemon mode, mount an isolated
 	// ephemeral completion bridge for that candidate so probing an inactive CLI
 	// never collides with the currently active profile.
+	probeExited := true
+	var selectionError string
+	if p.AgentModelMode == "custom" {
+		options, err := s.agentModelOptions(probeCtx, p.BridgeKind)
+		switch {
+		case err != nil:
+			selectionError = "agent_catalog_unavailable"
+			var be *bridge.BridgeError
+			probeExited = !(errors.As(err, &be) && strings.HasSuffix(be.Code, "_process_cleanup_unknown"))
+		case !hasModelOption(options, p):
+			selectionError = "agent_model_option_unavailable"
+		case s.cfg.BridgeEndpoint == "":
+			selectionError = "agent_bridge_unavailable"
+		}
+	}
 	var bridgeStartErr error
 	var bridgeCleanupUnknown *atomic.Bool
-	if p.Mode == "agent_bridge" && s.cfg.BridgeEndpoint != "" && probeCtx.Err() == nil {
+	if p.Mode == "agent_bridge" && s.cfg.BridgeEndpoint != "" && probeCtx.Err() == nil && selectionError == "" {
 		av.setPhase("bridge_start")
 		var addr string
 		probeSrv, probeKey, addr, bridgeCleanupUnknown, bridgeStartErr = s.startEphemeralProbeBridge(p)
@@ -984,8 +995,9 @@ func (s *Server) executeValidation(pv *preparedValidation) (engine.ProbeResult, 
 
 	var res engine.ProbeResult
 	var probeErr error
-	probeExited := true
-	if bridgeStartErr != nil {
+	if selectionError != "" {
+		res = engine.ProbeResult{Status: "failed", ErrorCode: selectionError}
+	} else if bridgeStartErr != nil {
 		probeErr = bridgeStartErr
 	} else if probeCtx.Err() != nil {
 		probeErr = probeCtx.Err()
@@ -1063,7 +1075,15 @@ func (s *Server) executeValidation(pv *preparedValidation) (engine.ProbeResult, 
 	payloadObj := map[string]any{}
 	var validatedDefaults *agentModelDefaultsView
 	if p.Mode == "agent_bridge" && res.Status == "passed" {
-		if defaults, ok := detectBridgeDefaultsForKind(s.cfg.DiscoveryOptions, p.BridgeKind, secrets); ok {
+		var defaults agentModelDefaultsView
+		var ok bool
+		if p.AgentModelMode == "custom" {
+			d := customAgentDefaults(p)
+			defaults, ok = sanitizeAgentDefaults(agentModelDefaultsView{Model: d.Model, Provider: d.Provider, Source: d.Source, ReasoningEffort: d.ReasoningEffort, ThinkingLevel: d.ThinkingLevel}, secrets)
+		} else {
+			defaults, ok = detectBridgeDefaultsForKind(s.cfg.DiscoveryOptions, p.BridgeKind, secrets)
+		}
+		if ok {
 			snapshot := defaults
 			validatedDefaults = &snapshot
 			payloadObj["agent_defaults"] = snapshot
@@ -1226,6 +1246,12 @@ func (s *Server) applyConfigWithEvidence(ctx context.Context, p domain.Generatio
 		return nil, "", domain.ErrForbidden
 	}
 	cfg := map[string]any{"mode": p.Mode, "model": p.Model}
+	if p.AgentModelMode == "custom" {
+		cfg["agent_model_mode"] = p.AgentModelMode
+		if p.ReasoningEffort != "" {
+			cfg["reasoning_effort"] = p.ReasoningEffort
+		}
+	}
 	for name, value := range map[string]string{"provider": p.Provider, "endpoint": endpoint, "bridge_kind": p.BridgeKind,
 		"bridge_provider": p.BridgeProvider, "api_key": key} {
 		if value != "" {
@@ -1365,7 +1391,7 @@ func publicHandoff(v domain.GenerationHandoff) map[string]any {
 	}
 	reason := ""
 	switch v.Reason {
-	case "model_apply_failed", "model_apply_unconfirmed", "operation_receipt_mismatch", "active_commit_failed":
+	case "generation_stop_unconfirmed", "model_apply_failed", "model_apply_unconfirmed", "operation_receipt_mismatch", "active_commit_failed":
 		reason = v.Reason
 	}
 	return map[string]any{"operation_id": safeModelDigest(v.OperationID), "status": status, "reason": reason,
@@ -1389,7 +1415,7 @@ func (s *Server) selectNextGeneration(w http.ResponseWriter, r *http.Request, in
 		writeDomainError(w, err)
 		return
 	}
-	if p.Mode != "agent_bridge" {
+	if p.Mode != "agent_bridge" || p.AgentModelMode == "custom" {
 		valid, err := s.cfg.Store.IsGenerationDigestValidated(ctx, p.Digest)
 		if err != nil {
 			writeDomainError(w, err)
@@ -1416,6 +1442,15 @@ func (s *Server) selectNextGeneration(w http.ResponseWriter, r *http.Request, in
 	writeJSON(w, 200, map[string]any{"result": receipt})
 }
 
+// The engine can spend 30 seconds draining old work before replying.
+const handoffApplyTimeout = 45 * time.Second
+
+func (s *Server) applyRegisteredHandoff(ctx context.Context, req engine.ApplyModelRequest) (engine.ApplyModelResult, error) {
+	applyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), handoffApplyTimeout)
+	defer cancel()
+	return s.cfg.Models.ApplyModel(applyCtx, req)
+}
+
 func (s *Server) activateProfile(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.Models == nil {
 		writeError(w, 503, "model_controller_unavailable", "model activation unavailable")
@@ -1437,7 +1472,7 @@ func (s *Server) activateProfile(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, err)
 		return
 	}
-	if p.Mode != "agent_bridge" {
+	if p.Mode != "agent_bridge" || p.AgentModelMode == "custom" {
 		valid, err := s.cfg.Store.IsGenerationDigestValidated(ctx, p.Digest)
 		if err != nil {
 			writeDomainError(w, err)
@@ -1455,10 +1490,6 @@ func (s *Server) activateProfile(w http.ResponseWriter, r *http.Request) {
 	}
 	prior, err := s.cfg.Store.GetGenerationConfiguration(ctx)
 	if err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	if err := checkGenerationRevision(prior, in.ExpectedRevision); err != nil {
 		writeDomainError(w, err)
 		return
 	}
@@ -1501,6 +1532,11 @@ func (s *Server) activateProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := checkGenerationRevision(prior, in.ExpectedRevision); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+
 	// R1-04: Reject concurrent second switch while another handoff is still unconfirmed.
 	if hasPending, err := s.hasPendingGenerationHandoffs(ctx); err != nil {
 		writeDomainError(w, err)
@@ -1539,13 +1575,13 @@ func (s *Server) activateProfile(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, err)
 		return
 	}
-	res, applyErr := s.cfg.Models.ApplyModel(ctx, engine.ApplyModelRequest{GenerationConfig: cfg, OutputLanguage: s.cfg.OutputLanguage, OperationID: op})
+	res, applyErr := s.applyRegisteredHandoff(ctx, engine.ApplyModelRequest{GenerationConfig: cfg, OutputLanguage: s.cfg.OutputLanguage, OperationID: op})
 	persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	receipt.EndedAt = float64(time.Now().UnixMilli()) / 1000
 	switch {
 	case applyErr != nil && isExplicitEngineRejection(applyErr):
-		receipt.Status, receipt.Reason = "failed", "model_apply_failed"
+		receipt.Status, receipt.Reason = "failed", handoffRejectionReason(applyErr)
 	case applyErr == nil && (!res.OK || !res.Applied):
 		receipt.Status, receipt.Reason = "failed", "model_apply_failed"
 	case applyErr != nil:
@@ -2042,7 +2078,9 @@ func (s *Server) maybeReconcileHandoffs(ctx context.Context, force bool) {
 			return
 		}
 	}
-	s.generationMu.Lock()
+	if !s.generationMu.TryLock() {
+		return
+	}
 	defer s.generationMu.Unlock()
 	s.reconcileHandoffsLocked(ctx, force)
 }
@@ -2074,102 +2112,11 @@ func (s *Server) reconcileHandoffsLocked(ctx context.Context, force bool) {
 		s.resetReconcileBackoff()
 		return
 	}
-	persist, pCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer pCancel()
-	resolvedAny := false
-	stillPending := false
-	now := float64(time.Now().UnixMilli()) / 1000
-	readStatus := func() (engine.ModelStatusResult, error) {
-		statusCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		defer cancel()
-		return s.cfg.Models.ModelStatus(statusCtx)
-	}
+	resolvedAny, stillPending := false, false
 	for _, row := range pending {
-		stored := decodeHandoffPayload(row.PayloadJSON)
-		status, statusErr := readStatus()
-		p, pErr := s.cfg.Store.GetGenerationProfile(persist, row.ProfileID, row.ProfileRevision)
-		if errors.Is(pErr, domain.ErrNotFound) || (pErr == nil && p.Removed) {
-			// R2-03: Unlock orphaned legacy handoffs whose target profile was removed,
-			// once live ModelStatus confirms the engine is not running that target digest.
-			if statusErr == nil && status.OK && status.ModelDigest != "" &&
-				status.ModelDigest != row.Digest && status.ModelDigest != stored.AppliedModelDigest {
-				row.Status = "failed"
-				row.Reason = "model_apply_failed"
-				row.ActiveCommitted = false
-				row.EndedAt = now
-				if upsertErr := s.cfg.Store.UpsertGenerationHandoff(persist, row); upsertErr == nil {
-					resolvedAny = true
-					continue
-				}
-			}
-			stillPending = true
-			continue
-		}
-		if pErr != nil {
-			stillPending = true
-			continue
-		}
-		cfg, key, cfgErr := s.applyConfigWithEvidence(persist, p, stored.OllamaSchemaEvidence)
-		if cfgErr != nil {
-			stillPending = true
-			continue
-		}
-		targetDigest, digestErr := computeApplyModelDigest(cfg)
-		if digestErr != nil {
-			stillPending = true
-			continue
-		}
-
-		// 1. Fast path: fresh ModelStatus already confirmed targetDigest.
-		if statusErr == nil && status.OK && status.ModelDigest != "" && status.ModelDigest == targetDigest {
-			if s.commitReconciledApplied(persist, &row, stored, targetDigest, now) {
-				resolvedAny = true
-			} else {
-				stillPending = true
-			}
-			continue
-		}
-
-		// 2. R1-03: Never infer failure from an old ModelStatus snapshot (engine may still be in _drain()).
-		// Replay ApplyModel idempotently with the original OperationID to learn the authoritative outcome.
-		replayCtx, replayCancel := context.WithTimeout(ctx, 5*time.Second)
-		res, applyErr := s.cfg.Models.ApplyModel(replayCtx, engine.ApplyModelRequest{
-			GenerationConfig: cfg,
-			OutputLanguage:   s.cfg.OutputLanguage,
-			OperationID:      row.OperationID,
-		})
-		replayCancel()
-
-		switch {
-		case applyErr == nil && res.OK && res.Applied && (res.OperationID == "" || res.OperationID == row.OperationID):
-			appliedDigest := safeModelDigest(res.ModelDigest, key)
-			if appliedDigest == "" {
-				appliedDigest = targetDigest
-			}
-			// R2-01/R2-02: Verify live ModelStatus matches appliedDigest before committing active,
-			// preventing a stale cached receipt from committing B when the engine is actually on A.
-			verifyStatus, verifyErr := readStatus()
-			if verifyErr != nil || !verifyStatus.OK || verifyStatus.ModelDigest != appliedDigest {
-				stillPending = true
-				continue
-			}
-			if s.commitReconciledApplied(persist, &row, stored, appliedDigest, now) {
-				resolvedAny = true
-			} else {
-				stillPending = true
-			}
-		case (applyErr != nil && isExplicitEngineRejection(applyErr)) || (applyErr == nil && (!res.OK || !res.Applied)):
-			row.Status = "failed"
-			row.Reason = "model_apply_failed"
-			row.ActiveCommitted = false
-			row.EndedAt = now
-			if upsertErr := s.cfg.Store.UpsertGenerationHandoff(persist, row); upsertErr == nil {
-				resolvedAny = true
-			} else {
-				stillPending = true
-			}
-		default:
-			// 409 busy/in_progress/operation_id_conflict, 5xx, or transport error -> remain result_unknown and backoff.
+		if s.reconcileRegisteredHandoff(ctx, row) {
+			resolvedAny = true
+		} else {
 			stillPending = true
 		}
 	}
@@ -2182,6 +2129,74 @@ func (s *Server) reconcileHandoffsLocked(ctx context.Context, force bool) {
 		s.inbox.resetExtractBackoff()
 		s.inbox.Notify()
 	}
+}
+
+func (s *Server) reconcileRegisteredHandoff(caller context.Context, row domain.GenerationHandoff) bool {
+	// The receipt and the post-apply verification must outlive a disconnected poll.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(caller), handoffApplyTimeout+15*time.Second)
+	defer cancel()
+	readStatus := func() (engine.ModelStatusResult, error) {
+		statusCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		return s.cfg.Models.ModelStatus(statusCtx)
+	}
+	reject := func(reason string) bool {
+		row.Status, row.Reason, row.ActiveCommitted = "failed", reason, false
+		row.EndedAt = float64(time.Now().UnixMilli()) / 1000
+		return s.cfg.Store.UpsertGenerationHandoff(ctx, row) == nil
+	}
+	stored := decodeHandoffPayload(row.PayloadJSON)
+	status, statusErr := readStatus()
+	p, err := s.cfg.Store.GetGenerationProfile(ctx, row.ProfileID, row.ProfileRevision)
+	if errors.Is(err, domain.ErrNotFound) || (err == nil && p.Removed) {
+		if statusErr == nil && status.OK && status.ModelDigest != "" &&
+			status.ModelDigest != row.Digest && status.ModelDigest != stored.AppliedModelDigest {
+			return reject("model_apply_failed")
+		}
+		return false
+	}
+	if err != nil {
+		return false
+	}
+	cfg, key, err := s.applyConfigWithEvidence(ctx, p, stored.OllamaSchemaEvidence)
+	if err != nil {
+		return false
+	}
+	targetDigest, err := computeApplyModelDigest(cfg)
+	if err != nil {
+		return false
+	}
+	if statusErr == nil && status.OK && status.ModelDigest == targetDigest {
+		return s.commitReconciledApplied(ctx, &row, stored, targetDigest, float64(time.Now().UnixMilli())/1000)
+	}
+	// An old digest can also mean the engine is still draining. Reuse the exact operation.
+	res, err := s.applyRegisteredHandoff(ctx, engine.ApplyModelRequest{
+		GenerationConfig: cfg, OutputLanguage: s.cfg.OutputLanguage, OperationID: row.OperationID,
+	})
+	if isExplicitEngineRejection(err) || (err == nil && (!res.OK || !res.Applied)) {
+		return reject(handoffRejectionReason(err))
+	}
+	if err != nil || (res.OperationID != "" && res.OperationID != row.OperationID) {
+		return false
+	}
+	appliedDigest := safeModelDigest(res.ModelDigest, key)
+	if appliedDigest == "" {
+		appliedDigest = targetDigest
+	}
+	// A cached success needs a fresh matching engine digest before committing.
+	status, err = readStatus()
+	if err != nil || !status.OK || status.ModelDigest != appliedDigest {
+		return false
+	}
+	return s.commitReconciledApplied(ctx, &row, stored, appliedDigest, float64(time.Now().UnixMilli())/1000)
+}
+
+func handoffRejectionReason(err error) string {
+	var engineErr *engine.EngineError
+	if errors.As(err, &engineErr) && engineErr.Code == "generation_stop_unconfirmed" {
+		return engineErr.Code
+	}
+	return "model_apply_failed"
 }
 
 func (s *Server) commitReconciledApplied(ctx context.Context, row *domain.GenerationHandoff, stored handoffStoredPayload, appliedDigest string, now float64) bool {

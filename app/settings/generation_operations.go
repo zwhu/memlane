@@ -99,6 +99,12 @@ func (a *Controller) reviewPendingGeneration(o generationUIOperation) {
 	}
 	switch o.Kind {
 	case "handoffs":
+		if s.missingHandoff(o) {
+			if client, ok := a.accessClient(); ok {
+				a.sendGenerationHandoff(client, o)
+			}
+			return
+		}
 		s.HandoffOperation = o.Operation
 		a.pollGenerationHandoff(o.Operation)
 	case "delete":
