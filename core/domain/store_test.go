@@ -216,9 +216,9 @@ func TestClearCatalogProjection(t *testing.T) {
 		 VALUES('key_evidence','d','lesson','key','2026-01-01','session_date');
 		INSERT INTO catalog(record_kind,has_provenance,has_recall,dataset_id,doc_id,provenance_type,provenance_key,first_source_date,source_date_status,sync_seq)
 		 VALUES('document',1,1,'d','doc','lesson','key','2026-01-01','session_date',1);
-		INSERT INTO recall_events VALUES('a','e','explicit','','hash');
-		INSERT INTO recall_hits VALUES('a','e','d','doc');
-		INSERT INTO recall_query_stats(channel) VALUES('explicit');
+		INSERT INTO operations(kind,agent_id,event_id,channel,event_at,request_hash) VALUES('recall','a','e','explicit','','hash');
+		INSERT INTO operations(kind,agent_id,event_id,dataset_id,document_id) VALUES('hit','a','e','d','doc');
+		INSERT INTO operations(kind,channel) VALUES('recall_stats','explicit');
 		INSERT INTO conversation(id,project_id,dataset_id,agent_id,session_id,message_id,kind,status,
 			capture_key,user_id,payload_sha256,receipt_status,created_at,updated_at)
 			VALUES('in','p','d','a','s','m','qa','pending','key','u','sha','pending','','');
@@ -257,6 +257,9 @@ func TestClearCatalogProjection(t *testing.T) {
 		}
 		if name == "conversation" {
 			want = 5 // Binding, relation, removed owner, filter, and capture message survive projection clearing.
+		}
+		if name == "operations" {
+			want = 4 // Legacy history, recall event, its hit, and query stats.
 		}
 		var got int
 		must(t, s.DB().QueryRow("SELECT COUNT(*) FROM "+name).Scan(&got))

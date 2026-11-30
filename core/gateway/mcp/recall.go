@@ -44,7 +44,7 @@ func (s *Server) scopes(ctx context.Context, agent domain.Agent, selected projec
 
 type RecallObservation struct {
 	AgentID    string             `json:"agent_id"`
-	EventID    string             `json:"event_id"`
+	EventID    string             `json:"event_id"` // Empty when the query was not persisted.
 	Channel    string             `json:"channel"`
 	ReceivedAt string             `json:"received_at"`
 	Hits       []domain.RecallHit `json:"hits"`
@@ -106,19 +106,15 @@ func (s *Server) recall(ctx context.Context, agent domain.Agent, raw json.RawMes
 		recorded = append(recorded, domain.RecallHit{DatasetID: hit.DatasetID, DocumentID: hit.DocumentID})
 	}
 	at, id := domain.NowUTCNS(), "mcp:"+randomID()
-	if err := s.cfg.Store.RecordRecallQueryStat(ctx, "explicit", len(recorded), at); err != nil {
-		log.Printf("mcp recall record query stat: %s", daemon.RedactLogLine(err.Error()))
-	}
-	if len(recorded) > 0 {
-		if _, err := s.cfg.Store.RecordRecallEvent(ctx, domain.RecallEventInput{
-			AgentID:    agent.ID,
-			EventID:    id,
-			Channel:    "explicit",
-			ReceivedAt: at,
-			Hits:       recorded,
-		}); err != nil {
-			log.Printf("mcp recall record event: %s", daemon.RedactLogLine(err.Error()))
-		}
+	if _, err := s.cfg.Store.RecordRecallQuery(ctx, domain.RecallEventInput{
+		AgentID:    agent.ID,
+		EventID:    id,
+		Channel:    "explicit",
+		ReceivedAt: at,
+		Hits:       recorded,
+	}); err != nil {
+		log.Printf("mcp recall record query: %s", daemon.RedactLogLine(err.Error()))
+		id = ""
 	}
 	if s.cfg.OnRecall != nil {
 		s.cfg.OnRecall(RecallObservation{AgentID: agent.ID, EventID: id, Channel: "mcp", ReceivedAt: at, Hits: recorded})

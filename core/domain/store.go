@@ -12,7 +12,7 @@ import (
 	"modernc.org/sqlite"
 )
 
-const SchemaVersion = 18
+const SchemaVersion = 19
 const utcNSLayout = "2006-01-02T15:04:05.000000000Z"
 const utcMicroLayout = "2006-01-02T15:04:05.000000+00:00"
 
@@ -37,10 +37,9 @@ CREATE TABLE IF NOT EXISTS schema_meta (
 );
 `
 
-const storeBaseDDL = schemaMetaDDL + registryDDL + recallDDL +
-	generationDDL + profilesToolgraphDDL + operationsHistoryDDL
+const storeBaseDDL = schemaMetaDDL + registryDDL + generationDDL + profilesToolgraphDDL
 
-const schemaDDL = storeBaseDDL + captureMessagesDDL + conversationSessionsDDL + catalogDDL + provenanceDDL + recallDocCountsDDL
+const schemaDDL = storeBaseDDL + recallDDL + operationsHistoryDDL + captureMessagesDDL + conversationSessionsDDL + catalogDDL + provenanceDDL + recallDocCountsDDL
 
 func OpenStore(path string) (*Store, error) {
 	db, err := OpenPrivateSQLite(path)
@@ -63,6 +62,11 @@ func OpenStore(path string) (*Store, error) {
 		}
 		if err := execSQL(ctx, tx, storeBaseDDL); err != nil {
 			return err
+		}
+		if version < 19 {
+			if err := execSQL(ctx, tx, recallDDL+operationsHistoryDDL); err != nil {
+				return err
+			}
 		}
 		if version < 18 {
 			if err := execSQL(ctx, tx, catalogDDL+provenanceDDL+recallDocCountsDDL); err != nil {
@@ -140,6 +144,11 @@ func OpenStore(path string) (*Store, error) {
 		}
 		if version < 18 {
 			if err := migrateCatalogDocuments(ctx, tx); err != nil {
+				return err
+			}
+		}
+		if version < 19 {
+			if err := migrateOperationsRecall(ctx, tx); err != nil {
 				return err
 			}
 		}

@@ -947,12 +947,36 @@ func TestRecallPartialAndSharedMCPAuthenticator(t *testing.T) {
 		t.Fatalf("unprovisioned project recall = %+v", out)
 	}
 
-	// 4. Non-blocking telemetry: dropping recall_query_stats table must NOT fail /recall!
-	_, err := store.DB().ExecContext(t.Context(), `DROP TABLE recall_query_stats`)
+	eng.searchByScope = func(engine.Scope) (engine.SearchResult, error) {
+		return engine.SearchResult{OK: true, Hits: []engine.SearchHit{}}, nil
+	}
+	out = agentRequest(t, s, "/recall", `{"project_id":"p","query":"empty"}`, http.StatusOK)
+	if out["event_id"] != "" || len(out["hits"].([]any)) != 0 {
+		t.Fatalf("empty recall changed its response: %+v", out)
+	}
+	var empties int
+	must(t, store.DB().QueryRow(`SELECT COUNT(*) FROM recall_events e WHERE NOT EXISTS
+		(SELECT 1 FROM recall_hits h WHERE h.agent_id=e.agent_id AND h.event_id=e.event_id)`).Scan(&empties))
+	if empties != 1 {
+		t.Fatalf("successful empty recall persisted %d empty events", empties)
+	}
+	eng.searchByScope = func(engine.Scope) (engine.SearchResult, error) {
+		return engine.SearchResult{OK: true, Hits: []engine.SearchHit{{DatasetID: "common", DocumentID: "c-1"}}}, nil
+	}
+
+	// 4. A query totals write failure must leave telemetry unchanged and /recall successful.
+	_, err := store.DB().ExecContext(t.Context(), `CREATE TEMP TRIGGER fail_recall_stats BEFORE INSERT ON operations
+		WHEN NEW.kind='recall_stats' BEGIN SELECT RAISE(ABORT,'test recall stats failure'); END;`)
 	must(t, err)
 	out = agentRequest(t, s, "/recall", `{"project_id":"p","query":"check"}`, http.StatusOK)
 	if out["ok"] != true || len(out["hits"].([]any)) != 1 {
 		t.Fatalf("telemetry failure should not block recall: %+v", out)
+	}
+	if out["event_id"] != "" {
+		t.Fatalf("recall returned an ID for a rolled-back event: %v", out["event_id"])
+	}
+	if events := countRows(t, store, "recall_events"); events != 3 {
+		t.Fatalf("failed telemetry left an event behind: %d total", events)
 	}
 
 	// 5. Conflicting / duplicate auth headers are rejected on both management and agentOnly endpoints.
@@ -1566,5 +1590,38 @@ func TestKnowledgeRecallCountFallbackAndExplicitZero(t *testing.T) {
 		if item.DocID != id || item.RecallCount != want {
 			t.Fatalf("document %s: %+v", id, item)
 		}
+	}
+}
+
+func TestOverviewRecentRecallKeepsHitsAheadOfEmptyQueries(t *testing.T) {
+	s, store, _ := testServer(t, nil)
+	record := func(id, at string, hit bool) {
+		t.Helper()
+		in := domain.RecallEventInput{AgentID: "agent", EventID: id, Channel: "automatic", ReceivedAt: at}
+		if hit {
+			in.Hits = []domain.RecallHit{{DatasetID: "ds", DocumentID: "doc"}}
+		}
+		_, err := store.RecordRecallQuery(t.Context(), in)
+		must(t, err)
+	}
+	record("first-hit", "2026-11-28T00:00:00Z", true)
+	for i := range 4 {
+		record(fmt.Sprintf("empty-%d", i), fmt.Sprintf("2026-11-29T00:00:0%dZ", i), false)
+	}
+	path := "/api/overview/bootstrap?recall_limit=1"
+	read := func() overviewSnapshot {
+		return decodeResponse[overviewSnapshot](t, manage(t, s, "GET", path, "", 200))
+	}
+	first := read()
+	if len(first.RecallEvents) != 1 || first.RecallEvents[0].EventID != "first-hit" || first.RecallEventsMore ||
+		len(first.RecallStats) != 1 || first.RecallStats[0].EmptyQueries != 4 {
+		t.Fatalf("expected one displayable event and four counted empty queries: events=%+v more=%v stats=%+v",
+			first.RecallEvents, first.RecallEventsMore, first.RecallStats)
+	}
+
+	record("newer-hit", "2026-11-30T00:00:00Z", true)
+	next := read()
+	if len(next.RecallEvents) != 1 || next.RecallEvents[0].EventID != "newer-hit" || !next.RecallEventsMore {
+		t.Fatalf("expected a second displayable event beyond limit: events=%+v more=%v", next.RecallEvents, next.RecallEventsMore)
 	}
 }

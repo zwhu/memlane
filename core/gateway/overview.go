@@ -216,7 +216,9 @@ func (out *overviewSnapshot) loadRecall(ctx context.Context, db sqlRead, limit i
 	out.RecallEvents, err = readRows(ctx, db, `SELECT e.agent_id,e.event_id,e.channel,e.received_at,COALESCE(a.name,''),COALESCE(a.kind,''),
 		(SELECT json_group_array(json_object('dataset_id',h.dataset_id,'document_id',h.document_id))
 		 FROM recall_hits h WHERE h.agent_id=e.agent_id AND h.event_id=e.event_id)
-		FROM recall_events e LEFT JOIN agents a ON a.id=e.agent_id ORDER BY e.received_at DESC,e.agent_id,e.event_id LIMIT ?`, []any{limit + 1},
+		FROM recall_events e LEFT JOIN agents a ON a.id=e.agent_id
+		WHERE EXISTS(SELECT 1 FROM recall_hits h WHERE h.agent_id=e.agent_id AND h.event_id=e.event_id)
+		ORDER BY e.received_at DESC,e.agent_id,e.event_id LIMIT ?`, []any{limit + 1},
 		func(row rowScanner) (overviewRecall, error) {
 			var e overviewRecall
 			var hits string
@@ -236,7 +238,7 @@ func (out *overviewSnapshot) loadRecall(ctx context.Context, db sqlRead, limit i
 		return err
 	}
 	out.RecallStats, err = readRows(ctx, db, `SELECT channel,total_queries,hit_queries,empty_queries,total_hits,COALESCE(last_query_at,'')
-		FROM recall_query_stats ORDER BY channel`, nil, func(row rowScanner) (overviewRecallStat, error) {
+		FROM recall_query_stats WHERE channel IS NOT NULL ORDER BY channel`, nil, func(row rowScanner) (overviewRecallStat, error) {
 		var stat overviewRecallStat
 		err := row.Scan(&stat.Channel, &stat.TotalQueries, &stat.HitQueries, &stat.EmptyQueries, &stat.TotalHits, &stat.LastQueryAt)
 		return stat, err

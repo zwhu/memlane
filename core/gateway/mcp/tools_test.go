@@ -234,6 +234,48 @@ func TestRecallAuthorizationFilteringAndTelemetry(t *testing.T) {
 	if err != nil || len(stats) != 1 || stats[0].Channel != "explicit" || stats[0].TotalQueries != 5 || stats[0].TotalHits != 9 {
 		t.Fatalf("query stats %+v (%v)", stats, err)
 	}
+	eng.search = func(context.Context, engine.SearchRequest) (engine.SearchResult, error) {
+		return engine.SearchResult{OK: true, Hits: []engine.SearchHit{}}, nil
+	}
+	data, msg := callTool(t, h, "recall", `{"project_id":"read","query":"empty"}`)
+	if msg != "" {
+		t.Fatal(msg)
+	}
+	var empty map[string]json.RawMessage
+	requireOK(t, json.Unmarshal(data, &empty))
+	if _, reported := empty["event_id"]; reported || string(empty["hits"]) != "[]" {
+		t.Fatalf("empty MCP recall changed its response: %s", data)
+	}
+	emptyID := observations[len(observations)-1].EventID
+	var storedID string
+	requireOK(t, store.DB().QueryRow(`SELECT e.event_id FROM recall_events e WHERE e.agent_id='active' AND e.channel='explicit'
+		AND NOT EXISTS (SELECT 1 FROM recall_hits h WHERE h.agent_id=e.agent_id AND h.event_id=e.event_id)`).Scan(&storedID))
+	if emptyID == "" || storedID != emptyID {
+		t.Fatalf("expected empty MCP query observation %q, stored %q", emptyID, storedID)
+	}
+	stats, err = store.GetRecallQueryStats(t.Context())
+	requireOK(t, err)
+	if len(stats) != 1 || stats[0].TotalQueries != 6 || stats[0].HitQueries != 5 || stats[0].EmptyQueries != 1 || stats[0].TotalHits != 9 {
+		t.Fatalf("query stats after MCP empty query: %+v", stats)
+	}
+
+	_, err = store.DB().Exec(`CREATE TEMP TRIGGER fail_recall_stats BEFORE INSERT ON operations
+		WHEN NEW.kind='recall_stats' BEGIN SELECT RAISE(ABORT,'test recall stats failure'); END;`)
+	requireOK(t, err)
+	eng.search = func(context.Context, engine.SearchRequest) (engine.SearchResult, error) {
+		return engine.SearchResult{OK: true, Hits: []engine.SearchHit{{DatasetID: "read-dataset", DocumentID: "read-doc"}}}, nil
+	}
+	data, msg = callTool(t, h, "recall", `{"project_id":"read","query":"telemetry failure"}`)
+	if msg != "" || !strings.Contains(string(data), "read-doc") {
+		t.Fatalf("telemetry failure blocked MCP recall: %s %s", data, msg)
+	}
+	if len(observations) != 7 {
+		t.Fatalf("successful search was not observed: %+v", observations)
+	}
+	if obs := observations[6]; obs.EventID != "" || len(obs.Hits) != 1 {
+		t.Fatalf("callback reported a non-persisted event ID: %+v", obs)
+	}
+
 }
 
 func TestRecallTimeoutAndHealthScopePrivacy(t *testing.T) {

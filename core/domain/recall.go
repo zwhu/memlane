@@ -66,10 +66,19 @@ func validRecallChannel(channel string) bool {
 }
 
 func (s *Store) RecordRecallEvent(ctx context.Context, in RecallEventInput) (bool, error) {
+	return s.recordRecallEvent(ctx, in, false)
+}
+
+// RecordRecallQuery atomically records the event and its channel's query totals.
+func (s *Store) RecordRecallQuery(ctx context.Context, in RecallEventInput) (bool, error) {
+	return s.recordRecallEvent(ctx, in, true)
+}
+
+func (s *Store) recordRecallEvent(ctx context.Context, in RecallEventInput, countQuery bool) (bool, error) {
 	if err := requireIDs(in.AgentID, in.EventID); err != nil {
 		return false, err
 	}
-	if !validRecallChannel(in.Channel) || len(in.Hits) == 0 || len(in.Hits) > 100 {
+	if !validRecallChannel(in.Channel) || (!countQuery && len(in.Hits) == 0) || len(in.Hits) > 100 {
 		return false, fmt.Errorf("invalid recall event: %w", ErrInvalidArgument)
 	}
 	hits := slices.Clone(in.Hits)
@@ -92,9 +101,12 @@ func (s *Store) RecordRecallEvent(ctx context.Context, in RecallEventInput) (boo
 	recorded := false
 	err = s.WithTx(ctx, func(tx *sql.Tx) error {
 		var oldHash string
-		err := tx.QueryRowContext(ctx, `SELECT payload_hash FROM recall_events WHERE agent_id=? AND event_id=?`, in.AgentID, in.EventID).Scan(&oldHash)
+		var oldQueryHitCount sql.NullInt64
+		queryHitCount := sql.NullInt64{Int64: int64(len(in.Hits)), Valid: countQuery}
+		err := tx.QueryRowContext(ctx, `SELECT request_hash,query_hit_count FROM operations WHERE header_agent=? AND header_event=?`,
+			in.AgentID, in.EventID).Scan(&oldHash, &oldQueryHitCount)
 		if err == nil {
-			if oldHash != hash {
+			if oldHash != hash || (countQuery && oldQueryHitCount.Valid && oldQueryHitCount.Int64 != queryHitCount.Int64) {
 				return fmt.Errorf("recall event payload changed: %w", ErrConflict)
 			}
 			return nil
@@ -103,16 +115,19 @@ func (s *Store) RecordRecallEvent(ctx context.Context, in RecallEventInput) (boo
 			return err
 		}
 		at := defaultText(in.ReceivedAt, NowUTCMicro())
-		if err := execSQL(ctx, tx, `INSERT INTO recall_events VALUES(?,?,?,?,?)`, in.AgentID, in.EventID, in.Channel, at, hash); err != nil {
+		if err := execSQL(ctx, tx, `INSERT INTO operations(kind,agent_id,event_id,channel,event_at,request_hash,query_hit_count) VALUES('recall',?,?,?,?,?,?)`,
+			in.AgentID, in.EventID, in.Channel, at, hash, queryHitCount); err != nil {
 			return err
 		}
 		var rev int64
-		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(rev),0)+1 FROM recall_doc_counts`).Scan(&rev); err != nil {
-			return err
+		if len(hits) > 0 {
+			if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(rev),0)+1 FROM recall_doc_counts`).Scan(&rev); err != nil {
+				return err
+			}
 		}
 		bumpedDatasets := map[string]bool{}
 		for _, hit := range hits {
-			if err := execSQL(ctx, tx, `INSERT INTO recall_hits VALUES(?,?,?,?)`, in.AgentID, in.EventID, hit.DatasetID, hit.DocumentID); err != nil {
+			if err := execSQL(ctx, tx, `INSERT INTO operations(kind,agent_id,event_id,dataset_id,document_id) VALUES('hit',?,?,?,?)`, in.AgentID, in.EventID, hit.DatasetID, hit.DocumentID); err != nil {
 				return err
 			}
 			targetDS, targetDoc, err := resolveDocRedirectTx(ctx, tx, hit.DatasetID, hit.DocumentID)
@@ -140,6 +155,11 @@ func (s *Store) RecordRecallEvent(ctx context.Context, in RecallEventInput) (boo
 		}
 		for ds := range bumpedDatasets {
 			if err := bumpCatalogVersionTx(ctx, tx, ds); err != nil {
+				return err
+			}
+		}
+		if countQuery {
+			if err := upsertRecallQueryStatTx(ctx, tx, in.Channel, len(in.Hits), at); err != nil {
 				return err
 			}
 		}
@@ -181,11 +201,16 @@ func (s *Store) RecordRecallQueryStat(ctx context.Context, channel string, hitCo
 		return fmt.Errorf("invalid recall query stat: %w", ErrInvalidArgument)
 	}
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
-		return execSQL(ctx, tx, `INSERT INTO recall_query_stats VALUES(?,1,?,?,?,?)
-			ON CONFLICT(channel) DO UPDATE SET total_queries=total_queries+1,hit_queries=hit_queries+excluded.hit_queries,
-			empty_queries=empty_queries+excluded.empty_queries,total_hits=total_hits+excluded.total_hits,
-			last_query_at=MAX(COALESCE(last_query_at,''),excluded.last_query_at)`, channel, boolToInt(hitCount > 0), boolToInt(hitCount == 0), hitCount, defaultText(at, NowUTCMicro()))
+		return upsertRecallQueryStatTx(ctx, tx, channel, hitCount, defaultText(at, NowUTCMicro()))
 	})
+}
+
+func upsertRecallQueryStatTx(ctx context.Context, tx *sql.Tx, channel string, hitCount int, at string) error {
+	return execSQL(ctx, tx, `INSERT INTO operations(kind,channel,total_queries,hit_queries,empty_queries,total_hits,last_query_at)
+		VALUES('recall_stats',?,1,?,?,?,?)
+		ON CONFLICT(channel) WHERE kind='recall_stats' DO UPDATE SET total_queries=total_queries+1,hit_queries=hit_queries+excluded.hit_queries,
+		empty_queries=empty_queries+excluded.empty_queries,total_hits=total_hits+excluded.total_hits,
+		last_query_at=MAX(COALESCE(last_query_at,''),excluded.last_query_at)`, channel, boolToInt(hitCount > 0), boolToInt(hitCount == 0), hitCount, at)
 }
 
 const recallDocColumns = "dataset_id,document_id,total_hits,auto_hits,explicit_hits,last_recalled_at,rev"
@@ -213,7 +238,7 @@ func (s *Store) GetRecallQueryStats(ctx context.Context) ([]RecallQueryStat, err
 		err := row.Scan(&stat.Channel, &stat.TotalQueries, &stat.HitQueries, &stat.EmptyQueries, &stat.TotalHits, &last)
 		stat.LastQueryAt = last.String
 		return stat, rowError(err)
-	}, `SELECT channel,total_queries,hit_queries,empty_queries,total_hits,last_query_at FROM recall_query_stats ORDER BY channel`)
+	}, `SELECT channel,total_queries,hit_queries,empty_queries,total_hits,last_query_at FROM recall_query_stats WHERE channel IS NOT NULL ORDER BY channel`)
 }
 
 // migrateRecallDocCountTx merges recall counters from an auto-replaced old doc_id (and any

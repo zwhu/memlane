@@ -1351,19 +1351,15 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 			contextText = strings.TrimSpace(contextText + "\n\nRecent session history\n" + localContext)
 		}
 	}
-	eventID := ""
-	if len(hits) > 0 {
-		eventID = rand.Text()
-		event := domain.RecallEventInput{AgentID: agent.ID, EventID: eventID, Channel: req.Channel}
-		for _, hit := range hits {
-			event.Hits = append(event.Hits, domain.RecallHit{DatasetID: hit.DatasetID, DocumentID: hit.DocumentID})
-		}
-		if _, err := s.cfg.Store.RecordRecallEvent(ctx, event); err != nil {
-			log.Printf("gateway recall record event: %s", sanitizeError(err))
-		}
+	event := domain.RecallEventInput{AgentID: agent.ID, EventID: rand.Text(), Channel: req.Channel}
+	for _, hit := range hits {
+		event.Hits = append(event.Hits, domain.RecallHit{DatasetID: hit.DatasetID, DocumentID: hit.DocumentID})
 	}
-	if err := s.cfg.Store.RecordRecallQueryStat(ctx, req.Channel, len(hits), ""); err != nil {
-		log.Printf("gateway recall record query stat: %s", sanitizeError(err))
+	eventID := ""
+	if _, err := s.cfg.Store.RecordRecallQuery(ctx, event); err != nil {
+		log.Printf("gateway recall record query: %s", sanitizeError(err))
+	} else if len(hits) > 0 {
+		eventID = event.EventID
 	}
 	resp := map[string]any{
 		"ok":                 true,
