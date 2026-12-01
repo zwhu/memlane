@@ -55,8 +55,8 @@ type BudgetWindow struct {
 
 const (
 	DefaultWindowMaxChars = 24000
-	MaxQAQuestionRunes    = 2000
-	MaxQAAnswerRunes      = 4000
+	MaxQAQuestionRunes    = 3000
+	MaxQAAnswerRunes      = 8000
 	MaxLeadInRunes        = 1500
 	MaxEntriesPerWindow   = 40
 	maxWindowsPerRun      = 8
@@ -640,6 +640,29 @@ func clipped(s string, limit int) string {
 	return text
 }
 
+func clippedHeadTail(s string, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
+	if utf8.RuneCountInString(s) <= limit {
+		return s
+	}
+	const marker = "\n...[truncated]...\n"
+	budget := limit - utf8.RuneCountInString(marker)
+	if budget <= 20 {
+		return clipped(s, limit)
+	}
+	headRunes := budget * 7 / 10
+	tailRunes := budget - headRunes
+	head := clipped(s, headRunes)
+	tailStart := len(s)
+	for range tailRunes {
+		_, size := utf8.DecodeLastRuneInString(s[:tailStart])
+		tailStart -= size
+	}
+	return head + marker + s[tailStart:]
+}
+
 func traceSnippet(trace RawEntryRow) string {
 	tool, params := toolTrace(trace)
 	response, _ := trace.Payload["method_return_value"].(map[string]any)
@@ -673,7 +696,7 @@ func SummarizeTraces(traces []RawEntryRow) string {
 }
 
 func turnHeader(turn Turn) string {
-	header := "User: " + clipped(turn.Request, MaxQAQuestionRunes) + "\nAssistant: " + clipped(turn.FinalAnswer, MaxQAAnswerRunes) + "\n"
+	header := "User: " + clippedHeadTail(turn.Request, MaxQAQuestionRunes) + "\nAssistant: " + clippedHeadTail(turn.FinalAnswer, MaxQAAnswerRunes) + "\n"
 	if turn.Feedback != "" {
 		header += "Feedback: " + clipped(turn.Feedback, MaxLeadInRunes) + "\n"
 	}

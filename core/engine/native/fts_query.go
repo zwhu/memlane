@@ -6,11 +6,14 @@ import (
 )
 
 type CompiledFTSQuery struct {
-	Match      string
-	Terms      []string
-	ExactTerms []string
-	Phrase     string
-	Proximity  [][2]string
+	Match         string
+	FallbackMatch string
+	FallbackTerms []string
+	aliasTerms    []string
+	Terms         []string
+	ExactTerms    []string
+	Phrase        string
+	Proximity     [][2]string
 }
 
 func ftsLiteral(term string) string { return `"` + strings.ReplaceAll(term, `"`, `""`) + `"` }
@@ -35,13 +38,15 @@ func CompileFTSQuery(rawQuery string) CompiledFTSQuery {
 			informative = append(informative, word)
 		}
 	}
-	informative = append(informative, single...)
-	terms := informative
-	if len(terms) > 12 {
-		// Keep coverage across the query, including terms near the end of a long prompt.
-		terms = make([]string, 12)
-		for i := range terms {
-			terms[i] = informative[i*(len(informative)-1)/(len(terms)-1)]
+	terms := sampleFTSTerms(informative)
+	var fallbackTerms, aliasTerms []string
+	if len(informative) == 0 && len(exact) == 0 {
+		terms = sampleFTSTerms(single)
+	} else {
+		fallbackTerms = sampleFTSTerms(single)
+		if len(single) > 0 {
+			// Keep graph alias sampling independent of the lexical fallback.
+			aliasTerms = sampleFTSTerms(append(informative, single...))
 		}
 	}
 	exact = uniqueStrings(exact)
@@ -50,14 +55,35 @@ func CompileFTSQuery(rawQuery string) CompiledFTSQuery {
 	for _, term := range exact {
 		clauses = append(clauses, "exact_tokens:"+ftsLiteral(term))
 	}
-	for _, term := range terms {
-		clauses = append(clauses, "fts_tokens:"+ftsLiteral(term))
-	}
+	clauses = appendFTSTerms(clauses, terms)
 	var proximity [][2]string
 	for i := 1; i < len(terms); i++ {
 		proximity = append(proximity, [2]string{terms[i-1], terms[i]})
 	}
-	return CompiledFTSQuery{Match: strings.Join(clauses, " OR "), Terms: terms, ExactTerms: exact, Phrase: NormalizeText(rawQuery), Proximity: proximity}
+	return CompiledFTSQuery{
+		Match: strings.Join(clauses, " OR "), Terms: terms, ExactTerms: exact,
+		Phrase: NormalizeText(rawQuery), Proximity: proximity,
+		FallbackMatch: strings.Join(appendFTSTerms(nil, fallbackTerms), " OR "), FallbackTerms: fallbackTerms, aliasTerms: aliasTerms,
+	}
+}
+
+func sampleFTSTerms(terms []string) []string {
+	if len(terms) <= 12 {
+		return terms
+	}
+	// Keep coverage across the query, including terms near the end.
+	sampled := make([]string, 12)
+	for i := range sampled {
+		sampled[i] = terms[i*(len(terms)-1)/(len(sampled)-1)]
+	}
+	return sampled
+}
+
+func appendFTSTerms(clauses, terms []string) []string {
+	for _, term := range terms {
+		clauses = append(clauses, "fts_tokens:"+ftsLiteral(term))
+	}
+	return clauses
 }
 
 func uniqueStrings(values []string) []string {

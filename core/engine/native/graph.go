@@ -177,7 +177,11 @@ func queryGlossary(ctx context.Context, tx *sql.Tx, ds, query string, limit int)
 	return collectRows(rows, scanEntity)
 }
 func aliasSeeds(ctx context.Context, tx *sql.Tx, ds, query string, compiled CompiledFTSQuery) ([]EntityGlossaryEntry, error) {
-	aliases := append([]string{NormalizeText(query)}, compiled.Terms...)
+	terms := compiled.Terms
+	if compiled.aliasTerms != nil {
+		terms = compiled.aliasTerms
+	}
+	aliases := append([]string{NormalizeText(query)}, terms...)
 	aliases = append(aliases, strings.Fields(NormalizeText(query))...)
 	aliases = uniqueStrings(aliases)
 	aliases = aliases[:min(32, len(aliases))]
@@ -316,21 +320,99 @@ func (e *Engine) Graph(ctx context.Context, req engine.GraphRequest) (engine.Gra
 	return out, err
 }
 
+func edgeActiveDocIDs(ctx context.Context, tx *sql.Tx, ds string, edgeIDs []string, filter *recallScope) (map[string][]string, error) {
+	docs := make(map[string][]string, len(edgeIDs))
+	if len(edgeIDs) == 0 {
+		return docs, nil
+	}
+	query := `SELECT DISTINCT s.edge_id,d.id
+ FROM edge_sources s
+ JOIN documents d ON d.dataset_id=s.dataset_id AND d.id=s.document_id AND d.content_hash=s.content_hash
+ WHERE s.dataset_id=? AND s.edge_id IN (SELECT value FROM json_each(?)) AND d.lifecycle_state='active'`
+	args := []any{ds, jsonList(edgeIDs)}
+	if filter != nil {
+		query += " AND d.id IN (SELECT chunks.document_id FROM chunks" + recallJoins + " WHERE " + filter.where + ")"
+		args = append(args, filter.args...)
+	}
+	rows, err := tx.QueryContext(ctx, query+" ORDER BY s.edge_id,d.id", args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var edgeID, docID string
+		if err := rows.Scan(&edgeID, &docID); err != nil {
+			return nil, err
+		}
+		if len(docs[edgeID]) < 20 {
+			docs[edgeID] = append(docs[edgeID], docID)
+		}
+	}
+	return docs, rows.Err()
+}
+
 func graphSearch(ctx context.Context, tx *sql.Tx, ds string, seeds []EntityGlossaryEntry, out *engine.GraphSearchContext, filter *recallScope) ([]string, error) {
+	if len(seeds) == 0 {
+		return nil, nil
+	}
+	seedIDs := make([]string, 0, len(seeds))
+	for _, seed := range seeds {
+		seedIDs = append(seedIDs, seed.ID)
+	}
+	// Count self-edges only once per seed, while retaining edges shared by two seeds.
+	rows, err := tx.QueryContext(ctx, `WITH incident AS (
+ SELECT g.src_id AS seed_id,g.id,g.src_id,g.dst_id,g.rel,g.fact_text,g.superseded_by IS NOT NULL AS superseded,g.seq
+ FROM edges g INDEXED BY idx_edges_src WHERE g.dataset_id=?1 AND g.src_id IN (SELECT value FROM json_each(?2))
+ UNION ALL
+ SELECT g.dst_id,g.id,g.src_id,g.dst_id,g.rel,g.fact_text,g.superseded_by IS NOT NULL,g.seq
+ FROM edges g INDEXED BY idx_edges_dst WHERE g.dataset_id=?1 AND g.dst_id IN (SELECT value FROM json_each(?2)) AND g.src_id<>g.dst_id
+ ),
+ ranked AS (
+ SELECT incident.*,ROW_NUMBER() OVER (PARTITION BY seed_id ORDER BY superseded,seq DESC) AS rn
+ FROM incident
+ )
+ SELECT r.seed_id,r.id,r.rel,r.fact_text,r.superseded,a.name,b.name
+ FROM ranked r
+ JOIN entities a ON a.dataset_id=?1 AND a.id=r.src_id
+ JOIN entities b ON b.dataset_id=?1 AND b.id=r.dst_id
+ WHERE r.rn<=20
+ ORDER BY r.seed_id,r.rn`, ds, jsonList(seedIDs))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	type recallEdge struct {
+		ID, Relationship, Text, sourceName, targetName string
+		Superseded                                     bool
+	}
+	bySeed := make(map[string][]recallEdge, len(seeds))
+	for rows.Next() {
+		var seedID string
+		var edge recallEdge
+		if err := rows.Scan(&seedID, &edge.ID, &edge.Relationship, &edge.Text, &edge.Superseded, &edge.sourceName, &edge.targetName); err != nil {
+			return nil, err
+		}
+		bySeed[seedID] = append(bySeed[seedID], edge)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	var edgeIDs []string
+	for _, seed := range seeds {
+		for _, edge := range bySeed[seed.ID] {
+			edgeIDs = append(edgeIDs, edge.ID)
+		}
+	}
+	docsByEdge, err := edgeActiveDocIDs(ctx, tx, ds, uniqueStrings(edgeIDs), filter)
+	if err != nil {
+		return nil, err
+	}
 	seenEdges := map[string]bool{}
 	var supportingDocs []string
 	for _, seed := range seeds {
 		entity := engine.GraphSearchEntity{DatasetID: ds, Name: seed.Name, Type: seed.Type}
 		matched := false
-		rows, err := tx.QueryContext(ctx, `SELECT `+edgeColumns+` FROM edges g WHERE dataset_id=? AND (src_id=? OR dst_id=?) ORDER BY superseded_by IS NOT NULL,seq DESC LIMIT 20`, ds, seed.ID, seed.ID)
-		if err != nil {
-			return nil, err
-		}
-		edges, err := collectRows(rows, scanEdge)
-		if err != nil {
-			return nil, err
-		}
-		for _, edge := range edges {
+		for _, edge := range bySeed[seed.ID] {
 			if len(out.Facts)+len(out.Conflicts) >= 50 {
 				break
 			}
@@ -338,28 +420,19 @@ func graphSearch(ctx context.Context, tx *sql.Tx, ds string, seeds []EntityGloss
 				matched = true
 				continue
 			}
-			docs, err := edgeDocs(ctx, tx, ds, edge.ID, 20, filter)
-			if err != nil {
-				return nil, err
-			}
+			docs := docsByEdge[edge.ID]
 			if len(docs) == 0 {
 				continue
 			}
 			seenEdges[edge.ID] = true
 			matched = true
-			var source, target string
-			if err := tx.QueryRowContext(ctx, `SELECT a.name,b.name FROM entities a JOIN entities b ON a.dataset_id=b.dataset_id WHERE a.dataset_id=? AND a.id=? AND b.id=?`, ds, edge.Source, edge.Target).Scan(&source, &target); err != nil {
-				return nil, err
-			}
-			entity.Edges = append(entity.Edges, engine.GraphSearchEdge{Text: edge.Text, Source: source, Target: target, Relationship: edge.Relationship, Superseded: edge.Superseded, Authoritative: !edge.Superseded})
+			entity.Edges = append(entity.Edges, engine.GraphSearchEdge{Text: edge.Text, Source: edge.sourceName, Target: edge.targetName, Relationship: edge.Relationship, Superseded: edge.Superseded, Authoritative: !edge.Superseded})
 			if edge.Superseded {
 				entity.Conflicts = append(entity.Conflicts, edge.Text)
 				out.Conflicts = append(out.Conflicts, engine.GraphSearchConflict{DatasetID: ds, Text: edge.Text})
 			} else {
 				out.Facts = append(out.Facts, engine.GraphSearchFact{DatasetID: ds, Text: edge.Text})
-				for _, doc := range docs {
-					supportingDocs = append(supportingDocs, doc.Properties["document_id"].(string))
-				}
+				supportingDocs = append(supportingDocs, docs...)
 			}
 		}
 		if filter == nil || matched {

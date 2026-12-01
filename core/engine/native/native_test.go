@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -359,6 +360,41 @@ func TestFTSFiltersAndNoReadProvisioning(t *testing.T) {
 	}
 }
 
+func TestFTSCandidatesExactFallbackAcrossDatasets(t *testing.T) {
+	e := openTest(t, nil)
+	const keyword = "ftsfallbacktoken"
+	for i := range 70 {
+		ingestDoc(t, e, "ds-busy", fmt.Sprintf("%s %02d", keyword, i), nil)
+	}
+	target := engine.Scope{DatasetID: "ds-target"}
+	first := ingestDoc(t, e, target.DatasetID, keyword+" first target document", nil)
+	second := ingestDoc(t, e, target.DatasetID, keyword+" second target document", nil)
+
+	// A search limit of 10 gives the lexical stage a budget of 64 candidates.
+	var busyCount int
+	err := e.store.Reader().QueryRowContext(t.Context(), `SELECT count(*) FROM chunks
+ WHERE dataset_id='ds-busy' AND id IN (
+  SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ?
+  ORDER BY bm25(chunks_fts,8,1,0,0), rowid LIMIT 64
+ )`, CompileFTSQuery(keyword).Match).Scan(&busyCount)
+	must(t, err)
+	if busyCount != 64 {
+		t.Fatalf("expected 64 busy dataset candidates before filtering, got %d", busyCount)
+	}
+
+	result := search(t, e, engine.SearchModeChunks, keyword, []engine.Scope{target}, engine.SearchFilters{})
+	if len(result.Hits) != 2 {
+		t.Fatalf("expected both target documents, got %+v", result.Hits)
+	}
+	want := map[string]bool{first.DocumentID: true, second.DocumentID: true}
+	for _, hit := range result.Hits {
+		if hit.DatasetID != target.DatasetID || !want[hit.DocumentID] {
+			t.Fatalf("unexpected hit: %+v", hit)
+		}
+		delete(want, hit.DocumentID)
+	}
+}
+
 func TestCatalogProfileActivityAndSessions(t *testing.T) {
 	e := openTest(t, nil)
 	ctx := t.Context()
@@ -668,5 +704,154 @@ func TestMultiScopeFilteredVectorCandidates(t *testing.T) {
 	result = search(t, e, engine.SearchModeChunks, "target", scopes, engine.SearchFilters{NodeSets: []string{"selected"}, Limit: 1})
 	if len(result.Hits) != 1 || result.Hits[0].DocumentID != lexical.DocumentID {
 		t.Fatal(result)
+	}
+}
+
+func TestCompileFTSQueryAvoidsUnigramFanoutAndFallsBack(t *testing.T) {
+	const query = "inbox_worker.go 提炼失败重试 redelivery"
+	compiled := CompileFTSQuery(query)
+	for _, term := range []string{"提", "失", "重"} {
+		clause := "fts_tokens:" + ftsLiteral(term)
+		if strings.Contains(compiled.Match, clause) || slices.Contains(compiled.Terms, term) ||
+			!strings.Contains(compiled.FallbackMatch, clause) || !slices.Contains(compiled.FallbackTerms, term) {
+			t.Fatalf("unexpected clause placement for %q: %+v", term, compiled)
+		}
+	}
+	single := CompileFTSQuery("搜")
+	if single.Match != `fts_tokens:"搜"` || single.FallbackMatch != "" {
+		t.Fatalf("single Hanzi query: %+v", single)
+	}
+
+	e := openTest(t, nil)
+	scope := engine.Scope{DatasetID: "ds"}
+	doc := ingestDoc(t, e, scope.DatasetID, "提", nil)
+	if ids := rawFTSIDs(t, e, query); len(ids) != 0 {
+		t.Fatalf("expected zero primary matches, got %v", ids)
+	}
+	result := search(t, e, engine.SearchModeChunks, query, []engine.Scope{scope}, engine.SearchFilters{})
+	if len(result.Hits) != 1 || result.Hits[0].DocumentID != doc.DocumentID {
+		t.Fatalf("unigram fallback: %+v", result.Hits)
+	}
+}
+
+func TestKNNCandidatesOversampleAndExactFallback(t *testing.T) {
+	t.Run("unfiltered with and without stale vector", func(t *testing.T) {
+		e := openTest(t, embedded("a", 4))
+		scope := engine.Scope{DatasetID: "ds"}
+		closest := ingestDoc(t, e, scope.DatasetID, "closest", nil)
+		next := ingestDoc(t, e, scope.DatasetID, "vector tail", nil)
+		filter := makeRecallScope(scope, engine.SearchFilters{}, engine.SearchModeChunks)
+		checkNearest := func(want string) {
+			t.Helper()
+			read(t, e, func(tx *sql.Tx) error {
+				ids, err := knnCandidates(t.Context(), tx, scope, []float32{1, 0, 0, 0}, 1, filter)
+				if err != nil {
+					return err
+				}
+				if len(ids) != 1 {
+					t.Fatalf("expected one neighbor, got %v", ids)
+				}
+				var doc string
+				if err := tx.QueryRowContext(t.Context(), "SELECT document_id FROM chunks WHERE id=?", ids[0]).Scan(&doc); err != nil {
+					return err
+				}
+				if doc != want {
+					t.Fatalf("nearest document = %s, want %s", doc, want)
+				}
+				return nil
+			})
+		}
+		checkNearest(closest.DocumentID)
+		// Bypass the normal atomic vector revocation to simulate stale storage.
+		execSQL(t, e, "UPDATE documents SET lifecycle_state='deleted' WHERE id=?", closest.DocumentID)
+		checkNearest(next.DocumentID)
+	})
+
+	t.Run("selective node sets beyond the oversampling window", func(t *testing.T) {
+		e := openTest(t, embedded("a", 4))
+		scope := engine.Scope{DatasetID: "ds"}
+		other := map[string]any{"node_set": []string{"other"}}
+		for i := range 257 {
+			ingestDoc(t, e, scope.DatasetID, fmt.Sprintf("distractor %d", i), other)
+		}
+		target := map[string]any{"node_set": []string{"target"}}
+		first := ingestDoc(t, e, scope.DatasetID, "vector tail first", target)
+		second := ingestDoc(t, e, scope.DatasetID, "vector tail second", target)
+		result := search(t, e, engine.SearchModeChunks, "needle", []engine.Scope{scope}, engine.SearchFilters{NodeSets: []string{"target"}})
+		if len(result.Hits) != 2 {
+			t.Fatalf("exact fallback returned %d hits, want 2", len(result.Hits))
+		}
+		got := []string{result.Hits[0].DocumentID, result.Hits[1].DocumentID}
+		want := []string{first.DocumentID, second.DocumentID}
+		slices.Sort(got)
+		slices.Sort(want)
+		if !slices.Equal(got, want) {
+			t.Fatalf("exact fallback returned %v, want %v", got, want)
+		}
+	})
+}
+
+func TestEdgeIndexesAppliedOnExistingStoreOpen(t *testing.T) {
+	ctx := t.Context()
+	path := t.TempDir()
+	e, err := Open(ctx, Config{StorePath: path})
+	must(t, err)
+	t.Cleanup(func() { must(t, e.Close()) })
+	scope := engine.Scope{DatasetID: "ds"}
+	included := ingestDoc(t, e, scope.DatasetID, "selected source", map[string]any{"node_set": []string{"selected"}})
+	excluded := ingestDoc(t, e, scope.DatasetID, "other source", nil)
+	old := addConflictEdge(t, e, scope.DatasetID, excluded, "Worker", "Queue", "Old fact")
+	current := addConflictEdge(t, e, scope.DatasetID, included, "Worker", "Queue", "Current fact")
+	execSQL(t, e, "UPDATE edges SET superseded_by=? WHERE id=?", current, old)
+	addConflictEdge(t, e, scope.DatasetID, excluded, "Worker", "Archive", "Archive fact")
+	filter := makeRecallScope(scope, engine.SearchFilters{NodeSets: []string{"selected"}}, engine.SearchModeGraph)
+
+	query := func(e *Engine, filter *recallScope) (engine.GraphSearchContext, []string) {
+		t.Helper()
+		var out engine.GraphSearchContext
+		var docs []string
+		read(t, e, func(tx *sql.Tx) error {
+			seeds, err := aliasSeeds(ctx, tx, scope.DatasetID, "Worker Queue Archive", CompileFTSQuery("Worker Queue Archive"))
+			if err != nil {
+				return err
+			}
+			docs, err = graphSearch(ctx, tx, scope.DatasetID, seeds, &out, filter)
+			return err
+		})
+		return out, docs
+	}
+	before, docs := query(e, nil)
+	if len(before.Entities) != 3 || len(before.Facts) != 2 || len(before.Conflicts) != 1 ||
+		before.Conflicts[0].Text != "Old fact" || len(docs) != 2 ||
+		!slices.Contains(docs, included.DocumentID) || !slices.Contains(docs, excluded.DocumentID) {
+		t.Fatalf("unexpected graph: %+v, supporting docs %v", before, docs)
+	}
+	beforeFiltered, filteredDocs := query(e, &filter)
+	if len(beforeFiltered.Entities) != 2 || len(beforeFiltered.Facts) != 1 ||
+		beforeFiltered.Facts[0].Text != "Current fact" || len(beforeFiltered.Conflicts) != 0 ||
+		!slices.Equal(filteredDocs, []string{included.DocumentID}) {
+		t.Fatalf("unexpected filtered graph: %+v, supporting docs %v", beforeFiltered, filteredDocs)
+	}
+
+	execSQL(t, e, "DROP INDEX idx_edges_src")
+	execSQL(t, e, "DROP INDEX idx_edges_dst")
+	must(t, e.Close())
+	reopened, err := Open(ctx, Config{StorePath: path})
+	must(t, err)
+	t.Cleanup(func() { must(t, reopened.Close()) })
+
+	var count int
+	must(t, reopened.store.Reader().QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master
+ WHERE type='index' AND tbl_name='edges' AND name IN ('idx_edges_src','idx_edges_dst')`).Scan(&count))
+	if count != 2 {
+		t.Fatalf("reopened store has %d of 2 edge indexes", count)
+	}
+	after, afterDocs := query(reopened, nil)
+	if !reflect.DeepEqual(before, after) || !slices.Equal(docs, afterDocs) {
+		t.Fatalf("graph changed across reopen: before %+v %v, after %+v %v", before, docs, after, afterDocs)
+	}
+	after, afterDocs = query(reopened, &filter)
+	if !reflect.DeepEqual(beforeFiltered, after) || !slices.Equal(filteredDocs, afterDocs) {
+		t.Fatalf("filtered graph changed across reopen: before %+v %v, after %+v %v", beforeFiltered, filteredDocs, after, afterDocs)
 	}
 }

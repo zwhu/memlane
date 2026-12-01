@@ -229,6 +229,8 @@ CREATE TABLE IF NOT EXISTS edges (
     FOREIGN KEY(dataset_id, superseded_by) REFERENCES edges(dataset_id, id)
 );
 CREATE INDEX IF NOT EXISTS idx_edges_active ON edges(dataset_id, superseded_by, seq);
+CREATE INDEX IF NOT EXISTS idx_edges_src ON edges(dataset_id, src_id);
+CREATE INDEX IF NOT EXISTS idx_edges_dst ON edges(dataset_id, dst_id);
 
 CREATE TABLE IF NOT EXISTS edge_sources (
     dataset_id   TEXT NOT NULL,

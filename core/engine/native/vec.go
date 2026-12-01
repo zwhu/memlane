@@ -544,3 +544,54 @@ func knn(ctx context.Context, tx *sql.Tx, ds string, vector []float32, k int, re
 	}
 	return collectRows(rows, func(rows *sql.Rows) (int64, error) { var id int64; err := rows.Scan(&id); return id, err })
 }
+
+func knnCandidates(ctx context.Context, tx *sql.Tx, scope engine.Scope, vector []float32, k int, filter recallScope) ([]int64, error) {
+	fetchK := k
+	if filter.hasOptionalFilters {
+		fetchK = min(max(k*4, 64), 256)
+	}
+	var restriction string
+	var kindArgs []any
+	if filter.exactKind != "" {
+		restriction = " AND kind=?"
+		kindArgs = []any{filter.exactKind}
+	}
+	raw, err := knn(ctx, tx, scope.DatasetID, vector, fetchK, restriction, kindArgs...)
+	if err != nil || len(raw) == 0 {
+		return raw, err
+	}
+
+	rows, err := tx.QueryContext(ctx, "SELECT chunks.id FROM chunks"+recallJoins+
+		" WHERE chunks.id IN (SELECT value FROM json_each(?)) AND "+filter.where,
+		append([]any{jsonList(raw)}, filter.args...)...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	matches := make(map[int64]bool, len(raw))
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		matches[id] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	filtered := make([]int64, 0, min(k, len(matches)))
+	for _, id := range raw {
+		if matches[id] {
+			filtered = append(filtered, id)
+			if len(filtered) == k {
+				return filtered, nil
+			}
+		}
+	}
+	// A full page may have omitted eligible neighbors beyond the cutoff.
+	if len(raw) == fetchK {
+		return knn(ctx, tx, scope.DatasetID, vector, k,
+			" AND chunk_id IN (SELECT chunks.id FROM chunks"+recallJoins+" WHERE "+filter.where+")", filter.args...)
+	}
+	return filtered, nil
+}

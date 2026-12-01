@@ -15,11 +15,7 @@ import (
 
 const recallJoins = ` LEFT JOIN documents d ON d.dataset_id=chunks.dataset_id AND d.id=chunks.document_id
  LEFT JOIN raw_entries r ON r.dataset_id=chunks.dataset_id AND r.id=chunks.raw_entry_id`
-const recallWhere = `chunks.dataset_id=? AND (d.lifecycle_state='active' OR r.kind='qa') AND
- (r.id IS NULL OR ?='' OR r.user_id=?) AND
- (?='' OR coalesce(d.session_id,r.session_id)=?) AND
- (?='' OR (?='knowledge' AND chunks.kind IN ('memory','direct')) OR (?='raw_doc' AND chunks.kind IN ('file','qa')) OR chunks.kind=?) AND
- (? OR EXISTS(SELECT 1 FROM json_each(?) requested WHERE requested.value IN (
+const recallNodeSets = ` AND EXISTS(SELECT 1 FROM json_each(?) requested WHERE requested.value IN (
   WITH tags AS (
    SELECT value FROM json_each(coalesce(d.metadata_json,r.payload_json),'$.node_set')
     WHERE type='text' AND value<>'' AND json_type(coalesce(d.metadata_json,r.payload_json),'$.node_set') IN ('array','text')
@@ -28,11 +24,13 @@ const recallWhere = `chunks.dataset_id=? AND (d.lifecycle_state='active' OR r.ki
     WHERE type='text' AND value<>'' AND json_type(coalesce(d.metadata_json,r.payload_json),'$.node_sets') IN ('array','text')
   )
   SELECT value FROM tags UNION ALL SELECT 'uncategorized' WHERE NOT EXISTS(SELECT 1 FROM tags)
- )))`
+ ))`
 
 type recallScope struct {
-	where string
-	args  []any
+	where              string
+	args               []any
+	hasOptionalFilters bool
+	exactKind          string
 }
 
 func recallSessionFilter(filters engine.SearchFilters) string {
@@ -47,12 +45,48 @@ func makeRecallScope(scope engine.Scope, filters engine.SearchFilters, mode engi
 	if kind == "code" {
 		kind = "file"
 	}
-	where := recallWhere
-	if mode == engine.SearchModeCode {
-		where += " AND chunks.kind='file'"
+	filter := recallScope{
+		where: "chunks.dataset_id=? AND (d.lifecycle_state='active' OR r.kind='qa')",
+		args:  []any{scope.DatasetID},
 	}
-	session := recallSessionFilter(filters)
-	return recallScope{where: where, args: []any{scope.DatasetID, scope.UserID, scope.UserID, session, session, kind, kind, kind, kind, len(filters.NodeSets) == 0, jsonList(filters.NodeSets)}}
+	if scope.UserID != "" {
+		filter.where += " AND (r.id IS NULL OR r.user_id=?)"
+		filter.args = append(filter.args, scope.UserID)
+		filter.hasOptionalFilters = true
+	}
+	if session := recallSessionFilter(filters); session != "" {
+		filter.where += " AND coalesce(d.session_id,r.session_id)=?"
+		filter.args = append(filter.args, session)
+		filter.hasOptionalFilters = true
+	}
+	if mode == engine.SearchModeCode {
+		filter.where += " AND chunks.kind='file'"
+		filter.hasOptionalFilters = true
+		filter.exactKind = "file"
+	}
+	switch {
+	case mode == engine.SearchModeCode && (kind == "file" || kind == "raw_doc"):
+		// Code mode already restricts the result to files.
+	case kind == "knowledge":
+		filter.where += " AND chunks.kind IN ('memory','direct')"
+		filter.hasOptionalFilters = true
+	case kind == "raw_doc":
+		filter.where += " AND chunks.kind IN ('file','qa')"
+		filter.hasOptionalFilters = true
+	case kind != "":
+		filter.where += " AND chunks.kind=?"
+		filter.args = append(filter.args, kind)
+		filter.hasOptionalFilters = true
+		if mode != engine.SearchModeCode {
+			filter.exactKind = kind
+		}
+	}
+	if len(filters.NodeSets) > 0 {
+		filter.where += recallNodeSets
+		filter.args = append(filter.args, jsonList(filters.NodeSets))
+		filter.hasOptionalFilters = true
+	}
+	return filter
 }
 
 type searchCandidate struct {
@@ -164,6 +198,28 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 		}
 		return graphSearch(ctx, tx, scope.DatasetID, seeds, out.GraphContext, filter)
 	}
+	includeSession := req.Filters.IncludeSessionContext && req.Filters.SessionID != "" && mode != engine.SearchModeCode
+	readContext := func(tx *sql.Tx, scope engine.Scope, readGraph bool) error {
+		if readGraph {
+			if _, err := queryGraph(tx, scope); err != nil {
+				return err
+			}
+		}
+		if includeSession {
+			guidance, err := sessionGuidance(ctx, tx, scope, req.Filters.SessionID)
+			if err != nil {
+				return err
+			}
+			if guidance != "" {
+				if out.GraphContext == nil {
+					out.GraphContext = &engine.GraphSearchContext{}
+				}
+				out.GraphContext.SessionGuidance = guidance
+				includeSession = false
+			}
+		}
+		return nil
+	}
 	rankScope := func(part *scopedRecall) {
 		scope := part.scope
 		query := part.vector
@@ -190,8 +246,7 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 				}
 			}
 			if len(query) > 0 {
-				neighbors, err = knn(ctx, tx, scope.DatasetID, query, size,
-					" AND chunk_id IN (SELECT chunks.id FROM chunks"+recallJoins+" WHERE "+filter.where+")", filter.args...)
+				neighbors, err = knnCandidates(ctx, tx, scope, query, size, filter)
 				if err != nil {
 					return err
 				}
@@ -209,7 +264,13 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 					lexical = uniqueIDs(append(ids, lexical...))
 				}
 			}
-			return scoreCandidates(ctx, tx, scope.DatasetID, lexical, neighbors, len(query) > 0, part.hits)
+			if err := scoreCandidates(ctx, tx, scope.DatasetID, lexical, neighbors, len(query) > 0, part.hits); err != nil {
+				return err
+			}
+			if len(scopes) == 1 {
+				return readContext(tx, scope, mode == engine.SearchModeHybrid)
+			}
+			return nil
 		})
 	}
 	if mode == engine.SearchModeGraph || len(scopes) <= 1 {
@@ -229,7 +290,6 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 		}
 		group.Wait()
 	}
-	includeSession := req.Filters.IncludeSessionContext && req.Filters.SessionID != "" && mode != engine.SearchModeCode
 	for _, part := range scopes {
 		if part.err != nil {
 			return out, part.err
@@ -239,30 +299,15 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 				candidates[key] = hit
 			}
 		}
+		if len(scopes) == 1 {
+			continue
+		}
 		readGraph := mode == engine.SearchModeHybrid && compiled.Match != "" && selectedSeeds < 10
 		if !readGraph && !includeSession {
 			continue
 		}
 		err := e.store.WithReadTx(ctx, func(tx *sql.Tx) error {
-			if readGraph {
-				if _, err := queryGraph(tx, part.scope); err != nil {
-					return err
-				}
-			}
-			if includeSession {
-				guidance, err := sessionGuidance(ctx, tx, part.scope, req.Filters.SessionID)
-				if err != nil {
-					return err
-				}
-				if guidance != "" {
-					if out.GraphContext == nil {
-						out.GraphContext = &engine.GraphSearchContext{}
-					}
-					out.GraphContext.SessionGuidance = guidance
-					includeSession = false
-				}
-			}
-			return nil
+			return readContext(tx, part.scope, readGraph)
 		})
 		if err != nil {
 			return out, err
@@ -287,33 +332,38 @@ type lexicalCandidate struct {
 }
 
 func ftsCandidates(ctx context.Context, tx *sql.Tx, q CompiledFTSQuery, scope recallScope, limit int) ([]int64, error) {
-	args := append([]any{q.Match}, scope.args...)
-	rows, err := tx.QueryContext(ctx, `SELECT chunks.id,bm25(chunks_fts,8,1,0,0),chunks.fts_tokens,chunks.exact_tokens,chunks.text,chunks.title,chunks.heading_path
- FROM chunks_fts JOIN chunks ON chunks.id=chunks_fts.rowid`+recallJoins+
-		" WHERE chunks_fts MATCH ? AND "+scope.where+" ORDER BY bm25(chunks_fts,8,1,0,0),chunks.id LIMIT ?", append(args, limit)...)
+	matches, err := readFTSCandidates(ctx, tx, q.Match, scope, limit)
 	if err != nil {
 		return nil, err
 	}
-	matches, err := collectRows(rows, func(rows *sql.Rows) (lexicalCandidate, error) {
-		var c lexicalCandidate
-		err := rows.Scan(&c.id, &c.score, &c.terms, &c.exact, &c.text, &c.title, &c.heading)
-		return c, err
-	})
-	if err != nil {
-		return nil, err
+	if len(matches) == 0 && q.FallbackMatch != "" {
+		matches, err = readFTSCandidates(ctx, tx, q.FallbackMatch, scope, limit)
+		if err != nil {
+			return nil, err
+		}
+		q.Terms = q.FallbackTerms
+		q.Proximity = nil
 	}
+	padTerms := func(terms []string) []string {
+		padded := make([]string, len(terms))
+		for i, term := range terms {
+			padded[i] = " " + term + " "
+		}
+		return padded
+	}
+	terms, exactTerms := padTerms(q.Terms), padTerms(q.ExactTerms)
 	for i := range matches {
 		c := &matches[i]
 		words := " " + c.terms + " "
 		exact := " " + c.exact + " "
 		gain := 0.0
-		for _, term := range q.Terms {
-			if strings.Contains(words, " "+term+" ") {
+		for _, term := range terms {
+			if strings.Contains(words, term) {
 				gain += 1 / float64(len(q.Terms))
 			}
 		}
-		for _, term := range q.ExactTerms {
-			if strings.Contains(exact, " "+term+" ") {
+		for _, term := range exactTerms {
+			if strings.Contains(exact, term) {
 				gain += 2
 			}
 		}
@@ -330,6 +380,92 @@ func ftsCandidates(ctx context.Context, tx *sql.Tx, q CompiledFTSQuery, scope re
 		ids[i] = c.id
 	}
 	return ids, nil
+}
+
+func readFTSCandidates(ctx context.Context, tx *sql.Tx, match string, scope recallScope, limit int) ([]lexicalCandidate, error) {
+	fetchK := limit
+	if scope.hasOptionalFilters {
+		fetchK = min(max(limit*4, 128), 512)
+	}
+	type rankedRow struct {
+		id    int64
+		score float64
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT rowid, bm25(chunks_fts,8,1,0,0) AS score
+ FROM chunks_fts
+ WHERE chunks_fts MATCH ?
+ ORDER BY score, rowid
+ LIMIT ?`, match, fetchK)
+	if err != nil {
+		return nil, err
+	}
+	ranked, err := collectRows(rows, func(rows *sql.Rows) (rankedRow, error) {
+		var item rankedRow
+		err := rows.Scan(&item.id, &item.score)
+		return item, err
+	})
+	if err != nil || len(ranked) == 0 {
+		return nil, err
+	}
+
+	ids := make([]int64, len(ranked))
+	for i, item := range ranked {
+		ids[i] = item.id
+	}
+	rows, err = tx.QueryContext(ctx, `SELECT chunks.id, chunks.fts_tokens, chunks.exact_tokens, chunks.text, chunks.title, chunks.heading_path
+ FROM chunks`+recallJoins+`
+ WHERE chunks.id IN (SELECT value FROM json_each(?)) AND `+scope.where, append([]any{jsonList(ids)}, scope.args...)...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	byID := make(map[int64]lexicalCandidate, len(ranked))
+	for rows.Next() {
+		var c lexicalCandidate
+		if err := rows.Scan(&c.id, &c.terms, &c.exact, &c.text, &c.title, &c.heading); err != nil {
+			return nil, err
+		}
+		byID[c.id] = c
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	matches := make([]lexicalCandidate, 0, min(limit, len(byID)))
+	for _, item := range ranked {
+		c, ok := byID[item.id]
+		if !ok {
+			continue
+		}
+		c.score = item.score
+		matches = append(matches, c)
+		if len(matches) == limit {
+			return matches, nil
+		}
+	}
+	if len(ranked) < fetchK {
+		return matches, nil
+	}
+
+	// FTS matches beyond the cap may still satisfy the scope.
+	args := append(append([]any{match}, scope.args...), limit)
+	rows, err = tx.QueryContext(ctx, `WITH top AS MATERIALIZED (
+ SELECT chunks.id, bm25(chunks_fts,8,1,0,0) AS score
+ FROM chunks_fts JOIN chunks ON chunks.id=chunks_fts.rowid`+recallJoins+`
+ WHERE chunks_fts MATCH ? AND `+scope.where+`
+ ORDER BY score, chunks.id LIMIT ?
+ )
+ SELECT c.id, top.score, c.fts_tokens, c.exact_tokens, c.text, c.title, c.heading_path
+ FROM top JOIN chunks c ON c.id=top.id
+ ORDER BY top.score, c.id`, args...)
+	if err != nil {
+		return nil, err
+	}
+	return collectRows(rows, func(rows *sql.Rows) (lexicalCandidate, error) {
+		var c lexicalCandidate
+		err := rows.Scan(&c.id, &c.score, &c.terms, &c.exact, &c.text, &c.title, &c.heading)
+		return c, err
+	})
 }
 
 func nearbyTerms(indexed string, pairs [][2]string) float64 {

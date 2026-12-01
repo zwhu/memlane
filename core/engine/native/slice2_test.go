@@ -246,11 +246,27 @@ func TestExtractCommitReplayAndLiveArrival(t *testing.T) {
 
 func TestExtractFallbackClosureAndOutcomes(t *testing.T) {
 	var id string
+	var mu sync.Mutex
 	var schemas []string
+	resetSchemas := func() {
+		mu.Lock()
+		defer mu.Unlock()
+		schemas = nil
+	}
+	readSchemas := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(schemas)
+	}
 	fail := false
 	var rejection error
 	cfg := Config{StorePath: t.TempDir(), Completer: completionFunc(func(_ context.Context, r CompletionRequest) (string, error) {
+		if r.SchemaName == "ConflictReview" {
+			return `{"reviewed":[],"supersessions":[]}`, nil
+		}
+		mu.Lock()
 		schemas = append(schemas, r.SchemaName)
+		mu.Unlock()
 		switch r.SchemaName {
 		case "CodingDistillAndGraph":
 			if rejection != nil {
@@ -275,17 +291,17 @@ func TestExtractFallbackClosureAndOutcomes(t *testing.T) {
 	reply, err := e.Extract(ctx, extractionRequest("semantic", id))
 	var schema *schemaError
 	if !errors.As(err, &schema) || schema.code != "lesson_source_invalid" || reply.OK ||
-		outcome(t, e, id) != "pending" || !slices.Equal(schemas, []string{"CodingDistillAndGraph"}) {
-		t.Fatal(reply, err, schemas)
+		outcome(t, e, id) != "pending" || !slices.Equal(readSchemas(), []string{"CodingDistillAndGraph"}) {
+		t.Fatal(reply, err, readSchemas())
 	}
 
-	schemas = nil
+	resetSchemas()
 	rejection = &engine.EngineError{Code: "codex_schema_unsupported"}
 	good, err := e.Extract(ctx, extractionRequest("fallback", id))
 	must(t, err)
 	allSchemas := []string{"CodingDistillAndGraph", "CodingDistillOnly", "GraphExtraction"}
-	if !good.OK || len(good.TouchedDocIDs) != 1 || !slices.Equal(schemas, allSchemas) {
-		t.Fatal(good, schemas)
+	if !good.OK || len(good.TouchedDocIDs) != 1 || !slices.Equal(readSchemas(), allSchemas) {
+		t.Fatal(good, readSchemas())
 	}
 	var count int
 	must(t, e.store.Reader().QueryRow("SELECT count(*) FROM documents WHERE kind='memory'").Scan(&count))
@@ -321,12 +337,12 @@ func TestExtractFallbackClosureAndOutcomes(t *testing.T) {
 	id = qaCapture(t, e, "retry", "")
 	rejection = &schemaError{"completion_schema_unsupported"}
 	fail = true
-	schemas = nil
+	resetSchemas()
 	req := extractionRequest("same-retry-id", id)
 	reply, err = e.Extract(ctx, req)
 	if !errors.As(err, &schema) || schema.code != "graph_endpoint_invalid" || reply.OK ||
-		outcome(t, e, id) != "pending" || !slices.Equal(schemas, allSchemas) {
-		t.Fatal(reply, err, schemas)
+		outcome(t, e, id) != "pending" || !slices.Equal(readSchemas(), allSchemas) {
+		t.Fatal(reply, err, readSchemas())
 	}
 	must(t, e.store.Reader().QueryRow("SELECT count(*) FROM documents WHERE kind='memory'").Scan(&count))
 	if count != 0 {
@@ -341,12 +357,12 @@ func TestExtractFallbackClosureAndOutcomes(t *testing.T) {
 			req = extractionRequest(attempt, qaCapture(t, e, "another-session", ""))
 			id = req.ExpectedEntryIDs[0]
 		}
-		schemas = nil
+		resetSchemas()
 		good, err = e.Extract(ctx, req)
 		must(t, err)
 		must(t, e.store.Reader().QueryRow("SELECT llm_calls FROM extract_attempts WHERE attempt_id=?", attempt).Scan(&count))
-		if !good.OK || count != 2 || !slices.Equal(schemas, allSchemas[1:]) {
-			t.Fatal(attempt, good, count, schemas)
+		if !good.OK || count != 2 || !slices.Equal(readSchemas(), allSchemas[1:]) {
+			t.Fatal(attempt, good, count, readSchemas())
 		}
 	}
 }
@@ -1703,5 +1719,37 @@ func TestHTTPCompleterPreservesNamespacedModelsAcrossProbeAndComplete(t *testing
 				t.Fatal(models)
 			}
 		})
+	}
+}
+
+func TestTurnHeaderPreservesLongAuditAnswerAndHeadTailClips(t *testing.T) {
+	const opening = "审计范围"
+	const conclusion = "结论：尚未修复"
+	answerOfSize := func(size int) string {
+		return opening + strings.Repeat("证", size-utf8.RuneCountInString(opening+conclusion)) + conclusion
+	}
+	answer := answerOfSize(5000)
+	header := turnHeader(Turn{Request: "Review", FinalAnswer: answer})
+	if !strings.Contains(header, "\nAssistant: "+answer+"\n") {
+		t.Fatal("5,000-rune answer was modified")
+	}
+
+	header = turnHeader(Turn{Request: answerOfSize(10000), FinalAnswer: answerOfSize(10000)})
+	question, answer, ok := strings.Cut(strings.TrimPrefix(header, "User: "), "\nAssistant: ")
+	if !ok {
+		t.Fatal("missing assistant header")
+	}
+	for _, block := range []struct {
+		name, text string
+		limit      int
+	}{
+		{"question", question, MaxQAQuestionRunes},
+		{"answer", strings.TrimSuffix(answer, "\n"), MaxQAAnswerRunes},
+	} {
+		if !utf8.ValidString(block.text) || utf8.RuneCountInString(block.text) != block.limit ||
+			!strings.HasPrefix(block.text, opening) || !strings.HasSuffix(block.text, conclusion) ||
+			!strings.Contains(block.text, "\n...[truncated]...\n") {
+			t.Errorf("%s did not preserve both ends within its rune budget", block.name)
+		}
 	}
 }

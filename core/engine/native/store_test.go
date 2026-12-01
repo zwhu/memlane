@@ -38,11 +38,16 @@ func TestNativeOpenStoreRejectsSymlinkParentWithoutWrites(t *testing.T) {
 	targetDir := t.TempDir()
 	linkDir := filepath.Join(t.TempDir(), "link")
 	must(t, os.Symlink(targetDir, linkDir))
-	sentinel := filepath.Join(targetDir, "memory.sqlite3")
-	must(t, os.WriteFile(sentinel, []byte("untouched"), 0o644))
-	must(t, os.Chmod(sentinel, 0o644))
-	for _, name := range []string{"memory.sqlite3", filepath.Join("sub", "memory.sqlite3")} {
-		path := filepath.Join(linkDir, name)
+	existingSub := filepath.Join(targetDir, "existing")
+	must(t, os.Mkdir(existingSub, 0o700))
+	const name = "memory.sqlite3"
+	for _, dir := range []string{targetDir, existingSub} {
+		sentinel := filepath.Join(dir, name)
+		must(t, os.WriteFile(sentinel, []byte("untouched"), 0o644))
+		must(t, os.Chmod(sentinel, 0o644))
+	}
+	for _, dir := range []string{linkDir, filepath.Join(linkDir, "sub"), filepath.Join(linkDir, "existing")} {
+		path := filepath.Join(dir, name)
 		store, err := OpenStore(t.Context(), path, 1)
 		if store != nil {
 			store.Close()
@@ -51,16 +56,23 @@ func TestNativeOpenStoreRejectsSymlinkParentWithoutWrites(t *testing.T) {
 			t.Errorf("OpenStore(%q) = %v, want ELOOP", path, err)
 		}
 	}
-	entries, err := os.ReadDir(targetDir)
-	must(t, err)
-	if len(entries) != 1 {
-		t.Errorf("unexpected target entries: %v", entries)
-	}
-	info, err := os.Stat(sentinel)
-	must(t, err)
-	data, err := os.ReadFile(sentinel)
-	must(t, err)
-	if info.Mode() != 0o644 || string(data) != "untouched" {
-		t.Errorf("sentinel changed: mode=%v, data=%q", info.Mode(), data)
+	for _, dir := range []string{targetDir, existingSub} {
+		sentinel := filepath.Join(dir, name)
+		entries, err := os.ReadDir(dir)
+		must(t, err)
+		wantCount := 1
+		if dir == targetDir {
+			wantCount++
+		}
+		if len(entries) != wantCount {
+			t.Errorf("unexpected entries in %s: %v", dir, entries)
+		}
+		info, err := os.Stat(sentinel)
+		must(t, err)
+		data, err := os.ReadFile(sentinel)
+		must(t, err)
+		if info.Mode() != 0o644 || string(data) != "untouched" {
+			t.Errorf("%s changed: mode=%v, data=%q", sentinel, info.Mode(), data)
+		}
 	}
 }

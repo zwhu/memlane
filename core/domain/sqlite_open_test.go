@@ -131,17 +131,23 @@ func TestOpenPrivateSQLiteRejectsSymlinkParentWithoutWrites(t *testing.T) {
 	if err := os.Symlink(targetDir, linkDir); err != nil {
 		t.Fatal(err)
 	}
+	existingSub := filepath.Join(targetDir, "existing")
+	if err := os.Mkdir(existingSub, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	files := []string{"database", "memlane.sqlite3"}
-	for _, name := range files {
-		path := filepath.Join(targetDir, name)
-		if err := os.WriteFile(path, []byte("untouched"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chmod(path, 0o644); err != nil {
-			t.Fatal(err)
+	for _, dir := range []string{targetDir, existingSub} {
+		for _, name := range files {
+			path := filepath.Join(dir, name)
+			if err := os.WriteFile(path, []byte("untouched"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(path, 0o644); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
-	for _, name := range []string{"database", filepath.Join("sub", "database")} {
+	for _, name := range []string{"database", filepath.Join("sub", "database"), filepath.Join("existing", "database")} {
 		path := filepath.Join(linkDir, name)
 		db, err := OpenPrivateSQLite(path)
 		if db != nil {
@@ -151,30 +157,39 @@ func TestOpenPrivateSQLiteRejectsSymlinkParentWithoutWrites(t *testing.T) {
 			t.Errorf("OpenPrivateSQLite(%q) = %v, want ELOOP", path, err)
 		}
 	}
-	store, err := OpenStore(filepath.Join(linkDir, "memlane.sqlite3"))
-	if store != nil {
-		store.Close()
-	}
-	if !errors.Is(err, unix.ELOOP) {
-		t.Errorf("OpenStore = %v, want ELOOP", err)
+	for _, dir := range []string{linkDir, filepath.Join(linkDir, "existing")} {
+		path := filepath.Join(dir, "memlane.sqlite3")
+		store, err := OpenStore(path)
+		if store != nil {
+			store.Close()
+		}
+		if !errors.Is(err, unix.ELOOP) {
+			t.Errorf("OpenStore(%q) = %v, want ELOOP", path, err)
+		}
 	}
 
-	entries, err := os.ReadDir(targetDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(entries) != len(files) {
-		t.Errorf("unexpected target entries: %v", entries)
-	}
-	for _, name := range files {
-		path := filepath.Join(targetDir, name)
-		info, err := os.Stat(path)
+	for _, dir := range []string{targetDir, existingSub} {
+		entries, err := os.ReadDir(dir)
 		if err != nil {
 			t.Fatal(err)
 		}
-		data, err := os.ReadFile(path)
-		if err != nil || info.Mode() != 0o644 || string(data) != "untouched" {
-			t.Errorf("%s changed: mode=%v, data=%q, err=%v", name, info.Mode(), data, err)
+		wantCount := len(files)
+		if dir == targetDir {
+			wantCount++
+		}
+		if len(entries) != wantCount {
+			t.Errorf("unexpected entries in %s: %v", dir, entries)
+		}
+		for _, name := range files {
+			path := filepath.Join(dir, name)
+			info, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(path)
+			if err != nil || info.Mode() != 0o644 || string(data) != "untouched" {
+				t.Errorf("%s changed: mode=%v, data=%q, err=%v", path, info.Mode(), data, err)
+			}
 		}
 	}
 }

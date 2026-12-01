@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -39,7 +40,7 @@ func OpenStore(ctx context.Context, path string, maxReadConns int) (Store, error
 	if err != nil {
 		return nil, err
 	}
-	dsn := (&url.URL{Scheme: "file", Path: path}).String() + "?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=journal_size_limit(4194304)"
+	dsn := (&url.URL{Scheme: "file", Path: path}).String() + "?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=journal_size_limit(4194304)&_pragma=cache_size(-8192)&_pragma=temp_store(MEMORY)"
 	writer, err := sql.Open("sqlite", dsn+"&_txlock=immediate")
 	if err != nil {
 		return nil, err
@@ -109,22 +110,68 @@ func pingSQLiteContext(ctx context.Context, db *sql.DB) error {
 
 const sqliteDirFlags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC
 
-func openDirNoFollow(dir string) (int, unix.Stat_t, error) {
-	dir = filepath.Clean(dir)
-	if runtime.GOOS == "darwin" && (dir == "/tmp" || dir == "/var" || dir == "/etc") {
-		if resolved, err := filepath.EvalSymlinks(dir); err == nil && resolved == "/private"+dir {
-			dir = resolved
+func normalizeDarwinRootPrefix(dir string) string {
+	if runtime.GOOS == "darwin" {
+		for _, prefix := range []string{"/tmp", "/var", "/etc"} {
+			if dir == prefix || strings.HasPrefix(dir, prefix+"/") {
+				if resolved, err := filepath.EvalSymlinks(prefix); err == nil && resolved == "/private"+prefix {
+					return "/private" + dir
+				}
+			}
 		}
 	}
-	fd, err := unix.Open(dir, sqliteDirFlags, 0)
+	return dir
+}
+
+func openChildDirNoFollow(parentFD int, name string) (int, error) {
+	fd, err := unix.Openat(parentFD, name, sqliteDirFlags, 0)
 	if errors.Is(err, unix.ENOTDIR) {
-		// O_DIRECTORY can report ENOTDIR instead of ELOOP for a symlink.
-		var st unix.Stat_t
-		if unix.Lstat(dir, &st) == nil && st.Mode&unix.S_IFMT == unix.S_IFLNK {
+		var entry unix.Stat_t
+		if unix.Fstatat(parentFD, name, &entry, unix.AT_SYMLINK_NOFOLLOW) == nil && entry.Mode&unix.S_IFMT == unix.S_IFLNK {
 			err = unix.ELOOP
 		}
 	}
-	return statSQLiteDir(fd, err)
+	return fd, err
+}
+
+func walkSQLiteDir(dir string, create bool) (int, unix.Stat_t, error) {
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return -1, unix.Stat_t{}, err
+	}
+	absDir = normalizeDarwinRootPrefix(filepath.Clean(absDir))
+	curFD, err := unix.Open("/", sqliteDirFlags, 0)
+	if err != nil {
+		return -1, unix.Stat_t{}, err
+	}
+	for _, seg := range strings.Split(strings.TrimPrefix(absDir, "/"), "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		nextFD, err := openChildDirNoFollow(curFD, seg)
+		if create && errors.Is(err, unix.ENOENT) {
+			if mkErr := unix.Mkdirat(curFD, seg, 0o700); mkErr != nil && !errors.Is(mkErr, unix.EEXIST) {
+				_ = unix.Close(curFD)
+				return -1, unix.Stat_t{}, mkErr
+			}
+			nextFD, err = openChildDirNoFollow(curFD, seg)
+		}
+		if err != nil {
+			_ = unix.Close(curFD)
+			return -1, unix.Stat_t{}, err
+		}
+		_ = unix.Close(curFD)
+		curFD = nextFD
+	}
+	return statSQLiteDir(curFD, nil)
+}
+
+func openDirNoFollow(dir string) (int, unix.Stat_t, error) {
+	return walkSQLiteDir(dir, false)
+}
+
+func ensureSQLiteDir(dir string) (int, unix.Stat_t, error) {
+	return walkSQLiteDir(dir, true)
 }
 
 func statSQLiteDir(fd int, err error) (int, unix.Stat_t, error) {
@@ -136,32 +183,6 @@ func statSQLiteDir(fd int, err error) (int, unix.Stat_t, error) {
 		return -1, unix.Stat_t{}, errors.Join(err, unix.Close(fd))
 	}
 	return fd, st, nil
-}
-
-func ensureSQLiteDir(dir string) (int, unix.Stat_t, error) {
-	dir = filepath.Clean(dir)
-	fd, st, err := openDirNoFollow(dir)
-	parent := filepath.Dir(dir)
-	if !errors.Is(err, unix.ENOENT) || parent == dir {
-		return fd, st, err
-	}
-	parentFD, _, err := ensureSQLiteDir(parent)
-	if err != nil {
-		return -1, unix.Stat_t{}, err
-	}
-	defer unix.Close(parentFD)
-	base := filepath.Base(dir)
-	if err := unix.Mkdirat(parentFD, base, 0o700); err != nil && !errors.Is(err, unix.EEXIST) {
-		return -1, unix.Stat_t{}, err
-	}
-	fd, err = unix.Openat(parentFD, base, sqliteDirFlags, 0)
-	if errors.Is(err, unix.ENOTDIR) {
-		var entry unix.Stat_t
-		if unix.Fstatat(parentFD, base, &entry, unix.AT_SYMLINK_NOFOLLOW) == nil && entry.Mode&unix.S_IFMT == unix.S_IFLNK {
-			err = unix.ELOOP
-		}
-	}
-	return statSQLiteDir(fd, err)
 }
 
 func prepareSQLiteFiles(dirFD int, path string) (_ unix.Stat_t, err error) {
