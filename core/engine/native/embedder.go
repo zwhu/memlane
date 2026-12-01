@@ -1,0 +1,214 @@
+package native
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+)
+
+type HTTPEmbedder struct {
+	config EmbeddingConfig
+	client *http.Client
+}
+
+var _ Embedder = (*HTTPEmbedder)(nil)
+
+func NewHTTPEmbedder(cfg EmbeddingConfig) *HTTPEmbedder {
+	if cfg.Timeout <= 0 {
+		cfg.Timeout = 30 * time.Second
+	}
+	return &HTTPEmbedder{config: cfg, client: &http.Client{Timeout: cfg.Timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+}
+func (e *HTTPEmbedder) Info() EmbeddingSpaceInfo {
+	c := e.config
+	info := EmbeddingSpaceInfo{Provider: c.Provider, Model: c.Model, Dims: c.Dims, MRLSupported: c.MRLSupported, Egress: EmbeddingEgressDisabled}
+	if c.BaseURL == "" || c.Model == "" {
+		return info
+	}
+	endpoint, err := url.Parse(c.BaseURL)
+	if err != nil {
+		return info
+	}
+	info.Egress = EmbeddingEgressRemote
+	host := endpoint.Hostname()
+	if strings.EqualFold(host, "localhost") || net.ParseIP(host).IsLoopback() {
+		info.Egress = EmbeddingEgressLocal
+	}
+	if info.Provider == "" {
+		info.Provider = strings.TrimRight(c.BaseURL, "/")
+	}
+	return info
+}
+func (e *HTTPEmbedder) Embed(ctx context.Context, texts []string) ([][]float32, error) {
+	c := e.config
+	if c.BaseURL == "" || c.Model == "" {
+		return nil, ErrEmbedderUnavailable
+	}
+	if len(texts) == 0 {
+		return [][]float32{}, nil
+	}
+	endpoint, err := url.Parse(c.BaseURL)
+	if err != nil || endpoint.Host == "" || (endpoint.Scheme != "http" && endpoint.Scheme != "https") || endpoint.User != nil {
+		return nil, errors.New("invalid embedding endpoint")
+	}
+	endpoint.Path = strings.TrimRight(endpoint.Path, "/")
+	if endpoint.Path == "" {
+		endpoint.Path = "/v1"
+	}
+	if !strings.HasSuffix(endpoint.Path, "/embeddings") {
+		endpoint.Path += "/embeddings"
+	}
+	key := c.APIKey
+	if key == "" && c.APIKeyFile != "" {
+		body, err := os.ReadFile(c.APIKeyFile)
+		if err != nil {
+			return nil, err
+		}
+		key = strings.TrimSpace(string(body))
+	}
+	body, err := json.Marshal(struct {
+		Model string   `json:"model"`
+		Input []string `json:"input"`
+	}{c.Model, texts})
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.String(), bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
+	resp, err := e.client.Do(req)
+	if err != nil {
+		return nil, embeddingTransportError(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 500 && resp.StatusCode < 600 {
+		return nil, fmt.Errorf("%w: HTTP %d", ErrEmbedderUnavailable, resp.StatusCode)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("embeddings HTTP %d", resp.StatusCode)
+	}
+	var reply struct {
+		Model string `json:"model"`
+		Data  []struct {
+			Index  *int       `json:"index"`
+			Vector []*float32 `json:"embedding"`
+		} `json:"data"`
+	}
+	decoder := json.NewDecoder(io.LimitReader(resp.Body, 64<<20))
+	if err := decoder.Decode(&reply); err != nil {
+		return nil, embeddingTransportError(err)
+	}
+	var trailing json.RawMessage
+	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+		if err != nil {
+			return nil, embeddingTransportError(err)
+		}
+		return nil, errors.New("unexpected trailing embeddings response")
+	}
+	if reply.Model != c.Model {
+		return nil, errors.New("embedding model mismatch")
+	}
+	if len(reply.Data) != len(texts) {
+		return nil, errors.New("embedding count mismatch")
+	}
+	vectors := make([][]float32, len(texts))
+	for _, item := range reply.Data {
+		if item.Index == nil || *item.Index < 0 || *item.Index >= len(texts) || vectors[*item.Index] != nil {
+			return nil, errors.New("invalid embedding index")
+		}
+		vector := make([]float32, len(item.Vector))
+		for i, value := range item.Vector {
+			if value == nil {
+				return nil, errors.New("null embedding element")
+			}
+			vector[i] = *value
+		}
+		vectors[*item.Index] = vector
+	}
+	return validateEmbeddings(vectors, len(texts), e.Info())
+}
+
+func embeddingTransportError(err error) error {
+	var op *net.OpError
+	var dns *net.DNSError
+	var network net.Error
+	if errors.Is(err, context.DeadlineExceeded) || errors.As(err, &op) || errors.As(err, &dns) || errors.As(err, &network) && network.Timeout() {
+		return fmt.Errorf("%w: %w", ErrEmbedderUnavailable, err)
+	}
+	return err
+}
+
+func vectorNorm(vector []float32) (float64, error) {
+	var norm float64
+	for _, value := range vector {
+		f := float64(value)
+		if math.IsInf(f, 0) || math.IsNaN(f) {
+			return 0, errors.New("non-finite embedding element")
+		}
+		norm += f * f
+	}
+	norm = math.Sqrt(norm)
+	if norm <= 1e-9 {
+		return 0, errors.New("zero-norm embedding")
+	}
+	return norm, nil
+}
+
+func validateEmbeddings(vectors [][]float32, count int, info EmbeddingSpaceInfo) ([][]float32, error) {
+	if len(vectors) != count {
+		return nil, errors.New("embedding count mismatch")
+	}
+	if count == 0 {
+		return vectors, nil
+	}
+	originalDims := len(vectors[0])
+	for _, vector := range vectors {
+		if len(vector) != originalDims {
+			return nil, errors.New("inconsistent embedding dimensions")
+		}
+		if _, err := vectorNorm(vector); err != nil {
+			return nil, err
+		}
+	}
+	dims := originalDims
+	if info.Dims > 0 && info.Dims != dims {
+		if !info.MRLSupported || info.Dims > dims {
+			return nil, errors.New("embedding dimension mismatch")
+		}
+		dims = info.Dims
+	}
+	if _, err := vecTable(dims); err != nil {
+		return nil, err
+	}
+	if dims == originalDims {
+		return vectors, nil
+	}
+	out := make([][]float32, len(vectors))
+	for i, vector := range vectors {
+		clipped := vector[:dims]
+		norm, err := vectorNorm(clipped)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = make([]float32, dims)
+		for j, value := range clipped {
+			out[i][j] = float32(float64(value) / norm)
+		}
+	}
+	return out, nil
+}

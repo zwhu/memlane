@@ -1,0 +1,339 @@
+package native
+
+import (
+	"context"
+	"database/sql"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"math"
+	"strconv"
+
+	"github.com/zwhu/memlane/core/engine"
+)
+
+func vecTable(dims int) (string, error) {
+	if dims < 1 || dims > 8192 {
+		return "", fmt.Errorf("%w: embedding dimension %d", engine.ErrInvalidArgument, dims)
+	}
+	return "chunks_vec_" + strconv.Itoa(dims), nil
+}
+func ensureVecTable(ctx context.Context, tx *sql.Tx, dims int) (string, error) {
+	table, err := vecTable(dims)
+	if err != nil {
+		return "", err
+	}
+	_, err = tx.ExecContext(ctx, fmt.Sprintf("CREATE VIRTUAL TABLE IF NOT EXISTS %s USING vec0(dataset_id text partition key, chunk_id integer primary key, kind text, embedding float[%d])", table, dims))
+	return table, err
+}
+func vectorBytes(vector []float32) []byte {
+	bytes := make([]byte, 4*len(vector))
+	for i, f := range vector {
+		binary.LittleEndian.PutUint32(bytes[4*i:], math.Float32bits(f))
+	}
+	return bytes
+}
+
+func (chunkRepo) putEmbedding(ctx context.Context, tx *sql.Tx, c ChunkRecord, space string, vector []float32) error {
+	table, err := vecTable(len(vector))
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE chunk_id=?", c.ID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "INSERT INTO "+table+"(chunk_id,dataset_id,kind,embedding) VALUES(?,?,?,?)", c.ID, c.DatasetID, c.Kind, vectorBytes(vector)); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO chunk_embeddings(space_id,chunk_id,dataset_id,content_hash,embedded_at) VALUES(?,?,?,?,?)
+ ON CONFLICT(space_id,chunk_id) DO UPDATE SET content_hash=excluded.content_hash, embedded_at=excluded.embedded_at`, space, c.ID, c.DatasetID, c.ContentHash, nowText()); err != nil {
+		return err
+	}
+	return chunkRepo{}.setVectorState(ctx, tx, c, VectorStateIndexed, "")
+}
+
+func (chunkRepo) setVectorState(ctx context.Context, tx *sql.Tx, c ChunkRecord, state VectorState, message string) error {
+	_, err := tx.ExecContext(ctx, "UPDATE chunks SET vector_state=?,vector_error=? WHERE dataset_id=? AND id=? AND content_hash=?", state, message, c.DatasetID, c.ID, c.ContentHash)
+	return err
+}
+
+func (chunkRepo) clearDatasetVectors(ctx context.Context, tx *sql.Tx, ds string) error {
+	tables, err := vecTables(ctx, tx)
+	if err != nil {
+		return err
+	}
+	for _, table := range tables {
+		// vec0 optimizes deletion by primary key. Read the partition first.
+		rows, err := tx.QueryContext(ctx, "SELECT chunk_id FROM "+table+" WHERE dataset_id=?", ds)
+		if err != nil {
+			return err
+		}
+		ids, err := collectRows(rows, func(rows *sql.Rows) (int64, error) { var id int64; err := rows.Scan(&id); return id, err })
+		if err != nil {
+			return err
+		}
+		for _, id := range ids {
+			if _, err := tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE chunk_id=?", id); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM chunk_embeddings WHERE dataset_id=?", ds); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, "UPDATE chunks SET vector_state='stale', vector_error='' WHERE dataset_id=?", ds)
+	return err
+}
+
+type datasetSpace struct {
+	Active, Building string
+	Info             EmbeddingSpaceInfo
+}
+
+func readDatasetSpace(ctx context.Context, tx *sql.Tx, ds string) (datasetSpace, error) {
+	var state datasetSpace
+	err := tx.QueryRowContext(ctx, `SELECT coalesce(active_space_id,''),coalesce(building_space_id,'') FROM dataset_embedding_state WHERE dataset_id=?`, ds).Scan(&state.Active, &state.Building)
+	if isMissing(err) {
+		err = nil
+	}
+	return state, err
+}
+
+func activeDatasetSpace(ctx context.Context, tx *sql.Tx, ds string) (EmbeddingSpaceInfo, error) {
+	var info EmbeddingSpaceInfo
+	err := tx.QueryRowContext(ctx, `SELECT e.id,e.provider,e.model,e.dims,e.mrl_supported FROM dataset_embedding_state s
+ JOIN embedding_spaces e ON e.id=s.active_space_id WHERE s.dataset_id=? AND s.backfill_state='ready'`, ds).
+		Scan(&info.ID, &info.Provider, &info.Model, &info.Dims, &info.MRLSupported)
+	if isMissing(err) {
+		err = nil
+	}
+	return info, err
+}
+
+func ensureSpaceTx(ctx context.Context, tx *sql.Tx, ds string, info EmbeddingSpaceInfo) (datasetSpace, error) {
+	var state datasetSpace
+	if err := requireDataset(ctx, tx, ds); err != nil {
+		return state, err
+	}
+	if _, err := ensureVecTable(ctx, tx, info.Dims); err != nil {
+		return state, err
+	}
+	if info.ID == "" {
+		info.ID = contentHash(jsonList([]string{info.Provider, info.Model, strconv.Itoa(info.Dims)}))
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO embedding_spaces(id,provider,model,dims,mrl_supported,created_at) VALUES(?,?,?,?,?,?) ON CONFLICT(provider,model,dims) DO NOTHING`, info.ID, info.Provider, info.Model, info.Dims, info.MRLSupported, nowText()); err != nil {
+		return state, err
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT id,mrl_supported FROM embedding_spaces WHERE provider=? AND model=? AND dims=?`, info.Provider, info.Model, info.Dims).Scan(&info.ID, &info.MRLSupported); err != nil {
+		return state, err
+	}
+	state, err := readDatasetSpace(ctx, tx, ds)
+	if err != nil {
+		return state, err
+	}
+	state.Info = info
+	if state.Active == info.ID || state.Building == info.ID {
+		return state, nil
+	}
+	if err := (chunkRepo{}).clearDatasetVectors(ctx, tx, ds); err != nil {
+		return state, err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO dataset_embedding_state(dataset_id,building_space_id,backfill_state,updated_at) VALUES(?,?,'building',?)
+ ON CONFLICT(dataset_id) DO UPDATE SET active_space_id=NULL,building_space_id=excluded.building_space_id,backfill_state='building',last_error='',updated_at=excluded.updated_at`, ds, info.ID, nowText())
+	state.Active, state.Building = "", info.ID
+	return state, err
+}
+
+func (e *Engine) EnsureDatasetSpace(ctx context.Context, datasetID string, info EmbeddingSpaceInfo) error {
+	end, err := e.begin()
+	if err != nil {
+		return err
+	}
+	defer end()
+	return e.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		_, err := ensureSpaceTx(ctx, tx, datasetID, info)
+		return err
+	})
+}
+func (e *Engine) SwitchDatasetEmbeddingSpace(ctx context.Context, datasetID string, info EmbeddingSpaceInfo) error {
+	return e.EnsureDatasetSpace(ctx, datasetID, info)
+}
+
+const activeChunkSQL = `(chunks.raw_entry_id IS NOT NULL OR EXISTS(SELECT 1 FROM documents d WHERE d.id=chunks.document_id AND d.lifecycle_state='active'))`
+const missingEmbeddingSQL = `NOT EXISTS(SELECT 1 FROM chunk_embeddings ce WHERE ce.space_id=? AND ce.chunk_id=chunks.id AND ce.content_hash=chunks.content_hash)`
+
+func promoteSpace(ctx context.Context, tx *sql.Tx, ds, space string) error {
+	_, err := tx.ExecContext(ctx, `UPDATE dataset_embedding_state SET active_space_id=building_space_id,building_space_id=NULL,backfill_state='ready',last_error='',updated_at=?
+ WHERE dataset_id=? AND building_space_id=? AND NOT EXISTS(SELECT 1 FROM chunks WHERE dataset_id=? AND `+activeChunkSQL+" AND "+missingEmbeddingSQL+")", nowText(), ds, space, ds, space)
+	return err
+}
+
+func matchesEmbedder(provider, model string, info EmbeddingSpaceInfo) bool {
+	return provider == info.Provider && model == info.Model
+}
+
+func readEmbeddingChunks(ctx context.Context, tx *sql.Tx, ds, space, restriction string, args ...any) ([]ChunkRecord, error) {
+	rows, err := tx.QueryContext(ctx, "SELECT id,kind,text,content_hash FROM chunks WHERE dataset_id=? AND "+activeChunkSQL+" AND "+missingEmbeddingSQL+restriction, append([]any{ds, space}, args...)...)
+	if err != nil {
+		return nil, err
+	}
+	return collectRows(rows, func(rows *sql.Rows) (ChunkRecord, error) {
+		c := ChunkRecord{DatasetID: ds}
+		err := rows.Scan(&c.ID, &c.Kind, &c.Text, &c.ContentHash)
+		return c, err
+	})
+}
+
+func (e *Engine) BackfillDatasetEmbeddings(ctx context.Context, ds string, batchSize int) error {
+	end, err := e.begin()
+	if err != nil {
+		return err
+	}
+	defer end()
+	if batchSize <= 0 {
+		batchSize = 64
+	}
+	for {
+		var space EmbeddingSpaceInfo
+		var building bool
+		var chunks []ChunkRecord
+		err := e.store.WithReadTx(ctx, func(tx *sql.Tx) error {
+			if err := requireDataset(ctx, tx, ds); err != nil {
+				return err
+			}
+			err := tx.QueryRowContext(ctx, `SELECT b.id,b.provider,b.model,b.dims,b.mrl_supported,s.backfill_state='building' FROM dataset_embedding_state s
+   JOIN embedding_spaces b ON b.id=COALESCE(s.building_space_id,s.active_space_id) WHERE s.dataset_id=? AND s.backfill_state IN ('building','ready')`, ds).
+				Scan(&space.ID, &space.Provider, &space.Model, &space.Dims, &space.MRLSupported, &building)
+			if isMissing(err) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			chunks, err = readEmbeddingChunks(ctx, tx, ds, space.ID, " ORDER BY id LIMIT ?", batchSize)
+			return err
+		})
+		if err != nil || space.ID == "" {
+			return err
+		}
+		if len(chunks) == 0 {
+			if !building {
+				return nil
+			}
+			if err := e.store.WithWriteTx(ctx, func(tx *sql.Tx) error { return promoteSpace(ctx, tx, ds, space.ID) }); err != nil {
+				return err
+			}
+			// Data may have changed since the preceding read snapshot.
+			continue
+		}
+		if e.embedder == nil {
+			return ErrEmbedderUnavailable
+		}
+		info := e.embedder.Info()
+		if !matchesEmbedder(space.Provider, space.Model, info) || info.Dims > 0 && info.Dims != space.Dims {
+			return engine.ErrConflict
+		}
+		vectors, err := e.embed(ctx, chunks, space)
+		if err != nil {
+			storageErr := e.markEmbeddingFailure(ctx, chunks, err, space.ID)
+			if storageErr != nil {
+				return storageErr
+			}
+			return err
+		}
+		if err := e.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
+			return writeEmbeddings(ctx, tx, chunks, space.ID, vectors)
+		}); err != nil {
+			return err
+		}
+	}
+}
+
+func (e *Engine) embed(ctx context.Context, chunks []ChunkRecord, info EmbeddingSpaceInfo) ([][]float32, error) {
+	texts := make([]string, len(chunks))
+	for i, c := range chunks {
+		texts[i] = c.Text
+	}
+	vectors, err := e.embedder.Embed(ctx, texts)
+	if err != nil {
+		return nil, err
+	}
+	return validateEmbeddings(vectors, len(chunks), info)
+}
+
+func writeEmbeddings(ctx context.Context, tx *sql.Tx, chunks []ChunkRecord, space string, vectors [][]float32) error {
+	ds := chunks[0].DatasetID
+	var active, building string
+	err := tx.QueryRowContext(ctx, `SELECT coalesce(active_space_id,''),coalesce(building_space_id,'') FROM dataset_embedding_state WHERE dataset_id=?`, ds).Scan(&active, &building)
+	if isMissing(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if active != space && building != space {
+		return nil
+	}
+	for i, c := range chunks {
+		var kind ChunkKind
+		err := tx.QueryRowContext(ctx, "SELECT kind FROM chunks WHERE id=? AND dataset_id=? AND content_hash=? AND text=? AND "+activeChunkSQL, c.ID, ds, c.ContentHash, c.Text).Scan(&kind)
+		if isMissing(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		c.Kind = kind
+		if err := (chunkRepo{}).putEmbedding(ctx, tx, c, space, vectors[i]); err != nil {
+			return err
+		}
+	}
+	return promoteSpace(ctx, tx, ds, space)
+}
+
+func (e *Engine) markEmbeddingFailure(ctx context.Context, chunks []ChunkRecord, cause error, space string) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	state := VectorStateEmbedFailed
+	if errors.Is(cause, ErrEmbedderUnavailable) {
+		state = VectorStateEmbedUnavailable
+	}
+	return e.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		if space != "" {
+			result, err := tx.ExecContext(ctx, `UPDATE dataset_embedding_state SET last_error=?,updated_at=? WHERE dataset_id=? AND (active_space_id=? OR building_space_id=?)`, cause.Error(), nowText(), chunks[0].DatasetID, space, space)
+			if err != nil {
+				return err
+			}
+			n, err := result.RowsAffected()
+			if err != nil || n == 0 {
+				return err
+			}
+		}
+		for _, c := range chunks {
+			var indexed bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM chunk_embeddings WHERE chunk_id=? AND content_hash=?)`, c.ID, c.ContentHash).Scan(&indexed); err != nil {
+				return err
+			}
+			if indexed {
+				continue
+			}
+			if err := (chunkRepo{}).setVectorState(ctx, tx, c, state, cause.Error()); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func knn(ctx context.Context, tx *sql.Tx, ds string, vector []float32, k int, restriction string, args ...any) ([]int64, error) {
+	table, err := vecTable(len(vector))
+	if err != nil {
+		return nil, err
+	}
+	rows, err := tx.QueryContext(ctx, "WITH nearest AS MATERIALIZED (SELECT chunk_id,distance FROM "+table+" WHERE dataset_id=? AND embedding MATCH ? AND k=?"+restriction+" ORDER BY distance) SELECT chunk_id FROM nearest ORDER BY distance,chunk_id", append([]any{ds, vectorBytes(vector), k}, args...)...)
+	if err != nil {
+		return nil, err
+	}
+	return collectRows(rows, func(rows *sql.Rows) (int64, error) { var id int64; err := rows.Scan(&id); return id, err })
+}
