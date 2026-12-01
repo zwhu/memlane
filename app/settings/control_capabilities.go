@@ -36,12 +36,12 @@ func (f *controlFeatures) UnmarshalJSON(raw []byte) error {
 }
 
 type ControlEngineCapabilities struct {
-	ToolGraph      bool     `json:"tool_graph"`
+	ToolGraph      *bool    `json:"tool_graph,omitempty"`
 	LanguageEgress bool     `json:"language_egress"`
 	ModelHandoff   bool     `json:"model_handoff"`
 	HybridRecall   bool     `json:"hybrid_recall,omitempty"`
 	SessionContext bool     `json:"session_context,omitempty"`
-	CodeSearch     bool     `json:"code_search,omitempty"`
+	CodeSearch     *bool    `json:"code_search,omitempty"`
 	FileSync       bool     `json:"file_sync,omitempty"`
 	SearchModes    []string `json:"search_modes,omitempty"`
 }
@@ -56,37 +56,46 @@ type ControlCapabilities struct {
 }
 
 func (caps ControlCapabilities) ToolGraphSupported() bool {
-	if caps.Capabilities == nil {
+	if !caps.EngineReady || caps.Capabilities == nil || caps.Capabilities.ToolGraph == nil {
 		return true
 	}
-	return caps.Capabilities.ToolGraph
+	return *caps.Capabilities.ToolGraph
 }
 
 func (caps ControlCapabilities) CodeSearchSupported() bool {
-	if caps.Capabilities == nil {
+	if !caps.EngineReady || caps.Capabilities == nil || caps.Capabilities.CodeSearch == nil {
 		return true
 	}
-	return caps.Capabilities.CodeSearch
+	return *caps.Capabilities.CodeSearch
 }
 
 func IsUnsupportedCapabilityError(err error) bool {
 	return IsControlErrorCode(err, http.StatusNotImplemented, "unsupported_capability")
 }
 
-// CachedCapabilities returns the most recently cached ControlCapabilities for
-// this control URL without blocking on network I/O.
-func (c ProjectControlClient) CachedCapabilities() (ControlCapabilities, bool) {
+func (c ProjectControlClient) capabilityCacheKey() (string, string, error) {
+	token, tokErr := ReadCredential(c.Config.ManagementTokenFile, 32, true)
+	if tokErr != nil {
+		return "", "", tokErr
+	}
+	tokenDigest := fmt.Sprintf("%x", sha256.Sum256([]byte(token)))
 	normURL := normalizeControlURL(c.Config.URL)
-	if normURL == "" {
+	return normURL + "|" + tokenDigest, normURL, nil
+}
+
+// CachedCapabilities returns the most recently cached ControlCapabilities for
+// this control URL and credential without blocking on network I/O.
+func (c ProjectControlClient) CachedCapabilities() (ControlCapabilities, bool) {
+	cacheKey, _, err := c.capabilityCacheKey()
+	if err != nil || cacheKey == "" {
 		return ControlCapabilities{}, false
 	}
 	now := capabilitiesNow()
 	controlCapabilitiesCache.mu.Lock()
 	defer controlCapabilitiesCache.mu.Unlock()
-	for key, entry := range controlCapabilitiesCache.entries {
-		if keyURL, _, ok := strings.Cut(key, "|"); ok && normalizeControlURL(keyURL) == normURL && entry.supported && now.Before(entry.expiresAt) {
-			return entry.caps, true
-		}
+	entry, ok := controlCapabilitiesCache.entries[cacheKey]
+	if ok && entry.supported && now.Before(entry.expiresAt) {
+		return entry.caps, true
 	}
 	return ControlCapabilities{}, false
 }

@@ -76,15 +76,16 @@ func (a *Controller) globalToolGraphSettings(c *ui.Context) {
 }
 
 func (a *Controller) toolGraphSupported() bool {
-	if a.toolGraph.Unsupported {
-		return false
-	}
 	if client, ok := a.accessClient(); ok {
-		if caps, ok := client.CachedCapabilities(); ok {
-			return caps.ToolGraphSupported()
+		if caps, ok := client.CachedCapabilities(); ok && caps.EngineReady {
+			if caps.ToolGraphSupported() {
+				a.toolGraph.Unsupported = false
+				return true
+			}
+			return false
 		}
 	}
-	return true
+	return !a.toolGraph.Unsupported
 }
 
 func (a *Controller) codeSearchSupported() bool {
@@ -120,8 +121,9 @@ func (a *Controller) projectToolGraphSettings(c *ui.Context, project AccessProje
 	if project.ToolGraph.Effective {
 		state = "当前开启"
 	}
+	supported := a.toolGraphSupported()
 	var headerAction func()
-	if a.toolGraphSupported() {
+	if supported {
 		headerAction = func() {
 			kitui.SmallButton(c, tok, "预览建图范围", nil, func() { a.PreviewToolGraph(project.ID) })
 		}
@@ -145,5 +147,12 @@ func (a *Controller) projectToolGraphSettings(c *ui.Context, project AccessProje
 				})
 			},
 		})
+		if !supported {
+			kitui.Row(c, tok, kitui.RowOptions{
+				Key:   "project-tool-graph-unsupported-" + project.ID,
+				Title: "历史工具轨迹手动建图",
+				Desc:  toolGraphUnsupportedNotice,
+			})
+		}
 	})
 }

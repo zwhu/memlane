@@ -20,15 +20,18 @@ type graphPendingState struct {
 }
 
 func (a *App) toolGraphSupported() bool {
-	if a.graphPending.Preview != nil && !a.graphPending.Preview.IsSupported() {
-		return false
-	}
 	if client, ok := a.accessClient(); ok {
-		if caps, ok := settings.ProjectControlClient(client).CachedCapabilities(); ok {
-			return caps.ToolGraphSupported()
+		if caps, ok := settings.ProjectControlClient(client).CachedCapabilities(); ok && caps.EngineReady {
+			if caps.ToolGraphSupported() {
+				if a.graphPending.Preview != nil && !a.graphPending.Preview.IsSupported() {
+					a.graphPending.Preview = nil
+				}
+				return true
+			}
+			return false
 		}
 	}
-	return true
+	return a.graphPending.Preview == nil || a.graphPending.Preview.IsSupported()
 }
 
 func (a *App) codeSearchSupported() bool {
