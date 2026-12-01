@@ -29,7 +29,7 @@ for relpath in $STAGED; do
             echo "pre-commit: 禁止提交过程文档目录产物 ($relpath)，仅允许 docs/process/README.md 入库" >&2
             exit 1
             ;;
-        engines/cognee/*.py|scripts/*.py)
+        scripts/*.py)
             NEEDS_LINT=1
             NEEDS_DIFF_GUARD=1
             ;;
@@ -57,10 +57,7 @@ if [ "$NEEDS_LINT" -eq 0 ] && [ "$NEEDS_DIFF_GUARD" -eq 0 ]; then
     exit 0
 fi
 
-PYTHON_BIN="$REPO_ROOT/.local/cognee-python/bin/python"
-if [ ! -x "$PYTHON_BIN" ]; then
-    PYTHON_BIN="python3"
-fi
+PYTHON_BIN="${PYTHON_BIN:-python3}"
 
 if [ "$NEEDS_LINT" -eq 1 ]; then
     TMPDIR_INDEX="$(mktemp -d "${TMPDIR:-/tmp}/memlane-lint-index.XXXXXX")"

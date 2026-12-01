@@ -6,8 +6,8 @@ Memlane 积累项目记忆，并供获准的 Agent 使用。这里约定系统�
 
 ### 一、系统三组件与代码分层（唯一名称）
 
-**记忆引擎（Cognee）**：底层官方 Cognee 存储与图谱服务，负责知识文档正文、向量（LanceDB）与关系图谱（Ladybug）的持久化，并缓存已投递的会话材料。在代码中经由引擎无关 6 原语接口 `core/engine`（`MemoryEngine`）及其 1 号适配器 `core/engine/cognee` + 无状态 Python 薄壳 `engines/cognee` 接入。
-_Avoid_: Cognee 引擎、Cognee 记忆服务（在状态列表与服务详情中统一称为「记忆引擎（Cognee）」）
+**记忆引擎（原生 Go 引擎）**：`core/engine/native` 在守护进程内实现 `core/engine` 的 `MemoryEngine` 六组原语。`memory.sqlite3` 持久化文档、分块、FTS5、向量（`modernc.org/sqlite/vec` 的 vec0）、实体、边与冲突。治理、项目登记、ACL、采集、目录和操作由 `core/domain` 存入 `memlane.sqlite3`。
+_Avoid_: Cognee 引擎、Cognee 记忆服务（状态列表与服务详情统一称为「记忆引擎（原生 Go 引擎）」）。
 
 **接入网关**：由 Go 单二进制 `cmd/memlane daemon` 承载的本地控制面与宿主入口（`core/gateway`），暴露 `/api/*`（兼容 `/v1/*`）、`/ingest`、`/recall`、`/mcp`，并由单点独占写入的私有 SQLite（`memlane.sqlite3`，`core/domain`）维护项目注册表、主体 ACL、获准采集的会话原文、投递回执、溯源日期、召回打点与目录投影。
 _Avoid_: 控制面、控制面服务、记忆网关、服务网关
@@ -15,7 +15,9 @@ _Avoid_: 控制面、控制面服务、记忆网关、服务网关
 **Agent 模型代理**：在选择使用已连接 Coding Agent（不填 API Key）时，将记忆提炼等模型请求转发给本机 Agent 执行的本地 OpenAI 兼容代理服务（`core/gateway/completion` + `kit/agents/bridge`）；直连 Provider / Ollama 时不经过该代理。
 _Avoid_: Agent 整理通道、整理通道、模型通道、补全端点、补全桥
 
-**单一 Go 二进制与四段分层**：`cmd/memlane` 收口 `app` | `daemon` | `hook` | `mcp` | `setup` | `dev` 六种运行模式；仓内源码严格划分为零业务底座 `kit/*`（`kit/ui`、`kit/agents`、`kit/aiinstaller`、`kit/daemon`）、Memlane 领域与应用层 `core/*` + `app/*`（`app/shell`、`app/overview`、`app/reading`、`app/search`、`app/graph`、`app/settings`、`app/api`），以及隔离引擎与沙箱画布层 `engines/cognee` + `web/official-graph`。
+**单一 Go 二进制与三段分层**：`cmd/memlane` 收口 `app` | `daemon` | `hook` | `mcp` | `setup` | `dev`。三段分别为零业务底座 `kit/*`、领域与应用层 `core/*`（含隔离的原生引擎）和 `app/*`（六个无环页面包及 `app/api`）、最小非 Go 区（`engine/agents/pi/` 无状态 TypeScript 扩展和 `web/official-graph/` 沙箱 JS/TS 图谱）。产品运行时零 Python、Cognee、uv、venv。
+
+**原生日常库**：新库默认 `~/.memlane/library-native`。其中 `memlane.sqlite3` 为 schema v23 四表治理库，`memory.sqlite3` 为原生记忆库。两库均为 `0600`，启用 WAL 与 `journal_size_limit`。历史 Cognee 库只读保护，原生启动拒绝打开。空引擎配置默认 `native`，显式 `cognee` 返回退役错误。
 
 ### 二、两层记忆内容与「采集 → 提炼」链路
 

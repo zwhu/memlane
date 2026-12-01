@@ -1,6 +1,6 @@
-# 架构守护、Python 扩张冻结与定时架构巡检规划
+# 架构守护、零运行时 Python 与定时架构巡检规划
 
-- **日期**：2026-11-25（2026-11-26 Wave 0–4 收口；2026-11-28 实测行数与门禁口径更新）
+- **状态**：Phase B Post-B1，产品运行时 Python 已清零
 - **适用范围**：Memlane 全仓日常开发、Swarm 多 Agent 协同、代码审查与长期架构治理
 
 ---
@@ -10,7 +10,7 @@
 在高频使用多 Agent（Swarm 主控协调 + 并行编码）推进迭代后，工程上暴露出三类长期会让代码库腐化的问题：
 
 1. **为了“能跑通”堆出大量防御代码、临时补丁与架构漂移**：执行型 Agent 天然优先让当前任务和测试变绿，遇到接口不对齐、边界异常或审核挑刺时，倾向于原地套 `try/except`、加 `fallback`/`legacy` 分支或写临时特判，而不是回上游修契约；靠口头规范无法根治，必须下沉到自动化门禁。
-2. **早期 Python 文件数量与职责严重膨胀**：2026-11-25 重构前盘点曾达 **227 个 `.py`（95,071 行）**，其中非测试生产/脚本代码 **127 个（56,123 行）**。经 Wave 0–4 重构后，全部业务控制面、接入网关、单点 SQLite、Agent 模型代理、宿主 Hook 转发与开发启停已迁移至 Go 单二进制（`cmd/memlane`），Python 生产代码收敛为 `engines/cognee/` 下 **13 个文件**无状态引擎薄壳（Wave 0–4 初版 2,670 行；2026-11-28 清理死代码后实测 **3,303 / 3,500 物理行**），必须靠硬门禁守住不再回涨。
+2. **运行时语言边界收口**：Wave 0–4 将业务控制面、接入网关、SQLite、模型代理与开发启停收口到 Go。Phase B 将最后的引擎薄壳替换为内嵌 `core/engine/native`。`cmd/memlane` 运行时零 Python、Cognee、uv、venv，Python 仅用于开发和发版脚本。已删除 `core/engine/cognee`、`engines/cognee`、`deps/cognee-rs`、`core/setup/requirements.lock`、`engine/coding-memory-components.json` 与 `engine/embedding-components.json`。
 3. **过渡期兼容回退与迁移 lint 规则容易沦为“僵尸”**：早期 `ML019` 及桌面端旧全量拉表回退曾滞留仓内，Wave 0–4 已同步清零；未来演进仍需配套机制定期清理过期白名单与过渡规则。
 
 ---
@@ -27,17 +27,19 @@
 | **`DG002`** | Go A 类生产代码新增空的 `if err != nil {}` 静默吞错 | 硬阻断（同上，支持 `// memlane:allow-guard(理由)`） |
 | **`DG003`** | A 类生产代码新增注释包含 `TODO` / `FIXME` / `HACK` / `WORKAROUND` / `临时补丁` 等临时标记，或空白豁免理由 | 硬阻断 |
 | **`DG004`** | 修改 `--lock` 锁定的骨架/契约文件，或越界改动 `--allow` 白名单外的目录/文件 | 硬阻断（Swarm 切片按需启用，迫使写不下去时停机找主控改设计） |
-| **`DG005`** | **禁止随意新增 `.py` 文件**：冻结非 Cognee 胶水的 Python 扩张，仅放行为已有 `.py` 补 1:1 `test_<stem>.py`，或经人工明确确认后通过 `--allow-new-py` 放行 | 硬阻断（`check.py` 与 `pre-commit` 全路径拦截） |
-| **`DG006`** | **Go 分层 import 红线**：禁止 `kit/*` 导入 `core`/`app`/`internal`/根模块，禁止 `core/*` 导入 `app`/`kit/ui`，禁止非适配器/工厂/`cmd` 导入 `core/engine/cognee` | 硬阻断（增量 diff 即时拦截，全仓由 `arch_guard_test.go` 兜底） |
+| **`DG005`** | 无条件禁止在 `engines/`、`engine/`、`core/`、`cmd/`、`internal/`、`kit/`、`app/` 新增 .py 文件。运行时范围外继续执行原开发脚本冻结规则 | 硬阻断 |
+| **`DG006`** | 无条件禁止导入 `core/engine/cognee`，并守卫 `core/engine/native` 隔离、`kit/*` 零业务、`core/*` 零 UI 与引擎禁止反向依赖 `core/domain` | 增量硬阻断，全仓由 `arch_guard_test.go` 兜底 |
+| **`DG007`** | 保护契约测试与 golden 样本，拦截删除受保护文件、跳过或移除契约测试。退役的 `core/engine/cognee/contract_test.go` 删除仅记审计 | 硬阻断，指定退役删除例外仅审计 |
 | **审计清单** | 自动从 diff 拎出新增的 `except`、`fallback`/`compat`/`legacy`/`sleep`、豁免声明及新增 `import` | 自动打印到门禁输出，带入双审逐条核查并删掉多余防御 |
 
-### 2.2 全仓架构与无状态引擎薄壳守卫（`arch_guard_test.go` & `scripts/lint.py`）
+### 2.2 全仓架构与零运行时 Python 守卫
 
 - **[arch_guard_test.go](../../arch_guard_test.go)**（随 `sh scripts/go.sh test ./...` 自动运行）：
-  - `TestArchitectureImportBoundaries`：全仓强制校验 `kit/*` 零业务依赖、`core/*` 零 UI 依赖、`app/*` 6 个子包无环隔离、`app/settings` 白名单边界，以及 `core/engine/cognee` 导入隔离。
-  - `TestGoSQLiteWALJournalSizeLimit`：全仓校验 Tier-A Go 生产代码启用 SQLite WAL 时必须显式配置 `PRAGMA journal_size_limit` 或经共享 opener 打开。
+  - `TestArchitectureImportBoundaries` 守卫 `kit/*` 零业务、`core/*` 零 UI、`app/*` 六个子包无环和设置白名单，并核对原生引擎隔离、禁导 Cognee 和禁止引擎反向依赖 `core/domain`。
+  - `TestGoSQLiteWALJournalSizeLimit` 校验 Tier-A Go 生产代码启用 WAL 时配置 `journal_size_limit` 或经共享 opener。
+  - `TestZeroProductRuntimePython` 校验 `app/`、`cmd/`、`core/`、`engine/`、`engines/`、`internal/`、`kit/` 的 .py 文件数为零。
 - **[scripts/lint.py](../../scripts/lint.py)**（由 [lint_gate_test.go](../../lint_gate_test.go) 与 `check.py` 强制联动）：
-  - **`ML023`**：守卫 `engines/cognee/`（递归含子目录，排除 `test_*.py`、`__pycache__` 与符号链接）无状态引擎薄壳边界——禁止导入 `engine`、`sqlite3`、`aiosqlite`，且非测试代码总量严格 `<= 3,500` 物理行（2026-11-28 实测 **3,303 / 3,500** 物理行）。
+  - **`ML023`** 随 `engines/cognee` 退役。
   - **`ML001–ML003`、`ML007–ML012`、`ML015`、`ML016`、`ML018`**：分别守护模型参数无默认值/保 `0`、环境隔离、UI 动效与首屏冷启动聚合、大文件流式哈希、Python SQLite WAL 限额与正式文档禁引过程产物目录。
 
 ---
@@ -63,14 +65,14 @@ Wave 0–4 重构已彻底完成原 `ML019` 清零与桌面端架构收口：
 以下维度在正式写 Loop 前需要先逐项敲定判定标准与退场口径，避免扫出一堆没用的噪音：
 
 - [ ] **1. 僵尸规则与过期白名单识别**
-  - 区分「永久红线」（如 Cognee 零侵入、模型参数保 `0`、`ML023`、`arch_guard_test.go`）与「迁移期过渡规则」。
+  - 区分长期红线（零运行时 Python、原生引擎隔离、历史库只读保护、模型参数保 `0`）与迁移期规则。
   - 检查 `scripts/lint.py` 与 `arch_guard_test.go` 中所有白名单：若登记的文件/函数已不存在，或实际命中数降为 0，自动列出「建议缩减白名单或整条删除的规则」。
 - [ ] **2. 僵尸回退与超期豁免清点**
   - 扫描全仓长期滞留的 `legacy` / `compat` / `fallback` 分支（含 `internal/*` 存量兼容包）与 `memlane:allow-guard(...)` 豁免标记，结合 Git 历史定位早已无真实调用方的“防弹衣代码”。
 - [ ] **3. 代码体量预算与语言边界趋势巡检**
-  - 追踪 `engines/cognee/`（≤3,500）、`scripts/`（≤2,500）、`app/`、`kit/*`、`core/*` 与 `internal/*` 的文件数、行数与单文件 >500 行超标趋势，持续输出高价值瘦身候选清单。
+  - 追踪运行时 .py 文件零预算与 `scripts/`（≤2,500）、`app/`、`kit/*`、`core/*`（含原生引擎）、`internal/*` 的文件数、行数与单文件 >500 行趋势。
 - [ ] **4. 模块分层与跨层依赖健康度**
-  - 定期检查 Go 与 Python 模块的依赖图：是否出现新功能绕开 `MemoryEngine` / `core/domain`、重复造轮子、或桌面端/网关/存储之间出现反向依赖与双份真相。
+  - 定期检查 Go 模块依赖图：是否出现新功能绕开 `MemoryEngine` / `core/domain`、重复造轮子、或桌面端/网关/存储之间出现反向依赖与双份真相。
 - [ ] **5. 巡检输出契约与防噪音机制**
   - 明确 Loop 的执行边界：**纯只读扫描 + 结构化短报告（Top N 高价值可删/可改项）**，严禁无人值守静默大改代码。
   - 约定“已确认有意保留项”的静默机制，避免同一条已知取舍每周反复告警。

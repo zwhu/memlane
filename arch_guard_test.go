@@ -40,6 +40,8 @@ func checkGoFileArchitecture(relPath string, src []byte) []string {
 		}
 		var reason string
 		switch {
+		case inPackage("core/engine/cognee"):
+			reason = "Cognee engine has been retired; use core/engine/native"
 		case path.Dir(relPath) == "app/settings" && !settingsImportAllowed(importPath):
 			reason = "settings dependencies must stay inside its host and transport boundaries"
 		case path.Dir(relPath) == "app/shell" && inPackage("app"):
@@ -234,7 +236,7 @@ func TestGoSQLiteWALJournalSizeLimit(t *testing.T) {
 	}, isTierAGoProduction, checkGoFileSQLiteWAL)
 }
 
-var productRuntimePythonDirs = []string{"app", "cmd", "core", "engine", "internal", "kit"}
+var productRuntimePythonDirs = []string{"app", "cmd", "core", "engine", "engines", "internal", "kit"}
 
 func checkProductRuntimePython(root string, dirs []string) []string {
 	var violations []string
@@ -268,7 +270,7 @@ func TestZeroProductRuntimePython(t *testing.T) {
 func TestArchitectureGuardSelfTest(t *testing.T) {
 	t.Run("product runtime Python", func(t *testing.T) {
 		root := t.TempDir()
-		dirs := append([]string{"engines"}, productRuntimePythonDirs...)
+		dirs := append([]string(nil), productRuntimePythonDirs...)
 		for _, dir := range append([]string{"scripts"}, dirs...) {
 			path := filepath.Join(root, dir)
 			if err := os.MkdirAll(path, 0755); err != nil {
@@ -326,6 +328,9 @@ func TestArchitectureGuardSelfTest(t *testing.T) {
 		{"core/engine/native/store.go", module + "/kit/ui", true},
 		{"core/engine/native/store.go", module + "/core/engine", false},
 		{"cmd/memlane/daemon.go", native, false},
+		{"cmd/memlane/daemon.go", module + "/core/engine/cognee", true},
+		{"core/engine/factory.go", module + "/core/engine/cognee", true},
+		{"core/domain/file.go", module + "/core/engine/cognee", true},
 		{"app/shell/contracts.go", module + "/app/settings", true},
 		{"app/shell/contracts.go", module + "/app/api", true},
 		{"app/shell/contracts.go", module + "/app", true},
