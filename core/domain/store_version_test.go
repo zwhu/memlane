@@ -51,16 +51,16 @@ func TestStoreVersionRejectsMarkerMismatchesWithoutChangingTheDatabase(t *testin
 		{
 			name:    "adjusted compatibility constant",
 			sql:     `DROP VIEW schema_meta; CREATE VIEW schema_meta AS SELECT 1 singleton,22 schema_version,'' created_at,'' updated_at;`,
-			message: "user_version 23 disagrees with schema_meta version 22",
+			message: fmt.Sprintf("user_version %d disagrees with schema_meta version 22", SchemaVersion),
 		},
 		{
 			name:    "missing compatibility view",
 			sql:     `DROP VIEW schema_meta;`,
-			message: "user_version 23 has incompatible schema_meta marker",
+			message: fmt.Sprintf("user_version %d has incompatible schema_meta marker", SchemaVersion),
 		},
 		{
 			name:    "compatibility view disagrees with real global times",
-			sql:     `DROP VIEW schema_meta; CREATE VIEW schema_meta AS SELECT 1 singleton,23 schema_version,'false' created_at,'false' updated_at;`,
+			sql:     fmt.Sprintf(`DROP VIEW schema_meta; CREATE VIEW schema_meta AS SELECT 1 singleton,%d schema_version,'false' created_at,'false' updated_at;`, SchemaVersion),
 			message: "schema_meta disagrees with global schema metadata",
 		},
 		{
@@ -69,14 +69,24 @@ func TestStoreVersionRejectsMarkerMismatchesWithoutChangingTheDatabase(t *testin
 			message: "published store has incompatible business tables",
 		},
 		{
+			name:    "missing archive maintenance trigger",
+			sql:     `DROP TRIGGER archive_session_repair;`,
+			message: "published archive session indexes or triggers missing",
+		},
+		{
+			name:    "missing archive tombstone lookup",
+			sql:     `DROP INDEX idx_capture_messages_deleted_session;`,
+			message: "published archive session indexes or triggers missing",
+		},
+		{
 			name:    "reset pragma",
 			sql:     `PRAGMA user_version=0;`,
 			message: "schema_meta view requires a published user_version",
 		},
 		{
 			name:    "future pragma wins before any compatibility lookup",
-			sql:     `PRAGMA user_version=24; DROP VIEW schema_meta;`,
-			message: "schema version 24 exceeds supported version 23",
+			sql:     fmt.Sprintf(`PRAGMA user_version=%d; DROP VIEW schema_meta;`, SchemaVersion+1),
+			message: fmt.Sprintf("schema version %d exceeds supported version %d", SchemaVersion+1, SchemaVersion),
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -144,7 +154,7 @@ func TestStoreRejectsInvalidMetadataWithoutWriting(t *testing.T) {
 		{"empty legacy marker", schemaMetaDDL},
 		{"multiple legacy markers", "CREATE TABLE schema_meta(singleton, schema_version, created_at, updated_at); INSERT INTO schema_meta VALUES(1,22,'c','u'),(2,22,'c','u');"},
 		{"invalid legacy marker", schemaMetaDDL + "INSERT INTO schema_meta VALUES(1,0,'c','u');"},
-		{"future delete-mode file", "PRAGMA user_version=24; CREATE TABLE future(value TEXT);"},
+		{"future delete-mode file", fmt.Sprintf("PRAGMA user_version=%d; CREATE TABLE future(value TEXT);", SchemaVersion+1)},
 		{"forged published compatibility view without business tables", "PRAGMA user_version=23; CREATE VIEW schema_meta AS SELECT 1 singleton,23 schema_version;"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -280,7 +290,7 @@ func TestStorePreflightsHotRollbackJournalWithoutWriting(t *testing.T) {
 			store, openErr := OpenStore(path)
 			if version > SchemaVersion {
 				if !errors.Is(targetErr, ErrConflict) || !errors.Is(openErr, ErrConflict) ||
-					!strings.Contains(openErr.Error(), "schema version 24 exceeds supported version 23") {
+					!strings.Contains(openErr.Error(), fmt.Sprintf("schema version %d exceeds supported version %d", SchemaVersion+1, SchemaVersion)) {
 					t.Fatalf("future target: %v; open: %v", targetErr, openErr)
 				}
 				after, err = os.ReadFile(path)

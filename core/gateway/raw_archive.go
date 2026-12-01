@@ -17,10 +17,16 @@ import (
 
 const rawSessionCleanupRetryInterval = time.Minute
 
-// Legacy directory rows remain available for knowledge provenance. An archive
-// row represents a host identity and never shares its history with a cache owner.
-const rawSessionSource = `(
-	WITH RECURSIVE archive_messages AS NOT MATERIALIZED (
+// Both readers use the same hierarchy, catalog fallback and tombstone rules.
+const archiveSessionSummaries = `archived AS MATERIALIZED (
+	SELECT dataset_id,session_id,agent_id,user_id,started_at,last_activity_at,sort_ts_desc_key,
+		parent_session_id,subagent_role,msg_count,tool_calls,archive_title,archive_auxiliary_kind AS auxiliary_kind
+	FROM conversation WHERE record_kind='archive_session'
+	 AND dataset_id IN (SELECT memlane_catalog_identity(dataset_id) FROM registered_projects WHERE dataset_id<>'')
+)`
+
+// Retained for read-path rollback and row-for-row comparison across migrations.
+const archiveSessionMessages = `archive_messages AS NOT MATERIALIZED (
 		SELECT dataset_id,session_id,agent_id,user_id,kind,event_at,message_row_id,archive_state,
 			archive_parent_id,archive_subagent_role,archive_auxiliary_kind,archive_title
 		FROM conversation INDEXED BY idx_capture_messages_archive
@@ -52,12 +58,21 @@ const rawSessionSource = `(
 	), archived AS (
 		SELECT d.identity AS dataset_id,g.session_id,g.agent_id,g.user_id,
 			MIN(g.started_at) AS started_at,MAX(g.last_activity_at) AS last_activity_at,
+			-CAST(unixepoch(MAX(g.last_activity_at),'subsec')*1000000000 AS INTEGER) AS sort_ts_desc_key,
 			SUM(g.msg_count) AS msg_count,SUM(g.tool_calls) AS tool_calls,
 			MAX(g.parent_session_id) AS parent_session_id,MAX(g.subagent_role) AS subagent_role,
 			CASE WHEN MIN(g.min_kind)=MAX(g.max_kind) THEN MAX(g.max_kind) ELSE '' END AS auxiliary_kind
 		FROM sessions_by_dataset_key g JOIN archive_datasets d ON d.dataset_id=g.dataset_id
 		GROUP BY d.identity,g.session_id,g.agent_id,g.user_id
-	), child_counts AS (
+	)`
+
+const archiveMessageTitle = `COALESCE((SELECT m.archive_title FROM archive_messages m
+		  WHERE m.dataset_id IN (SELECT d.dataset_id FROM archive_datasets d WHERE d.identity=a.dataset_id)
+		  AND m.session_id=a.session_id AND m.agent_id=a.agent_id AND m.user_id=a.user_id
+		  AND m.kind='capture_qa' AND m.archive_state='available' AND m.archive_title<>''
+		  ORDER BY (m.archive_auxiliary_kind<>'') ASC,m.event_at,m.message_row_id LIMIT 1),'')`
+
+const rawHierarchy = `, child_counts AS (
 		SELECT dataset_id,agent_id,user_id,parent_session_id,COUNT(*) FILTER (WHERE auxiliary_kind<>'codex_title') AS children
 		FROM archived
 		GROUP BY dataset_id,agent_id,user_id,parent_session_id
@@ -76,17 +91,14 @@ const rawSessionSource = `(
 			ROW_NUMBER() OVER (PARTITION BY dataset_id,agent_id,user_id,session_id ORDER BY depth DESC) AS rank
 		FROM ancestors
 	)
-	SELECT a.dataset_id,a.session_id,a.agent_id,a.user_id,a.started_at,a.last_activity_at,
-		-CAST(unixepoch(a.last_activity_at,'subsec')*1000000000 AS INTEGER) AS sort_ts_desc_key,
+	SELECT a.dataset_id,a.session_id,a.agent_id,a.user_id,a.started_at,a.last_activity_at,a.sort_ts_desc_key,
 		a.parent_session_id,r.root_id AS root_session_id,a.subagent_role,
 		r.depth AS nesting_depth,(r.depth=0) AS is_top_level,
 		COALESCE(c.children,0) AS child_count,
 		'' AS status, a.msg_count,a.tool_calls,1 AS archived,
-		COALESCE((SELECT m.archive_title FROM archive_messages m
-		  WHERE m.dataset_id IN (SELECT d.dataset_id FROM archive_datasets d WHERE d.identity=a.dataset_id)
-		  AND m.session_id=a.session_id AND m.agent_id=a.agent_id AND m.user_id=a.user_id
-		  AND m.kind='capture_qa' AND m.archive_state='available' AND m.archive_title<>''
-		  ORDER BY (m.archive_auxiliary_kind<>'') ASC,m.event_at,m.message_row_id LIMIT 1),'') AS archive_title, a.auxiliary_kind
+`
+
+const rawDirectoryTail = ` AS archive_title, a.auxiliary_kind
 	FROM archived a JOIN roots r ON r.dataset_id=a.dataset_id AND r.agent_id=a.agent_id AND r.user_id=a.user_id
 	 AND r.session_id=a.session_id AND r.rank=1
 	LEFT JOIN child_counts c ON c.dataset_id=a.dataset_id AND c.agent_id=a.agent_id AND c.user_id=a.user_id
@@ -98,6 +110,17 @@ const rawSessionSource = `(
 	WHERE c.record_kind='session' AND NOT EXISTS (SELECT 1 FROM archived a WHERE a.dataset_id=memlane_catalog_identity(c.dataset_id) AND a.session_id=c.session_id)
 	AND NOT EXISTS (SELECT 1 FROM capture_messages m WHERE m.session_id=c.session_id AND m.archive_state='deleted' AND memlane_catalog_identity(m.dataset_id)=memlane_catalog_identity(c.dataset_id))
 )`
+
+const rawSessionSource = `(WITH RECURSIVE ` + archiveSessionSummaries + rawHierarchy + `a.archive_title` + rawDirectoryTail
+
+const rawSessionSourceFromMessages = `(WITH RECURSIVE ` + archiveSessionMessages + rawHierarchy + archiveMessageTitle + rawDirectoryTail
+
+func (s *Server) rawDirectory() string {
+	if s.cfg.RawSessionsFromMessages {
+		return rawSessionSourceFromMessages
+	}
+	return rawSessionSource
+}
 
 const archivedSessionRows = ` FROM capture_messages m
 	WHERE memlane_catalog_identity(m.dataset_id)=memlane_catalog_identity(?)

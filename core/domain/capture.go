@@ -271,8 +271,8 @@ func (s *Store) submitCapture(ctx context.Context, in EnqueueCaptureInput, remem
 			}
 		}
 		if in.Archive != nil {
-			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM capture_messages
-				WHERE `+captureArchiveScopeSQL+` AND archive_state='deleted')`,
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM conversation INDEXED BY idx_capture_messages_deleted_session
+				WHERE record_kind='message' AND archive_state='deleted' AND `+captureArchiveScopeSQL+`)`,
 				item.DatasetID, item.SessionID, item.AgentID, r.UserID).Scan(&out.Deleted); err != nil {
 				return err
 			}

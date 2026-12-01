@@ -78,7 +78,7 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 		if metadata {
 			query.Limit++
 		}
-		items, sessions, err = catalogSearch(ctx, tx, query, refs, matchedNames)
+		items, sessions, err = s.catalogSearch(ctx, tx, query, refs, matchedNames)
 		return err
 	})
 	if err != nil {
@@ -170,7 +170,7 @@ func (s *Server) filterSemanticHits(ctx context.Context, filter string, hits []e
 	return out, nil
 }
 
-func catalogSearch(ctx context.Context, db sqlRead, in searchInput, refs []datasetRef, matchedNames map[codexThreadKey]string) ([]catalogItem, []rawItem, error) {
+func (s *Server) catalogSearch(ctx context.Context, db sqlRead, in searchInput, refs []datasetRef, matchedNames map[codexThreadKey]string) ([]catalogItem, []rawItem, error) {
 	raw, err := json.Marshal(refs)
 	if err != nil {
 		return nil, nil, err
@@ -211,7 +211,7 @@ func catalogSearch(ctx context.Context, db sqlRead, in searchInput, refs []datas
 				SELECT 1 FROM capture_messages m WHERE m.dataset_id=x.dataset_id AND m.session_id=x.session_id
 				 AND m.agent_id=x.agent_id AND m.user_id=x.user_id AND m.archive_state='available'
 				 AND instr(lower(json_extract(m.payload_json,'$.content')),lower(?2))>0))`
-		sessions, err = rawSessionSearch(ctx, db, scope, []any{string(raw), in.Query, matchJSON}, in.Limit-len(items))
+		sessions, err = s.rawSessionSearch(ctx, db, scope, []any{string(raw), in.Query, matchJSON}, in.Limit-len(items))
 	}
 	return items, sessions, err
 }
@@ -239,7 +239,7 @@ func (s *Server) searchRecent(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
-		sessions, err = rawSessionSearch(ctx, tx, ` JOIN (
+		sessions, err = s.rawSessionSearch(ctx, tx, ` JOIN (
    SELECT json_extract(value,'$.project') AS project_id,json_extract(value,'$.id') AS dataset_id
    FROM json_each(?) WHERE json_extract(value,'$.kind')='project'
   ) p ON memlane_catalog_identity(p.dataset_id)=memlane_catalog_identity(x.dataset_id) WHERE x.is_top_level=1`, []any{string(raw)}, limit)

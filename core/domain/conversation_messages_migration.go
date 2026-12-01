@@ -5,10 +5,12 @@ import (
 	"database/sql"
 )
 
-const conversationUnifiedDDL = `
+const conversationTableStart = `
 CREATE TABLE IF NOT EXISTS conversation (
  message_row_id INTEGER PRIMARY KEY,
- record_kind TEXT NOT NULL DEFAULT 'message' CHECK(record_kind IN ('message','session','binding','relation','removed_owner','removed_binding','filter')),
+ record_kind TEXT NOT NULL DEFAULT 'message' CHECK(record_kind IN (`
+const conversationKinds = `'message','session','binding','relation','removed_owner','removed_binding','filter'`
+const conversationColumns = `)),
  id TEXT NOT NULL DEFAULT '', project_id TEXT NOT NULL DEFAULT '', dataset_id TEXT NOT NULL DEFAULT '',
  agent_id TEXT NOT NULL DEFAULT '', session_id TEXT NOT NULL DEFAULT '', message_id TEXT NOT NULL DEFAULT '',
  capture_key TEXT NOT NULL DEFAULT '', user_id TEXT NOT NULL DEFAULT '', payload_sha256 TEXT NOT NULL DEFAULT '',
@@ -74,14 +76,19 @@ CREATE TABLE IF NOT EXISTS conversation (
  reason TEXT NOT NULL DEFAULT '',
  next_action TEXT NOT NULL DEFAULT '',
  occurred_at TEXT NOT NULL DEFAULT '',
+`
+const conversationFilterOwner = `
  filter_owner TEXT GENERATED ALWAYS AS (CASE WHEN record_kind='filter' THEN project_id END) VIRTUAL
-    REFERENCES projects(id) ON DELETE CASCADE,
+    REFERENCES `
+const conversationConstraints = `
  CHECK(record_kind <> 'binding' OR binding_updated_at IS NOT NULL),
  CHECK(record_kind <> 'removed_binding' OR (dataset_id<>'' AND session_id<>'' AND session_key IS NOT NULL AND session_key<>'')),
  CHECK (record_kind<>'message' OR capture_key<>'' OR id<>''),
  CHECK (receipt_status<>'saved' OR capture_phase='saved')
 );
 `
+
+const conversationUnifiedDDL = conversationTableStart + conversationKinds + conversationColumns + conversationFilterOwner + "projects(id) ON DELETE CASCADE," + conversationConstraints
 
 const conversationUnifiedIndexes = `
 CREATE UNIQUE INDEX IF NOT EXISTS idx_capture_messages_task ON conversation(id) WHERE id<>'';
