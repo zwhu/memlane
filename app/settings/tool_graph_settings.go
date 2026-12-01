@@ -75,6 +75,27 @@ func (a *Controller) globalToolGraphSettings(c *ui.Context) {
 	})
 }
 
+func (a *Controller) toolGraphSupported() bool {
+	if a.toolGraph.Unsupported {
+		return false
+	}
+	if client, ok := a.accessClient(); ok {
+		if caps, ok := client.CachedCapabilities(); ok {
+			return caps.ToolGraphSupported()
+		}
+	}
+	return true
+}
+
+func (a *Controller) codeSearchSupported() bool {
+	if client, ok := a.accessClient(); ok {
+		if caps, ok := client.CachedCapabilities(); ok {
+			return caps.CodeSearchSupported()
+		}
+	}
+	return true
+}
+
 func (a *Controller) projectToolGraphSettings(c *ui.Context, project AccessProject) {
 	tok := a.tokens()
 	if a.isSetupOnlyRuntime() {
@@ -100,7 +121,7 @@ func (a *Controller) projectToolGraphSettings(c *ui.Context, project AccessProje
 		state = "当前开启"
 	}
 	var headerAction func()
-	if !a.toolGraph.Unsupported {
+	if a.toolGraphSupported() {
 		headerAction = func() {
 			kitui.SmallButton(c, tok, "预览建图范围", nil, func() { a.PreviewToolGraph(project.ID) })
 		}

@@ -9,7 +9,13 @@ import (
 
 // The control registry owns managed code associations; the owner prepares the
 // official group, and indexing starts only after every subject's ACL is verified.
+const codeIndexUnsupportedNotice = "当前引擎暂不支持静态代码索引"
+
 func (a *Controller) SetCodeIndexEnabled(p Project, enabled bool) {
+	if enabled && !a.codeSearchSupported() {
+		a.reportCodeStatus(codeIndexUnsupportedNotice, "")
+		return
+	}
 	client, ok := a.accessClient()
 	if !ok || !a.canDispatch() || !a.access.Loaded || a.access.Busy || a.codeBusy || (a.host.ProjectCodeBusy != nil && a.host.ProjectCodeBusy()) {
 		a.reportCodeStatus("", "请先刷新项目规则，待当前操作完成后再设置代码图谱")
@@ -57,6 +63,10 @@ func (a *Controller) SetCodeIndexEnabled(p Project, enabled bool) {
 		a.dispatch(func() {
 			a.access.Busy, a.codeBusy = false, false
 			if err != nil {
+				if IsUnsupportedCapabilityError(err) || err.Error() == codeIndexUnsupportedNotice {
+					a.reportCodeStatus(codeIndexUnsupportedNotice, "")
+					return
+				}
 				a.reportCodeStatus("", fmt.Sprintf("代码设置未确认，未开始索引：%v", err))
 				return
 			}

@@ -35,7 +35,7 @@ func (g *Controller) toolbar(c *ui.Context, tok *kitui.Tokens) {
 		if code && ok && !p.CodeEnabled {
 			return
 		}
-		if code && ok {
+		if code && ok && (g.CodeSearchSupported == nil || g.CodeSearchSupported()) {
 			kitui.SmallButton(c, tok, "关闭代码索引", nil, func() { runToggle(g.OnToggleCode, false) })
 			kitui.SmallPrimaryButton(c, tok, "更新代码图谱", func() { run(g.OnIndexCode) }).Disabled(g.CodeIndexBlocked())
 		}
@@ -55,11 +55,15 @@ func (g *Controller) codeGraphEmpty(c *ui.Context, tok *kitui.Tokens) {
 			ui.Column(c).FillWidth().MaxHeight(200).AlignItems(ui.Center).Children(func() {
 				kitui.EmptyState(c, tok, "code-graph-empty", "代码图谱尚未开启", "从文件、函数与调用关系，了解这个项目的代码结构。首次开启会建立代码索引，后续由你手动更新。")
 			})
-			label := "开启代码图谱"
-			if g.CodeBusy {
-				label = "正在开启…"
+			if g.CodeSearchSupported != nil && !g.CodeSearchSupported() {
+				kitui.Text(c, tok, "当前引擎暂不支持静态代码索引", kitui.RoleMeta).MaxLines(2).TextAlign(ui.Center)
+			} else {
+				label := "开启代码图谱"
+				if g.CodeBusy {
+					label = "正在开启…"
+				}
+				ui.PrimaryButton(c, label).Disabled(g.CodeIndexBlocked()).OnClick(func() { runToggle(g.OnToggleCode, true) })
 			}
-			ui.PrimaryButton(c, label).Disabled(g.CodeIndexBlocked()).OnClick(func() { runToggle(g.OnToggleCode, true) })
 			if g.Error != "" {
 				ui.Text(c, g.Error).Font(kitui.FontUI).FontSize(kitui.FSFootnote).TextColor(tok.Danger).MaxLines(4).TextAlign(ui.Center)
 			}

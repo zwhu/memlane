@@ -73,6 +73,24 @@ func IsUnsupportedCapabilityError(err error) bool {
 	return IsControlErrorCode(err, http.StatusNotImplemented, "unsupported_capability")
 }
 
+// CachedCapabilities returns the most recently cached ControlCapabilities for
+// this control URL without blocking on network I/O.
+func (c ProjectControlClient) CachedCapabilities() (ControlCapabilities, bool) {
+	normURL := normalizeControlURL(c.Config.URL)
+	if normURL == "" {
+		return ControlCapabilities{}, false
+	}
+	now := capabilitiesNow()
+	controlCapabilitiesCache.mu.Lock()
+	defer controlCapabilitiesCache.mu.Unlock()
+	for key, entry := range controlCapabilitiesCache.entries {
+		if keyURL, _, ok := strings.Cut(key, "|"); ok && normalizeControlURL(keyURL) == normURL && entry.supported && now.Before(entry.expiresAt) {
+			return entry.caps, true
+		}
+	}
+	return ControlCapabilities{}, false
+}
+
 func (caps ControlCapabilities) HasFeature(feature string) bool {
 	if feature == ReadingContract {
 		return caps.ReadingContract == ReadingContract

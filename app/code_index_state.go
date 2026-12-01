@@ -118,6 +118,9 @@ func formatCodeActivityStatus(state codeActivityState) string {
 }
 
 func (a *App) restoreCodeState() {
+	if !a.codeSearchSupported() {
+		return
+	}
 	var targets []Project
 	if cur, ok := a.current(); ok && cur.CodeEnabled && cur.CodeDataset != "" {
 		targets = []Project{cur}
@@ -145,6 +148,11 @@ func (a *App) restoreCodeState() {
 					return
 				}
 				if err != nil {
+					if errors.Is(err, errCodeIndexUnsupported) {
+						a.graphController.CodeUnknown = false
+						a.graphController.CodeStatus = errCodeIndexUnsupported.Error()
+						return
+					}
 					a.graphController.CodeUnknown = true
 					a.graphController.CodeStatus = "代码图谱状态读取失败（未发起新扫描）：" + err.Error()
 					return

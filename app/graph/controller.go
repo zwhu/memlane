@@ -25,8 +25,8 @@ type Deps struct {
 	Theme                                   shell.ThemeProvider
 	Client                                  *api.Client
 	ClientFactory                           func() (*api.Client, error)
-	CurrentProject                                              func() (shell.ProjectRef, bool)
-	IsSetupOnly, IsWindowHidden, HasControl, ToolGraphSupported func() bool
+	CurrentProject                                                                   func() (shell.ProjectRef, bool)
+	IsSetupOnly, IsWindowHidden, HasControl, ToolGraphSupported, CodeSearchSupported func() bool
 	AssetsDir                               string
 	EmbeddedAssets                          fs.FS
 
@@ -377,6 +377,9 @@ func (g *Controller) InvalidateReading(dataset string) {
 }
 
 func (g *Controller) CodeIndexBlocked() bool {
+	if g.CodeSearchSupported != nil && !g.CodeSearchSupported() {
+		return true
+	}
 	return g.CodeBusy || g.CodeUnknown || g.CodeRemoteActive
 }
 
