@@ -27,7 +27,7 @@ for relpath in $STAGED; do
             echo "pre-commit: 禁止提交过程文档目录产物 ($relpath)，仅允许 docs/process/README.md 入库" >&2
             exit 1
             ;;
-        *.py)
+        *.[pP][yY])
             NEEDS_DIFF_GUARD=1
             ;;
         tools/devtool/*.go|tools/devtool/*/*.go|kit/ui/*.go|app/*.go|app/*/*.go)

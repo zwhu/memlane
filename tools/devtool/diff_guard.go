@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"go/ast"
+	"go/build"
 	"go/parser"
 	"go/scanner"
 	"go/token"
@@ -189,6 +190,18 @@ func matchesGuardPatterns(rel string, patterns []string, acrossDirectories bool)
 
 const memlaneModule = "github.com/zwhu/memlane"
 
+func devtoolImportAllowed(imported string) bool {
+	const devtool = memlaneModule + "/tools/devtool"
+	if imported == devtool || strings.HasPrefix(imported, devtool+"/") {
+		return true
+	}
+	if imported == "" || imported == "C" || strings.Contains(strings.SplitN(imported, "/", 2)[0], ".") {
+		return false
+	}
+	pkg, err := build.Default.Import(imported, "", build.FindOnly)
+	return err == nil && pkg.Goroot
+}
+
 func goImportBoundary(rel, imported string) string {
 	inPackage := func(pkg string) bool {
 		prefix := memlaneModule + "/" + pkg
@@ -208,8 +221,8 @@ func goImportBoundary(rel, imported string) string {
 		return "kit 禁止导入 " + imported
 	case strings.HasPrefix(rel, "core/") && (inPackage("app") || inPackage("kit/ui")):
 		return "core 禁止导入 " + imported
-	case strings.HasPrefix(rel, "tools/devtool/") && local && !inPackage("tools/devtool"):
-		return "tools/devtool 禁止导入 " + imported
+	case strings.HasPrefix(rel, "tools/devtool/") && !devtoolImportAllowed(imported):
+		return "tools/devtool 仅允许导入 Go 标准库或 tools/devtool 内部包，禁止导入 " + imported
 	case !strings.HasPrefix(rel, "tools/devtool/") && inPackage("tools/devtool"):
 		return "只有 tools/devtool 可以导入 " + imported
 	}
@@ -458,7 +471,7 @@ func diffGuard(root string, opts guardOptions) (guardReport, error) {
 		if len(opts.Allow) > 0 && !matchesGuardPatterns(rel, opts.Allow, false) {
 			report.block("DG004", rel, 1, fmt.Sprintf("改动越界：文件不在允许范围 (--allow %s) 内", strings.Join(opts.Allow, ", ")))
 		}
-		if status == "A" && strings.HasSuffix(rel, ".py") {
+		if status == "A" && strings.EqualFold(filepath.Ext(rel), ".py") {
 			report.block("DG005", rel, 1, "全仓已实现零 Python，禁止新增 .py 文件")
 		}
 		waived := matchesGuardPatterns(rel, opts.AllowContract, true)

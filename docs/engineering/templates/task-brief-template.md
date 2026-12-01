@@ -1,6 +1,6 @@
 # 任务影响与验证说明
 
-方法见 [plan-change-impact](../../../.agents/skills/plan-change-impact/SKILL.md)。本文件仅作Memlane填写适配，直接写入现有任务／交付账本；小改动可简化。设计基线引用当前已认可交接，命令沿用task.py与项目驱动，失败轮次引用既有缺陷记录。
+方法见 [plan-change-impact](../../../.agents/skills/plan-change-impact/SKILL.md)。本文件仅作Memlane填写适配，直接写入现有任务／交付账本；小改动可简化。设计基线引用当前已认可交接，命令沿用 `sh scripts/devtool.sh` 与项目驱动，失败轮次引用既有缺陷记录。
 
 ## 目标与影响
 
@@ -15,7 +15,7 @@
 
 - 任务分级（T0 / T1 / T2 / T3）与编排方式（单步直做 / 单子代理 / 垂直切片并行；遵循 ≤2 层反嵌套）：
 - 垂直切片拆批清单（单批目标 ≤30 文件、软上限 40 文件；标明每片可独立编译/过测范围与冻结接口契约）：
-- 骨架锁与允许改动范围（主控先搭核心接口/数据结构基线后用 `--lock` 锁死，再用 `--allow` 限定实现目录；执行 `python3 scripts/task.py -- python3 scripts/check.py --changed --lock <骨架> --allow <目录>` 硬拦截越界改动）：
+- 骨架锁与允许改动范围（主控先搭核心接口/数据结构基线后用 `--lock` 锁死，再用 `--allow` 限定实现目录；执行 `sh scripts/devtool.sh check --changed --lock <骨架> --allow <目录>` 硬拦截越界改动）：
 - 不准兜底与遇阻停机规则（上游契约已保证的字段/状态直接信任并 Fail-Fast，不准私加静默兜底/双轨兼容/临时补丁；按架子写不下去必须停下来找主控改设计；优先补“坏输入必须报错”的反兜底单测）：
 - 初始契约例外与有意暂缓项（带入后续双审[审核与契约例外账本](review-ledger-template.md)，防复审反复翻案）：
 - 最可能使方案无法成立的未知，以及优先验证它的最小步骤：

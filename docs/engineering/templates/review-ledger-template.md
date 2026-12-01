@@ -10,10 +10,10 @@
 - **任务分级**：`T1 / T2 / T3-Slice-N`（单批目标 ≤30 文件，软上限 40 文件，含测试 ≤50）
 - **基线与锚点**：`SLICE_BASE_REF=<sha>` | `R1_BASE_REF=<sha>` | `R1_END_REF=<sha>`
 - **改动文件分层清单**：
-  - **A 类（生产核心代码，含 `scripts/check.py`、`scripts/utm_guard.py`、`lint_gate_test.go`）**：`<files>`
-  - **B 类（测试与验收脚手架，含 `verify_setup_cli.py`、`smoke_release_contracts.py`、`utm_isolated_env.py`）**：`<files>`
+  - **A 类（生产核心代码，含 `tools/devtool/**/*.go` 中的生产代码、`scripts/devtool.sh`、`lint_gate_test.go`、`arch_guard_test.go`）**：`<files>`
+  - **B 类（测试与验收脚手架，含常规 `*_test.go`、`web/official-graph/verify.mjs`）**：`<files>`
   - **C 类（文档与规范）**：`<files>`
-- **开审前定向门禁与 `diff_guard` 回执**：`python3 scripts/task.py -- python3 scripts/check.py --changed [--lock ... --allow ...]`（退出码 `0`、耗时 `<Ns>`；此阶段不跑全量；将 `diff_guard` 吐出的新增防御/兜底/豁免/跨层 `import` 关注清单贴入 R1 指令）
+- **开审前定向门禁与 `diff_guard` 回执**：`sh scripts/devtool.sh check --changed [--lock ... --allow ...]`（退出码 `0`、耗时 `<Ns>`；此阶段不跑全量；将 `diff_guard` 吐出的新增防御/兜底/豁免/跨层 `import` 关注清单贴入 R1 指令）
 
 ---
 
@@ -41,9 +41,9 @@
 - **已确认契约例外账本（严禁翻案）**：`<粘贴第 1 节表格>`
 
 ### 审查硬约束
-1. 重点核对 Memlane 红线（Cognee 零侵入、`.local/daily` 隔离、禁清 `build/`、`ML001–ML022`、模型参数契约、并发与锁安全）及本切片核心契约。
-2. **反过度防御与架构贴合核查**：逐条过堂 `diff_guard` 拎出的新增 `except`/兜底分支/`memlane:allow-guard`/新增跨层 `import`；凡是违背原设计的绕路补丁、上游已保证还多写的防御、或为过测塞进生产代码的临时特判，按 A 类 P1 直接打回要求删掉。
-3. **禁止运行全量测试套件**（`check.py --full`、`go test ./...`）；单次只读核实命令 ≤10 秒。
+1. 重点核对 Memlane 红线（历史 Cognee 库只读、`.local/daily` 隔离、禁清 `build/`、`ML008–ML012` / `ML018`、模型参数契约、并发与锁安全）及本切片核心契约。
+2. **反过度防御与架构贴合核查**：逐条过堂 `diff_guard` 拎出的新增错误吞噬/兜底分支/`memlane:allow-guard`/新增跨层 `import`；凡是违背原设计的绕路补丁、上游已保证还多写的防御、或为过测塞进生产代码的临时特判，按 A 类 P1 直接打回要求删掉。
+3. **禁止运行全量测试套件**（`sh scripts/devtool.sh check --full`、`go test ./...`）；单次只读核实命令 ≤10 秒。
 4. B 类文件提 P1 必须勾选 `[①假绿 / ②掩盖缺陷 / ③污染环境 / ④泄密]` 并给出真实（非合成 mock）触发路径，否则必须归为 P2。
 5. **固定输出结构**（≤600 字）：
    - `### P0 / P1 阻断项`（`[ID | 文件:行号 | A/B/C | P0/P1 | B类依据①-④ | 真实影响与修复建议]`；无则写 `无`）
@@ -73,7 +73,7 @@
 ### 2. R1 待闭环问题清单（逐项核验）
 | ID | 分层 | 级别 | R1 问题描述 | 修复摘要与文件:行号 | 定向验证回执 |
 | --- | --- | --- | --- | --- | --- |
-| R1-01 | A/B | P0/P1 | `<issue>` | `<fix summary>` | `check.py --changed` exit 0 |
+| R1-01 | A/B | P0/P1 | `<issue>` | `<fix summary>` | `sh scripts/devtool.sh check --changed` exit 0 |
 
 ### 3. 复审硬约束
 1. **仅审查**：① 上表 R1 问题是否真正闭环；② `R1→R2` 增量 diff 是否引入**新的 P0 或 A 类生产 P1 回归**。
@@ -96,4 +96,4 @@
 | --- | --- | --- | --- | --- |
 | R3-01 | `<item (A/B/C)>` | `情况 A / 情况 B` | `<cmd & result>` | `<verdict>` |
 
-- **冻结后单一全量门禁回执**：`python3 scripts/task.py -- python3 scripts/check.py --full`（候选发版 `--release`），退出码 `0`、耗时 `<Ns>`。
+- **冻结后单一全量门禁回执**：`sh scripts/devtool.sh check --full`（候选发版 `--release`），退出码 `0`、耗时 `<Ns>`。

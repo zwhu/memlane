@@ -269,7 +269,7 @@ func checkZeroPythonInRepo(root string) []string {
 			}
 			return nil
 		}
-		if filepath.Ext(entry.Name()) == ".py" {
+		if strings.EqualFold(filepath.Ext(entry.Name()), ".py") {
 			violations = append(violations, fmt.Sprintf("%s: Python file in repository", path))
 		}
 		return nil
@@ -289,7 +289,7 @@ func TestZeroPythonInRepo(t *testing.T) {
 func TestArchitectureGuardSelfTest(t *testing.T) {
 	t.Run("zero Python in repository", func(t *testing.T) {
 		root := t.TempDir()
-		blocked := []string{"app/check.py", "core/check.py", "engines/check.py", "root.py", "scripts/check.py", "web/check.py"}
+		blocked := []string{"app/check.py", "core/check.py", "engines/check.py", "root.py", "scripts/check.py", "upper.PY", "web/check.py"}
 		skipped := []string{".git", ".local", ".cache", "build", "vendor", "node_modules", "docs/process"}
 		paths := append([]string(nil), blocked...)
 		for _, dir := range skipped {

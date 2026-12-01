@@ -55,7 +55,7 @@ flowchart LR
 
 ## 3. 生产组件与复用边界
 
-桌面端共享动效令牌、弹簧预设与自绘帧调度统一集中在 [motion_tokens.go](../../kit/ui/motion_tokens.go)，并受 `scripts/lint.py` 静态门禁强制守护（`ML008` 禁止在非动效模块直调 `AnimationFrame()` 且强制 `ReduceMotion` 守卫、`ML009` 禁止 `<500ms` 高频 `c.After` 轮询、`ML010`/`ML011` 禁止在 `Draw`/`DrawOver`/`App.View` 热路径做磁盘 I/O、休眠或网络调用）。
+桌面端共享动效令牌、弹簧预设与自绘帧调度统一集中在 [motion_tokens.go](../../kit/ui/motion_tokens.go)，并受 `sh scripts/devtool.sh lint`（`tools/devtool/lint.go`）静态门禁强制守护（`ML008` 禁止在非动效模块直调 `AnimationFrame()` 且强制 `ReduceMotion` 守卫、`ML009` 禁止 `<500ms` 高频 `c.After` 轮询、`ML010`/`ML011` 禁止在 `Draw`/`DrawOver`/`App.View` 热路径做磁盘 I/O、休眠或网络调用）。
 
 - **稳定 Key 与代次隔离**：组件与列表项必须使用稳定 `Key`，禁止用帧时间、随机值、Token 数或进度数字当 `Key`；同阶段收到文案/数据更新时只更新内容、不重播整段入场。`TimelineOptions.Run` 与 `KeyframeOptions.Run` 仅在阶段或尝试代次真实变化时递增。
 - **阶段中断与重入**：阶段快速变化时从当前视觉位置平滑过渡到新目标，不额外等待旧动画结束；重开面板或切回页面只读取当前任务快照，不重发后台任务；任务取消、失败或新尝试出现时立即停掉旧循环并隔离过期回执。
@@ -70,5 +70,5 @@ flowchart LR
 
 ## 5. 验收底线
 
-- **性能预算守护**：回归须通过 `internal/simpledesktop/perf_budget_test.go`（冷启动首页 `<150ms`、帧耗时 `<12ms`/`<16ms`、切页堆内存 `<=25 MiB`）与 `scripts/lint.py`（`ML008–ML012`）。
+- **性能预算守护**：回归须通过 `internal/simpledesktop/perf_budget_test.go`（冷启动首页 `<150ms`、帧耗时 `<12ms`/`<16ms`、切页堆内存 `<=25 MiB`）与 `sh scripts/devtool.sh lint`（`tools/devtool/lint.go`）（`ML008–ML012`）。
 - **Native 实窗对照**：每次新增或调整动效均须在 `1200×820` 实际 Native 窗口对照原型检验浅色、深色与「减少动态效果」三种状态，核实以下不变量：稳定阶段不反复重播；重复点击不重复启动任务；切离/重开不丢后台任务；过期回执不覆盖当前状态；静止或隐藏后零帧率空转；动画完成不写入业务数据或伪造任务成功。

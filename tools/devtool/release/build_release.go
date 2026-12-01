@@ -713,7 +713,19 @@ func withWorktreeForRef(repoRoot, commit string, use func(string) error) (err er
 	if err != nil {
 		return err
 	}
-	for _, name := range []string{".local", ".cache"} {
+	wtCache := filepath.Join(wt, ".cache")
+	info, err := os.Lstat(wtCache)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		if err := os.Mkdir(wtCache, 0755); err != nil {
+			return err
+		}
+	case err != nil:
+		return err
+	case !info.IsDir():
+		return fmt.Errorf("worktree cache is not a directory: %s", wtCache)
+	}
+	for _, name := range []string{".local", filepath.Join(".cache", "go-build")} {
 		source, target := filepath.Join(root, name), filepath.Join(wt, name)
 		_, sourceErr := os.Stat(source)
 		_, targetErr := os.Lstat(target)

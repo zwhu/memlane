@@ -123,6 +123,11 @@ func TestDiffGuardGoImportBoundaries(t *testing.T) {
 		rel, imported string
 		blocked       bool
 	}{
+		{"tools/devtool/main.go", "golang.org/x/sys/unix", true},
+		{"tools/devtool/release/build_release.go", "github.com/pkg/errors", true},
+		{"tools/devtool/main.go", "C", true},
+		{"tools/devtool/release/build_release.go", root + "/kit/daemon", true},
+		{"tools/devtool/site/prepare_release_site.go", "crypto/sha256", false},
 		{"kit/sample.go", root, true},
 		{"kit/sample.go", root + "/core", true},
 		{"kit/sample.go", root + "/core/domain", true},
@@ -233,6 +238,7 @@ func TestDiffGuardPythonFreezeAndScope(t *testing.T) {
 	paths := []string{
 		"app/new.py", "cmd/new.py", "core/new.py", "engine/new.py", "engines/new.py",
 		"internal/new.py", "kit/new.py", "new.py", "scripts/test_mod.py", "web/new.py", "scripts/diff_guard.py",
+		"scripts/hack.PY", "Mixed.Py",
 	}
 	for _, rel := range paths {
 		writeDevtoolFixture(t, root, rel, "pass\n")

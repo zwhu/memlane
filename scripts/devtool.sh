@@ -38,21 +38,49 @@ export GOPATH="$REPO_ROOT/.local/gopath"
 export GOCACHE="$REPO_ROOT/.cache/go-build"
 export GOTOOLCHAIN=local
 BIN="$REPO_ROOT/.cache/devtool/devtool"
-NEED_BUILD=0
-if ! [ -x "$BIN" ] ||
-    [ -n "$(find "$REPO_ROOT/go.mod" -newer "$BIN" 2>/dev/null)" ] ||
-    [ -n "$(find "$REPO_ROOT/tools/devtool" -type f -name '*.go' ! -name '*_test.go' -newer "$BIN" 2>/dev/null)" ]; then
-    NEED_BUILD=1
+SIG_FILE="$BIN.sig"
+
+hash_stdin() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256
+    else
+        cksum
+    fi
+}
+
+MANIFEST_SIG=$(
+    cd "$REPO_ROOT"
+    {
+        printf 'repo=%s\ngo=%s\n' "$REPO_ROOT" "$GO_BIN"
+        {
+            printf 'go.mod\n'
+            find tools/devtool -type f -name '*.go' ! -name '*_test.go' | LC_ALL=C sort
+        } | while IFS= read -r rel; do
+            printf 'file=%s\n' "$rel"
+            cat "$REPO_ROOT/$rel"
+            printf '\n---\n'
+        done
+    } | hash_stdin
+)
+CACHED_SIG=
+if [ -f "$SIG_FILE" ]; then
+    CACHED_SIG=$(cat "$SIG_FILE")
 fi
 
-if [ "$NEED_BUILD" = 1 ]; then
+if ! [ -x "$BIN" ] || [ -z "$MANIFEST_SIG" ] || [ "$MANIFEST_SIG" != "$CACHED_SIG" ]; then
     mkdir -p "$REPO_ROOT/.cache/devtool"
     TMP_BIN=$(mktemp "$REPO_ROOT/.cache/devtool/.devtool.XXXXXX")
-    trap 'rm -f "$TMP_BIN"' 0
+    TMP_SIG=""
+    trap 'rm -f "$TMP_BIN" "$TMP_SIG"' 0
     trap 'exit 1' HUP INT TERM
-    (cd "$REPO_ROOT" && CGO_ENABLED=0 GOPATH="$GOPATH" GOCACHE="$GOCACHE" GOTOOLCHAIN=local "$GO_BIN" build -o "$TMP_BIN" ./tools/devtool)
+    TMP_SIG=$(mktemp "$REPO_ROOT/.cache/devtool/.devtool.sig.XXXXXX")
+    (cd "$REPO_ROOT" && CGO_ENABLED=0 GOFLAGS= GOPATH="$GOPATH" GOCACHE="$GOCACHE" GOTOOLCHAIN=local "$GO_BIN" build -o "$TMP_BIN" ./tools/devtool)
     chmod 0755 "$TMP_BIN"
+    printf '%s\n' "$MANIFEST_SIG" > "$TMP_SIG"
     mv -f "$TMP_BIN" "$BIN"
+    mv -f "$TMP_SIG" "$SIG_FILE"
     trap - 0 HUP INT TERM
 fi
 

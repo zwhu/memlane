@@ -443,21 +443,36 @@ func TestDryRunGitRefValidatesTargetRefNotDirtyWorkspace(t *testing.T) {
 	if _, err := os.Stat(out); !os.IsNotExist(err) {
 		t.Fatalf("output dir stat = %v", err)
 	}
-	files := map[string]string{".local/toolchain.txt": "keep-local\n", ".cache/go-build.txt": "keep-cache\n"}
+	files := map[string]string{
+		".local/toolchain.txt":      "keep-local\n",
+		".cache/go-build/entry.txt": "keep-cache\n",
+		".cache/devtool/devtool":    "main-v2\n",
+	}
 	for name, body := range files {
 		writeFixture(t, filepath.Join(root, name), body)
 	}
 	var worktreeParent string
 	check(t, withWorktreeForRef(root, head, func(wt string) error {
 		worktreeParent = filepath.Dir(wt)
-		for _, name := range []string{".local", ".cache"} {
+		for _, name := range []string{".local", ".cache/go-build"} {
 			info, err := os.Lstat(filepath.Join(wt, name))
 			check(t, err)
 			if info.Mode()&os.ModeSymlink == 0 {
 				t.Errorf("%s is not a symlink", name)
 			}
 		}
+		info, err := os.Lstat(filepath.Join(wt, ".cache"))
+		check(t, err)
+		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			t.Fatal("worktree .cache is not a real directory")
+		}
 		requireEqual(t, readFixture(t, filepath.Join(wt, ".local/toolchain.txt")), "keep-local\n")
+		requireEqual(t, readFixture(t, filepath.Join(wt, ".cache/go-build/entry.txt")), "keep-cache\n")
+		if _, err := os.Lstat(filepath.Join(wt, ".cache/devtool")); !os.IsNotExist(err) {
+			t.Fatalf("worktree devtool cache stat = %v", err)
+		}
+		writeFixture(t, filepath.Join(wt, ".cache/devtool/devtool"), "old-v1\n")
+		requireEqual(t, readFixture(t, filepath.Join(root, ".cache/devtool/devtool")), "main-v2\n")
 		return nil
 	}))
 	if _, err := os.Stat(worktreeParent); !os.IsNotExist(err) {
