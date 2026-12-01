@@ -1,0 +1,280 @@
+package gateway
+
+import (
+	"context"
+	"errors"
+	"log"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/zwhu/memlane/core/domain"
+	"github.com/zwhu/memlane/core/engine"
+)
+
+func (s *Server) projectFileAccess(w http.ResponseWriter, r *http.Request) (domain.Project, engine.FileSyncer, bool) {
+	if !s.management(w, r) {
+		return domain.Project{}, nil, false
+	}
+	syncer, ok := engine.AsFileSyncer(s.cfg.Engine)
+	if !ok {
+		writeEngineError(w, engine.ErrUnsupportedCapability)
+		return domain.Project{}, nil, false
+	}
+	project, err := s.cfg.Store.GetProject(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeDomainError(w, err)
+		return domain.Project{}, nil, false
+	}
+	if strings.TrimSpace(project.DatasetID) == "" {
+		writeError(w, 404, "not_found", "project has no bound dataset")
+		return domain.Project{}, nil, false
+	}
+	return project, syncer, true
+}
+
+func projectFileRootID(projectID, path string) string {
+	return "root-" + digest([]byte(projectID + "|" + path))[:16]
+}
+
+func (s *Server) syncProjectFiles(w http.ResponseWriter, r *http.Request) {
+	project, syncer, ok := s.projectFileAccess(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		RootID string `json:"root_id"`
+		Path   string `json:"path"`
+	}
+	if r.Body != nil && r.Body != http.NoBody && r.ContentLength != 0 && !decodeJSON(w, r, 16<<10, &body) {
+		return
+	}
+	body.Path, body.RootID = strings.TrimSpace(body.Path), strings.TrimSpace(body.RootID)
+	var path string
+	if body.Path == "" && body.RootID != "" {
+		for _, alias := range project.Aliases {
+			if candidate, ok := resolveAuthorizedRepoPath(strings.TrimSpace(alias), project.Aliases); ok && projectFileRootID(project.ID, candidate) == body.RootID {
+				path = candidate
+				break
+			}
+		}
+		if path == "" {
+			writeError(w, 404, "not_found", "registered file root not found")
+			return
+		}
+	} else {
+		path, ok = resolveAuthorizedRepoPath(body.Path, project.Aliases)
+		if !ok {
+			writeError(w, 403, "forbidden", "path must match a registered local project directory")
+			return
+		}
+	}
+	rootID := projectFileRootID(project.ID, path)
+	if body.RootID != "" && body.RootID != rootID {
+		writeError(w, 400, "invalid_argument", "root_id does not match path")
+		return
+	}
+	key := [2]string{project.DatasetID, rootID}
+	if !s.startProjectFileSync(key) {
+		writeError(w, 409, "file_sync_already_active", "file sync already active")
+		return
+	}
+
+	type outcome struct {
+		result engine.FileSyncResult
+		err    error
+	}
+	ctx := r.Context()
+	done := make(chan outcome, 1)
+	go func() {
+		var out outcome
+		defer func() {
+			s.finishProjectFileSync(key)
+			done <- out
+		}()
+		lifetime, settle := context.WithCancel(context.WithoutCancel(ctx))
+		defer settle()
+		scanCtx, cancel := context.WithTimeout(lifetime, 30*time.Second)
+		defer cancel()
+		out.result, out.err = syncer.SyncFiles(scanCtx, engine.FileSyncRequest{
+			Scope: engine.Scope{DatasetID: project.DatasetID}, RootID: rootID, CanonicalPath: path,
+			BindingVersion: int64(project.DesiredRevision),
+			VerifyBinding: func(ctx context.Context) error {
+				return s.verifyProjectFileBinding(ctx, lifetime, project, path)
+			},
+		})
+		cancel()
+		settle()
+		if out.result.OK {
+			catalogCtx, cancelCatalog := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancelCatalog()
+			s.refreshFileCatalog(catalogCtx, project.DatasetID)
+		}
+	}()
+	select {
+	case out := <-done:
+		var conflict *engine.EngineError
+		switch {
+		case out.err == nil:
+			writeJSON(w, 200, out.result)
+		case errors.As(out.err, &conflict) && conflict.Code == "file_sync_already_active":
+			writeError(w, 409, conflict.Code, conflict.Message)
+		default:
+			writeEngineError(w, out.err)
+		}
+	case <-ctx.Done():
+		writeEngineError(w, ctx.Err())
+	}
+}
+
+func (s *Server) verifyProjectFileBinding(ctx, lifetime context.Context, project domain.Project, path string) error {
+	s.registryMu.Lock()
+	authorized := false
+	defer func() {
+		if !authorized {
+			s.registryMu.Unlock()
+		}
+	}()
+	readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	current, err := s.cfg.Store.GetProject(readCtx, project.ID)
+	if err != nil {
+		return err
+	}
+	if current.DatasetID != project.DatasetID || current.DesiredRevision != project.DesiredRevision {
+		return engine.ErrConflict
+	}
+	for _, alias := range current.Aliases {
+		if candidate, ok := resolveAuthorizedRepoPath(strings.TrimSpace(alias), current.Aliases); ok && candidate == path {
+			// The native engine ends this context after the publish transaction.
+			// Other implementations release it no later than SyncFiles returning.
+			authorized = true
+			release := sync.OnceFunc(s.registryMu.Unlock)
+			stop := context.AfterFunc(ctx, release)
+			context.AfterFunc(lifetime, func() {
+				stop()
+				release()
+			})
+			return nil
+		}
+	}
+	return engine.ErrConflict
+}
+
+func (s *Server) startProjectFileSync(key [2]string) bool {
+	s.fileSyncMu.Lock()
+	defer s.fileSyncMu.Unlock()
+	if _, active := s.fileSyncActive[key]; active {
+		return false
+	}
+	if s.fileSyncActive == nil {
+		s.fileSyncActive = make(map[[2]string]struct{})
+	}
+	s.fileSyncActive[key] = struct{}{}
+	return true
+}
+
+func (s *Server) finishProjectFileSync(key [2]string) {
+	s.fileSyncMu.Lock()
+	delete(s.fileSyncActive, key)
+	s.fileSyncMu.Unlock()
+}
+
+func (s *Server) refreshFileCatalog(ctx context.Context, ds string) {
+	if _, err := s.SyncDatasetCatalog(ctx, ds); err != nil {
+		log.Printf("project files catalog refresh: %s", sanitizeError(err))
+	}
+}
+
+func (s *Server) listProjectFiles(w http.ResponseWriter, r *http.Request) {
+	project, syncer, ok := s.projectFileAccess(w, r)
+	if !ok {
+		return
+	}
+	query := r.URL.Query()
+	items, err := syncer.ListFiles(r.Context(), engine.FileListRequest{
+		Scope: engine.Scope{DatasetID: project.DatasetID}, RootID: query.Get("root_id"),
+		Limit: parseLimit(query.Get("limit"), 50, 200), Cursor: query.Get("cursor"),
+	})
+	if err != nil {
+		writeEngineError(w, err)
+		return
+	}
+	writeJSON(w, 200, items)
+}
+
+func (s *Server) extractProjectFile(w http.ResponseWriter, r *http.Request) {
+	project, _, ok := s.projectFileAccess(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		ExpectedContentHash string `json:"expected_content_hash"`
+	}
+	if r.Body != nil && r.Body != http.NoBody && r.ContentLength != 0 && !decodeJSON(w, r, 16<<10, &body) {
+		return
+	}
+	if strings.TrimSpace(body.ExpectedContentHash) == "" {
+		writeError(w, 400, "invalid_argument", "expected_content_hash is required")
+		return
+	}
+	ctx := r.Context()
+	docID := r.PathValue("doc_id")
+	scope := engine.Scope{DatasetID: project.DatasetID}
+	item, err := s.cfg.Engine.GetItem(ctx, scope, docID)
+	if errors.Is(err, engine.ErrDatasetNotProvisioned) {
+		err = engine.ErrNotFound
+	}
+	if err != nil {
+		writeEngineError(w, err)
+		return
+	}
+	kind, _ := item.Metadata["native_kind"].(string)
+	path, _ := item.Metadata["source_path"].(string)
+	if kind != "file" && (kind != "" || path == "") {
+		writeError(w, 400, "invalid_argument", "document is not a synced file")
+		return
+	}
+	if item.ContentHash != body.ExpectedContentHash {
+		writeError(w, 409, "content_hash_mismatch", "file content changed since last read")
+		return
+	}
+	digest, err := s.expectedActiveModelDigest(ctx)
+	if err != nil || digest == "" {
+		writeError(w, 503, "generation_not_configured", "active generation model is unavailable")
+		return
+	}
+	if rootID, _ := item.Metadata["root_id"].(string); rootID != "" {
+		// Reserve this root while extracting and re-read the hash under the
+		// reservation. A management sync cannot swap the model input meanwhile.
+		key := [2]string{scope.DatasetID, rootID}
+		if !s.startProjectFileSync(key) {
+			writeError(w, 409, "file_sync_already_active", "file sync already active")
+			return
+		}
+		defer s.finishProjectFileSync(key)
+		current, err := s.cfg.Engine.GetItem(ctx, scope, docID)
+		if err != nil {
+			writeEngineError(w, err)
+			return
+		}
+		if current.ContentHash != body.ExpectedContentHash {
+			writeError(w, 409, "content_hash_mismatch", "file content changed since last read")
+			return
+		}
+	}
+	res, err := s.cfg.Engine.Extract(ctx, engine.ExtractRequest{
+		Scope: scope, DocIDs: []string{docID}, Mode: engine.ExtractModeDocuments,
+		ExpectedModelDigest: digest, OutputLanguage: s.cfg.OutputLanguage,
+	})
+	if err != nil {
+		writeEngineError(w, err)
+		return
+	}
+	s.refreshFileCatalog(ctx, project.DatasetID)
+	writeJSON(w, 200, map[string]any{
+		"ok": true, "project_id": project.ID, "dataset_id": project.DatasetID, "document_id": docID,
+		"touched_doc_ids": res.TouchedDocIDs, "pipeline_run_id": res.PipelineRunID, "model_digest": res.ModelDigest,
+	})
+}

@@ -90,6 +90,8 @@ type Server struct {
 
 	codeIndexMu       sync.Mutex
 	codeIndexInFlight map[string]struct{}
+	fileSyncMu        sync.Mutex
+	fileSyncActive    map[[2]string]struct{}
 
 	toolGraph      toolGraphCoordinator
 	monitorHistory runtimeMonitorHistory
@@ -225,6 +227,9 @@ func (s *Server) routes() http.Handler {
 	both("GET", "/projects/{id}/code-activity", s.projectCodeActivity)
 	both("POST", "/projects/{id}/code-dataset", s.ensureProjectCodeDataset)
 	both("POST", "/projects/{id}/code-index", s.triggerProjectCodeIndex)
+	both("POST", "/projects/{id}/files/sync", s.syncProjectFiles)
+	both("GET", "/projects/{id}/files", s.listProjectFiles)
+	both("POST", "/projects/{id}/files/{doc_id}/extract", s.extractProjectFile)
 	both("GET", "/activity/pipeline-runs", s.listPipelineRuns)
 	mux.HandleFunc("PUT /api/projects/{id}/acl", s.projectACL)
 	mux.HandleFunc("PUT /api/projects/{id}/acl/{agent_id}", s.projectACL)

@@ -94,20 +94,36 @@ func markGraphDirty(ctx context.Context, tx *sql.Tx, ds string) error {
 	return err
 }
 func deleteGraphDocumentSources(ctx context.Context, tx *sql.Tx, ds, id string) error {
-	rows, err := tx.QueryContext(ctx, "SELECT DISTINCT edge_id FROM edge_sources WHERE dataset_id=? AND document_id=?", ds, id)
+	return revokeGraphDocumentSources(ctx, tx, ds, id, "")
+}
+
+func revokeGraphDocumentSources(ctx context.Context, tx *sql.Tx, ds, id, keepHash string) error {
+	const sources = " FROM edge_sources WHERE dataset_id=? AND document_id=? AND (?='' OR content_hash<>?)"
+	args := []any{ds, id, keepHash, keepHash}
+	rows, err := tx.QueryContext(ctx, "SELECT DISTINCT edge_id"+sources, args...)
 	if err != nil {
 		return err
 	}
 	affected, err := collectRows(rows, func(rows *sql.Rows) (string, error) { var id string; err := rows.Scan(&id); return id, err })
-	if err != nil || len(affected) == 0 {
+	if err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, "DELETE FROM edge_sources WHERE dataset_id=? AND document_id=?", ds, id); err != nil {
+	if len(affected) == 0 {
+		if keepHash != "" {
+			return markGraphDirty(ctx, tx, ds)
+		}
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, "DELETE"+sources, args...); err != nil {
 		return err
 	}
-	const orphan = `SELECT id FROM edges WHERE dataset_id=? AND id IN (SELECT value FROM json_each(?))
+	orphan := `SELECT id FROM edges WHERE dataset_id=? AND id IN (SELECT value FROM json_each(?))
+ AND NOT EXISTS(SELECT 1 FROM edge_sources s WHERE s.dataset_id=edges.dataset_id AND s.edge_id=edges.id)`
+	if keepHash == "" {
+		orphan = `SELECT id FROM edges WHERE dataset_id=? AND id IN (SELECT value FROM json_each(?))
  AND NOT EXISTS(SELECT 1 FROM edge_sources s JOIN documents d ON d.dataset_id=s.dataset_id AND d.id=s.document_id AND d.content_hash=s.content_hash
  WHERE s.dataset_id=edges.dataset_id AND s.edge_id=edges.id AND d.lifecycle_state='active')`
+	}
 	if _, err := tx.ExecContext(ctx, "UPDATE edges SET superseded_by=NULL,superseded_at='' WHERE dataset_id=? AND superseded_by IN ("+orphan+")", ds, ds, jsonList(affected)); err != nil {
 		return err
 	}

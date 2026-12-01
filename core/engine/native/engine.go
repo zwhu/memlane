@@ -48,7 +48,8 @@ type Engine struct {
 	bgWake       chan struct{}
 	bgMu         sync.Mutex
 	bgQueue      []string
-	bgJobs       map[string]bool // true when a running job needs another pass
+	bgJobs       map[string]bool        // true when a running job needs another pass
+	fileScans    map[[2]string]struct{} // guarded by bgMu
 }
 
 var (
@@ -137,6 +138,12 @@ func Open(ctx context.Context, cfg Config) (*Engine, error) {
 	if err := e.restoreModel(ctx); err != nil {
 		return nil, errors.Join(err, store.Close())
 	}
+	if err := store.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, "UPDATE file_scan_runs SET phase='cancelled', finished_at=? WHERE phase='running'", nowText())
+		return err
+	}); err != nil {
+		return nil, errors.Join(err, store.Close())
+	}
 	e.bgCtx, e.bgCancel = context.WithCancel(context.WithoutCancel(ctx))
 	if e.embedder != nil {
 		if err := e.startBackfills(ctx); err != nil {
@@ -163,7 +170,9 @@ func (e *Engine) Close() error {
 		e.drainCond.Wait()
 	}
 	e.modelMu.Unlock()
+	e.bgMu.Lock()
 	e.bgCancel()
+	e.bgMu.Unlock()
 	e.bgWG.Wait()
 	e.lifecycle.Lock()
 	defer e.lifecycle.Unlock()
@@ -428,15 +437,20 @@ func (e *Engine) Ingest(ctx context.Context, req engine.IngestRequest) (engine.I
 	if e.embedder == nil || len(chunks) == 0 {
 		return out, nil
 	}
+	return out, e.encodeCommittedChunks(ctx, chunks, embedInfo, observed)
+}
+
+func (e *Engine) encodeCommittedChunks(ctx context.Context, chunks []ChunkRecord, embedInfo EmbeddingSpaceInfo, observed datasetSpace) error {
+	ds := chunks[0].DatasetID
 	vectors, err := e.embed(ctx, chunks, embedInfo)
 	if err != nil {
 		if storageErr := e.markEmbeddingFailure(ctx, chunks, err, "", nil); storageErr != nil {
-			return out, storageErr
+			return storageErr
 		}
 		if errors.Is(err, ErrEmbedderUnavailable) {
-			return out, nil
+			return nil
 		}
-		return out, err
+		return err
 	}
 	embedInfo.Dims = len(vectors[0])
 	var building bool
@@ -461,8 +475,12 @@ func (e *Engine) Ingest(ctx context.Context, req engine.IngestRequest) (engine.I
 			}
 		}
 		var remaining bool
+		ids := make([]int64, len(chunks))
+		for i, chunk := range chunks {
+			ids[i] = chunk.ID
+		}
 		err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM chunks WHERE dataset_id=? AND
-		 (document_id=? OR raw_entry_id=?) AND `+activeChunkSQL+")", ds, id, id).Scan(&remaining)
+		 id IN (SELECT value FROM json_each(?)) AND `+activeChunkSQL+")", ds, jsonList(ids)).Scan(&remaining)
 		if err != nil || !remaining {
 			return err
 		}
@@ -478,7 +496,7 @@ func (e *Engine) Ingest(ctx context.Context, req engine.IngestRequest) (engine.I
 	if err == nil && building {
 		e.scheduleBackfill(ds)
 	}
-	return out, err
+	return err
 }
 func dateSource(day string) string {
 	if day != "" {
@@ -514,6 +532,7 @@ func scanItem(row rowScanner) (engine.Item, error) {
 	i.Name, i.Kind, i.MimeType = i.Label, mappedKind(kind), "text/markdown"
 	var err error
 	i.Metadata, err = objectJSON(meta)
+	i.Metadata["native_kind"] = kind
 	if path != "" {
 		i.Metadata["source_path"] = path
 	}
@@ -558,6 +577,7 @@ func getItemTx(ctx context.Context, tx *sql.Tx, scope engine.Scope, id string) (
 		if err != nil {
 			return engine.Item{}, err
 		}
+		item.Metadata["native_kind"] = "qa"
 		item.Content = formatQA(item.Metadata)
 		item.Label = cleanSessionLabel(field(item.Metadata, "question"))
 		item.Name, item.UpdatedAt = item.Label, item.CreatedAt
