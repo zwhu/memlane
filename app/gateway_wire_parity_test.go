@@ -2736,9 +2736,9 @@ func TestGatewayWireParityNativeCapabilities(t *testing.T) {
 	}
 	var ctrlCaps settings.ControlCapabilities
 	check(control.RequestWithHeaders(ctx, "GET", "/v1/capabilities", nil, nil, &ctrlCaps, 0))
-	if !ctrlCaps.EngineReady || ctrlCaps.ToolGraphSupported() {
-		t.Fatalf("settings capabilities mismatch: ready=%v toolGraph=%v",
-			ctrlCaps.EngineReady, ctrlCaps.ToolGraphSupported())
+	if !ctrlCaps.EngineReady || ctrlCaps.ToolGraphSupported() || ctrlCaps.CodeSearchSupported() {
+		t.Fatalf("settings capabilities mismatch: ready=%v toolGraph=%v codeSearch=%v",
+			ctrlCaps.EngineReady, ctrlCaps.ToolGraphSupported(), ctrlCaps.CodeSearchSupported())
 	}
 
 	// 2. GET /api/projects/{id}/tool-graph/preview -> 200 {supported:false}.
