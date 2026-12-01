@@ -617,7 +617,7 @@ func TestToolGraphGlobalProjectSettingsAndCostConfirmation(t *testing.T) {
 	fixtureImage(t, tt, "tool-graph-settings")
 	a.toolGraph = toolGraphUIState{Open: true, Project: "p", Preview: &ToolGraphPreview{Sessions: 2, Steps: 7, Token: "reviewed"}}
 	tt = ui.NewTester(func(c *ui.Context) { ui.Column(c).Fill(); a.toolGraphDialog(c) }, 1200, 820)
-	for _, text := range []string{"工具记录建图", "采集到的工具记录会自动保存在「原始记录」中。需要在图谱中查看工具、文件等关系时，可以手动建图。", "可建图：2 个会话 · 7 条工具记录", "仅统计 Cognee 缓存中仍可用且尚未建图的工具记录。", "开始建图", "开始建图会调用当前模型并消耗 Token。"} {
+	for _, text := range []string{"工具记录建图", "采集到的工具记录会自动保存在「原始记录」中。需要在图谱中查看工具、文件等关系时，可以手动建图。", "可建图：2 个会话 · 7 条工具记录", "仅统计本地记忆引擎中仍可用且尚未建图的工具记录。", "开始建图", "开始建图会调用当前模型并消耗 Token。"} {
 		if !tt.HasText(text) {
 			t.Fatal("missing reviewed/cost boundary", text)
 		}

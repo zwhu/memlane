@@ -218,7 +218,7 @@ type selectedNodeInfo struct {
 	SourceDocID string
 }
 
-// SourceDocumentID returns the backing Cognee document/data ID when a selected
+// SourceDocumentID returns the backing memory engine document/data ID when a selected
 // graph node directly corresponds to a readable document or chunk; concept/entity
 // nodes without a direct document ID return empty string.
 func SourceDocumentID(raw string) string {

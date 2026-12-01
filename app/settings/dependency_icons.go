@@ -14,7 +14,7 @@ var dependencyIconFiles embed.FS
 
 var dependencyBrandIcons = func() map[string]*ui.SVG {
 	icons := map[string]*ui.SVG{}
-	for id, file := range map[string]string{"python": "python", "uv": "uv", "runtime": "runtime", "cognee-source": "cognee", "embedding": "huggingface", "agent-plugin": "agent_plugin"} {
+	for id, file := range map[string]string{"native-engine": "runtime", "runtime": "runtime", "agent-plugin": "agent_plugin"} {
 		b, err := dependencyIconFiles.ReadFile("dependency_icons/" + file + ".svg")
 		if err != nil {
 			panic(err)
@@ -34,12 +34,13 @@ func dependencyMark(tok *kitui.Tokens, c *ui.Context, id string) {
 
 func dependencyDisplayName(r bootstrap.Requirement) string {
 	switch r.ID {
+	case "native-engine":
+		if r.Name != "" {
+			return r.Name
+		}
+		return "原生记忆引擎"
 	case "runtime":
 		return "运行库"
-	case "embedding":
-		return "向量模型"
-	case "uv":
-		return "uv"
 	default:
 		return r.Name
 	}
@@ -51,10 +52,6 @@ func dependencyDisplayVersion(item bootstrap.Item) string {
 		return item.Observation.Version
 	}
 	switch r.ID {
-	case "cognee-source":
-		return r.Version[:min(7, len(r.Version))]
-	case "embedding":
-		return "BGE Small ZH v1.5"
 	case "agent-plugin":
 		parts := strings.SplitN(r.Version, " · ", 3)
 		if len(parts) >= 2 {

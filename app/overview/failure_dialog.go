@@ -163,7 +163,7 @@ func (a *ControllerOf[T]) RenderFailureDialog(c *ui.Context) {
 						metaLines = append(metaLines, "官方服务："+detail.ServiceEndpoint)
 					}
 					if detail.ServiceCommit != "" {
-						metaLines = append(metaLines, "Cognee 源码版本："+detail.ServiceCommit)
+						metaLines = append(metaLines, "记忆引擎版本："+detail.ServiceCommit)
 					}
 					if detail.EventUTC != "" {
 						metaLines = append(metaLines, "事件时间（UTC）："+detail.EventUTC)

@@ -324,8 +324,8 @@ func (a *App) triggerProvenanceBackfillOnce() {
 	}()
 }
 
-// A calendar date has no time zone or invented hour. Under the zero-patch Cognee
-// model (Option B), knowledge resolves dates by: earliest remembered key ->
+// A calendar date has no time zone or invented hour. Under the native memory
+// engine, knowledge resolves dates by: earliest remembered key ->
 // explicit first_source_date -> native session_date -> local createdAt fallback.
 func documentKnowledgeDay(d Document, location *time.Location) (string, bool) {
 	return reading.KnowledgeDay(location, d.Created, d.FirstSourceDate, metadataString(d, "first_source_date"), metadataString(d, "session_date"))

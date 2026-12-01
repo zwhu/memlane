@@ -141,7 +141,7 @@ func reportForDetail(event Event, detail FailureDetail) string {
 		fmt.Fprintf(&out, "官方服务：%s\n", detail.ServiceEndpoint)
 	}
 	if detail.ServiceCommit != "" {
-		fmt.Fprintf(&out, "Cognee 固定源码版本：%s\n", detail.ServiceCommit)
+		fmt.Fprintf(&out, "记忆引擎版本：%s\n", detail.ServiceCommit)
 	}
 	out.WriteString("\n## 官方失败记录\n")
 	if len(detail.TechRecords) == 0 {

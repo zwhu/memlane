@@ -54,7 +54,7 @@ func (a *App) projectDetail(c *ui.Context, s *pane) {
 			}
 			appFooter(c, "项目阅读栏").Padding(0, sp6).Children(func() {
 				if a.kind == "知识" {
-					homeText(c, "Cognee 提供", homeMeta)
+					homeText(c, "原生记忆引擎提供", homeMeta)
 				} else {
 					homeText(c, "本地原始记录", homeMeta)
 				}
@@ -145,11 +145,11 @@ func (a *App) projectDetail(c *ui.Context, s *pane) {
 		_, canCopy := reading.CopyBody(i.Body, !sessionHistoryMissing(*i) && (i.BodyLoaded || i.Detail != nil || (i.Document == nil && i.Preview != "")), i.ReadingState == "unavailable")
 		appFooter(c, "项目阅读栏").Padding(0, sp6).Gap(sp2).Children(func() {
 			if i.Kind == "知识" {
-				homeText(c, "Cognee 提供", homeMeta)
+				homeText(c, "原生记忆引擎提供", homeMeta)
 			} else if i.Session != nil && i.Session.ArchiveBacked {
 				homeText(c, "Memlane 本地归档", homeMeta)
 			} else {
-				homeText(c, "Cognee 提供 · 只读", homeMeta)
+				homeText(c, "原生记忆引擎提供 · 只读", homeMeta)
 			}
 			ui.Spacer(c)
 			if time.Now().Before(a.projectUI.CopyUntil) {

@@ -396,7 +396,7 @@ func TestBeta3StaleOwnerUpgradeRequiresExistingRuntimeConfig(t *testing.T) {
 	configPath := filepath.Join(root, "runtime.json")
 	a := newTestHost(Config{ConfigFile: configPath, OfficialData: filepath.Join(root, "store")}, nil)
 	s := &a.environment
-	s.SelectionLoaded, s.Python, s.UV = true, "/bin/sh", "/bin/sh"
+	s.SelectionLoaded = true
 	s.OwnerStatusChecked = true
 	s.OwnerStatus = &bootstrap.OwnerRuntimeStatus{StaleVersionDetected: true, OwnerFingerprint: "verified-owner"}
 	a.restartStaleRuntimeOwnerHook = func(context.Context, bootstrap.FirstRuntime, string) error {
@@ -468,7 +468,9 @@ func TestBeta3DailyStartupFailureRequiresExplicitRetry(t *testing.T) {
 			if !tt.HasText("记忆服务启动失败") || !tt.HasText(s.RuntimeStartError) || !tt.HasText("重试启动") {
 				t.Fatal("overview did not show the startup failure")
 			}
-			a.config.ServiceEnvironmentFile = filepath.Join(t.TempDir(), "missing-environment.json")
+			a.inspectLocalRuntime = func(context.Context, string, bootstrap.EnvironmentOptions) (bootstrap.LocalRuntimeStatus, error) {
+				return bootstrap.LocalRuntimeStatus{}, errors.New("synthetic-config-error")
+			}
 			s.Error = "environment error from previous detection"
 			a.page, a.access.SettingsSection = "设置", "服务"
 			tt.Frame()
@@ -479,7 +481,7 @@ func TestBeta3DailyStartupFailureRequiresExplicitRetry(t *testing.T) {
 			drainReading(t, updates, func() bool { return !s.Loading })
 			tt.SetDark(true)
 			tt.Frame()
-			if !tt.HasText("重新检测") || tt.HasText("重试启动") || !tt.HasText("missing-environment.json") {
+			if !tt.HasText("重新检测") || tt.HasText("重试启动") || !tt.HasText("synthetic-config-error") {
 				t.Fatal("service settings offered an ineffective retry for a configuration error")
 			}
 			a.page = "总览"
@@ -487,7 +489,6 @@ func TestBeta3DailyStartupFailureRequiresExplicitRetry(t *testing.T) {
 			if !tt.HasText("重新检测") || tt.HasText("重试启动") {
 				t.Fatal("overview offered an ineffective retry for a configuration error")
 			}
-			a.config.ServiceEnvironmentFile = ""
 			a.inspectLocalRuntime = func(context.Context, string, bootstrap.EnvironmentOptions) (bootstrap.LocalRuntimeStatus, error) {
 				return bootstrap.LocalRuntimeStatus{State: "stopped"}, nil
 			}
@@ -561,7 +562,6 @@ func TestBeta3FirstDailyOwnerInspectionFailureOffersRecheck(t *testing.T) {
 
 func TestBeta3WizardFailedStaleOwnerRestartAfterStopRequiresExplicitStartup(t *testing.T) {
 	config, _ := beta3SetupRuntimeConfig(t)
-	config.ServiceEnvironmentFile = filepath.Join(t.TempDir(), "missing-environment.json")
 	a := newTestHost(config, nil)
 	s := &a.environment
 	if !a.initialSetup {
@@ -605,7 +605,6 @@ func TestBeta3WizardFailedStaleOwnerRestartAfterStopRequiresExplicitStartup(t *t
 		t.Fatalf("wizard did not remain stopped with explicit recovery: error=%q, busy=%t, startups=%d", s.Error, s.Busy, startups.Load())
 	}
 
-	a.config.ServiceEnvironmentFile = ""
 	a.RefreshOnFocus(a.page == "设置")
 	drainReading(t, updates, func() bool {
 		return !s.ownerInspecting && !s.HostsLoading && !s.Loading

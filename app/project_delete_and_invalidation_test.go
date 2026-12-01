@@ -58,10 +58,10 @@ func TestProjectDetailDeleteDialogFailureAndSuccessSync(t *testing.T) {
 	a.overviewState.DayTotal = 1
 
 	tt := ui.NewTester(a.View, 1200, 820)
-	if tt.HasText("Cognee 提供 · 只读") {
+	if tt.HasText("原生记忆引擎提供 · 只读") {
 		t.Fatal("project knowledge detail footer must not claim read-only")
 	}
-	if !tt.HasText("Cognee 提供") {
+	if !tt.HasText("原生记忆引擎提供") {
 		t.Fatal("project knowledge detail footer missing")
 	}
 

@@ -118,7 +118,7 @@ func TestServiceMonitorPollAndSettingsCardMetrics(t *testing.T) {
 	tt := ui.NewTester(func(c *ui.Context) {
 		ui.Column(c).FillWidth().Padding(24).Children(func() { a.settingsController.ViewServiceOverview(c) })
 	}, 1000, 700)
-	if !tt.HasText("记忆引擎（Cognee）") || !tt.HasText("接入网关") || !tt.HasText("已连接") || !tt.HasText("复制诊断") {
+	if !tt.HasText("原生记忆引擎") || !tt.HasText("接入网关") || !tt.HasText("已连接") || !tt.HasText("复制诊断") {
 		t.Fatal("expected expanded service monitor details in settings card")
 	}
 	if tt.HasText("接入网关：已连接") || tt.HasText("接入网关：异常") {
@@ -146,7 +146,7 @@ func TestServiceMonitorPollAndSettingsCardMetrics(t *testing.T) {
 		t.Fatal("expected non-auto-restart notice and redacted log tail in UI")
 	}
 	diag := a.settingsController.ServiceDiagnosticText()
-	if !strings.Contains(diag, "记忆引擎（Cognee）状态: exited") || strings.Contains(diag, strings.Repeat("m", 40)) {
+	if !strings.Contains(diag, "记忆引擎状态: exited") || strings.Contains(diag, strings.Repeat("m", 40)) {
 		t.Fatalf("unexpected diagnostic output: %q", diag)
 	}
 	if !strings.Contains(diag, "最近模型生成耗时: 125 ms") || strings.Contains(diag, "最近接入网关耗时") || !strings.Contains(diag, "接入网关状态: 已连接 (延迟 ") {
@@ -288,7 +288,7 @@ func TestSidebarServicePopoverAndChannelNaming(t *testing.T) {
 	drainReading(t, updates, func() bool { return a.servicePopover.PopoverOpen })
 
 	tt := ui.NewTester(a.View, 1200, 820)
-	for _, want := range []string{"记忆引擎（Cognee）", "接入网关", "Agent 模型代理", "磁盘空间", "在设置中查看详情"} {
+	for _, want := range []string{"原生记忆引擎", "接入网关", "Agent 模型代理", "磁盘空间", "在设置中查看详情"} {
 		if !tt.HasText(want) {
 			t.Fatalf("service popover missing %q", want)
 		}
@@ -434,7 +434,7 @@ func TestServiceConnectionCardsAttributeGenerationLatencyLightAndDark(t *testing
 				}
 			}
 			// Generation duration belongs to Agent 模型代理 row, not 记忆引擎 or 接入网关 rows when channel row exists.
-			cogBox, ok := tt.Find("记忆引擎（Cognee）")
+			cogBox, ok := tt.Find("原生记忆引擎")
 			ctrlDescBox, cok := tt.Find("延迟 18 ms · 内存 70 MB · 项目 9 个 · 配置回执一致")
 			genDescBox, gok := tt.Find("延迟 3 ms · 内存 214 MB · 最近模型生成 41.5 s · http://127.0.0.1:18173")
 			if !ok || !cok || !gok {
@@ -613,9 +613,9 @@ func TestServiceMonitorGatewayOnlyStartingInboxAndCapabilitiesInvalidation(t *te
 	if a.monitor.State != "starting" || a.monitor.EngineStatus != "启动中" || !a.monitor.ControlReachable {
 		t.Fatalf("unexpected starting monitor state: state=%q engine=%q ctrl=%v", a.monitor.State, a.monitor.EngineStatus, a.monitor.ControlReachable)
 	}
-	dot, status, _ := a.settingsController.ServiceCogneeStatus()
+	dot, status, _ := a.settingsController.ServiceEngineStatus()
 	if dot != "run" || status != "启动中" {
-		t.Fatalf("ServiceCogneeStatus = (%q, %q), want (\"run\", \"启动中\")", dot, status)
+		t.Fatalf("ServiceEngineStatus = (%q, %q), want (\"run\", \"启动中\")", dot, status)
 	}
 	dual := a.settingsController.DualStateSummary()
 	if !dual.GatewayHealthy || !dual.EngineStarting || dual.Pending != 3 || dual.Processing != 1 {
@@ -766,7 +766,7 @@ func TestExternalStoreBannerAndCopyAcrossAppearances(t *testing.T) {
 		dark bool
 	}{{"light", false}, {"dark", true}} {
 		t.Run(theme.name, func(t *testing.T) {
-			cfg := Config{ConfigFile: "/synthetic/O'Brien runtime.json", ServiceURL: "http://127.0.0.1:1", Python: "/synthetic path/python"}
+			cfg := Config{ConfigFile: "/synthetic/O'Brien runtime.json", ServiceURL: "http://127.0.0.1:1"}
 			a := New(cfg, nil)
 			a.monitor.State = "degraded"
 			tt := ui.NewTester(a.View, 1200, 820)

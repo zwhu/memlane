@@ -186,7 +186,7 @@ func (m *ServiceMonitorState) alertText() string {
 	switch m.State {
 	case "exited":
 		if !strings.Contains(cause, "服务未自动重启") {
-			cause = "Cognee 进程已退出，服务未自动重启"
+			cause = "记忆引擎已退出，服务未自动重启"
 		}
 	case "warning":
 		cause = fmt.Sprintf("检测到短暂健康波动（连续失败 %d/3 次）：%s", m.ConsecutiveFailures, cause)

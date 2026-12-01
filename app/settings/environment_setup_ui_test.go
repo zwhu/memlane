@@ -15,60 +15,23 @@ import (
 	"github.com/zwhu/memlane/internal/bootstrap"
 )
 
-func TestEnvironmentManualSelectionRestoresAcrossAppInstances(t *testing.T) {
-	root, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("MEMLANE_BOOTSTRAP_ROOT", filepath.Join(root, "components"))
-	cfg := Config{ConfigFile: "/synthetic/runtime.json", Python: "/original/python"}
-	options := bootstrap.EnvironmentOptions{Root: os.Getenv("MEMLANE_BOOTSTRAP_ROOT"), Python: "/manual/python", ModelCache: "/manual/cache"}
-	if err := bootstrap.SaveSelections(options, cfg.ConfigFile); err != nil {
-		t.Fatal(err)
-	}
-	a := newTestHost(cfg, nil)
-	restored, err := loadEnvironmentOptions(a.config, a.environment)
-	if err != nil || restored.Python != "/manual/python" || restored.ModelCache != "/manual/cache" {
-		t.Fatal(restored, err)
-	}
-	b := newTestHost(cfg, nil)
-	restored, err = loadEnvironmentOptions(b.config, b.environment)
-	if err != nil || restored.Python != "/manual/python" {
-		t.Fatal(restored, err)
-	}
-}
-
-func TestEnvironmentPathDialogCancelPreservesSelectedPaths(t *testing.T) {
-	for _, action := range []string{"取消", "关闭路径编辑"} {
-		t.Run(action, func(t *testing.T) {
-			a, _ := environmentFixture()
-			s := &a.environment
-			s.Plan.Items[0].Observation.Status = bootstrap.Available
-			s.Python, s.ModelCache, s.Source = "/selected/python", "/selected/model", "/selected/source"
-			s.Details, s.SelectionLoaded = true, true
-			tt := ui.NewTester(func(c *ui.Context) {
-				ui.Themed(c, homeTheme).Fill().Children(func() {
-					ui.Scroll(c).Fill().Children(func() { a.environmentSetup(c, false) })
-				})
-			}, 1200, 820)
-			clickProjectUI(t, tt, "指定已有路径")
-			if !s.PathDialog || s.PathDraft.Python != "/selected/python" {
-				t.Fatal("editor did not snapshot the selected paths")
-			}
-			clickProjectUI(t, tt, "输入Python 路径")
-			tt.Type("/draft")
-			if s.Python != "/selected/python" || s.PathDraft.Python == s.Python {
-				t.Fatalf("typing did not edit only the draft: selected=%q draft=%q", s.Python, s.PathDraft.Python)
-			}
-			clickProjectUI(t, tt, action)
-			if s.PathDialog || s.PathDraft != (environmentPathDraft{}) || s.Python != "/selected/python" || s.ModelCache != "/selected/model" || s.Source != "/selected/source" || s.Generation != 0 {
-				t.Fatal("cancel or close applied the draft or started detection")
-			}
-			clickProjectUI(t, tt, "指定已有路径")
-			if s.PathDraft.Python != "/selected/python" || s.PathDraft.ModelCache != "/selected/model" {
-				t.Fatal("reopen restored the cancelled draft")
-			}
+func TestEnvironmentNativeComponentZeroPythonPrompts(t *testing.T) {
+	a, _ := environmentFixture()
+	s := &a.environment
+	s.Plan.Items[0].Observation.Status = bootstrap.Available
+	s.Details = true
+	tt := ui.NewTester(func(c *ui.Context) {
+		ui.Themed(c, homeTheme).Fill().Children(func() {
+			ui.Scroll(c).Fill().Children(func() { a.environmentSetup(c, false) })
 		})
+	}, 1200, 820)
+	if !tt.HasText("Memlane 原生记忆引擎") {
+		t.Fatalf("native engine component missing from settings: %v", tt.Texts())
+	}
+	for _, forbidden := range []string{"指定已有路径", "指定已有 Python", "Python 路径", "uv 路径", "Cognee 源码目录", `uv pip install "cognee==1.6.7"`} {
+		if tt.HasText(forbidden) {
+			t.Fatalf("retired Python/Cognee UI element %q still rendered: %v", forbidden, tt.Texts())
+		}
 	}
 }
 
@@ -91,7 +54,7 @@ func TestEnvironmentDiagnosticExportWithoutServiceUsesNativeSaveChoice(t *testin
 func environmentFixture() (*testHost, bootstrap.Item) {
 	a := newTestHost(Config{}, nil)
 	a.environment.Loaded = true
-	item := bootstrap.Item{Requirement: bootstrap.Requirement{ID: "python", Name: "Python", Purpose: "运行本地记忆引擎", Version: "3.12.12", Source: "https://official.example.test/pinned", Destination: "/synthetic/components/python", Digest: "fixed", DownloadBytes: 10 << 20, InstalledBytes: 30 << 20}, Observation: bootstrap.Observation{Status: bootstrap.Missing}}
+	item := bootstrap.Item{Requirement: bootstrap.Requirement{ID: "native-engine", Name: "Memlane 原生记忆引擎", Purpose: "内置 Go SQLite + FTS5 + 向量检索引擎（零 Python 依赖）", Version: "native"}, Observation: bootstrap.Observation{Status: bootstrap.Missing}}
 	a.environment.Plan = bootstrap.Plan{Items: []bootstrap.Item{item}}
 	return a, item
 }
@@ -182,33 +145,29 @@ func TestSettingsEnvironmentShowsRedactedErrorsWithDetailsCollapsed(t *testing.T
 	}
 }
 
-func TestOnboardingExternalInstallCopiesDisplayedInstructions(t *testing.T) {
+func TestOnboardingNeedsInstallCopiesNativeAgentPrompt(t *testing.T) {
 	a, _ := environmentFixture()
 	tt := environmentTester(a)
-	const command = `uv pip install "cognee==1.6.7"`
-	if !tt.HasText("安装本地记忆服务") || tt.HasText(command) || tt.HasText("请帮我在这台 Mac 上配好 Memlane") {
-		t.Fatal("the initial view should show both collapsed installation options")
+	if !tt.HasText("准备本地记忆服务") || tt.HasText("请帮我在这台 Mac 上配好 Memlane") {
+		t.Fatalf("the initial view should show the collapsed Agent helper option: %v", tt.Texts())
 	}
-	first := slices.Index(tt.Texts(), "1. 复制命令，在终端安装")
-	second := slices.Index(tt.Texts(), "2. 让你的 Agent 帮忙安装")
-	if first < 0 || second <= first {
-		t.Fatalf("installation options differ from the confirmed preview: %v", tt.Texts())
+	for _, forbidden := range []string{`uv pip install "cognee==1.6.7"`, "1. 复制命令，在终端安装", "指定已有 Python"} {
+		if tt.HasText(forbidden) {
+			t.Fatalf("retired Python/uv UI text %q still rendered: %v", forbidden, tt.Texts())
+		}
 	}
-	clickProjectUI(t, tt, "1. 复制命令，在终端安装")
-	clickProjectUI(t, tt, "复制命令")
-	if got := tt.Clipboard(); got != command {
-		t.Fatalf("terminal clipboard = %q", got)
-	}
-	clickProjectUI(t, tt, "2. 让你的 Agent 帮忙安装")
+	clickProjectUI(t, tt, "让你的 Agent 帮忙检查与配置")
 	clickProjectUI(t, tt, "复制提示词")
 	prompt := tt.Clipboard()
-	for _, want := range []string{"请帮我在这台 Mac 上配好 Memlane", "doctor --json", command, "uv pip check", "保留已有配置和第三方 Hook", "已配置，待验证", "全程保留已有记忆库"} {
+	for _, want := range []string{"请帮我在这台 Mac 上配好 Memlane", "doctor --json", "原生记忆引擎", "保留已有配置和第三方 Hook", "已配置，待验证", "全程保留已有记忆库"} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("the copied prompt is missing %q", want)
 		}
 	}
-	if strings.Contains(prompt, "INSTALL.md") {
-		t.Fatal("instructions must be complete in the clipboard")
+	for _, forbidden := range []string{"cognee==1.6.7", "uv pip", "INSTALL.md"} {
+		if strings.Contains(prompt, forbidden) {
+			t.Fatalf("the copied prompt must not contain %q", forbidden)
+		}
 	}
 }
 

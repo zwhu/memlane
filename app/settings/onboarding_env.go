@@ -9,13 +9,10 @@ import (
 	kitui "github.com/zwhu/memlane/kit/ui"
 )
 
-const cogneeInstallCommand = `uv pip install "cognee==1.6.7"`
-
 type installOption uint8
 
 const (
-	installTerminal installOption = iota + 1
-	installAgent
+	installAgent installOption = iota + 1
 )
 
 var installDisclosureOpen = kitui.IconSVG(`<path d="m5 8 5 5 5-5"/>`)
@@ -30,8 +27,7 @@ func (a *Controller) installOptions(c *ui.Context) {
 			title, help, action string
 			content             string
 		}{
-			{installTerminal, onboardingTerminalIcon, "1. 复制命令，在终端安装", "Cognee 1.6.7 支持 Python 3.10–3.14，此命令使用 uv 安装。", "复制命令", cogneeInstallCommand},
-			{installAgent, onboardingChatIcon, "2. 让你的 Agent 帮忙安装", "复制给能使用本机终端的 Agent，它会检查环境、启动服务并接入你选择的 Agent。", "复制提示词", agentSetupPrompt},
+			{installAgent, onboardingChatIcon, "让你的 Agent 帮忙检查与配置", "复制给能使用本机终端的 Agent，它会检查原生运行资源、启动服务并接入你选择的 Agent。", "复制提示词", agentSetupPrompt},
 		} {
 			open := s.installOption == option.id
 			kitui.Row(c.Key(option.id), tok, kitui.RowOptions{
@@ -64,13 +60,9 @@ func (a *Controller) installOptions(c *ui.Context) {
 						a.showOnboardingToast(s.Message)
 					})
 				})
-				if option.id == installTerminal {
-					ui.Text(c, option.content).Font(kitui.FontMono).FontSize(fsBody).TextColor(tok.Text1)
-				} else {
-					ui.Scroll(c).FillWidth().Height(224).Children(func() {
-						ui.Text(c, option.content).FillWidth().Padding(sp2, sp3).Font(kitui.FontUI).FontSize(fsFootnote).TextColor(tok.Text1).LineHeight(1.55)
-					})
-				}
+				ui.Scroll(c).FillWidth().Height(224).Children(func() {
+					ui.Text(c, option.content).FillWidth().Padding(sp2, sp3).Font(kitui.FontUI).FontSize(fsFootnote).TextColor(tok.Text1).LineHeight(1.55)
+				})
 			})
 		}
 	})
@@ -113,9 +105,9 @@ func (a *Controller) onboardingEnvironment(c *ui.Context) {
 	title, detail := "正在检查本机环境", ""
 	switch state {
 	case "needs_install":
-		title, detail = "安装本地记忆服务", "完成后回到这里，Memlane 会自动检查安装结果。"
+		title, detail = "准备本地记忆服务", "原生记忆引擎随应用内置，无需安装 Python 或 uv。处理后回到这里，Memlane 会自动检查结果。"
 	case "stopped":
-		title, detail = "Memlane 服务已停止", "依赖已准备好。启动服务后，可以连接 Agent 或配置记忆提炼。"
+		title, detail = "Memlane 服务已停止", "原生记忆引擎已内置就绪。启动服务后，可以连接 Agent 或配置记忆提炼。"
 	case "starting":
 		title, detail = "正在启动 Memlane 服务", "正在等待记忆引擎与接入网关就绪"
 		if !s.Busy && !a.windowIsHidden() && !a.windowIsInactive() && !c.Now().Before(s.nextRuntimeCheck) {
@@ -167,8 +159,8 @@ func (a *Controller) onboardingEnvironment(c *ui.Context) {
 			if state == "error" && s.recoverableLockedRuntime() {
 				a.copyRuntimeRecoveryAction(c)
 			} else {
-				kitui.GhostButton(c, tok, "指定已有 Python", nil, func() {
-					s.Details, s.Manual = true, true
+				kitui.GhostButton(c, tok, "查看环境详情", nil, func() {
+					s.Details = true
 				}).Disabled(s.Loading || s.Busy)
 			}
 		})

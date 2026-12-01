@@ -49,17 +49,13 @@ func (a *Controller) onboardingHelpMenu(c *ui.Context) {
 	s := &a.environment
 	kitui.GhostButton(c, tok, "遇到问题", kitui.IconInfo, nil).PopoverMenuButton(func(m *ui.Menu) {
 		if m.Item("查看环境详情").Chosen() {
-			s.Details, s.Manual = true, false
+			s.Details = true
 		}
 		if m.Item("复制诊断，交给 Agent 排查").Chosen() {
 			a.copyOnboardingDiagnostic(c)
 		}
 		if m.Item("导出诊断包…").Disabled(s.Exporting || a.host.ChooseDiagnosticPath == nil).Chosen() {
 			a.exportEnvironmentDiagnostic()
-		}
-		m.Separator()
-		if m.Item("指定已有组件路径…").Disabled(a.onboardingBusy() || s.Loading).Chosen() {
-			s.Details, s.Manual = true, true
 		}
 	})
 }

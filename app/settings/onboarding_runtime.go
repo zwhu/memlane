@@ -308,7 +308,7 @@ func (a *Controller) staleDaemonBanner(c *ui.Context) {
 	ui.Column(c.Key("stale-daemon-banner")).FillWidth().Padding(sp4).Gap(sp2).
 		Radius(radius).Background(tok.Warning.Alpha(0.08)).Border(1, tok.Warning.Alpha(0.25)).Children(func() {
 		kitui.Text(c, tok, "检测到旧版后台仍在运行", kitui.RoleBody).FontWeight(600).TextColor(tok.Warning)
-		kitui.Text(c, tok, "为兼容新版功能并保留现有记忆库与已下载组件（零重新下载），请一键切换至新版服务。", kitui.RoleMeta)
+		kitui.Text(c, tok, "为兼容新版功能并保留现有记忆库，请一键切换至新版服务。", kitui.RoleMeta)
 		ui.Row(c).FillWidth().Gap(sp2).AlignItems(ui.Center).Children(func() {
 			kitui.SmallPrimaryButton(c, tok, "立即切换至新版服务", a.restartStaleRuntimeOwner).
 				Disabled(!s.OwnerStatusChecked || s.RestartingStaleDaemon || s.ownerInspecting || s.Busy || s.selectedAgentsSaving || a.integrations.Busy || s.OwnerStatus.OwnerFingerprint == "")

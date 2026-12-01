@@ -97,7 +97,7 @@ func (a *Controller) desktopRuntimeSettings(c *ui.Context) {
 		kitui.Row(c, tok, kitui.RowOptions{
 			Key:   "settings-keep-alive-row",
 			Title: "退出时保持后台运行",
-			Desc:  "关闭桌面窗口或退出界面时，本地记忆引擎（Cognee）与接入网关继续在后台运行",
+			Desc:  "关闭桌面窗口或退出界面时，本地原生记忆引擎与接入网关继续在后台运行",
 			Control: func() {
 				kitui.Switch(c, tok, "settings-keep-alive", &keepAlive, "", func() {
 					a.SetKeepAliveOnQuit(keepAlive)

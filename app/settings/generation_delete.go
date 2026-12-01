@@ -58,7 +58,7 @@ func (a *Controller) generationDeleteModal(c *ui.Context) {
 		OnConfirm:       a.deleteGeneration,
 		Body: func() {
 			kitui.Text(c, tok, generationLabel(s.Generation, &ref), kitui.RoleBody).FontSize(fsBody).TextColor(tok.Text1).MaxLines(3)
-			kitui.Text(c, tok, "已保存在 Cognee 中的历史记忆与原始记录不受影响。", kitui.RoleMeta).LineHeight(1.5)
+			kitui.Text(c, tok, "已保存在本地记忆库中的历史记忆与原始记录不受影响。", kitui.RoleMeta).LineHeight(1.5)
 			if s.DeleteError != "" {
 				kitui.Text(c, tok, s.DeleteError, kitui.RoleMeta).TextColor(tok.Danger).MaxLines(3)
 			}

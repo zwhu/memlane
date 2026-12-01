@@ -2,7 +2,6 @@ package settings
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -13,16 +12,12 @@ import (
 )
 
 type EnvironmentSetupState struct {
-	PathDialog                              bool
-	PathDraft                               environmentPathDraft
-	CopiedPath                              string
-	Loaded, Loading, Busy, Details, Manual  bool
-	Plan                                    bootstrap.Plan
-	Error, Message                          string
-	Python, UV, Source, Archive, ModelCache string
-	Plugin                                  string
-	SelectionLoaded                         bool
-	Generation                              uint64
+	CopiedPath                  string
+	Loaded, Loading, Busy, Details bool
+	Plan                        bootstrap.Plan
+	Error, Message              string
+	SelectionLoaded             bool
+	Generation                  uint64
 	Cancel                                  context.CancelFunc
 	InitialStep                             int
 	Exporting                               bool
@@ -60,37 +55,7 @@ type EnvironmentSetupState struct {
 }
 
 func loadEnvironmentOptions(config Config, s EnvironmentSetupState) (bootstrap.EnvironmentOptions, error) {
-	options := bootstrap.EnvironmentOptions{Root: os.Getenv("MEMLANE_BOOTSTRAP_ROOT"), Python: s.Python, UV: s.UV, Source: s.Source, Archive: s.Archive, ModelCache: s.ModelCache, Plugin: s.Plugin, ProtectedStore: config.OfficialData}
-	if !s.SelectionLoaded {
-		options.Python, options.Source, options.Archive = config.Python, config.OfficialSource, config.OfficialArchive
-		if config.ProjectControl != nil {
-			options.Plugin = config.ProjectControl.PluginDir
-		}
-		if config.ServiceEnvironmentFile != "" {
-			// Decode only model selection metadata; never expose the environment or
-			// credentials to diagnostics, clipboard or component subprocesses.
-			b, err := os.ReadFile(config.ServiceEnvironmentFile)
-			if err != nil {
-				return options, err
-			}
-			var fields struct {
-				HFHome string `json:"HF_HOME"`
-			}
-			if err := json.Unmarshal(b, &fields); err != nil {
-				return options, err
-			}
-			options.ModelCache = fields.HFHome
-		}
-		selection, err := bootstrap.LoadSelections(options.Root, config.ConfigFile)
-		if err == nil {
-			options.Python, options.UV, options.Source, options.Archive, options.ModelCache = selection.Python, selection.UV, selection.Source, selection.Archive, selection.ModelCache
-			if selection.Plugin != "" {
-				options.Plugin = selection.Plugin
-			}
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return options, err
-		}
-	}
+	options := bootstrap.EnvironmentOptions{Root: os.Getenv("MEMLANE_BOOTSTRAP_ROOT"), ProtectedStore: config.OfficialData}
 	if config.OfficialData == "" && config.ConfigFile != "" {
 		if _, err := os.Lstat(config.ConfigFile); errors.Is(err, os.ErrNotExist) {
 			if err := bootstrap.CheckProspectiveStoreLocation(options.Root, config.ConfigFile); err != nil {
@@ -118,8 +83,6 @@ func (a *Controller) applyEnvironmentOptions(options bootstrap.EnvironmentOption
 	if s.SelectionLoaded {
 		return
 	}
-	s.Python, s.UV, s.Source, s.Archive, s.ModelCache = options.Python, options.UV, options.Source, options.Archive, options.ModelCache
-	s.Plugin = options.Plugin
 	s.SelectionLoaded = true
 }
 

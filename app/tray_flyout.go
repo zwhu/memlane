@@ -326,7 +326,7 @@ func (a *App) trayFlyoutDualStateSection(c *ui.Context, dual settings.DualStateS
 
 func (a *App) trayFlyoutComponentsSection(c *ui.Context) {
 	a.syncSettingsTransport()
-	cog := a.settingsController.ServiceCogneeComponent()
+	eng := a.settingsController.ServiceEngineComponent()
 	ctrl := a.settingsController.ServiceControlComponent()
 	ch := a.settingsController.ServiceChannelComponent()
 	todayCount, todayKnown := a.trayTodayMemoryStatus(time.Now())
@@ -337,7 +337,7 @@ func (a *App) trayFlyoutComponentsSection(c *ui.Context) {
 
 	ui.Column(c.Key("tray-components")).FillWidth().Padding(sp2, sp3).Gap(4).
 		BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).Children(func() {
-		trayCompRow(c, cog.Name, cog.DotState, cog.CompactStatus, cog.StatusColor)
+		trayCompRow(c, eng.Name, eng.DotState, eng.CompactStatus, eng.StatusColor)
 		trayCompRow(c, ctrl.Name, ctrl.DotState, ctrl.CompactStatus, ctrl.StatusColor)
 		trayCompRow(c, ch.Name, ch.DotState, ch.CompactStatus, ch.StatusColor)
 		ui.Row(c).FillWidth().Padding(4, 0, 0, 0).AlignItems(ui.Center).BorderWidth(1, 0, 0, 0).BorderColor(tok.Border).

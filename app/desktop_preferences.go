@@ -248,7 +248,7 @@ func (a *App) forceQuitConfirmDialog(c *ui.Context) {
 		CancelText:  "取消",
 		Hint:        "危险操作不响应回车，请手动点击确认",
 		Body: func() {
-			homeText(c, "将停止本地记忆引擎（Cognee）、接入网关与 Agent 模型代理，正在进行的后台提炼任务会被中断。", homeBody).TextColor(tok.Text1).LineHeight(1.6)
+			homeText(c, "将停止本地原生记忆引擎、接入网关与 Agent 模型代理，正在进行的后台提炼任务会被中断。", homeBody).TextColor(tok.Text1).LineHeight(1.6)
 			homeText(c, "已采集的记忆与原始记录保留在本地存储中，下次打开应用时可重新启动服务。", homeMeta).LineHeight(1.5)
 		},
 		OnConfirm: func() {

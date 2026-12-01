@@ -107,7 +107,7 @@ func TestTrayFlyoutViewStructureAlertsSyncAndQuitActions(t *testing.T) {
 	tt := ui.NewTester(a.TrayFlyoutView, 300, 480)
 	for _, want := range []string{
 		"服务 · 已连接",
-		"记忆引擎（Cognee）",
+		"原生记忆引擎",
 		"接入网关",
 		"Agent 模型代理",
 		"今日新增记忆",

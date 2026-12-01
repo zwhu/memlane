@@ -10,36 +10,6 @@ import (
 	kitui "github.com/zwhu/memlane/kit/ui"
 )
 
-// Path edits stay local to the dialog until the user explicitly requests detection.
-type environmentPathDraft struct {
-	Python, UV, Source, Archive, ModelCache, Plugin string
-}
-
-func (a *Controller) openEnvironmentPaths() {
-	s := &a.environment
-	if s.Busy || s.Loading || !s.Loaded {
-		return
-	}
-	s.PathDraft = environmentPathDraft{s.Python, s.UV, s.Source, s.Archive, s.ModelCache, s.Plugin}
-	s.PathDialog = true
-}
-
-func (a *Controller) cancelEnvironmentPaths() {
-	a.environment.PathDialog = false
-	a.environment.PathDraft = environmentPathDraft{}
-}
-
-func (a *Controller) detectEnvironmentPaths() {
-	s := &a.environment
-	if s.Busy || s.Loading || !s.PathDialog {
-		return
-	}
-	d := s.PathDraft
-	s.Python, s.UV, s.Source, s.Archive, s.ModelCache, s.Plugin = d.Python, d.UV, d.Source, d.Archive, d.ModelCache, d.Plugin
-	a.cancelEnvironmentPaths()
-	a.detectEnvironment(true)
-}
-
 type environmentLocation struct {
 	Label, Path string
 }
@@ -99,47 +69,4 @@ func (a *Controller) environmentLocations(c *ui.Context) {
 			})
 		}
 	})
-}
-
-func (a *Controller) environmentPathsDialog(c *ui.Context) {
-	tok := a.tokens()
-	s := &a.environment
-	if !s.PathDialog {
-		return
-	}
-	kitui.Dialog(c, tok, &s.PathDialog, kitui.DialogOptions{
-		Key:             "environment-path-dialog",
-		Title:           "指定已有路径",
-		CloseLabel:      "关闭路径编辑",
-		Width:           kitui.DialogLarge,
-		ScrollBody:      true,
-		CancelText:      "取消",
-		ConfirmText:     "检测这些路径",
-		Hint:            "路径编辑仅保存在本地，点击检测后才重新核对环境",
-		CancelDisabled:  s.Busy || s.Loading,
-		ConfirmDisabled: s.Busy || s.Loading,
-		OnCancel:        a.cancelEnvironmentPaths,
-		OnConfirm:       a.detectEnvironmentPaths,
-		Body: func() {
-			for _, field := range []struct {
-				Label string
-				Value *string
-			}{
-				{"Python 路径", &s.PathDraft.Python},
-				{"uv 路径", &s.PathDraft.UV},
-				{"Cognee 源码目录", &s.PathDraft.Source},
-				{"固定源码归档", &s.PathDraft.Archive},
-				{"已有模型缓存目录", &s.PathDraft.ModelCache},
-				{"已有 Agent 插件目录", &s.PathDraft.Plugin},
-			} {
-				ui.Column(c).FillWidth().Gap(4).Children(func() {
-					kitui.Text(c, tok, field.Label, kitui.RoleMeta).FontWeight(500).TextColor(tok.Text1)
-					ui.TextInput(c.Key("environment-draft-"+field.Label), field.Value).FillWidth().Label("输入" + field.Label).Disabled(s.Busy || s.Loading)
-				})
-			}
-		},
-	})
-	if !s.PathDialog {
-		a.cancelEnvironmentPaths()
-	}
 }

@@ -93,10 +93,7 @@ func (a *Controller) environmentSetup(c *ui.Context, initial bool) {
 					s.Message = "脱敏诊断材料已复制"
 				})
 				kitui.SmallButton(c, tok, "导出诊断包", nil, a.exportEnvironmentDiagnostic).Disabled(s.Exporting || a.host.ChooseDiagnosticPath == nil)
-				ui.Spacer(c)
-				kitui.SmallButton(c, tok, "指定已有路径", nil, a.openEnvironmentPaths).Disabled(s.Busy || s.Loading)
 			})
 		}
 	})
-	a.environmentPathsDialog(c)
 }

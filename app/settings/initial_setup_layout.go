@@ -113,30 +113,6 @@ func (a *Controller) initialEnvironmentDetails(c *ui.Context) {
 					})
 				}
 			})
-			if s.Manual {
-				ui.Column(c).FillWidth().Gap(sp2).Margin(sp2, 0, 0, 0).Children(func() {
-					ui.Text(c, "指定已有路径").Font(kitui.FontUI).FontSize(fsCaption).FontWeight(600).TextColor(tok.Text3)
-					for _, field := range []struct {
-						label string
-						value *string
-					}{
-						{"Python 路径", &s.Python},
-						{"uv 路径", &s.UV},
-						{"Cognee 源码目录", &s.Source},
-						{"固定源码归档", &s.Archive},
-						{"已有模型缓存目录", &s.ModelCache},
-						{"已有 Agent 插件目录", &s.Plugin},
-					} {
-						ui.Column(c).FillWidth().Gap(4).Children(func() {
-							ui.Text(c, field.label).Font(kitui.FontUI).FontSize(fsFootnote).TextColor(tok.Text2)
-							ui.TextInput(c.Key(field.label), field.value).FillWidth().Label(field.label).Disabled(s.Busy || s.Loading)
-						})
-					}
-					ui.Row(c).FillWidth().Padding(sp2, 0, 0, 0).Children(func() {
-						kitui.OutlineButton(c, tok, "检测这些路径", nil, func() { a.detectEnvironment(true) }).Disabled(s.Busy || s.Loading)
-					})
-				})
-			}
 		},
 	})
 }

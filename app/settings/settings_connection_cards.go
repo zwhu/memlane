@@ -75,9 +75,9 @@ func (a *Controller) hasChannelComponent() bool {
 	return setupOnly || completionURL != "" || (a.monitor.Snapshot != nil && a.monitor.Snapshot.Processes["completion"].PID > 0)
 }
 
-func (a *Controller) ServiceCogneeComponent() ServiceComponentView {
+func (a *Controller) ServiceEngineComponent() ServiceComponentView {
 	m := &a.monitor
-	dot, status, col := a.ServiceCogneeStatus()
+	dot, status, col := a.ServiceEngineStatus()
 	var latencyMs float64
 	hasLatency := false
 	if m.HasLatency {
@@ -117,8 +117,8 @@ func (a *Controller) ServiceCogneeComponent() ServiceComponentView {
 	}
 
 	return ServiceComponentView{
-		ID:             "cognee",
-		Name:           "记忆引擎（Cognee）",
+		ID:             "engine",
+		Name:           "原生记忆引擎",
 		DotState:       dot,
 		StatusText:     status,
 		StatusColor:    col,
@@ -306,7 +306,7 @@ func (a *Controller) ServiceDiskComponent() (ServiceComponentView, bool) {
 func (a *Controller) ServiceComponents() []ServiceComponentView {
 	m := &a.monitor
 	rows := make([]ServiceComponentView, 0, 4)
-	rows = append(rows, a.ServiceCogneeComponent())
+	rows = append(rows, a.ServiceEngineComponent())
 	if m.ControlChecked || m.Snapshot != nil {
 		rows = append(rows, a.ServiceControlComponent())
 	}
@@ -356,7 +356,7 @@ func (a *Controller) ViewServiceOverview(c *ui.Context) {
 	a.serviceMonitorDetails(c)
 }
 
-func (a *Controller) ServiceCogneeStatus() (dotState, status string, color ui.Color) {
+func (a *Controller) ServiceEngineStatus() (dotState, status string, color ui.Color) {
 	tok := a.tokens()
 	status = a.monitor.EngineStatus
 	dotState = "neutral"

@@ -31,7 +31,7 @@ func (a *App) openSubagentSession(s *pane, parent, child Item) {
 	}
 	client := a.Client
 	control, hasControl := a.accessClient()
-	// Support pure in-memory UI fixture tests when no control or Cognee endpoint is configured.
+	// Support pure in-memory UI fixture tests when no control or engine endpoint is configured.
 	if !hasControl && client.Config.ServiceURL == "" && child.Detail != nil {
 		page := SessionHistoryPage{
 			SessionDetail: *child.Detail,

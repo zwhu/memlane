@@ -104,7 +104,7 @@ func (a *Controller) beginFirstRuntime(step int) {
 	go func() {
 		defer cancel()
 		if wizard {
-			lines := makeOnboardingLogLines("[service] 校验上游源码并启动本机记忆服务", false)
+			lines := makeOnboardingLogLines("[service] 初始化原生记忆引擎并启动本机记忆服务", false)
 			a.dispatch(func() { s.appendOnboardingLog(lines) })
 		}
 		ctx, releaseStartup := bootstrap.TrackStartupContext(baseCtx)

@@ -12,7 +12,7 @@ func (a *Controller) ServiceDiagnosticText() string {
 	if state == "" {
 		state = a.monitor.EngineStatus
 	}
-	fmt.Fprintf(&b, "记忆引擎（Cognee）状态: %s\n", state)
+	fmt.Fprintf(&b, "记忆引擎状态: %s\n", state)
 	fmt.Fprintf(&b, "服务地址: %s\n", SanitizedMonitorURL(a.config.ServiceURL))
 	fmt.Fprintf(&b, "最近检查时间：%s\n最近正常时间：%s\n", m.checkedTime(), m.lastOKTime())
 	if m.HasLatency {

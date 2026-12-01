@@ -26,17 +26,13 @@ type Config struct {
 	AgentHosts      map[string]struct {
 		Executable string `json:"executable"`
 	} `json:"agent_hosts"`
-	FirstInstall           *bootstrap.FirstInstallation `json:"first_install,omitempty"`
-	FirstInstallDefault    bool                         `json:"-"`
-	Python                 string                       `json:"python"`
-	ProjectControl         *ProjectControlConfig        `json:"project_control"`
-	ClientStateFile        string                       `json:"client_state_file"`
-	OfficialData           string                       `json:"official_data"`
-	OfficialSource         string                       `json:"official_source"`
-	OfficialArchive        string                       `json:"official_archive"`
-	ServiceEnvironmentFile string                       `json:"service_environment_file"`
-	ServiceCommit          string                       `json:"service_commit"`
-	GraphAssets            string                       `json:"graph_assets"`
+	FirstInstall        *bootstrap.FirstInstallation `json:"first_install,omitempty"`
+	FirstInstallDefault bool                         `json:"-"`
+	ProjectControl      *ProjectControlConfig        `json:"project_control"`
+	ClientStateFile     string                       `json:"client_state_file"`
+	OfficialData        string                       `json:"official_data"`
+	ServiceCommit       string                       `json:"service_commit"`
+	GraphAssets         string                       `json:"graph_assets"`
 	ConfigFile             string                       `json:"-"`
 	ServiceURL             string                       `json:"service_url"`
 	TokenFile              string                       `json:"token_file"`

@@ -857,7 +857,9 @@ func TestOnWindowFocusDebouncesAsyncIntegrationRefresh(t *testing.T) {
 }
 
 func TestOnWindowFocusRefreshesIdleSetupEnvironment(t *testing.T) {
-	a := New(Config{ServiceEnvironmentFile: t.TempDir() + "/missing.json"}, nil)
+	dir := t.TempDir()
+	t.Setenv("MEMLANE_BOOTSTRAP_ROOT", dir)
+	a := New(Config{OfficialData: dir}, nil)
 	updates := make(chan func(), 4)
 	a.Update = func(fn func()) { updates <- fn }
 	a.settingsController.SetInitialSetupForHost(true)

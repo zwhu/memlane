@@ -704,7 +704,7 @@ func formatServiceLogTimestamp(raw string) string {
 	return unknownEventTime
 }
 
-func humanCogneeTask(name string) string {
+func humanEngineTask(name string) string {
 	tasks := map[string]string{
 		"build_document_index":          "建立文档索引",
 		"load_dataset_content":          "加载项目内容",
@@ -720,7 +720,7 @@ func humanCogneeTask(name string) string {
 	return name
 }
 
-func translateCogneeInfoMessage(msg string) string {
+func translateEngineInfoMessage(msg string) string {
 	if m := routingIndexRe.FindStringSubmatch(msg); m != nil {
 		if m[1] == "0" && m[2] == "0" {
 			return "更新项目索引路由（无变更）"
@@ -728,10 +728,10 @@ func translateCogneeInfoMessage(msg string) string {
 		return fmt.Sprintf("更新项目索引路由（写入 %s 条，移除 %s 条）", m[1], m[2])
 	}
 	if m := taskStartedRe.FindStringSubmatch(msg); m != nil {
-		return "开始后台任务：" + humanCogneeTask(m[1])
+		return "开始后台任务：" + humanEngineTask(m[1])
 	}
 	if m := taskCompletedRe.FindStringSubmatch(msg); m != nil {
-		return "完成后台任务：" + humanCogneeTask(m[1])
+		return "完成后台任务：" + humanEngineTask(m[1])
 	}
 	if pipelineCompleteRe.MatchString(msg) {
 		return "记忆提炼管线完成一条记录"
@@ -819,7 +819,7 @@ func formatServiceLogLine(raw string) (string, string) {
 		case "debug":
 			level, levelLabel = "debug", "调试"
 		default:
-			msg = translateCogneeInfoMessage(msg)
+			msg = translateEngineInfoMessage(msg)
 		}
 		return fmt.Sprintf("%s · %s · %s", ts, levelLabel, msg), level
 	}

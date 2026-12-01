@@ -252,7 +252,7 @@ func (a *Controller) toolGraphDialog(c *ui.Context) {
 			if s.Preview != nil {
 				ui.Column(c).FillWidth().Padding(sp3).Gap(sp1).Background(tok.Fill1).Radius(radius).Children(func() {
 					kitui.Text(c, tok, fmt.Sprintf("可建图：%d 个会话 · %d 条工具记录", s.Preview.Sessions, s.Preview.Steps), kitui.RoleBody).FontSize(fsBody).FontWeight(500).TextColor(tok.Text1)
-					kitui.Text(c, tok, "仅统计 Cognee 缓存中仍可用且尚未建图的工具记录。", kitui.RoleMeta)
+					kitui.Text(c, tok, "仅统计本地记忆引擎中仍可用且尚未建图的工具记录。", kitui.RoleMeta)
 				})
 				if s.Preview.Sessions == 0 {
 					kitui.Text(c, tok, "当前没有可建图的工具记录。", kitui.RoleMeta)
