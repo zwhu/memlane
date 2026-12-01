@@ -2,7 +2,7 @@
 
 本文档记录 Memlane 接入网关与固定版本记忆引擎（Cognee `1.6.7`）在 **自动采集 → 记忆提炼 → 冲突审查** 链路中的实际拆分策略、参数口径、工程动机、调度条件与已知权衡，作为后续性能调优与记忆质量演进的基准说明。LLM 在各阶段的具体角色与执行顺序见 [LLM 在记忆引擎（Cognee）中的角色与执行顺序设计](cognee-llm-roles.md)，术语约定见 [CONTEXT.md](../../CONTEXT.md)，架构红线见 [架构边界契约](boundaries.md)。
 
-> **一句话结论**：Memlane 与 Cognee **不会**把一场完整长对话一次性整段送给 LLM 提取记忆，而是在接入网关防抖攒批、Cognee 抽图切块（`512 tokens`）、经验蒸馏截断分批三个环节逐层拆分；同时将高开销的 `review_conflicts`（Stage 8）从提炼热路径剥离，改为系统完全空闲时按项目低频增量批处理。
+> **一句话结论**：Memlane 与 Cognee **不会**把一场完整长对话一次性整段送给 LLM 提取记忆，而是在接入网关按会话合批、Cognee 抽图切块（`512 tokens`）、经验蒸馏截断分批三个环节逐层拆分；同时将高开销的 `review_conflicts`（Stage 8）从提炼热路径剥离，改为系统完全空闲时按项目低频增量批处理。
 
 ---
 
@@ -13,7 +13,7 @@ flowchart TD
     A["宿主 Agent 每轮问答 / 工具调用<br/>(memlane hook / pi / mcp)"] --> B["接入网关 POST /ingest<br/>本地归档问答、工具与投递策略"]
     B --> R["桌面可立即回看原文"]
     B -->|获准投递的材料| C["快速入库通道 (Fast Lane)<br/>_no_llm_context() 零 LLM 写入 Cognee 会话缓存"]
-    C --> D{"防抖攒批闸门<br/>静默 60s / 最长 5m / 满 8 轮 / SessionEnd"}
+    C --> D{"按会话排队<br/>结束或手动 / 满 150 条 / 首条 QA 等待 24h<br/>自动提炼距上次成功至少 24h"}
     D --> E["触发 Extract(mode=sessions, session_ids)<br/>调用 cognee.improve(review_conflicts=False)"]
 
     E --> F["Stage 2: persist_session_qa<br/>拉取水位后新增 QA → 1 份 SessionPersistWindow"]
@@ -33,14 +33,14 @@ flowchart TD
 
 ## 2. 三层拆分机制详解
 
-### 2.1 第一层：接入网关按时间与轮次分段攒批（会话 → 多份窗口文档）
+### 2.1 第一层：接入网关按会话合批（会话 → 多份窗口文档）
 
 1. **逐轮零 LLM 入库**：宿主钩子在每轮问答结束后逐轮上报 `capture_qa`（以及工具调用 `capture_trace`）。网关在业务库归档原文及投递决定。关闭工具参与时，新工具归档后即完成。对于获准投递的材料，引擎薄壳 [engine_api.py](../../engines/cognee/engine_api.py) 在 `_no_llm_context()` 下调用 `cognee.remember(QAEntry / TraceEntry)`，写入 Cognee 会话缓存（`cache.db`），**不调用 LLM**。
-2. **防抖分段触发**：`InboxWorker` 不在每轮问答后立刻运行 `improve()`，而是通过 [ScheduleDebouncedSessionFlush](../../core/domain/capture.go) 为同一 `(dataset_id, session_id)` 维护防抖作业（默认参数定义于 [daemon.go](../../cmd/memlane/daemon.go)）：
-   - 会话持续静默满 **`60s`**（`SessionExtractQuietWindow`）；
-   - 或距本批次首条待提炼问答等待满 **`5m`**（`SessionExtractMaxWait`）；
-   - 或本批次累积满 **`8` 轮问答**（`SessionExtractBatchSize`）；
-   - 或收到宿主的 `SessionEnd` 事件。
+2. **按会话选择提炼时机**。收到 `SessionEnd` 或手动同步请求时，有新增待处理材料即可排队。平时参照 Cognee 官方 Codex 插件的规则，累计 **150 条**后可自动排队，同一项目、数据集、会话距上次确认成功的提炼至少 **24 小时**。成功的手动同步和结束提炼也会开始下一次自动冷却。[官方插件](https://github.com/topoteretes/cognee-integrations/blob/main/integrations/codex/README.md#session-sync-and-watchers) · [调度实现](../../core/domain/capture_batches.go)
+   - 一轮已保存问答计一条。工具调用需已获准投递、收到 Cognee 保存回执，且能随已有最终回答一起提炼，才计入门槛。仅在本地归档的工具不计数。
+   - Memlane 为收不到结束事件的会话增加兜底。本批首条待提炼问答确认写入后满 **24 小时**即可自动排队，期间新增问答不延后这个期限。自动触发均遵守上述冷却。到期时间和成功回执保存在 SQLite，重启后继续使用。
+   - 排队后仍须等待引擎就绪和数据集执行槽。一次回答结束的 `Stop` 负责保存问答。
+   - 官方插件也会在提交超时或服务忙时退避。Memlane 保留本地队列的失败处理：已发出但结果未知的批次先核对覆盖回执，确认成功时开始会话冷却。升级前已排队的批次沿用已存的到期时间。
 3. **按持久化水位切窗**：触发后，Cognee `1.6.7` 的 `cognee/tasks/memify/extract_user_sessions.py` 仅读取该会话**上次持久化水位（`SESSION_PERSIST_WATERMARK`）之后的新增 QA**，拼接为 `Session ID: ...\n\nQuestion: ...\n\nAnswer: ...` 文本，封装为 **1 份 `SessionPersistWindow` 文档**。因此持续时间较长或轮次较多的会话，会先被按时间/轮次拆成多份独立的窗口文档。
 
 ### 2.2 第二层：Cognee `cognify()` 按 `512 tokens` 切块逐块抽图
@@ -69,9 +69,9 @@ flowchart TD
 
 | 层级 | 负责组件 | 核心参数 | 当前默认值 | 来源位置 |
 | --- | --- | --- | --- | --- |
-| 网关防抖攒批 | `InboxWorker` | `SessionExtractQuietWindow` | `60s` | [cmd/memlane/daemon.go](../../cmd/memlane/daemon.go) |
-| 网关防抖攒批 | `InboxWorker` | `SessionExtractMaxWait` | `5m` | [cmd/memlane/daemon.go](../../cmd/memlane/daemon.go) |
-| 网关防抖攒批 | `InboxWorker` | `SessionExtractBatchSize` | `8` 轮 QA | [cmd/memlane/daemon.go](../../cmd/memlane/daemon.go) |
+| 会话提炼 | `InboxWorker` | `SessionExtractBatchSize` | 150 条问答与可提炼工具记录 | [daemon.go](../../cmd/memlane/daemon.go) |
+| 会话提炼 | `InboxWorker` | `SessionExtractFallback` | 首条待提炼问答确认后 24 小时 | [daemon.go](../../cmd/memlane/daemon.go) |
+| 会话提炼 | 会话队列 | `SessionImproveCooldown` | 上次成功后 24 小时，仅约束自动触发 | [capture_batches.go](../../core/domain/capture_batches.go) |
 | 抽图切块上限 | Cognee `cognify()` | `EMBEDDING_MAX_COMPLETION_TOKENS` | `512` tokens (`BAAI/bge-small-zh-v1.5`) | [internal/bootstrap/first_runtime.go](../../internal/bootstrap/first_runtime.go) |
 | 轨迹候选提炼 | Cognee Stage 4 | `TRACE_WINDOW_SIZE` / `MAX_INPUT_CHARS` / 输出与错误截取 | 400 条 / 120,000 字符 / 各 600 字符 | Cognee `coding_unit_extraction.py` |
 | 经验蒸馏分批 | Cognee Stage 5 | `CURATOR_BLOCKS_PER_BATCH` / QA 截断 / 候选截断 | `6` 块 / `1,200` 字符 / `280` 字符 | Cognee `session_distillation/models.py` |
@@ -85,9 +85,11 @@ flowchart TD
 
 ### 3.1 为什么网关不“逐轮提炼”，也不“等整场会话结束”？
 
+2026-12-01 11:25 回看日常库最近 24 小时，20 个会话共 95 轮问答，成功提炼 57 批，其中 43 批只含一轮问答（75%，可同时含工具记录）。当时静默 60 秒即可触发，用户阅读回答期间便可能启动一次提炼。12 月 1 日调整了触发时机，原始问答仍逐轮写入。以上为调整前的观测。
+
 - **避免逐轮提炼压垮图库**：每次 `improve()` 都会触发 Ladybug 图库事务与 `CHECKPOINT` 刷盘。此前逐轮触发导致高频 CHECKPOINT 风暴，甚至引发 Ladybug WAL 损坏（对应 `00d163e` 修复与 [inbox_worker.go](../../core/gateway/inbox_worker.go) 中的短冷却保护）。将连续多轮合并为单次窗口提炼，可显著降低写锁竞争与刷盘开销。
 - **避免死等会话结束造成召回空窗**：程序员的 Coding Agent 会话经常持续数小时不关闭，或因进程异常退出而根本不发 `SessionEnd`。若只等会话结束才提炼，当天已敲定的设计决策和踩坑无法及时进入记忆，且几十轮积压在末尾一次性提炼时，任意一次断流或模型切换都会放大重试代价。
-- **三闸门折中**：停手 `60s` 往往意味着一个子话题告一段落；持续高频对话时，用 `5m` 与 `8 轮` 兜底封窗，兼顾及时性与吞吐。
+- **让同一段讨论一起提炼**。短暂停顿时先保存原文。长会话靠材料累计触发。持续打开、材料较少的会话靠固定期限触发。跨 Agent 交接时可以手动同步。
 
 ### 3.2 为什么 LLM 上下文很大，抽图仍按 `512 tokens` 切块？
 
@@ -146,11 +148,11 @@ flowchart TD
 
 1. **512 token 切块导致抽图语境割裂**：中英代码混合场景下 `512 tokens` 仅约数百字，极易出现「问题在前一块、结论在后一块」，抽图 LLM 缺乏跨块前文主语与条件，产生碎片化或指代不明的实体边。
 2. **超长窗口文档放大 LLM 调用次数**：单份数万 token 的窗口文档按 `512 tokens` 切分会产生上百次独立抽图调用，显著拉长单次 `improve()` 耗时并消耗模型额度。
-3. **跨窗方案反转延迟消解**：若前 8 轮讨论的结论在第 9 轮被推翻，两段分属不同窗口文档，需等待后续空闲期 `review_conflicts` 异步纠偏，难以在提取当下一次性消解。
+3. **跨窗方案反转延迟消解**：若上一批讨论的结论在下一批被推翻，两段分属不同窗口文档，需等待后续空闲期 `review_conflicts` 异步纠偏，难以在提取当下一次性消解。
 4. **重启后脏标丢失**：在高频重启开发场景下，冲突审查可能被顺延到下一次有新会话写入且空闲的窗口才补齐。
 
 ### 5.3 后续演进杠杆（备选方向）
 
-- **低侵入参数层（不改上游）**：调大网关 `SessionExtractQuietWindow` / `SessionExtractBatchSize` 可减少第一层窗口切分，但无法消除 `512 tokens` 第二层切块；若需确保重启后不漏审冲突，可将 `conflictReviews` 脏标持久化到 `memlane.sqlite3`。
+- **低侵入参数层（不改上游）**：调大网关 `SessionExtractBatchSize` 或延长 `SessionExtractFallback` 可减少第一层窗口切分，但无法消除 `512 tokens` 第二层切块；若需确保重启后不漏审冲突，可将 `conflictReviews` 脏标持久化到 `memlane.sqlite3`。
 - **向量模型层（根治 512 上限）**：在满足离线体积与本机 CPU 性能预算前提下，评估将默认本地 Embedding 模型升级为支持更长输入窗口（如 `2048` / `8192 tokens`）的模型，可从源头同步抬高 `resolve_chunk_size` 并成倍减少切块抽图碎片与调用次数。
 - **长远引擎层**：若后续引入或自研新的 `MemoryEngine` 实现，建议将「大窗口语义理解/抽图」与「小粒度向量切片索引」解耦，让抽图面向完整问答回合或语义段落，检索面向细粒度片段并回指同一出处。

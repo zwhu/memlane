@@ -48,8 +48,7 @@ type StackConfig struct {
 	OutputLanguage                  string
 	CompletionMaxConcurrency        int
 	InboxWorkers                    int
-	SessionExtractQuietWindow       time.Duration
-	SessionExtractMaxWait           time.Duration
+	SessionExtractFallback          time.Duration
 	SessionExtractBatchSize         int
 	DatasetExtractCooldown          time.Duration
 	ConflictReviewInterval          time.Duration
@@ -131,12 +130,11 @@ func MountGatewayStack(cfg StackConfig) (*GatewayStack, error) {
 		CompletionHandler: completions.Handler(), MCPHandler: mcpServer.Handler(), ProfilesHandler: profileService.Handler(),
 		OutputLanguage: cfg.OutputLanguage, BridgeEndpoint: cfg.BridgeEndpoint, BridgeTokenFile: cfg.BridgeTokenFile,
 		ProbeRuntime: cfg.ProbeRuntime, InboxWorkers: cfg.InboxWorkers,
-		SessionExtractQuietWindow: cfg.SessionExtractQuietWindow,
-		SessionExtractMaxWait:     cfg.SessionExtractMaxWait,
-		SessionExtractBatchSize:   cfg.SessionExtractBatchSize,
-		DatasetExtractCooldown:    cfg.DatasetExtractCooldown,
-		ConflictReviewInterval:    cfg.ConflictReviewInterval,
-		ConflictReviewIdleDelay:   cfg.ConflictReviewIdleDelay,
+		SessionExtractFallback:  cfg.SessionExtractFallback,
+		SessionExtractBatchSize: cfg.SessionExtractBatchSize,
+		DatasetExtractCooldown:  cfg.DatasetExtractCooldown,
+		ConflictReviewInterval:  cfg.ConflictReviewInterval,
+		ConflictReviewIdleDelay: cfg.ConflictReviewIdleDelay,
 	})
 	if err != nil {
 		return nil, errors.Join(err, profileService.Close(context.Background()))
@@ -315,9 +313,8 @@ func serveDaemon(ctx context.Context, cfg runtimeConfig, attach bool, stdout io.
 	// workers free so fast capture_trace/capture_qa ingests never stall behind extracts.
 	stackCfg.CompletionMaxConcurrency = completion.DefaultBridgeMaxConcurrency
 	stackCfg.InboxWorkers = 4
-	stackCfg.SessionExtractQuietWindow = 60 * time.Second
-	stackCfg.SessionExtractMaxWait = 5 * time.Minute
-	stackCfg.SessionExtractBatchSize = 8
+	stackCfg.SessionExtractFallback = 24 * time.Hour
+	stackCfg.SessionExtractBatchSize = 150
 	stackCfg.DatasetExtractCooldown = 15 * time.Second
 	stackCfg.ConflictReviewInterval = gateway.DefaultConflictReviewInterval
 	stackCfg.ConflictReviewIdleDelay = gateway.DefaultConflictReviewIdleDelay

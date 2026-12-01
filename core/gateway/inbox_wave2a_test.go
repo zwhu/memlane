@@ -98,7 +98,7 @@ func TestInboxRestartRecoveryAndSessionFlushFailureRetry(t *testing.T) {
 	s, store, fake := testServer(t, func(cfg *Config) {
 		cfg.InboxWorkers = 1
 		cfg.InboxPollInterval = 20 * time.Millisecond
-		cfg.SessionExtractQuietWindow = time.Hour
+		cfg.SessionExtractFallback = time.Hour
 	})
 	ctx := context.Background()
 	enableToolEvidence(t, store)
@@ -122,7 +122,7 @@ func TestInboxRestartRecoveryAndSessionFlushFailureRetry(t *testing.T) {
 	must(t, store.MarkCaptureReceiptSaved(ctx, captureKey, "already-ingested-entry"))
 
 	// Keep the separate recovered inbox item on the immediate path.
-	s.Inbox().cfg.SessionExtractQuietWindow = 0
+	s.Inbox().cfg.SessionExtractFallback = 0
 
 	// Start recovers both stale processing rows; s-recover skips duplicate Ingest and runs Extract; s-flush-rec flushes.
 	s.Inbox().Start(ctx)
@@ -147,7 +147,7 @@ func TestInboxRestartRecoveryAndSessionFlushFailureRetry(t *testing.T) {
 		t.Fatalf("recovered flush job = %+v", gotFlush)
 	}
 
-	s.Inbox().cfg.SessionExtractQuietWindow = time.Hour
+	s.Inbox().cfg.SessionExtractFallback = time.Hour
 	// 3. Session flush failure surfaces in InboxSummary and retries cleanly via POST /api/projects/{id}/retry.
 	agentRequest(t, s, "/ingest", `{
 		"project_id":"p","session_id":"s-fail-flush","message_id":"m-ff","kind":"capture_trace",
@@ -472,7 +472,7 @@ func TestSessionFlushFairnessAndInFlightRerun(t *testing.T) {
 	s, store, fake := testServer(t, func(cfg *Config) {
 		cfg.InboxWorkers = 1
 		cfg.InboxPollInterval = 15 * time.Millisecond
-		cfg.SessionExtractQuietWindow = time.Hour
+		cfg.SessionExtractFallback = time.Hour
 		eng = &hybridRecallTestEngine{fakeEngine: cfg.Engine.(*fakeEngine)}
 		cfg.Engine = eng
 	})
@@ -611,7 +611,7 @@ func TestPerDatasetPreferFlushAndFailedRerunRecovery(t *testing.T) {
 	s, store, _ := testServer(t, func(cfg *Config) {
 		cfg.InboxWorkers = 2
 		cfg.InboxPollInterval = 15 * time.Millisecond
-		cfg.SessionExtractQuietWindow = time.Hour
+		cfg.SessionExtractFallback = time.Hour
 		eng = &hybridRecallTestEngine{fakeEngine: cfg.Engine.(*fakeEngine)}
 		cfg.Engine = eng
 	})
@@ -822,12 +822,11 @@ func TestInboxHTTP500AndOfficialExtractFailedMarkFailedInsteadOfInfiniteRetry(t 
 	}
 }
 
-func TestInboxDebouncedSessionQACoalescingAndDatasetCooldown(t *testing.T) {
+func TestInboxSessionQACoalescingAndDatasetCooldown(t *testing.T) {
 	now := time.Date(2026, 11, 28, 4, 0, 0, 0, time.UTC)
 	s, store, fake := testServer(t, func(cfg *Config) {
 		cfg.InboxWorkers = 1
-		cfg.SessionExtractQuietWindow = 60 * time.Second
-		cfg.SessionExtractMaxWait = 3 * time.Minute
+		cfg.SessionExtractFallback = 60 * time.Second
 		cfg.SessionExtractBatchSize = 4
 		cfg.DatasetExtractCooldown = 15 * time.Second
 	})
@@ -842,7 +841,7 @@ func TestInboxDebouncedSessionQACoalescingAndDatasetCooldown(t *testing.T) {
 		}`, sess, msg, msg, msg), http.StatusAccepted)
 	}
 
-	// 1. Three Q&A turns in one session ingest immediately with ZERO Extract calls (waiting on quiet window).
+	// 1. Three Q&A turns in one session ingest immediately with ZERO Extract calls (below the threshold and before the deadline).
 	for i := 1; i <= 3; i++ {
 		enqueueQA("sess-deb", fmt.Sprintf("m%d", i))
 		worked, err := s.Inbox().ProcessOnce(ctx)
@@ -854,10 +853,10 @@ func TestInboxDebouncedSessionQACoalescingAndDatasetCooldown(t *testing.T) {
 	if len(fake.ingest) != 3 || len(fake.extract) != 0 {
 		t.Fatalf("after 3 debounced turns: ingests=%d extracts=%d, want 3/0", len(fake.ingest), len(fake.extract))
 	}
-	// Still inside 60s quiet window at +30s -> ProcessOnce does NOT trigger Extract.
+	// Still inside 60s fallback window at +30s -> ProcessOnce does NOT trigger Extract.
 	now = now.Add(30 * time.Second)
 	if worked, err := s.Inbox().ProcessOnce(ctx); err != nil || worked {
-		t.Fatalf("ProcessOnce inside quiet window = (%v, %v), want (false, nil)", worked, err)
+		t.Fatalf("ProcessOnce before the fallback deadline = (%v, %v), want (false, nil)", worked, err)
 	}
 
 	// 2. 4th Q&A hits BatchSize=4 -> promotes session flush to immediate -> 1 single Extract for all 4 turns!
@@ -902,7 +901,7 @@ func TestInboxDebouncedSessionQACoalescingAndDatasetCooldown(t *testing.T) {
 }
 
 func TestInboxDirectSessionQABatchCoalescing(t *testing.T) {
-	// Even with quiet window disabled (0), pending capture_qa rows in the same session
+	// Even with session batching disabled (0), pending capture_qa rows in the same session
 	// coalesce into ONE Extract call instead of N separate improve() calls.
 	s, store, fake := testServer(t, func(cfg *Config) { cfg.InboxWorkers = 1 })
 	ctx := context.Background()
@@ -938,8 +937,7 @@ func TestInboxFastIngestDrainsDuringSlowSessionFlush(t *testing.T) {
 	s, store, _ := testServer(t, func(cfg *Config) {
 		cfg.InboxWorkers = 3
 		cfg.InboxPollInterval = 15 * time.Millisecond
-		cfg.SessionExtractQuietWindow = 60 * time.Second
-		cfg.SessionExtractMaxWait = 5 * time.Minute
+		cfg.SessionExtractFallback = 60 * time.Second
 		cfg.SessionExtractBatchSize = 8
 		eng = &hybridRecallTestEngine{fakeEngine: cfg.Engine.(*fakeEngine)}
 		cfg.Engine = eng
@@ -1076,8 +1074,7 @@ func TestInboxFastIngestNeverStarvesWhenAllExtractSlotsSaturated(t *testing.T) {
 	s, store, _ := testServer(t, func(cfg *Config) {
 		cfg.InboxWorkers = 4
 		cfg.InboxPollInterval = 15 * time.Millisecond
-		cfg.SessionExtractQuietWindow = 60 * time.Second
-		cfg.SessionExtractMaxWait = 5 * time.Minute
+		cfg.SessionExtractFallback = 60 * time.Second
 		cfg.SessionExtractBatchSize = 8
 		eng = &hybridRecallTestEngine{fakeEngine: cfg.Engine.(*fakeEngine)}
 		cfg.Engine = eng
@@ -1274,8 +1271,7 @@ func TestInboxFastPathDecoupledFromModelGateAndExtractBackoff(t *testing.T) {
 	now := time.Date(2026, 11, 28, 10, 0, 0, 0, time.UTC)
 	s, store, fake := testServer(t, func(cfg *Config) {
 		cfg.InboxWorkers = 1
-		cfg.SessionExtractQuietWindow = 60 * time.Second
-		cfg.SessionExtractMaxWait = 3 * time.Minute
+		cfg.SessionExtractFallback = 60 * time.Second
 		cfg.SessionExtractBatchSize = 8
 	})
 	s.Inbox().now = func() time.Time { return now }
@@ -1527,8 +1523,7 @@ func TestGatewayShutdownBarrierRequeuesBeforeStoreClose(t *testing.T) {
 func TestInbox409IdempotencyConflictFailsTerminallyWhileHandoff409Requeues(t *testing.T) {
 	s, store, fake := testServer(t, func(cfg *Config) {
 		cfg.InboxWorkers = 1
-		cfg.SessionExtractQuietWindow = 60 * time.Second
-		cfg.SessionExtractMaxWait = 3 * time.Minute
+		cfg.SessionExtractFallback = 60 * time.Second
 		cfg.SessionExtractBatchSize = 8
 	})
 	ctx := context.Background()
@@ -1593,8 +1588,7 @@ func TestInbox409IdempotencyConflictFailsTerminallyWhileHandoff409Requeues(t *te
 func TestInboxFastPathUnblockedDuringModelApplyLockAndNoIngest503Spin(t *testing.T) {
 	s, store, fake := testServer(t, func(cfg *Config) {
 		cfg.InboxWorkers = 1
-		cfg.SessionExtractQuietWindow = 60 * time.Second
-		cfg.SessionExtractMaxWait = 3 * time.Minute
+		cfg.SessionExtractFallback = 60 * time.Second
 		cfg.SessionExtractBatchSize = 8
 	})
 	ctx := context.Background()
@@ -1719,8 +1713,7 @@ func TestInboxReservedFastWorkerNeverStallsInExpectedDigestDuringModelApply(t *t
 	var bm *blockingStatusModels
 	s, store, fake := testServer(t, func(cfg *Config) {
 		cfg.InboxWorkers = 2
-		cfg.SessionExtractQuietWindow = 60 * time.Second
-		cfg.SessionExtractMaxWait = 3 * time.Minute
+		cfg.SessionExtractFallback = 60 * time.Second
 		cfg.SessionExtractBatchSize = 8
 		cfg.InboxPollInterval = 10 * time.Millisecond
 	})
@@ -1839,8 +1832,7 @@ func TestInboxIdleConflictReviewLowPriorityAndIsolation(t *testing.T) {
 	s, store, _ := testServer(t, func(cfg *Config) {
 		cfg.InboxWorkers = 2
 		cfg.InboxPollInterval = 15 * time.Millisecond
-		cfg.SessionExtractQuietWindow = 60 * time.Second
-		cfg.SessionExtractMaxWait = 5 * time.Minute
+		cfg.SessionExtractFallback = 60 * time.Second
 		cfg.SessionExtractBatchSize = 8
 		cfg.ConflictReviewInterval = time.Hour
 		cfg.ConflictReviewIdleDelay = 2 * time.Minute
@@ -2265,8 +2257,7 @@ func TestInboxGate1And2MultiSessionBurstAndRestartConvergence(t *testing.T) {
 	s, store, _ := testServer(t, func(cfg *Config) {
 		cfg.InboxWorkers = 4
 		cfg.InboxPollInterval = 15 * time.Millisecond
-		cfg.SessionExtractQuietWindow = 40 * time.Millisecond
-		cfg.SessionExtractMaxWait = 120 * time.Millisecond
+		cfg.SessionExtractFallback = 40 * time.Millisecond
 		cfg.SessionExtractBatchSize = 8
 		cfg.DatasetExtractCooldown = 25 * time.Millisecond
 		cfg.ConflictReviewInterval = 500 * time.Millisecond
@@ -2561,5 +2552,73 @@ func TestInboxGate1And2MultiSessionBurstAndRestartConvergence(t *testing.T) {
 	}
 	if got := conflictReviewCount.Load(); got != 1 {
 		t.Fatalf("post-idle conflict_review count = %d, want 1", got)
+	}
+}
+
+func TestSessionImproveThresholdCountsSavedToolsAndAnswers(t *testing.T) {
+	ctx := t.Context()
+	s, store, fake := testServer(t, func(cfg *Config) {
+		cfg.SessionExtractBatchSize = 150
+		cfg.SessionExtractFallback = 24 * time.Hour
+	})
+	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+	now := time.Now().UTC()
+	s.Inbox().now = func() time.Time { return now }
+	trace := func(id int) string {
+		return fmt.Sprintf(`{"project_id":"p","session_id":"threshold","message_id":"tool-%d","kind":"capture_trace",
+			"content":{"origin_function":"read","time":"2026-01-01T10:00:00Z"}}`, id)
+	}
+	process := func() {
+		t.Helper()
+		worked, err := s.Inbox().ProcessOnce(ctx)
+		must(t, err)
+		if !worked {
+			t.Fatal("worker found no work")
+		}
+	}
+	manage(t, s, "PUT", "/api/tool-graph/settings", `{"enabled":false}`, 200)
+	archived := agentRequest(t, s, "/ingest", trace(0), 202)
+	if archived["status"] != "archived_only" {
+		t.Fatal(archived)
+	}
+	enableToolEvidence(t, store)
+	for i := 1; i <= 148; i++ {
+		agentRequest(t, s, "/ingest", trace(i), 202)
+		process()
+	}
+	_, err := store.GetSessionFlushJob(ctx, "ds", "threshold")
+	if !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("tools with no completed turn created a batch: %v", err)
+	}
+	agentRequest(t, s, "/ingest", `{"project_id":"p","session_id":"threshold","message_id":"qa","kind":"capture_qa",
+		"content":{"question":"why","answer":"because","time":"2026-01-01T10:01:00Z"}}`, 202)
+	process()
+	now = now.Add(5 * time.Minute)
+	agentRequest(t, s, "/ingest", trace(1), 200)
+	if worked, err := s.Inbox().ProcessOnce(ctx); err != nil || worked || len(fake.extract) != 0 {
+		t.Fatalf("149 entries, a duplicate and an archived-only tool: worked=%t err=%v extracts=%d", worked, err, len(fake.extract))
+	}
+	// The final tool arrived after the answer, but belongs to that completed turn.
+	agentRequest(t, s, "/ingest", trace(149), 202)
+	process()
+	// A restart before dispatch must preserve the automatic deadline for all
+	// members. Otherwise recovery silently turns the batch into a manual flush.
+	claimed, err := store.ClaimNextSessionFlushExcludingDatasetsAt(ctx, nil, now)
+	must(t, err)
+	_, recovered, err := store.RecoverStaleProcessing(ctx)
+	must(t, err)
+	var earliest, latest string
+	must(t, store.DB().QueryRowContext(ctx, `SELECT MIN(extract_ready_at),MAX(extract_ready_at)
+		FROM capture_messages WHERE extract_batch_id=? AND extract_work_phase='queued'`, claimed.ID).Scan(&earliest, &latest))
+	if recovered != 150 || earliest != domain.FormatUTCMicro(now) || latest != earliest {
+		t.Fatalf("recovered %d entries with deadlines %q to %q", recovered, earliest, latest)
+	}
+	process()
+	if len(fake.extract) != 1 || len(fake.extract[0].ExpectedEntryIDs) != 150 {
+		t.Fatalf("expected one 150-entry improve, got %+v", fake.extract)
+	}
+	end := agentRequest(t, s, "/session-end", `{"project_id":"p","session_id":"threshold"}`, 202)
+	if end["queued"] != false {
+		t.Fatalf("SessionEnd repeated a completed batch: %+v", end)
 	}
 }

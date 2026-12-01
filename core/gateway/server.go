@@ -23,37 +23,36 @@ import (
 )
 
 type Config struct {
-	Store                     *domain.Store
-	Engine                    engine.MemoryEngine
-	Models                    engine.ModelController
-	Projector                 engine.CatalogProjector
-	CompletionHandler         http.Handler
-	MCPHandler                http.Handler
-	ProfilesHandler           http.Handler
-	ManagementToken           string
-	AgentTokens               map[string]string
-	OutputLanguage            string
-	MaxBodyBytes              int64
-	SearchTimeout             time.Duration
-	InboxWorkers              int
-	InboxPollInterval         time.Duration
-	InboxMaxPendingItems      int
-	InboxMaxPendingBytes      int64
-	InboxPruneInterval        int
-	InboxPruneRetention       time.Duration
-	SessionExtractQuietWindow time.Duration
-	SessionExtractMaxWait     time.Duration
-	SessionExtractBatchSize   int
-	DatasetExtractCooldown    time.Duration
-	ConflictReviewInterval    time.Duration
-	ConflictReviewIdleDelay   time.Duration
-	DiscoveryOptions          agents.DiscoveryOptions
-	ConflictPolicy            *agents.ConflictPolicy
-	DaemonStatus              func(context.Context) map[string]any
-	CursorSecret              []byte
-	ProbeRuntime              map[string]any
-	BridgeEndpoint            string
-	BridgeTokenFile           string
+	Store                   *domain.Store
+	Engine                  engine.MemoryEngine
+	Models                  engine.ModelController
+	Projector               engine.CatalogProjector
+	CompletionHandler       http.Handler
+	MCPHandler              http.Handler
+	ProfilesHandler         http.Handler
+	ManagementToken         string
+	AgentTokens             map[string]string
+	OutputLanguage          string
+	MaxBodyBytes            int64
+	SearchTimeout           time.Duration
+	InboxWorkers            int
+	InboxPollInterval       time.Duration
+	InboxMaxPendingItems    int
+	InboxMaxPendingBytes    int64
+	InboxPruneInterval      int
+	InboxPruneRetention     time.Duration
+	SessionExtractFallback  time.Duration
+	SessionExtractBatchSize int
+	DatasetExtractCooldown  time.Duration
+	ConflictReviewInterval  time.Duration
+	ConflictReviewIdleDelay time.Duration
+	DiscoveryOptions        agents.DiscoveryOptions
+	ConflictPolicy          *agents.ConflictPolicy
+	DaemonStatus            func(context.Context) map[string]any
+	CursorSecret            []byte
+	ProbeRuntime            map[string]any
+	BridgeEndpoint          string
+	BridgeTokenFile         string
 }
 
 type Server struct {
@@ -109,7 +108,7 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 	if cfg.MaxBodyBytes < 0 || cfg.SearchTimeout < 0 || cfg.InboxWorkers < 0 || cfg.InboxPollInterval < 0 ||
 		cfg.InboxMaxPendingItems < 0 || cfg.InboxMaxPendingBytes < 0 || cfg.InboxPruneInterval < 0 || cfg.InboxPruneRetention < 0 ||
-		cfg.SessionExtractQuietWindow < 0 || cfg.SessionExtractMaxWait < 0 || cfg.SessionExtractBatchSize < 0 || cfg.DatasetExtractCooldown < 0 ||
+		cfg.SessionExtractFallback < 0 || cfg.SessionExtractBatchSize < 0 || cfg.DatasetExtractCooldown < 0 ||
 		cfg.ConflictReviewInterval < 0 || cfg.ConflictReviewIdleDelay < 0 {
 		return nil, errors.New("gateway limits must be positive")
 	}

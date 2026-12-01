@@ -21,7 +21,7 @@
 | [development.md](architecture/development.md) | 日常开发入口 `cmd/memlane dev`、统一门禁（`check.py` / `lint.py` / `diff_guard.py`）、运行配置与凭据隔离、多 Agent/Provider 调试及国内镜像源手工终端兜底 |
 | [agent-effective-model-contract-20261118.md](architecture/agent-effective-model-contract-20261118.md) | 多 Agent 有效模型读取、Bridge 与 Provider 互斥激活及调用契约 |
 | [Agent 会话采集规则设计](architecture/agent-capture-policy.md) | Codex 标题与摘要在原始会话中的标识、归档和提炼策略，以及其他宿主的接入规则。 |
-| [memory-extraction-pipeline.md](architecture/memory-extraction-pipeline.md) | 记忆提炼三层拆分（防抖攒批、512 token 切块抽图、经验蒸馏分批）、设计动机、`review_conflicts` 空闲批处理调度与已知权衡 |
+| [memory-extraction-pipeline.md](architecture/memory-extraction-pipeline.md) | 记忆提炼三层拆分（按会话合批、512 token 切块抽图、经验蒸馏分批）、设计动机、`review_conflicts` 空闲批处理调度与已知权衡 |
 | [cognee-llm-roles.md](architecture/cognee-llm-roles.md) | LLM 在记忆引擎（Cognee `1.6.7`）中的 4 类核心职责、全链路调用矩阵、`improve()` 精确执行顺序（为何原文先抽图再生成记忆）、零 LLM 路径与外置边界治理 |
 | [memory-flow-3d/](architecture/memory-flow-3d/) | Memlane × Cognee 3D / 2D 记忆流转交互动画图解（离线 WebGL 3D + 零依赖 2D Canvas 双版本一键互切，均支持浅色/深空双风格，含切段/分词、GPT 代理提炼、三库与零大模型召回演示） |
 

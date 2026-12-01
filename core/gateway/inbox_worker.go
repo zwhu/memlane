@@ -786,7 +786,7 @@ func (w *InboxWorker) ProcessOnce(ctx context.Context) (bool, error) {
 		}
 	}
 
-	allowDeferredQA := w.cfg.SessionExtractQuietWindow > 0
+	allowDeferredQA := w.cfg.SessionExtractFallback > 0
 	runFastItem := func(fastItem domain.CaptureInboxItem) (bool, error) {
 		fast, decodeErr := classifyFastIngestInboxItem(fastItem, allowDeferredQA)
 		if decodeErr != nil {
@@ -1325,7 +1325,7 @@ func (w *InboxWorker) finishInboxItem(ctx context.Context, item domain.CaptureIn
 	if fastLane {
 		lane = "fast"
 	}
-	if w.cfg.SessionExtractQuietWindow <= 0 &&
+	if w.cfg.SessionExtractFallback <= 0 &&
 		item.Kind == string(engine.IngestKindCaptureQA) && item.SessionID != "" {
 		var primary inboxPayload
 		if json.Unmarshal([]byte(item.PayloadJSON), &primary) == nil &&
@@ -1755,20 +1755,15 @@ func (w *InboxWorker) process(ctx context.Context, item domain.CaptureInboxItem,
 		return 0, err
 	}
 	isTraceOnly := item.Kind == string(engine.IngestKindCaptureTrace) && mode == captureExtractDefault
-	// Owner-scoped auto-captured Q&As defer heavy graph extraction into the per-session
-	// debounced flush job so active sessions and backlogs coalesce into one improve() call.
-	deferSessionQA := w.cfg.SessionExtractQuietWindow > 0 &&
-		item.Kind == string(engine.IngestKindCaptureQA) &&
-		mode == captureExtractDefault &&
-		item.SessionID != "" &&
-		payload.EngineUserID == ""
-	if deferSessionQA {
-		if readyNow, flushErr := w.cfg.Store.ScheduleDebouncedMessageExtraction(
-			ctx, item, w.clock(),
-			w.cfg.SessionExtractQuietWindow, w.cfg.SessionExtractMaxWait, w.cfg.SessionExtractBatchSize,
-		); flushErr != nil {
-			return 0, fmt.Errorf("schedule debounced session flush: %w", flushErr)
-		} else if readyNow {
+	// Tools count toward the next closed Q&A turn. Trace-only sessions wait for an answer.
+	sessionMaterial := item.Kind == string(engine.IngestKindCaptureQA) || isTraceOnly
+	if w.cfg.SessionExtractFallback > 0 && sessionMaterial && mode == captureExtractDefault &&
+		item.SessionID != "" && payload.EngineUserID == "" {
+		ready, err := w.cfg.Store.ScheduleSessionMaterial(ctx, item, w.clock(), w.cfg.SessionExtractFallback, w.cfg.SessionExtractBatchSize)
+		if err != nil {
+			return 0, fmt.Errorf("schedule session material: %w", err)
+		}
+		if ready {
 			w.Notify()
 		}
 		if err := w.syncDatasetSessions(ctx, item.DatasetID); err != nil {

@@ -157,7 +157,7 @@ func (e *archiveCleaningEngine) DeleteSessionCache(ctx context.Context, scope en
 func TestArchivedSessionSameHostIDKeepsIndependentEngineOwnership(t *testing.T) {
 	s, store, fake := testServer(t, func(cfg *Config) {
 		cfg.AgentTokens["other"] = "another-test-agent-token"
-		cfg.SessionExtractQuietWindow = time.Minute
+		cfg.SessionExtractFallback = time.Minute
 	})
 	ctx := t.Context()
 	must(t, store.ConnectAgent(ctx, domain.Agent{ID: "other", Name: "Other", Kind: "codex"}))
@@ -194,7 +194,10 @@ func TestArchivedSessionSameHostIDKeepsIndependentEngineOwnership(t *testing.T) 
 }
 
 func TestArchivedSessionManualQASelectionUsesUniqueRecordIdentity(t *testing.T) {
-	s, store, fake := testServer(t, nil)
+	s, store, fake := testServer(t, func(cfg *Config) {
+		cfg.SessionExtractFallback = 24 * time.Hour
+		cfg.SessionExtractBatchSize = 150
+	})
 	ctx := t.Context()
 	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain","auto_process":false}`, 200)
 	accept := func(key, answer string) string {
@@ -229,6 +232,11 @@ func TestArchivedSessionManualQASelectionUsesUniqueRecordIdentity(t *testing.T) 
 	must(t, err)
 	if !worked || len(fake.ingest) != 1 {
 		t.Fatalf("manual work yielded %d ingests", len(fake.ingest))
+	}
+	worked, err = s.Inbox().ProcessOnce(ctx)
+	must(t, err)
+	if !worked || len(fake.extract) != 1 || len(fake.extract[0].ExpectedEntryIDs) != 1 {
+		t.Fatalf("manual selection did not bypass the automatic deadline: %+v", fake.extract)
 	}
 	var receipts string
 	must(t, store.DB().QueryRowContext(ctx, "SELECT receipt_status FROM capture_messages WHERE message_row_id=?", first).Scan(&receipts))
@@ -479,7 +487,7 @@ func exerciseIncompleteToolEvidenceBatch(t *testing.T, omitSeal bool, reason str
 	t.Helper()
 	var engineMock *expiringEvidenceEngine
 	s, store, fake := testServer(t, func(cfg *Config) {
-		cfg.SessionExtractQuietWindow = time.Minute
+		cfg.SessionExtractFallback = time.Minute
 		engineMock = &expiringEvidenceEngine{fakeEngine: cfg.Engine.(*fakeEngine), omitSeal: omitSeal}
 		cfg.Engine = engineMock
 	})
@@ -521,7 +529,7 @@ func exerciseIncompleteToolEvidenceBatch(t *testing.T, omitSeal bool, reason str
 }
 
 func TestArchivedToolEvidenceCoverageLeavesLaterTraceForNextTurn(t *testing.T) {
-	s, store, fake := testServer(t, func(cfg *Config) { cfg.SessionExtractQuietWindow = time.Minute })
+	s, store, fake := testServer(t, func(cfg *Config) { cfg.SessionExtractFallback = time.Minute })
 	ctx := t.Context()
 	enableToolEvidence(t, store)
 	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)

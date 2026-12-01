@@ -1425,7 +1425,7 @@ func TestSessionEndACLFlushDeduplicationAndStopSafety(t *testing.T) {
 	s, store, fake := testServer(t, func(cfg *Config) {
 		eng = &hybridRecallTestEngine{fakeEngine: cfg.Engine.(*fakeEngine)}
 		cfg.Engine = eng
-		cfg.SessionExtractQuietWindow = time.Hour
+		cfg.SessionExtractFallback = time.Hour
 	})
 	ctx := context.Background()
 	enableToolEvidence(t, store)

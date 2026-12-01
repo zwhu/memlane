@@ -826,7 +826,7 @@ func TestSchemaV6ToV7AndDebouncedSessionFlush(t *testing.T) {
 	base := time.Date(2026, 11, 28, 4, 0, 0, 0, time.UTC)
 	add := func(id string, offset time.Duration) (SessionFlushJob, bool) {
 		item := seedCaptureQA(t, s, "p1", "ds-1", "sess-deb", id)
-		ready, err := s.ScheduleDebouncedMessageExtraction(ctx, item, base.Add(offset), time.Minute, 2*time.Minute, 3)
+		ready, err := s.ScheduleSessionMaterial(ctx, item, base.Add(offset), 2*time.Minute, 3)
 		must(t, err)
 		must(t, s.MarkInboxSucceeded(ctx, item.ID))
 		job, err := scanSessionFlushJob(s.DB().QueryRowContext(ctx, `SELECT * FROM (`+batchRows+`) WHERE
@@ -835,7 +835,7 @@ func TestSchemaV6ToV7AndDebouncedSessionFlush(t *testing.T) {
 		return job, ready
 	}
 	j1, ready := add("one", 0)
-	if ready || j1.ReadyAt != FormatUTCMicro(base.Add(time.Minute)) {
+	if ready || j1.ReadyAt != FormatUTCMicro(base.Add(2*time.Minute)) {
 		t.Fatalf("first: %+v", j1)
 	}
 	_, err = s.ClaimNextSessionFlushExcludingDatasetsAt(ctx, nil, base.Add(30*time.Second))
@@ -852,7 +852,7 @@ func TestSchemaV6ToV7AndDebouncedSessionFlush(t *testing.T) {
 	must(t, err)
 	late, _ := add("four", 100*time.Second)
 	must(t, s.CompleteSessionExtraction(ctx, first, "succeeded", "", "run", first.EntryIDs))
-	if late.ID == first.ID || late.ReadyAt != FormatUTCMicro(base.Add(160*time.Second)) {
+	if late.ID == first.ID || late.ReadyAt != FormatUTCMicro(base.Add(220*time.Second)) {
 		t.Fatalf("late member: %+v", late)
 	}
 	promoted, queued, err := s.EnqueueSessionFlushJob(ctx, "p1", "ds-1", "sess-deb")
@@ -946,7 +946,7 @@ func TestSessionFlushFairSchedulingAgingAndRestartPreservation(t *testing.T) {
 	seedJob := func(sess string, queuedAt, updatedAt time.Time, pendingQA int) SessionFlushJob {
 		for i := range pendingQA {
 			item := seedCaptureQA(t, s, "p-fair", "ds-fair", sess, fmt.Sprintf("%s-%d", sess, i))
-			_, err := s.ScheduleDebouncedMessageExtraction(ctx, item, queuedAt, 0, 0, 0)
+			_, err := s.ScheduleSessionMaterial(ctx, item, queuedAt, 0, 0)
 			must(t, err)
 			must(t, s.MarkInboxSucceeded(ctx, item.ID))
 		}
@@ -1089,4 +1089,99 @@ func TestCaptureUsesExactNonUUIDProjectOwnership(t *testing.T) {
 		})
 		must(t, err)
 	})
+}
+
+func TestSessionImproveCooldownSurvivesRestartAndInFlightArrivals(t *testing.T) {
+	for _, outcome := range []string{"succeeded", "reconciled", "forced"} {
+		t.Run(outcome, func(t *testing.T) {
+			ctx := t.Context()
+			path := filepath.Join(t.TempDir(), "timing.sqlite3")
+			s, err := OpenStore(path)
+			must(t, err)
+			base := time.Now().UTC().Add(-time.Minute)
+			must(t, s.UpsertProject(ctx, Project{ID: "p", Name: "P", DatasetID: "d"}))
+			add := func(id string) {
+				item := seedCaptureQA(t, s, "p", "d", "sess", id)
+				ready, err := s.ScheduleSessionMaterial(ctx, item, base, SessionImproveCooldown, 1)
+				must(t, err)
+				if !ready {
+					t.Fatal("new batch should reach the threshold before previous success")
+				}
+				must(t, s.MarkInboxSucceeded(ctx, item.ID))
+			}
+			add("first")
+			first, err := s.ClaimNextSessionFlushExcludingDatasetsAt(ctx, nil, base)
+			must(t, err)
+			add("next")
+			if outcome == "forced" {
+				_, _, err := s.EnqueueSessionFlushJob(ctx, "p", "d", "sess")
+				must(t, err)
+			}
+			if outcome == "reconciled" {
+				must(t, s.CompleteSessionExtraction(ctx, first, "unknown", "timeout", "", nil))
+				unknown, err := s.ListUnknownSessionExtractions(ctx, "p")
+				must(t, err)
+				if len(unknown) != 1 {
+					t.Fatalf("expected one unresolved QA, got %v", unknown)
+				}
+				must(t, s.ReconcileUnknownSessionExtraction(ctx, unknown[0], true, false))
+			} else {
+				must(t, s.CompleteSessionExtraction(ctx, first, "succeeded", "", "", first.EntryIDs))
+			}
+			must(t, s.Close())
+			s, err = OpenStore(path)
+			must(t, err)
+			defer s.Close()
+			var resultAt string
+			must(t, s.DB().QueryRowContext(ctx, "SELECT extract_engine_result_at FROM capture_messages WHERE id='first'").Scan(&resultAt))
+			result, ok := ParseUTCMicro(resultAt)
+			if !ok {
+				t.Fatal(resultAt)
+			}
+			if outcome != "forced" {
+				_, err := s.ClaimNextSessionFlushExcludingDatasetsAt(ctx, nil, result.Add(24*time.Hour-time.Microsecond))
+				wantError(t, err, ErrNotFound)
+				result = result.Add(24 * time.Hour)
+			}
+			job, err := s.ClaimNextSessionFlushExcludingDatasetsAt(ctx, nil, result)
+			must(t, err)
+			if job.ID == first.ID || len(job.EntryIDs) != 1 || job.EntryIDs[0] != "entry-next" {
+				t.Fatalf("incorrect second batch: %+v", job)
+			}
+		})
+	}
+}
+
+func TestSessionImproveFallbackAndCooldownForNewBatches(t *testing.T) {
+	ctx := t.Context()
+	s := newTestStore(t)
+	must(t, s.UpsertProject(ctx, Project{ID: "p", Name: "P", DatasetID: "d"}))
+	base := time.Now().UTC().Add(-24 * time.Hour).Truncate(time.Microsecond)
+	add := func(session, id string, at time.Time, threshold int) bool {
+		item := seedCaptureQA(t, s, "p", "d", session, id)
+		ready, err := s.ScheduleSessionMaterial(ctx, item, at, 24*time.Hour, threshold)
+		must(t, err)
+		must(t, s.MarkInboxSucceeded(ctx, item.ID))
+		return ready
+	}
+	if add("short", "qa1", base, 150) || add("short", "qa2", base.Add(23*time.Hour), 150) {
+		t.Fatal("short session ran early")
+	}
+	_, err := s.ClaimNextSessionFlushExcludingDatasetsAt(ctx, nil, base.Add(24*time.Hour-time.Microsecond))
+	wantError(t, err, ErrNotFound)
+	job, err := s.ClaimNextSessionFlushExcludingDatasetsAt(ctx, nil, base.Add(24*time.Hour))
+	must(t, err)
+	if len(job.EntryIDs) != 2 {
+		t.Fatalf("fallback batch: %+v", job)
+	}
+	must(t, s.CompleteSessionExtraction(ctx, job, "succeeded", "", "", job.EntryIDs))
+	now := time.Now().UTC()
+	if add("short", "qa3", now, 1) || !add("another", "qa4", now, 1) {
+		t.Fatal("cooldown should apply only to the previously successful session")
+	}
+	job, err = s.ClaimNextSessionFlushExcludingDatasetsAt(ctx, nil, now)
+	must(t, err)
+	if job.SessionID != "another" {
+		t.Fatal(job)
+	}
 }
