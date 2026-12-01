@@ -88,6 +88,8 @@ func describeInboxFailure(rawErr string) (code, summary, nextAction string) {
 		strings.Contains(errText, "deadline") ||
 		strings.Contains(errText, "超时")
 	switch {
+	case errText == "unsupported_capability":
+		return "unsupported_capability", "当前记忆引擎不支持此提炼操作", ""
 	case strings.Contains(errText, "official_extract_failed"):
 		return "official_extract_failed", "记忆提炼失败，原因未记录", "请点击「一键重试」，或展开技术详情查看回执。"
 	case strings.Contains(errText, "model_context_window_exceeded"):

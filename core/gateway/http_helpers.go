@@ -73,7 +73,9 @@ func writeEngineError(w http.ResponseWriter, err error) {
 		writeError(w, 413, "content_too_large", "engine content exceeds the limit")
 	case errors.Is(err, context.DeadlineExceeded):
 		writeError(w, 504, "engine_timeout", "engine request timed out")
-	case errors.Is(err, engine.ErrUnavailable), errors.Is(err, engine.ErrUnsupportedCapability):
+	case errors.Is(err, engine.ErrUnsupportedCapability):
+		writeError(w, http.StatusNotImplemented, "unsupported_capability", "engine does not support this capability")
+	case errors.Is(err, engine.ErrUnavailable):
 		writeError(w, 503, "engine_unavailable", "engine unavailable")
 	default:
 		writeError(w, 502, "engine_error", "engine operation failed")

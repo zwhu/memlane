@@ -30,7 +30,7 @@ func (s *Server) codeIndexer() engine.CodeIndexer {
 func (s *Server) projectCodeActivity(w http.ResponseWriter, r *http.Request) {
 	reader := s.activityReader()
 	if reader == nil {
-		writeError(w, http.StatusServiceUnavailable, "activity_reader_unavailable", "engine activity reader unavailable")
+		writeEngineError(w, engine.ErrUnsupportedCapability)
 		return
 	}
 	id := strings.TrimSpace(r.PathValue("id"))
@@ -42,6 +42,10 @@ func (s *Server) projectCodeActivity(w http.ResponseWriter, r *http.Request) {
 	}
 	codeDS := strings.TrimSpace(project.CodeDatasetID)
 	if codeDS == "" {
+		if s.codeIndexer() == nil {
+			writeEngineError(w, engine.ErrUnsupportedCapability)
+			return
+		}
 		writeError(w, http.StatusConflict, "code_dataset_not_configured", "project code dataset is not configured")
 		return
 	}
@@ -70,7 +74,7 @@ func (s *Server) projectCodeActivity(w http.ResponseWriter, r *http.Request) {
 func (s *Server) ensureProjectCodeDataset(w http.ResponseWriter, r *http.Request) {
 	indexer := s.codeIndexer()
 	if indexer == nil {
-		writeError(w, http.StatusServiceUnavailable, "code_indexer_unavailable", "engine code indexer unavailable")
+		writeError(w, http.StatusNotImplemented, "unsupported_capability", "engine does not support code indexing")
 		return
 	}
 	id := strings.TrimSpace(r.PathValue("id"))
@@ -198,7 +202,11 @@ func (s *Server) codeDatasetConflictsLocked(ctx context.Context, projectID, code
 func (s *Server) triggerProjectCodeIndex(w http.ResponseWriter, r *http.Request) {
 	indexer := s.codeIndexer()
 	reader := s.activityReader()
-	if indexer == nil || reader == nil {
+	if indexer == nil {
+		writeError(w, http.StatusNotImplemented, "unsupported_capability", "engine does not support code indexing")
+		return
+	}
+	if reader == nil {
 		writeError(w, http.StatusServiceUnavailable, "code_indexer_unavailable", "engine code indexer unavailable")
 		return
 	}

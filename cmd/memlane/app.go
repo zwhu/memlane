@@ -237,6 +237,45 @@ func shutdownAppRuntimeOnQuit(
 	return err
 }
 
+// Runtime resolution errors prevent an app from acquiring locks for an invalid store.
+// The desktop can render its existing configuration error UI for app config errors.
+func loadAppRuntimeConfig(configuration string, firstDefault bool) (app.Config, resolvedRuntime, error, error) {
+	cfg, configErr := app.LoadConfig(configuration)
+	if firstDefault || configuration == "" {
+		return cfg, resolvedRuntime{}, configErr, nil
+	}
+	rt, err := readRuntime(configuration)
+	if err != nil {
+		return cfg, resolvedRuntime{}, configErr, err
+	}
+	resolved, err := resolveRuntime(rt)
+	if err != nil {
+		return cfg, resolvedRuntime{}, configErr, err
+	}
+	if resolved.Engine == "native" {
+		cfg.ProjectControl = &app.ProjectControlConfig{URL: resolved.GatewayURL, ManagementTokenFile: rt.ManagementTokenFile}
+		cfg.ServiceURL = ""
+		if configErr != nil && configErr.Error() == "project_control.url or service_url required" {
+			configErr = nil
+		}
+	} else {
+		if cfg.ProjectControl == nil {
+			cfg.ProjectControl = &app.ProjectControlConfig{}
+		}
+		cfg.ProjectControl.URL = resolved.GatewayURL
+		cfg.ProjectControl.ManagementTokenFile = rt.ManagementTokenFile
+		if cfg.ServiceURL == "" {
+			cfg.ServiceURL = rt.EngineURL
+			configErr = nil
+		}
+	}
+	return cfg, resolved, configErr, nil
+}
+
+func appRuntimePath(flagPath string) string {
+	return firstNonempty(flagPath, os.Getenv("MEMLANE_DEV_RUNTIME_CONFIG"))
+}
+
 func runApp(args []string, stderr io.Writer) int {
 	flags := flag.NewFlagSet("app", flag.ContinueOnError)
 	flags.SetOutput(stderr)
@@ -244,35 +283,18 @@ func runApp(args []string, stderr io.Writer) int {
 	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
 		return 2
 	}
-	configuration := firstNonempty(*config, os.Getenv("MEMLANE_DEV_RUNTIME_CONFIG"))
+	configuration := appRuntimePath(*config)
 	firstDefault := configuration == ""
 	var pathError error
 	if firstDefault {
 		configuration, pathError = bootstrap.DefaultRuntimeConfig()
 	}
-	cfg, err := app.LoadConfig(configuration)
+	cfg, resolved, err, resolutionErr := loadAppRuntimeConfig(configuration, firstDefault)
+	if resolutionErr != nil {
+		return reportError(stderr, resolutionErr)
+	}
 	if pathError != nil {
 		err = pathError
-	}
-	var runtimeStoreRoot string
-	if *config != "" {
-		runtime, loadErr := readRuntime(configuration)
-		if loadErr != nil {
-			return reportError(stderr, loadErr)
-		}
-		if validateErr := runtime.validateStore(); validateErr != nil {
-			return reportError(stderr, validateErr)
-		}
-		runtimeStoreRoot = runtime.StoreRoot
-		if cfg.ProjectControl == nil {
-			cfg.ProjectControl = &app.ProjectControlConfig{}
-		}
-		cfg.ProjectControl.URL = runtime.GatewayURL
-		cfg.ProjectControl.ManagementTokenFile = runtime.ManagementTokenFile
-		if cfg.ServiceURL == "" {
-			cfg.ServiceURL = runtime.EngineURL
-			err = nil
-		}
 	}
 	// P1 #8: all UI entrypoints targeting the same store share the canonical
 	// <storeRoot>/.app-instance.lock so .app and --config launches cannot both
@@ -283,7 +305,7 @@ func runApp(args []string, stderr io.Writer) int {
 			return 0
 		}
 	}
-	storeRoot, lockErr := resolveAppStoreRoot(configuration, runtimeStoreRoot, cfg.OfficialData, firstDefault)
+	storeRoot, lockErr := resolveAppStoreRoot(configuration, resolved.CanonicalStoreRoot, cfg.OfficialData, firstDefault)
 	if lockErr != nil {
 		return reportError(stderr, lockErr)
 	}
@@ -328,7 +350,7 @@ func runApp(args []string, stderr io.Writer) int {
 				return shutdownAppRuntimeOnQuit(
 					ctx,
 					ownsInstance,
-					*config != "",
+					*config != "" || resolved.Engine == "native",
 					configuration,
 					bootstrap.ShutdownAllFirstRuntimes,
 					func(stopCtx context.Context, cfgPath string) error {

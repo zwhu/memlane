@@ -501,7 +501,7 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	daemonMap, daemonPhase, svcErr, _ := s.inspectDaemonEngine(ctx)
-	startupEngineErr, _ := s.monitorHistory.startupErrors()
+	startupEngineErr, startupPrepareErr := s.monitorHistory.startupErrors()
 	var health engineHealth
 	status := "ready"
 	engineErr := ""
@@ -515,7 +515,18 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 		engineErr = firstNonEmptyString(svcErr, startupEngineErr, "cognee-engine exited")
 	default:
 		health = s.boundedHealthSnapshot(ctx, healthBoundedWaitLimit)
-		if !health.OK {
+		startupEngineErr, startupPrepareErr = s.monitorHistory.startupErrors()
+		hasPendingHandoffs, err := s.hasPendingGenerationHandoffs(ctx)
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		switch {
+		case hasPendingHandoffs:
+			status, engineErr = "degraded", "model_handoff_unknown"
+		case startupPrepareErr != "" || inbox.CatalogPublishFailed > 0:
+			status, engineErr = "degraded", "catalog_publish_failed"
+		case !health.OK || startupEngineErr != "":
 			status = "degraded"
 			engineErr = firstNonEmptyString(health.Error, svcErr, startupEngineErr)
 		}
@@ -530,6 +541,9 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 		"status":         status,
 		"uptime_seconds": s.uptime(),
 		"inbox":          inbox,
+	}
+	if status == "ready" && health.OK && health.Mode == engine.HealthModeSetupReady {
+		resp["setup_required"] = true
 	}
 	if engineErr != "" {
 		resp["engine_error"] = engineErr
@@ -573,6 +587,7 @@ func (s *Server) capabilities(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	_, canFileSync := engine.AsFileSyncer(s.cfg.Engine)
 	writeJSON(w, 200, map[string]any{
 		"api_versions":       []string{"v2", "v1"},
 		"reading_contract":   "catalog-cursor-v1",
@@ -586,6 +601,7 @@ func (s *Server) capabilities(w http.ResponseWriter, r *http.Request) {
 			"local_body":       s.cfg.Projector != nil,
 			"completion":       s.cfg.CompletionHandler != nil,
 			"mcp":              s.cfg.MCPHandler != nil,
+			"file_sync":        canFileSync,
 			"profiles":         s.cfg.ProfilesHandler != nil,
 		},
 	})
@@ -628,9 +644,6 @@ func (s *Server) extractionPauseState(ctx context.Context, enginePhase, startupE
 	}
 	if code := s.startupModelError(); code != "" {
 		return true, code
-	}
-	if hasPending, err := s.hasPendingGenerationHandoffs(ctx); err == nil && hasPending {
-		return true, "handoff_unconfirmed"
 	}
 	if state, err := s.cfg.Store.GetGenerationConfiguration(ctx); err == nil {
 		if strings.TrimSpace(state.StartupError) != "" {
@@ -684,6 +697,7 @@ func (s *Server) monitor(w http.ResponseWriter, r *http.Request) {
 	var nextAction string
 	lastErrorText := health.Error
 	startupEngineErr, startupPrepareErr := s.monitorHistory.startupErrors()
+	var pauseOverride string
 
 	switch daemonPhase {
 	case "starting":
@@ -696,12 +710,32 @@ func (s *Server) monitor(w http.ResponseWriter, r *http.Request) {
 		nextAction = "请在服务日志中核对退出原因，再手动重启服务。"
 		lastErrorText = firstNonEmptyString(svcErr, startupEngineErr, lastErrorText)
 	default:
-		if !health.OK {
+		hasPendingHandoffs, err := s.hasPendingGenerationHandoffs(ctx)
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		switch {
+		case hasPendingHandoffs:
+			state, failure = "degraded", checked
+			lastErrorText, pauseOverride = "model_handoff_unknown", "handoff_unconfirmed"
+			statusSummary = "模型交接结果待确认"
+		case startupPrepareErr != "" || inbox.CatalogPublishFailed > 0:
+			state, failure = "degraded", checked
+			lastErrorText = firstNonEmptyString(startupPrepareErr, inbox.CatalogPublishError, "catalog_publish_failed")
+			pauseOverride = firstNonEmptyString(startupPrepareErr, "catalog_publish_failed")
+			statusSummary = "记忆目录发布失败"
+		case !health.OK || startupEngineErr != "":
 			state, enginePhase, failure = "degraded", "degraded", checked
 			if lastErrorText == "" {
 				lastErrorText = firstNonEmptyString(svcErr, startupEngineErr, "engine_unavailable")
 			}
 			_, statusSummary, nextAction = describeInboxFailure(lastErrorText)
+		case health.Mode == engine.HealthModeSetupReady:
+			pauseOverride = "no_active_profile"
+		}
+		if !health.OK {
+			enginePhase = "degraded"
 		}
 	}
 
@@ -797,7 +831,10 @@ func (s *Server) monitor(w http.ResponseWriter, r *http.Request) {
 			startupError = strings.TrimSpace(genState.StartupError)
 		}
 	}
-	paused, pauseReason := s.extractionPauseState(ctx, enginePhase, startupEngineErr, startupPrepareErr)
+	paused, pauseReason := true, pauseOverride
+	if pauseOverride == "" {
+		paused, pauseReason = s.extractionPauseState(ctx, enginePhase, startupEngineErr, startupPrepareErr)
+	}
 	inboxView := monitorInboxView{
 		InboxSummary:     inbox,
 		AwaitingPublish:  inbox.CatalogPublishPending,
@@ -806,7 +843,7 @@ func (s *Server) monitor(w http.ResponseWriter, r *http.Request) {
 		PauseReason:      pauseReason,
 	}
 
-	writeJSON(w, 200, map[string]any{
+	resp := map[string]any{
 		"gateway_ok":     true,
 		"engine_ok":      health.OK,
 		"engine_phase":   enginePhase,
@@ -836,5 +873,9 @@ func (s *Server) monitor(w http.ResponseWriter, r *http.Request) {
 			"filtered_count":        inbox.FilteredCount,
 			"recent_filtered":       inbox.RecentFiltered,
 		},
-	})
+	}
+	if health.VectorMode != "" {
+		resp["vector_mode"] = health.VectorMode
+	}
+	writeJSON(w, 200, resp)
 }

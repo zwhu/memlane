@@ -350,6 +350,12 @@ func toolGraphReviewToken(projectID, datasetID string, sessions []engine.ToolGra
 	return hex.EncodeToString(h.Sum(nil))[:24]
 }
 
+func supportsToolGraphExtraction(e engine.MemoryEngine) bool {
+	_, canPreview := engine.AsToolGraphPreviewer(e)
+	_, canBatch := e.(engine.ToolGraphBatchEngine)
+	return canPreview || canBatch
+}
+
 func (s *Server) previewToolGraph(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	projectID := strings.TrimSpace(r.PathValue("id"))
@@ -360,6 +366,14 @@ func (s *Server) previewToolGraph(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.managedDataset(ctx, proj.DatasetID); err != nil {
 		writeDomainError(w, err)
+		return
+	}
+
+	previewer, canPreview := engine.AsToolGraphPreviewer(s.cfg.Engine)
+	if !canPreview {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"supported": false, "session_count": 0, "tool_steps": 0, "review_token": "",
+		})
 		return
 	}
 
@@ -384,14 +398,12 @@ func (s *Server) previewToolGraph(w http.ResponseWriter, r *http.Request) {
 	}
 	var previewRes engine.ToolGraphPreviewResult
 	if len(sessionIDs) > 0 {
-		if previewer, ok := engine.AsToolGraphPreviewer(s.cfg.Engine); ok {
-			previewRes, err = previewer.PreviewToolGraph(ctx, engine.ToolGraphPreviewRequest{
-				Scope: engine.Scope{DatasetID: proj.DatasetID}, SessionIDs: sessionIDs, ReviewedScope: reviewed,
-			})
-			if err != nil {
-				writeEngineError(w, err)
-				return
-			}
+		previewRes, err = previewer.PreviewToolGraph(ctx, engine.ToolGraphPreviewRequest{
+			Scope: engine.Scope{DatasetID: proj.DatasetID}, SessionIDs: sessionIDs, ReviewedScope: reviewed,
+		})
+		if err != nil {
+			writeEngineError(w, err)
+			return
 		}
 	}
 
@@ -454,7 +466,7 @@ func (s *Server) previewToolGraph(w http.ResponseWriter, r *http.Request) {
 		ReviewToken: token, CreatedAt: time.Now(),
 	}
 	resp := map[string]any{
-		"session_count": len(pendingSessions), "tool_steps": steps, "review_token": token,
+		"supported": true, "session_count": len(pendingSessions), "tool_steps": steps, "review_token": token,
 	}
 	if latestJob := latestGraphJob(jobs); latestJob != nil {
 		resp["job"] = latestJob
@@ -471,6 +483,10 @@ func (s *Server) startToolGraph(w http.ResponseWriter, r *http.Request) {
 	proj, err := s.cfg.Store.GetProject(ctx, projectID)
 	if err != nil {
 		writeDomainError(w, err)
+		return
+	}
+	if !supportsToolGraphExtraction(s.cfg.Engine) {
+		writeError(w, http.StatusNotImplemented, "unsupported_capability", "current engine folds tool traces into session distillation")
 		return
 	}
 	var in struct {

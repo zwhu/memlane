@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -23,6 +24,7 @@ import (
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/engine"
 	"github.com/zwhu/memlane/core/engine/cognee"
+	"github.com/zwhu/memlane/core/engine/native"
 	"github.com/zwhu/memlane/core/gateway"
 	"github.com/zwhu/memlane/core/gateway/completion"
 	"github.com/zwhu/memlane/core/gateway/mcp"
@@ -38,6 +40,7 @@ import (
 type StackConfig struct {
 	Store                           *domain.Store
 	Engine                          cognee.Config
+	Native                          *native.Config
 	ManagementToken                 string
 	CompletionToken                 string
 	BridgeEndpoint, BridgeTokenFile string
@@ -56,8 +59,9 @@ type StackConfig struct {
 }
 
 type GatewayStack struct {
-	Gateway  *gateway.Server
-	Profiles *profiles.Service
+	Gateway      *gateway.Server
+	Profiles     *profiles.Service
+	EngineCloser io.Closer
 }
 
 type engineWithoutProjector struct {
@@ -89,10 +93,43 @@ func (g activeProfileGate) ResolveActive(ctx context.Context) (*completion.Activ
 }
 
 func MountGatewayStack(cfg StackConfig) (*GatewayStack, error) {
-	adapter, err := cognee.New(cfg.Engine)
+	return mountGatewayStack(context.Background(), cfg)
+}
+
+func mountGatewayStack(ctx context.Context, cfg StackConfig) (_ *GatewayStack, err error) {
+	gate := activeProfileGate{store: cfg.Store, discovery: cfg.DiscoveryOptions}
+	sharedExec, err := completion.NewExecutor(completion.ExecutorConfig{
+		MaxConcurrency: cfg.CompletionMaxConcurrency, Gate: gate,
+	})
 	if err != nil {
 		return nil, err
 	}
+	var adapter interface {
+		engine.MemoryEngine
+		engine.ModelController
+		engine.CatalogProjector
+	}
+	if cfg.Native != nil {
+		nativeCfg := *cfg.Native
+		nativeCfg.Completer = bridgeCompleter{executor: sharedExec, discovery: cfg.DiscoveryOptions}
+		opened, openErr := native.Open(ctx, nativeCfg)
+		if openErr != nil {
+			return nil, openErr
+		}
+		adapter = opened
+	} else {
+		opened, openErr := cognee.New(cfg.Engine)
+		if openErr != nil {
+			return nil, openErr
+		}
+		adapter = opened
+	}
+	closer, _ := adapter.(io.Closer)
+	defer func() {
+		if err != nil && closer != nil {
+			err = errors.Join(err, closer.Close())
+		}
+	}()
 	mcpServer, err := mcp.NewServer(mcp.Config{Store: cfg.Store, Engine: adapter})
 	if err != nil {
 		return nil, err
@@ -105,9 +142,7 @@ func MountGatewayStack(cfg StackConfig) (*GatewayStack, error) {
 		cfg.CompletionToken = hex.EncodeToString(secret[:])
 	}
 	completions, err := completion.NewServer(completion.Config{
-		Token:          cfg.CompletionToken,
-		MaxConcurrency: cfg.CompletionMaxConcurrency,
-		Gate:           activeProfileGate{store: cfg.Store, discovery: cfg.DiscoveryOptions},
+		Token: cfg.CompletionToken, SharedExecutor: sharedExec,
 	})
 	if err != nil {
 		return nil, err
@@ -118,7 +153,7 @@ func MountGatewayStack(cfg StackConfig) (*GatewayStack, error) {
 	}
 	var memEngine engine.MemoryEngine = adapter
 	var projector engine.CatalogProjector
-	if cfg.Engine.StorePath != "" {
+	if cfg.Native != nil || cfg.Engine.StorePath != "" {
 		projector = adapter
 	} else {
 		memEngine = engineWithoutProjector{MemoryEngine: adapter, ModelController: adapter}
@@ -141,7 +176,7 @@ func MountGatewayStack(cfg StackConfig) (*GatewayStack, error) {
 	}
 	mcpServer.SetRememberService(server.MCPRememberService())
 	mcpServer.SetRegistryLocker(server.RegistryLocker())
-	return &GatewayStack{Gateway: server, Profiles: profileService}, nil
+	return &GatewayStack{Gateway: server, Profiles: profileService, EngineCloser: closer}, nil
 }
 
 func runDaemon(ctx context.Context, args []string, stdout, stderr io.Writer) int {
@@ -163,40 +198,72 @@ func runDaemon(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	if err != nil {
 		return reportError(stderr, err)
 	}
-	cfg.StoreRoot = firstNonempty(*store, cfg.StoreRoot)
+	if *store != "" {
+		cfg.StoreRoot = *store
+		cfg.ExplicitStore = strings.TrimSpace(*store)
+	}
 	cfg.EngineURL = firstNonempty(*endpoint, cfg.EngineURL)
 	cfg.EngineTokenFile = firstNonempty(*internalKey, cfg.EngineTokenFile)
 	cfg.ManagementTokenFile = firstNonempty(*managementKey, cfg.ManagementTokenFile)
 	if *listen != "" {
 		cfg.GatewayURL = "http://" + *listen
+		cfg.ExplicitGateway = cfg.GatewayURL
 	}
-	if err := cfg.validateStore(); err != nil {
-		return reportError(stderr, err)
-	}
-	engineAddr, err := loopbackAddress(cfg.EngineURL)
-	if err != nil {
-		return reportError(stderr, fmt.Errorf("engine URL: %w", err))
-	}
-	cfg.EngineURL = "http://" + engineAddr
-	gatewayAddr, err := loopbackAddress(cfg.GatewayURL)
+	resolved, err := resolveRuntime(cfg)
 	if err != nil {
 		return reportError(stderr, err)
 	}
-	cfg.GatewayURL = "http://" + gatewayAddr
-	if (*noSpawn || *endpoint != "") && cfg.EngineTokenFile == "" {
+	attach := *noSpawn || *endpoint != ""
+	if resolved.Engine == "native" && attach {
+		return reportError(stderr, errors.New("native engine does not support --engine-url or --no-engine-spawn attach mode"))
+	}
+	if resolved.RequiresEngineLoopback {
+		engineAddr, err := loopbackAddress(cfg.EngineURL)
+		if err != nil {
+			return reportError(stderr, fmt.Errorf("engine URL: %w", err))
+		}
+		cfg.EngineURL = "http://" + engineAddr
+	}
+	gatewayAddr, err := loopbackAddress(resolved.GatewayURL)
+	if err != nil {
+		return reportError(stderr, err)
+	}
+	resolved.GatewayURL = "http://" + gatewayAddr
+	if resolved.RequiresEngineLoopback && attach && cfg.EngineTokenFile == "" {
 		return reportError(stderr, errors.New("external engine token file is required"))
 	}
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := serveDaemon(ctx, cfg, *noSpawn || *endpoint != "", stdout); err != nil {
+	if err := serveResolvedDaemon(ctx, cfg, resolved, attach, stdout); err != nil {
 		return reportError(stderr, err)
 	}
 	return 0
 }
 
-func serveDaemon(ctx context.Context, cfg runtimeConfig, attach bool, stdout io.Writer) (err error) {
-	if err := cfg.validateMigratedStore(); err != nil {
+func serveDaemon(ctx context.Context, cfg runtimeConfig, attach bool, stdout io.Writer) error {
+	if cfg.Engine == "" || cfg.Engine == "cognee" {
+		return serveResolvedDaemon(ctx, cfg, resolvedRuntime{
+			Engine: "cognee", CanonicalStoreRoot: cfg.StoreRoot, GatewayURL: cfg.GatewayURL,
+			GovernanceDBPath: filepath.Join(cfg.StoreRoot, "memlane.sqlite3"),
+			RequiresPython:   true, RequiresEngineLoopback: true,
+		}, attach, stdout)
+	}
+	resolved, err := resolveRuntime(cfg)
+	if err != nil {
 		return err
+	}
+	return serveResolvedDaemon(ctx, cfg, resolved, attach, stdout)
+}
+
+func serveResolvedDaemon(ctx context.Context, cfg runtimeConfig, resolved resolvedRuntime, attach bool, stdout io.Writer) (err error) {
+	if resolved.Engine == "native" && attach {
+		return errors.New("native engine does not support --engine-url or --no-engine-spawn attach mode")
+	}
+	cfg.StoreRoot, cfg.GatewayURL = resolved.CanonicalStoreRoot, resolved.GatewayURL
+	if resolved.RequiresPython {
+		if err := cfg.validateMigratedStore(); err != nil {
+			return err
+		}
 	}
 	if cur, rlimitErr := daemon.EnsureFileDescriptorLimit(daemon.DefaultTargetNoFileLimit); rlimitErr != nil {
 		log.Printf("daemon rlimit nofile raise skipped: current=%d err=%v", cur, rlimitErr)
@@ -212,36 +279,61 @@ func serveDaemon(ctx context.Context, cfg runtimeConfig, attach bool, stdout io.
 			return fmt.Errorf("completion token: %w", err)
 		}
 	}
-	if resources := os.Getenv("MEMLANE_RUNTIME_RESOURCES"); resources != "" {
-		if !filepath.IsAbs(resources) {
-			return errors.New("runtime resource directory must be absolute")
+	if resolved.RequiresPython {
+		if resources := os.Getenv("MEMLANE_RUNTIME_RESOURCES"); resources != "" {
+			if !filepath.IsAbs(resources) {
+				return errors.New("runtime resource directory must be absolute")
+			}
+			if _, ok := bootstrap.RuntimeHashFromDir(resources); !ok {
+				return errors.New("runtime resource directory must be a managed generation")
+			}
+			cfg.EngineWorkDir = resources
 		}
-		if _, ok := bootstrap.RuntimeHashFromDir(resources); !ok {
-			return errors.New("runtime resource directory must be a managed generation")
+		if !attach && cfg.Python == "" {
+			return errors.New("managed Python executable is required")
 		}
-		cfg.EngineWorkDir = resources
-	}
-	if !attach && cfg.Python == "" {
-		return errors.New("managed Python executable is required")
+
 	}
 
 	endpoints := []string{cfg.GatewayURL}
-	if !attach {
+	if resolved.RequiresEngineLoopback && !attach {
 		endpoints = append(endpoints, cfg.EngineURL)
 	}
 	daemonConfig, err := daemonOwnerConfig(cfg, endpoints)
 	if err != nil {
 		return err
 	}
+	if resolved.Engine == "native" {
+		if err := ensureNativeStoreRoot(resolved.CanonicalStoreRoot); err != nil {
+			return err
+		}
+	}
 	supervisor := daemon.New(daemonConfig)
 	if err := supervisor.StartOwner(ctx); err != nil {
 		return err
 	}
-	defer func() {
+	var store *domain.Store
+	var stack *GatewayStack
+	shutdown := func() {
 		stop, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
+		if stack != nil {
+			err = errors.Join(err, stack.Gateway.Shutdown(stop), stack.Profiles.Close(stop))
+		}
 		err = errors.Join(err, supervisor.Stop(stop))
 		bridge.CloseAllPools()
+		if stack != nil && stack.EngineCloser != nil {
+			err = errors.Join(err, stack.EngineCloser.Close())
+		}
+		if store != nil {
+			err = errors.Join(err, store.Close())
+		}
+	}
+	// Cover failures before the gateway and its dependencies have been assembled.
+	defer func() {
+		if store == nil {
+			shutdown()
+		}
 	}()
 
 	// P0 + P2 #1: sweep stale daemon-run directories only after holding the
@@ -264,48 +356,61 @@ func serveDaemon(ctx context.Context, cfg runtimeConfig, attach bool, stdout io.
 			return err
 		}
 	}
-	probeRuntime, err := buildProbeRuntime(cfg)
-	if err != nil {
-		return err
-	}
 	stackCfg := StackConfig{ManagementToken: management, CompletionToken: completionToken,
 		BridgeTokenFile: cfg.CompletionTokenFile, OutputLanguage: cfg.OutputLanguage,
-		BridgeEndpoint: strings.TrimRight(cfg.GatewayURL, "/") + "/v1", ProbeRuntime: probeRuntime}
-
-	if cfg.EngineWorkDir == "" && (!attach || cfg.Python != "") {
-		folder, tempErr := canonicalStoreRuntimeDir(cfg.StoreRoot, "memlane-engine-code-")
-		if tempErr != nil {
-			return tempErr
-		}
-		defer func() { err = errors.Join(err, os.RemoveAll(folder)) }()
-		cfg.EngineWorkDir, err = bootstrap.PrepareRuntimeResources(ctx, folder, memlane.GoEngineAssets)
+		BridgeEndpoint: strings.TrimRight(cfg.GatewayURL, "/") + "/v1"}
+	var specs []daemon.ServiceSpec
+	if resolved.RequiresPython {
+		stackCfg.ProbeRuntime, err = buildProbeRuntime(cfg)
 		if err != nil {
 			return err
 		}
-		if updatedConfig, cfgErr := daemonOwnerConfig(cfg, endpoints); cfgErr != nil {
-			return cfgErr
-		} else if len(updatedConfig.OwnerMetadata) > 0 {
-			if metaErr := supervisor.UpdateOwnerMetadata(updatedConfig.OwnerMetadata); metaErr != nil {
-				return metaErr
+		if cfg.EngineWorkDir == "" && (!attach || cfg.Python != "") {
+			folder, tempErr := canonicalStoreRuntimeDir(cfg.StoreRoot, "memlane-engine-code-")
+			if tempErr != nil {
+				return tempErr
+			}
+			defer func() { err = errors.Join(err, os.RemoveAll(folder)) }()
+			cfg.EngineWorkDir, err = bootstrap.PrepareRuntimeResources(ctx, folder, memlane.GoEngineAssets)
+			if err != nil {
+				return err
+			}
+			if updatedConfig, cfgErr := daemonOwnerConfig(cfg, endpoints); cfgErr != nil {
+				return cfgErr
+			} else if len(updatedConfig.OwnerMetadata) > 0 {
+				if metaErr := supervisor.UpdateOwnerMetadata(updatedConfig.OwnerMetadata); metaErr != nil {
+					return metaErr
+				}
 			}
 		}
-	}
-	var specs []daemon.ServiceSpec
-	if !attach {
-		spec, _, cleanup, prepareErr := engineService(&cfg)
-		if prepareErr != nil {
-			return prepareErr
+		if !attach {
+			spec, _, cleanup, prepareErr := engineService(&cfg)
+			if prepareErr != nil {
+				return prepareErr
+			}
+			defer func() { err = errors.Join(err, cleanup()) }()
+			specs = append(specs, spec)
 		}
-		defer func() { err = errors.Join(err, cleanup()) }()
-		specs = append(specs, spec)
-	}
-	stackCfg.Engine = cognee.Config{Endpoint: cfg.EngineURL, TokenFile: cfg.EngineTokenFile,
-		StorePath: firstNonempty(cfg.OfficialData, cfg.StoreRoot), PythonBin: cfg.Python, WorkDir: cfg.EngineWorkDir,
-		ExtractTimeout: 2 * time.Hour}
+		stackCfg.Engine = cognee.Config{Endpoint: cfg.EngineURL, TokenFile: cfg.EngineTokenFile,
+			StorePath: firstNonempty(cfg.OfficialData, cfg.StoreRoot), PythonBin: cfg.Python, WorkDir: cfg.EngineWorkDir,
+			ExtractTimeout: 2 * time.Hour}
 
+	} else {
+		stackCfg.Native = &native.Config{
+			StorePath: resolved.CanonicalStoreRoot, DBPath: resolved.NativeDBPath,
+			Embedding: nativeEmbedding(cfg.Embedding), OutputLanguage: cfg.OutputLanguage,
+		}
+		stackCfg.ProbeRuntime = map[string]any{"output_language": cfg.OutputLanguage}
+	}
+
+	var nativeStartupSettled atomic.Bool
 	stackCfg.DaemonStatus = func(context.Context) map[string]any {
 		s := supervisor.Snapshot()
-		return map[string]any{"owner_pid": s.OwnerPID, "phase": s.Phase, "state": s.State, "services": s.Services}
+		state := s.State
+		if resolved.Engine == "native" && !nativeStartupSettled.Load() {
+			state = daemon.StateStarting
+		}
+		return map[string]any{"owner_pid": s.OwnerPID, "phase": s.Phase, "state": state, "services": s.Services}
 	}
 	// Coalesce active-session Q&As into debounced session flushes, space out
 	// per-dataset extracts to prevent Ladybug CHECKPOINT bursts, align bridge
@@ -318,31 +423,24 @@ func serveDaemon(ctx context.Context, cfg runtimeConfig, attach bool, stdout io.
 	stackCfg.DatasetExtractCooldown = 15 * time.Second
 	stackCfg.ConflictReviewInterval = gateway.DefaultConflictReviewInterval
 	stackCfg.ConflictReviewIdleDelay = gateway.DefaultConflictReviewIdleDelay
-	if err := cfg.validateMigratedStore(); err != nil {
-		return err
+	if resolved.RequiresPython {
+		if err := cfg.validateMigratedStore(); err != nil {
+			return err
+		}
+		if err := importLegacyStore(cfg, resolved.GovernanceDBPath); err != nil {
+			return err
+		}
 	}
-	dbPath := filepath.Join(cfg.StoreRoot, "memlane.sqlite3")
-	if err := importLegacyStore(cfg, dbPath); err != nil {
-		return err
-	}
-	store, err := domain.OpenStore(dbPath)
+	store, err = domain.OpenStore(resolved.GovernanceDBPath)
 	if err != nil {
 		return err
 	}
+	defer shutdown()
 	stackCfg.Store = store
-	defer func() { err = errors.Join(err, store.Close()) }()
-	stack, err := MountGatewayStack(stackCfg)
+	stack, err = mountGatewayStack(ctx, stackCfg)
 	if err != nil {
 		return err
 	}
-	defer func() {
-		stop, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
-		// Drain/cancel InboxWorker (including its SQLite requeue barrier) before
-		// reaping pooled bridge workers and closing SQLite.
-		err = errors.Join(err, stack.Gateway.Shutdown(stop), stack.Profiles.Close(stop))
-		bridge.CloseAllPools()
-	}()
 
 	// P1 #7: gate InboxWorker consumption until the target engine is verified
 	// ready and startup preparation completes so new captures stay pending.
@@ -354,6 +452,29 @@ func serveDaemon(ctx context.Context, cfg runtimeConfig, attach bool, stdout io.
 	}
 	if _, err := stack.Gateway.StartLoopback(address); err != nil {
 		return err
+	}
+	if resolved.Engine == "native" {
+		startupCtx, cancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			prepareErr := prepareNativeGateway(startupCtx, stack.Gateway)
+			nativeStartupSettled.Store(true)
+			if prepareErr != nil {
+				retryNativeStartupCatalog(startupCtx, stack.Gateway)
+			}
+		}()
+		defer func() {
+			cancel()
+			<-done
+		}()
+		if err := supervisor.StartServicesAsync(startupCtx, nil, nil); err != nil {
+			return err
+		}
+		if _, err := fmt.Fprintf(stdout, "Memlane gateway listening on %s\n", address); err != nil {
+			return err
+		}
+		return stack.Gateway.WaitLoopback(ctx)
 	}
 	if _, err := fmt.Fprintf(stdout, "Memlane gateway listening on %s\n", address); err != nil {
 		return err
@@ -499,11 +620,75 @@ func serveDaemon(ctx context.Context, cfg runtimeConfig, attach bool, stdout io.
 	return stack.Gateway.WaitLoopback(ctx)
 }
 
+func ensureNativeStoreRoot(root string) error {
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		return fmt.Errorf("create native store_root: %w", err)
+	}
+	info, err := os.Lstat(root)
+	if err != nil {
+		return fmt.Errorf("inspect native store_root: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("native store_root %q must be a directory without a symlink", root)
+	}
+	return nil
+}
+
+func prepareNativeGateway(ctx context.Context, server *gateway.Server) error {
+	if !server.VerifyEngineReachable(ctx) {
+		if ctx.Err() == nil {
+			server.RecordStartupEngineFailure(ctx, errors.New("native engine is unreachable"))
+		}
+		return nil
+	}
+	if err := prepareGatewayStartup(ctx, server); err != nil {
+		if ctx.Err() == nil {
+			log.Printf("gateway startup preparation failed: %v", err)
+			server.RecordStartupPrepareFailure(ctx, err)
+		}
+		return err
+	}
+	finishNativeGatewayStartup(ctx, server)
+	return nil
+}
+
+// Retry only the catalog projection after a preparation failure. The active
+// generation handoff has already run, and catalog retries need no model call.
+func retryNativeStartupCatalog(ctx context.Context, server *gateway.Server) {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := syncGatewayStartupCatalog(ctx, server); err == nil {
+				finishNativeGatewayStartup(ctx, server)
+				return
+			}
+		}
+	}
+}
+
+func finishNativeGatewayStartup(ctx context.Context, server *gateway.Server) {
+	if ctx.Err() != nil {
+		return
+	}
+	server.ClearStartupPrepareFailure()
+	server.SetManagedEngineGate(true)
+	server.NotifyEngineStatus(true, "")
+	server.Inbox().Notify()
+}
+
 func prepareGatewayStartup(ctx context.Context, server *gateway.Server) error {
 	if err := server.ApplyActiveGeneration(ctx); err != nil {
 		server.RecordStartupGenerationFailure(ctx, err)
 		log.Printf("generation startup failed (extraction paused until model is verified): %s", err)
 	}
+	return syncGatewayStartupCatalog(ctx, server)
+}
+
+func syncGatewayStartupCatalog(ctx context.Context, server *gateway.Server) error {
 	started := time.Now()
 	stats, err := server.SyncCatalog(ctx)
 	if errors.Is(err, os.ErrNotExist) {
@@ -521,6 +706,9 @@ func prepareGatewayStartup(ctx context.Context, server *gateway.Server) error {
 // (first_install != nil) use .memlane-dev-owner.json via the unified owners.OwnerCodec.
 func daemonOwnerConfig(cfg runtimeConfig, endpoints []string) (daemon.Config, error) {
 	config := daemon.Config{StoreRoot: cfg.StoreRoot, ConfigPath: cfg.Path, Endpoints: endpoints, LogDir: filepath.Join(cfg.StoreRoot, "logs")}
+	if cfg.Engine == "native" {
+		return config, nil
+	}
 	var first struct {
 		Installation        *bootstrap.FirstInstallation `json:"first_install"`
 		CompletionURL       string                       `json:"completion_url"`

@@ -516,6 +516,10 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Age
 			"capture_scope": acl.CaptureScope, "project_auto_capture": acl.ProjectAutoCapture, "auto_capture_version": acl.AutoCaptureVersion})
 		return
 	}
+	if req.ExtractMode == captureExtractToolGraph && !supportsToolGraphExtraction(s.cfg.Engine) {
+		writeEngineError(w, engine.ErrUnsupportedCapability)
+		return
+	}
 	if req.Kind == "" {
 		req.Kind = engine.IngestKindCaptureQA
 	}
@@ -1189,7 +1193,12 @@ func (s *Server) resolveCompactQuery(ctx context.Context, agent domain.Agent, se
 	if reader == nil {
 		return ""
 	}
+	var datasetID string
+	if datasets := projectScopeDatasets(scopes, commonDatasetID); len(datasets) == 1 {
+		datasetID = datasets[0]
+	}
 	history, err := reader.ReadSessionHistory(ctx, engine.SessionHistoryRequest{
+		DatasetID: datasetID,
 		UserID:    sessionUserID,
 		SessionID: sid,
 		QAOffset:  0,

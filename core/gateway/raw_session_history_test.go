@@ -25,7 +25,10 @@ type fakeSessionHistoryEngine struct {
 func (f *fakeSessionHistoryEngine) HydrateSessionsFromCache(_ context.Context, refs []engine.SessionRef) (map[engine.SessionRef]engine.SessionCacheInfo, error) {
 	out := make(map[engine.SessionRef]engine.SessionCacheInfo, len(refs))
 	for _, ref := range refs {
-		out[ref] = f.cache[ref]
+		ref.DatasetID = "" // Match Cognee cache keys.
+		if info, ok := f.cache[ref]; ok {
+			out[ref] = info
+		}
 	}
 	return out, nil
 }

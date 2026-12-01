@@ -49,6 +49,10 @@ func checkGoFileArchitecture(relPath string, src []byte) []string {
 			!strings.HasPrefix(relPath, "core/engine/cognee/") &&
 			path.Dir(relPath) != "core/engine" && !strings.HasPrefix(relPath, "cmd/"):
 			reason = "Cognee imports are restricted to the adapter, engine factory, and cmd"
+		case inPackage("core/engine/native") &&
+			!strings.HasPrefix(relPath, "core/engine/native/") &&
+			path.Dir(relPath) != "core/engine" && !strings.HasPrefix(relPath, "cmd/"):
+			reason = "Native engine imports are restricted to the native engine, engine factory, and cmd"
 		case strings.HasPrefix(relPath, "kit/") &&
 			(importPath == architectureModule || inPackage("core") || inPackage("app") || inPackage("internal")):
 			reason = "kit cannot depend on Memlane business packages"
@@ -232,6 +236,7 @@ func TestGoSQLiteWALJournalSizeLimit(t *testing.T) {
 func TestArchitectureGuardSelfTest(t *testing.T) {
 	const module = architectureModule
 	const cognee = module + "/core/engine/cognee"
+	const native = module + "/core/engine/native"
 	for _, tc := range []struct {
 		file, imported string
 		blocked        bool
@@ -254,6 +259,16 @@ func TestArchitectureGuardSelfTest(t *testing.T) {
 		{"core/domain/file.go", cognee, true},
 		{"core/domain/file.go", module + "/core/engine/cogneeother", false},
 		{"core/gateway/file.go", cognee + "/client", true},
+		{"core/gateway/file.go", native, true},
+		{"core/gateway/file_test.go", native + "/internal/example", true},
+		{"core/domain/file.go", native, true},
+		{"app/app.go", native, true},
+		{"core/engine/cognee/adapter.go", native, true},
+		{"core/engine/native/store.go", module + "/core/domain", true},
+		{"core/engine/native/store.go", module + "/app/shell", true},
+		{"core/engine/native/store.go", module + "/kit/ui", true},
+		{"core/engine/native/store.go", module + "/core/engine", false},
+		{"cmd/memlane/daemon.go", native, false},
 		{"core/engine/other/file.go", cognee, true},
 		{"app/shell/file.go", cognee, true},
 		{"app/shell/contracts.go", module + "/app/settings", true},

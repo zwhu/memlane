@@ -488,7 +488,9 @@ func TestIngestPersistsSessionRelationBeforeInboxWorkerSync(t *testing.T) {
 }
 
 func TestInboxSkipsDefaultExtractForCaptureTrace(t *testing.T) {
-	s, store, fake := testServer(t, nil)
+	s, store, fake := testServer(t, func(c *Config) {
+		c.Engine = &previewCapableFakeEngine{fakeEngine: c.Engine.(*fakeEngine)}
+	})
 	ctx := context.Background()
 	enableToolEvidence(t, store)
 	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)

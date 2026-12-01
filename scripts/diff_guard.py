@@ -421,6 +421,13 @@ def _check_go_import_boundary(rel_path: str, import_path: str) -> str | None:
         or Path(rel_path).parent.as_posix() == 'core/engine'
     ):
         return f'只有 Cognee 适配器、引擎工厂和 cmd 可以导入 {import_path}'
+    if in_package('core/engine/native') and not (
+        rel_path.startswith(('core/engine/native/', 'cmd/'))
+        or Path(rel_path).parent.as_posix() == 'core/engine'
+    ):
+        return f'只有原生引擎、引擎工厂和 cmd 可以导入 {import_path}'
+    if rel_path.startswith('core/engine/') and in_package('core/domain'):
+        return f'core/engine 禁止导入 {import_path}'
     if rel_path.startswith('kit/') and (
         import_path == MODULE_PREFIX or any(in_package(pkg) for pkg in ('core', 'app', 'internal'))
     ):

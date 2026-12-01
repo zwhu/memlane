@@ -614,6 +614,9 @@ func authorizeArchivedExtraction(ctx context.Context, store *domain.Store, job d
 }
 
 func runCaptureExtraction(ctx context.Context, store *domain.Store, runner engine.MemoryEngine, job domain.SessionFlushJob, req engine.ExtractRequest, coordinator ...*Server) (engine.ExtractResult, error) {
+	if req.Mode == engine.ExtractModeToolGraph && !supportsToolGraphExtraction(runner) {
+		return engine.ExtractResult{}, engine.ErrUnsupportedCapability
+	}
 	if err := guardToolGraphCleanup(ctx, store, req.Scope.DatasetID); err != nil {
 		return engine.ExtractResult{}, extractionBeforeRequest(err)
 	}
@@ -1462,6 +1465,9 @@ func (w *InboxWorker) finishInboxItem(ctx context.Context, item domain.CaptureIn
 	}
 	if err != nil {
 		sanitized := sanitizeError(err)
+		if errors.Is(err, engine.ErrUnsupportedCapability) {
+			sanitized = "unsupported_capability"
+		}
 		if persistErr := w.cfg.Store.MarkInboxFailed(finish, item.ID, sanitized); persistErr != nil {
 			return true, errors.Join(err, persistErr)
 		}
@@ -1862,6 +1868,9 @@ func (w *InboxWorker) process(ctx context.Context, item domain.CaptureInboxItem,
 	default:
 		return 0, fmt.Errorf("invalid persisted capture extract mode: %w", engine.ErrInvalidArgument)
 	}
+	if mode == captureExtractToolGraph && !supportsToolGraphExtraction(w.cfg.Engine) {
+		return 0, engine.ErrUnsupportedCapability
+	}
 	scope := engine.Scope{DatasetID: item.DatasetID, UserID: payload.EngineUserID}
 	docID, err := w.ingestInboxItem(ctx, item, payload, fastLane)
 	if err != nil {
@@ -1975,7 +1984,7 @@ func isRetryableModelConflict(err error) bool {
 }
 
 func isRetryableEnginePause(err error) bool {
-	if err == nil {
+	if err == nil || errors.Is(err, engine.ErrUnsupportedCapability) {
 		return false
 	}
 	if errors.Is(err, errExtractionNotStarted) {
@@ -2163,6 +2172,7 @@ func (w *InboxWorker) retryKnownFailures(ctx context.Context, projectID string) 
 
 	// 2. Retry failed capture_messages and session_flush_jobs entries.
 	query := `SELECT id FROM capture_work_messages m WHERE status='failed' AND extract_result_unknown=0
+	 AND last_error <> 'unsupported_capability'
 	 AND last_error NOT LIKE '%engine_session_scope_requires_review%' AND ` + activeCaptureProject
 	var args []any
 	if projectID != "" {

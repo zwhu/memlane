@@ -16,7 +16,9 @@ import (
 )
 
 func TestArchivedSessionToolPolicyAndFixedHistorySnapshot(t *testing.T) {
-	s, store, fake := testServer(t, nil)
+	s, store, fake := testServer(t, func(c *Config) {
+		c.Engine = &previewCapableFakeEngine{fakeEngine: c.Engine.(*fakeEngine)}
+	})
 	ctx := t.Context()
 	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
 	manage(t, s, http.MethodPut, "/api/tool-graph/settings", `{"enabled":false}`, http.StatusOK)

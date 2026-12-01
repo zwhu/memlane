@@ -187,6 +187,10 @@ class GoDiffAnalysisTests(unittest.TestCase):
             ('core/engine/cognee/client/sample.go', cognee, False),
             ('core/engine/factory.go', cognee, False),
             ('cmd/memlane/main.go', f'{cognee}/client', False),
+            ('cmd/memlane/daemon.go', f'{root}/core/engine/native', False),
+            ('core/engine/native/store.go', f'{root}/core/engine', False),
+            ('core/gateway/files.go', f'{root}/core/engine/native', True),
+            ('core/engine/native/store.go', f'{root}/core/domain', True),
             ('app/sample.go', f'{root}/core/domain', False),
             ('kit/sample_test.go', f'{root}/core/domain', False),
         ]

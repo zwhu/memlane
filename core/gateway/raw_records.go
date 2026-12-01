@@ -86,6 +86,15 @@ func (s *Server) sessionHistoryReader() engine.SessionHistoryReader {
 	return nil
 }
 
+func hydratedSessionInfo(sessions map[engine.SessionRef]engine.SessionCacheInfo, ref engine.SessionRef) (engine.SessionCacheInfo, bool) {
+	if info, ok := sessions[ref]; ok {
+		return info, true
+	}
+	ref.DatasetID = "" // Cognee returns cache keys without a dataset ID.
+	info, ok := sessions[ref]
+	return info, ok
+}
+
 func (s *Server) hydrateRawSessions(ctx context.Context, items []rawItem) (attempted bool, ready bool) {
 	reader := s.sessionHistoryReader()
 	refs := make([]engine.SessionRef, 0, len(items))
@@ -95,7 +104,7 @@ func (s *Server) hydrateRawSessions(ctx context.Context, items []rawItem) (attem
 				ready = true
 			}
 			if item.Kind == "session" && !item.Archived && item.UserID != "" && item.SessionID != "" {
-				refs = append(refs, engine.SessionRef{UserID: item.UserID, SessionID: item.SessionID})
+				refs = append(refs, engine.SessionRef{DatasetID: item.DatasetID, UserID: item.UserID, SessionID: item.SessionID})
 			}
 		}
 	}
@@ -117,7 +126,7 @@ func (s *Server) hydrateRawSessions(ctx context.Context, items []rawItem) (attem
 			if list[i].Kind != "session" || list[i].Archived {
 				continue
 			}
-			info, ok := hydrated[engine.SessionRef{UserID: list[i].UserID, SessionID: list[i].SessionID}]
+			info, ok := hydratedSessionInfo(hydrated, engine.SessionRef{DatasetID: list[i].DatasetID, UserID: list[i].UserID, SessionID: list[i].SessionID})
 			if !ok {
 				continue
 			}
@@ -456,6 +465,7 @@ func (s *Server) rawSessionHistory(w http.ResponseWriter, r *http.Request) {
 	// UserID would scan globally across datasets/users in cache.db.
 	if catalogFound && !sess.Archived && reader != nil {
 		readResult, readErr := reader.ReadSessionHistory(ctx, engine.SessionHistoryRequest{
+			DatasetID:   sess.DatasetID,
 			UserID:      sess.UserID,
 			SessionID:   sess.SessionID,
 			QAOffset:    qaOffset,
@@ -489,9 +499,10 @@ func (s *Server) rawSessionHistory(w http.ResponseWriter, r *http.Request) {
 			parentUserID = resolvedParentUser
 		}
 		if parentUserID != "" {
-			parentRef := engine.SessionRef{UserID: parentUserID, SessionID: sess.ParentSessionID}
+			parentRef := engine.SessionRef{DatasetID: ds, UserID: parentUserID, SessionID: sess.ParentSessionID}
 			if parentInfo, err := reader.HydrateSessionsFromCache(ctx, []engine.SessionRef{parentRef}); err == nil {
-				parentLabel = strings.TrimSpace(parentInfo[parentRef].Label)
+				info, _ := hydratedSessionInfo(parentInfo, parentRef)
+				parentLabel = strings.TrimSpace(info.Label)
 			}
 		}
 	}
