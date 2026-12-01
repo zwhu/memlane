@@ -166,6 +166,12 @@ func (e *Engine) Extract(ctx context.Context, req engine.ExtractRequest) (out en
 	if out, err = e.replayExtraction(ctx, id, digest); err != nil || out.OK {
 		return out, err
 	}
+	// Load the persisted preference before a retry can reset its own receipt.
+	if req.Mode == engine.ExtractModeSessions {
+		if _, err := e.prefersSplitSchema(ctx, model.ModelDigest); err != nil {
+			return out, err
+		}
+	}
 	if req.OnDispatched != nil {
 		if err = req.OnDispatched(); err != nil {
 			return out, err
@@ -194,7 +200,7 @@ func (e *Engine) Extract(ctx context.Context, req engine.ExtractRequest) (out en
 		}
 		persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		class := extractErrorClass(err)
+		class := extractErrorClass(req.Mode, err)
 		_, persistErr := e.store.Writer().ExecContext(persist, `UPDATE extract_attempts SET phase='failed',error_class=?,error_message=?,llm_calls=?,finished_at=? WHERE attempt_id=? AND phase IN ('engine_waiting','engine_started')`, class, class, calls, nowText(), id)
 		err = errors.Join(err, persistErr)
 	}()
@@ -281,7 +287,7 @@ func (e *Engine) Extract(ctx context.Context, req engine.ExtractRequest) (out en
 			out.TouchedDocIDs = append(out.TouchedDocIDs, doc.id)
 		}
 		if modelErr != nil {
-			class := extractErrorClass(modelErr)
+			class := extractErrorClass(req.Mode, modelErr)
 			_, err := tx.ExecContext(ctx, `UPDATE extract_attempts SET phase='failed',error_class=?,error_message=?,llm_calls=?,finished_at=? WHERE attempt_id=?`,
 				class, class, calls, nowText(), id)
 			return err
@@ -307,7 +313,7 @@ func (e *Engine) Extract(ctx context.Context, req engine.ExtractRequest) (out en
 	return out, nil
 }
 
-func extractErrorClass(err error) string {
+func extractErrorClass(mode engine.ExtractMode, err error) string {
 	var schema *schemaError
 	switch {
 	case errors.As(err, &schema):
@@ -317,6 +323,9 @@ func extractErrorClass(err error) string {
 	case errors.Is(err, context.DeadlineExceeded):
 		return "timeout"
 	case errors.Is(err, engine.ErrNotFound):
+		if mode == engine.ExtractModeDocuments {
+			return "missing_documents"
+		}
 		return "missing_raw_entries"
 	case errors.Is(err, ErrCompleterUnavailable):
 		return "model_unavailable"
@@ -592,6 +601,9 @@ func (e *Engine) distillSessions(ctx context.Context, req engine.ExtractRequest,
 			}
 			result := sessionOutput{session: session, window: window, qaIDs: qaIDs}
 			result.result, err = e.distillWindow(ctx, run, ds, glossary, similar, window)
+			if errors.Is(err, errSchemaSplitFallback) {
+				return nil, errSchemaSplitFallback, nil
+			}
 			if err != nil {
 				if ctx.Err() != nil {
 					return nil, nil, ctx.Err()
@@ -653,12 +665,31 @@ func (e *Engine) similarLessons(ctx context.Context, ds, text string) (string, e
 	return result.String(), rows.Err()
 }
 
+const schemaSplitFallbackClass = "schema_split_fallback"
+
+var errSchemaSplitFallback = &schemaError{code: schemaSplitFallbackClass}
+
+func (e *Engine) prefersSplitSchema(ctx context.Context, modelDigest string) (bool, error) {
+	if e.useSplitSchema(modelDigest) {
+		return true, nil
+	}
+	var split bool
+	err := e.store.Reader().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM extract_attempts WHERE model_digest=? AND error_class=?)", modelDigest, schemaSplitFallbackClass).Scan(&split)
+	if err == nil && split {
+		e.markSplitSchema(modelDigest)
+	}
+	return split, err
+}
+
 func (e *Engine) distillWindow(ctx context.Context, run structuredRun, ds, glossary, similar string, window BudgetWindow) (distillOutput, error) {
 	prompt := strings.ReplaceAll(getPrompt("coding_distill_and_graph"), "{{OUTPUT_LANGUAGE}}", run.model.OutputLanguage)
 	input := fmt.Sprintf("ENTITY GLOSSARY\n%s\nSIMILAR EXISTING LESSONS\n%s\nLEAD-IN CONTEXT (READ-ONLY)\n%s\nSESSION WINDOW\n%s\nCLAIMED ENTRY IDS\n%s",
 		glossary, similar, window.LeadInContext, window.FormattedText, jsonList(window.ClaimedEntryIDs))
 	var result distillOutput
-	split := e.useSplitSchema(run.model.ModelDigest)
+	split, err := e.prefersSplitSchema(ctx, run.model.ModelDigest)
+	if err != nil {
+		return distillOutput{}, err
+	}
 	if !split {
 		err := run.call(ctx, prompt, input, "CodingDistillAndGraph", CodingDistillAndGraphSchema, &result)
 		if err == nil {
@@ -672,7 +703,7 @@ func (e *Engine) distillWindow(ctx context.Context, run structuredRun, ds, gloss
 			return distillOutput{}, err
 		}
 		e.markSplitSchema(run.model.ModelDigest)
-		result = distillOutput{}
+		return distillOutput{}, errSchemaSplitFallback
 	}
 	if err := run.call(ctx, prompt+"\n本次只输出 lessons。", input, "CodingDistillOnly", CodingDistillOnlySchema, &result); err != nil {
 		return distillOutput{}, err
@@ -680,11 +711,11 @@ func (e *Engine) distillWindow(ctx context.Context, run structuredRun, ds, gloss
 	if err := validateLessons(result.Lessons, window.ClaimedEntryIDs); err != nil {
 		return distillOutput{}, err
 	}
-	if !split || len(result.Lessons) == 0 {
+	if len(result.Lessons) == 0 {
 		return result, nil
 	}
 	graphInput := "ENTITY GLOSSARY\n" + glossary + "\nLESSONS (zero-based)\n" + jsonList(result.Lessons)
-	err := run.call(ctx, prompt+"\n本次只根据已提炼的 lessons 输出 entities 和 edges。", graphInput, "GraphExtraction", sessionGraphSchema, &result.graphOutput)
+	err = run.call(ctx, prompt+"\n本次只根据已提炼的 lessons 输出 entities 和 edges。", graphInput, "GraphExtraction", sessionGraphSchema, &result.graphOutput)
 	if err == nil {
 		err = e.validateDistillation(ctx, ds, &result, window)
 	}

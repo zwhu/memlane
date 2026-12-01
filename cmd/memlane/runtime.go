@@ -185,7 +185,30 @@ func resolveRuntime(cfg runtimeConfig) (resolvedRuntime, error) {
 	return result, nil
 }
 
+func validateNativeAncestors(root string) error {
+	path, err := canonicalizeExistingOrParent(root)
+	if err != nil {
+		return err
+	}
+	for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
+		info, err := os.Lstat(dir)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if err == nil && (!info.IsDir() || info.Mode()&os.ModeSymlink != 0 ||
+			(info.Mode().Perm()&0o022 != 0 && info.Mode()&os.ModeSticky == 0)) {
+			return fmt.Errorf("unsafe native store ancestor %q", dir)
+		}
+		if filepath.Dir(dir) == dir {
+			return nil
+		}
+	}
+}
+
 func validateNativeStoreFiles(root, configPath string) error {
+	if err := validateNativeAncestors(root); err != nil {
+		return err
+	}
 	var forbiddenRoots []string
 	for _, forbidden := range cogneeStoreRoots(configPath) {
 		forbiddenRoots = append(forbiddenRoots, forbidden)
@@ -312,7 +335,11 @@ func cogneeStoreRoots(configPath string) []string {
 			continue
 		}
 		for _, configured := range []string{cfg.StoreRoot, cfg.OfficialData} {
-			if path := strings.TrimSpace(configured); path != "" {
+			trimmed := strings.TrimSpace(configured)
+			for i, path := range []string{configured, trimmed} {
+				if path == "" || (i == 1 && path == configured) {
+					continue
+				}
 				if !filepath.IsAbs(path) {
 					path = filepath.Join(dir, path)
 				}

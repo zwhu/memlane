@@ -639,6 +639,9 @@ func serveResolvedDaemon(ctx context.Context, cfg runtimeConfig, resolved resolv
 }
 
 func ensureNativeStoreRoot(root string) error {
+	if err := validateNativeAncestors(root); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		return fmt.Errorf("create native store_root: %w", err)
 	}

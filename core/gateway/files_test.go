@@ -495,3 +495,39 @@ func TestSearchRawSemanticIncludesAuthorizedQAInScoreOrder(t *testing.T) {
 		t.Fatal(ids)
 	}
 }
+
+func TestProjectFilesUnicodeChildBinding(t *testing.T) {
+	stub := &projectFilesStub{MemoryEngine: newFakeEngine()}
+	s, store, _ := testServer(t, func(c *Config) { c.Engine = stub })
+	ctx := t.Context()
+	parent, err := store.GetProject(ctx, "p")
+	must(t, err)
+	base := parent.Aliases[0]
+	root := filepath.Join(base, "caf\u00e9")
+	child := filepath.Join(root, "child")
+	alias := filepath.Join(base, "cafe\u0301", "child")
+	must(t, os.MkdirAll(child, 0o700))
+	parent.Aliases = []string{root}
+	must(t, store.UpsertProject(ctx, parent))
+	project := domain.Project{ID: "child", Name: "Child", Aliases: []string{alias}}
+	must(t, store.UpsertProject(ctx, project))
+	if _, err := os.Stat(alias); os.IsNotExist(err) {
+		boundaries, err := s.excludedChildProjectPaths(ctx, parent.ID, root)
+		must(t, err)
+		if len(boundaries) != 0 {
+			t.Fatal(boundaries)
+		}
+		return
+	} else {
+		must(t, err)
+	}
+	stub.sync = func(ctx context.Context, req engine.FileSyncRequest) (engine.FileSyncResult, error) {
+		if len(req.ExcludedPaths) != 1 {
+			t.Fatalf("excluded paths = %v", req.ExcludedPaths)
+		}
+		project.Aliases = []string{child}
+		must(t, store.UpsertProject(ctx, project))
+		return engine.FileSyncResult{OK: true}, req.VerifyBinding(ctx)
+	}
+	manage(t, s, "POST", "/api/projects/p/files/sync", "", http.StatusOK)
+}

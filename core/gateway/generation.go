@@ -1012,6 +1012,7 @@ func (s *Server) executeValidation(pv *preparedValidation) (engine.ProbeResult, 
 	} else {
 		av.setPhase("probe")
 		res, probeErr = s.cfg.Models.ProbeModel(probeCtx, engine.ProbeRequest{
+			Model:                 p.Model,
 			GenerationMode:        p.Mode,
 			AgentModelMode:        p.AgentModelMode,
 			BridgeProvider:        p.BridgeProvider,

@@ -281,7 +281,7 @@ func applyConflictReviewTx(ctx context.Context, tx *sql.Tx, ds string, plan conf
 	}
 	lastError, retry := "", ""
 	if plan.err != nil {
-		lastError = extractErrorClass(plan.err)
+		lastError = extractErrorClass(engine.ExtractModeConflictReview, plan.err)
 		retry = time.Now().UTC().Add(time.Minute).Format(timestampLayout)
 	}
 	_, err := tx.ExecContext(ctx, `INSERT INTO conflict_watermarks(dataset_id,last_reviewed_seq,dirty,failed_entity_ids_json,last_error,next_retry_at,updated_at)

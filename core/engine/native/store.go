@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sys/unix"
 	"modernc.org/sqlite"
 	_ "modernc.org/sqlite/vec"
 )
@@ -33,15 +34,14 @@ func OpenStore(ctx context.Context, path string, maxReadConns int) (Store, error
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
+	preInfo, err := prepareSQLiteFile(path)
 	if err != nil {
 		return nil, err
 	}
-	if err := f.Close(); err != nil {
-		return nil, err
-	}
-	if err := privateFiles(path); err != nil {
-		return nil, err
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if _, err := prepareSQLiteFile(path + suffix); err != nil {
+			return nil, err
+		}
 	}
 	dsn := (&url.URL{Scheme: "file", Path: path}).String() + "?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=journal_size_limit(4194304)"
 	writer, err := sql.Open("sqlite", dsn+"&_txlock=immediate")
@@ -64,7 +64,7 @@ func OpenStore(ctx context.Context, path string, maxReadConns int) (Store, error
 		return err
 	})
 	if err == nil {
-		err = privateFiles(path)
+		err = verifySQLiteFiles(path, preInfo)
 	}
 	if err == nil {
 		err = s.VerifyExtensions(ctx)
@@ -75,36 +75,67 @@ func OpenStore(ctx context.Context, path string, maxReadConns int) (Store, error
 	return s, nil
 }
 
-func privateFiles(path string) error {
+func prepareSQLiteFile(path string) (_ os.FileInfo, err error) {
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("open SQLite file %q: %w", path, err)
+	}
+	defer func() { err = errors.Join(err, f.Close()) }()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("SQLite entry %q must be a regular file", path)
+	}
+	return info, f.Chmod(0o600)
+}
+
+// An independent descriptor close can release SQLite's POSIX record locks.
+func verifySQLiteFiles(path string, expected os.FileInfo) error {
+	dirFD, err := unix.Open(filepath.Dir(path), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(dirFD)
+
+	base := filepath.Base(path)
 	for _, suffix := range []string{"", "-wal", "-shm"} {
-		err := chmod0600(path + suffix)
-		if err != nil && !(suffix != "" && os.IsNotExist(err)) {
+		name := base + suffix
+		var st unix.Stat_t
+		err := unix.Fstatat(dirFD, name, &st, unix.AT_SYMLINK_NOFOLLOW)
+		if suffix != "" && errors.Is(err, unix.ENOENT) {
+			continue
+		}
+		if err != nil {
 			return err
+		}
+		if st.Mode&unix.S_IFMT != unix.S_IFREG {
+			return fmt.Errorf("invalid or replaced SQLite file %q", path+suffix)
+		}
+		if suffix == "" && expected != nil {
+			exp, ok := expected.Sys().(*syscall.Stat_t)
+			if !ok || int64(st.Dev) != int64(exp.Dev) || uint64(st.Ino) != uint64(exp.Ino) {
+				return fmt.Errorf("invalid or replaced SQLite file %q", path+suffix)
+			}
+		}
+		if st.Mode&0o777 == 0o600 {
+			continue
+		}
+
+		if err := unix.Fchmodat(dirFD, name, 0o600, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			return err
+		}
+		var updated unix.Stat_t
+		if err := unix.Fstatat(dirFD, name, &updated, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			return err
+		}
+		if updated.Mode&unix.S_IFMT != unix.S_IFREG || updated.Mode&0o777 != 0o600 ||
+			updated.Dev != st.Dev || updated.Ino != st.Ino {
+			return fmt.Errorf("invalid or replaced SQLite file %q", path+suffix)
 		}
 	}
 	return nil
-}
-func chmod0600(path string) error {
-	info, err := os.Lstat(path)
-	if err != nil {
-		return err
-	}
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("native SQLite entry %q must be a regular file", path)
-	}
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	opened, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	if !os.SameFile(info, opened) {
-		return fmt.Errorf("native SQLite entry %q changed during open", path)
-	}
-	return f.Chmod(0600)
 }
 
 func (s *sqliteStore) Writer() *sql.DB { return s.writerDB }
@@ -196,14 +227,14 @@ func (s *sqliteStore) checkpoint(ctx context.Context) error {
 	if err != nil {
 		err = fmt.Errorf("passive checkpoint: %w", err)
 	}
-	return errors.Join(err, privateFiles(s.path))
+	return errors.Join(err, verifySQLiteFiles(s.path, nil))
 }
 func (s *sqliteStore) Close() error {
 	s.once.Do(func() {
 		s.closed.Store(true)
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		s.closeErr = errors.Join(s.checkpoint(ctx), s.readerDB.Close(), s.writerDB.Close(), privateFiles(s.path))
+		s.closeErr = errors.Join(s.checkpoint(ctx), s.readerDB.Close(), s.writerDB.Close())
 	})
 	return s.closeErr
 }

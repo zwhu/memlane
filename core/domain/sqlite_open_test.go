@@ -2,7 +2,9 @@ package domain
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
+	"syscall"
 	"testing"
 )
 
@@ -58,5 +60,61 @@ func TestOpenPrivateSQLitePermissions(t *testing.T) {
 		if info.Mode() != 0o600 {
 			t.Errorf("%s permissions = %v, want 0600", suffix, info.Mode())
 		}
+	}
+}
+
+func TestOpenPrivateSQLiteVerificationKeepsLocks(t *testing.T) {
+	const probePath = "MEMLANE_TEST_SQLITE_LOCK_PATH"
+	if path := os.Getenv(probePath); path != "" {
+		for _, suffix := range []string{"", "-wal", "-shm"} {
+			f, err := os.Open(path + suffix)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lock := syscall.Flock_t{Type: syscall.F_WRLCK, Whence: 0, Start: 0, Len: 1}
+			err = syscall.FcntlFlock(f.Fd(), syscall.F_GETLK, &lock)
+			f.Close()
+			if err != nil || lock.Type != syscall.F_WRLCK {
+				t.Fatalf("%s lock was released: %+v, %v", suffix, lock, err)
+			}
+		}
+		return
+	}
+
+	path := filepath.Join(t.TempDir(), "database")
+	db, err := OpenPrivateSQLite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec("CREATE TABLE test (id INTEGER)"); err != nil {
+		t.Fatal(err)
+	}
+	mainInfo, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		info, err := os.Lstat(path + suffix)
+		if err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("%s permissions: %v, %v", suffix, info, err)
+		}
+		f, err := os.OpenFile(path+suffix, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		lock := syscall.Flock_t{Type: syscall.F_WRLCK, Whence: 0, Start: 0, Len: 1}
+		if err := syscall.FcntlFlock(f.Fd(), syscall.F_SETLK, &lock); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := verifySQLiteFiles(path, mainInfo); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestOpenPrivateSQLiteVerificationKeepsLocks$")
+	cmd.Env = append(os.Environ(), probePath+"="+path)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("lock probe: %v\n%s", err, output)
 	}
 }

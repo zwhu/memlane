@@ -109,9 +109,12 @@ func (b bridgeCompleter) Probe(ctx context.Context, req engine.ProbeRequest) (en
 	}
 	env := req.Environment
 	wireProvider := env["LLM_PROVIDER"]
-	model := strings.TrimPrefix(env["LLM_MODEL"], wireProvider+"/")
-	if wireProvider == "ollama" {
-		model = strings.TrimPrefix(model, "ollama_chat/")
+	model := strings.TrimSpace(req.Model)
+	if model == "" {
+		model = strings.TrimPrefix(env["LLM_MODEL"], wireProvider+"/")
+		if wireProvider == "ollama" {
+			model = strings.TrimPrefix(model, "ollama_chat/")
+		}
 	}
 	// Gateway labels the bridge wire protocol openai. The executor checks
 	// the host provider against the agent's defaults.

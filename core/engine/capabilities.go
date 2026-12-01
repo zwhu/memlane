@@ -34,6 +34,7 @@ type ModelStatusResult struct {
 }
 
 type ProbeRequest struct {
+	Model                 string
 	AgentModelMode        string
 	BridgeProvider        string
 	ReasoningEffort       string

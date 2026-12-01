@@ -12,7 +12,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -127,7 +126,7 @@ func (e *Engine) SyncFiles(ctx context.Context, req engine.FileSyncRequest) (eng
 		previous, err = activeFiles(workCtx, tx, ds, req.RootID)
 		return err
 	})
-	walk := fileWalk{ctx: workCtx, req: req, out: &out, previous: previous, readFile: readScanFile, exclusions: scanExclusions(req)}
+	walk := fileWalk{ctx: workCtx, req: req, out: &out, previous: previous, readFile: readScanFile, exclusions: scanExclusions(req, opened)}
 	if err == nil {
 		walk.directory(root, ".")
 	} else if workCtx.Err() == nil {
@@ -182,7 +181,7 @@ func (e *Engine) SyncFiles(ctx context.Context, req engine.FileSyncRequest) (eng
 	}
 	insertedChunks := false
 	err = e.store.WithWriteTx(workCtx, func(tx *sql.Tx) error {
-		if err := e.commitFileScan(workCtx, tx, walk.files, &out, &insertedChunks); err != nil {
+		if err := e.commitFileScan(workCtx, tx, walk.files, walk.exclusions, req.CanonicalPath, &out, &insertedChunks); err != nil {
 			return err
 		}
 		out.FinishedAt = nowText()
@@ -317,39 +316,79 @@ type fileWalk struct {
 }
 
 type scanExclusion struct {
-	path string
+	rel  string
 	info os.FileInfo
 }
 
-func foldScanPath(path string) string {
-	if runtime.GOOS == "darwin" {
-		return strings.ToLower(path)
+func isDescendantDir(rootInfo os.FileInfo, candidate string) (os.FileInfo, bool) {
+	info, err := os.Stat(candidate)
+	if err != nil || !info.IsDir() || os.SameFile(rootInfo, info) {
+		return nil, false
 	}
-	return path
+	for dir := filepath.Dir(candidate); ; dir = filepath.Dir(dir) {
+		if st, err := os.Stat(dir); err == nil && os.SameFile(rootInfo, st) {
+			return info, true
+		}
+		if filepath.Dir(dir) == dir {
+			return nil, false
+		}
+	}
 }
 
-func scanExclusions(req engine.FileSyncRequest) []scanExclusion {
+func exactRelIfInside(root, path string) string {
+	rel, err := filepath.Rel(root, path)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return ""
+	}
+	return filepath.ToSlash(rel)
+}
+
+func scanExclusions(req engine.FileSyncRequest, rootInfo os.FileInfo) []scanExclusion {
 	var exclusions []scanExclusion
 	for _, path := range req.ExcludedPaths {
-		rel, err := filepath.Rel(foldScanPath(req.CanonicalPath), foldScanPath(path))
-		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			continue
+		rel := exactRelIfInside(req.CanonicalPath, path)
+		if info, ok := isDescendantDir(rootInfo, path); ok {
+			exclusions = append(exclusions, scanExclusion{rel, info})
+		} else if _, err := os.Stat(path); rel != "" && errors.Is(err, os.ErrNotExist) {
+			exclusions = append(exclusions, scanExclusion{rel: rel})
 		}
-		info, err := os.Stat(path)
-		if err != nil || !info.IsDir() {
-			info = nil
-		}
-		exclusions = append(exclusions, scanExclusion{filepath.ToSlash(rel), info})
 	}
 	return exclusions
 }
 
+func matchesExcludedRel(rel string, excluded scanExclusion) bool {
+	return excluded.rel != "" && (rel == excluded.rel || strings.HasPrefix(rel, excluded.rel+"/"))
+}
+
 func (w *fileWalk) isExcluded(rel string, expected os.FileInfo) bool {
-	rel = foldScanPath(filepath.ToSlash(rel))
 	for _, excluded := range w.exclusions {
-		if rel == excluded.path || strings.HasPrefix(rel, excluded.path+"/") ||
-			(excluded.info != nil && os.SameFile(excluded.info, expected)) {
+		if excluded.info != nil && os.SameFile(excluded.info, expected) ||
+			excluded.info == nil && matchesExcludedRel(rel, excluded) {
 			return true
+		}
+	}
+	return false
+}
+
+func isExcludedFilePath(relPath, canonicalRoot string, rootInfo os.FileInfo, exclusions []scanExclusion) bool {
+	for _, excluded := range exclusions {
+		if matchesExcludedRel(relPath, excluded) {
+			return true
+		}
+	}
+	for dir := filepath.Dir(filepath.Join(canonicalRoot, filepath.FromSlash(relPath))); dir != canonicalRoot; dir = filepath.Dir(dir) {
+		if info, err := os.Stat(dir); err == nil {
+			if rootInfo != nil && os.SameFile(rootInfo, info) {
+				break
+			}
+			for _, excluded := range exclusions {
+				if excluded.info != nil && os.SameFile(info, excluded.info) {
+					return true
+				}
+			}
+		}
+		if filepath.Dir(dir) == dir {
+			break
 		}
 	}
 	return false
@@ -584,24 +623,52 @@ func splitFileChunks(path, body string) []ChunkRecord {
 	return chunks
 }
 
-func (e *Engine) commitFileScan(ctx context.Context, tx *sql.Tx, files []scannedFile, out *engine.FileSyncResult, insertedChunks *bool) error {
+func (e *Engine) commitFileScan(ctx context.Context, tx *sql.Tx, files []scannedFile, exclusions []scanExclusion, canonicalRoot string, out *engine.FileSyncResult, insertedChunks *bool) error {
 	ds := out.DatasetID
 	existing, err := activeFiles(ctx, tx, ds, out.RootID)
 	if err != nil {
 		return err
+	}
+	revoked := make(map[string]indexedFile)
+	if len(exclusions) > 0 {
+		rootInfo, err := os.Stat(canonicalRoot)
+		if err != nil {
+			return err
+		}
+		for path, old := range existing {
+			if isExcludedFilePath(path, canonicalRoot, rootInfo, exclusions) {
+				revoked[path] = old
+				delete(existing, path)
+			}
+		}
 	}
 	missing := make(map[string]indexedFile)
 	renames := make(map[string]indexedFile)
 	if out.Phase == string(FileScanCompleted) {
 		missing, renames = fileDiff(existing, files)
 	}
+	for path, old := range revoked {
+		missing[path] = old
+	}
 	stamp := nowText()
 	for _, f := range files {
+		if _, excluded := revoked[f.path]; excluded {
+			continue
+		}
 		if old, ok := renames[f.path]; ok {
 			_, err := tx.ExecContext(ctx, `UPDATE documents SET source_path=?,title=?,source_mtime_ns=?,last_seen_gen=?,effective_date=?,effective_date_src='file_mtime',metadata_json=?,updated_at=?
 				WHERE dataset_id=? AND id=?`, f.path, filepath.Base(f.path), f.mtime.UnixNano(), out.Generation, f.mtime.In(e.location).Format(time.DateOnly), fileMetadata(out.RootID, f.path), stamp, ds, old.id)
 			if err != nil {
 				return err
+			}
+			if markdownFile(old.path) != markdownFile(f.path) {
+				if _, err := e.chunks.DeleteByDocumentTx(ctx, tx, ds, old.id); err != nil {
+					return err
+				}
+				if err := e.insertFileChunks(ctx, tx, ds, old.id, f, stamp, insertedChunks); err != nil {
+					return err
+				}
+				continue
 			}
 			updated, err := e.retitleFileChunks(ctx, tx, ds, old, f.path)
 			if err != nil {
@@ -726,6 +793,11 @@ func (e *Engine) commitScannedFile(ctx context.Context, tx *sql.Tx, old indexedF
 		}
 		out.UpdatedCount++
 	}
+	return e.insertFileChunks(ctx, tx, ds, id, f, stamp, insertedChunks)
+}
+
+func (e *Engine) insertFileChunks(ctx context.Context, tx *sql.Tx, ds, id string, f scannedFile, stamp string, insertedChunks *bool) error {
+	title := filepath.Base(f.path)
 	if !f.prepared {
 		f.chunks = splitFileChunks(f.path, f.body)
 	}

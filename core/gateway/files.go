@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -54,48 +53,71 @@ func lookupProjectFileRoot(ctx context.Context, syncer engine.FileSyncer, ds, pa
 	return projectFileRootID(ds, path), nil
 }
 
+func isDescendantDir(rootInfo os.FileInfo, candidate string) (os.FileInfo, bool) {
+	info, err := os.Stat(candidate)
+	if err != nil || !info.IsDir() || os.SameFile(rootInfo, info) {
+		return nil, false
+	}
+	for dir := filepath.Dir(candidate); ; dir = filepath.Dir(dir) {
+		if st, err := os.Stat(dir); err == nil && os.SameFile(rootInfo, st) {
+			return info, true
+		}
+		if filepath.Dir(dir) == dir {
+			return nil, false
+		}
+	}
+}
+
+type excludedBoundary struct {
+	path string
+	info os.FileInfo
+}
+
 // excludedChildProjectPaths runs under registryMu.
-func (s *Server) excludedChildProjectPaths(ctx context.Context, projectID, canonicalRoot string) ([]string, error) {
+func (s *Server) excludedChildProjectPaths(ctx context.Context, projectID, canonicalRoot string) ([]excludedBoundary, error) {
+	rootInfo, err := os.Stat(canonicalRoot)
+	if err != nil {
+		return nil, err
+	}
 	projects, err := s.cfg.Store.ListProjects(ctx)
 	if err != nil {
 		return nil, err
 	}
-	fold := func(path string) string {
-		if runtime.GOOS == "darwin" {
-			return strings.ToLower(path)
-		}
-		return path
-	}
-	base := fold(canonicalRoot)
-	paths := make(map[string]string)
+	var excluded []excludedBoundary
 	for _, other := range projects {
 		if other.ID == projectID {
 			continue
 		}
 		for _, alias := range other.Aliases {
-			path, err := filepath.EvalSymlinks(alias)
+			path, err := filepath.EvalSymlinks(strings.TrimSpace(alias))
 			if err != nil {
 				continue
 			}
-			info, err := os.Stat(path)
-			if err != nil || !info.IsDir() {
+			info, ok := isDescendantDir(rootInfo, path)
+			if !ok {
 				continue
 			}
-			key := fold(path)
-			rel, err := filepath.Rel(base, key)
-			if err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-				if old, exists := paths[key]; !exists || path < old {
-					paths[key] = path
-				}
+			i := slices.IndexFunc(excluded, func(b excludedBoundary) bool { return os.SameFile(b.info, info) })
+			if i < 0 {
+				excluded = append(excluded, excludedBoundary{path, info})
+			} else if path < excluded[i].path {
+				excluded[i].path = path
 			}
 		}
 	}
-	excluded := make([]string, 0, len(paths))
-	for _, path := range paths {
-		excluded = append(excluded, path)
-	}
-	slices.Sort(excluded)
 	return excluded, nil
+}
+
+func sameExcludedBoundaries(a, b []excludedBoundary) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for _, boundary := range a {
+		if !slices.ContainsFunc(b, func(other excludedBoundary) bool { return os.SameFile(boundary.info, other.info) }) {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Server) syncProjectFiles(w http.ResponseWriter, r *http.Request) {
@@ -167,6 +189,11 @@ func (s *Server) syncProjectFiles(w http.ResponseWriter, r *http.Request) {
 		writeEngineError(w, err)
 		return
 	}
+	excludedPaths := make([]string, 0, len(startExcluded))
+	for _, b := range startExcluded {
+		excludedPaths = append(excludedPaths, b.path)
+	}
+	slices.Sort(excludedPaths)
 	key := [2]string{project.DatasetID, rootID}
 	if !s.startProjectFileSync(key) {
 		writeError(w, 409, "file_sync_already_active", "file sync already active")
@@ -191,7 +218,7 @@ func (s *Server) syncProjectFiles(w http.ResponseWriter, r *http.Request) {
 		defer cancel()
 		out.result, out.err = syncer.SyncFiles(scanCtx, engine.FileSyncRequest{
 			Scope: engine.Scope{DatasetID: project.DatasetID}, RootID: rootID, CanonicalPath: path,
-			BindingVersion: int64(project.DesiredRevision), ExcludedPaths: startExcluded,
+			BindingVersion: int64(project.DesiredRevision), ExcludedPaths: excludedPaths,
 			VerifyBinding: func(ctx context.Context) error {
 				return s.verifyProjectFileBinding(ctx, lifetime, project, path, startGen, startExcluded)
 			},
@@ -220,7 +247,7 @@ func (s *Server) syncProjectFiles(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) verifyProjectFileBinding(ctx, lifetime context.Context, project domain.Project, path string, startGen uint64, startExcluded []string) error {
+func (s *Server) verifyProjectFileBinding(ctx, lifetime context.Context, project domain.Project, path string, startGen uint64, startExcluded []excludedBoundary) error {
 	if err := s.registryMu.LockContext(ctx); err != nil {
 		return err
 	}
@@ -243,7 +270,7 @@ func (s *Server) verifyProjectFileBinding(ctx, lifetime context.Context, project
 	if err != nil {
 		return err
 	}
-	if !slices.Equal(currentExcluded, startExcluded) {
+	if !sameExcludedBoundaries(currentExcluded, startExcluded) {
 		return engine.ErrConflict
 	}
 	for _, alias := range current.Aliases {

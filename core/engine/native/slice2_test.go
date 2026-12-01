@@ -248,7 +248,7 @@ func TestExtractFallbackClosureAndOutcomes(t *testing.T) {
 	var id string
 	var schemas []string
 	fail := false
-	e := openSlice2(t, Config{StorePath: t.TempDir(), Completer: completionFunc(func(_ context.Context, r CompletionRequest) (string, error) {
+	cfg := Config{StorePath: t.TempDir(), Completer: completionFunc(func(_ context.Context, r CompletionRequest) (string, error) {
 		schemas = append(schemas, r.SchemaName)
 		switch r.SchemaName {
 		case "CodingDistillAndGraph":
@@ -264,21 +264,36 @@ func TestExtractFallbackClosureAndOutcomes(t *testing.T) {
 		default:
 			return "", errors.New("unexpected schema")
 		}
-	})})
+	})}
+	e := openSlice2(t, cfg)
 	id = qaCapture(t, e, "s", "")
-	good, err := e.Extract(t.Context(), extractionRequest("fallback", id))
-	must(t, err)
-	if !good.OK || len(good.TouchedDocIDs) != 1 || !slices.Equal(schemas, []string{"CodingDistillAndGraph", "CodingDistillOnly"}) {
-		t.Fatal(good, schemas)
+	reply, err := e.Extract(t.Context(), extractionRequest("fallback", id))
+	if !errors.Is(err, errSchemaSplitFallback) || reply.OK || outcome(t, e, id) != "pending" ||
+		!slices.Equal(schemas, []string{"CodingDistillAndGraph"}) {
+		t.Fatal(reply, err, schemas)
 	}
 	var count int
-	must(t, e.store.Reader().QueryRow("SELECT llm_calls FROM extract_attempts WHERE attempt_id='fallback'").Scan(&count))
-	if count != 2 {
-		t.Fatal(count)
+	var phase, class string
+	must(t, e.store.Reader().QueryRow("SELECT phase,error_class,llm_calls FROM extract_attempts WHERE attempt_id='fallback'").Scan(&phase, &class, &count))
+	if phase != "failed" || class != schemaSplitFallbackClass || count != 1 {
+		t.Fatal(phase, class, count)
+	}
+	must(t, e.store.Reader().QueryRow("SELECT count(*) FROM documents WHERE kind='memory'").Scan(&count))
+	if count != 0 {
+		t.Fatalf("discovery published %d memory documents", count)
+	}
+	must(t, e.Close())
+	e = openSlice2(t, cfg)
+	schemas = nil
+	good, err := e.Extract(t.Context(), extractionRequest("retry", id))
+	must(t, err)
+	must(t, e.store.Reader().QueryRow("SELECT llm_calls FROM extract_attempts WHERE attempt_id='retry'").Scan(&count))
+	if !good.OK || len(good.TouchedDocIDs) != 1 || count != 2 || !slices.Equal(schemas, []string{"CodingDistillOnly", "GraphExtraction"}) {
+		t.Fatal(good, count, schemas)
 	}
 	must(t, e.store.Reader().QueryRow("SELECT count(*) FROM edge_sources WHERE document_id=?", good.TouchedDocIDs[0]).Scan(&count))
-	if count != 0 {
-		t.Fatalf("discovery graph sources = %d", count)
+	if count != 1 {
+		t.Fatalf("retry graph sources = %d", count)
 	}
 	schemas = nil
 	id = qaCapture(t, e, "cached", "")
@@ -295,11 +310,10 @@ func TestExtractFallbackClosureAndOutcomes(t *testing.T) {
 	schemas = nil
 	fail = true
 	id = qaCapture(t, e, "invalid", "")
-	reply, err := e.Extract(t.Context(), extractionRequest("invalid", id))
+	reply, err = e.Extract(t.Context(), extractionRequest("invalid", id))
 	if err == nil || reply.OK || outcome(t, e, id) != "pending" {
 		t.Fatalf("%+v %v", reply, err)
 	}
-	var phase, class string
 	must(t, e.store.Reader().QueryRow(`SELECT phase,error_class,llm_calls FROM extract_attempts WHERE attempt_id='invalid'`).Scan(&phase, &class, &count))
 	if phase != "failed" || class != "graph_endpoint_invalid" || count != 2 || !slices.Equal(schemas, []string{"CodingDistillOnly", "GraphExtraction"}) {
 		t.Fatal(phase, class, count, schemas)
@@ -1270,11 +1284,16 @@ func TestExtractDocumentsRejectsMissingOrChangedInput(t *testing.T) {
 			writeScannedFile(t, req.CanonicalPath, "doc.txt", "Store uses SQLite.")
 			runFileScan(t, e, req, FileScanCompleted)
 			doc := listScannedFiles(t, e, req)[0]
-			extract := engine.ExtractRequest{Scope: req.Scope, Mode: engine.ExtractModeDocuments, DocIDs: []string{doc.DocumentID}}
+			extract := engine.ExtractRequest{Scope: req.Scope, Mode: engine.ExtractModeDocuments, AttemptID: change, DocIDs: []string{doc.DocumentID}}
 			if change == "missing_at_load" {
 				extract.DocIDs = append(extract.DocIDs, "missing")
 				_, err := e.Extract(t.Context(), extract)
 				expectError(t, err, engine.ErrNotFound)
+				var phase, class string
+				must(t, e.store.Reader().QueryRow("SELECT phase,error_class FROM extract_attempts WHERE attempt_id=?", change).Scan(&phase, &class))
+				if phase != "failed" || class != "missing_documents" {
+					t.Fatal(phase, class)
+				}
 				return
 			}
 			ctx, cancel := context.WithCancel(t.Context())
@@ -1295,6 +1314,11 @@ func TestExtractDocumentsRejectsMissingOrChangedInput(t *testing.T) {
 			err := within(t, done)
 			if change == "deleted_during_completion" {
 				expectError(t, err, engine.ErrNotFound)
+				var phase, class string
+				must(t, e.store.Reader().QueryRow("SELECT phase,error_class FROM extract_attempts WHERE attempt_id=?", change).Scan(&phase, &class))
+				if phase != "failed" || class != "missing_documents" {
+					t.Fatal(phase, class)
+				}
 			} else {
 				assertEngineCode(t, err, "content_hash_mismatch")
 				if state := listScannedFiles(t, e, req)[0].ExtractState; state == "extracted" {

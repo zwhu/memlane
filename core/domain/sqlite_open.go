@@ -12,6 +12,7 @@ import (
 	"strings"
 	"syscall"
 
+	"golang.org/x/sys/unix"
 	"modernc.org/sqlite"
 )
 
@@ -58,16 +59,12 @@ func openPrivateSQLite(path string, immediate bool) (*sql.DB, error) {
 	if err := os.MkdirAll(filepath.Dir(absPath), 0o700); err != nil {
 		return nil, fmt.Errorf("create SQLite directory: %w", err)
 	}
-	file, err := os.OpenFile(absPath, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
-	if err != nil {
-		return nil, fmt.Errorf("create SQLite file: %w", err)
-	}
-	preInfo, err := secureSQLiteFile(file, nil)
+	preInfo, err := prepareSQLiteFile(absPath)
 	if err != nil {
 		return nil, err
 	}
 	for _, suffix := range []string{"-wal", "-shm"} {
-		if err := secureSQLitePath(absPath+suffix, nil); err != nil {
+		if _, err := prepareSQLiteFile(absPath + suffix); err != nil {
 			return nil, err
 		}
 	}
@@ -93,37 +90,71 @@ func openPrivateSQLite(path string, immediate bool) (*sql.DB, error) {
 		return nil, errors.Join(fmt.Errorf("initialize SQLite: %w", err), db.Close())
 	}
 
-	if err := secureSQLitePath(absPath, preInfo); err != nil {
+	if err := verifySQLiteFiles(absPath, preInfo); err != nil {
 		return nil, errors.Join(err, db.Close())
-	}
-	for _, suffix := range []string{"-wal", "-shm"} {
-		if err := secureSQLitePath(absPath+suffix, nil); err != nil {
-			return nil, errors.Join(err, db.Close())
-		}
 	}
 	return db, nil
 }
 
-func secureSQLitePath(path string, expected os.FileInfo) error {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if expected == nil && errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
+func prepareSQLiteFile(path string) (_ os.FileInfo, err error) {
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
 	if err != nil {
-		return fmt.Errorf("open SQLite file %q: %w", path, err)
+		return nil, fmt.Errorf("open SQLite file %q: %w", path, err)
 	}
-	_, err = secureSQLiteFile(f, expected)
-	return err
-}
-
-func secureSQLiteFile(f *os.File, expected os.FileInfo) (_ os.FileInfo, err error) {
 	defer func() { err = errors.Join(err, f.Close()) }()
 	info, err := f.Stat()
 	if err != nil {
 		return nil, err
 	}
-	if !info.Mode().IsRegular() || expected != nil && !os.SameFile(expected, info) {
-		return nil, fmt.Errorf("invalid or replaced SQLite file %q", f.Name())
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("SQLite entry %q must be a regular file", path)
 	}
 	return info, f.Chmod(0o600)
+}
+
+// An independent descriptor close can release SQLite's POSIX record locks.
+func verifySQLiteFiles(path string, expected os.FileInfo) error {
+	dirFD, err := unix.Open(filepath.Dir(path), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(dirFD)
+
+	base := filepath.Base(path)
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		name := base + suffix
+		var st unix.Stat_t
+		err := unix.Fstatat(dirFD, name, &st, unix.AT_SYMLINK_NOFOLLOW)
+		if suffix != "" && errors.Is(err, unix.ENOENT) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if st.Mode&unix.S_IFMT != unix.S_IFREG {
+			return fmt.Errorf("invalid or replaced SQLite file %q", path+suffix)
+		}
+		if suffix == "" && expected != nil {
+			exp, ok := expected.Sys().(*syscall.Stat_t)
+			if !ok || int64(st.Dev) != int64(exp.Dev) || uint64(st.Ino) != uint64(exp.Ino) {
+				return fmt.Errorf("invalid or replaced SQLite file %q", path+suffix)
+			}
+		}
+		if st.Mode&0o777 == 0o600 {
+			continue
+		}
+
+		if err := unix.Fchmodat(dirFD, name, 0o600, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			return err
+		}
+		var updated unix.Stat_t
+		if err := unix.Fstatat(dirFD, name, &updated, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			return err
+		}
+		if updated.Mode&unix.S_IFMT != unix.S_IFREG || updated.Mode&0o777 != 0o600 ||
+			updated.Dev != st.Dev || updated.Ino != st.Ino {
+			return fmt.Errorf("invalid or replaced SQLite file %q", path+suffix)
+		}
+	}
+	return nil
 }

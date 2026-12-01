@@ -1079,14 +1079,14 @@ func TestNativeStoreRejectsConfiguredCogneeRoots(t *testing.T) {
 	nativeConfig := filepath.Join(base, ".local", "native", "runtime.json")
 	for _, official := range []string{"", " ../cognee-data "} {
 		config := map[string]any{"store_root": " ../cognee-governance "}
-		roots := []string{"cognee-governance"}
+		roots := []string{"../cognee-governance", " ../cognee-governance "}
 		if official != "" {
 			config["official_data"] = official
-			roots = append(roots, "cognee-data")
+			roots = append(roots, "../cognee-data", official)
 		}
 		writeNativeRuntime(t, daily, config)
 		for _, name := range roots {
-			root := filepath.Join(base, ".local", name)
+			root := filepath.Join(filepath.Dir(daily), name)
 			require(t, os.MkdirAll(root, 0o700))
 			const url = "http://127.0.0.1:18890"
 			cfg := runtimeConfig{Engine: "native", Path: nativeConfig, ExplicitStore: root, ExplicitGateway: url, GatewayURL: url}
@@ -1094,6 +1094,21 @@ func TestNativeStoreRejectsConfiguredCogneeRoots(t *testing.T) {
 				t.Fatalf("resolve %s with official_data %q: %v", name, official, err)
 			}
 		}
+	}
+}
+
+func TestNativeStoreRejectsLiteralRelativeCogneeRoot(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("HOME", base)
+	t.Chdir(base)
+	daily := filepath.Join(base, ".local", "daily")
+	writeNativeRuntime(t, filepath.Join(daily, "runtime.json"), map[string]any{"store_root": " legacy-store"})
+	root := filepath.Join(daily, " legacy-store")
+	require(t, os.MkdirAll(root, 0o700))
+	const url = "http://127.0.0.1:18890"
+	cfg := runtimeConfig{Engine: "native", Path: filepath.Join(base, ".local", "native", "runtime.json"), ExplicitStore: root, ExplicitGateway: url, GatewayURL: url}
+	if _, err := resolveRuntime(cfg); err == nil || !strings.Contains(err.Error(), "overlaps with Cognee library") {
+		t.Fatalf("literal Cognee root was not reserved: %v", err)
 	}
 }
 
@@ -1109,6 +1124,23 @@ func TestNativeStoreRejectsSharedPermissions(t *testing.T) {
 		}
 		if err := ensureNativeStoreRoot(root); err == nil || !strings.Contains(err.Error(), "private permissions") {
 			t.Fatalf("ensure store mode %o: %v", mode, err)
+		}
+	}
+}
+
+func TestNativeStoreRejectsSharedAncestor(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	for _, mode := range []os.FileMode{0o775, 0o777} {
+		parent := t.TempDir()
+		require(t, os.Chmod(parent, mode))
+		root := filepath.Join(parent, "missing", "native")
+		for _, err := range []error{validateNativeStoreFiles(root, ""), ensureNativeStoreRoot(root)} {
+			if err == nil || !strings.Contains(err.Error(), "unsafe native store ancestor") {
+				t.Fatalf("ancestor mode %o: %v", mode, err)
+			}
+		}
+		if _, err := os.Lstat(root); !os.IsNotExist(err) {
+			t.Fatalf("unsafe store was created: %v", err)
 		}
 	}
 }
@@ -1152,6 +1184,7 @@ func TestNativeBridgeProbeCustomSelection(t *testing.T) {
 	for _, tc := range []struct{ kind, provider, model, effort string }{
 		{agents.HostCodex, "", "model-b", "high"},
 		{agents.HostPi, "anthropic", "claude-custom", "medium"},
+		{agents.HostPi, "ollama", "openai/team-model", "medium"},
 	} {
 		t.Run(tc.kind, func(t *testing.T) {
 			discovery := nativeProbeDiscovery(t)
@@ -1184,10 +1217,15 @@ func TestNativeBridgeProbeCustomSelection(t *testing.T) {
 					return completion.ExecuteResult{Content: nativeProbeReply(calls)}, nil
 				},
 			}}
+			wireModel, explicitModel := "openai/"+tc.model, ""
+			if tc.provider == "ollama" {
+				wireModel, explicitModel = tc.model, tc.model
+			}
 			out, err := probe.Probe(t.Context(), engine.ProbeRequest{
 				GenerationMode: "agent_bridge", BackendKind: tc.kind, AgentModelMode: "custom",
 				BridgeProvider: tc.provider, ReasoningEffort: tc.effort, SelectionDigest: "candidate-digest", MaxConcurrentRequests: 3,
-				Environment: map[string]string{"LLM_PROVIDER": "openai", "LLM_MODEL": "openai/" + tc.model},
+				Model:       explicitModel,
+				Environment: map[string]string{"LLM_PROVIDER": "openai", "LLM_MODEL": wireModel},
 			})
 			require(t, err)
 			if out.Status != "passed" || calls != 3 {

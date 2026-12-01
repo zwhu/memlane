@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -481,7 +482,7 @@ func TestFileSyncRejectsReadRace(t *testing.T) {
 			}
 			out.Phase = string(FileScanPartialError)
 			write(t, e, func(tx *sql.Tx) error {
-				return e.commitFileScan(t.Context(), tx, walk.files, &out, new(bool))
+				return e.commitFileScan(t.Context(), tx, walk.files, nil, req.CanonicalPath, &out, new(bool))
 			})
 			if entries := listScannedFiles(t, e, req); len(entries) != 1 || entries[0].SourcePath != "old.txt" || out.DeletedCount != 0 {
 				t.Fatal(out, entries)
@@ -782,5 +783,192 @@ func TestCatalogFilePipelineStatus(t *testing.T) {
 		if doc.PipelineStatus != want[strings.TrimSuffix(doc.DocLabel, ".txt")] {
 			t.Fatal(doc)
 		}
+	}
+}
+
+func TestFileSyncPartialRevokesExcludedFiles(t *testing.T) {
+	e := openTest(t, nil)
+	req := fileScanRequest(t)
+	for _, name := range []string{"a.txt", "child/secret.txt", "z-sibling.txt"} {
+		writeScannedFile(t, req.CanonicalPath, name, name)
+	}
+	runFileScan(t, e, req, FileScanCompleted)
+	var child engine.FileEntry
+	for _, f := range listScannedFiles(t, e, req) {
+		if f.SourcePath == "child/secret.txt" {
+			child = f
+		}
+	}
+	write(t, e, func(tx *sql.Tx) error {
+		return UpsertEntitiesAndEdgesTx(t.Context(), tx, req.Scope.DatasetID, child.DocumentID, child.ContentHash,
+			[]EntityInput{{Name: "Child", Type: "component"}, {Name: "Secret", Type: "component"}},
+			[]EdgeInput{{Source: 0, Target: 1, Relationship: "uses", FactText: "hidden provenance"}})
+	})
+	req.MaxFiles = 1
+	req.ExcludedPaths = []string{filepath.Join(req.CanonicalPath, "child")}
+	out := runFileScan(t, e, req, FileScanPartialError)
+	files := listScannedFiles(t, e, req)
+	if out.DeletedCount != 1 || len(files) != 2 || files[1].SourcePath != "z-sibling.txt" {
+		t.Fatal(out, files)
+	}
+	var chunks, sources int
+	must(t, e.store.Reader().QueryRow("SELECT count(*) FROM chunks WHERE document_id=?", child.DocumentID).Scan(&chunks))
+	must(t, e.store.Reader().QueryRow("SELECT count(*) FROM edge_sources WHERE document_id=?", child.DocumentID).Scan(&sources))
+	if chunks != 0 || sources != 0 {
+		t.Fatalf("excluded document retained %d chunks and %d graph sources", chunks, sources)
+	}
+}
+
+func TestFileSyncExclusionUsesDirectoryIdentity(t *testing.T) {
+	for _, tc := range []struct{ name, parent, alias string }{
+		{"unicode", "caf\u00e9", "cafe\u0301"},
+		{"case", "Parent", "parent"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := openTest(t, nil)
+			req := fileScanRequest(t)
+			base := req.CanonicalPath
+			req.CanonicalPath = filepath.Join(base, tc.parent)
+			writeScannedFile(t, req.CanonicalPath, "child/private.txt", "private")
+			alias := filepath.Join(base, tc.alias)
+			if _, err := os.Stat(alias); os.IsNotExist(err) {
+				writeScannedFile(t, alias, "child/other.txt", "other project")
+			} else {
+				must(t, err)
+			}
+			parentInfo, err := os.Stat(req.CanonicalPath)
+			must(t, err)
+			aliasInfo, err := os.Stat(alias)
+			must(t, err)
+			runFileScan(t, e, req, FileScanCompleted)
+			req.ExcludedPaths = []string{filepath.Join(alias, "child")}
+			out := runFileScan(t, e, req, FileScanCompleted)
+			want := 0
+			if os.SameFile(parentInfo, aliasInfo) {
+				want = 1
+			}
+			if out.SkippedCount != want || out.DeletedCount != want || len(listScannedFiles(t, e, req)) != 1-want {
+				t.Fatal(out, want)
+			}
+		})
+	}
+}
+
+func TestFileSyncFormatChangingRename(t *testing.T) {
+	e := openTest(t, embedded("file", 4))
+	req := fileScanRequest(t)
+	writeScannedFile(t, req.CanonicalPath, "notes.txt", "# First\n\nalpha body\n\n# Second\n\nbeta body")
+	runFileScan(t, e, req, FileScanCompleted)
+	waitForFileVectorState(t, e, req, "indexed")
+	original := listScannedFiles(t, e, req)[0]
+	write(t, e, func(tx *sql.Tx) error {
+		return UpsertEntitiesAndEdgesTx(t.Context(), tx, req.Scope.DatasetID, original.DocumentID, original.ContentHash,
+			[]EntityInput{{Name: "Store", Type: "component"}, {Name: "Index", Type: "component"}},
+			[]EdgeInput{{Source: 0, Target: 1, Relationship: "uses", FactText: "index provenance"}})
+	})
+	var plainChunks int
+	must(t, e.store.Reader().QueryRow("SELECT count(*) FROM chunks WHERE document_id=?", original.DocumentID).Scan(&plainChunks))
+	if plainChunks != 1 {
+		t.Fatal(plainChunks)
+	}
+	must(t, os.Rename(filepath.Join(req.CanonicalPath, "notes.txt"), filepath.Join(req.CanonicalPath, "notes.md")))
+	runFileScan(t, e, req, FileScanCompleted)
+	waitForFileVectorState(t, e, req, "indexed")
+	files := listScannedFiles(t, e, req)
+	if len(files) != 1 || files[0].DocumentID != original.DocumentID || files[0].SourcePath != "notes.md" {
+		t.Fatal(files)
+	}
+	var sources int
+	must(t, e.store.Reader().QueryRow("SELECT count(*) FROM edge_sources WHERE document_id=? AND content_hash=?", original.DocumentID, original.ContentHash).Scan(&sources))
+	if sources != 1 {
+		t.Fatal(sources)
+	}
+	rows, err := e.store.Reader().Query(`SELECT c.heading_path FROM chunks_fts JOIN chunks c ON c.id=chunks_fts.rowid
+		WHERE chunks_fts MATCH 'notes' AND c.document_id=? AND c.title='notes.md' ORDER BY c.chunk_index`, original.DocumentID)
+	must(t, err)
+	headings, err := collectRows(rows, func(row *sql.Rows) (string, error) {
+		var heading string
+		err := row.Scan(&heading)
+		return heading, err
+	})
+	must(t, err)
+	if !slices.Equal(headings, []string{"First", "Second"}) {
+		t.Fatal(headings)
+	}
+}
+
+func TestFileSyncStoreVerificationKeepsLocks(t *testing.T) {
+	const probePath = "MEMLANE_TEST_SQLITE_LOCK_PATH"
+	if path := os.Getenv(probePath); path != "" {
+		for _, suffix := range []string{"", "-wal", "-shm"} {
+			f, err := os.Open(path + suffix)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lock := syscall.Flock_t{Type: syscall.F_WRLCK, Whence: 0, Start: 0, Len: 1}
+			err = syscall.FcntlFlock(f.Fd(), syscall.F_GETLK, &lock)
+			f.Close()
+			if err != nil || lock.Type != syscall.F_WRLCK {
+				t.Fatalf("%s lock was released: %+v, %v", suffix, lock, err)
+			}
+		}
+		return
+	}
+
+	path := filepath.Join(t.TempDir(), "database")
+	store, err := OpenStore(t.Context(), path, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	mainInfo, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		info, err := os.Lstat(path + suffix)
+		if err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("%s permissions: %v, %v", suffix, info, err)
+		}
+		f, err := os.OpenFile(path+suffix, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		lock := syscall.Flock_t{Type: syscall.F_WRLCK, Whence: 0, Start: 0, Len: 1}
+		if err := syscall.FcntlFlock(f.Fd(), syscall.F_SETLK, &lock); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := verifySQLiteFiles(path, mainInfo); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestFileSyncStoreVerificationKeepsLocks$")
+	cmd.Env = append(os.Environ(), probePath+"="+path)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("lock probe: %v\n%s", err, output)
+	}
+}
+
+func TestFileSyncStoreRejectsSQLiteSymlinks(t *testing.T) {
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		t.Run("database"+suffix, func(t *testing.T) {
+			dir := t.TempDir()
+			target, path := filepath.Join(dir, "target"), filepath.Join(dir, "database")
+			must(t, os.WriteFile(target, []byte("untouched"), 0o644))
+			must(t, os.Chmod(target, 0o644))
+			must(t, os.Symlink(target, path+suffix))
+			if store, err := OpenStore(t.Context(), path, 1); err == nil {
+				store.Close()
+				t.Fatal("opened a database with a symlink")
+			}
+			info, err := os.Stat(target)
+			must(t, err)
+			data, err := os.ReadFile(target)
+			must(t, err)
+			if info.Mode().Perm() != 0o644 || string(data) != "untouched" {
+				t.Fatalf("symlink target changed: %v %q", info.Mode(), data)
+			}
+		})
 	}
 }
