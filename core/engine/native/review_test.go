@@ -11,7 +11,9 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -88,6 +90,145 @@ func TestAutomaticBackfill(t *testing.T) {
 			}
 			must(t, reopened.Close())
 		})
+	}
+}
+
+func TestRestartReconcilesReadySpaceMismatch(t *testing.T) {
+	for _, reportedDims := range []int{8, 0} {
+		t.Run(fmt.Sprintf("reported_dims=%d", reportedDims), func(t *testing.T) {
+			cfg := Config{StorePath: t.TempDir(), Embedder: embedded("a", 4)}
+			e := openBackfillTest(t, cfg)
+			docs := []string{
+				ingestDoc(t, e, "ds", "first original", nil).DocumentID,
+				ingestDoc(t, e, "ds", "second original", nil).DocumentID,
+			}
+			waitBackfillState(t, e, "ready")
+			assertBackfillHybridHits(t, e, docs)
+			must(t, e.Close())
+
+			modelB := embedded("b", 8)
+			configured := embedded("b", reportedDims)
+			configured.call = func(texts []string) ([][]float32, error) {
+				return modelB.Embed(t.Context(), texts)
+			}
+			cfg.Embedder = configured
+			e = openBackfillTest(t, cfg)
+			// The old space can still be ready while dimensions are being discovered.
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				var model sql.NullString
+				var dims sql.NullInt64
+				var covered int
+				must(t, e.store.Reader().QueryRow(`SELECT b.model,b.dims,count(ce.chunk_id)
+ FROM dataset_embedding_state s LEFT JOIN embedding_spaces b ON b.id=s.active_space_id
+ LEFT JOIN chunks c ON c.dataset_id=s.dataset_id
+ LEFT JOIN chunk_embeddings ce ON ce.space_id=b.id AND ce.chunk_id=c.id AND ce.content_hash=c.content_hash
+ WHERE s.dataset_id='ds' AND s.backfill_state='ready' AND s.building_space_id IS NULL`).Scan(&model, &dims, &covered))
+				if model.String == "b" && dims.Int64 == 8 && covered == len(docs) {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("active model=%v dims=%v covered=%d", model, dims, covered)
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			if old := nearest(t, e, "ds", 4); len(old) != 0 {
+				t.Fatalf("old vectors remain: %v", old)
+			}
+			assertBackfillHybridHits(t, e, docs)
+		})
+	}
+}
+
+func TestDegradedFTSResumeReusesChunksAndRejectsMismatch(t *testing.T) {
+	modelA, modelB := embedded("a", 4), embedded("b", 8)
+	cfg := Config{StorePath: t.TempDir(), Embedder: modelA}
+	e := openBackfillTest(t, cfg)
+	first := ingestDoc(t, e, "ds", "first original", nil)
+	second := ingestDoc(t, e, "ds", "second original", nil)
+	firstID := lexicalIDs(t, e, "ds", "first")[0]
+
+	// Stage the space directly so the manual backfill controls the batch boundaries.
+	var target datasetSpace
+	write(t, e, func(tx *sql.Tx) error {
+		var err error
+		target, err = ensureSpaceTx(t.Context(), tx, "ds", modelB.Info())
+		return err
+	})
+	failing := embedded("b", 8)
+	failing.call = func(texts []string) ([][]float32, error) {
+		if slices.Equal(texts, []string{"first original"}) {
+			return modelB.Embed(t.Context(), texts)
+		}
+		return nil, ErrEmbedderUnavailable
+	}
+	e.embedder = failing
+	expectError(t, e.BackfillDatasetEmbeddings(t.Context(), "ds", 1), ErrEmbedderUnavailable)
+
+	assertPartialSpace := func(e *Engine) {
+		t.Helper()
+		var state, space, hash string
+		must(t, e.store.Reader().QueryRow(`SELECT s.backfill_state,s.building_space_id,ce.content_hash
+ FROM dataset_embedding_state s JOIN chunk_embeddings ce ON ce.space_id=s.building_space_id
+ WHERE s.dataset_id='ds' AND s.active_space_id IS NULL AND ce.chunk_id=?`, firstID).Scan(&state, &space, &hash))
+		if state != "degraded_fts" || space != target.Info.ID || hash != first.ContentHash ||
+			!slices.Equal(nearest(t, e, "ds", 8), []int64{firstID}) {
+			t.Fatalf("partial target state=%q space=%q hash=%q", state, space, hash)
+		}
+	}
+	assertPartialSpace(e)
+	must(t, e.Close())
+
+	e = openBackfillTest(t, cfg)
+	expectError(t, e.BackfillDatasetEmbeddings(t.Context(), "ds", 1), engine.ErrConflict)
+	assertPartialSpace(e)
+	must(t, e.Close())
+
+	var callsMu sync.Mutex
+	var calls []string
+	recording := embedded("b", 8)
+	recording.call = func(texts []string) ([][]float32, error) {
+		callsMu.Lock()
+		calls = append(calls, texts...)
+		callsMu.Unlock()
+		return modelB.Embed(t.Context(), texts)
+	}
+	cfg.Embedder = recording
+	e = openBackfillTest(t, cfg)
+	waitBackfillState(t, e, "ready")
+	callsMu.Lock()
+	embeddedTexts := slices.Clone(calls)
+	callsMu.Unlock()
+	if !slices.Equal(embeddedTexts, []string{"second original"}) {
+		t.Fatalf("resume embedded %q", embeddedTexts)
+	}
+	var active, lastError string
+	var building sql.NullString
+	must(t, e.store.Reader().QueryRow(`SELECT active_space_id,building_space_id,last_error
+ FROM dataset_embedding_state WHERE dataset_id='ds'`).Scan(&active, &building, &lastError))
+	if active != target.Info.ID || building.Valid || lastError != "" {
+		t.Fatalf("promoted target active=%q building=%v last_error=%q", active, building, lastError)
+	}
+	assertBackfillHybridHits(t, e, []string{first.DocumentID, second.DocumentID})
+}
+
+func openBackfillTest(t *testing.T, cfg Config) *Engine {
+	t.Helper()
+	e, err := Open(t.Context(), cfg)
+	must(t, err)
+	t.Cleanup(func() { must(t, e.Close()) })
+	return e
+}
+
+func assertBackfillHybridHits(t *testing.T, e *Engine, docs []string) {
+	t.Helper()
+	result := search(t, e, engine.SearchModeHybrid, "vectoronlyquery", []engine.Scope{{DatasetID: "ds"}}, engine.SearchFilters{})
+	var got []string
+	for _, hit := range result.Hits {
+		got = append(got, hit.DocumentID)
+	}
+	if !slices.Equal(slices.Sorted(slices.Values(got)), slices.Sorted(slices.Values(docs))) {
+		t.Fatalf("vector-only query hits=%v, want %v", got, docs)
 	}
 }
 

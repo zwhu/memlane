@@ -111,11 +111,11 @@ func (e *HTTPEmbedder) Embed(ctx context.Context, texts []string) ([][]float32, 
 			Vector []*float32 `json:"embedding"`
 		} `json:"data"`
 	}
-	responseBody, err := io.ReadAll(io.LimitReader(resp.Body, maxEmbedRespBytes))
+	responseBody, err := io.ReadAll(io.LimitReader(resp.Body, maxEmbedRespBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("%w: read embeddings response: %w", ErrEmbedderUnavailable, err)
 	}
-	if len(responseBody) == maxEmbedRespBytes {
+	if len(responseBody) > maxEmbedRespBytes {
 		return nil, errors.New("embeddings response exceeds size limit")
 	}
 	if err := json.Unmarshal(responseBody, &reply); err != nil {
