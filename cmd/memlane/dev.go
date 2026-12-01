@@ -118,13 +118,11 @@ func runDev(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 }
 
 func stopOwner(ctx context.Context, cfg runtimeConfig) error {
-	if cfg.Engine == "native" {
-		resolved, err := resolveRuntime(cfg)
-		if err != nil {
-			return err
-		}
-		cfg.StoreRoot = resolved.OwnerLockDir
+	resolved, err := resolveRuntime(cfg)
+	if err != nil {
+		return err
 	}
+	cfg.StoreRoot = resolved.OwnerLockDir
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	ownerConfig, err := daemonOwnerConfig(cfg, nil)
@@ -191,17 +189,16 @@ func gatewayReady(ctx context.Context, cfg runtimeConfig) bool {
 }
 
 func startDev(ctx context.Context, cfg runtimeConfig, lockConfig daemon.LockConfig, noUI bool) error {
-	if cfg.Engine == "native" {
-		if err := validateNativeStoreFiles(cfg.ExplicitStore, cfg.Path); err != nil {
+	if original := cfg.localPath(cfg.ExplicitStore); original != "" && original != cfg.StoreRoot {
+		if err := validateNativeStoreFiles(original, cfg.Path); err != nil {
 			return err
 		}
-		if err := ensureNativeStoreRoot(cfg.StoreRoot); err != nil {
-			return err
-		}
-	} else {
-		if err := cfg.validateMigratedStore(); err != nil {
-			return err
-		}
+	}
+	if err := validateNativeStoreFiles(cfg.StoreRoot, cfg.Path); err != nil {
+		return err
+	}
+	if err := ensureNativeStoreRoot(cfg.StoreRoot); err != nil {
+		return err
 	}
 	inspection, err := lockConfig.InspectOwnerReadOnly(cfg.StoreRoot)
 	if err != nil {
@@ -262,11 +259,6 @@ func openDev(cfg runtimeConfig) error {
 }
 
 func launchDetached(cfg runtimeConfig, command string, args ...string) (*exec.Cmd, error) {
-	if cfg.Engine != "native" {
-		if err := cfg.validateMigratedStore(); err != nil {
-			return nil, err
-		}
-	}
 	executable, err := os.Executable()
 	if err != nil {
 		return nil, err

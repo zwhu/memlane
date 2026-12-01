@@ -22,10 +22,10 @@ type runtimeConfig struct {
 	First          *bootstrap.FirstInstallation `json:"first_install"`
 	Root           string                       `json:"official_data"`
 	StoreRoot      string                       `json:"store_root"`
-	OfficialSource string                       `json:"official_source"`
+	GatewayURL     string                       `json:"gateway_url"`
+	ResourcesDir   string                       `json:"resources_dir"`
+	EngineWorkDir  string                       `json:"engine_work_dir"`
 	GraphAssets    string                       `json:"graph_assets"`
-	ServiceCommit  string                       `json:"service_commit"`
-	ServiceURL     string                       `json:"service_url"`
 	CompletionURL  string                       `json:"completion_url"`
 	OwnerTokenFile string                       `json:"token_file"`
 	GenerationFile string                       `json:"generation_file"`
@@ -52,9 +52,9 @@ func (cfg runtimeConfig) firstInstall() bool {
 	}
 	var receipt bootstrap.StoreReceipt
 	return readBoundedJSON(filepath.Join(cfg.Root, "store-identity.json"), &receipt) == nil &&
-		receipt.Schema == 1 && receipt.StorageInitialized && receipt.OwnerID != "" && receipt.KeyID != "" &&
-		receipt.StoreID == cfg.First.StoreID && receipt.SourceCommit == cfg.ServiceCommit &&
-		cfg.OwnerTokenFile == filepath.Join(cfg.Root, "owner.token")
+		receipt.Schema == 1 && receipt.StorageInitialized &&
+		receipt.StoreID == cfg.First.StoreID &&
+		(cfg.OwnerTokenFile == "" || cfg.OwnerTokenFile == filepath.Join(cfg.Root, "owner.token"))
 }
 
 func (s *session) loadPaths() bool {
@@ -85,6 +85,9 @@ func (s *session) loadPaths() bool {
 	s.Environment.ComponentRoot = SanitizeString(s.root, s.HomeDir)
 	switch err := readBoundedJSON(s.configPath, &s.config); {
 	case err == nil:
+		if s.config.StoreRoot != "" {
+			s.config.Root = s.config.StoreRoot
+		}
 		switch {
 		case !s.config.firstInstall():
 			s.Environment.StoreMode = "external_readonly"

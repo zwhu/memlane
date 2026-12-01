@@ -34,15 +34,13 @@ func (s *session) inspectLocal() (bootstrap.EnvironmentOptions, string) {
 			s.block(ExitActionRequired, "daemon_stopped")
 			s.action(confirmation, "start")
 		}
-	case "needs_install":
-		s.block(ExitActionRequired, "components_incomplete")
-		s.HumanSteps = append(s.HumanSteps, `在默认 Python 环境运行 uv pip install "cognee==1.6.7"，然后返回 Memlane。`)
 	case "starting":
 		if s.Command != "start" {
 			s.runtimeBusy("daemon_starting")
 		}
 	default:
 		s.block(ExitNeedsReview, "runtime_unavailable")
+		s.HumanSteps = append(s.HumanSteps, "Memlane 原生运行时尚未就绪。")
 	}
 	if status.Detail != "" {
 		s.HumanSteps = append(s.HumanSteps, SanitizeString(status.Detail, s.HomeDir))

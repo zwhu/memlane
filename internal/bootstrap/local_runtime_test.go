@@ -7,213 +7,184 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
-
-	"github.com/zwhu/memlane"
-	"github.com/zwhu/memlane/internal/supervisor"
+	"testing/fstest"
+	"time"
 )
 
-func TestLocalRuntimeAcceptsCogneePythonRange(t *testing.T) {
-	for _, version := range []string{"3.10.0", "3.11.6", "3.12.12", "3.13.0", "3.14.1"} {
-		if !supportedLocalPython(version) {
-			t.Errorf("rejected Cognee-supported Python %s", version)
-		}
-	}
-	for _, version := range []string{"3.9.21", "3.15.0", "4.10.0", "3.12", "invalid"} {
-		if supportedLocalPython(version) {
-			t.Errorf("accepted unsupported Python %s", version)
-		}
+func nativeTestAssets() fstest.MapFS {
+	return fstest.MapFS{
+		"engine/agents/pi/memlane.ts":        {Data: []byte("export {}")},
+		"engine/prompts/native.txt":          {Data: []byte("native prompt")},
+		"web/official-graph/dist/index.html": {Data: []byte("<title>Graph</title>")},
 	}
 }
 
-func TestLocalSourceStagingVerifiesArchiveAndPreservesExistingTree(t *testing.T) {
-	archive, _, digest := sourceFixture(t)
-	root, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
+func TestPrepareAndOpenNativeLocalRuntime(t *testing.T) {
+	requireRuntimeOwnerTestSupport(t)
+	if runtime.GOOS != "darwin" {
+		t.Skip("local runtime is macOS only")
 	}
-	root = filepath.Join(root, "components")
-	if err := os.Mkdir(root, 0700); err != nil {
-		t.Fatal(err)
-	}
-	env := &environment{
-		Options: EnvironmentOptions{Root: root},
-		source:  SourceSpec{Commit: "fixed", SHA256: digest, Packages: []string{"cognee"}},
-	}
-	ctx := context.Background()
-	destination := filepath.Join(root, "source-component")
-	req := Requirement{ID: "cognee-source", Destination: destination}
-	bad := filepath.Join(root, "corrupt.tar.gz")
-	if err := os.WriteFile(bad, []byte("damaged"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := stageLocalSource(ctx, env, req, bad); err == nil {
-		t.Fatal("unverified bundled archive accepted")
-	}
-	if _, err := os.Stat(destination); !os.IsNotExist(err) {
-		t.Fatalf("failed staging published component: %v", err)
-	}
-	source, staged, err := stageLocalSource(ctx, env, req, archive)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := VerifySource(staged, source, digest, []string{"cognee"}); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := stageLocalSource(ctx, env, req, filepath.Join(root, "missing-bundle")); err != nil {
-		t.Fatalf("valid staged source should be reusable: %v", err)
-	}
-	location := filepath.Join(source, "cognee", "__init__.py")
-	if err := os.WriteFile(location, []byte("# preserve modified tree"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := stageLocalSource(ctx, env, req, archive); err == nil {
-		t.Fatal("existing dirty tree accepted")
-	}
-	if got, err := os.ReadFile(location); err != nil || string(got) != "# preserve modified tree" {
-		t.Fatalf("existing tree was replaced: %q, %v", got, err)
-	}
-}
-
-func TestInspectLocalRuntimeReportsMissingBundleAndPythonWithoutWrites(t *testing.T) {
-	root, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	components := filepath.Join(root, "components")
+	root := privateTestRoot(t)
 	config := filepath.Join(root, "runtime.json")
-	executable := filepath.Join(root, "Memlane.app", "Contents", "MacOS", "Memlane")
-	status, err := InspectLocalRuntime(context.Background(), config, executable, memlane.RuntimeAssets, EnvironmentOptions{
-		Root: components, Python: filepath.Join(root, "missing-python"),
-	})
-	if err != nil || status.State != "error" {
-		t.Fatalf("state=%+v err=%v", status, err)
+	components := filepath.Join(root, "components")
+	assets := nativeTestAssets()
+	opts := EnvironmentOptions{Root: components, Python: "/missing/python", UV: "/missing/uv", ModelCache: "/missing/models"}
+	status, err := InspectLocalRuntime(t.Context(), config, "", assets, opts)
+	if err != nil || status.State != "stopped" || status.Detail != "" || len(status.Plan.Items) != 1 ||
+		status.Plan.Items[0].Requirement.ID != "native-engine" || status.Plan.Items[0].Observation.Status != Available {
+		t.Fatalf("inspect = %+v, %v", status, err)
 	}
-	reported := map[string]Status{}
-	for _, item := range status.Plan.Items {
-		reported[item.Requirement.ID] = item.Observation.Status
+	if _, err := os.Stat(components); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("inspect wrote components: %v", err)
 	}
-	for _, id := range []string{"python", "runtime", "cognee-source", "embedding"} {
-		if reported[id] != Missing {
-			t.Errorf("missing %s should be reported, observed %q", id, reported[id])
-		}
+	prepared, err := PrepareLocalRuntime(t.Context(), config, "", assets, opts)
+	if err != nil || prepared.StoreRoot != filepath.Join(root, "library") || prepared.Python != "" {
+		t.Fatalf("prepare = %+v, %v", prepared, err)
 	}
-	for _, path := range []string{components, config, filepath.Join(root, "library")} {
-		if _, err := os.Stat(path); !os.IsNotExist(err) {
-			t.Errorf("inspection wrote to %s: %v", path, err)
-		}
-	}
-}
-
-func TestDefaultLocalPythonFindsHomeVenvFromFinder(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("VIRTUAL_ENV", "")
-	t.Setenv("CONDA_PREFIX", "")
-	t.Setenv("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-	t.Chdir(t.TempDir())
-	python := filepath.Join(home, ".venv", "bin", "python")
-	if err := os.MkdirAll(filepath.Dir(python), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(python, []byte("#!/bin/sh"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if got := defaultLocalPython(); got != python {
-		t.Fatalf("Finder-style launch picked %q, want %q", got, python)
-	}
-}
-
-func TestLocalModelStagingVerifiesFilesAndCreatesOfflineRefs(t *testing.T) {
-	bundle, spec := modelFixture(t)
-	env := &environment{Options: EnvironmentOptions{Root: privateTestRoot(t)}, model: spec}
-	destination := filepath.Join(env.Options.Root, "embedding-fixture")
-	got, err := stageLocalModel(t.Context(), env, destination, bundle)
-	if err != nil || got != destination {
-		t.Fatalf("stage model=%q err=%v", got, err)
-	}
-	if err := VerifyModelFiles(t.Context(), got, spec); err != nil {
-		t.Fatal(err)
-	}
-	repo := spec.Repositories[0]
-	snapshot := modelSnapshot(got, repo)
-	ref := filepath.Join(filepath.Dir(filepath.Dir(snapshot)), "refs", "main")
-	if data, err := os.ReadFile(ref); err != nil || string(data) != repo.Revision {
-		t.Fatalf("offline model ref=%q err=%v", data, err)
-	}
-	if _, err := stageLocalModel(t.Context(), env, destination, "/missing"); err != nil {
-		t.Fatalf("verified local model did not get reused: %v", err)
-	}
-}
-
-func TestDefaultLocalPythonUsesPATHWhenNoVenv(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	t.Setenv("VIRTUAL_ENV", "")
-	t.Setenv("CONDA_PREFIX", "")
-	t.Chdir(t.TempDir())
-	bin := t.TempDir()
-	t.Setenv("PATH", bin)
-	python := filepath.Join(bin, "python3")
-	if err := os.WriteFile(python, []byte("#!/bin/sh"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if got := defaultLocalPython(); got != python {
-		t.Fatalf("default launch picked %q, want PATH interpreter %q", got, python)
-	}
-}
-
-func TestReplaceStoppedRuntimePythonPreservesConfigAndRespectsOwner(t *testing.T) {
-	prepared := newReadOnlyRuntimeFixture(t)
-	raw, err := os.ReadFile(prepared.ConfigPath)
+	data, err := os.ReadFile(config)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var doc map[string]any
-	if err := json.Unmarshal(raw, &doc); err != nil {
+	if err := json.Unmarshal(data, &doc); err != nil {
 		t.Fatal(err)
 	}
-	doc["additional_config"] = map[string]any{"selection": "keep"}
-	writeBootstrapTestJSON(t, prepared.ConfigPath, doc)
-	config, err := loadFirstRuntimeConfig(prepared.ConfigPath)
+	if doc["engine"] != "native" || doc["store_root"] != prepared.StoreRoot ||
+		doc["resources_dir"] != prepared.Resources || doc["gateway_url"] == "" || doc["gateway_url"] != doc["completion_url"] {
+		t.Fatalf("unexpected runtime configuration: %v", doc)
+	}
+	for _, name := range []string{"python", "official_source", "official_archive", "service_environment_file", "service_url", "engine_url"} {
+		if _, present := doc[name]; present {
+			t.Fatalf("runtime configuration contains %s", name)
+		}
+	}
+	for _, name := range []string{"owner.token", "completion.token", "management.token"} {
+		file := filepath.Join(prepared.StoreRoot, name)
+		if err := validatePrivateToken(file); err != nil {
+			t.Fatalf("invalid %s: %v", name, err)
+		}
+	}
+	opened, err := OpenLocalRuntime(config, "")
+	if err != nil || opened.StoreRoot != prepared.StoreRoot || opened.Resources != prepared.Resources || opened.Python != "" {
+		t.Fatalf("open = %+v, %v", opened, err)
+	}
+	upgrades := nativeTestAssets()
+	upgrades["engine/prompts/native.txt"].Data = []byte("updated native prompt")
+	staged, err := PrepareLocalRuntimeForUpgrade(t.Context(), config, "", upgrades, opts)
+	if err != nil || staged.StoreRoot != prepared.StoreRoot || staged.Resources == prepared.Resources {
+		t.Fatalf("upgrade = %+v, %v", staged, err)
+	}
+	if after, err := os.ReadFile(config); err != nil || !bytes.Equal(data, after) {
+		t.Fatalf("upgrade staging changed binding: %v", err)
+	}
+	refreshed, err := PrepareLocalRuntime(t.Context(), config, "", upgrades, opts)
+	if err != nil || refreshed.Resources != staged.Resources {
+		t.Fatalf("refresh = %+v, %v", refreshed, err)
+	}
+	binding, err := loadFirstRuntimeConfig(config)
+	if err != nil || binding.ResourcesDir != staged.Resources {
+		t.Fatalf("daemon resource binding = %q, %v", binding.ResourcesDir, err)
+	}
+
+}
+
+func TestStartLocalRuntimeUsesNativeHealthAndReusesOwner(t *testing.T) {
+	requireRuntimeOwnerTestSupport(t)
+	if runtime.GOOS != "darwin" {
+		t.Skip("local runtime is macOS only")
+	}
+	fix, prepared := newSyntheticFirstRuntimeFixture(t, "launcher_native", nil)
+	cfg, err := loadFirstRuntimeConfig(fix.configPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	owner, err := supervisor.AcquireOwner(prepared.StoreRoot)
-	if err != nil {
+	cfg.Root, cfg.StoreRoot = "", fix.storeRoot
+	cfg.Engine, cfg.ServiceURL, cfg.TokenFile = "native", "", ""
+	cfg.GatewayURL, cfg.CompletionURL = cfg.Control.URL, cfg.Control.URL
+	writeBootstrapTestJSON(t, fix.configPath, cfg)
+	assets := nativeTestAssets()
+	opts := EnvironmentOptions{Root: filepath.Join(fix.parent, "components")}
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
+	t.Cleanup(func() {
+		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := ShutdownExternalRuntime(cleanup, fix.configPath); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := StartLocalRuntime(ctx, fix.configPath, prepared.Executable, assets, opts); err != nil {
 		t.Fatal(err)
 	}
-	python := filepath.Join(prepared.HostHome, "new", "python")
-	replaceErr := replaceStoppedRuntimePython(prepared.ConfigPath, config, python)
-	if err := owner.Release(); err != nil {
+	first, err := InspectOwnerRuntimeStatus(ctx, fix.configPath, opts.Root, assets)
+	if err != nil || first.State != "ready" || first.RunningRuntimeHash == "" {
+		t.Fatalf("native owner = %+v, %v", first, err)
+	}
+	if err := StartLocalRuntime(ctx, fix.configPath, prepared.Executable, assets, opts); err != nil {
 		t.Fatal(err)
 	}
-	if replaceErr == nil {
-		t.Fatal("changed Python while an owner had the store locked")
-	}
-	if err := replaceStoppedRuntimePython(prepared.ConfigPath, config, python); err != nil {
-		t.Fatal(err)
-	}
-	if err := replaceStoppedRuntimePython(prepared.ConfigPath, config, python); err != nil {
-		t.Fatalf("identical replacement was not idempotent: %v", err)
-	}
-	replaced, err := loadFirstRuntimeConfig(prepared.ConfigPath)
-	if err != nil || replaced.Python != python || replaced.receipt != config.receipt {
-		t.Fatalf("runtime identity changed: %v", err)
-	}
-	raw, err = os.ReadFile(prepared.ConfigPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var current map[string]any
-	if err := json.Unmarshal(raw, &current); err != nil {
-		t.Fatal(err)
-	}
-	additional, ok := current["additional_config"].(map[string]any)
-	if !ok || additional["selection"] != "keep" {
-		t.Fatal("replacement dropped existing configuration")
+	second, err := InspectOwnerRuntimeStatus(ctx, fix.configPath, opts.Root, assets)
+	if err != nil || second.OwnerFingerprint != first.OwnerFingerprint {
+		t.Fatalf("start did not reuse owner: %+v, %v", second, err)
 	}
 }
 
+func TestInitializeNativeStoreReusesIdentityAndToken(t *testing.T) {
+	parent := privateTestRoot(t)
+	env := environment{Options: EnvironmentOptions{Root: filepath.Join(parent, "components")},
+		plan: Plan{Items: []Item{{Observation: Observation{Status: Available}}}},
+	}
+	root := filepath.Join(parent, "library")
+	first, err := env.InitializeStore(t.Context(), root, nativeTestAssets())
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := readFirstRuntimeSecretFile(first.TokenFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := env.InitializeStore(t.Context(), root, nativeTestAssets())
+	if err != nil || first != second || second.Receipt.SourceCommit != "native" ||
+		second.Receipt.OwnerID != "native-local" || second.Receipt.KeyID != "native-local" || !second.Receipt.StorageInitialized {
+		t.Fatalf("native receipt changed on retry: %+v, %v", second, err)
+	}
+	if again, err := readFirstRuntimeSecretFile(second.TokenFile); err != nil || !bytes.Equal(again, token) {
+		t.Fatalf("owner token changed on retry: %v", err)
+	}
+}
+
+func TestInitializeNativeStoreRejectsLegacyLocations(t *testing.T) {
+	home := privateTestRoot(t)
+	t.Setenv("HOME", home)
+	env := environment{Options: EnvironmentOptions{Root: filepath.Join(home, "components")},
+		plan: Plan{Items: []Item{{Observation: Observation{Status: Available}}}},
+	}
+	legacy := filepath.Join(home, ".memlane", "library")
+	if _, err := env.InitializeStore(t.Context(), legacy, nativeTestAssets()); err == nil {
+		t.Fatal("native initialization accepted the legacy default library")
+	}
+	for _, marker := range []string{"cognee_db", "cache.db", "system/databases/cognee_db", "cognee.lancedb", "cognee_graph_kuzu"} {
+		root := privateTestRoot(t)
+		path := filepath.Join(root, marker)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("legacy"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := env.InitializeStore(t.Context(), root, nativeTestAssets()); err == nil {
+			t.Fatalf("native initialization accepted legacy marker %s", marker)
+		}
+		if got, err := os.ReadFile(path); err != nil || string(got) != "legacy" {
+			t.Fatalf("legacy marker %s changed: %q, %v", marker, got, err)
+		}
+		if _, err := os.Stat(filepath.Join(root, ".memlane-first-store.json")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("legacy library claimed: %v", err)
+		}
+	}
+}
 func TestColdRuntimePreparationRecognizesPeerBindingWithoutReinitializing(t *testing.T) {
 	prepared := newReadOnlyRuntimeFixture(t)
 	cfg, err := loadFirstRuntimeConfig(prepared.ConfigPath)
@@ -221,11 +192,6 @@ func TestColdRuntimePreparationRecognizesPeerBindingWithoutReinitializing(t *tes
 		t.Fatal(err)
 	}
 	cfg.GenerationFile = filepath.Join(cfg.Root, "generation.json")
-	model := ModelSpec{Schema: 1, Model: "fixed-model"}
-	writeBootstrapTestJSON(t, filepath.Join(cfg.Root, "first-install-input.json"), firstStoreInput{
-		StoreIdentity: StoreIdentity{Schema: 1, StoreID: cfg.First.StoreID, SourceCommit: cfg.Commit, ModelDigest: model.Digest()},
-		Root:          cfg.Root, Source: filepath.Join(cfg.Root, "source"), Archive: filepath.Join(cfg.Root, "service.tar.gz"), ModelCache: filepath.Join(cfg.Root, "models"),
-	})
 	if err := os.Remove(prepared.ConfigPath); err != nil {
 		t.Fatal(err)
 	}
@@ -235,9 +201,7 @@ func TestColdRuntimePreparationRecognizesPeerBindingWithoutReinitializing(t *tes
 	}
 	env := environment{
 		Options:          EnvironmentOptions{Root: filepath.Join(prepared.HostHome, "components")},
-		source:           SourceSpec{Commit: cfg.Commit},
 		prospectiveStore: prospective,
-		model:            model,
 	}
 	// The second caller observed absence. The first caller publishes the
 	// complete binding before either of the second caller's rechecks runs.

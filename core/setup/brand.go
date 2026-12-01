@@ -18,7 +18,7 @@ func MemlaneBrand() aiinstaller.AppBrand {
 }
 
 func ComponentIDs() []string {
-	return []string{"uv", "python", "runtime", "cognee-source", "embedding"}
+	return []string{"native-engine"}
 }
 
 func Diagnostics(input aiinstaller.DiagnosticInput) (report, prompt string, err error) {

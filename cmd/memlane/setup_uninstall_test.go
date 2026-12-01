@@ -8,6 +8,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/zwhu/memlane/internal/bootstrap"
+	"github.com/zwhu/memlane/internal/setupcli"
 )
 
 func TestUninstallReportsRetainedHooks(t *testing.T) {
@@ -80,7 +83,11 @@ func TestUninstallPreviewResolvesUninitializedDefaultStoreReadOnly(t *testing.T)
 		StoreRoot string `json:"store_root"`
 	}
 	require(t, json.Unmarshal(stdout.Bytes(), &result))
-	if want := "~/.memlane/library"; result.StoreRoot != want {
+	config, err := bootstrap.DefaultRuntimeConfig()
+	require(t, err)
+	root, err := bootstrap.ProspectiveStoreRoot(config)
+	require(t, err)
+	if want := setupcli.SanitizeString(root, home); result.StoreRoot != want {
 		t.Fatalf("preserved library = %q, want %q", result.StoreRoot, want)
 	}
 	if _, err := os.Stat(filepath.Join(home, ".memlane")); !errors.Is(err, os.ErrNotExist) {

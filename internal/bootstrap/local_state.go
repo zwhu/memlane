@@ -44,12 +44,18 @@ type Selections struct {
 	SelectedAgents           []string `json:"selected_agents,omitempty"`
 	Schema                   int      `json:"schema"`
 	Binding                  string   `json:"binding"`
-	Python                   string   `json:"python"`
-	UV                       string   `json:"uv"`
-	Source                   string   `json:"source"`
-	Archive                  string   `json:"archive"`
-	ModelCache               string   `json:"model_cache"`
-	Plugin                   string   `json:"plugin"`
+	// Deprecated: ignored by Go-native runtime; retained temporarily for Slice B3 frontend migration.
+	Python string `json:"python"`
+	// Deprecated: ignored by Go-native runtime; retained temporarily for Slice B3 frontend migration.
+	UV string `json:"uv"`
+	// Deprecated: ignored by Go-native runtime; retained temporarily for Slice B3 frontend migration.
+	Source string `json:"source"`
+	// Deprecated: ignored by Go-native runtime; retained temporarily for Slice B3 frontend migration.
+	Archive string `json:"archive"`
+	// Deprecated: ignored by Go-native runtime; retained temporarily for Slice B3 frontend migration.
+	ModelCache string `json:"model_cache"`
+	// Deprecated: ignored by Go-native runtime; retained temporarily for Slice B3 frontend migration.
+	Plugin string `json:"plugin"`
 }
 
 func selectionBinding(configPath string) string {

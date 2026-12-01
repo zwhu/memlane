@@ -74,19 +74,19 @@ func newFixture(t *testing.T) *fixture {
 	f := &fixture{
 		t: t, base: base, root: filepath.Join(base, "components"), config: filepath.Join(base, "runtime.json"),
 		store: filepath.Join(base, "library"), revision: 9,
-		assets: fstest.MapFS{"engines/cognee/runner.py": {Data: []byte("runtime")}},
+		assets: fstest.MapFS{"engine/prompts/runtime.txt": {Data: []byte("runtime")}},
 	}
 	const origin = "http://127.0.0.1:12345"
 	f.doc = runtimeConfig{
-		First: &bootstrap.FirstInstallation{Schema: 1, StoreID: strings.Repeat("a", 32), Setup: true},
-		Root:  f.store, ServiceCommit: "test-commit", ServiceURL: "http://127.0.0.1:12346",
+		First:     &bootstrap.FirstInstallation{Schema: 1, StoreID: strings.Repeat("a", 32), Setup: true},
+		StoreRoot: f.store, GatewayURL: origin,
 		OwnerTokenFile: filepath.Join(f.store, "owner.token"), GenerationFile: filepath.Join(f.store, "generation.json"),
 		Control: controlplane.Config{URL: origin, PluginDir: filepath.Join(base, "legacy"), ManagementTokenFile: filepath.Join(f.store, "management.token")},
 	}
 	f.ops = controlplane.OperationsDir(f.doc.GenerationFile, f.doc.Control.ManagementTokenFile)
 	f.writeConfig()
 	writeJSON(t, filepath.Join(f.store, "store-identity.json"), bootstrap.StoreReceipt{
-		Schema: 1, StoreID: f.doc.First.StoreID, OwnerID: "owner", KeyID: "key", SourceCommit: f.doc.ServiceCommit, StorageInitialized: true,
+		Schema: 1, StoreID: f.doc.First.StoreID, OwnerID: "owner", KeyID: "key", SourceCommit: "native", StorageInitialized: true,
 	})
 	writeFile(t, f.doc.Control.ManagementTokenFile, []byte(testToken))
 	hash, err := bootstrap.BundledRuntimeHash(f.assets)
@@ -98,7 +98,7 @@ func newFixture(t *testing.T) *fixture {
 		OwnerPhase: "ready", OwnerFingerprint: testFingerprint, RunningRuntimeHash: hash,
 	}
 	f.plan = bootstrap.Plan{Items: []bootstrap.Item{
-		{Requirement: bootstrap.Requirement{ID: "runtime", DownloadBytes: 100}, Observation: bootstrap.Observation{Status: bootstrap.Available}},
+		{Requirement: bootstrap.Requirement{ID: "native-engine"}, Observation: bootstrap.Observation{Status: bootstrap.Available}},
 	}}
 	f.row = controlplane.AgentConnection{ID: testInstance, Kind: testAgent, Detected: true, Status: "prepared"}
 	f.r = Runner{
@@ -121,7 +121,7 @@ func newFixture(t *testing.T) *fixture {
 			var detail string
 			for _, item := range f.plan.Items {
 				if item.Observation.Status != bootstrap.Available {
-					state = "needs_install"
+					state = "error"
 					detail = item.Observation.Reason
 					break
 				}
@@ -281,7 +281,7 @@ func TestDispatchAllowlistAndExitCodes(t *testing.T) {
 	}
 	for _, args := range [][]string{
 		{"--cli"}, {"--cli", "unknown"}, {"--cli", "-AppleLanguages"}, {"doctor", "--unknown"}, {"doctor", "garbage"},
-		{"--cli", "install", "--plan"}, {"--cli", "__install-worker"}, {"start", "--plan"}, {"start", "--config", "relative"},
+		{"--cli", "install", "--plan"}, {"--cli", "__install-worker"}, {"start", "--plan"}, {"start", "--python", "/usr/bin/python3"}, {"start", "--config", "relative"},
 		{"repair", "bogus"}, {"repair"}, {"repair", "stale-owner", "stale-daemon"}, {"repair", "pending-ops", "--apply"},
 		{"connect", "--agent", "bogus"}, {"connect"}, {"connect", "--agent", "pi", "--phase", "bogus"},
 		{"connect", "--agent", "pi", "--phase", "select-env", "--apply"}, {"connect", "--agent", "pi", "--apply"},
@@ -548,17 +548,6 @@ func TestDoctorAndRepairUpgradeDryRunApply(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
 
-	// Seed legacy .pyc inside managed Cognee source dir + one retired runtime dir.
-	cogneeDir := filepath.Join(f.root, "service-test")
-	if err := os.MkdirAll(filepath.Join(cogneeDir, "cognee", "__pycache__"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(cogneeDir, "cognee", "__init__.py"), []byte("# ok\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(cogneeDir, "cognee", "__pycache__", "a.pyc"), []byte("pyc"), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	retiredDir := filepath.Join(f.root, "installation", "runtime-aaaaaaaaaaaaaaaa")
 	if err := os.MkdirAll(retiredDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -569,7 +558,7 @@ func TestDoctorAndRepairUpgradeDryRunApply(t *testing.T) {
 	if !hasBlocker(doc, "legacy_upgrade_artifacts_present") {
 		t.Fatalf("expected legacy_upgrade_artifacts_present blocker, got %+v", doc.Blockers)
 	}
-	if doc.Artifacts.UpgradeCleanup == nil || doc.Artifacts.UpgradeCleanup.LegacyPycCount != 1 || len(doc.Artifacts.UpgradeCleanup.RetiredRuntimeDirs) != 1 {
+	if doc.Artifacts.UpgradeCleanup == nil || doc.Artifacts.UpgradeCleanup.LegacyPycCount != 0 || len(doc.Artifacts.UpgradeCleanup.RetiredRuntimeDirs) != 1 {
 		t.Fatalf("unexpected doctor upgrade summary: %+v", doc.Artifacts.UpgradeCleanup)
 	}
 
@@ -582,7 +571,7 @@ func TestDoctorAndRepairUpgradeDryRunApply(t *testing.T) {
 		t.Fatalf("expected manifest lists in dry-run output: %+v", dry.Artifacts.UpgradeCleanup)
 	}
 	rawJSON, _ := json.Marshal(dry)
-	if strings.Contains(string(rawJSON), cogneeDir) || strings.Contains(string(rawJSON), retiredDir) {
+	if strings.Contains(string(rawJSON), retiredDir) {
 		t.Fatalf("upgrade cleanup preview leaked full local path: %s", rawJSON)
 	}
 
@@ -594,7 +583,7 @@ func TestDoctorAndRepairUpgradeDryRunApply(t *testing.T) {
 
 	// 4. Matching SHA applies cleanly and clears artifacts.
 	applied := f.command(ExitOK, "repair", "upgrade", "--apply", "--reviewed-sha", dry.Artifacts.ReviewedSHA)
-	if applied.Artifacts.UpgradeCleanup == nil || !applied.Artifacts.UpgradeCleanup.Applied || applied.Artifacts.UpgradeCleanup.RemovedPycCount != 1 || len(applied.Artifacts.UpgradeCleanup.RemovedRuntimeDirs) != 1 {
+	if applied.Artifacts.UpgradeCleanup == nil || !applied.Artifacts.UpgradeCleanup.Applied || applied.Artifacts.UpgradeCleanup.RemovedPycCount != 0 || len(applied.Artifacts.UpgradeCleanup.RemovedRuntimeDirs) != 1 {
 		t.Fatalf("unexpected apply summary: %+v", applied.Artifacts.UpgradeCleanup)
 	}
 	if _, err := os.Stat(retiredDir); !os.IsNotExist(err) {

@@ -1,7 +1,6 @@
 package bootstrap
 
 import (
-	"runtime"
 	"testing/fstest"
 
 	"bytes"
@@ -364,7 +363,7 @@ func TestFirstRuntimeHelperProcess(t *testing.T) {
 		}
 	}
 
-	// Launcher modes: emulate engines/cognee/runner.py or first_install_runtime.py activation contract.
+	// Launcher modes exercise the daemon lifecycle and activation contract.
 	storeRoot := os.Getenv("MEMLANE_BOOTSTRAP_STORE")
 	configPath := os.Getenv("MEMLANE_BOOTSTRAP_CONFIG")
 	serviceAddr := os.Getenv("MEMLANE_BOOTSTRAP_SERVICE_ADDR")
@@ -446,6 +445,15 @@ func TestFirstRuntimeHelperProcess(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]string{"id": "synthetic-owner"})
 	})
 	ctlMux := http.NewServeMux()
+	if mode == "launcher_native" {
+		ctlMux.HandleFunc("/api/health", func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") != "Bearer synthetic-management-token" {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"gateway_ok": true, "engine_ok": true, "owner_pid": os.Getpid()})
+		})
+	}
 	ctlMux.HandleFunc("/v1/projects", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer synthetic-management-token" {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -627,7 +635,7 @@ func newSyntheticFirstRuntimeFixture(t *testing.T, mode string, extraEnv map[str
 		t.Fatal(err)
 	}
 	configPath := filepath.Join(parent, "runtime.json")
-	wrapperPath := filepath.Join(parent, "fake-python.sh")
+	wrapperPath := filepath.Join(parent, "daemon-launcher.sh")
 
 	var envLines strings.Builder
 	envLines.WriteString("export MEMLANE_BOOTSTRAP_HELPER=1\n")
@@ -646,7 +654,6 @@ func newSyntheticFirstRuntimeFixture(t *testing.T, mode string, extraEnv map[str
 		"first_install":   FirstInstallation{Schema: 1, StoreID: storeID, Setup: true},
 		"official_data":   storeRoot,
 		"service_commit":  "fixed",
-		"python":          wrapperPath,
 		"token_file":      ownerToken,
 		"service_url":     serviceOrigin,
 		"generation_file": filepath.Join(storeRoot, "generation.json"),
@@ -677,7 +684,6 @@ func newSyntheticFirstRuntimeFixture(t *testing.T, mode string, extraEnv map[str
 		ConfigPath: configPath,
 		StoreRoot:  storeRoot,
 		Resources:  resourcesDir,
-		Python:     wrapperPath,
 		Executable: wrapperPath,
 		HostHome:   hostHome,
 	}
@@ -1594,11 +1600,11 @@ func newReadOnlyRuntimeFixture(t *testing.T) FirstRuntime {
 		Schema: 1, StoreID: storeID, SourceCommit: "fixed", OwnerID: "owner", KeyID: "key", StorageInitialized: true,
 	})
 	writeBootstrapTestJSON(t, configPath, firstRuntimeConfig{
-		Root: store, Commit: "fixed", Python: "/bin/sh", TokenFile: filepath.Join(store, "owner.token"),
+		StoreRoot: store, Engine: "native", TokenFile: filepath.Join(store, "owner.token"),
 		First: &FirstInstallation{Schema: 1, StoreID: storeID, Setup: true},
 	})
 	return FirstRuntime{
-		ConfigPath: configPath, StoreRoot: store, Resources: home, Python: "/bin/sh", HostHome: home,
+		ConfigPath: configPath, StoreRoot: store, Resources: home, HostHome: home,
 		Executable: filepath.Join(home, "nonexistent-launcher"),
 	}
 }
@@ -1607,24 +1613,19 @@ func newRuntimePreparationFixture(t *testing.T) (FirstRuntime, *environment, fst
 	t.Helper()
 	prepared := newReadOnlyRuntimeFixture(t)
 	root := filepath.Join(prepared.HostHome, "components")
-	python := "/bin/sh"
 	config, err := loadFirstRuntimeConfig(prepared.ConfigPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	config.Python = python
 	config.GenerationFile = filepath.Join(prepared.StoreRoot, "generation.json")
-	prepared.Python = python
 	writeBootstrapTestJSON(t, prepared.ConfigPath, config)
 
-	writeFirstStoreInputFixture(t, prepared, config)
 	env := environment{
-		Options: EnvironmentOptions{Root: root, ProtectedStore: prepared.StoreRoot, Python: python},
-		source: SourceSpec{Commit: config.Commit},
-		plan: Plan{Items: []Item{{Observation: Observation{Status: Available}}}},
+		Options: EnvironmentOptions{Root: root, ProtectedStore: prepared.StoreRoot},
+		plan:    Plan{Items: []Item{{Observation: Observation{Status: Available}}}},
 	}
 	assets := fstest.MapFS{
-		"engines/cognee/runner.py": {Data: []byte("# upgraded runtime")},
+		"engine/prompts/runtime.txt": {Data: []byte("# upgraded runtime")},
 	}
 	return prepared, &env, assets
 }
@@ -1645,7 +1646,7 @@ func TestPrepareFirstRuntimeForUpgradePreservesConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got.Resources != filepath.Join(env.Installer().Root, "runtime-"+hash) || !verifyPreparedRuntimeResources(got.Resources, assets) ||
-		got.ConfigPath != prepared.ConfigPath || got.StoreRoot != prepared.StoreRoot || got.Python != prepared.Python || got.HostHome == "" || !got.Plan.Complete() {
+		got.ConfigPath != prepared.ConfigPath || got.StoreRoot != prepared.StoreRoot || got.HostHome == "" || !got.Plan.Complete() {
 		t.Fatalf("unexpected upgrade preparation: %+v", got)
 	}
 	assertConfig := func(t *testing.T) {
@@ -1665,12 +1666,12 @@ func TestPrepareFirstRuntimeForUpgradePreservesConfig(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	t.Run("missing inputs", func(t *testing.T) {
-		if err := os.Remove(filepath.Join(prepared.StoreRoot, "first-install-input.json")); err != nil {
+	t.Run("missing store identity", func(t *testing.T) {
+		if err := os.Remove(filepath.Join(prepared.StoreRoot, "store-identity.json")); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := env.PrepareFirstRuntimeForUpgrade(t.Context(), prepared.ConfigPath, assets); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("upgrade accepted a store without its inputs: %v", err)
+			t.Fatalf("upgrade accepted a store without its identity: %v", err)
 		}
 		assertConfig(t)
 	})
@@ -1685,7 +1686,7 @@ func TestPrepareFirstRuntimeForUpgradePreservesConfig(t *testing.T) {
 func TestInspectOwnerRuntimeStatusReadOnly(t *testing.T) {
 	t.Parallel()
 	prepared := newReadOnlyRuntimeFixture(t)
-	assets := fstest.MapFS{"engines/cognee/runner.py": {Data: []byte("new runtime")}}
+	assets := fstest.MapFS{"engine/prompts/runtime.txt": {Data: []byte("new runtime")}}
 	config, err := loadFirstRuntimeConfig(prepared.ConfigPath)
 	if err != nil {
 		t.Fatal(err)
@@ -1737,7 +1738,7 @@ func TestInspectOwnerRuntimeStatusFiltersUpgradeReceipt(t *testing.T) {
 	if err := prepareInstallationDir(filepath.Dir(path)); err != nil {
 		t.Fatal(err)
 	}
-	assets := fstest.MapFS{"engines/cognee/runner.py": {Data: []byte("new runtime")}}
+	assets := fstest.MapFS{"engine/prompts/runtime.txt": {Data: []byte("new runtime")}}
 	hash, err := BundledRuntimeHash(assets)
 	if err != nil {
 		t.Fatal(err)
@@ -1774,7 +1775,7 @@ func TestInspectOwnerRuntimeStatusSurvivesCorruptUpgradeReceipt(t *testing.T) {
 	t.Parallel()
 	const token = "sk-upgrade-receipt-fixture"
 	const oldHash = "1111111111111111"
-	assets := fstest.MapFS{"engines/cognee/runner.py": {Data: []byte("new runtime")}}
+	assets := fstest.MapFS{"engine/prompts/runtime.txt": {Data: []byte("new runtime")}}
 	for _, mode := range []string{"corrupt JSON", "symlink"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
@@ -1853,105 +1854,29 @@ func TestInspectOwnerRuntimeStatusSurvivesCorruptUpgradeReceipt(t *testing.T) {
 	}
 }
 
-func TestInspectOwnerRuntimeStatusLiveBeta2Argv(t *testing.T) {
-	t.Parallel()
-	if runtime.GOOS != "darwin" {
-		t.Skip("KERN_PROCARGS2 requires macOS")
-	}
-	prepared := newReadOnlyRuntimeFixture(t)
-	component := filepath.Join(prepared.HostHome, "components with spaces")
-	install := filepath.Join(component, "installation")
-	old := filepath.Join(install, "runtime-1111111111111111")
-	assets := fstest.MapFS{"engines/cognee/runner.py": {Data: []byte("new runtime")}}
-	lock, err := supervisor.AcquireOwner(prepared.StoreRoot)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer lock.Release()
-	defer lock.RemoveRecord()
-
-	for _, tc := range []struct {
-		name, script string
-		developer    bool
-	}{
-		{"managed", filepath.Join(old, "engines/cognee/runner.py"), false},
-		{"checkout", filepath.Join(prepared.HostHome, "developer repo", "engines/cognee/service.py"), true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cmd := exec.Command("/bin/sh", "-c", "read -r line", "fixture", tc.script)
-			stdin, err := cmd.StdinPipe()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := cmd.Start(); err != nil {
-				t.Fatal(err)
-			}
-			defer func() { _ = stdin.Close(); _ = cmd.Wait() }()
-			argv, err := supervisor.ProcessArgs(cmd.Process.Pid)
-			if errors.Is(err, syscall.EPERM) {
-				t.Skipf("kernel argv unavailable in sandbox: %v", err)
-			}
-			if err != nil || len(argv) < 5 || argv[4] != tc.script {
-				t.Fatal(argv, err)
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer cancel()
-			started, err := supervisor.ProcessStartTime(ctx, cmd.Process.Pid)
-			if errors.Is(err, syscall.EPERM) {
-				t.Skipf("ps unavailable in sandbox: %v", err)
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := lock.WriteRecord(supervisor.OwnerRecord{
-				PID: cmd.Process.Pid, Started: started, Phase: "ready", Config: prepared.ConfigPath, OfficialData: prepared.StoreRoot,
-			}); err != nil {
-				t.Fatal(err)
-			}
-			status, err := InspectOwnerRuntimeStatus(ctx, prepared.ConfigPath, component, assets)
-			if err != nil || status.DeveloperCheckout != tc.developer || status.StaleVersionDetected == tc.developer || status.OwnerFingerprint == "" {
-				t.Fatal(status, err)
-			}
-			if !tc.developer && (status.State != "stale_runtime" || status.RunningRuntimeDir != old || status.RunningRuntimeHash != "1111111111111111") {
-				t.Fatal(status)
-			}
-		})
-	}
-}
-
-func TestDetectOwnerRuntimeUsesServiceChildAndRejectsCheckout(t *testing.T) {
-	prepared := newReadOnlyRuntimeFixture(t)
-	install := filepath.Join(prepared.HostHome, "installation with spaces")
-	old := filepath.Join(install, "runtime-1111111111111111")
-	if err := os.MkdirAll(old, 0700); err != nil {
-		t.Fatal(err)
-	}
-	rec := supervisor.OwnerRecord{PID: 42, ServiceChildren: map[string]int{"control": 43}}
-	original := processArgsFn
-	t.Cleanup(func() { processArgsFn = original })
-	processArgsFn = func(pid int) ([]string, error) {
-		if pid == 43 {
-			return []string{"/bin/python3", filepath.Join(old, "engines/cognee/control.py")}, nil
+func TestDetectOwnerRuntimeUsesNativeResourceRecord(t *testing.T) {
+	root := privateTestRoot(t)
+	install := filepath.Join(root, "installation")
+	managed := filepath.Join(install, "runtime-1111111111111111")
+	checkout := filepath.Join(root, "developer checkout")
+	for _, dir := range []string{managed, checkout} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
 		}
-		return nil, os.ErrNotExist
 	}
+	rec := supervisor.OwnerRecord{ResourcesDir: managed, ResourcesHash: strings.Repeat("1", 64)}
 	var status OwnerRuntimeStatus
 	detectOwnerRuntime(&status, install, rec)
-	if status.RunningRuntimeDir != old || status.RunningRuntimeHash != "1111111111111111" || status.DeveloperCheckout {
+	if status.RunningRuntimeDir != managed || status.RunningRuntimeHash != "1111111111111111" || status.DeveloperCheckout {
 		t.Fatal(status)
 	}
-
-	rec.ResourcesDir = old
-	processArgsFn = func(int) ([]string, error) { return nil, os.ErrNotExist }
+	rec.ResourcesHash = strings.Repeat("2", 64)
 	status = OwnerRuntimeStatus{}
 	detectOwnerRuntime(&status, install, rec)
-	if status.RunningRuntimeDir != old {
-		t.Fatal("receipt fallback", status)
+	if status.RunningRuntimeDir != "" || status.RunningRuntimeHash != "" {
+		t.Fatal("accepted a mismatched resource hash", status)
 	}
-
-	processArgsFn = func(int) ([]string, error) {
-		return []string{"/bin/python3", filepath.Join(prepared.HostHome, "installation with spaces-other", "engines/cognee/runner.py")}, nil
-	}
+	rec.ResourcesDir = checkout
 	status = OwnerRuntimeStatus{}
 	detectOwnerRuntime(&status, install, rec)
 	if !status.DeveloperCheckout || status.RunningRuntimeDir != "" {
@@ -2276,8 +2201,8 @@ func TestRestartStaleRuntimeOwnerReplacesVerifiedOwner(t *testing.T) {
 	requireRuntimeOwnerTestSupport(t)
 	_, prepared := newSyntheticFirstRuntimeFixture(t, "launcher", nil)
 	install := filepath.Join(prepared.HostHome, "components", "installation")
-	oldAssets := fstest.MapFS{"engines/cognee/runner.py": {Data: []byte("# old runtime")}}
-	newAssets := fstest.MapFS{"engines/cognee/runner.py": {Data: []byte("# new runtime")}}
+	oldAssets := fstest.MapFS{"engine/prompts/runtime.txt": {Data: []byte("# old runtime")}}
+	newAssets := fstest.MapFS{"engine/prompts/runtime.txt": {Data: []byte("# new runtime")}}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	oldResources, err := PrepareRuntimeResources(ctx, install, oldAssets)
@@ -2304,15 +2229,6 @@ func TestRestartStaleRuntimeOwnerReplacesVerifiedOwner(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	original := processArgsFn
-	t.Cleanup(func() { processArgsFn = original })
-	processArgsFn = func(pid int) ([]string, error) {
-		if pid == oldOwner.PID {
-			return []string{prepared.Python, filepath.Join(oldResources, "engines/cognee/runner.py")}, nil
-		}
-		return nil, os.ErrNotExist
-	}
-
 	fingerprint := supervisor.OwnerFingerprint(oldOwner)
 	installer := Installer{Root: install}
 	bundledHash, err := BundledRuntimeHash(newAssets)
@@ -2367,117 +2283,6 @@ func TestRestartStaleRuntimeOwnerReplacesVerifiedOwner(t *testing.T) {
 		t.Fatalf("status upgrade receipt = %+v, want %+v", status.UpgradeReceipt, receipt)
 	}
 
-}
-
-func writeFirstStoreInputFixture(t *testing.T, prepared FirstRuntime, config firstRuntimeConfig) {
-	t.Helper()
-	writeBootstrapTestJSON(t, filepath.Join(prepared.StoreRoot, "first-install-input.json"), firstStoreInput{
-		StoreIdentity: StoreIdentity{Schema: 1, StoreID: config.First.StoreID, SourceCommit: config.Commit},
-		Root:          prepared.StoreRoot, Source: filepath.Join(prepared.HostHome, "source"),
-		Archive: filepath.Join(prepared.HostHome, "source.tar.gz"), ModelCache: filepath.Join(prepared.HostHome, "model-cache"),
-	})
-}
-
-func TestPrepareFirstServiceEnvironmentSetsAndUpgradesEmbeddingMaxCompletionTokens(t *testing.T) {
-	t.Parallel()
-	dir, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	modelCache := filepath.Join(dir, "models")
-
-	// 1. Fresh install writes both EMBEDDING_MAX_TOKENS and EMBEDDING_MAX_COMPLETION_TOKENS = "512".
-	freshPath := filepath.Join(dir, "fresh-env.json")
-	if err := prepareFirstServiceEnvironment(freshPath, modelCache); err != nil {
-		t.Fatalf("fresh prepareFirstServiceEnvironment: %v", err)
-	}
-	rawFresh, err := os.ReadFile(freshPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var fresh map[string]string
-	if err := json.Unmarshal(rawFresh, &fresh); err != nil {
-		t.Fatal(err)
-	}
-	if fresh["EMBEDDING_MAX_TOKENS"] != "512" || fresh["EMBEDDING_MAX_COMPLETION_TOKENS"] != "512" {
-		t.Fatalf("fresh env missing embedding token caps: %+v", fresh)
-	}
-	if err := prepareFirstServiceEnvironment(freshPath, modelCache); err != nil {
-		t.Fatalf("idempotent re-check failed: %v", err)
-	}
-
-	// 2. Legacy service-environment.json with only EMBEDDING_MAX_TOKENS="512" upgrades transparently.
-	legacyPath := filepath.Join(dir, "legacy-env.json")
-	legacy := map[string]string{
-		"EMBEDDING_PROVIDER":                      "fastembed",
-		"EMBEDDING_MODEL":                         "BAAI/bge-small-zh-v1.5",
-		"EMBEDDING_DIMENSIONS":                    "512",
-		"EMBEDDING_MAX_TOKENS":                    "512",
-		"HF_HOME":                                 modelCache,
-		"HF_HUB_OFFLINE":                          "1",
-		"DEFAULT_USER_EMAIL":                      "memlane-local@example.com",
-		"FASTAPI_USERS_JWT_SECRET":                "sec-jwt",
-		"FASTAPI_USERS_RESET_PASSWORD_TOKEN_SECRET": "sec-reset",
-		"FASTAPI_USERS_VERIFICATION_TOKEN_SECRET":   "sec-verify",
-	}
-	if err := writeFirstRuntimeJSON(legacyPath, legacy); err != nil {
-		t.Fatal(err)
-	}
-	if err := prepareFirstServiceEnvironment(legacyPath, modelCache); err != nil {
-		t.Fatalf("legacy upgrade prepareFirstServiceEnvironment: %v", err)
-	}
-	rawUpgraded, err := os.ReadFile(legacyPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var upgraded map[string]string
-	if err := json.Unmarshal(rawUpgraded, &upgraded); err != nil {
-		t.Fatal(err)
-	}
-	if upgraded["EMBEDDING_MAX_COMPLETION_TOKENS"] != "512" || upgraded["FASTAPI_USERS_JWT_SECRET"] != "sec-jwt" {
-		t.Fatalf("upgraded legacy env unexpected: %+v", upgraded)
-	}
-
-	// 3. Mismatched EMBEDDING_MAX_COMPLETION_TOKENS is still rejected.
-	upgraded["EMBEDDING_MAX_COMPLETION_TOKENS"] = "4096"
-	if err := writeFirstRuntimeJSON(legacyPath, upgraded); err != nil {
-		t.Fatal(err)
-	}
-	if err := prepareFirstServiceEnvironment(legacyPath, modelCache); err == nil {
-		t.Fatal("expected mismatched EMBEDDING_MAX_COMPLETION_TOKENS to fail validation")
-	}
-
-	// 4. Legacy file missing EMBEDDING_MAX_COMPLETION_TOKENS with non-512 EMBEDDING_MAX_TOKENS is rejected without rewriting disk.
-	customLegacyPath := filepath.Join(dir, "legacy-custom-env.json")
-	customLegacy := map[string]string{
-		"EMBEDDING_PROVIDER":                      "fastembed",
-		"EMBEDDING_MODEL":                         "BAAI/bge-small-zh-v1.5",
-		"EMBEDDING_DIMENSIONS":                    "512",
-		"EMBEDDING_MAX_TOKENS":                    "1024",
-		"HF_HOME":                                 modelCache,
-		"HF_HUB_OFFLINE":                          "1",
-		"DEFAULT_USER_EMAIL":                      "memlane-local@example.com",
-		"FASTAPI_USERS_JWT_SECRET":                "sec-jwt",
-		"FASTAPI_USERS_RESET_PASSWORD_TOKEN_SECRET": "sec-reset",
-		"FASTAPI_USERS_VERIFICATION_TOKEN_SECRET":   "sec-verify",
-	}
-	if err := writeFirstRuntimeJSON(customLegacyPath, customLegacy); err != nil {
-		t.Fatal(err)
-	}
-	beforeCustom, err := os.ReadFile(customLegacyPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := prepareFirstServiceEnvironment(customLegacyPath, modelCache); err == nil {
-		t.Fatal("expected legacy non-512 EMBEDDING_MAX_TOKENS to fail validation")
-	}
-	afterCustom, err := os.ReadFile(customLegacyPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(beforeCustom) != string(afterCustom) {
-		t.Fatalf("rejected legacy file was unexpectedly modified on disk")
-	}
 }
 
 func openDetachedTestSignal(t *testing.T, deadline <-chan struct{}, fifo string, done <-chan error, ticks <-chan time.Time) *os.File {

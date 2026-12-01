@@ -130,17 +130,24 @@ func TestResolveNativeRuntime(t *testing.T) {
 		}
 	}
 
-	for _, name := range []string{"", "cognee"} {
-		path := writeNativeRuntime(t, config, map[string]any{"engine": name, "official_data": "legacy"})
-		cfg, err := readRuntime(path)
-		require(t, err)
-		resolved, err := resolveRuntime(cfg)
-		require(t, err)
-		if resolved.Engine != "cognee" || !resolved.RequiresPython || !resolved.RequiresEngineLoopback ||
-			resolved.NativeDBPath != "" || resolved.GatewayURL != "http://127.0.0.1:18790" ||
-			resolved.CanonicalStoreRoot != filepath.Join(canonicalBase, ".local", "daily-native", "legacy") {
-			t.Fatalf("legacy resolution = %+v", resolved)
-		}
+	defaultPath := writeNativeRuntime(t, config, map[string]any{
+		"python": 42, "engine_url": false, "service_url": []string{"ignored"},
+		"engine_config": map[string]any{"ignored": true},
+	})
+	defaultCfg, err := readRuntime(defaultPath)
+	require(t, err)
+	defaultRuntime, err := resolveRuntime(defaultCfg)
+	require(t, err)
+	if defaultRuntime.Engine != "native" ||
+		defaultRuntime.CanonicalStoreRoot != filepath.Join(canonicalBase, "home", ".memlane", "library-native") ||
+		defaultRuntime.GatewayURL != "http://127.0.0.1:18790" {
+		t.Fatalf("default runtime = %+v", defaultRuntime)
+	}
+	legacyPath := writeNativeRuntime(t, config, map[string]any{"official_data": "legacy"})
+	legacyCfg, err := readRuntime(legacyPath)
+	require(t, err)
+	if _, err := resolveRuntime(legacyCfg); err == nil || !strings.Contains(err.Error(), "legacy Cognee store") {
+		t.Fatalf("official_data-only runtime error = %v", err)
 	}
 }
 
@@ -1382,31 +1389,53 @@ func nativeProbeReply(call int) string {
 	return `{"ok":true,"summary":"Reserve port 8743 for the local catalog."}`
 }
 
-func TestResolveCogneeSymlinkedStoreRootOpensDomainStore(t *testing.T) {
+func TestResolveRetiredCogneeEngineRejected(t *testing.T) {
 	base := t.TempDir()
-	daily := filepath.Join(base, ".local", "daily")
-	library := filepath.Join(base, "library")
-	require(t, os.Mkdir(library, 0o700))
-	require(t, os.MkdirAll(daily, 0o700))
-	alias := filepath.Join(daily, "official-store")
-	require(t, os.Symlink(library, alias))
-	canonicalLibrary, err := filepath.EvalSymlinks(library)
-	require(t, err)
-
-	for _, name := range []string{"", "cognee"} {
-		path := writeNativeRuntime(t, filepath.Join(daily, "runtime.json"), map[string]any{
-			"engine": name, "store_root": alias,
+	root := filepath.Join(base, "store")
+	require(t, os.Mkdir(root, 0o700))
+	alias := filepath.Join(base, "alias")
+	require(t, os.Symlink(root, alias))
+	path := filepath.Join(base, "runtime.json")
+	for _, tc := range []struct{ engine, want string }{
+		{" cognee ", "cognee engine has been retired"},
+		{"native", "symlink"},
+	} {
+		writeNativeRuntime(t, path, map[string]any{
+			"engine": tc.engine, "store_root": alias, "gateway_url": "http://127.0.0.1:18890",
 		})
 		cfg, err := readRuntime(path)
 		require(t, err)
-		resolved, err := resolveRuntime(cfg)
-		require(t, err)
-		if resolved.CanonicalStoreRoot != canonicalLibrary || resolved.GovernanceDBPath != filepath.Join(canonicalLibrary, "memlane.sqlite3") {
-			t.Fatalf("engine %q resolved to %+v, want store root %q", name, resolved, canonicalLibrary)
+		cfg.ManagementTokenFile = filepath.Join(base, "management.token")
+		require(t, os.WriteFile(cfg.ManagementTokenFile, []byte(nativeTestManagement), 0o600))
+		if err := serveDaemon(t.Context(), cfg, false, io.Discard); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("serveDaemon with engine %q: %v, want %q", tc.engine, err, tc.want)
 		}
-		store, err := domain.OpenStore(resolved.GovernanceDBPath)
+		entries, err := os.ReadDir(root)
 		require(t, err)
-		require(t, store.Close())
+		if len(entries) != 0 {
+			t.Fatalf("rejected runtime touched store: %v", entries)
+		}
+	}
+}
+
+func TestNativeStoreRejectsLegacyCogneeArtifacts(t *testing.T) {
+	for _, marker := range []string{"cognee_db", "cache.db", "cognee.lancedb", "cognee_graph_kuzu", filepath.Join("system", "databases", "cognee_db")} {
+		t.Run(marker, func(t *testing.T) {
+			root := t.TempDir()
+			path := filepath.Join(root, marker)
+			require(t, os.MkdirAll(filepath.Dir(path), 0o700))
+			switch marker {
+			case "cache.db":
+				require(t, os.WriteFile(path, nil, 0o600))
+			case "cognee.lancedb":
+				require(t, os.Symlink("missing", path))
+			default:
+				require(t, os.Mkdir(path, 0o700))
+			}
+			if err := validateNativeStoreFiles(root, ""); err == nil || !strings.Contains(err.Error(), "legacy Cognee store artifact") || !strings.Contains(err.Error(), marker) {
+				t.Fatalf("validation error = %v, want legacy artifact %q", err, marker)
+			}
+		})
 	}
 }
 

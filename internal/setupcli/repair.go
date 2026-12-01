@@ -2,6 +2,7 @@ package setupcli
 
 import (
 	"errors"
+	"path/filepath"
 	"slices"
 
 	"github.com/zwhu/memlane/internal/bootstrap"
@@ -31,15 +32,14 @@ func (s *session) upgradeCleanupOptions(owner bootstrap.OwnerRuntimeStatus) boot
 			keep = append(keep, h)
 		}
 	}
-	if s.config.GraphAssets != "" {
-		if hash, ok := bootstrap.RuntimeHashFromDir(s.config.GraphAssets); ok && !slices.Contains(keep, hash) {
+	for _, dir := range []string{s.config.ResourcesDir, s.config.EngineWorkDir, filepath.Dir(filepath.Dir(filepath.Dir(s.config.GraphAssets)))} {
+		if hash, ok := bootstrap.RuntimeHashFromDir(dir); ok && !slices.Contains(keep, hash) {
 			keep = append(keep, hash)
 		}
 	}
 	return bootstrap.UpgradeCleanupOptions{
 		ComponentRoot:     s.root,
 		StoreRoot:         s.config.Root,
-		CogneeSourceDir:   s.config.OfficialSource,
 		KeepRuntimeHashes: keep,
 	}
 }

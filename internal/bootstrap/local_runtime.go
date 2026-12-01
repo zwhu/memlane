@@ -7,8 +7,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"strings"
-	"syscall"
 	"time"
 
 	"github.com/zwhu/memlane/internal/supervisor"
@@ -32,29 +30,11 @@ func InspectLocalRuntime(ctx context.Context, configPath, executable string, ass
 			return state, err
 		}
 	}
-	env, err := localRuntimeEnvironment(ctx, configPath, executable, assets, options, config, existing, false)
+	env, err := localRuntimeEnvironment(ctx, configPath, assets, options, config, existing)
 	if err != nil {
 		return LocalRuntimeStatus{}, err
 	}
-	state := LocalRuntimeStatus{State: "stopped", Plan: env.plan}
-	var problems []string
-	for _, item := range state.Plan.Items {
-		if item.Observation.Status == Available {
-			continue
-		}
-		problems = append(problems, item.Observation.Reason)
-		if item.Observation.transientTimeout {
-			state.State = "error"
-		} else if item.Requirement.ID == "python" || item.Requirement.ID == "runtime" || item.Requirement.ID == "uv" {
-			if state.State != "error" {
-				state.State = "needs_install"
-			}
-		} else {
-			state.State = "error"
-		}
-	}
-	state.Detail = strings.Join(problems, "；")
-	return state, nil
+	return LocalRuntimeStatus{State: "stopped", Plan: env.plan}, nil
 }
 
 func inspectLiveLocalRuntime(ctx context.Context, configPath string, config firstRuntimeConfig) (LocalRuntimeStatus, error) {
@@ -110,12 +90,14 @@ func OpenLocalRuntime(configPath, executable string) (FirstRuntime, error) {
 	if err != nil {
 		return FirstRuntime{}, err
 	}
-	resources := config.EngineWorkDir
-	// The normal startup path refreshes this managed binding to the staged
-	// generation, while the original engine_work_dir may reference an older one.
+	resources := config.ResourcesDir
+	// Older configs may only identify the current generation through graph_assets.
 	var graphPath string
-	if json.Unmarshal(config.GraphAssets, &graphPath) == nil {
+	if (resources == "" || resources == config.EngineWorkDir) && json.Unmarshal(config.GraphAssets, &graphPath) == nil {
 		installation := filepath.Dir(resources)
+		if resources == "" {
+			installation = filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(graphPath))))
+		}
 		if hash, ok := managedGraphAssetsHash(installation, graphPath); ok {
 			resources = filepath.Join(installation, "runtime-"+hash)
 		}
@@ -130,12 +112,12 @@ func OpenLocalRuntime(configPath, executable string) (FirstRuntime, error) {
 	if !info.IsDir() {
 		return FirstRuntime{}, errors.New("已有运行配置的资源路径不是目录")
 	}
-	prepared := FirstRuntime{ConfigPath: configPath, StoreRoot: config.Root, Python: config.Python, Resources: resources, HostHome: hostHome, Executable: executable}
+	prepared := FirstRuntime{ConfigPath: configPath, StoreRoot: config.Root, Resources: resources, HostHome: hostHome, Executable: executable}
 	_, err = validateFirstRuntimeLaunch(prepared)
 	return prepared, err
 }
 
-// PrepareLocalRuntime verifies the user's interpreter and prepares only local assets.
+// PrepareLocalRuntime prepares the native store binding and bundled resources.
 func PrepareLocalRuntime(ctx context.Context, configPath, executable string, assets fs.FS, options EnvironmentOptions) (FirstRuntime, error) {
 	config, existing, err := localRuntimeConfig(configPath)
 	if err != nil {
@@ -158,32 +140,11 @@ func PrepareLocalRuntime(ctx context.Context, configPath, executable string, ass
 }
 
 func prepareLocalRuntime(ctx context.Context, configPath, executable string, assets fs.FS, options EnvironmentOptions, config firstRuntimeConfig, existing bool) (FirstRuntime, error) {
-	env, err := localRuntimeEnvironment(ctx, configPath, executable, assets, options, config, existing, true)
+	env, err := localRuntimeEnvironment(ctx, configPath, assets, options, config, existing)
 	if err != nil {
 		return FirstRuntime{}, err
 	}
-	if !env.plan.Complete() {
-		if !existing {
-			current, appeared, err := localRuntimeConfig(configPath)
-			if err != nil {
-				return FirstRuntime{Plan: env.plan}, err
-			}
-			if appeared {
-				return FirstRuntime{Plan: env.plan}, env.concurrentBinding(current)
-			}
-		}
-		var problems []string
-		for _, item := range env.plan.Items {
-			if item.Observation.Status != Available {
-				problems = append(problems, item.Requirement.ID+"： "+item.Observation.Reason)
-			}
-		}
-		return FirstRuntime{Plan: env.plan}, errors.New(strings.Join(problems, "；"))
-	}
 	result, err := env.PrepareFirstRuntime(ctx, configPath, assets)
-	if err == nil && existing && result.Python != config.Python {
-		err = replaceStoppedRuntimePython(configPath, config, result.Python)
-	}
 	if executable != "" {
 		result.Executable = executable
 	}
@@ -191,7 +152,7 @@ func prepareLocalRuntime(ctx context.Context, configPath, executable string, ass
 }
 
 // PrepareLocalRuntimeForUpgrade stages a new runtime generation for a verified
-// existing store. The running owner's paths and Python remain untouched.
+// existing store without changing its running owner.
 func PrepareLocalRuntimeForUpgrade(ctx context.Context, configPath, executable string, assets fs.FS, options EnvironmentOptions) (FirstRuntime, error) {
 	config, existing, err := localRuntimeConfig(configPath)
 	if err != nil {
@@ -200,12 +161,9 @@ func PrepareLocalRuntimeForUpgrade(ctx context.Context, configPath, executable s
 	if !existing {
 		return FirstRuntime{}, os.ErrNotExist
 	}
-	env, err := localRuntimeEnvironment(ctx, configPath, executable, assets, options, config, true, false)
+	env, err := localRuntimeEnvironment(ctx, configPath, assets, options, config, true)
 	if err != nil {
 		return FirstRuntime{}, err
-	}
-	if env.Options.Python != config.Python {
-		return FirstRuntime{Plan: env.plan}, errors.New("请停止服务并修复配置中的 Python 后再升级")
 	}
 	prepared, err := env.PrepareFirstRuntimeForUpgrade(ctx, configPath, assets)
 	if executable != "" {
@@ -287,54 +245,4 @@ func localRuntimeConfig(configPath string) (firstRuntimeConfig, bool, error) {
 	}
 	config, err = loadFirstRuntimeConfig(configPath)
 	return config, true, err
-}
-
-func replaceStoppedRuntimePython(configPath string, expected firstRuntimeConfig, python string) error {
-	upgrade, err := supervisor.AcquireUpgradeLock(expected.Root)
-	if err != nil {
-		return err
-	}
-	defer upgrade.Release()
-	owner, err := supervisor.AcquireOwner(expected.Root)
-	if err != nil {
-		return err
-	}
-	defer owner.Release()
-	parent, err := os.OpenFile(filepath.Dir(configPath), os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
-	if err != nil {
-		return err
-	}
-	defer parent.Close()
-	if err := syscall.Flock(int(parent.Fd()), syscall.LOCK_EX); err != nil {
-		return err
-	}
-	raw, err := privateRead(configPath)
-	if err != nil {
-		return err
-	}
-	var doc map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		return err
-	}
-	current, err := loadFirstRuntimeConfig(configPath)
-	if err != nil {
-		return err
-	}
-	if current.Root != expected.Root || current.receipt != expected.receipt {
-		return errors.New("已有内容库已变化")
-	}
-	if current.Python == python {
-		return nil
-	}
-	if current.Python != expected.Python {
-		return errors.New("Python 配置已变化")
-	}
-	if !filepath.IsAbs(python) {
-		return errors.New("替换运行配置需要明确的 Python 路径")
-	}
-	doc["python"], err = json.Marshal(python)
-	if err != nil {
-		return err
-	}
-	return writeFirstRuntimeJSON(configPath, doc)
 }

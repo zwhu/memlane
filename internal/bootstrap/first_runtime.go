@@ -12,7 +12,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -28,17 +27,22 @@ type FirstInstallation struct {
 }
 
 type FirstRuntime struct {
-	ConfigPath, StoreRoot, Resources, Python, HostHome string
-	Plan                                               Plan
-	ActivationFile                                     string
-	Executable                                         string
+	ConfigPath, StoreRoot, Resources, HostHome string
+	// Deprecated: ignored by Go-native runtime; retained temporarily for Slice B3 frontend migration.
+	Python         string
+	Plan           Plan
+	ActivationFile string
+	Executable     string
 }
 
 type firstRuntimeConfig struct {
 	First          *FirstInstallation `json:"first_install"`
 	Root           string             `json:"official_data"`
 	Commit         string             `json:"service_commit"`
-	Python         string             `json:"python"`
+	StoreRoot      string             `json:"store_root"`
+	ResourcesDir   string             `json:"resources_dir"`
+	Engine         string             `json:"engine"`
+	GatewayURL     string             `json:"gateway_url"`
 	EngineWorkDir  string             `json:"engine_work_dir"`
 	GraphAssets    json.RawMessage    `json:"graph_assets"`
 	ServiceURL     string             `json:"service_url"`
@@ -479,9 +483,14 @@ func ShutdownExternalRuntime(ctx context.Context, configPath string) error {
 		return nil
 	}
 	var cfg struct {
-		Root string `json:"official_data"`
+		Root      string `json:"official_data"`
+		StoreRoot string `json:"store_root"`
 	}
-	if json.Unmarshal(raw, &cfg) != nil || cfg.Root == "" || !filepath.IsAbs(cfg.Root) {
+	if json.Unmarshal(raw, &cfg) != nil {
+		return nil
+	}
+	cfg.Root = firstNonempty(cfg.StoreRoot, cfg.Root)
+	if !filepath.IsAbs(cfg.Root) {
 		return nil
 	}
 	if _, statErr := os.Stat(cfg.Root); errors.Is(statErr, os.ErrNotExist) {
@@ -510,6 +519,9 @@ func loadFirstRuntimeConfig(path string) (firstRuntimeConfig, error) {
 	if err := json.Unmarshal(b, &config); err != nil {
 		return config, err
 	}
+	config.Root = firstNonempty(config.StoreRoot, config.Root)
+	config.ResourcesDir = firstNonempty(config.ResourcesDir, config.EngineWorkDir)
+	config.Control.URL = firstNonempty(config.Control.URL, config.GatewayURL)
 	if config.First == nil || config.First.Schema != 1 || len(config.First.StoreID) != 32 || !filepath.IsAbs(config.Root) {
 		return config, errors.New("已有配置不属于首次安装，保留原配置与内容库")
 	}
@@ -521,7 +533,9 @@ func loadFirstRuntimeConfig(path string) (firstRuntimeConfig, error) {
 	if err := json.Unmarshal(b, &receipt); err != nil {
 		return config, err
 	}
-	if receipt.Schema != 1 || !receipt.StorageInitialized || receipt.OwnerID == "" || receipt.KeyID == "" || receipt.StoreID != config.First.StoreID || receipt.SourceCommit != config.Commit || config.TokenFile != filepath.Join(config.Root, "owner.token") {
+	if receipt.Schema != 1 || !receipt.StorageInitialized || receipt.StoreID != config.First.StoreID ||
+		(config.Commit != "" && receipt.SourceCommit != "" && receipt.SourceCommit != config.Commit) ||
+		(config.TokenFile != "" && config.TokenFile != filepath.Join(config.Root, "owner.token")) {
 		return config, errors.New("首次运行配置与官方库身份不同，保留原配置")
 	}
 	config.receipt = receipt
@@ -589,16 +603,9 @@ func (binding concurrentRuntimeBinding) verify(config firstRuntimeConfig) error 
 }
 
 func (e *environment) concurrentBinding(config firstRuntimeConfig) error {
-	if config.Root != e.prospectiveStore || config.Commit != e.source.Commit ||
+	if config.Root != e.prospectiveStore ||
 		config.GenerationFile != filepath.Join(config.Root, "generation.json") {
 		return errors.New("已有内容库绑定不同，不能切换或新建另一套库")
-	}
-	input, err := readFirstStoreInput(config.Root, config.receipt)
-	if err != nil {
-		return err
-	}
-	if input.ModelDigest != e.model.Digest() {
-		return errors.New("已有内容库与随包向量模型版本不同")
 	}
 	return concurrentRuntimeBinding{root: config.Root, receipt: config.receipt}
 }
@@ -623,7 +630,7 @@ func (e *environment) prepareFirstRuntime(ctx context.Context, configPath string
 			return prepared, e.concurrentBinding(config)
 		}
 		root = config.Root
-		if e.Options.ProtectedStore != root || config.Commit != e.source.Commit {
+		if e.Options.ProtectedStore != root {
 			return prepared, errors.New("已有内容库绑定不同，不能切换或新建另一套库")
 		}
 	} else if e.Options.ProtectedStore != "" {
@@ -647,7 +654,6 @@ func (e *environment) prepareFirstRuntime(ctx context.Context, configPath string
 	if !e.plan.Complete() {
 		return prepared, errors.New("环境组件尚未全部准备完成")
 	}
-	python := e.Options.Python
 	executable, err := os.Executable()
 	if err != nil {
 		return prepared, err
@@ -658,17 +664,11 @@ func (e *environment) prepareFirstRuntime(ctx context.Context, configPath string
 	}
 	var resources string
 	if existing {
-		input, err := readFirstStoreInput(root, config.receipt)
-		if err != nil {
+		if err := checkNativeStoreLocation(root); err != nil {
 			return prepared, err
 		}
 		if config.GenerationFile != filepath.Join(root, "generation.json") {
 			return prepared, errors.New("首次运行的提炼配置位置不同")
-		}
-		if upgrade && input.Source != "" {
-			if _, _, err := CleanCogneeSourceBytecode(input.Source); err != nil {
-				return prepared, err
-			}
 		}
 		resources, err = PrepareRuntimeResources(ctx, e.Installer().Root, assets)
 		if err != nil {
@@ -684,9 +684,9 @@ func (e *environment) prepareFirstRuntime(ctx context.Context, configPath string
 		if err != nil {
 			return prepared, err
 		}
-		resources, python = store.Resources, store.Python
+		resources = store.Resources
 	}
-	return FirstRuntime{ConfigPath: configPath, StoreRoot: root, Resources: resources, Python: python, HostHome: home, Executable: executable, Plan: e.plan}, nil
+	return FirstRuntime{ConfigPath: configPath, StoreRoot: root, Resources: resources, HostHome: home, Executable: executable, Plan: e.plan}, nil
 }
 
 // Serialize cold initialization and publication across callers that may use
@@ -722,30 +722,6 @@ func (e *environment) initializeRuntimeBinding(ctx context.Context, configPath, 
 	return store, writeFirstRuntimeConfig(configPath, store)
 }
 
-type firstStoreInput struct {
-	StoreIdentity
-	Root       string `json:"root"`
-	Source     string `json:"source"`
-	Archive    string `json:"archive"`
-	ModelCache string `json:"model_cache"`
-}
-
-func readFirstStoreInput(root string, receipt StoreReceipt) (firstStoreInput, error) {
-	var input firstStoreInput
-	raw, err := privateRead(filepath.Join(root, "first-install-input.json"))
-	if err != nil {
-		return input, err
-	}
-	if err := json.Unmarshal(raw, &input); err != nil {
-		return input, err
-	}
-	if input.Schema != 1 || !receipt.StorageInitialized || input.Root != root || input.StoreID != receipt.StoreID ||
-		input.SourceCommit != receipt.SourceCommit || !filepath.IsAbs(input.Source) || !filepath.IsAbs(input.Archive) || !filepath.IsAbs(input.ModelCache) {
-		return input, errors.New("首次安装输入与官方库身份不同")
-	}
-	return input, nil
-}
-
 func writeFirstRuntimeConfig(configPath string, store StoreResult) error {
 	root := store.Root
 	owner, err := supervisor.AcquireOwner(root)
@@ -776,48 +752,25 @@ func writeFirstRuntimeConfig(configPath string, store StoreResult) error {
 	if receipt != store.Receipt || !receipt.StorageInitialized {
 		return errors.New("首次安装内容库身份已变化")
 	}
-	input, err := readFirstStoreInput(root, store.Receipt)
-	if err != nil {
-		return err
-	}
 	if err := validatePrivateToken(store.TokenFile); err != nil {
 		return err
 	}
-	environment := filepath.Join(root, "service-environment.json")
-	if err := prepareFirstServiceEnvironment(environment, input.ModelCache); err != nil {
-		return err
-	}
-
 	completionToken, managementToken := filepath.Join(root, "completion.token"), filepath.Join(root, "management.token")
 	for _, name := range []string{completionToken, managementToken} {
-		if err := validatePrivateToken(name); errors.Is(err, os.ErrNotExist) {
-			token, err := firstRuntimeSecret()
-			if err != nil {
-				return err
-			}
-			if err := atomicPrivateFile(name, []byte(token)); err != nil {
-				return err
-			}
-		} else if err != nil {
+		if err := ensurePrivateToken(name); err != nil {
 			return err
 		}
 	}
-
-	var origins [2]string
-	for i := range origins {
-		listener, err := net.Listen("tcp4", "127.0.0.1:0")
-		if err != nil {
-			return err
-		}
-		defer listener.Close()
-		origins[i] = "http://" + listener.Addr().String()
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		return err
 	}
-	service, gateway := origins[0], origins[1]
+	defer listener.Close()
+	gateway := "http://" + listener.Addr().String()
 	return writeFirstRuntimeJSON(configPath, map[string]any{
-		"first_install": FirstInstallation{Schema: 1, StoreID: input.StoreID, Setup: true},
-		"store_root":    root, "official_data": root, "official_source": input.Source, "official_archive": input.Archive,
-		"engine_work_dir": store.Resources, "python": store.Python, "service_commit": input.SourceCommit,
-		"token_file": store.TokenFile, "service_environment_file": environment, "service_url": service, "engine_url": service,
+		"engine":        "native",
+		"first_install": FirstInstallation{Schema: 1, StoreID: store.Receipt.StoreID, Setup: true},
+		"store_root":    root, "resources_dir": store.Resources,
 		"completion_url": gateway, "completion_token_file": completionToken, "management_token_file": managementToken, "gateway_url": gateway,
 		"generation_file": filepath.Join(root, "generation.json"), "generation_mode": "unconfigured", "model": "",
 		"client_state_file": filepath.Join(root, "client-state.json"), "graph_assets": filepath.Join(store.Resources, "web/official-graph/dist"),
@@ -851,6 +804,24 @@ func validatePrivateToken(path string) error {
 	return nil
 }
 
+func firstNonempty(value, fallback string) string {
+	if value != "" {
+		return value
+	}
+	return fallback
+}
+
+func ensurePrivateToken(path string) error {
+	if err := validatePrivateToken(path); !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	token, err := firstRuntimeSecret()
+	if err != nil {
+		return err
+	}
+	return atomicPrivateFile(path, []byte(token))
+}
+
 func firstRuntimeSecret() (string, error) {
 	var secret [48]byte
 	if _, err := rand.Read(secret[:]); err != nil {
@@ -865,56 +836,6 @@ func writeFirstRuntimeJSON(path string, doc any) error {
 		return err
 	}
 	return atomicPrivateFile(path, raw)
-}
-
-func prepareFirstServiceEnvironment(path, modelCache string) error {
-	expected := map[string]string{
-		"EMBEDDING_PROVIDER": "fastembed", "EMBEDDING_MODEL": "BAAI/bge-small-zh-v1.5",
-		"EMBEDDING_DIMENSIONS": "512", "EMBEDDING_MAX_TOKENS": "512",
-		"EMBEDDING_MAX_COMPLETION_TOKENS": "512", "HF_HOME": modelCache,
-		"HF_HUB_OFFLINE": "1", "DEFAULT_USER_EMAIL": "memlane-local@example.com",
-	}
-	secretNames := []string{"FASTAPI_USERS_JWT_SECRET", "FASTAPI_USERS_RESET_PASSWORD_TOKEN_SECRET", "FASTAPI_USERS_VERIFICATION_TOKEN_SECRET"}
-	raw, err := readFirstRuntimeSecretFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		for _, name := range secretNames {
-			secret, err := firstRuntimeSecret()
-			if err != nil {
-				return err
-			}
-			expected[name] = secret
-		}
-		return writeFirstRuntimeJSON(path, expected)
-	}
-	if err != nil {
-		return err
-	}
-	var existing map[string]string
-	if err := json.Unmarshal(raw, &existing); err != nil {
-		return err
-	}
-	upgraded := false
-	if _, ok := existing["EMBEDDING_MAX_COMPLETION_TOKENS"]; !ok && existing["EMBEDDING_MAX_TOKENS"] == expected["EMBEDDING_MAX_TOKENS"] {
-		existing["EMBEDDING_MAX_COMPLETION_TOKENS"] = expected["EMBEDDING_MAX_COMPLETION_TOKENS"]
-		upgraded = true
-	}
-	if len(existing) != len(expected)+len(secretNames) {
-		return errors.New("首次运行环境字段不同")
-	}
-	for name, value := range expected {
-		if existing[name] != value {
-			return errors.New("首次运行向量模型配置不同")
-		}
-	}
-	for _, name := range secretNames {
-		if strings.TrimSpace(existing[name]) == "" {
-			return errors.New("首次运行环境凭据缺失")
-		}
-	}
-	if upgraded {
-		return writeFirstRuntimeJSON(path, existing)
-	}
-	return nil
 }
 
 func firstRuntimeLaunchCommand(prepared FirstRuntime) (command string, args []string, err error) {
@@ -1023,12 +944,14 @@ func FirstRuntimeReady(ctx context.Context, configPath string) (bool, error) {
 	if !errors.As(err, &statusErr) || statusErr.StatusCode != 404 {
 		return false, err
 	}
-	me, err := loopbackJSON(ctx, config.ServiceURL, "/api/v1/users/me", config.TokenFile, "X-Api-Key", "")
-	if err != nil {
-		return false, err
-	}
-	if me["id"] != config.receipt.OwnerID {
-		return false, fatalFirstRuntimeReadiness{errors.New("首次官方服务 owner 身份不同")}
+	if config.ServiceURL != "" {
+		me, err := loopbackJSON(ctx, config.ServiceURL, "/api/v1/users/me", config.TokenFile, "X-Api-Key", "")
+		if err != nil {
+			return false, err
+		}
+		if me["id"] != config.receipt.OwnerID {
+			return false, fatalFirstRuntimeReadiness{errors.New("首次官方服务 owner 身份不同")}
+		}
 	}
 	projects, err := loopbackJSON(ctx, config.Control.URL, "/v1/projects", config.Control.TokenFile, "Authorization", "Bearer ")
 	if err != nil {
@@ -1213,7 +1136,7 @@ func startFirstRuntimeHandleLocked(ctx context.Context, prepared FirstRuntime, c
 		Command:       command,
 		Args:          arguments,
 		Dir:           prepared.Resources,
-		Env:           firstRuntimeLauncherEnv(prepared.HostHome, prepared.Resources),
+		Env:           firstRuntimeLauncherEnv(prepared.HostHome),
 		LogPath:       logPath,
 		LogLimitBytes: cfgOpts.logLimitBytes,
 		ReadyCheck:    readyCheck,
@@ -1368,7 +1291,7 @@ func startFirstRuntimeSupervisedLocked(ctx context.Context, configPath string, c
 }
 
 func validateFirstRuntimeLaunch(prepared FirstRuntime) (firstRuntimeConfig, error) {
-	for _, path := range []string{prepared.ConfigPath, prepared.StoreRoot, prepared.Resources, prepared.Python, prepared.HostHome} {
+	for _, path := range []string{prepared.ConfigPath, prepared.StoreRoot, prepared.Resources, prepared.HostHome} {
 		if !filepath.IsAbs(path) {
 			return firstRuntimeConfig{}, errors.New("首次运行参数必须为明确的绝对路径")
 		}
@@ -1377,7 +1300,7 @@ func validateFirstRuntimeLaunch(prepared FirstRuntime) (firstRuntimeConfig, erro
 	if err != nil {
 		return config, err
 	}
-	if config.Root != prepared.StoreRoot || config.Python != prepared.Python {
+	if config.Root != prepared.StoreRoot {
 		return config, errors.New("首次运行参数与原配置不同，未启动")
 	}
 	return config, nil
@@ -1393,17 +1316,15 @@ func resolveFirstRuntimeOptions(opts []FirstRuntimeOption) firstRuntimeOptions {
 	return cfgOpts
 }
 
-func firstRuntimeLauncherEnv(home, resources string) []string {
+func firstRuntimeLauncherEnv(home string) []string {
 	envPath := os.Getenv("PATH")
 	if envPath == "" {
 		envPath = "/usr/bin:/bin:/usr/sbin:/sbin"
 	}
 	return []string{
 		"HOME=" + home,
-		"MEMLANE_RUNTIME_RESOURCES=" + resources,
 		"PATH=" + filepath.Join(home, ".local/bin") + ":" + envPath,
 		"LANG=en_US.UTF-8",
-		"PYTHONDONTWRITEBYTECODE=1",
 	}
 
 }
@@ -1475,8 +1396,6 @@ type OwnerRuntimeStatus struct {
 	UpgradeReceiptError  string                  `json:"upgrade_receipt_error,omitempty"`
 	Record               *supervisor.OwnerRecord `json:"-"`
 }
-
-var processArgsFn = supervisor.ProcessArgs
 
 // InspectOwnerRuntimeStatus compares the verified owner with bundled assets without writing files.
 func InspectOwnerRuntimeStatus(ctx context.Context, configPath, componentRoot string, assets fs.FS) (OwnerRuntimeStatus, error) {
@@ -1579,44 +1498,15 @@ func inspectOwnerRuntimeStatus(ctx context.Context, configPath, installationRoot
 }
 
 func detectOwnerRuntime(status *OwnerRuntimeStatus, root string, rec supervisor.OwnerRecord) {
-	pids := []int{rec.PID}
-	for _, pid := range rec.ServiceChildren {
-		pids = append(pids, pid)
-	}
-	sort.Ints(pids[1:])
-	for _, pid := range pids {
-		argv, err := processArgsFn(pid)
-		if err != nil {
-			continue
-		}
-		for _, arg := range argv {
-			if !filepath.IsAbs(arg) {
-				continue
-			}
-			clean := filepath.Clean(arg)
-			if !strings.Contains(clean, "/engines/cognee/") {
-				continue
-			}
-			resolved, err := resolveRuntimePath(clean)
-			if err != nil {
-				continue
-			}
-			relative, err := filepath.Rel(root, resolved)
-			if err != nil || relative == ".." || strings.HasPrefix(relative, "../") {
-				status.DeveloperCheckout = true
-				continue
-			}
-			generation, _, ok := strings.Cut(relative, "/")
-			if hash, managed := RuntimeHashFromDir(generation); ok && managed && status.RunningRuntimeDir == "" {
-				status.RunningRuntimeDir, status.RunningRuntimeHash = filepath.Join(root, generation), hash
-			}
-		}
-	}
-	if status.RunningRuntimeDir != "" || status.DeveloperCheckout || !filepath.IsAbs(rec.ResourcesDir) {
+	if !filepath.IsAbs(rec.ResourcesDir) {
 		return
 	}
 	resolved, err := filepath.EvalSymlinks(rec.ResourcesDir)
-	if err != nil || filepath.Dir(resolved) != root {
+	if err != nil {
+		return
+	}
+	if filepath.Dir(resolved) != root {
+		status.DeveloperCheckout = true
 		return
 	}
 	info, err := os.Stat(resolved)
@@ -1697,9 +1587,9 @@ func restartStaleRuntimeOwner(ctx context.Context, prepared FirstRuntime, finger
 		return errors.New("restart requires a stale managed runtime owner that has finished starting")
 	}
 	if assets == nil {
-		script, err := os.Stat(filepath.Join(prepared.Resources, "engines/cognee/runner.py"))
-		if err != nil || !script.Mode().IsRegular() {
-			return errors.New("prepared runtime launcher is missing or invalid")
+		marker, err := os.Lstat(filepath.Join(prepared.Resources, ".memlane-runtime.json"))
+		if err != nil || !marker.Mode().IsRegular() {
+			return errors.New("prepared runtime marker is missing or invalid")
 		}
 	} else if filepath.Clean(prepared.Resources) != target || !verifyPreparedRuntimeResources(target, assets) {
 		prepared.Resources, err = PrepareRuntimeResources(ctx, installationRoot, assets)
@@ -1833,7 +1723,7 @@ func startFirstRuntimeDetachedLocked(ctx context.Context, prepared FirstRuntime,
 	}
 	cmd := exec.Command(command, args...)
 	cmd.Dir = prepared.Resources
-	cmd.Env = firstRuntimeLauncherEnv(prepared.HostHome, prepared.Resources)
+	cmd.Env = firstRuntimeLauncherEnv(prepared.HostHome)
 	cmd.Stdout, cmd.Stderr = logFile, logFile
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	err = ctx.Err()

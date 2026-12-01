@@ -1,38 +1,23 @@
 package bootstrap
 
 import (
-	"context"
-	"errors"
-	"strings"
+	"path/filepath"
+	"slices"
 	"testing"
-	"time"
 )
 
-func TestManagedInstallFailureRetainsExitCodeAndRedactsOutput(t *testing.T) {
-	t.Parallel()
-	err := runManaged(context.Background(), t.TempDir(), "/bin/sh", "-c", "echo 'API_KEY=private-value' >&2; exit 7")
-	var failure *CommandFailure
-	if !errors.As(err, &failure) || failure.ExitCode != 7 || strings.Contains(failure.Output, "private-value") {
-		t.Fatal(err)
-	}
-}
+func TestFirstRuntimeLauncherEnvUsesNativeSettings(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("PATH", "/usr/bin:/bin")
+	t.Setenv("PYTHONDONTWRITEBYTECODE", "1")
+	t.Setenv("MEMLANE_RUNTIME_RESOURCES", "/legacy/resources")
 
-func TestManagedInstallCancellationStopsOwnedProcessGroup(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
-	start := time.Now()
-	err := runManaged(ctx, t.TempDir(), "/bin/sh", "-c", "sleep 30 & wait")
-	if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 3*time.Second {
-		t.Fatal("owned install did not stop promptly", err)
+	want := []string{
+		"HOME=" + home,
+		"PATH=" + filepath.Join(home, ".local/bin") + ":/usr/bin:/bin",
+		"LANG=en_US.UTF-8",
 	}
-}
-
-func TestManagedInstallMissingExecutableRetainsOriginalLaunchError(t *testing.T) {
-	t.Parallel()
-	err := runManaged(context.Background(), t.TempDir(), "/nonexistent/memlane-python")
-	var failure *CommandFailure
-	if !errors.As(err, &failure) || failure.ExitCode >= 0 || !strings.Contains(failure.Output, "no such file") {
-		t.Fatal(err)
+	if got := firstRuntimeLauncherEnv(home); !slices.Equal(got, want) {
+		t.Fatalf("launcher environment = %v, want %v", got, want)
 	}
 }

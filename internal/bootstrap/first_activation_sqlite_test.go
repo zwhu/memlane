@@ -16,6 +16,9 @@ func TestFirstActivationUsesSQLiteSelectionAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if config.Engine != "native" || config.StoreRoot != config.Root {
+		t.Fatalf("activation did not load the native store: %+v", config)
+	}
 	config.GenerationFile = filepath.Join(config.Root, "generation.json")
 	store, err := domain.OpenStore(filepath.Join(config.Root, "memlane.sqlite3"))
 	if err != nil {

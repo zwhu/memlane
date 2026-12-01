@@ -3,18 +3,24 @@ package bootstrap
 import (
 	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
 type EnvironmentOptions struct {
-	Root           string
-	Python         string
-	UV             string
-	Source         string
-	Archive        string
-	ModelCache     string
+	Root string
+	// Deprecated: ignored by Go-native runtime; retained temporarily for Slice B3 frontend migration.
+	Python string
+	// Deprecated: ignored by Go-native runtime; retained temporarily for Slice B3 frontend migration.
+	UV string
+	// Deprecated: ignored by Go-native runtime; retained temporarily for Slice B3 frontend migration.
+	Source string
+	// Deprecated: ignored by Go-native runtime; retained temporarily for Slice B3 frontend migration.
+	Archive string
+	// Deprecated: ignored by Go-native runtime; retained temporarily for Slice B3 frontend migration.
+	ModelCache string
+	// Deprecated: ignored by Go-native runtime; retained temporarily for Slice B3 frontend migration.
 	Plugin         string
 	ProtectedStore string
 
@@ -23,8 +29,6 @@ type EnvironmentOptions struct {
 
 type environment struct {
 	Options          EnvironmentOptions
-	source           SourceSpec
-	model            ModelSpec
 	plan             Plan
 	prospectiveStore string
 }
@@ -44,6 +48,9 @@ func validateComponentLocation(options EnvironmentOptions) error {
 			return err
 		}
 		within := func(a, b string) bool {
+			if runtime.GOOS == "darwin" {
+				a, b = strings.ToLower(a), strings.ToLower(b)
+			}
 			rel, err := filepath.Rel(a, b)
 			return err == nil && (rel == "." || rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 		}
@@ -78,29 +85,4 @@ func prospectivePath(p string) (string, error) {
 		tail = append(tail, filepath.Base(p))
 		p = parent
 	}
-}
-
-func discoverUV() string {
-	home, _ := os.UserHomeDir()
-	return discoverUVWith(exec.LookPath, home)
-}
-
-func discoverUVWith(lookPath func(string) (string, error), home string) string {
-	if p, err := lookPath("uv"); err == nil && p != "" {
-		return p
-	}
-	var candidates []string
-	if home != "" {
-		candidates = append(candidates,
-			filepath.Join(home, ".local/bin/uv"),
-			filepath.Join(home, ".cargo/bin/uv"),
-		)
-	}
-	candidates = append(candidates, "/opt/homebrew/bin/uv", "/usr/local/bin/uv")
-	for _, p := range candidates {
-		if info, err := os.Stat(p); err == nil && !info.IsDir() && info.Mode().Perm()&0111 != 0 {
-			return p
-		}
-	}
-	return ""
 }

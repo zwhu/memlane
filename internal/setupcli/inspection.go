@@ -28,14 +28,10 @@ func (s *session) checkDisk() bool {
 func (s *session) localOptions() (bootstrap.EnvironmentOptions, error) {
 	sel := s.selections
 	opts := bootstrap.EnvironmentOptions{
-		Root:   s.root,
-		Python: sel.Python, UV: sel.UV, Source: sel.Source, Archive: sel.Archive, ModelCache: sel.ModelCache, Plugin: sel.Plugin,
+		Root:           s.root,
 		SelectedAgents: sel.SelectedAgents,
 	}
 	protected := s.config.Root
-	if !s.firstInstall() && s.config.StoreRoot != "" {
-		protected = s.config.StoreRoot
-	}
 	if protected != "" {
 		if !filepath.IsAbs(protected) {
 			protected = filepath.Join(filepath.Dir(s.configPath), protected)
@@ -61,9 +57,6 @@ func (s *session) localOptions() (bootstrap.EnvironmentOptions, error) {
 		if within(root, store) || within(store, root) {
 			return opts, errUnsafePath
 		}
-	}
-	if s.has("python") {
-		opts.Python = s.get("python")
 	}
 	return opts, nil
 }
@@ -118,8 +111,12 @@ func (s *session) inspectOwner() (bootstrap.OwnerRuntimeStatus, bool) {
 	s.Daemon.StaleVersionDetected = owner.StaleVersionDetected
 	s.Daemon.GraphAssetsStale = owner.GraphAssetsStale
 	s.Daemon.DeveloperCheckout = owner.DeveloperCheckout
+	gateway := s.config.GatewayURL
+	if gateway == "" {
+		gateway = s.config.Control.URL
+	}
 	for name, value := range map[string]string{
-		"service_url": s.config.ServiceURL, "project_control_url": s.config.Control.URL, "completion_url": s.config.CompletionURL,
+		"gateway_url": gateway, "project_control_url": s.config.Control.URL, "completion_url": s.config.CompletionURL,
 	} {
 		if origin, err := supervisor.ValidateLoopbackURL(value); err == nil {
 			s.Daemon.Endpoints[name] = origin

@@ -20,9 +20,8 @@ type Observation struct {
 	Path    string `json:"path,omitempty"`
 	Version string `json:"version,omitempty"`
 	Reason  string `json:"reason,omitempty"`
-	// Fingerprint binds approval to the selected external dependencies too.
-	Fingerprint      string `json:"fingerprint,omitempty"`
-	transientTimeout bool
+	// Fingerprint identifies the component details bound to an approval.
+	Fingerprint string `json:"fingerprint,omitempty"`
 }
 
 type Item struct {
@@ -41,7 +40,7 @@ func (item Item) toInstallerItem() aiinstaller.Item {
 	o := item.Observation
 	return aiinstaller.Item{Requirement: item.Requirement, Observation: aiinstaller.Observation{
 		Status: o.Status, Path: o.Path, Version: o.Version, Reason: o.Reason,
-		Fingerprint: o.Fingerprint, TransientTimeout: o.transientTimeout,
+		Fingerprint: o.Fingerprint,
 	}}
 }
 

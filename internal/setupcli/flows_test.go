@@ -37,10 +37,10 @@ func TestExternalSetupDiagnosesPrerequisitesAndReusesReadyService(t *testing.T) 
 	f.row.Capture = &controlplane.AgentCaptureState{State: "healthy"}
 	f.owner.State, f.owner.OwnerLocked = "stopped", false
 	f.plan.Items[0].Observation.Status = bootstrap.Missing
-	f.plan.Items[0].Observation.Reason = "此 Python 尚未安装 Cognee 1.6.7"
+	f.plan.Items[0].Observation.Reason = "原生运行资源未通过验证"
 	for _, command := range []string{"doctor", "start"} {
-		e := f.command(ExitActionRequired, command, "--json")
-		if e.Daemon.State != "needs_install" || e.Components.Complete || len(e.Components.Items) != 1 ||
+		e := f.command(ExitNeedsReview, command, "--json")
+		if e.Daemon.State != "error" || e.Components.Complete || len(e.Components.Items) != 1 ||
 			e.Components.Items[0].Status != "missing" || !slices.Contains(e.HumanSteps, f.plan.Items[0].Observation.Reason) {
 			t.Fatalf("%s did not report its missing prerequisite: %+v", command, e)
 		}
@@ -173,7 +173,7 @@ func TestDoctorGenerationAndOperationReceipt(t *testing.T) {
 		len(e.Generation.RecommendedProcessingCLIs) != 0 || e.Generation.MissingProcessingCLIHint != "" {
 		t.Fatalf("unexpected processing configuration: %+v", e.Generation)
 	}
-	f.doc.ServiceURL = "http://127.0.0.1:12346/?token=secret"
+	f.doc.GatewayURL = "http://127.0.0.1:12346/?token=secret"
 	f.doc.CompletionURL = "https://example.com"
 	f.writeConfig()
 	e = f.command(ExitOK, "doctor")
@@ -313,7 +313,6 @@ func TestOfflineDoctorAvailableBridges(t *testing.T) {
 			t.Parallel()
 			f := newFixture(t)
 			f.owner = bootstrap.OwnerRuntimeStatus{State: "stopped"}
-			f.plan.Items[0].Observation.Status = bootstrap.Missing
 			f.r.DetectAgentsFn = func(agents.DiscoveryOptions) []agents.DetectedHost { return tc.hosts }
 			generation := f.command(ExitActionRequired, "doctor", "--json").Generation
 			if !slices.Equal(generation.AvailableBridges, tc.bridges) || len(generation.DetectedUnconfiguredCLIs) != 0 {
@@ -1025,7 +1024,7 @@ func assertRecoveredHookRepair(t *testing.T, e envelope) {
 	}
 }
 
-func TestRepairStaleDaemonPreservesConfigWhenLocalProbeFails(t *testing.T) {
+func TestRepairStaleDaemonStagesNativeResourcesWithoutChangingConfig(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS != "darwin" {
 		t.Skip("local runtime is macOS only")
@@ -1052,16 +1051,21 @@ func TestRepairStaleDaemonPreservesConfigWhenLocalProbeFails(t *testing.T) {
 			if err := bootstrap.SaveSelections(bootstrap.EnvironmentOptions{Root: f.root, Python: python}, f.config); err != nil {
 				t.Fatal(err)
 			}
-			f.r.RestartStaleOwnerFn = func(context.Context, bootstrap.FirstRuntime, string, fs.FS) error {
-				t.Fatal("incomplete offline components should prevent daemon restart")
+			restarted := false
+			f.r.RestartStaleOwnerFn = func(_ context.Context, prepared bootstrap.FirstRuntime, fingerprint string, assets fs.FS) error {
+				restarted = true
+				hash, err := bootstrap.BundledRuntimeHash(assets)
+				if err != nil || prepared.StoreRoot != f.store || filepath.Base(prepared.Resources) != "runtime-"+hash || fingerprint != testFingerprint {
+					t.Fatalf("unexpected upgrade preparation: %+v, %q, %v", prepared, fingerprint, err)
+				}
 				return nil
 			}
-			e := f.command(ExitFatal, "repair", "stale-daemon", "--apply", "--owner-fingerprint", testFingerprint)
-			if !hasBlocker(e, "runtime_preparation_failed") {
-				t.Fatalf("unexpected repair failure: %+v", e)
+			f.command(ExitOK, "repair", "stale-daemon", "--apply", "--owner-fingerprint", testFingerprint)
+			if !restarted {
+				t.Fatal("repair did not request a native restart")
 			}
-			if _, err := os.Stat(probe); err != nil {
-				t.Fatalf("upgrade preparation did not probe the configured interpreter: %v", err)
+			if _, err := os.Stat(probe); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("upgrade preparation ran the legacy interpreter: %v", err)
 			}
 			if !bytes.Equal(before, readTestFile(t, f.config)) {
 				t.Fatal("real upgrade preparation changed runtime.json")

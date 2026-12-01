@@ -235,7 +235,7 @@ type stubMCPEngine struct {
 }
 
 func (s *stubMCPEngine) Health(context.Context) (engine.HealthStatus, error) {
-	return engine.HealthStatus{OK: true, Engine: "cognee"}, nil
+	return engine.HealthStatus{OK: true, Engine: "native"}, nil
 }
 
 func (s *stubMCPEngine) Ingest(context.Context, engine.IngestRequest) (engine.IngestResult, error) {

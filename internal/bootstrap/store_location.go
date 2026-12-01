@@ -32,26 +32,7 @@ func ProspectiveStoreRoot(configPath string) (string, error) {
 		return legacy, nil
 	}
 	parent := filepath.Join(canonicalHome, ".memlane")
-	current := filepath.Join(parent, "library")
-	_, legacyErr := os.Lstat(legacy)
-	_, currentErr := os.Lstat(current)
-	switch {
-	case legacyErr != nil && !errors.Is(legacyErr, os.ErrNotExist):
-		return "", legacyErr
-	case currentErr != nil && !errors.Is(currentErr, os.ErrNotExist):
-		return "", currentErr
-	case legacyErr == nil && currentErr == nil:
-		old, oldErr := os.Stat(legacy)
-		active, activeErr := os.Stat(current)
-		if oldErr == nil && activeErr == nil && os.SameFile(old, active) {
-			return current, checkDefaultStoreParent(parent)
-		}
-		return "", errors.New("检测到两个内容库位置，请恢复原运行配置后继续")
-	case legacyErr == nil:
-		return legacy, nil
-	default:
-		return current, checkDefaultStoreParent(parent)
-	}
+	return filepath.Join(parent, "library-native"), checkDefaultStoreParent(parent)
 }
 
 func checkDefaultStoreParent(parent string) error {
@@ -96,7 +77,7 @@ func PrepareDefaultStoreParent(root string) (string, error) {
 		return "", nil
 	}
 	parent := filepath.Join(home, ".memlane")
-	if filepath.Clean(root) != filepath.Join(parent, "library") {
+	if filepath.Clean(root) != filepath.Join(parent, "library-native") {
 		return "", nil
 	}
 	if err := checkDefaultStoreParent(parent); err != nil {

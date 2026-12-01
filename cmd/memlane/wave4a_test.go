@@ -1,11 +1,9 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,10 +11,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/zwhu/memlane"
-	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/internal/bootstrap"
 	owners "github.com/zwhu/memlane/internal/supervisor"
 	"github.com/zwhu/memlane/kit/daemon"
@@ -44,22 +40,24 @@ func TestDaemonOwnerConfigDualFilenameAndUnifiedCodec(t *testing.T) {
 	require(t, os.MkdirAll(resourcesDir, 0o700))
 	rawFirst := []byte(`{
 		"first_install": {"schema": 1, "store_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "setup": true},
-		"completion_url": "http://127.0.0.1:18792",
+		"resources_dir": "runtime-0123456789abcdef",
 		"generation_mode": "agent_bridge",
 		"generation_reference": {"id": "codex-default", "revision": 4}
 	}`)
 	firstCfg := runtimeConfig{
-		Path:          filepath.Join(firstStore, "runtime.json"),
-		StoreRoot:     firstStore,
-		EngineURL:     "http://127.0.0.1:18793",
-		GatewayURL:    "http://127.0.0.1:18792",
-		EngineWorkDir: resourcesDir,
-		raw:           rawFirst,
+		Path:       filepath.Join(firstStore, "runtime.json"),
+		StoreRoot:  firstStore,
+		Engine:     "native",
+		GatewayURL: "http://127.0.0.1:18792",
+		raw:        rawFirst,
 	}
 	fcfg, err := daemonOwnerConfig(firstCfg, nil)
 	require(t, err)
 	if fcfg.LockConfig.OwnerReceiptFilename != ".memlane-dev-owner.json" {
 		t.Fatalf("expected .memlane-dev-owner.json, got %q", fcfg.LockConfig.OwnerReceiptFilename)
+	}
+	if fcfg.PhaseOnReady != "first_install_setup" || len(fcfg.Endpoints) != 1 || fcfg.Endpoints[0] != firstCfg.GatewayURL {
+		t.Fatalf("unexpected first-install phase or endpoints: %q %v", fcfg.PhaseOnReady, fcfg.Endpoints)
 	}
 	sup := daemon.New(fcfg)
 	require(t, sup.StartOwner(context.Background()))
@@ -208,151 +206,6 @@ func TestGatewayReadyForOwnerRejectsForeignOwnerPID(t *testing.T) {
 	}
 }
 
-func TestGatewayFirstSurvivesEngineFailureAndAcceptsIngest(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-
-	storage := t.TempDir()
-	workspace := t.TempDir()
-	mgmtToken := "management-token-gateway-first-test"
-	agentToken := "agent-token-gateway-first-test-0001"
-	mgmtFile := filepath.Join(storage, "management.key")
-	agentFile := filepath.Join(storage, "agent.key")
-	require(t, os.WriteFile(mgmtFile, []byte(mgmtToken+"\n"), 0o600))
-	require(t, os.WriteFile(agentFile, []byte(agentToken+"\n"), 0o600))
-
-	// Reserve two free loopback ports (gateway + engine).
-	ln1, err := net.Listen("tcp4", "127.0.0.1:0")
-	require(t, err)
-	gatewayURL := "http://" + ln1.Addr().String()
-	require(t, ln1.Close())
-	ln2, err := net.Listen("tcp4", "127.0.0.1:0")
-	require(t, err)
-	engineURL := "http://" + ln2.Addr().String()
-	require(t, ln2.Close())
-
-	// Use a shell script that exits immediately as the "python" executable so cognee-engine fails.
-	failingPython := filepath.Join(storage, "fail-python.sh")
-	require(t, os.WriteFile(failingPython, []byte("#!/bin/sh\necho simulated engine crash >&2\nexit 1\n"), 0o700))
-
-	cfgPath := filepath.Join(storage, "runtime.json")
-	rawCfg, err := json.Marshal(map[string]any{
-		"store_root":            storage,
-		"gateway_url":           gatewayURL,
-		"engine_url":            engineURL,
-		"management_token_file": mgmtFile,
-		"python":                failingPython,
-	})
-	require(t, err)
-	require(t, os.WriteFile(cfgPath, rawCfg, 0o600))
-
-	rt := runtimeConfig{
-		Path:                cfgPath,
-		StoreRoot:           storage,
-		OfficialData:        storage,
-		GatewayURL:          gatewayURL,
-		EngineURL:           engineURL,
-		ManagementTokenFile: mgmtFile,
-		Python:              failingPython,
-		EngineWorkDir:       storage,
-		raw:                 rawCfg,
-	}
-
-	daemonCtx, stopDaemon := context.WithCancel(ctx)
-	var outBuf bytes.Buffer
-	done := make(chan error, 1)
-	go func() {
-		done <- serveDaemon(daemonCtx, rt, false, &outBuf)
-	}()
-	defer func() {
-		stopDaemon()
-		select {
-		case err := <-done:
-			require(t, err)
-		case <-time.After(10 * time.Second):
-			t.Error("daemon did not shut down cleanly")
-		}
-	}()
-
-	client := &http.Client{Timeout: 2 * time.Second}
-	var healthBody map[string]any
-	for deadline := time.Now().Add(8 * time.Second); time.Now().Before(deadline); {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, gatewayURL+"/api/health", nil)
-		require(t, err)
-		req.Header.Set("Authorization", "Bearer "+mgmtToken)
-		if resp, err := client.Do(req); err == nil {
-			_ = json.NewDecoder(resp.Body).Decode(&healthBody)
-			_ = resp.Body.Close()
-			if resp.StatusCode == http.StatusOK && healthBody["gateway_ok"] == true && healthBody["status"] == "exited" {
-				break
-			}
-		}
-		select {
-		case err := <-done:
-			t.Fatalf("daemon exited prematurely when engine failed: %v", err)
-		case <-time.After(25 * time.Millisecond):
-		}
-	}
-	if healthBody["gateway_ok"] != true || healthBody["engine_ok"] != false || healthBody["status"] != "exited" {
-		t.Fatalf("expected gateway alive with exited engine, got %+v", healthBody)
-	}
-	if !strings.Contains(outBuf.String(), "Memlane gateway listening on") {
-		t.Fatalf("missing listening line in stdout: %q", outBuf.String())
-	}
-
-	// gatewayReady must treat gateway_ok=true as ready even when engine_ok=false.
-	if !gatewayReady(ctx, rt) {
-		t.Fatal("expected gatewayReady=true when gateway_ok=true and engine_ok=false")
-	}
-
-	// dev status --json must expose gateway_ok, engine_ok, and status.
-	code, statusOut, stderrOut := invoke(t, "", "dev", "status", "--config", cfgPath, "--json")
-	if code != 0 || stderrOut != "" {
-		t.Fatalf("dev status failed: code=%d out=%q err=%q", code, statusOut, stderrOut)
-	}
-	var statusJSON map[string]any
-	require(t, json.Unmarshal([]byte(statusOut), &statusJSON))
-	if statusJSON["gateway_ok"] != true || statusJSON["engine_ok"] != false || statusJSON["status"] != "exited" {
-		t.Fatalf("unexpected dev status JSON: %+v", statusJSON)
-	}
-
-	// Gateway must still accept project creation, agent registration, ACL, and POST /ingest while engine is down.
-	manageReq := func(method, path string, body any, want int) map[string]any {
-		t.Helper()
-		return liveRequest(t, ctx, client, gatewayURL, method, path, "Authorization", "Bearer "+mgmtToken, body, want)
-	}
-	proj := manageReq(http.MethodPost, "/api/projects", map[string]any{
-		"name": "Offline Engine Project", "aliases": []string{workspace}, "auto_capture": true,
-	}, http.StatusCreated)
-	projID, _ := proj["id"].(string)
-	if projID == "" {
-		t.Fatalf("missing project id: %+v", proj)
-	}
-	manageReq(http.MethodPost, "/api/agents", map[string]any{
-		"id": "codex-test", "kind": "codex", "name": "Codex", "key_file": agentFile,
-	}, http.StatusCreated)
-	manageReq(http.MethodPut, "/api/projects/"+projID+"/acl/codex-test", map[string]any{
-		"access": "maintain", "capture": true,
-	}, http.StatusOK)
-
-	accepted := liveRequest(t, ctx, client, gatewayURL, http.MethodPost, "/ingest", "X-Api-Key", agentToken, map[string]any{
-		"kind": "capture_qa", "workspace": workspace, "session_id": "s1", "message_id": "m1",
-		"content": map[string]string{"question": "q", "answer": "a"},
-	}, http.StatusAccepted)
-	inboxID, _ := accepted["inbox_id"].(string)
-	if inboxID == "" {
-		t.Fatalf("expected inbox_id on /ingest while engine is down, got %+v", accepted)
-	}
-	db, err := domain.OpenStore(filepath.Join(storage, "memlane.sqlite3"))
-	require(t, err)
-	defer func() { _ = db.Close() }()
-	item, err := db.GetInboxItem(ctx, inboxID)
-	require(t, err)
-	if item.ID != inboxID {
-		t.Fatalf("expected persisted inbox item %s, got %+v", inboxID, item)
-	}
-}
-
 func TestDefaultStoreAppLockSurvivesLibraryCreationAcrossConfigDirectories(t *testing.T) {
 	home, err := filepath.EvalSymlinks(t.TempDir())
 	require(t, err)
@@ -361,7 +214,9 @@ func TestDefaultStoreAppLockSurvivesLibraryCreationAcrossConfigDirectories(t *te
 	require(t, err)
 	store, err := resolveAppStoreRoot(config, "", "", true)
 	require(t, err)
-	if want := filepath.Join(home, ".memlane", "library"); store != want {
+	want, err := bootstrap.ProspectiveStoreRoot(config)
+	require(t, err)
+	if store != want {
 		t.Fatalf("store = %q, want %q", store, want)
 	}
 	lock, acquired, err := acquireAppInstanceLock(config, store)
@@ -509,7 +364,7 @@ func TestCanonicalStoreRuntimeDirResolvesSymlinkedStoreAndIgnoresTMPDIR(t *testi
 		t.Fatalf("daemon runtime dir %q missing expected prefix %q", dir, expectedPrefix)
 	}
 
-	workDir, err := bootstrap.PrepareRuntimeResources(context.Background(), dir, memlane.GoEngineAssets)
+	workDir, err := bootstrap.PrepareRuntimeResources(context.Background(), dir, memlane.RuntimeAssets)
 	require(t, err)
 	if workDir == "" {
 		t.Fatal("expected non-empty runtime work dir")

@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -23,7 +22,6 @@ var ErrUpgradeCleanupPlanChanged = errors.New("upgrade cleanup plan changed sinc
 type UpgradeCleanupOptions struct {
 	ComponentRoot     string
 	StoreRoot         string
-	CogneeSourceDir   string
 	KeepRuntimeHashes []string
 }
 
@@ -37,9 +35,6 @@ type UpgradeCleanupPlan struct {
 	NeedsCleanup       bool     `json:"needs_cleanup"`
 	PlanSHA            string   `json:"plan_sha"`
 
-	cogneeRoot   string
-	pycFiles     []string
-	pycacheDirs  []string
 	retiredPaths []string
 }
 
@@ -53,16 +48,11 @@ type UpgradeCleanupResult struct {
 
 func defaultUpgradeManifestItems(plan *UpgradeCleanupPlan) {
 	plan.InstallItems = []string{
-		"新版 /Applications/Memlane.app（单二进制桌面端与后台守护）",
-		"受管内嵌运行资源 components/installation/runtime-<新hash>（零重新下载已有 Python/Cognee/向量模型）",
+		"新版 /Applications/Memlane.app（Go 单二进制桌面端、后台守护与原生记忆引擎）",
+		"受管内嵌运行资源 components/installation/runtime-<新hash>（Pi 扩展、提示词与官方图谱资源）",
 		"方案 C 宿主接入（Go Memlane hook 与极薄 pi 扩展，需按 next_actions 预览确认）",
 	}
 	cleanup := []string{}
-	if plan.LegacyPycCount > 0 || plan.LegacyPycacheDirs > 0 {
-		cleanup = append(cleanup, fmt.Sprintf("受管 Cognee 源码目录残留字节码（%d 个 .pyc/.pyo，%d 个 __pycache__）", plan.LegacyPycCount, plan.LegacyPycacheDirs))
-	} else {
-		cleanup = append(cleanup, "受管 Cognee 源码目录残留 .pyc/.pyo 与空 __pycache__（当前无残留）")
-	}
 	if len(plan.RetiredRuntimeDirs) > 0 {
 		cleanup = append(cleanup, fmt.Sprintf("已停用且未被活跃守护引用的旧运行代目录（%d 个：%s）", len(plan.RetiredRuntimeDirs), strings.Join(plan.RetiredRuntimeDirs, "、")))
 	} else {
@@ -70,15 +60,15 @@ func defaultUpgradeManifestItems(plan *UpgradeCleanupPlan) {
 	}
 	plan.CleanupItems = cleanup
 	plan.PreservedItems = []string{
-		"个人记忆库（library/ 或 official-store/ 下的 cognee_db、cache.db、cognee.lancedb、cognee_graph_kuzu、memlane.sqlite3）",
-		"自动迁移留存的历史备份目录（migration-backup-*）",
-		"已下载运行依赖（Python 3.12、Cognee 1.6.7、LanceDB、Ladybug、向量模型）与模型配置/凭据",
+		"原生记忆库（library-native/ 下的 memlane.sqlite3 与 memory.sqlite3）",
+		"已归档的旧版记忆库及历史备份",
+		"模型配置与凭据",
 		"各宿主工具原有第三方插件、Hooks 与 MCP 配置",
 	}
 }
 
 // PlanUpgradeCleanup inspects managed component directories read-only and computes
-// a fail-closed allowlisted cleanup plan for legacy bytecode and retired runtime dirs.
+// a fail-closed allowlisted cleanup plan for retired runtime directories.
 func PlanUpgradeCleanup(opts UpgradeCleanupOptions) (UpgradeCleanupPlan, error) {
 	plan := UpgradeCleanupPlan{
 		RetiredRuntimeDirs: []string{},
@@ -90,22 +80,6 @@ func PlanUpgradeCleanup(opts UpgradeCleanupOptions) (UpgradeCleanupPlan, error) 
 		}
 	}
 
-	sourceDir, err := resolveManagedCogneeSource(opts.ComponentRoot, opts.CogneeSourceDir)
-	if err != nil {
-		return plan, err
-	}
-	if sourceDir != "" {
-		plan.cogneeRoot = sourceDir
-		pycFiles, pycacheDirs, err := scanCogneeBytecode(sourceDir)
-		if err != nil {
-			return plan, err
-		}
-		plan.pycFiles = pycFiles
-		plan.pycacheDirs = pycacheDirs
-		plan.LegacyPycCount = len(pycFiles)
-		plan.LegacyPycacheDirs = len(pycacheDirs)
-	}
-
 	if opts.ComponentRoot != "" {
 		names, paths, err := scanRetiredRuntimes(opts.ComponentRoot, keep)
 		if err != nil {
@@ -115,7 +89,7 @@ func PlanUpgradeCleanup(opts UpgradeCleanupOptions) (UpgradeCleanupPlan, error) 
 		plan.retiredPaths = paths
 	}
 
-	plan.NeedsCleanup = plan.LegacyPycCount > 0 || plan.LegacyPycacheDirs > 0 || len(plan.RetiredRuntimeDirs) > 0
+	plan.NeedsCleanup = len(plan.RetiredRuntimeDirs) > 0
 	defaultUpgradeManifestItems(&plan)
 	plan.PlanSHA = computeUpgradePlanSHA(plan)
 	return plan, nil
@@ -152,15 +126,6 @@ func ApplyUpgradeCleanup(ctx context.Context, opts UpgradeCleanupOptions, review
 		return result, nil
 	}
 
-	if plan.cogneeRoot != "" {
-		removedFiles, removedDirs, err := removeCogneeBytecode(plan.cogneeRoot, plan.pycFiles, plan.pycacheDirs)
-		if err != nil {
-			return result, err
-		}
-		result.RemovedPycCount = removedFiles
-		result.RemovedPycacheDirs = removedDirs
-	}
-
 	installRoot := filepath.Join(opts.ComponentRoot, "installation")
 	for i, dirPath := range plan.retiredPaths {
 		if err := ctx.Err(); err != nil {
@@ -189,159 +154,6 @@ func ApplyUpgradeCleanup(ctx context.Context, opts UpgradeCleanupOptions, review
 	}
 	result.Applied = true
 	return result, nil
-}
-
-// CleanCogneeSourceBytecode removes only regular .pyc/.pyo files and empty
-// __pycache__ directories strictly inside a verified Cognee source directory.
-func CleanCogneeSourceBytecode(sourceDir string) (int, int, error) {
-	resolved, err := resolveManagedCogneeSource("", sourceDir)
-	if err != nil || resolved == "" {
-		return 0, 0, err
-	}
-	pycFiles, pycacheDirs, err := scanCogneeBytecode(resolved)
-	if err != nil {
-		return 0, 0, err
-	}
-	if len(pycFiles) == 0 && len(pycacheDirs) == 0 {
-		return 0, 0, nil
-	}
-	return removeCogneeBytecode(resolved, pycFiles, pycacheDirs)
-}
-
-func resolveManagedCogneeSource(componentRoot, explicit string) (string, error) {
-	if explicit != "" {
-		if !filepath.IsAbs(explicit) {
-			return "", errors.New("cognee source path must be absolute")
-		}
-		info, err := os.Lstat(explicit)
-		if errors.Is(err, os.ErrNotExist) {
-			return "", nil
-		}
-		if err != nil {
-			return "", err
-		}
-		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-			return "", errors.New("cognee source must be a real directory")
-		}
-		if !looksLikeCogneeSource(explicit) {
-			return "", nil
-		}
-		return filepath.Clean(explicit), nil
-	}
-	if componentRoot == "" {
-		return "", nil
-	}
-	entries, err := os.ReadDir(componentRoot)
-	if errors.Is(err, os.ErrNotExist) {
-		return "", nil
-	}
-	if err != nil {
-		return "", err
-	}
-	for _, entry := range entries {
-		name := entry.Name()
-		if !strings.HasPrefix(name, "service-") && !strings.HasPrefix(name, "cognee-") {
-			continue
-		}
-		candidate := filepath.Join(componentRoot, name)
-		info, err := os.Lstat(candidate)
-		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-			continue
-		}
-		if looksLikeCogneeSource(candidate) {
-			return filepath.Clean(candidate), nil
-		}
-	}
-	return "", nil
-}
-
-func looksLikeCogneeSource(dir string) bool {
-	info, err := os.Lstat(filepath.Join(dir, "cognee", "__init__.py"))
-	return err == nil && info.Mode().IsRegular()
-}
-
-func scanCogneeBytecode(root string) ([]string, []string, error) {
-	var pycFiles []string
-	var pycacheDirs []string
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if d.Type()&os.ModeSymlink != 0 {
-			if d.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if d.IsDir() {
-			if d.Name() == "__pycache__" {
-				pycacheDirs = append(pycacheDirs, path)
-			}
-			return nil
-		}
-		if !d.Type().IsRegular() {
-			return nil
-		}
-		lower := strings.ToLower(d.Name())
-		if strings.HasSuffix(lower, ".pyc") || strings.HasSuffix(lower, ".pyo") {
-			pycFiles = append(pycFiles, path)
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, nil, err
-	}
-	slices.Sort(pycFiles)
-	// Remove deepest __pycache__ dirs first.
-	slices.SortFunc(pycacheDirs, func(a, b string) int {
-		if len(a) != len(b) {
-			if len(a) > len(b) {
-				return -1
-			}
-			return 1
-		}
-		return strings.Compare(b, a)
-	})
-	return pycFiles, pycacheDirs, nil
-}
-
-func removeCogneeBytecode(root string, pycFiles, pycacheDirs []string) (int, int, error) {
-	removedFiles := 0
-	for _, filePath := range pycFiles {
-		if !isStrictChild(root, filePath) {
-			return removedFiles, 0, errors.New("bytecode file escapes cognee source root")
-		}
-		info, err := os.Lstat(filePath)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return removedFiles, 0, err
-		}
-		lower := strings.ToLower(filepath.Base(filePath))
-		if !info.Mode().IsRegular() || (!strings.HasSuffix(lower, ".pyc") && !strings.HasSuffix(lower, ".pyo")) {
-			return removedFiles, 0, errors.New("refusing to remove non-bytecode file")
-		}
-		if err := os.Remove(filePath); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return removedFiles, 0, err
-		}
-		removedFiles++
-	}
-	removedDirs := 0
-	for _, dirPath := range pycacheDirs {
-		if !isStrictChild(root, dirPath) || filepath.Base(dirPath) != "__pycache__" {
-			continue
-		}
-		info, err := os.Lstat(dirPath)
-		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-			continue
-		}
-		// Only os.Remove (non-recursive) so any unexpected non-bytecode file inside is preserved.
-		if err := os.Remove(dirPath); err == nil {
-			removedDirs++
-		}
-	}
-	return removedFiles, removedDirs, nil
 }
 
 func scanRetiredRuntimes(componentRoot string, keep map[string]bool) ([]string, []string, error) {
@@ -390,28 +202,7 @@ func isStrictChild(root, target string) bool {
 }
 
 func computeUpgradePlanSHA(plan UpgradeCleanupPlan) string {
-	relPyc := make([]string, 0, len(plan.pycFiles))
-	for _, p := range plan.pycFiles {
-		if plan.cogneeRoot != "" {
-			if rel, err := filepath.Rel(plan.cogneeRoot, p); err == nil {
-				relPyc = append(relPyc, filepath.ToSlash(rel))
-				continue
-			}
-		}
-		relPyc = append(relPyc, filepath.Base(p))
-	}
-	canonical := struct {
-		PycCount   int      `json:"pyc_count"`
-		PycRel     []string `json:"pyc_rel"`
-		PycacheCnt int      `json:"pycache_count"`
-		Retired    []string `json:"retired"`
-	}{
-		PycCount:   plan.LegacyPycCount,
-		PycRel:     relPyc,
-		PycacheCnt: plan.LegacyPycacheDirs,
-		Retired:    plan.RetiredRuntimeDirs,
-	}
-	encoded, _ := json.Marshal(canonical)
+	encoded, _ := json.Marshal(plan.RetiredRuntimeDirs)
 	sum := sha256.Sum256(encoded)
 	return hex.EncodeToString(sum[:])
 }

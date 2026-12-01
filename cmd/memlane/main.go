@@ -6,10 +6,6 @@ import (
 	"io"
 	"os"
 	"strings"
-	"time"
-
-	"github.com/zwhu/memlane"
-	"github.com/zwhu/memlane/internal/bootstrap"
 )
 
 const usage = `Usage: memlane [command]
@@ -29,13 +25,6 @@ func runMain(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 		return runApp(nil, stderr)
 	}
 	switch args[0] {
-	case "--check-first-store-resources":
-		if len(args) != 2 {
-			return reportError(stderr, fmt.Errorf("usage: --check-first-store-resources /absolute/path/to/python3"))
-		}
-		resCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		defer cancel()
-		return reportError(stderr, bootstrap.CheckFirstStoreResources(resCtx, args[1], memlane.RuntimeAssets))
 	case "app":
 		return runApp(args[1:], stderr)
 	case "daemon":

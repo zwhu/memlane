@@ -17,7 +17,7 @@ import (
 func TestDiagnosticsWithoutRuntimeAndRedaction(t *testing.T) {
 	t.Parallel()
 	code := 1
-	r, prompt, err := Diagnostics(DiagnosticInput{Operation: "op", Stage: "python", ExitCode: &code, Error: "download failed", InstallerLog: "Authorization: Bearer private-token\nAPI_KEY=top-secret\nhttps://user:pw@example.com/file?custom=unknown-secret#fragment\n/Users/private-user/cache\nsk-testsecret123456\neyJtest.abc.def"})
+	r, prompt, err := Diagnostics(DiagnosticInput{Operation: "op", Stage: "native-engine", ExitCode: &code, Error: "bundled resource verification failed", InstallerLog: "Authorization: Bearer private-token\nAPI_KEY=top-secret\nhttps://user:pw@example.com/file?custom=unknown-secret#fragment\n/Users/private-user/cache\nsk-testsecret123456\neyJtest.abc.def"})
 	if err != nil || !json.Valid([]byte(r)) {
 		t.Fatal(r, err)
 	}
@@ -26,7 +26,7 @@ func TestDiagnosticsWithoutRuntimeAndRedaction(t *testing.T) {
 			t.Fatalf("leaked %s", secret)
 		}
 	}
-	if !strings.Contains(prompt, "复查环境和服务") || !strings.Contains(r, "download failed") {
+	if !strings.Contains(prompt, "复查环境和服务") || !strings.Contains(r, "bundled resource verification failed") {
 		t.Fatal(prompt)
 	}
 }

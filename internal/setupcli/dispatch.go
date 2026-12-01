@@ -34,7 +34,7 @@ type commandSpec struct {
 var specs = map[string]commandSpec{
 	"doctor": {[]string{"include-logs"}, []string{"agent", "operation-id"}},
 
-	"start":      {nil, []string{"python"}},
+	"start":      {nil, nil},
 	"generation": {[]string{"apply"}, []string{"bridge", "saved-profile"}},
 	"connect":    {[]string{"dry-run", "apply"}, []string{"agent", "phase", "instance-id", "profile", "reviewed-sha"}},
 	"repair":     {[]string{"dry-run", "apply"}, []string{"owner-fingerprint", "operation-id", "instance-id", "profile", "reviewed-sha"}},
@@ -131,7 +131,7 @@ func parse(command string, args []string) (options, bool) {
 }
 
 func (o *options) valid(command string) bool {
-	for _, name := range []string{"config", "component-root", "profile", "python"} {
+	for _, name := range []string{"config", "component-root", "profile"} {
 		if o.has(name) && (!filepath.IsAbs(o.get(name)) || strings.ContainsRune(o.get(name), 0)) {
 			return false
 		}

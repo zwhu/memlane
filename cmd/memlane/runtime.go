@@ -35,14 +35,8 @@ type runtimeConfig struct {
 	GatewayURL          string                  `json:"gateway_url"`
 	ControlURL          string                  `json:"control_url"`
 	ManagementTokenFile string                  `json:"management_token_file"`
-	EngineURL           string                  `json:"engine_url"`
-	ServiceURL          string                  `json:"service_url"`
-	EngineTokenFile     string                  `json:"engine_token_file"`
-	InternalTokenFile   string                  `json:"internal_token_file"`
-	EngineConfig        string                  `json:"engine_config"`
 	EngineWorkDir       string                  `json:"engine_work_dir"`
 	CompletionTokenFile string                  `json:"completion_token_file"`
-	Python              string                  `json:"python"`
 	OutputLanguage      string                  `json:"output_language"`
 	AgentKeyFiles       map[string]string       `json:"agent_key_files"`
 	Control             struct {
@@ -84,27 +78,21 @@ func readRuntime(path string) (runtimeConfig, error) {
 	if err := json.Unmarshal(cfg.raw, &cfg); err != nil {
 		return cfg, err
 	}
+	cfg.Engine = strings.TrimSpace(cfg.Engine)
 	cfg.ExplicitStore = strings.TrimSpace(cfg.StoreRoot)
 	cfg.ExplicitGateway = strings.TrimSpace(firstNonempty(cfg.GatewayURL, cfg.ControlURL, cfg.Control.URL))
 	if cfg.Embedding != nil {
 		cfg.Embedding.APIKeyFile = cfg.localPath(cfg.Embedding.APIKeyFile)
 	}
-	if cfg.Engine == "native" {
-		cfg.StoreRoot = cfg.ExplicitStore
-		cfg.OfficialData = strings.TrimSpace(cfg.OfficialData)
-		cfg.GatewayURL = strings.TrimRight(cfg.ExplicitGateway, "/")
-	} else {
-		cfg.StoreRoot = cfg.localPath(firstNonempty(cfg.StoreRoot, cfg.OfficialData))
-		cfg.GatewayURL = strings.TrimRight(firstNonempty(cfg.GatewayURL, cfg.ControlURL, cfg.Control.URL, "http://127.0.0.1:18790"), "/")
+	cfg.StoreRoot = cfg.localPath(cfg.ExplicitStore)
+	cfg.OfficialData = cfg.localPath(strings.TrimSpace(cfg.OfficialData))
+	cfg.GatewayURL = strings.TrimRight(cfg.ExplicitGateway, "/")
+	if cfg.Engine == "" && cfg.GatewayURL == "" {
+		cfg.GatewayURL = "http://127.0.0.1:18790"
 	}
-	cfg.OfficialData = cfg.localPath(cfg.OfficialData)
 	cfg.ManagementTokenFile = cfg.localPath(firstNonempty(cfg.ManagementTokenFile, cfg.Control.ManagementTokenFile))
-	cfg.EngineURL = strings.TrimRight(firstNonempty(cfg.EngineURL, cfg.ServiceURL), "/")
-	cfg.EngineTokenFile = cfg.localPath(firstNonempty(cfg.EngineTokenFile, cfg.InternalTokenFile))
-	cfg.EngineConfig = cfg.localPath(cfg.EngineConfig)
 	cfg.EngineWorkDir = cfg.localPath(cfg.EngineWorkDir)
 	cfg.CompletionTokenFile = cfg.localPath(cfg.CompletionTokenFile)
-	cfg.Python = cfg.localPath(cfg.Python)
 	return cfg, nil
 }
 
@@ -128,45 +116,51 @@ func (cfg runtimeConfig) validateStore() error {
 }
 
 type resolvedRuntime struct {
-	Engine                 string
-	CanonicalStoreRoot     string
-	GovernanceDBPath       string
-	NativeDBPath           string
-	GatewayURL             string
-	OwnerLockDir           string
-	RequiresPython         bool
-	RequiresEngineLoopback bool
+	Engine             string
+	CanonicalStoreRoot string
+	GovernanceDBPath   string
+	NativeDBPath       string
+	GatewayURL         string
+	OwnerLockDir       string
 }
 
 func resolveRuntime(cfg runtimeConfig) (resolvedRuntime, error) {
-	result := resolvedRuntime{GatewayURL: cfg.GatewayURL, CanonicalStoreRoot: cfg.StoreRoot}
+	var result resolvedRuntime
 	switch cfg.Engine {
-	case "", "cognee":
-		if err := cfg.validateStore(); err != nil {
-			return resolvedRuntime{}, err
+	case "", "native":
+		storeRoot := cfg.ExplicitStore
+		gatewayURL := strings.TrimRight(cfg.ExplicitGateway, "/")
+		if cfg.Engine == "" {
+			if storeRoot == "" {
+				if strings.TrimSpace(cfg.OfficialData) != "" {
+					return resolvedRuntime{}, errors.New("native engine cannot open a legacy Cognee store specified only by official_data; use a separate native store_root")
+				}
+				home, err := os.UserHomeDir()
+				if err != nil {
+					return resolvedRuntime{}, err
+				}
+				storeRoot = filepath.Join(home, ".memlane", "library-native")
+			} else {
+				storeRoot = cfg.localPath(storeRoot)
+			}
+			if gatewayURL == "" {
+				gatewayURL = "http://127.0.0.1:18790"
+			}
 		}
-		if root, err := canonicalizeExistingOrParent(cfg.StoreRoot); err == nil {
-			result.CanonicalStoreRoot = root
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return resolvedRuntime{}, fmt.Errorf("store_root: %w", err)
-		}
-		result.Engine = "cognee"
-		result.RequiresPython = true
-		result.RequiresEngineLoopback = true
-	case "native":
-		if !filepath.IsAbs(cfg.ExplicitStore) {
+		if !filepath.IsAbs(storeRoot) {
 			return resolvedRuntime{}, errors.New("native engine requires an explicit absolute store_root")
 		}
-		if cfg.ExplicitGateway == "" {
+		if gatewayURL == "" {
 			return resolvedRuntime{}, errors.New("native engine requires an explicit gateway_url")
 		}
-		if _, err := loopbackAddress(cfg.GatewayURL); err != nil {
+		if _, err := loopbackAddress(gatewayURL); err != nil {
 			return resolvedRuntime{}, err
 		}
-		root, err := canonicalizeExistingOrParent(cfg.ExplicitStore)
+		root, err := canonicalizeExistingOrParent(storeRoot)
 		if err != nil {
 			return resolvedRuntime{}, fmt.Errorf("native store_root: %w", err)
 		}
+		result.GatewayURL = gatewayURL
 		if official := strings.TrimSpace(cfg.OfficialData); official != "" {
 			canonical, err := canonicalizeExistingOrParent(official)
 			if err != nil {
@@ -182,6 +176,8 @@ func resolveRuntime(cfg runtimeConfig) (resolvedRuntime, error) {
 		result.Engine = "native"
 		result.CanonicalStoreRoot = root
 		result.NativeDBPath = filepath.Join(root, "memory.sqlite3")
+	case "cognee":
+		return resolvedRuntime{}, errors.New("cognee engine has been retired; Memlane now uses the built-in Go native engine")
 	default:
 		return resolvedRuntime{}, fmt.Errorf("unsupported engine %q", cfg.Engine)
 	}
@@ -231,6 +227,11 @@ func validateNativeStoreFiles(root, configPath string) error {
 	}
 	if err := check(root); err != nil {
 		return err
+	}
+	for _, marker := range []string{"cognee_db", "cache.db", filepath.Join("system", "databases", "cognee_db"), "cognee.lancedb", "cognee_graph_kuzu"} {
+		if _, err := os.Lstat(filepath.Join(root, marker)); !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("native store_root %q contains legacy Cognee store artifact %q; use a separate native store_root", root, marker)
+		}
 	}
 	for _, name := range []string{"", "memlane.sqlite3", "memlane.sqlite3-wal", "memlane.sqlite3-shm",
 		"memory.sqlite3", "memory.sqlite3-wal", "memory.sqlite3-shm", ".service-owner", appInstanceLockFilename} {

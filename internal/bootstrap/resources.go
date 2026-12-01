@@ -69,8 +69,8 @@ func readRuntimeAssets(ctx context.Context, assets fs.FS) (string, map[string][]
 		if entry.IsDir() {
 			return nil
 		}
-		if strings.HasPrefix(name, "engines/cognee/") && strings.HasPrefix(path.Base(name), "test_") {
-			return nil
+		if strings.HasSuffix(name, ".py") {
+			return errors.New("unexpected python runtime asset")
 		}
 		if !fs.ValidPath(name) || entry.Type()&fs.ModeSymlink != 0 {
 			return errors.New("invalid runtime asset")
@@ -191,7 +191,7 @@ func verifyPreparedRuntimeResourcesData(destination, id string, data map[string]
 }
 
 func checkRuntimeResourceTree(destination, marker string, data map[string][]byte) error {
-	// Extra modules could affect Python imports even when every expected file
+	// Unexpected files invalidate the resource generation even when every expected file
 	// still matches. Reject them before executing anything from this directory.
 	return filepath.WalkDir(destination, func(target string, entry fs.DirEntry, err error) error {
 		if err != nil {
@@ -206,7 +206,7 @@ func checkRuntimeResourceTree(destination, marker string, data map[string][]byte
 		}
 		name := filepath.ToSlash(relative)
 		// The reused dev resource guard writes only its lock and small receipts
-		// here. These directories are never Python import or executable paths.
+		// here. These directories are for runtime state.
 		if entry.IsDir() && (name == ".cache" || name == "build") {
 			return filepath.SkipDir
 		}
@@ -277,7 +277,7 @@ func validateManagedResourcePath(path string) error {
 	}
 }
 
-// RefreshManagedGraphAssets updates an empty or previously managed graph assets path.
+// RefreshManagedGraphAssets updates managed graph assets and the native resource binding.
 func RefreshManagedGraphAssets(configPath, installationRoot, newResourcesDir string) (bool, error) {
 	for _, p := range []string{configPath, installationRoot, newResourcesDir} {
 		if err := validateManagedResourcePath(p); err != nil {
@@ -315,20 +315,27 @@ func RefreshManagedGraphAssets(configPath, installationRoot, newResourcesDir str
 	if doc == nil {
 		return false, errors.New("runtime configuration must be an object")
 	}
-	existing, ok := doc["graph_assets"].(string)
-	if _, present := doc["graph_assets"]; present && !ok {
-		return false, nil
-	}
+	changed := false
 	target := filepath.Join(newResourcesDir, graphAssetsSuffix)
-	if existing == target {
-		return false, nil
-	}
-	if existing != "" {
-		if _, ok := managedGraphAssetsHash(installationRoot, existing); !ok {
-			return false, nil
+	existing, graphIsString := doc["graph_assets"].(string)
+	if _, present := doc["graph_assets"]; (!present || graphIsString) && existing != target {
+		if _, managed := managedGraphAssetsHash(installationRoot, existing); existing == "" || managed {
+			doc["graph_assets"] = target
+			changed = true
 		}
 	}
-	doc["graph_assets"] = target
+	// The native daemon reads resources_dir to advertise its running generation.
+	// Keep it in sync even when graph_assets points at a custom location.
+	if current, ok := doc["resources_dir"].(string); ok && current != newResourcesDir {
+		_, managed := RuntimeHashFromDir(current)
+		if current == "" || (managed && filepath.Dir(current) == installationRoot) {
+			doc["resources_dir"] = newResourcesDir
+			changed = true
+		}
+	}
+	if !changed {
+		return false, nil
+	}
 	updated, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
 		return false, err

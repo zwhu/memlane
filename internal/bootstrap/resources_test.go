@@ -2,25 +2,19 @@ package bootstrap
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"testing/fstest"
-
-	"github.com/zwhu/memlane"
 )
 
 func TestPrepareRuntimeResourcesLockFreeWhenStaged(t *testing.T) {
 	installer := Installer{Root: filepath.Join(privateTestRoot(t), "installation")}
 	ctx := t.Context()
-	assets := fstest.MapFS{"engines/cognee/runner.py": {Data: []byte("# bundled launcher")}}
+	assets := fstest.MapFS{"engine/prompts/runtime.txt": {Data: []byte("# bundled launcher")}}
 	wantBusy := func() {
 		t.Helper()
 		if dir, err := PrepareRuntimeResources(ctx, installer.Root, assets); !errors.Is(err, ErrPreparationBusy) || dir != "" {
@@ -77,21 +71,17 @@ func TestRuntimeResourcesRejectChangedAndExtraModules(t *testing.T) {
 	}
 	root := filepath.Join(parent, "resources")
 	assets := fstest.MapFS{
-		"engines/cognee/service.py":      {Data: []byte("# fixed adapter\n")},
-		"engines/cognee/test_service.py": {Data: []byte("# never materialize tests\n")},
-		"engine/components.json":         {Data: []byte("{}")},
+		"engine/prompts/runtime.txt": {Data: []byte("# fixed adapter\n")},
+		"engine/components.json":     {Data: []byte("{}")},
 	}
 	directory, err := PrepareRuntimeResources(context.Background(), root, assets)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(directory, "engines/cognee/test_service.py")); !os.IsNotExist(err) {
-		t.Fatal("test module materialized", err)
-	}
 	if same, err := PrepareRuntimeResources(context.Background(), root, assets); err != nil || same != directory {
 		t.Fatal(same, err)
 	}
-	injected := filepath.Join(directory, "engines/cognee/extra.py")
+	injected := filepath.Join(directory, "engine/prompts/extra.txt")
 	if err := os.WriteFile(injected, []byte("# foreign import"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +94,7 @@ func TestRuntimeResourcesRejectChangedAndExtraModules(t *testing.T) {
 	if err := os.Remove(injected); err != nil {
 		t.Fatal(err)
 	}
-	service := filepath.Join(directory, "engines/cognee/service.py")
+	service := filepath.Join(directory, "engine/prompts/runtime.txt")
 	if err := os.WriteFile(service, []byte("# modified"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -122,17 +112,17 @@ func TestRuntimeResourcesVersionChangesDoNotRewritePreviousGeneration(t *testing
 		t.Fatal(err)
 	}
 	root := filepath.Join(parent, "resources")
-	assets := fstest.MapFS{"engines/cognee/service.py": {Data: []byte("# first")}}
+	assets := fstest.MapFS{"engine/prompts/runtime.txt": {Data: []byte("# first")}}
 	first, err := PrepareRuntimeResources(context.Background(), root, assets)
 	if err != nil {
 		t.Fatal(err)
 	}
-	assets["engines/cognee/service.py"].Data = []byte("# second")
+	assets["engine/prompts/runtime.txt"].Data = []byte("# second")
 	second, err := PrepareRuntimeResources(context.Background(), root, assets)
 	if err != nil || first == second {
 		t.Fatal(first, second, err)
 	}
-	if b, _ := os.ReadFile(filepath.Join(first, "engines/cognee/service.py")); string(b) != "# first" {
+	if b, _ := os.ReadFile(filepath.Join(first, "engine/prompts/runtime.txt")); string(b) != "# first" {
 		t.Fatal("previous generation changed")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -266,86 +256,6 @@ func TestRefreshManagedGraphAssetsConcurrentCalls(t *testing.T) {
 	}
 }
 
-func fakeDependencyPython(t *testing.T, probeScript string) string {
-	t.Helper()
-	executable := fakePython(t, "if [ \"$#\" = 4 ]; then "+pythonVersionScript()+"; exit 0; fi\n"+probeScript)
-	if bootstrapWarmDispatcher == "" {
-		// Fallback warmup only when shared warm dispatcher is unavailable.
-		if out, err := exec.Command(executable, "-I", "-B", "-c", "warmup").CombinedOutput(); err != nil {
-			t.Fatalf("warm up fake python: %v (%s)", err, string(out))
-		}
-	}
-	return executable
-}
-
-func TestDependencyProbeReportsDeterministicFailures(t *testing.T) {
-	t.Parallel()
-	for _, tc := range []struct {
-		name, script, reason string
-	}{
-		{"wrong version", `echo '{"version":"old"}'`, "当前 Python 环境需要 Cognee 1.6.7"},
-		{"native import", `echo '{"version":"1.6.7","error":"ImportError"}'`, "Cognee 或原生运行库加载失败：ImportError"},
-		{"nonzero exit dyld", "printf 'dyld: Library not loaded: /Volumes/PrivateDisk/libssl.3.dylib\\n' >&2; exit 42", "exit_code=42）：动态库加载失败"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			python := fakeDependencyPython(t, tc.script)
-			o, err := probeLocalCognee(context.Background(), python, "1.6.7")
-			if err != nil || o.Status != Incompatible || o.transientTimeout || !strings.Contains(o.Reason, tc.reason) {
-				t.Fatalf("unexpected probe result: %+v, %v", o, err)
-			}
-			if strings.Contains(o.Reason, "/Volumes/PrivateDisk") || strings.ContainsAny(o.Reason, "\r\n") {
-				t.Fatalf("raw stderr path or newline leaked into reason: %q", o.Reason)
-			}
-		})
-	}
-}
-
-func TestDependencyProbeRedactsStderrBeforePersistingPlan(t *testing.T) {
-	t.Parallel()
-	python := fakeDependencyPython(t, "printf 'dyld: Library not loaded: /Volumes/SecretMount/private.dylib\\nAuthorization: Bearer secret-tok\\nAPI_KEY=top-secret\\n/Users/alice/private\\nhttps://u:pw@host/p?k=secret\\n' >&2; exit 17")
-	o, err := probeLocalCognee(context.Background(), python, "1.6.7")
-	if err != nil || o.Status != Incompatible || o.transientTimeout || o.Reason != "Cognee 探测进程退出（exit_code=17）：动态库加载失败" {
-		t.Fatalf("unexpected probe result: %+v, %v", o, err)
-	}
-	for _, secret := range []string{"/Volumes/SecretMount", "private.dylib", "secret-tok", "top-secret", "/Users/alice", "u:pw", "k=secret"} {
-		if strings.Contains(o.Reason, secret) {
-			t.Fatalf("secret %q leaked in observation reason: %q", secret, o.Reason)
-		}
-	}
-
-}
-
-func modelFixture(t *testing.T) (string, ModelSpec) {
-	t.Helper()
-	root := t.TempDir()
-	data := []byte("synthetic model fixture")
-	h := sha256.Sum256(data)
-	s := ModelSpec{Schema: 1, Model: "synthetic/model", Dimensions: 3, Repositories: []ModelRepository{{Repo: "synthetic/model", Revision: strings.Repeat("a", 40), Files: []ModelFile{{Name: "model.onnx", SHA256: hex.EncodeToString(h[:]), DownloadBytes: int64(len(data)), URL: "https://invalid.example.test/no-network"}}}}}
-	p := filepath.Join(modelSnapshot(root, s.Repositories[0]), "model.onnx")
-	if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(p, data, 0600); err != nil {
-		t.Fatal(err)
-	}
-	return root, s
-}
-
-func TestModelFilesArePinnedAndTamperingIsDetected(t *testing.T) {
-	root, spec := modelFixture(t)
-	if err := VerifyModelFiles(context.Background(), root, spec); err != nil {
-		t.Fatal(err)
-	}
-	p := filepath.Join(modelSnapshot(root, spec.Repositories[0]), "model.onnx")
-	if err := os.WriteFile(p, []byte("changed"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := VerifyModelFiles(context.Background(), root, spec); err == nil {
-		t.Fatal("modified model accepted")
-	}
-}
-
 func TestFirstStoreNeverCreatesAnotherLibraryForExistingDailyEnvironment(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "must-not-create")
 	env := environment{Options: EnvironmentOptions{Root: root, ProtectedStore: "/existing/daily"}}
@@ -357,62 +267,33 @@ func TestFirstStoreNeverCreatesAnotherLibraryForExistingDailyEnvironment(t *test
 	}
 }
 
-func TestPackagedFirstStoreResources(t *testing.T) {
-	python, err := exec.LookPath("python3")
+func TestPrepareRuntimeResourcesStagesNativeAssetsAndRejectsPython(t *testing.T) {
+	root := filepath.Join(privateTestRoot(t), "installation")
+	assets := nativeTestAssets()
+	dir, err := PrepareRuntimeResources(t.Context(), root, assets)
 	if err != nil {
-		t.Skip("Python required for packaged resource check")
-	}
-	if err := CheckFirstStoreResources(context.Background(), python, memlane.RuntimeAssets); err != nil {
 		t.Fatal(err)
 	}
-	// Reproduce the original split resource package using the real scripts.
-	partial := fstest.MapFS{}
-	for _, name := range []string{
-		"engines/cognee/first_install_store.py",
-		"engines/cognee/__init__.py",
-		"engine/coding-memory-components.json",
-	} {
-		data, err := fs.ReadFile(memlane.RuntimeAssets, name)
-		if err != nil {
-			t.Fatal(err)
+	for name, want := range assets {
+		got, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil || string(got) != string(want.Data) {
+			t.Fatalf("materialized %s = %q, %v", name, got, err)
 		}
-		partial[name] = &fstest.MapFile{Data: data}
 	}
-	if err := CheckFirstStoreResources(context.Background(), python, partial); err == nil || !strings.Contains(err.Error(), "ModuleNotFoundError: No module named 'engines.cognee.ladybug_extension'") {
-		t.Fatalf("expected the missing packaged dependency error, got %v", err)
+	for _, name := range []string{"unexpected.py", "engines/cognee/test_runner.py"} {
+		bad := nativeTestAssets()
+		bad[name] = &fstest.MapFile{Data: []byte("# unexpected")}
+		if _, err := PrepareRuntimeResources(t.Context(), root, bad); err == nil || err.Error() != "unexpected python runtime asset" {
+			t.Fatalf("accepted Python asset %s: %v", name, err)
+		}
 	}
 }
 
 func TestUpgradeCleanupPlansAndAppliesSafely(t *testing.T) {
 	root := t.TempDir()
 	compRoot := filepath.Join(root, "components")
-	storeRoot := filepath.Join(root, "library")
-	cogneeDir := filepath.Join(compRoot, "service-ec6f40859e5f2df9e7862dde27d580ac3268ed43")
+	storeRoot := filepath.Join(root, "library-native")
 	installRoot := filepath.Join(compRoot, "installation")
-
-	// Create verified Cognee source tree with legacy .pyc/.pyo and a non-pyc sentinel file inside __pycache__.
-	if err := os.MkdirAll(filepath.Join(cogneeDir, "cognee", "__pycache__"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(cogneeDir, "cognee", "sub", "__pycache__"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(cogneeDir, "cognee", "__init__.py"), []byte("# init\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(cogneeDir, "cognee", "__pycache__", "mod.cpython-312.pyc"), []byte("pyc"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(cogneeDir, "cognee", "sub", "__pycache__", "sub.pyo"), []byte("pyo"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	// Unexpected regular non-bytecode file inside __pycache__ must be preserved!
-	keepInCache := filepath.Join(cogneeDir, "cognee", "sub", "__pycache__", "notes.txt")
-	if err := os.WriteFile(keepInCache, []byte("keep"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	// Create one active runtime dir (kept), one retired runtime dir (cleaned), and one unrelated dir (kept).
 	activeRuntime := filepath.Join(installRoot, "runtime-0123456789abcdef")
 	retiredRuntime := filepath.Join(installRoot, "runtime-fedcba9876543210")
 	unrelatedDir := filepath.Join(installRoot, "other-data")
@@ -429,7 +310,6 @@ func TestUpgradeCleanupPlansAndAppliesSafely(t *testing.T) {
 	opts := UpgradeCleanupOptions{
 		ComponentRoot:     compRoot,
 		StoreRoot:         storeRoot,
-		CogneeSourceDir:   cogneeDir,
 		KeepRuntimeHashes: []string{"0123456789abcdef"},
 	}
 
@@ -437,7 +317,7 @@ func TestUpgradeCleanupPlansAndAppliesSafely(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !plan.NeedsCleanup || plan.LegacyPycCount != 2 || plan.LegacyPycacheDirs != 2 || len(plan.RetiredRuntimeDirs) != 1 || plan.RetiredRuntimeDirs[0] != "runtime-fedcba9876543210" {
+	if !plan.NeedsCleanup || plan.LegacyPycCount != 0 || plan.LegacyPycacheDirs != 0 || len(plan.RetiredRuntimeDirs) != 1 || plan.RetiredRuntimeDirs[0] != "runtime-fedcba9876543210" {
 		t.Fatalf("unexpected plan: %+v", plan)
 	}
 	if plan.PlanSHA == "" || len(plan.InstallItems) == 0 || len(plan.CleanupItems) == 0 || len(plan.PreservedItems) == 0 {
@@ -453,14 +333,12 @@ func TestUpgradeCleanupPlansAndAppliesSafely(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !res.Applied || res.RemovedPycCount != 2 || res.RemovedPycacheDirs != 1 || len(res.RemovedRuntimeDirs) != 1 {
+	if !res.Applied || res.RemovedPycCount != 0 || res.RemovedPycacheDirs != 0 || len(res.RemovedRuntimeDirs) != 1 {
 		t.Fatalf("unexpected apply result: %+v", res)
 	}
 
 	// Verify preserved assets are untouched.
 	for _, preserved := range []string{
-		filepath.Join(cogneeDir, "cognee", "__init__.py"),
-		keepInCache,
 		activeRuntime,
 		unrelatedDir,
 		storeDB,
@@ -473,31 +351,13 @@ func TestUpgradeCleanupPlansAndAppliesSafely(t *testing.T) {
 		t.Fatalf("expected retired runtime %q to be removed, got %v", retiredRuntime, err)
 	}
 
-	// Second plan is clean (only the non-empty __pycache__ containing notes.txt remains, wait: verify pyc count is 0).
+	// A second preview has no retired generations.
 	after, err := PlanUpgradeCleanup(opts)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if after.LegacyPycCount != 0 || len(after.RetiredRuntimeDirs) != 0 {
 		t.Fatalf("expected 0 pyc and 0 retired runtimes after cleanup, got %+v", after)
-	}
-}
-
-func TestUpgradeCleanupRejectsSymlinkedCogneeSource(t *testing.T) {
-	root := t.TempDir()
-	realDir := filepath.Join(root, "real")
-	if err := os.MkdirAll(filepath.Join(realDir, "cognee"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(realDir, "cognee", "__init__.py"), []byte(""), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	linkDir := filepath.Join(root, "link")
-	if err := os.Symlink(realDir, linkDir); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := PlanUpgradeCleanup(UpgradeCleanupOptions{CogneeSourceDir: linkDir}); err == nil {
-		t.Fatal("expected symlinked cognee source to be rejected")
 	}
 }
 

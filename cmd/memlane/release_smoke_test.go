@@ -172,10 +172,7 @@ func TestReleaseContractSmoke(t *testing.T) {
 	scratch, err := filepath.EvalSymlinks(t.TempDir())
 	require(t, err)
 	exe := smokeExecutable(t, repo, scratch)
-	coldCode, coldState := 40, "error"
-	if strings.HasSuffix(filepath.Dir(filepath.Dir(filepath.Dir(exe))), ".app") {
-		coldCode, coldState = 10, "needs_install"
-	}
+	coldCode, coldState := 10, "stopped"
 	scenario := func(t *testing.T) releaseSmoke {
 		t.Helper()
 		home, err := os.MkdirTemp(scratch, "home-")
@@ -231,19 +228,9 @@ func TestReleaseContractSmoke(t *testing.T) {
 			body.cliHeader(t, coldCode)
 			body.field(t, "command", "doctor")
 			body.object(t, "daemon").field(t, "state", coldState)
-			items, _ := body.object(t, "components")["items"].([]any)
-			var cogneeUnavailable bool
-			for _, item := range items {
-				component, _ := item.(map[string]any)
-				if component["id"] == "runtime" && component["status"] != "available" {
-					cogneeUnavailable = true
-					break
-				}
-			}
-			if !cogneeUnavailable {
-				t.Fatal("doctor did not report unavailable Cognee in the isolated environment")
-			}
 			body.field(t, "ok", false)
+			body.blocker(t, "daemon_stopped")
+			body.object(t, "components").field(t, "complete", true)
 		}
 	})
 
@@ -271,14 +258,36 @@ func TestReleaseContractSmoke(t *testing.T) {
 
 	t.Run("cold-start", func(t *testing.T) {
 		s := scenario(t)
-		cfg := filepath.Join(s.home, "runtime.json")
-		body := s.json(t, coldCode, nil, "start", "--config", cfg, "--json")
-		body.cliHeader(t, coldCode)
+		cfg := filepath.Join(s.home, "config", "runtime.json")
+		body := s.json(t, 0, nil, "start", "--config", cfg, "--json")
+		daemonObj := body.object(t, "daemon")
+		fp, _ := daemonObj["owner_fingerprint"].(string)
+		stopped := false
+		t.Cleanup(func() {
+			if !stopped && fp != "" {
+				cmd := exec.Command(s.exe, "stop", "--apply", "--owner-fingerprint", fp, "--config", cfg, "--json")
+				cmd.Dir = s.home
+				cmd.Env = []string{"HOME=" + s.home, "TMPDIR=" + s.home, "PATH=" + smokePath}
+				_ = cmd.Run()
+			}
+		})
+		body.cliHeader(t, 0)
 		body.field(t, "command", "start")
-		body.object(t, "daemon").field(t, "state", coldState)
-		if _, err := os.Stat(cfg); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("blocked start must leave the runtime config absent: stat error=%v", err)
+		body.field(t, "ok", true)
+		daemonObj.field(t, "state", "ready")
+		daemonObj.field(t, "owner_locked", true)
+		if fp == "" {
+			t.Fatal("daemon owner fingerprint missing")
 		}
+		info, err := os.Stat(cfg)
+		require(t, err)
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("runtime config permissions = %04o, want 0600", perm)
+		}
+		stopBody := s.json(t, 0, nil, "stop", "--apply", "--owner-fingerprint", fp, "--config", cfg, "--json")
+		stopBody.cliHeader(t, 0)
+		stopBody.field(t, "ok", true)
+		stopped = true
 	})
 
 	t.Run("retired-downloader", func(t *testing.T) {
@@ -287,21 +296,12 @@ func TestReleaseContractSmoke(t *testing.T) {
 		s.json(t, 64, nil, "--cli", "__install-worker", "--json").blocker(t, "invalid_arguments")
 	})
 
-	t.Run("first-store-resources", func(t *testing.T) {
-		python := filepath.Join(repo, ".local/cognee-python/bin/python")
-		if info, err := os.Stat(python); err != nil || !info.Mode().IsRegular() || info.Mode()&0111 == 0 {
-			python, err = exec.LookPath("python3")
-			require(t, err)
-			python, err = filepath.Abs(python)
-			require(t, err)
-		}
-		scenario(t).run(t, 35*time.Second, 0, nil, "", "--check-first-store-resources", python)
-	})
-
 	t.Run("dev-and-uninstall", func(t *testing.T) {
 		s := scenario(t)
 		cfg := filepath.Join(s.home, "runtime.json")
-		raw, err := json.Marshal(map[string]string{"store_root": s.home, "gateway_url": "http://127.0.0.1:1"})
+		store := filepath.Join(s.home, "native-store")
+		require(t, os.Mkdir(store, 0o700))
+		raw, err := json.Marshal(map[string]string{"engine": "native", "store_root": store, "gateway_url": "http://127.0.0.1:1"})
 		require(t, err)
 		require(t, os.WriteFile(cfg, raw, 0600))
 		s.json(t, 0, nil, "dev", "status", "--config", cfg, "--json").field(t, "status", "stopped")

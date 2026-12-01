@@ -42,17 +42,28 @@ func TestMigratedStoreStartupRequiresRecordedDirectoryAndBusinessDatabase(t *tes
 	cfg := runtimeConfig{StoreRoot: old, OfficialData: newRoot}
 	require(t, cfg.validateMigratedStore())
 	require(t, os.Remove(filepath.Join(old, "memlane.sqlite3")))
-	if err := serveDaemon(t.Context(), cfg, true, io.Discard); err == nil || !strings.Contains(err.Error(), "业务数据库") {
+	if err := cfg.validateMigratedStore(); err == nil || !strings.Contains(err.Error(), "业务数据库") {
 		t.Fatalf("startup with missing SQLite file = %v", err)
+	}
+	nativeCfg := runtimeConfig{Engine: "native", ExplicitStore: newRoot, ExplicitGateway: "http://127.0.0.1:18790"}
+	if err := serveDaemon(t.Context(), nativeCfg, false, io.Discard); err == nil || !strings.Contains(err.Error(), "overlaps with Cognee library") {
+		t.Fatalf("native daemon accepted legacy path: %v", err)
 	}
 	if _, err := os.Lstat(filepath.Join(old, "memlane.sqlite3")); !os.IsNotExist(err) {
 		t.Fatalf("startup created a replacement SQLite database: %v", err)
 	}
 	require(t, os.Remove(newRoot))
 	require(t, os.Rename(old, filepath.Join(home, "displaced")))
-	if err := serveDaemon(t.Context(), cfg, true, io.Discard); err == nil || !strings.Contains(err.Error(), "无法访问已迁移记忆库") {
+	if err := cfg.validateMigratedStore(); err == nil || !strings.Contains(err.Error(), "无法访问已迁移记忆库") {
 		t.Fatalf("startup with missing physical library = %v", err)
 	}
+	if err := serveDaemon(t.Context(), nativeCfg, false, io.Discard); err == nil || !strings.Contains(err.Error(), "overlaps with Cognee library") {
+		t.Fatalf("native daemon accepted legacy path: %v", err)
+	}
+	if _, err := os.Lstat(newRoot); !os.IsNotExist(err) {
+		t.Fatalf("native daemon created a replacement library: %v", err)
+	}
+
 	if _, err := os.Lstat(old); !os.IsNotExist(err) {
 		t.Fatalf("startup created a replacement library: %v", err)
 	}

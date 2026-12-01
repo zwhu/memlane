@@ -28,14 +28,14 @@ type StoreReceipt struct {
 	StorageInitialized bool   `json:"storage_initialized"`
 }
 type StoreResult struct {
-	Receipt                                              StoreReceipt
-	Root, TokenFile, Python, Source, Archive, ModelCache string
-	Resources                                            string
+	Receipt         StoreReceipt
+	Root, TokenFile string
+	Resources       string
 }
 
 // InitializeStore is an explicit first-use operation, not a normal startup
 // fallback. It refuses any environment already bound to a daily content store.
-// SDK initialization is resumed under one lock; no running service is replaced.
+// The store identity and credentials can be reused after an interrupted setup.
 func (e *environment) InitializeStore(ctx context.Context, root string, assets fs.FS) (StoreResult, error) {
 	var result StoreResult
 	if e.Options.ProtectedStore != "" {
@@ -52,22 +52,17 @@ func (e *environment) InitializeStore(ctx context.Context, root string, assets f
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if err := checkNativeStoreLocation(root); err != nil {
+			return err
+		}
 		if !e.plan.Complete() {
 			return errors.New("环境组件尚未准备完成，未创建内容库")
-		}
-		python, sourcePath, archive := e.Options.Python, e.Options.Source, e.Options.Archive
-		if err := VerifySource(archive, sourcePath, e.source.SHA256, e.source.Packages); err != nil {
-			return err
-		}
-		modelCache := e.Options.ModelCache
-		if err := VerifyModelFiles(ctx, modelCache, e.model); err != nil {
-			return err
 		}
 		resources, err := prepareRuntimeResources(ctx, installer.Root, assets)
 		if err != nil {
 			return err
 		}
-		identity := StoreIdentity{Schema: 1, SourceCommit: e.source.Commit, ModelDigest: e.model.Digest()}
+		identity := StoreIdentity{Schema: 1, SourceCommit: "native", ModelDigest: "native"}
 		if _, err := PrepareDefaultStoreParent(root); err != nil {
 			return err
 		}
@@ -78,7 +73,8 @@ func (e *environment) InitializeStore(ctx context.Context, root string, assets f
 			if err := json.Unmarshal(b, &existing); err != nil {
 				return err
 			}
-			if existing.Schema != 1 || existing.SourceCommit != identity.SourceCommit || existing.ModelDigest != identity.ModelDigest || len(existing.StoreID) != 32 {
+			id, decodeErr := hex.DecodeString(existing.StoreID)
+			if decodeErr != nil || len(id) != 16 || existing.Schema != 1 || existing.SourceCommit != identity.SourceCommit || existing.ModelDigest != identity.ModelDigest {
 				return errors.New("首次存储归属或固定组件已变化，保留原目录")
 			}
 			identity = existing
@@ -98,61 +94,50 @@ func (e *environment) InitializeStore(ctx context.Context, root string, assets f
 		if err := aiinstaller.ClaimComponentRoot(root, ".memlane-first-store.json", b); err != nil {
 			return err
 		}
-		spec := firstStoreInput{StoreIdentity: identity, Root: root, Source: sourcePath, Archive: archive, ModelCache: modelCache}
-		b, err = json.MarshalIndent(spec, "", "  ")
-		if err != nil {
+		tokenFile := filepath.Join(root, "owner.token")
+		if err := ensurePrivateToken(tokenFile); err != nil {
 			return err
 		}
-		input := filepath.Join(root, "first-install-input.json")
-		if err := atomicPrivateFile(input, b); err != nil {
+		receipt := StoreReceipt{Schema: 1, StoreID: identity.StoreID, OwnerID: "native-local", KeyID: "native-local", SourceCommit: "native", StorageInitialized: true}
+		receiptPath := filepath.Join(root, "store-identity.json")
+		raw, err := privateRead(receiptPath)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			if err := writeFirstRuntimeJSON(receiptPath, receipt); err != nil {
+				return err
+			}
+		case err != nil:
 			return err
+		default:
+			var existing StoreReceipt
+			if err := json.Unmarshal(raw, &existing); err != nil || existing != receipt {
+				return errors.New("原生存储初始化回执与内容库身份不同")
+			}
 		}
-		if err := runFirstStore(ctx, root, python, resources, "--config", input); err != nil {
-			return err
-		}
-		b, err = privateRead(filepath.Join(root, "store-identity.json"))
-		if err != nil {
-			return err
-		}
-		var receipt StoreReceipt
-		if err := json.Unmarshal(b, &receipt); err != nil {
-			return err
-		}
-		if receipt.Schema != 1 || !receipt.StorageInitialized || receipt.StoreID != identity.StoreID || receipt.SourceCommit != identity.SourceCommit || receipt.OwnerID == "" || receipt.KeyID == "" {
-			return errors.New("官方存储初始化回执不完整")
-		}
-		if _, err := privateRead(filepath.Join(root, "owner.token")); err != nil {
-			return err
-		}
-		result = StoreResult{Receipt: receipt, Root: root, TokenFile: filepath.Join(root, "owner.token"), Python: python, Source: sourcePath, Archive: archive, ModelCache: modelCache, Resources: resources}
+		result = StoreResult{Receipt: receipt, Root: root, TokenFile: tokenFile, Resources: resources}
 		return nil
 	})
 	return result, err
 }
 
-func runFirstStore(ctx context.Context, root, python, resources string, args ...string) error {
-	command := []string{"-s", "-B", "-m", "engines.cognee.first_install_store"}
-	return runManagedInDir(ctx, root, resources, python, []string{"PYTHONPATH=" + resources, "PYTHONNOUSERSITE=1"}, append(command, args...)...)
-}
-
-// CheckFirstStoreResources exercises the packaged initializer in a disposable
-// directory using only the application's verified runtime resources.
-func CheckFirstStoreResources(ctx context.Context, python string, assets fs.FS) error {
-	if !filepath.IsAbs(python) {
-		return errors.New("first-store resource check needs an absolute Python executable path")
-	}
-	temp, err := filepath.EvalSymlinks(os.TempDir())
+func checkNativeStoreLocation(root string) error {
+	resolved, err := prospectivePath(root)
 	if err != nil {
 		return err
 	}
-	root, err := os.MkdirTemp(temp, "memlane-first-store-check-")
-	if err != nil {
-		return err
+	if home, err := os.UserHomeDir(); err == nil {
+		legacy := filepath.Join(home, ".memlane", "library")
+		resolvedLegacy, err := prospectivePath(legacy)
+		if filepath.Clean(root) == legacy || (err == nil && (resolved == resolvedLegacy || isStrictChild(resolvedLegacy, resolved))) {
+			return errors.New("原生日常库必须与旧版内容库分开")
+		}
 	}
-	defer os.RemoveAll(root)
-	resources, err := PrepareRuntimeResources(ctx, filepath.Join(root, "installation"), assets)
-	if err != nil {
-		return err
+	for _, marker := range []string{"cognee_db", "cache.db", "system/databases/cognee_db", "cognee.lancedb", "cognee_graph_kuzu"} {
+		if _, err := os.Lstat(filepath.Join(resolved, marker)); err == nil {
+			return errors.New("检测到旧版内容库，请使用独立的原生库目录")
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 	}
-	return runFirstStore(ctx, root, python, resources, "--check-resources")
+	return nil
 }

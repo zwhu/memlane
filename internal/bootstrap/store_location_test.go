@@ -17,7 +17,7 @@ func TestProspectiveStoreRoot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	current := filepath.Join(home, ".memlane", "library")
+	current := filepath.Join(home, ".memlane", "library-native")
 	legacy := filepath.Join(filepath.Dir(config), "library")
 	assertStore := func(config, want string) {
 		t.Helper()
@@ -34,7 +34,7 @@ func TestProspectiveStoreRoot(t *testing.T) {
 	if err := os.MkdirAll(legacy, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	assertStore(config, legacy)
+	assertStore(config, current)
 	if _, err := PrepareDefaultStoreParent(current); err != nil {
 		t.Fatal(err)
 	}
@@ -48,16 +48,21 @@ func TestProspectiveStoreRoot(t *testing.T) {
 	if err := os.Mkdir(current, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ProspectiveStoreRoot(config); err == nil {
-		t.Fatal("resolved two distinct library locations")
-	}
-	if err := os.Remove(legacy); err != nil {
+	legacyHome := filepath.Join(filepath.Dir(current), "library")
+	if err := os.Mkdir(legacyHome, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(current, legacy); err != nil {
-		t.Fatal(err)
+	for _, library := range []string{legacy, legacyHome} {
+		if err := os.WriteFile(filepath.Join(library, "cache.db"), []byte("legacy"), 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	assertStore(config, current)
+	for _, library := range []string{legacy, legacyHome} {
+		if got, err := os.ReadFile(filepath.Join(library, "cache.db")); err != nil || string(got) != "legacy" {
+			t.Fatalf("legacy library changed: %q, %v", got, err)
+		}
+	}
 	if err := os.Chmod(filepath.Dir(current), 0o755); err != nil {
 		t.Fatal(err)
 	}

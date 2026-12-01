@@ -260,22 +260,10 @@ func loadAppRuntimeConfig(configuration string, firstDefault bool) (app.Config, 
 	if err != nil {
 		return cfg, resolvedRuntime{}, configErr, err
 	}
-	if resolved.Engine == "native" {
-		cfg.ProjectControl = &app.ProjectControlConfig{URL: resolved.GatewayURL, ManagementTokenFile: rt.ManagementTokenFile}
-		cfg.ServiceURL = ""
-		if configErr != nil && configErr.Error() == "project_control.url or service_url required" {
-			configErr = nil
-		}
-	} else {
-		if cfg.ProjectControl == nil {
-			cfg.ProjectControl = &app.ProjectControlConfig{}
-		}
-		cfg.ProjectControl.URL = resolved.GatewayURL
-		cfg.ProjectControl.ManagementTokenFile = rt.ManagementTokenFile
-		if cfg.ServiceURL == "" {
-			cfg.ServiceURL = rt.EngineURL
-			configErr = nil
-		}
+	cfg.ProjectControl = &app.ProjectControlConfig{URL: resolved.GatewayURL, ManagementTokenFile: rt.ManagementTokenFile}
+	cfg.ServiceURL = ""
+	if configErr != nil && configErr.Error() == "project_control.url or service_url required" {
+		configErr = nil
 	}
 	return cfg, resolved, configErr, nil
 }

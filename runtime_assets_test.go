@@ -3,9 +3,9 @@ package memlane_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io/fs"
 	"os"
-	"path"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -25,20 +25,14 @@ func TestRuntimeAssetsMaterializeAndEmbedLocalScriptImports(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, pattern := range []string{
-		"engines/cognee/*.py", "engine/coding-memory-components.json",
-		"engine/embedding-components.json", "engine/cognee-adapter-rules.json", "engine/agents/pi/*.ts",
-		"engine/agents/pi/LICENSE.pi-cognee", "engine/prompts/*",
-		"web/official-graph/dist/*", "deps/models/*.json", "deps/cognee-rs/patches.json",
-		"deps/cognee-rs/Cargo.lock", "deps/cognee-rs/onnx-input-contract.patch",
+		"engine/agents/pi/*.ts", "engine/agents/pi/LICENSE.pi-cognee",
+		"engine/prompts/*", "web/official-graph/dist/*",
 	} {
 		matches, err := filepath.Glob(pattern)
 		if err != nil || len(matches) == 0 {
 			t.Fatalf("missing asset group %s: %v", pattern, err)
 		}
 		for _, name := range matches {
-			if strings.HasPrefix(filepath.Base(name), "test_") {
-				continue
-			}
 			disk, err := os.Stat(name)
 			if err != nil {
 				t.Fatal(err)
@@ -52,11 +46,6 @@ func TestRuntimeAssetsMaterializeAndEmbedLocalScriptImports(t *testing.T) {
 			if _, err := os.Stat(filepath.Join(destination, name)); err != nil {
 				t.Fatal(err)
 			}
-		}
-	}
-	for _, name := range []string{"engine/cognee-adapter-rules.json", "engine/prompts/cognee-knowledge-language.txt"} {
-		if _, err := fs.Stat(memlane.GoEngineAssets, name); err != nil {
-			t.Fatal(err)
 		}
 	}
 	// Verify embedded graph build.json reports zero missing distribution license texts.
@@ -75,8 +64,16 @@ func TestRuntimeAssetsMaterializeAndEmbedLocalScriptImports(t *testing.T) {
 	}
 
 	forbidden := []string{
-		path.Join("engine", "python") + "/", path.Join("engine", "agents", "opencode") + "/",
-		path.Join("engine", "patches") + "/", "engine/" + "managed-project" + "-plugin", "scripts/",
+		"engines/", "engine/python/", "engine/agents/opencode/", "engine/patches/",
+		"scripts/", "deps/cognee-rs/",
+	}
+	for _, name := range []string{
+		"engine/coding-memory-components.json", "engine/embedding-components.json",
+		"engine/cognee-adapter-rules.json", "engine/prompts/cognee-knowledge-language.txt",
+	} {
+		if _, err := fs.Stat(memlane.RuntimeAssets, name); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("retired asset %s: stat error = %v, want not exist", name, err)
+		}
 	}
 	if err := fs.WalkDir(memlane.RuntimeAssets, ".", func(name string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil || entry.IsDir() {
@@ -87,8 +84,8 @@ func TestRuntimeAssetsMaterializeAndEmbedLocalScriptImports(t *testing.T) {
 				t.Errorf("forbidden asset embedded: %s", name)
 			}
 		}
-		if strings.HasPrefix(path.Base(name), "test_") && strings.HasSuffix(name, ".py") {
-			t.Errorf("test module embedded: %s", name)
+		if strings.HasSuffix(name, ".py") {
+			t.Errorf("Python file embedded: %s", name)
 		}
 		return nil
 	}); err != nil {
