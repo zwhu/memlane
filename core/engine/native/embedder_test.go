@@ -9,9 +9,11 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/zwhu/memlane/core/engine"
@@ -293,5 +295,58 @@ func TestPrivateEmbeddingKeySize(t *testing.T) {
 	}
 	if _, err := readPrivateKeyFile(path); err == nil {
 		t.Fatal("accepted a 4097-byte key")
+	}
+}
+
+type canceledEmbeddingBody struct{}
+
+func (canceledEmbeddingBody) Read([]byte) (int, error) { return 0, context.Canceled }
+func (canceledEmbeddingBody) Close() error             { return nil }
+
+func TestHTTPEmbedderPreHeaderEOFFallsBackToFTSAndPreservesCancel(t *testing.T) {
+	newEmbedder := func(transport embeddingTransport) *HTTPEmbedder {
+		embedder := NewHTTPEmbedder(EmbeddingConfig{BaseURL: "http://localhost", Model: "m", Dims: 4})
+		embedder.client.Transport = transport
+		return embedder
+	}
+	for _, cause := range []error{io.EOF, io.ErrUnexpectedEOF} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			var fail atomic.Bool
+			embedder := newEmbedder(func(*http.Request) (*http.Response, error) {
+				if fail.Load() {
+					return nil, &url.Error{Op: "Post", URL: "http://localhost/v1/embeddings", Err: cause}
+				}
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"model":"m","data":[{"index":0,"embedding":[1,0,0,0]}]}`))}, nil
+			})
+			e := openTest(t, embedder)
+			doc := ingestDoc(t, e, "ds", "offline keyword", nil)
+			fail.Store(true)
+			_, err := embedder.Embed(t.Context(), []string{"keyword"})
+			if !errors.Is(err, ErrEmbedderUnavailable) || !errors.Is(err, cause) {
+				t.Fatal(err)
+			}
+			result := search(t, e, engine.SearchModeChunks, "keyword", []engine.Scope{{DatasetID: "ds"}}, engine.SearchFilters{})
+			if len(result.Hits) != 1 || result.Hits[0].DocumentID != doc.DocumentID {
+				t.Fatal(result)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name      string
+		transport embeddingTransport
+	}{
+		{"before headers", func(*http.Request) (*http.Response, error) {
+			return nil, &net.OpError{Op: "read", Net: "tcp", Err: context.Canceled}
+		}},
+		{"during body read", func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: 200, Body: canceledEmbeddingBody{}}, nil
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := newEmbedder(tc.transport).Embed(t.Context(), []string{"keyword"})
+			if !errors.Is(err, context.Canceled) || errors.Is(err, ErrEmbedderUnavailable) {
+				t.Fatal(err)
+			}
+		})
 	}
 }

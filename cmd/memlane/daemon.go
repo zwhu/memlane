@@ -243,9 +243,13 @@ func runDaemon(ctx context.Context, args []string, stdout, stderr io.Writer) int
 
 func serveDaemon(ctx context.Context, cfg runtimeConfig, attach bool, stdout io.Writer) error {
 	if cfg.Engine == "" || cfg.Engine == "cognee" {
+		canonicalRoot := cfg.StoreRoot
+		if root, err := canonicalizeExistingOrParent(cfg.StoreRoot); err == nil {
+			canonicalRoot = root
+		}
 		return serveResolvedDaemon(ctx, cfg, resolvedRuntime{
-			Engine: "cognee", CanonicalStoreRoot: cfg.StoreRoot, GatewayURL: cfg.GatewayURL,
-			GovernanceDBPath: filepath.Join(cfg.StoreRoot, "memlane.sqlite3"),
+			Engine: "cognee", CanonicalStoreRoot: canonicalRoot, GatewayURL: cfg.GatewayURL,
+			GovernanceDBPath: filepath.Join(canonicalRoot, "memlane.sqlite3"),
 			RequiresPython:   true, RequiresEngineLoopback: true,
 		}, attach, stdout)
 	}

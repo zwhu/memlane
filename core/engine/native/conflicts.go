@@ -66,7 +66,7 @@ func (e *Engine) reviewDatasetConflicts(ctx context.Context, ds string, backgrou
 	if background {
 		var due bool
 		err := e.store.Reader().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM conflict_watermarks
- WHERE dataset_id=? AND `+pendingConflictReview+` AND next_retry_at<=?)`, ds, nowText()).Scan(&due)
+ WHERE dataset_id=? AND `+pendingAutoConflictReview+` AND next_retry_at<=?)`, ds, nowText()).Scan(&due)
 		if err != nil || !due {
 			return err
 		}
@@ -76,12 +76,19 @@ func (e *Engine) reviewDatasetConflicts(ctx context.Context, ds string, backgrou
 	if err != nil {
 		return err
 	}
+	var nextRetries int
+	var exhausted bool
 	if err := e.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
-		return applyConflictReviewTx(ctx, tx, ds, plan)
+		var err error
+		nextRetries, exhausted, err = applyConflictReviewTx(ctx, tx, ds, plan)
+		return err
 	}); err != nil {
 		return err
 	}
-	if plan.err != nil && !background {
+	if plan.write {
+		e.setConflictRetryCount(ds, nextRetries)
+	}
+	if plan.err != nil && !background && !exhausted {
 		e.wakeConflictRecovery()
 	}
 	return plan.err
@@ -208,12 +215,13 @@ func conflictBatches(subjects []conflictSubject, last int64) [][]conflictSubject
 }
 
 type conflictReviewPlan struct {
-	write     bool
-	anchor    int64
-	updated   string
-	failed    []string
-	proposals []edgeSupersession
-	err       error
+	priorFailures int
+	write         bool
+	anchor        int64
+	updated       string
+	failed        []string
+	proposals     []edgeSupersession
+	err           error
 }
 
 func (e *Engine) planConflictReview(ctx context.Context, ds string, run structuredRun) (conflictReviewPlan, error) {
@@ -231,7 +239,7 @@ func (e *Engine) planConflictReview(ctx context.Context, ds string, run structur
 	for _, batch := range conflictBatches(snapshot.subjects, snapshot.last) {
 		var input strings.Builder
 		for _, subject := range batch {
-			fmt.Fprintf(&input, "Subject [e:%s] %s (%s)\n", subject.id, subject.name, subject.kind)
+			fmt.Fprintf(&input, "Subject [%s] %s (%s)\n", subject.id, subject.name, subject.kind)
 			for _, fact := range subject.facts {
 				fmt.Fprintf(&input, "[%s] (%s) %s --%s--> %s | %s\n", fact.id, fact.date, fact.src, fact.rel, fact.dst, clipped(fact.text, 600))
 			}
@@ -246,6 +254,7 @@ func (e *Engine) planConflictReview(ctx context.Context, ds string, run structur
 				callErr = err
 			}
 		} else {
+			response = normalizeConflictReview(response)
 			proposals = append(proposals, groundedSupersessions(batch, response)...)
 		}
 		for _, subject := range batch {
@@ -269,30 +278,112 @@ func (e *Engine) planConflictReview(ctx context.Context, ds string, run structur
 	if len(next) > 0 && callErr == nil {
 		callErr = &schemaError{"conflict_review_incomplete"}
 	}
-	return conflictReviewPlan{write: true, anchor: anchor, updated: snapshot.updated, failed: next, proposals: proposals, err: callErr}, nil
+	return conflictReviewPlan{priorFailures: e.conflictRetryCount(ds), write: true, anchor: anchor, updated: snapshot.updated, failed: next, proposals: proposals, err: callErr}, nil
 }
 
-func applyConflictReviewTx(ctx context.Context, tx *sql.Tx, ds string, plan conflictReviewPlan) error {
+func normalizeConflictReview(r conflictReview) conflictReview {
+	normalize := func(id string) string {
+		return strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(id), "e:"))
+	}
+	for i, id := range r.Reviewed {
+		r.Reviewed[i] = normalize(id)
+	}
+	for i := range r.Supersessions {
+		p := &r.Supersessions[i]
+		p.Old, p.New = normalize(p.Old), normalize(p.New)
+	}
+	return r
+}
+
+const (
+	conflictRetryBaseDelay   = time.Minute
+	conflictRetryMaxAttempts = 5 // Retries at 1m, 2m, 4m, 8m, and 16m.
+	conflictRetryExhausted   = "exhausted"
+	conflictExhaustedPrefix  = "conflict_review_retry_exhausted:"
+)
+
+func (e *Engine) conflictRetryCount(ds string) int {
+	e.conflictRetryMu.Lock()
+	defer e.conflictRetryMu.Unlock()
+	return e.conflictRetries[ds]
+}
+
+func (e *Engine) setConflictRetryCount(ds string, n int) {
+	e.conflictRetryMu.Lock()
+	defer e.conflictRetryMu.Unlock()
+	if n == 0 {
+		delete(e.conflictRetries, ds)
+		return
+	}
+	if e.conflictRetries == nil {
+		e.conflictRetries = make(map[string]int)
+	}
+	e.conflictRetries[ds] = n
+}
+
+func persistedConflictFailures(prevErr, prevRetry, prevUpdated string) int {
+	if prevErr == "" {
+		return 0
+	}
+	if prevRetry == conflictRetryExhausted {
+		return conflictRetryMaxAttempts
+	}
+	retry, retryErr := time.Parse(timestampLayout, prevRetry)
+	updated, updatedErr := time.Parse(timestampLayout, prevUpdated)
+	if retryErr != nil || updatedErr != nil || !retry.After(updated) {
+		return 0
+	}
+	delay := retry.Sub(updated)
+	count := 0
+	for d := conflictRetryBaseDelay; count < conflictRetryMaxAttempts && delay >= d; d *= 2 {
+		count++
+	}
+	return count
+}
+
+func applyConflictReviewTx(ctx context.Context, tx *sql.Tx, ds string, plan conflictReviewPlan) (nextRetries int, exhausted bool, err error) {
 	if !plan.write {
-		return nil
+		return 0, false, nil
 	}
 	if err := applySupersessions(ctx, tx, ds, plan.proposals); err != nil {
-		return err
+		return 0, false, err
 	}
 	lastError, retry := "", ""
+	now := time.Now().UTC()
+	stamp := now.Format(timestampLayout)
 	if plan.err != nil {
+		var prevErr, prevRetry, prevUpdated string
+		err := tx.QueryRowContext(ctx, `SELECT last_error,next_retry_at,updated_at FROM conflict_watermarks WHERE dataset_id=?`, ds).Scan(&prevErr, &prevRetry, &prevUpdated)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return 0, false, err
+		}
+		nextRetries = 1
+		if prevErr != "" {
+			nextRetries += max(persistedConflictFailures(prevErr, prevRetry, prevUpdated), plan.priorFailures)
+		}
 		lastError = extractErrorClass(engine.ExtractModeConflictReview, plan.err)
-		retry = time.Now().UTC().Add(time.Minute).Format(timestampLayout)
+		exhausted = nextRetries > conflictRetryMaxAttempts
+		if exhausted {
+			retry = conflictRetryExhausted
+			if !strings.HasPrefix(lastError, conflictExhaustedPrefix) {
+				lastError = conflictExhaustedPrefix + lastError
+			}
+		} else {
+			delay := conflictRetryBaseDelay << (nextRetries - 1)
+			retry = now.Add(delay).Format(timestampLayout)
+		}
 	}
-	_, err := tx.ExecContext(ctx, `INSERT INTO conflict_watermarks(dataset_id,last_reviewed_seq,dirty,failed_entity_ids_json,last_error,next_retry_at,updated_at)
+	_, err = tx.ExecContext(ctx, `INSERT INTO conflict_watermarks(dataset_id,last_reviewed_seq,dirty,failed_entity_ids_json,last_error,next_retry_at,updated_at)
   VALUES(?,?,?,?,?,?,?) ON CONFLICT(dataset_id) DO UPDATE SET last_reviewed_seq=excluded.last_reviewed_seq,
   dirty=excluded.dirty OR (conflict_watermarks.dirty AND conflict_watermarks.updated_at<>?),
   failed_entity_ids_json=excluded.failed_entity_ids_json,last_error=excluded.last_error,next_retry_at=excluded.next_retry_at,updated_at=excluded.updated_at`,
-		ds, plan.anchor, len(plan.failed) > 0, jsonList(plan.failed), lastError, retry, nowText(), plan.updated)
-	return err
+		ds, plan.anchor, len(plan.failed) > 0, jsonList(plan.failed), lastError, retry, stamp, plan.updated)
+	return nextRetries, exhausted, err
 }
 
 const pendingConflictReview = "(dirty=1 OR (failed_entity_ids_json<>'' AND failed_entity_ids_json<>'[]'))"
+
+const pendingAutoConflictReview = pendingConflictReview + " AND next_retry_at<>'" + conflictRetryExhausted + "'"
 
 func (e *Engine) wakeConflictRecovery() {
 	select {
@@ -306,7 +397,7 @@ func (e *Engine) wakeConflictRecovery() {
 func (e *Engine) recoverConflictReviews() {
 	for e.bgCtx.Err() == nil {
 		e.modelMu.Lock()
-		ready := !e.modelClosing && e.model.Mode == "ready" && (e.completer != nil || len(e.model.config) > 0)
+		ready := !e.modelClosing && e.model.Mode == "ready" && len(e.model.config) > 0
 		e.modelMu.Unlock()
 		if !ready {
 			if !e.waitForConflictRecovery(0) {
@@ -316,7 +407,7 @@ func (e *Engine) recoverConflictReviews() {
 		}
 		var ds, retry string
 		err := e.store.Reader().QueryRowContext(e.bgCtx, `SELECT dataset_id,next_retry_at FROM conflict_watermarks
- WHERE `+pendingConflictReview+` ORDER BY next_retry_at,dataset_id LIMIT 1`).Scan(&ds, &retry)
+ WHERE `+pendingAutoConflictReview+` ORDER BY next_retry_at,dataset_id LIMIT 1`).Scan(&ds, &retry)
 		if errors.Is(err, sql.ErrNoRows) {
 			if !e.waitForConflictRecovery(0) {
 				return

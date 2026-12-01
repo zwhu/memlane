@@ -42,16 +42,18 @@ type Engine struct {
 	closed    bool
 	closeErr  error
 
-	conflictWake chan struct{}
-	bgCtx        context.Context
-	bgCancel     context.CancelFunc
-	bgWG         sync.WaitGroup
-	bgSlots      chan struct{}
-	bgWake       chan struct{}
-	bgMu         sync.Mutex
-	bgQueue      []string
-	bgJobs       map[string]bool        // true when a running job needs another pass
-	fileScans    map[[2]string]struct{} // guarded by bgMu
+	conflictRetryMu sync.Mutex
+	conflictRetries map[string]int
+	conflictWake    chan struct{}
+	bgCtx           context.Context
+	bgCancel        context.CancelFunc
+	bgWG            sync.WaitGroup
+	bgSlots         chan struct{}
+	bgWake          chan struct{}
+	bgMu            sync.Mutex
+	bgQueue         []string
+	bgJobs          map[string]bool        // true when a running job needs another pass
+	fileScans       map[[2]string]struct{} // guarded by bgMu
 }
 
 var (

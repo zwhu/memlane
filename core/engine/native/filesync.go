@@ -181,7 +181,7 @@ func (e *Engine) SyncFiles(ctx context.Context, req engine.FileSyncRequest) (eng
 	}
 	insertedChunks := false
 	err = e.store.WithWriteTx(workCtx, func(tx *sql.Tx) error {
-		if err := e.commitFileScan(workCtx, tx, walk.files, walk.exclusions, req.CanonicalPath, &out, &insertedChunks); err != nil {
+		if err := e.commitFileScan(workCtx, tx, walk.files, walk.exclusions, req.CanonicalPath, opened, &out, &insertedChunks); err != nil {
 			return err
 		}
 		out.FinishedAt = nowText()
@@ -623,7 +623,7 @@ func splitFileChunks(path, body string) []ChunkRecord {
 	return chunks
 }
 
-func (e *Engine) commitFileScan(ctx context.Context, tx *sql.Tx, files []scannedFile, exclusions []scanExclusion, canonicalRoot string, out *engine.FileSyncResult, insertedChunks *bool) error {
+func (e *Engine) commitFileScan(ctx context.Context, tx *sql.Tx, files []scannedFile, exclusions []scanExclusion, canonicalRoot string, rootInfo os.FileInfo, out *engine.FileSyncResult, insertedChunks *bool) error {
 	ds := out.DatasetID
 	existing, err := activeFiles(ctx, tx, ds, out.RootID)
 	if err != nil {
@@ -631,10 +631,6 @@ func (e *Engine) commitFileScan(ctx context.Context, tx *sql.Tx, files []scanned
 	}
 	revoked := make(map[string]indexedFile)
 	if len(exclusions) > 0 {
-		rootInfo, err := os.Stat(canonicalRoot)
-		if err != nil {
-			return err
-		}
 		for path, old := range existing {
 			if isExcludedFilePath(path, canonicalRoot, rootInfo, exclusions) {
 				revoked[path] = old

@@ -137,7 +137,7 @@ func TestResolveNativeRuntime(t *testing.T) {
 		require(t, err)
 		if resolved.Engine != "cognee" || !resolved.RequiresPython || !resolved.RequiresEngineLoopback ||
 			resolved.NativeDBPath != "" || resolved.GatewayURL != "http://127.0.0.1:18790" ||
-			resolved.CanonicalStoreRoot != filepath.Join(filepath.Dir(path), "legacy") {
+			resolved.CanonicalStoreRoot != filepath.Join(canonicalBase, ".local", "daily-native", "legacy") {
 			t.Fatalf("legacy resolution = %+v", resolved)
 		}
 	}
@@ -931,6 +931,97 @@ func TestNativeDaemonAgentBridgeRestartReconcilesHandoff(t *testing.T) {
 	}
 }
 
+func TestNativeTimeline2ReconcileOutsideStartupHydratesModelConfig(t *testing.T) {
+	for _, language := range []string{"zh-CN", "en"} {
+		t.Run(language, func(t *testing.T) {
+			ctx := t.Context()
+			root := t.TempDir()
+			store, err := domain.OpenStore(filepath.Join(root, "memlane.sqlite3"))
+			require(t, err)
+			t.Cleanup(func() { require(t, store.Close()) })
+			profile, err := store.SaveGenerationProfile(ctx, domain.GenerationProfile{
+				ProfileID: "target", Revision: 1, Mode: "agent_bridge", BridgeKind: agents.HostTraeX, Model: "target-model",
+			}, "")
+			require(t, err)
+			require(t, store.UpsertGenerationHandoff(ctx, domain.GenerationHandoff{
+				OperationID: "op1", ProfileID: profile.ProfileID, ProfileRevision: profile.Revision,
+				Digest: profile.Digest, Status: "result_unknown",
+			}))
+			state, err := store.GetGenerationConfiguration(ctx)
+			require(t, err)
+			if state.ActiveProfileID != "" {
+				t.Fatalf("active profile before reconciliation = %q", state.ActiveProfileID)
+			}
+
+			cfg := native.Config{
+				DBPath: filepath.Join(root, "memory.sqlite3"), StorePath: root, Completer: nativeTimeline2Completer{},
+			}
+			initial, err := native.Open(ctx, cfg)
+			require(t, err)
+			t.Cleanup(func() { require(t, initial.Close()) })
+			applied, err := initial.ApplyModel(ctx, engine.ApplyModelRequest{
+				OperationID: "op1", OutputLanguage: "zh-CN",
+				GenerationConfig: map[string]any{
+					"mode": "agent_bridge", "model": "target-model", "bridge_kind": agents.HostTraeX, "endpoint": gateway.InProcessBridgeEndpoint,
+				},
+			})
+			require(t, err)
+			if !applied.OK || !applied.Applied {
+				t.Fatalf("initial apply = %+v", applied)
+			}
+			require(t, initial.Close())
+
+			eng, err := native.Open(ctx, cfg)
+			require(t, err)
+			t.Cleanup(func() { require(t, eng.Close()) })
+			srv, err := gateway.NewServer(gateway.Config{
+				Store: store, Engine: eng, ManagementToken: nativeTestManagement, InProcessBridge: true, OutputLanguage: language,
+			})
+			require(t, err)
+			t.Cleanup(func() { require(t, srv.Shutdown(context.Background())) })
+			nativeHandlerRequest(t, srv.Handler(), "GET", "/api/generation", "", 200)
+			row, err := store.GetGenerationHandoff(ctx, "op1")
+			require(t, err)
+			state, err = store.GetGenerationConfiguration(ctx)
+			require(t, err)
+			if row.Status != "applied" || !row.ActiveCommitted || state.ActiveProfileID != "target" {
+				t.Fatalf("reconciled handoff = %+v, active = %q", row, state.ActiveProfileID)
+			}
+
+			scope := engine.Scope{DatasetID: "ds"}
+			entry, err := eng.Ingest(ctx, engine.IngestRequest{
+				Scope: scope, Kind: engine.IngestKindCaptureQA,
+				Content:    map[string]any{"qa_id": "qa", "question": "What is the store?", "answer": "SQLite."},
+				SourceMeta: engine.SourceMeta{SessionID: "timeline-2", ContextDate: "2026-11-01"},
+			})
+			require(t, err)
+			out, err := eng.Extract(ctx, engine.ExtractRequest{
+				Scope: scope, Mode: engine.ExtractModeSessions, ExpectedEntryIDs: []string{entry.EntryID},
+			})
+			require(t, err)
+			if !out.OK {
+				t.Fatalf("extraction after reconciliation = %+v", out)
+			}
+		})
+	}
+}
+
+type nativeTimeline2Completer struct{}
+
+func (nativeTimeline2Completer) Complete(_ context.Context, req native.CompletionRequest) (native.CompletionResponse, error) {
+	if req.GenerationConfig["model"] != "target-model" {
+		return native.CompletionResponse{}, errors.New("target model configuration was not hydrated")
+	}
+	return native.CompletionResponse{
+		Content:     `{"lessons":[],"entities":[],"edges":[]}`,
+		ModelDigest: req.ExpectedModelDigest,
+	}, nil
+}
+
+func (nativeTimeline2Completer) Probe(context.Context, engine.ProbeRequest) (engine.ProbeResult, error) {
+	return engine.ProbeResult{}, errors.New("unexpected probe")
+}
+
 type nativeFileTestCompleter struct{}
 
 func (nativeFileTestCompleter) Complete(_ context.Context, req native.CompletionRequest) (native.CompletionResponse, error) {
@@ -1288,4 +1379,77 @@ func nativeProbeReply(call int) string {
 		return "OK"
 	}
 	return `{"ok":true,"summary":"Reserve port 8743 for the local catalog."}`
+}
+
+func TestResolveCogneeSymlinkedStoreRootOpensDomainStore(t *testing.T) {
+	base := t.TempDir()
+	daily := filepath.Join(base, ".local", "daily")
+	library := filepath.Join(base, "library")
+	require(t, os.Mkdir(library, 0o700))
+	require(t, os.MkdirAll(daily, 0o700))
+	alias := filepath.Join(daily, "official-store")
+	require(t, os.Symlink(library, alias))
+	canonicalLibrary, err := filepath.EvalSymlinks(library)
+	require(t, err)
+
+	for _, name := range []string{"", "cognee"} {
+		path := writeNativeRuntime(t, filepath.Join(daily, "runtime.json"), map[string]any{
+			"engine": name, "store_root": alias,
+		})
+		cfg, err := readRuntime(path)
+		require(t, err)
+		resolved, err := resolveRuntime(cfg)
+		require(t, err)
+		if resolved.CanonicalStoreRoot != canonicalLibrary || resolved.GovernanceDBPath != filepath.Join(canonicalLibrary, "memlane.sqlite3") {
+			t.Fatalf("engine %q resolved to %+v, want store root %q", name, resolved, canonicalLibrary)
+		}
+		store, err := domain.OpenStore(resolved.GovernanceDBPath)
+		require(t, err)
+		require(t, store.Close())
+	}
+}
+
+func TestNativeStoreRejectsHardLinksToLegacyCogneeFiles(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	library := filepath.Join(home, ".memlane", "library")
+	require(t, os.MkdirAll(library, 0o700))
+	for _, name := range []string{"cache.db", "cognee_db"} {
+		path := filepath.Join(library, name)
+		require(t, os.WriteFile(path, []byte(name), 0o644))
+		require(t, os.Chmod(path, 0o644))
+	}
+
+	nativeStoreRoot := filepath.Join(t.TempDir(), "store")
+	require(t, os.Mkdir(nativeStoreRoot, 0o700))
+	cfg := runtimeConfig{Engine: "native", ExplicitStore: nativeStoreRoot,
+		ManagementTokenFile: filepath.Join(nativeStoreRoot, "token"),
+		ExplicitGateway:     "http://127.0.0.1:18890", GatewayURL: "http://127.0.0.1:18890"}
+	require(t, os.WriteFile(cfg.ManagementTokenFile, []byte(nativeTestManagement), 0o600))
+	resolved, err := resolveRuntime(cfg)
+	require(t, err)
+	for i, name := range []string{"memory.sqlite3", "memlane.sqlite3", "memory.sqlite3-wal", "memory.sqlite3-shm"} {
+		t.Run(name, func(t *testing.T) {
+			legacy := []string{"cache.db", "cognee_db"}[i%2]
+			link := filepath.Join(nativeStoreRoot, name)
+			require(t, os.Link(filepath.Join(library, legacy), link))
+			t.Cleanup(func() { require(t, os.Remove(link)) })
+			if _, err := resolveRuntime(cfg); err == nil || !strings.Contains(err.Error(), "hard link") {
+				t.Errorf("resolve runtime: %v", err)
+			}
+			if err := serveResolvedDaemon(t.Context(), cfg, resolved, false, io.Discard); err == nil || !strings.Contains(err.Error(), "hard link") {
+				t.Errorf("serve daemon with hard link added after resolution: %v", err)
+			}
+			for _, name := range []string{"cache.db", "cognee_db"} {
+				path := filepath.Join(library, name)
+				info, err := os.Stat(path)
+				require(t, err)
+				data, err := os.ReadFile(path)
+				require(t, err)
+				if info.Mode() != 0o644 || string(data) != name {
+					t.Errorf("%s changed: mode=%v, data=%q", name, info.Mode(), data)
+				}
+			}
+		})
+	}
 }

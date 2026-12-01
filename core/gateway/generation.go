@@ -2180,6 +2180,17 @@ func (s *Server) reconcileRegisteredHandoff(caller context.Context, row domain.G
 		return false
 	}
 	if statusErr == nil && status.OK && status.ModelDigest == targetDigest {
+		if s.cfg.InProcessBridge {
+			req := engine.ApplyModelRequest{GenerationConfig: cfg, OutputLanguage: s.cfg.OutputLanguage, OperationID: row.OperationID}
+			res, applyErr := s.applyRegisteredHandoff(ctx, req)
+			if errors.Is(applyErr, engine.ErrConflict) {
+				req.OperationID = "reconcile-" + rand.Text()
+				res, applyErr = s.applyRegisteredHandoff(ctx, req)
+			}
+			if applyErr != nil || !res.OK || !res.Applied {
+				return false
+			}
+		}
 		return s.commitReconciledApplied(ctx, &row, stored, targetDigest, float64(time.Now().UnixMilli())/1000)
 	}
 	// An old digest can also mean the engine is still draining. Reuse the exact operation.

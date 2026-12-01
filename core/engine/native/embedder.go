@@ -113,6 +113,9 @@ func (e *HTTPEmbedder) Embed(ctx context.Context, texts []string) ([][]float32, 
 	}
 	responseBody, err := io.ReadAll(io.LimitReader(resp.Body, maxEmbedRespBytes+1))
 	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return nil, err
+		}
 		return nil, fmt.Errorf("%w: read embeddings response: %w", ErrEmbedderUnavailable, err)
 	}
 	if len(responseBody) > maxEmbedRespBytes {
@@ -180,10 +183,13 @@ func readPrivateKeyFile(path string) (string, error) {
 }
 
 func embeddingTransportError(err error) error {
+	if errors.Is(err, context.Canceled) {
+		return err
+	}
 	var op *net.OpError
 	var dns *net.DNSError
 	var network net.Error
-	if errors.Is(err, context.DeadlineExceeded) || errors.As(err, &op) || errors.As(err, &dns) || errors.As(err, &network) && network.Timeout() {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.As(err, &op) || errors.As(err, &dns) || errors.As(err, &network) && network.Timeout() {
 		return fmt.Errorf("%w: %w", ErrEmbedderUnavailable, err)
 	}
 	return err

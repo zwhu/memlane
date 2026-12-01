@@ -1,11 +1,14 @@
 package domain
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"syscall"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestOpenPrivateSQLiteRejectsSymlinks(t *testing.T) {
@@ -90,8 +93,11 @@ func TestOpenPrivateSQLiteVerificationKeepsLocks(t *testing.T) {
 	if _, err := db.Exec("CREATE TABLE test (id INTEGER)"); err != nil {
 		t.Fatal(err)
 	}
-	mainInfo, err := os.Lstat(path)
-	if err != nil {
+	var dirSt, mainSt unix.Stat_t
+	if err := unix.Stat(filepath.Dir(path), &dirSt); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Stat(path, &mainSt); err != nil {
 		t.Fatal(err)
 	}
 	for _, suffix := range []string{"", "-wal", "-shm"} {
@@ -109,12 +115,66 @@ func TestOpenPrivateSQLiteVerificationKeepsLocks(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := verifySQLiteFiles(path, mainInfo); err != nil {
+	if err := verifySQLiteFiles(path, &dirSt, &mainSt); err != nil {
 		t.Fatal(err)
 	}
 	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestOpenPrivateSQLiteVerificationKeepsLocks$")
 	cmd.Env = append(os.Environ(), probePath+"="+path)
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("lock probe: %v\n%s", err, output)
+	}
+}
+
+func TestOpenPrivateSQLiteRejectsSymlinkParentWithoutWrites(t *testing.T) {
+	targetDir := t.TempDir()
+	linkDir := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(targetDir, linkDir); err != nil {
+		t.Fatal(err)
+	}
+	files := []string{"database", "memlane.sqlite3"}
+	for _, name := range files {
+		path := filepath.Join(targetDir, name)
+		if err := os.WriteFile(path, []byte("untouched"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"database", filepath.Join("sub", "database")} {
+		path := filepath.Join(linkDir, name)
+		db, err := OpenPrivateSQLite(path)
+		if db != nil {
+			db.Close()
+		}
+		if !errors.Is(err, unix.ELOOP) {
+			t.Errorf("OpenPrivateSQLite(%q) = %v, want ELOOP", path, err)
+		}
+	}
+	store, err := OpenStore(filepath.Join(linkDir, "memlane.sqlite3"))
+	if store != nil {
+		store.Close()
+	}
+	if !errors.Is(err, unix.ELOOP) {
+		t.Errorf("OpenStore = %v, want ELOOP", err)
+	}
+
+	entries, err := os.ReadDir(targetDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != len(files) {
+		t.Errorf("unexpected target entries: %v", entries)
+	}
+	for _, name := range files {
+		path := filepath.Join(targetDir, name)
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil || info.Mode() != 0o644 || string(data) != "untouched" {
+			t.Errorf("%s changed: mode=%v, data=%q, err=%v", name, info.Mode(), data, err)
+		}
 	}
 }

@@ -248,10 +248,14 @@ func TestExtractFallbackClosureAndOutcomes(t *testing.T) {
 	var id string
 	var schemas []string
 	fail := false
+	var rejection error
 	cfg := Config{StorePath: t.TempDir(), Completer: completionFunc(func(_ context.Context, r CompletionRequest) (string, error) {
 		schemas = append(schemas, r.SchemaName)
 		switch r.SchemaName {
 		case "CodingDistillAndGraph":
+			if rejection != nil {
+				return "", rejection
+			}
 			return fmt.Sprintf(`{"lessons":[%s],"entities":[],"edges":[]}`, lessonJSON("foreign", "state", "key", "invalid")), nil
 		case "CodingDistillOnly":
 			return fmt.Sprintf(`{"lessons":[%s]}`, lessonJSON(id, "state", "key", "valid")), nil
@@ -265,62 +269,85 @@ func TestExtractFallbackClosureAndOutcomes(t *testing.T) {
 			return "", errors.New("unexpected schema")
 		}
 	})}
+	ctx := t.Context()
 	e := openSlice2(t, cfg)
 	id = qaCapture(t, e, "s", "")
-	reply, err := e.Extract(t.Context(), extractionRequest("fallback", id))
-	if !errors.Is(err, errSchemaSplitFallback) || reply.OK || outcome(t, e, id) != "pending" ||
-		!slices.Equal(schemas, []string{"CodingDistillAndGraph"}) {
+	reply, err := e.Extract(ctx, extractionRequest("semantic", id))
+	var schema *schemaError
+	if !errors.As(err, &schema) || schema.code != "lesson_source_invalid" || reply.OK ||
+		outcome(t, e, id) != "pending" || !slices.Equal(schemas, []string{"CodingDistillAndGraph"}) {
 		t.Fatal(reply, err, schemas)
 	}
-	var count int
-	var phase, class string
-	must(t, e.store.Reader().QueryRow("SELECT phase,error_class,llm_calls FROM extract_attempts WHERE attempt_id='fallback'").Scan(&phase, &class, &count))
-	if phase != "failed" || class != schemaSplitFallbackClass || count != 1 {
-		t.Fatal(phase, class, count)
-	}
-	must(t, e.store.Reader().QueryRow("SELECT count(*) FROM documents WHERE kind='memory'").Scan(&count))
-	if count != 0 {
-		t.Fatalf("discovery published %d memory documents", count)
-	}
-	must(t, e.Close())
-	e = openSlice2(t, cfg)
+
 	schemas = nil
-	good, err := e.Extract(t.Context(), extractionRequest("retry", id))
+	rejection = &engine.EngineError{Code: "codex_schema_unsupported"}
+	good, err := e.Extract(ctx, extractionRequest("fallback", id))
 	must(t, err)
-	must(t, e.store.Reader().QueryRow("SELECT llm_calls FROM extract_attempts WHERE attempt_id='retry'").Scan(&count))
-	if !good.OK || len(good.TouchedDocIDs) != 1 || count != 2 || !slices.Equal(schemas, []string{"CodingDistillOnly", "GraphExtraction"}) {
-		t.Fatal(good, count, schemas)
+	allSchemas := []string{"CodingDistillAndGraph", "CodingDistillOnly", "GraphExtraction"}
+	if !good.OK || len(good.TouchedDocIDs) != 1 || !slices.Equal(schemas, allSchemas) {
+		t.Fatal(good, schemas)
+	}
+	var count int
+	must(t, e.store.Reader().QueryRow("SELECT count(*) FROM documents WHERE kind='memory'").Scan(&count))
+	if count != 1 {
+		t.Fatalf("memory documents = %d", count)
 	}
 	must(t, e.store.Reader().QueryRow("SELECT count(*) FROM edge_sources WHERE document_id=?", good.TouchedDocIDs[0]).Scan(&count))
 	if count != 1 {
-		t.Fatalf("retry graph sources = %d", count)
+		t.Fatalf("graph sources = %d", count)
 	}
-	schemas = nil
-	id = qaCapture(t, e, "cached", "")
-	cached, err := e.Extract(t.Context(), extractionRequest("cached", id))
+	runs, err := e.ListPipelineRuns(ctx, engine.PipelineRunsQuery{DatasetID: "ds"})
 	must(t, err)
-	must(t, e.store.Reader().QueryRow("SELECT llm_calls FROM extract_attempts WHERE attempt_id='cached'").Scan(&count))
-	if !cached.OK || len(cached.TouchedDocIDs) != 1 || count != 2 || !slices.Equal(schemas, []string{"CodingDistillOnly", "GraphExtraction"}) {
-		t.Fatal(cached, count, schemas)
+	if len(runs) != 2 {
+		t.Fatal(runs)
 	}
-	must(t, e.store.Reader().QueryRow("SELECT count(*) FROM edge_sources WHERE document_id=?", cached.TouchedDocIDs[0]).Scan(&count))
-	if count != 1 {
-		t.Fatalf("cached graph sources = %d", count)
+	for _, run := range runs {
+		if strings.HasPrefix(run.ID, splitSchemaAttemptPrefix) {
+			t.Fatal(run)
+		}
 	}
-	schemas = nil
+
+	must(t, e.Close())
+	cfg.StorePath = t.TempDir()
+	openRetryEngine := func() *Engine {
+		e := openSlice2(t, cfg)
+		_, err := e.ApplyModel(ctx, engine.ApplyModelRequest{
+			OperationID: "retry-model", GenerationConfig: map[string]any{"mode": "agent_bridge", "model": "retry-model"},
+		})
+		must(t, err)
+		return e
+	}
+	e = openRetryEngine()
+	id = qaCapture(t, e, "retry", "")
+	rejection = &schemaError{"completion_schema_unsupported"}
 	fail = true
-	id = qaCapture(t, e, "invalid", "")
-	reply, err = e.Extract(t.Context(), extractionRequest("invalid", id))
-	if err == nil || reply.OK || outcome(t, e, id) != "pending" {
-		t.Fatalf("%+v %v", reply, err)
-	}
-	must(t, e.store.Reader().QueryRow(`SELECT phase,error_class,llm_calls FROM extract_attempts WHERE attempt_id='invalid'`).Scan(&phase, &class, &count))
-	if phase != "failed" || class != "graph_endpoint_invalid" || count != 2 || !slices.Equal(schemas, []string{"CodingDistillOnly", "GraphExtraction"}) {
-		t.Fatal(phase, class, count, schemas)
+	schemas = nil
+	req := extractionRequest("same-retry-id", id)
+	reply, err = e.Extract(ctx, req)
+	if !errors.As(err, &schema) || schema.code != "graph_endpoint_invalid" || reply.OK ||
+		outcome(t, e, id) != "pending" || !slices.Equal(schemas, allSchemas) {
+		t.Fatal(reply, err, schemas)
 	}
 	must(t, e.store.Reader().QueryRow("SELECT count(*) FROM documents WHERE kind='memory'").Scan(&count))
-	if count != 2 {
-		t.Fatalf("invalid graph published a lesson: %d memory documents", count)
+	if count != 0 {
+		t.Fatalf("failed graph published %d memory documents", count)
+	}
+
+	fail = false
+	for _, attempt := range []string{"same-retry-id", "after-second-restart"} {
+		must(t, e.Close())
+		e = openRetryEngine()
+		if attempt != req.AttemptID {
+			req = extractionRequest(attempt, qaCapture(t, e, "another-session", ""))
+			id = req.ExpectedEntryIDs[0]
+		}
+		schemas = nil
+		good, err = e.Extract(ctx, req)
+		must(t, err)
+		must(t, e.store.Reader().QueryRow("SELECT llm_calls FROM extract_attempts WHERE attempt_id=?", attempt).Scan(&count))
+		if !good.OK || count != 2 || !slices.Equal(schemas, allSchemas[1:]) {
+			t.Fatal(attempt, good, count, schemas)
+		}
 	}
 }
 
@@ -626,13 +653,7 @@ func TestConflictReviewAnchorAndRetry(t *testing.T) {
 	cfg := Config{StorePath: t.TempDir(), Completer: completionFunc(func(_ context.Context, r CompletionRequest) (string, error) {
 		calls++
 		input := r.Messages[1].Content
-		var subjects []string
-		for _, line := range strings.Split(input, "\n") {
-			if rest, ok := strings.CutPrefix(line, "Subject [e:"); ok {
-				id, _, _ := strings.Cut(rest, "]")
-				subjects = append(subjects, id)
-			}
-		}
+		subjects := reviewSubjects(input)
 		if calls == 1 {
 			var service string
 			must(t, e.store.Reader().QueryRow("SELECT id FROM entities WHERE dataset_id='ds' AND name='Service'").Scan(&service))
@@ -848,7 +869,7 @@ func TestClaimedSessionWindowFailureIsAtomic(t *testing.T) {
 func reviewSubjects(input string) []string {
 	var ids []string
 	for _, line := range strings.Split(input, "\n") {
-		if rest, ok := strings.CutPrefix(line, "Subject [e:"); ok {
+		if rest, ok := strings.CutPrefix(line, "Subject ["); ok {
 			id, _, _ := strings.Cut(rest, "]")
 			ids = append(ids, id)
 		}
@@ -917,9 +938,13 @@ func TestConflictRecoveryOnOpenAndApply(t *testing.T) {
 			if restart {
 				must(t, e.Close())
 				e = openSlice2(t, cfg)
-			} else {
-				apply("initial")
+				select {
+				case <-calls:
+					t.Fatal("background review ran before model hydration")
+				case <-time.After(time.Until(due.Add(80 * time.Millisecond))):
+				}
 			}
+			apply("initial")
 			if at := within(t, calls); at.Before(due) {
 				t.Fatalf("review began %s before retry deadline", due.Sub(at))
 			}
@@ -944,6 +969,171 @@ func TestConflictRecoveryOnOpenAndApply(t *testing.T) {
 			must(t, e.Close())
 			within(t, cancelled)
 		})
+	}
+}
+
+func TestConflictReviewVerbatimEchoAndPrefixTolerance(t *testing.T) {
+	for _, tc := range []struct {
+		name, prefix string
+	}{
+		{"verbatim_echo", ""},
+		{"legacy_e_prefix_normalized", " e: "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := openSlice2(t, Config{StorePath: t.TempDir(), Completer: completionFunc(func(_ context.Context, r CompletionRequest) (string, error) {
+				input := r.Messages[1].Content
+				if strings.Contains(input, "[e:") {
+					t.Error("prompt contains a noncanonical ID")
+				}
+				subjects := reviewSubjects(input)
+				for i, id := range subjects {
+					subjects[i] = tc.prefix + id
+				}
+				var old, next string
+				for _, line := range strings.Split(input, "\n") {
+					if rest, ok := strings.CutPrefix(line, "["); ok {
+						id, _, _ := strings.Cut(rest, "]")
+						switch {
+						case strings.HasSuffix(line, " | previous"):
+							old = tc.prefix + id
+						case strings.HasSuffix(line, " | replacement"):
+							next = tc.prefix + id
+						}
+					}
+				}
+				return fmt.Sprintf(`{"reviewed_entity_ids":%s,"supersessions":[{"old_edge_id":%q,"new_edge_id":%q,"evidence":"handover","confidence":0.9}]}`, jsonList(subjects), old, next), nil
+			})})
+			doc := conflictDocument(t, e, "ds")
+			old := addConflictEdge(t, e, "ds", doc, "Service", "Old", "previous")
+			next := addConflictEdge(t, e, "ds", doc, "Service", "New", "replacement")
+			must(t, e.ReviewDatasetConflicts(t.Context(), "ds"))
+			var successor sql.NullString
+			must(t, e.store.Reader().QueryRow("SELECT superseded_by FROM edges WHERE id=?", old).Scan(&successor))
+			var dirty bool
+			var failed string
+			var anchor, latest int64
+			must(t, e.store.Reader().QueryRow(`SELECT dirty,failed_entity_ids_json,last_reviewed_seq,
+				(SELECT max(seq) FROM edges WHERE dataset_id='ds') FROM conflict_watermarks WHERE dataset_id='ds'`).Scan(&dirty, &failed, &anchor, &latest))
+			if successor.String != next || dirty || failed != "[]" || anchor != latest {
+				t.Fatalf("successor=%v (want %s), dirty=%t, failed=%s, anchor=%d (want %d)", successor, next, dirty, failed, anchor, latest)
+			}
+		})
+	}
+}
+
+func TestConflictReviewExponentialBackoffAndRetryCap(t *testing.T) {
+	calls := make(chan struct{}, 16)
+	failure := errors.New("conflict completion failed")
+	var fail atomic.Bool
+	fail.Store(true)
+	cfg := Config{StorePath: t.TempDir(), Completer: completionFunc(func(_ context.Context, r CompletionRequest) (string, error) {
+		select {
+		case calls <- struct{}{}:
+		default:
+		}
+		if fail.Load() {
+			return "", failure
+		}
+		return fmt.Sprintf(`{"reviewed_entity_ids":%s,"supersessions":[]}`, jsonList(reviewSubjects(r.Messages[1].Content))), nil
+	})}
+	e := openSlice2(t, cfg)
+	doc := conflictDocument(t, e, "ds")
+	addConflictEdge(t, e, "ds", doc, "Service", "Port", "first")
+	for i, delay := range []time.Duration{time.Minute, 2 * time.Minute, 4 * time.Minute, 8 * time.Minute, 16 * time.Minute, 0} {
+		if i == 2 {
+			must(t, e.Close())
+			e = openSlice2(t, cfg)
+		}
+		expectError(t, e.ReviewDatasetConflicts(t.Context(), "ds"), failure)
+		within(t, calls)
+		var retry, updated, lastError, failed string
+		var dirty bool
+		must(t, e.store.Reader().QueryRow(`SELECT next_retry_at,updated_at,last_error,failed_entity_ids_json,dirty
+			FROM conflict_watermarks WHERE dataset_id='ds'`).Scan(&retry, &updated, &lastError, &failed, &dirty))
+		if !dirty || failed == "[]" {
+			t.Fatalf("failure %d lost pending work: dirty=%t, failed=%s", i+1, dirty, failed)
+		}
+		if delay == 0 {
+			if retry != "exhausted" || !strings.HasPrefix(lastError, "conflict_review_retry_exhausted:") {
+				t.Fatalf("failure %d: retry=%q, last_error=%q", i+1, retry, lastError)
+			}
+			continue
+		}
+		due, err := time.Parse(timestampLayout, retry)
+		must(t, err)
+		stamp, err := time.Parse(timestampLayout, updated)
+		must(t, err)
+		if got := due.Sub(stamp); got != delay {
+			t.Fatalf("failure %d: delay=%s, want %s", i+1, got, delay)
+		}
+	}
+	_, err := e.ApplyModel(t.Context(), engine.ApplyModelRequest{OperationID: "initial", GenerationConfig: map[string]any{"mode": "agent_bridge"}})
+	must(t, err)
+	e.wakeConflictRecovery()
+	select {
+	case <-calls:
+		t.Fatal("background review retried an exhausted dataset")
+	case <-time.After(80 * time.Millisecond):
+	}
+	fail.Store(false)
+	addConflictEdge(t, e, "ds", doc, "Service", "New", "fresh")
+	var retry, lastError string
+	must(t, e.store.Reader().QueryRow("SELECT next_retry_at,last_error FROM conflict_watermarks WHERE dataset_id='ds'").Scan(&retry, &lastError))
+	if retry != "" || lastError != "" {
+		t.Fatalf("fresh edge did not clear exhaustion: retry=%q, last_error=%q", retry, lastError)
+	}
+	e.wakeConflictRecovery()
+	within(t, calls)
+}
+
+func TestRestartUnhydratedModelDefersConflictAndRejectsExtract(t *testing.T) {
+	calls := make(chan string, 8)
+	cfg := Config{StorePath: t.TempDir(), Completer: completionFunc(func(_ context.Context, r CompletionRequest) (string, error) {
+		calls <- r.SchemaName
+		if r.GenerationConfig["model"] != "gpt-6.2-sol" {
+			return "", errors.New("missing generation config")
+		}
+		if r.SchemaName == "ConflictReview" {
+			return fmt.Sprintf(`{"reviewed_entity_ids":%s,"supersessions":[]}`, jsonList(reviewSubjects(r.Messages[1].Content))), nil
+		}
+		return emptyDistillation, nil
+	})}
+	e := openSlice2(t, cfg)
+	apply := engine.ApplyModelRequest{OperationID: "initial", GenerationConfig: map[string]any{"mode": "agent_bridge", "model": "gpt-6.2-sol"}}
+	_, err := e.ApplyModel(t.Context(), apply)
+	must(t, err)
+	must(t, e.Close())
+
+	// Seed pending work while the persisted model receipt is unhydrated.
+	e = openSlice2(t, Config{StorePath: cfg.StorePath})
+	entry := qaCapture(t, e, "restart-session", "2026-11-01")
+	doc := conflictDocument(t, e, "ds")
+	addConflictEdge(t, e, "ds", doc, "Service", "Port", "pending")
+	must(t, e.Close())
+	e = openSlice2(t, cfg)
+
+	req := extractionRequest("restart-extraction", entry)
+	_, err = e.Extract(t.Context(), req)
+	var unavailable *engine.EngineError
+	if !errors.Is(err, engine.ErrUnavailable) || !errors.As(err, &unavailable) ||
+		unavailable.StatusCode != 503 || unavailable.Code != "generation_not_configured" {
+		t.Fatalf("unhydrated extraction error = %v", err)
+	}
+	select {
+	case schema := <-calls:
+		t.Fatalf("unhydrated completion called for %s", schema)
+	case <-time.After(80 * time.Millisecond):
+	}
+	_, err = e.ApplyModel(t.Context(), apply)
+	must(t, err)
+	out, err := e.Extract(t.Context(), req)
+	must(t, err)
+	if !out.OK {
+		t.Fatalf("hydrated extraction = %+v", out)
+	}
+	seen := map[string]bool{within(t, calls): true, within(t, calls): true}
+	if !seen["ConflictReview"] || len(seen) != 2 {
+		t.Fatalf("expected review and extraction completions, got %v", seen)
 	}
 }
 
@@ -1467,5 +1657,51 @@ func TestNoticeNativeAttribution(t *testing.T) {
 		if !slices.Contains(manifest.Resources, resource) {
 			t.Errorf("mygo.json is missing %s", resource)
 		}
+	}
+}
+
+func TestHTTPCompleterPreservesNamespacedModelsAcrossProbeAndComplete(t *testing.T) {
+	for _, tc := range []struct{ provider, model, envModel string }{
+		{"custom", "deepseek/deepseek-chat", "openai/deepseek/deepseek-chat"},
+		{"custom", "openai/gpt-4o", "openai/gpt-4o"},
+		{"ollama", "qwen3:8b", "ollama_chat/qwen3:8b"},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			const endpoint = "http://localhost:11434"
+			var models []string
+			h := HTTPCompleter{Client: &http.Client{Transport: transportFunc(func(req *http.Request) (*http.Response, error) {
+				var payload map[string]any
+				must(t, json.NewDecoder(req.Body).Decode(&payload))
+				model, _ := payload["model"].(string)
+				models = append(models, model)
+				content := "OK"
+				if format, ok := payload["response_format"].(map[string]any); ok {
+					spec := format["json_schema"].(map[string]any)
+					content = `{"ok":true,"summary":"Reserve port 8743 for the local catalog."}`
+					if spec["name"] == "MemlaneNativeSchemaCheck" {
+						props := spec["schema"].(map[string]any)["properties"].(map[string]any)
+						nonce := props["proof"].(map[string]any)["enum"].([]any)[0]
+						content = fmt.Sprintf(`{"proof":%q,"absent":null}`, nonce)
+					}
+				}
+				body := fmt.Sprintf(`{"choices":[{"finish_reason":"stop","message":{"content":%q}}]}`, content)
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+			})}}
+			out, err := h.Probe(t.Context(), engine.ProbeRequest{Model: tc.model, GenerationMode: "provider", Environment: map[string]string{
+				"LLM_MODEL": tc.envModel, "LLM_PROVIDER": tc.provider, "LLM_ENDPOINT": endpoint,
+			}})
+			must(t, err)
+			if out.Status != "passed" {
+				t.Fatal(out)
+			}
+			_, err = h.Complete(t.Context(), CompletionRequest{
+				GenerationConfig: map[string]any{"mode": "provider", "provider": tc.provider, "model": tc.model, "endpoint": endpoint},
+				Messages:         []CompletionMessage{{Role: "user", Content: "Reply with OK."}},
+			})
+			must(t, err)
+			if !slices.Equal(models, []string{tc.model, tc.model, tc.model, tc.model}) {
+				t.Fatal(models)
+			}
+		})
 	}
 }

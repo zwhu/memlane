@@ -127,13 +127,27 @@ func localOllama(model, endpoint string) bool {
 		u.RawQuery == "" && !u.ForceQuery && (u.EscapedPath() == "" || u.EscapedPath() == "/") && !strings.Contains(endpoint, "#")
 }
 
-func wireModel(model string) string {
-	for _, prefix := range []string{"openai/", "ollama_chat/", "ollama/", "deepseek/"} {
+func completeWireModel(provider, mode, model string) string {
+	if provider != "ollama" && mode != "ollama" {
+		return model
+	}
+	for _, prefix := range []string{"ollama_chat/", "ollama/"} {
 		if rest, ok := strings.CutPrefix(model, prefix); ok {
 			return rest
 		}
 	}
 	return model
+}
+
+func probeWireModel(provider, model string) string {
+	switch provider {
+	case "ollama":
+		return completeWireModel(provider, "", model)
+	case "", "custom", "openai":
+		return strings.TrimPrefix(model, "openai/")
+	default:
+		return strings.TrimPrefix(model, provider+"/")
+	}
 }
 
 func (h HTTPCompleter) Complete(ctx context.Context, req CompletionRequest) (CompletionResponse, error) {
@@ -168,7 +182,7 @@ func (h HTTPCompleter) complete(ctx context.Context, req CompletionRequest) (Com
 		u.Path += "/chat/completions"
 	}
 
-	payload := map[string]any{"model": wireModel(model), "messages": req.Messages}
+	payload := map[string]any{"model": completeWireModel(field(cfg, "provider"), field(cfg, "mode"), model), "messages": req.Messages}
 	if req.Temperature != nil {
 		payload["temperature"] = *req.Temperature
 	}
@@ -284,8 +298,12 @@ func (h HTTPCompleter) Probe(ctx context.Context, req engine.ProbeRequest) (engi
 		defer cancel()
 	}
 	env := req.Environment
-	model, endpoint, provider := env["LLM_MODEL"], env["LLM_ENDPOINT"], env["LLM_PROVIDER"]
-	cfg := map[string]any{"mode": req.GenerationMode, "model": model, "endpoint": endpoint, "api_key": env["LLM_API_KEY"], "provider": provider}
+	envModel, endpoint, provider := env["LLM_MODEL"], env["LLM_ENDPOINT"], env["LLM_PROVIDER"]
+	wire := strings.TrimSpace(req.Model)
+	if wire == "" {
+		wire = probeWireModel(provider, envModel)
+	}
+	cfg := map[string]any{"mode": req.GenerationMode, "model": wire, "endpoint": endpoint, "api_key": env["LLM_API_KEY"], "provider": provider}
 	for _, pair := range [][2]string{{"LLM_TEMPERATURE", "temperature"}, {"LLM_MAX_COMPLETION_TOKENS", "max_tokens"}} {
 		if v := env[pair[0]]; v != "" {
 			cfg[pair[1]] = v
@@ -310,7 +328,7 @@ func (h HTTPCompleter) Probe(ctx context.Context, req engine.ProbeRequest) (engi
 		out.ErrorCode = "invalid_generation_config"
 		return out, nil
 	}
-	if provider == "ollama" && !localOllama(model, endpoint) {
+	if provider == "ollama" && !localOllama(envModel, endpoint) {
 		out.ErrorCode = "ollama_native_schema_unconfirmed"
 		return out, nil
 	}
@@ -345,7 +363,7 @@ func (h HTTPCompleter) Probe(ctx context.Context, req engine.ProbeRequest) (engi
 		if err != nil || choice.FinishReason != "stop" || choice.Message.Refusal != "" || json.Unmarshal([]byte(reply.Content), &proof) != nil || len(proof) != 2 || proof["proof"] != nonce || !hasNull(proof, "absent") {
 			return failed("ollama_native_schema_unconfirmed", err)
 		}
-		out.Details = map[string]any{"native_schema_evidence": map[string]any{"contract": "ollama-native-nonce-v1", "status": "verified", "model": model, "endpoint_sha256": contentHash(endpoint)}}
+		out.Details = map[string]any{"native_schema_evidence": map[string]any{"contract": "ollama-native-nonce-v1", "status": "verified", "model": envModel, "endpoint_sha256": contentHash(endpoint)}}
 	} else {
 		reply, choice, err := run("Return ok=true and a short summary confirming the schema check.", "MemlaneSchemaCheck", probeSchema)
 		if err != nil || choice.Message.Refusal != "" || !validProbeSummary(reply.Content) {

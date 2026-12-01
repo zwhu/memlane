@@ -354,10 +354,11 @@ func (e *Engine) ApplyModel(ctx context.Context, req engine.ApplyModelRequest) (
 	case HandoffApplied:
 		// The locked schema stores receipts, not connection credentials. A replay of
 		// the active operation can restore its connection configuration after Open.
-		if e.model.LastOpID == req.OperationID && e.model.config == nil {
+		if e.model.config == nil && (e.model.LastOpID == req.OperationID ||
+			(e.model.ModelDigest == digest && e.model.ConfigDigest == configDigest)) {
 			e.model.config = config
 		}
-		if e.model.Mode == "ready" {
+		if e.model.Mode == "ready" && len(e.model.config) > 0 {
 			e.wakeConflictRecovery()
 		}
 		return out, nil

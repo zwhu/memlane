@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"golang.org/x/sys/unix"
 	"modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
 )
@@ -16,14 +17,27 @@ import (
 const firstPragmaSchemaVersion = 23
 
 func preflightStoreVersion(ctx context.Context, path string) error {
-	info, err := os.Stat(path)
-	if errors.Is(err, os.ErrNotExist) {
+	dirFD, _, err := openDirNoFollow(filepath.Dir(path))
+	if errors.Is(err, unix.ENOENT) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if !info.Mode().IsRegular() {
+	defer unix.Close(dirFD)
+
+	var st unix.Stat_t
+	err = unix.Fstatat(dirFD, filepath.Base(path), &st, unix.AT_SYMLINK_NOFOLLOW)
+	if errors.Is(err, unix.ENOENT) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if st.Mode&unix.S_IFMT == unix.S_IFLNK {
+		return fmt.Errorf("domain store %q must not be a symlink: %w", path, unix.ELOOP)
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
 		return fmt.Errorf("domain store is not a regular file: %w", ErrConflict)
 	}
 	_, err = readStoreVersion(ctx, path)

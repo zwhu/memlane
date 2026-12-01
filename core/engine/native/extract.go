@@ -83,6 +83,14 @@ func (e *Engine) admitExtraction(ctx context.Context, expected string) (context.
 	if e.draining {
 		return nil, modelSnapshot{}, nil, &engine.EngineError{StatusCode: 409, Code: "generation_handoff_in_progress", Message: "model handoff in progress", Err: engine.ErrConflict}
 	}
+	if e.model.Mode == "ready" && len(e.model.config) == 0 {
+		return nil, modelSnapshot{}, nil, &engine.EngineError{
+			StatusCode: 503,
+			Code:       "generation_not_configured",
+			Message:    "model runtime configuration not hydrated",
+			Err:        engine.ErrUnavailable,
+		}
+	}
 	if expected != "" && e.model.ModelDigest != expected {
 		return nil, modelSnapshot{}, nil, engine.ErrModelDigestMismatch
 	}
@@ -194,6 +202,7 @@ func (e *Engine) Extract(ctx context.Context, req engine.ExtractRequest) (out en
 		return out, err
 	}
 	calls := 0
+	var discoveredSplit bool
 	defer func() {
 		if err == nil {
 			return
@@ -202,6 +211,9 @@ func (e *Engine) Extract(ctx context.Context, req engine.ExtractRequest) (out en
 		defer cancel()
 		class := extractErrorClass(req.Mode, err)
 		_, persistErr := e.store.Writer().ExecContext(persist, `UPDATE extract_attempts SET phase='failed',error_class=?,error_message=?,llm_calls=?,finished_at=? WHERE attempt_id=? AND phase IN ('engine_waiting','engine_started')`, class, class, calls, nowText(), id)
+		if discoveredSplit {
+			persistErr = errors.Join(persistErr, persistSplitSchema(persist, e.store.Writer(), ds, model.ModelDigest))
+		}
 		err = errors.Join(err, persistErr)
 	}()
 	phase := func(value string) error {
@@ -236,7 +248,7 @@ func (e *Engine) Extract(ctx context.Context, req engine.ExtractRequest) (out en
 	var review conflictReviewPlan
 	switch req.Mode {
 	case engine.ExtractModeSessions:
-		sessions, modelErr, err = e.distillSessions(ctx, req, run)
+		sessions, discoveredSplit, modelErr, err = e.distillSessions(ctx, req, run)
 	case engine.ExtractModeDocuments:
 		docs, err = e.extractDocuments(ctx, req, run)
 	case engine.ExtractModeConflictReview:
@@ -250,9 +262,13 @@ func (e *Engine) Extract(ctx context.Context, req engine.ExtractRequest) (out en
 		return out, err
 	}
 
+	var nextRetries int
+	var exhausted bool
 	err = e.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
-		if req.Mode == engine.ExtractModeConflictReview {
-			if err := applyConflictReviewTx(ctx, tx, ds, review); err != nil {
+		if review.write {
+			var err error
+			nextRetries, exhausted, err = applyConflictReviewTx(ctx, tx, ds, review)
+			if err != nil {
 				return err
 			}
 		}
@@ -286,6 +302,11 @@ func (e *Engine) Extract(ctx context.Context, req engine.ExtractRequest) (out en
 			}
 			out.TouchedDocIDs = append(out.TouchedDocIDs, doc.id)
 		}
+		if discoveredSplit {
+			if err := persistSplitSchema(ctx, tx, ds, model.ModelDigest); err != nil {
+				return err
+			}
+		}
 		if modelErr != nil {
 			class := extractErrorClass(req.Mode, modelErr)
 			_, err := tx.ExecContext(ctx, `UPDATE extract_attempts SET phase='failed',error_class=?,error_message=?,llm_calls=?,finished_at=? WHERE attempt_id=?`,
@@ -300,7 +321,12 @@ func (e *Engine) Extract(ctx context.Context, req engine.ExtractRequest) (out en
 	if err != nil {
 		return engine.ExtractResult{}, err
 	}
-	if (req.Mode == engine.ExtractModeConflictReview && modelErr != nil) || (req.Mode == engine.ExtractModeDocuments && len(docs) > 0) {
+	discoveredSplit = false // The transaction persisted the marker.
+	if review.write {
+		e.setConflictRetryCount(ds, nextRetries)
+	}
+	if (req.Mode == engine.ExtractModeConflictReview && modelErr != nil && !exhausted) ||
+		(req.Mode == engine.ExtractModeDocuments && len(docs) > 0) {
 		e.wakeConflictRecovery()
 	}
 	if modelErr != nil {
@@ -530,10 +556,11 @@ func scanRawEntry(rows *sql.Rows) (RawEntryRow, error) {
 	return row, err
 }
 
-func (e *Engine) distillSessions(ctx context.Context, req engine.ExtractRequest, run structuredRun) ([]sessionOutput, error, error) {
+func (e *Engine) distillSessions(ctx context.Context, req engine.ExtractRequest, run structuredRun) ([]sessionOutput, bool, error, error) {
+	var discoveredSplit bool
 	claimed, qa, err := e.readSessionEntries(ctx, req)
 	if err != nil {
-		return nil, nil, err
+		return nil, discoveredSplit, nil, err
 	}
 	bySession := map[string][]RawEntryRow{}
 	var sessionIDs []string
@@ -549,7 +576,7 @@ func (e *Engine) distillSessions(ctx context.Context, req engine.ExtractRequest,
 	ds := req.Scope.DatasetID
 	glossary, err := e.glossaryText(ctx, ds)
 	if err != nil {
-		return nil, nil, err
+		return nil, discoveredSplit, nil, err
 	}
 	for _, session := range sessionIDs {
 		rows := bySession[session]
@@ -597,16 +624,15 @@ func (e *Engine) distillSessions(ctx context.Context, req engine.ExtractRequest,
 			windowsRun++
 			similar, err := e.similarLessons(ctx, ds, window.FormattedText)
 			if err != nil {
-				return nil, nil, err
+				return nil, discoveredSplit, nil, err
 			}
 			result := sessionOutput{session: session, window: window, qaIDs: qaIDs}
-			result.result, err = e.distillWindow(ctx, run, ds, glossary, similar, window)
-			if errors.Is(err, errSchemaSplitFallback) {
-				return nil, errSchemaSplitFallback, nil
-			}
+			var discovered bool
+			result.result, discovered, err = e.distillWindow(ctx, run, ds, glossary, similar, window)
+			discoveredSplit = discoveredSplit || discovered
 			if err != nil {
 				if ctx.Err() != nil {
-					return nil, nil, ctx.Err()
+					return nil, discoveredSplit, nil, ctx.Err()
 				}
 				if lastFailure == nil {
 					lastFailure = err
@@ -620,9 +646,9 @@ func (e *Engine) distillSessions(ctx context.Context, req engine.ExtractRequest,
 		}
 	}
 	if lastFailure != nil {
-		return nil, lastFailure, nil
+		return nil, discoveredSplit, lastFailure, nil
 	}
-	return results, lastFailure, nil
+	return results, discoveredSplit, lastFailure, nil
 }
 
 func (e *Engine) glossaryText(ctx context.Context, ds string) (string, error) {
@@ -667,59 +693,81 @@ func (e *Engine) similarLessons(ctx context.Context, ds, text string) (string, e
 
 const schemaSplitFallbackClass = "schema_split_fallback"
 
-var errSchemaSplitFallback = &schemaError{code: schemaSplitFallbackClass}
+const splitSchemaAttemptPrefix = "internal:split_schema:"
+
+func isCombinedSchemaRejection(err error) bool {
+	var schema *schemaError
+	if errors.As(err, &schema) {
+		switch schema.code {
+		case "completion_schema_unsupported", "completion_schema_invalid", "completion_response_invalid":
+			return true
+		}
+		return false
+	}
+	return isSchemaRejection(completionErrorCode(err))
+}
+
+func persistSplitSchema(ctx context.Context, exec interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, ds, modelDigest string) error {
+	stamp := nowText()
+	_, err := exec.ExecContext(ctx, `INSERT OR IGNORE INTO extract_attempts(
+		attempt_id,dataset_id,mode,input_digest,claimed_ids_json,phase,model_digest,error_class,started_at,finished_at
+	) VALUES(?,?,'sessions',?,'[]','committed',?,?,?,?)`,
+		splitSchemaAttemptPrefix+modelDigest, ds, schemaSplitFallbackClass, modelDigest, schemaSplitFallbackClass, stamp, stamp)
+	return err
+}
 
 func (e *Engine) prefersSplitSchema(ctx context.Context, modelDigest string) (bool, error) {
 	if e.useSplitSchema(modelDigest) {
 		return true, nil
 	}
 	var split bool
-	err := e.store.Reader().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM extract_attempts WHERE model_digest=? AND error_class=?)", modelDigest, schemaSplitFallbackClass).Scan(&split)
+	err := e.store.Reader().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM extract_attempts WHERE attempt_id=? OR (model_digest=? AND error_class=?))", splitSchemaAttemptPrefix+modelDigest, modelDigest, schemaSplitFallbackClass).Scan(&split)
 	if err == nil && split {
 		e.markSplitSchema(modelDigest)
 	}
 	return split, err
 }
 
-func (e *Engine) distillWindow(ctx context.Context, run structuredRun, ds, glossary, similar string, window BudgetWindow) (distillOutput, error) {
+func (e *Engine) distillWindow(ctx context.Context, run structuredRun, ds, glossary, similar string, window BudgetWindow) (distillOutput, bool, error) {
 	prompt := strings.ReplaceAll(getPrompt("coding_distill_and_graph"), "{{OUTPUT_LANGUAGE}}", run.model.OutputLanguage)
 	input := fmt.Sprintf("ENTITY GLOSSARY\n%s\nSIMILAR EXISTING LESSONS\n%s\nLEAD-IN CONTEXT (READ-ONLY)\n%s\nSESSION WINDOW\n%s\nCLAIMED ENTRY IDS\n%s",
 		glossary, similar, window.LeadInContext, window.FormattedText, jsonList(window.ClaimedEntryIDs))
 	var result distillOutput
+	var discoveredSplit bool
 	split, err := e.prefersSplitSchema(ctx, run.model.ModelDigest)
 	if err != nil {
-		return distillOutput{}, err
+		return distillOutput{}, discoveredSplit, err
 	}
 	if !split {
 		err := run.call(ctx, prompt, input, "CodingDistillAndGraph", CodingDistillAndGraphSchema, &result)
 		if err == nil {
 			err = e.validateDistillation(ctx, ds, &result, window)
+			return result, false, err
 		}
-		if err == nil {
-			return result, nil
-		}
-		var schema *schemaError
-		if !errors.As(err, &schema) && !isSchemaRejection(completionErrorCode(err)) {
-			return distillOutput{}, err
+		if !isCombinedSchemaRejection(err) {
+			return distillOutput{}, false, err
 		}
 		e.markSplitSchema(run.model.ModelDigest)
-		return distillOutput{}, errSchemaSplitFallback
+		discoveredSplit = true
+		result = distillOutput{}
 	}
 	if err := run.call(ctx, prompt+"\n本次只输出 lessons。", input, "CodingDistillOnly", CodingDistillOnlySchema, &result); err != nil {
-		return distillOutput{}, err
+		return distillOutput{}, discoveredSplit, err
 	}
 	if err := validateLessons(result.Lessons, window.ClaimedEntryIDs); err != nil {
-		return distillOutput{}, err
+		return distillOutput{}, discoveredSplit, err
 	}
 	if len(result.Lessons) == 0 {
-		return result, nil
+		return result, discoveredSplit, nil
 	}
 	graphInput := "ENTITY GLOSSARY\n" + glossary + "\nLESSONS (zero-based)\n" + jsonList(result.Lessons)
 	err = run.call(ctx, prompt+"\n本次只根据已提炼的 lessons 输出 entities 和 edges。", graphInput, "GraphExtraction", sessionGraphSchema, &result.graphOutput)
 	if err == nil {
 		err = e.validateDistillation(ctx, ds, &result, window)
 	}
-	return result, err
+	return result, discoveredSplit, err
 }
 
 func isSchemaRejection(code string) bool {

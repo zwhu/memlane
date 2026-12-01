@@ -316,7 +316,7 @@ func (e *Engine) ListPipelineRuns(ctx context.Context, q engine.PipelineRunsQuer
 	var runs []engine.PipelineRun
 	err = e.store.WithReadTx(ctx, func(tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, `SELECT * FROM (
-    SELECT attempt_id AS id,pipeline_run_id,dataset_id,mode AS kind,'extract' AS pipeline,phase AS status,error_class,started_at,finished_at FROM extract_attempts
+    SELECT attempt_id AS id,pipeline_run_id,dataset_id,mode AS kind,'extract' AS pipeline,phase AS status,error_class,started_at,finished_at FROM extract_attempts WHERE attempt_id NOT LIKE 'internal:split_schema:%'
     UNION ALL SELECT scan_id,scan_id,dataset_id,'file_sync','file_sync',phase,'',started_at,finished_at FROM file_scan_runs
    ) WHERE (?='' OR dataset_id=?) AND (? OR dataset_id IN (SELECT value FROM json_each(?)))
    ORDER BY started_at DESC,id,kind LIMIT ? OFFSET ?`, q.DatasetID, q.DatasetID, q.AllowedDatasetIDs == nil, jsonList(q.AllowedDatasetIDs), pageLimit(q.Limit, 20), max(0, q.Offset))

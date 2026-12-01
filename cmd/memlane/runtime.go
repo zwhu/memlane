@@ -145,6 +145,11 @@ func resolveRuntime(cfg runtimeConfig) (resolvedRuntime, error) {
 		if err := cfg.validateStore(); err != nil {
 			return resolvedRuntime{}, err
 		}
+		if root, err := canonicalizeExistingOrParent(cfg.StoreRoot); err == nil {
+			result.CanonicalStoreRoot = root
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return resolvedRuntime{}, fmt.Errorf("store_root: %w", err)
+		}
 		result.Engine = "cognee"
 		result.RequiresPython = true
 		result.RequiresEngineLoopback = true
@@ -256,7 +261,7 @@ func validateNativeStoreFiles(root, configPath string) error {
 		}
 		if name != "" {
 			for _, forbidden := range forbiddenRoots {
-				for _, oldName := range []string{"memlane.sqlite3", "memlane.sqlite3-wal", "memlane.sqlite3-shm", ".service-owner", appInstanceLockFilename} {
+				for _, oldName := range []string{"memlane.sqlite3", "memlane.sqlite3-wal", "memlane.sqlite3-shm", "cache.db", "cognee_db", ".service-owner", appInstanceLockFilename} {
 					oldInfo, err := os.Stat(filepath.Join(forbidden, oldName))
 					if errors.Is(err, os.ErrNotExist) {
 						continue
@@ -277,8 +282,8 @@ func validateNativeStoreFiles(root, configPath string) error {
 			if err := errors.Join(statErr, f.Close()); err != nil {
 				return err
 			}
-			if (name == appInstanceLockFilename || name == ".service-owner") && hasMultipleLinks(opened) {
-				return fmt.Errorf("native store lock %q has multiple hard links", path)
+			if hasMultipleLinks(opened) {
+				return fmt.Errorf("native store path %q has multiple hard links", path)
 			}
 			if !os.SameFile(info, opened) {
 				return fmt.Errorf("native store entry %q changed during validation", path)
