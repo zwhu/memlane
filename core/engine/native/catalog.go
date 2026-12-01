@@ -321,7 +321,9 @@ func (e *Engine) ListPipelineRuns(ctx context.Context, q engine.PipelineRunsQuer
 			var r engine.PipelineRun
 			err := rows.Scan(&r.ID, &r.PipelineRunID, &r.DatasetID, &r.Kind, &r.PipelineName, &r.Status, &r.ErrorClass, &r.StartedAt, &r.EndedAt)
 			r.CreatedAt, r.OperationName, r.Origin = r.StartedAt, r.Kind, EngineName
-			if r.EndedAt != "" {
+			switch r.Status {
+			case string(AttemptPhaseCommitted), string(AttemptPhaseFailed),
+				string(FileScanCompleted), string(FileScanPartialError), string(FileScanCancelled), string(FileScanAbortedUnbind):
 				r.Outcome = r.Status
 			}
 			return r, err

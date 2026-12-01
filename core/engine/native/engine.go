@@ -20,6 +20,17 @@ import (
 )
 
 type Engine struct {
+	completer              Completer
+	httpCompleter          HTTPCompleter
+	modelMu                sync.Mutex
+	drainCond              *sync.Cond
+	drainTimeout           time.Duration
+	model                  modelSnapshot
+	draining, modelClosing bool
+	activeTasks            map[*extractTask]struct{}
+	datasetLocks           keyedLocks
+	attemptLocks           keyedLocks
+
 	store     Store
 	chunks    ChunkRepo
 	embedder  Embedder
@@ -113,6 +124,17 @@ func Open(ctx context.Context, cfg Config) (*Engine, error) {
 		cfg.Embedder = NewHTTPEmbedder(cfg.Embedding)
 	}
 	e := &Engine{store: store, chunks: NewChunkRepo(), embedder: cfg.Embedder, location: cfg.Location, path: filepath.Dir(path)}
+	e.completer = cfg.Completer
+	e.model.Mode, e.model.OutputLanguage = "setup_ready", cfg.OutputLanguage
+	e.drainTimeout = cfg.ModelDrainTimeout
+	if e.drainTimeout <= 0 {
+		e.drainTimeout = DefaultModelDrainTimeout
+	}
+	e.drainCond = sync.NewCond(&e.modelMu)
+	e.activeTasks = make(map[*extractTask]struct{})
+	if err := e.restoreModel(ctx); err != nil {
+		return nil, errors.Join(err, store.Close())
+	}
 	e.bgCtx, e.bgCancel = context.WithCancel(context.WithoutCancel(ctx))
 	if e.embedder != nil {
 		if err := e.startBackfills(ctx); err != nil {
@@ -130,6 +152,13 @@ func (e *Engine) begin() (func(), error) {
 	return e.lifecycle.RUnlock, nil
 }
 func (e *Engine) Close() error {
+	e.modelMu.Lock()
+	e.modelClosing = true
+	e.cancelActiveExtracts()
+	for len(e.activeTasks) > 0 {
+		e.drainCond.Wait()
+	}
+	e.modelMu.Unlock()
 	e.bgCancel()
 	e.bgWG.Wait()
 	e.lifecycle.Lock()
@@ -628,12 +657,4 @@ func (e *Engine) PurgeDataset(ctx context.Context, ds string) error {
 		}
 		return nil
 	})
-}
-func (e *Engine) Extract(context.Context, engine.ExtractRequest) (engine.ExtractResult, error) {
-	end, err := e.begin()
-	if err != nil {
-		return engine.ExtractResult{}, err
-	}
-	defer end()
-	return engine.ExtractResult{}, engine.ErrUnsupportedCapability
 }

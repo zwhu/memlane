@@ -1,0 +1,333 @@
+package native
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/zwhu/memlane/core/engine"
+)
+
+// HTTPCompleter implements the OpenAI-compatible completion wire protocol.
+type HTTPCompleter struct{ Client *http.Client }
+
+var _ Completer = HTTPCompleter{}
+
+// NewHTTPCompleter returns a standalone completer with the default HTTP client.
+func NewHTTPCompleter() HTTPCompleter { return HTTPCompleter{} }
+
+type completionChoice struct {
+	FinishReason string `json:"finish_reason"`
+	Message      struct {
+		Content string `json:"content"`
+		Refusal string `json:"refusal"`
+	} `json:"message"`
+}
+
+type schemaError struct{ code string }
+
+func (e *schemaError) Error() string { return e.code }
+
+func loopbackHost(host string) bool {
+	switch strings.ToLower(host) {
+	case "127.0.0.1", "::1", "localhost":
+		return true
+	}
+	return false
+}
+
+func completionURL(endpoint string) (*url.URL, error) {
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Fragment != "" {
+		return nil, ErrCompleterUnavailable
+	}
+	return u, nil
+}
+
+func localOllama(model, endpoint string) bool {
+	u, err := completionURL(endpoint)
+	if err != nil {
+		return false
+	}
+	if port := u.Port(); port != "" {
+		if _, err := strconv.ParseUint(port, 10, 16); err != nil {
+			return false
+		}
+	}
+	return strings.HasPrefix(model, "ollama_chat/") && loopbackHost(u.Hostname()) &&
+		u.RawQuery == "" && !u.ForceQuery && (u.EscapedPath() == "" || u.EscapedPath() == "/") && !strings.Contains(endpoint, "#")
+}
+
+func wireModel(model string) string {
+	for _, prefix := range []string{"openai/", "ollama_chat/", "ollama/", "deepseek/"} {
+		if rest, ok := strings.CutPrefix(model, prefix); ok {
+			return rest
+		}
+	}
+	return model
+}
+
+func (h HTTPCompleter) Complete(ctx context.Context, req CompletionRequest) (CompletionResponse, error) {
+	response, choice, err := h.complete(ctx, req)
+	if err != nil {
+		return response, err
+	}
+	if len(req.JSONSchema) > 0 && (choice.Message.Refusal != "" || choice.FinishReason == "length" || !json.Valid([]byte(response.Content))) {
+		return CompletionResponse{}, &schemaError{"completion_schema_invalid"}
+	}
+	return response, nil
+}
+
+func (h HTTPCompleter) complete(ctx context.Context, req CompletionRequest) (CompletionResponse, completionChoice, error) {
+	var out CompletionResponse
+	var choice completionChoice
+	cfg := req.GenerationConfig
+	endpoint, model, key := field(cfg, "endpoint"), field(cfg, "model"), field(cfg, "api_key")
+	u, err := completionURL(endpoint)
+	if err != nil || model == "" {
+		return out, choice, ErrCompleterUnavailable
+	}
+	if field(cfg, "mode") == "agent_bridge" && (!loopbackHost(u.Hostname()) || key == "") {
+		return out, choice, ErrCompleterUnavailable
+	}
+	u.Path = strings.TrimRight(u.Path, "/")
+	u.RawPath = ""
+	if (field(cfg, "provider") == "ollama" || field(cfg, "mode") == "ollama") && u.Path == "" {
+		u.Path = "/v1"
+	}
+	if !strings.HasSuffix(u.Path, "/chat/completions") {
+		u.Path += "/chat/completions"
+	}
+
+	payload := map[string]any{"model": wireModel(model), "messages": req.Messages}
+	if req.Temperature != nil {
+		payload["temperature"] = *req.Temperature
+	}
+	if req.MaxTokens != nil {
+		payload["max_tokens"] = *req.MaxTokens
+	}
+	if len(req.JSONSchema) > 0 {
+		payload["response_format"] = map[string]any{"type": "json_schema", "json_schema": map[string]any{"name": req.SchemaName, "strict": true, "schema": req.JSONSchema}}
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return out, choice, err
+	}
+	call, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(raw))
+	if err != nil {
+		return out, choice, ErrCompleterUnavailable
+	}
+	call.Header.Set("Content-Type", "application/json")
+	if key != "" {
+		call.Header.Set("Authorization", "Bearer "+key)
+	}
+	client := http.Client{Timeout: 2 * time.Minute}
+	if h.Client != nil {
+		client = *h.Client
+	}
+	// A redirect must not change the destination proved by the Ollama nonce or
+	// forward credentials to a different provider.
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	start := time.Now()
+	res, err := client.Do(call)
+	if err != nil {
+		if ctx.Err() != nil {
+			return out, choice, ctx.Err()
+		}
+		return out, choice, ErrCompleterUnavailable
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		if len(req.JSONSchema) > 0 && (res.StatusCode == 400 || res.StatusCode == 422) {
+			return out, choice, &schemaError{"completion_schema_unsupported"}
+		}
+		return out, choice, fmt.Errorf("completion HTTP status %d", res.StatusCode)
+	}
+	var reply struct {
+		ID      string
+		Model   string
+		Choices []completionChoice
+	}
+	data, err := io.ReadAll(io.LimitReader(res.Body, 4<<20))
+	if err != nil {
+		return out, choice, err
+	}
+	if json.Unmarshal(data, &reply) != nil || len(reply.Choices) == 0 {
+		return out, choice, &schemaError{"completion_response_invalid"}
+	}
+	choice = reply.Choices[0]
+	return CompletionResponse{Content: choice.Message.Content, Model: reply.Model, RequestID: reply.ID, LatencyMS: time.Since(start).Milliseconds()}, choice, nil
+}
+
+func configuredCompletion(s modelSnapshot, messages []CompletionMessage, name string, schema json.RawMessage) (CompletionRequest, error) {
+	req := CompletionRequest{Messages: messages, SchemaName: name, JSONSchema: schema, GenerationConfig: s.config, ExpectedModelDigest: s.ModelDigest, OutputLanguage: s.OutputLanguage}
+	if n, ok := s.config["temperature"]; ok && n != nil {
+		v, err := strconv.ParseFloat(fmt.Sprint(n), 64)
+		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+			return req, engine.ErrInvalidArgument
+		}
+		req.Temperature = &v
+	}
+	for _, key := range []string{"max_output_tokens", "max_tokens", "max_completion_tokens"} {
+		if n, ok := s.config[key]; ok && n != nil {
+			v, err := strconv.Atoi(fmt.Sprint(n))
+			if err != nil {
+				return req, engine.ErrInvalidArgument
+			}
+			req.MaxTokens = &v
+			break
+		}
+	}
+	return req, nil
+}
+
+func (e *Engine) complete(ctx context.Context, req CompletionRequest) (CompletionResponse, error) {
+	mode := field(req.GenerationConfig, "mode")
+	if e.completer != nil && (mode == "agent_bridge" || mode == "") {
+		return e.completer.Complete(ctx, req)
+	}
+	return e.httpCompleter.Complete(ctx, req)
+}
+
+func (e *Engine) ProbeModel(ctx context.Context, req engine.ProbeRequest) (engine.ProbeResult, error) {
+	if req.GenerationMode == "agent_bridge" && req.Environment["LLM_ENDPOINT"] == "" && e.completer != nil {
+		return e.completer.Probe(ctx, req)
+	}
+	return e.httpCompleter.Probe(ctx, req)
+}
+
+func (h HTTPCompleter) Probe(ctx context.Context, req engine.ProbeRequest) (engine.ProbeResult, error) {
+	if req.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, req.Timeout)
+		defer cancel()
+	}
+	env := req.Environment
+	model, endpoint, provider := env["LLM_MODEL"], env["LLM_ENDPOINT"], env["LLM_PROVIDER"]
+	cfg := map[string]any{"mode": req.GenerationMode, "model": model, "endpoint": endpoint, "api_key": env["LLM_API_KEY"], "provider": provider}
+	for _, pair := range [][2]string{{"LLM_TEMPERATURE", "temperature"}, {"LLM_MAX_COMPLETION_TOKENS", "max_tokens"}} {
+		if v := env[pair[0]]; v != "" {
+			cfg[pair[1]] = v
+		}
+	}
+	out := engine.ProbeResult{Status: "failed"}
+	if _, ok := cfg["max_tokens"]; !ok && env["LLM_ARGS"] != "" {
+		var args struct {
+			MaxTokens *int `json:"max_tokens"`
+		}
+		if json.Unmarshal([]byte(env["LLM_ARGS"]), &args) != nil {
+			out.ErrorCode = "invalid_generation_config"
+			return out, nil
+		}
+		if args.MaxTokens != nil {
+			cfg["max_tokens"] = *args.MaxTokens
+		}
+	}
+	language := field(req.Runtime, "output_language")
+	call, err := configuredCompletion(modelSnapshot{config: cfg, ModelRuntimeSnapshot: ModelRuntimeSnapshot{OutputLanguage: language}}, nil, "", nil)
+	if err != nil {
+		out.ErrorCode = "invalid_generation_config"
+		return out, nil
+	}
+	if provider == "ollama" && !localOllama(model, endpoint) {
+		out.ErrorCode = "ollama_native_schema_unconfirmed"
+		return out, nil
+	}
+	run := func(prompt, name string, schema json.RawMessage) (CompletionResponse, completionChoice, error) {
+		call.Messages = []CompletionMessage{{Role: "user", Content: prompt}}
+		call.SchemaName, call.JSONSchema = name, schema
+		out.AdapterCalls++
+		return h.complete(ctx, call)
+	}
+	failed := func(code string, err error) (engine.ProbeResult, error) {
+		out.ErrorCode = code
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return out, err
+		}
+		return out, nil
+	}
+	plain, choice, err := run("Reply with OK.", "", nil)
+	if err != nil || strings.TrimSpace(plain.Content) == "" || choice.Message.Refusal != "" {
+		return failed("probe_plain_failed", err)
+	}
+	out.PlainPassed = true
+
+	if provider == "ollama" {
+		var challenge [16]byte
+		if _, err := rand.Read(challenge[:]); err != nil {
+			return failed("ollama_native_schema_unconfirmed", err)
+		}
+		nonce := hex.EncodeToString(challenge[:])
+		schema := fmt.Appendf(nil, `{"type":"object","properties":{"proof":{"type":"string","enum":[%q]},"absent":{"type":"null"}},"required":["proof","absent"],"additionalProperties":false}`, nonce)
+		reply, choice, err := run("Return exactly the plain text MEMLANE-SCHEMA-CHECK.", "MemlaneNativeSchemaCheck", schema)
+		var proof map[string]any
+		if err != nil || choice.FinishReason != "stop" || choice.Message.Refusal != "" || json.Unmarshal([]byte(reply.Content), &proof) != nil || len(proof) != 2 || proof["proof"] != nonce || !hasNull(proof, "absent") {
+			return failed("ollama_native_schema_unconfirmed", err)
+		}
+		out.Details = map[string]any{"native_schema_evidence": map[string]any{"contract": "ollama-native-nonce-v1", "status": "verified", "model": model, "endpoint_sha256": contentHash(endpoint)}}
+	} else {
+		reply, choice, err := run("Return ok=true and a short summary confirming the schema check.", "MemlaneSchemaCheck", probeSchema)
+		if err != nil || choice.Message.Refusal != "" || !validProbeSummary(reply.Content) {
+			return failed("probe_schema_failed", err)
+		}
+	}
+	out.SchemaPassed = true
+	out.StructuredMode = "native_json_schema"
+	prompt := "Extract the durable decision as a short summary. Set ok=true. User: Which port is reserved? Assistant: Use port 8743 for the local catalog."
+	if language != "" {
+		prompt += " Write the summary in " + language + "."
+	}
+	reply, choice, err := run(prompt, "MemlaneQualityCheck", probeSchema)
+	if err != nil || choice.Message.Refusal != "" || !validProbeSummary(reply.Content) || !validProbeQuality(reply.Content, language) {
+		return failed("probe_quality_failed", err)
+	}
+	out.QualityPassed = true
+	out.Status = "passed"
+	return out, nil
+}
+
+var probeSchema = json.RawMessage(`{"type":"object","properties":{"ok":{"type":"boolean"},"summary":{"type":"string"}},"required":["ok","summary"],"additionalProperties":false}`)
+
+func hasNull(m map[string]any, key string) bool {
+	v, ok := m[key]
+	return ok && v == nil
+}
+
+func validProbeSummary(raw string) bool {
+	var result map[string]any
+	if json.Unmarshal([]byte(raw), &result) != nil || len(result) != 2 || result["ok"] != true {
+		return false
+	}
+	summary, _ := result["summary"].(string)
+	return strings.TrimSpace(summary) != ""
+}
+
+func validProbeQuality(raw, language string) bool {
+	var result struct{ Summary string }
+	if json.Unmarshal([]byte(raw), &result) != nil {
+		return false
+	}
+	summary := strings.ToLower(result.Summary)
+	if !strings.Contains(summary, "8743") || strings.Contains(summary, "set ok=true") ||
+		strings.Contains(summary, "extract the durable decision") {
+		return false
+	}
+	switch language := strings.ToLower(strings.TrimSpace(language)); {
+	case strings.HasPrefix(language, "zh"), strings.Contains(language, "中文"), language == "chinese":
+		return hasHan(summary)
+	case language == "en", strings.HasPrefix(language, "en-"), language == "english":
+		return !hasHan(summary) && strings.Contains(summary, "port") && strings.Contains(summary, "catalog")
+	}
+	return true
+}

@@ -1,0 +1,29 @@
+Memlane Native Memory Engine — Third-Party Attribution Notice
+
+Portions of the turn-pairing, trace-phase summarization, session distillation prompts,
+and conflict-review logic in `core/engine/native/` are derived from and modified from:
+
+  topoteretes / cognee
+  Commit: ec6f40859e5f2df9e7862dde27d580ac3268ed43
+  Copyright (c) 2024 Topoteretes UG (haftungsbeschraenkt), Schoenhauser Allee 163, Berlin.
+  Website: https://www.cognee.ai/
+  License: Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
+
+Modified files derived from Cognee ec6f4085:
+- core/engine/native/turns.go
+  Derived from cognee/infrastructure/session/coding_turns.py and trace_phases.py.
+  Rewritten in Go with pure-QA support and character-budget window packing.
+- core/engine/native/extract.go & prompts/coding_distill_and_graph.txt & prompts/document_distill_and_graph.txt
+  Derived from cognee/modules/session_distillation/distill.py, lesson_store.py,
+  and cognee/infrastructure/llm/prompts/coding/session_distillation_{curator,writer}_system.txt.
+  Consolidated into per-window 1-2 call structured JSON distillation + entity/edge extraction
+  with native Chinese output support and reference-closure verification.
+- core/engine/native/conflicts.go & prompts/conflict_review.txt
+  Derived from cognee/modules/improve/review_conflicts.py and
+  cognee/infrastructure/llm/prompts/review_conflicts.txt.
+  Rewritten in Go for dataset-scoped (old_edge_id, new_edge_id) superseding with
+  review_start_seq watermark advancement.
+
+sqlite-vec
+Copyright (c) 2024 Alex Garcia
+License: MIT (https://github.com/asg017/sqlite-vec/blob/main/LICENSE-MIT)

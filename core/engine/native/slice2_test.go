@@ -1,0 +1,773 @@
+package native
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"github.com/zwhu/memlane/core/engine"
+)
+
+type completionFunc func(context.Context, CompletionRequest) (string, error)
+
+func (f completionFunc) Complete(ctx context.Context, req CompletionRequest) (CompletionResponse, error) {
+	content, err := f(ctx, req)
+	return CompletionResponse{Content: content}, err
+}
+func (f completionFunc) Probe(context.Context, engine.ProbeRequest) (engine.ProbeResult, error) {
+	return engine.ProbeResult{Status: "passed"}, nil
+}
+
+type transportFunc func(*http.Request) (*http.Response, error)
+
+func (f transportFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestComputeModelDigestPythonParity(t *testing.T) {
+	for _, tc := range []struct {
+		value float64
+		want  string
+	}{
+		{0, "4ebf44294c900d15db7e96aedde85cdc35e96a344df3a2ecff81fda0647fd1d8"},
+		{1, "711e8cfbbe45a3acb5726dc1a2c7aa6791ae350c6e6ef0f606581fc621a36fee"},
+		{0.00001, "0e02969038a271711bd47ccde68adda64de7cf1f67afc9ed26bcd1e9058b8a86"},
+		{0.0001, "474d62f3d15883ca3509bd6bd901075acaed2d925fa36a1284559d1b3aa3232b"},
+	} {
+		got, err := ComputeModelDigest(map[string]any{"mode": "provider", "model": "gpt-5", "temperature": tc.value})
+		must(t, err)
+		if got != tc.want {
+			t.Errorf("%v: %s", tc.value, got)
+		}
+	}
+	got, err := ComputeModelDigest(map[string]any{"mode": "provider", "model": "m\u2028\u2029x", "ollama_schema_evidence": map[string]string{"status": "verified", "contract": "ollama-native-nonce-v1"}})
+	must(t, err)
+	if got != "fe5c73a360fdff7ac6c92fedac2f6db693d1f4dd18f32ddb655018f4c319d565" {
+		t.Fatal(got)
+	}
+	got, err = ComputeModelDigest(map[string]any{"typed": []int{4, 5}, "raw": json.Number("1.0")})
+	must(t, err)
+	if got != contentHash(`{"raw":1.0,"typed":[4,5]}`) {
+		t.Fatal(got)
+	}
+}
+
+func TestTurnsAndTracePhases(t *testing.T) {
+	qa := func(id, second string) RawEntryRow {
+		return RawEntryRow{ID: id, Kind: RawEntryKindQA, Payload: map[string]any{"time": "2026-12-01T00:00:" + second + "Z", "question": id, "answer": "response"}}
+	}
+	trace := func(id, second, command string) RawEntryRow {
+		return RawEntryRow{ID: id, Kind: RawEntryKindTrace, Payload: map[string]any{"time": "2026-12-01T00:00:" + second + "Z", "origin_function": "Bash", "method_params": map[string]any{"command": command}}}
+	}
+	first, second := qa("q1", "10"), qa("q2", "20")
+	second.Payload["prompt_time"] = "2026-12-01T00:00:14Z"
+	turns := BuildTurns([]RawEntryRow{second, trace("t2", "15", "go test ./..."), trace("t1", "12", "rg file"), first})
+	if len(turns) != 2 || turns[0].QAEntryID != "q1" || turns[0].Traces[0].ID != "t1" || turns[1].Traces[0].ID != "t2" {
+		t.Fatalf("%+v", turns)
+	}
+	windows, deferred := PackBudgetWindows(turns, []string{"t1", "t2"})
+	if len(windows) != 1 || len(deferred) != 0 || !strings.Contains(windows[0].FormattedText, "User: q2") || strings.Contains(windows[0].FormattedText, "[entry_id=q2]") || !slices.Equal(windows[0].ClaimedEntryIDs, []string{"t1", "t2"}) {
+		t.Fatalf("%+v %v", windows, deferred)
+	}
+	windows, _ = PackBudgetWindows(BuildTurns([]RawEntryRow{first}), []string{"q1"})
+	if len(windows) != 1 || !strings.Contains(windows[0].FormattedText, "[entry_id=q1]") {
+		t.Fatal(windows)
+	}
+	for _, tc := range []struct {
+		command string
+		phase   TracePhase
+	}{
+		{"rg 'a; rm file' | head -20", PhaseExplore},
+		{"cat <<'EOF'\nrm file\nEOF\ngo test ./...", PhaseVerify},
+		{"env GOFLAGS=-v timeout 10 bash -lc 'git -C project status && go vet ./...'", PhaseVerify},
+		{"cat <<EOF > file\nhello\nEOF\nls", PhaseChange},
+		{"python3 - <<'PY'\nfrom pathlib import Path\nPath('file').write_text('new')\nPY", PhaseChange},
+		{"python3 -c 'import json; print(json.loads(1))'", PhaseExplore},
+		{"python3 -c 'import numpy'", PhaseVerify},
+		{"./scripts/test-catalog", PhaseVerify},
+		{"mkdir /tmp/scratch; echo hi >/dev/null", ""},
+		{"git status; git add file", PhaseChange},
+		{"gofmt -w file.go", PhaseChange},
+	} {
+		if got := ClassifyTracePhase(trace("t", "00", tc.command)); got != tc.phase {
+			t.Errorf("%q: %s want %s", tc.command, got, tc.phase)
+		}
+	}
+	var many []RawEntryRow
+	var ids []string
+	for i := 0; i < MaxEntriesPerWindow*maxWindowsPerRun+1; i++ {
+		id := fmt.Sprintf("trace-%04d", i)
+		many = append(many, trace(id, "12", "cat "+strings.Repeat("路径", 260)))
+		ids = append(ids, id)
+	}
+	turns = BuildTurns(append([]RawEntryRow{first}, many...))
+	windows, deferred = PackBudgetWindows(turns, ids)
+	var all []string
+	for i, w := range windows {
+		if w.WindowIndex != i || len(w.ClaimedEntryIDs) > MaxEntriesPerWindow || utf8.RuneCountInString(w.FormattedText+w.LeadInContext) > DefaultWindowMaxChars {
+			t.Fatal(i, w.ClaimedEntryIDs)
+		}
+		all = append(all, w.ClaimedEntryIDs...)
+	}
+	all = append(all, deferred...)
+	if len(windows) != maxWindowsPerRun || !slices.Equal(all, ids) || len(deferred) == 0 {
+		t.Fatal(len(windows), len(all), len(deferred))
+	}
+	if summary := SummarizeTraces(many[:1]); !strings.Contains(summary, "[entry_id=trace-0000]") || utf8.RuneCountInString(summary) > 460 {
+		t.Fatal(summary)
+	}
+}
+
+const emptyDistillation = `{"lessons":[],"entities":[],"edges":[]}`
+const testEntities = `[{"name":"Store","entity_type":"component","summary":"","aliases":[]},{"name":"SQLite","entity_type":"technology","summary":"","aliases":[]}]`
+
+func lessonJSON(id, kind, key, statement string) string {
+	return fmt.Sprintf(`{"title":"Storage rule","statement":%q,"why_learned":"Confirmed","lesson_type":%q,"state_key":%q,"source_entry_ids":[%q]}`, statement, kind, key, id)
+}
+func graphJSON(index string) string {
+	return fmt.Sprintf(`"entities":%s,"edges":[{%s"src_name":"Store","src_type":"component","dst_name":"SQLite","dst_type":"technology","rel":"uses","fact_text":"Store uses SQLite."}]`, testEntities, index)
+}
+func qaCapture(t *testing.T, e *Engine, session, date string) string {
+	t.Helper()
+	item, err := e.Ingest(t.Context(), engine.IngestRequest{
+		Scope: engine.Scope{DatasetID: "ds"}, Kind: engine.IngestKindCaptureQA,
+		Content:    map[string]any{"qa_id": "qa", "question": "How does Store use SQLite?", "answer": "SQLite WAL."},
+		SourceMeta: engine.SourceMeta{SessionID: session, ContextDate: date},
+	})
+	must(t, err)
+	return item.EntryID
+}
+func extractionRequest(attempt string, ids ...string) engine.ExtractRequest {
+	return engine.ExtractRequest{Scope: engine.Scope{DatasetID: "ds"}, Mode: engine.ExtractModeSessions, AttemptID: attempt, ExpectedEntryIDs: ids}
+}
+func openSlice2(t *testing.T, cfg Config) *Engine {
+	t.Helper()
+	e, err := Open(t.Context(), cfg)
+	must(t, err)
+	t.Cleanup(func() { must(t, e.Close()) })
+	return e
+}
+func outcome(t *testing.T, e *Engine, id string) string {
+	t.Helper()
+	var s string
+	must(t, e.store.Reader().QueryRow("SELECT distill_state FROM raw_entries WHERE id=?", id).Scan(&s))
+	return s
+}
+func within[T any](t *testing.T, ch <-chan T) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for test signal")
+	}
+	var zero T
+	return zero
+}
+func TestExtractCommitReplayAndLiveArrival(t *testing.T) {
+	cfg := Config{StorePath: t.TempDir()}
+	var calls atomic.Int32
+	started, release := make(chan struct{}), make(chan struct{})
+	var id string
+	cfg.Completer = completionFunc(func(ctx context.Context, r CompletionRequest) (string, error) {
+		calls.Add(1)
+		close(started)
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+		return fmt.Sprintf(`{"lessons":[%s],%s}`, lessonJSON(id, "convention", "", "UseSQLiteWAL"), graphJSON(`"lesson_index":0,`)), nil
+	})
+	e := openSlice2(t, cfg)
+	id = qaCapture(t, e, "s", "2026-12-01")
+	empty := qaCapture(t, e, "s", "2026-12-01")
+	req := extractionRequest("original", id, empty)
+	type response struct {
+		result engine.ExtractResult
+		err    error
+	}
+	finished := make(chan response, 1)
+	go func() { result, err := e.Extract(t.Context(), req); finished <- response{result, err} }()
+	within(t, started)
+	pending := qaCapture(t, e, "s", "2026-12-01")
+	close(release)
+	reply := within(t, finished)
+	must(t, reply.err)
+	if !reply.result.OK || len(reply.result.TouchedDocIDs) != 1 || outcome(t, e, id) != "accepted" || outcome(t, e, empty) != "reviewed_empty" || outcome(t, e, pending) != "pending" {
+		t.Fatalf("%+v", reply)
+	}
+	must(t, e.Close())
+	reopened := openSlice2(t, cfg)
+	covered, err := reopened.ConfirmSessionEntryCoverage(t.Context(), extractionRequest("", id, empty, pending))
+	must(t, err)
+	if len(covered) != 2 || !slices.Equal(covered, reply.result.CoveredEntryIDs) {
+		t.Fatal(covered)
+	}
+	replay, err := reopened.Extract(t.Context(), req)
+	must(t, err)
+	if replay.PipelineRunID != reply.result.PipelineRunID || !slices.Equal(replay.CoveredEntryIDs, covered) || calls.Load() != 1 {
+		t.Fatalf("%+v calls=%d", replay, calls.Load())
+	}
+	req.ExpectedEntryIDs = []string{id}
+	_, err = reopened.Extract(t.Context(), req)
+	expectError(t, err, engine.ErrConflict)
+	runs, err := reopened.ListPipelineRuns(t.Context(), engine.PipelineRunsQuery{DatasetID: "ds"})
+	must(t, err)
+	if len(runs) != 1 || runs[0].PipelineRunID != replay.PipelineRunID || runs[0].Kind != "sessions" || runs[0].Status != "committed" || runs[0].Outcome != "committed" {
+		t.Fatal(runs)
+	}
+	_, err = reopened.ProjectCodeActivity(t.Context(), "ds")
+	expectError(t, err, engine.ErrUnsupportedCapability)
+	_, err = reopened.Extract(t.Context(), engine.ExtractRequest{Mode: engine.ExtractModeToolGraph})
+	expectError(t, err, engine.ErrUnsupportedCapability)
+	if _, ok := engine.AsCodeIndexer(reopened); ok {
+		t.Fatal("code indexer exposed")
+	}
+	if _, ok := engine.AsToolGraphPreviewer(reopened); ok {
+		t.Fatal("tool graph preview exposed")
+	}
+	if _, ok := any(reopened).(engine.ToolGraphBatchEngine); ok {
+		t.Fatal("tool graph batch exposed")
+	}
+}
+
+func TestExtractFallbackClosureAndOutcomes(t *testing.T) {
+	var id string
+	var schemas []string
+	fail := false
+	e := openSlice2(t, Config{StorePath: t.TempDir(), Completer: completionFunc(func(_ context.Context, r CompletionRequest) (string, error) {
+		schemas = append(schemas, r.SchemaName)
+		switch r.SchemaName {
+		case "CodingDistillAndGraph":
+			return fmt.Sprintf(`{"lessons":[%s],"entities":[],"edges":[]}`, lessonJSON("foreign", "state", "key", "invalid")), nil
+		case "CodingDistillOnly":
+			return fmt.Sprintf(`{"lessons":[%s]}`, lessonJSON(id, "state", "key", "valid")), nil
+		case "GraphExtraction":
+			graph := graphJSON(`"lesson_index":0,`)
+			if fail {
+				graph = strings.Replace(graph, `"dst_name":"SQLite"`, `"dst_name":"absent"`, 1)
+			}
+			return "{" + graph + "}", nil
+		default:
+			return "", errors.New("unexpected schema")
+		}
+	})})
+	id = qaCapture(t, e, "s", "")
+	good, err := e.Extract(t.Context(), extractionRequest("fallback", id))
+	must(t, err)
+	if !good.OK || !slices.Equal(schemas, []string{"CodingDistillAndGraph", "CodingDistillOnly", "GraphExtraction"}) {
+		t.Fatal(good, schemas)
+	}
+	var count int
+	must(t, e.store.Reader().QueryRow("SELECT llm_calls FROM extract_attempts WHERE attempt_id='fallback'").Scan(&count))
+	if count != 3 {
+		t.Fatal(count)
+	}
+	fail = true
+	id = qaCapture(t, e, "s", "")
+	reply, err := e.Extract(t.Context(), extractionRequest("invalid", id))
+	if err == nil || reply.OK || outcome(t, e, id) != "model_failed" {
+		t.Fatalf("%+v %v", reply, err)
+	}
+	var phase, member, class string
+	must(t, e.store.Reader().QueryRow(`SELECT phase,outcome,error_class FROM extract_attempts JOIN extract_attempt_entries USING(attempt_id) WHERE attempt_id='invalid'`).Scan(&phase, &member, &class))
+	if phase != "failed" || member != "model_failed" || class != "graph_endpoint_invalid" {
+		t.Fatal(phase, member, class)
+	}
+}
+
+func TestExtractOverflowAndTraceOnlyContext(t *testing.T) {
+	var calls int
+	e := openSlice2(t, Config{StorePath: t.TempDir(), Completer: completionFunc(func(_ context.Context, r CompletionRequest) (string, error) {
+		calls++
+		if !strings.Contains(r.Messages[1].Content, "User: How does Store use SQLite?") || !strings.Contains(r.Messages[1].Content, "[entry_id=") {
+			t.Error("expected QA context and tagged traces")
+		}
+		return emptyDistillation, nil
+	})})
+	qa := qaCapture(t, e, "s", "")
+	var ids []string
+	for i := 0; i < maxWindowsPerRun*MaxEntriesPerWindow+1; i++ {
+		ids = append(ids, capture(t, e, "ds", "", "s", engine.IngestKindCaptureTrace, map[string]any{"origin_function": "Read", "method_params": map[string]any{"path": "file.go"}}).EntryID)
+	}
+	result, err := e.Extract(t.Context(), extractionRequest("overflow", ids...))
+	must(t, err)
+	if len(result.CoveredEntryIDs) != len(ids)-1 || calls != maxWindowsPerRun || outcome(t, e, qa) != "pending" {
+		t.Fatal(len(result.CoveredEntryIDs), calls)
+	}
+	var deferred int
+	must(t, e.store.Reader().QueryRow(`SELECT count(*) FROM extract_attempt_entries WHERE attempt_id='overflow' AND outcome='deferred_overflow'`).Scan(&deferred))
+	if deferred != 1 {
+		t.Fatal(deferred)
+	}
+}
+
+func TestExtractMemoryRefreshAndDocumentProvenance(t *testing.T) {
+	var id, kind, statement string
+	e := openSlice2(t, Config{StorePath: t.TempDir(), Embedder: embedded("slice2", 4), Completer: completionFunc(func(_ context.Context, r CompletionRequest) (string, error) {
+		if r.SchemaName == "GraphExtraction" {
+			return "{" + graphJSON("") + "}", nil
+		}
+		return fmt.Sprintf(`{"lessons":[%s],%s}`, lessonJSON(id, kind, "key-"+kind, statement), graphJSON(`"lesson_index":0,`)), nil
+	})})
+	extract := func(typ, date, text string) string {
+		t.Helper()
+		id, kind, statement = qaCapture(t, e, "s", date), typ, text
+		result, err := e.Extract(t.Context(), extractionRequest(id, id))
+		must(t, err)
+		if len(result.TouchedDocIDs) != 1 {
+			t.Fatal(result)
+		}
+		return result.TouchedDocIDs[0]
+	}
+	for _, typ := range []string{"state", "pitfall", "convention", "constraint", "location", "change"} {
+		first := extract(typ, "2026-12-01", "old"+typ+" Store SQLite")
+		must(t, e.BackfillDatasetEmbeddings(t.Context(), "ds", 32))
+		var chunk int64
+		must(t, e.store.Reader().QueryRow("SELECT id FROM chunks WHERE document_id=?", first).Scan(&chunk))
+		second := extract(typ, "2026-12-02", "new"+typ+" Store SQLite")
+		replaced := typ == "state" || typ == "pitfall"
+		var successor sql.NullString
+		must(t, e.store.Reader().QueryRow("SELECT superseded_by_doc FROM documents WHERE id=?", first).Scan(&successor))
+		if successor.Valid != replaced || replaced && successor.String != second {
+			t.Fatalf("%s replacement: %+v", typ, successor)
+		}
+		var hits, sources int
+		must(t, e.store.Reader().QueryRow("SELECT count(*) FROM chunks_fts WHERE chunks_fts MATCH ? AND rowid=?", "old"+typ, chunk).Scan(&hits))
+		must(t, e.store.Reader().QueryRow("SELECT count(*) FROM edge_sources WHERE document_id=?", first).Scan(&sources))
+		if (hits == 0) != replaced || (sources == 0) != replaced {
+			t.Fatal(typ, hits, sources)
+		}
+		read(t, e, func(tx *sql.Tx) error {
+			results, err := knn(t.Context(), tx, "ds", []float32{1, 0, 0, 0}, 100, "")
+			if err != nil {
+				return err
+			}
+			if slices.Contains(results, chunk) == replaced {
+				return fmt.Errorf("%s: KNN has stale/missing chunk %d", typ, chunk)
+			}
+			return nil
+		})
+		if replaced {
+			older := extract(typ, "2026-11-01", "late old "+typ)
+			must(t, e.store.Reader().QueryRow("SELECT superseded_by_doc FROM documents WHERE id=?", older).Scan(&successor))
+			if successor.String != second {
+				t.Fatal(typ, successor)
+			}
+		}
+	}
+	source := ingestDoc(t, e, "ds", "Store uses SQLite, unchanged body.", nil)
+	req := engine.ExtractRequest{Scope: engine.Scope{DatasetID: "ds"}, Mode: engine.ExtractModeDocuments, DocIDs: []string{source.DocumentID}, AttemptID: "documents"}
+	result, err := e.Extract(t.Context(), req)
+	must(t, err)
+	if !slices.Equal(result.TouchedDocIDs, req.DocIDs) {
+		t.Fatal(result)
+	}
+	var body, state, hash string
+	must(t, e.store.Reader().QueryRow("SELECT content,extract_state,content_hash FROM documents WHERE id=?", source.DocumentID).Scan(&body, &state, &hash))
+	if body != "Store uses SQLite, unchanged body." || state != "extracted" || hash != source.ContentHash {
+		t.Fatal(body, state, hash)
+	}
+	var provenance int
+	must(t, e.store.Reader().QueryRow("SELECT count(*) FROM edge_sources WHERE dataset_id='ds' AND document_id=? AND content_hash=?", source.DocumentID, hash).Scan(&provenance))
+	if provenance != 1 {
+		t.Fatal(provenance)
+	}
+}
+
+func TestModelDrainAndRestart(t *testing.T) {
+	arrived, release := make(chan struct{}), make(chan struct{})
+	cfg := Config{StorePath: t.TempDir(), Completer: completionFunc(func(ctx context.Context, _ CompletionRequest) (string, error) {
+		close(arrived)
+		select {
+		case <-release:
+			return emptyDistillation, nil
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	})}
+	e := openSlice2(t, cfg)
+	id := qaCapture(t, e, "s", "")
+	initial := engine.ApplyModelRequest{OperationID: "initial", GenerationConfig: map[string]any{"mode": "agent_bridge", "model": "before"}, OutputLanguage: "en"}
+	before, err := e.ApplyModel(t.Context(), initial)
+	must(t, err)
+	extracted := make(chan error, 1)
+	go func() { _, err := e.Extract(t.Context(), extractionRequest("finished", id)); extracted <- err }()
+	within(t, arrived)
+	next := engine.ApplyModelRequest{OperationID: "next", GenerationConfig: map[string]any{"mode": "agent_bridge", "model": "after"}, OutputLanguage: "fr"}
+	applied := make(chan error, 1)
+	go func() { _, err := e.ApplyModel(t.Context(), next); applied <- err }()
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	for {
+		r, _, err := e.GetHandoff(t.Context(), next.OperationID)
+		must(t, err)
+		if r.Status == HandoffApplying {
+			break
+		}
+		select {
+		case err := <-applied:
+			t.Fatalf("apply returned before drain: %v", err)
+		case <-deadline.C:
+			t.Fatal("handoff did not enter applying")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	status, err := e.ModelStatus(t.Context())
+	must(t, err)
+	if status.ActiveTasks != 1 || status.ModelDigest != before.ModelDigest {
+		t.Fatal(status)
+	}
+	_, err = e.Extract(t.Context(), extractionRequest("blocked", id))
+	assertEngineCode(t, err, "generation_handoff_in_progress")
+	_, err = e.ApplyModel(t.Context(), initial)
+	assertEngineCode(t, err, "generation_handoff_busy")
+	ingestDoc(t, e, "ds", "Search remains available", nil)
+	search(t, e, engine.SearchModeChunks, "remains", []engine.Scope{{DatasetID: "ds"}}, engine.SearchFilters{})
+	close(release)
+	must(t, within(t, extracted))
+	must(t, within(t, applied))
+	execSQL(t, e, `INSERT INTO model_handoffs(operation_id,config_digest,status,started_at) VALUES('stale','digest','applying','now')`)
+	execSQL(t, e, `INSERT INTO extract_attempts(attempt_id,dataset_id,mode,input_digest,claimed_ids_json,phase,started_at) VALUES('stale','ds','sessions','digest','[]','engine_started','now')`)
+	must(t, e.Close())
+	reopened := openSlice2(t, cfg)
+	status, err = reopened.ModelStatus(t.Context())
+	must(t, err)
+	digest, err := ComputeModelDigest(next.GenerationConfig)
+	must(t, err)
+	if status.ModelDigest != digest || status.ActiveTasks != 0 || status.Mode != "ready" || status.OutputLanguage != "fr" {
+		t.Fatal(status)
+	}
+	handoff, _, err := reopened.GetHandoff(t.Context(), "stale")
+	must(t, err)
+	if handoff.Status != HandoffFailed || handoff.ErrorMessage != "interrupted_by_restart" {
+		t.Fatal(handoff)
+	}
+	var phase, class string
+	must(t, reopened.store.Reader().QueryRow("SELECT phase,error_class FROM extract_attempts WHERE attempt_id='stale'").Scan(&phase, &class))
+	if phase != "failed" || class != "interrupted_by_restart" {
+		t.Fatal(phase, class)
+	}
+	must(t, reopened.store.Reader().QueryRow("SELECT phase FROM extract_attempts WHERE attempt_id='finished'").Scan(&phase))
+	if phase != "committed" {
+		t.Fatal(phase)
+	}
+	replay, err := reopened.ApplyModel(t.Context(), next)
+	must(t, err)
+	if !replay.Applied || replay.ModelDigest != digest {
+		t.Fatal(replay)
+	}
+	next.OutputLanguage = "en"
+	_, err = reopened.ApplyModel(t.Context(), next)
+	expectError(t, err, engine.ErrConflict)
+}
+
+func assertEngineCode(t *testing.T, err error, code string) {
+	t.Helper()
+	var detail *engine.EngineError
+	if !errors.As(err, &detail) || detail.StatusCode != 409 || detail.Code != code {
+		t.Fatalf("wanted HTTP 409 %s, got %v", code, err)
+	}
+}
+
+func TestProbeOllamaWireAndCandidateIsolation(t *testing.T) {
+	e := openSlice2(t, Config{StorePath: t.TempDir()})
+	_, err := e.ApplyModel(t.Context(), engine.ApplyModelRequest{OperationID: "active", GenerationConfig: map[string]any{"mode": "provider", "model": "active"}, OutputLanguage: "en"})
+	must(t, err)
+	before, err := e.ModelStatus(t.Context())
+	must(t, err)
+	calls := 0
+	spoof, explicit := false, true
+	e.httpCompleter.Client = &http.Client{Transport: transportFunc(func(req *http.Request) (*http.Response, error) {
+		calls++
+		if req.URL.String() != "http://localhost:11434/v1/chat/completions" || req.Header.Get("Authorization") != "Bearer candidate-key" {
+			t.Errorf("unexpected destination %s", req.URL)
+		}
+		var payload map[string]any
+		must(t, json.NewDecoder(req.Body).Decode(&payload))
+		for _, key := range []string{"temperature", "max_tokens"} {
+			v, ok := payload[key]
+			if ok != explicit || explicit && v != float64(0) {
+				t.Errorf("invalid %s: %v (present=%v)", key, v, ok)
+			}
+		}
+		if payload["model"] != "qwen3:8b" {
+			t.Errorf("model=%v", payload["model"])
+		}
+		prompt := payload["messages"].([]any)[0].(map[string]any)["content"].(string)
+		content := "OK"
+		if schema, ok := payload["response_format"].(map[string]any); ok {
+			spec := schema["json_schema"].(map[string]any)
+			if schema["type"] != "json_schema" || spec["strict"] != true {
+				t.Error(schema)
+			}
+			switch spec["name"] {
+			case "MemlaneNativeSchemaCheck":
+				props := spec["schema"].(map[string]any)["properties"].(map[string]any)
+				nonce := props["proof"].(map[string]any)["enum"].([]any)[0].(string)
+				if len(nonce) != 32 || strings.Contains(prompt, nonce) || prompt != "Return exactly the plain text MEMLANE-SCHEMA-CHECK." {
+					t.Error(prompt)
+				}
+				if spoof {
+					nonce = "spoofed"
+				}
+				content = fmt.Sprintf(`{"proof":%q,"absent":null}`, nonce)
+			case "MemlaneQualityCheck":
+				content = `{"ok":true,"summary":"Reserve port 8743 for the local catalog."}`
+			}
+		}
+		body := fmt.Sprintf(`{"choices":[{"finish_reason":"stop","message":{"content":%q}}]}`, content)
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
+	})}
+	req := engine.ProbeRequest{GenerationMode: "provider", Environment: map[string]string{
+		"LLM_PROVIDER": "ollama", "LLM_ENDPOINT": "http://localhost:11434", "LLM_MODEL": "ollama_chat/qwen3:8b", "LLM_API_KEY": "candidate-key", "LLM_TEMPERATURE": "0", "LLM_MAX_COMPLETION_TOKENS": "0",
+	}}
+	got, err := e.ProbeModel(t.Context(), req)
+	must(t, err)
+	if got.Status != "passed" || !got.PlainPassed || !got.SchemaPassed || !got.QualityPassed || got.AdapterCalls != 3 {
+		t.Fatal(got)
+	}
+	proof := got.Details["native_schema_evidence"].(map[string]any)
+	if proof["endpoint_sha256"] != contentHash(req.Environment["LLM_ENDPOINT"]) || proof["model"] != req.Environment["LLM_MODEL"] || proof["contract"] != "ollama-native-nonce-v1" {
+		t.Fatal(proof)
+	}
+	explicit, spoof = false, true
+	delete(req.Environment, "LLM_TEMPERATURE")
+	delete(req.Environment, "LLM_MAX_COMPLETION_TOKENS")
+	got, err = e.ProbeModel(t.Context(), req)
+	must(t, err)
+	if got.Status != "failed" || got.SchemaPassed || got.AdapterCalls != 2 {
+		t.Fatal(got)
+	}
+	callsBefore := calls
+	for _, endpoint := range []string{"http://localhost.example:11434", "http://user@localhost:11434", "http://localhost:11434/v1", "http://localhost:11434/?x=1"} {
+		req.Environment["LLM_ENDPOINT"] = endpoint
+		got, err = e.ProbeModel(t.Context(), req)
+		must(t, err)
+		if got.Status != "failed" || got.AdapterCalls != 0 || calls != callsBefore {
+			t.Fatal(endpoint, got, calls)
+		}
+	}
+	after, err := e.ModelStatus(t.Context())
+	must(t, err)
+	if after != before {
+		t.Fatal(before, after)
+	}
+}
+
+func conflictDocument(t *testing.T, e *Engine, ds string) engine.IngestResult {
+	t.Helper()
+	return ingestDoc(t, e, ds, "Source document body", nil)
+}
+func addConflictEdge(t *testing.T, e *Engine, ds string, doc engine.IngestResult, src, dst, text string) string {
+	t.Helper()
+	entities := []EntityInput{{Name: src, Type: "component"}, {Name: dst, Type: "component"}}
+	edges := []EdgeInput{{Source: 0, Target: 1, Relationship: "uses", FactText: text}}
+	write(t, e, func(tx *sql.Tx) error {
+		return UpsertEntitiesAndEdgesTx(t.Context(), tx, ds, doc.DocumentID, doc.ContentHash, entities, edges)
+	})
+	var id string
+	must(t, e.store.Reader().QueryRow("SELECT id FROM edges WHERE dataset_id=? AND fact_text=?", ds, text).Scan(&id))
+	return id
+}
+func TestConflictReviewAnchorAndRetry(t *testing.T) {
+	var e *Engine
+	var calls int
+	var doc engine.IngestResult
+	var first, second, newEdge, foreign string
+	cfg := Config{StorePath: t.TempDir(), Completer: completionFunc(func(_ context.Context, r CompletionRequest) (string, error) {
+		calls++
+		input := r.Messages[1].Content
+		var subjects []string
+		for _, line := range strings.Split(input, "\n") {
+			if rest, ok := strings.CutPrefix(line, "Subject [e:"); ok {
+				id, _, _ := strings.Cut(rest, "]")
+				subjects = append(subjects, id)
+			}
+		}
+		if calls == 1 {
+			var service string
+			must(t, e.store.Reader().QueryRow("SELECT id FROM entities WHERE dataset_id='ds' AND name='Service'").Scan(&service))
+			newEdge = addConflictEdge(t, e, "ds", doc, "New", "Value", "inserted during review")
+			if strings.Contains(input, newEdge) {
+				t.Error("review snapshot includes late edge")
+			}
+			return fmt.Sprintf(`{"reviewed_entity_ids":%s,"supersessions":[{"old_edge_id":%q,"new_edge_id":%q,"evidence":"handover","confidence":0.9},{"old_edge_id":%q,"new_edge_id":%q,"evidence":"cross dataset","confidence":0.9}]}`, jsonList([]string{service}), first, second, second, foreign), nil
+		}
+		if calls == 2 && !strings.Contains(input, "inserted during review") {
+			t.Error("late edge skipped")
+		}
+		if calls == 2 && len(subjects) < 3 {
+			t.Errorf("expected retry plus new endpoints: %v", subjects)
+		}
+		return fmt.Sprintf(`{"reviewed_entity_ids":%s,"supersessions":[]}`, jsonList(subjects)), nil
+	})}
+	e = openSlice2(t, cfg)
+	doc = conflictDocument(t, e, "ds")
+	other := conflictDocument(t, e, "other")
+	foreign = addConflictEdge(t, e, "other", other, "Service", "Other", "other dataset")
+	first = addConflictEdge(t, e, "ds", doc, "Service", "Old", "previous")
+	second = addConflictEdge(t, e, "ds", doc, "Service", "Current", "replacement")
+	var start int
+	must(t, e.store.Reader().QueryRow("SELECT max(seq) FROM edges WHERE dataset_id='ds'").Scan(&start))
+	must(t, e.ReviewDatasetConflicts(t.Context(), "ds"))
+	var seq, dirty int
+	var failed string
+	must(t, e.store.Reader().QueryRow("SELECT last_reviewed_seq,dirty,failed_entity_ids_json FROM conflict_watermarks WHERE dataset_id='ds'").Scan(&seq, &dirty, &failed))
+	if seq != start || dirty != 1 || failed == "[]" {
+		t.Fatal(seq, dirty, failed)
+	}
+	var successor sql.NullString
+	must(t, e.store.Reader().QueryRow("SELECT superseded_by FROM edges WHERE id=?", first).Scan(&successor))
+	if successor.String != second {
+		t.Fatal(successor)
+	}
+	must(t, e.store.Reader().QueryRow("SELECT superseded_by FROM edges WHERE id=?", second).Scan(&successor))
+	if successor.Valid {
+		t.Fatal(successor)
+	}
+	must(t, e.ReviewDatasetConflicts(t.Context(), "ds"))
+	must(t, e.ReviewDatasetConflicts(t.Context(), "ds"))
+	if calls != 2 {
+		t.Fatal(calls)
+	}
+	var actual string
+	must(t, e.store.Reader().QueryRow("SELECT content FROM documents WHERE id=?", doc.DocumentID).Scan(&actual))
+	if actual != "Source document body" {
+		t.Fatal(actual)
+	}
+}
+
+func TestConflictSupersessionCycles(t *testing.T) {
+	e := openTest(t, nil)
+	doc := conflictDocument(t, e, "ds")
+	a := addConflictEdge(t, e, "ds", doc, "Subject", "A", "a")
+	b := addConflictEdge(t, e, "ds", doc, "Subject", "B", "b")
+	c := addConflictEdge(t, e, "ds", doc, "Subject", "C", "c")
+	other := conflictDocument(t, e, "other")
+	x := addConflictEdge(t, e, "other", other, "Subject", "X", "x")
+	for _, proposals := range [][]edgeSupersession{
+		{{Old: a, New: a, Confidence: 1}, {Old: a, New: b, Confidence: 1}, {Old: b, New: a, Confidence: 1}},
+		{{Old: a, New: b, Confidence: 1}, {Old: b, New: c, Confidence: 1}, {Old: c, New: a, Confidence: 1}},
+		{{Old: a, New: x, Confidence: 1}, {Old: b, New: c, Confidence: 0.59}},
+	} {
+		write(t, e, func(tx *sql.Tx) error { return applySupersessions(t.Context(), tx, "ds", proposals) })
+		var count int
+		must(t, e.store.Reader().QueryRow("SELECT count(*) FROM edges WHERE superseded_by IS NOT NULL").Scan(&count))
+		if count != 0 {
+			t.Fatal(proposals, count)
+		}
+	}
+}
+
+func TestCancelledHandoffAndCloseCancelExtraction(t *testing.T) {
+	for _, closeEngine := range []bool{false, true} {
+		t.Run(fmt.Sprintf("close=%t", closeEngine), func(t *testing.T) {
+			started := make(chan struct{})
+			e := openSlice2(t, Config{StorePath: t.TempDir(), Completer: completionFunc(func(ctx context.Context, _ CompletionRequest) (string, error) {
+				close(started)
+				<-ctx.Done()
+				return "", ctx.Err()
+			})})
+			id := qaCapture(t, e, "s", "")
+			extracted := make(chan error, 1)
+			go func() {
+				_, err := e.Extract(t.Context(), extractionRequest("cancelled-extract", id))
+				extracted <- err
+			}()
+			within(t, started)
+			finished := make(chan error, 1)
+			if closeEngine {
+				go func() { finished <- e.Close() }()
+				expectError(t, within(t, extracted), context.Canceled)
+				must(t, within(t, finished))
+				return
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			req := engine.ApplyModelRequest{OperationID: "cancelled-handoff", GenerationConfig: map[string]any{"mode": "agent_bridge"}}
+			go func() {
+				_, err := e.ApplyModel(ctx, req)
+				finished <- err
+			}()
+			deadline := time.NewTimer(5 * time.Second)
+			defer deadline.Stop()
+			for {
+				rec, _, err := e.GetHandoff(t.Context(), req.OperationID)
+				must(t, err)
+				if rec.Status == HandoffApplying {
+					break
+				}
+				select {
+				case <-deadline.C:
+					t.Fatal("handoff did not begin")
+				case <-time.After(time.Millisecond):
+				}
+			}
+			cancel()
+			expectError(t, within(t, extracted), context.Canceled)
+			expectError(t, within(t, finished), context.Canceled)
+			rec, _, err := e.GetHandoff(t.Context(), req.OperationID)
+			must(t, err)
+			status, err := e.ModelStatus(t.Context())
+			must(t, err)
+			if rec.Status != HandoffFailed || status.Mode != "setup_ready" || status.ActiveTasks != 0 {
+				t.Fatal(rec, status)
+			}
+			_, err = e.ApplyModel(t.Context(), req)
+			must(t, err)
+		})
+	}
+}
+
+func TestAgentBridgeProbeUsesCandidateEndpoint(t *testing.T) {
+	e := openSlice2(t, Config{StorePath: t.TempDir(), Completer: completionFunc(func(context.Context, CompletionRequest) (string, error) {
+		t.Fatal("completion called on the installed bridge")
+		return "", nil
+	})})
+	probe := engine.ProbeRequest{GenerationMode: "agent_bridge"}
+	result, err := e.ProbeModel(t.Context(), probe)
+	must(t, err)
+	if result.Status != "passed" || result.AdapterCalls != 0 {
+		t.Fatal(result)
+	}
+	calls := 0
+	e.httpCompleter.Client = &http.Client{Transport: transportFunc(func(req *http.Request) (*http.Response, error) {
+		calls++
+		if req.URL.Path != "/v1/chat/completions" || req.Header.Get("Authorization") != "Bearer candidate" {
+			t.Error("probe did not use candidate bridge")
+		}
+		var payload struct {
+			MaxTokens *int `json:"max_tokens"`
+		}
+		must(t, json.NewDecoder(req.Body).Decode(&payload))
+		if payload.MaxTokens == nil || *payload.MaxTokens != 0 {
+			t.Error("expected explicit zero from LLM_ARGS")
+		}
+		content := "OK"
+		if calls == 2 {
+			content = `{"ok":true,"summary":"Schema confirmed."}`
+		}
+		if calls == 3 {
+			content = `{"ok":true,"summary":"本地目录保留端口 8743。"}`
+		}
+		body := fmt.Sprintf(`{"choices":[{"finish_reason":"stop","message":{"content":%q}}]}`, content)
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
+	})}
+	probe.Environment = map[string]string{"LLM_ENDPOINT": "http://127.0.0.1:18791/v1", "LLM_MODEL": "openai/candidate", "LLM_API_KEY": "candidate", "LLM_ARGS": `{"max_tokens":0}`}
+	probe.Runtime = map[string]any{"output_language": "zh-CN"}
+	result, err = e.ProbeModel(t.Context(), probe)
+	must(t, err)
+	if result.Status != "passed" || result.AdapterCalls != 3 || calls != 3 {
+		t.Fatal(result, calls)
+	}
+}
