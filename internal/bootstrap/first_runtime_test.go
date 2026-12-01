@@ -114,7 +114,7 @@ func TestFirstRuntimeReadinessRequiresLiveOwnerAndBothAuthenticatedAPIs(t *testi
 	}
 }
 
-func TestFirstRuntimeReadyGatewayFirstDecoupled(t *testing.T) {
+func TestFirstRuntimeReadyRequiresGatewayAndEngine(t *testing.T) {
 	t.Parallel()
 	parent, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -126,6 +126,8 @@ func TestFirstRuntimeReadyGatewayFirstDecoupled(t *testing.T) {
 	}
 	var healthOwnerPID atomic.Int64
 	var monitorOwnerPID atomic.Int64
+	var engineReady atomic.Bool
+	var engineExited atomic.Bool
 	healthOwnerPID.Store(int64(os.Getpid()))
 	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer synthetic-management-token" {
@@ -135,12 +137,16 @@ func TestFirstRuntimeReadyGatewayFirstDecoupled(t *testing.T) {
 		switch r.URL.Path {
 		case "/api/health":
 			resp := map[string]any{
-				"ok":            false,
+				"ok":            engineReady.Load(),
 				"gateway_ok":    true,
 				"gateway_ready": true,
-				"engine_ok":     false,
-				"engine_ready":  false,
+				"engine_ok":     engineReady.Load(),
+				"engine_ready":  engineReady.Load(),
 				"status":        "starting",
+			}
+			if engineExited.Load() {
+				resp["status"] = "exited"
+				resp["engine_error"] = "engine exited: token=private-synthetic-value"
 			}
 			if pid := healthOwnerPID.Load(); pid > 0 {
 				resp["owner_pid"] = pid
@@ -196,8 +202,13 @@ func TestFirstRuntimeReadyGatewayFirstDecoupled(t *testing.T) {
 			"official_data": root,
 			"phase":         phase,
 		})
+		engineReady.Store(false)
+		if ready, err := FirstRuntimeReady(context.Background(), configPath); err != nil || ready {
+			t.Fatalf("phase=%s: gateway readiness alone must not pass, got ready=%v err=%v", phase, ready, err)
+		}
+		engineReady.Store(true)
 		if ready, err := FirstRuntimeReady(context.Background(), configPath); err != nil || !ready {
-			t.Fatalf("phase=%s: expected FirstRuntimeReady=true when gateway_ok=true, got ready=%v err=%v", phase, ready, err)
+			t.Fatalf("phase=%s: ready gateway and engine must pass, got ready=%v err=%v", phase, ready, err)
 		}
 	}
 	// Mismatched owner_pid in /api/health must be rejected so a stale gateway on the same port cannot pass readiness.
@@ -215,6 +226,13 @@ func TestFirstRuntimeReadyGatewayFirstDecoupled(t *testing.T) {
 	if ready, err := FirstRuntimeReady(context.Background(), configPath); err != nil || !ready {
 		t.Fatalf("expected FirstRuntimeReady=true when fallback monitor owner_pid matches, got ready=%v err=%v", ready, err)
 	}
+	engineReady.Store(false)
+	engineExited.Store(true)
+	ready, err := FirstRuntimeReady(context.Background(), configPath)
+	var fatal fatalFirstRuntimeReadiness
+	if ready || !errors.As(err, &fatal) || strings.Contains(err.Error(), "private-synthetic-value") {
+		t.Fatalf("terminal engine error was absent or leaked private detail: ready=%t err=%v", ready, err)
+	}
 }
 
 func TestFirstRuntimeDoesNotReplaceExistingOrBrokenConfigurations(t *testing.T) {
@@ -224,7 +242,7 @@ func TestFirstRuntimeDoesNotReplaceExistingOrBrokenConfigurations(t *testing.T) 
 		t.Fatal(err)
 	}
 	config := filepath.Join(parent, "runtime.json")
-	environment := &Environment{}
+	environment := &environment{}
 	for _, content := range []string{`{"official_data":"/synthetic/daily"}`, `{"first_install":{"schema":1,"store_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","setup":true},"official_data":"/synthetic/missing-store"}`} {
 		if err := os.WriteFile(config, []byte(content), 0600); err != nil {
 			t.Fatal(err)
@@ -447,9 +465,14 @@ func TestFirstRuntimeHelperProcess(t *testing.T) {
 	if triggerFile != "" {
 		for {
 			if b, readErr := os.ReadFile(triggerFile); readErr == nil {
-				if strings.TrimSpace(string(b)) == "crash" {
+				switch strings.TrimSpace(string(b)) {
+				case "crash":
 					// Simulate an abrupt failure. The kernel releases the owner's lock and sockets on exit.
 					os.Exit(23)
+				case "ok":
+					break
+				default:
+					continue
 				}
 				break
 			}
@@ -1580,19 +1603,11 @@ func newReadOnlyRuntimeFixture(t *testing.T) FirstRuntime {
 	}
 }
 
-func newRuntimePreparationFixture(t *testing.T, probeScript string) (FirstRuntime, *Environment, fstest.MapFS) {
+func newRuntimePreparationFixture(t *testing.T) (FirstRuntime, *environment, fstest.MapFS) {
 	t.Helper()
 	prepared := newReadOnlyRuntimeFixture(t)
 	root := filepath.Join(prepared.HostHome, "components")
-	statePath, err := WorkerStatePath(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	probeScript = strings.NewReplacer(
-		"@WORKER_STATE@", fmt.Sprintf("%q", statePath),
-		"@WORKER_MARKER@", fmt.Sprintf("%q", filepath.Join(prepared.StoreRoot, "preflight-started")),
-	).Replace(probeScript)
-	python := fakeDependencyPython(t, probeScript)
+	python := "/bin/sh"
 	config, err := loadFirstRuntimeConfig(prepared.ConfigPath)
 	if err != nil {
 		t.Fatal(err)
@@ -1603,14 +1618,10 @@ func newRuntimePreparationFixture(t *testing.T, probeScript string) (FirstRuntim
 	writeBootstrapTestJSON(t, prepared.ConfigPath, config)
 
 	writeFirstStoreInputFixture(t, prepared, config)
-	env := Environment{
-		Options: EnvironmentOptions{Root: root, ProtectedStore: prepared.StoreRoot},
-		Runtime: RuntimeDriver{ExistingPython: python, Lock: []byte("locked==1\n")},
-		Source:  sourceLocations{Managed: SourceDriver{Spec: SourceSpec{Commit: config.Commit}}},
-	}
-	env.requirements = []Requirement{
-		{ID: "runtime", Name: "Runtime", Purpose: "Dependencies", Version: "fixed", Source: "https://example.test/lock",
-			Digest: env.Runtime.Digest(), Destination: filepath.Join(root, "runtime")},
+	env := environment{
+		Options: EnvironmentOptions{Root: root, ProtectedStore: prepared.StoreRoot, Python: python},
+		source: SourceSpec{Commit: config.Commit},
+		plan: Plan{Items: []Item{{Observation: Observation{Status: Available}}}},
 	}
 	assets := fstest.MapFS{
 		"engines/cognee/runner.py": {Data: []byte("# upgraded runtime")},
@@ -1620,7 +1631,7 @@ func newRuntimePreparationFixture(t *testing.T, probeScript string) (FirstRuntim
 
 func TestPrepareFirstRuntimeForUpgradePreservesConfig(t *testing.T) {
 	t.Parallel()
-	prepared, env, assets := newRuntimePreparationFixture(t, `echo '{"mismatch":[]}'`)
+	prepared, env, assets := newRuntimePreparationFixture(t)
 	wantConfig, err := os.ReadFile(prepared.ConfigPath)
 	if err != nil {
 		t.Fatal(err)
@@ -1668,72 +1679,6 @@ func TestPrepareFirstRuntimeForUpgradePreservesConfig(t *testing.T) {
 	}
 	if verifyPreparedRuntimeResources(got.Resources, assets) {
 		t.Fatal("verified runtime generation with an unexpected module")
-	}
-}
-
-func TestEvaluateZeroDownloads(t *testing.T) {
-	t.Parallel()
-	const currentHash, oldHash = "new-runtime", "old-runtime"
-	plan := Plan{Items: []Item{{Observation: Observation{Status: Available}}}}
-	zero := &RuntimeUpgradeReceipt{ToRuntimeHash: currentHash, ZeroDownloads: true}
-	used := &RuntimeUpgradeReceipt{ToRuntimeHash: currentHash}
-	oldReceipt := &RuntimeUpgradeReceipt{ToRuntimeHash: oldHash}
-	historical := InstallWorkerState{State: "completed", RuntimeHash: oldHash, NetworkBytesDownloaded: 123456, RuntimeSyncRan: true}
-
-	for _, tc := range []struct {
-		name       string
-		bundled    string
-		plan       Plan
-		journal    *Journal
-		worker     *InstallWorkerState
-		receipt    *RuntimeUpgradeReceipt
-		wantReason string
-		wantBytes  int64
-		wantSync   bool
-	}{
-		{name: "beta.2 to beta.3 without worker", bundled: currentHash, plan: plan, receipt: zero},
-		{name: "beta.3 to beta.3.1 with historical downloads", bundled: currentHash, plan: plan, worker: &historical, receipt: zero},
-		{name: "fresh install with downloads", bundled: currentHash, plan: plan,
-			worker:     &InstallWorkerState{State: "completed", RuntimeHash: currentHash, NetworkBytesDownloaded: 42},
-			wantReason: "current_generation_downloaded", wantBytes: 42},
-		{name: "current pip sync without reported HTTP bytes", bundled: currentHash, plan: plan,
-			worker:     &InstallWorkerState{State: "completed", RuntimeHash: currentHash, RuntimeSyncRan: true},
-			wantReason: "current_generation_downloaded", wantSync: true},
-		{name: "upgrade receipt reports downloads", bundled: currentHash, plan: plan, receipt: used, wantReason: "upgrade_used_downloads"},
-		{name: "unknown worker generation", bundled: currentHash, plan: plan,
-			worker:     &InstallWorkerState{State: "completed", NetworkBytesDownloaded: 19},
-			wantReason: "current_generation_downloaded", wantBytes: 19},
-		{name: "unknown bundled generation", plan: plan, worker: &historical,
-			wantReason: "current_generation_downloaded", wantBytes: historical.NetworkBytesDownloaded, wantSync: true},
-		{name: "historical upgrade receipt", bundled: currentHash, plan: plan, receipt: oldReceipt},
-		{name: "active historical worker", bundled: currentHash, plan: plan,
-			worker: &InstallWorkerState{State: "starting", RuntimeHash: oldHash}, wantReason: "install_worker_active"},
-		{name: "running worker", bundled: currentHash, plan: plan,
-			worker: &InstallWorkerState{State: "running"}, wantReason: "install_worker_active"},
-		{name: "installing journal", bundled: currentHash, plan: plan,
-			journal: &Journal{Status: Installing}, wantReason: "installation_in_progress"},
-		{name: "active journal step", bundled: currentHash, plan: plan,
-			journal: &Journal{ActiveStep: "runtime"}, wantReason: "installation_in_progress"},
-		{name: "incomplete plan", bundled: currentHash, wantReason: "components_incomplete"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var journal Journal
-			var worker InstallWorkerState
-			if tc.journal != nil {
-				journal = *tc.journal
-			}
-			if tc.worker != nil {
-				worker = *tc.worker
-			}
-			check := EvaluateZeroDownloads(tc.plan, journal, tc.journal != nil, worker, tc.worker != nil, tc.bundled, tc.receipt)
-			want := ZeroDownloadCheck{
-				Satisfied: tc.wantReason == "", Reason: tc.wantReason, CurrentRuntimeHash: tc.bundled,
-				NetworkBytesDownloaded: tc.wantBytes, RuntimeSyncRan: tc.wantSync, UpgradeReceipt: tc.receipt,
-			}
-			if check != want {
-				t.Fatalf("zero-download check = %+v, want %+v", check, want)
-			}
-		})
 	}
 }
 
@@ -2343,11 +2288,6 @@ func TestRestartStaleRuntimeOwnerReplacesVerifiedOwner(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	historical := InstallWorkerState{
-		Schema: 1, State: "completed", PID: 42, Started: "historical worker start", RuntimeHash: oldHash,
-		NetworkBytesDownloaded: 123456, RuntimeSyncRan: true,
-	}
-	writeBootstrapTestJSON(t, filepath.Join(install, "worker-state.json"), historical)
 	prepared.Resources = oldResources
 	if _, err := RefreshManagedGraphAssets(prepared.ConfigPath, install, prepared.Resources); err != nil {
 		t.Fatal(err)
@@ -2382,7 +2322,7 @@ func TestRestartStaleRuntimeOwnerReplacesVerifiedOwner(t *testing.T) {
 	prepared.Resources = filepath.Join(install, "runtime-"+bundledHash)
 	if err := installer.withLock(func() error {
 		handle, err := RestartStaleRuntimeOwner(ctx, prepared, fingerprint, newAssets)
-		if handle != nil || !errors.Is(err, ErrInstallWorkerBusy) {
+		if handle != nil || !errors.Is(err, ErrPreparationBusy) {
 			t.Fatalf("restart without staging while installation.lock held = %v, %v", handle, err)
 		}
 		owner, err := supervisor.VerifyOwnerRecord(ctx, prepared.StoreRoot, prepared.ConfigPath)
@@ -2420,18 +2360,13 @@ func TestRestartStaleRuntimeOwnerReplacesVerifiedOwner(t *testing.T) {
 	}
 	receipt, err := ReadRuntimeUpgradeReceipt(filepath.Dir(install), prepared.ConfigPath)
 	if err != nil || !receipt.ZeroDownloads || receipt.FromRuntimeHash != oldHash || receipt.ToRuntimeHash != bundledHash ||
-		receipt.OwnerFingerprint != supervisor.OwnerFingerprint(newOwner) || receipt.CompletedAt == "" ||
-		receipt.PriorWorkerRuntime != oldHash || receipt.PriorWorkerPID != historical.PID || receipt.PriorWorkerStarted != historical.Started ||
-		receipt.PriorWorkerNetBytes != historical.NetworkBytesDownloaded || !receipt.PriorWorkerSyncRan {
+		receipt.OwnerFingerprint != supervisor.OwnerFingerprint(newOwner) || receipt.CompletedAt == "" {
 		t.Fatalf("upgrade receipt = %+v, %v", receipt, err)
 	}
 	if status.UpgradeReceipt == nil || *status.UpgradeReceipt != receipt {
 		t.Fatalf("status upgrade receipt = %+v, want %+v", status.UpgradeReceipt, receipt)
 	}
-	plan := Plan{Items: []Item{{Observation: Observation{Status: Available}}}}
-	if check := EvaluateZeroDownloads(plan, Journal{}, false, historical, true, bundledHash, status.UpgradeReceipt); !check.Satisfied {
-		t.Fatalf("zero-download check = %+v", check)
-	}
+
 }
 
 func writeFirstStoreInputFixture(t *testing.T, prepared FirstRuntime, config firstRuntimeConfig) {
@@ -2542,5 +2477,26 @@ func TestPrepareFirstServiceEnvironmentSetsAndUpgradesEmbeddingMaxCompletionToke
 	}
 	if string(beforeCustom) != string(afterCustom) {
 		t.Fatalf("rejected legacy file was unexpectedly modified on disk")
+	}
+}
+
+func openDetachedTestSignal(t *testing.T, deadline <-chan struct{}, fifo string, done <-chan error, ticks <-chan time.Time) *os.File {
+	t.Helper()
+	for {
+		signal, err := os.OpenFile(fifo, os.O_WRONLY|syscall.O_NONBLOCK, 0)
+		if err == nil {
+			t.Cleanup(func() { signal.Close() })
+			return signal
+		}
+		if !errors.Is(err, syscall.ENXIO) {
+			t.Fatal(err)
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("launcher exited before opening the test FIFO: %v", err)
+		case <-deadline:
+			t.Fatal("launcher did not open the test FIFO")
+		case <-ticks:
+		}
 	}
 }

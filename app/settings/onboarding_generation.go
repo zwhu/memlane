@@ -46,7 +46,7 @@ func (a *Controller) onboardingProcess(c *ui.Context) {
 	tok := a.tokens()
 	s, g := &a.integrations, &a.onboardingGeneration
 	g.inputFocused = false
-	onboardingHeading(tok, c, onboardingProcess, "用哪个模型提炼记忆？", "提炼模型负责整理采集到的对话。之后可在「设置 › 记忆提炼」切换。")
+	onboardingHeading(tok, c, "用哪个模型提炼记忆？", "提炼模型负责整理采集到的对话。之后可在「设置 › 记忆提炼」切换。")
 	if a.environment.Error != "" {
 		kitui.Text(c, tok, a.environment.Error, kitui.RoleMeta).TextColor(tok.Danger)
 	}

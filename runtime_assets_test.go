@@ -25,7 +25,7 @@ func TestRuntimeAssetsMaterializeAndEmbedLocalScriptImports(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, pattern := range []string{
-		"engines/cognee/*.py", "engine/first-install-components.json", "engine/coding-memory-components.json",
+		"engines/cognee/*.py", "engine/coding-memory-components.json",
 		"engine/embedding-components.json", "engine/cognee-adapter-rules.json", "engine/agents/pi/*.ts",
 		"engine/agents/pi/LICENSE.pi-cognee", "engine/prompts/*",
 		"web/official-graph/dist/*", "deps/models/*.json", "deps/cognee-rs/patches.json",

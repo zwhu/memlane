@@ -113,19 +113,10 @@ func (s releaseSmoke) jsonWithin(t *testing.T, timeout time.Duration, code int, 
 	return body
 }
 
-const smokeGuidance = "Execute read-only checks first. Show preview and ask user confirmation before any requires=explicit_confirmation action. Never read or print tokens, API keys, .local/ paths, hooks.json raw contents, or memory data; never run xattr or edit host config files directly. On exit 20 follow next_actions after retry_after_ms (poll doctor --operation-id while active; retry install after confirmation on lock contention). Stop after 3 retries (4th failure). On exit 11 hand human_steps to user."
-
 var smokeSecretPrefix = regexp.MustCompile(`(?i)(^|[^A-Za-z0-9_])sk-`)
 
 func checkSmokePrivacy(t *testing.T, raw string, body smokeJSON, home string) {
 	t.Helper()
-	if body["agent_guidance"] == smokeGuidance {
-		encoded, err := json.Marshal(smokeGuidance)
-		require(t, err)
-		raw = strings.Replace(raw, string(encoded), `""`, 1)
-		delete(body, "agent_guidance")
-		defer func() { body["agent_guidance"] = smokeGuidance }()
-	}
 	decoded, err := json.Marshal(body)
 	require(t, err)
 	markers := []string{"Bearer ", "X-Api-Key", "management.token", "owner.token", ".local/", home, os.Getenv("HOME")}
@@ -181,6 +172,10 @@ func TestReleaseContractSmoke(t *testing.T) {
 	scratch, err := filepath.EvalSymlinks(t.TempDir())
 	require(t, err)
 	exe := smokeExecutable(t, repo, scratch)
+	coldCode, coldState := 40, "error"
+	if strings.HasSuffix(filepath.Dir(filepath.Dir(filepath.Dir(exe))), ".app") {
+		coldCode, coldState = 10, "needs_install"
+	}
 	scenario := func(t *testing.T) releaseSmoke {
 		t.Helper()
 		home, err := os.MkdirTemp(scratch, "home-")
@@ -208,16 +203,46 @@ func TestReleaseContractSmoke(t *testing.T) {
 		app.hexField(t, "bundled_runtime_hash", 16)
 	})
 
+	t.Run("external-setup-capabilities", func(t *testing.T) {
+		body := scenario(t).json(t, 0, nil, "--cli", "help", "--json")
+		body.cliHeader(t, 0)
+		commands := body.object(t, "capabilities").object(t, "commands")
+		flags, _ := commands["start"].([]any)
+		var jsonSupported bool
+		for _, flag := range flags {
+			if flag == "--json" {
+				jsonSupported = true
+				break
+			}
+		}
+		if !jsonSupported {
+			t.Error("CLI help must advertise start --json for external setup")
+		}
+		for _, retired := range []string{"install", "__install-worker"} {
+			if _, advertised := commands[retired]; advertised {
+				t.Errorf("CLI help still advertises retired downloader command %s", retired)
+			}
+		}
+	})
+
 	t.Run("cold-doctor", func(t *testing.T) {
 		for _, args := range [][]string{{"doctor", "--json"}, {"setup", "doctor", "--json"}} {
-			body := scenario(t).jsonWithin(t, 5*time.Second, 10, nil, args...)
-			body.cliHeader(t, 10)
+			body := scenario(t).jsonWithin(t, 5*time.Second, coldCode, nil, args...)
+			body.cliHeader(t, coldCode)
 			body.field(t, "command", "doctor")
+			body.object(t, "daemon").field(t, "state", coldState)
 			items, _ := body.object(t, "components")["items"].([]any)
-			if len(items) != 5 {
-				t.Fatalf("doctor returned %d components, want 5", len(items))
+			var cogneeUnavailable bool
+			for _, item := range items {
+				component, _ := item.(map[string]any)
+				if component["id"] == "runtime" && component["status"] != "available" {
+					cogneeUnavailable = true
+					break
+				}
 			}
-			body.field(t, "status", "action_required")
+			if !cogneeUnavailable {
+				t.Fatal("doctor did not report unavailable Cognee in the isolated environment")
+			}
 			body.field(t, "ok", false)
 		}
 	})
@@ -235,8 +260,7 @@ func TestReleaseContractSmoke(t *testing.T) {
 		cfg := filepath.Join(s.home, "runtime.json")
 		raw := []byte(`{"official_data":"external-store"}`)
 		require(t, os.WriteFile(cfg, raw, 0600))
-		s.json(t, 50, nil, "install", "--apply", "--plan-digest", strings.Repeat("a", 64),
-			"--config", cfg, "--component-root", filepath.Join(s.home, "components"), "--json").
+		s.json(t, 50, nil, "start", "--config", cfg, "--json").
 			blocker(t, "non_first_install_config_read_only")
 		after, err := os.ReadFile(cfg)
 		require(t, err)
@@ -245,15 +269,22 @@ func TestReleaseContractSmoke(t *testing.T) {
 		}
 	})
 
-	t.Run("install-plan", func(t *testing.T) {
+	t.Run("cold-start", func(t *testing.T) {
 		s := scenario(t)
-		body := s.json(t, 10, nil, "install", "--plan", "--json")
-		body.cliHeader(t, 10)
-		components := body.object(t, "components")
-		components.hexField(t, "plan_digest", 64)
-		body.object(t, "artifacts").field(t, "plan_digest", components["plan_digest"])
-		s.json(t, 30, nil, "install", "--apply", "--plan-digest", strings.Repeat("0", 64), "--json").
-			blocker(t, "plan_digest_mismatch")
+		cfg := filepath.Join(s.home, "runtime.json")
+		body := s.json(t, coldCode, nil, "start", "--config", cfg, "--json")
+		body.cliHeader(t, coldCode)
+		body.field(t, "command", "start")
+		body.object(t, "daemon").field(t, "state", coldState)
+		if _, err := os.Stat(cfg); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("blocked start must leave the runtime config absent: stat error=%v", err)
+		}
+	})
+
+	t.Run("retired-downloader", func(t *testing.T) {
+		s := scenario(t)
+		s.json(t, 64, nil, "--cli", "install", "--plan", "--json").blocker(t, "invalid_arguments")
+		s.json(t, 64, nil, "--cli", "__install-worker", "--json").blocker(t, "invalid_arguments")
 	})
 
 	t.Run("first-store-resources", func(t *testing.T) {

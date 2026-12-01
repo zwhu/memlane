@@ -21,7 +21,7 @@ const (
 
 var statuses = cli.StatusMap()
 
-const agentGuidance = "Execute read-only checks first. Show preview and ask user confirmation before any requires=explicit_confirmation action. Never read or print tokens, API keys, .local/ paths, hooks.json raw contents, or memory data; never run xattr or edit host config files directly. On exit 20 follow next_actions after retry_after_ms (poll doctor --operation-id while active; retry install after confirmation on lock contention). Stop after 3 retries (4th failure). On exit 11 hand human_steps to user."
+const agentGuidance = "Run doctor first. Confirm changes with the user. Use start to launch the installed service. Preserve existing hooks and memory. Use only sanitized diagnostics."
 
 const unconfiguredProcessingHintFormat = "本机已检测到可用于后台记忆提炼的 %s，但尚未完成登录或未配置默认模型。请先在终端运行对应 CLI 完成登录与默认模型配置，或先进入 Memlane 稍后在设置中改用直连模型 API。"
 
@@ -53,22 +53,20 @@ type envelope struct {
 type appSummary = cli.AppSummary
 
 type environmentSummary struct {
-	ConfigPath     string   `json:"config_path"`
-	ComponentRoot  string   `json:"component_root"`
-	StoreMode      string   `json:"store_mode"`
-	DownloadSource string   `json:"download_source"`
+	ConfigPath    string `json:"config_path"`
+	ComponentRoot string `json:"component_root"`
+	StoreMode     string `json:"store_mode"`
+
 	SelectedAgents []string `json:"selected_agents"`
 	DiskFreeBytes  uint64   `json:"disk_free_bytes"`
 	DiskMinBytes   uint64   `json:"disk_min_bytes"`
-	DNSOK          *bool    `json:"dns_ok"`
 }
 
 type componentSummary struct {
-	Complete     bool            `json:"complete"`
-	PlanDigest   string          `json:"plan_digest"`
-	WorkerActive bool            `json:"worker_active"`
-	Progress     *workerProgress `json:"progress"`
-	Items        []componentItem `json:"items"`
+	Complete   bool   `json:"complete"`
+	PlanDigest string `json:"plan_digest"`
+
+	Items []componentItem `json:"items"`
 }
 
 type componentItem struct {
@@ -77,23 +75,6 @@ type componentItem struct {
 	Reason         string `json:"reason"`
 	DownloadBytes  int64  `json:"download_bytes"`
 	InstalledBytes int64  `json:"installed_bytes"`
-}
-
-type workerProgress struct {
-	State                  string `json:"state"`
-	Stage                  string `json:"stage"`
-	Component              string `json:"component"`
-	ErrorCode              string `json:"error_code"`
-	SafeMessage            string `json:"safe_message"`
-	Mirror                 string `json:"mirror"`
-	BytesDone              int64  `json:"bytes_done"`
-	BytesTotal             int64  `json:"bytes_total"`
-	Indeterminate          bool   `json:"indeterminate"`
-	ElapsedMS              int64  `json:"elapsed_ms"`
-	FallbackAttempt        int    `json:"fallback_attempt,omitempty"`
-	FallbackTotal          int    `json:"fallback_total,omitempty"`
-	NetworkBytesDownloaded int64  `json:"network_bytes_downloaded,omitempty"`
-	RuntimeSyncRan         bool   `json:"runtime_sync_ran,omitempty"`
 }
 
 type daemonSummary struct {
@@ -148,6 +129,8 @@ type operationSummary struct {
 }
 
 type generationSummary struct {
+	BridgeOptions             []generationChoice                   `json:"bridge_options,omitempty"`
+	SavedProfiles             []generationChoice                   `json:"saved_profiles,omitempty"`
 	DetectedUnconfiguredCLIs  []string                             `json:"detected_unconfigured_clis,omitempty"`
 	InitializationComplete    bool                                 `json:"initialization_complete"`
 	Deferred                  bool                                 `json:"deferred"`
@@ -158,7 +141,8 @@ type generationSummary struct {
 }
 
 type generationReference struct {
-	Revision int64 `json:"revision"`
+	ID       string `json:"id,omitempty"`
+	Revision int64  `json:"revision"`
 }
 
 type blocker = cli.Blocker
@@ -205,7 +189,7 @@ func newEnvelope(command, mode string) envelope {
 		Command:       common.Command,
 		Mode:          common.Mode,
 		AgentGuidance: common.AgentGuidance,
-		Environment:   environmentSummary{StoreMode: "uninitialized", DownloadSource: "china", DiskMinBytes: diskMinimum, SelectedAgents: []string{}},
+		Environment:   environmentSummary{StoreMode: "uninitialized", DiskMinBytes: diskMinimum, SelectedAgents: []string{}},
 		Components:    componentSummary{Items: []componentItem{}},
 		Daemon:        daemonSummary{State: "unknown", Endpoints: map[string]string{}},
 		Connections:   connectionSummary{Pending: []operationSummary{}, Hosts: []hostSummary{}},

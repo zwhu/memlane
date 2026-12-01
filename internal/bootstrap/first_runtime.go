@@ -39,6 +39,7 @@ type firstRuntimeConfig struct {
 	Root           string             `json:"official_data"`
 	Commit         string             `json:"service_commit"`
 	Python         string             `json:"python"`
+	EngineWorkDir  string             `json:"engine_work_dir"`
 	GraphAssets    json.RawMessage    `json:"graph_assets"`
 	ServiceURL     string             `json:"service_url"`
 	CompletionURL  string             `json:"completion_url"`
@@ -563,17 +564,46 @@ func RecoverFirstRuntimeOwner(ctx context.Context, configPath string) (superviso
 
 // PrepareFirstRuntime never treats a broken existing daily configuration as a
 // fresh install. The only SDK initialization path is the explicitly new store.
-func (e *Environment) PrepareFirstRuntime(ctx context.Context, configPath string, assets fs.FS) (FirstRuntime, error) {
+func (e *environment) PrepareFirstRuntime(ctx context.Context, configPath string, assets fs.FS) (FirstRuntime, error) {
 	return e.prepareFirstRuntime(ctx, configPath, assets, false)
 }
 
 // PrepareFirstRuntimeForUpgrade stages bundled resources for an existing store
 // without rewriting its runtime configuration.
-func (e *Environment) PrepareFirstRuntimeForUpgrade(ctx context.Context, configPath string, assets fs.FS) (FirstRuntime, error) {
+func (e *environment) PrepareFirstRuntimeForUpgrade(ctx context.Context, configPath string, assets fs.FS) (FirstRuntime, error) {
 	return e.prepareFirstRuntime(ctx, configPath, assets, true)
 }
 
-func (e *Environment) prepareFirstRuntime(ctx context.Context, configPath string, assets fs.FS, upgrade bool) (FirstRuntime, error) {
+type concurrentRuntimeBinding struct {
+	root    string
+	receipt StoreReceipt
+}
+
+func (concurrentRuntimeBinding) Error() string { return "first runtime was bound concurrently" }
+
+func (binding concurrentRuntimeBinding) verify(config firstRuntimeConfig) error {
+	if config.Root != binding.root || config.receipt != binding.receipt {
+		return errors.New("已有内容库绑定不同，不能切换或新建另一套库")
+	}
+	return nil
+}
+
+func (e *environment) concurrentBinding(config firstRuntimeConfig) error {
+	if config.Root != e.prospectiveStore || config.Commit != e.source.Commit ||
+		config.GenerationFile != filepath.Join(config.Root, "generation.json") {
+		return errors.New("已有内容库绑定不同，不能切换或新建另一套库")
+	}
+	input, err := readFirstStoreInput(config.Root, config.receipt)
+	if err != nil {
+		return err
+	}
+	if input.ModelDigest != e.model.Digest() {
+		return errors.New("已有内容库与随包向量模型版本不同")
+	}
+	return concurrentRuntimeBinding{root: config.Root, receipt: config.receipt}
+}
+
+func (e *environment) prepareFirstRuntime(ctx context.Context, configPath string, assets fs.FS, upgrade bool) (FirstRuntime, error) {
 	var prepared FirstRuntime
 	if !filepath.IsAbs(configPath) {
 		return prepared, errors.New("首次运行配置需要绝对路径")
@@ -589,33 +619,35 @@ func (e *Environment) prepareFirstRuntime(ctx context.Context, configPath string
 	}
 	var root string
 	if existing {
+		if !upgrade && e.prospectiveStore != "" {
+			return prepared, e.concurrentBinding(config)
+		}
 		root = config.Root
-		if e.Options.ProtectedStore != root || config.Commit != e.Source.Managed.Spec.Commit {
+		if e.Options.ProtectedStore != root || config.Commit != e.source.Commit {
 			return prepared, errors.New("已有内容库绑定不同，不能切换或新建另一套库")
 		}
 	} else if e.Options.ProtectedStore != "" {
 		return prepared, errors.New("已有内容库缺少原运行配置，请恢复配置后继续")
 	} else {
-		root, err = ProspectiveStoreRoot(configPath)
-		if err != nil {
-			return prepared, err
+		root = e.prospectiveStore
+		if root == "" {
+			root, err = ProspectiveStoreRoot(configPath)
+			if err != nil {
+				return prepared, err
+			}
 		}
 		if err := validateComponentLocation(EnvironmentOptions{Root: e.Options.Root, ProtectedStore: root}); err != nil {
 			return prepared, err
 		}
 	}
-	plan, err := e.Detect(ctx)
-	prepared.Plan = plan
-	if err != nil {
+	prepared.Plan = e.plan
+	if err := ctx.Err(); err != nil {
 		return prepared, err
 	}
-	if !plan.Complete() {
+	if !e.plan.Complete() {
 		return prepared, errors.New("环境组件尚未全部准备完成")
 	}
-	python, err := e.runtimePython(ctx)
-	if err != nil {
-		return prepared, err
-	}
+	python := e.Options.Python
 	executable, err := os.Executable()
 	if err != nil {
 		return prepared, err
@@ -648,16 +680,46 @@ func (e *Environment) prepareFirstRuntime(ctx context.Context, configPath string
 			}
 		}
 	} else {
-		store, err := e.InitializeStore(ctx, root, assets)
+		store, err := e.initializeRuntimeBinding(ctx, configPath, root, assets)
 		if err != nil {
 			return prepared, err
 		}
 		resources, python = store.Resources, store.Python
-		if err := writeFirstRuntimeConfig(configPath, store); err != nil {
-			return prepared, err
-		}
 	}
-	return FirstRuntime{ConfigPath: configPath, StoreRoot: root, Resources: resources, Python: python, HostHome: home, Executable: executable, Plan: plan}, nil
+	return FirstRuntime{ConfigPath: configPath, StoreRoot: root, Resources: resources, Python: python, HostHome: home, Executable: executable, Plan: e.plan}, nil
+}
+
+// Serialize cold initialization and publication across callers that may use
+// different component directories. The parent inode survives the config rename.
+func (e *environment) initializeRuntimeBinding(ctx context.Context, configPath, root string, assets fs.FS) (StoreResult, error) {
+	parentPath := filepath.Dir(configPath)
+	if err := validateManagedResourcePath(parentPath); err != nil {
+		return StoreResult{}, err
+	}
+	if err := os.MkdirAll(parentPath, 0700); err != nil {
+		return StoreResult{}, err
+	}
+	parent, err := os.OpenFile(parentPath, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return StoreResult{}, err
+	}
+	defer parent.Close()
+	if err := syscall.Flock(int(parent.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			err = ErrPreparationBusy
+		}
+		return StoreResult{}, err
+	}
+	if config, existing, err := localRuntimeConfig(configPath); err != nil {
+		return StoreResult{}, err
+	} else if existing {
+		return StoreResult{}, e.concurrentBinding(config)
+	}
+	store, err := e.InitializeStore(ctx, root, assets)
+	if err != nil {
+		return StoreResult{}, err
+	}
+	return store, writeFirstRuntimeConfig(configPath, store)
 }
 
 type firstStoreInput struct {
@@ -934,7 +996,21 @@ func FirstRuntimeReady(ctx context.Context, configPath string) (bool, error) {
 		if healthOwnerPID != owner.PID {
 			return false, nil
 		}
-		return health["gateway_ok"] == true || (health["ok"] == true && health["engine_ok"] == true), nil
+		gatewayOK, found := health["gateway_ok"]
+		if !found {
+			gatewayOK = health["ok"]
+		}
+		if gatewayOK == true && health["engine_ok"] == true {
+			return true, nil
+		}
+		if health["status"] == "exited" {
+			detail, _ := health["engine_error"].(string)
+			if detail == "" {
+				detail = "记忆引擎在就绪前退出"
+			}
+			return false, fatalFirstRuntimeReadiness{errors.New(RedactInstallerText(detail))}
+		}
+		return false, nil
 	}
 	if owner.Phase == "starting" {
 		var fatal fatalFirstRuntimeReadiness
@@ -1031,7 +1107,20 @@ func startFirstRuntimeHandleLocked(ctx context.Context, prepared FirstRuntime, c
 		if snap.State == supervisor.StateStarting || snap.State == supervisor.StateReady || snap.State == supervisor.StateDegraded {
 			// Reuse this process's in-flight or live handle instead of spawning a duplicate
 			// launcher (even if an earlier attempt timed out before the daemon acquired the flock).
-			if err := existing.sup.WaitReady(ctx, readyCheck); err != nil {
+			waitOwnedReady := func(checkCtx context.Context) (bool, error) {
+				ready, err := readyCheck(checkCtx)
+				if errors.Is(err, supervisor.ErrOwnerProcessChanged) {
+					// The process wait receipt may arrive a tick after the owner's
+					// kernel lock disappears. Let WaitReady report the child exit.
+					owner, inspectErr := supervisor.InspectOwnerReadOnly(prepared.StoreRoot)
+					if inspectErr == nil && !owner.Locked && owner.HasReceipt &&
+						len(snap.Services) == 1 && owner.Record.PID == snap.Services[0].PID {
+						return false, nil
+					}
+				}
+				return ready, err
+			}
+			if err := existing.sup.WaitReady(ctx, waitOwnedReady); err != nil {
 				if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 					return existing, errors.New("首次服务就绪尚未确认，进度及所有权记录已保留")
 				}
@@ -1321,28 +1410,13 @@ func firstRuntimeLauncherEnv(home, resources string) []string {
 
 // RuntimeUpgradeReceipt records a verified owner replacement and its download evidence.
 type RuntimeUpgradeReceipt struct {
-	Schema              int    `json:"schema"`
-	StoreID             string `json:"store_id"`
-	FromRuntimeHash     string `json:"from_runtime_hash,omitempty"`
-	ToRuntimeHash       string `json:"to_runtime_hash"`
-	OwnerFingerprint    string `json:"owner_fingerprint"`
-	CompletedAt         string `json:"completed_at"`
-	ZeroDownloads       bool   `json:"zero_downloads"`
-	PriorWorkerRuntime  string `json:"prior_worker_runtime_hash,omitempty"`
-	PriorWorkerPID      int    `json:"prior_worker_pid,omitempty"`
-	PriorWorkerStarted  string `json:"prior_worker_started,omitempty"`
-	PriorWorkerNetBytes int64  `json:"prior_worker_network_bytes,omitempty"`
-	PriorWorkerSyncRan  bool   `json:"prior_worker_runtime_sync_ran,omitempty"`
-}
-
-// ZeroDownloadCheck describes whether the current runtime generation required downloads.
-type ZeroDownloadCheck struct {
-	Satisfied              bool                   `json:"satisfied"`
-	Reason                 string                 `json:"reason,omitempty"`
-	CurrentRuntimeHash     string                 `json:"current_runtime_hash,omitempty"`
-	NetworkBytesDownloaded int64                  `json:"network_bytes_downloaded"`
-	RuntimeSyncRan         bool                   `json:"runtime_sync_ran"`
-	UpgradeReceipt         *RuntimeUpgradeReceipt `json:"upgrade_receipt,omitempty"`
+	Schema           int    `json:"schema"`
+	StoreID          string `json:"store_id"`
+	FromRuntimeHash  string `json:"from_runtime_hash,omitempty"`
+	ToRuntimeHash    string `json:"to_runtime_hash"`
+	OwnerFingerprint string `json:"owner_fingerprint"`
+	CompletedAt      string `json:"completed_at"`
+	ZeroDownloads    bool   `json:"zero_downloads"`
 }
 
 // RuntimeUpgradeReceiptPath returns the receipt location for this runtime configuration.
@@ -1380,36 +1454,6 @@ func readRuntimeUpgradeReceipt(path string) (RuntimeUpgradeReceipt, error) {
 		return RuntimeUpgradeReceipt{}, errors.New("invalid runtime upgrade receipt")
 	}
 	return receipt, nil
-}
-
-// EvaluateZeroDownloads checks whether installation and upgrade evidence support zero downloads.
-func EvaluateZeroDownloads(plan Plan, journal Journal, hasJournal bool, worker InstallWorkerState, hasWorker bool, bundledHash string, upgrade *RuntimeUpgradeReceipt) ZeroDownloadCheck {
-	check := ZeroDownloadCheck{CurrentRuntimeHash: bundledHash, UpgradeReceipt: upgrade}
-	switch {
-	case !plan.Complete():
-		check.Reason = "components_incomplete"
-	case hasJournal && (journal.Status == Installing || journal.ActiveStep != ""):
-		check.Reason = "installation_in_progress"
-	case hasWorker && (worker.State == "starting" || worker.State == "running"):
-		check.Reason = "install_worker_active"
-	}
-	if check.Reason != "" {
-		return check
-	}
-	if hasWorker && (bundledHash == "" || worker.RuntimeHash == "" || worker.RuntimeHash == bundledHash) {
-		check.NetworkBytesDownloaded = worker.NetworkBytesDownloaded
-		check.RuntimeSyncRan = worker.RuntimeSyncRan
-		if check.NetworkBytesDownloaded > 0 || check.RuntimeSyncRan {
-			check.Reason = "current_generation_downloaded"
-			return check
-		}
-	}
-	if upgrade != nil && (bundledHash == "" || upgrade.ToRuntimeHash == bundledHash) && !upgrade.ZeroDownloads {
-		check.Reason = "upgrade_used_downloads"
-		return check
-	}
-	check.Satisfied = true
-	return check
 }
 
 type OwnerRuntimeStatus struct {
@@ -1711,21 +1755,11 @@ func restartStaleRuntimeOwner(ctx context.Context, prepared FirstRuntime, finger
 	if err := verifyRestartedRuntimeGeneration(post, bundledHash); err != nil {
 		return err
 	}
-	worker, workerErr := ReadInstallWorkerState(filepath.Dir(installationRoot))
 	receipt := RuntimeUpgradeReceipt{
 		Schema: 1, StoreID: config.First.StoreID, FromRuntimeHash: status.RunningRuntimeHash,
 		ToRuntimeHash: bundledHash, OwnerFingerprint: post.OwnerFingerprint,
 		CompletedAt:   time.Now().UTC().Format(time.RFC3339Nano),
-		ZeroDownloads: errors.Is(workerErr, os.ErrNotExist),
-	}
-	if workerErr == nil {
-		receipt.ZeroDownloads = (worker.RuntimeHash != "" && worker.RuntimeHash != bundledHash) ||
-			(worker.NetworkBytesDownloaded == 0 && !worker.RuntimeSyncRan)
-		receipt.PriorWorkerRuntime = worker.RuntimeHash
-		receipt.PriorWorkerPID = worker.PID
-		receipt.PriorWorkerStarted = worker.Started
-		receipt.PriorWorkerNetBytes = worker.NetworkBytesDownloaded
-		receipt.PriorWorkerSyncRan = worker.RuntimeSyncRan
+		ZeroDownloads: true,
 	}
 	data, err := json.Marshal(receipt)
 	if err != nil {

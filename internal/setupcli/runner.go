@@ -2,9 +2,7 @@ package setupcli
 
 import (
 	"context"
-	"errors"
 	"io/fs"
-	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -20,35 +18,32 @@ import (
 // Runner allows offline callers to substitute system probes and mutation entry
 // points. Its zero value uses the production implementations.
 type Runner struct {
-	Executable                 string
-	HomeDir                    string
-	Environ                    func(string) string
-	DefaultConfigFn            func() (string, error)
-	DefaultComponentRootFn     func() (string, error)
-	DiskFreeFn                 func(string) (uint64, error)
-	CheckDNSFn                 func(context.Context, string) bool
-	DetectAgentsFn             func(agents.DiscoveryOptions) []agents.DetectedHost
-	ScanConflictsFn            func(agents.DetectedHost, agents.ConflictPolicy) (agents.ConflictReport, error)
-	ProbeHookTrustFn           func(context.Context, string, string, string, []string) agents.HostHookTrustReport
-	InstallHostConfigFn        func(hooks.InstallOptions) (hooks.InstallResult, error)
-	NewEnvFn                   func(context.Context, fs.FS, bootstrap.EnvironmentOptions) (*bootstrap.Environment, error)
-	DetectPlanFn               func(*bootstrap.Environment, context.Context) (bootstrap.Plan, error)
-	InspectOwnerStatusFn       func(context.Context, string, string, fs.FS) (bootstrap.OwnerRuntimeStatus, error)
-	InspectWorkerFn            func(context.Context, string) (bootstrap.InstallWorkerState, bool, error)
-	DetectOrphansFn            func(context.Context, string) ([]int, error)
-	LaunchWorkerFn             func(context.Context, string, []string, bootstrap.InstallWorkerConfig) (bootstrap.InstallWorkerState, error)
-	RunWorkerFn                func(context.Context, *bootstrap.Environment, fs.FS, bootstrap.InstallWorkerConfig) error
-	PrepareRuntimeForUpgradeFn func(*bootstrap.Environment, context.Context, string, fs.FS) (bootstrap.FirstRuntime, error)
+	Executable             string
+	HomeDir                string
+	Environ                func(string) string
+	DefaultConfigFn        func() (string, error)
+	DefaultComponentRootFn func() (string, error)
+	DiskFreeFn             func(string) (uint64, error)
+
+	DetectAgentsFn      func(agents.DiscoveryOptions) []agents.DetectedHost
+	ScanConflictsFn     func(agents.DetectedHost, agents.ConflictPolicy) (agents.ConflictReport, error)
+	ProbeHookTrustFn    func(context.Context, string, string, string, []string) agents.HostHookTrustReport
+	InstallHostConfigFn func(hooks.InstallOptions) (hooks.InstallResult, error)
+
+	InspectLocalRuntimeFn func(context.Context, string, string, fs.FS, bootstrap.EnvironmentOptions) (bootstrap.LocalRuntimeStatus, error)
+	StartLocalRuntimeFn   func(context.Context, string, string, fs.FS, bootstrap.EnvironmentOptions) error
+	InspectOwnerStatusFn  func(context.Context, string, string, fs.FS) (bootstrap.OwnerRuntimeStatus, error)
+
+	PrepareRuntimeForUpgradeFn func(context.Context, string, string, fs.FS, bootstrap.EnvironmentOptions) (bootstrap.FirstRuntime, error)
 	PlanUpgradeCleanupFn       func(bootstrap.UpgradeCleanupOptions) (bootstrap.UpgradeCleanupPlan, error)
 	ApplyUpgradeCleanupFn      func(context.Context, bootstrap.UpgradeCleanupOptions, string) (bootstrap.UpgradeCleanupResult, error)
 	RestartStaleOwnerFn        func(context.Context, bootstrap.FirstRuntime, string, fs.FS) error
 	RecoverStaleOwnerFn        func(context.Context, string) (supervisor.RecoverResult, error)
 	StopOwnerBoundFn           func(context.Context, supervisor.StopOwnerOptions, int, string) error
 	ControlClientFn            func(controlplane.Config) *controlplane.Client
-	FirstRuntimeReadyFn        func(context.Context, string) (bool, error)
-	ReadLogTailFn              func(string, int, int64) ([]string, error)
-	NowFn                      func() time.Time
-	SleepFn                    func(context.Context, time.Duration) error
+
+	ReadLogTailFn func(string, int, int64) ([]string, error)
+	SleepFn       func(context.Context, time.Duration) error
 }
 
 func (r *Runner) defaults() {
@@ -81,9 +76,6 @@ func (r *Runner) defaults() {
 	if r.DiskFreeFn == nil {
 		r.DiskFreeFn = diskFree
 	}
-	if r.CheckDNSFn == nil {
-		r.CheckDNSFn = checkDNS
-	}
 	if r.DetectAgentsFn == nil {
 		r.DetectAgentsFn = agents.DetectHosts
 	}
@@ -96,36 +88,11 @@ func (r *Runner) defaults() {
 	if r.InstallHostConfigFn == nil {
 		r.InstallHostConfigFn = hooks.InstallHostConfig
 	}
-	if r.NewEnvFn == nil {
-		r.NewEnvFn = bootstrap.NewEnvironment
-	}
-	if r.DetectPlanFn == nil {
-		r.DetectPlanFn = (*bootstrap.Environment).Detect
-	}
 	if r.InspectOwnerStatusFn == nil {
 		r.InspectOwnerStatusFn = bootstrap.InspectOwnerRuntimeStatus
 	}
-	if r.InspectWorkerFn == nil {
-		r.InspectWorkerFn = bootstrap.InspectInstallWorker
-	}
-	if r.DetectOrphansFn == nil {
-		r.DetectOrphansFn = func(ctx context.Context, root string) ([]int, error) {
-			if _, err := os.Stat(root); errors.Is(err, os.ErrNotExist) {
-				return nil, nil
-			} else if err != nil {
-				return nil, err
-			}
-			return bootstrap.DetectOrphanInstallProcesses(ctx, root)
-		}
-	}
-	if r.LaunchWorkerFn == nil {
-		r.LaunchWorkerFn = bootstrap.LaunchDetachedInstallWorker
-	}
-	if r.RunWorkerFn == nil {
-		r.RunWorkerFn = bootstrap.RunInstallWorkerWith
-	}
 	if r.PrepareRuntimeForUpgradeFn == nil {
-		r.PrepareRuntimeForUpgradeFn = (*bootstrap.Environment).PrepareFirstRuntimeForUpgrade
+		r.PrepareRuntimeForUpgradeFn = bootstrap.PrepareLocalRuntimeForUpgrade
 	}
 	if r.PlanUpgradeCleanupFn == nil {
 		r.PlanUpgradeCleanupFn = bootstrap.PlanUpgradeCleanup
@@ -145,14 +112,14 @@ func (r *Runner) defaults() {
 	if r.ControlClientFn == nil {
 		r.ControlClientFn = controlplane.NewClient
 	}
-	if r.FirstRuntimeReadyFn == nil {
-		r.FirstRuntimeReadyFn = bootstrap.FirstRuntimeReady
+	if r.InspectLocalRuntimeFn == nil {
+		r.InspectLocalRuntimeFn = bootstrap.InspectLocalRuntime
+	}
+	if r.StartLocalRuntimeFn == nil {
+		r.StartLocalRuntimeFn = bootstrap.StartLocalRuntime
 	}
 	if r.ReadLogTailFn == nil {
 		r.ReadLogTailFn = supervisor.ReadLogTail
-	}
-	if r.NowFn == nil {
-		r.NowFn = time.Now
 	}
 	if r.SleepFn == nil {
 		r.SleepFn = sleep
@@ -163,14 +130,13 @@ type session struct {
 	Runner
 	*envelope
 	options
-	ctx             context.Context
-	runtimeAssets   fs.FS
-	bootstrapAssets fs.FS
-	configPath      string
-	root            string
-	config          runtimeConfig
-	opsDir          string
-	selections      bootstrap.Selections
+	ctx           context.Context
+	runtimeAssets fs.FS
+	configPath    string
+	root          string
+	config        runtimeConfig
+	opsDir        string
+	selections    bootstrap.Selections
 }
 
 func sleep(ctx context.Context, delay time.Duration) error {
@@ -182,21 +148,6 @@ func sleep(ctx context.Context, delay time.Duration) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-}
-
-func checkDNS(ctx context.Context, mirror string) bool {
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	hosts := []string{"pypi.tuna.tsinghua.edu.cn", "modelscope.cn"}
-	if mirror == "official" {
-		hosts = []string{"pypi.org", "github.com", "huggingface.co"}
-	}
-	for _, host := range hosts {
-		if ips, err := net.DefaultResolver.LookupHost(ctx, host); err != nil || len(ips) == 0 {
-			return false
-		}
-	}
-	return true
 }
 
 func (s *session) action(requires string, args ...string) {

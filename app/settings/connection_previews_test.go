@@ -278,12 +278,10 @@ func TestTraeSetupCaptureChecklistCollapsesWhenHealthy(t *testing.T) {
 }
 
 func TestAgentTakeoverPromptsUseMemoryAndAskBeforeChanges(t *testing.T) {
-	fresh := agentTakeoverFreshInstallPrompt([]string{"codex", "trae_ide"})
 	for _, test := range []struct {
 		prompt   string
 		required []string
 	}{
-		{fresh, []string{"Codex、TRAE CN", "严禁读取或输出任何 token/密钥", "给我看 --plan / --dry-run 预览并等我确认"}},
 		{agentTakeoverBeta2RescuePrompt(), []string{"保留原记忆库", "不读凭据", "--dry-run --json 给我确认"}},
 		{agentTakeoverConnectionTroubleshootPrompt("pi"), []string{"不手工编辑宿主配置文件或读取凭据", "先预览、经我确认再 --apply", "--agent pi --json"}},
 		{agentTakeoverInstallCLIPrompt("TRAE CN"), []string{"记忆", "请勿读取或输出密钥", "等我确认后再执行"}},

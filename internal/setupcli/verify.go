@@ -1,11 +1,8 @@
 package setupcli
 
 import (
-	"errors"
-	"os"
 	"slices"
 
-	"github.com/zwhu/memlane/internal/bootstrap"
 	"github.com/zwhu/memlane/internal/controlplane"
 )
 
@@ -18,104 +15,16 @@ func (s *session) verify() {
 	if !s.loadSelections() {
 		return
 	}
-	env, err := s.environment()
-	if err != nil {
-		s.block(ExitFatal, "component_environment_unavailable")
-		return
-	}
-	plan, planOK := s.detectPlan(env)
-	worker, active, workerOK := s.inspectWorker()
-	if active {
-		s.installBusy("install_worker_active")
-	}
-	if !planOK || !workerOK {
-		return
-	}
-	var owner bootstrap.OwnerRuntimeStatus
-	var ownerInspected bool
-	if s.has("expect-zero-downloads") {
-		journal, err := env.Installer().Snapshot()
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			s.block(ExitNeedsReview, "installation_journal_unreadable")
-			return
-		}
-		var upgrade *bootstrap.RuntimeUpgradeReceipt
-		if s.firstInstall() {
-			if stage != "components" {
-				var ok bool
-				owner, ok = s.inspectOwner()
-				if !ok {
-					return
-				}
-				if owner.UpgradeReceiptError != "" {
-					s.block(ExitNeedsReview, "upgrade_receipt_unreadable")
-					return
-				}
-				ownerInspected = true
-				upgrade = owner.UpgradeReceipt
-			} else {
-				receipt, recErr := bootstrap.ReadRuntimeUpgradeReceipt(s.root, s.configPath)
-				if recErr != nil && !errors.Is(recErr, os.ErrNotExist) {
-					s.block(ExitNeedsReview, "upgrade_receipt_unreadable")
-					return
-				}
-				if recErr == nil && (s.config.First == nil || s.config.First.StoreID == "" || receipt.StoreID == s.config.First.StoreID) &&
-					(s.App.BundledRuntimeHash == "" || receipt.ToRuntimeHash == s.App.BundledRuntimeHash) {
-					upgrade = &receipt
-				}
-			}
-		}
-		hasWorker := worker.Schema != 0 || worker.State != "" || worker.PID != 0 || worker.OperationID != "" ||
-			worker.RuntimeHash != "" || worker.NetworkBytesDownloaded > 0 || worker.RuntimeSyncRan
-		check := bootstrap.EvaluateZeroDownloads(plan, journal, err == nil, worker, hasWorker, s.App.BundledRuntimeHash, upgrade)
-		if !check.Satisfied {
-			if check.Reason == "install_worker_active" {
-				if !active {
-					s.installBusy("install_worker_active")
-				}
-			} else {
-				s.block(ExitActionRequired, "zero_downloads_not_satisfied")
-				s.installAdvice()
-			}
-			return
-		}
-	}
-	if active {
-		return
-	}
-	if !s.Components.Complete {
-		s.block(ExitActionRequired, "components_incomplete")
-		s.installAdvice()
-		return
-	}
-	if stage == "components" {
-		return
-	}
-	if !s.firstInstall() {
+	if s.Environment.StoreMode == "external_readonly" {
 		s.block(ExitActionRequired, "first_install_config_required")
-		s.installAdvice()
 		return
 	}
-	if !ownerInspected {
-		var ok bool
-		owner, ok = s.inspectOwner()
-		if !ok {
-			return
-		}
-	}
-	if owner.State != "ready" || !owner.OwnerLocked || owner.OwnerPhase == "starting" {
-		s.ownerAdvice(owner)
-		if s.ExitCode == ExitOK {
-			s.block(ExitActionRequired, "daemon_not_ready")
-		}
+	_, state := s.inspectLocal()
+	if state != "ready" || stage == "components" || !s.has("expect-runtime-current") {
 		return
 	}
-	ready, err := s.FirstRuntimeReadyFn(s.ctx, s.configPath)
-	if err != nil || !ready {
-		s.block(ExitActionRequired, "daemon_not_ready")
-		return
-	}
-	if s.has("expect-runtime-current") && !ownerCurrent(owner, s.App.BundledRuntimeHash) {
+	owner, ok := s.inspectOwner()
+	if ok && !ownerCurrent(owner, s.App.BundledRuntimeHash) {
 		s.block(ExitActionRequired, "runtime_not_current")
 		s.ownerAdvice(owner)
 	}

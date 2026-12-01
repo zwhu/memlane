@@ -330,15 +330,15 @@ func testFocusedOnboardingConnectionBatch(t *testing.T, dark, drift, all bool, l
 		fixtureImage(t, tt, "focused-onboarding-connect-"+theme)
 	}
 	if all {
-		clickProjectUI(t, tt, "继续")
-		if a.onboardingPage() != onboardingProcess {
+		clickProjectUI(t, tt, "返回首页")
+		if a.onboardingPage() != onboardingEnv {
 			t.Fatal("confirming all selected Agents did not allow moving to processing")
 		}
 		return
 	}
 	clickProjectUI(t, tt, "稍后接入")
-	if a.onboardingPage() != onboardingProcess || !a.onboardingConnection.Skipped["opencode"] {
-		t.Fatal("deferring the remaining Agent did not continue to processing")
+	if a.onboardingPage() != onboardingEnv || !a.onboardingConnection.Skipped["opencode"] {
+		t.Fatal("deferring the remaining Agent did not return home")
 	}
 }
 
@@ -365,7 +365,7 @@ func TestFocusedOnboardingAllConnectionAction(t *testing.T) {
 	}
 	a.environment.SelectedAgents = nil
 	label, disabled, run = a.onboardingConnectAction()
-	if label != "继续" || disabled || run == nil {
+	if label != "返回首页" || disabled || run == nil {
 		t.Fatalf("empty selection must permit proceeding, got %q disabled=%v", label, disabled)
 	}
 }
@@ -441,7 +441,7 @@ func TestOnboardingSkipWorksOnNeedsRepairRowAndUnblocksContinue(t *testing.T) {
 		t.Fatalf("status after skip = %q, want 已跳过", label)
 	}
 	primary, disabled, _ := a.onboardingConnectAction()
-	if primary != "继续" || disabled {
+	if primary != "返回首页" || disabled {
 		t.Fatalf("skipping needs-repair row did not unblock continue: label=%q disabled=%v", primary, disabled)
 	}
 	row.NeedsHookRepair = false

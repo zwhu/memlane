@@ -45,7 +45,7 @@ type Controller struct {
 	firstInitComplete             func(string) (bool, error)
 	inspectOwnerRuntimeStatusHook func(context.Context, string, string) (bootstrap.OwnerRuntimeStatus, error)
 	restartStaleRuntimeOwnerHook  func(context.Context, bootstrap.FirstRuntime, string) error
-	inspectInstallWorkerHook      func(context.Context, string) (bootstrap.InstallWorkerState, bool, error)
+	inspectLocalRuntime           func(context.Context, string, bootstrap.EnvironmentOptions) (bootstrap.LocalRuntimeStatus, error)
 }
 
 func New(c Config, err error, host Host) *Controller {
@@ -85,7 +85,7 @@ func New(c Config, err error, host Host) *Controller {
 		}
 	}
 	if a.initialSetup && a.environment.InitialStep == 0 {
-		a.environment.InitialStep = 1
+		a.environment.InitialStep = 2
 	}
 	return a
 }
@@ -132,7 +132,6 @@ func (a *Controller) Start() {
 			return
 		}
 		a.refreshLocalHosts()
-		a.inspectInstallWorkerAsync()
 		if a.config.FirstInstall != nil {
 			a.InspectOwnerRuntimeStatusAsync()
 			if a.environment.RuntimeStarted && a.environment.InitialStep == 3 {
@@ -348,11 +347,15 @@ func (a *Controller) RefreshOnFocus(inSettings bool) {
 	}
 	if a.initialSetup {
 		a.refreshLocalHosts()
-		a.inspectInstallWorkerAsync()
 		a.InspectOwnerRuntimeStatusAsync()
-		a.refreshEnvironment()
-	} else if a.shouldInspectDailyRuntimeOwner() {
-		a.InspectOwnerRuntimeStatusAsync()
+		a.refreshEnvironmentAfterFocus()
+	} else {
+		if a.shouldInspectDailyRuntimeOwner() {
+			a.InspectOwnerRuntimeStatusAsync()
+		}
+		if inSettings && a.access.SettingsSection == "服务" {
+			a.refreshEnvironmentAfterFocus()
+		}
 	}
 }
 

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/zwhu/memlane/core/domain"
+	"github.com/zwhu/memlane/core/hooks"
 	"github.com/zwhu/memlane/kit/agents"
 )
 
@@ -445,22 +446,11 @@ func inspectManagedHookStatus(kind, profileDir string) managedHookStatus {
 		return managedHookStatus{}
 	}
 	if kind == agents.HostPi {
-		bindingPath := filepath.Join(profileDir, "extensions", "memlane-cognee", "host-binding.json")
-		raw, err := agents.SafeReadFile(bindingPath, managedHookConfigLimit)
-		if err != nil {
-			return managedHookStatus{}
-		}
-		var doc map[string]any
-		if json.Unmarshal(raw, &doc) != nil || doc == nil {
-			return managedHookStatus{}
-		}
-		if doc["managed_by"] == "memlane" {
+		bindingPath, installed, repair := hooks.InspectPiExtension(profileDir)
+		if installed {
 			return managedHookStatus{installed: true, pluginVersion: "memlane-pi", configPath: bindingPath, configModAt: fileModUnix(bindingPath)}
 		}
-		if py, ok := doc["python"].(string); ok && strings.TrimSpace(py) != "" {
-			return managedHookStatus{installed: true, pluginVersion: "memlane-pi", configPath: bindingPath, configModAt: fileModUnix(bindingPath)}
-		}
-		return managedHookStatus{}
+		return managedHookStatus{needsRepair: repair}
 	}
 
 	if kind == agents.HostTraeX {
@@ -644,7 +634,7 @@ func (s *Server) listConnections(w http.ResponseWriter, r *http.Request) {
 			if hookStatus.installed && (a.Kind == agents.HostCodex || a.Kind == agents.HostTraeX) {
 				trustReport = probeHostHookTrustCached(ctx, a.Kind, detectedHost.Executable, row.Profile, force)
 			}
-			if hookStatus.installed || stats.newSessions > 0 {
+			if hookStatus.installed || (a.Kind != agents.HostPi && stats.newSessions > 0) {
 				row.Status = "configured_pending_new_session"
 				switch {
 				case trustReport.NeedsTrust():

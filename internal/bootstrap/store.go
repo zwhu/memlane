@@ -36,7 +36,7 @@ type StoreResult struct {
 // InitializeStore is an explicit first-use operation, not a normal startup
 // fallback. It refuses any environment already bound to a daily content store.
 // SDK initialization is resumed under one lock; no running service is replaced.
-func (e *Environment) InitializeStore(ctx context.Context, root string, assets fs.FS) (StoreResult, error) {
+func (e *environment) InitializeStore(ctx context.Context, root string, assets fs.FS) (StoreResult, error) {
 	var result StoreResult
 	if e.Options.ProtectedStore != "" {
 		return result, errors.New("已有日常库必须沿用现有配置，不能创建另一套库")
@@ -52,42 +52,22 @@ func (e *Environment) InitializeStore(ctx context.Context, root string, assets f
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		plan, err := e.Detect(ctx)
-		if err != nil {
-			return err
-		}
-		if !plan.Complete() {
+		if !e.plan.Complete() {
 			return errors.New("环境组件尚未准备完成，未创建内容库")
 		}
-		python, err := e.runtimePython(ctx)
-		if err != nil {
+		python, sourcePath, archive := e.Options.Python, e.Options.Source, e.Options.Archive
+		if err := VerifySource(archive, sourcePath, e.source.SHA256, e.source.Packages); err != nil {
 			return err
 		}
-		sourceRequirement, _ := e.Requirement("cognee-source")
-		source, err := e.Source.Probe(ctx, sourceRequirement)
-		if err != nil {
+		modelCache := e.Options.ModelCache
+		if err := VerifyModelFiles(ctx, modelCache, e.model); err != nil {
 			return err
-		}
-		sourcePath, archive := source.Path, e.Options.Archive
-		if source.Path == sourceRequirement.Destination {
-			sourcePath, archive = filepath.Join(source.Path, "source"), filepath.Join(source.Path, "service.tar.gz")
-		}
-		if err := VerifySource(archive, sourcePath, e.Source.Managed.Spec.SHA256, e.Source.Managed.Spec.Packages); err != nil {
-			return err
-		}
-		modelRequirement, _ := e.Requirement("embedding")
-		model, err := e.Model.Probe(ctx, modelRequirement)
-		if err != nil {
-			return err
-		}
-		if model.Status != Available {
-			return errors.New("模型能力尚未确认，未创建内容库")
 		}
 		resources, err := prepareRuntimeResources(ctx, installer.Root, assets)
 		if err != nil {
 			return err
 		}
-		identity := StoreIdentity{Schema: 1, SourceCommit: e.Source.Managed.Spec.Commit, ModelDigest: e.Model.Spec.Digest()}
+		identity := StoreIdentity{Schema: 1, SourceCommit: e.source.Commit, ModelDigest: e.model.Digest()}
 		if _, err := PrepareDefaultStoreParent(root); err != nil {
 			return err
 		}
@@ -118,7 +98,7 @@ func (e *Environment) InitializeStore(ctx context.Context, root string, assets f
 		if err := aiinstaller.ClaimComponentRoot(root, ".memlane-first-store.json", b); err != nil {
 			return err
 		}
-		spec := firstStoreInput{StoreIdentity: identity, Root: root, Source: sourcePath, Archive: archive, ModelCache: model.Path}
+		spec := firstStoreInput{StoreIdentity: identity, Root: root, Source: sourcePath, Archive: archive, ModelCache: modelCache}
 		b, err = json.MarshalIndent(spec, "", "  ")
 		if err != nil {
 			return err
@@ -144,7 +124,7 @@ func (e *Environment) InitializeStore(ctx context.Context, root string, assets f
 		if _, err := privateRead(filepath.Join(root, "owner.token")); err != nil {
 			return err
 		}
-		result = StoreResult{Receipt: receipt, Root: root, TokenFile: filepath.Join(root, "owner.token"), Python: python, Source: sourcePath, Archive: archive, ModelCache: model.Path, Resources: resources}
+		result = StoreResult{Receipt: receipt, Root: root, TokenFile: filepath.Join(root, "owner.token"), Python: python, Source: sourcePath, Archive: archive, ModelCache: modelCache, Resources: resources}
 		return nil
 	})
 	return result, err

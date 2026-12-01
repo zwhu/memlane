@@ -6,8 +6,8 @@ import (
 	"github.com/zwhu/memlane"
 )
 
-// BootstrapAssets contains pins, the dependency lock and lightweight adapters.
-// Cognee and model binaries remain separately prepared external components.
+// BootstrapAssets contains the pinned engine and model manifests.
+// The official source archive and model snapshots ship beside the executable.
 var BootstrapAssets fs.FS = func() fs.FS {
 	assets, err := fs.Sub(memlane.RuntimeAssets, "engine")
 	if err != nil {

@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	doctorCommandTimeout        = 10 * time.Second
+	doctorCommandTimeout        = 3 * time.Minute
 	doctorHookTrustProbeTimeout = 4 * time.Second
 )
 
@@ -28,44 +28,25 @@ func (s *session) doctor() {
 	defer cancel()
 	s.ctx = ctx
 	s.checkDisk()
-	if s.loadSelections() {
-		if s.has("check-network") {
-			ok := s.CheckDNSFn(s.ctx, s.Environment.DownloadSource)
-			s.Environment.DNSOK = &ok
-			if !ok {
-				s.block(ExitPreflightBlocked, "dns_resolution_failed")
-				s.HumanSteps = append(s.HumanSteps, "检查系统 DNS 设置和网络连接，或切换 china / official 下载源后重新检查。")
-			}
-		}
-		env, err := s.environment()
-		if err != nil {
-			s.block(ExitFatal, "component_environment_unavailable")
-		} else if _, ok := s.detectPlan(env); ok && !s.Components.Complete {
-			s.block(ExitActionRequired, "components_incomplete")
-			s.installAdvice()
-		}
-	}
-	worker, active, workerOK := s.inspectWorker()
-	if active {
-		s.installBusy("install_worker_active")
+	if !s.loadSelections() {
+		return
 	}
 	id := s.get("operation-id")
-	matchesWorker := id != "" && worker.OperationID == id
 	owner, ok := s.inspectOwner()
-	contention := matchesWorker && workerOK && !active && retryableWorkerContention(worker)
-	staleContention := contention && s.Components.Complete && ownerCurrent(owner, s.App.BundledRuntimeHash)
-	retryableFailure := contention && !staleContention
-	if matchesWorker && workerOK && !active && worker.State != "" {
-		s.operation(id)
-		if !staleContention {
-			s.terminalWorker(worker)
+	if ok && s.Environment.StoreMode != "external_readonly" {
+		// Keep the repair identity visible if this owner belongs to an older or
+		// mismatched runtime. A healthy gateway alone cannot clear that condition.
+		if oneOf(owner.State, "stale_runtime", "stale_owner", "mismatch") {
+			s.Daemon.State = owner.State
+		} else {
+			s.inspectLocal()
 		}
-	}
-	if ok && s.Environment.StoreMode != "external_readonly" && (!(active || retryableFailure) || owner.State != "stopped") {
-		s.ownerAdvice(owner)
-	}
-	if ok && !owner.DeveloperCheckout && !active {
-		s.inspectUpgradeCleanup(owner)
+		if owner.State != "stopped" {
+			s.ownerAdvice(owner)
+		}
+		if !owner.DeveloperCheckout {
+			s.inspectUpgradeCleanup(owner)
+		}
 	}
 	ops, opsOK := s.pendingOperations()
 	client := s.liveClient(owner)
@@ -111,7 +92,7 @@ func (s *session) doctor() {
 				}
 			}
 		}
-		if !matchesWorker && controlplane.ValidOperationID(id) {
+		if controlplane.ValidOperationID(id) {
 			res, err := client.ConnectionOperation(s.ctx, id)
 			if err != nil {
 				s.controlFailure(err)
@@ -133,6 +114,9 @@ func (s *session) doctor() {
 	s.showLocalHosts(hosts, client == nil, client != nil && genOK)
 	s.inspectHostConflicts(hosts)
 	s.inspectHostHookTrust(baseCtx, hosts, controlCoveredHosts)
+	if client != nil && s.config.Control.PluginDir == "" {
+		s.attachHookReceipts(client, hosts, false)
+	}
 	if (client == nil || genOK) && len(s.Generation.AvailableBridges) == 0 && s.Generation.Active == nil {
 		detected := s.Generation.DetectedUnconfiguredCLIs
 		recommendations := bootstrap.RecommendedProcessingCLIs()
@@ -164,7 +148,7 @@ func (s *session) gatewayGeneration(client *controlplane.Client) bool {
 			Removed    bool   `json:"removed"`
 		} `json:"profiles"`
 	}
-	err := client.Request(s.ctx, "GET", "/api/generation", nil, &data)
+	err := client.Request(s.ctx, "GET", "/api/generation/snapshot", nil, &data)
 	var status *controlplane.ControlError
 	if errors.As(err, &status) && status.Status == 404 {
 		return s.generation(client)

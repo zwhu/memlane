@@ -66,7 +66,7 @@ func (s *session) repairUpgrade() {
 		s.block(ExitFatal, "developer_checkout")
 		return
 	case owner.OwnerPhase == "starting" || owner.State == "starting":
-		s.installBusy("daemon_starting")
+		s.runtimeBusy("daemon_starting")
 		return
 	case owner.State == "mismatch":
 		s.block(ExitNeedsReview, "owner_mismatch")
@@ -103,7 +103,7 @@ func (s *session) repairUpgrade() {
 		s.block(ExitPreflightBlocked, "reviewed_sha_mismatch")
 		return
 	case errors.Is(err, supervisor.ErrUpgradeLocked), errors.Is(err, supervisor.ErrOwnerBusy), errors.Is(err, supervisor.ErrOwnerLocked):
-		s.installBusy("owner_busy")
+		s.runtimeBusy("owner_busy")
 		return
 	case err != nil:
 		s.block(ExitFatal, "upgrade_cleanup_failed")
@@ -127,7 +127,7 @@ func (s *session) repairStaleDaemon() {
 		s.block(ExitFatal, "developer_checkout")
 		return
 	case owner.OwnerPhase == "starting" || owner.State == "starting":
-		s.installBusy("daemon_starting")
+		s.runtimeBusy("daemon_starting")
 		return
 	case owner.State == "mismatch":
 		s.block(ExitNeedsReview, "owner_mismatch")
@@ -148,18 +148,18 @@ func (s *session) repairStaleDaemon() {
 	if !s.loadSelections() {
 		return
 	}
-	env, err := s.environment()
+	opts, err := s.localOptions()
 	if err != nil {
 		s.block(ExitFatal, "component_environment_unavailable")
 		return
 	}
-	prepared, err := s.PrepareRuntimeForUpgradeFn(env, s.ctx, s.configPath, s.runtimeAssets)
+	prepared, err := s.PrepareRuntimeForUpgradeFn(s.ctx, s.configPath, s.Executable, s.runtimeAssets, opts)
 	switch {
-	case errors.Is(err, bootstrap.ErrInstallWorkerBusy):
-		s.installBusy("install_worker_active")
+	case errors.Is(err, bootstrap.ErrPreparationBusy):
+		s.runtimeBusy("runtime_preparation_busy")
 		return
 	case errors.Is(err, supervisor.ErrUpgradeLocked), errors.Is(err, supervisor.ErrOwnerBusy), errors.Is(err, supervisor.ErrOwnerLocked):
-		s.installBusy("owner_busy")
+		s.runtimeBusy("owner_busy")
 		return
 	case err != nil:
 		s.block(ExitFatal, "runtime_preparation_failed")
@@ -182,7 +182,7 @@ func (s *session) ownerMutationError(err error) {
 	case errors.Is(err, supervisor.ErrOwnerFingerprintMismatch), errors.Is(err, supervisor.ErrOwnerProcessChanged):
 		s.block(ExitPreflightBlocked, "owner_fingerprint_mismatch")
 	case errors.Is(err, supervisor.ErrOwnerLocked), errors.Is(err, supervisor.ErrOwnerBusy), errors.Is(err, supervisor.ErrUpgradeLocked):
-		s.installBusy("owner_busy")
+		s.runtimeBusy("owner_busy")
 	case errors.Is(err, supervisor.ErrRecoveryRefused):
 		s.block(ExitNeedsReview, "owner_recovery_refused")
 	case errors.Is(err, supervisor.ErrOwnerMismatch):
@@ -199,7 +199,7 @@ func (s *session) repairStaleOwner() {
 	}
 	switch {
 	case owner.OwnerLocked:
-		s.installBusy("owner_locked")
+		s.runtimeBusy("owner_locked")
 	case !owner.HasReceipt:
 	case !s.has("apply"):
 		s.block(ExitActionRequired, "stale_owner_receipt")
@@ -406,7 +406,7 @@ func (s *session) stop() {
 		s.block(ExitFatal, "developer_checkout")
 		return
 	case owner.State == "starting" || owner.OwnerPhase == "starting":
-		s.installBusy("daemon_starting")
+		s.runtimeBusy("daemon_starting")
 		return
 	case owner.State == "stale_owner" || owner.State == "mismatch":
 		s.ownerAdvice(owner)

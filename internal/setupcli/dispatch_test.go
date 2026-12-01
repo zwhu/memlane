@@ -39,15 +39,11 @@ type fixture struct {
 	t                              *testing.T
 	r                              Runner
 	base, root, config, store, ops string
-	assets, bootstrapAssets        fs.FS
+	assets                         fs.FS
 	owner                          bootstrap.OwnerRuntimeStatus
 	doc                            runtimeConfig
 	plan                           bootstrap.Plan
 	row                            controlplane.AgentConnection
-	worker                         bootstrap.InstallWorkerState
-	workerActive                   bool
-	orphans                        []int
-	now                            time.Time
 	writes                         int
 	revision                       int64
 	handler                        func(*http.Request, requestBody) (*http.Response, error)
@@ -77,9 +73,8 @@ func newFixture(t *testing.T) *fixture {
 	}
 	f := &fixture{
 		t: t, base: base, root: filepath.Join(base, "components"), config: filepath.Join(base, "runtime.json"),
-		store: filepath.Join(base, "library"), now: time.Now(), revision: 9,
-		assets:          fstest.MapFS{"engines/cognee/runner.py": {Data: []byte("runtime")}},
-		bootstrapAssets: fstest.MapFS{"first-install-components.json": {Data: []byte("bootstrap")}},
+		store: filepath.Join(base, "library"), revision: 9,
+		assets: fstest.MapFS{"engines/cognee/runner.py": {Data: []byte("runtime")}},
 	}
 	const origin = "http://127.0.0.1:12345"
 	f.doc = runtimeConfig{
@@ -112,29 +107,33 @@ func newFixture(t *testing.T) *fixture {
 		DefaultConfigFn:        func() (string, error) { return f.config, nil },
 		DefaultComponentRootFn: func() (string, error) { return f.root, nil },
 		DiskFreeFn:             func(string) (uint64, error) { return 3 << 30, nil },
-		CheckDNSFn:             func(context.Context, string) bool { return true },
 		DetectAgentsFn: func(agents.DiscoveryOptions) []agents.DetectedHost {
 			return []agents.DetectedHost{{Kind: testAgent, Detected: true}}
 		},
-		NewEnvFn: func(_ context.Context, _ fs.FS, options bootstrap.EnvironmentOptions) (*bootstrap.Environment, error) {
-			return &bootstrap.Environment{Options: options}, nil
-		},
-		DetectPlanFn: func(*bootstrap.Environment, context.Context) (bootstrap.Plan, error) { return f.plan, nil },
 		InspectOwnerStatusFn: func(context.Context, string, string, fs.FS) (bootstrap.OwnerRuntimeStatus, error) {
 			return f.owner, nil
 		},
-		InspectWorkerFn: func(context.Context, string) (bootstrap.InstallWorkerState, bool, error) {
-			return f.worker, f.workerActive, nil
+		InspectLocalRuntimeFn: func(context.Context, string, string, fs.FS, bootstrap.EnvironmentOptions) (bootstrap.LocalRuntimeStatus, error) {
+			state := f.owner.State
+			if state == "stale_runtime" {
+				state = "ready"
+			}
+			var detail string
+			for _, item := range f.plan.Items {
+				if item.Observation.Status != bootstrap.Available {
+					state = "needs_install"
+					detail = item.Observation.Reason
+					break
+				}
+			}
+			return bootstrap.LocalRuntimeStatus{State: state, Plan: f.plan, Detail: detail}, nil
 		},
-		DetectOrphansFn:     func(context.Context, string) ([]int, error) { return f.orphans, nil },
-		FirstRuntimeReadyFn: func(context.Context, string) (bool, error) { return true, nil },
+		StartLocalRuntimeFn: func(context.Context, string, string, fs.FS, bootstrap.EnvironmentOptions) error {
+			t.Fatal("unexpected service launch")
+			return nil
+		},
 		ControlClientFn: func(config controlplane.Config) *controlplane.Client {
 			return &controlplane.Client{Config: config, HTTP: &http.Client{Transport: transportFunc(f.request)}}
-		},
-		NowFn: func() time.Time { return f.now },
-		SleepFn: func(_ context.Context, d time.Duration) error {
-			f.now = f.now.Add(d)
-			return nil
 		},
 	}
 	return f
@@ -161,7 +160,7 @@ type commandOutput struct {
 func (f *fixture) rawCommand(want int, args []string) commandOutput {
 	f.t.Helper()
 	var stdout, stderr bytes.Buffer
-	handled, got := f.r.DispatchIO(context.Background(), args, f.assets, f.bootstrapAssets, "", &stdout, &stderr)
+	handled, got := f.r.DispatchIO(context.Background(), args, f.assets, "", &stdout, &stderr)
 	if !handled || got != want || stderr.Len() != 0 {
 		f.t.Fatalf("%v: handled=%v exit=%d (want %d) stderr=%q stdout=%s", args, handled, got, want, &stderr, &stdout)
 	}
@@ -233,7 +232,7 @@ func (f *fixture) request(req *http.Request) (*http.Response, error) {
 		return response(200, controlplane.TraeHooksRepairResult{Revision: f.revision, ReviewedSHA: testSHA, NeedsHookRepair: true, Repairable: true})
 	case strings.HasPrefix(req.URL.Path, "/v1/connections/operations/") && req.Method == http.MethodGet:
 		return response(200, controlplane.ConnectionOperationReceipt{Recorded: true, InstanceID: f.row.ID, Action: "activate"})
-	case req.URL.Path == "/v1/generation":
+	case req.URL.Path == "/v1/generation/snapshot":
 		return response(200, controlplane.GenerationDirectory{})
 	}
 	return response(500, map[string]string{"code": "unexpected_mock_request"})
@@ -275,20 +274,19 @@ func TestDispatchAllowlistAndExitCodes(t *testing.T) {
 	f := newFixture(t)
 	for _, args := range [][]string{nil, {"-psn_0_123456"}, {"-AppleLanguages"}, {"-NSRecentDocumentsLimit"}, {"--check-first-store-resources"}, {"launch-ui"}} {
 		var out bytes.Buffer
-		handled, code := f.r.DispatchIO(context.Background(), args, nil, nil, "", &out, &out)
+		handled, code := f.r.DispatchIO(context.Background(), args, nil, "", &out, &out)
 		if handled || code != 0 || out.Len() != 0 {
 			t.Fatalf("GUI args %q were consumed", args)
 		}
 	}
 	for _, args := range [][]string{
 		{"--cli"}, {"--cli", "unknown"}, {"--cli", "-AppleLanguages"}, {"doctor", "--unknown"}, {"doctor", "garbage"},
-		{"install", "--plan", "--apply"}, {"install", "--wait", "99"}, {"install", "--wait", "-1"},
-		{"install", "--wait", "44", "--wait", "12"}, {"install", "--component", "bad"}, {"install", "--apply"},
+		{"--cli", "install", "--plan"}, {"--cli", "__install-worker"}, {"start", "--plan"}, {"start", "--config", "relative"},
 		{"repair", "bogus"}, {"repair"}, {"repair", "stale-owner", "stale-daemon"}, {"repair", "pending-ops", "--apply"},
 		{"connect", "--agent", "bogus"}, {"connect"}, {"connect", "--agent", "pi", "--phase", "bogus"},
 		{"connect", "--agent", "pi", "--phase", "select-env", "--apply"}, {"connect", "--agent", "pi", "--apply"},
-		{"doctor", "--config", "relative"}, {"doctor", "--component-root=relative"}, {"doctor", "--mirror", "bogus"},
-		{"verify", "--stage=all"}, {"stop", "--apply"}, {"stop", "--apply", "--dry-run"}, {"version", "garbage"},
+		{"doctor", "--config", "relative"}, {"doctor", "--component-root=relative"}, {"doctor", "--check-network"},
+		{"verify", "--stage=all"}, {"verify", "--expect-zero-downloads"}, {"stop", "--apply"}, {"stop", "--apply", "--dry-run"}, {"version", "garbage"},
 	} {
 		f.command(ExitInvalidArguments, args...)
 	}
@@ -329,7 +327,7 @@ func TestDispatchAllowlistAndExitCodes(t *testing.T) {
 		t.Fatalf("expected external config, got %+v", e.Environment)
 	}
 	for _, args := range [][]string{
-		{"install", "--apply", "--plan-digest", f.plan.Digest()}, {"connect", "--apply", "--agent", "codex", "--phase", "prepare"},
+		{"start", "--json"}, {"connect", "--apply", "--agent", "codex", "--phase", "prepare"},
 		{"repair", "stale-owner", "--apply"}, {"stop", "--apply", "--owner-fingerprint", testFingerprint},
 	} {
 		e := f.command(ExitFatal, append(args, "--config", dev)...)
@@ -413,13 +411,12 @@ func TestTier0StrictlyReadOnly(t *testing.T) {
 		args []string
 	}{
 		{ExitActionRequired, []string{"doctor", "--json"}},
-		{ExitOK, []string{"install", "--plan", "--json"}},
 		{ExitActionRequired, []string{"connect", "--agent", testAgent, "--dry-run", "--json"}},
 		{ExitOK, []string{"repair", "stale-daemon", "--dry-run", "--json"}},
 		{ExitActionRequired, []string{"repair", "pending-ops", "--dry-run", "--json"}},
 		{ExitActionRequired, []string{"repair", "--json", "trae-hooks", "--dry-run"}},
 		{ExitInProgressOrBusy, []string{"repair", "stale-owner", "--dry-run", "--json"}},
-		{ExitOK, []string{"verify", "--stage", "setup", "--expect-zero-downloads", "--expect-runtime-current", "--json"}},
+		{ExitOK, []string{"verify", "--stage", "setup", "--expect-runtime-current", "--json"}},
 		{ExitActionRequired, []string{"verify", "--stage", "connection", "--agent", testAgent, "--json"}},
 		{ExitActionRequired, []string{"stop", "--dry-run", "--json"}},
 		{ExitOK, []string{"version", "--json"}},
@@ -459,42 +456,29 @@ func TestCLIOutputNeverLeaksSecrets(t *testing.T) {
 	}
 	f.plan.Items[0].Observation.Reason = payload
 	f.plan.Items[0].Observation.Path = privatePath
-	f.worker = bootstrap.InstallWorkerState{Schema: 1, OperationID: "first-install", State: "failed", ErrorCode: canary,
-		Stage: canary, Component: canary, Mirror: proxy, SafeMessage: payload, Detail: payload}
-	statePath, err := bootstrap.WorkerStatePath(f.root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	writeJSON(t, statePath, bootstrap.InstallWorkerState{Schema: 1, State: "failed", SafeMessage: "Component installation failed."})
 	for _, tc := range []struct {
 		code int
 		args []string
 	}{
-		{ExitFatal, []string{"doctor", "--include-logs", "--operation-id", "first-install"}},
-		{ExitOK, []string{"install", "--plan"}},
+		{ExitPreflightBlocked, []string{"doctor", "--include-logs", "--operation-id", testOperation}},
 		{ExitPreflightBlocked, []string{"connect", "--agent", testAgent}},
 		{ExitPreflightBlocked, []string{"repair", "trae-hooks"}},
 		{ExitPreflightBlocked, []string{"verify", "--stage", "connection"}},
-		{ExitNeedsReview, []string{"verify", "--expect-zero-downloads"}},
+		{ExitOK, []string{"verify", "--stage", "components"}},
 		{ExitActionRequired, []string{"stop"}},
 	} {
 		out := f.rawCommand(tc.code, tc.args)
 		if tc.args[0] == "doctor" && len(out.Artifacts.LogTail) != 1 {
 			t.Fatal("doctor did not include the bounded redacted log")
 		}
-		state, err := os.ReadFile(statePath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		serialized := strings.Replace(out.raw, agentGuidance, "", 1) + string(state)
 		for _, forbidden := range []string{canary, receiptCanary, sk, testToken, ".local/", proxy, "hooks.json"} {
-			if strings.Contains(serialized, forbidden) {
+			if strings.Contains(out.raw, forbidden) {
 				t.Fatalf("secret material leaked for %s", tc.args[0])
 			}
 		}
 	}
-	f.r.DetectPlanFn = func(*bootstrap.Environment, context.Context) (bootstrap.Plan, error) {
-		return bootstrap.Plan{}, errors.New(payload)
+	f.r.InspectLocalRuntimeFn = func(context.Context, string, string, fs.FS, bootstrap.EnvironmentOptions) (bootstrap.LocalRuntimeStatus, error) {
+		return bootstrap.LocalRuntimeStatus{}, errors.New(payload)
 	}
 	out := f.rawCommand(ExitFatal, []string{"doctor"})
 	if strings.Contains(out.raw, canary) {
@@ -522,10 +506,13 @@ func TestSafePathCanonicalizesMacOSSystemAliases(t *testing.T) {
 		}
 	}
 	f.r.DefaultConfigFn = func() (string, error) { return filepath.Join(temp, "runtime.json"), nil }
+	readyOwner := f.owner
+	f.owner = bootstrap.OwnerRuntimeStatus{State: "stopped"}
 	e := f.command(ExitActionRequired, "doctor", "--component-root", filepath.Join(temp, "components"))
 	if e.Environment.ConfigPath != filepath.Join(canonical, "runtime.json") || e.Environment.ComponentRoot != filepath.Join(canonical, "components") {
 		t.Fatalf("loadPaths retained system aliases: %+v", e.Environment)
 	}
+	f.owner = readyOwner
 	f.r.DefaultConfigFn = func() (string, error) { return f.config, nil }
 	f.handler = func(req *http.Request, body requestBody) (*http.Response, error) {
 		if req.URL.Path == "/v1/connections/environment" {

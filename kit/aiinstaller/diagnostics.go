@@ -3,22 +3,16 @@ package aiinstaller
 import (
 	"archive/zip"
 	"bytes"
-	"context"
-	"crypto/tls"
-	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
-	"sync"
 	"syscall"
-	"time"
 )
 
 type AppBrand struct {
@@ -40,7 +34,7 @@ func (b AppBrand) Normalize() AppBrand {
 		b.ExecutablePath = "app"
 	}
 	if b.UserAgent == "" {
-		b.UserAgent = defaultUserAgent
+		b.UserAgent = "AIInstaller/1.0"
 	}
 	if len(b.DoctorArgs) == 0 {
 		b.DoctorArgs = []string{"doctor", "--json"}
@@ -63,43 +57,6 @@ func (b AppBrand) commandPath() string {
 
 func ShellLiteral(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'"
-}
-
-func ManualCLIInstallCommand(brand AppBrand, componentID, downloadSource, lockNote string) string {
-	brand = brand.Normalize()
-	mode := NormalizeDownloadSource(downloadSource)
-	component := componentID
-	if strings.ContainsAny(component, " \\\t\n'\"$`;&|<>*?()[]{}") {
-		component = ShellLiteral(component)
-	}
-	target := " --component " + component + " --mirror " + mode + " --json"
-	executable := brand.commandPath()
-	var lines []string
-	if lockNote != "" {
-		lines = append(lines, "# "+lockNote)
-	}
-	return strings.Join(append(lines,
-		executable+" install --plan"+target,
-		"# 确认安装计划后，将上一步输出中的 artifacts.plan_digest 填入 <PLAN_DIGEST> 执行：",
-		executable+" install --apply --plan-digest <PLAN_DIGEST>"+target,
-	), "\n")
-}
-
-func ManualInstallScript(brand AppBrand, plan Plan, renderItem func(Item) string) string {
-	var sections []string
-	for _, item := range plan.Items {
-		if item.Observation.Status == Available {
-			continue
-		}
-		command := renderItem(item)
-		if command != "" {
-			sections = append(sections, "# === "+item.Requirement.Name+" ===\n"+command)
-		}
-	}
-	if len(sections) == 0 {
-		return "# 全部依赖均已就绪，无需手动安装。"
-	}
-	return strings.Join(sections, "\n\n") + "\n\n# 完成后请回到 " + brand.Normalize().Name + " 点击「重新检测」校验完整性。\n"
 }
 
 var diagnosticSecrets = regexp.MustCompile(`(?im)(authorization\s*[:=]\s*|(?:api[_-]?key|token|password|passwd|secret|credential|cookie)\s*["']?\s*[:=]\s*["']?)([^\r\n,;}]+)`)
@@ -174,7 +131,6 @@ type DiagnosticInput struct {
 	Error        string   `json:"error"`
 	InstallerLog string   `json:"installer_log"`
 	Actions      []string `json:"attempted_actions"`
-	Journal      *Journal `json:"installation,omitempty"`
 	Plan         *Plan    `json:"detection,omitempty"`
 }
 
@@ -258,11 +214,11 @@ func Diagnostics(brand AppBrand, input DiagnosticInput) (report, prompt string, 
 	}
 	report = string(b)
 	brand = brand.Normalize()
-	prompt = fmt.Sprintf(`请帮助排查 %s 首次安装失败。以下是安装器生成的脱敏诊断；缺失字段表示尚未获得，不能推断成功。
+	prompt = fmt.Sprintf(`请帮助排查 %s 首次安装失败。以下是应用生成的脱敏诊断；缺失字段表示尚未获得，不能推断成功。
 
 优先运行 %s %s 获取只读诊断。先只读核对失败步骤、依赖兼容性、来源与路径，列出已证事实、假设和未知。优先复用已有兼容依赖，不擅自升级、替换或新装。涉及新增下载、安装、升级、配置或进程变更时，先说明用途、版本、来源、大小、位置及影响，并取得用户确认。
 %s%s
-仅使用原安装器的重试／重新检测入口确认结果。你的文字回复不能将状态标为成功。给出可复核原因、建议动作、影响及待安装器核验项。
+完成操作后用上面的诊断命令复查环境和服务。报告可复核的原因、操作结果和待验证项。
 
 诊断材料：
 %s`, brand.Name, brand.commandPath(), strings.Join(brand.DoctorArgs, " "), brand.PrivacyGuardNote, brand.DiagnosticRetryNote, report)
@@ -338,162 +294,4 @@ func AtomicPrivateFile(path string, data []byte) error {
 	}
 	defer d.Close()
 	return d.Sync()
-}
-
-// WorkerReceipt persists synchronized worker state updates.
-type WorkerReceipt struct {
-	mu    sync.Mutex
-	path  string
-	state WorkerState
-}
-
-// NewWorkerReceipt creates a receipt backed by the supplied path.
-func NewWorkerReceipt(path string, state WorkerState) *WorkerReceipt {
-	return &WorkerReceipt{path: path, state: state}
-}
-
-func (w *WorkerReceipt) writeWorkerState(update func(*WorkerState)) error {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	update(&w.state)
-	w.state.HeartbeatAt = time.Now().UTC().Format(time.RFC3339Nano)
-	w.state.SafeMessage = RedactText(w.state.SafeMessage)
-	b, err := json.Marshal(w.state)
-	if err != nil {
-		return err
-	}
-	return AtomicPrivateFile(w.path, b)
-}
-
-// Fail records a terminal failure, returning the underlying error and any write error.
-func (w *WorkerReceipt) Fail(err error, code string, classify ErrorClassifier) error {
-	state, code, message := classifyWorkerError(err, code, classify)
-	writeErr := w.writeWorkerState(func(s *WorkerState) {
-		s.State, s.ErrorCode, s.SafeMessage = state, code, message
-	})
-	if writeErr != nil {
-		return errors.Join(err, writeErr)
-	}
-	return err
-}
-
-func classifyWorkerError(err error, code string, classify ErrorClassifier) (string, string, string) {
-	if classify != nil {
-		if state, code, message, ok := classify(err); ok {
-			return state, code, message
-		}
-	}
-	state, message := "failed", "Component installation failed."
-	switch {
-	case errors.Is(err, ErrInstallWorkerBusy):
-		state, code, message = "failed", "install_worker_active", "Another component installation is in progress; retry shortly."
-	case errors.Is(err, ErrOrphanInstallProcess):
-		state, code, message = "needs_review", "orphan_install_process", ErrOrphanInstallProcess.Error()
-	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
-		state, code, message = "cancelled", "cancelled", "Installation cancelled."
-	case code == "runtime_start_failed":
-		message = "Installed components could not start the runtime."
-	case errors.Is(err, ErrPlanChanged):
-		code, message = "plan_changed", ErrPlanChanged.Error()
-	case errors.Is(err, ErrConsent):
-		code, message = "consent_required", ErrConsent.Error()
-	case errors.Is(err, ErrOperationIDMismatch):
-		code, message = "operation_id_mismatch", ErrOperationIDMismatch.Error()
-	}
-	return state, code, message
-}
-
-type summarizedArtifactError struct{ msg string }
-
-func (e summarizedArtifactError) Error() string { return e.msg }
-
-func SummarizeArtifactError(err error) string {
-	if err == nil {
-		return ""
-	}
-	var summarized summarizedArtifactError
-	if errors.As(err, &summarized) {
-		return summarized.msg
-	}
-	if errors.Is(err, ErrArtifactStalled) {
-		return err.Error()
-	}
-	var httpErr ArtifactHTTPError
-	if errors.As(err, &httpErr) {
-		return httpErr.Error()
-	}
-	for _, sentinel := range []error{
-		ErrArtifactDigestMismatch,
-		ErrArtifactHTTPSRequired,
-		ErrArtifactDigestRequired,
-		ErrUnsafeArtifactRedirect,
-	} {
-		if errors.Is(err, sentinel) {
-			return sentinel.Error()
-		}
-	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		return "request timeout"
-	}
-	if errors.Is(err, context.Canceled) {
-		return "request canceled"
-	}
-	var dnsErr *net.DNSError
-	if errors.As(err, &dnsErr) {
-		if dnsErr.IsTimeout {
-			return "DNS lookup timeout"
-		}
-		return "DNS lookup failed"
-	}
-	var escErr url.EscapeError
-	var hostErr url.InvalidHostError
-	if errors.As(err, &escErr) || errors.As(err, &hostErr) {
-		return "invalid redirect location"
-	}
-	var unknownAuth x509.UnknownAuthorityError
-	var hostCert x509.HostnameError
-	var invalidCert x509.CertificateInvalidError
-	var tlsRecord tls.RecordHeaderError
-	if errors.As(err, &unknownAuth) || errors.As(err, &hostCert) || errors.As(err, &invalidCert) || errors.As(err, &tlsRecord) {
-		return "TLS verification failed"
-	}
-	var opErr *net.OpError
-	if errors.As(err, &opErr) {
-		if opErr.Timeout() {
-			return fmt.Sprintf("network %s timeout", opErr.Op)
-		}
-		return fmt.Sprintf("network %s failed", opErr.Op)
-	}
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-		return "unexpected EOF"
-	}
-	var urlErr *url.Error
-	if errors.As(err, &urlErr) && urlErr.Err != nil {
-		if urlErr.Timeout() {
-			return "network timeout"
-		}
-		lower := strings.ToLower(urlErr.Err.Error())
-		switch {
-		case strings.Contains(lower, "proxy"):
-			return "proxy connection failed"
-		case strings.Contains(lower, "location") || strings.Contains(lower, "redirect") || strings.Contains(lower, "parse") || strings.Contains(lower, "escape"):
-			return "invalid redirect location"
-		case strings.Contains(lower, "tls") || strings.Contains(lower, "x509") || strings.Contains(lower, "certificate"):
-			return "TLS verification failed"
-		default:
-			return "HTTP request failed"
-		}
-	}
-	var netErr net.Error
-	if errors.As(err, &netErr) {
-		if netErr.Timeout() {
-			return "network timeout"
-		}
-		return "network error"
-	}
-	var pathErr *os.PathError
-	if errors.As(err, &pathErr) {
-		return "local file error"
-	}
-	return "download failed"
 }

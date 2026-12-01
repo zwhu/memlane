@@ -91,57 +91,43 @@ func editHost(opts InstallOptions, remove bool) (InstallResult, error) {
 			return result, errors.New("absolute executable and key paths required")
 		}
 	}
+	if host == HostPi {
+		return editPiExtension(opts, result, remove)
+	}
 	var previews []agents.EditPreview
-	binding := filepath.Join(opts.ProfileDir, "extensions", "memlane-cognee", "host-binding.json")
 	add := func(p agents.EditPreview, err error) error {
 		if err == nil && p.Changed {
 			previews = append(previews, p)
 		}
 		return err
 	}
-	if host == HostPi {
-		err = add(jsonPreview(binding, remove, func(doc object) error {
-			if len(doc) != 0 && doc["managed_by"] != "memlane" {
-				// Older Pi deployments recorded the Python executable in their binding.
-				if _, ok := doc["python"].(string); !ok {
-					return errors.New("Pi binding is not managed by Memlane")
-				}
-			}
-			clear(doc)
+	editHooks := func(path string, removeFromFile bool) error {
+		reportRetained := func(event string) {
 			if !remove {
-				doc["managed_by"], doc["gateway_url"], doc["token_file"] = "memlane", opts.GatewayURL, opts.KeyFile
+				return
 			}
-			return nil
+			hook := RetainedHook{Path: path, Event: event}
+			if !slices.Contains(result.RetainedHooks, hook) {
+				result.RetainedHooks = append(result.RetainedHooks, hook)
+			}
+		}
+		return add(jsonPreview(path, removeFromFile, func(doc object) error {
+			edit := hookEdit{host: host, opts: opts, retained: reportRetained}
+			if host == HostAntigravity {
+				return edit.antigravity(doc, removeFromFile)
+			}
+			return edit.grouped(doc, removeFromFile)
 		}))
+	}
+	path := filepath.Join(opts.ProfileDir, "hooks.json")
+	if host == HostTraeX {
+		err = editHooks(filepath.Join(opts.ProfileDir, "cli", "hooks.json"), remove)
+		if err == nil {
+			// Remove old entries from the deprecated root file without creating it.
+			err = editHooks(path, true)
+		}
 	} else {
-		editHooks := func(path string, removeFromFile bool) error {
-			reportRetained := func(event string) {
-				if !remove {
-					return
-				}
-				hook := RetainedHook{Path: path, Event: event}
-				if !slices.Contains(result.RetainedHooks, hook) {
-					result.RetainedHooks = append(result.RetainedHooks, hook)
-				}
-			}
-			return add(jsonPreview(path, removeFromFile, func(doc object) error {
-				edit := hookEdit{host: host, opts: opts, retained: reportRetained}
-				if host == HostAntigravity {
-					return edit.antigravity(doc, removeFromFile)
-				}
-				return edit.grouped(doc, removeFromFile)
-			}))
-		}
-		path := filepath.Join(opts.ProfileDir, "hooks.json")
-		if host == HostTraeX {
-			err = editHooks(filepath.Join(opts.ProfileDir, "cli", "hooks.json"), remove)
-			if err == nil {
-				// Remove old entries from the deprecated root file without creating it.
-				err = editHooks(path, true)
-			}
-		} else {
-			err = editHooks(path, remove)
-		}
+		err = editHooks(path, remove)
 	}
 	if err != nil {
 		return result, err
@@ -188,18 +174,7 @@ func editHost(opts InstallOptions, remove bool) (InstallResult, error) {
 		return result, nil
 	}
 	for _, preview := range previews {
-		if host == HostPi && remove && preview.Path == binding {
-			current, err := agents.SafeReadFile(binding, 1<<20)
-			if err != nil {
-				return result, err
-			}
-			if !bytes.Equal(current, preview.Before) {
-				return result, errors.New("Pi binding preview is stale")
-			}
-			if err := os.Remove(binding); err != nil {
-				return result, err
-			}
-		} else if err := applyHostPreview(preview); err != nil {
+		if err := applyHostPreview(preview); err != nil {
 			return result, err
 		}
 	}

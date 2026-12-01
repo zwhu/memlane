@@ -12,7 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,37 +21,6 @@ import (
 
 	"github.com/zwhu/memlane/kit/aiinstaller"
 )
-
-// PythonCandidates discovers candidates only. Preserve venv symlinks: resolving
-// bin/python to its base binary would change which installed libraries are used.
-func PythonCandidates(explicit []string) []string {
-	paths := append([]string(nil), explicit...)
-	for _, name := range []string{"python3.12", "python3", "python"} {
-		if p, err := exec.LookPath(name); err == nil {
-			paths = append(paths, p)
-		}
-	}
-	paths = append(paths, "/opt/homebrew/bin/python3.12", "/usr/local/bin/python3.12", "/usr/bin/python3")
-	if home, err := os.UserHomeDir(); err == nil {
-		for _, pattern := range []string{".pyenv/versions/3.12*/bin/python3", ".local/share/uv/python/cpython-3.12*/bin/python3.12"} {
-			matches, _ := filepath.Glob(filepath.Join(home, pattern))
-			sort.Strings(matches)
-			paths = append(paths, matches...)
-		}
-	}
-	var result []string
-	seen := map[string]bool{}
-	for _, p := range paths {
-		p, err := filepath.Abs(p)
-		if err != nil || seen[p] {
-			continue
-		}
-		seen[p] = true
-		// Retain an explicitly supplied missing path so UI explains its failure.
-		result = append(result, p)
-	}
-	return result
-}
 
 type PythonInfo struct {
 	Version    string `json:"version"`
@@ -62,24 +31,12 @@ type PythonInfo struct {
 }
 
 var (
-	routineProbeTimeout     = 30 * time.Second
-	postInstallProbeTimeout = 90 * time.Second
-	probeWaitDelay          = 2 * time.Second
+	routineProbeTimeout = 30 * time.Second
+	cogneeImportTimeout = 2 * time.Minute
+	probeWaitDelay      = 2 * time.Second
 )
 
-func withPostInstallProbe(ctx context.Context) context.Context {
-	return aiinstaller.WithPostInstallProbe(ctx)
-}
-func isPostInstallProbe(ctx context.Context) bool { return aiinstaller.IsPostInstallProbe(ctx) }
-func probeTimeout(ctx context.Context) time.Duration {
-	if isPostInstallProbe(ctx) {
-		return postInstallProbeTimeout
-	}
-	return routineProbeTimeout
-}
-
-func probeTimeoutText(ctx context.Context) string {
-	timeout := probeTimeout(ctx)
+func probeTimeoutText(timeout time.Duration) string {
 	unit, label := time.Second, "秒"
 	if timeout < time.Second {
 		unit, label = time.Millisecond, "毫秒"
@@ -87,8 +44,8 @@ func probeTimeoutText(ctx context.Context) string {
 	return fmt.Sprintf("%g %s", float64(timeout)/float64(unit), label)
 }
 
-func isolatedPython(ctx context.Context, executable, code string, args ...string) ([]byte, error) {
-	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout(ctx))
+func isolatedPython(ctx context.Context, timeout time.Duration, executable, code string, args ...string) ([]byte, error) {
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	home, err := os.MkdirTemp("", "memlane-bootstrap-probe-")
 	if err != nil {
@@ -116,7 +73,7 @@ func isolatedPython(ctx context.Context, executable, code string, args ...string
 	command.Env = []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=" + home, "TMPDIR=" + home,
 		"LANG=en_US.UTF-8", "HF_HOME=" + filepath.Join(home, "hf"), "HF_HUB_OFFLINE=1", "TRANSFORMERS_OFFLINE=1",
 		"XDG_CACHE_HOME=" + filepath.Join(home, "cache"), "COGNEE_LOGS_DIR=" + filepath.Join(home, "logs"),
-		"LOGS_ROOT_DIRECTORY=" + filepath.Join(home, "logs"), "TELEMETRY_DISABLED=true", "PYTHON_DOTENV_DISABLED=1"}
+		"LOGS_ROOT_DIRECTORY=" + filepath.Join(home, "logs"), "TELEMETRY_DISABLED=true", "PYTHON_DOTENV_DISABLED=1", "LITELLM_LOCAL_MODEL_COST_MAP=true"}
 	var stdout, stderr bytes.Buffer
 	command.Stdout, command.Stderr = &stdout, &stderr
 	// Probe snippets emit bounded metadata; don't propagate inherited credentials.
@@ -190,14 +147,14 @@ func ProbePython(ctx context.Context, executable string) (Observation, error) {
 		o.Reason = "不是可执行的 Python"
 		return o, nil
 	}
-	b, err := isolatedPython(ctx, executable, `import json,platform,sys; print(json.dumps(dict(version=platform.python_version(),machine=platform.machine(),executable=sys.executable,prefix=sys.prefix,base_prefix=sys.base_prefix)))`)
+	b, err := isolatedPython(ctx, routineProbeTimeout, executable, `import json,platform,sys; print(json.dumps(dict(version=platform.python_version(),machine=platform.machine(),executable=sys.executable,prefix=sys.prefix,base_prefix=sys.base_prefix)))`)
 	if err != nil {
 		if ctx.Err() != nil {
 			return o, ctx.Err()
 		}
 		o.Reason = "无法执行 Python 版本检测"
 		if errors.Is(err, context.DeadlineExceeded) {
-			o.Reason = "Python 版本检测超时（" + probeTimeoutText(ctx) + "）"
+			o.Reason = "Python 版本检测超时（" + probeTimeoutText(routineProbeTimeout) + "）"
 			o.transientTimeout = true
 		}
 		return o, nil
@@ -209,8 +166,8 @@ func ProbePython(ctx context.Context, executable string) (Observation, error) {
 	}
 	o.Version = p.Version
 	want := map[string]string{"arm64": "arm64", "amd64": "x86_64"}[runtime.GOARCH]
-	if !strings.HasPrefix(p.Version, "3.12.") || p.Machine != want {
-		o.Reason = "需要与本机架构一致的 Python 3.12（锁定依赖 ABI）"
+	if !supportedLocalPython(p.Version) || p.Machine != want {
+		o.Reason = "需要与本机架构一致的 Python 3.10–3.14"
 		return o, nil
 	}
 	h := sha256.Sum256(b)
@@ -220,4 +177,150 @@ func ProbePython(ctx context.Context, executable string) (Observation, error) {
 
 func VerifySource(archive, source, expectedSHA string, packages []string) error {
 	return aiinstaller.VerifyTarGzSource(archive, source, expectedSHA, packages)
+}
+
+func defaultLocalPython() string {
+	roots := []string{os.Getenv("VIRTUAL_ENV"), os.Getenv("CONDA_PREFIX")}
+	if dir, err := os.Getwd(); err == nil {
+		for {
+			roots = append(roots, filepath.Join(dir, ".venv"))
+			parent := filepath.Dir(dir)
+			if dir == parent {
+				break
+			}
+			dir = parent
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		roots = append(roots, filepath.Join(home, ".venv"))
+	}
+	for _, root := range roots {
+		if root == "" {
+			continue
+		}
+		path, err := filepath.Abs(filepath.Join(root, "bin/python"))
+		if err == nil {
+			if _, err := os.Stat(path); err == nil {
+				return path
+			}
+		}
+	}
+	for _, name := range []string{"python3", "python"} {
+		if path, err := exec.LookPath(name); err == nil {
+			if path != "/usr/bin/python3" {
+				if abs, err := filepath.Abs(path); err == nil {
+					return abs
+				}
+			}
+		}
+	}
+	for _, path := range []string{"/opt/homebrew/bin/python3", "/usr/local/bin/python3"} {
+		if _, err := os.Stat(path); err == nil {
+			return path
+		}
+	}
+	// The macOS /usr/bin shim prompts to install developer tools when missing.
+	if err := exec.Command("/usr/bin/xcode-select", "-p").Run(); err == nil {
+		return "/usr/bin/python3"
+	}
+	return ""
+}
+
+func supportedLocalPython(version string) bool {
+	parts := strings.Split(version, ".")
+	if len(parts) != 3 || parts[0] != "3" {
+		return false
+	}
+	minor, err := strconv.Atoi(parts[1])
+	return err == nil && minor >= 10 && minor <= 14
+}
+
+func probeLocalCognee(ctx context.Context, python, expectedVersion string) (Observation, error) {
+	observation := Observation{Status: Incompatible, Path: python}
+	code := `import contextlib,importlib.metadata,json,sys
+with contextlib.redirect_stdout(sys.stderr):
+    try: version = importlib.metadata.version('cognee')
+    except importlib.metadata.PackageNotFoundError:
+        print(json.dumps({'missing': True}), file=sys.__stdout__)
+        sys.exit()
+    result = dict(version=version)
+    if version == sys.argv[1]:
+        try: import cognee, ladybug._lbug, lancedb, fastembed, uvicorn
+        except Exception as error: result['error'] = type(error).__name__
+print(json.dumps(result))`
+	raw, err := isolatedPython(ctx, cogneeImportTimeout, python, code, expectedVersion)
+	if err != nil {
+		if ctx.Err() != nil {
+			return observation, ctx.Err()
+		}
+		observation.Reason = "无法导入 Cognee 及其原生依赖"
+		var exit *exec.ExitError
+		switch {
+		case errors.Is(err, context.DeadlineExceeded):
+			observation.Reason = "Cognee 探测超时（" + probeTimeoutText(cogneeImportTimeout) + "）"
+			observation.transientTimeout = true
+		case errors.As(err, &exit):
+			observation.Reason = fmt.Sprintf("Cognee 探测进程退出（exit_code=%d）", exit.ExitCode())
+			if category := classifyDependencyProbeStderr(exit.Stderr); category != "" {
+				observation.Reason += "：" + category
+			}
+		}
+		return observation, nil
+	}
+	var result struct {
+		Missing bool
+		Version string
+		Error   string
+	}
+	if err := json.Unmarshal(raw, &result); err != nil {
+		observation.Reason = "Cognee 检测回执无效"
+		return observation, nil
+	}
+	observation.Version = result.Version
+	switch {
+	case result.Missing:
+		observation.Status, observation.Reason = Missing, "当前 Python 环境缺少 Cognee "+expectedVersion
+	case result.Version != expectedVersion:
+		observation.Reason = "当前 Python 环境需要 Cognee " + expectedVersion
+	case result.Error != "":
+		observation.Reason = "Cognee 或原生运行库加载失败：" + result.Error
+	default:
+		observation.Status = Available
+	}
+	return observation, nil
+}
+
+func inspectLocalPython(ctx context.Context, path, sdk string) (Observation, Observation, error) {
+	python, err := ProbePython(ctx, path)
+	if err != nil {
+		return python, Observation{}, err
+	}
+	if python.Status == Missing {
+		python.Reason = "找不到默认 Python 环境"
+	}
+	if python.Status != Available {
+		return python, Observation{Status: Missing, Path: path, Reason: "请先准备当前 Python 环境"}, nil
+	}
+	engine, err := probeLocalCognee(ctx, path, sdk)
+	return python, engine, err
+}
+
+// classifyDependencyProbeStderr maps probe stderr to fixed diagnostic categories
+// so arbitrary paths or secrets from stderr are never persisted in Observations.
+func classifyDependencyProbeStderr(stderr []byte) string {
+	lower := strings.ToLower(string(stderr))
+	switch {
+	case strings.Contains(lower, "dyld") || strings.Contains(lower, "library not loaded") || strings.Contains(lower, "symbol not found") || strings.Contains(lower, "dlopen"):
+		return "动态库加载失败"
+	case strings.Contains(lower, "bad cpu type") || strings.Contains(lower, "incompatible architecture") || strings.Contains(lower, "mach-o"):
+		return "架构不兼容"
+	case strings.Contains(lower, "permission denied") || strings.Contains(lower, "operation not permitted") || strings.Contains(lower, "code signature"):
+		return "系统权限或签名限制"
+	case strings.Contains(lower, "modulenotfounderror") || strings.Contains(lower, "importerror"):
+		return "模块导入失败"
+	case strings.Contains(lower, "segmentation fault") || strings.Contains(lower, "abort trap") || strings.Contains(lower, "killed"):
+		return "进程异常中止"
+	default:
+		return ""
+	}
 }

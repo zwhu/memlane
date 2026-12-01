@@ -42,7 +42,7 @@
 ======================== 通用底座层 (kit/* · 零 Memlane 业务依赖) ========================
   kit/ui            MyGo 组件库、主题令牌、动效原语、虚拟列表、弹窗与托盘外壳
   kit/agents        本机 Agent 发现、安装检测、配置安全读写、冲突检测与 CLI 模型代理 (bridge/)
-  kit/aiinstaller   Agent-First 依赖安装、环境自举、健康诊断与自我修复框架 (cli/)
+  kit/aiinstaller   本机归档完整性校验、私有文件、系统代理及诊断输出 (cli/)
   kit/daemon        .service-owner flock 单实例锁、Setsid 进程组守护、日志截尾与退出策略
 
 =========================== Memlane 领域与应用层 (Go 单二进制) ===========================
@@ -51,7 +51,7 @@
   core/gateway      本地唯一入口：/api/* (/v1/*)、/ingest、/recall、/mcp、/v1/chat/completions
   core/profiles     各 AI 来源独立用户画像导出与存储
   core/hooks        方案 C 宿主 Hook 事件解析与无状态转发
-  core/setup        首装依赖清单 (requirements.lock)、路径与品牌常量
+  core/setup        固定源码与模型清单、路径与品牌常量
   app/              桌面 UI 组合根 + 6 个无环子包 (shell/overview/reading/search/graph/settings) + api/
   cmd/memlane       单一 Go 二进制入口（app | daemon | hook | setup | dev）
 
@@ -176,5 +176,5 @@ WHERE record_kind = 'message' AND capture_key = ? AND capture_key <> '';
 
 - **`kit/ui`**：MyGo 桌面自绘基础组件、双外观令牌、动效原语、虚拟列表、托盘与窗口框架。
 - **`kit/agents`**：各家 Coding Agent 自动检测、版本识别、受管配置预览与原子读写、三级第三方冲突识别、CLI 模型代理封装（`kit/agents/bridge`）。
-- **`kit/aiinstaller`**：面向终端用户的 Agent-First 辅助安装、环境预检、镜像源兜底与可恢复诊断框架（含 `kit/aiinstaller/cli`）。
+- **`kit/aiinstaller`**：负责本地归档校验、私有文件操作、系统代理及脱敏诊断输出（含 `kit/aiinstaller/cli`）。用户用 uv 安装 Cognee，发行包提供首次启动所需的源码归档和向量模型。
 - **`kit/daemon`**：macOS 单实例独占锁、进程组生命周期管理、日志截尾与防抖健康检查。

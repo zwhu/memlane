@@ -34,8 +34,10 @@ func TestInstallAllHosts(t *testing.T) {
 		t.Run(host, func(t *testing.T) {
 			opts := InstallOptions{Host: host, ProfileDir: t.TempDir(), BinaryPath: "/path with space/memlane", GatewayURL: "http://localhost:18790", KeyFile: "/key's directory/key"}
 			want := 2
-			if host == HostTraeIDE || host == HostPi {
+			if host == HostTraeIDE {
 				want = 1
+			} else if host == HostPi {
+				want = 4
 			}
 			preview, err := InstallHostConfig(opts)
 			if err != nil || len(preview.Previews) != want || preview.Applied {
@@ -55,15 +57,23 @@ func TestInstallAllHosts(t *testing.T) {
 				t.Fatalf("repeat %+v %v", repeat, err)
 			}
 			if host == HostPi {
-				binding := result.Previews[0].Path
+				directory := filepath.Join(opts.ProfileDir, "extensions", "memlane-cognee")
+				binding := filepath.Join(directory, "host-binding.json")
+				for _, name := range []string{"index.ts", "tools.ts", "LICENSE.pi-cognee"} {
+					if body := readConfig(t, filepath.Join(directory, name)); strings.TrimSpace(body) == "" {
+						t.Fatalf("empty Pi extension asset %s", name)
+					}
+				}
 				if got := readConfig(t, binding); strings.Contains(got, "python") || !strings.Contains(got, "token_file") {
 					t.Fatal(got)
 				}
 				if _, err := UninstallHostConfig(opts); err != nil {
 					t.Fatal(err)
 				}
-				if _, err := os.Stat(binding); !errors.Is(err, os.ErrNotExist) {
-					t.Fatal(err)
+				for _, name := range []string{"host-binding.json", "index.ts", "tools.ts", "LICENSE.pi-cognee"} {
+					if _, err := os.Stat(filepath.Join(directory, name)); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("Pi managed asset %s survived uninstall: %v", name, err)
+					}
 				}
 				return
 			}
@@ -669,6 +679,91 @@ func TestManagedHooksPreserveMixedGroups(t *testing.T) {
 			}
 			if ownRow["command"] != want {
 				t.Fatalf("reinstall did not restore the Memlane command: %+v", ownRow)
+			}
+		})
+	}
+}
+
+func TestPiInstallRefusesExistingUnknownCodeAndUninstallPreservesIt(t *testing.T) {
+	opts := InstallOptions{Host: HostPi, ProfileDir: t.TempDir(), GatewayURL: "http://127.0.0.1:18790", KeyFile: "/key", Apply: true}
+	dir := filepath.Join(opts.ProfileDir, "extensions", "memlane-cognee")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	index := filepath.Join(dir, "index.ts")
+	unknown := "// locally modified Pi extension"
+	writeConfig(t, index, unknown)
+	if _, err := InstallHostConfig(opts); err == nil {
+		t.Fatal("install accepted an unowned index")
+	}
+	for _, name := range []string{"tools.ts", "LICENSE.pi-cognee", "host-binding.json"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("conflict wrote companion file %s: %v", name, err)
+		}
+	}
+	binding := filepath.Join(dir, "host-binding.json")
+	writeConfig(t, binding, `{"managed_by":"memlane","gateway_url":"http://127.0.0.1:18790","token_file":"/key"}`)
+	if _, err := UninstallHostConfig(opts); err != nil {
+		t.Fatal(err)
+	}
+	if got := readConfig(t, index); got != unknown {
+		t.Fatalf("uninstall changed unowned code: %q", got)
+	}
+	if _, err := os.Stat(binding); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("managed binding survived uninstall: %v", err)
+	}
+}
+
+func TestPiUninstallPreservesUserOwnedExtensionsAndTheirCompanions(t *testing.T) {
+	for _, tc := range []struct {
+		name, file, content string
+		keepBinding         bool
+	}{
+		{
+			name: "explicit third-party binding", file: "host-binding.json",
+			content: `{"managed_by":"local-owner","gateway_url":"http://127.0.0.1:18790","token_file":"/local-key"}`, keepBinding: true,
+		},
+		{name: "custom index uses the bundled tools", file: "index.ts", content: `import "./tools.ts"`},
+		{name: "alternate entry point uses the same companion files", file: "index.js", content: `import "./tools.ts"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := InstallOptions{Host: HostPi, ProfileDir: t.TempDir(), GatewayURL: "http://127.0.0.1:18790", KeyFile: "/key", Apply: true}
+			if _, err := InstallHostConfig(opts); err != nil {
+				t.Fatal(err)
+			}
+			dir := filepath.Join(opts.ProfileDir, "extensions", "memlane-cognee")
+			writeConfig(t, filepath.Join(dir, tc.file), tc.content)
+			want := map[string]string{}
+			for _, name := range []string{"index.ts", "tools.ts", "LICENSE.pi-cognee", tc.file} {
+				want[name] = readConfig(t, filepath.Join(dir, name))
+			}
+			opts.Apply = false
+			preview, err := UninstallHostConfig(opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var removalNames []string
+			for _, change := range preview.Previews {
+				removalNames = append(removalNames, filepath.Base(change.Path))
+			}
+			var wantRemovals []string
+			if !tc.keepBinding {
+				wantRemovals = []string{"host-binding.json"}
+			}
+			if !slices.Equal(removalNames, wantRemovals) {
+				t.Errorf("uninstall preview removals = %v, want %v", removalNames, wantRemovals)
+			}
+			opts.Apply = true
+			if _, err := UninstallHostConfig(opts); err != nil {
+				t.Fatal(err)
+			}
+			for name, original := range want {
+				if got := readConfig(t, filepath.Join(dir, name)); got != original {
+					t.Errorf("uninstall changed the user's %s", name)
+				}
+			}
+			if _, err := os.Stat(filepath.Join(dir, "host-binding.json")); !tc.keepBinding && !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("owned binding survived uninstall: %v", err)
 			}
 		})
 	}

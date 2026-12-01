@@ -56,153 +56,8 @@ func (a *Controller) setupStageBanner(c *ui.Context, title, subtitle string, sto
 			}
 		})
 		if stopFn != nil {
-			kitui.SmallButton(c, tok, "停止安装", nil, stopFn)
+			kitui.SmallButton(c, tok, "停止", nil, stopFn)
 		}
-	})
-}
-
-const environmentSafetyPromise = "隔离在应用目录约 4–6 GiB · 绝不修改系统 Python 或环境变量 · 随时可一键卸载"
-
-func environmentCapabilities(tok *kitui.Tokens, c *ui.Context) {
-	kitui.Group(c, tok, "准备内容", "", nil, func() {
-		for _, capability := range []struct{ title, description string }{
-			{"本地记忆引擎", "把你的对话自动整理成结构化记忆与关系图谱，数据仅存本机"},
-			{"本地语义搜索模型", "离线理解中文与代码含义，不上传云端"},
-			{"Agent 接入组件", "让 TRAE CN / Codex 等工具能自动写入和召回项目记忆"},
-		} {
-			kitui.Row(c, tok, kitui.RowOptions{Title: capability.title, Desc: capability.description})
-		}
-	})
-}
-
-func (a *Controller) environmentReviewModal(c *ui.Context) {
-	tok := a.tokens()
-	s := &a.environment
-	if !s.Review {
-		return
-	}
-	pluginOnly := isOnlyPluginUpdate(a, s.Plan, s.Journal, s.Busy)
-	modalTitle := "确认安装缺少的依赖"
-	modalIntro := "仅安装以下缺失组件，已有环境保持原样。"
-	modalHint := "已有环境和目录保持原样，不修改系统配置"
-	cancelText := "暂不安装"
-	confirmText := "确认安装"
-	plainLanguage := a.initialSetup && !pluginOnly
-	if plainLanguage {
-		modalTitle = "确认安装本地记忆组件"
-		var download, installed int64
-		for _, item := range s.Plan.Items {
-			if item.Observation.Status != bootstrap.Available {
-				download += item.Requirement.DownloadBytes
-				installed += item.Requirement.InstalledBytes
-			}
-		}
-		modalIntro = "预计下载 " + environmentSize(download) + "，安装后新增占用 " + environmentSize(installed)
-		modalHint = "隔离在应用目录约 4–6 GiB，绝不修改系统 Python 或环境变量，随时可一键卸载"
-	}
-	if pluginOnly {
-		modalTitle = "确认更新 Agent 插件"
-		modalIntro = "将下载并校验新版 Agent 插件，然后把日常服务配置切换到新版目录（原插件目录会保留，不影响已有记忆数据）。"
-		modalHint = "已有记忆数据保持不变；配置更新后重启日常服务即可由后台加载新版插件"
-		if a.initialSetup || a.config.ProjectControl == nil || a.config.ProjectControl.PluginDir == "" || a.config.ConfigFile == "" {
-			modalIntro = "将下载并校验更新后的 Agent 插件，原插件目录会保留。"
-			modalHint = "校验通过后可继续准备运行环境"
-		}
-		cancelText = "暂不更新"
-		confirmText = "确认更新"
-	}
-	kitui.Dialog(c, tok, &s.Review, kitui.DialogOptions{
-		Key:             "environment-install-plan",
-		Title:           modalTitle,
-		Width:           kitui.DialogLarge,
-		ScrollBody:      true,
-		Hint:            modalHint,
-		CancelText:      cancelText,
-		ConfirmText:     confirmText,
-		ConfirmDisabled: s.Loading || s.Busy || s.ExternalWorkerActive,
-		OnCancel:        a.declineEnvironment,
-		OnConfirm:       func() { a.runEnvironment(true) },
-		ExtraFooter: func() {
-			if !pluginOnly && (!plainLanguage || s.ReviewTechOpen) {
-				kitui.SmallButton(c, tok, "复制全部安装命令", kitui.IconCopy, func() { a.copyManualInstallScript(c) })
-			}
-		},
-		Body: func() {
-			ui.Text(c, modalIntro).Font(kitui.FontUI).FontSize(fsFootnote).TextColor(tok.Text2).LineHeight(1.5)
-			if plainLanguage {
-				environmentCapabilities(tok, c)
-				label := "查看技术清单"
-				if s.ReviewTechOpen {
-					label = "收起技术清单"
-				}
-				kitui.SmallButton(c, tok, label, nil, func() { s.ReviewTechOpen = !s.ReviewTechOpen })
-				if !s.ReviewTechOpen {
-					return
-				}
-			}
-			ui.Column(c).FillWidth().Gap(0).Children(func() {
-				for _, item := range s.Plan.Items {
-					if item.Observation.Status == bootstrap.Available {
-						continue
-					}
-					itemCopy := item
-					r := item.Requirement
-					ui.Column(c.Key("plan-"+r.ID)).FillWidth().Padding(sp3, 0).Gap(4).
-						BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).Children(func() {
-						ui.Row(c).FillWidth().Gap(sp2).AlignItems(ui.Center).Children(func() {
-							if isPluginPolicyUpdate(item, item.Observation.Status) {
-								kitui.StatusDot(c, tok, "run")
-							}
-							dependencyMark(tok, c, r.ID)
-							ui.Text(c, r.Name+" · "+r.Version).Font(kitui.FontUI).FontSize(fsBody).FontWeight(600).TextColor(tok.Text1).Grow(1).MinWidth(0)
-							if isPluginPolicyUpdate(item, item.Observation.Status) {
-								ui.Text(c, "策略有更新").FontSize(fsCaption).TextColor(tok.Accent).SingleLine()
-							}
-							ui.Text(c, "下载 "+environmentSize(r.DownloadBytes)+"，占用 "+environmentSize(r.InstalledBytes)).Font(kitui.FontMono).FontSize(fsCaption).TextColor(tok.Text3).SingleLine()
-						})
-						ui.Text(c, r.Purpose).Font(kitui.FontUI).FontSize(fsFootnote).TextColor(tok.Text2).LineHeight(1.5)
-						if item.Observation.Status == bootstrap.Incompatible {
-							if hint := environmentIncompatibleHint(a, item); hint != "" {
-								prefix := "原因："
-								col := tok.Warning
-								if isPluginPolicyUpdate(item, item.Observation.Status) || isDailyPluginUpdateAvailable(a, item, item.Observation.Status) {
-									prefix = "说明："
-									col = tok.Text2
-								}
-								ui.Text(c, prefix+hint).Font(kitui.FontUI).FontSize(fsCaption).TextColor(col).LineHeight(1.5)
-							}
-							if s.Details && item.Observation.Reason != "" && isDailyPluginUpdateAvailable(a, item, item.Observation.Status) {
-								ui.Text(c, "技术详情："+bootstrap.RedactInstallerText(item.Observation.Reason)).Font(kitui.FontUI).FontSize(fsCaption).TextColor(tok.Text3).LineHeight(1.45)
-							}
-						}
-						if r.SizeNote != "" {
-							ui.Text(c, r.SizeNote).Font(kitui.FontUI).FontSize(fsCaption).TextColor(tok.Text3)
-						}
-						sourceLabel := "来源：" + r.Source
-						if r.OfficialSource != "" && r.OfficialSource != r.Source {
-							sourceLabel = "当前来源：" + r.Source
-						}
-						ui.Text(c, sourceLabel).Font(kitui.FontMono).FontSize(fsCaption).TextColor(tok.Text3).LineHeight(1.45)
-						if r.OfficialSource != "" && r.OfficialSource != r.Source {
-							ui.Text(c, "官方原址："+r.OfficialSource).Font(kitui.FontMono).FontSize(fsCaption).TextColor(tok.Text3).LineHeight(1.45)
-						}
-						ui.Text(c, "位置："+r.Destination).Font(kitui.FontMono).FontSize(fsCaption).TextColor(tok.Text3).LineHeight(1.45)
-						if r.Digest != "" {
-							ui.Text(c, "SHA-256 "+r.Digest).Font(kitui.FontMono).FontSize(fsCaption).TextColor(tok.Text3).LineHeight(1.45)
-						}
-						switch r.ID {
-						case "uv", "python", "runtime", "cognee-source", "embedding", "agent-plugin":
-							ui.Row(c).FillWidth().Padding(4, 0, 0, 0).Children(func() {
-								kitui.SmallButton(c, tok, "复制此项安装命令", kitui.IconCopy, func() {
-									c.WriteClipboard(bootstrap.ManualInstallCommand(itemCopy, s.Environment, s.DownloadSource))
-									s.Message = "已复制 " + r.Name + " 安装命令"
-								})
-							})
-						}
-					})
-				}
-			})
-		},
 	})
 }
 
@@ -229,14 +84,16 @@ func (a *Controller) initialEnvironmentDetails(c *ui.Context) {
 			kitui.SmallButton(c, tok, "导出诊断包", nil, a.exportEnvironmentDiagnostic).Disabled(s.Exporting || a.host.ChooseDiagnosticPath == nil)
 		},
 		Body: func() {
-			a.environmentDiagnosticAgents(c)
 			if s.Error != "" {
 				ui.Text(c, s.Error).Font(kitui.FontUI).FontSize(fsFootnote).TextColor(tok.Danger).LineHeight(1.6)
+			}
+			if len(s.OnboardingLog) > 0 {
+				a.onboardingInstallLog(c)
 			}
 			kitui.Group(c, tok, "已检测组件路径", "", nil, func() {
 				for _, item := range s.Plan.Items {
 					row := item
-					status := environmentRowStatus(row, s.Journal, s.Busy)
+					status := row.Observation.Status
 					desc := row.Observation.Path
 					if reason := bootstrap.RedactInstallerText(row.Observation.Reason); reason != "" {
 						if desc != "" {
@@ -247,7 +104,7 @@ func (a *Controller) initialEnvironmentDetails(c *ui.Context) {
 					}
 					kitui.Row(c, tok, kitui.RowOptions{
 						Key:        "details-" + row.Requirement.ID,
-						Title:      dependencyDisplayName(row.Requirement) + " · " + dependencyDisplayVersion(row, s.Environment),
+						Title:      dependencyDisplayName(row.Requirement) + " · " + dependencyDisplayVersion(row),
 						Desc:       desc,
 						DescMono:   true,
 						Leading:    func() { kitui.StatusDot(c, tok, environmentDotState(status)) },

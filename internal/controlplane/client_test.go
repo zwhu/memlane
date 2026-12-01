@@ -383,7 +383,7 @@ func TestTypedClientMethods(t *testing.T) {
 			ServiceMonitorSnapshot{State: "running", Processes: map[string]MonitoredProcess{"worker": {PID: 42}}}},
 		{"runtime monitor with logs", "GET", "/v1/runtime/monitor?include_logs=1", "", `{"log_tail":["log"]}`,
 			func(c *Client) (any, error) { return resultOf(c.RuntimeMonitor(ctx, true)) }, ServiceMonitorSnapshot{LogTail: []string{"log"}}},
-		{"generation", "GET", "/v1/generation", "", `{"revision":4,"active":{"id":"model","revision":2},"profiles":{"model":[{"revision":2,"profile":{"temperature":0}}]}}`,
+		{"generation", "GET", "/v1/generation/snapshot", "", `{"revision":4,"active":{"id":"model","revision":2},"profiles":{"model":[{"revision":2,"profile":{"temperature":0}}]}}`,
 			func(c *Client) (any, error) { return resultOf(c.GenerationState(ctx)) },
 			GenerationDirectory{Revision: revision, Active: &GenerationRef{ID: "model", Revision: 2},
 				Profiles: map[string][]GenerationRow{"model": {{Revision: 2, Profile: GenerationProfile{Temperature: new(float64)}}}}}},

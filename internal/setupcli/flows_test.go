@@ -3,13 +3,14 @@ package setupcli
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -18,335 +19,75 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
-	"testing/synctest"
 	"time"
 
-	"github.com/zwhu/memlane/engine"
+	"github.com/zwhu/memlane"
 	"github.com/zwhu/memlane/internal/bootstrap"
 	"github.com/zwhu/memlane/internal/controlplane"
 	"github.com/zwhu/memlane/internal/supervisor"
 	"github.com/zwhu/memlane/kit/agents"
 )
 
-func TestInstallPlanApplyAndPoll(t *testing.T) {
+func TestExternalSetupDiagnosesPrerequisitesAndReusesReadyService(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
+	f.doc.First.Setup = false
+	f.writeConfig()
+	f.row.Status = "configured_pending_new_session"
+	f.row.Capture = &controlplane.AgentCaptureState{State: "healthy"}
 	f.owner.State, f.owner.OwnerLocked = "stopped", false
 	f.plan.Items[0].Observation.Status = bootstrap.Missing
-	plan := f.command(ExitActionRequired, "install", "--plan", "--component", "runtime", "--mirror", "official")
-	digest := f.plan.Digest()
-	if plan.Components.Complete || plan.Artifacts.PlanDigest != digest || !slices.Contains(plan.NextActions[1].Args, "--component") ||
-		!slices.Contains(plan.NextActions[1].Args, "official") || plan.NextActions[1].Requires != confirmation {
-		t.Fatalf("incorrect plan: %+v", plan)
+	f.plan.Items[0].Observation.Reason = "此 Python 尚未安装 Cognee 1.6.7"
+	for _, command := range []string{"doctor", "start"} {
+		e := f.command(ExitActionRequired, command, "--json")
+		if e.Daemon.State != "needs_install" || e.Components.Complete || len(e.Components.Items) != 1 ||
+			e.Components.Items[0].Status != "missing" || !slices.Contains(e.HumanSteps, f.plan.Items[0].Observation.Reason) {
+			t.Fatalf("%s did not report its missing prerequisite: %+v", command, e)
+		}
 	}
-	f.command(ExitPreflightBlocked, "install", "--apply", "--plan-digest", strings.Repeat("b", 64))
-	f.orphans = []int{12}
-	f.command(ExitNeedsReview, "install", "--plan")
-	f.command(ExitNeedsReview, "install", "--apply", "--plan-digest", digest)
-	f.orphans = nil
-	f.r.LaunchWorkerFn = func(_ context.Context, executable string, args []string, cfg bootstrap.InstallWorkerConfig) (bootstrap.InstallWorkerState, error) {
-		if executable != f.r.Executable || cfg.PlanDigest != digest || cfg.ComponentRoot != f.root || cfg.ConfigPath != f.config ||
-			cfg.DownloadSource != "official" || cfg.OperationID != "first-install" || len(cfg.Components) != 0 || !cfg.StartRuntime ||
-			cfg.RuntimeHash != f.owner.RunningRuntimeHash || args[0] != "__install-worker" || !slices.Contains(args, "--start-runtime") {
-			t.Fatalf("incorrect detached worker invocation: %v %+v", args, cfg)
-		}
-		f.worker = bootstrap.InstallWorkerState{
-			State: "running", OperationID: cfg.OperationID, Stage: "downloading", PID: 123,
-			ConfigPath: cfg.ConfigPath, StartRuntime: cfg.StartRuntime, PlanDigest: cfg.PlanDigest,
-		}
-		f.workerActive = true
-		return f.worker, nil
+	f.plan.Items[0].Observation.Status = bootstrap.Available
+	e := f.command(ExitActionRequired, "doctor", "--json")
+	if e.Daemon.State != "stopped" || !hasAction(e, "start", "--json") {
+		t.Fatalf("doctor did not distinguish stopped services from missing prerequisites: %+v", e)
 	}
-	args := []string{"install", "--apply", "--plan-digest", digest, "--operation-id", "first-install", "--mirror", "official", "--wait"}
-	e := f.command(ExitInProgressOrBusy, append(slices.Clone(args), "0")...)
-	if !e.Components.WorkerActive || e.RetryAfterMS != 10000 || e.OperationID != "first-install" || len(e.NextActions) == 0 {
-		t.Fatalf("worker polling receipt missing: %+v", e)
-	}
-	f.command(ExitInProgressOrBusy, "doctor", "--operation-id", "first-install")
-	f.command(ExitPreflightBlocked, "install", "--apply", "--plan-digest", digest, "--operation-id", "other")
-	f.r.SleepFn = func(ctx context.Context, d time.Duration) error {
-		if deadline, ok := ctx.Deadline(); !ok || !deadline.Equal(f.now.Add(2*time.Second)) {
-			t.Fatalf("poll did not inherit the install deadline: %v", deadline)
+	starts := 0
+	f.r.StartLocalRuntimeFn = func(_ context.Context, config, executable string, _ fs.FS, _ bootstrap.EnvironmentOptions) error {
+		starts++
+		if config != f.config || executable != f.r.Executable {
+			t.Fatal("start abandoned the existing runtime configuration")
 		}
-		if d != 500*time.Millisecond {
-			t.Fatalf("poll interval = %s", d)
-		}
-		f.now = f.now.Add(d)
-		f.plan.Items[0].Observation.Status = bootstrap.Available
-		f.worker.State, f.workerActive = "completed", false
 		f.owner.State, f.owner.OwnerLocked = "ready", true
 		return nil
 	}
-	e = f.command(ExitOK, append(slices.Clone(args), "2")...)
-	if !e.Components.Complete || e.Daemon.State != "ready" || e.Components.WorkerActive {
-		t.Fatalf("completed worker not re-probed: %+v", e)
+	before := readTestFile(t, f.config)
+	for _, command := range []string{"start", "doctor", "start"} {
+		e := f.command(ExitOK, command, "--json")
+		if e.Daemon.State != "ready" || !e.Daemon.OwnerLocked || e.Daemon.OwnerFingerprint != f.owner.OwnerFingerprint {
+			t.Fatalf("%s did not confirm readiness: %+v", command, e)
+		}
 	}
-	for _, tc := range []struct {
-		state, reason string
-		exit          int
-	}{
-		{"failed", "plan_changed", ExitPreflightBlocked},
-		{"failed", "install_failed", ExitFatal},
-		{"cancelled", "cancelled", ExitFatal},
-		{"needs_review", "orphan_install_process", ExitNeedsReview},
-	} {
-		f.worker.State, f.worker.ErrorCode = tc.state, tc.reason
-		f.command(tc.exit, "doctor", "--operation-id", "first-install")
+	if starts != 1 || !bytes.Equal(before, readTestFile(t, f.config)) || f.writes != 0 {
+		t.Fatalf("expected one launch and unchanged configuration and host connections, got starts=%d writes=%d", starts, f.writes)
 	}
 }
 
-func TestInstallCompletesWithExistingComponents(t *testing.T) {
-	t.Parallel()
-	for _, tc := range []struct {
-		name string
-		wait string
-		exit int
-	}{
-		{"wait expires during polling", "1", ExitInProgressOrBusy},
-		{"finishes during wait", "2", ExitOK},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			synctest.Test(t, func(t *testing.T) {
-				f := newFixture(t)
-				f.owner.State, f.owner.OwnerLocked = "stopped", false
-				f.row.Detected = false
-				var workerCtx context.Context
-				f.r.LaunchWorkerFn = func(ctx context.Context, executable string, args []string, cfg bootstrap.InstallWorkerConfig) (bootstrap.InstallWorkerState, error) {
-					if workerCtx != nil || executable != f.r.Executable || args[0] != "__install-worker" ||
-						!slices.Contains(args, "--start-runtime") || !cfg.StartRuntime || cfg.OperationID != "first-install" ||
-						cfg.ComponentRoot != f.root || cfg.ConfigPath != f.config || cfg.PlanDigest != f.plan.Digest() {
-						t.Fatalf("incorrect worker launch: %v, %+v", args, cfg)
-					}
-					// Model the detached process independently of the CLI's polling context.
-					workerCtx = context.WithoutCancel(ctx)
-					f.worker = bootstrap.InstallWorkerState{
-						State: "running", Stage: "starting_runtime", OperationID: cfg.OperationID, PID: 123,
-						ConfigPath: cfg.ConfigPath, PlanDigest: cfg.PlanDigest, StartRuntime: true,
-					}
-					f.workerActive = true
-					return f.worker, nil
-				}
-				finish := func() {
-					t.Helper()
-					if workerCtx == nil || workerCtx.Err() != nil {
-						t.Fatal("worker could not finish runtime startup")
-					}
-					f.worker.State, f.worker.Stage, f.workerActive = "completed", "ready", false
-					f.owner.State, f.owner.OwnerLocked = "ready", true
-				}
-				f.r.SleepFn = func(context.Context, time.Duration) error {
-					if tc.exit == ExitOK {
-						finish()
-					}
-					return nil
-				}
-				inspect := f.r.InspectWorkerFn
-				polls := 0
-				f.r.InspectWorkerFn = func(ctx context.Context, root string) (bootstrap.InstallWorkerState, bool, error) {
-					if f.workerActive && tc.exit == ExitInProgressOrBusy {
-						if deadline, waiting := ctx.Deadline(); waiting && time.Until(deadline) <= time.Second {
-							polls++
-							if polls > 1 {
-								<-ctx.Done()
-								return bootstrap.InstallWorkerState{}, false, ctx.Err()
-							}
-						}
-					}
-					return inspect(ctx, root)
-				}
-				e := f.command(tc.exit, "install", "--apply", "--plan-digest", f.plan.Digest(), "--wait", tc.wait)
-				if tc.exit == ExitInProgressOrBusy {
-					if polls != 2 || !e.Components.WorkerActive || e.Components.Progress == nil || e.Components.Progress.Stage != "starting_runtime" ||
-						e.RetryAfterMS != 10000 || !hasBlocker(e, "install_worker_active") {
-						t.Fatalf("runtime startup progress lost at deadline: %+v", e)
-					}
-					status := f.command(ExitInProgressOrBusy, "doctor", "--operation-id", e.OperationID)
-					if len(status.Blockers) != 1 || !hasBlocker(status, "install_worker_active") ||
-						len(status.NextActions) != 1 || !hasAction(status, "doctor", "--operation-id", e.OperationID, "--json") ||
-						status.RetryAfterMS != 10000 || status.Daemon.State != "stopped" || !status.Components.WorkerActive {
-						t.Fatalf("active runtime worker reported conflicting advice: %+v", status)
-					}
-					finish()
-				} else if e.Daemon.State != "ready" || e.Components.WorkerActive {
-					t.Fatalf("runtime did not become ready: %+v", e)
-				}
-				e = f.command(ExitOK, "doctor", "--operation-id", e.OperationID)
-				if e.OperationID != "first-install" || e.Daemon.State != "ready" || e.Components.WorkerActive ||
-					e.Components.Progress == nil || e.Components.Progress.Stage != "ready" {
-					t.Fatalf("doctor did not report the completed worker: %+v", e)
-				}
-			})
-		})
-	}
-}
-
-func TestInstallCompletePlanWithExistingDaemon(t *testing.T) {
-	t.Parallel()
-	for _, tc := range []struct {
-		name, state, phase string
-		stale              bool
-		exit               int
-		blocker            string
-		actions            [][]string
-	}{
-		{name: "ready", state: "ready", exit: ExitOK},
-		{name: "stale version", state: "ready", stale: true, exit: ExitActionRequired, blocker: "stale_daemon_runtime",
-			actions: [][]string{{"repair", "stale-daemon", "--dry-run"}, {"repair", "stale-daemon", "--apply", "--owner-fingerprint", testFingerprint}}},
-		{name: "stale owner", state: "stale_owner", exit: ExitActionRequired, blocker: "stale_owner_receipt",
-			actions: [][]string{{"repair", "stale-owner", "--dry-run"}, {"repair", "stale-owner", "--apply"}}},
-		{name: "mismatch", state: "mismatch", exit: ExitNeedsReview, blocker: "owner_mismatch"},
-		{name: "starting state", state: "starting", exit: ExitInProgressOrBusy, blocker: "daemon_starting",
-			actions: [][]string{{"doctor", "--operation-id", "first-install"}}},
-		{name: "starting phase", state: "ready", phase: "starting", exit: ExitInProgressOrBusy, blocker: "daemon_starting",
-			actions: [][]string{{"doctor", "--operation-id", "first-install"}}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			f := newFixture(t)
-			f.owner.State, f.owner.OwnerPhase, f.owner.StaleVersionDetected = tc.state, tc.phase, tc.stale
-			f.r.LaunchWorkerFn = func(context.Context, string, []string, bootstrap.InstallWorkerConfig) (bootstrap.InstallWorkerState, error) {
-				t.Fatal("unexpected worker for existing daemon")
-				return bootstrap.InstallWorkerState{}, nil
-			}
-			e := f.command(tc.exit, "install", "--apply", "--plan-digest", f.plan.Digest())
-			var actions [][]string
-			for _, action := range e.NextActions {
-				actions = append(actions, action.Args)
-			}
-			if (tc.blocker == "" && len(e.Blockers) != 0) ||
-				(tc.blocker != "" && (len(e.Blockers) != 1 || !hasBlocker(e, tc.blocker))) ||
-				!slices.EqualFunc(actions, tc.actions, func(got, want []string) bool {
-					return slices.Equal(got, append(slices.Clone(want), "--json"))
-				}) ||
-				tc.exit == ExitInProgressOrBusy && e.RetryAfterMS != 10000 {
-				t.Fatalf("unexpected daemon advice: %+v", e)
-			}
-		})
-	}
-}
-
-func TestHiddenWorkerAssetsAndExitMapping(t *testing.T) {
+func TestDoctorDistinguishesStartingFromUnhealthyService(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
-	args := []string{"__install-worker", "--component-root", f.root, "--config", f.config,
-		"--mirror", "official", "--operation-id", "first-install", "--plan-digest", f.plan.Digest(), "--start-runtime"}
-	f.r.NewEnvFn = func(_ context.Context, assets fs.FS, options bootstrap.EnvironmentOptions) (*bootstrap.Environment, error) {
-		if _, err := fs.ReadFile(assets, "first-install-components.json"); err != nil || options.Root != f.root || options.DownloadSource != "official" {
-			t.Fatalf("bootstrap inputs invalid: %+v %v", options, err)
+	f.owner = bootstrap.OwnerRuntimeStatus{State: "starting", OwnerLocked: true, OwnerPhase: "starting"}
+	e := f.command(ExitInProgressOrBusy, "doctor", "--json")
+	if e.Daemon.State != "starting" || !hasAction(e, "doctor", "--json") || hasAction(e, "start", "--json") {
+		t.Fatalf("doctor did not offer read-only polling for the starting service: %+v", e)
+	}
+	f.owner.State, f.owner.OwnerPhase = "ready", "ready"
+	f.r.InspectLocalRuntimeFn = func(context.Context, string, string, fs.FS, bootstrap.EnvironmentOptions) (bootstrap.LocalRuntimeStatus, error) {
+		return bootstrap.LocalRuntimeStatus{State: "error", Detail: "记忆引擎健康检查未通过"}, nil
+	}
+	for _, command := range []string{"doctor", "start"} {
+		e = f.command(ExitNeedsReview, command, "--json")
+		if e.Daemon.State != "error" || !slices.Contains(e.HumanSteps, "记忆引擎健康检查未通过") {
+			t.Fatalf("%s did not report the unhealthy engine: %+v", command, e)
 		}
-		return &bootstrap.Environment{Options: options}, nil
-	}
-	for _, tc := range []struct {
-		err  error
-		code int
-	}{
-		{nil, ExitOK}, {bootstrap.ErrOrphanInstallProcess, ExitNeedsReview}, {bootstrap.ErrInstallWorkerBusy, ExitInProgressOrBusy},
-		{supervisor.ErrUpgradeLocked, ExitInProgressOrBusy}, {bootstrap.ErrPlanChanged, ExitPreflightBlocked}, {bootstrap.ErrOperationIDMismatch, ExitPreflightBlocked}, {errors.New("private failure"), ExitFatal},
-	} {
-		f.r.RunWorkerFn = func(_ context.Context, env *bootstrap.Environment, assets fs.FS, cfg bootstrap.InstallWorkerConfig) error {
-			if _, err := fs.ReadFile(assets, "engines/cognee/runner.py"); err != nil || !cfg.StartRuntime || cfg.ConfigPath != f.config ||
-				cfg.RuntimeHash != f.owner.RunningRuntimeHash || env.Options.Root != f.root {
-				t.Fatalf("worker inputs invalid: %+v %v", cfg, err)
-			}
-			return tc.err
-		}
-		f.command(tc.code, append(slices.Clone(args), "--json")...)
-		var out bytes.Buffer
-		handled, got := f.r.DispatchIO(context.Background(), args, f.assets, f.bootstrapAssets, "", &out, &out)
-		if !handled || got != tc.code || out.Len() != 0 {
-			t.Fatalf("hidden worker without JSON: handled=%v code=%d output=%q", handled, got, &out)
-		}
-	}
-}
-
-func TestInstallRejectsOverlapWithProspectiveLibrary(t *testing.T) {
-	t.Parallel()
-	if runtime.GOOS != "darwin" {
-		t.Skip("component bootstrap requires macOS")
-	}
-	f := newFixture(t)
-	dir := filepath.Join(f.base, "fresh")
-	config := filepath.Join(dir, "runtime.json")
-	store := filepath.Join(dir, "library")
-	f.r.NewEnvFn = func(context.Context, fs.FS, bootstrap.EnvironmentOptions) (*bootstrap.Environment, error) {
-		t.Fatal("constructed environment before rejecting the unsafe prospective library")
-		return nil, nil
-	}
-	checkRejected := func(root string) {
-		t.Helper()
-		for _, args := range [][]string{
-			{"install", "--plan"},
-			{"install", "--apply", "--plan-digest", f.plan.Digest()},
-			{"__install-worker", "--mirror", "official", "--operation-id", "first-install", "--plan-digest", f.plan.Digest(), "--start-runtime", "--json"},
-		} {
-			e := f.command(ExitFatal, append(args, "--config", config, "--component-root", root)...)
-			if !hasBlocker(e, "component_environment_unavailable") {
-				t.Fatalf("%v did not reject component root %q: %+v", args, root, e)
-			}
-		}
-	}
-	for _, root := range []string{store, filepath.Join(store, "sub"), dir} {
-		checkRejected(root)
-	}
-	if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("created files for the prospective installation: %v", err)
-	}
-	if err := os.Mkdir(dir, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(f.store, store); err != nil {
-		t.Fatal(err)
-	}
-	checkRejected(filepath.Join(dir, "components"))
-}
-
-func TestCleanInstallLeavesProtectedStoreEmptyForPrepareFirstRuntime(t *testing.T) {
-	t.Parallel()
-	if runtime.GOOS != "darwin" {
-		t.Skip("component bootstrap requires macOS")
-	}
-	f := newFixture(t)
-	if err := os.Remove(f.config); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.RemoveAll(f.store); err != nil {
-		t.Fatal(err)
-	}
-	f.bootstrapAssets = engine.BootstrapAssets
-	f.r.NewEnvFn = bootstrap.NewEnvironment
-	args := []string{"--config", f.config, "--component-root", f.root}
-	assertFreshEnvironment := func(entry string, env *bootstrap.Environment) {
-		t.Helper()
-		if env == nil {
-			t.Fatalf("%s did not receive an environment", entry)
-		}
-		if env.Options.ProtectedStore != "" {
-			t.Errorf("%s set ProtectedStore to %q for a clean install", entry, env.Options.ProtectedStore)
-		}
-	}
-
-	var planEnv, workerEnv *bootstrap.Environment
-	var prepareErr error
-	f.r.DetectPlanFn = func(env *bootstrap.Environment, _ context.Context) (bootstrap.Plan, error) {
-		planEnv = env
-		return f.plan, nil
-	}
-	f.r.RunWorkerFn = func(ctx context.Context, env *bootstrap.Environment, assets fs.FS, cfg bootstrap.InstallWorkerConfig) error {
-		workerEnv = env
-		if !cfg.StartRuntime {
-			t.Fatal("worker did not request runtime preparation")
-		}
-		_, prepareErr = env.PrepareFirstRuntime(ctx, cfg.ConfigPath, assets)
-		return prepareErr
-	}
-	digest := f.plan.Digest()
-	f.command(ExitActionRequired, append([]string{"install", "--plan"}, args...)...)
-	assertFreshEnvironment("install --plan", planEnv)
-	f.command(ExitFatal, append([]string{"__install-worker", "--mirror", "official", "--operation-id", "first-install", "--plan-digest", digest, "--start-runtime", "--json"}, args...)...)
-	assertFreshEnvironment("__install-worker", workerEnv)
-	if prepareErr == nil || prepareErr.Error() != "环境组件尚未全部准备完成" {
-		t.Fatalf("PrepareFirstRuntime on a clean install = %v, want incomplete component detection", prepareErr)
 	}
 }
 
@@ -367,11 +108,14 @@ func TestVerifyConnectionRequiresPostActivationEvidence(t *testing.T) {
 		e := f.command(ExitHumanRequired, args...)
 		copy := strings.Join(e.HumanSteps, " ")
 		if !strings.Contains(copy, "全局开关") || !strings.Contains(copy, "记忆") || !strings.Contains(copy, "⌘Q") ||
-			strings.Contains(copy, "xattr") || strings.Contains(copy, "知识") {
+			strings.Contains(copy, "xattr") || strings.Contains(copy, "知识") || strings.Contains(copy, "提炼模型配置并启用") {
 			t.Fatalf("incomplete human steps: %q", copy)
 		}
 	}
+	f.command(ExitOK, args...)
+	f.row.Capture.State = "waiting_session"
 	checkHuman()
+	f.row.Capture.State = "healthy"
 	f.doc.First.Setup = false
 	f.writeConfig()
 	f.command(ExitOK, args...)
@@ -404,22 +148,15 @@ func TestVerifyConnectionRequiresPostActivationEvidence(t *testing.T) {
 
 }
 
-func TestDoctorNetworkGenerationAndOperationReceipt(t *testing.T) {
+func TestDoctorGenerationAndOperationReceipt(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
-	f.r.CheckDNSFn = func(_ context.Context, mirror string) bool {
-		if mirror != "official" {
-			t.Error("explicit mirror did not override default")
-		}
-		return false
-	}
-	e := f.command(ExitPreflightBlocked, "doctor", "--check-network", "--mirror", "official", "--operation-id", testOperation)
-	if e.Environment.DNSOK == nil || *e.Environment.DNSOK || len(e.HumanSteps) == 0 ||
-		e.Artifacts.ConnectionOperation == nil || !e.Artifacts.ConnectionOperation.Recorded {
-		t.Fatalf("doctor missed requested checks: %+v", e)
+	e := f.command(ExitActionRequired, "doctor", "--operation-id", testOperation)
+	if e.Artifacts.ConnectionOperation == nil || !e.Artifacts.ConnectionOperation.Recorded {
+		t.Fatalf("doctor missed the requested receipt: %+v", e)
 	}
 	f.handler = func(req *http.Request, _ requestBody) (*http.Response, error) {
-		if req.URL.Path == "/v1/generation" {
+		if req.URL.Path == "/v1/generation/snapshot" {
 			return response(200, controlplane.GenerationDirectory{
 				Active:       &controlplane.GenerationRef{ID: "sensitive-provider-profile", Revision: 2},
 				AgentBridges: map[string]controlplane.GenerationProfile{"pi": {Endpoint: "https://example.com/?private=value"}},
@@ -484,7 +221,7 @@ func TestOnlineDoctorProcessingCLIGuidance(t *testing.T) {
 				return hosts
 			}
 			f.handler = func(req *http.Request, _ requestBody) (*http.Response, error) {
-				if req.URL.Path != "/v1/generation" {
+				if req.URL.Path != "/v1/generation/snapshot" {
 					return nil, nil
 				}
 				if tc.unavailable {
@@ -597,9 +334,9 @@ func TestOwnerRepairAndStop(t *testing.T) {
 	f.owner.State, f.owner.StaleVersionDetected = "stale_runtime", true
 	configBefore := readTestFile(t, f.config)
 	preparations := 0
-	f.r.PrepareRuntimeForUpgradeFn = func(env *bootstrap.Environment, _ context.Context, config string, assets fs.FS) (bootstrap.FirstRuntime, error) {
+	f.r.PrepareRuntimeForUpgradeFn = func(_ context.Context, config, executable string, assets fs.FS, opts bootstrap.EnvironmentOptions) (bootstrap.FirstRuntime, error) {
 		preparations++
-		if env.Options.ProtectedStore != f.store || config != f.config || assets == nil {
+		if opts.ProtectedStore != f.store || config != f.config || executable != f.r.Executable || assets == nil {
 			t.Fatal("upgrade preparation target mismatch")
 		}
 		return bootstrap.FirstRuntime{ConfigPath: f.config}, nil
@@ -886,7 +623,7 @@ func TestRepairPendingOperationsAndSetupIsolation(t *testing.T) {
 			dryCode := ExitActionRequired
 			if tc.code == ExitNeedsReview {
 				dryCode = ExitNeedsReview
-				f.command(ExitOK, "verify", "--stage", "setup", "--expect-zero-downloads", "--expect-runtime-current")
+				f.command(ExitOK, "verify", "--stage", "setup", "--expect-runtime-current")
 			}
 			dry := f.command(dryCode, "repair", "pending-ops", "--dry-run", "--operation-id", testOperation)
 			receipt := dry.Artifacts.ConnectionOperation
@@ -1010,7 +747,7 @@ func TestMalformedFirstInstallIdentityRemainsReadOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.command(ExitOK, "doctor")
-	f.command(ExitFatal, "install", "--apply", "--plan-digest", f.plan.Digest())
+	f.command(ExitFatal, "start", "--json")
 }
 
 func hasAction(e envelope, args ...string) bool {
@@ -1033,7 +770,7 @@ func TestUnavailableConnectionTargets(t *testing.T) {
 		f := newFixture(t)
 		f.row = row
 		f.handler = func(req *http.Request, _ requestBody) (*http.Response, error) {
-			if req.Method != http.MethodGet || !oneOf(req.URL.Path, "/v1/connections", "/v1/generation") {
+			if req.Method != http.MethodGet || !oneOf(req.URL.Path, "/v1/connections", "/v1/generation/snapshot") {
 				t.Fatalf("unavailable host triggered %s %s", req.Method, req.URL.Path)
 			}
 			return nil, nil
@@ -1288,103 +1025,11 @@ func assertRecoveredHookRepair(t *testing.T, e envelope) {
 	}
 }
 
-func TestVerifyZeroDownloadsChecksRetainedWorkerAndJournal(t *testing.T) {
+func TestRepairStaleDaemonPreservesConfigWhenLocalProbeFails(t *testing.T) {
 	t.Parallel()
-	f := newFixture(t)
-	f.r.InspectWorkerFn = bootstrap.InspectInstallWorker
-	args := []string{"verify", "--stage", "setup", "--expect-zero-downloads"}
-	f.command(ExitOK, args...)
-	statePath, err := bootstrap.WorkerStatePath(f.root)
-	if err != nil {
-		t.Fatal(err)
+	if runtime.GOOS != "darwin" {
+		t.Skip("local runtime is macOS only")
 	}
-	worker := bootstrap.InstallWorkerState{Schema: 1, OperationID: "first-install", State: "completed", BytesDone: 128}
-	writeJSON(t, statePath, worker)
-	f.command(ExitOK, args...)
-	checkBlocked := func() {
-		t.Helper()
-		e := f.command(ExitActionRequired, args...)
-		if !e.Components.Complete || !hasBlocker(e, "zero_downloads_not_satisfied") {
-			t.Fatalf("download evidence passed verification: %+v", e)
-		}
-	}
-	worker.NetworkBytesDownloaded = 1
-	writeJSON(t, statePath, worker)
-	checkBlocked()
-	worker.NetworkBytesDownloaded = 0
-	writeJSON(t, statePath, worker)
-	journalPath := filepath.Join(f.root, "installation", "installation.json")
-	for _, journal := range []bootstrap.Journal{
-		{Schema: 1, Steps: map[string]bootstrap.Step{}, Status: bootstrap.Installing},
-		{Schema: 1, Steps: map[string]bootstrap.Step{}, Status: bootstrap.Available, ActiveStep: "runtime"},
-	} {
-		writeJSON(t, journalPath, journal)
-		checkBlocked()
-	}
-	writeFile(t, journalPath, []byte("{"))
-	e := f.command(ExitNeedsReview, args...)
-	if !hasBlocker(e, "installation_journal_unreadable") {
-		t.Fatalf("unreadable journal did not fail closed: %+v", e)
-	}
-}
-
-func TestInstallApplySharesWaitDeadline(t *testing.T) {
-	t.Parallel()
-	for _, phase := range []string{"complete plan", "incomplete plan"} {
-		t.Run(phase, func(t *testing.T) {
-			t.Parallel()
-			synctest.Test(t, func(t *testing.T) {
-				f := newFixture(t)
-				f.owner = bootstrap.OwnerRuntimeStatus{State: "stopped"}
-				if phase == "incomplete plan" {
-					f.plan.Items[0].Observation.Status = bootstrap.Missing
-				}
-				var deadline time.Time
-				checkDeadline := func(ctx context.Context) {
-					t.Helper()
-					got, ok := ctx.Deadline()
-					if !ok || time.Until(got) > 2*time.Second {
-						t.Fatalf("caller exceeded --wait 2: %v", got)
-					}
-					if deadline.IsZero() {
-						deadline = got
-					} else if !got.Equal(deadline) {
-						t.Fatalf("deadline changed from %v to %v", deadline, got)
-					}
-				}
-				newEnv := f.r.NewEnvFn
-				f.r.NewEnvFn = func(ctx context.Context, assets fs.FS, opts bootstrap.EnvironmentOptions) (*bootstrap.Environment, error) {
-					checkDeadline(ctx)
-					return newEnv(ctx, assets, opts)
-				}
-				f.r.DetectPlanFn = func(_ *bootstrap.Environment, ctx context.Context) (bootstrap.Plan, error) {
-					checkDeadline(ctx)
-					return f.plan, nil
-				}
-				f.r.LaunchWorkerFn = func(ctx context.Context, _ string, _ []string, _ bootstrap.InstallWorkerConfig) (bootstrap.InstallWorkerState, error) {
-					checkDeadline(ctx)
-					<-ctx.Done()
-					return bootstrap.InstallWorkerState{}, ctx.Err()
-				}
-				e := f.command(ExitInProgressOrBusy, "install", "--apply", "--wait", "2", "--plan-digest", f.plan.Digest())
-				if !hasBlocker(e, "install_worker_active") || e.RetryAfterMS != retryMillis {
-					t.Fatalf("deadline did not return retry advice: %+v", e)
-				}
-			})
-		})
-	}
-}
-
-func TestRepairStaleDaemonPassesRealProtectedStoreCheckOffline(t *testing.T) {
-	t.Parallel()
-	const probeScript = "#!/bin/sh\n: > \"$(/usr/bin/dirname \"$0\")/runtime-probe-called\"\nexit 1\n"
-	warmDir := t.TempDir()
-	warmPython := filepath.Join(warmDir, "test-python")
-	writeFile(t, warmPython, []byte(probeScript))
-	if err := os.Chmod(warmPython, 0500); err != nil {
-		t.Fatal(err)
-	}
-	_ = exec.Command(warmPython).Run()
 	for _, setup := range []bool{true, false} {
 		name := "ready"
 		if setup {
@@ -1393,72 +1038,32 @@ func TestRepairStaleDaemonPassesRealProtectedStoreCheckOffline(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			f := newFixture(t)
-			f.bootstrapAssets = engine.BootstrapAssets
+			f.assets = memlane.RuntimeAssets
 			f.doc.First.Setup = setup
 			f.owner.State, f.owner.StaleVersionDetected = "stale_runtime", true
+			f.writeConfig()
+			before := readTestFile(t, f.config)
 			python := filepath.Join(f.root, "test-python")
 			probe := filepath.Join(f.root, "runtime-probe-called")
-			if err := os.MkdirAll(filepath.Dir(python), 0700); err != nil {
+			writeFile(t, python, []byte("#!/bin/sh\n: > \"$(/usr/bin/dirname \"$0\")/runtime-probe-called\"\nexit 1\n"))
+			if err := os.Chmod(python, 0700); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.Link(warmPython, python); err != nil {
-				writeFile(t, python, []byte(probeScript))
-				if err := os.Chmod(python, 0700); err != nil {
-					t.Fatal(err)
-				}
-			}
-			opts := bootstrap.EnvironmentOptions{Root: f.root, Python: python, UV: filepath.Join(f.root, "missing-uv")}
-			if err := bootstrap.SaveSelections(opts, f.config); err != nil {
+			if err := bootstrap.SaveSelections(bootstrap.EnvironmentOptions{Root: f.root, Python: python}, f.config); err != nil {
 				t.Fatal(err)
-			}
-			env, err := bootstrap.NewEnvironment(context.Background(), f.bootstrapAssets, opts)
-			if err != nil {
-				t.Fatal(err)
-			}
-			source, err := env.Requirement("cognee-source")
-			if err != nil {
-				t.Fatal(err)
-			}
-			f.doc.ServiceCommit = source.Version
-			f.writeConfig()
-			configBefore := readTestFile(t, f.config)
-			writeJSON(t, filepath.Join(f.store, "store-identity.json"), bootstrap.StoreReceipt{
-				Schema: 1, StoreID: f.doc.First.StoreID, OwnerID: "owner", KeyID: "key", SourceCommit: source.Version, StorageInitialized: true,
-			})
-			model, err := env.Requirement("embedding")
-			if err != nil {
-				t.Fatal(err)
-			}
-			writeJSON(t, filepath.Join(f.store, "first-install-input.json"), struct {
-				bootstrap.StoreIdentity
-				Root       string `json:"root"`
-				Source     string `json:"source"`
-				Archive    string `json:"archive"`
-				ModelCache string `json:"model_cache"`
-			}{StoreIdentity: bootstrap.StoreIdentity{Schema: 1, StoreID: f.doc.First.StoreID, SourceCommit: source.Version, ModelDigest: model.Digest},
-				Root: f.store, Source: source.Destination, Archive: filepath.Join(source.Destination, "service.tar.gz"), ModelCache: model.Destination})
-			writeFile(t, f.doc.OwnerTokenFile, []byte("test-owner-token-unused-by-probe"))
-			f.r.NewEnvFn = func(ctx context.Context, assets fs.FS, opts bootstrap.EnvironmentOptions) (*bootstrap.Environment, error) {
-				env, err := bootstrap.NewEnvironment(ctx, assets, opts)
-				if err == nil {
-					// The local probe deliberately fails after the real binding check.
-					env.Runtime.Native = nil
-				}
-				return env, err
 			}
 			f.r.RestartStaleOwnerFn = func(context.Context, bootstrap.FirstRuntime, string, fs.FS) error {
 				t.Fatal("incomplete offline components should prevent daemon restart")
 				return nil
 			}
-			f.r.PrepareRuntimeForUpgradeFn = (*bootstrap.Environment).PrepareFirstRuntimeForUpgrade
 			e := f.command(ExitFatal, "repair", "stale-daemon", "--apply", "--owner-fingerprint", testFingerprint)
 			if !hasBlocker(e, "runtime_preparation_failed") {
 				t.Fatalf("unexpected repair failure: %+v", e)
 			}
 			if _, err := os.Stat(probe); err != nil {
-				t.Fatalf("real upgrade preparation did not reach component probing after validating the existing store: %v", err)
+				t.Fatalf("upgrade preparation did not probe the configured interpreter: %v", err)
 			}
-			if !bytes.Equal(configBefore, readTestFile(t, f.config)) {
+			if !bytes.Equal(before, readTestFile(t, f.config)) {
 				t.Fatal("real upgrade preparation changed runtime.json")
 			}
 		})
@@ -1652,436 +1257,24 @@ func TestSingleConfirmationBlocksBaselineDrift(t *testing.T) {
 	}
 }
 
-func TestInstallReattachesWithApprovedDigestAfterPlanChanges(t *testing.T) {
+func TestRepairRespectsRuntimePreparationLocks(t *testing.T) {
 	t.Parallel()
-	f := newFixture(t)
-	f.plan.Items[0].Observation.Status = bootstrap.Missing
-	digest := f.plan.Digest()
-	f.plan.Items[0].Observation.Status = bootstrap.Available
-	if f.plan.Digest() == digest {
-		t.Fatal("fixture did not change the live plan")
-	}
-	f.workerActive = true
-	f.worker = bootstrap.InstallWorkerState{
-		State: "running", OperationID: "first-install", PlanDigest: digest, PID: 123, ConfigPath: f.config, StartRuntime: true,
-	}
-	f.r.LaunchWorkerFn = func(context.Context, string, []string, bootstrap.InstallWorkerConfig) (bootstrap.InstallWorkerState, error) {
-		t.Fatal("reattach launched a second worker")
-		return bootstrap.InstallWorkerState{}, nil
-	}
-	args := []string{"install", "--apply", "--plan-digest"}
-	f.command(ExitInProgressOrBusy, append(slices.Clone(args), digest, "--wait", "0")...)
-	e := f.command(ExitPreflightBlocked, append(slices.Clone(args), strings.Repeat("b", 64))...)
-	if !hasBlocker(e, "plan_digest_mismatch") {
-		t.Fatalf("wrong digest was not blocked: %+v", e)
-	}
-	f.worker.PlanDigest = ""
-	writeJSON(t, filepath.Join(f.root, "installation", "installation.json"), bootstrap.Journal{
-		Schema: 1, Steps: map[string]bootstrap.Step{}, ApprovedDigest: digest,
-	})
-	f.r.SleepFn = func(context.Context, time.Duration) error {
-		f.worker.State, f.workerActive = "completed", false
-		return nil
-	}
-	busy := f.command(ExitInProgressOrBusy, append(slices.Clone(args), digest, "--wait", "2")...)
-	if !hasBlocker(busy, "install_worker_active") || !f.workerActive {
-		t.Fatalf("worker without its own approved digest was attached: %+v", busy)
-	}
-	f.worker.PlanDigest = digest
-	f.command(ExitOK, append(slices.Clone(args), digest, "--wait", "2")...)
-}
-
-func TestFullInstallWorkerCompletionRequiresReadyDaemon(t *testing.T) {
-	t.Parallel()
-	for _, tc := range []struct {
-		name, state, phase, blocker string
-		locked, ready               bool
-		exit                        int
-	}{
-		{"stopped", "stopped", "", "daemon_stopped", false, false, ExitActionRequired},
-		{"not ready", "ready", "ready", "daemon_not_ready", true, false, ExitActionRequired},
-		{"starting state", "starting", "", "daemon_starting", false, false, ExitInProgressOrBusy},
-		{"starting owner phase", "ready", "starting", "daemon_starting", true, false, ExitInProgressOrBusy},
-		{"ready", "ready", "ready", "", true, true, ExitOK},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+	for _, cause := range []error{supervisor.ErrUpgradeLocked, supervisor.ErrOwnerBusy, supervisor.ErrOwnerLocked} {
+		t.Run(cause.Error(), func(t *testing.T) {
 			t.Parallel()
 			f := newFixture(t)
-			f.worker = bootstrap.InstallWorkerState{
-				State: "running", OperationID: "first-install", PlanDigest: f.plan.Digest(), PID: 123, ConfigPath: f.config, StartRuntime: true,
-			}
-			f.workerActive = true
-			f.owner = bootstrap.OwnerRuntimeStatus{State: tc.state, OwnerPhase: tc.phase, OwnerLocked: tc.locked}
-			f.r.FirstRuntimeReadyFn = func(context.Context, string) (bool, error) { return tc.ready, nil }
-			f.r.SleepFn = func(context.Context, time.Duration) error {
-				f.worker.State, f.workerActive = "completed", false
-				return nil
-			}
-			e := f.command(tc.exit, "install", "--apply", "--plan-digest", f.plan.Digest(), "--wait", "2")
-			if e.Components.WorkerActive || e.Components.Progress.State != "completed" ||
-				(tc.blocker != "" && !hasBlocker(e, tc.blocker)) {
-				t.Fatalf("wrong completed worker outcome: %+v", e)
-			}
-		})
-	}
-}
-
-func TestDoctorReportsWorkerTelemetryAndMatchesExactID(t *testing.T) {
-	t.Parallel()
-	f := newFixture(t)
-	f.worker = bootstrap.InstallWorkerState{
-		OperationID: "other-install", State: "running", Stage: "starting",
-		FallbackAttempt: 2, FallbackTotal: 3, NetworkBytesDownloaded: 128, RuntimeSyncRan: true,
-	}
-	f.workerActive = true
-	e := f.command(ExitInProgressOrBusy, "doctor", "--operation-id", f.worker.OperationID)
-	p := e.Components.Progress
-	if p == nil || p.Stage != "starting" || p.FallbackAttempt != 2 || p.FallbackTotal != 3 || p.NetworkBytesDownloaded != 128 || !p.RuntimeSyncRan {
-		t.Fatalf("worker telemetry was dropped: %+v", p)
-	}
-	f.worker.State, f.workerActive = "failed", false
-	e = f.command(ExitActionRequired, "doctor", "--operation-id", "first-install")
-	if e.OperationID == "first-install" || hasBlocker(e, "install_worker_failed") {
-		t.Fatalf("unrelated worker state matched requested ID: %+v", e)
-	}
-	e = f.command(ExitFatal, "doctor", "--operation-id", f.worker.OperationID)
-	if e.OperationID != f.worker.OperationID || !hasBlocker(e, "install_worker_failed") {
-		t.Fatalf("exact worker ID did not match: %+v", e)
-	}
-}
-
-func TestComponentInstallRejectsIncompatibleWorker(t *testing.T) {
-	t.Parallel()
-	for _, source := range []string{"inspect", "launch"} {
-		t.Run(source, func(t *testing.T) {
-			t.Parallel()
-			f := newFixture(t)
-			f.plan.Items = append(f.plan.Items, bootstrap.Item{
-				Requirement: bootstrap.Requirement{ID: "embedding"}, Observation: bootstrap.Observation{Status: bootstrap.Missing},
-			})
-			digest := f.plan.Digest()
-			other := bootstrap.InstallWorkerState{
-				State: "running", OperationID: "first-install", PID: 123, PlanDigest: digest,
-				ConfigPath: f.config, Components: []string{"python"},
-			}
-			if source == "inspect" {
-				f.worker, f.workerActive = other, true
-			}
-			inspections, launches := 0, 0
-			inspect := f.r.InspectWorkerFn
-			f.r.InspectWorkerFn = func(ctx context.Context, root string) (bootstrap.InstallWorkerState, bool, error) {
-				inspections++
-				return inspect(ctx, root)
-			}
-			f.r.LaunchWorkerFn = func(_ context.Context, _ string, _ []string, cfg bootstrap.InstallWorkerConfig) (bootstrap.InstallWorkerState, error) {
-				launches++
-				if !slices.Equal(cfg.Components, []string{"embedding"}) || cfg.StartRuntime || cfg.RuntimeHash != f.owner.RunningRuntimeHash {
-					t.Fatalf("unexpected component worker config: %+v", cfg)
-				}
-				return other, nil
-			}
-			e := f.command(ExitInProgressOrBusy, "install", "--apply", "--plan-digest", digest, "--component", "embedding", "--wait", "2")
-			wantLaunches := 0
-			if source == "launch" {
-				wantLaunches = 1
-			}
-			if inspections != 1 || launches != wantLaunches || !hasBlocker(e, "install_worker_active") {
-				t.Fatalf("incompatible worker was attached: inspections=%d launches=%d response=%+v", inspections, launches, e)
-			}
-		})
-	}
-}
-
-func TestComponentInstallWithCompletePlan(t *testing.T) {
-	t.Parallel()
-	f := newFixture(t)
-	f.plan.Items = append(f.plan.Items, bootstrap.Item{
-		Requirement: bootstrap.Requirement{ID: "python"}, Observation: bootstrap.Observation{Status: bootstrap.Available},
-	})
-	f.r.InspectOwnerStatusFn = func(context.Context, string, string, fs.FS) (bootstrap.OwnerRuntimeStatus, error) {
-		t.Fatal("component install checked daemon")
-		return bootstrap.OwnerRuntimeStatus{}, nil
-	}
-	f.r.LaunchWorkerFn = func(context.Context, string, []string, bootstrap.InstallWorkerConfig) (bootstrap.InstallWorkerState, error) {
-		t.Fatal("component install launched a worker")
-		return bootstrap.InstallWorkerState{}, nil
-	}
-	args := []string{"install", "--apply", "--plan-digest", f.plan.Digest(), "--component"}
-	f.command(ExitOK, append(slices.Clone(args), "python")...)
-	f.command(ExitOK, append(slices.Clone(args), "uv")...)
-	e := f.command(ExitPreflightBlocked, append(slices.Clone(args), "embedding")...)
-	if !hasBlocker(e, "component_absent_from_plan") {
-		t.Fatalf("missing component blocker: %+v", e)
-	}
-	f.plan.Items[0].Observation.Status = bootstrap.Missing
-	args[3] = f.plan.Digest()
-	e = f.command(ExitPreflightBlocked, append(slices.Clone(args), "uv")...)
-	if !hasBlocker(e, "component_absent_from_plan") {
-		t.Fatalf("missing uv blocker for incomplete runtime: %+v", e)
-	}
-}
-
-func TestComponentInstallReprobesCompletedWorker(t *testing.T) {
-	t.Parallel()
-	for _, tc := range []struct {
-		name   string
-		status bootstrap.Status
-		exit   int
-	}{
-		{"missing", bootstrap.Missing, ExitActionRequired},
-		{"available", bootstrap.Available, ExitOK},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			f := newFixture(t)
-			f.plan.Items = append(f.plan.Items, bootstrap.Item{
-				Requirement: bootstrap.Requirement{ID: "python"}, Observation: bootstrap.Observation{Status: bootstrap.Missing},
-			})
-			digest := f.plan.Digest()
-			f.worker = bootstrap.InstallWorkerState{
-				State: "running", OperationID: "first-install", PID: 123, PlanDigest: digest,
-				ConfigPath: f.config, Components: []string{"python"},
-			}
-			f.workerActive = true
-			f.r.SleepFn = func(context.Context, time.Duration) error {
-				f.worker.State, f.workerActive = "completed", false
-				f.plan.Items[1].Observation.Status = tc.status
-				return nil
-			}
-			// The installed runtime omits uv from the worker scope.
-			e := f.command(tc.exit, "install", "--apply", "--plan-digest", digest, "--component", "uv", "--component", "python", "--wait", "2")
-			if e.Components.Progress.State != "completed" || hasBlocker(e, "components_incomplete") != (tc.exit != ExitOK) {
-				t.Fatalf("unexpected outcome after worker completed: %+v", e)
-			}
-		})
-	}
-}
-
-func TestWorkerLockContentionExit(t *testing.T) {
-	t.Parallel()
-	for code, message := range map[string]string{
-		"upgrade_locked":        "运行环境升级正在进行中，请稍后重试。",
-		"owner_busy":            "后台服务锁正在被占用，请稍后重试。",
-		"install_worker_active": "另一项组件安装正在进行中，请稍后重试。",
-	} {
-		t.Run(code, func(t *testing.T) {
-			t.Parallel()
-			f := newFixture(t)
-			readyOwner := f.owner
-			f.row.Detected = false
-			f.owner = bootstrap.OwnerRuntimeStatus{State: "stopped"}
-			f.r.LaunchWorkerFn = func(_ context.Context, _ string, _ []string, cfg bootstrap.InstallWorkerConfig) (bootstrap.InstallWorkerState, error) {
-				f.worker = bootstrap.InstallWorkerState{State: "failed", ErrorCode: code, OperationID: cfg.OperationID}
-				return f.worker, nil
-			}
-			for _, args := range [][]string{
-				{"install", "--apply", "--plan-digest", f.plan.Digest()},
-				{"doctor", "--operation-id", "first-install"},
-			} {
-				e := f.command(ExitInProgressOrBusy, args...)
-				if e.RetryAfterMS != 10000 || len(e.Blockers) != 1 || !hasBlocker(e, code) ||
-					e.Components.Progress == nil || e.Components.Progress.ErrorCode != code || e.Components.Progress.SafeMessage != message ||
-					len(e.NextActions) != 2 || !hasAction(e, "install", "--plan", "--json") ||
-					!hasAction(e, "install", "--apply", "--plan-digest", f.plan.Digest(), "--json") {
-					t.Fatalf("worker lock did not return its retry receipt: %+v", e)
-				}
-			}
-			f.owner = readyOwner
-			e := f.command(ExitOK, "doctor", "--operation-id", "first-install")
-			if len(e.Blockers) != 0 || len(e.NextActions) != 0 || e.OperationID != "first-install" ||
-				e.Components.Progress == nil || e.Components.Progress.ErrorCode != code {
-				t.Fatalf("stale contention blocked ready runtime or lost the receipt: %+v", e)
-			}
-		})
-	}
-}
-
-func TestInspectWorkerPreservesTerminalSnapshotAtDeadline(t *testing.T) {
-	t.Parallel()
-	for _, state := range []bootstrap.InstallWorkerState{
-		{State: "completed", Stage: "ready"},
-		{State: "failed", Stage: "starting_runtime", ErrorCode: "install_worker_active"},
-	} {
-		t.Run(state.State, func(t *testing.T) {
-			t.Parallel()
-			ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
-			defer cancel()
-			s := session{ctx: ctx, envelope: &envelope{Command: "install"}, options: options{values: map[string]string{"apply": "true"}}}
-			s.InspectWorkerFn = func(context.Context, string) (bootstrap.InstallWorkerState, bool, error) {
-				return state, false, nil
-			}
-			s.DetectOrphansFn = func(context.Context, string) ([]int, error) { return nil, nil }
-			got, active, ok := s.inspectWorker()
-			if !ok || active || got.State != state.State || s.Components.Progress == nil ||
-				s.Components.Progress.State != state.State || len(s.Blockers) != 0 {
-				t.Fatalf("terminal receipt lost at deadline: %+v, active = %t, ok = %t, envelope = %+v", got, active, ok, s.envelope)
-			}
-		})
-	}
-}
-
-func TestInstallApplyRetriesDeadlineKilledWorkerProbes(t *testing.T) {
-	t.Parallel()
-	for _, mode := range []string{"active snapshot", "prior active snapshot", "orphan probe"} {
-		t.Run(mode, func(t *testing.T) {
-			t.Parallel()
-			synctest.Test(t, func(t *testing.T) {
-				f := newFixture(t)
-				f.owner = bootstrap.OwnerRuntimeStatus{State: "stopped"}
-				worker := bootstrap.InstallWorkerState{
-					OperationID: "first-install", ConfigPath: f.config, StartRuntime: true,
-					PlanDigest: f.plan.Digest(), State: "running", Stage: "starting_runtime",
-				}
-				wantActive, wantStage := true, worker.Stage
-				waitForDeadline := func(ctx context.Context) error {
-					if deadline, ok := ctx.Deadline(); !ok || !deadline.Equal(f.now.Add(time.Second)) {
-						t.Fatalf("probe deadline = %v, want --wait 1", deadline)
-					}
-					<-ctx.Done()
-					if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
-						t.Fatalf("probe context = %v", ctx.Err())
-					}
-					return errors.New("signal: killed")
-				}
-				if mode == "orphan probe" {
-					wantActive, wantStage = false, "ready"
-					f.worker = bootstrap.InstallWorkerState{State: "completed", Stage: wantStage}
-					f.r.DetectOrphansFn = func(ctx context.Context, _ string) ([]int, error) {
-						return nil, waitForDeadline(ctx)
-					}
-				} else {
-					calls := 0
-					f.r.InspectWorkerFn = func(ctx context.Context, _ string) (bootstrap.InstallWorkerState, bool, error) {
-						calls++
-						if mode == "prior active snapshot" {
-							if calls == 1 {
-								return worker, true, nil
-							}
-							return bootstrap.InstallWorkerState{}, false, waitForDeadline(ctx)
-						}
-						return worker, true, waitForDeadline(ctx)
-					}
-				}
-				e := f.command(ExitInProgressOrBusy, "install", "--apply", "--wait", "1", "--plan-digest", f.plan.Digest())
-				if len(e.Blockers) != 1 || e.Blockers[0].Code != "install_worker_active" || e.RetryAfterMS != 10000 ||
-					e.Components.WorkerActive != wantActive || e.Components.Progress == nil || e.Components.Progress.Stage != wantStage {
-					t.Fatalf("unexpected retry receipt: %+v", e)
-				}
-				if !strings.Contains(e.AgentGuidance, "On exit 20 follow next_actions after retry_after_ms") {
-					t.Fatalf("missing retry guidance: %q", e.AgentGuidance)
-				}
-			})
-		})
-	}
-}
-
-func TestInstallWorkerContentionOffersFreshPlanDigest(t *testing.T) {
-	t.Parallel()
-	f := newFixture(t)
-	f.owner = bootstrap.OwnerRuntimeStatus{State: "stopped"}
-	f.plan.Items[0].Observation.Status = bootstrap.Missing
-	before := f.plan.Digest()
-	f.r.LaunchWorkerFn = func(_ context.Context, _ string, _ []string, cfg bootstrap.InstallWorkerConfig) (bootstrap.InstallWorkerState, error) {
-		f.plan.Items[0].Observation.Status = bootstrap.Available
-		f.worker = bootstrap.InstallWorkerState{
-			State: "failed", Stage: "starting_runtime", ErrorCode: "install_worker_active", OperationID: cfg.OperationID,
-		}
-		return f.worker, nil
-	}
-	e := f.command(ExitInProgressOrBusy, "install", "--apply", "--plan-digest", before)
-	after := f.plan.Digest()
-	if before == after || e.Artifacts.PlanDigest != after || len(e.NextActions) != 2 ||
-		!hasAction(e, "install", "--apply", "--plan-digest", after, "--json") {
-		t.Fatalf("contention advice did not use the updated plan: %+v", e)
-	}
-
-	f.plan.Items[0].Observation.Status = bootstrap.Missing
-	e = f.command(ExitInProgressOrBusy, "doctor", "--operation-id", "first-install")
-	if len(e.NextActions) != 2 || !hasAction(e, "install", "--plan", "--json") ||
-		!hasAction(e, "install", "--apply", "--plan-digest", before, "--json") {
-		t.Fatalf("component and contention advice duplicated the install commands: %+v", e)
-	}
-}
-
-func TestInstallRuntimeRequiresAuthenticatedReadiness(t *testing.T) {
-	t.Parallel()
-	for _, path := range []string{"already ready", "detached start"} {
-		for _, tc := range []struct {
-			name, blocker     string
-			ready, graphStale bool
-			exit              int
-		}{
-			{"not authenticated", "daemon_not_ready", false, false, ExitActionRequired},
-			{"stale graph", "graph_assets_stale", true, true, ExitActionRequired},
-			{"authenticated", "", true, false, ExitOK},
-		} {
-			t.Run(path+"/"+tc.name, func(t *testing.T) {
-				t.Parallel()
-				f := newFixture(t)
-				if path == "detached start" {
-					f.owner.State, f.owner.OwnerLocked = "stopped", false
-				}
-				f.owner.GraphAssetsStale = tc.graphStale
-				starts, probes := 0, 0
-				f.r.LaunchWorkerFn = func(_ context.Context, _ string, _ []string, cfg bootstrap.InstallWorkerConfig) (bootstrap.InstallWorkerState, error) {
-					starts++
-					f.owner.State, f.owner.OwnerLocked = "ready", true
-					f.worker = bootstrap.InstallWorkerState{State: "completed", Stage: "ready", OperationID: cfg.OperationID}
-					return f.worker, nil
-				}
-				f.r.FirstRuntimeReadyFn = func(_ context.Context, config string) (bool, error) {
-					probes++
-					if config != f.config {
-						t.Fatalf("readiness probe used wrong config: %s", config)
-					}
-					return tc.ready, nil
-				}
-				e := f.command(tc.exit, "install", "--apply", "--plan-digest", f.plan.Digest())
-				if (tc.blocker != "" && !hasBlocker(e, tc.blocker)) || (starts == 1) != (path == "detached start") ||
-					(probes == 1) != !tc.graphStale {
-					t.Fatalf("wrong readiness checks: starts=%d probes=%d response=%+v", starts, probes, e)
-				}
-			})
-		}
-	}
-}
-
-func TestRuntimePreparationLockContention(t *testing.T) {
-	t.Parallel()
-	for _, tc := range []struct {
-		err                         error
-		installReason, repairReason string
-	}{
-		{bootstrap.ErrInstallWorkerBusy, "install_worker_active", "install_worker_active"},
-		{supervisor.ErrUpgradeLocked, "upgrade_locked", "owner_busy"},
-		{supervisor.ErrOwnerBusy, "owner_busy", "owner_busy"},
-		{supervisor.ErrOwnerLocked, "owner_busy", "owner_busy"},
-	} {
-		t.Run(tc.err.Error(), func(t *testing.T) {
-			t.Parallel()
-			f := newFixture(t)
-			check := func(reason string, args ...string) {
-				t.Helper()
-				e := f.command(ExitInProgressOrBusy, args...)
-				if e.RetryAfterMS != 10000 || !hasBlocker(e, reason) {
-					t.Fatalf("missing lock retry advice: %+v", e)
-				}
-			}
-			prepare := func(*bootstrap.Environment, context.Context, string, fs.FS) (bootstrap.FirstRuntime, error) {
-				return bootstrap.FirstRuntime{}, tc.err
-			}
-			f.owner.State, f.owner.OwnerLocked = "stopped", false
-			f.r.LaunchWorkerFn = func(context.Context, string, []string, bootstrap.InstallWorkerConfig) (bootstrap.InstallWorkerState, error) {
-				return bootstrap.InstallWorkerState{}, tc.err
-			}
-			check(tc.installReason, "install", "--apply", "--plan-digest", f.plan.Digest())
 			f.owner.State, f.owner.StaleVersionDetected = "stale_runtime", true
-			f.r.PrepareRuntimeForUpgradeFn = prepare
+			f.r.PrepareRuntimeForUpgradeFn = func(context.Context, string, string, fs.FS, bootstrap.EnvironmentOptions) (bootstrap.FirstRuntime, error) {
+				return bootstrap.FirstRuntime{}, cause
+			}
 			f.r.RestartStaleOwnerFn = func(context.Context, bootstrap.FirstRuntime, string, fs.FS) error {
 				t.Fatal("attempted restart after lock contention")
 				return nil
 			}
-			check(tc.repairReason, "repair", "stale-daemon", "--apply", "--owner-fingerprint", testFingerprint)
+			e := f.command(ExitInProgressOrBusy, "repair", "stale-daemon", "--apply", "--owner-fingerprint", testFingerprint)
+			if e.RetryAfterMS != 10000 || !hasBlocker(e, "owner_busy") {
+				t.Fatalf("missing lock retry advice: %+v", e)
+			}
 		})
 	}
 }
@@ -2179,90 +1372,7 @@ func TestHealthyConnectionValidatesExplicitReviewedSHA(t *testing.T) {
 	}
 }
 
-func TestVerifyZeroDownloadsUsesCurrentGenerationEvidence(t *testing.T) {
-	t.Parallel()
-	for _, tc := range []struct {
-		name, runtime string
-		bytes         int64
-		sync, zero    bool
-		exit          int
-	}{
-		{"historical downloads accepted", "historical", 4096, true, true, ExitOK},
-		{"upgrade downloaded", "historical", 4096, true, false, ExitActionRequired},
-		{"current bytes", "current", 1, false, true, ExitActionRequired},
-		{"current sync", "current", 0, true, true, ExitActionRequired},
-		{"legacy bytes", "", 1, false, true, ExitActionRequired},
-		{"legacy sync", "", 0, true, true, ExitActionRequired},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			f := newFixture(t)
-			bundled := f.owner.RunningRuntimeHash
-			hash := map[string]string{"historical": "1111111111111111", "current": bundled}[tc.runtime]
-			f.worker = bootstrap.InstallWorkerState{
-				State: "completed", RuntimeHash: hash, NetworkBytesDownloaded: tc.bytes, RuntimeSyncRan: tc.sync,
-			}
-			f.owner.UpgradeReceipt = &bootstrap.RuntimeUpgradeReceipt{
-				Schema: 1, StoreID: f.doc.First.StoreID, ToRuntimeHash: bundled, OwnerFingerprint: testFingerprint, ZeroDownloads: tc.zero,
-			}
-			inspections := 0
-			inspect := f.r.InspectOwnerStatusFn
-			f.r.InspectOwnerStatusFn = func(ctx context.Context, config, root string, assets fs.FS) (bootstrap.OwnerRuntimeStatus, error) {
-				inspections++
-				return inspect(ctx, config, root, assets)
-			}
-			for _, args := range [][]string{
-				{"verify", "--stage", "setup", "--expect-zero-downloads"},
-				{"verify", "--expect-zero-downloads"},
-			} {
-				inspections = 0
-				e := f.command(tc.exit, args...)
-				if inspections != 1 || hasBlocker(e, "zero_downloads_not_satisfied") != (tc.exit != ExitOK) {
-					t.Fatalf("zero-download verification %v inspections=%d response=%+v", args, inspections, e)
-				}
-			}
-		})
-	}
-}
-
-func TestVerifyComponentsReadsUpgradeReceiptFromDisk(t *testing.T) {
-	t.Parallel()
-	f := newFixture(t)
-	bundled := f.owner.RunningRuntimeHash
-	f.worker = bootstrap.InstallWorkerState{
-		State: "completed", RuntimeHash: "1111111111111111", NetworkBytesDownloaded: 4096, RuntimeSyncRan: true,
-	}
-	f.r.InspectOwnerStatusFn = func(context.Context, string, string, fs.FS) (bootstrap.OwnerRuntimeStatus, error) {
-		t.Fatal("component verification inspected daemon")
-		return bootstrap.OwnerRuntimeStatus{}, nil
-	}
-	path, err := bootstrap.RuntimeUpgradeReceiptPath(f.root, f.config)
-	if err != nil {
-		t.Fatal(err)
-	}
-	receipt := bootstrap.RuntimeUpgradeReceipt{
-		Schema: 1, StoreID: f.doc.First.StoreID, ToRuntimeHash: bundled, OwnerFingerprint: testFingerprint, ZeroDownloads: true,
-	}
-	args := []string{"verify", "--stage", "components", "--expect-zero-downloads"}
-	writeJSON(t, path, receipt)
-	f.command(ExitOK, args...)
-	receipt.ZeroDownloads = false
-	writeJSON(t, path, receipt)
-	e := f.command(ExitActionRequired, args...)
-	if !hasBlocker(e, "zero_downloads_not_satisfied") {
-		t.Fatalf("missing blocker for upgrade downloads: %+v", e)
-	}
-	receipt.StoreID = "other-store"
-	writeJSON(t, path, receipt)
-	f.command(ExitOK, args...)
-	writeFile(t, path, []byte("{"))
-	e = f.command(ExitNeedsReview, args...)
-	if !hasBlocker(e, "upgrade_receipt_unreadable") {
-		t.Fatalf("unreadable upgrade receipt did not fail closed: %+v", e)
-	}
-}
-
-func TestCorruptUpgradeReceiptOnlyBlocksZeroDownloadVerification(t *testing.T) {
+func TestCorruptUpgradeReceiptDoesNotHideOwnerStatus(t *testing.T) {
 	t.Parallel()
 	for _, mode := range []string{"fixture", "real inspector"} {
 		t.Run(mode, func(t *testing.T) {
@@ -2276,6 +1386,7 @@ func TestCorruptUpgradeReceiptOnlyBlocksZeroDownloadVerification(t *testing.T) {
 			writeFile(t, receiptPath, corrupt)
 			f.owner.UpgradeReceiptError = "fixture-receipt-canary"
 			if mode == "real inspector" {
+				f.owner.State = "stopped"
 				f.r.InspectOwnerStatusFn = bootstrap.InspectOwnerRuntimeStatus
 				for _, tc := range []struct {
 					args []string
@@ -2291,17 +1402,6 @@ func TestCorruptUpgradeReceiptOnlyBlocksZeroDownloadVerification(t *testing.T) {
 					}
 				}
 			}
-			for _, args := range [][]string{
-				{"verify", "--stage", "setup", "--expect-zero-downloads"},
-				{"verify", "--expect-zero-downloads"},
-				{"verify", "--stage", "components", "--expect-zero-downloads"},
-			} {
-				e := f.command(ExitNeedsReview, args...)
-				if !hasBlocker(e, "upgrade_receipt_unreadable") {
-					t.Fatalf("%v did not reject unreadable evidence: %+v", args, e)
-				}
-			}
-
 			t.Run("live owner", func(t *testing.T) {
 				f.t = t
 				const oldHash = "1111111111111111"
@@ -2372,7 +1472,7 @@ func TestOptionCHostConfiguration(t *testing.T) {
 			}
 			f.handler = func(req *http.Request, _ requestBody) (*http.Response, error) {
 				switch req.URL.Path {
-				case "/api/generation":
+				case "/api/generation/snapshot":
 					return response(200, map[string]any{"state": map[string]int{"active_revision": 1}})
 				case "/api/agents":
 					return response(200, map[string]any{"registered_agents": []any{}})
@@ -2535,7 +1635,16 @@ func TestOptionCHostConfiguration(t *testing.T) {
 				}
 			}
 			f.command(ExitOK, append(slices.Clone(args), "--dry-run")...)
-			f.command(ExitOK, "verify", "--stage", "connection", "--agent", kind)
+			verify := []string{"verify", "--stage", "connection", "--agent", kind}
+			sum := sha256.Sum256([]byte(profile))
+			f.row = controlplane.AgentConnection{Kind: kind, ID: kind + "-" + hex.EncodeToString(sum[:12]), Profile: profile,
+				AgentRegistered: true, Detected: true, Status: "configured_pending_new_session", Capture: &controlplane.AgentCaptureState{State: "waiting_session"}}
+			f.command(ExitHumanRequired, verify...)
+			f.row.Capture.State = "healthy"
+			out := f.command(ExitOK, verify...)
+			if len(out.Connections.Hosts) != 1 || out.Connections.Hosts[0].Status != "connected" {
+				t.Fatal("healthy capture missing from connection result")
+			}
 		})
 	}
 }
@@ -2673,7 +1782,7 @@ func TestHookTrustDetectionInDoctorVerifyAndConnect(t *testing.T) {
 			}
 			lf.handler = func(req *http.Request, _ requestBody) (*http.Response, error) {
 				switch req.URL.Path {
-				case "/api/generation":
+				case "/api/generation/snapshot":
 					return response(200, map[string]any{"state": map[string]int{"active_revision": 1}})
 				case "/api/agents":
 					return response(200, map[string]any{"registered_agents": []any{}})
@@ -2702,7 +1811,7 @@ func TestHookTrustDetectionInDoctorVerifyAndConnect(t *testing.T) {
 			// After user trusts hooks in CLI, both doctor and verify turn green.
 			writeResp("trusted")
 			lf.command(ExitOK, "doctor", "--agent", kind)
-			lf.command(ExitOK, "verify", "--stage", "connection", "--agent", kind)
+			lf.command(ExitHumanRequired, "verify", "--stage", "connection", "--agent", kind)
 		})
 	}
 }
@@ -2773,7 +1882,7 @@ func TestDoctorHookTrustSkipsControlCoveredThirdPartyAndProbesConcurrently(t *te
 		}
 		lf.r.ScanConflictsFn = cleanConflicts
 		lf.handler = func(req *http.Request, _ requestBody) (*http.Response, error) {
-			if req.URL.Path == "/api/generation" {
+			if req.URL.Path == "/api/generation/snapshot" {
 				return response(200, map[string]any{"state": map[string]int{"active_revision": 1}})
 			}
 			return nil, nil
@@ -2821,7 +1930,7 @@ func TestDoctorHookTrustSkipsControlCoveredThirdPartyAndProbesConcurrently(t *te
 		}
 		lf.r.ScanConflictsFn = cleanConflicts
 		lf.handler = func(req *http.Request, _ requestBody) (*http.Response, error) {
-			if req.URL.Path == "/api/generation" {
+			if req.URL.Path == "/api/generation/snapshot" {
 				return response(200, map[string]any{"state": map[string]int{"active_revision": 1}})
 			}
 			return nil, nil

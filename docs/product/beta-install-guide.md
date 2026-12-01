@@ -3,7 +3,7 @@
 ## 1. 运行环境与要求
 
 - **芯片与系统**为 Apple Silicon（`arm64`，M1/M2/M3/M4/M5 系列 Mac）和 **macOS 26 及以上**。本内测版不提供 Intel（`amd64`）包。
-- **磁盘空间**方面，首次准备需要约 **4–6 GiB**，用于隔离安装 Python 3.12、记忆引擎运行库（含 Cognee、LanceDB、Ladybug、`fastembed` / `onnxruntime` 等）及本地向量模型 `BAAI/bge-small-zh-v1.5`。
+- 当前开发版的终端入口使用 uv 和用户默认的 Python 环境。Cognee 1.6.7 声明支持 Python 3.10–3.14。已有健康服务直接复用。
 
 ## 2. 安装 Memlane
 
@@ -24,30 +24,20 @@
 xattr -dr com.apple.quarantine /Applications/Memlane.app
 ```
 
-## 4. 首次启动与下载来源说明
+## 4. 当前开发版首次启动
 
-以下步骤对应当前开发版的四步向导。
+打开 Memlane，在「安装本地记忆服务」页选择一种方式。
 
-1. 首次运行引导支持在**「国内镜像源」**（默认，优先走清华 PyPI / 阿里云 npmmirror / 中科大 / ModelScope / GitHub 加速节点）与**「国外官方源」**之间切换，并自动读取 macOS 系统代理配置（`scutil --proxy`）与标准代理环境变量；**无论选用哪个下载源，均强制校验固定 SHA256 摘要，不降低任何安全基线**。
-2. 在欢迎页点击**「开始设置」**，选择要从哪些 Agent 采集对话。若选择**「跳过接入，继续准备环境」**，服务就绪后将直接进入记忆提炼，仍可返回选择。你也可以点**「让 Agent 代我安装」**，把指令复制给已检测到的 Agent。
-3. 在**「准备环境」**查看可复用的组件和待下载量。点**「下载并安装」**确认安装清单中的组件，组件齐全时点**「启动服务并继续」**。记忆库和语义搜索模型保存在这台 Mac 上。
-4. 镜像暂时不可用时可改用官方源重试。你也可以展开**「技术清单」**复制安装命令，执行后回到 Memlane 重新检测。应用会复用通过校验的组件。安装失败时，展开**「安装日志」**查看进度和脱敏错误。
-5. 在**「接入」**核对将要修改的宿主配置文件，点**「全部接入」**确认，或点**「稍后接入」**继续配置提炼。状态为「待新会话」时，重新启动对应 Agent，在项目里新建会话并发一条消息。收到回执后，界面显示「已收到新会话」。
-6. 在**「用哪个模型提炼记忆？」**选择模型。选择本机 Agent 时，优先推荐刚才勾选且有可用模型的 CLI，你可以手动改选，并在按钮旁核对这次使用的账号来源和模型。提炼时，会话和工具记录会交给该 Agent 配置的模型服务，使用当前账号的额度。选择远程 API 时，用于提炼的对话和工具记录会发送到你配置的服务，该服务可能计费。本机 Ollama 直接接收提炼请求，无需 API Key。也可以点**「稍后配置，先进入 Memlane」**，之后在设置中启用提炼。
-7. 点**「验证并启用」**向所选模型发送测试请求。成功后显示**「记忆提炼已启用」**。点**「进入 Memlane」**后，可以在总览继续查看首条记忆的进展。尚未接入时可接入第一个 Agent；接入后，在项目的新会话里发一条消息。总览会显示这条会话正在等待提炼、正在提炼或已生成记忆。完成提炼后，点**「查看记忆」**或**「查看来源会话」**读回结果。
+1. **复制命令，在终端安装**。在已配置的默认 Python 环境中运行 `uv pip install "cognee==1.6.7"`。uv 会安装 Ladybug、LanceDB 等依赖。固定版源码归档和中文向量模型随 App 交付。
+2. **让你的 Agent 帮忙安装**。展开后复制完整提示词给能操作这台 Mac 的 Agent。它会检查现有服务和依赖，需要变更时先列出项目，再按你的选择连接宿主、验证提炼模型。
 
-### 4.4 让本机 Coding Agent 帮你自动安装或排障（零 Skill）
+完成后回到 Memlane。网关和记忆引擎都健康时，首页显示「本地记忆服务已就绪」。已停止的服务也可以从这里启动。已有安装会沿用原库。
 
-`Memlane.app` 内置 Setup CLI（`/Applications/Memlane.app/Contents/MacOS/Memlane <subcmd> --json`），可以先只读检查，再预览并确认改动。把应用拖入「应用程序」并按 §2–§3 完成 macOS 放行后，选择下方对应的模板，粘贴给能在本机执行终端命令的 Coding Agent，例如 TRAE CN、Codex、Claude Code、Antigravity、Cursor 或 pi。无需安装 Skill。
+- **连接 Agent**。选择需要采集的宿主。已有正确 Hook 可直接复用。若宿主提示信任 Hook 或开启新会话，按提示操作，收到采集回执后即可确认连接。
+- **配置记忆提炼**。本机 Agent 使用当前账号的额度；远程 API 可能计费；本机 Ollama 使用本机算力。验证所选模型成功后再启用，也可选择「稍后配置，先进入 Memlane」。
+- **查看进度**。进入 Memlane 后，在已接入宿主的新会话中发一条消息，可在总览查看采集和提炼进展。
 
-**模板 A · 全新安装与首次配置**
-
-```text
-帮我完成本机 Memlane 的首次安装与配置（无需安装 Skill）：
-1. 先只读运行：/Applications/Memlane.app/Contents/MacOS/Memlane doctor --json
-2. 按 next_actions 顺序推进：所有 requires=explicit_confirmation 的 --apply 操作，先给我看 --plan / --dry-run 预览并等我确认；若返回退出码 20，按 retry_after_ms 用 doctor --operation-id <id> --json 轮询进度直到完成。
-3. 严禁读取或输出任何 token/密钥/.local/聊天内容，严禁执行 xattr 或手动修改 hooks.json/Cognee 源码。若返回退出码 11 或同一问题重试 3 次仍失败，立刻停止并把 human_steps 交给我。
-```
+### 使用 Agent 排查已有安装
 
 **模板 B · 旧版升级、残留清理与卡死自救**
 
@@ -61,7 +51,7 @@ xattr -dr com.apple.quarantine /Applications/Memlane.app
 执行步骤：
 1. 先只读运行：/Applications/Memlane.app/Contents/MacOS/Memlane doctor --json
 2. 严格按 blockers 与 next_actions 顺序，先运行对应 repair（如 repair upgrade / repair stale-daemon / repair trae-hooks）与 connect 的 --dry-run --json 给我确认（保留原记忆库、已下载组件和未知回执，严禁手工 rm、不手工改文件、不读凭据）；经我确认后带对应 reviewed-sha / owner-fingerprint 执行 --apply。
-3. 完成后运行 /Applications/Memlane.app/Contents/MacOS/Memlane verify --stage setup --expect-zero-downloads --expect-runtime-current --json 复验；若返回退出码 11 或 40（需人工核对）或重试 3 次失败，立刻停止并把 human_steps 交给我处理。
+3. 完成后运行 /Applications/Memlane.app/Contents/MacOS/Memlane verify --stage setup --expect-runtime-current --json 复验；若返回退出码 11 或 40（需人工核对）或重试 3 次失败，立刻停止并把 human_steps 交给我处理。
 ```
 
 **模板 C · Agent 连接 / 自动采集排障**
@@ -95,8 +85,7 @@ xattr -dr com.apple.quarantine /Applications/Memlane.app
 ## 6. 内测已知限制
 
 1. **登录时静默启动限制**：因未做 Developer ID 签名与 Apple 公证，macOS `SMAppService` 的“登录时静默启动”开关可能被系统权限拒绝；拒绝时桌面端会自动回滚开关状态并提示原因，不影响手动启动与关闭窗口时后台保活。
-2. **第三方反代波动**：`cognee` 与 `cognee-integrations` 源码在国内源默认经第三方公益反代拉取；如遇波动，可切换为「国外官方源」或在界面复制对应 `curl` 命令手动下载至目标路径后点击「重新检测」。
-3. **不提供自动应用内更新**：内测版仅提供手动检查与跳转 GitHub Releases 下载新安装包，更新前请先彻底退出旧版 Memlane。
+2. **不提供自动应用内更新**：内测版仅提供手动检查与跳转 GitHub Releases 下载新安装包，更新前请先彻底退出旧版 Memlane。
 
 ## 7. 安全卸载
 
@@ -109,7 +98,7 @@ xattr -dr com.apple.quarantine /Applications/Memlane.app
 | 类别 | 包含内容 | 默认路径 | 卸载说明 |
 | --- | --- | --- | --- |
 | **桌面应用与登录项** | `Memlane.app`、macOS 登录项（`SMAppService`）与旧版 LaunchAgent | `/Applications/Memlane.app`、`~/Library/LaunchAgents/io.github.zwhu.memlane.plist`（及旧版 `com.memlane.desktop.plist`） | 退出后可单独移除桌面应用；在 macOS 设置核对登录项 |
-| **记忆引擎与运行依赖** | 官方 **Cognee**（`1.6.7`）源码与运行包、**LanceDB**（`0.39.0`）、**Ladybug**（`0.19.0`，含 `kuzu` 兼容层）、`fastembed` / `onnxruntime`、本地向量模型 `BAAI/bge-small-zh-v1.5`、独立 OpenSSL（`3.5.9`）、隔离安装的 Python 3.12 / `uv` 与 Agent 插件 | `~/Library/Application Support/Memlane/components/`（`cognee-*`、`runtime-*`、`embedding-*`、`python-*`、`uv-*`、`plugin-integrations-*`、`installation/`） | 卸载宿主接入时保留这些组件 |
+| **记忆引擎与运行依赖** | Cognee 1.6.7 与上游 Python 依赖、随包源码和中文向量模型 | Python 包位于安装时使用的默认环境；首启资源使用 `~/Library/Application Support/Memlane/components/`。旧安装按原配置定位 | 卸载宿主接入时保留运行依赖 |
 | **宿主 Agent 接入项** | Codex、Antigravity、pi、TraeX、TRAE IDE 中的 Memlane 插件/Hook 配置及插件运行态缓冲 | `~/.codex/`、`~/.gemini/config/`、`~/.pi/agent/extensions/memlane-cognee`、`~/.traecli/`、`~/.trae/`、`~/.trae-cn/hooks.json`、`~/.cognee-plugin/` 中 Memlane 条目 | 运行 `--apply` **仅移除 Memlane 条目并生成时间戳备份**，不删除其他插件或 MCP 配置 |
 | **个人记忆库与运行配置** | **Cognee** 关系库（`cognee_db` / `cache.db`）、**LanceDB** 向量库（`cognee.lancedb`）、**Ladybug** 图数据库（`cognee_graph_kuzu`）及其隔离的 JSON 扩展（`home/.lbdb/`）、外置状态库与 `runtime.json` | 新装库位于 `~/.memlane/library/`，旧安装保留原库位置。默认运行配置为 `~/Library/Application Support/Memlane/runtime.json` | 当前程序的 `setup uninstall --dry-run --json` 显示保留的库路径。重装恢复须同时保留库和运行配置 |
 

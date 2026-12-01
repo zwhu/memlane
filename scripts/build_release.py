@@ -21,6 +21,8 @@ import sys
 import tempfile
 import time
 
+from urllib.request import urlopen
+
 ROOT = Path(__file__).resolve().parents[1]
 REQUIRED_GRAPH_DIST_FILES = (
     'index.html', 'app.js', 'app.css', 'host.css', 'app.js.LEGAL.txt',
@@ -33,17 +35,6 @@ REQUIRED_GRAPH_FILES = (
 CHUNK_SIZE = 1 << 20
 REQUIRED_LICENSE_FILES = ('LICENSE', 'NOTICE', 'THIRD_PARTY_LICENSES.md')
 SECRET_MARKERS = ('sk-', 'Bearer ', 'X-Api-Key', 'management.token', 'owner.token', '.local/')
-# Fixed CLI guidance mentions the private path marker without disclosing a real path.
-GUIDANCE = (
-    'Execute read-only checks first. Show preview and ask user confirmation before any '
-    'requires=explicit_confirmation action. Never read or print tokens, API keys, .local/ '
-    'paths, hooks.json raw contents, or memory data; never run xattr or edit host config files '
-    'directly. On exit 20 follow next_actions after retry_after_ms (poll doctor --operation-id '
-    'while active; retry install after confirmation on lock contention). Stop after 3 retries '
-    '(4th failure). On exit 11 hand human_steps to user.'
-)
-
-
 def json_object(raw):
     def unique_object(pairs):
         result = {}
@@ -68,11 +59,7 @@ def json_object(raw):
 SECRET_PREFIX = re.compile(r'(?<![A-Za-z0-9_])sk-', re.IGNORECASE)
 
 def check_output_privacy(raw, payload, extra_markers=()):
-    public = payload.copy()
-    if public.get('agent_guidance') == GUIDANCE:
-        public.pop('agent_guidance')
-        raw = raw.replace(json.dumps(GUIDANCE), '""', 1)
-    for output in (raw, json.dumps(public, ensure_ascii=False)):
+    for output in (raw, json.dumps(payload, ensure_ascii=False)):
         if SECRET_PREFIX.search(output) or any(
                 marker and marker.casefold() in output.casefold()
                 for marker in (*SECRET_MARKERS[1:], *extra_markers)):
@@ -192,6 +179,52 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: fh.read(CHUNK_SIZE), b''):
             h.update(chunk)
     return h.hexdigest()
+
+def _onboarding_files(root):
+    manifests = root / 'engine'
+    service = json.loads((manifests / 'coding-memory-components.json').read_text())['service']
+    yield (Path('service.tar.gz'), service['archive_sha256'], service['archive_url'],
+           root / '.cache/coding-memory-components' / (service['commit'] + '.tar.gz'))
+    model = json.loads((manifests / 'embedding-components.json').read_text())
+    for repo in model['repositories']:
+        snapshot = Path('hub') / ('models--' + repo['repo'].replace('/', '--')) / 'snapshots' / repo['revision']
+        for entry in repo['files']:
+            path = snapshot / entry['name']
+            yield (Path('models') / path, entry['sha256'], entry['url'],
+                   root / '.local/daily/components/cognee-bge-zh/1.5' / path)
+
+
+def verify_onboarding_assets(root, destination):
+    for relative, digest, _, _ in _onboarding_files(root):
+        asset = destination / relative
+        if not valid_asset(asset) or sha256_file(asset) != digest:
+            raise ValueError(f'Missing or corrupt onboarding resource: {relative}')
+
+
+def stage_onboarding_assets(root, destination):
+    """Only the release builder fetches assets. Copy just the pinned files into the app."""
+    cache = root / '.cache/onboarding-assets'
+    for relative, digest, url, local in _onboarding_files(root):
+        target = destination / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        cached = cache / digest
+        source = next((path for path in (cached, local) if path.is_file() and sha256_file(path) == digest), None)
+        if source is None:
+            cache.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=cache, delete=False) as tmp:
+                temp_path = Path(tmp.name)
+            try:
+                with urlopen(url, timeout=120) as response, temp_path.open('wb') as output:
+                    shutil.copyfileobj(response, output)
+                if sha256_file(temp_path) != digest:
+                    raise ValueError(f'Bad release resource digest: {relative}')
+                os.replace(temp_path, cached)
+            finally:
+                temp_path.unlink(missing_ok=True)
+            source = cached
+        shutil.copyfile(source, target)
+    verify_onboarding_assets(root, destination)
+
 
 def verify_info_plist(app_path: Path, expected_version: str, expected_min_macos: str) -> dict[str, str]:
     plist_path = app_path / 'Contents' / 'Info.plist'
@@ -370,11 +403,19 @@ def _execute_build(
                        planned_checksums=str(platform_dir / 'SHA256SUMS.txt'))
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    proc = subprocess.run(cmd, cwd=build_root, check=False)
+    # MyGo copies resources/ into the bundle before signing and DMG creation.
+    staged = build_root / 'resources' / 'onboarding'
+    staged.mkdir(parents=True, exist_ok=False)
+    try:
+        stage_onboarding_assets(build_root, staged)
+        proc = subprocess.run(cmd, cwd=build_root, check=False)
+    finally:
+        shutil.rmtree(staged)
     if proc.returncode != 0:
         return proc.returncode, dict(receipt, status='build_failed', returncode=proc.returncode, command=cmd)
     plist_info = verify_info_plist(app_path, manifest['version'], manifest['minimum_system_version'])
     bundled_licenses = verify_bundled_licenses(app_path, build_root)
+    verify_onboarding_assets(build_root, app_path / 'Contents/Resources/onboarding')
 
     verify_command(['codesign', '--verify', '--deep', '--strict', str(app_path)])
     executable_name = plist_info['executable']

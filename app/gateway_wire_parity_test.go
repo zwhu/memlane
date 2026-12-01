@@ -26,6 +26,7 @@ import (
 	"github.com/zwhu/memlane/core/engine"
 	"github.com/zwhu/memlane/core/gateway"
 	"github.com/zwhu/memlane/core/gateway/completion"
+	"github.com/zwhu/memlane/core/hooks"
 	"github.com/zwhu/memlane/core/profiles"
 	"github.com/zwhu/memlane/kit/agents"
 )
@@ -1254,16 +1255,15 @@ func TestGatewayWireParityGenerationBridgesAndConnections(t *testing.T) {
 	check(os.WriteFile(filepath.Join(traeApp, "Contents", "Info.plist"), []byte(plist), 0o600))
 
 	files := map[string]string{
-		filepath.Join(home, ".codex", "auth.json"):                                               `{"token":"wire-codex-secret-never-leak"}`,
-		filepath.Join(home, ".codex", "config.toml"):                                             "model = \"gpt-5.4\"\nmodel_reasoning_effort = \"high\"\nservice_tier = \"fast\"\n",
-		filepath.Join(home, ".codex", "hooks.json"):                                              `{"hooks":{"Stop":[{"_memlane_managed":"memlane-hook","hooks":[{"type":"command","command":"/bin/memlane hook codex Stop --gateway-url http://127.0.0.1:18174 --key-file /tmp/k","_memlane_managed":"memlane-hook"}]}]}}`,
-		filepath.Join(home, ".pi", "agent", "auth.json"):                                         `{"token":"wire-pi-secret-never-leak"}`,
-		filepath.Join(home, ".pi", "agent", "settings.json"):                                     `{"defaultProvider":"deepseek","defaultModel":"deepseek-reasoner","defaultThinkingLevel":"medium"}`,
-		filepath.Join(home, ".pi", "agent", "extensions", "memlane-cognee", "host-binding.json"): `{"managed_by":"memlane","gateway_url":"http://127.0.0.1:18174","token_file":"/tmp/k"}`,
-		filepath.Join(home, ".trae", "cli", "auth.json"):                                         `{"token":"wire-traex-secret-never-leak"}`,
-		filepath.Join(home, ".trae", "traecli.toml"):                                             "model = \"doubao-seed-code\"\n",
-		filepath.Join(home, ".trae-cn", "hooks.json"):                                            `{"version":1,"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"python3 '/home/.trae/managed-marketplaces/trae_ide-0123456789abcdef01234567/0123456789abcdef0123/plugins/cognee/scripts/trae_ide_hook.py' UserPromptSubmit"}]}]}}`,
-		filepath.Join(home, ".gemini", "antigravity-cli", "settings.json"):                       `{"model":"gemini-2.5-pro"}`,
+		filepath.Join(home, ".codex", "auth.json"):                         `{"token":"wire-codex-secret-never-leak"}`,
+		filepath.Join(home, ".codex", "config.toml"):                       "model = \"gpt-5.4\"\nmodel_reasoning_effort = \"high\"\nservice_tier = \"fast\"\n",
+		filepath.Join(home, ".codex", "hooks.json"):                        `{"hooks":{"Stop":[{"_memlane_managed":"memlane-hook","hooks":[{"type":"command","command":"/bin/memlane hook codex Stop --gateway-url http://127.0.0.1:18174 --key-file /tmp/k","_memlane_managed":"memlane-hook"}]}]}}`,
+		filepath.Join(home, ".pi", "agent", "auth.json"):                   `{"token":"wire-pi-secret-never-leak"}`,
+		filepath.Join(home, ".pi", "agent", "settings.json"):               `{"defaultProvider":"deepseek","defaultModel":"deepseek-reasoner","defaultThinkingLevel":"medium"}`,
+		filepath.Join(home, ".trae", "cli", "auth.json"):                   `{"token":"wire-traex-secret-never-leak"}`,
+		filepath.Join(home, ".trae", "traecli.toml"):                       "model = \"doubao-seed-code\"\n",
+		filepath.Join(home, ".trae-cn", "hooks.json"):                      `{"version":1,"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"python3 '/home/.trae/managed-marketplaces/trae_ide-0123456789abcdef01234567/0123456789abcdef0123/plugins/cognee/scripts/trae_ide_hook.py' UserPromptSubmit"}]}]}}`,
+		filepath.Join(home, ".gemini", "antigravity-cli", "settings.json"): `{"model":"gemini-2.5-pro"}`,
 	}
 	check(os.MkdirAll(filepath.Join(home, ".gemini", "config"), 0o700))
 	check(os.MkdirAll(filepath.Join(home, ".claude"), 0o700))
@@ -1271,6 +1271,12 @@ func TestGatewayWireParityGenerationBridgesAndConnections(t *testing.T) {
 		check(os.MkdirAll(filepath.Dir(path), 0o700))
 		check(os.WriteFile(path, []byte(body), 0o600))
 	}
+
+	_, err := hooks.InstallHostConfig(hooks.InstallOptions{
+		Host: agents.HostPi, ProfileDir: filepath.Join(home, ".pi", "agent"), BinaryPath: "/bin/memlane",
+		GatewayURL: "http://127.0.0.1:18174", KeyFile: "/tmp/k", Apply: true,
+	})
+	check(err)
 
 	storeDir := t.TempDir()
 	store, err := domain.OpenStore(filepath.Join(storeDir, "memlane.sqlite3"))

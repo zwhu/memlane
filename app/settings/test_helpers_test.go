@@ -52,12 +52,8 @@ func applyAppearance(dark bool) {
 
 func newTestHost(config Config, configErr error) *testHost {
 	h := &testHost{page: "总览", kind: "知识", keepAlive: true, appearance: "system"}
-	assets, errSub := fs.Sub(runtimeAssetsForTests, "engine")
-	if errSub != nil {
-		panic(errSub)
-	}
 	h.Controller = New(config, configErr, Host{
-		Router: h, Session: testFence{h}, Theme: h, BootstrapAssets: assets, RuntimeAssets: runtimeAssetsForTests, BrandMark: testBrandMark(),
+		Router: h, Session: testFence{h}, Theme: h, RuntimeAssets: runtimeAssetsForTests, BrandMark: testBrandMark(),
 		WindowHidden: func() bool { return h.windowHidden }, WindowInactive: func() bool { return h.windowInactive },
 		InvalidateDataset: func(dataset string) { h.authVersion++; h.ClearProjectQueues(dataset) },
 		Appearance:        func() string { return h.appearance }, SetAppearance: func(mode string) { h.appearance = mode },

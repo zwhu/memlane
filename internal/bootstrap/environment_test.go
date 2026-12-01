@@ -233,7 +233,7 @@ func sameHostFile(first, second string) bool {
 }
 
 func TestPrivateReadRejectsFIFOWithoutBlocking(t *testing.T) {
-	path := filepath.Join(workerTestRoot(t), "state.fifo")
+	path := filepath.Join(privateTestRoot(t), "state.fifo")
 	if err := syscall.Mkfifo(path, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -402,28 +402,28 @@ func TestExistingDiagnosticAgentsNeverTreatMissingHostAsInstalled(t *testing.T) 
 	}
 }
 
-func TestSelectedAgentsPersistAcrossDownloadSourceChanges(t *testing.T) {
+func TestSelectedAgentsPersistAcrossPythonChanges(t *testing.T) {
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	config := filepath.Join(root, "runtime.json")
-	assertSelections := func(agents, python, mirror string) {
+	assertSelections := func(agents, python string) {
 		t.Helper()
 		got, err := LoadSelections(root, config)
-		if err != nil || !got.SelectedAgentsConfigured || strings.Join(got.SelectedAgents, ",") != agents || got.Python != python || got.DownloadSource != mirror {
+		if err != nil || !got.SelectedAgentsConfigured || strings.Join(got.SelectedAgents, ",") != agents || got.Python != python {
 			t.Fatal(got, err)
 		}
 	}
 	if err := SaveSelectedAgents(root, config, []string{"antigravity", "invalid", "codex", "codex"}); err != nil {
 		t.Fatal(err)
 	}
-	assertSelections("codex,antigravity", "", "")
-	opts := EnvironmentOptions{Root: root, Python: "/usr/bin/python3", DownloadSource: DownloadSourceChina}
+	assertSelections("codex,antigravity", "")
+	opts := EnvironmentOptions{Root: root, Python: "/usr/bin/python3"}
 	if err := SaveSelections(opts, config); err != nil {
 		t.Fatal(err)
 	}
-	assertSelections("codex,antigravity", opts.Python, DownloadSourceChina)
+	assertSelections("codex,antigravity", opts.Python)
 	selection := selectionPath(root, config)
 	raw, err := os.ReadFile(selection)
 	if err != nil {
@@ -438,20 +438,19 @@ func TestSelectedAgentsPersistAcrossDownloadSourceChanges(t *testing.T) {
 	if err := SaveSelectedAgents(root, config, []string{"pi", "trae_ide"}); err != nil {
 		t.Fatal(err)
 	}
-	assertSelections("trae_ide,pi", opts.Python, DownloadSourceChina)
+	assertSelections("trae_ide,pi", opts.Python)
 	if raw, err := os.ReadFile(selection); err != nil || !strings.Contains(string(raw), "9007199254740993") {
 		t.Fatal(string(raw), err)
 	}
-	opts.DownloadSource = DownloadSourceOfficial
 	opts.SelectedAgents = []string{}
 	if err := SaveSelections(opts, config); err != nil {
 		t.Fatal(err)
 	}
-	assertSelections("", opts.Python, DownloadSourceOfficial)
+	assertSelections("", opts.Python)
 }
 
 func TestSelectedAgentsConfiguredDistinguishesLegacyAndExplicitEmpty(t *testing.T) {
-	root := workerTestRoot(t)
+	root := privateTestRoot(t)
 	config := filepath.Join(root, "runtime.json")
 	path := selectionPath(root, config)
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
@@ -492,7 +491,7 @@ var bootstrapWarmDispatcher string
 
 func TestMain(m *testing.M) {
 	var warmDir string
-	if os.Getenv("MEMLANE_BOOTSTRAP_HELPER") != "1" && os.Getenv("MEMLANE_TEST_WORKER_ROLE") == "" {
+	if os.Getenv("MEMLANE_BOOTSTRAP_HELPER") != "1" {
 		if dir, err := os.MkdirTemp("", "memlane-probe-warm-"); err == nil {
 			warmDir = dir
 			p := filepath.Join(dir, "warm-dispatcher.sh")
@@ -615,9 +614,9 @@ func TestFixedSourceRejectsLinkedPackageAndWrongDigest(t *testing.T) {
 
 func setShortProbeTimeouts(t *testing.T) {
 	t.Helper()
-	routine, postInstall := routineProbeTimeout, postInstallProbeTimeout
-	routineProbeTimeout, postInstallProbeTimeout = 150*time.Millisecond, 400*time.Millisecond
-	t.Cleanup(func() { routineProbeTimeout, postInstallProbeTimeout = routine, postInstall })
+	routine := routineProbeTimeout
+	routineProbeTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { routineProbeTimeout = routine })
 }
 
 func fakePython(t *testing.T, script string) string {
@@ -643,7 +642,6 @@ func TestPythonProbeTimeoutModes(t *testing.T) {
 		reason string
 	}{
 		{ctx, "Python 版本检测超时（150 毫秒）"},
-		{withPostInstallProbe(ctx), "Python 版本检测超时（400 毫秒）"},
 	} {
 		o, err := ProbePython(tc.ctx, python)
 		if err != nil || o.Status != Incompatible || !o.transientTimeout || o.Reason != tc.reason {
@@ -656,15 +654,24 @@ func TestPythonProbeTimeoutModes(t *testing.T) {
 
 	parent, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
 	defer cancel()
-	o, err := ProbePython(withPostInstallProbe(parent), python)
+	o, err := ProbePython(parent, python)
 	if !errors.Is(err, context.DeadlineExceeded) || o.transientTimeout {
 		t.Fatalf("parent deadline was classified as a probe timeout: %+v, %v", o, err)
 	}
 }
 
+func TestColdInstalledCogneeImportCanOutlastVersionProbe(t *testing.T) {
+	setShortProbeTimeouts(t)
+	python := fakePython(t, `sleep 0.35; echo '{"version":"1.6.7"}'`)
+	obs, err := probeLocalCognee(t.Context(), python, "1.6.7")
+	if err != nil || obs.Status != Available {
+		t.Fatalf("cold installed SDK misclassified: %+v, %v", obs, err)
+	}
+}
+
 func TestPythonProbeDeterministicResults(t *testing.T) {
 	t.Parallel()
-	ctx := withPostInstallProbe(context.Background())
+	ctx := context.Background()
 	for _, script := range []string{"echo invalid-json", "exit 23", `echo '{"version":"3.11.0"}'`} {
 		o, err := ProbePython(ctx, fakePython(t, script))
 		if err != nil || o.Status != Incompatible || o.transientTimeout {
@@ -682,14 +689,14 @@ func TestIsolatedPythonPreservesDeterministicExitAndReapsDescendant(t *testing.T
 	// Parent exits deterministically with 42 while a grandchild keeps stdout open.
 	script := "sleep 15 &\necho $! > '" + pidFile + "'\nexit 42"
 	python := fakeDependencyPython(t, script)
-	routine, postInstall, waitDelay := routineProbeTimeout, postInstallProbeTimeout, probeWaitDelay
+	routine, waitDelay := cogneeImportTimeout, probeWaitDelay
 	// Keep timeout below isolatedPython's WaitDelay so probeCtx expires while draining pipes.
-	routineProbeTimeout, postInstallProbeTimeout, probeWaitDelay = 150*time.Millisecond, 150*time.Millisecond, 300*time.Millisecond
+	cogneeImportTimeout, probeWaitDelay = 150*time.Millisecond, 300*time.Millisecond
 	t.Cleanup(func() {
-		routineProbeTimeout, postInstallProbeTimeout, probeWaitDelay = routine, postInstall, waitDelay
+		cogneeImportTimeout, probeWaitDelay = routine, waitDelay
 	})
 
-	o, err := ProbeDependencies(withPostInstallProbe(context.Background()), python, []byte("locked==1"))
+	o, err := probeLocalCognee(context.Background(), python, "1.6.7")
 	if err != nil || o.Status != Incompatible || o.transientTimeout || !strings.Contains(o.Reason, "exit_code=42") {
 		t.Fatalf("deterministic exit 42 lost or misclassified as timeout: %+v, %v", o, err)
 	}
@@ -717,14 +724,14 @@ func TestIsolatedPythonPreservesCrashSignalWhenDescendantHoldsPipeUntilTimeout(t
 	// Parent terminates with SIGABRT while a grandchild keeps stdout open past the probe timeout.
 	script := "sleep 15 &\necho $! > '" + pidFile + "'\nkill -ABRT $$"
 	python := fakeDependencyPython(t, script)
-	routine, postInstall, waitDelay := routineProbeTimeout, postInstallProbeTimeout, probeWaitDelay
+	routine, waitDelay := cogneeImportTimeout, probeWaitDelay
 	// Keep timeout below isolatedPython's WaitDelay so probeCtx expires while draining pipes.
-	routineProbeTimeout, postInstallProbeTimeout, probeWaitDelay = 150*time.Millisecond, 150*time.Millisecond, 300*time.Millisecond
+	cogneeImportTimeout, probeWaitDelay = 150*time.Millisecond, 300*time.Millisecond
 	t.Cleanup(func() {
-		routineProbeTimeout, postInstallProbeTimeout, probeWaitDelay = routine, postInstall, waitDelay
+		cogneeImportTimeout, probeWaitDelay = routine, waitDelay
 	})
 
-	o, err := ProbeDependencies(withPostInstallProbe(context.Background()), python, []byte("locked==1"))
+	o, err := probeLocalCognee(context.Background(), python, "1.6.7")
 	if err != nil || o.Status != Incompatible || o.transientTimeout || !strings.Contains(o.Reason, "exit_code=-1") {
 		t.Fatalf("deterministic SIGABRT misclassified as retryable timeout: %+v, %v", o, err)
 	}

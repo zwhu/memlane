@@ -19,11 +19,11 @@ func (a *Controller) onboardingConnect(c *ui.Context) {
 	rows := a.onboardingConnectionRows()
 	if len(rows) == 0 {
 		if a.environment.HostsLoading {
-			onboardingHeading(tok, c, onboardingConnect, "接入 Agent", "正在读取 Agent 选择…")
+			onboardingHeading(tok, c, "接入 Agent", "正在读取 Agent 选择…")
 			kitui.Spinner(c, tok)
 			return
 		}
-		onboardingHeading(tok, c, onboardingConnect, "接入 Agent", "你在第 1 步没有选择 Agent。")
+		onboardingHeading(tok, c, "接入 Agent", "当前未选择 Agent。")
 		ui.Row(c).FillWidth().Padding(sp4).Gap(sp3).Radius(8).Background(tok.Fill1).AlignItems(ui.Center).Children(func() {
 			ui.Image(c, kitui.IconSettings).Size(32, 32).TextColor(tok.Accent)
 			ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {

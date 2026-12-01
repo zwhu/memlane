@@ -267,6 +267,7 @@ func (s *Server) routes() http.Handler {
 	both("GET", "/projects/{id}/tool-graph/{operation}", s.getToolGraphJob)
 	both("DELETE", "/projects/{id}/tool-graph/{operation}", s.cancelToolGraphJob)
 	both("GET", "/generation", s.generation)
+	both("GET", "/generation/snapshot", s.generationSnapshot)
 	both("GET", "/generation/agent-models", s.agentModels)
 	both("PUT", "/generation/profiles/{id}", s.saveProfile)
 	mux.HandleFunc("POST /api/generation/profiles", s.saveProfile)

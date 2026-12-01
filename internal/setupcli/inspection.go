@@ -1,7 +1,6 @@
 package setupcli
 
 import (
-	"context"
 	"errors"
 	"path/filepath"
 	"slices"
@@ -26,10 +25,10 @@ func (s *session) checkDisk() bool {
 	return true
 }
 
-func (s *session) environment() (*bootstrap.Environment, error) {
+func (s *session) localOptions() (bootstrap.EnvironmentOptions, error) {
 	sel := s.selections
 	opts := bootstrap.EnvironmentOptions{
-		Root: s.root, DownloadSource: s.Environment.DownloadSource,
+		Root:   s.root,
 		Python: sel.Python, UV: sel.UV, Source: sel.Source, Archive: sel.Archive, ModelCache: sel.ModelCache, Plugin: sel.Plugin,
 		SelectedAgents: sel.SelectedAgents,
 	}
@@ -45,38 +44,28 @@ func (s *session) environment() (*bootstrap.Environment, error) {
 	} else if s.configPath != "" && s.Environment.StoreMode == "uninitialized" {
 		root, err := resolveSafePath(s.root)
 		if err != nil {
-			return nil, err
+			return opts, err
 		}
 		prospective, err := bootstrap.ProspectiveStoreRoot(s.configPath)
 		if err != nil {
-			return nil, err
+			return opts, err
 		}
 		store, err := resolveSafePath(prospective)
 		if err != nil {
-			return nil, err
+			return opts, err
 		}
 		within := func(parent, path string) bool {
 			rel, err := filepath.Rel(parent, path)
 			return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 		}
 		if within(root, store) || within(store, root) {
-			return nil, errUnsafePath
+			return opts, errUnsafePath
 		}
 	}
-	return s.NewEnvFn(s.ctx, s.bootstrapAssets, opts)
-}
-
-func (s *session) detectPlan(env *bootstrap.Environment) (bootstrap.Plan, bool) {
-	plan, err := s.DetectPlanFn(env, s.ctx)
-	if s.installDeadlineReached("install_worker_active") {
-		return plan, false
+	if s.has("python") {
+		opts.Python = s.get("python")
 	}
-	if err != nil {
-		s.block(ExitFatal, "component_probe_failed")
-		return plan, false
-	}
-	s.showPlan(plan)
-	return plan, true
+	return opts, nil
 }
 
 func (s *session) showPlan(plan bootstrap.Plan) {
@@ -114,9 +103,6 @@ func (s *session) inspectOwner() (bootstrap.OwnerRuntimeStatus, bool) {
 		return owner, true
 	}
 	owner, err := s.InspectOwnerStatusFn(s.ctx, s.configPath, s.root, s.runtimeAssets)
-	if s.installDeadlineReached("daemon_starting") {
-		return owner, false
-	}
 	if err != nil {
 		s.block(ExitFatal, "owner_status_unavailable")
 		return owner, false
@@ -178,82 +164,9 @@ func (s *session) requireClient() *controlplane.Client {
 		s.block(ExitNeedsReview, "control_origin_unavailable")
 	default:
 		s.block(ExitActionRequired, "daemon_stopped")
-		s.action(readOnly, "install", "--plan")
+		s.action(confirmation, "start")
 	}
 	return nil
-}
-
-func (s *session) workerState(state bootstrap.InstallWorkerState, active bool) {
-	s.Components.WorkerActive = active
-	if state.State == "" {
-		return
-	}
-	progress := workerProgress{
-		State: known(state.State, "starting", "running", "failed", "cancelled", "needs_review", "completed"),
-		Stage: known(state.Stage, "launching", "starting", "probing", "starting_runtime", "ready", "syncing", "downloading", "unpacking",
-			"verifying", "installing", "checking", "extracting", "skipped", "fallback", "cached", "dependencies", "validating",
-			"acquiring_lock", "reusing", "syncing_dependencies", "verifying_model", "validating_runtime"),
-		Component: known(state.Component, componentIDs...),
-		ErrorCode: known(state.ErrorCode, "plan_changed", "cancelled", "consent_required", "operation_id_mismatch",
-			"orphan_install_process", "runtime_start_failed", "component_install_failed", "install_failed", "upgrade_locked", "owner_busy", "install_worker_active"),
-		BytesDone: state.BytesDone, BytesTotal: state.BytesTotal, Indeterminate: state.Indeterminate, ElapsedMS: state.ElapsedMs,
-		FallbackAttempt: state.FallbackAttempt, FallbackTotal: state.FallbackTotal, NetworkBytesDownloaded: state.NetworkBytesDownloaded,
-		RuntimeSyncRan: state.RuntimeSyncRan,
-		Mirror: known(state.Mirror, "pypi.tuna.tsinghua.edu.cn", "modelscope.cn", "www.modelscope.cn", "pypi.org", "github.com",
-			"huggingface.co", "hf-mirror.com", "files.pythonhosted.org", "codeload.github.com"),
-	}
-	switch progress.State {
-	case "failed":
-		switch progress.ErrorCode {
-		case "upgrade_locked":
-			progress.SafeMessage = "运行环境升级正在进行中，请稍后重试。"
-		case "owner_busy":
-			progress.SafeMessage = "后台服务锁正在被占用，请稍后重试。"
-		case "install_worker_active":
-			progress.SafeMessage = "另一项组件安装正在进行中，请稍后重试。"
-		default:
-			progress.SafeMessage = "组件安装失败。"
-		}
-	case "cancelled":
-		progress.SafeMessage = "组件安装已取消。"
-	case "needs_review":
-		progress.SafeMessage = "需要核对安装进程。"
-	}
-	s.Components.Progress = &progress
-}
-
-func (s *session) inspectWorker() (bootstrap.InstallWorkerState, bool, bool) {
-	state, active, err := s.InspectWorkerFn(s.ctx, s.root)
-	if err != nil && (errors.Is(err, context.DeadlineExceeded) || errors.Is(s.ctx.Err(), context.DeadlineExceeded)) &&
-		s.installDeadlineReached("install_worker_active") {
-		if active {
-			s.workerState(state, true)
-		}
-		return state, active, false
-	}
-	s.workerState(state, active)
-	if err != nil {
-		s.block(ExitFatal, "install_worker_status_unavailable")
-		return state, active, false
-	}
-	if active {
-		s.operation(safeOperationID(state.OperationID))
-		return state, active, true
-	}
-	orphans, err := s.DetectOrphansFn(s.ctx, s.root)
-	if err != nil && (errors.Is(err, context.DeadlineExceeded) || errors.Is(s.ctx.Err(), context.DeadlineExceeded)) &&
-		s.installDeadlineReached("install_worker_active") {
-		return state, false, false
-	}
-	switch {
-	case err != nil:
-		s.block(ExitFatal, "install_process_status_unavailable")
-	case len(orphans) > 0:
-		s.block(ExitNeedsReview, "orphan_install_process")
-	default:
-		return state, active, true
-	}
-	return state, active, false
 }
 
 func (s *session) showLogs(owner bootstrap.OwnerRuntimeStatus, client *controlplane.Client) {

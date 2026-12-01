@@ -121,10 +121,6 @@ func (s *session) loadSelections() bool {
 	s.Environment.SelectedAgents = append([]string{}, slices.DeleteFunc(slices.Clone(sel.SelectedAgents), func(kind string) bool {
 		return s.has("agent") && kind != s.get("agent")
 	})...)
-	s.Environment.DownloadSource = bootstrap.NormalizeDownloadSource(sel.DownloadSource)
-	if s.has("mirror") {
-		s.Environment.DownloadSource = s.get("mirror")
-	}
 	return true
 }
 

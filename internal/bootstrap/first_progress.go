@@ -1,6 +1,7 @@
 package bootstrap
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -19,25 +20,13 @@ func FirstInitializationComplete(configPath string) (bool, error) {
 	if (config.GenerationMode != "provider" && config.GenerationMode != "agent_bridge") || config.Model == "" || config.GenerationFile != filepath.Join(config.Root, "generation.json") {
 		return false, errors.New("首次提炼配置尚未确认，保留原回执")
 	}
-	generationBytes, err := privateRead(config.GenerationFile)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	generation, err := readActivationGeneration(ctx, config)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
 	if err != nil {
-		return false, err
-	}
-	var generation struct {
-		Schema   int                       `json:"schema_version"`
-		Active   *FirstGenerationReference `json:"active"`
-		Profiles map[string][]struct {
-			Revision int64 `json:"revision"`
-			Profile  struct {
-				Mode  string `json:"mode"`
-				Model string `json:"model"`
-			} `json:"profile"`
-		} `json:"profiles"`
-	}
-	if err := json.Unmarshal(generationBytes, &generation); err != nil {
 		return false, err
 	}
 	if generation.Schema != 2 {
@@ -48,7 +37,8 @@ func FirstInitializationComplete(configPath string) (bool, error) {
 	}
 	applied := false
 	for _, row := range generation.Profiles[generation.Active.ID] {
-		if row.Revision == generation.Active.Revision && row.Profile.Mode == config.GenerationMode && row.Profile.Model == config.Model {
+		if row.Revision == generation.Active.Revision &&
+			(generation.sqlite || row.Profile.Mode == config.GenerationMode && row.Profile.Model == config.Model) {
 			applied = true
 		}
 	}

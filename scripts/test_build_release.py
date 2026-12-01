@@ -43,10 +43,11 @@ class BuildReleaseTests(unittest.TestCase):
                     '{"v":NaN}', '{"v":Infinity}', '{"v":-Infinity}'):
             with self.subTest(raw=raw), self.assertRaises(ValueError):
                 build_release.json_object(raw)
-        good = json.dumps({'agent_guidance': build_release.GUIDANCE, 'label': 'disk-cleanup memlane-task-run'})
+        good = json.dumps({'agent_guidance': 'Use the local CLI to check prerequisites.', 'label': 'disk-cleanup memlane-task-run'})
         build_release.check_output_privacy(good, build_release.json_object(good))
         for raw in (r'{"x":"\u0073k-secret"}', '{"x":"Bearer secret"}', '{"x":"management.token"}',
-                    '{"x":"owner.token"}', '{"x":"X-Api-Key"}', '{"x":".local/private"}'):
+                    '{"x":"owner.token"}', '{"x":"X-Api-Key"}', '{"x":".local/private"}',
+                    '{"agent_guidance":"Read .local/private"}'):
             with self.subTest(raw=raw), self.assertRaises(RuntimeError):
                 build_release.check_output_privacy(raw, build_release.json_object(raw))
 
@@ -392,6 +393,8 @@ class BuildReleaseTests(unittest.TestCase):
                     platform_dir = self._prepare_built_app_fixture(root, out_dir)
                     smoke_result = {'status': 'passed' if smoke_code == 0 else 'failed', 'returncode': smoke_code}
                     with patch.object(build_release.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, '', '')), \
+                            patch.object(build_release, 'stage_onboarding_assets'), \
+                            patch.object(build_release, 'verify_onboarding_assets') as verify_assets, \
                             patch.object(build_release, 'verify_packaged_first_store'), \
                             patch.object(build_release, 'verify_packaged_cli_doctor', return_value={'status': 'passed'}), \
                             patch.object(build_release, 'run_local_contract_smoke', return_value=(smoke_code, smoke_result)) as mock_smoke:
@@ -415,6 +418,7 @@ class BuildReleaseTests(unittest.TestCase):
                         mock_smoke.assert_called_once()
                         self.assertEqual(mock_smoke.call_args.kwargs.get('expected_version'), '0.1.0-beta.3')
                         self.assertEqual(mock_smoke.call_args.kwargs.get('repo_root'), root)
+                        verify_assets.assert_called_once_with(root, platform_dir / 'Memlane.app/Contents/Resources/onboarding')
 
         # --skip-contract-smoke skips invocation and explicitly marks status as skipped.
         with tempfile.TemporaryDirectory() as raw_tmp:
@@ -422,6 +426,8 @@ class BuildReleaseTests(unittest.TestCase):
             out_dir = root / 'out'
             self._prepare_built_app_fixture(root, out_dir)
             with patch.object(build_release.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, '', '')), \
+                    patch.object(build_release, 'stage_onboarding_assets'), \
+                    patch.object(build_release, 'verify_onboarding_assets'), \
                     patch.object(build_release, 'verify_packaged_first_store'), \
                     patch.object(build_release, 'verify_packaged_cli_doctor', return_value={'status': 'passed'}), \
                     patch.object(build_release, 'run_local_contract_smoke') as mock_smoke:
@@ -433,6 +439,55 @@ class BuildReleaseTests(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertEqual(res['contract_smoke'], {'status': 'skipped', 'returncode': 0})
             mock_smoke.assert_not_called()
+
+    def test_verify_onboarding_assets_rejects_absent_and_changed_files(self):
+        source = b'Cognee source archive fixture'
+        weights = b'selected embedding snapshot fixture'
+        commit = '1' * 40
+        revision = '2' * 40
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            root = Path(raw_tmp)
+            manifests = root / 'engine'
+            manifests.mkdir()
+            (manifests / 'coding-memory-components.json').write_text(json.dumps({
+                'protocol': 1,
+                'service': {
+                    'repository': 'https://github.com/topoteretes/cognee', 'commit': commit,
+                    'archive_url': f'https://codeload.github.com/topoteretes/cognee/tar.gz/{commit}',
+                    'archive_sha256': hashlib.sha256(source).hexdigest(), 'sdk_version': '1.6.7',
+                },
+            }), encoding='utf-8')
+            (manifests / 'embedding-components.json').write_text(json.dumps({
+                'schema': 1, 'model': 'BAAI/bge-small-zh-v1.5', 'provider': 'fastembed', 'dimensions': 512,
+                'repositories': [{
+                    'repo': 'Qdrant/bge-small-zh-v1.5', 'revision': revision,
+                    'files': [{
+                        'name': 'model_optimized.onnx', 'download_bytes': len(weights),
+                        'sha256': hashlib.sha256(weights).hexdigest(),
+                        'url': f'https://huggingface.co/Qdrant/bge-small-zh-v1.5/resolve/{revision}/model_optimized.onnx',
+                    }],
+                }],
+            }), encoding='utf-8')
+            resources = root / 'Memlane.app/Contents/Resources/onboarding'
+            archive = resources / 'service.tar.gz'
+            repo = resources / 'models/hub/models--Qdrant--bge-small-zh-v1.5'
+            weights_path = repo / 'snapshots' / revision / 'model_optimized.onnx'
+            weights_path.parent.mkdir(parents=True)
+            archive.write_bytes(source)
+            weights_path.write_bytes(weights)
+
+            build_release.verify_onboarding_assets(root, resources)
+            for path, original in ((archive, source), (weights_path, weights)):
+                with self.subTest(asset=path.name, damage='absent'):
+                    path.unlink()
+                    with self.assertRaisesRegex((ValueError, RuntimeError), path.name):
+                        build_release.verify_onboarding_assets(root, resources)
+                with self.subTest(asset=path.name, damage='same-size modification'):
+                    path.write_bytes(bytes(byte ^ 1 for byte in original))
+                    with self.assertRaisesRegex((ValueError, RuntimeError), path.name):
+                        build_release.verify_onboarding_assets(root, resources)
+                path.write_bytes(original)
+            build_release.verify_onboarding_assets(root, resources)
 
 
 if __name__ == '__main__':

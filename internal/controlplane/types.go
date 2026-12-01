@@ -67,16 +67,19 @@ type GenerationRef struct {
 	Revision int64  `json:"revision"`
 }
 type GenerationProfile struct {
-	Mode                 string   `json:"mode"`
-	Provider             string   `json:"provider,omitempty"`
-	BridgeKind           string   `json:"bridge_kind,omitempty"`
-	BridgeProvider       string   `json:"bridge_provider,omitempty"`
-	Model                string   `json:"model"`
-	Endpoint             string   `json:"endpoint,omitempty"`
-	Temperature          *float64 `json:"temperature,omitempty"`
-	MaxOutputTokens      *int     `json:"max_output_tokens,omitempty"`
-	CredentialVersion    string   `json:"credential_version,omitempty"`
-	CredentialConfigured bool     `json:"credential_configured,omitempty"`
+	ReasoningEffort       string   `json:"reasoning_effort,omitempty"`
+	MaxConcurrentRequests *int     `json:"max_concurrent_requests,omitempty"`
+	AgentModelMode        string   `json:"agent_model_mode,omitempty"`
+	Mode                  string   `json:"mode"`
+	Provider              string   `json:"provider,omitempty"`
+	BridgeKind            string   `json:"bridge_kind,omitempty"`
+	BridgeProvider        string   `json:"bridge_provider,omitempty"`
+	Model                 string   `json:"model"`
+	Endpoint              string   `json:"endpoint,omitempty"`
+	Temperature           *float64 `json:"temperature,omitempty"`
+	MaxOutputTokens       *int     `json:"max_output_tokens,omitempty"`
+	CredentialVersion     string   `json:"credential_version,omitempty"`
+	CredentialConfigured  bool     `json:"credential_configured,omitempty"`
 }
 type GenerationRow struct {
 	Revision int64             `json:"revision"`

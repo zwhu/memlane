@@ -1,8 +1,6 @@
 package settings
 
 import (
-	"fmt"
-
 	"github.com/zwhu/memlane/internal/bootstrap"
 )
 
@@ -16,19 +14,9 @@ func (a *Controller) environmentDiagnostic() (string, string) {
 
 func (a *Controller) environmentDiagnosticInput() bootstrap.DiagnosticInput {
 	s := &a.environment
-	input := bootstrap.DiagnosticInput{Operation: "first-install", Stage: "环境准备", Platform: "macOS", Error: s.Error, Actions: []string{"检测已有依赖", "保留已有环境及安装进度"}}
+	input := bootstrap.DiagnosticInput{Operation: "first-install", Stage: "环境准备", Platform: "macOS", Error: s.Error, Actions: []string{"检测已有依赖", "保留已有环境及记忆库"}}
 	plan := s.Plan
 	input.Plan = &plan
-	if s.Journal.Operation != "" {
-		j := s.Journal
-		input.Journal = &j
-		if j.ActiveStep != "" {
-			input.Stage = j.ActiveStep
-			if step, ok := j.Steps[j.ActiveStep]; ok {
-				input.ExitCode, input.InstallerLog = step.ExitCode, step.Log
-			}
-		}
-	}
 	if len(s.OnboardingLog) > 0 && (a.initialSetup || input.InstallerLog == "") {
 		input.InstallerLog = s.onboardingLogText()
 	}
@@ -46,8 +34,6 @@ func (a *Controller) exportEnvironmentDiagnostic() {
 	}
 	path, err := a.host.ChooseDiagnosticPath()
 	if err != nil {
-		s.onboardingInstallFailureDigest = ""
-		s.OnboardingRuntimeFailed = false
 		s.Error = bootstrap.RedactInstallerText(err.Error())
 		return
 	}
@@ -61,24 +47,12 @@ func (a *Controller) exportEnvironmentDiagnostic() {
 		a.dispatch(func() {
 			s.Exporting = false
 			if err != nil {
-				s.onboardingInstallFailureDigest = ""
-				s.OnboardingRuntimeFailed = false
 				s.Error = bootstrap.RedactInstallerText(err.Error())
 			} else {
 				s.Message = "诊断包已导出"
 			}
 		})
 	}()
-}
-
-func environmentSize(n int64) string {
-	if n < 0 {
-		return "尚未确定"
-	}
-	if n >= 1<<30 {
-		return fmt.Sprintf("%.1f GiB", float64(n)/(1<<30))
-	}
-	return fmt.Sprintf("%.1f MiB", float64(n)/(1<<20))
 }
 
 func environmentLabel(status bootstrap.Status) string {
@@ -98,21 +72,4 @@ func environmentLabel(status bootstrap.Status) string {
 	default:
 		return "需要安装"
 	}
-}
-
-func environmentRowStatus(item bootstrap.Item, j bootstrap.Journal, busy bool) bootstrap.Status {
-	if item.Observation.Status == bootstrap.Available {
-		return bootstrap.Available
-	}
-	for _, old := range j.Plan.Items {
-		if old.Requirement == item.Requirement {
-			if step, ok := j.Steps[item.Requirement.ID]; ok {
-				if step.Status == bootstrap.Installing && !busy {
-					return "unconfirmed"
-				}
-				return step.Status
-			}
-		}
-	}
-	return item.Observation.Status
 }

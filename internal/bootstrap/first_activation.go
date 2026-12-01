@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/internal/controlplane"
 	"github.com/zwhu/memlane/internal/supervisor"
 )
@@ -32,6 +33,38 @@ var ErrFirstActivationRejected = errors.New("首次启用在写入前被拒绝�
 
 func (r FirstActivationRequest) rejectedBeforeMutation() bool {
 	return r.Status == "rejected" && r.Phase == "pre_mutation"
+}
+
+// PendingFirstActivation returns an already approved operation which needs
+// completion. The receipt remains authoritative after the setup flag flips.
+func PendingFirstActivation(configPath string) (*FirstActivationRequest, error) {
+	config, err := loadFirstRuntimeConfig(configPath)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := privateRead(filepath.Join(config.Root, "first-install-activation.json"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var request FirstActivationRequest
+	if err := json.Unmarshal(raw, &request); err != nil {
+		return nil, err
+	}
+	if request.Schema != 1 || request.StoreID != config.First.StoreID || request.Operation == "" {
+		return nil, errors.New("首次启用回执身份不同")
+	}
+	if request.Status == "completed" || request.rejectedBeforeMutation() {
+		return nil, nil
+	}
+	switch request.Status {
+	case "approved", "stopping", "starting":
+		return &request, nil
+	default:
+		return nil, errors.New("首次启用回执需要核对")
+	}
 }
 
 func ActivateFirstRuntime(ctx context.Context, prepared FirstRuntime, reference FirstGenerationReference, digest string, revision int64) error {
@@ -159,7 +192,7 @@ func startFirstRuntimeActivation(ctx context.Context, prepared FirstRuntime, con
 	}
 
 	check := func() (activationGeneration, error) {
-		state, err := checkActivationGeneration(config.GenerationFile, request)
+		state, err := checkActivationGeneration(ctx, config, request)
 		if err != nil && request.Status != "starting" {
 			request.Status, request.Phase = "rejected", "pre_mutation"
 			err = errors.Join(ErrFirstActivationRejected, err, writeFirstRuntimeJSON(path, request))
@@ -200,16 +233,17 @@ func startFirstRuntimeActivation(ctx context.Context, prepared FirstRuntime, con
 		return handle, err
 	}
 
-	state, err := checkActivationGeneration(config.GenerationFile, request)
+	state, err := checkActivationGeneration(ctx, config, request)
 	if err != nil {
 		return handle, err
 	}
-	if state.Active == nil {
+	complete, err := FirstInitializationComplete(prepared.ConfigPath)
+	if err == nil && !complete {
 		if err := applyFirstGeneration(ctx, prepared.ConfigPath, config, request, state); err != nil {
 			return handle, err
 		}
+		complete, err = FirstInitializationComplete(prepared.ConfigPath)
 	}
-	complete, err := FirstInitializationComplete(prepared.ConfigPath)
 	if err != nil || !complete {
 		return handle, errors.Join(errors.New("首次初始化完成回执尚未确认"), err)
 	}
@@ -266,35 +300,59 @@ func flipFirstRuntimeSetup(config firstRuntimeConfig, configPath, receiptPath st
 }
 
 type activationGeneration struct {
-	Schema   int                       `json:"schema_version"`
-	Revision int64                     `json:"revision"`
-	Active   *FirstGenerationReference `json:"active"`
-	Next     *FirstGenerationReference `json:"next"`
-	Profiles map[string][]struct {
-		Revision int64  `json:"revision"`
-		Digest   string `json:"digest"`
-		Profile  struct {
-			Mode  string `json:"mode"`
-			Model string `json:"model"`
-		} `json:"profile"`
-	} `json:"profiles"`
-	Validations map[string]struct {
-		Digest   string `json:"digest"`
-		Revision int64  `json:"registered_revision"`
-		Status   string `json:"status"`
-		Plain    bool   `json:"plain_passed"`
-		Schema   bool   `json:"schema_passed"`
-		Quality  bool   `json:"quality_passed"`
-	} `json:"validations"`
+	Schema      int                                          `json:"schema_version"`
+	Revision    int64                                        `json:"revision"`
+	Active      *FirstGenerationReference                    `json:"active"`
+	Next        *FirstGenerationReference                    `json:"next"`
+	Profiles    map[string][]controlplane.GenerationRow      `json:"profiles"`
+	Validations map[string]controlplane.GenerationValidation `json:"validations"`
+	sqlite      bool
 }
 
-func checkActivationGeneration(path string, request FirstActivationRequest) (activationGeneration, error) {
+func readActivationGeneration(ctx context.Context, config firstRuntimeConfig) (activationGeneration, error) {
 	var state activationGeneration
-	raw, err := privateRead(path)
+	current, profiles, validations, err := domain.ReadGenerationSnapshot(ctx, filepath.Join(config.Root, "memlane.sqlite3"))
+	if errors.Is(err, os.ErrNotExist) {
+		raw, err := privateRead(config.GenerationFile)
+		if err != nil {
+			return state, err
+		}
+		err = json.Unmarshal(raw, &state)
+		return state, err
+	}
 	if err != nil {
 		return state, err
 	}
-	if err := json.Unmarshal(raw, &state); err != nil {
+	state.sqlite = true
+	state.Schema, state.Revision = current.SchemaVersion, int64(current.Revision)
+	if current.ActiveProfileID != "" && current.ActiveRevision > 0 {
+		state.Active = &FirstGenerationReference{ID: current.ActiveProfileID, Revision: int64(current.ActiveRevision)}
+	}
+	if current.NextProfileID != "" && current.NextRevision > 0 {
+		state.Next = &FirstGenerationReference{ID: current.NextProfileID, Revision: int64(current.NextRevision)}
+	}
+	state.Profiles = make(map[string][]controlplane.GenerationRow)
+	for _, profile := range profiles {
+		if !profile.Removed {
+			state.Profiles[profile.ProfileID] = append(state.Profiles[profile.ProfileID], controlplane.GenerationRow{
+				Revision: int64(profile.Revision), Digest: profile.Digest, Profile: controlplane.GenerationProfile{Mode: profile.Mode, Model: profile.Model},
+			})
+		}
+	}
+	state.Validations = make(map[string]controlplane.GenerationValidation)
+	for _, v := range validations {
+		state.Validations[v.OperationID] = controlplane.GenerationValidation{
+			Digest: v.Digest, RegisteredRevision: int64(v.RegisteredRevision), Status: v.Status, Plain: v.PlainPassed,
+			Schema: v.SchemaPassed, Quality: v.QualityPassed,
+			Reference: &controlplane.GenerationRef{ID: v.ProfileID, Revision: int64(v.ProfileRevision)},
+		}
+	}
+	return state, nil
+}
+
+func checkActivationGeneration(ctx context.Context, config firstRuntimeConfig, request FirstActivationRequest) (activationGeneration, error) {
+	state, err := readActivationGeneration(ctx, config)
+	if err != nil {
 		return state, err
 	}
 	mismatch := errors.New("首次启用的提炼选择或验证已变化")
@@ -316,12 +374,13 @@ func checkActivationGeneration(path string, request FirstActivationRequest) (act
 		if v.Status == "queued" || v.Status == "running" {
 			return state, mismatch
 		}
-		if v.Digest != request.Digest || v.Revision < revision {
+		if v.Digest != request.Digest || v.RegisteredRevision < revision ||
+			(state.sqlite && (v.Reference == nil || FirstGenerationReference(*v.Reference) != request.Reference)) {
 			continue
 		}
 		ok := v.Status == "passed" && v.Plain && v.Schema && v.Quality
-		if v.Revision > revision {
-			revision, passed = v.Revision, ok
+		if v.RegisteredRevision > revision {
+			revision, passed = v.RegisteredRevision, ok
 		} else {
 			passed = passed && ok
 		}
@@ -364,6 +423,9 @@ func applyFirstGeneration(ctx context.Context, configPath string, config firstRu
 			Applied bool `json:"active_committed"`
 		}
 		selection := map[string]any{"profile_id": request.Reference.ID, "revision": request.Reference.Revision}
+		if state.sqlite {
+			selection["expected_revision"], selection["operation_id"] = state.Revision, request.Operation
+		}
 		if err := client.Request(ctx, "POST", "/api/generation/activate", selection, &receipt); err != nil {
 			return err
 		}
@@ -387,6 +449,9 @@ func applyFirstGeneration(ctx context.Context, configPath string, config firstRu
 		"first_used_date": now.Format("2006-01-02"), "first_used_timezone": now.Location().String(),
 	}); err != nil {
 		return err
+	}
+	if state.sqlite {
+		return nil
 	}
 	return updateActivationJSON(config.GenerationFile, map[string]any{"active": request.Reference})
 }

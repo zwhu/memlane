@@ -3,6 +3,7 @@ package settings
 import (
 	"context"
 	"errors"
+	"os"
 	"time"
 
 	"github.com/zwhu/memlane/internal/bootstrap"
@@ -14,7 +15,7 @@ func wizardStageForStep(step int) string {
 
 func (a *Controller) canEnterConnectionStep() bool {
 	s := &a.environment
-	return s.RuntimeStarted || (a.config.FirstInstall != nil && s.Plan.Complete() && s.staleRuntimeOwner())
+	return s.RuntimeStarted && !s.staleRuntimeOwner()
 }
 
 func (a *Controller) setInitialStep(step int) {
@@ -25,7 +26,6 @@ func (a *Controller) setInitialStep(step int) {
 	}
 	if a.config.FirstInstall != nil {
 		if err := bootstrap.SaveFirstWizardState(a.config.ConfigFile, step, wizardStageForStep(step)); err != nil {
-			s.onboardingInstallFailureDigest = ""
 			s.OnboardingRuntimeFailed = false
 			s.Error = bootstrap.RedactInstallerText(err.Error())
 			return
@@ -66,7 +66,7 @@ func (a *Controller) canDeferFirstGenerationSetup() bool {
 
 func (a *Controller) deferFirstGenerationSetup() {
 	s := &a.environment
-	if !a.initialSetup || s.InitialStep != 3 || !a.canDeferFirstGenerationSetup() {
+	if !a.initialSetup || !a.canDeferFirstGenerationSetup() {
 		return
 	}
 	if a.config.FirstInstall != nil && a.config.ConfigFile != "" {
@@ -82,9 +82,8 @@ func (a *Controller) deferFirstGenerationSetup() {
 }
 
 func (a *Controller) beginFirstRuntime(step int) {
-	tok := a.tokens()
 	s := &a.environment
-	if s.Busy || s.Loading || s.ExternalWorkerActive || s.workerInspecting || s.selectedAgentsSaving || s.RestartingStaleDaemon || a.integrations.Busy || !a.canDispatch() ||
+	if s.Busy || s.Loading || s.selectedAgentsSaving || s.RestartingStaleDaemon || a.integrations.Busy || !a.canDispatch() ||
 		(a.config.FirstInstall != nil && (!s.OwnerStatusChecked || s.OwnerStatus == nil || s.staleRuntimeOwner())) {
 		return
 	}
@@ -92,7 +91,7 @@ func (a *Controller) beginFirstRuntime(step int) {
 		s.AutoRuntimeAttempted = true
 		s.RuntimeStartError = ""
 	}
-	s.Busy, s.Error, s.RuntimeStage = true, "", "启动记忆服务"
+	s.Busy, s.Error, s.Message, s.RuntimeStage = true, "", "", "启动记忆服务"
 	s.RuntimeStarted = false
 	config, selection := a.config, *s
 	wizard := a.initialSetup
@@ -116,21 +115,21 @@ func (a *Controller) beginFirstRuntime(step int) {
 			configuration, err = bootstrap.DefaultRuntimeConfig()
 		}
 		var options bootstrap.EnvironmentOptions
-		var environment *bootstrap.Environment
 		var prepared bootstrap.FirstRuntime
 		if err == nil {
 			if prepareAndStart != nil {
 				prepared, err = prepareAndStart(ctx, config, selection)
 			} else {
-				options, err = loadEnvironmentOptions(tok, config, selection)
+				options, err = loadEnvironmentOptions(config, selection)
+				var executable string
 				if err == nil {
-					environment, err = bootstrap.NewEnvironment(ctx, a.host.BootstrapAssets, options)
+					executable, err = os.Executable()
 				}
 				if err == nil {
-					prepared, err = environment.PrepareFirstRuntime(ctx, configuration, a.host.RuntimeAssets)
+					err = bootstrap.StartLocalRuntime(ctx, configuration, executable, a.host.RuntimeAssets, options)
 				}
 				if err == nil {
-					err = bootstrap.StartFirstRuntime(ctx, prepared)
+					prepared, err = bootstrap.OpenLocalRuntime(configuration, executable)
 				}
 			}
 		}
@@ -149,7 +148,7 @@ func (a *Controller) beginFirstRuntime(step int) {
 		var lines []onboardingLogLine
 		if wizard {
 			if errors.Is(err, context.Canceled) {
-				lines = makeOnboardingLogLines("[service] "+environmentInstallStopped, false)
+				lines = makeOnboardingLogLines("[service] "+runtimeStartupStopped, false)
 			} else if err != nil {
 				lines = makeOnboardingLogLines("[service] "+err.Error(), startFailed)
 			} else {
@@ -158,6 +157,8 @@ func (a *Controller) beginFirstRuntime(step int) {
 		}
 		a.dispatch(func() {
 			s.Busy, s.RuntimeStage = false, ""
+			s.FastLaneChecked = false
+			defer a.refreshPendingEnvironment()
 			if wizard {
 				s.Cancel = nil
 				s.OnboardingRuntimeFailed = startFailed
@@ -166,9 +167,8 @@ func (a *Controller) beginFirstRuntime(step int) {
 			if loadError == nil && loaded.FirstInstall != nil {
 				a.loadRuntimeConfig(loaded)
 			}
-			if environment != nil {
+			if err == nil {
 				a.applyEnvironmentOptions(options)
-				s.Environment = environment
 			}
 			if len(prepared.Plan.Items) > 0 {
 				s.Plan, s.Loaded = prepared.Plan, true
@@ -176,7 +176,7 @@ func (a *Controller) beginFirstRuntime(step int) {
 			s.RuntimePreparation = prepared
 			if err != nil {
 				if wizard && errors.Is(err, context.Canceled) {
-					s.Message = environmentInstallStopped
+					s.Message = runtimeStartupStopped
 					return
 				}
 				if step == 0 {
@@ -188,7 +188,7 @@ func (a *Controller) beginFirstRuntime(step int) {
 				return
 			}
 			s.RuntimeStarted = true
-			s.RuntimeStartError = ""
+			s.RuntimeState, s.RuntimeStartError = "ready", ""
 			if step == 0 && !complete && a.isSetupOnlyRuntime() {
 				a.initialSetup, a.setupDeferredMode = false, true
 				a.Start()
@@ -201,7 +201,7 @@ func (a *Controller) beginFirstRuntime(step int) {
 				return
 			}
 			s.InitialStep = step
-			a.onboarding.page = onboardingConnect
+			a.onboarding.page = onboardingAgents + onboardingPage(step-1)
 			a.showOnboardingToast("本地记忆服务已就绪")
 			a.refreshWizardIntegrations()
 		})
@@ -230,7 +230,7 @@ func (a *Controller) activateFirstRuntimeFromSettings() {
 		return
 	}
 	prepared := s.RuntimePreparation
-	config, selection := a.config, *s
+	config := a.config
 	activate := a.activateFirstRuntime
 	if activate == nil {
 		activate = bootstrap.ActivateFirstRuntime
@@ -251,7 +251,7 @@ func (a *Controller) activateFirstRuntimeFromSettings() {
 		defer releaseStartup()
 		var err error
 		if prepared.ConfigPath == "" {
-			prepared, err = a.prepareSettingsFirstRuntime(ctx, config, selection)
+			prepared, err = a.prepareSettingsFirstRuntime(config)
 		}
 		if err == nil {
 			err = activate(ctx, prepared, reference, row.Digest, g.Revision)
@@ -305,15 +305,10 @@ func (a *Controller) acceptFirstRuntimeActivation(loaded Config, prepared bootst
 	}
 }
 
-func (a *Controller) prepareSettingsFirstRuntime(ctx context.Context, config Config, selection EnvironmentSetupState) (bootstrap.FirstRuntime, error) {
-	tok := a.tokens()
-	options, err := loadEnvironmentOptions(tok, config, selection)
+func (a *Controller) prepareSettingsFirstRuntime(config Config) (bootstrap.FirstRuntime, error) {
+	executable, err := os.Executable()
 	if err != nil {
 		return bootstrap.FirstRuntime{}, err
 	}
-	environment, err := bootstrap.NewEnvironment(ctx, a.host.BootstrapAssets, options)
-	if err != nil {
-		return bootstrap.FirstRuntime{}, err
-	}
-	return environment.PrepareFirstRuntime(ctx, config.ConfigFile, a.host.RuntimeAssets)
+	return bootstrap.OpenLocalRuntime(config.ConfigFile, executable)
 }

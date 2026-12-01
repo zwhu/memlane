@@ -111,7 +111,7 @@ func (a *Controller) onboardingConnectionBatch(rows []AgentConnection) (int, []c
 
 func (a *Controller) onboardingConnectionBusy() bool {
 	s := &a.environment
-	return !s.RuntimeStarted || s.staleRuntimeOwner() || s.ExternalWorkerActive || s.Busy ||
+	return !s.RuntimeStarted || s.staleRuntimeOwner() || s.Busy ||
 		s.RestartingStaleDaemon || a.integrations.Loading || a.integrations.Busy
 }
 
@@ -123,7 +123,7 @@ func (a *Controller) onboardingConnectAction() (string, bool, func()) {
 		return "接入中…", true, nil
 	}
 	if pending == 0 {
-		return "继续", busy, a.showOnboardingProcess
+		return "返回首页", busy, func() { a.navigateOnboarding(onboardingEnv) }
 	}
 	label := "接入其余"
 	if len(rows) == len(previews) {
@@ -171,7 +171,7 @@ func (a *Controller) deferOnboardingConnections() {
 			a.skipOnboardingConnection(row.Kind)
 		}
 	}
-	a.showOnboardingProcess()
+	a.navigateOnboarding(onboardingEnv)
 }
 
 func sameReviewedOnboardingPreview(previous, current controlplane.ConnectionPreview) bool {

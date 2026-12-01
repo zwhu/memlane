@@ -48,7 +48,7 @@ func runMain(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 		return runDev(ctx, args[1:], stdout, stderr)
 	case "setup":
 		return runSetup(ctx, args[1:], stdout, stderr)
-	case "doctor", "install", "connect", "verify", "repair", "stop", "__install-worker", "version", "--version", "--cli":
+	case "doctor", "start", "generation", "connect", "verify", "repair", "stop", "version", "--version", "--cli":
 		return runSetup(ctx, args, stdout, stderr)
 	case "help", "--help", "-h":
 		_, err := io.WriteString(stdout, usage)

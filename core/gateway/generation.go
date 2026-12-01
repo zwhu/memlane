@@ -182,6 +182,11 @@ func (s *Server) generation(w http.ResponseWriter, r *http.Request) {
 	if hasPending, err := s.hasPendingGenerationHandoffs(ctx); err == nil && hasPending {
 		s.maybeReconcileHandoffs(ctx, false)
 	}
+	s.generationSnapshot(w, r)
+}
+
+func (s *Server) generationSnapshot(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	state, err := s.cfg.Store.GetGenerationConfiguration(ctx)
 	if err != nil {
 		writeDomainError(w, err)

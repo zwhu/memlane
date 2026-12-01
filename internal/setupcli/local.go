@@ -1,0 +1,116 @@
+package setupcli
+
+import (
+	"context"
+	"time"
+
+	"github.com/zwhu/memlane/internal/bootstrap"
+)
+
+func (s *session) runtimeBusy(reason string) {
+	s.busy(reason)
+	s.action(readOnly, "doctor")
+}
+
+func (s *session) inspectLocal() (bootstrap.EnvironmentOptions, string) {
+	opts, err := s.localOptions()
+	if err != nil {
+		s.block(ExitFatal, "unsafe_component_environment")
+		return opts, ""
+	}
+	status, err := s.InspectLocalRuntimeFn(s.ctx, s.configPath, s.Executable, s.runtimeAssets, opts)
+	if err != nil {
+		s.block(ExitFatal, "runtime_inspection_failed")
+		return opts, ""
+	}
+	if len(status.Plan.Items) > 0 {
+		s.showPlan(status.Plan)
+	}
+	s.Daemon.State = status.State
+	switch status.State {
+	case "ready", "stopped":
+		s.Components.Complete = true
+		if status.State == "stopped" && s.Command != "start" && !(s.Command == "verify" && s.get("stage") == "components") {
+			s.block(ExitActionRequired, "daemon_stopped")
+			s.action(confirmation, "start")
+		}
+	case "needs_install":
+		s.block(ExitActionRequired, "components_incomplete")
+		s.HumanSteps = append(s.HumanSteps, `在默认 Python 环境运行 uv pip install "cognee==1.6.7"，然后返回 Memlane。`)
+	case "starting":
+		if s.Command != "start" {
+			s.runtimeBusy("daemon_starting")
+		}
+	default:
+		s.block(ExitNeedsReview, "runtime_unavailable")
+	}
+	if status.Detail != "" {
+		s.HumanSteps = append(s.HumanSteps, SanitizeString(status.Detail, s.HomeDir))
+	}
+	return opts, status.State
+}
+
+func (s *session) startLocal() {
+	if !s.checkDisk() || !s.loadSelections() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(s.ctx, 6*time.Minute)
+	defer cancel()
+	s.ctx = ctx
+	opts, state := s.inspectLocal()
+	switch state {
+	case "stopped", "starting":
+		if err := s.StartLocalRuntimeFn(ctx, s.configPath, s.Executable, s.runtimeAssets, opts); err != nil {
+			s.block(ExitNeedsReview, "runtime_start_failed")
+			s.HumanSteps = append(s.HumanSteps, SanitizeString(err.Error(), s.HomeDir))
+			return
+		}
+		// First launch publishes the config during startup.
+		if !s.loadPaths() {
+			return
+		}
+	case "ready":
+	default:
+		return
+	}
+	owner, ok := s.inspectOwner()
+	if !ok {
+		return
+	}
+	if !owner.OwnerLocked || owner.State != "ready" {
+		s.ownerAdvice(owner)
+		if s.ExitCode == ExitOK {
+			s.block(ExitNeedsReview, "runtime_owner_unconfirmed")
+		}
+		return
+	}
+	s.Components.Complete = true
+}
+
+func ownerCurrent(owner bootstrap.OwnerRuntimeStatus, bundled string) bool {
+	return owner.State == "ready" && owner.OwnerLocked && owner.OwnerPhase != "starting" &&
+		!owner.StaleVersionDetected && !owner.GraphAssetsStale && bundled != "" && owner.RunningRuntimeHash == bundled
+}
+
+func (s *session) ownerAdvice(owner bootstrap.OwnerRuntimeStatus) {
+	switch {
+	case owner.State == "mismatch":
+		s.block(ExitNeedsReview, "owner_mismatch")
+	case owner.State == "starting" || owner.OwnerPhase == "starting":
+		s.runtimeBusy("daemon_starting")
+	case owner.StaleVersionDetected:
+		s.Artifacts.OwnerFingerprint = s.Daemon.OwnerFingerprint
+		s.block(ExitActionRequired, "stale_daemon_runtime")
+		s.action(readOnly, "repair", "stale-daemon", "--dry-run")
+		if fp := s.Daemon.OwnerFingerprint; fp != "" {
+			s.action(confirmation, "repair", "stale-daemon", "--apply", "--owner-fingerprint", fp)
+		}
+	case owner.State == "stale_owner":
+		s.block(ExitActionRequired, "stale_owner_receipt")
+		s.action(readOnly, "repair", "stale-owner", "--dry-run")
+		s.action(confirmation, "repair", "stale-owner", "--apply")
+	case owner.State == "stopped" && s.Components.Complete:
+		s.block(ExitActionRequired, "daemon_stopped")
+		s.action(confirmation, "start")
+	}
+}

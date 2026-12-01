@@ -20,9 +20,8 @@ type Host struct {
 	HTTP          *http.Client
 
 	// The composition root injects the embedded installer and runtime files.
-	BootstrapAssets fs.FS
-	RuntimeAssets   fs.FS
-	BrandMark       ui.ImageSource
+	RuntimeAssets fs.FS
+	BrandMark     ui.ImageSource
 
 	WindowHidden    func() bool
 	WindowInactive  func() bool

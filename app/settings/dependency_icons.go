@@ -45,22 +45,14 @@ func dependencyDisplayName(r bootstrap.Requirement) string {
 	}
 }
 
-func dependencyDisplayVersion(item bootstrap.Item, environment *bootstrap.Environment) string {
+func dependencyDisplayVersion(item bootstrap.Item) string {
 	r := item.Requirement
+	if item.Observation.Version != "" {
+		return item.Observation.Version
+	}
 	switch r.ID {
-	case "python", "uv":
-		if item.Observation.Version != "" {
-			return item.Observation.Version
-		}
-		return r.Version
 	case "cognee-source":
-		if len(r.Version) >= 7 {
-			if environment != nil && environment.CogneeSDKVersion != "" {
-				return environment.CogneeSDKVersion + " · " + r.Version[:7]
-			}
-			return r.Version[:7]
-		}
-		return r.Version
+		return r.Version[:min(7, len(r.Version))]
 	case "embedding":
 		return "BGE Small ZH v1.5"
 	case "agent-plugin":
@@ -68,23 +60,6 @@ func dependencyDisplayVersion(item bootstrap.Item, environment *bootstrap.Enviro
 		if len(parts) >= 2 {
 			return strings.Join(parts[:2], " · ")
 		}
-		return r.Version
-	case "runtime":
-		if environment != nil {
-			versions, err := bootstrap.LockedVersions(environment.Runtime.Lock)
-			if err == nil {
-				databases := "LanceDB " + versions["lancedb"]
-				if version := versions["ladybug"]; version != "" {
-					databases += " · Ladybug " + version
-				}
-				return databases + " · FastEmbed " + versions["fastembed"]
-			}
-		}
-		if len(r.Digest) >= 8 {
-			return "锁定版 " + r.Digest[:8]
-		}
-		return r.Version
-	default:
-		return r.Version
 	}
+	return r.Version
 }

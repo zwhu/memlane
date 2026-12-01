@@ -16,7 +16,7 @@ sh scripts/go.sh run ./cmd/memlane dev start --no-ui --config /绝对路径/runt
 # 状态 / 重开窗口 / 停止 / 异常恢复（均支持 --json 输出）
 sh scripts/go.sh run ./cmd/memlane dev {status|open|stop|recover} --config /绝对路径/runtime.json
 
-# 零 Skill Setup CLI（诊断 / 安装规划 / 连接 / 核验 / 修复）
+# 零 Skill Setup CLI（诊断 / 启动 / 连接 / 提炼 / 核验 / 修复）
 sh scripts/go.sh run ./cmd/memlane setup doctor --json
 ```
 
@@ -27,7 +27,7 @@ sh scripts/go.sh run ./cmd/memlane setup doctor --json
 | `dev open` | 拉起独立 `memlane app` 桌面窗口连接现有后台，不启动第二套服务；关闭桌面窗口不会停止后台服务。 |
 | `dev stop` | 核对 `.service-owner` 记录、PID、启动时间与配置路径，按统一超时预算停止所属进程组及子进程并释放日常库锁。 |
 | `dev recover` | 异常退出后安全核验原进程组已消失、目标端口空闲后归档遗留 owner 记录；不终止未知进程，PID 复用或未知监听一律拒绝。 |
-| `setup` | 统一自举与排障 CLI（顶层亦支持 `doctor`/`install`/`connect`/`verify`/`repair`/`stop` 快捷入口），默认只读诊断或 `--plan`/`--dry-run` 预览，变更须显式 `--apply`。 |
+| `setup` | 内置 CLI 提供 `doctor`、`start`、`connect`、`generation`、`verify`、`repair`、`stop`。宿主修改先预览再确认，模型验证通过后启用。 |
 
 ### 开发态运维约束
 
@@ -99,73 +99,8 @@ python3 scripts/task.py -- python3 -m unittest discover -s scripts -p "test_*.py
 - **Hook 调试**：核心宿主统一调用 `memlane hook <host> <event> --gateway-url ... --key-file ...`（支持 `--verbose` 输出脱敏诊断）；`pi` 扩展位于 `engine/agents/pi/`，可通过 `node scripts/test_pi_extension.mjs` 验证加载与事件转发；长尾 MCP 宿主直连网关 `/mcp` 端点。
 - **受管配置编辑**：所有宿主配置读写经 `kit/agents`（支持 JSON/JSONC/TOML 注释保留与原子写入）与冲突检测器（`kit/agents/conflicts.go`）执行，不静默修改第三方插件。
 
-## 国内镜像源与手工终端兜底
+## 首启资源与 Python 环境
 
-**实际净室下载量与磁盘占用以 [安装依赖包瘦身调研](../research/install-dependency-slimming-20261125.md) 实测为准**（全部 7 项合计官方源实测下载 **`550.58 MiB`**、国内源 **`551.28 MiB`**，解压落盘约 **`1.30–1.50 GiB`**；界面保守空间预估含安全余量）。
+`scripts/build_release.py` 按固定版本归档及模型清单的 SHA-256 暂存资源，MyGo 将其放入 `Contents/Resources/onboarding/`。打包完成后再校验实际包内文件。源码归档位于 `service.tar.gz`，模型快照位于 `models/hub/`。运行时复用已验证的资源或从随包资源准备，首次建库前核对官方源码和离线向量编码。
 
-### 1. 7 项首次安装依赖下载源与已证实避坑
-
-| 依赖项（ID） | 实测下载量（原预算） | 国外官方源 | 推荐国内镜像源（实测可用） | 校验方式与已证实避坑 |
-| --- | --- | --- | --- | --- |
-| **引擎运行库**（`runtime`） | `339.61 MiB`（预算 `2 GiB`） | `https://pypi.org/simple/` | 主：`https://pypi.tuna.tsinghua.edu.cn/simple/`（清华 TUNA）<br>备：`https://mirrors.aliyun.com/pypi/simple/`、`https://mirrors.ustc.edu.cn/pypi/simple/` | `uv pip sync --default-index <mirror> --require-hashes --build-constraints requirements.lock`，强制保留 [`core/setup/requirements.lock`](../../core/setup/requirements.lock) 全量哈希校验 |
-| **本地向量模型**（`embedding`） | `91.23 MiB`（`95.66 MB`，7 文件） | `https://huggingface.co/Qdrant/bge-small-zh-v1.5/resolve/46fbe35fd4374a00fee7de77dfddaeb6dd6a2c59/<file>` 与 `https://huggingface.co/BAAI/bge-small-zh-v1.5/resolve/7999e1d3359715c523056ef9478215996d62a620/<file>` | **魔搭社区 ModelScope**：<br>`https://modelscope.cn/models/Qdrant/bge-small-zh-v1.5/resolve/master/<file>` 与 `https://modelscope.cn/models/BAAI/bge-small-zh-v1.5/resolve/master/<file>` | 7 文件与 [`embedding-components.json`](../../engine/embedding-components.json) 逐字节 SHA256 一致。<br>**避坑**：`hf-mirror.com` 会将 `model_optimized.onnx` 302 重定向至海外 `cas-bridge.xethub.hf.co`，不作国内主源 |
-| **Python 3.12.12**（`python`） | `16.85 MiB`（`17.7 MB`） | `https://github.com/astral-sh/python-build-standalone/releases/download/20260211/cpython-3.12.12%2B20260211-aarch64-apple-darwin-install_only_stripped.tar.gz` | **阿里云 npmmirror**：<br>`https://registry.npmmirror.com/-/binary/python-build-standalone/20260211/cpython-3.12.12%2B20260211-aarch64-apple-darwin-install_only_stripped.tar.gz` | 字节数 `17,667,661` 与 [`first-install-components.json`](../../engine/first-install-components.json) 一致，复用同一 SHA256 `22625dea...`。<br>**避坑**：南京大学镜像站（NJU）该构建返回 HTTP 404 |
-| **安装工具 `uv` 0.12.3**（`uv`） | 官方 `16.87 MiB` / 国内 whl `17.57 MiB` | `https://github.com/astral-sh/uv/releases/download/0.12.3/uv-aarch64-apple-darwin.tar.gz`（`17,686,637 B`，SHA256 `546f7f8a...`） | **主（大厂 PyPI CDN wheel）**：清华 TUNA / 阿里云：<br>`https://pypi.tuna.tsinghua.edu.cn/packages/e4/66/ba257c91d69921d773f523c9e4c3ffb04e233694c415517f5ef797403a4f/uv-0.12.3-py3-none-macosx_11_0_arm64.whl`（阿里云 `/pypi/packages/...` 同路径）<br>**备（tar.gz）**：`https://gh-proxy.org/<official_url>` 或 `https://gh-proxy.com/<official_url>` | wheel 为 `18,426,262 B`（SHA256 `7c99f2524fe4b11d74dec85cef9b4d8b725d142dec04cd237f1c06fbdae1ee54`），经 Go `archive/zip` 解出 `uv-0.12.3.data/scripts/uv`。<br>**避坑**：`npmmirror`、`NJU` 均无 `uv`（404）；`ghfast.top` 返回 HTTP 403 |
-| **OpenSSL 3.5.9**（`native_openssl_arm64`） | `10.33 MiB`（`10.8 MB`） | `https://ghcr.io/v2/homebrew/core/openssl/3/blobs/sha256:82b33ce156b289eaf95657b9ec16e8f49cb49c882cdeaeaf57e3e7d67fa85e25`（需匿名头 `Authorization: Bearer QQ==`） | 主：**中科大 USTC**：`https://mirrors.ustc.edu.cn/homebrew-bottles/v2/homebrew/core/openssl/3/blobs/sha256:82b33ce156b289eaf95657b9ec16e8f49cb49c882cdeaeaf57e3e7d67fa85e25`<br>备：**清华 TUNA**：`https://mirrors.tuna.tsinghua.edu.cn/homebrew-bottles/openssl%403-3.5.9.arm64_sequoia.bottle.tar.gz` | 两者均 `10,829,301 B`，复用同一 SHA256 `82b33ce1...`。<br>**避坑**：TUNA 与阿里云的 `/v2/.../blobs/sha256:...` 返回 404，须按站点区分 URL；请求国内镜像时**不得**附带 `Authorization` 头 |
-| **Cognee 上游源码**（`cognee-source`） | `68.95 MiB`（预算 `150 MiB`） | `https://codeload.github.com/topoteretes/cognee/tar.gz/ec6f40859e5f2df9e7862dde27d580ac3268ed43` | 公测主：`https://gh-proxy.org/<codeload_url>`<br>公测备：`https://gh-proxy.com/<codeload_url>` | 强制核对 [`coding-memory-components.json`](../../engine/coding-memory-components.json) 固定 SHA256 `6e11047e...`。<br>**避坑与红线**：`ghfast.top` 对 `codeload` TLS 超时已排除；严禁向第三方反代发送账号/Token，严禁重打包改变归档哈希 |
-| **官方插件参考归档**（`agent-plugin`） | `6.74 MiB`（预算 `20 MiB`） | `https://codeload.github.com/topoteretes/cognee-integrations/tar.gz/a176248914fdb32a78354854b300174203b15a5c` | 公测主：`https://gh-proxy.org/<codeload_url>`<br>公测备：`https://gh-proxy.com/<codeload_url>` | 强制核对固定 SHA256 `a896399a...`；后续发版建议将上游原样归档迁移至自维护国内只读静态源，公益反代降为备选 |
-
-### 2. 下载器、代理与「重新检测」契约
-
-- **系统代理兼容**：[source.go](../../internal/bootstrap/source.go)、[runtime.go](../../internal/bootstrap/runtime.go) 与 [mirrors_proxy.go](../../kit/aiinstaller/mirrors_proxy.go) 读取 macOS 系统代理（`scutil --proxy`）并兼容 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`，避免双击 `.app` 启动丢失代理；代理地址与凭据严禁写入日志或诊断导出包。
-- **不降级安全基线**：切换国内镜像源与国外官方源只改变 URL 与回退顺序，不降低任何 SHA256、TLS HTTPS 或路径归属校验；仅在 host 为 `ghcr.io` 且路径前缀 `/v2/homebrew/core/` 时附带匿名头 `Authorization: Bearer QQ==`。`uv` wheel 经 [tools.go](../../internal/bootstrap/tools.go) 整包校验后由 Go `archive/zip` 解包。
-- **统一「重新检测」**：无论自动下载、失败重试或终端手工准备完成，点击「重新检测」均执行完整 SHA256 校验与离线能力探针，全部通过后放行。
-
-### 3. 官网 `curl` / CLI 手工终端兜底命令
-
-当企业内网或个别镜像节点临时异常时，可在个人终端（继承个人代理）执行以下兜底命令，随后回到 Memlane 点击「重新检测」自动接管校验（界面内「复制安装命令」按钮会自动填入本机目标路径并随源切换更新）：
-
-- **安装工具 `uv`**（[environment.go](../../internal/bootstrap/environment.go) 自动发现 `PATH`、`/opt/homebrew/bin/uv`、`/usr/local/bin/uv`、`~/.local/bin/uv`、`~/.cargo/bin/uv`）：
-  ```sh
-  # 官网一键脚本（默认安装至 ~/.local/bin/uv）
-  curl -LsSf https://astral.sh/uv/install.sh | sh
-  # 或 Homebrew
-  brew install uv
-  ```
-- **Python 3.12**（[probe.go](../../internal/bootstrap/probe.go) 自动扫描 `~/.local/share/uv/python/cpython-3.12*/bin/python3.12` 与 `/opt/homebrew/bin/python3.12`）：
-  ```sh
-  # 国内镜像源推荐
-  UV_PYTHON_INSTALL_MIRROR="https://registry.npmmirror.com/-/binary/python-build-standalone/" uv python install 3.12.12
-  # 国外官方源（或 brew install python@3.12）
-  uv python install 3.12.12
-  ```
-- **Cognee 上游源码（`ec6f408`）**（[source.go](../../internal/bootstrap/source.go) 原生复用 SHA256 匹配的已有归档）：
-  ```sh
-  # 国外官方直链
-  curl -fL --create-dirs -o "<cognee目录>/service.tar.gz" \
-    "https://codeload.github.com/topoteretes/cognee/tar.gz/ec6f40859e5f2df9e7862dde27d580ac3268ed43"
-  # 国内镜像直链
-  curl -fL --create-dirs -o "<cognee目录>/service.tar.gz" \
-    "https://gh-proxy.org/https://codeload.github.com/topoteretes/cognee/tar.gz/ec6f40859e5f2df9e7862dde27d580ac3268ed43"
-  ```
-- **OpenSSL 3.5.9 原生库（`arm64`）**：
-  ```sh
-  # 国内 USTC
-  curl -fL --create-dirs -o "<runtime目录>/native/artifact.tar.gz" \
-    "https://mirrors.ustc.edu.cn/homebrew-bottles/v2/homebrew/core/openssl/3/blobs/sha256:82b33ce156b289eaf95657b9ec16e8f49cb49c882cdeaeaf57e3e7d67fa85e25"
-  # 国外官方 ghcr.io
-  curl -fL --create-dirs -H "Authorization: Bearer QQ==" -o "<runtime目录>/native/artifact.tar.gz" \
-    "https://ghcr.io/v2/homebrew/core/openssl/3/blobs/sha256:82b33ce156b289eaf95657b9ec16e8f49cb49c882cdeaeaf57e3e7d67fa85e25"
-  ```
-- **本地向量模型（`BAAI/bge-small-zh-v1.5`，7 文件）**：按 HuggingFace 快照布局（`hub/models--Qdrant--bge-small-zh-v1.5/snapshots/46fbe35fd4374a00fee7de77dfddaeb6dd6a2c59/` 及 `hub/models--BAAI--bge-small-zh-v1.5/snapshots/7999e1d3359715c523056ef9478215996d62a620/`）使用 `curl -fL --create-dirs` 从 ModelScope 或 HuggingFace 拉取全部 7 文件至 `<组件目录>/embedding-<摘要>/`（或在界面指定已有 `ModelCache` 路径），由 [model.go](../../internal/bootstrap/model.go) `VerifyModelFiles` 逐文件校验 SHA256 并执行离线编码探针。
-- **引擎运行库（`runtime`）**：
-  ```sh
-  uv venv --python "<python3.12>" "<runtime目录>/venv"
-  # 国内清华源锁定同步（含全量哈希校验）
-  uv pip sync --python "<runtime目录>/venv/bin/python" \
-    --default-index https://pypi.tuna.tsinghua.edu.cn/simple/ \
-    --require-hashes --build-constraints "<lock路径>" "<lock路径>"
-  # 国外官方源锁定同步
-  uv pip sync --python "<runtime目录>/venv/bin/python" \
-    --require-hashes --build-constraints "<lock路径>" "<lock路径>"
-  ```
+用户通过 `uv pip install "cognee==1.6.7"` 安装 Python 依赖。App 与 CLI 复用同一套本机检查、启动和健康判断。可用 `start --python /absolute/path/to/python --json` 指定终端环境中的解释器。

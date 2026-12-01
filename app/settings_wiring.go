@@ -6,15 +6,14 @@ import (
 
 	"github.com/zwhu/memlane"
 	"github.com/zwhu/memlane/app/settings"
-	"github.com/zwhu/memlane/engine"
 )
 
 func (a *App) settingsHost() settings.Host {
 	shell := appShellAdapter{a}
 	return settings.Host{
 		Dispatcher: shell, Router: shell, Session: shell, Theme: shell,
-		DispatchReady:   func() bool { return a.Update != nil },
-		BootstrapAssets: engine.BootstrapAssets, RuntimeAssets: memlane.RuntimeAssets, BrandMark: sidebarBrandMark,
+		DispatchReady: func() bool { return a.Update != nil },
+		RuntimeAssets: memlane.RuntimeAssets, BrandMark: sidebarBrandMark,
 		WindowHidden:    func() bool { return a.windowHidden },
 		WindowInactive:  func() bool { return a.windowInactive },
 		OverviewPending: a.coldStartOverviewPending,

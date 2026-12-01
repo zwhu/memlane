@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"os"
-	"path/filepath"
 	"time"
 
 	"github.com/egoist/mygo/ui"
@@ -82,9 +81,9 @@ func (a *Controller) inspectOwnerRuntimeStatus(mode ownerInspectMode) {
 						s.OnboardingRuntimeFailed = false
 						s.Error = "无法核对后台服务版本，请重新检查。"
 					} else if !s.staleRuntimeOwner() && !s.RuntimeStarted {
-						s.Error = s.StaleDaemonError
+						s.RuntimeState, s.Error = "error", s.StaleDaemonError
 						if s.Error == "" {
-							s.Error = "旧版后台已停止，但新版服务尚未启动，请点击重试启动。"
+							s.Error = "旧版后台已停止，请重新检测环境后启动服务。"
 						}
 					}
 					return
@@ -133,11 +132,18 @@ func (a *Controller) retryDailyRuntimeStartup() {
 	if !a.canRetryDailyRuntimeStartup() || s.Busy || s.Loading || s.ownerInspecting || s.RestartingStaleDaemon || !a.canDispatch() {
 		return
 	}
+	if s.RuntimeState == "error" || s.OwnerStatus != nil && s.OwnerStatus.OwnerLocked {
+		a.refreshEnvironment()
+		return
+	}
 	s.RuntimeStartError = ""
 	a.inspectOwnerRuntimeStatus(ownerInspectRetry)
 }
 
 func (s *EnvironmentSetupState) dailyRuntimeRecoveryAction() string {
+	if s.RuntimeState == "error" || s.OwnerStatus != nil && s.OwnerStatus.OwnerLocked {
+		return "重新检测"
+	}
 	if !s.OwnerStatusChecked && !s.AutoRuntimeAttempted {
 		return "重新检查"
 	}
@@ -154,12 +160,19 @@ func (a *Controller) dailyRuntimeStartupError(c *ui.Context) {
 	if action == "重新检查" {
 		title = "无法核对后台服务状态"
 	}
+	if s.RuntimeState == "error" && s.Error != "" {
+		message = s.Error
+	}
 	if message == "" {
-		message = "后台服务尚未启动，可点击右侧按钮重试。"
+		message = "后台服务尚未启动，请检测后查看状态。"
 	}
 	kitui.Row(c, tok, kitui.RowOptions{
 		Key: "daily-runtime-startup-error", Title: title, Error: message,
 		Control: func() {
+			if s.recoverableLockedRuntime() {
+				a.copyRuntimeRecoveryAction(c)
+				return
+			}
 			kitui.SmallButton(c, tok, action, kitui.IconRefresh, a.retryDailyRuntimeStartup).Disabled(s.ownerInspecting || s.Busy || s.Loading)
 		},
 	})
@@ -176,134 +189,26 @@ func (a *Controller) ownerRuntimeInspector() func(context.Context, string, strin
 
 func (a *Controller) advanceFirstRuntimeStartup() {
 	s := &a.environment
-	if !a.initialSetup || a.config.FirstInstall == nil || !s.OwnerStatusChecked || s.OwnerStatus == nil ||
-		!s.Loaded || s.Loading || s.ExternalWorkerActive || s.workerInspecting || s.selectedAgentsSaving || s.Busy || a.integrations.Busy || s.RuntimeStarted || s.FastLaneChecked {
+	if !a.initialSetup || !s.Loaded || s.Loading || s.selectedAgentsSaving || s.Busy ||
+		a.integrations.Busy || s.RuntimeStarted || s.FastLaneChecked ||
+		(a.config.FirstInstall != nil && (!s.OwnerStatusChecked || s.OwnerStatus == nil)) {
 		return
 	}
-	if s.InitialStep <= 1 && !s.staleRuntimeOwner() {
-		return
+	switch {
+	case s.staleRuntimeOwner():
+		a.setInitialStep(2)
+	case s.RuntimeState == "ready":
+		s.FastLaneChecked = true
+		a.beginFirstRuntime(2)
+	case a.onboardingPage() == onboardingConnect || a.onboardingPage() == onboardingProcess:
+		a.onboarding.page = onboardingEnv
 	}
-	s.FastLaneChecked = true
-	if !s.Plan.Complete() {
-		if s.InitialStep == 3 || (s.InitialStep <= 1 && s.staleRuntimeOwner()) {
-			a.setInitialStep(2)
-		}
-		return
-	}
-	if s.staleRuntimeOwner() {
-		a.setInitialStep(3)
-		return
-	}
-	if s.InitialStep == 3 {
-		a.beginFirstRuntime(3)
-	}
-}
-
-func (a *Controller) installWorkerInspector() func(context.Context, string) (bootstrap.InstallWorkerState, bool, error) {
-	if a.inspectInstallWorkerHook != nil {
-		return a.inspectInstallWorkerHook
-	}
-	return bootstrap.InspectInstallWorker
-}
-
-func (a *Controller) inspectInstallWorkerAsync() {
-	s := &a.environment
-	if s.workerInspecting || s.Busy || s.RestartingStaleDaemon || !a.canDispatch() {
-		return
-	}
-	s.workerInspecting = true
-	s.WorkerPollNext = time.Now().Add(time.Second)
-	root := os.Getenv("MEMLANE_BOOTSTRAP_ROOT")
-	inspect := a.installWorkerInspector()
-	wizard, watching := a.initialSetup, a.onboarding.watchWorker
-	wasActive, previous := s.ExternalWorkerActive, s.ExternalWorker
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		worker, active, err := inspect(ctx, root)
-		finished := !active && (wasActive || watching && onboardingWorkerFinished(worker, previous))
-		var lines []onboardingLogLine
-		if wizard && (active || finished) {
-			lines = onboardingWorkerLogLines(worker, previous)
-		}
-		a.dispatch(func() {
-			s.workerInspecting = false
-			defer a.advanceFirstRuntimeStartup()
-			if err != nil && !active {
-				return
-			}
-			s.ExternalWorker, s.ExternalWorkerActive = worker, active
-			if finished {
-				a.onboarding.watchWorker = false
-			}
-			s.appendOnboardingLog(lines)
-			if active && a.initialSetup && a.onboardingPage() < onboardingEnv {
-				s.InitialStep = 2
-				a.onboarding.page = onboardingEnv
-			}
-			if finished {
-				if a.initialSetup && (a.config.FirstInstall == nil || worker.State == "completed" && worker.StartRuntime) {
-					a.reloadConfigAfterWorker(worker)
-				} else {
-					a.refreshEnvironment()
-				}
-			}
-		})
-	}()
-}
-
-func onboardingWorkerFinished(worker, previous bootstrap.InstallWorkerState) bool {
-	switch worker.State {
-	case "completed", "failed", "cancelled", "needs_review":
-		// A prior terminal receipt can still be present while the user is
-		// pasting the takeover command into a new Agent session.
-		return worker.State != previous.State || worker.OperationID != previous.OperationID ||
-			worker.PID != previous.PID || worker.Started != previous.Started
-	default:
-		return false
-	}
-}
-
-func (a *Controller) reloadConfigAfterWorker(worker bootstrap.InstallWorkerState) {
-	currentPath := a.config.ConfigFile
-	go func() {
-		path := currentPath
-		var err error
-		if path == "" {
-			path, err = bootstrap.DefaultRuntimeConfig()
-		}
-		runtimeCompleted := worker.State == "completed" && worker.StartRuntime && worker.ConfigPath != "" &&
-			filepath.Clean(worker.ConfigPath) == filepath.Clean(path)
-		var loaded Config
-		if err == nil {
-			loaded, err = LoadConfig(path)
-		}
-		a.dispatch(func() {
-			s := &a.environment
-			if !a.initialSetup || currentPath != a.config.ConfigFile || s.Busy {
-				return
-			}
-			if err == nil && loaded.FirstInstall != nil && (a.config.FirstInstall == nil || runtimeCompleted) {
-				a.loadRuntimeConfig(loaded)
-				s.FastLaneChecked = false
-				if runtimeCompleted && !s.RuntimeStarted {
-					// The completed receipt selects the resume phase. The owner
-					// and service still need verification before enabling tools.
-					s.InitialStep, a.onboarding.page = 3, onboardingConnect
-					s.OwnerStatusChecked = false
-				}
-				a.InspectOwnerRuntimeStatusAsync()
-			}
-			a.refreshEnvironment()
-		})
-	}()
 }
 
 func (a *Controller) restartStaleRuntimeOwner() {
-	tok := a.tokens()
 	s := &a.environment
 	if !s.OwnerStatusChecked || !s.staleRuntimeOwner() || s.OwnerStatus.OwnerFingerprint == "" ||
-		s.RestartingStaleDaemon || s.ownerInspecting || s.Busy || s.ExternalWorkerActive || s.workerInspecting || s.selectedAgentsSaving || a.integrations.Busy || !a.canDispatch() {
+		s.RestartingStaleDaemon || s.ownerInspecting || s.Busy || s.selectedAgentsSaving || a.integrations.Busy || !a.canDispatch() {
 		return
 	}
 	s.RestartingStaleDaemon, s.StaleDaemonError = true, ""
@@ -328,14 +233,17 @@ func (a *Controller) restartStaleRuntimeOwner() {
 		root := os.Getenv("MEMLANE_BOOTSTRAP_ROOT")
 		var err error
 		if prepared.ConfigPath == "" {
-			var options bootstrap.EnvironmentOptions
-			var environment *bootstrap.Environment
-			options, err = loadEnvironmentOptions(tok, config, selection)
+			options, optionsErr := loadEnvironmentOptions(config, selection)
+			err = optionsErr
+			var executable string
 			if err == nil {
-				environment, err = bootstrap.NewEnvironment(ctx, a.host.BootstrapAssets, options)
+				executable, err = os.Executable()
 			}
 			if err == nil {
-				prepared, err = environment.PrepareFirstRuntimeForUpgrade(ctx, config.ConfigFile, a.host.RuntimeAssets)
+				prepared, err = bootstrap.PrepareLocalRuntimeForUpgrade(ctx, config.ConfigFile, executable, a.host.RuntimeAssets, options)
+				if errors.Is(err, os.ErrNotExist) {
+					err = errors.New("找不到既有运行配置，无法切换旧版本地服务")
+				}
 			}
 		}
 		if err == nil {
@@ -376,7 +284,7 @@ func (a *Controller) restartStaleRuntimeOwner() {
 			a.loadRuntimeConfig(loaded)
 			a.reloadGraphAssetsAfterOwnerSwitch(loaded.GraphAssets)
 			if a.initialSetup {
-				a.setInitialStep(3)
+				a.setInitialStep(2)
 			} else {
 				a.RefreshIntegrations()
 				a.health()
@@ -403,7 +311,7 @@ func (a *Controller) staleDaemonBanner(c *ui.Context) {
 		kitui.Text(c, tok, "为兼容新版功能并保留现有记忆库与已下载组件（零重新下载），请一键切换至新版服务。", kitui.RoleMeta)
 		ui.Row(c).FillWidth().Gap(sp2).AlignItems(ui.Center).Children(func() {
 			kitui.SmallPrimaryButton(c, tok, "立即切换至新版服务", a.restartStaleRuntimeOwner).
-				Disabled(!s.OwnerStatusChecked || s.RestartingStaleDaemon || s.ownerInspecting || s.Busy || s.ExternalWorkerActive || s.workerInspecting || s.selectedAgentsSaving || a.integrations.Busy || s.OwnerStatus.OwnerFingerprint == "")
+				Disabled(!s.OwnerStatusChecked || s.RestartingStaleDaemon || s.ownerInspecting || s.Busy || s.selectedAgentsSaving || a.integrations.Busy || s.OwnerStatus.OwnerFingerprint == "")
 			if !s.OwnerStatusChecked && !s.ownerInspecting && !s.RestartingStaleDaemon {
 				kitui.SmallButton(c, tok, "重新检查", kitui.IconRefresh, a.inspectOwnerRuntimeStatusOnlyAsync)
 			}

@@ -5,34 +5,12 @@ import (
 
 	"github.com/zwhu/memlane/app/api"
 	"github.com/zwhu/memlane/internal/bootstrap"
+	"github.com/zwhu/memlane/internal/controlplane"
 )
 
-type GenerationRef struct {
-	ID       string `json:"id"`
-	Revision int64  `json:"revision"`
-}
-
-type GenerationProfile struct {
-	Mode                  string   `json:"mode"`
-	Provider              string   `json:"provider,omitempty"`
-	BridgeKind            string   `json:"bridge_kind,omitempty"`
-	BridgeProvider        string   `json:"bridge_provider,omitempty"`
-	Model                 string   `json:"model"`
-	AgentModelMode        string   `json:"agent_model_mode,omitempty"`
-	ReasoningEffort       string   `json:"reasoning_effort,omitempty"`
-	Endpoint              string   `json:"endpoint,omitempty"`
-	Temperature           *float64 `json:"temperature,omitempty"`
-	MaxConcurrentRequests *int     `json:"max_concurrent_requests,omitempty"`
-	MaxOutputTokens       *int     `json:"max_output_tokens,omitempty"`
-	CredentialVersion     string   `json:"credential_version,omitempty"`
-	CredentialConfigured  bool     `json:"credential_configured,omitempty"`
-}
-
-type GenerationRow struct {
-	Revision int64             `json:"revision"`
-	Digest   string            `json:"digest"`
-	Profile  GenerationProfile `json:"profile"`
-}
+type GenerationRef = controlplane.GenerationRef
+type GenerationProfile = controlplane.GenerationProfile
+type GenerationRow = controlplane.GenerationRow
 
 type GenerationValidation struct {
 	Phase              string              `json:"phase,omitempty"`
@@ -90,50 +68,22 @@ type GenerationDirectory struct {
 
 func (g *GenerationDirectory) UnmarshalJSON(data []byte) error {
 	type desktopDirectory GenerationDirectory
-	var envelope struct {
-		*desktopDirectory
-		State    *api.GenerationState `json:"state"`
-		Profiles json.RawMessage      `json:"profiles"`
-	}
 	var result GenerationDirectory
-	envelope.desktopDirectory = (*desktopDirectory)(&result)
+	envelope := struct {
+		*desktopDirectory
+		Profiles json.RawMessage `json:"profiles"`
+	}{desktopDirectory: (*desktopDirectory)(&result)}
 	if err := json.Unmarshal(data, &envelope); err != nil {
 		return err
 	}
-	if envelope.State == nil {
-		if len(envelope.Profiles) > 0 {
-			if err := json.Unmarshal(envelope.Profiles, &result.Profiles); err != nil {
-				return err
-			}
-		}
-	} else {
-		var profiles []struct {
-			GenerationProfile
-			ProfileID string `json:"profile_id"`
-			Revision  int64  `json:"revision"`
-			Digest    string `json:"digest"`
-			Removed   bool   `json:"removed"`
-		}
-		if err := json.Unmarshal(envelope.Profiles, &profiles); err != nil {
-			return err
-		}
-		result.Profiles = make(map[string][]GenerationRow)
-		for _, p := range profiles {
-			if !p.Removed {
-				result.Profiles[p.ProfileID] = append(result.Profiles[p.ProfileID], GenerationRow{p.Revision, p.Digest, p.GenerationProfile})
-			}
-		}
-		state := envelope.State
-		result.Revision, result.StartupError = int64(state.Revision), state.StartupError
-		if state.ActiveProfileID != "" && state.ActiveRevision > 0 {
-			result.Active = &GenerationRef{state.ActiveProfileID, int64(state.ActiveRevision)}
-		}
-		if state.NextProfileID != "" && state.NextRevision > 0 {
-			result.Next = &GenerationRef{state.NextProfileID, int64(state.NextRevision)}
-		}
-		if result.OutputLanguage == "" && result.ModelStatus != nil {
-			result.OutputLanguage = result.ModelStatus.OutputLanguage
-		}
+	var directory controlplane.GenerationDirectory
+	if err := json.Unmarshal(data, &directory); err != nil {
+		return err
+	}
+	result.Revision, result.StartupError = directory.Revision, directory.StartupError
+	result.Active, result.Next, result.Profiles = directory.Active, directory.Next, directory.Profiles
+	if result.OutputLanguage == "" && result.ModelStatus != nil {
+		result.OutputLanguage = result.ModelStatus.OutputLanguage
 	}
 	*g = result
 	return nil

@@ -53,8 +53,8 @@ Memlane 把这些项目知识沉淀在你自己的 Mac 上，供所有接入的 
 
 1. 从 [GitHub Releases](https://github.com/zwhu/memlane/releases) 下载最新的 `.dmg`，把 Memlane 拖入「应用程序」。
 2. 内测版使用 ad-hoc 签名、尚未经 Apple 公证，首次打开会被系统拦截：前往 **系统设置 → 隐私与安全性**，点击「仍要打开」。
-3. 按首次启动引导准备运行环境（支持国内镜像源 / 国外官方源，所有下载均校验固定 SHA256），然后在设置中接入你的 Agent。
-4. **零 Skill Setup CLI**：`Memlane.app` 内置只读诊断与受控安装命令行（`/Applications/Memlane.app/Contents/MacOS/Memlane {doctor|install|connect|verify|repair} --json`），可直接让本机 Coding Agent 按预览确认流程协助完成首装、升级自救或接入排障，无需安装 Skill。
+3. 当前开发版首启可复制 `uv pip install "cognee==1.6.7"` 在默认 Python 环境执行，也可将页面展示的提示词复制给本机 Agent。服务就绪后可接入宿主并选择提炼模型。
+4. **零 Skill Setup CLI**：`Memlane.app` 内置本机服务与宿主配置命令行（`/Applications/Memlane.app/Contents/MacOS/Memlane {doctor|start|connect|generation|verify|repair} --json`），可直接让本机 Coding Agent 按预览确认流程协助完成首装、升级自救或接入排障，无需安装 Skill。
 
 完整步骤、Agent 协助模板、已知限制与卸载方法见 [内测安装指南](docs/product/beta-install-guide.md)。
 
@@ -72,7 +72,7 @@ Memlane 把这些项目知识沉淀在你自己的 Mac 上，供所有接入的 
 
 - 记忆正文、向量与图谱都保存在本机，不上传到 Memlane 的任何服务器（Memlane 本身没有云端服务）。
 - 提炼记忆时，相关对话内容会发送给**你选择的**模型：本机 Agent 的模型代理、你配置的 LLM Provider，或本地 Ollama。
-- 首次准备运行环境时会从镜像源或官方源下载依赖，「检查更新」只会访问 GitHub Releases。
+- 首次安装 Cognee 时，uv 使用当前配置的 Python 包源。固定源码和向量模型随 App 提供。「检查更新」会访问 GitHub Releases。
 
 ## 从源码构建
 

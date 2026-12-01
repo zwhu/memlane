@@ -48,12 +48,24 @@ func TestCaptureFocusedOnboardingScreenshots(t *testing.T) {
 				beta3RequireWindowLabels(t, tt, label)
 				fixtureImage(t, tt, "onboarding-"+name+"-"+theme)
 			}
-			save("welcome", "记忆提炼")
+			save("install", "安装本地记忆服务")
+			clickProjectUI(t, tt, "1. 复制命令，在终端安装")
+			save("install-command", "复制命令")
+			clickProjectUI(t, tt, "2. 让你的 Agent 帮忙安装")
+			save("install-agent", "复制提示词")
 			a.onboarding.page = onboardingAgents
 			save("selection", "从哪些 Agent 采集对话？")
 			a.onboarding.page = onboardingEnv
-			s.Plan.Items[0].Observation.Status = bootstrap.Available
-			save("environment", "记忆库和语义搜索模型保存在这台 Mac 上。")
+			s.RuntimeState = "stopped"
+			save("environment-stopped", "Memlane 服务已停止")
+			s.RuntimeState, s.Error = "error", "本地向量模型未通过校验"
+			save("environment-package-error", "指定已有 Python")
+			s.Error, s.lockedRuntimeFailure, s.OwnerStatusChecked = "记忆引擎已退出", true, true
+			s.OwnerStatus = &bootstrap.OwnerRuntimeStatus{State: "ready", OwnerLocked: true, OwnerFingerprint: strings.Repeat("a", 64)}
+			save("environment-owner-recovery", "复制恢复步骤")
+			s.OwnerStatus, s.OwnerStatusChecked, s.lockedRuntimeFailure, s.Error = nil, false, false, ""
+			s.RuntimeStarted = true
+			save("environment-ready", "本地记忆服务已就绪")
 
 			s.InitialStep, s.RuntimeStarted = 3, true
 			a.onboarding.page = onboardingConnect
@@ -115,170 +127,26 @@ func TestBeta3AgentSelectionPersistsEmptyAndMultipleChoices(t *testing.T) {
 		t.Fatal(err)
 	}
 	a, updates, tt := openWizard()
-	if a.environment.InitialStep != 1 || a.onboardingPage() != onboardingWelcome ||
-		!slices.Equal(a.environment.SelectedAgents, []string{"trae_ide", "pi"}) || a.environment.SelectedAgentsExplicit {
-		t.Fatalf("default selections or first page incorrect: %v", a.environment.SelectedAgents)
+	if a.onboardingPage() != onboardingEnv || len(a.environment.SelectedAgents) != 0 || a.environment.SelectedAgentsExplicit {
+		t.Fatalf("host discovery implicitly selected Agents: %v", a.environment.SelectedAgents)
 	}
-	a.environment.Loaded = true
-	clickProjectUI(t, tt, "开始设置")
+	a.environment.RuntimeStarted = true
+	tt.Frame()
+	clickProjectUI(t, tt, "连接 Agent")
 	clickProjectUI(t, tt, "选择 pi")
 	drainReading(t, updates, func() bool { return !a.environment.selectedAgentsSaving })
 	a, updates, tt = openWizard()
-	if !slices.Equal(a.environment.SelectedAgents, []string{"trae_ide"}) || !a.environment.SelectedAgentsExplicit {
+	if !slices.Equal(a.environment.SelectedAgents, []string{"pi"}) || !a.environment.SelectedAgentsExplicit {
 		t.Fatalf("selection did not reload: %v", a.environment.SelectedAgents)
 	}
-	a.environment.Loaded = true
-	clickProjectUI(t, tt, "开始设置")
-	clickProjectUI(t, tt, "选择 TRAE CN")
+	a.environment.RuntimeStarted = true
+	tt.Frame()
+	clickProjectUI(t, tt, "连接 Agent")
+	clickProjectUI(t, tt, "选择 pi")
 	drainReading(t, updates, func() bool { return !a.environment.selectedAgentsSaving })
-	a, updates, tt = openWizard()
+	a, _, _ = openWizard()
 	if len(a.environment.SelectedAgents) != 0 || !a.environment.SelectedAgentsExplicit {
 		t.Fatalf("saved empty selection was lost: %v", a.environment.SelectedAgents)
-	}
-	a.environment.Loaded = true
-	clickProjectUI(t, tt, "开始设置")
-	clickProjectUI(t, tt, "跳过接入，继续准备环境")
-	drainReading(t, updates, func() bool { return !a.environment.selectedAgentsSaving })
-	if a.environment.InitialStep != 2 || a.onboardingPage() != onboardingEnv {
-		t.Fatal("empty selection blocked preparing the environment")
-	}
-}
-
-func TestBeta3FocusedOnboardingWelcomeAndSupport(t *testing.T) {
-	for _, dark := range []bool{false, true} {
-		t.Run(map[bool]string{false: "light", true: "dark"}[dark], func(t *testing.T) {
-			a := newTestHost(Config{}, os.ErrNotExist)
-			s := &a.environment
-			s.HostsLoaded, s.Loaded, s.SelectedAgents = true, true, []string{"trae_ide", "pi"}
-			s.Hosts = []bootstrap.DetectedHost{
-				{Kind: "trae_ide", DisplayName: "TRAE CN", BetaPrimary: true, Detected: true},
-				{Kind: "pi", DisplayName: "pi", BetaPrimary: true, Detected: true, Executable: "/test/bin/pi", SupportsProcessingCLI: true},
-				{Kind: "codex", DisplayName: "Codex", BetaPrimary: true, InstallCommand: "npm i -g @openai/codex", SupportsProcessingCLI: true},
-			}
-			show := false
-			tt := ui.NewTester(func(c *ui.Context) {
-				if show {
-					a.View(c)
-				}
-			}, 1200, 820)
-			tt.SetDark(dark)
-			tt.SetPreferences(ui.Preferences{ReduceMotion: true})
-			show = true
-			tt.Frame()
-			if !tt.HasText("换个 Agent，接着做。") || !tt.HasText("已检测到 2 个 Agent") || tt.HasText("上一步") || tt.FramePending() {
-				t.Fatalf("unexpected welcome: %v", tt.Texts())
-			}
-			fixtureImage(t, tt, "focused-welcome-"+t.Name()[strings.LastIndex(t.Name(), "/")+1:])
-			clickProjectUI(t, tt, "让 Agent 代我安装")
-			if !tt.HasText("每次要改动前先给你看预览") || tt.HasText("human_steps") {
-				t.Fatal("takeover dialog must show plain language before revealing the prompt")
-			}
-			clickProjectUI(t, tt, "查看完整指令")
-			if !tt.HasText("human_steps") {
-				t.Fatal("full takeover prompt not visible")
-			}
-			tt.Key(0, ui.KeyEscape)
-			if a.onboarding.takeover || a.onboardingPage() != onboardingWelcome {
-				t.Fatal("Escape failed to dismiss takeover")
-			}
-			clickProjectUI(t, tt, "让 Agent 代我安装")
-			clickProjectUI(t, tt, "复制指令")
-			expected := agentTakeoverFreshInstallPrompt([]string{"trae_ide", "pi"})
-			if tt.Clipboard() != expected || a.onboarding.takeover {
-				t.Fatal("copy did not include both detected Agents")
-			}
-			clickProjectUI(t, tt, "开始设置")
-			first, ok1 := tt.Find("选择 TRAE CN")
-			second, ok2 := tt.Find("选择 pi")
-			if !ok1 || !ok2 || first.Y != second.Y || second.X <= first.X || tt.HasText("Codex") || tt.HasText("已安装") ||
-				!tt.HasText("也可用于提炼记忆") || !tt.HasText("自动采集与召回") {
-				t.Fatalf("unexpected Agent grid: %v", tt.Texts())
-			}
-			clickProjectUI(t, tt, "查看支持列表")
-			if !tt.HasText("已检测到") || !tt.HasText("Codex") || !tt.HasText("npm i -g @openai/codex") {
-				t.Fatalf("support list incomplete: %v", tt.Texts())
-			}
-			clickProjectUI(t, tt, "复制安装命令 Codex")
-			if tt.Clipboard() != "npm i -g @openai/codex" {
-				t.Fatal("support list did not copy install command")
-			}
-			tt.Key(0, ui.KeyEscape)
-			s.Hosts[0].Detected, s.Hosts[1].Detected = false, false
-			tt.Frame()
-			if !tt.HasText("还没有检测到支持的 Agent") || !tt.HasText("Memlane 支持的 Agent") || !tt.HasText("跳过接入，继续准备环境") {
-				t.Fatalf("zero detected state is incomplete: %v", tt.Texts())
-			}
-			clickProjectUI(t, tt, "上一步")
-			if tt.HasText("让 Agent 代我安装") {
-				t.Fatal("takeover shown without a detected Agent")
-			}
-		})
-	}
-}
-
-func TestBeta3EnvironmentTechnicalDisclosureAndProgress(t *testing.T) {
-	a := setupLayoutFixture()
-	s := &a.environment
-	s.Plan.Items[4].Requirement.Version = "BAAI/bge-small-zh-v1.5"
-	tt := ui.NewTester(a.View, 1200, 820)
-	for _, label := range []string{"隔离运行环境", "本地记忆引擎", "本地语义搜索模型", "Agent 接入组件", "启动本地记忆服务"} {
-		if !tt.HasText(label) {
-			t.Errorf("missing capability %q", label)
-		}
-	}
-	if tt.HasText("BAAI/bge-small-zh-v1.5") {
-		t.Fatal("technical detail shown before disclosure")
-	}
-	tt.Advance(700 * time.Millisecond)
-	fixtureImage(t, tt, "beta3-setup-environment")
-	clickProjectUI(t, tt, "技术清单（版本、校验值与安装位置）")
-	if !tt.HasText("BAAI/bge-small-zh-v1.5") {
-		t.Fatal("technical disclosure omitted model version")
-	}
-	clickProjectUI(t, tt, "技术清单（版本、校验值与安装位置）")
-	s.Busy = true
-	s.Progress = bootstrap.InstallProgress{
-		Component: "embedding", Stage: "downloading", BytesDone: 42 << 20, BytesTotal: 96 << 20,
-		BytesPerSec: 12.4 * (1 << 20), Mirror: "mirror.example.test", FallbackAttempt: 2, FallbackTotal: 3, Elapsed: 68 * time.Second,
-	}
-	tt.Frame()
-	for _, label := range []string{"正在下载", "42.0 / 96.0 MiB", "12.4 MiB/s", "mirror.example.test"} {
-		if !tt.HasText(label) {
-			t.Errorf("missing progress metric %q, texts %v", label, tt.Texts())
-		}
-	}
-	fixtureImage(t, tt, "beta3-setup-progress")
-	s.Busy, s.ExternalWorkerActive = false, true
-	s.ExternalWorker = bootstrap.InstallWorkerState{Stage: "downloading", Component: "agent-plugin", Indeterminate: true, BytesDone: 2 << 20, ElapsedMs: 14000, FallbackAttempt: 2, FallbackTotal: 4}
-	tt.Frame()
-	if !tt.HasText("命令行安装进行中") || tt.HasText("停止") {
-		t.Fatalf("external worker not displayed as read-only: %v", tt.Texts())
-	}
-	a.runEnvironment(true)
-	if s.Busy || !strings.Contains(s.Message, "命令行正在后台安装组件") {
-		t.Fatal("local start did not guard against an external worker")
-	}
-}
-
-func TestBeta3InstallPreflightCatchesNewExternalWorker(t *testing.T) {
-	a := setupLayoutFixture()
-	s := &a.environment
-	root := t.TempDir()
-	s.Environment = &bootstrap.Environment{Options: bootstrap.EnvironmentOptions{Root: root}}
-	s.Review = true
-	a.inspectInstallWorkerHook = func(_ context.Context, actualRoot string) (bootstrap.InstallWorkerState, bool, error) {
-		if actualRoot != root {
-			t.Error("installation preflight checked the wrong component root")
-		}
-		return bootstrap.InstallWorkerState{Stage: "downloading", OperationID: "cli-install", Component: "python"}, true, nil
-	}
-	updates := make(chan func(), 8)
-	a.dispatch = func(fn func()) { updates <- fn }
-	a.runEnvironment(true)
-	drainReading(t, updates, func() bool { return !s.Busy })
-	if !s.ExternalWorkerActive || s.ExternalWorker.OperationID != "cli-install" || s.Review ||
-		s.Journal.ApprovedDigest != "" || s.Cancel != nil {
-		t.Fatal("local consent or installation was recorded after a CLI worker acquired the lock")
 	}
 }
 
@@ -333,12 +201,12 @@ func TestBeta3LegacyWizardOnlyRestartsStaleOwnerOnClick(t *testing.T) {
 	a.InspectOwnerRuntimeStatusAsync()
 	drainReading(t, updates, func() bool { return s.OwnerStatusChecked })
 	tt := ui.NewTester(a.View, 1200, 820)
-	if s.InitialStep != 3 || !s.FastLaneChecked || s.Busy || s.RuntimeStarted || restarts.Load() != 0 ||
+	if s.InitialStep != 2 || s.Busy || s.RuntimeStarted || restarts.Load() != 0 ||
 		!tt.HasText("检测到旧版后台仍在运行") || !tt.HasText("立即切换至新版服务") {
-		t.Fatal("ready legacy installation did not offer explicit recovery on step 3")
+		t.Fatal("ready legacy installation did not offer explicit recovery on the home screen")
 	}
 	wizard, err := bootstrap.ReadFirstWizardState(config.ConfigFile)
-	if err != nil || wizard.Stage != bootstrap.WizardStageConnectAndEnable {
+	if err != nil || wizard.Stage != bootstrap.WizardStagePrepareEnv {
 		t.Fatalf("fast-lane progress was not persisted: %+v %v", wizard, err)
 	}
 	clickProjectUI(t, tt, "复制救援指令交给 Agent")
@@ -539,7 +407,7 @@ func TestBeta3StaleOwnerUpgradeRequiresExistingRuntimeConfig(t *testing.T) {
 	a.dispatch = func(fn func()) { updates <- fn }
 	a.restartStaleRuntimeOwner()
 	drainReading(t, updates, func() bool { return !s.RestartingStaleDaemon })
-	if !strings.Contains(s.StaleDaemonError, "open "+configPath+":") {
+	if !strings.Contains(s.StaleDaemonError, "找不到既有运行配置") {
 		t.Fatalf("upgrade preparation did not report the missing runtime configuration: %q", s.StaleDaemonError)
 	}
 	if _, err := os.Stat(configPath); !os.IsNotExist(err) {
@@ -609,26 +477,24 @@ func TestBeta3DailyStartupFailureRequiresExplicitRetry(t *testing.T) {
 				t.Fatal("opening service settings hid the runtime recovery action")
 			}
 			drainReading(t, updates, func() bool { return !s.Loading })
-			tt.Frame()
-			if !tt.HasText(s.RuntimeStartError) || !tt.HasText("重试启动") {
-				t.Fatal("completing environment detection hid the runtime recovery action")
-			}
-			s.Error = "environment error from previous detection"
-			a.refreshEnvironment()
-			if s.Error != "" || s.RuntimeStartError != "synthetic startup failure" {
-				t.Fatal("explicit environment refresh cleared the runtime startup error")
-			}
-			drainReading(t, updates, func() bool { return !s.Loading })
 			tt.SetDark(true)
-			if !tt.HasText(s.RuntimeStartError) || !tt.HasText("重试启动") {
-				t.Fatal("service settings lost the runtime recovery action in dark appearance")
+			tt.Frame()
+			if !tt.HasText("重新检测") || tt.HasText("重试启动") || !tt.HasText("missing-environment.json") {
+				t.Fatal("service settings offered an ineffective retry for a configuration error")
 			}
 			a.page = "总览"
 			tt.Frame()
-			if !tt.HasText(s.RuntimeStartError) || !tt.HasText("重试启动") {
-				t.Fatal("overview lost the runtime recovery action after environment detection")
+			if !tt.HasText("重新检测") || tt.HasText("重试启动") {
+				t.Fatal("overview offered an ineffective retry for a configuration error")
 			}
+			a.config.ServiceEnvironmentFile = ""
+			a.inspectLocalRuntime = func(context.Context, string, bootstrap.EnvironmentOptions) (bootstrap.LocalRuntimeStatus, error) {
+				return bootstrap.LocalRuntimeStatus{State: "stopped"}, nil
+			}
+			clickProjectUI(t, tt, "重新检测")
+			drainReading(t, updates, func() bool { return !s.Loading })
 			tt.SetDark(false)
+			tt.Frame()
 			clickProjectUI(t, tt, "重试启动")
 			waitForStartup(2)
 		})
@@ -703,7 +569,7 @@ func TestBeta3WizardFailedStaleOwnerRestartAfterStopRequiresExplicitStartup(t *t
 	}
 	_, item := environmentFixture()
 	item.Observation.Status = bootstrap.Available
-	s.InitialStep, s.Loaded, s.HostsLoaded, s.FastLaneChecked = 3, true, true, true
+	s.InitialStep, s.Loaded, s.HostsLoaded, s.FastLaneChecked = 2, true, true, true
 	s.Plan.Items = []bootstrap.Item{item}
 	s.OwnerStatusChecked = true
 	s.OwnerStatus = &bootstrap.OwnerRuntimeStatus{StaleVersionDetected: true, OwnerFingerprint: "old-owner"}
@@ -713,8 +579,8 @@ func TestBeta3WizardFailedStaleOwnerRestartAfterStopRequiresExplicitStartup(t *t
 	a.dispatch = func(fn func()) { updates <- fn }
 	a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("{}")) })}
 	a.detectLocalHosts = func(bootstrap.HostDetectOptions) []bootstrap.DetectedHost { return nil }
-	a.inspectInstallWorkerHook = func(context.Context, string) (bootstrap.InstallWorkerState, bool, error) {
-		return bootstrap.InstallWorkerState{}, false, nil
+	a.inspectLocalRuntime = func(context.Context, string, bootstrap.EnvironmentOptions) (bootstrap.LocalRuntimeStatus, error) {
+		return bootstrap.LocalRuntimeStatus{State: "stopped", Plan: s.Plan}, nil
 	}
 	const restartError = "synthetic failure after stopping old owner"
 	a.restartStaleRuntimeOwnerHook = func(context.Context, bootstrap.FirstRuntime, string) error {
@@ -733,28 +599,29 @@ func TestBeta3WizardFailedStaleOwnerRestartAfterStopRequiresExplicitStartup(t *t
 	clickProjectUI(t, tt, "立即切换至新版服务")
 	drainReading(t, updates, func() bool { return !s.RestartingStaleDaemon && !s.ownerInspecting })
 	tt.Frame()
-	if s.InitialStep != 3 || s.staleRuntimeOwner() || !s.OwnerStatusChecked || !s.FastLaneChecked ||
+	if s.InitialStep != 2 || s.staleRuntimeOwner() || !s.OwnerStatusChecked || !s.FastLaneChecked ||
 		s.Busy || s.RuntimeStarted || startups.Load() != 0 || s.Error != restartError ||
-		!tt.HasText(restartError) || !tt.HasText("重试启动") {
+		!tt.HasText(restartError) || !tt.HasText("重新检测") || tt.HasText("重新启动服务") {
 		t.Fatalf("wizard did not remain stopped with explicit recovery: error=%q, busy=%t, startups=%d", s.Error, s.Busy, startups.Load())
 	}
 
+	a.config.ServiceEnvironmentFile = ""
 	a.RefreshOnFocus(a.page == "设置")
 	drainReading(t, updates, func() bool {
-		return !s.ownerInspecting && !s.workerInspecting && !s.HostsLoading && !s.Loading
+		return !s.ownerInspecting && !s.HostsLoading && !s.Loading
 	})
 	if s.Busy || s.RuntimeStarted || startups.Load() != 0 {
 		t.Fatal("window focus implicitly started the wizard runtime")
 	}
 	tt.SetDark(true)
 	tt.Frame()
-	clickProjectUI(t, tt, "重试启动")
+	clickProjectUI(t, tt, "启动服务")
 	if !s.Busy || s.Error != "" {
 		t.Fatal("wizard retry did not start or clear the recovery error")
 	}
 	drainReading(t, updates, func() bool { return !s.Busy && !a.integrations.Loading })
-	if s.InitialStep != 3 || !s.RuntimeStarted || s.AutoRuntimeAttempted || startups.Load() != 1 {
-		t.Fatal("explicit retry did not start the wizard runtime exactly once on step 3")
+	if s.InitialStep != 2 || !s.RuntimeStarted || s.AutoRuntimeAttempted || startups.Load() != 1 {
+		t.Fatal("explicit retry did not start the wizard runtime exactly once on the home screen")
 	}
 }
 
@@ -919,34 +786,15 @@ func setupLayoutFixture() *testHost {
 	return a
 }
 
-func TestFocusedOnboardingStageMappingAndKeyboard(t *testing.T) {
+func TestFocusedOnboardingHomeGatesIndependentConfigurationActions(t *testing.T) {
 	a := setupLayoutFixture()
 	s := &a.environment
-	s.InitialStep, s.HostsLoaded = 1, true
+	s.HostsLoaded = true
 	tt := ui.NewTester(a.View, 1200, 820)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true})
-	if a.onboardingPage() != onboardingWelcome {
-		t.Fatal("fresh startup must show welcome")
-	}
-	tt.Key(0, ui.KeyEnter)
-	if a.onboardingPage() != onboardingAgents || s.InitialStep != 1 {
-		t.Fatal("welcome Enter didn't enter step 1")
-	}
-	tt.Key(0, ui.KeyEnter)
-	if a.onboardingPage() != onboardingEnv || s.InitialStep != 2 {
-		t.Fatal("step 1 Enter didn't enter step 2")
-	}
 	a.navigateOnboarding(onboardingConnect)
-	if a.onboardingPage() != onboardingEnv {
-		t.Fatal("connection allowed before runtime start")
-	}
-	before, ok := tt.Find("准备本地记忆环境")
-	if !ok || before.X != 300 || before.Y < 92 || before.Y > 115 {
-		t.Fatalf("environment content alignment: %+v, found=%v", before, ok)
-	}
-	footer, ok := tt.Find("上一步")
-	if !ok || footer.Y < 756 || footer.Y+footer.H > 820 {
-		t.Fatalf("footer alignment: %+v, found=%v", footer, ok)
+	if a.onboardingPage() != onboardingEnv || tt.HasText("配置记忆提炼") {
+		t.Fatal("configuration allowed before runtime is ready")
 	}
 	clickProjectUI(t, tt, "遇到问题")
 	clickProjectUI(t, tt, "查看环境详情")
@@ -963,25 +811,15 @@ func TestFocusedOnboardingStageMappingAndKeyboard(t *testing.T) {
 	}
 	s.RuntimeStarted = true
 	a.integrations.Loaded, a.integrations.GenerationLoaded = true, true
-	a.navigateOnboarding(onboardingConnect)
 	tt.Frame()
-	if s.InitialStep != 3 || a.onboardingPage() != onboardingProcess || !tt.HasText("用哪个模型提炼记忆？") {
-		t.Fatalf("empty selection did not skip connection: %v", tt.Texts())
+	clickProjectUI(t, tt, "配置记忆提炼")
+	if a.onboardingPage() != onboardingProcess || !tt.HasText("用哪个模型提炼记忆？") {
+		t.Fatalf("model configuration not available directly from home: %v", tt.Texts())
 	}
-	clickProjectUI(t, tt, "返回选择 Agent")
+	clickProjectUI(t, tt, "返回首页")
+	clickProjectUI(t, tt, "连接 Agent")
 	if a.onboardingPage() != onboardingAgents {
-		t.Fatal("could not revise empty selection")
-	}
-	s.SelectedAgents = []string{"pi"}
-	a.navigateOnboarding(onboardingConnect)
-	if a.onboardingPage() != onboardingConnect {
-		t.Fatal("selected host must be reviewed before connecting")
-	}
-	a.showOnboardingProcess()
-	tt.Frame()
-	clickProjectUI(t, tt, "上一步")
-	if a.onboardingPage() != onboardingConnect {
-		t.Fatal("back did not return to selected host")
+		t.Fatal("agent selection not available directly from home")
 	}
 }
 
@@ -1031,8 +869,10 @@ func TestSettingsEnvironmentShowsLadybugInRuntimeSummary(t *testing.T) {
 	darkBefore := testTokens.Dark
 	t.Cleanup(func() { applyAppearance(darkBefore) })
 	a := setupLayoutFixture()
-	a.environment.Environment = &bootstrap.Environment{
-		Runtime: bootstrap.RuntimeDriver{Lock: []byte("lancedb==0.39.0\nladybug==0.19.0\nfastembed==0.9.1\n")},
+	for i := range a.environment.Plan.Items {
+		if a.environment.Plan.Items[i].Requirement.ID == "runtime" {
+			a.environment.Plan.Items[i].Observation.Version = "LanceDB 0.39.0 · Ladybug 0.19.0 · FastEmbed 0.9.1"
+		}
 	}
 	const summary = "LanceDB 0.39.0 · Ladybug 0.19.0 · FastEmbed 0.9.1"
 	for _, appearance := range []struct {
@@ -1053,25 +893,5 @@ func TestSettingsEnvironmentShowsLadybugInRuntimeSummary(t *testing.T) {
 			}
 			fixtureImage(t, tt, "environment-runtime-"+appearance.name)
 		})
-	}
-}
-
-func TestOnboardingMascotPausesWhenWindowLosesFocus(t *testing.T) {
-	a := setupLayoutFixture()
-	a.environment.InitialStep, a.environment.HostsLoaded = 1, true
-	tt := ui.NewTester(a.View, 1200, 820)
-	tt.Advance(time.Second)
-	if !tt.FramePending() {
-		t.Fatal("focused welcome mascot is not animating")
-	}
-	a.windowInactive = true
-	tt.Frame()
-	if tt.FramePending() {
-		t.Fatal("unfocused welcome mascot still requests animation frames")
-	}
-	a.windowInactive = false
-	tt.Frame()
-	if !tt.FramePending() {
-		t.Fatal("welcome mascot did not resume after focus returned")
 	}
 }

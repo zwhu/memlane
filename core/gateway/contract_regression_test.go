@@ -20,6 +20,7 @@ import (
 	"github.com/zwhu/memlane/core/engine"
 	"github.com/zwhu/memlane/core/gateway"
 	"github.com/zwhu/memlane/core/gateway/completion"
+	"github.com/zwhu/memlane/core/hooks"
 	"github.com/zwhu/memlane/kit/agents"
 )
 
@@ -1220,13 +1221,34 @@ func TestContractConnectionsReturnsRichCaptureAndProfileState(t *testing.T) {
 		t.Fatalf("unexpected agent-trae connection row: %+v", traeRow)
 	}
 
-	// agent-pi: managed host-binding.json, no saved receipts -> waiting_session.
+	// agent-pi: a managed binding requires the executable extension.
 	piRow := byID["agent-pi"]
+	piProfile := filepath.Join(home, ".pi", "agent")
+	if piRow["status"] != "registered" || piRow["detected"] != true ||
+		piRow["profile"] != piProfile || piRow["new_sessions"] != float64(0) ||
+		piRow["needs_hook_repair"] != true || piRow["capture"] != nil {
+		t.Fatalf("binding alone marked Pi installed: %+v", piRow)
+	}
+	if _, err := hooks.InstallHostConfig(hooks.InstallOptions{
+		Host: hooks.HostPi, ProfileDir: piProfile, GatewayURL: "http://127.0.0.1:18174", KeyFile: "/tmp/k", Apply: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	code, withPi := doHTTPJSON(t, srv, http.MethodGet, "/api/connections", "", mgmtHeaders())
+	if code != http.StatusOK {
+		t.Fatalf("GET /api/connections after Pi installation = %d", code)
+	}
+	for _, raw := range withPi["connections"].([]any) {
+		row := raw.(map[string]any)
+		if row["instance_id"] == "agent-pi" {
+			piRow = row
+			break
+		}
+	}
 	piCap, _ := piRow["capture"].(map[string]any)
-	if piRow["status"] != "configured_pending_new_session" || piRow["detected"] != true ||
-		piRow["profile"] != filepath.Join(home, ".pi", "agent") || piRow["new_sessions"] != float64(0) ||
+	if piRow["status"] != "configured_pending_new_session" || piRow["needs_hook_repair"] != false ||
 		piRow["environment_verified"] != nil || piCap == nil || piCap["state"] != "waiting_session" {
-		t.Fatalf("unexpected agent-pi connection row: %+v", piRow)
+		t.Fatalf("installed agent-pi did not wait for receipt: %+v", piRow)
 	}
 
 	// agent-traex: registered & detected, but NO managed hook and NO capture receipts -> stays registered.

@@ -14,7 +14,6 @@ type DiagnosticInput struct {
 	Error        string   `json:"error"`
 	InstallerLog string   `json:"installer_log"`
 	Actions      []string `json:"attempted_actions"`
-	Journal      *Journal `json:"installation,omitempty"`
 	Plan         *Plan    `json:"detection,omitempty"`
 }
 
@@ -25,10 +24,6 @@ func (input DiagnosticInput) toInstallerInput() aiinstaller.DiagnosticInput {
 	if input.Plan != nil {
 		p := input.Plan.toInstallerPlan()
 		out.Plan = &p
-	}
-	if input.Journal != nil {
-		j := input.Journal.toInstallerJournal()
-		out.Journal = &j
 	}
 	return out
 }

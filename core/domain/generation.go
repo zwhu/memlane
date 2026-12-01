@@ -271,7 +271,11 @@ func (s *Store) GetGenerationProfile(ctx context.Context, profileID string, revi
 }
 
 func (s *Store) ListGenerationProfiles(ctx context.Context) ([]GenerationProfile, error) {
-	return queryList(ctx, s.db, scanGenerationProfile, `SELECT `+generationProfileColumns+` FROM generation_profiles ORDER BY profile_id,revision`)
+	return listGenerationProfiles(ctx, s.db)
+}
+
+func listGenerationProfiles(ctx context.Context, db sqlReader) ([]GenerationProfile, error) {
+	return queryList(ctx, db, scanGenerationProfile, `SELECT `+generationProfileColumns+` FROM generation_profiles ORDER BY profile_id,revision`)
 }
 
 const generationValidationColumns = `operation_id, profile_id, profile_revision, digest, registered_revision,
@@ -299,7 +303,11 @@ func (s *Store) GetGenerationValidation(ctx context.Context, operationID string)
 }
 
 func (s *Store) ListGenerationValidations(ctx context.Context) ([]GenerationValidation, error) {
-	return queryList(ctx, s.db, scanGenerationValidation, `SELECT `+generationValidationColumns+` FROM generation_validations WHERE operation_id IS NOT NULL`)
+	return listGenerationValidations(ctx, s.db)
+}
+
+func listGenerationValidations(ctx context.Context, db sqlReader) ([]GenerationValidation, error) {
+	return queryList(ctx, db, scanGenerationValidation, `SELECT `+generationValidationColumns+` FROM generation_validations WHERE operation_id IS NOT NULL`)
 }
 
 func (s *Store) RecordGenerationValidation(ctx context.Context, v GenerationValidation) error {
@@ -387,6 +395,10 @@ func (s *Store) GetGenerationConfiguration(ctx context.Context) (GenerationState
 }
 
 func (s *Store) getGenerationState(ctx context.Context, withReceipts bool) (GenerationState, error) {
+	return readGenerationState(ctx, s.db, withReceipts)
+}
+
+func readGenerationState(ctx context.Context, db sqlReader, withReceipts bool) (GenerationState, error) {
 	var state GenerationState
 	columns := generationConfigurationColumns
 	targets := []any{&state.SchemaVersion, &state.Revision, &state.ActiveProfileID, &state.ActiveRevision,
@@ -396,7 +408,7 @@ func (s *Store) getGenerationState(ctx context.Context, withReceipts bool) (Gene
 		columns += ",operations_json"
 		targets = append(targets, &state.OperationsJSON)
 	}
-	err := s.db.QueryRowContext(ctx, "SELECT "+columns+" FROM generation_state WHERE singleton=1").Scan(targets...)
+	err := db.QueryRowContext(ctx, "SELECT "+columns+" FROM generation_state WHERE singleton=1").Scan(targets...)
 	return state, rowError(err)
 }
 

@@ -50,7 +50,6 @@ type Selections struct {
 	Archive                  string   `json:"archive"`
 	ModelCache               string   `json:"model_cache"`
 	Plugin                   string   `json:"plugin"`
-	DownloadSource           string   `json:"download_source,omitempty"`
 }
 
 func selectionBinding(configPath string) string {
@@ -93,9 +92,6 @@ func SaveSelections(options EnvironmentOptions, configPath string) error {
 		return err
 	}
 	s := Selections{Schema: 1, Binding: selectionBinding(configPath), Python: options.Python, UV: options.UV, Source: options.Source, Archive: options.Archive, ModelCache: options.ModelCache, Plugin: options.Plugin}
-	if options.DownloadSource != "" {
-		s.DownloadSource = NormalizeDownloadSource(options.DownloadSource)
-	}
 	i := Installer{Root: filepath.Join(root, "installation")}
 	return i.withLock(func() error {
 		existing, err := LoadSelections(root, configPath)

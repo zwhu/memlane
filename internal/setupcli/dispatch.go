@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/zwhu/memlane/core/setup"
@@ -19,12 +18,12 @@ import (
 
 const DefaultVersion = setup.DefaultVersion
 
-func Dispatch(args []string, runtimeAssets, bootstrapAssets fs.FS, version string) (bool, int) {
-	return DispatchIO(context.Background(), args, runtimeAssets, bootstrapAssets, version, os.Stdout, os.Stderr)
+func Dispatch(args []string, runtimeAssets fs.FS, version string) (bool, int) {
+	return DispatchIO(context.Background(), args, runtimeAssets, version, os.Stdout, os.Stderr)
 }
 
-func DispatchIO(ctx context.Context, args []string, runtimeAssets, bootstrapAssets fs.FS, version string, stdout, stderr io.Writer) (bool, int) {
-	return (Runner{}).DispatchIO(ctx, args, runtimeAssets, bootstrapAssets, version, stdout, stderr)
+func DispatchIO(ctx context.Context, args []string, runtimeAssets fs.FS, version string, stdout, stderr io.Writer) (bool, int) {
+	return (Runner{}).DispatchIO(ctx, args, runtimeAssets, version, stdout, stderr)
 }
 
 type commandSpec struct {
@@ -33,15 +32,17 @@ type commandSpec struct {
 }
 
 var specs = map[string]commandSpec{
-	"doctor":           {[]string{"check-network", "include-logs"}, []string{"mirror", "agent", "operation-id"}},
-	"install":          {[]string{"plan", "apply"}, []string{"plan-digest", "component", "mirror", "wait", "operation-id"}},
-	"connect":          {[]string{"dry-run", "apply"}, []string{"agent", "phase", "instance-id", "profile", "reviewed-sha"}},
-	"repair":           {[]string{"dry-run", "apply"}, []string{"owner-fingerprint", "operation-id", "instance-id", "profile", "reviewed-sha"}},
-	"verify":           {[]string{"expect-zero-downloads", "expect-runtime-current"}, []string{"stage", "agent"}},
-	"stop":             {[]string{"dry-run", "apply"}, []string{"owner-fingerprint"}},
-	"__install-worker": {[]string{"start-runtime"}, []string{"mirror", "operation-id", "plan-digest", "component"}},
-	"version":          {},
-	"help":             {},
+	"doctor": {[]string{"include-logs"}, []string{"agent", "operation-id"}},
+
+	"start":      {nil, []string{"python"}},
+	"generation": {[]string{"apply"}, []string{"bridge", "saved-profile"}},
+	"connect":    {[]string{"dry-run", "apply"}, []string{"agent", "phase", "instance-id", "profile", "reviewed-sha"}},
+	"repair":     {[]string{"dry-run", "apply"}, []string{"owner-fingerprint", "operation-id", "instance-id", "profile", "reviewed-sha"}},
+	"verify":     {[]string{"expect-runtime-current"}, []string{"stage", "agent"}},
+	"stop":       {[]string{"dry-run", "apply"}, []string{"owner-fingerprint"}},
+
+	"version": {},
+	"help":    {},
 }
 
 type manifest = cli.CommandManifest
@@ -54,9 +55,6 @@ func commandManifest() *manifest {
 		ExitCodes:     cli.StatusMap(),
 	}
 	for name := range specs {
-		if name == "__install-worker" {
-			continue
-		}
 		spec := flagsFor(name)
 		m.Commands[name] = []string{}
 		for _, flag := range append(spec.switches, spec.values...) {
@@ -83,17 +81,16 @@ func flagsFor(command string) commandSpec {
 }
 
 type options struct {
-	values     map[string]string
-	components []string
-	target     string
-	wait       int
+	values map[string]string
+
+	target string
 }
 
 func (o options) get(name string) string { return o.values[name] }
 func (o options) has(name string) bool   { return o.values[name] != "" }
 
 func parse(command string, args []string) (options, bool) {
-	o := options{values: map[string]string{}, wait: 45}
+	o := options{values: map[string]string{}}
 	spec := flagsFor(command)
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
@@ -122,15 +119,6 @@ func parse(command string, args []string) (options, bool) {
 			if value == "" {
 				return o, false
 			}
-			if name == "component" {
-				if !slices.Contains(componentIDs, value) {
-					return o, false
-				}
-				if !slices.Contains(o.components, value) {
-					o.components = append(o.components, value)
-				}
-				continue
-			}
 			if old := o.get(name); old != "" && old != value {
 				return o, false
 			}
@@ -143,22 +131,14 @@ func parse(command string, args []string) (options, bool) {
 }
 
 func (o *options) valid(command string) bool {
-	for _, name := range []string{"config", "component-root", "profile"} {
+	for _, name := range []string{"config", "component-root", "profile", "python"} {
 		if o.has(name) && (!filepath.IsAbs(o.get(name)) || strings.ContainsRune(o.get(name), 0)) {
 			return false
 		}
 	}
 	if o.has("agent") && !isAgent(o.get("agent")) ||
-		o.has("mirror") && !oneOf(o.get("mirror"), "china", "official") ||
 		o.has("apply") && (o.has("plan") || o.has("dry-run")) {
 		return false
-	}
-	if o.has("wait") {
-		wait, err := strconv.Atoi(o.get("wait"))
-		if err != nil || wait < 0 || wait > 55 {
-			return false
-		}
-		o.wait = wait
 	}
 	if o.has("instance-id") && safeInstanceID(o.get("instance-id")) == "" ||
 		o.has("operation-id") && safeOperationID(o.get("operation-id")) == "" {
@@ -167,10 +147,8 @@ func (o *options) valid(command string) bool {
 	// Digests supplied by users are compared to fresh values. A stale value
 	// is a preflight conflict even if a former version used a different format.
 	switch command {
-	case "install":
-		return !o.has("apply") || o.has("plan-digest")
-	case "__install-worker":
-		return o.has("config") && o.has("component-root") && o.has("mirror") && o.has("operation-id") && o.has("plan-digest")
+	case "generation":
+		return !(o.has("bridge") && o.has("saved-profile")) && o.has("apply") == (o.has("bridge") || o.has("saved-profile"))
 	case "connect":
 		phase := o.get("phase")
 		return o.has("agent") && oneOf(phase, "", "prepare", "activate", "allow-capture", "defer-capture", "select-env", "review") &&
@@ -199,12 +177,10 @@ func oneOf(s string, options ...string) bool { return slices.Contains(options, s
 func isAgent(s string) bool                  { return slices.Contains(bootstrap.AllowedAgentKinds(), s) }
 
 func commandMode(command string, o options) string {
-	if o.has("apply") || command == "__install-worker" {
+	if o.has("apply") || command == "start" {
 		return "apply"
 	}
 	switch command {
-	case "install":
-		return "plan"
 	case "connect", "repair", "stop":
 		return "dry_run"
 	default:
@@ -212,7 +188,7 @@ func commandMode(command string, o options) string {
 	}
 }
 
-func (r Runner) DispatchIO(ctx context.Context, args []string, runtimeAssets, bootstrapAssets fs.FS, version string, stdout, _ io.Writer) (bool, int) {
+func (r Runner) DispatchIO(ctx context.Context, args []string, runtimeAssets fs.FS, version string, stdout, _ io.Writer) (bool, int) {
 	if len(args) == 0 {
 		return false, 0
 	}
@@ -250,14 +226,12 @@ func (r Runner) DispatchIO(ctx context.Context, args []string, runtimeAssets, bo
 		e.block(ExitInvalidArguments, "invalid_arguments")
 	} else {
 		e.App = r.app(version, runtimeAssets)
-		s := session{Runner: r, ctx: ctx, runtimeAssets: runtimeAssets, bootstrapAssets: bootstrapAssets, options: o, envelope: &e}
+		s := session{Runner: r, ctx: ctx, runtimeAssets: runtimeAssets, options: o, envelope: &e}
 		s.run()
 	}
 	e.finalize()
-	if command != "__install-worker" || o.has("json") || !valid || forbidden {
-		if err := cli.EncodeJSON(stdout, e); err != nil {
-			return true, ExitFatal
-		}
+	if err := cli.EncodeJSON(stdout, e); err != nil {
+		return true, ExitFatal
 	}
 	return true, e.ExitCode
 }
@@ -296,10 +270,10 @@ func (s *session) run() {
 	switch s.Command {
 	case "doctor":
 		s.doctor()
-	case "install":
-		s.install()
-	case "__install-worker":
-		s.worker()
+	case "start":
+		s.startLocal()
+	case "generation":
+		s.configureGeneration()
 	case "connect":
 		s.connect()
 	case "repair":

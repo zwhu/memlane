@@ -58,10 +58,10 @@ func (s *session) showConnections(dir controlplane.ConnectionsDirectory) {
 		s.Connections.Hosts = append(s.Connections.Hosts, hostSummary{
 			ID: safeInstanceID(row.ID), Kind: row.Kind, Status: known(row.Status, connectionStatuses...),
 			Detected: row.Detected, NeedsHookRepair: row.NeedsHookRepair,
-			NeedsHookTrust:     rowNeedsHookTrust(row),
-			UntrustedHookCount: row.UntrustedHookCount,
-			ModifiedHookCount:  row.ModifiedHookCount,
-			DisabledHookCount:  row.DisabledHookCount,
+			NeedsHookTrust:             rowNeedsHookTrust(row),
+			UntrustedHookCount:         row.UntrustedHookCount,
+			ModifiedHookCount:          row.ModifiedHookCount,
+			DisabledHookCount:          row.DisabledHookCount,
 			AwaitingPostUpgradeReceipt: row.AwaitingPostUpgradeReceipt, Capabilities: caps,
 		})
 	}
@@ -652,7 +652,7 @@ func (s *session) activationPending(row controlplane.AgentConnection) bool {
 }
 
 func (s *session) connectionVerified(row controlplane.AgentConnection) bool {
-	if s.Environment.StoreMode == "first_install_setup" || row.NeedsHookRepair || rowNeedsHookTrust(row) || row.AwaitingPostUpgradeReceipt || row.Status != "configured_pending_new_session" {
+	if row.NeedsHookRepair || rowNeedsHookTrust(row) || row.AwaitingPostUpgradeReceipt || row.Status != "configured_pending_new_session" {
 		return false
 	}
 	if captureMonitoredHost(row.Kind) {
@@ -739,9 +739,6 @@ func (s *session) reloadSteps(kind string) {
 		steps = append(steps, "新开或重启 "+name+"；如弹出「Hooks need review」选择「Trust all and continue」，或在 CLI 中输入 /hooks 并选择 Trust all（trust all）确认信任 Memlane Hook。")
 	}
 	steps = append(steps, "在已确认的项目中新建会话，执行一次工具调用，等待记忆采集回执。")
-	if s.Environment.StoreMode == "first_install_setup" {
-		steps = append(steps, "在 Memlane 桌面端完成提炼模型配置并启用，再验证记忆采集。")
-	}
 	for _, step := range steps {
 		if !slices.Contains(s.HumanSteps, step) {
 			s.HumanSteps = append(s.HumanSteps, step)
@@ -856,7 +853,7 @@ func (s *session) previewHostHooks(host agents.DetectedHost) (hooks.InstallOptio
 	opts, ok := s.hostHookOptions(host)
 	if !ok {
 		s.block(ExitActionRequired, "runtime_config_required")
-		s.action(readOnly, "install", "--plan")
+		s.action(confirmation, "start")
 		return opts, hooks.InstallResult{}, false
 	}
 	report, err := s.ScanConflictsFn(host, hookConflictPolicy)
@@ -1107,6 +1104,7 @@ func (s *session) verifyHostHooks() {
 	if len(targets) == 0 {
 		s.block(ExitActionRequired, "connection_target_unavailable")
 	}
+	var verifiedHosts []agents.DetectedHost
 	for _, kind := range targets {
 		host, ok := s.detectedHost(kind)
 		if !ok || hooks.CanonicalHost(kind) == "" {
@@ -1137,6 +1135,57 @@ func (s *session) verifyHostHooks() {
 				s.hookTrustAdvice(kind, report.UntrustedCount, report.ModifiedCount, report.DisabledCount)
 			}
 		}
+		verifiedHosts = append(verifiedHosts, host)
 		s.Connections.Hosts = append(s.Connections.Hosts, summary)
+	}
+	if len(verifiedHosts) > 0 {
+		if client := s.requireClient(); client != nil {
+			s.attachHookReceipts(client, verifiedHosts, true)
+		}
+	}
+}
+
+// attachHookReceipts joins the local Hook configuration with evidence from the
+// same registered Agent. Another profile of the same kind may also be active.
+func (s *session) attachHookReceipts(client *controlplane.Client, hosts []agents.DetectedHost, verify bool) {
+	if len(s.Connections.Hosts) == 0 {
+		return
+	}
+	directory, err := client.Connections(s.ctx, verify)
+	if err != nil {
+		if verify {
+			s.controlFailure(err)
+		}
+		return
+	}
+	for i := range s.Connections.Hosts {
+		out := &s.Connections.Hosts[i]
+		if !out.Detected || out.NeedsHookRepair || out.NeedsHookTrust {
+			continue
+		}
+		var expectedID string
+		for _, host := range hosts {
+			if host.Kind == out.Kind {
+				if opts, ok := s.hostHookOptions(host); ok {
+					expectedID = strings.TrimSuffix(filepath.Base(opts.KeyFile), ".token")
+				}
+				break
+			}
+		}
+		for _, row := range directory.Connections {
+			if row.Kind != out.Kind || expectedID == "" || row.ID != expectedID || !row.AgentRegistered {
+				continue
+			}
+			out.ID = safeInstanceID(row.ID)
+			out.Status = known(row.Status, connectionStatuses...)
+			if row.Capture != nil && row.Capture.State == "healthy" && !row.NeedsHookRepair && !rowNeedsHookTrust(row) && !row.AwaitingPostUpgradeReceipt {
+				out.Status = "connected"
+			}
+			break
+		}
+		if verify && out.Status != "connected" {
+			s.block(ExitHumanRequired, "connection_receipt_required")
+			s.reloadSteps(out.Kind)
+		}
 	}
 }

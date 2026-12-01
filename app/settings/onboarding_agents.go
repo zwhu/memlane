@@ -54,13 +54,6 @@ func (a *Controller) refreshLocalHosts() {
 					s.SelectedAgents = bootstrap.NormalizeSelectedAgents(saved.SelectedAgents)
 					s.SelectedAgentsExplicit = true
 				} else {
-					var detected []string
-					for _, host := range hosts {
-						if host.BetaPrimary && host.Detected {
-							detected = append(detected, host.Kind)
-						}
-					}
-					s.SelectedAgents = bootstrap.NormalizeSelectedAgents(detected)
 					if err != nil && !errors.Is(err, os.ErrNotExist) {
 						s.Message = "无法读取已保存的 Agent 选择，请核对后重试。"
 					}
@@ -135,13 +128,13 @@ func (a *Controller) initialSelectAgentStep(c *ui.Context) {
 	s := &a.environment
 	hosts := s.detectedOnboardingHosts()
 	if s.HostsLoaded && len(hosts) == 0 {
-		onboardingHeading(tok, c, onboardingAgents, "还没有检测到支持的 Agent", "安装下面任一 Agent 后点「重新检测」；也可以先跳过，环境准备好后再到「设置 › Agent 连接」接入。")
+		onboardingHeading(tok, c, "还没有检测到支持的 Agent", "安装下面任一 Agent 后点「重新检测」；也可以稍后到「设置 › Agent 连接」接入。")
 		kitui.Group(c, tok, "Memlane 支持的 Agent", "", func() {
 			kitui.GhostButton(c, tok, "重新检测", kitui.IconRefresh, a.refreshLocalHosts).Disabled(s.HostsLoading)
 		}, func() { a.onboardingSupportRows(c) })
 		return
 	}
-	onboardingHeading(tok, c, onboardingAgents, "从哪些 Agent 采集对话？", "选择后，你可以在第 3 步查看并确认要修改的配置。")
+	onboardingHeading(tok, c, "从哪些 Agent 采集对话？", "选择后，你可以查看并确认要修改的配置。")
 	summary := "本机已检测到…"
 	if s.HostsLoaded {
 		summary = fmt.Sprintf("本机已检测到 %d 个", len(hosts))
@@ -186,7 +179,7 @@ func (a *Controller) initialSelectAgentStep(c *ui.Context) {
 		if selected > 0 {
 			ui.Row(c).Gap(sp2).AlignItems(ui.Center).Children(func() {
 				ui.Icon(c, kitui.IconCheck).FontSize(13).TextColor(tok.OK)
-				ui.Text(c, fmt.Sprintf("已选 %d 个，第 3 步统一确认接入", selected)).FontSize(fsFootnote).TextColor(tok.Text2)
+				ui.Text(c, fmt.Sprintf("已选 %d 个", selected)).FontSize(fsFootnote).TextColor(tok.Text2)
 			})
 		} else {
 			kitui.Text(c, tok, "不选也可以继续，之后在「设置 › Agent 连接」里接入", kitui.RoleMeta)

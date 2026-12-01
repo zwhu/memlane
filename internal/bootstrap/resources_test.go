@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -14,19 +13,17 @@ import (
 	"strings"
 	"testing"
 	"testing/fstest"
-	"time"
 
 	"github.com/zwhu/memlane"
-	"github.com/zwhu/memlane/kit/aiinstaller"
 )
 
 func TestPrepareRuntimeResourcesLockFreeWhenStaged(t *testing.T) {
-	installer := Installer{Root: filepath.Join(workerTestRoot(t), "installation")}
+	installer := Installer{Root: filepath.Join(privateTestRoot(t), "installation")}
 	ctx := t.Context()
 	assets := fstest.MapFS{"engines/cognee/runner.py": {Data: []byte("# bundled launcher")}}
 	wantBusy := func() {
 		t.Helper()
-		if dir, err := PrepareRuntimeResources(ctx, installer.Root, assets); !errors.Is(err, ErrInstallWorkerBusy) || dir != "" {
+		if dir, err := PrepareRuntimeResources(ctx, installer.Root, assets); !errors.Is(err, ErrPreparationBusy) || dir != "" {
 			t.Fatalf("prepare with lock held = %q, %v", dir, err)
 		}
 	}
@@ -269,19 +266,6 @@ func TestRefreshManagedGraphAssetsConcurrentCalls(t *testing.T) {
 	}
 }
 
-func TestLockedVersionsRequiresPinnedUnambiguousVersions(t *testing.T) {
-	t.Parallel()
-	v, err := LockedVersions([]byte("# lock\nlancedb==0.39.0 \\\n --hash=sha256:abc\npackage_name==1.2.3\n"))
-	if err != nil || v["lancedb"] != "0.39.0" || v["package-name"] != "1.2.3" {
-		t.Fatal(v, err)
-	}
-	for _, input := range []string{"# no packages", "package_name==1\npackage-name==2\n"} {
-		if _, err := LockedVersions([]byte(input)); err == nil {
-			t.Fatal("invalid lock accepted", input)
-		}
-	}
-}
-
 func fakeDependencyPython(t *testing.T, probeScript string) string {
 	t.Helper()
 	executable := fakePython(t, "if [ \"$#\" = 4 ]; then "+pythonVersionScript()+"; exit 0; fi\n"+probeScript)
@@ -294,46 +278,19 @@ func fakeDependencyPython(t *testing.T, probeScript string) string {
 	return executable
 }
 
-func TestDependencyProbeTimeoutModes(t *testing.T) {
-	python := fakeDependencyPython(t, "sleep 15")
-	routine, postInstall := routineProbeTimeout, postInstallProbeTimeout
-	routineProbeTimeout, postInstallProbeTimeout = 200*time.Millisecond, 350*time.Millisecond
-	t.Cleanup(func() { routineProbeTimeout, postInstallProbeTimeout = routine, postInstall })
-	ctx := context.Background()
-	for _, tc := range []struct {
-		ctx    context.Context
-		reason string
-	}{
-		{ctx, "运行库探测超时（200 毫秒）"},
-		{withPostInstallProbe(ctx), "运行库探测超时（350 毫秒）"},
-	} {
-		o, err := ProbeDependencies(tc.ctx, python, []byte("locked==1"))
-		if err != nil || o.Status != Incompatible || !o.transientTimeout || o.Reason != tc.reason {
-			t.Fatalf("unexpected probe result: %+v, %v", o, err)
-		}
-	}
-
-	parent, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
-	defer cancel()
-	o, err := ProbeDependencies(withPostInstallProbe(parent), python, []byte("locked==1"))
-	if !errors.Is(err, context.DeadlineExceeded) || o.transientTimeout {
-		t.Fatalf("parent deadline was classified as a probe timeout: %+v, %v", o, err)
-	}
-}
-
 func TestDependencyProbeReportsDeterministicFailures(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name, script, reason string
 	}{
-		{"missing package", `echo '{"mismatch":[{"name":"locked","expected":"1","actual":"missing"}]}'`, "locked需要1，已有missing"},
-		{"native import", `echo '{"native_error":"ImportError"}'`, "原生运行库加载失败：ImportError"},
+		{"wrong version", `echo '{"version":"old"}'`, "当前 Python 环境需要 Cognee 1.6.7"},
+		{"native import", `echo '{"version":"1.6.7","error":"ImportError"}'`, "Cognee 或原生运行库加载失败：ImportError"},
 		{"nonzero exit dyld", "printf 'dyld: Library not loaded: /Volumes/PrivateDisk/libssl.3.dylib\\n' >&2; exit 42", "exit_code=42）：动态库加载失败"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			python := fakeDependencyPython(t, tc.script)
-			o, err := ProbeDependencies(withPostInstallProbe(context.Background()), python, []byte("locked==1"))
+			o, err := probeLocalCognee(context.Background(), python, "1.6.7")
 			if err != nil || o.Status != Incompatible || o.transientTimeout || !strings.Contains(o.Reason, tc.reason) {
 				t.Fatalf("unexpected probe result: %+v, %v", o, err)
 			}
@@ -347,8 +304,8 @@ func TestDependencyProbeReportsDeterministicFailures(t *testing.T) {
 func TestDependencyProbeRedactsStderrBeforePersistingPlan(t *testing.T) {
 	t.Parallel()
 	python := fakeDependencyPython(t, "printf 'dyld: Library not loaded: /Volumes/SecretMount/private.dylib\\nAuthorization: Bearer secret-tok\\nAPI_KEY=top-secret\\n/Users/alice/private\\nhttps://u:pw@host/p?k=secret\\n' >&2; exit 17")
-	o, err := ProbeDependencies(context.Background(), python, []byte("locked==1"))
-	if err != nil || o.Status != Incompatible || o.transientTimeout || o.Reason != "运行库探测进程退出（exit_code=17）：动态库加载失败" {
+	o, err := probeLocalCognee(context.Background(), python, "1.6.7")
+	if err != nil || o.Status != Incompatible || o.transientTimeout || o.Reason != "Cognee 探测进程退出（exit_code=17）：动态库加载失败" {
 		t.Fatalf("unexpected probe result: %+v, %v", o, err)
 	}
 	for _, secret := range []string{"/Volumes/SecretMount", "private.dylib", "secret-tok", "top-secret", "/Users/alice", "u:pw", "k=secret"} {
@@ -357,34 +314,6 @@ func TestDependencyProbeRedactsStderrBeforePersistingPlan(t *testing.T) {
 		}
 	}
 
-	parent, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	root := filepath.Join(parent, "state")
-	d := RuntimeDriver{Lock: []byte("locked==1\n"), ExistingPython: python}
-	inst := Installer{Root: root, Driver: d}
-	req := Requirement{
-		ID: "runtime", Name: "runtime", Purpose: "engine", Version: "lock",
-		Source: "https://pypi.org/simple/", Digest: d.Digest(),
-		DownloadBytes: 1, InstalledBytes: 1, Destination: filepath.Join(root, "runtime"),
-	}
-	plan, err := inst.Detect(context.Background(), []Requirement{req})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := inst.Review("op", plan, plan.Digest(), true); err != nil {
-		t.Fatal(err)
-	}
-	raw, err := os.ReadFile(filepath.Join(root, "installation.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, secret := range []string{"/Volumes/SecretMount", "private.dylib", "secret-tok", "top-secret", "/Users/alice", "u:pw", "k=secret"} {
-		if strings.Contains(string(raw), secret) {
-			t.Fatalf("secret %q persisted to installation.json: %s", secret, string(raw))
-		}
-	}
 }
 
 func modelFixture(t *testing.T) (string, ModelSpec) {
@@ -417,91 +346,10 @@ func TestModelFilesArePinnedAndTamperingIsDetected(t *testing.T) {
 	}
 }
 
-func TestCompatibleExternalModelIsNeverCopiedOrClaimed(t *testing.T) {
-	root, spec := modelFixture(t)
-	destination := filepath.Join(t.TempDir(), "must-not-create")
-	d := ModelDriver{Spec: spec, ExistingRoot: root}
-	if err := d.Install(context.Background(), Requirement{ID: "embedding", Digest: spec.Digest(), Destination: destination}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(destination); !os.IsNotExist(err) {
-		t.Fatal("external model was copied or ownership changed")
-	}
-}
-
-func TestPinnedNativeSupportIsPrivateResumableAndTamperEvident(t *testing.T) {
-	b, err := os.ReadFile(filepath.Join("..", "..", "engine", "first-install-components.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var pins struct {
-		Native NativeSupport `json:"native_openssl_arm64"`
-	}
-	if err = json.Unmarshal(b, &pins); err != nil {
-		t.Fatal(err)
-	}
-	cached := filepath.Join("..", "..", ".local/first-install-20261118/openssl-sequoia-arm64-3.5.9.tar.gz")
-	archive, err := os.ReadFile(cached)
-	if os.IsNotExist(err) {
-		t.Skip("fixed native artifact not cached")
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	root, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	root = filepath.Join(root, "Application Support", "runtime")
-	if err = os.MkdirAll(filepath.Join(root, "venv/bin"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	python, err := exec.LookPath("python3")
-	if err != nil {
-		t.Skip("Python unavailable")
-	}
-	if err = os.Symlink(python, filepath.Join(root, "venv/bin/python")); err != nil {
-		t.Fatal(err)
-	}
-	identity, _ := json.Marshal(pins.Native)
-	if err = aiinstaller.ClaimComponentRoot(filepath.Join(root, "native"), ".memlane-native.json", identity); err != nil {
-		t.Fatal(err)
-	}
-	if err = os.WriteFile(filepath.Join(root, "native/artifact.tar.gz"), archive, 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err = pins.Native.verify(root); err == nil {
-		t.Fatal("incomplete native support accepted")
-	}
-	if err = pins.Native.install(context.Background(), root); err != nil {
-		t.Fatal(err)
-	}
-	if err = pins.Native.install(context.Background(), root); err != nil {
-		t.Fatal("resume", err)
-	}
-	output, err := exec.Command(nativeWrapper(root), "-I", "-c", "import os;print(os.environ['DYLD_LIBRARY_PATH'])").CombinedOutput()
-	if err != nil || string(output) != filepath.Join(root, "native/lib")+"\n" {
-		t.Fatal(string(output), err)
-	}
-	target := filepath.Join(root, "native/lib/libssl.3.dylib")
-	if err = os.WriteFile(target, []byte("foreign change"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err = pins.Native.verify(root); err == nil {
-		t.Fatal("modified library accepted")
-	}
-	if err = pins.Native.install(context.Background(), root); err == nil {
-		t.Fatal("modified library overwritten")
-	}
-	if content, _ := os.ReadFile(target); string(content) != "foreign change" {
-		t.Fatal("foreign content lost")
-	}
-}
-
 func TestFirstStoreNeverCreatesAnotherLibraryForExistingDailyEnvironment(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "must-not-create")
-	environment := Environment{Options: EnvironmentOptions{Root: root, ProtectedStore: "/existing/daily"}}
-	if _, err := environment.InitializeStore(context.Background(), filepath.Join(root, "new-library"), nil); err == nil {
+	env := environment{Options: EnvironmentOptions{Root: root, ProtectedStore: "/existing/daily"}}
+	if _, err := env.InitializeStore(context.Background(), filepath.Join(root, "new-library"), nil); err == nil {
 		t.Fatal("existing daily environment created a second store")
 	}
 	if _, err := os.Stat(root); !os.IsNotExist(err) {
@@ -651,4 +499,13 @@ func TestUpgradeCleanupRejectsSymlinkedCogneeSource(t *testing.T) {
 	if _, err := PlanUpgradeCleanup(UpgradeCleanupOptions{CogneeSourceDir: linkDir}); err == nil {
 		t.Fatal("expected symlinked cognee source to be rejected")
 	}
+}
+
+func privateTestRoot(t *testing.T) string {
+	t.Helper()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return root
 }

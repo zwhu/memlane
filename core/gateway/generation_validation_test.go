@@ -1332,6 +1332,14 @@ func TestStartupApplyReconcilesPendingHandoffBeforeRestoringOldActive(t *testing
 	fake.modelDigest = digestB
 	fake.mu.Unlock()
 
+	// An Agent can list candidate models without authorizing a pending switch.
+	manage(t, s, "GET", "/v1/generation/snapshot", "", http.StatusOK)
+	before, err := store.GetGenerationState(ctx)
+	must(t, err)
+	if before.ActiveProfileID != "default-bridge" || len(fake.apply) != 0 {
+		t.Fatalf("listing models changed a pending handoff: active=%s applies=%d", before.ActiveProfileID, len(fake.apply))
+	}
+
 	// ApplyActiveGeneration must reconcile pending handoff first, committing B instead of overwriting B with old A.
 	must(t, s.ApplyActiveGeneration(ctx))
 	state, err := store.GetGenerationState(ctx)

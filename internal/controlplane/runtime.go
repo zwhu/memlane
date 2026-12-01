@@ -32,6 +32,6 @@ func (c *Client) RuntimeMonitor(ctx context.Context, includeLogs bool) (ServiceM
 
 func (c *Client) GenerationState(ctx context.Context) (GenerationDirectory, error) {
 	var result GenerationDirectory
-	err := c.Request(ctx, http.MethodGet, "/v1/generation", nil, &result)
+	err := c.Request(ctx, http.MethodGet, "/v1/generation/snapshot", nil, &result)
 	return result, err
 }
