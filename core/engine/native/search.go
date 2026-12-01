@@ -20,15 +20,26 @@ const recallWhere = `chunks.dataset_id=? AND (d.lifecycle_state='active' OR r.ki
  (?='' OR coalesce(d.session_id,r.session_id)=?) AND
  (?='' OR (?='knowledge' AND chunks.kind IN ('memory','direct')) OR (?='raw_doc' AND chunks.kind IN ('file','qa')) OR chunks.kind=?) AND
  (? OR EXISTS(SELECT 1 FROM json_each(?) requested WHERE requested.value IN (
-  SELECT value FROM json_each(coalesce(d.metadata_json,r.payload_json),'$.node_set')
-  UNION SELECT value FROM json_each(coalesce(d.metadata_json,r.payload_json),'$.node_sets')
-  UNION SELECT 'uncategorized' WHERE json_extract(coalesce(d.metadata_json,r.payload_json),'$.node_set') IS NULL
-   AND json_extract(coalesce(d.metadata_json,r.payload_json),'$.node_sets') IS NULL
+  WITH tags AS (
+   SELECT value FROM json_each(coalesce(d.metadata_json,r.payload_json),'$.node_set')
+    WHERE type='text' AND value<>'' AND json_type(coalesce(d.metadata_json,r.payload_json),'$.node_set') IN ('array','text')
+   UNION ALL
+   SELECT value FROM json_each(coalesce(d.metadata_json,r.payload_json),'$.node_sets')
+    WHERE type='text' AND value<>'' AND json_type(coalesce(d.metadata_json,r.payload_json),'$.node_sets') IN ('array','text')
+  )
+  SELECT value FROM tags UNION ALL SELECT 'uncategorized' WHERE NOT EXISTS(SELECT 1 FROM tags)
  )))`
 
 type recallScope struct {
 	where string
 	args  []any
+}
+
+func recallSessionFilter(filters engine.SearchFilters) string {
+	if filters.IncludeSessionContext {
+		return ""
+	}
+	return strings.TrimSpace(filters.SessionID)
 }
 
 func makeRecallScope(scope engine.Scope, filters engine.SearchFilters, mode engine.SearchMode) recallScope {
@@ -40,7 +51,8 @@ func makeRecallScope(scope engine.Scope, filters engine.SearchFilters, mode engi
 	if mode == engine.SearchModeCode {
 		where += " AND chunks.kind='file'"
 	}
-	return recallScope{where: where, args: []any{scope.DatasetID, scope.UserID, scope.UserID, filters.SessionID, filters.SessionID, kind, kind, kind, kind, len(filters.NodeSets) == 0, jsonList(filters.NodeSets)}}
+	session := recallSessionFilter(filters)
+	return recallScope{where: where, args: []any{scope.DatasetID, scope.UserID, scope.UserID, session, session, kind, kind, kind, kind, len(filters.NodeSets) == 0, jsonList(filters.NodeSets)}}
 }
 
 type searchCandidate struct {
@@ -146,7 +158,7 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 		seeds = seeds[:min(len(seeds), 10-selectedSeeds)]
 		selectedSeeds += len(seeds)
 		var filter *recallScope
-		if req.Filters.Kind != "" || len(req.Filters.NodeSets) > 0 || req.Filters.SessionID != "" {
+		if req.Filters.Kind != "" || len(req.Filters.NodeSets) > 0 || recallSessionFilter(req.Filters) != "" {
 			f := makeRecallScope(scope, req.Filters, mode)
 			filter = &f
 		}

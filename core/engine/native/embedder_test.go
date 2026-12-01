@@ -175,7 +175,11 @@ func TestBackfillRechecksContentOutsideWriteTransaction(t *testing.T) {
 	doc := ingestDoc(t, e, "ds", "beforechange", nil)
 	ids := lexicalIDs(t, e, "ds", "beforechange")
 	embed.info = embedded("b", 4).info
-	must(t, e.EnsureDatasetSpace(t.Context(), "ds", embed.Info()))
+	// Stage the space directly so this test controls the manual batch boundaries.
+	write(t, e, func(tx *sql.Tx) error {
+		_, err := ensureSpaceTx(t.Context(), tx, "ds", embed.Info())
+		return err
+	})
 	calls := 0
 	embed.call = func(texts []string) ([][]float32, error) {
 		calls++

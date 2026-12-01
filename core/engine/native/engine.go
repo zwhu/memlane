@@ -28,6 +28,15 @@ type Engine struct {
 	lifecycle sync.RWMutex
 	closed    bool
 	closeErr  error
+
+	bgCtx    context.Context
+	bgCancel context.CancelFunc
+	bgWG     sync.WaitGroup
+	bgSlots  chan struct{}
+	bgWake   chan struct{}
+	bgMu     sync.Mutex
+	bgQueue  []string
+	bgJobs   map[string]bool // true when a running job needs another pass
 }
 
 var (
@@ -103,7 +112,14 @@ func Open(ctx context.Context, cfg Config) (*Engine, error) {
 	if cfg.Embedder == nil && (cfg.Embedding.BaseURL != "" || cfg.Embedding.Model != "") {
 		cfg.Embedder = NewHTTPEmbedder(cfg.Embedding)
 	}
-	return &Engine{store: store, chunks: NewChunkRepo(), embedder: cfg.Embedder, location: cfg.Location, path: filepath.Dir(path)}, nil
+	e := &Engine{store: store, chunks: NewChunkRepo(), embedder: cfg.Embedder, location: cfg.Location, path: filepath.Dir(path)}
+	e.bgCtx, e.bgCancel = context.WithCancel(context.WithoutCancel(ctx))
+	if e.embedder != nil {
+		if err := e.startBackfills(ctx); err != nil {
+			return nil, errors.Join(err, e.Close())
+		}
+	}
+	return e, nil
 }
 func (e *Engine) begin() (func(), error) {
 	e.lifecycle.RLock()
@@ -114,6 +130,8 @@ func (e *Engine) begin() (func(), error) {
 	return e.lifecycle.RUnlock, nil
 }
 func (e *Engine) Close() error {
+	e.bgCancel()
+	e.bgWG.Wait()
 	e.lifecycle.Lock()
 	defer e.lifecycle.Unlock()
 	if !e.closed {
@@ -205,9 +223,14 @@ func (e *Engine) Ingest(ctx context.Context, req engine.IngestRequest) (engine.I
 	var kind, body, payload, title string
 	switch req.Kind {
 	case engine.IngestKindDocument:
-		var ok bool
-		body, ok = req.Content.(string)
-		if !ok {
+		switch content := req.Content.(type) {
+		case string:
+			body = content
+		case json.RawMessage:
+			if strings.TrimSpace(string(content)) == "null" || json.Unmarshal(content, &body) != nil {
+				return out, fmt.Errorf("%w: document content must be text", engine.ErrInvalidArgument)
+			}
+		default:
 			return out, fmt.Errorf("%w: document content must be text", engine.ErrInvalidArgument)
 		}
 		kind = string(documentKind(ds, meta))
@@ -374,7 +397,7 @@ func (e *Engine) Ingest(ctx context.Context, req engine.IngestRequest) (engine.I
 	}
 	vectors, err := e.embed(ctx, chunks, embedInfo)
 	if err != nil {
-		if storageErr := e.markEmbeddingFailure(ctx, chunks, err, ""); storageErr != nil {
+		if storageErr := e.markEmbeddingFailure(ctx, chunks, err, "", nil); storageErr != nil {
 			return out, storageErr
 		}
 		if errors.Is(err, ErrEmbedderUnavailable) {
@@ -383,7 +406,8 @@ func (e *Engine) Ingest(ctx context.Context, req engine.IngestRequest) (engine.I
 		return out, err
 	}
 	embedInfo.Dims = len(vectors[0])
-	return out, e.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
+	var building bool
+	err = e.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
 		current, err := readDatasetSpace(ctx, tx, ds)
 		if err != nil {
 			return err
@@ -413,8 +437,15 @@ func (e *Engine) Ingest(ctx context.Context, req engine.IngestRequest) (engine.I
 		if err != nil {
 			return err
 		}
-		return writeEmbeddings(ctx, tx, chunks, space.Info.ID, vectors)
+		if err := writeEmbeddings(ctx, tx, chunks, space.Info.ID, vectors); err != nil {
+			return err
+		}
+		return tx.QueryRowContext(ctx, "SELECT backfill_state='building' FROM dataset_embedding_state WHERE dataset_id=?", ds).Scan(&building)
 	})
+	if err == nil && building {
+		e.scheduleBackfill(ds)
+	}
+	return out, err
 }
 func dateSource(day string) string {
 	if day != "" {

@@ -276,7 +276,11 @@ func TestEmbeddingSpaceSwitchAndRecall(t *testing.T) {
 	}{{"b", 4}, {"c", 8}} {
 		previousDims := embed.info.Dims
 		embed.info = embedded(step.model, step.dims).info
-		must(t, e.SwitchDatasetEmbeddingSpace(t.Context(), "ds", embed.Info()))
+		// Stage the space directly so this test controls the manual batch boundaries.
+		write(t, e, func(tx *sql.Tx) error {
+			_, err := ensureSpaceTx(t.Context(), tx, "ds", embed.Info())
+			return err
+		})
 		if len(nearest(t, e, "ds", previousDims)) != 0 || len(nearest(t, e, "other", 4)) != 1 {
 			t.Fatal("stale partition or sibling loss")
 		}

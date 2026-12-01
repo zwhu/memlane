@@ -16,6 +16,8 @@ import (
 	"time"
 )
 
+const maxEmbedRespBytes = 64 << 20
+
 type HTTPEmbedder struct {
 	config EmbeddingConfig
 	client *http.Client
@@ -109,16 +111,15 @@ func (e *HTTPEmbedder) Embed(ctx context.Context, texts []string) ([][]float32, 
 			Vector []*float32 `json:"embedding"`
 		} `json:"data"`
 	}
-	decoder := json.NewDecoder(io.LimitReader(resp.Body, 64<<20))
-	if err := decoder.Decode(&reply); err != nil {
-		return nil, embeddingTransportError(err)
+	responseBody, err := io.ReadAll(io.LimitReader(resp.Body, maxEmbedRespBytes))
+	if err != nil {
+		return nil, fmt.Errorf("%w: read embeddings response: %w", ErrEmbedderUnavailable, err)
 	}
-	var trailing json.RawMessage
-	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
-		if err != nil {
-			return nil, embeddingTransportError(err)
-		}
-		return nil, errors.New("unexpected trailing embeddings response")
+	if len(responseBody) == maxEmbedRespBytes {
+		return nil, errors.New("embeddings response exceeds size limit")
+	}
+	if err := json.Unmarshal(responseBody, &reply); err != nil {
+		return nil, err
 	}
 	if reply.Model != c.Model {
 		return nil, errors.New("embedding model mismatch")

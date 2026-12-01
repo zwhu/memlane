@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"strconv"
 
@@ -132,8 +133,12 @@ func ensureSpaceTx(ctx context.Context, tx *sql.Tx, ds string, info EmbeddingSpa
 		return state, err
 	}
 	state.Info = info
-	if state.Active == info.ID || state.Building == info.ID {
+	if state.Active == info.ID {
 		return state, nil
+	}
+	if state.Building == info.ID {
+		_, err = tx.ExecContext(ctx, "UPDATE dataset_embedding_state SET backfill_state='building',last_error='',updated_at=? WHERE dataset_id=? AND backfill_state<>'building'", nowText(), ds)
+		return state, err
 	}
 	if err := (chunkRepo{}).clearDatasetVectors(ctx, tx, ds); err != nil {
 		return state, err
@@ -150,13 +155,120 @@ func (e *Engine) EnsureDatasetSpace(ctx context.Context, datasetID string, info 
 		return err
 	}
 	defer end()
-	return e.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
-		_, err := ensureSpaceTx(ctx, tx, datasetID, info)
+	var space datasetSpace
+	err = e.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		space, err = ensureSpaceTx(ctx, tx, datasetID, info)
 		return err
 	})
+	if err == nil && space.Building != "" {
+		e.scheduleBackfill(datasetID)
+	}
+	return err
 }
 func (e *Engine) SwitchDatasetEmbeddingSpace(ctx context.Context, datasetID string, info EmbeddingSpaceInfo) error {
 	return e.EnsureDatasetSpace(ctx, datasetID, info)
+}
+
+func (e *Engine) startBackfills(ctx context.Context) error {
+	var datasets []string
+	err := e.store.WithReadTx(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `SELECT d.id FROM datasets d
+ LEFT JOIN dataset_embedding_state s ON s.dataset_id=d.id
+ WHERE s.backfill_state='building' OR (s.active_space_id IS NULL
+ AND coalesce(s.backfill_state,'idle') IN ('idle','degraded_fts')
+ AND EXISTS(SELECT 1 FROM chunks WHERE dataset_id=d.id AND `+activeChunkSQL+"))")
+		if err != nil {
+			return err
+		}
+		datasets, err = collectRows(rows, func(rows *sql.Rows) (string, error) {
+			var ds string
+			err := rows.Scan(&ds)
+			return ds, err
+		})
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	e.bgJobs = make(map[string]bool)
+	e.bgWake = make(chan struct{}, 1)
+	e.bgSlots = make(chan struct{}, 2)
+	e.bgWG.Go(e.dispatchBackfills)
+	for _, ds := range datasets {
+		e.scheduleBackfill(ds)
+	}
+	return nil
+}
+
+func (e *Engine) scheduleBackfill(ds string) {
+	if e.embedder == nil || e.bgCtx.Err() != nil {
+		return
+	}
+	e.bgMu.Lock()
+	defer e.bgMu.Unlock()
+	if _, exists := e.bgJobs[ds]; exists {
+		e.bgJobs[ds] = true
+		return
+	}
+	e.enqueueBackfill(ds)
+}
+
+// enqueueBackfill requires bgMu.
+func (e *Engine) enqueueBackfill(ds string) {
+	e.bgJobs[ds] = false
+	e.bgQueue = append(e.bgQueue, ds)
+	select {
+	case e.bgWake <- struct{}{}:
+	default:
+	}
+}
+
+func (e *Engine) dispatchBackfills() {
+	for e.bgCtx.Err() == nil {
+		select {
+		case <-e.bgCtx.Done():
+			return
+		case <-e.bgWake:
+		}
+		select {
+		case <-e.bgCtx.Done():
+			return
+		case e.bgSlots <- struct{}{}:
+		}
+		e.bgMu.Lock()
+		if len(e.bgQueue) == 0 {
+			e.bgMu.Unlock()
+			<-e.bgSlots
+			continue
+		}
+		ds := e.bgQueue[0]
+		e.bgQueue[0] = ""
+		e.bgQueue = e.bgQueue[1:]
+		e.bgJobs[ds] = false
+		if len(e.bgQueue) > 0 {
+			select {
+			case e.bgWake <- struct{}{}:
+			default:
+			}
+		}
+		e.bgMu.Unlock()
+		e.bgWG.Go(func() {
+			defer func() { <-e.bgSlots }()
+			err := e.backfillDatasetEmbeddings(e.bgCtx, ds, 0)
+			if err != nil && e.bgCtx.Err() == nil && !errors.Is(err, ErrEmbedderUnavailable) &&
+				!errors.Is(err, engine.ErrConflict) && !errors.Is(err, engine.ErrDatasetNotProvisioned) {
+				slog.Warn("native embedding backfill failed", "dataset_id", ds, "error", err)
+			}
+			e.bgMu.Lock()
+			defer e.bgMu.Unlock()
+			if e.bgJobs[ds] && e.bgCtx.Err() == nil {
+				e.enqueueBackfill(ds)
+			} else {
+				delete(e.bgJobs, ds)
+			}
+		})
+	}
 }
 
 const activeChunkSQL = `(chunks.raw_entry_id IS NOT NULL OR EXISTS(SELECT 1 FROM documents d WHERE d.id=chunks.document_id AND d.lifecycle_state='active'))`
@@ -190,12 +302,17 @@ func (e *Engine) BackfillDatasetEmbeddings(ctx context.Context, ds string, batch
 		return err
 	}
 	defer end()
+	return e.backfillDatasetEmbeddings(ctx, ds, batchSize)
+}
+
+func (e *Engine) backfillDatasetEmbeddings(ctx context.Context, ds string, batchSize int) error {
 	if batchSize <= 0 {
 		batchSize = 64
 	}
 	for {
 		var space EmbeddingSpaceInfo
 		var building bool
+		var observed datasetSpace
 		var chunks []ChunkRecord
 		err := e.store.WithReadTx(ctx, func(tx *sql.Tx) error {
 			if err := requireDataset(ctx, tx, ds); err != nil {
@@ -205,7 +322,10 @@ func (e *Engine) BackfillDatasetEmbeddings(ctx context.Context, ds string, batch
    JOIN embedding_spaces b ON b.id=COALESCE(s.building_space_id,s.active_space_id) WHERE s.dataset_id=? AND s.backfill_state IN ('building','ready')`, ds).
 				Scan(&space.ID, &space.Provider, &space.Model, &space.Dims, &space.MRLSupported, &building)
 			if isMissing(err) {
-				return nil
+				observed, err = readDatasetSpace(ctx, tx, ds)
+				if err != nil || observed.Active != "" {
+					return err
+				}
 			}
 			if err != nil {
 				return err
@@ -213,35 +333,50 @@ func (e *Engine) BackfillDatasetEmbeddings(ctx context.Context, ds string, batch
 			chunks, err = readEmbeddingChunks(ctx, tx, ds, space.ID, " ORDER BY id LIMIT ?", batchSize)
 			return err
 		})
-		if err != nil || space.ID == "" {
+		if err != nil {
 			return err
 		}
+		if len(chunks) == 0 && !building {
+			return nil
+		}
+		if e.embedder == nil {
+			return ErrEmbedderUnavailable
+		}
+		info := e.embedder.Info()
+		if space.ID == "" {
+			space = info
+			space.ID = ""
+		} else if !matchesEmbedder(space.Provider, space.Model, info) || info.Dims > 0 && info.Dims != space.Dims {
+			return engine.ErrConflict
+		}
 		if len(chunks) == 0 {
-			if !building {
-				return nil
-			}
 			if err := e.store.WithWriteTx(ctx, func(tx *sql.Tx) error { return promoteSpace(ctx, tx, ds, space.ID) }); err != nil {
 				return err
 			}
 			// Data may have changed since the preceding read snapshot.
 			continue
 		}
-		if e.embedder == nil {
-			return ErrEmbedderUnavailable
-		}
-		info := e.embedder.Info()
-		if !matchesEmbedder(space.Provider, space.Model, info) || info.Dims > 0 && info.Dims != space.Dims {
-			return engine.ErrConflict
-		}
 		vectors, err := e.embed(ctx, chunks, space)
 		if err != nil {
-			storageErr := e.markEmbeddingFailure(ctx, chunks, err, space.ID)
+			storageErr := e.markEmbeddingFailure(ctx, chunks, err, space.ID, &observed)
 			if storageErr != nil {
 				return storageErr
 			}
 			return err
 		}
 		if err := e.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
+			if space.ID == "" {
+				current, err := readDatasetSpace(ctx, tx, ds)
+				if err != nil || current != observed {
+					return err
+				}
+				info.Dims = len(vectors[0])
+				established, err := ensureSpaceTx(ctx, tx, ds, info)
+				if err != nil {
+					return err
+				}
+				space = established.Info
+			}
 			return writeEmbeddings(ctx, tx, chunks, space.ID, vectors)
 		}); err != nil {
 			return err
@@ -291,7 +426,7 @@ func writeEmbeddings(ctx context.Context, tx *sql.Tx, chunks []ChunkRecord, spac
 	return promoteSpace(ctx, tx, ds, space)
 }
 
-func (e *Engine) markEmbeddingFailure(ctx context.Context, chunks []ChunkRecord, cause error, space string) error {
+func (e *Engine) markEmbeddingFailure(ctx context.Context, chunks []ChunkRecord, cause error, space string, observed *datasetSpace) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -300,8 +435,24 @@ func (e *Engine) markEmbeddingFailure(ctx context.Context, chunks []ChunkRecord,
 		state = VectorStateEmbedUnavailable
 	}
 	return e.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		ds := chunks[0].DatasetID
+		if space == "" && observed != nil {
+			current, err := readDatasetSpace(ctx, tx, ds)
+			if err != nil || current != *observed {
+				return err
+			}
+			if state == VectorStateEmbedUnavailable {
+				_, err := tx.ExecContext(ctx, `INSERT INTO dataset_embedding_state(dataset_id,backfill_state,last_error,updated_at)
+ VALUES(?,'degraded_fts',?,?) ON CONFLICT(dataset_id) DO UPDATE SET backfill_state='degraded_fts',last_error=excluded.last_error,updated_at=excluded.updated_at`, ds, cause.Error(), nowText())
+				if err != nil {
+					return err
+				}
+			}
+		}
 		if space != "" {
-			result, err := tx.ExecContext(ctx, `UPDATE dataset_embedding_state SET last_error=?,updated_at=? WHERE dataset_id=? AND (active_space_id=? OR building_space_id=?)`, cause.Error(), nowText(), chunks[0].DatasetID, space, space)
+			result, err := tx.ExecContext(ctx, `UPDATE dataset_embedding_state SET last_error=?,updated_at=?,
+ backfill_state=CASE WHEN building_space_id=? AND ? THEN 'degraded_fts' ELSE backfill_state END
+ WHERE dataset_id=? AND (active_space_id=? OR building_space_id=?)`, cause.Error(), nowText(), space, state == VectorStateEmbedUnavailable, ds, space, space)
 			if err != nil {
 				return err
 			}
