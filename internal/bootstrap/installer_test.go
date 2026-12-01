@@ -819,3 +819,35 @@ func TestRuntimeInstallProgressRecordsPipSyncAcrossRetries(t *testing.T) {
 		t.Fatalf("expected sync tracking to survive retry and component change: %+v", events)
 	}
 }
+
+func TestFirstMemoryGuideFollowsWizardAndStaysDismissedOnRestart(t *testing.T) {
+	cfg := newReadOnlyRuntimeFixture(t).ConfigPath
+	if got, err := FirstMemoryGuideSince(cfg); err != nil || !got.IsZero() {
+		t.Fatalf("existing installation opened first memory guide: %v %v", got, err)
+	}
+	if err := SaveFirstWizardStep(cfg, 2); err != nil {
+		t.Fatal(err)
+	}
+	since, err := FirstMemoryGuideSince(cfg)
+	if err != nil || since.IsZero() {
+		t.Fatal(since, err)
+	}
+	if err := SaveFirstWizardStep(cfg, 3); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := FirstMemoryGuideSince(cfg); err != nil || !got.Equal(since) {
+		t.Fatal(got, err)
+	}
+	if err := DismissFirstMemoryGuide(cfg, since.Add(time.Second)); err == nil {
+		t.Fatal("dismissed a different guide")
+	}
+	if err := DismissFirstMemoryGuide(cfg, since); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveFirstWizardStep(cfg, 3); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := FirstMemoryGuideSince(cfg); err != nil || !got.IsZero() {
+		t.Fatal(got, err)
+	}
+}

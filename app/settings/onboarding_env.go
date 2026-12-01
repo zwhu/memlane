@@ -165,7 +165,7 @@ func (a *Controller) onboardingEnvironment(c *ui.Context) {
 	if s.canRetryOnboardingInstall() || s.OnboardingRuntimeFailed {
 		title = "准备未完成，可以重试"
 	}
-	onboardingHeading(tok, c, onboardingEnv, title, "Memlane 在本机运行记忆引擎和语义搜索模型，记忆正文、向量与图谱都不会上传。")
+	onboardingHeading(tok, c, onboardingEnv, title, "记忆库和语义搜索模型保存在这台 Mac 上。")
 	a.onboardingEnvironmentSummary(c)
 
 	kitui.Group(c, tok, "准备内容", "", nil, func() {
@@ -229,7 +229,7 @@ func (a *Controller) onboardingEnvironmentSummary(c *ui.Context) {
 				reused++
 			}
 		}
-		detail = fmt.Sprintf("已复用本机 %d 项组件。新组件全部放在 Memlane 应用目录，不改系统 Python 和环境变量，可一键卸载。", reused)
+		detail = fmt.Sprintf("可复用 %d 项已有组件。其余组件将安装到 Memlane 的专用目录。", reused)
 	}
 	ui.Row(c.Key("environment-summary")).FillWidth().Padding(sp4).Gap(sp4).
 		Radius(8).Background(tok.Fill1).AlignItems(ui.Center).Children(func() {

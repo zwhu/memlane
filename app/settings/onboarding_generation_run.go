@@ -23,19 +23,21 @@ func (p onboardingGenerationPhase) label() string {
 }
 
 type onboardingGenerationState struct {
-	phase                              onboardingGenerationPhase
-	validation                         GenerationValidation
-	validationStarted                  time.Time
-	validationElapsed                  time.Duration
-	failure                            string
-	stopValidation                     context.CancelFunc
-	activationRef                      *GenerationRef
-	activationDirectory                GenerationDirectory
-	advanced, inputFocused, focusModel bool
-	stopping                           bool
-	shownPhase                         onboardingGenerationPhase
-	shownFailure                       string
-	shownSlow                          bool
+	automaticDraftID, automaticDraftSignature string
+	automaticDraftHosts                       []string
+	phase                                     onboardingGenerationPhase
+	validation                                GenerationValidation
+	validationStarted                         time.Time
+	validationElapsed                         time.Duration
+	failure                                   string
+	stopValidation                            context.CancelFunc
+	activationRef                             *GenerationRef
+	activationDirectory                       GenerationDirectory
+	advanced, inputFocused, focusModel        bool
+	stopping                                  bool
+	shownPhase                                onboardingGenerationPhase
+	shownFailure                              string
+	shownSlow                                 bool
 }
 
 type onboardingGenerationRun struct {
@@ -58,6 +60,7 @@ func (a *Controller) runOnboardingGeneration() {
 		return
 	}
 	s, g := &a.integrations, &a.onboardingGeneration
+	g.automaticDraftID = ""
 	config, prepared := a.config, a.environment.RuntimePreparation
 	activate := a.activateFirstRuntime
 	if activate == nil {

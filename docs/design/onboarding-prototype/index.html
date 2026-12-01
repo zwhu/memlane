@@ -10,16 +10,17 @@
 <body>
   <!-- 原型控制条（不属于设计） -->
   <div class="proto-bar" id="protoBar">
-    <b>初始化重设计原型</b>
+    <b>首装原型 · 模拟数据</b>
     <label>外观 <select id="pTheme"><option value="light">浅色</option><option value="dark">深色</option></select></label>
     <label>跳转 <select id="pStage">
       <option value="welcome">欢迎</option><option value="agents">① 选择 Agent</option><option value="env">② 准备环境</option>
-      <option value="connect">③ 接入 Agent</option><option value="process">④ 记忆提炼</option><option value="done">完成</option>
+      <option value="connect">③ 接入 Agent</option><option value="process">④ 记忆提炼</option><option value="done">完成</option><option value="overview">总览</option>
     </select></label>
     <label>检测 <select id="pHosts"><option value="some">检测到 4 个</option><option value="none">一个都没有</option></select></label>
     <label>环境 <select id="pEnv"><option value="missing">需安装</option><option value="ready">已复用就绪</option><option value="fail">安装失败</option></select></label>
     <label>提炼 CLI <select id="pCli"><option value="yes">已检测到</option><option value="none">未检测到</option></select></label>
     <label>验证 <select id="pVerify"><option value="pass">通过</option><option value="slow">较慢后通过</option><option value="fail">失败</option></select></label>
+    <label>首条记忆 <select id="pProgress"><option value="waiting">待新会话</option><option value="session">已收到新会话</option><option value="captured">已采集</option><option value="queued">等待提炼</option><option value="processing">正在提炼</option><option value="publishing">正在写入</option><option value="ready">已生成</option><option value="no_memory">无可读记忆</option><option value="failed">提炼失败</option><option value="unavailable">读取失败</option></select></label>
     <label><input type="checkbox" id="pReduce" /> 减少动态效果</label>
     <button id="pReset">重置</button>
   </div>

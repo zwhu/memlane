@@ -55,28 +55,13 @@ func (a *Controller) onboardingConnect(c *ui.Context) {
 			a.onboardingConnectRow(c, row)
 		}
 	})
-	for _, row := range rows {
-		status, _ := a.onboardingConnectionStatus(row)
-		if status == "待新会话" || status == "已生效" {
-			onboardingRestartCallout(tok, c)
-			break
-		}
-	}
 }
 
-func onboardingRestartCallout(tok *kitui.Tokens, c *ui.Context) {
-	ui.Row(c).FillWidth().Padding(sp4).Gap(sp3).Radius(8).Background(tok.Fill1).Children(func() {
-		ui.Row(c).Size(28, 28).Shrink(0).Radius(7).Background(tok.AccentSoft).AlignItems(ui.Center).Justify(ui.Center).Children(func() {
-			ui.Icon(c, kitui.IconRefresh).FontSize(15).TextColor(tok.Accent)
-		})
-		ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
-			kitui.Text(c, tok, "最后一步：重启已接入的 Agent", kitui.RoleBody).FontWeight(600)
-			kitui.Text(c, tok, "1. 在 Agent 里按 ⌘Q 完全退出，再重新打开", kitui.RoleMeta)
-			kitui.Text(c, tok, "2. 在项目里新建会话，正常发一条消息", kitui.RoleMeta)
-			kitui.Text(c, tok, "不用在这里等待：验证会在后台自动完成，结果显示在总览和菜单栏。", kitui.RoleMeta).TextColor(tok.Text3)
-		})
-	})
+func onboardingRestartHint(kind string) string {
+	return fmt.Sprintf("重新启动 %s，在项目里新建会话并发一条消息。", connectionName(kind))
 }
+
+const onboardingTraePermission = "在 TRAE CN「设置 → Hooks → 全局」打开开关并确认安全提示。"
 
 var onboardingMoreIcon = kitui.IconSVG(`<path stroke-width="2.6" d="M4 10h.01M10 10h.01M16 10h.01"/>`)
 
@@ -125,19 +110,19 @@ func (a *Controller) onboardingConnectRow(c *ui.Context, row AgentConnection) {
 				note := ""
 				switch status {
 				case "待新会话":
-					note = "已写入配置 · 等你在新会话里发一条消息"
-					if row.Status == "environment_receipt_unconfirmed" {
-						note = "已检测到会话，等待确认使用了此配置目录"
-					}
+					note = onboardingRestartHint(row.Kind)
 				case "已生效":
-					note = "已收到新会话的接入回执"
+					note = "已收到新会话"
 				case "已跳过":
 					note = "之后可在「设置 › Agent 连接」接入"
+				}
+				if status == "待新会话" && row.Status == "environment_receipt_unconfirmed" {
+					kitui.Text(c, tok, "已检测到会话，等待确认使用了此配置目录", kitui.RoleMeta)
 				}
 				if note != "" || previewPresent {
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
 						if note != "" {
-							kitui.Text(c, tok, note, kitui.RoleMeta)
+							kitui.Text(c, tok, note, kitui.RoleMeta).TextColor(tok.Text2).Grow(1).MinWidth(0)
 						}
 						if previewPresent {
 							label := "查看变更预览"
@@ -150,7 +135,7 @@ func (a *Controller) onboardingConnectRow(c *ui.Context, row AgentConnection) {
 					})
 				}
 				if status == "待新会话" && row.Kind == "trae_ide" {
-					kitui.Text(c, tok, "在 TRAE CN「设置 → Hooks → 全局」打开开关并确认安全提示。", kitui.RoleMeta).TextColor(tok.Warning)
+					kitui.Text(c, tok, onboardingTraePermission, kitui.RoleMeta).TextColor(tok.Warning)
 				}
 			},
 			Control: func() {

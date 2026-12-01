@@ -30,6 +30,9 @@ func (a *Controller) setInitialStep(step int) {
 			s.Error = bootstrap.RedactInstallerText(err.Error())
 			return
 		}
+		if a.firstMemory.since.IsZero() {
+			a.restoreFirstMemoryGuide()
+		}
 	}
 	if step != s.InitialStep {
 		s.pinnedPreviewRequested = nil

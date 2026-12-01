@@ -14,6 +14,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/zwhu/memlane/app/api"
+	"github.com/zwhu/memlane/app/shell"
 )
 
 func TestSearchTypeSwitchKeepsResultsClickableAndOpensReader(t *testing.T) {
@@ -122,6 +123,69 @@ func TestSearchRecentDefaultsAndTypeSwitchUseOneCompletedCatalog(t *testing.T) {
 	}
 	if rows, err := a.Client.manualSearchHistory(); err != nil || len(rows) != 1 || rows[0].Query != "new" {
 		t.Fatal("Enter did not record the submitted query", rows, err)
+	}
+}
+
+func TestFirstMemoryOpensDocumentAndArchivedSourceAndReturnsToOverview(t *testing.T) {
+	const ds = "59a8ff7c-a253-4db5-8c6d-c3580af83592"
+	const catalog = "urn:uuid:" + ds
+	doc := Document{ID: "lesson", Dataset: catalog, Name: "项目约定", Created: "2026-12-01T00:00:00Z"}
+	body := "项目统一使用带锁安装。"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/knowledge":
+			json.NewEncoder(w).Encode(api.KnowledgePage{ProjectID: "p", DatasetID: catalog, CatalogVersion: "v1", TotalFiltered: 1, Items: []api.CatalogItem{{DocID: doc.ID, DatasetID: catalog, Title: doc.Name}}})
+		case "/v1/capabilities":
+			json.NewEncoder(w).Encode(ControlCapabilities{ReadingContract: readingContract})
+		case "/v1/datasets/" + catalog + "/documents/lesson":
+			json.NewEncoder(w).Encode(documentLookupV2Response{Document: doc, Kind: "knowledge", Title: doc.Name, Content: &body})
+		case "/api/knowledge/" + catalog + "/lesson/body":
+			json.NewEncoder(w).Encode(api.DocumentBody{DocumentID: doc.ID, DatasetID: catalog, Content: body})
+		case "/v1/datasets/" + catalog + "/documents/lesson/body":
+			json.NewEncoder(w).Encode(v2DocumentBodyResponse{ID: doc.ID, DatasetID: catalog, Body: &body})
+		case "/api/raw-records":
+			json.NewEncoder(w).Encode(api.RawRecordsPage{Items: []api.RawItem{{ProjectID: "p", DatasetID: catalog, Kind: "session", SessionID: "session", UserID: "owner", AgentID: "pi", ArchiveBacked: true}}})
+		case "/v1/raw-records/session-history":
+			q := r.URL.Query()
+			if q.Get("session_id") != "session" || q.Get("user_id") != "owner" || q.Get("agent_id") != "pi" || !api.SameDataset(q.Get("dataset_id"), catalog) {
+				t.Errorf("source identity %v", q)
+			}
+			json.NewEncoder(w).Encode(SessionHistoryPage{Paging: true, Limit: 20, SessionDetail: SessionDetail{Session: Session{ID: "session", Dataset: ds, User: "owner", Agent: "pi", ArchiveBacked: true}, Count: 1, QAs: []QA{{Question: "项目怎么安装依赖？", Answer: body}}}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	a := projectUIFixture()
+	a.Config.ServiceURL = server.URL
+	a.Config.ProjectControl = readingControlConfig(t, server.URL)
+	a.Config.Projects[0].Dataset = "{" + strings.ToUpper(ds) + "}"
+	a.Client.Config = a.Config
+	a.readingIdentity, _ = readingIdentity(a.Client)
+	a.page = "总览"
+	updates := make(chan func(), 128)
+	a.Update = func(fn func()) { updates <- fn }
+	for _, source := range []bool{false, true} {
+		target := shell.ItemTarget{ProjectID: a.Config.Projects[0].ID, DatasetID: catalog, ItemID: "lesson", Kind: "知识", SourceDocument: "lesson", FromOverview: true}
+		if source {
+			target.ItemID, target.Kind, target.SourceDocument = "session", "会话", ""
+			target.ArchiveSession, target.AgentID, target.UserID = true, "pi", "owner"
+		}
+		if err := (appShellAdapter{a}).OpenItem(target); err != nil {
+			t.Fatal(err)
+		}
+		s := a.state()
+		drainReading(t, updates, func() bool {
+			if source {
+				return s.SourcePage != nil && len(s.SourcePage.QAs) == 1 && s.SourcePage.QAs[0].Answer == body
+			}
+			return s.Selected != nil && s.Selected.Document != nil && s.Selected.Body == body
+		})
+		tt := ui.NewTester(a.projectHeader, 1200, 820)
+		clickProjectUI(t, tt, "返回总览")
+		if a.searchUI.Open || a.page != "总览" {
+			t.Fatal("guide return opened wrong page", a.page)
+		}
 	}
 }
 

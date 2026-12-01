@@ -2,6 +2,8 @@ package settings
 
 import (
 	"fmt"
+	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -13,31 +15,50 @@ import (
 var onboardingKeyIcon = kitui.IconSVG(`<circle cx="7" cy="7" r="4"/><path d="m10 10 7 7m-2.5-2.5 2.5-2.5"/>`)
 
 func (a *Controller) prepareOnboardingProcessDraft() {
-	s := &a.integrations
-	if !s.Editor && s.generationReady() && !s.Busy {
-		if cli := a.firstAvailableOnboardingCLI(); cli != "" {
-			a.chooseOnboardingGeneration("agent_bridge", cli)
-		} else {
-			a.chooseOnboardingGeneration("provider", "")
+	s, g := &a.integrations, &a.onboardingGeneration
+	if !s.generationReady() || s.Busy {
+		return
+	}
+	if s.Editor {
+		if g.automaticDraftID == "" || s.ProfileID != g.automaticDraftID {
+			return
+		}
+		// CLI models follow the live account defaults. Only the API form has
+		// fields the user can edit while keeping the automatically chosen mode.
+		if s.DraftMode == "provider" && (s.signature() != g.automaticDraftSignature || s.APIKey != "") {
+			g.automaticDraftID = ""
+			return
+		}
+		if slices.Equal(g.automaticDraftHosts, a.environment.SelectedAgents) {
+			return
 		}
 	}
+	if cli := a.firstAvailableOnboardingCLI(); cli != "" {
+		a.selectOnboardingGeneration("agent_bridge", cli)
+	} else {
+		a.selectOnboardingGeneration("provider", "")
+	}
+	g.automaticDraftID, g.automaticDraftSignature = s.ProfileID, s.signature()
+	g.automaticDraftHosts = slices.Clone(a.environment.SelectedAgents)
 }
 
 func (a *Controller) onboardingProcess(c *ui.Context) {
 	tok := a.tokens()
 	s, g := &a.integrations, &a.onboardingGeneration
 	g.inputFocused = false
-	onboardingHeading(tok, c, onboardingProcess, "选择如何提炼记忆", "Memlane 需要一个大模型，把采集到的对话整理成可召回的记忆。以后可在「设置 › 记忆提炼」随时切换。")
+	onboardingHeading(tok, c, onboardingProcess, "用哪个模型提炼记忆？", "提炼模型负责整理采集到的对话。之后可在「设置 › 记忆提炼」切换。")
 	if a.environment.Error != "" {
 		kitui.Text(c, tok, a.environment.Error, kitui.RoleMeta).TextColor(tok.Danger)
 	}
 	locked := s.Busy || g.phase == onboardingActivating && g.failure != ""
 	ui.Row(c.Key("onboarding-generation-method")).Role(ui.RoleRadioGroup).FillWidth().Gap(sp3).Margin(sp3, 0, 0, 0).Children(func() {
-		a.onboardingGenerationCard(c, "用已连接的 Agent", "复用 Codex、pi 等 CLI 的账号与额度，无需 API Key。",
+		a.onboardingGenerationCard(c, "使用本机 Agent 的模型", "通过所选 Agent 的命令行工具调用模型，使用它当前登录的账号。",
 			onboardingTerminalIcon, s.DraftMode == "agent_bridge", a.firstAvailableOnboardingCLI() != "", locked, func() {
-				a.chooseOnboardingGeneration("agent_bridge", a.firstAvailableOnboardingCLI())
+				if s.DraftMode != "agent_bridge" {
+					a.chooseOnboardingGeneration("agent_bridge", a.onboardingCLIChoice())
+				}
 			})
-		a.onboardingGenerationCard(c, "直接调用模型 API", "填写 OpenAI 兼容接口或本地 Ollama，由 Memlane 直接调用。",
+		a.onboardingGenerationCard(c, "直接调用模型 API", "连接 OpenAI、Anthropic、Gemini、OpenAI 兼容接口或本机 Ollama。",
 			onboardingKeyIcon, s.DraftMode == "provider", false, locked, func() {
 				a.chooseOnboardingGeneration("provider", "")
 			})
@@ -122,15 +143,49 @@ func onboardingGenerationRadio(tok *kitui.Tokens, c *ui.Context, selected bool) 
 }
 
 func (a *Controller) firstAvailableOnboardingCLI() string {
+	fallback := ""
 	for _, cli := range bootstrap.RecommendedProcessingCLIs() {
-		if profile, ok := a.integrations.Generation.AgentBridges[cli.Kind]; ok && profile.Model != "" {
+		if a.integrations.Generation.AgentBridges[cli.Kind].Model == "" {
+			continue
+		}
+		if slices.Contains(a.environment.SelectedAgents, cli.Kind) {
 			return cli.Kind
+		}
+		if fallback == "" {
+			fallback = cli.Kind
+		}
+	}
+	return fallback
+}
+
+func (a *Controller) onboardingCLIChoice() string {
+	s := &a.integrations
+	draft := s.GenerationDrafts[s.GenerationModeSelection["agent_bridge"]]
+	if kind := draft.Profile.BridgeKind; s.Generation.AgentBridges[kind].Model != "" {
+		return kind
+	}
+	return a.firstAvailableOnboardingCLI()
+}
+
+func (a *Controller) onboardingGenerationAccountHint() string {
+	profile := a.integrations.draftProfile()
+	if profile.Mode != "agent_bridge" || profile.Model == "" {
+		return ""
+	}
+	for _, cli := range bootstrap.RecommendedProcessingCLIs() {
+		if cli.Kind == profile.BridgeKind {
+			return fmt.Sprintf("使用 %s 当前账号 · %s", cli.DisplayName, profile.Model)
 		}
 	}
 	return ""
 }
 
 func (a *Controller) chooseOnboardingGeneration(mode, kind string) {
+	a.onboardingGeneration.automaticDraftID = ""
+	a.selectOnboardingGeneration(mode, kind)
+}
+
+func (a *Controller) selectOnboardingGeneration(mode, kind string) {
 	s, g := &a.integrations, &a.onboardingGeneration
 	if s.Busy || (s.Editor && s.DraftMode == mode && (mode == "provider" || s.BridgeKind == kind)) {
 		return
@@ -222,16 +277,17 @@ func (a *Controller) onboardingGenerationCLIs(c *ui.Context, locked bool) {
 				},
 			})
 		}
-		if hasReady {
-			kitui.Text(c, tok, "提炼使用该 Agent 当前登录的账号与默认模型，会消耗它的额度。", kitui.RoleMeta)
-		} else {
+		if !hasReady {
 			ui.Row(c).FillWidth().Gap(sp1).AlignItems(ui.Center).Children(func() {
-				kitui.Text(c, tok, "安装任一 CLI 并登录，即可复用它的账号额度。", kitui.RoleMeta)
+				kitui.Text(c, tok, "安装受支持的 CLI 并登录后，可重新检测。", kitui.RoleMeta)
 				kitui.TextButton(c, tok, "改用模型 API", nil).OnClick(func() { a.chooseOnboardingGeneration("provider", "") })
 			})
 			a.recommendedProcessingCLIRows(c, &s.Message)
 		}
 	})
+	if hasReady {
+		kitui.Text(c, tok, "提炼时，会话和工具记录会交给这个 Agent 配置的模型服务，使用当前账号的额度。", kitui.RoleMeta).TextColor(tok.Text2)
+	}
 	if s.Message != "" {
 		kitui.Text(c, tok, s.Message, kitui.RoleMeta)
 	}
@@ -287,6 +343,7 @@ func (a *Controller) onboardingGenerationAPI(c *ui.Context, locked bool) {
 			}
 			field(onboardingWidth, "API Key", "key", &s.APIKey, placeholder, true)
 		}
+		kitui.Text(c, tok, onboardingAPITransferHint(s.ProviderLabel, s.Endpoint), kitui.RoleMeta).TextColor(tok.Text2)
 		disclosure := kitui.IconChev
 		if g.advanced {
 			disclosure = kitui.IconDown
@@ -304,6 +361,19 @@ func (a *Controller) onboardingGenerationAPI(c *ui.Context, locked bool) {
 			}
 		}
 	})
+}
+
+func onboardingAPITransferHint(provider, endpoint string) string {
+	if provider == "Ollama" {
+		return "提炼请求发送到本机 Ollama，无需 API Key。"
+	}
+	destination := "配置的模型服务"
+	if endpointURL, err := url.Parse(strings.TrimSpace(endpoint)); err == nil &&
+		(endpointURL.Scheme == "https" || endpointURL.Scheme == "http") && endpointURL.User == nil && endpointURL.Hostname() != "" {
+		// Only show the origin. The request path and query can contain credentials.
+		destination = endpointURL.Scheme + "://" + endpointURL.Host
+	}
+	return fmt.Sprintf("用于提炼的对话和工具记录会发送到 %s，费用按该服务的规则计算。", destination)
 }
 
 func (a *Controller) onboardingProcessAction() (string, bool, func()) {

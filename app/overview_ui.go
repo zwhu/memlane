@@ -262,6 +262,7 @@ func (a *App) overviewActivityProject(event overviewEvent) (int, bool) {
 func (a *App) overviewTopBanners(c *ui.Context) {
 	a.settingsController.ViewRuntimeAlerts(c)
 	a.settingsController.ViewDeferredBanner(c)
+	a.settingsController.ViewFirstMemoryGuide(c)
 }
 
 func (a *App) applyOverviewV2ProjectSummaries(summaries []api.ProjectSummary) {

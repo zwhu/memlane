@@ -565,7 +565,7 @@ func TestOnboardingTraexNeedsHookRepairUsesGuidanceInsteadOfTraeIDERepairPreview
 	if !tt.HasText("待修复") {
 		t.Fatalf("missing 待修复 badge: %v", tt.Texts())
 	}
-	for _, forbidden := range []string{"查看 TRAE Hooks 修复预览", "一键修复 TRAE Hooks", "最后一步：重启已接入的 Agent"} {
+	for _, forbidden := range []string{"查看 TRAE Hooks 修复预览", "一键修复 TRAE Hooks", "重新启动 TRAE CLI，在项目里新建会话并发一条消息。"} {
 		if tt.HasText(forbidden) {
 			t.Fatalf("unexpected onboarding text %q for traex hook repair: %v", forbidden, tt.Texts())
 		}

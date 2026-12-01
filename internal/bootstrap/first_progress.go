@@ -95,10 +95,12 @@ type FirstWizardState struct {
 }
 
 type firstWizardProgress struct {
-	Schema  int    `json:"schema"`
-	StoreID string `json:"store_id"`
-	Step    int    `json:"step"`
-	Stage   string `json:"stage,omitempty"`
+	Schema         int    `json:"schema"`
+	StoreID        string `json:"store_id"`
+	Step           int    `json:"step"`
+	Stage          string `json:"stage,omitempty"`
+	GuideSince     string `json:"first_memory_since,omitempty"`
+	GuideDismissed bool   `json:"first_memory_dismissed,omitempty"`
 }
 
 func validWizardStage(stage string) bool {
@@ -106,11 +108,15 @@ func validWizardStage(stage string) bool {
 }
 
 func readFirstWizardProgress(configPath string) (firstWizardProgress, bool, error) {
-	var progress firstWizardProgress
 	config, err := loadFirstRuntimeConfig(configPath)
 	if err != nil {
-		return progress, false, err
+		return firstWizardProgress{}, false, err
 	}
+	return config.readWizardProgress()
+}
+
+func (config firstRuntimeConfig) readWizardProgress() (firstWizardProgress, bool, error) {
+	var progress firstWizardProgress
 	b, err := privateRead(filepath.Join(config.Root, "first-install-wizard.json"))
 	if errors.Is(err, os.ErrNotExist) {
 		return progress, false, nil
@@ -170,11 +176,49 @@ func SaveFirstWizardState(configPath string, step int, stage string) error {
 	if err != nil {
 		return err
 	}
-	b, err := json.Marshal(firstWizardProgress{Schema: 1, StoreID: config.First.StoreID, Step: step, Stage: stage})
+	progress, _, err := config.readWizardProgress()
+	if err != nil {
+		return err
+	}
+	progress.Schema, progress.StoreID, progress.Step, progress.Stage = 1, config.First.StoreID, step, stage
+	if progress.GuideSince == "" {
+		progress.GuideSince = time.Now().UTC().Format(time.RFC3339Nano)
+	}
+	return config.writeWizardProgress(progress)
+}
+
+func (config firstRuntimeConfig) writeWizardProgress(progress firstWizardProgress) error {
+	b, err := json.Marshal(progress)
 	if err != nil {
 		return err
 	}
 	return atomicPrivateFile(filepath.Join(config.Root, "first-install-wizard.json"), b)
+}
+
+// FirstMemoryGuideSince is zero for existing installations that never entered
+// this guide and for a guide the user has already dismissed.
+func FirstMemoryGuideSince(configPath string) (time.Time, error) {
+	progress, _, err := readFirstWizardProgress(configPath)
+	if err != nil || progress.GuideDismissed || progress.GuideSince == "" {
+		return time.Time{}, err
+	}
+	return time.Parse(time.RFC3339Nano, progress.GuideSince)
+}
+
+func DismissFirstMemoryGuide(configPath string, since time.Time) error {
+	config, err := loadFirstRuntimeConfig(configPath)
+	if err != nil {
+		return err
+	}
+	progress, found, err := config.readWizardProgress()
+	if err != nil {
+		return err
+	}
+	if !found || progress.GuideSince != since.UTC().Format(time.RFC3339Nano) {
+		return errors.New("首装引导已变更，请重新打开")
+	}
+	progress.GuideDismissed = true
+	return config.writeWizardProgress(progress)
 }
 
 func SaveFirstWizardStep(configPath string, step int) error {

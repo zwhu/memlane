@@ -25,10 +25,8 @@ const onboardingWidth = 600
 
 var (
 	onboardingTerminalIcon = kitui.IconSVG(`<rect x="2.5" y="4" width="15" height="12" rx="2"/><path d="m6 7 3 3-3 3m5 0h3"/>`)
-	onboardingShieldIcon   = kitui.IconSVG(`<path d="M10 2.5l6 2.5v5c0 3.9-2.6 6.5-6 8-3.4-1.5-6-4.1-6-8V5z"/>`)
 	onboardingChatIcon     = kitui.IconSVG(`<path d="M3.5 4h13v9h-9l-4 3z"/>`)
 	onboardingSparkIcon    = kitui.IconSVG(`<path d="M10 3v4m0 6v4M3 10h4m6 0h4M5 5l2 2m6 6 2 2m0-10-2 2m-6 6-2 2"/>`)
-	onboardingNextIcon     = kitui.IconSVG(`<path d="M7 15h6m-5 2.5h4M10 3a5 5 0 0 0-3 9v1h6v-1a5 5 0 0 0-3-9z"/>`)
 )
 
 type onboardingState struct {
@@ -41,6 +39,10 @@ type onboardingState struct {
 }
 
 func (a *Controller) onboardingPage() onboardingPage {
+	if (a.onboarding.page == onboardingConnect || (a.onboarding.page == onboardingWelcome && a.environment.InitialStep >= 3)) &&
+		a.environment.RuntimeStarted && !a.environment.staleRuntimeOwner() && a.skipsOnboardingConnections() {
+		return onboardingProcess
+	}
 	if a.onboarding.page != onboardingWelcome {
 		return a.onboarding.page
 	}
@@ -52,6 +54,11 @@ func (a *Controller) onboardingPage() onboardingPage {
 	default:
 		return onboardingWelcome
 	}
+}
+
+func (a *Controller) skipsOnboardingConnections() bool {
+	s := &a.environment
+	return s.SelectedAgentsExplicit && len(s.SelectedAgents) == 0
 }
 
 func (a *Controller) onboardingBusy() bool {
@@ -224,16 +231,17 @@ func (a *Controller) onboardingPrimaryAction(page onboardingPage) (string, bool,
 			}
 		}
 	case onboardingAgents:
+		selected := slices.DeleteFunc(slices.Clone(s.SelectedAgents), func(kind string) bool {
+			return !slices.ContainsFunc(s.Hosts, func(host bootstrap.DetectedHost) bool {
+				return host.Kind == kind && host.BetaPrimary && host.Detected
+			})
+		})
 		label := "继续"
-		if s.HostsLoaded && len(s.detectedOnboardingHosts()) == 0 {
-			label = "先跳过，继续准备环境"
+		if s.HostsLoaded && len(selected) == 0 {
+			label = "跳过接入，继续准备环境"
 		}
 		return label, !s.HostsLoaded, func() {
-			s.SelectedAgents = slices.DeleteFunc(slices.Clone(s.SelectedAgents), func(kind string) bool {
-				return !slices.ContainsFunc(s.Hosts, func(host bootstrap.DetectedHost) bool {
-					return host.Kind == kind && host.BetaPrimary && host.Detected
-				})
-			})
+			s.SelectedAgents = selected
 			a.saveSelectedAgentsAsync()
 			a.navigateOnboarding(onboardingEnv)
 			if !s.Loaded {

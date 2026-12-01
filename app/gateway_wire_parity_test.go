@@ -2502,6 +2502,7 @@ func TestGatewayWireParityArchivedHistoryAndManagement(t *testing.T) {
 		}
 		return out.ArchiveID
 	}
+	onboarded := time.Now().UTC()
 	firstID := capture("1", "first", "2026-11-29T01:00:00Z")
 	secondID := capture("2", "second", "2026-11-29T02:00:00Z")
 	items, err := control.rawPage(ctx, "p", "session", "")
@@ -2510,6 +2511,12 @@ func TestGatewayWireParityArchivedHistoryAndManagement(t *testing.T) {
 		t.Fatalf("Native raw page lost archive_backed: %+v", items.Items)
 	}
 	session := items.Items[0].Session.Session
+	progress, err := apiClient.FirstMemoryProgress(ctx, onboarded)
+	check(err)
+	if progress.State != "captured" || progress.SessionID != session.ID || progress.UserID != session.User ||
+		progress.AgentID != session.Agent || progress.DatasetID != session.Dataset || progress.ProjectID != "p" || progress.DocID != "" {
+		t.Fatalf("onboarding must resolve the exact readable archive identity: %+v", progress)
+	}
 	item := Item{ID: session.ID, Dataset: session.Dataset, Session: &session}
 	first, err := control.rawSessionHistory(ctx, item, 0, 0)
 	check(err)

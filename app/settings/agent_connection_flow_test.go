@@ -312,8 +312,8 @@ func testFocusedOnboardingConnectionBatch(t *testing.T, dark, drift, all bool, l
 	if !slices.Equal(mutations, expected) {
 		t.Fatalf("unexpected writes, batch must be serial and leave second confirmations alone: %v", mutations)
 	}
-	if !tt.HasText("待新会话") || !tt.HasText("最后一步：重启已接入的 Agent") || len(s.PendingOperations) != 0 {
-		t.Fatalf("new session state, shared instructions, or journal cleanup missing: %v", tt.Texts())
+	if !tt.HasText("待新会话") || !tt.HasText("重新启动 pi，在项目里新建会话并发一条消息。") || len(s.PendingOperations) != 0 {
+		t.Fatalf("new session state, host-specific instructions, or journal cleanup missing: %v", tt.Texts())
 	}
 	if drift {
 		if !strings.Contains(s.Error, "配置变更预览已更新") || !strings.Contains(strings.Join(tt.Texts(), "\n"), "/changed/trae/hooks.json") {
@@ -385,7 +385,7 @@ func TestOnboardingCaptureNeedsActionWithNewSessions(t *testing.T) {
 	}
 	a.showOnboardingDone("Ollama")
 	tt.Frame()
-	if !tt.HasText("0 个已生效 · 2 个待新会话") || !tt.HasText("下一步：重启已接入的 Agent") {
+	if !tt.HasText("0 个已生效 · 2 个待新会话") || !tt.HasText("在 TRAE CN「设置 → Hooks → 全局」打开开关并确认安全提示。") {
 		t.Fatalf("completion page hid remaining steps: %v", tt.Texts())
 	}
 }

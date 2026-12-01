@@ -5,8 +5,8 @@
   const $ = (s, el = document) => el.querySelector(s);
   const $$ = (s, el = document) => [...el.querySelectorAll(s)];
   const root = document.documentElement;
-  const ICON_DIR = "../../../internal/simpledesktop/agent_icons/";
-  const BRAND = "../../../internal/simpledesktop/brand_icons/sidebar_brand.png";
+  const ICON_DIR = "../../../app/settings/agent_icons/";
+  const BRAND = "../../../app/brand_icons/sidebar_brand.png";
 
   const I = {
     check: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>',
@@ -15,7 +15,6 @@
     refresh: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 10-2.3 5.7M20 4v7h-7"/></svg>',
     copy: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a1 1 0 011-1h10"/></svg>',
     help: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 114 2c-.9.6-1.5 1.1-1.5 2.2M12 17h.01"/></svg>',
-    shield: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v6c0 4.5-3 7.7-7 9-4-1.3-7-4.5-7-9V6l7-3z"/></svg>',
     capture: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16v11H8l-4 4V5z"/></svg>',
     spark: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v4M12 17v4M3 12h4M17 12h4M6 6l2.5 2.5M15.5 15.5L18 18M6 18l2.5-2.5M15.5 8.5L18 6"/></svg>',
     recall: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 109-9 9.7 9.7 0 00-6.7 2.8L3 8"/><path d="M3 3v5h5M12 7v5l3 2"/></svg>',
@@ -23,15 +22,13 @@
     terminal: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M13 15h4"/></svg>',
     key: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="15" r="4"/><path d="M11 12l9-9M17 6l3 3"/></svg>',
     more: '<svg viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>',
-    restart: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v9"/><path d="M6.3 6.3a8 8 0 1011.4 0"/></svg>',
     bulb: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18h6M10 21h4M12 3a6 6 0 00-3.5 10.9c.6.5 1 1.2 1 2.1h5c0-.9.4-1.6 1-2.1A6 6 0 0012 3z"/></svg>',
     folder: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6a1 1 0 011-1h5l2 2h9a1 1 0 011 1v10a1 1 0 01-1 1H4a1 1 0 01-1-1V6z"/></svg>',
     skip: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5l9 7-9 7V5zM18 5v14"/></svg>',
     doc: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H6a1 1 0 00-1 1v16a1 1 0 001 1h12a1 1 0 001-1V8l-5-5z"/><path d="M14 3v5h5"/></svg>',
-    agent: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="7" width="16" height="12" rx="3"/><path d="M12 3v4M9 13h.01M15 13h.01"/></svg>',
   };
 
-  const STAGES = ["welcome", "agents", "env", "connect", "process", "done"];
+  const STAGES = ["welcome", "agents", "env", "connect", "process", "done", "overview"];
   const STEP_DEFS = [
     { id: "agents", label: "选择 Agent" },
     { id: "env", label: "准备环境" },
@@ -66,7 +63,7 @@
     ["Agent 接入插件", "memlane-hook 0.1.0-beta.3", "~/Library/Application Support/Memlane/plugins", "已复用本机"],
   ];
 
-  const P = { theme: "light", hosts: "some", env: "missing", cli: "yes", verify: "pass", reduce: false };
+  const P = { theme: "light", hosts: "some", env: "missing", cli: "yes", verify: "pass", progress: "waiting", reduce: false };
   let S;
   let timers = [];
   let lastStage = null;
@@ -102,6 +99,19 @@
   const icon = (file, size = 22) => `<img src="${ICON_DIR}${file}" width="${size}" height="${size}" alt="" />`;
   const processingCLIs = () => P.cli === "none" ? [] : AGENTS.filter(a => isDetected(a) && a.cli);
   const readyCLIs = () => processingCLIs().filter(a => a.login);
+  function recommendedCLI() {
+    const ready = readyCLIs();
+    return (ready.find(a => S.selected.has(a.id)) || ready[0])?.id || null;
+  }
+  function endpointNotice(api) {
+    if (api.preset === "ollama") return "提炼请求发送到本机 Ollama，无需 API Key。";
+    let destination = "配置的模型服务";
+    try {
+      const endpoint = new URL(api.base);
+      if (["http:", "https:"].includes(endpoint.protocol) && !endpoint.username && !endpoint.password) destination = endpoint.origin;
+    } catch { /* Keep the generic label while the address is being entered. */ }
+    return `用于提炼的对话和工具记录会发送到 ${destination}，费用按该服务的规则计算。`;
+  }
 
   function toast(msg) {
     const el = $("#obToast");
@@ -132,15 +142,17 @@
   /* ---------- 导航 ---------- */
   function go(stage) {
     if (!STAGES.includes(stage)) return;
+    if (stage === "connect" && S.detect === "done" && !S.selected.size) stage = "process";
     const idx = STAGES.indexOf(stage);
     STAGES.slice(1, idx).forEach(s => S.done.add(s));
+    if (!S.selected.size) S.done.delete("connect");
     S.stage = stage;
     closeLayer();
     startDetect();
     if (stage === "connect") STEP_DEFS.slice(0, 2).forEach(s => S.done.add(s.id));
     if (stage === "process" && !S.proc.mode) {
       S.proc.mode = readyCLIs().length ? "agent" : "api";
-      S.proc.cli = readyCLIs()[0]?.id || null;
+      S.proc.cli = recommendedCLI();
     }
     render();
   }
@@ -153,7 +165,7 @@
   /* ---------- 顶栏 ---------- */
   function renderBar() {
     const stepIdx = STEP_DEFS.findIndex(s => s.id === S.stage);
-    const hideSteps = S.stage === "welcome" || S.stage === "done";
+    const hideSteps = stepIdx < 0;
     $("#obBar").className = "ob-bar" + (hideSteps ? "" : " has-line");
     $("#obBar").innerHTML = `
       <div class="ob-bar-left"><div class="traffic"><i></i><i></i><i></i></div>
@@ -168,7 +180,7 @@
         }).join("")}
       </nav>
       <div class="ob-bar-right">
-        ${S.stage === "done" ? "" : `<button class="btn btn--ghost btn--sm" id="btnHelp" aria-haspopup="menu">${I.help}遇到问题</button>`}
+        ${["done", "overview"].includes(S.stage) ? "" : `<button class="btn btn--ghost btn--sm" id="btnHelp" aria-haspopup="menu">${I.help}遇到问题</button>`}
       </div>`;
   }
 
@@ -185,7 +197,7 @@
       <p class="lead">项目记忆留在你的 Mac 上。<br/>换一个编码 Agent，也能用上之前积累的项目知识。</p>
       <div class="values">
         <div class="value"><div class="value-ic">${I.capture}</div><b>自动采集</b><span>接入后，Agent 的对话与工具调用自动记录，无需手动整理。</span></div>
-        <div class="value"><div class="value-ic">${I.spark}</div><b>本地提炼</b><span>把零散对话提炼成项目约定、踩坑经验和代码关联。</span></div>
+        <div class="value"><div class="value-ic">${I.spark}</div><b>记忆提炼</b><span>把零散对话提炼成项目约定、踩坑经验和代码关联。</span></div>
         <div class="value"><div class="value-ic">${I.recall}</div><b>按需召回</b><span>新会话里 Agent 会自动找回相关记忆，少走回头路。</span></div>
       </div>
       <div class="welcome-cta">
@@ -193,8 +205,7 @@
           <button class="btn btn--primary btn--lg" data-act="start">开始设置 <span class="kbd">↵</span></button>
           ${S.detect === "done" && !detectedAgents().length ? "" : `<button class="btn btn--lg btn--accent-outline" data-act="agentInstall">${I.terminal}让 Agent 代我安装</button>`}
         </div>
-        <span class="promise">${I.shield}数据与模型只留在本机 · 随时可一键卸载</span>
-        <span class="detect-chip">${detecting ? `<span class="spinner"></span>正在检测本机已有的 Agent 与组件…` : S.detect === "done" ? `${I.check.replace('stroke-width="3"', 'stroke-width="3" width="12" height="12" style="color:var(--ok)"')}已检测到 ${detectedAgents().length} 个 Agent · 大约 3 分钟完成设置` : "大约 3 分钟完成设置"}</span>
+        <span class="detect-chip">${detecting ? `<span class="spinner"></span>正在检测本机已有的 Agent 与组件…` : S.detect === "done" ? `${I.check.replace('stroke-width="3"', 'stroke-width="3" width="12" height="12" style="color:var(--ok)"')}已检测到 ${detectedAgents().length} 个 Agent` : ""}</span>
       </div>
     </div></div>`;
   }
@@ -230,19 +241,19 @@
     const skel = `<div class="agent-grid">${[0, 1, 2, 3].map(() => `<div class="agent-card" style="cursor:default"><span style="width:28px;height:28px;border-radius:7px;background:var(--skeleton-base)"></span><div class="meta"><div style="height:10px;width:60%;border-radius:4px;background:var(--skeleton-base)"></div><div style="height:8px;width:40%;border-radius:4px;background:var(--skeleton-base);margin-top:8px"></div></div></div>`).join("")}</div>`;
     if (!loading && !detected.length) {
       return `<div class="ob-col">
-        ${header(1, "还没有检测到支持的 Agent", "安装下面任一 Agent 后点「重新检测」；也可以先跳过，环境准备好后再到「设置 › Agent 与模型」接入。")}
+        ${header(1, "还没有检测到支持的 Agent", "安装下面任一 Agent 后点「重新检测」；也可以先跳过，环境准备好后再到「设置 › Agent 连接」接入。")}
         <div class="sec"><div class="caption-row"><span>Memlane 支持的 Agent</span>
           <span class="actions"><button class="btn btn--ghost btn--sm" data-act="redetect">${I.refresh}重新检测</button></span></div>
           ${supportRows(false)}</div></div>`;
     }
     return `<div class="ob-col">
-      ${header(1, "你在用哪些 Agent？", "选中的 Agent 会接入 Memlane：对话自动采集，新会话自动召回记忆。这一步只记录选择，不会改动任何配置。")}
+      ${header(1, "从哪些 Agent 采集对话？", "选择后，你可以在第 3 步查看并确认要修改的配置。")}
       <div class="sec">
         <div class="caption-row"><span>本机已检测到 ${loading ? "…" : detected.length + " 个"}</span>
           <span class="actions"><button class="btn btn--ghost btn--sm" data-act="redetect">${I.refresh}重新检测</button></span></div>
         ${loading ? skel : `<div class="agent-grid">${detected.map(card).join("")}</div>`}
       </div>
-      ${loading ? "" : `<div class="select-summary">${S.selected.size ? `${I.check}已选 ${S.selected.size} 个，第 3 步统一确认接入` : `<span class="muted">不选也可以继续，之后在「设置 › Agent 与模型」里接入</span>`}</div>
+      ${loading ? "" : `<div class="select-summary">${S.selected.size ? `${I.check}已选 ${S.selected.size} 个，第 3 步统一确认接入` : `<span class="muted">不选也可以继续，之后在「设置 › Agent 连接」里接入</span>`}</div>
       <p class="muted" style="margin-top:var(--s5)">没找到你的 Agent？<button class="link" data-act="supportList">查看支持列表</button></p>`}
     </div>`;
   }
@@ -277,7 +288,7 @@
     } else if (st === "missing") {
       hero = `<div class="hero"><div class="hero-ic">${I.download}</div><div class="hero-main">
         <div class="hero-num">需下载 ${t.total.toFixed(1)} MiB</div>
-        <div class="hero-sub">已复用本机 4 项组件。新组件全部放在 Memlane 应用目录，不改系统 Python 和环境变量，可一键卸载。</div></div></div>`;
+        <div class="hero-sub">可复用 ${TECH.filter(item => item[3] === "已复用本机").length} 项已有组件。其余组件将安装到 Memlane 的专用目录。</div></div></div>`;
     } else if (st === "ready") {
       hero = `<div class="hero"><div class="hero-ic ok">${I.check}</div><div class="hero-main">
         <div class="hero-num">无需下载</div><div class="hero-sub">本机已有全部组件，并已通过校验。下一步启动本地记忆服务。</div></div></div>`;
@@ -314,7 +325,7 @@
         <div style="display:flex;gap:8px;margin-top:10px"><button class="btn btn--sm" data-act="copyCmd">${I.copy}复制安装命令，自己在终端执行</button><button class="btn btn--sm" data-act="manualPath">${I.folder}指定已有组件路径…</button></div>`)}
     </div>`;
     return `<div class="ob-col">
-      ${header(2, st === "fail" ? "准备未完成，可以直接重试" : "准备本地记忆环境", "Memlane 在本机运行记忆引擎和语义搜索模型，记忆正文、向量与图谱都不会上传。")}
+      ${header(2, st === "fail" ? "准备未完成，可以直接重试" : "准备本地记忆环境", "记忆库和语义搜索模型保存在这台 Mac 上。")}
       ${hero}${items}</div>`;
   }
 
@@ -327,9 +338,9 @@
     const map = {
       todo: ["将写入 " + a.cfg, `<span class="badge">待接入</span>`],
       writing: ["正在写入接入配置并备份原文件…", `<span class="badge badge--accent"><span class="spinner" style="width:10px;height:10px;border-width:1.5px"></span>写入中</span>`],
-      pending: ["已写入配置 · 等你在新会话里发一条消息", `<span class="badge badge--accent">待新会话</span>`],
-      verified: ["已收到第一条会话，自动采集正常", `<span class="badge badge--ok">${I.check}已生效</span>`],
-      skipped: ["已跳过，之后可在「设置 › Agent 与模型」接入", `<span class="badge badge--plain">已跳过</span>`],
+      pending: [`重新启动 ${esc(a.name)}，在项目里新建会话并发一条消息。`, `<span class="badge badge--accent">待新会话</span>`],
+      verified: ["已收到新会话", `<span class="badge badge--ok">${I.check}已生效</span>`],
+      skipped: ["已跳过，之后可在「设置 › Agent 连接」接入", `<span class="badge badge--plain">已跳过</span>`],
     };
     const [desc, badge] = map[st];
     const extra = st === "pending" && a.extra ? `<div class="row-extra" style="color:var(--warning)">${a.extra}</div>` : "";
@@ -340,20 +351,10 @@
 
   function pageConnect() {
     const list = [...S.selected].map(agentById);
-    const anyPending = list.some(a => ["pending", "verified"].includes(S.conn[a.id]));
-    if (!list.length) {
-      return `<div class="ob-col">${header(3, "接入 Agent", "你在第 1 步没有选择 Agent。")}
-        <div class="hero"><div class="hero-ic">${I.agent}</div><div class="hero-main"><div style="font-weight:600">暂不接入也可以</div><div class="hero-sub">记忆提炼仍可先配置好。之后在「设置 › Agent 与模型」随时接入。</div></div>
-        <button class="btn btn--sm" data-go="agents">返回选择</button></div></div>`;
-    }
     return `<div class="ob-col">
       ${header(3, "接入你选择的 Agent", "Memlane 会在这些 Agent 的配置里加入记忆采集与召回入口。只改动下面列出的文件，改动前自动备份。")}
       <div class="sec"><div class="caption-row"><span>${list.length} 个 Agent</span><span class="actions"><button class="btn btn--ghost btn--sm" data-go="agents">调整选择</button></span></div>
         <div class="rows">${list.map(connRow).join("")}</div></div>
-      ${anyPending ? `<div class="callout"><div class="callout-ic">${I.restart}</div><div>
-        <b>最后一步：重启已接入的 Agent</b>
-        <ol><li>在 Agent 里按 <kbd>⌘Q</kbd> 完全退出，再重新打开</li><li>在项目里新建会话，正常发一条消息</li></ol>
-        <p style="margin-top:6px;color:var(--text-3)">不用在这里等待：验证会在后台自动完成，结果显示在总览和菜单栏。</p></div></div>` : ""}
     </div>`;
   }
 
@@ -367,7 +368,7 @@
     if (p.mode === "agent") {
       if (!clis.length) {
         body = `<div class="sec"><div class="caption-row"><span>未检测到可用于提炼的本机 CLI</span><span class="actions"><button class="btn btn--ghost btn--sm" data-act="redetect">${I.refresh}重新检测</button></span></div>
-          <p class="muted" style="margin:10px 0 4px">安装下面任一 CLI 并登录，即可复用它的账号额度提炼记忆；也可以<button class="link" data-mode="api">改用模型 API</button>。</p>
+          <p class="muted" style="margin:10px 0 4px">安装下面任一 CLI 并登录，即使用该 CLI 提炼记忆；也可以<button class="link" data-mode="api">改用模型 API</button>。</p>
           <div class="rows">${RECOMMENDED_CLI.map(r => `<div class="row"><div class="row-ic">${icon(r.icon)}</div><div class="row-main"><div class="row-title">${r.name}</div><div class="row-desc">${r.hint}</div>${r.cmd ? `<div class="row-desc mono" style="font-size:var(--fs-caption);color:var(--text-2)">${esc(r.cmd)}</div>` : ""}</div>
             <div class="row-ctrl">${r.cmd ? `<button class="btn btn--sm" data-act="copy" data-text="${esc(r.cmd)}">${I.copy}复制命令</button>` : `<button class="btn btn--sm" data-act="toast" data-text="已在浏览器打开下载页">下载</button>`}</div></div>`).join("")}</div></div>`;
       } else {
@@ -379,7 +380,7 @@
               <div class="row-main"><div class="row-title">${esc(a.name)}</div><div class="row-desc">${ok ? `${esc(a.model)} · 已登录` : `尚未登录 · 在终端运行 <span class="mono">${esc(a.loginCmd)}</span> 后重新检测`}</div></div>
               <div class="row-ctrl">${ok ? (on ? `<span class="badge badge--accent">将使用</span>` : "") : `<button class="btn btn--sm" data-act="copy" data-text="${esc(a.loginCmd)}">${I.copy}复制命令</button>`}</div></div>`;
           }).join("")}</div>
-          <p class="muted" style="margin-top:10px">提炼使用该 Agent 当前登录的账号与默认模型，会消耗它的额度；不需要填写 API Key。</p></div>`;
+          <p class="muted" style="margin-top:10px">提炼时，会话和工具记录会交给这个 Agent 配置的模型服务，使用当前账号的额度。</p></div>`;
       }
     } else if (p.mode === "api") {
       const a = p.api;
@@ -392,14 +393,15 @@
           <div class="field full"><label>接口地址</label><input class="input mono" data-api="base" value="${esc(a.base)}" ${locked ? "disabled" : ""} /></div>
           ${a.preset === "ollama" ? "" : `<div class="field full"><label>API Key</label><input class="input mono" type="password" data-api="key" placeholder="sk-…（只保存在本机受管凭据中）" value="${esc(a.key)}" ${locked ? "disabled" : ""} /></div>`}
         </div>
+        <p class="muted" id="endpointNotice">${esc(endpointNotice(a))}</p>
         ${disclosure("adv", "高级参数（采样温度、最大输出 Token，留空即不发送）", `<div class="form" style="margin-top:0"><div class="field"><label>采样温度</label><input class="input mono" placeholder="未设置" /></div><div class="field"><label>最大输出 Token</label><input class="input mono" placeholder="未设置" /></div></div>`)}
       </div>`;
     }
     return `<div class="ob-col">
-      ${header(4, "选择如何提炼记忆", "Memlane 需要一个大模型，把采集到的对话整理成可召回的记忆。以后可在「设置 › 记忆提炼」随时切换。")}
+      ${header(4, "用哪个模型提炼记忆？", "Memlane 需要一个大模型，把采集到的对话整理成可召回的记忆。以后可在「设置 › 记忆提炼」随时切换。")}
       <div class="opt-grid" role="radiogroup">
         <button class="opt${p.mode === "agent" ? " on" : ""}" data-mode="agent" ${locked ? "disabled" : ""}><div class="opt-ic">${I.terminal}</div>
-          <b>用已连接的 Agent${hasReady ? ` <span class="badge badge--accent">推荐</span>` : ""}</b><span class="d">复用 Codex、pi 等 CLI 的账号与额度，无需 API Key。</span>
+          <b>使用本机 Agent 的模型${hasReady ? ` <span class="badge badge--accent">推荐</span>` : ""}</b><span class="d">通过所选 Agent 的命令行工具调用模型，使用它当前登录的账号。</span>
           <span class="check radio${p.mode === "agent" ? " on" : ""}">${I.check}</span></button>
         <button class="opt${p.mode === "api" ? " on" : ""}" data-mode="api" ${locked ? "disabled" : ""}><div class="opt-ic">${I.key}</div>
           <b>直接调用模型 API</b><span class="d">填写 OpenAI 兼容接口或本地 Ollama，由 Memlane 直接调用。</span>
@@ -423,10 +425,46 @@
     if (c.steps.probe === "fail") note = `<div class="chain-note"><b style="color:var(--danger)">验证未通过</b> · HTTP 401 · 耗时 ${c.elapsed.toFixed(1)} 秒<br/>请检查 API Key 与模型权限。已保存当前配置，无需重新填写。</div>`;
     return `<div class="chain" id="chain" aria-live="polite">
       ${row("save", "保存配置")}
-      ${row("probe", "发送一次简短测试请求")}
+      ${row("probe", "向所选模型发送测试请求")}
       ${note}
       ${row("enable", "启用并启动记忆提炼")}
     </div>`;
+  }
+
+  function firstMemoryGuide() {
+    const connected = AGENTS.filter(a => ["pending", "verified"].includes(S.conn[a.id]));
+    const verified = connected.some(a => S.conn[a.id] === "verified");
+    let text, actions = "";
+    if (P.progress === "unavailable") {
+      text = "暂时无法读取首条记忆进度。";
+    } else if (!connected.length) {
+      text = "接入 Agent 后即可采集项目会话。";
+      actions = '<button class="btn btn--sm" data-act="firstConnect">接入第一个 Agent</button>';
+    } else if (!verified) {
+      text = `重新启动 ${esc(connected[0].name)}，在项目里新建会话并发一条消息。`;
+    } else if (S.proc.deferred) {
+      text = "已收到新会话。启用记忆提炼后，可将对话整理成记忆。";
+    } else {
+      text = {
+        session: "已收到新会话，正在等待第一条采集记录。",
+        captured: "已采集这条会话。",
+        queued: "已采集这条会话，正在等待提炼。",
+        processing: "正在从这条会话中提炼记忆。",
+        publishing: "正在将提炼结果写入记忆目录。",
+        failed: "这条会话提炼失败，可在项目管理中查看原因。",
+        no_memory: "这条会话已处理，尚未生成可查看的记忆。",
+        ready: "第一条记忆已生成",
+      }[P.progress];
+      if (P.progress === "ready") {
+        actions = '<button class="btn btn--sm" data-act="firstMemory">查看记忆</button> <button class="btn btn--sm" data-act="firstSource">查看来源会话</button>';
+      }
+    }
+    return `<div class="next-tip">${I.bulb}<div>${text || ""} ${actions}</div></div>`;
+  }
+
+  function pageOverview() {
+    return `<div class="ob-col"><h1 class="h1">总览</h1>${firstMemoryGuide()}
+      ${S.proc.deferred ? '<p class="muted">尚未配置记忆提炼模型</p><button class="btn btn--sm" data-go="process">配置记忆提炼</button>' : ""}</div>`;
   }
 
   function pageDone() {
@@ -437,7 +475,7 @@
     const proc = S.proc.deferred ? "稍后配置（采集照常进行，记忆待提炼）" : S.proc.mode === "agent" ? `${agentById(S.proc.cli)?.name || "Codex"} · ${agentById(S.proc.cli)?.model || ""}` : `${S.proc.api.preset === "ollama" ? "Ollama" : "OpenAI 兼容接口"} · ${S.proc.api.model}`;
     return `<div class="ob-col is-center"><div style="text-align:center">
       <div class="done-mark"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></div>
-      <h1 class="h1">Memlane 已就绪</h1>
+      <h1 class="h1">记忆提炼已启用</h1>
       <p class="lead">本地记忆服务正在运行。关闭窗口后它会在菜单栏继续工作。</p>
       <div class="summary"><div class="rows">
         <div class="row"><div class="row-ic"><span class="dot ok"></span></div><div class="row-main"><div class="row-title">本地记忆服务</div><div class="row-desc">记忆引擎与接入网关 · 仅本机访问</div></div><div class="row-ctrl"><span class="comp-state ok">${I.check}运行中</span></div></div>
@@ -445,7 +483,7 @@
           <div class="row-ctrl" style="gap:2px">${list.map(a => `<img src="${ICON_DIR}${a.icon}" width="18" height="18" style="opacity:${S.conn[a.id] === "verified" || S.conn[a.id] === "pending" ? 1 : .35}" alt="${esc(a.name)}" />`).join("")}</div></div>
         <div class="row"><div class="row-ic"><span class="dot ${S.proc.deferred ? "warn" : "ok"}"></span></div><div class="row-main"><div class="row-title">记忆提炼</div><div class="row-desc">${esc(proc)}</div></div></div>
       </div></div>
-      ${pending ? `<div class="next-tip">${I.bulb}<div>下一步：重启已接入的 Agent，在项目里新建会话、正常提问。第一条记忆通常会在几分钟内出现在总览里。</div></div>` : ""}
+      ${firstMemoryGuide()}
       <div style="margin-top:var(--s8)"><button class="btn btn--primary btn--lg" data-act="finish">进入 Memlane <span class="kbd">↵</span></button></div>
     </div></div>`;
   }
@@ -454,12 +492,12 @@
   function renderFoot() {
     const f = $("#obFoot");
     const st = S.stage;
-    f.className = "ob-foot" + (st === "welcome" || st === "done" ? " is-hidden" : "");
+    f.className = "ob-foot" + (["welcome", "done", "overview"].includes(st) ? " is-hidden" : "");
     let left = "", hint = "", prev = "", primary = "";
     const b = busy();
     if (st === "agents") {
       prev = `<button class="btn" data-go="welcome">上一步</button>`;
-      primary = `<button class="btn btn--primary" data-act="next" ${S.detect !== "done" ? "disabled" : ""}>${S.detect === "done" && !detectedAgents().length ? "先跳过，继续准备环境" : "继续"} <span class="kbd">↵</span></button>`;
+      primary = `<button class="btn btn--primary" data-act="next" ${S.detect !== "done" ? "disabled" : ""}>${S.detect === "done" && !S.selected.size ? "跳过接入，继续准备环境" : "继续"} <span class="kbd">↵</span></button>`;
     } else if (st === "env") {
       const e = S.env.status;
       hint = e === "missing" ? "点击即表示同意安装上方「待下载」的组件" : e === "installing" ? "可以离开这个窗口，安装会继续进行" : e === "fail" ? "已完成的组件会保留" : "";
@@ -477,10 +515,12 @@
         : `<button class="btn btn--primary" data-act="next" ${b ? "disabled" : ""}>继续 <span class="kbd">↵</span></button>`;
     } else if (st === "process") {
       const c = S.proc.chain;
-      const can = S.proc.mode === "agent" ? !!S.proc.cli && readyCLIs().length : S.proc.mode === "api" && (S.proc.api.preset === "ollama" || S.proc.api.key.trim());
+      const api = S.proc.api;
+      const can = S.proc.mode === "agent" ? !!S.proc.cli && readyCLIs().length : S.proc.mode === "api" && api.model.trim() && api.base.trim() && (api.preset === "ollama" || api.key.trim());
       left = `<button class="btn btn--ghost btn--sm" data-act="defer" ${b ? "disabled" : ""}>稍后配置，先进入 Memlane</button>`;
-      hint = c && c.steps.probe === "fail" ? "" : "会发送一次简短测试请求，可能消耗少量额度";
-      prev = `<button class="btn" data-go="connect" ${b ? "disabled" : ""}>上一步</button>`;
+      const cli = S.proc.mode === "agent" && agentById(S.proc.cli);
+      hint = c?.steps.probe === "fail" ? "" : (cli ? `使用 ${esc(cli.name)} 当前账号 · ${esc(cli.model)}。 ` : "") + "验证会向所选模型发送测试请求。";
+      prev = `<button class="btn" data-go="${S.selected.size ? "connect" : "agents"}" ${b ? "disabled" : ""}>上一步</button>`;
       if (c && c.steps.probe === "fail") primary = `<button class="btn" data-act="editConfig">修改配置</button><button class="btn btn--primary" data-act="verify">重新验证 <span class="kbd">↵</span></button>`;
       else primary = `<button class="btn btn--primary" data-act="verify" ${!can || b ? "disabled" : ""}>${c && c.running ? "正在验证…" : "验证并启用"}${c && c.running ? "" : ' <span class="kbd">↵</span>'}</button>`;
     }
@@ -491,7 +531,7 @@
   function render() {
     renderBar();
     const body = $("#obBody");
-    const page = { welcome: pageWelcome, agents: pageAgents, env: pageEnv, connect: pageConnect, process: pageProcess, done: pageDone }[S.stage]();
+    const page = { welcome: pageWelcome, agents: pageAgents, env: pageEnv, connect: pageConnect, process: pageProcess, done: pageDone, overview: pageOverview }[S.stage]();
     const scroll = body.scrollTop;
     body.innerHTML = page;
     if (lastStage !== S.stage) {
@@ -574,12 +614,21 @@
       render();
       if (i === ids.length - 1) toast(`已接入 ${ids.length} 个 Agent，原配置已备份`);
     }, 450 * (i + 1)));
-    // 模拟后台验证：Codex 在用户新开会话后自动转为「已生效」
-    if (ids.includes("codex")) later(() => { if (S.conn.codex === "pending") { S.conn.codex = "verified"; render(); } }, 5200);
   }
 
   function runVerify() {
     const p = S.proc;
+    if (p.mode === "api") {
+      let endpoint;
+      try { endpoint = new URL(p.api.base); } catch { return toast("请检查接口地址。"); }
+      const local = ["127.0.0.1", "localhost", "[::1]"].includes(endpoint.hostname);
+      if (endpoint.username || endpoint.password || endpoint.search || endpoint.hash || !(endpoint.protocol === "https:" || (endpoint.protocol === "http:" && local))) {
+        return toast("请检查接口地址。");
+      }
+      if (p.api.preset === "ollama" && (!local || endpoint.pathname !== "/")) {
+        return toast("请输入本机 Ollama 的服务地址。");
+      }
+    }
     p.chain = { running: true, ok: false, steps: { save: "run", probe: "wait", enable: "wait" }, elapsed: 0 };
     render();
     later(() => {
@@ -589,12 +638,12 @@
         if (!p.chain || !p.chain.running) return;
         p.chain.elapsed += P.verify === "slow" ? 1 : 0.2;
         if (p.chain.elapsed >= total) {
-          if (P.verify === "fail" || (p.mode === "api" && p.api.key.trim() === "bad")) {
+          if (P.verify === "fail" || (p.mode === "api" && p.api.preset !== "ollama" && p.api.key.trim() === "bad")) {
             p.chain.steps.probe = "fail"; p.chain.running = false; render(); return;
           }
           p.chain.steps.probe = "ok"; p.chain.steps.enable = "run"; render();
           later(() => {
-            p.chain.steps.enable = "ok"; p.chain.running = false; p.chain.ok = true; S.done.add("process"); render();
+            p.deferred = false; p.chain.steps.enable = "ok"; p.chain.running = false; p.chain.ok = true; S.done.add("process"); render();
             later(() => go("done"), 700);
           }, 1300);
           return;
@@ -604,6 +653,10 @@
       };
       later(tick, 200);
     }, 500);
+  }
+
+  function showSampleSource() {
+    openDialog({ title: "预览服务的启动约定", body: "<p>问：预览服务统一用 4317 端口，可以吗？</p><p>答：可以，项目预览服务统一使用 4317 端口。</p>" });
   }
 
   function openMenu(anchor, items) {
@@ -656,7 +709,7 @@
     }
     if (t.dataset.disc) { const k = t.dataset.disc; S.open.has(k) ? S.open.delete(k) : S.open.add(k); return render(); }
     if (t.dataset.src) { S.env.source = t.dataset.src; return render(); }
-    if (t.dataset.mode) { if (S.proc.chain?.running) return; S.proc.mode = t.dataset.mode; S.proc.chain = null; if (S.proc.mode === "agent" && !S.proc.cli) S.proc.cli = readyCLIs()[0]?.id || null; return render(); }
+    if (t.dataset.mode) { if (S.proc.chain?.running) return; S.proc.mode = t.dataset.mode; S.proc.chain = null; if (S.proc.mode === "agent" && !S.proc.cli) S.proc.cli = recommendedCLI(); return render(); }
     if (t.dataset.cli) { S.proc.cli = t.dataset.cli; S.proc.chain = null; return render(); }
     if (t.dataset.more) {
       e.stopPropagation();
@@ -711,8 +764,30 @@
       case "verify": runVerify(); break;
       case "stopVerify": S.proc.chain = null; clearTimers(); render(); toast("已停止验证，配置已保存"); break;
       case "editConfig": S.proc.chain = null; render(); break;
-      case "defer": S.proc.deferred = true; S.done.add("process"); go("done"); break;
-      case "finish": toast("（原型）进入总览"); break;
+      case "defer": S.proc.deferred = true; go("overview"); break;
+      case "finish": go("overview"); break;
+      case "firstConnect": {
+        go("overview");
+        const choices = detectedAgents();
+        if (!choices.length) {
+          openDialog({ title: "设置 › Agent 连接", body: supportRows(false) });
+          break;
+        }
+        const options = choices.map(a => `<option value="${a.id}">${esc(a.name)} · ${esc(a.cfg)}</option>`).join("");
+        let host = choices[0].id;
+        openDialog({
+          title: "设置 › Agent 连接",
+          body: `<label>选择要接入的 Agent 和配置文件<select class="select" id="connectHost">${options}</select></label>`,
+          confirm: "确认接入",
+          onConfirm: () => { S.selected.add(host); S.conn[host] = "pending"; P.progress = "waiting"; $("#pProgress").value = P.progress; render(); },
+        });
+        $("#connectHost").onchange = e => { host = e.target.value; };
+        break;
+      }
+      case "firstMemory":
+        openDialog({ title: "预览服务端口", body: "<p>项目约定使用 4317 端口启动预览服务。</p>", confirm: "查看来源会话", onConfirm: showSampleSource });
+        break;
+      case "firstSource": showSampleSource(); break;
       case "copy": toast("已复制：" + t.dataset.text); break;
       case "toast": toast(t.dataset.text); break;
     }
@@ -722,9 +797,13 @@
     if (!k) return;
     S.proc.api[k] = e.target.value;
     if (k === "preset") {
+      S.proc.api.key = "";
       Object.assign(S.proc.api, e.target.value === "ollama" ? { base: "http://127.0.0.1:11434", model: "qwen3:8b" } : { base: "https://api.openai.com/v1", model: "gpt-4.1-mini" });
       render();
-    } else renderFoot();
+    } else {
+      if (k === "base" && $("#endpointNotice")) $("#endpointNotice").textContent = endpointNotice(S.proc.api);
+      renderFoot();
+    }
   });
   document.addEventListener("keydown", e => {
     if (e.key === "Escape") return closeLayer();
@@ -753,9 +832,12 @@
       S.detect = "done";
       detectedAgents().forEach(a => S.selected.add(a.id));
       resolveEnvDetect();
-      if (["connect", "process", "done"].includes(stage)) { S.env.status = "done"; Object.values(S.env.comp).forEach(c => c.st = "ok"); }
-      if (["process", "done"].includes(stage)) { S.conn = { trae_ide: "pending", codex: "verified", pi: "pending", traex: "pending" }; }
-      if (stage === "done") { S.proc.mode = readyCLIs().length ? "agent" : "api"; S.proc.cli = readyCLIs()[0]?.id || null; }
+      if (["connect", "process", "done", "overview"].includes(stage)) { S.env.status = "done"; Object.values(S.env.comp).forEach(c => c.st = "ok"); }
+      if (["process", "done", "overview"].includes(stage)) {
+        for (const id of S.selected) S.conn[id] = "pending";
+        if (P.progress !== "waiting" && S.selected.size) S.conn[[...S.selected][0]] = "verified";
+      }
+      if (["done", "overview"].includes(stage)) { S.proc.mode = readyCLIs().length ? "agent" : "api"; S.proc.cli = recommendedCLI(); }
     }
     go(stage);
   }
@@ -766,7 +848,16 @@
   P.hosts = params.get("hosts") || "some";
   P.cli = params.get("cli") || "yes";
   P.verify = params.get("verify") || "pass";
+  const progressValues = [...$("#pProgress").options].map(o => o.value);
+  P.progress = progressValues.includes(params.get("progress")) ? params.get("progress") : "waiting";
   P.reduce = params.get("reduce") === "1";
+  $("#pProgress").value = P.progress;
+  $("#pProgress").onchange = e => {
+    P.progress = e.target.value;
+    const host = AGENTS.find(a => ["pending", "verified"].includes(S.conn[a.id]));
+    if (host) S.conn[host.id] = P.progress === "waiting" ? "pending" : "verified";
+    render();
+  };
   $("#pTheme").value = P.theme; $("#pHosts").value = P.hosts; $("#pEnv").value = P.env; $("#pCli").value = P.cli; $("#pVerify").value = P.verify; $("#pReduce").checked = P.reduce;
   $("#pTheme").onchange = e => { P.theme = e.target.value; applyProto(); };
   $("#pReduce").onchange = e => { P.reduce = e.target.checked; applyProto(); };

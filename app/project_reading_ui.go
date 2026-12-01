@@ -128,6 +128,8 @@ func (a *App) projectHeader(c *ui.Context) {
 		} else if (a.page == "知识" || a.page == "通用知识") && len(a.state().History) > a.overviewSourceFloor[a.state()] {
 			back = func() { a.returnFromSource(a.state()) }
 			label = "返回记忆"
+		} else if a.searchPane == a.state() && a.searchAnchor != nil {
+			back = a.returnToOverview
 		} else if (a.page == "设置" || (a.page == "知识" && a.kind == "管理")) && a.settingsOrigin != nil && a.settingsOrigin.Page != "知识" {
 			back = func() { v := a.settingsOrigin; a.restoreReadingLocation(v) }
 			label = "返回项目"

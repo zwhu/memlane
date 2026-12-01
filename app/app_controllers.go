@@ -254,15 +254,22 @@ func (s appShellAdapter) OpenItem(target shell.ItemTarget) error {
 			if target.DatasetID == "" {
 				target.DatasetID = p.Dataset
 			}
-			found = p.Dataset == target.DatasetID
+			found = api.SameDataset(p.Dataset, target.DatasetID)
 			break
 		}
 		if !found {
 			return fmt.Errorf("结果范围已失效，请重新搜索")
 		}
 	}
-	return s.app.openSearchResult(Item{ID: target.ItemID, Dataset: target.DatasetID, Kind: target.Kind,
-		SourceDocument: target.SourceDocument, Title: target.Title, Date: target.Date, Preview: target.Preview})
+	item := Item{ID: target.ItemID, Dataset: target.DatasetID, Kind: target.Kind,
+		SourceDocument: target.SourceDocument, Title: target.Title, Date: target.Date, Preview: target.Preview}
+	if target.ArchiveSession {
+		item.Session = &Session{ID: target.ItemID, Dataset: target.DatasetID, Agent: target.AgentID, User: target.UserID, ArchiveBacked: true}
+	}
+	if target.FromOverview {
+		return s.app.openReadingResult(item, nil)
+	}
+	return s.app.openSearchResult(item)
 }
 func projectRef(p Project) shell.ProjectRef {
 	return shell.ProjectRef{ID: p.ID, Name: p.Name, DatasetID: p.Dataset, CodeDatasetID: p.CodeDataset, CodeEnabled: p.CodeEnabled, Path: p.Path}

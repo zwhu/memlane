@@ -24,6 +24,8 @@ type ProjectRef struct {
 type ItemTarget struct {
 	ProjectID, DatasetID, ItemID, Kind   string
 	SourceDocument, Title, Date, Preview string
+	ArchiveSession, FromOverview         bool
+	AgentID, UserID                      string
 }
 
 type Router interface {

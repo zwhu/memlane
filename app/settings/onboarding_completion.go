@@ -23,7 +23,7 @@ func (a *Controller) onboardingWelcomeContent(c *ui.Context, primary string, dis
 			title, desc string
 		}{
 			{onboardingChatIcon, "自动采集", "接入后，Agent 的对话与工具调用自动记录，无需手动整理。"},
-			{onboardingSparkIcon, "本地提炼", "把零散对话提炼成项目约定、踩坑经验和代码关联。"},
+			{onboardingSparkIcon, "记忆提炼", "把零散对话提炼成项目约定、踩坑经验和代码关联。"},
 			{kitui.IconRecall, "按需召回", "新会话里 Agent 会自动找回相关记忆，少走回头路。"},
 		} {
 			ui.Column(c).Grow(1).Basis(0).MinWidth(0).Padding(sp4).Gap(sp2).Radius(8).Background(tok.Fill1).Children(func() {
@@ -50,20 +50,14 @@ func (a *Controller) onboardingWelcomeContent(c *ui.Context, primary string, dis
 			})
 		}
 	})
-	ui.Column(c).AlignItems(ui.Center).Gap(8).Children(func() {
-		ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
-			ui.Icon(c, onboardingShieldIcon).FontSize(13).TextColor(tok.Text3)
-			ui.Text(c, "数据与模型只留在本机 · 随时可一键卸载").FontSize(fsFootnote).TextColor(tok.Text3)
-		})
-		ui.Row(c).Gap(sp2).AlignItems(ui.Center).Children(func() {
-			if !s.HostsLoaded || s.Loading {
-				kitui.Spinner(c, tok)
-				ui.Text(c, "正在检测本机已有的 Agent 与组件…").FontSize(fsFootnote).TextColor(tok.Text3)
-			} else {
-				ui.Icon(c, kitui.IconCheck).FontSize(12).TextColor(tok.OK)
-				ui.Text(c, fmt.Sprintf("已检测到 %d 个 Agent · 大约 3 分钟完成设置", len(hosts))).FontSize(fsFootnote).TextColor(tok.Text3)
-			}
-		})
+	ui.Row(c).Gap(sp2).AlignItems(ui.Center).Children(func() {
+		if !s.HostsLoaded || s.Loading {
+			kitui.Spinner(c, tok)
+			ui.Text(c, "正在检测本机已有的 Agent 与组件…").FontSize(fsFootnote).TextColor(tok.Text3)
+		} else {
+			ui.Icon(c, kitui.IconCheck).FontSize(12).TextColor(tok.OK)
+			ui.Text(c, fmt.Sprintf("已检测到 %d 个 Agent", len(hosts))).FontSize(fsFootnote).TextColor(tok.Text2)
+		}
 	})
 }
 
@@ -120,7 +114,7 @@ func (a *Controller) onboardingDoneContent(c *ui.Context, primary string, disabl
 	}
 	onboardingCompletionMark(tok, c, a.onboarding.doneAt)
 	ui.Column(c).AlignItems(ui.Center).Gap(8).Children(func() {
-		setupHeading(tok, c, "Memlane 已就绪")
+		setupHeading(tok, c, "记忆提炼已启用")
 		setupDescription(tok, c, "本地记忆服务正在运行。关闭窗口后它会在菜单栏继续工作。")
 	})
 	rows := a.onboardingConnectionRows()
@@ -164,12 +158,6 @@ func (a *Controller) onboardingDoneContent(c *ui.Context, primary string, disabl
 			}})
 		kitui.Row(c, tok, kitui.RowOptions{Title: "记忆提炼", Desc: a.onboarding.method, Leading: func() { kitui.StatusDot(c, tok, "ok") }})
 	})
-	if pending > 0 {
-		ui.Row(c).FillWidth().Padding(sp3, sp4).Gap(12).AlignItems(ui.Start).Radius(radius).Background(tok.AccentSofter).Children(func() {
-			ui.Icon(c, onboardingNextIcon).FontSize(15).TextColor(tok.Accent).Shrink(0)
-			ui.Text(c, "下一步：重启已接入的 Agent，在项目里新建会话、正常提问。第一条记忆通常会在几分钟内出现在总览里。").
-				Grow(1).MinWidth(0).FontSize(fsFootnote).LineHeight(1.6).TextColor(tok.Text2)
-		})
-	}
+	a.ViewFirstMemoryGuide(c)
 	onboardingPrimary(tok, c, primary, disabled, run).Height(36).Padding(0, sp5).Margin(sp4, 0, 0, 0)
 }

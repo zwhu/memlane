@@ -23,6 +23,7 @@ const shots = [
   ["10-process-api-fail", "stage=process&verify=fail", async p => { await p.click("[data-mode=api]"); await p.fill("[data-api=key]", "sk-test"); await p.click("[data-act=verify]"); await p.waitForTimeout(3800); }],
   ["11-process-no-cli", "stage=process&cli=none", null],
   ["12-done", "stage=done", async p => p.waitForTimeout(900)],
+  ["13-overview-first-memory", "stage=overview&progress=ready", null],
 ];
 
 (async () => {

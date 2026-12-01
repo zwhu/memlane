@@ -206,6 +206,7 @@ func (s *Server) routes() http.Handler {
 	both("GET", "/runtime/monitor", s.monitor)
 	both("GET", "/overview/bootstrap", s.overview)
 	both("GET", "/overview/day", s.overviewDay)
+	both("GET", "/overview/first-memory", s.firstMemory)
 	both("GET", "/projects", s.listProjects)
 	both("GET", "/linkable-datasets", s.listLinkableDatasets)
 	both("PUT", "/defaults", s.updateDefaults)

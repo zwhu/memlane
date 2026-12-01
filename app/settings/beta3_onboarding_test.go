@@ -19,6 +19,70 @@ import (
 	"github.com/zwhu/memlane/internal/controlplane"
 )
 
+func TestCaptureFocusedOnboardingScreenshots(t *testing.T) {
+	if os.Getenv("MEMLANE_OVERVIEW_UI_EVIDENCE") == "" {
+		t.Skip("set MEMLANE_OVERVIEW_UI_EVIDENCE to capture onboarding screenshots")
+	}
+	darkBefore := testTokens.Dark
+	t.Cleanup(func() { applyAppearance(darkBefore) })
+	for _, theme := range []string{"light", "dark"} {
+		t.Run(theme, func(t *testing.T) {
+			dark := theme == "dark"
+			applyAppearance(dark)
+			a := setupLayoutFixture()
+			s := &a.environment
+			s.InitialStep, s.HostsLoaded = 1, true
+			s.SelectedAgents = []string{"pi", "codex"}
+			s.Hosts = []bootstrap.DetectedHost{
+				{Kind: "pi", DisplayName: "pi", BetaPrimary: true, Detected: true, SupportsCapture: true, SupportsProcessingCLI: true},
+				{Kind: "codex", DisplayName: "Codex", BetaPrimary: true, Detected: true, SupportsCapture: true, SupportsProcessingCLI: true},
+			}
+			tt := ui.NewTester(a.View, 1200, 820)
+			tt.SetDark(dark)
+			tt.SetScale(2)
+			tt.SetPreferences(ui.Preferences{ReduceMotion: true})
+			save := func(name, label string) {
+				t.Helper()
+				tt.Advance(time.Second)
+				tt.Frame()
+				beta3RequireWindowLabels(t, tt, label)
+				fixtureImage(t, tt, "onboarding-"+name+"-"+theme)
+			}
+			save("welcome", "记忆提炼")
+			a.onboarding.page = onboardingAgents
+			save("selection", "从哪些 Agent 采集对话？")
+			a.onboarding.page = onboardingEnv
+			s.Plan.Items[0].Observation.Status = bootstrap.Available
+			save("environment", "记忆库和语义搜索模型保存在这台 Mac 上。")
+
+			s.InitialStep, s.RuntimeStarted = 3, true
+			a.onboarding.page = onboardingConnect
+			a.integrations.Loaded, a.integrations.GenerationLoaded = true, true
+			a.integrations.Connections.Connections = []AgentConnection{
+				{ID: "pi", Kind: "pi", Status: "configured_pending_new_session"},
+				{ID: "codex", Kind: "codex", Status: "configured_pending_new_session", Capture: &AgentCaptureState{State: "healthy"}},
+			}
+			a.integrations.ConnectionPreviews = map[string]controlplane.ConnectionPreview{
+				"pi":    {Target: "/Users/example/.pi/agent/extensions/memlane.ts"},
+				"codex": {Target: "/Users/example/.codex/hooks.json"},
+			}
+			save("connect", "重新启动 pi，在项目里新建会话并发一条消息。")
+			beta3RequireWindowLabels(t, tt, "已收到新会话")
+
+			a.onboarding.page = onboardingProcess
+			a.integrations.Generation.AgentBridges = map[string]GenerationProfile{
+				"pi": {Mode: "agent_bridge", BridgeKind: "pi", Model: "deepseek-v4-flash"},
+			}
+			save("cli", "使用 pi 当前账号 · deepseek-v4-flash")
+			a.chooseOnboardingGeneration("provider", "")
+			save("api", onboardingAPITransferHint("OpenAI 兼容", "https://api.openai.com/v1"))
+			a.integrations.ProviderLabel = "Ollama"
+			a.integrations.Endpoint = "http://127.0.0.1:11434"
+			save("ollama", "提炼请求发送到本机 Ollama，无需 API Key。")
+		})
+	}
+}
+
 func TestBeta3AgentSelectionPersistsEmptyAndMultipleChoices(t *testing.T) {
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -73,7 +137,7 @@ func TestBeta3AgentSelectionPersistsEmptyAndMultipleChoices(t *testing.T) {
 	}
 	a.environment.Loaded = true
 	clickProjectUI(t, tt, "开始设置")
-	clickProjectUI(t, tt, "继续")
+	clickProjectUI(t, tt, "跳过接入，继续准备环境")
 	drainReading(t, updates, func() bool { return !a.environment.selectedAgentsSaving })
 	if a.environment.InitialStep != 2 || a.onboardingPage() != onboardingEnv {
 		t.Fatal("empty selection blocked preparing the environment")
@@ -141,7 +205,7 @@ func TestBeta3FocusedOnboardingWelcomeAndSupport(t *testing.T) {
 			tt.Key(0, ui.KeyEscape)
 			s.Hosts[0].Detected, s.Hosts[1].Detected = false, false
 			tt.Frame()
-			if !tt.HasText("还没有检测到支持的 Agent") || !tt.HasText("Memlane 支持的 Agent") || !tt.HasText("先跳过，继续准备环境") {
+			if !tt.HasText("还没有检测到支持的 Agent") || !tt.HasText("Memlane 支持的 Agent") || !tt.HasText("跳过接入，继续准备环境") {
 				t.Fatalf("zero detected state is incomplete: %v", tt.Texts())
 			}
 			clickProjectUI(t, tt, "上一步")
@@ -901,17 +965,23 @@ func TestFocusedOnboardingStageMappingAndKeyboard(t *testing.T) {
 	a.integrations.Loaded, a.integrations.GenerationLoaded = true, true
 	a.navigateOnboarding(onboardingConnect)
 	tt.Frame()
-	if s.InitialStep != 3 || !tt.HasText("暂不接入也可以") {
-		t.Fatalf("zero-agent connect screen missing: %v", tt.Texts())
+	if s.InitialStep != 3 || a.onboardingPage() != onboardingProcess || !tt.HasText("用哪个模型提炼记忆？") {
+		t.Fatalf("empty selection did not skip connection: %v", tt.Texts())
+	}
+	clickProjectUI(t, tt, "返回选择 Agent")
+	if a.onboardingPage() != onboardingAgents {
+		t.Fatal("could not revise empty selection")
+	}
+	s.SelectedAgents = []string{"pi"}
+	a.navigateOnboarding(onboardingConnect)
+	if a.onboardingPage() != onboardingConnect {
+		t.Fatal("selected host must be reviewed before connecting")
 	}
 	a.showOnboardingProcess()
 	tt.Frame()
-	if s.InitialStep != 3 || !tt.HasText("验证并启用") || tt.HasText("本地语义搜索模型") {
-		t.Fatal("processing did not use its own page over persisted step 3")
-	}
 	clickProjectUI(t, tt, "上一步")
 	if a.onboardingPage() != onboardingConnect {
-		t.Fatal("back did not return to connect")
+		t.Fatal("back did not return to selected host")
 	}
 }
 
@@ -940,7 +1010,7 @@ func TestFocusedOnboardingDoneMotionAndSummary(t *testing.T) {
 				t.Fatal("done animation requested another frame under ReduceMotion")
 			}
 			tt.Advance(time.Second)
-			for _, title := range []string{"Memlane 已就绪", "本地记忆服务", "Agent 接入", "pi · tested-model", "1 个待新会话", "下一步：重启已接入的 Agent"} {
+			for _, title := range []string{"记忆提炼已启用", "本地记忆服务", "Agent 接入", "pi · tested-model", "1 个待新会话", onboardingRestartHint("pi")} {
 				if !tt.HasText(title) {
 					t.Fatalf("done missing %q: %v", title, tt.Texts())
 				}

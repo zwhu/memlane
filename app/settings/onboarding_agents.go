@@ -141,7 +141,7 @@ func (a *Controller) initialSelectAgentStep(c *ui.Context) {
 		}, func() { a.onboardingSupportRows(c) })
 		return
 	}
-	onboardingHeading(tok, c, onboardingAgents, "你在用哪些 Agent？", "选中的 Agent 会接入 Memlane：对话自动采集，新会话自动召回记忆。这一步只记录选择，不会改动任何配置。")
+	onboardingHeading(tok, c, onboardingAgents, "从哪些 Agent 采集对话？", "选择后，你可以在第 3 步查看并确认要修改的配置。")
 	summary := "本机已检测到…"
 	if s.HostsLoaded {
 		summary = fmt.Sprintf("本机已检测到 %d 个", len(hosts))

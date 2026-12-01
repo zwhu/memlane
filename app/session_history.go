@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/zwhu/memlane/app/api"
 )
 
 type SessionHistoryPage struct {
@@ -46,7 +48,7 @@ func sessionCopyBody(s *pane, item Item) string {
 }
 
 func validateSessionHistoryPage(page SessionHistoryPage, dataset, sessionID, user string, qa, trace int) error {
-	if page.ID != sessionID || page.Dataset != dataset || (user != "" && page.User != user) || !page.Paging {
+	if page.ID != sessionID || !api.SameDataset(page.Dataset, dataset) || (user != "" && page.User != user) || !page.Paging {
 		return fmt.Errorf("来源会话身份或分页结果已变化")
 	}
 	if page.HistoryAvailable != nil && !*page.HistoryAvailable {

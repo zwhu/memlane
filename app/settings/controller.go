@@ -24,6 +24,7 @@ type Controller struct {
 	environment                 EnvironmentSetupState
 	initialSetup                bool
 	onboarding                  onboardingState
+	firstMemory                 firstMemoryGuide
 	onboardingConnection        onboardingConnectionState
 	onboardingGeneration        onboardingGenerationState
 	setupDeferredMode           bool
@@ -62,6 +63,7 @@ func New(c Config, err error, host Host) *Controller {
 	if err == nil && c.FirstInstall != nil {
 		complete, stateError := bootstrap.FirstInitializationComplete(c.ConfigFile)
 		a.initialSetup = !complete
+		a.restoreFirstMemoryGuide()
 		if stateError != nil {
 			a.environment.Error = bootstrap.RedactInstallerText(stateError.Error())
 		}
@@ -118,6 +120,7 @@ func (a *Controller) setConfig(config Config) {
 
 func (a *Controller) loadRuntimeConfig(config Config) {
 	a.setConfig(config)
+	a.restoreFirstMemoryGuide()
 	if a.host.RuntimeConfigLoaded != nil {
 		a.host.RuntimeConfigLoaded(config)
 	}

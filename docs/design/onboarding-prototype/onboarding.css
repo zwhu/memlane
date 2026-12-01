@@ -14,7 +14,7 @@ button { font: inherit; color: inherit; }
 /* ---------- 原型控制条 ---------- */
 .proto-bar {
   position: fixed; inset: 0 0 auto 0; height: 36px; z-index: 100;
-  display: flex; align-items: center; gap: 14px; padding: 0 14px;
+  display: flex; align-items: center; gap: 10px; padding: 0 12px; overflow-x: auto; white-space: nowrap;
   background: #17171B; color: #C9CAD1; font-size: 12px;
 }
 .proto-bar b { color: #fff; font-weight: 600; margin-right: 6px; }
@@ -145,8 +145,6 @@ button { font: inherit; color: inherit; }
 .value b { display: block; font-size: var(--fs-body); font-weight: 600; margin-bottom: 4px; }
 .value span { font-size: var(--fs-footnote); color: var(--text-2); line-height: 1.55; }
 .welcome-cta { margin-top: var(--s8); display: flex; flex-direction: column; align-items: center; gap: var(--s3); }
-.promise { display: inline-flex; align-items: center; gap: 6px; font-size: var(--fs-footnote); color: var(--text-3); }
-.promise svg { width: 13px; height: 13px; }
 .detect-chip { display: inline-flex; align-items: center; gap: 6px; font-size: var(--fs-caption); color: var(--text-3); }
 
 /* ---------- 列表行（发丝分隔，无卡片） ---------- */

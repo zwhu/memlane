@@ -402,7 +402,7 @@ func TestBeta3SkipAndReopenOverview(t *testing.T) {
 	a.onboarding.page = onboardingProcess
 	tt := ui.NewTester(a.View, 1200, 820)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true})
-	clickProjectUI(t, tt, "用已连接的 Agent")
+	clickProjectUI(t, tt, "使用本机 Agent 的模型")
 	if !tt.HasText("未检测到可用于提炼的本机 CLI") || !tt.HasText("改用模型 API") {
 		t.Fatalf("missing CLI did not offer installation and alternative model source: %v", tt.Texts())
 	}

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/zwhu/memlane/app/api"
 	appsearch "github.com/zwhu/memlane/app/search"
 	"github.com/zwhu/memlane/app/shell"
 )
@@ -61,26 +62,30 @@ func (a *App) visibleSearchRows() []Item { return a.searchPage.VisibleRows() }
 func (a *App) returnToSearch()           { a.searchPage.ReturnToSearch() }
 
 func (a *App) openSearchResult(i Item) error {
-	if i.ReadingState == "unavailable" {
-		return fmt.Errorf("结果暂不可读取")
-	}
 	origin := a.readingLocation()
 	if a.searchOrigin != nil {
 		origin = a.searchOrigin
+	}
+	return a.openReadingResult(i, origin)
+}
+
+func (a *App) openReadingResult(i Item, searchOrigin *readingLocation) error {
+	if i.ReadingState == "unavailable" {
+		return fmt.Errorf("结果暂不可读取")
 	}
 	page, index, kind := "知识", -1, "原始记录"
 	if strings.Contains(i.Kind, "知识") {
 		kind = "知识"
 	}
 	for n, p := range a.Config.Projects {
-		if p.Dataset == i.Dataset {
+		if api.SameDataset(p.Dataset, i.Dataset) {
 			index = n
 			break
 		}
 	}
 	if index < 0 {
 		for n, p := range a.Config.Common {
-			if p.Dataset == i.Dataset {
+			if api.SameDataset(p.Dataset, i.Dataset) {
 				page = "通用知识"
 				index = n
 				break
@@ -91,7 +96,7 @@ func (a *App) openSearchResult(i Item) error {
 		return fmt.Errorf("结果范围已失效，请重新搜索")
 	}
 	a.navigateKind(page, index, kind)
-	a.searchOrigin = origin
+	a.searchOrigin = searchOrigin
 	target := a.state()
 	a.searchPane = target
 	a.searchAnchor = &i

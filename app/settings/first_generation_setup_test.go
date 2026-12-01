@@ -40,7 +40,7 @@ func TestFirstGenerationSetupGuideAndEnableReasons(t *testing.T) {
 			a.appearance = theme
 			tt := ui.NewTester(a.View, 1200, 820)
 			tt.SetPreferences(ui.Preferences{ReduceMotion: true})
-			beta3RequireWindowLabels(t, tt, "选择如何提炼记忆", "用已连接的 Agent", "直接调用模型 API", "服务类型",
+			beta3RequireWindowLabels(t, tt, "用哪个模型提炼记忆？", "使用本机 Agent 的模型", "直接调用模型 API", "服务类型",
 				"模型", "接口地址", "API Key", "验证并启用", "稍后配置，先进入 Memlane")
 			for _, forbidden := range []string{"保存草稿", "设为待启用", "启用并完成", "Provider 配置"} {
 				if tt.HasText(forbidden) {
@@ -77,6 +77,103 @@ func TestFirstGenerationSetupGuideAndEnableReasons(t *testing.T) {
 		tc.change()
 		if got := a.firstGenerationEnableBlocker(); !strings.Contains(got, tc.want) || tc.want == "" && got != "" {
 			t.Fatalf("expected %q, got %q", tc.want, got)
+		}
+	}
+}
+
+func TestFirstGenerationDefaultsToSelectedCLIAndAllowsManualOverride(t *testing.T) {
+	a, _ := firstGenerationFixture()
+	s := &a.integrations
+	s.Editor = false
+	s.Generation.AgentBridges = map[string]GenerationProfile{
+		"codex": {Mode: "agent_bridge", BridgeKind: "codex", Model: "codex-model"},
+		"pi":    {Mode: "agent_bridge", BridgeKind: "pi", Model: "pi-model"},
+		"traex": {Mode: "agent_bridge", BridgeKind: "traex"},
+	}
+	a.environment.SelectedAgents = []string{"traex"}
+	if got := a.firstAvailableOnboardingCLI(); got != "codex" {
+		t.Fatalf("unavailable selection should still allow the first available CLI, got %q", got)
+	}
+	a.environment.SelectedAgents = []string{"pi"}
+	a.onboarding.page = onboardingProcess
+	tt := ui.NewTester(a.View, 1200, 820)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true})
+	beta3RequireWindowLabels(t, tt, "使用 pi 当前账号 · pi-model", "验证会向所选模型发送测试请求。",
+		"提炼时，会话和工具记录会交给这个 Agent 配置的模型服务，使用当前账号的额度。")
+	clickProjectUI(t, tt, "使用 Codex 提炼")
+	beta3RequireWindowLabels(t, tt, "使用 Codex 当前账号 · codex-model")
+	clickProjectUI(t, tt, "直接调用模型 API")
+	clickProjectUI(t, tt, "使用本机 Agent 的模型")
+	beta3RequireWindowLabels(t, tt, "使用 Codex 当前账号 · codex-model")
+}
+
+func TestFirstGenerationRecommendsAgainAfterChangingCaptureAgents(t *testing.T) {
+	for _, mode := range []string{"automatic", "manual_cli", "manual_api", "edited_api"} {
+		t.Run(mode, func(t *testing.T) {
+			a, _ := firstGenerationFixture()
+			s := &a.integrations
+			s.Editor = false
+			s.Generation.AgentBridges = map[string]GenerationProfile{
+				"codex": {Mode: "agent_bridge", BridgeKind: "codex", Model: "codex-model"},
+				"pi":    {Mode: "agent_bridge", BridgeKind: "pi", Model: "pi-model"},
+			}
+			if mode == "edited_api" {
+				s.Generation.AgentBridges = make(map[string]GenerationProfile)
+			} else if mode == "manual_cli" {
+				s.Generation.AgentBridges["traex"] = GenerationProfile{Mode: "agent_bridge", BridgeKind: "traex", Model: "trae-model"}
+			}
+			a.environment.SelectedAgents = []string{"codex"}
+			a.showOnboardingProcess()
+			tt := ui.NewTester(a.View, 1200, 820)
+			tt.SetPreferences(ui.Preferences{ReduceMotion: true})
+			if mode == "edited_api" {
+				beta3RequireWindowLabels(t, tt, "接口地址")
+				s.Model = "user-edited-model"
+				s.Generation.AgentBridges["pi"] = GenerationProfile{Mode: "agent_bridge", BridgeKind: "pi", Model: "pi-model"}
+			} else {
+				beta3RequireWindowLabels(t, tt, "使用 Codex 当前账号 · codex-model")
+			}
+			switch mode {
+			case "manual_cli":
+				clickProjectUI(t, tt, "使用 TRAE CLI 提炼")
+			case "manual_api":
+				clickProjectUI(t, tt, "直接调用模型 API")
+			}
+
+			a.navigateOnboarding(onboardingAgents)
+			tt.Frame()
+			if a.onboardingPage() != onboardingAgents {
+				t.Fatal("did not return to Agent selection")
+			}
+			a.environment.SelectedAgents = []string{"pi"}
+			a.environment.InitialStep = 3
+			a.showOnboardingProcess()
+			tt.Frame()
+			switch mode {
+			case "automatic":
+				beta3RequireWindowLabels(t, tt, "使用 pi 当前账号 · pi-model")
+			case "manual_cli":
+				beta3RequireWindowLabels(t, tt, "使用 TRAE CLI 当前账号 · trae-model")
+			case "manual_api", "edited_api":
+				beta3RequireWindowLabels(t, tt, "接口地址")
+				if mode == "edited_api" && s.Model != "user-edited-model" {
+					t.Fatalf("manual model edit was lost: %q", s.Model)
+				}
+			}
+		})
+	}
+}
+
+func TestOnboardingAPITransferHintShowsOnlyServiceOrigin(t *testing.T) {
+	for _, tc := range []struct {
+		provider, endpoint, want string
+	}{
+		{"OpenAI 兼容", "https://example.test:8443/private/token?api_key=secret", "用于提炼的对话和工具记录会发送到 https://example.test:8443，费用按该服务的规则计算。"},
+		{"OpenAI 兼容", "https://secret@example.test/v1", "用于提炼的对话和工具记录会发送到 配置的模型服务，费用按该服务的规则计算。"},
+		{"Ollama", "http://127.0.0.1:11434", "提炼请求发送到本机 Ollama，无需 API Key。"},
+	} {
+		if got := onboardingAPITransferHint(tc.provider, tc.endpoint); got != tc.want {
+			t.Errorf("transfer hint = %q, want %q", got, tc.want)
 		}
 	}
 }
@@ -423,7 +520,7 @@ func TestFocusedOnboardingValidationEnablesOnlyAfterAllFourOperations(t *testing
 		t.Fatalf("successful activation did not reach the completion page: page=%v error=%q", h.a.onboardingPage(), h.a.onboardingGeneration.failure)
 	}
 	tt.Frame()
-	beta3RequireWindowLabels(t, tt, "Memlane 已就绪", "进入 Memlane")
+	beta3RequireWindowLabels(t, tt, "记忆提炼已启用", "进入 Memlane")
 }
 
 func TestFocusedOnboardingFailedVerificationKeepsSavedProfileForRetry(t *testing.T) {
