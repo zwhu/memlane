@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -25,7 +26,18 @@ type HTTPCompleter struct{ Client *http.Client }
 var _ Completer = HTTPCompleter{}
 
 // NewHTTPCompleter returns a standalone completer with the default HTTP client.
-func NewHTTPCompleter() HTTPCompleter { return HTTPCompleter{} }
+func NewHTTPCompleter() HTTPCompleter {
+	return HTTPCompleter{Client: defaultCompletionClient}
+}
+
+var defaultCompletionClient = func() *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+	transport.TLSHandshakeTimeout = 15 * time.Second
+	transport.ResponseHeaderTimeout = 90 * time.Second
+	transport.IdleConnTimeout = 90 * time.Second
+	return &http.Client{Transport: transport}
+}()
 
 type completionChoice struct {
 	FinishReason string `json:"finish_reason"`
@@ -132,7 +144,7 @@ func (h HTTPCompleter) complete(ctx context.Context, req CompletionRequest) (Com
 	if key != "" {
 		call.Header.Set("Authorization", "Bearer "+key)
 	}
-	client := http.Client{Timeout: 2 * time.Minute}
+	client := *defaultCompletionClient
 	if h.Client != nil {
 		client = *h.Client
 	}

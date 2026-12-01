@@ -682,7 +682,7 @@ func turnHeader(turn Turn) string {
 
 // PackBudgetWindows packs only claimed entries. QA context on continued and
 // trace-only turns has no entry tag and cannot be cited by a lesson.
-func PackBudgetWindows(turns []Turn, expected []string) ([]BudgetWindow, []string) {
+func PackBudgetWindows(turns []Turn, expected []string, maxWindows int) ([]BudgetWindow, []string) {
 	claimed := map[string]bool{}
 	for _, id := range expected {
 		claimed[id] = true
@@ -702,7 +702,7 @@ func PackBudgetWindows(turns []Turn, expected []string) ([]BudgetWindow, []strin
 		if len(active.ClaimedEntryIDs) == 0 {
 			return
 		}
-		if len(windows) == maxWindowsPerRun {
+		if maxWindows > 0 && len(windows) == maxWindows {
 			deferred = append(deferred, active.ClaimedEntryIDs...)
 		} else {
 			active.WindowIndex = len(windows)

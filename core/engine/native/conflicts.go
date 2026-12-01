@@ -8,6 +8,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -20,6 +21,7 @@ var _ ConflictReviewer = (*Engine)(nil)
 
 type conflictFact struct {
 	id, src, dst, rel, text, date string
+	seq                           int64
 }
 type conflictSubject struct {
 	id, name, kind string
@@ -43,6 +45,10 @@ type reviewSnapshot struct {
 }
 
 func (e *Engine) ReviewDatasetConflicts(ctx context.Context, ds string) error {
+	return e.reviewDatasetConflicts(ctx, ds, false)
+}
+
+func (e *Engine) reviewDatasetConflicts(ctx context.Context, ds string, background bool) error {
 	if strings.TrimSpace(ds) == "" {
 		return engine.ErrInvalidArgument
 	}
@@ -56,8 +62,28 @@ func (e *Engine) ReviewDatasetConflicts(ctx context.Context, ds string) error {
 		return err
 	}
 	defer unlock()
+	if background {
+		var due bool
+		err := e.store.Reader().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM conflict_watermarks
+ WHERE dataset_id=? AND `+pendingConflictReview+` AND next_retry_at<=?)`, ds, nowText()).Scan(&due)
+		if err != nil || !due {
+			return err
+		}
+	}
 	calls := 0
-	return e.reviewDatasetConflicts(ctx, ds, structuredRun{engine: e, model: model, calls: &calls})
+	plan, err := e.planConflictReview(ctx, ds, structuredRun{engine: e, model: model, calls: &calls})
+	if err != nil {
+		return err
+	}
+	if err := e.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		return applyConflictReviewTx(ctx, tx, ds, plan)
+	}); err != nil {
+		return err
+	}
+	if plan.err != nil && !background {
+		e.wakeConflictRecovery()
+	}
+	return plan.err
 }
 
 func (e *Engine) conflictSnapshot(ctx context.Context, ds string) (s reviewSnapshot, err error) {
@@ -73,9 +99,11 @@ func (e *Engine) conflictSnapshot(ctx context.Context, ds string) (s reviewSnaps
 		if err != nil && !isMissing(err) {
 			return err
 		}
-		if isMissing(err) {
+		if failed == "" {
 			failed = "[]"
 		}
+		// Failed IDs can outlive their entities or be present with dirty cleared.
+		s.dirty = s.dirty || failed != "[]"
 		var ids []string
 		if err := json.Unmarshal([]byte(failed), &ids); err != nil {
 			return err
@@ -94,15 +122,15 @@ func (e *Engine) conflictSnapshot(ctx context.Context, ds string) (s reviewSnaps
 		}
 		for i := range s.subjects {
 			subject := &s.subjects[i]
-			rows, err := tx.QueryContext(ctx, `SELECT g.id,s.name,d.name,g.rel,g.fact_text,g.source_date
+			rows, err := tx.QueryContext(ctx, `SELECT g.id,s.name,d.name,g.rel,g.fact_text,g.source_date,g.seq
    FROM edges g JOIN entities s ON s.dataset_id=g.dataset_id AND s.id=g.src_id
    JOIN entities d ON d.dataset_id=g.dataset_id AND d.id=g.dst_id
-   WHERE g.dataset_id=? AND g.superseded_by IS NULL AND (g.src_id=? OR g.dst_id=?) ORDER BY g.seq DESC`, ds, subject.id, subject.id)
+   WHERE g.dataset_id=? AND g.seq<=? AND g.superseded_by IS NULL AND (g.src_id=? OR g.dst_id=?) ORDER BY g.seq DESC`, ds, s.start, subject.id, subject.id)
 			if err != nil {
 				return err
 			}
 			subject.facts, err = collectRows(rows, func(rows *sql.Rows) (f conflictFact, err error) {
-				err = rows.Scan(&f.id, &f.src, &f.dst, &f.rel, &f.text, &f.date)
+				err = rows.Scan(&f.id, &f.src, &f.dst, &f.rel, &f.text, &f.date, &f.seq)
 				return
 			})
 			if err != nil {
@@ -120,25 +148,51 @@ const (
 	maxFailedSubjects = 500
 )
 
-func conflictBatches(subjects []conflictSubject) [][]conflictSubject {
+func conflictWindows(facts []conflictFact, last int64) [][]conflictFact {
+	if len(facts) <= maxReviewEdges {
+		return [][]conflictFact{facts}
+	}
+	// The snapshot orders facts newest first.
+	split := slices.IndexFunc(facts, func(f conflictFact) bool { return f.seq <= last })
+	if split < 0 {
+		split = len(facts)
+	}
+	newEdges, oldEdges := facts[:split], facts[split:]
+	var windows [][]conflictFact
+	pair := func(a, b []conflictFact) {
+		windows = append(windows, append(slices.Clone(a), b...))
+	}
+	chunks := slices.Collect(slices.Chunk(newEdges, maxReviewEdges/2))
+	if len(chunks) == 0 {
+		chunks = slices.Collect(slices.Chunk(oldEdges, maxReviewEdges/2))
+		oldEdges = nil
+	}
+	for i, chunk := range chunks {
+		for page := range slices.Chunk(oldEdges, maxReviewEdges-len(chunk)) {
+			pair(chunk, page)
+		}
+		for _, other := range chunks[i+1:] {
+			pair(chunk, other)
+		}
+	}
+	return windows
+}
+
+func conflictBatches(subjects []conflictSubject, last int64) [][]conflictSubject {
 	var batches [][]conflictSubject
 	var batch []conflictSubject
 	count := 0
 	for _, subject := range subjects {
-		for start := 0; start < len(subject.facts) || start == 0; {
-			end := min(start+maxReviewEdges, len(subject.facts))
-			if len(batch) == maxReviewSubjects || count+end-start > maxReviewEdges {
+		for _, facts := range conflictWindows(subject.facts, last) {
+			repeatedSubject := len(batch) > 0 && batch[len(batch)-1].id == subject.id
+			if repeatedSubject || len(batch) == maxReviewSubjects || count+len(facts) > maxReviewEdges {
 				batches = append(batches, batch)
 				batch, count = nil, 0
 			}
 			piece := subject
-			piece.facts = subject.facts[start:end]
+			piece.facts = facts
 			batch = append(batch, piece)
-			count += end - start
-			if end == len(subject.facts) {
-				break
-			}
-			start = end
+			count += len(facts)
 		}
 	}
 	if len(batch) > 0 {
@@ -147,19 +201,28 @@ func conflictBatches(subjects []conflictSubject) [][]conflictSubject {
 	return batches
 }
 
-func (e *Engine) reviewDatasetConflicts(ctx context.Context, ds string, run structuredRun) error {
+type conflictReviewPlan struct {
+	write     bool
+	anchor    int64
+	updated   string
+	failed    []string
+	proposals []edgeSupersession
+	err       error
+}
+
+func (e *Engine) planConflictReview(ctx context.Context, ds string, run structuredRun) (conflictReviewPlan, error) {
 	snapshot, err := e.conflictSnapshot(ctx, ds)
 	if err != nil {
-		return err
+		return conflictReviewPlan{}, err
 	}
 	if len(snapshot.subjects) == 0 && !snapshot.dirty {
-		return nil
+		return conflictReviewPlan{}, nil
 	}
 	failed := map[string]bool{}
 	var proposals []edgeSupersession
 	var callErr error
-	successes := 0
-	for _, batch := range conflictBatches(snapshot.subjects) {
+
+	for _, batch := range conflictBatches(snapshot.subjects, snapshot.last) {
 		var input strings.Builder
 		for _, subject := range batch {
 			fmt.Fprintf(&input, "Subject [e:%s] %s (%s)\n", subject.id, subject.name, subject.kind)
@@ -171,13 +234,13 @@ func (e *Engine) reviewDatasetConflicts(ctx context.Context, ds string, run stru
 		err := run.call(ctx, getPrompt("conflict_review"), input.String(), "ConflictReview", ConflictReviewSchema, &response)
 		if err != nil {
 			if ctx.Err() != nil {
-				return ctx.Err()
+				return conflictReviewPlan{}, ctx.Err()
 			}
-			callErr = err
+			if callErr == nil {
+				callErr = err
+			}
 		} else {
-			successes++
 			proposals = append(proposals, groundedSupersessions(batch, response)...)
-
 		}
 		for _, subject := range batch {
 			if err != nil || !slices.Contains(response.Reviewed, subject.id) {
@@ -193,34 +256,100 @@ func (e *Engine) reviewDatasetConflicts(ctx context.Context, ds string, run stru
 	}
 	anchor := snapshot.start
 	if len(next) > maxFailedSubjects {
+		// Keep the anchor and all failed IDs so retries with old-only subjects
+		// remain discoverable even when the failed set exceeds the threshold.
 		anchor = snapshot.last
-		next = next[:maxFailedSubjects]
 	}
-	err = e.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
-		if err := applySupersessions(ctx, tx, ds, proposals); err != nil {
-			return err
-		}
-		lastError, retry := "", ""
-		if len(next) > 0 {
-			lastError, retry = "conflict_review_incomplete", time.Now().UTC().Add(time.Minute).Format(timestampLayout)
-			if callErr != nil {
-				lastError = extractErrorClass(callErr)
-			}
-		}
-		_, err := tx.ExecContext(ctx, `INSERT INTO conflict_watermarks(dataset_id,last_reviewed_seq,dirty,failed_entity_ids_json,last_error,next_retry_at,updated_at)
+	if len(next) > 0 && callErr == nil {
+		callErr = &schemaError{"conflict_review_incomplete"}
+	}
+	return conflictReviewPlan{write: true, anchor: anchor, updated: snapshot.updated, failed: next, proposals: proposals, err: callErr}, nil
+}
+
+func applyConflictReviewTx(ctx context.Context, tx *sql.Tx, ds string, plan conflictReviewPlan) error {
+	if !plan.write {
+		return nil
+	}
+	if err := applySupersessions(ctx, tx, ds, plan.proposals); err != nil {
+		return err
+	}
+	lastError, retry := "", ""
+	if plan.err != nil {
+		lastError = extractErrorClass(plan.err)
+		retry = time.Now().UTC().Add(time.Minute).Format(timestampLayout)
+	}
+	_, err := tx.ExecContext(ctx, `INSERT INTO conflict_watermarks(dataset_id,last_reviewed_seq,dirty,failed_entity_ids_json,last_error,next_retry_at,updated_at)
   VALUES(?,?,?,?,?,?,?) ON CONFLICT(dataset_id) DO UPDATE SET last_reviewed_seq=excluded.last_reviewed_seq,
   dirty=excluded.dirty OR (conflict_watermarks.dirty AND conflict_watermarks.updated_at<>?),
   failed_entity_ids_json=excluded.failed_entity_ids_json,last_error=excluded.last_error,next_retry_at=excluded.next_retry_at,updated_at=excluded.updated_at`,
-			ds, anchor, len(next) > 0, jsonList(next), lastError, retry, nowText(), snapshot.updated)
-		return err
-	})
-	if err != nil {
-		return err
+		ds, plan.anchor, len(plan.failed) > 0, jsonList(plan.failed), lastError, retry, nowText(), plan.updated)
+	return err
+}
+
+const pendingConflictReview = "(dirty=1 OR (failed_entity_ids_json<>'' AND failed_entity_ids_json<>'[]'))"
+
+func (e *Engine) wakeConflictRecovery() {
+	select {
+	case e.conflictWake <- struct{}{}:
+	default:
 	}
-	if successes == 0 {
-		return callErr
+}
+
+// A single worker uses the persisted watermark rows as its queue. A fresh
+// query after each review picks up any newly persisted retry deadline.
+func (e *Engine) recoverConflictReviews() {
+	for e.bgCtx.Err() == nil {
+		e.modelMu.Lock()
+		ready := !e.modelClosing && e.model.Mode == "ready" && (e.completer != nil || len(e.model.config) > 0)
+		e.modelMu.Unlock()
+		if !ready {
+			if !e.waitForConflictRecovery(0) {
+				return
+			}
+			continue
+		}
+		var ds, retry string
+		err := e.store.Reader().QueryRowContext(e.bgCtx, `SELECT dataset_id,next_retry_at FROM conflict_watermarks
+ WHERE `+pendingConflictReview+` ORDER BY next_retry_at,dataset_id LIMIT 1`).Scan(&ds, &retry)
+		if errors.Is(err, sql.ErrNoRows) {
+			if !e.waitForConflictRecovery(0) {
+				return
+			}
+			continue
+		}
+		if err == nil {
+			due, _ := time.Parse(timestampLayout, retry)
+			if delay := time.Until(due); delay > 0 {
+				if !e.waitForConflictRecovery(delay) {
+					return
+				}
+				continue
+			}
+			err = e.reviewDatasetConflicts(e.bgCtx, ds, true)
+			if err == nil {
+				continue
+			}
+		}
+		if !e.waitForConflictRecovery(time.Second) {
+			return
+		}
 	}
-	return nil
+}
+
+func (e *Engine) waitForConflictRecovery(delay time.Duration) bool {
+	var tick <-chan time.Time
+	if delay > 0 {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		tick = timer.C
+	}
+	select {
+	case <-e.bgCtx.Done():
+		return false
+	case <-e.conflictWake:
+	case <-tick:
+	}
+	return true
 }
 
 // A supersession must be grounded in the facts of one reviewed subject.

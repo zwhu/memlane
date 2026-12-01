@@ -224,13 +224,15 @@ func (e *Engine) Extract(ctx context.Context, req engine.ExtractRequest) (out en
 	var modelErr error
 	var sessions []sessionOutput
 	var docs []documentOutput
+	var review conflictReviewPlan
 	switch req.Mode {
 	case engine.ExtractModeSessions:
 		sessions, modelErr, err = e.distillSessions(ctx, req, run)
 	case engine.ExtractModeDocuments:
 		docs, err = e.extractDocuments(ctx, req, run)
 	case engine.ExtractModeConflictReview:
-		err = e.reviewDatasetConflicts(ctx, ds, run)
+		review, err = e.planConflictReview(ctx, ds, run)
+		modelErr = review.err
 	}
 	if err != nil {
 		return out, err
@@ -240,6 +242,11 @@ func (e *Engine) Extract(ctx context.Context, req engine.ExtractRequest) (out en
 	}
 
 	err = e.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		if req.Mode == engine.ExtractModeConflictReview {
+			if err := applyConflictReviewTx(ctx, tx, ds, review); err != nil {
+				return err
+			}
+		}
 		for _, result := range sessions {
 			if err := e.commitSessionWindow(ctx, tx, ds, id, result, &out); err != nil {
 				return err
@@ -272,6 +279,9 @@ func (e *Engine) Extract(ctx context.Context, req engine.ExtractRequest) (out en
 	})
 	if err != nil {
 		return engine.ExtractResult{}, err
+	}
+	if req.Mode == engine.ExtractModeConflictReview && modelErr != nil {
+		e.wakeConflictRecovery()
 	}
 	if modelErr != nil {
 		return engine.ExtractResult{}, modelErr
@@ -497,7 +507,7 @@ func (e *Engine) distillSessions(ctx context.Context, req engine.ExtractRequest,
 	}
 	var results []sessionOutput
 	var lastFailure error
-	successful, windowsRun := 0, 0
+	windowsRun := 0
 	ds := req.Scope.DatasetID
 	glossary, err := e.glossaryText(ctx, ds)
 	if err != nil {
@@ -529,7 +539,15 @@ func (e *Engine) distillSessions(ctx context.Context, req engine.ExtractRequest,
 		if leadIn != nil {
 			turns = append(BuildTurns([]RawEntryRow{*leadIn}), turns...)
 		}
-		windows, deferred := PackBudgetWindows(turns, ids)
+		maxWindows := 0
+		if len(req.ExpectedEntryIDs) == 0 {
+			maxWindows = maxWindowsPerRun - windowsRun
+			if maxWindows == 0 {
+				results = append(results, sessionOutput{session: session, window: BudgetWindow{ClaimedEntryIDs: ids}, outcome: DistillDeferredOverflow})
+				continue
+			}
+		}
+		windows, deferred := PackBudgetWindows(turns, ids, maxWindows)
 		qaIDs := map[string]string{}
 		for _, turn := range turns {
 			qaIDs[turn.QAEntryID] = turn.QAID
@@ -538,10 +556,6 @@ func (e *Engine) distillSessions(ctx context.Context, req engine.ExtractRequest,
 			}
 		}
 		for _, window := range windows {
-			if windowsRun >= maxWindowsPerRun {
-				deferred = append(deferred, window.ClaimedEntryIDs...)
-				continue
-			}
 			windowsRun++
 			similar, err := e.similarLessons(ctx, ds, window.FormattedText)
 			if err != nil {
@@ -553,11 +567,10 @@ func (e *Engine) distillSessions(ctx context.Context, req engine.ExtractRequest,
 				if ctx.Err() != nil {
 					return nil, nil, ctx.Err()
 				}
-				lastFailure = err
-				result.result = distillOutput{}
-				result.outcome = DistillModelFailed
-			} else {
-				successful++
+				if lastFailure == nil {
+					lastFailure = err
+				}
+				continue
 			}
 			results = append(results, result)
 		}
@@ -565,8 +578,8 @@ func (e *Engine) distillSessions(ctx context.Context, req engine.ExtractRequest,
 			results = append(results, sessionOutput{session: session, window: BudgetWindow{ClaimedEntryIDs: deferred}, outcome: DistillDeferredOverflow})
 		}
 	}
-	if successful > 0 {
-		lastFailure = nil
+	if lastFailure != nil {
+		return nil, lastFailure, nil
 	}
 	return results, lastFailure, nil
 }

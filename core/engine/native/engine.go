@@ -40,14 +40,15 @@ type Engine struct {
 	closed    bool
 	closeErr  error
 
-	bgCtx    context.Context
-	bgCancel context.CancelFunc
-	bgWG     sync.WaitGroup
-	bgSlots  chan struct{}
-	bgWake   chan struct{}
-	bgMu     sync.Mutex
-	bgQueue  []string
-	bgJobs   map[string]bool // true when a running job needs another pass
+	conflictWake chan struct{}
+	bgCtx        context.Context
+	bgCancel     context.CancelFunc
+	bgWG         sync.WaitGroup
+	bgSlots      chan struct{}
+	bgWake       chan struct{}
+	bgMu         sync.Mutex
+	bgQueue      []string
+	bgJobs       map[string]bool // true when a running job needs another pass
 }
 
 var (
@@ -125,6 +126,7 @@ func Open(ctx context.Context, cfg Config) (*Engine, error) {
 	}
 	e := &Engine{store: store, chunks: NewChunkRepo(), embedder: cfg.Embedder, location: cfg.Location, path: filepath.Dir(path)}
 	e.completer = cfg.Completer
+	e.httpCompleter = NewHTTPCompleter()
 	e.model.Mode, e.model.OutputLanguage = "setup_ready", cfg.OutputLanguage
 	e.drainTimeout = cfg.ModelDrainTimeout
 	if e.drainTimeout <= 0 {
@@ -141,6 +143,8 @@ func Open(ctx context.Context, cfg Config) (*Engine, error) {
 			return nil, errors.Join(err, e.Close())
 		}
 	}
+	e.conflictWake = make(chan struct{}, 1)
+	e.bgWG.Go(e.recoverConflictReviews)
 	return e, nil
 }
 func (e *Engine) begin() (func(), error) {

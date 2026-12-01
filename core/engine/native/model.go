@@ -339,27 +339,30 @@ func (e *Engine) ApplyModel(ctx context.Context, req engine.ApplyModelRequest) (
 	if e.modelClosing {
 		return out, ErrEngineClosed
 	}
-	if e.draining {
-		return out, handoffBusy()
-	}
-	r, _, err := e.GetHandoff(ctx, req.OperationID)
+	r, found, err := e.GetHandoff(ctx, req.OperationID)
 	if err != nil {
 		return out, err
+	}
+	if found && r.ConfigDigest != configDigest {
+		return out, engine.ErrConflict
+	}
+	if e.draining {
+		return out, handoffBusy()
 	}
 	out = engine.ApplyModelResult{OK: true, Applied: true, ModelDigest: digest, OperationID: req.OperationID}
 	switch r.Status {
 	case HandoffApplied:
-		if r.ConfigDigest != configDigest {
-			return engine.ApplyModelResult{}, engine.ErrConflict
-		}
 		// The locked schema stores receipts, not connection credentials. A replay of
 		// the active operation can restore its connection configuration after Open.
 		if e.model.LastOpID == req.OperationID && e.model.config == nil {
 			e.model.config = config
+			e.wakeConflictRecovery()
 		}
 		return out, nil
 	case HandoffApplying:
 		return engine.ApplyModelResult{}, handoffBusy()
+	case HandoffRejectedConflict:
+		return engine.ApplyModelResult{}, engine.ErrConflict
 	}
 
 	e.draining = true
@@ -368,13 +371,17 @@ func (e *Engine) ApplyModel(ctx context.Context, req engine.ApplyModelRequest) (
 	if err = e.BeginHandoff(ctx, r); err != nil {
 		return engine.ApplyModelResult{}, err
 	}
+	failureClass := ""
 	defer func() {
 		if err == nil {
 			return
 		}
 		persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		_, failure := e.store.Writer().ExecContext(persist, "UPDATE model_handoffs SET status='failed',error_message=?,finished_at=? WHERE operation_id=? AND status='applying'", handoffErrorClass(err), nowText(), r.OperationID)
+		if failureClass == "" {
+			failureClass = handoffErrorClass(err)
+		}
+		_, failure := e.store.Writer().ExecContext(persist, "UPDATE model_handoffs SET status='failed',error_message=?,finished_at=? WHERE operation_id=? AND status='applying'", failureClass, nowText(), r.OperationID)
 		err = errors.Join(err, failure)
 	}()
 
@@ -387,7 +394,8 @@ func (e *Engine) ApplyModel(ctx context.Context, req engine.ApplyModelRequest) (
 		_ = e.waitForExtracts(grace)
 		stop()
 		if len(e.activeTasks) > 0 {
-			return engine.ApplyModelResult{}, fmt.Errorf("model drain: %w", waitErr)
+			failureClass = "drain_timeout"
+			return engine.ApplyModelResult{}, handoffBusy()
 		}
 	}
 	if err = ctx.Err(); err != nil {
@@ -401,6 +409,7 @@ func (e *Engine) ApplyModel(ctx context.Context, req engine.ApplyModelRequest) (
 		return engine.ApplyModelResult{}, err
 	}
 	e.model = modelSnapshot{ModelRuntimeSnapshot: state, config: config}
+	e.wakeConflictRecovery()
 	return out, nil
 }
 
