@@ -61,9 +61,14 @@ type InboxFailure struct {
 }
 
 type EngineCapabilities struct {
-	ToolGraph      bool `json:"tool_graph"`
-	LanguageEgress bool `json:"language_egress"`
-	ModelHandoff   bool `json:"model_handoff"`
+	ToolGraph      bool     `json:"tool_graph"`
+	LanguageEgress bool     `json:"language_egress"`
+	ModelHandoff   bool     `json:"model_handoff"`
+	HybridRecall   bool     `json:"hybrid_recall,omitempty"`
+	SessionContext bool     `json:"session_context,omitempty"`
+	CodeSearch     bool     `json:"code_search,omitempty"`
+	FileSync       bool     `json:"file_sync,omitempty"`
+	SearchModes    []string `json:"search_modes,omitempty"`
 }
 
 type EngineHealth struct {
@@ -73,6 +78,7 @@ type EngineHealth struct {
 	Mode         string             `json:"mode"`
 	ModelDigest  string             `json:"model_digest"`
 	StorePath    string             `json:"store_path"`
+	VectorMode   string             `json:"vector_mode,omitempty"`
 	Capabilities EngineCapabilities `json:"capabilities"`
 	Error        string             `json:"error,omitempty"`
 }
@@ -82,6 +88,8 @@ type HealthResponse struct {
 	Status        string       `json:"status"`
 	UptimeSeconds int64        `json:"uptime_seconds"`
 	EngineOK      bool         `json:"engine_ok"`
+	SetupRequired bool         `json:"setup_required,omitempty"`
+	EngineError   string       `json:"engine_error,omitempty"`
 	Inbox         InboxSummary `json:"inbox"`
 }
 

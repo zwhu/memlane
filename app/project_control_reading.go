@@ -66,6 +66,9 @@ func (c ProjectControlClient) projectCodeActivityV2(ctx context.Context, project
 	var result codeActivityV2Response
 	path := "/v1/projects/" + url.PathEscape(projectID) + "/code-activity"
 	err := c.request(ctx, "GET", path, nil, &result)
+	if settings.IsUnsupportedCapabilityError(err) {
+		return codeActivityV2Response{}, errCodeIndexUnsupported
+	}
 	return result, err
 }
 
@@ -79,6 +82,9 @@ func (c ProjectControlClient) ensureProjectCodeDatasetV2(ctx context.Context, pr
 	var result codeDatasetV2Response
 	path := "/v1/projects/" + url.PathEscape(projectID) + "/code-dataset"
 	err := c.request(ctx, "POST", path, nil, &result)
+	if settings.IsUnsupportedCapabilityError(err) {
+		return codeDatasetV2Response{}, errCodeIndexUnsupported
+	}
 	return result, err
 }
 
@@ -98,6 +104,9 @@ func (c ProjectControlClient) triggerProjectCodeIndexV2(ctx context.Context, pro
 	}
 	path := "/v1/projects/" + url.PathEscape(projectID) + "/code-index"
 	err := longClient.request(ctx, "POST", path, payload, &result)
+	if settings.IsUnsupportedCapabilityError(err) {
+		return codeIndexResult{}, errCodeIndexUnsupported
+	}
 	if settings.IsControlErrorCode(err, http.StatusConflict, "code_index_already_active") {
 		return codeIndexResult{}, errOfficialCodeActive
 	}

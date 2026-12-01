@@ -19,6 +19,30 @@ type graphPendingState struct {
 	Preview                    *settings.ToolGraphPreview
 }
 
+func (a *App) toolGraphSupported() bool {
+	if client, ok := a.accessClient(); ok {
+		if caps, ok := settings.ProjectControlClient(client).CachedCapabilities(); ok && caps.EngineReady {
+			if caps.ToolGraphSupported() {
+				if a.graphPending.Preview != nil && !a.graphPending.Preview.IsSupported() {
+					a.graphPending.Preview = nil
+				}
+				return true
+			}
+			return false
+		}
+	}
+	return a.graphPending.Preview == nil || a.graphPending.Preview.IsSupported()
+}
+
+func (a *App) codeSearchSupported() bool {
+	if client, ok := a.accessClient(); ok {
+		if caps, ok := settings.ProjectControlClient(client).CachedCapabilities(); ok {
+			return caps.CodeSearchSupported()
+		}
+	}
+	return true
+}
+
 // Read the existing official pending-step projection only on graph entry/refresh.
 // This never submits work or changes the user's automatic graph preference.
 func (a *App) loadGraphPending(p Project) {
@@ -26,8 +50,17 @@ func (a *App) loadGraphPending(p Project) {
 	if !ok || a.Update == nil {
 		return
 	}
-	request := a.graphPending.Request + 1
 	revision, identity, epoch := a.access.Directory.Revision, a.readingIdentity, a.epoch
+	if !a.toolGraphSupported() {
+		unsupported := false
+		a.graphPending = graphPendingState{
+			Project: p.ID, Dataset: p.Dataset, Identity: identity, Revision: revision,
+			Request: a.graphPending.Request + 1,
+			Preview: &settings.ToolGraphPreview{Supported: &unsupported},
+		}
+		return
+	}
+	request := a.graphPending.Request + 1
 	a.graphPending = graphPendingState{Project: p.ID, Dataset: p.Dataset, Identity: identity, Revision: revision, Request: request, Busy: true}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
@@ -41,7 +74,18 @@ func (a *App) loadGraphPending(p Project) {
 			}
 			s.Busy = false
 			if err != nil {
+				if settings.IsUnsupportedCapabilityError(err) {
+					unsupported := false
+					s.Preview = &settings.ToolGraphPreview{Supported: &unsupported}
+					s.Error = ""
+					return
+				}
 				s.Error = "暂无法核对可建图的工具记录"
+				return
+			}
+			if !preview.IsSupported() {
+				s.Preview = &preview
+				s.Error = ""
 				return
 			}
 			if preview.Sessions < 0 || preview.Steps < 0 {
@@ -56,6 +100,9 @@ func (a *App) loadGraphPending(p Project) {
 func (a *App) graphPendingHint(c *ui.Context, p Project) {
 	s := a.graphPending
 	if s.Project != p.ID || s.Dataset != p.Dataset || s.Identity != a.readingIdentity || s.Revision != a.access.Directory.Revision {
+		return
+	}
+	if s.Preview != nil && !s.Preview.IsSupported() {
 		return
 	}
 	label := s.Error

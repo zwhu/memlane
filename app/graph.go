@@ -10,6 +10,10 @@ import (
 
 func (a *App) toggleCode(enabled bool) {
 	a.graphController.Error = ""
+	if enabled && !a.codeSearchSupported() {
+		a.graphController.CodeStatus = errCodeIndexUnsupported.Error()
+		return
+	}
 	p, ok := a.current()
 	if !ok || p.Path == "" {
 		a.graphController.Error = "代码索引需要当前项目的仓库路径"
@@ -32,7 +36,7 @@ func (a *App) indexCode() {
 	}
 }
 func (a *App) indexProjectCode(p Project) {
-	if !p.CodeEnabled || p.CodeDataset == "" || a.codeIndexBlocked() {
+	if !p.CodeEnabled || p.CodeDataset == "" || a.codeIndexBlocked() || !a.codeSearchSupported() {
 		return
 	}
 	a.graphController.CodeBusy = true
@@ -50,6 +54,11 @@ func (a *App) indexProjectCode(p Project) {
 				return
 			}
 			if err != nil {
+				if errors.Is(err, errCodeIndexUnsupported) {
+					a.graphController.CodeUnknown = false
+					a.graphController.CodeStatus = errCodeIndexUnsupported.Error()
+					return
+				}
 				a.graphController.CodeUnknown = true
 				a.graphController.CodeStatus = "代码图谱更新未确认：" + err.Error() + "（未重发请求）"
 				return

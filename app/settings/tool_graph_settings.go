@@ -75,6 +75,28 @@ func (a *Controller) globalToolGraphSettings(c *ui.Context) {
 	})
 }
 
+func (a *Controller) toolGraphSupported() bool {
+	if client, ok := a.accessClient(); ok {
+		if caps, ok := client.CachedCapabilities(); ok && caps.EngineReady {
+			if caps.ToolGraphSupported() {
+				a.toolGraph.Unsupported = false
+				return true
+			}
+			return false
+		}
+	}
+	return !a.toolGraph.Unsupported
+}
+
+func (a *Controller) codeSearchSupported() bool {
+	if client, ok := a.accessClient(); ok {
+		if caps, ok := client.CachedCapabilities(); ok {
+			return caps.CodeSearchSupported()
+		}
+	}
+	return true
+}
+
 func (a *Controller) projectToolGraphSettings(c *ui.Context, project AccessProject) {
 	tok := a.tokens()
 	if a.isSetupOnlyRuntime() {
@@ -99,9 +121,14 @@ func (a *Controller) projectToolGraphSettings(c *ui.Context, project AccessProje
 	if project.ToolGraph.Effective {
 		state = "当前开启"
 	}
-	kitui.Group(c, tok, "工具记录与图谱", "", func() {
-		kitui.SmallButton(c, tok, "预览建图范围", nil, func() { a.PreviewToolGraph(project.ID) })
-	}, func() {
+	supported := a.toolGraphSupported()
+	var headerAction func()
+	if supported {
+		headerAction = func() {
+			kitui.SmallButton(c, tok, "预览建图范围", nil, func() { a.PreviewToolGraph(project.ID) })
+		}
+	}
+	kitui.Group(c, tok, "工具记录与图谱", "", headerAction, func() {
 		kitui.Row(c, tok, kitui.RowOptions{
 			Key:   "project-tool-graph-row-" + project.ID,
 			Title: "工具消息参与会话提炼",
@@ -120,5 +147,12 @@ func (a *Controller) projectToolGraphSettings(c *ui.Context, project AccessProje
 				})
 			},
 		})
+		if !supported {
+			kitui.Row(c, tok, kitui.RowOptions{
+				Key:   "project-tool-graph-unsupported-" + project.ID,
+				Title: "历史工具轨迹手动建图",
+				Desc:  toolGraphUnsupportedNotice,
+			})
+		}
 	})
 }

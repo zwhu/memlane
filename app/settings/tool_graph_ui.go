@@ -20,6 +20,7 @@ type ToolGraphJob struct {
 }
 
 type ToolGraphPreview struct {
+	Supported        *bool         `json:"supported,omitempty"`
 	Sessions         int           `json:"session_count"`
 	Steps            int           `json:"tool_steps"`
 	Token            string        `json:"review_token"`
@@ -27,9 +28,16 @@ type ToolGraphPreview struct {
 	IndependentScope bool          `json:"independent_scope"`
 }
 
+func (p *ToolGraphPreview) IsSupported() bool {
+	return p == nil || p.Supported == nil || *p.Supported
+}
+
+const toolGraphUnsupportedNotice = "当前原生引擎已融合至会话蒸馏，无需单独建图"
+
 type toolGraphUIState struct {
 	Open, Busy     bool
 	ScopeChanged   bool
+	Unsupported    bool
 	Project, Error string
 	Request        uint64
 	Preview        *ToolGraphPreview
@@ -88,9 +96,18 @@ func (a *Controller) PreviewToolGraph(project string) {
 			}
 			a.toolGraph.Busy = false
 			if err != nil {
+				if IsUnsupportedCapabilityError(err) {
+					unsupported := false
+					a.toolGraph.Unsupported = true
+					a.toolGraph.Preview = &ToolGraphPreview{Supported: &unsupported}
+					a.toolGraph.Job = nil
+					a.toolGraph.Error = ""
+					return
+				}
 				a.toolGraph.Error = err.Error()
 				return
 			}
+			a.toolGraph.Unsupported = !preview.IsSupported()
 			a.toolGraph.Preview, a.toolGraph.Job = &preview, preview.Job
 		})
 	}()
@@ -110,7 +127,7 @@ func (a *Controller) toolGraphAction(action string) {
 	var body any
 	operation := ""
 	if action == "start" {
-		if s.Preview == nil || s.Preview.Sessions == 0 || s.completedReview() ||
+		if s.Unsupported || s.Preview == nil || !s.Preview.IsSupported() || s.Preview.Sessions == 0 || s.completedReview() ||
 			ToolGraphActive(s.Job) || s.Job != nil && s.Job.Status == "result_unknown" && !s.Preview.IndependentScope {
 			return
 		}
@@ -141,6 +158,14 @@ func (a *Controller) toolGraphAction(action string) {
 			a.toolGraph.Busy = false
 			a.toolGraph.Next = time.Now().Add(3 * time.Second)
 			if err != nil {
+				if IsUnsupportedCapabilityError(err) {
+					unsupported := false
+					a.toolGraph.Unsupported = true
+					a.toolGraph.Preview = &ToolGraphPreview{Supported: &unsupported}
+					a.toolGraph.Job = nil
+					a.toolGraph.Error = ""
+					return
+				}
 				a.toolGraph.Error = err.Error()
 				var rejected *ControlResponseError
 				if method == "POST" && errors.As(err, &rejected) && rejected.Status >= 400 && rejected.Status < 500 {
@@ -182,10 +207,11 @@ func (a *Controller) toolGraphDialog(c *ui.Context) {
 	}
 	unknown := s.Job != nil && s.Job.Status == "result_unknown"
 	inProgress := ToolGraphActive(s.Job) || unknown
+	unsupported := s.Unsupported || (s.Preview != nil && !s.Preview.IsSupported())
 	blocked := ToolGraphActive(s.Job) || unknown && (s.Preview == nil || !s.Preview.IndependentScope)
 	completed := s.completedReview()
 	hint := ""
-	if !blocked && !completed && !s.ScopeChanged && s.Preview != nil && s.Preview.Sessions > 0 {
+	if !unsupported && !blocked && !completed && !s.ScopeChanged && s.Preview != nil && s.Preview.Sessions > 0 {
 		hint = "开始建图会调用当前模型并消耗 Token。"
 	}
 	kitui.Dialog(c, tok, &s.Open, kitui.DialogOptions{
@@ -195,8 +221,8 @@ func (a *Controller) toolGraphDialog(c *ui.Context) {
 		Width:           kitui.DialogSmall,
 		CancelText:      closeLabel,
 		ConfirmText:     "开始建图",
-		HideConfirm:     blocked || completed || s.ScopeChanged,
-		ConfirmDisabled: s.Busy || s.Preview == nil || s.Preview.Sessions == 0,
+		HideConfirm:     unsupported || blocked || completed || s.ScopeChanged,
+		ConfirmDisabled: s.Busy || unsupported || s.Preview == nil || s.Preview.Sessions == 0,
 		Hint:            hint,
 		OnCancel:        func() { s.Open = false },
 		OnConfirm:       func() { a.toolGraphAction("start") },
@@ -211,6 +237,10 @@ func (a *Controller) toolGraphDialog(c *ui.Context) {
 			kitui.DangerOutlineButton(c, tok, "停止本次建图", false, func() { a.toolGraphAction("cancel") }).Disabled(s.Busy)
 		},
 		Body: func() {
+			if unsupported {
+				kitui.Text(c, tok, toolGraphUnsupportedNotice, kitui.RoleBody).TextColor(tok.Text2).LineHeight(1.5)
+				return
+			}
 			if completed {
 				kitui.Text(c, tok, toolGraphStatus(s.Job), kitui.RoleHeading).FontSize(fsBody)
 				if s.Job.Sessions > 0 {
