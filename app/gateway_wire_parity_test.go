@@ -308,7 +308,10 @@ var _ engine.SessionHistoryReader = (*wireSessionEngine)(nil)
 func (e *wireSessionEngine) HydrateSessionsFromCache(_ context.Context, refs []engine.SessionRef) (map[engine.SessionRef]engine.SessionCacheInfo, error) {
 	out := make(map[engine.SessionRef]engine.SessionCacheInfo, len(refs))
 	for _, ref := range refs {
-		h := e.histories[ref]
+		h, ok := e.histories[ref]
+		if !ok && ref.DatasetID != "" {
+			h = e.histories[engine.SessionRef{UserID: ref.UserID, SessionID: ref.SessionID}]
+		}
 		out[ref] = engine.SessionCacheInfo{
 			Label:     h.Label,
 			MsgCount:  len(h.QAs),
@@ -2655,5 +2658,126 @@ func TestGatewayWireParityRawRecordsShowsCodexTypeBeforeOpeningSession(t *testin
 				}
 			}
 		})
+	}
+}
+
+type wireNativeCapabilityEngine struct {
+	wireEngine
+}
+
+func (wireNativeCapabilityEngine) Health(context.Context) (engine.HealthStatus, error) {
+	return engine.HealthStatus{
+		OK:         true,
+		Engine:     "native",
+		Mode:       "setup_ready",
+		VectorMode: "fts_fallback",
+		Capabilities: engine.Capabilities{
+			ToolGraph:      false,
+			LanguageEgress: false,
+			ModelHandoff:   true,
+			HybridRecall:   true,
+			SessionContext: true,
+			CodeSearch:     false,
+			FileSync:       true,
+			SearchModes:    []string{"chunks", "hybrid", "graph"},
+		},
+	}, nil
+}
+
+func (wireNativeCapabilityEngine) ProjectCodeActivity(context.Context, string) (engine.CodeActivitySnapshot, error) {
+	return engine.CodeActivitySnapshot{}, engine.ErrUnsupportedCapability
+}
+
+func (wireNativeCapabilityEngine) ListPipelineRuns(context.Context, engine.PipelineRunsQuery) ([]engine.PipelineRun, error) {
+	return nil, nil
+}
+
+var _ engine.ActivityReader = wireNativeCapabilityEngine{}
+
+func TestGatewayWireParityNativeCapabilities(t *testing.T) {
+	ctx := context.Background()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir := t.TempDir()
+	store, err := domain.OpenStore(filepath.Join(dir, "memlane.sqlite3"))
+	check(err)
+	t.Cleanup(func() { check(store.Close()) })
+	const token = "wire-parity-native-cap-token-private"
+	tokenFile := filepath.Join(dir, "management.token")
+	check(os.WriteFile(tokenFile, []byte(token), 0o600))
+	check(store.UpsertProject(ctx, domain.Project{ID: "p-native", Name: "Native", DatasetID: "ds-native", Aliases: []string{dir}}))
+
+	server, err := gateway.NewServer(gateway.Config{
+		Store:           store,
+		ManagementToken: token,
+		Engine:          wireNativeCapabilityEngine{},
+	})
+	check(err)
+	const gatewayURL = "http://127.0.0.1:61259"
+	httpClient := &http.Client{Transport: queueTestTransport(server.Handler().ServeHTTP)}
+	control := settings.ProjectControlClient{
+		Config: settings.ProjectControlConfig{URL: gatewayURL, ManagementTokenFile: tokenFile},
+		HTTP:   httpClient,
+	}
+	desktop := ProjectControlClient(control)
+	apiClient, err := api.NewClient(api.Config{BaseURL: gatewayURL, ManagementToken: token, HTTPClient: httpClient})
+	check(err)
+
+	// 1. /api/capabilities & /v1/capabilities decoded by app/api and app/settings.
+	apiCaps, err := apiClient.Capabilities(ctx)
+	check(err)
+	if apiCaps.Capabilities.ToolGraph || apiCaps.Capabilities.CodeSearch || !apiCaps.Capabilities.FileSync ||
+		!apiCaps.Capabilities.HybridRecall || !apiCaps.Capabilities.SessionContext || len(apiCaps.Capabilities.SearchModes) != 3 {
+		t.Fatalf("api capabilities mismatch: %+v", apiCaps.Capabilities)
+	}
+	var ctrlCaps settings.ControlCapabilities
+	check(control.RequestWithHeaders(ctx, "GET", "/v1/capabilities", nil, nil, &ctrlCaps, 0))
+	if !ctrlCaps.EngineReady || ctrlCaps.ToolGraphSupported() {
+		t.Fatalf("settings capabilities mismatch: ready=%v toolGraph=%v",
+			ctrlCaps.EngineReady, ctrlCaps.ToolGraphSupported())
+	}
+
+	// 2. GET /api/projects/{id}/tool-graph/preview -> 200 {supported:false}.
+	var preview settings.ToolGraphPreview
+	check(control.RequestWithHeaders(ctx, "GET", "/api/projects/p-native/tool-graph/preview", nil, nil, &preview, 0))
+	if preview.IsSupported() {
+		t.Fatalf("expected preview.IsSupported()==false, got %+v", preview)
+	}
+
+	// 3. 501 unsupported_capability on POST /tool-graph, GET /code-activity, POST /code-dataset.
+	var dummy map[string]any
+	err = control.RequestWithHeaders(ctx, "POST", "/api/projects/p-native/tool-graph", nil, map[string]any{"operation_id": "op-1", "review_token": "tok"}, &dummy, 0)
+	if !settings.IsUnsupportedCapabilityError(err) {
+		t.Fatalf("expected 501 unsupported_capability on POST /tool-graph, got %v", err)
+	}
+	err = control.RequestWithHeaders(ctx, "GET", "/api/projects/p-native/code-activity", nil, nil, &dummy, 0)
+	if !settings.IsUnsupportedCapabilityError(err) {
+		t.Fatalf("expected 501 unsupported_capability on GET /code-activity, got %v", err)
+	}
+	err = control.RequestWithHeaders(ctx, "POST", "/api/projects/p-native/code-dataset", nil, nil, &dummy, 0)
+	if !settings.IsUnsupportedCapabilityError(err) {
+		t.Fatalf("expected 501 unsupported_capability on POST /code-dataset, got %v", err)
+	}
+	if _, err := desktop.projectCodeActivityV2(ctx, "p-native"); !errors.Is(err, errCodeIndexUnsupported) {
+		t.Fatalf("expected errCodeIndexUnsupported from projectCodeActivityV2, got %v", err)
+	}
+	if _, err := desktop.ensureProjectCodeDatasetV2(ctx, "p-native"); !errors.Is(err, errCodeIndexUnsupported) {
+		t.Fatalf("expected errCodeIndexUnsupported from ensureProjectCodeDatasetV2, got %v", err)
+	}
+
+	// 4. /api/health (setup_required) & /v1/runtime/monitor (vector_mode).
+	health, err := apiClient.Health(ctx)
+	check(err)
+	if !health.EngineOK || !health.SetupRequired {
+		t.Fatalf("expected engine_ok=true setup_required=true, got %+v", health)
+	}
+	monitor, err := apiClient.RuntimeMonitor(ctx)
+	check(err)
+	if monitor.Engine.VectorMode != "fts_fallback" || monitor.Engine.Mode != "setup_ready" {
+		t.Fatalf("expected vector_mode=fts_fallback mode=setup_ready, got %+v", monitor.Engine)
 	}
 }
