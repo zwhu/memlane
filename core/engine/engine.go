@@ -34,6 +34,7 @@ type Capabilities struct {
 	HybridRecall   bool     `json:"hybrid_recall,omitempty"`
 	SessionContext bool     `json:"session_context,omitempty"`
 	CodeSearch     bool     `json:"code_search,omitempty"`
+	FileSync       bool     `json:"file_sync,omitempty"`
 	SearchModes    []string `json:"search_modes,omitempty"`
 }
 
@@ -44,6 +45,7 @@ type HealthStatus struct {
 	Mode         string       `json:"mode"`
 	ModelDigest  string       `json:"model_digest"`
 	StorePath    string       `json:"store_path"`
+	VectorMode   string       `json:"vector_mode,omitempty"`
 	Capabilities Capabilities `json:"capabilities"`
 }
 

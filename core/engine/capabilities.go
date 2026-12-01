@@ -190,6 +190,7 @@ func AsDatasetDiscoverer(e MemoryEngine) (DatasetDiscoverer, bool) {
 }
 
 type SessionRef struct {
+	DatasetID string
 	UserID    string
 	SessionID string
 }
@@ -223,6 +224,7 @@ type SessionTrace struct {
 }
 
 type SessionHistoryRequest struct {
+	DatasetID   string
 	UserID      string
 	SessionID   string
 	QAOffset    int
@@ -325,4 +327,91 @@ func AsActivityReader(e MemoryEngine) (ActivityReader, bool) {
 
 type SessionCacheCleaner interface {
 	DeleteSessionCache(ctx context.Context, scope Scope, sessionID string) error
+}
+
+type FileSyncRequest struct {
+	Scope          Scope                       `json:"scope"`
+	RootID         string                      `json:"root_id"`
+	CanonicalPath  string                      `json:"canonical_path"`
+	BindingVersion int64                       `json:"binding_version"`
+	MaxFiles       int                         `json:"max_files,omitempty"`
+	MaxFileBytes   int64                       `json:"max_file_bytes,omitempty"`
+	MaxTotalBytes  int64                       `json:"max_total_bytes,omitempty"`
+	Timeout        time.Duration               `json:"-"`
+	VerifyBinding  func(context.Context) error `json:"-"`
+}
+
+type FileSyncResult struct {
+	OK              bool     `json:"ok"`
+	ScanID          string   `json:"scan_id"`
+	DatasetID       string   `json:"dataset_id"`
+	RootID          string   `json:"root_id"`
+	Generation      int64    `json:"generation"`
+	Phase           string   `json:"phase"`
+	ScannedCount    int      `json:"scanned_count"`
+	AddedCount      int      `json:"added_count"`
+	UpdatedCount    int      `json:"updated_count"`
+	DeletedCount    int      `json:"deleted_count"`
+	SkippedCount    int      `json:"skipped_count"`
+	ErrorDirs       []string `json:"error_dirs,omitempty"`
+	EmbeddingEgress string   `json:"embedding_egress"`
+	StartedAt       string   `json:"started_at"`
+	FinishedAt      string   `json:"finished_at,omitempty"`
+}
+
+type FileListRequest struct {
+	Scope  Scope  `json:"scope"`
+	RootID string `json:"root_id,omitempty"`
+	Limit  int    `json:"limit,omitempty"`
+	Cursor string `json:"cursor,omitempty"`
+}
+
+type FileEntry struct {
+	DocumentID    string `json:"document_id"`
+	DatasetID     string `json:"dataset_id"`
+	RootID        string `json:"root_id"`
+	SourcePath    string `json:"source_path"`
+	Title         string `json:"title"`
+	ContentHash   string `json:"content_hash"`
+	SourceMtimeNS int64  `json:"source_mtime_ns"`
+	LastSeenGen   int64  `json:"last_seen_gen"`
+	VectorState   string `json:"vector_state"`
+	ExtractState  string `json:"extract_state"`
+	EffectiveDate string `json:"effective_date,omitempty"`
+	UpdatedAt     string `json:"updated_at"`
+}
+
+type FileScanRunSummary struct {
+	ScanID       string   `json:"scan_id"`
+	RootID       string   `json:"root_id"`
+	Generation   int64    `json:"generation"`
+	Phase        string   `json:"phase"`
+	ScannedCount int      `json:"scanned_count"`
+	AddedCount   int      `json:"added_count"`
+	UpdatedCount int      `json:"updated_count"`
+	DeletedCount int      `json:"deleted_count"`
+	SkippedCount int      `json:"skipped_count"`
+	ErrorDirs    []string `json:"error_dirs,omitempty"`
+	StartedAt    string   `json:"started_at"`
+	FinishedAt   string   `json:"finished_at,omitempty"`
+}
+
+type FileListResult struct {
+	OK         bool                `json:"ok"`
+	Items      []FileEntry         `json:"items"`
+	NextCursor string              `json:"next_cursor,omitempty"`
+	HasMore    bool                `json:"has_more,omitempty"`
+	LatestScan *FileScanRunSummary `json:"latest_scan,omitempty"`
+}
+
+// FileSyncer is an optional MemoryEngine capability for authorized incremental
+// text-file synchronization within registered project content roots.
+type FileSyncer interface {
+	SyncFiles(ctx context.Context, req FileSyncRequest) (FileSyncResult, error)
+	ListFiles(ctx context.Context, req FileListRequest) (FileListResult, error)
+}
+
+func AsFileSyncer(e MemoryEngine) (FileSyncer, bool) {
+	syncer, ok := e.(FileSyncer)
+	return syncer, ok
 }
