@@ -155,6 +155,13 @@ func documentDate(d Document) string {
 	return d.Created
 }
 
+func sessionLabelTitle(label string, hostNamed bool) string {
+	if hostNamed {
+		return label
+	}
+	return sessionTitle(label)
+}
+
 func sessionTitle(question string) string {
 	text := strings.TrimSpace(question)
 	for _, sep := range []string{"\n", "。", "！", "？"} {

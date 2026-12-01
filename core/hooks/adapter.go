@@ -253,8 +253,13 @@ func Handle(ctx context.Context, host, event string, rawInput []byte, cfg Config
 				}
 				ingestScope["kind"], ingestScope["message_id"], ingestScope["content"] = kind, id, content
 				ingestScope["host"] = host
-				if host == HostCodex && event == Stop {
-					ingestScope["capture_provenance"] = codexCaptureProvenance(in)
+				if host == HostCodex {
+					if event == Stop {
+						ingestScope["capture_provenance"] = codexCaptureProvenance(in)
+					}
+					if parent := codexBTWParent(in, sessionID); parent != "" {
+						ingestScope["parent_session_id"], ingestScope["subagent_role"] = parent, "btw"
+					}
 				}
 				if turnID := stringField(payload, "turn_id", "turnId"); turnID != "" {
 					ingestScope["turn_id"] = turnID

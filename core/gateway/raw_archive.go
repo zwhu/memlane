@@ -58,7 +58,7 @@ const rawSessionSource = `(
 		FROM sessions_by_dataset_key g JOIN archive_datasets d ON d.dataset_id=g.dataset_id
 		GROUP BY d.identity,g.session_id,g.agent_id,g.user_id
 	), child_counts AS (
-		SELECT dataset_id,agent_id,user_id,parent_session_id,COUNT(*) AS children
+		SELECT dataset_id,agent_id,user_id,parent_session_id,COUNT(*) FILTER (WHERE auxiliary_kind<>'codex_title') AS children
 		FROM archived
 		GROUP BY dataset_id,agent_id,user_id,parent_session_id
 	), ancestors AS (

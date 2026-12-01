@@ -48,6 +48,10 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 	var items []catalogItem
 	var sessions []rawItem
 	var refs []datasetRef
+	var matchedNames map[codexThreadKey]string
+	if in.Filter == "raw" || in.Filter == "all" {
+		matchedNames = codexThreadNames(ctx, s.cfg.Store.DB(), nil, in.Query)
+	}
 	err := snapshot(ctx, s.cfg.Store, func(tx *sql.Tx) error {
 		var err error
 		refs, err = datasetRefs(ctx, tx)
@@ -55,7 +59,7 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		refs = slices.DeleteFunc(refs, func(ref datasetRef) bool {
-			return in.ProjectID != "" && ref.ProjectID != in.ProjectID || in.DatasetID != "" && ref.ID != in.DatasetID
+			return in.ProjectID != "" && ref.ProjectID != in.ProjectID || in.DatasetID != "" && domain.CatalogIdentityKey(ref.ID) != domain.CatalogIdentityKey(in.DatasetID)
 		})
 		if len(refs) == 0 && (in.ProjectID != "" || in.DatasetID != "") {
 			return domain.ErrForbidden
@@ -74,13 +78,14 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 		if metadata {
 			query.Limit++
 		}
-		items, sessions, err = catalogSearch(ctx, tx, query, refs)
+		items, sessions, err = catalogSearch(ctx, tx, query, refs, matchedNames)
 		return err
 	})
 	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
+	applyCodexThreadNames(ctx, s.cfg.Store.DB(), sessions)
 	hits := []engine.SearchHit{}
 	if in.Semantic && len(refs) > 0 {
 		scopes := make([]engine.Scope, 0, len(refs))
@@ -165,7 +170,7 @@ func (s *Server) filterSemanticHits(ctx context.Context, filter string, hits []e
 	return out, nil
 }
 
-func catalogSearch(ctx context.Context, db sqlRead, in searchInput, refs []datasetRef) ([]catalogItem, []rawItem, error) {
+func catalogSearch(ctx context.Context, db sqlRead, in searchInput, refs []datasetRef, matchedNames map[codexThreadKey]string) ([]catalogItem, []rawItem, error) {
 	raw, err := json.Marshal(refs)
 	if err != nil {
 		return nil, nil, err
@@ -192,14 +197,21 @@ func catalogSearch(ctx context.Context, db sqlRead, in searchInput, refs []datas
 	}
 	sessions := []rawItem{}
 	if in.Filter == "raw" || in.Filter == "all" {
+		matchJSON, resolveErr := codexSearchIdentities(ctx, db, matchedNames)
+		if resolveErr != nil {
+			return nil, nil, resolveErr
+		}
 		scope := ` JOIN (SELECT json_extract(value,'$.project') AS project_id,json_extract(value,'$.id') AS dataset
-			FROM json_each(?1) WHERE json_extract(value,'$.kind')='project') p ON p.dataset=x.dataset_id
+			FROM json_each(?1) WHERE json_extract(value,'$.kind')='project') p ON memlane_catalog_identity(p.dataset)=memlane_catalog_identity(x.dataset_id)
 			WHERE (instr(lower(x.session_id),lower(?2))>0 OR instr(lower(x.agent_id),lower(?2))>0
-				OR instr(lower(x.archive_title),lower(?2))>0 OR EXISTS (
+				OR instr(lower(x.archive_title),lower(?2))>0 OR (x.auxiliary_kind='' AND (
+					CASE WHEN x.agent_id='' THEN x.dataset_id ELSE memlane_catalog_identity(x.dataset_id) END,
+					x.agent_id,x.session_id,CASE WHEN x.agent_id='' THEN x.user_id ELSE '' END
+				) IN (SELECT value->>'$[0]',value->>'$[1]',value->>'$[2]',value->>'$[3]' FROM json_each(?3))) OR EXISTS (
 				SELECT 1 FROM capture_messages m WHERE m.dataset_id=x.dataset_id AND m.session_id=x.session_id
 				 AND m.agent_id=x.agent_id AND m.user_id=x.user_id AND m.archive_state='available'
 				 AND instr(lower(json_extract(m.payload_json,'$.content')),lower(?2))>0))`
-		sessions, err = rawSessionSearch(ctx, db, scope, []any{string(raw), in.Query}, in.Limit-len(items))
+		sessions, err = rawSessionSearch(ctx, db, scope, []any{string(raw), in.Query, matchJSON}, in.Limit-len(items))
 	}
 	return items, sessions, err
 }
@@ -217,7 +229,7 @@ func (s *Server) searchRecent(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		project, dataset := q.Get("project_id"), q.Get("dataset_id")
 		refs = slices.DeleteFunc(refs, func(ref datasetRef) bool {
-			return project != "" && ref.ProjectID != project || dataset != "" && ref.ID != dataset
+			return project != "" && ref.ProjectID != project || dataset != "" && domain.CatalogIdentityKey(ref.ID) != domain.CatalogIdentityKey(dataset)
 		})
 		items, err = recentKnowledge(ctx, tx, refs, limit)
 		if err != nil {
@@ -230,13 +242,14 @@ func (s *Server) searchRecent(w http.ResponseWriter, r *http.Request) {
 		sessions, err = rawSessionSearch(ctx, tx, ` JOIN (
    SELECT json_extract(value,'$.project') AS project_id,json_extract(value,'$.id') AS dataset_id
    FROM json_each(?) WHERE json_extract(value,'$.kind')='project'
-  ) p ON p.dataset_id=x.dataset_id WHERE x.is_top_level=1`, []any{string(raw)}, limit)
+  ) p ON memlane_catalog_identity(p.dataset_id)=memlane_catalog_identity(x.dataset_id) WHERE x.is_top_level=1`, []any{string(raw)}, limit)
 		return err
 	})
 	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
+	applyCodexThreadNames(ctx, s.cfg.Store.DB(), sessions)
 	writeJSON(w, 200, map[string]any{"recent_searches": s.searches.recent(limit), "recent_items": items, "generation": catalogGeneration, "knowledge_items": items, "session_items": sessions})
 }
 

@@ -1,5 +1,11 @@
 package hooks
 
+import (
+	"bytes"
+	"encoding/json"
+	"strings"
+)
+
 const MaxCodexCapturePromptRunes = 32000
 
 // CaptureProvenance describes source facts without forwarding a host path.
@@ -45,4 +51,35 @@ func codexCaptureProvenance(in object) CaptureProvenance {
 func readEntry(in object) object {
 	entry, _ := in["entry"].(object)
 	return entry
+}
+
+// A saved Codex /btw thread has a distinct source in its rollout header.
+// Ordinary forks also carry forked_from_id, so that ID alone cannot identify one.
+func codexBTWParent(in object, sessionID string) string {
+	if !isUUID(sessionID) {
+		return ""
+	}
+	path := stringField(in, "transcript_path", "transcriptPath")
+	if entryPath := stringField(readEntry(in), "transcript_path", "transcriptPath"); entryPath != "" {
+		path = entryPath
+	}
+	header, err := readRegularFileHead(path, maxTranscriptHeadBytes)
+	if err != nil || len(header) == 0 {
+		return ""
+	}
+	var meta struct {
+		Type    string `json:"type"`
+		Payload struct {
+			ID     string `json:"id"`
+			Source string `json:"thread_source"`
+			Parent string `json:"forked_from_id"`
+		} `json:"payload"`
+	}
+	line, _, _ := bytes.Cut(header, []byte{'\n'})
+	if json.Unmarshal(line, &meta) != nil || meta.Type != "session_meta" ||
+		meta.Payload.Source != "tui_side_chat" || meta.Payload.ID != sessionID ||
+		!isUUID(meta.Payload.Parent) || strings.EqualFold(meta.Payload.Parent, sessionID) {
+		return ""
+	}
+	return meta.Payload.Parent
 }

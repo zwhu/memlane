@@ -317,6 +317,7 @@ type DocumentBody struct {
 }
 
 type RawItem struct {
+	HostNamed       bool      `json:"host_named,omitempty"`
 	AuxiliaryKind   string    `json:"auxiliary_kind,omitempty"`
 	ArchiveBacked   bool      `json:"archive_backed,omitempty"`
 	DatasetID       string    `json:"dataset_id"`
@@ -375,7 +376,8 @@ type SessionHistoryOptions struct {
 }
 
 type SessionHistoryResponse struct {
-	HistoryCursor string `json:"history_cursor,omitempty"`
+	ParentHostNamed bool   `json:"parent_host_named,omitempty"`
+	HistoryCursor   string `json:"history_cursor,omitempty"`
 	SessionDetail
 	Paging      bool      `json:"history_paging"`
 	QAOffset    int       `json:"qa_offset"`

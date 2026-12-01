@@ -12,7 +12,8 @@ import (
 )
 
 type SessionHistoryPage struct {
-	HistoryCursor string `json:"history_cursor,omitempty"`
+	ParentHostNamed bool   `json:"parent_host_named,omitempty"`
+	HistoryCursor   string `json:"history_cursor,omitempty"`
 	SessionDetail
 	Paging      bool              `json:"history_paging"`
 	QAOffset    int               `json:"qa_offset"`
@@ -88,7 +89,7 @@ func mergeSessionHistoryMeta(item *Item, page SessionHistoryPage, refreshChildre
 		item.Session = &sess
 	}
 	if strings.TrimSpace(page.ParentLabel) != "" {
-		item.ParentTitle = sessionTitle(page.ParentLabel)
+		item.ParentTitle = sessionLabelTitle(page.ParentLabel, page.ParentHostNamed)
 	}
 	if refreshChildren && len(page.Subagents) > 0 {
 		item.Subagents = rawSessionEntriesToItems(item.Dataset, page.Subagents, true)
@@ -124,7 +125,7 @@ func sessionItemFromHistoryPage(item Item, page SessionHistoryPage) (Item, *Sess
 	}
 	item.ReadingState = "ready"
 	if page.Label != "" {
-		item.Title = sessionTitle(page.Label)
+		item.Title = sessionLabelTitle(page.Label, page.HostNamed)
 	} else if len(page.QAs) > 0 {
 		item.Title = sessionTitle(page.QAs[0].Question)
 	}

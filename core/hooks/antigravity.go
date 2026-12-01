@@ -427,7 +427,11 @@ func resolveAntigravityParent(in object) (string, string, error) {
 		}
 		role := explicitRole
 		if role == "" {
-			role = "subagent"
+			if antigravityBTWParent(transcriptPath, currentSessionID) == parentSessionID {
+				role = "btw"
+			} else {
+				role = "subagent"
+			}
 		}
 		return parentSessionID, role, nil
 	}
@@ -458,6 +462,9 @@ func resolveAntigravityParent(in object) (string, string, error) {
 		break
 	}
 	if parentUUID == "" {
+		if parent := antigravityBTWParent(transcriptPath, currentSessionID); parent != "" {
+			return parent, "btw", nil
+		}
 		return "", "", nil
 	}
 	parentSessionID := normalizeAntigravitySessionID(parentUUID)
