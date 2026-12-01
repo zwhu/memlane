@@ -168,6 +168,11 @@ func scanToolGraphJob(row scanner) (ToolGraphJob, error) {
 }
 
 func (s *Store) UpsertToolGraphJob(ctx context.Context, p ToolGraphJob) error {
+	return s.SaveToolGraphJob(ctx, p, false)
+}
+
+// SaveToolGraphJob records a graph receipt and its catalog work together.
+func (s *Store) SaveToolGraphJob(ctx context.Context, p ToolGraphJob, publish bool) error {
 	if err := requireIDs(p.OperationID); err != nil {
 		return err
 	}
@@ -175,13 +180,20 @@ func (s *Store) UpsertToolGraphJob(ctx context.Context, p ToolGraphJob) error {
 		return fmt.Errorf("tool graph scope: %w", ErrInvalidArgument)
 	}
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
-		return execSQL(ctx, tx, `INSERT INTO operations(kind,`+toolGraphOperationColumns+`)
+		if err := execSQL(ctx, tx, `INSERT INTO operations(kind,`+toolGraphOperationColumns+`)
 			VALUES('tool_graph',?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(namespace,operation_id) WHERE kind='tool_graph' DO UPDATE SET
 			dataset_id=excluded.dataset_id, user_id=excluded.user_id, op_status=excluded.op_status,
 			signature=excluded.signature, error_code=excluded.error_code, created_at=excluded.created_at,
 			started_at=excluded.started_at, ended_at=excluded.ended_at, payload_json=excluded.payload_json`,
 			p.Scope, p.OperationID, p.DatasetID, p.UserID, p.Status, p.Signature, p.ErrorCode,
-			p.CreatedAt, p.StartedAt, p.EndedAt, defaultText(p.PayloadJSON, "{}"))
+			p.CreatedAt, p.StartedAt, p.EndedAt, defaultText(p.PayloadJSON, "{}")); err != nil || !publish {
+			return err
+		}
+		managed, projectID, err := isDatasetManagedTx(ctx, tx, p.DatasetID)
+		if err != nil || !managed {
+			return err
+		}
+		return upsertCatalogPublishStateTx(ctx, tx, p.DatasetID, projectID, "pending", "")
 	})
 }
 

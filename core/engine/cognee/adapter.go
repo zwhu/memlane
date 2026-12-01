@@ -97,6 +97,12 @@ func (a *Adapter) Ingest(ctx context.Context, req engine.IngestRequest) (engine.
 			return engine.IngestResult{}, err
 		}
 	}
+	req.SourceMeta.ExternalMetadata = maps.Clone(req.SourceMeta.ExternalMetadata)
+	for key := range req.SourceMeta.ExternalMetadata {
+		if strings.HasPrefix(key, "memlane_tool_graph_") {
+			delete(req.SourceMeta.ExternalMetadata, key)
+		}
+	}
 	var result engine.IngestResult
 	err := a.client.request(ctx, http.MethodPost, "/ingest", nil, req, &result)
 	return result, err

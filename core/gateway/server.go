@@ -186,6 +186,7 @@ func NewServer(cfg Config) (*Server, error) {
 		activeValidations: make(map[string]*activeValidation),
 	}
 	s.inbox = &InboxWorker{cfg: cfg, wake: make(chan struct{}, cfg.InboxWorkers), server: s}
+	s.toolGraph.resetDispatch()
 	s.reconcileStaleToolGraphJobs(context.Background())
 	s.handler = s.routes()
 	return s, nil
@@ -451,7 +452,9 @@ func (s *Server) start(addr string) (string, *loopback, error) {
 	l.http = &http.Server{Handler: s.handler, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 90 * time.Second,
 		BaseContext: func(net.Listener) context.Context { return ctx }}
 	s.listener = l
+	s.toolGraph.resetDispatch()
 	s.inbox.Start(ctx)
+	go s.recoverToolGraphBatches(ctx)
 	go func() {
 		if err := l.http.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
 			l.err = err
@@ -487,6 +490,9 @@ func (s *Server) ListenAndServeLoopback(ctx context.Context, addr string) error 
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
 	l := s.listener
+	if l == nil {
+		s.toolGraph.stop()
+	}
 	s.mu.Unlock()
 	if l == nil {
 		return errors.Join(s.stopActiveValidations(ctx), s.inbox.Stop(ctx))
@@ -503,6 +509,7 @@ func (s *Server) shutdown(ctx context.Context, l *loopback) error {
 	if !current {
 		return l.err
 	}
+	s.toolGraph.stop()
 	active := s.beginValidationShutdown()
 	httpErr := l.http.Shutdown(ctx)
 	valErr := s.waitActiveValidations(ctx, active)

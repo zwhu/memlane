@@ -59,7 +59,7 @@ func toolGraphStatus(job *ToolGraphJob) string {
 	if job == nil {
 		return ""
 	}
-	labels := map[string]string{"queued": "等待开始", "running": "正在为工具记录建图", "completed": "工具记录图谱已更新", "cancelled": "已停止", "stopping": "正在停止", "result_unknown": "结果待核对"}
+	labels := map[string]string{"queued": "等待开始", "running": "正在为工具记录建图", "completed": "工具记录图谱已更新", "cancelled": "已停止", "stopping": "正在停止", "result_unknown": "结果待核对", "failed": "工具记录转图谱失败"}
 	if label := labels[job.Status]; label != "" {
 		return label
 	}

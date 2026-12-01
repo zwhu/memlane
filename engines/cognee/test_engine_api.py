@@ -898,7 +898,7 @@ class CogneeBackendTests(unittest.IsolatedAsyncioTestCase):
                     await self.backend.extract(Extract(scope=self.scope, mode='conflict_review'))
 
         # S2-F5: explicit targets are required. Empty arrays check access without provisioning.
-        for mode, field in (('documents', 'doc_ids'), ('sessions', 'session_ids'), ('tool_graph', 'session_ids')):
+        for mode, field in (('documents', 'doc_ids'), ('sessions', 'session_ids')):
             for bad in ({'scope': self.scope, 'mode': mode}, {'scope': self.scope, 'mode': mode, field: None}):
                 with self.assertRaises(ValidationError):
                     Extract(**bad)
@@ -1116,7 +1116,7 @@ class CogneeBackendTests(unittest.IsolatedAsyncioTestCase):
                                     self.assertTrue(res['entry_id'])
                                 llm_call.assert_not_awaited()
                                 # Outside ingest(), explicit improve()'s ExtractAgentContextStage gate stays open!
-                                self.assertIsNone(ExtractAgentContextStage().gate(SimpleNamespace()))
+                                self.assertIsNone(ExtractAgentContextStage().gate(SimpleNamespace(config=SimpleNamespace(coding_distillation=True))))
                         finally:
                             llm_ctx.reset(tok)
             finally:
@@ -1354,167 +1354,14 @@ class CogneeBackendTests(unittest.IsolatedAsyncioTestCase):
                 get_manager.assert_not_called()
                 manager.get_session_context_entries.assert_not_awaited()
 
-    async def test_tool_graph_captures_only_reviewed_snapshot_while_ingest_continues(self):
-        from datetime import datetime, timedelta, timezone
-        from tempfile import TemporaryDirectory
-
-        from cognee.infrastructure.databases.cache.sql.SqlCacheAdapter import SqlCacheAdapter
-        from cognee.infrastructure.session.session_manager import SessionManager
-        from cognee.infrastructure.session.session_persist_watermark import TRACE_PERSIST_WATERMARK
-        from cognee.memory import QAEntry
-        from cognee.modules.pipelines.exceptions import AfterRunHookError
-        from cognee.modules.pipelines.models import PipelineRunCompleted, PipelineRunErrored
-        from engines.cognee.tool_graph import session_trace_state, trace_prefix
-
-        user = SimpleNamespace(id=uuid4())
-        uid = str(user.id)
-        sid = 'active'
-        clock = datetime.now(timezone.utc)
-        async def remember(entry, dataset_id, user, session_id, node_set=None):
-            if isinstance(entry, QAEntry):
-                entry_id = await manager.add_qa(user_id=uid, session_id=session_id, question=entry.question,
-                                                answer=entry.answer, context=entry.context)
-            else:
-                entry_id = await manager.add_agent_trace_step(
-                    user_id=uid, session_id=session_id, origin_function=entry.origin_function, status=entry.status,
-                    method_return_value=entry.method_return_value, memory_context=entry.memory_context,
-                    generate_feedback_with_llm=False)
-            return SimpleNamespace(status='session_stored', entry_id=entry_id)
-
-        async def capture(kind, key, content, session=sid):
-            return await self.backend.ingest(
-                Ingest(scope=self.scope, kind=kind, idempotency_key=key, content=content,
-                       source_meta=SourceMeta(session_id=session)), content)
-
-        async def trace(key):
-            return (await capture('capture_trace', key, {
-                'origin_function': 'tool', 'status': 'success', 'method_return_value': key,
-            }))['entry_id']
-
-        for scenario in ('append', 'expired_before_snapshot', 'expired_during_build', 'watermark_lost',
-                         'after_run_hook_failed', 'write_access_revoked', 'empty_add', 'failed_add',
-                         'missing_cognify', 'failed_cognify'):
-            with self.subTest(scenario=scenario), TemporaryDirectory() as tmpdir:
-                adapter = SqlCacheAdapter(f'sqlite+aiosqlite:///{tmpdir}/trace.db', session_ttl_seconds=600)
-                manager = SessionManager(cache_engine=adapter)
-                entered, release = asyncio.Event(), asyncio.Event()
-                task = deletion = document = None
-                graph_run = dict(dataset_id=self.dataset, dataset_name='dataset', pipeline_run_id=uuid4())
-
-                async def stage(*args, **kwargs):
-                    entered.set()
-                    await release.wait()
-                    if scenario == 'failed_add':
-                        return PipelineRunErrored(**graph_run)
-                    return SimpleNamespace(data_ids=[] if scenario == 'empty_add' else ['added-data'])
-
-                try:
-                    with (patch.object(adapter, '_now', side_effect=lambda: clock),
-                          patch.object(self.backend, '_dataset', return_value=(user, self.dataset)) as authorize,
-                          patch('cognee.infrastructure.session.get_session_manager.get_session_manager', return_value=manager),
-                          patch('cognee.infrastructure.session.session_manager.index_session_qa'),
-                          patch('cognee.infrastructure.session.session_manager.record_session_activity'),
-                          patch('engines.cognee.tool_graph.session_in_dataset', return_value=True),
-                          patch('engines.cognee.engine_api.session_in_dataset', return_value=True),
-                          patch('cognee.remember', side_effect=remember),
-                          patch('cognee.api.v1.session.session.delete_session') as erase,
-                          patch('cognee.add', side_effect=stage) as add,
-                          patch('cognee.cognify', return_value={self.dataset: PipelineRunCompleted(**graph_run)}) as cognify):
-                        a, b = await trace('reviewed-a'), await trace('reviewed-b')
-                        reviewed = {'session_id': sid, 'total': 2, 'prefix': trace_prefix([a, b])}
-                        if scenario == 'watermark_lost':
-                            reviewed['persisted'] = 1
-                        request = Extract(scope=self.scope, mode='tool_graph', session_ids=[sid], tool_graph_scope=[reviewed])
-                        if scenario == 'write_access_revoked':
-                            async with self.backend._dataset_lock(self.dataset):
-                                authorize.reset_mock()
-                                task = asyncio.create_task(self.backend.extract(request))
-                                await asyncio.sleep(0)
-                                authorize.assert_not_awaited()
-                                authorize.side_effect = PolicyError('dataset_access_required', 403)
-                            with self.assertRaisesRegex(PolicyError, 'dataset_access_required'):
-                                await task
-                            add.assert_not_awaited()
-                            self.assertEqual(await TRACE_PERSIST_WATERMARK.read_count(manager, uid, sid), 0)
-                            continue
-                        if scenario == 'expired_before_snapshot':
-                            clock += timedelta(seconds=601)
-                            await trace('replacement-c')
-                            await trace('replacement-d')
-                        if scenario in ('expired_before_snapshot', 'watermark_lost'):
-                            with self.assertRaisesRegex(PolicyError, 'tool_graph_source_changed'):
-                                await self.backend.extract(request)
-                            add.assert_not_awaited()
-                            continue
-                        if scenario in ('empty_add', 'failed_add', 'missing_cognify', 'failed_cognify'):
-                            if scenario == 'missing_cognify':
-                                cognify.return_value = {}
-                            elif scenario == 'failed_cognify':
-                                cognify.return_value = {self.dataset: PipelineRunErrored(**graph_run)}
-                            release.set()
-                            with self.assertRaisesRegex(PolicyError, 'official_tool_graph_failed'):
-                                await self.backend.extract(request)
-                            if scenario in ('empty_add', 'failed_add'):
-                                cognify.assert_not_awaited()
-                            self.assertEqual(await TRACE_PERSIST_WATERMARK.read_count(manager, uid, sid), 0)
-                            continue
-
-                        task = asyncio.create_task(self.backend.extract(request))
-                        await asyncio.wait_for(entered.wait(), 3)
-                        if scenario == 'expired_during_build':
-                            clock += timedelta(seconds=601)
-                        late = await asyncio.wait_for(trace('replacement-c'), 3)
-                        same, replay = await asyncio.wait_for(asyncio.gather(
-                            capture('capture_qa', 'same-qa', {'question': 'new question', 'answer': 'new answer'}),
-                            capture('capture_qa', 'same-qa', {'question': 'new question', 'answer': 'new answer'}),
-                        ), 3)
-                        self.assertEqual(same['entry_id'], replay['entry_id'])
-                        self.assertEqual(len(await manager.get_session(user_id=uid, session_id=sid, formatted=False)), 1)
-                        self.assertFalse(task.done())
-                        if scenario == 'expired_during_build':
-                            last = await asyncio.wait_for(trace('replacement-d'), 3)
-                        elif scenario == 'append':
-                            deletion = asyncio.create_task(self.backend.delete_session_cache(
-                                SessionCacheDelete(scope=self.scope, session_id=sid)))
-                            document = asyncio.create_task(capture('document', 'new-document', 'outside graph'))
-                            await asyncio.sleep(0)
-                            erase.assert_not_awaited()
-                            self.assertFalse(deletion.done())
-                            self.assertFalse(document.done())
-                            add.assert_awaited_once()
-                        elif scenario == 'after_run_hook_failed':
-                            cognify.side_effect = AfterRunHookError([(self.dataset, 'dataset', 'compaction failed')])
-                        release.set()
-                        if scenario == 'expired_during_build':
-                            with self.assertRaisesRegex(PolicyError, 'official_tool_graph_unverified'):
-                                await task
-                            self.assertEqual(await session_trace_state(user, sid), ([late, last], 0))
-                        elif scenario == 'after_run_hook_failed':
-                            with self.assertRaises(AfterRunHookError):
-                                await task
-                            self.assertEqual(await session_trace_state(user, sid), ([a, b, late], 2))
-                        else:
-                            self.assertEqual(await task, {'touched_doc_ids': [sid],
-                                                          'pipeline_run_id': str(graph_run['pipeline_run_id'])})
-                            self.assertEqual(await TRACE_PERSIST_WATERMARK.read_count(manager, uid, sid), 2)
-                            self.assertEqual(await session_trace_state(user, sid), ([a, b, late], 2))
-                            await deletion
-                            erase.assert_awaited_once_with(sid, user=user)
-                            self.assertEqual((await document)['document_id'], 'added-data')
-                        self.assertEqual(add.await_count, 2 if document is not None else 1)
-                        text = add.await_args_list[0].args[0]
-                        self.assertIn('reviewed-a', text)
-                        self.assertIn('reviewed-b', text)
-                        self.assertNotIn('replacement', text)
-                        self.assertNotIn('new answer', text)
-                        cognify.assert_awaited_once_with(datasets=[self.dataset], user=user)
-                finally:
-                    for background in (task, deletion, document):
-                        if background is not None:
-                            if not background.done():
-                                background.cancel()
-                            await asyncio.gather(background, return_exceptions=True)
-                    await adapter.engine.dispose()
+    async def test_legacy_tool_graph_extraction_requires_gateway_journal(self):
+        for targets in (['reviewed'], []):
+            with self.subTest(targets=targets), patch('cognee.add') as add, patch('cognee.cognify') as cognify:
+                request = Extract(scope=self.scope, mode='tool_graph', session_ids=targets)
+                with self.assertRaisesRegex(PolicyError, 'tool_graph_journal_required'):
+                    await self.backend.extract(request)
+                add.assert_not_awaited()
+                cognify.assert_not_awaited()
 
     async def test_preview_tool_graph_uses_only_pending_sessions_in_dataset(self):
         from engines.cognee.tool_graph import trace_prefix

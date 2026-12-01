@@ -1305,6 +1305,7 @@ func (e *toolGraphTestEngine) PreviewToolGraph(_ context.Context, req engine.Too
 
 func (e *toolGraphTestEngine) Extract(ctx context.Context, req engine.ExtractRequest) (engine.ExtractResult, error) {
 	if e.extractGate != nil {
+		e.extractDone <- req
 		select {
 		case <-e.extractGate:
 		case <-ctx.Done():
@@ -1465,10 +1466,16 @@ func TestToolGraphSettingsPreviewStartCancelAndGraphColorMaps(t *testing.T) {
 	prev2 := decodeResponse[map[string]any](t, manage(t, s, http.MethodGet, "/v1/projects/p/tool-graph/preview", "", http.StatusOK))
 	tok2 := prev2["review_token"].(string)
 	manage(t, s, http.MethodPost, "/v1/projects/p/tool-graph", `{"operation_id":"op-cancel","review_token":"`+tok2+`"}`, http.StatusOK)
-	cancelled := decodeResponse[map[string]any](t, manage(t, s, http.MethodDelete, "/v1/projects/p/tool-graph/op-cancel", "", http.StatusOK))
-	if cancelled["status"] != "cancelled" || !strings.EqualFold(cancelled["operation_id"].(string), "op-cancel") {
-		t.Fatalf("expected cancelled job, got %+v", cancelled)
+	select {
+	case <-eng.extractDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for legacy extraction")
 	}
+	cancelled := decodeResponse[map[string]any](t, manage(t, s, http.MethodDelete, "/v1/projects/p/tool-graph/op-cancel", "", http.StatusOK))
+	if cancelled["status"] != "stopping" || !strings.EqualFold(cancelled["operation_id"].(string), "op-cancel") {
+		t.Fatalf("expected stopping job, got %+v", cancelled)
+	}
+	awaitToolGraphStatus(t, store, "op-cancel", "result_unknown")
 	close(eng.extractGate)
 
 	// A project ID reused for a different dataset cannot reuse either the old job or the old preview.

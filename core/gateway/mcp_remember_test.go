@@ -928,6 +928,12 @@ func TestMCPRememberUncoveredDocumentStaysUnconfirmedAcrossReplay(t *testing.T) 
 }
 
 func TestImmediateExtractionKeepsPartialBatchOutcomesSeparate(t *testing.T) {
+	t.Run("complete transport", func(t *testing.T) { testImmediateExtractionBatchCoverage(t, nil, false) })
+	t.Run("partial receipt with error", func(t *testing.T) { testImmediateExtractionBatchCoverage(t, context.Canceled, false) })
+	t.Run("complete receipt with error", func(t *testing.T) { testImmediateExtractionBatchCoverage(t, context.Canceled, true) })
+}
+
+func testImmediateExtractionBatchCoverage(t *testing.T, extractErr error, coverAll bool) {
 	ctx := context.Background()
 	_, store, _ := testServer(t, nil)
 	items := make([]domain.CaptureInboxItem, 0, 2)
@@ -944,18 +950,49 @@ func TestImmediateExtractionKeepsPartialBatchOutcomesSeparate(t *testing.T) {
 	}
 	eng := &mcpFastPathEngine{fakeEngine: newFakeEngine()}
 	var extracts int
-	eng.extractFn = func(context.Context, engine.ExtractRequest) (engine.ExtractResult, error) {
+	eng.extractFn = func(_ context.Context, req engine.ExtractRequest) (engine.ExtractResult, error) {
 		extracts++
-		return engine.ExtractResult{OK: true, CoveredEntryIDs: []string{"entry-qa-covered"}}, nil
+		must(t, req.OnDispatched())
+		covered := []string{"entry-qa-covered"}
+		if coverAll {
+			covered = append(covered, "entry-qa-uncovered")
+		}
+		return engine.ExtractResult{OK: true, CoveredEntryIDs: covered, PipelineRunID: "run-a"}, extractErr
 	}
 	req := engine.ExtractRequest{Mode: engine.ExtractModeSessions}
-	confirmed, err := runImmediateCaptureExtraction(ctx, store, eng, items, req, false)
-	must(t, err)
+	confirmed, err := runImmediateCaptureExtraction(ctx, store, eng, items, req, coverAll)
+	if coverAll {
+		must(t, err)
+		if len(confirmed) != len(items) || extracts != 1 {
+			t.Fatalf("full receipt = %+v after %d calls", confirmed, extracts)
+		}
+		for _, item := range confirmed {
+			must(t, store.MarkInboxSucceeded(ctx, item.ID))
+		}
+		publish, err := store.GetCatalogPublishState(ctx, "ds")
+		must(t, err)
+		if publish.Status != "pending" {
+			t.Fatalf("full receipt lost catalog publication: %+v", publish)
+		}
+		return
+	}
+	if extractErr == nil {
+		must(t, err)
+	} else if !errors.Is(err, errExtractionResultUnconfirmed) || !errors.Is(err, extractErr) {
+		t.Fatalf("dispatched cancellation = %v", err)
+	}
 	if len(confirmed) != 1 || confirmed[0].ID != items[0].ID {
 		t.Fatalf("confirmed = %+v", confirmed)
 	}
-	must(t, store.MarkInboxSucceeded(ctx, confirmed[0].ID))
-	status, err := store.GetInboxItem(ctx, items[1].ID)
+	if extractErr == nil {
+		must(t, store.MarkInboxSucceeded(ctx, confirmed[0].ID))
+	}
+	status, err := store.GetInboxItem(ctx, confirmed[0].ID)
+	must(t, err)
+	if status.Status != "succeeded" {
+		t.Fatalf("covered member = %+v", status)
+	}
+	status, err = store.GetInboxItem(ctx, items[1].ID)
 	must(t, err)
 	if status.Status != "unconfirmed" {
 		t.Fatalf("uncovered member = %+v", status)

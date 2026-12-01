@@ -286,9 +286,11 @@ type GraphPayload struct {
 }
 
 type ToolGraphPreviewRequest struct {
-	Scope         Scope                     `json:"scope"`
-	SessionIDs    []string                  `json:"session_ids"`
-	ReviewedScope []ToolGraphSessionPreview `json:"reviewed_scope,omitempty"`
+	Scope            Scope                     `json:"scope"`
+	SessionIDs       []string                  `json:"session_ids"`
+	ReviewedScope    []ToolGraphSessionPreview `json:"reviewed_scope,omitempty"`
+	RequireSources   bool                      `json:"require_sources,omitempty"`
+	ExpectedEntryIDs []string                  `json:"expected_entry_ids,omitempty"`
 }
 
 type ToolGraphSessionPreview struct {
@@ -305,6 +307,7 @@ type ToolGraphPreviewResult struct {
 	ToolSteps       int                       `json:"tool_steps"`
 	Sessions        []ToolGraphSessionPreview `json:"sessions"`
 	CoveredReviewed []ToolGraphSessionPreview `json:"covered_reviewed,omitempty"`
+	EntryCoverage   map[string]bool           `json:"entry_coverage,omitempty"`
 }
 
 // ToolGraphPreviewer is an optional MemoryEngine capability for reading pending
@@ -316,4 +319,50 @@ type ToolGraphPreviewer interface {
 func AsToolGraphPreviewer(e MemoryEngine) (ToolGraphPreviewer, bool) {
 	p, ok := e.(ToolGraphPreviewer)
 	return p, ok
+}
+
+// ToolGraphBatch is the durable intent for one bounded section of a reviewed trace.
+// A document ID is explicitly pinned by the engine before staging.
+type ToolGraphBatch struct {
+	SessionID     string `json:"session_id"`
+	Start         int    `json:"start"`
+	Offset        int    `json:"offset"`
+	End           int    `json:"end"`
+	NextOffset    int    `json:"next_offset"`
+	Prefix        string `json:"prefix"`
+	DocumentID    string `json:"document_id"`
+	ContentSHA256 string `json:"content_sha256"`
+	ContentMD5    string `json:"content_md5"`
+}
+
+type ToolGraphBatchRequest struct {
+	Scope               Scope                   `json:"scope"`
+	Action              string                  `json:"action"`
+	OperationID         string                  `json:"operation_id"`
+	Token               string                  `json:"token"`
+	Review              ToolGraphSessionPreview `json:"review"`
+	Offset              int                     `json:"offset"`
+	Start               int                     `json:"start"`
+	Batch               *ToolGraphBatch         `json:"batch,omitempty"`
+	ExpectedModelDigest string                  `json:"expected_model_digest,omitempty"`
+	OutputLanguage      string                  `json:"output_language,omitempty"`
+	Text                string                  `json:"-"`
+	NodeSet             []string                `json:"-"`
+}
+
+type ToolGraphBatchResult struct {
+	Token              string          `json:"token"`
+	DatasetID          string          `json:"dataset_id"`
+	Batch              *ToolGraphBatch `json:"batch"`
+	Outcome            string          `json:"outcome"`
+	DocumentID         string          `json:"document_id"`
+	WatermarkConfirmed bool            `json:"watermark_confirmed"`
+	PipelineRunID      string          `json:"pipeline_run_id"`
+	CleanupReceipt     json.RawMessage `json:"cleanup_receipt"`
+	Text               string          `json:"-"`
+	NodeSet            []string        `json:"-"`
+}
+
+type ToolGraphBatchEngine interface {
+	ToolGraphBatch(context.Context, ToolGraphBatchRequest) (ToolGraphBatchResult, error)
 }

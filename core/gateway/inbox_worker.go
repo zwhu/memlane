@@ -568,7 +568,7 @@ func (w *InboxWorker) sessionNeedsConsolidation(ctx context.Context, datasetID, 
 func (w *InboxWorker) flushSession(ctx context.Context, job domain.SessionFlushJob) (engine.ExtractResult, time.Duration, error) {
 	model, err := w.expectedDigest(ctx)
 	if err != nil {
-		return engine.ExtractResult{}, 0, err
+		return engine.ExtractResult{}, 0, extractionBeforeRequest(err)
 	}
 	request := engine.ExtractRequest{
 		Scope:               engine.Scope{DatasetID: job.DatasetID},
@@ -578,11 +578,12 @@ func (w *InboxWorker) flushSession(ctx context.Context, job domain.SessionFlushJ
 		Mode:                engine.ExtractModeSessions,
 	}
 	start := w.clock()
-	result, err := runCaptureExtraction(ctx, w.cfg.Store, w.cfg.Engine, job, request)
+	result, err := runCaptureExtraction(ctx, w.cfg.Store, w.cfg.Engine, job, request, w.server)
 	return result, w.clock().Sub(start), err
 }
 
 var errExtractionResultUnconfirmed = errors.New("extraction result unconfirmed")
+var errExtractionNotStarted = errors.New("extraction request not started")
 var errArchiveDeliveryUnconfirmed = errors.New("capture delivery result unconfirmed")
 
 func authorizeArchivedExtraction(ctx context.Context, store *domain.Store, job domain.SessionFlushJob) error {
@@ -612,12 +613,15 @@ func authorizeArchivedExtraction(ctx context.Context, store *domain.Store, job d
 	return nil
 }
 
-func runCaptureExtraction(ctx context.Context, store *domain.Store, runner engine.MemoryEngine, job domain.SessionFlushJob, req engine.ExtractRequest) (engine.ExtractResult, error) {
+func runCaptureExtraction(ctx context.Context, store *domain.Store, runner engine.MemoryEngine, job domain.SessionFlushJob, req engine.ExtractRequest, coordinator ...*Server) (engine.ExtractResult, error) {
+	if err := guardToolGraphCleanup(ctx, store, req.Scope.DatasetID); err != nil {
+		return engine.ExtractResult{}, extractionBeforeRequest(err)
+	}
 	if err := authorizeArchivedExtraction(ctx, store, job); err != nil {
-		return engine.ExtractResult{}, err
+		return engine.ExtractResult{}, extractionBeforeRequest(err)
 	}
 	if err := store.BeginSessionExtractionRequest(ctx, job); err != nil {
-		return engine.ExtractResult{}, err
+		return engine.ExtractResult{}, extractionBeforeRequest(err)
 	}
 	if req.Mode == engine.ExtractModeSessions {
 		req.ExpectedEntryIDs = job.EntryIDs
@@ -635,6 +639,14 @@ func runCaptureExtraction(ctx context.Context, store *domain.Store, runner engin
 		defer cancel()
 		return store.MarkSessionExtractionDispatched(finish, job)
 	}
+	if req.Mode == engine.ExtractModeToolGraph {
+		if batched, ok := runner.(engine.ToolGraphBatchEngine); ok {
+			if len(coordinator) == 0 || coordinator[0] == nil {
+				return engine.ExtractResult{}, engine.ErrUnavailable
+			}
+			return coordinator[0].runQueuedToolGraph(ctx, job.ProjectID, req, batched)
+		}
+	}
 	result, err := runner.Extract(ctx, req)
 	if err == nil && result.OK && req.Mode == engine.ExtractModeSessions {
 		for _, id := range job.ToolEvidenceIDs {
@@ -650,7 +662,14 @@ func runCaptureExtraction(ctx context.Context, store *domain.Store, runner engin
 	return result, err
 }
 
-func runImmediateCaptureExtraction(ctx context.Context, store *domain.Store, runner engine.MemoryEngine, items []domain.CaptureInboxItem, req engine.ExtractRequest, publish bool) ([]domain.CaptureInboxItem, error) {
+func extractionBeforeRequest(err error) error {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return errors.Join(errExtractionNotStarted, err)
+	}
+	return err
+}
+
+func runImmediateCaptureExtraction(ctx context.Context, store *domain.Store, runner engine.MemoryEngine, items []domain.CaptureInboxItem, req engine.ExtractRequest, publish bool, coordinator ...*Server) ([]domain.CaptureInboxItem, error) {
 	job, err := store.ClaimMessageExtraction(ctx, items)
 	if errors.Is(err, domain.ErrNotFound) {
 		return confirmedImmediateMembers(ctx, store, items)
@@ -658,32 +677,54 @@ func runImmediateCaptureExtraction(ctx context.Context, store *domain.Store, run
 	if err != nil {
 		return nil, err
 	}
-	result, err := runCaptureExtraction(ctx, store, runner, job, req)
-	state, message := "succeeded", ""
-	switch {
-	case isRetryableEnginePause(err):
-		state, message = "queued", sanitizeError(err)
-	case extractionTransportUnconfirmed(err):
-		state, message = "unknown", sanitizeError(err)
-	case err != nil:
-		state, message = "failed", sanitizeError(err)
-	case !result.OK:
-		state, message = "failed", "engine did not complete extraction"
+	historicalTrace := req.Mode == engine.ExtractModeToolGraph && items[0].Kind == string(engine.IngestKindCaptureTrace)
+	var result engine.ExtractResult
+	if historicalTrace {
+		req.ExpectedEntryIDs = job.EntryIDs
 	}
-	covered := result.CoveredEntryIDs
-	if req.Mode == engine.ExtractModeDocuments {
+	if historicalTrace && len(req.ExpectedEntryIDs) != job.PendingQACount {
+		err = toolGraphTraceCoverageError()
+	} else {
+		result, err = runCaptureExtraction(ctx, store, runner, job, req, coordinator...)
+	}
+	if isToolGraphCleanupPending(err) {
+		finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		return nil, errors.Join(err, store.DeferToolGraphBlockedExtraction(finish, job))
+	}
+	if historicalTrace && err == nil && result.OK {
+		if len(req.ExpectedEntryIDs) == 0 || slices.ContainsFunc(req.ExpectedEntryIDs, func(id string) bool {
+			return !slices.Contains(result.CoveredEntryIDs, id)
+		}) {
+			err = toolGraphTraceCoverageError()
+		}
+	}
+	var covered []string
+	if result.OK {
+		covered = result.CoveredEntryIDs
+	}
+	if err == nil && result.OK && req.Mode == engine.ExtractModeDocuments {
 		covered = result.TouchedDocIDs
-	} else if req.Mode == engine.ExtractModeToolGraph || req.Mode == engine.ExtractModeConflictReview {
+	} else if err == nil && result.OK && (req.Mode == engine.ExtractModeConflictReview || req.Mode == engine.ExtractModeToolGraph && !historicalTrace) {
 		covered = job.EntryIDs
 	}
+	state, message := extractionCompletion(result, err, covered)
 	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	if persistErr := store.CompleteExtractionWithCatalog(finish, job, state, message, result.PipelineRunID, covered, publish); persistErr != nil {
+	allConfirmed, persistErr := store.CompleteExtractionWithCatalog(finish, job, state, message, result.PipelineRunID, covered, publish)
+	if persistErr != nil {
 		return nil, errors.Join(err, persistErr)
 	}
-	if state == "unknown" || state == "succeeded" {
+	if state == "unknown" {
 		confirmed, resultErr := confirmedImmediateMembers(finish, store, items)
-		return confirmed, errors.Join(resultErr, err)
+		if allConfirmed && len(confirmed) == len(items) && resultErr == nil {
+			return confirmed, nil
+		}
+		return confirmed, errors.Join(errExtractionResultUnconfirmed, resultErr, err)
+	}
+	if state == "succeeded" {
+		confirmed, resultErr := confirmedImmediateMembers(finish, store, items)
+		return confirmed, resultErr
 	}
 	if err == nil {
 		err = errors.New(message)
@@ -910,6 +951,12 @@ func (w *InboxWorker) ProcessOnce(ctx context.Context) (bool, error) {
 		return false, heavyGateErr
 	}
 
+	cleanupDatasets, cleanupErr := w.cfg.Store.ToolGraphCleanupDatasets(ctx)
+	if cleanupErr != nil {
+		w.claimMu.Unlock()
+		return false, cleanupErr
+	}
+	excluded = mergeDatasetSets(excluded, cleanupDatasets)
 	flushExcluded := mergeDatasetSets(excluded, w.coolingDatasetsSnapshot())
 	var flushPreferred []string
 	if len(w.preferFlush) > 0 {
@@ -985,6 +1032,24 @@ func (w *InboxWorker) ProcessOnce(ctx context.Context) (bool, error) {
 		w.claimMu.Unlock()
 		return false, flushErr
 	}
+	// Use remaining capacity for raw capture on a cleanup-blocked dataset
+	// after ordinary work on other datasets had a chance to run.
+	if !w.inIngestBackoff() && len(cleanupDatasets) > 0 {
+		activeIngest := w.activeIngestDatasetsSnapshot()
+		eligible := slices.DeleteFunc(slices.Clone(cleanupDatasets), func(ds string) bool {
+			return slices.Contains(activeIngest, ds)
+		})
+		if len(eligible) > 0 {
+			fastItem, fastErr := w.cfg.Store.ClaimNextFastInboxItemInDatasets(ctx, eligible, allowDeferredQA)
+			if fastErr == nil {
+				return runFastItem(fastItem)
+			}
+			if !errors.Is(fastErr, domain.ErrNotFound) {
+				w.claimMu.Unlock()
+				return false, fastErr
+			}
+		}
+	}
 	if w.heavySlotsAvailableLocked() && !w.inExtractBackoff() && !w.isStopping() {
 		candidates := w.eligibleConflictReviewCandidates(now)
 		if len(candidates) > 0 {
@@ -995,6 +1060,9 @@ func (w *InboxWorker) ProcessOnce(ctx context.Context) (bool, error) {
 			}
 			if !hasRegular {
 				for _, candDS := range candidates {
+					if slices.Contains(cleanupDatasets, candDS) {
+						continue
+					}
 					managed, mgErr := w.isManagedProjectDataset(ctx, candDS)
 					if mgErr != nil {
 						w.claimMu.Unlock()
@@ -1244,6 +1312,10 @@ func (w *InboxWorker) runConflictReview(ctx context.Context, datasetID string, d
 		w.dropConflictReview(datasetID)
 		return false, nil
 	}
+	if err := guardToolGraphCleanup(ctx, w.cfg.Store, datasetID); err != nil {
+		w.advanceConflictReviewBackoff(datasetID)
+		return false, nil
+	}
 	started := w.clock()
 	extracted, err := w.cfg.Engine.Extract(ctx, engine.ExtractRequest{
 		Scope:               engine.Scope{DatasetID: datasetID},
@@ -1377,6 +1449,9 @@ func (w *InboxWorker) finishInboxItem(ctx context.Context, item domain.CaptureIn
 		}
 		return true, nil
 	}
+	if isToolGraphCleanupPending(err) {
+		return false, w.cfg.Store.DeferToolGraphBlockedInboxItem(finish, item.ID)
+	}
 	if errors.Is(err, errExtractionPausedModelUnverified) || (errors.Is(err, context.Canceled) && w.isStopping()) {
 		if requeueErr := w.cfg.Store.RequeueInboxItem(finish, item.ID); requeueErr != nil {
 			return true, requeueErr
@@ -1429,6 +1504,15 @@ func (w *InboxWorker) finishCoalescedSessionQABatch(ctx context.Context, batch [
 		}
 		return combined != nil, combined
 	}
+	deferBlocked := func(items []domain.CaptureInboxItem) (bool, error) {
+		finish, cancel := newFinish()
+		defer cancel()
+		var combined error
+		for _, it := range items {
+			combined = errors.Join(combined, w.cfg.Store.DeferToolGraphBlockedInboxItem(finish, it.ID))
+		}
+		return false, combined
+	}
 	markFailedOne := func(id, reason string) {
 		finish, cancel := newFinish()
 		defer cancel()
@@ -1447,6 +1531,9 @@ func (w *InboxWorker) finishCoalescedSessionQABatch(ctx context.Context, batch [
 			continue
 		}
 		if _, err := w.ingestInboxItem(ctx, it, payload, false); err != nil {
+			if isToolGraphCleanupPending(err) {
+				return deferBlocked(append(ingested, batch[i:]...))
+			}
 			if errors.Is(err, errExtractionPausedModelUnverified) || (errors.Is(err, context.Canceled) && w.isStopping()) {
 				return requeueAll(append(ingested, batch[i:]...))
 			}
@@ -1490,6 +1577,9 @@ func (w *InboxWorker) finishCoalescedSessionQABatch(ctx context.Context, batch [
 		return true, nil
 	}
 	if err != nil {
+		if isToolGraphCleanupPending(err) {
+			return deferBlocked(ingested)
+		}
 		if isRetryableEnginePause(err) {
 			w.advanceExtractBackoff()
 			log.Printf("gateway inbox batch dataset=%s session=%s batch_size=%d status=requeued extract_ms=%d total_ms=%d",
@@ -1571,22 +1661,23 @@ func (w *InboxWorker) finishSessionFlushJob(ctx context.Context, job domain.Sess
 	extracted, elapsed, err := w.flushSession(ctx, job)
 	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	if err != nil {
-		result := "failed"
-		switch {
-		case errors.Is(err, errExtractionPausedModelUnverified) || isRetryableEnginePause(err):
-			w.advanceExtractBackoff()
-			result = "queued"
-		case extractionTransportUnconfirmed(err):
-			result = "unknown"
-		}
-		return result != "queued", w.cfg.Store.CompleteSessionExtraction(finish, job, result, sanitizeError(err), "", nil)
+	if isToolGraphCleanupPending(err) {
+		return false, w.cfg.Store.DeferToolGraphBlockedExtraction(finish, job)
 	}
-	if !extracted.OK {
-		return true, w.cfg.Store.CompleteSessionExtraction(finish, job, "failed", "engine did not complete session extraction", "", nil)
+	var covered []string
+	if extracted.OK {
+		covered = extracted.CoveredEntryIDs
 	}
-	if err := w.cfg.Store.CompleteExtractionWithCatalog(finish, job, "succeeded", "", extracted.PipelineRunID, extracted.CoveredEntryIDs, w.cfg.Projector != nil); err != nil {
-		return true, err
+	result, message := extractionCompletion(extracted, err, covered)
+	if result == "queued" {
+		w.advanceExtractBackoff()
+	}
+	allConfirmed, persistErr := w.cfg.Store.CompleteExtractionWithCatalog(finish, job, result, message, extracted.PipelineRunID, covered, w.cfg.Projector != nil)
+	if persistErr != nil {
+		return true, persistErr
+	}
+	if result != "succeeded" && !allConfirmed {
+		return result != "queued", nil
 	}
 	w.resetExtractBackoff()
 	w.recordDatasetExtract(job.DatasetID, elapsed)
@@ -1598,6 +1689,25 @@ func (w *InboxWorker) finishSessionFlushJob(ctx context.Context, job domain.Sess
 		return true, w.cfg.Store.FinishCatalogPublishAttempt(finish, job.DatasetID, job.ProjectID, "failed", sanitizeError(err), catalogAttemptFromError(err))
 	}
 	return true, nil
+}
+
+func extractionCompletion(result engine.ExtractResult, err error, covered []string) (state, message string) {
+	switch {
+	case err == nil && result.OK:
+		return "succeeded", ""
+	case errors.Is(err, errExtractionNotStarted):
+		return "queued", ""
+	case err != nil && (extractionTransportUnconfirmed(err) || len(covered) > 0):
+		return "unknown", sanitizeError(err)
+	case errors.Is(err, errExtractionPausedModelUnverified) || isRetryableEnginePause(err):
+		return "queued", sanitizeError(err)
+	case err != nil:
+		return "failed", sanitizeError(err)
+	case len(covered) > 0:
+		return "unknown", "engine coverage unconfirmed"
+	default:
+		return "failed", "engine did not complete extraction"
+	}
 }
 
 func extractionTransportUnconfirmed(err error) bool {
@@ -1694,6 +1804,9 @@ func (w *InboxWorker) ingestInboxItem(ctx context.Context, item domain.CaptureIn
 	result, err := w.cfg.Engine.Ingest(ctx, engine.IngestRequest{Scope: scope, Kind: engine.IngestKind(item.Kind),
 		IdempotencyKey: key, Content: payload.Content, SourceMeta: payload.SourceMeta})
 	if err != nil {
+		if isToolGraphCleanupPending(err) {
+			return "", err
+		}
 		if isRetryableEnginePause(err) {
 			if fastLane {
 				w.advanceIngestBackoff()
@@ -1792,9 +1905,12 @@ func (w *InboxWorker) process(ctx context.Context, item domain.CaptureInboxItem,
 			extractReq.Mode = engine.ExtractModeConflictReview
 		}
 		extractStart := w.clock()
-		_, err = runImmediateCaptureExtraction(ctx, w.cfg.Store, w.cfg.Engine, []domain.CaptureInboxItem{item}, extractReq, w.cfg.Projector != nil)
+		_, err = runImmediateCaptureExtraction(ctx, w.cfg.Store, w.cfg.Engine, []domain.CaptureInboxItem{item}, extractReq, w.cfg.Projector != nil, w.server)
 		extractDur := w.clock().Sub(extractStart)
 		if err != nil {
+			if isToolGraphCleanupPending(err) {
+				return 0, err
+			}
 			if isRetryableEnginePause(err) {
 				w.advanceExtractBackoff()
 				return 0, fmt.Errorf("%w: %v", errExtractionPausedModelUnverified, err)
@@ -1861,6 +1977,9 @@ func isRetryableModelConflict(err error) bool {
 func isRetryableEnginePause(err error) bool {
 	if err == nil {
 		return false
+	}
+	if errors.Is(err, errExtractionNotStarted) {
+		return true
 	}
 	// A dispatched extraction with no confirmed result goes through read-only reconciliation.
 	if errors.Is(err, errExtractionResultUnconfirmed) || errors.Is(err, context.DeadlineExceeded) {
@@ -1969,6 +2088,7 @@ func (w *InboxWorker) reconcileUnknownExtractions(ctx context.Context, projectID
 	reader, ok := w.cfg.Engine.(interface {
 		ConfirmSessionEntryCoverage(context.Context, engine.ExtractRequest) ([]string, error)
 	})
+	previewer, canPreview := engine.AsToolGraphPreviewer(w.cfg.Engine)
 	items, err := w.cfg.Store.ListUnknownSessionExtractions(ctx, projectID)
 	if err != nil {
 		return nil, err
@@ -1978,7 +2098,20 @@ func (w *InboxWorker) reconcileUnknownExtractions(ctx context.Context, projectID
 	var resultErr error
 	for _, item := range items {
 		covered := false
-		if item.EntryID != "" {
+		if item.EntryID != "" && item.Kind == string(engine.IngestKindCaptureTrace) && item.Mode == string(captureExtractToolGraph) {
+			if !canPreview {
+				continue
+			}
+			proof, err := previewer.PreviewToolGraph(ctx, engine.ToolGraphPreviewRequest{
+				Scope: engine.Scope{DatasetID: item.DatasetID, UserID: item.UserID}, SessionIDs: []string{item.SessionID},
+				ExpectedEntryIDs: []string{item.EntryID}, RequireSources: true,
+			})
+			if err != nil {
+				resultErr = errors.Join(resultErr, fmt.Errorf("%w: %w", errRetryEngine, err))
+				continue
+			}
+			covered = proof.OK && proof.EntryCoverage[item.EntryID]
+		} else if item.EntryID != "" {
 			if !ok {
 				continue
 			}

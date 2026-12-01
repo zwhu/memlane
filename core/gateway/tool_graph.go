@@ -48,10 +48,14 @@ func graphJobView(job domain.ToolGraphJob) toolGraphJobView {
 }
 
 type toolGraphJobPayload struct {
-	ProjectID  string                           `json:"project_id"`
-	SessionIDs []string                         `json:"session_ids,omitempty"`
-	ToolSteps  int                              `json:"tool_steps,omitempty"`
-	Scope      []engine.ToolGraphSessionPreview `json:"scope,omitempty"`
+	ProjectID     string                           `json:"project_id"`
+	SessionIDs    []string                         `json:"session_ids,omitempty"`
+	ToolSteps     int                              `json:"tool_steps,omitempty"`
+	Scope         []engine.ToolGraphSessionPreview `json:"scope,omitempty"`
+	Batched       bool                             `json:"batched,omitempty"`
+	CurrentBatch  *engine.ToolGraphBatchRequest    `json:"current_batch,omitempty"`
+	BatchReceipts []toolGraphBatchReceipt          `json:"batch_receipts,omitempty"`
+	StopOutcome   string                           `json:"stop_outcome,omitempty"`
 }
 
 type toolGraphPreviewPlan struct {
@@ -67,9 +71,32 @@ type toolGraphPreviewPlan struct {
 }
 
 type toolGraphCoordinator struct {
-	mu       sync.Mutex
-	previews map[string]toolGraphPreviewPlan
-	cancels  map[string]context.CancelFunc
+	mu           sync.Mutex
+	previews     map[string]toolGraphPreviewPlan
+	cancels      map[string]context.CancelFunc
+	dispatchMu   sync.Mutex
+	dispatch     context.Context
+	stopDispatch context.CancelFunc
+}
+
+func (g *toolGraphCoordinator) resetDispatch() {
+	g.dispatchMu.Lock()
+	defer g.dispatchMu.Unlock()
+	if g.dispatch == nil || g.dispatch.Err() != nil {
+		g.dispatch, g.stopDispatch = context.WithCancel(context.Background())
+	}
+}
+
+func (g *toolGraphCoordinator) dispatchContext() context.Context {
+	g.dispatchMu.Lock()
+	defer g.dispatchMu.Unlock()
+	return g.dispatch
+}
+
+func (g *toolGraphCoordinator) stop() {
+	g.dispatchMu.Lock()
+	defer g.dispatchMu.Unlock()
+	g.stopDispatch()
 }
 
 const (
@@ -127,6 +154,11 @@ func (s *Server) reconcileStaleToolGraphJobs(ctx context.Context) {
 	for _, job := range jobs {
 		switch job.Status {
 		case "queued", "running", "stopping":
+			var payload toolGraphJobPayload
+			if json.Unmarshal([]byte(job.PayloadJSON), &payload) == nil && payload.Batched {
+				_ = s.finishToolGraphBatch(ctx, job.OperationID, errors.New("tool_graph_interrupted"))
+				continue
+			}
 			job.Status = "result_unknown"
 			job.EndedAt = now
 			_ = s.cfg.Store.UpsertToolGraphJob(ctx, job)
@@ -393,9 +425,12 @@ func (s *Server) previewToolGraph(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		job.Status, job.ErrorCode, job.EndedAt = "completed", "", toolGraphNowUTC()
-		if err := s.cfg.Store.UpsertToolGraphJob(ctx, *job); err != nil {
+		if err := s.cfg.Store.SaveToolGraphJob(ctx, *job, s.cfg.Projector != nil); err != nil {
 			writeDomainError(w, err)
 			return
+		}
+		if s.inbox != nil {
+			s.inbox.Notify()
 		}
 	}
 	pendingSessions := make([]string, 0, len(previewRes.Sessions))
@@ -467,6 +502,11 @@ func (s *Server) startToolGraph(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, err)
 		return
 	}
+	dispatchCtx := s.toolGraph.dispatchContext()
+	if dispatchCtx.Err() != nil {
+		writeError(w, http.StatusServiceUnavailable, "tool_graph_stopping", "服务正在停止，请稍后重试")
+		return
+	}
 
 	plan, ok := s.toolGraph.previews[proj.ID]
 	if !ok || plan.ProjectID != proj.ID || plan.DatasetID != proj.DatasetID || plan.ReviewToken != reviewToken || time.Since(plan.CreatedAt) > toolGraphPreviewTTL {
@@ -502,9 +542,15 @@ func (s *Server) startToolGraph(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "generation_not_configured", "尚未配置可用的记忆提炼模型")
 		return
 	}
+	if dispatchCtx.Err() != nil {
+		writeError(w, http.StatusServiceUnavailable, "tool_graph_stopping", "服务正在停止，请稍后重试")
+		return
+	}
 
 	now := toolGraphNowUTC()
+	runner, batched := s.cfg.Engine.(engine.ToolGraphBatchEngine)
 	payloadRaw, _ := json.Marshal(toolGraphJobPayload{
+		Batched:    batched,
 		ProjectID:  proj.ID,
 		SessionIDs: plan.SessionIDs,
 		ToolSteps:  plan.ToolSteps,
@@ -524,55 +570,74 @@ func (s *Server) startToolGraph(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, err)
 		return
 	}
-	jobCtx, cancel := context.WithTimeout(context.Background(), toolGraphMaxActiveJobTTL)
+	jobCtx, cancel := context.WithTimeout(dispatchCtx, toolGraphMaxActiveJobTTL)
 	if s.toolGraph.cancels == nil {
 		s.toolGraph.cancels = map[string]context.CancelFunc{}
 	}
 	s.toolGraph.cancels[opID] = cancel
 
-	go s.runToolGraphJob(jobCtx, cancel, job, plan, digest)
+	go s.runToolGraphJob(jobCtx, cancel, job, plan, digest, runner)
 	writeJSON(w, http.StatusOK, graphJobView(job))
 }
 
-func (s *Server) runToolGraphJob(ctx context.Context, cancel context.CancelFunc, job domain.ToolGraphJob, plan toolGraphPreviewPlan, digest string) {
+func (s *Server) runToolGraphJob(ctx context.Context, cancel context.CancelFunc, job domain.ToolGraphJob, plan toolGraphPreviewPlan, digest string, runner engine.ToolGraphBatchEngine) {
 	defer func() {
 		cancel()
 		s.toolGraph.mu.Lock()
 		delete(s.toolGraph.cancels, job.OperationID)
 		s.toolGraph.mu.Unlock()
+		if s.inbox != nil {
+			s.inbox.Notify()
+		}
 	}()
-	_, err := s.cfg.Engine.Extract(ctx, engine.ExtractRequest{
-		Scope:               engine.Scope{DatasetID: job.DatasetID},
-		SessionIDs:          plan.SessionIDs,
-		ToolGraphScope:      plan.Scope,
-		ExpectedModelDigest: digest,
-		OutputLanguage:      s.cfg.OutputLanguage,
-		Mode:                engine.ExtractModeToolGraph,
-	})
-	updateCtx, updateCancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer updateCancel()
-	current, getErr := s.cfg.Store.GetToolGraphJob(updateCtx, toolGraphJobScopeControl, job.OperationID)
-	if getErr != nil {
+	if runner != nil {
+		err := s.runBatchedToolGraph(ctx, job, plan, digest, runner)
+		finish, stop := context.WithTimeout(context.Background(), time.Minute)
+		defer stop()
+		if finishErr := s.finishToolGraphBatch(finish, job.OperationID, err); finishErr != nil {
+			return
+		}
+		if err != nil {
+			_ = s.cleanupToolGraphBatch(finish, job.OperationID, runner)
+		}
 		return
 	}
-	if current.Status == "cancelled" {
+	var result engine.ExtractResult
+	err := ctx.Err()
+	requestStarted := err == nil
+	if requestStarted {
+		result, err = s.cfg.Engine.Extract(ctx, engine.ExtractRequest{
+			Scope:               engine.Scope{DatasetID: job.DatasetID},
+			SessionIDs:          plan.SessionIDs,
+			ToolGraphScope:      plan.Scope,
+			ExpectedModelDigest: digest,
+			OutputLanguage:      s.cfg.OutputLanguage,
+			Mode:                engine.ExtractModeToolGraph,
+		})
+	}
+	updateCtx, updateCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer updateCancel()
+	s.toolGraph.mu.Lock()
+	defer s.toolGraph.mu.Unlock()
+	current, getErr := s.cfg.Store.GetToolGraphJob(updateCtx, toolGraphJobScopeControl, job.OperationID)
+	if getErr != nil || (current.Status != "running" && current.Status != "stopping") {
 		return
 	}
 	current.EndedAt = toolGraphNowUTC()
 	switch {
-	case err == nil:
+	case err == nil && result.OK:
 		current.Status = "completed"
 		current.ErrorCode = ""
-	case errors.Is(err, context.Canceled):
+	case !requestStarted && current.Status == "stopping":
 		current.Status = "cancelled"
 	default:
 		current.Status = "result_unknown"
-		current.ErrorCode = sanitizeError(err)
+		current.ErrorCode = "tool_graph_completion_unverified"
+		if err != nil {
+			current.ErrorCode = sanitizeError(err)
+		}
 	}
-	_ = s.cfg.Store.UpsertToolGraphJob(updateCtx, current)
-	if err == nil {
-		_, _ = s.SyncDatasetCatalog(updateCtx, job.DatasetID)
-	}
+	_ = s.cfg.Store.SaveToolGraphJob(updateCtx, current, current.Status == "completed" && s.cfg.Projector != nil)
 }
 
 func (s *Server) getToolGraphJob(w http.ResponseWriter, r *http.Request) {
@@ -605,6 +670,8 @@ func (s *Server) cancelToolGraphJob(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, err)
 		return
 	}
+	s.toolGraph.mu.Lock()
+	defer s.toolGraph.mu.Unlock()
 	job, err := s.cfg.Store.GetToolGraphJob(ctx, toolGraphJobScopeControl, opID)
 	if err != nil {
 		writeDomainError(w, err)
@@ -614,18 +681,19 @@ func (s *Server) cancelToolGraphJob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "tool_graph_job_not_found", "tool graph job not found")
 		return
 	}
-	s.toolGraph.mu.Lock()
-	cancel := s.toolGraph.cancels[opID]
-	s.toolGraph.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-	if job.Status == "queued" || job.Status == "running" || job.Status == "stopping" {
-		job.Status = "cancelled"
-		job.EndedAt = toolGraphNowUTC()
-		if err := s.cfg.Store.UpsertToolGraphJob(ctx, job); err != nil {
+	if job.Status == "queued" || job.Status == "running" {
+		var payload toolGraphJobPayload
+		if err := json.Unmarshal([]byte(job.PayloadJSON), &payload); err != nil {
 			writeDomainError(w, err)
 			return
+		}
+		job.Status, payload.StopOutcome = "stopping", "cancelled"
+		if err := s.persistToolGraphPayload(ctx, job, payload, false); err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		if cancel := s.toolGraph.cancels[opID]; cancel != nil {
+			cancel()
 		}
 	}
 	writeJSON(w, http.StatusOK, graphJobView(job))

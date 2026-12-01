@@ -18,7 +18,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from . import ENGINE_NAME, ENGINE_VERSION, PolicyError, cognee_adapter_rules, read_secret
 from .language_egress import scoped_output_language
-from .tool_graph import run_tool_graph_pipeline, session_in_dataset, session_trace_state, trace_prefix, trace_prefix_matches
+from .tool_graph import read_tool_graph_trace, advance_trace_watermark, session_in_dataset, session_trace_state, trace_prefix, trace_prefix_matches
 logger = logging.getLogger(__name__)
 _EXTRACT_PROGRESS = {}
 _SUPERSEDED_TAG_RE = re.compile(r'\[superseded(?:;|\])', re.IGNORECASE)
@@ -64,13 +64,20 @@ class Scope(BaseModel):
     dataset_id: str; user_id: str | None = None
 class SourceMeta(BaseModel):
     session_id: str | None = None; context_date: date | None = None; external_metadata: dict | None = None; node_set: list[str] | None = None
+    document_id: UUID | None = None; tool_graph_token: str = ''
 class Ingest(BaseModel):
     scope: Scope; kind: Literal['capture_qa', 'capture_trace', 'document']; idempotency_key: str | None = Field(default=None, max_length=256); content: str | dict; source_meta: SourceMeta = Field(default_factory=SourceMeta)
 class ToolGraphTraceScope(BaseModel):
     session_id: str; total: int = Field(ge=1); prefix: str; persisted: int = Field(default=0, ge=0)
 
+class ToolGraphBatch(BaseModel):
+    scope: Scope; action: Literal['prepare', 'check', 'observe', 'finish']; token: str
+    review: ToolGraphTraceScope; start: int = Field(default=0, ge=0); offset: int = Field(default=0, ge=0); document_id: UUID | None = None
+    cleanup: bool = False; content_md5: str = ''; content_sha256: str = ''
+
 class Extract(BaseModel):
     scope: Scope; mode: Literal['documents', 'sessions', 'tool_graph', 'conflict_review']; doc_ids: list[str] | None = None; session_ids: list[str] | None = None; expected_model_digest: str | None = None; output_language: str | None = None; expected_entry_ids: list[str] | None = None; attempt_id: str | None = None; tool_graph_scope: list[ToolGraphTraceScope] | None = None
+    tool_graph_token: str = ''
     @model_validator(mode='after')
     def _validate_targets(self):
         if self.mode == 'documents' and (self.doc_ids is None or self.session_ids is not None):
@@ -94,7 +101,7 @@ class SessionCacheDelete(BaseModel):
     scope: Scope; session_id: str = Field(min_length=1)
 
 class ToolGraphPreview(BaseModel):
-    scope: Scope; session_ids: list[str] = Field(default_factory=list); reviewed_scope: list[ToolGraphTraceScope] = Field(default_factory=list)
+    scope: Scope; session_ids: list[str] = Field(default_factory=list); reviewed_scope: list[ToolGraphTraceScope] = Field(default_factory=list); require_sources: bool = False; expected_entry_ids: list[str] = Field(default_factory=list)
 def _uuid(value):
     try:
         return UUID(value)
@@ -104,6 +111,7 @@ def _uuid(value):
 class CogneeBackend:
     def __init__(self):
         self._provision_lock, self._dataset_locks, self._session_locks = asyncio.Lock(), {}, {}
+        self._tool_graph_dirty, self._tool_graph_finished = {}, {}
 
     def _dataset_lock(self, dataset) -> asyncio.Lock:
         return self._dataset_locks.setdefault(str(dataset), asyncio.Lock())
@@ -225,7 +233,8 @@ class CogneeBackend:
         if payload.kind == 'document':
             body = content if isinstance(content, str) else _json(content)
             async with self._dataset_lock(dataset):
-                run = await add(DataItem(body, external_metadata=meta.external_metadata, literal_text=True, node_set=meta.node_set),
+                self._tool_graph_slot(dataset, meta.tool_graph_token)
+                run = await add(DataItem(body, data_id=meta.document_id, external_metadata=meta.external_metadata, literal_text=True, node_set=meta.node_set),
                                 dataset_id=dataset, user=user, run_in_background=False)
             if isinstance(run, PipelineRunErrored) or not getattr(run, 'data_ids', None):
                 raise PolicyError('official_document_ingest_unconfirmed', 503)
@@ -375,6 +384,7 @@ class CogneeBackend:
         if attempt := payload.attempt_id:
             _EXTRACT_PROGRESS[attempt] = 'engine_waiting'
         async with self._dataset_lock(dataset):
+            self._tool_graph_slot(dataset, payload.tool_graph_token)
             if attempt:
                 _EXTRACT_PROGRESS[attempt] = 'engine_started'
             yield
@@ -387,20 +397,58 @@ class CogneeBackend:
         missing.difference_update(entry for ids in traces.values() for entry in ids)
         return (qa, traces), missing
 
+    def _tool_graph_slot(self, dataset, token):
+        if (dataset, token) in self._tool_graph_finished:
+            raise PolicyError('tool_graph_batch_stopped', 409)
+        if (dirty := self._tool_graph_dirty.get(dataset)) and dirty != token:
+            raise PolicyError('tool_graph_cleanup_pending', 503)
+        if token:
+            self._tool_graph_dirty[dataset] = token
+
+    async def tool_graph_batch(self, payload):
+        from cognee.modules.data.methods.publish_updated_data import COGNIFY_PIPELINE_NAME
+        from cognee.modules.pipelines.models.DataItemStatus import is_data_item_completed
+        user, dataset = await self._dataset(payload.scope, 'write', allow_provision=False)
+        async with self._dataset_lock(dataset):
+            reply = {'token': payload.token, 'dataset_id': str(dataset)}
+            if payload.action == 'prepare':
+                self._tool_graph_slot(dataset, '')
+                return {**reply, **await read_tool_graph_trace(user, dataset, payload.review, payload.start, payload.offset)}
+            key = dataset, payload.token
+            if payload.action == 'observe' or (payload.action == 'finish' and key in self._tool_graph_finished):
+                return self._tool_graph_finished.get(key, reply)
+            self._tool_graph_slot(dataset, payload.token)
+            row = await self._find_data(user, dataset, str(payload.document_id)) if payload.document_id else None
+            completed = not payload.cleanup and payload.document_id is None
+            if row is not None:
+                metadata = row.external_metadata or {}
+                owns = metadata.get('memlane_tool_graph_owner') == payload.token
+                matches = (row.id, row.content_hash, metadata.get('memlane_tool_graph_sha256')) == (
+                    payload.document_id, payload.content_md5, payload.content_sha256)
+                if (owns or not payload.cleanup) and not matches:
+                    raise PolicyError('tool_graph_batch_identity_unverified', 409)
+                pipeline = (row.pipeline_status or {}).get(COGNIFY_PIPELINE_NAME) or {}
+                completed = matches and is_data_item_completed(pipeline.get(str(dataset)))
+                reply.update(document_id=str(row.id), completed=completed, owned=owns)
+                if payload.action == 'finish' and payload.cleanup and matches and owns and not completed:
+                    reply.update(await self.delete_item(payload.scope, str(payload.document_id)))
+            if payload.action != 'finish':
+                return reply
+            if not payload.cleanup and not completed:
+                raise PolicyError('tool_graph_extract_unconfirmed', 503)
+            reply['watermark_confirmed'] = bool(completed and payload.start and
+                                                await advance_trace_watermark(user, payload.review, self._session_lock))
+            self._tool_graph_finished[key] = reply
+            self._tool_graph_dirty.pop(dataset, None)
+            return reply
+
     async def extract(self, payload):
         from cognee import cognify, improve
         from cognee.modules.pipelines.models.PipelineRunInfo import get_errored_run_info
+        if payload.mode == 'tool_graph':
+            raise PolicyError('tool_graph_journal_required', 409)
         review = payload.mode == 'conflict_review'
         targets = list(dict.fromkeys((payload.doc_ids if payload.mode == 'documents' else payload.session_ids) or ()))
-        if payload.mode == 'tool_graph' and targets:
-            async with self._extract_slot(_uuid(payload.scope.dataset_id), payload):
-                user, dataset = await self._dataset(payload.scope, 'write', allow_provision=True)
-                scope = None if payload.tool_graph_scope is None else {
-                    item.session_id: (item.total, item.prefix, item.persisted) for item in payload.tool_graph_scope
-                }
-                if scope is not None and scope.keys() != set(targets):
-                    raise PolicyError('tool_graph_source_changed', 409)
-                return await run_tool_graph_pipeline(user, dataset, targets, scope, self._session_lock)
         user, dataset = await self._dataset(payload.scope, 'write', allow_provision=bool(targets and payload.mode == 'sessions'))
         if not targets and not review:
             return {'touched_doc_ids': [], 'pipeline_run_id': None}
@@ -464,7 +512,6 @@ class CogneeBackend:
                 return _empty_scope_result() if parsed is None else {'hits': parsed[0], 'entities': [], 'facts': [], 'conflicts': parsed[1], 'code_facts': [], 'degraded_to_chunks': False}
             if payload.mode in ('hybrid', 'graph'):
                 query_type = SearchType.HYBRID_COMPLETION if payload.mode == 'hybrid' else SearchType.GRAPH_COMPLETION
-                parser = _parse_hybrid_results if payload.mode == 'hybrid' else _parse_graph_results
                 search_kwargs = {'query_text': payload.query, 'query_type': query_type, 'user': user, 'dataset_ids': [dataset],
                                  'top_k': limit, 'node_name': node_sets, 'only_context': True, 'verbose': True, 'include_references': True}
                 if payload.mode == 'hybrid':
@@ -474,7 +521,7 @@ class CogneeBackend:
                 except NoDataError:
                     degraded = await search_chunks(user, dataset)
                     return _empty_scope_result() if degraded is None else {'hits': degraded[0], 'entities': [], 'facts': [], 'conflicts': degraded[1], 'code_facts': [], 'degraded_to_chunks': True}
-                hits, entities, facts, conflicts = parser(result, dataset, payload.filters.kind)
+                hits, entities, facts, conflicts = _parse_verbose_results(result, dataset, payload.filters.kind, graph_only=payload.mode == 'graph')
                 return {'hits': hits, 'entities': entities, 'facts': facts, 'conflicts': conflicts, 'code_facts': [], 'degraded_to_chunks': False}
             if not payload.query.strip():
                 return _empty_scope_result()
@@ -535,7 +582,7 @@ class CogneeBackend:
             raise PolicyError('item_not_found', 404)
         if receipt['status'] != 'success':
             raise PolicyError('official_delete_unconfirmed', 503)
-        return {'deleted': True}
+        return {'deleted': True, 'receipt': receipt}
 
     async def graph(self, dataset_id, filter_text):
         from cognee.api.v1.visualize.visualize import fetch_visualization_data
@@ -581,17 +628,17 @@ class CogneeBackend:
     async def preview_tool_graph(self, payload: ToolGraphPreview) -> dict:
         user, dataset = await self._dataset(payload.scope)
         sids = dict.fromkeys(s.strip() for s in payload.session_ids if s.strip())
-        authorized = [sid for sid in sids if await session_in_dataset(user, dataset, sid)]
-        sessions, covered = [], []
-        for sid in authorized:
+        sessions, covered, entry_coverage = [], [], {}
+        for sid in [sid for sid in sids if await session_in_dataset(user, dataset, sid)]:
             ids, stored = await session_trace_state(user, sid)
+            entry_coverage.update({entry: i < stored for i, entry in enumerate(ids) if entry in payload.expected_entry_ids})
             covered.extend(scope.model_dump() for scope in payload.reviewed_scope
                            if scope.session_id == sid and scope.total <= stored and trace_prefix_matches(ids, scope.total, scope.prefix))
-            if (pending := len(ids) - stored) > 0:
+            if (pending := len(ids) - stored) > 0 or (payload.require_sources and ids):
                 sessions.append({'session_id': sid, 'total': len(ids), 'persisted': stored,
                                  'pending': pending, 'prefix': trace_prefix(ids)})
         return {'session_count': len(sessions), 'tool_steps': sum(row['pending'] for row in sessions),
-                'sessions': sessions, **({'covered_reviewed': covered} if covered else {})}
+                'sessions': sessions, **({'entry_coverage': entry_coverage} if payload.expected_entry_ids else {}), **({'covered_reviewed': covered} if covered else {})}
 
     async def ensure_dataset(self, name: str) -> dict:
         from cognee.infrastructure.databases.exceptions import DatabaseNotCreatedError
@@ -695,6 +742,13 @@ def _chunk_to_hit(chunk: Any, dataset_str: str, kind_filter: str | None,
     return ({'dataset_id': dataset_str, 'document_id': str(document), 'title': title,
              'snippet': item.get('text') or '', 'score': item.get('score'), 'metadata': metadata}, chunk_conflicts)
 
+def _append_chunk_hits(hits, conflicts, chunks, dataset, kind_filter, evidence=None):
+    for chunk in chunks:
+        hit, chunk_conflicts = _chunk_to_hit(chunk, dataset, kind_filter, evidence)
+        if hit is not None:
+            hits.append(hit)
+        conflicts.extend(chunk_conflicts)
+
 def _parse_chunk_results(result: Any, dataset: UUID, kind_filter: str | None) -> tuple[list[dict], list[dict]]:
     hits, conflicts = [], []
     for value in result or []:
@@ -707,11 +761,7 @@ def _parse_chunk_results(result: Any, dataset: UUID, kind_filter: str | None) ->
         if not isinstance(chunks, list):
             continue
         dataset_str = str(result_dataset or dataset)
-        for chunk in chunks:
-            hit, chunk_conflicts = _chunk_to_hit(chunk, dataset_str, kind_filter)
-            if hit is not None:
-                hits.append(hit)
-            conflicts.extend(chunk_conflicts)
+        _append_chunk_hits(hits, conflicts, chunks, dataset_str, kind_filter)
     return hits, conflicts
 
 def _read_conflict_marks(attrs: dict) -> list[dict]:
@@ -788,25 +838,17 @@ def _verbose_entry(value: Any, dataset: UUID) -> tuple[str, Any, list[dict], dic
     return str(value.get('dataset_id') or dataset), value.get('objects_result'), ev_list, ev_by_chunk, value.get('context_result')
 
 
-def _parse_hybrid_results(result: Any, dataset: UUID, kind_filter: str | None) -> tuple[list[dict], list[dict], list[dict], list[dict]]:
+def _parse_verbose_results(result: Any, dataset: UUID, kind_filter: str | None, *, graph_only: bool) -> tuple[list[dict], list[dict], list[dict], list[dict]]:
     hits, entities, facts, conflicts = [], [], [], []
     for value in result or []:
         dataset_str, objects_result, evidence_list, evidence_by_chunk, context_result = _verbose_entry(value, dataset)
-        if isinstance(objects_result, list):
-            g_hits, g_entities, g_facts, g_conflicts = _parse_graph_objects(
-                objects_result, evidence_list, context_result, dataset_str, kind_filter)
+        if graph_only or not isinstance(objects_result, dict):
+            graph = objects_result if graph_only or isinstance(objects_result, list) else None
+            g_hits, g_entities, g_facts, g_conflicts = _parse_graph_objects(graph, evidence_list, context_result, dataset_str, kind_filter)
             hits.extend(g_hits); entities.extend(g_entities); facts.extend(g_facts); conflicts.extend(g_conflicts)
             continue
-        if not isinstance(objects_result, dict):
-            hits.extend(_evidence_to_hits(evidence_list, dataset_str, kind_filter))
-            conflicts.extend(_parse_context_conflicts(context_result, dataset_str))
-            continue
         raw_chunks = objects_result.get('chunks') or []
-        for chunk in raw_chunks:
-            hit, chunk_conflicts = _chunk_to_hit(chunk, dataset_str, kind_filter, evidence_by_chunk)
-            if hit is not None:
-                hits.append(hit)
-            conflicts.extend(chunk_conflicts)
+        _append_chunk_hits(hits, conflicts, raw_chunks, dataset_str, kind_filter, evidence_by_chunk)
         if not raw_chunks and evidence_list:
             hits.extend(_evidence_to_hits(evidence_list, dataset_str, kind_filter))
         for raw_entity in objects_result.get('entities') or []:
@@ -875,14 +917,6 @@ def _parse_graph_objects(objects_result: Any, evidence_list: list[dict], context
             entity['edges'].append({'text': edge_text, 'source': source, 'target': target, 'relationship': relationship,
                                     'superseded': _edge_is_superseded(attrs, edge_text), 'authoritative': bool(attrs.get('authoritative'))})
     return _evidence_to_hits(evidence_list, dataset_str, kind_filter, chunk_text_by_id), list(entities_by_name.values()), facts, _parse_context_conflicts(context_result, dataset_str)
-
-def _parse_graph_results(result: Any, dataset: UUID, kind_filter: str | None) -> tuple[list[dict], list[dict], list[dict], list[dict]]:
-    hits, entities, facts, conflicts = [], [], [], []
-    for value in result or []:
-        dataset_str, objects_result, evidence_list, _, context_result = _verbose_entry(value, dataset)
-        p_hits, p_entities, p_facts, p_conflicts = _parse_graph_objects(objects_result, evidence_list, context_result, dataset_str, kind_filter)
-        hits.extend(p_hits); entities.extend(p_entities); facts.extend(p_facts); conflicts.extend(p_conflicts)
-    return hits, entities, facts, conflicts
 
 def _parse_code_results(result: Any, dataset: UUID, limit: int) -> list[dict]:
     code_facts, seen = [], set()
@@ -1140,6 +1174,10 @@ def install_engine_api(app, *, handoff, store_path, token=None, token_file=None,
     async def delete_session_cache(payload: SessionCacheDelete):
         await backend.delete_session_cache(payload)
         return {'ok': True}
+
+    @router.post('/tool-graph/batch')
+    async def tool_graph_batch(payload: ToolGraphBatch):
+        return await backend.tool_graph_batch(payload)
 
     @router.post('/tool-graph/preview')
     async def preview_tool_graph(payload: ToolGraphPreview):

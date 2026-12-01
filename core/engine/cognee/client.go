@@ -139,7 +139,7 @@ func (c *client) request(ctx context.Context, method, path string, query url.Val
 
 	httpClient := c.http
 	switch path {
-	case "/extract", "/model/apply", "/code-index", "/session-cache/delete":
+	case "/extract", "/tool-graph/batch", "/model/apply", "/code-index", "/session-cache/delete":
 		httpClient = c.extractHTTP
 	case "/ingest":
 		httpClient = c.ingestHTTP

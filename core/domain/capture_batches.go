@@ -429,11 +429,16 @@ func completeSessionExtractionTx(ctx context.Context, tx *sql.Tx, job SessionFlu
 	}
 	// SQLite evaluates the old phase for every assignment. Uncovered members stay
 	// attached to this attempt and retain their last confirmed execution phase.
+	// A fully covered immediate batch continues through normal inbox finalization.
+	// For a partial receipt with an error, this transaction closes the confirmed
+	// inbox members because the caller stops at the unconfirmed result.
 	return requireAffected(tx.ExecContext(ctx, `WITH members AS (
-	  SELECT message_row_id AS rowid, CASE WHEN ?='succeeded' AND (extract_target<>'session_end' OR kind='capture_qa' AND COALESCE(entry_id,'')<>'') AND NOT EXISTS
+	  SELECT message_row_id AS rowid, CASE WHEN EXISTS
 	    (SELECT 1 FROM json_each(?) WHERE value=CASE WHEN capture_messages.kind='document'
 	      THEN COALESCE(NULLIF(capture_messages.document_id,''),capture_messages.entry_id)
-	      ELSE capture_messages.entry_id END) THEN 'unknown' ELSE ? END AS result
+	      ELSE capture_messages.entry_id END) THEN 'succeeded'
+	    WHEN ?='succeeded' AND (extract_target<>'session_end' OR kind='capture_qa' AND COALESCE(entry_id,'')<>'') THEN 'unknown'
+	    ELSE ? END AS result
 	  FROM capture_messages WHERE extract_batch_id=? AND extract_attempt_id=?
 	    AND extract_work_phase IN `+extractionActive+` AND extract_result_unknown=0
 	 )
@@ -442,48 +447,59 @@ func completeSessionExtractionTx(ctx context.Context, tx *sql.Tx, job SessionFlu
 	    WHEN members.result='unknown' THEN m.extract_work_phase ELSE members.result END,
 	 extract_result_unknown=CASE WHEN (`+projectDatasetMatchSQL+`) AND members.result='unknown' THEN 1 ELSE 0 END,
 	 extract_reminder_ignored_at='',extract_reminder_ignored_fingerprint='',
-	 status=CASE WHEN m.extract_target='message' AND members.result='unknown' AND (`+projectDatasetMatchSQL+`)
-	   THEN 'unconfirmed' ELSE m.status END,
+	 status=CASE WHEN m.extract_target='message' AND (`+projectDatasetMatchSQL+`) THEN
+	   CASE WHEN members.result='unknown' THEN 'unconfirmed'
+	     WHEN members.result='succeeded' AND ?='unknown' AND EXISTS(SELECT 1 FROM members unresolved WHERE unresolved.result<>'succeeded')
+	       THEN 'succeeded' ELSE m.status END
+	   ELSE m.status END,
 	 extract_failed_phase=CASE WHEN members.result='failed' THEN m.extract_work_phase ELSE '' END,
-	 extract_work_phase_at=?,extract_error=CASE WHEN members.result='unknown' AND ?='' THEN 'engine coverage unconfirmed' ELSE ? END,
+	 extract_work_phase_at=?,extract_error=CASE WHEN members.result='succeeded' THEN ''
+	   WHEN members.result='unknown' AND ?='' THEN 'engine coverage unconfirmed' ELSE ? END,
 	 extract_error_at=CASE WHEN members.result IN ('unknown','failed') THEN ? ELSE '' END,
-	 extract_engine_result_at=CASE WHEN ?='succeeded' THEN ? ELSE m.extract_engine_result_at END,
+	 extract_engine_result_at=CASE WHEN members.result='succeeded' OR ?='succeeded' THEN ? ELSE m.extract_engine_result_at END,
 	 extract_engine_run_id=?,extract_attempt_id=CASE WHEN members.result='queued' THEN '' ELSE m.extract_attempt_id END
 	 FROM members WHERE m.record_kind='message' AND m.rowid=members.rowid`,
-		result, coveredJSON, result, job.ID, job.AttemptID,
-		job.ProjectID, job.DatasetID, job.ProjectID, job.DatasetID, job.ProjectID, job.DatasetID, now, errText, errText, now, result, now, runID))
+		coveredJSON, result, result, job.ID, job.AttemptID,
+		job.ProjectID, job.DatasetID, job.ProjectID, job.DatasetID, job.ProjectID, job.DatasetID, result, now, errText, errText, now, result, now, runID))
 }
 
 func (s *Store) CompleteSessionExtraction(ctx context.Context, job SessionFlushJob, result, errText, runID string, covered []string) error {
-	return s.CompleteExtractionWithCatalog(ctx, job, result, errText, runID, covered, false)
+	_, err := s.CompleteExtractionWithCatalog(ctx, job, result, errText, runID, covered, false)
+	return err
 }
 
-func (s *Store) CompleteExtractionWithCatalog(ctx context.Context, job SessionFlushJob, result, errText, runID string, covered []string, publish bool) error {
-	return s.WithTx(ctx, func(tx *sql.Tx) error {
+// CompleteExtractionWithCatalog reports whether the committed attempt confirmed every pinned member.
+func (s *Store) CompleteExtractionWithCatalog(ctx context.Context, job SessionFlushJob, result, errText, runID string, covered []string, publish bool) (allConfirmed bool, err error) {
+	err = s.WithTx(ctx, func(tx *sql.Tx) error {
 		if err := completeSessionExtractionTx(ctx, tx, job, result, errText, runID, covered); err != nil {
 			return err
 		}
+		if result != "succeeded" && (result != "unknown" || len(covered) == 0) {
+			return nil
+		}
+		var total, confirmed int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*),COUNT(CASE WHEN extract_work_phase='succeeded' THEN 1 END)
+		 FROM capture_messages WHERE extract_batch_id=? AND extract_attempt_id=?`, job.ID, job.AttemptID).Scan(&total, &confirmed); err != nil {
+			return err
+		}
+		allConfirmed = confirmed > 0 && confirmed == total
 		// New material may have crossed the threshold while this improve was running.
 		// Keep explicitly requested batches (empty ready_at) eligible immediately.
-		if result == "succeeded" {
+		if result == "succeeded" || allConfirmed {
 			if err := applySessionCooldownTx(ctx, tx, job); err != nil {
 				return err
 			}
 		}
-		if !publish || result != "succeeded" {
+		if !publish || confirmed == 0 {
 			return nil
 		}
 		active, err := projectMatchesDatasetTx(ctx, tx, job.ProjectID, job.DatasetID)
 		if err != nil || !active {
 			return err
 		}
-		var confirmed bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM capture_messages WHERE extract_batch_id=?
-		 AND extract_attempt_id=? AND extract_work_phase='succeeded')`, job.ID, job.AttemptID).Scan(&confirmed); err != nil || !confirmed {
-			return err
-		}
 		return upsertCatalogPublishStateTx(ctx, tx, job.DatasetID, job.ProjectID, "pending", "")
 	})
+	return err == nil && allConfirmed, err
 }
 
 func applySessionCooldownTx(ctx context.Context, tx *sql.Tx, job SessionFlushJob) error {
@@ -669,18 +685,20 @@ func (s *Store) ClaimMessageExtraction(ctx context.Context, items []CaptureInbox
 type UnknownExtraction struct {
 	RowID                                                       int64
 	BatchID, AttemptID, ProjectID, DatasetID, SessionID, UserID string
-	EntryID, Kind, Target                                       string
+	EntryID, Kind, Target, Mode                                 string
 }
 
 func (s *Store) ListUnknownSessionExtractions(ctx context.Context, projectID string) ([]UnknownExtraction, error) {
 	return queryList(ctx, s.db, func(row scanner) (item UnknownExtraction, err error) {
 		err = row.Scan(&item.RowID, &item.BatchID, &item.AttemptID, &item.ProjectID, &item.DatasetID, &item.SessionID,
-			&item.UserID, &item.EntryID, &item.Kind, &item.Target)
+			&item.UserID, &item.EntryID, &item.Kind, &item.Target, &item.Mode)
 		return
 	}, `SELECT message_row_id,extract_batch_id,extract_attempt_id,project_id,dataset_id,session_id,
 	 CASE WHEN json_valid(payload_json) THEN COALESCE(json_extract(payload_json,'$.engine_user_id'),'') ELSE '' END,
-	 COALESCE(entry_id,''),kind,extract_target FROM capture_work_messages m
-	 WHERE extract_result_unknown<>0 AND (extract_target IN ('session','session_end') OR kind='capture_qa' OR delivery_purpose='tool_evidence')
+	 COALESCE(entry_id,''),kind,extract_target,
+	 CASE WHEN json_valid(payload_json) THEN COALESCE(json_extract(payload_json,'$.extract_mode'),'') ELSE '' END AS extract_mode FROM capture_work_messages m
+	 WHERE extract_result_unknown<>0 AND (extract_target IN ('session','session_end') OR kind='capture_qa' OR delivery_purpose='tool_evidence'
+	   OR (kind='capture_trace' AND extract_mode='tool_graph'))
 	 AND (?='' OR project_id=?) AND EXISTS(SELECT 1 FROM registered_projects p WHERE p.id=m.project_id AND memlane_catalog_identity(p.dataset_id)=memlane_catalog_identity(m.dataset_id))
 	 ORDER BY extract_work_phase_at,message_row_id`, projectID, projectID)
 }
