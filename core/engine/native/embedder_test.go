@@ -264,9 +264,11 @@ func TestHTTPEmbedderPrivateKeyFile(t *testing.T) {
 	if _, err := readPrivateKeyFile(link); err == nil {
 		t.Fatal("accepted a symlinked key")
 	}
-	must(t, os.Chmod(key, 0o644))
-	if _, err := readPrivateKeyFile(key); err == nil {
-		t.Fatal("accepted a world-readable key")
+	for _, mode := range []os.FileMode{0o400, 0o700, 0o644} {
+		must(t, os.Chmod(key, mode))
+		if _, err := readPrivateKeyFile(key); err == nil {
+			t.Fatalf("accepted a key with mode %04o", mode)
+		}
 	}
 	must(t, os.Chmod(key, 0o600))
 	for _, content := range []string{" \n", strings.Repeat("a", (64<<10)+1)} {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -64,7 +65,8 @@ func bridgeCompletionRequest(model string, req native.CompletionRequest) (comple
 
 func (b bridgeCompleter) Complete(ctx context.Context, req native.CompletionRequest) (native.CompletionResponse, error) {
 	mode, _ := req.GenerationConfig["mode"].(string)
-	if mode != "" && mode != "agent_bridge" {
+	endpoint, _ := req.GenerationConfig["endpoint"].(string)
+	if mode != "" && mode != "agent_bridge" || mode == "agent_bridge" && isBridgeHTTPEndpoint(endpoint) {
 		return native.NewHTTPCompleter().Complete(ctx, req)
 	}
 	model, _ := req.GenerationConfig["model"].(string)
@@ -82,9 +84,18 @@ func (b bridgeCompleter) Complete(ctx context.Context, req native.CompletionRequ
 	}, nil
 }
 
+func isBridgeHTTPEndpoint(endpoint string) bool {
+	u, err := url.Parse(endpoint)
+	return err == nil && u.Hostname() != "" && (u.Scheme == "http" || u.Scheme == "https")
+}
+
 func (b bridgeCompleter) Probe(ctx context.Context, req engine.ProbeRequest) (engine.ProbeResult, error) {
-	if req.GenerationMode != "agent_bridge" || (req.Environment["LLM_ENDPOINT"] != "" && req.Environment["LLM_ENDPOINT"] != gateway.InProcessBridgeEndpoint) {
+	endpoint := strings.TrimSpace(req.Environment["LLM_ENDPOINT"])
+	if req.GenerationMode != "agent_bridge" || isBridgeHTTPEndpoint(endpoint) {
 		return native.NewHTTPCompleter().Probe(ctx, req)
+	}
+	if endpoint != "" && !strings.HasPrefix(endpoint, "inprocess://") {
+		return engine.ProbeResult{Status: "failed", ErrorCode: "probe_plain_failed"}, nil
 	}
 	if req.Timeout > 0 {
 		var cancel context.CancelFunc
@@ -96,6 +107,11 @@ func (b bridgeCompleter) Probe(ctx context.Context, req engine.ProbeRequest) (en
 	model = strings.TrimPrefix(model, provider+"/")
 	if provider == "ollama" {
 		model = strings.TrimPrefix(model, "ollama_chat/")
+	}
+	// Gateway labels the bridge wire protocol openai. The executor checks
+	// the host provider against the agent's defaults.
+	if provider == "openai" {
+		provider = ""
 	}
 	candidate := gateway.AgentCompletionProfile(domain.GenerationProfile{
 		Mode: req.GenerationMode, BridgeKind: req.BackendKind, BridgeProvider: provider,

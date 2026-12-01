@@ -265,8 +265,13 @@ func (e *Engine) complete(ctx context.Context, req CompletionRequest) (Completio
 	return e.httpCompleter.Complete(ctx, req)
 }
 
+func isInProcessEndpoint(endpoint string) bool {
+	ep := strings.TrimSpace(endpoint)
+	return ep == "" || strings.HasPrefix(ep, "inprocess://")
+}
+
 func (e *Engine) ProbeModel(ctx context.Context, req engine.ProbeRequest) (engine.ProbeResult, error) {
-	if req.GenerationMode == "agent_bridge" && req.Environment["LLM_ENDPOINT"] == "" && e.completer != nil {
+	if req.GenerationMode == "agent_bridge" && isInProcessEndpoint(req.Environment["LLM_ENDPOINT"]) && e.completer != nil {
 		return e.completer.Probe(ctx, req)
 	}
 	return e.httpCompleter.Probe(ctx, req)

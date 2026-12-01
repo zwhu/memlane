@@ -393,6 +393,7 @@ func TestNativeBridgeSharesCompletionSlots(t *testing.T) {
 	defer func() { require(t, store.Close()) }()
 	started := make(chan *bridge.ParsedRequest, 1)
 	release := make(chan struct{})
+	var probeCalls atomic.Int32
 	exec, err := completion.NewExecutor(completion.ExecutorConfig{
 		MaxConcurrency: 1,
 		Gate:           activeProfileGate{store: store, discovery: discovery},
@@ -407,10 +408,13 @@ func TestNativeBridgeSharesCompletionSlots(t *testing.T) {
 					return "", ctx.Err()
 				}
 			case strings.Contains(req.Prompt, "8743"):
+				probeCalls.Add(1)
 				return `{"ok":true,"summary":"Reserve port 8743 for the local catalog."}`, nil
 			case req.OriginalSchema != nil:
+				probeCalls.Add(1)
 				return `{"ok":true,"summary":"Schema check passed."}`, nil
 			default:
+				probeCalls.Add(1)
 				return "OK", nil
 			}
 		},
@@ -419,20 +423,50 @@ func TestNativeBridgeSharesCompletionSlots(t *testing.T) {
 	completer := bridgeCompleter{executor: exec, discovery: discovery}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	probe, err := completer.Probe(ctx, engine.ProbeRequest{
-		GenerationMode: "agent_bridge", BackendKind: agents.HostTraeX,
-		Environment: map[string]string{"LLM_MODEL": "trae/test-model", "LLM_PROVIDER": "trae", "LLM_ENDPOINT": gateway.InProcessBridgeEndpoint},
-		Runtime:     map[string]any{"output_language": "en"},
+	eng, err := native.Open(ctx, native.Config{DBPath: filepath.Join(root, "memory.sqlite3"), Completer: completer})
+	require(t, err)
+	defer func() { require(t, eng.Close()) }()
+	gw, err := gateway.NewServer(gateway.Config{
+		Store: store, Engine: eng, Models: eng, ManagementToken: nativeTestManagement,
+		InProcessBridge: true, DiscoveryOptions: discovery,
+		ProbeRuntime: map[string]any{"output_language": "en"},
 	})
 	require(t, err)
-	if probe.Status != "passed" || !probe.PlainPassed || !probe.SchemaPassed || !probe.QualityPassed || probe.AdapterCalls != 3 {
-		t.Fatalf("candidate probe without active profile = %+v", probe)
-	}
-	saved, err := store.SaveGenerationProfile(ctx, domain.GenerationProfile{
-		ProfileID: "active", Revision: 1, Mode: "agent_bridge", BridgeKind: agents.HostTraeX, Model: "test-model",
+	defer func() { require(t, gw.Shutdown(context.Background())) }()
+	_, err = store.SaveGenerationProfile(ctx, domain.GenerationProfile{
+		ProfileID: "candidate", Revision: 1, Mode: "agent_bridge", BridgeKind: agents.HostTraeX,
+		Model: "test-model",
 	}, "")
 	require(t, err)
-	require(t, store.SetActiveGeneration(ctx, saved.ProfileID, saved.Revision))
+
+	handler := gw.Handler()
+	const candidate = `{"profile_id":"candidate","revision":1}`
+	accepted := nativeHandlerRequest(t, handler, "POST", "/v1/generation/validations", candidate, http.StatusAccepted)
+	op, _ := accepted["operation_id"].(string)
+	if op == "" {
+		t.Fatalf("missing validation operation: %v", accepted)
+	}
+	for {
+		result := nativeHandlerRequest(t, handler, "GET", "/v1/generation/validations/"+op, "", http.StatusOK)
+		if result["status"] != "running" {
+			if result["status"] != "passed" || result["plain_passed"] != true ||
+				result["schema_passed"] != true || result["quality_passed"] != true || probeCalls.Load() != 3 {
+				t.Fatalf("in-process candidate validation = %v, executor calls = %d", result, probeCalls.Load())
+			}
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("candidate validation did not finish: %v", result)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	nativeHandlerRequest(t, handler, "POST", "/v1/generation/handoffs", candidate, http.StatusOK)
+	state, err := store.GetGenerationConfiguration(ctx)
+	require(t, err)
+	if state.ActiveProfileID != "candidate" || state.ActiveRevision != 1 {
+		t.Fatalf("candidate was not activated: %+v", state)
+	}
 	server, err := completion.NewServer(completion.Config{Token: nativeTestManagement, SharedExecutor: exec})
 	require(t, err)
 
@@ -561,6 +595,42 @@ func TestNativeDaemonRejectsStoreSymlinks(t *testing.T) {
 				t.Fatalf("Cognee target changed: mode=%o identical=%v", info.Mode().Perm(), bytes.Equal(data, before))
 			}
 		})
+	}
+}
+
+func TestNativeDaemonRejectsCogneeStoreHardLink(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	library := filepath.Join(home, ".memlane", "library")
+	require(t, os.MkdirAll(library, 0o700))
+	oldCogneeDB := filepath.Join(library, "memlane.sqlite3")
+	oldStore, err := domain.OpenStore(oldCogneeDB)
+	require(t, err)
+	require(t, oldStore.Close())
+	require(t, os.Chmod(oldCogneeDB, 0o644))
+	before, err := os.ReadFile(oldCogneeDB)
+	require(t, err)
+
+	nativeStoreRoot := t.TempDir()
+	cfg := runtimeConfig{Engine: "native", ExplicitStore: nativeStoreRoot,
+		ManagementTokenFile: filepath.Join(nativeStoreRoot, "token"),
+		ExplicitGateway:     "http://127.0.0.1:18890", GatewayURL: "http://127.0.0.1:18890"}
+	require(t, os.WriteFile(cfg.ManagementTokenFile, []byte(nativeTestManagement), 0o600))
+	resolved, err := resolveRuntime(cfg)
+	require(t, err)
+	require(t, os.Link(oldCogneeDB, filepath.Join(nativeStoreRoot, "memlane.sqlite3")))
+	if _, err := resolveRuntime(cfg); err == nil || !strings.Contains(err.Error(), "hard link") {
+		t.Fatalf("resolve runtime: %v", err)
+	}
+	if err := serveResolvedDaemon(t.Context(), cfg, resolved, false, io.Discard); err == nil || !strings.Contains(err.Error(), "hard link") {
+		t.Fatalf("serve daemon with hard link added after resolution: %v", err)
+	}
+	info, err := os.Stat(oldCogneeDB)
+	require(t, err)
+	after, err := os.ReadFile(oldCogneeDB)
+	require(t, err)
+	if info.Mode().Perm() != 0o644 || !bytes.Equal(after, before) {
+		t.Fatalf("Cognee target changed: mode=%o identical=%v", info.Mode().Perm(), bytes.Equal(after, before))
 	}
 }
 

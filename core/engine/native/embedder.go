@@ -155,7 +155,7 @@ func readPrivateKeyFile(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 || info.Size() > maxKeySize {
+	if !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 || info.Size() > maxKeySize {
 		return "", errors.New("embedding key must be a private regular file within the size limit")
 	}
 	data, err := io.ReadAll(io.LimitReader(f, maxKeySize+1))

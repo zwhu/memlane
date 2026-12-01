@@ -228,6 +228,20 @@ func validateNativeStoreFiles(root, configPath string) error {
 			return err
 		}
 		if name != "" {
+			for _, forbidden := range forbiddenRoots {
+				for _, oldName := range []string{"memlane.sqlite3", "memlane.sqlite3-wal", "memlane.sqlite3-shm", ".service-owner"} {
+					oldInfo, err := os.Stat(filepath.Join(forbidden, oldName))
+					if errors.Is(err, os.ErrNotExist) {
+						continue
+					}
+					if err != nil {
+						return err
+					}
+					if os.SameFile(info, oldInfo) {
+						return fmt.Errorf("native store path %q is a hard link to a Cognee library file", path)
+					}
+				}
+			}
 			f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 			if err != nil {
 				return err
