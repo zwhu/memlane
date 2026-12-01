@@ -5,16 +5,12 @@ REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
 cd "$REPO_ROOT"
 
 STDIN_TMP="$(mktemp "${TMPDIR:-/tmp}/memlane-pre-push-stdin.XXXXXX")"
-trap 'rm -f "$STDIN_TMP"' EXIT INT TERM
+trap 'rm -f "$STDIN_TMP"' 0
+trap 'exit 1' HUP INT TERM
 cat > "$STDIN_TMP"
 
 sh "$REPO_ROOT/.githooks/_identity_guard.sh" push < "$STDIN_TMP"
 
 sh "$REPO_ROOT/.githooks/_chain_global.sh" pre-push "$@" < "$STDIN_TMP"
 
-PYTHON_BIN="$REPO_ROOT/.local/cognee-python/bin/python"
-if [ ! -x "$PYTHON_BIN" ]; then
-    PYTHON_BIN="python3"
-fi
-
-"$PYTHON_BIN" scripts/task.py -- "$PYTHON_BIN" scripts/check.py --pre-push
+sh "$REPO_ROOT/scripts/devtool.sh" check --pre-push

@@ -1,11 +1,11 @@
 # Memlane 系统架构总览
 
 
-Memlane 是面向程序员的 macOS 记忆客户端。`cmd/memlane` 将**记忆引擎（原生 Go 引擎）**、**接入网关**与**Agent 模型代理**收口为纯 Go 单二进制。产品运行时零 Python、Cognee、uv、venv，业务沿用 `Capture → Memory` 两层模型。术语见 [CONTEXT.md](../../CONTEXT.md)，硬性约束见[架构边界契约](boundaries.md)。
+Memlane 是面向程序员的 macOS 记忆客户端。`cmd/memlane` 将**记忆引擎（原生 Go 引擎）**、**接入网关**与**Agent 模型代理**收口为纯 Go 单二进制。产品运行时零 Python、Cognee、uv、venv，全仓含 `0` 个 `.py` 文件，业务沿用 `Capture → Memory` 两层模型。术语见 [CONTEXT.md](../../CONTEXT.md)，硬性约束见[架构边界契约](boundaries.md)。
 
 ## 分层与源码包映射
 
-三段分层为通用底座、Go 领域与应用、最小非 Go 区。依赖与语言边界由 [arch_guard_test.go](../../arch_guard_test.go) 和 [diff_guard.py](../../scripts/diff_guard.py) 的 `DG005`、`DG006` 守护。
+三段分层为通用底座、Go 领域与应用、最小非 Go 区。依赖与语言边界由 [arch_guard_test.go](../../arch_guard_test.go) 和 [diff_guard.go](../../tools/devtool/diff_guard.go) 的 `DG005`、`DG006` 守护。
 
 | 分层 / 包 | 核心职责 | 关键源码入口 |
 | --- | --- | --- |
@@ -17,7 +17,8 @@ Memlane 是面向程序员的 macOS 记忆客户端。`cmd/memlane` 将**记忆�
 | **接入网关与模型代理** (`core/gateway`、`core/profiles`、`core/setup`) | 本地唯一 Loopback HTTP 入口：管理与只读查询 `/api/*`（兼容 `/v1/*`）、宿主写入与召回 `/ingest` & `/recall`、标准 `/mcp`（含 `remember` 快路径与收件箱回退）、统一主体鉴权 `agentauth`、故障隔离配额召回 `recall`、独立用户画像 `/api/profiles/*`、OpenAI 兼容 Agent 模型代理 `/v1/chat/completions` 与异步收件箱提炼协程 `InboxWorker` | [server.go](../../core/gateway/server.go)、[hooks.go](../../core/gateway/hooks.go)、[mcp_remember.go](../../core/gateway/mcp_remember.go)、[inbox_worker.go](../../core/gateway/inbox_worker.go)、[overview.go](../../core/gateway/overview.go)、[generation.go](../../core/gateway/generation.go)、[agentauth/](../../core/gateway/agentauth/)、[recall/](../../core/gateway/recall/)、[completion/](../../core/gateway/completion/)、[mcp/](../../core/gateway/mcp/)、[core/profiles/](../../core/profiles/)、[core/setup/](../../core/setup/) |
 | **引擎接口**（`core/engine`） | 提供 `MemoryEngine` 六组原语（`Health`、`Ingest`、`Extract`、`Search`、`List/Get/Delete`、`Graph`）与可选能力（`ModelController`、`CatalogProjector`）。空引擎配置默认 `native`，显式 `cognee` 返回退役错误 | [engine.go](../../core/engine/engine.go)、[capabilities.go](../../core/engine/capabilities.go)、[registry.go](../../core/engine/registry.go) |
 | **内嵌原生引擎**（`core/engine/native`） | 守护进程内运行，负责原生持久化、提炼、目录投影、混合检索与图谱 | [engine.go](../../core/engine/native/engine.go)、[store.go](../../core/engine/native/store.go)、[extract.go](../../core/engine/native/extract.go)、[catalog.go](../../core/engine/native/catalog.go)、[search.go](../../core/engine/native/search.go)、[graph.go](../../core/engine/native/graph.go) |
-| **最小非 Go 区** | 无状态 TypeScript 宿主扩展与无凭据、无直连网络的沙箱 JS/TS 图谱 | [engine/agents/pi/](../../engine/agents/pi/)、[web/official-graph/](../../web/official-graph/) |
+| **独立工程工具**（`tools/devtool/`） | 仅依赖 Go 标准库，负责门禁、磁盘守卫、MyGo SDK 补丁、发版与官网物料准备，与产品包隔离 | [main.go](../../tools/devtool/main.go)、[devtool.sh](../../scripts/devtool.sh)、[bootstrap.sh](../../scripts/bootstrap.sh) |
+| **最小非 Go 功能区** | 无状态 TypeScript 宿主扩展、无凭据和无直连网络的沙箱图谱、静态官网 | [pi](../../engine/agents/pi/)、[图谱](../../web/official-graph/)、[官网](../../web/website/) |
 
 > **双 SQLite 存储**：`memlane.sqlite3` 由 `core/domain` 管理。schema v23 的四张物理表为 `registry`（项目、主体、ACL 与配置）、`catalog`（目录与来源）、`conversation`（采集会话与原文）、`operations`（操作与回执）。`memory.sqlite3` 由原生引擎管理，保存文档、分块、FTS5、vec0 向量（`modernc.org/sqlite/vec`）、实体、边与冲突。两库均为 `0600`，启用 WAL 与 `journal_size_limit`。新库默认 `~/.memlane/library-native`。旧 `~/.memlane/library`、`.local/daily/official-store` 及带 Cognee 标记的目录只读保护，原生启动拒绝打开。[治理库结构](../engineering/database-four-table-design.sql) · [原生库结构](../../core/engine/native/schema.sql)
 
@@ -36,4 +37,4 @@ Memlane 是面向程序员的 macOS 记忆客户端。`cmd/memlane` 将**记忆�
 - [本地开发与运维说明](development.md)
 - [Agent 有效模型读取与调用契约](agent-effective-model-contract-20261118.md)
 - [记忆提炼拆分、切块与冲突审查设计](memory-extraction-pipeline.md)
-- [架构守护、零运行时 Python 与定时巡检](../engineering/architecture-governance-and-py-freeze.md)
+- [架构守护、全仓零 Python 与定时巡检](../engineering/architecture-governance-and-py-freeze.md)

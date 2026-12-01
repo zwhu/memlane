@@ -15,7 +15,7 @@ _Avoid_: 控制面、控制面服务、记忆网关、服务网关
 **Agent 模型代理**：在选择使用已连接 Coding Agent（不填 API Key）时，将记忆提炼等模型请求转发给本机 Agent 执行的本地 OpenAI 兼容代理服务（`core/gateway/completion` + `kit/agents/bridge`）；直连 Provider / Ollama 时不经过该代理。
 _Avoid_: Agent 整理通道、整理通道、模型通道、补全端点、补全桥
 
-**单一 Go 二进制与三段分层**：`cmd/memlane` 收口 `app` | `daemon` | `hook` | `mcp` | `setup` | `dev`。三段分别为零业务底座 `kit/*`、领域与应用层 `core/*`（含隔离的原生引擎）和 `app/*`（六个无环页面包及 `app/api`）、最小非 Go 区（`engine/agents/pi/` 无状态 TypeScript 扩展和 `web/official-graph/` 沙箱 JS/TS 图谱）。产品运行时零 Python、Cognee、uv、venv。
+**单一 Go 二进制与三段分层**：`cmd/memlane` 收口 `app` | `daemon` | `hook` | `mcp` | `setup` | `dev`。三段分别为零业务底座 `kit/*`、领域与应用层 `core/*`（含隔离的原生引擎）和 `app/*`（六个无环页面包及 `app/api`）、最小非 Go 区（`engine/agents/pi/` 无状态 TypeScript 扩展和 `web/official-graph/` 沙箱 JS/TS 图谱，以及 `web/website/` 静态官网）。全仓 `0` 个 `.py` 文件，工程命令由仅用标准库的独立 Go 工具 `tools/devtool/` 与薄 POSIX sh 包装器驱动。产品运行时零 Python、Cognee、uv、venv。
 
 **原生日常库**：新库默认 `~/.memlane/library-native`。其中 `memlane.sqlite3` 为 schema v23 四表治理库，`memory.sqlite3` 为原生记忆库。两库均为 `0600`，启用 WAL 与 `journal_size_limit`。历史 Cognee 库只读保护，原生启动拒绝打开。空引擎配置默认 `native`，显式 `cognee` 返回退役错误。
 

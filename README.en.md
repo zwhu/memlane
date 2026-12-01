@@ -56,8 +56,8 @@ Memlane keeps that project knowledge on your own Mac, lets every connected agent
 
 1. Download the latest `.dmg` from [GitHub Releases](https://github.com/zwhu/memlane/releases) and drag Memlane into Applications.
 2. Beta builds are ad-hoc signed and not yet notarized, so macOS blocks the first launch. Open **System Settings → Privacy & Security** and click **Open Anyway**.
-3. Follow the first-run setup to prepare the runtime (China mirrors or official sources; every download is verified against a pinned SHA-256), then connect your agents in Settings.
-4. **Zero-skill Setup CLI:** `Memlane.app` bundles a JSON-first CLI (`/Applications/Memlane.app/Contents/MacOS/Memlane {doctor|install|connect|verify|repair} --json`) so any local coding agent can run read-only diagnostics, preview changes, and assist with first-time setup, upgrade recovery, or troubleshooting without installing a skill.
+3. Follow the first-run setup to start the built-in Go engine, then connect your agents and choose a distillation model.
+4. **Zero-skill Setup CLI:** `Memlane.app` bundles a JSON-first CLI (`/Applications/Memlane.app/Contents/MacOS/Memlane {doctor|start|connect|generation|verify|repair} --json`) so any local coding agent can run read-only diagnostics, preview changes, and assist with first-time setup, upgrade recovery, or troubleshooting without installing a skill.
 
 See the [beta installation guide](docs/product/beta-install-guide.md) (Chinese) for full steps, agent prompt templates, known limitations, and uninstallation.
 
@@ -67,7 +67,7 @@ See the [beta installation guide](docs/product/beta-install-guide.md) (Chinese) 
 
 - **Single Go binary (`cmd/memlane`)** — unifies `app` (native macOS client built with [MyGo](https://github.com/egoist/mygo), reading exclusively over loopback APIs with no local body cache), `daemon` (loopback access gateway, agent model bridge, and process supervisor), `hook` (stateless host event forwarder), `setup` (zero-skill Setup CLI), and `dev` (local dev lifecycle), structured cleanly into business-free `kit/*`, domain/gateway `core/*`, and acyclic UI subpackages `app/*`.
 - **Option C host integration** — core hosts forward events via `memlane hook` (`pi` keeps a thin stateless extension under `engine/agents/pi/`), and long-tail hosts connect via the gateway's native `/mcp` endpoint; project ACLs, the 2-layer `Capture → Memory` pipeline, and recall merging all live in the Go gateway backed by a single-writer private `memlane.sqlite3`.
-- **Stateless memory engine adapter (`engines/cognee`)** — a pinned, unmodified release of [Cognee](https://github.com/topoteretes/cognee) (`1.6.7`) implementing the engine-agnostic 6-primitive `MemoryEngine` contract. Upstream source is verified file-by-file via SHA-256 before startup, and the Python shell stays ~2.6k LOC with zero business state so upstream can be upgraded or swapped cleanly.
+- **Embedded native memory engine (`core/engine/native`)** runs inside the daemon and implements the six `MemoryEngine` primitives. It stores memory, vectors, and graph data in `memory.sqlite3`.
 
 See the [architecture overview](docs/architecture/overview.md) and [architecture boundaries](docs/architecture/boundaries.md) (Chinese) for details.
 
@@ -75,18 +75,20 @@ See the [architecture overview](docs/architecture/overview.md) and [architecture
 
 - Memory content, vectors, and graphs are stored locally. Memlane has no cloud service and uploads nothing to its own servers.
 - When distilling memories, relevant conversation content is sent to **the model you choose**: a local agent's model bridge, an LLM provider you configure, or local Ollama.
-- First-time setup downloads dependencies from mirrors or official sources; **Check for Updates** only contacts GitHub Releases.
+- **Check for Updates** contacts GitHub Releases.
 
 ## Building from source
 
-Development uses the Go toolchain wrapper shipped in this repo together with the managed Python 3.12 configured in `runtime.json` (for the stateless Cognee engine adapter):
+Phase C Stage 2 removed all 16 Python files. The repository has **zero `.py` files**. Engineering commands use the Go standard library in [`tools/devtool/`](tools/devtool/) and thin POSIX shell wrappers. Non-Go feature code lives in the [pi TypeScript extension](engine/agents/pi/), [sandboxed graph WebView](web/official-graph/), and [static website](web/website/).
 
 ```sh
+sh scripts/bootstrap.sh
+
 # Start background services and the desktop window (runtime.json is your private local config)
 sh scripts/go.sh run ./cmd/memlane dev start --config /path/to/runtime.json
 
-# Full verification gate (lint.py, diff_guard.py, go vet/test, and engines/cognee unit tests)
-python3 scripts/task.py -- python3 scripts/check.py --full
+# Full verification gate
+sh scripts/devtool.sh check --full
 ```
 
 See the [development guide](docs/architecture/development.md) (Chinese) for setup, runtime configuration, operations, and testing. Run `sh scripts/install-hooks.sh` before your first commit to enable the repository hooks; collaboration rules are in the [engineering workflow](docs/engineering/workflow.md).
@@ -101,4 +103,4 @@ Most documentation is currently written in Chinese. Start from the [documentatio
 
 ## License
 
-Memlane is licensed under the [Apache License 2.0](LICENSE); see [NOTICE](NOTICE) for attribution. Licenses for third-party components and models, including Cognee (Apache-2.0), are listed in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
+Memlane is licensed under the [Apache License 2.0](LICENSE); see [NOTICE](NOTICE) for attribution. Licenses for third-party components and models are listed in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).

@@ -230,31 +230,29 @@ func TestDiffGuardImportParsingAndAddedLines(t *testing.T) {
 
 func TestDiffGuardPythonFreezeAndScope(t *testing.T) {
 	root := devtoolRepo(t, map[string]string{"scripts/mod.py": "pass\n"})
-	runtime := []string{"app/", "cmd/", "core/", "engine/", "engines/", "internal/", "kit/"}
-	outside := []string{"new.py", "scripts/test_mod.py", "web/new.py", "scripts/diff_guard.py"}
-	for _, dir := range runtime {
-		writeDevtoolFixture(t, root, dir+"new.py", "pass\n")
+	paths := []string{
+		"app/new.py", "cmd/new.py", "core/new.py", "engine/new.py", "engines/new.py",
+		"internal/new.py", "kit/new.py", "new.py", "scripts/test_mod.py", "web/new.py", "scripts/diff_guard.py",
 	}
-	for _, rel := range outside {
+	for _, rel := range paths {
 		writeDevtoolFixture(t, root, rel, "pass\n")
 	}
-	report := guardForTest(t, root, guardOptions{})
-	if len(report.Blocks) != len(runtime)+len(outside) {
-		t.Fatalf("blocks %+v", report.Blocks)
-	}
-	opts := guardOptions{AllowNewPy: []string{"*", "app/", "scripts/*.py", "web/", "cmd/new.py", "core/*"}}
-	report = guardForTest(t, root, opts)
-	for _, dir := range runtime {
-		if !guardHasBlock(report, "DG005", dir+"new.py", 1) {
-			t.Errorf("runtime path waived: %s", dir)
+	for _, opts := range []guardOptions{
+		{},
+		{AllowNewPy: []string{"*"}},
+		{AllowNewPy: []string{"app/", "scripts/*.py", "web/", "cmd/new.py", "core/*"}},
+	} {
+		report := guardForTest(t, root, opts)
+		if len(report.Blocks) != len(paths) {
+			t.Fatalf("allow-new-py %v: blocks %+v", opts.AllowNewPy, report.Blocks)
+		}
+		for _, rel := range paths {
+			if !guardHasBlock(report, "DG005", rel, 1) || guardHasAudit(report, "approved_new_py", rel, 1) {
+				t.Errorf("allow-new-py %v: expected DG005 for %s", opts.AllowNewPy, rel)
+			}
 		}
 	}
-	for _, rel := range outside {
-		if guardHasBlock(report, "DG005", rel, 1) || !guardHasAudit(report, "approved_new_py", rel, 1) {
-			t.Errorf("waiver missing: %s", rel)
-		}
-	}
-	report = guardForTest(t, root, guardOptions{Lock: []string{"scripts/test_mod.py", "web/"}, Allow: []string{"scripts/", "kit/*.py"}})
+	report := guardForTest(t, root, guardOptions{Lock: []string{"scripts/test_mod.py", "web/"}, Allow: []string{"scripts/", "kit/*.py"}})
 	for _, rel := range []string{"scripts/test_mod.py", "web/new.py", "new.py"} {
 		if !guardHasBlock(report, "DG004", rel, 1) {
 			t.Errorf("scope block missing: %s", rel)

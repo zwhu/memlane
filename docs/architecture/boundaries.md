@@ -4,19 +4,20 @@
 - **定位**：定义 Memlane 现行系统与后续演进的**硬性架构边界、语言边界、模块依赖方向与代码规模预算**。
 - **关联文档**：
   - 现行系统架构全景与源码映射：[overview.md](overview.md)
-  - 机械守护与巡检规划：[架构治理](../engineering/architecture-governance-and-py-freeze.md)（`DG001–DG007`、`arch_guard_test.go` 与现行 ML 规则）
+  - 机械守护与巡检规划：[架构治理](../engineering/architecture-governance-and-py-freeze.md)（`DG002–DG007`、`arch_guard_test.go` 与现行 ML 规则）
   - 领域唯一术语表：[CONTEXT.md](../../CONTEXT.md)
 
-> **执行口径**：分层依赖和代码规模由 `arch_guard_test.go`、`scripts/diff_guard.py`（`DG005` / `DG006`）与 `scripts/lint.py` 检查。数据库状态的粒度在设计审查和场景验收时核对。所有新功能与缺陷修复必须遵守本契约。
+> **执行口径**：分层依赖和代码规模由 `arch_guard_test.go`、`tools/devtool/diff_guard.go`（`DG005` / `DG006`）与 `tools/devtool/lint.go` 检查。数据库状态的粒度在设计审查和场景验收时核对。所有新功能与缺陷修复必须遵守本契约。
 
 ---
 
 ## 1. 五项核心边界决策
 
-1. **进程与语言边界（纯 Go 单二进制，产品运行时零 Python）**
+1. **进程与语言边界（纯 Go 单二进制，全仓零 `.py`）**
    - `cmd/memlane` 统一提供 `app`、`daemon`、`hook`、`mcp`、`setup`、`dev`。桌面端具备生产态 `RequestSingleInstanceLock` 与开发态按库隔离的 `.app-instance.lock`。后台取得 `.service-owner` 锁并清理过期 `cache/daemon-run`，先监听网关，再在进程内初始化原生引擎。统一 `OwnerCodec` 兼容 `.daemon-owner.json` 与 `.memlane-dev-owner.json`。
    - **双态运行模型**：网关（`gateway_ok`）与记忆引擎（`engine_ok`）解耦；`/api/health` 区分 `ready` / `starting` / `degraded` / `exited`，`/v1/capabilities` 非阻塞返回缓存快照并随引擎就绪递增 `capabilities_epoch`，`/v1/runtime/monitor` 透出 `engine_phase`、`startup_error` 与完整收件箱积压/暂停状态；引擎启动失败或退出不静默自启，网关保持存活继续提供只读浏览与采集入队。
-   - **非 Go 最小运行时区**：仅 `engine/agents/pi/` 无状态 TypeScript 扩展与 `web/official-graph/` 沙箱 JS/TS 图谱。产品运行时零 Python、Cognee、uv、venv。
+   - **全仓语言边界**：Phase C Stage 2 删除全部 16 个 Python 文件，仓库含 `0` 个 `.py` 文件。产品运行时零 Python、Cognee、uv、venv。非 Go 功能代码限于 `engine/agents/pi/` TypeScript 扩展、`web/official-graph/` 沙箱图谱与 `web/website/` 静态官网。
+   - **工程工具隔离**：`tools/devtool/` 仅依赖 Go 标准库，与产品包双向隔离。以薄 POSIX sh 包装器 `scripts/devtool.sh` 与 `scripts/bootstrap.sh` 提供工程与自举入口。
 2. **宿主接入负边界（方案 C：统一 Go `memlane hook` + 极简扩展 + 标准 MCP）**
    - 宿主侧彻底与 Cognee 官方插件及跨代旧插件兼容脱钩，不再向宿主分发 Python Hook 脚本、本地补采队列或运行时补丁。
    - 支持 Shell Hook 的核心宿主（TRAE CN、TraeX、Codex、Antigravity 等）统一配置调用本机 Go 子命令 `memlane hook`（`core/hooks`）；无 Shell Hook 的宿主（`pi`）仅保留极薄无状态事件转发扩展（`engine/agents/pi/`）；其余长尾宿主统一走 Go 网关原生暴露的标准 `/mcp`（`core/gateway/mcp`）。
@@ -62,7 +63,7 @@
 
 ### 机械强制依赖红线
 
-以下全部规则已在 [arch_guard_test.go](../../arch_guard_test.go)、[scripts/diff_guard.py](../../scripts/diff_guard.py) 与 [scripts/lint.py](../../scripts/lint.py) 落地，每次 `go test ./...`、`check.py --changed` 与 `pre-commit` 自动拦截：
+以下全部规则已在 [arch_guard_test.go](../../arch_guard_test.go)、[diff_guard.go](../../tools/devtool/diff_guard.go) 与 [lint.go](../../tools/devtool/lint.go) 落地，通过 Go 全量测试、改动门禁与提交钩子拦截。全仓零 Python 守卫细节见[开发说明](development.md#全仓零-python-守卫)：
 
 | 规则 | 硬约束 | 机械执行点 |
 | --- | --- | --- |
@@ -70,8 +71,9 @@
 | **领域层无 UI 依赖** | `core/*` **严禁** `import` `app/*` 或 `kit/ui` | `arch_guard_test.go` + `DG006` |
 | **UI 层无环隔离** | `app/shell` 禁止导入 `app` 控制器；`overview`/`reading`/`search`/`graph`/`settings` 禁止互相导入或反向导入 `app` 根包；`app/settings` 仅允许白名单依赖 | `arch_guard_test.go` |
 | **引擎隔离** | `core/engine/native` 仅允许自身、`core/engine` 工厂与 `cmd/` 导入。原生包的仓内依赖限于 `core/engine` 接口及原生引擎自身，全仓禁止导入 `core/engine/cognee`，`core/engine/*` 禁止反向导入 `core/domain` | `TestArchitectureImportBoundaries` + `DG006` |
-| **零产品运行时 Python** | `app/`、`cmd/`、`core/`、`engine/`、`engines/`、`internal/`、`kit/` 内 .py 文件数为零 | `TestZeroProductRuntimePython` + `DG005` |
-| **SQLite WAL 限额** | Tier-A Go 生产代码凡开启 SQLite WAL 必须显式配置 `PRAGMA journal_size_limit`（或经共享 opener） | `TestGoSQLiteWALJournalSizeLimit` + `ML016` |
+| **全仓零 `.py`** | Phase C Stage 2 契约覆盖整个仓库 | `TestZeroPythonInRepo` + `DG005` |
+| **工程工具隔离** | `tools/devtool/` 仅用 Go 标准库，禁止与产品包互相导入 | `TestArchitectureImportBoundaries` + `DG006` |
+| **SQLite WAL 限额** | Tier-A Go 生产代码凡开启 SQLite WAL 必须显式配置 `PRAGMA journal_size_limit`（或经共享 opener） | `TestGoSQLiteWALJournalSizeLimit` |
 
 ---
 
@@ -161,11 +163,11 @@ WHERE record_kind = 'message' AND capture_key = ? AND capture_key <> '';
 
 | 分层 | 重构前基线 (`b1a82e0`) | Wave 4 后实测 (非测) | 长期目标上限 | 现状与持续收敛重点 |
 | --- | ---: | ---: | ---: | --- |
-| **产品运行时 Python** | 41,945 *(原 Python 生产)* | 3,229 *(历史薄壳)* | **0** | Phase B 已退役薄壳，由 `DG005` 与 `TestZeroProductRuntimePython` 守护 |
+| **全仓 Python** | 41,945 *(原 Python 生产)* | 3,229 *(历史薄壳)* | **0** | Phase C Stage 2 删除全部 16 个剩余脚本，由 `DG005` 与 `TestZeroPythonInRepo` 守护 |
 | **Go 底座 + 领域 + 入口** (`kit/*` + `core/*` + `cmd/` + 存量 `internal/`) | 16,635 *(原底座)* | 42,425 *(含 `internal/` 11,040)* | **≤ 18,000** *(远期瘦身)* | 已接管原 4 万行 Python 全部控制面/网关/存储/代理，并收敛统一 `OwnerCodec` 与 Gateway-First 守护；后续继续收拢 `internal/*` 残留并精简冗余代码 |
 | **Go 原生桌面 UI** (`app/`) | 41,404 *(`simpledesktop`)* | 41,399 | **≤ 22,000** *(远期瘦身)* | 已完成 6 个无环子包拆分与 `arch_guard_test.go` 隔离；后续持续收敛大文件与旧 UI 样板 |
 | **图谱画布 + 极薄宿主扩展** (`web/official-graph/src` + `engine/agents/pi`) | 7,469 *(含 vendor 5,487)* | **239** *(自研源码)* | **≤ 4,000** *(自研)* | 已达标；已淘汰 OpenCode 厚插件与历史补丁 |
-| **工程脚手架** (`scripts/`) | 14,967 | **2,339** | **≤ 2,500** | 已达标；`scripts/dev.py` 等已退役收归 Go |
+| **工程脚手架** (`scripts/`) | 14,967 | **2,339** | **≤ 2,500** | 已达标；日常运维收归 Go，工程入口由 POSIX sh 包装 |
 
 ---
 

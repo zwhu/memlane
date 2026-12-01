@@ -1,5 +1,5 @@
 #!/bin/sh
-set -eu
+set -efu
 
 REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
 cd "$REPO_ROOT"
@@ -11,17 +11,15 @@ STAGED="$(git diff --cached --no-renames --name-only --diff-filter=ACMRD)"
 [ -n "$STAGED" ] || exit 0
 
 NEEDS_LINT=0
-RUN_LINT_TESTS=0
 NEEDS_DIFF_GUARD=0
 OLD_IFS="$IFS"
 IFS='
 '
 for relpath in $STAGED; do
     case "$relpath" in
-        scripts/lint.py|scripts/test_lint.py)
-            NEEDS_LINT=1
-            RUN_LINT_TESTS=1
-            ;;
+        \"*\") relpath=${relpath#\"}; relpath=${relpath%\"} ;;
+    esac
+    case "$relpath" in
         docs/process/README.md)
             NEEDS_LINT=1
             ;;
@@ -29,14 +27,10 @@ for relpath in $STAGED; do
             echo "pre-commit: 禁止提交过程文档目录产物 ($relpath)，仅允许 docs/process/README.md 入库" >&2
             exit 1
             ;;
-        scripts/*.py)
-            NEEDS_LINT=1
-            NEEDS_DIFF_GUARD=1
-            ;;
         *.py)
             NEEDS_DIFF_GUARD=1
             ;;
-        kit/ui/*.go|app/*.go|app/*/*.go)
+        tools/devtool/*.go|tools/devtool/*/*.go|kit/ui/*.go|app/*.go|app/*/*.go)
             NEEDS_LINT=1
             NEEDS_DIFF_GUARD=1
             ;;
@@ -57,30 +51,17 @@ if [ "$NEEDS_LINT" -eq 0 ] && [ "$NEEDS_DIFF_GUARD" -eq 0 ]; then
     exit 0
 fi
 
-PYTHON_BIN="${PYTHON_BIN:-python3}"
-
 if [ "$NEEDS_LINT" -eq 1 ]; then
     TMPDIR_INDEX="$(mktemp -d "${TMPDIR:-/tmp}/memlane-lint-index.XXXXXX")"
-    trap 'rm -rf "$TMPDIR_INDEX"' EXIT INT TERM
+    trap 'rm -rf "$TMPDIR_INDEX"' 0
+    trap 'exit 1' HUP INT TERM
 
     git checkout-index --all --prefix="$TMPDIR_INDEX/"
-    "$PYTHON_BIN" "$TMPDIR_INDEX/scripts/lint.py"
-    if [ "$RUN_LINT_TESTS" -eq 1 ]; then
-        (cd "$TMPDIR_INDEX" && "$PYTHON_BIN" -m unittest discover -s scripts -p test_lint.py)
-    fi
+    sh "$REPO_ROOT/scripts/devtool.sh" lint "$TMPDIR_INDEX"
 fi
 
-if [ "$NEEDS_DIFF_GUARD" -eq 1 ] && [ -f "$REPO_ROOT/scripts/diff_guard.py" ]; then
+if [ "$NEEDS_DIFF_GUARD" -eq 1 ]; then
     set -- --staged
-    if [ -n "${MEMLANE_ALLOW_NEW_PY:-}" ]; then
-        OLD_IFS="$IFS"
-        IFS=','
-        for pat in $MEMLANE_ALLOW_NEW_PY; do
-            [ -n "$pat" ] || continue
-            set -- "$@" --allow-new-py "$pat"
-        done
-        IFS="$OLD_IFS"
-    fi
     if [ -n "${MEMLANE_ALLOW_CONTRACT:-}" ]; then
         if [ "$MEMLANE_ALLOW_CONTRACT" = "1" ]; then
             set -- "$@" --allow-contract '*'
@@ -94,5 +75,5 @@ if [ "$NEEDS_DIFF_GUARD" -eq 1 ] && [ -f "$REPO_ROOT/scripts/diff_guard.py" ]; t
             IFS="$OLD_IFS"
         fi
     fi
-    "$PYTHON_BIN" "$REPO_ROOT/scripts/diff_guard.py" "$@"
+    sh "$REPO_ROOT/scripts/devtool.sh" diff-guard "$@"
 fi

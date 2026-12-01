@@ -1,7 +1,6 @@
 package memlane
 
 import (
-	"errors"
 	"fmt"
 	"go/ast"
 	"go/build"
@@ -40,6 +39,10 @@ func checkGoFileArchitecture(relPath string, src []byte) []string {
 		}
 		var reason string
 		switch {
+		case strings.HasPrefix(relPath, "tools/devtool/") && !devtoolImportAllowed(importPath):
+			reason = "tools/devtool may only import Go stdlib or tools/devtool packages"
+		case inPackage("tools/devtool") && !strings.HasPrefix(relPath, "tools/devtool/"):
+			reason = "product packages cannot depend on tools/devtool"
 		case inPackage("core/engine/cognee"):
 			reason = "Cognee engine has been retired; use core/engine/native"
 		case path.Dir(relPath) == "app/settings" && !settingsImportAllowed(importPath):
@@ -69,6 +72,18 @@ func checkGoFileArchitecture(relPath string, src []byte) []string {
 		}
 	}
 	return violations
+}
+
+func devtoolImportAllowed(importPath string) bool {
+	const prefix = architectureModule + "/tools/devtool"
+	if importPath == prefix || strings.HasPrefix(importPath, prefix+"/") {
+		return true
+	}
+	if strings.Contains(strings.SplitN(importPath, "/", 2)[0], ".") {
+		return false
+	}
+	pkg, err := build.Default.Import(importPath, "", build.FindOnly)
+	return err == nil && pkg.Goroot
 }
 
 func appFeature(name string) string {
@@ -236,56 +251,65 @@ func TestGoSQLiteWALJournalSizeLimit(t *testing.T) {
 	}, isTierAGoProduction, checkGoFileSQLiteWAL)
 }
 
-var productRuntimePythonDirs = []string{"app", "cmd", "core", "engine", "engines", "internal", "kit"}
-
-func checkProductRuntimePython(root string, dirs []string) []string {
+func checkZeroPythonInRepo(root string) []string {
 	var violations []string
-	for _, dir := range dirs {
-		start := filepath.Join(root, dir)
-		err := filepath.WalkDir(start, func(path string, entry fs.DirEntry, err error) error {
-			if err != nil {
-				if path == start && errors.Is(err, fs.ErrNotExist) {
-					return nil
+	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() {
+			if path != root {
+				switch entry.Name() {
+				case ".git", ".local", ".cache", "build", "vendor", "node_modules":
+					return filepath.SkipDir
 				}
-				return err
-			}
-			if !entry.IsDir() && filepath.Ext(entry.Name()) == ".py" {
-				violations = append(violations, fmt.Sprintf("%s: Python file in product runtime directory", path))
+				if path == filepath.Join(root, "docs", "process") {
+					return filepath.SkipDir
+				}
 			}
 			return nil
-		})
-		if err != nil {
-			violations = append(violations, fmt.Sprintf("walk %s: %v", start, err))
 		}
+		if filepath.Ext(entry.Name()) == ".py" {
+			violations = append(violations, fmt.Sprintf("%s: Python file in repository", path))
+		}
+		return nil
+	})
+	if err != nil {
+		violations = append(violations, fmt.Sprintf("walk %s: %v", root, err))
 	}
 	return violations
 }
 
-func TestZeroProductRuntimePython(t *testing.T) {
-	for _, violation := range checkProductRuntimePython(".", productRuntimePythonDirs) {
+func TestZeroPythonInRepo(t *testing.T) {
+	for _, violation := range checkZeroPythonInRepo(".") {
 		t.Error(violation)
 	}
 }
 
 func TestArchitectureGuardSelfTest(t *testing.T) {
-	t.Run("product runtime Python", func(t *testing.T) {
+	t.Run("zero Python in repository", func(t *testing.T) {
 		root := t.TempDir()
-		dirs := append([]string(nil), productRuntimePythonDirs...)
-		for _, dir := range append([]string{"scripts"}, dirs...) {
-			path := filepath.Join(root, dir)
-			if err := os.MkdirAll(path, 0755); err != nil {
+		blocked := []string{"app/check.py", "core/check.py", "engines/check.py", "root.py", "scripts/check.py", "web/check.py"}
+		skipped := []string{".git", ".local", ".cache", "build", "vendor", "node_modules", "docs/process"}
+		paths := append([]string(nil), blocked...)
+		for _, dir := range skipped {
+			paths = append(paths, dir+"/check.py")
+		}
+		for _, rel := range paths {
+			file := filepath.Join(root, rel)
+			if err := os.MkdirAll(filepath.Dir(file), 0755); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(filepath.Join(path, "check.py"), nil, 0644); err != nil {
+			if err := os.WriteFile(file, nil, 0644); err != nil {
 				t.Fatal(err)
 			}
 		}
-		got := checkProductRuntimePython(root, append(dirs, "missing"))
-		if len(got) != len(dirs) {
-			t.Fatalf("got %d violations, want %d: %v", len(got), len(dirs), got)
+		got := checkZeroPythonInRepo(root)
+		if len(got) != len(blocked) {
+			t.Fatalf("got %d violations, want %d: %v", len(got), len(blocked), got)
 		}
-		for i, dir := range dirs {
-			if want := filepath.Join(root, dir, "check.py") + ":"; !strings.HasPrefix(got[i], want) {
+		for i, rel := range blocked {
+			if want := filepath.Join(root, rel) + ":"; !strings.HasPrefix(got[i], want) {
 				t.Errorf("got %q, want prefix %q", got[i], want)
 			}
 		}
@@ -296,6 +320,13 @@ func TestArchitectureGuardSelfTest(t *testing.T) {
 		file, imported string
 		blocked        bool
 	}{
+		{"tools/devtool/main.go", "fmt", false},
+		{"tools/devtool/main.go", module + "/tools/devtool/release", false},
+		{"tools/devtool/main.go", module + "/core/domain", true},
+		{"tools/devtool/release/build_release.go", module + "/kit/daemon", true},
+		{"tools/devtool/main.go", "golang.org/x/sys/unix", true},
+		{"cmd/memlane/main.go", module + "/tools/devtool", true},
+		{"core/gateway/server.go", module + "/tools/devtool/release", true},
 		{"kit/example/file.go", module, true},
 		{"kit/example/file.go", module + "/core", true},
 		{"kit/example/file.go", module + "/core/domain", true},

@@ -1,14 +1,14 @@
 # 工程规范
 
-2026-11-11 起实施；不改变产品、授权和设计。磁盘规则以 AGENTS.md 最新要求为准：开发态（`scripts/task.py`）最低保留 50 GiB、运行监测低于 55 GiB 停止受管任务；独立 `.app` 安装态监控阈值为最低 2 GiB / 告警线 5 GiB。
+2026-11-11 起实施；不改变产品、授权和设计。磁盘规则以 AGENTS.md 最新要求为准：开发态（`sh scripts/devtool.sh task -- <cmd>`）最低保留 50 GiB、运行监测低于 55 GiB 停止受管任务；独立 `.app` 安装态监控阈值为最低 2 GiB / 告警线 5 GiB。
 
 ## 开发节奏
 
 通用影响分析与排序方法已抽到 [plan-change-impact](../../.agents/skills/plan-change-impact/SKILL.md)。本项目使用[任务说明模板](templates/task-brief-template.md)，写入现有任务／交付账本；产品与设计以对应已确认交接为准。
 
 1. 编码前明确用户主流程、真实入口、前置条件、预期数据变化、不允许变化和证据位置。用例先于代码；诊断问题先复现再修。
-2. 集中修改同一类问题。实施与审核修复期间运行改动感知定向门禁 `python3 scripts/task.py -- python3 scripts/check.py --changed`（覆盖受影响包与全仓 `lint.py`）；授权越界、数据破坏、编译错误和主流程阻断立即修复。
-3. 源码冻结后、打包或提交前由单一验证节点统一执行全量门禁 `python3 scripts/task.py -- python3 scripts/check.py --full`（候选发版用 `--release`，自动串行错峰 `lint` → `go vet/test` → 工程脚本单测与 pi 扩展检查，护住 `perf_budget_test.go`）、组件冻结和完整 App 构建。记录输入摘要、版本和退出码；杜绝编码/审核/提交三方重复跑全量，不为每个间距或文案变更全量打包。
+2. 集中修改同一类问题。实施与审核修复期间运行改动感知定向门禁 `sh scripts/devtool.sh check --changed`（覆盖受影响包与全仓静态检查）；授权越界、数据破坏、编译错误和主流程阻断立即修复。
+3. 源码冻结后、打包或提交前由单一验证节点统一执行全量门禁 `sh scripts/devtool.sh check --full`（候选发版用 `--release`，依次执行静态门禁、Go vet/test 和 pi 扩展检查，Go 全量测试包含性能预算与工程工具单测）、组件冻结和完整 App 构建。记录输入摘要、版本和退出码；杜绝编码/审核/提交三方重复跑全量，不为每个间距或文案变更全量打包。
 4. 同一合成根连续验收。失败保留原回执，按根因类别集中修复和复验；新操作使用新ID，不能覆盖旧失败。
 5. 功能、UI、运行包分别登记。源码测试、协议夹具、模拟窗口、真实Native、实际模型各自只证明对应边界。
 
@@ -18,13 +18,13 @@
 
 | 级别 | 触发边界 | 编排方式（强制上限） | 审核方式 | 门禁归属 |
 | --- | --- | --- | --- | --- |
-| **T0 · 确定性微操作** | ≤3 文件且单目录/单语言；文档或 TODO 更新、单点小修、配置调整、执行打包（**DMG/签名仅限用户明确要求后执行**）、本地 `git commit`/`tag` | 主控直接单步执行；严禁新建 worker、严禁套 `codex exec`、严禁 `/swarm` | 仅改文档/注释/非敏感小修免双审（自查 `git diff`）；**若触及安全/ACL/模型参数/守护锁/原生引擎与历史库边界，自动升格为 T1** | 改 A 类生产代码必跑 `scripts/check.py --changed`（模型路径改动另按模型参数契约回归） |
-| **T1 · 单模块功能 / 定向修复** | 4–15 文件，单一技术层，无跨进程协议或持久化 Schema 变更 | 主控直做，或最多 1 个扁平子代理（隔离排查/单路审）；禁止子代理内再套 `codex exec` 编码 | 触及安全/ACL/存储/模型参数/守护锁/迁移 → 1 路独立审（增量复审 ≤1 轮）；否则自查 | 开发轮 `check.py --changed`；冻结后改生产代码跑 `check.py --full` |
-| **T2 · 单垂直切片跨层开发** | **16–40 文件**（目标 ≤30，软上限 40；含测试 ≤50，净增产码 ≤2,500 行），跨 2–3 层且文件归属可无重叠切分 | 聚焦并行 2–3 路按互斥文件编码 | 走「双独立代码审核与收敛机制（2+1）」 | 编码/审改轮 `check.py --changed`；冻结后单一节点跑 `check.py --full` |
+| **T0 · 确定性微操作** | ≤3 文件且单目录/单语言；文档或 TODO 更新、单点小修、配置调整、执行打包（**DMG/签名仅限用户明确要求后执行**）、本地 `git commit`/`tag` | 主控直接单步执行；严禁新建 worker、严禁套 `codex exec`、严禁 `/swarm` | 仅改文档/注释/非敏感小修免双审（自查 `git diff`）；**若触及安全/ACL/模型参数/守护锁/原生引擎与历史库边界，自动升格为 T1** | 改 A 类生产代码必跑 `sh scripts/devtool.sh check --changed`（模型路径改动另按模型参数契约回归） |
+| **T1 · 单模块功能 / 定向修复** | 4–15 文件，单一技术层，无跨进程协议或持久化 Schema 变更 | 主控直做，或最多 1 个扁平子代理（隔离排查/单路审）；禁止子代理内再套 `codex exec` 编码 | 触及安全/ACL/存储/模型参数/守护锁/迁移 → 1 路独立审（增量复审 ≤1 轮）；否则自查 | 开发轮 `sh scripts/devtool.sh check --changed`；冻结后改生产代码跑 `sh scripts/devtool.sh check --full` |
+| **T2 · 单垂直切片跨层开发** | **16–40 文件**（目标 ≤30，软上限 40；含测试 ≤50，净增产码 ≤2,500 行），跨 2–3 层且文件归属可无重叠切分 | 聚焦并行 2–3 路按互斥文件编码 | 走「双独立代码审核与收敛机制（2+1）」 | 编码/审改轮 `sh scripts/devtool.sh check --changed`；冻结后单一节点跑 `sh scripts/devtool.sh check --full` |
 | **T3 · 大型版本 / 多子系统重构** | 预估 **>40 文件**或包含 ≥2 个独立用户能力 | 须先经 `plan-change-impact` 拆分为多个 T2 垂直切片，严禁 100+ 文件合包开发与合包双审 | 保留 Stage 0 轻量对抗设计收敛（冻结跨层契约）→ **逐切片独立 2+1 双审并提交** | 每切片独立定向门禁 + 合入前全量门禁；候选包再跑发版门禁 |
 
 - **反嵌套铁律**：常规编码、改文档、打包与提交上限 **≤2 层**（主控 → Worker，T0 为 1 层），禁止 Worker 内部再套 `codex exec` 代写代码或提交；仅 T2/T3 双独立审核中为获取异构对抗视角允许调用只读外部模型（如 `codex exec --ephemeral`），且严禁其跑全量测试。
-- **垂直切片 4 条独立性标准**：每个切片须满足 ① 独立编译通过；② 独立跑通受影响单测与 `lint.py`；③ 不破坏日常库与现网兼容（中间态用可选字段或兼容回退过渡）；④ 文件数 ≤30（软上限 40，超限非机械重命名须先拆分或经用户确认豁免）。
+- **垂直切片 4 条独立性标准**：每个切片须满足 ① 独立编译通过；② 独立跑通受影响单测与 `sh scripts/devtool.sh lint`；③ 不破坏日常库与现网兼容（中间态用可选字段或兼容回退过渡）；④ 文件数 ≤30（软上限 40，超限非机械重命名须先拆分或经用户确认豁免）。
 - **流水线审查**：Stage 0 冻结共享接口契约后，解耦切片先完工者立即进入对应模块审查，不死等最慢编码路；全部合入后再做一次轻量跨层接口核对。
 
 ## 双独立代码审核与收敛机制
@@ -34,20 +34,20 @@ T2/T3 双独立审核与 Swarm 审波流程封装为 **Antigravity（`agy`）专
 ### 代码分层归类与 P0 / P1 / P2 判定清单
 
 - **A 类 · 生产核心代码（零 P0 / 零 P1）**：`app/`、`core/`（含原生引擎和 SQLite schema）、`kit/`、`internal/`、`cmd/` 的非测试 Go 生产代码，`runtime_assets.go`、`lint_gate_test.go`、`engine/agents/pi/` 与嵌入资源、`web/official-graph/`（除 `verify.mjs`）、生产发版/守护/门禁脚本及 `.githooks/*`。
-- **B 类 · 测试、验收驱动与开发 harness（仅 4 类真风险可定 P1）**：`**/*_test.go`（`lint_gate_test.go` 除外）、`**/test_*.py`、`scripts/test_*.mjs`、`runtime_assets_test.go`、`scripts/probe_*.py`、`scripts/bench_scaling.py`、`scripts/processing-timings.py`、`scripts/regress-project-queue.sh`、`web/official-graph/verify.mjs`。
+- **B 类 · 测试、验收驱动与开发 harness（仅 4 类真风险可定 P1）**：`**/*_test.go`（`lint_gate_test.go` 除外）、`scripts/test_*.mjs`、`runtime_assets_test.go`、`scripts/regress-project-queue.sh`、`web/official-graph/verify.mjs`。
 - **C 类 · 文档与规范**：`docs/**/*.md`、`AGENTS.md`、`CONTEXT.md`、`README*.md`、`.agents/skills/**`、`.agent/skills/**`。
 
 | 级别 | A 类生产核心代码 | B 类测试与验收脚手架 | C 类文档与规范 |
 | --- | --- | --- | --- |
-| **P0（硬阻断，不可豁免）** | 安全/ACL/凭据泄露；破坏 `.local/daily` 或清空 `build/`；违反原生引擎隔离、历史库只读保护或零运行时 Python 红线；数据丢失/死锁/孤儿进程失控；编译或主流程不可用；违反现行 ML 或 DG 硬门禁 | 破坏宿主运行环境或登录态（误删 `Trae CN`/`Memlane` 目录或日常库）；泄露凭据到日志/仓库；硬编码吞失败致明确假绿 | 引导违背红线的危险命令；正式文档违规引用本地过程目录（触发 `ML018`） |
-| **P1（阻断本轮）** | 真实场景可复现的功能正确性缺陷、并发/状态机竞态、协议/退出码偏差、资源/WAL 泄漏、错误吞噬、模型参数补默认值或丢显式 `0`、画像总超时（`ML006`） | **仅允许 4 类且必须给出真实（非合成 mock）触发路径**：① **假绿风险**（断言缺失/永真/过度 mock）；② **掩盖真实产品缺陷**（吞非零退出码/测错版本或二进制）；③ **环境污染/状态串扰**（未隔离 `$TMPDIR`/`HOME`/残留进程）；④ **凭据泄露/越权写入** | 接口/参数/退出码文档与现行实现直接矛盾且会误导调用 |
+| **P0（硬阻断，不可豁免）** | 安全/ACL/凭据泄露；破坏 `.local/daily` 或清空 `build/`；违反原生引擎隔离、历史库只读保护或全仓零 `.py` 红线；数据丢失/死锁/孤儿进程失控；编译或主流程不可用；违反现行 ML 或 DG 硬门禁 | 破坏宿主运行环境或登录态（误删 `Trae CN`/`Memlane` 目录或日常库）；泄露凭据到日志/仓库；硬编码吞失败致明确假绿 | 引导违背红线的危险命令；正式文档违规引用本地过程目录（触发 `ML018`） |
+| **P1（阻断本轮）** | 真实场景可复现的功能正确性缺陷、并发/状态机竞态、协议/退出码偏差、资源/WAL 泄漏、错误吞噬、模型参数补默认值或丢显式 `0`、画像总超时 | **仅允许 4 类且必须给出真实（非合成 mock）触发路径**：① **假绿风险**（断言缺失/永真/过度 mock）；② **掩盖真实产品缺陷**（吞非零退出码/测错版本或二进制）；③ **环境污染/状态串扰**（未隔离 `$TMPDIR`/`HOME`/残留进程）；④ **凭据泄露/越权写入** | 接口/参数/退出码文档与现行实现直接矛盾且会误导调用 |
 | **P2（记录不阻断，禁拉新轮）** | 命名风格、可读性、非热路径微优化、极端不可达防御分支 | **一律强制归 P2**：仅合成 mock 序列才出现的轮询/重试边角；对上轮新增防御代码的“防御套防御”次生挑刺；测试 helper 重构或文案润色 | 措辞润色、排版微调 |
 
 > **主控预筛降级权**：审稿人对 B 类文件提 P1 但未勾选 ①–④ 且未给真实触发路径的，主控汇总时直接降级为 P2 并记入账本，不下发修复。
 
 ### 「2 轮修复 + 第 3 轮主控裁决（2+1）」收敛协议
 
-1. **Pre-Review Gate**：主控核对切片 ≤40 文件、初始化「已确认契约例外账本」、确认 `scripts/check.py --changed` 已绿并锁定 `R1_BASE_REF`。
+1. **Pre-Review Gate**：主控核对切片 ≤40 文件、初始化「已确认契约例外账本」、确认 `sh scripts/devtool.sh check --changed` 已绿并锁定 `R1_BASE_REF`。
 2. **Round 1（双路独立全量对抗审查）**：双路只读审查 `git diff <slice_base>..HEAD` + 契约摘要 + 例外账本；**审稿人严禁跑全量测试**（单次核实命令 ≤10s）。主控去重汇总、剔除例外账本项、降级不合格 B 类伪 P1、将新增设计取舍立即入账，一次性下发全部确认 P0/P1 修复。零 P0/P1 直接 `CONVERGED`。
 3. **Round 2（增量 diff 定向复审 + 单路已 `APPROVE` 免唤醒）**：仅审查 `git diff <R1_END_REF>..HEAD` 与 R1 问题闭环回执，强制携带更新后的「已确认契约例外账本」，严禁翻案例外账本、全仓重扫或对 B 类防御代码递归追边角。
    - **按域分工双审**：某路 R1 已 `APPROVE` 且增量 diff 未触及其负责域与共享跨层契约文件 → **免唤醒**；
@@ -78,14 +78,14 @@ T2/T3 双独立审核与 Swarm 审波流程封装为 **Antigravity（`agy`）专
 
 工具链固定Go 1.27.4、MyGo v0.7.4，以go.mod/go.sum和scripts/go.sh为准，不改系统默认环境。当前锁版本静态检查采用该Go工具链的gofmt与go vet；尚未引入第三方lint，不能写成已配置golangci-lint。
 
-改动Go文件先gofmt，开发与审改轮优先运行 `python3 scripts/task.py -- python3 scripts/check.py --changed`（或 `sh scripts/go.sh vet ./受影响包` 与定向测试）；冻结后单一全量集成门禁为 `python3 scripts/task.py -- python3 scripts/check.py --full`（覆盖全仓 `lint.py`、`sh scripts/go.sh vet ./...`、`sh scripts/go.sh test -count=1 ./...` 及工程脚本单测与 pi 扩展检查）。有并发所有权变更时对受影响包运行 `--race-pkg` 或 `go test -race`，不重复无关全矩阵。
+Go 文件改动先运行 `gofmt`，开发与审改轮优先运行 `sh scripts/devtool.sh check --changed`（或 `sh scripts/go.sh vet ./受影响包` 与定向测试）；冻结后单一全量集成门禁为 `sh scripts/devtool.sh check --full`（覆盖静态门禁、`sh scripts/go.sh vet ./...`、`sh scripts/go.sh test -count=1 ./...` 与 pi 扩展检查）。有并发所有权变更时对受影响包运行 `--race-pkg` 或 `go test -race`，不重复无关全矩阵。
 
 UI组件保持稳定Key，异步结果核对项目／配置代次和当前操作。任务归daemon所有；UI动效只表达真实状态。布局用实际可用宽度，长正文独立滚动、操作可达；保存与启用、知识与原文分离。实际普通／窄窗口、焦点、草稿、返回路径仍须Native验证。
 
 ## 首装发版门禁
 
-1. **随包 doctor 与 Level 0 本地 30 秒无 Mock 契约冒烟。** [构建脚本](../../scripts/build_release.py)校验许可证、图谱 SHA-256 清单、Info.plist 与 codesign。验签后由 `verify_packaged_cli_doctor` 在临时隔离环境运行 `Memlane doctor --json`，要求退出码 `10`、`schema_version == 1`、`stderr` 为空、无凭据泄露且耗时小于 5 秒。[Level 0 契约冒烟](../../cmd/memlane/release_smoke_test.go)以真实纯 Go 二进制验证冷态基线、锁竞争、鉴权、优雅停服及日常库和真实 HOME 隔离，也可通过 `check.py --release` 触发。检查失败阻断发版与校验和产出，`--skip-contract-smoke` 显式记录 `status="skipped"`，发版门禁拒收。发行包零运行时 Python，首装归档及 Python 资源探针已退役。
-2. **双场景 / 三快照 UTM Level 1 自动化门禁（Codex + TRAE CN，纯 CLI 非交互）。** 每个发布候选记录提交与 `.app` 可执行文件 SHA256。所有 UTM 执行先经环境守卫（原 `scripts/utm_guard.py`）并发运行 3 秒 Fail-Fast 前置探针（DNS/代理/磁盘/宿主登录态 JWT），任一不通过立即以 `exit 31` 中止（明确归属环境阻断，不计入「同一产品缺陷 4 次失败停止」计数）；同时受硬编码不可触碰保护白名单与运行前后哨兵 `HostStateSentinel` 守卫，任何误删或截断宿主登录态/业务数据立报 `exit 32`；同版本热复用须校验可执行文件流式 SHA256 与运行资源指纹，版本不一致报 `exit 33`。禁止 `clean-install`/`half-installed`/`beta2-upgrade` 跨场景复用已初始化热库。按以下两组场景验收：
+1. **随包 doctor 与 Level 0 本地 30 秒无 Mock 契约冒烟。** [构建脚本](../../tools/devtool/release/build_release.go)校验许可证、图谱 SHA-256 清单、Info.plist 与 codesign。验签后由 `verify_packaged_cli_doctor` 在临时隔离环境运行 `Memlane doctor --json`，要求退出码 `10`、`schema_version == 1`、`stderr` 为空、无凭据泄露且耗时小于 5 秒。[Level 0 契约冒烟](../../cmd/memlane/release_smoke_test.go)以真实纯 Go 二进制验证冷态基线、锁竞争、鉴权、优雅停服及日常库和真实 HOME 隔离，也可通过 `sh scripts/devtool.sh check --release` 触发。检查失败阻断发版与校验和产出，`--skip-contract-smoke` 显式记录 `status="skipped"`，发版门禁拒收。发行包零运行时 Python，首装归档及 Python 资源探针已退役。
+2. **双场景 / 三快照 UTM Level 1 自动化门禁（Codex + TRAE CN，纯 CLI 非交互）。** 每个发布候选记录提交与 `.app` 可执行文件 SHA256。所有 UTM 执行先经环境守卫并发运行 3 秒 Fail-Fast 前置探针（DNS/代理/磁盘/宿主登录态 JWT），任一不通过立即以 `exit 31` 中止（明确归属环境阻断，不计入「同一产品缺陷 4 次失败停止」计数）；同时受硬编码不可触碰保护白名单与运行前后哨兵 `HostStateSentinel` 守卫，任何误删或截断宿主登录态/业务数据立报 `exit 32`；同版本热复用须校验可执行文件流式 SHA256 与运行资源指纹，版本不一致报 `exit 33`。禁止 `clean-install`/`half-installed`/`beta2-upgrade` 跨场景复用已初始化热库。按以下两组场景验收：
    - **场景 1 · 净室首装与已有第三方 Hooks。** 在 `clean-codex-traecn` 和 `dirty-hooks-preexisting` 快照分别通过首页或 `start --json` 直接启动随包二进制。核对随包资源、默认原生双库和网关及引擎健康。对 Codex 和 TRAE CN 分别执行 `connect --dry-run` 预览与 `--apply` 接入，检查 TRAE CN 的 `hooks.json` 严格采用 `SessionStart`、`UserPromptSubmit`、`PostToolUse`、`Stop` 四个事件，清除空键并保留第三方配置。真实新会话前，两者的 `verify --stage connection` 均须返回 `11`。发版至少留证一次无预热库的纯 Go 首次启动。
    - **场景 2 · 半装中断恢复与 `beta.2` 升级自愈。** 验证首次准备中断后可以重入，成功后重复启动沿用同一库及服务实例。在 `stuck-beta2-upgrade` 快照中，以当前候选包覆盖安装到仍运行旧版后台的环境，确认 `doctor` 检出 `stale_version_detected=true` 与 `components.complete=true`。依次预览并执行 `repair stale-daemon`、`repair pending-ops`（证据充分的 409 解锁，歧义样本返回 `40` 并保留回执）、`repair trae-hooks`（6→4 事件原子迁移并清理空键）。要求 `verify --stage setup --expect-runtime-current` 返回 `0`，确认旧 Cognee 库仍受只读保护，原生库独立初始化，且受管 `graph_assets` 已切换。最后用 `stop --apply --owner-fingerprint <OWNER_FINGERPRINT>` 优雅停服，确认服务锁释放且 `setup uninstall --host <宿主> --dry-run` 预览通过。
 3. **Level 2 真机 / 实窗闭环验收（拆分为 `--level 2a-check` / `--level 2b-check`，严禁用已初始化热库跳过首装向导）。**
@@ -98,7 +98,7 @@ Codex App Server 宣布在同一回合重试时，模型代理等待该回合最
 
 ### 模型参数契约（2026-11-18，用户明确要求桥接与直连都防复发）
 
-- 静态门禁：`python3 scripts/task.py -- python3 scripts/lint.py` 执行 `ML001–ML003`、`ML007–ML012`、`ML015`、`ML016`、`ML018`。统一门禁另执行 `DG001–DG007`。`go test ./...` 经 `lint_gate_test.go` 恒常运行 `lint.py` 和 `test_lint.py`。违规输出文件、行号与规则编号并以非零退出。检查器定向回归使用 `python3 scripts/task.py -- python3 -m unittest discover -s scripts -p test_lint.py`。
+- 静态门禁：`sh scripts/devtool.sh lint` 执行 `ML008–ML012` 与 `ML018`，`sh scripts/devtool.sh diff-guard` 执行 `DG002–DG007`。违规输出文件、行号与规则编号并以非零退出。Go 全量测试覆盖工程工具，定向回归使用 `sh scripts/go.sh test ./tools/devtool/...`。Stage 2 根测试联动与守卫范围见[开发说明](../architecture/development.md#全仓零-python-守卫)。
 
 - Memlane 未配置的采样/输出参数保持未配置，不补成显式0、1或其他默认值；不得把SDK已有默认行为改成客户端显式参数。桥接模式不开放温度等不受支持字段；直连用户显式填写的0必须保留。
 - 启动、验证与在线切换使用同一份原生提炼配置契约，由 [model.go](../../core/engine/native/model.go) 与 [completer.go](../../core/engine/native/completer.go) 承接。各次操作隔离旧配置、回退项与凭据。
@@ -111,9 +111,9 @@ UI动作→IPC请求→后台任务→模型网关各层关联操作ID／任务I
 
 ## Harness复用
 
-通用验收设计、证据审阅与缺陷归类方法已抽到 [verify-continuous-scenarios](../../.agents/skills/verify-continuous-scenarios/SKILL.md)，复用 `scripts/task.py` 磁盘门禁。现有具体驱动按任务逐步接入，不把新入口描述为全部 Native 验收已统一；失败阈值及停止范围继续按上文执行。
+通用验收设计、证据审阅与缺陷归类方法已抽到 [verify-continuous-scenarios](../../.agents/skills/verify-continuous-scenarios/SKILL.md)，复用 `sh scripts/devtool.sh task -- <cmd>` 磁盘门禁。现有具体驱动按任务逐步接入，不把新入口描述为全部 Native 验收已统一；失败阈值及停止范围继续按上文执行。
 
-优先复用现有 MyGo Tester／headless 组件测试（`app/*_test.go`、`perf_budget_test.go`）、受控图谱验证（`web/official-graph/verify.mjs` 与 `-tags memlane_graph_e2e` 调试入口）、IPC 与实际窗口核验，不搭另一套 UI 引擎（早期 `scripts/verify-window.py` 已随旧导航精简移除）。普通包不能携带 e2e 探针。
+优先复用现有 MyGo Tester／headless 组件测试（`app/*_test.go`、`perf_budget_test.go`）、受控图谱验证（`web/official-graph/verify.mjs` 与 `-tags memlane_graph_e2e` 调试入口）、IPC 与实际窗口核验，不搭另一套 UI 引擎。普通包不能携带 e2e 探针。
 
 每个驱动须校验synthetic_only标记、bundle/root、实际可执行文件与版本；输出阶段结果和证据，超时不得静默重跑收费任务。数据库快照与进程退出分别验证；不要把无窗口capture当实际Native截图。当前统一Harness尚未完成，见清单。
 
@@ -146,5 +146,5 @@ UI动作→IPC请求→后台任务→模型网关各层关联操作ID／任务I
 
 1. **全仓零断链**：扫描全部已跟踪 `.md` 文件的相对路径链接，要求 `broken_links == 0`（无指向已删文档、旧目录或旧图片的死链）。
 2. **代码事实一致**：`AGENTS.md`、`README*.md`、`docs/architecture/{overview,development}.md` 中的路径、命令、规则编号与当前源码和门禁 100% 一致。
-3. **静态门禁全绿**：运行 `python3 scripts/task.py -- python3 scripts/lint.py`（含 `ML018` 正式文档隔离检查）及 `python3 scripts/task.py -- python3 scripts/check.py --changed` 通过。
+3. **静态门禁全绿**：运行 `sh scripts/devtool.sh lint`（含 `ML018` 正式文档隔离检查）及 `sh scripts/devtool.sh check --changed` 通过。
 4. **视觉复核（涉及架构图更新时）**：新版流动 SVG 必须通过 XML 校验并渲染 PNG 目视核查无文字裁切、无箭头重叠后再合入。

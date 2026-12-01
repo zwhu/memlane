@@ -4,7 +4,7 @@
 
 ## 启动与运维
 
-Phase B Post-B1 后，日常开发运维统一由 Go 单二进制入口 `cmd/memlane dev` 承接（原 `scripts/dev.py` 已退役），默认读取 `.local/daily/runtime.json`（亦可用 `MEMLANE_DEV_RUNTIME_CONFIG` 或 `--config` 指定绝对路径）：
+Phase B Post-B1 后，日常开发运维统一由 Go 单二进制入口 `cmd/memlane dev` 承接，默认读取 `.local/daily/runtime.json`（亦可用 `MEMLANE_DEV_RUNTIME_CONFIG` 或 `--config` 指定绝对路径）：
 
 ```sh
 # 启动后台网关/引擎与桌面窗口
@@ -32,36 +32,35 @@ sh scripts/go.sh run ./cmd/memlane setup doctor --json
 ### 开发态运维约束
 
 - **单一日常库与重启边界**：日常运行、桌面与真机验证使用同一配置库。新库默认 `~/.memlane/library-native`。旧 `~/.memlane/library`、`.local/daily/official-store` 与带 Cognee 标记的历史库只读保护，原生启动拒绝打开。修改服务源码、模型或配置时先用原配置 `dev stop`，再修改并 `dev start`。电脑重启后手动启动，开发态不注册 helper。
-- **磁盘门禁与仓库钩子**：受管开发任务经 `scripts/task.py` 执行，至少保留 `50 GiB` 可用磁盘空间（运行中低于 `55 GiB` 自动停止；独立 `.app` 安装态监控阈值为最低 `2 GiB` / 告警线 `5 GiB`）。首次提交前执行 `sh scripts/install-hooks.sh` 启用局部 `.githooks` 与仓库级提交身份守卫（不改全局 `~/.gitconfig`）。除非用户明确要求，开发阶段不执行 DMG 打包、签名、公证、更新或 helper 安装。
-- **MyGo 字体抗锯齿补丁**：首页字体抗锯齿通过 `scripts/patches/mygo-antialiased.json` 固定 MyGo 0.7.4 两个源文件及其 SHA，`scripts/go.sh` 经 `scripts/mygo_sdk.py` 在 `.local/mygo-sdk/` 准备私有 SDK 并通过 `-modfile` 编译（不改模块缓存与 `go.mod`/`go.sum`）；升级 MyGo 前需先评审该补丁，上游支持等价主题标志后移除。
+- **磁盘门禁与仓库钩子**：受管开发任务经 `sh scripts/devtool.sh task -- <cmd>` 执行，至少保留 `50 GiB` 可用磁盘空间（运行中低于 `55 GiB` 自动停止；独立 `.app` 安装态监控阈值为最低 `2 GiB` / 告警线 `5 GiB`）。首次提交前执行 `sh scripts/install-hooks.sh` 启用局部 `.githooks` 与仓库级提交身份守卫（不改全局 `~/.gitconfig`）。除非用户明确要求，开发阶段不执行 DMG 打包、签名、公证、更新或 helper 安装。
+- **MyGo 字体抗锯齿补丁**：首页字体抗锯齿通过 `scripts/patches/mygo-antialiased.json` 固定 MyGo 0.7.4 两个源文件及其 SHA，`scripts/go.sh` 经 `sh scripts/devtool.sh go-exec` 调用 [MyGo SDK 工具](../../tools/devtool/mygo_sdk.go)，在 `.local/mygo-sdk/` 准备私有 SDK 并通过 `-modfile` 编译（不改模块缓存与 `go.mod`/`go.sum`）；升级 MyGo 前需先评审该补丁，上游支持等价主题标志后移除。
 - **代码图谱配置**：使用根目录 `mcp-arch.yaml` 的官方 Enola 配置，保留除 `manifests` 外全部默认源码解析器（停用 `manifests` 以防绕过忽略规则扫描 `build/`），更改索引配置后在项目图谱页手动更新，不启动文件监听。
 
 ## 统一门禁与静态检查
 
-```sh
-# 统一改动感知 / 冻结 / 发版门禁（开发与审改用 --changed / --staged；源码冻结后单一节点用 --full；候选发版用 --release）
-python3 scripts/task.py -- python3 scripts/check.py {--changed|--staged|--full|--release}
+Phase C Stage 2 已删除全部 16 个 Python 文件，全仓含 `0` 个 `.py` 文件。[独立工程工具](../../tools/devtool/) 仅依赖 Go 标准库，由 [bootstrap.sh](../../scripts/bootstrap.sh) 和 [devtool.sh](../../scripts/devtool.sh) 提供薄 POSIX sh 入口。
 
-# Go 全量测试（自动联动 arch_guard_test.go、app/perf_budget_test.go 与 lint_gate_test.go）与静态分析
+```sh
+sh scripts/bootstrap.sh
+sh scripts/devtool.sh check --changed
+sh scripts/devtool.sh lint
+sh scripts/devtool.sh diff-guard
 sh scripts/go.sh test ./...
 sh scripts/go.sh vet ./...
-
-# 零依赖静态检查与增量架构/防过度防御门禁
-python3 scripts/task.py -- python3 scripts/lint.py
-python3 scripts/task.py -- python3 scripts/diff_guard.py
-
-# 工程脚本回归
-python3 scripts/task.py -- python3 -m unittest discover -s scripts -p "test_*.py"
+sh scripts/go.sh test ./tools/devtool/...
 ```
 
-现行自动化架构与静态规则覆盖三套互补门禁（其中 `lint.py` + `test_lint.py` 与 `arch_guard_test.go` 由 `sh scripts/go.sh test ./...` 恒常强制执行）：
-
-- [check.py](../../scripts/check.py) 使用 `sys.executable` 运行开发脚本，套件包含 `lint`、`lint_tests`、`diff_guard`、`go_vet`、`go_test`、`scripts_tests`、`pi_extension`，发版另跑 `release_contract_smoke`。原 `cognee_tests` 已退役。
-- [lint.py](../../scripts/lint.py) 现行规则为 `ML001–ML003`、`ML007–ML012`、`ML015`、`ML016`、`ML018`。薄壳规则 `ML023` 已退役。Go 全量测试经 [lint_gate_test.go](../../lint_gate_test.go) 执行静态检查及其回归。
-- [diff_guard.py](../../scripts/diff_guard.py) 执行 `DG001–DG007`。其中 `DG005` 无条件阻断新增运行时 Python，`DG006` 守卫 Go 分层并禁止旧引擎导入，`DG007` 保护契约测试与 golden 样本。详细口径见[架构治理](../engineering/architecture-governance-and-py-freeze.md)。
-- [arch_guard_test.go](../../arch_guard_test.go) 中 `TestArchitectureImportBoundaries` 守卫通用层、领域层、桌面无环与引擎隔离，`TestGoSQLiteWALJournalSizeLimit` 守卫 WAL 限额，`TestZeroProductRuntimePython` 守卫运行时目录零 .py 文件。
+- [check.go](../../tools/devtool/check.go) 支持 `--changed`、`--staged`、`--pre-push`、`--full`、`--release`。审改使用 `--changed`，冻结后由单一节点执行 `--full`，候选发版使用 `--release`。全量检查含静态门禁、Go vet/test（自动包含工程工具单测）和 pi 扩展检查，发版另跑 `TestReleaseContractSmoke`。
+- [lint.go](../../tools/devtool/lint.go) 执行 `ML008–ML012`（动效、性能与首页冷启动）和 `ML018`（正式文档隔离）。[lint_gate_test.go](../../lint_gate_test.go) 直接调用 `sh scripts/devtool.sh lint`。
+- [diff_guard.go](../../tools/devtool/diff_guard.go) 执行 `DG002–DG007`。`DG005` 无条件阻断全仓新增 `.py`，`DG006` 使用 Go AST 检查分层与工具隔离并禁用旧引擎导入，`DG007` 保护契约测试与 golden 样本。
+- [arch_guard_test.go](../../arch_guard_test.go) 运行 `TestArchitectureImportBoundaries`（含工程工具标准库约束与产品隔离）、`TestGoSQLiteWALJournalSizeLimit` 和 `TestZeroPythonInRepo`。
+- [go.sh](../../scripts/go.sh) 通过 `go-exec` 应用磁盘守卫与 MyGo SDK 补丁。任意受管任务使用 `sh scripts/devtool.sh task -- <cmd>`，磁盘清理使用 `sh scripts/devtool.sh disk-space`。
 
 完整任务分级、双审收敛与发版验收门禁见 [工程规范](../engineering/workflow.md)。
+
+### 全仓零 Python 守卫
+
+根架构测试扫描全仓源码，跳过本地缓存、构建产物与第三方依赖目录。`DG005` 对所有目录新增的 `.py` 文件无条件阻断，无豁免。
 
 ## `runtime.json` 与凭据隔离
 
@@ -96,4 +95,4 @@ python3 scripts/task.py -- python3 -m unittest discover -s scripts -p "test_*.py
 
 安装后的 App 与 CLI 复用同一启动路径。通过首页或 `start --json` 创建或打开原生双 SQLite 库，以 `doctor --json` 和 `/api/health` 核对网关与引擎状态。产品运行时零 Python、Cognee、uv、venv。库迁移工具 [scripts/store-move/](../../scripts/store-move/) 同时处理 `memlane.sqlite3` 与 `memory.sqlite3`，校验 WAL/SHM，并处理原生配置的 `store_root` 与 `embedding.api_key_file`。
 
-[发版脚本](../../scripts/build_release.py)校验 `LICENSE`、`NOTICE`、`THIRD_PARTY_LICENSES.md`、`web/official-graph/dist` SHA-256 清单、Info.plist 与 codesign，运行随包 CLI 的 `verify_packaged_cli_doctor`（`doctor --json`）及 Level 0 `TestReleaseContractSmoke`，并复核 DMG 与 `SHA256SUMS.txt`。发行包已移除 Cognee/Python 及首装归档，原 `--check-first-store-resources` Python 探针已退役。完整发版要求见[首装发版门禁](../engineering/workflow.md#首装发版门禁)。
+Stage 2 发版入口为 `sh scripts/devtool.sh build-release`，官网物料入口为 `sh scripts/devtool.sh prepare-release-site`。[发版构建](../../tools/devtool/release/build_release.go)校验 `LICENSE`、`NOTICE`、`THIRD_PARTY_LICENSES.md`、`web/official-graph/dist` SHA-256 清单、Info.plist 与 codesign，运行随包 CLI 的 `verify_packaged_cli_doctor`（`doctor --json`）及 Level 0 `TestReleaseContractSmoke`，并复核 DMG 与 `SHA256SUMS.txt`。发行包已移除 Cognee/Python 及首装归档，原 `--check-first-store-resources` Python 探针已退役。官网物料实现见 [prepare_release_site.go](../../tools/devtool/site/prepare_release_site.go)。完整发版要求见[首装发版门禁](../engineering/workflow.md#首装发版门禁)。

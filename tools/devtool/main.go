@@ -6,6 +6,9 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/zwhu/memlane/tools/devtool/release"
+	"github.com/zwhu/memlane/tools/devtool/site"
 )
 
 var extraCommands = map[string]func([]string) int{}
@@ -32,14 +35,18 @@ func repoRoot() (string, error) {
 }
 
 var builtinCommands = map[string]func([]string) int{
-	"disk-space": runDiskSpace,
-	"task":       runTask,
-	"mygo-sdk":   runMyGoSDK,
-	"go-exec":    runGoExec,
-	"lint":       runLint,
-	"diff-guard": runDiffGuard,
-	"check":      runCheck,
+	"disk-space":           runDiskSpace,
+	"task":                 runTask,
+	"mygo-sdk":             runMyGoSDK,
+	"go-exec":              runGoExec,
+	"lint":                 runLint,
+	"diff-guard":           runDiffGuard,
+	"check":                runCheck,
+	"build-release":        release.RunBuildRelease,
+	"prepare-release-site": site.RunPrepareReleaseSite,
 }
+
+func init() { release.PrepareSDKFunc = prepareMyGoSDK }
 
 func dispatch(args []string) int {
 	if len(args) == 0 || args[0] == "help" || args[0] == "-h" || args[0] == "--help" {

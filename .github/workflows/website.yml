@@ -22,6 +22,9 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
       - name: Prepare website
         env:
           GH_TOKEN: ${{ github.token }}
@@ -29,13 +32,13 @@ jobs:
         run: |
           output="$RUNNER_TEMP/memlane-site"
           if [ -z "$RELEASE_TAG" ]; then
-            python3 web/prepare_release_site.py "$output"
+            sh scripts/devtool.sh prepare-release-site "$output"
             exit 0
           fi
           test "$(gh release view --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft -- "$RELEASE_TAG")" = false
           gh release download --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/memlane-release" \
             --pattern "Memlane-${RELEASE_TAG#v}-arm64.dmg" --pattern SHA256SUMS.txt -- "$RELEASE_TAG"
-          python3 web/prepare_release_site.py "$output" --tag "$RELEASE_TAG" --assets "$RUNNER_TEMP/memlane-release" \
+          sh scripts/devtool.sh prepare-release-site "$output" --tag "$RELEASE_TAG" --assets "$RUNNER_TEMP/memlane-release" \
             --repository "$GITHUB_REPOSITORY"
       - uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4.0.0
         with:

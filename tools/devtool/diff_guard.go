@@ -459,14 +459,7 @@ func diffGuard(root string, opts guardOptions) (guardReport, error) {
 			report.block("DG004", rel, 1, fmt.Sprintf("改动越界：文件不在允许范围 (--allow %s) 内", strings.Join(opts.Allow, ", ")))
 		}
 		if status == "A" && strings.HasSuffix(rel, ".py") {
-			switch {
-			case hasPathPrefix(rel, "engines/", "engine/", "core/", "cmd/", "internal/", "kit/", "app/"):
-				report.block("DG005", rel, 1, "产品运行时目录禁止新增 Python 文件")
-			case matchesGuardPatterns(rel, opts.AllowNewPy, true):
-				report.audit("approved_new_py", rel, 1, "已通过 --allow-new-py 放行新增 Python 文件")
-			default:
-				report.block("DG005", rel, 1, "禁止随意新增 Python 文件。确需新增时请经人工确认并通过 --allow-new-py 放行")
-			}
+			report.block("DG005", rel, 1, "全仓已实现零 Python，禁止新增 .py 文件")
 		}
 		waived := matchesGuardPatterns(rel, opts.AllowContract, true)
 		if status == "D" {
