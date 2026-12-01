@@ -51,8 +51,10 @@ func lookupProjectFileRoot(ctx context.Context, syncer engine.FileSyncer, ds, pa
 }
 
 func (s *Server) syncProjectFiles(w http.ResponseWriter, r *http.Request) {
-	startBindingGen := s.bindingGen.Load()
+	s.registryMu.Lock()
 	project, syncer, ok := s.projectFileAccess(w, r)
+	startGen := s.projectBindingGen(project.ID)
+	s.registryMu.Unlock()
 	if !ok {
 		return
 	}
@@ -128,7 +130,7 @@ func (s *Server) syncProjectFiles(w http.ResponseWriter, r *http.Request) {
 			Scope: engine.Scope{DatasetID: project.DatasetID}, RootID: rootID, CanonicalPath: path,
 			BindingVersion: int64(project.DesiredRevision),
 			VerifyBinding: func(ctx context.Context) error {
-				return s.verifyProjectFileBinding(ctx, lifetime, project, path, startBindingGen)
+				return s.verifyProjectFileBinding(ctx, lifetime, project, path, startGen)
 			},
 		})
 		cancel()
@@ -155,7 +157,7 @@ func (s *Server) syncProjectFiles(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) verifyProjectFileBinding(ctx, lifetime context.Context, project domain.Project, path string, startBindingGen uint64) error {
+func (s *Server) verifyProjectFileBinding(ctx, lifetime context.Context, project domain.Project, path string, startGen uint64) error {
 	if err := s.registryMu.LockContext(ctx); err != nil {
 		return err
 	}
@@ -171,7 +173,7 @@ func (s *Server) verifyProjectFileBinding(ctx, lifetime context.Context, project
 	if err != nil {
 		return err
 	}
-	if s.bindingGen.Load() != startBindingGen || current.DatasetID != project.DatasetID || current.DesiredRevision != project.DesiredRevision {
+	if s.projectBindingGen(project.ID) != startGen || current.DatasetID != project.DatasetID || current.DesiredRevision != project.DesiredRevision {
 		return engine.ErrConflict
 	}
 	for _, alias := range current.Aliases {

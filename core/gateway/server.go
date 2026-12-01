@@ -13,7 +13,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/zwhu/memlane/core/domain"
@@ -108,7 +107,7 @@ type Server struct {
 	mu           sync.Mutex
 	listener     *loopback
 	registryMu   registryMutex
-	bindingGen   atomic.Uint64
+	bindingGen   map[string]uint64 // guarded by registryMu
 	generationMu sync.Mutex
 	commonMu     sync.Mutex
 	catalogSync  catalogSyncCoordinator

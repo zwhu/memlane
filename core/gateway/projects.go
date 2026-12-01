@@ -332,6 +332,18 @@ func (s *Server) validProject(ctx context.Context, p domain.Project) error {
 	return nil
 }
 
+// Both generation helpers require registryMu to be held.
+func (s *Server) projectBindingGen(projectID string) uint64 {
+	return s.bindingGen[projectID]
+}
+
+func (s *Server) bumpProjectBindingGen(projectID string) {
+	if s.bindingGen == nil {
+		s.bindingGen = make(map[string]uint64)
+	}
+	s.bindingGen[projectID]++
+}
+
 func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 	var in projectInput
 	if !decodeJSON(w, r, s.cfg.MaxBodyBytes, &in) {
@@ -383,7 +395,7 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, err)
 		return
 	}
-	s.bindingGen.Add(1)
+	s.bumpProjectBindingGen(p.ID)
 	if reconnected && p.DatasetID != "" {
 		if err := s.cfg.Store.ClearRemovedSessionOwners(ctx, p.DatasetID); err != nil {
 			log.Printf("gateway project reconnect clear removed session owners: %s", sanitizeError(err))
@@ -425,7 +437,7 @@ func (s *Server) changeProject(w http.ResponseWriter, r *http.Request, change fu
 		writeDomainError(w, err)
 		return
 	}
-	s.bindingGen.Add(1)
+	s.bumpProjectBindingGen(p.ID)
 	s.getProject(w, r)
 }
 
@@ -467,7 +479,7 @@ func (s *Server) toggleCapture(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, err)
 		return
 	}
-	s.bindingGen.Add(1)
+	s.bumpProjectBindingGen(p.ID)
 	s.respondProject(w, r, p, 200)
 }
 
@@ -505,7 +517,7 @@ func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, err)
 		return
 	}
-	s.bindingGen.Add(1)
+	s.bumpProjectBindingGen(id)
 	w.WriteHeader(204)
 }
 

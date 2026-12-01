@@ -148,16 +148,28 @@ func (e *Engine) SyncFiles(ctx context.Context, req engine.FileSyncRequest) (eng
 	if bindingErr == nil {
 		bindingErr = verifyScanRoot(req.CanonicalPath, opened)
 	}
+	holdCtx, releaseHold := context.WithCancel(context.Background())
+	defer releaseHold()
 	if bindingErr == nil && req.VerifyBinding != nil {
-		bindingErr = req.VerifyBinding(workCtx)
+		stopBridge := context.AfterFunc(workCtx, releaseHold)
+		bindingErr = req.VerifyBinding(holdCtx)
+		// Cancellation can interrupt lock acquisition, but the hold must
+		// survive publication and any rollback.
+		stopped := stopBridge()
+		if !stopped || workCtx.Err() != nil {
+			releaseHold()
+			return cancelled()
+		}
 		if bindingErr == nil {
 			bindingErr = verifyScanRoot(req.CanonicalPath, opened)
 		}
 	}
 	if workCtx.Err() != nil {
+		releaseHold()
 		return cancelled()
 	}
 	if bindingErr != nil {
+		releaseHold()
 		err := finish(FileScanAbortedUnbind)
 		return out, errors.Join(engine.ErrConflict, err)
 	}
@@ -419,10 +431,11 @@ func (w *fileWalk) stopBudget(reason string) {
 }
 
 func (w *fileWalk) file(root *os.Root, rel, name string, info os.FileInfo) {
-	w.attemptedFiles++
-	if w.attemptedFiles == w.req.MaxFiles {
-		defer w.stopBudget("budget_max_files_exceeded")
+	if w.attemptedFiles >= w.req.MaxFiles {
+		w.stopBudget("budget_max_files_exceeded")
+		return
 	}
+	w.attemptedFiles++
 	if !textFile(name) || info.Size() > w.req.MaxFileBytes {
 		w.out.SkippedCount++
 		return

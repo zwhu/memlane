@@ -359,3 +359,49 @@ func TestProjectFilesBindingLockCancellation(t *testing.T) {
 	}
 	manage(t, s, "POST", "/api/projects/p/files/sync", "", 200)
 }
+
+func TestProjectFilesBindingGenerationIsolated(t *testing.T) {
+	stub := &projectFilesStub{MemoryEngine: newFakeEngine()}
+	s, _, _ := testServer(t, func(c *Config) { c.Engine = stub })
+	manage(t, s, "POST", "/api/projects", `{"id":"other","name":"Other"}`, 201)
+	started := make(chan struct{})
+	resume := make(chan struct{})
+	defer close(resume)
+	stub.sync = func(ctx context.Context, req engine.FileSyncRequest) (engine.FileSyncResult, error) {
+		close(started)
+		select {
+		case <-resume:
+		case <-ctx.Done():
+			return engine.FileSyncResult{}, ctx.Err()
+		}
+		if err := req.VerifyBinding(ctx); err != nil {
+			return engine.FileSyncResult{}, err
+		}
+		return engine.FileSyncResult{OK: true, Phase: "completed"}, nil
+	}
+
+	req := httptest.NewRequest("POST", "/api/projects/p/files/sync", nil).WithContext(t.Context())
+	req.Header.Set("X-Memlane-Management", testManagement)
+	finished := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, req)
+		finished <- w
+	}()
+	awaitFileRoute(t, started)
+	manage(t, s, "PUT", "/api/projects/other/name", `{"name":"Renamed"}`, 200)
+	body, err := json.Marshal(map[string][]string{"aliases": {t.TempDir()}})
+	must(t, err)
+	manage(t, s, "PATCH", "/api/projects/other", string(body), 200)
+	select {
+	case resume <- struct{}{}:
+	case <-t.Context().Done():
+		t.Fatal(t.Context().Err())
+	}
+	w := awaitFileRoute(t, finished)
+	var scan engine.FileSyncResult
+	must(t, json.Unmarshal(w.Body.Bytes(), &scan))
+	if w.Code != 200 || !scan.OK || scan.Phase != "completed" {
+		t.Fatalf("sync response = %d %s", w.Code, w.Body)
+	}
+}

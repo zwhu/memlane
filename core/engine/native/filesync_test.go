@@ -584,3 +584,101 @@ func TestFileSyncReadyBackfillRestarts(t *testing.T) {
 		t.Fatal(space, after, hits)
 	}
 }
+
+func TestFileSyncMaxFilesBoundary(t *testing.T) {
+	e := openTest(t, nil)
+	req := fileScanRequest(t)
+	root := req.CanonicalPath
+	writeScannedFile(t, root, "old.txt", "previously indexed")
+	runFileScan(t, e, req, FileScanCompleted)
+	must(t, os.Remove(filepath.Join(root, "old.txt")))
+	for _, name := range []string{"a.txt", "b.txt", "c.txt", "d.txt"} {
+		writeScannedFile(t, root, name, name)
+	}
+	req.MaxFiles = 3
+	partial := runFileScan(t, e, req, FileScanPartialError)
+	files := listScannedFiles(t, e, req)
+	if partial.ScannedCount != 3 || partial.DeletedCount != 0 ||
+		!slices.Equal(partial.ErrorDirs, []string{"budget_max_files_exceeded"}) || len(files) != 4 ||
+		!slices.ContainsFunc(files, func(f engine.FileEntry) bool { return f.SourcePath == "old.txt" }) {
+		t.Fatal(partial, files)
+	}
+
+	opened, err := os.OpenRoot(root)
+	must(t, err)
+	defer opened.Close()
+	var reads []string
+	walk := fileWalk{ctx: t.Context(), req: req, out: &engine.FileSyncResult{}}
+	walk.readFile = func(root *os.Root, name string, info os.FileInfo, limit int64) ([]byte, error) {
+		reads = append(reads, name)
+		return readScanFile(root, name, info, limit)
+	}
+	walk.req.MaxFileBytes, walk.req.MaxTotalBytes = DefaultFileSyncMaxFile, DefaultFileSyncMaxTotal
+	walk.directory(opened, ".")
+	if !slices.Equal(reads, []string{"a.txt", "b.txt", "c.txt"}) {
+		t.Fatalf("opened files = %v", reads)
+	}
+
+	must(t, os.Remove(filepath.Join(root, "d.txt")))
+	complete := runFileScan(t, e, req, FileScanCompleted)
+	files = listScannedFiles(t, e, req)
+	if complete.ScannedCount != 3 || complete.DeletedCount != 1 || len(files) != 3 ||
+		slices.ContainsFunc(files, func(f engine.FileEntry) bool { return f.SourcePath == "old.txt" }) {
+		t.Fatal(complete, files)
+	}
+}
+
+type fileSyncWriteStore struct {
+	Store
+	write func(context.Context, func(*sql.Tx) error) error
+}
+
+func (s fileSyncWriteStore) WithWriteTx(ctx context.Context, fn func(*sql.Tx) error) error {
+	return s.write(ctx, fn)
+}
+
+func TestFileSyncBindingHeldDuringCancelledWrite(t *testing.T) {
+	e := openTest(t, nil)
+	req := fileScanRequest(t)
+	writeScannedFile(t, req.CanonicalPath, "a.txt", "new content")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var holdCtx context.Context
+	req.VerifyBinding = func(ctx context.Context) error {
+		holdCtx = ctx
+		return nil
+	}
+	store := e.store
+	writes := 0
+	publishRan := false
+	e.store = fileSyncWriteStore{Store: store, write: func(ctx context.Context, fn func(*sql.Tx) error) error {
+		writes++
+		if writes != 2 {
+			return store.WithWriteTx(ctx, fn)
+		}
+		err := store.WithWriteTx(ctx, func(tx *sql.Tx) error {
+			if err := fn(tx); err != nil {
+				return err
+			}
+			publishRan = true
+			cancel()
+			<-ctx.Done()
+			if err := holdCtx.Err(); err != nil {
+				t.Errorf("binding hold ended during publication: %v", err)
+			}
+			return ctx.Err()
+		})
+		if err := holdCtx.Err(); err != nil {
+			t.Errorf("binding hold ended before the write returned: %v", err)
+		}
+		return err
+	}}
+	out, err := e.SyncFiles(ctx, req)
+	must(t, err)
+	if !publishRan || !out.OK || out.Phase != "cancelled" || len(listScannedFiles(t, e, req)) != 0 {
+		t.Fatalf("publish ran = %v, scan = %+v", publishRan, out)
+	}
+	if holdCtx.Err() != context.Canceled {
+		t.Fatalf("binding hold after sync = %v", holdCtx.Err())
+	}
+}
