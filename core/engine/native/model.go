@@ -356,6 +356,8 @@ func (e *Engine) ApplyModel(ctx context.Context, req engine.ApplyModelRequest) (
 		// the active operation can restore its connection configuration after Open.
 		if e.model.LastOpID == req.OperationID && e.model.config == nil {
 			e.model.config = config
+		}
+		if e.model.Mode == "ready" {
 			e.wakeConflictRecovery()
 		}
 		return out, nil
@@ -394,6 +396,9 @@ func (e *Engine) ApplyModel(ctx context.Context, req engine.ApplyModelRequest) (
 		_ = e.waitForExtracts(grace)
 		stop()
 		if len(e.activeTasks) > 0 {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return engine.ApplyModelResult{}, ctxErr
+			}
 			failureClass = "drain_timeout"
 			return engine.ApplyModelResult{}, handoffBusy()
 		}

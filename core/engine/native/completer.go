@@ -15,15 +15,61 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/zwhu/memlane/core/engine"
 )
 
 // HTTPCompleter implements the OpenAI-compatible completion wire protocol.
-type HTTPCompleter struct{ Client *http.Client }
+type HTTPCompleter struct {
+	Client          *http.Client
+	IdleReadTimeout time.Duration
+}
 
 var _ Completer = HTTPCompleter{}
+
+const defaultCompletionIdleReadTimeout = 90 * time.Second
+
+type completionBody struct {
+	io.Reader
+	close func() error
+}
+
+func (b completionBody) Close() error { return b.close() }
+
+func readBodyWithIdleTimeout(ctx context.Context, body io.ReadCloser, limit int64, idleTimeout time.Duration) ([]byte, error) {
+	if idleTimeout <= 0 {
+		idleTimeout = defaultCompletionIdleReadTimeout
+	}
+	var timedOut atomic.Bool
+	read := func(p []byte) (int, error) {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		done := make(chan struct{})
+		timer := time.AfterFunc(idleTimeout, func() {
+			defer close(done)
+			timedOut.Store(true)
+			_ = body.Close()
+		})
+		n, err := body.Read(p)
+		if !timer.Stop() {
+			// Join the callback before starting another read or closing the body.
+			<-done
+		}
+		if timedOut.Load() {
+			return n, fmt.Errorf("%w: response body idle timeout", ErrCompleterUnavailable)
+		}
+		return n, err
+	}
+	return io.ReadAll(io.LimitReader(completionBodyReader(read), limit))
+}
+
+type completionBodyReader func([]byte) (int, error)
+
+func (read completionBodyReader) Read(p []byte) (int, error) { return read(p) }
 
 // NewHTTPCompleter returns a standalone completer with the default HTTP client.
 func NewHTTPCompleter() HTTPCompleter {
@@ -136,7 +182,9 @@ func (h HTTPCompleter) complete(ctx context.Context, req CompletionRequest) (Com
 	if err != nil {
 		return out, choice, err
 	}
-	call, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(raw))
+	callCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	call, err := http.NewRequestWithContext(callCtx, http.MethodPost, u.String(), bytes.NewReader(raw))
 	if err != nil {
 		return out, choice, ErrCompleterUnavailable
 	}
@@ -159,7 +207,12 @@ func (h HTTPCompleter) complete(ctx context.Context, req CompletionRequest) (Com
 		}
 		return out, choice, ErrCompleterUnavailable
 	}
-	defer res.Body.Close()
+	body := completionBody{Reader: res.Body, close: sync.OnceValue(func() error {
+		// Cancel the HTTP request before Close, which can wait for an in-flight read.
+		cancel()
+		return res.Body.Close()
+	})}
+	defer body.Close()
 	if res.StatusCode != http.StatusOK {
 		if len(req.JSONSchema) > 0 && (res.StatusCode == 400 || res.StatusCode == 422) {
 			return out, choice, &schemaError{"completion_schema_unsupported"}
@@ -171,7 +224,7 @@ func (h HTTPCompleter) complete(ctx context.Context, req CompletionRequest) (Com
 		Model   string
 		Choices []completionChoice
 	}
-	data, err := io.ReadAll(io.LimitReader(res.Body, 4<<20))
+	data, err := readBodyWithIdleTimeout(ctx, body, 4<<20, h.IdleReadTimeout)
 	if err != nil {
 		return out, choice, err
 	}

@@ -26,6 +26,7 @@ type conflictFact struct {
 type conflictSubject struct {
 	id, name, kind string
 	facts          []conflictFact
+	retried        bool
 }
 type conflictReview struct {
 	Reviewed      []string           `json:"reviewed_entity_ids"`
@@ -122,6 +123,7 @@ func (e *Engine) conflictSnapshot(ctx context.Context, ds string) (s reviewSnaps
 		}
 		for i := range s.subjects {
 			subject := &s.subjects[i]
+			subject.retried = slices.Contains(ids, subject.id)
 			rows, err := tx.QueryContext(ctx, `SELECT g.id,s.name,d.name,g.rel,g.fact_text,g.source_date,g.seq
    FROM edges g JOIN entities s ON s.dataset_id=g.dataset_id AND s.id=g.src_id
    JOIN entities d ON d.dataset_id=g.dataset_id AND d.id=g.dst_id
@@ -183,7 +185,11 @@ func conflictBatches(subjects []conflictSubject, last int64) [][]conflictSubject
 	var batch []conflictSubject
 	count := 0
 	for _, subject := range subjects {
-		for _, facts := range conflictWindows(subject.facts, last) {
+		anchor := last
+		if subject.retried {
+			anchor = 0
+		}
+		for _, facts := range conflictWindows(subject.facts, anchor) {
 			repeatedSubject := len(batch) > 0 && batch[len(batch)-1].id == subject.id
 			if repeatedSubject || len(batch) == maxReviewSubjects || count+len(facts) > maxReviewEdges {
 				batches = append(batches, batch)

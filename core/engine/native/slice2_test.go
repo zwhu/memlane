@@ -1,12 +1,14 @@
 package native
 
 import (
+	"bufio"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"slices"
 	"strings"
@@ -1052,6 +1054,179 @@ func TestConflictWindowsCoverNewAndRetriedPairs(t *testing.T) {
 					t.Fatalf("anchor %d: missing pair %d and %d", last, newer.seq, older)
 				}
 			}
+		}
+	}
+}
+
+func TestHTTPCompleterBodyIdleTimeout(t *testing.T) {
+	for _, trickle := range []bool{false, true} {
+		t.Run(fmt.Sprintf("trickle=%t", trickle), func(t *testing.T) {
+			client, server := net.Pipe()
+			defer client.Close()
+			defer server.Close()
+			go func() {
+				defer server.Close()
+				req, err := http.ReadRequest(bufio.NewReader(server))
+				if err != nil {
+					return
+				}
+				if err := req.Body.Close(); err != nil {
+					return
+				}
+				parts := []string{`{"choices":`, `[{`, `"message":`, `{`, `"content":`, `"OK"`, `}`, `}]}`}
+				length := len(strings.Join(parts, ""))
+				if _, err := fmt.Fprintf(server, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n", length); err != nil {
+					return
+				}
+				if !trickle {
+					_, _ = server.Read(make([]byte, 1))
+					return
+				}
+				for _, part := range parts {
+					time.Sleep(20 * time.Millisecond)
+					if _, err := io.WriteString(server, part); err != nil {
+						return
+					}
+				}
+			}()
+
+			transport := &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) {
+				return client, nil
+			}}
+			defer transport.CloseIdleConnections()
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			h := HTTPCompleter{Client: &http.Client{Transport: transport}, IdleReadTimeout: 60 * time.Millisecond}
+			got, err := h.Complete(ctx, CompletionRequest{GenerationConfig: map[string]any{"endpoint": "http://test", "model": "test"}})
+			if trickle {
+				must(t, err)
+				if got.Content != "OK" {
+					t.Fatal(got)
+				}
+			} else {
+				expectError(t, err, ErrCompleterUnavailable)
+			}
+		})
+	}
+}
+
+func TestRetriedConflictEntityPairsOldAndPreviouslyFailedEdges(t *testing.T) {
+	var old, replacement string
+	e := openSlice2(t, Config{StorePath: t.TempDir(), Completer: completionFunc(func(_ context.Context, r CompletionRequest) (string, error) {
+		input := r.Messages[1].Content
+		if count := strings.Count(input, "\n["); count > maxReviewEdges {
+			t.Errorf("review contained %d edges", count)
+		}
+		proposals := "[]"
+		if strings.Contains(input, "["+old+"]") && strings.Contains(input, "["+replacement+"]") {
+			proposals = fmt.Sprintf(`[{"old_edge_id":%q,"new_edge_id":%q,"evidence":"port changed","confidence":0.9}]`, old, replacement)
+		}
+		return fmt.Sprintf(`{"reviewed_entity_ids":%s,"supersessions":%s}`, jsonList(reviewSubjects(input)), proposals), nil
+	})})
+	doc := conflictDocument(t, e, "ds")
+	old = addConflictEdge(t, e, "ds", doc, "Service", "Old", "old port")
+	for i := range 59 {
+		name := fmt.Sprint("Filler", i)
+		addConflictEdge(t, e, "ds", doc, "Service", name, name)
+	}
+	replacement = addConflictEdge(t, e, "ds", doc, "Service", "Replacement", "new port")
+	write(t, e, func(tx *sql.Tx) error {
+		_, err := tx.Exec(`UPDATE conflict_watermarks SET last_reviewed_seq=(SELECT max(seq) FROM edges),
+ failed_entity_ids_json=(SELECT json_array(id) FROM entities WHERE dataset_id='ds' AND name='Service'),
+ next_retry_at=? WHERE dataset_id='ds'`, time.Now().Add(time.Hour).UTC().Format(timestampLayout))
+		return err
+	})
+	addConflictEdge(t, e, "ds", doc, "Service", "Later", "unrelated arrival")
+	must(t, e.ReviewDatasetConflicts(t.Context(), "ds"))
+
+	var successor sql.NullString
+	must(t, e.store.Reader().QueryRow("SELECT superseded_by FROM edges WHERE id=?", old).Scan(&successor))
+	if successor.String != replacement {
+		t.Fatalf("edge %s superseded by %v, want %s", old, successor, replacement)
+	}
+}
+
+func TestApplyModelCallerCancelDuringStuckDrainReturnsCanceled(t *testing.T) {
+	started, canceled, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	e := openSlice2(t, Config{StorePath: t.TempDir(), ModelDrainTimeout: time.Millisecond, Completer: completionFunc(func(ctx context.Context, _ CompletionRequest) (string, error) {
+		close(started)
+		<-ctx.Done()
+		close(canceled)
+		<-release
+		return "", ctx.Err()
+	})})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	id := qaCapture(t, e, "s", "")
+	extracted := make(chan error, 1)
+	go func() {
+		_, err := e.Extract(t.Context(), extractionRequest("stuck-cancel", id))
+		extracted <- err
+	}()
+	within(t, started)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	req := engine.ApplyModelRequest{OperationID: "stuck-cancel-handoff", GenerationConfig: map[string]any{"mode": "agent_bridge"}}
+	finished := make(chan error, 1)
+	go func() {
+		_, err := e.ApplyModel(ctx, req)
+		finished <- err
+	}()
+	within(t, canceled)
+	cancel()
+	select {
+	case err := <-finished:
+		expectError(t, err, context.Canceled)
+	case <-time.After(10 * time.Second):
+		t.Fatal("handoff did not finish after drain grace")
+	}
+	rec, found, err := e.GetHandoff(t.Context(), req.OperationID)
+	must(t, err)
+	if !found || rec.Status != HandoffFailed || rec.ErrorMessage != "cancelled" {
+		t.Fatal(rec)
+	}
+	unblock()
+	expectError(t, within(t, extracted), context.Canceled)
+}
+
+func TestHandoffAppliedReplayWakesConflictRecovery(t *testing.T) {
+	e := openSlice2(t, Config{StorePath: t.TempDir(), Completer: completionFunc(func(_ context.Context, r CompletionRequest) (string, error) {
+		return fmt.Sprintf(`{"reviewed_entity_ids":%s,"supersessions":[]}`, jsonList(reviewSubjects(r.Messages[1].Content))), nil
+	})})
+	doc := conflictDocument(t, e, "ds")
+	addConflictEdge(t, e, "ds", doc, "Service", "Port", "first")
+	write(t, e, func(tx *sql.Tx) error {
+		_, err := tx.Exec("UPDATE conflict_watermarks SET next_retry_at=? WHERE dataset_id='ds'", time.Now().Add(time.Hour).UTC().Format(timestampLayout))
+		return err
+	})
+	req := engine.ApplyModelRequest{OperationID: "initial", GenerationConfig: map[string]any{"mode": "agent_bridge"}}
+	_, err := e.ApplyModel(t.Context(), req)
+	must(t, err)
+
+	// Let the worker park on the original retry deadline before moving it forward.
+	time.Sleep(100 * time.Millisecond)
+	write(t, e, func(tx *sql.Tx) error {
+		_, err := tx.Exec("UPDATE conflict_watermarks SET next_retry_at=? WHERE dataset_id='ds'", time.Now().Add(-time.Hour).UTC().Format(timestampLayout))
+		return err
+	})
+	_, err = e.ApplyModel(t.Context(), req)
+	must(t, err)
+
+	deadline := time.NewTimer(2 * time.Second)
+	defer deadline.Stop()
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		var dirty bool
+		must(t, e.store.Reader().QueryRow("SELECT dirty FROM conflict_watermarks WHERE dataset_id='ds'").Scan(&dirty))
+		if !dirty {
+			return
+		}
+		select {
+		case <-deadline.C:
+			t.Fatal("applied replay did not wake conflict recovery")
+		case <-tick.C:
 		}
 	}
 }
