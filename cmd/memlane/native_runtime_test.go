@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1449,6 +1450,115 @@ func TestNativeStoreRejectsHardLinksToLegacyCogneeFiles(t *testing.T) {
 				if info.Mode() != 0o644 || string(data) != name {
 					t.Errorf("%s changed: mode=%v, data=%q", name, info.Mode(), data)
 				}
+			}
+		})
+	}
+}
+
+type splitSchemaInboxCompleter struct {
+	mu      sync.Mutex
+	schemas []string
+}
+
+func (*splitSchemaInboxCompleter) Probe(context.Context, engine.ProbeRequest) (engine.ProbeResult, error) {
+	return engine.ProbeResult{Status: "passed"}, nil
+}
+
+func (c *splitSchemaInboxCompleter) recordedSchemas() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.schemas)
+}
+
+func (c *splitSchemaInboxCompleter) Complete(_ context.Context, req native.CompletionRequest) (native.CompletionResponse, error) {
+	switch req.SchemaName {
+	case "ConflictReview":
+		return native.CompletionResponse{Content: `{"reviewed_entity_ids":[],"supersessions":[]}`}, nil
+	}
+	c.mu.Lock()
+	c.schemas = append(c.schemas, req.SchemaName)
+	c.mu.Unlock()
+	switch req.SchemaName {
+	case "CodingDistillAndGraph":
+		return native.CompletionResponse{}, &engine.EngineError{Code: "codex_schema_unsupported"}
+	case "CodingDistillOnly":
+		_, claimed, ok := strings.Cut(req.Messages[1].Content, "\nCLAIMED ENTRY IDS\n")
+		if !ok || !json.Valid([]byte(claimed)) {
+			return native.CompletionResponse{}, fmt.Errorf("missing claimed entry IDs")
+		}
+		return native.CompletionResponse{Content: fmt.Sprintf(`{"lessons":[{"title":"Storage rule","statement":"Store uses SQLite.","why_learned":"Confirmed","lesson_type":"convention","state_key":"","source_entry_ids":%s}]}`, claimed)}, nil
+	case "GraphExtraction":
+		return native.CompletionResponse{Content: `{"entities":[{"name":"Store","entity_type":"component","summary":"","aliases":[]},{"name":"SQLite","entity_type":"technology","summary":"","aliases":[]}],"edges":[{"lesson_index":0,"src_name":"Store","src_type":"component","dst_name":"SQLite","dst_type":"technology","rel":"uses","fact_text":"Store uses SQLite."}]}`}, nil
+	default:
+		return native.CompletionResponse{}, fmt.Errorf("unexpected schema %q", req.SchemaName)
+	}
+}
+
+func TestNativeInboxSplitSchemaDiscoverySucceedsWithoutFailedState(t *testing.T) {
+	ctx := t.Context()
+	store, err := domain.OpenStore(filepath.Join(t.TempDir(), "gateway.sqlite3"))
+	require(t, err)
+	t.Cleanup(func() { require(t, store.Close()) })
+	require(t, store.UpsertProject(ctx, domain.Project{ID: "p", Name: "Project", DatasetID: "ds", AutoCapture: true, Aliases: []string{t.TempDir()}}))
+	require(t, store.ConnectAgent(ctx, domain.Agent{ID: "agent", Name: "agent", Kind: "codex"}))
+	maintain := domain.AccessMaintain
+	require(t, store.SetACLOverride(ctx, domain.ACLOverride{TargetKind: "project", TargetID: "p", AgentID: "agent", Access: &maintain}))
+	profile, err := store.SaveGenerationProfile(ctx, domain.GenerationProfile{
+		ProfileID: "default-bridge", Revision: 1, Mode: "agent_bridge", BridgeKind: agents.HostCodex, Model: "test-model",
+	}, "")
+	require(t, err)
+	require(t, store.SetActiveGeneration(ctx, profile.ProfileID, profile.Revision))
+	path := t.TempDir()
+
+	for i, want := range [][]string{
+		{"CodingDistillAndGraph", "CodingDistillOnly", "GraphExtraction"},
+		{"CodingDistillOnly", "GraphExtraction"},
+	} {
+		t.Run(fmt.Sprintf("capture-%d", i+1), func(t *testing.T) {
+			ctx := t.Context()
+			completer := &splitSchemaInboxCompleter{}
+			e, err := native.Open(ctx, native.Config{StorePath: path, Completer: completer})
+			require(t, err)
+			t.Cleanup(func() { require(t, e.Close()) })
+			s, err := gateway.NewServer(gateway.Config{
+				Store: store, Engine: e, Models: e, ManagementToken: nativeTestManagement, InProcessBridge: true,
+			})
+			require(t, err)
+			t.Cleanup(func() { require(t, s.Shutdown(context.Background())) })
+			require(t, s.ApplyActiveGeneration(ctx))
+			session := fmt.Sprintf("split-session-%d", i)
+			row, err := store.EnqueueInboxItem(ctx, domain.CaptureInboxItem{
+				ProjectID: "p", DatasetID: "ds", SessionID: session, AgentID: "agent", MessageID: session,
+				Kind: "capture_qa", PayloadJSON: fmt.Sprintf(`{"content":{"qa_id":"qa","question":"What database does Store use?","answer":"Store uses SQLite."},"source_meta":{"session_id":%q}}`, session),
+			})
+			require(t, err)
+			worked, err := s.Inbox().ProcessOnce(ctx)
+			require(t, err)
+			item, err := store.GetInboxItem(ctx, row.ID)
+			require(t, err)
+			schemas := completer.recordedSchemas()
+			if !worked || item.Status != "succeeded" || !slices.Equal(schemas, want) {
+				t.Fatalf("worked=%v item=%+v schemas=%v", worked, item, schemas)
+			}
+			snapshot, err := e.SnapshotCatalog(ctx, []engine.CatalogDatasetTarget{{DatasetID: "ds"}}, engine.CatalogSnapshotOptions{})
+			require(t, err)
+			if len(snapshot.Datasets) != 1 {
+				t.Fatal(snapshot)
+			}
+			docs := snapshot.Datasets[0].Docs
+			index := slices.IndexFunc(docs, func(doc engine.CatalogSnapshotDoc) bool {
+				return doc.Kind == "knowledge" && doc.SessionID == session
+			})
+			if index < 0 {
+				t.Fatal(snapshot)
+			}
+			graph, err := e.Graph(ctx, engine.GraphRequest{Scope: engine.Scope{DatasetID: "ds"}})
+			require(t, err)
+			if !slices.ContainsFunc(graph.Edges, func(edge engine.GraphEdge) bool {
+				ids, _ := edge.Properties["document_ids"].([]string)
+				return edge.Relationship == "uses" && slices.Contains(ids, docs[index].DocID)
+			}) {
+				t.Fatal(graph)
 			}
 		})
 	}
