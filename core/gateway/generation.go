@@ -983,13 +983,13 @@ func (s *Server) executeValidation(pv *preparedValidation) (engine.ProbeResult, 
 			probeExited = !(errors.As(err, &be) && strings.HasSuffix(be.Code, "_process_cleanup_unknown"))
 		case !hasModelOption(options, p):
 			selectionError = "agent_model_option_unavailable"
-		case s.cfg.BridgeEndpoint == "":
+		case s.cfg.BridgeEndpoint == "" && !s.cfg.InProcessBridge:
 			selectionError = "agent_bridge_unavailable"
 		}
 	}
 	var bridgeStartErr error
 	var bridgeCleanupUnknown *atomic.Bool
-	if p.Mode == "agent_bridge" && s.cfg.BridgeEndpoint != "" && probeCtx.Err() == nil && selectionError == "" {
+	if p.Mode == "agent_bridge" && !s.cfg.InProcessBridge && s.cfg.BridgeEndpoint != "" && probeCtx.Err() == nil && selectionError == "" {
 		av.setPhase("bridge_start")
 		var addr string
 		probeSrv, probeKey, addr, bridgeCleanupUnknown, bridgeStartErr = s.startEphemeralProbeBridge(p)

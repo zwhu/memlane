@@ -508,6 +508,10 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 	switch daemonPhase {
 	case "starting":
 		status = "starting"
+		if startupEngineErr != "" || startupPrepareErr != "" {
+			status = "degraded"
+			engineErr = firstNonEmptyString(startupEngineErr, "catalog_publish_failed")
+		}
 		health.OK = false
 	case "exited":
 		status = "exited"
@@ -529,6 +533,8 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 		case !health.OK || startupEngineErr != "":
 			status = "degraded"
 			engineErr = firstNonEmptyString(health.Error, svcErr, startupEngineErr)
+		case s.cfg.InProcessBridge && !s.managedEngineGateOpen():
+			status = "starting"
 		}
 	}
 	resp := map[string]any{
@@ -587,11 +593,22 @@ func (s *Server) capabilities(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	caps := health.Capabilities
+	var capabilityResponse any = caps
+	if health.OK {
+		capabilityResponse = struct {
+			engine.Capabilities
+			HybridRecall   bool `json:"hybrid_recall"`
+			SessionContext bool `json:"session_context"`
+			CodeSearch     bool `json:"code_search"`
+			FileSync       bool `json:"file_sync"`
+		}{caps, caps.HybridRecall, caps.SessionContext, caps.CodeSearch, caps.FileSync}
+	}
 	_, canFileSync := engine.AsFileSyncer(s.cfg.Engine)
 	writeJSON(w, 200, map[string]any{
 		"api_versions":       []string{"v2", "v1"},
 		"reading_contract":   "catalog-cursor-v1",
-		"capabilities":       health.Capabilities,
+		"capabilities":       capabilityResponse,
 		"engine_ready":       health.OK,
 		"capabilities_epoch": epoch,
 		"features": map[string]bool{

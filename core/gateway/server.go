@@ -51,6 +51,7 @@ type Config struct {
 	DaemonStatus            func(context.Context) map[string]any
 	CursorSecret            []byte
 	ProbeRuntime            map[string]any
+	InProcessBridge         bool
 	BridgeEndpoint          string
 	BridgeTokenFile         string
 }

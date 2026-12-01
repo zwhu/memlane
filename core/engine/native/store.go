@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"modernc.org/sqlite"
@@ -32,7 +33,7 @@ func OpenStore(ctx context.Context, path string, maxReadConns int) (Store, error
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
 	if err != nil {
 		return nil, err
 	}
@@ -76,13 +77,36 @@ func OpenStore(ctx context.Context, path string, maxReadConns int) (Store, error
 
 func privateFiles(path string) error {
 	for _, suffix := range []string{"", "-wal", "-shm"} {
-		err := os.Chmod(path+suffix, 0600)
+		err := chmod0600(path + suffix)
 		if err != nil && !(suffix != "" && os.IsNotExist(err)) {
 			return err
 		}
 	}
 	return nil
 }
+func chmod0600(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("native SQLite entry %q must be a regular file", path)
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	opened, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(info, opened) {
+		return fmt.Errorf("native SQLite entry %q changed during open", path)
+	}
+	return f.Chmod(0600)
+}
+
 func (s *sqliteStore) Writer() *sql.DB { return s.writerDB }
 func (s *sqliteStore) Reader() *sql.DB { return s.readerDB }
 func (s *sqliteStore) WithWriteTx(ctx context.Context, fn func(*sql.Tx) error) error {

@@ -3,8 +3,11 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -12,13 +15,17 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/engine"
 	"github.com/zwhu/memlane/core/engine/native"
+	"github.com/zwhu/memlane/core/gateway"
 	"github.com/zwhu/memlane/core/gateway/completion"
 	"github.com/zwhu/memlane/kit/agents"
 	"github.com/zwhu/memlane/kit/agents/bridge"
@@ -197,7 +204,8 @@ func TestNativeGatewayStack(t *testing.T) {
 	t.Cleanup(func() { require(t, eng.Close()) })
 	ctx := t.Context()
 	stack.Gateway.SetManagedEngineGate(false)
-	require(t, prepareNativeGateway(ctx, stack.Gateway))
+	var settled atomic.Bool
+	runNativeStartup(ctx, stack.Gateway, &settled, time.Second)
 	t.Cleanup(func() {
 		stop, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -207,8 +215,10 @@ func TestNativeGatewayStack(t *testing.T) {
 	handler := stack.Gateway.Handler()
 	assertNativeSetupHealth(t, nativeHandlerRequest(t, handler, "GET", "/api/health", "", 200))
 	caps := asObject(t, nativeHandlerRequest(t, handler, "GET", "/api/capabilities", "", 200)["capabilities"])
-	codeSearch, _ := caps["code_search"].(bool) // The wire omits false code_search.
-	if caps["tool_graph"] != false || codeSearch || caps["file_sync"] != true ||
+	if codeSearch, ok := caps["code_search"].(bool); !ok || codeSearch {
+		t.Fatalf("capabilities.code_search = %#v (present=%v), want explicit false", caps["code_search"], ok)
+	}
+	if caps["tool_graph"] != false || caps["file_sync"] != true ||
 		!reflect.DeepEqual(caps["search_modes"], []any{"chunks", "hybrid", "graph"}) {
 		t.Fatalf("capabilities = %v", caps)
 	}
@@ -219,6 +229,20 @@ func TestNativeGatewayStack(t *testing.T) {
 	}
 
 	require(t, store.UpsertProject(ctx, domain.Project{ID: "native-project", Name: "Native", DatasetID: "native-dataset"}))
+	const legacyPayload = `{"content":{"origin_function":"Read"},"extract_mode":"tool_graph"}`
+	legacy, err := store.EnqueueInboxItem(ctx, domain.CaptureInboxItem{
+		ProjectID: "native-project", DatasetID: "native-dataset", MessageID: "legacy", AgentID: "agent", SessionID: "legacy-session",
+		Kind: "capture_trace", PayloadJSON: legacyPayload,
+	})
+	require(t, err)
+	worked, err := stack.Gateway.Inbox().ProcessOnce(ctx)
+	require(t, err)
+	item, err := store.GetInboxItem(ctx, legacy.ID)
+	require(t, err)
+	if !worked || item.Status != "failed" || item.LastError != "unsupported_capability" || item.PayloadJSON != legacyPayload {
+		t.Fatalf("legacy tool graph with no active model: worked=%v item=%+v", worked, item)
+	}
+
 	for _, route := range []string{"code-index", "tool-graph"} {
 		out := nativeHandlerRequest(t, handler, "POST", "/api/projects/native-project/"+route, "{}", 501)
 		if out["error"] != "unsupported_capability" {
@@ -268,6 +292,9 @@ func nativeHandlerRequest(t *testing.T, h http.Handler, method, path, body strin
 	t.Helper()
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
 	req.Header.Set("Authorization", "Bearer "+nativeTestManagement)
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != want {
@@ -394,7 +421,7 @@ func TestNativeBridgeSharesCompletionSlots(t *testing.T) {
 	defer cancel()
 	probe, err := completer.Probe(ctx, engine.ProbeRequest{
 		GenerationMode: "agent_bridge", BackendKind: agents.HostTraeX,
-		Environment: map[string]string{"LLM_MODEL": "trae/test-model", "LLM_PROVIDER": "trae"},
+		Environment: map[string]string{"LLM_MODEL": "trae/test-model", "LLM_PROVIDER": "trae", "LLM_ENDPOINT": gateway.InProcessBridgeEndpoint},
 		Runtime:     map[string]any{"output_language": "en"},
 	})
 	require(t, err)
@@ -411,7 +438,7 @@ func TestNativeBridgeSharesCompletionSlots(t *testing.T) {
 
 	temp, tokens := 0.0, 0
 	call := native.CompletionRequest{
-		GenerationConfig: map[string]any{"mode": "agent_bridge", "model": "test-model"},
+		GenerationConfig: map[string]any{"mode": "agent_bridge", "model": "test-model", "endpoint": gateway.InProcessBridgeEndpoint},
 		Messages:         []native.CompletionMessage{{Role: "system", Content: "System message"}, {Role: "user", Content: "Hold this slot"}},
 		SchemaName:       "NativeTest", JSONSchema: json.RawMessage(`{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}`),
 		Temperature: &temp, MaxTokens: &tokens,
@@ -458,6 +485,9 @@ func TestNativeBridgeSharesCompletionSlots(t *testing.T) {
 	defer stop()
 	req := httptest.NewRequestWithContext(reqCtx, "POST", "/v1/chat/completions", strings.NewReader(body))
 	req.Header.Set("Authorization", "Bearer "+nativeTestManagement)
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	rec := httptest.NewRecorder()
 	server.Handler().ServeHTTP(rec, req)
 	if rec.Code != 429 || !strings.Contains(rec.Body.String(), "bridge_busy") {
@@ -474,4 +504,357 @@ func TestNativeBridgeSharesCompletionSlots(t *testing.T) {
 		t.Fatal("direct completion did not finish")
 	}
 	nativeHandlerRequest(t, server.Handler(), "POST", "/v1/chat/completions", body, 200)
+}
+
+func TestNativeStoreRejectsMissingCaseVariant(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("macOS path comparison")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	for _, path := range []string{".memlane/Library", ".MEMLANE/LiBrArY/child"} {
+		root := filepath.Join(home, path)
+		cfg := runtimeConfig{Engine: "native", ExplicitStore: root,
+			ExplicitGateway: "http://127.0.0.1:18890", GatewayURL: "http://127.0.0.1:18890"}
+		if _, err := resolveRuntime(cfg); err == nil || !strings.Contains(err.Error(), "overlaps with Cognee library") {
+			t.Fatalf("resolve %q: %v", root, err)
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(home, ".memlane")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("resolution created a directory: %v", err)
+	}
+}
+
+func TestNativeDaemonRejectsStoreSymlinks(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	library := filepath.Join(home, ".memlane", "library")
+	require(t, os.MkdirAll(library, 0o700))
+	target := filepath.Join(library, "memlane.sqlite3")
+	oldStore, err := domain.OpenStore(target)
+	require(t, err)
+	require(t, oldStore.Close())
+	require(t, os.Chmod(target, 0o644))
+	before, err := os.ReadFile(target)
+	require(t, err)
+	for _, name := range []string{"memlane.sqlite3", "memlane.sqlite3-wal", "memlane.sqlite3-shm",
+		"memory.sqlite3", "memory.sqlite3-wal", "memory.sqlite3-shm", ".service-owner"} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			cfg := runtimeConfig{Engine: "native", ExplicitStore: dir, ManagementTokenFile: filepath.Join(dir, "token"),
+				ExplicitGateway: "http://127.0.0.1:18890", GatewayURL: "http://127.0.0.1:18890"}
+			require(t, os.WriteFile(cfg.ManagementTokenFile, []byte(nativeTestManagement), 0o600))
+			resolved, err := resolveRuntime(cfg)
+			require(t, err)
+			require(t, os.Symlink(target, filepath.Join(dir, name)))
+			if _, err := resolveRuntime(cfg); err == nil || !strings.Contains(err.Error(), "symlink") {
+				t.Fatalf("resolve runtime: %v", err)
+			}
+			if err := serveResolvedDaemon(t.Context(), cfg, resolved, false, io.Discard); err == nil || !strings.Contains(err.Error(), "symlink") {
+				t.Fatalf("serve daemon with link added after resolution: %v", err)
+			}
+			info, err := os.Stat(target)
+			require(t, err)
+			data, err := os.ReadFile(target)
+			require(t, err)
+			if info.Mode().Perm() != 0o644 || !bytes.Equal(data, before) {
+				t.Fatalf("Cognee target changed: mode=%o identical=%v", info.Mode().Perm(), bytes.Equal(data, before))
+			}
+		})
+	}
+}
+
+func TestNativeEmbeddingPrivateKey(t *testing.T) {
+	dir := t.TempDir()
+	key := filepath.Join(dir, "key")
+	link := filepath.Join(dir, "link")
+	require(t, os.WriteFile(key, []byte("test-embedding-key\n"), 0o600))
+	require(t, os.Symlink(key, link))
+	cfg := &runtimeEmbeddingConfig{BaseURL: "http://127.0.0.1:11434/v1", Model: "test", APIKeyFile: key}
+	embedding, err := nativeEmbedding(cfg)
+	require(t, err)
+	if embedding.APIKeyFile != key {
+		t.Fatalf("embedding key path = %q", embedding.APIKeyFile)
+	}
+	cfg.APIKeyFile = link
+	if _, err := nativeEmbedding(cfg); err == nil {
+		t.Fatal("startup accepted symlinked embedding key")
+	}
+	cfg.APIKeyFile = key
+	require(t, os.Chmod(key, 0o644))
+	if _, err := nativeEmbedding(cfg); err == nil {
+		t.Fatal("startup accepted world-readable embedding key")
+	}
+}
+
+type retryNativeEngine struct {
+	*native.Engine
+	reachable atomic.Bool
+	projected atomic.Bool
+}
+
+func (e *retryNativeEngine) Health(ctx context.Context) (engine.HealthStatus, error) {
+	if !e.reachable.Load() {
+		return engine.HealthStatus{}, errors.New("transient storage failure")
+	}
+	return e.Engine.Health(ctx)
+}
+
+func (e *retryNativeEngine) SnapshotCatalog(ctx context.Context, targets []engine.CatalogDatasetTarget, opts engine.CatalogSnapshotOptions) (*engine.CatalogSnapshot, error) {
+	snapshot, err := e.Engine.SnapshotCatalog(ctx, targets, opts)
+	e.projected.Store(err == nil)
+	return snapshot, err
+}
+
+func TestNativeStartupRetriesPreparation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	store, err := domain.OpenStore(filepath.Join(dir, "memlane.sqlite3"))
+	require(t, err)
+	defer store.Close()
+	opened, err := native.Open(ctx, native.Config{DBPath: filepath.Join(dir, "memory.sqlite3")})
+	require(t, err)
+	defer opened.Close()
+	eng := &retryNativeEngine{Engine: opened}
+	require(t, store.UpsertProject(ctx, domain.Project{ID: "p", Name: "Project", DatasetID: "ds"}))
+	row, err := store.EnqueueInboxItem(ctx, domain.CaptureInboxItem{
+		ProjectID: "p", DatasetID: "ds", MessageID: "legacy", AgentID: "agent", SessionID: "legacy-session", Kind: "capture_trace",
+		PayloadJSON: `{"content":{"origin_function":"Read"},"extract_mode":"tool_graph"}`,
+	})
+	require(t, err)
+
+	var settled atomic.Bool
+	server, err := gateway.NewServer(gateway.Config{Store: store, Engine: eng, Projector: eng,
+		InProcessBridge: true,
+		ManagementToken: nativeTestManagement, DaemonStatus: func(context.Context) map[string]any {
+			if !settled.Load() {
+				return map[string]any{"state": "starting"}
+			}
+			return map[string]any{"state": "ready"}
+		}})
+	require(t, err)
+	defer func() { require(t, server.Shutdown(context.Background())) }()
+	server.SetManagedEngineGate(false)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runNativeStartup(ctx, server, &settled, 10*time.Millisecond)
+	}()
+	defer func() { cancel(); <-done }()
+	handler := server.Handler()
+	for {
+		health := nativeHandlerRequest(t, handler, "GET", "/api/health", "", 200)
+		if health["status"] == "degraded" && health["engine_error"] == "native engine is unreachable" {
+			break
+		}
+		if health["status"] == "ready" || ctx.Err() != nil {
+			t.Fatalf("health before engine recovery: %v", health)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	worked, err := server.Inbox().ProcessOnce(ctx)
+	require(t, err)
+	if worked || eng.projected.Load() || settled.Load() {
+		t.Fatal("startup consumed work or prepared catalog before the engine recovered")
+	}
+	eng.reachable.Store(true)
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("startup did not recover")
+	}
+	assertNativeSetupHealth(t, nativeHandlerRequest(t, handler, "GET", "/api/health", "", 200))
+	worked, err = server.Inbox().ProcessOnce(ctx)
+	require(t, err)
+	item, err := store.GetInboxItem(ctx, row.ID)
+	require(t, err)
+	if !eng.projected.Load() || !worked || item.LastError != "unsupported_capability" {
+		t.Fatalf("catalog prepared=%v consumed=%v inbox=%+v", eng.projected.Load(), worked, item)
+	}
+}
+
+func TestNativeDaemonAgentBridgeRestartReconcilesHandoff(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	cfg := runtimeConfig{Engine: "native", ExplicitStore: filepath.Join(dir, "store"),
+		ManagementTokenFile: filepath.Join(dir, "management.token"), Path: filepath.Join(dir, "runtime.json")}
+	require(t, os.WriteFile(cfg.ManagementTokenFile, []byte(nativeTestManagement), 0o600))
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	// Reserve distinct endpoints before starting either daemon.
+	var endpoints []string
+	var listeners []net.Listener
+	var localHandler http.Handler
+	for range 2 {
+		listener, err := net.Listen("tcp4", "127.0.0.1:0")
+		if errors.Is(err, os.ErrPermission) {
+			t.Logf("loopback bind denied, testing restart through mounted daemon stacks: %v", err)
+			endpoints = []string{"http://127.0.0.1:18890", "http://127.0.0.1:18891"}
+			break
+		}
+		require(t, err)
+		t.Cleanup(func() { _ = listener.Close() })
+		listeners = append(listeners, listener)
+		endpoints = append(endpoints, "http://"+listener.Addr().String())
+	}
+
+	client := &http.Client{Timeout: time.Second}
+	request := func(method, path, body string) (*http.Response, error) {
+		req, err := http.NewRequestWithContext(ctx, method, cfg.GatewayURL+path, strings.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+nativeTestManagement)
+		req.Header.Set("Content-Type", "application/json")
+		if localHandler != nil {
+			rec := httptest.NewRecorder()
+			localHandler.ServeHTTP(rec, req)
+			return rec.Result(), nil
+		}
+		return client.Do(req)
+	}
+	start := func(index int) (resolvedRuntime, func(), string) {
+		t.Helper()
+		cfg.GatewayURL, cfg.ExplicitGateway = endpoints[index], endpoints[index]
+		resolved, err := resolveRuntime(cfg)
+		require(t, err)
+		if len(listeners) < 2 {
+			var secret [32]byte
+			_, err := rand.Read(secret[:])
+			require(t, err)
+			token := fmt.Sprintf("%x", secret)
+			tokenFile := filepath.Join(dir, fmt.Sprintf("completion-%d.token", index))
+			require(t, os.WriteFile(tokenFile, []byte(token), 0o600))
+			governance, err := domain.OpenStore(resolved.GovernanceDBPath)
+			require(t, err)
+			stack, err := MountGatewayStack(StackConfig{Store: governance, ManagementToken: nativeTestManagement,
+				CompletionToken: token, BridgeTokenFile: tokenFile, BridgeEndpoint: cfg.GatewayURL + "/v1",
+				Native: &native.Config{DBPath: resolved.NativeDBPath, StorePath: resolved.CanonicalStoreRoot}})
+			require(t, err)
+			var settled atomic.Bool
+			runNativeStartup(ctx, stack.Gateway, &settled, time.Second)
+			localHandler = stack.Gateway.Handler()
+			shutdown := sync.OnceFunc(func() {
+				require(t, stack.Gateway.Shutdown(context.Background()))
+				require(t, stack.Profiles.Close(context.Background()))
+				require(t, stack.EngineCloser.Close())
+				require(t, governance.Close())
+			})
+			t.Cleanup(shutdown)
+			return resolved, shutdown, token
+		}
+		require(t, listeners[index].Close())
+		bootConfig := cfg
+		bootCtx, stop := context.WithCancel(ctx)
+		done := make(chan error, 1)
+		go func() { done <- serveResolvedDaemon(bootCtx, bootConfig, resolved, false, io.Discard) }()
+		shutdown := func() {
+			stop()
+			if done != nil {
+				select {
+				case err := <-done:
+					done = nil
+					require(t, err)
+				case <-time.After(6 * time.Second):
+					t.Error("native daemon did not stop")
+				}
+			}
+		}
+		t.Cleanup(shutdown)
+		for ctx.Err() == nil {
+			res, err := request("GET", "/api/health", "")
+			if err == nil {
+				var health map[string]any
+				decodeErr := json.NewDecoder(res.Body).Decode(&health)
+				require(t, res.Body.Close())
+				if decodeErr == nil && res.StatusCode == 200 && health["status"] == "ready" {
+					files, err := filepath.Glob(filepath.Join(resolved.CanonicalStoreRoot, "cache", "daemon-run", "memlane-completion-*", "completion.token"))
+					require(t, err)
+					if len(files) != 1 {
+						t.Fatalf("completion token files = %v", files)
+					}
+					token, err := os.ReadFile(files[0])
+					require(t, err)
+					return resolved, shutdown, string(token)
+				}
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatal("native daemon did not reach ready")
+		return resolvedRuntime{}, nil, ""
+	}
+
+	resolved, stopFirst, firstToken := start(0)
+	store, err := domain.OpenStore(resolved.GovernanceDBPath)
+	require(t, err)
+	defer store.Close()
+	for _, id := range []string{"old", "target"} {
+		_, err := store.SaveGenerationProfile(ctx, domain.GenerationProfile{
+			ProfileID: id, Revision: 1, Mode: "agent_bridge", BridgeKind: agents.HostTraeX, Model: id + "-model",
+		}, "")
+		require(t, err)
+	}
+	require(t, store.SetActiveGeneration(ctx, "old", 1))
+	_, err = store.DB().ExecContext(ctx, `CREATE TRIGGER interrupt_active_commit BEFORE UPDATE OF active_profile_id ON registry
+		WHEN NEW.active_profile_id='target' BEGIN SELECT RAISE(ABORT,'simulated interrupted active commit'); END`)
+	require(t, err)
+	const operationID = "restart-native-bridge"
+	const activation = `{"profile_id":"target","revision":1,"operation_id":"` + operationID + `"}`
+	res, err := request("POST", "/v1/generation/handoffs", activation)
+	require(t, err)
+	body, err := io.ReadAll(res.Body)
+	require(t, err)
+	require(t, res.Body.Close())
+	if res.StatusCode != 500 {
+		t.Fatalf("interrupted activation = %d %s", res.StatusCode, body)
+	}
+	before, err := store.GetGenerationHandoff(ctx, operationID)
+	require(t, err)
+	state, err := store.GetGenerationConfiguration(ctx)
+	require(t, err)
+	if before.Status != "result_unknown" || before.ActiveCommitted || state.ActiveProfileID != "old" {
+		t.Fatalf("interrupted handoff = %+v, active = %q", before, state.ActiveProfileID)
+	}
+	readDigests := func(query string, args ...any) [2]string {
+		t.Helper()
+		db, err := sql.Open("sqlite", resolved.NativeDBPath)
+		require(t, err)
+		defer db.Close()
+		var digests [2]string
+		require(t, db.QueryRowContext(ctx, query, args...).Scan(&digests[0], &digests[1]))
+		return digests
+	}
+	const operationDigests = "SELECT model_digest,config_digest FROM model_handoffs WHERE operation_id=? AND status='applied'"
+	want := readDigests(operationDigests, operationID)
+	if want[0] == "" || want[1] == "" {
+		t.Fatal("engine did not persist both digests")
+	}
+	stopFirst()
+	_, err = store.DB().ExecContext(ctx, "DROP TRIGGER interrupt_active_commit")
+	require(t, err)
+
+	_, _, secondToken := start(1)
+	if len(firstToken) != 64 || len(secondToken) != 64 || firstToken == secondToken {
+		t.Fatal("daemon boots must generate distinct HTTP completion tokens")
+	}
+	after, err := store.GetGenerationHandoff(ctx, operationID)
+	require(t, err)
+	state, err = store.GetGenerationConfiguration(ctx)
+	require(t, err)
+	if after.Status != "applied" || !after.ActiveCommitted || state.ActiveProfileID != "target" {
+		t.Fatalf("reconciled handoff = %+v, active = %q", after, state.ActiveProfileID)
+	}
+	if got := readDigests("SELECT model_digest,config_digest FROM model_runtime_state"); got != want {
+		t.Fatalf("restart changed engine digests from %v to %v", want, got)
+	}
+	res, err = request("POST", "/v1/generation/handoffs", activation)
+	require(t, err)
+	body, err = io.ReadAll(res.Body)
+	require(t, err)
+	require(t, res.Body.Close())
+	if res.StatusCode != 200 || !bytes.Contains(body, []byte(fmt.Sprintf(`"operation_id":%q`, operationID))) {
+		t.Fatalf("handoff replay = %d %s", res.StatusCode, body)
+	}
 }

@@ -76,9 +76,14 @@ func (s *Server) saveCredential(p domain.GenerationProfile, key string) (err err
 	return errors.Join(d.Sync(), d.Close())
 }
 
+const InProcessBridgeEndpoint = "inprocess://memlane-native"
+
 func (s *Server) modelConnection(p domain.GenerationProfile) (provider, endpoint, key string, err error) {
 	provider, endpoint = p.Provider, p.Endpoint
 	if p.Mode == "agent_bridge" {
+		if s.cfg.InProcessBridge {
+			return "openai", InProcessBridgeEndpoint, "", nil
+		}
 		provider, endpoint = "openai", s.cfg.BridgeEndpoint
 		if endpoint == "" && s.cfg.BridgeTokenFile == "" {
 			return provider, "", "", nil

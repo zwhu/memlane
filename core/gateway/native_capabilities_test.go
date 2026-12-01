@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -258,7 +259,11 @@ func TestNativeCapabilityReadiness(t *testing.T) {
 					hasSetup != wantSetup || wantSetup && setup != true {
 					t.Fatalf("%s health = %v", prefix, health)
 				}
-				capabilities := decodeRecMap(t, manage(t, s, "GET", prefix+"/capabilities", "", http.StatusOK))
+				rec := manage(t, s, "GET", prefix+"/capabilities", "", http.StatusOK)
+				if tc.ok && !bytes.Contains(rec.Body.Bytes(), []byte(`"code_search":false`)) {
+					t.Fatalf("%s capabilities omitted explicit false: %s", prefix, rec.Body)
+				}
+				capabilities := decodeRecMap(t, rec)
 				if capabilities["features"].(map[string]any)["file_sync"] != tc.fileSync {
 					t.Fatalf("%s capabilities = %v", prefix, capabilities)
 				}
@@ -274,5 +279,26 @@ func TestNativeCapabilityReadiness(t *testing.T) {
 				t.Fatalf("monitor = %v", mon)
 			}
 		})
+	}
+}
+
+func TestNativeCapabilityInboxToolGraphWithoutActiveModel(t *testing.T) {
+	s, store, _ := testServer(t, func(c *Config) {
+		c.Engine = &controllableHealthEngine{status: engine.HealthStatus{OK: true, Mode: engine.HealthModeSetupReady}}
+	})
+	ctx := t.Context()
+	_, err := store.DB().ExecContext(ctx, "UPDATE registry SET active_profile_id='',active_revision=0 WHERE record_kind='global'")
+	must(t, err)
+	const payload = `{"content":{"origin_function":"Read"},"extract_mode":"tool_graph"}`
+	row, err := store.EnqueueInboxItem(ctx, domain.CaptureInboxItem{
+		ProjectID: "p", DatasetID: "ds", SessionID: "s", AgentID: "agent", MessageID: "legacy", Kind: "capture_trace", PayloadJSON: payload,
+	})
+	must(t, err)
+	worked, err := s.Inbox().ProcessOnce(ctx)
+	must(t, err)
+	item, err := store.GetInboxItem(ctx, row.ID)
+	must(t, err)
+	if !worked || item.Status != "failed" || item.LastError != "unsupported_capability" || item.PayloadJSON != payload {
+		t.Fatalf("worked=%v item=%+v", worked, item)
 	}
 }

@@ -163,7 +163,8 @@ func mountGatewayStack(ctx context.Context, cfg StackConfig) (_ *GatewayStack, e
 		ManagementToken: cfg.ManagementToken, AgentTokens: cfg.AgentTokens, DaemonStatus: cfg.DaemonStatus,
 		DiscoveryOptions:  cfg.DiscoveryOptions,
 		CompletionHandler: completions.Handler(), MCPHandler: mcpServer.Handler(), ProfilesHandler: profileService.Handler(),
-		OutputLanguage: cfg.OutputLanguage, BridgeEndpoint: cfg.BridgeEndpoint, BridgeTokenFile: cfg.BridgeTokenFile,
+		InProcessBridge: cfg.Native != nil,
+		OutputLanguage:  cfg.OutputLanguage, BridgeEndpoint: cfg.BridgeEndpoint, BridgeTokenFile: cfg.BridgeTokenFile,
 		ProbeRuntime: cfg.ProbeRuntime, InboxWorkers: cfg.InboxWorkers,
 		SessionExtractFallback:  cfg.SessionExtractFallback,
 		SessionExtractBatchSize: cfg.SessionExtractBatchSize,
@@ -295,6 +296,22 @@ func serveResolvedDaemon(ctx context.Context, cfg runtimeConfig, resolved resolv
 
 	}
 
+	var embedding native.EmbeddingConfig
+	if resolved.Engine == "native" {
+		embedding, err = nativeEmbedding(cfg.Embedding)
+		if err != nil {
+			return err
+		}
+		if cfg.ExplicitStore != cfg.StoreRoot {
+			if err := validateNativeStoreFiles(cfg.ExplicitStore, cfg.Path); err != nil {
+				return err
+			}
+		}
+		if err := validateNativeStoreFiles(cfg.StoreRoot, cfg.Path); err != nil {
+			return err
+		}
+	}
+
 	endpoints := []string{cfg.GatewayURL}
 	if resolved.RequiresEngineLoopback && !attach {
 		endpoints = append(endpoints, cfg.EngineURL)
@@ -398,7 +415,7 @@ func serveResolvedDaemon(ctx context.Context, cfg runtimeConfig, resolved resolv
 	} else {
 		stackCfg.Native = &native.Config{
 			StorePath: resolved.CanonicalStoreRoot, DBPath: resolved.NativeDBPath,
-			Embedding: nativeEmbedding(cfg.Embedding), OutputLanguage: cfg.OutputLanguage,
+			Embedding: embedding, OutputLanguage: cfg.OutputLanguage,
 		}
 		stackCfg.ProbeRuntime = map[string]any{"output_language": cfg.OutputLanguage}
 	}
@@ -431,6 +448,11 @@ func serveResolvedDaemon(ctx context.Context, cfg runtimeConfig, resolved resolv
 			return err
 		}
 	}
+	if resolved.Engine == "native" {
+		if err := validateNativeStoreFiles(cfg.StoreRoot, cfg.Path); err != nil {
+			return err
+		}
+	}
 	store, err = domain.OpenStore(resolved.GovernanceDBPath)
 	if err != nil {
 		return err
@@ -458,11 +480,7 @@ func serveResolvedDaemon(ctx context.Context, cfg runtimeConfig, resolved resolv
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			prepareErr := prepareNativeGateway(startupCtx, stack.Gateway)
-			nativeStartupSettled.Store(true)
-			if prepareErr != nil {
-				retryNativeStartupCatalog(startupCtx, stack.Gateway)
-			}
+			runNativeStartup(startupCtx, stack.Gateway, &nativeStartupSettled, time.Second)
 		}()
 		defer func() {
 			cancel()
@@ -634,12 +652,36 @@ func ensureNativeStoreRoot(root string) error {
 	return nil
 }
 
+func runNativeStartup(ctx context.Context, server *gateway.Server, settled *atomic.Bool, retryDelay time.Duration) {
+	for ctx.Err() == nil {
+		if err := prepareNativeGateway(ctx, server); err == nil {
+			if ctx.Err() != nil {
+				return
+			}
+			server.ClearStartupPrepareFailure()
+			server.SetManagedEngineGate(true)
+			settled.Store(true)
+			server.NotifyEngineStatus(true, "")
+			server.Inbox().Notify()
+			return
+		}
+		timer := time.NewTimer(retryDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+}
+
 func prepareNativeGateway(ctx context.Context, server *gateway.Server) error {
 	if !server.VerifyEngineReachable(ctx) {
+		err := errors.New("native engine is unreachable")
 		if ctx.Err() == nil {
-			server.RecordStartupEngineFailure(ctx, errors.New("native engine is unreachable"))
+			server.RecordStartupEngineFailure(ctx, err)
 		}
-		return nil
+		return err
 	}
 	if err := prepareGatewayStartup(ctx, server); err != nil {
 		if ctx.Err() == nil {
@@ -648,36 +690,7 @@ func prepareNativeGateway(ctx context.Context, server *gateway.Server) error {
 		}
 		return err
 	}
-	finishNativeGatewayStartup(ctx, server)
 	return nil
-}
-
-// Retry only the catalog projection after a preparation failure. The active
-// generation handoff has already run, and catalog retries need no model call.
-func retryNativeStartupCatalog(ctx context.Context, server *gateway.Server) {
-	ticker := time.NewTicker(5 * time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			if err := syncGatewayStartupCatalog(ctx, server); err == nil {
-				finishNativeGatewayStartup(ctx, server)
-				return
-			}
-		}
-	}
-}
-
-func finishNativeGatewayStartup(ctx context.Context, server *gateway.Server) {
-	if ctx.Err() != nil {
-		return
-	}
-	server.ClearStartupPrepareFailure()
-	server.SetManagedEngineGate(true)
-	server.NotifyEngineStatus(true, "")
-	server.Inbox().Notify()
 }
 
 func prepareGatewayStartup(ctx context.Context, server *gateway.Server) error {

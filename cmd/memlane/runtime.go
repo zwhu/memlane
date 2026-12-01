@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
 
 	"github.com/zwhu/memlane/core/hooks"
 	"github.com/zwhu/memlane/internal/bootstrap"
@@ -169,11 +171,8 @@ func resolveRuntime(cfg runtimeConfig) (resolvedRuntime, error) {
 				return resolvedRuntime{}, errors.New("native engine does not permit a separate official_data directory")
 			}
 		}
-		for _, forbidden := range cogneeStoreRoots(cfg.Path) {
-			canonical, err := canonicalizeExistingOrParent(forbidden)
-			if pathsOverlap(root, forbidden) || (err == nil && pathsOverlap(root, canonical)) {
-				return resolvedRuntime{}, errors.New("native store_root overlaps with Cognee library")
-			}
+		if err := validateNativeStoreFiles(root, cfg.Path); err != nil {
+			return resolvedRuntime{}, err
 		}
 		result.Engine = "native"
 		result.CanonicalStoreRoot = root
@@ -184,6 +183,65 @@ func resolveRuntime(cfg runtimeConfig) (resolvedRuntime, error) {
 	result.GovernanceDBPath = filepath.Join(result.CanonicalStoreRoot, "memlane.sqlite3")
 	result.OwnerLockDir = result.CanonicalStoreRoot
 	return result, nil
+}
+
+func validateNativeStoreFiles(root, configPath string) error {
+	var forbiddenRoots []string
+	for _, forbidden := range cogneeStoreRoots(configPath) {
+		forbiddenRoots = append(forbiddenRoots, forbidden)
+		if canonical, err := canonicalizeExistingOrParent(forbidden); err == nil && canonical != forbidden {
+			forbiddenRoots = append(forbiddenRoots, canonical)
+		}
+	}
+	check := func(path string) error {
+		for _, forbidden := range forbiddenRoots {
+			if pathsOverlap(path, forbidden) {
+				return fmt.Errorf("native store path %q overlaps with Cognee library", path)
+			}
+		}
+		return nil
+	}
+	if err := check(root); err != nil {
+		return err
+	}
+	for _, name := range []string{"", "memlane.sqlite3", "memlane.sqlite3-wal", "memlane.sqlite3-shm",
+		"memory.sqlite3", "memory.sqlite3-wal", "memory.sqlite3-shm", ".service-owner"} {
+		path := filepath.Join(root, name)
+		info, err := os.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("native store path %q must not be a symlink", path)
+		}
+		if name == "" && !info.IsDir() || name != "" && !info.Mode().IsRegular() {
+			return fmt.Errorf("invalid native store entry %q", path)
+		}
+		target, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			return err
+		}
+		if err := check(target); err != nil {
+			return err
+		}
+		if name != "" {
+			f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+			if err != nil {
+				return err
+			}
+			opened, statErr := f.Stat()
+			if err := errors.Join(statErr, f.Close()); err != nil {
+				return err
+			}
+			if !os.SameFile(info, opened) {
+				return fmt.Errorf("native store entry %q changed during validation", path)
+			}
+		}
+	}
+	return nil
 }
 
 func cogneeStoreRoots(configPath string) []string {
@@ -249,7 +307,12 @@ func canonicalizeExistingOrParent(path string) (string, error) {
 
 func pathsOverlap(a, b string) bool {
 	within := func(parent, child string) bool {
-		rel, err := filepath.Rel(parent, child)
+		compareParent, compareChild := parent, child
+		// Conservatively reserve case variants on macOS, including missing tails.
+		if runtime.GOOS == "darwin" {
+			compareParent, compareChild = strings.ToLower(parent), strings.ToLower(child)
+		}
+		rel, err := filepath.Rel(compareParent, compareChild)
 		if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			return true
 		}

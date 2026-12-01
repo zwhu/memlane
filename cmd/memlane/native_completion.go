@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -13,18 +14,27 @@ import (
 	"github.com/zwhu/memlane/core/engine/native"
 	"github.com/zwhu/memlane/core/gateway"
 	"github.com/zwhu/memlane/core/gateway/completion"
+	"github.com/zwhu/memlane/core/hooks"
 	"github.com/zwhu/memlane/kit/agents"
 )
 
-func nativeEmbedding(cfg *runtimeEmbeddingConfig) native.EmbeddingConfig {
-	if cfg == nil || cfg.BaseURL == "" || cfg.Model == "" {
-		return native.EmbeddingConfig{}
+func nativeEmbedding(cfg *runtimeEmbeddingConfig) (native.EmbeddingConfig, error) {
+	if cfg == nil {
+		return native.EmbeddingConfig{}, nil
+	}
+	if cfg.APIKeyFile != "" {
+		if _, err := hooks.ReadPrivateKey(cfg.APIKeyFile); err != nil {
+			return native.EmbeddingConfig{}, fmt.Errorf("embedding.api_key_file: %w", err)
+		}
+	}
+	if cfg.BaseURL == "" || cfg.Model == "" {
+		return native.EmbeddingConfig{}, nil
 	}
 	return native.EmbeddingConfig{
 		Provider: cfg.Provider, BaseURL: cfg.BaseURL, Model: cfg.Model,
 		APIKeyFile: cfg.APIKeyFile, Dims: cfg.Dims, MRLSupported: cfg.MRLSupported,
 		Timeout: time.Duration(cfg.TimeoutMS) * time.Millisecond,
-	}
+	}, nil
 }
 
 type bridgeCompleter struct {
@@ -73,7 +83,7 @@ func (b bridgeCompleter) Complete(ctx context.Context, req native.CompletionRequ
 }
 
 func (b bridgeCompleter) Probe(ctx context.Context, req engine.ProbeRequest) (engine.ProbeResult, error) {
-	if req.GenerationMode != "agent_bridge" || req.Environment["LLM_ENDPOINT"] != "" {
+	if req.GenerationMode != "agent_bridge" || (req.Environment["LLM_ENDPOINT"] != "" && req.Environment["LLM_ENDPOINT"] != gateway.InProcessBridgeEndpoint) {
 		return native.NewHTTPCompleter().Probe(ctx, req)
 	}
 	if req.Timeout > 0 {

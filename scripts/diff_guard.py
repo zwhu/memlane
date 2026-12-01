@@ -416,6 +416,13 @@ def _check_go_import_boundary(rel_path: str, import_path: str) -> str | None:
         prefix = f'{MODULE_PREFIX}/{package}'
         return import_path == prefix or import_path.startswith(prefix + '/')
 
+    if (
+        rel_path.startswith('core/engine/native/')
+        and (import_path == MODULE_PREFIX or import_path.startswith(MODULE_PREFIX + '/'))
+        and import_path != f'{MODULE_PREFIX}/core/engine'
+        and not in_package('core/engine/native')
+    ):
+        return f'core/engine/native 禁止导入 {import_path}'
     if in_package('core/engine/cognee') and not (
         rel_path.startswith(('core/engine/cognee/', 'cmd/'))
         or Path(rel_path).parent.as_posix() == 'core/engine'

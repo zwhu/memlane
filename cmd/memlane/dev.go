@@ -192,6 +192,9 @@ func gatewayReady(ctx context.Context, cfg runtimeConfig) bool {
 
 func startDev(ctx context.Context, cfg runtimeConfig, lockConfig daemon.LockConfig, noUI bool) error {
 	if cfg.Engine == "native" {
+		if err := validateNativeStoreFiles(cfg.ExplicitStore, cfg.Path); err != nil {
+			return err
+		}
 		if err := ensureNativeStoreRoot(cfg.StoreRoot); err != nil {
 			return err
 		}

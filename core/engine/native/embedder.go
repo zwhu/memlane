@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -72,11 +73,10 @@ func (e *HTTPEmbedder) Embed(ctx context.Context, texts []string) ([][]float32, 
 	}
 	key := c.APIKey
 	if key == "" && c.APIKeyFile != "" {
-		body, err := os.ReadFile(c.APIKeyFile)
+		key, err = readPrivateKeyFile(c.APIKeyFile)
 		if err != nil {
 			return nil, err
 		}
-		key = strings.TrimSpace(string(body))
 	}
 	body, err := json.Marshal(struct {
 		Model string   `json:"model"`
@@ -142,6 +142,31 @@ func (e *HTTPEmbedder) Embed(ctx context.Context, texts []string) ([][]float32, 
 		vectors[*item.Index] = vector
 	}
 	return validateEmbeddings(vectors, len(texts), e.Info())
+}
+
+func readPrivateKeyFile(path string) (string, error) {
+	const maxKeySize = 64 << 10
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 || info.Size() > maxKeySize {
+		return "", errors.New("embedding key must be a private regular file within the size limit")
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxKeySize+1))
+	if err != nil {
+		return "", err
+	}
+	key := strings.TrimSpace(string(data))
+	if len(data) > maxKeySize || key == "" || strings.ContainsFunc(key, func(r rune) bool { return r < 0x21 || r > 0x7e }) {
+		return "", errors.New("invalid embedding key")
+	}
+	return key, nil
 }
 
 func embeddingTransportError(err error) error {

@@ -45,6 +45,10 @@ func checkGoFileArchitecture(relPath string, src []byte) []string {
 			reason = "shell cannot depend on application controllers"
 		case crossesAppFeatureBoundary(relPath, importPath):
 			reason = "application features cannot depend on sibling features or the composition root"
+		case strings.HasPrefix(relPath, "core/engine/native/") &&
+			(importPath == architectureModule || strings.HasPrefix(importPath, architectureModule+"/")) &&
+			importPath != architectureModule+"/core/engine" && !inPackage("core/engine/native"):
+			reason = "native engine dependencies must stay inside its engine boundary"
 		case inPackage("core/engine/cognee") &&
 			!strings.HasPrefix(relPath, "core/engine/cognee/") &&
 			path.Dir(relPath) != "core/engine" && !strings.HasPrefix(relPath, "cmd/"):
@@ -264,7 +268,14 @@ func TestArchitectureGuardSelfTest(t *testing.T) {
 		{"core/domain/file.go", native, true},
 		{"app/app.go", native, true},
 		{"core/engine/cognee/adapter.go", native, true},
+		{"core/engine/native/completer.go", module + "/core/gateway/completion", true},
+		{"core/engine/native/store.go", module + "/kit/agents", true},
+		{"core/engine/native/store.go", module + "/internal/bootstrap", true},
+		{"core/engine/native/store.go", module + "/core/engine/cognee", true},
+		{"core/engine/native/store.go", module, true},
 		{"core/engine/native/store.go", module + "/core/domain", true},
+		{"core/engine/native/store.go", module + "/core/engine/native/sub", false},
+		{"cmd/memlane/daemon.go", module + "/core/engine/native", false},
 		{"core/engine/native/store.go", module + "/app/shell", true},
 		{"core/engine/native/store.go", module + "/kit/ui", true},
 		{"core/engine/native/store.go", module + "/core/engine", false},

@@ -790,6 +790,30 @@ func (w *InboxWorker) heavySlotsAvailableLocked() bool {
 	return w.cfg.InboxWorkers <= 1 || w.activeExtractCount()+w.activeModelProbes < w.cfg.InboxWorkers-1
 }
 
+// Claim and fail in one statement so an interrupted sweep cannot leave a
+// locally rejected item in processing or alter its capture payload.
+func (w *InboxWorker) failPendingUnsupportedToolGraph(ctx context.Context) (bool, error) {
+	now := domain.NowUTCMicro()
+	res, err := w.cfg.Store.DB().ExecContext(ctx, `UPDATE conversation SET status='failed',
+		attempts=attempts+1,last_error='unsupported_capability',last_error_at=?,updated_at=?,
+		capture_phase=CASE WHEN capture_phase='saved' THEN 'saved' ELSE 'failed' END,
+		capture_phase_at=CASE WHEN capture_phase='saved' THEN capture_phase_at ELSE ? END
+		WHERE record_kind='message' AND id=(
+			SELECT ci.id FROM capture_work_messages ci
+			WHERE ci.status='pending'
+			  AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(ci.payload_json)
+			    THEN ci.payload_json ELSE '{}' END) WHERE LOWER(key)='extract_mode' AND value='tool_graph')
+			  AND EXISTS (SELECT 1 FROM registered_projects p WHERE p.id=ci.project_id
+			    AND memlane_catalog_identity(p.dataset_id)=memlane_catalog_identity(ci.dataset_id))
+			ORDER BY ci.created_at,ci.message_row_id LIMIT 1
+		)`, now, now, now)
+	if err != nil {
+		return false, err
+	}
+	count, err := res.RowsAffected()
+	return count != 0, err
+}
+
 func (w *InboxWorker) ProcessOnce(ctx context.Context) (bool, error) {
 	if err := w.cfg.Store.PromoteDueSessionExtractions(ctx, w.clock()); err != nil {
 		return false, err
@@ -827,6 +851,12 @@ func (w *InboxWorker) ProcessOnce(ctx context.Context) (bool, error) {
 					return worked, err
 				}
 			}
+		}
+	}
+
+	if !supportsToolGraphExtraction(w.cfg.Engine) {
+		if worked, err := w.failPendingUnsupportedToolGraph(ctx); worked || err != nil {
+			return worked, err
 		}
 	}
 

@@ -251,3 +251,28 @@ func TestIngestDoesNotOverwriteConcurrentSpaceSwitch(t *testing.T) {
 		t.Fatal(model, before.DocumentID)
 	}
 }
+
+func TestHTTPEmbedderPrivateKeyFile(t *testing.T) {
+	dir := t.TempDir()
+	key := filepath.Join(dir, "key")
+	link := filepath.Join(dir, "link")
+	must(t, os.WriteFile(key, []byte("private-key\n"), 0o600))
+	must(t, os.Symlink(key, link))
+	if got, err := readPrivateKeyFile(key); err != nil || got != "private-key" {
+		t.Fatalf("private file failed: %v", err)
+	}
+	if _, err := readPrivateKeyFile(link); err == nil {
+		t.Fatal("accepted a symlinked key")
+	}
+	must(t, os.Chmod(key, 0o644))
+	if _, err := readPrivateKeyFile(key); err == nil {
+		t.Fatal("accepted a world-readable key")
+	}
+	must(t, os.Chmod(key, 0o600))
+	for _, content := range []string{" \n", strings.Repeat("a", (64<<10)+1)} {
+		must(t, os.WriteFile(key, []byte(content), 0o600))
+		if _, err := readPrivateKeyFile(key); err == nil {
+			t.Fatalf("accepted invalid key of length %d", len(content))
+		}
+	}
+}
