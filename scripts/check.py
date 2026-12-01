@@ -70,10 +70,9 @@ def build_plan(args, root):
     paths = set(changes)
     forbidden = sorted(path for path, status in changes.items()
                        if status != 'D' and path.startswith('docs/process/') and path != 'docs/process/README.md')
-    reasons = sorted(path for path in paths if path in GO_ALL or path.startswith(('engine/', 'engines/cognee/')))
+    reasons = sorted(path for path in paths if path in GO_ALL or path.startswith('engine/'))
     full = args.mode in {'full', 'release'}
     broad = full or args.pre_push
-    engine = any(path.startswith('engines/cognee/') and path.endswith('.py') for path in paths)
     scripts = any(path.startswith('scripts/') and path.endswith('.py') for path in paths)
     ui = any(path.startswith(('app/', 'kit/ui/')) and path.endswith('.go')
              for path in paths)
@@ -86,8 +85,8 @@ def build_plan(args, root):
     if full or reasons:
         packages = ['./...']
 
-    def unittest_step(name, directory, pattern='test_*.py', env=None):
-        return verification(name, args.python, '-m', 'unittest', 'discover', '-s', directory, '-p', pattern, env=env)
+    def unittest_step(name, directory, pattern='test_*.py'):
+        return verification(name, args.python, '-m', 'unittest', 'discover', '-s', directory, '-p', pattern)
 
     guard_args = []
     if args.staged:
@@ -104,7 +103,7 @@ def build_plan(args, root):
             guard_args.extend([flag, value])
 
     static, go, suites = [], [], []
-    if broad or engine or scripts or ui or docs or paths & {'lint_gate_test.go', '.githooks/pre-commit'}:
+    if broad or scripts or ui or docs or paths & {'lint_gate_test.go', '.githooks/pre-commit'}:
         static.extend([verification('lint', args.python, 'scripts/lint.py'),
                        unittest_step('lint_tests', 'scripts', 'test_lint.py')])
     if full or changes or guard_args:
@@ -115,8 +114,6 @@ def build_plan(args, root):
     if args.race_pkg:
         go.append(verification('go_race', *GO, 'test', '-race', '-count=1', *sorted(set(args.race_pkg)),
                                env={'CGO_ENABLED': '1'}))
-    if broad or engine:
-        suites.append(unittest_step('cognee_tests', 'engines/cognee', env={'PYTHONPATH': '.'}))
     if broad or scripts:
         suites.append(unittest_step('scripts_tests', 'scripts'))
     if full or pi_changed:
@@ -212,8 +209,7 @@ def main(argv=None, *, root=ROOT):
         return subprocess.call([sys.executable, 'scripts/task.py', '--', sys.executable, 'scripts/check.py', *argv],
                                cwd=root)
     started = time.monotonic()
-    python = root / '.local/cognee-python/bin/python'
-    args.python = str(python) if python.is_file() and os.access(python, os.X_OK) else sys.executable
+    args.python = sys.executable
     try:
         plan = build_plan(args, root)
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:

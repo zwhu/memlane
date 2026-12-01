@@ -10,16 +10,18 @@ import (
 )
 
 func resolveLintPython() string {
-	candidate := filepath.Join(".local", "cognee-python", "bin", "python")
-	if info, err := os.Stat(candidate); err == nil && !info.IsDir() && info.Mode()&0111 != 0 {
-		return candidate
+	if python, err := exec.LookPath("python3"); err == nil {
+		return python
+	}
+	if python, err := exec.LookPath("python"); err == nil {
+		return python
 	}
 	return "python3"
 }
 
 func recordLintInputs(t *testing.T) {
 	t.Helper()
-	for _, root := range []string{"scripts", "engines/cognee", "kit/ui", "app", "docs"} {
+	for _, root := range []string{"scripts", "kit/ui", "app", "docs"} {
 		err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
 				if path == root && root != "scripts" && errors.Is(walkErr, fs.ErrNotExist) {

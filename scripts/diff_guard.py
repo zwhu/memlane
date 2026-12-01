@@ -24,6 +24,8 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULE_PREFIX = 'github.com/zwhu/memlane'
+PRODUCT_RUNTIME_DIRS = ("engines/", "engine/", "core/", "cmd/", "internal/", "kit/", "app/")
+RETIRED_CONTRACT_PATHS = {"core/engine/cognee/contract_test.go"}
 
 # Scripts that belong to Tier-B test/verification scaffolds rather than Tier-A production code.
 TIER_B_SCRIPTS = {'scripts/diff_guard.py', 'scripts/lint.py'}
@@ -72,8 +74,6 @@ def is_tier_a_production(rel_path: str) -> bool:
     """Return True when rel_path is a Tier-A Python or Go production source file."""
     rel = normalize_rel(rel_path)
     name = Path(rel).name
-    if rel.startswith('engines/cognee/') and rel.endswith('.py'):
-        return not name.startswith('test_') and '/testdata/' not in rel and '/fixtures/' not in rel
     if rel.startswith('scripts/') and rel.endswith('.py'):
         if name.startswith('test_') or name.startswith('probe_'):
             return False
@@ -416,6 +416,8 @@ def _check_go_import_boundary(rel_path: str, import_path: str) -> str | None:
         prefix = f'{MODULE_PREFIX}/{package}'
         return import_path == prefix or import_path.startswith(prefix + '/')
 
+    if in_package('core/engine/cognee'):
+        return f'Cognee 引擎已退役，禁止导入 {import_path}'
     if (
         rel_path.startswith('core/engine/native/')
         and (import_path == MODULE_PREFIX or import_path.startswith(MODULE_PREFIX + '/'))
@@ -423,11 +425,6 @@ def _check_go_import_boundary(rel_path: str, import_path: str) -> str | None:
         and not in_package('core/engine/native')
     ):
         return f'core/engine/native 禁止导入 {import_path}'
-    if in_package('core/engine/cognee') and not (
-        rel_path.startswith(('core/engine/cognee/', 'cmd/'))
-        or Path(rel_path).parent.as_posix() == 'core/engine'
-    ):
-        return f'只有 Cognee 适配器、引擎工厂和 cmd 可以导入 {import_path}'
     if in_package('core/engine/native') and not (
         rel_path.startswith(('core/engine/native/', 'cmd/'))
         or Path(rel_path).parent.as_posix() == 'core/engine'
@@ -542,7 +539,7 @@ def check_new_python_freeze(
     *,
     allow_new_py: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Block arbitrary new .py files (DG005); only allow 1:1 tests for existing .py or explicit approval."""
+    """Block runtime Python and enforce the Python freeze elsewhere (DG005)."""
     blocks: list[dict[str, Any]] = []
     audits: list[dict[str, Any]] = []
     allowed = [normalize_rel(p) for p in (allow_new_py or []) if p.strip()]
@@ -551,11 +548,14 @@ def check_new_python_freeze(
     for rel in new_files:
         if not rel.endswith('.py'):
             continue
+        if rel.startswith(PRODUCT_RUNTIME_DIRS):
+            blocks.append(block('DG005', rel, 1, '产品运行时目录禁止新增 Python 文件'))
+            continue
         if rel in SELF_BOOTSTRAP_PY:
             continue
         if any(rel == pat or fnmatch(rel, pat) for pat in allowed):
             audits.append(audit('approved_new_py', rel, 1,
-                '已通过 --allow-new-py 放行新增 Python 文件（审查需确认确属 Cognee 胶水边界）'))
+                '已通过 --allow-new-py 放行新增 Python 文件'))
             continue
         # Allow adding a 1:1 test_<stem>.py strictly for an ALREADY-EXISTING production .py file.
         p = Path(rel)
@@ -568,7 +568,7 @@ def check_new_python_freeze(
             if any((root / cand).is_file() and cand not in new_set for cand in candidates):
                 continue
         blocks.append(block('DG005', rel, 1,
-            '禁止随意新增 Python 文件（非 Cognee 胶水已冻结 Python 扩张）；新功能/工具请用 Go 实现，确属 Cognee 底层胶水请先经人工确认并通过 --allow-new-py 放行'))
+            '禁止随意新增 Python 文件。确需新增时请经人工确认并通过 --allow-new-py 放行'))
     return blocks, audits
 
 
@@ -669,6 +669,9 @@ def check_contract_protection(
     deleted_set = set(deleted_files)
 
     for rel in deleted_files:
+        if rel in RETIRED_CONTRACT_PATHS:
+            audits.append(audit('retired_contract_deleted', rel, 1, '已放行删除退役引擎的契约测试文件'))
+            continue
         if not is_protected_contract_path(rel):
             continue
         if _matches_any_pattern(rel, waivers):

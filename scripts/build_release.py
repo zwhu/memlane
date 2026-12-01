@@ -15,18 +15,16 @@ import os
 from pathlib import Path
 import plistlib
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
 import time
 
-from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
 REQUIRED_GRAPH_DIST_FILES = (
     'index.html', 'app.js', 'app.css', 'host.css', 'app.js.LEGAL.txt',
-    'COGNEE-LICENSE', 'THIRD-PARTY-LICENSES.txt', 'build.json',
+    'THIRD-PARTY-LICENSES.txt', 'build.json',
 )
 REQUIRED_GRAPH_FILES = (
     'web/official-graph/dist/assets.json',
@@ -180,52 +178,6 @@ def sha256_file(path: Path) -> str:
             h.update(chunk)
     return h.hexdigest()
 
-def _onboarding_files(root):
-    manifests = root / 'engine'
-    service = json.loads((manifests / 'coding-memory-components.json').read_text())['service']
-    yield (Path('service.tar.gz'), service['archive_sha256'], service['archive_url'],
-           root / '.cache/coding-memory-components' / (service['commit'] + '.tar.gz'))
-    model = json.loads((manifests / 'embedding-components.json').read_text())
-    for repo in model['repositories']:
-        snapshot = Path('hub') / ('models--' + repo['repo'].replace('/', '--')) / 'snapshots' / repo['revision']
-        for entry in repo['files']:
-            path = snapshot / entry['name']
-            yield (Path('models') / path, entry['sha256'], entry['url'],
-                   root / '.local/daily/components/cognee-bge-zh/1.5' / path)
-
-
-def verify_onboarding_assets(root, destination):
-    for relative, digest, _, _ in _onboarding_files(root):
-        asset = destination / relative
-        if not valid_asset(asset) or sha256_file(asset) != digest:
-            raise ValueError(f'Missing or corrupt onboarding resource: {relative}')
-
-
-def stage_onboarding_assets(root, destination):
-    """Only the release builder fetches assets. Copy just the pinned files into the app."""
-    cache = root / '.cache/onboarding-assets'
-    for relative, digest, url, local in _onboarding_files(root):
-        target = destination / relative
-        target.parent.mkdir(parents=True, exist_ok=True)
-        cached = cache / digest
-        source = next((path for path in (cached, local) if path.is_file() and sha256_file(path) == digest), None)
-        if source is None:
-            cache.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile(dir=cache, delete=False) as tmp:
-                temp_path = Path(tmp.name)
-            try:
-                with urlopen(url, timeout=120) as response, temp_path.open('wb') as output:
-                    shutil.copyfileobj(response, output)
-                if sha256_file(temp_path) != digest:
-                    raise ValueError(f'Bad release resource digest: {relative}')
-                os.replace(temp_path, cached)
-            finally:
-                temp_path.unlink(missing_ok=True)
-            source = cached
-        shutil.copyfile(source, target)
-    verify_onboarding_assets(root, destination)
-
-
 def verify_info_plist(app_path: Path, expected_version: str, expected_min_macos: str) -> dict[str, str]:
     plist_path = app_path / 'Contents' / 'Info.plist'
     if plist_path.is_symlink() or not plist_path.is_file():
@@ -244,17 +196,6 @@ def verify_info_plist(app_path: Path, expected_version: str, expected_min_macos:
         'minimum_system_version': actual_min,
         'executable': str(info.get('CFBundleExecutable', '')),
     }
-
-def verify_packaged_first_store(executable: Path) -> None:
-    with tempfile.TemporaryDirectory(prefix='memlane-release-check-') as work_dir:
-        probe = subprocess.run(
-            [str(executable), '--check-first-store-resources', sys.executable],
-            cwd=work_dir,
-            env={'HOME': work_dir, 'TMPDIR': work_dir, 'PATH': os.defpath},
-            capture_output=True, text=True, timeout=45, check=False,
-        )
-    if probe.returncode != 0:
-        raise RuntimeError(f'packaged first-store check failed: {probe.stderr.strip() or probe.stdout.strip()}')
 
 def verify_packaged_cli_doctor(executable: Path, expected_version: str = '') -> dict:
     with tempfile.TemporaryDirectory(prefix='memlane-cli-doctor-check-') as temporary:
@@ -403,26 +344,17 @@ def _execute_build(
                        planned_checksums=str(platform_dir / 'SHA256SUMS.txt'))
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    # MyGo copies resources/ into the bundle before signing and DMG creation.
-    staged = build_root / 'resources' / 'onboarding'
-    staged.mkdir(parents=True, exist_ok=False)
-    try:
-        stage_onboarding_assets(build_root, staged)
-        proc = subprocess.run(cmd, cwd=build_root, check=False)
-    finally:
-        shutil.rmtree(staged)
+    proc = subprocess.run(cmd, cwd=build_root, check=False)
     if proc.returncode != 0:
         return proc.returncode, dict(receipt, status='build_failed', returncode=proc.returncode, command=cmd)
     plist_info = verify_info_plist(app_path, manifest['version'], manifest['minimum_system_version'])
     bundled_licenses = verify_bundled_licenses(app_path, build_root)
-    verify_onboarding_assets(build_root, app_path / 'Contents/Resources/onboarding')
 
     verify_command(['codesign', '--verify', '--deep', '--strict', str(app_path)])
     executable_name = plist_info['executable']
     if executable_name in ('', '.', '..') or Path(executable_name).name != executable_name:
         raise ValueError('invalid CFBundleExecutable')
     executable = app_path / 'Contents' / 'MacOS' / executable_name
-    verify_packaged_first_store(executable)
     cli_doctor = verify_packaged_cli_doctor(executable, expected_version=manifest['version'])
     if skip_contract_smoke:
         contract_smoke = {'status': 'skipped', 'returncode': 0}
@@ -449,7 +381,7 @@ def _execute_build(
     return 0, dict(
         receipt, **summary, status='ok', app_path=str(app_path), dmg_path=dmg_path_str,
         checksums_path=str(sums_path), sha256sums=sums, info_plist=plist_info,
-        bundled_licenses=bundled_licenses, packaged_first_store='passed',
+        bundled_licenses=bundled_licenses,
         packaged_cli_doctor=cli_doctor, contract_smoke=contract_smoke,
     )
 

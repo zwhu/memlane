@@ -444,7 +444,12 @@ func TestMoveRefusesUnrelatedTargetAndActiveOwner(t *testing.T) {
 
 func TestMoveRefusesAnUnmanagedOpenDatabase(t *testing.T) {
 	m := fixture(t)
-	db, err := os.Open(filepath.Join(m.Old, "memlane.sqlite3"))
+	requireOpenDatabaseBlocksMove(t, m, filepath.Join(m.Old, "memlane.sqlite3"))
+}
+
+func requireOpenDatabaseBlocksMove(t *testing.T, m migration, path string) {
+	t.Helper()
+	db, err := os.Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -462,4 +467,238 @@ func TestMoveRefusesAnUnmanagedOpenDatabase(t *testing.T) {
 		t.Fatalf("expected the open database to block migration: %v", err)
 	}
 	requireConfigRoot(t, m, m.Old)
+}
+
+func nativeMemorySQLite(t *testing.T, m migration) string {
+	t.Helper()
+	db := filepath.Join(m.Old, "memory.sqlite3")
+	sql(t, db, "CREATE TABLE notes(content); INSERT INTO notes VALUES ('original');")
+	if err := os.Chmod(db, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return db
+}
+
+func TestNativeMemorySQLiteBackupMoveAndRollback(t *testing.T) {
+	for _, tc := range []struct {
+		name, noCheckpoint string
+	}{
+		{"closed-wal", "off"},
+		{"persisted-wal", "on"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := fixture(t)
+			db := nativeMemorySQLite(t, m)
+			cmd := exec.Command("/usr/bin/sqlite3", "-batch", "-bail", db, "PRAGMA journal_mode=WAL;",
+				".dbconfig no_ckpt_on_close "+tc.noCheckpoint,
+				"PRAGMA wal_autocheckpoint=0; INSERT INTO notes VALUES ('wal row');", ".filectrl persist_wal 0")
+			if out, err := cmd.CombinedOutput(); err != nil || !bytes.HasPrefix(out, []byte("wal\n")) {
+				t.Fatalf("prepare native WAL: %v: %s", err, out)
+			}
+
+			names := []string{"memlane.sqlite3", "memory.sqlite3"}
+			inodes := make(map[string]os.FileInfo)
+			for _, name := range names {
+				info, err := os.Stat(filepath.Join(m.Old, name))
+				if err != nil {
+					t.Fatal(err)
+				}
+				inodes[name] = info
+			}
+			originalFiles := make(map[string][]byte)
+			for _, suffix := range []string{"", "-wal", "-shm"} {
+				data, err := os.ReadFile(db + suffix)
+				if suffix != "" && tc.noCheckpoint == "off" && os.IsNotExist(err) {
+					continue
+				}
+				if err != nil || len(data) == 0 || (suffix != "" && tc.noCheckpoint == "off") {
+					t.Fatalf("unexpected native WAL state for %s: %d bytes, %v", db+suffix, len(data), err)
+				}
+				originalFiles[suffix] = data
+			}
+			header := originalFiles[""]
+			if len(header) < 20 || !bytes.Equal(header[18:20], []byte{2, 2}) {
+				t.Fatal("native database does not have a WAL header")
+			}
+
+			state := filepath.Join(filepath.Dir(m.New), stateName)
+			snapshot := filepath.Join(state, "store")
+			requireUntouched := func(root string) {
+				t.Helper()
+				for _, suffix := range []string{"", "-wal", "-shm"} {
+					path := filepath.Join(root, "memory.sqlite3"+suffix)
+					want, present := originalFiles[suffix]
+					if !present {
+						if _, err := os.Lstat(path); !os.IsNotExist(err) {
+							t.Fatalf("unexpected native SQLite sidecar %s: %v", path, err)
+						}
+						continue
+					}
+					got, err := os.ReadFile(path)
+					if err != nil || !bytes.Equal(got, want) {
+						t.Fatalf("native SQLite file changed at %s: %v", path, err)
+					}
+				}
+			}
+			// Check backup directly in an independent state directory so migrate
+			// still has to create its own snapshot from the live store.
+			backup := filepath.Join(filepath.Dir(state), "backup-check")
+			if err := m.ensureBackup(backup, m.Old); err != nil {
+				t.Fatal(err)
+			}
+			requireUntouched(m.Old)
+			requireUntouched(filepath.Join(backup, "store"))
+
+			const query = "SELECT content FROM notes ORDER BY rowid;"
+			requireRows := func(root, name, want string) {
+				t.Helper()
+				if got := sql(t, filepath.Join(root, name), query); got != want {
+					t.Fatalf("%s under %s: got %q, want %q", name, root, got, want)
+				}
+			}
+			requireSnapshotRows := func(name, want string) {
+				t.Helper()
+				readback := t.TempDir()
+				for _, suffix := range []string{"", "-wal"} {
+					err := unix.Clonefile(filepath.Join(snapshot, name+suffix), filepath.Join(readback, name+suffix), 0)
+					if err != nil && !(suffix == "-wal" && os.IsNotExist(err)) {
+						t.Fatal(err)
+					}
+				}
+				requireRows(readback, name, want)
+			}
+			run := func(action string) {
+				t.Helper()
+				if err := migrate(action, m); err != nil {
+					t.Fatalf("%s: %v", action, err)
+				}
+				for _, root := range []string{m.Old, m.New} {
+					for _, name := range names {
+						info, err := os.Stat(filepath.Join(root, name))
+						if err != nil || !os.SameFile(inodes[name], info) {
+							t.Fatalf("%s under %s lost its inode after %s: %v", name, root, action, err)
+						}
+					}
+				}
+			}
+			run("move")
+			requireUntouched(m.New)
+			requireUntouched(snapshot)
+			sql(t, filepath.Join(m.Old, "memlane.sqlite3"), "INSERT INTO notes VALUES ('added');")
+			sql(t, filepath.Join(m.New, "memory.sqlite3"), "INSERT INTO notes VALUES ('added');")
+			requireRows(m.New, "memlane.sqlite3", "original\nadded\n")
+			requireRows(m.Old, "memory.sqlite3", "original\nwal row\nadded\n")
+			requireSnapshotRows("memlane.sqlite3", "original\n")
+			requireSnapshotRows("memory.sqlite3", "original\nwal row\n")
+			run("rollback")
+			requireRows(m.Old, "memory.sqlite3", "original\nwal row\nadded\n")
+			sql(t, filepath.Join(m.New, "memory.sqlite3"), "INSERT INTO notes VALUES ('after rollback');")
+			run("move")
+			requireRows(m.New, "memory.sqlite3", "original\nwal row\nadded\nafter rollback\n")
+			requireSnapshotRows("memory.sqlite3", "original\nwal row\nadded\nafter rollback\n")
+			requireSnapshotRows("memlane.sqlite3", "original\nadded\n")
+		})
+	}
+}
+
+func TestMoveRejectsCorruptOrOrphanMemorySQLite(t *testing.T) {
+	t.Run("corrupt", func(t *testing.T) {
+		m := fixture(t)
+		db := filepath.Join(m.Old, "memory.sqlite3")
+		corrupt := []byte("corrupt SQLite data")
+		if err := os.WriteFile(db, corrupt, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		root, err := os.Lstat(m.Old)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var configs [2][]byte
+		for i, path := range m.Configs {
+			configs[i], err = os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := migrate("move", m); err == nil || !strings.Contains(err.Error(), "quick_check of cloned memory.sqlite3") {
+			t.Fatalf("expected native SQLite corruption to block migration: %v", err)
+		}
+		if info, err := os.Lstat(m.Old); err != nil || !os.SameFile(root, info) {
+			t.Fatalf("source directory changed: %v", err)
+		}
+		if got, err := os.ReadFile(db); err != nil || !bytes.Equal(got, corrupt) {
+			t.Fatalf("source database changed: %v", err)
+		}
+		for _, path := range []string{m.New, filepath.Join(filepath.Dir(m.New), stateName)} {
+			if _, err := os.Lstat(path); !os.IsNotExist(err) {
+				t.Fatalf("created %s after rejecting corruption: %v", path, err)
+			}
+		}
+		for i, path := range m.Configs {
+			if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, configs[i]) {
+				t.Fatalf("configuration %s changed: %v", path, err)
+			}
+		}
+	})
+	for _, suffix := range []string{"-wal", "-shm"} {
+		t.Run("orphan"+suffix, func(t *testing.T) {
+			m := fixture(t)
+			name := "memory.sqlite3" + suffix
+			if err := os.WriteFile(filepath.Join(m.Old, name), []byte("orphan"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			state := filepath.Join(filepath.Dir(m.New), stateName)
+			if err := m.ensureBackup(state, m.Old); err == nil ||
+				!strings.Contains(err.Error(), "orphan SQLite sidecar") || !strings.Contains(err.Error(), name) {
+				t.Fatalf("expected orphan sidecar to block backup: %v", err)
+			}
+			if _, err := os.Lstat(state); !os.IsNotExist(err) {
+				t.Fatalf("published a snapshot after rejecting an orphan: %v", err)
+			}
+		})
+	}
+}
+
+func TestMoveRefusesOpenNativeMemorySQLite(t *testing.T) {
+	m := fixture(t)
+	requireOpenDatabaseBlocksMove(t, m, nativeMemorySQLite(t, m))
+}
+
+func TestMoveNativeOnlyRuntimeConfigWithoutOfficialData(t *testing.T) {
+	m := fixture(t)
+	nativeMemorySQLite(t, m)
+	config := func(root string) []byte {
+		t.Helper()
+		data, err := json.Marshal(map[string]any{
+			"engine": "native", "store_root": root,
+			"embedding": map[string]string{"provider": "openai", "api_key_file": filepath.Join(root, "embed.key")},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	for _, path := range m.Configs {
+		if err := os.WriteFile(path, config(m.Old), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, step := range []struct{ action, root string }{{"move", m.New}, {"rollback", m.Old}} {
+		if err := migrate(step.action, m); err != nil {
+			t.Fatal(err)
+		}
+		for _, path := range m.Configs {
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var compact bytes.Buffer
+			if err := json.Compact(&compact, data); err != nil {
+				t.Fatal(err)
+			}
+			if want := config(step.root); !bytes.Equal(compact.Bytes(), want) {
+				t.Fatalf("%s config after %s: got %s, want %s", path, step.action, &compact, want)
+			}
+		}
+	}
 }

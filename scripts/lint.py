@@ -44,8 +44,6 @@ DOCS_PROCESS_REF_RE = re.compile(
 )
 
 
-COGNEE_LOC_LIMIT = 3500
-FORBIDDEN_IMPORTS = {'engine', 'sqlite3', 'aiosqlite'}
 HASH_NAMES = set('new md5 sha1 sha224 sha256 sha384 sha512 sha3_224 sha3_256 sha3_384 sha3_512 shake_128 shake_256 blake2b blake2s'.split())
 SCOPE_TYPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
 
@@ -131,14 +129,9 @@ def check_engine(tree, path, report):
         for node in nodes:
             if isinstance(node, ast.Import):
                 for item in node.names:
-                    imported = item.name.split('.')[0]
-                    if imported in FORBIDDEN_IMPORTS:
-                        report(node, 'ML023', f'Cognee adapter imports forbidden module {item.name}')
                     if item.name == 'os':
                         modules.add(item.asname or item.name)
             elif isinstance(node, ast.ImportFrom) and node.level == 0:
-                if (node.module or '').split('.')[0] in FORBIDDEN_IMPORTS:
-                    report(node, 'ML023', f'Cognee adapter imports forbidden module {node.module}')
                 for item in node.names:
                     local = item.asname or item.name
                     if item.name == 'LLMConfig':
@@ -447,20 +440,7 @@ def main(root=ROOT):
         for line, code, message in checker(source, rel):
             print(f'{rel}:{line}: {code} {message}')
             failures += 1
-        return len(source.splitlines())
 
-    cognee = root / 'engines/cognee'
-    loc = sum(
-        scan(path, check_source)
-        for path in sorted(cognee.rglob('*.py'))
-        if not path.name.startswith('test_')
-        and '__pycache__' not in path.parts
-        and not path.is_symlink()
-        and path.is_file()
-    )
-    if loc > COGNEE_LOC_LIMIT:
-        print(f'engines/cognee:1: ML023 {loc} non-test LOC exceeds {COGNEE_LOC_LIMIT}')
-        failures += 1
     for path in sorted((root / 'scripts').glob('*.py')):
         if not path.name.startswith('test_') and path.name != 'lint.py':
             scan(path, check_source)
@@ -473,7 +453,7 @@ def main(root=ROOT):
     for path in iter_formal_markdown_docs(root / 'docs'):
         scan(path, check_markdown_doc)
     if not failures:
-        print('Lint passed (ML001–ML003, ML007–ML012, ML015, ML016, ML018, ML023)')
+        print('Lint passed (ML001–ML003, ML007–ML012, ML015, ML016, ML018)')
     return bool(failures)
 
 

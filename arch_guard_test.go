@@ -1,6 +1,7 @@
 package memlane
 
 import (
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/build"
@@ -49,10 +50,6 @@ func checkGoFileArchitecture(relPath string, src []byte) []string {
 			(importPath == architectureModule || strings.HasPrefix(importPath, architectureModule+"/")) &&
 			importPath != architectureModule+"/core/engine" && !inPackage("core/engine/native"):
 			reason = "native engine dependencies must stay inside its engine boundary"
-		case inPackage("core/engine/cognee") &&
-			!strings.HasPrefix(relPath, "core/engine/cognee/") &&
-			path.Dir(relPath) != "core/engine" && !strings.HasPrefix(relPath, "cmd/"):
-			reason = "Cognee imports are restricted to the adapter, engine factory, and cmd"
 		case inPackage("core/engine/native") &&
 			!strings.HasPrefix(relPath, "core/engine/native/") &&
 			path.Dir(relPath) != "core/engine" && !strings.HasPrefix(relPath, "cmd/"):
@@ -237,9 +234,61 @@ func TestGoSQLiteWALJournalSizeLimit(t *testing.T) {
 	}, isTierAGoProduction, checkGoFileSQLiteWAL)
 }
 
+var productRuntimePythonDirs = []string{"app", "cmd", "core", "engine", "internal", "kit"}
+
+func checkProductRuntimePython(root string, dirs []string) []string {
+	var violations []string
+	for _, dir := range dirs {
+		start := filepath.Join(root, dir)
+		err := filepath.WalkDir(start, func(path string, entry fs.DirEntry, err error) error {
+			if err != nil {
+				if path == start && errors.Is(err, fs.ErrNotExist) {
+					return nil
+				}
+				return err
+			}
+			if !entry.IsDir() && filepath.Ext(entry.Name()) == ".py" {
+				violations = append(violations, fmt.Sprintf("%s: Python file in product runtime directory", path))
+			}
+			return nil
+		})
+		if err != nil {
+			violations = append(violations, fmt.Sprintf("walk %s: %v", start, err))
+		}
+	}
+	return violations
+}
+
+func TestZeroProductRuntimePython(t *testing.T) {
+	for _, violation := range checkProductRuntimePython(".", productRuntimePythonDirs) {
+		t.Error(violation)
+	}
+}
+
 func TestArchitectureGuardSelfTest(t *testing.T) {
+	t.Run("product runtime Python", func(t *testing.T) {
+		root := t.TempDir()
+		dirs := append([]string{"engines"}, productRuntimePythonDirs...)
+		for _, dir := range append([]string{"scripts"}, dirs...) {
+			path := filepath.Join(root, dir)
+			if err := os.MkdirAll(path, 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(path, "check.py"), nil, 0644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got := checkProductRuntimePython(root, append(dirs, "missing"))
+		if len(got) != len(dirs) {
+			t.Fatalf("got %d violations, want %d: %v", len(got), len(dirs), got)
+		}
+		for i, dir := range dirs {
+			if want := filepath.Join(root, dir, "check.py") + ":"; !strings.HasPrefix(got[i], want) {
+				t.Errorf("got %q, want prefix %q", got[i], want)
+			}
+		}
+	})
 	const module = architectureModule
-	const cognee = module + "/core/engine/cognee"
 	const native = module + "/core/engine/native"
 	for _, tc := range []struct {
 		file, imported string
@@ -260,18 +309,15 @@ func TestArchitectureGuardSelfTest(t *testing.T) {
 		{"core/domain/file.go", module + "/kit/ui", true},
 		{"core/domain/file.go", module + "/kit/ui/theme", true},
 		{"core/domain/file.go", module + "/kit/uikit", false},
-		{"core/domain/file.go", cognee, true},
-		{"core/domain/file.go", module + "/core/engine/cogneeother", false},
-		{"core/gateway/file.go", cognee + "/client", true},
 		{"core/gateway/file.go", native, true},
 		{"core/gateway/file_test.go", native + "/internal/example", true},
 		{"core/domain/file.go", native, true},
 		{"app/app.go", native, true},
-		{"core/engine/cognee/adapter.go", native, true},
+		{"core/engine/other/adapter.go", native, true},
 		{"core/engine/native/completer.go", module + "/core/gateway/completion", true},
 		{"core/engine/native/store.go", module + "/kit/agents", true},
 		{"core/engine/native/store.go", module + "/internal/bootstrap", true},
-		{"core/engine/native/store.go", module + "/core/engine/cognee", true},
+		{"core/engine/native/store.go", module + "/core/engine/other", true},
 		{"core/engine/native/store.go", module, true},
 		{"core/engine/native/store.go", module + "/core/domain", true},
 		{"core/engine/native/store.go", module + "/core/engine/native/sub", false},
@@ -280,8 +326,6 @@ func TestArchitectureGuardSelfTest(t *testing.T) {
 		{"core/engine/native/store.go", module + "/kit/ui", true},
 		{"core/engine/native/store.go", module + "/core/engine", false},
 		{"cmd/memlane/daemon.go", native, false},
-		{"core/engine/other/file.go", cognee, true},
-		{"app/shell/file.go", cognee, true},
 		{"app/shell/contracts.go", module + "/app/settings", true},
 		{"app/shell/contracts.go", module + "/app/api", true},
 		{"app/shell/contracts.go", module + "/app", true},
@@ -302,24 +346,14 @@ func TestArchitectureGuardSelfTest(t *testing.T) {
 		{"app/settings/controller.go", module + "/app/reading", true},
 		{"app/settings/controller.go", module + "/app/search", true},
 		{"app/settings/controller.go", module + "/app/graph", true},
-		{"app/settings/controller.go", cognee, true},
 		{"app/settings/controller.go", module + "/app/shell", false},
 		{"app/settings/controller.go", module + "/kit/ui", false},
 		{"app/settings/controller_test.go", "net/http/httptest", false},
 		{"app/settings/controller.go", "github.com/egoist/mygo/ui/markdown", false},
 		{"app/settings/controller.go", "github.com/egoist/mygo/cli", true},
-		{"kit/example/file.go", cognee, true},
-		{"internal/example/file.go", cognee, true},
-		{"root_test.go", cognee, true},
-		{"core/engine/cognee_extra/file.go", cognee, true},
-		{"core/engine/cognee/file.go", cognee + "/client", false},
-		{"core/engine/cognee/client/file.go", cognee, false},
-		{"core/engine/factory.go", cognee, false},
 		{"core/engine/capabilities.go", module + "/core/domain", true},
-		{"core/engine/cognee/projector.go", module + "/core/domain", true},
-		{"core/engine/cognee/projector_test.go", module + "/core/domain", true},
-		{"core/engine/cognee/adapter.go", module + "/core/engine", false},
-		{"cmd/memlane/file.go", cognee + "/client", false},
+		{"core/engine/other/projector.go", module + "/core/domain", true},
+		{"core/engine/native/projector_test.go", module + "/core/domain", true},
 	} {
 		t.Run(tc.file+"/"+tc.imported, func(t *testing.T) {
 			src := fmt.Appendf(nil, "package example\nimport (\n alias %q // trailing comment\n)\n", tc.imported)

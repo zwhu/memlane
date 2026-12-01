@@ -98,17 +98,6 @@ class PythonRules(unittest.TestCase):
             self.assertEqual(self.codes('"""PRAGMA journal_size_limit"""\n' + wal, path), {'ML016'})
             self.assertEqual(self.codes('"""PRAGMA journal_mode=WAL"""', path), set())
 
-    def test_ml023_blocks_legacy_and_stateful_imports(self):
-        for source in (
-            'import engine', 'import engine.python.client as client', 'from engine import python',
-            'from engine.python import control', 'if True:\n    import sqlite3 as sql',
-            'from sqlite3.dbapi2 import connect', 'import os, aiosqlite',
-        ):
-            with self.subTest(source=source):
-                self.assertEqual(self.codes(source), {'ML023'})
-        self.assertEqual(self.codes('from . import runner\nimport cognee\nimport sqlite_utils'), set())
-        self.assertEqual(self.codes('import sqlite3', 'scripts/example.py'), set())
-
 
 class GoRules(unittest.TestCase):
     def codes(self, source, path='app/surface.go'):
@@ -175,13 +164,12 @@ class ScanTests(unittest.TestCase):
             self.assertEqual(lint.check_markdown_doc(link)[0][1], 'ML018')
         self.assertEqual(lint.check_markdown_doc('[design](docs/design/ui.md)'), [])
 
-    def test_scan_roots_loc_budget_and_exclusions(self):
+    def test_scan_roots_and_exclusions(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             sources = {
-                'engines/cognee/runner.py': '# adapter\n' * 3500,
-                'engines/cognee/test_runner.py': 'import sqlite3\n' * 3501,
                 'scripts/test_unrelated.py': 'hashlib.sha1(executable.read_bytes())',
+                'kit/ui/test_motion_test.go': 'c.AnimationFrame()',
                 'app/test_model_test.go': 'c.AnimationFrame()',
                 'docs/README.md': 'docs/process/notes.md',
                 'docs/process/notes.md': 'docs/process/notes.md',
@@ -194,8 +182,8 @@ class ScanTests(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertFalse(lint.main(root))
             for rel, source in {
-                'engines/cognee/storage.py': 'import sqlite3\n',
                 'scripts/example.py': 'conn.execute("PRAGMA journal_mode=WAL")',
+                'kit/ui/untested.go': 'c.AnimationFrame()',
                 'app/untested.go': 'c.AnimationFrame()',
                 'docs/guide.md': 'docs/process/notes.md',
             }.items():
@@ -203,36 +191,10 @@ class ScanTests(unittest.TestCase):
             output = io.StringIO()
             with contextlib.redirect_stdout(output):
                 self.assertTrue(lint.main(root))
-            for snippet in ('engines/cognee:1: ML023 3501', 'storage.py:1: ML023', 'example.py:1: ML016',
+            for snippet in ('scripts/example.py:1: ML016', 'kit/ui/untested.go:1: ML008',
                             'app/untested.go:1: ML008', 'docs/guide.md:1: ML018'):
                 self.assertIn(snippet, output.getvalue())
 
-    def test_ml023_counts_nested_py_and_skips_pycache_and_symlinks(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            for rel, source in {
-                'engines/cognee/runner.py': '# adapter\n' * 3499,
-                'engines/cognee/__pycache__/cached.py': 'import sqlite3\n' * 10,
-                'engines/cognee/sub/__pycache__/cached.py': 'import sqlite3\n' * 10,
-                'engines/cognee/sub/test_helper.py': 'import sqlite3\n' * 10,
-                'engines/cognee/sub/helper.py': 'VALUE = 1\n',
-                'external.py': 'import sqlite3\n' * 10,
-            }.items():
-                path = root / rel
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(source, encoding='utf-8')
-            (root / 'engines/cognee/linked.py').symlink_to(root / 'external.py')
-            (root / 'engines/cognee/sub/linked.py').symlink_to(root / 'external.py')
-            with contextlib.redirect_stdout(io.StringIO()) as output:
-                self.assertFalse(lint.main(root), output.getvalue())
-            (root / 'engines/cognee/sub/helper.py').write_text('VALUE = 1\nimport sqlite3\n', encoding='utf-8')
-            output = io.StringIO()
-            with contextlib.redirect_stdout(output):
-                self.assertTrue(lint.main(root))
-            self.assertIn('engines/cognee:1: ML023 3501', output.getvalue())
-            self.assertIn('engines/cognee/sub/helper.py:2: ML023', output.getvalue())
-            self.assertNotIn('__pycache__', output.getvalue())
-            self.assertNotIn('linked.py', output.getvalue())
 
 if __name__ == '__main__':
     unittest.main()

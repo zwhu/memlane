@@ -13,7 +13,7 @@ import diff_guard
 
 class TierClassificationTests(unittest.TestCase):
     def test_tier_a_vs_tier_b_classification(self):
-        self.assertTrue(diff_guard.is_tier_a_production('engines/cognee/v2_api.py'))
+        self.assertFalse(diff_guard.is_tier_a_production('engines/cognee/v2_api.py'))
         self.assertTrue(diff_guard.is_tier_a_production('internal/setupcli/install.go'))
         self.assertTrue(diff_guard.is_tier_a_production('cmd/memlane/main.go'))
         self.assertTrue(diff_guard.is_tier_a_production('scripts/check.py'))
@@ -25,21 +25,36 @@ class TierClassificationTests(unittest.TestCase):
         self.assertFalse(diff_guard.is_tier_a_production('docs/engineering/workflow.md'))
 
     def test_wave_zero_layers(self):
-        for directory in ('kit', 'core', 'app'):
+        for directory in ('kit', 'core', 'app', 'cmd', 'internal'):
             with self.subTest(directory=directory):
                 self.assertTrue(diff_guard.is_tier_a_production(f'{directory}/sample.go'))
                 self.assertTrue(diff_guard.is_tier_a_production(f'{directory}/nested/sample.go'))
                 self.assertFalse(diff_guard.is_tier_a_production(f'{directory}/nested/sample_test.go'))
         for directory in ('engines/cognee',):
             with self.subTest(directory=directory):
-                self.assertTrue(diff_guard.is_tier_a_production(f'{directory}/sample.py'))
-                self.assertTrue(diff_guard.is_tier_a_production(f'{directory}/nested/sample.py'))
+                self.assertFalse(diff_guard.is_tier_a_production(f'{directory}/sample.py'))
+                self.assertFalse(diff_guard.is_tier_a_production(f'{directory}/nested/sample.py'))
                 self.assertFalse(diff_guard.is_tier_a_production(f'{directory}/nested/test_sample.py'))
                 self.assertFalse(diff_guard.is_tier_a_production(f'{directory}/nested/testdata/sample.py'))
                 self.assertFalse(diff_guard.is_tier_a_production(f'{directory}/fixtures/sample.py'))
 
 
 class PythonDiffAnalysisTests(unittest.TestCase):
+    def test_new_runtime_python_has_no_exemptions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = []
+            for directory in ('engines', 'engine', 'core', 'cmd', 'internal', 'kit', 'app'):
+                folder = root / directory / 'nested'
+                folder.mkdir(parents=True)
+                (folder / 'existing.py').touch()
+                paths.extend([f'{directory}/nested/new.py', f'{directory}/nested/test_existing.py'])
+            for allowed in ([], ['*']):
+                with self.subTest(allowed=allowed):
+                    blocks, audits = diff_guard.check_new_python_freeze(root, paths, allow_new_py=allowed)
+                    self.assertEqual([(b['code'], b['path']) for b in blocks], [('DG005', path) for path in paths])
+                    self.assertEqual(audits, [])
+
     def test_blocks_added_silent_broad_except_and_allows_explicit_handling(self):
         source = (
             'def bad(fn):\n'
@@ -56,7 +71,7 @@ class PythonDiffAnalysisTests(unittest.TestCase):
             '        raise\n'
         )
         blocks, audits = diff_guard.analyze_python_diff(
-            'engines/cognee/sample.py',
+            'scripts/sample.py',
             source,
             added_lines=set(range(1, 13)),
         )
@@ -77,7 +92,7 @@ class PythonDiffAnalysisTests(unittest.TestCase):
             '    return 2\n'
         )
         blocks, _ = diff_guard.analyze_python_diff(
-            'engines/cognee/sample.py',
+            'scripts/sample.py',
             source,
             added_lines={7, 8},
         )
@@ -95,7 +110,7 @@ class PythonDiffAnalysisTests(unittest.TestCase):
             '# memlane:allow-guard()\n'
         )
         blocks, audits = diff_guard.analyze_python_diff(
-            'engines/cognee/sample.py',
+            'scripts/sample.py',
             source,
             added_lines=set(range(1, 9)),
         )
@@ -113,7 +128,7 @@ class PythonDiffAnalysisTests(unittest.TestCase):
             '    return x or fallback_value()\n'
         )
         blocks, audits = diff_guard.analyze_python_diff(
-            'engines/cognee/sample.py',
+            'scripts/sample.py',
             source,
             added_lines={1, 2, 4, 5},
         )
@@ -183,17 +198,19 @@ class GoDiffAnalysisTests(unittest.TestCase):
             ('kit/sample.go', cognee, True),
             ('internal/sample.go', cognee, True),
             ('internal/sample.go', f'{cognee}tools', False),
-            ('core/engine/cognee/sample.go', f'{cognee}/client', False),
-            ('core/engine/cognee/client/sample.go', cognee, False),
-            ('core/engine/factory.go', cognee, False),
-            ('cmd/memlane/main.go', f'{cognee}/client', False),
+            ('core/engine/cognee/sample.go', f'{cognee}/client', True),
+            ('core/engine/cognee/client/sample.go', cognee, True),
+            ('core/engine/factory.go', cognee, True),
+            ('cmd/memlane/main.go', f'{cognee}/client', True),
+            ('cmd/memlane/main.go', cognee, True),
+            ('core/engine/cognee/sample.go', cognee, True),
             ('cmd/memlane/daemon.go', f'{root}/core/engine/native', False),
             ('core/engine/native/store.go', f'{root}/core/engine', False),
             ('core/gateway/files.go', f'{root}/core/engine/native', True),
             ('core/engine/native/completer.go', f'{root}/core/gateway/completion', True),
             ('core/engine/native/store.go', f'{root}/kit/agents', True),
             ('core/engine/native/store.go', f'{root}/internal/bootstrap', True),
-            ('core/engine/native/store.go', f'{root}/core/engine/cognee', True),
+            ('core/engine/native/store.go', f'{root}/core/engine/other', True),
             ('core/engine/native/store.go', root, True),
             ('core/engine/native/store.go', f'{root}/core/domain', True),
             ('core/engine/native/store.go', f'{root}/core/engine/native/sub', False),
@@ -278,14 +295,14 @@ class ScopeLockAndGitIntegrationTests(unittest.TestCase):
             subprocess.run(['git', 'config', 'user.name', 'tester'], cwd=repo, check=True)
             subprocess.run(['git', 'config', 'user.email', 'tester@example.com'], cwd=repo, check=True)
 
-            target = repo / 'engines/cognee/mod.py'
+            target = repo / 'scripts/mod.py'
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text('def existing():\n    return 1\n', encoding='utf-8')
             subprocess.run(['git', 'add', '.'], cwd=repo, check=True)
             subprocess.run(['git', 'commit', '-m', 'init'], cwd=repo, check=True, capture_output=True)
 
             # Add an untracked Tier-A file with a silent broad except -> hits both DG005 and DG001.
-            untracked = repo / 'engines/cognee/new_mod.py'
+            untracked = repo / 'scripts/new_mod.py'
             untracked.write_text('def f():\n    try:\n        return 1\n    except Exception:\n        pass\n', encoding='utf-8')
             work_report = diff_guard.run_diff_guard(repo, staged=False)
             self.assertFalse(work_report['ok'])
@@ -293,13 +310,13 @@ class ScopeLockAndGitIntegrationTests(unittest.TestCase):
             self.assertEqual(codes, {'DG001', 'DG005'})
 
             # Approving new_mod.py via --allow-new-py removes DG005 while still catching DG001.
-            approved_report = diff_guard.run_diff_guard(repo, staged=False, allow_new_py=['engines/cognee/new_mod.py'])
+            approved_report = diff_guard.run_diff_guard(repo, staged=False, allow_new_py=['scripts/new_mod.py'])
             self.assertEqual([b['code'] for b in approved_report['blocks']], ['DG001'])
             self.assertTrue(any(a['kind'] == 'approved_new_py' for a in approved_report['audits']))
 
             # Adding a 1:1 test for an ALREADY-EXISTING module (mod.py) is allowed by DG005.
             untracked.unlink()
-            existing_test = repo / 'engines/cognee/test_mod.py'
+            existing_test = repo / 'scripts/test_mod.py'
             existing_test.write_text('import unittest\n', encoding='utf-8')
             test_only_report = diff_guard.run_diff_guard(repo, staged=False)
             self.assertTrue(test_only_report['ok'], test_only_report['blocks'])
@@ -307,16 +324,16 @@ class ScopeLockAndGitIntegrationTests(unittest.TestCase):
 
             # Stage clean change on existing file only -> staged check should pass.
             target.write_text('def existing():\n    return 2\n', encoding='utf-8')
-            subprocess.run(['git', 'add', 'engines/cognee/mod.py'], cwd=repo, check=True)
+            subprocess.run(['git', 'add', 'scripts/mod.py'], cwd=repo, check=True)
             staged_report = diff_guard.run_diff_guard(repo, staged=True)
             self.assertTrue(staged_report['ok'])
-            self.assertEqual(staged_report['scanned_tier_a_files'], ['engines/cognee/mod.py'])
+            self.assertEqual(staged_report['scanned_tier_a_files'], ['scripts/mod.py'])
 
             # Locking mod.py fails staged check with DG004.
             locked_report = diff_guard.run_diff_guard(
                 repo,
                 staged=True,
-                locked_patterns=['engines/cognee/mod.py'],
+                locked_patterns=['scripts/mod.py'],
             )
             self.assertFalse(locked_report['ok'])
             self.assertEqual(locked_report['blocks'][0]['code'], 'DG004')
@@ -364,6 +381,8 @@ class ContractProtectionTests(unittest.TestCase):
                 '    _ = t\n'
                 '}\n'
             ),
+            'core/engine/cognee/contract_test.go': 'package cognee_test\n',
+            'core/engine/native/contract_test.go': 'package native_test\n',
             'core/gateway/contract_regression_test.go': (
                 'package gateway_test\n'
                 'import "testing"\n'
@@ -386,6 +405,30 @@ class ContractProtectionTests(unittest.TestCase):
             path.write_text(content, encoding='utf-8')
         subprocess.run(['git', 'add', '.'], cwd=repo, check=True)
         subprocess.run(['git', 'commit', '-m', 'init contracts'], cwd=repo, check=True, capture_output=True)
+
+    def test_retired_contract_deletion_is_audited_in_worktree_and_index(self):
+        retired = 'core/engine/cognee/contract_test.go'
+        protected = [
+            'core/hooks/contract_test.go',
+            'core/engine/native/contract_test.go',
+            'core/gateway/contract_regression_test.go',
+            'app/gateway_wire_parity_test.go',
+            'core/hooks/testdata/antigravity/empty_mcp_config.json',
+        ]
+        for staged in (False, True):
+            with self.subTest(staged=staged), tempfile.TemporaryDirectory() as tmp:
+                repo = Path(tmp)
+                self._init_contract_repo(repo)
+                for path in [retired, *protected]:
+                    if staged:
+                        subprocess.run(['git', 'rm', '--quiet', path], cwd=repo, check=True)
+                    else:
+                        (repo / path).unlink()
+                report = diff_guard.run_diff_guard(repo, staged=staged)
+                self.assertCountEqual([(b['code'], b['path']) for b in report['blocks']],
+                                      [('DG007', path) for path in protected])
+                self.assertEqual([(a['kind'], a['path']) for a in report['audits']],
+                                 [('retired_contract_deleted', retired)])
 
     def test_blocks_deleting_or_renaming_protected_files_unless_waived(self):
         with tempfile.TemporaryDirectory() as tmp:

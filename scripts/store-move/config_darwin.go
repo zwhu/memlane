@@ -58,30 +58,46 @@ func rewriteConfig(data []byte, configDir, from, to string) ([]byte, error) {
 	if raw, exist := fields["first_install"]; exist && !bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 		return nil, errors.New("this tool moves external runtime configurations only; a first_install configuration must keep its original store binding")
 	}
-	var root string
-	if err := json.Unmarshal(fields["official_data"], &root); err != nil || (root != from && root != to) {
-		return nil, errors.New("official_data names an unexpected store")
+	var root, store string
+	if raw, ok := fields["official_data"]; ok {
+		if err := json.Unmarshal(raw, &root); err != nil || (root != "" && root != from && root != to) {
+			return nil, errors.New("official_data names an unexpected store")
+		}
 	}
-	changed := rebaseFields(fields, from, to, "official_data", "token_file", "generation_file",
-		"service_environment_file", "graph_assets", "client_state_file")
 	if raw, ok := fields["store_root"]; ok {
-		var store string
 		if err := json.Unmarshal(raw, &store); err != nil {
 			return nil, errors.New("invalid store_root")
 		}
-		if store != "" {
-			store = localRuntimePath(configDir, store)
-			if store != root {
-				rootInfo, rootErr := os.Stat(root)
-				storeInfo, storeErr := os.Stat(store)
-				if rootErr != nil || storeErr != nil || !os.SameFile(rootInfo, storeInfo) {
-					return nil, errors.New("store_root and official_data refer to different stores")
-				}
+	}
+	if root == "" && store == "" {
+		return nil, errors.New("runtime configuration requires official_data or store_root")
+	}
+	changed := rebaseFields(fields, from, to, "official_data", "token_file", "generation_file",
+		"service_environment_file", "graph_assets", "client_state_file")
+	if store != "" {
+		store = localRuntimePath(configDir, store)
+		if root == "" {
+			if store != from && store != to {
+				return nil, errors.New("store_root names an unexpected store")
 			}
-			if rawPath, _ := json.Marshal(to); !bytes.Equal(rawPath, raw) {
-				fields["store_root"] = rawPath
-				changed = true
+		} else if store != root {
+			rootInfo, rootErr := os.Stat(root)
+			storeInfo, storeErr := os.Stat(store)
+			if rootErr != nil || storeErr != nil || !os.SameFile(rootInfo, storeInfo) {
+				return nil, errors.New("store_root and official_data refer to different stores")
 			}
+		}
+		if rawPath, _ := json.Marshal(to); !bytes.Equal(rawPath, fields["store_root"]) {
+			fields["store_root"] = rawPath
+			changed = true
+		}
+	}
+	if raw, ok := fields["embedding"]; ok {
+		var embedding map[string]json.RawMessage
+		if json.Unmarshal(raw, &embedding) == nil && embedding != nil &&
+			rebaseRuntimeFields(embedding, configDir, from, to, "api_key_file") {
+			fields["embedding"], _ = json.Marshal(embedding)
+			changed = true
 		}
 	}
 	if rebaseRuntimeFields(fields, configDir, from, to, "management_token_file", "engine_token_file", "engine_config",

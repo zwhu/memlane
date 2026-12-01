@@ -31,17 +31,15 @@ class CheckTests(unittest.TestCase):
             plan, _ = self.plan(root, ['--full', '--race-pkg', './kit/daemon'])
             self.assertEqual([[item['name'] for item in stage['checks']] for stage in plan['stages']], [
                 ['lint', 'lint_tests', 'diff_guard'], ['go_vet', 'go_test', 'go_race'],
-                ['cognee_tests', 'scripts_tests', 'pi_extension'],
+                ['scripts_tests', 'pi_extension'],
             ])
             steps = self.commands(plan)
+            self.assertNotIn('cognee_tests', steps)
             self.assertEqual(steps['go_test']['command'], ['sh', 'scripts/go.sh', 'test', '-count=1', './...'])
             self.assertEqual(steps['go_race']['env'], {'CGO_ENABLED': '1'})
-            self.assertEqual(steps['cognee_tests']['env'], {'PYTHONPATH': '.'})
-            self.assertEqual(steps['cognee_tests']['command'][1:],
-                             ['-m', 'unittest', 'discover', '-s', 'engines/cognee', '-p', 'test_*.py'])
             self.assertEqual(steps['pi_extension']['status'], 'skipped')
             plan, _ = self.plan(root, ['--pre-push'])
-            self.assertEqual(list(self.commands(plan)), ['lint', 'lint_tests', 'cognee_tests', 'scripts_tests'])
+            self.assertEqual(list(self.commands(plan)), ['lint', 'lint_tests', 'scripts_tests'])
 
     def test_release_app_resolves_bundle_executable(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -81,15 +79,20 @@ class CheckTests(unittest.TestCase):
         plan, _ = self.plan(check.ROOT, ['--changed'], {'core/hooks/adapter.go': 'M', 'cmd/memlane/hook.go': 'M'})
         self.assertEqual(self.commands(plan)['go_test']['command'][-2:], ['./cmd/memlane', './core/hooks'])
         self.assertNotIn('cognee_tests', self.commands(plan))
-        for path in sorted(check.GO_ALL | {'engine/agents/pi/index.ts', 'engines/cognee/runner.py'}):
+        for path in sorted(check.GO_ALL | {'engine/agents/pi/index.ts'}):
             with self.subTest(path=path):
                 broad, _ = self.plan(check.ROOT, ['--changed'], {path: 'D'})
                 self.assertEqual(self.commands(broad)['go_test']['command'][-1], './...')
                 self.assertEqual(broad['deleted_files'], [path])
                 self.assertEqual(broad['escalation_reasons'], [path])
-        plan, _ = self.plan(check.ROOT, ['--changed'], {'engines/cognee/test_runner.py': 'M'})
-        self.assertIn('cognee_tests', self.commands(plan))
-        self.assertNotIn('scripts_tests', self.commands(plan))
+
+    def test_main_uses_current_python_without_probing_local_environment(self):
+        stdout = io.StringIO()
+        with patch.object(Path, 'is_file', side_effect=AssertionError('unexpected file probe')), \
+                patch.object(check.shutil, 'which', return_value=None), contextlib.redirect_stdout(stdout):
+            self.assertEqual(check.main(['--pre-push', '--dry-run', '--json']), 0)
+        for step in self.commands(json.loads(stdout.getvalue())).values():
+            self.assertEqual(step['command'][0], sys.executable)
 
     def test_pi_loader_discovery_and_targeting(self):
         with tempfile.TemporaryDirectory() as tmp:
