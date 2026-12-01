@@ -9,6 +9,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 
 	"github.com/zwhu/memlane/kit/aiinstaller"
 )
@@ -128,11 +130,12 @@ func checkNativeStoreLocation(root string) error {
 	if home, err := os.UserHomeDir(); err == nil {
 		legacy := filepath.Join(home, ".memlane", "library")
 		resolvedLegacy, err := prospectivePath(legacy)
-		if filepath.Clean(root) == legacy || (err == nil && (resolved == resolvedLegacy || isStrictChild(resolvedLegacy, resolved))) {
+		if nativePathsOverlap(root, legacy) || nativePathsOverlap(resolved, legacy) ||
+			(err == nil && (nativePathsOverlap(root, resolvedLegacy) || nativePathsOverlap(resolved, resolvedLegacy))) {
 			return errors.New("原生日常库必须与旧版内容库分开")
 		}
 	}
-	for _, marker := range []string{"cognee_db", "cache.db", "system/databases/cognee_db", "cognee.lancedb", "cognee_graph_kuzu"} {
+	for _, marker := range []string{"cognee_db", "cache.db", filepath.Join("system", "databases", "cognee_db"), filepath.Join("system", "databases", "cache.db"), "cognee.lancedb", "cognee_graph_kuzu"} {
 		if _, err := os.Lstat(filepath.Join(resolved, marker)); err == nil {
 			return errors.New("检测到旧版内容库，请使用独立的原生库目录")
 		} else if !errors.Is(err, os.ErrNotExist) {
@@ -140,4 +143,32 @@ func checkNativeStoreLocation(root string) error {
 		}
 	}
 	return nil
+}
+
+func nativePathsOverlap(a, b string) bool {
+	within := func(parent, child string) bool {
+		compareParent, compareChild := parent, child
+		// Conservatively reserve case variants on macOS, including missing tails.
+		if runtime.GOOS == "darwin" {
+			compareParent, compareChild = strings.ToLower(parent), strings.ToLower(child)
+		}
+		rel, err := filepath.Rel(compareParent, compareChild)
+		if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return true
+		}
+		// EvalSymlinks can preserve differing spellings on case-insensitive volumes.
+		parentInfo, err := os.Stat(parent)
+		if err != nil {
+			return false
+		}
+		for current := child; ; current = filepath.Dir(current) {
+			if info, err := os.Stat(current); err == nil && os.SameFile(parentInfo, info) {
+				return true
+			}
+			if filepath.Dir(current) == current {
+				return false
+			}
+		}
+	}
+	return within(a, b) || within(b, a)
 }

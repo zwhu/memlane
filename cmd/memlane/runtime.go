@@ -228,7 +228,7 @@ func validateNativeStoreFiles(root, configPath string) error {
 	if err := check(root); err != nil {
 		return err
 	}
-	for _, marker := range []string{"cognee_db", "cache.db", filepath.Join("system", "databases", "cognee_db"), "cognee.lancedb", "cognee_graph_kuzu"} {
+	for _, marker := range []string{"cognee_db", "cache.db", filepath.Join("system", "databases", "cognee_db"), filepath.Join("system", "databases", "cache.db"), "cognee.lancedb", "cognee_graph_kuzu"} {
 		if _, err := os.Lstat(filepath.Join(root, marker)); !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("native store_root %q contains legacy Cognee store artifact %q; use a separate native store_root", root, marker)
 		}
@@ -334,13 +334,18 @@ func cogneeStoreRoots(configPath string) []string {
 			continue
 		}
 		var cfg struct {
+			Engine       string `json:"engine"`
 			StoreRoot    string `json:"store_root"`
 			OfficialData string `json:"official_data"`
 		}
 		if json.Unmarshal(data, &cfg) != nil {
 			continue
 		}
-		for _, configured := range []string{cfg.StoreRoot, cfg.OfficialData} {
+		configuredRoots := []string{cfg.StoreRoot, cfg.OfficialData}
+		if strings.TrimSpace(cfg.Engine) == "native" {
+			configuredRoots = []string{cfg.OfficialData}
+		}
+		for _, configured := range configuredRoots {
 			trimmed := strings.TrimSpace(configured)
 			for i, path := range []string{configured, trimmed} {
 				if path == "" || (i == 1 && path == configured) {

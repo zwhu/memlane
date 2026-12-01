@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -70,4 +71,73 @@ func TestProspectiveStoreRoot(t *testing.T) {
 		t.Fatal("accepted a non-private default parent")
 	}
 	assertStore(custom, filepath.Join(filepath.Dir(custom), "library"))
+}
+
+func TestCheckNativeStoreLocationRejectsLegacyOverlapCaseVariantsAndMarkers(t *testing.T) {
+	home := privateTestRoot(t)
+	t.Setenv("HOME", home)
+	parent := filepath.Join(home, ".memlane")
+	legacy := filepath.Join(parent, "library")
+	sentinel := filepath.Join(legacy, "sentinel")
+	if err := os.MkdirAll(legacy, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sentinel, []byte("existing content"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(home, "alias")
+	if err := os.Symlink(legacy, alias); err != nil {
+		t.Fatal(err)
+	}
+
+	const overlap = "原生日常库必须与旧版内容库分开"
+	caseVariant := filepath.Join(parent, "Library", "sub")
+	paths := []string{legacy, parent, alias, filepath.Join(alias, "sub")}
+	if runtime.GOOS == "darwin" {
+		paths = append(paths, filepath.Join(parent, "Library"), filepath.Join(parent, "LIBRARY", "sub"))
+	}
+	for _, root := range paths {
+		if err := checkNativeStoreLocation(root); err == nil || err.Error() != overlap {
+			t.Errorf("checkNativeStoreLocation(%q) = %v, want %q", root, err, overlap)
+		}
+	}
+
+	for _, marker := range []string{filepath.Join("system", "databases", "cache.db"), "cognee_db"} {
+		root := privateTestRoot(t)
+		path := filepath.Join(root, marker)
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("legacy"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := checkNativeStoreLocation(root); err == nil || err.Error() != "检测到旧版内容库，请使用独立的原生库目录" {
+			t.Errorf("checkNativeStoreLocation with marker %q = %v", marker, err)
+		}
+	}
+
+	if runtime.GOOS == "darwin" {
+		assets := nativeTestAssets()
+		env, err := localRuntimeEnvironment(t.Context(), filepath.Join(home, "runtime.json"), assets,
+			EnvironmentOptions{Root: filepath.Join(home, "components")}, firstRuntimeConfig{}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := env.InitializeStore(t.Context(), caseVariant, assets); err == nil || err.Error() != overlap {
+			t.Errorf("InitializeStore(%q) = %v, want %q", caseVariant, err, overlap)
+		}
+		if _, err := os.Lstat(caseVariant); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("initialization created %q or it could not be checked: %v", caseVariant, err)
+		}
+	}
+	entries, err := os.ReadDir(legacy)
+	if err != nil || len(entries) != 1 || entries[0].Name() != "sentinel" {
+		t.Fatalf("legacy directory entries changed: %v, %v", entries, err)
+	}
+	if got, err := os.ReadFile(sentinel); err != nil || string(got) != "existing content" {
+		t.Fatalf("legacy sentinel changed: %q, %v", got, err)
+	}
+	if err := checkNativeStoreLocation(filepath.Join(parent, "library-native")); err != nil {
+		t.Fatalf("separate native store rejected: %v", err)
+	}
 }

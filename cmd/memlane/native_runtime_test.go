@@ -1592,3 +1592,60 @@ func TestNativeInboxSplitSchemaDiscoverySucceedsWithoutFailedState(t *testing.T)
 		})
 	}
 }
+
+func TestNativeDailyRuntimeConfigDoesNotSelfBlock(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	require(t, err)
+	t.Setenv("HOME", base)
+	t.Chdir(base)
+	daily := filepath.Join(base, ".local", "daily", "runtime.json")
+	store := filepath.Join(base, "native-store")
+	legacyStore := filepath.Join(base, "legacy-store")
+	defaultLegacy := filepath.Join(base, ".memlane", "library")
+	officialStore := filepath.Join(filepath.Dir(daily), "official-store")
+	markedStore := filepath.Join(base, "marked-store")
+	marker := filepath.Join(markedStore, "system", "databases", "cache.db")
+	for _, dir := range []string{store, legacyStore, defaultLegacy, officialStore, filepath.Dir(marker)} {
+		require(t, os.MkdirAll(dir, 0o700))
+	}
+	require(t, os.WriteFile(marker, []byte("legacy"), 0o600))
+
+	const overlap = "overlaps with Cognee library"
+	for _, tc := range []struct {
+		name, dailyEngine, dailyStore, officialData, nativeStore, wantError string
+	}{
+		{name: "native daily store", dailyEngine: "native", dailyStore: store, nativeStore: store},
+		{name: "implicit legacy engine", dailyStore: legacyStore, nativeStore: legacyStore, wantError: overlap},
+		{name: "explicit legacy engine", dailyEngine: "cognee", dailyStore: legacyStore, nativeStore: legacyStore, wantError: overlap},
+		{name: "default library", dailyEngine: "native", dailyStore: defaultLegacy, nativeStore: defaultLegacy, wantError: overlap},
+		{name: "default official store", dailyEngine: "native", dailyStore: officialStore, nativeStore: officialStore, wantError: overlap},
+		{name: "configured official data", dailyEngine: " native ", dailyStore: store, officialData: legacyStore, nativeStore: legacyStore, wantError: overlap},
+		{name: "nested cache marker", dailyEngine: "native", dailyStore: markedStore, nativeStore: markedStore, wantError: "legacy Cognee store artifact"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const url = "http://127.0.0.1:18890"
+			writeNativeRuntime(t, daily, map[string]any{
+				"engine": tc.dailyEngine, "store_root": tc.dailyStore, "gateway_url": url, "official_data": tc.officialData,
+			})
+			path := daily
+			if tc.dailyEngine != "native" {
+				path = writeNativeRuntime(t, filepath.Join(base, ".local", "native", "runtime.json"), map[string]any{
+					"engine": "native", "store_root": tc.nativeStore, "gateway_url": url,
+				})
+			}
+			cfg, err := readRuntime(path)
+			require(t, err)
+			got, err := resolveRuntime(cfg)
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("resolveRuntime error = %v, want %q", err, tc.wantError)
+				}
+				return
+			}
+			require(t, err)
+			if got.CanonicalStoreRoot != tc.nativeStore {
+				t.Fatalf("native store = %q, want %q", got.CanonicalStoreRoot, tc.nativeStore)
+			}
+		})
+	}
+}

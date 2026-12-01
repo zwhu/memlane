@@ -14,6 +14,7 @@ import (
 
 	"github.com/zwhu/memlane"
 	"github.com/zwhu/memlane/internal/bootstrap"
+	"github.com/zwhu/memlane/internal/controlplane"
 	owners "github.com/zwhu/memlane/internal/supervisor"
 	"github.com/zwhu/memlane/kit/daemon"
 )
@@ -56,14 +57,19 @@ func TestDaemonOwnerConfigDualFilenameAndUnifiedCodec(t *testing.T) {
 	if fcfg.LockConfig.OwnerReceiptFilename != ".memlane-dev-owner.json" {
 		t.Fatalf("expected .memlane-dev-owner.json, got %q", fcfg.LockConfig.OwnerReceiptFilename)
 	}
-	if fcfg.PhaseOnReady != "first_install_setup" || len(fcfg.Endpoints) != 1 || fcfg.Endpoints[0] != firstCfg.GatewayURL {
-		t.Fatalf("unexpected first-install phase or endpoints: %q %v", fcfg.PhaseOnReady, fcfg.Endpoints)
+	if fcfg.PhaseOnReady != "first_install_setup" {
+		t.Fatalf("unexpected first-install phase: %q", fcfg.PhaseOnReady)
 	}
 	sup := daemon.New(fcfg)
 	require(t, sup.StartOwner(context.Background()))
 	defer func() { _ = sup.Stop(context.Background()) }()
 
 	read, _, err := owners.ReadOwnerRecord(firstStore)
+	require(t, err)
+	if read.ServiceURL != "" || read.CompletionURL != firstCfg.GatewayURL || read.ProjectControlURL != firstCfg.GatewayURL {
+		t.Fatalf("unexpected first-install owner endpoints: service=%q completion=%q project control=%q", read.ServiceURL, read.CompletionURL, read.ProjectControlURL)
+	}
+	_, err = controlplane.ValidateLoopbackOrigin(read.ProjectControlURL)
 	require(t, err)
 	if read.ResourcesDir != resourcesDir ||
 		read.ResourcesHash != "0123456789abcdef" ||

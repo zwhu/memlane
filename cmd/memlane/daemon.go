@@ -471,6 +471,7 @@ func daemonOwnerConfig(cfg runtimeConfig, endpoints []string) (daemon.Config, er
 		return config, nil
 	}
 	var first struct {
+		CompletionURL       string                       `json:"completion_url"`
 		Installation        *bootstrap.FirstInstallation `json:"first_install"`
 		ResourcesDir        string                       `json:"resources_dir"`
 		GenerationMode      string                       `json:"generation_mode"`
@@ -487,7 +488,7 @@ func daemonOwnerConfig(cfg runtimeConfig, endpoints []string) (daemon.Config, er
 	if first.Installation.Setup {
 		config.PhaseOnReady = "first_install_setup"
 	}
-	config.Endpoints = []string{cfg.GatewayURL}
+	config.Endpoints = []string{"", firstNonempty(first.CompletionURL, cfg.GatewayURL), cfg.GatewayURL}
 	config.OwnerMetadata = owners.OwnerMetadata{
 		ResourcesDir:        resourcesDir,
 		ResourcesHash:       hash,
