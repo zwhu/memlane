@@ -572,9 +572,10 @@ func TestNativeDaemonRejectsStoreSymlinks(t *testing.T) {
 	before, err := os.ReadFile(target)
 	require(t, err)
 	for _, name := range []string{"memlane.sqlite3", "memlane.sqlite3-wal", "memlane.sqlite3-shm",
-		"memory.sqlite3", "memory.sqlite3-wal", "memory.sqlite3-shm", ".service-owner"} {
+		"memory.sqlite3", "memory.sqlite3-wal", "memory.sqlite3-shm", ".service-owner", appInstanceLockFilename} {
 		t.Run(name, func(t *testing.T) {
-			dir := t.TempDir()
+			dir := filepath.Join(t.TempDir(), "store")
+			require(t, os.Mkdir(dir, 0o700))
 			cfg := runtimeConfig{Engine: "native", ExplicitStore: dir, ManagementTokenFile: filepath.Join(dir, "token"),
 				ExplicitGateway: "http://127.0.0.1:18890", GatewayURL: "http://127.0.0.1:18890"}
 			require(t, os.WriteFile(cfg.ManagementTokenFile, []byte(nativeTestManagement), 0o600))
@@ -611,7 +612,8 @@ func TestNativeDaemonRejectsCogneeStoreHardLink(t *testing.T) {
 	before, err := os.ReadFile(oldCogneeDB)
 	require(t, err)
 
-	nativeStoreRoot := t.TempDir()
+	nativeStoreRoot := filepath.Join(t.TempDir(), "store")
+	require(t, os.Mkdir(nativeStoreRoot, 0o700))
 	cfg := runtimeConfig{Engine: "native", ExplicitStore: nativeStoreRoot,
 		ManagementTokenFile: filepath.Join(nativeStoreRoot, "token"),
 		ExplicitGateway:     "http://127.0.0.1:18890", GatewayURL: "http://127.0.0.1:18890"}
@@ -1067,4 +1069,185 @@ func TestNativeProjectFilesExtractAndReattach(t *testing.T) {
 		second["root_id"] != first["root_id"] || second["generation"] != float64(3) || second["scan_id"] == first["scan_id"] {
 		t.Fatal(first, second, files)
 	}
+}
+
+func TestNativeStoreRejectsConfiguredCogneeRoots(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("HOME", base)
+	t.Chdir(base)
+	daily := filepath.Join(base, ".local", "daily", "runtime.json")
+	nativeConfig := filepath.Join(base, ".local", "native", "runtime.json")
+	for _, official := range []string{"", " ../cognee-data "} {
+		config := map[string]any{"store_root": " ../cognee-governance "}
+		roots := []string{"cognee-governance"}
+		if official != "" {
+			config["official_data"] = official
+			roots = append(roots, "cognee-data")
+		}
+		writeNativeRuntime(t, daily, config)
+		for _, name := range roots {
+			root := filepath.Join(base, ".local", name)
+			require(t, os.MkdirAll(root, 0o700))
+			const url = "http://127.0.0.1:18890"
+			cfg := runtimeConfig{Engine: "native", Path: nativeConfig, ExplicitStore: root, ExplicitGateway: url, GatewayURL: url}
+			if _, err := resolveRuntime(cfg); err == nil || !strings.Contains(err.Error(), "overlaps with Cognee library") {
+				t.Fatalf("resolve %s with official_data %q: %v", name, official, err)
+			}
+		}
+	}
+}
+
+func TestNativeStoreRejectsSharedPermissions(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	for _, mode := range []os.FileMode{0o755, 0o777} {
+		root := t.TempDir()
+		require(t, os.Chmod(root, mode))
+		const url = "http://127.0.0.1:18890"
+		cfg := runtimeConfig{Engine: "native", ExplicitStore: root, ExplicitGateway: url, GatewayURL: url}
+		if _, err := resolveRuntime(cfg); err == nil || !strings.Contains(err.Error(), "private permissions") {
+			t.Fatalf("resolve store mode %o: %v", mode, err)
+		}
+		if err := ensureNativeStoreRoot(root); err == nil || !strings.Contains(err.Error(), "private permissions") {
+			t.Fatalf("ensure store mode %o: %v", mode, err)
+		}
+	}
+}
+
+func TestNativeStoreRejectsHardLinkedAppLock(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	target := filepath.Join(t.TempDir(), appInstanceLockFilename)
+	require(t, os.WriteFile(target, nil, 0o644))
+	require(t, os.Chmod(target, 0o644))
+	root := filepath.Join(t.TempDir(), "store")
+	require(t, os.Mkdir(root, 0o700))
+	path := filepath.Join(root, appInstanceLockFilename)
+	require(t, os.Link(target, path))
+	if err := validateNativeStoreFiles(root, ""); err == nil || !strings.Contains(err.Error(), "hard links") {
+		t.Fatalf("validate hard-linked app lock: %v", err)
+	}
+	file, acquired, err := lockSingleInstanceFile(path)
+	if file != nil {
+		require(t, file.Close())
+	}
+	if err == nil || acquired || !strings.Contains(err.Error(), "single link") {
+		t.Fatalf("lock hard-linked app lock: acquired=%v err=%v", acquired, err)
+	}
+	info, err := os.Stat(target)
+	require(t, err)
+	if info.Mode() != 0o644 {
+		t.Fatalf("hard-link target permissions changed: %o", info.Mode())
+	}
+}
+
+type nativeProbeExecutor struct {
+	*completion.Executor
+	executeWithProfile func(context.Context, *completion.ActiveProfile, completion.ExecuteRequest) (completion.ExecuteResult, error)
+}
+
+func (e nativeProbeExecutor) ExecuteWithProfile(ctx context.Context, p *completion.ActiveProfile, req completion.ExecuteRequest) (completion.ExecuteResult, error) {
+	return e.executeWithProfile(ctx, p, req)
+}
+
+func TestNativeBridgeProbeCustomSelection(t *testing.T) {
+	for _, tc := range []struct{ kind, provider, model, effort string }{
+		{agents.HostCodex, "", "model-b", "high"},
+		{agents.HostPi, "anthropic", "claude-custom", "medium"},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			discovery := nativeProbeDiscovery(t)
+			calls := 0
+			executor, err := completion.NewExecutor(completion.ExecutorConfig{
+				Executor: func(_ context.Context, opts bridge.ExecOptions, _ *bridge.ParsedRequest) (string, error) {
+					if opts.Model != tc.model || opts.Defaults.ReasoningEffort != tc.effort {
+						t.Fatalf("execution options = %+v, defaults = %+v", opts, opts.Defaults)
+					}
+					return nativeProbeReply(calls), nil
+				},
+			})
+			require(t, err)
+			probe := bridgeCompleter{discovery: discovery, executor: nativeProbeExecutor{
+				Executor: executor,
+				executeWithProfile: func(ctx context.Context, profile *completion.ActiveProfile, req completion.ExecuteRequest) (completion.ExecuteResult, error) {
+					calls++
+					if profile.Mode != "agent_bridge" || profile.BridgeKind != tc.kind || profile.BridgeProvider != tc.provider ||
+						profile.Model != tc.model || profile.RouteModel != tc.model || profile.SelectionDigest != "candidate-digest" ||
+						profile.FollowAgentDefaults || profile.MaxConcurrency != 3 || profile.Defaults == nil {
+						t.Fatalf("profile = %+v", profile)
+					}
+					if tc.kind == agents.HostCodex {
+						return executor.ExecuteWithProfile(ctx, profile, req)
+					}
+					// Pi Anthropic is outside the real executor's provider allowlist.
+					if profile.Defaults.Provider != tc.provider || profile.Defaults.Model != tc.model || profile.Defaults.ThinkingLevel != tc.effort {
+						t.Fatalf("Pi defaults = %+v", profile.Defaults)
+					}
+					return completion.ExecuteResult{Content: nativeProbeReply(calls)}, nil
+				},
+			}}
+			out, err := probe.Probe(t.Context(), engine.ProbeRequest{
+				GenerationMode: "agent_bridge", BackendKind: tc.kind, AgentModelMode: "custom",
+				BridgeProvider: tc.provider, ReasoningEffort: tc.effort, SelectionDigest: "candidate-digest", MaxConcurrentRequests: 3,
+				Environment: map[string]string{"LLM_PROVIDER": "openai", "LLM_MODEL": "openai/" + tc.model},
+			})
+			require(t, err)
+			if out.Status != "passed" || calls != 3 {
+				t.Fatalf("probe = %+v, calls = %d", out, calls)
+			}
+		})
+	}
+}
+
+func TestNativeBridgeProbePreservesCleanupFailure(t *testing.T) {
+	for i, stage := range []string{"plain", "schema", "quality"} {
+		t.Run(stage, func(t *testing.T) {
+			calls := 0
+			cleanupErr := &bridge.BridgeError{Code: "codex_process_cleanup_unknown", Status: http.StatusServiceUnavailable}
+			executor, err := completion.NewExecutor(completion.ExecutorConfig{
+				Executor: func(ctx context.Context, _ bridge.ExecOptions, _ *bridge.ParsedRequest) (string, error) {
+					require(t, ctx.Err())
+					calls++
+					if calls == i+1 {
+						return "", fmt.Errorf("probe execution: %w", cleanupErr)
+					}
+					return nativeProbeReply(calls), nil
+				},
+			})
+			require(t, err)
+			probe := bridgeCompleter{executor: executor, discovery: nativeProbeDiscovery(t)}
+			out, err := probe.Probe(t.Context(), engine.ProbeRequest{
+				GenerationMode: "agent_bridge", BackendKind: agents.HostCodex,
+				Environment: map[string]string{"LLM_PROVIDER": "openai", "LLM_MODEL": "openai/model-a"},
+			})
+			if !errors.Is(err, cleanupErr) || out.ErrorCode != "probe_"+stage+"_failed" || out.AdapterCalls != i+1 {
+				t.Fatalf("probe = %+v, err = %v", out, err)
+			}
+		})
+	}
+}
+
+func nativeProbeDiscovery(t *testing.T) agents.DiscoveryOptions {
+	t.Helper()
+	home := t.TempDir()
+	profile := filepath.Join(home, ".codex")
+	bin := filepath.Join(home, "codex")
+	require(t, os.Mkdir(profile, 0o700))
+	require(t, os.WriteFile(filepath.Join(profile, "config.toml"), []byte("model = \"model-a\"\n"), 0o600))
+	require(t, os.WriteFile(filepath.Join(profile, "auth.json"), []byte(`{"tokens":{"access_token":"test-token"}}`), 0o600))
+	require(t, os.WriteFile(bin, []byte("#!/bin/sh\nexit 0\n"), 0o700))
+	return agents.DiscoveryOptions{Home: home, AppDirs: []string{},
+		Environ: func(string) string { return "" },
+		LookPath: func(name string) (string, error) {
+			if name == "codex" {
+				return bin, nil
+			}
+			return "", os.ErrNotExist
+		},
+	}
+}
+
+func nativeProbeReply(call int) string {
+	if call == 1 {
+		return "OK"
+	}
+	return `{"ok":true,"summary":"Reserve port 8743 for the local catalog."}`
 }

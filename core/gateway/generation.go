@@ -929,7 +929,10 @@ func isSubprocessGroupCleanupFailure(err error) bool {
 		return false
 	}
 	msg := err.Error()
-	return strings.Contains(msg, "did not exit") || strings.Contains(msg, "signal Cognee subprocess group")
+	var be *bridge.BridgeError
+	return errors.As(err, &be) && strings.HasSuffix(be.Code, "_process_cleanup_unknown") ||
+		strings.Contains(msg, "_process_cleanup_unknown") ||
+		strings.Contains(msg, "did not exit") || strings.Contains(msg, "signal Cognee subprocess group")
 }
 
 func (s *Server) finishActiveValidation(av *activeValidation) {
@@ -1010,6 +1013,10 @@ func (s *Server) executeValidation(pv *preparedValidation) (engine.ProbeResult, 
 		av.setPhase("probe")
 		res, probeErr = s.cfg.Models.ProbeModel(probeCtx, engine.ProbeRequest{
 			GenerationMode:        p.Mode,
+			AgentModelMode:        p.AgentModelMode,
+			BridgeProvider:        p.BridgeProvider,
+			ReasoningEffort:       p.ReasoningEffort,
+			SelectionDigest:       p.Digest,
 			BackendKind:           backend,
 			Environment:           probeEnvironment(p, pv.provider, probeEndpoint, probeKey),
 			Runtime:               maps.Clone(s.cfg.ProbeRuntime),

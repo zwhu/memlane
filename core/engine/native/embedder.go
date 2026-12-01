@@ -145,7 +145,17 @@ func (e *HTTPEmbedder) Embed(ctx context.Context, texts []string) ([][]float32, 
 }
 
 func readPrivateKeyFile(path string) (string, error) {
-	const maxKeySize = 64 << 10
+	const maxKeySize = 4 << 10
+	valid := func(info os.FileInfo) bool {
+		return info.Mode() == 0o600 && info.Size() >= 1 && info.Size() <= maxKeySize
+	}
+	initial, err := os.Lstat(path)
+	if err != nil {
+		return "", err
+	}
+	if !valid(initial) {
+		return "", errors.New("embedding key must be a private regular file within the size limit")
+	}
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return "", err
@@ -155,7 +165,7 @@ func readPrivateKeyFile(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 || info.Size() > maxKeySize {
+	if !valid(info) || !os.SameFile(initial, info) {
 		return "", errors.New("embedding key must be a private regular file within the size limit")
 	}
 	data, err := io.ReadAll(io.LimitReader(f, maxKeySize+1))

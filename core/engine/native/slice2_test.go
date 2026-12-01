@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -267,24 +268,45 @@ func TestExtractFallbackClosureAndOutcomes(t *testing.T) {
 	id = qaCapture(t, e, "s", "")
 	good, err := e.Extract(t.Context(), extractionRequest("fallback", id))
 	must(t, err)
-	if !good.OK || !slices.Equal(schemas, []string{"CodingDistillAndGraph", "CodingDistillOnly", "GraphExtraction"}) {
+	if !good.OK || len(good.TouchedDocIDs) != 1 || !slices.Equal(schemas, []string{"CodingDistillAndGraph", "CodingDistillOnly"}) {
 		t.Fatal(good, schemas)
 	}
 	var count int
 	must(t, e.store.Reader().QueryRow("SELECT llm_calls FROM extract_attempts WHERE attempt_id='fallback'").Scan(&count))
-	if count != 3 {
+	if count != 2 {
 		t.Fatal(count)
 	}
+	must(t, e.store.Reader().QueryRow("SELECT count(*) FROM edge_sources WHERE document_id=?", good.TouchedDocIDs[0]).Scan(&count))
+	if count != 0 {
+		t.Fatalf("discovery graph sources = %d", count)
+	}
+	schemas = nil
+	id = qaCapture(t, e, "cached", "")
+	cached, err := e.Extract(t.Context(), extractionRequest("cached", id))
+	must(t, err)
+	must(t, e.store.Reader().QueryRow("SELECT llm_calls FROM extract_attempts WHERE attempt_id='cached'").Scan(&count))
+	if !cached.OK || len(cached.TouchedDocIDs) != 1 || count != 2 || !slices.Equal(schemas, []string{"CodingDistillOnly", "GraphExtraction"}) {
+		t.Fatal(cached, count, schemas)
+	}
+	must(t, e.store.Reader().QueryRow("SELECT count(*) FROM edge_sources WHERE document_id=?", cached.TouchedDocIDs[0]).Scan(&count))
+	if count != 1 {
+		t.Fatalf("cached graph sources = %d", count)
+	}
+	schemas = nil
 	fail = true
-	id = qaCapture(t, e, "s", "")
+	id = qaCapture(t, e, "invalid", "")
 	reply, err := e.Extract(t.Context(), extractionRequest("invalid", id))
 	if err == nil || reply.OK || outcome(t, e, id) != "pending" {
 		t.Fatalf("%+v %v", reply, err)
 	}
 	var phase, class string
-	must(t, e.store.Reader().QueryRow(`SELECT phase,error_class FROM extract_attempts WHERE attempt_id='invalid'`).Scan(&phase, &class))
-	if phase != "failed" || class != "graph_endpoint_invalid" {
-		t.Fatal(phase, class)
+	must(t, e.store.Reader().QueryRow(`SELECT phase,error_class,llm_calls FROM extract_attempts WHERE attempt_id='invalid'`).Scan(&phase, &class, &count))
+	if phase != "failed" || class != "graph_endpoint_invalid" || count != 2 || !slices.Equal(schemas, []string{"CodingDistillOnly", "GraphExtraction"}) {
+		t.Fatal(phase, class, count, schemas)
+	}
+	must(t, e.store.Reader().QueryRow("SELECT count(*) FROM documents WHERE kind='memory'").Scan(&count))
+	if count != 2 {
+		t.Fatalf("invalid graph published a lesson: %d memory documents", count)
 	}
 }
 
@@ -1285,5 +1307,141 @@ func TestExtractDocumentsRejectsMissingOrChangedInput(t *testing.T) {
 				t.Fatal(sources)
 			}
 		})
+	}
+}
+
+func TestSupersessionUsesLessonType(t *testing.T) {
+	var id, kind, statement string
+	e := openSlice2(t, Config{StorePath: t.TempDir(), Completer: completionFunc(func(_ context.Context, _ CompletionRequest) (string, error) {
+		return fmt.Sprintf(`{"lessons":[%s],"entities":[],"edges":[]}`, lessonJSON(id, kind, "retry", statement)), nil
+	})})
+	extract := func(typ, date, body string) string {
+		t.Helper()
+		id, kind, statement = qaCapture(t, e, body, date), typ, body
+		result, err := e.Extract(t.Context(), extractionRequest(id, id))
+		must(t, err)
+		if len(result.TouchedDocIDs) != 1 {
+			t.Fatal(result)
+		}
+		return result.TouchedDocIDs[0]
+	}
+	successor := func(doc string) string {
+		t.Helper()
+		var next string
+		must(t, e.store.Reader().QueryRow("SELECT coalesce(superseded_by_doc,'') FROM documents WHERE id=?", doc).Scan(&next))
+		return next
+	}
+	initial := extract("state", "2026-11-01", "old state")
+	pitfall := extract("pitfall", "2026-11-02", "retry pitfall")
+	if got := successor(initial); got != "" {
+		t.Fatalf("pitfall superseded state: %s", got)
+	}
+	current := extract("state", "2026-11-03", "new state")
+	if successor(initial) != current || successor(pitfall) != "" {
+		t.Fatal(initial, pitfall, current)
+	}
+}
+
+func TestExtractMissingExpectedEntriesIsAtomic(t *testing.T) {
+	var calls int
+	e := openSlice2(t, Config{StorePath: t.TempDir(), Completer: completionFunc(func(_ context.Context, _ CompletionRequest) (string, error) {
+		calls++
+		return emptyDistillation, nil
+	})})
+	id := qaCapture(t, e, "present", "")
+	result, err := e.Extract(t.Context(), extractionRequest("missing-batch", id, id, "missing"))
+	expectError(t, err, engine.ErrNotFound)
+	if calls != 0 || result.OK || len(result.CoveredEntryIDs) != 0 || outcome(t, e, id) != "pending" {
+		t.Fatal(result, calls)
+	}
+	var phase, class string
+	var recorded int
+	must(t, e.store.Reader().QueryRow("SELECT phase,error_class,llm_calls FROM extract_attempts WHERE attempt_id='missing-batch'").Scan(&phase, &class, &recorded))
+	if phase != "failed" || class != "missing_raw_entries" || recorded != 0 {
+		t.Fatal(phase, class, recorded)
+	}
+}
+
+func TestConflictRecoveryWakesAfterDocumentExtraction(t *testing.T) {
+	var documentCalls int
+	e := openSlice2(t, Config{StorePath: t.TempDir(), Completer: completionFunc(func(_ context.Context, r CompletionRequest) (string, error) {
+		if r.SchemaName != "ConflictReview" {
+			documentCalls++
+			graph := graphJSON("")
+			if documentCalls == 2 {
+				graph = strings.ReplaceAll(graph, "SQLite", "Postgres")
+			}
+			return "{" + graph + "}", nil
+		}
+		input := r.Messages[1].Content
+		var oldID, newID string
+		for _, line := range strings.Split(input, "\n") {
+			if rest, ok := strings.CutPrefix(line, "["); ok {
+				id, _, _ := strings.Cut(rest, "]")
+				switch {
+				case strings.HasSuffix(line, "| Store uses SQLite."):
+					oldID = id
+				case strings.HasSuffix(line, "| Store uses Postgres."):
+					newID = id
+				}
+			}
+		}
+		supersessions := "[]"
+		if oldID != "" && newID != "" {
+			supersessions = fmt.Sprintf(`[{"old_edge_id":%q,"new_edge_id":%q,"evidence":"replacement","confidence":0.95}]`, oldID, newID)
+		}
+		return fmt.Sprintf(`{"reviewed_entity_ids":%s,"supersessions":%s}`, jsonList(reviewSubjects(input)), supersessions), nil
+	})})
+	_, err := e.ApplyModel(t.Context(), engine.ApplyModelRequest{OperationID: "enable-conflict-recovery", GenerationConfig: map[string]any{"mode": "agent_bridge"}})
+	must(t, err)
+	for _, body := range []string{"First configuration uses SQLite.", "Updated configuration uses Postgres."} {
+		doc := ingestDoc(t, e, "ds", body, nil)
+		_, err := e.Extract(t.Context(), engine.ExtractRequest{Scope: engine.Scope{DatasetID: "ds"}, Mode: engine.ExtractModeDocuments, DocIDs: []string{doc.DocumentID}})
+		must(t, err)
+	}
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		var successor string
+		must(t, e.store.Reader().QueryRow("SELECT coalesce(superseded_by,'') FROM edges WHERE fact_text='Store uses SQLite.'").Scan(&successor))
+		if successor != "" {
+			var fact string
+			must(t, e.store.Reader().QueryRow("SELECT fact_text FROM edges WHERE id=?", successor).Scan(&fact))
+			if fact != "Store uses Postgres." {
+				t.Fatal(fact)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("document extraction did not wake conflict recovery")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestNoticeNativeAttribution(t *testing.T) {
+	for _, file := range []string{"../../../NOTICE", "../../../THIRD_PARTY_LICENSES.md", "prompts/NOTICE"} {
+		text, err := os.ReadFile(file)
+		must(t, err)
+		fragments := []string{"ec6f40859e5f2df9e7862dde27d580ac3268ed43", "turns.go", "extract.go", "conflicts.go",
+			"prompts/coding_distill_and_graph.txt", "prompts/document_distill_and_graph.txt", "prompts/conflict_review.txt",
+			"sqlite-vec", "Copyright (c) 2024 Alex Garcia", "MIT"}
+		if strings.HasSuffix(file, "THIRD_PARTY_LICENSES.md") {
+			fragments = append(fragments, "Permission is hereby granted", "THE SOFTWARE IS PROVIDED")
+		}
+		for _, fragment := range fragments {
+			if !strings.Contains(string(text), fragment) {
+				t.Errorf("%s is missing %q", file, fragment)
+			}
+		}
+	}
+	raw, err := os.ReadFile("../../../mygo.json")
+	must(t, err)
+	var manifest struct {
+		Resources []string `json:"resources"`
+	}
+	must(t, json.Unmarshal(raw, &manifest))
+	for _, resource := range []string{"LICENSE", "NOTICE", "THIRD_PARTY_LICENSES.md"} {
+		if !slices.Contains(manifest.Resources, resource) {
+			t.Errorf("mygo.json is missing %s", resource)
+		}
 	}
 }

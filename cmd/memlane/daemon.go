@@ -642,12 +642,24 @@ func ensureNativeStoreRoot(root string) error {
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		return fmt.Errorf("create native store_root: %w", err)
 	}
+	f, err := os.OpenFile(root, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY, 0)
+	if err != nil {
+		return fmt.Errorf("open native store_root: %w", err)
+	}
+	defer f.Close()
+	opened, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if err := validateNativeRootInfo(root, opened); err != nil {
+		return err
+	}
 	info, err := os.Lstat(root)
 	if err != nil {
-		return fmt.Errorf("inspect native store_root: %w", err)
+		return err
 	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return fmt.Errorf("native store_root %q must be a directory without a symlink", root)
+	if !os.SameFile(info, opened) {
+		return fmt.Errorf("native store_root %q changed during validation", root)
 	}
 	return nil
 }

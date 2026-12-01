@@ -205,7 +205,7 @@ func validateNativeStoreFiles(root, configPath string) error {
 		return err
 	}
 	for _, name := range []string{"", "memlane.sqlite3", "memlane.sqlite3-wal", "memlane.sqlite3-shm",
-		"memory.sqlite3", "memory.sqlite3-wal", "memory.sqlite3-shm", ".service-owner"} {
+		"memory.sqlite3", "memory.sqlite3-wal", "memory.sqlite3-shm", ".service-owner", appInstanceLockFilename} {
 		path := filepath.Join(root, name)
 		info, err := os.Lstat(path)
 		if errors.Is(err, os.ErrNotExist) {
@@ -217,7 +217,11 @@ func validateNativeStoreFiles(root, configPath string) error {
 		if info.Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("native store path %q must not be a symlink", path)
 		}
-		if name == "" && !info.IsDir() || name != "" && !info.Mode().IsRegular() {
+		if name == "" {
+			if err := validateNativeRootInfo(path, info); err != nil {
+				return err
+			}
+		} else if !info.Mode().IsRegular() {
 			return fmt.Errorf("invalid native store entry %q", path)
 		}
 		target, err := filepath.EvalSymlinks(path)
@@ -229,7 +233,7 @@ func validateNativeStoreFiles(root, configPath string) error {
 		}
 		if name != "" {
 			for _, forbidden := range forbiddenRoots {
-				for _, oldName := range []string{"memlane.sqlite3", "memlane.sqlite3-wal", "memlane.sqlite3-shm", ".service-owner"} {
+				for _, oldName := range []string{"memlane.sqlite3", "memlane.sqlite3-wal", "memlane.sqlite3-shm", ".service-owner", appInstanceLockFilename} {
 					oldInfo, err := os.Stat(filepath.Join(forbidden, oldName))
 					if errors.Is(err, os.ErrNotExist) {
 						continue
@@ -250,12 +254,33 @@ func validateNativeStoreFiles(root, configPath string) error {
 			if err := errors.Join(statErr, f.Close()); err != nil {
 				return err
 			}
+			if (name == appInstanceLockFilename || name == ".service-owner") && hasMultipleLinks(opened) {
+				return fmt.Errorf("native store lock %q has multiple hard links", path)
+			}
 			if !os.SameFile(info, opened) {
 				return fmt.Errorf("native store entry %q changed during validation", path)
 			}
 		}
 	}
 	return nil
+}
+
+func validateNativeRootInfo(path string, info os.FileInfo) error {
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("native store_root %q must be a directory without a symlink", path)
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && int(st.Uid) != os.Geteuid() {
+		return fmt.Errorf("native store_root %q must be owned by the effective user", path)
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return fmt.Errorf("native store_root %q must have private permissions", path)
+	}
+	return nil
+}
+
+func hasMultipleLinks(info os.FileInfo) bool {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	return ok && st.Nlink > 1
 }
 
 func cogneeStoreRoots(configPath string) []string {
@@ -280,10 +305,14 @@ func cogneeStoreRoots(configPath string) []string {
 			continue
 		}
 		var cfg struct {
+			StoreRoot    string `json:"store_root"`
 			OfficialData string `json:"official_data"`
 		}
-		if json.Unmarshal(data, &cfg) == nil {
-			if path := strings.TrimSpace(cfg.OfficialData); path != "" {
+		if json.Unmarshal(data, &cfg) != nil {
+			continue
+		}
+		for _, configured := range []string{cfg.StoreRoot, cfg.OfficialData} {
+			if path := strings.TrimSpace(configured); path != "" {
 				if !filepath.IsAbs(path) {
 					path = filepath.Join(dir, path)
 				}

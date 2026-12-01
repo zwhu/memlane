@@ -1,9 +1,11 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/engine"
 )
 
@@ -217,7 +220,10 @@ func TestProjectFilesDetachedGuardAndBinding(t *testing.T) {
 
 func TestProjectFilesExtract(t *testing.T) {
 	stub := &projectFilesStub{MemoryEngine: newFakeEngine()}
-	s, store, _ := testServer(t, func(c *Config) { c.Engine, c.OutputLanguage = stub, "zh-CN" })
+	s, store, _ := testServer(t, func(c *Config) {
+		c.Engine, c.OutputLanguage = stub, "zh-CN"
+		c.ConflictReviewInterval, c.ConflictReviewIdleDelay = time.Hour, time.Hour
+	})
 	state, err := store.GetGenerationConfiguration(t.Context())
 	must(t, err)
 	s.freezeActiveDigest(state.ActiveProfileID, state.ActiveRevision, "file-digest")
@@ -293,6 +299,15 @@ func TestProjectFilesExtract(t *testing.T) {
 		calls[0].Mode != engine.ExtractModeDocuments || calls[0].ExpectedModelDigest != "file-digest" || calls[0].OutputLanguage != "zh-CN" {
 		t.Fatal(body, calls)
 	}
+	manage(t, s, "POST", "/api/projects/p/files/doc/extract", `{"expected_content_hash":"hash"}`, http.StatusOK)
+	s.inbox.mu.Lock()
+	review := s.inbox.conflictReviews["ds"]
+	dirty := review != nil && review.dirty && review.dirtyGen == 2
+	s.inbox.mu.Unlock()
+	if !dirty {
+		t.Fatal("manual extraction did not mark conflict review dirty")
+	}
+
 	for _, test := range []struct {
 		err    error
 		status int
@@ -403,5 +418,80 @@ func TestProjectFilesBindingGenerationIsolated(t *testing.T) {
 	must(t, json.Unmarshal(w.Body.Bytes(), &scan))
 	if w.Code != 200 || !scan.OK || scan.Phase != "completed" {
 		t.Fatalf("sync response = %d %s", w.Code, w.Body)
+	}
+}
+
+func TestProjectFilesExcludedChildBinding(t *testing.T) {
+	stub := &projectFilesStub{MemoryEngine: newFakeEngine()}
+	s, store, _ := testServer(t, func(c *Config) { c.Engine = stub })
+	parent, err := store.GetProject(t.Context(), "p")
+	must(t, err)
+	child := filepath.Join(parent.Aliases[0], "apps", "child")
+	late := filepath.Join(parent.Aliases[0], "apps", "late")
+	for _, path := range []string{child, late} {
+		must(t, os.MkdirAll(path, 0700))
+	}
+	canonicalChild, err := filepath.EvalSymlinks(child)
+	must(t, err)
+	alias := filepath.Join(t.TempDir(), "child-link")
+	must(t, os.Symlink(child, alias))
+	must(t, store.UpsertProject(t.Context(), domain.Project{ID: "child", Name: "Child", Aliases: []string{alias}}))
+	checked := make(chan error, 1)
+	stub.sync = func(ctx context.Context, req engine.FileSyncRequest) (engine.FileSyncResult, error) {
+		if !slices.Equal(req.ExcludedPaths, []string{canonicalChild}) {
+			t.Errorf("ExcludedPaths = %v", req.ExcludedPaths)
+		}
+		body, err := json.Marshal(map[string]any{"id": "late", "name": "Late", "aliases": []string{late}})
+		if err != nil {
+			return engine.FileSyncResult{}, err
+		}
+		add := httptest.NewRequest("POST", "/api/projects", bytes.NewReader(body)).WithContext(ctx)
+		add.Header.Set("X-Memlane-Management", testManagement)
+		add.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, add)
+		if w.Code != http.StatusCreated {
+			t.Errorf("register child = %d %s", w.Code, w.Body)
+		}
+		err = req.VerifyBinding(ctx)
+		checked <- err
+		return engine.FileSyncResult{}, err
+	}
+	manage(t, s, "POST", "/api/projects/p/files/sync", "", http.StatusConflict)
+	if err := awaitFileRoute(t, checked); !errors.Is(err, engine.ErrConflict) {
+		t.Fatal(err)
+	}
+}
+
+func TestSearchRawSemanticIncludesAuthorizedQAInScoreOrder(t *testing.T) {
+	s, store, fake := testServer(t, nil)
+	now := time.Now()
+	seedDoc(t, store, "ds", "raw", "raw_doc", "", now, -1)
+	seedDoc(t, store, "ds", "rawqa:catalog-knowledge", "knowledge", "tips", now, -2)
+	seedDoc(t, store, "common", "common", "common", "preference", now, -3)
+	fake.hits = []engine.SearchHit{
+		{DatasetID: "ds", DocumentID: "rawqa:answer", Score: 20, Metadata: map[string]any{"kind": "qa"}},
+		{DatasetID: "private", DocumentID: "rawqa:private", Score: 19},
+		{DatasetID: "ds", DocumentID: "rawqa:catalog-knowledge", Score: 18},
+		{DatasetID: "common", DocumentID: "common", Score: 17},
+		{DatasetID: "ds", DocumentID: "raw", Score: 16},
+		{DatasetID: "ds", DocumentID: "rawqa:metadata-knowledge", Score: 15, Metadata: map[string]any{"kind": "knowledge"}},
+		{DatasetID: "ds", DocumentID: "rawqa:", Score: 14},
+	}
+	for i := range 5 {
+		fake.hits = append(fake.hits, engine.SearchHit{DatasetID: "ds", DocumentID: fmt.Sprintf("missing-%d", i), Score: float64(13 - i)})
+	}
+	seedDoc(t, store, "ds", "last", "raw_doc", "", now, -4)
+	fake.hits = append(fake.hits, engine.SearchHit{DatasetID: "ds", DocumentID: "last", Score: 1})
+	result := decodeResponse[struct {
+		Hits []engine.SearchHit `json:"semantic_hits"`
+	}](t,
+		manage(t, s, "GET", "/api/search?q=answer&filter=raw&semantic=true", "", 200))
+	var ids []string
+	for _, hit := range result.Hits {
+		ids = append(ids, hit.DocumentID)
+	}
+	if !slices.Equal(ids, []string{"rawqa:answer", "raw", "last"}) {
+		t.Fatal(ids)
 	}
 }

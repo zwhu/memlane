@@ -294,7 +294,7 @@ func (e *Engine) Extract(ctx context.Context, req engine.ExtractRequest) (out en
 	if err != nil {
 		return engine.ExtractResult{}, err
 	}
-	if req.Mode == engine.ExtractModeConflictReview && modelErr != nil {
+	if (req.Mode == engine.ExtractModeConflictReview && modelErr != nil) || (req.Mode == engine.ExtractModeDocuments && len(docs) > 0) {
 		e.wakeConflictRecovery()
 	}
 	if modelErr != nil {
@@ -316,6 +316,8 @@ func extractErrorClass(err error) string {
 		return "cancelled"
 	case errors.Is(err, context.DeadlineExceeded):
 		return "timeout"
+	case errors.Is(err, engine.ErrNotFound):
+		return "missing_raw_entries"
 	case errors.Is(err, ErrCompleterUnavailable):
 		return "model_unavailable"
 	default:
@@ -467,6 +469,10 @@ type documentOutput struct {
 }
 
 func (e *Engine) readSessionEntries(ctx context.Context, req engine.ExtractRequest) ([]RawEntryRow, []RawEntryRow, error) {
+	expected := make(map[string]struct{}, len(req.ExpectedEntryIDs))
+	for _, id := range req.ExpectedEntryIDs {
+		expected[id] = struct{}{}
+	}
 	var claimed, qa []RawEntryRow
 	err := e.store.WithReadTx(ctx, func(tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, `SELECT id,dataset_id,session_id,user_id,agent_id,kind,content_hash,payload_json,context_date,distill_state,created_at
@@ -478,8 +484,17 @@ func (e *Engine) readSessionEntries(ctx context.Context, req engine.ExtractReque
 			return err
 		}
 		claimed, err = collectRows(rows, scanRawEntry)
-		if err != nil || len(claimed) == 0 {
+		if err != nil {
 			return err
+		}
+		for _, entry := range claimed {
+			delete(expected, entry.ID)
+		}
+		if len(expected) > 0 {
+			return fmt.Errorf("%w: missing expected raw entries", engine.ErrNotFound)
+		}
+		if len(claimed) == 0 {
+			return nil
 		}
 		var sessions []string
 		for _, entry := range claimed {
@@ -643,29 +658,33 @@ func (e *Engine) distillWindow(ctx context.Context, run structuredRun, ds, gloss
 	input := fmt.Sprintf("ENTITY GLOSSARY\n%s\nSIMILAR EXISTING LESSONS\n%s\nLEAD-IN CONTEXT (READ-ONLY)\n%s\nSESSION WINDOW\n%s\nCLAIMED ENTRY IDS\n%s",
 		glossary, similar, window.LeadInContext, window.FormattedText, jsonList(window.ClaimedEntryIDs))
 	var result distillOutput
-	err := run.call(ctx, prompt, input, "CodingDistillAndGraph", CodingDistillAndGraphSchema, &result)
-	if err == nil {
-		err = e.validateDistillation(ctx, ds, &result, window)
+	split := e.useSplitSchema(run.model.ModelDigest)
+	if !split {
+		err := run.call(ctx, prompt, input, "CodingDistillAndGraph", CodingDistillAndGraphSchema, &result)
+		if err == nil {
+			err = e.validateDistillation(ctx, ds, &result, window)
+		}
+		if err == nil {
+			return result, nil
+		}
+		var schema *schemaError
+		if !errors.As(err, &schema) && !isSchemaRejection(completionErrorCode(err)) {
+			return distillOutput{}, err
+		}
+		e.markSplitSchema(run.model.ModelDigest)
+		result = distillOutput{}
 	}
-	if err == nil {
-		return result, nil
-	}
-	var schema *schemaError
-	if !errors.As(err, &schema) && !isSchemaRejection(completionErrorCode(err)) {
+	if err := run.call(ctx, prompt+"\n本次只输出 lessons。", input, "CodingDistillOnly", CodingDistillOnlySchema, &result); err != nil {
 		return distillOutput{}, err
 	}
-	result = distillOutput{}
-	if err = run.call(ctx, prompt+"\n本次只输出 lessons。", input, "CodingDistillOnly", CodingDistillOnlySchema, &result); err != nil {
+	if err := validateLessons(result.Lessons, window.ClaimedEntryIDs); err != nil {
 		return distillOutput{}, err
 	}
-	if err = validateLessons(result.Lessons, window.ClaimedEntryIDs); err != nil {
-		return distillOutput{}, err
-	}
-	if len(result.Lessons) == 0 {
+	if !split || len(result.Lessons) == 0 {
 		return result, nil
 	}
 	graphInput := "ENTITY GLOSSARY\n" + glossary + "\nLESSONS (zero-based)\n" + jsonList(result.Lessons)
-	err = run.call(ctx, prompt+"\n本次只根据已提炼的 lessons 输出 entities 和 edges。", graphInput, "GraphExtraction", sessionGraphSchema, &result.graphOutput)
+	err := run.call(ctx, prompt+"\n本次只根据已提炼的 lessons 输出 entities 和 edges。", graphInput, "GraphExtraction", sessionGraphSchema, &result.graphOutput)
 	if err == nil {
 		err = e.validateDistillation(ctx, ds, &result, window)
 	}
@@ -830,7 +849,7 @@ func (e *Engine) commitSessionWindow(ctx context.Context, tx *sql.Tx, ds, attemp
 			return err
 		}
 		if lesson.StateKey != "" {
-			if err := e.supersedeMemory(ctx, tx, ds, doc, lesson.StateKey, date, stamp); err != nil {
+			if err := e.supersedeMemory(ctx, tx, ds, doc, lesson.Type, lesson.StateKey, date, stamp); err != nil {
 				return err
 			}
 		}
@@ -856,9 +875,9 @@ func (e *Engine) commitSessionWindow(ctx context.Context, tx *sql.Tx, ds, attemp
 	return nil
 }
 
-func (e *Engine) supersedeMemory(ctx context.Context, tx *sql.Tx, ds, newDoc, key, date, stamp string) error {
+func (e *Engine) supersedeMemory(ctx context.Context, tx *sql.Tx, ds, newDoc, lessonType, key, date, stamp string) error {
 	rows, err := tx.QueryContext(ctx, `SELECT id,effective_date FROM documents WHERE dataset_id=? AND id<>? AND kind='memory'
- AND lifecycle_state='active' AND lesson_type IN ('state','pitfall') AND state_key=? ORDER BY effective_date DESC,id`, ds, newDoc, key)
+ AND lifecycle_state='active' AND lesson_type=? AND state_key=? ORDER BY effective_date DESC,id`, ds, newDoc, lessonType, key)
 	if err != nil {
 		return err
 	}

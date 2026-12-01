@@ -23,6 +23,8 @@ type Engine struct {
 	completer              Completer
 	httpCompleter          HTTPCompleter
 	modelMu                sync.Mutex
+	schemaMu               sync.Mutex
+	splitSchema            map[string]bool
 	drainCond              *sync.Cond
 	drainTimeout           time.Duration
 	model                  modelSnapshot
@@ -63,6 +65,21 @@ var (
 )
 
 const timestampLayout = "2006-01-02T15:04:05.000000000Z"
+
+func (e *Engine) useSplitSchema(digest string) bool {
+	e.schemaMu.Lock()
+	defer e.schemaMu.Unlock()
+	return e.splitSchema[digest]
+}
+
+func (e *Engine) markSplitSchema(digest string) {
+	e.schemaMu.Lock()
+	defer e.schemaMu.Unlock()
+	if e.splitSchema == nil {
+		e.splitSchema = make(map[string]bool)
+	}
+	e.splitSchema[digest] = true
+}
 
 func nowText() string { return time.Now().UTC().Format(timestampLayout) }
 func contentHash(text string) string {

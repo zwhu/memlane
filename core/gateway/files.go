@@ -5,6 +5,10 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -48,6 +52,50 @@ func lookupProjectFileRoot(ctx context.Context, syncer engine.FileSyncer, ds, pa
 		}
 	}
 	return projectFileRootID(ds, path), nil
+}
+
+// excludedChildProjectPaths runs under registryMu.
+func (s *Server) excludedChildProjectPaths(ctx context.Context, projectID, canonicalRoot string) ([]string, error) {
+	projects, err := s.cfg.Store.ListProjects(ctx)
+	if err != nil {
+		return nil, err
+	}
+	fold := func(path string) string {
+		if runtime.GOOS == "darwin" {
+			return strings.ToLower(path)
+		}
+		return path
+	}
+	base := fold(canonicalRoot)
+	paths := make(map[string]string)
+	for _, other := range projects {
+		if other.ID == projectID {
+			continue
+		}
+		for _, alias := range other.Aliases {
+			path, err := filepath.EvalSymlinks(alias)
+			if err != nil {
+				continue
+			}
+			info, err := os.Stat(path)
+			if err != nil || !info.IsDir() {
+				continue
+			}
+			key := fold(path)
+			rel, err := filepath.Rel(base, key)
+			if err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				if old, exists := paths[key]; !exists || path < old {
+					paths[key] = path
+				}
+			}
+		}
+	}
+	excluded := make([]string, 0, len(paths))
+	for _, path := range paths {
+		excluded = append(excluded, path)
+	}
+	slices.Sort(excluded)
+	return excluded, nil
 }
 
 func (s *Server) syncProjectFiles(w http.ResponseWriter, r *http.Request) {
@@ -104,6 +152,21 @@ func (s *Server) syncProjectFiles(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if err := s.registryMu.LockContext(r.Context()); err != nil {
+		writeEngineError(w, err)
+		return
+	}
+	if s.projectBindingGen(project.ID) != startGen {
+		s.registryMu.Unlock()
+		writeEngineError(w, engine.ErrConflict)
+		return
+	}
+	startExcluded, err := s.excludedChildProjectPaths(r.Context(), project.ID, path)
+	s.registryMu.Unlock()
+	if err != nil {
+		writeEngineError(w, err)
+		return
+	}
 	key := [2]string{project.DatasetID, rootID}
 	if !s.startProjectFileSync(key) {
 		writeError(w, 409, "file_sync_already_active", "file sync already active")
@@ -128,9 +191,9 @@ func (s *Server) syncProjectFiles(w http.ResponseWriter, r *http.Request) {
 		defer cancel()
 		out.result, out.err = syncer.SyncFiles(scanCtx, engine.FileSyncRequest{
 			Scope: engine.Scope{DatasetID: project.DatasetID}, RootID: rootID, CanonicalPath: path,
-			BindingVersion: int64(project.DesiredRevision),
+			BindingVersion: int64(project.DesiredRevision), ExcludedPaths: startExcluded,
 			VerifyBinding: func(ctx context.Context) error {
-				return s.verifyProjectFileBinding(ctx, lifetime, project, path, startGen)
+				return s.verifyProjectFileBinding(ctx, lifetime, project, path, startGen, startExcluded)
 			},
 		})
 		cancel()
@@ -157,7 +220,7 @@ func (s *Server) syncProjectFiles(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) verifyProjectFileBinding(ctx, lifetime context.Context, project domain.Project, path string, startGen uint64) error {
+func (s *Server) verifyProjectFileBinding(ctx, lifetime context.Context, project domain.Project, path string, startGen uint64, startExcluded []string) error {
 	if err := s.registryMu.LockContext(ctx); err != nil {
 		return err
 	}
@@ -174,6 +237,13 @@ func (s *Server) verifyProjectFileBinding(ctx, lifetime context.Context, project
 		return err
 	}
 	if s.projectBindingGen(project.ID) != startGen || current.DatasetID != project.DatasetID || current.DesiredRevision != project.DesiredRevision {
+		return engine.ErrConflict
+	}
+	currentExcluded, err := s.excludedChildProjectPaths(readCtx, project.ID, path)
+	if err != nil {
+		return err
+	}
+	if !slices.Equal(currentExcluded, startExcluded) {
 		return engine.ErrConflict
 	}
 	for _, alias := range current.Aliases {
@@ -306,6 +376,10 @@ func (s *Server) extractProjectFile(w http.ResponseWriter, r *http.Request) {
 			writeEngineError(w, err)
 		}
 		return
+	}
+	if s.inbox != nil {
+		s.inbox.markConflictReviewDirty(project.DatasetID)
+		s.inbox.Notify()
 	}
 	s.refreshFileCatalog(ctx, project.DatasetID)
 	writeJSON(w, 200, map[string]any{

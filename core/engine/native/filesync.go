@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -32,8 +33,8 @@ type scannedFile struct {
 }
 
 type indexedFile struct {
-	id, hash string
-	mtime    int64
+	id, hash, path string
+	mtime          int64
 }
 
 func (e *Engine) beginFileScan(key [2]string) (func(), error) {
@@ -126,7 +127,7 @@ func (e *Engine) SyncFiles(ctx context.Context, req engine.FileSyncRequest) (eng
 		previous, err = activeFiles(workCtx, tx, ds, req.RootID)
 		return err
 	})
-	walk := fileWalk{ctx: workCtx, req: req, out: &out, previous: previous, readFile: readScanFile}
+	walk := fileWalk{ctx: workCtx, req: req, out: &out, previous: previous, readFile: readScanFile, exclusions: scanExclusions(req)}
 	if err == nil {
 		walk.directory(root, ".")
 	} else if workCtx.Err() == nil {
@@ -293,12 +294,11 @@ func activeFiles(ctx context.Context, tx *sql.Tx, ds, rootID string) (map[string
 	defer rows.Close()
 	files := make(map[string]indexedFile)
 	for rows.Next() {
-		var path string
 		var f indexedFile
-		if err := rows.Scan(&path, &f.id, &f.hash, &f.mtime); err != nil {
+		if err := rows.Scan(&f.path, &f.id, &f.hash, &f.mtime); err != nil {
 			return nil, err
 		}
-		files[path] = f
+		files[f.path] = f
 	}
 	return files, rows.Err()
 }
@@ -312,7 +312,47 @@ type fileWalk struct {
 	bytes          int64
 	stopped        bool
 	attemptedFiles int
-	readFile       func(*os.Root, string, os.FileInfo, int64) ([]byte, error)
+	exclusions     []scanExclusion
+	readFile       func(*os.Root, string, os.FileInfo, int64) ([]byte, int64, error)
+}
+
+type scanExclusion struct {
+	path string
+	info os.FileInfo
+}
+
+func foldScanPath(path string) string {
+	if runtime.GOOS == "darwin" {
+		return strings.ToLower(path)
+	}
+	return path
+}
+
+func scanExclusions(req engine.FileSyncRequest) []scanExclusion {
+	var exclusions []scanExclusion
+	for _, path := range req.ExcludedPaths {
+		rel, err := filepath.Rel(foldScanPath(req.CanonicalPath), foldScanPath(path))
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			continue
+		}
+		info, err := os.Stat(path)
+		if err != nil || !info.IsDir() {
+			info = nil
+		}
+		exclusions = append(exclusions, scanExclusion{filepath.ToSlash(rel), info})
+	}
+	return exclusions
+}
+
+func (w *fileWalk) isExcluded(rel string, expected os.FileInfo) bool {
+	rel = foldScanPath(filepath.ToSlash(rel))
+	for _, excluded := range w.exclusions {
+		if rel == excluded.path || strings.HasPrefix(rel, excluded.path+"/") ||
+			(excluded.info != nil && os.SameFile(excluded.info, expected)) {
+			return true
+		}
+	}
+	return false
 }
 
 func (w *fileWalk) directory(root *os.Root, rel string) {
@@ -358,6 +398,10 @@ func (w *fileWalk) directory(root *os.Root, rel string) {
 }
 
 func (w *fileWalk) subdirectory(parent *os.Root, rel, name string, expected os.FileInfo) {
+	if w.isExcluded(rel, expected) {
+		w.out.SkippedCount++
+		return
+	}
 	switch name {
 	case ".git", "node_modules", "build", ".local", ".venv", "venv", "dist", "vendor", ".cache", "__pycache__", ".next", "target":
 		w.out.SkippedCount++
@@ -445,7 +489,13 @@ func (w *fileWalk) file(root *os.Root, rel, name string, info os.FileInfo) {
 		w.stopBudget("budget_max_bytes_exceeded")
 		return
 	}
-	raw, err := w.readFile(root, name, info, min(w.req.MaxFileBytes, remaining))
+	// Allow an oversize probe byte only when the total budget can pay for it.
+	raw, readBytes, err := w.readFile(root, name, info, min(w.req.MaxFileBytes+1, remaining))
+	w.bytes += readBytes
+	if w.bytes > w.req.MaxTotalBytes {
+		w.stopBudget("budget_max_bytes_exceeded")
+		return
+	}
 	if err != nil {
 		w.out.ErrorDirs = append(w.out.ErrorDirs, rel)
 		return
@@ -459,7 +509,6 @@ func (w *fileWalk) file(root *os.Root, rel, name string, info os.FileInfo) {
 		w.stopBudget("budget_max_bytes_exceeded")
 		return
 	}
-	w.bytes += size
 	if !utf8.Valid(raw) || bytes.IndexByte(raw, 0) >= 0 {
 		w.out.SkippedCount++
 		return
@@ -474,33 +523,33 @@ func (w *fileWalk) file(root *os.Root, rel, name string, info os.FileInfo) {
 	w.files = append(w.files, f)
 }
 
-func readScanFile(root *os.Root, rel string, expected os.FileInfo, limit int64) ([]byte, error) {
+func readScanFile(root *os.Root, rel string, expected os.FileInfo, limit int64) ([]byte, int64, error) {
 	f, err := root.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer f.Close()
 	return readVerifiedScanFile(root, rel, f, f, expected, limit)
 }
 
-func readVerifiedScanFile(root *os.Root, rel string, f *os.File, reader io.Reader, expected os.FileInfo, limit int64) ([]byte, error) {
+func readVerifiedScanFile(root *os.Root, rel string, f *os.File, reader io.Reader, expected os.FileInfo, limit int64) ([]byte, int64, error) {
 	preStat, err := f.Stat()
 	if err != nil || !preStat.Mode().IsRegular() || !os.SameFile(expected, preStat) || !sameScanEntry(root, rel, expected) ||
 		preStat.Size() != expected.Size() || !preStat.ModTime().Equal(expected.ModTime()) {
-		return nil, engine.ErrPathDenied
+		return nil, 0, engine.ErrPathDenied
 	}
-	raw, err := io.ReadAll(io.LimitReader(reader, limit+1))
+	raw, err := io.ReadAll(io.LimitReader(reader, limit))
 	if err != nil {
-		return nil, err
+		return nil, int64(len(raw)), err
 	}
 	postStat, statErr := f.Stat()
 	lstatAfter, pathErr := root.Lstat(rel)
 	if statErr != nil || pathErr != nil || !os.SameFile(preStat, postStat) || !os.SameFile(postStat, lstatAfter) ||
 		postStat.Size() != preStat.Size() || !postStat.ModTime().Equal(preStat.ModTime()) ||
 		lstatAfter.Size() != postStat.Size() || !lstatAfter.ModTime().Equal(postStat.ModTime()) {
-		return nil, engine.ErrPathDenied
+		return nil, int64(len(raw)), engine.ErrPathDenied
 	}
-	return raw, nil
+	return raw, int64(len(raw)), nil
 }
 
 func splitFileChunks(path, body string) []ChunkRecord {
@@ -554,6 +603,11 @@ func (e *Engine) commitFileScan(ctx context.Context, tx *sql.Tx, files []scanned
 			if err != nil {
 				return err
 			}
+			updated, err := e.retitleFileChunks(ctx, tx, ds, old, f.path)
+			if err != nil {
+				return err
+			}
+			*insertedChunks = *insertedChunks || updated
 			continue
 		}
 		if err := e.commitScannedFile(ctx, tx, existing[f.path], f, stamp, out, insertedChunks); err != nil {
@@ -574,6 +628,31 @@ func (e *Engine) commitFileScan(ctx context.Context, tx *sql.Tx, files []scanned
 		out.DeletedCount++
 	}
 	return nil
+}
+
+func (e *Engine) retitleFileChunks(ctx context.Context, tx *sql.Tx, ds string, old indexedFile, path string) (bool, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT id,chunk_index,kind,heading_path,text,content_hash,created_at
+  FROM chunks WHERE dataset_id=? AND document_id=? ORDER BY chunk_index,id`, ds, old.id)
+	if err != nil {
+		return false, err
+	}
+	chunks, err := collectRows(rows, func(row *sql.Rows) (ChunkRecord, error) {
+		c := ChunkRecord{DatasetID: ds, DocumentID: old.id, Title: filepath.Base(path)}
+		err := row.Scan(&c.ID, &c.ChunkIndex, &c.Kind, &c.HeadingPath, &c.Text, &c.ContentHash, &c.CreatedAt)
+		return c, err
+	})
+	if err != nil {
+		return false, err
+	}
+	for _, c := range chunks {
+		if !markdownFile(path) || c.HeadingPath == "" || c.HeadingPath == old.path {
+			c.HeadingPath = path
+		}
+		if err := e.chunks.UpdateTx(ctx, tx, c); err != nil {
+			return false, err
+		}
+	}
+	return len(chunks) > 0, nil
 }
 
 func fileDiff(existing map[string]indexedFile, files []scannedFile) (missing, renames map[string]indexedFile) {

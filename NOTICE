@@ -6,6 +6,25 @@ This product is licensed under the Apache License, Version 2.0
 
 This product depends on and redistributes portions of third-party
 open-source software, including Cognee (https://github.com/topoteretes/cognee),
-licensed under the Apache License, Version 2.0. Upstream Cognee source code is
-used unmodified. A complete list of third-party components and their licenses
+licensed under the Apache License, Version 2.0. Upstream Cognee source code under
+engines/cognee/ is used unmodified. A complete list of third-party components and their licenses
 is provided in THIRD_PARTY_LICENSES.md.
+
+The Go-native memory engine under core/engine/native/ includes adaptations
+derived from topoteretes/cognee commit ec6f40859e5f2df9e7862dde27d580ac3268ed43.
+Copyright (c) 2024 Topoteretes UG (haftungsbeschraenkt).
+Licensed under the Apache License, Version 2.0.
+
+Modified files relative to core/engine/native/:
+- turns.go
+- extract.go
+- conflicts.go
+- prompts/coding_distill_and_graph.txt
+- prompts/document_distill_and_graph.txt
+- prompts/conflict_review.txt
+
+See core/engine/native/prompts/NOTICE for the adaptation details.
+
+This product embeds sqlite-vec (modernc.org/sqlite/vec, v0.1.9).
+Copyright (c) 2024 Alex Garcia. Licensed under the MIT License.
+The full license text is in THIRD_PARTY_LICENSES.md.

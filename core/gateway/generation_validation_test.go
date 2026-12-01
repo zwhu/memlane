@@ -1779,3 +1779,75 @@ func TestLatestAppliedHandoffKeepsIdentifiedDigestAndEvidence(t *testing.T) {
 		t.Fatalf("unidentified handoff replaced the identified applied model or evidence: %+v", payload)
 	}
 }
+
+func TestInProcessValidationPreservesCustomSelectionAndCleanupFailure(t *testing.T) {
+	home := t.TempDir()
+	codexHome := filepath.Join(home, ".codex")
+	must(t, os.Mkdir(codexHome, 0o700))
+	must(t, os.WriteFile(filepath.Join(codexHome, "auth.json"), []byte("{}"), 0o600))
+	must(t, os.WriteFile(filepath.Join(codexHome, "config.toml"), []byte("model = \"model-a\"\n"), 0o600))
+	exe := filepath.Join(home, "codex")
+	must(t, os.WriteFile(exe, []byte(`#!/bin/sh
+read -r init
+echo '{"id":1,"result":{}}'
+read -r initialized
+read -r request
+echo '{"id":2,"result":{"data":[{"model":"model-b","supportedReasoningEfforts":[{"reasoningEffort":"high"}]}]}}'
+`), 0o700))
+
+	received := make(chan engine.ProbeRequest, 1)
+	ctrl := &controllableProbeEngine{fakeEngine: newFakeEngine(), probeFn: func(ctx context.Context, req engine.ProbeRequest) (engine.ProbeResult, error) {
+		received <- req
+		if err := ctx.Err(); err != nil {
+			return engine.ProbeResult{}, err
+		}
+		return engine.ProbeResult{Status: "failed", ErrorCode: "probe_plain_failed"},
+			fmt.Errorf("probe execution: %w", &bridge.BridgeError{Code: "codex_process_cleanup_unknown", Status: http.StatusServiceUnavailable})
+	}}
+	s, store, _ := testServer(t, func(c *Config) {
+		c.Models = ctrl
+		c.InProcessBridge = true
+		c.DiscoveryOptions = agents.DiscoveryOptions{Home: home, AppDirs: []string{},
+			Environ: func(string) string { return "" },
+			LookPath: func(name string) (string, error) {
+				if name == "codex" {
+					return exe, nil
+				}
+				return "", os.ErrNotExist
+			},
+		}
+	})
+	manage(t, s, "PUT", "/v1/generation/profiles/custom-inprocess",
+		`{"mode":"agent_bridge","bridge_kind":"codex","agent_model_mode":"custom","model":"model-b","reasoning_effort":"high","max_concurrent_requests":3}`, http.StatusOK)
+	profile, err := store.GetGenerationProfile(t.Context(), "custom-inprocess", 1)
+	must(t, err)
+	const op = "op-inprocess-cleanup-unknown"
+	manage(t, s, "POST", "/v1/generation/validations",
+		`{"profile":{"id":"custom-inprocess","revision":1},"operation_id":"`+op+`"}`, http.StatusAccepted)
+	result := pollValidationUntilTerminal(t, s, op)
+	select {
+	case req := <-received:
+		if req.AgentModelMode != "custom" || req.BridgeProvider != profile.BridgeProvider ||
+			req.ReasoningEffort != "high" || req.SelectionDigest != profile.Digest ||
+			req.BackendKind != agents.HostCodex || req.Environment["LLM_MODEL"] != "openai/model-b" ||
+			req.MaxConcurrentRequests != 3 {
+			t.Fatalf("probe selection = %+v", req)
+		}
+	default:
+		t.Fatalf("probe was not called: %+v", result)
+	}
+	if result["status"] != "result_unknown" || result["error_code"] != "validation_cleanup_unconfirmed" {
+		t.Fatalf("validation = %+v", result)
+	}
+	record, err := store.GetGenerationValidation(t.Context(), op)
+	must(t, err)
+	if record.Status != "result_unknown" || record.ErrorCode != "validation_cleanup_unconfirmed" {
+		t.Fatalf("persisted validation = %+v", record)
+	}
+	deleted := decodeResponse[struct {
+		Result map[string]any `json:"result"`
+	}](t, manage(t, s, "DELETE", "/v1/generation/validations/"+op, "", http.StatusOK))
+	if deleted.Result["local_process_exited"] != false {
+		t.Fatalf("cleanup receipt = %+v", deleted)
+	}
+}

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"strconv"
@@ -17,6 +18,7 @@ import (
 	"github.com/zwhu/memlane/core/gateway/completion"
 	"github.com/zwhu/memlane/core/hooks"
 	"github.com/zwhu/memlane/kit/agents"
+	"github.com/zwhu/memlane/kit/agents/bridge"
 )
 
 func nativeEmbedding(cfg *runtimeEmbeddingConfig) (native.EmbeddingConfig, error) {
@@ -39,7 +41,10 @@ func nativeEmbedding(cfg *runtimeEmbeddingConfig) (native.EmbeddingConfig, error
 }
 
 type bridgeCompleter struct {
-	executor  *completion.Executor
+	executor interface {
+		Execute(context.Context, completion.ExecuteRequest) (completion.ExecuteResult, error)
+		ExecuteWithProfile(context.Context, *completion.ActiveProfile, completion.ExecuteRequest) (completion.ExecuteResult, error)
+	}
 	discovery agents.DiscoveryOptions
 }
 
@@ -103,19 +108,21 @@ func (b bridgeCompleter) Probe(ctx context.Context, req engine.ProbeRequest) (en
 		defer cancel()
 	}
 	env := req.Environment
-	provider, model := env["LLM_PROVIDER"], env["LLM_MODEL"]
-	model = strings.TrimPrefix(model, provider+"/")
-	if provider == "ollama" {
+	wireProvider := env["LLM_PROVIDER"]
+	model := strings.TrimPrefix(env["LLM_MODEL"], wireProvider+"/")
+	if wireProvider == "ollama" {
 		model = strings.TrimPrefix(model, "ollama_chat/")
 	}
 	// Gateway labels the bridge wire protocol openai. The executor checks
 	// the host provider against the agent's defaults.
-	if provider == "openai" {
-		provider = ""
+	provider := strings.TrimSpace(req.BridgeProvider)
+	if provider == "" && wireProvider != "openai" {
+		provider = wireProvider
 	}
 	candidate := gateway.AgentCompletionProfile(domain.GenerationProfile{
 		Mode: req.GenerationMode, BridgeKind: req.BackendKind, BridgeProvider: provider,
-		Model: model, MaxConcurrentRequests: &req.MaxConcurrentRequests,
+		Model: model, AgentModelMode: req.AgentModelMode, ReasoningEffort: req.ReasoningEffort,
+		Digest: req.SelectionDigest, MaxConcurrentRequests: &req.MaxConcurrentRequests,
 	}, b.discovery, false)
 
 	out := engine.ProbeResult{Status: "failed", ErrorCode: "invalid_generation_config"}
@@ -160,14 +167,14 @@ func (b bridgeCompleter) Probe(ctx context.Context, req engine.ProbeRequest) (en
 	out.ErrorCode = "probe_plain_failed"
 	plain, err := run("Reply with OK.", "")
 	if err != nil || strings.TrimSpace(plain) == "" {
-		return out, ctx.Err()
+		return probeStageFailure(ctx, out, err)
 	}
 	out.PlainPassed = true
 
 	out.ErrorCode = "probe_schema_failed"
 	schema, err := run("Return ok=true and a short summary confirming the schema check.", "MemlaneSchemaCheck")
 	if err != nil || bridgeProbeSummary(schema) == "" {
-		return out, ctx.Err()
+		return probeStageFailure(ctx, out, err)
 	}
 	out.SchemaPassed = true
 	out.StructuredMode = "native_json_schema"
@@ -180,11 +187,28 @@ func (b bridgeCompleter) Probe(ctx context.Context, req engine.ProbeRequest) (en
 	out.ErrorCode = "probe_quality_failed"
 	quality, err := run(prompt, "MemlaneQualityCheck")
 	if err != nil || !bridgeProbeQuality(bridgeProbeSummary(quality), language) {
-		return out, ctx.Err()
+		return probeStageFailure(ctx, out, err)
 	}
 	out.QualityPassed = true
 	out.Status, out.ErrorCode = "passed", ""
 	return out, nil
+}
+
+func probeStageFailure(ctx context.Context, out engine.ProbeResult, err error) (engine.ProbeResult, error) {
+	if err != nil {
+		var be *bridge.BridgeError
+		if errors.As(err, &be) && strings.HasSuffix(be.Code, "_process_cleanup_unknown") ||
+			strings.Contains(err.Error(), "_process_cleanup_unknown") {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return out, errors.Join(err, ctxErr)
+			}
+			return out, err
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return out, err
+		}
+	}
+	return out, ctx.Err()
 }
 
 func bridgeProbeSummary(raw string) string {

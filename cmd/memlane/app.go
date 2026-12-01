@@ -41,6 +41,14 @@ func lockSingleInstanceFile(lockPath string) (*os.File, bool, error) {
 	if err != nil {
 		return nil, false, err
 	}
+	info, err := file.Stat()
+	if err == nil && (!info.Mode().IsRegular() || hasMultipleLinks(info)) {
+		err = errors.New("app instance lock must be a regular file with a single link")
+	}
+	if err != nil {
+		_ = file.Close()
+		return nil, false, err
+	}
 	if err := file.Chmod(0o600); err != nil {
 		_ = file.Close()
 		return nil, false, err

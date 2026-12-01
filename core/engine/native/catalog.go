@@ -117,9 +117,9 @@ func (e *Engine) SnapshotCatalog(ctx context.Context, targets []engine.CatalogDa
 }
 func (e *Engine) projectDoc(rows *sql.Rows, ds string, hints map[engine.CatalogDocKey]engine.CatalogTitleHint) (engine.CatalogSnapshotDoc, error) {
 	d := engine.CatalogSnapshotDoc{DatasetID: ds}
-	var kind, rawMeta, updated string
+	var kind, rawMeta, updated, extractState string
 	var mtime int64
-	err := rows.Scan(&d.DocID, &kind, &d.DocLabel, &d.ContentHash, &d.SessionID, &d.LessonType, &d.StateKey, &d.CommonCategory, &d.EffectiveDate, &d.EffectiveDateSource, &d.PipelineStatus, &rawMeta, &d.CreatedAtRaw, &updated, &mtime)
+	err := rows.Scan(&d.DocID, &kind, &d.DocLabel, &d.ContentHash, &d.SessionID, &d.LessonType, &d.StateKey, &d.CommonCategory, &d.EffectiveDate, &d.EffectiveDateSource, &extractState, &rawMeta, &d.CreatedAtRaw, &updated, &mtime)
 	if err != nil {
 		return d, err
 	}
@@ -149,8 +149,14 @@ func (e *Engine) projectDoc(rows *sql.Rows, ds string, hints map[engine.CatalogD
 	if modified.IsZero() {
 		d.SortTSDescKey = descendingTimestamp(created)
 	}
-	if kind == "profile" {
-		d.PipelineStatus = "not_applicable"
+	d.PipelineStatus = "not_applicable"
+	if kind != "profile" {
+		switch extractState {
+		case "extracted":
+			d.PipelineStatus = "DATA_ITEM_PROCESSING_COMPLETED"
+		case "queued", "stale", "failed":
+			d.PipelineStatus = "pending"
+		}
 	}
 	if kind == "file" {
 		d.SourceUpdatedAt = isoText(updated)

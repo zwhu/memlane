@@ -461,10 +461,10 @@ func TestFileSyncRejectsReadRace(t *testing.T) {
 			out := engine.FileSyncResult{DatasetID: req.Scope.DatasetID, RootID: req.RootID}
 			walk := fileWalk{ctx: t.Context(), req: req, out: &out}
 			clampFileSyncBudgets(&walk.req)
-			walk.readFile = func(root *os.Root, rel string, expected os.FileInfo, limit int64) ([]byte, error) {
+			walk.readFile = func(root *os.Root, rel string, expected os.FileInfo, limit int64) ([]byte, int64, error) {
 				f, err := root.Open(rel)
 				if err != nil {
-					return nil, err
+					return nil, 0, err
 				}
 				defer f.Close()
 				r := &scanMutationReader{Reader: f, mutate: func() {
@@ -609,7 +609,7 @@ func TestFileSyncMaxFilesBoundary(t *testing.T) {
 	defer opened.Close()
 	var reads []string
 	walk := fileWalk{ctx: t.Context(), req: req, out: &engine.FileSyncResult{}}
-	walk.readFile = func(root *os.Root, name string, info os.FileInfo, limit int64) ([]byte, error) {
+	walk.readFile = func(root *os.Root, name string, info os.FileInfo, limit int64) ([]byte, int64, error) {
 		reads = append(reads, name)
 		return readScanFile(root, name, info, limit)
 	}
@@ -680,5 +680,107 @@ func TestFileSyncBindingHeldDuringCancelledWrite(t *testing.T) {
 	}
 	if holdCtx.Err() != context.Canceled {
 		t.Fatalf("binding hold after sync = %v", holdCtx.Err())
+	}
+}
+
+func TestFileSyncExcludesRegisteredChildDirectory(t *testing.T) {
+	e := openTest(t, nil)
+	req := fileScanRequest(t)
+	writeScannedFile(t, req.CanonicalPath, "root.txt", "parent")
+	writeScannedFile(t, req.CanonicalPath, "apps/public.txt", "sibling")
+	writeScannedFile(t, req.CanonicalPath, "apps/secret/nested/private.txt", "child")
+	req.ExcludedPaths = []string{filepath.Join(req.CanonicalPath, "apps", "secret")}
+	out := runFileScan(t, e, req, FileScanCompleted)
+	files := listScannedFiles(t, e, req)
+	if out.SkippedCount != 1 || len(files) != 2 || files[0].SourcePath != "apps/public.txt" || files[1].SourcePath != "root.txt" {
+		t.Fatal(out, files)
+	}
+}
+
+func TestFileSyncDiscardedReadsSpendBudget(t *testing.T) {
+	req := fileScanRequest(t)
+	req.MaxFiles, req.MaxFileBytes, req.MaxTotalBytes = 10, 8, 15
+	for _, name := range []string{"a.txt", "b.txt", "c.txt"} {
+		writeScannedFile(t, req.CanonicalPath, name, "1234567")
+	}
+	root, err := os.OpenRoot(req.CanonicalPath)
+	must(t, err)
+	defer root.Close()
+	out := engine.FileSyncResult{}
+	walk := fileWalk{ctx: t.Context(), req: req, out: &out}
+	walk.readFile = func(root *os.Root, name string, expected os.FileInfo, limit int64) ([]byte, int64, error) {
+		f, err := root.Open(name)
+		if err != nil {
+			return nil, 0, err
+		}
+		defer f.Close()
+		reader := &scanMutationReader{Reader: io.LimitReader(f, expected.Size()), mutate: func() {
+			writeScannedFile(t, req.CanonicalPath, name, "12345678")
+		}}
+		return readVerifiedScanFile(root, name, f, reader, expected, limit)
+	}
+	walk.directory(root, ".")
+	want := []string{"a.txt", "b.txt", "budget_max_bytes_exceeded"}
+	if walk.bytes != 14 || !walk.stopped || len(walk.files) != 0 || !slices.Equal(out.ErrorDirs, want) {
+		t.Fatal(walk.bytes, walk.stopped, out)
+	}
+}
+
+func TestFileSyncRenameReindexesFilename(t *testing.T) {
+	e := openTest(t, embedded("file", 4))
+	req := fileScanRequest(t)
+	writeScannedFile(t, req.CanonicalPath, "firstlabel.txt", "unchanged body")
+	runFileScan(t, e, req, FileScanCompleted)
+	waitForFileVectorState(t, e, req, "indexed")
+	original := listScannedFiles(t, e, req)[0]
+	ds := req.Scope.DatasetID
+	write(t, e, func(tx *sql.Tx) error {
+		entities := []EntityInput{{Name: "Store", Type: "component"}, {Name: "Index", Type: "component"}}
+		edges := []EdgeInput{{Source: 0, Target: 1, Relationship: "uses", FactText: "index provenance"}}
+		return UpsertEntitiesAndEdgesTx(t.Context(), tx, ds, original.DocumentID, original.ContentHash, entities, edges)
+	})
+	search := func(query string) []engine.SearchHit {
+		t.Helper()
+		result, err := e.Search(t.Context(), engine.SearchRequest{Scopes: []engine.Scope{req.Scope}, Query: query, Mode: engine.SearchModeGraph})
+		must(t, err)
+		return result.Hits
+	}
+	if hits := search("firstlabel"); len(hits) != 1 {
+		t.Fatal(hits)
+	}
+	must(t, os.Rename(filepath.Join(req.CanonicalPath, "firstlabel.txt"), filepath.Join(req.CanonicalPath, "nextlabel.txt")))
+	runFileScan(t, e, req, FileScanCompleted)
+	waitForFileVectorState(t, e, req, "indexed")
+	hits := search("nextlabel")
+	var sources int
+	must(t, e.store.Reader().QueryRow("SELECT count(*) FROM edge_sources WHERE document_id=? AND content_hash=?", original.DocumentID, original.ContentHash).Scan(&sources))
+	if len(search("firstlabel")) != 0 || len(hits) != 1 || hits[0].Title != "nextlabel.txt" || hits[0].DocumentID != original.DocumentID || sources != 1 {
+		t.Fatal(hits, original, sources)
+	}
+}
+
+func TestCatalogFilePipelineStatus(t *testing.T) {
+	e := openTest(t, nil)
+	req := fileScanRequest(t)
+	want := map[string]string{
+		"extracted": "DATA_ITEM_PROCESSING_COMPLETED", "not_requested": "not_applicable",
+		"stale": "pending", "queued": "pending", "failed": "pending",
+	}
+	for state := range want {
+		writeScannedFile(t, req.CanonicalPath, state+".txt", state)
+	}
+	runFileScan(t, e, req, FileScanCompleted)
+	for state := range want {
+		execSQL(t, e, "UPDATE documents SET extract_state=? WHERE source_path=?", state, state+".txt")
+	}
+	snap, err := e.SnapshotCatalog(t.Context(), []engine.CatalogDatasetTarget{{DatasetID: req.Scope.DatasetID}}, engine.CatalogSnapshotOptions{})
+	must(t, err)
+	if len(snap.Datasets) != 1 || len(snap.Datasets[0].Docs) != len(want) {
+		t.Fatal(snap)
+	}
+	for _, doc := range snap.Datasets[0].Docs {
+		if doc.PipelineStatus != want[strings.TrimSuffix(doc.DocLabel, ".txt")] {
+			t.Fatal(doc)
+		}
 	}
 }

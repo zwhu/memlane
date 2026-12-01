@@ -34,6 +34,10 @@ type ModelStatusResult struct {
 }
 
 type ProbeRequest struct {
+	AgentModelMode        string
+	BridgeProvider        string
+	ReasoningEffort       string
+	SelectionDigest       string
 	GenerationMode        string
 	Environment           map[string]string
 	Runtime               map[string]any
@@ -330,6 +334,7 @@ type SessionCacheCleaner interface {
 }
 
 type FileSyncRequest struct {
+	ExcludedPaths  []string                    `json:"excluded_paths,omitempty"`
 	Scope          Scope                       `json:"scope"`
 	RootID         string                      `json:"root_id"`
 	CanonicalPath  string                      `json:"canonical_path"`

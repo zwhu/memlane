@@ -278,3 +278,20 @@ func TestHTTPEmbedderPrivateKeyFile(t *testing.T) {
 		}
 	}
 }
+
+func TestPrivateEmbeddingKeySize(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "key")
+	key := strings.Repeat("x", 4096)
+	if err := os.WriteFile(path, []byte(key), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := readPrivateKeyFile(path); got != key || err != nil {
+		t.Fatalf("4096-byte key: got length %d, err=%v", len(got), err)
+	}
+	if err := os.WriteFile(path, []byte(key+"x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readPrivateKeyFile(path); err == nil {
+		t.Fatal("accepted a 4097-byte key")
+	}
+}

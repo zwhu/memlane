@@ -143,24 +143,40 @@ func (s *Server) filterSemanticHits(ctx context.Context, filter string, hits []e
 		return nil, err
 	}
 	// A search adapter can search whole datasets. Qualify each result using the catalog.
-	query := `SELECT CAST(ref.key AS INTEGER) FROM json_each(?) ref
-		JOIN catalog_docs d ON d.dataset_id=json_extract(ref.value,'$[0]') AND d.doc_id=json_extract(ref.value,'$[1]')
-		WHERE d.kind=? ORDER BY ref.key`
+	query := `SELECT CAST(ref.key AS INTEGER), d.kind FROM json_each(?) ref
+  JOIN catalog_docs d ON d.dataset_id=json_extract(ref.value,'$[0]') AND d.doc_id=json_extract(ref.value,'$[1]')`
 	kind := filter
 	if filter == "raw" {
 		kind = "raw_doc"
 	}
-	rows, err := readRows(ctx, s.cfg.Store.DB(), query, []any{string(raw), kind}, func(row rowScanner) (int, error) {
-		var index int
-		err := row.Scan(&index)
-		return index, err
+	type catalogMatch struct {
+		index int
+		kind  string
+	}
+	rows, err := readRows(ctx, s.cfg.Store.DB(), query, []any{string(raw)}, func(row rowScanner) (catalogMatch, error) {
+		var match catalogMatch
+		err := row.Scan(&match.index, &match.kind)
+		return match, err
 	})
 	if err != nil {
 		return nil, err
 	}
-	out := make([]engine.SearchHit, 0, len(rows))
-	for _, index := range rows {
-		out = append(out, hits[index])
+	kinds := make(map[int]string, len(rows))
+	for _, match := range rows {
+		kinds[match.index] = match.kind
+	}
+	out := make([]engine.SearchHit, 0, len(hits))
+	for i, hit := range hits {
+		catalogKind, found := kinds[i]
+		if found && catalogKind == kind {
+			out = append(out, hit)
+		} else if !found && filter == "raw" && strings.HasPrefix(hit.DocumentID, "rawqa:") && len(hit.DocumentID) > len("rawqa:") {
+			metadataKind, _ := hit.Metadata["kind"].(string)
+			switch metadataKind {
+			case "", "raw_doc", "raw_qa", "qa":
+				out = append(out, hit)
+			}
+		}
 	}
 	return out, nil
 }

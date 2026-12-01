@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"modernc.org/sqlite"
 )
@@ -57,15 +58,18 @@ func openPrivateSQLite(path string, immediate bool) (*sql.DB, error) {
 	if err := os.MkdirAll(filepath.Dir(absPath), 0o700); err != nil {
 		return nil, fmt.Errorf("create SQLite directory: %w", err)
 	}
-	file, err := os.OpenFile(absPath, os.O_RDWR|os.O_CREATE, 0o600)
+	file, err := os.OpenFile(absPath, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("create SQLite file: %w", err)
 	}
-	if err := file.Close(); err != nil {
-		return nil, fmt.Errorf("close pre-created SQLite file: %w", err)
+	preInfo, err := secureSQLiteFile(file, nil)
+	if err != nil {
+		return nil, err
 	}
-	if err := os.Chmod(absPath, 0o600); err != nil {
-		return nil, fmt.Errorf("set SQLite file permissions: %w", err)
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if err := secureSQLitePath(absPath+suffix, nil); err != nil {
+			return nil, err
+		}
 	}
 
 	q := url.Values{"_pragma": {
@@ -89,11 +93,37 @@ func openPrivateSQLite(path string, immediate bool) (*sql.DB, error) {
 		return nil, errors.Join(fmt.Errorf("initialize SQLite: %w", err), db.Close())
 	}
 
-	for _, suffix := range []string{"", "-wal", "-shm"} {
-		filename := absPath + suffix
-		if err := os.Chmod(filename, 0o600); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return nil, errors.Join(fmt.Errorf("set permissions on %s: %w", filename, err), db.Close())
+	if err := secureSQLitePath(absPath, preInfo); err != nil {
+		return nil, errors.Join(err, db.Close())
+	}
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if err := secureSQLitePath(absPath+suffix, nil); err != nil {
+			return nil, errors.Join(err, db.Close())
 		}
 	}
 	return db, nil
+}
+
+func secureSQLitePath(path string, expected os.FileInfo) error {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if expected == nil && errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("open SQLite file %q: %w", path, err)
+	}
+	_, err = secureSQLiteFile(f, expected)
+	return err
+}
+
+func secureSQLiteFile(f *os.File, expected os.FileInfo) (_ os.FileInfo, err error) {
+	defer func() { err = errors.Join(err, f.Close()) }()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || expected != nil && !os.SameFile(expected, info) {
+		return nil, fmt.Errorf("invalid or replaced SQLite file %q", f.Name())
+	}
+	return info, f.Chmod(0o600)
 }
