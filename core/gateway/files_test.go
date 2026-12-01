@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -82,7 +83,7 @@ func TestProjectFilesSyncListAndRootAuthorization(t *testing.T) {
 	must(t, err)
 	root, err := filepath.EvalSymlinks(project.Aliases[0])
 	must(t, err)
-	rootID := projectFileRootID(project.ID, root)
+	rootID := projectFileRootID(project.DatasetID, root)
 	calls := make(chan engine.FileSyncRequest, 3)
 	stub.sync = func(ctx context.Context, req engine.FileSyncRequest) (engine.FileSyncResult, error) {
 		if err := req.VerifyBinding(ctx); err != nil {
@@ -142,7 +143,7 @@ func TestProjectFilesSyncListAndRootAuthorization(t *testing.T) {
 }
 
 func TestProjectFilesDetachedGuardAndBinding(t *testing.T) {
-	for _, remove := range []string{"alias", "project"} {
+	for _, remove := range []string{"alias", "restore_alias", "project"} {
 		t.Run(remove, func(t *testing.T) {
 			stub := &projectFilesStub{MemoryEngine: newFakeEngine()}
 			s, store, _ := testServer(t, func(c *Config) { c.Engine = stub })
@@ -180,16 +181,21 @@ func TestProjectFilesDetachedGuardAndBinding(t *testing.T) {
 			cancel()
 			awaitFileRoute(t, finished)
 			fileRouteError(t, manage(t, s, "POST", path, "", 409), "file_sync_already_active")
-			if remove == "alias" {
+			if remove != "project" {
 				project, err := store.GetProject(t.Context(), "p")
 				must(t, err)
-				project.Aliases = nil
-				must(t, store.UpsertProject(t.Context(), project))
+				manage(t, s, "PATCH", "/api/projects/p", `{"aliases":[]}`, 200)
+				if remove == "restore_alias" {
+					body, err := json.Marshal(map[string][]string{"aliases": project.Aliases})
+					must(t, err)
+					manage(t, s, "PATCH", "/api/projects/p", string(body), 200)
+				}
 			} else {
 				must(t, store.DeleteProject(t.Context(), "p"))
 			}
 			resume <- struct{}{}
-			if err := awaitFileRoute(t, verified); err == nil || err == context.Canceled {
+			if err := awaitFileRoute(t, verified); err == nil || errors.Is(err, context.Canceled) ||
+				remove == "restore_alias" && !errors.Is(err, engine.ErrConflict) {
 				t.Fatalf("binding verification: %v", err)
 			}
 			deadline := time.Now().Add(5 * time.Second)
@@ -225,7 +231,9 @@ func TestProjectFilesExtract(t *testing.T) {
 		case "unprovisioned":
 			return engine.Item{}, engine.ErrDatasetNotProvisioned
 		case "other":
-			return engine.Item{ContentHash: "hash"}, nil
+			return engine.Item{ContentHash: "hash", Metadata: map[string]any{"source_path": "x.md"}}, nil
+		case "qa":
+			return engine.Item{ContentHash: "hash", Metadata: map[string]any{"native_kind": "qa"}}, nil
 		case "spoofed":
 			return engine.Item{ContentHash: "hash", Metadata: map[string]any{"native_kind": "direct", "source_path": "x.md"}}, nil
 		default:
@@ -244,8 +252,9 @@ func TestProjectFilesExtract(t *testing.T) {
 		{"doc", "", "invalid_argument", 400},
 		{"doc", `{}`, "invalid_argument", 400},
 		{"doc", `{"expected_content_hash":"wrong"}`, "content_hash_mismatch", 409},
-		{"other", `{"expected_content_hash":"hash"}`, "invalid_argument", 400},
-		{"spoofed", `{"expected_content_hash":"hash"}`, "invalid_argument", 400},
+		{"other", `{"expected_content_hash":"hash"}`, "not_found", 404},
+		{"qa", `{"expected_content_hash":"hash"}`, "not_found", 404},
+		{"spoofed", `{"expected_content_hash":"hash"}`, "not_found", 404},
 		{"missing", `{"expected_content_hash":"hash"}`, "not_found", 404},
 		{"unprovisioned", `{"expected_content_hash":"hash"}`, "not_found", 404},
 	} {
@@ -284,6 +293,20 @@ func TestProjectFilesExtract(t *testing.T) {
 		calls[0].Mode != engine.ExtractModeDocuments || calls[0].ExpectedModelDigest != "file-digest" || calls[0].OutputLanguage != "zh-CN" {
 		t.Fatal(body, calls)
 	}
+	for _, test := range []struct {
+		err    error
+		status int
+		code   string
+	}{
+		{engine.ErrNotFound, 404, "not_found"},
+		{&engine.EngineError{StatusCode: 409, Code: "content_hash_mismatch", Message: "file content changed during extraction", Err: engine.ErrConflict}, 409, "content_hash_mismatch"},
+	} {
+		stub.extract = func(engine.ExtractRequest) (engine.ExtractResult, error) {
+			return engine.ExtractResult{}, test.err
+		}
+		fileRouteError(t, manage(t, s, "POST", "/api/projects/p/files/doc/extract", `{"expected_content_hash":"hash"}`, test.status), test.code)
+	}
+
 }
 
 func TestProjectFilesBindingHeldThroughPublish(t *testing.T) {
@@ -300,7 +323,6 @@ func TestProjectFilesBindingHeldThroughPublish(t *testing.T) {
 			t.Error("registry lock released before publication")
 		}
 		published()
-		// A native scan may still be embedding when the registry becomes available.
 		deadline := time.Now().Add(2 * time.Second)
 		for !s.registryMu.TryLock() {
 			if time.Now().After(deadline) {
@@ -311,6 +333,29 @@ func TestProjectFilesBindingHeldThroughPublish(t *testing.T) {
 		}
 		s.registryMu.Unlock()
 		return engine.FileSyncResult{OK: true, Phase: "completed"}, nil
+	}
+	manage(t, s, "POST", "/api/projects/p/files/sync", "", 200)
+}
+
+func TestProjectFilesBindingLockCancellation(t *testing.T) {
+	stub := &projectFilesStub{MemoryEngine: newFakeEngine()}
+	s, _, _ := testServer(t, func(c *Config) { c.Engine = stub })
+	stub.sync = func(ctx context.Context, req engine.FileSyncRequest) (engine.FileSyncResult, error) {
+		s.registryMu.Lock()
+		defer s.registryMu.Unlock()
+		verifyCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- req.VerifyBinding(verifyCtx) }()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("verification error = %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Error("cancelled verifier is still waiting for registry lock")
+		}
+		return engine.FileSyncResult{OK: true, Phase: "cancelled"}, nil
 	}
 	manage(t, s, "POST", "/api/projects/p/files/sync", "", 200)
 }

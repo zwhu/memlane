@@ -3,13 +3,14 @@ package native
 import (
 	"context"
 	"database/sql"
-	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/zwhu/memlane/core/engine"
 )
@@ -199,6 +200,7 @@ func TestFileSyncRenameUpdateAndIndexRevocation(t *testing.T) {
 	if first.EmbeddingEgress != "local" {
 		t.Fatal(first)
 	}
+	waitForFileVectorState(t, e, req, "indexed")
 	files := listScannedFiles(t, e, req)
 	a, b := files[0], files[1]
 	original := rawFTSIDs(t, e, "stalevectorword")
@@ -223,10 +225,12 @@ func TestFileSyncRenameUpdateAndIndexRevocation(t *testing.T) {
 		return n
 	}
 	must(t, os.Rename(filepath.Join(root, "a.md"), filepath.Join(root, "z.md")))
+	newMtime := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	must(t, os.Chtimes(filepath.Join(root, "z.md"), newMtime, newMtime))
 	rename := runFileScan(t, e, req, FileScanCompleted)
 	moved := listScannedFiles(t, e, req)[1]
 	if rename.AddedCount+rename.UpdatedCount+rename.DeletedCount != 0 || moved.DocumentID != a.DocumentID || moved.SourcePath != "z.md" ||
-		moved.ExtractState != "extracted" || !slices.Equal(rawFTSIDs(t, e, "stalevectorword"), original) ||
+		moved.EffectiveDate != "2026-12-02" || moved.ExtractState != "extracted" || !slices.Equal(rawFTSIDs(t, e, "stalevectorword"), original) ||
 		count("SELECT count(*) FROM edge_sources WHERE document_id=? AND content_hash=?", a.DocumentID, a.ContentHash) != 2 {
 		t.Fatal(rename, moved)
 	}
@@ -325,39 +329,38 @@ func TestFileSyncListAndRecovery(t *testing.T) {
 func TestFileSyncExclusiveAndClose(t *testing.T) {
 	e := openTest(t, nil)
 	req := fileScanRequest(t)
-	started, release := make(chan struct{}), make(chan struct{})
+	writeScannedFile(t, req.CanonicalPath, "new.txt", "never published")
+	started := make(chan struct{})
 	req.VerifyBinding = func(ctx context.Context) error {
 		close(started)
-		select {
-		case <-release:
-			return nil
-		case <-ctx.Done():
-			return ctx.Err()
-		}
+		<-ctx.Done()
+		return ctx.Err()
 	}
-	done := make(chan error, 1)
+	done := make(chan engine.FileSyncResult, 1)
+	failures := make(chan error, 1)
 	go func() {
-		_, err := e.SyncFiles(t.Context(), req)
-		done <- err
+		result, err := e.SyncFiles(t.Context(), req)
+		failures <- err
+		done <- result
 	}()
 	within(t, started)
-	defer close(release)
 	_, err := e.SyncFiles(t.Context(), req)
-	var conflict *engine.EngineError
-	if !errors.As(err, &conflict) || conflict.Code != "file_sync_already_active" {
-		t.Fatal(err)
-	}
+	assertEngineCode(t, err, "file_sync_already_active")
 	closeDone := make(chan error, 1)
 	go func() { closeDone <- e.Close() }()
-	within(t, e.bgCtx.Done())
-	select {
-	case err := <-closeDone:
-		t.Fatalf("Close returned while a scan was active: %v", err)
-	default:
-	}
-	release <- struct{}{}
-	must(t, within(t, done))
+	res := within(t, done)
+	must(t, within(t, failures))
 	must(t, within(t, closeDone))
+	if res.Phase != "cancelled" || res.ScannedCount != 1 || res.AddedCount != 0 {
+		t.Fatal(res)
+	}
+	reopened := openSlice2(t, Config{DBPath: filepath.Join(e.path, NativeDBFilename)})
+	list, err := reopened.ListFiles(t.Context(), engine.FileListRequest{Scope: req.Scope})
+	must(t, err)
+	if len(list.Items) != 0 || list.LatestScan == nil || list.LatestScan.ScanID != res.ScanID ||
+		list.LatestScan.Phase != "cancelled" || list.LatestScan.FinishedAt == "" {
+		t.Fatal(list)
+	}
 }
 
 func TestFileSyncAmbiguousRenameAndUnavailableEmbedding(t *testing.T) {
@@ -370,6 +373,7 @@ func TestFileSyncAmbiguousRenameAndUnavailableEmbedding(t *testing.T) {
 		writeScannedFile(t, root, name, "duplicateword")
 	}
 	runFileScan(t, e, req, FileScanCompleted)
+	waitForFileVectorState(t, e, req, "embed_unavailable")
 	before := listScannedFiles(t, e, req)
 	if len(before) != 2 || before[0].VectorState != "embed_unavailable" ||
 		before[1].VectorState != "embed_unavailable" || len(rawFTSIDs(t, e, "duplicateword")) != 2 {
@@ -386,5 +390,197 @@ func TestFileSyncAmbiguousRenameAndUnavailableEmbedding(t *testing.T) {
 		if f.DocumentID == before[0].DocumentID || f.DocumentID == before[1].DocumentID {
 			t.Fatal("ambiguous hash incorrectly reused a document ID", f)
 		}
+	}
+}
+
+func waitForFileVectorState(t *testing.T, e *Engine, req engine.FileSyncRequest, state string) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		items := listScannedFiles(t, e, req)
+		if len(items) != 0 && !slices.ContainsFunc(items, func(item engine.FileEntry) bool { return item.VectorState != state }) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected vector state %s, got %+v", state, items)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestFileSyncCandidateBudget(t *testing.T) {
+	e := openTest(t, nil)
+	req := fileScanRequest(t)
+	writeScannedFile(t, req.CanonicalPath, "old.txt", "retained")
+	runFileScan(t, e, req, FileScanCompleted)
+	must(t, os.Remove(filepath.Join(req.CanonicalPath, "old.txt")))
+	for _, name := range []string{"a.txt", "b.txt", "c.txt", "d.txt", "e.txt", "f.txt"} {
+		writeScannedFile(t, req.CanonicalPath, name, "\x00\xff")
+	}
+	writeScannedFile(t, req.CanonicalPath, "z.txt", "beyond budget")
+	req.MaxFiles = 3
+	out := runFileScan(t, e, req, FileScanPartialError)
+	files := listScannedFiles(t, e, req)
+	if !slices.Contains(out.ErrorDirs, "budget_max_files_exceeded") || out.ScannedCount != 0 ||
+		out.SkippedCount != 3 || out.DeletedCount != 0 || len(files) != 1 || files[0].SourcePath != "old.txt" {
+		t.Fatal(out, files)
+	}
+	req.MaxFiles, req.MaxFileBytes, req.MaxTotalBytes, req.Timeout = 99999, 99<<20, 999<<20, time.Hour
+	clampFileSyncBudgets(&req)
+	if req.MaxFiles != 5000 || req.MaxFileBytes != 1<<20 || req.MaxTotalBytes != 128<<20 || req.Timeout != 30*time.Second {
+		t.Fatal(req.MaxFiles, req.MaxFileBytes, req.MaxTotalBytes, req.Timeout)
+	}
+}
+
+type scanMutationReader struct {
+	io.Reader
+	mutate func()
+}
+
+func (r *scanMutationReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if r.mutate != nil {
+		r.mutate()
+		r.mutate = nil
+	}
+	return n, err
+}
+
+func TestFileSyncRejectsReadRace(t *testing.T) {
+	for _, operation := range []string{"rewrite", "replace"} {
+		t.Run(operation, func(t *testing.T) {
+			e := openTest(t, nil)
+			req := fileScanRequest(t)
+			writeScannedFile(t, req.CanonicalPath, "old.txt", "keep me")
+			runFileScan(t, e, req, FileScanCompleted)
+			must(t, os.Remove(filepath.Join(req.CanonicalPath, "old.txt")))
+			writeScannedFile(t, req.CanonicalPath, "race.txt", "original")
+
+			root, err := os.OpenRoot(req.CanonicalPath)
+			must(t, err)
+			defer root.Close()
+			out := engine.FileSyncResult{DatasetID: req.Scope.DatasetID, RootID: req.RootID}
+			walk := fileWalk{ctx: t.Context(), req: req, out: &out}
+			clampFileSyncBudgets(&walk.req)
+			walk.readFile = func(root *os.Root, rel string, expected os.FileInfo, limit int64) ([]byte, error) {
+				f, err := root.Open(rel)
+				if err != nil {
+					return nil, err
+				}
+				defer f.Close()
+				r := &scanMutationReader{Reader: f, mutate: func() {
+					if operation == "replace" {
+						must(t, root.Rename(rel, "moved"))
+					}
+					writeScannedFile(t, req.CanonicalPath, rel, "modified size")
+				}}
+				return readVerifiedScanFile(root, rel, f, r, expected, limit)
+			}
+			walk.directory(root, ".")
+			if !slices.Equal(out.ErrorDirs, []string{"race.txt"}) || len(walk.files) != 0 || out.ScannedCount != 0 {
+				t.Fatal(out, walk.files)
+			}
+			out.Phase = string(FileScanPartialError)
+			write(t, e, func(tx *sql.Tx) error {
+				return e.commitFileScan(t.Context(), tx, walk.files, &out, new(bool))
+			})
+			if entries := listScannedFiles(t, e, req); len(entries) != 1 || entries[0].SourcePath != "old.txt" || out.DeletedCount != 0 {
+				t.Fatal(out, entries)
+			}
+		})
+	}
+}
+
+func TestFileSyncReusesLegacyRoot(t *testing.T) {
+	e := openTest(t, nil)
+	req := fileScanRequest(t)
+	writeScannedFile(t, req.CanonicalPath, "guide.txt", "store uses sqlite")
+	first := runFileScan(t, e, req, FileScanCompleted)
+	original := listScannedFiles(t, e, req)[0]
+	write(t, e, func(tx *sql.Tx) error {
+		return UpsertEntitiesAndEdgesTx(t.Context(), tx, req.Scope.DatasetID, original.DocumentID, original.ContentHash,
+			[]EntityInput{{Name: "Store", Type: "Module"}, {Name: "SQLite", Type: "Component"}},
+			[]EdgeInput{{Source: 0, Target: 1, Relationship: "uses", FactText: "store uses sqlite"}})
+	})
+	reattached := req
+	reattached.RootID, reattached.BindingVersion = "dataset-derived-root", 2
+	second := runFileScan(t, e, reattached, FileScanCompleted)
+	after := listScannedFiles(t, e, req)[0]
+	resolved, err := e.LookupFileRootID(t.Context(), req.Scope, req.CanonicalPath)
+	must(t, err)
+	var runs, sources, version int
+	db := e.store.Reader()
+	must(t, db.QueryRow("SELECT count(*) FROM file_scan_runs WHERE root_id=?", req.RootID).Scan(&runs))
+	must(t, db.QueryRow("SELECT count(*) FROM edge_sources WHERE document_id=?", original.DocumentID).Scan(&sources))
+	must(t, db.QueryRow("SELECT binding_version FROM project_content_roots WHERE root_id=?", req.RootID).Scan(&version))
+	if first.RootID != second.RootID || second.Generation != first.Generation+1 || after.DocumentID != original.DocumentID ||
+		runs != 2 || sources != 1 || version != 2 || resolved != req.RootID {
+		t.Fatal(first, second, after, runs, sources, version)
+	}
+}
+
+func TestFileSyncReadyBackfillRestarts(t *testing.T) {
+	good := embedded("resume", 4)
+	blocked := embedded("resume", 4)
+	started, release := make(chan struct{}), make(chan struct{})
+	blocked.call = func(text []string) ([][]float32, error) {
+		if slices.Contains(text, "deferredword") {
+			close(started)
+			<-release
+			return nil, ErrEmbedderUnavailable
+		}
+		return good.Embed(t.Context(), text)
+	}
+	e := openTest(t, blocked)
+	req := fileScanRequest(t)
+	writeScannedFile(t, req.CanonicalPath, "a.txt", "already indexed")
+	runFileScan(t, e, req, FileScanCompleted)
+	waitForFileVectorState(t, e, req, "indexed")
+	writeScannedFile(t, req.CanonicalPath, "b.txt", "deferredword")
+	writeScannedFile(t, req.CanonicalPath, "c.txt", strings.Repeat("nextbatch ", maxChunkRunes*64/10))
+	done := make(chan error, 1)
+	go func() {
+		_, err := e.SyncFiles(t.Context(), req)
+		done <- err
+	}()
+	within(t, started)
+	select {
+	case err := <-done:
+		close(release)
+		must(t, err)
+	case <-time.After(time.Second):
+		close(release)
+		t.Fatal("file sync blocked on embedding")
+	}
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		items := listScannedFiles(t, e, req)
+		if len(items) == 3 && items[0].VectorState == "indexed" && items[1].VectorState == "embed_unavailable" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal(items)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	var pending int
+	must(t, e.store.Reader().QueryRow("SELECT count(*) FROM chunks WHERE dataset_id=? AND vector_state='pending'", req.Scope.DatasetID).Scan(&pending))
+	if pending == 0 {
+		t.Fatal("expected the next embedding batch to remain pending")
+	}
+	var space string
+	must(t, e.store.Reader().QueryRow("SELECT active_space_id FROM dataset_embedding_state WHERE dataset_id=? AND backfill_state='ready'", req.Scope.DatasetID).Scan(&space))
+	must(t, e.Close())
+	reopened := openSlice2(t, Config{DBPath: filepath.Join(e.path, NativeDBFilename), Embedder: good})
+	waitForFileVectorState(t, reopened, req, "indexed")
+	var after string
+	must(t, reopened.store.Reader().QueryRow("SELECT active_space_id FROM dataset_embedding_state WHERE dataset_id=? AND backfill_state='ready'", req.Scope.DatasetID).Scan(&after))
+	hits := rawFTSIDs(t, reopened, "deferredword")
+	var neighbors []int64
+	read(t, reopened, func(tx *sql.Tx) error {
+		var err error
+		neighbors, err = knn(t.Context(), tx, req.Scope.DatasetID, []float32{1, 0, 0, 0}, 100, "")
+		return err
+	})
+	if after != space || len(hits) != 1 || !slices.Contains(neighbors, hits[0]) {
+		t.Fatal(space, after, hits)
 	}
 }

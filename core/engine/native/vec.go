@@ -181,6 +181,10 @@ func (e *Engine) startBackfills(ctx context.Context) error {
  OR (s.backfill_state='degraded_fts' AND s.building_space_id IS NOT NULL)
  OR (s.backfill_state='ready' AND s.building_space_id IS NULL
      AND (a.provider<>? OR a.model<>? OR (? > 0 AND a.dims<>?)))
+ OR (s.backfill_state='ready' AND s.active_space_id IS NOT NULL
+ AND EXISTS(SELECT 1 FROM chunks WHERE dataset_id=d.id AND `+activeChunkSQL+`
+ AND NOT EXISTS(SELECT 1 FROM chunk_embeddings ce WHERE ce.space_id=s.active_space_id
+ AND ce.chunk_id=chunks.id AND ce.content_hash=chunks.content_hash)))
  OR (s.active_space_id IS NULL
  AND coalesce(s.backfill_state,'idle') IN ('idle','degraded_fts')
  AND EXISTS(SELECT 1 FROM chunks WHERE dataset_id=d.id AND `+activeChunkSQL+"))", info.Provider, info.Model, info.Dims, info.Dims)

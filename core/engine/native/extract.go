@@ -173,6 +173,9 @@ func (e *Engine) Extract(ctx context.Context, req engine.ExtractRequest) (out en
 	}
 	err = e.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
 		if err := requireDataset(ctx, tx, ds); err != nil {
+			if req.Mode == engine.ExtractModeDocuments && len(req.DocIDs) > 0 && errors.Is(err, engine.ErrDatasetNotProvisioned) {
+				return engine.ErrNotFound
+			}
 			return err
 		}
 		_, err := tx.ExecContext(ctx, `INSERT INTO extract_attempts(attempt_id,dataset_id,mode,input_digest,claimed_ids_json,phase,model_digest,started_at)
@@ -253,6 +256,17 @@ func (e *Engine) Extract(ctx context.Context, req engine.ExtractRequest) (out en
 			}
 		}
 		for _, doc := range docs {
+			var currentHash string
+			err := tx.QueryRowContext(ctx, `SELECT content_hash FROM documents WHERE dataset_id=? AND id=? AND lifecycle_state='active'`, ds, doc.id).Scan(&currentHash)
+			if isMissing(err) {
+				return engine.ErrNotFound
+			}
+			if err != nil {
+				return err
+			}
+			if currentHash != doc.hash {
+				return &engine.EngineError{StatusCode: 409, Code: "content_hash_mismatch", Message: "file content changed during extraction", Err: engine.ErrConflict}
+			}
 			for _, result := range doc.graphs {
 				if err := storeGraph(ctx, tx, ds, doc.id, doc.hash, doc.date, result, 0); err != nil {
 					return err
@@ -892,6 +906,13 @@ func (e *Engine) extractDocuments(ctx context.Context, req engine.ExtractRequest
 	})
 	if err != nil {
 		return nil, err
+	}
+	requested := make(map[string]struct{}, len(req.DocIDs))
+	for _, id := range req.DocIDs {
+		requested[id] = struct{}{}
+	}
+	if len(docs) != len(requested) {
+		return nil, engine.ErrNotFound
 	}
 	glossary, err := e.glossaryText(ctx, ds)
 	if err != nil {

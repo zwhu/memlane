@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -74,38 +73,33 @@ func (e *Engine) SyncFiles(ctx context.Context, req engine.FileSyncRequest) (eng
 	if err != nil || (resolved != req.CanonicalPath && !systemFileAlias(req.CanonicalPath, resolved)) {
 		return out, engine.ErrPathDenied
 	}
-	info, err := os.Lstat(req.CanonicalPath)
-	if err != nil || !info.IsDir() {
+	check, err := os.OpenFile(req.CanonicalPath, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY, 0)
+	if err != nil {
 		return out, engine.ErrPathDenied
 	}
-	end, err := e.beginFileScan([2]string{ds, req.RootID})
+	defer check.Close()
+	info, err := check.Stat()
+	if err != nil {
+		return out, engine.ErrPathDenied
+	}
+	end, err := e.beginFileScan([2]string{ds, req.CanonicalPath})
 	if err != nil {
 		return out, err
 	}
 	defer end()
+	// The directory suffix prevents a replacement FIFO from blocking OpenRoot.
 	root, err := os.OpenRoot(req.CanonicalPath + string(filepath.Separator) + ".")
 	if err != nil {
 		return out, engine.ErrPathDenied
 	}
 	defer root.Close()
 	opened, err := root.Stat(".")
-	if err != nil || !os.SameFile(info, opened) {
+	if err != nil || !os.SameFile(info, opened) || verifyScanRoot(req.CanonicalPath, opened) != nil {
 		return out, engine.ErrPathDenied
 	}
 
-	if req.MaxFiles <= 0 {
-		req.MaxFiles = DefaultFileSyncMaxFiles
-	}
-	if req.MaxFileBytes <= 0 {
-		req.MaxFileBytes = DefaultFileSyncMaxFile
-	}
-	if req.MaxTotalBytes <= 0 {
-		req.MaxTotalBytes = DefaultFileSyncMaxTotal
-	}
-	if req.Timeout <= 0 {
-		req.Timeout = DefaultFileSyncTimeout
-	}
-	workCtx, cancel := context.WithCancel(ctx)
+	clampFileSyncBudgets(&req)
+	workCtx, cancel := context.WithTimeout(ctx, req.Timeout)
 	defer cancel()
 	stop := context.AfterFunc(e.bgCtx, cancel)
 	defer stop()
@@ -118,109 +112,99 @@ func (e *Engine) SyncFiles(ctx context.Context, req engine.FileSyncRequest) (eng
 		out.EmbeddingEgress = string(e.embedder.Info().Egress)
 	}
 	// Even a pre-cancelled caller receives a terminal scan receipt.
-	startCtx, cancelStart := context.WithTimeout(context.WithoutCancel(ctx), DefaultFileSyncTimeout)
+	startCtx, cancelStart := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	err = e.store.WithWriteTx(startCtx, func(tx *sql.Tx) error { return startFileScan(startCtx, tx, req, &out) })
 	cancelStart()
 	if err != nil {
 		return engine.FileSyncResult{}, err
 	}
 
-	scanCtx, cancelScan := context.WithTimeout(workCtx, req.Timeout)
-	defer cancelScan()
+	req.RootID = out.RootID
 	var previous map[string]indexedFile
-	err = e.store.WithReadTx(scanCtx, func(tx *sql.Tx) error {
+	err = e.store.WithReadTx(workCtx, func(tx *sql.Tx) error {
 		var err error
-		previous, err = activeFiles(scanCtx, tx, ds, req.RootID)
+		previous, err = activeFiles(workCtx, tx, ds, req.RootID)
 		return err
 	})
-	walk := fileWalk{ctx: scanCtx, req: req, out: &out, previous: previous}
+	walk := fileWalk{ctx: workCtx, req: req, out: &out, previous: previous, readFile: readScanFile}
 	if err == nil {
 		walk.directory(root, ".")
-	} else if scanCtx.Err() == nil {
+	} else if workCtx.Err() == nil {
 		out.ErrorDirs = append(out.ErrorDirs, ".")
 	}
-	// A successful verifier can retain its registry lock until this context
-	// ends. End it immediately after publication and before embedding.
-	verifyCtx, releaseBinding := context.WithCancel(context.WithoutCancel(ctx))
-	defer releaseBinding()
-	bindingErr := verifyScanRoot(req.CanonicalPath, opened)
+
+	finish := func(phase FileScanPhase) error {
+		out.Phase, out.FinishedAt = string(phase), nowText()
+		finishCtx, cancelFinish := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancelFinish()
+		return e.store.WithWriteTx(finishCtx, func(tx *sql.Tx) error { return finishFileScan(finishCtx, tx, out) })
+	}
+	cancelled := func() (engine.FileSyncResult, error) {
+		err := finish(FileScanCancelled)
+		out.OK = err == nil
+		return out, err
+	}
+	bindingErr := workCtx.Err()
+	if bindingErr == nil {
+		bindingErr = verifyScanRoot(req.CanonicalPath, opened)
+	}
 	if bindingErr == nil && req.VerifyBinding != nil {
-		bindingErr = req.VerifyBinding(verifyCtx)
+		bindingErr = req.VerifyBinding(workCtx)
 		if bindingErr == nil {
 			bindingErr = verifyScanRoot(req.CanonicalPath, opened)
 		}
 	}
-	finishCtx, cancelFinish := context.WithTimeout(context.WithoutCancel(ctx), DefaultFileSyncTimeout)
-	defer cancelFinish()
+	if workCtx.Err() != nil {
+		return cancelled()
+	}
 	if bindingErr != nil {
-		out.Phase, out.FinishedAt = string(FileScanAbortedUnbind), nowText()
-		err := e.store.WithWriteTx(finishCtx, func(tx *sql.Tx) error { return finishFileScan(finishCtx, tx, out) })
+		err := finish(FileScanAbortedUnbind)
 		return out, errors.Join(engine.ErrConflict, err)
 	}
 
-	// The write snapshot accounts for concurrent catalog deletions during the walk.
-	// A complete diff must roll back if the scan is cancelled while committing.
 	base := out
-	var chunks []ChunkRecord
-	var observed datasetSpace
-	commit := func(txCtx context.Context, phase FileScanPhase) error {
-		out = base
-		chunks = nil
-		out.Phase = string(phase)
-		return e.store.WithWriteTx(txCtx, func(tx *sql.Tx) error {
-			if err := e.commitFileScan(txCtx, tx, walk.files, &out, &chunks); err != nil {
-				return err
-			}
-			if e.embedder != nil && len(chunks) != 0 {
-				var err error
-				observed, err = readDatasetSpace(txCtx, tx, ds)
-				if err != nil {
-					return err
-				}
-			}
-			out.FinishedAt = nowText()
-			return finishFileScan(txCtx, tx, out)
-		})
+	out.Phase = string(FileScanCompleted)
+	if len(out.ErrorDirs) > 0 {
+		out.Phase = string(FileScanPartialError)
 	}
-	switch {
-	case scanCtx.Err() != nil:
-		err = commit(finishCtx, FileScanCancelled)
-	case len(out.ErrorDirs) > 0:
-		err = commit(scanCtx, FileScanPartialError)
-	default:
-		err = commit(scanCtx, FileScanCompleted)
-	}
-	if err != nil && scanCtx.Err() != nil && out.Phase != string(FileScanCancelled) {
-		err = commit(finishCtx, FileScanCancelled)
-	}
+	insertedChunks := false
+	err = e.store.WithWriteTx(workCtx, func(tx *sql.Tx) error {
+		if err := e.commitFileScan(workCtx, tx, walk.files, &out, &insertedChunks); err != nil {
+			return err
+		}
+		out.FinishedAt = nowText()
+		return finishFileScan(workCtx, tx, out)
+	})
 	if err != nil {
 		out = base
-		out.Phase, out.FinishedAt = string(FileScanPartialError), nowText()
-		out.ErrorDirs = append(out.ErrorDirs, "commit_failed")
-		cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(ctx), DefaultFileSyncTimeout)
-		defer cancelCleanup()
-		return out, errors.Join(err, e.store.WithWriteTx(cleanupCtx, func(tx *sql.Tx) error {
-			return finishFileScan(cleanupCtx, tx, out)
-		}))
-	}
-	releaseBinding()
-	out.OK = true
-	if e.embedder != nil {
-		for batch := range slices.Chunk(chunks, 64) {
-			if scanCtx.Err() != nil {
-				e.scheduleBackfill(ds)
-				break
-			}
-			if err := e.encodeCommittedChunks(scanCtx, batch, e.embedder.Info(), observed); err != nil {
-				if scanCtx.Err() != nil {
-					e.scheduleBackfill(ds)
-					break
-				}
-				return out, err
-			}
+		if workCtx.Err() != nil {
+			return cancelled()
 		}
+		out.ErrorDirs = append(out.ErrorDirs, "commit_failed")
+		err = errors.Join(err, finish(FileScanPartialError))
+		return out, err
+	}
+	cancel()
+	out.OK = true
+	if e.embedder != nil && insertedChunks {
+		e.scheduleBackfill(ds)
 	}
 	return out, nil
+}
+
+func clampFileSyncBudgets(req *engine.FileSyncRequest) {
+	if req.MaxFiles <= 0 || req.MaxFiles > DefaultFileSyncMaxFiles {
+		req.MaxFiles = DefaultFileSyncMaxFiles
+	}
+	if req.MaxFileBytes <= 0 || req.MaxFileBytes > DefaultFileSyncMaxFile {
+		req.MaxFileBytes = DefaultFileSyncMaxFile
+	}
+	if req.MaxTotalBytes <= 0 || req.MaxTotalBytes > DefaultFileSyncMaxTotal {
+		req.MaxTotalBytes = DefaultFileSyncMaxTotal
+	}
+	if req.Timeout <= 0 || req.Timeout > DefaultFileSyncTimeout {
+		req.Timeout = DefaultFileSyncTimeout
+	}
 }
 
 func systemFileAlias(path, resolved string) bool {
@@ -249,19 +233,19 @@ func startFileScan(ctx context.Context, tx *sql.Tx, req engine.FileSyncRequest, 
 	if _, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO datasets(id,name,kind,protected,created_at) VALUES(?,?,'project',0,?)", ds, ds, out.StartedAt); err != nil {
 		return err
 	}
-	result, err := tx.ExecContext(ctx, `INSERT INTO project_content_roots(root_id,dataset_id,canonical_path,binding_version,state,updated_at)
-		VALUES(?,?,?,?,'active',?) ON CONFLICT(root_id) DO UPDATE SET binding_version=excluded.binding_version,state='active',updated_at=excluded.updated_at
-		WHERE project_content_roots.dataset_id=excluded.dataset_id AND project_content_roots.canonical_path=excluded.canonical_path`,
-		req.RootID, ds, req.CanonicalPath, req.BindingVersion, out.StartedAt)
+	err := tx.QueryRowContext(ctx, `INSERT INTO project_content_roots(root_id,dataset_id,canonical_path,binding_version,state,updated_at)
+		VALUES(?,?,?,?,'active',?) ON CONFLICT(dataset_id,canonical_path) DO UPDATE SET binding_version=excluded.binding_version,state='active',updated_at=excluded.updated_at
+		ON CONFLICT(root_id) DO NOTHING RETURNING root_id`,
+		req.RootID, ds, req.CanonicalPath, req.BindingVersion, out.StartedAt).Scan(&out.RootID)
+	if isMissing(err) {
+		return engine.ErrConflict
+	}
 	if err != nil {
 		return err
 	}
-	if count, err := result.RowsAffected(); err != nil || count != 1 {
-		return errors.Join(engine.ErrConflict, err)
-	}
 	return tx.QueryRowContext(ctx, `INSERT INTO file_scan_runs(scan_id,dataset_id,root_id,generation,phase,started_at)
 		SELECT ?,?,?,COALESCE(MAX(generation),0)+1,'running',? FROM file_scan_runs WHERE dataset_id=? AND root_id=? RETURNING generation`,
-		out.ScanID, ds, req.RootID, out.StartedAt, ds, req.RootID).Scan(&out.Generation)
+		out.ScanID, ds, out.RootID, out.StartedAt, ds, out.RootID).Scan(&out.Generation)
 }
 
 func finishFileScan(ctx context.Context, tx *sql.Tx, out engine.FileSyncResult) error {
@@ -269,9 +253,16 @@ func finishFileScan(ctx context.Context, tx *sql.Tx, out engine.FileSyncResult) 
 	if dirs == nil {
 		dirs = []string{}
 	}
-	result, err := tx.ExecContext(ctx, `UPDATE file_scan_runs SET phase=?,scanned_count=?,added_count=?,updated_count=?,deleted_count=?,skipped_count=?,error_dirs_json=?,finished_at=?
+	var result sql.Result
+	var err error
+	if out.Phase == string(FileScanCancelled) {
+		result, err = tx.ExecContext(ctx, `UPDATE file_scan_runs SET phase='cancelled',scanned_count=?,skipped_count=?,error_dirs_json=?,finished_at=?
+		WHERE scan_id=? AND phase='running'`, out.ScannedCount, out.SkippedCount, jsonList(dirs), out.FinishedAt, out.ScanID)
+	} else {
+		result, err = tx.ExecContext(ctx, `UPDATE file_scan_runs SET phase=?,scanned_count=?,added_count=?,updated_count=?,deleted_count=?,skipped_count=?,error_dirs_json=?,finished_at=?
 		WHERE scan_id=? AND phase='running'`, out.Phase, out.ScannedCount, out.AddedCount, out.UpdatedCount, out.DeletedCount,
-		out.SkippedCount, jsonList(dirs), out.FinishedAt, out.ScanID)
+			out.SkippedCount, jsonList(dirs), out.FinishedAt, out.ScanID)
+	}
 	if err != nil {
 		return err
 	}
@@ -301,20 +292,22 @@ func activeFiles(ctx context.Context, tx *sql.Tx, ds, rootID string) (map[string
 }
 
 type fileWalk struct {
-	ctx      context.Context
-	req      engine.FileSyncRequest
-	out      *engine.FileSyncResult
-	previous map[string]indexedFile
-	files    []scannedFile
-	bytes    int64
-	stopped  bool
+	ctx            context.Context
+	req            engine.FileSyncRequest
+	out            *engine.FileSyncResult
+	previous       map[string]indexedFile
+	files          []scannedFile
+	bytes          int64
+	stopped        bool
+	attemptedFiles int
+	readFile       func(*os.Root, string, os.FileInfo, int64) ([]byte, error)
 }
 
 func (w *fileWalk) directory(root *os.Root, rel string) {
 	if w.stopped || w.ctx.Err() != nil {
 		return
 	}
-	dir, err := root.Open(".")
+	dir, err := root.OpenFile(".", os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY, 0)
 	if err != nil {
 		w.out.ErrorDirs = append(w.out.ErrorDirs, rel)
 		return
@@ -344,7 +337,7 @@ func (w *fileWalk) directory(root *os.Root, rel string) {
 		switch {
 		case info.IsDir():
 			w.subdirectory(root, child, name, info)
-		case info.Mode().IsRegular() && textFile(name) && info.Size() <= w.req.MaxFileBytes:
+		case info.Mode().IsRegular():
 			w.file(root, child, name, info)
 		default:
 			w.out.SkippedCount++
@@ -358,7 +351,17 @@ func (w *fileWalk) subdirectory(parent *os.Root, rel, name string, expected os.F
 		w.out.SkippedCount++
 		return
 	}
-	// The directory suffix also prevents a replacement FIFO from blocking open.
+	check, err := parent.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY, 0)
+	if err != nil {
+		w.out.ErrorDirs = append(w.out.ErrorDirs, rel)
+		return
+	}
+	defer check.Close()
+	checked, err := check.Stat()
+	if err != nil || !os.SameFile(expected, checked) || !sameScanEntry(parent, name, expected) {
+		w.out.ErrorDirs = append(w.out.ErrorDirs, rel)
+		return
+	}
 	root, err := parent.OpenRoot(name + string(filepath.Separator) + ".")
 	if err != nil {
 		w.out.ErrorDirs = append(w.out.ErrorDirs, rel)
@@ -416,8 +419,12 @@ func (w *fileWalk) stopBudget(reason string) {
 }
 
 func (w *fileWalk) file(root *os.Root, rel, name string, info os.FileInfo) {
-	if w.out.ScannedCount >= w.req.MaxFiles {
-		w.stopBudget("budget_max_files_exceeded")
+	w.attemptedFiles++
+	if w.attemptedFiles == w.req.MaxFiles {
+		defer w.stopBudget("budget_max_files_exceeded")
+	}
+	if !textFile(name) || info.Size() > w.req.MaxFileBytes {
+		w.out.SkippedCount++
 		return
 	}
 	remaining := w.req.MaxTotalBytes - w.bytes
@@ -425,7 +432,7 @@ func (w *fileWalk) file(root *os.Root, rel, name string, info os.FileInfo) {
 		w.stopBudget("budget_max_bytes_exceeded")
 		return
 	}
-	raw, err := readScanFile(root, name, info, min(w.req.MaxFileBytes, remaining))
+	raw, err := w.readFile(root, name, info, min(w.req.MaxFileBytes, remaining))
 	if err != nil {
 		w.out.ErrorDirs = append(w.out.ErrorDirs, rel)
 		return
@@ -455,16 +462,32 @@ func (w *fileWalk) file(root *os.Root, rel, name string, info os.FileInfo) {
 }
 
 func readScanFile(root *os.Root, rel string, expected os.FileInfo, limit int64) ([]byte, error) {
-	f, err := root.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	f, err := root.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || !os.SameFile(info, expected) || !sameScanEntry(root, rel, expected) {
+	return readVerifiedScanFile(root, rel, f, f, expected, limit)
+}
+
+func readVerifiedScanFile(root *os.Root, rel string, f *os.File, reader io.Reader, expected os.FileInfo, limit int64) ([]byte, error) {
+	preStat, err := f.Stat()
+	if err != nil || !preStat.Mode().IsRegular() || !os.SameFile(expected, preStat) || !sameScanEntry(root, rel, expected) ||
+		preStat.Size() != expected.Size() || !preStat.ModTime().Equal(expected.ModTime()) {
 		return nil, engine.ErrPathDenied
 	}
-	return io.ReadAll(io.LimitReader(f, min(limit, math.MaxInt64-1)+1))
+	raw, err := io.ReadAll(io.LimitReader(reader, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	postStat, statErr := f.Stat()
+	lstatAfter, pathErr := root.Lstat(rel)
+	if statErr != nil || pathErr != nil || !os.SameFile(preStat, postStat) || !os.SameFile(postStat, lstatAfter) ||
+		postStat.Size() != preStat.Size() || !postStat.ModTime().Equal(preStat.ModTime()) ||
+		lstatAfter.Size() != postStat.Size() || !lstatAfter.ModTime().Equal(postStat.ModTime()) {
+		return nil, engine.ErrPathDenied
+	}
+	return raw, nil
 }
 
 func splitFileChunks(path, body string) []ChunkRecord {
@@ -499,7 +522,7 @@ func splitFileChunks(path, body string) []ChunkRecord {
 	return chunks
 }
 
-func (e *Engine) commitFileScan(ctx context.Context, tx *sql.Tx, files []scannedFile, out *engine.FileSyncResult, chunks *[]ChunkRecord) error {
+func (e *Engine) commitFileScan(ctx context.Context, tx *sql.Tx, files []scannedFile, out *engine.FileSyncResult, insertedChunks *bool) error {
 	ds := out.DatasetID
 	existing, err := activeFiles(ctx, tx, ds, out.RootID)
 	if err != nil {
@@ -513,14 +536,14 @@ func (e *Engine) commitFileScan(ctx context.Context, tx *sql.Tx, files []scanned
 	stamp := nowText()
 	for _, f := range files {
 		if old, ok := renames[f.path]; ok {
-			_, err := tx.ExecContext(ctx, `UPDATE documents SET source_path=?,title=?,source_mtime_ns=?,last_seen_gen=?,metadata_json=?,updated_at=?
-				WHERE dataset_id=? AND id=?`, f.path, filepath.Base(f.path), f.mtime.UnixNano(), out.Generation, fileMetadata(out.RootID, f.path), stamp, ds, old.id)
+			_, err := tx.ExecContext(ctx, `UPDATE documents SET source_path=?,title=?,source_mtime_ns=?,last_seen_gen=?,effective_date=?,effective_date_src='file_mtime',metadata_json=?,updated_at=?
+				WHERE dataset_id=? AND id=?`, f.path, filepath.Base(f.path), f.mtime.UnixNano(), out.Generation, f.mtime.In(e.location).Format(time.DateOnly), fileMetadata(out.RootID, f.path), stamp, ds, old.id)
 			if err != nil {
 				return err
 			}
 			continue
 		}
-		if err := e.commitScannedFile(ctx, tx, existing[f.path], f, stamp, out, chunks); err != nil {
+		if err := e.commitScannedFile(ctx, tx, existing[f.path], f, stamp, out, insertedChunks); err != nil {
 			return err
 		}
 	}
@@ -573,7 +596,7 @@ func fileMetadata(rootID, path string) string {
 	return jsonList(map[string]string{"native_kind": "file", "root_id": rootID, "source_path": path})
 }
 
-func (e *Engine) commitScannedFile(ctx context.Context, tx *sql.Tx, old indexedFile, f scannedFile, stamp string, out *engine.FileSyncResult, chunks *[]ChunkRecord) error {
+func (e *Engine) commitScannedFile(ctx context.Context, tx *sql.Tx, old indexedFile, f scannedFile, stamp string, out *engine.FileSyncResult, insertedChunks *bool) error {
 	ds := out.DatasetID
 	id := old.id
 	mtime := f.mtime.UnixNano()
@@ -622,11 +645,26 @@ func (e *Engine) commitScannedFile(ctx context.Context, tx *sql.Tx, old indexedF
 		if err != nil {
 			return err
 		}
-		if e.embedder != nil {
-			*chunks = append(*chunks, chunk)
-		}
+		*insertedChunks = true
 	}
 	return nil
+}
+
+// LookupFileRootID returns the persisted identity, including roots created
+// before IDs were derived from the dataset and canonical path.
+func (e *Engine) LookupFileRootID(ctx context.Context, scope engine.Scope, canonicalPath string) (string, error) {
+	end, err := e.begin()
+	if err != nil {
+		return "", err
+	}
+	defer end()
+	var id string
+	err = e.store.Reader().QueryRowContext(ctx, `SELECT root_id FROM project_content_roots WHERE dataset_id=? AND canonical_path=?`,
+		scope.DatasetID, canonicalPath).Scan(&id)
+	if isMissing(err) {
+		return "", engine.ErrNotFound
+	}
+	return id, err
 }
 
 func (e *Engine) ListFiles(ctx context.Context, req engine.FileListRequest) (engine.FileListResult, error) {

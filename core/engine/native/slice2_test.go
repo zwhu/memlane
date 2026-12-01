@@ -1230,3 +1230,60 @@ func TestHandoffAppliedReplayWakesConflictRecovery(t *testing.T) {
 		}
 	}
 }
+
+func TestExtractDocumentsRejectsMissingOrChangedInput(t *testing.T) {
+	for _, change := range []string{"missing_at_load", "deleted_during_completion", "modified_during_completion"} {
+		t.Run(change, func(t *testing.T) {
+			started, release := make(chan struct{}), make(chan struct{}, 1)
+			e := openSlice2(t, Config{StorePath: t.TempDir(), Completer: completionFunc(func(ctx context.Context, _ CompletionRequest) (string, error) {
+				close(started)
+				select {
+				case <-release:
+					return "{" + graphJSON("") + "}", nil
+				case <-ctx.Done():
+					return "", ctx.Err()
+				}
+			})})
+			req := fileScanRequest(t)
+			writeScannedFile(t, req.CanonicalPath, "doc.txt", "Store uses SQLite.")
+			runFileScan(t, e, req, FileScanCompleted)
+			doc := listScannedFiles(t, e, req)[0]
+			extract := engine.ExtractRequest{Scope: req.Scope, Mode: engine.ExtractModeDocuments, DocIDs: []string{doc.DocumentID}}
+			if change == "missing_at_load" {
+				extract.DocIDs = append(extract.DocIDs, "missing")
+				_, err := e.Extract(t.Context(), extract)
+				expectError(t, err, engine.ErrNotFound)
+				return
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				_, err := e.Extract(ctx, extract)
+				done <- err
+			}()
+			within(t, started)
+			if change == "deleted_during_completion" {
+				must(t, e.DeleteItem(t.Context(), req.Scope, doc.DocumentID))
+			} else {
+				writeScannedFile(t, req.CanonicalPath, "doc.txt", "New content for Store.")
+				runFileScan(t, e, req, FileScanCompleted)
+			}
+			release <- struct{}{}
+			err := within(t, done)
+			if change == "deleted_during_completion" {
+				expectError(t, err, engine.ErrNotFound)
+			} else {
+				assertEngineCode(t, err, "content_hash_mismatch")
+				if state := listScannedFiles(t, e, req)[0].ExtractState; state == "extracted" {
+					t.Fatal(state)
+				}
+			}
+			var sources int
+			must(t, e.store.Reader().QueryRow("SELECT count(*) FROM edge_sources WHERE document_id=?", doc.DocumentID).Scan(&sources))
+			if sources != 0 {
+				t.Fatal(sources)
+			}
+		})
+	}
+}

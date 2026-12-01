@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/zwhu/memlane/core/domain"
@@ -56,6 +57,44 @@ type Config struct {
 	BridgeTokenFile         string
 }
 
+// registryMutex preserves sync.Locker for registry writers while allowing
+// scan verification to stop waiting when its context expires.
+type registryMutex struct {
+	once sync.Once
+	held chan struct{}
+}
+
+func (m *registryMutex) token() chan struct{} {
+	m.once.Do(func() { m.held = make(chan struct{}, 1) })
+	return m.held
+}
+
+func (m *registryMutex) Lock() { m.token() <- struct{}{} }
+
+func (m *registryMutex) LockContext(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case m.token() <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			m.Unlock()
+			return err
+		}
+		return nil
+	}
+}
+
+func (m *registryMutex) TryLock() bool {
+	select {
+	case m.token() <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (m *registryMutex) Unlock() { <-m.token() }
+
 type Server struct {
 	cfg          Config
 	handler      http.Handler
@@ -68,7 +107,8 @@ type Server struct {
 	since        time.Time
 	mu           sync.Mutex
 	listener     *loopback
-	registryMu   sync.Mutex
+	registryMu   registryMutex
+	bindingGen   atomic.Uint64
 	generationMu sync.Mutex
 	commonMu     sync.Mutex
 	catalogSync  catalogSyncCoordinator

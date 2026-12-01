@@ -34,11 +34,24 @@ func (s *Server) projectFileAccess(w http.ResponseWriter, r *http.Request) (doma
 	return project, syncer, true
 }
 
-func projectFileRootID(projectID, path string) string {
-	return "root-" + digest([]byte(projectID + "|" + path))[:16]
+func projectFileRootID(datasetID, path string) string {
+	return "root-" + digest([]byte(datasetID + "|" + path))[:16]
+}
+
+func lookupProjectFileRoot(ctx context.Context, syncer engine.FileSyncer, ds, path string) (string, error) {
+	if lookup, ok := syncer.(interface {
+		LookupFileRootID(context.Context, engine.Scope, string) (string, error)
+	}); ok {
+		id, err := lookup.LookupFileRootID(ctx, engine.Scope{DatasetID: ds}, path)
+		if !errors.Is(err, engine.ErrNotFound) {
+			return id, err
+		}
+	}
+	return projectFileRootID(ds, path), nil
 }
 
 func (s *Server) syncProjectFiles(w http.ResponseWriter, r *http.Request) {
+	startBindingGen := s.bindingGen.Load()
 	project, syncer, ok := s.projectFileAccess(w, r)
 	if !ok {
 		return
@@ -51,10 +64,20 @@ func (s *Server) syncProjectFiles(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body.Path, body.RootID = strings.TrimSpace(body.Path), strings.TrimSpace(body.RootID)
-	var path string
+	var path, rootID string
+	var err error
 	if body.Path == "" && body.RootID != "" {
 		for _, alias := range project.Aliases {
-			if candidate, ok := resolveAuthorizedRepoPath(strings.TrimSpace(alias), project.Aliases); ok && projectFileRootID(project.ID, candidate) == body.RootID {
+			candidate, ok := resolveAuthorizedRepoPath(strings.TrimSpace(alias), project.Aliases)
+			if !ok {
+				continue
+			}
+			rootID, err = lookupProjectFileRoot(r.Context(), syncer, project.DatasetID, candidate)
+			if err != nil {
+				writeEngineError(w, err)
+				return
+			}
+			if body.RootID == rootID || body.RootID == projectFileRootID(project.DatasetID, candidate) {
 				path = candidate
 				break
 			}
@@ -69,11 +92,15 @@ func (s *Server) syncProjectFiles(w http.ResponseWriter, r *http.Request) {
 			writeError(w, 403, "forbidden", "path must match a registered local project directory")
 			return
 		}
-	}
-	rootID := projectFileRootID(project.ID, path)
-	if body.RootID != "" && body.RootID != rootID {
-		writeError(w, 400, "invalid_argument", "root_id does not match path")
-		return
+		rootID, err = lookupProjectFileRoot(r.Context(), syncer, project.DatasetID, path)
+		if err != nil {
+			writeEngineError(w, err)
+			return
+		}
+		if body.RootID != "" && body.RootID != rootID && body.RootID != projectFileRootID(project.DatasetID, path) {
+			writeError(w, 400, "invalid_argument", "root_id does not match path")
+			return
+		}
 	}
 	key := [2]string{project.DatasetID, rootID}
 	if !s.startProjectFileSync(key) {
@@ -101,7 +128,7 @@ func (s *Server) syncProjectFiles(w http.ResponseWriter, r *http.Request) {
 			Scope: engine.Scope{DatasetID: project.DatasetID}, RootID: rootID, CanonicalPath: path,
 			BindingVersion: int64(project.DesiredRevision),
 			VerifyBinding: func(ctx context.Context) error {
-				return s.verifyProjectFileBinding(ctx, lifetime, project, path)
+				return s.verifyProjectFileBinding(ctx, lifetime, project, path, startBindingGen)
 			},
 		})
 		cancel()
@@ -128,8 +155,10 @@ func (s *Server) syncProjectFiles(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) verifyProjectFileBinding(ctx, lifetime context.Context, project domain.Project, path string) error {
-	s.registryMu.Lock()
+func (s *Server) verifyProjectFileBinding(ctx, lifetime context.Context, project domain.Project, path string, startBindingGen uint64) error {
+	if err := s.registryMu.LockContext(ctx); err != nil {
+		return err
+	}
 	authorized := false
 	defer func() {
 		if !authorized {
@@ -142,7 +171,7 @@ func (s *Server) verifyProjectFileBinding(ctx, lifetime context.Context, project
 	if err != nil {
 		return err
 	}
-	if current.DatasetID != project.DatasetID || current.DesiredRevision != project.DesiredRevision {
+	if s.bindingGen.Load() != startBindingGen || current.DatasetID != project.DatasetID || current.DesiredRevision != project.DesiredRevision {
 		return engine.ErrConflict
 	}
 	for _, alias := range current.Aliases {
@@ -231,9 +260,8 @@ func (s *Server) extractProjectFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	kind, _ := item.Metadata["native_kind"].(string)
-	path, _ := item.Metadata["source_path"].(string)
-	if kind != "file" && (kind != "" || path == "") {
-		writeError(w, 400, "invalid_argument", "document is not a synced file")
+	if kind != "file" {
+		writeError(w, 404, "not_found", "synced file not found")
 		return
 	}
 	if item.ContentHash != body.ExpectedContentHash {
@@ -269,7 +297,12 @@ func (s *Server) extractProjectFile(w http.ResponseWriter, r *http.Request) {
 		ExpectedModelDigest: digest, OutputLanguage: s.cfg.OutputLanguage,
 	})
 	if err != nil {
-		writeEngineError(w, err)
+		var detail *engine.EngineError
+		if errors.As(err, &detail) && detail.Code == "content_hash_mismatch" {
+			writeError(w, 409, detail.Code, detail.Message)
+		} else {
+			writeEngineError(w, err)
+		}
 		return
 	}
 	s.refreshFileCatalog(ctx, project.DatasetID)

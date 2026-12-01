@@ -928,3 +928,143 @@ func TestNativeDaemonAgentBridgeRestartReconcilesHandoff(t *testing.T) {
 		t.Fatalf("handoff replay = %d %s", res.StatusCode, body)
 	}
 }
+
+type nativeFileTestCompleter struct{}
+
+func (nativeFileTestCompleter) Complete(_ context.Context, req native.CompletionRequest) (native.CompletionResponse, error) {
+	if req.SchemaName != "GraphExtraction" {
+		return native.CompletionResponse{}, fmt.Errorf("unexpected completion schema: %s", req.SchemaName)
+	}
+	return native.CompletionResponse{
+		Content:     `{"entities":[{"name":"Store","entity_type":"component","summary":"","aliases":[]},{"name":"SQLite","entity_type":"technology","summary":"","aliases":[]}],"edges":[{"src_name":"Store","src_type":"component","dst_name":"SQLite","dst_type":"technology","rel":"uses","fact_text":"Store uses SQLite."}]}`,
+		ModelDigest: req.ExpectedModelDigest,
+	}, nil
+}
+
+func (nativeFileTestCompleter) Probe(context.Context, engine.ProbeRequest) (engine.ProbeResult, error) {
+	return engine.ProbeResult{}, errors.New("unexpected probe")
+}
+
+func TestNativeProjectFilesExtractAndReattach(t *testing.T) {
+	ctx := t.Context()
+	base := t.TempDir()
+	store, err := domain.OpenStore(filepath.Join(base, "gateway.sqlite3"))
+	require(t, err)
+	t.Cleanup(func() { require(t, store.Close()) })
+	eng, err := native.Open(ctx, native.Config{DBPath: filepath.Join(base, "memory.sqlite3"), Completer: nativeFileTestCompleter{}})
+	require(t, err)
+	t.Cleanup(func() { require(t, eng.Close()) })
+	const agentID, agentToken = "file-test-agent", "native-file-test-agent-token"
+	require(t, store.ConnectAgent(ctx, domain.Agent{ID: agentID, Name: agentID, Kind: "pi"}))
+	profile, err := store.SaveGenerationProfile(ctx, domain.GenerationProfile{
+		ProfileID: "file-test", Revision: 1, Mode: "agent_bridge", BridgeKind: agents.HostTraeX, Model: "test-model",
+	}, "")
+	require(t, err)
+	require(t, store.SetActiveGeneration(ctx, profile.ProfileID, profile.Revision))
+	server, err := gateway.NewServer(gateway.Config{
+		Store: store, Engine: eng, Models: eng, ManagementToken: nativeTestManagement,
+		AgentTokens: map[string]string{agentID: agentToken},
+	})
+	require(t, err)
+	t.Cleanup(func() { require(t, server.Shutdown(context.Background())) })
+	require(t, server.ApplyActiveGeneration(ctx))
+	h := server.Handler()
+	root := t.TempDir()
+	project := nativeHandlerRequest(t, h, "POST", "/api/projects",
+		fmt.Sprintf(`{"id":"files","name":"Files","aliases":[%q]}`, root), 201)
+	ds, ok := project["dataset_id"].(string)
+	if !ok || ds == "" {
+		t.Fatal(project)
+	}
+	access := domain.AccessMaintain
+	require(t, store.SetACLOverride(ctx, domain.ACLOverride{TargetKind: "project", TargetID: "files", AgentID: agentID, Access: &access}))
+
+	ingest := func(body string) string {
+		t.Helper()
+		req := httptest.NewRequest("POST", "/ingest", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+agentToken)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("ingest = %d %s", rec.Code, rec.Body)
+		}
+		var accepted struct {
+			CaptureKey string `json:"capture_key"`
+		}
+		require(t, json.Unmarshal(rec.Body.Bytes(), &accepted))
+		worked, err := server.Inbox().ProcessOnce(ctx)
+		require(t, err)
+		if !worked {
+			t.Fatalf("ingest not processed: %s", rec.Body)
+		}
+		receipt, err := store.GetCaptureReceipt(ctx, accepted.CaptureKey)
+		require(t, err)
+		if receipt.EntryID == "" {
+			t.Fatalf("ingest has no entry ID: %+v", receipt)
+		}
+		return receipt.EntryID
+	}
+	qa := native.RawQADocPrefix + ingest(`{"project_id":"files","kind":"capture_qa","mode":"manual","session_id":"s","content":{"question":"What stores the index?","answer":"SQLite."}}`)
+	ingest(`{"project_id":"files","kind":"document","mode":"manual","content":"Direct source for the test."}`)
+	scope := engine.Scope{DatasetID: ds}
+	items, err := eng.ListItems(ctx, engine.ListRequest{Scope: scope})
+	require(t, err)
+	if len(items.Items) != 1 || items.Items[0].Metadata["native_kind"] != "direct" {
+		t.Fatal(items)
+	}
+	for kind, id := range map[string]string{"qa": qa, "direct": items.Items[0].ID} {
+		item, err := eng.GetItem(ctx, scope, id)
+		require(t, err)
+		if item.Metadata["native_kind"] != kind || item.ContentHash == "" {
+			t.Fatal(item)
+		}
+		result := nativeHandlerRequest(t, h, "POST", "/api/projects/files/files/"+id+"/extract",
+			fmt.Sprintf(`{"expected_content_hash":%q}`, item.ContentHash), 404)
+		if result["error"] != "not_found" {
+			t.Fatal(result)
+		}
+	}
+	canonical, err := filepath.EvalSymlinks(root)
+	require(t, err)
+	legacy, err := eng.SyncFiles(ctx, engine.FileSyncRequest{Scope: scope, RootID: "legacy-root", CanonicalPath: canonical})
+	require(t, err)
+	if legacy.Generation != 1 || legacy.Phase != "completed" {
+		t.Fatal(legacy)
+	}
+	require(t, os.WriteFile(filepath.Join(root, "guide.txt"), []byte("Store uses SQLite."), 0600))
+	first := nativeHandlerRequest(t, h, "POST", "/api/projects/files/files/sync", "", 200)
+	files, err := eng.ListFiles(ctx, engine.FileListRequest{Scope: scope})
+	require(t, err)
+	if len(files.Items) != 1 || first["phase"] != "completed" || first["root_id"] != legacy.RootID || first["generation"] != float64(2) {
+		t.Fatal(files, first)
+	}
+	file := files.Items[0]
+	extractPath := "/api/projects/files/files/" + file.DocumentID + "/extract"
+	mismatch := nativeHandlerRequest(t, h, "POST", extractPath, `{"expected_content_hash":"wrong"}`, 409)
+	got := nativeHandlerRequest(t, h, "POST", extractPath, fmt.Sprintf(`{"expected_content_hash":%q}`, file.ContentHash), 200)
+	if mismatch["error"] != "content_hash_mismatch" || !reflect.DeepEqual(got["touched_doc_ids"], []any{file.DocumentID}) {
+		t.Fatal(mismatch, got)
+	}
+
+	remove := httptest.NewRequest("DELETE", "/api/projects/files", nil)
+	remove.Header.Set("Authorization", "Bearer "+nativeTestManagement)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, remove)
+	if rec.Code != 204 {
+		t.Fatalf("unbind = %d %s", rec.Code, rec.Body)
+	}
+	reattached := nativeHandlerRequest(t, h, "POST", "/api/projects",
+		fmt.Sprintf(`{"id":"reattached","name":"Reattached","dataset_id":%q,"aliases":[%q]}`, ds, root), 201)
+	if reattached["dataset_id"] != ds {
+		t.Fatal(reattached)
+	}
+	second := nativeHandlerRequest(t, h, "POST", "/api/projects/reattached/files/sync",
+		fmt.Sprintf(`{"root_id":%q}`, file.RootID), 200)
+	files, err = eng.ListFiles(ctx, engine.FileListRequest{Scope: scope})
+	require(t, err)
+	if len(files.Items) != 1 || files.Items[0].DocumentID != file.DocumentID || files.Items[0].ExtractState != "extracted" ||
+		second["root_id"] != first["root_id"] || second["generation"] != float64(3) || second["scan_id"] == first["scan_id"] {
+		t.Fatal(first, second, files)
+	}
+}

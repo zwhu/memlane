@@ -383,6 +383,7 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, err)
 		return
 	}
+	s.bindingGen.Add(1)
 	if reconnected && p.DatasetID != "" {
 		if err := s.cfg.Store.ClearRemovedSessionOwners(ctx, p.DatasetID); err != nil {
 			log.Printf("gateway project reconnect clear removed session owners: %s", sanitizeError(err))
@@ -424,6 +425,7 @@ func (s *Server) changeProject(w http.ResponseWriter, r *http.Request, change fu
 		writeDomainError(w, err)
 		return
 	}
+	s.bindingGen.Add(1)
 	s.getProject(w, r)
 }
 
@@ -465,6 +467,7 @@ func (s *Server) toggleCapture(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, err)
 		return
 	}
+	s.bindingGen.Add(1)
 	s.respondProject(w, r, p, 200)
 }
 
@@ -502,6 +505,7 @@ func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, err)
 		return
 	}
+	s.bindingGen.Add(1)
 	w.WriteHeader(204)
 }
 
