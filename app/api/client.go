@@ -41,6 +41,14 @@ func (e *APIError) IsForbidden() bool    { return e.Status == http.StatusForbidd
 func (e *APIError) IsNotFound() bool     { return e.Status == http.StatusNotFound }
 func (e *APIError) IsConflict() bool     { return e.Status == http.StatusConflict }
 func (e *APIError) IsUnavailable() bool  { return e.Status == http.StatusServiceUnavailable }
+func (e *APIError) IsUnsupportedCapability() bool {
+	return e.Status == http.StatusNotImplemented && e.Code == "unsupported_capability"
+}
+
+func IsUnsupportedCapability(err error) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && apiErr.IsUnsupportedCapability()
+}
 
 type Client struct {
 	baseURL          string

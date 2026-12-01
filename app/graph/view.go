@@ -29,7 +29,7 @@ func (g *Controller) toolbar(c *ui.Context, tok *kitui.Tokens) {
 			}
 		})
 		ui.Spacer(c.Key("graph-toolbar-spacer"))
-		if !code && ok && flag(g.HasControl) && g.OnPreviewToolGraph != nil {
+		if !code && ok && flag(g.HasControl) && g.OnPreviewToolGraph != nil && (g.ToolGraphSupported == nil || g.ToolGraphSupported()) {
 			kitui.SmallButton(c, tok, "预览建图范围", nil, func() { g.OnPreviewToolGraph(p.ID) })
 		}
 		if code && ok && !p.CodeEnabled {

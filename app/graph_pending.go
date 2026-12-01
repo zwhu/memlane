@@ -41,7 +41,18 @@ func (a *App) loadGraphPending(p Project) {
 			}
 			s.Busy = false
 			if err != nil {
+				if settings.IsUnsupportedCapabilityError(err) {
+					unsupported := false
+					s.Preview = &settings.ToolGraphPreview{Supported: &unsupported}
+					s.Error = ""
+					return
+				}
 				s.Error = "暂无法核对可建图的工具记录"
+				return
+			}
+			if !preview.IsSupported() {
+				s.Preview = &preview
+				s.Error = ""
 				return
 			}
 			if preview.Sessions < 0 || preview.Steps < 0 {
@@ -56,6 +67,9 @@ func (a *App) loadGraphPending(p Project) {
 func (a *App) graphPendingHint(c *ui.Context, p Project) {
 	s := a.graphPending
 	if s.Project != p.ID || s.Dataset != p.Dataset || s.Identity != a.readingIdentity || s.Revision != a.access.Directory.Revision {
+		return
+	}
+	if s.Preview != nil && !s.Preview.IsSupported() {
 		return
 	}
 	label := s.Error

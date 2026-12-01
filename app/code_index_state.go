@@ -11,7 +11,10 @@ import (
 	"github.com/zwhu/memlane/app/settings"
 )
 
-var errOfficialCodeActive = errors.New("official code index already active")
+var (
+	errOfficialCodeActive   = errors.New("official code index already active")
+	errCodeIndexUnsupported = errors.New("当前引擎暂不支持静态代码索引")
+)
 
 type codeActivityState struct {
 	Active                                          bool

@@ -99,9 +99,13 @@ func (a *Controller) projectToolGraphSettings(c *ui.Context, project AccessProje
 	if project.ToolGraph.Effective {
 		state = "当前开启"
 	}
-	kitui.Group(c, tok, "工具记录与图谱", "", func() {
-		kitui.SmallButton(c, tok, "预览建图范围", nil, func() { a.PreviewToolGraph(project.ID) })
-	}, func() {
+	var headerAction func()
+	if !a.toolGraph.Unsupported {
+		headerAction = func() {
+			kitui.SmallButton(c, tok, "预览建图范围", nil, func() { a.PreviewToolGraph(project.ID) })
+		}
+	}
+	kitui.Group(c, tok, "工具记录与图谱", "", headerAction, func() {
 		kitui.Row(c, tok, kitui.RowOptions{
 			Key:   "project-tool-graph-row-" + project.ID,
 			Title: "工具消息参与会话提炼",

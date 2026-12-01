@@ -25,8 +25,8 @@ type Deps struct {
 	Theme                                   shell.ThemeProvider
 	Client                                  *api.Client
 	ClientFactory                           func() (*api.Client, error)
-	CurrentProject                          func() (shell.ProjectRef, bool)
-	IsSetupOnly, IsWindowHidden, HasControl func() bool
+	CurrentProject                                              func() (shell.ProjectRef, bool)
+	IsSetupOnly, IsWindowHidden, HasControl, ToolGraphSupported func() bool
 	AssetsDir                               string
 	EmbeddedAssets                          fs.FS
 

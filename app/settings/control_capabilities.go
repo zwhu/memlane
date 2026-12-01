@@ -35,12 +35,42 @@ func (f *controlFeatures) UnmarshalJSON(raw []byte) error {
 	return nil
 }
 
+type ControlEngineCapabilities struct {
+	ToolGraph      bool     `json:"tool_graph"`
+	LanguageEgress bool     `json:"language_egress"`
+	ModelHandoff   bool     `json:"model_handoff"`
+	HybridRecall   bool     `json:"hybrid_recall,omitempty"`
+	SessionContext bool     `json:"session_context,omitempty"`
+	CodeSearch     bool     `json:"code_search,omitempty"`
+	FileSync       bool     `json:"file_sync,omitempty"`
+	SearchModes    []string `json:"search_modes,omitempty"`
+}
+
 type ControlCapabilities struct {
-	APIVersions       []string        `json:"api_versions"`
-	ReadingContract   string          `json:"reading_contract"`
-	Features          controlFeatures `json:"features"`
-	EngineReady       bool            `json:"engine_ready"`
-	CapabilitiesEpoch int64           `json:"capabilities_epoch"`
+	APIVersions       []string                   `json:"api_versions"`
+	ReadingContract   string                     `json:"reading_contract"`
+	Capabilities      *ControlEngineCapabilities `json:"capabilities,omitempty"`
+	Features          controlFeatures            `json:"features"`
+	EngineReady       bool                       `json:"engine_ready"`
+	CapabilitiesEpoch int64                      `json:"capabilities_epoch"`
+}
+
+func (caps ControlCapabilities) ToolGraphSupported() bool {
+	if caps.Capabilities == nil {
+		return true
+	}
+	return caps.Capabilities.ToolGraph
+}
+
+func (caps ControlCapabilities) CodeSearchSupported() bool {
+	if caps.Capabilities == nil {
+		return true
+	}
+	return caps.Capabilities.CodeSearch
+}
+
+func IsUnsupportedCapabilityError(err error) bool {
+	return IsControlErrorCode(err, http.StatusNotImplemented, "unsupported_capability")
 }
 
 func (caps ControlCapabilities) HasFeature(feature string) bool {

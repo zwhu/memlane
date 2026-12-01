@@ -30,7 +30,10 @@ func (a *App) initGraph(dir string) {
 		CurrentProject:     func() (shell.ProjectRef, bool) { p, ok := a.current(); return projectRef(p), ok },
 		IsSetupOnly:        a.isSetupOnlyRuntime,
 		IsWindowHidden:     func() bool { return a.windowHidden || a.windowInactive },
-		HasControl:         func() bool { return a.Config.ProjectControl != nil },
+		HasControl: func() bool { return a.Config.ProjectControl != nil },
+		ToolGraphSupported: func() bool {
+			return a.graphPending.Preview == nil || a.graphPending.Preview.IsSupported()
+		},
 		OnOpenSettings:     a.openSettingsFromDeferredBanner,
 		OnPreviewToolGraph: a.previewToolGraph,
 		OnToggleCode:       a.toggleCode, OnIndexCode: a.indexCode, OnRestoreCodeState: a.restoreCodeState,
