@@ -8,24 +8,6 @@ import (
 	kitui "github.com/zwhu/memlane/kit/ui"
 )
 
-func policySettingRow(tok *kitui.Tokens, c *ui.Context, title, explanation, value string, inherited bool, control func()) {
-	source := "独立设置"
-	if inherited {
-		source = "继承全局默认"
-	}
-	kitui.Row(c, tok, kitui.RowOptions{
-		Title: title,
-		Desc:  explanation,
-		TitleExtra: func() {
-			kitui.Badge(c, tok, source, "")
-		},
-		Control: func() {
-			control()
-			kitui.Text(c, tok, "已保存："+value, kitui.RoleMeta).SingleLine()
-		},
-	})
-}
-
 func settingsTabs(tok *kitui.Tokens, c *ui.Context, current *string, labels []string) {
 	selected := 0
 	for n, label := range labels {

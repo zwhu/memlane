@@ -249,16 +249,6 @@ func (c Client) sessions(ctx context.Context, p Project, offset int) ([]Item, bo
 	more := end < len(collected) || hasMore
 	return collected[offset:end], more, nil
 }
-func canonicalIDMatch(a, b string) bool {
-	if a == "" || b == "" {
-		return false
-	}
-	if a == b {
-		return true
-	}
-	return strings.EqualFold(strings.ReplaceAll(a, "-", ""), strings.ReplaceAll(b, "-", ""))
-}
-
 func (c Client) read(ctx context.Context, i Item) (Item, error) {
 	if i.Document != nil {
 		control, ok := c.controlClient()

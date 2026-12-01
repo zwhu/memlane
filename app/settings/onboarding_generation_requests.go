@@ -72,7 +72,6 @@ func (r *onboardingGenerationRun) validate(parent context.Context, progress func
 		} `json:"result"`
 	}
 	err := r.mutate(op, http.MethodPost, "/v1/generation/validations", map[string]any{"profile": r.ref}, &receipt)
-	path := "/v1/generation/validations/" + url.PathEscape(op.Operation)
 	if err != nil {
 		if parent.Err() != nil {
 			var rejected *ControlResponseError
@@ -80,12 +79,12 @@ func (r *onboardingGenerationRun) validate(parent context.Context, progress func
 				rejected.Phase != "post_mutation" && rejected.Code != "operation_id_conflict" {
 				return context.Canceled
 			}
-			return r.cancelValidation(op.Operation, path)
+			return r.cancelValidation(op.Operation)
 		}
 		return err
 	}
 	if parent.Err() != nil {
-		return r.cancelValidation(op.Operation, path)
+		return r.cancelValidation(op.Operation)
 	}
 	if receipt.Result.Operation != op.Operation {
 		return errors.New("验证登记回执与请求不匹配")
@@ -93,11 +92,9 @@ func (r *onboardingGenerationRun) validate(parent context.Context, progress func
 	ctx, cancel := context.WithTimeout(parent, 7*time.Minute)
 	defer cancel()
 	for {
-		requestCtx, done := context.WithTimeout(ctx, 10*time.Second)
-		err = r.client.request(requestCtx, http.MethodGet, path, nil, &r.validation)
-		done()
+		err = r.client.readGenerationValidation(ctx, op.Operation, &r.validation)
 		if parent.Err() != nil {
-			return r.cancelValidation(op.Operation, path)
+			return r.cancelValidation(op.Operation)
 		}
 		if err != nil {
 			return err
@@ -109,7 +106,7 @@ func (r *onboardingGenerationRun) validate(parent context.Context, progress func
 		select {
 		case <-time.After(onboardingValidationPollInterval):
 		case <-parent.Done():
-			return r.cancelValidation(op.Operation, path)
+			return r.cancelValidation(op.Operation)
 		case <-ctx.Done():
 			return ctx.Err()
 		}
@@ -122,7 +119,7 @@ func (r *onboardingGenerationRun) validate(parent context.Context, progress func
 		return errors.New("验证回执与所选配置不匹配")
 	}
 	if parent.Err() != nil {
-		return r.cancelValidation(op.Operation, path)
+		return r.cancelValidation(op.Operation)
 	}
 	if r.validation.Status != "passed" || !r.validation.Plain || !r.validation.Schema || !r.validation.Quality ||
 		r.directory.Validations[op.Operation].Digest != row.Digest || !r.directory.validated(r.ref) {
@@ -134,36 +131,18 @@ func (r *onboardingGenerationRun) validate(parent context.Context, progress func
 		return errors.New("本次测试请求未通过验证")
 	}
 	if !beginEnabling() {
-		return r.cancelValidation(op.Operation, path)
+		return r.cancelValidation(op.Operation)
 	}
 	return controlplane.FinishUIOperation(r.operations, op.Operation)
 }
 
-func (r *onboardingGenerationRun) cancelValidation(operation, path string) error {
+func (r *onboardingGenerationRun) cancelValidation(operation string) error {
 	if err := r.refresh(); err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-	defer cancel()
-	var receipt struct {
-		Result struct {
-			Operation string `json:"operation_id"`
-			Exited    bool   `json:"local_process_exited"`
-		} `json:"result"`
-	}
-	payload := map[string]any{"expected_revision": r.directory.Revision, "operation_id": integrationOperation()}
-	if err := r.client.request(ctx, http.MethodDelete, path, payload, &receipt); err != nil {
-		var rejected *ControlResponseError
-		if errors.As(err, &rejected) && rejected.Status == http.StatusNotFound && rejected.Code == "generation_validation_not_found" {
-			if finishErr := controlplane.FinishUIOperation(r.operations, operation); finishErr != nil {
-				return finishErr
-			}
-			return context.Canceled
-		}
+	if err := r.client.stopGenerationValidation(operation, r.directory.Revision); err != nil &&
+		!IsControlErrorCode(err, http.StatusNotFound, "generation_validation_not_found") {
 		return err
-	}
-	if receipt.Result.Operation != operation || !receipt.Result.Exited {
-		return errors.New("尚未确认验证进程已退出")
 	}
 	if err := controlplane.FinishUIOperation(r.operations, operation); err != nil {
 		return err

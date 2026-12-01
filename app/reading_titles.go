@@ -2,9 +2,7 @@ package app
 
 import (
 	"context"
-	"crypto/sha256"
 	"fmt"
-	"strings"
 	"sync"
 	"time"
 
@@ -45,68 +43,10 @@ func newReadingTitles() *ReadingTitles {
 	return &ReadingTitles{flights: map[readingKey]*readingFlight{}, cache: map[readingKey]readingCacheEntry{}, timeout: 15 * time.Second}
 }
 
-type readingPrefixCacheEntry struct {
-	serviceURL string
-	token      string
-	prefix     string
-}
-
-var (
-	readingPrefixMu    sync.RWMutex
-	readingPrefixCache = map[string]readingPrefixCacheEntry{}
-)
-
-func cachedReadingPrefix(serviceURL, tokenFile, token string) string {
-	normalizedURL := strings.TrimRight(serviceURL, "/")
-	cacheKey := tokenFile
-	if cacheKey == "" {
-		cacheKey = "\x00" + normalizedURL
-	}
-	readingPrefixMu.RLock()
-	entry, ok := readingPrefixCache[cacheKey]
-	readingPrefixMu.RUnlock()
-	if ok && entry.serviceURL == normalizedURL && entry.token == token {
-		return entry.prefix
-	}
-	prefix := fmt.Sprintf("%s/%x/", normalizedURL, sha256.Sum256([]byte(token)))
-	readingPrefixMu.Lock()
-	if len(readingPrefixCache) >= 64 {
-		clear(readingPrefixCache)
-	}
-	readingPrefixCache[cacheKey] = readingPrefixCacheEntry{
-		serviceURL: normalizedURL,
-		token:      token,
-		prefix:     prefix,
-	}
-	readingPrefixMu.Unlock()
-	return prefix
-}
-
 func readingIdentityPair(c Client) (full, base string, err error) {
-	serviceURL, tokenFile, usingControl := settings.EffectiveReadingEndpoint(c.Config)
-	if usingControl && tokenFile == "" {
-		return "", "", fmt.Errorf("local gateway credential unavailable")
-	}
-	var token string
-	if tokenFile != "" {
-		if usingControl {
-			token, err = readCachedToken(tokenFile, 32, true)
-		} else {
-			token, err = readCachedToken(tokenFile, 0, false)
-		}
-		if err != nil {
-			if usingControl {
-				return "", "", fmt.Errorf("local gateway credential unavailable")
-			}
-			return "", "", fmt.Errorf("official credential unavailable")
-		}
-	}
-	prefix := cachedReadingPrefix(serviceURL, tokenFile, token)
-	if c.PolicyRevision == "" {
-		return prefix, prefix, nil
-	}
-	return prefix + c.PolicyRevision, prefix, nil
+	return settings.ReadingIdentityPair(c.Config, c.PolicyRevision)
 }
+
 func readingIdentity(c Client) (string, error) {
 	full, _, err := readingIdentityPair(c)
 	return full, err

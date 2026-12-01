@@ -330,7 +330,7 @@ func copyProjectionSnapshot(src string, p *Projector) (bool, error) {
 	}
 	for i, name := range names {
 		if before[i] != nil {
-			if err := copyProjectionFile(filepath.Join(src, name), p.database(name)); err != nil {
+			if err := copyProjectionShadowFile(filepath.Join(src, name), p.database(name), before[i]); err != nil {
 				return false, err
 			}
 		}
@@ -351,12 +351,36 @@ func copyProjectionSnapshot(src string, p *Projector) (bool, error) {
 	return true, nil
 }
 
+func copyProjectionShadowFile(src, dst string, before os.FileInfo) error {
+	input, err := os.OpenFile(src, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return err
+	}
+	defer input.Close()
+	info, err := input.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || !os.SameFile(before, info) {
+		return fmt.Errorf("%s changed before copying", filepath.Base(src))
+	}
+	cloned, err := cloneProjectionShadowFile(input, dst)
+	if err != nil || cloned {
+		return err
+	}
+	return copyProjectionContents(input, dst)
+}
+
 func copyProjectionFile(src, dst string) error {
 	input, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer input.Close()
+	return copyProjectionContents(input, dst)
+}
+
+func copyProjectionContents(input *os.File, dst string) error {
 	output, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err

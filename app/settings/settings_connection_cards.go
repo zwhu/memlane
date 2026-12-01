@@ -13,19 +13,6 @@ func settingsListSurface(tok *kitui.Tokens, c *ui.Context, content func()) {
 	ui.Column(c).FillWidth().Gap(0).BorderWidth(1, 0, 0, 0).BorderColor(tok.Border).Children(content)
 }
 
-func settingsSectionHeader(tok *kitui.Tokens, c *ui.Context, title string, status, actions func()) {
-	ui.Row(c).FillWidth().Padding(0, sp1, sp2, sp1).AlignItems(ui.Center).Gap(sp2).Children(func() {
-		ui.Text(c, title).Font(kitui.FontUI).FontSize(fsCaption).FontWeight(600).TextColor(tok.Text3).SingleLine()
-		if status != nil {
-			status()
-		}
-		ui.Spacer(c)
-		if actions != nil {
-			ui.Row(c).AlignItems(ui.Center).Gap(sp2).Shrink(0).Children(actions)
-		}
-	})
-}
-
 // ServiceComponentView is the unified presentation model shared by the sidebar
 // status popover, Settings › Service, and the macOS menu bar flyout.
 type ServiceComponentView struct {

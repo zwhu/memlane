@@ -636,22 +636,6 @@ func TestR1ReviewRegressionFixes(t *testing.T) {
 			t.Fatalf("expected wrapped context.Canceled, got %v", err)
 		}
 	})
-
-	t.Run("empty_recall_ledger_is_valid_zero_not_error", func(t *testing.T) {
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			_, _ = w.Write([]byte(`{"started_at":"","items":[]}`))
-		}))
-		defer server.Close()
-		ctrl := ProjectControlClient{Config: *readingControlConfig(t, server.URL)}
-		counts, err := ctrl.knowledgeRecallCounts(context.Background(), "ds")
-		if err != nil || counts == nil || len(counts.Items) != 0 {
-			t.Fatalf("empty recall ledger should succeed: counts=%+v err=%v", counts, err)
-		}
-		label, tip := knowledgeCardRecall(Item{ID: "k1", Dataset: "ds", Kind: "知识", RecallStats: &KnowledgeRecallStats{Count: 0, StartedAt: ""}})
-		if label != "召回 0" || strings.Contains(tip, "自 ") || !strings.Contains(tip, "已记录的检索命中次数") {
-			t.Fatalf("empty StartedAt recall label/tip unexpected: label=%q tip=%q", label, tip)
-		}
-	})
 }
 
 func TestR3ReviewConvergenceFixes(t *testing.T) {

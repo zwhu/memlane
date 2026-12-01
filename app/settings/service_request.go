@@ -32,7 +32,7 @@ func (c Client) request(ctx context.Context, method, path string, input any) ([]
 		return nil, e
 	}
 	if c.Config.TokenFile != "" {
-		token, e := readCachedToken(c.Config.TokenFile, 0, false)
+		token, e := ReadCredential(c.Config.TokenFile, 0, false)
 		if e != nil {
 			return nil, fmt.Errorf("official credential unavailable")
 		}

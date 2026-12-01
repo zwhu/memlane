@@ -91,11 +91,3 @@ func homeSVG(paths string) *ui.SVG {
 func homeHoverColor(b ui.Element, key string, normal, hover ui.Color) ui.Color {
 	return kitui.HoverColor(b, key, normal, hover)
 }
-
-func homeNavSurface(b ui.Element, active bool) ui.Element {
-	return kitui.NavSurface(b, &tok.Tokens, active)
-}
-
-func homeIconButton(c *ui.Context, label string, icon *ui.SVG, fn func()) ui.Element {
-	return kitui.IconButton(c, &tok.Tokens, label, icon, fn)
-}

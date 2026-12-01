@@ -1,7 +1,6 @@
 package app
 
 import (
-	"github.com/egoist/mygo/ui"
 	kitui "github.com/zwhu/memlane/kit/ui"
 )
 
@@ -14,7 +13,3 @@ const (
 	controlGap    = kitui.ControlGap
 	listItemInset = kitui.ListItemInset
 )
-
-func paneHeading(c *ui.Context, title string, actions func()) ui.Element {
-	return kitui.PaneHeading(c, &tok.Tokens, title, actions)
-}

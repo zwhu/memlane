@@ -20,22 +20,6 @@ func calendarDate(value string) (string, bool) {
 	return t.Format("2006-01-02"), true
 }
 
-func knowledgeCatalogDate(effectiveDate, createdAt string) string {
-	if day, ok := calendarDate(effectiveDate); ok {
-		return day
-	}
-	if t, ok := api.OfficialTime(strings.TrimSpace(effectiveDate)); ok {
-		return t.In(time.Local).Format("2006-01-02")
-	}
-	if day, ok := calendarDate(createdAt); ok {
-		return day
-	}
-	if t, ok := api.OfficialTime(strings.TrimSpace(createdAt)); ok {
-		return t.In(time.Local).Format("2006-01-02")
-	}
-	return ""
-}
-
 func knowledgePlaceholder(date string) string {
 	v := strings.TrimSpace(date)
 	if day, ok := calendarDate(v); ok {

@@ -22,14 +22,6 @@ var embeddedGraph = sync.OnceValues(func() (fs.FS, error) {
 	return fs.Sub(memlane.RuntimeAssets, "web/official-graph/dist")
 })
 
-func loadEmbeddedGraphHost() (*GraphHost, error) {
-	assets, err := embeddedGraph()
-	if err != nil {
-		return nil, err
-	}
-	return appgraph.RegisterFS(assets)
-}
-
 func (a *App) initGraph(dir string) {
 	adapter := appShellAdapter{a}
 	assets, _ := embeddedGraph()

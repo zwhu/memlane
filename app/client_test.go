@@ -436,6 +436,7 @@ func TestReadCachedTokenValidationAndRotation(t *testing.T) {
 }
 
 func TestReadCachedTokenFileBoundaries(t *testing.T) {
+	const credentialLimit = 64 << 10
 	root := t.TempDir()
 	path := filepath.Join(root, "secret.token")
 	for _, tc := range []struct {
@@ -447,9 +448,9 @@ func TestReadCachedTokenFileBoundaries(t *testing.T) {
 	}{
 		{name: "private directory", requirePrivate: true, wantError: "private credential unavailable"},
 		{name: "public directory", wantError: "credential unavailable"},
-		{name: "private oversized", content: strings.Repeat("a", maxCachedTokenBytes+1), requirePrivate: true, wantError: "credential too large"},
-		{name: "public oversized", content: strings.Repeat("a", maxCachedTokenBytes+1), wantError: "credential too large"},
-		{name: "private exact max size", content: strings.Repeat("m", maxCachedTokenBytes), requirePrivate: true, wantToken: strings.Repeat("m", maxCachedTokenBytes)},
+		{name: "private oversized", content: strings.Repeat("a", credentialLimit+1), requirePrivate: true, wantError: "credential too large"},
+		{name: "public oversized", content: strings.Repeat("a", credentialLimit+1), wantError: "credential too large"},
+		{name: "private exact max size", content: strings.Repeat("m", credentialLimit), requirePrivate: true, wantToken: strings.Repeat("m", credentialLimit)},
 		{name: "too short after trimming", content: " short \n", requirePrivate: true, wantError: "credential too short"},
 		{name: "public trimmed", content: " \tpublic-token\n", wantToken: "public-token"},
 	} {
@@ -471,12 +472,12 @@ func TestReadCachedTokenFileBoundaries(t *testing.T) {
 			token, err := readCachedToken(target, 10, tc.requirePrivate)
 			if tc.wantError != "" {
 				if token != "" || err == nil || err.Error() != tc.wantError {
-					t.Fatalf("readCachedToken() = %q, %v; want %q error", token, err, tc.wantError)
+					t.Fatalf("readCachedToken() returned %d bytes, error=%v, want no token and error %q", len(token), err, tc.wantError)
 				}
 				return
 			}
 			if token != tc.wantToken || err != nil {
-				t.Fatalf("readCachedToken() = %q, %v; want %q", token, err, tc.wantToken)
+				t.Fatalf("readCachedToken() returned %d bytes, error=%v, want matching %d-byte token", len(token), err, len(tc.wantToken))
 			}
 		})
 	}

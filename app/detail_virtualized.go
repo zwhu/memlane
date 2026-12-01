@@ -16,17 +16,9 @@ func newDetailChunkCache() *detailChunkCache { return kitui.NewChunkCache() }
 
 func markdownContentKey(src string) detailContentKey { return kitui.MarkdownContentKey(src) }
 
-func traceContentKey(t Trace) detailContentKey {
-	return kitui.TraceContentKey(t.Params, t.Result, t.Error)
-}
-
 func shouldVirtualizeMarkdown(src string) bool { return kitui.ShouldVirtualizeMarkdown(src) }
 
 func splitMarkdownChunks(src string) []string { return kitui.SplitMarkdownChunks(src) }
-
-func splitTraceBodyChunks(t Trace) []string {
-	return kitui.SplitJSONTraceChunks(t.Params, t.Result, t.Error)
-}
 
 func isFenceSplitBoundary(prev, next string) bool { return kitui.IsFenceSplitBoundary(prev, next) }
 

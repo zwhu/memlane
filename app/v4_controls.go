@@ -54,10 +54,6 @@ func v4SmallPrimaryButton(c *ui.Context, label string, fn func()) ui.Element {
 	return kitui.SmallPrimaryButton(c, &tok.Tokens, label, fn)
 }
 
-func v4DangerButton(c *ui.Context, label string, fn func()) ui.Element {
-	return kitui.DangerButton(c, &tok.Tokens, label, fn)
-}
-
 func v4DangerOutlineButton(c *ui.Context, label string, small bool, fn func()) ui.Element {
 	return kitui.DangerOutlineButton(c, &tok.Tokens, label, small, fn)
 }
@@ -80,10 +76,6 @@ func v4BuildMenu(m *ui.Menu, items []v4MenuItem) {
 
 func v4Select(c *ui.Context, key, label, value string, options []v4SelectOption, disabled, errState bool, onSelect func(value string)) ui.Element {
 	return kitui.Select(c, &tok.Tokens, key, label, value, options, disabled, errState, onSelect)
-}
-
-func v4SkeletonRow(c *ui.Context, lines int, avatar, rightPill bool) ui.Element {
-	return kitui.SkeletonRow(c, &tok.Tokens, lines, avatar, rightPill)
 }
 
 func v4SkeletonGroup(c *ui.Context, count, lines int, avatar, rightPill bool) ui.Element {

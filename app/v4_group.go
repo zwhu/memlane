@@ -7,10 +7,6 @@ import (
 
 type v4RowOptions = kitui.RowOptions
 
-func v4GroupWrap(c *ui.Context, content func()) ui.Element {
-	return kitui.GroupWrap(c, content)
-}
-
 func v4Group(c *ui.Context, title, desc string, actions func(), rows func()) ui.Element {
 	return kitui.Group(c, &tok.Tokens, title, desc, actions, rows)
 }

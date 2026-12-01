@@ -1,9 +1,7 @@
 package app
 
 import (
-	"context"
 	"fmt"
-	"net/url"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/zwhu/memlane/app/reading"
@@ -11,46 +9,6 @@ import (
 
 var v4KnowledgeCategories = []string{
 	"项目状态", "踩坑经验", "项目约定", "代码位置与关联", "代码变更", "约束条件", "其他",
-}
-
-type knowledgeRecallCounts struct {
-	StartedAt string `json:"started_at"`
-	Items     []struct {
-		Document string `json:"document_id"`
-		Count    int64  `json:"count"`
-		Last     string `json:"last_recalled_at"`
-	} `json:"items"`
-}
-
-func (c ProjectControlClient) knowledgeRecallCounts(ctx context.Context, dataset string) (*knowledgeRecallCounts, error) {
-	var out knowledgeRecallCounts
-	if err := c.request(ctx, "GET", "/v1/knowledge/recall-counts?dataset_id="+url.QueryEscape(dataset), nil, &out); err != nil {
-		return nil, err
-	}
-	if len(out.Items) > 0 && out.StartedAt == "" {
-		return nil, fmt.Errorf("已记录的检索命中次数尚未确认")
-	}
-	for _, row := range out.Items {
-		if row.Count < 0 || row.Document == "" {
-			return nil, fmt.Errorf("已记录的检索命中次数尚未确认")
-		}
-	}
-	return &out, nil
-}
-
-func applyRecallCounts(rows []Item, counts *knowledgeRecallCounts) {
-	if counts == nil {
-		return
-	}
-	byID := map[string]KnowledgeRecallStats{}
-	for _, row := range counts.Items {
-		byID[row.Document] = KnowledgeRecallStats{Count: row.Count, LastRecalledAt: row.Last, StartedAt: counts.StartedAt}
-	}
-	for n := range rows {
-		stats := byID[rows[n].ID]
-		stats.StartedAt = counts.StartedAt
-		rows[n].RecallStats = &stats
-	}
 }
 
 func sortKnowledgeRows(rows []Item, byRecalls bool) {

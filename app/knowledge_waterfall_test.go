@@ -320,33 +320,6 @@ func TestKnowledgeCardRecallsUseExistingReceiptsAndDistinguishUnknown(t *testing
 	}
 }
 
-func TestCatalogCountRefreshMaintainsCurrentRecallSort(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/knowledge/recall-counts" {
-			t.Error("unexpected endpoint", r.URL.Path)
-		}
-		json.NewEncoder(w).Encode(map[string]any{"started_at": "2026-11-14T02:00:00Z", "items": []map[string]any{{"document_id": "a", "count": 6}, {"document_id": "b", "count": 7}}})
-	}))
-	defer server.Close()
-	token := filepath.Join(t.TempDir(), "token")
-	os.WriteFile(token, []byte("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), 0600)
-	a := New(Config{Projects: []Project{{ID: "p", Dataset: "ds"}}, ProjectControl: &ProjectControlConfig{URL: server.URL, ManagementTokenFile: token}}, nil)
-	a.page, a.kind = "知识", "知识"
-	a.syncReadingIdentity()
-	updates := make(chan func(), 10)
-	a.Update = func(fn func()) { updates <- fn }
-	s := a.state()
-	s.Loaded = true
-	s.Knowledge.SortByRecalls = true
-	s.Knowledge.Catalog = []Item{{ID: "a", Dataset: "ds", Kind: "知识", Body: "retained a", BodyLoaded: true, RecallStats: &KnowledgeRecallStats{Count: 6}}, {ID: "b", Dataset: "ds", Kind: "知识", Body: "retained b", BodyLoaded: true, RecallStats: &KnowledgeRecallStats{Count: 5}}}
-	s.Items = append([]Item(nil), s.Knowledge.Catalog...)
-	a.loadKnowledgeCatalogRecalls(s)
-	drainReading(t, updates, func() bool { return s.Knowledge.RecallPending == 0 })
-	if s.Items[0].ID != "b" || s.Knowledge.Catalog[0].ID != "b" || s.Items[1].Body != "retained a" {
-		t.Fatal("refreshed order/body lost", s.Items)
-	}
-}
-
 func TestKnowledgeCardRecallShortLabelAndFullTooltip(t *testing.T) {
 	item := Item{
 		ID:      "k1",
@@ -642,31 +615,6 @@ func TestRecallActivityReplacesGenericSuccessWithExactReceiptIDs(t *testing.T) {
 	if keys["raw"] {
 		t.Fatal("request success counted as a delivered recall")
 	}
-}
-
-func TestKnowledgeSortAndRecallBadgeUI(t *testing.T) {
-	a, s := recallSortFixture()
-	d0 := lessonDocument()
-	d0.ID = "44"
-	d0.Metadata = map[string]any{"node_set": []any{"session_learnings"}, "lesson_type": "pitfall"}
-	for n := range s.Knowledge.Catalog {
-		if s.Knowledge.Catalog[n].ID == "44" {
-			s.Knowledge.Catalog[n].Document = &d0
-		}
-	}
-	a.reorderKnowledge(s)
-	tt := ui.NewTester(func(c *ui.Context) { ui.Column(c).Fill().Children(func() { a.knowledgePage(c, s) }) }, 1200, 820)
-	clickProjectUI(t, tt, "记忆排序")
-	clickProjectUI(t, tt, "按召回次数")
-	if s.Items[0].ID != "44" || !tt.HasText("召回 9") {
-		t.Fatal("sort selection did not reorder actual list")
-	}
-	clickProjectUI(t, tt, "记忆分类筛选")
-	clickProjectUI(t, tt, "踩坑经验 (1)")
-	if len(s.Items) != 1 || s.Items[0].ID != "44" {
-		t.Fatalf("category filter failed: len=%d", len(s.Items))
-	}
-	fixtureImage(t, tt, "recall-sorted-three-pane")
 }
 
 func knowledgeTestDoc(id string) Document {

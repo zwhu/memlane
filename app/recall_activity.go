@@ -2,10 +2,8 @@ package app
 
 import (
 	"context"
-	"fmt"
 	"strconv"
 
-	"github.com/egoist/mygo/ui"
 	appoverview "github.com/zwhu/memlane/app/overview"
 )
 
@@ -62,34 +60,4 @@ func (a *App) openRecalledCards(event RecallEvent, dataset string) {
 		a.load(s)
 		return
 	}
-}
-
-func (a *App) recallActivityGroups(event RecallEvent) []appoverview.RecallGroup {
-	return appoverview.RecallGroups(event, overviewProjectRefs(append(append([]Project(nil), a.Config.Projects...), a.Config.Common...)))
-}
-
-func (a *App) recallActivityAction(c *ui.Context, event RecallEvent) {
-	groups := a.recallActivityGroups(event)
-	if len(groups) == 1 {
-		b := textButton(c, fmt.Sprintf("查看 %d 条记忆", groups[0].Count), func() { a.openRecalledCards(event, groups[0].Dataset) }).AlignSelf(ui.Start).FontSize(fsCaption).Padding(0, 4)
-		if !b.Hovered() {
-			b.TextColor(tok.Text3)
-		}
-		return
-	}
-	if len(groups) == 0 {
-		homeText(c, "记忆库暂不可用", homeMeta)
-		return
-	}
-	b := textButton(c, "查看召回记忆", nil).AlignSelf(ui.Start).FontSize(fsCaption).Padding(0, 4)
-	if !b.Hovered() {
-		b.TextColor(tok.Text3)
-	}
-	b.PopoverMenuButton(func(m *ui.Menu) {
-		for _, g := range groups {
-			if m.Item(fmt.Sprintf("%s · %d 条", g.Name, g.Count)).Chosen() {
-				a.openRecalledCards(event, g.Dataset)
-			}
-		}
-	})
 }

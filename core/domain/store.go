@@ -261,9 +261,6 @@ func boolToInt(b bool) int {
 	return 0
 }
 
-func intToBool(v int) bool               { return v != 0 }
-func nullString(s string) sql.NullString { return sql.NullString{String: s, Valid: s != ""} }
-
 type scanner interface{ Scan(...any) error }
 
 type sqlReader interface {

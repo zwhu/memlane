@@ -131,54 +131,9 @@ func intField(in object, keys ...string) (int, bool) {
 }
 
 func readAntigravityTranscriptTail(path string) ([]antigravityTranscriptRecord, error) {
-	if path == "" {
-		return nil, nil
-	}
-	if !filepath.IsAbs(path) {
-		return nil, ErrInput
-	}
-	initial, err := os.Lstat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil || !initial.Mode().IsRegular() {
-		return nil, ErrInput
-	}
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	raw, err := readTranscriptTailBytes(path)
 	if err != nil {
-		return nil, ErrInput
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || !os.SameFile(initial, info) {
-		return nil, ErrInput
-	}
-	size := info.Size()
-	if size == 0 {
-		return nil, nil
-	}
-	start := max(int64(0), size-maxTranscriptTailBytes)
-	prevNewline := true
-	if start > 0 {
-		if _, err := f.Seek(start-1, io.SeekStart); err != nil {
-			return nil, ErrInput
-		}
-		var prev [1]byte
-		if _, err := io.ReadFull(f, prev[:]); err != nil {
-			return nil, ErrInput
-		}
-		prevNewline = prev[0] == '\n'
-	}
-	raw, err := io.ReadAll(io.LimitReader(f, maxTranscriptTailBytes))
-	if err != nil {
-		return nil, ErrInput
-	}
-	if start > 0 && !prevNewline {
-		idx := bytes.IndexByte(raw, '\n')
-		if idx < 0 {
-			return nil, nil
-		}
-		raw = raw[idx+1:]
+		return nil, err
 	}
 	var records []antigravityTranscriptRecord
 	for _, line := range bytes.Split(raw, []byte{'\n'}) {

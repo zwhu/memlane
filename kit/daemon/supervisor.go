@@ -577,6 +577,35 @@ func (s *Supervisor) recordFailedSpec(spec ServiceSpec, err error) ServiceStatus
 	return status
 }
 
+func (s *Supervisor) startService(spec ServiceSpec) (*ManagedProcess, error) {
+	if spec.LogRedactor == nil {
+		spec.LogRedactor = s.cfg.LogRedactor
+	}
+	if spec.LogLimitBytes <= 0 {
+		spec.LogLimitBytes = s.cfg.LogLimitBytes
+	}
+	if spec.BindURL != "" {
+		if err := CheckPortFree(spec.BindURL); err != nil {
+			return nil, fmt.Errorf("service %s bind check failed: %w", spec.Role, err)
+		}
+	}
+	proc, err := StartManagedProcess(spec, s.handleUnexpectedExit)
+	if err != nil {
+		return nil, fmt.Errorf("start %s: %w", spec.Role, err)
+	}
+	return proc, nil
+}
+
+func (s *Supervisor) waitServiceReady(ctx context.Context, proc *ManagedProcess, spec ServiceSpec) error {
+	if spec.ReadyCheck != nil {
+		return WaitReady(ctx, proc, spec.ReadyCheck, spec.ReadyTimeout, s.cfg.ReadyPollInterval, spec.AllowCleanExit)
+	}
+	if spec.HealthURL != "" {
+		return WaitHTTPReady(ctx, proc, spec.HealthURL, spec.HealthHeaders, spec.ReadyTimeout)
+	}
+	return nil
+}
+
 func (s *Supervisor) runAsyncStartup(ctx context.Context, specs []ServiceSpec, startDone chan struct{}) {
 	defer func() {
 		s.mu.Lock()
@@ -590,7 +619,7 @@ func (s *Supervisor) runAsyncStartup(ctx context.Context, specs []ServiceSpec, s
 
 	allReady := true
 	anyStarted := false
-	for _, rawSpec := range specs {
+	for _, spec := range specs {
 		if ctx.Err() != nil {
 			return
 		}
@@ -601,25 +630,10 @@ func (s *Supervisor) runAsyncStartup(ctx context.Context, specs []ServiceSpec, s
 			return
 		}
 
-		spec := rawSpec
-		if spec.LogRedactor == nil {
-			spec.LogRedactor = s.cfg.LogRedactor
-		}
-		if spec.LogLimitBytes <= 0 {
-			spec.LogLimitBytes = s.cfg.LogLimitBytes
-		}
-		if spec.BindURL != "" {
-			if err := CheckPortFree(spec.BindURL); err != nil {
-				allReady = false
-				st := s.recordFailedSpec(spec, fmt.Errorf("service %s bind check failed: %w", spec.Role, err))
-				s.emitEvent(st)
-				continue
-			}
-		}
-		proc, err := StartManagedProcess(spec, s.handleUnexpectedExit)
+		proc, err := s.startService(spec)
 		if err != nil {
 			allReady = false
-			st := s.recordFailedSpec(spec, fmt.Errorf("start %s: %w", spec.Role, err))
+			st := s.recordFailedSpec(spec, err)
 			s.emitEvent(st)
 			continue
 		}
@@ -671,13 +685,7 @@ func (s *Supervisor) runAsyncStartup(ctx context.Context, specs []ServiceSpec, s
 		anyStarted = true
 		s.emitEvent(proc.Status())
 
-		var waitErr error
-		if spec.ReadyCheck != nil {
-			waitErr = WaitReady(ctx, proc, spec.ReadyCheck, spec.ReadyTimeout, s.cfg.ReadyPollInterval, spec.AllowCleanExit)
-		} else if spec.HealthURL != "" {
-			waitErr = WaitHTTPReady(ctx, proc, spec.HealthURL, spec.HealthHeaders, spec.ReadyTimeout)
-		}
-		if waitErr != nil {
+		if waitErr := s.waitServiceReady(ctx, proc, spec); waitErr != nil {
 			s.mu.Lock()
 			stopped := s.stopped
 			s.mu.Unlock()
@@ -896,25 +904,13 @@ func (s *Supervisor) Start(ctx context.Context, specs []ServiceSpec) error {
 		return errors.Join(errs...)
 	}
 
-	for _, rawSpec := range specs {
+	for _, spec := range specs {
 		if err := ctx.Err(); err != nil {
 			return rollback(err)
 		}
-		spec := rawSpec
-		if spec.LogRedactor == nil {
-			spec.LogRedactor = s.cfg.LogRedactor
-		}
-		if spec.LogLimitBytes <= 0 {
-			spec.LogLimitBytes = s.cfg.LogLimitBytes
-		}
-		if spec.BindURL != "" {
-			if err := CheckPortFree(spec.BindURL); err != nil {
-				return rollback(fmt.Errorf("service %s bind check failed: %w", spec.Role, err))
-			}
-		}
-		proc, err := StartManagedProcess(spec, s.handleUnexpectedExit)
+		proc, err := s.startService(spec)
 		if err != nil {
-			return rollback(fmt.Errorf("start %s: %w", spec.Role, err))
+			return rollback(err)
 		}
 
 		s.stopMu.Lock()
@@ -946,13 +942,7 @@ func (s *Supervisor) Start(ctx context.Context, specs []ServiceSpec) error {
 		if writeErr != nil {
 			return rollback(writeErr)
 		}
-		var waitErr error
-		if spec.ReadyCheck != nil {
-			waitErr = WaitReady(ctx, proc, spec.ReadyCheck, spec.ReadyTimeout, s.cfg.ReadyPollInterval, spec.AllowCleanExit)
-		} else if spec.HealthURL != "" {
-			waitErr = WaitHTTPReady(ctx, proc, spec.HealthURL, spec.HealthHeaders, spec.ReadyTimeout)
-		}
-		if waitErr != nil {
+		if waitErr := s.waitServiceReady(ctx, proc, spec); waitErr != nil {
 			isTimeoutOrCancel := errors.Is(waitErr, context.DeadlineExceeded) || errors.Is(waitErr, context.Canceled)
 			if s.cfg.KeepOnTimeout && isTimeoutOrCancel && !proc.Exited() {
 				s.stopMu.Lock()

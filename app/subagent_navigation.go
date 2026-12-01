@@ -209,22 +209,3 @@ func (a *App) renderSubagentCard(c *ui.Context, s *pane, parent, child Item) {
 		})
 	}).OnClick(func() { a.openSubagentSession(s, parent, child) })
 }
-
-func (a *App) subagentsListView(c *ui.Context, s *pane, parent Item) {
-	homeText(c, "以下子会话由当前主会话派生，可能包含 Agent 之间的问答对话与工具调用，点击查看完整记录。", homeMeta)
-	for _, childItem := range parent.Subagents {
-		a.renderSubagentCard(c, s, parent, childItem)
-	}
-	if parent.SubagentsHasMore || (parent.SubagentTotalCount > len(parent.Subagents)) {
-		total := max(parent.SubagentTotalCount, len(parent.Subagents))
-		ui.Row(c.Key("subagents-load-more-row-"+parent.ID)).FillWidth().Padding(sp2, 0, 0, 0).AlignItems(ui.Center).Gap(sp2).Children(func() {
-			homeText(c, fmt.Sprintf("已显示 %d / %d 个子会话", len(parent.Subagents), total), homeMeta)
-			ui.Spacer(c)
-			label := "加载更多子会话"
-			if parent.SubagentsLoading {
-				label = "正在加载子会话…"
-			}
-			v4SmallButton(c, label, nil, func() { a.loadMoreSubagents(s, parent) }).Disabled(parent.SubagentsLoading)
-		})
-	}
-}

@@ -143,7 +143,7 @@ func (c ProjectControlClient) capabilities(ctx context.Context) (ControlCapabili
 }
 
 func (c ProjectControlClient) ProbeFeature(ctx context.Context, feature string) (bool, error) {
-	token, tokErr := readCachedToken(c.Config.ManagementTokenFile, 32, true)
+	token, tokErr := ReadCredential(c.Config.ManagementTokenFile, 32, true)
 	if tokErr != nil {
 		// Fail closed when management credentials are unavailable; never silently
 		// downgrade to 引擎直连接口 with a separate API key.

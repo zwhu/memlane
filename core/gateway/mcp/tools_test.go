@@ -509,12 +509,14 @@ func TestRecallModesAndAuthorizedGraphContext(t *testing.T) {
 	}
 
 	// 5. When all graph_context entries (including conflicts) are unauthorized, graph_context is omitted while degraded_to_chunks stays true.
+	mu.Lock()
 	nextGC = &engine.GraphSearchContext{
 		Entities:         []engine.GraphSearchEntity{{DatasetID: "hidden-dataset", Name: "OnlyHidden"}},
 		Facts:            []engine.GraphSearchFact{{DatasetID: "hidden-dataset", Text: "OnlyHiddenFact"}},
 		Conflicts:        []engine.GraphSearchConflict{{DatasetID: "hidden-dataset", Text: "OnlyHiddenConflict"}},
 		DegradedToChunks: true,
 	}
+	mu.Unlock()
 	data, msg = callTool(t, h, "recall", `{"project_id":"write","query":"auth"}`)
 	if msg != "" {
 		t.Fatalf("recall with only unauthorized graph_context failed: %s", msg)
@@ -526,6 +528,21 @@ func TestRecallModesAndAuthorizedGraphContext(t *testing.T) {
 	}
 	if _, hasGC := degradedOut["graph_context"]; hasGC {
 		t.Fatalf("expected empty filtered graph_context to be omitted: %s", data)
+	}
+
+	// 6. An authorized-only graph remains visible without reporting degradation.
+	allowedFact := engine.GraphSearchFact{DatasetID: "write-dataset", Text: "Current project constraint"}
+	mu.Lock()
+	nextGC = &engine.GraphSearchContext{Facts: []engine.GraphSearchFact{allowedFact}}
+	mu.Unlock()
+	data, msg = callTool(t, h, "recall", `{"project_id":"write","query":"project constraint","mode":"graph"}`)
+	if msg != "" {
+		t.Fatalf("recall of only authorized graph data failed: %s", msg)
+	}
+	out.GraphContext, out.DegradedToChunks = nil, true
+	requireOK(t, json.Unmarshal(data, &out))
+	if out.DegradedToChunks || out.GraphContext == nil || !slices.Equal(out.GraphContext.Facts, []engine.GraphSearchFact{allowedFact}) {
+		t.Fatalf("authorized graph fact was lost or degraded: %s", data)
 	}
 }
 

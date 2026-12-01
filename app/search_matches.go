@@ -82,11 +82,6 @@ func (c Client) searchLanes(ctx context.Context, projects []Project, query strin
 	return r
 }
 
-func (c Client) searchBoth(ctx context.Context, projects []Project, query string) ([]Item, error) {
-	r := c.searchLanes(ctx, projects, query, searchLaneResult{})
-	return r.rows(query), r.err()
-}
-
 func (r searchLaneResult) rows(query string) []Item {
 	// Reuse all retrieval lanes: instant v2 metadata hits, official lexical
 	// hits (filtered for visible literal matches), and semantic hits.

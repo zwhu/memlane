@@ -68,11 +68,8 @@ func searchItemPrimaryText(i Item, query string) (string, string) {
 	return title, preview
 }
 
-func v4DangerSoftBg() ui.Color                  { return appsearch.DangerSoftBg(&tok.Tokens) }
-func v4KbdHint(c *ui.Context, key, desc string) { appsearch.KeyboardHint(c, &tok.Tokens, key, desc) }
-func looksLikeBareUUID(s string) bool           { return appsearch.LooksLikeBareUUID(s) }
-func highlightSpanByTerms(sp ui.Span, terms []string, color ui.Color) []ui.Span {
-	return appsearch.HighlightSpans(sp, terms, color)
-}
+func v4DangerSoftBg() ui.Color                    { return appsearch.DangerSoftBg(&tok.Tokens) }
+func v4KbdHint(c *ui.Context, key, desc string)   { appsearch.KeyboardHint(c, &tok.Tokens, key, desc) }
+func looksLikeBareUUID(s string) bool             { return appsearch.LooksLikeBareUUID(s) }
 func (a *App) searchDialog(c *ui.Context)         { a.searchPage.RenderDialog(c) }
 func (a *App) unifiedSearchTrigger(c *ui.Context) { a.searchPage.RenderTrigger(c) }

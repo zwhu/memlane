@@ -116,10 +116,6 @@ func itemSessionIdentity(i Item) string {
 	return sessionIdentityWithAgent(i.ID, itemSourceAgentID(i))
 }
 
-func sessionListMeta(i Item) string {
-	return "最近活动 · " + displayDate(i.Date)
-}
-
 func sessionCoverage(d SessionDetail) string {
 	return fmt.Sprintf("已保存 %d 轮问答 · %d 条工具记录", d.Count, d.ToolCount)
 }

@@ -45,12 +45,6 @@ func generationDefaultModel(g GenerationDirectory, kind string) string {
 	return "未读取到当前模型"
 }
 
-func generationAgentMark(tok *kitui.Tokens, c *ui.Context, g GenerationDirectory, ref *GenerationRef) {
-	if row, ok := g.row(ref); ok && row.Profile.Mode == "agent_bridge" {
-		agentLogo(tok, c, agentBrandIcon(row.Profile.BridgeKind), 18)
-	}
-}
-
 func v4SelectionIndicator(tok *kitui.Tokens, c *ui.Context, selected bool) {
 	if selected {
 		ui.Box(c).Size(18, 18).Radius(9).Background(tok.AccentSoft).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Children(func() {

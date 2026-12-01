@@ -33,10 +33,6 @@ func (a *App) returnToOverview() {
 	a.navigate("总览", 0)
 }
 
-func (a *App) showOverviewProjects() {
-	a.openAllProjects()
-}
-
 func (a *App) overviewNavigation(c *ui.Context) {
 	a.refreshSidebarQueueIfDue(time.Now())
 	a.refreshServiceMonitorIfDue(time.Now())
@@ -209,12 +205,6 @@ func (a *App) overviewNavigation(c *ui.Context) {
 	})
 }
 
-func (a *App) cancelServicePopoverTimers() {
-	if a.servicePopover.intent != nil {
-		a.servicePopover.intent.Cancel()
-	}
-}
-
 func (a *App) closeServicePopover() {
 	a.servicePopover.hoverIntent().SetOpen(false)
 	a.servicePopover.PopoverOpen = false
@@ -319,25 +309,4 @@ func (a *App) sidebarServicePopover(c *ui.Context, anchor ui.Element, overallDot
 		})
 	})
 	a.syncServicePopoverHover(a.servicePopover.popoverBtnHover, panelHovered, false)
-}
-
-func (a *App) serviceConnectionTip() string {
-	address := settings.SanitizedMonitorURL(a.Config.ServiceURL)
-	state := "记忆引擎（Cognee）· 待检查"
-	if a.monitor.EngineStatus == "已连接" {
-		state = "记忆引擎（Cognee）· 已连接"
-		if a.monitor.State == "warning" {
-			state = "记忆引擎（Cognee）· 短暂波动"
-		}
-	} else if a.monitor.EngineStatus != "尚未检查" {
-		state = "记忆引擎（Cognee）· 连接异常"
-	}
-	tip := state + "\n地址：" + address
-	if summary := a.settingsController.ServiceSummary(); summary != "" {
-		tip += "\n" + summary
-	}
-	if a.monitor.LastError != "" && a.monitor.State != "ready" {
-		tip += "\n错误：" + a.monitor.LastError
-	}
-	return tip
 }

@@ -2,10 +2,8 @@ package app
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 	"time"
 )
@@ -26,29 +24,6 @@ func (a *App) toggleCode(enabled bool) {
 	}
 	a.syncSettingsTransport()
 	a.settingsController.SetCodeIndexEnabled(p, enabled)
-}
-func (a *App) saveProjects() error {
-	b, e := os.ReadFile(a.Config.ConfigFile)
-	if e != nil {
-		return e
-	}
-	var fields map[string]json.RawMessage
-	if e = json.Unmarshal(b, &fields); e != nil {
-		return e
-	}
-	fields["projects"], e = json.Marshal(a.Config.Projects)
-	if e != nil {
-		return e
-	}
-	b, e = json.MarshalIndent(fields, "", "  ")
-	if e != nil {
-		return e
-	}
-	tmp := a.Config.ConfigFile + ".tmp"
-	if e = os.WriteFile(tmp, b, 0600); e != nil {
-		return e
-	}
-	return os.Rename(tmp, a.Config.ConfigFile)
 }
 func (a *App) indexCode() {
 	p, ok := a.current()

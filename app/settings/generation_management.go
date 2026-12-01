@@ -5,11 +5,6 @@ import (
 	kitui "github.com/zwhu/memlane/kit/ui"
 )
 
-// Management edits saved candidates. It never chooses the running processor.
-func (a *Controller) generationManagement(c *ui.Context) {
-	ui.Column(c).FillWidth().Gap(0).Children(func() { a.generationManagementContent(c) })
-}
-
 func (a *Controller) generationManagementContent(c *ui.Context) {
 	tok := a.tokens()
 	s := &a.integrations

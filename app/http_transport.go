@@ -3,14 +3,12 @@ package app
 import (
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
-	"os"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/zwhu/memlane/app/api"
+	"github.com/zwhu/memlane/app/settings"
 	"github.com/zwhu/memlane/internal/controlplane"
 )
 
@@ -74,38 +72,6 @@ func httpStatusCode(err error) (int, bool) {
 	return 0, false
 }
 
-const maxCachedTokenBytes = 64 << 10
-
 func readCachedToken(path string, minLen int, requirePrivate bool) (string, error) {
-	flags := os.O_RDONLY | syscall.O_NONBLOCK
-	unavailable := "credential unavailable"
-	if requirePrivate {
-		flags |= syscall.O_NOFOLLOW
-		unavailable = "private credential unavailable"
-	}
-	f, err := os.OpenFile(path, flags, 0)
-	if err != nil {
-		return "", errors.New(unavailable)
-	}
-	defer f.Close()
-
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || (requirePrivate && info.Mode().Perm()&0077 != 0) {
-		return "", errors.New(unavailable)
-	}
-	if info.Size() > maxCachedTokenBytes {
-		return "", errors.New("credential too large")
-	}
-	raw, err := io.ReadAll(io.LimitReader(f, maxCachedTokenBytes+1))
-	if err != nil {
-		return "", err
-	}
-	if int64(len(raw)) > maxCachedTokenBytes {
-		return "", errors.New("credential too large")
-	}
-	token := strings.TrimSpace(string(raw))
-	if len(token) < minLen {
-		return "", errors.New("credential too short")
-	}
-	return token, nil
+	return settings.ReadCredential(path, minLen, requirePrivate)
 }

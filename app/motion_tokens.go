@@ -22,10 +22,6 @@ func (t *poseEnterTracker) apply(c *ui.Context, el ui.Element, key string, run u
 	return t.Apply(c, el, key, run, start, rest, delay, restAnim)
 }
 
-func (t *poseEnterTracker) applyWith(c *ui.Context, el ui.Element, key string, run uint64, start, rest ui.Pose, delay time.Duration, enterAnim, restAnim ui.Animation) ui.Element {
-	return t.ApplyWith(c, el, key, run, start, rest, delay, enterAnim, restAnim)
-}
-
 func (a *App) v4PageEnter(c *ui.Context, el ui.Element, key string, run uint64) ui.Element {
 	return a.poseEnter.PageEnter(c, el, key, run)
 }
@@ -46,10 +42,6 @@ func (a *App) v4ContentFade(c *ui.Context, el ui.Element, key string, run uint64
 	return a.poseEnter.ContentFade(c, el, key, run)
 }
 
-func v4HeatmapWaveElapsed(c *ui.Context, p *ui.Painter, start time.Time, total time.Duration) (float64, bool) {
-	return kitui.HeatmapWaveElapsed(c, p, start, total)
-}
-
 func v4BouncyScale(t float64) float32 {
 	return kitui.BouncyScale(t)
 }
@@ -64,14 +56,6 @@ func v4DialogTransition() ui.ElementTransition {
 
 func v4Spinner(c *ui.Context) ui.Element {
 	return kitui.Spinner(c, &tok.Tokens)
-}
-
-func v4SkeletonBar(c *ui.Context, width, height, cornerRadius float32) ui.Element {
-	return kitui.SkeletonBar(c, &tok.Tokens, width, height, cornerRadius)
-}
-
-func v4RowInteractive(el ui.Element) ui.Element {
-	return kitui.RowInteractive(el)
 }
 
 func v4ButtonPress(el ui.Element, pressedScale float32) ui.Element {

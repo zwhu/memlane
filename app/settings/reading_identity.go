@@ -57,16 +57,21 @@ func EffectiveReadingEndpoint(cfg Config) (endpointURL, tokenFile string, usingC
 }
 
 func readingIdentityPair(c Client) (full, base string, err error) {
-	serviceURL, tokenFile, usingControl := EffectiveReadingEndpoint(c.Config)
+	return ReadingIdentityPair(c.Config, c.PolicyRevision)
+}
+
+// ReadingIdentityPair returns the reading identity with and without the policy revision.
+func ReadingIdentityPair(cfg Config, policyRevision string) (full, base string, err error) {
+	serviceURL, tokenFile, usingControl := EffectiveReadingEndpoint(cfg)
 	if usingControl && tokenFile == "" {
 		return "", "", fmt.Errorf("local gateway credential unavailable")
 	}
 	var token string
 	if tokenFile != "" {
 		if usingControl {
-			token, err = readCachedToken(tokenFile, 32, true)
+			token, err = ReadCredential(tokenFile, 32, true)
 		} else {
-			token, err = readCachedToken(tokenFile, 0, false)
+			token, err = ReadCredential(tokenFile, 0, false)
 		}
 		if err != nil {
 			if usingControl {
@@ -76,10 +81,10 @@ func readingIdentityPair(c Client) (full, base string, err error) {
 		}
 	}
 	prefix := cachedReadingPrefix(serviceURL, tokenFile, token)
-	if c.PolicyRevision == "" {
+	if policyRevision == "" {
 		return prefix, prefix, nil
 	}
-	return prefix + c.PolicyRevision, prefix, nil
+	return prefix + policyRevision, prefix, nil
 }
 
 func readingIdentity(c Client) (string, error) {

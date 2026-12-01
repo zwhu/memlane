@@ -10,6 +10,37 @@ import (
 
 var generationValidationPollInterval = 2 * time.Second
 
+func generationValidationPath(operation string) string {
+	return "/v1/generation/validations/" + url.PathEscape(operation)
+}
+
+func (c ProjectControlClient) readGenerationValidation(parent context.Context, operation string, out *GenerationValidation) error {
+	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
+	defer cancel()
+	return c.request(ctx, http.MethodGet, generationValidationPath(operation), nil, out)
+}
+
+var errGenerationValidationExitUnconfirmed = errors.New("尚未确认验证进程已退出")
+
+func (c ProjectControlClient) stopGenerationValidation(operation string, revision int64) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	var receipt struct {
+		Result struct {
+			Operation string `json:"operation_id"`
+			Exited    bool   `json:"local_process_exited"`
+		} `json:"result"`
+	}
+	payload := map[string]any{"expected_revision": revision, "operation_id": integrationOperation()}
+	if err := c.request(ctx, http.MethodDelete, generationValidationPath(operation), payload, &receipt); err != nil {
+		return err
+	}
+	if receipt.Result.Operation != operation || !receipt.Result.Exited {
+		return errGenerationValidationExitUnconfirmed
+	}
+	return nil
+}
+
 func (a *Controller) pollGenerationValidation(operation string) {
 	a.pollGenerationValidationWithTiming(operation, generationValidationPollInterval, 7*time.Minute)
 }
@@ -33,7 +64,7 @@ func (a *Controller) pollGenerationValidationWithTiming(operation string, interv
 			if errors.Is(parent.Err(), context.DeadlineExceeded) {
 				a.dispatch(func() {
 					s := &a.integrations
-					if s.ValidationOperation == operation && (s.Validation.Status == "running" || s.Validation.Status == "queued") {
+					if s.ValidationOperation == operation && generationValidationActive(s.Validation) {
 						s.GenerationAgentApply = false
 						s.Error = "等待验证回执超时，请核对原验证；不会重新发起验证。"
 					}
@@ -41,10 +72,8 @@ func (a *Controller) pollGenerationValidationWithTiming(operation string, interv
 			}
 		}()
 		for {
-			ctx, cancel := context.WithTimeout(parent, 10*time.Second)
 			var receipt GenerationValidation
-			err := client.request(ctx, "GET", "/v1/generation/validations/"+url.PathEscape(operation), nil, &receipt)
-			cancel()
+			err := client.readGenerationValidation(parent, operation, &receipt)
 			if parent.Err() != nil {
 				return
 			}
@@ -57,7 +86,7 @@ func (a *Controller) pollGenerationValidationWithTiming(operation string, interv
 				}
 				cancel()
 			}
-			terminal := err != nil || (receipt.Status != "running" && receipt.Status != "queued")
+			terminal := err != nil || !generationValidationActive(receipt)
 			a.dispatch(func() {
 				if a.integrations.ValidationOperation != operation {
 					return
@@ -122,31 +151,22 @@ func (a *Controller) cancelGenerationValidation() {
 	operation := s.ValidationOperation
 	revision := s.Generation.Revision
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-		defer cancel()
-		var receipt struct {
-			Result struct {
-				Operation string `json:"operation_id"`
-				Exited    bool   `json:"local_process_exited"`
-			} `json:"result"`
-		}
-		err := client.request(ctx, "DELETE", "/v1/generation/validations/"+url.PathEscape(operation), map[string]any{"expected_revision": revision, "operation_id": integrationOperation()}, &receipt)
+		err := client.stopGenerationValidation(operation, revision)
 		a.dispatch(func() {
 			s.Busy = false
-			if err != nil {
-				var rejected *ControlResponseError
-				if errors.As(err, &rejected) && rejected.Status == http.StatusNotFound && rejected.Code == "generation_validation_not_found" {
-					s.Validation = GenerationValidation{Status: "result_unknown", ErrorCode: "validation_not_recorded"}
-					s.Message = ""
-					s.Error = "未找到该次验证记录，可能尚未成功提交，可点击「重新验证」重新发起。"
-					a.finishGenerationOperation(operation)
-					a.RefreshIntegrations()
-					return
-				}
-				s.Error = "停止验证的结果未确认，请核对原验证"
-			} else if receipt.Result.Operation != operation || !receipt.Result.Exited {
+			switch {
+			case IsControlErrorCode(err, http.StatusNotFound, "generation_validation_not_found"):
+				s.Validation = GenerationValidation{Status: "result_unknown", ErrorCode: "validation_not_recorded"}
+				s.Message = ""
+				s.Error = "未找到该次验证记录，可能尚未成功提交，可点击「重新验证」重新发起。"
+				a.finishGenerationOperation(operation)
+				a.RefreshIntegrations()
+				return
+			case errors.Is(err, errGenerationValidationExitUnconfirmed):
 				s.Error = "尚未确认验证进程已退出，请核对原验证"
-			} else {
+			case err != nil:
+				s.Error = "停止验证的结果未确认，请核对原验证"
+			default:
 				s.Error = ""
 				s.Message = "已请求停止验证；远端请求结果仍以回执为准"
 				s.MessageScope = "generation"

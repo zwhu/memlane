@@ -58,7 +58,6 @@ func (a *App) runUnifiedSearch(retry bool) {
 }
 func (a *App) searchSubmitOrOpen()       { a.searchPage.SubmitOrOpen() }
 func (a *App) visibleSearchRows() []Item { return a.searchPage.VisibleRows() }
-func (a *App) cancelChangedSearch()      { a.searchPage.CancelChanged() }
 func (a *App) returnToSearch()           { a.searchPage.ReturnToSearch() }
 
 func (a *App) openSearchResult(i Item) error {

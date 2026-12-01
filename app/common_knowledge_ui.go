@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/egoist/mygo/ui"
 	"github.com/zwhu/memlane/app/reading"
 )
 
@@ -46,8 +45,6 @@ func (a *App) commonCategoryFilter() string {
 	}
 	return ""
 }
-
-func (a *App) commonActions(c *ui.Context, i Item) { a.commonReadActions(c, i) }
 
 func (a *App) deleteCommonKnowledge(document Document) {
 	p, ok := a.current()
@@ -108,8 +105,6 @@ func (a *App) deleteCommonKnowledge(document Document) {
 		})
 	}()
 }
-
-func (a *App) commonEditor(c *ui.Context) { a.commonKnowledgeEditor(c) }
 
 func (a *App) saveCommonKnowledge() {
 	e := &a.commonEdit

@@ -23,13 +23,6 @@ var commonCategoryLabel = reading.CommonCategoryLabel
 func commonHasDraft(e commonEditorState) bool {
 	return e.HasDraft()
 }
-
-func commonButton(c *ui.Context, label string, primary bool, fn func()) ui.Element {
-	if primary {
-		return ui.PrimaryButton(c, label).OnClick(fn)
-	}
-	return textButton(c, label, fn)
-}
 func (a *App) beginCommonDraft(item *Item) {
 	e := &a.commonEdit
 	a.projectUI.InfoOpen = false

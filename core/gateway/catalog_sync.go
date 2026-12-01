@@ -302,7 +302,23 @@ func (s *Server) SyncCatalog(ctx context.Context) (*engine.SyncStats, error) {
 // SyncDatasetCatalog incrementally refreshes a single dataset's catalog projection.
 // If the dataset is no longer managed (e.g. project removed while a job was in flight),
 // it cleans up any residual catalog rows instead of resurrecting a ghost catalog.
-func (s *Server) SyncDatasetCatalog(ctx context.Context, datasetID string) (statsOut *engine.SyncStats, err error) {
+func (s *Server) SyncDatasetCatalog(ctx context.Context, datasetID string) (*engine.SyncStats, error) {
+	return s.syncDataset(ctx, datasetID, syncDatasetCatalog)
+}
+
+// SyncDatasetSessions refreshes only catalog_sessions for a single dataset without rewriting catalog_docs.
+func (s *Server) SyncDatasetSessions(ctx context.Context, datasetID string) (*engine.SyncStats, error) {
+	return s.syncDataset(ctx, datasetID, syncDatasetSessions)
+}
+
+type datasetSyncMode uint8
+
+const (
+	syncDatasetCatalog datasetSyncMode = iota
+	syncDatasetSessions
+)
+
+func (s *Server) syncDataset(ctx context.Context, datasetID string, mode datasetSyncMode) (statsOut *engine.SyncStats, err error) {
 	if s.cfg.Projector == nil {
 		return &engine.SyncStats{}, nil
 	}
@@ -312,7 +328,8 @@ func (s *Server) SyncDatasetCatalog(ctx context.Context, datasetID string) (stat
 	}
 	defer s.catalogSync.lockDataset(dsID)()
 	started := time.Now()
-	attempt, err := s.cfg.Store.BeginCatalogPublishAttempt(ctx, dsID, false)
+	sessionsOnly := mode == syncDatasetSessions
+	attempt, err := s.cfg.Store.BeginCatalogPublishAttempt(ctx, dsID, sessionsOnly)
 	if err != nil {
 		return nil, err
 	}
@@ -331,13 +348,15 @@ func (s *Server) SyncDatasetCatalog(ctx context.Context, datasetID string) (stat
 		}
 		return &engine.SyncStats{Duration: time.Since(started)}, nil
 	}
-	hints, err := s.cfg.Store.ListCatalogTitleHints(ctx, []string{target.Target.DatasetID})
-	if err != nil {
-		return nil, err
+	opts := engine.CatalogSnapshotOptions{SessionsOnly: sessionsOnly}
+	if !sessionsOnly {
+		hints, err := s.cfg.Store.ListCatalogTitleHints(ctx, []string{target.Target.DatasetID})
+		if err != nil {
+			return nil, err
+		}
+		opts.TitleHints = toEngineTitleHints(hints)
 	}
-	snap, err := s.cfg.Projector.SnapshotCatalog(ctx, []engine.CatalogDatasetTarget{target.Target}, engine.CatalogSnapshotOptions{
-		TitleHints: toEngineTitleHints(hints),
-	})
+	snap, err := s.cfg.Projector.SnapshotCatalog(ctx, []engine.CatalogDatasetTarget{target.Target}, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -353,89 +372,37 @@ func (s *Server) SyncDatasetCatalog(ctx context.Context, datasetID string) (stat
 		return &engine.SyncStats{Duration: time.Since(started)}, nil
 	}
 	if snap == nil || len(snap.Datasets) == 0 {
-		if err := s.cfg.Store.FinishCatalogPublishAttempt(ctx, targetAfter.Target.DatasetID, targetAfter.ProjectID, "ok", "", attempt); err != nil {
-			return nil, err
+		if !sessionsOnly {
+			if err := s.cfg.Store.FinishCatalogPublishAttempt(ctx, targetAfter.Target.DatasetID, targetAfter.ProjectID, "ok", "", attempt); err != nil {
+				return nil, err
+			}
 		}
 		return &engine.SyncStats{Duration: time.Since(started)}, nil
 	}
-	var pubInput domain.CatalogPublishInput
-	found := false
-	for _, ds := range snap.Datasets {
-		if canonicalDatasetID(ds.DatasetID) == targetAfter.Target.DatasetID {
-			pubInput = toDomainPublishInput(ds)
-			pubInput.DatasetID = targetAfter.Target.DatasetID
-			found = true
-			break
-		}
-	}
-	if !found {
-		pubInput = domain.CatalogPublishInput{DatasetID: targetAfter.Target.DatasetID, Exists: false}
-	}
-	pubInput.Attempt = attempt
-	stats, err := s.cfg.Store.PublishDatasetCatalog(ctx, pubInput)
-	if err != nil {
-		return nil, err
-	}
-	return toEngineSyncStats(stats, time.Since(started)), nil
-}
 
-// SyncDatasetSessions refreshes only catalog_sessions for a single dataset without rewriting catalog_docs.
-func (s *Server) SyncDatasetSessions(ctx context.Context, datasetID string) (statsOut *engine.SyncStats, err error) {
-	if s.cfg.Projector == nil {
-		return &engine.SyncStats{}, nil
-	}
-	dsID := canonicalDatasetID(datasetID)
-	if dsID == "" {
-		return &engine.SyncStats{}, nil
-	}
-	defer s.catalogSync.lockDataset(dsID)()
-	started := time.Now()
-	attempt, err := s.cfg.Store.BeginCatalogPublishAttempt(ctx, dsID, true)
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		if err != nil {
-			err = &catalogRefreshError{err: err, attempt: attempt}
-		}
-	}()
-	target, managed, err := s.resolveManagedDatasetTarget(ctx, dsID)
-	if err != nil {
-		return nil, err
-	}
-	if !managed || !attempt.Started() {
-		if err := s.cfg.Store.DeleteCatalogForDataset(ctx, dsID); err != nil {
-			return nil, err
-		}
-		return &engine.SyncStats{Duration: time.Since(started)}, nil
-	}
-	snap, err := s.cfg.Projector.SnapshotCatalog(ctx, []engine.CatalogDatasetTarget{target.Target}, engine.CatalogSnapshotOptions{
-		SessionsOnly: true,
-	})
-	if err != nil {
-		return nil, err
-	}
-	targetAfter, stillManaged, err := s.resolveManagedDatasetTarget(ctx, target.Target.DatasetID)
-	if err != nil {
-		return nil, err
-	}
-	if !stillManaged {
-		if err := s.cfg.Store.DeleteCatalogForDataset(ctx, target.Target.DatasetID); err != nil {
-			return nil, err
-		}
-		return &engine.SyncStats{Duration: time.Since(started)}, nil
-	}
-	if snap == nil || len(snap.Datasets) == 0 {
-		return &engine.SyncStats{Duration: time.Since(started)}, nil
-	}
-	var sessions []domain.CatalogSession
-	for _, ds := range snap.Datasets {
-		if canonicalDatasetID(ds.DatasetID) == targetAfter.Target.DatasetID {
-			sessions = toDomainSessions(ds.Sessions)
+	var selected *engine.CatalogDatasetSnapshot
+	for i := range snap.Datasets {
+		if canonicalDatasetID(snap.Datasets[i].DatasetID) == targetAfter.Target.DatasetID {
+			selected = &snap.Datasets[i]
 			break
 		}
 	}
-	stats, err := s.cfg.Store.PublishDatasetSessions(ctx, targetAfter.Target.DatasetID, sessions)
+	var stats *domain.CatalogPublishStats
+	if sessionsOnly {
+		var sessions []domain.CatalogSession
+		if selected != nil {
+			sessions = toDomainSessions(selected.Sessions)
+		}
+		stats, err = s.cfg.Store.PublishDatasetSessions(ctx, targetAfter.Target.DatasetID, sessions)
+	} else {
+		var input domain.CatalogPublishInput
+		if selected != nil {
+			input = toDomainPublishInput(*selected)
+		}
+		input.DatasetID = targetAfter.Target.DatasetID
+		input.Attempt = attempt
+		stats, err = s.cfg.Store.PublishDatasetCatalog(ctx, input)
+	}
 	if err != nil {
 		return nil, err
 	}
