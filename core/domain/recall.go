@@ -46,6 +46,7 @@ type RecallHit struct{ DatasetID, DocumentID string }
 type RecallEventInput struct {
 	AgentID, EventID, Channel, ReceivedAt string
 	Hits                                  []RecallHit
+	Queries                               []string // Canonical primary and expansion terms, when expansion was used.
 }
 
 type RecallDocCount struct {
@@ -94,7 +95,7 @@ func (s *Store) recordRecallEvent(ctx context.Context, in RecallEventInput, coun
 		return strings.Compare(a.DocumentID, b.DocumentID)
 	})
 	hits = slices.Compact(hits)
-	hash, err := recallPayloadHash(in.Channel, hits)
+	hash, err := recallEventRequestHash(in.Channel, hits, in.Queries)
 	if err != nil {
 		return false, err
 	}
@@ -193,6 +194,25 @@ func recallPayloadHash(channel string, hits []RecallHit) (string, error) {
 	}
 	payload.WriteString("]]")
 	digest := sha256.Sum256([]byte(payload.String()))
+	return hex.EncodeToString(digest[:]), nil
+}
+
+func recallEventRequestHash(channel string, hits []RecallHit, queries []string) (string, error) {
+	if len(queries) == 0 {
+		return recallPayloadHash(channel, hits)
+	}
+	if hits == nil {
+		hits = []RecallHit{}
+	}
+	payload, err := json.Marshal(struct {
+		Channel string      `json:"channel"`
+		Hits    []RecallHit `json:"hits"`
+		Queries []string    `json:"queries"`
+	}{channel, hits, queries})
+	if err != nil {
+		return "", err
+	}
+	digest := sha256.Sum256(payload)
 	return hex.EncodeToString(digest[:]), nil
 }
 

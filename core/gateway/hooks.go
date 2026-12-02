@@ -842,6 +842,7 @@ type recallRequest struct {
 	CapturePrompt string                  `json:"capture_prompt"`
 	hookScope
 	Query                 string            `json:"query"`
+	Queries               json.RawMessage   `json:"queries"`
 	Q                     string            `json:"q"`
 	DatasetIDs            []string          `json:"dataset_ids"`
 	Kind                  string            `json:"kind"`
@@ -1246,6 +1247,11 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 	}
 	req.Mode = mode
 	query := strings.TrimSpace(req.Query)
+	expandedQueries, err := recall.ParseExpandedQueries(query, req.Queries)
+	if err != nil {
+		writeError(w, 400, "invalid_recall", "queries must be an array of up to 4 strings")
+		return
+	}
 	if req.Purpose == "" && query == "" {
 		writeError(w, 400, "invalid_recall", "query and valid recall channel required")
 		return
@@ -1291,6 +1297,8 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 			})
 			return
 		}
+		// The length was already validated before resolving scopes.
+		expandedQueries, _ = recall.NormalizeExpandedQueries(query, expandedQueries)
 	} else if req.Purpose == "" && strings.TrimSpace(req.SessionID) != "" && (ownership != sessionOwnershipConflict || len(archivedHistory) > 0) {
 		provenance := req.Provenance
 		projectID := ""
@@ -1345,6 +1353,7 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 		Engine:                s.cfg.Engine,
 		Scopes:                authScopes,
 		Query:                 query,
+		Queries:               expandedQueries,
 		Mode:                  mode,
 		Limit:                 limit,
 		Kind:                  kind,
@@ -1371,7 +1380,12 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 			contextText = strings.TrimSpace(contextText + "\n\nRecent session history\n" + localContext)
 		}
 	}
-	event := domain.RecallEventInput{AgentID: agent.ID, EventID: rand.Text(), Channel: req.Channel}
+	event := domain.RecallEventInput{
+		AgentID: agent.ID,
+		EventID: rand.Text(),
+		Channel: req.Channel,
+		Queries: recall.CanonicalAuditQueries(query, expandedQueries),
+	}
 	for _, hit := range hits {
 		event.Hits = append(event.Hits, domain.RecallHit{DatasetID: hit.DatasetID, DocumentID: hit.DocumentID})
 	}

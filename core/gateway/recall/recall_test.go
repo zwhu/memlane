@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
+	"testing/synctest"
 
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/engine"
@@ -309,5 +312,307 @@ func TestNullScoreRanksAfterExplicitZeroAndPositiveScores(t *testing.T) {
 	want := []string{"zero-score", "positive-score", "null-score"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("hit order = %v, want %v", got, want)
+	}
+}
+
+func TestParseExpandedQueries(t *testing.T) {
+	for _, raw := range []string{
+		`"other"`, `1`, `{}`, `true`, `null`, `[`, `[] true`,
+		`[1]`, `[null]`, `[true]`, `[{}]`, `[[]]`, `["","","","",""]`,
+	} {
+		t.Run(raw, func(t *testing.T) {
+			if got, err := ParseExpandedQueries("query", json.RawMessage(raw)); got != nil || !errors.Is(err, domain.ErrInvalidArgument) {
+				t.Fatalf("got %v, %v", got, err)
+			}
+		})
+	}
+	for _, raw := range []string{"", "  ", "[]", `[" ", " QUERY "]`} {
+		if got, err := ParseExpandedQueries("query", json.RawMessage(raw)); got != nil || err != nil {
+			t.Fatalf("empty expansion %q got %v, %v", raw, got, err)
+		}
+	}
+	got, err := ParseExpandedQueries(" Query ", json.RawMessage(`[" PNPM ", "pnpm", " 依赖管理 ", "QUERY"]`))
+	if err != nil || !slices.Equal(got, []string{"PNPM", "依赖管理"}) {
+		t.Fatalf("normalized expansion = %v, %v", got, err)
+	}
+	if canonical := CanonicalAuditQueries(" Query ", got); !slices.Equal(canonical, []string{"query", "pnpm", "依赖管理"}) {
+		t.Fatalf("canonical queries = %v", canonical)
+	}
+	if got := CanonicalAuditQueries("query", nil); got != nil {
+		t.Fatalf("single query audit = %v", got)
+	}
+	if _, err := Execute(t.Context(), SearchOptions{Queries: make([]string, 5)}); !errors.Is(err, domain.ErrInvalidArgument) {
+		t.Fatalf("oversized direct request: %v", err)
+	}
+}
+
+func TestExecuteSingleQueryPreservesRawScore(t *testing.T) {
+	for _, queries := range [][]string{nil, {" ", " QUERY "}} {
+		calls := 0
+		eng := &stubSearchEngine{search: func(_ context.Context, req engine.SearchRequest) (engine.SearchResult, error) {
+			calls++
+			if req.Query != " query " {
+				t.Errorf("engine query = %q", req.Query)
+			}
+			return engine.SearchResult{OK: true, Hits: []engine.SearchHit{{DatasetID: "ds", DocumentID: "doc", Score: .17}}}, nil
+		}}
+		out, err := Execute(t.Context(), SearchOptions{
+			Engine: eng, Scopes: []AuthorizedScope{{Scope: engine.Scope{DatasetID: "ds"}, Kind: ScopeKindProject}},
+			Query: " query ", Queries: queries,
+		})
+		if err != nil || calls != 1 || len(out.Hits) != 1 || out.Hits[0].Score != .17 {
+			t.Fatalf("single query %v: calls=%d, output=%+v, err=%v", queries, calls, out, err)
+		}
+	}
+}
+
+func TestExecuteExpandedQueryRRF(t *testing.T) {
+	const ds = "ds"
+	metadata := map[string]any{"origin": "primary"}
+	eng := &stubSearchEngine{search: func(_ context.Context, req engine.SearchRequest) (engine.SearchResult, error) {
+		var hits []engine.SearchHit
+		switch req.Query {
+		case "manager":
+			hits = []engine.SearchHit{
+				{DatasetID: ds, DocumentID: "both", Title: "worse duplicate", Score: .9},
+				{DatasetID: ds, DocumentID: "main", Score: .2},
+				{DatasetID: ds, DocumentID: "both", Title: "primary title", Snippet: "primary snippet", Metadata: metadata, Score: .1},
+			}
+		case "pnpm":
+			hits = []engine.SearchHit{
+				{DatasetID: ds, DocumentID: "expansion", Score: .1},
+				{DatasetID: ds, DocumentID: "both", Title: "extension title", ScoreMissing: true},
+				{DatasetID: "private", DocumentID: "leak", Score: .001},
+				{DatasetID: ds, DocumentID: " ", Score: .001},
+				{DatasetID: ds, DocumentID: "filtered", Score: .001},
+			}
+		}
+		return engine.SearchResult{OK: true, Hits: hits}, nil
+	}}
+	opts := SearchOptions{
+		Engine: eng, Scopes: []AuthorizedScope{{Scope: engine.Scope{DatasetID: ds}, Kind: ScopeKindProject}},
+		Query: " 包管理器 ", Queries: []string{" pnpm "},
+		HitFilter: func(hits []engine.SearchHit) []engine.SearchHit {
+			return slices.DeleteFunc(slices.Clone(hits), func(hit engine.SearchHit) bool { return hit.DocumentID == "filtered" })
+		},
+	}
+	distance := func(rrf float64) float64 { return 1 / (1 + 60*rrf) }
+	out, err := Execute(t.Context(), opts)
+	if err != nil || len(out.Hits) != 2 || out.Hits[0].DocumentID != "expansion" ||
+		math.Abs(out.Hits[0].Score-distance(.6/61)) > 1e-14 || out.Hits[1].ScoreMissing {
+		t.Fatalf("expansion after primary miss: %+v, %v", out, err)
+	}
+	opts.Query = " manager "
+	out, err = Execute(t.Context(), opts)
+	if err != nil || len(out.Hits) != 3 {
+		t.Fatalf("fused hits: %+v, %v", out, err)
+	}
+	for i, want := range []struct {
+		id  string
+		rrf float64
+	}{{"both", 1.0/61 + .6/62}, {"main", 1.0 / 62}, {"expansion", .6 / 61}} {
+		hit := out.Hits[i]
+		if hit.DocumentID != want.id || hit.ScoreMissing || math.Abs(hit.Score-distance(want.rrf)) > 1e-14 {
+			t.Fatalf("hit %d = %+v, want %q distance %.16g", i, hit, want.id, distance(want.rrf))
+		}
+	}
+	hit := out.Hits[0]
+	if hit.Title != "primary title" || hit.Snippet != "primary snippet" || hit.Metadata["origin"] != "primary" {
+		t.Fatalf("representative hit = %+v", hit)
+	}
+	hit.Metadata["origin"] = "changed"
+	if metadata["origin"] != "primary" {
+		t.Fatal("fused metadata shares the engine map")
+	}
+}
+
+func TestExecuteExpandedQueryTiesAndLimit(t *testing.T) {
+	eng := &stubSearchEngine{search: func(_ context.Context, req engine.SearchRequest) (engine.SearchResult, error) {
+		var hits []engine.SearchHit
+		switch {
+		case req.Query == "pnpm" && req.Scopes[0].DatasetID == "z":
+			hits = []engine.SearchHit{{DatasetID: "z", DocumentID: "first"}}
+		case req.Query == "npm" && req.Scopes[0].DatasetID == "a":
+			hits = []engine.SearchHit{{DatasetID: "a", DocumentID: "z-first"}}
+		case req.Query == "yarn" && req.Scopes[0].DatasetID == "a":
+			hits = []engine.SearchHit{{DatasetID: "a", DocumentID: "a-first"}}
+		}
+		return engine.SearchResult{OK: true, Hits: hits}, nil
+	}}
+	out, err := Execute(t.Context(), SearchOptions{
+		Engine: eng, Scopes: []AuthorizedScope{
+			{Scope: engine.Scope{DatasetID: "z"}, Kind: ScopeKindProject},
+			{Scope: engine.Scope{DatasetID: "a"}, Kind: ScopeKindProject},
+		}, Query: "manager", Queries: []string{"pnpm", "npm", "yarn"}, Limit: 2,
+	})
+	if err != nil || len(out.Hits) != 2 || out.Hits[0].DatasetID != "a" || out.Hits[1].DatasetID != "a" ||
+		out.Hits[0].DocumentID != "a-first" || out.Hits[1].DocumentID != "z-first" || out.Hits[0].Score != out.Hits[1].Score {
+		t.Fatalf("tied hits with limit: %+v, %v", out, err)
+	}
+}
+
+func TestExecuteExpandedQueryGraphAndFilters(t *testing.T) {
+	const ds = "project"
+	first := engine.GraphSearchEdge{Text: "depends on a"}
+	second := engine.GraphSearchEdge{Text: "depends on a", Authoritative: true}
+	var requestsMu sync.Mutex
+	var requests []engine.SearchRequest
+	eng := &stubSearchEngine{search: func(_ context.Context, req engine.SearchRequest) (engine.SearchResult, error) {
+		requestsMu.Lock()
+		requests = append(requests, req)
+		requestsMu.Unlock()
+		if req.Scopes[0].DatasetID != ds {
+			return engine.SearchResult{OK: true}, nil
+		}
+		gc := &engine.GraphSearchContext{
+			Entities: []engine.GraphSearchEntity{
+				{DatasetID: ds, Name: "Pkg", Type: "tool", Edges: []engine.GraphSearchEdge{first}, Conflicts: []string{" old "}},
+				{DatasetID: "private", Name: "Forbidden"},
+				{DatasetID: "common", Name: "WrongScope"},
+			},
+			Facts:           []engine.GraphSearchFact{{DatasetID: ds, Text: " fact "}, {DatasetID: "private", Text: "hidden"}},
+			Conflicts:       []engine.GraphSearchConflict{{DatasetID: ds, Text: " issue "}, {DatasetID: "private", Text: "hidden"}},
+			CodeFacts:       []engine.CodeSearchFact{{DatasetID: ds, Name: "fn1"}, {DatasetID: "private", Name: "hidden"}},
+			SessionGuidance: "primary",
+		}
+		if req.Query != "manager" {
+			gc.Entities[0] = engine.GraphSearchEntity{DatasetID: ds, Name: " Pkg ", Type: "tool ", Edges: []engine.GraphSearchEdge{first, second},
+				Conflicts: []string{"old", " new ", " "}}
+			gc.CodeFacts = append(gc.CodeFacts, engine.CodeSearchFact{DatasetID: ds, Name: "fn2"}, engine.CodeSearchFact{DatasetID: ds, Name: "fn3"})
+			gc.SessionGuidance = "expansion"
+			gc.DegradedToChunks = true
+		}
+		return engine.SearchResult{OK: true, GraphContext: gc}, nil
+	}}
+	opts := SearchOptions{
+		Engine: eng, Scopes: []AuthorizedScope{
+			{Scope: engine.Scope{DatasetID: "common", UserID: "owner"}, Kind: ScopeKindCommon},
+			{Scope: engine.Scope{DatasetID: ds, UserID: "owner"}, Kind: ScopeKindProject},
+		},
+		Query: "manager", Queries: []string{"pnpm", "npm"}, Limit: 2, Kind: "document", NodeSets: []string{"docs"},
+		SessionID: "session", IncludeSessionContext: true,
+	}
+	out, err := Execute(t.Context(), opts)
+	if len(requests) != 6 {
+		t.Fatalf("got %d search requests", len(requests))
+	}
+	seen := map[[2]string]bool{}
+	for _, req := range requests {
+		if len(req.Scopes) != 1 {
+			t.Fatalf("scope fanout = %+v", req)
+		}
+		sc := req.Scopes[0]
+		key := [2]string{req.Query, sc.DatasetID}
+		attachSession := key == [2]string{"manager", ds}
+		wantSession := ""
+		if attachSession {
+			wantSession = "session"
+		}
+		f := req.Filters
+		if seen[key] || sc.UserID != "owner" || !f.MultiScope || req.Limit != 2 || f.Limit != 2 || f.Kind != "document" ||
+			!slices.Equal(f.NodeSets, []string{"docs"}) || f.IncludeSessionContext != attachSession || f.SessionID != wantSession {
+			t.Fatalf("incorrect search request %+v", req)
+		}
+		seen[key] = true
+	}
+	gc := out.GraphContext
+	if err != nil || gc == nil || !out.DegradedToChunks || gc.SessionGuidance != "primary" || len(gc.Entities) != 1 ||
+		!slices.Equal(gc.Facts, []engine.GraphSearchFact{{DatasetID: ds, Text: "fact"}}) ||
+		!slices.Equal(gc.Conflicts, []engine.GraphSearchConflict{{DatasetID: ds, Text: "issue"}}) ||
+		len(gc.CodeFacts) != 2 || gc.CodeFacts[0].Name != "fn1" || gc.CodeFacts[1].Name != "fn2" {
+		t.Fatalf("merged graph = %+v, %v", gc, err)
+	}
+	entity := gc.Entities[0]
+	if entity.Name != "Pkg" || entity.Type != "tool" || !slices.Equal(entity.Edges, []engine.GraphSearchEdge{first, second}) ||
+		!slices.Equal(entity.Conflicts, []string{"old", "new"}) {
+		t.Fatalf("merged entity = %+v", entity)
+	}
+}
+
+func TestExecuteExpandedQueriesLimitConcurrentSearches(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		starts := make(chan struct{}, 6)
+		release := make(chan struct{})
+		eng := &stubSearchEngine{search: func(_ context.Context, _ engine.SearchRequest) (engine.SearchResult, error) {
+			starts <- struct{}{}
+			<-release
+			return engine.SearchResult{OK: true}, nil
+		}}
+		done := make(chan error, 1)
+		go func() {
+			_, err := Execute(t.Context(), SearchOptions{
+				Engine: eng, Scopes: []AuthorizedScope{
+					{Scope: engine.Scope{DatasetID: "a"}, Kind: ScopeKindProject},
+					{Scope: engine.Scope{DatasetID: "b"}, Kind: ScopeKindProject},
+				}, Query: "primary", Queries: []string{"second", "third"},
+			})
+			done <- err
+		}()
+		synctest.Wait()
+		concurrent := len(starts)
+		close(release)
+		if err := <-done; err != nil || concurrent != 4 || len(starts) != 6 {
+			t.Fatalf("searches: concurrent=%d total=%d err=%v", concurrent, len(starts), err)
+		}
+	})
+}
+
+func TestExecuteExpandedQueryFaultTolerance(t *testing.T) {
+	project := AuthorizedScope{Scope: engine.Scope{DatasetID: "p"}, Kind: ScopeKindProject}
+	common := AuthorizedScope{Scope: engine.Scope{DatasetID: "common"}, Kind: ScopeKindCommon}
+	for _, tc := range []struct {
+		name            string
+		scopes          []AuthorizedScope
+		fail            func(engine.SearchRequest) error
+		wantErr         error
+		wantScopeErrors []ScopeError
+	}{
+		{"healthy primary expansion", []AuthorizedScope{project, common}, func(req engine.SearchRequest) error {
+			if req.Scopes[0].DatasetID == "p" && req.Query != "third" {
+				return engine.ErrUnavailable
+			}
+			return nil
+		}, nil, []ScopeError{{"p", ScopeKindProject, "engine_unavailable", "engine unavailable for scope"}}},
+		{"all primary fail", []AuthorizedScope{project, common}, func(req engine.SearchRequest) error {
+			if req.Scopes[0].DatasetID == "p" {
+				if req.Query == "main" {
+					return context.DeadlineExceeded
+				}
+				return engine.ErrUnavailable
+			}
+			return nil
+		}, context.DeadlineExceeded, nil},
+		{"common only partial", []AuthorizedScope{common}, func(req engine.SearchRequest) error {
+			switch req.Query {
+			case "main":
+				return engine.ErrUnavailable
+			case "second":
+				return engine.ErrDatasetNotProvisioned
+			default:
+				return context.DeadlineExceeded
+			}
+		}, nil, []ScopeError{
+			{"common", ScopeKindCommon, "engine_unavailable", "engine unavailable for scope"},
+			{"common", ScopeKindCommon, "engine_timeout", "scope search timed out"},
+		}},
+		{"all common fail", []AuthorizedScope{common}, func(engine.SearchRequest) error {
+			return engine.ErrUnavailable
+		}, engine.ErrUnavailable, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eng := &stubSearchEngine{search: func(_ context.Context, req engine.SearchRequest) (engine.SearchResult, error) {
+				if err := tc.fail(req); err != nil {
+					return engine.SearchResult{}, err
+				}
+				return engine.SearchResult{OK: true, Hits: []engine.SearchHit{{DatasetID: req.Scopes[0].DatasetID, DocumentID: "doc"}}}, nil
+			}}
+			out, err := Execute(t.Context(), SearchOptions{Engine: eng, Scopes: tc.scopes, Query: "main", Queries: []string{"second", "third"}})
+			if !errors.Is(err, tc.wantErr) || !slices.Equal(out.ScopeErrors, tc.wantScopeErrors) || out.Partial != (len(tc.wantScopeErrors) > 0) {
+				t.Fatalf("got %+v, %v", out, err)
+			}
+			if tc.name == "healthy primary expansion" && (len(out.Hits) != 2 || out.Hits[0].DatasetID != "p") {
+				t.Fatalf("healthy primary and common did not survive as a project-first result: %+v", out)
+			}
+		})
 	}
 }

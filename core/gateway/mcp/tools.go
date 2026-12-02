@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/engine"
+	"github.com/zwhu/memlane/core/gateway/recall"
 )
 
 var errRememberUnavailable = errors.New("remember service unavailable")
@@ -45,8 +46,12 @@ func (s *Server) memoryTools() []tool {
 	remember["anyOf"] = []map[string][]string{{"required": {"project_id"}}, {"required": {"project_path"}}}
 	return []tool{
 		{toolDefinition{"remember", "Save content to an authorized project.", remember}, s.remember},
-		{toolDefinition{"recall", "Search authorized memory scopes.", schema(map[string]any{
+		{toolDefinition{"recall", "Search authorized memory scopes. Include queries to improve lexical and graph recall with alternate terms.", schema(map[string]any{
 			"project_id": text, "project_path": text, "query": text, "kind": text,
+			"queries": map[string]any{
+				"type": "array", "items": text, "maxItems": recall.MaxExpandedQueries,
+				"description": `Provide 1–4 synonyms, bilingual variants, or specific tool or symbol names for lexical and graph recall. Example: query="包管理器", queries=["pnpm", "npm", "package manager", "依赖管理"].`,
+			},
 			"mode":  map[string]any{"type": "string", "enum": []string{"hybrid", "graph", "chunks", "code"}, "default": "hybrid"},
 			"limit": map[string]any{"type": "integer", "minimum": 1, "maximum": 50, "default": 10},
 		}, "query")}, s.recall},

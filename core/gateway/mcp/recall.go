@@ -53,13 +53,18 @@ type RecallObservation struct {
 func (s *Server) recall(ctx context.Context, agent domain.Agent, raw json.RawMessage) (any, error) {
 	var args struct {
 		projectSelector
-		Query string            `json:"query"`
-		Kind  string            `json:"kind"`
-		Mode  engine.SearchMode `json:"mode"`
-		Limit int               `json:"limit"`
+		Query   string            `json:"query"`
+		Queries json.RawMessage   `json:"queries"`
+		Kind    string            `json:"kind"`
+		Mode    engine.SearchMode `json:"mode"`
+		Limit   int               `json:"limit"`
 	}
 	if json.Unmarshal(raw, &args) != nil || strings.TrimSpace(args.Query) == "" || args.Limit < 0 {
 		return nil, domain.ErrInvalidArgument
+	}
+	expandedQueries, err := recall.ParseExpandedQueries(args.Query, args.Queries)
+	if err != nil {
+		return nil, err
 	}
 	mode := engine.SearchMode(strings.TrimSpace(string(args.Mode)))
 	if mode == "" {
@@ -89,12 +94,13 @@ func (s *Server) recall(ctx context.Context, agent domain.Agent, raw json.RawMes
 
 	searchCtx, cancel := context.WithTimeout(ctx, s.cfg.SearchTimeout)
 	out, err := recall.Execute(searchCtx, recall.SearchOptions{
-		Engine: s.cfg.Engine,
-		Scopes: scopes,
-		Query:  args.Query,
-		Mode:   mode,
-		Limit:  args.Limit,
-		Kind:   args.Kind,
+		Engine:  s.cfg.Engine,
+		Scopes:  scopes,
+		Query:   args.Query,
+		Queries: expandedQueries,
+		Mode:    mode,
+		Limit:   args.Limit,
+		Kind:    args.Kind,
 	})
 	cancel()
 	if err != nil {
@@ -112,6 +118,7 @@ func (s *Server) recall(ctx context.Context, agent domain.Agent, raw json.RawMes
 		Channel:    "explicit",
 		ReceivedAt: at,
 		Hits:       recorded,
+		Queries:    recall.CanonicalAuditQueries(args.Query, expandedQueries),
 	}); err != nil {
 		log.Printf("mcp recall record query: %s", daemon.RedactLogLine(err.Error()))
 		id = ""

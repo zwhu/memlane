@@ -927,3 +927,183 @@ func allow(t *testing.T, store *domain.Store, kind, id string, access domain.Acc
 	t.Helper()
 	requireOK(t, store.SetACLOverride(t.Context(), domain.ACLOverride{TargetKind: kind, TargetID: id, AgentID: "active", Access: &access}))
 }
+
+func TestRecallExpandedQueriesSchema(t *testing.T) {
+	store, eng := fixture(t)
+	h := newTestServer(t, Config{Store: store, Engine: eng})
+	reply := rpc(t, h, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+	var list struct {
+		Tools []struct {
+			Name, Description string
+			InputSchema       struct {
+				Required   []string
+				Properties map[string]struct {
+					Type, Description string
+					MaxItems          int
+					Items             struct{ Type string }
+				}
+			}
+		}
+	}
+	requireOK(t, json.Unmarshal(reply.Result, &list))
+	for _, tool := range list.Tools {
+		if tool.Name != "recall" {
+			continue
+		}
+		prop := tool.InputSchema.Properties["queries"]
+		if prop.Type != "array" || prop.Items.Type != "string" || prop.MaxItems != 4 ||
+			!strings.Contains(prop.Description, `query="包管理器", queries=["pnpm"`) ||
+			!strings.Contains(tool.Description, "queries") || !slices.Equal(tool.InputSchema.Required, []string{"query"}) {
+			t.Fatalf("unexpected recall schema: %+v", tool)
+		}
+		return
+	}
+	t.Fatal("recall tool missing")
+}
+
+func TestRecallExpandedQueriesFuseAndAuditOnce(t *testing.T) {
+	store, eng := fixture(t)
+	configureScopes(t, store)
+	const ds = "write-dataset"
+	locker := &trackingLocker{}
+	var requestsMu sync.Mutex
+	var queries []string
+	var observations []RecallObservation
+	eng.search = func(_ context.Context, req engine.SearchRequest) (engine.SearchResult, error) {
+		if locker.held.Load() || !slices.Equal(req.Scopes, []engine.Scope{{DatasetID: ds, UserID: activePrincipalID}}) {
+			t.Errorf("search scope or registry lock: %+v", req)
+		}
+		requestsMu.Lock()
+		queries = append(queries, req.Query)
+		requestsMu.Unlock()
+		gc := &engine.GraphSearchContext{Entities: []engine.GraphSearchEntity{
+			{DatasetID: ds, Name: "Packages", Edges: []engine.GraphSearchEdge{{Text: "primary edge"}}},
+		}}
+		out := engine.SearchResult{OK: true, GraphContext: gc}
+		switch strings.ToLower(strings.TrimSpace(req.Query)) {
+		case "manager", "tools":
+			out.Hits = []engine.SearchHit{
+				{DatasetID: ds, DocumentID: "both", Score: .17},
+				{DatasetID: ds, DocumentID: "main", Score: .23},
+			}
+		case "pnpm", "yarn":
+			out.Hits = []engine.SearchHit{
+				{DatasetID: ds, DocumentID: "extra", Score: .01},
+				{DatasetID: ds, DocumentID: "both", Score: .02},
+				{DatasetID: "hidden-dataset", DocumentID: "hidden-doc"},
+			}
+			gc.Entities = []engine.GraphSearchEntity{
+				{DatasetID: ds, Name: " Packages ", Edges: []engine.GraphSearchEdge{{Text: "expansion edge"}}},
+				{DatasetID: "hidden-dataset", Name: "hidden entity"},
+			}
+			gc.Facts = []engine.GraphSearchFact{{DatasetID: ds, Text: "expansion fact"}, {DatasetID: "hidden-dataset", Text: "hidden fact"}}
+		}
+		return out, nil
+	}
+	h := newTestServer(t, Config{Store: store, Engine: eng, RegistryLocker: locker,
+		OnRecall: func(obs RecallObservation) { observations = append(observations, obs) },
+	})
+	docTotals := map[string]int{}
+	var hashes []string
+	var totalHits int
+	for i, tc := range []struct {
+		args          string
+		queries, hits []string
+	}{
+		{`"query":" manager "`, []string{" manager "}, []string{"both", "main"}},
+		{`"query":" Manager ","queries":[" manager ", "", " pnpm ", "PNPM"]`, []string{"Manager", "pnpm"}, []string{"both", "main", "extra"}},
+		{`"query":"manager","queries":[" PNPM "]`, []string{"manager", "PNPM"}, []string{"both", "main", "extra"}},
+		{`"query":"manager","queries":["yarn"]`, []string{"manager", "yarn"}, []string{"both", "main", "extra"}},
+		{`"query":"tools","queries":["pnpm"]`, []string{"tools", "pnpm"}, []string{"both", "main", "extra"}},
+		{`"query":"包管理器","queries":["pnpm"]`, []string{"包管理器", "pnpm"}, []string{"extra", "both"}},
+	} {
+		before := len(queries)
+		data, msg := callTool(t, h, "recall", `{"project_id":"write",`+tc.args+`}`)
+		if msg != "" {
+			t.Fatal(msg)
+		}
+		var result struct {
+			Hits         []engine.SearchHit
+			GraphContext *engine.GraphSearchContext `json:"graph_context"`
+		}
+		requireOK(t, json.Unmarshal(data, &result))
+		gotQueries := slices.Clone(queries[before:])
+		slices.Sort(gotQueries)
+		slices.Sort(tc.queries)
+		if !slices.Equal(gotQueries, tc.queries) || int(locker.locks.Load()) != i+1 || locker.unlock.Load() != locker.locks.Load() {
+			t.Fatalf("%s: engine queries=%v, registry locks=%d", tc.args, gotQueries, locker.locks.Load())
+		}
+		var ids []string
+		for _, hit := range result.Hits {
+			ids = append(ids, hit.DocumentID)
+		}
+		if !slices.Equal(ids, tc.hits) || strings.Contains(string(data), "hidden") {
+			t.Fatalf("%s: unexpected response %s", tc.args, data)
+		}
+		switch i {
+		case 0:
+			if result.Hits[0].Score != .17 || result.Hits[1].Score != .23 || strings.Contains(string(data), `"event_id"`) {
+				t.Fatalf("legacy MCP response = %s", data)
+			}
+		case 1, 2, 3, 4:
+			gc := result.GraphContext
+			if result.Hits[0].Score >= result.Hits[1].Score || result.Hits[1].Score >= result.Hits[2].Score ||
+				gc == nil || len(gc.Entities) != 1 || len(gc.Entities[0].Edges) != 2 ||
+				len(gc.Facts) != 1 || gc.Facts[0].Text != "expansion fact" {
+				t.Fatalf("expected fused scores and graph: %s", data)
+			}
+		}
+		if len(observations) != i+1 || observations[i].EventID == "" || len(observations[i].Hits) != len(tc.hits) {
+			t.Fatalf("recall observations = %+v", observations)
+		}
+		var count int
+		requireOK(t, store.DB().QueryRow("SELECT COUNT(*) FROM recall_events").Scan(&count))
+		if count != i+1 {
+			t.Fatalf("after %s, got %d events, want %d", tc.args, count, i+1)
+		}
+		for _, doc := range tc.hits {
+			docTotals[doc]++
+			count, err := store.GetRecallDocCount(t.Context(), ds, doc)
+			requireOK(t, err)
+			if count.TotalHits != docTotals[doc] || count.ExplicitHits != docTotals[doc] {
+				t.Fatalf("after %s, recall count for %s = %+v", tc.args, doc, count)
+			}
+		}
+		totalHits += len(tc.hits)
+		stats, err := store.GetRecallQueryStats(t.Context())
+		requireOK(t, err)
+		if len(stats) != 1 || stats[0].TotalQueries != i+1 || stats[0].TotalHits != totalHits {
+			t.Fatalf("after %s, stats = %+v", tc.args, stats)
+		}
+		var payloadHash string
+		requireOK(t, store.DB().QueryRow("SELECT payload_hash FROM recall_events WHERE event_id=?", observations[i].EventID).Scan(&payloadHash))
+		hashes = append(hashes, payloadHash)
+	}
+	legacy := hash([]byte(`["explicit", [["write-dataset", "both"], ["write-dataset", "main"]]]`))
+	if hashes[0] != legacy || hashes[1] != hashes[2] || hashes[1] == hashes[3] || hashes[1] == hashes[4] {
+		t.Fatalf("legacy or normalized query fingerprints = %v", hashes)
+	}
+}
+
+func TestRecallRejectsInvalidExpandedQueriesBeforeACL(t *testing.T) {
+	store, eng := fixture(t)
+	configureScopes(t, store)
+	locker := &trackingLocker{}
+	var searches atomic.Int32
+	eng.search = func(_ context.Context, _ engine.SearchRequest) (engine.SearchResult, error) {
+		searches.Add(1)
+		return engine.SearchResult{OK: true}, nil
+	}
+	h := newTestServer(t, Config{Store: store, Engine: eng, RegistryLocker: locker})
+	for _, raw := range []string{`"pnpm"`, `1`, `null`, `{}`, `true`, `[1]`, `[null]`, `[{}]`, `[[]]`, `[false]`, `["","","","",""]`} {
+		reply := rpc(t, h, fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"recall","arguments":{"project_id":"write","query":"manager","queries":%s}}}`, raw))
+		if reply.Error == nil || reply.Error.Code != -32602 {
+			t.Fatalf("queries %s: error = %+v", raw, reply.Error)
+		}
+	}
+	var events int
+	requireOK(t, store.DB().QueryRow("SELECT COUNT(*) FROM recall_events").Scan(&events))
+	if searches.Load() != 0 || locker.locks.Load() != 0 || events != 0 {
+		t.Fatalf("invalid queries reached ACL, engine, or audit: locks=%d, searches=%d, events=%d", locker.locks.Load(), searches.Load(), events)
+	}
+}
