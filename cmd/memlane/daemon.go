@@ -44,6 +44,8 @@ type StackConfig struct {
 	AgentTokens                     map[string]string
 	DaemonStatus                    func(context.Context) map[string]any
 	DiscoveryOptions                agents.DiscoveryOptions
+	HookBinaryPath                  string
+	HookBinaryPathFn                func() string
 	OutputLanguage                  string
 	CompletionMaxConcurrency        int
 	InboxWorkers                    int
@@ -134,6 +136,8 @@ func mountGatewayStack(ctx context.Context, cfg StackConfig) (_ *GatewayStack, e
 		Store: cfg.Store, Engine: adapter, Models: adapter, Projector: adapter,
 		ManagementToken: cfg.ManagementToken, AgentTokens: cfg.AgentTokens, DaemonStatus: cfg.DaemonStatus,
 		DiscoveryOptions:  cfg.DiscoveryOptions,
+		HookBinaryPath:    cfg.HookBinaryPath,
+		HookBinaryPathFn:  cfg.HookBinaryPathFn,
 		CompletionHandler: completions.Handler(), MCPHandler: mcpServer.Handler(), ProfilesHandler: profileService.Handler(),
 		InProcessBridge: true,
 		OutputLanguage:  cfg.OutputLanguage, BridgeEndpoint: cfg.BridgeEndpoint, BridgeTokenFile: cfg.BridgeTokenFile,
@@ -302,6 +306,10 @@ func serveResolvedDaemon(ctx context.Context, cfg runtimeConfig, resolved resolv
 	stackCfg := StackConfig{ManagementToken: management, CompletionToken: completionToken,
 		BridgeTokenFile: cfg.CompletionTokenFile, OutputLanguage: cfg.OutputLanguage,
 		BridgeEndpoint: strings.TrimRight(cfg.GatewayURL, "/") + "/v1"}
+	if exe, err := os.Executable(); err == nil && filepath.IsAbs(exe) && !isEphemeralExecutable(exe) {
+		stackCfg.HookBinaryPath = filepath.Clean(exe)
+	}
+	stackCfg.HookBinaryPathFn = func() string { return readSyncedHookBinary(cfg.StoreRoot) }
 	stackCfg.Native = &native.Config{
 		StorePath: cfg.StoreRoot, DBPath: resolved.NativeDBPath,
 		Embedding: embedding, OutputLanguage: cfg.OutputLanguage,

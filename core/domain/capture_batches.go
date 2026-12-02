@@ -523,6 +523,21 @@ func (s *Store) MarkSessionExtractionEnginePhase(ctx context.Context, job Sessio
 	}
 	now := NowUTCMicro()
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
+		if phase == "engine_started" && len(job.ToolEvidenceIDs) > 0 {
+			enabled, err := projectToolGraphEnabledTx(ctx, tx, job.ProjectID)
+			if err != nil {
+				return err
+			}
+			var archived bool
+			err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM capture_messages WHERE extract_batch_id=? AND extract_attempt_id=?
+			 AND kind='capture_trace' AND delivery_purpose='archive_only')`, job.ID, job.AttemptID).Scan(&archived)
+			if err != nil {
+				return err
+			}
+			if !enabled || archived {
+				return ErrToolGraphScopeRevoked
+			}
+		}
 		return requireAffected(tx.ExecContext(ctx, `UPDATE conversation AS capture_messages SET extract_work_phase=?,extract_work_phase_at=?,
 		 extract_engine_waiting_at=CASE WHEN ?='engine_waiting' THEN ? ELSE extract_engine_waiting_at END,
 		 extract_engine_started_at=CASE WHEN ?='engine_started' THEN ? ELSE extract_engine_started_at END
@@ -534,6 +549,14 @@ func (s *Store) MarkSessionExtractionEnginePhase(ctx context.Context, job Sessio
 
 func completeSessionExtractionTx(ctx context.Context, tx *sql.Tx, job SessionFlushJob, result, errText, runID string, covered []string) error {
 	now := NowUTCMicro()
+	toolGraphEnabled := true
+	if result == "queued" {
+		var err error
+		toolGraphEnabled, err = projectToolGraphEnabledTx(ctx, tx, job.ProjectID)
+		if err != nil {
+			return err
+		}
+	}
 	coveredJSON := "[]"
 	if len(covered) > 0 {
 		data, err := json.Marshal(covered)
@@ -552,7 +575,7 @@ func completeSessionExtractionTx(ctx context.Context, tx *sql.Tx, job SessionFlu
 	    (SELECT 1 FROM json_each(?) WHERE value=CASE WHEN capture_messages.kind='document'
 	      THEN COALESCE(NULLIF(capture_messages.document_id,''),capture_messages.entry_id)
 	      ELSE capture_messages.entry_id END) THEN 'succeeded'
-	    WHEN ? IN ('failed','queued') AND kind='capture_trace' AND delivery_purpose='archive_only' THEN 'not_required'
+	    WHEN ? IN ('failed','queued') AND `+blockedToolTrace+` THEN 'not_required'
 	    WHEN ?='succeeded' AND (extract_target<>'session_end' OR kind='capture_qa' AND COALESCE(entry_id,'')<>'') THEN 'unknown'
 	    ELSE ? END AS result
 	  FROM capture_messages WHERE extract_batch_id=? AND extract_attempt_id=?
@@ -575,12 +598,12 @@ func completeSessionExtractionTx(ctx context.Context, tx *sql.Tx, job SessionFlu
 	 extract_engine_result_at=CASE WHEN members.result='succeeded' OR ?='succeeded' THEN ? ELSE m.extract_engine_result_at END,
 	 extract_engine_run_id=?,extract_attempt_id=CASE WHEN members.result='queued' THEN '' ELSE m.extract_attempt_id END
 	 FROM members WHERE m.record_kind='message' AND m.rowid=members.rowid`,
-		coveredJSON, result, result, result, job.ID, job.AttemptID,
+		coveredJSON, result, !toolGraphEnabled, result, result, job.ID, job.AttemptID,
 		job.ProjectID, job.DatasetID, job.ProjectID, job.DatasetID, job.ProjectID, job.DatasetID, result, now, errText, errText, now, result, now, runID)); err != nil {
 		return err
 	}
 	if result == "failed" || result == "queued" {
-		_, err := detachBlockedToolTracesTx(ctx, tx, now, true,
+		_, err := detachBlockedToolTracesTx(ctx, tx, now, toolGraphEnabled,
 			`extract_batch_id=? AND extract_attempt_id=? AND extract_work_phase='not_required'`, job.ID, job.AttemptID)
 		return err
 	}
@@ -852,8 +875,8 @@ func (s *Store) ListUnknownSessionExtractions(ctx context.Context, projectID str
 	 CASE WHEN json_valid(payload_json) THEN COALESCE(json_extract(payload_json,'$.engine_user_id'),'') ELSE '' END,
 	 COALESCE(entry_id,''),kind,extract_target,
 	 CASE WHEN json_valid(payload_json) THEN COALESCE(json_extract(payload_json,'$.extract_mode'),'') ELSE '' END AS extract_mode FROM capture_work_messages m
-	 WHERE extract_result_unknown<>0 AND (extract_target IN ('session','session_end') OR kind='capture_qa' OR delivery_purpose='tool_evidence'
-	   OR (kind='capture_trace' AND extract_mode='tool_graph'))
+	 WHERE extract_result_unknown<>0 AND extract_batch_id<>'' AND extract_attempt_id<>''
+	 AND (extract_target IN ('session','session_end') OR kind IN ('capture_qa','capture_trace'))
 	 AND (?='' OR project_id=?) AND EXISTS(SELECT 1 FROM registered_projects p WHERE p.id=m.project_id AND memlane_catalog_identity(p.dataset_id)=memlane_catalog_identity(m.dataset_id))
 	 ORDER BY extract_work_phase_at,message_row_id`, projectID, projectID)
 }

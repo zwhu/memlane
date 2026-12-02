@@ -122,6 +122,15 @@ func appendFindings(out []conflictFinding, source []agents.ConflictFinding) []co
 	return out
 }
 
+func (s *Server) hookBinaryPath() string {
+	if s.cfg.HookBinaryPathFn != nil {
+		if path := strings.TrimSpace(s.cfg.HookBinaryPathFn()); path != "" {
+			return path
+		}
+	}
+	return strings.TrimSpace(s.cfg.HookBinaryPath)
+}
+
 func (s *Server) agentConflicts(w http.ResponseWriter, r *http.Request) {
 	in := struct {
 		Kind string `json:"kind"`
@@ -139,8 +148,12 @@ func (s *Server) agentConflicts(w http.ResponseWriter, r *http.Request) {
 	}
 	managed, thirdParty := []conflictFinding{}, []conflictFinding{}
 	total, blocked := 0, false
+	policy := *s.cfg.ConflictPolicy
+	if policy.HookBinaryPath == "" {
+		policy.HookBinaryPath = s.hookBinaryPath()
+	}
 	for _, host := range agents.DetectHosts(opts) {
-		report, err := agents.ScanHostConflicts(host, *s.cfg.ConflictPolicy)
+		report, err := agents.ScanHostConflicts(host, policy)
 		if err != nil {
 			writeError(w, 500, "conflict_scan_failed", "host configuration could not be scanned")
 			return
@@ -226,6 +239,7 @@ type hookTrustCacheKey struct {
 	hostKind   string
 	executable string
 	profileDir string
+	binaryPath string
 	stamp      string
 }
 
@@ -272,12 +286,13 @@ func hookTrustFilesStamp(executable string, hookPaths, tomlPaths []string) strin
 	return b.String()
 }
 
-func probeHostHookTrustCached(ctx context.Context, hostKind, executable, profileDir string, force bool) agents.HostHookTrustReport {
+func probeHostHookTrustCached(ctx context.Context, hostKind, executable, profileDir, binaryPath string, force bool) agents.HostHookTrustReport {
 	hookPaths, tomlPaths := agents.HookTrustConfigFiles(hostKind, profileDir)
 	key := hookTrustCacheKey{
 		hostKind:   hostKind,
 		executable: executable,
 		profileDir: profileDir,
+		binaryPath: binaryPath,
 		stamp:      hookTrustFilesStamp(executable, hookPaths, tomlPaths),
 	}
 	now := time.Now()
@@ -289,7 +304,7 @@ func probeHostHookTrustCached(ctx context.Context, hostKind, executable, profile
 			return cached.report
 		}
 	}
-	report := agents.ProbeHostHookTrust(ctx, hostKind, executable, profileDir, hookPaths)
+	report := agents.ProbeHostHookTrustWithBinary(ctx, hostKind, executable, profileDir, hookPaths, binaryPath)
 	if (ctx != nil && ctx.Err() != nil) || !report.Evaluated || report.Source == "none" {
 		return report
 	}
@@ -336,7 +351,7 @@ func supportedHookEvent(hostKind, event string) bool {
 	}
 }
 
-func scanHookEventGroups(groups map[string]any, hostKind, name string, legacyLayout bool) (installed bool, needsRepair bool) {
+func scanHookEventGroups(groups map[string]any, hostKind, name, binaryPath string, legacyLayout bool) (installed bool, needsRepair bool) {
 	for event, raw := range groups {
 		rows, ok := raw.([]any)
 		if !ok {
@@ -346,7 +361,7 @@ func scanHookEventGroups(groups map[string]any, hostKind, name string, legacyLay
 		if event == "" {
 			continue
 		}
-		ctx := agents.HookCommandContext{HostKind: hostKind, Event: event, GroupName: name}
+		ctx := agents.HookCommandContext{HostKind: hostKind, Event: event, GroupName: name, BinaryPath: binaryPath}
 		inspect := func(row map[string]any) {
 			kind := agents.ClassifyHookEntry(row, ctx)
 			if kind != agents.HookCommandOther {
@@ -369,7 +384,7 @@ func scanHookEventGroups(groups map[string]any, hostKind, name string, legacyLay
 	return installed, needsRepair
 }
 
-func scanHooksFile(path, kind string) (installed bool, needsRepair bool) {
+func scanHooksFile(path, kind, binaryPath string) (installed bool, needsRepair bool) {
 	raw, err := agents.SafeReadFile(path, managedHookConfigLimit)
 	if err != nil {
 		return false, false
@@ -383,13 +398,13 @@ func scanHooksFile(path, kind string) (installed bool, needsRepair bool) {
 		if wrapped {
 			v := doc["version"]
 			legacyLayout := kind == agents.HostTraeIDE && v != float64(1) && v != json.Number("1")
-			return scanHookEventGroups(wrapper, kind, "", legacyLayout)
+			return scanHookEventGroups(wrapper, kind, "", binaryPath, legacyLayout)
 		}
-		return scanHookEventGroups(doc, kind, "", kind == agents.HostTraeIDE)
+		return scanHookEventGroups(doc, kind, "", binaryPath, kind == agents.HostTraeIDE)
 	}
 
 	merge := func(groups map[string]any, name string, legacyLayout bool) {
-		inst, repair := scanHookEventGroups(groups, kind, name, legacyLayout)
+		inst, repair := scanHookEventGroups(groups, kind, name, binaryPath, legacyLayout)
 		installed = installed || inst
 		needsRepair = needsRepair || repair
 	}
@@ -402,14 +417,14 @@ func scanHooksFile(path, kind string) (installed bool, needsRepair bool) {
 	return installed, needsRepair
 }
 
-func inspectManagedHookStatus(kind, profileDir string) managedHookStatus {
+func inspectManagedHookStatus(kind, profileDir, binaryPath string) managedHookStatus {
 	if strings.TrimSpace(profileDir) == "" {
 		return managedHookStatus{}
 	}
 	if kind == agents.HostPi {
 		bindingPath, installed, repair := hooks.InspectPiExtension(profileDir)
 		if installed {
-			return managedHookStatus{installed: true, pluginVersion: "memlane-pi", configPath: bindingPath, configModAt: fileModUnix(bindingPath)}
+			return managedHookStatus{installed: true, needsRepair: repair, pluginVersion: "memlane-pi", configPath: bindingPath, configModAt: fileModUnix(bindingPath)}
 		}
 		return managedHookStatus{needsRepair: repair}
 	}
@@ -417,8 +432,8 @@ func inspectManagedHookStatus(kind, profileDir string) managedHookStatus {
 	if kind == agents.HostTraeX {
 		// Current traecli loads hooks from <profile>/cli/hooks.json and ignores deprecated <profile>/hooks.json.
 		cliHooksPath := filepath.Join(profileDir, "cli", "hooks.json")
-		activeInstalled, activeRepair := scanHooksFile(cliHooksPath, kind)
-		deprecatedInstalled, _ := scanHooksFile(filepath.Join(profileDir, "hooks.json"), kind)
+		activeInstalled, activeRepair := scanHooksFile(cliHooksPath, kind, binaryPath)
+		deprecatedInstalled, _ := scanHooksFile(filepath.Join(profileDir, "hooks.json"), kind, binaryPath)
 		var result managedHookStatus
 		if activeInstalled {
 			result.installed = true
@@ -436,7 +451,7 @@ func inspectManagedHookStatus(kind, profileDir string) managedHookStatus {
 	}
 
 	hooksPath := filepath.Join(profileDir, "hooks.json")
-	inst, repair := scanHooksFile(hooksPath, kind)
+	inst, repair := scanHooksFile(hooksPath, kind, binaryPath)
 	if !inst {
 		return managedHookStatus{}
 	}
@@ -567,6 +582,7 @@ func (s *Server) listConnections(w http.ResponseWriter, r *http.Request) {
 	}
 	checkedAt := float64(time.Now().UnixMilli()) / 1000
 	force := r.URL.Query().Get("force") == "1"
+	binaryPath := s.hookBinaryPath()
 	out := make([]connectionView, 0, len(hosts)+len(registered))
 	seen := map[string]bool{}
 	for _, a := range registered {
@@ -589,11 +605,11 @@ func (s *Server) listConnections(w http.ResponseWriter, r *http.Request) {
 		stats := mergeCaptureStats(a, inboxByAgent, receiptByUser)
 		row.NewSessions = stats.newSessions
 		if isCaptureManagedHostKind(a.Kind) && row.Detected {
-			hookStatus := inspectManagedHookStatus(a.Kind, row.Profile)
+			hookStatus := inspectManagedHookStatus(a.Kind, row.Profile, binaryPath)
 			row.NeedsHookRepair = hookStatus.needsRepair
 			var trustReport agents.HostHookTrustReport
 			if hookStatus.installed && (a.Kind == agents.HostCodex || a.Kind == agents.HostTraeX) {
-				trustReport = probeHostHookTrustCached(ctx, a.Kind, detectedHost.Executable, row.Profile, force)
+				trustReport = probeHostHookTrustCached(ctx, a.Kind, detectedHost.Executable, row.Profile, binaryPath, force)
 			}
 			if hookStatus.installed || (a.Kind != agents.HostPi && stats.newSessions > 0) {
 				row.Status = "configured_pending_new_session"

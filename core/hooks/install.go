@@ -75,6 +75,9 @@ func editHost(opts InstallOptions, remove bool) (InstallResult, error) {
 	if opts.ConflictPolicy != nil {
 		policy = *opts.ConflictPolicy
 	}
+	if policy.HookBinaryPath == "" {
+		policy.HookBinaryPath = opts.BinaryPath
+	}
 	report, err := agents.ScanHostConflicts(agents.DetectedHost{Kind: kind, ProfileDir: opts.ProfileDir}, policy)
 	result.Conflicts, result.Blocked = &report, report.Blocked
 	if err != nil {

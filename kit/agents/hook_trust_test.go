@@ -647,8 +647,15 @@ func TestClassifyHookCommand(t *testing.T) {
 		want          HookCommandKind
 	}{
 		{"native", current, false, HookCommandContext{}, HookCommandManagedCurrent},
-		{"quoted", `'/new'"'"'s path/Memlane' hook trae_ide post_tool_use --gateway-url 'http://127.0.0.1:1/' --key-file '/a key'`, false, HookCommandContext{HostKind: "trae-ide", Event: "PostToolUse"}, HookCommandManagedCurrent},
-		{"configured executable", "/my/app-runner hook traex Stop" + flags, false, HookCommandContext{BinaryPath: "/my/app-runner"}, HookCommandManagedCurrent},
+		{"quoted", `'/new'"'"'s path/Memlane' hook trae_ide PostToolUse --gateway-url 'http://127.0.0.1:1/' --key-file '/a key'`, false, HookCommandContext{HostKind: "trae-ide", Event: "PostToolUse"}, HookCommandManagedCurrent},
+		{"configured executable", "/opt/./memlane-beta hook traex Stop" + flags, false, HookCommandContext{BinaryPath: "/opt/bin/../memlane-beta"}, HookCommandManagedCurrent},
+		{"different executable", "/opt/other-tool hook traex Stop" + flags, false, HookCommandContext{BinaryPath: "/opt/memlane-beta"}, HookCommandOther},
+		{"snake case CLI event", `'/new'"'"'s path/Memlane' hook trae_ide post_tool_use --gateway-url 'http://127.0.0.1:1/' --key-file '/a key'`, false, HookCommandContext{Event: "postToolUse"}, HookCommandOther},
+		{"lowercase CLI event", "/bin/memlane hook codex stop" + flags, false, HookCommandContext{Event: "stop"}, HookCommandOther},
+		{"codex pre invocation", "/bin/memlane hook codex PreInvocation" + flags, false, HookCommandContext{}, HookCommandOther},
+		{"antigravity pre invocation", "/bin/memlane hook antigravity PreInvocation" + flags, false, HookCommandContext{}, HookCommandManagedCurrent},
+		{"camel case display event", "/bin/memlane hook trae_ide PostToolUse" + flags, false, HookCommandContext{Event: "postToolUse"}, HookCommandManagedCurrent},
+		{"snake case display event", "/bin/memlane hook trae_ide PostToolUse" + flags, false, HookCommandContext{Event: "post_tool_use"}, HookCommandManagedCurrent},
 		{"four words marked", "/bin/memlane hook codex Stop", true, HookCommandContext{}, HookCommandManagedLegacy},
 		{"standalone", "/bin/MEMLANE-HOOK Stop", false, HookCommandContext{}, HookCommandManagedLegacy},
 		{"standalone with host", "/bin/memlane-hook trae-ide stop", false, HookCommandContext{HostKind: HostTraeIDE}, HookCommandManagedLegacy},
@@ -747,7 +754,7 @@ done
 						row["_memlane_managed"] = "memlane-hook"
 					}
 					rows = append(rows, row)
-					rpc = append(rpc, map[string]any{"key": fmt.Sprint(i), "eventName": "stop",
+					rpc = append(rpc, map[string]any{"key": fmt.Sprintf("%s:stop:0:%d", path, i), "eventName": "stop",
 						"command": cmd, "sourcePath": path, "trustStatus": "untrusted"})
 				}
 				// The same four-word command under a different RPC event must not borrow its marker.
@@ -782,5 +789,99 @@ done
 				}
 			}
 		})
+	}
+}
+
+func TestHookTrustMarkerBelongsToExactHandler(t *testing.T) {
+	profile := filepath.Join(t.TempDir(), "profile:with-colon")
+	hookPaths, tomlPaths := HookTrustConfigFiles(HostCodex, profile)
+	path := hookPaths[0]
+	const command = "/bin/memlane hook codex Stop"
+	putFile(t, path, fmt.Sprintf(`{"hooks":{"Stop":[{"hooks":[
+		{"type":"command","command":%q,"_memlane_managed":"memlane-hook"},
+		{"type":"command","command":%q}
+	]}]}}`, command, command), 0o600)
+	putFile(t, tomlPaths[0], fmt.Sprintf("[hooks.state.%q]\ntrusted_hash = 'hash'\n[hooks.state.%q]\nenabled = false\n",
+		path+":stop:0:0", path+":stop:0:1"), 0o600)
+	for _, tc := range []struct {
+		name     string
+		identity map[string]any
+	}{
+		{"key", map[string]any{"key": path + ":stop:0:0"}},
+		{"camelCase", map[string]any{"sourcePath": path, "groupIndex": 0, "handlerIndex": 0}},
+		{"snake_case", map[string]any{"source_path": path, "group_index": 0, "handler_index": 0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.identity["eventName"], tc.identity["command"], tc.identity["trustStatus"] = "stop", command, "trusted"
+			items := []map[string]any{
+				tc.identity,
+				{"key": path + ":stop:0:1", "sourcePath": path, "eventName": "stop", "command": command, "enabled": false, "trustStatus": "untrusted"},
+				{"sourcePath": path, "eventName": "stop", "command": command, "enabled": false, "trustStatus": "untrusted"},
+				{"key": path + ":stop:0:0", "sourcePath": filepath.Join(profile, "other.json"), "eventName": "stop", "command": command, "enabled": false},
+				{"key": path + ":stop:0:0", "sourcePath": path, "eventName": "stop", "command": "/other/memlane hook codex Stop", "enabled": false},
+			}
+			executable := writeHookTrustResponse(t, items)
+			for _, probe := range []struct{ binary, source string }{{executable, "app_server"}, {"", "toml_fallback"}} {
+				report := ProbeHostHookTrust(context.Background(), HostCodex, probe.binary, profile, nil)
+				if report.Source != probe.source || report.TotalManaged != 1 || report.TrustedCount != 1 ||
+					report.DisabledCount != 0 || report.UntrustedCount != 0 || report.NeedsTrust() {
+					t.Fatalf("expected one trusted handler from %s, got %+v", probe.source, report)
+				}
+			}
+		})
+	}
+}
+
+func writeHookTrustResponse(t *testing.T, items []map[string]any) string {
+	t.Helper()
+	raw, err := json.Marshal(map[string]any{"id": 2, "result": map[string]any{"hooks": items}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	response := filepath.Join(dir, "response.json")
+	putFile(t, response, string(raw)+"\n", 0o600)
+	return writeFakeAppServerScript(t, dir, "trust-host", fmt.Sprintf(`
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) printf '%%s\n' '{"id":1,"result":{}}' ;;
+    *'"method":"hooks/list"'*) IFS= read -r resp < %q; printf '%%s\n' "$resp" ;;
+  esac
+done
+`, response))
+}
+
+func TestCustomHookBinaryInTrustAndConflicts(t *testing.T) {
+	profile := t.TempDir()
+	hookPaths, tomlPaths := HookTrustConfigFiles(HostCodex, profile)
+	path := hookPaths[0]
+	const binary = "/opt/memlane-beta"
+	const args = " hook codex Stop --gateway-url http://localhost:18174 --key-file /tmp/k"
+	const current, thirdParty = binary + args, "/opt/other-tool" + args
+	putFile(t, path, fmt.Sprintf(`{"hooks":{"Stop":[{"hooks":[
+		{"type":"command","command":%q},
+		{"type":"command","command":%q}
+	]}]}}`, current, thirdParty), 0o600)
+	putFile(t, tomlPaths[0], fmt.Sprintf("[hooks.state.%q]\ntrusted_hash = 'hash'\n[hooks.state.%q]\nenabled = false\n",
+		path+":stop:0:0", path+":stop:0:1"), 0o600)
+	if HasManagedHostHooks(HostCodex, profile, nil) || !HasManagedHostHooksWithBinary(HostCodex, profile, nil, binary) {
+		t.Fatal("custom hook should be managed only with its configured binary path")
+	}
+	executable := writeHookTrustResponse(t, []map[string]any{
+		{"key": path + ":stop:0:0", "eventName": "stop", "command": current, "trustStatus": "trusted"},
+		{"key": path + ":stop:0:1", "eventName": "stop", "command": thirdParty, "trustStatus": "untrusted", "enabled": false},
+	})
+	for _, probe := range []struct{ executable, source string }{{executable, "app_server"}, {"", "toml_fallback"}} {
+		report := ProbeHostHookTrustWithBinary(context.Background(), HostCodex, probe.executable, profile, nil, binary)
+		if report.Source != probe.source || report.TotalManaged != 1 || report.TrustedCount != 1 ||
+			report.NeedsTrust() || report.Entries[0].Command != current {
+			t.Fatalf("expected only custom hook in %s, got %+v", probe.source, report)
+		}
+	}
+	host := DetectedHost{Kind: HostCodex, ProfileDir: profile}
+	policy := ConflictPolicy{ManagedMarkers: []string{"memlane"}, ConflictKeywords: []string{"cognee"}, HookBinaryPath: binary}
+	report, err := ScanHostConflicts(host, policy)
+	if err != nil || report.Blocked || report.UnrelatedCount != 1 || len(report.ManagedLegacy) != 1 || report.ManagedLegacy[0].EntryName != current {
+		t.Fatalf("expected custom managed hook and one unrelated command, got %+v, %v", report, err)
 	}
 }

@@ -43,18 +43,20 @@ func readPiExtensionFiles(dir string) ([]piExtensionFile, error) {
 }
 
 func recognizedPiLegacyBundle(files []piExtensionFile) bool {
-	// The previous native variants use the same tools.ts and license. Match the
-	// complete pinned files before continuing to use them with a new binding.
-	if fmt.Sprintf("%x", sha256.Sum256(files[0].current)) != "f82dd101bcdffa87369303bbd266a4bb040365ca7207103204e974119b8bad6e" ||
-		!bytes.Equal(files[1].current, files[1].embedded) {
+	// Each official bundle pairs its tools and index hashes with the embedded license.
+	if !bytes.Equal(files[1].current, files[1].embedded) {
 		return false
 	}
-	switch fmt.Sprintf("%x", sha256.Sum256(files[2].current)) {
-	case "9fb493c79d11842c67c97a09ea7360d16da4fa638cd15f8a213138d336eaa4f0", "e66471eef4fc47ec85fd7ad1e8d5cc1b8b905ecb56e9bf441dfedd2cfef2f385":
-		return true
-	default:
-		return false
+	type bundle struct{ toolsSHA256, indexSHA256 string }
+	official := [...]bundle{
+		{"f82dd101bcdffa87369303bbd266a4bb040365ca7207103204e974119b8bad6e", "9fb493c79d11842c67c97a09ea7360d16da4fa638cd15f8a213138d336eaa4f0"},
+		{"f82dd101bcdffa87369303bbd266a4bb040365ca7207103204e974119b8bad6e", "e66471eef4fc47ec85fd7ad1e8d5cc1b8b905ecb56e9bf441dfedd2cfef2f385"},
+		{"ff546c88733c6fed21c9eb507b23f689d9500f61af13eb20d99d7ff31ca63422", "86ebe6b9394e37b1bd137dea44814f27599d66adf60a41fe71acf9718ef270ee"},
 	}
+	return slices.Contains(official[:], bundle{
+		toolsSHA256: fmt.Sprintf("%x", sha256.Sum256(files[0].current)),
+		indexSHA256: fmt.Sprintf("%x", sha256.Sum256(files[2].current)),
+	})
 }
 
 func managedPiBinding(doc object) bool {
@@ -90,15 +92,12 @@ func InspectPiExtension(profile string) (bindingPath string, installed, needsRep
 	if err != nil {
 		return bindingPath, false, true
 	}
-	if recognizedPiLegacyBundle(files) {
+	if !slices.ContainsFunc(files, func(asset piExtensionFile) bool {
+		return !bytes.Equal(asset.current, asset.embedded)
+	}) {
 		return bindingPath, true, false
 	}
-	for _, asset := range files {
-		if !bytes.Equal(asset.current, asset.embedded) {
-			return bindingPath, false, true
-		}
-	}
-	return bindingPath, true, false
+	return bindingPath, recognizedPiLegacyBundle(files), true
 }
 
 func piAlternativeEntrypoint(dir string) error {
@@ -160,7 +159,14 @@ func editPiExtension(opts InstallOptions, result InstallResult, remove bool) (In
 			continue
 		}
 		switch {
-		case legacy || bytes.Equal(asset.current, asset.embedded):
+		case bytes.Equal(asset.current, asset.embedded):
+		case legacy && asset.current != nil:
+			previews = append(previews, agents.EditPreview{
+				Path: asset.path, Before: asset.current, After: asset.embedded,
+				Changed: true, Summary: "upgrade managed Memlane Pi file",
+				BeforeSHA256: fmt.Sprintf("%x", sha256.Sum256(asset.current)),
+				AfterSHA256:  fmt.Sprintf("%x", sha256.Sum256(asset.embedded)),
+			})
 		case asset.current == nil:
 			previews = append(previews, newPreview(asset.path, asset.embedded))
 		default:

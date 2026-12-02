@@ -6,13 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"text/tabwriter"
 	"time"
@@ -29,6 +29,7 @@ const (
 	scaleReaders        = 4
 	scaleWALLimit       = 4 << 20
 	scaleWriterInterval = 50 * time.Millisecond
+	scaleCaptureHeading = "## Capture offset "
 )
 
 type scaleFixtureSpec struct {
@@ -67,9 +68,23 @@ var scaleTopics = []scaleTopic{
 
 func (t scaleTopic) query() string { return t.symbol + " " + t.chinese + " " + t.english }
 
+var scaleQueryTexts = func() map[string]bool {
+	queries := make(map[string]bool, len(scaleTopics))
+	for _, topic := range scaleTopics {
+		queries[topic.query()] = true
+	}
+	return queries
+}()
+
+type scaleEmbedStats struct {
+	total, chunks int64
+	queries       map[string]int64
+}
+
 type scaleMockEmbedder struct {
 	dims  int
-	calls atomic.Int64
+	mu    sync.Mutex
+	stats scaleEmbedStats
 }
 
 var _ Embedder = (*scaleMockEmbedder)(nil)
@@ -78,8 +93,35 @@ func (m *scaleMockEmbedder) Info() EmbeddingSpaceInfo {
 	return EmbeddingSpaceInfo{Provider: "bench-local", Model: fmt.Sprintf("deterministic-%d", m.dims), Dims: m.dims, Egress: EmbeddingEgressLocal}
 }
 
+func (m *scaleMockEmbedder) recordCall(texts []string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.stats.total++
+	if len(texts) != 1 {
+		return
+	}
+	text := texts[0]
+	switch {
+	case strings.HasPrefix(text, scaleCaptureHeading):
+		m.stats.chunks++
+	case scaleQueryTexts[text]:
+		if m.stats.queries == nil {
+			m.stats.queries = make(map[string]int64)
+		}
+		m.stats.queries[text]++
+	}
+}
+
+func (m *scaleMockEmbedder) snapshot() scaleEmbedStats {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	stats := m.stats
+	stats.queries = maps.Clone(stats.queries)
+	return stats
+}
+
 func (m *scaleMockEmbedder) Embed(ctx context.Context, texts []string) ([][]float32, error) {
-	m.calls.Add(1)
+	m.recordCall(texts)
 	out := make([][]float32, len(texts))
 	for i, text := range texts {
 		if err := ctx.Err(); err != nil {
@@ -463,7 +505,7 @@ func scaleSerial(tb testing.TB, db *scaleDB, n int) []time.Duration {
 
 func scaleIngest(ctx context.Context, db *scaleDB, i int) error {
 	out, err := db.Ingest(ctx, engine.IngestRequest{Scope: scaleScope, Kind: engine.IngestKindDocument,
-		Content: fmt.Sprintf("## Capture offset %d\n采集游标已持久化。 The heartbeat records the acknowledged offset %d.", i, i)})
+		Content: fmt.Sprintf(scaleCaptureHeading+"%d\n采集游标已持久化。 The heartbeat records the acknowledged offset %d.", i, i)})
 	if err != nil {
 		return fmt.Errorf("ingest %d: %w", i, err)
 	}
@@ -548,9 +590,11 @@ func runScaleLoad(parent context.Context, db *scaleDB, perReader int, pin bool) 
 	ctx, cancel := context.WithCancelCause(parent)
 	defer cancel(nil)
 	load := scaleLoad{times: make([]time.Duration, scaleReaders*perReader)}
-	var before int64
+	var before scaleEmbedStats
 	if db.mock != nil {
-		before = db.mock.calls.Load()
+		// Every distinct query in this workload must start cold.
+		db.queryVecCache.Clear()
+		before = db.mock.snapshot()
 	}
 
 	samplerStop := make(chan struct{})
@@ -636,11 +680,32 @@ func runScaleLoad(parent context.Context, db *scaleDB, perReader int, pin bool) 
 	if err := context.Cause(ctx); err != nil {
 		return load, err
 	}
-	// Each single-chunk ingest embeds once. Reads may reuse a cached vector.
 	if db.mock != nil {
-		minCalls, maxCalls := int64(load.writes), int64(load.writes+len(load.times))
-		if got := db.mock.calls.Load() - before; got < minCalls || got > maxCalls {
-			return load, fmt.Errorf("hybrid workload made %d embedding calls, want %d–%d", got, minCalls, maxCalls)
+		after := db.mock.snapshot()
+		chunkDelta := after.chunks - before.chunks
+		if chunkDelta != int64(load.writes) {
+			return load, fmt.Errorf("hybrid workload made %d write chunk embedding calls, want %d", chunkDelta, load.writes)
+		}
+		distinctQueries := make(map[string]bool, len(scaleTopics))
+		for worker := range scaleReaders {
+			for i := range min(perReader, len(scaleTopics)) {
+				distinctQueries[scaleTopics[(i+worker*7)%len(scaleTopics)].query()] = true
+			}
+		}
+		var queryDelta int64
+		for query := range distinctQueries {
+			delta := after.queries[query] - before.queries[query]
+			if delta < 1 {
+				return load, fmt.Errorf("hybrid workload did not embed query %q", query)
+			}
+			queryDelta += delta
+		}
+		// Repeated reads can reuse a cached vector.
+		if queryDelta < int64(len(distinctQueries)) || queryDelta > int64(len(load.times)) {
+			return load, fmt.Errorf("hybrid workload made %d query embedding calls, want %d–%d", queryDelta, len(distinctQueries), len(load.times))
+		}
+		if total := after.total - before.total; total != chunkDelta+queryDelta {
+			return load, fmt.Errorf("hybrid workload made %d embedding calls outside the write chunks and issued queries", total-chunkDelta-queryDelta)
 		}
 	}
 	var err error

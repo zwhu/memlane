@@ -3,9 +3,11 @@ package native
 import (
 	"container/list"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -16,9 +18,17 @@ const (
 )
 
 type queryVecCacheKey struct {
-	spaceID string
-	dims    int
-	query   string
+	spaceID   string
+	dims      int
+	queryHash [32]byte
+}
+
+func newQueryVecCacheKey(spaceID string, dims int, query string) queryVecCacheKey {
+	return queryVecCacheKey{
+		spaceID:   strings.Clone(spaceID),
+		dims:      dims,
+		queryHash: sha256.Sum256([]byte(query)),
+	}
 }
 
 type queryVecEntry struct {

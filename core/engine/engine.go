@@ -297,6 +297,7 @@ type ToolGraphPreviewRequest struct {
 	ReviewedScope    []ToolGraphSessionPreview `json:"reviewed_scope,omitempty"`
 	RequireSources   bool                      `json:"require_sources,omitempty"`
 	ExpectedEntryIDs []string                  `json:"expected_entry_ids,omitempty"`
+	ExcludedEntryIDs []string                  `json:"excluded_entry_ids,omitempty"`
 }
 
 type ToolGraphSessionPreview struct {
@@ -351,6 +352,7 @@ type ToolGraphBatchRequest struct {
 	Start               int                     `json:"start"`
 	Batch               *ToolGraphBatch         `json:"batch,omitempty"`
 	ExpectedModelDigest string                  `json:"expected_model_digest,omitempty"`
+	ExcludedEntryIDs    []string                `json:"excluded_entry_ids,omitempty"`
 	OutputLanguage      string                  `json:"output_language,omitempty"`
 	Text                string                  `json:"-"`
 	NodeSet             []string                `json:"-"`

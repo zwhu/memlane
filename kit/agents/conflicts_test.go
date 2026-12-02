@@ -1,9 +1,11 @@
 package agents
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -629,5 +631,151 @@ func TestMemlaneConflictScanCountsCommandsAndDisablesOnlyConflicts(t *testing.T)
 				t.Fatalf("unexpected user-only report: %+v, %v", report, err)
 			}
 		})
+	}
+}
+
+func TestAntigravityMixedNamedHookConflicts(t *testing.T) {
+	for _, explicitConflict := range []bool{false, true} {
+		t.Run(fmt.Sprint(explicitConflict), func(t *testing.T) {
+			profile := t.TempDir()
+			path := filepath.Join(profile, "hooks.json")
+			host := DetectedHost{Kind: HostAntigravity, ProfileDir: profile}
+			policy := ConflictPolicy{ManagedMarkers: []string{"memlane"}, ConflictKeywords: []string{"cognee"}, BackupDir: t.TempDir()}
+			const managed = "/bin/memlane hook antigravity Stop --gateway-url http://localhost:18174 --key-file /tmp/k"
+			extra := ""
+			want := []string{"./run.sh", "./stop.sh"}
+			if explicitConflict {
+				extra = `,{"type":"command","command":"external-cognee"}`
+				want = append(want, "external-cognee")
+			}
+			putFile(t, path, fmt.Sprintf(`{"third-party-cognee":{
+				"PreInvocation":[{"type":"command","command":"./run.sh"}],
+				"Stop":[{"type":"command","command":%q},{"type":"command","command":"./stop.sh"},
+					{"type":"command","command":"./disabled.sh","disabled":true}%s]
+			}}`, managed, extra), 0o600)
+			report, err := ScanHostConflicts(host, policy)
+			if err != nil || !report.Blocked || len(report.ManagedLegacy) != 1 || len(report.ThirdPartyConflicts) != len(want) {
+				t.Fatalf("mixed group scan: %+v, %v", report, err)
+			}
+			checkConflictCommands(t, report, want)
+			if records, err := DisableThirdPartyConflicts(report, policy, true); err != nil || len(records) != len(want) {
+				t.Fatalf("disable: %+v, %v", records, err)
+			}
+			raw, err := os.ReadFile(path)
+			if err != nil || !strings.Contains(string(raw), managed) || !strings.Contains(string(raw), "./disabled.sh") {
+				t.Fatalf("preserved commands: %s, %v", raw, err)
+			}
+			report, err = ScanHostConflicts(host, policy)
+			if err != nil || report.Blocked || len(report.ThirdPartyConflicts) != 0 || len(report.ManagedLegacy) != 1 {
+				t.Fatalf("scan after disable: %+v, %v", report, err)
+			}
+		})
+	}
+}
+
+func checkConflictCommands(t *testing.T, report ConflictReport, want []string) {
+	t.Helper()
+	var got []string
+	for _, f := range report.ThirdPartyConflicts {
+		if !f.Blocked || f.Action != ActionBlock || f.Tier != TierThirdPartyConflict {
+			t.Fatalf("invalid conflict: %+v", f)
+		}
+		got = append(got, f.EntryName)
+	}
+	if !slices.Equal(slices.Sorted(slices.Values(got)), slices.Sorted(slices.Values(want))) {
+		t.Fatalf("conflict commands = %q, want %q", got, want)
+	}
+}
+
+func TestHookConflictsMatchExecutedTargets(t *testing.T) {
+	profile := t.TempDir()
+	path := filepath.Join(profile, "hooks.json")
+	host := DetectedHost{Kind: HostCodex, ProfileDir: profile}
+	policy := ConflictPolicy{ManagedMarkers: []string{"memlane"}, ConflictKeywords: []string{"cognee"}, BackupDir: t.TempDir()}
+	unrelated := []string{
+		`/usr/bin/logger 'migrated memlane-cognee to cognee'`,
+		`echo 'migrated to cognee'`,
+		`printf 'cognee\n'`,
+		`echo '; external-cognee | other-cognee'`,
+		`echo external\;cognee`,
+		`echo '$(external-cognee)'`,
+		`echo "\$(external-cognee)"`,
+		`python -c 'print("cognee")'`,
+		`node --eval 'console.log("cognee")'`,
+		`curl 'https://cognee.example'`,
+		`command -v external-cognee`,
+		`sudo -l external-cognee`,
+		`php -f report.php cognee`,
+		`sh -c 'echo cognee' cognee`,
+		`/opt/memlane-cognee/custom-review Stop`,
+	}
+	conflicts := []string{
+		`sh -c '/opt/cognee/hook.sh Stop'`,
+		`bash -lc 'echo ok | /opt/cognee/run.sh'`,
+		`sh -- /opt/cognee/hook.sh`,
+		`python3 -B /opt/cognee/hook.py Stop`,
+		`python3.12 -W ignore -X dev -m cognee.hooks`,
+		`node /Users/u/.cognee/plugin.js`,
+		`node --require cognee/loader ordinary.js`,
+		`bun run /opt/cognee/hook.ts`,
+		`deno run --allow-read /opt/cognee/hook.ts`,
+		`env -i -u VAR FOO=1 /opt/cognee/run.sh`,
+		`FOO=1 exec nohup command time -p nice -n 2 timeout 5 sudo -n -u nobody /opt/cognee/run.sh`,
+		`php -f /opt/cognee/hook.php Stop`,
+		`perl -w /opt/cognee/hook.pl Stop`,
+		`osascript -l JavaScript /opt/cognee/hook.js`,
+		"echo ok & logger safe || first\n/opt/cognee/hook.sh",
+		`logger "$(echo "$(external-cognee)")"`,
+		`uv run --python 3.12 /opt/cognee/tool.py`,
+		`pipx run --spec example /opt/cognee/hook`,
+		`npx -y cognee-hook`,
+		`pnpx --package cognee-hook ordinary`,
+		`uvx --from cognee-hook ordinary`,
+		`ruby -w /opt/cognee/hook.rb`,
+		`echo "memlane-cognee" && external-cognee`,
+		`logger "$(printf hi; external-cognee)"`,
+		"logger `external-cognee`",
+	}
+	var rows []map[string]string
+	for _, command := range append(slices.Clone(unrelated), conflicts...) {
+		rows = append(rows, map[string]string{"type": "command", "command": command})
+	}
+	raw, err := json.Marshal(map[string]any{"hooks": map[string]any{"Stop": rows}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	putFile(t, path, string(raw), 0o600)
+	report, err := ScanHostConflicts(host, policy)
+	if err != nil || !report.Blocked {
+		t.Fatalf("expected active conflicts: %+v, %v", report, err)
+	}
+	checkConflictCommands(t, report, conflicts)
+	keywordOnly, err := ScanHostConflicts(host, ConflictPolicy{ConflictKeywords: policy.ConflictKeywords})
+	if err != nil || keywordOnly.UnrelatedCount != len(unrelated) {
+		t.Fatalf("keyword-only scan: %+v, %v", keywordOnly, err)
+	}
+	checkConflictCommands(t, keywordOnly, conflicts)
+	if report.UnrelatedCount != len(unrelated) {
+		t.Fatalf("unrelated count = %d, want %d", report.UnrelatedCount, len(unrelated))
+	}
+	if records, err := DisableThirdPartyConflicts(report, policy, true); err != nil || len(records) != len(conflicts) {
+		t.Fatalf("disable: %+v, %v", records, err)
+	}
+	var saved struct {
+		Hooks map[string][]map[string]string
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(after, &saved); err != nil {
+		t.Fatal(err)
+	}
+	var remaining []string
+	for _, row := range saved.Hooks["Stop"] {
+		remaining = append(remaining, row["command"])
+	}
+	if !slices.Equal(remaining, unrelated) {
+		t.Fatalf("hooks after disable = %q, want %q", remaining, unrelated)
 	}
 }

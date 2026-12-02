@@ -54,15 +54,16 @@ type toolGraphJobPayload struct {
 }
 
 type toolGraphPreviewPlan struct {
-	ProjectID       string
-	DatasetID       string
-	SessionIDs      []string
-	SessionCount    int
-	Scope           []engine.ToolGraphSessionPreview
-	CoveredReviewed []engine.ToolGraphSessionPreview
-	ToolSteps       int
-	ReviewToken     string
-	CreatedAt       time.Time
+	ProjectID        string
+	DatasetID        string
+	SessionIDs       []string
+	SessionCount     int
+	Scope            []engine.ToolGraphSessionPreview
+	CoveredReviewed  []engine.ToolGraphSessionPreview
+	ToolSteps        int
+	ExcludedEntryIDs []string
+	ReviewToken      string
+	CreatedAt        time.Time
 }
 
 type toolGraphCoordinator struct {

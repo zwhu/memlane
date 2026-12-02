@@ -797,6 +797,12 @@ var hookConflictPolicy = agents.ConflictPolicy{
 	ConflictKeywords: []string{"cognee"},
 }
 
+func (s *session) hookConflictPolicy() agents.ConflictPolicy {
+	policy := hookConflictPolicy
+	policy.HookBinaryPath = s.Executable
+	return policy
+}
+
 func (s *session) localHosts() []agents.DetectedHost {
 	return s.DetectAgentsFn(agents.DiscoveryOptions{Home: s.HomeDir, Environ: s.Environ})
 }
@@ -841,11 +847,12 @@ func (s *session) hostHookOptions(host agents.DetectedHost) (hooks.InstallOption
 	}
 	sum := sha256.Sum256([]byte(host.ProfileDir))
 	keyName := host.Kind + "-" + hex.EncodeToString(sum[:12])
+	policy := s.hookConflictPolicy()
 	return hooks.InstallOptions{
 		Host: host.Kind, ProfileDir: host.ProfileDir, BinaryPath: s.Executable,
 		GatewayURL: s.config.Control.URL, KeyFile: filepath.Join(root, "agent-keys", keyName+".token"),
 		MCPConfigPath:  hooks.DefaultHostMCPConfigPath(host.Kind, s.HomeDir),
-		ConflictPolicy: &hookConflictPolicy,
+		ConflictPolicy: &policy,
 	}, true
 }
 
@@ -856,7 +863,7 @@ func (s *session) previewHostHooks(host agents.DetectedHost) (hooks.InstallOptio
 		s.action(confirmation, "start")
 		return opts, hooks.InstallResult{}, false
 	}
-	report, err := s.ScanConflictsFn(host, hookConflictPolicy)
+	report, err := s.ScanConflictsFn(host, *opts.ConflictPolicy)
 	if err != nil {
 		s.block(ExitNeedsReview, "connection_config_unreadable")
 		return opts, hooks.InstallResult{}, false

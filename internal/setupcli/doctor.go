@@ -186,7 +186,7 @@ func (s *session) inspectHostConflicts(hosts []agents.DetectedHost) {
 			s.has("agent") && s.get("agent") != host.Kind {
 			continue
 		}
-		report, err := s.ScanConflictsFn(host, hookConflictPolicy)
+		report, err := s.ScanConflictsFn(host, s.hookConflictPolicy())
 		if err != nil {
 			s.block(ExitNeedsReview, "connection_config_unreadable")
 			continue
@@ -256,7 +256,7 @@ func (s *session) inspectHostHookTrust(baseCtx context.Context, hosts []agents.D
 			continue
 		}
 		hookPaths, _ := agents.HookTrustConfigFiles(host.Kind, host.ProfileDir)
-		if !agents.HasManagedHostHooks(host.Kind, host.ProfileDir, hookPaths) {
+		if !agents.HasManagedHostHooksWithBinary(host.Kind, host.ProfileDir, hookPaths, s.Executable) {
 			continue
 		}
 		targets = append(targets, probeTarget{host: host, hookPaths: hookPaths})

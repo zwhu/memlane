@@ -89,8 +89,16 @@ func hookHostMatches(host, want string) bool {
 	}
 }
 
-func hookEventMatches(event, want string) bool {
+func hookDisplayEventMatches(event, want string) bool {
 	event = DisplayHookEventName(event)
+	return validHookEvent(event, want)
+}
+
+func cliHookEventMatches(host, event, want string) bool {
+	return (event != "PreInvocation" || hookHostMatches(host, HostAntigravity)) && validHookEvent(event, want)
+}
+
+func validHookEvent(event, want string) bool {
 	if want != "" && event != DisplayHookEventName(want) {
 		return false
 	}
@@ -111,9 +119,10 @@ func ClassifyHookCommand(command string, hasManagedMarker bool, ctx HookCommandC
 	program := words[0]
 	base := filepath.Base(program)
 	absolute := filepath.IsAbs(program)
-	if absolute && (strings.EqualFold(base, "memlane") || program == ctx.BinaryPath) {
+	configured := filepath.IsAbs(ctx.BinaryPath) && filepath.Clean(program) == filepath.Clean(ctx.BinaryPath)
+	if absolute && (strings.EqualFold(base, "memlane") || configured) {
 		if len(words) >= 4 && words[1] == "hook" && hookHostMatches(words[2], ctx.HostKind) &&
-			hookEventMatches(words[3], ctx.Event) {
+			cliHookEventMatches(words[2], words[3], ctx.Event) {
 			switch {
 			case hookConnectionArgs(words[4:]):
 				return HookCommandManagedCurrent
@@ -123,15 +132,15 @@ func ClassifyHookCommand(command string, hasManagedMarker bool, ctx HookCommandC
 		}
 	}
 	if absolute && strings.EqualFold(base, "memlane-hook") {
-		if len(words) == 2 && hookEventMatches(words[1], ctx.Event) ||
-			len(words) >= 3 && hookHostMatches(words[1], ctx.HostKind) && hookEventMatches(words[2], ctx.Event) &&
+		if len(words) == 2 && hookDisplayEventMatches(words[1], ctx.Event) ||
+			len(words) >= 3 && hookHostMatches(words[1], ctx.HostKind) && hookDisplayEventMatches(words[2], ctx.Event) &&
 				(len(words) == 3 || hookConnectionArgs(words[3:])) {
 			return HookCommandManagedLegacy
 		}
 	}
 	if len(words) == 1 && program == "./scripts/run-agy-hook" &&
 		hookHostMatches(HostAntigravity, ctx.HostKind) && slices.Contains(legacyHookNames, ctx.GroupName) &&
-		(ctx.Event == "" || hookEventMatches(ctx.Event, "")) {
+		(ctx.Event == "" || hookDisplayEventMatches(ctx.Event, "")) {
 		return HookCommandManagedLegacy
 	}
 	if hookHostMatches(HostTraeIDE, ctx.HostKind) && pythonExecutable.MatchString(base) {
@@ -140,11 +149,11 @@ func ClassifyHookCommand(command string, hasManagedMarker bool, ctx HookCommandC
 			args = args[1:]
 		}
 		if len(args) == 2 && filepath.IsAbs(args[0]) && legacyIDEScript.MatchString(args[0]) &&
-			hookEventMatches(args[1], ctx.Event) {
+			hookDisplayEventMatches(args[1], ctx.Event) {
 			return HookCommandManagedLegacy
 		}
 	}
-	if len(words) == 2 && absolute && hookEventMatches(words[1], ctx.Event) {
+	if len(words) == 2 && absolute && hookDisplayEventMatches(words[1], ctx.Event) {
 		dir := filepath.Dir(program)
 		if filepath.Base(dir) == "scripts" {
 			dir = filepath.Dir(dir)

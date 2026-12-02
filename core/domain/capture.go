@@ -931,17 +931,16 @@ func (s *Store) PruneSucceededInboxPayloads(ctx context.Context, olderThan strin
 	var pruned int64
 	err := s.WithTx(ctx, func(tx *sql.Tx) error {
 		now := NowUTCMicro()
-		var res sql.Result
-		var err error
-		if strings.TrimSpace(olderThan) == "" {
-			res, err = tx.ExecContext(ctx,
-				`UPDATE conversation AS capture_messages SET payload_json='{}',updated_at=? WHERE capture_messages.record_kind='message' AND status='succeeded' AND archive_state<>'available'  AND extract_result_unknown=0 AND payload_json<>'{}'`,
-				now)
-		} else {
-			res, err = tx.ExecContext(ctx,
-				`UPDATE conversation AS capture_messages SET payload_json='{}',updated_at=? WHERE capture_messages.record_kind='message' AND status='succeeded' AND archive_state<>'available'  AND extract_result_unknown=0 AND payload_json<>'{}' AND updated_at<?`,
-				now, olderThan)
+		query := `UPDATE conversation SET payload_json='{}',updated_at=?
+		 WHERE record_kind='message' AND status='succeeded' AND archive_state<>'available'
+		 AND extract_result_unknown=0 AND payload_json<>'{}'
+		 AND (kind<>'capture_trace' OR receipt_status='saved' OR COALESCE(entry_id,'')<>'')`
+		args := []any{now}
+		if strings.TrimSpace(olderThan) != "" {
+			query += " AND updated_at<?"
+			args = append(args, olderThan)
 		}
+		res, err := tx.ExecContext(ctx, query, args...)
 		if err != nil {
 			return err
 		}

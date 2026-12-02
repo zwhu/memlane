@@ -415,10 +415,14 @@ func (m *mcpRememberService) LookupTask(ctx context.Context, agent domain.Agent,
 		return mcp.TaskStatusResult{}, domain.ErrForbidden
 	}
 	var entryID string
+	saved := item.Status == "succeeded"
 	if item.CaptureKey != "" {
-		if receipt, err := s.cfg.Store.GetCaptureReceipt(ctx, item.CaptureKey); err == nil {
-			entryID = receipt.EntryID
+		receipt, err := s.cfg.Store.GetCaptureReceipt(ctx, item.CaptureKey)
+		if err != nil && !errors.Is(err, domain.ErrNotFound) {
+			return mcp.TaskStatusResult{}, err
 		}
+		entryID = receipt.EntryID
+		saved = saved && receipt.Status == "saved"
 	}
 	docID, _ := s.cfg.Store.CaptureDocumentID(ctx, taskID)
 	lastError := ""
@@ -431,7 +435,7 @@ func (m *mcpRememberService) LookupTask(ctx context.Context, agent domain.Agent,
 		ProjectID:      item.ProjectID,
 		DatasetID:      item.DatasetID,
 		Status:         item.Status,
-		Saved:          item.Status == "succeeded",
+		Saved:          saved,
 		EntryID:        entryID,
 		DocumentID:     rememberDocumentID(engine.IngestKind(item.Kind), docID, entryID),
 		IdempotencyKey: item.CaptureKey,

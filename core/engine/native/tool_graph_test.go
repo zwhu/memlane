@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/zwhu/memlane/core/engine"
 )
@@ -73,6 +74,132 @@ func runToolGraphTestBatch(t *testing.T, e *Engine, req engine.ToolGraphBatchReq
 		t.Fatalf("completed receipt: %+v", res)
 	}
 	return res
+}
+
+func TestNativeSessionExtractionRechecksScopeAfterDatasetLock(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var prompts []string
+	e, digest := openToolGraphTest(t, func(_ context.Context, req CompletionRequest) (string, error) {
+		if req.SchemaName != "CodingDistillAndGraph" {
+			return "", fmt.Errorf("unexpected schema %q", req.SchemaName)
+		}
+		prompt := req.Messages[1].Content
+		prompts = append(prompts, prompt)
+		_, claimed, _ := strings.Cut(prompt, "\nCLAIMED ENTRY IDS\n")
+		return fmt.Sprintf(`{"lessons":[{"title":"Storage","statement":"Use SQLite WAL","why_learned":"Session evidence","lesson_type":"convention","state_key":"","source_entry_ids":%s}],"entities":[],"edges":[]}`, claimed), nil
+	})
+	scope := engine.Scope{DatasetID: "ds"}
+	trace := ingestToolGraphTrace(t, e, scope, "s", "revoked-before-start.go")
+	qa := qaCapture(t, e, "s", "2026-12-01")
+	unlock, err := e.datasetLocks.acquire(ctx, scope.DatasetID)
+	must(t, err)
+	var releaseOnce atomic.Bool
+	release := func() {
+		if releaseOnce.CompareAndSwap(false, true) {
+			unlock()
+		}
+	}
+	defer release()
+	revoked := errors.New("tool graph scope revoked")
+	var disabled atomic.Bool
+	waiting := make(chan struct{})
+	finished := make(chan error, 1)
+	req := extractionRequest("waiting-scope", trace, qa)
+	req.ExpectedModelDigest, req.SessionIDs = digest, []string{"s"}
+	req.OnEnginePhase = func(phase string) error {
+		if phase == "engine_waiting" {
+			close(waiting)
+		}
+		if phase == "engine_started" && disabled.Load() {
+			return revoked
+		}
+		return nil
+	}
+	go func() {
+		_, err := e.Extract(ctx, req)
+		finished <- err
+	}()
+	select {
+	case <-waiting:
+	case err := <-finished:
+		t.Fatalf("extraction exited before waiting: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	disabled.Store(true)
+	release()
+	select {
+	case err := <-finished:
+		if !errors.Is(err, revoked) {
+			t.Fatalf("revoked extraction error = %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	var phase string
+	var calls int
+	must(t, e.store.Writer().QueryRowContext(ctx, `SELECT phase,llm_calls FROM extract_attempts WHERE attempt_id=?`, req.AttemptID).Scan(&phase, &calls))
+	if phase != "failed" || calls != 0 || len(prompts) != 0 {
+		t.Fatalf("revoked attempt: phase=%s calls=%d prompts=%v", phase, calls, prompts)
+	}
+	req.AttemptID, req.ExpectedEntryIDs, req.OnEnginePhase = "qa-only", []string{qa}, nil
+	res, err := e.Extract(ctx, req)
+	must(t, err)
+	if !res.OK || !slices.Equal(res.CoveredEntryIDs, []string{qa}) || len(prompts) != 1 ||
+		!strings.Contains(prompts[0], "How does Store use SQLite?") || strings.Contains(prompts[0], "revoked-before-start.go") {
+		t.Fatalf("QA-only retry: result=%+v prompts=%v", res, prompts)
+	}
+}
+
+func TestNativeToolGraphExcludesArchivedEntriesAcrossPreviewAndBatch(t *testing.T) {
+	ctx := t.Context()
+	var prompts []string
+	e, digest := openToolGraphTest(t, func(_ context.Context, req CompletionRequest) (string, error) {
+		if req.SchemaName != "GraphExtraction" {
+			return "", fmt.Errorf("unexpected schema %q", req.SchemaName)
+		}
+		prompts = append(prompts, req.Messages[1].Content)
+		return emptyToolGraph, nil
+	})
+	scope := engine.Scope{DatasetID: "ds"}
+	archived := ingestToolGraphTrace(t, e, scope, "s", "archived-before-reenable.go")
+	allowed := ingestToolGraphTrace(t, e, scope, "s", "authorized-after-reenable.go")
+	req := engine.ToolGraphPreviewRequest{Scope: scope, SessionIDs: []string{"s"}, RequireSources: true,
+		ExpectedEntryIDs: []string{allowed, archived}, ExcludedEntryIDs: []string{archived}}
+	preview := toolGraphPreview(t, e, req)
+	if len(preview.Sessions) != 1 || preview.Sessions[0].Total != 1 || preview.ToolSteps != 1 ||
+		len(preview.EntryCoverage) != 1 || preview.EntryCoverage[allowed] {
+		t.Fatalf("filtered preview: %+v", preview)
+	}
+	review := preview.Sessions[0]
+	batch, prepared := prepareToolGraphTestBatch(t, e, engine.ToolGraphBatchRequest{
+		Scope: scope, Review: review, ExcludedEntryIDs: req.ExcludedEntryIDs, OperationID: "automatic",
+		Token: "automatic-batch", ExpectedModelDigest: digest,
+	})
+	if !strings.Contains(prepared.Text, "authorized-after-reenable.go") || strings.Contains(prepared.Text, "archived-before-reenable.go") {
+		t.Fatalf("filtered batch text: %s", prepared.Text)
+	}
+	runToolGraphTestBatch(t, e, batch)
+	req.ReviewedScope = []engine.ToolGraphSessionPreview{review}
+	after := toolGraphPreview(t, e, req)
+	if !after.EntryCoverage[allowed] || len(after.EntryCoverage) != 1 ||
+		len(after.CoveredReviewed) != 1 || after.CoveredReviewed[0].Prefix != review.Prefix ||
+		after.CoveredReviewed[0].Persisted != review.Total || len(prompts) != 1 ||
+		!strings.Contains(prompts[0], "authorized-after-reenable.go") || strings.Contains(prompts[0], "archived-before-reenable.go") {
+		t.Fatalf("filtered coverage: %+v, prompts=%v", after, prompts)
+	}
+	req.ExcludedEntryIDs, req.ReviewedScope = nil, nil
+	manual := toolGraphPreview(t, e, req)
+	if len(manual.Sessions) != 1 || manual.Sessions[0].Total != 2 || len(manual.EntryCoverage) != 2 ||
+		manual.EntryCoverage[archived] || !manual.EntryCoverage[allowed] {
+		t.Fatalf("manual preview lost archived source: %+v", manual)
+	}
+	var state string
+	must(t, e.store.Writer().QueryRowContext(ctx, `SELECT tool_graph_state FROM raw_entries WHERE id=?`, archived).Scan(&state))
+	if state != ToolGraphStatePending {
+		t.Fatalf("archived trace watermark changed: %s", state)
+	}
 }
 
 func TestNativeToolGraphBatchLifecycleAndIndependentCoverage(t *testing.T) {

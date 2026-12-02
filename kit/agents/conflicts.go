@@ -32,7 +32,7 @@ const (
 
 type ConflictPolicy struct {
 	ManagedMarkers, ConflictKeywords []string
-	BackupDir                        string
+	BackupDir, HookBinaryPath        string
 	WorkspaceDirs                    []string
 }
 type ConflictFinding struct {
@@ -131,14 +131,32 @@ func (r *ConflictReport) addWithDisabled(f ConflictFinding, fromMap, entryDisabl
 	case matchesMarkers(candidate, policy.ManagedMarkers):
 		f.Tier, f.Action = TierManagedLegacy, ActionMigrate
 		r.ManagedLegacy = append(r.ManagedLegacy, f)
-	case matchesMarkers(candidate, policy.ConflictKeywords) &&
-		!entryDisabled && (f.directoryEntry || !isDisabledEntry(f.HostKind, f.ConfigPath, f.Surface, fromMap, value)):
+	case !entryDisabled && (f.directoryEntry || !isDisabledEntry(f.HostKind, f.ConfigPath, f.Surface, fromMap, value)) &&
+		findingMatchesConflict(f.Surface, value, candidate, policy):
 		f.Tier, f.Action, f.Blocked = TierThirdPartyConflict, ActionBlock, true
 		r.Blocked = true
 		r.ThirdPartyConflicts = append(r.ThirdPartyConflicts, f)
 	default:
 		r.UnrelatedCount++
 	}
+}
+
+func findingMatchesConflict(surface string, value any, candidate string, policy ConflictPolicy) bool {
+	if surface == "hook" {
+		if command, ok := configuredHookCommand(value); ok {
+			return commandMatchesConflictKeywords(command, policy)
+		}
+	}
+	return matchesMarkers(candidate, policy.ConflictKeywords)
+}
+
+func configuredHookCommand(value any) (string, bool) {
+	if command, ok := value.(string); ok {
+		return command, true
+	}
+	entry, _ := value.(map[string]any)
+	command, ok := entry["command"].(string)
+	return command, ok
 }
 
 func arrayEntryName(index int, value any) string {
@@ -244,7 +262,7 @@ func (r *ConflictReport) scanConfig(path string, policy ConflictPolicy) error {
 			for _, key := range sortedKeys(profile) {
 				if surface := surfaceNames[key]; surface != "" {
 					keys := []string{"profiles", name, key}
-					if key == "hooks" && usesMemlaneHookMarkers(policy.ManagedMarkers) {
+					if key == "hooks" && (usesMemlaneHookMarkers(policy.ManagedMarkers) || policy.HookBinaryPath != "") {
 						r.scanHooks(path, keys, profile[key], policy)
 					} else {
 						r.scanEntries(path, surface, keys, profile[key], policy)
@@ -289,17 +307,18 @@ func usesMemlaneHookMarkers(markers []string) bool {
 }
 
 func (r *ConflictReport) scanHooks(path string, keys []string, value any, policy ConflictPolicy) {
-	if !usesMemlaneHookMarkers(policy.ManagedMarkers) {
+	if !usesMemlaneHookMarkers(policy.ManagedMarkers) && policy.HookBinaryPath == "" {
 		r.scanMarkerHooks(path, keys, value, policy)
 		return
 	}
+	ctx := HookCommandContext{HostKind: r.HostKind, BinaryPath: policy.HookBinaryPath}
 	groups, ok := value.(map[string]any)
 	if !ok {
-		r.scanHookRows(path, keys, value, HookCommandContext{HostKind: r.HostKind}, false, policy)
+		r.scanHookRows(path, keys, value, ctx, false, policy, nil)
 		return
 	}
 	disabled := isDisabledEntry(r.HostKind, path, "hook", true, groups)
-	r.scanHookEvents(path, keys, groups, HookCommandContext{HostKind: r.HostKind}, disabled, policy)
+	r.scanHookEvents(path, keys, groups, ctx, disabled, policy, nil)
 	if r.HostKind != HostAntigravity || len(keys) != 0 {
 		return
 	}
@@ -308,83 +327,81 @@ func (r *ConflictReport) scanHooks(path string, keys []string, value any, policy
 		if surfaceNames[name] != "" || !ok || !isNamedHookSpec(spec) {
 			continue
 		}
-		ctx := HookCommandContext{HostKind: r.HostKind, GroupName: name}
-		disabled := isDisabledEntry(r.HostKind, path, "hook", true, spec)
+		ctx.GroupName = name
+		groupDisabled := disabled || isDisabledEntry(r.HostKind, path, "hook", true, spec)
 		managed, conflicts, unrelated := len(r.ManagedLegacy), len(r.ThirdPartyConflicts), r.UnrelatedCount
-		active := r.scanHookEvents(path, []string{name}, spec, ctx, disabled, policy)
 		isManagedName := matchesMarkers(name, policy.ManagedMarkers)
-		if len(r.ThirdPartyConflicts) != conflicts {
-			continue
+		conflictName := !isManagedName && matchesMarkers(name, policy.ConflictKeywords)
+		var activeUnrelated []ConflictFinding
+		var collect *[]ConflictFinding
+		if conflictName {
+			collect = &activeUnrelated
 		}
+		r.scanHookEvents(path, []string{name}, spec, ctx, groupDisabled, policy, collect)
 		finding := ConflictFinding{HostKind: r.HostKind, Surface: "hook", EntryName: name,
 			ConfigPath: path, Detail: "configured hook", path: []string{name}}
 		switch {
-		case isManagedName && len(r.ManagedLegacy) > managed && r.UnrelatedCount == unrelated:
+		case isManagedName && len(r.ThirdPartyConflicts) == conflicts && len(r.ManagedLegacy) > managed && r.UnrelatedCount == unrelated:
 			finding.Tier, finding.Action = TierManagedLegacy, ActionMigrate
 			r.ManagedLegacy = append(r.ManagedLegacy[:managed], finding)
-		case !isManagedName && active && len(r.ManagedLegacy) == managed &&
-			r.UnrelatedCount > unrelated && matchesMarkers(name, policy.ConflictKeywords):
-			// Some third-party named integrations use an otherwise generic script path.
+		case len(activeUnrelated) == 0:
+			continue
+		case len(r.ManagedLegacy) == managed && len(r.ThirdPartyConflicts) == conflicts:
+			// Some named integrations use otherwise generic script paths.
 			r.UnrelatedCount = unrelated
-			finding.Tier, finding.Action, finding.Blocked = TierThirdPartyConflict, ActionBlock, true
-			r.ThirdPartyConflicts = append(r.ThirdPartyConflicts, finding)
-			r.Blocked = true
+			r.addHookConflict(finding)
+		default:
+			// Keep the group and attribute its active third-party handlers individually.
+			r.UnrelatedCount -= len(activeUnrelated)
+			for _, child := range activeUnrelated {
+				r.addHookConflict(child)
+			}
 		}
 	}
 }
 
-func (r *ConflictReport) scanHookEvents(path string, keys []string, groups map[string]any, ctx HookCommandContext, disabled bool, policy ConflictPolicy) (active bool) {
+func (r *ConflictReport) addHookConflict(f ConflictFinding) {
+	f.Tier, f.Action, f.Blocked = TierThirdPartyConflict, ActionBlock, true
+	r.ThirdPartyConflicts = append(r.ThirdPartyConflicts, f)
+	r.Blocked = true
+}
+
+func (r *ConflictReport) scanHookEvents(path string, keys []string, groups map[string]any, ctx HookCommandContext, disabled bool, policy ConflictPolicy, activeUnrelated *[]ConflictFinding) {
 	for _, event := range sortedKeys(groups) {
 		if _, ok := groups[event].([]any); !ok || strings.TrimSpace(event) == "" || surfaceNames[event] != "" {
 			continue
 		}
 		ctx.Event = event
-		if r.scanHookRows(path, append(slices.Clone(keys), event), groups[event], ctx, disabled, policy) {
-			active = true
-		}
+		r.scanHookRows(path, append(slices.Clone(keys), event), groups[event], ctx, disabled, policy, activeUnrelated)
 	}
-	return active
 }
 
-func (r *ConflictReport) scanHookRows(path string, keys []string, value any, ctx HookCommandContext, disabled bool, policy ConflictPolicy) (active bool) {
+func (r *ConflictReport) scanHookRows(path string, keys []string, value any, ctx HookCommandContext, disabled bool, policy ConflictPolicy, activeUnrelated *[]ConflictFinding) {
 	rows, _ := value.([]any)
 	for i, row := range rows {
 		obj, _ := row.(map[string]any)
 		rowPath := append(slices.Clone(keys), strconv.Itoa(i))
 		rowDisabled := disabled || isDisabledEntry(r.HostKind, path, "hook", false, row)
 		if children, ok := obj["hooks"].([]any); ok {
-			if r.scanHookRows(path, append(rowPath, "hooks"), children, ctx, rowDisabled, policy) {
-				active = true
-			}
+			r.scanHookRows(path, append(rowPath, "hooks"), children, ctx, rowDisabled, policy, activeUnrelated)
 			continue
 		}
-		active = active || !rowDisabled
 		f := ConflictFinding{HostKind: r.HostKind, Surface: "hook", EntryName: arrayEntryName(i, row),
 			ConfigPath: path, Detail: "configured hook", path: rowPath}
-		command, _ := obj["command"].(string)
-		if flatCommand, ok := row.(string); ok {
-			command = flatCommand
-		}
-		candidate := strings.ToLower(command)
-		for _, marker := range policy.ManagedMarkers {
-			switch strings.ToLower(marker) {
-			case "memlane-cognee", "memlane_cognee":
-				candidate = strings.ReplaceAll(candidate, strings.ToLower(marker), "")
-			}
-		}
+		command, _ := configuredHookCommand(row)
 		switch {
 		case ClassifyHookEntry(obj, ctx) != HookCommandOther:
 			f.Tier, f.Action = TierManagedLegacy, ActionMigrate
 			r.ManagedLegacy = append(r.ManagedLegacy, f)
-		case !rowDisabled && matchesMarkers(candidate, policy.ConflictKeywords):
-			f.Tier, f.Action, f.Blocked = TierThirdPartyConflict, ActionBlock, true
-			r.Blocked = true
-			r.ThirdPartyConflicts = append(r.ThirdPartyConflicts, f)
+		case !rowDisabled && commandMatchesConflictKeywords(command, policy):
+			r.addHookConflict(f)
 		default:
 			r.UnrelatedCount++
+			if !rowDisabled && activeUnrelated != nil {
+				*activeUnrelated = append(*activeUnrelated, f)
+			}
 		}
 	}
-	return active
 }
 
 func (r *ConflictReport) scanMarkerHooks(path string, keys []string, value any, policy ConflictPolicy) {

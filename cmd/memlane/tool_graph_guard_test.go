@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -22,20 +23,26 @@ import (
 )
 
 type toolGraphGuardCompleter struct {
-	requests [][]byte
-	fail     bool
+	requests  [][]byte
+	fail      bool
+	onRequest func(context.Context, []byte) error
 }
 
 func (*toolGraphGuardCompleter) Probe(context.Context, engine.ProbeRequest) (engine.ProbeResult, error) {
 	return engine.ProbeResult{Status: "passed"}, nil
 }
 
-func (c *toolGraphGuardCompleter) Complete(_ context.Context, req native.CompletionRequest) (native.CompletionResponse, error) {
+func (c *toolGraphGuardCompleter) Complete(ctx context.Context, req native.CompletionRequest) (native.CompletionResponse, error) {
 	body, err := json.Marshal(req.Messages)
 	if err != nil {
 		return native.CompletionResponse{}, err
 	}
 	c.requests = append(c.requests, body)
+	if c.onRequest != nil {
+		if err := c.onRequest(ctx, body); err != nil {
+			return native.CompletionResponse{}, err
+		}
+	}
 	res := native.CompletionResponse{ModelDigest: req.ExpectedModelDigest}
 	switch req.SchemaName {
 	case "CodingDistillAndGraph":
@@ -49,6 +56,8 @@ func (c *toolGraphGuardCompleter) Complete(_ context.Context, req native.Complet
 		res.Content = fmt.Sprintf(`{"lessons":[{"title":"Storage","statement":"Use SQLite WAL for durable writes.","why_learned":"Verified in the session","lesson_type":"convention","state_key":"","source_entry_ids":%s}],"entities":[],"edges":[]}`, ids)
 	case "ConflictReview":
 		res.Content = `{"reviewed_entity_ids":[],"supersessions":[]}`
+	case "GraphExtraction":
+		res.Content = `{"entities":[],"edges":[]}`
 	default:
 		return res, fmt.Errorf("unexpected model schema %q", req.SchemaName)
 	}
@@ -344,6 +353,164 @@ func TestToolGraphGuardDisableBetweenClaimAndDispatch(t *testing.T) {
 	}
 	h.checkDistillation(t, project, session, "QA_RACE_WAL", nil, []string{trace})
 	h.checkTrace(t, key, trace, "archive_only", "not_required")
+}
+
+func TestNativeToolGraphGuardRevokesWaitingBatchAndPreservesIssuedReceipt(t *testing.T) {
+	for _, alreadyStarted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("already_started=%t", alreadyStarted), func(t *testing.T) {
+			h := newToolGraphGuardHarness(t)
+			const project, session, qa, trace = "lock-project", "lock-session", "QA_LOCK_WAL", "TRACE_LOCK_POLICY"
+			h.project(t, project)
+			key := h.capture(t, project, session, trace, true)
+			traceID := h.rawTrace(t, key, trace)
+			h.capture(t, project, session, qa, false)
+			h.queue(t, project, session)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			job, err := h.store.ClaimNextSessionFlushExcludingDatasets(ctx, nil)
+			require(t, err)
+			if !slices.Contains(job.ToolEvidenceIDs, traceID) {
+				t.Fatalf("batch did not pin the trace: %+v", job)
+			}
+
+			held, release := make(chan struct{}), make(chan struct{})
+			var once, signalHeld sync.Once
+			unblock := func() { once.Do(func() { close(release) }) }
+			defer unblock()
+			waitForRelease := func(ctx context.Context) error {
+				signalHeld.Do(func() { close(held) })
+				select {
+				case <-release:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			awaitHeld := func() {
+				select {
+				case <-held:
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+			}
+			holder := make(chan error, 1)
+			if alreadyStarted {
+				h.model.onRequest = func(ctx context.Context, body []byte) error {
+					if strings.Contains(string(body), qa) {
+						return waitForRelease(ctx)
+					}
+					return nil
+				}
+			} else {
+				model, err := h.engine.ModelStatus(ctx)
+				require(t, err)
+				go func() {
+					_, err := h.engine.Extract(ctx, engine.ExtractRequest{
+						Mode: engine.ExtractModeConflictReview, Scope: engine.Scope{DatasetID: project},
+						AttemptID: "test-lock-holder", ExpectedModelDigest: model.ModelDigest,
+						OnEnginePhase: func(phase string) error {
+							if phase == "engine_started" {
+								return waitForRelease(ctx)
+							}
+							return nil
+						},
+					})
+					holder <- err
+				}()
+				awaitHeld()
+			}
+			result := make(chan error, 1)
+			go func() {
+				worked, err := h.server.Inbox().FinishSessionFlushJob(ctx, job)
+				if !worked {
+					err = errors.Join(err, errors.New("worker did not settle the attempt"))
+				}
+				result <- err
+			}()
+			wantPhase := "engine_waiting"
+			if alreadyStarted {
+				wantPhase = "engine_started"
+				awaitHeld()
+			}
+			ticker := time.NewTicker(5 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				var phase string
+				require(t, h.store.DB().QueryRowContext(ctx, `SELECT extract_work_phase FROM capture_messages WHERE entry_id=?`, traceID).Scan(&phase))
+				if phase == wantPhase {
+					break
+				}
+				select {
+				case <-ticker.C:
+				case <-ctx.Done():
+					t.Fatalf("trace was %s while waiting for %s: %v", phase, wantPhase, ctx.Err())
+				}
+			}
+			h.setting(t, "", "false")
+			unblock()
+			await := func(done <-chan error) {
+				select {
+				case err := <-done:
+					require(t, err)
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+			}
+			await(result)
+			if alreadyStarted {
+				h.checkDistillation(t, project, session, qa, []string{trace}, nil)
+				h.checkTrace(t, key, trace, "archive_only", "succeeded")
+				var attempt, runID string
+				require(t, h.store.DB().QueryRowContext(ctx, `SELECT extract_attempt_id,extract_engine_run_id FROM capture_messages WHERE entry_id=?`, traceID).Scan(&attempt, &runID))
+				if attempt != job.AttemptID || runID == "" {
+					t.Fatalf("issued attempt lost its receipt: attempt=%s run=%q", attempt, runID)
+				}
+			} else {
+				await(holder)
+				h.checkTrace(t, key, trace, "archive_only", "not_required")
+				var phase string
+				var calls int
+				require(t, h.raw.QueryRowContext(ctx, `SELECT phase,llm_calls FROM extract_attempts WHERE attempt_id=?`, job.AttemptID).Scan(&phase, &calls))
+				if phase != "failed" || calls != 0 {
+					t.Fatalf("revoked native attempt: phase=%s calls=%d", phase, calls)
+				}
+				h.process(t)
+				h.checkDistillation(t, project, session, qa, nil, []string{trace})
+			}
+		})
+	}
+}
+
+func TestNativeToolGraphGuardAutomaticBatchExcludesPreviouslyArchivedTrace(t *testing.T) {
+	h := newToolGraphGuardHarness(t)
+	const project, session = "automatic-graph-project", "automatic-graph-session"
+	const archived, allowed = "ARCHIVED_BEFORE_REENABLE", "AUTHORIZED_AFTER_REENABLE"
+	h.project(t, project)
+	key := h.capture(t, project, session, archived, true)
+	archivedID := h.rawTrace(t, key, archived)
+	h.setting(t, "", "false")
+	h.setting(t, "", "true")
+	h.checkTrace(t, key, archived, "archive_only", "not_required")
+
+	item, err := h.store.EnqueueInboxItem(t.Context(), domain.CaptureInboxItem{
+		ProjectID: project, DatasetID: project, SessionID: session, AgentID: toolGraphTestAgent,
+		MessageID: "legacy-graph-intent", Kind: "capture_trace",
+		PayloadJSON: fmt.Sprintf(`{"content":{"origin_function":"Read","method_params":{"path":%q}},
+		 "source_meta":{"session_id":%q},"extract_mode":"tool_graph"}`, allowed+".go", session),
+	})
+	require(t, err)
+	h.process(t)
+	var status, phase string
+	require(t, h.store.DB().QueryRowContext(t.Context(), `SELECT status,extract_work_phase FROM capture_messages WHERE id=?`, item.ID).Scan(&status, &phase))
+	if status != "succeeded" || phase != "succeeded" || len(h.model.requests) != 1 ||
+		!strings.Contains(string(h.model.requests[0]), allowed) || strings.Contains(string(h.model.requests[0]), archived) {
+		t.Fatalf("automatic tool graph: status=%s phase=%s model requests=%q", status, phase, h.model.requests)
+	}
+	var state string
+	require(t, h.raw.QueryRowContext(t.Context(), `SELECT tool_graph_state FROM raw_entries WHERE id=?`, archivedID).Scan(&state))
+	if state != native.ToolGraphStatePending {
+		t.Fatalf("archived trace unexpectedly received a graph watermark: %s", state)
+	}
 }
 
 func TestNativeToolGraphGuardAllowsReviewedManualGraphWhileDisabled(t *testing.T) {

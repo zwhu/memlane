@@ -163,6 +163,34 @@ func TestHookEvents(t *testing.T) {
 	}
 }
 
+func TestTraeIDEHookEventSpelling(t *testing.T) {
+	t.Setenv("MEMLANE_PROCESSING_SESSION", "")
+	var requests int
+	cfg := Config{
+		GatewayURL: "http://127.0.0.1:1234", KeyFile: privateKey(t),
+		HTTPClient: localHandler(func(w http.ResponseWriter, r *http.Request) {
+			requests++
+			if r.Method != http.MethodPost || r.URL.Path != "/ingest" {
+				t.Errorf("unexpected gateway request: %s %s", r.Method, r.URL.Path)
+			}
+			w.WriteHeader(http.StatusAccepted)
+		}),
+	}
+	input := `{"session_id":"session","cwd":` + string(mustJSON(t, t.TempDir())) +
+		`,"tool_name":"bash","tool_use_id":"a","tool_input":{"cmd":"x"},"tool_response":"ok"}`
+	ctx := context.Background()
+	if _, err := Handle(ctx, HostTraeIDE, "post_tool_use", []byte(input), cfg); !errors.Is(err, ErrEvent) {
+		t.Fatalf("Handle for snake_case event: %v", err)
+	}
+	var out bytes.Buffer
+	if err := Run(ctx, HostTraeIDE, "post_tool_use", strings.NewReader(input), &out, cfg); err != nil || out.String() != "{}\n" || requests != 0 {
+		t.Fatalf("Run for snake_case event: output=%q requests=%d err=%v", out.String(), requests, err)
+	}
+	if _, err := Handle(ctx, HostTraeIDE, PostToolUse, []byte(input), cfg); err != nil || requests != 1 {
+		t.Fatalf("Handle for PascalCase event: requests=%d err=%v", requests, err)
+	}
+}
+
 func TestCaptureQAPreservesDates(t *testing.T) {
 	const date = "2026-11-20"
 	const promptTime = "2026-11-24T23:55:00Z"

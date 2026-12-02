@@ -670,10 +670,21 @@ func runCaptureExtraction(ctx context.Context, store *domain.Store, runner engin
 			if len(coordinator) == 0 || coordinator[0] == nil {
 				return engine.ExtractResult{}, engine.ErrUnavailable
 			}
-			return coordinator[0].runQueuedToolGraph(ctx, job.ProjectID, req, batched)
+			result, err := coordinator[0].runQueuedToolGraph(ctx, job.ProjectID, req, batched)
+			if errors.Is(err, errExtractionSkippedNoEntries) {
+				finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				defer cancel()
+				if err := store.SkipClaimedToolGraphExtraction(finish, job); err != nil {
+					return engine.ExtractResult{}, err
+				}
+			}
+			return result, err
 		}
 	}
 	result, err := runner.Extract(ctx, req)
+	if errors.Is(err, domain.ErrToolGraphScopeRevoked) {
+		return result, errors.Join(errExtractionNotStarted, err)
+	}
 	if err == nil && result.OK && req.Mode == engine.ExtractModeSessions {
 		for _, id := range job.ToolEvidenceIDs {
 			if !slices.Contains(result.CoveredEntryIDs, id) {
@@ -701,9 +712,17 @@ func runImmediateCaptureExtraction(ctx context.Context, store *domain.Store, run
 }
 
 func runImmediateCaptureExtractionWithPublished(ctx context.Context, store *domain.Store, runner engine.MemoryEngine, items []domain.CaptureInboxItem, req engine.ExtractRequest, publish bool, coordinator ...*Server) ([]domain.CaptureInboxItem, bool, error) {
+	confirmed, published, err := runImmediateCaptureExtractionAttempt(ctx, store, runner, items, req, publish, coordinator...)
+	if errors.Is(err, domain.ErrToolGraphScopeRevoked) {
+		return runImmediateCaptureExtractionAttempt(ctx, store, runner, items, req, publish, coordinator...)
+	}
+	return confirmed, published, err
+}
+
+func runImmediateCaptureExtractionAttempt(ctx context.Context, store *domain.Store, runner engine.MemoryEngine, items []domain.CaptureInboxItem, req engine.ExtractRequest, publish bool, coordinator ...*Server) ([]domain.CaptureInboxItem, bool, error) {
 	job, err := store.ClaimMessageExtraction(ctx, items)
 	if errors.Is(err, domain.ErrNotFound) {
-		if req.Mode == engine.ExtractModeToolGraph && len(items) == 1 && items[0].Kind == string(engine.IngestKindCaptureTrace) {
+		if req.Mode == engine.ExtractModeToolGraph && len(items) == 1 {
 			phase, err := store.MessageExtractionOutcome(ctx, items[0])
 			if err != nil || phase == "not_required" {
 				return items, false, err
@@ -756,6 +775,12 @@ func runImmediateCaptureExtractionWithPublished(ctx context.Context, store *doma
 	}
 	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
+	if errors.Is(err, domain.ErrToolGraphScopeRevoked) {
+		if _, persistErr := store.CompleteExtractionWithCatalog(finish, job, "queued", "", "", nil, false); persistErr != nil {
+			return nil, false, fmt.Errorf("requeue revoked extraction: %w", persistErr)
+		}
+		return nil, false, err
+	}
 	allConfirmed, persistErr := store.CompleteExtractionWithCatalog(finish, job, state, message, result.PipelineRunID, covered, effectivePublish)
 	if persistErr != nil {
 		return nil, false, errors.Join(err, persistErr)
@@ -1747,6 +1772,13 @@ func (w *InboxWorker) finishSessionFlushJob(ctx context.Context, job domain.Sess
 	}
 	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
+	if errors.Is(err, domain.ErrToolGraphScopeRevoked) {
+		if _, err := w.cfg.Store.CompleteExtractionWithCatalog(finish, job, "queued", "", "", nil, false); err != nil {
+			return true, err
+		}
+		w.Notify()
+		return true, nil
+	}
 	if isToolGraphCleanupPending(err) {
 		return false, w.cfg.Store.DeferToolGraphBlockedExtraction(finish, job)
 	}
@@ -1948,22 +1980,36 @@ func (w *InboxWorker) process(ctx context.Context, item domain.CaptureInboxItem,
 	default:
 		return 0, fmt.Errorf("invalid persisted capture extract mode: %w", engine.ErrInvalidArgument)
 	}
+	isTraceOnly := item.Kind == string(engine.IngestKindCaptureTrace) && mode == captureExtractDefault
+	if isTraceOnly {
+		skipped, err := w.cfg.Store.ArchiveDisabledInFlightToolTrace(ctx, item)
+		if err != nil || skipped {
+			return 0, err
+		}
+	}
 	skipToolGraph := false
 	if mode == captureExtractToolGraph {
-		if !supportsToolGraphExtraction(w.cfg.Engine) {
-			return 0, engine.ErrUnsupportedCapability
-		}
-		enabled, err := w.cfg.Store.IsProjectToolGraphEnabled(ctx, item.ProjectID)
+		allowed, err := w.cfg.Store.InboxToolGraphExtractionAllowed(ctx, item)
 		if err != nil {
 			return 0, err
 		}
-		skipToolGraph = !enabled
+		skipToolGraph = !allowed
 		if skipToolGraph && item.Kind != string(engine.IngestKindDocument) {
 			return 0, w.cfg.Store.SkipInboxToolGraphExtraction(ctx, item)
+		}
+		if !skipToolGraph && !supportsToolGraphExtraction(w.cfg.Engine) {
+			return 0, engine.ErrUnsupportedCapability
 		}
 	}
 	scope := engine.Scope{DatasetID: item.DatasetID, UserID: payload.EngineUserID}
 	docID, err := w.ingestInboxItem(ctx, item, payload, fastLane)
+	if isTraceOnly && errors.Is(err, errCaptureSessionScopeConflict) {
+		// Settings can change between the archive check and owner selection.
+		skipped, archiveErr := w.cfg.Store.ArchiveDisabledInFlightToolTrace(ctx, item)
+		if archiveErr != nil || skipped {
+			return 0, archiveErr
+		}
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -1978,7 +2024,6 @@ func (w *InboxWorker) process(ctx context.Context, item domain.CaptureInboxItem,
 		}
 		return 0, nil
 	}
-	isTraceOnly := item.Kind == string(engine.IngestKindCaptureTrace) && mode == captureExtractDefault
 	// Tools count toward the next closed Q&A turn. Trace-only sessions wait for an answer.
 	sessionMaterial := item.Kind == string(engine.IngestKindCaptureQA) || isTraceOnly
 	if w.cfg.SessionExtractFallback > 0 && sessionMaterial && mode == captureExtractDefault &&

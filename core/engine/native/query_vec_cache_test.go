@@ -2,6 +2,7 @@ package native
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"slices"
@@ -26,7 +27,7 @@ func TestQueryVecCacheTTLAndCopies(t *testing.T) {
 	now := time.Unix(0, 0)
 	cache := newQueryVecCache(2, time.Minute, func() time.Time { return now })
 	t.Cleanup(cache.Close)
-	key := queryVecCacheKey{"space", 2, "query"}
+	key := newQueryVecCacheKey("space", 2, "query")
 	original := []float32{1, 2}
 	calls := 0
 	lookup := func() []float32 {
@@ -64,9 +65,9 @@ func TestQueryVecCacheTTLAndCopies(t *testing.T) {
 func TestQueryVecCacheLRUAndSpaceIsolation(t *testing.T) {
 	cache := newQueryVecCache(2, time.Minute, nil)
 	t.Cleanup(cache.Close)
-	old := queryVecCacheKey{"old", 2, "query"}
-	newSpace := queryVecCacheKey{"new", 2, "query"}
-	newDims := queryVecCacheKey{"old", 3, "query"}
+	old := newQueryVecCacheKey("old", 2, "query")
+	newSpace := newQueryVecCacheKey("new", 2, "query")
+	newDims := newQueryVecCacheKey("old", 3, "query")
 	calls := 0
 	check := func(key queryVecCacheKey, want float32) {
 		t.Helper()
@@ -89,6 +90,54 @@ func TestQueryVecCacheLRUAndSpaceIsolation(t *testing.T) {
 	check(newSpace, 4)
 }
 
+func TestQueryVecCacheKeyHashesEntireQuery(t *testing.T) {
+	const query = "query"
+	trimmed := strings.TrimSpace(strings.Repeat(" ", 2<<20) + query + "\t\n")
+	key := newQueryVecCacheKey("space", 1, trimmed)
+	// Comparing the complete key also checks that its shape has no query string.
+	wantKey := struct {
+		spaceID   string
+		dims      int
+		queryHash [32]byte
+	}{"space", 1, sha256.Sum256([]byte(query))}
+	if key != wantKey {
+		t.Fatalf("key = %+v, want %+v", key, wantKey)
+	}
+
+	cache := newQueryVecCache(8, time.Minute, nil)
+	t.Cleanup(cache.Close)
+	longPrefix := strings.Repeat("q", 64<<10)
+	cases := []struct {
+		name string
+		key  queryVecCacheKey
+		want float32
+	}{
+		{"trimmed query", key, 1},
+		{"independently allocated query", newQueryVecCacheKey("space", 1, strings.Clone(query)), 1},
+		{"independently sliced query", newQueryVecCacheKey("space", 1, strings.TrimSpace("\t"+strings.Clone(query)+" ")), 1},
+		{"different space", newQueryVecCacheKey("other", 1, query), 2},
+		{"different dimensions", newQueryVecCacheKey("space", 2, query), 3},
+		{"first long query", newQueryVecCacheKey("space", 1, longPrefix+"a"), 4},
+		{"different last byte", newQueryVecCacheKey("space", 1, longPrefix+"b"), 5},
+		{"first long query again", newQueryVecCacheKey("space", 1, longPrefix+"a"), 4},
+	}
+	var loads float32
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			vector, err := cache.get(t.Context(), tc.key, func(context.Context) ([]float32, error) {
+				loads++
+				vector := make([]float32, tc.key.dims)
+				vector[0] = loads
+				return vector, nil
+			})
+			must(t, err)
+			if len(vector) != tc.key.dims || vector[0] != tc.want {
+				t.Fatalf("vector = %v, want %d dimensions starting with %v", vector, tc.key.dims, tc.want)
+			}
+		})
+	}
+}
+
 func TestQueryVecCacheRetriesFailedLoads(t *testing.T) {
 	cases := []struct {
 		name string
@@ -102,7 +151,7 @@ func TestQueryVecCacheRetriesFailedLoads(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cache := newQueryVecCache(2, time.Minute, nil)
 			t.Cleanup(cache.Close)
-			key := queryVecCacheKey{"space", 1, "query"}
+			key := newQueryVecCacheKey("space", 1, "query")
 			first, err := cache.get(t.Context(), key, func(context.Context) ([]float32, error) {
 				return nil, tc.err
 			})
@@ -136,7 +185,7 @@ func TestQueryVecCacheWaiterCancellation(t *testing.T) {
 		t.Run(fmt.Sprintf("last-cancels=%t", lastCancels), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				cache := newQueryVecCache(2, time.Minute, nil)
-				key := queryVecCacheKey{"space", 1, "query"}
+				key := newQueryVecCacheKey("space", 1, "query")
 				started := make(chan context.Context, 2)
 				release := make(chan struct{})
 				load := func(ctx context.Context) ([]float32, error) {
@@ -194,7 +243,7 @@ func TestQueryVecCacheClearDuringLoad(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cache := newQueryVecCache(2, time.Minute, nil)
 		t.Cleanup(cache.Close)
-		key := queryVecCacheKey{"space", 1, "query"}
+		key := newQueryVecCacheKey("space", 1, "query")
 		release := make(chan struct{})
 		old := startQueryVecLookup(t.Context(), cache, key, func(ctx context.Context) ([]float32, error) {
 			select {
@@ -224,7 +273,7 @@ func TestQueryVecCacheClearDuringLoad(t *testing.T) {
 func TestQueryVecCachePanicReleasesWaiters(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cache := newQueryVecCache(2, time.Minute, nil)
-		key := queryVecCacheKey{"space", 1, "query"}
+		key := newQueryVecCacheKey("space", 1, "query")
 		release := make(chan struct{})
 		load := func(ctx context.Context) ([]float32, error) {
 			select {
@@ -262,7 +311,7 @@ func TestQueryVecCacheConcurrentStress(t *testing.T) {
 		group.Go(func() {
 			for i := range 100 {
 				value := (worker + i) % 12
-				key := queryVecCacheKey{"space", 1, fmt.Sprint(value)}
+				key := newQueryVecCacheKey("space", 1, fmt.Sprint(value))
 				vector, err := cache.get(t.Context(), key, func(context.Context) ([]float32, error) {
 					return []float32{float32(value)}, nil
 				})

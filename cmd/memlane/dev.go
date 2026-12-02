@@ -383,6 +383,14 @@ func runDevSyncHooks(args []string, stdout, stderr io.Writer) int {
 	if err := cfg.validateStore(); err != nil {
 		return reportError(stderr, err)
 	}
+	if *apply {
+		if cfg.Engine != "" && cfg.Engine != "native" {
+			return reportError(stderr, fmt.Errorf("unsupported engine %q for hook sync", cfg.Engine))
+		}
+		if err := validateNativeStoreFiles(cfg.StoreRoot, cfg.Path); err != nil {
+			return reportError(stderr, err)
+		}
+	}
 	binaryPath, err := resolveSyncHooksBinary(cfg.StoreRoot, *binary, *apply)
 	if err != nil {
 		return reportError(stderr, err)
@@ -425,6 +433,15 @@ func runDevSyncHooks(args []string, stdout, stderr io.Writer) int {
 			Files:   files,
 		})
 	}
+	if *apply && len(targets) > 0 {
+		path := syncedHookBinaryFile(cfg.StoreRoot)
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			return reportError(stderr, err)
+		}
+		if err := agents.AtomicWriteFile(path, []byte(binaryPath+"\n"), 0o600); err != nil {
+			return reportError(stderr, err)
+		}
+	}
 	return printResult(stdout, stderr, *jsonOut,
 		fmt.Sprintf("Memlane host hook files affected: %d", affected),
 		map[string]any{
@@ -433,6 +450,25 @@ func runDevSyncHooks(args []string, stdout, stderr io.Writer) int {
 			"binary":         binaryPath,
 			"hosts":          results,
 		})
+}
+
+func syncedHookBinaryFile(storeRoot string) string {
+	return filepath.Join(storeRoot, "cache", "hook-binary.path")
+}
+
+func readSyncedHookBinary(storeRoot string) string {
+	if !filepath.IsAbs(storeRoot) {
+		return ""
+	}
+	raw, err := agents.SafeReadFile(syncedHookBinaryFile(storeRoot), 64<<10)
+	if err != nil {
+		return ""
+	}
+	path := strings.TrimSuffix(string(raw), "\n")
+	if !filepath.IsAbs(path) || path != filepath.Clean(path) || strings.ContainsAny(path, "\x00\r\n") {
+		return ""
+	}
+	return path
 }
 
 func resolveSyncHooksBinary(storeRoot, explicit string, apply bool) (string, error) {

@@ -83,7 +83,10 @@ func (r *Runner) defaults() {
 		r.ScanConflictsFn = agents.ScanHostConflicts
 	}
 	if r.ProbeHookTrustFn == nil {
-		r.ProbeHookTrustFn = agents.ProbeHostHookTrust
+		binaryPath := r.Executable
+		r.ProbeHookTrustFn = func(ctx context.Context, kind, executable, profileDir string, hookPaths []string) agents.HostHookTrustReport {
+			return agents.ProbeHostHookTrustWithBinary(ctx, kind, executable, profileDir, hookPaths, binaryPath)
+		}
 	}
 	if r.InstallHostConfigFn == nil {
 		r.InstallHostConfigFn = hooks.InstallHostConfig

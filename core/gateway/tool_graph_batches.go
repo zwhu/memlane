@@ -47,7 +47,7 @@ func (s *Server) runBatchedToolGraph(ctx context.Context, job domain.ToolGraphJo
 		for ctx.Err() == nil {
 			req := engine.ToolGraphBatchRequest{
 				Scope: engine.Scope{DatasetID: job.DatasetID, UserID: job.UserID}, OperationID: job.OperationID, Token: uuid.NewString(),
-				Review: reviewed, Start: start, Offset: offset, Action: "prepare",
+				Review: reviewed, ExcludedEntryIDs: plan.ExcludedEntryIDs, Start: start, Offset: offset, Action: "prepare",
 			}
 			prepared, err := checkedToolGraphBatch(ctx, runner, req)
 			if err != nil {
@@ -330,6 +330,17 @@ func guardToolGraphCleanup(ctx context.Context, store *domain.Store, datasetID s
 // Previously persisted tool-graph inbox entries use the same durable job
 // and owner scope as reviewed jobs. They have no native preview token.
 func (s *Server) runQueuedToolGraph(ctx context.Context, projectID string, req engine.ExtractRequest, runner engine.ToolGraphBatchEngine) (engine.ExtractResult, error) {
+	enabled, err := s.cfg.Store.IsProjectToolGraphEnabled(ctx, projectID)
+	if err != nil {
+		return engine.ExtractResult{}, err
+	}
+	if !enabled {
+		return engine.ExtractResult{}, errExtractionSkippedNoEntries
+	}
+	excluded, err := s.cfg.Store.ArchivedToolGraphEntryIDs(ctx, projectID, req.Scope.DatasetID, req.SessionIDs)
+	if err != nil {
+		return engine.ExtractResult{}, err
+	}
 	previewer, ok := engine.AsToolGraphPreviewer(s.cfg.Engine)
 	if !ok {
 		return engine.ExtractResult{}, engine.ErrUnavailable
@@ -352,7 +363,8 @@ func (s *Server) runQueuedToolGraph(ctx context.Context, projectID string, req e
 		return engine.ExtractResult{}, toolGraphTraceCoverageError()
 	}
 	preview, err := previewer.PreviewToolGraph(ctx, engine.ToolGraphPreviewRequest{
-		Scope: req.Scope, SessionIDs: req.SessionIDs, ReviewedScope: reviewed, RequireSources: true, ExpectedEntryIDs: expected,
+		Scope: req.Scope, SessionIDs: req.SessionIDs, ReviewedScope: reviewed, RequireSources: true,
+		ExpectedEntryIDs: expected, ExcludedEntryIDs: excluded,
 	})
 	if err != nil {
 		return engine.ExtractResult{}, err
@@ -418,7 +430,7 @@ func (s *Server) runQueuedToolGraph(ctx context.Context, projectID string, req e
 		return engine.ExtractResult{}, err
 	}
 
-	scope := toolGraphPreviewPlan{Scope: pending}
+	scope := toolGraphPreviewPlan{Scope: pending, ExcludedEntryIDs: excluded}
 	runErr := s.runBatchedToolGraph(jobCtx, job, scope, req.ExpectedModelDigest, runner)
 	finish, stop := context.WithTimeout(context.Background(), time.Minute)
 	defer stop()
@@ -454,7 +466,7 @@ func (s *Server) runQueuedToolGraph(ctx context.Context, projectID string, req e
 	if runErr != nil {
 		if len(expected) > 0 {
 			checked, err := previewer.PreviewToolGraph(finish, engine.ToolGraphPreviewRequest{
-				Scope: req.Scope, SessionIDs: req.SessionIDs, RequireSources: true, ExpectedEntryIDs: expected,
+				Scope: req.Scope, SessionIDs: req.SessionIDs, RequireSources: true, ExpectedEntryIDs: expected, ExcludedEntryIDs: excluded,
 			})
 			if err != nil || !checked.OK {
 				return result, errors.Join(errExtractionResultUnconfirmed, runErr, err)
@@ -467,7 +479,7 @@ func (s *Server) runQueuedToolGraph(ctx context.Context, projectID string, req e
 	if len(expected) > 0 {
 		checked, err := previewer.PreviewToolGraph(finish, engine.ToolGraphPreviewRequest{
 			Scope: req.Scope, SessionIDs: req.SessionIDs, ReviewedScope: preview.Sessions,
-			RequireSources: true, ExpectedEntryIDs: expected,
+			RequireSources: true, ExpectedEntryIDs: expected, ExcludedEntryIDs: excluded,
 		})
 		if err != nil {
 			return engine.ExtractResult{}, errors.Join(errExtractionResultUnconfirmed, err)

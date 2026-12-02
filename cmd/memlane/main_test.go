@@ -150,7 +150,7 @@ func TestDevSyncHooksDryRunApplyAndIdempotent(t *testing.T) {
 	codexKey := filepath.Join(storeRoot, "agent-keys", "codex-"+hex.EncodeToString(sum[:12])+".token")
 	require(t, os.WriteFile(codexKey, []byte("codex-secret\n"), 0o600))
 
-	fakeBin := filepath.Join(t.TempDir(), "Memlane")
+	fakeBin := filepath.Join(t.TempDir(), "memlane-beta")
 	require(t, os.WriteFile(fakeBin, []byte("#!/bin/sh\nexit 0\n"), 0o700))
 
 	cfgPath := filepath.Join(t.TempDir(), "runtime.json")
@@ -190,6 +190,10 @@ func TestDevSyncHooksDryRunApplyAndIdempotent(t *testing.T) {
 		t.Fatalf("dry-run mutated hooks.json: %s", afterDry)
 	}
 
+	if got := readSyncedHookBinary(storeRoot); got != "" {
+		t.Fatalf("dry-run persisted a hook binary: %q", got)
+	}
+
 	// 2. Apply writes PreCompact while preserving unrelated third-party hooks and existing key.
 	code, out, notes = invoke(t, "", "dev", "sync-hooks", "--config", cfgPath, "--host", "codex", "--binary", fakeBin, "--apply", "--json")
 	if code != 0 || notes != "" {
@@ -213,6 +217,21 @@ func TestDevSyncHooksDryRunApplyAndIdempotent(t *testing.T) {
 		t.Fatalf("unexpected hooks.json after apply: %s", written)
 	}
 
+	if got := readSyncedHookBinary(storeRoot); got != fakeBin {
+		t.Fatalf("persisted hook binary = %q, want %q", got, fakeBin)
+	}
+	cachePath := syncedHookBinaryFile(storeRoot)
+	info, err := os.Stat(cachePath)
+	require(t, err)
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("hook binary file mode = %o", info.Mode().Perm())
+	}
+	info, err = os.Stat(filepath.Dir(cachePath))
+	require(t, err)
+	if info.Mode().Perm() != 0o700 {
+		t.Fatalf("hook binary cache directory mode = %o", info.Mode().Perm())
+	}
+
 	// 3. Repeat dry-run is idempotent (changed=false).
 	code, out, notes = invoke(t, "", "dev", "sync-hooks", "--config", cfgPath, "--host", "codex", "--binary", fakeBin, "--dry-run", "--json")
 	if code != 0 || notes != "" {
@@ -227,6 +246,18 @@ func TestDevSyncHooksDryRunApplyAndIdempotent(t *testing.T) {
 	code, _, _ = invoke(t, "", "dev", "sync-hooks", "--config", cfgPath, "--host", "traex", "--binary", fakeBin, "--dry-run", "--json")
 	if code == 0 {
 		t.Fatal("expected error for unconnected host without existing key file")
+	}
+}
+
+func TestReadSyncedHookBinaryRejectsInvalidPaths(t *testing.T) {
+	storeRoot := t.TempDir()
+	path := syncedHookBinaryFile(storeRoot)
+	require(t, os.MkdirAll(filepath.Dir(path), 0o700))
+	for _, content := range []string{"", "memlane-beta", "/opt/../bin/memlane-beta", "/opt/memlane-beta\x00", "/opt/memlane-beta\nother"} {
+		require(t, os.WriteFile(path, []byte(content), 0o600))
+		if got := readSyncedHookBinary(storeRoot); got != "" {
+			t.Errorf("readSyncedHookBinary accepted %q as %q", content, got)
+		}
 	}
 }
 

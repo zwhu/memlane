@@ -803,3 +803,113 @@ func assertHookConnection(t *testing.T, row map[string]any, host, status string,
 		t.Fatalf("unexpected capture status on registered host: %+v", row)
 	}
 }
+
+func TestCustomHookBinaryInConnectionAndConflictDiagnostics(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	profile := filepath.Join(home, ".codex")
+	hookPath := filepath.Join(profile, "hooks.json")
+	const binary = "/opt/memlane-beta"
+	const flags = " hook codex Stop --gateway-url http://localhost:18174 --key-file /tmp/k"
+	const current, thirdParty, standard = binary + flags, "/other/binary" + flags, "/bin/memlane" + flags
+	writeHooks := func(commands ...string) {
+		t.Helper()
+		rows := make([]map[string]string, 0, len(commands))
+		for _, command := range commands {
+			rows = append(rows, map[string]string{"type": "command", "command": command})
+		}
+		raw, err := json.Marshal(map[string]any{"hooks": map[string]any{"Stop": []any{map[string]any{"hooks": rows}}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeHookStatusConfig(t, hookPath, string(raw))
+	}
+	writeHooks(current, thirdParty)
+	responsePath := filepath.Join(home, "response.json")
+	writeRPC := func(includeStandard bool) {
+		t.Helper()
+		items := []map[string]any{
+			{"key": hookPath + ":stop:0:0", "eventName": "stop", "command": current, "trustStatus": "untrusted"},
+			{"key": hookPath + ":stop:0:1", "eventName": "stop", "command": thirdParty, "trustStatus": "modified"},
+		}
+		if includeStandard {
+			items = append(items, map[string]any{
+				"key": hookPath + ":stop:0:2", "eventName": "stop", "command": standard, "trustStatus": "trusted",
+			})
+		}
+		raw, err := json.Marshal(map[string]any{"id": 2, "result": map[string]any{"hooks": items}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(responsePath, append(raw, '\n'), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeRPC(false)
+	codexBin := writeFakeHookTrustCLI(t, filepath.Join(home, "bin", "codex"), responsePath, "")
+	store, err := domain.OpenStore(filepath.Join(t.TempDir(), "memlane.sqlite3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	if err := store.UpsertAgent(ctx, domain.Agent{ID: "codex-beta", Kind: agents.HostCodex, Name: "Codex", HostProfile: profile}); err != nil {
+		t.Fatal(err)
+	}
+	eng := newContractMockEngine()
+	selectedBinary := " "
+	server, err := gateway.NewServer(gateway.Config{
+		Store: store, Engine: eng, Projector: eng, ManagementToken: contractMgmtToken,
+		HookBinaryPath: binary, HookBinaryPathFn: func() string { return selectedBinary },
+		DiscoveryOptions: agents.DiscoveryOptions{
+			Home: home, Kinds: []string{agents.HostCodex}, Environ: func(string) string { return "" },
+			RuntimeOverrides: map[string]agents.HostOverride{agents.HostCodex: {Executable: codexBin, ProfileDir: profile}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fetch := func(path string) map[string]any {
+		t.Helper()
+		code, body := doHTTPJSON(t, server, http.MethodGet, path, "", mgmtHeaders())
+		if code != http.StatusOK {
+			t.Fatalf("GET %s = %d: %+v", path, code, body)
+		}
+		return body
+	}
+	connection := func() map[string]any {
+		t.Helper()
+		rows := fetch("/api/connections")["connections"].([]any)
+		if len(rows) != 1 {
+			t.Fatalf("expected one connection, got %+v", rows)
+		}
+		return rows[0].(map[string]any)
+	}
+	checkNeedsTrust := func() {
+		t.Helper()
+		row := connection()
+		if row["status"] != "configured_pending_new_session" || row["plugin_version"] != "memlane-hook" ||
+			row["needs_hook_trust"] != true || row["untrusted_hook_count"] != float64(1) || row["modified_hook_count"] != nil {
+			t.Fatalf("expected one installed untrusted custom hook, got %+v", row)
+		}
+	}
+	checkNeedsTrust()
+	conflicts := fetch("/api/agents/conflicts")
+	managed := conflicts["managed_legacy"].([]any)
+	if len(managed) != 1 || managed[0].(map[string]any)["entry_name"] != current ||
+		conflicts["blocked"] != false || conflicts["unrelated_count"] != float64(1) {
+		t.Fatalf("expected a managed custom hook and one unrelated command, got %+v", conflicts)
+	}
+
+	// Keep a standard hook installed so every request probes or hits the cache.
+	// Only the selected binary changes between these requests.
+	writeHooks(current, thirdParty, standard)
+	writeRPC(true)
+	checkNeedsTrust()
+	selectedBinary = " /opt/memlane-next "
+	row := connection()
+	if row["status"] != "configured_pending_new_session" || row["needs_hook_trust"] != nil {
+		t.Fatalf("cache reused trust for previous hook binary: %+v", row)
+	}
+	selectedBinary = ""
+	checkNeedsTrust()
+}

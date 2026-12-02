@@ -1742,6 +1742,7 @@ func TestHookTrustDetectionInDoctorVerifyAndConnect(t *testing.T) {
 	for _, kind := range []string{agents.HostCodex, agents.HostTraeX} {
 		t.Run("option_c_"+kind, func(t *testing.T) {
 			lf := newFixture(t)
+			lf.r.Executable = "/opt/memlane-beta"
 			lf.doc.Control.PluginDir = ""
 			lf.writeConfig()
 			profile := filepath.Join(lf.base, "profile-"+kind)
@@ -1761,7 +1762,7 @@ func TestHookTrustDetectionInDoctorVerifyAndConnect(t *testing.T) {
 									map[string]any{
 										"key":         hooksPath + ":stop:0:0",
 										"eventName":   "stop",
-										"command":     fmt.Sprintf("'/bin/memlane' hook %s Stop --gateway-url 'http://127.0.0.1:18174' --key-file '/tmp/k'", kind),
+										"command":     fmt.Sprintf("'%s' hook %s Stop --gateway-url 'http://127.0.0.1:18174' --key-file '/tmp/k'", lf.r.Executable, kind),
 										"sourcePath":  hooksPath,
 										"enabled":     true,
 										"trustStatus": trustStatus,

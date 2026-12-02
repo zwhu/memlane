@@ -144,7 +144,7 @@ func (e *Engine) embedQuery(ctx context.Context, expected EmbeddingSpaceInfo, qu
 	if e.queryVecCache == nil {
 		return load(ctx)
 	}
-	return e.queryVecCache.get(ctx, queryVecCacheKey{expected.ID, expected.Dims, query}, load)
+	return e.queryVecCache.get(ctx, newQueryVecCacheKey(expected.ID, expected.Dims, query), load)
 }
 
 func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.SearchResult, error) {
@@ -188,7 +188,12 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 	if e.embedder != nil {
 		embedInfo = e.embedder.Info()
 	}
-	unavailable := map[queryVecCacheKey]bool{}
+	// The query is shared across all scopes in this search.
+	type spaceKey struct {
+		id   string
+		dims int
+	}
+	unavailable := map[spaceKey]bool{}
 	for _, scope := range req.Scopes {
 		if seen[scope] {
 			continue
@@ -216,7 +221,7 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 			}
 		}
 		var query []float32
-		key := queryVecCacheKey{expected.ID, expected.Dims, req.Query}
+		key := spaceKey{expected.ID, expected.Dims}
 		if expected.ID != "" && !unavailable[key] {
 			query, err = e.embedQuery(ctx, expected, req.Query)
 			if errors.Is(err, ErrEmbedderUnavailable) {

@@ -50,6 +50,8 @@ type Config struct {
 	ConflictReviewIdleDelay time.Duration
 	DiscoveryOptions        agents.DiscoveryOptions
 	ConflictPolicy          *agents.ConflictPolicy
+	HookBinaryPath          string
+	HookBinaryPathFn        func() string
 	DaemonStatus            func(context.Context) map[string]any
 	CursorSecret            []byte
 	ProbeRuntime            map[string]any

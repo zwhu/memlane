@@ -8,6 +8,7 @@ import (
 )
 
 var ErrToolGraphExtractionSkipped = errors.New("queued tool graph extraction skipped")
+var ErrToolGraphScopeRevoked = errors.New("tool graph disabled before engine start")
 
 type ToolGraphConfig struct {
 	Enabled   *bool  `json:"enabled"`
@@ -142,11 +143,24 @@ const archiveToolGraphTrace = `delivery_purpose=CASE WHEN kind='capture_trace' T
 const storedCaptureExtractMode = `CASE WHEN json_valid(payload_json)
  THEN LOWER(COALESCE(json_extract(payload_json,'$.extract_mode'),'')) END`
 
+const savedTrace = `(receipt_status='saved' OR (delivery_purpose='' AND capture_phase='saved' AND COALESCE(entry_id,'')<>''))`
+
+const archiveUnsavedTrace = `
+ archived_at=CASE WHEN kind='capture_trace' AND NOT ` + savedTrace + ` AND archive_state=''
+   THEN COALESCE(NULLIF(archived_at,''),?) ELSE archived_at END,
+ event_at=CASE WHEN kind='capture_trace' AND NOT ` + savedTrace + ` AND archive_state=''
+   THEN COALESCE(NULLIF(event_at,''),NULLIF(created_at,''),?) ELSE event_at END,
+ archive_state=CASE WHEN kind='capture_trace' AND NOT ` + savedTrace + ` AND archive_state='' THEN 'available' ELSE archive_state END,
+ capture_phase_at=CASE WHEN kind='capture_trace' AND NOT ` + savedTrace + ` THEN ? ELSE capture_phase_at END,
+ capture_phase=CASE WHEN kind='capture_trace' AND NOT ` + savedTrace + ` THEN 'historical_unknown' ELSE capture_phase END`
+
 func downgradePendingToolEvidenceTx(ctx context.Context, tx *sql.Tx, projectID, now string) error {
-	const eligible = `record_kind='message' AND project_id=? AND kind='capture_trace' AND archive_state<>'deleted'
+	const eligible = `record_kind='message' AND project_id=? AND archive_state<>'deleted'
 	 AND extract_work_phase<>'succeeded' AND extract_result_unknown=0
-	 AND (delivery_purpose='tool_evidence' OR (delivery_purpose='' AND (` + storedCaptureExtractMode + `) IN ('','default','tool_graph')))`
-	const saved = `(receipt_status='saved' OR (delivery_purpose='' AND capture_phase='saved' AND COALESCE(entry_id,'')<>''))`
+	 AND ((kind='capture_trace' AND (delivery_purpose='tool_evidence' OR (delivery_purpose='' AND
+	   ((` + storedCaptureExtractMode + `)='tool_graph' OR
+	    ((` + storedCaptureExtractMode + `) IN ('','default') AND (archive_state<>'' OR ` + savedTrace + `))))))
+	   OR (kind='document' AND (` + storedCaptureExtractMode + `)='tool_graph'))`
 	// Keep active members attached for their in-flight receipts. A claimed member
 	// that has not started its request is detached at the dispatch boundary.
 	if err := execSQL(ctx, tx, `UPDATE conversation SET delivery_purpose='archive_only'
@@ -154,22 +168,95 @@ func downgradePendingToolEvidenceTx(ctx context.Context, tx *sql.Tx, projectID, 
 		return err
 	}
 	return execSQL(ctx, tx, `UPDATE conversation SET delivery_purpose='archive_only',
-	 status=CASE WHEN status IN ('pending','failed') THEN 'succeeded' ELSE status END,
-	 last_error=CASE WHEN status IN ('pending','failed') THEN '' ELSE last_error END,
-	 last_error_at=CASE WHEN status IN ('pending','failed') THEN '' ELSE last_error_at END,
-	 capture_phase=CASE WHEN `+saved+` THEN 'saved'
-	   WHEN status IN ('pending','failed') THEN 'historical_unknown' ELSE capture_phase END,
-	 capture_phase_at=CASE WHEN NOT `+saved+` AND status IN ('pending','failed') THEN ? ELSE capture_phase_at END,
-	 updated_at=CASE WHEN status IN ('pending','failed') THEN ? ELSE updated_at END,
+	 status=CASE WHEN kind='capture_trace' AND status IN ('pending','failed') THEN 'succeeded' ELSE status END,
+	 last_error=CASE WHEN kind='capture_trace' AND status IN ('pending','failed') THEN '' ELSE last_error END,
+	 last_error_at=CASE WHEN kind='capture_trace' AND status IN ('pending','failed') THEN '' ELSE last_error_at END,
+	 updated_at=CASE WHEN kind='capture_trace' AND status IN ('pending','failed') THEN ? ELSE updated_at END,
+	 `+archiveUnsavedTrace+`,
 	 `+resetExtractionWork+` WHERE `+eligible+` AND extract_work_phase NOT IN `+extractionActive,
-		now, now, now, projectID)
+		now, now, now, now, now, projectID)
+}
+
+const claimedInboxRow = `record_kind='message' AND id=? AND id<>'' AND status='processing' AND attempts=?`
+
+func (s *Store) InboxToolGraphExtractionAllowed(ctx context.Context, item CaptureInboxItem) (allowed bool, err error) {
+	err = s.readTx(ctx, func(tx *sql.Tx) error {
+		var revoked bool
+		if err := tx.QueryRowContext(ctx, `SELECT delivery_purpose='archive_only' FROM conversation WHERE `+claimedInboxRow,
+			item.ID, item.Attempts).Scan(&revoked); err != nil {
+			return rowError(err)
+		}
+		if revoked {
+			return nil
+		}
+		allowed, err = projectToolGraphEnabledTx(ctx, tx, item.ProjectID)
+		return err
+	})
+	return
+}
+
+func (s *Store) ArchiveDisabledInFlightToolTrace(ctx context.Context, item CaptureInboxItem) (skipped bool, err error) {
+	err = s.WithTx(ctx, func(tx *sql.Tx) error {
+		const trace = claimedInboxRow + ` AND kind='capture_trace'`
+		var purpose string
+		var saved bool
+		if err := tx.QueryRowContext(ctx, `SELECT delivery_purpose,`+savedTrace+` FROM conversation WHERE `+trace,
+			item.ID, item.Attempts).Scan(&purpose, &saved); err != nil {
+			return rowError(err)
+		}
+		if saved || (purpose != "archive_only" && purpose != "tool_evidence") {
+			return nil
+		}
+		enabled, err := projectToolGraphEnabledTx(ctx, tx, item.ProjectID)
+		if err != nil || (purpose == "tool_evidence" && enabled) {
+			return err
+		}
+		now := NowUTCMicro()
+		skipped = true
+		return requireAffected(tx.ExecContext(ctx, `UPDATE conversation SET delivery_purpose='archive_only',
+		 `+archiveUnsavedTrace+`, `+resetExtractionWork+` WHERE `+trace, now, now, now, now, item.ID, item.Attempts))
+	})
+	return skipped && err == nil, err
 }
 
 func (s *Store) SkipInboxToolGraphExtraction(ctx context.Context, item CaptureInboxItem) error {
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
-		return requireAffected(tx.ExecContext(ctx, `UPDATE conversation SET `+archiveToolGraphTrace+`, `+resetExtractionWork+`
-		 WHERE record_kind='message' AND id=? AND id<>'' AND status='processing' AND attempts=?
+		var phase string
+		var unknown bool
+		if err := tx.QueryRowContext(ctx, `SELECT extract_work_phase,extract_result_unknown<>0 FROM conversation WHERE `+claimedInboxRow,
+			item.ID, item.Attempts).Scan(&phase, &unknown); err != nil {
+			return rowError(err)
+		}
+		if phase == "succeeded" && !unknown {
+			return nil
+		}
+		now := NowUTCMicro()
+		return requireAffected(tx.ExecContext(ctx, `UPDATE conversation SET delivery_purpose='archive_only',
+		 `+archiveUnsavedTrace+`, `+resetExtractionWork+` WHERE `+claimedInboxRow+`
 		 AND extract_result_unknown=0 AND extract_work_phase<>'succeeded' AND extract_work_phase NOT IN `+extractionActive,
-			NowUTCMicro(), item.ID, item.Attempts))
+			now, now, now, now, item.ID, item.Attempts))
 	})
+}
+
+func (s *Store) SkipClaimedToolGraphExtraction(ctx context.Context, job SessionFlushJob) error {
+	return s.WithTx(ctx, func(tx *sql.Tx) error {
+		now := NowUTCMicro()
+		return requireAffected(tx.ExecContext(ctx, `UPDATE conversation SET delivery_purpose='archive_only',
+		 `+archiveUnsavedTrace+`, `+resetExtractionWork+` WHERE record_kind='message' AND extract_batch_id=? AND extract_attempt_id=?
+		 AND extract_work_phase='claimed' AND extract_result_unknown=0 AND (`+storedCaptureExtractMode+`)='tool_graph'`,
+			now, now, now, now, job.ID, job.AttemptID))
+	})
+}
+
+func (s *Store) ArchivedToolGraphEntryIDs(ctx context.Context, projectID, datasetID string, sessions []string) ([]string, error) {
+	scope, err := json.Marshal(sessions)
+	if err != nil {
+		return nil, err
+	}
+	return queryList(ctx, s.db, func(row scanner) (id string, err error) {
+		err = row.Scan(&id)
+		return
+	}, `SELECT DISTINCT entry_id FROM capture_messages WHERE project_id=? AND dataset_id=?
+	 AND session_id IN (SELECT value FROM json_each(?)) AND kind='capture_trace'
+	 AND delivery_purpose='archive_only' AND COALESCE(entry_id,'')<>'' ORDER BY entry_id`, projectID, datasetID, string(scope))
 }

@@ -1,0 +1,181 @@
+package hooks
+
+import (
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	pi "github.com/zwhu/memlane/engine/agents/pi"
+)
+
+const (
+	previousPiToolsSHA256 = "ff546c88733c6fed21c9eb507b23f689d9500f61af13eb20d99d7ff31ca63422"
+	queriesPiToolsSHA256  = "e638fd8279e2cbdafa6374a6e15e3a17503c692c6009490d3271cfd51b1a5afb"
+)
+
+func seedPreviousPiBundle(t *testing.T) (InstallOptions, map[string]string) {
+	t.Helper()
+	if got := fmt.Sprintf("%x", sha256.Sum256([]byte(previousPiTools))); got != previousPiToolsSHA256 {
+		t.Fatalf("previous Pi tools fixture SHA-256 = %s, want %s", got, previousPiToolsSHA256)
+	}
+	opts := InstallOptions{Host: HostPi, ProfileDir: t.TempDir(), GatewayURL: "http://127.0.0.1:18790", KeyFile: "/key"}
+	dir := piExtensionDir(opts.ProfileDir)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{
+		"host-binding.json": `{"managed_by":"memlane","gateway_url":"http://127.0.0.1:18790","token_file":"/key"}`,
+		"tools.ts":          previousPiTools,
+	}
+	for _, name := range []string{"LICENSE.pi-cognee", "index.ts"} {
+		data, err := pi.Assets.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files[name] = string(data)
+	}
+	for name, content := range files {
+		writeConfig(t, filepath.Join(dir, name), content)
+	}
+	return opts, files
+}
+
+func checkPiFiles(t *testing.T, dir string, files map[string]string) {
+	t.Helper()
+	for name, want := range files {
+		if readConfig(t, filepath.Join(dir, name)) != want {
+			t.Errorf("unexpected content in %s", name)
+		}
+	}
+}
+
+func TestPiUpgradesPreviousOfficialBundle(t *testing.T) {
+	opts, files := seedPreviousPiBundle(t)
+	dir := piExtensionDir(opts.ProfileDir)
+	toolsPath := filepath.Join(dir, "tools.ts")
+	bindingPath, installed, repair := InspectPiExtension(opts.ProfileDir)
+	if bindingPath != filepath.Join(dir, "host-binding.json") || !installed || !repair {
+		t.Fatalf("previous bundle inspection: path=%q installed=%t needsRepair=%t", bindingPath, installed, repair)
+	}
+
+	preview, err := InstallHostConfig(opts)
+	if err != nil || preview.Applied || len(preview.Previews) != 1 {
+		t.Fatalf("preview applied=%t edits=%d err=%v, want one unapplied edit", preview.Applied, len(preview.Previews), err)
+	}
+	edit := preview.Previews[0]
+	if edit.Path != toolsPath || !edit.Changed || string(edit.Before) != previousPiTools ||
+		edit.BeforeSHA256 != previousPiToolsSHA256 || edit.AfterSHA256 != queriesPiToolsSHA256 ||
+		edit.Summary != "upgrade managed Memlane Pi file" {
+		t.Fatalf("unexpected edit: path=%q changed=%t before=%s after=%s summary=%q",
+			edit.Path, edit.Changed, edit.BeforeSHA256, edit.AfterSHA256, edit.Summary)
+	}
+	checkPiFiles(t, dir, files)
+
+	opts.Apply = true
+	result, err := InstallHostConfig(opts)
+	if err != nil || !result.Applied || len(result.Previews) != 1 {
+		t.Fatalf("install applied=%t edits=%d err=%v, want one applied edit", result.Applied, len(result.Previews), err)
+	}
+	upgraded := readConfig(t, toolsPath)
+	if got := fmt.Sprintf("%x", sha256.Sum256([]byte(upgraded))); got != queriesPiToolsSHA256 || !strings.Contains(upgraded, "queries") {
+		t.Fatalf("upgraded tools SHA-256 = %s, want %s and support for queries", got, queriesPiToolsSHA256)
+	}
+	files["tools.ts"] = string(edit.After)
+	checkPiFiles(t, dir, files)
+	if _, installed, repair := InspectPiExtension(opts.ProfileDir); !installed || repair {
+		t.Fatalf("upgraded bundle inspection: installed=%t needsRepair=%t", installed, repair)
+	}
+	if repeat, err := InstallHostConfig(opts); err != nil || len(repeat.Previews) != 0 {
+		t.Fatalf("repeat install produced %d edits, err=%v", len(repeat.Previews), err)
+	}
+}
+
+func TestPiPreservesModifiedPreviousOfficialBundle(t *testing.T) {
+	opts, files := seedPreviousPiBundle(t)
+	dir := piExtensionDir(opts.ProfileDir)
+	files["tools.ts"] = "!" + previousPiTools[1:]
+	writeConfig(t, filepath.Join(dir, "tools.ts"), files["tools.ts"])
+	if _, installed, repair := InspectPiExtension(opts.ProfileDir); installed || !repair {
+		t.Fatalf("modified bundle inspection: installed=%t needsRepair=%t", installed, repair)
+	}
+	opts.Apply = true
+	if _, err := InstallHostConfig(opts); err == nil || !strings.Contains(err.Error(), "Pi extension file is not managed by this release") {
+		t.Fatalf("install error = %v, want unmanaged file error", err)
+	}
+	checkPiFiles(t, dir, files)
+	if _, err := UninstallHostConfig(opts); err != nil {
+		t.Fatal(err)
+	}
+	delete(files, "host-binding.json")
+	checkPiFiles(t, dir, files)
+}
+
+func TestPiUninstallsPreviousOfficialBundle(t *testing.T) {
+	opts, files := seedPreviousPiBundle(t)
+	opts.Apply = true
+	if _, err := UninstallHostConfig(opts); err != nil {
+		t.Fatal(err)
+	}
+	for name := range files {
+		if _, err := os.Lstat(filepath.Join(piExtensionDir(opts.ProfileDir), name)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("expected %s to be removed, stat error = %v", name, err)
+		}
+	}
+}
+
+// Exact engine/agents/pi/tools.ts from the e0840b1d release.
+const previousPiTools = `/** Adapted from @kerryhatcher/pi-cognee 0.1.0, src/tools.ts.
+ * Upstream commit: 5807e9e5e8231db8b04c0d1d7fb4c5dd3a28dd9b.
+ * MIT, Copyright (c) 2026 Kerry Hatcher; see LICENSE.pi-cognee.
+ * Memlane: retain three tool names (delete is desktop-only), constrain targets, replace backend.
+ */
+import { createHash } from "node:crypto";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+
+export type MemoryCall = (path: string, payload: Record<string, unknown>, signal?: AbortSignal) =>
+  Promise<Record<string, unknown>>;
+
+function deterministicRememberKey(cwd: string, data: string, explicit?: string): string {
+  const trimmed = typeof explicit === "string" ? explicit.trim() : "";
+  if (trimmed) return trimmed;
+  return "pi:" + createHash("sha256").update(JSON.stringify([cwd, data])).digest("hex");
+}
+
+export function registerTools(pi: ExtensionAPI, call: MemoryCall) {
+  const tool = async (ctx: ExtensionContext, name: string, args: Record<string, unknown>, signal?: AbortSignal) => {
+    const reply = await call("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/call",
+      params: { name, arguments: { ...args, project_path: ctx.cwd } } }, signal);
+    const result = reply.result ?? reply.error ?? reply;
+    return { content: [{ type: "text" as const, text: JSON.stringify(result) }], details: result };
+  };
+  pi.registerTool({
+    name: "cognee_health", label: "Cognee Health",
+    description: "Check this managed connection and current project permissions.",
+    parameters: Type.Object({}),
+    async execute(_id, _params, signal, _update, ctx) { return tool(ctx, "health", {}, signal); },
+  });
+  pi.registerTool({
+    name: "cognee_remember", label: "Remember (Store Memory)",
+    description: "Store text in the current authorized project. Submission and knowledge completion are separate.",
+    parameters: Type.Object({
+      data: Type.String({ maxLength: 32000, description: "Text content to store." }),
+      idempotency_key: Type.Optional(Type.String({ maxLength: 256, description: "Optional idempotency key for safe retries." })),
+    }),
+    async execute(_id, params, signal, _update, ctx) {
+      const idempotency_key = deterministicRememberKey(ctx.cwd, params.data, params.idempotency_key);
+      return tool(ctx, "remember", { content: params.data, idempotency_key }, signal);
+    },
+  });
+  pi.registerTool({
+    name: "cognee_recall", label: "Recall Memory",
+    description: "Recall authorized current project and common knowledge; project conventions take priority.",
+    parameters: Type.Object({ query: Type.String({ maxLength: 16000, description: "Natural-language query." }) }),
+    async execute(_id, params, signal, _update, ctx) { return tool(ctx, "recall", { query: params.query }, signal); },
+  });
+}
+`

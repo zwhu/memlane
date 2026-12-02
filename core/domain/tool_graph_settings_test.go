@@ -18,6 +18,53 @@ func TestToolGraphEffectiveFollowsAValidProjectOverride(t *testing.T) {
 	}
 }
 
+func TestDisableToolGraphPreservesUnstoredTracesAndArchiveSummary(t *testing.T) {
+	s := newTestStore(t)
+	ctx := t.Context()
+	must(t, s.UpsertProject(ctx, Project{ID: "p", Name: "Project", DatasetID: "ds"}))
+	const original = `{"content":{"origin_function":"Read"},"extract_mode":"tool_graph"}`
+	const created = "2026-11-01T01:00:00.000000Z"
+	must(t, execSQL(ctx, s.DB(), `INSERT INTO conversation
+	 (id,project_id,dataset_id,agent_id,user_id,session_id,kind,status,extract_work_phase,payload_json,created_at)
+	 VALUES ('legacy','p','ds','agent','user','session','capture_trace','pending','queued',?,?),
+	 ('default','p','ds','agent','user','session','capture_trace','pending','not_required','{"content":"raw","extract_mode":"default"}',?),
+	 ('unarchived','p','ds','agent','user','session','capture_trace','succeeded','not_required','{"content":"last copy"}',?)`,
+		original, created, created, created))
+	off := false
+	must(t, s.UpdateToolGraphSettings(ctx, "", &off, "off"))
+	must(t, s.UpdateToolGraphSettings(ctx, "", &off, "off-again"))
+	assertArchivedToolTrace(t, s, "legacy")
+	var status, phase, phaseAt, state, archivedAt, eventAt, payload string
+	must(t, s.DB().QueryRowContext(ctx, `SELECT status,capture_phase,capture_phase_at,archive_state,archived_at,event_at,payload_json
+	 FROM capture_messages WHERE id='legacy'`).Scan(&status, &phase, &phaseAt, &state, &archivedAt, &eventAt, &payload))
+	if status != "succeeded" || phase != "historical_unknown" || phaseAt == "" || state != "available" ||
+		archivedAt == "" || eventAt != created || payload != original {
+		t.Fatalf("legacy archive: status=%s phase=%s phaseAt=%q state=%s archivedAt=%q eventAt=%q payload=%s",
+			status, phase, phaseAt, state, archivedAt, eventAt, payload)
+	}
+	var count, traces int
+	var start string
+	must(t, s.DB().QueryRowContext(ctx, `SELECT archive_message_count,tool_calls,started_at FROM conversation
+	 WHERE record_kind='archive_session' AND dataset_id='ds' AND agent_id='agent' AND user_id='user' AND session_id='session'`).Scan(&count, &traces, &start))
+	if count != 1 || traces != 1 || start != created {
+		t.Fatalf("archive summary: messages=%d traces=%d started=%s", count, traces, start)
+	}
+	var purpose string
+	must(t, s.DB().QueryRowContext(ctx, `SELECT status,delivery_purpose,archive_state FROM capture_messages WHERE id='default'`).
+		Scan(&status, &purpose, &state))
+	if status != "pending" || purpose != "" || state != "" {
+		t.Fatalf("default trace lost raw delivery: status=%s purpose=%q archive=%q", status, purpose, state)
+	}
+	for _, cutoff := range []string{"", "9999-01-01"} {
+		pruned, err := s.PruneSucceededInboxPayloads(ctx, cutoff)
+		must(t, err)
+		must(t, s.DB().QueryRowContext(ctx, `SELECT payload_json FROM capture_messages WHERE id='unarchived'`).Scan(&payload))
+		if pruned != 0 || payload != `{"content":"last copy"}` {
+			t.Fatalf("prune cutoff %q discarded a sole trace copy: pruned=%d payload=%s", cutoff, pruned, payload)
+		}
+	}
+}
+
 func TestUpdateToolGraphSettingsDowngradesOnlyUnconfirmedEligibleTraces(t *testing.T) {
 	s := newTestStore(t)
 	ctx := t.Context()
@@ -258,6 +305,76 @@ func TestInFlightArchivedToolTraceDoesNotReenterFailedOrQueuedBatch(t *testing.T
 			must(t, s.CompleteSessionExtraction(ctx, job, result, "failed operation", "", nil))
 			assertArchivedToolTrace(t, s, "active")
 		})
+	}
+}
+
+func TestQueuedExtractionDetachesEvidenceWhenSettingsAreOff(t *testing.T) {
+	s := newTestStore(t)
+	ctx := t.Context()
+	must(t, s.UpsertProject(ctx, Project{ID: "p", Name: "Project", DatasetID: "ds"}))
+	seedToolGraphGuardTrace(t, s, "trace", "mixed", "succeeded", "queued", "mixed")
+	qa := seedCaptureQA(t, s, "p", "ds", "mixed", "qa")
+	must(t, s.MarkInboxSucceeded(ctx, qa.ID))
+	must(t, execSQL(ctx, s.DB(), `UPDATE conversation SET extract_batch_id='mixed',extract_target='session',
+	 extract_work_phase='queued' WHERE id=?`, qa.ID))
+	job, err := s.ClaimNextSessionFlushExcludingDatasets(ctx, nil)
+	must(t, err)
+	ok, err := s.BeginSessionExtractionAttempt(ctx, &job)
+	must(t, err)
+	if !ok || !slices.Equal(job.ToolEvidenceIDs, []string{"trace-entry"}) {
+		t.Fatalf("attempt did not pin tool evidence: %+v", job)
+	}
+	must(t, s.MarkSessionExtractionDispatched(ctx, job))
+	must(t, s.MarkSessionExtractionEnginePhase(ctx, job, "engine_waiting"))
+	must(t, execSQL(ctx, s.DB(), `UPDATE registry SET tool_graph_json='{"enabled":false}' WHERE record_kind='global'`))
+	wantError(t, s.MarkSessionExtractionEnginePhase(ctx, job, "engine_started"), ErrToolGraphScopeRevoked)
+	must(t, s.CompleteSessionExtraction(ctx, job, "queued", "", "", nil))
+	assertArchivedToolTrace(t, s, "trace")
+	var phase, attempt string
+	must(t, s.DB().QueryRowContext(ctx, `SELECT extract_work_phase,extract_attempt_id FROM capture_messages WHERE id=?`, qa.ID).Scan(&phase, &attempt))
+	if phase != "queued" || attempt != "" {
+		t.Fatalf("QA was not requeued: phase=%s attempt=%q", phase, attempt)
+	}
+}
+
+func TestUnknownImmediateToolTraceSurvivesArchiveDowngrade(t *testing.T) {
+	s := newTestStore(t)
+	ctx := t.Context()
+	must(t, s.UpsertProject(ctx, Project{ID: "p", Name: "Project", DatasetID: "ds"}))
+	trace := seedToolGraphGuardTrace(t, s, "trace", "mixed", "succeeded", "not_required", "")
+	qa := seedCaptureQA(t, s, "p", "ds", "mixed", "qa")
+	must(t, execSQL(ctx, s.DB(), `UPDATE conversation SET archive_state='available',payload_json='{"content":{"answer":"a"}}' WHERE id=?`, qa.ID))
+	must(t, execSQL(ctx, s.DB(), `UPDATE conversation SET payload_json='{"extract_mode":"default"}' WHERE id=?`, trace.ID))
+	job, err := s.ClaimMessageExtraction(ctx, []CaptureInboxItem{qa})
+	must(t, err)
+	ok, err := s.BeginSessionExtractionAttempt(ctx, &job)
+	must(t, err)
+	if !ok || !slices.Equal(job.ToolEvidenceIDs, []string{"trace-entry"}) {
+		t.Fatalf("immediate attempt did not pin trace: %+v", job)
+	}
+	must(t, s.MarkSessionExtractionDispatched(ctx, job))
+	must(t, s.MarkSessionExtractionEnginePhase(ctx, job, "engine_started"))
+	off := false
+	must(t, s.UpdateToolGraphSettings(ctx, "", &off, "off"))
+	_, _, err = s.RecoverStaleProcessing(ctx)
+	must(t, err)
+	items, err := s.ListUnknownSessionExtractions(ctx, "p")
+	must(t, err)
+	index := slices.IndexFunc(items, func(item UnknownExtraction) bool { return item.EntryID == "trace-entry" })
+	if len(items) != 2 || index < 0 {
+		t.Fatalf("archived trace missing from recovery: %+v", items)
+	}
+	item := items[index]
+	if item.BatchID != job.ID || item.AttemptID != job.AttemptID || item.Target != "message" || item.Mode != "default" {
+		t.Fatalf("wrong persisted extraction membership: %+v", item)
+	}
+	must(t, s.ReconcileUnknownSessionExtraction(ctx, item, true, false))
+	var purpose, phase, status string
+	var unknown bool
+	must(t, s.DB().QueryRowContext(ctx, `SELECT delivery_purpose,extract_work_phase,status,extract_result_unknown
+	 FROM capture_messages WHERE id=?`, trace.ID).Scan(&purpose, &phase, &status, &unknown))
+	if purpose != "archive_only" || phase != "succeeded" || status != "succeeded" || unknown {
+		t.Fatalf("trace reconciliation: purpose=%s phase=%s status=%s unknown=%t", purpose, phase, status, unknown)
 	}
 }
 
