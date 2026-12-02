@@ -70,7 +70,7 @@
 | **通用层零业务污染** | `kit/*` 下任何包**严禁** `import` 根模块、`core/*`、`app/*` 或 `internal/*` | `arch_guard_test.go` + `DG006` |
 | **领域层无 UI 依赖** | `core/*` **严禁** `import` `app/*` 或 `kit/ui` | `arch_guard_test.go` + `DG006` |
 | **UI 层无环隔离** | `app/shell` 禁止导入 `app` 控制器；`overview`/`reading`/`search`/`graph`/`settings` 禁止互相导入或反向导入 `app` 根包；`app/settings` 仅允许白名单依赖 | `arch_guard_test.go` |
-| **引擎隔离** | `core/engine/native` 仅允许自身、`core/engine` 工厂与 `cmd/` 导入。原生包的仓内依赖限于 `core/engine` 接口及原生引擎自身，全仓禁止导入 `core/engine/cognee`，`core/engine/*` 禁止反向导入 `core/domain` | `TestArchitectureImportBoundaries` + `DG006` |
+| **引擎隔离** | `core/engine/native` 的现有导入方限于原生引擎自身与 `cmd/`。原生包的仓内依赖限于 `core/engine` 接口及原生引擎自身，全仓禁止导入 `core/engine/cognee`，`core/engine/*` 禁止反向导入 `core/domain` | `TestArchitectureImportBoundaries` + `DG006` |
 | **全仓零 `.py`** | Phase C Stage 2 契约覆盖整个仓库 | `TestZeroPythonInRepo` + `DG005` |
 | **工程工具隔离** | `tools/devtool/` 仅用 Go 标准库，禁止与产品包互相导入 | `TestArchitectureImportBoundaries` + `DG006` |
 | **SQLite WAL 限额** | Tier-A Go 生产代码凡开启 SQLite WAL 必须显式配置 `PRAGMA journal_size_limit`（或经共享 opener） | `TestGoSQLiteWALJournalSizeLimit` |
@@ -108,10 +108,16 @@
 5. `ListItems / GetItem / DeleteItem(scope, item_id)`：原始记录与结构化记忆条目的受授权读取与删除。
 6. `Graph(scope, filter)`：返回引擎无关的标准 `{nodes, edges}` 图谱载荷供 `web/official-graph` 沙箱渲染。
 
+**原生引擎能力**：
+
+- **`code_search=true`**：纯 Go `CodeIndexer` 静态扫描并提取符号，写入代码切片及轻量静态代码图（`CodeFile --defines--> Symbol`，由 `edge_sources` 记录来源）。扫描复用已注册子项目排除与提交前绑定复核。召回遵守 R3-N02 隔离，代码文档、切片及纯代码图实体仅在规范化后的 `mode=code` 下可见，`hybrid`、`graph`、`chunks` 统一排除代码正文与纯代码实体。[代码索引](../../core/engine/native/code_index.go) · [检索](../../core/engine/native/search.go)
+- **`tool_graph=true`**：原生实现 `ToolGraphPreviewer`、`ToolGraphBatchEngine` 与 `Extract(tool_graph)`。`raw_entries` 以 `tool_graph_state`、`tool_graph_doc_id`、`tool_graph_op_id` 维护独立于 `distill_state` 的水位。补图保留源 `node_set` 标签并与 `tool_graph` 合并，空图标记为 `skipped`。重启时将未提交的 `staged` 释放回 `pending`。图谱清理按文档溯源回收失去有效来源的边和无边实体。[工具图谱](../../core/engine/native/tool_graph.go) · [引擎恢复](../../core/engine/native/model.go) · [图谱溯源](../../core/engine/native/graph.go)
+
 **存储真相与记忆日期边界**：
-- **原生记忆存储**：`core/engine/native` 管理 `memory.sqlite3`（`0600`、WAL 与 `journal_size_limit`）。文档、分块、FTS5、vec0 向量（`modernc.org/sqlite/vec`）、实体、边和冲突以[原生库结构](../../core/engine/native/schema.sql)为准。通用记忆与用户画像按来源独立保存。
+
+- **原生记忆存储**：`core/engine/native` 管理 `memory.sqlite3`（`0600`、WAL 与 `journal_size_limit`），schema v2（`PRAGMA user_version=2`）支持 `v0 → v2` 原子无损迁移。14 张物理业务表为 `embedding_spaces`、`datasets`、`project_content_roots`、`documents`、`raw_entries`、`extract_attempts`、`extract_attempt_entries`、`chunks`、`entities`、`entity_aliases`、`edges`、`edge_sources`、`model_handoffs`、`file_scan_runs`，另有 FTS5 虚表 `chunks_fts` 和按维度动态创建的 `vec0` 虚表（`modernc.org/sqlite/vec`）。通用记忆与用户画像按来源独立保存。[原生库结构](../../core/engine/native/schema.sql) · [v2 迁移](../../core/engine/native/migration_v2.go)
 - **Memlane 自有治理状态**：Go 网关单点独占读写 `memlane.sqlite3`（`0600`、WAL 与 `journal_size_limit`）。新建原生库默认 `~/.memlane/library-native`。旧 `~/.memlane/library`、`.local/daily/official-store` 及带 `cognee_db`、`cache.db`、`cognee.lancedb`、`cognee_graph_kuzu` 等标记的历史库只读保护，原生启动拒绝打开。
-- **物理表与版本**。schema v25 共四张物理表。`registry` 保存项目、Agent、授权、模型配置和全局设置。`catalog` 保存数据集快照与发布、文档、来源证据和召回计数。`conversation` 保存会话归属、归档消息、每个数据集／Agent／用户／会话的一条归档汇总和过滤记录。`operations` 保存操作、回执、命中明细及未关联工作区发现记录。SQLite 的 `PRAGMA user_version` 记录库版本，`registry` 全局行保存建库与升级时间。旧名称作为只读视图提供现有字段，模型操作回执按各自的编号和命名空间索引。[可执行表结构](../engineering/database-four-table-design.sql) · [迁移与读写成本](../engineering/database-consolidation-todo.md)
+- **物理表与版本**。`memlane.sqlite3` schema v25 共四张物理表。`registry` 保存项目、Agent、授权、模型配置和全局设置。`catalog` 保存数据集快照与发布、文档、来源证据和召回计数。`conversation` 保存会话归属、归档消息、每个数据集／Agent／用户／会话的一条归档汇总和过滤记录。`operations` 保存操作、回执、命中明细及未关联工作区发现记录。`discovered_workspace` 记录强制满足 `op_status IS NOT NULL AND op_status IN ('pending','linked','dismissed')`，启动时修补缺少此约束的旧 v25 库，将历史 `NULL` 状态回填为 `'pending'`。SQLite 的 `PRAGMA user_version` 记录库版本，`registry` 全局行保存建库与升级时间。旧名称作为只读视图提供现有字段，模型操作回执按各自的编号和命名空间索引。[可执行表结构](../engineering/database-four-table-design.sql) · [工作区发现迁移](../../core/domain/discovered_workspaces.go) · [迁移与读写成本](../engineering/database-consolidation-todo.md)
 - **记忆日期口径与同键刷新契约**：目录展示日期优先取 `core/domain`（`memlane.sqlite3`）锁定日期（`system_metadata` 优先于用户可编辑 `external_metadata`，GET 目录纯只读无写副作用），其次取原生 `session_date`，缺失时回退 `createdAt` 对应本地日历日（`createdAt` 单独保留）。对同 `doc_id` 重扫/回填锁定该文档自身最早来源日期；对 `state` / `pitfall` 且带 `state_key` 的同键自动替换，新 `doc_id` 采用本次来源证据日期并同步更新 `catalog` 中的同键来源证据，同时原子迁移旧文档的召回计数，避免「新内容、新出处、旧日期」倒挂。旧读接口分别通过 `keyed_provenance` 和 `recall_doc_counts` 视图取数。其他类型（`convention` / `constraint` / `location` / `change`）自然并存不自动替换。除上述 `state`/`pitfall` 同键自动刷新外，AI 提出的合并、覆盖、删除或跨项目移动，在用户明确确认前不得改变已有有效记忆。
 
 ---

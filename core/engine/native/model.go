@@ -253,6 +253,7 @@ func (e *Engine) restoreModel(ctx context.Context) error {
 		for _, query := range []string{
 			"UPDATE model_handoffs SET status='failed',error_message='interrupted_by_restart',finished_at=? WHERE status='applying'",
 			"UPDATE extract_attempts SET phase='failed',error_class='interrupted_by_restart',finished_at=? WHERE phase IN ('engine_waiting','engine_started')",
+			"UPDATE raw_entries SET tool_graph_state='pending',tool_graph_doc_id='',tool_graph_op_id='',tool_graph_updated_at=? WHERE kind='trace' AND tool_graph_state='staged'",
 		} {
 			if _, err := tx.ExecContext(ctx, query, stamp); err != nil {
 				return err

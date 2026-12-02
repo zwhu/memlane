@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
@@ -117,11 +118,25 @@ func (e *Engine) IndexCode(ctx context.Context, req engine.CodeIndexRequest) (en
 	}
 	result = engine.CodeIndexResult{DatasetID: ds, PipelineRunID: scan.ScanID, Status: "errored"}
 
-	walk := fileWalk{
-		ctx: workCtx, out: &scan, readFile: readScanFile, codeIndex: true,
-		req: engine.FileSyncRequest{MaxFiles: DefaultFileSyncMaxFiles, MaxFileBytes: DefaultFileSyncMaxFile, MaxTotalBytes: DefaultFileSyncMaxTotal},
+	var previous map[string]indexedFile
+	err = e.store.WithReadTx(workCtx, func(tx *sql.Tx) error {
+		var err error
+		previous, err = activeIndexedFiles(workCtx, tx, ds, scan.RootID, "code")
+		return err
+	})
+	walkReq := engine.FileSyncRequest{
+		CanonicalPath: canonical, ExcludedPaths: req.ExcludePaths,
+		MaxFiles: DefaultFileSyncMaxFiles, MaxFileBytes: DefaultFileSyncMaxFile, MaxTotalBytes: DefaultFileSyncMaxTotal,
 	}
-	walk.directory(root, ".")
+	walk := fileWalk{
+		ctx: workCtx, req: walkReq, out: &scan, previous: previous, readFile: readScanFile, codeIndex: true,
+		exclusions: scanExclusions(walkReq, opened, path),
+	}
+	if err == nil {
+		walk.directory(root, ".")
+	} else if workCtx.Err() == nil {
+		scan.ErrorDirs = append(scan.ErrorDirs, ".")
+	}
 	result.ItemsProcessed = scan.ScannedCount
 
 	finish := func(phase FileScanPhase) error {
@@ -130,11 +145,35 @@ func (e *Engine) IndexCode(ctx context.Context, req engine.CodeIndexRequest) (en
 		defer cancelFinish()
 		return e.store.WithWriteTx(finishCtx, func(tx *sql.Tx) error { return finishFileScan(finishCtx, tx, scan) })
 	}
-	if err := workCtx.Err(); err != nil {
+	cancelled := func() (engine.CodeIndexResult, error) {
+		err := workCtx.Err()
 		return result, errors.Join(err, finish(FileScanCancelled))
 	}
-	if err := verifyScanRoot(path, opened); err != nil {
-		return result, errors.Join(err, finish(FileScanAbortedUnbind))
+	bindingErr := workCtx.Err()
+	if bindingErr == nil {
+		bindingErr = verifyScanRoot(path, opened)
+	}
+	holdCtx, releaseHold := context.WithCancel(context.Background())
+	defer releaseHold()
+	if bindingErr == nil && req.VerifyBinding != nil {
+		stopBridge := context.AfterFunc(workCtx, releaseHold)
+		bindingErr = req.VerifyBinding(holdCtx)
+		// Keep the registry hold through the publish transaction and any rollback.
+		if !stopBridge() || workCtx.Err() != nil {
+			releaseHold()
+			return cancelled()
+		}
+		if bindingErr == nil {
+			bindingErr = verifyScanRoot(path, opened)
+		}
+	}
+	if workCtx.Err() != nil {
+		releaseHold()
+		return cancelled()
+	}
+	if bindingErr != nil {
+		releaseHold()
+		return result, errors.Join(bindingErr, finish(FileScanAbortedUnbind))
 	}
 
 	phase := FileScanCompleted
@@ -147,7 +186,7 @@ func (e *Engine) IndexCode(ctx context.Context, req engine.CodeIndexRequest) (en
 		if err := verifyScanRoot(path, opened); err != nil {
 			return err
 		}
-		if err := e.commitCodeScan(workCtx, tx, walk.files, phase, &scan, &inserted); err != nil {
+		if err := e.commitCodeScan(workCtx, tx, walk.files, walk.exclusions, canonical, opened, phase, &scan, &inserted); err != nil {
 			return err
 		}
 		if err := verifyScanRoot(path, opened); err != nil {
@@ -156,6 +195,7 @@ func (e *Engine) IndexCode(ctx context.Context, req engine.CodeIndexRequest) (en
 		scan.Phase, scan.FinishedAt = string(phase), nowText()
 		return finishFileScan(workCtx, tx, scan)
 	})
+	releaseHold()
 	if err != nil {
 		scan = base
 		switch {
@@ -171,7 +211,7 @@ func (e *Engine) IndexCode(ctx context.Context, req engine.CodeIndexRequest) (en
 	if e.embedder != nil && inserted {
 		e.scheduleBackfill(ds)
 	}
-	if phase == FileScanCompleted || scan.ScannedCount > 0 {
+	if phase == FileScanCompleted {
 		result.OK, result.Status = true, "completed"
 	}
 	return result, nil
@@ -221,29 +261,31 @@ func startCodeScan(ctx context.Context, tx *sql.Tx, path string, scan *engine.Fi
 		WHERE dataset_id=? AND root_id=? RETURNING generation`, scan.ScanID, ds, scan.RootID, scan.StartedAt, ds, scan.RootID).Scan(&scan.Generation)
 }
 
-func (e *Engine) commitCodeScan(ctx context.Context, tx *sql.Tx, files []scannedFile, phase FileScanPhase, scan *engine.FileSyncResult, inserted *bool) error {
+func (e *Engine) commitCodeScan(ctx context.Context, tx *sql.Tx, files []scannedFile, exclusions []scanExclusion, canonicalRoot string, rootInfo os.FileInfo, phase FileScanPhase, scan *engine.FileSyncResult, inserted *bool) error {
 	ds := scan.DatasetID
-	rows, err := tx.QueryContext(ctx, `SELECT source_path,id,content_hash,source_mtime_ns FROM documents
-		WHERE dataset_id=? AND root_id=? AND kind='code' AND lifecycle_state='active'`, ds, scan.RootID)
+	existing, err := activeIndexedFiles(ctx, tx, ds, scan.RootID, "code")
 	if err != nil {
 		return err
 	}
-	indexed, err := collectRows(rows, func(row *sql.Rows) (indexedFile, error) {
-		var f indexedFile
-		err := row.Scan(&f.path, &f.id, &f.hash, &f.mtime)
-		return f, err
-	})
-	if err != nil {
-		return err
+	revoked := make(map[string]indexedFile)
+	if len(exclusions) > 0 {
+		for path, old := range existing {
+			if isExcludedFilePath(path, canonicalRoot, rootInfo, exclusions) {
+				revoked[path] = old
+				delete(existing, path)
+			}
+		}
+		files = slices.DeleteFunc(files, func(f scannedFile) bool {
+			_, wasRevoked := revoked[f.path]
+			return wasRevoked || isExcludedFilePath(f.path, canonicalRoot, rootInfo, exclusions)
+		})
 	}
-	existing := make(map[string]indexedFile, len(indexed))
-	for _, f := range indexed {
-		existing[f.path] = f
-	}
-	var missing, renames map[string]indexedFile
+	missing := make(map[string]indexedFile)
+	var renames map[string]indexedFile
 	if phase == FileScanCompleted {
 		missing, renames = fileDiff(existing, files)
 	}
+	maps.Copy(missing, revoked)
 	stamp := nowText()
 	for _, f := range files {
 		old := existing[f.path]
@@ -259,7 +301,7 @@ func (e *Engine) commitCodeScan(ctx context.Context, tx *sql.Tx, files []scanned
 		if _, err := e.chunks.DeleteByDocumentTx(ctx, tx, ds, id); err != nil {
 			return err
 		}
-		if err := deleteGraphDocumentSources(ctx, tx, ds, id); err != nil {
+		if err := revokeGraphDocumentSourcesWithDirty(ctx, tx, ds, id, "", false); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE documents SET superseded_by_doc=NULL,lifecycle_state='deleted',index_revoked_at=?,updated_at=?
@@ -285,11 +327,14 @@ func (e *Engine) commitCodeFile(ctx context.Context, tx *sql.Tx, f scannedFile, 
 	}
 
 	title := filepath.Base(f.path)
-	language := codeLanguage(title)
-	symbols := extractCodeSymbols(language, f.body)
+	if !f.prepared {
+		f.language = codeLanguage(title)
+		f.symbols = extractCodeSymbols(f.language, f.body)
+		f.chunks = splitCodeChunks(f.path, f.body, f.symbols)
+	}
 	metadata := jsonList(map[string]any{
-		"native_kind": "code", "root_id": scan.RootID, "source_path": f.path, "language": language,
-		"symbols": symbols[:min(len(symbols), 64)],
+		"native_kind": "code", "root_id": scan.RootID, "source_path": f.path, "language": f.language,
+		"symbols": f.symbols[:min(len(f.symbols), 64)],
 	})
 	if id == "" {
 		id = uuid.NewString()
@@ -300,6 +345,9 @@ func (e *Engine) commitCodeFile(ctx context.Context, tx *sql.Tx, f scannedFile, 
 		}
 		scan.AddedCount++
 	} else {
+		if err := revokeGraphDocumentSourcesWithDirty(ctx, tx, ds, id, "", false); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `UPDATE documents SET source_path=?,title=?,content=?,content_hash=?,source_mtime_ns=?,last_seen_gen=?,
 			effective_date=?,effective_date_src='file_mtime',metadata_json=?,updated_at=?,
 			extract_state=CASE WHEN content_hash<>? AND extract_state IN ('extracted','queued') THEN 'stale' ELSE extract_state END
@@ -310,19 +358,42 @@ func (e *Engine) commitCodeFile(ctx context.Context, tx *sql.Tx, f scannedFile, 
 		if _, err := e.chunks.DeleteByDocumentTx(ctx, tx, ds, id); err != nil {
 			return err
 		}
-		if old.hash != f.hash {
-			if err := revokeGraphDocumentSources(ctx, tx, ds, id, f.hash); err != nil {
-				return err
-			}
-		}
 		scan.UpdatedCount++
 	}
-	for _, chunk := range splitCodeChunks(f.path, f.body, symbols) {
+	for _, chunk := range f.chunks {
 		chunk.DatasetID, chunk.DocumentID, chunk.Kind, chunk.Title, chunk.CreatedAt = ds, id, ChunkKindCode, title, stamp
 		if _, err := e.chunks.InsertTx(ctx, tx, chunk); err != nil {
 			return err
 		}
 		*inserted = true
 	}
-	return nil
+	if len(f.symbols) == 0 {
+		return nil
+	}
+	entities, edges := staticCodeGraph(f, date)
+	return upsertEntitiesAndEdgesTx(ctx, tx, ds, id, f.hash, entities, edges, false)
+}
+
+func staticCodeGraph(f scannedFile, date string) ([]EntityInput, []EdgeInput) {
+	const maxSymbols = 30
+	entities := []EntityInput{{Name: f.path, Type: "CodeFile", Summary: f.language}}
+	edges := make([]EdgeInput, 0, min(len(f.symbols), maxSymbols))
+	seen := make(map[string]bool, cap(edges))
+	for _, sym := range f.symbols {
+		if seen[sym.Name] {
+			continue
+		}
+		seen[sym.Name] = true
+		edges = append(edges, EdgeInput{
+			Source: 0, Target: len(entities), Relationship: "defines",
+			FactText: fmt.Sprintf("%s defines %s", f.path, sym.Name), SourceDate: date,
+		})
+		entities = append(entities, EntityInput{
+			Name: sym.Name, Type: "Symbol", Summary: fmt.Sprintf("%s (%s:%d)", sym.Kind, f.path, sym.Line),
+		})
+		if len(edges) == maxSymbols {
+			break
+		}
+	}
+	return entities, edges
 }

@@ -262,8 +262,10 @@ type DatasetRecord struct {
 }
 
 type CodeIndexRequest struct {
-	DatasetID string `json:"dataset_id"`
-	RepoPath  string `json:"repo_path"`
+	DatasetID     string                      `json:"dataset_id"`
+	RepoPath      string                      `json:"repo_path"`
+	ExcludePaths  []string                    `json:"exclude_paths,omitempty"`
+	VerifyBinding func(context.Context) error `json:"-"`
 }
 
 type CodeIndexResult struct {

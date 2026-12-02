@@ -9,8 +9,10 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/zwhu/memlane/core/domain"
@@ -88,37 +90,7 @@ func (s *Server) ensureProjectCodeDataset(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if existing := domain.CanonicalUUID(strings.TrimSpace(project.CodeDatasetID)); existing != "" {
-		if existing == domain.CanonicalUUID(project.DatasetID) {
-			s.registryMu.Unlock()
-			writeError(w, http.StatusConflict, "code_dataset_conflict", "code dataset id conflicts with project memory dataset")
-			return
-		}
-		conflict, err := s.codeDatasetConflictsLocked(ctx, project.ID, existing)
-		if err != nil {
-			s.registryMu.Unlock()
-			writeDomainError(w, err)
-			return
-		}
-		if conflict {
-			s.registryMu.Unlock()
-			writeError(w, http.StatusConflict, "code_dataset_conflict", "code dataset id conflicts with another managed dataset")
-			return
-		}
-		if !project.CodeConfigured || project.CodeDatasetID != existing {
-			project.CodeDatasetID = existing
-			project.CodeConfigured = true
-			if err := s.cfg.Store.UpsertProject(ctx, project); err != nil {
-				s.registryMu.Unlock()
-				writeDomainError(w, err)
-				return
-			}
-		}
-		s.registryMu.Unlock()
-		writeJSON(w, http.StatusOK, map[string]any{
-			"id":         existing,
-			"name":       project.ID + "-code",
-			"project_id": project.ID,
-		})
+		s.ensureBoundProjectCodeDataset(w, ctx, indexer, project, existing)
 		return
 	}
 	s.registryMu.Unlock()
@@ -136,20 +108,17 @@ func (s *Server) ensureProjectCodeDataset(w http.ResponseWriter, r *http.Request
 	}
 
 	s.registryMu.Lock()
-	defer s.registryMu.Unlock()
 	project, err = s.cfg.Store.GetProject(ctx, id)
 	if err != nil {
+		s.registryMu.Unlock()
 		writeDomainError(w, err)
 		return
 	}
 	if existing := domain.CanonicalUUID(strings.TrimSpace(project.CodeDatasetID)); existing != "" {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"id":         existing,
-			"name":       project.ID + "-code",
-			"project_id": project.ID,
-		})
+		s.ensureBoundProjectCodeDataset(w, ctx, indexer, project, existing)
 		return
 	}
+	defer s.registryMu.Unlock()
 	if codeDS == domain.CanonicalUUID(project.DatasetID) {
 		writeError(w, http.StatusConflict, "code_dataset_conflict", "code dataset id conflicts with project memory dataset")
 		return
@@ -172,6 +141,81 @@ func (s *Server) ensureProjectCodeDataset(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, map[string]any{
 		"id":         codeDS,
 		"name":       rec.Name,
+		"project_id": project.ID,
+	})
+}
+
+// ensureBoundProjectCodeDataset starts with registryMu held and releases it before calling the engine.
+func (s *Server) ensureBoundProjectCodeDataset(w http.ResponseWriter, ctx context.Context, indexer engine.CodeIndexer, project domain.Project, existing string) {
+	if existing == domain.CanonicalUUID(project.DatasetID) {
+		s.registryMu.Unlock()
+		writeError(w, http.StatusConflict, "code_dataset_conflict", "code dataset id conflicts with project memory dataset")
+		return
+	}
+	conflict, err := s.codeDatasetConflictsLocked(ctx, project.ID, existing)
+	s.registryMu.Unlock()
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	if conflict {
+		writeError(w, http.StatusConflict, "code_dataset_conflict", "code dataset id conflicts with another managed dataset")
+		return
+	}
+	reader := s.activityReader()
+	ensure := reader == nil
+	if reader != nil {
+		_, err := reader.ProjectCodeActivity(ctx, existing)
+		if errors.Is(err, engine.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
+			ensure = true
+		} else if err != nil {
+			writeEngineError(w, err)
+			return
+		}
+	}
+	if ensure {
+		rec, err := indexer.EnsureDataset(ctx, existing)
+		if err != nil {
+			writeEngineError(w, err)
+			return
+		}
+		if domain.CanonicalUUID(strings.TrimSpace(rec.ID)) != existing {
+			writeError(w, http.StatusBadGateway, "engine_error", "code dataset id mismatch")
+			return
+		}
+	}
+
+	s.registryMu.Lock()
+	defer s.registryMu.Unlock()
+	project, err = s.cfg.Store.GetProject(ctx, project.ID)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	if domain.CanonicalUUID(strings.TrimSpace(project.CodeDatasetID)) != existing {
+		writeEngineError(w, engine.ErrConflict)
+		return
+	}
+	conflict, err = s.codeDatasetConflictsLocked(ctx, project.ID, existing)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	if conflict {
+		writeError(w, http.StatusConflict, "code_dataset_conflict", "code dataset id conflicts with another managed dataset")
+		return
+	}
+	if !project.CodeConfigured || project.CodeDatasetID != existing {
+		project.CodeDatasetID = existing
+		project.CodeConfigured = true
+		if err := s.cfg.Store.UpsertProject(ctx, project); err != nil {
+			writeDomainError(w, err)
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"id":         existing,
+		"name":       project.ID + "-code",
 		"project_id": project.ID,
 	})
 }
@@ -235,23 +279,32 @@ func (s *Server) triggerProjectCodeIndex(w http.ResponseWriter, r *http.Request)
 
 	id := strings.TrimSpace(r.PathValue("id"))
 	ctx := r.Context()
+	if err := s.registryMu.LockContext(ctx); err != nil {
+		writeEngineError(w, err)
+		return
+	}
 	project, err := s.cfg.Store.GetProject(ctx, id)
 	if err != nil {
+		s.registryMu.Unlock()
 		writeDomainError(w, err)
 		return
 	}
+	startGen := s.projectBindingGen(project.ID)
 	codeDS := domain.CanonicalUUID(strings.TrimSpace(project.CodeDatasetID))
 	if !project.CodeEnabled {
+		s.registryMu.Unlock()
 		writeError(w, http.StatusConflict, "code_indexing_disabled", "code indexing is disabled for this project")
 		return
 	}
 	if codeDS == "" {
+		s.registryMu.Unlock()
 		writeError(w, http.StatusConflict, "code_dataset_not_configured", "project code dataset is not configured")
 		return
 	}
 
 	repoPath, ok := resolveAuthorizedRepoPath(strings.TrimSpace(req.RepoPath), project.Aliases)
 	if !ok {
+		s.registryMu.Unlock()
 		if len(project.Aliases) == 0 && strings.TrimSpace(req.RepoPath) == "" {
 			writeError(w, http.StatusBadRequest, "invalid_repo_path", "project has no registered alias path")
 			return
@@ -259,6 +312,17 @@ func (s *Server) triggerProjectCodeIndex(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusForbidden, "repo_path_not_allowed", "repo_path must match a registered local project directory")
 		return
 	}
+	startExcluded, err := s.excludedChildProjectPaths(ctx, project.ID, repoPath)
+	s.registryMu.Unlock()
+	if err != nil {
+		writeEngineError(w, err)
+		return
+	}
+	excludePaths := make([]string, 0, len(startExcluded))
+	for _, boundary := range startExcluded {
+		excludePaths = append(excludePaths, boundary.path)
+	}
+	slices.Sort(excludePaths)
 
 	if !s.tryStartCodeIndex(codeDS) {
 		writeError(w, http.StatusConflict, "code_index_already_active", "code indexing is already running for this project")
@@ -287,15 +351,26 @@ func (s *Server) triggerProjectCodeIndex(w http.ResponseWriter, r *http.Request)
 		err error
 	}
 	done := make(chan indexOutcome, 1)
-	indexCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Minute)
 	go func() {
+		var out indexOutcome
+		defer func() {
+			s.finishCodeIndex(codeDS)
+			done <- out
+		}()
+		lifetime, settle := context.WithCancel(context.WithoutCancel(ctx))
+		defer settle()
+		indexCtx, cancel := context.WithTimeout(lifetime, 30*time.Minute)
 		defer cancel()
-		defer s.finishCodeIndex(codeDS)
-		res, err := indexer.IndexCode(indexCtx, engine.CodeIndexRequest{
-			DatasetID: codeDS,
-			RepoPath:  repoPath,
+		out.res, out.err = indexer.IndexCode(indexCtx, engine.CodeIndexRequest{
+			DatasetID:    codeDS,
+			RepoPath:     repoPath,
+			ExcludePaths: excludePaths,
+			VerifyBinding: func(holdCtx context.Context) error {
+				return s.verifyProjectCodeBinding(holdCtx, lifetime, project, codeDS, repoPath, startGen, startExcluded)
+			},
 		})
-		done <- indexOutcome{res: res, err: err}
+		cancel()
+		settle()
 	}()
 
 	var out indexOutcome
@@ -326,6 +401,49 @@ func (s *Server) triggerProjectCodeIndex(w http.ResponseWriter, r *http.Request)
 		"pipeline_run_id": res.PipelineRunID,
 		"items_processed": res.ItemsProcessed,
 	})
+}
+
+func (s *Server) verifyProjectCodeBinding(ctx, lifetime context.Context, project domain.Project, codeDS, path string, startGen uint64, startExcluded []excludedBoundary) error {
+	if err := s.registryMu.LockContext(ctx); err != nil {
+		return err
+	}
+	authorized := false
+	defer func() {
+		if !authorized {
+			s.registryMu.Unlock()
+		}
+	}()
+	readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	current, err := s.cfg.Store.GetProject(readCtx, project.ID)
+	if err != nil {
+		return err
+	}
+	if s.projectBindingGen(project.ID) != startGen || current.DatasetID != project.DatasetID ||
+		domain.CanonicalUUID(strings.TrimSpace(current.CodeDatasetID)) != codeDS || !current.CodeEnabled ||
+		current.DesiredRevision != project.DesiredRevision {
+		return engine.ErrConflict
+	}
+	currentExcluded, err := s.excludedChildProjectPaths(readCtx, project.ID, path)
+	if err != nil {
+		return err
+	}
+	if !sameExcludedBoundaries(currentExcluded, startExcluded) {
+		return engine.ErrConflict
+	}
+	for _, alias := range current.Aliases {
+		if candidate, ok := resolveAuthorizedRepoPath(strings.TrimSpace(alias), current.Aliases); ok && candidate == path {
+			authorized = true
+			release := sync.OnceFunc(s.registryMu.Unlock)
+			stop := context.AfterFunc(ctx, release)
+			context.AfterFunc(lifetime, func() {
+				stop()
+				release()
+			})
+			return nil
+		}
+	}
+	return engine.ErrConflict
 }
 
 func (s *Server) tryStartCodeIndex(codeDS string) bool {

@@ -82,6 +82,13 @@ func migrateDiscoveredWorkspaces(ctx context.Context, tx *sql.Tx) error {
 	if err != nil {
 		return err
 	}
+	selectColumns := strings.Split(opsColumns, ",")
+	for i, column := range selectColumns {
+		if column == `"op_status"` {
+			selectColumns[i] = `CASE WHEN kind='discovered_workspace' AND op_status IS NULL THEN 'pending' ELSE op_status END`
+			break
+		}
+	}
 	return execSQL(ctx, tx, `
 		DROP VIEW IF EXISTS discovered_workspaces;
 		DROP VIEW IF EXISTS recall_events;
@@ -95,7 +102,7 @@ func migrateDiscoveredWorkspaces(ctx context.Context, tx *sql.Tx) error {
 		CREATE TEMP TABLE saved_operations AS SELECT `+opsColumns+` FROM operations;
 		DROP TABLE operations;`+operationsDiscoveredWorkspaceDDL+`
 		INSERT INTO operations(`+opsColumns+`)
-		SELECT `+opsColumns+` FROM saved_operations
+		SELECT `+strings.Join(selectColumns, ",")+` FROM saved_operations
 		ORDER BY (kind='recall') DESC, rid ASC;
 		DROP TABLE saved_operations;`+recallViewsDDL+operationsWorkViews+discoveredWorkspacesView)
 }

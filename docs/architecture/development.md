@@ -34,7 +34,10 @@ sh scripts/go.sh run ./cmd/memlane setup doctor --json
 - **单一日常库与重启边界**：日常运行、桌面与真机验证使用同一配置库。新库默认 `~/.memlane/library-native`。旧 `~/.memlane/library`、`.local/daily/official-store` 与带 Cognee 标记的历史库只读保护，原生启动拒绝打开。修改服务源码、模型或配置时先用原配置 `dev stop`，再修改并 `dev start`。电脑重启后手动启动，开发态不注册 helper。
 - **磁盘门禁与仓库钩子**：受管开发任务经 `sh scripts/devtool.sh task -- <cmd>` 执行，至少保留 `50 GiB` 可用磁盘空间（运行中低于 `55 GiB` 自动停止；独立 `.app` 安装态监控阈值为最低 `2 GiB` / 告警线 `5 GiB`）。首次提交前执行 `sh scripts/install-hooks.sh` 启用局部 `.githooks` 与仓库级提交身份守卫（不改全局 `~/.gitconfig`）。除非用户明确要求，开发阶段不执行 DMG 打包、签名、公证、更新或 helper 安装。
 - **MyGo 字体抗锯齿补丁**：首页字体抗锯齿通过 `scripts/patches/mygo-antialiased.json` 固定 MyGo 0.7.4 两个源文件及其 SHA，`scripts/go.sh` 经 `sh scripts/devtool.sh go-exec` 调用 [MyGo SDK 工具](../../tools/devtool/mygo_sdk.go)，在 `.local/mygo-sdk/` 准备私有 SDK 并通过 `-modfile` 编译（不改模块缓存与 `go.mod`/`go.sum`）；升级 MyGo 前需先评审该补丁，上游支持等价主题标志后移除。
-- **代码图谱配置**：使用根目录 `mcp-arch.yaml` 的官方 Enola 配置，保留除 `manifests` 外全部默认源码解析器（停用 `manifests` 以防绕过忽略规则扫描 `build/`），更改索引配置后在项目图谱页手动更新，不启动文件监听。
+- **代码索引与图谱**：通过 `POST /api/projects/{id}/code-dataset` 建立项目代码数据集，`POST /api/projects/{id}/code-index` 手动触发索引，`GET /api/projects/{id}/code-activity` 查询活动状态。不启动文件监听。
+  - 原生 Go 引擎静态扫描文件并用正则提取符号，写入供 `mode=code` 检索的代码切片，以及供桌面端「代码结构」展示的轻量静态代码图（`CodeFile --defines--> Symbol`）。[代码索引](../../core/engine/native/code_index.go) · [符号提取](../../core/engine/native/code_symbols.go)
+  - 扫描不读取 `.gitignore`。固定排除目录为 `.git`、`node_modules`、`build`、`.local`、`.venv`、`venv`、`dist`、`vendor`、`.cache`、`__pycache__`、`.next`、`target`、`.idea`、`.vscode`、`coverage`、`.turbo`。跳过含 `.git` 标记的嵌套目录和已注册子项目目录，提交前复核项目绑定。符号链接、非 UTF-8 内容、含 NUL 的文件和超过 1 MiB 的单个文件均跳过。每次扫描最多检查 5,000 个文件并读取 128 MiB。[扫描规则](../../core/engine/native/filesync.go) · [预算常量](../../core/engine/native/types.go)
+  - 扫描遇到读取错误，或因总文件数／总字节预算提前停止时，`file_scan_runs` 记为 `partial_error`，索引 POST 返回 `status="errored"`。仅完整无错扫描返回 `completed`。
 
 ## 统一门禁与静态检查
 

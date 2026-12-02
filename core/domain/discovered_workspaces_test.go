@@ -226,7 +226,7 @@ func TestMigrateV24ToV25PreservesRecallForeignKeys(t *testing.T) {
 
 func TestDiscoveredWorkspaceRejectsNullStatus(t *testing.T) {
 	const insertNullStatus = `INSERT INTO operations(kind,operation_id,op_status,event_at,created_at,updated_at)
-		VALUES('discovered_workspace','/tmp/null-status',NULL,'2026-12-02T00:00:00Z','2026-12-02T00:00:00Z','2026-12-02T00:00:00Z')`
+		VALUES('discovered_workspace','/tmp/new-null-status',NULL,'2026-12-02T00:00:00Z','2026-12-02T00:00:00Z','2026-12-02T00:00:00Z')`
 	assertRejected := func(t *testing.T, store *Store) {
 		t.Helper()
 		_, err := store.DB().ExecContext(t.Context(), insertNullStatus)
@@ -244,6 +244,15 @@ func TestDiscoveredWorkspaceRejectsNullStatus(t *testing.T) {
 	})
 
 	t.Run("published v25", func(t *testing.T) {
+		const (
+			legacyPath      = "/tmp/null-status"
+			legacyAgentID   = "codex-legacy"
+			legacyReason    = "hook_ingest"
+			legacyEventAt   = "2026-12-02T00:01:00Z"
+			legacyCreatedAt = "2026-12-02T00:00:00Z"
+			legacyUpdatedAt = "2026-12-02T00:02:00Z"
+			legacyPayload   = `{"name":"legacy-null","agent_kind":"codex","seen_count":3,"last_session_id":"sess-null"}`
+		)
 		ctx := t.Context()
 		path := filepath.Join(t.TempDir(), "memlane.sqlite3")
 		store, err := OpenStore(path)
@@ -254,11 +263,15 @@ func TestDiscoveredWorkspaceRejectsNullStatus(t *testing.T) {
 			"op_status IS NOT NULL AND op_status IN ('pending','linked','dismissed')",
 			"op_status IN ('pending','linked','dismissed')", 1)
 		must(t, store.WithTx(ctx, func(tx *sql.Tx) error {
-			// Rebuild the empty operations table under the old CHECK and probe it
-			// before seeding the published store with valid rows.
-			return execSQL(ctx, tx, `DROP TABLE operations;`+oldDDL+insertNullStatus+`;
-				DELETE FROM operations WHERE kind='discovered_workspace' AND operation_id='/tmp/null-status';`)
+			return execSQL(ctx, tx, `DROP TABLE operations;`+oldDDL)
 		}))
+		must(t, execSQL(ctx, store.DB(), `INSERT INTO operations
+			(kind,operation_id,op_status,agent_id,reason,event_at,created_at,updated_at,payload_json)
+			VALUES('discovered_workspace',?,NULL,?,?,?,?,?,?)`,
+			legacyPath, legacyAgentID, legacyReason, legacyEventAt, legacyCreatedAt, legacyUpdatedAt, legacyPayload))
+		var legacyRID int64
+		must(t, store.DB().QueryRowContext(ctx, `SELECT rid FROM operations
+			WHERE kind='discovered_workspace' AND operation_id=? AND op_status IS NULL`, legacyPath).Scan(&legacyRID))
 		_, err = store.RecordRecallEvent(ctx, RecallEventInput{
 			AgentID: "codex-1", EventID: "evt-1", Channel: "automatic", ReceivedAt: NowUTCNS(),
 			Hits: []RecallHit{{DatasetID: "ds-1", DocumentID: "doc-1"}},
@@ -290,10 +303,31 @@ func TestDiscoveredWorkspaceRejectsNullStatus(t *testing.T) {
 		if hits != 1 || violations != 0 {
 			t.Fatalf("after repair: found %d matching recall/hit pairs and %d foreign key violations", hits, violations)
 		}
+		var rid int64
+		var operationID, status, agentID, reason, eventAt, createdAt, updatedAtRow, payload string
+		must(t, reopened.DB().QueryRowContext(ctx, `SELECT rid,operation_id,op_status,agent_id,reason,event_at,created_at,updated_at,payload_json
+			FROM operations WHERE kind='discovered_workspace' AND operation_id=?`, legacyPath).
+			Scan(&rid, &operationID, &status, &agentID, &reason, &eventAt, &createdAt, &updatedAtRow, &payload))
+		if rid != legacyRID || operationID != legacyPath || status != DiscoveredWorkspacePending ||
+			agentID != legacyAgentID || reason != legacyReason || eventAt != legacyEventAt ||
+			createdAt != legacyCreatedAt || updatedAtRow != legacyUpdatedAt || payload != legacyPayload {
+			t.Fatalf("repaired workspace row: rid=%d path=%q status=%q agent_id=%q reason=%q event_at=%q created_at=%q updated_at=%q payload=%q",
+				rid, operationID, status, agentID, reason, eventAt, createdAt, updatedAtRow, payload)
+		}
 		pending, err := reopened.ListPendingDiscoveredWorkspaces(ctx, 10)
 		must(t, err)
-		if len(pending) != 1 || pending[0].WorkspacePath != workspacePath {
-			t.Fatalf("pending workspaces after repair = %+v, want %q", pending, workspacePath)
+		pendingByPath := make(map[string]DiscoveredWorkspace, len(pending))
+		for _, workspace := range pending {
+			pendingByPath[workspace.WorkspacePath] = workspace
+		}
+		repaired, foundRepaired := pendingByPath[legacyPath]
+		_, foundExisting := pendingByPath[workspacePath]
+		if len(pending) != 2 || !foundRepaired || !foundExisting {
+			t.Fatalf("pending workspaces after repair = %+v, want %q and %q", pending, legacyPath, workspacePath)
+		}
+		if repaired.Name != "legacy-null" || repaired.AgentKind != "codex" || repaired.SeenCount != 3 ||
+			repaired.LastSessionID != "sess-null" || repaired.Status != DiscoveredWorkspacePending {
+			t.Fatalf("unexpected repaired pending workspace: %+v", repaired)
 		}
 		assertRejected(t, reopened)
 		must(t, reopened.Close())

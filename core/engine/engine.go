@@ -361,6 +361,7 @@ type ToolGraphBatchResult struct {
 	Outcome            string          `json:"outcome"`
 	DocumentID         string          `json:"document_id"`
 	WatermarkConfirmed bool            `json:"watermark_confirmed"`
+	Skipped            bool            `json:"skipped,omitempty"`
 	PipelineRunID      string          `json:"pipeline_run_id"`
 	CleanupReceipt     json.RawMessage `json:"cleanup_receipt"`
 	Text               string          `json:"-"`

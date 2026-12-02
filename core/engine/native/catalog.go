@@ -321,7 +321,8 @@ func (e *Engine) ProjectCodeActivity(ctx context.Context, datasetID string) (eng
 		}
 		out.DatasetCreatedAt = isoText(out.DatasetCreatedAt)
 		err = tx.QueryRowContext(ctx, `SELECT scan_id,phase,started_at,finished_at FROM file_scan_runs
-			WHERE dataset_id=? ORDER BY (scan_kind='code_index') DESC,started_at DESC,generation DESC,scan_id DESC LIMIT 1`, ds).
+			WHERE dataset_id=? AND scan_kind='code_index'
+			ORDER BY started_at DESC,generation DESC,scan_id DESC LIMIT 1`, ds).
 			Scan(&out.RunID, &out.Status, &out.LatestStartedAt, &out.LatestEndedAt)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil

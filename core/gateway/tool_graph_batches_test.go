@@ -211,6 +211,64 @@ func TestToolGraphRestartSettlesAlreadyCoveredScope(t *testing.T) {
 	}
 }
 
+func TestToolGraphSkippedBatchesDoNotScheduleCatalogPublish(t *testing.T) {
+	for _, path := range []string{"normal completion", "restart cleanup"} {
+		t.Run(path, func(t *testing.T) {
+			ctx := t.Context()
+			projector := &wave3aRecordingProjector{}
+			review := engine.ToolGraphSessionPreview{SessionID: "trace", Total: 1, Pending: 1, Prefix: "review"}
+			batch := engine.ToolGraphBatch{SessionID: review.SessionID, End: 1, Prefix: "first", DocumentID: "doc",
+				ContentSHA256: "sha", ContentMD5: "md5"}
+			var actions []string
+			eng := &journalToolGraphTestEngine{handle: func(_ context.Context, req engine.ToolGraphBatchRequest) (engine.ToolGraphBatchResult, error) {
+				actions = append(actions, req.Action)
+				out := engine.ToolGraphBatchResult{Token: req.Token, DatasetID: req.Scope.DatasetID, DocumentID: batch.DocumentID}
+				if req.Action == "prepare" {
+					out.Outcome, out.Batch = "prepared", &batch
+					return out, nil
+				}
+				out.Outcome, out.WatermarkConfirmed, out.Skipped = "completed", true, true
+				return out, nil
+			}}
+			s, store, _ := testServer(t, func(c *Config) { c.Engine, c.Projector = eng, projector })
+			job := domain.ToolGraphJob{Scope: "control", OperationID: "op", DatasetID: "ds", Status: "running"}
+			payload := toolGraphJobPayload{Batched: true, ProjectID: "p", Scope: []engine.ToolGraphSessionPreview{review}}
+			wantActions := []string{"prepare", "run"}
+			if path == "restart cleanup" {
+				payload.CurrentBatch = &engine.ToolGraphBatchRequest{
+					Scope: engine.Scope{DatasetID: job.DatasetID}, OperationID: job.OperationID, Token: "saved-token",
+					Action: "run", Review: review, Batch: &batch,
+				}
+				wantActions = []string{"cleanup"}
+			}
+			must(t, s.persistToolGraphPayload(ctx, job, payload, false))
+			if path == "restart cleanup" {
+				s.reconcileStaleToolGraphJobs(ctx)
+				awaitToolGraphStatus(t, store, job.OperationID, "stopping")
+				s.retryToolGraphCleanup(ctx, eng)
+			} else {
+				jobCtx, cancel := context.WithCancel(ctx)
+				s.runToolGraphJob(jobCtx, cancel, job, toolGraphPreviewPlan{Scope: payload.Scope}, "digest", eng)
+			}
+
+			final := awaitToolGraphStatus(t, store, job.OperationID, "completed")
+			var settled toolGraphJobPayload
+			must(t, json.Unmarshal([]byte(final.PayloadJSON), &settled))
+			if !slices.Equal(actions, wantActions) || settled.CurrentBatch != nil || len(settled.BatchReceipts) != 1 ||
+				!settled.BatchReceipts[0].Result.Skipped || hasPublishedToolGraphBatch(settled.BatchReceipts) {
+				t.Fatalf("skipped batch actions=%v payload=%s", actions, final.PayloadJSON)
+			}
+			state, err := store.GetCatalogPublishState(ctx, job.DatasetID)
+			if err != nil && !errors.Is(err, domain.ErrNotFound) {
+				t.Fatal(err)
+			}
+			if state.Status == "pending" || len(projector.calls) != 0 {
+				t.Fatalf("skipped batch scheduled publication: state=%+v projector calls=%d", state, len(projector.calls))
+			}
+		})
+	}
+}
+
 func TestToolGraphGatewayShutdownStopsDispatchAndLeavesInFlightIntent(t *testing.T) {
 	ctx := t.Context()
 	eng := &journalToolGraphTestEngine{}

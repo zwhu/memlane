@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -18,11 +19,16 @@ const emptyToolGraph = `{"entities":[],"edges":[]}`
 
 func openToolGraphTest(t *testing.T, complete completionFunc) (*Engine, string) {
 	t.Helper()
-	e := openSlice2(t, Config{DBPath: t.TempDir() + "/memory.sqlite3", Completer: complete})
+	e := openSlice2(t, Config{DBPath: filepath.Join(t.TempDir(), NativeDBFilename), Completer: complete})
+	return e, applyToolGraphTestModel(t, e)
+}
+
+func applyToolGraphTestModel(t *testing.T, e *Engine) string {
+	t.Helper()
 	model, err := e.ApplyModel(t.Context(), engine.ApplyModelRequest{OperationID: "test-model",
 		GenerationConfig: map[string]any{"mode": "agent_bridge", "model": "tool-graph-test"}})
 	must(t, err)
-	return e, model.ModelDigest
+	return model.ModelDigest
 }
 
 func ingestToolGraphTrace(t *testing.T, e *Engine, scope engine.Scope, sid, path string) string {
@@ -398,5 +404,283 @@ func TestNativeToolGraphDirectExtract(t *testing.T) {
 	must(t, e.store.Reader().QueryRowContext(ctx, "SELECT tool_graph_state FROM raw_entries WHERE id=?", tail).Scan(&state))
 	if state != ToolGraphStatePending {
 		t.Fatalf("direct failure left %s trace", state)
+	}
+}
+
+func TestNativeToolGraphEntityOnlyDocumentDeletion(t *testing.T) {
+	for _, name := range []string{"delete entity-only document", "delete another document first"} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			e, digest := openToolGraphTest(t, func(_ context.Context, req CompletionRequest) (string, error) {
+				switch req.SchemaName {
+				case "GraphExtraction":
+					if strings.Contains(req.Messages[1].Content, "solo.go") {
+						return `{"entities":[{"name":"SoloEntity","entity_type":"component","summary":"","aliases":[]}],"edges":[]}`, nil
+					}
+					return `{"entities":[{"name":"Alpha","entity_type":"component","summary":"","aliases":[]},
+{"name":"Beta","entity_type":"component","summary":"","aliases":[]}],
+"edges":[{"src_name":"Alpha","src_type":"component","dst_name":"Beta","dst_type":"component","rel":"uses","fact_text":"Alpha uses Beta."}]}`, nil
+				case "ConflictReview":
+					return `{"reviewed_entity_ids":[],"supersessions":[]}`, nil
+				default:
+					return "", fmt.Errorf("unexpected schema %q", req.SchemaName)
+				}
+			})
+			scope := engine.Scope{DatasetID: "ds"}
+			ingestToolGraphTrace(t, e, scope, "solo", "solo.go")
+			preview := toolGraphPreview(t, e, engine.ToolGraphPreviewRequest{Scope: scope})
+			req, _ := prepareToolGraphTestBatch(t, e, engine.ToolGraphBatchRequest{
+				Scope: scope, Review: preview.Sessions[0], OperationID: "solo", ExpectedModelDigest: digest,
+			})
+			solo := runToolGraphTestBatch(t, e, req)
+			assertToolGraphEntities(t, e, scope, 0, "SoloEntity")
+
+			if name == "delete another document first" {
+				other := ingestDoc(t, e, scope.DatasetID, "Alpha uses Beta.", map[string]any{"kind": "memory"})
+				_, err := e.Extract(ctx, engine.ExtractRequest{
+					Scope: scope, Mode: engine.ExtractModeDocuments, DocIDs: []string{other.DocumentID}, ExpectedModelDigest: digest,
+				})
+				must(t, err)
+				assertToolGraphEntities(t, e, scope, 1, "Alpha", "Beta", "SoloEntity")
+				must(t, e.DeleteItem(ctx, scope, other.DocumentID))
+				assertToolGraphEntities(t, e, scope, 0, "SoloEntity")
+			}
+			must(t, e.DeleteItem(ctx, scope, solo.DocumentID))
+			assertToolGraphEntities(t, e, scope, 0)
+		})
+	}
+}
+
+func assertToolGraphEntities(t *testing.T, e *Engine, scope engine.Scope, edgeCount int, want ...string) {
+	t.Helper()
+	ctx := t.Context()
+	graph, err := e.Graph(ctx, engine.GraphRequest{Scope: scope})
+	must(t, err)
+	var names []string
+	for _, node := range graph.Nodes {
+		if strings.HasPrefix(node.ID, "ent:") {
+			names = append(names, node.Label)
+		}
+	}
+	slices.Sort(names)
+	var semanticEdges int
+	for _, edge := range graph.Edges {
+		if strings.HasPrefix(edge.ID, "edge:") {
+			semanticEdges++
+		}
+	}
+	if !slices.Equal(names, want) || semanticEdges != edgeCount {
+		t.Fatalf("Graph entities=%v edges=%d, want entities=%v edges=%d", names, semanticEdges, want, edgeCount)
+	}
+	rows, err := e.store.Reader().QueryContext(ctx, "SELECT name FROM entities WHERE dataset_id=? ORDER BY name", scope.DatasetID)
+	must(t, err)
+	stored, err := collectRows(rows, func(rows *sql.Rows) (name string, err error) {
+		err = rows.Scan(&name)
+		return name, err
+	})
+	must(t, err)
+	if !slices.Equal(stored, want) {
+		t.Fatalf("stored entities=%v, want %v", stored, want)
+	}
+}
+
+func completeStorageToolGraph(_ context.Context, req CompletionRequest) (string, error) {
+	switch req.SchemaName {
+	case "GraphExtraction":
+		return "{" + graphJSON("") + "}", nil
+	case "ConflictReview":
+		return `{"reviewed_entity_ids":[],"supersessions":[]}`, nil
+	default:
+		return "", fmt.Errorf("unexpected schema %q", req.SchemaName)
+	}
+}
+
+func TestNativeToolGraphPreservesTraceNodeSets(t *testing.T) {
+	for _, path := range []string{"prepared", "replayed intent", "direct extract"} {
+		t.Run(path, func(t *testing.T) {
+			ctx := t.Context()
+			e, digest := openToolGraphTest(t, completeStorageToolGraph)
+			scope := engine.Scope{DatasetID: "ds"}
+			_, err := e.Ingest(ctx, engine.IngestRequest{Scope: scope, Kind: engine.IngestKindCaptureTrace,
+				SourceMeta: engine.SourceMeta{SessionID: "s", ContextDate: "2026-12-01", NodeSet: []string{"feature-auth", "sprint-4", " feature-auth ", " "}},
+				Content: map[string]any{
+					"origin_function": "Read", "method_params": map[string]any{"path": "storage.go"}, "node_sets": " backend ",
+				},
+			})
+			must(t, err)
+			capture(t, e, scope.DatasetID, scope.UserID, "s", engine.IngestKindCaptureTrace, map[string]any{
+				"origin_function": "Read", "method_params": map[string]any{"path": "router.go"},
+				"node_sets": []any{"sprint-4", " routing ", 1},
+			})
+			ingestToolGraphTrace(t, e, scope, "s", "untagged.go")
+			want := []string{"tool_graph", "feature-auth", "sprint-4", "backend", "routing"}
+			preview := toolGraphPreview(t, e, engine.ToolGraphPreviewRequest{Scope: scope})
+			req, prepared := prepareToolGraphTestBatch(t, e, engine.ToolGraphBatchRequest{
+				Scope: scope, Review: preview.Sessions[0], OperationID: "tags", ExpectedModelDigest: digest,
+			})
+			if !slices.Equal(prepared.NodeSet, want) {
+				t.Fatalf("prepared node sets=%v, want %v", prepared.NodeSet, want)
+			}
+
+			var docID string
+			switch path {
+			case "prepared":
+				req.NodeSet = append(req.NodeSet, " supplemental ", "tool_graph", "")
+				want = append(want, "supplemental")
+				docID = runToolGraphTestBatch(t, e, req).DocumentID
+			case "replayed intent":
+				intent, err := json.Marshal(req)
+				must(t, err)
+				var replay engine.ToolGraphBatchRequest
+				must(t, json.Unmarshal(intent, &replay))
+				docID = runToolGraphTestBatch(t, e, replay).DocumentID
+			case "direct extract":
+				result, err := e.Extract(ctx, engine.ExtractRequest{
+					Scope: scope, Mode: engine.ExtractModeToolGraph, SessionIDs: []string{"s"}, ExpectedModelDigest: digest,
+				})
+				must(t, err)
+				if !result.OK || !slices.Equal(result.TouchedDocIDs, []string{req.Batch.DocumentID}) {
+					t.Fatalf("direct extraction: %+v", result)
+				}
+				docID = result.TouchedDocIDs[0]
+			}
+
+			var raw string
+			must(t, e.store.Reader().QueryRowContext(ctx, "SELECT metadata_json FROM documents WHERE dataset_id=? AND id=?", scope.DatasetID, docID).Scan(&raw))
+			meta, err := objectJSON(raw)
+			must(t, err)
+			if got := listField(meta, "node_set"); !slices.Equal(got, want) {
+				t.Fatalf("document node sets=%v, want %v", got, want)
+			}
+			hits, err := e.Search(ctx, engine.SearchRequest{Scopes: []engine.Scope{scope}, Query: "SQLite", Mode: engine.SearchModeChunks,
+				Filters: engine.SearchFilters{NodeSets: []string{"feature-auth"}}})
+			must(t, err)
+			if !slices.ContainsFunc(hits.Hits, func(hit engine.SearchHit) bool { return hit.DocumentID == docID }) {
+				t.Fatalf("filtered search omitted ToolGraph document %q: %+v", docID, hits)
+			}
+		})
+	}
+}
+
+func TestNativeToolGraphDirectExtractRecoversStagedTracesAfterRestart(t *testing.T) {
+	ctx := t.Context()
+	complete := completionFunc(func(ctx context.Context, req CompletionRequest) (string, error) {
+		if req.SchemaName == "GraphExtraction" && strings.Contains(req.Messages[1].Content, "skip.go") {
+			return emptyToolGraph, nil
+		}
+		return completeStorageToolGraph(ctx, req)
+	})
+	e, digest := openToolGraphTest(t, complete)
+	scope := engine.Scope{DatasetID: "ds"}
+	indexed := ingestToolGraphTrace(t, e, scope, "indexed", "indexed.go")
+	skipped := ingestToolGraphTrace(t, e, scope, "skipped", "skip.go")
+	_, err := e.Extract(ctx, engine.ExtractRequest{
+		Scope: scope, Mode: engine.ExtractModeToolGraph, SessionIDs: []string{"indexed", "skipped"}, ExpectedModelDigest: digest,
+	})
+	must(t, err)
+	staged := ingestToolGraphTrace(t, e, scope, "interrupted", "first.go")
+	preview := toolGraphPreview(t, e, engine.ToolGraphPreviewRequest{Scope: scope, SessionIDs: []string{"interrupted"}})
+	intent, _ := prepareToolGraphTestBatch(t, e, engine.ToolGraphBatchRequest{Scope: scope, Review: preview.Sessions[0]})
+	intent.OperationID = "direct:" + intent.Batch.DocumentID
+	stageReceipt := toolGraphBatchResult(intent)
+	input, err := e.readToolGraphBatch(ctx, intent, &stageReceipt)
+	must(t, err)
+	// Persist the same state an interrupted direct extraction leaves before the model returns.
+	must(t, e.stageToolGraphBatch(ctx, intent, modelSnapshot{ModelRuntimeSnapshot: ModelRuntimeSnapshot{ModelDigest: digest}}, input, "interrupted-run"))
+	assertToolGraphTraceState(t, e, staged, ToolGraphStateStaged, intent.Batch.DocumentID, intent.OperationID)
+
+	path := filepath.Join(e.path, NativeDBFilename)
+	must(t, e.Close())
+	e = openSlice2(t, Config{DBPath: path, Completer: complete})
+	assertToolGraphTraceState(t, e, staged, ToolGraphStatePending, "", "")
+	var phase, errorClass string
+	must(t, e.store.Reader().QueryRowContext(ctx, "SELECT phase,error_class FROM extract_attempts WHERE attempt_id=?",
+		toolGraphAttemptID(intent.Batch.DocumentID)).Scan(&phase, &errorClass))
+	if phase != "failed" || errorClass != "interrupted_by_restart" {
+		t.Fatalf("interrupted attempt phase=%q class=%q", phase, errorClass)
+	}
+	for id, want := range map[string]string{indexed: ToolGraphStateIndexed, skipped: ToolGraphStateSkipped} {
+		var state string
+		must(t, e.store.Reader().QueryRowContext(ctx, "SELECT tool_graph_state FROM raw_entries WHERE id=?", id).Scan(&state))
+		if state != want {
+			t.Fatalf("committed trace %s state=%q, want %q", id, state, want)
+		}
+	}
+	intent.Action = "cleanup"
+	clean, err := e.ToolGraphBatch(ctx, intent)
+	must(t, err)
+	if clean.Outcome != "absent" || clean.WatermarkConfirmed {
+		t.Fatalf("interrupted batch cleanup: %+v", clean)
+	}
+
+	digest = applyToolGraphTestModel(t, e)
+	fresh := ingestToolGraphTrace(t, e, scope, "interrupted", "second.go")
+	result, err := e.Extract(ctx, engine.ExtractRequest{Scope: scope, Mode: engine.ExtractModeToolGraph,
+		SessionIDs: []string{"interrupted"}, ExpectedEntryIDs: []string{staged, fresh}, ExpectedModelDigest: digest,
+	})
+	must(t, err)
+	if !result.OK || len(result.TouchedDocIDs) != 1 || result.TouchedDocIDs[0] == intent.Batch.DocumentID ||
+		len(result.CoveredEntryIDs) != 2 || !slices.Contains(result.CoveredEntryIDs, staged) || !slices.Contains(result.CoveredEntryIDs, fresh) {
+		t.Fatalf("restarted extraction: %+v", result)
+	}
+	doc := result.TouchedDocIDs[0]
+	assertToolGraphTraceState(t, e, staged, ToolGraphStateIndexed, doc, "direct:"+doc)
+	assertToolGraphTraceState(t, e, fresh, ToolGraphStateIndexed, doc, "direct:"+doc)
+}
+
+func assertToolGraphTraceState(t *testing.T, e *Engine, id, wantState, wantDoc, wantOp string) {
+	t.Helper()
+	var state, doc, op string
+	must(t, e.store.Reader().QueryRowContext(t.Context(), "SELECT tool_graph_state,tool_graph_doc_id,tool_graph_op_id FROM raw_entries WHERE id=?",
+		id).Scan(&state, &doc, &op))
+	if state != wantState || doc != wantDoc || op != wantOp {
+		t.Fatalf("trace %s state=%q doc=%q op=%q, want state=%q doc=%q op=%q", id, state, doc, op, wantState, wantDoc, wantOp)
+	}
+}
+
+func TestNativeToolGraphCleanupReportsWhetherCommittedDocumentExists(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		skipped bool
+	}{
+		{name: "empty", skipped: true},
+		{name: "indexed", skipped: false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := t.Context()
+			e, digest := openToolGraphTest(t, func(ctx context.Context, req CompletionRequest) (string, error) {
+				if test.skipped && req.SchemaName == "GraphExtraction" {
+					return emptyToolGraph, nil
+				}
+				return completeStorageToolGraph(ctx, req)
+			})
+			scope := engine.Scope{DatasetID: "ds"}
+			ingestToolGraphTrace(t, e, scope, "s", "storage.go")
+			preview := toolGraphPreview(t, e, engine.ToolGraphPreviewRequest{Scope: scope})
+			req, _ := prepareToolGraphTestBatch(t, e, engine.ToolGraphBatchRequest{
+				Scope: scope, Review: preview.Sessions[0], OperationID: "cleanup", ExpectedModelDigest: digest,
+			})
+			done := runToolGraphTestBatch(t, e, req)
+			replay := runToolGraphTestBatch(t, e, req)
+			if done.Skipped != test.skipped || replay.Skipped != test.skipped || replay.PipelineRunID != done.PipelineRunID {
+				t.Fatalf("run=%+v replay=%+v, want skipped=%v", done, replay, test.skipped)
+			}
+			var docExists bool
+			must(t, e.store.Reader().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM documents WHERE dataset_id=? AND id=?)",
+				scope.DatasetID, req.Batch.DocumentID).Scan(&docExists))
+			if docExists == test.skipped {
+				t.Fatalf("document exists=%v for batch with skipped=%v", docExists, test.skipped)
+			}
+
+			req.Action = "cleanup"
+			clean, err := e.ToolGraphBatch(ctx, req)
+			must(t, err)
+			var body map[string]any
+			must(t, json.Unmarshal(clean.CleanupReceipt, &body))
+			if clean.Outcome != "completed" || !clean.WatermarkConfirmed || clean.Skipped != test.skipped ||
+				clean.DocumentID != done.DocumentID || clean.PipelineRunID != done.PipelineRunID || body["data_remaining"] != docExists {
+				t.Fatalf("cleanup=%+v receipt=%s, want skipped=%v data_remaining=%v", clean, clean.CleanupReceipt, test.skipped, docExists)
+			}
+		})
 	}
 }

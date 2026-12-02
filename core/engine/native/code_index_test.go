@@ -3,6 +3,7 @@ package native
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -269,11 +270,19 @@ func TestCodeSearchScopeIsolation(t *testing.T) {
 	for _, mode := range []engine.SearchMode{engine.SearchModeChunks, engine.SearchModeHybrid, engine.SearchModeGraph} {
 		checkMemory(find(mode, []engine.Scope{project}, ""))
 		checkMemory(find(mode, []engine.Scope{project, codeScope}, ""))
-		checkCode(find(mode, []engine.Scope{codeScope}, ""), codeScope.DatasetID)
-		checkCode(find(mode, []engine.Scope{project}, " CoDe "), project.DatasetID)
+		for _, kind := range []string{"", " CoDe ", "qa, CODE"} {
+			if hits := find(mode, []engine.Scope{codeScope}, kind); len(hits) != 0 {
+				t.Fatalf("%s with kind %q in code scope: %v", mode, kind, hits)
+			}
+		}
+		for _, kind := range []string{" CoDe ", "qa, CODE"} {
+			if hits := find(mode, []engine.Scope{project}, kind); len(hits) != 0 {
+				t.Fatalf("%s with kind %q in project scope: %v", mode, kind, hits)
+			}
+		}
 	}
 	checkCode(find(engine.SearchModeCode, []engine.Scope{project}, ""), project.DatasetID)
-	checkCode(find(engine.SearchModeHybrid, []engine.Scope{project}, "qa, CODE"), project.DatasetID)
+	checkCode(find(engine.SearchModeCode, []engine.Scope{codeScope}, ""), codeScope.DatasetID)
 }
 
 func TestCodeIndexRootConfinement(t *testing.T) {
@@ -307,27 +316,246 @@ func TestCodeSearchGraphSourcesStayIsolated(t *testing.T) {
 	scope := engine.Scope{DatasetID: "project"}
 	memory := ingestDoc(t, e, scope.DatasetID, "Memory graph source", nil)
 	root := t.TempDir()
-	writeScannedFile(t, root, "worker.go", "func InternalWorker() {}")
+	writeScannedFile(t, root, "handler.go", "func InternalHandler() {}")
 	runCodeIndex(t, e, engine.CodeIndexRequest{DatasetID: scope.DatasetID, RepoPath: root}, 1)
 	var code engine.IngestResult
 	must(t, e.store.Reader().QueryRow("SELECT id,content_hash FROM documents WHERE kind='code'").Scan(&code.DocumentID, &code.ContentHash))
+	staticScope := engine.Scope{DatasetID: "static-code"}
+	staticRoot := t.TempDir()
+	writeScannedFile(t, staticRoot, "worker.go", "func InternalWorker() {}")
+	runCodeIndex(t, e, engine.CodeIndexRequest{DatasetID: staticScope.DatasetID, RepoPath: staticRoot}, 1)
 	addConflictEdge(t, e, scope.DatasetID, memory, "Worker", "Queue", "Memory-backed fact")
 	addConflictEdge(t, e, scope.DatasetID, code, "Worker", "File", "Code-backed fact")
 	write(t, e, func(tx *sql.Tx) error {
 		if _, err := e.chunks.DeleteByDocumentTx(t.Context(), tx, scope.DatasetID, memory.DocumentID); err != nil {
 			return err
 		}
-		return UpsertEntitiesAndEdgesTx(t.Context(), tx, scope.DatasetID, memory.DocumentID, memory.ContentHash,
-			[]EntityInput{{Name: "Standalone", Type: "component"}}, nil)
+		if err := UpsertEntitiesAndEdgesTx(t.Context(), tx, scope.DatasetID, memory.DocumentID, memory.ContentHash,
+			[]EntityInput{{Name: "Standalone", Type: "component"}}, nil); err != nil {
+			return err
+		}
+		return UpsertEntitiesAndEdgesTx(t.Context(), tx, scope.DatasetID, code.DocumentID, code.ContentHash,
+			[]EntityInput{{Name: "CodeOnlyOrphan", Type: "component"}}, nil)
 	})
 	for _, mode := range []engine.SearchMode{engine.SearchModeHybrid, engine.SearchModeGraph} {
 		out := search(t, e, mode, "Worker Standalone", []engine.Scope{scope}, engine.SearchFilters{})
 		facts := out.GraphContext.Facts
-		if len(out.Hits) != 0 || len(facts) != 1 || facts[0].Text != "Memory-backed fact" ||
-			!slices.ContainsFunc(out.GraphContext.Entities, func(entity engine.GraphSearchEntity) bool { return entity.Name == "Standalone" }) {
+		entities := out.GraphContext.Entities
+		if len(out.Hits) != 0 || len(facts) != 1 || facts[0].Text != "Memory-backed fact" || len(entities) != 2 ||
+			!slices.ContainsFunc(entities, func(entity engine.GraphSearchEntity) bool { return entity.Name == "Standalone" }) ||
+			!slices.ContainsFunc(entities, func(entity engine.GraphSearchEntity) bool { return entity.Name == "Worker" }) {
 			t.Fatalf("mode %s: hits=%v graph=%+v", mode, out.Hits, out.GraphContext)
 		}
+		for _, tc := range []struct {
+			scope   engine.Scope
+			queries []string
+		}{
+			{scope, []string{"File", "InternalHandler", "handler.go", "CodeOnlyOrphan"}},
+			{staticScope, []string{"InternalWorker", "worker.go"}},
+		} {
+			for _, query := range tc.queries {
+				out := search(t, e, mode, query, []engine.Scope{tc.scope}, engine.SearchFilters{})
+				if len(out.GraphContext.Entities) != 0 || len(out.GraphContext.Facts) != 0 {
+					t.Fatalf("mode %s for %q: %+v", mode, query, out.GraphContext)
+				}
+			}
+		}
 	}
+}
+
+func TestGraphDocumentEntityProvenance(t *testing.T) {
+	e := openTest(t, nil)
+	ctx := t.Context()
+	scope := engine.Scope{DatasetID: "project"}
+	first := ingestDoc(t, e, scope.DatasetID, "First graph source", nil)
+	second := ingestDoc(t, e, scope.DatasetID, "Second graph source", nil)
+	legacy := ingestDoc(t, e, scope.DatasetID, "Invalid legacy metadata", nil)
+	execSQL(t, e, "UPDATE documents SET metadata_json='invalid json' WHERE id=?", legacy.DocumentID)
+	execSQL(t, e, "UPDATE documents SET metadata_json=? WHERE id=?", `{"node_set":["team"],"session_id":"session"}`, first.DocumentID)
+	add := func(doc engine.IngestResult, names ...string) {
+		t.Helper()
+		var entities []EntityInput
+		for _, name := range names {
+			entities = append(entities, EntityInput{Name: name, Type: "component"})
+		}
+		write(t, e, func(tx *sql.Tx) error {
+			return UpsertEntitiesAndEdgesTx(ctx, tx, scope.DatasetID, doc.DocumentID, doc.ContentHash, entities, nil)
+		})
+	}
+	add(first, "SharedEntity")
+	add(first, "SharedEntity", "FirstEntity")
+	add(second, "SharedEntity", "SecondEntity")
+	var count int
+	var metadataHash, nodeSet, sessionID string
+	readMetadata := func() {
+		t.Helper()
+		must(t, e.store.Reader().QueryRowContext(ctx, `SELECT coalesce(json_array_length(metadata_json,'$.graph_entity_ids'),0),
+			coalesce(json_extract(metadata_json,'$.graph_entity_hash'),''),json_extract(metadata_json,'$.node_set[0]'),
+			json_extract(metadata_json,'$.session_id') FROM documents WHERE id=?`, first.DocumentID).
+			Scan(&count, &metadataHash, &nodeSet, &sessionID))
+	}
+	readMetadata()
+	if count != 2 || metadataHash != first.ContentHash || nodeSet != "team" || sessionID != "session" {
+		t.Fatalf("merged provenance = %d %q %q %q", count, metadataHash, nodeSet, sessionID)
+	}
+	must(t, e.DeleteItem(ctx, scope, first.DocumentID))
+	readMetadata()
+	if count != 0 || metadataHash != "" || nodeSet != "team" || sessionID != "session" {
+		t.Fatalf("revoked provenance = %d %q %q %q", count, metadataHash, nodeSet, sessionID)
+	}
+	graph, err := e.Graph(ctx, engine.GraphRequest{Scope: scope})
+	must(t, err)
+	if len(graph.Nodes) != 2 ||
+		!slices.ContainsFunc(graph.Nodes, func(n engine.GraphNode) bool { return n.Label == "SharedEntity" }) ||
+		!slices.ContainsFunc(graph.Nodes, func(n engine.GraphNode) bool { return n.Label == "SecondEntity" }) {
+		t.Fatalf("graph after first deletion = %+v", graph)
+	}
+	must(t, e.DeleteItem(ctx, scope, second.DocumentID))
+	graph, err = e.Graph(ctx, engine.GraphRequest{Scope: scope})
+	must(t, err)
+	if len(graph.Nodes) != 0 || len(graph.Edges) != 0 {
+		t.Fatalf("graph after both deletions = %+v", graph)
+	}
+}
+
+func TestCodeIndexRevokesExcludedFilesOnPartialError(t *testing.T) {
+	e := openTest(t, nil)
+	ctx := t.Context()
+	req := engine.CodeIndexRequest{DatasetID: "code", RepoPath: t.TempDir()}
+	writeScannedFile(t, req.RepoPath, "parent.go", "func ParentAnchor() {}")
+	writeScannedFile(t, req.RepoPath, "child/secret.go", "func ChildSecretToken() {}")
+	runCodeIndex(t, e, req, 2)
+	var childID string
+	must(t, e.store.Reader().QueryRowContext(ctx, "SELECT id FROM documents WHERE source_path='child/secret.go'").Scan(&childID))
+	if ids := rawFTSIDs(t, e, "ChildSecretToken"); len(ids) != 1 {
+		t.Fatal(ids)
+	}
+	req.ExcludePaths = []string{filepath.Join(req.RepoPath, "child")}
+	// Exhaust the file budget after the parent source and the excluded directory.
+	budgetDir := filepath.Join(req.RepoPath, "zz-budget")
+	must(t, os.Mkdir(budgetDir, 0700))
+	empty := filepath.Join(budgetDir, "0.bin")
+	must(t, os.WriteFile(empty, nil, 0600))
+	for i := 1; i < DefaultFileSyncMaxFiles; i++ {
+		must(t, os.Link(empty, filepath.Join(budgetDir, fmt.Sprintf("%d.bin", i))))
+	}
+
+	out, err := e.IndexCode(ctx, req)
+	must(t, err)
+	if out.OK || out.Status != "errored" || out.ItemsProcessed != 1 || out.PipelineRunID == "" {
+		t.Fatalf("partial index = %+v", out)
+	}
+	var phase string
+	var scanned, deleted, skipped int
+	must(t, e.store.Reader().QueryRowContext(ctx, `SELECT phase,scanned_count,deleted_count,skipped_count FROM file_scan_runs WHERE scan_id=?`, out.PipelineRunID).
+		Scan(&phase, &scanned, &deleted, &skipped))
+	if phase != string(FileScanPartialError) || scanned != 1 || deleted != 1 || skipped != DefaultFileSyncMaxFiles {
+		t.Fatalf("scan receipt = %s scanned=%d deleted=%d skipped=%d", phase, scanned, deleted, skipped)
+	}
+	var state, revoked string
+	var chunks, sources int
+	must(t, e.store.Reader().QueryRowContext(ctx, `SELECT lifecycle_state,index_revoked_at,
+		(SELECT count(*) FROM chunks WHERE document_id=documents.id),
+		(SELECT count(*) FROM edge_sources WHERE document_id=documents.id)
+		FROM documents WHERE id=?`, childID).Scan(&state, &revoked, &chunks, &sources))
+	if state != "deleted" || revoked == "" || chunks != 0 || sources != 0 || len(rawFTSIDs(t, e, "ChildSecretToken")) != 0 {
+		t.Fatalf("child after exclusion: state=%q revoked=%q chunks=%d sources=%d", state, revoked, chunks, sources)
+	}
+	graph, err := e.Graph(ctx, engine.GraphRequest{Scope: engine.Scope{DatasetID: req.DatasetID}})
+	must(t, err)
+	if len(graph.Edges) != 2 || slices.ContainsFunc(graph.Nodes, func(n engine.GraphNode) bool {
+		return n.Label == "ChildSecretToken" || n.Label == "child/secret.go"
+	}) {
+		t.Fatalf("graph after exclusion = %+v", graph)
+	}
+}
+
+func TestCodeIndexBindingConflictPreventsPublication(t *testing.T) {
+	e := openTest(t, nil)
+	ctx := t.Context()
+	req := engine.CodeIndexRequest{DatasetID: "code", RepoPath: t.TempDir()}
+	writeScannedFile(t, req.RepoPath, "main.go", "func PublishedAnchor() {}")
+	runCodeIndex(t, e, req, 1)
+	writeScannedFile(t, req.RepoPath, "main.go", "func StagedReplacement() {}")
+	req.VerifyBinding = func(context.Context) error { return engine.ErrConflict }
+	out, err := e.IndexCode(ctx, req)
+	expectError(t, err, engine.ErrConflict)
+	activity, err := e.ProjectCodeActivity(ctx, req.DatasetID)
+	must(t, err)
+	if out.OK || activity.Status != string(FileScanAbortedUnbind) || activity.RunID != out.PipelineRunID ||
+		len(rawFTSIDs(t, e, "PublishedAnchor")) != 1 || len(rawFTSIDs(t, e, "StagedReplacement")) != 0 {
+		t.Fatalf("aborted index = %+v activity=%+v", out, activity)
+	}
+}
+
+func TestCodeIndexStaticGraphLifecycle(t *testing.T) {
+	e := openTest(t, nil)
+	ctx := t.Context()
+	req := engine.CodeIndexRequest{DatasetID: "code", RepoPath: t.TempDir()}
+	scope := engine.Scope{DatasetID: req.DatasetID}
+	checkGraph := func(path string) {
+		t.Helper()
+		graph, err := e.Graph(ctx, engine.GraphRequest{Scope: scope})
+		must(t, err)
+		if !slices.ContainsFunc(graph.Nodes, func(n engine.GraphNode) bool { return n.Type == "CodeFile" && n.Label == path }) ||
+			!slices.ContainsFunc(graph.Nodes, func(n engine.GraphNode) bool { return n.Type == "Symbol" && n.Label == "First" }) ||
+			slices.ContainsFunc(graph.Nodes, func(n engine.GraphNode) bool { return n.Type == "Symbol" && n.Label == "Last" }) {
+			t.Fatalf("unexpected nodes after indexing %q: %+v", path, graph.Nodes)
+		}
+		defines := 0
+		for _, edge := range graph.Edges {
+			if edge.Relationship == "defines" {
+				defines++
+			}
+		}
+		if defines != 30 || len(graph.Nodes) != 32 {
+			t.Fatalf("graph after indexing %q: %d nodes, %d defines", path, len(graph.Nodes), defines)
+		}
+	}
+	var body strings.Builder
+	body.WriteString("package sample\nfunc (a A) First() {}\nfunc (b B) First() {}\n")
+	for i := 1; i < 30; i++ {
+		fmt.Fprintf(&body, "func Symbol%d() {}\n", i)
+	}
+	body.WriteString("func Last() {}\n")
+	writeScannedFile(t, req.RepoPath, "before.go", body.String())
+	runCodeIndex(t, e, req, 1)
+	checkGraph("before.go")
+	renamed := filepath.Join(req.RepoPath, "after.go")
+	must(t, os.Rename(filepath.Join(req.RepoPath, "before.go"), renamed))
+	runCodeIndex(t, e, req, 1)
+	checkGraph("after.go")
+	must(t, os.Remove(renamed))
+	runCodeIndex(t, e, req, 0)
+	graph, err := e.Graph(ctx, engine.GraphRequest{Scope: scope})
+	must(t, err)
+	var dirty bool
+	must(t, e.store.Reader().QueryRowContext(ctx, "SELECT conflict_dirty FROM datasets WHERE id=?", scope.DatasetID).Scan(&dirty))
+	if dirty || len(graph.Nodes) != 0 || len(graph.Edges) != 0 {
+		t.Fatalf("graph after deleting code = %+v conflict_dirty=%v", graph, dirty)
+	}
+}
+
+func TestProjectCodeActivityIgnoresFileSyncRuns(t *testing.T) {
+	e := openTest(t, nil)
+	ctx := t.Context()
+	files := fileScanRequest(t)
+	completed := runFileScan(t, e, files, FileScanCompleted)
+	execSQL(t, e, `INSERT INTO file_scan_runs(scan_id,dataset_id,root_id,generation,phase,started_at,scan_kind)
+		VALUES(?,?,?,?,'running',?,'file_sync')`, "running-files", completed.DatasetID, completed.RootID, completed.Generation+1, nowText())
+	activity, err := e.ProjectCodeActivity(ctx, files.Scope.DatasetID)
+	must(t, err)
+	if activity.Active || activity.Status != "" || activity.RunID != "" {
+		t.Fatalf("activity for file sync runs = %+v", activity)
+	}
+	runs, err := e.ListPipelineRuns(ctx, engine.PipelineRunsQuery{DatasetID: files.Scope.DatasetID})
+	must(t, err)
+	if len(runs) != 2 || runs[0].Kind != "file_sync" || runs[1].Kind != "file_sync" {
+		t.Fatalf("pipeline runs = %+v", runs)
+	}
+	repo := t.TempDir()
+	writeScannedFile(t, repo, "main.go", "func MainBeacon() {}")
+	runCodeIndex(t, e, engine.CodeIndexRequest{DatasetID: files.Scope.DatasetID, RepoPath: repo}, 1)
 }
 
 // Hold the publication transaction after the running receipt has committed.
@@ -416,6 +644,11 @@ func TestProjectCodeActivityAndExclusiveIndex(t *testing.T) {
 	e.store = gate
 	req := engine.CodeIndexRequest{DatasetID: rec.ID, RepoPath: t.TempDir()}
 	writeScannedFile(t, req.RepoPath, "main.go", "package main\nfunc main() {}")
+	holds := make(chan context.Context, 1)
+	req.VerifyBinding = func(hold context.Context) error {
+		holds <- hold
+		return nil
+	}
 	type outcome struct {
 		result engine.CodeIndexResult
 		err    error
@@ -426,6 +659,10 @@ func TestProjectCodeActivityAndExclusiveIndex(t *testing.T) {
 		done <- outcome{result, err}
 	}()
 	within(t, gate.entered)
+	hold := within(t, holds)
+	if err := hold.Err(); err != nil {
+		t.Fatalf("binding hold ended before publish: %v", err)
+	}
 	activity, err = e.ProjectCodeActivity(ctx, rec.ID)
 	must(t, err)
 	if !activity.Active || activity.Status != "running" || activity.RunID == "" || activity.LatestStartedAt == "" || activity.LatestEndedAt != "" {
@@ -439,6 +676,7 @@ func TestProjectCodeActivityAndExclusiveIndex(t *testing.T) {
 	close(gate.release)
 	finished := within(t, done)
 	must(t, finished.err)
+	expectError(t, hold.Err(), context.Canceled)
 	activity, err = e.ProjectCodeActivity(ctx, rec.ID)
 	must(t, err)
 	if activity.Active || activity.Status != "completed" || activity.RunID != finished.result.PipelineRunID || activity.LatestCreatedAt == "" ||

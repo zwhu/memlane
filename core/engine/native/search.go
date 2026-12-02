@@ -197,25 +197,15 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 		}
 		scopes = append(scopes, scopedRecall{scope: scope, space: expected.ID, vector: query})
 	}
-	explicitCode := mode == engine.SearchModeCode || slices.Contains(recallKinds(req.Filters.Kind, mode), "code")
-	singleUnfilteredScope := len(req.Scopes) == 1 && !req.Filters.MultiScope && strings.TrimSpace(req.Filters.Kind) == ""
-	scopeFilter := func(tx *sql.Tx, scope engine.Scope) (recallScope, error) {
+	allowCode := mode == engine.SearchModeCode
+	scopeFilter := func(scope engine.Scope) recallScope {
 		filter := makeRecallScope(scope, req.Filters, mode)
-		allowCode := explicitCode
-		if !allowCode && singleUnfilteredScope {
-			var kind DatasetKind
-			err := tx.QueryRowContext(ctx, "SELECT kind FROM datasets WHERE id=?", scope.DatasetID).Scan(&kind)
-			if err != nil && !isMissing(err) {
-				return filter, err
-			}
-			allowCode = kind == DatasetKindCode
-		}
 		if !allowCode {
 			filter.where += " AND chunks.kind<>'code'"
 			filter.hasOptionalFilters = true
 			filter.excludeCode = true
 		}
-		return filter, nil
+		return filter
 	}
 	graphFiltered := req.Filters.Kind != "" || len(req.Filters.NodeSets) > 0 || recallSessionFilter(req.Filters) != ""
 	selectedSeeds := 0
@@ -223,7 +213,7 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 		if compiled.Match == "" || selectedSeeds >= 10 {
 			return nil, nil
 		}
-		seeds, err := aliasSeeds(ctx, tx, scope.DatasetID, req.Query, compiled)
+		seeds, err := aliasSeeds(ctx, tx, scope.DatasetID, req.Query, compiled, chunksFilter.excludeCode)
 		if err != nil {
 			return nil, err
 		}
@@ -234,7 +224,7 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 		case graphFiltered:
 			filter = &chunksFilter
 		case chunksFilter.excludeCode:
-			filter = &recallScope{graphSourceOnly: true}
+			filter = &recallScope{graphSourceOnly: true, excludeCode: true}
 		}
 		return graphSearch(ctx, tx, scope.DatasetID, seeds, out.GraphContext, filter)
 	}
@@ -275,10 +265,8 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 					query = nil
 				}
 			}
-			filter, err := scopeFilter(tx, scope)
-			if err != nil {
-				return err
-			}
+			filter := scopeFilter(scope)
+			var err error
 			size := max(64, min(limit, 1024)*4)
 			var lexical, neighbors []int64
 			if compiled.Match != "" {
@@ -349,10 +337,7 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 			continue
 		}
 		err := e.store.WithReadTx(ctx, func(tx *sql.Tx) error {
-			filter, err := scopeFilter(tx, part.scope)
-			if err != nil {
-				return err
-			}
+			filter := scopeFilter(part.scope)
 			return readContext(tx, part.scope, filter, readGraph)
 		})
 		if err != nil {

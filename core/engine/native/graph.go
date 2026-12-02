@@ -28,6 +28,10 @@ type semanticEdge struct {
 }
 
 func UpsertEntitiesAndEdgesTx(ctx context.Context, tx *sql.Tx, ds, documentID, hash string, entities []EntityInput, edges []EdgeInput) error {
+	return upsertEntitiesAndEdgesTx(ctx, tx, ds, documentID, hash, entities, edges, true)
+}
+
+func upsertEntitiesAndEdgesTx(ctx context.Context, tx *sql.Tx, ds, documentID, hash string, entities []EntityInput, edges []EdgeInput, markDirty bool) error {
 	var current string
 	err := tx.QueryRowContext(ctx, "SELECT content_hash FROM documents WHERE dataset_id=? AND id=? AND lifecycle_state='active'", ds, documentID).Scan(&current)
 	if isMissing(err) {
@@ -39,10 +43,12 @@ func UpsertEntitiesAndEdgesTx(ctx context.Context, tx *sql.Tx, ds, documentID, h
 	if hash != current {
 		return engine.ErrConflict
 	}
+	linked := make([]bool, len(entities))
 	for _, edge := range edges {
 		if edge.Source < 0 || edge.Source >= len(entities) || edge.Target < 0 || edge.Target >= len(entities) || strings.TrimSpace(edge.Relationship) == "" {
 			return engine.ErrInvalidArgument
 		}
+		linked[edge.Source], linked[edge.Target] = true, true
 	}
 	ids := make([]string, len(entities))
 	stamp := nowText()
@@ -84,11 +90,42 @@ func UpsertEntitiesAndEdgesTx(ctx context.Context, tx *sql.Tx, ds, documentID, h
 			return err
 		}
 	}
-	if len(entities) == 0 {
-		return nil
+	var unlinkedIDs []string
+	for i, id := range ids {
+		if !linked[i] {
+			unlinkedIDs = append(unlinkedIDs, id)
+		}
 	}
-	return markGraphDirty(ctx, tx, ds)
+	if len(unlinkedIDs) > 0 {
+		if err := mergeGraphDocumentEntities(ctx, tx, ds, documentID, hash, unlinkedIDs); err != nil {
+			return err
+		}
+	}
+	if markDirty && len(entities) > 0 {
+		return markGraphDirty(ctx, tx, ds)
+	}
+	return nil
 }
+
+const graphMetadata = `(CASE WHEN json_valid(metadata_json) THEN metadata_json ELSE '{}' END)`
+const graphEntityIDs = `(CASE WHEN json_type(` + graphMetadata + `,'$.graph_entity_ids')='array'
+ THEN json_extract(` + graphMetadata + `,'$.graph_entity_ids') ELSE '[]' END)`
+const graphEntityHash = `json_extract(` + graphMetadata + `,'$.graph_entity_hash')`
+const currentGraphEntityHash = `(coalesce(` + graphEntityHash + `,'')='' OR ` + graphEntityHash + `=d.content_hash)`
+
+func mergeGraphDocumentEntities(ctx context.Context, tx *sql.Tx, ds, id, hash string, ids []string) error {
+	_, err := tx.ExecContext(ctx, `UPDATE documents SET metadata_json=json_set(
+ CASE WHEN json_type(`+graphMetadata+`)='object' THEN `+graphMetadata+` ELSE '{}' END,
+ '$.graph_entity_hash',?1,
+ '$.graph_entity_ids',json((SELECT json_group_array(value) FROM (
+   SELECT value FROM json_each(?2)
+   UNION
+   SELECT value FROM json_each(CASE WHEN `+graphEntityHash+`=?1 THEN `+graphEntityIDs+` ELSE '[]' END) WHERE type='text'
+ ))))
+ WHERE dataset_id=?3 AND id=?4`, hash, jsonList(ids), ds, id)
+	return err
+}
+
 func markGraphDirty(ctx context.Context, tx *sql.Tx, ds string) error {
 	_, err := tx.ExecContext(ctx, `UPDATE datasets SET conflict_dirty=1,
   conflict_next_retry_at=CASE WHEN conflict_next_retry_at='exhausted' THEN '' ELSE conflict_next_retry_at END,
@@ -101,6 +138,10 @@ func deleteGraphDocumentSources(ctx context.Context, tx *sql.Tx, ds, id string) 
 }
 
 func revokeGraphDocumentSources(ctx context.Context, tx *sql.Tx, ds, id, keepHash string) error {
+	return revokeGraphDocumentSourcesWithDirty(ctx, tx, ds, id, keepHash, true)
+}
+
+func revokeGraphDocumentSourcesWithDirty(ctx context.Context, tx *sql.Tx, ds, id, keepHash string, markDirty bool) error {
 	const sources = " FROM edge_sources WHERE dataset_id=? AND document_id=? AND (?='' OR content_hash<>?)"
 	args := []any{ds, id, keepHash, keepHash}
 	rows, err := tx.QueryContext(ctx, "SELECT DISTINCT edge_id"+sources, args...)
@@ -111,32 +152,54 @@ func revokeGraphDocumentSources(ctx context.Context, tx *sql.Tx, ds, id, keepHas
 	if err != nil {
 		return err
 	}
-	if len(affected) == 0 {
-		if keepHash != "" {
+	revoked, err := tx.ExecContext(ctx, `UPDATE documents
+ SET metadata_json=json_remove(`+graphMetadata+`,'$.graph_entity_ids','$.graph_entity_hash')
+ WHERE dataset_id=? AND id=? AND json_array_length(`+graphEntityIDs+`)>0
+ AND (?='' OR coalesce(`+graphEntityHash+`,'')<>?)`, args...)
+	if err != nil {
+		return err
+	}
+	revokedDocEntities, err := revoked.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if len(affected) == 0 && revokedDocEntities == 0 {
+		if keepHash != "" && markDirty {
 			return markGraphDirty(ctx, tx, ds)
 		}
 		return nil
 	}
-	if _, err := tx.ExecContext(ctx, "DELETE"+sources, args...); err != nil {
-		return err
-	}
-	orphan := `SELECT id FROM edges WHERE dataset_id=? AND id IN (SELECT value FROM json_each(?))
+	if len(affected) > 0 {
+		if _, err := tx.ExecContext(ctx, "DELETE"+sources, args...); err != nil {
+			return err
+		}
+		orphan := `SELECT id FROM edges WHERE dataset_id=? AND id IN (SELECT value FROM json_each(?))
  AND NOT EXISTS(SELECT 1 FROM edge_sources s WHERE s.dataset_id=edges.dataset_id AND s.edge_id=edges.id)`
-	if keepHash == "" {
-		orphan = `SELECT id FROM edges WHERE dataset_id=? AND id IN (SELECT value FROM json_each(?))
+		if keepHash == "" {
+			orphan = `SELECT id FROM edges WHERE dataset_id=? AND id IN (SELECT value FROM json_each(?))
  AND NOT EXISTS(SELECT 1 FROM edge_sources s JOIN documents d ON d.dataset_id=s.dataset_id AND d.id=s.document_id AND d.content_hash=s.content_hash
  WHERE s.dataset_id=edges.dataset_id AND s.edge_id=edges.id AND d.lifecycle_state='active')`
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE edges SET superseded_by=NULL,superseded_at='' WHERE dataset_id=? AND superseded_by IN ("+orphan+")", ds, ds, jsonList(affected)); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "DELETE FROM edges WHERE id IN ("+orphan+")", ds, jsonList(affected)); err != nil {
+			return err
+		}
 	}
-	if _, err := tx.ExecContext(ctx, "UPDATE edges SET superseded_by=NULL,superseded_at='' WHERE dataset_id=? AND superseded_by IN ("+orphan+")", ds, ds, jsonList(affected)); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM entities WHERE dataset_id=?
+ AND NOT EXISTS(SELECT 1 FROM edges WHERE dataset_id=entities.dataset_id AND (src_id=entities.id OR dst_id=entities.id))
+ AND NOT EXISTS(
+   SELECT 1 FROM documents d WHERE d.dataset_id=entities.dataset_id AND d.lifecycle_state='active'
+   AND `+currentGraphEntityHash+`
+   AND EXISTS(SELECT 1 FROM json_each(`+graphEntityIDs+`) j WHERE j.value=entities.id)
+ )`, ds); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, "DELETE FROM edges WHERE id IN ("+orphan+")", ds, jsonList(affected)); err != nil {
-		return err
+	if markDirty {
+		return markGraphDirty(ctx, tx, ds)
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM entities WHERE dataset_id=? AND NOT EXISTS(SELECT 1 FROM edges WHERE dataset_id=entities.dataset_id AND (src_id=entities.id OR dst_id=entities.id))`, ds); err != nil {
-		return err
-	}
-	return markGraphDirty(ctx, tx, ds)
+	return nil
 }
 
 func (e *Engine) QueryEntityGlossary(ctx context.Context, ds, query string, limit int) ([]EntityGlossaryEntry, error) {
@@ -175,7 +238,7 @@ func queryGlossary(ctx context.Context, tx *sql.Tx, ds, query string, limit int)
 	}
 	return collectRows(rows, scanEntity)
 }
-func aliasSeeds(ctx context.Context, tx *sql.Tx, ds, query string, compiled CompiledFTSQuery) ([]EntityGlossaryEntry, error) {
+func aliasSeeds(ctx context.Context, tx *sql.Tx, ds, query string, compiled CompiledFTSQuery, excludeCode ...bool) ([]EntityGlossaryEntry, error) {
 	terms := compiled.Terms
 	if compiled.aliasTerms != nil {
 		terms = compiled.aliasTerms
@@ -184,9 +247,24 @@ func aliasSeeds(ctx context.Context, tx *sql.Tx, ds, query string, compiled Comp
 	aliases = append(aliases, strings.Fields(NormalizeText(query))...)
 	aliases = uniqueStrings(aliases)
 	aliases = aliases[:min(32, len(aliases))]
-	rows, err := tx.QueryContext(ctx, `SELECT e.id,e.name,e.entity_type,e.summary FROM entities e JOIN (
+	statement := `SELECT e.id,e.name,e.entity_type,e.summary FROM entities e JOIN (
  SELECT entity_id,MAX(norm_alias=?) AS exact_match FROM entity_aliases WHERE dataset_id=? AND norm_alias IN(SELECT value FROM json_each(?)) GROUP BY entity_id
- ) a ON a.entity_id=e.id WHERE e.dataset_id=? ORDER BY a.exact_match DESC,e.updated_at DESC,e.id LIMIT 10`, NormalizeText(query), ds, jsonList(aliases), ds)
+ ) a ON a.entity_id=e.id WHERE e.dataset_id=?`
+	if len(excludeCode) > 0 && excludeCode[0] {
+		const incident = `g.dataset_id=e.dataset_id AND (g.src_id=e.id OR g.dst_id=e.id)`
+		const docEntity = `d.dataset_id=e.dataset_id AND EXISTS(SELECT 1 FROM json_each(` + graphEntityIDs + `) j WHERE j.value=e.id)`
+		statement += ` AND (
+ EXISTS(SELECT 1 FROM edges g JOIN edge_sources s ON s.dataset_id=g.dataset_id AND s.edge_id=g.id
+   JOIN documents d ON d.dataset_id=s.dataset_id AND d.id=s.document_id AND d.content_hash=s.content_hash
+   WHERE ` + incident + ` AND d.lifecycle_state='active' AND d.kind<>'code')
+ OR EXISTS(SELECT 1 FROM documents d WHERE ` + docEntity + `
+   AND d.lifecycle_state='active' AND d.kind<>'code' AND ` + currentGraphEntityHash + `)
+ OR (NOT EXISTS(SELECT 1 FROM edges g WHERE ` + incident + `)
+   AND NOT EXISTS(SELECT 1 FROM documents d WHERE ` + docEntity + ` AND d.kind='code'))
+ )`
+	}
+	rows, err := tx.QueryContext(ctx, statement+` ORDER BY a.exact_match DESC,e.updated_at DESC,e.id LIMIT 10`,
+		NormalizeText(query), ds, jsonList(aliases), ds)
 	if err != nil {
 		return nil, err
 	}
@@ -329,11 +407,10 @@ func edgeActiveDocIDs(ctx context.Context, tx *sql.Tx, ds string, edgeIDs []stri
  JOIN documents d ON d.dataset_id=s.dataset_id AND d.id=s.document_id AND d.content_hash=s.content_hash
  WHERE s.dataset_id=? AND s.edge_id IN (SELECT value FROM json_each(?)) AND d.lifecycle_state='active'`
 	args := []any{ds, jsonList(edgeIDs)}
-	switch {
-	case filter == nil:
-	case filter.graphSourceOnly:
+	if filter != nil && (filter.graphSourceOnly || filter.excludeCode) {
 		query += " AND d.kind<>'code'"
-	default:
+	}
+	if filter != nil && !filter.graphSourceOnly {
 		query += " AND d.id IN (SELECT chunks.document_id FROM chunks" + recallJoins + " WHERE " + filter.where + ")"
 		args = append(args, filter.args...)
 	}
@@ -438,7 +515,7 @@ func graphSearch(ctx context.Context, tx *sql.Tx, ds string, seeds []EntityGloss
 				supportingDocs = append(supportingDocs, docs...)
 			}
 		}
-		if filter == nil || filter.graphSourceOnly || matched {
+		if filter == nil || matched || (filter.graphSourceOnly && len(bySeed[seed.ID]) == 0) {
 			out.Entities = append(out.Entities, entity)
 		}
 	}

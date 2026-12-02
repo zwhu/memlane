@@ -121,7 +121,7 @@ func (s *Server) updateToolGraphBatch(ctx context.Context, operationID string, r
 
 func hasPublishedToolGraphBatch(receipts []toolGraphBatchReceipt) bool {
 	return slices.ContainsFunc(receipts, func(batch toolGraphBatchReceipt) bool {
-		return batch.Result.Outcome == "completed" && batch.Result.DocumentID != ""
+		return batch.Result.Outcome == "completed" && batch.Result.DocumentID != "" && !batch.Result.Skipped
 	})
 }
 

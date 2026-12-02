@@ -274,6 +274,22 @@ func formatToolGraphBatchText(session string, start int, traces []RawEntryRow) s
 	return fmt.Sprintf("Session %q · tool steps %d–%d\n\n%s", clipped(session, 120), start+1, start+len(traces), SummarizeTraces(traces))
 }
 
+func toolGraphNodeSets(bodies []RawEntryRow, extra []string) []string {
+	sets := []string{"tool_graph"}
+	for _, body := range bodies {
+		sets = append(sets, listField(body.Payload, "node_set")...)
+		sets = append(sets, listField(body.Payload, "node_sets")...)
+	}
+	sets = append(sets, extra...)
+	trimmed := sets[:0]
+	for _, set := range sets {
+		if set = strings.TrimSpace(set); set != "" {
+			trimmed = append(trimmed, set)
+		}
+	}
+	return uniqueStrings(trimmed)
+}
+
 func (e *Engine) prepareToolGraphBatch(ctx context.Context, req engine.ToolGraphBatchRequest, out *engine.ToolGraphBatchResult) error {
 	review := req.Review
 	if review.SessionID == "" || review.Total <= 0 || review.Prefix == "" || req.Start < 0 || req.Offset < 0 {
@@ -309,7 +325,8 @@ func (e *Engine) prepareToolGraphBatch(ctx context.Context, req engine.ToolGraph
 		}
 		sha := contentHash(out.Text)
 		doc := uuid.NewSHA1(uuid.NameSpaceURL, fmt.Appendf(nil, "memlane:tool_graph:%s:%s:%d:%d:%s", req.Scope.DatasetID, review.SessionID, start, end, sha)).String()
-		out.Outcome, out.DocumentID, out.NodeSet = "prepared", doc, []string{"tool_graph"}
+		out.Outcome, out.DocumentID = "prepared", doc
+		out.NodeSet = toolGraphNodeSets(bodies[:end-start], nil)
 		out.Batch = &engine.ToolGraphBatch{SessionID: review.SessionID, Start: start, End: end, Offset: req.Offset,
 			Prefix: tracePrefixDigest(traces[:end]), DocumentID: doc, ContentSHA256: sha, ContentMD5: contentMD5(out.Text)}
 		return nil
@@ -330,6 +347,7 @@ func toolGraphAttemptID(docID string) string { return "tool_graph:" + docID }
 
 type toolGraphBatchInput struct {
 	ids                       []string
+	nodeSet                   []string
 	text, date, dateSource    string
 	indexed, alreadyCompleted bool
 }
@@ -361,6 +379,7 @@ func (e *Engine) readToolGraphBatch(ctx context.Context, req engine.ToolGraphBat
 			(batch.ContentMD5 != "" && contentMD5(input.text) != batch.ContentMD5) {
 			return &engine.EngineError{StatusCode: 409, Code: "content_hash_mismatch", Message: "tool graph batch text changed", Err: engine.ErrConflict}
 		}
+		input.nodeSet = toolGraphNodeSets(bodies, req.NodeSet)
 		input.date, input.dateSource = e.toolGraphDate(bodies[0])
 		input.alreadyCompleted = !slices.ContainsFunc(traces, func(t toolGraphTrace) bool {
 			return !t.persisted() || t.documentID != batch.DocumentID
@@ -368,7 +387,9 @@ func (e *Engine) readToolGraphBatch(ctx context.Context, req engine.ToolGraphBat
 		if !input.alreadyCompleted {
 			return nil
 		}
-		input.indexed = traces[0].state == ToolGraphStateIndexed
+		input.indexed = slices.ContainsFunc(traces, func(t toolGraphTrace) bool {
+			return t.state == ToolGraphStateIndexed
+		})
 		err = tx.QueryRowContext(ctx, `SELECT pipeline_run_id FROM extract_attempts
  WHERE attempt_id=? AND dataset_id=? AND mode='tool_graph' AND phase='committed'`, toolGraphAttemptID(batch.DocumentID), ds).Scan(&out.PipelineRunID)
 		if isMissing(err) {
@@ -407,7 +428,7 @@ func (e *Engine) runToolGraphBatch(ctx context.Context, req engine.ToolGraphBatc
 		return input, err
 	}
 	if input.alreadyCompleted {
-		out.Outcome, out.WatermarkConfirmed = "completed", true
+		out.Outcome, out.WatermarkConfirmed, out.Skipped = "completed", true, !input.indexed
 		return input, nil
 	}
 
@@ -429,7 +450,7 @@ func (e *Engine) runToolGraphBatch(ctx context.Context, req engine.ToolGraphBatc
 	if err = e.commitToolGraphBatch(ctx, req, input, graph, calls); err != nil {
 		return input, err
 	}
-	out.Outcome, out.WatermarkConfirmed, out.PipelineRunID = "completed", true, runID
+	out.Outcome, out.WatermarkConfirmed, out.PipelineRunID, out.Skipped = "completed", true, runID, !input.indexed
 	if input.indexed {
 		e.wakeConflictRecovery()
 		if e.embedder != nil {
@@ -553,9 +574,9 @@ func (e *Engine) storeToolGraphDocument(ctx context.Context, tx *sql.Tx, req eng
 	body.WriteString(input.text)
 	text := body.String()
 	hash := contentHash(text)
-	nodeSet := req.NodeSet
+	nodeSet := input.nodeSet
 	if len(nodeSet) == 0 {
-		nodeSet = []string{"tool_graph"}
+		nodeSet = toolGraphNodeSets(nil, req.NodeSet)
 	}
 	meta, err := marshalJSON(map[string]any{"node_set": nodeSet, "session_id": batch.SessionID})
 	if err != nil {
@@ -599,7 +620,7 @@ func (e *Engine) cleanupToolGraphBatch(ctx context.Context, req engine.ToolGraph
 		if err := requireDataset(ctx, tx, ds); err != nil {
 			if errors.Is(err, engine.ErrDatasetNotProvisioned) {
 				out.Outcome = "absent"
-				return setToolGraphCleanupReceipt(out, 0, false)
+				return setToolGraphCleanupReceipt(out, 0, false, false)
 			}
 			return err
 		}
@@ -618,8 +639,13 @@ func (e *Engine) cleanupToolGraphBatch(ctx context.Context, req engine.ToolGraph
 				return err
 			}
 			if err == nil || (confirmed > 0 && confirmed >= batch.End-batch.Start) {
-				out.Outcome, out.WatermarkConfirmed, out.PipelineRunID = "completed", true, runID
-				return setToolGraphCleanupReceipt(out, 0, false)
+				var docExists bool
+				if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM documents
+ WHERE dataset_id=? AND id=? AND kind='memory' AND lifecycle_state='active')`, ds, doc).Scan(&docExists); err != nil {
+					return err
+				}
+				out.Outcome, out.WatermarkConfirmed, out.PipelineRunID, out.Skipped = "completed", true, runID, !docExists
+				return setToolGraphCleanupReceipt(out, 0, false, docExists)
 			}
 		}
 		reverted, deleted, err := e.revertToolGraphBatch(ctx, tx, ds, doc, stamp)
@@ -630,7 +656,7 @@ func (e *Engine) cleanupToolGraphBatch(ctx context.Context, req engine.ToolGraph
 		if reverted > 0 || deleted {
 			out.Outcome = "deleted"
 		}
-		return setToolGraphCleanupReceipt(out, reverted, deleted)
+		return setToolGraphCleanupReceipt(out, reverted, deleted, false)
 	})
 }
 
@@ -665,9 +691,9 @@ func (e *Engine) revertToolGraphBatch(ctx context.Context, tx *sql.Tx, ds, doc, 
 	return reverted, found, err
 }
 
-func setToolGraphCleanupReceipt(out *engine.ToolGraphBatchResult, reverted int64, deleted bool) error {
+func setToolGraphCleanupReceipt(out *engine.ToolGraphBatchResult, reverted int64, deleted, dataRemaining bool) error {
 	data, err := json.Marshal(map[string]any{"status": out.Outcome, "data_id": out.DocumentID, "dataset_id": out.DatasetID,
-		"data_remaining": out.Outcome == "completed", "reverted_traces": reverted, "deleted_document": deleted})
+		"data_remaining": dataRemaining, "reverted_traces": reverted, "deleted_document": deleted})
 	out.CleanupReceipt = data
 	return err
 }

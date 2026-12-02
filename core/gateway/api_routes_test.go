@@ -639,6 +639,7 @@ type codeActivityTestEngine struct {
 	pipelineRuns  []engine.PipelineRun
 	ensured       engine.DatasetRecord
 	ensureCalls   int
+	ensureName    string
 	indexResult   engine.CodeIndexResult
 	indexCalls    []engine.CodeIndexRequest
 	indexHook     func(engine.CodeIndexRequest)
@@ -654,6 +655,7 @@ func (e *codeActivityTestEngine) Search(ctx context.Context, req engine.SearchRe
 
 func (e *codeActivityTestEngine) EnsureDataset(_ context.Context, name string) (engine.DatasetRecord, error) {
 	e.ensureCalls++
+	e.ensureName = name
 	if e.ensured.ID != "" {
 		return e.ensured, nil
 	}
@@ -765,6 +767,7 @@ func TestCodeActivityAndPipelineRunsRoutes(t *testing.T) {
 	if codeDS != "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee" || dsOut["name"] != "p-code" || dsOut["project_id"] != "p" {
 		t.Fatalf("unexpected code-dataset response: %+v", dsOut)
 	}
+	eng.activity[codeDS] = engine.CodeActivitySnapshot{CodeDatasetID: codeDS}
 	dsOut2 := decodeRecMap(t, manage(t, s, "POST", "/api/projects/p/code-dataset", "", http.StatusOK))
 	if dsOut2["id"] != codeDS || eng.ensureCalls != 1 {
 		t.Fatalf("second code-dataset should preserve existing binding: out=%+v calls=%d", dsOut2, eng.ensureCalls)
@@ -776,6 +779,7 @@ func TestCodeActivityAndPipelineRunsRoutes(t *testing.T) {
 	}
 
 	// 3. code-activity when dataset not yet in official store -> 404 code_dataset_not_found.
+	delete(eng.activity, codeDS)
 	notFoundOut := decodeRecMap(t, manage(t, s, "GET", "/v1/projects/p/code-activity", "", http.StatusNotFound))
 	if notFoundOut["error"] != "code_dataset_not_found" {
 		t.Fatalf("expected code_dataset_not_found, got %+v", notFoundOut)
@@ -894,6 +898,45 @@ func TestCodeActivityAndPipelineRunsRoutes(t *testing.T) {
 		t.Fatalf("expected only 2 managed runs (excluding unmanaged-ds), got %+v", runs)
 	}
 	manage(t, s, "GET", "/v1/activity/pipeline-runs?dataset_id=unmanaged-ds", "", http.StatusForbidden)
+}
+
+func TestEnsurePreboundProjectCodeDataset(t *testing.T) {
+	const codeDS = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	var eng *codeActivityTestEngine
+	s, store, _ := testServer(t, func(cfg *Config) {
+		eng = &codeActivityTestEngine{
+			fakeEngine: cfg.Engine.(*fakeEngine),
+			ensured:    engine.DatasetRecord{ID: "bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee"},
+		}
+		cfg.Engine = eng
+	})
+	ctx := t.Context()
+	project, err := store.GetProject(ctx, "p")
+	must(t, err)
+	project.CodeDatasetID = codeDS
+	must(t, store.UpsertProject(ctx, project))
+
+	const route = "/api/projects/p/code-dataset"
+	mismatch := decodeRecMap(t, manage(t, s, "POST", route, "", http.StatusBadGateway))
+	if mismatch["error"] != "engine_error" || eng.ensureCalls != 1 || eng.ensureName != codeDS {
+		t.Fatalf("mismatched ensure = %+v, calls=%d name=%q", mismatch, eng.ensureCalls, eng.ensureName)
+	}
+	project, err = store.GetProject(ctx, "p")
+	must(t, err)
+	if project.CodeConfigured || project.CodeDatasetID != codeDS {
+		t.Fatalf("project after mismatched ensure = %+v", project)
+	}
+
+	eng.ensured.ID = codeDS
+	out := decodeRecMap(t, manage(t, s, "POST", route, "", http.StatusOK))
+	if out["id"] != codeDS || out["name"] != "p-code" || eng.ensureCalls != 2 || eng.ensureName != codeDS {
+		t.Fatalf("prebound ensure = %+v, calls=%d name=%q", out, eng.ensureCalls, eng.ensureName)
+	}
+	project, err = store.GetProject(ctx, "p")
+	must(t, err)
+	if !project.CodeConfigured || project.CodeDatasetID != codeDS {
+		t.Fatalf("project after successful ensure = %+v", project)
+	}
 }
 
 func TestRecallPartialAndSharedMCPAuthenticator(t *testing.T) {
