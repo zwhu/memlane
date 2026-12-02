@@ -47,7 +47,7 @@ func (a *Controller) projectQueueSection(c *ui.Context, p AccessProject) {
 	publishPending := q.CatalogPublishPending > 0
 	publishFailed := q.CatalogPublishFailed > 0
 	healthy := !setupOnly && q.Loaded && !failed && !publishPending && !publishFailed &&
-		q.InboxPending == 0 && q.InboxProcessing == 0 && q.ExtractionUnconfirmed == 0 && max(q.PendingDocumentsCount, len(q.Documents)) == 0 &&
+		q.InboxPending == 0 && q.InboxProcessing == 0 && !q.hasExtractionReminder() && max(q.PendingDocumentsCount, len(q.Documents)) == 0 &&
 		q.DocumentError == "" && q.AutoCaptureError == "" && !p.PolicySyncUnconfirmed()
 	filteredCount, filtered := q.FilteredCount, q.RecentFiltered
 	if !q.inboxLoaded && filteredCount == 0 && len(filtered) == 0 && q.DocumentError == "" {
@@ -145,7 +145,31 @@ func (a *Controller) projectQueueSection(c *ui.Context, p AccessProject) {
 				Leading: func() { kitui.StatusDot(c, tok, "run") },
 			})
 		}
-		if q.ExtractionUnconfirmed > 0 {
+		if reminder := q.ExtractionReminder; reminder != nil && reminder.Count > 0 {
+			description := "后台没有留下可确认的提炼结果。"
+			switch {
+			case reminder.Interrupted == reminder.Count:
+				description = "整理记忆时与后台的连接中断了，可能是服务退出或电脑重启所致。"
+			case reminder.Interrupted > 0:
+				description = fmt.Sprintf("其中 %d 条在整理记忆时与后台服务的连接中断，其余消息的提炼结果也暂未确认。", reminder.Interrupted)
+			}
+			switch {
+			case reminder.Archived == reminder.Count:
+				description += "原文已保存。"
+			case reminder.Archived > 0:
+				description += fmt.Sprintf("其中 %d 条原文已保存。", reminder.Archived)
+			}
+			kitui.Row(c, tok, kitui.RowOptions{
+				Key: "proj-extract-unconfirmed-" + p.ID, Title: fmt.Sprintf("有 %d 条消息的提炼结果未确认", reminder.Count),
+				DescExtra: func() { kitui.Text(c, tok, description, kitui.RoleBody).FillWidth().MinWidth(0) },
+				Error:     q.ExtractionDismissError,
+				Leading:   func() { kitui.StatusDot(c, tok, "warn") },
+				Control: func() {
+					kitui.SmallButton(c, tok, "忽略本次提醒", nil, func() { a.runProjectInboxAction(q, p, dismissExtractionReminder, reminder.Fingerprint) }).
+						Disabled(q.InboxRetryBusy || a.access.Busy || a.config.ProjectControl == nil || !a.canDispatch())
+				},
+			})
+		} else if reminder == nil && q.ExtractionUnconfirmed > 0 {
 			title := fmt.Sprintf("有 %d 条消息的提炼结果待核对", q.ExtractionUnconfirmed)
 			if q.ExtractionChecked == q.ExtractionUnconfirmed {
 				title = fmt.Sprintf("有 %d 条消息缺少提炼回执", q.ExtractionUnconfirmed)
@@ -164,8 +188,10 @@ func (a *Controller) projectQueueSection(c *ui.Context, p AccessProject) {
 				Desc:  description,
 				Error: q.ExtractionCheckError,
 				Control: func() {
-					kitui.SmallPrimaryButton(c, tok, "核对提炼结果", func() { a.ReconcileProjectInbox(q, p) }).
-						Disabled(q.InboxRetryBusy || a.access.Busy || a.config.ProjectControl == nil || !a.canDispatch())
+					if q.ExtractionChecked < q.ExtractionUnconfirmed || q.ExtractionCheckError != "" {
+						kitui.SmallPrimaryButton(c, tok, "核对提炼结果", func() { a.ReconcileProjectInbox(q, p) }).
+							Disabled(q.InboxRetryBusy || a.access.Busy || a.config.ProjectControl == nil || !a.canDispatch())
+					}
 				},
 			})
 		}

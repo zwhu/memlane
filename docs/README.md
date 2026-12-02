@@ -7,7 +7,7 @@
 | 文档 | 说明 |
 | --- | --- |
 | [product.md](product/product.md) | Memlane 产品定位、内容分层与唯一真相、核心页面交互与依赖复用原则（已合并原 `content-model.md`） |
-| [roadmap.md](product/roadmap.md) | 后续演进方向与待办记录（含首次启动向导专注式重设计与 `v1.0` 正式版增量） |
+| [roadmap.md](product/roadmap.md) | 当前开发、待补验收与正式版规划 |
 | [beta-install-guide.md](product/beta-install-guide.md) | `v0.1.0-beta.3` 内测安装、Gatekeeper 放行、零 Skill Setup CLI、首次下载源与安全卸载指南 |
 | [THIRD_PARTY_LICENSES.md](../THIRD_PARTY_LICENSES.md) | 第三方开源组件、本地运行依赖与向量模型许可说明 |
 

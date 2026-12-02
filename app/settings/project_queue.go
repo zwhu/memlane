@@ -15,6 +15,7 @@ type ProjectQueueState struct {
 	ExtractionUnconfirmed     int
 	ExtractionChecked         int
 	ExtractionCheckedArchived int
+	ExtractionReminder        *api.ExtractionReminder
 	LastError                 string
 	LastErrorAt               string
 	RecentFailures            []api.InboxFailure
@@ -30,6 +31,7 @@ type ProjectQueueState struct {
 	InboxRetryBusy            bool
 	InboxRetryError           string
 	ExtractionCheckError      string
+	ExtractionDismissError    string
 	inboxRevision             uint64
 
 	KnowledgeCatalogVersion string
@@ -57,6 +59,13 @@ type ProjectQueueState struct {
 	BacklogError, BacklogOperation string
 
 	AutoCaptureUpdatedAt, AutoCaptureReason, AutoCaptureActor string
+}
+
+func (q *ProjectQueueState) hasExtractionReminder() bool {
+	if q.ExtractionReminder != nil {
+		return q.ExtractionReminder.Count > 0
+	}
+	return q.ExtractionUnconfirmed > 0
 }
 
 func (q *ProjectQueueState) projectAutoCapture(p AccessProject) bool {

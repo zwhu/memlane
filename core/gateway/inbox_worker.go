@@ -102,16 +102,29 @@ type inboxRun struct {
 	stopping bool
 }
 
+// InboxWorkCounts separates capture delivery from extraction of saved records.
+type InboxWorkCounts struct {
+	CapturePending      int `json:"capture_pending"`
+	CaptureProcessing   int `json:"capture_processing"`
+	ExtractionPending   int `json:"extraction_pending"`
+	ExtractionBatches   int `json:"extraction_batches"`
+	ExtractionRecords   int `json:"extraction_records"`
+	ExtractionUnbatched int `json:"extraction_unbatched"`
+	ExtractionUnknown   int `json:"extraction_unknown"`
+}
+
 type InboxSummary struct {
-	Running                   bool           `json:"running"`
-	Pending                   int            `json:"pending"`
-	Processing                int            `json:"processing"`
-	Succeeded                 int            `json:"succeeded"`
-	Failed                    int            `json:"failed"`
-	RecentFailures            []InboxFailure `json:"recent_failures"`
-	ExtractionUnconfirmed     int            `json:"extraction_unconfirmed,omitempty"`
-	ExtractionChecked         int            `json:"extraction_checked,omitempty"`
-	ExtractionCheckedArchived int            `json:"extraction_checked_archived,omitempty"`
+	Work                      *InboxWorkCounts           `json:"work,omitempty"`
+	Running                   bool                       `json:"running"`
+	Pending                   int                        `json:"pending"`
+	Processing                int                        `json:"processing"`
+	Succeeded                 int                        `json:"succeeded"`
+	Failed                    int                        `json:"failed"`
+	RecentFailures            []InboxFailure             `json:"recent_failures"`
+	ExtractionUnconfirmed     int                        `json:"extraction_unconfirmed,omitempty"`
+	ExtractionChecked         int                        `json:"extraction_checked,omitempty"`
+	ExtractionCheckedArchived int                        `json:"extraction_checked_archived,omitempty"`
+	ExtractionReminder        *domain.ExtractionReminder `json:"extraction_reminder,omitempty"`
 
 	FilteredCount  int                      `json:"filtered_count,omitempty"`
 	RecentFiltered []CaptureFilterEventView `json:"recent_filtered,omitempty"`
@@ -2274,7 +2287,16 @@ const activeCaptureProject = `EXISTS (SELECT 1 FROM registered_projects p WHERE 
 	AND memlane_catalog_identity(p.dataset_id)=memlane_catalog_identity(m.dataset_id))`
 
 func (w *InboxWorker) Summary(ctx context.Context, projectID string) (InboxSummary, error) {
-	return w.summary(ctx, w.cfg.Store.DB(), projectID)
+	out, err := w.summary(ctx, w.cfg.Store.DB(), projectID)
+	if err == nil && projectID != "" {
+		if out.ExtractionUnconfirmed > 0 {
+			out.ExtractionReminder, err = w.cfg.Store.ReadExtractionReminder(ctx, projectID)
+		}
+		if err == nil && out.ExtractionReminder == nil {
+			out.ExtractionReminder = &domain.ExtractionReminder{}
+		}
+	}
+	return out, err
 }
 
 func (w *InboxWorker) summary(ctx context.Context, db sqlRead, projectID string) (InboxSummary, error) {
@@ -2295,24 +2317,45 @@ func (w *InboxWorker) summary(ctx context.Context, db sqlRead, projectID string)
 		where += " AND project_id=?"
 		args = append(args, projectID)
 	}
-	err := db.QueryRowContext(ctx, `SELECT COUNT(*) FILTER(WHERE status='pending'),COUNT(*) FILTER(WHERE status='processing'),
-		COUNT(*) FILTER(WHERE status='succeeded'),COUNT(*) FILTER(WHERE status='failed' AND extract_result_unknown=0) FROM capture_work_messages m WHERE 1=1`+where, args...).
-		Scan(&out.Pending, &out.Processing, &out.Succeeded, &out.Failed)
-	if err != nil {
-		return out, err
-	}
 	var flushPending, flushProcessing, flushFailed int
-	err = db.QueryRowContext(ctx, `SELECT COUNT(*) FILTER(WHERE extract_target IN ('session','session_end') AND extract_work_phase IN ('queued','debouncing') AND extract_result_unknown=0),
-		COUNT(*) FILTER(WHERE extract_target IN ('session','session_end') AND extract_work_phase IN ('claimed','dispatched','engine_waiting','engine_started') AND extract_result_unknown=0),
+	work := &InboxWorkCounts{}
+	out.Work = work
+	// Keep the old counters for clients that consume the aggregate work totals.
+	// Derive the additional counters in the same pass and read snapshot.
+	err := db.QueryRowContext(ctx, `WITH work AS (
+		SELECT m.*,
+			extract_result_unknown=0 AND extract_work_phase IN ('claimed','dispatched','engine_waiting','engine_started') AS extracting,
+			extract_result_unknown=0 AND capture_phase='saved' AND (
+				extract_work_phase IN ('queued','debouncing') OR
+				(status IN ('pending','processing') AND extract_work_phase IN ('awaiting_capture','historical_unknown')
+				 AND delivery_purpose<>'tool_evidence')
+			) AS waiting_extract
+		FROM capture_work_messages m WHERE 1=1`+where+`
+	)
+	SELECT COUNT(*) FILTER(WHERE status='pending'),
+		COUNT(*) FILTER(WHERE status='processing'),
+		COUNT(*) FILTER(WHERE status='succeeded'),
+		COUNT(*) FILTER(WHERE status='failed' AND extract_result_unknown=0),
+		COUNT(*) FILTER(WHERE extract_target IN ('session','session_end') AND extract_work_phase IN ('queued','debouncing') AND extract_result_unknown=0),
+		COUNT(*) FILTER(WHERE extract_target IN ('session','session_end') AND extracting),
 		COUNT(*) FILTER(WHERE extract_work_phase='failed' AND status<>'failed' AND extract_result_unknown=0),
 		COUNT(*) FILTER(WHERE extract_result_unknown<>0),
 		COUNT(*) FILTER(WHERE extract_result_unknown<>0 AND extract_checked_at<>''),
-		COUNT(*) FILTER(WHERE extract_result_unknown<>0 AND extract_checked_at<>'' AND archive_state='available')
-		FROM capture_work_messages m WHERE 1=1`+where, args...).
-		Scan(&flushPending, &flushProcessing, &flushFailed, &out.ExtractionUnconfirmed, &out.ExtractionChecked, &out.ExtractionCheckedArchived)
+		COUNT(*) FILTER(WHERE extract_result_unknown<>0 AND extract_checked_at<>'' AND archive_state='available'),
+		COUNT(*) FILTER(WHERE status='pending' AND capture_phase<>'saved' AND extract_result_unknown=0 AND NOT extracting),
+		COUNT(*) FILTER(WHERE status='processing' AND capture_phase<>'saved' AND extract_result_unknown=0 AND NOT extracting),
+		COUNT(*) FILTER(WHERE waiting_extract),
+		COUNT(DISTINCT extract_batch_id) FILTER(WHERE extracting AND extract_batch_id<>''),
+		COUNT(*) FILTER(WHERE extracting AND extract_batch_id<>''),
+		COUNT(*) FILTER(WHERE extracting AND extract_batch_id='')
+	FROM work`, args...).Scan(&out.Pending, &out.Processing, &out.Succeeded, &out.Failed,
+		&flushPending, &flushProcessing, &flushFailed, &out.ExtractionUnconfirmed, &out.ExtractionChecked,
+		&out.ExtractionCheckedArchived, &work.CapturePending, &work.CaptureProcessing, &work.ExtractionPending,
+		&work.ExtractionBatches, &work.ExtractionRecords, &work.ExtractionUnbatched)
 	if err != nil {
 		return out, err
 	}
+	work.ExtractionUnknown = out.ExtractionUnconfirmed
 	out.Pending += flushPending
 	out.Processing += flushProcessing
 	out.Failed += flushFailed

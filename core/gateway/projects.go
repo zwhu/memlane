@@ -614,6 +614,29 @@ func (s *Server) projectACL(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, in)
 }
 
+func (s *Server) dismissProjectExtractionReminder(w http.ResponseWriter, r *http.Request) {
+	var request struct {
+		Fingerprint string `json:"fingerprint"`
+	}
+	if !decodeJSON(w, r, 1024, &request) {
+		return
+	}
+	ctx, id := r.Context(), r.PathValue("id")
+	if _, err := s.cfg.Store.GetProject(ctx, id); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	if err := s.cfg.Store.DismissExtractionReminder(ctx, id, request.Fingerprint); err != nil {
+		if errors.Is(err, domain.ErrConflict) {
+			writeError(w, http.StatusConflict, "extraction_reminder_changed", "refresh the extraction reminder")
+		} else {
+			writeDomainError(w, err)
+		}
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (s *Server) projectRetryHandler(action func(context.Context, string) ([]string, error), reportPartial bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")

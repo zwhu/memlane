@@ -266,6 +266,7 @@ func (s *Server) routes() http.Handler {
 	both("POST", "/projects/{id}/retry", s.projectRetryHandler(s.inbox.RetryFailed, false))
 	both("POST", "/projects/{id}/retry-failures", s.projectRetryHandler(s.inbox.retryKnownFailures, true))
 	both("POST", "/projects/{id}/reconcile-extractions", s.projectRetryHandler(s.inbox.reconcileUnknownExtractions, true))
+	both("POST", "/projects/{id}/dismiss-extraction-reminder", s.dismissProjectExtractionReminder)
 	both("GET", "/projects/{id}/code-activity", s.projectCodeActivity)
 	both("POST", "/projects/{id}/code-dataset", s.ensureProjectCodeDataset)
 	both("POST", "/projects/{id}/code-index", s.triggerProjectCodeIndex)

@@ -77,14 +77,15 @@ type MonitorBusinessSummary struct {
 }
 
 type MonitorInboxSummary struct {
-	Pending          int    `json:"pending"`
-	Processing       int    `json:"processing"`
-	Succeeded        int    `json:"succeeded,omitempty"`
-	Failed           int    `json:"failed"`
-	AwaitingPublish  int    `json:"awaiting_publish"`
-	PublishFailed    int    `json:"publish_failed"`
-	ExtractionPaused bool   `json:"extraction_paused"`
-	PauseReason      string `json:"pause_reason,omitempty"`
+	Work             *api.InboxWorkCounts `json:"work,omitempty"`
+	Pending          int                  `json:"pending"`
+	Processing       int                  `json:"processing"`
+	Succeeded        int                  `json:"succeeded,omitempty"`
+	Failed           int                  `json:"failed"`
+	AwaitingPublish  int                  `json:"awaiting_publish"`
+	PublishFailed    int                  `json:"publish_failed"`
+	ExtractionPaused bool                 `json:"extraction_paused"`
+	PauseReason      string               `json:"pause_reason,omitempty"`
 }
 
 type ServiceMonitorSnapshot struct {
@@ -131,6 +132,7 @@ func HasServiceMonitorEndpoint(cfg Config) bool {
 // DualStateSummary is the single source of truth for gateway vs. extraction
 // dual-state presentation shared by the main window and macOS menu bar flyout.
 type DualStateSummary struct {
+	Work             *api.InboxWorkCounts
 	GatewayHealthy   bool
 	EngineStarting   bool
 	ExtractionPaused bool
@@ -142,6 +144,28 @@ type DualStateSummary struct {
 
 // QueueCountsText describes capture and extraction work across both queue states.
 func (s DualStateSummary) QueueCountsText() string {
+	if work := s.Work; work != nil {
+		var parts []string
+		if work.ExtractionBatches > 0 {
+			parts = append(parts, fmt.Sprintf("%d 个提炼批次处理中（%d 条记录）", work.ExtractionBatches, work.ExtractionRecords))
+		}
+		if work.ExtractionUnbatched > 0 {
+			parts = append(parts, fmt.Sprintf("%d 条未分批提炼记录处理中", work.ExtractionUnbatched))
+		}
+		if work.ExtractionPending > 0 {
+			parts = append(parts, fmt.Sprintf("%d 条待提炼", work.ExtractionPending))
+		}
+		if work.CaptureProcessing > 0 {
+			parts = append(parts, fmt.Sprintf("%d 条正在投递", work.CaptureProcessing))
+		}
+		if work.CapturePending > 0 {
+			parts = append(parts, fmt.Sprintf("%d 条等待采集", work.CapturePending))
+		}
+		if work.ExtractionUnknown > 0 {
+			parts = append(parts, fmt.Sprintf("%d 条提炼结果待确认", work.ExtractionUnknown))
+		}
+		return strings.Join(parts, "，")
+	}
 	if s.Pending == 0 && s.Processing == 0 {
 		return ""
 	}
@@ -252,6 +276,7 @@ func (a *Controller) DualStateSummary() DualStateSummary {
 		(m.State == "" && snap != nil && (snap.State == "starting" || snap.EnginePhase == "starting")))
 
 	var pending, processing int
+	var work *api.InboxWorkCounts
 	var startupErr, snapLastErr, pauseReason, statusSummary string
 	hasInbox := false
 	inboxPaused := false
@@ -261,6 +286,7 @@ func (a *Controller) DualStateSummary() DualStateSummary {
 		statusSummary = strings.TrimSpace(snap.StatusSummary)
 		if snap.Inbox != nil {
 			hasInbox = true
+			work = snap.Inbox.Work
 			pending = max(0, snap.Inbox.Pending)
 			processing = max(0, snap.Inbox.Processing)
 			inboxPaused = snap.Inbox.ExtractionPaused
@@ -282,6 +308,7 @@ func (a *Controller) DualStateSummary() DualStateSummary {
 		reason = humanDualStateReason(startupErr, statusSummary, snapLastErr, strings.TrimSpace(m.LastError), pauseReason)
 	}
 	summary := DualStateSummary{
+		Work:             work,
 		GatewayHealthy:   gatewayHealthy,
 		EngineStarting:   engineStarting,
 		ExtractionPaused: extractionPaused,
