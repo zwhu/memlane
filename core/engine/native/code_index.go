@@ -131,7 +131,8 @@ func (e *Engine) RevokeCodePaths(ctx context.Context, datasetID string, excluded
 		return err
 	}
 	defer end()
-	return e.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
+	revived := false
+	err = e.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
 		if err := requireDataset(ctx, tx, ds); err != nil {
 			if errors.Is(err, engine.ErrDatasetNotProvisioned) {
 				return nil
@@ -168,15 +169,20 @@ func (e *Engine) RevokeCodePaths(ctx context.Context, datasetID string, excluded
 				if !isExcludedFilePath(path, root.path, rootInfo, exclusions) {
 					continue
 				}
-				entities, _, err := e.revokeIndexedFileTx(ctx, tx, ds, doc.id, stamp)
+				revoked, err := e.revokeIndexedFileTx(ctx, tx, ds, doc.id, stamp)
 				if err != nil {
 					return err
 				}
-				affected = append(affected, entities...)
+				affected = append(affected, revoked.affected...)
+				revived = revived || revoked.revived
 			}
 		}
 		return pruneOrphanEntitiesTx(ctx, tx, ds, affected)
 	})
+	if err == nil && e.embedder != nil && revived {
+		e.scheduleBackfill(ds)
+	}
+	return err
 }
 
 func (e *Engine) IndexCode(ctx context.Context, req engine.CodeIndexRequest) (engine.CodeIndexResult, error) {
@@ -261,7 +267,7 @@ func (e *Engine) IndexCode(ctx context.Context, req engine.CodeIndexRequest) (en
 		phase = FileScanPartialError
 	}
 	base := scan
-	inserted := false
+	inserted, revived := false, false
 	for attempt := 0; ; attempt++ {
 		bindingErr := workCtx.Err()
 		if bindingErr == nil {
@@ -295,7 +301,7 @@ func (e *Engine) IndexCode(ctx context.Context, req engine.CodeIndexRequest) (en
 			if err := verifyScanRoot(path, opened); err != nil {
 				return err
 			}
-			if err := e.commitCodeScan(workCtx, tx, walk.files, walk.exclusions, canonical, opened, phase, &scan, &inserted, &pending); err != nil {
+			if err := e.commitCodeScan(workCtx, tx, walk.files, walk.exclusions, canonical, opened, phase, &scan, &inserted, &revived, &pending); err != nil {
 				return err
 			}
 			if err := verifyScanRoot(path, opened); err != nil {
@@ -308,7 +314,7 @@ func (e *Engine) IndexCode(ctx context.Context, req engine.CodeIndexRequest) (en
 		if !errors.Is(err, errCodeScanNeedsPrepare) || attempt != 0 || workCtx.Err() != nil {
 			break
 		}
-		scan, inserted = base, false
+		scan, inserted, revived = base, false, false
 		for _, item := range pending {
 			if workCtx.Err() != nil {
 				return cancelled()
@@ -328,7 +334,7 @@ func (e *Engine) IndexCode(ctx context.Context, req engine.CodeIndexRequest) (en
 			return result, errors.Join(err, finish(FileScanPartialError))
 		}
 	}
-	if e.embedder != nil && inserted {
+	if e.embedder != nil && (inserted || revived) {
 		e.scheduleBackfill(ds)
 	}
 	if phase == FileScanCompleted {
@@ -393,7 +399,7 @@ func (f *scannedFile) prepareCode(full bool) {
 	}
 }
 
-func (e *Engine) commitCodeScan(ctx context.Context, tx *sql.Tx, files []scannedFile, exclusions []scanExclusion, canonicalRoot string, rootInfo os.FileInfo, phase FileScanPhase, scan *engine.FileSyncResult, inserted *bool, pending *[]codeFilePreparation) error {
+func (e *Engine) commitCodeScan(ctx context.Context, tx *sql.Tx, files []scannedFile, exclusions []scanExclusion, canonicalRoot string, rootInfo os.FileInfo, phase FileScanPhase, scan *engine.FileSyncResult, inserted, revived *bool, pending *[]codeFilePreparation) error {
 	ds := scan.DatasetID
 	existing, err := activeIndexedFiles(ctx, tx, ds, scan.RootID, "code")
 	if err != nil {
@@ -435,7 +441,7 @@ func (e *Engine) commitCodeScan(ctx context.Context, tx *sql.Tx, files []scanned
 		if renamed, ok := renames[f.path]; ok {
 			old = renamed
 		}
-		err := e.commitCodeFile(ctx, tx, f, old, stamp, scan, inserted, &affected)
+		err := e.commitCodeFile(ctx, tx, f, old, stamp, scan, inserted, revived, &affected)
 		if errors.Is(err, errCodeScanNeedsPrepare) {
 			full := old.id == "" || old.path != f.path || old.hash != f.hash
 			*pending = append(*pending, codeFilePreparation{index: index, full: full})
@@ -447,17 +453,18 @@ func (e *Engine) commitCodeScan(ctx context.Context, tx *sql.Tx, files []scanned
 		return errCodeScanNeedsPrepare
 	}
 	for _, path := range slices.Sorted(maps.Keys(missing)) {
-		entities, _, err := e.revokeIndexedFileTx(ctx, tx, ds, missing[path].id, stamp)
+		revoked, err := e.revokeIndexedFileTx(ctx, tx, ds, missing[path].id, stamp)
 		if err != nil {
 			return err
 		}
-		affected = append(affected, entities...)
+		affected = append(affected, revoked.affected...)
+		*revived = *revived || revoked.revived
 		scan.DeletedCount++
 	}
 	return pruneOrphanEntitiesTx(ctx, tx, ds, affected)
 }
 
-func (e *Engine) commitCodeFile(ctx context.Context, tx *sql.Tx, f scannedFile, old indexedFile, stamp string, scan *engine.FileSyncResult, inserted *bool, affected *[]string) error {
+func (e *Engine) commitCodeFile(ctx context.Context, tx *sql.Tx, f scannedFile, old indexedFile, stamp string, scan *engine.FileSyncResult, inserted, revived *bool, affected *[]string) error {
 	ds, id := scan.DatasetID, old.id
 	mtime, date := f.mtime.UnixNano(), f.mtime.In(e.location).Format(time.DateOnly)
 	if id != "" && old.path == f.path && old.hash == f.hash {
@@ -505,6 +512,7 @@ func (e *Engine) commitCodeFile(ctx context.Context, tx *sql.Tx, f scannedFile, 
 			return err
 		}
 		*affected = append(*affected, revoked.affected...)
+		*revived = *revived || revoked.revived
 		metaUpdate := "?"
 		if renamed {
 			metaUpdate = `json_patch(` + graphMetadata + `,?)`

@@ -191,6 +191,7 @@ func prepareSQLiteFiles(ctx context.Context, dirFD int, path, dsn string) (_ uni
 	// Validate the paths before SQLite opens them. Reject unsupported databases
 	// before preparing sidecars or allowing the writer to switch to WAL.
 	var existing unix.Stat_t
+	var hasWAL, hasSHM bool
 	for _, suffix := range []string{"", "-wal", "-shm"} {
 		var st unix.Stat_t
 		err := unix.Fstatat(dirFD, base+suffix, &st, unix.AT_SYMLINK_NOFOLLOW)
@@ -204,15 +205,20 @@ func prepareSQLiteFiles(ctx context.Context, dirFD int, path, dsn string) (_ uni
 		case unix.S_IFLNK:
 			return unix.Stat_t{}, 0, fmt.Errorf("open SQLite file %q: %w", path+suffix, unix.ELOOP)
 		case unix.S_IFREG:
-			if suffix == "" {
+			switch suffix {
+			case "":
 				existing = st
+			case "-wal":
+				hasWAL = true
+			case "-shm":
+				hasSHM = true
 			}
 		default:
 			return unix.Stat_t{}, 0, fmt.Errorf("SQLite entry %q must be a regular file", path+suffix)
 		}
 	}
 	if existing.Mode != 0 {
-		version, err = inspectSQLiteSchema(ctx, dsn)
+		version, err = inspectSQLiteSchema(ctx, dsn, !hasWAL && !hasSHM)
 		if err != nil {
 			return unix.Stat_t{}, 0, err
 		}

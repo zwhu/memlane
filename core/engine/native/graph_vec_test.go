@@ -214,11 +214,16 @@ func assertNoLexicalGraphSeeds(t *testing.T, e *Engine, ds, query string) {
 		if err != nil {
 			return err
 		}
-		matches, err := graphFTSMatches(t.Context(), tx, ds, compiled)
-		if err == nil && len(aliases)+len(matches) != 0 {
-			t.Errorf("%q has lexical graph matches: aliases=%+v FTS=%+v", query, aliases, matches)
+		for _, match := range []string{compiled.Match, compiled.FallbackMatch} {
+			seeds, edges, err := graphFTSMatchSeeds(t.Context(), tx, ds, match, false, nil, nil, 10)
+			if err != nil {
+				return err
+			}
+			if len(aliases)+len(seeds)+len(edges) != 0 {
+				t.Errorf("%q has lexical graph matches: aliases=%+v FTS=%+v edges=%+v", query, aliases, seeds, edges)
+			}
 		}
-		return err
+		return nil
 	})
 }
 
@@ -414,11 +419,15 @@ func TestGraphFTSPreferredEdgeWithoutEmbedder(t *testing.T) {
 	}
 	read(t, e, func(tx *sql.Tx) error {
 		filter := &recallScope{graphSourceOnly: true}
-		seeds, preferred, err := graphFTSSeeds(t.Context(), tx, ds, CompileFTSQuery(query), true, filter)
+		seeds, edges, err := graphFTSMatchSeeds(t.Context(), tx, ds, CompileFTSQuery(query).Match, true, filter, nil, 10)
 		if err != nil {
 			return err
 		}
-		docs, err := graphSearchWithPreferred(t.Context(), tx, ds, seeds, preferred, &engine.GraphSearchContext{}, filter)
+		seen := make(map[string]bool, len(seeds))
+		for _, seed := range seeds {
+			seen[seed.ID] = true
+		}
+		docs, err := graphSearchWithPreferred(t.Context(), tx, ds, seeds, reachableGraphEdgeIDs(edges, seen), &engine.GraphSearchContext{}, filter)
 		if err == nil && !slices.Contains(docs, doc.DocumentID) {
 			t.Errorf("graph expansion lost the source document after chunk deletion: %v", docs)
 		}
@@ -752,10 +761,11 @@ func TestGraphVectorBackfillFailureAndRetry(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var fail atomic.Bool
+			var calls atomic.Int64
 			embed := graphTestEmbedder("failure", 4, func(string) int { return 0 })
 			encode := embed.call
 			embed.call = func(texts []string) ([][]float32, error) {
-				if fail.Load() && len(texts) == 3 {
+				if calls.Add(1) > 1 && fail.Load() {
 					return nil, tc.cause
 				}
 				return encode(texts)
@@ -767,8 +777,12 @@ func TestGraphVectorBackfillFailureAndRetry(t *testing.T) {
 			e.embedder = embed
 			fail.Store(true)
 			expectError(t, e.BackfillDatasetEmbeddings(t.Context(), ds, 64), tc.cause)
+			if tc.name == "offline" && calls.Load() != 2 {
+				t.Fatalf("unavailable provider received %d calls, want one chunk and one graph batch", calls.Load())
+			}
 			reader := e.store.Reader()
 			assertMigrationValue(t, reader, "SELECT count(*) FROM graph_vectors WHERE vector_state='"+tc.state+"' AND vector_error<>''", 3)
+			assertMigrationValue(t, reader, "SELECT count(*) FROM graph_vectors WHERE embed_space_id IS NULL AND embed_content_hash=''", 3)
 			assertMigrationValue(t, reader, "SELECT embed_backfill_state FROM datasets", tc.datasetState)
 			assertMigrationValue(t, reader, "SELECT embed_last_error FROM datasets", tc.cause.Error())
 			assertMigrationValue(t, reader, "SELECT count(*) FROM sqlite_schema WHERE name='graph_vec_4'", 0)

@@ -12,6 +12,7 @@ import (
 
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/engine"
+	"github.com/zwhu/memlane/core/gateway/recall"
 )
 
 type expandedRecallEngine struct {
@@ -141,6 +142,26 @@ func TestHTTPRecallRejectsInvalidExpandedQueries(t *testing.T) {
 	}
 	if len(eng.queries) != 0 || countRows(t, store, "recall_events") != 0 {
 		t.Fatalf("invalid queries reached search or audit: %v", eng.queries)
+	}
+}
+
+func TestHTTPRecallRejectsOversizedExpandedQueries(t *testing.T) {
+	s, store, eng := newExpandedRecallServer(t)
+	for _, tc := range []struct{ name, query string }{
+		{"513 CJK runes", strings.Repeat("包", recall.MaxExpandedQueryRunes+1)},
+		{"512 KiB ASCII", strings.Repeat("a", 512<<10)},
+		{"512 KiB whitespace", strings.Repeat(" ", 512<<10)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, project := range []string{"p", "unknown"} {
+				body := fmt.Sprintf(`{"project_id":%q,"query":"manager","queries":[%q]}`, project, tc.query)
+				w := request(t, s, http.MethodPost, "/recall", body, map[string]string{"X-Api-Key": testAgent}, http.StatusBadRequest)
+				requireCode(t, w, "invalid_recall")
+			}
+		})
+	}
+	if len(eng.queries) != 0 || countRows(t, store, "recall_events") != 0 {
+		t.Fatalf("oversized queries reached search or audit: %d searches", len(eng.queries))
 	}
 }
 

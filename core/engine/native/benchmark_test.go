@@ -768,7 +768,7 @@ func scaleStageBreakdown(t *testing.T, db *scaleDB) [len(scaleStages)]scaleLaten
 			}
 			hits := make(map[[2]string]searchCandidate)
 			start = time.Now()
-			err = scoreCandidates(ctx, tx, scaleDataset, lexical, neighbors, true, hits)
+			err = scoreCandidates(ctx, tx, scaleDataset, lexical, neighbors, len(lexical), true, hits)
 			recordSQL(4, start)
 			if err != nil {
 				return err

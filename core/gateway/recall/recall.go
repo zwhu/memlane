@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/zwhu/memlane/core/domain"
@@ -269,7 +270,10 @@ type scopedGraphPart struct {
 
 const maxConcurrentScopeSearches = 4
 
-const MaxExpandedQueries = 4
+const (
+	MaxExpandedQueries    = 4
+	MaxExpandedQueryRunes = 512
+)
 
 func ParseExpandedQueries(primary string, raw json.RawMessage) ([]string, error) {
 	raw = bytes.TrimSpace(raw)
@@ -302,6 +306,9 @@ func NormalizeExpandedQueries(primary string, queries []string) ([]string, error
 	}
 	var expanded []string
 	for _, query := range queries {
+		if utf8.RuneCountInString(query) > MaxExpandedQueryRunes {
+			return nil, domain.ErrInvalidArgument
+		}
 		query = strings.TrimSpace(query)
 		key := strings.ToLower(query)
 		if query != "" && !seen[key] {
@@ -375,7 +382,16 @@ func searchQueries(ctx context.Context, opts SearchOptions, queries []string, li
 		outcomes[qIdx] = row
 		for scopeIdx, scope := range opts.Scopes {
 			wg.Go(func() {
-				sem <- struct{}{}
+				if err := ctx.Err(); err != nil {
+					row[scopeIdx] = scopeOutcome{scope: scope, err: err}
+					return
+				}
+				select {
+				case <-ctx.Done():
+					row[scopeIdx] = scopeOutcome{scope: scope, err: ctx.Err()}
+					return
+				case sem <- struct{}{}:
+				}
 				defer func() { <-sem }()
 
 				req := engine.SearchRequest{
@@ -388,6 +404,10 @@ func searchQueries(ctx context.Context, opts SearchOptions, queries []string, li
 				if qIdx == 0 && scopeIdx == sessionCtxIdx {
 					req.Filters.SessionID = opts.SessionID
 					req.Filters.IncludeSessionContext = true
+				}
+				if err := ctx.Err(); err != nil {
+					row[scopeIdx] = scopeOutcome{scope: scope, err: err}
+					return
 				}
 				res, err := opts.Engine.Search(ctx, req)
 				if err == nil && ctx.Err() != nil {
@@ -488,7 +508,7 @@ func mergeSingleQuery(opts SearchOptions, outcomes []scopeOutcome, limit int) (S
 	slices.SortStableFunc(commonHits, compareSearchHits)
 
 	mergedHits := mergeHitsWithQuota(primaryHits, commonHits, limit)
-	mergedGC, degraded := mergeGraphContexts(graphParts, authorizedSet, limit, false)
+	mergedGC, degraded := mergeGraphContexts(graphParts, authorizedSet, limit, false, nil)
 
 	return SearchOutput{
 		Hits:             mergedHits,
@@ -577,7 +597,20 @@ func mergeExpandedQueries(opts SearchOptions, outcomes [][]scopeOutcome, limit i
 		return SearchOutput{}, firstCommonEr
 	}
 	output.Hits = mergeHitsWithQuota(rankedFusedHits(primary), rankedFusedHits(common), limit)
-	output.GraphContext, output.DegradedToChunks = mergeGraphContexts(graphParts, authorized, limit, true)
+	var codeFileRanks map[[2]string]int
+	if opts.Mode == engine.SearchModeCode {
+		codeFileRanks = make(map[[2]string]int, len(output.Hits))
+		for i, hit := range output.Hits {
+			sourcePath, _ := hit.Metadata["source_path"].(string)
+			if sourcePath = strings.TrimSpace(sourcePath); sourcePath != "" {
+				key := [2]string{hit.DatasetID, sourcePath}
+				if _, ranked := codeFileRanks[key]; !ranked {
+					codeFileRanks[key] = i
+				}
+			}
+		}
+	}
+	output.GraphContext, output.DegradedToChunks = mergeGraphContexts(graphParts, authorized, limit, true, codeFileRanks)
 	output.Partial = len(output.ScopeErrors) > 0
 	return output, nil
 }
@@ -681,7 +714,7 @@ func mergeHitsWithQuota(primaryHits, commonHits []engine.SearchHit, limit int) [
 	return out
 }
 
-func mergeGraphContexts(parts []scopedGraphPart, authorized map[string]bool, limit int, mergeEntities bool) (*engine.GraphSearchContext, bool) {
+func mergeGraphContexts(parts []scopedGraphPart, authorized map[string]bool, limit int, mergeEntities bool, codeFileRanks map[[2]string]int) (*engine.GraphSearchContext, bool) {
 	if len(parts) == 0 {
 		return nil, false
 	}
@@ -761,6 +794,11 @@ func mergeGraphContexts(parts []scopedGraphPart, authorized map[string]bool, lim
 			if cf.DatasetID != part.datasetID || !authorized[cf.DatasetID] || name == "" {
 				continue
 			}
+			if codeFileRanks != nil {
+				if _, ranked := codeFileRanks[[2]string{cf.DatasetID, strings.TrimSpace(cf.File)}]; !ranked {
+					continue
+				}
+			}
 			key := cf.DatasetID + "\x00" + name + "\x00" + cf.File + "\x00" + strconv.Itoa(cf.Line)
 			if seenCodeFacts[key] {
 				continue
@@ -779,6 +817,12 @@ func mergeGraphContexts(parts []scopedGraphPart, authorized map[string]bool, lim
 		}
 	}
 
+	if codeFileRanks != nil {
+		slices.SortStableFunc(codeFacts, func(a, b engine.CodeSearchFact) int {
+			return cmp.Compare(codeFileRanks[[2]string{a.DatasetID, strings.TrimSpace(a.File)}],
+				codeFileRanks[[2]string{b.DatasetID, strings.TrimSpace(b.File)}])
+		})
+	}
 	if limit > 0 && len(codeFacts) > limit {
 		codeFacts = codeFacts[:limit]
 	}

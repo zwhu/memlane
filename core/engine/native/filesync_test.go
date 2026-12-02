@@ -482,7 +482,7 @@ func TestFileSyncRejectsReadRace(t *testing.T) {
 			}
 			out.Phase = string(FileScanPartialError)
 			write(t, e, func(tx *sql.Tx) error {
-				return e.commitFileScan(t.Context(), tx, walk.files, nil, req.CanonicalPath, nil, &out, new(bool))
+				return e.commitFileScan(t.Context(), tx, walk.files, nil, req.CanonicalPath, nil, &out, new(bool), new(bool))
 			})
 			if entries := listScannedFiles(t, e, req); len(entries) != 1 || entries[0].SourcePath != "old.txt" || out.DeletedCount != 0 {
 				t.Fatal(out, entries)

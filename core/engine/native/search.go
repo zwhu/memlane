@@ -29,6 +29,8 @@ const recallNodeSets = ` AND EXISTS(SELECT 1 FROM json_each(?) requested WHERE r
 type recallScope struct {
 	where              string
 	args               []any
+	docWhere           string
+	docArgs            []any
 	hasOptionalFilters bool
 	exactKind          string
 	excludeCode        bool
@@ -44,8 +46,17 @@ func recallSessionFilter(filters engine.SearchFilters) string {
 
 func makeRecallScope(scope engine.Scope, filters engine.SearchFilters, mode engine.SearchMode) recallScope {
 	filter := recallScope{
-		where: "chunks.dataset_id=? AND (d.lifecycle_state='active' OR r.kind='qa')",
-		args:  []any{scope.DatasetID},
+		where:    "chunks.dataset_id=? AND (d.lifecycle_state='active' OR r.kind='qa')",
+		args:     []any{scope.DatasetID},
+		docWhere: "d.dataset_id=? AND d.lifecycle_state='active'",
+		docArgs:  []any{scope.DatasetID},
+	}
+	addKind := func(predicate string, value any) {
+		filter.where += " AND chunks.kind" + predicate
+		filter.args = append(filter.args, value)
+		filter.docWhere += " AND d.kind" + predicate
+		filter.docArgs = append(filter.docArgs, value)
+		filter.hasOptionalFilters = true
 	}
 	if scope.UserID != "" {
 		filter.where += " AND (r.id IS NULL OR r.user_id=?)"
@@ -55,27 +66,34 @@ func makeRecallScope(scope engine.Scope, filters engine.SearchFilters, mode engi
 	if session := recallSessionFilter(filters); session != "" {
 		filter.where += " AND coalesce(d.session_id,r.session_id)=?"
 		filter.args = append(filter.args, session)
+		filter.docWhere += " AND d.session_id=?"
+		filter.docArgs = append(filter.docArgs, session)
 		filter.hasOptionalFilters = true
 	}
 	kinds := recallKinds(filters.Kind, mode)
 	switch {
 	case len(kinds) == 1:
-		filter.where += " AND chunks.kind=?"
-		filter.args = append(filter.args, kinds[0])
-		filter.hasOptionalFilters = true
+		addKind("=?", kinds[0])
 		filter.exactKind = kinds[0]
 	case len(kinds) > 1:
-		filter.where += " AND chunks.kind IN (SELECT value FROM json_each(?))"
-		filter.args = append(filter.args, jsonList(kinds))
-		filter.hasOptionalFilters = true
+		addKind(" IN (SELECT value FROM json_each(?))", jsonList(kinds))
 	case mode == engine.SearchModeCode:
 		filter.where += " AND 0"
+		filter.docWhere += " AND 0"
 		filter.hasOptionalFilters = true
 	}
 	if len(filters.NodeSets) > 0 {
 		filter.where += recallNodeSets
 		filter.args = append(filter.args, jsonList(filters.NodeSets))
+		filter.docWhere += strings.ReplaceAll(recallNodeSets, "coalesce(d.metadata_json,r.payload_json)", "d.metadata_json")
+		filter.docArgs = append(filter.docArgs, jsonList(filters.NodeSets))
 		filter.hasOptionalFilters = true
+	}
+	if mode != engine.SearchModeCode {
+		filter.where += " AND chunks.kind<>'code'"
+		filter.docWhere += " AND d.kind<>'code'"
+		filter.hasOptionalFilters = true
+		filter.excludeCode = true
 	}
 	return filter
 }
@@ -109,6 +127,7 @@ func recallKinds(raw string, mode engine.SearchMode) []string {
 type searchCandidate struct {
 	hit     engine.SearchHit
 	updated string
+	direct  bool
 }
 
 func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.SearchResult, error) {
@@ -207,16 +226,6 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 		}
 		scopes = append(scopes, scopedRecall{scope: scope, space: expected.ID, vector: query})
 	}
-	allowCode := mode == engine.SearchModeCode
-	scopeFilter := func(scope engine.Scope) recallScope {
-		filter := makeRecallScope(scope, req.Filters, mode)
-		if !allowCode {
-			filter.where += " AND chunks.kind<>'code'"
-			filter.hasOptionalFilters = true
-			filter.excludeCode = true
-		}
-		return filter
-	}
 	graphFiltered := req.Filters.Kind != "" || len(req.Filters.NodeSets) > 0 || recallSessionFilter(req.Filters) != ""
 	selectedSeeds := 0
 	queryGraph := func(tx *sql.Tx, part *scopedRecall, chunksFilter recallScope, query []float32, lexical []int64) ([]string, error) {
@@ -224,19 +233,21 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 		if compiled.Match == "" || selectedSeeds >= 10 {
 			return nil, nil
 		}
-		seeds, err := aliasSeeds(ctx, tx, scope.DatasetID, req.Query, compiled, chunksFilter.excludeCode)
-		if err != nil {
-			return nil, err
-		}
-		seeds = seeds[:min(len(seeds), 10-selectedSeeds)]
 		var filter *recallScope
 		switch {
 		case graphFiltered:
 			filter = &chunksFilter
 		case chunksFilter.excludeCode:
-			filter = &recallScope{graphSourceOnly: true}
+			filter = &recallScope{graphSourceOnly: true, excludeCode: true}
 		}
-		var preferred []string
+		ds := scope.DatasetID
+		seeds, err := scopedAliasSeeds(ctx, tx, ds, req.Query, compiled, chunksFilter.excludeCode, filter)
+		if err != nil {
+			return nil, err
+		}
+		maxSeeds := 10 - selectedSeeds
+		seeds = seeds[:min(len(seeds), maxSeeds)]
+		var matchedEdges []semanticEdge
 		aliasCount := len(seeds)
 		seen := make(map[string]bool, aliasCount)
 		for _, seed := range seeds {
@@ -244,7 +255,7 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 		}
 		appendSeeds := func(matches []aliasSeed) {
 			for _, seed := range matches {
-				if selectedSeeds+len(seeds) >= 10 {
+				if len(seeds) >= maxSeeds {
 					break
 				}
 				if !seen[seed.ID] {
@@ -253,31 +264,40 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 				}
 			}
 		}
-		textSeeds, edges, err := graphFTSSeeds(ctx, tx, scope.DatasetID, compiled, chunksFilter.excludeCode, filter)
-		if err != nil {
+		appendFTS := func(match string) error {
+			textSeeds, edges, err := graphFTSMatchSeeds(ctx, tx, ds, match, chunksFilter.excludeCode, filter, seen, maxSeeds-len(seeds))
+			appendSeeds(textSeeds)
+			matchedEdges = append(matchedEdges, edges...)
+			return err
+		}
+		if err := appendFTS(compiled.Match); err != nil {
 			return nil, err
 		}
-		appendSeeds(textSeeds)
-		preferred = append(preferred, edges...)
 		if len(query) > 0 && part.space != "" {
-			semantic, edges, err := graphVectorSeeds(ctx, tx, scope.DatasetID, part.space, query, chunksFilter.excludeCode, filter)
+			semantic, edges, err := graphVectorSeeds(ctx, tx, ds, part.space, query, chunksFilter.excludeCode, filter, seen, maxSeeds-len(seeds))
 			if err != nil {
 				return nil, err
 			}
 			appendSeeds(semantic)
-			preferred = append(preferred, edges...)
+			matchedEdges = append(matchedEdges, edges...)
 		}
 		var hasDocSeeds bool
-		if mode == engine.SearchModeHybrid && len(lexical) > 0 && selectedSeeds+len(seeds) < 10 {
-			docSeeds, err := lexicalDocGraphSeeds(ctx, tx, scope.DatasetID, lexical, chunksFilter.excludeCode, filter)
+		if mode == engine.SearchModeHybrid && len(lexical) > 0 && len(seeds) < maxSeeds {
+			docSeeds, err := lexicalDocGraphSeeds(ctx, tx, ds, lexical, chunksFilter.excludeCode, filter)
 			if err != nil {
 				return nil, err
 			}
 			hasDocSeeds = len(docSeeds) > 0
 			appendSeeds(docSeeds)
 		}
+		if len(seeds) == 0 && compiled.FallbackMatch != "" {
+			if err := appendFTS(compiled.FallbackMatch); err != nil {
+				return nil, err
+			}
+		}
+		preferred := reachableGraphEdgeIDs(matchedEdges, seen)
 		selectedSeeds += len(seeds)
-		docs, err := graphSearchWithPreferred(ctx, tx, scope.DatasetID, seeds, uniqueStrings(preferred), out.GraphContext, filter)
+		docs, err := graphSearchWithPreferred(ctx, tx, ds, seeds, preferred, out.GraphContext, filter)
 		if mode == engine.SearchModeHybrid && aliasCount == len(seeds) && len(preferred) == 0 && !hasDocSeeds {
 			return nil, err
 		}
@@ -320,7 +340,7 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 			if err != nil {
 				return err
 			}
-			filter := scopeFilter(scope)
+			filter := makeRecallScope(scope, req.Filters, mode)
 			var lexical, neighbors []int64
 			if compiled.Match != "" {
 				lexical, err = ftsCandidates(ctx, tx, compiled, filter, size)
@@ -335,6 +355,7 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 					return err
 				}
 			}
+			directLexicalCount := len(lexical)
 			if mode == engine.SearchModeGraph || (mode == engine.SearchModeHybrid && len(scopes) == 1) {
 				support, err := queryGraph(tx, part, filter, query, lexical)
 				if err != nil {
@@ -354,7 +375,10 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 			} else if mode == engine.SearchModeHybrid {
 				part.lexical, part.neighbors = lexical, neighbors
 			}
-			if err := scoreCandidates(ctx, tx, scope.DatasetID, lexical, neighbors, hybrid, part.hits); err != nil {
+			if mode != engine.SearchModeHybrid {
+				directLexicalCount = len(lexical)
+			}
+			if err := scoreCandidates(ctx, tx, scope.DatasetID, lexical, neighbors, directLexicalCount, hybrid, part.hits); err != nil {
 				return err
 			}
 			if len(scopes) == 1 {
@@ -393,7 +417,7 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 					if err != nil {
 						return err
 					}
-					filter := scopeFilter(part.scope)
+					filter := makeRecallScope(part.scope, req.Filters, mode)
 					docs, err := queryGraph(tx, part, filter, query, part.lexical)
 					if err != nil {
 						return err
@@ -410,7 +434,7 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 							if len(query) == 0 {
 								neighbors = nil
 							}
-							if err := scoreCandidates(ctx, tx, part.scope.DatasetID, lexical, neighbors, len(query) > 0, part.hits); err != nil {
+							if err := scoreCandidates(ctx, tx, part.scope.DatasetID, lexical, neighbors, len(part.lexical), len(query) > 0, part.hits); err != nil {
 								return err
 							}
 						}
@@ -617,13 +641,17 @@ func supportingChunks(ctx context.Context, tx *sql.Tx, scope recallScope, docs [
 }
 
 func lexicalDocGraphEdgesSQL() string {
+	return scopedLexicalDocGraphEdgesSQL("")
+}
+
+func scopedLexicalDocGraphEdgesSQL(docFilter string) string {
 	// Start with the bounded list of lexical matches and look up chunks by row ID.
 	return `WITH docs AS MATERIALIZED (
  SELECT c.document_id,d.content_hash,MIN(r.key) AS pos
  FROM json_each(?1) r
  CROSS JOIN chunks c ON c.id=r.value
  CROSS JOIN documents d ON d.dataset_id=c.dataset_id AND d.id=c.document_id
- WHERE c.dataset_id=?2 AND c.document_id IS NOT NULL AND ` + activeNonCodeGraphSource + `
+ WHERE c.dataset_id=?2 AND c.document_id IS NOT NULL AND ` + activeNonCodeGraphSource + docFilter + `
  GROUP BY c.document_id ORDER BY pos LIMIT 5
  )
  SELECT g.id,g.src_id,g.dst_id FROM docs
@@ -635,37 +663,37 @@ func lexicalDocGraphEdgesSQL() string {
 }
 
 func lexicalDocGraphSeeds(ctx context.Context, tx *sql.Tx, ds string, lexical []int64, excludeCode bool, filter *recallScope) ([]aliasSeed, error) {
-	rows, err := tx.QueryContext(ctx, lexicalDocGraphEdgesSQL(), jsonList(lexical[:min(len(lexical), 32)]), ds)
+	if len(lexical) == 0 {
+		return nil, nil
+	}
+	docFilter, docArgs := graphDocumentFilter(filter)
+	rows, err := tx.QueryContext(ctx, scopedLexicalDocGraphEdgesSQL(docFilter), append([]any{jsonList(lexical), ds}, docArgs...)...)
 	if err != nil {
 		return nil, err
 	}
-	type endpoints struct{ id, source, target string }
-	edges, err := collectRows(rows, func(rows *sql.Rows) (endpoints, error) {
-		var edge endpoints
-		err := rows.Scan(&edge.id, &edge.source, &edge.target)
+	edges, err := collectRows(rows, func(rows *sql.Rows) (semanticEdge, error) {
+		var edge semanticEdge
+		err := rows.Scan(&edge.ID, &edge.Source, &edge.Target)
 		return edge, err
 	})
 	if err != nil || len(edges) == 0 {
 		return nil, err
 	}
-	var docs map[string][]string
-	if filter != nil && !filter.graphSourceOnly {
-		ids := make([]string, 0, len(edges))
-		for _, edge := range edges {
-			ids = append(ids, edge.id)
-		}
-		docs, err = edgeActiveDocIDs(ctx, tx, ds, ids, filter)
-		if err != nil {
-			return nil, err
-		}
-	}
 	entityIDs := make([]string, 0, 2*len(edges))
 	for _, edge := range edges {
-		if docs == nil || len(docs[edge.id]) > 0 {
-			entityIDs = append(entityIDs, edge.source, edge.target)
+		entityIDs = append(entityIDs, edge.Source, edge.Target)
+	}
+	return orderedGraphEntitySeeds(ctx, tx, ds, entityIDs, excludeCode, filter)
+}
+
+func reachableGraphEdgeIDs(edges []semanticEdge, seen map[string]bool) []string {
+	var ids []string
+	for _, edge := range edges {
+		if seen[edge.Source] || seen[edge.Target] {
+			ids = append(ids, edge.ID)
 		}
 	}
-	return orderedGraphEntitySeeds(ctx, tx, ds, entityIDs, excludeCode)
+	return uniqueStrings(ids)
 }
 
 func uniqueIDs(ids []int64) []int64 {
@@ -683,6 +711,9 @@ func betterCandidate(a, b searchCandidate) bool {
 	if a.hit.Score != b.hit.Score {
 		return a.hit.Score < b.hit.Score
 	}
+	if a.direct != b.direct {
+		return a.direct
+	}
 	if a.updated != b.updated {
 		return a.updated > b.updated
 	}
@@ -692,11 +723,12 @@ func betterCandidate(a, b searchCandidate) bool {
 	return a.hit.DatasetID < b.hit.DatasetID
 }
 
-func scoreCandidates(ctx context.Context, tx *sql.Tx, ds string, lexical, neighbors []int64, hybrid bool, out map[[2]string]searchCandidate) error {
+func scoreCandidates(ctx context.Context, tx *sql.Tx, ds string, lexical, neighbors []int64, directLexicalCount int, hybrid bool, out map[[2]string]searchCandidate) error {
 	if len(lexical)+len(neighbors) == 0 {
 		return nil
 	}
 	weights := map[int64]float64{}
+	direct := make(map[int64]bool, directLexicalCount+len(neighbors))
 	weight := 1.0
 	if hybrid {
 		weight = 0.5
@@ -704,9 +736,13 @@ func scoreCandidates(ctx context.Context, tx *sql.Tx, ds string, lexical, neighb
 	ids := uniqueIDs(append(slices.Clone(lexical), neighbors...))
 	for i, id := range lexical {
 		weights[id] += weight / (61 + float64(i))
+		if i < directLexicalCount {
+			direct[id] = true
+		}
 	}
 	for i, id := range neighbors {
 		weights[id] += 0.5 / (61 + float64(i))
+		direct[id] = true
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT chunks.id,coalesce(d.id,'rawqa:'||r.id),chunks.kind,chunks.title,chunks.text,
  coalesce(d.session_id,r.session_id,''),coalesce(d.updated_at,r.created_at),coalesce(d.metadata_json,r.payload_json,'{}')
@@ -724,6 +760,7 @@ func scoreCandidates(ctx context.Context, tx *sql.Tx, ds string, lexical, neighb
 		if err := rows.Scan(&id, &hit.DocumentID, &kind, &hit.Title, &hit.Snippet, &session, &candidate.updated, &meta); err != nil {
 			return err
 		}
+		candidate.direct = direct[id]
 		hit.Snippet, _ = truncateRunes(hit.Snippet, 600)
 		hit.Score = 1 / (1 + 60*weights[id])
 		parsed, err := parsePayload(meta)

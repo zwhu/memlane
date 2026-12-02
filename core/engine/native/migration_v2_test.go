@@ -3,6 +3,7 @@ package native
 import (
 	"bytes"
 	"database/sql"
+	"encoding/binary"
 	"fmt"
 	"net/url"
 	"os"
@@ -290,6 +291,67 @@ func TestNativeOpenRejectsUnsupportedSchemaWithoutWrites(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestNativeOpenRejectsUnsupportedSchemaInCheckpointedWAL(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	path := filepath.Join(dir, NativeDBFilename)
+	db := openMigrationTestDB(t, path)
+	_, err := db.ExecContext(ctx, `PRAGMA journal_mode=WAL;
+ CREATE TABLE datasets(id); PRAGMA user_version=4; PRAGMA wal_checkpoint(TRUNCATE)`)
+	must(t, err)
+	must(t, db.Close())
+	before, err := os.ReadFile(path)
+	must(t, err)
+	if !bytes.Equal(before[18:20], []byte{2, 2}) {
+		t.Fatalf("main database is not in WAL format: %v", before[18:20])
+	}
+	entries, err := os.ReadDir(dir)
+	must(t, err)
+	if len(entries) != 1 {
+		t.Fatalf("expected only the main database before open: %v", entries)
+	}
+
+	store, err := OpenStore(ctx, path, 1)
+	if store != nil {
+		must(t, store.Close())
+	}
+	expectError(t, err, engine.ErrConflict)
+	after, err := os.ReadFile(path)
+	must(t, err)
+	entries, err = os.ReadDir(dir)
+	must(t, err)
+	if !bytes.Equal(before, after) || len(entries) != 1 {
+		t.Fatalf("rejected open modified the main database or created sidecars: %v", entries)
+	}
+}
+
+func TestNativeOpenRejectsUnsupportedSchemaInLiveWAL(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), NativeDBFilename)
+	store, err := OpenStore(ctx, path, 1)
+	must(t, err)
+	must(t, store.Close())
+	db := openMigrationTestDB(t, path)
+	_, err = db.ExecContext(ctx, "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA user_version=4")
+	must(t, err)
+	wal, err := os.Stat(path + "-wal")
+	must(t, err)
+	if wal.Size() == 0 {
+		t.Fatal("expected uncheckpointed WAL frames")
+	}
+	main, err := os.ReadFile(path)
+	must(t, err)
+	if version := binary.BigEndian.Uint32(main[60:64]); version != 3 {
+		t.Fatalf("main database schema version = %d, want 3", version)
+	}
+
+	store, err = OpenStore(ctx, path, 1)
+	if store != nil {
+		must(t, store.Close())
+	}
+	expectError(t, err, engine.ErrConflict)
 }
 
 func TestConflictReviewOptimisticMergeIgnoresEmbeddingUpdates(t *testing.T) {

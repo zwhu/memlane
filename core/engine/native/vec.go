@@ -325,6 +325,8 @@ func (e *Engine) backfillDatasetEmbeddings(ctx context.Context, ds string, batch
 	if batchSize <= 0 {
 		batchSize = 64
 	}
+	var graphAfterID int64
+	var graphSpaceID string
 	for {
 		var space EmbeddingSpaceInfo
 		var building, ready bool
@@ -363,7 +365,10 @@ func (e *Engine) backfillDatasetEmbeddings(ctx context.Context, ds string, batch
 			if err != nil || len(chunks) > 0 {
 				return err
 			}
-			graphRows, err = readGraphEmbeddingRows(ctx, tx, ds, space.ID, batchSize)
+			if space.ID != graphSpaceID {
+				graphAfterID, graphSpaceID = 0, space.ID
+			}
+			graphRows, err = readGraphEmbeddingRowsAfter(ctx, tx, ds, space.ID, graphAfterID, batchSize)
 			return err
 		})
 		if err != nil {
@@ -371,6 +376,11 @@ func (e *Engine) backfillDatasetEmbeddings(ctx context.Context, ds string, batch
 		}
 		transitionOnly := replaceReady != "" && info.Dims > 0
 		if len(chunks) == 0 && len(graphRows) == 0 && !transitionOnly {
+			if graphAfterID > 0 {
+				// An earlier graph row may have changed while embedding a later batch.
+				graphAfterID = 0
+				continue
+			}
 			if !building {
 				return nil
 			}
@@ -387,13 +397,14 @@ func (e *Engine) backfillDatasetEmbeddings(ctx context.Context, ds string, batch
 			return ErrEmbedderUnavailable
 		}
 		var vectors [][]float32
+		var graphBatch graphEmbeddingBatch
 		if !transitionOnly {
 			target := space
 			if space.ID == "" {
 				target = info
 			}
 			if len(graphRows) > 0 {
-				vectors, err = e.embedGraphVectors(ctx, graphRows, target)
+				graphBatch, err = e.embedGraphVectors(ctx, graphRows, target)
 			} else {
 				vectors, err = e.embed(ctx, chunks, target)
 			}
@@ -430,7 +441,9 @@ func (e *Engine) backfillDatasetEmbeddings(ctx context.Context, ds string, batch
 					}
 				}
 				target := info
-				if !transitionOnly {
+				if len(graphRows) > 0 {
+					target.Dims = graphBatch.dims
+				} else if !transitionOnly {
 					target.Dims = len(vectors[0])
 				}
 				established, err := ensureSpaceTx(ctx, tx, ds, target)
@@ -443,11 +456,14 @@ func (e *Engine) backfillDatasetEmbeddings(ctx context.Context, ds string, batch
 				return nil
 			}
 			if len(graphRows) > 0 {
-				return writeGraphEmbeddings(ctx, tx, graphRows, space.ID, vectors)
+				return writeGraphEmbeddings(ctx, tx, graphRows, space.ID, graphBatch)
 			}
 			return writeEmbeddings(ctx, tx, chunks, space.ID, vectors)
 		}); err != nil {
 			return err
+		}
+		if len(graphRows) > 0 && space.ID != "" {
+			graphAfterID, graphSpaceID = graphRows[len(graphRows)-1].ID, space.ID
 		}
 	}
 }

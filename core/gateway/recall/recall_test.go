@@ -8,9 +8,12 @@ import (
 	"math"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/engine"
@@ -346,6 +349,51 @@ func TestParseExpandedQueries(t *testing.T) {
 	}
 }
 
+func TestExpandedQueryRuneLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name, query string
+		wantErr     error
+	}{
+		{"512 ASCII runes", strings.Repeat("a", 512), nil},
+		{"512 CJK runes", strings.Repeat("包", 512), nil},
+		{"513 CJK runes", strings.Repeat("包", 513), domain.ErrInvalidArgument},
+		{"512 KiB ASCII", strings.Repeat("a", 512<<10), domain.ErrInvalidArgument},
+		{"512 KiB whitespace", strings.Repeat(" ", 512<<10), domain.ErrInvalidArgument},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			queries := []string{tc.query}
+			raw, err := json.Marshal(queries)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := ParseExpandedQueries("primary", raw)
+			if !errors.Is(err, tc.wantErr) || (tc.wantErr == nil && !slices.Equal(got, queries)) || (tc.wantErr != nil && got != nil) {
+				t.Fatalf("parse returned %d queries, error = %v, want %v", len(got), err, tc.wantErr)
+			}
+
+			var calls atomic.Int32
+			eng := &stubSearchEngine{search: func(_ context.Context, req engine.SearchRequest) (engine.SearchResult, error) {
+				calls.Add(1)
+				if req.Query != "primary" && req.Query != tc.query {
+					t.Error("engine received an unexpected query")
+				}
+				return engine.SearchResult{OK: true}, nil
+			}}
+			_, err = Execute(t.Context(), SearchOptions{
+				Engine: eng, Scopes: []AuthorizedScope{{Scope: engine.Scope{DatasetID: "ds"}, Kind: ScopeKindProject}},
+				Query: "primary", Queries: queries,
+			})
+			var wantCalls int32
+			if tc.wantErr == nil {
+				wantCalls = 2
+			}
+			if !errors.Is(err, tc.wantErr) || calls.Load() != wantCalls {
+				t.Fatalf("execute called engine %d times, error = %v, want %d calls and %v", calls.Load(), err, wantCalls, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestExecuteSingleQueryPreservesRawScore(t *testing.T) {
 	for _, queries := range [][]string{nil, {" ", " QUERY "}} {
 		calls := 0
@@ -448,6 +496,62 @@ func TestExecuteExpandedQueryTiesAndLimit(t *testing.T) {
 	if err != nil || len(out.Hits) != 2 || out.Hits[0].DatasetID != "a" || out.Hits[1].DatasetID != "a" ||
 		out.Hits[0].DocumentID != "a-first" || out.Hits[1].DocumentID != "z-first" || out.Hits[0].Score != out.Hits[1].Score {
 		t.Fatalf("tied hits with limit: %+v, %v", out, err)
+	}
+}
+
+func TestExecuteExpandedCodeFactsFollowFusedHits(t *testing.T) {
+	const ds = "code"
+	eng := &stubSearchEngine{search: func(_ context.Context, req engine.SearchRequest) (engine.SearchResult, error) {
+		file, name := "B.go", "FuncB"
+		if req.Query == "primary" {
+			file, name = "A.go", "FuncA"
+		}
+		facts := []engine.CodeSearchFact{{DatasetID: ds, File: " " + file + " ", Name: name}}
+		switch req.Query {
+		case "primary":
+			facts = append(facts, engine.CodeSearchFact{DatasetID: ds, File: "unmatched.go", Name: "Unmatched"})
+		case "secondary":
+			facts = append(facts, engine.CodeSearchFact{DatasetID: ds, File: file, Name: "AnotherFuncB"})
+		}
+		return engine.SearchResult{
+			OK:           true,
+			Hits:         []engine.SearchHit{{DatasetID: ds, DocumentID: file, Metadata: map[string]any{"source_path": " " + file + " "}}},
+			GraphContext: &engine.GraphSearchContext{CodeFacts: facts},
+		}, nil
+	}}
+	for _, tc := range []struct {
+		limit int
+		files []string
+		facts [][2]string
+	}{
+		{1, []string{"B.go"}, [][2]string{{"B.go", "FuncB"}}},
+		{2, []string{"B.go", "A.go"}, [][2]string{{"B.go", "FuncB"}, {"A.go", "FuncA"}}},
+		{3, []string{"B.go", "A.go"}, [][2]string{{"B.go", "FuncB"}, {"B.go", "AnotherFuncB"}, {"A.go", "FuncA"}}},
+	} {
+		t.Run(fmt.Sprintf("limit=%d", tc.limit), func(t *testing.T) {
+			queries := []string{"first", "second"}
+			if tc.limit == 3 {
+				queries[1] = "secondary"
+			}
+			out, err := Execute(t.Context(), SearchOptions{
+				Engine: eng, Scopes: []AuthorizedScope{{Scope: engine.Scope{DatasetID: ds}, Kind: ScopeKindCode}},
+				Query: "primary", Queries: queries, Mode: engine.SearchModeCode, Limit: tc.limit,
+			})
+			if err != nil || out.GraphContext == nil {
+				t.Fatalf("code recall returned %+v, %v", out, err)
+			}
+			var files []string
+			for _, hit := range out.Hits {
+				files = append(files, hit.DocumentID)
+			}
+			var facts [][2]string
+			for _, fact := range out.GraphContext.CodeFacts {
+				facts = append(facts, [2]string{strings.TrimSpace(fact.File), fact.Name})
+			}
+			if !slices.Equal(files, tc.files) || !slices.Equal(facts, tc.facts) {
+				t.Fatalf("hits = %v, code facts = %v, want %v and %v", files, facts, tc.files, tc.facts)
+			}
+		})
 	}
 }
 
@@ -555,6 +659,97 @@ func TestExecuteExpandedQueriesLimitConcurrentSearches(t *testing.T) {
 			t.Fatalf("searches: concurrent=%d total=%d err=%v", concurrent, len(starts), err)
 		}
 	})
+}
+
+type recallDeadlineContext struct {
+	context.Context
+	pauseNextActiveCheck atomic.Bool
+	canceledChecks       atomic.Int32
+}
+
+func (ctx *recallDeadlineContext) Err() error {
+	err := ctx.Context.Err()
+	if err != nil {
+		ctx.canceledChecks.Add(1)
+	} else if ctx.pauseNextActiveCheck.Swap(false) {
+		// Let the deadline expire after the successful search observes a live context,
+		// while it still holds its permit and the fifth search is queued.
+		<-ctx.Done()
+	}
+	return err
+}
+
+func TestExecuteExpandedQueriesSkipQueuedSearchOnCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		wantErr     error
+		wantPartial bool
+	}{
+		{"canceled", context.Canceled, false},
+		{"deadline", context.DeadlineExceeded, false},
+		{"one success before deadline", nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var base context.Context
+				var cancel context.CancelFunc
+				if tc.wantErr == context.Canceled {
+					base, cancel = context.WithCancel(t.Context())
+				} else {
+					base, cancel = context.WithTimeout(t.Context(), time.Second)
+				}
+				defer cancel()
+				ctx := &recallDeadlineContext{Context: base}
+				var calls atomic.Int32
+				succeed, release := make(chan struct{}), make(chan struct{})
+				eng := &stubSearchEngine{search: func(searchCtx context.Context, _ engine.SearchRequest) (engine.SearchResult, error) {
+					if calls.Add(1) == 1 && tc.wantPartial {
+						<-succeed
+						ctx.pauseNextActiveCheck.Store(true)
+						return engine.SearchResult{OK: true, Hits: []engine.SearchHit{{DatasetID: "ds", DocumentID: "doc"}}}, nil
+					}
+					<-release
+					return engine.SearchResult{}, searchCtx.Err()
+				}}
+				var out SearchOutput
+				var err error
+				done := make(chan struct{})
+				go func() {
+					out, err = Execute(ctx, SearchOptions{
+						Engine: eng, Scopes: []AuthorizedScope{{Scope: engine.Scope{DatasetID: "ds"}, Kind: ScopeKindProject}},
+						Query: "primary", Queries: []string{"first", "second", "third", "fourth"},
+					})
+					close(done)
+				}()
+				synctest.Wait()
+				if started := calls.Load(); started != 4 {
+					t.Errorf("in-flight searches before cancellation = %d, want 4", started)
+				}
+				close(succeed)
+				if tc.wantErr == context.Canceled {
+					cancel()
+				}
+				<-base.Done()
+				if !tc.wantPartial {
+					synctest.Wait()
+					if ctx.canceledChecks.Load() != 1 {
+						t.Error("queued search did not record cancellation while all permits were held")
+					}
+				}
+				close(release)
+				<-done
+				if calls.Load() != 4 || !errors.Is(err, tc.wantErr) || out.Partial != tc.wantPartial {
+					t.Fatalf("search calls = %d, output = %+v, error = %v", calls.Load(), out, err)
+				}
+				if tc.wantPartial {
+					want := []ScopeError{{"ds", ScopeKindProject, "engine_timeout", "scope search timed out"}}
+					if len(out.Hits) != 1 || out.Hits[0].DocumentID != "doc" || !slices.Equal(out.ScopeErrors, want) {
+						t.Fatalf("deadline partial output = %+v, want the successful hit and %v", out, want)
+					}
+				}
+			})
+		})
+	}
 }
 
 func TestExecuteExpandedQueryFaultTolerance(t *testing.T) {

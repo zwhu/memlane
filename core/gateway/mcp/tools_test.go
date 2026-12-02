@@ -18,6 +18,7 @@ import (
 
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/engine"
+	"github.com/zwhu/memlane/core/gateway/recall"
 )
 
 func configureScopes(t *testing.T, store *domain.Store) {
@@ -940,7 +941,10 @@ func TestRecallExpandedQueriesSchema(t *testing.T) {
 				Properties map[string]struct {
 					Type, Description string
 					MaxItems          int
-					Items             struct{ Type string }
+					Items             struct {
+						Type      string
+						MaxLength int
+					}
 				}
 			}
 		}
@@ -952,6 +956,7 @@ func TestRecallExpandedQueriesSchema(t *testing.T) {
 		}
 		prop := tool.InputSchema.Properties["queries"]
 		if prop.Type != "array" || prop.Items.Type != "string" || prop.MaxItems != 4 ||
+			prop.Items.MaxLength != recall.MaxExpandedQueryRunes ||
 			!strings.Contains(prop.Description, `query="包管理器", queries=["pnpm"`) ||
 			!strings.Contains(tool.Description, "queries") || !slices.Equal(tool.InputSchema.Required, []string{"query"}) {
 			t.Fatalf("unexpected recall schema: %+v", tool)
@@ -1095,10 +1100,16 @@ func TestRecallRejectsInvalidExpandedQueriesBeforeACL(t *testing.T) {
 		return engine.SearchResult{OK: true}, nil
 	}
 	h := newTestServer(t, Config{Store: store, Engine: eng, RegistryLocker: locker})
-	for _, raw := range []string{`"pnpm"`, `1`, `null`, `{}`, `true`, `[1]`, `[null]`, `[{}]`, `[[]]`, `[false]`, `["","","","",""]`} {
+	invalid := []string{
+		`"pnpm"`, `1`, `null`, `{}`, `true`, `[1]`, `[null]`, `[{}]`, `[[]]`, `[false]`, `["","","","",""]`,
+		fmt.Sprintf(`[%q]`, strings.Repeat("包", recall.MaxExpandedQueryRunes+1)),
+		fmt.Sprintf(`[%q]`, strings.Repeat("a", 512<<10)),
+		fmt.Sprintf(`[%q]`, strings.Repeat(" ", 512<<10)),
+	}
+	for i, raw := range invalid {
 		reply := rpc(t, h, fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"recall","arguments":{"project_id":"write","query":"manager","queries":%s}}}`, raw))
 		if reply.Error == nil || reply.Error.Code != -32602 {
-			t.Fatalf("queries %s: error = %+v", raw, reply.Error)
+			t.Fatalf("invalid queries case %d (%d JSON bytes): error = %+v", i, len(raw), reply.Error)
 		}
 	}
 	var events int

@@ -11,8 +11,14 @@ import (
 	"github.com/zwhu/memlane/core/engine"
 )
 
-func inspectSQLiteSchema(ctx context.Context, dsn string) (version int, err error) {
-	db, err := sql.Open("sqlite", dsn+"?mode=ro&_pragma=busy_timeout(5000)")
+func inspectSQLiteSchema(ctx context.Context, dsn string, immutable bool) (version int, err error) {
+	// Immutable mode avoids creating sidecars for a checkpointed WAL database.
+	// A live WAL may contain a schema version newer than the main file.
+	params := "?mode=ro&_pragma=busy_timeout(5000)"
+	if immutable {
+		params += "&immutable=1"
+	}
+	db, err := sql.Open("sqlite", dsn+params)
 	if err != nil {
 		return 0, err
 	}

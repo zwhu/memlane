@@ -342,53 +342,100 @@ func queryGlossary(ctx context.Context, tx *sql.Tx, ds, query string, limit int)
 type aliasSeed struct {
 	EntityGlossaryEntry
 	hasNonCodeStandalone bool
+	noNonCodeEdges       bool
 }
 
 const activeNonCodeGraphSource = `d.lifecycle_state='active' AND d.kind IN ('memory','common','direct','file','profile')`
-const graphSourceJoins = ` JOIN edge_sources s ON s.dataset_id=g.dataset_id AND s.edge_id=g.id
- JOIN documents d ON d.dataset_id=s.dataset_id AND d.id=s.document_id AND d.content_hash=s.content_hash`
+const graphSourceJoins = ` CROSS JOIN edge_sources s ON s.dataset_id=g.dataset_id AND s.edge_id=g.id
+ CROSS JOIN documents d ON d.dataset_id=s.dataset_id AND d.id=s.document_id AND d.content_hash=s.content_hash`
+
+func eligibleGraphEdgeSourceSQL(edgeAlias, dataset, docPredicate string) string {
+	return `EXISTS(SELECT 1 FROM edge_sources s JOIN documents d
+ ON d.dataset_id=s.dataset_id AND d.id=s.document_id AND d.content_hash=s.content_hash
+ WHERE s.dataset_id=` + dataset + ` AND s.edge_id=` + edgeAlias + `.id AND ` + docPredicate + ")"
+}
+
+func graphDocumentFilter(filter *recallScope) (string, []any) {
+	if filter == nil || filter.graphSourceOnly {
+		return "", nil
+	}
+	return " AND " + filter.docWhere, filter.docArgs
+}
 
 func aliasSeedsSQL(excludeCode bool) string {
+	return scopedAliasSeedsSQL(excludeCode, "")
+}
+
+func scopedAliasSeedsSQL(excludeCode bool, docFilter string) string {
 	const matched = `WITH matched AS MATERIALIZED (
  SELECT entity_id,MAX(norm_alias=?1) AS exact_match
  FROM entity_aliases WHERE dataset_id=?2 AND norm_alias IN (SELECT value FROM json_each(?3))
  GROUP BY entity_id
  )`
-	return graphEntitySeedsSQL(matched, " LIMIT 10", excludeCode)
+	return graphEntitySeedsSQL(matched, " LIMIT 10", excludeCode, docFilter)
 }
 
-func graphEntitySeedsSQL(matched, limit string, excludeCode bool) string {
+func graphEntitySeedsSQL(matched, limit string, excludeCode bool, docFilter string) string {
 	const matchedEntities = ` FROM matched a CROSS JOIN entities e ON e.dataset_id=?2 AND e.id=a.entity_id`
-	const order = " ORDER BY exact_match DESC,updated_at DESC,id"
-	if !excludeCode {
-		return matched + ` SELECT e.id,e.name,e.entity_type,e.summary,0` + matchedEntities + order + limit
+	const order = " ORDER BY exact_match DESC,e.updated_at DESC,e.id"
+	if !excludeCode && docFilter == "" {
+		return matched + ` SELECT e.id,e.name,e.entity_type,e.summary,0,0` + matchedEntities + order + limit
 	}
-	const sourcedEdge = graphSourceJoins + ` WHERE g.dataset_id=p.dataset_id AND ` + activeNonCodeGraphSource
+	edgeSource := "d.lifecycle_state='active'"
+	if excludeCode {
+		edgeSource = activeNonCodeGraphSource + " AND g.rel<>'defines'"
+	}
+	const incidentEdge = ` WHERE g.dataset_id=?2 AND `
+	standalone := "s.entity_id IS NOT NULL"
+	eligible := "b.entity_id IS NOT NULL OR " + standalone
+	noNonCodeEdges := "0"
+	if docFilter == "" {
+		// An eligible entity without edge or document provenance passed the legacy fallback.
+		standalone += " OR b.entity_id IS NULL"
+		noNonCodeEdges = "b.entity_id IS NULL"
+		eligible += ` OR (
+  NOT EXISTS(SELECT 1 FROM edges g INDEXED BY idx_edges_src WHERE g.dataset_id=e.dataset_id AND g.src_id=e.id)
+  AND NOT EXISTS(SELECT 1 FROM edges g INDEXED BY idx_edges_dst WHERE g.dataset_id=e.dataset_id AND g.dst_id=e.id)
+  AND NOT coalesce((SELECT kind='code' FROM datasets WHERE id=?2),0)
+  AND NOT EXISTS(SELECT 1 FROM documents WHERE dataset_id=?2 AND kind='code'))`
+	}
+	// A NULL dataset key skips the document index lookup when every match is edge-backed.
 	return matched + `,
- ds_info AS MATERIALIZED (
- SELECT (SELECT kind='code' FROM datasets WHERE id=?2) AS is_code_ds,
- (EXISTS(SELECT 1 FROM documents WHERE dataset_id=?2 AND lifecycle_state='active' AND kind='code')
-  OR EXISTS(SELECT 1 FROM documents WHERE dataset_id=?2 AND kind='code')) AS has_code_docs
+ edge_backed AS MATERIALIZED (
+ SELECT a.entity_id FROM matched a
+ WHERE EXISTS(SELECT 1 FROM edges g INDEXED BY idx_edges_src` + graphSourceJoins + incidentEdge +
+		`g.src_id=a.entity_id AND ` + edgeSource + docFilter + `)
+ OR EXISTS(SELECT 1 FROM edges g INDEXED BY idx_edges_dst` + graphSourceJoins + incidentEdge +
+		`g.dst_id=a.entity_id AND ` + edgeSource + docFilter + `)
  ),
- provenance AS MATERIALIZED (
- SELECT e.id,e.dataset_id,e.name,e.entity_type,e.summary,e.updated_at,a.exact_match,
- (EXISTS(SELECT 1 FROM documents d INDEXED BY idx_docs_active
-   WHERE d.dataset_id=e.dataset_id AND ` + activeNonCodeGraphSource + `
-   AND instr(d.metadata_json,'graph_entity_ids')>0 AND ` + currentGraphEntityHash + `
-   AND EXISTS(SELECT 1 FROM json_each(` + graphEntityIDs + `) j WHERE j.value=e.id))
-  OR (NOT coalesce((SELECT is_code_ds FROM ds_info),0) AND NOT coalesce((SELECT has_code_docs FROM ds_info),0)
-   AND NOT EXISTS(SELECT 1 FROM edges g INDEXED BY idx_edges_src WHERE g.dataset_id=e.dataset_id AND g.src_id=e.id)
-   AND NOT EXISTS(SELECT 1 FROM edges g INDEXED BY idx_edges_dst WHERE g.dataset_id=e.dataset_id AND g.dst_id=e.id))
- ) AS has_non_code_standalone` + matchedEntities + `
+ standalone_entities AS MATERIALIZED (
+ SELECT DISTINCT j.value AS entity_id
+ FROM documents d INDEXED BY idx_docs_active CROSS JOIN json_each(` + graphEntityIDs + `) j
+ WHERE d.dataset_id=(SELECT ?2 FROM matched WHERE entity_id NOT IN (SELECT entity_id FROM edge_backed) LIMIT 1)
+ AND ` + activeNonCodeGraphSource + docFilter + `
+ AND instr(d.metadata_json,'graph_entity_ids')>0 AND ` + currentGraphEntityHash + `
+ AND j.type='text' AND j.value IN (SELECT entity_id FROM matched)
  )
- SELECT p.id,p.name,p.entity_type,p.summary,p.has_non_code_standalone FROM provenance p
- WHERE p.has_non_code_standalone
- OR EXISTS(SELECT 1 FROM edges g INDEXED BY idx_edges_src` + sourcedEdge + ` AND g.src_id=p.id)
- OR EXISTS(SELECT 1 FROM edges g INDEXED BY idx_edges_dst` + sourcedEdge + ` AND g.dst_id=p.id)
-` + order + limit
+ SELECT e.id,e.name,e.entity_type,e.summary,` + standalone + `,` + noNonCodeEdges +
+		matchedEntities + `
+ LEFT JOIN edge_backed b ON b.entity_id=a.entity_id
+ LEFT JOIN standalone_entities s ON s.entity_id=a.entity_id
+ WHERE ` + eligible + order + limit
+}
+
+// Each direction of edge_backed and the standalone scan use the document filter.
+func graphSeedArgs(args, docArgs []any) []any {
+	for range 3 {
+		args = append(args, docArgs...)
+	}
+	return args
 }
 
 func aliasSeeds(ctx context.Context, tx *sql.Tx, ds, query string, compiled CompiledFTSQuery, excludeCode ...bool) ([]aliasSeed, error) {
+	return scopedAliasSeeds(ctx, tx, ds, query, compiled, len(excludeCode) > 0 && excludeCode[0], nil)
+}
+
+func scopedAliasSeeds(ctx context.Context, tx *sql.Tx, ds, query string, compiled CompiledFTSQuery, excludeCode bool, filter *recallScope) ([]aliasSeed, error) {
 	terms := compiled.Terms
 	if compiled.aliasTerms != nil {
 		terms = compiled.aliasTerms
@@ -398,7 +445,9 @@ func aliasSeeds(ctx context.Context, tx *sql.Tx, ds, query string, compiled Comp
 	aliases = append(aliases, strings.Fields(normalized)...)
 	aliases = uniqueStrings(aliases)
 	aliases = aliases[:min(32, len(aliases))]
-	rows, err := tx.QueryContext(ctx, aliasSeedsSQL(len(excludeCode) > 0 && excludeCode[0]), normalized, ds, jsonList(aliases))
+	docFilter, docArgs := graphDocumentFilter(filter)
+	rows, err := tx.QueryContext(ctx, scopedAliasSeedsSQL(excludeCode, docFilter),
+		graphSeedArgs([]any{normalized, ds, jsonList(aliases)}, docArgs)...)
 	if err != nil {
 		return nil, err
 	}
@@ -407,7 +456,7 @@ func aliasSeeds(ctx context.Context, tx *sql.Tx, ds, query string, compiled Comp
 
 func scanAliasSeed(rows *sql.Rows) (aliasSeed, error) {
 	var seed aliasSeed
-	err := rows.Scan(&seed.ID, &seed.Name, &seed.Type, &seed.Summary, &seed.hasNonCodeStandalone)
+	err := rows.Scan(&seed.ID, &seed.Name, &seed.Type, &seed.Summary, &seed.hasNonCodeStandalone, &seed.noNonCodeEdges)
 	return seed, err
 }
 
@@ -425,10 +474,9 @@ const activeSourceJoin = ` FROM edge_sources s JOIN documents d ON d.dataset_id=
 func edgeDocs(ctx context.Context, tx *sql.Tx, ds, edge string, limit int, filter *recallScope) ([]engine.GraphNode, error) {
 	query := `SELECT DISTINCT d.id,d.title,d.kind,d.metadata_json` + activeSourceJoin
 	args := []any{ds, edge}
-	if filter != nil {
-		query += " AND d.id IN (SELECT chunks.document_id FROM chunks" + recallJoins + " WHERE " + filter.where + ")"
-		args = append(args, filter.args...)
-	}
+	docFilter, docArgs := graphDocumentFilter(filter)
+	query += docFilter
+	args = append(args, docArgs...)
 	rows, err := tx.QueryContext(ctx, query+" ORDER BY d.id LIMIT ?", append(args, limit)...)
 	if err != nil {
 		return nil, err
@@ -630,10 +678,9 @@ func edgeActiveDocIDs(ctx context.Context, tx *sql.Tx, ds string, edgeIDs []stri
 	if filter != nil && (filter.graphSourceOnly || filter.excludeCode) {
 		query += " AND " + activeNonCodeGraphSource
 	}
-	if filter != nil && !filter.graphSourceOnly {
-		query += " AND d.id IN (SELECT chunks.document_id FROM chunks" + recallJoins + " WHERE " + filter.where + ")"
-		args = append(args, filter.args...)
-	}
+	docFilter, docArgs := graphDocumentFilter(filter)
+	query += docFilter
+	args = append(args, docArgs...)
 	rows, err := tx.QueryContext(ctx, query+" ORDER BY s.edge_id,d.id", args...)
 	if err != nil {
 		return nil, err
@@ -659,9 +706,19 @@ func graphSearchWithPreferred(ctx context.Context, tx *sql.Tx, ds string, seeds 
 	if len(seeds) == 0 {
 		return nil, nil
 	}
+	excludeCode := filter != nil && (filter.excludeCode || filter.graphSourceOnly)
 	seedIDs := make([]string, 0, len(seeds))
 	for _, seed := range seeds {
+		if excludeCode && seed.noNonCodeEdges {
+			continue
+		}
 		seedIDs = append(seedIDs, seed.ID)
+	}
+	if len(seedIDs) == 0 {
+		for _, seed := range seeds {
+			out.Entities = append(out.Entities, engine.GraphSearchEntity{DatasetID: ds, Name: seed.Name, Type: seed.Type})
+		}
+		return nil, nil
 	}
 	// Count self-edges only once per seed, while retaining edges shared by two seeds.
 	order := "superseded,seq DESC"
@@ -673,8 +730,17 @@ func graphSearchWithPreferred(ctx context.Context, tx *sql.Tx, ds string, seeds 
 		args = append(args, jsonList(preferredEdgeIDs))
 	}
 	var codeFilter string
-	if filter != nil && (filter.excludeCode || filter.graphSourceOnly) {
+	if excludeCode {
 		codeFilter = " AND g.rel<>'defines'"
+	}
+	var sourceFilter string
+	if docFilter, docArgs := graphDocumentFilter(filter); docFilter != "" {
+		predicate := "d.lifecycle_state='active'"
+		if filter.excludeCode {
+			predicate = activeNonCodeGraphSource
+		}
+		sourceFilter = " WHERE " + eligibleGraphEdgeSourceSQL("incident", "?1", predicate+docFilter)
+		args = append(args, docArgs...)
 	}
 	rows, err := tx.QueryContext(ctx, `WITH incident AS (
  SELECT g.src_id AS seed_id,g.id,g.src_id,g.dst_id,g.rel,g.fact_text,g.superseded_by IS NOT NULL AS superseded,g.seq
@@ -685,7 +751,7 @@ func graphSearchWithPreferred(ctx context.Context, tx *sql.Tx, ds string, seeds 
  ),
  ranked AS (
  SELECT incident.*,ROW_NUMBER() OVER (PARTITION BY seed_id ORDER BY `+order+`) AS rn
- FROM incident`+preferredJoin+`
+ FROM incident`+preferredJoin+sourceFilter+`
  )
  SELECT r.seed_id,r.id,r.rel,r.fact_text,r.superseded,a.name,b.name
  FROM ranked r
@@ -765,7 +831,7 @@ func graphSearchWithPreferred(ctx context.Context, tx *sql.Tx, ds string, seeds 
 		for _, edge := range bySeed[seed.ID] {
 			addEdge(i, edge)
 		}
-		if filter == nil || matched[i] || (filter.graphSourceOnly && seed.hasNonCodeStandalone) {
+		if filter == nil || matched[i] || seed.hasNonCodeStandalone {
 			out.Entities = append(out.Entities, entities[i])
 		}
 	}

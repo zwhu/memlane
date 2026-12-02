@@ -183,9 +183,9 @@ func (e *Engine) SyncFiles(ctx context.Context, req engine.FileSyncRequest) (eng
 	if len(out.ErrorDirs) > 0 {
 		out.Phase = string(FileScanPartialError)
 	}
-	insertedChunks := false
+	insertedChunks, revived := false, false
 	err = e.store.WithWriteTx(workCtx, func(tx *sql.Tx) error {
-		if err := e.commitFileScan(workCtx, tx, walk.files, walk.exclusions, req.CanonicalPath, opened, &out, &insertedChunks); err != nil {
+		if err := e.commitFileScan(workCtx, tx, walk.files, walk.exclusions, req.CanonicalPath, opened, &out, &insertedChunks, &revived); err != nil {
 			return err
 		}
 		out.FinishedAt = nowText()
@@ -202,7 +202,7 @@ func (e *Engine) SyncFiles(ctx context.Context, req engine.FileSyncRequest) (eng
 	}
 	cancel()
 	out.OK = true
-	if e.embedder != nil && insertedChunks {
+	if e.embedder != nil && (insertedChunks || revived) {
 		e.scheduleBackfill(ds)
 	}
 	return out, nil
@@ -661,7 +661,7 @@ func splitFileChunks(path, body string) []ChunkRecord {
 	return chunks
 }
 
-func (e *Engine) commitFileScan(ctx context.Context, tx *sql.Tx, files []scannedFile, exclusions []scanExclusion, canonicalRoot string, rootInfo os.FileInfo, out *engine.FileSyncResult, insertedChunks *bool) error {
+func (e *Engine) commitFileScan(ctx context.Context, tx *sql.Tx, files []scannedFile, exclusions []scanExclusion, canonicalRoot string, rootInfo os.FileInfo, out *engine.FileSyncResult, insertedChunks, revived *bool) error {
 	ds := out.DatasetID
 	existing, err := activeIndexedFiles(ctx, tx, ds, out.RootID, "file")
 	if err != nil {
@@ -714,17 +714,18 @@ func (e *Engine) commitFileScan(ctx context.Context, tx *sql.Tx, files []scanned
 			*insertedChunks = *insertedChunks || updated
 			continue
 		}
-		if err := e.commitScannedFile(ctx, tx, existing[f.path], f, stamp, out, insertedChunks, &affected, &graphDirty); err != nil {
+		if err := e.commitScannedFile(ctx, tx, existing[f.path], f, stamp, out, insertedChunks, revived, &affected, &graphDirty); err != nil {
 			return err
 		}
 	}
 	for _, old := range missing {
-		entities, changed, err := e.revokeIndexedFileTx(ctx, tx, ds, old.id, stamp)
+		revoked, err := e.revokeIndexedFileTx(ctx, tx, ds, old.id, stamp)
 		if err != nil {
 			return err
 		}
-		affected = append(affected, entities...)
-		graphDirty = graphDirty || changed
+		affected = append(affected, revoked.affected...)
+		graphDirty = graphDirty || revoked.changed
+		*revived = *revived || revoked.revived
 		out.DeletedCount++
 	}
 	if err := pruneOrphanEntitiesTx(ctx, tx, ds, affected); err != nil {
@@ -736,17 +737,17 @@ func (e *Engine) commitFileScan(ctx context.Context, tx *sql.Tx, files []scanned
 	return nil
 }
 
-func (e *Engine) revokeIndexedFileTx(ctx context.Context, tx *sql.Tx, ds, id, stamp string) ([]string, bool, error) {
+func (e *Engine) revokeIndexedFileTx(ctx context.Context, tx *sql.Tx, ds, id, stamp string) (graphSourceRevocation, error) {
 	if _, err := e.chunks.DeleteByDocumentTx(ctx, tx, ds, id); err != nil {
-		return nil, false, err
+		return graphSourceRevocation{}, err
 	}
 	revoked, err := revokeGraphDocumentSourcesCollect(ctx, tx, ds, id, "", false)
 	if err != nil {
-		return nil, false, err
+		return graphSourceRevocation{}, err
 	}
 	_, err = tx.ExecContext(ctx, `UPDATE documents SET superseded_by_doc=NULL,lifecycle_state='deleted',index_revoked_at=?,updated_at=?
 		WHERE dataset_id=? AND id=?`, stamp, stamp, ds, id)
-	return revoked.affected, revoked.changed, err
+	return revoked, err
 }
 
 func (e *Engine) retitleFileChunks(ctx context.Context, tx *sql.Tx, ds string, old indexedFile, path string) (bool, error) {
@@ -807,7 +808,7 @@ func fileMetadata(rootID, path string) string {
 	return jsonList(map[string]string{"native_kind": "file", "root_id": rootID, "source_path": path})
 }
 
-func (e *Engine) commitScannedFile(ctx context.Context, tx *sql.Tx, old indexedFile, f scannedFile, stamp string, out *engine.FileSyncResult, insertedChunks *bool, affected *[]string, graphDirty *bool) error {
+func (e *Engine) commitScannedFile(ctx context.Context, tx *sql.Tx, old indexedFile, f scannedFile, stamp string, out *engine.FileSyncResult, insertedChunks, revived *bool, affected *[]string, graphDirty *bool) error {
 	ds := out.DatasetID
 	id := old.id
 	mtime := f.mtime.UnixNano()
@@ -837,6 +838,7 @@ func (e *Engine) commitScannedFile(ctx context.Context, tx *sql.Tx, old indexedF
 			return err
 		}
 		*affected = append(*affected, revoked.affected...)
+		*revived = *revived || revoked.revived
 		*graphDirty = true
 		if _, err := tx.ExecContext(ctx, `UPDATE documents SET title=?,content=?,content_hash=?,source_mtime_ns=?,last_seen_gen=?,
 			effective_date=?,effective_date_src='file_mtime',extract_state=CASE WHEN extract_state IN ('extracted','queued') THEN 'stale' ELSE extract_state END,

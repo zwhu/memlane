@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/zwhu/memlane/core/engine"
 )
@@ -17,6 +19,8 @@ const (
 	GraphVectorTargetEntity  = "entity"
 	GraphVectorTargetEdge    = "edge"
 	maxGraphVectorL2Distance = 1.25
+	maxGraphVectorTextRunes  = 2048
+	graphEligibleMatchBudget = 24
 )
 
 const activeGraphVectorSQL = `(
@@ -42,27 +46,53 @@ func graphEntityVectorText(name, entityType string, normAliases []string, summar
 	if entityType = strings.TrimSpace(entityType); entityType != "" {
 		label = strings.TrimSpace(name + " (" + entityType + ")")
 	}
+	label, _ = truncateRunes(label, maxGraphVectorTextRunes)
 	parts := []string{label}
-	aliases := uniqueStrings(normAliases)
-	aliases = slices.DeleteFunc(aliases, func(alias string) bool {
-		return alias == "" || alias == normalizedName
-	})
-	slices.Sort(aliases)
-	if len(aliases) > 0 {
-		parts = append(parts, strings.Join(aliases, ", "))
+	const separator = " | "
+	budget := maxGraphVectorTextRunes - utf8.RuneCountInString(label)
+	summary, _ = truncateRunes(strings.TrimSpace(summary), max(0, budget-len(separator)))
+	if summary != "" {
+		budget -= len(separator) + utf8.RuneCountInString(summary)
 	}
-	if summary = strings.TrimSpace(summary); summary != "" {
+	if budget > len(separator) {
+		aliases := uniqueStrings(normAliases)
+		slices.Sort(aliases)
+		budget -= len(separator)
+		var joined strings.Builder
+		for _, alias := range aliases {
+			if alias == "" || alias == normalizedName {
+				continue
+			}
+			delim := ""
+			if joined.Len() > 0 {
+				delim = ", "
+			}
+			length := len(delim) + utf8.RuneCountInString(alias)
+			if length > budget {
+				break
+			}
+			joined.WriteString(delim)
+			joined.WriteString(alias)
+			budget -= length
+		}
+		if joined.Len() > 0 {
+			parts = append(parts, joined.String())
+		}
+	}
+	if summary != "" {
 		parts = append(parts, summary)
 	}
-	return strings.Join(slices.DeleteFunc(parts, func(part string) bool { return part == "" }), " | ")
+	return strings.Join(slices.DeleteFunc(parts, func(part string) bool { return part == "" }), separator)
 }
 
 func graphEdgeVectorText(factText, srcName, rel, dstName string) string {
-	if text := strings.TrimSpace(factText); text != "" {
-		return text
+	text := strings.TrimSpace(factText)
+	if text == "" {
+		parts := []string{strings.TrimSpace(srcName), strings.TrimSpace(rel), strings.TrimSpace(dstName)}
+		text = strings.Join(slices.DeleteFunc(parts, func(part string) bool { return part == "" }), " ")
 	}
-	parts := []string{strings.TrimSpace(srcName), strings.TrimSpace(rel), strings.TrimSpace(dstName)}
-	return strings.Join(slices.DeleteFunc(parts, func(part string) bool { return part == "" }), " ")
+	text, _ = truncateRunes(text, maxGraphVectorTextRunes)
+	return text
 }
 
 func graphVecTable(dims int) (string, error) {
@@ -360,8 +390,15 @@ func clearDatasetGraphVectors(ctx context.Context, tx *sql.Tx, ds string) error 
 }
 
 func readGraphEmbeddingRows(ctx context.Context, tx *sql.Tx, ds, space string, limit int) ([]graphVectorRow, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT id,target_kind,text,content_hash FROM graph_vectors WHERE dataset_id=?
- AND `+activeGraphVectorSQL+" AND "+missingGraphEmbeddingSQL+" ORDER BY id LIMIT ?", ds, space, limit)
+	return readGraphEmbeddingRowsAfter(ctx, tx, ds, space, 0, limit)
+}
+
+const graphEmbeddingRowsAfterSQL = `SELECT id,target_kind,text,content_hash FROM graph_vectors NOT INDEXED
+ WHERE dataset_id=? AND id>? AND ` + activeGraphVectorSQL + " AND " + missingGraphEmbeddingSQL + " ORDER BY id LIMIT ?"
+
+func readGraphEmbeddingRowsAfter(ctx context.Context, tx *sql.Tx, ds, space string, afterID int64, limit int) ([]graphVectorRow, error) {
+	// Seek by rowid instead of sorting the dataset's index entries for each page.
+	rows, err := tx.QueryContext(ctx, graphEmbeddingRowsAfterSQL, ds, afterID, space, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -372,49 +409,129 @@ func readGraphEmbeddingRows(ctx context.Context, tx *sql.Tx, ds, space string, l
 	})
 }
 
-func (e *Engine) embedGraphVectors(ctx context.Context, rows []graphVectorRow, info EmbeddingSpaceInfo) ([][]float32, error) {
+type graphEmbeddingBatch struct {
+	vectors    [][]float32
+	rejections []error
+	dims       int
+}
+
+func (e *Engine) embedGraphVectors(ctx context.Context, rows []graphVectorRow, info EmbeddingSpaceInfo) (graphEmbeddingBatch, error) {
 	texts := make([]string, 0, len(rows))
 	positions := make(map[string]int, len(rows))
-	for _, row := range rows {
-		if _, found := positions[row.Text]; !found {
-			positions[row.Text] = len(texts)
-			texts = append(texts, row.Text)
+	rowPositions := make([]int, len(rows))
+	for i, row := range rows {
+		// Databases written before the input limit may still contain longer text.
+		text, _ := truncateRunes(row.Text, maxGraphVectorTextRunes)
+		position, found := positions[text]
+		if !found {
+			position = len(texts)
+			positions[text] = position
+			texts = append(texts, text)
 		}
+		rowPositions[i] = position
 	}
-	vectors, err := e.embedder.Embed(ctx, texts)
+	batch, err := e.embedGraphTextsIsolated(ctx, texts, info)
+	if err != nil {
+		return graphEmbeddingBatch{}, err
+	}
+	result := graphEmbeddingBatch{
+		vectors: make([][]float32, len(rows)), rejections: make([]error, len(rows)), dims: batch.dims,
+	}
+	for i, position := range rowPositions {
+		result.vectors[i] = batch.vectors[position]
+		result.rejections[i] = batch.rejections[position]
+	}
+	return result, nil
+}
+
+func normalizeGraphEmbeddings(vectors [][]float32, count int, info EmbeddingSpaceInfo) ([][]float32, error) {
+	validated, err := validateEmbeddings(vectors, count, info)
 	if err != nil {
 		return nil, err
 	}
-	vectors, err = validateEmbeddings(vectors, len(texts), info)
-	if err != nil {
-		return nil, err
-	}
-	normalized := make([][]float32, len(vectors))
-	for i, vector := range vectors {
+	normalized := make([][]float32, count)
+	for i, vector := range validated {
 		normalized[i], err = unitVector(vector)
 		if err != nil {
 			return nil, err
 		}
 	}
-	result := make([][]float32, len(rows))
-	for i, row := range rows {
-		result[i] = normalized[positions[row.Text]]
-	}
-	return result, nil
+	return normalized, nil
 }
 
-func writeGraphEmbeddings(ctx context.Context, tx *sql.Tx, rows []graphVectorRow, space string, vectors [][]float32) error {
+func (e *Engine) embedGraphTextsIsolated(ctx context.Context, texts []string, info EmbeddingSpaceInfo) (graphEmbeddingBatch, error) {
+	batch := graphEmbeddingBatch{vectors: make([][]float32, len(texts)), rejections: make([]error, len(texts))}
+	var isolate func(start, end int, vectors [][]float32, cause error) error
+	isolate = func(start, end int, vectors [][]float32, cause error) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if cause == nil {
+			normalized, err := normalizeGraphEmbeddings(vectors, end-start, info)
+			if err != nil {
+				return err
+			}
+			dims := len(normalized[0])
+			if batch.dims != 0 && dims != batch.dims {
+				return errors.New("inconsistent embedding dimensions")
+			}
+			batch.dims = dims
+			copy(batch.vectors[start:end], normalized)
+			return nil
+		}
+		if errors.Is(cause, ErrEmbedderUnavailable) {
+			return cause
+		}
+		if end-start == 1 {
+			batch.rejections[start] = cause
+			return nil
+		}
+		mid := start + (end-start)/2
+		left, err := e.embedder.Embed(ctx, texts[start:mid])
+		if err := isolate(start, mid, left, err); err != nil {
+			return err
+		}
+		right, err := e.embedder.Embed(ctx, texts[mid:end])
+		return isolate(mid, end, right, err)
+	}
+
+	vectors, batchErr := e.embedder.Embed(ctx, texts)
+	if err := isolate(0, len(texts), vectors, batchErr); err != nil {
+		return graphEmbeddingBatch{}, err
+	}
+	if batch.dims == 0 {
+		probe, err := e.embedder.Embed(ctx, []string{"probe"})
+		if ctx.Err() != nil {
+			return graphEmbeddingBatch{}, ctx.Err()
+		}
+		if err == nil {
+			probe, err = normalizeGraphEmbeddings(probe, 1, info)
+		}
+		if err != nil {
+			return graphEmbeddingBatch{}, batchErr
+		}
+		batch.dims = len(probe[0])
+	}
+	return batch, nil
+}
+
+func writeGraphEmbeddings(ctx context.Context, tx *sql.Tx, rows []graphVectorRow, space string, batch graphEmbeddingBatch) error {
 	ds := rows[0].DatasetID
 	state, err := readDatasetSpace(ctx, tx, ds)
 	if err != nil || (state.Active != space && state.Building != space) {
 		return err
 	}
 	var table string
+	var rejected []int64
 	for i, row := range rows {
 		stamp := nowText()
-		result, err := tx.ExecContext(ctx, `UPDATE graph_vectors SET vector_state='indexed',vector_error='',embed_space_id=?,
+		vectorState, vectorError, embeddedAt := VectorStateIndexed, "", stamp
+		if cause := batch.rejections[i]; cause != nil {
+			vectorState, vectorError, embeddedAt = VectorStateEmbedFailed, cause.Error(), ""
+		}
+		result, err := tx.ExecContext(ctx, `UPDATE graph_vectors SET vector_state=?,vector_error=?,embed_space_id=?,
  embed_content_hash=content_hash,embedded_at=?,updated_at=? WHERE dataset_id=? AND id=? AND content_hash=? AND text=? AND `+
-			activeGraphVectorSQL+" AND "+missingGraphEmbeddingSQL, space, stamp, stamp, ds, row.ID, row.ContentHash, row.Text, space)
+			activeGraphVectorSQL+" AND "+missingGraphEmbeddingSQL, vectorState, vectorError, space, embeddedAt, stamp, ds, row.ID, row.ContentHash, row.Text, space)
 		if err != nil {
 			return err
 		}
@@ -425,8 +542,12 @@ func writeGraphEmbeddings(ctx context.Context, tx *sql.Tx, rows []graphVectorRow
 		if count == 0 {
 			continue
 		}
+		if vectorState == VectorStateEmbedFailed {
+			rejected = append(rejected, row.ID)
+			continue
+		}
 		if table == "" {
-			table, err = ensureGraphVecTable(ctx, tx, len(vectors[i]))
+			table, err = ensureGraphVecTable(ctx, tx, batch.dims)
 			if err != nil {
 				return err
 			}
@@ -435,16 +556,19 @@ func writeGraphEmbeddings(ctx context.Context, tx *sql.Tx, rows []graphVectorRow
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, "INSERT INTO "+table+"(graph_vec_id,dataset_id,target_kind,embedding) VALUES(?,?,?,?)",
-			row.ID, ds, row.Kind, vectorBytes(vectors[i])); err != nil {
+			row.ID, ds, row.Kind, vectorBytes(batch.vectors[i])); err != nil {
 			return err
 		}
 	}
-	if table != "" {
-		if err := resumeBuildingSpace(ctx, tx, ds, space); err != nil {
+	if len(rejected) > 0 {
+		if err := deleteGraphVectorEntries(ctx, tx, ds, rejected, false); err != nil {
 			return err
 		}
 	}
-	return promoteSpace(ctx, tx, ds, space)
+	if table != "" || len(rejected) > 0 {
+		return resumeBuildingSpace(ctx, tx, ds, space)
+	}
+	return nil
 }
 
 func (e *Engine) markGraphEmbeddingFailure(ctx context.Context, rows []graphVectorRow, cause error, space string, observed *datasetSpace) error {
@@ -498,32 +622,66 @@ func hasIndexedGraphVectors(ctx context.Context, tx *sql.Tx, ds string, space Em
 	return indexed, err
 }
 
-func graphVectorMatches(ctx context.Context, tx *sql.Tx, ds, space string, query []float32) ([]graphVectorRow, error) {
+func graphVectorSeeds(ctx context.Context, tx *sql.Tx, ds, space string, query []float32, excludeCode bool, filter *recallScope, prior map[string]bool, needSeeds int) ([]aliasSeed, []semanticEdge, error) {
 	table, err := graphVecTable(len(query))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	exists, err := migrationTableExists(ctx, tx, table)
 	if err != nil || !exists {
-		return nil, err
+		return nil, nil, err
 	}
 	query, err = unitVector(query)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	const fetchK = 24
-	rows, err := tx.QueryContext(ctx, `WITH nearest AS MATERIALIZED (
+	const maxK = 4096
+	embedding := vectorBytes(query)
+	seenRows := map[int64]bool{}
+	result := newGraphSeedMatches(prior, needSeeds)
+	type neighbor struct {
+		graphVectorRow
+		distance float64
+	}
+	for k := graphEligibleMatchBudget; ; k = min(k*4, maxK) {
+		rows, err := tx.QueryContext(ctx, `WITH nearest AS MATERIALIZED (
  SELECT graph_vec_id,distance FROM `+table+` WHERE dataset_id=? AND embedding MATCH ? AND k=? ORDER BY distance
  )
- SELECT graph_vectors.target_kind,graph_vectors.target_id FROM nearest
- CROSS JOIN graph_vectors ON graph_vectors.id=nearest.graph_vec_id
- WHERE graph_vectors.dataset_id=? AND embed_space_id=? AND vector_state='indexed' AND embed_content_hash=content_hash
- AND distance<=? AND `+activeGraphVectorSQL+" ORDER BY distance,graph_vec_id",
-		ds, vectorBytes(query), fetchK, ds, space, maxGraphVectorL2Distance)
-	if err != nil {
-		return nil, err
+ SELECT nearest.graph_vec_id,nearest.distance,coalesce(graph_vectors.target_kind,''),coalesce(graph_vectors.target_id,'')
+ FROM nearest LEFT JOIN graph_vectors ON graph_vectors.id=nearest.graph_vec_id
+ AND graph_vectors.dataset_id=? AND embed_space_id=? AND vector_state='indexed' AND embed_content_hash=content_hash
+ AND `+activeGraphVectorSQL+` ORDER BY nearest.distance,nearest.graph_vec_id`, ds, embedding, k, ds, space)
+		if err != nil {
+			return nil, nil, err
+		}
+		neighbors, err := collectRows(rows, func(rows *sql.Rows) (neighbor, error) {
+			var n neighbor
+			err := rows.Scan(&n.ID, &n.distance, &n.Kind, &n.TargetID)
+			return n, err
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		var matches []graphVectorRow
+		for _, row := range neighbors {
+			if row.distance > maxGraphVectorL2Distance {
+				break
+			}
+			if seenRows[row.ID] {
+				continue
+			}
+			seenRows[row.ID] = true
+			if row.Kind != "" {
+				matches = append(matches, row.graphVectorRow)
+			}
+		}
+		if err := result.add(ctx, tx, ds, matches, excludeCode, filter); err != nil {
+			return nil, nil, err
+		}
+		if result.full() || k == maxK || len(neighbors) < k || neighbors[len(neighbors)-1].distance > maxGraphVectorL2Distance {
+			return result.seeds, result.edges, nil
+		}
 	}
-	return collectRows(rows, scanGraphMatch)
 }
 
 func scanGraphMatch(rows *sql.Rows) (graphVectorRow, error) {
@@ -532,67 +690,95 @@ func scanGraphMatch(rows *sql.Rows) (graphVectorRow, error) {
 	return match, err
 }
 
-func graphFTSMatches(ctx context.Context, tx *sql.Tx, ds string, compiled CompiledFTSQuery) ([]graphVectorRow, error) {
-	if compiled.Match == "" {
-		return nil, nil
+func graphFTSMatchSeeds(ctx context.Context, tx *sql.Tx, ds, match string, excludeCode bool, filter *recallScope, prior map[string]bool, needSeeds int) ([]aliasSeed, []semanticEdge, error) {
+	if match == "" {
+		return nil, nil, nil
 	}
-	matches, err := readGraphFTSMatches(ctx, tx, ds, compiled.Match)
-	if err == nil && len(matches) == 0 && compiled.FallbackMatch != "" {
-		return readGraphFTSMatches(ctx, tx, ds, compiled.FallbackMatch)
+	var hasGraphVectors bool
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM graph_vectors WHERE dataset_id=?)", ds).Scan(&hasGraphVectors); err != nil || !hasGraphVectors {
+		return nil, nil, err
 	}
-	return matches, err
-}
-
-func readGraphFTSMatches(ctx context.Context, tx *sql.Tx, ds, match string) ([]graphVectorRow, error) {
-	const limit = 24
-	const fetchK = 2 * limit
+	const globalLimit = graphEligibleMatchBudget
 	rows, err := tx.QueryContext(ctx, `WITH top AS MATERIALIZED (
  SELECT rowid,bm25(graph_fts,8,1) AS score FROM graph_fts WHERE graph_fts MATCH ?
  ORDER BY score,rowid LIMIT ?
  )
  SELECT coalesce(graph_vectors.target_kind,''),coalesce(graph_vectors.target_id,'')
  FROM top LEFT JOIN graph_vectors ON graph_vectors.id=top.rowid
- AND graph_vectors.dataset_id=? AND `+activeGraphVectorSQL+" ORDER BY top.score,top.rowid", match, fetchK, ds)
+ AND graph_vectors.dataset_id=? AND `+activeGraphVectorSQL+" ORDER BY top.score,top.rowid", match, globalLimit, ds)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	ranked, err := collectRows(rows, scanGraphMatch)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	full := len(ranked) == fetchK
+	exhausted := len(ranked) < globalLimit
 	matches := slices.DeleteFunc(ranked, func(row graphVectorRow) bool { return row.Kind == "" })
-	if len(matches) >= limit || !full {
-		return matches[:min(limit, len(matches))], nil
+	result := newGraphSeedMatches(prior, needSeeds)
+	if err := result.add(ctx, tx, ds, matches, excludeCode, filter); err != nil {
+		return nil, nil, err
 	}
-	// Global matches may have been dominated by other datasets.
-	rows, err = tx.QueryContext(ctx, `SELECT graph_vectors.target_kind,graph_vectors.target_id
+	// The scoped matches from the global batch are a prefix of the same ranking.
+	for offset, page := len(matches), 64; !exhausted && !result.full(); page = min(page*2, 256) {
+		rows, err := tx.QueryContext(ctx, `SELECT graph_vectors.target_kind,graph_vectors.target_id
  FROM graph_fts JOIN graph_vectors ON graph_vectors.id=graph_fts.rowid
  WHERE graph_fts MATCH ? AND graph_vectors.dataset_id=? AND `+activeGraphVectorSQL+
-		" ORDER BY bm25(graph_fts,8,1),graph_fts.rowid LIMIT ?", match, ds, limit)
-	if err != nil {
-		return nil, err
+			" ORDER BY bm25(graph_fts,8,1),graph_fts.rowid LIMIT ? OFFSET ?", match, ds, page, offset)
+		if err != nil {
+			return nil, nil, err
+		}
+		matches, err := collectRows(rows, scanGraphMatch)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := result.add(ctx, tx, ds, matches, excludeCode, filter); err != nil {
+			return nil, nil, err
+		}
+		offset += len(matches)
+		exhausted = len(matches) < page
 	}
-	return collectRows(rows, scanGraphMatch)
+	return result.seeds, result.edges, nil
 }
 
-func graphVectorSeeds(ctx context.Context, tx *sql.Tx, ds, space string, query []float32, excludeCode bool, filter *recallScope) ([]aliasSeed, []string, error) {
-	matches, err := graphVectorMatches(ctx, tx, ds, space, query)
-	if err != nil {
-		return nil, nil, err
-	}
-	return resolveGraphMatches(ctx, tx, ds, matches, excludeCode, filter)
+type graphSeedMatches struct {
+	seeds    []aliasSeed
+	edges    []semanticEdge
+	seen     map[string]bool
+	limit    int
+	eligible int
 }
 
-func graphFTSSeeds(ctx context.Context, tx *sql.Tx, ds string, compiled CompiledFTSQuery, excludeCode bool, filter *recallScope) ([]aliasSeed, []string, error) {
-	matches, err := graphFTSMatches(ctx, tx, ds, compiled)
-	if err != nil {
-		return nil, nil, err
-	}
-	return resolveGraphMatches(ctx, tx, ds, matches, excludeCode, filter)
+func newGraphSeedMatches(prior map[string]bool, limit int) graphSeedMatches {
+	seen := make(map[string]bool, len(prior)+limit)
+	maps.Copy(seen, prior)
+	return graphSeedMatches{seen: seen, limit: limit}
 }
 
-func resolveGraphMatches(ctx context.Context, tx *sql.Tx, ds string, matches []graphVectorRow, excludeCode bool, filter *recallScope) ([]aliasSeed, []string, error) {
+func (result *graphSeedMatches) full() bool {
+	return (result.limit > 0 && len(result.seeds) >= result.limit) || result.eligible >= graphEligibleMatchBudget
+}
+
+func (result *graphSeedMatches) add(ctx context.Context, tx *sql.Tx, ds string, matches []graphVectorRow, excludeCode bool, filter *recallScope) error {
+	seeds, edges, eligibleMatches, err := resolveGraphMatches(ctx, tx, ds, matches, excludeCode, filter)
+	if err != nil {
+		return err
+	}
+	for _, seed := range seeds {
+		if len(result.seeds) >= result.limit {
+			break
+		}
+		if !result.seen[seed.ID] {
+			result.seeds = append(result.seeds, seed)
+			result.seen[seed.ID] = true
+		}
+	}
+	result.edges = append(result.edges, edges...)
+	result.eligible += eligibleMatches
+	return nil
+}
+
+func resolveGraphMatches(ctx context.Context, tx *sql.Tx, ds string, matches []graphVectorRow, excludeCode bool, filter *recallScope) ([]aliasSeed, []semanticEdge, int, error) {
 	var edgeIDs []string
 	for _, match := range matches {
 		if match.Kind == GraphVectorTargetEdge {
@@ -601,30 +787,42 @@ func resolveGraphMatches(ctx context.Context, tx *sql.Tx, ds string, matches []g
 	}
 	edges, err := graphVectorEdges(ctx, tx, ds, edgeIDs, excludeCode, filter)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, 0, err
 	}
-	var entityIDs, preferred []string
+	var entityIDs []string
+	var preferred []semanticEdge
+	entityMatches := map[string]int{}
 	for _, match := range matches {
-		if match.Kind == GraphVectorTargetEntity {
+		switch match.Kind {
+		case GraphVectorTargetEntity:
 			entityIDs = append(entityIDs, match.TargetID)
-		} else if edge, ok := edges[match.TargetID]; ok {
-			preferred = append(preferred, match.TargetID)
-			entityIDs = append(entityIDs, edge.Source, edge.Target)
+			entityMatches[match.TargetID]++
+		case GraphVectorTargetEdge:
+			if edge, ok := edges[match.TargetID]; ok {
+				preferred = append(preferred, edge)
+				entityIDs = append(entityIDs, edge.Source, edge.Target)
+			}
 		}
 	}
-	seeds, err := orderedGraphEntitySeeds(ctx, tx, ds, entityIDs, excludeCode)
-	return seeds, preferred, err
+	seeds, err := orderedGraphEntitySeeds(ctx, tx, ds, entityIDs, excludeCode, filter)
+	eligibleMatches := len(preferred)
+	for _, seed := range seeds {
+		eligibleMatches += entityMatches[seed.ID]
+	}
+	return seeds, preferred, eligibleMatches, err
 }
 
-func orderedGraphEntitySeeds(ctx context.Context, tx *sql.Tx, ds string, entityIDs []string, excludeCode bool) ([]aliasSeed, error) {
+const orderedGraphEntities = `WITH matched AS MATERIALIZED (
+ SELECT value AS entity_id,-key AS exact_match FROM json_each(?1)
+ )`
+
+func orderedGraphEntitySeeds(ctx context.Context, tx *sql.Tx, ds string, entityIDs []string, excludeCode bool, filter *recallScope) ([]aliasSeed, error) {
 	if len(entityIDs) == 0 {
 		return nil, nil
 	}
-	const matched = `WITH matched AS MATERIALIZED (
- SELECT value AS entity_id,-key AS exact_match FROM json_each(?1)
- )`
-	rows, err := tx.QueryContext(ctx, graphEntitySeedsSQL(matched, "", excludeCode),
-		jsonList(uniqueStrings(entityIDs)), ds)
+	docFilter, docArgs := graphDocumentFilter(filter)
+	rows, err := tx.QueryContext(ctx, graphEntitySeedsSQL(orderedGraphEntities, "", excludeCode, docFilter),
+		graphSeedArgs([]any{jsonList(uniqueStrings(entityIDs)), ds}, docArgs)...)
 	if err != nil {
 		return nil, err
 	}
@@ -635,14 +833,17 @@ func graphVectorEdges(ctx context.Context, tx *sql.Tx, ds string, ids []string, 
 	if len(ids) == 0 {
 		return nil, nil
 	}
-	query := `SELECT ` + edgeColumns + ` FROM edges g WHERE dataset_id=? AND id IN (SELECT value FROM json_each(?))
+	query := `SELECT ` + edgeColumns + ` FROM edges g WHERE dataset_id=?1 AND id IN (SELECT value FROM json_each(?2))
  AND superseded_by IS NULL AND rel<>'defines'`
-	if excludeCode {
-		query += ` AND EXISTS(SELECT 1 FROM edge_sources s JOIN documents d
- ON d.dataset_id=s.dataset_id AND d.id=s.document_id AND d.content_hash=s.content_hash
- WHERE s.dataset_id=g.dataset_id AND s.edge_id=g.id AND ` + activeNonCodeGraphSource + ")"
+	docFilter, docArgs := graphDocumentFilter(filter)
+	if excludeCode || docFilter != "" {
+		predicate := "d.lifecycle_state='active'"
+		if excludeCode {
+			predicate = activeNonCodeGraphSource
+		}
+		query += " AND " + eligibleGraphEdgeSourceSQL("g", "?1", predicate+docFilter)
 	}
-	rows, err := tx.QueryContext(ctx, query, ds, jsonList(ids))
+	rows, err := tx.QueryContext(ctx, query, append([]any{ds, jsonList(ids)}, docArgs...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -650,18 +851,9 @@ func graphVectorEdges(ctx context.Context, tx *sql.Tx, ds string, ids []string, 
 	if err != nil {
 		return nil, err
 	}
-	var docs map[string][]string
-	if filter != nil && !filter.graphSourceOnly {
-		docs, err = edgeActiveDocIDs(ctx, tx, ds, ids, filter)
-		if err != nil {
-			return nil, err
-		}
-	}
 	valid := make(map[string]semanticEdge, len(edges))
 	for _, edge := range edges {
-		if docs == nil || len(docs[edge.ID]) > 0 {
-			valid[edge.ID] = edge
-		}
+		valid[edge.ID] = edge
 	}
 	return valid, nil
 }

@@ -49,7 +49,9 @@ func (s *Server) memoryTools() []tool {
 		{toolDefinition{"recall", "Search authorized memory scopes. Include queries to improve lexical and graph recall with alternate terms.", schema(map[string]any{
 			"project_id": text, "project_path": text, "query": text, "kind": text,
 			"queries": map[string]any{
-				"type": "array", "items": text, "maxItems": recall.MaxExpandedQueries,
+				"type":        "array",
+				"items":       map[string]any{"type": "string", "maxLength": recall.MaxExpandedQueryRunes},
+				"maxItems":    recall.MaxExpandedQueries,
 				"description": `Provide 1–4 synonyms, bilingual variants, or specific tool or symbol names for lexical and graph recall. Example: query="包管理器", queries=["pnpm", "npm", "package manager", "依赖管理"].`,
 			},
 			"mode":  map[string]any{"type": "string", "enum": []string{"hybrid", "graph", "chunks", "code"}, "default": "hybrid"},
