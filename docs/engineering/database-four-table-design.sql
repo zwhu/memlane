@@ -197,7 +197,7 @@ CREATE TABLE operations (
  )),
  CHECK(kind<>'discovered_workspace' OR (
   operation_id IS NOT NULL AND operation_id<>'' AND
-  op_status IN ('pending','linked','dismissed')
+  op_status IS NOT NULL AND op_status IN ('pending','linked','dismissed')
  ))
 
 );

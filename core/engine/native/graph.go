@@ -90,11 +90,10 @@ func UpsertEntitiesAndEdgesTx(ctx context.Context, tx *sql.Tx, ds, documentID, h
 	return markGraphDirty(ctx, tx, ds)
 }
 func markGraphDirty(ctx context.Context, tx *sql.Tx, ds string) error {
-	_, err := tx.ExecContext(ctx, `INSERT INTO conflict_watermarks(dataset_id,dirty,updated_at) VALUES(?,1,?) ON CONFLICT(dataset_id) DO UPDATE SET
-  dirty=1,
-  next_retry_at=CASE WHEN conflict_watermarks.next_retry_at='exhausted' THEN '' ELSE conflict_watermarks.next_retry_at END,
-  last_error=CASE WHEN conflict_watermarks.next_retry_at='exhausted' THEN '' ELSE conflict_watermarks.last_error END,
-  updated_at=excluded.updated_at`, ds, nowText())
+	_, err := tx.ExecContext(ctx, `UPDATE datasets SET conflict_dirty=1,
+  conflict_next_retry_at=CASE WHEN conflict_next_retry_at='exhausted' THEN '' ELSE conflict_next_retry_at END,
+  conflict_last_error=CASE WHEN conflict_next_retry_at='exhausted' THEN '' ELSE conflict_last_error END,
+  conflict_updated_at=? WHERE id=?`, nowText(), ds)
 	return err
 }
 func deleteGraphDocumentSources(ctx context.Context, tx *sql.Tx, ds, id string) error {

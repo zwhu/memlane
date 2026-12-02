@@ -46,11 +46,9 @@ func (chunkRepo) putEmbedding(ctx context.Context, tx *sql.Tx, c ChunkRecord, sp
 	if _, err := tx.ExecContext(ctx, "INSERT INTO "+table+"(chunk_id,dataset_id,kind,embedding) VALUES(?,?,?,?)", c.ID, c.DatasetID, c.Kind, vectorBytes(vector)); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO chunk_embeddings(space_id,chunk_id,dataset_id,content_hash,embedded_at) VALUES(?,?,?,?,?)
- ON CONFLICT(space_id,chunk_id) DO UPDATE SET content_hash=excluded.content_hash, embedded_at=excluded.embedded_at`, space, c.ID, c.DatasetID, c.ContentHash, nowText()); err != nil {
-		return err
-	}
-	return chunkRepo{}.setVectorState(ctx, tx, c, VectorStateIndexed, "")
+	_, err = tx.ExecContext(ctx, `UPDATE chunks SET vector_state=?,vector_error='',embed_space_id=?,embed_content_hash=?,embedded_at=?
+ WHERE dataset_id=? AND id=? AND content_hash=?`, VectorStateIndexed, space, c.ContentHash, nowText(), c.DatasetID, c.ID, c.ContentHash)
+	return err
 }
 
 func (chunkRepo) setVectorState(ctx context.Context, tx *sql.Tx, c ChunkRecord, state VectorState, message string) error {
@@ -79,10 +77,7 @@ func (chunkRepo) clearDatasetVectors(ctx context.Context, tx *sql.Tx, ds string)
 			}
 		}
 	}
-	if _, err := tx.ExecContext(ctx, "DELETE FROM chunk_embeddings WHERE dataset_id=?", ds); err != nil {
-		return err
-	}
-	_, err = tx.ExecContext(ctx, "UPDATE chunks SET vector_state='stale', vector_error='' WHERE dataset_id=?", ds)
+	_, err = tx.ExecContext(ctx, `UPDATE chunks SET vector_state='stale',vector_error='',embed_space_id=NULL,embed_content_hash='',embedded_at='' WHERE dataset_id=?`, ds)
 	return err
 }
 
@@ -93,7 +88,7 @@ type datasetSpace struct {
 
 func readDatasetSpace(ctx context.Context, tx *sql.Tx, ds string) (datasetSpace, error) {
 	var state datasetSpace
-	err := tx.QueryRowContext(ctx, `SELECT coalesce(active_space_id,''),coalesce(building_space_id,'') FROM dataset_embedding_state WHERE dataset_id=?`, ds).Scan(&state.Active, &state.Building)
+	err := tx.QueryRowContext(ctx, `SELECT coalesce(embed_active_space_id,''),coalesce(embed_building_space_id,'') FROM datasets WHERE id=?`, ds).Scan(&state.Active, &state.Building)
 	if isMissing(err) {
 		err = nil
 	}
@@ -102,8 +97,8 @@ func readDatasetSpace(ctx context.Context, tx *sql.Tx, ds string) (datasetSpace,
 
 func activeDatasetSpace(ctx context.Context, tx *sql.Tx, ds string) (EmbeddingSpaceInfo, error) {
 	var info EmbeddingSpaceInfo
-	err := tx.QueryRowContext(ctx, `SELECT e.id,e.provider,e.model,e.dims,e.mrl_supported FROM dataset_embedding_state s
- JOIN embedding_spaces e ON e.id=s.active_space_id WHERE s.dataset_id=? AND s.backfill_state='ready'`, ds).
+	err := tx.QueryRowContext(ctx, `SELECT e.id,e.provider,e.model,e.dims,e.mrl_supported FROM datasets d
+ JOIN embedding_spaces e ON e.id=d.embed_active_space_id WHERE d.id=? AND d.embed_backfill_state='ready'`, ds).
 		Scan(&info.ID, &info.Provider, &info.Model, &info.Dims, &info.MRLSupported)
 	if isMissing(err) {
 		err = nil
@@ -137,14 +132,13 @@ func ensureSpaceTx(ctx context.Context, tx *sql.Tx, ds string, info EmbeddingSpa
 		return state, nil
 	}
 	if state.Building == info.ID {
-		_, err = tx.ExecContext(ctx, "UPDATE dataset_embedding_state SET backfill_state='building',last_error='',updated_at=? WHERE dataset_id=? AND backfill_state<>'building'", nowText(), ds)
+		_, err = tx.ExecContext(ctx, "UPDATE datasets SET embed_backfill_state='building',embed_last_error='',embed_updated_at=? WHERE id=? AND embed_backfill_state<>'building'", nowText(), ds)
 		return state, err
 	}
 	if err := (chunkRepo{}).clearDatasetVectors(ctx, tx, ds); err != nil {
 		return state, err
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO dataset_embedding_state(dataset_id,building_space_id,backfill_state,updated_at) VALUES(?,?,'building',?)
- ON CONFLICT(dataset_id) DO UPDATE SET active_space_id=NULL,building_space_id=excluded.building_space_id,backfill_state='building',last_error='',updated_at=excluded.updated_at`, ds, info.ID, nowText())
+	_, err = tx.ExecContext(ctx, `UPDATE datasets SET embed_active_space_id=NULL,embed_building_space_id=?,embed_backfill_state='building',embed_last_error='',embed_updated_at=? WHERE id=?`, info.ID, nowText(), ds)
 	state.Active, state.Building = "", info.ID
 	return state, err
 }
@@ -175,18 +169,17 @@ func (e *Engine) startBackfills(ctx context.Context) error {
 	info := e.embedder.Info()
 	err := e.store.WithReadTx(ctx, func(tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, `SELECT d.id FROM datasets d
- LEFT JOIN dataset_embedding_state s ON s.dataset_id=d.id
- LEFT JOIN embedding_spaces a ON a.id=s.active_space_id
- WHERE s.backfill_state='building'
- OR (s.backfill_state='degraded_fts' AND s.building_space_id IS NOT NULL)
- OR (s.backfill_state='ready' AND s.building_space_id IS NULL
+ LEFT JOIN embedding_spaces a ON a.id=d.embed_active_space_id
+ WHERE d.embed_backfill_state='building'
+ OR (d.embed_backfill_state='degraded_fts' AND d.embed_building_space_id IS NOT NULL)
+ OR (d.embed_backfill_state='ready' AND d.embed_building_space_id IS NULL
      AND (a.provider<>? OR a.model<>? OR (? > 0 AND a.dims<>?)))
- OR (s.backfill_state='ready' AND s.active_space_id IS NOT NULL
+ OR (d.embed_backfill_state='ready' AND d.embed_active_space_id IS NOT NULL
  AND EXISTS(SELECT 1 FROM chunks WHERE dataset_id=d.id AND `+activeChunkSQL+`
- AND NOT EXISTS(SELECT 1 FROM chunk_embeddings ce WHERE ce.space_id=s.active_space_id
- AND ce.chunk_id=chunks.id AND ce.content_hash=chunks.content_hash)))
- OR (s.active_space_id IS NULL
- AND coalesce(s.backfill_state,'idle') IN ('idle','degraded_fts')
+ AND (chunks.embed_space_id IS NULL OR chunks.embed_space_id<>d.embed_active_space_id
+      OR chunks.embed_content_hash<>chunks.content_hash)))
+ OR (d.embed_active_space_id IS NULL
+ AND d.embed_backfill_state IN ('idle','degraded_fts')
  AND EXISTS(SELECT 1 FROM chunks WHERE dataset_id=d.id AND `+activeChunkSQL+"))", info.Provider, info.Model, info.Dims, info.Dims)
 		if err != nil {
 			return err
@@ -282,11 +275,11 @@ func (e *Engine) dispatchBackfills() {
 }
 
 const activeChunkSQL = `(chunks.raw_entry_id IS NOT NULL OR EXISTS(SELECT 1 FROM documents d WHERE d.id=chunks.document_id AND d.lifecycle_state='active'))`
-const missingEmbeddingSQL = `NOT EXISTS(SELECT 1 FROM chunk_embeddings ce WHERE ce.space_id=? AND ce.chunk_id=chunks.id AND ce.content_hash=chunks.content_hash)`
+const missingEmbeddingSQL = `(chunks.embed_space_id IS NULL OR chunks.embed_space_id<>? OR chunks.embed_content_hash<>chunks.content_hash)`
 
 func promoteSpace(ctx context.Context, tx *sql.Tx, ds, space string) error {
-	_, err := tx.ExecContext(ctx, `UPDATE dataset_embedding_state SET active_space_id=building_space_id,building_space_id=NULL,backfill_state='ready',last_error='',updated_at=?
- WHERE dataset_id=? AND building_space_id=? AND NOT EXISTS(SELECT 1 FROM chunks WHERE dataset_id=? AND `+activeChunkSQL+" AND "+missingEmbeddingSQL+")", nowText(), ds, space, ds, space)
+	_, err := tx.ExecContext(ctx, `UPDATE datasets SET embed_active_space_id=embed_building_space_id,embed_building_space_id=NULL,embed_backfill_state='ready',embed_last_error='',embed_updated_at=?
+ WHERE id=? AND embed_building_space_id=? AND NOT EXISTS(SELECT 1 FROM chunks WHERE dataset_id=? AND `+activeChunkSQL+" AND "+missingEmbeddingSQL+")", nowText(), ds, space, ds, space)
 	return err
 }
 
@@ -333,8 +326,8 @@ func (e *Engine) backfillDatasetEmbeddings(ctx context.Context, ds string, batch
 			if err := requireDataset(ctx, tx, ds); err != nil {
 				return err
 			}
-			err := tx.QueryRowContext(ctx, `SELECT b.id,b.provider,b.model,b.dims,b.mrl_supported,s.building_space_id IS NOT NULL,s.backfill_state='ready' FROM dataset_embedding_state s
-   JOIN embedding_spaces b ON b.id=COALESCE(s.building_space_id,s.active_space_id) WHERE s.dataset_id=? AND s.backfill_state IN ('building','ready','degraded_fts')`, ds).
+			err := tx.QueryRowContext(ctx, `SELECT b.id,b.provider,b.model,b.dims,b.mrl_supported,d.embed_building_space_id IS NOT NULL,d.embed_backfill_state='ready' FROM datasets d
+   JOIN embedding_spaces b ON b.id=COALESCE(d.embed_building_space_id,d.embed_active_space_id) WHERE d.id=? AND d.embed_backfill_state IN ('building','ready','degraded_fts')`, ds).
 				Scan(&space.ID, &space.Provider, &space.Model, &space.Dims, &space.MRLSupported, &building, &ready)
 			if isMissing(err) {
 				observed, err = readDatasetSpace(ctx, tx, ds)
@@ -401,8 +394,8 @@ func (e *Engine) backfillDatasetEmbeddings(ctx context.Context, ds string, batch
 			if space.ID == "" {
 				if replaceReady != "" {
 					var unchanged bool
-					err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM dataset_embedding_state
- WHERE dataset_id=? AND active_space_id=? AND building_space_id IS NULL AND backfill_state='ready')`, ds, replaceReady).Scan(&unchanged)
+					err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM datasets
+ WHERE id=? AND embed_active_space_id=? AND embed_building_space_id IS NULL AND embed_backfill_state='ready')`, ds, replaceReady).Scan(&unchanged)
 					if err != nil || !unchanged {
 						return err
 					}
@@ -446,15 +439,11 @@ func (e *Engine) embed(ctx context.Context, chunks []ChunkRecord, info Embedding
 
 func writeEmbeddings(ctx context.Context, tx *sql.Tx, chunks []ChunkRecord, space string, vectors [][]float32) error {
 	ds := chunks[0].DatasetID
-	var active, building string
-	err := tx.QueryRowContext(ctx, `SELECT coalesce(active_space_id,''),coalesce(building_space_id,'') FROM dataset_embedding_state WHERE dataset_id=?`, ds).Scan(&active, &building)
-	if isMissing(err) {
-		return nil
-	}
+	state, err := readDatasetSpace(ctx, tx, ds)
 	if err != nil {
 		return err
 	}
-	if active != space && building != space {
+	if state.Active != space && state.Building != space {
 		return nil
 	}
 	wrote := false
@@ -473,9 +462,9 @@ func writeEmbeddings(ctx context.Context, tx *sql.Tx, chunks []ChunkRecord, spac
 		}
 		wrote = true
 	}
-	if wrote && building == space {
-		if _, err := tx.ExecContext(ctx, `UPDATE dataset_embedding_state SET backfill_state='building',last_error='',updated_at=?
- WHERE dataset_id=? AND building_space_id=? AND backfill_state='degraded_fts'`, nowText(), ds, space); err != nil {
+	if wrote && state.Building == space {
+		if _, err := tx.ExecContext(ctx, `UPDATE datasets SET embed_backfill_state='building',embed_last_error='',embed_updated_at=?
+ WHERE id=? AND embed_building_space_id=? AND embed_backfill_state='degraded_fts'`, nowText(), ds, space); err != nil {
 			return err
 		}
 	}
@@ -498,17 +487,16 @@ func (e *Engine) markEmbeddingFailure(ctx context.Context, chunks []ChunkRecord,
 				return err
 			}
 			if state == VectorStateEmbedUnavailable {
-				_, err := tx.ExecContext(ctx, `INSERT INTO dataset_embedding_state(dataset_id,backfill_state,last_error,updated_at)
- VALUES(?,'degraded_fts',?,?) ON CONFLICT(dataset_id) DO UPDATE SET backfill_state='degraded_fts',last_error=excluded.last_error,updated_at=excluded.updated_at`, ds, cause.Error(), nowText())
+				_, err := tx.ExecContext(ctx, `UPDATE datasets SET embed_backfill_state='degraded_fts',embed_last_error=?,embed_updated_at=? WHERE id=?`, cause.Error(), nowText(), ds)
 				if err != nil {
 					return err
 				}
 			}
 		}
 		if space != "" {
-			result, err := tx.ExecContext(ctx, `UPDATE dataset_embedding_state SET last_error=?,updated_at=?,
- backfill_state=CASE WHEN building_space_id=? AND ? THEN 'degraded_fts' ELSE backfill_state END
- WHERE dataset_id=? AND (active_space_id=? OR building_space_id=?)`, cause.Error(), nowText(), space, state == VectorStateEmbedUnavailable, ds, space, space)
+			result, err := tx.ExecContext(ctx, `UPDATE datasets SET embed_last_error=?,embed_updated_at=?,
+ embed_backfill_state=CASE WHEN embed_building_space_id=? AND ? THEN 'degraded_fts' ELSE embed_backfill_state END
+ WHERE id=? AND (embed_active_space_id=? OR embed_building_space_id=?)`, cause.Error(), nowText(), space, state == VectorStateEmbedUnavailable, ds, space, space)
 			if err != nil {
 				return err
 			}
@@ -519,7 +507,7 @@ func (e *Engine) markEmbeddingFailure(ctx context.Context, chunks []ChunkRecord,
 		}
 		for _, c := range chunks {
 			var indexed bool
-			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM chunk_embeddings WHERE chunk_id=? AND content_hash=?)`, c.ID, c.ContentHash).Scan(&indexed); err != nil {
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM chunks WHERE id=? AND embed_space_id IS NOT NULL AND embed_content_hash=?)`, c.ID, c.ContentHash).Scan(&indexed); err != nil {
 				return err
 			}
 			if indexed {

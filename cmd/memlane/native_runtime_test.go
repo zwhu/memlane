@@ -926,7 +926,7 @@ func TestNativeDaemonAgentBridgeRestartReconcilesHandoff(t *testing.T) {
 	if after.Status != "applied" || !after.ActiveCommitted || state.ActiveProfileID != "target" {
 		t.Fatalf("reconciled handoff = %+v, active = %q", after, state.ActiveProfileID)
 	}
-	if got := readDigests("SELECT model_digest,config_digest FROM model_runtime_state"); got != want {
+	if got := readDigests("SELECT model_digest,config_digest FROM model_handoffs WHERE is_current=1"); got != want {
 		t.Fatalf("restart changed engine digests from %v to %v", want, got)
 	}
 	res, err = request("POST", "/v1/generation/handoffs", activation)

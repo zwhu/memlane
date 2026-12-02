@@ -216,7 +216,7 @@ func seedScaleGraph(ctx context.Context, tx *sql.Tx, s scaleFixtureSpec, evidenc
 			}
 		}
 	}
-	_, err := tx.ExecContext(ctx, "UPDATE conflict_watermarks SET dirty=0 WHERE dataset_id=?", scaleDataset)
+	_, err := tx.ExecContext(ctx, "UPDATE datasets SET conflict_dirty=0 WHERE id=?", scaleDataset)
 	return err
 }
 
@@ -238,8 +238,8 @@ func checkScaleCounts(ctx context.Context, e *Engine, s scaleFixtureSpec) error 
 			AND d.content_hash=s.content_hash AND d.lifecycle_state='active'`, s.edges},
 		{`edges o JOIN edges n ON n.dataset_id=o.dataset_id AND n.id=o.superseded_by
 			AND n.seq>o.seq AND n.superseded_by IS NULL`, s.superseded()},
-		{"conflict_watermarks WHERE dirty=0", 1}, {"dataset_embedding_state WHERE backfill_state='ready'", 1},
-		{"chunk_embeddings", n}, {table, n},
+		{"datasets WHERE conflict_dirty=0 AND conflict_updated_at<>''", 1}, {"datasets WHERE embed_backfill_state='ready'", 1},
+		{"chunks WHERE embed_space_id IS NOT NULL AND embed_content_hash=content_hash", n}, {table, n},
 	} {
 		var count int
 		if err := e.store.Reader().QueryRowContext(ctx, "SELECT COUNT(*) FROM "+check.from).Scan(&count); err != nil {

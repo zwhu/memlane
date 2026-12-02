@@ -179,7 +179,7 @@ func TestStoreWALPermissionsAndClosed(t *testing.T) {
 		!slices.Equal(h.Capabilities.SearchModes, []string{"chunks", "hybrid", "graph"}) {
 		t.Fatalf("health: %+v", h)
 	}
-	execSQL(t, e, `INSERT INTO model_runtime_state(singleton_id,mode,model_digest,updated_at) VALUES(1,'ready','digest',?)`, nowText())
+	execSQL(t, e, `INSERT INTO model_handoffs(operation_id,status,model_digest,config_digest,started_at,is_current) VALUES('test','applied','digest','',?,1)`, nowText())
 	h, err = e.Health(t.Context())
 	must(t, err)
 	if h.Mode != "ready" || h.ModelDigest != "digest" {
@@ -295,7 +295,7 @@ func TestEmbeddingSpaceSwitchAndRecall(t *testing.T) {
 			if calls == 2 {
 				var active, building sql.NullString
 				var status string
-				must(t, e.store.Reader().QueryRow("SELECT active_space_id,building_space_id,backfill_state FROM dataset_embedding_state WHERE dataset_id='ds'").Scan(&active, &building, &status))
+				must(t, e.store.Reader().QueryRow("SELECT embed_active_space_id,embed_building_space_id,embed_backfill_state FROM datasets WHERE id='ds'").Scan(&active, &building, &status))
 				if active.Valid || !building.Valid || status != "building" {
 					t.Fatalf("promoted before full coverage: %v %v %s", active, building, status)
 				}
@@ -791,7 +791,7 @@ func TestKNNCandidatesOversampleAndExactFallback(t *testing.T) {
 	})
 }
 
-func TestEdgeIndexesAppliedOnExistingStoreOpen(t *testing.T) {
+func TestEdgeIndexesAndGraphPreservedOnV2Reopen(t *testing.T) {
 	ctx := t.Context()
 	path := t.TempDir()
 	e, err := Open(ctx, Config{StorePath: path})
@@ -833,13 +833,18 @@ func TestEdgeIndexesAppliedOnExistingStoreOpen(t *testing.T) {
 		t.Fatalf("unexpected filtered graph: %+v, supporting docs %v", beforeFiltered, filteredDocs)
 	}
 
-	execSQL(t, e, "DROP INDEX idx_edges_src")
-	execSQL(t, e, "DROP INDEX idx_edges_dst")
+	var schemaVersion int
+	must(t, e.store.Reader().QueryRowContext(ctx, "PRAGMA schema_version").Scan(&schemaVersion))
 	must(t, e.Close())
 	reopened, err := Open(ctx, Config{StorePath: path})
 	must(t, err)
 	t.Cleanup(func() { must(t, reopened.Close()) })
 
+	var reopenedVersion int
+	must(t, reopened.store.Reader().QueryRowContext(ctx, "PRAGMA schema_version").Scan(&reopenedVersion))
+	if reopenedVersion != schemaVersion {
+		t.Fatalf("schema was rewritten on v2 reopen: %d -> %d", schemaVersion, reopenedVersion)
+	}
 	var count int
 	must(t, reopened.store.Reader().QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master
  WHERE type='index' AND tbl_name='edges' AND name IN ('idx_edges_src','idx_edges_dst')`).Scan(&count))

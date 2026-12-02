@@ -1,12 +1,18 @@
 package domain
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 func TestDiscoveredWorkspacesLifecycleAndCap(t *testing.T) {
@@ -216,4 +222,91 @@ func TestMigrateV24ToV25PreservesRecallForeignKeys(t *testing.T) {
 	if err != nil || len(pending) != 1 || pending[0].WorkspacePath != filepath.Clean(ws) {
 		t.Fatalf("pending after migration = %+v (err=%v)", pending, err)
 	}
+}
+
+func TestDiscoveredWorkspaceRejectsNullStatus(t *testing.T) {
+	const insertNullStatus = `INSERT INTO operations(kind,operation_id,op_status,event_at,created_at,updated_at)
+		VALUES('discovered_workspace','/tmp/null-status',NULL,'2026-12-02T00:00:00Z','2026-12-02T00:00:00Z','2026-12-02T00:00:00Z')`
+	assertRejected := func(t *testing.T, store *Store) {
+		t.Helper()
+		_, err := store.DB().ExecContext(t.Context(), insertNullStatus)
+		var sqliteErr *sqlite.Error
+		if !errors.As(err, &sqliteErr) || sqliteErr.Code() != sqlite3.SQLITE_CONSTRAINT_CHECK {
+			t.Fatalf("inserting NULL workspace status returned %v, want a CHECK constraint violation", err)
+		}
+	}
+
+	t.Run("fresh", func(t *testing.T) {
+		store, err := OpenStore(filepath.Join(t.TempDir(), "memlane.sqlite3"))
+		must(t, err)
+		t.Cleanup(func() { _ = store.Close() })
+		assertRejected(t, store)
+	})
+
+	t.Run("published v25", func(t *testing.T) {
+		ctx := t.Context()
+		path := filepath.Join(t.TempDir(), "memlane.sqlite3")
+		store, err := OpenStore(path)
+		must(t, err)
+		t.Cleanup(func() { _ = store.Close() })
+
+		oldDDL := strings.Replace(operationsDiscoveredWorkspaceDDL,
+			"op_status IS NOT NULL AND op_status IN ('pending','linked','dismissed')",
+			"op_status IN ('pending','linked','dismissed')", 1)
+		must(t, store.WithTx(ctx, func(tx *sql.Tx) error {
+			// Rebuild the empty operations table under the old CHECK and probe it
+			// before seeding the published store with valid rows.
+			return execSQL(ctx, tx, `DROP TABLE operations;`+oldDDL+insertNullStatus+`;
+				DELETE FROM operations WHERE kind='discovered_workspace' AND operation_id='/tmp/null-status';`)
+		}))
+		_, err = store.RecordRecallEvent(ctx, RecallEventInput{
+			AgentID: "codex-1", EventID: "evt-1", Channel: "automatic", ReceivedAt: NowUTCNS(),
+			Hits: []RecallHit{{DatasetID: "ds-1", DocumentID: "doc-1"}},
+		})
+		must(t, err)
+		// A hit with a lower row ID requires the migration to copy its recall first.
+		must(t, execSQL(ctx, store.DB(), `UPDATE operations SET rid=0 WHERE kind='hit'`))
+		workspacePath := filepath.Join(t.TempDir(), "workspace")
+		must(t, store.RecordDiscoveredWorkspace(ctx, DiscoveredWorkspaceInput{WorkspacePath: workspacePath}))
+		var publishedAt string
+		must(t, store.DB().QueryRowContext(ctx, `SELECT schema_updated_at FROM registry WHERE record_kind='global'`).Scan(&publishedAt))
+		must(t, store.Close())
+
+		reopened, err := OpenStore(path)
+		must(t, err)
+		t.Cleanup(func() { _ = reopened.Close() })
+		version, err := reopened.SchemaVersion()
+		must(t, err)
+		var updatedAt string
+		must(t, reopened.DB().QueryRowContext(ctx, `SELECT schema_updated_at FROM registry WHERE record_kind='global'`).Scan(&updatedAt))
+		if version != 25 || updatedAt != publishedAt {
+			t.Fatalf("publication metadata after repair = (%d, %q), want (25, %q)", version, updatedAt, publishedAt)
+		}
+		var hits, violations int
+		must(t, reopened.DB().QueryRowContext(ctx, `SELECT count(*) FROM recall_events
+			JOIN recall_hits USING (agent_id,event_id)
+			WHERE agent_id='codex-1' AND event_id='evt-1' AND dataset_id='ds-1' AND document_id='doc-1'`).Scan(&hits))
+		must(t, reopened.DB().QueryRowContext(ctx, `SELECT count(*) FROM pragma_foreign_key_check`).Scan(&violations))
+		if hits != 1 || violations != 0 {
+			t.Fatalf("after repair: found %d matching recall/hit pairs and %d foreign key violations", hits, violations)
+		}
+		pending, err := reopened.ListPendingDiscoveredWorkspaces(ctx, 10)
+		must(t, err)
+		if len(pending) != 1 || pending[0].WorkspacePath != workspacePath {
+			t.Fatalf("pending workspaces after repair = %+v, want %q", pending, workspacePath)
+		}
+		assertRejected(t, reopened)
+		must(t, reopened.Close())
+
+		before, err := os.ReadFile(path)
+		must(t, err)
+		current, err := OpenStore(path)
+		must(t, err)
+		must(t, current.Close())
+		after, err := os.ReadFile(path)
+		must(t, err)
+		if !bytes.Equal(before, after) {
+			t.Fatal("opening the repaired store changed the database")
+		}
+	})
 }

@@ -65,8 +65,8 @@ func (e *Engine) reviewDatasetConflicts(ctx context.Context, ds string, backgrou
 	defer unlock()
 	if background {
 		var due bool
-		err := e.store.Reader().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM conflict_watermarks
- WHERE dataset_id=? AND `+pendingAutoConflictReview+` AND next_retry_at<=?)`, ds, nowText()).Scan(&due)
+		err := e.store.Reader().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM datasets
+ WHERE id=? AND `+pendingAutoConflictReview+` AND conflict_next_retry_at<=?)`, ds, nowText()).Scan(&due)
 		if err != nil || !due {
 			return err
 		}
@@ -102,9 +102,9 @@ func (e *Engine) conflictSnapshot(ctx context.Context, ds string) (s reviewSnaps
 		if err := tx.QueryRowContext(ctx, "SELECT coalesce(max(seq),0) FROM edges WHERE dataset_id=?", ds).Scan(&s.start); err != nil {
 			return err
 		}
-		failed := "[]"
-		err := tx.QueryRowContext(ctx, `SELECT last_reviewed_seq,dirty,failed_entity_ids_json,updated_at FROM conflict_watermarks WHERE dataset_id=?`, ds).Scan(&s.last, &s.dirty, &failed, &s.updated)
-		if err != nil && !isMissing(err) {
+		var failed string
+		err := tx.QueryRowContext(ctx, `SELECT conflict_last_reviewed_seq,conflict_dirty,conflict_failed_entity_ids_json,conflict_updated_at FROM datasets WHERE id=?`, ds).Scan(&s.last, &s.dirty, &failed, &s.updated)
+		if err != nil {
 			return err
 		}
 		if failed == "" {
@@ -353,7 +353,7 @@ func applyConflictReviewTx(ctx context.Context, tx *sql.Tx, ds string, plan conf
 	stamp := now.Format(timestampLayout)
 	if plan.err != nil {
 		var prevErr, prevRetry, prevUpdated string
-		err := tx.QueryRowContext(ctx, `SELECT last_error,next_retry_at,updated_at FROM conflict_watermarks WHERE dataset_id=?`, ds).Scan(&prevErr, &prevRetry, &prevUpdated)
+		err := tx.QueryRowContext(ctx, `SELECT conflict_last_error,conflict_next_retry_at,conflict_updated_at FROM datasets WHERE id=?`, ds).Scan(&prevErr, &prevRetry, &prevUpdated)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return 0, false, err
 		}
@@ -373,17 +373,16 @@ func applyConflictReviewTx(ctx context.Context, tx *sql.Tx, ds string, plan conf
 			retry = now.Add(delay).Format(timestampLayout)
 		}
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO conflict_watermarks(dataset_id,last_reviewed_seq,dirty,failed_entity_ids_json,last_error,next_retry_at,updated_at)
-  VALUES(?,?,?,?,?,?,?) ON CONFLICT(dataset_id) DO UPDATE SET last_reviewed_seq=excluded.last_reviewed_seq,
-  dirty=excluded.dirty OR (conflict_watermarks.dirty AND conflict_watermarks.updated_at<>?),
-  failed_entity_ids_json=excluded.failed_entity_ids_json,last_error=excluded.last_error,next_retry_at=excluded.next_retry_at,updated_at=excluded.updated_at`,
-		ds, plan.anchor, len(plan.failed) > 0, jsonList(plan.failed), lastError, retry, stamp, plan.updated)
+	_, err = tx.ExecContext(ctx, `UPDATE datasets SET
+  conflict_last_reviewed_seq=?, conflict_dirty=? OR (conflict_dirty=1 AND conflict_updated_at<>?),
+  conflict_failed_entity_ids_json=?, conflict_last_error=?, conflict_next_retry_at=?, conflict_updated_at=?
+ WHERE id=?`, plan.anchor, len(plan.failed) > 0, plan.updated, jsonList(plan.failed), lastError, retry, stamp, ds)
 	return nextRetries, exhausted, err
 }
 
-const pendingConflictReview = "(dirty=1 OR (failed_entity_ids_json<>'' AND failed_entity_ids_json<>'[]'))"
+const pendingConflictReview = "(conflict_dirty=1 OR (conflict_failed_entity_ids_json<>'' AND conflict_failed_entity_ids_json<>'[]'))"
 
-const pendingAutoConflictReview = pendingConflictReview + " AND next_retry_at<>'" + conflictRetryExhausted + "'"
+const pendingAutoConflictReview = pendingConflictReview + " AND conflict_next_retry_at<>'" + conflictRetryExhausted + "'"
 
 func (e *Engine) wakeConflictRecovery() {
 	select {
@@ -406,8 +405,8 @@ func (e *Engine) recoverConflictReviews() {
 			continue
 		}
 		var ds, retry string
-		err := e.store.Reader().QueryRowContext(e.bgCtx, `SELECT dataset_id,next_retry_at FROM conflict_watermarks
- WHERE `+pendingAutoConflictReview+` ORDER BY next_retry_at,dataset_id LIMIT 1`).Scan(&ds, &retry)
+		err := e.store.Reader().QueryRowContext(e.bgCtx, `SELECT id,conflict_next_retry_at FROM datasets
+ WHERE `+pendingAutoConflictReview+` ORDER BY conflict_next_retry_at,id LIMIT 1`).Scan(&ds, &retry)
 		if errors.Is(err, sql.ErrNoRows) {
 			if !e.waitForConflictRecovery(0) {
 				return

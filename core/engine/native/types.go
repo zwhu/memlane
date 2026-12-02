@@ -18,6 +18,7 @@ const (
 	EngineName               = "native"
 	EngineVersion            = "0.1.0"
 	NativeDBFilename         = "memory.sqlite3"
+	NativeSchemaVersion      = 2
 	RawQADocPrefix           = "rawqa:"
 	ReservedProfileDatasetID = "ml-user-profiles"
 	ReservedCommonDatasetID  = "common"
@@ -45,6 +46,7 @@ const (
 	DatasetKindProject DatasetKind = "project"
 	DatasetKindCommon  DatasetKind = "common"
 	DatasetKindProfile DatasetKind = "profile"
+	DatasetKindCode    DatasetKind = "code"
 )
 
 type ContentRootState string
@@ -62,6 +64,7 @@ const (
 	DocumentKindDirect  DocumentKind = "direct"
 	DocumentKindFile    DocumentKind = "file"
 	DocumentKindProfile DocumentKind = "profile"
+	DocumentKindCode    DocumentKind = "code"
 )
 
 type ExtractState string
@@ -116,6 +119,7 @@ const (
 	ChunkKindDirect ChunkKind = "direct"
 	ChunkKindFile   ChunkKind = "file"
 	ChunkKindQA     ChunkKind = "qa"
+	ChunkKindCode   ChunkKind = "code"
 )
 
 type VectorState string
@@ -280,9 +284,8 @@ type ChunkRecord struct {
 	CreatedAt   string
 }
 
-// ChunkRepo is the single transactional mutation gateway for chunks, chunks_fts,
-// chunk_embeddings, and chunks_vec_<dims>. Direct writes to chunks or its shadow
-// indexes outside ChunkRepo are prohibited.
+// ChunkRepo is the single transactional mutation gateway for chunks and their
+// chunks_fts and chunks_vec_<dims> indexes.
 type ChunkRepo interface {
 	InsertTx(ctx context.Context, tx *sql.Tx, chunk ChunkRecord) (int64, error)
 	UpdateTx(ctx context.Context, tx *sql.Tx, chunk ChunkRecord) error
@@ -330,8 +333,8 @@ type ModelHandoffRecord struct {
 	FinishedAt     string
 }
 
-// ModelStateStore persists model_runtime_state and model_handoffs for crash
-// recovery Timeline #2 and idempotent ApplyModel replay.
+// ModelStateStore persists model handoffs and the current model for crash recovery
+// Timeline #2 and idempotent ApplyModel replay.
 type ModelStateStore interface {
 	LoadRuntimeState(ctx context.Context) (ModelRuntimeSnapshot, error)
 	GetHandoff(ctx context.Context, operationID string) (ModelHandoffRecord, bool, error)

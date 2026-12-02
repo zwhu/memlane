@@ -61,7 +61,17 @@ func OpenStore(path string) (*Store, error) {
 		}
 		if published {
 			if version == SchemaVersion {
-				return nil
+				var operationsDDL string
+				if err := tx.QueryRowContext(ctx, `SELECT sql FROM sqlite_schema WHERE type='table' AND name='operations'`).Scan(&operationsDDL); err != nil {
+					return err
+				}
+				if strings.Contains(operationsDDL, discoveredWorkspaceStatusCheck) {
+					return nil
+				}
+				if err := migrateDiscoveredWorkspaces(ctx, tx); err != nil {
+					return fmt.Errorf("repair discovered workspace status constraint: %w", err)
+				}
+				return validatePublishedStore(ctx, tx, SchemaVersion)
 			}
 			if version < 24 {
 				if err := migrateArchiveSessions(ctx, tx); err != nil {

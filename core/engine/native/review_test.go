@@ -61,7 +61,7 @@ func TestAutomaticBackfill(t *testing.T) {
 			}
 			if mode == "ensure" {
 				// Keep the startup recovery independent of the public trigger.
-				execSQL(t, e, `INSERT INTO dataset_embedding_state(dataset_id,backfill_state,updated_at) VALUES('ds','failed','')`)
+				execSQL(t, e, `UPDATE datasets SET embed_backfill_state='failed' WHERE id='ds'`)
 			}
 			must(t, e.Close())
 
@@ -77,10 +77,9 @@ func TestAutomaticBackfill(t *testing.T) {
 			}
 			waitBackfillState(t, reopened, "ready")
 			var total, covered int
-			must(t, reopened.store.Reader().QueryRow(`SELECT count(*),count(ce.chunk_id)
- FROM chunks c JOIN dataset_embedding_state s ON s.dataset_id=c.dataset_id
- LEFT JOIN chunk_embeddings ce ON ce.space_id=s.active_space_id AND ce.chunk_id=c.id AND ce.content_hash=c.content_hash
- WHERE c.dataset_id='ds' AND s.active_space_id IS NOT NULL AND s.building_space_id IS NULL`).Scan(&total, &covered))
+			must(t, reopened.store.Reader().QueryRow(`SELECT count(*),count(*) FILTER (WHERE c.embed_space_id=d.embed_active_space_id AND c.embed_content_hash=c.content_hash)
+ FROM chunks c JOIN datasets d ON d.id=c.dataset_id
+ WHERE c.dataset_id='ds' AND d.embed_active_space_id IS NOT NULL AND d.embed_building_space_id IS NULL`).Scan(&total, &covered))
 			if total != 1 || covered != total {
 				t.Fatalf("coverage %d/%d", covered, total)
 			}
@@ -119,11 +118,10 @@ func TestRestartReconcilesReadySpaceMismatch(t *testing.T) {
 				var model sql.NullString
 				var dims sql.NullInt64
 				var covered int
-				must(t, e.store.Reader().QueryRow(`SELECT b.model,b.dims,count(ce.chunk_id)
- FROM dataset_embedding_state s LEFT JOIN embedding_spaces b ON b.id=s.active_space_id
- LEFT JOIN chunks c ON c.dataset_id=s.dataset_id
- LEFT JOIN chunk_embeddings ce ON ce.space_id=b.id AND ce.chunk_id=c.id AND ce.content_hash=c.content_hash
- WHERE s.dataset_id='ds' AND s.backfill_state='ready' AND s.building_space_id IS NULL`).Scan(&model, &dims, &covered))
+				must(t, e.store.Reader().QueryRow(`SELECT b.model,b.dims,count(*) FILTER (WHERE c.embed_space_id=b.id AND c.embed_content_hash=c.content_hash)
+ FROM datasets d LEFT JOIN embedding_spaces b ON b.id=d.embed_active_space_id
+ LEFT JOIN chunks c ON c.dataset_id=d.id
+ WHERE d.id='ds' AND d.embed_backfill_state='ready' AND d.embed_building_space_id IS NULL`).Scan(&model, &dims, &covered))
 				if model.String == "b" && dims.Int64 == 8 && covered == len(docs) {
 					break
 				}
@@ -168,9 +166,9 @@ func TestDegradedFTSResumeReusesChunksAndRejectsMismatch(t *testing.T) {
 	assertPartialSpace := func(e *Engine) {
 		t.Helper()
 		var state, space, hash string
-		must(t, e.store.Reader().QueryRow(`SELECT s.backfill_state,s.building_space_id,ce.content_hash
- FROM dataset_embedding_state s JOIN chunk_embeddings ce ON ce.space_id=s.building_space_id
- WHERE s.dataset_id='ds' AND s.active_space_id IS NULL AND ce.chunk_id=?`, firstID).Scan(&state, &space, &hash))
+		must(t, e.store.Reader().QueryRow(`SELECT d.embed_backfill_state,d.embed_building_space_id,c.embed_content_hash
+ FROM datasets d JOIN chunks c ON c.dataset_id=d.id AND c.embed_space_id=d.embed_building_space_id
+ WHERE d.id='ds' AND d.embed_active_space_id IS NULL AND c.id=?`, firstID).Scan(&state, &space, &hash))
 		if state != "degraded_fts" || space != target.Info.ID || hash != first.ContentHash ||
 			!slices.Equal(nearest(t, e, "ds", 8), []int64{firstID}) {
 			t.Fatalf("partial target state=%q space=%q hash=%q", state, space, hash)
@@ -204,8 +202,8 @@ func TestDegradedFTSResumeReusesChunksAndRejectsMismatch(t *testing.T) {
 	}
 	var active, lastError string
 	var building sql.NullString
-	must(t, e.store.Reader().QueryRow(`SELECT active_space_id,building_space_id,last_error
- FROM dataset_embedding_state WHERE dataset_id='ds'`).Scan(&active, &building, &lastError))
+	must(t, e.store.Reader().QueryRow(`SELECT embed_active_space_id,embed_building_space_id,embed_last_error
+ FROM datasets WHERE id='ds'`).Scan(&active, &building, &lastError))
 	if active != target.Info.ID || building.Valid || lastError != "" {
 		t.Fatalf("promoted target active=%q building=%v last_error=%q", active, building, lastError)
 	}
@@ -237,7 +235,7 @@ func waitBackfillState(t *testing.T, e *Engine, want string) {
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		var state string
-		err := e.store.Reader().QueryRowContext(t.Context(), "SELECT backfill_state FROM dataset_embedding_state WHERE dataset_id='ds'").Scan(&state)
+		err := e.store.Reader().QueryRowContext(t.Context(), "SELECT embed_backfill_state FROM datasets WHERE id='ds'").Scan(&state)
 		if !errors.Is(err, sql.ErrNoRows) {
 			must(t, err)
 		}

@@ -36,11 +36,12 @@ func OpenStore(ctx context.Context, path string, maxReadConns int) (Store, error
 	if err != nil {
 		return nil, fmt.Errorf("prepare SQLite directory: %w", err)
 	}
-	preMain, err := prepareSQLiteFiles(dirFD, path)
+	dsn := (&url.URL{Scheme: "file", Path: path}).String()
+	preMain, version, err := prepareSQLiteFiles(ctx, dirFD, path, dsn)
 	if err != nil {
 		return nil, err
 	}
-	dsn := (&url.URL{Scheme: "file", Path: path}).String() + "?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=journal_size_limit(4194304)&_pragma=cache_size(-8192)&_pragma=temp_store(MEMORY)"
+	dsn += "?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=journal_size_limit(4194304)&_pragma=cache_size(-8192)&_pragma=temp_store(MEMORY)"
 	writer, err := sql.Open("sqlite", dsn+"&_txlock=immediate")
 	if err != nil {
 		return nil, err
@@ -62,10 +63,9 @@ func OpenStore(ctx context.Context, path string, maxReadConns int) (Store, error
 	if err := verifySQLiteFiles(path, &preDir, &preMain); err != nil {
 		return nil, errors.Join(err, writer.Close(), reader.Close())
 	}
-	err = s.WithWriteTx(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, SchemaSQL)
-		return err
-	})
+	if version == 0 {
+		err = s.upgradeSchema(ctx)
+	}
 	if err == nil {
 		err = verifySQLiteFiles(path, &preDir, &preMain)
 	}
@@ -185,19 +185,51 @@ func statSQLiteDir(fd int, err error) (int, unix.Stat_t, error) {
 	return fd, st, nil
 }
 
-func prepareSQLiteFiles(dirFD int, path string) (_ unix.Stat_t, err error) {
+func prepareSQLiteFiles(ctx context.Context, dirFD int, path, dsn string) (_ unix.Stat_t, version int, err error) {
 	defer func() { err = errors.Join(err, unix.Close(dirFD)) }()
 	base := filepath.Base(path)
+	// Validate the paths before SQLite opens them. Reject unsupported databases
+	// before preparing sidecars or allowing the writer to switch to WAL.
+	var existing unix.Stat_t
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		var st unix.Stat_t
+		err := unix.Fstatat(dirFD, base+suffix, &st, unix.AT_SYMLINK_NOFOLLOW)
+		if errors.Is(err, unix.ENOENT) {
+			continue
+		}
+		if err != nil {
+			return unix.Stat_t{}, 0, err
+		}
+		switch st.Mode & unix.S_IFMT {
+		case unix.S_IFLNK:
+			return unix.Stat_t{}, 0, fmt.Errorf("open SQLite file %q: %w", path+suffix, unix.ELOOP)
+		case unix.S_IFREG:
+			if suffix == "" {
+				existing = st
+			}
+		default:
+			return unix.Stat_t{}, 0, fmt.Errorf("SQLite entry %q must be a regular file", path+suffix)
+		}
+	}
+	if existing.Mode != 0 {
+		version, err = inspectSQLiteSchema(ctx, dsn)
+		if err != nil {
+			return unix.Stat_t{}, 0, err
+		}
+	}
 	main, err := prepareSQLiteFileAt(dirFD, path, base)
 	if err != nil {
-		return unix.Stat_t{}, err
+		return unix.Stat_t{}, 0, err
+	}
+	if existing.Mode != 0 && (existing.Dev != main.Dev || existing.Ino != main.Ino) {
+		return unix.Stat_t{}, 0, fmt.Errorf("invalid or replaced SQLite file %q", path)
 	}
 	for _, suffix := range []string{"-wal", "-shm"} {
 		if _, err := prepareSQLiteFileAt(dirFD, path+suffix, base+suffix); err != nil {
-			return unix.Stat_t{}, err
+			return unix.Stat_t{}, 0, err
 		}
 	}
-	return main, nil
+	return main, version, nil
 }
 
 func prepareSQLiteFileAt(dirFD int, fullPath, name string) (unix.Stat_t, error) {
@@ -362,7 +394,8 @@ func (s *sqliteStore) VerifyExtensions(ctx context.Context) error {
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM chunks_fts WHERE chunks_fts MATCH '"nativeextensionprobe"'`).Scan(&count); err != nil {
 			return err
 		}
-		rows, err := tx.QueryContext(ctx, `SELECT DISTINCT e.dims FROM embedding_spaces e JOIN dataset_embedding_state s ON e.id=s.active_space_id OR e.id=s.building_space_id`)
+		rows, err := tx.QueryContext(ctx, `SELECT DISTINCT e.dims FROM embedding_spaces e JOIN datasets d
+ ON e.id=d.embed_active_space_id OR e.id=d.embed_building_space_id`)
 		if err != nil {
 			return err
 		}

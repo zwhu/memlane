@@ -158,7 +158,7 @@ func TestEmbeddingFailureKeepsFTSAndPropagatesStorageErrors(t *testing.T) {
 	}
 
 	// Make Tx2 fail after Tx1 commits, while retaining the live FTS index.
-	execSQL(t, e, `CREATE TRIGGER reject_vectors BEFORE INSERT ON chunk_embeddings BEGIN SELECT RAISE(ABORT,'receipt storage failure'); END`)
+	execSQL(t, e, `CREATE TRIGGER reject_vectors BEFORE UPDATE OF embed_space_id ON chunks WHEN NEW.embed_space_id IS NOT NULL BEGIN SELECT RAISE(ABORT,'receipt storage failure'); END`)
 	fail = false
 	resultIngest, err := e.Ingest(t.Context(), engine.IngestRequest{Scope: engine.Scope{DatasetID: "ds"}, Kind: engine.IngestKindDocument, Content: "storagefailure"})
 	if err == nil || errors.Is(err, ErrEmbedderUnavailable) || !strings.Contains(err.Error(), "receipt storage failure") || len(lexicalIDs(t, e, "ds", "storagefailure")) != 1 {
@@ -199,7 +199,7 @@ func TestBackfillRechecksContentOutsideWriteTransaction(t *testing.T) {
 	}
 	must(t, e.BackfillDatasetEmbeddings(t.Context(), "ds", 1))
 	var hash string
-	must(t, e.store.Reader().QueryRow("SELECT content_hash FROM chunk_embeddings WHERE chunk_id=?", ids[0]).Scan(&hash))
+	must(t, e.store.Reader().QueryRow("SELECT embed_content_hash FROM chunks WHERE id=?", ids[0]).Scan(&hash))
 	if calls != 2 || hash != contentHash("afterchange") || len(lexicalIDs(t, e, "ds", "beforechange")) != 0 || len(lexicalIDs(t, e, "ds", "afterchange")) != 1 {
 		t.Fatalf("calls %d hash %s", calls, hash)
 	}
@@ -248,7 +248,7 @@ func TestIngestDoesNotOverwriteConcurrentSpaceSwitch(t *testing.T) {
 		t.Fatal("old space leaked during switch")
 	}
 	var model string
-	must(t, e.store.Reader().QueryRow(`SELECT es.model FROM dataset_embedding_state s JOIN embedding_spaces es ON s.building_space_id=es.id WHERE s.dataset_id='ds'`).Scan(&model))
+	must(t, e.store.Reader().QueryRow(`SELECT es.model FROM datasets d JOIN embedding_spaces es ON d.embed_building_space_id=es.id WHERE d.id='ds'`).Scan(&model))
 	if model != "b" {
 		t.Fatal(model, before.DocumentID)
 	}

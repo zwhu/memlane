@@ -49,6 +49,8 @@ type discoveredWorkspacePayload struct {
 	LinkedProjectID string `json:"linked_project_id,omitempty"`
 }
 
+const discoveredWorkspaceStatusCheck = `op_status IS NOT NULL AND op_status IN ('pending','linked','dismissed')`
+
 const operationsDiscoveredWorkspaceDDL = operationsTableStart + operationsWorkKinds + `,'model_receipt','discovered_workspace')),` +
 	operationsWorkFields + `, receipt_order INTEGER,` + operationsWorkConstraints + `,
  CHECK(kind<>'model_receipt' OR (
@@ -58,7 +60,7 @@ const operationsDiscoveredWorkspaceDDL = operationsTableStart + operationsWorkKi
  )),
  CHECK(kind<>'discovered_workspace' OR (
   operation_id IS NOT NULL AND operation_id<>'' AND
-  op_status IN ('pending','linked','dismissed')
+  ` + discoveredWorkspaceStatusCheck + `
  ))
 ` + operationsWorkIndexes + `
 CREATE UNIQUE INDEX idx_operations_model_receipt ON operations(namespace,operation_id) WHERE kind='model_receipt';

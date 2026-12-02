@@ -213,8 +213,10 @@ func (e *Engine) Health(ctx context.Context) (engine.HealthStatus, error) {
 		return status, err
 	}
 	err = e.store.WithReadTx(ctx, func(tx *sql.Tx) error {
-		err := tx.QueryRowContext(ctx, "SELECT mode,model_digest FROM model_runtime_state WHERE singleton_id=1").Scan(&status.Mode, &status.ModelDigest)
-		if err != nil && !isMissing(err) {
+		err := tx.QueryRowContext(ctx, "SELECT model_digest FROM model_handoffs WHERE is_current=1").Scan(&status.ModelDigest)
+		if err == nil {
+			status.Mode = engine.HealthModeReady
+		} else if !isMissing(err) {
 			return err
 		}
 		if e.embedder == nil {
@@ -222,8 +224,8 @@ func (e *Engine) Health(ctx context.Context) (engine.HealthStatus, error) {
 		}
 		info := e.embedder.Info()
 		var ready bool
-		err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM dataset_embedding_state s JOIN embedding_spaces es ON es.id=s.active_space_id
-    WHERE s.backfill_state='ready' AND es.provider=? AND es.model=? AND (?=0 OR es.dims=?))`, info.Provider, info.Model, info.Dims, info.Dims).Scan(&ready)
+		err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM datasets d JOIN embedding_spaces es ON es.id=d.embed_active_space_id
+    WHERE d.embed_backfill_state='ready' AND es.provider=? AND es.model=? AND (?=0 OR es.dims=?))`, info.Provider, info.Model, info.Dims, info.Dims).Scan(&ready)
 		if ready && info.Egress != EmbeddingEgressDisabled {
 			status.VectorMode = string(VectorModeHybrid)
 		}
@@ -510,7 +512,7 @@ func (e *Engine) encodeCommittedChunks(ctx context.Context, chunks []ChunkRecord
 		if err := writeEmbeddings(ctx, tx, chunks, space.Info.ID, vectors); err != nil {
 			return err
 		}
-		return tx.QueryRowContext(ctx, "SELECT backfill_state='building' FROM dataset_embedding_state WHERE dataset_id=?", ds).Scan(&building)
+		return tx.QueryRowContext(ctx, "SELECT embed_backfill_state='building' FROM datasets WHERE id=?", ds).Scan(&building)
 	})
 	if err == nil && building {
 		e.scheduleBackfill(ds)

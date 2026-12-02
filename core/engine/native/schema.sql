@@ -1,11 +1,31 @@
-PRAGMA foreign_keys = ON;
+CREATE TABLE IF NOT EXISTS embedding_spaces (
+    id            TEXT PRIMARY KEY,
+    provider      TEXT NOT NULL,
+    model         TEXT NOT NULL,
+    dims          INTEGER NOT NULL CHECK(dims > 0),
+    mrl_supported INTEGER NOT NULL DEFAULT 0,
+    created_at    TEXT NOT NULL,
+    UNIQUE(provider, model, dims)
+);
 
 CREATE TABLE IF NOT EXISTS datasets (
-    id         TEXT PRIMARY KEY,
-    name       TEXT NOT NULL,
-    kind       TEXT NOT NULL DEFAULT 'project' CHECK(kind IN ('project','common','profile')),
-    protected  INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL
+    id                              TEXT PRIMARY KEY,
+    name                            TEXT NOT NULL,
+    kind                            TEXT NOT NULL DEFAULT 'project' CHECK(kind IN ('project','common','profile','code')),
+    protected                       INTEGER NOT NULL DEFAULT 0,
+    created_at                      TEXT NOT NULL,
+    embed_active_space_id           TEXT NULL REFERENCES embedding_spaces(id),
+    embed_building_space_id         TEXT NULL REFERENCES embedding_spaces(id),
+    embed_backfill_state            TEXT NOT NULL DEFAULT 'idle'
+                                    CHECK(embed_backfill_state IN ('idle','building','ready','degraded_fts','failed')),
+    embed_last_error                TEXT NOT NULL DEFAULT '',
+    embed_updated_at                TEXT NOT NULL DEFAULT '',
+    conflict_last_reviewed_seq      INTEGER NOT NULL DEFAULT 0,
+    conflict_dirty                  INTEGER NOT NULL DEFAULT 0,
+    conflict_failed_entity_ids_json TEXT NOT NULL DEFAULT '[]',
+    conflict_last_error             TEXT NOT NULL DEFAULT '',
+    conflict_next_retry_at          TEXT NOT NULL DEFAULT '',
+    conflict_updated_at             TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS project_content_roots (
@@ -19,11 +39,10 @@ CREATE TABLE IF NOT EXISTS project_content_roots (
     UNIQUE(dataset_id, root_id)
 );
 
--- Documents table: stores memory / common / direct / file / profile records.
 CREATE TABLE IF NOT EXISTS documents (
     id                 TEXT PRIMARY KEY,
     dataset_id         TEXT NOT NULL REFERENCES datasets(id) ON DELETE CASCADE,
-    kind               TEXT NOT NULL CHECK(kind IN ('memory','common','direct','file','profile')),
+    kind               TEXT NOT NULL CHECK(kind IN ('memory','common','direct','file','profile','code')),
     idempotency_key    TEXT NOT NULL DEFAULT '',
     title              TEXT NOT NULL DEFAULT '',
     content            TEXT NOT NULL,
@@ -48,7 +67,7 @@ CREATE TABLE IF NOT EXISTS documents (
     created_at         TEXT NOT NULL,
     updated_at         TEXT NOT NULL,
     UNIQUE(dataset_id, id),
-    CHECK((kind = 'file' AND root_id IS NOT NULL) OR (kind <> 'file' AND root_id IS NULL)),
+    CHECK((kind IN ('file','code') AND root_id IS NOT NULL) OR (kind NOT IN ('file','code') AND root_id IS NULL)),
     CHECK(superseded_by_doc IS NULL OR superseded_by_doc <> id),
     FOREIGN KEY(dataset_id, root_id)           REFERENCES project_content_roots(dataset_id, root_id),
     FOREIGN KEY(dataset_id, superseded_by_doc) REFERENCES documents(dataset_id, id)
@@ -58,7 +77,7 @@ CREATE INDEX IF NOT EXISTS idx_docs_active ON documents(dataset_id, kind, update
 CREATE UNIQUE INDEX IF NOT EXISTS idx_docs_idem ON documents(dataset_id, kind, idempotency_key)
     WHERE idempotency_key <> '' AND lifecycle_state <> 'deleted';
 CREATE UNIQUE INDEX IF NOT EXISTS idx_docs_file_path ON documents(dataset_id, root_id, source_path)
-    WHERE kind = 'file' AND lifecycle_state = 'active';
+    WHERE kind IN ('file','code') AND lifecycle_state = 'active';
 
 -- Raw session QAs and tool traces.
 CREATE TABLE IF NOT EXISTS raw_entries (
@@ -77,17 +96,24 @@ CREATE TABLE IF NOT EXISTS raw_entries (
     last_attempt_id TEXT NOT NULL DEFAULT '',
     distilled_at    TEXT NOT NULL DEFAULT '',
     created_at      TEXT NOT NULL,
+    tool_graph_state      TEXT NOT NULL DEFAULT 'pending'
+                          CHECK(tool_graph_state IN ('pending','staged','indexed','skipped')),
+    tool_graph_doc_id     TEXT NOT NULL DEFAULT '',
+    tool_graph_op_id      TEXT NOT NULL DEFAULT '',
+    tool_graph_updated_at TEXT NOT NULL DEFAULT '',
     UNIQUE(dataset_id, id),
     UNIQUE(dataset_id, kind, idempotency_key)
 );
 CREATE INDEX IF NOT EXISTS idx_raw_session ON raw_entries(dataset_id, session_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_raw_user_session ON raw_entries(user_id, session_id, dataset_id);
+CREATE INDEX IF NOT EXISTS idx_raw_tool_graph ON raw_entries(dataset_id, session_id, kind, tool_graph_state, created_at)
+    WHERE kind = 'trace';
 
 -- Durable extraction attempt receipts for replay, ConfirmSessionEntryCoverage, and crash recovery.
 CREATE TABLE IF NOT EXISTS extract_attempts (
     attempt_id             TEXT PRIMARY KEY,
     dataset_id             TEXT NOT NULL REFERENCES datasets(id) ON DELETE CASCADE,
-    mode                   TEXT NOT NULL CHECK(mode IN ('sessions','documents','conflict_review')),
+    mode                   TEXT NOT NULL CHECK(mode IN ('sessions','documents','conflict_review','tool_graph')),
     input_digest           TEXT NOT NULL,
     claimed_ids_json       TEXT NOT NULL,
     phase                  TEXT NOT NULL CHECK(phase IN ('engine_waiting','engine_started','committed','failed')),
@@ -121,7 +147,7 @@ CREATE TABLE IF NOT EXISTS chunks (
     dataset_id   TEXT NOT NULL REFERENCES datasets(id) ON DELETE RESTRICT,
     document_id  TEXT NULL,
     raw_entry_id TEXT NULL,
-    kind         TEXT NOT NULL CHECK(kind IN ('memory','common','direct','file','qa')),
+    kind         TEXT NOT NULL CHECK(kind IN ('memory','common','direct','file','qa','code')),
     chunk_index  INTEGER NOT NULL DEFAULT 0,
     title        TEXT NOT NULL DEFAULT '',
     heading_path TEXT NOT NULL DEFAULT '',
@@ -133,12 +159,16 @@ CREATE TABLE IF NOT EXISTS chunks (
                  CHECK(vector_state IN ('pending','indexed','embed_unavailable','embed_failed','stale')),
     vector_error TEXT NOT NULL DEFAULT '',
     created_at   TEXT NOT NULL,
+    embed_space_id     TEXT NULL REFERENCES embedding_spaces(id) ON DELETE SET NULL,
+    embed_content_hash TEXT NOT NULL DEFAULT '',
+    embedded_at        TEXT NOT NULL DEFAULT '',
     CHECK((document_id IS NOT NULL) <> (raw_entry_id IS NOT NULL)),
     FOREIGN KEY(dataset_id, document_id)  REFERENCES documents(dataset_id, id)  ON DELETE RESTRICT,
     FOREIGN KEY(dataset_id, raw_entry_id) REFERENCES raw_entries(dataset_id, id) ON DELETE RESTRICT
 );
 CREATE INDEX IF NOT EXISTS idx_chunks_doc ON chunks(dataset_id, document_id) WHERE document_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_chunks_raw ON chunks(dataset_id, raw_entry_id) WHERE raw_entry_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_chunks_embed ON chunks(dataset_id, embed_space_id);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
     exact_tokens,
@@ -150,36 +180,6 @@ CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
     tokenize='unicode61'
 );
 
--- Embedding spaces catalog, per-dataset active/building state, and per-chunk receipts.
-CREATE TABLE IF NOT EXISTS embedding_spaces (
-    id            TEXT PRIMARY KEY,
-    provider      TEXT NOT NULL,
-    model         TEXT NOT NULL,
-    dims          INTEGER NOT NULL CHECK(dims > 0),
-    mrl_supported INTEGER NOT NULL DEFAULT 0,
-    created_at    TEXT NOT NULL,
-    UNIQUE(provider, model, dims)
-);
-
-CREATE TABLE IF NOT EXISTS dataset_embedding_state (
-    dataset_id        TEXT PRIMARY KEY REFERENCES datasets(id) ON DELETE CASCADE,
-    active_space_id   TEXT NULL REFERENCES embedding_spaces(id),
-    building_space_id TEXT NULL REFERENCES embedding_spaces(id),
-    backfill_state    TEXT NOT NULL DEFAULT 'idle'
-                      CHECK(backfill_state IN ('idle','building','ready','degraded_fts','failed')),
-    last_error        TEXT NOT NULL DEFAULT '',
-    updated_at        TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS chunk_embeddings (
-    space_id     TEXT NOT NULL REFERENCES embedding_spaces(id) ON DELETE CASCADE,
-    chunk_id     INTEGER NOT NULL REFERENCES chunks(id) ON DELETE CASCADE,
-    dataset_id   TEXT NOT NULL,
-    content_hash TEXT NOT NULL,
-    embedded_at  TEXT NOT NULL,
-    PRIMARY KEY(space_id, chunk_id)
-);
-CREATE INDEX IF NOT EXISTS idx_chunk_emb_ds ON chunk_embeddings(dataset_id, space_id);
 -- Dynamic fixed-dimension vec0 table template (created on demand per embedding space dims):
 -- CREATE VIRTUAL TABLE IF NOT EXISTS chunks_vec_<DIMS> USING vec0(
 --     dataset_id text partition key,
@@ -243,29 +243,7 @@ CREATE TABLE IF NOT EXISTS edge_sources (
 );
 CREATE INDEX IF NOT EXISTS idx_edge_sources_doc ON edge_sources(dataset_id, document_id);
 
--- Conflict review watermark (advances to review_start_seq, never completion time).
-CREATE TABLE IF NOT EXISTS conflict_watermarks (
-    dataset_id             TEXT PRIMARY KEY REFERENCES datasets(id) ON DELETE CASCADE,
-    last_reviewed_seq      INTEGER NOT NULL DEFAULT 0,
-    dirty                  INTEGER NOT NULL DEFAULT 0,
-    failed_entity_ids_json TEXT NOT NULL DEFAULT '[]',
-    last_error             TEXT NOT NULL DEFAULT '',
-    next_retry_at          TEXT NOT NULL DEFAULT '',
-    updated_at             TEXT NOT NULL
-);
-
--- Model runtime state and handoff receipts for restart reconciliation and idempotent replay.
-CREATE TABLE IF NOT EXISTS model_runtime_state (
-    singleton_id    INTEGER PRIMARY KEY CHECK(singleton_id = 1),
-    mode            TEXT NOT NULL DEFAULT 'setup_ready'
-                    CHECK(mode IN ('setup_ready','ready')),
-    model_digest    TEXT NOT NULL DEFAULT '',
-    config_digest   TEXT NOT NULL DEFAULT '',
-    output_language TEXT NOT NULL DEFAULT '',
-    last_op_id      TEXT NOT NULL DEFAULT '',
-    updated_at      TEXT NOT NULL
-);
-
+-- Model handoff history, including the currently applied model.
 CREATE TABLE IF NOT EXISTS model_handoffs (
     operation_id    TEXT PRIMARY KEY,
     config_digest   TEXT NOT NULL,
@@ -274,8 +252,10 @@ CREATE TABLE IF NOT EXISTS model_handoffs (
     status          TEXT NOT NULL CHECK(status IN ('applying','applied','rejected_conflict','failed')),
     error_message   TEXT NOT NULL DEFAULT '',
     started_at      TEXT NOT NULL,
-    finished_at     TEXT NOT NULL DEFAULT ''
+    finished_at     TEXT NOT NULL DEFAULT '',
+    is_current      INTEGER NOT NULL DEFAULT 0 CHECK(is_current IN (0,1))
 );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_model_handoffs_current ON model_handoffs(is_current) WHERE is_current = 1;
 
 -- File sync scan generation ledger.
 CREATE TABLE IF NOT EXISTS file_scan_runs (
@@ -292,6 +272,7 @@ CREATE TABLE IF NOT EXISTS file_scan_runs (
     error_dirs_json TEXT NOT NULL DEFAULT '[]',
     started_at      TEXT NOT NULL,
     finished_at     TEXT NOT NULL DEFAULT '',
+    scan_kind       TEXT NOT NULL DEFAULT 'file_sync' CHECK(scan_kind IN ('file_sync','code_index')),
     FOREIGN KEY(dataset_id, root_id) REFERENCES project_content_roots(dataset_id, root_id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_file_scan_runs_ds ON file_scan_runs(dataset_id, started_at DESC);

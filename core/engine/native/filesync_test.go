@@ -568,12 +568,12 @@ func TestFileSyncReadyBackfillRestarts(t *testing.T) {
 		t.Fatal("expected the next embedding batch to remain pending")
 	}
 	var space string
-	must(t, e.store.Reader().QueryRow("SELECT active_space_id FROM dataset_embedding_state WHERE dataset_id=? AND backfill_state='ready'", req.Scope.DatasetID).Scan(&space))
+	must(t, e.store.Reader().QueryRow("SELECT embed_active_space_id FROM datasets WHERE id=? AND embed_backfill_state='ready'", req.Scope.DatasetID).Scan(&space))
 	must(t, e.Close())
 	reopened := openSlice2(t, Config{DBPath: filepath.Join(e.path, NativeDBFilename), Embedder: good})
 	waitForFileVectorState(t, reopened, req, "indexed")
 	var after string
-	must(t, reopened.store.Reader().QueryRow("SELECT active_space_id FROM dataset_embedding_state WHERE dataset_id=? AND backfill_state='ready'", req.Scope.DatasetID).Scan(&after))
+	must(t, reopened.store.Reader().QueryRow("SELECT embed_active_space_id FROM datasets WHERE id=? AND embed_backfill_state='ready'", req.Scope.DatasetID).Scan(&after))
 	hits := rawFTSIDs(t, reopened, "deferredword")
 	var neighbors []int64
 	read(t, reopened, func(tx *sql.Tx) error {

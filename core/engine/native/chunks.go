@@ -101,9 +101,6 @@ func revokeChunks(ctx context.Context, tx *sql.Tx, ds, condition string, args ..
 		if _, err := tx.ExecContext(ctx, `INSERT INTO chunks_fts(chunks_fts,rowid,exact_tokens,fts_tokens,title,heading_path) VALUES('delete',?,?,?,?,?)`, c.ID, c.ExactTokens, c.FTSTokens, c.Title, c.HeadingPath); err != nil {
 			return nil, err
 		}
-		if _, err := tx.ExecContext(ctx, "DELETE FROM chunk_embeddings WHERE chunk_id=?", c.ID); err != nil {
-			return nil, err
-		}
 		for _, table := range tables {
 			if _, err := tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE chunk_id=?", c.ID); err != nil {
 				return nil, err
@@ -123,7 +120,8 @@ func (chunkRepo) UpdateTx(ctx context.Context, tx *sql.Tx, c ChunkRecord) error 
 	}
 	c.VectorState, c.VectorError = VectorStatePending, ""
 	prepareChunk(&c)
-	_, err = tx.ExecContext(ctx, `UPDATE chunks SET document_id=?,raw_entry_id=?,kind=?,chunk_index=?,title=?,heading_path=?,text=?,exact_tokens=?,fts_tokens=?,content_hash=?,vector_state=?,vector_error='' WHERE id=? AND dataset_id=?`, optionalID(c.DocumentID), optionalID(c.RawEntryID), c.Kind, c.ChunkIndex, c.Title, c.HeadingPath, c.Text, c.ExactTokens, c.FTSTokens, c.ContentHash, c.VectorState, c.ID, c.DatasetID)
+	_, err = tx.ExecContext(ctx, `UPDATE chunks SET document_id=?,raw_entry_id=?,kind=?,chunk_index=?,title=?,heading_path=?,text=?,exact_tokens=?,fts_tokens=?,content_hash=?,vector_state=?,vector_error='',
+ embed_space_id=NULL,embed_content_hash='',embedded_at='' WHERE id=? AND dataset_id=?`, optionalID(c.DocumentID), optionalID(c.RawEntryID), c.Kind, c.ChunkIndex, c.Title, c.HeadingPath, c.Text, c.ExactTokens, c.FTSTokens, c.ContentHash, c.VectorState, c.ID, c.DatasetID)
 	if err != nil {
 		return err
 	}

@@ -700,7 +700,7 @@ func TestConflictReviewAnchorAndRetry(t *testing.T) {
 	}
 	var seq, dirty int
 	var failed string
-	must(t, e.store.Reader().QueryRow("SELECT last_reviewed_seq,dirty,failed_entity_ids_json FROM conflict_watermarks WHERE dataset_id='ds'").Scan(&seq, &dirty, &failed))
+	must(t, e.store.Reader().QueryRow("SELECT conflict_last_reviewed_seq,conflict_dirty,conflict_failed_entity_ids_json FROM datasets WHERE id='ds'").Scan(&seq, &dirty, &failed))
 	if seq != start || dirty != 1 || failed == "[]" {
 		t.Fatal(seq, dirty, failed)
 	}
@@ -910,7 +910,7 @@ func TestConflictPartialReviewPersistsRetry(t *testing.T) {
 	expectError(t, e.ReviewDatasetConflicts(t.Context(), "ds"), failure)
 	var dirty bool
 	var failed, lastError, retry string
-	must(t, e.store.Reader().QueryRow("SELECT dirty,failed_entity_ids_json,last_error,next_retry_at FROM conflict_watermarks WHERE dataset_id='ds'").Scan(&dirty, &failed, &lastError, &retry))
+	must(t, e.store.Reader().QueryRow("SELECT conflict_dirty,conflict_failed_entity_ids_json,conflict_last_error,conflict_next_retry_at FROM datasets WHERE id='ds'").Scan(&dirty, &failed, &lastError, &retry))
 	var ids []string
 	must(t, json.Unmarshal([]byte(failed), &ids))
 	due, err := time.Parse(timestampLayout, retry)
@@ -950,7 +950,7 @@ func TestConflictRecoveryOnOpenAndApply(t *testing.T) {
 			doc := conflictDocument(t, e, "ds")
 			addConflictEdge(t, e, "ds", doc, "Service", "Port", "first")
 			due := time.Now().Add(250 * time.Millisecond)
-			execSQL(t, e, fmt.Sprintf("UPDATE conflict_watermarks SET next_retry_at='%s'", due.UTC().Format(timestampLayout)))
+			execSQL(t, e, fmt.Sprintf("UPDATE datasets SET conflict_next_retry_at='%s' WHERE id='ds'", due.UTC().Format(timestampLayout)))
 			if restart {
 				must(t, e.Close())
 				e = openSlice2(t, cfg)
@@ -968,7 +968,7 @@ func TestConflictRecoveryOnOpenAndApply(t *testing.T) {
 			defer deadline.Stop()
 			for {
 				var dirty bool
-				must(t, e.store.Reader().QueryRow("SELECT dirty FROM conflict_watermarks WHERE dataset_id='ds'").Scan(&dirty))
+				must(t, e.store.Reader().QueryRow("SELECT conflict_dirty FROM datasets WHERE id='ds'").Scan(&dirty))
 				if !dirty {
 					break
 				}
@@ -1028,8 +1028,8 @@ func TestConflictReviewVerbatimEchoAndPrefixTolerance(t *testing.T) {
 			var dirty bool
 			var failed string
 			var anchor, latest int64
-			must(t, e.store.Reader().QueryRow(`SELECT dirty,failed_entity_ids_json,last_reviewed_seq,
-				(SELECT max(seq) FROM edges WHERE dataset_id='ds') FROM conflict_watermarks WHERE dataset_id='ds'`).Scan(&dirty, &failed, &anchor, &latest))
+			must(t, e.store.Reader().QueryRow(`SELECT conflict_dirty,conflict_failed_entity_ids_json,conflict_last_reviewed_seq,
+				(SELECT max(seq) FROM edges WHERE dataset_id='ds') FROM datasets WHERE id='ds'`).Scan(&dirty, &failed, &anchor, &latest))
 			if successor.String != next || dirty || failed != "[]" || anchor != latest {
 				t.Fatalf("successor=%v (want %s), dirty=%t, failed=%s, anchor=%d (want %d)", successor, next, dirty, failed, anchor, latest)
 			}
@@ -1064,8 +1064,8 @@ func TestConflictReviewExponentialBackoffAndRetryCap(t *testing.T) {
 		within(t, calls)
 		var retry, updated, lastError, failed string
 		var dirty bool
-		must(t, e.store.Reader().QueryRow(`SELECT next_retry_at,updated_at,last_error,failed_entity_ids_json,dirty
-			FROM conflict_watermarks WHERE dataset_id='ds'`).Scan(&retry, &updated, &lastError, &failed, &dirty))
+		must(t, e.store.Reader().QueryRow(`SELECT conflict_next_retry_at,conflict_updated_at,conflict_last_error,conflict_failed_entity_ids_json,conflict_dirty
+			FROM datasets WHERE id='ds'`).Scan(&retry, &updated, &lastError, &failed, &dirty))
 		if !dirty || failed == "[]" {
 			t.Fatalf("failure %d lost pending work: dirty=%t, failed=%s", i+1, dirty, failed)
 		}
@@ -1094,7 +1094,7 @@ func TestConflictReviewExponentialBackoffAndRetryCap(t *testing.T) {
 	fail.Store(false)
 	addConflictEdge(t, e, "ds", doc, "Service", "New", "fresh")
 	var retry, lastError string
-	must(t, e.store.Reader().QueryRow("SELECT next_retry_at,last_error FROM conflict_watermarks WHERE dataset_id='ds'").Scan(&retry, &lastError))
+	must(t, e.store.Reader().QueryRow("SELECT conflict_next_retry_at,conflict_last_error FROM datasets WHERE id='ds'").Scan(&retry, &lastError))
 	if retry != "" || lastError != "" {
 		t.Fatalf("fresh edge did not clear exhaustion: retry=%q, last_error=%q", retry, lastError)
 	}
@@ -1180,7 +1180,7 @@ func TestConflictReviewPairsAndAtomicReceipt(t *testing.T) {
 		name := fmt.Sprint("Filler", i)
 		addConflictEdge(t, e, "ds", doc, "Service", name, name)
 	}
-	execSQL(t, e, "UPDATE conflict_watermarks SET last_reviewed_seq=(SELECT max(seq) FROM edges)")
+	execSQL(t, e, "UPDATE datasets SET conflict_last_reviewed_seq=(SELECT max(seq) FROM edges) WHERE id='ds'")
 	replacement = addConflictEdge(t, e, "ds", doc, "Service", "New", "new port")
 	req := engine.ExtractRequest{Scope: engine.Scope{DatasetID: "ds"}, Mode: engine.ExtractModeConflictReview, AttemptID: "conflict-atomic"}
 	execSQL(t, e, `CREATE TRIGGER abort_conflict_receipt BEFORE UPDATE ON extract_attempts
@@ -1191,7 +1191,7 @@ func TestConflictReviewPairsAndAtomicReceipt(t *testing.T) {
 	var successor sql.NullString
 	var dirty bool
 	var phase string
-	must(t, e.store.Reader().QueryRow(`SELECT superseded_by,dirty,phase FROM edges JOIN conflict_watermarks USING(dataset_id)
+	must(t, e.store.Reader().QueryRow(`SELECT superseded_by,conflict_dirty,phase FROM edges JOIN datasets ON datasets.id=edges.dataset_id
  JOIN extract_attempts USING(dataset_id) WHERE edges.id=? AND attempt_id=?`, old, req.AttemptID).Scan(&successor, &dirty, &phase))
 	if successor.Valid || !dirty || phase != "failed" {
 		t.Fatal(successor, dirty, phase)
@@ -1199,7 +1199,7 @@ func TestConflictReviewPairsAndAtomicReceipt(t *testing.T) {
 	execSQL(t, e, "DROP TRIGGER abort_conflict_receipt")
 	got, err := e.Extract(t.Context(), req)
 	must(t, err)
-	must(t, e.store.Reader().QueryRow(`SELECT superseded_by,dirty,phase FROM edges JOIN conflict_watermarks USING(dataset_id)
+	must(t, e.store.Reader().QueryRow(`SELECT superseded_by,conflict_dirty,phase FROM edges JOIN datasets ON datasets.id=edges.dataset_id
  JOIN extract_attempts USING(dataset_id) WHERE edges.id=? AND attempt_id=?`, old, req.AttemptID).Scan(&successor, &dirty, &phase))
 	if !got.OK || successor.String != replacement || dirty || phase != "committed" || paired != 2 {
 		t.Fatal(got, successor, dirty, phase, paired)
@@ -1216,7 +1216,7 @@ func TestConflictReviewPairsAndAtomicReceipt(t *testing.T) {
 	req.AttemptID = "conflict-model-failed"
 	got, err = e.Extract(t.Context(), req)
 	expectError(t, err, failure)
-	must(t, e.store.Reader().QueryRow(`SELECT phase,dirty FROM extract_attempts JOIN conflict_watermarks USING(dataset_id) WHERE attempt_id=?`, req.AttemptID).Scan(&phase, &dirty))
+	must(t, e.store.Reader().QueryRow(`SELECT phase,conflict_dirty FROM extract_attempts JOIN datasets ON datasets.id=extract_attempts.dataset_id WHERE attempt_id=?`, req.AttemptID).Scan(&phase, &dirty))
 	if got.OK || phase != "failed" || !dirty {
 		t.Fatal(got, phase, dirty)
 	}
@@ -1373,9 +1373,9 @@ func TestRetriedConflictEntityPairsOldAndPreviouslyFailedEdges(t *testing.T) {
 	}
 	replacement = addConflictEdge(t, e, "ds", doc, "Service", "Replacement", "new port")
 	write(t, e, func(tx *sql.Tx) error {
-		_, err := tx.Exec(`UPDATE conflict_watermarks SET last_reviewed_seq=(SELECT max(seq) FROM edges),
- failed_entity_ids_json=(SELECT json_array(id) FROM entities WHERE dataset_id='ds' AND name='Service'),
- next_retry_at=? WHERE dataset_id='ds'`, time.Now().Add(time.Hour).UTC().Format(timestampLayout))
+		_, err := tx.Exec(`UPDATE datasets SET conflict_last_reviewed_seq=(SELECT max(seq) FROM edges),
+ conflict_failed_entity_ids_json=(SELECT json_array(id) FROM entities WHERE dataset_id='ds' AND name='Service'),
+ conflict_next_retry_at=? WHERE id='ds'`, time.Now().Add(time.Hour).UTC().Format(timestampLayout))
 		return err
 	})
 	addConflictEdge(t, e, "ds", doc, "Service", "Later", "unrelated arrival")
@@ -1439,7 +1439,7 @@ func TestHandoffAppliedReplayWakesConflictRecovery(t *testing.T) {
 	doc := conflictDocument(t, e, "ds")
 	addConflictEdge(t, e, "ds", doc, "Service", "Port", "first")
 	write(t, e, func(tx *sql.Tx) error {
-		_, err := tx.Exec("UPDATE conflict_watermarks SET next_retry_at=? WHERE dataset_id='ds'", time.Now().Add(time.Hour).UTC().Format(timestampLayout))
+		_, err := tx.Exec("UPDATE datasets SET conflict_next_retry_at=? WHERE id='ds'", time.Now().Add(time.Hour).UTC().Format(timestampLayout))
 		return err
 	})
 	req := engine.ApplyModelRequest{OperationID: "initial", GenerationConfig: map[string]any{"mode": "agent_bridge"}}
@@ -1449,7 +1449,7 @@ func TestHandoffAppliedReplayWakesConflictRecovery(t *testing.T) {
 	// Let the worker park on the original retry deadline before moving it forward.
 	time.Sleep(100 * time.Millisecond)
 	write(t, e, func(tx *sql.Tx) error {
-		_, err := tx.Exec("UPDATE conflict_watermarks SET next_retry_at=? WHERE dataset_id='ds'", time.Now().Add(-time.Hour).UTC().Format(timestampLayout))
+		_, err := tx.Exec("UPDATE datasets SET conflict_next_retry_at=? WHERE id='ds'", time.Now().Add(-time.Hour).UTC().Format(timestampLayout))
 		return err
 	})
 	_, err = e.ApplyModel(t.Context(), req)
@@ -1461,7 +1461,7 @@ func TestHandoffAppliedReplayWakesConflictRecovery(t *testing.T) {
 	defer tick.Stop()
 	for {
 		var dirty bool
-		must(t, e.store.Reader().QueryRow("SELECT dirty FROM conflict_watermarks WHERE dataset_id='ds'").Scan(&dirty))
+		must(t, e.store.Reader().QueryRow("SELECT conflict_dirty FROM datasets WHERE id='ds'").Scan(&dirty))
 		if !dirty {
 			return
 		}

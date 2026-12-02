@@ -240,8 +240,13 @@ func (e *Engine) restoreModel(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if state.Mode != "" {
+	if state.Mode == "ready" {
 		e.model.ModelRuntimeSnapshot = state
+	} else {
+		e.model.Mode = state.Mode
+		if state.OutputLanguage != "" {
+			e.model.OutputLanguage = state.OutputLanguage
+		}
 	}
 	return e.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
 		stamp := nowText()
@@ -258,10 +263,10 @@ func (e *Engine) restoreModel(ctx context.Context) error {
 }
 
 func (e *Engine) LoadRuntimeState(ctx context.Context) (ModelRuntimeSnapshot, error) {
-	var s ModelRuntimeSnapshot
-	err := e.store.Reader().QueryRowContext(ctx, "SELECT mode,model_digest,config_digest,output_language,last_op_id,updated_at FROM model_runtime_state WHERE singleton_id=1").Scan(&s.Mode, &s.ModelDigest, &s.ConfigDigest, &s.OutputLanguage, &s.LastOpID, &s.UpdatedAt)
+	s := ModelRuntimeSnapshot{Mode: "ready"}
+	err := e.store.Reader().QueryRowContext(ctx, "SELECT operation_id,model_digest,config_digest,output_language,finished_at FROM model_handoffs WHERE is_current=1").Scan(&s.LastOpID, &s.ModelDigest, &s.ConfigDigest, &s.OutputLanguage, &s.UpdatedAt)
 	if isMissing(err) {
-		err = nil
+		return ModelRuntimeSnapshot{Mode: "setup_ready"}, nil
 	}
 	return s, err
 }
@@ -276,18 +281,25 @@ func (e *Engine) GetHandoff(ctx context.Context, id string) (ModelHandoffRecord,
 }
 
 func (e *Engine) BeginHandoff(ctx context.Context, r ModelHandoffRecord) error {
-	_, err := e.store.Writer().ExecContext(ctx, `INSERT INTO model_handoffs(operation_id,config_digest,model_digest,output_language,status,started_at) VALUES(?,?,?,?,'applying',?)
- ON CONFLICT(operation_id) DO UPDATE SET config_digest=excluded.config_digest,model_digest=excluded.model_digest,output_language=excluded.output_language,status='applying',started_at=excluded.started_at,finished_at='',error_message=''`, r.OperationID, r.ConfigDigest, r.ModelDigest, r.OutputLanguage, r.StartedAt)
+	_, err := e.store.Writer().ExecContext(ctx, `INSERT INTO model_handoffs(operation_id,config_digest,model_digest,output_language,status,started_at,is_current) VALUES(?,?,?,?,'applying',?,0)
+ ON CONFLICT(operation_id) DO UPDATE SET config_digest=excluded.config_digest,model_digest=excluded.model_digest,output_language=excluded.output_language,status='applying',started_at=excluded.started_at,finished_at='',error_message='',is_current=0`, r.OperationID, r.ConfigDigest, r.ModelDigest, r.OutputLanguage, r.StartedAt)
 	return err
 }
 
 func (e *Engine) FinishHandoffAndApply(ctx context.Context, r ModelHandoffRecord, s ModelRuntimeSnapshot) error {
 	return e.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, "UPDATE model_handoffs SET status='applied',finished_at=? WHERE operation_id=?", s.UpdatedAt, r.OperationID); err != nil {
+		if _, err := tx.ExecContext(ctx, "UPDATE model_handoffs SET is_current=0 WHERE is_current=1"); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `INSERT INTO model_runtime_state(singleton_id,mode,model_digest,config_digest,output_language,last_op_id,updated_at) VALUES(1,?,?,?,?,?,?)
-  ON CONFLICT(singleton_id) DO UPDATE SET mode=excluded.mode,model_digest=excluded.model_digest,config_digest=excluded.config_digest,output_language=excluded.output_language,last_op_id=excluded.last_op_id,updated_at=excluded.updated_at`, s.Mode, s.ModelDigest, s.ConfigDigest, s.OutputLanguage, s.LastOpID, s.UpdatedAt)
+		result, err := tx.ExecContext(ctx, `UPDATE model_handoffs SET status='applied',is_current=1,model_digest=?,config_digest=?,output_language=?,finished_at=? WHERE operation_id=?`,
+			s.ModelDigest, s.ConfigDigest, s.OutputLanguage, s.UpdatedAt, r.OperationID)
+		if err != nil {
+			return err
+		}
+		n, err := result.RowsAffected()
+		if err == nil && n == 0 {
+			return engine.ErrNotFound
+		}
 		return err
 	})
 }
