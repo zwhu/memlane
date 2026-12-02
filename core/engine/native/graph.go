@@ -343,6 +343,9 @@ type aliasSeed struct {
 	EntityGlossaryEntry
 	hasNonCodeStandalone bool
 	noNonCodeEdges       bool
+	provenanceVerified   bool
+	verifiedFilter       *recallScope
+	verifiedExcludeCode  bool
 }
 
 const activeNonCodeGraphSource = `d.lifecycle_state='active' AND d.kind IN ('memory','common','direct','file','profile')`
@@ -451,7 +454,25 @@ func scopedAliasSeeds(ctx context.Context, tx *sql.Tx, ds, query string, compile
 	if err != nil {
 		return nil, err
 	}
-	return collectRows(rows, scanAliasSeed)
+	return collectGraphEntitySeeds(rows, excludeCode, filter, docFilter)
+}
+
+func collectGraphEntitySeeds(rows *sql.Rows, excludeCode bool, filter *recallScope, docFilter string) ([]aliasSeed, error) {
+	seeds, err := collectRows(rows, scanAliasSeed)
+	if excludeCode || docFilter != "" {
+		for i := range seeds {
+			seeds[i].provenanceVerified = true
+			seeds[i].verifiedFilter = filter
+			seeds[i].verifiedExcludeCode = excludeCode
+		}
+	}
+	return seeds, err
+}
+
+func seedProvenanceMatches(seed aliasSeed, excludeCode bool, filter *recallScope) bool {
+	docFilter, _ := graphDocumentFilter(filter)
+	return seed.provenanceVerified && (seed.verifiedFilter == filter ||
+		(docFilter == "" && (!excludeCode || seed.verifiedExcludeCode)))
 }
 
 func scanAliasSeed(rows *sql.Rows) (aliasSeed, error) {
@@ -797,16 +818,15 @@ func graphSearchWithPreferred(ctx context.Context, tx *sql.Tx, ds string, seeds 
 		entities[i] = engine.GraphSearchEntity{DatasetID: ds, Name: seed.Name, Type: seed.Type}
 	}
 	addEdge := func(i int, edge recallEdge) {
-		if seenEdges[edge.ID] {
-			matched[i] = true
+		docs := docsByEdge[edge.ID]
+		if len(docs) == 0 {
 			return
 		}
-		docs := docsByEdge[edge.ID]
-		if len(docs) == 0 || len(out.Facts)+len(out.Conflicts) >= 50 {
+		matched[i] = true
+		if seenEdges[edge.ID] || len(out.Facts)+len(out.Conflicts) >= 50 {
 			return
 		}
 		seenEdges[edge.ID] = true
-		matched[i] = true
 		entity := &entities[i]
 		entity.Edges = append(entity.Edges, engine.GraphSearchEdge{Text: edge.Text, Source: edge.sourceName, Target: edge.targetName, Relationship: edge.Relationship, Superseded: edge.Superseded, Authoritative: !edge.Superseded})
 		if edge.Superseded {
@@ -831,7 +851,7 @@ func graphSearchWithPreferred(ctx context.Context, tx *sql.Tx, ds string, seeds 
 		for _, edge := range bySeed[seed.ID] {
 			addEdge(i, edge)
 		}
-		if filter == nil || matched[i] || seed.hasNonCodeStandalone {
+		if filter == nil || matched[i] || seed.hasNonCodeStandalone || seedProvenanceMatches(seed, excludeCode, filter) {
 			out.Entities = append(out.Entities, entities[i])
 		}
 	}

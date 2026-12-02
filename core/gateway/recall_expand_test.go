@@ -136,7 +136,7 @@ func TestHTTPRecallRejectsInvalidExpandedQueries(t *testing.T) {
 		body := fmt.Sprintf(`{"project_id":"unknown","query":"manager","queries":%s}`, raw)
 		w := request(t, s, http.MethodPost, "/recall", body, map[string]string{"X-Api-Key": testAgent}, http.StatusBadRequest)
 		requireCode(t, w, "invalid_recall")
-		if got := decodeResponse[map[string]any](t, w)["message"]; got != "queries must be an array of up to 4 strings" {
+		if got := decodeResponse[map[string]any](t, w)["message"]; got != "queries must be an array of up to 4 strings (max 512 runes each)" {
 			t.Fatalf("queries %s: message = %v", raw, got)
 		}
 	}
@@ -157,6 +157,9 @@ func TestHTTPRecallRejectsOversizedExpandedQueries(t *testing.T) {
 				body := fmt.Sprintf(`{"project_id":%q,"query":"manager","queries":[%q]}`, project, tc.query)
 				w := request(t, s, http.MethodPost, "/recall", body, map[string]string{"X-Api-Key": testAgent}, http.StatusBadRequest)
 				requireCode(t, w, "invalid_recall")
+				if got := decodeResponse[map[string]any](t, w)["message"]; got != "queries must be an array of up to 4 strings (max 512 runes each)" {
+					t.Fatalf("project %s: message = %v", project, got)
+				}
 			}
 		})
 	}

@@ -2,6 +2,7 @@ package native
 
 import (
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -474,12 +475,205 @@ func TestGraphHybridMultiDatasetPrefersDirectHitOnTie(t *testing.T) {
 			Query: query, Mode: engine.SearchModeHybrid, Scopes: []engine.Scope{{DatasetID: "B"}, {DatasetID: "A"}}, Limit: limit,
 		})
 		must(t, err)
-		if len(out.Hits) != limit || out.Hits[0].DocumentID != direct.DocumentID ||
+		if len(out.Hits) != limit || out.Hits[0].DocumentID != direct.DocumentID || !out.Hits[0].DirectMatch ||
 			!slices.Contains(out.GraphContext.Facts, engine.GraphSearchFact{DatasetID: "B", Text: fact}) {
 			t.Fatalf("limit %d did not prefer direct hit while recalling graph fact: %+v / %+v", limit, out.Hits, out.GraphContext)
 		}
-		if limit == 2 && (out.Hits[1].DocumentID != indirect.DocumentID || out.Hits[0].Score != out.Hits[1].Score) {
+		if limit == 2 && (out.Hits[1].DocumentID != indirect.DocumentID || out.Hits[1].DirectMatch || out.Hits[0].Score != out.Hits[1].Score) {
 			t.Fatalf("expected equally scored indirect hit second: %+v", out.Hits)
+		}
+		wire, err := json.Marshal(out.Hits)
+		must(t, err)
+		if strings.Contains(string(wire), "direct_match") || strings.Contains(string(wire), "DirectMatch") {
+			t.Fatalf("internal ranking flag was serialized: %s", wire)
+		}
+		decoded := engine.SearchHit{DirectMatch: true}
+		must(t, json.Unmarshal([]byte(`{"score":0.5,"direct_match":true,"DirectMatch":true}`), &decoded))
+		if decoded.DirectMatch {
+			t.Fatal("JSON unmarshal retained the internal ranking flag")
+		}
+	}
+}
+
+func TestGraphRecallRetainsProvenanceAfterFactQuota(t *testing.T) {
+	const ds, query = "project", "provenancequota"
+	e := openTest(t, nil)
+	doc := ingestDoc(t, e, ds, "Selected source", map[string]any{"node_sets": []string{"B"}})
+	var entities []EntityInput
+	var edges []EdgeInput
+	for i := range 3 {
+		hub := len(entities)
+		entities = append(entities, EntityInput{Name: fmt.Sprintf("Hub%d", i), Aliases: []string{query}})
+		for j := range 20 {
+			edges = append(edges, EdgeInput{Source: hub, Target: len(entities), Relationship: "uses", FactText: fmt.Sprintf("Reference %d-%d", i, j)})
+			entities = append(entities, EntityInput{Name: fmt.Sprintf("Peer%d_%d", i, j)})
+		}
+	}
+	putRecallGraph(t, e, ds, doc, entities, edges)
+	putRecallGraph(t, e, ds, doc, []EntityInput{
+		{Name: "LaterEdge", Aliases: []string{query}},
+		{Name: "LaterPeer"},
+		{Name: "LaterStandalone", Aliases: []string{query}},
+	}, []EdgeInput{{Source: 0, Target: 1, Relationship: "uses", FactText: "Late eligible fact"}})
+	excluded := ingestDoc(t, e, ds, "Other source", map[string]any{"node_sets": []string{"A"}})
+	putRecallGraph(t, e, ds, excluded, []EntityInput{
+		{Name: "OtherEdge", Aliases: []string{query}},
+		{Name: "OtherPeer"},
+		{Name: "OtherStandalone", Aliases: []string{query}},
+	}, []EdgeInput{{Source: 0, Target: 1, Relationship: "uses", FactText: "Other set fact"}})
+	revoked := ingestDoc(t, e, ds, "Outdated source", nil)
+	staleEntities := []EntityInput{{Name: "LaterEdge"}, {Name: "RevokedEdge", Aliases: []string{query}}}
+	var staleEdges []EdgeInput
+	// Without a document filter, these edges occupy the incident-edge window before source validation.
+	for i := range 20 {
+		staleEdges = append(staleEdges, EdgeInput{Source: 0, Target: 1, Relationship: "uses", FactText: fmt.Sprintf("Outdated fact %d", i)})
+	}
+	putRecallGraph(t, e, ds, revoked, staleEntities, staleEdges)
+	execSQL(t, e, "UPDATE documents SET content_hash='different' WHERE id=?", revoked.DocumentID)
+	execSQL(t, e, "UPDATE entities SET updated_at=CASE WHEN name LIKE 'Hub%' THEN '2026-12-02' ELSE '2026-12-01' END")
+
+	for _, filters := range []engine.SearchFilters{{}, {NodeSets: []string{"B"}}} {
+		for _, mode := range graphSearchModes {
+			out := search(t, e, mode, query, []engine.Scope{{DatasetID: ds}}, filters)
+			gc := out.GraphContext
+			if len(gc.Facts)+len(gc.Conflicts) != 50 {
+				t.Fatalf("%s with %+v: graph quota not filled (%d facts, %d conflicts)", mode, filters, len(gc.Facts), len(gc.Conflicts))
+			}
+			names := make(map[string]bool)
+			for _, entity := range gc.Entities {
+				names[entity.Name] = true
+				if entity.Name == "LaterEdge" && len(entity.Edges) != 0 {
+					t.Fatalf("late entity exceeded fact quota: %+v", entity)
+				}
+			}
+			if !names["LaterEdge"] || !names["LaterStandalone"] || names["RevokedEdge"] ||
+				(len(filters.NodeSets) > 0 && (names["OtherEdge"] || names["OtherStandalone"])) {
+				t.Fatalf("%s with %+v: incorrect seed provenance: %v", mode, filters, names)
+			}
+		}
+	}
+}
+
+func TestGraphSemanticRecallBeyondOverfetchWindow(t *testing.T) {
+	const ds, entityQuery, edgeQuery = "project", "semanticalphaz", "semanticbetaz"
+	const relatedFact, rankedFact = "Selected concept has an incident edge", "Selected relationship evidence"
+	const conflict = "Selected older concept was replaced"
+	embed := embedded("filtered-semantic-overfetch", 4)
+	embed.call = func(texts []string) ([][]float32, error) {
+		vectors := make([][]float32, len(texts))
+		for i, text := range texts {
+			switch {
+			case text == entityQuery || strings.HasPrefix(text, "NoiseConcept"):
+				vectors[i] = []float32{1, 0, 0, 0}
+			case text == edgeQuery || strings.HasPrefix(text, "Noise relationship"):
+				vectors[i] = []float32{0, 1, 0, 0}
+			case strings.HasPrefix(text, "SelectedConcept ") || strings.HasPrefix(text, "SelectedStandalone ") || strings.HasPrefix(text, "SelectedConflict "):
+				vectors[i] = []float32{0.8, 0, 0.6, 0}
+			case text == rankedFact:
+				vectors[i] = []float32{0, 0.8, 0.6, 0}
+			default:
+				vectors[i] = []float32{0, 0, 0, 1}
+			}
+		}
+		return vectors, nil
+	}
+	e := openTest(t, nil)
+	noise := ingestDoc(t, e, ds, "Distractor source", map[string]any{"node_sets": []string{"A"}})
+	concept := ingestDoc(t, e, ds, "Selected entity source", map[string]any{"node_sets": []string{"B"}})
+	relation := ingestDoc(t, e, ds, "Selected edge source", map[string]any{"node_sets": []string{"B"}})
+	entities := []EntityInput{{Name: "NoiseHub"}}
+	var edges []EdgeInput
+	// Put eligible vectors beyond the old 4096 ceiling as well as the fast-path window.
+	for i := range 4100 {
+		entities = append(entities, EntityInput{Name: fmt.Sprintf("NoiseConcept%04d", i)})
+		edges = append(edges, EdgeInput{Source: 0, Target: i + 1, Relationship: "uses", FactText: fmt.Sprintf("Noise relationship %04d", i)})
+	}
+	putRecallGraph(t, e, ds, noise, entities, edges)
+	putRecallGraph(t, e, ds, concept, []EntityInput{{Name: "SelectedConcept"}, {Name: "ConceptPeer"}, {Name: "SelectedStandalone"}},
+		[]EdgeInput{{Source: 0, Target: 1, Relationship: "uses", FactText: relatedFact}})
+	putRecallGraph(t, e, ds, relation, []EntityInput{{Name: "RelationStart"}, {Name: "RelationEnd"}},
+		[]EdgeInput{{Source: 0, Target: 1, Relationship: "uses", FactText: rankedFact}})
+	oldID := addConflictEdge(t, e, ds, concept, "ConceptPeer", "SelectedConflict", conflict)
+	newID := addConflictEdge(t, e, ds, concept, "ConceptPeer", "Replacement", "Selected replacement")
+	write(t, e, func(tx *sql.Tx) error {
+		return applySupersessions(t.Context(), tx, ds, []edgeSupersession{{Old: oldID, New: newID, Confidence: 1}})
+	})
+
+	e.embedder = embed
+	must(t, e.BackfillDatasetEmbeddings(t.Context(), ds, 64))
+	for _, tc := range []struct {
+		query, fact, doc string
+		want             []string
+	}{
+		{entityQuery, relatedFact, concept.DocumentID, []string{"SelectedConcept", "SelectedStandalone", "SelectedConflict"}},
+		{edgeQuery, rankedFact, relation.DocumentID, []string{"RelationStart", "RelationEnd"}},
+	} {
+		assertNoLexicalGraphSeeds(t, e, ds, tc.query)
+		for _, mode := range graphSearchModes {
+			out := search(t, e, mode, tc.query, []engine.Scope{{DatasetID: ds}}, engine.SearchFilters{NodeSets: []string{"B"}})
+			if !slices.ContainsFunc(out.Hits, func(hit engine.SearchHit) bool { return hit.DocumentID == tc.doc }) ||
+				!slices.Contains(out.GraphContext.Facts, engine.GraphSearchFact{DatasetID: ds, Text: tc.fact}) {
+				t.Fatalf("%s missed eligible source or fact for %q: %+v", mode, tc.query, out)
+			}
+			for _, name := range tc.want {
+				if !slices.ContainsFunc(out.GraphContext.Entities, func(entity engine.GraphSearchEntity) bool { return entity.Name == name }) {
+					t.Fatalf("%s missed eligible %q beyond overfetch window: %+v", mode, name, out.GraphContext)
+				}
+			}
+			if len(out.GraphContext.Facts) != 1 {
+				t.Fatalf("%s admitted additional facts: %+v", mode, out.GraphContext.Facts)
+			}
+			if tc.query == entityQuery && !slices.Contains(out.GraphContext.Conflicts, engine.GraphSearchConflict{DatasetID: ds, Text: conflict}) {
+				t.Fatalf("%s missed eligible conflict-only provenance: %+v", mode, out.GraphContext)
+			}
+		}
+	}
+}
+
+func TestGraphFTSRecallBeyondGlobalWindow(t *testing.T) {
+	const ds, query = "project", "scopedneedle"
+	const fact = "Longer selected reference for " + query
+	e := openTest(t, nil)
+	noise := ingestDoc(t, e, ds, "Distractor source", map[string]any{"node_sets": []string{"A"}})
+	target := ingestDoc(t, e, ds, "Selected source", map[string]any{"node_sets": []string{"B"}})
+	var entities []EntityInput
+	for i := range 300 {
+		entities = append(entities, EntityInput{Name: fmt.Sprintf("Noise%d", i), Summary: strings.Repeat(query+" ", 4)})
+	}
+	putRecallGraph(t, e, ds, noise, entities, nil)
+	putRecallGraph(t, e, ds, target, []EntityInput{
+		{Name: "SelectedEntity", Summary: fact}, {Name: "Peer"},
+	}, []EdgeInput{{Source: 0, Target: 1, Relationship: "uses", FactText: fact}})
+	entities = nil
+	for i := range 725 {
+		entities = append(entities, EntityInput{Name: fmt.Sprintf("Appendix%d", i), Summary: strings.Repeat("background ", 60) + query})
+	}
+	putRecallGraph(t, e, ds, noise, entities, nil)
+	outOfBudget := ingestDoc(t, e, ds, "Late source", map[string]any{"node_sets": []string{"C"}})
+	putRecallGraph(t, e, ds, outOfBudget, []EntityInput{{Name: "OutOfBudget", Summary: strings.Repeat("appendix ", 120) + query}}, nil)
+	compiled := CompileFTSQuery(query)
+	assertGraphFTSCount(t, e, compiled.Match, 1028)
+	read(t, e, func(tx *sql.Tx) error {
+		var rank int
+		err := tx.QueryRowContext(t.Context(), `WITH ranked AS MATERIALIZED (
+ SELECT rowid,bm25(graph_fts,8,1) AS score FROM graph_fts WHERE graph_fts MATCH ?
+ ) SELECT min(position) FROM (
+ SELECT rowid,ROW_NUMBER() OVER (ORDER BY score,rowid) AS position FROM ranked
+ ) WHERE rowid IN (SELECT id FROM graph_vectors WHERE text=? OR text LIKE 'SelectedEntity%')`, compiled.Match, fact).Scan(&rank)
+		if err == nil && rank != 301 {
+			t.Errorf("first eligible B match is at %d, want 301", rank)
+		}
+		return err
+	})
+	for _, mode := range graphSearchModes {
+		out := search(t, e, mode, query, []engine.Scope{{DatasetID: ds}}, engine.SearchFilters{NodeSets: []string{"B"}})
+		if !slices.ContainsFunc(out.Hits, func(hit engine.SearchHit) bool { return hit.DocumentID == target.DocumentID }) ||
+			!slices.Equal(out.GraphContext.Facts, []engine.GraphSearchFact{{DatasetID: ds, Text: fact}}) || len(out.GraphContext.Entities) != 2 {
+			t.Fatalf("%s did not isolate selected edge, entities and source: %+v", mode, out)
+		}
+		late := search(t, e, mode, query, []engine.Scope{{DatasetID: ds}}, engine.SearchFilters{NodeSets: []string{"C"}})
+		if len(late.GraphContext.Entities) != 0 {
+			t.Fatalf("%s recalled rows beyond scoped FTS budget: %+v", mode, late.GraphContext)
 		}
 	}
 }

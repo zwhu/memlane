@@ -11,7 +11,7 @@ import (
 	"github.com/zwhu/memlane/core/engine"
 )
 
-func inspectSQLiteSchema(ctx context.Context, dsn string, immutable bool) (version int, err error) {
+func inspectSQLiteSchema(ctx context.Context, dsn string, immutable bool) (err error) {
 	// Immutable mode avoids creating sidecars for a checkpointed WAL database.
 	// A live WAL may contain a schema version newer than the main file.
 	params := "?mode=ro&_pragma=busy_timeout(5000)"
@@ -20,16 +20,16 @@ func inspectSQLiteSchema(ctx context.Context, dsn string, immutable bool) (versi
 	}
 	db, err := sql.Open("sqlite", dsn+params)
 	if err != nil {
-		return 0, err
+		return err
 	}
 	defer func() { err = errors.Join(err, db.Close()) }()
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return 0, err
+		return err
 	}
 	defer tx.Rollback()
-	version, _, err = readStoreSchema(ctx, tx)
-	return version, err
+	_, _, err = readStoreSchema(ctx, tx)
+	return err
 }
 
 func readStoreSchema(ctx context.Context, tx *sql.Tx) (version int, empty bool, err error) {
@@ -71,6 +71,19 @@ func migrationTableExists(ctx context.Context, tx *sql.Tx, name string) (bool, e
 	var exists bool
 	err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name=?)", name).Scan(&exists)
 	return exists, err
+}
+
+func (s *sqliteStore) verifyOrUpgradeSchema(ctx context.Context) error {
+	// The immutable precheck may have missed a WAL that appeared after stat.
+	tx, err := s.writerDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	version, _, err := readStoreSchema(ctx, tx)
+	if err = errors.Join(err, tx.Rollback()); err != nil || version == NativeSchemaVersion {
+		return err
+	}
+	return s.upgradeSchema(ctx)
 }
 
 func (s *sqliteStore) upgradeSchema(ctx context.Context) (err error) {

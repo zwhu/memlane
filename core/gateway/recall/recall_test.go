@@ -414,6 +414,52 @@ func TestExecuteSingleQueryPreservesRawScore(t *testing.T) {
 	}
 }
 
+func TestExecuteScopeTiePrefersDirectHit(t *testing.T) {
+	eng := &stubSearchEngine{search: func(_ context.Context, req engine.SearchRequest) (engine.SearchResult, error) {
+		ds := req.Scopes[0].DatasetID
+		return engine.SearchResult{OK: true, Hits: []engine.SearchHit{{DatasetID: ds, DocumentID: ds + "-doc", Score: 0.5, DirectMatch: ds == "direct"}}}, nil
+	}}
+	out, err := Execute(t.Context(), SearchOptions{
+		Engine: eng, Query: "needle", Limit: 1, Mode: engine.SearchModeHybrid,
+		Scopes: []AuthorizedScope{
+			{Scope: engine.Scope{DatasetID: "graph"}, Kind: ScopeKindProject},
+			{Scope: engine.Scope{DatasetID: "direct"}, Kind: ScopeKindProject},
+		},
+	})
+	if err != nil || len(out.Hits) != 1 || out.Hits[0].DatasetID != "direct" || !out.Hits[0].DirectMatch {
+		t.Fatalf("expected direct hit from second scope, got %+v, %v", out.Hits, err)
+	}
+	wire, err := json.Marshal(out.Hits)
+	if err != nil || strings.Contains(string(wire), "direct_match") || strings.Contains(string(wire), "DirectMatch") {
+		t.Fatalf("ranking flag was serialized: %s, %v", wire, err)
+	}
+}
+
+func TestExecuteExpandedTiePreservesDirectMatch(t *testing.T) {
+	const ds = "project"
+	eng := &stubSearchEngine{search: func(_ context.Context, req engine.SearchRequest) (engine.SearchResult, error) {
+		a := engine.SearchHit{DatasetID: ds, DocumentID: "a-indirect", Score: 0.6}
+		z := engine.SearchHit{DatasetID: ds, DocumentID: "z-direct", Score: 0.5}
+		switch req.Query {
+		case "first":
+			return engine.SearchResult{OK: true, Hits: []engine.SearchHit{z, a}}, nil
+		case "second":
+			a.Score, z.Score, z.DirectMatch = 0.5, 0.6, true
+			return engine.SearchResult{OK: true, Hits: []engine.SearchHit{a, z}}, nil
+		default:
+			return engine.SearchResult{OK: true}, nil
+		}
+	}}
+	out, err := Execute(t.Context(), SearchOptions{
+		Engine: eng, Query: "primary", Queries: []string{"first", "second"}, Limit: 2, Mode: engine.SearchModeHybrid,
+		Scopes: []AuthorizedScope{{Scope: engine.Scope{DatasetID: ds}, Kind: ScopeKindProject}},
+	})
+	if err != nil || len(out.Hits) != 2 || out.Hits[0].DocumentID != "z-direct" ||
+		!out.Hits[0].DirectMatch || out.Hits[1].DirectMatch || out.Hits[0].Score != out.Hits[1].Score {
+		t.Fatalf("expected equal fused scores ordered by direct match, got %+v, %v", out.Hits, err)
+	}
+}
+
 func TestExecuteExpandedQueryRRF(t *testing.T) {
 	const ds = "ds"
 	metadata := map[string]any{"origin": "primary"}
@@ -550,6 +596,70 @@ func TestExecuteExpandedCodeFactsFollowFusedHits(t *testing.T) {
 			}
 			if !slices.Equal(files, tc.files) || !slices.Equal(facts, tc.facts) {
 				t.Fatalf("hits = %v, code facts = %v, want %v and %v", files, facts, tc.files, tc.facts)
+			}
+		})
+	}
+}
+
+func TestExecuteExpandedCodeFactsRecoverWinningFileSymbols(t *testing.T) {
+	const ds = "code"
+	symbols := []map[string]any{
+		{"name": "InvalidLine", "line": 1.5},
+		{"name": "OverflowLine", "line": json.Number("9223372036854775808")},
+		{"name": "FirstDeclaration", "kind": "type", "line": float64(2)},
+		{"name": "OpenStream", "kind": "method", "line": int64(4)},
+		{"name": "OpenHTTPServer", "kind": "function", "line": json.Number("6")},
+		{"name": "TrailingDeclaration", "kind": "function", "line": 8},
+	}
+	for _, tc := range []struct {
+		name, expanded string
+		symbols        any
+		graphParts     bool
+		want           engine.CodeSearchFact
+	}{
+		{"exact", "find (open_http_server) usage", []any{"invalid", symbols[0], symbols[2], symbols[3], symbols[4]}, true,
+			engine.CodeSearchFact{DatasetID: ds, File: "C.go", Name: "OpenHTTPServer", Kind: "function", Line: 6}},
+		{"word", "where does the stream start", symbols, true,
+			engine.CodeSearchFact{DatasetID: ds, File: "C.go", Name: "OpenStream", Kind: "method", Line: 4}},
+		{"fallback", "unrelated terms", symbols, true,
+			engine.CodeSearchFact{DatasetID: ds, File: "C.go", Name: "FirstDeclaration", Kind: "type", Line: 2}},
+		{"without graph parts", "trailing declaration", symbols, false,
+			engine.CodeSearchFact{DatasetID: ds, File: "C.go", Name: "TrailingDeclaration", Kind: "function", Line: 8}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eng := &stubSearchEngine{search: func(_ context.Context, req engine.SearchRequest) (engine.SearchResult, error) {
+				first := "B.go"
+				if req.Query == "primary" {
+					first = "A.go"
+				}
+				metadata := map[string]any{"source_path": " C.go ", "symbols": tc.symbols}
+				if tc.graphParts {
+					metadata["kind"] = "code"
+				}
+				res := engine.SearchResult{OK: true, Hits: []engine.SearchHit{
+					{DatasetID: ds, DocumentID: first, Metadata: map[string]any{"source_path": first}, Score: 0.3},
+					{DatasetID: ds, DocumentID: "C.go", Metadata: metadata, Score: 0.5},
+				}}
+				if tc.graphParts {
+					res.GraphContext = &engine.GraphSearchContext{}
+					for i := 1; i <= 20; i++ {
+						res.GraphContext.CodeFacts = append(res.GraphContext.CodeFacts,
+							engine.CodeSearchFact{DatasetID: ds, File: first, Name: fmt.Sprintf("Symbol%d", i), Line: i})
+					}
+				}
+				return res, nil
+			}}
+			out, err := Execute(t.Context(), SearchOptions{
+				Engine: eng, Scopes: []AuthorizedScope{{Scope: engine.Scope{DatasetID: ds}, Kind: ScopeKindCode}},
+				Query: "primary", Queries: []string{tc.expanded}, Mode: engine.SearchModeCode, Limit: 1,
+			})
+			if err != nil || len(out.Hits) != 1 || out.Hits[0].DocumentID != "C.go" || out.GraphContext == nil {
+				t.Fatalf("expected winning file and its synthesized graph context, got %+v, %v", out, err)
+			}
+			facts := out.GraphContext.CodeFacts
+			if len(facts) != 1 || facts[0].DatasetID != tc.want.DatasetID || facts[0].File != tc.want.File ||
+				facts[0].Name != tc.want.Name || facts[0].Kind != tc.want.Kind || facts[0].Line != tc.want.Line {
+				t.Fatalf("code facts = %+v, want %+v", facts, tc.want)
 			}
 		})
 	}

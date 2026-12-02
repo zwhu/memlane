@@ -145,6 +145,7 @@ type SearchHit struct {
 	Snippet      string         `json:"snippet"`
 	Score        float64        `json:"score"`
 	ScoreMissing bool           `json:"-"`
+	DirectMatch  bool           `json:"-"`
 	Metadata     map[string]any `json:"metadata,omitempty"`
 }
 
@@ -166,6 +167,7 @@ func (h *SearchHit) UnmarshalJSON(data []byte) error {
 	h.Title = raw.Title
 	h.Snippet = raw.Snippet
 	h.Metadata = raw.Metadata
+	h.DirectMatch = false
 	if raw.Score == nil {
 		h.Score = 0
 		h.ScoreMissing = true

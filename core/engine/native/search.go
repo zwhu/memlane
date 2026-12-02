@@ -127,7 +127,6 @@ func recallKinds(raw string, mode engine.SearchMode) []string {
 type searchCandidate struct {
 	hit     engine.SearchHit
 	updated string
-	direct  bool
 }
 
 func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.SearchResult, error) {
@@ -711,8 +710,8 @@ func betterCandidate(a, b searchCandidate) bool {
 	if a.hit.Score != b.hit.Score {
 		return a.hit.Score < b.hit.Score
 	}
-	if a.direct != b.direct {
-		return a.direct
+	if a.hit.DirectMatch != b.hit.DirectMatch {
+		return a.hit.DirectMatch
 	}
 	if a.updated != b.updated {
 		return a.updated > b.updated
@@ -760,7 +759,7 @@ func scoreCandidates(ctx context.Context, tx *sql.Tx, ds string, lexical, neighb
 		if err := rows.Scan(&id, &hit.DocumentID, &kind, &hit.Title, &hit.Snippet, &session, &candidate.updated, &meta); err != nil {
 			return err
 		}
-		candidate.direct = direct[id]
+		hit.DirectMatch = direct[id]
 		hit.Snippet, _ = truncateRunes(hit.Snippet, 600)
 		hit.Score = 1 / (1 + 60*weights[id])
 		parsed, err := parsePayload(meta)

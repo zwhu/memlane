@@ -49,7 +49,7 @@ func TestHTTPEmbedderValidation(t *testing.T) {
 		{name: "truncated zero norm", dims: 1, mrl: true, body: `{"model":"m","data":[{"index":0,"embedding":[0,4]},{"index":1,"embedding":[5,6]}]}`},
 		{name: "5xx", status: 503, unavailable: true},
 		{name: "401", status: 401},
-		{name: "429", status: 429},
+		{name: "429", status: 429, unavailable: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := NewHTTPEmbedder(EmbeddingConfig{BaseURL: "http://127.0.0.1:11434/v1", Model: "m", APIKeyFile: keyFile, Dims: tc.dims, MRLSupported: tc.mrl})

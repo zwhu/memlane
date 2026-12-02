@@ -28,6 +28,10 @@ type sqliteStore struct {
 }
 
 func OpenStore(ctx context.Context, path string, maxReadConns int) (Store, error) {
+	return openStore(ctx, path, maxReadConns, nil)
+}
+
+func openStore(ctx context.Context, path string, maxReadConns int, afterSidecarCheck func()) (Store, error) {
 	path, err := filepath.Abs(path)
 	if err != nil {
 		return nil, err
@@ -37,7 +41,7 @@ func OpenStore(ctx context.Context, path string, maxReadConns int) (Store, error
 		return nil, fmt.Errorf("prepare SQLite directory: %w", err)
 	}
 	dsn := (&url.URL{Scheme: "file", Path: path}).String()
-	preMain, version, err := prepareSQLiteFiles(ctx, dirFD, path, dsn)
+	preMain, err := prepareSQLiteFiles(ctx, dirFD, path, dsn, afterSidecarCheck)
 	if err != nil {
 		return nil, err
 	}
@@ -63,9 +67,7 @@ func OpenStore(ctx context.Context, path string, maxReadConns int) (Store, error
 	if err := verifySQLiteFiles(path, &preDir, &preMain); err != nil {
 		return nil, errors.Join(err, writer.Close(), reader.Close())
 	}
-	if version != NativeSchemaVersion {
-		err = s.upgradeSchema(ctx)
-	}
+	err = s.verifyOrUpgradeSchema(ctx)
 	if err == nil {
 		err = verifySQLiteFiles(path, &preDir, &preMain)
 	}
@@ -73,7 +75,7 @@ func OpenStore(ctx context.Context, path string, maxReadConns int) (Store, error
 		err = s.VerifyExtensions(ctx)
 	}
 	if err != nil {
-		return nil, errors.Join(err, s.Close())
+		return nil, errors.Join(err, writer.Close(), reader.Close())
 	}
 	return s, nil
 }
@@ -185,7 +187,7 @@ func statSQLiteDir(fd int, err error) (int, unix.Stat_t, error) {
 	return fd, st, nil
 }
 
-func prepareSQLiteFiles(ctx context.Context, dirFD int, path, dsn string) (_ unix.Stat_t, version int, err error) {
+func prepareSQLiteFiles(ctx context.Context, dirFD int, path, dsn string, afterSidecarCheck func()) (_ unix.Stat_t, err error) {
 	defer func() { err = errors.Join(err, unix.Close(dirFD)) }()
 	base := filepath.Base(path)
 	// Validate the paths before SQLite opens them. Reject unsupported databases
@@ -199,11 +201,11 @@ func prepareSQLiteFiles(ctx context.Context, dirFD int, path, dsn string) (_ uni
 			continue
 		}
 		if err != nil {
-			return unix.Stat_t{}, 0, err
+			return unix.Stat_t{}, err
 		}
 		switch st.Mode & unix.S_IFMT {
 		case unix.S_IFLNK:
-			return unix.Stat_t{}, 0, fmt.Errorf("open SQLite file %q: %w", path+suffix, unix.ELOOP)
+			return unix.Stat_t{}, fmt.Errorf("open SQLite file %q: %w", path+suffix, unix.ELOOP)
 		case unix.S_IFREG:
 			switch suffix {
 			case "":
@@ -214,28 +216,30 @@ func prepareSQLiteFiles(ctx context.Context, dirFD int, path, dsn string) (_ uni
 				hasSHM = true
 			}
 		default:
-			return unix.Stat_t{}, 0, fmt.Errorf("SQLite entry %q must be a regular file", path+suffix)
+			return unix.Stat_t{}, fmt.Errorf("SQLite entry %q must be a regular file", path+suffix)
 		}
 	}
+	if afterSidecarCheck != nil {
+		afterSidecarCheck()
+	}
 	if existing.Mode != 0 {
-		version, err = inspectSQLiteSchema(ctx, dsn, !hasWAL && !hasSHM)
-		if err != nil {
-			return unix.Stat_t{}, 0, err
+		if err := inspectSQLiteSchema(ctx, dsn, !hasWAL && !hasSHM); err != nil {
+			return unix.Stat_t{}, err
 		}
 	}
 	main, err := prepareSQLiteFileAt(dirFD, path, base)
 	if err != nil {
-		return unix.Stat_t{}, 0, err
+		return unix.Stat_t{}, err
 	}
 	if existing.Mode != 0 && (existing.Dev != main.Dev || existing.Ino != main.Ino) {
-		return unix.Stat_t{}, 0, fmt.Errorf("invalid or replaced SQLite file %q", path)
+		return unix.Stat_t{}, fmt.Errorf("invalid or replaced SQLite file %q", path)
 	}
 	for _, suffix := range []string{"-wal", "-shm"} {
 		if _, err := prepareSQLiteFileAt(dirFD, path+suffix, base+suffix); err != nil {
-			return unix.Stat_t{}, 0, err
+			return unix.Stat_t{}, err
 		}
 	}
-	return main, version, nil
+	return main, nil
 }
 
 func prepareSQLiteFileAt(dirFD int, fullPath, name string) (unix.Stat_t, error) {

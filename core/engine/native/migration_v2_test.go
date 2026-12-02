@@ -354,6 +354,46 @@ func TestNativeOpenRejectsUnsupportedSchemaInLiveWAL(t *testing.T) {
 	expectError(t, err, engine.ErrConflict)
 }
 
+func TestNativeOpenRejectsFutureWALCreatedAfterSidecarCheck(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	path := filepath.Join(dir, NativeDBFilename)
+	store, err := OpenStore(ctx, path, 1)
+	must(t, err)
+	must(t, store.Close())
+	entries, err := os.ReadDir(dir)
+	must(t, err)
+	if len(entries) != 1 || entries[0].Name() != NativeDBFilename {
+		t.Fatalf("expected only checkpointed main database before open: %v", entries)
+	}
+	before, err := os.ReadFile(path)
+	must(t, err)
+	if version := binary.BigEndian.Uint32(before[60:64]); version != NativeSchemaVersion {
+		t.Fatalf("main database user_version = %d", version)
+	}
+
+	store, err = openStore(ctx, path, 1, func() {
+		concurrent := openMigrationTestDB(t, path)
+		_, err := concurrent.ExecContext(ctx, "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA user_version=4")
+		must(t, err)
+		assertMigrationValue(t, concurrent, "PRAGMA user_version", 4)
+		wal, err := os.Stat(path + "-wal")
+		must(t, err)
+		if wal.Size() == 0 {
+			t.Fatal("expected future version in an uncheckpointed WAL")
+		}
+	})
+	expectError(t, err, engine.ErrConflict)
+	if store != nil {
+		t.Fatal("rejected open returned a store")
+	}
+	after, err := os.ReadFile(path)
+	must(t, err)
+	if version := binary.BigEndian.Uint32(after[60:64]); version != NativeSchemaVersion || !bytes.Equal(before, after) {
+		t.Fatalf("rejected open modified the main database, user_version = %d", version)
+	}
+}
+
 func TestConflictReviewOptimisticMergeIgnoresEmbeddingUpdates(t *testing.T) {
 	e, err := Open(t.Context(), Config{StorePath: t.TempDir()})
 	must(t, err)

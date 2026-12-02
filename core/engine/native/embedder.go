@@ -98,7 +98,7 @@ func (e *HTTPEmbedder) Embed(ctx context.Context, texts []string) ([][]float32, 
 		return nil, embeddingTransportError(err)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode >= 500 && resp.StatusCode < 600 {
+	if resp.StatusCode == http.StatusTooManyRequests || (resp.StatusCode >= 500 && resp.StatusCode < 600) {
 		return nil, fmt.Errorf("%w: HTTP %d", ErrEmbedderUnavailable, resp.StatusCode)
 	}
 	if resp.StatusCode != http.StatusOK {

@@ -1249,7 +1249,7 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 	query := strings.TrimSpace(req.Query)
 	expandedQueries, err := recall.ParseExpandedQueries(query, req.Queries)
 	if err != nil {
-		writeError(w, 400, "invalid_recall", "queries must be an array of up to 4 strings")
+		writeError(w, 400, "invalid_recall", "queries must be an array of up to 4 strings (max 512 runes each)")
 		return
 	}
 	if req.Purpose == "" && query == "" {

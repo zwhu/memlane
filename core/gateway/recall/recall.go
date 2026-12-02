@@ -9,9 +9,9 @@ import (
 	"maps"
 	"math"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
@@ -353,7 +353,7 @@ func Execute(ctx context.Context, opts SearchOptions) (SearchOutput, error) {
 		primary = opts.Query
 	}
 	queries := append([]string{primary}, expanded...)
-	return mergeExpandedQueries(opts, searchQueries(ctx, opts, queries, limit), limit)
+	return mergeExpandedQueries(opts, queries, searchQueries(ctx, opts, queries, limit), limit)
 }
 
 func searchQueries(ctx context.Context, opts SearchOptions, queries []string, limit int) [][]scopeOutcome {
@@ -508,7 +508,7 @@ func mergeSingleQuery(opts SearchOptions, outcomes []scopeOutcome, limit int) (S
 	slices.SortStableFunc(commonHits, compareSearchHits)
 
 	mergedHits := mergeHitsWithQuota(primaryHits, commonHits, limit)
-	mergedGC, degraded := mergeGraphContexts(graphParts, authorizedSet, limit, false, nil)
+	mergedGC, degraded := mergeGraphContexts(graphParts, authorizedSet, limit, false, nil, nil)
 
 	return SearchOutput{
 		Hits:             mergedHits,
@@ -519,7 +519,7 @@ func mergeSingleQuery(opts SearchOptions, outcomes []scopeOutcome, limit int) (S
 	}, nil
 }
 
-func mergeExpandedQueries(opts SearchOptions, outcomes [][]scopeOutcome, limit int) (SearchOutput, error) {
+func mergeExpandedQueries(opts SearchOptions, queries []string, outcomes [][]scopeOutcome, limit int) (SearchOutput, error) {
 	var (
 		primaryTotal, primaryFailed, commonTotal, commonFailed int
 		firstPrimaryEr, firstCommonEr                          error
@@ -597,20 +597,11 @@ func mergeExpandedQueries(opts SearchOptions, outcomes [][]scopeOutcome, limit i
 		return SearchOutput{}, firstCommonEr
 	}
 	output.Hits = mergeHitsWithQuota(rankedFusedHits(primary), rankedFusedHits(common), limit)
-	var codeFileRanks map[[2]string]int
+	var codeHits []engine.SearchHit
 	if opts.Mode == engine.SearchModeCode {
-		codeFileRanks = make(map[[2]string]int, len(output.Hits))
-		for i, hit := range output.Hits {
-			sourcePath, _ := hit.Metadata["source_path"].(string)
-			if sourcePath = strings.TrimSpace(sourcePath); sourcePath != "" {
-				key := [2]string{hit.DatasetID, sourcePath}
-				if _, ranked := codeFileRanks[key]; !ranked {
-					codeFileRanks[key] = i
-				}
-			}
-		}
+		codeHits = output.Hits
 	}
-	output.GraphContext, output.DegradedToChunks = mergeGraphContexts(graphParts, authorized, limit, true, codeFileRanks)
+	output.GraphContext, output.DegradedToChunks = mergeGraphContexts(graphParts, authorized, limit, true, codeHits, queries)
 	output.Partial = len(output.ScopeErrors) > 0
 	return output, nil
 }
@@ -633,12 +624,14 @@ func accumulateRRF(pool map[[2]string]fusedHit, hits []engine.SearchHit, weight 
 		seen[key] = true
 		contribution := weight / (rrfRankConstant + float64(len(seen)))
 		fused := pool[key]
+		wasDirect := fused.hit.DirectMatch
 		fused.rrf += contribution
 		if contribution > fused.bestContrib {
 			fused.bestContrib = contribution
 			fused.hit = hit
 			fused.hit.Metadata = maps.Clone(hit.Metadata)
 		}
+		fused.hit.DirectMatch = wasDirect || hit.DirectMatch
 		pool[key] = fused
 	}
 }
@@ -652,7 +645,7 @@ func rankedFusedHits(pool map[[2]string]fusedHit) []engine.SearchHit {
 		hits = append(hits, hit)
 	}
 	slices.SortStableFunc(hits, func(a, b engine.SearchHit) int {
-		if order := cmp.Compare(a.Score, b.Score); order != 0 {
+		if order := compareSearchHits(a, b); order != 0 {
 			return order
 		}
 		if order := cmp.Compare(a.DatasetID, b.DatasetID); order != 0 {
@@ -675,7 +668,16 @@ func compareSearchHits(a, b engine.SearchHit) int {
 	if bMissing {
 		return -1
 	}
-	return cmp.Compare(a.Score, b.Score)
+	if order := cmp.Compare(a.Score, b.Score); order != 0 {
+		return order
+	}
+	if a.DirectMatch != b.DirectMatch {
+		if a.DirectMatch {
+			return -1
+		}
+		return 1
+	}
+	return 0
 }
 
 func mergeHitsWithQuota(primaryHits, commonHits []engine.SearchHit, limit int) []engine.SearchHit {
@@ -714,9 +716,13 @@ func mergeHitsWithQuota(primaryHits, commonHits []engine.SearchHit, limit int) [
 	return out
 }
 
-func mergeGraphContexts(parts []scopedGraphPart, authorized map[string]bool, limit int, mergeEntities bool, codeFileRanks map[[2]string]int) (*engine.GraphSearchContext, bool) {
-	if len(parts) == 0 {
+func mergeGraphContexts(parts []scopedGraphPart, authorized map[string]bool, limit int, mergeEntities bool, codeHits []engine.SearchHit, queries []string) (*engine.GraphSearchContext, bool) {
+	if len(parts) == 0 && len(codeHits) == 0 {
 		return nil, false
+	}
+	type codeFactKey struct {
+		dataset, file, name string
+		line                int
 	}
 	var (
 		entities      []engine.GraphSearchEntity
@@ -727,8 +733,33 @@ func mergeGraphContexts(parts []scopedGraphPart, authorized map[string]bool, lim
 		degraded      bool
 		seenFacts     = make(map[[2]string]bool)
 		seenConflicts = make(map[[2]string]bool)
-		seenCodeFacts = make(map[string]bool)
+		seenCodeFacts = make(map[codeFactKey]bool)
 	)
+	var codeFileRanks map[[2]string]int
+	if codeHits != nil {
+		codeFileRanks = make(map[[2]string]int, len(codeHits))
+		for i, hit := range codeHits {
+			key := codeHitFile(hit)
+			if _, ranked := codeFileRanks[key]; !ranked && key[1] != "" {
+				codeFileRanks[key] = i
+			}
+		}
+	}
+	filesWithFacts := make(map[[2]string]bool)
+	addCodeFact := func(cf engine.CodeSearchFact) {
+		file := [2]string{cf.DatasetID, strings.TrimSpace(cf.File)}
+		key := codeFactKey{cf.DatasetID, cf.File, strings.TrimSpace(cf.Name), cf.Line}
+		if codeFileRanks != nil {
+			key.file = file[1]
+			filesWithFacts[file] = true
+		}
+		if seenCodeFacts[key] {
+			return
+		}
+		seenCodeFacts[key] = true
+		cf.Relations = slices.Clone(cf.Relations)
+		codeFacts = append(codeFacts, cf)
+	}
 	var entityIndices map[[3]string]int
 	if mergeEntities {
 		entityIndices = make(map[[3]string]int)
@@ -799,16 +830,7 @@ func mergeGraphContexts(parts []scopedGraphPart, authorized map[string]bool, lim
 					continue
 				}
 			}
-			key := cf.DatasetID + "\x00" + name + "\x00" + cf.File + "\x00" + strconv.Itoa(cf.Line)
-			if seenCodeFacts[key] {
-				continue
-			}
-			seenCodeFacts[key] = true
-			cloned := cf
-			if len(cf.Relations) > 0 {
-				cloned.Relations = append([]engine.CodeSearchRelation(nil), cf.Relations...)
-			}
-			codeFacts = append(codeFacts, cloned)
+			addCodeFact(cf)
 		}
 		if guidance == "" {
 			if trimmed := strings.TrimSpace(gc.SessionGuidance); trimmed != "" {
@@ -818,6 +840,16 @@ func mergeGraphContexts(parts []scopedGraphPart, authorized map[string]bool, lim
 	}
 
 	if codeFileRanks != nil {
+		exact, words := codeQueryTerms(queries)
+		for _, hit := range codeHits {
+			file := codeHitFile(hit)
+			if file[1] == "" || filesWithFacts[file] {
+				continue
+			}
+			for _, fact := range codeFactsFromHit(hit, file[1], exact, words) {
+				addCodeFact(fact)
+			}
+		}
 		slices.SortStableFunc(codeFacts, func(a, b engine.CodeSearchFact) int {
 			return cmp.Compare(codeFileRanks[[2]string{a.DatasetID, strings.TrimSpace(a.File)}],
 				codeFileRanks[[2]string{b.DatasetID, strings.TrimSpace(b.File)}])
@@ -837,6 +869,118 @@ func mergeGraphContexts(parts []scopedGraphPart, authorized map[string]bool, lim
 		CodeFacts:        codeFacts,
 		DegradedToChunks: degraded,
 	}, degraded
+}
+
+func codeHitFile(hit engine.SearchHit) [2]string {
+	path, _ := hit.Metadata["source_path"].(string)
+	return [2]string{hit.DatasetID, strings.TrimSpace(path)}
+}
+
+func codeIdentifierSeparator(r rune) bool {
+	return !unicode.IsLetter(r) && !unicode.IsNumber(r) && r != '_'
+}
+
+func codeWords(text string) []string {
+	var words []string
+	for _, part := range strings.FieldsFunc(text, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsNumber(r) }) {
+		runes := []rune(part)
+		start := 0
+		for i := 1; i < len(runes); i++ {
+			// Split camelCase and the last capital in an initialism, as in HTTPServer.
+			if unicode.IsUpper(runes[i]) && (!unicode.IsUpper(runes[i-1]) ||
+				(i+1 < len(runes) && unicode.IsLower(runes[i+1]))) {
+				words = append(words, strings.ToLower(string(runes[start:i])))
+				start = i
+			}
+		}
+		words = append(words, strings.ToLower(string(runes[start:])))
+	}
+	return words
+}
+
+func codeQueryTerms(queries []string) (exact, words map[string]bool) {
+	exact, words = make(map[string]bool), make(map[string]bool)
+	for _, query := range queries {
+		tokens := codeWords(query)
+		exact[strings.Join(tokens, " ")] = true
+		for _, token := range tokens {
+			words[token] = true
+		}
+		for _, identifier := range strings.FieldsFunc(query, codeIdentifierSeparator) {
+			exact[strings.Join(codeWords(identifier), " ")] = true
+			exact[strings.ToLower(identifier)] = true
+		}
+	}
+	return exact, words
+}
+
+func codeFactsFromHit(hit engine.SearchHit, path string, exactTerms, words map[string]bool) []engine.CodeSearchFact {
+	if raw := hit.Metadata["kind"]; raw != nil {
+		kind, ok := raw.(string)
+		if !ok || (kind != "" && kind != "code") {
+			return nil
+		}
+	}
+	var exact, matched, fallback []engine.CodeSearchFact
+	addSymbol := func(symbol map[string]any) {
+		name, _ := symbol["name"].(string)
+		name = strings.TrimSpace(name)
+		line := codeSymbolLine(symbol["line"])
+		if name == "" || line == 0 {
+			return
+		}
+		kind, _ := symbol["kind"].(string)
+		fact := engine.CodeSearchFact{DatasetID: hit.DatasetID, Name: name, Kind: kind, File: path, Line: line}
+		tokens := codeWords(name)
+		switch {
+		case exactTerms[strings.ToLower(name)] || (len(tokens) > 0 && exactTerms[strings.Join(tokens, " ")]):
+			exact = append(exact, fact)
+		case slices.ContainsFunc(tokens, func(token string) bool { return words[token] }):
+			matched = append(matched, fact)
+		default:
+			fallback = append(fallback, fact)
+		}
+	}
+	switch symbols := hit.Metadata["symbols"].(type) {
+	case []any:
+		for _, raw := range symbols {
+			if symbol, ok := raw.(map[string]any); ok {
+				addSymbol(symbol)
+			}
+		}
+	case []map[string]any:
+		for _, symbol := range symbols {
+			addSymbol(symbol)
+		}
+	}
+	if len(exact)+len(matched) > 0 {
+		return append(exact, matched...)
+	}
+	return fallback
+}
+
+func codeSymbolLine(value any) int {
+	var line int64
+	switch number := value.(type) {
+	case int:
+		return max(0, number)
+	case int64:
+		line = number
+	case float64:
+		if number > 0 && number < 1<<63 && number == math.Trunc(number) {
+			line = int64(number)
+		}
+	case json.Number:
+		var err error
+		line, err = number.Int64()
+		if err != nil {
+			return 0
+		}
+	}
+	if line <= 0 || int64(int(line)) != line {
+		return 0
+	}
+	return int(line)
 }
 
 func mergeGraphEntity(entities []engine.GraphSearchEntity, indices map[[3]string]int, entity engine.GraphSearchEntity) []engine.GraphSearchEntity {
