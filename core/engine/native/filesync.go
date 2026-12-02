@@ -313,6 +313,7 @@ type fileWalk struct {
 	attemptedFiles int
 	exclusions     []scanExclusion
 	readFile       func(*os.Root, string, os.FileInfo, int64) ([]byte, int64, error)
+	codeIndex      bool
 }
 
 type scanExclusion struct {
@@ -446,6 +447,10 @@ func (w *fileWalk) subdirectory(parent *os.Root, rel, name string, expected os.F
 		w.out.SkippedCount++
 		return
 	}
+	if w.codeIndex && excludedCodeDirectory(name) {
+		w.out.SkippedCount++
+		return
+	}
 	check, err := parent.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY, 0)
 	if err != nil {
 		w.out.ErrorDirs = append(w.out.ErrorDirs, rel)
@@ -519,7 +524,11 @@ func (w *fileWalk) file(root *os.Root, rel, name string, info os.FileInfo) {
 		return
 	}
 	w.attemptedFiles++
-	if !textFile(name) || info.Size() > w.req.MaxFileBytes {
+	supported := textFile(name)
+	if w.codeIndex {
+		supported = codeFile(name)
+	}
+	if !supported || info.Size() > w.req.MaxFileBytes {
 		w.out.SkippedCount++
 		return
 	}
@@ -555,7 +564,7 @@ func (w *fileWalk) file(root *os.Root, rel, name string, info os.FileInfo) {
 	w.out.ScannedCount++
 	f := scannedFile{path: rel, body: string(raw), mtime: info.ModTime()}
 	f.hash = contentHash(f.body)
-	if old := w.previous[rel]; old.hash != f.hash {
+	if old := w.previous[rel]; !w.codeIndex && old.hash != f.hash {
 		f.chunks = splitFileChunks(f.path, f.body)
 		f.prepared = true
 	}
@@ -892,7 +901,7 @@ func latestFileScan(ctx context.Context, tx *sql.Tx, where string, args []any) (
 	var scan engine.FileScanRunSummary
 	var dirs string
 	err := tx.QueryRowContext(ctx, `SELECT scan_id,root_id,generation,phase,scanned_count,added_count,updated_count,deleted_count,skipped_count,error_dirs_json,started_at,finished_at
-		FROM file_scan_runs WHERE `+where+" ORDER BY generation DESC, started_at DESC, scan_id DESC LIMIT 1", args...).
+		FROM file_scan_runs WHERE `+where+" AND scan_kind='file_sync' ORDER BY generation DESC, started_at DESC, scan_id DESC LIMIT 1", args...).
 		Scan(&scan.ScanID, &scan.RootID, &scan.Generation, &scan.Phase, &scan.ScannedCount, &scan.AddedCount, &scan.UpdatedCount,
 			&scan.DeletedCount, &scan.SkippedCount, &dirs, &scan.StartedAt, &scan.FinishedAt)
 	if isMissing(err) {

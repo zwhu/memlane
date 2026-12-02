@@ -158,7 +158,7 @@ func (e *Engine) projectDoc(rows *sql.Rows, ds string, hints map[engine.CatalogD
 			d.PipelineStatus = "pending"
 		}
 	}
-	if kind == "file" {
+	if kind == "file" || kind == "code" {
 		d.SourceUpdatedAt = isoText(updated)
 		if mtime != 0 && d.EffectiveDate == "" {
 			d.EffectiveDate = time.Unix(0, mtime).In(e.location).Format(time.DateOnly)
@@ -299,13 +299,39 @@ func (e *Engine) DiscoverDatasets(ctx context.Context) ([]engine.DiscoveredDatas
 	})
 	return out, err
 }
-func (e *Engine) ProjectCodeActivity(context.Context, string) (engine.CodeActivitySnapshot, error) {
+func (e *Engine) ProjectCodeActivity(ctx context.Context, datasetID string) (engine.CodeActivitySnapshot, error) {
+	var out engine.CodeActivitySnapshot
 	end, err := e.begin()
 	if err != nil {
-		return engine.CodeActivitySnapshot{}, err
+		return out, err
 	}
 	defer end()
-	return engine.CodeActivitySnapshot{}, engine.ErrUnsupportedCapability
+	ds := canonicalDatasetID(datasetID)
+	if ds == "" {
+		return out, engine.ErrInvalidArgument
+	}
+	err = e.store.WithReadTx(ctx, func(tx *sql.Tx) error {
+		err := tx.QueryRowContext(ctx, "SELECT id,created_at FROM datasets WHERE id=?", ds).
+			Scan(&out.CodeDatasetID, &out.DatasetCreatedAt)
+		if errors.Is(err, sql.ErrNoRows) {
+			return engine.ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		out.DatasetCreatedAt = isoText(out.DatasetCreatedAt)
+		err = tx.QueryRowContext(ctx, `SELECT scan_id,phase,started_at,finished_at FROM file_scan_runs
+			WHERE dataset_id=? ORDER BY (scan_kind='code_index') DESC,started_at DESC,generation DESC,scan_id DESC LIMIT 1`, ds).
+			Scan(&out.RunID, &out.Status, &out.LatestStartedAt, &out.LatestEndedAt)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		out.Active = out.Status == string(FileScanRunning)
+		out.LatestStartedAt, out.LatestEndedAt = isoText(out.LatestStartedAt), isoText(out.LatestEndedAt)
+		out.LatestCreatedAt = out.LatestStartedAt
+		return err
+	})
+	return out, err
 }
 func (e *Engine) ListPipelineRuns(ctx context.Context, q engine.PipelineRunsQuery) ([]engine.PipelineRun, error) {
 	end, err := e.begin()
@@ -317,7 +343,7 @@ func (e *Engine) ListPipelineRuns(ctx context.Context, q engine.PipelineRunsQuer
 	err = e.store.WithReadTx(ctx, func(tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, `SELECT * FROM (
     SELECT attempt_id AS id,pipeline_run_id,dataset_id,mode AS kind,'extract' AS pipeline,phase AS status,error_class,started_at,finished_at FROM extract_attempts WHERE attempt_id NOT LIKE 'internal:split_schema:%'
-    UNION ALL SELECT scan_id,scan_id,dataset_id,'file_sync','file_sync',phase,'',started_at,finished_at FROM file_scan_runs
+    UNION ALL SELECT scan_id,scan_id,dataset_id,scan_kind,scan_kind,phase,'',started_at,finished_at FROM file_scan_runs
    ) WHERE (?='' OR dataset_id=?) AND (? OR dataset_id IN (SELECT value FROM json_each(?)))
    ORDER BY started_at DESC,id,kind LIMIT ? OFFSET ?`, q.DatasetID, q.DatasetID, q.AllowedDatasetIDs == nil, jsonList(q.AllowedDatasetIDs), pageLimit(q.Limit, 20), max(0, q.Offset))
 		if err != nil {

@@ -223,11 +223,11 @@ func TestNativeGatewayStack(t *testing.T) {
 	handler := stack.Gateway.Handler()
 	assertNativeSetupHealth(t, nativeHandlerRequest(t, handler, "GET", "/api/health", "", 200))
 	caps := asObject(t, nativeHandlerRequest(t, handler, "GET", "/api/capabilities", "", 200)["capabilities"])
-	if codeSearch, ok := caps["code_search"].(bool); !ok || codeSearch {
-		t.Fatalf("capabilities.code_search = %#v (present=%v), want explicit false", caps["code_search"], ok)
+	if codeSearch, ok := caps["code_search"].(bool); !ok || !codeSearch {
+		t.Fatalf("capabilities.code_search = %#v (present=%v), want explicit true", caps["code_search"], ok)
 	}
 	if caps["tool_graph"] != true || caps["file_sync"] != true ||
-		!reflect.DeepEqual(caps["search_modes"], []any{"chunks", "hybrid", "graph"}) {
+		!reflect.DeepEqual(caps["search_modes"], []any{"chunks", "hybrid", "graph", "code"}) {
 		t.Fatalf("capabilities = %v", caps)
 	}
 	monitor := nativeHandlerRequest(t, handler, "GET", "/v1/runtime/monitor", "", 200)
@@ -251,11 +251,9 @@ func TestNativeGatewayStack(t *testing.T) {
 		t.Fatalf("legacy tool graph with no active model: worked=%v item=%+v", worked, item)
 	}
 
-	for _, route := range []string{"code-index"} {
-		out := nativeHandlerRequest(t, handler, "POST", "/api/projects/native-project/"+route, "{}", 501)
-		if out["error"] != "unsupported_capability" {
-			t.Fatalf("%s = %v", route, out)
-		}
+	codeIndex := nativeHandlerRequest(t, handler, "POST", "/api/projects/native-project/code-index", "{}", 409)
+	if codeIndex["error"] != "code_indexing_disabled" {
+		t.Fatalf("code-index = %v", codeIndex)
 	}
 	preview := nativeHandlerRequest(t, handler, "GET", "/api/projects/native-project/tool-graph/preview", "", 200)
 	if preview["supported"] != true {

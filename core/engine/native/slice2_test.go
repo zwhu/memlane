@@ -229,12 +229,17 @@ func TestExtractCommitReplayAndLiveArrival(t *testing.T) {
 	if len(runs) != 1 || runs[0].PipelineRunID != replay.PipelineRunID || runs[0].Kind != "sessions" || runs[0].Status != "committed" || runs[0].Outcome != "committed" {
 		t.Fatal(runs)
 	}
-	_, err = reopened.ProjectCodeActivity(t.Context(), "ds")
-	expectError(t, err, engine.ErrUnsupportedCapability)
+	activity, err := reopened.ProjectCodeActivity(t.Context(), "ds")
+	must(t, err)
+	if activity.CodeDatasetID != "ds" || activity.Active || activity.Status != "" || activity.DatasetCreatedAt == "" {
+		t.Fatal(activity)
+	}
+	_, err = reopened.ProjectCodeActivity(t.Context(), "missing-dataset")
+	expectError(t, err, engine.ErrNotFound)
 	_, err = reopened.Extract(t.Context(), engine.ExtractRequest{Mode: engine.ExtractModeToolGraph})
 	expectError(t, err, engine.ErrInvalidArgument)
-	if _, ok := engine.AsCodeIndexer(reopened); ok {
-		t.Fatal("code indexer exposed")
+	if _, ok := engine.AsCodeIndexer(reopened); !ok {
+		t.Fatal("code indexer unavailable")
 	}
 	if _, ok := engine.AsToolGraphPreviewer(reopened); !ok {
 		t.Fatal("tool graph preview unavailable")

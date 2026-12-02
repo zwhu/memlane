@@ -31,6 +31,8 @@ type recallScope struct {
 	args               []any
 	hasOptionalFilters bool
 	exactKind          string
+	excludeCode        bool
+	graphSourceOnly    bool
 }
 
 func recallSessionFilter(filters engine.SearchFilters) string {
@@ -41,10 +43,6 @@ func recallSessionFilter(filters engine.SearchFilters) string {
 }
 
 func makeRecallScope(scope engine.Scope, filters engine.SearchFilters, mode engine.SearchMode) recallScope {
-	kind := filters.Kind
-	if kind == "code" {
-		kind = "file"
-	}
 	filter := recallScope{
 		where: "chunks.dataset_id=? AND (d.lifecycle_state='active' OR r.kind='qa')",
 		args:  []any{scope.DatasetID},
@@ -59,27 +57,20 @@ func makeRecallScope(scope engine.Scope, filters engine.SearchFilters, mode engi
 		filter.args = append(filter.args, session)
 		filter.hasOptionalFilters = true
 	}
-	if mode == engine.SearchModeCode {
-		filter.where += " AND chunks.kind='file'"
-		filter.hasOptionalFilters = true
-		filter.exactKind = "file"
-	}
+	kinds := recallKinds(filters.Kind, mode)
 	switch {
-	case mode == engine.SearchModeCode && (kind == "file" || kind == "raw_doc"):
-		// Code mode already restricts the result to files.
-	case kind == "knowledge":
-		filter.where += " AND chunks.kind IN ('memory','direct')"
-		filter.hasOptionalFilters = true
-	case kind == "raw_doc":
-		filter.where += " AND chunks.kind IN ('file','qa')"
-		filter.hasOptionalFilters = true
-	case kind != "":
+	case len(kinds) == 1:
 		filter.where += " AND chunks.kind=?"
-		filter.args = append(filter.args, kind)
+		filter.args = append(filter.args, kinds[0])
 		filter.hasOptionalFilters = true
-		if mode != engine.SearchModeCode {
-			filter.exactKind = kind
-		}
+		filter.exactKind = kinds[0]
+	case len(kinds) > 1:
+		filter.where += " AND chunks.kind IN (SELECT value FROM json_each(?))"
+		filter.args = append(filter.args, jsonList(kinds))
+		filter.hasOptionalFilters = true
+	case mode == engine.SearchModeCode:
+		filter.where += " AND 0"
+		filter.hasOptionalFilters = true
 	}
 	if len(filters.NodeSets) > 0 {
 		filter.where += recallNodeSets
@@ -87,6 +78,32 @@ func makeRecallScope(scope engine.Scope, filters engine.SearchFilters, mode engi
 		filter.hasOptionalFilters = true
 	}
 	return filter
+}
+
+func recallKinds(raw string, mode engine.SearchMode) []string {
+	var kinds []string
+	for _, value := range strings.Split(strings.ToLower(raw), ",") {
+		kind := strings.TrimSpace(value)
+		if mode == engine.SearchModeCode {
+			switch kind {
+			case "", "raw_doc", "code":
+				kinds = append(kinds, "code", "file")
+			case "file":
+				kinds = append(kinds, kind)
+			}
+			continue
+		}
+		switch kind {
+		case "knowledge":
+			kinds = append(kinds, "memory", "direct")
+		case "raw_doc":
+			kinds = append(kinds, "file", "qa")
+		case "":
+		default:
+			kinds = append(kinds, kind)
+		}
+	}
+	return uniqueStrings(kinds)
 }
 
 type searchCandidate struct {
@@ -110,7 +127,7 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 	case engine.SearchModeHybrid, engine.SearchModeGraph:
 		out.GraphContext = &engine.GraphSearchContext{}
 	case engine.SearchModeCode:
-		out.GraphContext = &engine.GraphSearchContext{DegradedToChunks: true}
+		out.GraphContext = &engine.GraphSearchContext{}
 	default:
 		return out, engine.ErrInvalidArgument
 	}
@@ -180,8 +197,29 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 		}
 		scopes = append(scopes, scopedRecall{scope: scope, space: expected.ID, vector: query})
 	}
+	explicitCode := mode == engine.SearchModeCode || slices.Contains(recallKinds(req.Filters.Kind, mode), "code")
+	singleUnfilteredScope := len(req.Scopes) == 1 && !req.Filters.MultiScope && strings.TrimSpace(req.Filters.Kind) == ""
+	scopeFilter := func(tx *sql.Tx, scope engine.Scope) (recallScope, error) {
+		filter := makeRecallScope(scope, req.Filters, mode)
+		allowCode := explicitCode
+		if !allowCode && singleUnfilteredScope {
+			var kind DatasetKind
+			err := tx.QueryRowContext(ctx, "SELECT kind FROM datasets WHERE id=?", scope.DatasetID).Scan(&kind)
+			if err != nil && !isMissing(err) {
+				return filter, err
+			}
+			allowCode = kind == DatasetKindCode
+		}
+		if !allowCode {
+			filter.where += " AND chunks.kind<>'code'"
+			filter.hasOptionalFilters = true
+			filter.excludeCode = true
+		}
+		return filter, nil
+	}
+	graphFiltered := req.Filters.Kind != "" || len(req.Filters.NodeSets) > 0 || recallSessionFilter(req.Filters) != ""
 	selectedSeeds := 0
-	queryGraph := func(tx *sql.Tx, scope engine.Scope) ([]string, error) {
+	queryGraph := func(tx *sql.Tx, scope engine.Scope, chunksFilter recallScope) ([]string, error) {
 		if compiled.Match == "" || selectedSeeds >= 10 {
 			return nil, nil
 		}
@@ -192,16 +230,18 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 		seeds = seeds[:min(len(seeds), 10-selectedSeeds)]
 		selectedSeeds += len(seeds)
 		var filter *recallScope
-		if req.Filters.Kind != "" || len(req.Filters.NodeSets) > 0 || recallSessionFilter(req.Filters) != "" {
-			f := makeRecallScope(scope, req.Filters, mode)
-			filter = &f
+		switch {
+		case graphFiltered:
+			filter = &chunksFilter
+		case chunksFilter.excludeCode:
+			filter = &recallScope{graphSourceOnly: true}
 		}
 		return graphSearch(ctx, tx, scope.DatasetID, seeds, out.GraphContext, filter)
 	}
 	includeSession := req.Filters.IncludeSessionContext && req.Filters.SessionID != "" && mode != engine.SearchModeCode
-	readContext := func(tx *sql.Tx, scope engine.Scope, readGraph bool) error {
+	readContext := func(tx *sql.Tx, scope engine.Scope, filter recallScope, readGraph bool) error {
 		if readGraph {
-			if _, err := queryGraph(tx, scope); err != nil {
+			if _, err := queryGraph(tx, scope, filter); err != nil {
 				return err
 			}
 		}
@@ -235,10 +275,12 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 					query = nil
 				}
 			}
-			filter := makeRecallScope(scope, req.Filters, mode)
+			filter, err := scopeFilter(tx, scope)
+			if err != nil {
+				return err
+			}
 			size := max(64, min(limit, 1024)*4)
 			var lexical, neighbors []int64
-			var err error
 			if compiled.Match != "" {
 				lexical, err = ftsCandidates(ctx, tx, compiled, filter, size)
 				if err != nil {
@@ -252,7 +294,7 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 				}
 			}
 			if mode == engine.SearchModeGraph {
-				support, err := queryGraph(tx, scope)
+				support, err := queryGraph(tx, scope, filter)
 				if err != nil {
 					return err
 				}
@@ -268,7 +310,7 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 				return err
 			}
 			if len(scopes) == 1 {
-				return readContext(tx, scope, mode == engine.SearchModeHybrid)
+				return readContext(tx, scope, filter, mode == engine.SearchModeHybrid)
 			}
 			return nil
 		})
@@ -307,7 +349,11 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 			continue
 		}
 		err := e.store.WithReadTx(ctx, func(tx *sql.Tx) error {
-			return readContext(tx, part.scope, readGraph)
+			filter, err := scopeFilter(tx, part.scope)
+			if err != nil {
+				return err
+			}
+			return readContext(tx, part.scope, filter, readGraph)
 		})
 		if err != nil {
 			return out, err
@@ -315,11 +361,18 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 	}
 	ranked := make([]searchCandidate, 0, len(candidates))
 	for _, candidate := range candidates {
+		if mode == engine.SearchModeCode && candidate.hit.Metadata["kind"] == "code" {
+			// RRF distances are at least 1/2. Rank indexed code ahead of legacy files.
+			candidate.hit.Score *= 0.5
+		}
 		ranked = append(ranked, candidate)
 	}
 	sort.Slice(ranked, func(i, j int) bool { return betterCandidate(ranked[i], ranked[j]) })
 	for _, entry := range ranked[:min(limit, len(ranked))] {
 		out.Hits = append(out.Hits, entry.hit)
+	}
+	if mode == engine.SearchModeCode {
+		out.GraphContext.CodeFacts = matchedCodeFacts(compiled, out.Hits)
 	}
 	out.OK = true
 	return out, nil
@@ -557,6 +610,13 @@ func scoreCandidates(ctx context.Context, tx *sql.Tx, ds string, lexical, neighb
 		}
 		sets := nodeSets(parsed)
 		hit.Metadata = map[string]any{"native_rrf": weights[id], "kind": mappedKind(kind), "node_set": sets, "node_sets": sets}
+		if kind == "code" {
+			hit.Metadata["kind"], hit.Metadata["native_kind"] = "code", "code"
+			if path := field(parsed, "source_path"); path != "" {
+				hit.Metadata["source_path"] = path
+			}
+			hit.Metadata["symbols"] = parsed["symbols"]
+		}
 		for _, key := range []string{"lesson_type", "state_key"} {
 			if value := field(parsed, key); value != "" {
 				hit.Metadata[key] = value
@@ -569,6 +629,59 @@ func scoreCandidates(ctx context.Context, tx *sql.Tx, ds string, lexical, neighb
 		}
 	}
 	return rows.Err()
+}
+
+func matchedCodeFacts(query CompiledFTSQuery, hits []engine.SearchHit) []engine.CodeSearchFact {
+	const limit = 20
+	type factKey struct {
+		dataset, name, path string
+		line                int
+	}
+	var exact, matched, fallback []engine.CodeSearchFact
+	seen := make(map[factKey]bool)
+	for _, hit := range hits {
+		if hit.Metadata["kind"] != "code" {
+			continue
+		}
+		path := field(hit.Metadata, "source_path")
+		symbols, _ := hit.Metadata["symbols"].([]any)
+		for _, raw := range symbols {
+			symbol, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			fact := engine.CodeSearchFact{DatasetID: hit.DatasetID, Name: field(symbol, "name"), Kind: field(symbol, "kind"), File: path, Line: int(numberField(symbol, "line"))}
+			if fact.Name == "" || fact.Line < 1 {
+				continue
+			}
+			key := factKey{fact.DatasetID, fact.Name, fact.File, fact.Line}
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			identifiers, words := tokenize(fact.Name)
+			switch {
+			case NormalizeText(fact.Name) == query.Phrase ||
+				slices.ContainsFunc(identifiers, func(word string) bool { return slices.Contains(query.ExactTerms, word) }):
+				exact = append(exact, fact)
+				if len(exact) == limit {
+					return exact
+				}
+			case slices.ContainsFunc(words, func(word string) bool { return slices.Contains(query.Terms, word) }):
+				if len(matched) < limit {
+					matched = append(matched, fact)
+				}
+			default:
+				if len(fallback) < limit {
+					fallback = append(fallback, fact)
+				}
+			}
+		}
+	}
+	if len(exact)+len(matched) > 0 {
+		return append(exact, matched[:min(limit-len(exact), len(matched))]...)
+	}
+	return fallback
 }
 func sessionGuidance(ctx context.Context, tx *sql.Tx, scope engine.Scope, session string) (string, error) {
 	var payload string

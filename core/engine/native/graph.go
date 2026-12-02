@@ -329,7 +329,11 @@ func edgeActiveDocIDs(ctx context.Context, tx *sql.Tx, ds string, edgeIDs []stri
  JOIN documents d ON d.dataset_id=s.dataset_id AND d.id=s.document_id AND d.content_hash=s.content_hash
  WHERE s.dataset_id=? AND s.edge_id IN (SELECT value FROM json_each(?)) AND d.lifecycle_state='active'`
 	args := []any{ds, jsonList(edgeIDs)}
-	if filter != nil {
+	switch {
+	case filter == nil:
+	case filter.graphSourceOnly:
+		query += " AND d.kind<>'code'"
+	default:
 		query += " AND d.id IN (SELECT chunks.document_id FROM chunks" + recallJoins + " WHERE " + filter.where + ")"
 		args = append(args, filter.args...)
 	}
@@ -434,7 +438,7 @@ func graphSearch(ctx context.Context, tx *sql.Tx, ds string, seeds []EntityGloss
 				supportingDocs = append(supportingDocs, docs...)
 			}
 		}
-		if filter == nil || matched {
+		if filter == nil || filter.graphSourceOnly || matched {
 			out.Entities = append(out.Entities, entity)
 		}
 	}

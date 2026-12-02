@@ -119,7 +119,7 @@ func isRawTranscriptHit(hit engine.SearchHit) bool {
 		}
 		if v, ok := hit.Metadata["kind"].(string); ok {
 			switch strings.ToLower(strings.TrimSpace(v)) {
-			case "knowledge":
+			case "knowledge", "code":
 				return false
 			case "raw_doc", "capture_qa", "capture_trace", "transcript", "raw":
 				return true

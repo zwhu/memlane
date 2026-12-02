@@ -296,9 +296,10 @@ func Execute(ctx context.Context, opts SearchOptions) (SearchOutput, error) {
 			defer func() { <-sem }()
 
 			filters := engine.SearchFilters{
-				Kind:     opts.Kind,
-				Limit:    limit,
-				NodeSets: opts.NodeSets,
+				Kind:       opts.Kind,
+				Limit:      limit,
+				NodeSets:   opts.NodeSets,
+				MultiScope: len(opts.Scopes) > 1,
 			}
 			if idx == sessionCtxIdx {
 				filters.SessionID = opts.SessionID

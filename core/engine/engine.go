@@ -126,6 +126,8 @@ type SearchFilters struct {
 	NodeSets              []string `json:"node_sets,omitempty"`
 	SessionID             string   `json:"session_id,omitempty"`
 	IncludeSessionContext bool     `json:"include_session_context,omitempty"`
+	// MultiScope preserves the original scope count when a caller fans out a search.
+	MultiScope bool `json:"-"`
 }
 
 type SearchRequest struct {
