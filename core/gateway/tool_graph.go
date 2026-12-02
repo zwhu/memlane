@@ -554,7 +554,7 @@ func (s *Server) runToolGraphJob(ctx context.Context, cancel context.CancelFunc,
 		}
 	}()
 	if runner != nil {
-		err := s.runBatchedToolGraph(ctx, job, plan, digest, runner)
+		err := s.runBatchedToolGraph(ctx, job, plan, digest, runner, nil)
 		finish, stop := context.WithTimeout(context.Background(), time.Minute)
 		defer stop()
 		if finishErr := s.finishToolGraphBatch(finish, job.OperationID, err); finishErr != nil {

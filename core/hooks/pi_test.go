@@ -179,3 +179,92 @@ export function registerTools(pi: ExtensionAPI, call: MemoryCall) {
   });
 }
 `
+
+func TestPiPartialOfficialUpgrade(t *testing.T) {
+	legacy, err := os.ReadFile("testdata/pi-index-4fc4ae7a.ts.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const digest = "9fb493c79d11842c67c97a09ea7360d16da4fa638cd15f8a213138d336eaa4f0"
+	if got := fmt.Sprintf("%x", sha256.Sum256(legacy)); got != digest {
+		t.Fatalf("official index digest = %s, want %s", got, digest)
+	}
+	for _, action := range []string{"upgrade", "uninstall", "modified", "missing"} {
+		t.Run(action, func(t *testing.T) {
+			opts := InstallOptions{Host: HostPi, ProfileDir: t.TempDir(), GatewayURL: "http://127.0.0.1:18790", KeyFile: "/key", Apply: true}
+			if _, err := InstallHostConfig(opts); err != nil {
+				t.Fatal(err)
+			}
+			dir := piExtensionDir(opts.ProfileDir)
+			index := filepath.Join(dir, "index.ts")
+			content := string(legacy)
+			if action == "modified" {
+				content = "!" + content[1:]
+			}
+			writeConfig(t, index, content)
+			license := filepath.Join(dir, "LICENSE.pi-cognee")
+			if action == "missing" {
+				if err := os.Remove(license); err != nil {
+					t.Fatal(err)
+				}
+			}
+			binding, installed, repair := InspectPiExtension(opts.ProfileDir)
+			wantInstalled := action != "modified" && action != "missing"
+			if binding != filepath.Join(dir, "host-binding.json") || installed != wantInstalled || !repair {
+				t.Errorf("partial bundle inspection: path=%q installed=%t needsRepair=%t", binding, installed, repair)
+			}
+			switch action {
+			case "upgrade":
+				opts.Apply = false
+				preview, err := InstallHostConfig(opts)
+				if err != nil || preview.Applied || len(preview.Previews) != 1 ||
+					preview.Previews[0].Path != index || preview.Previews[0].BeforeSHA256 != digest {
+					t.Fatalf("expected only an index upgrade, got %+v, %v", preview, err)
+				}
+				checkPiFiles(t, dir, map[string]string{"index.ts": content})
+				opts.Apply = true
+				if result, err := InstallHostConfig(opts); err != nil || !result.Applied || len(result.Previews) != 1 {
+					t.Fatalf("upgrade applied=%t edits=%d err=%v", result.Applied, len(result.Previews), err)
+				}
+				if _, installed, repair := InspectPiExtension(opts.ProfileDir); !installed || repair {
+					t.Fatalf("upgraded bundle inspection: installed=%t needsRepair=%t", installed, repair)
+				}
+				if repeat, err := InstallHostConfig(opts); err != nil || len(repeat.Previews) != 0 {
+					t.Fatalf("repeat install edits=%d err=%v", len(repeat.Previews), err)
+				}
+			case "uninstall":
+				if _, err := UninstallHostConfig(opts); err != nil {
+					t.Fatal(err)
+				}
+				for _, path := range []string{index, license, binding, filepath.Join(dir, "tools.ts")} {
+					if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+						t.Errorf("%s should have been removed, stat err=%v", path, err)
+					}
+				}
+			case "modified":
+				// Change the desired binding too, to verify no preview is applied.
+				files := map[string]string{"index.ts": content}
+				for _, name := range []string{"tools.ts", "LICENSE.pi-cognee", "host-binding.json"} {
+					files[name] = readConfig(t, filepath.Join(dir, name))
+				}
+				opts.KeyFile = "/other-key"
+				if _, err := InstallHostConfig(opts); err == nil || !strings.Contains(err.Error(), "Pi extension file is not managed by this release") {
+					t.Fatalf("install error = %v, want unmanaged file error", err)
+				}
+				checkPiFiles(t, dir, files)
+				if _, err := UninstallHostConfig(opts); err != nil {
+					t.Fatal(err)
+				}
+				delete(files, "host-binding.json")
+				checkPiFiles(t, dir, files)
+			case "missing":
+				if result, err := InstallHostConfig(opts); err != nil || len(result.Previews) != 2 {
+					t.Fatalf("expected index upgrade and license restore, got %d edits, %v", len(result.Previews), err)
+				}
+				if _, installed, repair := InspectPiExtension(opts.ProfileDir); !installed || repair {
+					t.Fatalf("restored bundle inspection: installed=%t needsRepair=%t", installed, repair)
+				}
+			}
+		})
+	}
+}

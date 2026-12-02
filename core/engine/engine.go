@@ -356,6 +356,9 @@ type ToolGraphBatchRequest struct {
 	OutputLanguage      string                  `json:"output_language,omitempty"`
 	Text                string                  `json:"-"`
 	NodeSet             []string                `json:"-"`
+
+	// BeforeStart runs under the dataset lock before a batch stages any work.
+	BeforeStart func(context.Context) error `json:"-"`
 }
 
 type ToolGraphBatchResult struct {

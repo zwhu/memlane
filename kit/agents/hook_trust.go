@@ -126,7 +126,7 @@ func ProbeHostHookTrustWithBinary(ctx context.Context, hostKind, executable, pro
 	allowedPaths, managedEntries, managedHandlers := collectManagedHookIndex(hostKind, hookPaths, binaryPath)
 
 	if strings.TrimSpace(executable) != "" && isHostExecutable(executable) {
-		if report, ok := probeHostHookTrustAppServer(ctx, hostKind, executable, profileDir, binaryPath, allowedPaths, managedHandlers); ok {
+		if report, ok := probeHostHookTrustAppServer(ctx, hostKind, executable, profileDir, binaryPath, hookPaths, allowedPaths, managedHandlers); ok {
 			return report
 		}
 	}
@@ -320,6 +320,7 @@ func killProcessGroup(cmd *exec.Cmd) {
 func probeHostHookTrustAppServer(
 	ctx context.Context,
 	hostKind, executable, profileDir, binaryPath string,
+	hookPaths []string,
 	allowedPaths map[string]bool,
 	managedHandlers map[managedHookIdentity]managedHookFileEntry,
 ) (HostHookTrustReport, bool) {
@@ -469,11 +470,24 @@ func probeHostHookTrustAppServer(
 		items = append(items, parsed.Hooks...)
 	}
 
+	report, mismatch := evaluateRPCHookTrust(hostKind, binaryPath, items, allowedPaths, managedHandlers)
+	if mismatch {
+		// A host sync may have replaced the local snapshot while the RPC ran.
+		allowedPaths, _, managedHandlers = collectManagedHookIndex(hostKind, hookPaths, binaryPath)
+		report, _ = evaluateRPCHookTrust(hostKind, binaryPath, items, allowedPaths, managedHandlers)
+	}
+	return report, true
+}
+
+func evaluateRPCHookTrust(hostKind, binaryPath string, items []rpcHookItem, allowedPaths map[string]bool,
+	managedHandlers map[managedHookIdentity]managedHookFileEntry,
+) (HostHookTrustReport, bool) {
 	report := HostHookTrustReport{
 		HostKind: hostKind,
 		Source:   "app_server",
 	}
 	seenKeys := map[string]bool{}
+	snapshotMismatch := false
 	for _, item := range items {
 		cmdStr := strings.TrimSpace(item.Command)
 		sourcePath := strings.TrimSpace(item.SourcePath)
@@ -493,15 +507,18 @@ func probeHostHookTrustAppServer(
 		if eventName == "" && hasKeyID {
 			eventName = keyID.event
 		}
-		id, hasID := item.handlerIdentity(sourcePath, eventName, keyID, hasKeyID)
-		if !matchesManagedRPCHook(hostKind, eventName, item.Command, sourcePath, binaryPath, id, hasID, allowedPaths, managedHandlers) {
+		id, hasID, valid := item.handlerIdentity(sourcePath, eventName, keyID, hasKeyID)
+		if !valid {
 			continue
 		}
-		dedupKey := item.Key
+		matches, mismatch := matchesManagedRPCHook(hostKind, eventName, item.Command, sourcePath, binaryPath, id, hasID, allowedPaths, managedHandlers)
+		snapshotMismatch = snapshotMismatch || mismatch
+		if !matches {
+			continue
+		}
+		dedupKey := sourcePath + "|" + eventName + "|" + cmdStr
 		if hasID {
 			dedupKey = id.stateKey()
-		} else if dedupKey == "" {
-			dedupKey = sourcePath + "|" + eventName + "|" + cmdStr
 		}
 		if seenKeys[dedupKey] {
 			continue
@@ -526,15 +543,20 @@ func probeHostHookTrustAppServer(
 		})
 	}
 	report.Evaluated = true
-	return report, true
+	return report, snapshotMismatch || len(managedHandlers) > 0 && report.TotalManaged != len(managedHandlers)
 }
 
 // handlerIdentity reconciles RPC identity fields with the host's composite key.
-func (item rpcHookItem) handlerIdentity(sourcePath, event string, keyID managedHookIdentity, hasKeyID bool) (managedHookIdentity, bool) {
-	id := managedHookIdentity{sourcePath: canonicalHookPath(sourcePath), event: event, groupIdx: -1, handlerIdx: -1}
+func (item rpcHookItem) handlerIdentity(sourcePath, event string, keyID managedHookIdentity, hasKeyID bool) (id managedHookIdentity, complete, valid bool) {
+	id = managedHookIdentity{sourcePath: canonicalHookPath(sourcePath), event: event, groupIdx: -1, handlerIdx: -1}
+	if item.Key != "" && !hasKeyID ||
+		item.SourcePathSnk != "" && canonicalHookPath(item.SourcePathSnk) != id.sourcePath ||
+		item.EventNameSnake != "" && DisplayHookEventName(item.EventNameSnake) != id.event {
+		return id, false, false
+	}
 	if hasKeyID {
 		if keyID.sourcePath != id.sourcePath || keyID.event != id.event {
-			return id, false
+			return id, false, false
 		}
 		id.groupIdx, id.handlerIdx = keyID.groupIdx, keyID.handlerIdx
 	}
@@ -549,26 +571,33 @@ func (item rpcHookItem) handlerIdentity(sourcePath, event string, keyID managedH
 			continue
 		}
 		if *field.value < 0 || *field.index >= 0 && *field.index != *field.value {
-			return id, false
+			return id, false, false
 		}
 		*field.index = *field.value
 	}
-	return id, id.sourcePath != "" && id.groupIdx >= 0 && id.handlerIdx >= 0
+	if id.groupIdx < 0 && id.handlerIdx < 0 {
+		return id, false, true
+	}
+	complete = id.sourcePath != "" && id.event != "" && id.groupIdx >= 0 && id.handlerIdx >= 0
+	return id, complete, complete
 }
 
 func matchesManagedRPCHook(hostKind, event, command, sourcePath, binaryPath string, id managedHookIdentity, hasID bool,
 	allowedPaths map[string]bool, managedHandlers map[managedHookIdentity]managedHookFileEntry,
-) bool {
+) (matches, snapshotMismatch bool) {
 	if !validHookEvent(event, "") {
-		return false
+		return false, false
 	}
-	if sourcePath != "" && len(allowedPaths) > 0 && !allowedPaths[filepath.Clean(sourcePath)] && !allowedPaths[id.sourcePath] {
-		return false
+	allowed := allowedPaths[filepath.Clean(sourcePath)] || allowedPaths[id.sourcePath]
+	if sourcePath != "" && len(allowedPaths) > 0 && !allowed {
+		return false, false
 	}
-	entry := managedHandlers[id]
-	hasMarker := hasID && entry.hasExplicitMarker && entry.command == strings.TrimSpace(command)
 	ctx := HookCommandContext{HostKind: hostKind, Event: event, BinaryPath: binaryPath}
-	return ClassifyHookCommand(command, hasMarker, ctx) != HookCommandOther
+	entry, exists := managedHandlers[id]
+	if hasID && (!exists || entry.command != strings.TrimSpace(command)) {
+		return false, allowed && (exists || ClassifyHookCommand(command, true, ctx) != HookCommandOther)
+	}
+	return ClassifyHookCommand(command, hasID && entry.hasExplicitMarker, ctx) != HookCommandOther, false
 }
 
 func recordHookTrustEntry(report *HostHookTrustReport, entry HostHookTrustEntry) {

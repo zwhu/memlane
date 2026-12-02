@@ -5,10 +5,12 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"slices"
 )
 
 var ErrToolGraphExtractionSkipped = errors.New("queued tool graph extraction skipped")
 var ErrToolGraphScopeRevoked = errors.New("tool graph disabled before engine start")
+var ErrCaptureSessionScopeConflict = errors.New("engine_session_scope_requires_review")
 
 type ToolGraphConfig struct {
 	Enabled   *bool  `json:"enabled"`
@@ -160,7 +162,9 @@ func downgradePendingToolEvidenceTx(ctx context.Context, tx *sql.Tx, projectID, 
 	 AND ((kind='capture_trace' AND (delivery_purpose='tool_evidence' OR (delivery_purpose='' AND
 	   ((` + storedCaptureExtractMode + `)='tool_graph' OR
 	    ((` + storedCaptureExtractMode + `) IN ('','default') AND (archive_state<>'' OR ` + savedTrace + `))))))
-	   OR (kind='document' AND (` + storedCaptureExtractMode + `)='tool_graph'))`
+	   OR (kind='document' AND (` + storedCaptureExtractMode + `)='tool_graph')
+	   OR (kind='capture_trace' AND status='succeeded' AND delivery_purpose='archive_only'
+	     AND archive_state='' AND receipt_status<>'saved' AND payload_json<>'' AND payload_json<>'{}'))`
 	// Keep active members attached for their in-flight receipts. A claimed member
 	// that has not started its request is detached at the dispatch boundary.
 	if err := execSQL(ctx, tx, `UPDATE conversation SET delivery_purpose='archive_only'
@@ -195,45 +199,92 @@ func (s *Store) InboxToolGraphExtractionAllowed(ctx context.Context, item Captur
 	return
 }
 
-func (s *Store) ArchiveDisabledInFlightToolTrace(ctx context.Context, item CaptureInboxItem) (skipped bool, err error) {
+// AuthorizeOrArchiveClaimedCapture makes the archive and owner decisions against
+// the same policy and row state.
+func (s *Store) AuthorizeOrArchiveClaimedCapture(ctx context.Context, item CaptureInboxItem) (archived bool, err error) {
 	err = s.WithTx(ctx, func(tx *sql.Tx) error {
-		const trace = claimedInboxRow + ` AND kind='capture_trace'`
-		var purpose string
-		var saved bool
-		if err := tx.QueryRowContext(ctx, `SELECT delivery_purpose,`+savedTrace+` FROM conversation WHERE `+trace,
-			item.ID, item.Attempts).Scan(&purpose, &saved); err != nil {
-			return rowError(err)
+		if item.Kind == "capture_trace" {
+			archived, err = archiveDisabledClaimedTraceTx(ctx, tx, item)
+			if err != nil || archived {
+				return err
+			}
 		}
-		if saved || (purpose != "archive_only" && purpose != "tool_evidence") {
-			return nil
+		return chooseCaptureSessionOwner(ctx, tx, item)
+	})
+	return archived && err == nil, err
+}
+
+func archiveDisabledClaimedTraceTx(ctx context.Context, tx *sql.Tx, item CaptureInboxItem) (bool, error) {
+	const trace = claimedInboxRow + ` AND kind='capture_trace' AND archive_state<>'deleted'`
+	var purpose, mode string
+	var savedOrManual bool
+	err := tx.QueryRowContext(ctx, `SELECT delivery_purpose,COALESCE(`+storedCaptureExtractMode+`,''),
+	 `+savedTrace+` OR archive_manual_requested_at<>'' FROM conversation WHERE `+trace,
+		item.ID, item.Attempts).Scan(&purpose, &mode, &savedOrManual)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil || savedOrManual || (mode != "" && mode != "default" && mode != "tool_graph") {
+		return false, err
+	}
+	if purpose != "archive_only" {
+		if purpose != "tool_evidence" && mode != "tool_graph" {
+			return false, nil
 		}
 		enabled, err := projectToolGraphEnabledTx(ctx, tx, item.ProjectID)
-		if err != nil || (purpose == "tool_evidence" && enabled) {
-			return err
+		if err != nil || enabled {
+			return false, err
 		}
-		now := NowUTCMicro()
-		skipped = true
-		return requireAffected(tx.ExecContext(ctx, `UPDATE conversation SET delivery_purpose='archive_only',
-		 `+archiveUnsavedTrace+`, `+resetExtractionWork+` WHERE `+trace, now, now, now, now, item.ID, item.Attempts))
-	})
-	return skipped && err == nil, err
+	}
+	now := NowUTCMicro()
+	err = requireAffected(tx.ExecContext(ctx, `UPDATE conversation SET delivery_purpose='archive_only',
+	 `+archiveUnsavedTrace+`, `+resetExtractionWork+` WHERE `+trace, now, now, now, now, item.ID, item.Attempts))
+	return err == nil, err
+}
+
+// chooseCaptureSessionOwner prevents two host identities from writing to one
+// official owner/session pair. Existing receipts take priority, followed by the
+// first eligible business row. The row order stays stable across retries.
+func chooseCaptureSessionOwner(ctx context.Context, tx *sql.Tx, item CaptureInboxItem) error {
+	var valid bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM capture_messages current
+		WHERE current.id=? AND current.status='processing' AND current.attempts=?
+		AND current.archive_state<>'deleted'
+		AND (current.delivery_purpose='' OR EXISTS (
+			SELECT 1 FROM (
+				SELECT first.dataset_id, first.agent_id, first.user_id
+				FROM capture_messages first
+				WHERE first.session_id=current.session_id AND first.kind IN ('capture_qa','capture_trace')
+				AND (first.receipt_status='saved' OR first.delivery_purpose IN ('qa','tool_evidence') OR first.archive_manual_requested_at<>'')
+				ORDER BY (first.receipt_status='saved') DESC,first.message_row_id LIMIT 1
+			) owner WHERE owner.dataset_id=current.dataset_id AND owner.agent_id=current.agent_id AND owner.user_id=current.user_id
+		)))`, item.ID, item.Attempts).Scan(&valid)
+	if err != nil {
+		return err
+	}
+	if !valid {
+		return ErrCaptureSessionScopeConflict
+	}
+	return nil
 }
 
 func (s *Store) SkipInboxToolGraphExtraction(ctx context.Context, item CaptureInboxItem) error {
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
 		var phase string
-		var unknown bool
-		if err := tx.QueryRowContext(ctx, `SELECT extract_work_phase,extract_result_unknown<>0 FROM conversation WHERE `+claimedInboxRow,
-			item.ID, item.Attempts).Scan(&phase, &unknown); err != nil {
+		var unknown, deleted bool
+		if err := tx.QueryRowContext(ctx, `SELECT extract_work_phase,extract_result_unknown<>0,archive_state='deleted'
+		 FROM conversation WHERE `+claimedInboxRow, item.ID, item.Attempts).Scan(&phase, &unknown, &deleted); err != nil {
 			return rowError(err)
 		}
-		if phase == "succeeded" && !unknown {
+		if deleted || phase == "succeeded" && !unknown {
 			return nil
 		}
 		now := NowUTCMicro()
 		return requireAffected(tx.ExecContext(ctx, `UPDATE conversation SET delivery_purpose='archive_only',
 		 `+archiveUnsavedTrace+`, `+resetExtractionWork+` WHERE `+claimedInboxRow+`
-		 AND extract_result_unknown=0 AND extract_work_phase<>'succeeded' AND extract_work_phase NOT IN `+extractionActive,
+		 AND archive_state<>'deleted' AND extract_result_unknown=0 AND extract_work_phase<>'succeeded'
+		 AND extract_work_phase NOT IN `+extractionActive,
 			now, now, now, now, item.ID, item.Attempts))
 	})
 }
@@ -249,14 +300,51 @@ func (s *Store) SkipClaimedToolGraphExtraction(ctx context.Context, job SessionF
 }
 
 func (s *Store) ArchivedToolGraphEntryIDs(ctx context.Context, projectID, datasetID string, sessions []string) ([]string, error) {
+	return archivedToolGraphEntryIDs(ctx, s.db, projectID, datasetID, sessions)
+}
+
+func archivedToolGraphEntryIDs(ctx context.Context, db sqlReader, projectID, datasetID string, sessions []string) ([]string, error) {
 	scope, err := json.Marshal(sessions)
 	if err != nil {
 		return nil, err
 	}
-	return queryList(ctx, s.db, func(row scanner) (id string, err error) {
+	return queryList(ctx, db, func(row scanner) (id string, err error) {
 		err = row.Scan(&id)
 		return
 	}, `SELECT DISTINCT entry_id FROM capture_messages WHERE project_id=? AND dataset_id=?
 	 AND session_id IN (SELECT value FROM json_each(?)) AND kind='capture_trace'
 	 AND delivery_purpose='archive_only' AND COALESCE(entry_id,'')<>'' ORDER BY entry_id`, projectID, datasetID, string(scope))
+}
+
+// CheckQueuedToolGraphScope reads policy, attempt membership and exclusions
+// from one snapshot before an automatic batch starts.
+func (s *Store) CheckQueuedToolGraphScope(ctx context.Context, projectID, datasetID, attemptID string, sessions, excluded []string) error {
+	return s.readTx(ctx, func(tx *sql.Tx) error {
+		enabled, err := projectToolGraphEnabledTx(ctx, tx, projectID)
+		if err != nil {
+			return err
+		}
+		if !enabled {
+			return ErrToolGraphScopeRevoked
+		}
+		if attemptID != "" {
+			var archived bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM capture_messages
+			 WHERE project_id=? AND dataset_id=? AND extract_attempt_id=? AND delivery_purpose='archive_only')`,
+				projectID, datasetID, attemptID).Scan(&archived); err != nil {
+				return err
+			}
+			if archived {
+				return ErrToolGraphScopeRevoked
+			}
+		}
+		current, err := archivedToolGraphEntryIDs(ctx, tx, projectID, datasetID, sessions)
+		if err != nil {
+			return err
+		}
+		if !slices.Equal(current, excluded) {
+			return ErrToolGraphScopeRevoked
+		}
+		return nil
+	})
 }

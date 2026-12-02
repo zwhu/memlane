@@ -58,6 +58,15 @@ const marker = "memlane-hook"
 var legacyMarketplace = regexp.MustCompile(`^cognee@memlane-[a-f0-9]{12}-[a-f0-9]{20}$`)
 var legacyNames = []string{"memlane-cognee", "memlane_cognee", "memlane-memory"}
 
+// DefaultConflictPolicy checks a hook profile for managed and third-party integrations.
+func DefaultConflictPolicy(binaryPath string) agents.ConflictPolicy {
+	return agents.ConflictPolicy{
+		ManagedMarkers:   []string{"memlane-cognee", "memlane_cognee", "memlane-memory", "memlane hook", "memlane", "managed-marketplaces/trae_ide-"},
+		ConflictKeywords: []string{"cognee"},
+		HookBinaryPath:   binaryPath,
+	}
+}
+
 func editHost(opts InstallOptions, remove bool) (InstallResult, error) {
 	host := CanonicalHost(opts.Host)
 	result := InstallResult{Host: host}
@@ -68,10 +77,7 @@ func editHost(opts InstallOptions, remove bool) (InstallResult, error) {
 	if host == HostTraeIDE {
 		kind = agents.HostTraeIDE
 	}
-	policy := agents.ConflictPolicy{
-		ManagedMarkers:   []string{"memlane-cognee", "memlane_cognee", "memlane-memory", "memlane hook", "memlane", "managed-marketplaces/trae_ide-"},
-		ConflictKeywords: []string{"cognee"},
-	}
+	policy := DefaultConflictPolicy(opts.BinaryPath)
 	if opts.ConflictPolicy != nil {
 		policy = *opts.ConflictPolicy
 	}

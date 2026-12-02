@@ -745,7 +745,7 @@ func runImmediateCaptureExtractionAttempt(ctx context.Context, store *domain.Sto
 		result, err = runCaptureExtraction(ctx, store, runner, job, req, coordinator...)
 	}
 	if errors.Is(err, errExtractionSkippedNoEntries) {
-		return items, false, nil
+		return items, len(result.TouchedDocIDs) > 0, nil
 	}
 	if isToolGraphCleanupPending(err) {
 		finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -1842,35 +1842,6 @@ func extractionTransportUnconfirmed(err error) bool {
 	return false
 }
 
-var errCaptureSessionScopeConflict = errors.New("engine_session_scope_requires_review")
-
-// chooseCaptureSessionOwner prevents two host identities from writing to one
-// official owner/session pair. Existing receipts take priority, followed by the
-// first eligible business row. The row order stays stable across retries.
-func (w *InboxWorker) chooseCaptureSessionOwner(ctx context.Context, item domain.CaptureInboxItem) error {
-	var valid bool
-	err := w.cfg.Store.DB().QueryRowContext(ctx, `SELECT EXISTS (
-		SELECT 1 FROM capture_messages current
-		WHERE current.id=? AND current.status='processing' AND current.attempts=?
-		AND current.archive_state<>'deleted'
-		AND (current.delivery_purpose='' OR EXISTS (
-			SELECT 1 FROM (
-				SELECT first.dataset_id, first.agent_id, first.user_id
-				FROM capture_messages first
-				WHERE first.session_id=current.session_id AND first.kind IN ('capture_qa','capture_trace')
-				AND (first.receipt_status='saved' OR first.delivery_purpose IN ('qa','tool_evidence') OR first.archive_manual_requested_at<>'')
-				ORDER BY (first.receipt_status='saved') DESC,first.message_row_id LIMIT 1
-			) owner WHERE owner.dataset_id=current.dataset_id AND owner.agent_id=current.agent_id AND owner.user_id=current.user_id
-		)))`, item.ID, item.Attempts).Scan(&valid)
-	if err != nil {
-		return err
-	}
-	if !valid {
-		return errCaptureSessionScopeConflict
-	}
-	return nil
-}
-
 func (w *InboxWorker) ingestInboxItem(ctx context.Context, item domain.CaptureInboxItem, payload inboxPayload, fastLane bool) (string, error) {
 	// Gateway already enforced project ACL before enqueueing; Hook auto-capture and legacy v4 rows
 	// leave EngineUserID empty (owner scope), while trusted MCP fallback sets EngineUserID explicitly.
@@ -1894,8 +1865,13 @@ func (w *InboxWorker) ingestInboxItem(ctx context.Context, item domain.CaptureIn
 		}
 	}
 	if item.Kind == string(engine.IngestKindCaptureQA) || item.Kind == string(engine.IngestKindCaptureTrace) {
-		if err := w.chooseCaptureSessionOwner(ctx, item); err != nil {
+		archivedTrace, err := w.cfg.Store.AuthorizeOrArchiveClaimedCapture(ctx, item)
+		if err != nil {
 			return "", err
+		}
+		if archivedTrace {
+			// The archive holds the original payload and no engine document was created.
+			return "", nil
 		}
 		acl, err := w.cfg.Store.EvaluateProjectACL(ctx, item.ProjectID, item.AgentID)
 		if err != nil {
@@ -1980,13 +1956,8 @@ func (w *InboxWorker) process(ctx context.Context, item domain.CaptureInboxItem,
 	default:
 		return 0, fmt.Errorf("invalid persisted capture extract mode: %w", engine.ErrInvalidArgument)
 	}
-	isTraceOnly := item.Kind == string(engine.IngestKindCaptureTrace) && mode == captureExtractDefault
-	if isTraceOnly {
-		skipped, err := w.cfg.Store.ArchiveDisabledInFlightToolTrace(ctx, item)
-		if err != nil || skipped {
-			return 0, err
-		}
-	}
+	isTrace := item.Kind == string(engine.IngestKindCaptureTrace)
+	isTraceOnly := isTrace && mode == captureExtractDefault
 	skipToolGraph := false
 	if mode == captureExtractToolGraph {
 		allowed, err := w.cfg.Store.InboxToolGraphExtractionAllowed(ctx, item)
@@ -1997,20 +1968,13 @@ func (w *InboxWorker) process(ctx context.Context, item domain.CaptureInboxItem,
 		if skipToolGraph && item.Kind != string(engine.IngestKindDocument) {
 			return 0, w.cfg.Store.SkipInboxToolGraphExtraction(ctx, item)
 		}
-		if !skipToolGraph && !supportsToolGraphExtraction(w.cfg.Engine) {
+		if allowed && !supportsToolGraphExtraction(w.cfg.Engine) {
 			return 0, engine.ErrUnsupportedCapability
 		}
 	}
 	scope := engine.Scope{DatasetID: item.DatasetID, UserID: payload.EngineUserID}
 	docID, err := w.ingestInboxItem(ctx, item, payload, fastLane)
-	if isTraceOnly && errors.Is(err, errCaptureSessionScopeConflict) {
-		// Settings can change between the archive check and owner selection.
-		skipped, archiveErr := w.cfg.Store.ArchiveDisabledInFlightToolTrace(ctx, item)
-		if archiveErr != nil || skipped {
-			return 0, archiveErr
-		}
-	}
-	if err != nil {
+	if err != nil || docID == "" {
 		return 0, err
 	}
 	if skipToolGraph {

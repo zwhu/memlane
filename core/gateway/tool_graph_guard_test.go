@@ -602,3 +602,344 @@ func TestToolGraphGuardEmptySessionDoesNotDispatchOrBackOff(t *testing.T) {
 		t.Fatalf("empty session left active or extracted: worked=%t calls=%d", worked, len(fake.extract))
 	}
 }
+
+func TestToolGraphGuardArchivesFirstTraceRevokedBeforeOwnerSelection(t *testing.T) {
+	for _, mode := range []captureExtractMode{captureExtractDefault, captureExtractToolGraph} {
+		t.Run(string(mode), func(t *testing.T) {
+			s, store, fake := testServer(t, func(cfg *Config) {
+				cfg.Engine = &previewCapableFakeEngine{fakeEngine: cfg.Engine.(*fakeEngine)}
+			})
+			ctx := t.Context()
+			manage(t, s, http.MethodPut, "/api/projects/p/acl/agent", `{"access":"maintain"}`, http.StatusOK)
+			out := agentRequest(t, s, "/ingest", `{"project_id":"p","session_id":"first-tool","message_id":"read",
+			 "kind":"capture_trace","content":{"origin_function":"Read","method_params":{"path":"first.go"}}}`, http.StatusAccepted)
+			if out["delivery_purpose"] != "tool_evidence" {
+				t.Fatalf("expected first tool evidence: %v", out)
+			}
+			_, err := store.DB().ExecContext(ctx, `UPDATE conversation SET payload_json=json_set(payload_json,'$.extract_mode',?) WHERE capture_key=?`,
+				mode, out["capture_key"])
+			must(t, err)
+			item, err := store.ClaimNextInboxItem(ctx)
+			must(t, err)
+			var payload inboxPayload
+			must(t, json.Unmarshal([]byte(item.PayloadJSON), &payload))
+			allowed, err := store.InboxToolGraphExtractionAllowed(ctx, item)
+			must(t, err)
+			if !allowed {
+				t.Fatal("first trace did not pass the initial settings check")
+			}
+			// Split at the delivery boundary to make this interleaving deterministic.
+			manage(t, s, http.MethodPut, "/api/tool-graph/settings", `{"enabled":false}`, http.StatusOK)
+			docID, err := s.Inbox().ingestInboxItem(ctx, item, payload, false)
+			if err != nil || docID != "" {
+				t.Errorf("revoked first trace returned document=%q error=%v", docID, err)
+			}
+			worked, err := s.Inbox().finishInboxItem(ctx, item, false)
+			must(t, err)
+			if !worked || len(fake.ingest) != 0 || len(fake.extract) != 0 {
+				t.Fatalf("revoked trace did engine work: worked=%t ingest=%d extract=%d", worked, len(fake.ingest), len(fake.extract))
+			}
+			assertRetainedArchiveOnlyTrace(t, s, store, item.ID, item.PayloadJSON)
+			var lastError string
+			must(t, store.DB().QueryRowContext(ctx, `SELECT last_error FROM capture_messages WHERE id=?`, item.ID).Scan(&lastError))
+			if lastError != "" {
+				t.Fatalf("archived trace recorded an error: %s", lastError)
+			}
+		})
+	}
+}
+
+func TestToolGraphGuardPreservesEnabledCrossHostOwnerConflict(t *testing.T) {
+	s, store, fake := testServer(t, func(cfg *Config) {
+		cfg.Engine = &previewCapableFakeEngine{fakeEngine: cfg.Engine.(*fakeEngine)}
+	})
+	ctx := t.Context()
+	manage(t, s, http.MethodPut, "/api/projects/p/acl/agent", `{"access":"maintain"}`, http.StatusOK)
+	_, err := store.DB().ExecContext(ctx, `INSERT INTO conversation
+	 (id,dataset_id,project_id,session_id,kind,agent_id,user_id,status,capture_phase,receipt_status,entry_id)
+	 VALUES ('owner','ds','p','shared','capture_trace','other-host','other-user','succeeded','saved','saved','owner-entry')`)
+	must(t, err)
+	out := agentRequest(t, s, "/ingest", `{"project_id":"p","session_id":"shared","message_id":"read",
+	 "kind":"capture_trace","content":{"origin_function":"Read","method_params":{"path":"first.go"}}}`, http.StatusAccepted)
+	_, err = store.DB().ExecContext(ctx, `UPDATE conversation SET payload_json=json_set(payload_json,'$.extract_mode','tool_graph') WHERE capture_key=?`, out["capture_key"])
+	must(t, err)
+	processExpectedInboxWork(t, s)
+	var status, lastError string
+	must(t, store.DB().QueryRowContext(ctx, `SELECT status,last_error FROM capture_messages WHERE capture_key=?`, out["capture_key"]).Scan(&status, &lastError))
+	if status != "failed" || lastError != "engine_session_scope_requires_review" || len(fake.ingest) != 0 || len(fake.extract) != 0 {
+		t.Fatalf("cross-host trace: status=%s error=%q ingest=%d extract=%d", status, lastError, len(fake.ingest), len(fake.extract))
+	}
+}
+
+func TestToolGraphGuardSessionEndDetachesLegacySavedTrace(t *testing.T) {
+	for _, withQA := range []bool{false, true} {
+		t.Run(fmt.Sprintf("with_qa=%t", withQA), func(t *testing.T) {
+			var eng *toolGraphPhaseEngine
+			s, store, _ := testServer(t, func(cfg *Config) {
+				eng = &toolGraphPhaseEngine{fakeEngine: cfg.Engine.(*fakeEngine)}
+				cfg.Engine = eng
+			})
+			ctx := t.Context()
+			_, err := store.DB().ExecContext(ctx, `INSERT INTO conversation
+	 (id,project_id,dataset_id,session_id,agent_id,kind,entry_id,status,capture_phase,receipt_status,extract_work_phase,payload_json)
+	 VALUES ('legacy','p','ds','s','agent','capture_trace','legacy-entry','succeeded','saved','saved','not_required','{"extract_mode":"default"}')`)
+			must(t, err)
+			flush, queued, err := store.EnqueueSessionFlushJob(ctx, "p", "ds", "s")
+			must(t, err)
+			if !queued {
+				t.Fatal("legacy trace was not queued at session end")
+			}
+			wantEntries := []string{"legacy-entry"}
+			if withQA {
+				// Session end adds a single row. Seed a sibling already queued in
+				// that batch to exercise mixed persisted membership.
+				_, err := store.DB().ExecContext(ctx, `INSERT INTO conversation
+		 (id,project_id,dataset_id,session_id,agent_id,kind,entry_id,status,capture_phase,receipt_status,
+		  extract_work_phase,extract_batch_id,extract_target)
+		 VALUES ('qa','p','ds','s','agent','capture_qa','qa-entry','succeeded','saved','saved','queued',?,'session_end')`, flush.ID)
+				must(t, err)
+				wantEntries = append(wantEntries, "qa-entry")
+			}
+			job, err := store.ClaimNextSessionFlushExcludingDatasets(ctx, nil)
+			must(t, err)
+			if len(job.ToolEvidenceIDs) != 0 {
+				t.Fatalf("legacy trace appeared in ToolEvidenceIDs: %v", job.ToolEvidenceIDs)
+			}
+			var calls int
+			var startErr error
+			eng.extractWithPhases = func(req engine.ExtractRequest) (engine.ExtractResult, error) {
+				if !slices.Equal(req.ExpectedEntryIDs, wantEntries) {
+					t.Fatalf("unexpected initial scope: %v", req.ExpectedEntryIDs)
+				}
+				must(t, req.OnDispatched())
+				must(t, req.OnEnginePhase("engine_waiting"))
+				manage(t, s, http.MethodPut, "/api/tool-graph/settings", `{"enabled":false}`, http.StatusOK)
+				startErr = req.OnEnginePhase("engine_started")
+				if startErr != nil {
+					return engine.ExtractResult{}, startErr
+				}
+				calls++
+				return engine.ExtractResult{OK: true, CoveredEntryIDs: req.ExpectedEntryIDs}, nil
+			}
+			worked, err := s.Inbox().FinishSessionFlushJob(ctx, job)
+			must(t, err)
+			var purpose, phase, batch, attempt, receipt string
+			must(t, store.DB().QueryRowContext(ctx, `SELECT delivery_purpose,extract_work_phase,extract_batch_id,extract_attempt_id,receipt_status
+	 FROM capture_messages WHERE id='legacy'`).Scan(&purpose, &phase, &batch, &attempt, &receipt))
+			if !worked || !errors.Is(startErr, domain.ErrToolGraphScopeRevoked) || calls != 0 || purpose != "archive_only" ||
+				phase != "not_required" || batch != "" || attempt != "" || receipt != "saved" {
+				t.Fatalf("revoked session end: worked=%t start=%v calls=%d purpose=%s phase=%s batch=%q attempt=%q receipt=%s",
+					worked, startErr, calls, purpose, phase, batch, attempt, receipt)
+			}
+			if withQA {
+				must(t, store.DB().QueryRowContext(ctx, `SELECT extract_work_phase,extract_attempt_id FROM capture_messages WHERE id='qa'`).Scan(&phase, &attempt))
+				if phase != "queued" || attempt != "" {
+					t.Fatalf("sibling QA did not requeue: phase=%s attempt=%q", phase, attempt)
+				}
+			}
+		})
+	}
+}
+
+func TestToolGraphGuardRevokesLegacyDocumentAfterPreview(t *testing.T) {
+	eng := &journalToolGraphTestEngine{}
+	projector := &wave3aRecordingProjector{}
+	s, store, _ := testServer(t, func(cfg *Config) { cfg.Engine, cfg.Projector = eng, projector })
+	ctx := t.Context()
+	const body = "Legacy document body"
+	eng.documents = make(map[string]engine.Item)
+	eng.common = make(map[string]domain.CatalogDoc)
+	item, err := store.EnqueueInboxItem(ctx, domain.CaptureInboxItem{ProjectID: "p", DatasetID: "ds", SessionID: "s",
+		AgentID: "agent", MessageID: "legacy-doc", Kind: "document",
+		PayloadJSON: `{"content":"Legacy document body","extract_mode":"tool_graph"}`})
+	must(t, err)
+	review := engine.ToolGraphSessionPreview{SessionID: "s", Total: 1, Pending: 1, Prefix: "one"}
+	eng.preview = func(engine.ToolGraphPreviewRequest) (engine.ToolGraphPreviewResult, error) {
+		manage(t, s, http.MethodPut, "/api/tool-graph/settings", `{"enabled":false}`, http.StatusOK)
+		return engine.ToolGraphPreviewResult{OK: true, Sessions: []engine.ToolGraphSessionPreview{review}}, nil
+	}
+	var actions []string
+	eng.handle = func(_ context.Context, req engine.ToolGraphBatchRequest) (engine.ToolGraphBatchResult, error) {
+		actions = append(actions, req.Action)
+		return graphGuardTestBatch(req, 1), nil
+	}
+	processExpectedInboxWork(t, s)
+	job, payload := readGraphGuardTestJob(t, store)
+	saved, err := store.GetInboxItem(ctx, item.ID)
+	must(t, err)
+	docID, err := store.CaptureDocumentID(ctx, item.ID)
+	must(t, err)
+	if saved.Status != "succeeded" || eng.documents[docID].Content != body || len(projector.calls) == 0 ||
+		job.Status != "cancelled" || job.ErrorCode != "" || payload.CurrentBatch != nil ||
+		len(payload.BatchReceipts) != 0 || len(actions) != 0 || len(eng.extract) != 0 {
+		t.Fatalf("revoked document: inbox=%s document=%q catalog snapshots=%d job=%+v actions=%v",
+			saved.Status, eng.documents[docID].Content, len(projector.calls), job, actions)
+	}
+}
+
+func TestToolGraphGuardPreservesCompletedBatchWhenNextBatchIsRevoked(t *testing.T) {
+	for _, disable := range []string{"tool_graph_off", "attempt_archived", "exclusions_changed", "expected_entry_covered"} {
+		t.Run(disable, func(t *testing.T) {
+			eng := &journalToolGraphTestEngine{}
+			var projectorsCalled int
+			projector := &wave3aRecordingProjector{onCall: func(_ []engine.CatalogDatasetTarget, opts engine.CatalogSnapshotOptions) (*engine.CatalogSnapshot, error) {
+				if !opts.SessionsOnly {
+					projectorsCalled++
+				}
+				return &engine.CatalogSnapshot{}, nil
+			}}
+			s, store, _ := testServer(t, func(cfg *Config) { cfg.Engine, cfg.Projector = eng, projector })
+			ctx := t.Context()
+			kind, content := "capture_trace", `{"content":{"origin_function":"Read"},"extract_mode":"tool_graph"}`
+			if disable == "attempt_archived" {
+				kind, content = "document", `{"content":"Legacy document","extract_mode":"tool_graph"}`
+				eng.documents = make(map[string]engine.Item)
+				eng.common = make(map[string]domain.CatalogDoc)
+			}
+			item, err := store.EnqueueInboxItem(ctx, domain.CaptureInboxItem{ProjectID: "p", DatasetID: "ds", SessionID: "s",
+				AgentID: "agent", MessageID: "legacy", Kind: kind, PayloadJSON: content})
+			must(t, err)
+			review := engine.ToolGraphSessionPreview{SessionID: "s", Total: 2, Pending: 2, Prefix: "both"}
+			var covered bool
+			eng.preview = func(req engine.ToolGraphPreviewRequest) (engine.ToolGraphPreviewResult, error) {
+				res := engine.ToolGraphPreviewResult{OK: true, Sessions: []engine.ToolGraphSessionPreview{review}}
+				if len(req.ExpectedEntryIDs) > 0 {
+					res.EntryCoverage = map[string]bool{req.ExpectedEntryIDs[0]: covered}
+				}
+				return res, nil
+			}
+			var actions []string
+			eng.handle = func(_ context.Context, req engine.ToolGraphBatchRequest) (engine.ToolGraphBatchResult, error) {
+				actions = append(actions, req.Action)
+				res := graphGuardTestBatch(req, req.Start+1)
+				if req.Action == "run" && req.Start == 0 {
+					switch disable {
+					case "tool_graph_off", "expected_entry_covered":
+						covered = disable == "expected_entry_covered"
+						manage(t, s, http.MethodPut, "/api/tool-graph/settings", `{"enabled":false}`, http.StatusOK)
+					case "attempt_archived":
+						// Re-enabling does not restore the revoked document attempt.
+						manage(t, s, http.MethodPut, "/api/tool-graph/settings", `{"enabled":false}`, http.StatusOK)
+						manage(t, s, http.MethodPut, "/api/tool-graph/settings", `{"enabled":true}`, http.StatusOK)
+					case "exclusions_changed":
+						_, err := store.DB().ExecContext(ctx, `INSERT INTO conversation
+						 (id,project_id,dataset_id,session_id,kind,delivery_purpose,entry_id,status)
+						 VALUES ('old','p','ds','s','capture_trace','archive_only','other-entry','succeeded')`)
+						must(t, err)
+					}
+				}
+				return res, nil
+			}
+			manage(t, s, http.MethodPut, "/api/projects/p/acl/agent", `{"access":"maintain"}`, http.StatusOK)
+			processExpectedInboxWork(t, s)
+			job, payload := readGraphGuardTestJob(t, store)
+			saved, err := store.GetInboxItem(ctx, item.ID)
+			must(t, err)
+			phase, err := store.MessageExtractionOutcome(ctx, saved)
+			must(t, err)
+			wantPhase := "not_required"
+			if covered {
+				wantPhase = "succeeded"
+			}
+			if job.Status != "cancelled" || job.ErrorCode != "" || payload.CurrentBatch != nil ||
+				len(payload.BatchReceipts) != 1 || payload.BatchReceipts[0].Result.Outcome != "completed" ||
+				!slices.Equal(actions, []string{"prepare", "run"}) || saved.Status != "succeeded" ||
+				phase != wantPhase || projectorsCalled != 1 {
+				t.Fatalf("partial graph: job=%+v inbox=%s phase=%s snapshots=%d actions=%v",
+					job, saved.Status, phase, projectorsCalled, actions)
+			}
+			must(t, guardToolGraphCleanup(ctx, store, item.DatasetID))
+		})
+	}
+}
+
+func TestToolGraphGuardManualBatchesStillRunWhileDisabled(t *testing.T) {
+	eng := &journalToolGraphTestEngine{}
+	s, store, _ := testServer(t, func(cfg *Config) { cfg.Engine = eng })
+	review := engine.ToolGraphSessionPreview{SessionID: "cached", Total: 1, Pending: 1, Prefix: "one"}
+	eng.preview = func(engine.ToolGraphPreviewRequest) (engine.ToolGraphPreviewResult, error) {
+		return engine.ToolGraphPreviewResult{OK: true, SessionCount: 1, ToolSteps: 1,
+			Sessions: []engine.ToolGraphSessionPreview{review}}, nil
+	}
+	eng.handle = func(_ context.Context, req engine.ToolGraphBatchRequest) (engine.ToolGraphBatchResult, error) {
+		if req.BeforeStart != nil {
+			t.Error("manual batch received the automatic policy guard")
+		}
+		return graphGuardTestBatch(req, 1), nil
+	}
+	_, err := store.DB().ExecContext(t.Context(), `INSERT INTO conversation(record_kind,dataset_id,session_id,status)
+	 VALUES('session','ds','cached','active')`)
+	must(t, err)
+	manage(t, s, http.MethodPut, "/api/tool-graph/settings", `{"enabled":false}`, http.StatusOK)
+	const path = "/v1/projects/p/tool-graph"
+	preview := decodeRecMap(t, manage(t, s, http.MethodGet, path+"/preview", "", http.StatusOK))
+	token, _ := preview["review_token"].(string)
+	if token == "" {
+		t.Fatalf("manual review unavailable: %v", preview)
+	}
+	manage(t, s, http.MethodPost, path, `{"operation_id":"manual-batch","review_token":"`+token+`"}`, http.StatusOK)
+	job := awaitToolGraphStatus(t, store, "manual-batch", "completed")
+	var payload toolGraphJobPayload
+	must(t, json.Unmarshal([]byte(job.PayloadJSON), &payload))
+	if len(payload.BatchReceipts) != 1 || payload.BatchReceipts[0].Result.Outcome != "completed" {
+		t.Fatalf("manual batch receipt: %s", job.PayloadJSON)
+	}
+}
+
+func graphGuardTestBatch(req engine.ToolGraphBatchRequest, end int) engine.ToolGraphBatchResult {
+	res := engine.ToolGraphBatchResult{Token: req.Token, DatasetID: req.Scope.DatasetID}
+	if req.Action == "prepare" {
+		res.Outcome = "prepared"
+		res.DocumentID = fmt.Sprintf("graph-%d", end)
+		res.Batch = &engine.ToolGraphBatch{SessionID: req.Review.SessionID, Start: req.Start, End: end,
+			DocumentID: res.DocumentID, ContentSHA256: "sha", ContentMD5: "md5"}
+	} else {
+		res.Outcome, res.DocumentID, res.WatermarkConfirmed = "completed", req.Batch.DocumentID, true
+	}
+	return res
+}
+
+func readGraphGuardTestJob(t *testing.T, store *domain.Store) (domain.ToolGraphJob, toolGraphJobPayload) {
+	t.Helper()
+	jobs, err := store.ListToolGraphJobs(t.Context(), toolGraphJobScopeControl)
+	must(t, err)
+	if len(jobs) != 1 {
+		t.Fatalf("want one tool graph job: %+v", jobs)
+	}
+	var payload toolGraphJobPayload
+	must(t, json.Unmarshal([]byte(jobs[0].PayloadJSON), &payload))
+	return jobs[0], payload
+}
+
+func TestToolGraphGuardSkipsSavedLegacyTraceWithoutModelOrCapability(t *testing.T) {
+	s, store, fake := testServer(t, nil)
+	ctx := t.Context()
+	manage(t, s, http.MethodPut, "/api/projects/p/acl/agent", `{"access":"maintain"}`, http.StatusOK)
+	out := agentRequest(t, s, "/ingest", `{"project_id":"p","session_id":"legacy","message_id":"saved-tool",
+	 "kind":"capture_trace","content":{"origin_function":"Read","method_params":{"path":"first.go"}}}`, http.StatusAccepted)
+	key, _ := out["capture_key"].(string)
+	_, err := store.DB().ExecContext(ctx, `UPDATE conversation SET payload_json=json_set(payload_json,'$.extract_mode','tool_graph')
+	 WHERE capture_key=?`, key)
+	must(t, err)
+	item, err := store.ClaimNextInboxItem(ctx)
+	must(t, err)
+	must(t, store.ConfirmCaptureStored(ctx, item, "existing-entry", "existing-document"))
+	manage(t, s, http.MethodPut, "/api/tool-graph/settings", `{"enabled":false}`, http.StatusOK)
+	must(t, store.SetGenerationStartupError(ctx, "model_unavailable"))
+	if _, err := s.Inbox().expectedDigest(ctx); err == nil || supportsToolGraphExtraction(s.cfg.Engine) {
+		t.Fatal("test requires unavailable model digest and tool graph capability")
+	}
+
+	worked, err := s.Inbox().finishInboxItem(ctx, item, false)
+	must(t, err)
+	var status, phase, purpose, lastError string
+	must(t, store.DB().QueryRowContext(ctx, `SELECT status,extract_work_phase,delivery_purpose,last_error
+	 FROM capture_messages WHERE id=?`, item.ID).Scan(&status, &phase, &purpose, &lastError))
+	receipt, err := store.GetCaptureReceipt(ctx, key)
+	must(t, err)
+	if !worked || status != "succeeded" || phase != "not_required" || purpose != "archive_only" || lastError != "" ||
+		len(fake.ingest) != 0 || len(fake.extract) != 0 || receipt.Status != "saved" || receipt.EntryID != "existing-entry" {
+		t.Fatalf("legacy trace: worked=%t status=%s phase=%s purpose=%s lastError=%q ingests=%d extracts=%d receipt=%+v",
+			worked, status, phase, purpose, lastError, len(fake.ingest), len(fake.extract), receipt)
+	}
+}

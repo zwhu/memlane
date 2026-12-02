@@ -395,12 +395,18 @@ func runDevSyncHooks(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return reportError(stderr, err)
 	}
+	if strings.ContainsAny(binaryPath, "\x00\r\n") {
+		return reportError(stderr, errors.New("invalid hook binary path"))
+	}
 	targets, err := resolveSyncHookTargets(cfg, *host, binaryPath)
 	if err != nil {
 		return reportError(stderr, err)
 	}
 	previews := make([]hooks.InstallResult, len(targets))
 	for i, opts := range targets {
+		policy := hooks.DefaultConflictPolicy(hooks.ReadSyncedHookBinary(cfg.StoreRoot, opts.Host, opts.ProfileDir))
+		opts.ConflictPolicy = &policy
+		targets[i] = opts
 		res, err := hooks.InstallHostConfig(opts)
 		if err != nil {
 			return reportError(stderr, fmt.Errorf("%s: %w", opts.Host, err))
@@ -408,6 +414,7 @@ func runDevSyncHooks(args []string, stdout, stderr io.Writer) int {
 		previews[i] = res
 	}
 	results := make([]syncedHost, 0, len(targets))
+	var synced []hooks.SyncedHookBinary
 	affected := 0
 	for i, opts := range targets {
 		res := previews[i]
@@ -417,9 +424,13 @@ func runDevSyncHooks(args []string, stdout, stderr io.Writer) int {
 			opts.Apply = true
 			res, err = hooks.InstallHostConfig(opts)
 			if err != nil {
-				return reportError(stderr, fmt.Errorf("%s: %w", opts.Host, err))
+				return reportError(stderr, errors.Join(fmt.Errorf("%s: %w", opts.Host, err),
+					hooks.RecordSyncedHookBinaries(cfg.StoreRoot, synced)))
 			}
 			applied = res.Applied
+		}
+		if *apply {
+			synced = append(synced, hooks.SyncedHookBinary{Host: opts.Host, ConfigDir: opts.ProfileDir, BinaryPath: binaryPath})
 		}
 		files := make([]string, 0, len(res.Previews))
 		for _, p := range res.Previews {
@@ -433,14 +444,8 @@ func runDevSyncHooks(args []string, stdout, stderr io.Writer) int {
 			Files:   files,
 		})
 	}
-	if *apply && len(targets) > 0 {
-		path := syncedHookBinaryFile(cfg.StoreRoot)
-		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-			return reportError(stderr, err)
-		}
-		if err := agents.AtomicWriteFile(path, []byte(binaryPath+"\n"), 0o600); err != nil {
-			return reportError(stderr, err)
-		}
+	if err := hooks.RecordSyncedHookBinaries(cfg.StoreRoot, synced); err != nil {
+		return reportError(stderr, err)
 	}
 	return printResult(stdout, stderr, *jsonOut,
 		fmt.Sprintf("Memlane host hook files affected: %d", affected),
@@ -450,25 +455,6 @@ func runDevSyncHooks(args []string, stdout, stderr io.Writer) int {
 			"binary":         binaryPath,
 			"hosts":          results,
 		})
-}
-
-func syncedHookBinaryFile(storeRoot string) string {
-	return filepath.Join(storeRoot, "cache", "hook-binary.path")
-}
-
-func readSyncedHookBinary(storeRoot string) string {
-	if !filepath.IsAbs(storeRoot) {
-		return ""
-	}
-	raw, err := agents.SafeReadFile(syncedHookBinaryFile(storeRoot), 64<<10)
-	if err != nil {
-		return ""
-	}
-	path := strings.TrimSuffix(string(raw), "\n")
-	if !filepath.IsAbs(path) || path != filepath.Clean(path) || strings.ContainsAny(path, "\x00\r\n") {
-		return ""
-	}
-	return path
 }
 
 func resolveSyncHooksBinary(storeRoot, explicit string, apply bool) (string, error) {

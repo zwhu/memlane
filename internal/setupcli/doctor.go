@@ -186,7 +186,7 @@ func (s *session) inspectHostConflicts(hosts []agents.DetectedHost) {
 			s.has("agent") && s.get("agent") != host.Kind {
 			continue
 		}
-		report, err := s.ScanConflictsFn(host, s.hookConflictPolicy())
+		report, err := s.ScanConflictsFn(host, s.hookConflictPolicyFor(host))
 		if err != nil {
 			s.block(ExitNeedsReview, "connection_config_unreadable")
 			continue
@@ -256,7 +256,7 @@ func (s *session) inspectHostHookTrust(baseCtx context.Context, hosts []agents.D
 			continue
 		}
 		hookPaths, _ := agents.HookTrustConfigFiles(host.Kind, host.ProfileDir)
-		if !agents.HasManagedHostHooksWithBinary(host.Kind, host.ProfileDir, hookPaths, s.Executable) {
+		if !agents.HasManagedHostHooksWithBinary(host.Kind, host.ProfileDir, hookPaths, s.hookBinaryPath(host)) {
 			continue
 		}
 		targets = append(targets, probeTarget{host: host, hookPaths: hookPaths})
@@ -273,7 +273,7 @@ func (s *session) inspectHostHookTrust(baseCtx context.Context, hosts []agents.D
 			defer wg.Done()
 			probeCtx, cancel := context.WithTimeout(baseCtx, doctorHookTrustProbeTimeout)
 			defer cancel()
-			reports[idx] = s.ProbeHookTrustFn(probeCtx, t.host.Kind, t.host.Executable, t.host.ProfileDir, t.hookPaths)
+			reports[idx] = s.probeHookTrust(probeCtx, t.host, t.hookPaths)
 		}(i, target)
 	}
 	wg.Wait()

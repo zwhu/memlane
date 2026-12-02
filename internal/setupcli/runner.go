@@ -82,12 +82,6 @@ func (r *Runner) defaults() {
 	if r.ScanConflictsFn == nil {
 		r.ScanConflictsFn = agents.ScanHostConflicts
 	}
-	if r.ProbeHookTrustFn == nil {
-		binaryPath := r.Executable
-		r.ProbeHookTrustFn = func(ctx context.Context, kind, executable, profileDir string, hookPaths []string) agents.HostHookTrustReport {
-			return agents.ProbeHostHookTrustWithBinary(ctx, kind, executable, profileDir, hookPaths, binaryPath)
-		}
-	}
 	if r.InstallHostConfigFn == nil {
 		r.InstallHostConfigFn = hooks.InstallHostConfig
 	}
@@ -140,6 +134,25 @@ type session struct {
 	config        runtimeConfig
 	opsDir        string
 	selections    bootstrap.Selections
+}
+
+func (s *session) storeRoot() string {
+	root := s.config.Root
+	if root == "" || filepath.IsAbs(root) {
+		return root
+	}
+	return filepath.Join(filepath.Dir(s.configPath), root)
+}
+
+func (s *session) hookBinaryPath(host agents.DetectedHost) string {
+	return hooks.ResolveHookBinary(s.storeRoot(), host.Kind, host.ProfileDir, s.Executable)
+}
+
+func (s *session) probeHookTrust(ctx context.Context, host agents.DetectedHost, hookPaths []string) agents.HostHookTrustReport {
+	if s.ProbeHookTrustFn != nil {
+		return s.ProbeHookTrustFn(ctx, host.Kind, host.Executable, host.ProfileDir, hookPaths)
+	}
+	return agents.ProbeHostHookTrustWithBinary(ctx, host.Kind, host.Executable, host.ProfileDir, hookPaths, s.hookBinaryPath(host))
 }
 
 func sleep(ctx context.Context, delay time.Duration) error {

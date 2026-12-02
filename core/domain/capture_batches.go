@@ -523,19 +523,22 @@ func (s *Store) MarkSessionExtractionEnginePhase(ctx context.Context, job Sessio
 	}
 	now := NowUTCMicro()
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
-		if phase == "engine_started" && len(job.ToolEvidenceIDs) > 0 {
-			enabled, err := projectToolGraphEnabledTx(ctx, tx, job.ProjectID)
-			if err != nil {
+		if phase == "engine_started" {
+			var hasTrace, hasArchivedTrace bool
+			if err := tx.QueryRowContext(ctx, `SELECT count(*)>0,count(*) FILTER (WHERE delivery_purpose='archive_only')>0
+			 FROM capture_messages WHERE extract_batch_id=? AND extract_attempt_id=? AND kind='capture_trace'
+			 AND extract_work_phase IN `+extractionActive+` AND extract_result_unknown=0`,
+				job.ID, job.AttemptID).Scan(&hasTrace, &hasArchivedTrace); err != nil {
 				return err
 			}
-			var archived bool
-			err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM capture_messages WHERE extract_batch_id=? AND extract_attempt_id=?
-			 AND kind='capture_trace' AND delivery_purpose='archive_only')`, job.ID, job.AttemptID).Scan(&archived)
-			if err != nil {
-				return err
-			}
-			if !enabled || archived {
-				return ErrToolGraphScopeRevoked
+			if hasTrace || len(job.ToolEvidenceIDs) > 0 {
+				enabled, err := projectToolGraphEnabledTx(ctx, tx, job.ProjectID)
+				if err != nil {
+					return err
+				}
+				if !enabled || hasArchivedTrace {
+					return ErrToolGraphScopeRevoked
+				}
 			}
 		}
 		return requireAffected(tx.ExecContext(ctx, `UPDATE conversation AS capture_messages SET extract_work_phase=?,extract_work_phase_at=?,

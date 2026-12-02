@@ -436,3 +436,104 @@ func TestEnableToolGraphArchivesStaleTraceFromPreviouslyDisabledStore(t *testing
 		t.Fatal("enabling the setting resurrected a legacy trace-only batch")
 	}
 }
+
+func TestToolGraphBackfillsLegacySkippedArchive(t *testing.T) {
+	s := newTestStore(t)
+	ctx := t.Context()
+	must(t, s.UpsertProject(ctx, Project{ID: "p", Name: "Project", DatasetID: "ds"}))
+	const payload = `{"content":{"origin_function":"Read"},"extract_mode":"tool_graph"}`
+	const created = "2026-11-01T01:00:00.000000Z"
+	must(t, execSQL(ctx, s.DB(), `INSERT INTO conversation
+	 (id,project_id,dataset_id,agent_id,user_id,session_id,kind,status,delivery_purpose,
+	  archive_state,receipt_status,capture_phase,entry_id,payload_json,created_at)
+	 VALUES ('legacy','p','ds','agent','user','session','capture_trace','succeeded','archive_only','','','historical_unknown','',?,?),
+	        ('pruned','p','ds','agent','user','session','capture_trace','succeeded','archive_only','','','historical_unknown','','{}',?),
+	        ('empty','p','ds','agent','user','session','capture_trace','succeeded','archive_only','','','historical_unknown','','',?),
+	        ('saved','p','ds','agent','user','session','capture_trace','succeeded','archive_only','','saved','saved','saved-entry',?,?),
+	        ('deleted','p','ds','agent','user','session','capture_trace','succeeded','archive_only','deleted','','historical_unknown','',?,?)`,
+		payload, created, created, created, payload, created, payload, created))
+
+	type archiveSnapshot struct{ state, archivedAt, eventAt, phase, phaseAt, payload string }
+	read := func(id string) (row archiveSnapshot) {
+		t.Helper()
+		must(t, s.DB().QueryRowContext(ctx, `SELECT archive_state,archived_at,event_at,capture_phase,capture_phase_at,payload_json
+		 FROM capture_messages WHERE id=?`, id).Scan(&row.state, &row.archivedAt, &row.eventAt, &row.phase, &row.phaseAt, &row.payload))
+		return
+	}
+	untouched := map[string]archiveSnapshot{}
+	for _, id := range []string{"pruned", "empty", "saved", "deleted"} {
+		untouched[id] = read(id)
+	}
+	off := false
+	must(t, s.UpdateToolGraphSettings(ctx, "", &off, "off"))
+	archived := read("legacy")
+	if archived.state != "available" || archived.archivedAt == "" || archived.eventAt != created ||
+		archived.phase != "historical_unknown" || archived.phaseAt == "" || archived.payload != payload {
+		t.Fatalf("legacy trace backfill: %+v", archived)
+	}
+	must(t, s.UpdateToolGraphSettings(ctx, "", &off, "off-again"))
+	for id, want := range untouched {
+		if got := read(id); got != want {
+			t.Errorf("ineligible trace %s changed: got %+v, want %+v", id, got, want)
+		}
+	}
+	var messages, traces int
+	must(t, s.DB().QueryRowContext(ctx, `SELECT archive_message_count,tool_calls FROM conversation
+	 WHERE record_kind='archive_session' AND dataset_id='ds' AND agent_id='agent' AND user_id='user' AND session_id='session'`).Scan(&messages, &traces))
+	if messages != 1 || traces != 1 {
+		t.Fatalf("archive summary: messages=%d traces=%d", messages, traces)
+	}
+	_, err := s.PruneSucceededInboxPayloads(ctx, "9999-01-01")
+	must(t, err)
+	if got := read("legacy"); got != archived {
+		t.Fatalf("legacy trace changed after a repeated update and pruning: got %+v, want %+v", got, archived)
+	}
+}
+
+func TestToolGraphSessionEndRevokesLegacySavedTraceAtEngineStart(t *testing.T) {
+	s := newTestStore(t)
+	ctx := t.Context()
+	must(t, s.UpsertProject(ctx, Project{ID: "p", Name: "Project", DatasetID: "ds"}))
+	item := seedToolGraphGuardTrace(t, s, "legacy", "session", "succeeded", "not_required", "")
+	must(t, execSQL(ctx, s.DB(), `UPDATE conversation SET delivery_purpose='',payload_json='{"extract_mode":"default"}' WHERE id=?`, item.ID))
+	_, queued, err := s.EnqueueSessionFlushJob(ctx, "p", "ds", item.SessionID)
+	must(t, err)
+	if !queued {
+		t.Fatal("legacy trace was not queued at session end")
+	}
+	job, err := s.ClaimNextSessionFlushExcludingDatasets(ctx, nil)
+	must(t, err)
+	hasWork, err := s.BeginSessionExtractionAttempt(ctx, &job)
+	must(t, err)
+	if !hasWork || !slices.Equal(job.EntryIDs, []string{"legacy-entry"}) || len(job.ToolEvidenceIDs) != 0 {
+		t.Fatalf("expected a legacy trace outside ToolEvidenceIDs: %+v", job)
+	}
+	must(t, s.MarkSessionExtractionDispatched(ctx, job))
+	must(t, s.MarkSessionExtractionEnginePhase(ctx, job, "engine_waiting"))
+	off := false
+	must(t, s.UpdateToolGraphSettings(ctx, "p", &off, "off"))
+	wantError(t, s.MarkSessionExtractionEnginePhase(ctx, job, "engine_started"), ErrToolGraphScopeRevoked)
+	must(t, s.CompleteSessionExtraction(ctx, job, "queued", "", "", nil))
+	assertArchivedToolTrace(t, s, item.ID)
+	var receipt, startedAt string
+	must(t, s.DB().QueryRowContext(ctx, `SELECT receipt_status,extract_engine_started_at FROM capture_messages WHERE id=?`, item.ID).
+		Scan(&receipt, &startedAt))
+	if receipt != "saved" || startedAt != "" {
+		t.Fatalf("legacy trace receipt=%s started=%q", receipt, startedAt)
+	}
+}
+
+func TestSkipInboxToolGraphExtractionLeavesDeletedTraceUntouched(t *testing.T) {
+	s := newTestStore(t)
+	ctx := t.Context()
+	must(t, execSQL(ctx, s.DB(), `INSERT INTO conversation
+	 (id,kind,status,attempts,archive_state,delivery_purpose,extract_work_phase,capture_phase)
+	 VALUES ('deleted-trace','capture_trace','processing',1,'deleted','tool_evidence','awaiting_capture','claimed')`))
+	must(t, s.SkipInboxToolGraphExtraction(ctx, CaptureInboxItem{ID: "deleted-trace", Attempts: 1}))
+	var archive, purpose, extractPhase, capturePhase string
+	must(t, s.DB().QueryRowContext(ctx, `SELECT archive_state,delivery_purpose,extract_work_phase,capture_phase
+	 FROM capture_messages WHERE id='deleted-trace'`).Scan(&archive, &purpose, &extractPhase, &capturePhase))
+	if archive != "deleted" || purpose != "tool_evidence" || extractPhase != "awaiting_capture" || capturePhase != "claimed" {
+		t.Fatalf("deleted trace changed: archive=%q purpose=%q extraction=%q capture=%q", archive, purpose, extractPhase, capturePhase)
+	}
+}

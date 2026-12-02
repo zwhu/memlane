@@ -226,9 +226,18 @@ var legacyIDEScript = regexp.MustCompile(`/managed-marketplaces/trae_ide-[a-f0-9
 var pythonExecutable = regexp.MustCompile(`^python(?:3(?:\.[0-9]+)?)?$`)
 
 func (e hookEdit) managed(row object, event, name string) bool {
-	return agents.ClassifyHookEntry(row, agents.HookCommandContext{
+	ctx := agents.HookCommandContext{
 		HostKind: e.host, Event: event, GroupName: name, BinaryPath: e.opts.BinaryPath,
-	}) != agents.HookCommandOther
+	}
+	if agents.ClassifyHookEntry(row, ctx) != agents.HookCommandOther {
+		return true
+	}
+	policy := e.opts.ConflictPolicy
+	if policy == nil || policy.HookBinaryPath == "" || policy.HookBinaryPath == ctx.BinaryPath {
+		return false
+	}
+	ctx.BinaryPath = policy.HookBinaryPath
+	return agents.ClassifyHookEntry(row, ctx) != agents.HookCommandOther
 }
 
 func (e hookEdit) suspect(row object) bool {

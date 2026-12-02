@@ -2307,30 +2307,46 @@ func TestGatewayWireParityNeedsHookTrustCodexAndTraeX(t *testing.T) {
 	check(os.MkdirAll(codexProfile, 0o700))
 	check(os.MkdirAll(filepath.Dir(traexHooks), 0o700))
 
-	check(os.WriteFile(codexHooks, []byte(`{"hooks":{"Stop":[{"_memlane_managed":"memlane-hook","hooks":[{"type":"command","command":"'/bin/memlane' hook codex Stop --gateway-url 'http://127.0.0.1:61264' --key-file '/tmp/k'","_memlane_managed":"memlane-hook"}]}]}}`), 0o600))
 	check(os.WriteFile(codexTOML, []byte("model = \"gpt-5.4\"\n"), 0o600))
-	check(os.WriteFile(traexHooks, []byte(`{"hooks":{"Stop":[{"_memlane_managed":"memlane-hook","hooks":[{"type":"command","command":"'/bin/memlane' hook traex Stop --gateway-url 'http://127.0.0.1:61264' --key-file '/tmp/k'","_memlane_managed":"memlane-hook"}]}]}}`), 0o600))
 
-	writeRPCResp := func(outPath, hooksPath, hostKind string, specs []struct {
-		event, trust string
-	}) {
-		items := make([]map[string]any, 0, len(specs))
-		for i, sp := range specs {
-			items = append(items, map[string]any{
-				"key":         fmt.Sprintf("%s:%s:%d:0", hooksPath, strings.ToLower(sp.event), i),
-				"eventName":   sp.event,
-				"command":     fmt.Sprintf("'/bin/memlane' hook %s %s --gateway-url 'http://127.0.0.1:61264' --key-file '/tmp/k'", hostKind, sp.event),
-				"sourcePath":  hooksPath,
-				"enabled":     true,
-				"trustStatus": sp.trust,
-			})
-		}
+	type hookSpec struct {
+		event, keyEvent, trust string
+	}
+	writeRPCResp := func(outPath string, items []map[string]any) {
 		raw, err := json.Marshal(map[string]any{
 			"id":     2,
 			"result": map[string]any{"data": []any{map[string]any{"hooks": items}}},
 		})
 		check(err)
 		check(os.WriteFile(outPath, raw, 0o600))
+	}
+	writeHookFixture := func(outPath, hooksPath, hostKind string, specs []hookSpec) []map[string]any {
+		groups := make(map[string][]map[string]any, len(specs))
+		items := make([]map[string]any, 0, len(specs))
+		for _, sp := range specs {
+			command := fmt.Sprintf("'/bin/memlane' hook %s %s --gateway-url 'http://127.0.0.1:61264' --key-file '/tmp/k'", hostKind, sp.event)
+			groups[sp.event] = []map[string]any{{
+				"_memlane_managed": "memlane-hook",
+				"hooks": []map[string]any{{
+					"type":             "command",
+					"command":          command,
+					"_memlane_managed": "memlane-hook",
+				}},
+			}}
+			items = append(items, map[string]any{
+				"key":         fmt.Sprintf("%s:%s:0:0", hooksPath, sp.keyEvent),
+				"eventName":   sp.event,
+				"command":     command,
+				"sourcePath":  hooksPath,
+				"enabled":     true,
+				"trustStatus": sp.trust,
+			})
+		}
+		hookJSON, err := json.Marshal(map[string]any{"hooks": groups})
+		check(err)
+		check(os.WriteFile(hooksPath, hookJSON, 0o600))
+		writeRPCResp(outPath, items)
+		return items
 	}
 	writeFakeCLI := func(binPath, respPath string) string {
 		check(os.MkdirAll(filepath.Dir(binPath), 0o700))
@@ -2348,25 +2364,25 @@ done
 	}
 
 	codexRespPath := filepath.Join(home, "codex_rpc.json")
-	writeRPCResp(codexRespPath, codexHooks, agents.HostCodex, []struct{ event, trust string }{
-		{"SessionStart", "untrusted"},
-		{"UserPromptSubmit", "untrusted"},
-		{"PostToolUse", "untrusted"},
-		{"PostToolUseFailure", "modified"},
-		{"Stop", "modified"},
-		{"PreCompact", "modified"},
+	codexRPCItems := writeHookFixture(codexRespPath, codexHooks, agents.HostCodex, []hookSpec{
+		{"SessionStart", "session_start", "untrusted"},
+		{"UserPromptSubmit", "user_prompt_submit", "untrusted"},
+		{"PostToolUse", "post_tool_use", "untrusted"},
+		{"PostToolUseFailure", "post_tool_use_failure", "modified"},
+		{"Stop", "stop", "modified"},
+		{"PreCompact", "pre_compact", "modified"},
 	})
 	codexBin := writeFakeCLI(filepath.Join(binDir, "codex"), codexRespPath)
 
 	traexRespPath := filepath.Join(home, "traex_rpc.json")
-	writeRPCResp(traexRespPath, traexHooks, agents.HostTraeX, []struct{ event, trust string }{
-		{"SessionStart", "untrusted"},
-		{"UserPromptSubmit", "untrusted"},
-		{"PostToolUse", "untrusted"},
-		{"PostToolUseFailure", "untrusted"},
-		{"Stop", "untrusted"},
-		{"PreCompact", "untrusted"},
-		{"SessionEnd", "untrusted"},
+	writeHookFixture(traexRespPath, traexHooks, agents.HostTraeX, []hookSpec{
+		{"SessionStart", "session_start", "untrusted"},
+		{"UserPromptSubmit", "user_prompt_submit", "untrusted"},
+		{"PostToolUse", "post_tool_use", "untrusted"},
+		{"PostToolUseFailure", "post_tool_use_failure", "untrusted"},
+		{"Stop", "stop", "untrusted"},
+		{"PreCompact", "pre_compact", "untrusted"},
+		{"SessionEnd", "session_end", "untrusted"},
 	})
 	traexBin := writeFakeCLI(filepath.Join(binDir, "traecli"), traexRespPath)
 
@@ -2508,14 +2524,10 @@ done
 	}
 
 	// Simulate user trusting Codex hooks in CLI -> clicking 重新检测 calls real GET /v1/connections?force=1 -> Codex becomes healthy.
-	writeRPCResp(codexRespPath, codexHooks, agents.HostCodex, []struct{ event, trust string }{
-		{"SessionStart", "trusted"},
-		{"UserPromptSubmit", "trusted"},
-		{"PostToolUse", "trusted"},
-		{"PostToolUseFailure", "trusted"},
-		{"Stop", "trusted"},
-		{"PreCompact", "trusted"},
-	})
+	for _, item := range codexRPCItems {
+		item["trustStatus"] = "trusted"
+	}
+	writeRPCResp(codexRespPath, codexRPCItems)
 	clickProjectUI(t, tt, "重新检测自动采集：Codex")
 	drainReading(t, updates, func() bool { return !s.Loading })
 	tt.Frame()

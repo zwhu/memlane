@@ -22,6 +22,7 @@ import (
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/engine"
 	"github.com/zwhu/memlane/core/gateway/mcp"
+	"github.com/zwhu/memlane/core/hooks"
 )
 
 func invoke(t *testing.T, input string, args ...string) (int, string, string) {
@@ -190,7 +191,7 @@ func TestDevSyncHooksDryRunApplyAndIdempotent(t *testing.T) {
 		t.Fatalf("dry-run mutated hooks.json: %s", afterDry)
 	}
 
-	if got := readSyncedHookBinary(storeRoot); got != "" {
+	if got := hooks.ReadSyncedHookBinary(storeRoot, "codex", codexProfile); got != "" {
 		t.Fatalf("dry-run persisted a hook binary: %q", got)
 	}
 
@@ -217,10 +218,10 @@ func TestDevSyncHooksDryRunApplyAndIdempotent(t *testing.T) {
 		t.Fatalf("unexpected hooks.json after apply: %s", written)
 	}
 
-	if got := readSyncedHookBinary(storeRoot); got != fakeBin {
+	if got := hooks.ReadSyncedHookBinary(storeRoot, "codex", codexProfile); got != fakeBin {
 		t.Fatalf("persisted hook binary = %q, want %q", got, fakeBin)
 	}
-	cachePath := syncedHookBinaryFile(storeRoot)
+	cachePath := filepath.Join(storeRoot, "cache", "hook-binaries.json")
 	info, err := os.Stat(cachePath)
 	require(t, err)
 	if info.Mode().Perm() != 0o600 {
@@ -251,11 +252,12 @@ func TestDevSyncHooksDryRunApplyAndIdempotent(t *testing.T) {
 
 func TestReadSyncedHookBinaryRejectsInvalidPaths(t *testing.T) {
 	storeRoot := t.TempDir()
-	path := syncedHookBinaryFile(storeRoot)
+	codexProfile := t.TempDir()
+	path := filepath.Join(storeRoot, "cache", "hook-binary.path")
 	require(t, os.MkdirAll(filepath.Dir(path), 0o700))
 	for _, content := range []string{"", "memlane-beta", "/opt/../bin/memlane-beta", "/opt/memlane-beta\x00", "/opt/memlane-beta\nother"} {
 		require(t, os.WriteFile(path, []byte(content), 0o600))
-		if got := readSyncedHookBinary(storeRoot); got != "" {
+		if got := hooks.ReadSyncedHookBinary(storeRoot, "codex", codexProfile); got != "" {
 			t.Errorf("readSyncedHookBinary accepted %q as %q", content, got)
 		}
 	}
@@ -675,5 +677,70 @@ func TestQuitCoordinatorRefusesQuitAndRetriesOnShutdownError(t *testing.T) {
 	}
 	if attempts.Load() != 2 || coord.ShutdownFailed() || coord.LastShutdownError() != nil || !coord.IsQuitting() {
 		t.Fatalf("shutdown state after retry: %d, %v, %v, %v", attempts.Load(), coord.ShutdownFailed(), coord.LastShutdownError(), coord.IsQuitting())
+	}
+}
+
+func TestDevSyncHooksPreservesEachHostBinary(t *testing.T) {
+	home, storeRoot := t.TempDir(), t.TempDir()
+	require(t, os.Chmod(storeRoot, 0o700))
+	t.Setenv("HOME", home)
+	for _, name := range []string{"CODEX_HOME", "TRAE_HOME", "TRAECLI_HOME"} {
+		t.Setenv(name, "")
+	}
+	cache := filepath.Join(storeRoot, "cache")
+	require(t, os.Mkdir(cache, 0o700))
+	legacy := filepath.Join(cache, "hook-binary.path")
+	const legacyBinary = "/opt/legacy-memlane"
+	require(t, os.WriteFile(legacy, []byte(legacyBinary+"\n"), 0o600))
+	cfg := filepath.Join(t.TempDir(), "runtime.json")
+	raw, err := json.Marshal(map[string]string{"store_root": storeRoot, "gateway_url": "http://127.0.0.1:18777"})
+	require(t, err)
+	require(t, os.WriteFile(cfg, raw, 0o600))
+	require(t, os.Mkdir(filepath.Join(storeRoot, "agent-keys"), 0o700))
+	codexProfile, traeProfile := filepath.Join(home, ".codex"), filepath.Join(home, ".trae")
+	for kind, profile := range map[string]string{"codex": codexProfile, "traex": traeProfile} {
+		require(t, os.Mkdir(profile, 0o700))
+		sum := sha256.Sum256([]byte(profile))
+		key := filepath.Join(storeRoot, "agent-keys", kind+"-"+hex.EncodeToString(sum[:12])+".token")
+		require(t, os.WriteFile(key, []byte("secret\n"), 0o600))
+	}
+	binDir := t.TempDir()
+	binA, binB, nextA := filepath.Join(binDir, "cognee-codex-bin"), filepath.Join(binDir, "trae-bin"), filepath.Join(binDir, "next-codex-bin")
+	for _, bin := range []string{binA, binB, nextA} {
+		require(t, os.WriteFile(bin, []byte("#!/bin/sh\nexit 0\n"), 0o700))
+	}
+	syncHost := func(host, bin string) {
+		t.Helper()
+		code, out, notes := invoke(t, "", "dev", "sync-hooks", "--config", cfg, "--host", host, "--binary", bin, "--apply", "--json")
+		if code != 0 {
+			t.Fatalf("sync %s: exit=%d stdout=%s stderr=%s", host, code, out, notes)
+		}
+	}
+	syncHost("codex", binA)
+	syncHost("trae-cli", binB)
+	checkMappings := func(wantA string) {
+		t.Helper()
+		got, err := os.ReadFile(legacy)
+		require(t, err)
+		if string(got) != legacyBinary+"\n" {
+			t.Errorf("legacy fallback file changed to %q", got)
+		}
+		if got := hooks.ReadSyncedHookBinary(storeRoot, "codex", codexProfile); got != wantA {
+			t.Errorf("codex synced binary = %q, want %q", got, wantA)
+		}
+		if got := hooks.ReadSyncedHookBinary(storeRoot, "trae-cli", traeProfile); got != binB {
+			t.Errorf("TRAE CLI synced binary = %q, want %q", got, binB)
+		}
+		if got := hooks.ReadSyncedHookBinary(storeRoot, "codex", filepath.Join(home, "another-profile")); got != legacyBinary {
+			t.Errorf("absent profile legacy fallback = %q, want %q", got, legacyBinary)
+		}
+	}
+	checkMappings(binA)
+	syncHost("codex", nextA)
+	checkMappings(nextA)
+	hooksJSON, err := os.ReadFile(filepath.Join(codexProfile, "hooks.json"))
+	require(t, err)
+	if strings.Contains(string(hooksJSON), binA) || !strings.Contains(string(hooksJSON), nextA) {
+		t.Fatalf("old binary survived re-sync: %s", hooksJSON)
 	}
 }

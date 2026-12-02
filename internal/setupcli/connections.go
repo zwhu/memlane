@@ -792,15 +792,8 @@ func (s *session) generation(client *controlplane.Client) bool {
 	return true
 }
 
-var hookConflictPolicy = agents.ConflictPolicy{
-	ManagedMarkers:   []string{"memlane-cognee", "memlane_cognee", "memlane-memory", "memlane hook", "memlane", "managed-marketplaces/trae_ide-"},
-	ConflictKeywords: []string{"cognee"},
-}
-
-func (s *session) hookConflictPolicy() agents.ConflictPolicy {
-	policy := hookConflictPolicy
-	policy.HookBinaryPath = s.Executable
-	return policy
+func (s *session) hookConflictPolicyFor(host agents.DetectedHost) agents.ConflictPolicy {
+	return hooks.DefaultConflictPolicy(s.hookBinaryPath(host))
 }
 
 func (s *session) localHosts() []agents.DetectedHost {
@@ -841,15 +834,15 @@ func (s *session) showHookConflict(host agents.DetectedHost, report agents.Confl
 var conflictEntryName = regexp.MustCompile(`^[A-Za-z0-9_.@-]{1,48}$`)
 
 func (s *session) hostHookOptions(host agents.DetectedHost) (hooks.InstallOptions, bool) {
-	root := s.config.Root
+	root := s.storeRoot()
 	if !filepath.IsAbs(root) || checkPath(root) != nil || hooks.ValidateGatewayURL(s.config.Control.URL) != nil {
 		return hooks.InstallOptions{}, false
 	}
 	sum := sha256.Sum256([]byte(host.ProfileDir))
 	keyName := host.Kind + "-" + hex.EncodeToString(sum[:12])
-	policy := s.hookConflictPolicy()
+	policy := s.hookConflictPolicyFor(host)
 	return hooks.InstallOptions{
-		Host: host.Kind, ProfileDir: host.ProfileDir, BinaryPath: s.Executable,
+		Host: host.Kind, ProfileDir: host.ProfileDir, BinaryPath: policy.HookBinaryPath,
 		GatewayURL: s.config.Control.URL, KeyFile: filepath.Join(root, "agent-keys", keyName+".token"),
 		MCPConfigPath:  hooks.DefaultHostMCPConfigPath(host.Kind, s.HomeDir),
 		ConflictPolicy: &policy,
@@ -1133,7 +1126,7 @@ func (s *session) verifyHostHooks() {
 		}
 		if kind == agents.HostCodex || kind == agents.HostTraeX {
 			hookPaths, _ := agents.HookTrustConfigFiles(kind, host.ProfileDir)
-			report := s.ProbeHookTrustFn(s.ctx, kind, host.Executable, host.ProfileDir, hookPaths)
+			report := s.probeHookTrust(s.ctx, host, hookPaths)
 			if report.NeedsTrust() {
 				summary.NeedsHookTrust = true
 				summary.UntrustedHookCount = report.UntrustedCount

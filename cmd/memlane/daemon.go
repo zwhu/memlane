@@ -45,7 +45,7 @@ type StackConfig struct {
 	DaemonStatus                    func(context.Context) map[string]any
 	DiscoveryOptions                agents.DiscoveryOptions
 	HookBinaryPath                  string
-	HookBinaryPathFn                func() string
+	HookBinaryPathFn                func(hostKind, profileDir string) string
 	OutputLanguage                  string
 	CompletionMaxConcurrency        int
 	InboxWorkers                    int
@@ -309,7 +309,9 @@ func serveResolvedDaemon(ctx context.Context, cfg runtimeConfig, resolved resolv
 	if exe, err := os.Executable(); err == nil && filepath.IsAbs(exe) && !isEphemeralExecutable(exe) {
 		stackCfg.HookBinaryPath = filepath.Clean(exe)
 	}
-	stackCfg.HookBinaryPathFn = func() string { return readSyncedHookBinary(cfg.StoreRoot) }
+	stackCfg.HookBinaryPathFn = func(hostKind, profileDir string) string {
+		return hooks.ReadSyncedHookBinary(cfg.StoreRoot, hostKind, profileDir)
+	}
 	stackCfg.Native = &native.Config{
 		StorePath: cfg.StoreRoot, DBPath: resolved.NativeDBPath,
 		Embedding: embedding, OutputLanguage: cfg.OutputLanguage,

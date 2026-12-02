@@ -41,10 +41,15 @@ func checkedToolGraphBatch(ctx context.Context, runner engine.ToolGraphBatchEngi
 	return res, nil
 }
 
-func (s *Server) runBatchedToolGraph(ctx context.Context, job domain.ToolGraphJob, plan toolGraphPreviewPlan, digest string, runner engine.ToolGraphBatchEngine) error {
+func (s *Server) runBatchedToolGraph(ctx context.Context, job domain.ToolGraphJob, plan toolGraphPreviewPlan, digest string, runner engine.ToolGraphBatchEngine, beforeStart func(context.Context) error) error {
 	for _, reviewed := range plan.Scope {
 		start, offset := reviewed.Persisted, 0
 		for ctx.Err() == nil {
+			if beforeStart != nil {
+				if err := beforeStart(ctx); err != nil {
+					return err
+				}
+			}
 			req := engine.ToolGraphBatchRequest{
 				Scope: engine.Scope{DatasetID: job.DatasetID, UserID: job.UserID}, OperationID: job.OperationID, Token: uuid.NewString(),
 				Review: reviewed, ExcludedEntryIDs: plan.ExcludedEntryIDs, Start: start, Offset: offset, Action: "prepare",
@@ -67,9 +72,15 @@ func (s *Server) runBatchedToolGraph(ctx context.Context, job domain.ToolGraphJo
 			req.Action, req.Batch = "run", batch
 			req.Text, req.NodeSet = prepared.Text, prepared.NodeSet
 			req.ExpectedModelDigest, req.OutputLanguage = digest, s.cfg.OutputLanguage
+			if beforeStart != nil {
+				if err := beforeStart(ctx); err != nil {
+					return err
+				}
+			}
 			if err := s.updateToolGraphBatch(ctx, job.OperationID, req, nil); err != nil {
 				return err
 			}
+			req.BeforeStart = beforeStart
 			batchCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Minute)
 			receipt, err := checkedToolGraphBatch(batchCtx, runner, req)
 			stop()
@@ -171,8 +182,9 @@ func (s *Server) finishToolGraphBatch(ctx context.Context, operationID string, r
 		return err
 	}
 	scope := engine.Scope{DatasetID: job.DatasetID, UserID: job.UserID}
+	revoked := errors.Is(runErr, domain.ErrToolGraphScopeRevoked)
 	if job.Status == "queued" || job.Status == "running" {
-		if payload.CurrentBatch == nil && (runErr == nil || toolGraphScopeSettled(payload)) {
+		if payload.CurrentBatch == nil && (runErr == nil || !revoked && toolGraphScopeSettled(payload)) {
 			job.Status, job.EndedAt = "completed", toolGraphNowUTC()
 			return s.persistToolGraphPayload(ctx, job, payload, s.hasPublishedToolGraphBatches(ctx, scope, payload.BatchReceipts))
 		}
@@ -182,7 +194,9 @@ func (s *Server) finishToolGraphBatch(ctx context.Context, operationID string, r
 	if job.Status != "stopping" {
 		return nil
 	}
-	if payload.StopOutcome == "" {
+	if revoked {
+		job.ErrorCode, payload.StopOutcome = "", "cancelled"
+	} else if payload.StopOutcome == "" {
 		payload.StopOutcome = "failed"
 	}
 	if payload.CurrentBatch == nil {
@@ -341,6 +355,9 @@ func (s *Server) runQueuedToolGraph(ctx context.Context, projectID string, req e
 	if err != nil {
 		return engine.ExtractResult{}, err
 	}
+	beforeStart := func(ctx context.Context) error {
+		return s.cfg.Store.CheckQueuedToolGraphScope(ctx, projectID, req.Scope.DatasetID, req.AttemptID, req.SessionIDs, excluded)
+	}
 	previewer, ok := engine.AsToolGraphPreviewer(s.cfg.Engine)
 	if !ok {
 		return engine.ExtractResult{}, engine.ErrUnavailable
@@ -431,7 +448,7 @@ func (s *Server) runQueuedToolGraph(ctx context.Context, projectID string, req e
 	}
 
 	scope := toolGraphPreviewPlan{Scope: pending, ExcludedEntryIDs: excluded}
-	runErr := s.runBatchedToolGraph(jobCtx, job, scope, req.ExpectedModelDigest, runner)
+	runErr := s.runBatchedToolGraph(jobCtx, job, scope, req.ExpectedModelDigest, runner, beforeStart)
 	finish, stop := context.WithTimeout(context.Background(), time.Minute)
 	defer stop()
 	defer func() {
@@ -462,6 +479,34 @@ func (s *Server) runQueuedToolGraph(ctx context.Context, projectID string, req e
 	}
 	if finished.Status != "completed" && runErr == nil {
 		runErr = errExtractionResultUnconfirmed
+	}
+	if errors.Is(runErr, domain.ErrToolGraphScopeRevoked) {
+		if !slices.ContainsFunc(payload.BatchReceipts, func(batch toolGraphBatchReceipt) bool {
+			return batch.Result.Outcome == "completed"
+		}) {
+			return engine.ExtractResult{}, errExtractionSkippedNoEntries
+		}
+		if s.hasPublishedToolGraphBatches(finish, req.Scope, payload.BatchReceipts) {
+			for _, batch := range payload.BatchReceipts {
+				if batch.Result.Outcome == "completed" && batch.Result.DocumentID != "" && !batch.Result.Skipped &&
+					!slices.Contains(result.TouchedDocIDs, batch.Intent.Review.SessionID) {
+					result.TouchedDocIDs = append(result.TouchedDocIDs, batch.Intent.Review.SessionID)
+				}
+			}
+		}
+		if len(expected) > 0 {
+			checked, err := previewer.PreviewToolGraph(finish, engine.ToolGraphPreviewRequest{
+				Scope: req.Scope, SessionIDs: req.SessionIDs, RequireSources: true, ExpectedEntryIDs: expected, ExcludedEntryIDs: excluded,
+			})
+			if err == nil && checked.OK {
+				covered, coverageErr := confirmedQueuedToolGraphEntries(expected, checked.EntryCoverage)
+				if coverageErr == nil {
+					result.OK, result.CoveredEntryIDs = true, covered
+					return result, nil
+				}
+			}
+		}
+		return result, errExtractionSkippedNoEntries
 	}
 	if runErr != nil {
 		if len(expected) > 0 {

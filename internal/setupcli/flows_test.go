@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/zwhu/memlane"
+	"github.com/zwhu/memlane/core/hooks"
 	"github.com/zwhu/memlane/internal/bootstrap"
 	"github.com/zwhu/memlane/internal/controlplane"
 	"github.com/zwhu/memlane/internal/supervisor"
@@ -1752,6 +1753,10 @@ func TestHookTrustDetectionInDoctorVerifyAndConnect(t *testing.T) {
 			if kind == agents.HostTraeX {
 				hooksPath = filepath.Join(profile, "cli", "hooks.json")
 			}
+			profileHash := sha256.Sum256([]byte(profile))
+			keyFile := filepath.Join(lf.store, "agent-keys", fmt.Sprintf("%s-%x.token", kind, profileHash[:12]))
+			stopCommand := fmt.Sprintf("'%s' hook %s Stop --gateway-url '%s' --key-file '%s'",
+				lf.r.Executable, kind, lf.doc.Control.URL, keyFile)
 			writeResp := func(trustStatus string) {
 				raw, err := json.Marshal(map[string]any{
 					"id": 2,
@@ -1762,7 +1767,7 @@ func TestHookTrustDetectionInDoctorVerifyAndConnect(t *testing.T) {
 									map[string]any{
 										"key":         hooksPath + ":stop:0:0",
 										"eventName":   "stop",
-										"command":     fmt.Sprintf("'%s' hook %s Stop --gateway-url 'http://127.0.0.1:18174' --key-file '/tmp/k'", lf.r.Executable, kind),
+										"command":     stopCommand,
 										"sourcePath":  hooksPath,
 										"enabled":     true,
 										"trustStatus": trustStatus,
@@ -1985,4 +1990,76 @@ func TestDoctorHookTrustSkipsControlCoveredThirdPartyAndProbesConcurrently(t *te
 			}
 		}
 	})
+}
+
+func TestDoctorRecognizesSyncedCustomCodexBinary(t *testing.T) {
+	f := newFixture(t)
+	f.doc.Control.PluginDir = ""
+	f.doc.StoreRoot = "library"
+	f.writeConfig()
+	f.r.Executable = "/usr/local/bin/memlane"
+	profile := filepath.Join(f.base, ".codex")
+	binary := "/opt/custom-cognee-codex"
+	sum := sha256.Sum256([]byte(profile))
+	key := filepath.Join(f.store, "agent-keys", "codex-"+hex.EncodeToString(sum[:12])+".token")
+	if _, err := hooks.InstallHostConfig(hooks.InstallOptions{
+		Host: agents.HostCodex, ProfileDir: profile, BinaryPath: binary,
+		GatewayURL: f.doc.Control.URL, KeyFile: key, Apply: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	writeJSON(t, filepath.Join(f.store, "cache", "hook-binaries.json"), map[string]map[string]string{
+		"codex": {profile: binary},
+	})
+	cli := filepath.Join(f.base, "bin", "codex")
+	writeFile(t, cli, []byte("#!/bin/sh\nexit 0\n"))
+	if err := os.Chmod(cli, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f.r.DetectAgentsFn = func(agents.DiscoveryOptions) []agents.DetectedHost {
+		return []agents.DetectedHost{{Kind: agents.HostCodex, Detected: true, Executable: cli, ProfileDir: profile}}
+	}
+	f.r.ScanConflictsFn = agents.ScanHostConflicts
+	f.handler = func(req *http.Request, _ requestBody) (*http.Response, error) {
+		if req.URL.Path == "/api/generation/snapshot" {
+			return response(200, map[string]any{"state": map[string]int{"active_revision": 1}})
+		}
+		return nil, nil
+	}
+	path := filepath.Join(profile, "hooks.json")
+	toml := filepath.Join(profile, "config.toml")
+	installedConfig, err := os.ReadFile(toml)
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := []string{"session_start", "user_prompt_submit", "post_tool_use", "post_tool_use_failure", "stop", "pre_compact", "session_end"}
+	seedTrust := func(trusted bool) {
+		var state strings.Builder
+		state.Write(installedConfig)
+		state.WriteByte('\n')
+		for _, event := range events {
+			fmt.Fprintf(&state, "[hooks.state.%q]\n", path+":"+event+":0:0")
+			if trusted || event != "stop" {
+				state.WriteString("trusted_hash = 'hash'\n")
+			} else {
+				state.WriteString("enabled = true\n")
+			}
+		}
+		writeFile(t, toml, []byte(state.String()))
+	}
+	seedTrust(false)
+	doc := f.command(ExitHumanRequired, "doctor")
+	if !hasBlocker(doc, "host_hooks_untrusted") || hasBlocker(doc, "third_party_cognee_conflict") ||
+		!slices.ContainsFunc(doc.Connections.Hosts, func(host hostSummary) bool {
+			return host.Kind == agents.HostCodex && host.NeedsHookTrust && !host.NeedsHookRepair && host.UntrustedHookCount == 1
+		}) {
+		t.Fatalf("expected one untrusted custom hook without conflicts or repair: %+v, %+v", doc.Blockers, doc.Connections.Hosts)
+	}
+	seedTrust(true)
+	doc = f.command(ExitOK, "doctor")
+	if len(doc.Blockers) != 0 || slices.ContainsFunc(doc.Connections.Hosts, func(host hostSummary) bool {
+		return host.NeedsHookTrust || host.NeedsHookRepair
+	}) {
+		t.Fatalf("trusted custom hook was flagged: %+v, %+v", doc.Blockers, doc.Connections.Hosts)
+	}
 }

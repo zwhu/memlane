@@ -1,7 +1,9 @@
 package agents
 
 import (
+	"errors"
 	"net/url"
+	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -119,16 +121,14 @@ func ClassifyHookCommand(command string, hasManagedMarker bool, ctx HookCommandC
 	program := words[0]
 	base := filepath.Base(program)
 	absolute := filepath.IsAbs(program)
-	configured := filepath.IsAbs(ctx.BinaryPath) && filepath.Clean(program) == filepath.Clean(ctx.BinaryPath)
-	if absolute && (strings.EqualFold(base, "memlane") || configured) {
-		if len(words) >= 4 && words[1] == "hook" && hookHostMatches(words[2], ctx.HostKind) &&
-			cliHookEventMatches(words[2], words[3], ctx.Event) {
-			switch {
-			case hookConnectionArgs(words[4:]):
-				return HookCommandManagedCurrent
-			case len(words) == 4 && hasManagedMarker:
-				return HookCommandManagedLegacy
-			}
+	if absolute && len(words) >= 4 && words[1] == "hook" && hookHostMatches(words[2], ctx.HostKind) &&
+		cliHookEventMatches(words[2], words[3], ctx.Event) &&
+		(strings.EqualFold(base, "memlane") || sameConfiguredHookBinary(program, ctx.BinaryPath)) {
+		switch {
+		case hookConnectionArgs(words[4:]):
+			return HookCommandManagedCurrent
+		case len(words) == 4 && hasManagedMarker:
+			return HookCommandManagedLegacy
 		}
 	}
 	if absolute && strings.EqualFold(base, "memlane-hook") {
@@ -172,6 +172,42 @@ func ClassifyHookCommand(command string, hasManagedMarker bool, ctx HookCommandC
 		}
 	}
 	return HookCommandOther
+}
+
+func sameConfiguredHookBinary(program, binaryPath string) bool {
+	if !filepath.IsAbs(program) || !filepath.IsAbs(binaryPath) {
+		return false
+	}
+	progInfo, progErr := os.Stat(program)
+	binInfo, binErr := os.Stat(binaryPath)
+	if progErr == nil && binErr == nil {
+		return os.SameFile(progInfo, binInfo)
+	}
+	if !errors.Is(progErr, os.ErrNotExist) || !errors.Is(binErr, os.ErrNotExist) {
+		return false
+	}
+	progPath, progOK := canonicalMissingHookBinary(program)
+	binPath, binOK := canonicalMissingHookBinary(binaryPath)
+	return progOK && binOK && progPath == binPath
+}
+
+func canonicalMissingHookBinary(path string) (string, bool) {
+	sep := string(filepath.Separator)
+	if strings.HasSuffix(path, sep) || slices.Contains(strings.Split(path, sep), "..") {
+		return "", false
+	}
+	var suffix []string
+	for path = filepath.Clean(path); ; path = filepath.Dir(path) {
+		resolved, err := filepath.EvalSymlinks(path)
+		if err == nil {
+			slices.Reverse(suffix)
+			return filepath.Join(append([]string{resolved}, suffix...)...), true
+		}
+		if !errors.Is(err, os.ErrNotExist) || path == filepath.Dir(path) {
+			return "", false
+		}
+		suffix = append(suffix, filepath.Base(path))
+	}
 }
 
 func ClassifyHookEntry(entry map[string]any, ctx HookCommandContext) HookCommandKind {

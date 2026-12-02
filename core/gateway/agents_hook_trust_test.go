@@ -51,9 +51,9 @@ func writeHooksListJSON(t *testing.T, path, hooksPath, hostKind string, specs []
 }) {
 	t.Helper()
 	items := make([]map[string]any, 0, len(specs))
-	for i, sp := range specs {
+	for _, sp := range specs {
 		items = append(items, map[string]any{
-			"key":         fmt.Sprintf("%s:%s:%d:0", hooksPath, strings.ToLower(sp.event), i),
+			"key":         hooksPath + ":" + sp.event + ":0:0",
 			"eventName":   sp.event,
 			"command":     fmt.Sprintf("'/bin/memlane' hook %s %s --gateway-url 'http://127.0.0.1:18174' --key-file '/tmp/k'", hostKind, sp.event),
 			"sourcePath":  hooksPath,
@@ -81,22 +81,17 @@ func TestConnectionsNeedsHookTrustOverridesHistoricalReceiptAndCaches(t *testing
 	codexProfile := filepath.Join(home, ".codex")
 	codexHooks := filepath.Join(codexProfile, "hooks.json")
 	codexTOML := filepath.Join(codexProfile, "config.toml")
-	if err := os.MkdirAll(codexProfile, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(codexHooks, []byte(`{"hooks":{"Stop":[{"_memlane_managed":"memlane-hook","hooks":[{"type":"command","command":"'/bin/memlane' hook codex Stop --gateway-url 'http://127.0.0.1:18174' --key-file '/tmp/k'","_memlane_managed":"memlane-hook"}]}]}}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(codexTOML, []byte("model = \"gpt-5.4\"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
 	traexProfile := filepath.Join(home, ".trae")
 	traexHooks := filepath.Join(traexProfile, "cli", "hooks.json")
-	if err := os.MkdirAll(filepath.Dir(traexHooks), 0o700); err != nil {
-		t.Fatal(err)
+	for kind, profile := range map[string]string{agents.HostCodex: codexProfile, agents.HostTraeX: traexProfile} {
+		if _, err := hooks.InstallHostConfig(hooks.InstallOptions{
+			Host: kind, ProfileDir: profile, BinaryPath: "/bin/memlane",
+			GatewayURL: "http://127.0.0.1:18174", KeyFile: "/tmp/k", Apply: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := os.WriteFile(traexHooks, []byte(`{"hooks":{"Stop":[{"_memlane_managed":"memlane-hook","hooks":[{"type":"command","command":"'/bin/memlane' hook traex Stop --gateway-url 'http://127.0.0.1:18174' --key-file '/tmp/k'","_memlane_managed":"memlane-hook"}]}]}}`), 0o600); err != nil {
+	if err := os.WriteFile(codexTOML, []byte("model = \"gpt-5.4\"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -112,6 +107,7 @@ func TestConnectionsNeedsHookTrustOverridesHistoricalReceiptAndCaches(t *testing
 		{"PostToolUseFailure", "modified", true},
 		{"Stop", "modified", true},
 		{"PreCompact", "modified", true},
+		{"SessionEnd", "trusted", true},
 	})
 	codexBin := writeFakeHookTrustCLI(t, filepath.Join(binDir, "codex"), codexRespFile, codexCountFile)
 
@@ -251,6 +247,7 @@ func TestConnectionsNeedsHookTrustOverridesHistoricalReceiptAndCaches(t *testing
 		{"PostToolUseFailure", "trusted", true},
 		{"Stop", "trusted", true},
 		{"PreCompact", "trusted", true},
+		{"SessionEnd", "trusted", true},
 	})
 	if err := os.WriteFile(codexTOML, []byte("model = \"gpt-5.4\"\n# trusted in CLI\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -859,7 +856,7 @@ func TestCustomHookBinaryInConnectionAndConflictDiagnostics(t *testing.T) {
 	selectedBinary := " "
 	server, err := gateway.NewServer(gateway.Config{
 		Store: store, Engine: eng, Projector: eng, ManagementToken: contractMgmtToken,
-		HookBinaryPath: binary, HookBinaryPathFn: func() string { return selectedBinary },
+		HookBinaryPath: binary, HookBinaryPathFn: func(_, _ string) string { return selectedBinary },
 		DiscoveryOptions: agents.DiscoveryOptions{
 			Home: home, Kinds: []string{agents.HostCodex}, Environ: func(string) string { return "" },
 			RuntimeOverrides: map[string]agents.HostOverride{agents.HostCodex: {Executable: codexBin, ProfileDir: profile}},
@@ -912,4 +909,99 @@ func TestCustomHookBinaryInConnectionAndConflictDiagnostics(t *testing.T) {
 	}
 	selectedBinary = ""
 	checkNeedsTrust()
+}
+
+func TestConnectionAndConflictDiagnosticsUseEachSyncedBinary(t *testing.T) {
+	ctx := context.Background()
+	home, cacheRoot := t.TempDir(), t.TempDir()
+	store, err := domain.OpenStore(filepath.Join(t.TempDir(), "memlane.sqlite3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	hostKinds := []string{agents.HostCodex, agents.HostTraeX}
+	binaries := []string{"/opt/cognee-codex-hook", "/opt/cognee-trae-hook"}
+	overrides := make(map[string]agents.HostOverride)
+	type expected struct{ own, other string }
+	commands := make(map[string]expected)
+	var synced []hooks.SyncedHookBinary
+	for i, kind := range hostKinds {
+		profile := filepath.Join(home, kind)
+		synced = append(synced, hooks.SyncedHookBinary{Host: kind, ConfigDir: profile, BinaryPath: binaries[i]})
+		paths, _ := agents.HookTrustConfigFiles(kind, profile)
+		path := paths[0]
+		args := " hook " + kind + " Stop --gateway-url http://localhost:18174 --key-file /tmp/k"
+		own, other := binaries[i]+args, binaries[1-i]+args
+		commands[kind] = expected{own, other}
+		writeHookStatusConfig(t, path, fmt.Sprintf(`{"hooks":{"Stop":[{"hooks":[
+			{"type":"command","command":%q},{"type":"command","command":%q}]}]}}`, own, other))
+		resp := filepath.Join(profile, "response.json")
+		raw, err := json.Marshal(map[string]any{"id": 2, "result": map[string]any{"hooks": []map[string]any{
+			{"key": path + ":stop:0:0", "command": own, "trustStatus": "untrusted"},
+			{"key": path + ":stop:0:1", "command": other, "trustStatus": "modified"},
+		}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(resp, append(raw, '\n'), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		bin := writeFakeHookTrustCLI(t, filepath.Join(home, "bin", kind), resp, "")
+		overrides[kind] = agents.HostOverride{Executable: bin, ProfileDir: profile}
+		if err := store.UpsertAgent(ctx, domain.Agent{ID: "agent-" + kind, Kind: kind, Name: kind, HostProfile: profile}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := hooks.RecordSyncedHookBinaries(cacheRoot, synced); err != nil {
+		t.Fatal(err)
+	}
+	eng := newContractMockEngine()
+	server, err := gateway.NewServer(gateway.Config{
+		Store: store, Engine: eng, Projector: eng, ManagementToken: contractMgmtToken,
+		HookBinaryPath: "/usr/local/bin/memlane",
+		HookBinaryPathFn: func(kind, profile string) string {
+			return hooks.ReadSyncedHookBinary(cacheRoot, kind, profile)
+		},
+		DiscoveryOptions: agents.DiscoveryOptions{
+			Home: home, Kinds: hostKinds, Environ: func(string) string { return "" }, RuntimeOverrides: overrides,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, body := doHTTPJSON(t, server, http.MethodGet, "/api/connections", "", mgmtHeaders())
+	if code != http.StatusOK {
+		t.Fatalf("connections HTTP %d: %+v", code, body)
+	}
+	rows := body["connections"].([]any)
+	if len(rows) != 2 {
+		t.Fatalf("expected two connections, got %+v", rows)
+	}
+	for _, raw := range rows {
+		row := raw.(map[string]any)
+		if row["status"] != "configured_pending_new_session" || row["needs_hook_trust"] != true ||
+			row["untrusted_hook_count"] != float64(1) || row["modified_hook_count"] != nil {
+			t.Errorf("only this host's own binary should require trust: %+v", row)
+		}
+	}
+	code, body = doHTTPJSON(t, server, http.MethodGet, "/api/agents/conflicts", "", mgmtHeaders())
+	if code != http.StatusOK {
+		t.Fatalf("conflicts HTTP %d: %+v", code, body)
+	}
+	for key, use := range map[string]func(expected) string{
+		"managed_legacy":        func(c expected) string { return c.own },
+		"third_party_conflicts": func(c expected) string { return c.other },
+	} {
+		findings, _ := body[key].([]any)
+		if len(findings) != 2 {
+			t.Errorf("expected two %s entries, got %+v", key, findings)
+		}
+		for _, raw := range findings {
+			finding := raw.(map[string]any)
+			kind, _ := finding["host_kind"].(string)
+			if finding["entry_name"] != use(commands[kind]) {
+				t.Errorf("incorrect %s entry for %s: %+v", key, kind, finding)
+			}
+		}
+	}
 }

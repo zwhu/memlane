@@ -779,3 +779,52 @@ func TestHookConflictsMatchExecutedTargets(t *testing.T) {
 		t.Fatalf("hooks after disable = %q, want %q", remaining, unrelated)
 	}
 }
+
+func TestHookConflictsHandleInterpreterOptionsAndHereDocuments(t *testing.T) {
+	profile := t.TempDir()
+	host := DetectedHost{Kind: HostCodex, ProfileDir: profile}
+	policy := ConflictPolicy{ConflictKeywords: []string{"cognee"}}
+	for _, tc := range []struct {
+		name, command string
+		blocked       bool
+	}{
+		{"node title", "node --title cognee-logger logger.js", false},
+		{"node heap limit and title", "node --max-old-space-size 4096 --title cognee-worker logger.js", false},
+		{"node title before real hook", "node --title logger /opt/cognee/hook.js", true},
+		{"node optional inspector flag", "node --inspect /opt/cognee/hook.js", true},
+		{"node short syntax check", "node -c /opt/cognee/hook.js cognee", false},
+		{"node long syntax check", "node --check /opt/cognee/hook.js", false},
+		{"JS preload", "tsx --preload cognee/loader logger.js", true},
+		{"non-node config", "bun run -c cognee-config logger.js", false},
+		{"python warning filter", "python3 -W cognee-warn logger.py", false},
+		{"python bundled warning filter", "python3 -BW cognee-warn logger.py", false},
+		{"python bundled warning filter before real hook", "python3 -uW ignore /opt/cognee/hook.py", true},
+		{"heredoc before data", "python3 /opt/cognee/hook.py <<EOF\n{\"event\":\"stop\"}\nEOF", true},
+		{"heredoc quoted delimiter and tabs", "python3 /opt/cognee/hook.py <<-'EOF'\n\tpayload\n\tEOF", true},
+		{"heredoc before pipe", "cat <<EOF | python3 /opt/cognee/hook.py\nhello\nEOF", true},
+		{"here string", "python3 /opt/cognee/hook.py <<< 'hello'", true},
+		{"after heredoc", "cat <<EOF\nhello\nEOF\npython3 /opt/cognee/hook.py", true},
+		{"after CRLF heredoc", "cat <<EOF\r\nhello\r\nEOF\r\npython3 /opt/cognee/hook.py", true},
+		{"heredoc data", "cat <<EOF\npython3 /opt/cognee/hook.py\nEOF", false},
+		{"grouped heredoc data", "(cat <<EOF)\nexternal-cognee\nEOF", false},
+		{"substitution heredoc data", "logger \"$(cat <<EOF)\"\nexternal-cognee\nEOF", false},
+		{"multiple heredocs", "cat <<E\\OF <<\"END\"\nexternal-cognee\nEOF\r\nexternal-cognee\nEND\nlogger ok", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := json.Marshal(map[string]any{"Stop": []map[string]string{{"type": "command", "command": tc.command}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			putFile(t, filepath.Join(profile, "hooks.json"), string(raw), 0o600)
+			report, err := ScanHostConflicts(host, policy)
+			if err != nil || report.Blocked != tc.blocked {
+				t.Fatalf("scan blocked=%t, want %t (err=%v): %q", report.Blocked, tc.blocked, err, tc.command)
+			}
+			if tc.blocked {
+				checkConflictCommands(t, report, []string{tc.command})
+			} else if report.UnrelatedCount != 1 {
+				t.Fatalf("expected one unrelated hook, got %+v", report)
+			}
+		})
+	}
+}

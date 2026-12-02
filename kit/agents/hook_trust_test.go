@@ -648,7 +648,7 @@ func TestClassifyHookCommand(t *testing.T) {
 	}{
 		{"native", current, false, HookCommandContext{}, HookCommandManagedCurrent},
 		{"quoted", `'/new'"'"'s path/Memlane' hook trae_ide PostToolUse --gateway-url 'http://127.0.0.1:1/' --key-file '/a key'`, false, HookCommandContext{HostKind: "trae-ide", Event: "PostToolUse"}, HookCommandManagedCurrent},
-		{"configured executable", "/opt/./memlane-beta hook traex Stop" + flags, false, HookCommandContext{BinaryPath: "/opt/bin/../memlane-beta"}, HookCommandManagedCurrent},
+		{"configured executable", "/opt/./memlane-beta hook traex Stop" + flags, false, HookCommandContext{BinaryPath: "/opt/memlane-beta"}, HookCommandManagedCurrent},
 		{"different executable", "/opt/other-tool hook traex Stop" + flags, false, HookCommandContext{BinaryPath: "/opt/memlane-beta"}, HookCommandOther},
 		{"snake case CLI event", `'/new'"'"'s path/Memlane' hook trae_ide post_tool_use --gateway-url 'http://127.0.0.1:1/' --key-file '/a key'`, false, HookCommandContext{Event: "postToolUse"}, HookCommandOther},
 		{"lowercase CLI event", "/bin/memlane hook codex stop" + flags, false, HookCommandContext{Event: "stop"}, HookCommandOther},
@@ -883,5 +883,109 @@ func TestCustomHookBinaryInTrustAndConflicts(t *testing.T) {
 	report, err := ScanHostConflicts(host, policy)
 	if err != nil || report.Blocked || report.UnrelatedCount != 1 || len(report.ManagedLegacy) != 1 || report.ManagedLegacy[0].EntryName != current {
 		t.Fatalf("expected custom managed hook and one unrelated command, got %+v, %v", report, err)
+	}
+}
+
+func TestConfiguredHookBinaryUsesFileIdentity(t *testing.T) {
+	root := t.TempDir()
+	binary := filepath.Join(root, "custom")
+	other := filepath.Join(root, "other", "custom")
+	putFile(t, binary, "first", 0o700)
+	putFile(t, other, "second", 0o700)
+	child := filepath.Join(root, "other", "child")
+	if err := os.Mkdir(child, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for name, target := range map[string]string{
+		"linked-dir": child,
+		"alias":      binary,
+		"dangling":   filepath.Join(root, "missing", "child"),
+	} {
+		if err := os.Symlink(target, filepath.Join(root, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		program, binary string
+		want            HookCommandKind
+	}{
+		{root + "/linked-dir/../custom", binary, HookCommandOther},
+		{root + "/missing/../missing-binary", root + "/missing-binary", HookCommandOther},
+		{root + "/dangling/../missing-binary", root + "/missing-binary", HookCommandOther},
+		{root + "/alias", binary, HookCommandManagedCurrent},
+		{root + "/linked-dir/future", child + "/future", HookCommandManagedCurrent},
+	} {
+		cmd := fmt.Sprintf("%q hook codex Stop --gateway-url http://localhost:18174 --key-file /tmp/k", tc.program)
+		if got := ClassifyHookCommand(cmd, false, HookCommandContext{BinaryPath: tc.binary}); got != tc.want {
+			t.Errorf("program %s against %s: got %v, want %v", tc.program, tc.binary, got, tc.want)
+		}
+	}
+}
+
+func TestHookTrustRejectsMismatchedFullCommandIdentity(t *testing.T) {
+	profile := t.TempDir()
+	path := filepath.Join(profile, "hooks.json")
+	const command = "/bin/memlane hook codex Stop --gateway-url http://localhost:18174 --key-file /tmp/k"
+	const different = "/bin/memlane hook codex Stop --gateway-url http://localhost:18175 --key-file /tmp/k"
+	putFile(t, path, fmt.Sprintf(`{"Stop":[{"hooks":[{"type":"command","command":%q}]}]}`, command), 0o600)
+	for _, tc := range []struct {
+		name     string
+		identity map[string]any
+		command  string
+	}{
+		{"changed command at same index", map[string]any{"key": path + ":stop:0:0"}, different},
+		{"different command at absent index", map[string]any{"key": path + ":stop:0:1"}, different},
+		{"matching command at absent index", map[string]any{"key": path + ":stop:0:1"}, command},
+		{"conflicting index", map[string]any{"key": path + ":stop:0:0", "handlerIndex": 1}, command},
+		{"conflicting event", map[string]any{"key": path + ":session_start:0:0"}, command},
+		{"conflicting path", map[string]any{"key": filepath.Join(profile, "other.json") + ":stop:0:0"}, command},
+		{"negative key index", map[string]any{"key": path + ":stop:0:-1"}, command},
+		{"negative explicit index", map[string]any{"groupIndex": -1, "handlerIndex": 0}, command},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.identity["sourcePath"], tc.identity["eventName"] = path, "stop"
+			tc.identity["command"], tc.identity["trustStatus"] = tc.command, "untrusted"
+			server := writeHookTrustResponse(t, []map[string]any{tc.identity})
+			report := ProbeHostHookTrust(context.Background(), HostCodex, server, profile, nil)
+			if !report.Evaluated || report.Source != "app_server" || report.TotalManaged != 0 || report.NeedsTrust() {
+				t.Fatalf("mismatched handler was counted: %+v", report)
+			}
+		})
+	}
+}
+
+func TestHookTrustResamplesAfterConcurrentHookSync(t *testing.T) {
+	profile := t.TempDir()
+	path := filepath.Join(profile, "hooks.json")
+	const old = "/bin/memlane hook codex Stop --gateway-url http://localhost:18174 --key-file /tmp/old"
+	const updated = "/bin/memlane hook codex Stop --gateway-url http://localhost:18174 --key-file /tmp/new"
+	hookJSON := func(command string) string {
+		return fmt.Sprintf(`{"Stop":[{"hooks":[{"type":"command","command":%q}]}]}`, command)
+	}
+	putFile(t, path, hookJSON(old), 0o600)
+	staged := filepath.Join(profile, "next-hooks.json")
+	putFile(t, staged, hookJSON(updated), 0o600)
+	response := fmt.Sprintf(`{"id":2,"result":{"hooks":[
+		{"key":%q,"command":%q,"trustStatus":"trusted"},
+		{"key":%q,"command":%q,"trustStatus":"untrusted"}
+	]}}`, path+":stop:0:0", updated, path+":stop:0:1", old)
+	response = strings.ReplaceAll(response, "\n", "")
+	respPath := filepath.Join(profile, "rpc.json")
+	putFile(t, respPath, response+"\n", 0o600)
+	server := writeFakeAppServerScript(t, t.TempDir(), "codex", fmt.Sprintf(`
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) printf '%%s\n' '{"id":1,"result":{}}' ;;
+    *'"method":"hooks/list"'*)
+      /bin/mv %q %q || exit 1
+      /bin/cat %q
+      ;;
+  esac
+done
+`, staged, path, respPath))
+	report := ProbeHostHookTrust(context.Background(), HostCodex, server, profile, nil)
+	if !report.Evaluated || report.Source != "app_server" || report.TotalManaged != 1 ||
+		report.TrustedCount != 1 || report.NeedsTrust() || report.Entries[0].Command != updated {
+		t.Fatalf("expected only the newly synced trusted hook, got %+v", report)
 	}
 }

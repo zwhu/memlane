@@ -32,6 +32,8 @@ const (
 
 func CanonicalHost(host string) string {
 	switch host = strings.ReplaceAll(strings.ToLower(strings.TrimSpace(host)), "_", "-"); host {
+	case "trae-cli":
+		return HostTraeX
 	case HostTraeIDE, HostTraeX, HostCodex, HostAntigravity, HostPi:
 		return host
 	}

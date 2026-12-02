@@ -122,9 +122,9 @@ func appendFindings(out []conflictFinding, source []agents.ConflictFinding) []co
 	return out
 }
 
-func (s *Server) hookBinaryPath() string {
+func (s *Server) hookBinaryPath(hostKind, profileDir string) string {
 	if s.cfg.HookBinaryPathFn != nil {
-		if path := strings.TrimSpace(s.cfg.HookBinaryPathFn()); path != "" {
+		if path := strings.TrimSpace(s.cfg.HookBinaryPathFn(hostKind, profileDir)); path != "" {
 			return path
 		}
 	}
@@ -148,11 +148,11 @@ func (s *Server) agentConflicts(w http.ResponseWriter, r *http.Request) {
 	}
 	managed, thirdParty := []conflictFinding{}, []conflictFinding{}
 	total, blocked := 0, false
-	policy := *s.cfg.ConflictPolicy
-	if policy.HookBinaryPath == "" {
-		policy.HookBinaryPath = s.hookBinaryPath()
-	}
 	for _, host := range agents.DetectHosts(opts) {
+		policy := *s.cfg.ConflictPolicy
+		if path := s.hookBinaryPath(host.Kind, host.ProfileDir); path != "" {
+			policy.HookBinaryPath = path
+		}
 		report, err := agents.ScanHostConflicts(host, policy)
 		if err != nil {
 			writeError(w, 500, "conflict_scan_failed", "host configuration could not be scanned")
@@ -582,7 +582,6 @@ func (s *Server) listConnections(w http.ResponseWriter, r *http.Request) {
 	}
 	checkedAt := float64(time.Now().UnixMilli()) / 1000
 	force := r.URL.Query().Get("force") == "1"
-	binaryPath := s.hookBinaryPath()
 	out := make([]connectionView, 0, len(hosts)+len(registered))
 	seen := map[string]bool{}
 	for _, a := range registered {
@@ -605,6 +604,7 @@ func (s *Server) listConnections(w http.ResponseWriter, r *http.Request) {
 		stats := mergeCaptureStats(a, inboxByAgent, receiptByUser)
 		row.NewSessions = stats.newSessions
 		if isCaptureManagedHostKind(a.Kind) && row.Detected {
+			binaryPath := s.hookBinaryPath(a.Kind, row.Profile)
 			hookStatus := inspectManagedHookStatus(a.Kind, row.Profile, binaryPath)
 			row.NeedsHookRepair = hookStatus.needsRepair
 			var trustReport agents.HostHookTrustReport

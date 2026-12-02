@@ -219,6 +219,11 @@ func (e *Engine) ToolGraphBatch(ctx context.Context, req engine.ToolGraphBatchRe
 			return out, err
 		}
 		defer unlock()
+		if req.BeforeStart != nil {
+			if err := req.BeforeStart(ctx); err != nil {
+				return out, err
+			}
+		}
 		_, err = e.runToolGraphBatch(ctx, req, toolGraphLanguage(model, req.OutputLanguage), &out, false)
 		return out, err
 	case "cleanup":

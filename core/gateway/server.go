@@ -51,7 +51,7 @@ type Config struct {
 	DiscoveryOptions        agents.DiscoveryOptions
 	ConflictPolicy          *agents.ConflictPolicy
 	HookBinaryPath          string
-	HookBinaryPathFn        func() string
+	HookBinaryPathFn        func(hostKind, profileDir string) string
 	DaemonStatus            func(context.Context) map[string]any
 	CursorSecret            []byte
 	ProbeRuntime            map[string]any

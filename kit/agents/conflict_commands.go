@@ -22,7 +22,8 @@ const maxCommandNesting = 32
 
 func shellCommandMatches(command string, matches func(string) bool, depth int) bool {
 	scan := conflictShellScanner{input: command, matches: matches}
-	found, valid := scan.commands(depth, false)
+	var hereDocs []conflictHereDoc
+	found, valid := scan.commands(depth, false, &hereDocs)
 	return valid && found
 }
 
@@ -34,7 +35,12 @@ type conflictShellScanner struct {
 	offset  int
 }
 
-func (s *conflictShellScanner) commands(depth int, inParens bool) (found, valid bool) {
+type conflictHereDoc struct {
+	delimiter string
+	stripTabs bool
+}
+
+func (s *conflictShellScanner) commands(depth int, inParens bool, hereDocs *[]conflictHereDoc) (found, valid bool) {
 	if depth > maxCommandNesting {
 		return false, false
 	}
@@ -81,10 +87,12 @@ func (s *conflictShellScanner) commands(depth int, inParens bool) (found, valid 
 		case ch == '$' && strings.HasPrefix(s.input[s.offset:], "("):
 			arithmetic := strings.HasPrefix(s.input[s.offset:], "((")
 			s.offset++
-			matched, ok := s.commands(depth+1, true)
+			var substitutionDocs []conflictHereDoc
+			matched, ok := s.commands(depth+1, true, &substitutionDocs)
 			if !ok {
 				return false, false
 			}
+			*hereDocs = append(*hereDocs, substitutionDocs...)
 			found = found || !arithmetic && matched
 			wordStarted = true
 			word.WriteByte(0)
@@ -101,7 +109,7 @@ func (s *conflictShellScanner) commands(depth int, inParens bool) (found, valid 
 		case ch == '\'' || ch == '"':
 			wordStarted = true
 			quote = ch
-		case ch == ' ' || ch == '\t':
+		case ch == ' ' || ch == '\t' || ch == '\r' && strings.HasPrefix(s.input[s.offset:], "\n"):
 			flushWord()
 		case ch == '#' && !wordStarted:
 			if end := strings.IndexByte(s.input[s.offset:], '\n'); end >= 0 {
@@ -111,7 +119,7 @@ func (s *conflictShellScanner) commands(depth int, inParens bool) (found, valid 
 			}
 		case ch == '(':
 			flushCommand()
-			matched, ok := s.commands(depth+1, true)
+			matched, ok := s.commands(depth+1, true, hereDocs)
 			if !ok {
 				return false, false
 			}
@@ -128,8 +136,22 @@ func (s *conflictShellScanner) commands(depth int, inParens bool) (found, valid 
 			flushWord()
 			next := s.input[s.offset:]
 			if ch == '<' && strings.HasPrefix(next, "<") {
-				// A here-document body is data. Leave unsupported syntax opaque.
-				return false, false
+				if strings.HasPrefix(next, "<<") {
+					s.offset += 2
+					redirect = true
+					continue
+				}
+				s.offset++
+				stripTabs := strings.HasPrefix(next, "<-")
+				if stripTabs {
+					s.offset++
+				}
+				delimiter, ok := s.hereDocDelimiter()
+				if !ok {
+					return false, false
+				}
+				*hereDocs = append(*hereDocs, conflictHereDoc{delimiter, stripTabs})
+				continue
 			}
 			if len(next) > 0 && strings.ContainsRune(">&|", rune(next[0])) {
 				s.offset++
@@ -138,13 +160,77 @@ func (s *conflictShellScanner) commands(depth int, inParens bool) (found, valid 
 		case strings.ContainsRune(";&|\n", rune(ch)):
 			flushCommand()
 			redirect = false
+			if ch == '\n' {
+				for _, doc := range *hereDocs {
+					if !s.skipHereDoc(doc) {
+						return false, false
+					}
+				}
+				*hereDocs = (*hereDocs)[:0]
+			}
 		default:
 			wordStarted = true
 			word.WriteByte(ch)
 		}
 	}
 	flushCommand()
-	return found, quote == 0 && !inParens
+	return found, quote == 0 && !inParens && len(*hereDocs) == 0
+}
+
+// A here-document delimiter undergoes quote removal, without expansions.
+func (s *conflictShellScanner) hereDocDelimiter() (string, bool) {
+	for s.offset < len(s.input) && strings.ContainsRune(" \t", rune(s.input[s.offset])) {
+		s.offset++
+	}
+	start := s.offset
+	var delimiter strings.Builder
+	var quote byte
+	for s.offset < len(s.input) {
+		ch := s.input[s.offset]
+		if quote == 0 && (strings.ContainsRune(" \t\n;&|<>()", rune(ch)) || strings.HasPrefix(s.input[s.offset:], "\r\n")) {
+			break
+		}
+		s.offset++
+		switch {
+		case quote != 0 && ch == quote:
+			quote = 0
+		case quote == 0 && (ch == '\'' || ch == '"'):
+			quote = ch
+		case quote != '\'' && ch == '\\':
+			if s.offset == len(s.input) {
+				return "", false
+			}
+			next := s.input[s.offset]
+			if quote == '"' && !strings.ContainsRune("\\\"$`\n", rune(next)) {
+				delimiter.WriteByte(ch)
+				continue
+			}
+			s.offset++
+			if next != '\n' {
+				delimiter.WriteByte(next)
+			}
+		default:
+			delimiter.WriteByte(ch)
+		}
+	}
+	return delimiter.String(), quote == 0 && s.offset > start
+}
+
+func (s *conflictShellScanner) skipHereDoc(doc conflictHereDoc) bool {
+	for s.offset < len(s.input) {
+		line, rest, newline := strings.Cut(s.input[s.offset:], "\n")
+		s.offset = len(s.input) - len(rest)
+		if doc.stripTabs {
+			line = strings.TrimLeft(line, "\t")
+		}
+		if strings.TrimSuffix(line, "\r") == doc.delimiter {
+			return true
+		}
+		if !newline {
+			break
+		}
+	}
+	return false
 }
 
 func (s *conflictShellScanner) backtickBody() (string, bool) {
@@ -311,6 +397,12 @@ func matchPythonTarget(args []string, matches func(string) bool) bool {
 		if args[0] == "--" {
 			return matchFirstTarget(args[1:], matches)
 		}
+		// CPython accepts a run of short flags before a value-taking flag.
+		if flag := args[0]; !strings.HasPrefix(flag, "--") {
+			if i := strings.IndexAny(flag[1:], "cmWX"); i > 0 {
+				args = append([]string{"-" + flag[i+1:]}, args[1:]...)
+			}
+		}
 		var opt commandOption
 		opt, args = takeCommandOption(args, []string{"-c", "-m", "-W", "-X", "--check-hash-based-pycs"})
 		switch opt.name {
@@ -323,26 +415,49 @@ func matchPythonTarget(args []string, matches func(string) bool) bool {
 	return matchFirstTarget(args, matches)
 }
 
+var jsValueOptions = []string{
+	"--title", "-C", "--conditions", "-r", "--require", "--import", "--loader", "--experimental-loader",
+	"-e", "--eval", "-p", "--print", "--env-file", "--env-file-if-exists", "--max-old-space-size",
+	"--max-semi-space-size", "--max-http-header-size", "--redirect-warnings", "--icu-data-dir", "--input-type",
+	"--heapsnapshot-signal", "--heapsnapshot-near-heap-limit", "--diagnostic-dir", "--report-directory",
+	"--report-dir", "--report-filename", "--report-signal", "--cpu-prof-dir", "--cpu-prof-name",
+	"--cpu-prof-interval", "--heap-prof-dir", "--heap-prof-name", "--heap-prof-interval",
+	"--trace-event-categories", "--trace-event-file-pattern", "--trace-require-module", "--openssl-config",
+	"--tls-cipher-list", "--tls-keylog", "--watch-path", "--disable-warning", "--disable-proto",
+	"--dns-result-order", "--unhandled-rejections", "--v8-pool-size", "--stack-size", "--inspect-publish-uid",
+	"--localstorage-file", "--experimental-default-type", "--experimental-config-file", "--experimental-sea-config",
+	"--experimental-test-isolation", "--test-name-pattern", "--test-reporter", "--test-reporter-destination",
+	"--test-shard", "--test-timeout", "--test-concurrency", "--test-skip-pattern", "--secure-heap",
+	"--secure-heap-min", "--snapshot-blob", "--build-snapshot-config", "--run", "--config", "--project",
+	"--tsconfig", "--preload", "--cwd", "--import-map", "--lock", "--ext", "--cert", "--location", "--seed", "--v8-flags",
+}
+
 func matchJSTarget(program string, args []string, matches func(string) bool) bool {
+	valueOptions := jsValueOptions
+	if program != "node" {
+		valueOptions = append(slices.Clone(valueOptions), "-c")
+	}
+	mayHaveRun := program == "bun" || program == "deno"
 	for {
-		options, rest := commandOptions(args, "-r", "--require", "--import", "--loader", "--experimental-loader",
-			"-e", "--eval", "-p", "--print", "--conditions", "--env-file", "--config", "-c", "--project")
-		eval := false
+		options, rest := commandOptions(args, valueOptions...)
+		skipScript := false
 		for _, opt := range options {
 			switch opt.name {
-			case "-r", "--require", "--import", "--loader", "--experimental-loader":
+			case "-r", "--require", "--import", "--loader", "--experimental-loader", "--preload":
 				if matches(opt.value) {
 					return true
 				}
 			case "-e", "--eval", "-p", "--print":
-				eval = true
+				skipScript = true
+			case "-c", "--check":
+				skipScript = skipScript || program == "node"
 			}
 		}
-		if eval {
+		if skipScript {
 			return false
 		}
-		if (program == "bun" || program == "deno") && len(rest) > 0 && rest[0] == "run" {
-			args, program = rest[1:], ""
+		if mayHaveRun && len(rest) > 0 && rest[0] == "run" {
+			args, mayHaveRun = rest[1:], false
 			continue
 		}
 		return matchFirstTarget(rest, matches)

@@ -72,7 +72,7 @@ type toolGraphGuardHarness struct {
 	model  *toolGraphGuardCompleter
 }
 
-func newToolGraphGuardHarness(t *testing.T) toolGraphGuardHarness {
+func newToolGraphGuardHarness(t *testing.T, configure ...func(*gateway.Config)) toolGraphGuardHarness {
 	t.Helper()
 	ctx := t.Context()
 	dir := t.TempDir()
@@ -93,10 +93,14 @@ func newToolGraphGuardHarness(t *testing.T) toolGraphGuardHarness {
 	}, "")
 	require(t, err)
 	require(t, store.SetActiveGeneration(ctx, profile.ProfileID, profile.Revision))
-	server, err := gateway.NewServer(gateway.Config{
+	cfg := gateway.Config{
 		Store: store, Engine: eng, Models: eng, Projector: eng, SessionExtractFallback: time.Hour,
 		ManagementToken: nativeTestManagement, AgentTokens: map[string]string{toolGraphTestAgent: toolGraphTestToken},
-	})
+	}
+	for _, option := range configure {
+		option(&cfg)
+	}
+	server, err := gateway.NewServer(cfg)
 	require(t, err)
 	t.Cleanup(func() { require(t, server.Shutdown(context.Background())) })
 	require(t, server.ApplyActiveGeneration(ctx))
@@ -528,4 +532,136 @@ func TestNativeToolGraphGuardAllowsReviewedManualGraphWhileDisabled(t *testing.T
 	require(t, err)
 	nativeHandlerRequest(t, handler, "PUT", "/api/tool-graph/settings", `{"enabled":false}`, 200)
 	runNativeReviewedToolGraphJob(t, handler, "reviewed-while-disabled", 1)
+}
+
+type toolGraphBatchObserver struct {
+	*native.Engine
+	running chan<- engine.ToolGraphBatchRequest
+}
+
+func (e *toolGraphBatchObserver) ToolGraphBatch(ctx context.Context, req engine.ToolGraphBatchRequest) (engine.ToolGraphBatchResult, error) {
+	if req.Action == "run" {
+		e.running <- req
+	}
+	return e.Engine.ToolGraphBatch(ctx, req)
+}
+
+func TestNativeToolGraphGuardRevokesLegacyDocumentWhileWaitingForDatasetLock(t *testing.T) {
+	batchStarted := make(chan engine.ToolGraphBatchRequest, 1)
+	h := newToolGraphGuardHarness(t, func(cfg *gateway.Config) {
+		cfg.Engine = &toolGraphBatchObserver{Engine: cfg.Engine.(*native.Engine), running: batchStarted}
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	const project, session, trace, body = "automatic-lock", "session", "TRACE_WAITING_GRAPH", "Legacy document body"
+	h.project(t, project)
+	traceKey := h.capture(t, project, session, trace, true)
+	traceID := h.rawTrace(t, traceKey, trace)
+	item, err := h.store.EnqueueInboxItem(ctx, domain.CaptureInboxItem{
+		ProjectID: project, DatasetID: project, SessionID: session, AgentID: toolGraphTestAgent,
+		MessageID: "legacy-document", Kind: "document", PayloadJSON: `{"content":"Legacy document body","extract_mode":"tool_graph"}`,
+	})
+	require(t, err)
+	held, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	defer unblock()
+	holderDone := make(chan error, 1)
+	holderStopped := errors.New("test lock holder released")
+	go func() {
+		_, err := h.engine.Extract(ctx, engine.ExtractRequest{
+			Scope: engine.Scope{DatasetID: project}, Mode: engine.ExtractModeConflictReview, AttemptID: "lock-holder",
+			OnEnginePhase: func(phase string) error {
+				if phase == "engine_started" {
+					close(held)
+					<-release
+					return holderStopped
+				}
+				return nil
+			},
+		})
+		holderDone <- err
+	}()
+	select {
+	case <-held:
+	case err := <-holderDone:
+		t.Fatalf("cannot hold native dataset lock: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	inboxDone := make(chan error, 1)
+	go func() {
+		worked, err := h.server.Inbox().ProcessOnce(ctx)
+		if !worked {
+			err = errors.Join(err, errors.New("worker did not settle the legacy document"))
+		}
+		inboxDone <- err
+	}()
+	var dispatched engine.ToolGraphBatchRequest
+	select {
+	case dispatched = <-batchStarted:
+	case err := <-inboxDone:
+		t.Fatalf("inbox completed before dispatching a batch: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	job, err := h.store.GetToolGraphJob(ctx, "control", dispatched.OperationID)
+	require(t, err)
+	if job.Status != "running" || !strings.Contains(job.PayloadJSON, dispatched.Batch.DocumentID) {
+		t.Fatalf("batch intent was not persisted: %+v", job)
+	}
+	h.setting(t, "", "false")
+	unblock()
+	await := func(done <-chan error) error {
+		t.Helper()
+		select {
+		case err := <-done:
+			return err
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+			return nil
+		}
+	}
+	if err := await(holderDone); !errors.Is(err, holderStopped) {
+		t.Fatalf("lock holder finished with %v", err)
+	}
+	require(t, await(inboxDone))
+	job, err = h.store.GetToolGraphJob(ctx, "control", dispatched.OperationID)
+	require(t, err)
+	var journal struct {
+		CurrentBatch  *engine.ToolGraphBatchRequest `json:"current_batch"`
+		BatchReceipts []struct {
+			Result engine.ToolGraphBatchResult `json:"result"`
+		} `json:"batch_receipts"`
+	}
+	require(t, json.Unmarshal([]byte(job.PayloadJSON), &journal))
+	if job.Status != "cancelled" || job.ErrorCode != "" || journal.CurrentBatch != nil ||
+		len(journal.BatchReceipts) != 1 || journal.BatchReceipts[0].Result.Outcome != "absent" {
+		t.Fatalf("revoked batch did not settle: %+v", job)
+	}
+	var state string
+	var attempts int
+	require(t, h.raw.QueryRowContext(ctx, `SELECT tool_graph_state FROM raw_entries WHERE id=?`, traceID).Scan(&state))
+	require(t, h.raw.QueryRowContext(ctx, `SELECT count(*) FROM extract_attempts WHERE mode='tool_graph'`).Scan(&attempts))
+	if state != native.ToolGraphStatePending || attempts != 0 || len(h.model.requests) != 0 {
+		t.Fatalf("unissued batch touched native state: trace=%s attempts=%d model requests=%d", state, attempts, len(h.model.requests))
+	}
+	saved, err := h.store.GetInboxItem(ctx, item.ID)
+	require(t, err)
+	docID, err := h.store.CaptureDocumentID(ctx, item.ID)
+	require(t, err)
+	doc, err := h.engine.GetItem(ctx, engine.Scope{DatasetID: project}, docID)
+	require(t, err)
+	catalog, err := h.store.ListCatalogDocs(ctx, project, "knowledge", 10)
+	require(t, err)
+	if saved.Status != "succeeded" || doc.Content != body || !slices.ContainsFunc(catalog, func(doc domain.CatalogDoc) bool {
+		return doc.DocID == docID
+	}) {
+		t.Fatalf("legacy document delivery: status=%s content=%q catalog=%+v", saved.Status, doc.Content, catalog)
+	}
+	cleanup, err := h.store.ToolGraphCleanupPending(ctx, project)
+	require(t, err)
+	if cleanup {
+		t.Fatal("cancelled batch still blocks ordinary extraction")
+	}
 }
