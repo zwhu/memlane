@@ -286,6 +286,24 @@ func AsCodeIndexer(e MemoryEngine) (CodeIndexer, bool) {
 	return indexer, ok
 }
 
+type CodePathRevoker interface {
+	RevokeCodePaths(ctx context.Context, datasetID string, excludedPaths []string) error
+}
+
+func AsCodePathRevoker(e MemoryEngine) (CodePathRevoker, bool) {
+	revoker, ok := e.(CodePathRevoker)
+	return revoker, ok
+}
+
+type CodeDatasetProvisioner interface {
+	EnsureCodeDatasetID(ctx context.Context, id, name string) (DatasetRecord, error)
+}
+
+func AsCodeDatasetProvisioner(e MemoryEngine) (CodeDatasetProvisioner, bool) {
+	provisioner, ok := e.(CodeDatasetProvisioner)
+	return provisioner, ok
+}
+
 type CodeActivitySnapshot struct {
 	CodeDatasetID    string `json:"code_dataset_id"`
 	DatasetCreatedAt string `json:"dataset_created_at"`

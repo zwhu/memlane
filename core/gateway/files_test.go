@@ -531,3 +531,55 @@ func TestProjectFilesUnicodeChildBinding(t *testing.T) {
 	}
 	manage(t, s, "POST", "/api/projects/p/files/sync", "", http.StatusOK)
 }
+
+func TestProjectFilesPreservesMissingChildBoundary(t *testing.T) {
+	stub := &projectFilesStub{MemoryEngine: newFakeEngine()}
+	s, store, _ := testServer(t, func(c *Config) { c.Engine = stub })
+	ctx := t.Context()
+	parent, err := store.GetProject(ctx, "p")
+	must(t, err)
+	root := parent.Aliases[0]
+	child := filepath.Join(root, "nested")
+	must(t, os.Mkdir(child, 0700))
+	canonicalChild, err := filepath.EvalSymlinks(child)
+	must(t, err)
+	project := domain.Project{ID: "child", Name: "Child", Aliases: []string{child}}
+	must(t, store.UpsertProject(ctx, project))
+	must(t, os.Rename(child, filepath.Join(t.TempDir(), "moved")))
+	replacement := filepath.Join(filepath.Dir(canonicalChild), "other-child")
+
+	t.Run("missing path remains excluded", func(t *testing.T) {
+		s.registryMu.Lock()
+		boundaries, err := s.excludedChildProjectPaths(ctx, parent.ID, root)
+		s.registryMu.Unlock()
+		must(t, err)
+		if len(boundaries) != 1 || boundaries[0].path != canonicalChild || boundaries[0].info != nil {
+			t.Fatalf("missing child boundary = %+v", boundaries)
+		}
+	})
+	t.Run("missing paths compare by path", func(t *testing.T) {
+		initial := []excludedBoundary{{path: canonicalChild}}
+		if !sameExcludedBoundaries(initial, []excludedBoundary{{path: canonicalChild}}) {
+			t.Error("identical missing boundaries differ")
+		}
+		if sameExcludedBoundaries(initial, []excludedBoundary{{path: replacement}}) {
+			t.Error("different missing boundaries compare equal")
+		}
+	})
+	t.Run("binding changes while both paths are missing", func(t *testing.T) {
+		checked := make(chan error, 1)
+		stub.sync = func(ctx context.Context, req engine.FileSyncRequest) (engine.FileSyncResult, error) {
+			project.Aliases = []string{replacement}
+			if err := store.UpsertProject(ctx, project); err != nil {
+				return engine.FileSyncResult{}, err
+			}
+			err := req.VerifyBinding(ctx)
+			checked <- err
+			return engine.FileSyncResult{OK: err == nil}, err
+		}
+		manage(t, s, "POST", "/api/projects/p/files/sync", "", http.StatusConflict)
+		if err := awaitFileRoute(t, checked); !errors.Is(err, engine.ErrConflict) {
+			t.Fatal(err)
+		}
+	})
+}

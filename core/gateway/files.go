@@ -73,6 +73,69 @@ type excludedBoundary struct {
 	info os.FileInfo
 }
 
+func resolveBoundaryPath(raw string) (path string, info os.FileInfo, ok bool) {
+	trimmed := strings.TrimSpace(raw)
+	if !filepath.IsAbs(trimmed) {
+		return "", nil, false
+	}
+	clean := filepath.Clean(trimmed)
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		if info, err := os.Stat(resolved); err == nil {
+			if !info.IsDir() {
+				return "", nil, false
+			}
+			return filepath.Clean(resolved), info, true
+		}
+	}
+	// The alias may be temporarily unavailable. Resolve its nearest existing
+	// ancestor so the missing suffix still uses the ancestor's canonical path.
+	for child := clean; ; {
+		parent := filepath.Dir(child)
+		if parent == child {
+			break
+		}
+		if resolved, err := filepath.EvalSymlinks(parent); err == nil {
+			if info, err := os.Stat(resolved); err == nil && info.IsDir() {
+				suffix, err := filepath.Rel(parent, clean)
+				if err == nil {
+					return filepath.Join(resolved, suffix), nil, true
+				}
+			}
+		}
+		child = parent
+	}
+	return canonicalSystemPrefix(clean), nil, true
+}
+
+func boundaryPathsForAliases(aliases []string) []string {
+	var paths []string
+	for _, raw := range aliases {
+		trimmed := strings.TrimSpace(raw)
+		if !filepath.IsAbs(trimmed) {
+			continue
+		}
+		clean := filepath.Clean(trimmed)
+		paths = append(paths, clean, canonicalSystemPrefix(clean))
+		if resolved, _, ok := resolveBoundaryPath(clean); ok {
+			paths = append(paths, resolved)
+		}
+	}
+	slices.Sort(paths)
+	return slices.Compact(paths)
+}
+
+func isLexicalChildBoundary(root, path string) bool {
+	descendant := func(base string) bool {
+		rel, err := filepath.Rel(base, path)
+		return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	}
+	if descendant(root) || descendant(canonicalSystemPrefix(root)) {
+		return true
+	}
+	unprefixed, ok := strings.CutPrefix(root, "/private")
+	return ok && canonicalSystemPrefix(unprefixed) == root && descendant(unprefixed)
+}
+
 // excludedChildProjectPaths runs under registryMu.
 func (s *Server) excludedChildProjectPaths(ctx context.Context, projectID, canonicalRoot string) ([]excludedBoundary, error) {
 	rootInfo, err := os.Stat(canonicalRoot)
@@ -89,23 +152,47 @@ func (s *Server) excludedChildProjectPaths(ctx context.Context, projectID, canon
 			continue
 		}
 		for _, alias := range other.Aliases {
-			path, err := filepath.EvalSymlinks(strings.TrimSpace(alias))
-			if err != nil {
-				continue
-			}
-			info, ok := isDescendantDir(rootInfo, path)
+			path, info, ok := resolveBoundaryPath(alias)
 			if !ok {
 				continue
 			}
-			i := slices.IndexFunc(excluded, func(b excludedBoundary) bool { return os.SameFile(b.info, info) })
+			if info == nil {
+				if isLexicalChildBoundary(canonicalRoot, path) && !slices.ContainsFunc(excluded, func(b excludedBoundary) bool {
+					return b.path == path
+				}) {
+					excluded = append(excluded, excludedBoundary{path: path})
+				}
+				continue
+			}
+			descInfo, ok := isDescendantDir(rootInfo, path)
+			if !ok {
+				continue
+			}
+			i := slices.IndexFunc(excluded, func(b excludedBoundary) bool {
+				if b.info == nil {
+					return b.path == path
+				}
+				return os.SameFile(b.info, descInfo)
+			})
 			if i < 0 {
-				excluded = append(excluded, excludedBoundary{path, info})
-			} else if path < excluded[i].path {
-				excluded[i].path = path
+				excluded = append(excluded, excludedBoundary{path: path, info: descInfo})
+			} else {
+				b := &excluded[i]
+				b.info = descInfo
+				if len(path) < len(b.path) || len(path) == len(b.path) && path < b.path {
+					b.path = path
+				}
 			}
 		}
 	}
 	return excluded, nil
+}
+
+func sameExcludedBoundary(x, y excludedBoundary) bool {
+	if x.info != nil && y.info != nil {
+		return os.SameFile(x.info, y.info)
+	}
+	return x.info == nil && y.info == nil && x.path == y.path
 }
 
 func sameExcludedBoundaries(a, b []excludedBoundary) bool {
@@ -113,7 +200,7 @@ func sameExcludedBoundaries(a, b []excludedBoundary) bool {
 		return false
 	}
 	for _, boundary := range a {
-		if !slices.ContainsFunc(b, func(other excludedBoundary) bool { return os.SameFile(boundary.info, other.info) }) {
+		if !slices.ContainsFunc(b, func(other excludedBoundary) bool { return sameExcludedBoundary(boundary, other) }) {
 			return false
 		}
 	}

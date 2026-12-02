@@ -283,7 +283,7 @@ func toolGraphNodeSets(bodies []RawEntryRow, extra []string) []string {
 	sets = append(sets, extra...)
 	trimmed := sets[:0]
 	for _, set := range sets {
-		if set = strings.TrimSpace(set); set != "" {
+		if set = strings.TrimSpace(set); set != "" && !strings.EqualFold(set, "uncategorized") {
 			trimmed = append(trimmed, set)
 		}
 	}

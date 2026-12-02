@@ -848,11 +848,21 @@ func (e *Engine) validateGraph(ctx context.Context, ds string, g graphOutput, le
 }
 
 func storeGraph(ctx context.Context, tx *sql.Tx, ds, id, hash, date string, g graphOutput, lessonIndex int) error {
+	usedByAnyEdge := map[[2]string]bool{}
+	usedByLesson := map[[2]string]bool{}
+	for _, edge := range g.Edges {
+		src, dst := entityKey(edge.SrcName, edge.SrcType), entityKey(edge.DstName, edge.DstType)
+		usedByAnyEdge[src], usedByAnyEdge[dst] = true, true
+		if edge.LessonIndex == lessonIndex {
+			usedByLesson[src], usedByLesson[dst] = true, true
+		}
+	}
+
 	entities := make([]EntityInput, 0, len(g.Entities))
 	indices := map[[2]string]int{}
 	for _, entity := range g.Entities {
 		key := entityKey(entity.Name, entity.Type)
-		if _, ok := indices[key]; ok {
+		if _, ok := indices[key]; ok || (!usedByLesson[key] && (usedByAnyEdge[key] || lessonIndex != 0)) {
 			continue
 		}
 		indices[key] = len(entities)
@@ -886,6 +896,9 @@ func storeGraph(ctx context.Context, tx *sql.Tx, ds, id, hash, date string, g gr
 			return err
 		}
 		edges = append(edges, EdgeInput{Source: src, Target: dst, Relationship: edge.Rel, FactText: edge.Fact, SourceDate: date})
+	}
+	if len(entities) == 0 && len(edges) == 0 {
+		return nil
 	}
 	return UpsertEntitiesAndEdgesTx(ctx, tx, ds, id, hash, entities, edges)
 }

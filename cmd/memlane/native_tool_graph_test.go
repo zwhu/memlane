@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -26,30 +27,35 @@ const (
 	toolGraphTestDataset = "tool-graph-dataset"
 )
 
-type nativeToolGraphCompleter struct{}
+type nativeToolGraphCompleter struct {
+	emptyGraph bool
+}
 
 func (nativeToolGraphCompleter) Probe(context.Context, engine.ProbeRequest) (engine.ProbeResult, error) {
 	return engine.ProbeResult{Status: "passed"}, nil
 }
 
-func (nativeToolGraphCompleter) Complete(_ context.Context, req native.CompletionRequest) (native.CompletionResponse, error) {
+func (c nativeToolGraphCompleter) Complete(_ context.Context, req native.CompletionRequest) (native.CompletionResponse, error) {
 	if req.SchemaName == "ConflictReview" {
 		return native.CompletionResponse{Content: `{"reviewed_entity_ids":[],"supersessions":[]}`, ModelDigest: req.ExpectedModelDigest}, nil
 	}
 	if req.SchemaName != "GraphExtraction" || !strings.Contains(req.Messages[1].Content, "storage.go") {
 		return native.CompletionResponse{}, fmt.Errorf("unexpected ToolGraph model input: %s", req.SchemaName)
 	}
+	if c.emptyGraph {
+		return native.CompletionResponse{Content: `{"entities":[],"edges":[]}`, ModelDigest: req.ExpectedModelDigest}, nil
+	}
 	return (nativeFileTestCompleter{}).Complete(context.Background(), req)
 }
 
-func newNativeToolGraphServer(t *testing.T) (*gateway.Server, *domain.Store, *native.Engine) {
+func newNativeToolGraphServer(t *testing.T, completer nativeToolGraphCompleter) (*gateway.Server, *domain.Store, *native.Engine) {
 	t.Helper()
 	ctx := t.Context()
 	dir := t.TempDir()
 	store, err := domain.OpenStore(filepath.Join(dir, "memlane.sqlite3"))
 	require(t, err)
 	t.Cleanup(func() { require(t, store.Close()) })
-	eng, err := native.Open(ctx, native.Config{DBPath: filepath.Join(dir, "memory.sqlite3"), Completer: nativeToolGraphCompleter{}})
+	eng, err := native.Open(ctx, native.Config{DBPath: filepath.Join(dir, "memory.sqlite3"), Completer: completer})
 	require(t, err)
 	t.Cleanup(func() { require(t, eng.Close()) })
 	require(t, store.UpsertProject(ctx, domain.Project{ID: toolGraphTestProject, Name: "Tool Graph", DatasetID: toolGraphTestDataset}))
@@ -93,7 +99,7 @@ func postNativeToolGraphTrace(t *testing.T, h http.Handler, session, message, ex
 }
 
 func TestNativeToolGraphReviewedGatewayJob(t *testing.T) {
-	server, _, eng := newNativeToolGraphServer(t)
+	server, _, eng := newNativeToolGraphServer(t, nativeToolGraphCompleter{})
 	ctx := t.Context()
 	h := server.Handler()
 	const traces = 3
@@ -106,27 +112,8 @@ func TestNativeToolGraphReviewedGatewayJob(t *testing.T) {
 		}
 	}
 
-	path := "/api/projects/" + toolGraphTestProject + "/tool-graph"
-	preview := nativeHandlerRequest(t, h, "GET", path+"/preview", "", 200)
-	token, _ := preview["review_token"].(string)
-	if preview["supported"] != true || preview["session_count"] != float64(1) ||
-		preview["tool_steps"] != float64(traces) || token == "" {
-		t.Fatalf("preview = %v", preview)
-	}
-	const opID = "reviewed-tool-graph"
-	nativeHandlerRequest(t, h, "POST", path, fmt.Sprintf(`{"operation_id":%q,"review_token":%q}`, opID, token), 200)
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		job := nativeHandlerRequest(t, h, "GET", path+"/"+opID, "", 200)
-		if job["status"] == "completed" {
-			break
-		}
-		if job["status"] != "running" && job["status"] != "queued" || time.Now().After(deadline) {
-			t.Fatalf("tool graph job did not complete: %v", job)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	after := nativeHandlerRequest(t, h, "GET", path+"/preview", "", 200)
+	runNativeReviewedToolGraphJob(t, h, "reviewed-tool-graph", traces)
+	after := nativeHandlerRequest(t, h, "GET", "/api/projects/"+toolGraphTestProject+"/tool-graph/preview", "", 200)
 	if after["session_count"] != float64(0) || after["tool_steps"] != float64(0) {
 		t.Fatalf("completed preview = %v", after)
 	}
@@ -139,8 +126,31 @@ func TestNativeToolGraphReviewedGatewayJob(t *testing.T) {
 	}
 }
 
+func runNativeReviewedToolGraphJob(t *testing.T, handler http.Handler, opID string, traces int) {
+	t.Helper()
+	path := "/api/projects/" + toolGraphTestProject + "/tool-graph"
+	preview := nativeHandlerRequest(t, handler, "GET", path+"/preview", "", 200)
+	token, _ := preview["review_token"].(string)
+	if preview["supported"] != true || preview["session_count"] != float64(1) ||
+		preview["tool_steps"] != float64(traces) || token == "" {
+		t.Fatalf("preview = %v", preview)
+	}
+	nativeHandlerRequest(t, handler, "POST", path, fmt.Sprintf(`{"operation_id":%q,"review_token":%q}`, opID, token), 200)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		job := nativeHandlerRequest(t, handler, "GET", path+"/"+opID, "", 200)
+		if job["status"] == "completed" {
+			return
+		}
+		if job["status"] != "running" && job["status"] != "queued" || time.Now().After(deadline) {
+			t.Fatalf("tool graph job did not complete: %v", job)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func TestNativeToolGraphHistoricalInbox(t *testing.T) {
-	server, store, eng := newNativeToolGraphServer(t)
+	server, store, eng := newNativeToolGraphServer(t, nativeToolGraphCompleter{})
 	ctx := t.Context()
 	const session = "historical-session"
 	key := postNativeToolGraphTrace(t, server.Handler(), session, "queued-tool-graph", "tool_graph")
@@ -173,5 +183,48 @@ func TestNativeToolGraphHistoricalInbox(t *testing.T) {
 	if !preview.OK || !preview.EntryCoverage[receipt.EntryID] || len(preview.Sessions) != 1 ||
 		preview.Sessions[0].Persisted != 1 || preview.Sessions[0].Pending != 0 {
 		t.Fatalf("historical trace watermark = %+v", preview)
+	}
+}
+
+func TestNativeToolGraphRestartLegacyEmptyGraphReceipt(t *testing.T) {
+	server, store, eng := newNativeToolGraphServer(t, nativeToolGraphCompleter{emptyGraph: true})
+	ctx := t.Context()
+	const session, opID = "empty-session", "legacy-empty-tool-graph"
+	key := postNativeToolGraphTrace(t, server.Handler(), session, "trace", "")
+	worked, err := server.Inbox().ProcessOnce(ctx)
+	require(t, err)
+	if !worked {
+		t.Fatal("trace was not ingested")
+	}
+	receipt, err := store.GetCaptureReceipt(ctx, key)
+	require(t, err)
+	runNativeReviewedToolGraphJob(t, server.Handler(), opID, 1)
+	require(t, server.Shutdown(ctx))
+
+	// Restore the persisted shape of a pre-upgrade receipt after the batch committed.
+	job, err := store.GetToolGraphJob(ctx, "control", opID)
+	require(t, err)
+	require(t, store.DB().QueryRowContext(ctx, `SELECT json_remove(?,
+		'$.batch_receipts[0].skipped_known', '$.batch_receipts[0].result.skipped')`, job.PayloadJSON).Scan(&job.PayloadJSON))
+	job.Status, job.EndedAt = "running", ""
+	require(t, store.UpsertToolGraphJob(ctx, job))
+	restarted, err := gateway.NewServer(gateway.Config{Store: store, Engine: eng, Projector: eng, ManagementToken: nativeTestManagement})
+	require(t, err)
+	t.Cleanup(func() { require(t, restarted.Shutdown(context.Background())) })
+
+	after, err := store.GetToolGraphJob(ctx, "control", opID)
+	require(t, err)
+	state, err := store.GetCatalogPublishState(ctx, toolGraphTestDataset)
+	if err != nil && !errors.Is(err, domain.ErrNotFound) {
+		t.Fatal(err)
+	}
+	if after.Status != "completed" || state.Status == "pending" {
+		t.Fatalf("legacy empty graph recovery: job=%s catalog=%+v", after.Status, state)
+	}
+	preview, err := eng.PreviewToolGraph(ctx, engine.ToolGraphPreviewRequest{Scope: engine.Scope{DatasetID: toolGraphTestDataset},
+		SessionIDs: []string{session}, ExpectedEntryIDs: []string{receipt.EntryID}, RequireSources: true})
+	require(t, err)
+	if !preview.OK || !preview.EntryCoverage[receipt.EntryID] || preview.ToolSteps != 0 {
+		t.Fatalf("recovered trace watermark = %+v", preview)
 	}
 }

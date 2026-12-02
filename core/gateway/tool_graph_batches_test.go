@@ -211,6 +211,46 @@ func TestToolGraphRestartSettlesAlreadyCoveredScope(t *testing.T) {
 	}
 }
 
+func TestToolGraphRestartChecksLegacyReceiptDocument(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		hasDoc bool
+	}{
+		{name: "empty graph"},
+		{name: "published graph", hasDoc: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			projector := &wave3aRecordingProjector{}
+			const doc = "legacy-doc"
+			eng := &journalToolGraphTestEngine{}
+			if tc.hasDoc {
+				eng.documents = map[string]engine.Item{doc: {ID: doc, DatasetID: "ds"}}
+			}
+			s, store, _ := testServer(t, func(c *Config) { c.Engine, c.Projector = eng, projector })
+			job := domain.ToolGraphJob{Scope: "control", OperationID: "legacy-op", DatasetID: "ds", Status: "running",
+				PayloadJSON: `{"batched":true,"project_id":"p",
+					"scope":[{"session_id":"s","total":1,"pending":1,"prefix":"one"}],
+					"batch_receipts":[{
+						"intent":{"scope":{"dataset_id":"ds"},"review":{"session_id":"s","total":1,"pending":1,"prefix":"one"},"batch":{"end":1}},
+						"result":{"document_id":"legacy-doc","outcome":"completed","watermark_confirmed":true}
+					}]}`}
+			must(t, store.UpsertToolGraphJob(ctx, job))
+
+			s.reconcileStaleToolGraphJobs(ctx)
+
+			awaitToolGraphStatus(t, store, job.OperationID, "completed")
+			state, err := store.GetCatalogPublishState(ctx, job.DatasetID)
+			if err != nil && !errors.Is(err, domain.ErrNotFound) {
+				t.Fatal(err)
+			}
+			if (state.Status == "pending") != tc.hasDoc || len(projector.calls) != 0 {
+				t.Fatalf("legacy receipt recovery: state=%+v projector calls=%d", state, len(projector.calls))
+			}
+		})
+	}
+}
+
 func TestToolGraphSkippedBatchesDoNotScheduleCatalogPublish(t *testing.T) {
 	for _, path := range []string{"normal completion", "restart cleanup"} {
 		t.Run(path, func(t *testing.T) {
@@ -255,7 +295,8 @@ func TestToolGraphSkippedBatchesDoNotScheduleCatalogPublish(t *testing.T) {
 			var settled toolGraphJobPayload
 			must(t, json.Unmarshal([]byte(final.PayloadJSON), &settled))
 			if !slices.Equal(actions, wantActions) || settled.CurrentBatch != nil || len(settled.BatchReceipts) != 1 ||
-				!settled.BatchReceipts[0].Result.Skipped || hasPublishedToolGraphBatch(settled.BatchReceipts) {
+				!settled.BatchReceipts[0].SkippedKnown || !settled.BatchReceipts[0].Result.Skipped ||
+				hasPublishedToolGraphBatch(settled.BatchReceipts) {
 				t.Fatalf("skipped batch actions=%v payload=%s", actions, final.PayloadJSON)
 			}
 			state, err := store.GetCatalogPublishState(ctx, job.DatasetID)
@@ -614,6 +655,66 @@ func TestBatchedToolGraphHistoricalInboxDoesNotMarkExpiredXSuccessful(t *testing
 	must(t, err)
 	if phase != "failed" {
 		t.Fatalf("expired X was not recorded as a known failure: %s", phase)
+	}
+}
+
+func TestBatchedToolGraphHistoricalInboxSkipsEmptyGraphCatalog(t *testing.T) {
+	ctx := t.Context()
+	projector := &wave3aRecordingProjector{}
+	eng := &journalToolGraphTestEngine{}
+	s, store, _ := testServer(t, func(c *Config) { c.Engine, c.Projector = eng, projector })
+	access := domain.AccessMaintain
+	must(t, store.SetACLOverride(ctx, domain.ACLOverride{TargetKind: "project", TargetID: "p", AgentID: "agent", Access: &access}))
+	item, err := store.EnqueueInboxItem(ctx, domain.CaptureInboxItem{ProjectID: "p", DatasetID: "ds", SessionID: "s",
+		AgentID: "agent", MessageID: "historical-X", Kind: "capture_trace",
+		PayloadJSON: `{"content":{"origin_function":"Read"},"extract_mode":"tool_graph"}`})
+	must(t, err)
+	review := engine.ToolGraphSessionPreview{SessionID: item.SessionID, Total: 1, Pending: 1, Prefix: "one"}
+	covered := false
+	eng.preview = func(req engine.ToolGraphPreviewRequest) (engine.ToolGraphPreviewResult, error) {
+		if len(eng.ingest) != 1 || !slices.Equal(req.ExpectedEntryIDs, []string{"doc-" + eng.ingest[0].IdempotencyKey}) ||
+			!slices.Equal(req.SessionIDs, []string{item.SessionID}) {
+			t.Fatalf("lost exact trace scope: %+v", req)
+		}
+		preview := engine.ToolGraphPreviewResult{OK: true, EntryCoverage: map[string]bool{req.ExpectedEntryIDs[0]: covered}}
+		if covered {
+			preview.CoveredReviewed = []engine.ToolGraphSessionPreview{review}
+		} else {
+			preview.Sessions = []engine.ToolGraphSessionPreview{review}
+		}
+		return preview, nil
+	}
+	eng.handle = func(_ context.Context, req engine.ToolGraphBatchRequest) (engine.ToolGraphBatchResult, error) {
+		result := engine.ToolGraphBatchResult{Token: req.Token, DatasetID: req.Scope.DatasetID, DocumentID: "empty-doc"}
+		switch req.Action {
+		case "prepare":
+			result.Outcome = "prepared"
+			result.Batch = &engine.ToolGraphBatch{SessionID: review.SessionID, End: 1, Prefix: review.Prefix,
+				DocumentID: result.DocumentID, ContentSHA256: "sha", ContentMD5: "md5"}
+		case "run":
+			covered = true
+			result.Outcome, result.WatermarkConfirmed, result.Skipped = "completed", true, true
+		default:
+			t.Fatalf("unexpected batch action: %s", req.Action)
+		}
+		return result, nil
+	}
+
+	processExpectedInboxWork(t, s)
+
+	settled, err := store.GetInboxItem(ctx, item.ID)
+	must(t, err)
+	outcome, err := store.MessageExtractionOutcome(ctx, settled)
+	must(t, err)
+	if !covered || settled.Status != "succeeded" || outcome != "succeeded" {
+		t.Fatalf("trace coverage was not confirmed: watermark=%v inbox=%+v extraction=%s", covered, settled, outcome)
+	}
+	state, err := store.GetCatalogPublishState(ctx, item.DatasetID)
+	if err != nil && !errors.Is(err, domain.ErrNotFound) {
+		t.Fatal(err)
+	}
+	if state.Status == "pending" || len(projector.calls) != 0 {
+		t.Fatalf("empty graph triggered catalog publication: state=%+v projector calls=%d", state, len(projector.calls))
 	}
 }
 

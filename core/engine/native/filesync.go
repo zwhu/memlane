@@ -31,11 +31,13 @@ type scannedFile struct {
 	symbols          []codeSymbol
 	chunks           []ChunkRecord
 	prepared         bool
+	symbolsPrepared  bool
 }
 
 type indexedFile struct {
-	id, hash, path string
-	mtime          int64
+	id, hash, path   string
+	mtime            int64
+	codeGraphVersion int
 }
 
 func (e *Engine) beginFileScan(key [2]string) (func(), error) {
@@ -222,12 +224,20 @@ func clampFileSyncBudgets(req *engine.FileSyncRequest) {
 }
 
 func systemFileAlias(path, resolved string) bool {
+	return resolved == alternateSystemPath(path) && resolved == "/private"+path
+}
+
+func alternateSystemPath(path string) string {
+	unprefixed := strings.TrimPrefix(path, "/private")
 	for _, prefix := range []string{"/tmp", "/var", "/etc"} {
-		if (path == prefix || strings.HasPrefix(path, prefix+"/")) && resolved == "/private"+path {
-			return true
+		if unprefixed == prefix || strings.HasPrefix(unprefixed, prefix+"/") {
+			if unprefixed != path {
+				return unprefixed
+			}
+			return "/private" + path
 		}
 	}
-	return false
+	return path
 }
 
 func verifyScanRoot(path string, opened os.FileInfo) error {
@@ -287,7 +297,8 @@ func finishFileScan(ctx context.Context, tx *sql.Tx, out engine.FileSyncResult) 
 }
 
 func activeIndexedFiles(ctx context.Context, tx *sql.Tx, ds, rootID, kind string) (map[string]indexedFile, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT source_path,id,content_hash,source_mtime_ns FROM documents
+	rows, err := tx.QueryContext(ctx, `SELECT source_path,id,content_hash,source_mtime_ns,
+		coalesce(json_extract(`+graphMetadata+`,'$.code_graph_version'),0) FROM documents
 		WHERE dataset_id=? AND root_id=? AND kind=? AND lifecycle_state='active'`, ds, rootID, kind)
 	if err != nil {
 		return nil, err
@@ -296,7 +307,7 @@ func activeIndexedFiles(ctx context.Context, tx *sql.Tx, ds, rootID, kind string
 	files := make(map[string]indexedFile)
 	for rows.Next() {
 		var f indexedFile
-		if err := rows.Scan(&f.path, &f.id, &f.hash, &f.mtime); err != nil {
+		if err := rows.Scan(&f.path, &f.id, &f.hash, &f.mtime, &f.codeGraphVersion); err != nil {
 			return nil, err
 		}
 		files[f.path] = f
@@ -324,6 +335,9 @@ type scanExclusion struct {
 }
 
 func isDescendantDir(rootInfo os.FileInfo, candidate string) (os.FileInfo, bool) {
+	if rootInfo == nil {
+		return nil, false
+	}
 	info, err := os.Stat(candidate)
 	if err != nil || !info.IsDir() || os.SameFile(rootInfo, info) {
 		return nil, false
@@ -354,17 +368,11 @@ func scanExclusions(req engine.FileSyncRequest, rootInfo os.FileInfo, alternateR
 			rel = exactRelIfInside(alternateRoot, path)
 		}
 		if rel == "" {
-			unprefixed := strings.TrimPrefix(path, "/private")
-			switch {
-			case systemFileAlias(unprefixed, path):
-				rel = exactRelIfInside(req.CanonicalPath, unprefixed)
-			case systemFileAlias(path, "/private"+path):
-				rel = exactRelIfInside(req.CanonicalPath, "/private"+path)
-			}
+			rel = exactRelIfInside(req.CanonicalPath, alternateSystemPath(path))
 		}
 		if info, ok := isDescendantDir(rootInfo, path); ok {
 			exclusions = append(exclusions, scanExclusion{rel, info})
-		} else if _, err := os.Stat(path); rel != "" && errors.Is(err, os.ErrNotExist) {
+		} else if _, err := os.Stat(path); rel != "" && err != nil {
 			exclusions = append(exclusions, scanExclusion{rel: rel})
 		}
 	}
@@ -578,14 +586,15 @@ func (w *fileWalk) file(root *os.Root, rel, name string, info os.FileInfo) {
 	w.out.ScannedCount++
 	f := scannedFile{path: rel, body: string(raw), mtime: info.ModTime()}
 	f.hash = contentHash(f.body)
-	if old := w.previous[rel]; old.hash != f.hash {
-		if w.codeIndex {
-			f.language = codeLanguage(filepath.Base(f.path))
-			f.symbols = extractCodeSymbols(f.language, f.body)
-			f.chunks = splitCodeChunks(f.path, f.body, f.symbols)
-		} else {
-			f.chunks = splitFileChunks(f.path, f.body)
+	old := w.previous[rel]
+	if w.codeIndex {
+		if old.hash != f.hash {
+			f.prepareCode(true)
+		} else if old.codeGraphVersion < currentCodeGraphVersion {
+			f.prepareCode(false)
 		}
+	} else if old.hash != f.hash {
+		f.chunks = splitFileChunks(f.path, f.body)
 		f.prepared = true
 	}
 	w.files = append(w.files, f)
@@ -676,6 +685,8 @@ func (e *Engine) commitFileScan(ctx context.Context, tx *sql.Tx, files []scanned
 		missing[path] = old
 	}
 	stamp := nowText()
+	var affected []string
+	var graphDirty bool
 	for _, f := range files {
 		if _, excluded := revoked[f.path]; excluded {
 			continue
@@ -703,24 +714,39 @@ func (e *Engine) commitFileScan(ctx context.Context, tx *sql.Tx, files []scanned
 			*insertedChunks = *insertedChunks || updated
 			continue
 		}
-		if err := e.commitScannedFile(ctx, tx, existing[f.path], f, stamp, out, insertedChunks); err != nil {
+		if err := e.commitScannedFile(ctx, tx, existing[f.path], f, stamp, out, insertedChunks, &affected, &graphDirty); err != nil {
 			return err
 		}
 	}
 	for _, old := range missing {
-		if _, err := e.chunks.DeleteByDocumentTx(ctx, tx, ds, old.id); err != nil {
+		entities, changed, err := e.revokeIndexedFileTx(ctx, tx, ds, old.id, stamp)
+		if err != nil {
 			return err
 		}
-		if err := deleteGraphDocumentSources(ctx, tx, ds, old.id); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE documents SET superseded_by_doc=NULL,lifecycle_state='deleted',index_revoked_at=?,updated_at=? WHERE dataset_id=? AND id=?`,
-			stamp, stamp, ds, old.id); err != nil {
-			return err
-		}
+		affected = append(affected, entities...)
+		graphDirty = graphDirty || changed
 		out.DeletedCount++
 	}
+	if err := pruneOrphanEntitiesTx(ctx, tx, ds, affected); err != nil {
+		return err
+	}
+	if graphDirty {
+		return markGraphDirty(ctx, tx, ds)
+	}
 	return nil
+}
+
+func (e *Engine) revokeIndexedFileTx(ctx context.Context, tx *sql.Tx, ds, id, stamp string) ([]string, bool, error) {
+	if _, err := e.chunks.DeleteByDocumentTx(ctx, tx, ds, id); err != nil {
+		return nil, false, err
+	}
+	entities, changed, err := revokeGraphDocumentSourcesCollect(ctx, tx, ds, id, "", false)
+	if err != nil {
+		return nil, false, err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE documents SET superseded_by_doc=NULL,lifecycle_state='deleted',index_revoked_at=?,updated_at=?
+		WHERE dataset_id=? AND id=?`, stamp, stamp, ds, id)
+	return entities, changed, err
 }
 
 func (e *Engine) retitleFileChunks(ctx context.Context, tx *sql.Tx, ds string, old indexedFile, path string) (bool, error) {
@@ -781,7 +807,7 @@ func fileMetadata(rootID, path string) string {
 	return jsonList(map[string]string{"native_kind": "file", "root_id": rootID, "source_path": path})
 }
 
-func (e *Engine) commitScannedFile(ctx context.Context, tx *sql.Tx, old indexedFile, f scannedFile, stamp string, out *engine.FileSyncResult, insertedChunks *bool) error {
+func (e *Engine) commitScannedFile(ctx context.Context, tx *sql.Tx, old indexedFile, f scannedFile, stamp string, out *engine.FileSyncResult, insertedChunks *bool, affected *[]string, graphDirty *bool) error {
 	ds := out.DatasetID
 	id := old.id
 	mtime := f.mtime.UnixNano()
@@ -806,9 +832,12 @@ func (e *Engine) commitScannedFile(ctx context.Context, tx *sql.Tx, old indexedF
 		}
 		out.AddedCount++
 	} else {
-		if err := revokeGraphDocumentSources(ctx, tx, ds, id, f.hash); err != nil {
+		entities, _, err := revokeGraphDocumentSourcesCollect(ctx, tx, ds, id, f.hash, false)
+		if err != nil {
 			return err
 		}
+		*affected = append(*affected, entities...)
+		*graphDirty = true
 		if _, err := tx.ExecContext(ctx, `UPDATE documents SET title=?,content=?,content_hash=?,source_mtime_ns=?,last_seen_gen=?,
 			effective_date=?,effective_date_src='file_mtime',extract_state=CASE WHEN extract_state IN ('extracted','queued') THEN 'stale' ELSE extract_state END,
 			metadata_json=json_patch(`+graphMetadata+`,?),updated_at=? WHERE dataset_id=? AND id=?`, title, f.body, f.hash, mtime, out.Generation, date, meta, stamp, ds, id); err != nil {

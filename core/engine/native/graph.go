@@ -142,64 +142,133 @@ func revokeGraphDocumentSources(ctx context.Context, tx *sql.Tx, ds, id, keepHas
 }
 
 func revokeGraphDocumentSourcesWithDirty(ctx context.Context, tx *sql.Tx, ds, id, keepHash string, markDirty bool) error {
-	const sources = " FROM edge_sources WHERE dataset_id=? AND document_id=? AND (?='' OR content_hash<>?)"
-	args := []any{ds, id, keepHash, keepHash}
-	rows, err := tx.QueryContext(ctx, "SELECT DISTINCT edge_id"+sources, args...)
+	affected, changed, err := revokeGraphDocumentSourcesCollect(ctx, tx, ds, id, keepHash, false)
 	if err != nil {
 		return err
 	}
-	affected, err := collectRows(rows, func(rows *sql.Rows) (string, error) { var id string; err := rows.Scan(&id); return id, err })
-	if err != nil {
+	if err := pruneOrphanEntitiesTx(ctx, tx, ds, affected); err != nil {
 		return err
 	}
-	revoked, err := tx.ExecContext(ctx, `UPDATE documents
- SET metadata_json=json_remove(`+graphMetadata+`,'$.graph_entity_ids','$.graph_entity_hash')
- WHERE dataset_id=? AND id=? AND json_array_length(`+graphEntityIDs+`)>0
- AND (?='' OR coalesce(`+graphEntityHash+`,'')<>?)`, args...)
-	if err != nil {
-		return err
-	}
-	revokedDocEntities, err := revoked.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if len(affected) == 0 && revokedDocEntities == 0 {
-		if keepHash != "" && markDirty {
-			return markGraphDirty(ctx, tx, ds)
-		}
-		return nil
-	}
-	if len(affected) > 0 {
-		if _, err := tx.ExecContext(ctx, "DELETE"+sources, args...); err != nil {
-			return err
-		}
-		orphan := `SELECT id FROM edges WHERE dataset_id=? AND id IN (SELECT value FROM json_each(?))
- AND NOT EXISTS(SELECT 1 FROM edge_sources s WHERE s.dataset_id=edges.dataset_id AND s.edge_id=edges.id)`
-		if keepHash == "" {
-			orphan = `SELECT id FROM edges WHERE dataset_id=? AND id IN (SELECT value FROM json_each(?))
- AND NOT EXISTS(SELECT 1 FROM edge_sources s JOIN documents d ON d.dataset_id=s.dataset_id AND d.id=s.document_id AND d.content_hash=s.content_hash
- WHERE s.dataset_id=edges.dataset_id AND s.edge_id=edges.id AND d.lifecycle_state='active')`
-		}
-		if _, err := tx.ExecContext(ctx, "UPDATE edges SET superseded_by=NULL,superseded_at='' WHERE dataset_id=? AND superseded_by IN ("+orphan+")", ds, ds, jsonList(affected)); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, "DELETE FROM edges WHERE id IN ("+orphan+")", ds, jsonList(affected)); err != nil {
-			return err
-		}
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM entities WHERE dataset_id=?
- AND NOT EXISTS(SELECT 1 FROM edges WHERE dataset_id=entities.dataset_id AND (src_id=entities.id OR dst_id=entities.id))
- AND NOT EXISTS(
-   SELECT 1 FROM documents d WHERE d.dataset_id=entities.dataset_id AND d.lifecycle_state='active'
-   AND `+currentGraphEntityHash+`
-   AND EXISTS(SELECT 1 FROM json_each(`+graphEntityIDs+`) j WHERE j.value=entities.id)
- )`, ds); err != nil {
-		return err
-	}
-	if markDirty {
+	if markDirty && (changed || keepHash != "") {
 		return markGraphDirty(ctx, tx, ds)
 	}
 	return nil
+}
+
+func revokeGraphDocumentSourcesCollect(ctx context.Context, tx *sql.Tx, ds, id, keepHash string, staticDefinesOnly bool) ([]string, bool, error) {
+	sources := " FROM edge_sources AS s WHERE s.dataset_id=? AND s.document_id=? AND (?='' OR s.content_hash<>?)"
+	if staticDefinesOnly {
+		sources += ` AND EXISTS(SELECT 1 FROM edges g
+ JOIN entities src ON src.dataset_id=g.dataset_id AND src.id=g.src_id
+ WHERE g.dataset_id=s.dataset_id AND g.id=s.edge_id AND g.rel='defines' AND src.entity_type='CodeFile')`
+	}
+	args := []any{ds, id, keepHash, keepHash}
+	rows, err := tx.QueryContext(ctx, "SELECT DISTINCT s.edge_id"+sources, args...)
+	if err != nil {
+		return nil, false, err
+	}
+	edgeIDs, err := collectRows(rows, scanGraphID)
+	if err != nil {
+		return nil, false, err
+	}
+	var affected []string
+	changed := len(edgeIDs) > 0
+	if !staticDefinesOnly {
+		const toRevoke = ` WHERE documents.dataset_id=? AND documents.id=? AND (?='' OR coalesce(` + graphEntityHash + `,'')<>?)`
+		rows, err := tx.QueryContext(ctx, `SELECT j.value FROM documents, json_each(`+graphEntityIDs+`) j`+
+			toRevoke+` AND j.type='text'`, args...)
+		if err != nil {
+			return nil, false, err
+		}
+		affected, err = collectRows(rows, scanGraphID)
+		if err != nil {
+			return nil, false, err
+		}
+		revoked, err := tx.ExecContext(ctx, `UPDATE documents
+ SET metadata_json=json_remove(`+graphMetadata+`,'$.graph_entity_ids','$.graph_entity_hash')`+toRevoke+
+			` AND (json_type(`+graphMetadata+`,'$.graph_entity_ids') IS NOT NULL OR json_type(`+graphMetadata+`,'$.graph_entity_hash') IS NOT NULL)`, args...)
+		if err != nil {
+			return nil, false, err
+		}
+		count, err := revoked.RowsAffected()
+		if err != nil {
+			return nil, false, err
+		}
+		changed = changed || count > 0
+	}
+	if len(edgeIDs) == 0 {
+		return affected, changed, nil
+	}
+	if _, err := tx.ExecContext(ctx, "DELETE"+sources, args...); err != nil {
+		return nil, false, err
+	}
+	// When removing the entire source document, a stale version of another
+	// document cannot keep the edge alive.
+	orphan := ` AND NOT EXISTS(SELECT 1 FROM edge_sources s WHERE s.dataset_id=g.dataset_id AND s.edge_id=g.id)`
+	if keepHash == "" {
+		orphan = ` AND NOT EXISTS(SELECT 1 FROM edge_sources s
+ JOIN documents d ON d.dataset_id=s.dataset_id AND d.id=s.document_id AND d.content_hash=s.content_hash
+ WHERE s.dataset_id=g.dataset_id AND s.edge_id=g.id AND d.lifecycle_state='active')`
+	}
+	rows, err = tx.QueryContext(ctx, `SELECT g.id,g.src_id,g.dst_id FROM edges g
+ WHERE g.dataset_id=? AND g.id IN (SELECT value FROM json_each(?))`+orphan, ds, jsonList(edgeIDs))
+	if err != nil {
+		return nil, false, err
+	}
+	orphans, err := collectRows(rows, func(rows *sql.Rows) (string, error) {
+		var id, src, dst string
+		if err := rows.Scan(&id, &src, &dst); err != nil {
+			return "", err
+		}
+		affected = append(affected, src, dst)
+		return id, nil
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	if len(orphans) > 0 {
+		ids := jsonList(orphans)
+		if _, err := tx.ExecContext(ctx, `UPDATE edges SET superseded_by=NULL,superseded_at=''
+ WHERE dataset_id=? AND superseded_by IN (SELECT value FROM json_each(?))`, ds, ids); err != nil {
+			return nil, false, err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM edges
+ WHERE dataset_id=? AND id IN (SELECT value FROM json_each(?))`, ds, ids); err != nil {
+			return nil, false, err
+		}
+	}
+	return affected, changed, nil
+}
+
+func scanGraphID(rows *sql.Rows) (string, error) {
+	var id string
+	err := rows.Scan(&id)
+	return id, err
+}
+
+func pruneOrphanEntitiesTx(ctx context.Context, tx *sql.Tx, ds string, candidateIDs []string) error {
+	candidateIDs = uniqueStrings(candidateIDs)
+	if len(candidateIDs) == 0 {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, `WITH candidates AS MATERIALIZED (
+ SELECT value AS id FROM json_each(?2)
+ ),
+ edge_free AS MATERIALIZED (
+ SELECT c.id FROM candidates c
+ WHERE NOT EXISTS(SELECT 1 FROM edges g INDEXED BY idx_edges_src WHERE g.dataset_id=?1 AND g.src_id=c.id)
+   AND NOT EXISTS(SELECT 1 FROM edges g INDEXED BY idx_edges_dst WHERE g.dataset_id=?1 AND g.dst_id=c.id)
+ ),
+ doc_kept AS MATERIALIZED (
+ SELECT DISTINCT j.value AS id
+ FROM documents d, json_each(`+graphEntityIDs+`) j
+ WHERE EXISTS(SELECT 1 FROM edge_free)
+   AND d.dataset_id=?1 AND d.lifecycle_state='active'
+   AND instr(d.metadata_json,'graph_entity_ids')>0 AND `+currentGraphEntityHash+` AND j.type='text'
+ )
+ DELETE FROM entities WHERE dataset_id=?1
+   AND id IN (SELECT id FROM edge_free) AND id NOT IN (SELECT id FROM doc_kept)`, ds, jsonList(candidateIDs))
+	return err
 }
 
 func (e *Engine) QueryEntityGlossary(ctx context.Context, ds, query string, limit int) ([]EntityGlossaryEntry, error) {
@@ -238,37 +307,70 @@ func queryGlossary(ctx context.Context, tx *sql.Tx, ds, query string, limit int)
 	}
 	return collectRows(rows, scanEntity)
 }
-func aliasSeeds(ctx context.Context, tx *sql.Tx, ds, query string, compiled CompiledFTSQuery, excludeCode ...bool) ([]EntityGlossaryEntry, error) {
+
+type aliasSeed struct {
+	EntityGlossaryEntry
+	hasNonCodeStandalone bool
+}
+
+func aliasSeedsSQL(excludeCode bool) string {
+	const matched = `WITH matched AS MATERIALIZED (
+ SELECT entity_id,MAX(norm_alias=?1) AS exact_match
+ FROM entity_aliases WHERE dataset_id=?2 AND norm_alias IN (SELECT value FROM json_each(?3))
+ GROUP BY entity_id
+ )`
+	const matchedEntities = ` FROM matched a CROSS JOIN entities e ON e.dataset_id=?2 AND e.id=a.entity_id`
+	const order = ` ORDER BY a.exact_match DESC,e.updated_at DESC,e.id LIMIT 10`
+	if !excludeCode {
+		return matched + ` SELECT e.id,e.name,e.entity_type,e.summary,0` + matchedEntities + order
+	}
+	const activeNonCode = `d.lifecycle_state='active' AND d.kind IN ('memory','common','direct','file','profile')`
+	const sourcedEdge = ` JOIN edge_sources s ON s.dataset_id=g.dataset_id AND s.edge_id=g.id
+ JOIN documents d ON d.dataset_id=s.dataset_id AND d.id=s.document_id AND d.content_hash=s.content_hash
+ WHERE g.dataset_id=p.dataset_id AND ` + activeNonCode
+	return matched + `,
+ ds_info AS MATERIALIZED (
+ SELECT (SELECT kind='code' FROM datasets WHERE id=?2) AS is_code_ds,
+ (EXISTS(SELECT 1 FROM documents WHERE dataset_id=?2 AND lifecycle_state='active' AND kind='code')
+  OR EXISTS(SELECT 1 FROM documents WHERE dataset_id=?2 AND kind='code')) AS has_code_docs
+ ),
+ provenance AS MATERIALIZED (
+ SELECT e.id,e.dataset_id,e.name,e.entity_type,e.summary,e.updated_at,a.exact_match,
+ (EXISTS(SELECT 1 FROM documents d INDEXED BY idx_docs_active
+   WHERE d.dataset_id=e.dataset_id AND ` + activeNonCode + `
+   AND instr(d.metadata_json,'graph_entity_ids')>0 AND ` + currentGraphEntityHash + `
+   AND EXISTS(SELECT 1 FROM json_each(` + graphEntityIDs + `) j WHERE j.value=e.id))
+  OR (NOT coalesce((SELECT is_code_ds FROM ds_info),0) AND NOT coalesce((SELECT has_code_docs FROM ds_info),0)
+   AND NOT EXISTS(SELECT 1 FROM edges g INDEXED BY idx_edges_src WHERE g.dataset_id=e.dataset_id AND g.src_id=e.id)
+   AND NOT EXISTS(SELECT 1 FROM edges g INDEXED BY idx_edges_dst WHERE g.dataset_id=e.dataset_id AND g.dst_id=e.id))
+ ) AS has_non_code_standalone` + matchedEntities + `
+ )
+ SELECT p.id,p.name,p.entity_type,p.summary,p.has_non_code_standalone FROM provenance p
+ WHERE p.has_non_code_standalone
+ OR EXISTS(SELECT 1 FROM edges g INDEXED BY idx_edges_src` + sourcedEdge + ` AND g.src_id=p.id)
+ OR EXISTS(SELECT 1 FROM edges g INDEXED BY idx_edges_dst` + sourcedEdge + ` AND g.dst_id=p.id)
+ ORDER BY p.exact_match DESC,p.updated_at DESC,p.id LIMIT 10`
+}
+
+func aliasSeeds(ctx context.Context, tx *sql.Tx, ds, query string, compiled CompiledFTSQuery, excludeCode ...bool) ([]aliasSeed, error) {
 	terms := compiled.Terms
 	if compiled.aliasTerms != nil {
 		terms = compiled.aliasTerms
 	}
-	aliases := append([]string{NormalizeText(query)}, terms...)
-	aliases = append(aliases, strings.Fields(NormalizeText(query))...)
+	normalized := NormalizeText(query)
+	aliases := append([]string{normalized}, terms...)
+	aliases = append(aliases, strings.Fields(normalized)...)
 	aliases = uniqueStrings(aliases)
 	aliases = aliases[:min(32, len(aliases))]
-	statement := `SELECT e.id,e.name,e.entity_type,e.summary FROM entities e JOIN (
- SELECT entity_id,MAX(norm_alias=?) AS exact_match FROM entity_aliases WHERE dataset_id=? AND norm_alias IN(SELECT value FROM json_each(?)) GROUP BY entity_id
- ) a ON a.entity_id=e.id WHERE e.dataset_id=?`
-	if len(excludeCode) > 0 && excludeCode[0] {
-		const incident = `g.dataset_id=e.dataset_id AND (g.src_id=e.id OR g.dst_id=e.id)`
-		const docEntity = `d.dataset_id=e.dataset_id AND EXISTS(SELECT 1 FROM json_each(` + graphEntityIDs + `) j WHERE j.value=e.id)`
-		statement += ` AND (
- EXISTS(SELECT 1 FROM edges g JOIN edge_sources s ON s.dataset_id=g.dataset_id AND s.edge_id=g.id
-   JOIN documents d ON d.dataset_id=s.dataset_id AND d.id=s.document_id AND d.content_hash=s.content_hash
-   WHERE ` + incident + ` AND d.lifecycle_state='active' AND d.kind<>'code')
- OR EXISTS(SELECT 1 FROM documents d WHERE ` + docEntity + `
-   AND d.lifecycle_state='active' AND d.kind<>'code' AND ` + currentGraphEntityHash + `)
- OR (NOT EXISTS(SELECT 1 FROM edges g WHERE ` + incident + `)
-   AND NOT EXISTS(SELECT 1 FROM documents d WHERE ` + docEntity + ` AND d.kind='code'))
- )`
-	}
-	rows, err := tx.QueryContext(ctx, statement+` ORDER BY a.exact_match DESC,e.updated_at DESC,e.id LIMIT 10`,
-		NormalizeText(query), ds, jsonList(aliases), ds)
+	rows, err := tx.QueryContext(ctx, aliasSeedsSQL(len(excludeCode) > 0 && excludeCode[0]), normalized, ds, jsonList(aliases))
 	if err != nil {
 		return nil, err
 	}
-	return collectRows(rows, scanEntity)
+	return collectRows(rows, func(rows *sql.Rows) (aliasSeed, error) {
+		var seed aliasSeed
+		err := rows.Scan(&seed.ID, &seed.Name, &seed.Type, &seed.Summary, &seed.hasNonCodeStandalone)
+		return seed, err
+	})
 }
 
 const edgeColumns = `g.id,g.src_id,g.dst_id,g.rel,g.fact_text,g.source_date,g.superseded_by IS NOT NULL`
@@ -307,6 +409,75 @@ func edgeDocs(ctx context.Context, tx *sql.Tx, ds, edge string, limit int, filte
 		return node, err
 	})
 }
+func queryCodeGraphEntities(ctx context.Context, tx *sql.Tx, ds, filter string, limit int) ([]EntityGlossaryEntry, error) {
+	query := `SELECT a.id,a.name,a.entity_type,a.summary,b.id,b.name,b.entity_type,b.summary
+ FROM edges g INDEXED BY idx_edges_active
+ JOIN entities a ON a.dataset_id=g.dataset_id AND a.id=g.src_id
+ JOIN entities b ON b.dataset_id=g.dataset_id AND b.id=g.dst_id
+ WHERE g.dataset_id=?1 AND g.superseded_by IS NULL`
+	args := []any{ds}
+	if norm := NormalizeText(filter); norm != "" {
+		query += ` AND (
+ instr(a.norm_name,?2)>0 OR instr(b.norm_name,?2)>0 OR instr(lower(a.entity_type),?2)>0 OR instr(lower(b.entity_type),?2)>0
+ OR EXISTS(SELECT 1 FROM entity_aliases al WHERE al.dataset_id=g.dataset_id AND al.entity_id IN (a.id,b.id) AND instr(al.norm_alias,?2)>0)
+ OR EXISTS(SELECT 1 FROM edge_sources s
+   JOIN documents d ON d.dataset_id=s.dataset_id AND d.id=s.document_id AND d.content_hash=s.content_hash
+   WHERE s.dataset_id=g.dataset_id AND s.edge_id=g.id AND d.lifecycle_state='active'
+   AND EXISTS(SELECT 1 FROM json_each(` + graphMetadata + `,'$.node_set') WHERE lower(value)=?2))
+ )`
+		args = append(args, norm)
+	}
+	rows, err := tx.QueryContext(ctx, query+" ORDER BY g.seq DESC LIMIT 1500", args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	entities := make([]EntityGlossaryEntry, 0, limit)
+	seen := make(map[string]bool, limit)
+	for len(entities) < limit && rows.Next() {
+		var a, b EntityGlossaryEntry
+		if err := rows.Scan(&a.ID, &a.Name, &a.Type, &a.Summary, &b.ID, &b.Name, &b.Type, &b.Summary); err != nil {
+			return nil, err
+		}
+		need := 0
+		if !seen[a.ID] {
+			need++
+		}
+		if b.ID != a.ID && !seen[b.ID] {
+			need++
+		}
+		if len(entities)+need <= limit {
+			for _, ent := range [2]EntityGlossaryEntry{a, b} {
+				if !seen[ent.ID] {
+					seen[ent.ID] = true
+					entities = append(entities, ent)
+				}
+			}
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(entities) < limit {
+		remaining, err := queryGlossary(ctx, tx, ds, filter, limit)
+		if err != nil {
+			return nil, err
+		}
+		for _, ent := range remaining {
+			if !seen[ent.ID] {
+				entities = append(entities, ent)
+				if len(entities) == limit {
+					break
+				}
+			}
+		}
+	}
+	return entities, nil
+}
+
 func (e *Engine) Graph(ctx context.Context, req engine.GraphRequest) (engine.GraphPayload, error) {
 	out := engine.GraphPayload{Nodes: []engine.GraphNode{}, Edges: []engine.GraphEdge{}, ColorMaps: map[string]map[string]string{"node_set": {}}}
 	end, err := e.begin()
@@ -319,7 +490,18 @@ func (e *Engine) Graph(ctx context.Context, req engine.GraphRequest) (engine.Gra
 		if err := requireDataset(ctx, tx, ds); err != nil {
 			return err
 		}
-		entities, err := queryGlossary(ctx, tx, ds, req.Filter, 250)
+		var isCodeGraph bool
+		if err := tx.QueryRowContext(ctx, `SELECT kind='code' OR EXISTS(
+ SELECT 1 FROM edges g JOIN entities src ON src.dataset_id=g.dataset_id AND src.id=g.src_id
+ WHERE g.dataset_id=datasets.id AND g.superseded_by IS NULL AND g.rel='defines' AND src.entity_type='CodeFile'
+ ) FROM datasets WHERE id=?`, ds).Scan(&isCodeGraph); err != nil {
+			return err
+		}
+		selectEntities := queryGlossary
+		if isCodeGraph {
+			selectEntities = queryCodeGraphEntities
+		}
+		entities, err := selectEntities(ctx, tx, ds, req.Filter, 250)
 		if err != nil {
 			return err
 		}
@@ -431,7 +613,7 @@ func edgeActiveDocIDs(ctx context.Context, tx *sql.Tx, ds string, edgeIDs []stri
 	return docs, rows.Err()
 }
 
-func graphSearch(ctx context.Context, tx *sql.Tx, ds string, seeds []EntityGlossaryEntry, out *engine.GraphSearchContext, filter *recallScope) ([]string, error) {
+func graphSearch(ctx context.Context, tx *sql.Tx, ds string, seeds []aliasSeed, out *engine.GraphSearchContext, filter *recallScope) ([]string, error) {
 	if len(seeds) == 0 {
 		return nil, nil
 	}
@@ -515,7 +697,7 @@ func graphSearch(ctx context.Context, tx *sql.Tx, ds string, seeds []EntityGloss
 				supportingDocs = append(supportingDocs, docs...)
 			}
 		}
-		if filter == nil || matched || (filter.graphSourceOnly && len(bySeed[seed.ID]) == 0) {
+		if filter == nil || matched || (filter.graphSourceOnly && seed.hasNonCodeStandalone) {
 			out.Entities = append(out.Entities, entity)
 		}
 	}

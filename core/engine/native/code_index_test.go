@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -691,5 +692,572 @@ func TestProjectCodeActivityAndExclusiveIndex(t *testing.T) {
 	must(t, err)
 	if activity.Active || activity.Status != "cancelled" || activity.RunID != cancelled.PipelineRunID || activity.LatestEndedAt == "" {
 		t.Fatal(activity)
+	}
+}
+
+func TestCodeIndexerCapabilitiesRemainOptional(t *testing.T) {
+	// Embed only the existing contracts to model a two-method CodeIndexer.
+	legacy := struct {
+		engine.MemoryEngine
+		engine.CodeIndexer
+	}{}
+	if _, ok := engine.AsCodeIndexer(legacy); !ok {
+		t.Fatal("the existing two-method indexer is no longer recognized")
+	}
+	if _, ok := engine.AsCodePathRevoker(legacy); ok {
+		t.Fatal("expected revocation to be optional")
+	}
+	if _, ok := engine.AsCodeDatasetProvisioner(legacy); ok {
+		t.Fatal("expected explicit provisioning to be optional")
+	}
+}
+
+func TestEnsureCodeDatasetIDCapability(t *testing.T) {
+	e := openTest(t, nil)
+	ctx := t.Context()
+	// The legacy lookup creates a different ID for the same name.
+	legacy, err := e.EnsureDataset(ctx, "p-code")
+	must(t, err)
+	provisioner, ok := engine.AsCodeDatasetProvisioner(e)
+	if !ok {
+		t.Fatal("missing explicit code dataset provisioning")
+	}
+	const id = "custom-code-ds-1"
+	got, err := provisioner.EnsureCodeDatasetID(ctx, " "+id+" ", " p-code ")
+	must(t, err)
+	if got.ID != id || got.ID == legacy.ID || got.Name != "p-code" || got.CreatedAt == "" {
+		t.Fatal(got)
+	}
+	again, err := provisioner.EnsureCodeDatasetID(ctx, id, "different-name")
+	must(t, err)
+	if again != got {
+		t.Fatalf("idempotent result = %+v, want %+v", again, got)
+	}
+	var kind string
+	must(t, e.store.Reader().QueryRowContext(ctx, "SELECT kind FROM datasets WHERE id=?", id).Scan(&kind))
+	if kind != "code" {
+		t.Fatal(kind)
+	}
+
+	const uuid = "aabbccdd-aaaa-4bbb-8ccc-ddeeff001122"
+	canonical, err := provisioner.EnsureCodeDatasetID(ctx, " {"+strings.ToUpper(uuid)+"} ", "")
+	must(t, err)
+	if canonical.ID != uuid || canonical.Name != uuid {
+		t.Fatal(canonical)
+	}
+	again, err = provisioner.EnsureCodeDatasetID(ctx, uuid, "different-name")
+	must(t, err)
+	if again != canonical {
+		t.Fatal(again)
+	}
+	_, err = provisioner.EnsureCodeDatasetID(ctx, " ", "p-code")
+	expectError(t, err, engine.ErrInvalidArgument)
+}
+
+func TestRevokeCodePaths(t *testing.T) {
+	for _, scenario := range []string{"live", "moved-child", "stat-error", "moved-root"} {
+		t.Run(scenario, func(t *testing.T) {
+			e := openTest(t, nil)
+			ctx := t.Context()
+			parent := t.TempDir()
+			req := engine.CodeIndexRequest{DatasetID: "code", RepoPath: filepath.Join(parent, "repo")}
+			writeScannedFile(t, req.RepoPath, "parent.go", "func parentanchor() {}")
+			writeScannedFile(t, req.RepoPath, "child/secret.go", "func childsecrettoken() {}")
+			writeScannedFile(t, req.RepoPath, "child-extra/public.go", "func neighboranchor() {}")
+			runCodeIndex(t, e, req, 3)
+			otherRoot := filepath.Join(req.RepoPath, "other")
+			writeScannedFile(t, otherRoot, "main.go", "func otherrootsecret() {}")
+			// Exclude descendants in both registered roots.
+			writeScannedFile(t, otherRoot, "nested/private.go", "func nestedsecret() {}")
+			runCodeIndex(t, e, engine.CodeIndexRequest{DatasetID: req.DatasetID, RepoPath: otherRoot}, 2)
+			var id, hash string
+			must(t, e.store.Reader().QueryRowContext(ctx, "SELECT id,content_hash FROM documents WHERE source_path='child/secret.go'").Scan(&id, &hash))
+			childChunks := rawFTSIDs(t, e, "childsecrettoken")
+			if len(childChunks) != 1 {
+				t.Fatal(childChunks)
+			}
+			// Revocation must also clear vectors and provenance created by extraction.
+			var vecTable string
+			write(t, e, func(tx *sql.Tx) error {
+				var err error
+				vecTable, err = ensureVecTable(ctx, tx, 4)
+				if err != nil {
+					return err
+				}
+				_, err = tx.ExecContext(ctx, "INSERT INTO "+vecTable+"(chunk_id,dataset_id,kind,embedding) VALUES(?,?,?,?)",
+					childChunks[0], req.DatasetID, "code", vectorBytes([]float32{1, 0, 0, 0}))
+				return err
+			})
+			write(t, e, func(tx *sql.Tx) error {
+				return UpsertEntitiesAndEdgesTx(ctx, tx, req.DatasetID, id, hash, []EntityInput{{Name: "ChildOnlyEntity", Type: "concept"}}, nil)
+			})
+			switch scenario {
+			case "moved-child", "stat-error":
+				child := filepath.Join(req.RepoPath, "child")
+				must(t, os.Rename(child, filepath.Join(parent, "moved")))
+				if scenario == "stat-error" {
+					must(t, os.Symlink("child", child))
+					_, err := os.Stat(child)
+					expectError(t, err, syscall.ELOOP)
+				}
+			case "moved-root":
+				must(t, os.Rename(req.RepoPath, filepath.Join(parent, "moved")))
+			}
+			revoker, ok := engine.AsCodePathRevoker(e)
+			if !ok {
+				t.Fatal("missing code path revocation")
+			}
+			paths := []string{filepath.Join(req.RepoPath, "child"), filepath.Join(otherRoot, "nested")}
+			must(t, revoker.RevokeCodePaths(ctx, "unprovisioned", paths))
+			must(t, revoker.RevokeCodePaths(ctx, " code ", paths))
+			must(t, revoker.RevokeCodePaths(ctx, req.DatasetID, paths))
+			expectError(t, revoker.RevokeCodePaths(ctx, " ", paths), engine.ErrInvalidArgument)
+
+			var state, revoked string
+			var chunks, sources, unprovisioned, vectors int
+			must(t, e.store.Reader().QueryRowContext(ctx, `SELECT lifecycle_state,index_revoked_at,
+				(SELECT count(*) FROM chunks WHERE document_id=documents.id),
+				(SELECT count(*) FROM edge_sources WHERE document_id=documents.id),
+				(SELECT count(*) FROM datasets WHERE id='unprovisioned')
+				FROM documents WHERE id=?`, id).Scan(&state, &revoked, &chunks, &sources, &unprovisioned))
+			must(t, e.store.Reader().QueryRowContext(ctx, "SELECT count(*) FROM "+vecTable+" WHERE chunk_id=?", childChunks[0]).Scan(&vectors))
+			if state != "deleted" || revoked == "" || chunks != 0 || sources != 0 || unprovisioned != 0 || vectors != 0 {
+				t.Fatalf("state=%q revoked=%q chunks=%d sources=%d new datasets=%d vectors=%d", state, revoked, chunks, sources, unprovisioned, vectors)
+			}
+			for _, name := range []string{"childsecrettoken", "nestedsecret"} {
+				if len(rawFTSIDs(t, e, name)) != 0 {
+					t.Fatalf("FTS still contains %s", name)
+				}
+			}
+			for _, name := range []string{"parentanchor", "neighboranchor", "otherrootsecret"} {
+				if len(rawFTSIDs(t, e, name)) != 1 {
+					t.Fatalf("FTS lost %s", name)
+				}
+			}
+			graph, err := e.Graph(ctx, engine.GraphRequest{Scope: engine.Scope{DatasetID: req.DatasetID}})
+			must(t, err)
+			if len(graph.Edges) != 6 || slices.ContainsFunc(graph.Nodes, func(n engine.GraphNode) bool {
+				return slices.Contains([]string{"childsecrettoken", "child/secret.go", "ChildOnlyEntity", "nestedsecret", "nested/private.go"}, n.Label)
+			}) {
+				t.Fatalf("graph after revocation = %+v", graph)
+			}
+		})
+	}
+}
+
+func insertLegacyEntity(t *testing.T, e *Engine, ds, name string) {
+	t.Helper()
+	write(t, e, func(tx *sql.Tx) error {
+		_, err := tx.Exec("INSERT INTO entities(id,dataset_id,name,entity_type,norm_name,updated_at) VALUES(?,?,?,'concept',?,?)",
+			ds+"-"+name, ds, name, NormalizeText(name), nowText())
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec("INSERT INTO entity_aliases(dataset_id,norm_alias,entity_id) VALUES(?,?,?)", ds, NormalizeText(name), ds+"-"+name)
+		return err
+	})
+}
+
+func TestCodeRecallRequiresPositiveNonCodeProvenance(t *testing.T) {
+	e := openTest(t, nil)
+	ctx := t.Context()
+	mixed := engine.Scope{DatasetID: "mixed"}
+	memory := ingestDoc(t, e, mixed.DatasetID, "Memory source", nil)
+	execSQL(t, e, "UPDATE documents SET kind='memory' WHERE id=?", memory.DocumentID)
+	write(t, e, func(tx *sql.Tx) error {
+		return UpsertEntitiesAndEdgesTx(ctx, tx, mixed.DatasetID, memory.DocumentID, memory.ContentHash,
+			[]EntityInput{{Name: "SharedSymbol", Type: "Symbol"}}, nil)
+	})
+	repo := t.TempDir()
+	writeScannedFile(t, repo, "shared.go", "func SharedSymbol() {}")
+	runCodeIndex(t, e, engine.CodeIndexRequest{DatasetID: mixed.DatasetID, RepoPath: repo}, 1)
+	insertLegacyEntity(t, e, mixed.DatasetID, "MixedLegacy")
+	code, err := e.EnsureDataset(ctx, "code-only")
+	must(t, err)
+	insertLegacyEntity(t, e, code.ID, "CodeLegacy")
+	ingestDoc(t, e, "pure", "Legacy source", nil)
+	insertLegacyEntity(t, e, "pure", "PureLegacy")
+
+	for _, mode := range []engine.SearchMode{engine.SearchModeHybrid, engine.SearchModeGraph} {
+		for _, tc := range []struct {
+			ds, name string
+			want     bool
+		}{
+			{mixed.DatasetID, "SharedSymbol", true},
+			{mixed.DatasetID, "MixedLegacy", false},
+			{code.ID, "CodeLegacy", false},
+			{"pure", "PureLegacy", true},
+		} {
+			t.Run(string(mode)+"/"+tc.name, func(t *testing.T) {
+				out := search(t, e, mode, tc.name, []engine.Scope{{DatasetID: tc.ds}}, engine.SearchFilters{})
+				found := slices.ContainsFunc(out.GraphContext.Entities, func(ent engine.GraphSearchEntity) bool { return ent.Name == tc.name })
+				if found != tc.want || len(out.GraphContext.Facts) != 0 || len(out.GraphContext.Conflicts) != 0 {
+					t.Fatalf("want entity=%v and no facts, got %+v", tc.want, out.GraphContext)
+				}
+			})
+		}
+	}
+}
+
+func TestTargetedGraphPruningOnDocumentDeletion(t *testing.T) {
+	e := openTest(t, nil)
+	ctx := t.Context()
+	scope := engine.Scope{DatasetID: "project"}
+	legacy := ingestDoc(t, e, scope.DatasetID, "Legacy edgeless source", nil)
+	insertLegacyEntity(t, e, scope.DatasetID, "LegacyEntity")
+	modern := ingestDoc(t, e, scope.DatasetID, "Modern edgeless source", nil)
+	write(t, e, func(tx *sql.Tx) error {
+		return UpsertEntitiesAndEdgesTx(ctx, tx, scope.DatasetID, modern.DocumentID, modern.ContentHash,
+			[]EntityInput{{Name: "ModernEntity", Type: "concept"}}, nil)
+	})
+	unrelated := ingestDoc(t, e, scope.DatasetID, "Unrelated edge source", nil)
+	addConflictEdge(t, e, scope.DatasetID, unrelated, "UnrelatedFrom", "UnrelatedTo", "Unrelated fact")
+	must(t, e.DeleteItem(ctx, scope, unrelated.DocumentID))
+	assertEntityNames(t, e, scope.DatasetID, "LegacyEntity", "ModernEntity")
+	must(t, e.DeleteItem(ctx, scope, legacy.DocumentID))
+	assertEntityNames(t, e, scope.DatasetID, "LegacyEntity", "ModernEntity")
+	must(t, e.DeleteItem(ctx, scope, modern.DocumentID))
+	assertEntityNames(t, e, scope.DatasetID, "LegacyEntity")
+}
+
+func assertEntityNames(t *testing.T, e *Engine, ds string, want ...string) {
+	t.Helper()
+	rows, err := e.store.Reader().QueryContext(t.Context(), "SELECT name FROM entities WHERE dataset_id=? ORDER BY name", ds)
+	must(t, err)
+	names, err := collectRows(rows, func(rows *sql.Rows) (string, error) {
+		var name string
+		err := rows.Scan(&name)
+		return name, err
+	})
+	must(t, err)
+	if !slices.Equal(names, want) {
+		t.Fatalf("entities=%v, want %v", names, want)
+	}
+}
+
+func TestCodeScanBatchPrunesOnlyReplacedEntities(t *testing.T) {
+	e := openTest(t, nil)
+	ctx := t.Context()
+	req := engine.CodeIndexRequest{DatasetID: "mixed", RepoPath: t.TempDir()}
+	ingestDoc(t, e, req.DatasetID, "Legacy edgeless source", nil)
+	insertLegacyEntity(t, e, req.DatasetID, "LegacyEntity")
+	modern := ingestDoc(t, e, req.DatasetID, "Modern edgeless source", nil)
+	write(t, e, func(tx *sql.Tx) error {
+		return UpsertEntitiesAndEdgesTx(ctx, tx, req.DatasetID, modern.DocumentID, modern.ContentHash,
+			[]EntityInput{{Name: "ModernEntity", Type: "concept"}}, nil)
+	})
+	const files = 210
+	for i := range files {
+		writeScannedFile(t, req.RepoPath, fmt.Sprintf("file%d.go", i), fmt.Sprintf("func OldSymbol%d() {}", i))
+	}
+	runCodeIndex(t, e, req, files)
+	for i := range files {
+		writeScannedFile(t, req.RepoPath, fmt.Sprintf("file%d.go", i), fmt.Sprintf("func NewSymbol%d() {}", i))
+	}
+	start := time.Now()
+	runCodeIndex(t, e, req, files)
+	elapsed := time.Since(start)
+	var old, current, unrelated int
+	must(t, e.store.Reader().QueryRowContext(ctx, `SELECT
+		count(*) FILTER (WHERE name LIKE 'OldSymbol%'),count(*) FILTER (WHERE name LIKE 'NewSymbol%'),
+		count(*) FILTER (WHERE name IN ('LegacyEntity','ModernEntity')) FROM entities WHERE dataset_id=?`,
+		req.DatasetID).Scan(&old, &current, &unrelated))
+	if old != 0 || current != files || unrelated != 2 {
+		t.Fatalf("batch result old=%d current=%d unrelated=%d", old, current, unrelated)
+	}
+	if elapsed >= 10*time.Second {
+		t.Fatalf("batch publication took %s", elapsed)
+	}
+	t.Logf("batch publication: %s", elapsed)
+}
+
+func TestCodeGraphSelectsCompleteEndpointPairs(t *testing.T) {
+	e := openTest(t, nil)
+	req := engine.CodeIndexRequest{DatasetID: "code", RepoPath: t.TempDir()}
+	for i := range 251 {
+		writeScannedFile(t, req.RepoPath, fmt.Sprintf("file%03d.go", i), fmt.Sprintf("func First%d() {}\nfunc Second%d() {}", i, i))
+	}
+	runCodeIndex(t, e, req, 251)
+	for _, filter := range []string{"", "First0", "codefile", "edge-source-set"} {
+		t.Run(filter, func(t *testing.T) {
+			if filter == "edge-source-set" {
+				execSQL(t, e, `UPDATE documents SET metadata_json=json_set(metadata_json,'$.node_set',json('["edge-source-set"]'))
+					WHERE source_path='file000.go'`)
+			}
+			graph, err := e.Graph(t.Context(), engine.GraphRequest{Scope: engine.Scope{DatasetID: req.DatasetID}, Filter: filter})
+			must(t, err)
+			if len(graph.Nodes) == 0 || len(graph.Nodes) > 300 || len(graph.Edges) > 1500 ||
+				!slices.ContainsFunc(graph.Edges, func(edge engine.GraphEdge) bool { return edge.Relationship == "defines" }) {
+				t.Fatalf("filter=%q nodes=%d edges=%d, want a bounded graph containing defines edges", filter, len(graph.Nodes), len(graph.Edges))
+			}
+			ids := map[string]bool{}
+			for _, node := range graph.Nodes {
+				ids[node.ID] = true
+			}
+			for _, edge := range graph.Edges {
+				if !ids[edge.Source] || !ids[edge.Target] {
+					t.Fatalf("edge %s has a missing endpoint", edge.ID)
+				}
+			}
+		})
+	}
+}
+
+func TestSameContentCodeRenamePreservesExtractedGraph(t *testing.T) {
+	e, digest := openToolGraphTest(t, func(_ context.Context, req CompletionRequest) (string, error) {
+		switch req.SchemaName {
+		case "GraphExtraction":
+			entities := strings.TrimSuffix(testEntities, "]") + `,{"name":"Standalone","entity_type":"concept","summary":"","aliases":[]}]`
+			return "{" + strings.Replace(graphJSON(""), testEntities, entities, 1) + "}", nil
+		case "ConflictReview":
+			return `{"reviewed_entity_ids":[],"supersessions":[]}`, nil
+		default:
+			return "", fmt.Errorf("unexpected schema %q", req.SchemaName)
+		}
+	})
+	ctx := t.Context()
+	req := engine.CodeIndexRequest{DatasetID: "code", RepoPath: t.TempDir()}
+	scope := engine.Scope{DatasetID: req.DatasetID}
+	writeScannedFile(t, req.RepoPath, "before.go", "func Storage() {}")
+	runCodeIndex(t, e, req, 1)
+	var id string
+	must(t, e.store.Reader().QueryRowContext(ctx, "SELECT id FROM documents WHERE source_path='before.go'").Scan(&id))
+	out, err := e.Extract(ctx, engine.ExtractRequest{Scope: scope, Mode: engine.ExtractModeDocuments, DocIDs: []string{id}, ExpectedModelDigest: digest})
+	must(t, err)
+	if !slices.Equal(out.TouchedDocIDs, []string{id}) {
+		t.Fatal(out)
+	}
+
+	must(t, os.Rename(filepath.Join(req.RepoPath, "before.go"), filepath.Join(req.RepoPath, "after.go")))
+	runCodeIndex(t, e, req, 1)
+	var state, path, heading string
+	var standalone bool
+	var static, semantic int
+	must(t, e.store.Reader().QueryRowContext(ctx, `SELECT extract_state,source_path,
+		(SELECT heading_path FROM chunks WHERE document_id=d.id LIMIT 1),
+		EXISTS(SELECT 1 FROM json_each(d.metadata_json,'$.graph_entity_ids') j JOIN entities e ON e.id=j.value WHERE e.name='Standalone')
+		FROM documents d WHERE id=?`, id).Scan(&state, &path, &heading, &standalone))
+	must(t, e.store.Reader().QueryRowContext(ctx, `SELECT
+		count(*) FILTER (WHERE g.rel='defines' AND src.name='after.go'),
+		count(*) FILTER (WHERE g.rel='uses' AND src.name='Store' AND s.document_id=?)
+		FROM edges g JOIN entities src ON src.id=g.src_id JOIN edge_sources s ON s.edge_id=g.id`, id).Scan(&static, &semantic))
+	if state != "extracted" || path != "after.go" || !strings.Contains(heading, "after.go") || !standalone ||
+		static != 1 || semantic != 1 {
+		t.Fatalf("state=%q path=%q heading=%q standalone=%v static=%d semantic=%d", state, path, heading, standalone, static, semantic)
+	}
+	assertEntityNames(t, e, scope.DatasetID, "SQLite", "Standalone", "Storage", "Store", "after.go")
+
+	writeScannedFile(t, req.RepoPath, "after.go", "func Replacement() {}")
+	runCodeIndex(t, e, req, 1)
+	must(t, e.store.Reader().QueryRowContext(ctx, "SELECT extract_state FROM documents WHERE id=?", id).Scan(&state))
+	if state != "stale" {
+		t.Fatal(state)
+	}
+	assertEntityNames(t, e, scope.DatasetID, "Replacement", "after.go")
+}
+
+func TestDistillationAttributesEntitiesToTheirLesson(t *testing.T) {
+	for _, edgeLesson := range []int{0, 1} {
+		t.Run(fmt.Sprintf("edge-in-lesson-%d", edgeLesson), func(t *testing.T) {
+			var firstQA, secondQA string
+			e, digest := openToolGraphTest(t, func(_ context.Context, req CompletionRequest) (string, error) {
+				switch req.SchemaName {
+				case "CodingDistillAndGraph":
+					return fmt.Sprintf(`{"lessons":[%s,%s],%s}`,
+						lessonJSON(firstQA, "convention", "", "First lesson"),
+						lessonJSON(secondQA, "convention", "", "Second lesson"),
+						graphJSON(fmt.Sprintf(`"lesson_index":%d,`, edgeLesson))), nil
+				case "ConflictReview":
+					return `{"reviewed_entity_ids":[],"supersessions":[]}`, nil
+				default:
+					return "", fmt.Errorf("unexpected schema %q", req.SchemaName)
+				}
+			})
+			ctx := t.Context()
+			firstQA = qaCapture(t, e, "multi", "2026-12-01")
+			input := capture(t, e, "ds", "", "multi", engine.IngestKindCaptureQA,
+				map[string]any{"qa_id": "second", "question": "What else?", "answer": "Keep lessons independent."})
+			secondQA = input.EntryID
+			req := extractionRequest("two-lessons", firstQA, secondQA)
+			req.SessionIDs = []string{"multi"}
+			req.ExpectedModelDigest = digest
+			out, err := e.Extract(ctx, req)
+			must(t, err)
+			if len(out.TouchedDocIDs) != 2 {
+				t.Fatal(out)
+			}
+			assertEntityNames(t, e, req.Scope.DatasetID, "SQLite", "Store")
+			var owner string
+			must(t, e.store.Reader().QueryRowContext(ctx, "SELECT document_id FROM edge_sources").Scan(&owner))
+			must(t, e.DeleteItem(ctx, req.Scope, owner))
+			assertEntityNames(t, e, req.Scope.DatasetID)
+		})
+	}
+}
+
+func TestCodeIndexBackfillsStaticGraphWithoutRechunking(t *testing.T) {
+	e := openTest(t, nil)
+	ctx := t.Context()
+	req := engine.CodeIndexRequest{DatasetID: "code", RepoPath: t.TempDir()}
+	writeScannedFile(t, req.RepoPath, "legacy.go", "func UpgradeAnchor() {}")
+	runCodeIndex(t, e, req, 1)
+	chunks := rawFTSIDs(t, e, "UpgradeAnchor")
+	if len(chunks) != 1 {
+		t.Fatal(chunks)
+	}
+	execSQL(t, e, "UPDATE documents SET metadata_json=json_remove(metadata_json,'$.code_graph_version')")
+	execSQL(t, e, "DELETE FROM entities")
+	runCodeIndex(t, e, req, 1)
+	if got := rawFTSIDs(t, e, "UpgradeAnchor"); !slices.Equal(got, chunks) {
+		t.Fatalf("chunk IDs = %v, want %v", got, chunks)
+	}
+	var version, defines int
+	must(t, e.store.Reader().QueryRowContext(ctx, `SELECT coalesce(json_extract(metadata_json,'$.code_graph_version'),0),
+		(SELECT count(*) FROM edges WHERE rel='defines') FROM documents WHERE source_path='legacy.go'`).Scan(&version, &defines))
+	if version != 1 || defines != 1 {
+		t.Fatalf("backfill version=%d defines=%d", version, defines)
+	}
+	assertEntityNames(t, e, req.DatasetID, "UpgradeAnchor", "legacy.go")
+}
+
+type codeScanDeletionStore struct {
+	Store
+	beforePublish func()
+	writes        int
+	errors        []error
+}
+
+func (s *codeScanDeletionStore) WithWriteTx(ctx context.Context, fn func(*sql.Tx) error) error {
+	s.writes++
+	if s.writes == 2 {
+		s.beforePublish()
+	}
+	err := s.Store.WithWriteTx(ctx, fn)
+	s.errors = append(s.errors, err)
+	return err
+}
+
+func TestCodeScanRetriesPreparationAfterConcurrentDeletion(t *testing.T) {
+	e := openTest(t, nil)
+	ctx := t.Context()
+	req := engine.CodeIndexRequest{DatasetID: "code", RepoPath: t.TempDir()}
+	scope := engine.Scope{DatasetID: req.DatasetID}
+	writeScannedFile(t, req.RepoPath, "a.go", "func firstrestored() {}")
+	writeScannedFile(t, req.RepoPath, "b.go", "func secondrestored() {}")
+	runCodeIndex(t, e, req, 2)
+	var holds []context.Context
+	req.VerifyBinding = func(hold context.Context) error {
+		if len(holds) > 0 && holds[len(holds)-1].Err() != context.Canceled {
+			t.Fatal("previous binding hold still active")
+		}
+		holds = append(holds, hold)
+		return nil
+	}
+	store := e.store
+	wrapper := &codeScanDeletionStore{Store: store}
+	wrapper.beforePublish = func() {
+		e.store = store
+		defer func() { e.store = wrapper }()
+		rows, err := store.Reader().QueryContext(ctx, "SELECT id FROM documents WHERE lifecycle_state='active'")
+		must(t, err)
+		ids, err := collectRows(rows, func(rows *sql.Rows) (string, error) {
+			var id string
+			err := rows.Scan(&id)
+			return id, err
+		})
+		must(t, err)
+		for _, id := range ids {
+			must(t, e.DeleteItem(ctx, scope, id))
+		}
+	}
+	e.store = wrapper
+	runCodeIndex(t, e, req, 2)
+	if len(holds) != 2 || holds[1].Err() != context.Canceled || wrapper.writes != 3 ||
+		wrapper.errors[1] == nil || wrapper.errors[2] != nil {
+		t.Fatalf("binding holds=%d write results=%v", len(holds), wrapper.errors)
+	}
+	for _, name := range []string{"firstrestored", "secondrestored"} {
+		if len(rawFTSIDs(t, e, name)) != 1 {
+			t.Fatal(name)
+		}
+	}
+	assertEntityNames(t, e, req.DatasetID, "a.go", "b.go", "firstrestored", "secondrestored")
+}
+
+func TestAliasSeedsScaleMaterializesMatches(t *testing.T) {
+	e := openTest(t, nil)
+	ctx := t.Context()
+	scope := engine.Scope{DatasetID: "scale-code"}
+	repo := t.TempDir()
+	const files = 1600
+	// Single-token identifiers isolate alias lookup from FTS fan-out on shared words.
+	for i := range files {
+		writeScannedFile(t, repo, fmt.Sprintf("file%04d.go", i), fmt.Sprintf("func scaleentry%d() {}", i))
+	}
+	runCodeIndex(t, e, engine.CodeIndexRequest{DatasetID: scope.DatasetID, RepoPath: repo}, files)
+	var entities, edges, stats int
+	must(t, e.store.Reader().QueryRowContext(ctx, `SELECT
+		(SELECT count(*) FROM entities),(SELECT count(*) FROM edges WHERE rel='defines'),
+		(SELECT count(*) FROM sqlite_schema WHERE name='sqlite_stat1')`).Scan(&entities, &edges, &stats))
+	if entities != 2*files || edges != files || stats != 0 {
+		t.Fatalf("entities=%d defines=%d analyzed=%v", entities, edges, stats != 0)
+	}
+	// Keep this symbol recallable through non-code provenance in a code-heavy dataset.
+	const query = "scaleentry1599"
+	doc := ingestDoc(t, e, scope.DatasetID, "Reference for "+query, nil)
+	write(t, e, func(tx *sql.Tx) error {
+		return UpsertEntitiesAndEdgesTx(ctx, tx, scope.DatasetID, doc.DocumentID, doc.ContentHash,
+			[]EntityInput{{Name: query, Type: "Symbol"}}, nil)
+	})
+	compiled := CompileFTSQuery(query)
+	read(t, e, func(tx *sql.Tx) error {
+		normalized := NormalizeText(query)
+		rows, err := tx.QueryContext(ctx, "EXPLAIN QUERY PLAN "+aliasSeedsSQL(true), normalized, scope.DatasetID,
+			jsonList(append([]string{normalized}, compiled.aliasTerms...)))
+		if err != nil {
+			return err
+		}
+		plan, err := collectRows(rows, func(rows *sql.Rows) (string, error) {
+			var id, parent, unused int
+			var detail string
+			err := rows.Scan(&id, &parent, &unused, &detail)
+			return detail, err
+		})
+		if err != nil {
+			return err
+		}
+		joined := strings.Join(plan, "\n")
+		for _, want := range []string{"MATERIALIZE matched", "SEARCH entity_aliases", "SEARCH e USING", "idx_edges_src", "idx_edges_dst", "idx_docs_active"} {
+			if !strings.Contains(joined, want) {
+				t.Errorf("query plan lacks %q:\n%s", want, joined)
+			}
+		}
+		for _, detail := range plan {
+			if detail == "SCAN e" || strings.HasPrefix(detail, "SCAN e ") || strings.HasPrefix(detail, "SCAN entities") {
+				t.Errorf("query plan scans entities:\n%s", joined)
+			}
+		}
+		start := time.Now()
+		seeds, err := aliasSeeds(ctx, tx, scope.DatasetID, query, compiled, true)
+		elapsed := time.Since(start)
+		if err != nil {
+			return err
+		}
+		if len(seeds) != 1 || seeds[0].Name != query || !seeds[0].hasNonCodeStandalone {
+			t.Fatalf("unexpected seeds: %+v", seeds)
+		}
+		t.Logf("aliasSeeds with %d code files: %s", files, elapsed)
+		if elapsed >= 50*time.Millisecond {
+			t.Errorf("aliasSeeds took %s, want <50ms", elapsed)
+		}
+		return nil
+	})
+	start := time.Now()
+	out := search(t, e, engine.SearchModeHybrid, query, []engine.Scope{scope}, engine.SearchFilters{})
+	elapsed := time.Since(start)
+	t.Logf("hybrid search with %d code files: %s", files, elapsed)
+	if elapsed >= 50*time.Millisecond || len(out.GraphContext.Entities) != 1 || out.GraphContext.Entities[0].Name != query ||
+		len(out.GraphContext.Facts) != 0 || len(out.GraphContext.CodeFacts) != 0 {
+		t.Fatalf("hybrid search took %s (want <50ms), graph=%+v", elapsed, out.GraphContext)
 	}
 }

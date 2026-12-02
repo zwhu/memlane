@@ -224,7 +224,7 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 		case graphFiltered:
 			filter = &chunksFilter
 		case chunksFilter.excludeCode:
-			filter = &recallScope{graphSourceOnly: true, excludeCode: true}
+			filter = &recallScope{graphSourceOnly: true}
 		}
 		return graphSearch(ctx, tx, scope.DatasetID, seeds, out.GraphContext, filter)
 	}

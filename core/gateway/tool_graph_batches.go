@@ -15,8 +15,9 @@ import (
 )
 
 type toolGraphBatchReceipt struct {
-	Intent engine.ToolGraphBatchRequest `json:"intent"`
-	Result engine.ToolGraphBatchResult  `json:"result"`
+	Intent       engine.ToolGraphBatchRequest `json:"intent"`
+	Result       engine.ToolGraphBatchResult  `json:"result"`
+	SkippedKnown bool                         `json:"skipped_known,omitempty"`
 }
 
 func (s *Server) persistToolGraphPayload(ctx context.Context, job domain.ToolGraphJob, payload toolGraphJobPayload, publish bool) error {
@@ -114,7 +115,7 @@ func (s *Server) updateToolGraphBatch(ctx context.Context, operationID string, r
 	if payload.CurrentBatch == nil || payload.CurrentBatch.Token != req.Token {
 		return errors.New("tool_graph_batch_intent_changed")
 	}
-	payload.BatchReceipts = append(payload.BatchReceipts, toolGraphBatchReceipt{req, *receipt})
+	payload.BatchReceipts = append(payload.BatchReceipts, toolGraphBatchReceipt{Intent: req, Result: *receipt, SkippedKnown: true})
 	payload.CurrentBatch = nil
 	return s.persistToolGraphPayload(ctx, job, payload, false)
 }
@@ -123,6 +124,29 @@ func hasPublishedToolGraphBatch(receipts []toolGraphBatchReceipt) bool {
 	return slices.ContainsFunc(receipts, func(batch toolGraphBatchReceipt) bool {
 		return batch.Result.Outcome == "completed" && batch.Result.DocumentID != "" && !batch.Result.Skipped
 	})
+}
+
+func (s *Server) hasPublishedToolGraphBatches(ctx context.Context, scope engine.Scope, receipts []toolGraphBatchReceipt) bool {
+	_, batched := s.cfg.Engine.(engine.ToolGraphBatchEngine)
+	for _, batch := range receipts {
+		if batch.Result.Outcome != "completed" || batch.Result.DocumentID == "" || batch.Result.Skipped {
+			continue
+		}
+		if batch.SkippedKnown || !batched {
+			return true
+		}
+		// Legacy receipts can carry a reserved document ID for an empty graph.
+		itemScope := scope
+		if batch.Intent.Scope.DatasetID != "" {
+			itemScope = batch.Intent.Scope
+		}
+		_, err := s.cfg.Engine.GetItem(ctx, itemScope, batch.Result.DocumentID)
+		if errors.Is(err, engine.ErrNotFound) || errors.Is(err, engine.ErrDatasetNotProvisioned) {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 func toolGraphScopeSettled(payload toolGraphJobPayload) bool {
@@ -146,10 +170,11 @@ func (s *Server) finishToolGraphBatch(ctx context.Context, operationID string, r
 	if err := json.Unmarshal([]byte(job.PayloadJSON), &payload); err != nil {
 		return err
 	}
+	scope := engine.Scope{DatasetID: job.DatasetID, UserID: job.UserID}
 	if job.Status == "queued" || job.Status == "running" {
 		if payload.CurrentBatch == nil && (runErr == nil || toolGraphScopeSettled(payload)) {
 			job.Status, job.EndedAt = "completed", toolGraphNowUTC()
-			return s.persistToolGraphPayload(ctx, job, payload, hasPublishedToolGraphBatch(payload.BatchReceipts))
+			return s.persistToolGraphPayload(ctx, job, payload, s.hasPublishedToolGraphBatches(ctx, scope, payload.BatchReceipts))
 		}
 		job.Status, job.ErrorCode = "stopping", sanitizeError(runErr)
 		payload.StopOutcome = "failed"
@@ -162,7 +187,7 @@ func (s *Server) finishToolGraphBatch(ctx context.Context, operationID string, r
 	}
 	if payload.CurrentBatch == nil {
 		job.Status, job.EndedAt = payload.StopOutcome, toolGraphNowUTC()
-		return s.persistToolGraphPayload(ctx, job, payload, hasPublishedToolGraphBatch(payload.BatchReceipts))
+		return s.persistToolGraphPayload(ctx, job, payload, s.hasPublishedToolGraphBatches(ctx, scope, payload.BatchReceipts))
 	}
 	return s.persistToolGraphPayload(ctx, job, payload, false)
 }
@@ -209,7 +234,7 @@ func (s *Server) cleanupToolGraphBatch(ctx context.Context, operationID string, 
 		if payload.CurrentBatch == nil || payload.CurrentBatch.Token != req.Token {
 			return errors.New("tool_graph_batch_intent_changed")
 		}
-		payload.BatchReceipts = append(payload.BatchReceipts, toolGraphBatchReceipt{*req, receipt})
+		payload.BatchReceipts = append(payload.BatchReceipts, toolGraphBatchReceipt{Intent: *req, Result: receipt, SkippedKnown: true})
 		payload.CurrentBatch = nil
 	} else if payload.CurrentBatch != nil {
 		return errors.New("tool_graph_batch_intent_changed")
@@ -221,7 +246,8 @@ func (s *Server) cleanupToolGraphBatch(ctx context.Context, operationID string, 
 	if job.Status == "failed" && toolGraphScopeSettled(payload) {
 		job.Status, job.ErrorCode = "completed", ""
 	}
-	if err := s.persistToolGraphPayload(ctx, job, payload, hasPublishedToolGraphBatch(payload.BatchReceipts)); err != nil {
+	scope := engine.Scope{DatasetID: job.DatasetID, UserID: job.UserID}
+	if err := s.persistToolGraphPayload(ctx, job, payload, s.hasPublishedToolGraphBatches(ctx, scope, payload.BatchReceipts)); err != nil {
 		return err
 	}
 	if s.inbox != nil {
@@ -460,8 +486,10 @@ func (s *Server) runQueuedToolGraph(ctx context.Context, projectID string, req e
 			return result, err
 		}
 	}
-	for _, reviewed := range payload.Scope {
-		result.TouchedDocIDs = append(result.TouchedDocIDs, reviewed.SessionID)
+	if s.hasPublishedToolGraphBatches(finish, req.Scope, payload.BatchReceipts) {
+		for _, reviewed := range payload.Scope {
+			result.TouchedDocIDs = append(result.TouchedDocIDs, reviewed.SessionID)
+		}
 	}
 	return result, nil
 }

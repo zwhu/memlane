@@ -686,12 +686,18 @@ func extractionBeforeRequest(err error) error {
 }
 
 func runImmediateCaptureExtraction(ctx context.Context, store *domain.Store, runner engine.MemoryEngine, items []domain.CaptureInboxItem, req engine.ExtractRequest, publish bool, coordinator ...*Server) ([]domain.CaptureInboxItem, error) {
+	confirmed, _, err := runImmediateCaptureExtractionWithPublished(ctx, store, runner, items, req, publish, coordinator...)
+	return confirmed, err
+}
+
+func runImmediateCaptureExtractionWithPublished(ctx context.Context, store *domain.Store, runner engine.MemoryEngine, items []domain.CaptureInboxItem, req engine.ExtractRequest, publish bool, coordinator ...*Server) ([]domain.CaptureInboxItem, bool, error) {
 	job, err := store.ClaimMessageExtraction(ctx, items)
 	if errors.Is(err, domain.ErrNotFound) {
-		return confirmedImmediateMembers(ctx, store, items)
+		confirmed, err := confirmedImmediateMembers(ctx, store, items)
+		return confirmed, false, err
 	}
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	historicalTrace := req.Mode == engine.ExtractModeToolGraph && items[0].Kind == string(engine.IngestKindCaptureTrace)
 	var result engine.ExtractResult
@@ -706,7 +712,7 @@ func runImmediateCaptureExtraction(ctx context.Context, store *domain.Store, run
 	if isToolGraphCleanupPending(err) {
 		finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		return nil, errors.Join(err, store.DeferToolGraphBlockedExtraction(finish, job))
+		return nil, false, errors.Join(err, store.DeferToolGraphBlockedExtraction(finish, job))
 	}
 	if historicalTrace && err == nil && result.OK {
 		if len(req.ExpectedEntryIDs) == 0 || slices.ContainsFunc(req.ExpectedEntryIDs, func(id string) bool {
@@ -725,27 +731,31 @@ func runImmediateCaptureExtraction(ctx context.Context, store *domain.Store, run
 		covered = job.EntryIDs
 	}
 	state, message := extractionCompletion(result, err, covered)
+	effectivePublish := publish
+	if req.Mode == engine.ExtractModeToolGraph {
+		effectivePublish = publish && len(result.TouchedDocIDs) > 0
+	}
 	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	allConfirmed, persistErr := store.CompleteExtractionWithCatalog(finish, job, state, message, result.PipelineRunID, covered, publish)
+	allConfirmed, persistErr := store.CompleteExtractionWithCatalog(finish, job, state, message, result.PipelineRunID, covered, effectivePublish)
 	if persistErr != nil {
-		return nil, errors.Join(err, persistErr)
+		return nil, false, errors.Join(err, persistErr)
 	}
 	if state == "unknown" {
 		confirmed, resultErr := confirmedImmediateMembers(finish, store, items)
 		if allConfirmed && len(confirmed) == len(items) && resultErr == nil {
-			return confirmed, nil
+			return confirmed, false, nil
 		}
-		return confirmed, errors.Join(errExtractionResultUnconfirmed, resultErr, err)
+		return confirmed, false, errors.Join(errExtractionResultUnconfirmed, resultErr, err)
 	}
 	if state == "succeeded" {
 		confirmed, resultErr := confirmedImmediateMembers(finish, store, items)
-		return confirmed, resultErr
+		return confirmed, effectivePublish, resultErr
 	}
 	if err == nil {
 		err = errors.New(message)
 	}
-	return nil, err
+	return nil, false, err
 }
 
 func confirmedImmediateMembers(ctx context.Context, store *domain.Store, items []domain.CaptureInboxItem) ([]domain.CaptureInboxItem, error) {
@@ -1936,6 +1946,7 @@ func (w *InboxWorker) process(ctx context.Context, item domain.CaptureInboxItem,
 		}
 		return 0, nil
 	}
+	var toolGraphPublished bool
 	if !isTraceOnly {
 		model, err := w.expectedDigest(ctx)
 		if err != nil {
@@ -1957,7 +1968,7 @@ func (w *InboxWorker) process(ctx context.Context, item domain.CaptureInboxItem,
 			extractReq.Mode = engine.ExtractModeConflictReview
 		}
 		extractStart := w.clock()
-		_, err = runImmediateCaptureExtraction(ctx, w.cfg.Store, w.cfg.Engine, []domain.CaptureInboxItem{item}, extractReq, w.cfg.Projector != nil, w.server)
+		_, toolGraphPublished, err = runImmediateCaptureExtractionWithPublished(ctx, w.cfg.Store, w.cfg.Engine, []domain.CaptureInboxItem{item}, extractReq, w.cfg.Projector != nil, w.server)
 		extractDur := w.clock().Sub(extractStart)
 		if err != nil {
 			if isToolGraphCleanupPending(err) {
@@ -1979,7 +1990,7 @@ func (w *InboxWorker) process(ctx context.Context, item domain.CaptureInboxItem,
 		if err := w.syncDatasetSessions(ctx, item.DatasetID); err != nil {
 			return cooldownDur, &catalogPublishError{datasetID: item.DatasetID, projectID: item.ProjectID, err: err}
 		}
-	} else {
+	} else if mode != captureExtractToolGraph || toolGraphPublished {
 		if err := w.syncDatasetCatalog(ctx, item.DatasetID); err != nil {
 			return cooldownDur, &catalogPublishError{datasetID: item.DatasetID, projectID: item.ProjectID, err: err}
 		}

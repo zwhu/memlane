@@ -16,6 +16,7 @@ import (
 	"sync"
 
 	"github.com/zwhu/memlane/core/domain"
+	"github.com/zwhu/memlane/core/engine"
 )
 
 func (s *Server) RegistryLocker() sync.Locker { return &s.registryMu }
@@ -332,6 +333,38 @@ func (s *Server) validProject(ctx context.Context, p domain.Project) error {
 	return nil
 }
 
+// revokeAffectedCodePathsLocked runs under registryMu before publishing the project binding.
+func (s *Server) revokeAffectedCodePathsLocked(ctx context.Context, project domain.Project) error {
+	revoker, ok := engine.AsCodePathRevoker(s.cfg.Engine)
+	if !ok {
+		return nil
+	}
+	projects, err := s.cfg.Store.ListProjects(ctx)
+	if err != nil {
+		return err
+	}
+	childPaths := boundaryPathsForAliases(project.Aliases)
+	hasCodeDataset := strings.TrimSpace(project.CodeDatasetID) != ""
+	var otherAliases []string
+	for _, other := range projects {
+		if other.ID == project.ID {
+			continue
+		}
+		if len(childPaths) > 0 && strings.TrimSpace(other.CodeDatasetID) != "" {
+			if err := revoker.RevokeCodePaths(ctx, other.CodeDatasetID, childPaths); err != nil {
+				return err
+			}
+		}
+		if hasCodeDataset {
+			otherAliases = append(otherAliases, other.Aliases...)
+		}
+	}
+	if otherPaths := boundaryPathsForAliases(otherAliases); len(otherPaths) > 0 {
+		return revoker.RevokeCodePaths(ctx, project.CodeDatasetID, otherPaths)
+	}
+	return nil
+}
+
 // Both generation helpers require registryMu to be held.
 func (s *Server) projectBindingGen(projectID string) uint64 {
 	return s.bindingGen[projectID]
@@ -390,6 +423,11 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, err)
 		return
 	}
+	if err := s.revokeAffectedCodePathsLocked(ctx, p); err != nil {
+		s.registryMu.Unlock()
+		writeEngineError(w, err)
+		return
+	}
 	if err := s.cfg.Store.UpsertProject(ctx, p); err != nil {
 		s.registryMu.Unlock()
 		writeDomainError(w, err)
@@ -432,6 +470,10 @@ func (s *Server) changeProject(w http.ResponseWriter, r *http.Request, change fu
 	change(&p)
 	if err := s.validProject(ctx, p); err != nil {
 		writeDomainError(w, err)
+		return
+	}
+	if err := s.revokeAffectedCodePathsLocked(ctx, p); err != nil {
+		writeEngineError(w, err)
 		return
 	}
 	if err := s.cfg.Store.UpsertProject(ctx, p); err != nil {

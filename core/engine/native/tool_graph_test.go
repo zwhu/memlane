@@ -684,3 +684,14 @@ func TestNativeToolGraphCleanupReportsWhetherCommittedDocumentExists(t *testing.
 		})
 	}
 }
+
+func TestToolGraphNodeSetsExcludeUncategorized(t *testing.T) {
+	got := toolGraphNodeSets([]RawEntryRow{{Payload: map[string]any{
+		"node_set":  []any{"uncategorized", "from_trace"},
+		"node_sets": []any{"tools", " UNCATEGORIZED "},
+	}}}, []string{"Uncategorized", "from_request"})
+	want := []string{"tool_graph", "from_trace", "tools", "from_request"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("node sets = %v, want %v", got, want)
+	}
+}

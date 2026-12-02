@@ -134,6 +134,10 @@ func (s *Server) ensureProjectCodeDataset(w http.ResponseWriter, r *http.Request
 	}
 	project.CodeDatasetID = codeDS
 	project.CodeConfigured = true
+	if err := s.revokeAffectedCodePathsLocked(ctx, project); err != nil {
+		writeEngineError(w, err)
+		return
+	}
 	if err := s.cfg.Store.UpsertProject(ctx, project); err != nil {
 		writeDomainError(w, err)
 		return
@@ -174,7 +178,13 @@ func (s *Server) ensureBoundProjectCodeDataset(w http.ResponseWriter, ctx contex
 		}
 	}
 	if ensure {
-		rec, err := indexer.EnsureDataset(ctx, existing)
+		var rec engine.DatasetRecord
+		var err error
+		if provisioner, ok := engine.AsCodeDatasetProvisioner(s.cfg.Engine); ok {
+			rec, err = provisioner.EnsureCodeDatasetID(ctx, existing, project.ID+"-code")
+		} else {
+			rec, err = indexer.EnsureDataset(ctx, existing)
+		}
 		if err != nil {
 			writeEngineError(w, err)
 			return

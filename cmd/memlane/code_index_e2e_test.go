@@ -180,9 +180,16 @@ func TestNativeCodeIndexGatewayChildProjectACL(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		preexisting bool
+		addAlias    bool
+		moveChild   bool
+		rebind      string
 	}{
 		{name: "excluded on first index"},
 		{name: "revoked after child registration", preexisting: true},
+		{name: "revoked after child alias addition", preexisting: true, addAlias: true},
+		{name: "revoked while child directory is missing", preexisting: true, moveChild: true},
+		{name: "revoked when patch rebinds the parent dataset", preexisting: true, rebind: "patch"},
+		{name: "revoked when provisioning rebinds the parent dataset", preexisting: true, rebind: "provision"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -232,23 +239,64 @@ func TestNativeCodeIndexGatewayChildProjectACL(t *testing.T) {
 					t.Fatalf("child symbol before registration = %+v", hits)
 				}
 			}
-			register("child", child)
+			moved := filepath.Join(t.TempDir(), "moved")
+			if tc.moveChild {
+				require(t, os.Rename(child, moved))
+			}
+			if tc.rebind != "" {
+				nativeHandlerRequest(t, handler, "PATCH", "/api/projects/parent", `{"code_dataset_id":""}`, http.StatusOK)
+			}
+			if tc.addAlias {
+				register("child", t.TempDir())
+				body, err := json.Marshal(map[string]string{"path": child})
+				require(t, err)
+				nativeHandlerRequest(t, handler, "POST", "/api/projects/child/aliases", string(body), http.StatusOK)
+			} else {
+				register("child", child)
+			}
+			switch tc.rebind {
+			case "patch":
+				nativeHandlerRequest(t, handler, "PATCH", "/api/projects/parent", `{"code_dataset_id":"`+codeDS+`"}`, http.StatusOK)
+			case "provision":
+				rebound := nativeHandlerRequest(t, handler, "POST", "/api/projects/parent/code-dataset", "{}", http.StatusOK)
+				if rebound["id"] != codeDS {
+					t.Fatalf("expected provisioning to rebind the original dataset %s, got %v", codeDS, rebound)
+				}
+			}
 			var denied map[string]any
 			codeIndexGatewayRequest(t, handler, "POST", "/recall",
 				`{"project_id":"child","query":"ChildCompass","mode":"code","channel":"explicit"}`, agentToken, http.StatusForbidden, &denied)
+			assertParentScope := func() {
+				t.Helper()
+				if hits := recall("ChildCompass"); len(hits) != 0 {
+					t.Fatalf("child symbol in parent code dataset = %+v", hits)
+				}
+				if hits := recall("ParentSundial"); len(hits) != 1 || hits[0].DatasetID != codeDS {
+					t.Fatalf("parent symbol = %+v", hits)
+				}
+			}
+			if tc.preexisting {
+				assertParentScope()
+			}
 			index(1)
-			if hits := recall("ChildCompass"); len(hits) != 0 {
-				t.Fatalf("child symbol in parent code dataset = %+v", hits)
+			if tc.moveChild {
+				require(t, os.Rename(moved, child))
+				assertParentScope()
+				index(1)
 			}
-			if hits := recall("ParentSundial"); len(hits) != 1 || hits[0].DatasetID != codeDS {
-				t.Fatalf("parent symbol = %+v", hits)
-			}
+			assertParentScope()
 		})
 	}
 }
 
 func TestNativeCodeIndexGatewayPreboundDataset(t *testing.T) {
-	const codeDS = "aabbccdd-aaaa-4bbb-8ccc-ddeeff001122"
+	for _, codeDS := range []string{"aabbccdd-aaaa-4bbb-8ccc-ddeeff001122", "custom-code-ds-1"} {
+		t.Run(codeDS, func(t *testing.T) { testNativeCodeIndexGatewayPreboundDataset(t, codeDS) })
+	}
+}
+
+func testNativeCodeIndexGatewayPreboundDataset(t *testing.T, codeDS string) {
+	t.Helper()
 	_, _, handler := newCodeIndexGateway(t, "prebound-reader", "prebound-code-index-reader-key")
 	repo := t.TempDir()
 	require(t, os.WriteFile(filepath.Join(repo, "main.go"), []byte("func PreboundEntry() {}"), 0600))
@@ -265,8 +313,13 @@ func TestNativeCodeIndexGatewayPreboundDataset(t *testing.T) {
 		t.Fatal(missing)
 	}
 	dataset := nativeHandlerRequest(t, handler, "POST", projectRoute+"/code-dataset", "{}", http.StatusOK)
-	if dataset["id"] != codeDS {
+	if dataset["id"] != codeDS || dataset["name"] != "prebound-code" {
 		t.Fatal(dataset)
+	}
+	var activity engine.CodeActivitySnapshot
+	codeIndexGatewayRequest(t, handler, "GET", projectRoute+"/code-activity", "", nativeTestManagement, http.StatusOK, &activity)
+	if activity.CodeDatasetID != codeDS {
+		t.Fatal(activity)
 	}
 	var indexed engine.CodeIndexResult
 	codeIndexGatewayRequest(t, handler, "POST", projectRoute+"/code-index", "{}", nativeTestManagement, http.StatusOK, &indexed)
