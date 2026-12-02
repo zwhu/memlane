@@ -770,3 +770,143 @@ func TestSessionSubjectUsesOfficialFirstLabelNotRecentTail(t *testing.T) {
 		t.Fatalf("session subject followed a moving tail: %q %v", i.Title, err)
 	}
 }
+
+func TestAgentKindIconParityWithoutIDPrefix(t *testing.T) {
+	ctx := context.Background()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const (
+		projectID  = "e2e-native-proj"
+		datasetID  = "5c7be6c1-5f9c-408b-bccc-53ecec37e798"
+		token      = "non-prefix-agent-kind-management-token"
+		agentID    = "e2e-codex-agent"
+		randomID   = "x9k2m8p1"
+		sessionID  = "e2e-sess-reversal-3"
+		claudeSess = "plain-sess-77"
+		docID      = "doc-non-prefix-codex"
+	)
+
+	store, err := domain.OpenStore(filepath.Join(t.TempDir(), "memlane.sqlite3"))
+	check(err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	check(store.UpsertProject(ctx, domain.Project{
+		ID: projectID, Name: "E2E Native Project", DatasetID: datasetID, Aliases: []string{t.TempDir()},
+	}))
+	check(store.UpsertAgent(ctx, domain.Agent{ID: agentID, Kind: "codex", Name: "E2E Codex Agent"}))
+	check(store.UpsertAgent(ctx, domain.Agent{ID: randomID, Kind: "claude_code", Name: "Custom Claude"}))
+
+	check(store.UpsertCatalogSession(ctx, domain.CatalogSession{
+		DatasetID: datasetID, UserID: "u-codex", SessionID: sessionID, AgentID: agentID,
+		LastActivityAt: "2026-12-02T02:30:00Z", IsTopLevel: true, SortTSDescKey: -300,
+	}))
+	check(store.UpsertCatalogSession(ctx, domain.CatalogSession{
+		DatasetID: datasetID, UserID: "u-claude", SessionID: claudeSess, AgentID: randomID,
+		LastActivityAt: "2026-12-02T02:20:00Z", IsTopLevel: true, SortTSDescKey: -200,
+	}))
+	check(store.UpsertCatalogDoc(ctx, domain.CatalogDoc{
+		DatasetID: datasetID, DocID: docID, Kind: "knowledge", IsKnowledge: true,
+		LessonType: "state", Category: "项目状态", SessionID: sessionID,
+		DocName: "WAL 检查点改为每 5 分钟执行 TRUNCATE", DocLabel: "WAL 检查点改为每 5 分钟执行 TRUNCATE",
+		EffectiveDate: "2026-12-02", CreatedAtRaw: "2026-12-02T02:30:00Z", CreatedAtNS: "2026-12-02T02:30:00Z",
+		UpdatedAtNS: "2026-12-02T02:30:00Z", DayDescKey: -20261202, SortTSDescKey: -300,
+	}))
+
+	eng := rawAgentParityEngine{
+		history: map[string]engine.SessionHistoryResult{
+			sessionID: {
+				Label: "WAL 检查点改造", MsgCount: 1,
+				QAs: []engine.SessionQA{{ID: "qa-1", Question: "WAL 检查点？", Answer: "改为 TRUNCATE"}},
+			},
+		},
+	}
+	srv, err := gateway.NewServer(gateway.Config{
+		Store: store, Engine: eng, ManagementToken: token,
+	})
+	check(err)
+	httpClient := &http.Client{Transport: queueTestTransport(srv.Handler().ServeHTTP)}
+
+	evalDir, err := filepath.EvalSymlinks(t.TempDir())
+	check(err)
+	check(os.Chmod(evalDir, 0o700))
+	tokenFile := filepath.Join(evalDir, "mgmt.token")
+	check(os.WriteFile(tokenFile, []byte(token), 0o600))
+	control := ProjectControlClient(settings.ProjectControlClient{
+		Config: settings.ProjectControlConfig{URL: "http://127.0.0.1:61256", ManagementTokenFile: tokenFile},
+		HTTP:   httpClient,
+	})
+	apiClient, err := api.NewClient(api.Config{
+		BaseURL: "http://127.0.0.1:61256", ManagementToken: token, HTTPClient: httpClient,
+	})
+	check(err)
+
+	codexIcon := agentBrandIcon("codex")
+	claudeIcon := agentBrandIcon("claude_code")
+
+	// 1. Knowledge list returns agent_kind="codex" -> Codex icon & display name despite "e2e-codex-agent" ID.
+	kPage, err := control.listKnowledgePage(ctx, projectID, "date", "", "", "", 10, v2KnowledgePageOpts{})
+	check(err)
+	if len(kPage.Items) != 1 || kPage.Items[0].AgentKind != "codex" {
+		t.Fatalf("knowledge page missing agent_kind: %+v", kPage.Items)
+	}
+	kItem := kPage.Items[0].toItem("")
+	if recentAgentIcon(kItem) != codexIcon || sourceAgentName(kItem) != "Codex" || sessionSourceAgentDisplay(kItem) != "Codex" {
+		t.Fatalf("knowledge item failed non-prefix agent_kind icon/name: kind=%q name=%q display=%q", kItem.SourceAgentKind, sourceAgentName(kItem), sessionSourceAgentDisplay(kItem))
+	}
+	if got := sessionIdentityWithAgentKind(kItem.Source, itemSourceAgentID(kItem), itemSourceAgentKind(kItem)); got != "Codex 会话 · e2e-sess…versal-3" {
+		t.Fatalf("source session identity = %q, want Codex 会话 · e2e-sess…versal-3", got)
+	}
+
+	// 2. Single document lookup preserves agent_kind="codex".
+	client := Client{Config: Config{ProjectControl: &control.Config}, HTTP: httpClient}
+	docItem, err := client.documentInfoByID(ctx, datasetID, docID)
+	check(err)
+	if recentAgentIcon(docItem) != codexIcon || sourceAgentName(docItem) != "Codex" {
+		t.Fatalf("documentInfoByID failed agent_kind: kind=%q name=%q", docItem.SourceAgentKind, sourceAgentName(docItem))
+	}
+
+	// 3. Raw records list resolves both "e2e-codex-agent" (codex) and random "x9k2m8p1" (claude_code).
+	rawResp, err := control.rawPage(ctx, projectID, "会话", "")
+	check(err)
+	rawItems, err := v2RawRecordsToItems(datasetID, rawResp)
+	check(err)
+	if len(rawItems) != 2 {
+		t.Fatalf("raw items = %d, want 2", len(rawItems))
+	}
+	byID := map[string]Item{}
+	for _, it := range rawItems {
+		byID[it.ID] = it
+	}
+	if recentAgentIcon(byID[sessionID]) != codexIcon || sourceAgentName(byID[sessionID]) != "Codex" {
+		t.Fatalf("raw codex session lost brand: %+v", byID[sessionID].Session)
+	}
+	if recentAgentIcon(byID[claudeSess]) != claudeIcon || sourceAgentName(byID[claudeSess]) != "Claude Code" {
+		t.Fatalf("raw random-ID claude session lost brand: %+v", byID[claudeSess].Session)
+	}
+
+	// 4. Session history detail preserves agent_kind="codex".
+	histPage, err := control.rawSessionHistory(ctx, byID[sessionID], 0, 0)
+	check(err)
+	detailItem, _ := sessionItemFromHistoryPage(byID[sessionID], histPage)
+	if detailItem.Session == nil || detailItem.Session.AgentKind != "codex" || recentAgentIcon(detailItem) != codexIcon {
+		t.Fatalf("session history lost agent_kind: %+v", detailItem.Session)
+	}
+
+	// 5. Unified search preserves agent_kind="codex" on both knowledge & session hits.
+	searchResp, err := apiClient.Search(ctx, api.SearchRequest{Query: sessionID, Filter: "all", Limit: 10})
+	check(err)
+	desktopItems := desktopSearchItems(appsearch.MapSearchResponse(searchResp, sessionID, map[string]bool{datasetID: true}))
+	if len(desktopItems) < 2 {
+		t.Fatalf("search items = %d, want >=2", len(desktopItems))
+	}
+	for _, item := range desktopItems {
+		if recentAgentIcon(item) != codexIcon || sourceAgentName(item) != "Codex" {
+			t.Fatalf("search item (%s %s) lost codex kind: kind=%q agent=%q", item.Kind, item.ID, item.SourceAgentKind, item.SourceAgent)
+		}
+	}
+}

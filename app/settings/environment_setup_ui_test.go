@@ -3,6 +3,7 @@ package settings
 import (
 	"context"
 	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -19,18 +20,74 @@ func TestEnvironmentNativeComponentZeroPythonPrompts(t *testing.T) {
 	a, _ := environmentFixture()
 	s := &a.environment
 	s.Plan.Items[0].Observation.Status = bootstrap.Available
+	s.Plan.Items[0].Observation.Path = "/synthetic/library-native"
 	s.Details = true
 	tt := ui.NewTester(func(c *ui.Context) {
 		ui.Themed(c, homeTheme).Fill().Children(func() {
 			ui.Scroll(c).Fill().Children(func() { a.environmentSetup(c, false) })
 		})
 	}, 1200, 820)
-	if !tt.HasText("Memlane 原生记忆引擎") {
-		t.Fatalf("native engine component missing from settings: %v", tt.Texts())
+	if !tt.HasText("Memlane 原生记忆引擎") || !tt.HasText("使用位置") || !tt.HasText("/synthetic/library-native") {
+		t.Fatalf("native engine component or path missing from settings: %v", tt.Texts())
 	}
 	for _, forbidden := range []string{"指定已有路径", "指定已有 Python", "Python 路径", "uv 路径", "Cognee 源码目录", `uv pip install "cognee==1.6.7"`} {
 		if tt.HasText(forbidden) {
 			t.Fatalf("retired Python/Cognee UI element %q still rendered: %v", forbidden, tt.Texts())
+		}
+	}
+}
+
+func TestDailyEnvironmentDetectPopulatesNativePlanAndLocation(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tokenFile := filepath.Join(dir, "management.token")
+	if err := os.WriteFile(tokenFile, []byte("daily-env-detect-management-token-0123456789"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	storeRoot := filepath.Join(dir, "library-native")
+	cfg := Config{
+		ConfigFile:   filepath.Join(dir, "runtime.json"),
+		OfficialData: storeRoot,
+		ProjectControl: &ProjectControlConfig{
+			URL:                 "http://127.0.0.1:61256",
+			ManagementTokenFile: tokenFile,
+		},
+	}
+	a := newTestHost(cfg, nil)
+	a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/health" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true,"status":"ready","engine_ok":true}`))
+			return
+		}
+		http.NotFound(w, r)
+	})}
+	updates := make(chan func(), 16)
+	a.dispatch = func(fn func()) { updates <- fn }
+
+	a.refreshEnvironment()
+	drainReading(t, updates, func() bool { return a.environment.Loaded && !a.environment.Loading })
+
+	if a.environment.RuntimeState != "ready" || len(a.environment.Plan.Items) != 1 {
+		t.Fatalf("daily environment inspect returned empty plan: state=%q items=%+v", a.environment.RuntimeState, a.environment.Plan.Items)
+	}
+	if got := a.environment.Plan.Items[0].Observation.Path; got != storeRoot {
+		t.Fatalf("native-engine path = %q, want %q", got, storeRoot)
+	}
+	a.environment.Details = true
+	tt := ui.NewTester(func(c *ui.Context) {
+		ui.Themed(c, homeTheme).Fill().Children(func() {
+			ui.Scroll(c).Fill().Children(func() { a.environmentSetup(c, false) })
+		})
+	}, 1200, 820)
+	for _, want := range []string{"运行环境", "服务已就绪", "Memlane 原生记忆引擎", "可用", "使用位置", storeRoot} {
+		if !tt.HasText(want) {
+			t.Fatalf("daily runtime environment missing %q; texts=%v", want, tt.Texts())
 		}
 	}
 }

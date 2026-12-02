@@ -48,15 +48,27 @@ func dependencyDisplayName(r bootstrap.Requirement) string {
 
 func dependencyDisplayVersion(item bootstrap.Item) string {
 	r := item.Requirement
-	if item.Observation.Version != "" {
-		return item.Observation.Version
+	ver := strings.TrimSpace(item.Observation.Version)
+	if ver == "" {
+		ver = strings.TrimSpace(r.Version)
 	}
 	switch r.ID {
+	case "native-engine":
+		if r.Purpose != "" && ver != "" {
+			return ver + " · " + r.Purpose
+		}
+		if r.Purpose != "" {
+			return r.Purpose
+		}
+		return ver
 	case "agent-plugin":
+		if item.Observation.Version != "" {
+			return item.Observation.Version
+		}
 		parts := strings.SplitN(r.Version, " · ", 3)
 		if len(parts) >= 2 {
 			return strings.Join(parts[:2], " · ")
 		}
 	}
-	return r.Version
+	return ver
 }

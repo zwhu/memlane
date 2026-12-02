@@ -486,6 +486,7 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Age
 	defer s.registryMu.Unlock()
 	project, err := s.hookProject(ctx, req.hookScope, agent.ID)
 	if errors.Is(err, domain.ErrNotFound) {
+		s.observeUnassociatedWorkspace(ctx, req.hookScope, agent, "hook_ingest")
 		writeError(w, 403, "project_access_denied", "managed project required")
 		return
 	}
@@ -1252,6 +1253,9 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 	ctx := r.Context()
 	s.registryMu.Lock()
 	authScopes, include, commonDatasetID, err := s.recallScopes(ctx, req, agent)
+	if errors.Is(err, domain.ErrNotFound) {
+		s.observeUnassociatedWorkspace(ctx, req.hookScope, agent, "hook_recall")
+	}
 	s.registryMu.Unlock()
 	if errors.Is(err, domain.ErrForbidden) || errors.Is(err, domain.ErrNotFound) {
 		writeError(w, 403, "dataset_read_denied", "dataset read access required")
@@ -1420,6 +1424,7 @@ func (s *Server) sessionEnd(w http.ResponseWriter, r *http.Request, agent domain
 	defer s.registryMu.Unlock()
 	project, err := s.hookProject(ctx, req.hookScope, agent.ID)
 	if errors.Is(err, domain.ErrNotFound) {
+		s.observeUnassociatedWorkspace(ctx, req.hookScope, agent, "hook_session_end")
 		writeError(w, 403, "project_access_denied", "managed project required")
 		return
 	}

@@ -168,6 +168,6 @@ func mapCatalogItem(row api.CatalogItem) ResultItem {
 		title = readableCatalogTitle(row.DocName)
 	}
 	return ResultItem{ID: id, ProjectID: row.ProjectID, DatasetID: row.DatasetID, Kind: kind,
-		SourceDocument: row.DocumentID, AgentID: row.AgentID, SessionID: row.SessionID,
+		SourceDocument: row.DocumentID, AgentID: row.AgentID, AgentKind: row.AgentKind, SessionID: row.SessionID,
 		Title: title, Date: row.EffectiveDate, Category: row.Category, IsSession: kind == "会话"}
 }

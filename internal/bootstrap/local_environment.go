@@ -5,9 +5,29 @@ import (
 	"errors"
 	"io/fs"
 	"runtime"
+	"strings"
 
 	"github.com/zwhu/memlane/core/setup"
 )
+
+// NativeEnginePlan returns the canonical local environment plan for the
+// built-in Go native memory engine (zero Python / Cognee dependencies).
+func NativeEnginePlan(storeRoot string, status Status, reason string) Plan {
+	return Plan{Items: []Item{{
+		Requirement: Requirement{
+			ID:      "native-engine",
+			Name:    "Memlane 原生记忆引擎",
+			Purpose: "内置 Go SQLite + FTS5 + 向量检索引擎（零 Python 依赖）",
+			Version: setup.DefaultVersion,
+		},
+		Observation: Observation{
+			Status:  status,
+			Version: setup.DefaultVersion,
+			Path:    strings.TrimSpace(storeRoot),
+			Reason:  strings.TrimSpace(reason),
+		},
+	}}}
+}
 
 func localRuntimeEnvironment(ctx context.Context, configPath string, assets fs.FS, options EnvironmentOptions, config firstRuntimeConfig, existing bool) (*environment, error) {
 	if runtime.GOOS != "darwin" {
@@ -45,12 +65,16 @@ func localRuntimeEnvironment(ctx context.Context, configPath string, assets fs.F
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	storeRoot := config.Root
+	if !existing {
+		storeRoot = prospectiveStore
+	}
+	if storeRoot == "" {
+		storeRoot = options.ProtectedStore
+	}
 	return &environment{
 		Options:          options,
 		prospectiveStore: prospectiveStore,
-		plan: Plan{Items: []Item{{
-			Requirement: Requirement{ID: "native-engine", Name: "Memlane 原生记忆引擎", Purpose: "内置 Go SQLite + FTS5 + 向量检索引擎（零 Python 依赖）", Version: setup.DefaultVersion},
-			Observation: Observation{Status: Available, Version: setup.DefaultVersion},
-		}}},
+		plan:             NativeEnginePlan(storeRoot, Available, ""),
 	}, nil
 }

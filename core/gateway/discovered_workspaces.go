@@ -1,0 +1,219 @@
+package gateway
+
+import (
+	"context"
+	"errors"
+	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/zwhu/memlane/core/domain"
+)
+
+type discoveredWorkspaceView struct {
+	Path       string `json:"path"`
+	Name       string `json:"name"`
+	AgentID    string `json:"agent_id,omitempty"`
+	AgentKind  string `json:"agent_kind,omitempty"`
+	LastSource string `json:"last_source,omitempty"`
+	LastSeenAt string `json:"last_seen_at,omitempty"`
+	SeenCount  int    `json:"seen_count"`
+}
+
+func resolveDiscoverableWorkspace(rawPath string) (string, bool) {
+	rawPath = strings.TrimSpace(rawPath)
+	if rawPath == "" || !filepath.IsAbs(rawPath) || strings.ContainsRune(rawPath, 0) {
+		return "", false
+	}
+	clean := filepath.Clean(rawPath)
+	info, err := os.Stat(clean)
+	if err != nil || !info.IsDir() {
+		return "", false
+	}
+	homeDir, _ := os.UserHomeDir()
+	homeClean := ""
+	homeResolved := ""
+	if homeDir != "" {
+		homeClean = filepath.Clean(homeDir)
+		if r, err := filepath.EvalSymlinks(homeClean); err == nil {
+			homeResolved = filepath.Clean(r)
+		}
+	}
+	isTrivialRoot := func(dir string) bool {
+		dir = filepath.Clean(dir)
+		if dir == string(os.PathSeparator) || filepath.Dir(dir) == dir {
+			return true
+		}
+		if homeClean != "" && dir == homeClean {
+			return true
+		}
+		if r, err := filepath.EvalSymlinks(dir); err == nil {
+			r = filepath.Clean(r)
+			if r == string(os.PathSeparator) || filepath.Dir(r) == r {
+				return true
+			}
+			if homeResolved != "" && r == homeResolved {
+				return true
+			}
+		}
+		return false
+	}
+	if isTrivialRoot(clean) {
+		return "", false
+	}
+	// Prefer the enclosing git repository or worktree root (stopping before $HOME and /).
+	for dir := clean; !isTrivialRoot(dir); dir = filepath.Dir(dir) {
+		if _, err := os.Lstat(filepath.Join(dir, ".git")); err == nil {
+			return dir, true
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+	}
+	return clean, true
+}
+
+func (s *Server) observeUnassociatedWorkspace(ctx context.Context, scope hookScope, agent domain.Agent, source string) {
+	// Only record workspace-scoped misses; explicit unknown project_id calls do not imply an unlinked directory.
+	if strings.TrimSpace(scope.ProjectID) != "" || strings.TrimSpace(scope.Workspace) == "" {
+		return
+	}
+	workspace, ok := resolveDiscoverableWorkspace(scope.Workspace)
+	if !ok {
+		return
+	}
+	// If resolving up to the git root lands on an already-managed project, do not record it.
+	// Fail closed on any unexpected DB error rather than recording a potentially managed path.
+	if _, err := s.cfg.Store.MatchProjectByPath(ctx, workspace); err == nil {
+		return
+	} else if !errors.Is(err, domain.ErrNotFound) {
+		log.Printf("gateway check discovered workspace: %s", sanitizeError(err))
+		return
+	}
+	if resolved, err := filepath.EvalSymlinks(workspace); err == nil && resolved != workspace {
+		if _, err := s.cfg.Store.MatchProjectByPath(ctx, resolved); err == nil {
+			return
+		} else if !errors.Is(err, domain.ErrNotFound) {
+			log.Printf("gateway check resolved discovered workspace: %s", sanitizeError(err))
+			return
+		}
+	}
+	err := s.cfg.Store.RecordDiscoveredWorkspace(ctx, domain.DiscoveredWorkspaceInput{
+		WorkspacePath: workspace,
+		Name:          filepath.Base(workspace),
+		AgentID:       agent.ID,
+		AgentKind:     agent.Kind,
+		Source:        source,
+		SessionID:     strings.TrimSpace(scope.SessionID),
+	})
+	if err != nil {
+		log.Printf("gateway record discovered workspace: %s", sanitizeError(err))
+	}
+}
+
+func (s *Server) markProjectWorkspacesLinked(ctx context.Context, projectID string, aliases []string) {
+	if len(aliases) == 0 {
+		return
+	}
+	if err := s.cfg.Store.MarkDiscoveredWorkspacesLinked(ctx, projectID, aliases); err != nil {
+		log.Printf("gateway mark discovered workspaces linked: %s", sanitizeError(err))
+	}
+}
+
+func pathCoveredByAliases(rawPath string, aliases map[string]struct{}) bool {
+	if len(aliases) == 0 || !filepath.IsAbs(rawPath) {
+		return false
+	}
+	for path := filepath.Clean(rawPath); ; path = filepath.Dir(path) {
+		if _, ok := aliases[path]; ok {
+			return true
+		}
+		parent := filepath.Dir(path)
+		if parent == path {
+			return false
+		}
+	}
+}
+
+func (s *Server) listDiscoveredWorkspaces(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	rows, err := s.cfg.Store.ListPendingDiscoveredWorkspaces(ctx, 50)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	projects, err := s.cfg.Store.ListProjects(ctx)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	managedAliases := make(map[string]struct{}, len(projects))
+	for _, p := range projects {
+		for _, alias := range p.Aliases {
+			clean := filepath.Clean(strings.TrimSpace(alias))
+			if clean == "" || !filepath.IsAbs(clean) {
+				continue
+			}
+			managedAliases[clean] = struct{}{}
+			if resolved, err := filepath.EvalSymlinks(clean); err == nil && filepath.IsAbs(resolved) {
+				managedAliases[filepath.Clean(resolved)] = struct{}{}
+			}
+		}
+	}
+	agents, err := s.cfg.Store.ListAgents(ctx, true)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	agentKinds := make(map[string]string, len(agents))
+	for _, a := range agents {
+		if strings.TrimSpace(a.Kind) != "" {
+			agentKinds[a.ID] = strings.TrimSpace(a.Kind)
+		}
+	}
+	seen := make(map[string]struct{}, len(rows))
+	out := make([]discoveredWorkspaceView, 0, len(rows))
+	for _, row := range rows {
+		info, err := os.Stat(row.WorkspacePath)
+		if err != nil || !info.IsDir() {
+			continue
+		}
+		cleanPath := filepath.Clean(row.WorkspacePath)
+		if pathCoveredByAliases(cleanPath, managedAliases) {
+			continue
+		}
+		dedupKey := cleanPath
+		if resolved, err := filepath.EvalSymlinks(cleanPath); err == nil && filepath.IsAbs(resolved) {
+			resolved = filepath.Clean(resolved)
+			if resolved != cleanPath && pathCoveredByAliases(resolved, managedAliases) {
+				continue
+			}
+			dedupKey = resolved
+		}
+		if _, dup := seen[dedupKey]; dup {
+			continue
+		}
+		seen[dedupKey] = struct{}{}
+		kind := strings.TrimSpace(row.AgentKind)
+		if kind == "" && row.AgentID != "" {
+			kind = agentKinds[row.AgentID]
+		}
+		name := strings.TrimSpace(row.Name)
+		if name == "" {
+			name = filepath.Base(cleanPath)
+		}
+		out = append(out, discoveredWorkspaceView{
+			Path:       cleanPath,
+			Name:       name,
+			AgentID:    row.AgentID,
+			AgentKind:  kind,
+			LastSource: row.LastSource,
+			LastSeenAt: row.LastSeenAt,
+			SeenCount:  row.SeenCount,
+		})
+	}
+	writeJSON(w, http.StatusOK, out)
+}

@@ -395,6 +395,7 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, err)
 		return
 	}
+	s.markProjectWorkspacesLinked(ctx, p.ID, p.Aliases)
 	s.bumpProjectBindingGen(p.ID)
 	if reconnected && p.DatasetID != "" {
 		if err := s.cfg.Store.ClearRemovedSessionOwners(ctx, p.DatasetID); err != nil {
@@ -437,6 +438,7 @@ func (s *Server) changeProject(w http.ResponseWriter, r *http.Request, change fu
 		writeDomainError(w, err)
 		return
 	}
+	s.markProjectWorkspacesLinked(ctx, p.ID, p.Aliases)
 	s.bumpProjectBindingGen(p.ID)
 	s.getProject(w, r)
 }

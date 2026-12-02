@@ -75,59 +75,6 @@ func (a *Controller) hasChannelComponent() bool {
 	return setupOnly || completionURL != "" || (a.monitor.Snapshot != nil && a.monitor.Snapshot.Processes["completion"].PID > 0)
 }
 
-func (a *Controller) ServiceEngineComponent() ServiceComponentView {
-	m := &a.monitor
-	dot, status, col := a.ServiceEngineStatus()
-	var latencyMs float64
-	hasLatency := false
-	if m.HasLatency {
-		latencyMs, hasLatency = m.LastLatencyMs, true
-	} else if m.Snapshot != nil && m.Snapshot.LatencyMs != nil {
-		latencyMs, hasLatency = *m.Snapshot.LatencyMs, true
-	}
-	compactStatus := status
-	if dot == "ok" && hasLatency {
-		compactStatus = fmt.Sprintf("%s · %s", status, FormatDurationCompact(latencyMs))
-	}
-
-	var compactParts []string
-	if hasLatency {
-		compactParts = append(compactParts, "延迟 "+FormatDurationCompact(latencyMs))
-	}
-	if m.ConsecutiveFailures > 0 {
-		compactParts = append(compactParts, fmt.Sprintf("连续失败 %d 次", m.ConsecutiveFailures))
-	}
-	if m.Snapshot != nil {
-		if proc, ok := m.Snapshot.Processes["official"]; ok {
-			if proc.PID > 0 {
-				compactParts = append(compactParts, fmt.Sprintf("PID %d", proc.PID))
-			}
-			if proc.RSSBytes != nil {
-				compactParts = append(compactParts, "内存 "+FormatBytesMB(*proc.RSSBytes))
-			}
-		}
-	}
-
-	detailParts := append([]string(nil), compactParts...)
-	if !a.hasChannelComponent() && m.Snapshot != nil && m.Snapshot.Summary != nil && m.Snapshot.Summary.RecentProcessingMs != nil {
-		detailParts = append(detailParts, "最近模型生成 "+FormatDurationCompact(*m.Snapshot.Summary.RecentProcessingMs))
-	}
-	if addr := SanitizedMonitorURL(a.config.ServiceURL); addr != "" && addr != "未配置" {
-		detailParts = append(detailParts, addr)
-	}
-
-	return ServiceComponentView{
-		ID:             "engine",
-		Name:           "原生记忆引擎",
-		DotState:       dot,
-		StatusText:     status,
-		StatusColor:    col,
-		CompactStatus:  compactStatus,
-		CompactMetrics: strings.Join(compactParts, " · "),
-		DetailMetrics:  strings.Join(detailParts, " · "),
-	}
-}
-
 func (a *Controller) ServiceControlComponent() ServiceComponentView {
 	tok := a.tokens()
 	m := &a.monitor
@@ -135,10 +82,23 @@ func (a *Controller) ServiceControlComponent() ServiceComponentView {
 	switch {
 	case a.config.ProjectControl == nil && !m.ControlChecked && m.Snapshot == nil:
 		dot, status = "neutral", "未配置"
+	case m.State == "warning":
+		dot, status = "warn", "短暂波动"
 	case m.ControlChecked && !m.ControlReachable:
 		dot, status = "fail", "异常"
 	case m.ControlReachable || m.Snapshot != nil:
-		dot, status = "ok", "已连接"
+		switch m.State {
+		case "starting":
+			dot, status = "run", "启动中"
+		case "unknown":
+			dot, status = "neutral", "状态未知"
+		case "exited":
+			dot, status = "fail", "服务已退出"
+		case "degraded":
+			dot, status = "fail", "响应异常"
+		default:
+			dot, status = "ok", "已连接"
+		}
 	}
 	col := serviceStatusColor(tok, dot)
 	compactStatus := status
@@ -168,6 +128,9 @@ func (a *Controller) ServiceControlComponent() ServiceComponentView {
 	}
 
 	detailParts := append([]string(nil), compactParts...)
+	if (!a.hasChannelComponent() || m.CompletionStatus == CompletionInactiveStatus) && m.Snapshot != nil && m.Snapshot.Summary != nil && m.Snapshot.Summary.RecentProcessingMs != nil {
+		detailParts = append(detailParts, "最近模型生成 "+FormatDurationCompact(*m.Snapshot.Summary.RecentProcessingMs))
+	}
 	if m.Snapshot != nil && m.Snapshot.Summary != nil && m.Snapshot.Summary.GenerationReceiptVerified != nil {
 		if *m.Snapshot.Summary.GenerationReceiptVerified {
 			detailParts = append(detailParts, "配置回执一致")
@@ -304,12 +267,8 @@ func (a *Controller) ServiceDiskComponent() (ServiceComponentView, bool) {
 // ServiceComponents returns the ordered list of active service component rows
 // shared across the sidebar popover and Settings › Service.
 func (a *Controller) ServiceComponents() []ServiceComponentView {
-	m := &a.monitor
-	rows := make([]ServiceComponentView, 0, 4)
-	rows = append(rows, a.ServiceEngineComponent())
-	if m.ControlChecked || m.Snapshot != nil {
-		rows = append(rows, a.ServiceControlComponent())
-	}
+	rows := make([]ServiceComponentView, 0, 3)
+	rows = append(rows, a.ServiceControlComponent())
 	if a.hasChannelComponent() {
 		rows = append(rows, a.ServiceChannelComponent())
 	}

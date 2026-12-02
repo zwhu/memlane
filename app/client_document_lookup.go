@@ -107,16 +107,17 @@ func (c Client) documentInfoByID(ctx context.Context, dataset, id string) (Item,
 			title = documentTitle(d)
 		}
 		item := Item{
-			ID:             d.ID,
-			Dataset:        dataset,
-			Kind:           kind,
-			Title:          title,
-			Preview:        res.PreviewText,
-			Date:           date,
-			CommonCategory: res.CommonCategory,
-			Document:       &d,
-			Source:         source,
-			SourceAgent:    strings.TrimSpace(res.AgentID),
+			ID:              d.ID,
+			Dataset:         dataset,
+			Kind:            kind,
+			Title:           title,
+			Preview:         res.PreviewText,
+			Date:            date,
+			CommonCategory:  res.CommonCategory,
+			Document:        &d,
+			Source:          source,
+			SourceAgent:     strings.TrimSpace(res.AgentID),
+			SourceAgentKind: strings.TrimSpace(res.AgentKind),
 		}
 		if res.RecallCount > 0 {
 			item.RecallStats = &KnowledgeRecallStats{Count: res.RecallCount}

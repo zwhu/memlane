@@ -118,7 +118,10 @@ func TestServiceMonitorPollAndSettingsCardMetrics(t *testing.T) {
 	tt := ui.NewTester(func(c *ui.Context) {
 		ui.Column(c).FillWidth().Padding(24).Children(func() { a.settingsController.ViewServiceOverview(c) })
 	}, 1000, 700)
-	if !tt.HasText("原生记忆引擎") || !tt.HasText("接入网关") || !tt.HasText("已连接") || !tt.HasText("复制诊断") {
+	if tt.HasText("原生记忆引擎") {
+		t.Fatalf("settings component status must not display redundant 原生记忆引擎 row: %v", tt.Texts())
+	}
+	if !tt.HasText("接入网关") || !tt.HasText("已连接") || !tt.HasText("复制诊断") {
 		t.Fatal("expected expanded service monitor details in settings card")
 	}
 	if tt.HasText("接入网关：已连接") || tt.HasText("接入网关：异常") {
@@ -288,7 +291,10 @@ func TestSidebarServicePopoverAndChannelNaming(t *testing.T) {
 	drainReading(t, updates, func() bool { return a.servicePopover.PopoverOpen })
 
 	tt := ui.NewTester(a.View, 1200, 820)
-	for _, want := range []string{"原生记忆引擎", "接入网关", "Agent 模型代理", "磁盘空间", "在设置中查看详情"} {
+	if tt.HasText("原生记忆引擎") {
+		t.Fatalf("service popover must not display redundant 原生记忆引擎 row: %v", tt.Texts())
+	}
+	for _, want := range []string{"接入网关", "Agent 模型代理", "磁盘空间", "在设置中查看详情"} {
 		if !tt.HasText(want) {
 			t.Fatalf("service popover missing %q", want)
 		}
@@ -433,15 +439,17 @@ func TestServiceConnectionCardsAttributeGenerationLatencyLightAndDark(t *testing
 					t.Fatalf("unexpected forbidden text %q in %v", forbidden, texts)
 				}
 			}
-			// Generation duration belongs to Agent 模型代理 row, not 记忆引擎 or 接入网关 rows when channel row exists.
-			cogBox, ok := tt.Find("原生记忆引擎")
+			// Generation duration belongs to Agent 模型代理 row, not 接入网关 row when channel row exists.
+			if tt.HasText("原生记忆引擎") {
+				t.Fatalf("settings component status must not render redundant 原生记忆引擎 row: %v", texts)
+			}
 			ctrlDescBox, cok := tt.Find("延迟 18 ms · 内存 70 MB · 项目 9 个 · 配置回执一致")
 			genDescBox, gok := tt.Find("延迟 3 ms · 内存 214 MB · 最近模型生成 41.5 s · http://127.0.0.1:18173")
-			if !ok || !cok || !gok {
-				t.Fatalf("missing expected service rows: cogOK=%v ctrlOK=%v genOK=%v texts=%v", ok, cok, gok, texts)
+			if !cok || !gok {
+				t.Fatalf("missing expected service rows: ctrlOK=%v genOK=%v texts=%v", cok, gok, texts)
 			}
-			if !(cogBox.Y < ctrlDescBox.Y && ctrlDescBox.Y < genDescBox.Y) {
-				t.Fatalf("unexpected row vertical order: cog=%+v ctrlDesc=%+v genDesc=%+v", cogBox, ctrlDescBox, genDescBox)
+			if !(ctrlDescBox.Y < genDescBox.Y) {
+				t.Fatalf("unexpected row vertical order: ctrlDesc=%+v genDesc=%+v", ctrlDescBox, genDescBox)
 			}
 			// Unified V4 status color rule: healthy status text uses neutral Text2 (never ok green).
 			for _, comp := range a.settingsController.ServiceComponents() {
@@ -488,7 +496,7 @@ func TestSidebarServicePopoverUsesMonitorDiskAndChannelStatus(t *testing.T) {
 		a.monitor.Snapshot.Disk.StopFreeBytes, a.monitor.Snapshot.Disk.Low = tc.stop, tc.low
 		a.monitor.CompletionStatus = tc.completion
 		tt := ui.NewTester(a.View, 1200, 820)
-		for _, want := range []string{tc.diskText, tc.popStatus, tc.popMetrics, "延迟 10 ms", "延迟 4 ms · 项目 5 个"} {
+		for _, want := range []string{tc.diskText, tc.popStatus, tc.popMetrics, "延迟 4 ms · 项目 5 个"} {
 			if !tt.HasText(want) {
 				t.Fatalf("missing %q in %v", want, tt.Texts())
 			}
@@ -499,6 +507,42 @@ func TestSidebarServicePopoverUsesMonitorDiskAndChannelStatus(t *testing.T) {
 		if dot, metric, color := a.trayChannelStatus(); dot != tc.dot || metric != tc.trayText || (dot == "warn" && color != tok.Warning) || (dot == "ok" && color != tok.Text2) {
 			t.Fatalf("unexpected shared channel status: dot=%s metric=%q color=%v", dot, metric, color)
 		}
+	}
+}
+
+func TestServiceControlComponentStatesAndDirectProviderDuration(t *testing.T) {
+	a := settingsFixture()
+	a.Config.ProjectControl = &ProjectControlConfig{URL: "http://127.0.0.1:61256"}
+	a.Config.CompletionURL = "http://127.0.0.1:61256"
+	a.syncSettingsTransport()
+	recentMs := 1800.0
+	a.monitor.ControlChecked = true
+	a.monitor.ControlReachable = true
+	a.monitor.State = "ready"
+	a.monitor.CompletionStatus = settings.CompletionInactiveStatus
+	a.monitor.Snapshot = &ServiceMonitorSnapshot{
+		Summary: &MonitorBusinessSummary{ProjectsCount: 2, RecentProcessingMs: &recentMs},
+	}
+
+	// 1. Direct-provider mode (bridge_inactive): gateway row carries RecentProcessingMs.
+	ctrl := a.settingsController.ServiceControlComponent()
+	if ctrl.DotState != "ok" || ctrl.StatusText != "已连接" || !strings.Contains(ctrl.DetailMetrics, "最近模型生成 1.8 s") {
+		t.Fatalf("direct-provider gateway component mismatch: %+v", ctrl)
+	}
+
+	// 2. State=="unknown" must NOT report "已连接".
+	a.monitor.State = "unknown"
+	ctrl = a.settingsController.ServiceControlComponent()
+	if ctrl.DotState != "neutral" || ctrl.StatusText != "状态未知" {
+		t.Fatalf("unknown gateway component mismatch: %+v", ctrl)
+	}
+
+	// 3. State=="warning" with transient !ControlReachable must report "短暂波动", not "异常".
+	a.monitor.State = "warning"
+	a.monitor.ControlReachable = false
+	ctrl = a.settingsController.ServiceControlComponent()
+	if ctrl.DotState != "warn" || ctrl.StatusText != "短暂波动" {
+		t.Fatalf("warning gateway component mismatch: %+v", ctrl)
 	}
 }
 

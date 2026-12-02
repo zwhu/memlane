@@ -86,6 +86,9 @@ func mergeSessionHistoryMeta(item *Item, page SessionHistoryPage, refreshChildre
 		if sess.Agent == "" && prevSess != nil {
 			sess.Agent = prevSess.Agent
 		}
+		if sess.AgentKind == "" && prevSess != nil {
+			sess.AgentKind = prevSess.AgentKind
+		}
 		item.Session = &sess
 	}
 	if strings.TrimSpace(page.ParentLabel) != "" {

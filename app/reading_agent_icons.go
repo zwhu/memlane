@@ -47,6 +47,23 @@ func itemSourceAgentID(item Item) string {
 	return ""
 }
 
+func itemSourceAgentKind(item Item) string {
+	if item.Session != nil {
+		if kind := strings.TrimSpace(item.Session.AgentKind); kind != "" {
+			return kind
+		}
+	}
+	if kind := strings.TrimSpace(item.SourceAgentKind); kind != "" {
+		return kind
+	}
+	if item.Document != nil {
+		if kind, _ := item.Document.Metadata["agent_kind"].(string); strings.TrimSpace(kind) != "" {
+			return strings.TrimSpace(kind)
+		}
+	}
+	return ""
+}
+
 func itemSourceSession(item Item) string {
 	session := ""
 	if item.Document != nil {
@@ -61,8 +78,12 @@ func itemSourceSession(item Item) string {
 	return session
 }
 
-// Use the retained source agent/session identity, never the project name or memory text.
+// Use the retained source agent kind (preferred) or legacy ID/session identity,
+// never the project name or memory text.
 func recentAgentIcon(item Item) *ui.SVG {
+	if kind, _, ok := agentBrandFromKind(itemSourceAgentKind(item)); ok {
+		return agentBrandIcon(kind)
+	}
 	if kind, _, ok := agentBrandFromID(itemSourceAgentID(item)); ok {
 		return agentBrandIcon(kind)
 	}
@@ -93,6 +114,9 @@ func recentAgentIcon(item Item) *ui.SVG {
 }
 
 func sourceAgentName(item Item) string {
+	if _, display, ok := agentBrandFromKind(itemSourceAgentKind(item)); ok {
+		return display
+	}
 	if _, display, ok := agentBrandFromID(itemSourceAgentID(item)); ok {
 		return display
 	}

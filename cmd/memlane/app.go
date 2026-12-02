@@ -262,6 +262,9 @@ func loadAppRuntimeConfig(configuration string, firstDefault bool) (app.Config, 
 	}
 	cfg.ProjectControl = &app.ProjectControlConfig{URL: resolved.GatewayURL, ManagementTokenFile: rt.ManagementTokenFile}
 	cfg.ServiceURL = ""
+	if strings.TrimSpace(resolved.CanonicalStoreRoot) != "" {
+		cfg.OfficialData = resolved.CanonicalStoreRoot
+	}
 	if configErr != nil && configErr.Error() == "project_control.url or service_url required" {
 		configErr = nil
 	}

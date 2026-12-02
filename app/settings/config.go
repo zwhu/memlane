@@ -31,18 +31,19 @@ type Config struct {
 	ProjectControl      *ProjectControlConfig        `json:"project_control"`
 	ClientStateFile     string                       `json:"client_state_file"`
 	OfficialData        string                       `json:"official_data"`
+	StoreRoot           string                       `json:"store_root,omitempty"`
 	ServiceCommit       string                       `json:"service_commit"`
 	GraphAssets         string                       `json:"graph_assets"`
-	ConfigFile             string                       `json:"-"`
-	ServiceURL             string                       `json:"service_url"`
-	TokenFile              string                       `json:"token_file"`
-	CompletionURL          string                       `json:"completion_url"`
-	Model                  string                       `json:"model"`
-	GenerationMode         string                       `json:"generation_mode"`
-	GenerationFile         string                       `json:"generation_file"`
-	GenerationSetupOnly    bool                         `json:"generation_setup_only"`
-	Projects               []Project                    `json:"projects"`
-	Common                 []Project                    `json:"common_datasets"`
+	ConfigFile          string                       `json:"-"`
+	ServiceURL          string                       `json:"service_url"`
+	TokenFile           string                       `json:"token_file"`
+	CompletionURL       string                       `json:"completion_url"`
+	Model               string                       `json:"model"`
+	GenerationMode      string                       `json:"generation_mode"`
+	GenerationFile      string                       `json:"generation_file"`
+	GenerationSetupOnly bool                         `json:"generation_setup_only"`
+	Projects            []Project                    `json:"projects"`
+	Common              []Project                    `json:"common_datasets"`
 }
 
 func validHTTPURL(raw string) bool {
@@ -60,6 +61,9 @@ func LoadConfig(path string) (Config, error) {
 	e = json.Unmarshal(b, &c)
 	if e != nil {
 		return c, e
+	}
+	if strings.TrimSpace(c.OfficialData) == "" && strings.TrimSpace(c.StoreRoot) != "" {
+		c.OfficialData = strings.TrimSpace(c.StoreRoot)
 	}
 	hasControl := false
 	if c.ProjectControl != nil {

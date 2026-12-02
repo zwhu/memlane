@@ -137,7 +137,7 @@ func (a *App) subagentContext(c *ui.Context, s *pane, i Item) {
 		parentTitle = sessionReadableParentTitle(*s.SubagentParent)
 	}
 	if parentTitle == "" && i.Session.ParentSessionID != "" {
-		parentTitle = sessionIdentityWithAgent(i.Session.ParentSessionID, itemSourceAgentID(i))
+		parentTitle = sessionIdentityWithAgentKind(i.Session.ParentSessionID, itemSourceAgentID(i), itemSourceAgentKind(i))
 	}
 	badge := subagentBadgeLabel(i.Session)
 	if i.Session.NestingDepth > 1 {

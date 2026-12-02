@@ -53,9 +53,7 @@ func (a *App) projectDetail(c *ui.Context, s *pane) {
 				v4EmptyState(c, "reader-empty", "选择一条记忆", s.Error)
 			}
 			appFooter(c, "项目阅读栏").Padding(0, sp6).Children(func() {
-				if a.kind == "知识" {
-					homeText(c, "原生记忆引擎提供", homeMeta)
-				} else {
+				if a.kind != "知识" {
 					homeText(c, "本地原始记录", homeMeta)
 				}
 			})
@@ -144,12 +142,12 @@ func (a *App) projectDetail(c *ui.Context, s *pane) {
 
 		_, canCopy := reading.CopyBody(i.Body, !sessionHistoryMissing(*i) && (i.BodyLoaded || i.Detail != nil || (i.Document == nil && i.Preview != "")), i.ReadingState == "unavailable")
 		appFooter(c, "项目阅读栏").Padding(0, sp6).Gap(sp2).Children(func() {
-			if i.Kind == "知识" {
-				homeText(c, "原生记忆引擎提供", homeMeta)
-			} else if i.Session != nil && i.Session.ArchiveBacked {
-				homeText(c, "Memlane 本地归档", homeMeta)
-			} else {
-				homeText(c, "原生记忆引擎提供 · 只读", homeMeta)
+			if i.Kind != "知识" {
+				if i.Session != nil && i.Session.ArchiveBacked {
+					homeText(c, "Memlane 本地归档", homeMeta)
+				} else {
+					homeText(c, "只读", homeMeta)
+				}
 			}
 			ui.Spacer(c)
 			if time.Now().Before(a.projectUI.CopyUntil) {
@@ -466,7 +464,7 @@ func (a *App) projectDetailTail(c *ui.Context, s *pane, i *Item) {
 				ui.Text(c, "出处 · "+readingSourceLabel(*i)).Font(fontUI).FontSize(fsFootnote).FontWeight(550).TextColor(tok.Text1).MaxLines(2)
 				sub := "官方关联材料"
 				if i.Source != "" {
-					sub = sessionIdentityWithAgent(i.Source, itemSourceAgentID(*i))
+					sub = sessionIdentityWithAgentKind(i.Source, itemSourceAgentID(*i), itemSourceAgentKind(*i))
 				}
 				homeText(c, sub, homeMeta).SingleLine()
 			})

@@ -25,6 +25,7 @@ type documentLookupV2Response struct {
 	StateKey       string  `json:"state_key"`
 	SessionID      string  `json:"session_id"`
 	AgentID        string  `json:"agent_id,omitempty"`
+	AgentKind      string  `json:"agent_kind,omitempty"`
 	RecallCount    int64   `json:"recall_count"`
 }
 

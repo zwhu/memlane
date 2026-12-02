@@ -106,9 +106,11 @@ func TestTrayFlyoutViewStructureAlertsSyncAndQuitActions(t *testing.T) {
 	a.QuitAppFn = func(stopServices bool) { quitCalls = append(quitCalls, stopServices) }
 
 	tt := ui.NewTester(a.TrayFlyoutView, 300, 480)
+	if tt.HasText("原生记忆引擎") {
+		t.Fatalf("tray flyout must not display redundant 原生记忆引擎 row; got %v", tt.Texts())
+	}
 	for _, want := range []string{
 		"服务 · 已连接",
-		"原生记忆引擎",
 		"接入网关",
 		"Agent 模型代理",
 		"今日新增记忆",
@@ -349,7 +351,10 @@ func TestTrayFlyoutControlAndChannelLatencies(t *testing.T) {
 	}
 
 	tt := ui.NewTester(a.TrayFlyoutView, 300, 480)
-	for _, want := range []string{"已连接 · 9 ms", "已连接 · 18 ms", "已连接 · 3 ms"} {
+	if tt.HasText("原生记忆引擎") || tt.HasText("已连接 · 9 ms") {
+		t.Fatalf("tray flyout must not render retired engine row; texts=%v", tt.Texts())
+	}
+	for _, want := range []string{"已连接 · 18 ms", "已连接 · 3 ms"} {
 		if !tt.HasText(want) {
 			t.Fatalf("tray flyout missing %q; texts=%v", want, tt.Texts())
 		}
@@ -414,7 +419,9 @@ func TestTrayFlyoutHeightFitsContentAndCapsScrollableBody(t *testing.T) {
 	q.Loaded = true
 	q.PendingDocumentsCount = 1
 	q.LastError = "提炼状态读取失败"
-	check(t, a, true)
+	if alertHeight := check(t, a, false); alertHeight <= stoppingHeight {
+		t.Fatalf("alert and progress rows did not grow the flyout: %d to %d", stoppingHeight, alertHeight)
+	}
 	for i := 0; i < 12; i++ {
 		id := fmt.Sprintf("alert-%d", i)
 		a.access.Directory.Projects = append(a.access.Directory.Projects, AccessProject{ID: id, Name: id, Status: "unconfirmed"})

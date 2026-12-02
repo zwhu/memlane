@@ -1,11 +1,58 @@
 package app
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/egoist/mygo/ui"
 )
+
+var (
+	userHomeOnce sync.Once
+	userHomePath string
+)
+
+func cachedUserHomeDir() string {
+	userHomeOnce.Do(func() {
+		if home, err := os.UserHomeDir(); err == nil {
+			userHomePath = filepath.Clean(home)
+		}
+	})
+	return userHomePath
+}
+
+func compactWorkspacePath(path string) string {
+	home := cachedUserHomeDir()
+	if home != "" && strings.HasPrefix(path, home+string(filepath.Separator)) {
+		return "~" + strings.TrimPrefix(path, home)
+	}
+	return path
+}
+
+func discoveredWorkspaceSummary(ws DiscoveredWorkspace) string {
+	displayPath := compactWorkspacePath(ws.Path)
+	if _, display, ok := agentBrandFromKind(ws.AgentKind); ok {
+		return display + " 对话发现 · " + displayPath
+	}
+	if _, display, ok := agentBrandFromID(ws.AgentID); ok {
+		return display + " 对话发现 · " + displayPath
+	}
+	return "近期对话发现 · " + displayPath
+}
+
+func discoveredWorkspaceLeading(c *ui.Context, ws DiscoveredWorkspace) {
+	if kind, _, ok := agentBrandFromKind(ws.AgentKind); ok {
+		agentLogo(c, agentBrandIcon(kind), 18).Shrink(0)
+		return
+	}
+	if kind, _, ok := agentBrandFromID(ws.AgentID); ok {
+		agentLogo(c, agentBrandIcon(kind), 18).Shrink(0)
+		return
+	}
+	ui.Icon(c, v4IconFolder).FontSize(16).TextColor(tok.Text2).Shrink(0)
+}
 
 func (a *App) projectCreateDialog(c *ui.Context) {
 	s := &a.projectCreate
@@ -98,46 +145,71 @@ func (a *App) projectCreateDialog(c *ui.Context) {
 							}
 						})
 					} else if s.TargetProject == "" {
-						ui.Column(c).FillWidth().Gap(sp2).Children(func() {
-							ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-								ui.Text(c, "已有项目记录").Font(fontUI).FontSize(fsCaption).FontWeight(600).TextColor(tok.Text3)
-								ui.Spacer(c)
-								if s.Loading {
-									ui.Row(c).AlignItems(ui.Center).Gap(4).Children(func() {
-										v4Spinner(c)
-										ui.Text(c, "读取中…").Font(fontUI).FontSize(fsCaption).TextColor(tok.Text3)
-									})
-								}
-							})
-							if s.SuggestionError != "" {
-								ui.Row(c).Gap(sp2).AlignItems(ui.Center).Children(func() {
-									ui.Text(c, s.SuggestionError).Font(fontUI).FontSize(fsCaption).TextColor(tok.Danger).Grow(1).MinWidth(0)
-									v4SmallButton(c, "重新读取", v4IconRefresh, a.loadProjectSuggestions)
-								})
-							}
-							if s.Loaded && len(s.Suggestions) == 0 && s.SuggestionError == "" {
-								ui.Text(c, "没有发现尚未关联的项目").Font(fontUI).FontSize(fsFootnote).TextColor(tok.Text3)
-							}
-							if len(s.Suggestions) > 0 {
+						if len(s.Workspaces) > 0 {
+							ui.Column(c).FillWidth().Gap(sp2).Children(func() {
+								ui.Text(c, "近期对话发现的项目").Font(fontUI).FontSize(fsCaption).FontWeight(600).TextColor(tok.Text3)
 								ui.Column(c).FillWidth().Gap(1).Dividers(1, tok.Border).Background(tok.Fill1).Border(1, tok.Border).Radius(radiusMenu).Clip().Children(func() {
-									for _, row := range s.Suggestions {
-										suggestion := row
+									for _, row := range s.Workspaces {
+										ws := row
 										v4Row(c, v4RowOptions{
-											Key:         "suggest-" + suggestion.ID,
-											Label:       "建议关联：" + suggestion.Name,
-											Title:       suggestion.Name,
-											Desc:        "已有记录，尚未加入项目列表",
-											Clickable:   true,
+											Key:         "discovered-ws-" + ws.Path,
+											Title:       ws.Name,
+											Desc:        discoveredWorkspaceSummary(ws),
 											HideChevron: true,
 											Disabled:    s.Saving || s.Submitted,
-											Leading:     func() { ui.Icon(c, v4IconFolder).FontSize(16).TextColor(tok.Text2) },
-											Control:     func() { v4Badge(c, "建议关联", "accent") },
-											OnClick:     func() { s.Selected = &suggestion; s.Name = suggestion.Name; s.Folder = "" },
+											Leading:     func() { discoveredWorkspaceLeading(c, ws) },
+											Control: func() {
+												v4SmallButton(c, "加入项目", v4IconPlus, func() {
+													a.quickAddDiscoveredWorkspace(ws)
+												}).Label("一键加入项目：" + ws.Name).Disabled(s.Saving || s.Submitted || !a.access.Loaded || a.access.Busy)
+											},
 										})
 									}
 								})
-							}
-						})
+							})
+						}
+						if len(s.Workspaces) == 0 || len(s.Suggestions) > 0 || s.Loading || s.SuggestionError != "" {
+							ui.Column(c).FillWidth().Gap(sp2).Children(func() {
+								ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
+									ui.Text(c, "已有项目记录").Font(fontUI).FontSize(fsCaption).FontWeight(600).TextColor(tok.Text3)
+									ui.Spacer(c)
+									if s.Loading {
+										ui.Row(c).AlignItems(ui.Center).Gap(4).Children(func() {
+											v4Spinner(c)
+											ui.Text(c, "读取中…").Font(fontUI).FontSize(fsCaption).TextColor(tok.Text3)
+										})
+									}
+								})
+								if s.SuggestionError != "" {
+									ui.Row(c).Gap(sp2).AlignItems(ui.Center).Children(func() {
+										ui.Text(c, s.SuggestionError).Font(fontUI).FontSize(fsCaption).TextColor(tok.Danger).Grow(1).MinWidth(0)
+										v4SmallButton(c, "重新读取", v4IconRefresh, a.loadProjectSuggestions).Disabled(s.Saving || s.Submitted || s.Loading)
+									})
+								}
+								if s.Loaded && len(s.Suggestions) == 0 && len(s.Workspaces) == 0 && s.SuggestionError == "" {
+									ui.Text(c, "没有发现尚未关联的项目").Font(fontUI).FontSize(fsFootnote).TextColor(tok.Text3)
+								}
+								if len(s.Suggestions) > 0 {
+									ui.Column(c).FillWidth().Gap(1).Dividers(1, tok.Border).Background(tok.Fill1).Border(1, tok.Border).Radius(radiusMenu).Clip().Children(func() {
+										for _, row := range s.Suggestions {
+											suggestion := row
+											v4Row(c, v4RowOptions{
+												Key:         "suggest-" + suggestion.ID,
+												Label:       "建议关联：" + suggestion.Name,
+												Title:       suggestion.Name,
+												Desc:        "已有记录，尚未加入项目列表",
+												Clickable:   true,
+												HideChevron: true,
+												Disabled:    s.Saving || s.Submitted,
+												Leading:     func() { ui.Icon(c, v4IconFolder).FontSize(16).TextColor(tok.Text2) },
+												Control:     func() { v4Badge(c, "建议关联", "accent") },
+												OnClick:     func() { s.Selected = &suggestion; s.Name = suggestion.Name; s.Folder = "" },
+											})
+										}
+									})
+								}
+							})
+						}
 					}
 				}
 				if s.Message != "" {

@@ -18,7 +18,7 @@ func catalogRowFromAPI(row api.CatalogItem) v2KnowledgeItem {
 		EffectiveDate: row.EffectiveDate, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
 		ContentHash: row.ContentHash, Kind: row.Kind, Category: row.Category,
 		CommonCategory: row.CommonCategory, LessonType: row.LessonType, StateKey: row.StateKey,
-		SessionID: row.SessionID, AgentID: row.AgentID, RecallCount: int64(row.RecallCount),
+		SessionID: row.SessionID, AgentID: row.AgentID, AgentKind: row.AgentKind, RecallCount: int64(row.RecallCount),
 	}
 }
 
@@ -102,7 +102,7 @@ func rawSessionFromAPI(row api.RawItem) rawSessionEntry {
 	}
 	return rawSessionEntry{
 		Session: Session{
-			ID: row.SessionID, Dataset: row.DatasetID, User: row.UserID, Agent: row.AgentID, ArchiveBacked: row.ArchiveBacked,
+			ID: row.SessionID, Dataset: row.DatasetID, User: row.UserID, Agent: row.AgentID, AgentKind: row.AgentKind, ArchiveBacked: row.ArchiveBacked,
 			AuxiliaryKind: row.AuxiliaryKind, HostNamed: row.HostNamed,
 			Started: row.StartedAt, Updated: row.LastActivityAt, IsSubagent: row.IsSubagent || row.ParentSessionID != "",
 			ParentSessionID: row.ParentSessionID, SubagentRole: row.SubagentRole, NestingDepth: row.NestingDepth,

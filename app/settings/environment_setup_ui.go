@@ -12,31 +12,31 @@ import (
 )
 
 type EnvironmentSetupState struct {
-	CopiedPath                  string
+	CopiedPath                     string
 	Loaded, Loading, Busy, Details bool
-	Plan                        bootstrap.Plan
-	Error, Message              string
-	SelectionLoaded             bool
-	Generation                  uint64
-	Cancel                                  context.CancelFunc
-	InitialStep                             int
-	Exporting                               bool
-	RuntimeStarted                          bool
-	RuntimeStartError                       string
-	AutoRuntimeAttempted                    bool
-	RuntimeState                            string
-	lockedRuntimeFailure                    bool
-	nextRuntimeCheck                        time.Time
-	refreshOnReturn                         bool
-	startAfterExternalInstall               bool
-	installOption                           installOption
-	RuntimeStage                            string
-	OnboardingRuntimeFailed                 bool
-	onboardingStartRequested                bool
-	OnboardingLogOpen                       bool
-	OnboardingLog                           []onboardingLogLine
-	onboardingLogScroll                     ui.ScrollState
-	RuntimePreparation                      bootstrap.FirstRuntime
+	Plan                           bootstrap.Plan
+	Error, Message                 string
+	SelectionLoaded                bool
+	Generation                     uint64
+	Cancel                         context.CancelFunc
+	InitialStep                    int
+	Exporting                      bool
+	RuntimeStarted                 bool
+	RuntimeStartError              string
+	AutoRuntimeAttempted           bool
+	RuntimeState                   string
+	lockedRuntimeFailure           bool
+	nextRuntimeCheck               time.Time
+	refreshOnReturn                bool
+	startAfterExternalInstall      bool
+	installOption                  installOption
+	RuntimeStage                   string
+	OnboardingRuntimeFailed        bool
+	onboardingStartRequested       bool
+	OnboardingLogOpen              bool
+	OnboardingLog                  []onboardingLogLine
+	onboardingLogScroll            ui.ScrollState
+	RuntimePreparation             bootstrap.FirstRuntime
 
 	Hosts                                     []bootstrap.DetectedHost
 	HostsLoaded, HostsLoading                 bool
@@ -130,6 +130,10 @@ func (a *Controller) detectEnvironment(saveSelection bool) {
 	inspect := a.inspectLocalRuntime
 	control, hasControl := a.client.controlClient()
 	if inspect == nil && !a.initialSetup && config.FirstInstall == nil && hasControl {
+		storeRoot := config.OfficialData
+		if storeRoot == "" {
+			storeRoot = config.StoreRoot
+		}
 		inspect = func(ctx context.Context, _ string, _ bootstrap.EnvironmentOptions) (bootstrap.LocalRuntimeStatus, error) {
 			client, err := newAppAPIClient(control)
 			if err != nil {
@@ -141,11 +145,22 @@ func (a *Controller) detectEnvironment(saveSelection bool) {
 			}
 			switch {
 			case health.OK && health.EngineOK:
-				return bootstrap.LocalRuntimeStatus{State: "ready"}, nil
+				return bootstrap.LocalRuntimeStatus{
+					State: "ready",
+					Plan:  bootstrap.NativeEnginePlan(storeRoot, bootstrap.Ready, ""),
+				}, nil
 			case health.Status == "starting":
-				return bootstrap.LocalRuntimeStatus{State: "starting"}, nil
+				return bootstrap.LocalRuntimeStatus{
+					State: "starting",
+					Plan:  bootstrap.NativeEnginePlan(storeRoot, bootstrap.Available, ""),
+				}, nil
 			default:
-				return bootstrap.LocalRuntimeStatus{State: "error", Detail: "网关或记忆引擎健康检查未通过"}, nil
+				detail := "网关或记忆引擎健康检查未通过"
+				return bootstrap.LocalRuntimeStatus{
+					State:  "error",
+					Detail: detail,
+					Plan:   bootstrap.NativeEnginePlan(storeRoot, bootstrap.Failed, detail),
+				}, nil
 			}
 		}
 	}

@@ -191,7 +191,7 @@ const (
 // TrayFlyoutHeight fits the flyout sections at the menu bar width.
 // The scroll body absorbs any overflow while the header and footer stay pinned.
 func (a *App) TrayFlyoutHeight() int {
-	const header, components, settings, footer, borderAndBuffer = 44, 112, 168, 44, 8
+	const header, components, settings, footer, borderAndBuffer = 44, 88, 168, 44, 8
 	summary := a.settingsController.TrayQueueSummary()
 	alerts := 41
 	if count := len(summary.Alerts); count > 0 {
@@ -341,7 +341,6 @@ func (a *App) trayFlyoutDualStateSection(c *ui.Context, dual settings.DualStateS
 
 func (a *App) trayFlyoutComponentsSection(c *ui.Context) {
 	a.syncSettingsTransport()
-	eng := a.settingsController.ServiceEngineComponent()
 	ctrl := a.settingsController.ServiceControlComponent()
 	ch := a.settingsController.ServiceChannelComponent()
 	todayCount, todayKnown := a.trayTodayMemoryStatus(time.Now())
@@ -352,7 +351,6 @@ func (a *App) trayFlyoutComponentsSection(c *ui.Context) {
 
 	ui.Column(c.Key("tray-components")).FillWidth().Padding(sp2, sp3).Gap(4).
 		BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).Children(func() {
-		trayCompRow(c, eng.Name, eng.DotState, eng.CompactStatus, eng.StatusColor)
 		trayCompRow(c, ctrl.Name, ctrl.DotState, ctrl.CompactStatus, ctrl.StatusColor)
 		trayCompRow(c, ch.Name, ch.DotState, ch.CompactStatus, ch.StatusColor)
 		ui.Row(c).FillWidth().Padding(4, 0, 0, 0).AlignItems(ui.Center).BorderWidth(1, 0, 0, 0).BorderColor(tok.Border).

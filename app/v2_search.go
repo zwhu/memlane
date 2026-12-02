@@ -15,6 +15,7 @@ type v2SearchSessionItem struct {
 	ProjectID      string `json:"project_id"`
 	UserID         string `json:"user_id"`
 	AgentID        string `json:"agent_id"`
+	AgentKind      string `json:"agent_kind,omitempty"`
 	Label          string `json:"label"`
 	MsgCount       int    `json:"msg_count"`
 	ToolCalls      int    `json:"tool_calls"`
@@ -24,12 +25,13 @@ type v2SearchSessionItem struct {
 
 func (row v2SearchSessionItem) toItem() Item {
 	sess := Session{
-		ID:      row.SessionID,
-		Dataset: row.DatasetID,
-		User:    row.UserID,
-		Agent:   row.AgentID,
-		Updated: row.LastActivityAt,
-		Started: row.StartedAt,
+		ID:        row.SessionID,
+		Dataset:   row.DatasetID,
+		User:      row.UserID,
+		Agent:     row.AgentID,
+		AgentKind: row.AgentKind,
+		Updated:   row.LastActivityAt,
+		Started:   row.StartedAt,
 	}
 	title := row.SessionID
 	if strings.TrimSpace(row.Label) != "" {

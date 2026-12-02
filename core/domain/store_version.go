@@ -147,6 +147,17 @@ func validatePublishedStore(ctx context.Context, db sqlReader, version int) erro
 			return fmt.Errorf("published archive session indexes or triggers missing: %w", ErrConflict)
 		}
 	}
+	if version >= 25 {
+		var objects int
+		if err := db.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE
+			(type='index' AND tbl_name='operations' AND name IN ('idx_operations_discovered_workspace','idx_operations_discovered_workspace_pending')) OR
+			(type='view' AND name='discovered_workspaces')`).Scan(&objects); err != nil {
+			return err
+		}
+		if objects != 3 {
+			return fmt.Errorf("published discovered workspace indexes or view missing: %w", ErrConflict)
+		}
+	}
 	return nil
 }
 

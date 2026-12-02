@@ -2,6 +2,7 @@ package app
 
 import (
 	"image/png"
+	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
@@ -85,30 +86,56 @@ func TestCaptureVisualCompareScreenshots(t *testing.T) {
 		ttOv := ui.NewTester(ov.View, 1200, 820)
 		save("overview", ttOv, dark)
 
-		// 2. Project 3-column reading (populated list + markdown reader)
+		// 2. Project 3-column reading (populated list + markdown reader with non-prefix agent_kind)
 		pr := projectUIFixture()
 		pr.SetAppearancePreferenceForTest(dark)
 		pr.page = "知识"
+		pr.state().Items[0].SourceAgent = "e2e-codex-agent"
+		pr.state().Items[0].SourceAgentKind = "codex"
+		pr.state().Items[0].Source = "e2e-sess-reversal-3"
+		if pr.state().Selected != nil {
+			pr.state().Selected.SourceAgent = "e2e-codex-agent"
+			pr.state().Selected.SourceAgentKind = "codex"
+			pr.state().Selected.Source = "e2e-sess-reversal-3"
+		}
 		pr.state().Items = append(pr.state().Items,
 			Item{
 				ID: "k2", Dataset: "ds", Kind: "知识",
-				Title:      "Hook 接入统一走 Go 子命令 `memlane hook`，长尾宿主走标准 `/mcp`",
-				Date:       "2026-11-26T10:12:00Z",
-				BodyLoaded: true,
-				Body:       "宿主侧彻底与 Cognee 官方插件解耦：核心宿主走 `memlane hook`，`pi` 保留极薄无状态扩展，长尾宿主走 `/mcp`。",
-				Document:   &Document{ID: "k2", Dataset: "ds", Name: "方案 C 宿主接入", Created: "2026-11-26T10:12:00Z"},
+				Title:           "Hook 接入统一走 Go 子命令 `memlane hook`，长尾宿主走标准 `/mcp`",
+				Date:            "2026-11-26T10:12:00Z",
+				SourceAgent:     "x9k2m8p1",
+				SourceAgentKind: "claude_code",
+				BodyLoaded:      true,
+				Body:            "宿主侧彻底与 Cognee 官方插件解耦：核心宿主走 `memlane hook`，`pi` 保留极薄无状态扩展，长尾宿主走 `/mcp`。",
+				Document:        &Document{ID: "k2", Dataset: "ds", Name: "方案 C 宿主接入", Created: "2026-11-26T10:12:00Z"},
 			},
 			Item{
 				ID: "k3", Dataset: "ds", Kind: "知识",
-				Title:      "严格禁止清空 `build/` 目录，清理前先核对进程与配置依赖",
-				Date:       "2026-11-24T09:30:00Z",
-				BodyLoaded: true,
-				Body:       "`scripts/disk-space.py` 依赖 `build/disk-cleanup/` 中的保留清单与清理回执。",
-				Document:   &Document{ID: "k3", Dataset: "ds", Name: "目录保护红线", Created: "2026-11-24T09:30:00Z"},
+				Title:           "严格禁止清空 `build/` 目录，清理前先核对进程与配置依赖",
+				Date:            "2026-11-24T09:30:00Z",
+				SourceAgent:     "custom-trae",
+				SourceAgentKind: "trae_ide",
+				BodyLoaded:      true,
+				Body:            "`sh scripts/devtool.sh disk-space` 依赖 `build/disk-cleanup/` 中的保留清单与清理回执。",
+				Document:        &Document{ID: "k3", Dataset: "ds", Name: "目录保护红线", Created: "2026-11-24T09:30:00Z"},
 			},
 		)
 		ttPr := ui.NewTester(pr.View, 1200, 820)
 		save("project", ttPr, dark)
+
+		// 2b. New Project dialog with discovered workspace candidates
+		pc := settingsFixture()
+		pc.SetAppearancePreferenceForTest(dark)
+		pc.projectCreate = projectCreateState{
+			Open:   true,
+			Loaded: true,
+			Workspaces: []DiscoveredWorkspace{
+				{Path: "/Users/demo/work/my-new-service", Name: "my-new-service", AgentID: "e2e-codex-agent", AgentKind: "codex", SeenCount: 3},
+				{Path: "/Users/demo/work/docs-portal", Name: "docs-portal", AgentID: "x9k2m8p1", AgentKind: "claude_code", SeenCount: 1},
+			},
+		}
+		ttPC := ui.NewTester(pc.View, 1200, 820)
+		save("project-create-discovered", ttPC, dark)
 
 		archive := projectUIFixture()
 		archive.SetAppearancePreferenceForTest(dark)
@@ -151,8 +178,54 @@ func TestCaptureVisualCompareScreenshots(t *testing.T) {
 		save("settings-general", ttSt, dark)
 
 		st.access.SettingsSection = "服务"
+		tokenDir, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(tokenDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		tokenFile := filepath.Join(tokenDir, "mgmt.token")
+		if err := os.WriteFile(tokenFile, []byte("visual-capture-service-management-token-0123"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		st.Config.OfficialData = "/Users/demo/.memlane/library-native"
+		st.Config.ProjectControl = &ProjectControlConfig{URL: "http://127.0.0.1:18777", ManagementTokenFile: tokenFile}
+		st.Config.CompletionURL = "http://127.0.0.1:18777"
+		st.Client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/health" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"ok":true,"status":"ready","engine_ok":true}`))
+				return
+			}
+			http.NotFound(w, r)
+		})}
+		st.syncSettingsTransport()
+		stUpdates := make(chan func(), 16)
+		st.Update = func(fn func()) { stUpdates <- fn }
+		st.monitor.State = "ready"
+		st.monitor.ControlChecked = true
+		st.monitor.ControlReachable = true
+		st.monitor.HasControlLatency = true
+		st.monitor.ControlLatencyMs = 5
+		st.monitor.CompletionStatus = "端点已连接（登录状态以实际请求为准）"
+		st.monitor.CompletionProvider = "codex"
+		st.monitor.CompletionModel = "gpt-6.2-sol"
+		st.monitor.HasCompletionLatency = true
+		st.monitor.CompletionLatencyMs = 3
+		st.monitor.LastCheckedAt = time.Date(2026, 12, 2, 10, 57, 23, 0, time.Local)
+		st.monitor.Snapshot = &ServiceMonitorSnapshot{
+			State:   "ready",
+			Summary: &MonitorBusinessSummary{ProjectsCount: 1},
+		}
 		ttSt.Frame()
+		drainReading(t, stUpdates, func() bool {
+			ttSt.Frame()
+			return ttSt.HasText("Memlane 原生记忆引擎")
+		})
 		save("settings-service", ttSt, dark)
+		clickProjectUI(t, ttSt, "查看详情")
+		save("settings-service-details", ttSt, dark)
 
 		// 5. Command Palette (⌘K) with populated search hits
 		sr := projectUIFixture()

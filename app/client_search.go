@@ -67,7 +67,7 @@ func (c Client) searchType(ctx context.Context, projects []Project, q, searchTyp
 				continue
 			}
 			sess := Session{
-				ID: row.SessionID, Dataset: row.DatasetID, User: row.UserID, Agent: row.AgentID,
+				ID: row.SessionID, Dataset: row.DatasetID, User: row.UserID, Agent: row.AgentID, AgentKind: row.AgentKind,
 				Started: row.StartedAt, Updated: row.LastActivityAt,
 				IsSubagent: row.ParentSessionID != "", ParentSessionID: row.ParentSessionID,
 				SubagentRole: row.SubagentRole, NestingDepth: row.NestingDepth,

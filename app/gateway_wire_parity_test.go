@@ -2865,3 +2865,205 @@ func TestGatewayWireParityNativeCapabilities(t *testing.T) {
 		t.Fatalf("expected vector_mode=fts_fallback mode=setup_ready, got %+v", monitor.Engine)
 	}
 }
+
+func TestGatewayWireParityAgentKindAndDiscoveredWorkspaces(t *testing.T) {
+	ctx := context.Background()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = resolved
+	}
+	store, err := domain.OpenStore(filepath.Join(dir, "memlane.sqlite3"))
+	check(err)
+	t.Cleanup(func() { check(store.Close()) })
+
+	const mgmtToken = "wire-parity-agent-kind-mgmt-token-123456"
+	const agentToken = "wire-parity-agent-kind-agent-token-12345"
+	tokenFile := filepath.Join(dir, "management.token")
+	check(os.WriteFile(tokenFile, []byte(mgmtToken), 0o600))
+
+	registeredWS := filepath.Join(dir, "registered-proj")
+	check(os.MkdirAll(registeredWS, 0o755))
+	unregisteredRepo := filepath.Join(dir, "fresh-repo")
+	unregisteredSubdir := filepath.Join(unregisteredRepo, "pkg", "worker")
+	check(os.MkdirAll(filepath.Join(unregisteredRepo, ".git"), 0o755))
+	check(os.MkdirAll(unregisteredSubdir, 0o755))
+
+	// Use an opaque non-prefix agent ID and session ID to verify icons & labels
+	// flow from authoritative agents.kind rather than ID prefixes.
+	const opaqueAgentID = "e2e-opaque-agent"
+	const rootSessionID = "opaque-sess-root"
+	const childSessionID = "opaque-sess-child"
+	now := time.Now().UTC()
+	day := now.Format(time.DateOnly)
+
+	check(store.UpsertProject(ctx, domain.Project{ID: "proj-1", Name: "Registered", DatasetID: "proj-1-ds", Aliases: []string{registeredWS}}))
+	check(store.UpsertAgent(ctx, domain.Agent{ID: opaqueAgentID, Kind: "codex", Name: "Custom Codex"}))
+	check(store.UpsertCatalogDoc(ctx, domain.CatalogDoc{
+		DatasetID: "proj-1-ds", DocID: "doc-opaque-1", Kind: "knowledge",
+		DocName: "WAL checkpoint rule", DocLabel: "WAL checkpoint rule",
+		IsKnowledge: true, EffectiveDate: day,
+		SessionID:   rootSessionID,
+		CreatedAtNS: domain.FormatUTCNS(now), CreatedAtRaw: domain.FormatUTCNS(now), ContentHash: "h-opaque",
+	}))
+	check(store.UpsertCatalogSession(ctx, domain.CatalogSession{
+		DatasetID: "proj-1-ds", UserID: "user-1", AgentID: opaqueAgentID,
+		SessionID:  rootSessionID,
+		IsTopLevel: true, ChildCount: 1, LastActivityAt: domain.FormatUTCNS(now),
+	}))
+	check(store.UpsertCatalogSession(ctx, domain.CatalogSession{
+		DatasetID: "proj-1-ds", UserID: "user-1", AgentID: opaqueAgentID,
+		SessionID: childSessionID, ParentSessionID: rootSessionID, RootSessionID: rootSessionID,
+		LastActivityAt: domain.FormatUTCNS(now),
+	}))
+
+	eng := &wireSessionEngine{
+		histories: map[engine.SessionRef]engine.SessionHistoryResult{
+			{UserID: "user-1", SessionID: rootSessionID}: {
+				Label: "Opaque root session",
+				QAs:   []engine.SessionQA{{ID: "qa-1", Question: "WAL?", Answer: "TRUNCATE"}},
+			},
+			{UserID: "user-1", SessionID: childSessionID}: {
+				Label: "Opaque child session",
+			},
+		},
+	}
+	server, err := gateway.NewServer(gateway.Config{
+		Store:           store,
+		ManagementToken: mgmtToken,
+		AgentTokens:     map[string]string{opaqueAgentID: agentToken},
+		Engine:          eng,
+	})
+	check(err)
+
+	const gatewayURL = "http://127.0.0.1:61260"
+	httpClient := &http.Client{Transport: queueTestTransport(server.Handler().ServeHTTP)}
+	control := settings.ProjectControlClient{Config: settings.ProjectControlConfig{URL: gatewayURL, ManagementTokenFile: tokenFile}, HTTP: httpClient}
+	desktop := ProjectControlClient(control)
+	apiClient, err := api.NewClient(api.Config{BaseURL: gatewayURL, ManagementToken: mgmtToken, HTTPClient: httpClient})
+	check(err)
+
+	// 1. Overview bootstrap wire parity for agent_kind.
+	ovDesktop, err := desktop.overviewBootstrap(ctx, 7, 10, 10, 10)
+	check(err)
+	if len(ovDesktop.RecentItems) != 1 || ovDesktop.RecentItems[0].AgentID != opaqueAgentID || ovDesktop.RecentItems[0].AgentKind != "codex" {
+		t.Fatalf("desktop overviewBootstrap recent_items mismatch: %+v", ovDesktop.RecentItems)
+	}
+	ovAPI, err := apiClient.OverviewBootstrap(ctx, api.OverviewOptions{})
+	check(err)
+	if len(ovAPI.RecentItems) != 1 || ovAPI.RecentItems[0].AgentID != opaqueAgentID || ovAPI.RecentItems[0].AgentKind != "codex" {
+		t.Fatalf("api OverviewBootstrap recent_items mismatch: %+v", ovAPI.RecentItems)
+	}
+
+	// 2. Project knowledge list & document lookup wire parity for agent_kind.
+	kpDesktop, err := desktop.projectKnowledgeV2(ctx, "proj-1", "date", "", "", "", 10, "")
+	check(err)
+	if len(kpDesktop.Items) != 1 || kpDesktop.Items[0].AgentKind != "codex" {
+		t.Fatalf("desktop projectKnowledgeV2 mismatch: %+v", kpDesktop.Items)
+	}
+	codexIcon := agentBrandIcon("codex")
+	kItem := kpDesktop.Items[0].toItem("")
+	if recentAgentIcon(kItem) != codexIcon || sourceAgentName(kItem) != "Codex" {
+		t.Fatalf("desktop presentation from knowledge item: iconMatch=%v name=%q", recentAgentIcon(kItem) == codexIcon, sourceAgentName(kItem))
+	}
+	kpAPI, err := apiClient.ListKnowledge(ctx, api.KnowledgePageOptions{ProjectID: "proj-1"})
+	check(err)
+	if len(kpAPI.Items) != 1 || kpAPI.Items[0].AgentKind != "codex" {
+		t.Fatalf("api ListKnowledge mismatch: %+v", kpAPI.Items)
+	}
+	docAPI, err := apiClient.GetKnowledgeDocument(ctx, "proj-1-ds", "doc-opaque-1")
+	check(err)
+	if docAPI.AgentID != opaqueAgentID || docAPI.AgentKind != "codex" {
+		t.Fatalf("api GetKnowledgeDocument mismatch: %+v", docAPI)
+	}
+
+	// 3. Raw records, children, and session history wire parity for agent_kind.
+	rawDesktop, err := desktop.rawRecordsV2(ctx, "proj-1", "", 10, "")
+	check(err)
+	rawItems, err := v2RawRecordsToItems("proj-1-ds", rawDesktop)
+	check(err)
+	if len(rawItems) != 1 || rawItems[0].Session == nil || rawItems[0].Session.AgentKind != "codex" ||
+		itemSourceAgentKind(rawItems[0]) != "codex" || recentAgentIcon(rawItems[0]) != codexIcon ||
+		len(rawItems[0].Subagents) != 1 || rawItems[0].Subagents[0].Session == nil || rawItems[0].Subagents[0].Session.AgentKind != "codex" {
+		t.Fatalf("desktop rawRecordsV2 mismatch: %+v", rawItems)
+	}
+	rawAPI, err := apiClient.ListRawRecords(ctx, api.RawRecordsOptions{ProjectID: "proj-1"})
+	check(err)
+	if len(rawAPI.Items) != 1 || rawAPI.Items[0].AgentKind != "codex" {
+		t.Fatalf("api ListRawRecords mismatch: %+v", rawAPI.Items)
+	}
+	childrenDesktop, err := desktop.sessionChildrenV2(ctx, "proj-1", rootSessionID, "user-1", 10, "")
+	check(err)
+	if len(childrenDesktop.Items) != 1 || childrenDesktop.Items[0].AgentKind != "codex" {
+		t.Fatalf("desktop sessionChildrenV2 mismatch: %+v", childrenDesktop.Items)
+	}
+	histAPI, err := apiClient.RawSessionHistory(ctx, api.SessionHistoryOptions{
+		DatasetID: "proj-1-ds", SessionID: rootSessionID, UserID: "user-1", AgentID: opaqueAgentID,
+	})
+	check(err)
+	if histAPI.AgentKind != "codex" || len(histAPI.Subagents) != 1 || histAPI.Subagents[0].AgentKind != "codex" {
+		t.Fatalf("api RawSessionHistory mismatch: agent_kind=%q subagents=%+v", histAPI.AgentKind, histAPI.Subagents)
+	}
+
+	// 4. Search recent & search query wire parity for agent_kind.
+	recentDesktop, err := desktop.searchRecentV2(ctx, 10, "proj-1", "")
+	check(err)
+	if len(recentDesktop.KnowledgeItems) != 1 || recentDesktop.KnowledgeItems[0].AgentKind != "codex" ||
+		len(recentDesktop.SessionItems) != 1 || recentDesktop.SessionItems[0].AgentKind != "codex" {
+		t.Fatalf("desktop searchRecentV2 mismatch: k=%+v s=%+v", recentDesktop.KnowledgeItems, recentDesktop.SessionItems)
+	}
+	metaDesktop, err := desktop.searchMetadataV2(ctx, "checkpoint", "knowledge", 10, "proj-1", "")
+	check(err)
+	if len(metaDesktop.Items) != 1 || metaDesktop.Items[0].AgentKind != "codex" {
+		t.Fatalf("desktop searchMetadataV2 mismatch: %+v", metaDesktop.Items)
+	}
+	searchAPI, err := apiClient.Search(ctx, api.SearchRequest{Query: "checkpoint", Filter: "knowledge"})
+	check(err)
+	mappedHits := search.MapSearchResponse(searchAPI, "checkpoint", map[string]bool{"proj-1-ds": true})
+	if len(mappedHits) != 1 || mappedHits[0].AgentKind != "codex" {
+		t.Fatalf("api Search mapped hit mismatch: %+v", mappedHits)
+	}
+
+	// 5. Real hook 403 -> /v1/discovered-workspaces & /api/discovered-workspaces -> create project clears pending.
+	recallBody := bytes.NewBufferString(fmt.Sprintf(`{"workspace":%q,"query":"hello","top_k":3}`, unregisteredSubdir))
+	recallReq, err := http.NewRequestWithContext(ctx, http.MethodPost, gatewayURL+"/recall", recallBody)
+	check(err)
+	recallReq.Header.Set("Authorization", "Bearer "+agentToken)
+	recallReq.Header.Set("Content-Type", "application/json")
+	recallRes, err := httpClient.Do(recallReq)
+	check(err)
+	recallRaw, err := io.ReadAll(recallRes.Body)
+	check(err)
+	check(recallRes.Body.Close())
+	if recallRes.StatusCode != http.StatusForbidden || !strings.Contains(string(recallRaw), `"dataset_read_denied"`) {
+		t.Fatalf("expected 403 dataset_read_denied on unregistered workspace recall, got %d: %s", recallRes.StatusCode, string(recallRaw))
+	}
+
+	discovered, err := desktop.discoveredWorkspaces(ctx)
+	check(err)
+	if len(discovered) != 1 || discovered[0].Path != unregisteredRepo || discovered[0].Name != "fresh-repo" ||
+		discovered[0].AgentID != opaqueAgentID || discovered[0].AgentKind != "codex" ||
+		discovered[0].LastSource != "hook_recall" || discovered[0].SeenCount != 1 {
+		t.Fatalf("desktop discoveredWorkspaces mismatch: %+v", discovered)
+	}
+	var apiDiscovered []DiscoveredWorkspace
+	check(control.RequestWithHeaders(ctx, http.MethodGet, "/api/discovered-workspaces", nil, nil, &apiDiscovered, 0))
+	if len(apiDiscovered) != 1 || apiDiscovered[0] != discovered[0] {
+		t.Fatalf("/api/discovered-workspaces mismatch: api=%+v v1=%+v", apiDiscovered, discovered)
+	}
+
+	directory, err := desktop.directory(ctx)
+	check(err)
+	_, err = desktop.create(ctx, directory.Revision, discovered[0].Name, discovered[0].Path, "")
+	check(err)
+	remaining, err := desktop.discoveredWorkspaces(ctx)
+	check(err)
+	if len(remaining) != 0 {
+		t.Fatalf("expected discovered workspaces cleared after project creation, got %+v", remaining)
+	}
+}

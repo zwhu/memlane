@@ -18,7 +18,9 @@ type projectCreateState struct {
 	Name, Folder, TargetProject, ResultID, Message, SuggestionError string
 	Selected                                                        *projectSuggestion
 	Suggestions                                                     []projectSuggestion
+	Workspaces                                                      []DiscoveredWorkspace
 	Request                                                         uint64
+	SuggestionRequest                                               uint64
 }
 
 func (a *App) openProjectCreation(projectID string) {
@@ -31,7 +33,10 @@ func (a *App) openProjectCreation(projectID string) {
 		return
 	}
 	if s.TargetProject != projectID {
-		*s = projectCreateState{Open: true, Focus: true, TargetProject: projectID, Request: s.Request + 1}
+		*s = projectCreateState{
+			Open: true, Focus: true, TargetProject: projectID,
+			Request: s.Request + 1, SuggestionRequest: s.SuggestionRequest + 1,
+		}
 	}
 	if projectID != "" {
 		for _, p := range a.access.Directory.Projects {
@@ -42,49 +47,102 @@ func (a *App) openProjectCreation(projectID string) {
 			}
 		}
 	}
-	if projectID == "" && !s.Loaded && !s.Loading {
+	if projectID == "" && !s.Loading && !s.Saving {
 		a.loadProjectSuggestions()
 	}
 }
 func (a *App) loadProjectSuggestions() {
 	s := &a.projectCreate
 	client, ok := a.accessClient()
-	if !ok || a.Update == nil {
+	if !ok || a.Update == nil || s.Saving || s.Submitted {
 		return
 	}
 	s.Loading = true
-	s.Request++
-	request := s.Request
+	s.SuggestionRequest++
+	request := s.SuggestionRequest
 	registered := append([]AccessProject(nil), a.access.Directory.Projects...)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		rows, err := client.linkableDatasets(ctx)
+		rows, dsErr := client.linkableDatasets(ctx)
+		wsRows, wsErr := client.discoveredWorkspaces(ctx)
+		if wsErr != nil {
+			if status, ok := httpStatusCode(wsErr); ok && status == http.StatusNotFound {
+				wsRows, wsErr = nil, nil
+			}
+		}
 		suggestions := []projectSuggestion{}
 		known := map[string]bool{}
+		knownAliases := map[string]bool{}
 		for _, p := range registered {
 			known[p.Dataset] = true
+			for _, alias := range p.Aliases {
+				if clean := filepath.Clean(strings.TrimSpace(alias)); clean != "" && filepath.IsAbs(clean) {
+					knownAliases[clean] = true
+				}
+			}
 		}
-		if err == nil {
+		if dsErr == nil {
 			for _, d := range rows {
 				if !known[d.ID] {
 					suggestions = append(suggestions, projectSuggestion{d.ID, d.Name, "dataset"})
 				}
 			}
 		}
+		workspaces := []DiscoveredWorkspace{}
+		if wsErr == nil {
+			for _, w := range wsRows {
+				clean := filepath.Clean(strings.TrimSpace(w.Path))
+				if clean == "" || !filepath.IsAbs(clean) || knownAliases[clean] {
+					continue
+				}
+				w.Path = clean
+				if strings.TrimSpace(w.Name) == "" {
+					w.Name = filepath.Base(clean)
+				}
+				workspaces = append(workspaces, w)
+			}
+		}
 		a.Update(func() {
-			if request != s.Request || a.Config.ProjectControl == nil || *a.Config.ProjectControl != client.Config {
+			if request != s.SuggestionRequest || a.Config.ProjectControl == nil || *a.Config.ProjectControl != client.Config {
 				return
 			}
 			s.Loading = false
 			s.Loaded = true
 			s.Suggestions = suggestions
+			s.Workspaces = workspaces
 			s.SuggestionError = ""
-			if err != nil {
+			switch {
+			case dsErr != nil && wsErr != nil:
+				s.SuggestionError = "暂时无法读取已有项目与近期对话记录"
+			case dsErr != nil && len(workspaces) == 0:
 				s.SuggestionError = "暂时无法读取已有项目记录"
+			case wsErr != nil:
+				s.SuggestionError = "暂时无法读取近期对话发现的项目"
 			}
 		})
 	}()
+}
+
+func (a *App) quickAddDiscoveredWorkspace(w DiscoveredWorkspace) {
+	s := &a.projectCreate
+	if s.Saving || s.Submitted || !a.access.Loaded || a.access.Busy {
+		return
+	}
+	clean := filepath.Clean(strings.TrimSpace(w.Path))
+	if clean == "" || !filepath.IsAbs(clean) {
+		return
+	}
+	name := strings.TrimSpace(w.Name)
+	if name == "" {
+		name = filepath.Base(clean)
+	}
+	s.TargetProject = ""
+	s.Selected = nil
+	s.Name = name
+	s.Folder = clean
+	s.Message = ""
+	a.submitProjectCreation()
 }
 func (a *App) selectProjectFolder() {
 	s := &a.projectCreate
@@ -245,12 +303,17 @@ func (a *App) finishProjectCreation(directory AccessDirectory, id string) {
 	}
 	editing := s.TargetProject != ""
 	s.Open = false
+	s.Loading = false
 	s.Submitted = false
+	s.SuggestionRequest++
 	s.Name = ""
 	s.Folder = ""
 	s.Selected = nil
 	s.ResultID = ""
+	s.SuggestionError = ""
 	s.Loaded = false
+	s.Suggestions = nil
+	s.Workspaces = nil
 	s.TargetProject = ""
 	if editing {
 		return

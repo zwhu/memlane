@@ -49,14 +49,14 @@ func inspectLiveLocalRuntime(ctx context.Context, configPath string, config firs
 		return LocalRuntimeStatus{State: "error", Detail: RedactInstallerText(inspection.ReceiptErr.Error())}, nil
 	}
 	if !inspection.HasReceipt {
-		return LocalRuntimeStatus{State: "starting"}, nil
+		return LocalRuntimeStatus{State: "starting", Plan: NativeEnginePlan(config.Root, Available, "")}, nil
 	}
 	ready, err := FirstRuntimeReady(ctx, configPath)
 	if err != nil {
 		return LocalRuntimeStatus{State: "error", Detail: RedactInstallerText(err.Error())}, nil
 	}
 	if ready {
-		return LocalRuntimeStatus{State: "ready"}, nil
+		return LocalRuntimeStatus{State: "ready", Plan: NativeEnginePlan(config.Root, Ready, "")}, nil
 	}
 	switch inspection.Record.Phase {
 	case "", "starting", "first_install_setup", "ready":
@@ -64,7 +64,7 @@ func inspectLiveLocalRuntime(ctx context.Context, configPath string, config firs
 		if err == nil {
 			switch health["status"] {
 			case "starting", "pending", "initializing":
-				return LocalRuntimeStatus{State: "starting"}, nil
+				return LocalRuntimeStatus{State: "starting", Plan: NativeEnginePlan(config.Root, Available, "")}, nil
 			default:
 				detail, _ := health["engine_error"].(string)
 				if detail == "" {
@@ -74,7 +74,7 @@ func inspectLiveLocalRuntime(ctx context.Context, configPath string, config firs
 			}
 		}
 		if inspection.Record.Phase == "starting" {
-			return LocalRuntimeStatus{State: "starting"}, nil
+			return LocalRuntimeStatus{State: "starting", Plan: NativeEnginePlan(config.Root, Available, "")}, nil
 		}
 	}
 	return LocalRuntimeStatus{State: "error", Detail: "已运行的服务未通过健康检查"}, nil

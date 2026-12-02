@@ -293,6 +293,14 @@ func TestExistingRecordsCanBeLinkedWithoutFolderAndCancelledWithoutWrites(t *tes
 			json.NewEncoder(w).Encode(linked)
 			return
 		}
+		if r.Method == "GET" && r.URL.Path == "/v1/linkable-datasets" {
+			json.NewEncoder(w).Encode([]LinkableDataset{{ID: "existing", Name: "历史项目"}})
+			return
+		}
+		if r.Method == "GET" && r.URL.Path == "/v1/discovered-workspaces" {
+			json.NewEncoder(w).Encode([]DiscoveredWorkspace{})
+			return
+		}
 		if r.Method != "GET" || r.URL.Path != "/v1/projects" {
 			t.Error("unexpected request", r.Method, r.URL.Path)
 		}

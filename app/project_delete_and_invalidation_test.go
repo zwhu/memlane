@@ -58,11 +58,11 @@ func TestProjectDetailDeleteDialogFailureAndSuccessSync(t *testing.T) {
 	a.overviewState.DayTotal = 1
 
 	tt := ui.NewTester(a.View, 1200, 820)
-	if tt.HasText("原生记忆引擎提供 · 只读") {
-		t.Fatal("project knowledge detail footer must not claim read-only")
+	if tt.HasText("原生记忆引擎提供 · 只读") || tt.HasText("原生记忆引擎提供") {
+		t.Fatal("project knowledge detail footer must not display retired engine attribution")
 	}
-	if !tt.HasText("原生记忆引擎提供") {
-		t.Fatal("project knowledge detail footer missing")
+	if !tt.HasText("复制正文") {
+		t.Fatal("project knowledge detail footer copy button missing")
 	}
 
 	// Open confirmation dialog and verify agreed wording.

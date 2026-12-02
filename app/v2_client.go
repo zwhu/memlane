@@ -61,6 +61,7 @@ type v2KnowledgeItem struct {
 	StateKey         string `json:"state_key"`
 	SessionID        string `json:"session_id"`
 	AgentID          string `json:"agent_id,omitempty"`
+	AgentKind        string `json:"agent_kind,omitempty"`
 	RecallCount      int64  `json:"recall_count"`
 	PreviewText      string `json:"preview_text"`
 	PreviewTruncated bool   `json:"preview_truncated"`
@@ -171,6 +172,7 @@ func (row v2KnowledgeItem) toItem(recallStartedAt string) Item {
 		BodyLoaded:       false,
 		Source:           row.SessionID,
 		SourceAgent:      strings.TrimSpace(row.AgentID),
+		SourceAgentKind:  strings.TrimSpace(row.AgentKind),
 		CommonCategory:   row.CommonCategory,
 		Document:         &doc,
 		RecallStats:      stats,

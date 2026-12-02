@@ -28,6 +28,7 @@ type rawItem struct {
 	SessionID       string    `json:"session_id,omitempty"`
 	UserID          string    `json:"user_id,omitempty"`
 	AgentID         string    `json:"agent_id,omitempty"`
+	AgentKind       string    `json:"agent_kind,omitempty"`
 	Title           string    `json:"title"`
 	Label           string    `json:"label,omitempty"`
 	MsgCount        int       `json:"msg_count"`
@@ -425,6 +426,7 @@ func (s *Server) rawSessionHistory(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		sess.AgentID = single[0].AgentID
+		sess.AgentKind = single[0].AgentKind
 	}
 	history := engine.SessionHistoryResult{
 		QAs:    []engine.SessionQA{},
@@ -538,11 +540,20 @@ func (s *Server) rawSessionHistory(w http.ResponseWriter, r *http.Request) {
 	if user != "" && user != sess.UserID && sess.Archived {
 		responseUser = user
 	}
+	if agentID := strings.TrimSpace(sess.AgentID); agentID != "" && strings.TrimSpace(sess.AgentKind) == "" {
+		kinds, kindErr := lookupAgentKinds(ctx, s.cfg.Store.DB(), []string{agentID})
+		if kindErr != nil {
+			writeDomainError(w, kindErr)
+			return
+		}
+		sess.AgentKind = kinds[agentID]
+	}
 	resp := map[string]any{
 		"session_id":        sess.SessionID,
 		"dataset_id":        sess.DatasetID,
 		"user_id":           responseUser,
 		"agent_id":          sess.AgentID,
+		"agent_kind":        sess.AgentKind,
 		"status":            sess.Status,
 		"started_at":        sess.StartedAt,
 		"last_activity_at":  sess.LastActivityAt,
@@ -669,10 +680,54 @@ const captureDatasetIdentities = `WITH identities AS MATERIALIZED (
 	FROM (SELECT DISTINCT dataset_id FROM capture_messages)
 )`
 
+func lookupAgentKinds(ctx context.Context, db sqlRead, ids []string) (map[string]string, error) {
+	unique := make([]string, 0, len(ids))
+	seen := make(map[string]struct{}, len(ids))
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	if len(unique) == 0 {
+		return nil, nil
+	}
+	encoded, err := json.Marshal(unique)
+	if err != nil {
+		return nil, err
+	}
+	type agentKindRow struct {
+		id, kind string
+	}
+	rows, err := readRows(ctx, db, `SELECT a.id, a.kind FROM agents a
+		WHERE a.id IN (SELECT value FROM json_each(?)) AND a.kind<>''`, []any{string(encoded)},
+		func(row rowScanner) (agentKindRow, error) {
+			var r agentKindRow
+			err := row.Scan(&r.id, &r.kind)
+			return r, err
+		})
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]string, len(rows))
+	for _, r := range rows {
+		if id, kind := strings.TrimSpace(r.id), strings.TrimSpace(r.kind); id != "" && kind != "" {
+			out[id] = kind
+		}
+	}
+	return out, nil
+}
+
 func backfillRawSessionAgents(ctx context.Context, db sqlRead, items []rawItem) error {
 	if len(items) == 0 {
 		return nil
 	}
+	var allSessions []*rawItem
 	var targets []*rawItem
 	seen := make(map[[2]string]struct{})
 	var pairs [][3]string
@@ -683,6 +738,8 @@ func backfillRawSessionAgents(ctx context.Context, db sqlRead, items []rawItem) 
 				continue
 			}
 			it.AgentID = strings.TrimSpace(it.AgentID)
+			it.AgentKind = strings.TrimSpace(it.AgentKind)
+			allSessions = append(allSessions, it)
 			if it.AgentID != "" || it.DatasetID == "" || it.SessionID == "" {
 				continue
 			}
@@ -700,76 +757,87 @@ func backfillRawSessionAgents(ctx context.Context, db sqlRead, items []rawItem) 
 			collect(items[i].ChildrenPreview)
 		}
 	}
-	if len(targets) == 0 {
-		return nil
-	}
+	if len(targets) > 0 {
+		raw, err := json.Marshal(pairs)
+		if err != nil {
+			return err
+		}
+		type resolvedRow struct {
+			ds, sid, agentID string
+		}
+		resolved, err := readRows(ctx, db, captureDatasetIdentities+` SELECT json_extract(ref.value,'$[0]'), json_extract(ref.value,'$[1]'),
+			COALESCE(
+				(SELECT i.agent_id FROM capture_messages i
+				 WHERE i.dataset_id=json_extract(ref.value,'$[0]') AND i.session_id=json_extract(ref.value,'$[1]') AND i.agent_id<>''
+				 ORDER BY i.updated_at DESC LIMIT 1),
+				(SELECT i.agent_id FROM identities alternate JOIN capture_messages i USING(dataset_id)
+				 WHERE alternate.identity=json_extract(ref.value,'$[2]') AND alternate.dataset_id<>json_extract(ref.value,'$[0]')
+				   AND i.session_id=json_extract(ref.value,'$[1]') AND i.agent_id<>''
+				 ORDER BY i.updated_at DESC LIMIT 1),
+				''
+			)
+			FROM json_each(?) ref`, []any{string(raw)}, func(row rowScanner) (resolvedRow, error) {
+			var r resolvedRow
+			err := row.Scan(&r.ds, &r.sid, &r.agentID)
+			return r, err
+		})
+		if err != nil {
+			return err
+		}
+		inboxAgents := make(map[[2]string]string, len(resolved))
+		for _, r := range resolved {
+			if aid := strings.TrimSpace(r.agentID); aid != "" {
+				inboxAgents[[2]string{r.ds, r.sid}] = aid
+			}
+		}
 
-	raw, err := json.Marshal(pairs)
-	if err != nil {
-		return err
-	}
-	type resolvedRow struct {
-		ds, sid, agentID string
-	}
-	resolved, err := readRows(ctx, db, captureDatasetIdentities+` SELECT json_extract(ref.value,'$[0]'), json_extract(ref.value,'$[1]'),
-		COALESCE(
-			(SELECT i.agent_id FROM capture_messages i
-			 WHERE i.dataset_id=json_extract(ref.value,'$[0]') AND i.session_id=json_extract(ref.value,'$[1]') AND i.agent_id<>''
-			 ORDER BY i.updated_at DESC LIMIT 1),
-			(SELECT i.agent_id FROM identities alternate JOIN capture_messages i USING(dataset_id)
-			 WHERE alternate.identity=json_extract(ref.value,'$[2]') AND alternate.dataset_id<>json_extract(ref.value,'$[0]')
-			   AND i.session_id=json_extract(ref.value,'$[1]') AND i.agent_id<>''
-			 ORDER BY i.updated_at DESC LIMIT 1),
-			''
-		)
-		FROM json_each(?) ref`, []any{string(raw)}, func(row rowScanner) (resolvedRow, error) {
-		var r resolvedRow
-		err := row.Scan(&r.ds, &r.sid, &r.agentID)
-		return r, err
-	})
-	if err != nil {
-		return err
-	}
-	inboxAgents := make(map[[2]string]string, len(resolved))
-	for _, r := range resolved {
-		if aid := strings.TrimSpace(r.agentID); aid != "" {
-			inboxAgents[[2]string{r.ds, r.sid}] = aid
-		}
-	}
-
-	needPrincipal := false
-	for _, it := range targets {
-		if aid := inboxAgents[[2]string{it.DatasetID, it.SessionID}]; aid != "" {
-			it.AgentID = aid
-		} else if strings.TrimSpace(it.UserID) != "" {
-			needPrincipal = true
-		}
-	}
-	if !needPrincipal {
-		return nil
-	}
-	principalAgents, err := lookupUniquePrincipalAgents(ctx, db)
-	if err != nil {
-		return err
-	}
-	if len(principalAgents) == 0 {
-		return nil
-	}
-	for _, it := range targets {
-		if it.AgentID != "" {
-			continue
-		}
-		if uid := canonicalDatasetID(it.UserID); uid != "" {
-			if aid := principalAgents[uid]; aid != "" {
+		needPrincipal := false
+		for _, it := range targets {
+			if aid := inboxAgents[[2]string{it.DatasetID, it.SessionID}]; aid != "" {
 				it.AgentID = aid
+			} else if strings.TrimSpace(it.UserID) != "" {
+				needPrincipal = true
+			}
+		}
+		if needPrincipal {
+			principalAgents, err := lookupUniquePrincipalAgents(ctx, db)
+			if err != nil {
+				return err
+			}
+			for _, it := range targets {
+				if it.AgentID != "" {
+					continue
+				}
+				if uid := canonicalDatasetID(it.UserID); uid != "" {
+					if aid := principalAgents[uid]; aid != "" {
+						it.AgentID = aid
+					}
+				}
+			}
+		}
+	}
+	var agentIDs []string
+	for _, it := range allSessions {
+		if it.AgentID != "" && it.AgentKind == "" {
+			agentIDs = append(agentIDs, it.AgentID)
+		}
+	}
+	if len(agentIDs) > 0 {
+		kinds, err := lookupAgentKinds(ctx, db, agentIDs)
+		if err != nil {
+			return err
+		}
+		for _, it := range allSessions {
+			if it.AgentID != "" && it.AgentKind == "" {
+				it.AgentKind = kinds[it.AgentID]
 			}
 		}
 	}
 	return nil
 }
 
-// backfillCatalogItemAgents resolves source session agent_id for catalog items
-// (knowledge lessons / documents with a source session_id) in one batched query.
+// backfillCatalogItemAgents resolves source session agent_id and agent_kind for catalog items
+// (knowledge lessons / documents with a source session_id) in batched queries.
 func backfillCatalogItemAgents(ctx context.Context, db sqlRead, items []catalogItem) error {
 	if len(items) == 0 {
 		return nil
@@ -780,6 +848,7 @@ func backfillCatalogItemAgents(ctx context.Context, db sqlRead, items []catalogI
 	for i := range items {
 		it := &items[i]
 		it.AgentID = strings.TrimSpace(it.AgentID)
+		it.AgentKind = strings.TrimSpace(it.AgentKind)
 		sid := strings.TrimSpace(it.SessionID)
 		if it.AgentID != "" || it.DatasetID == "" || sid == "" {
 			continue
@@ -791,70 +860,86 @@ func backfillCatalogItemAgents(ctx context.Context, db sqlRead, items []catalogI
 			pairs = append(pairs, [3]string{it.DatasetID, sid, domain.CatalogIdentityKey(it.DatasetID)})
 		}
 	}
-	if len(targets) == 0 {
-		return nil
-	}
-	raw, err := json.Marshal(pairs)
-	if err != nil {
-		return err
-	}
-	type resolvedRow struct {
-		ds, sid, agentID, userID string
-	}
-	resolved, err := readRows(ctx, db, captureDatasetIdentities+` SELECT json_extract(ref.value,'$[0]'), json_extract(ref.value,'$[1]'),
-		COALESCE(
-			(SELECT s.agent_id FROM conversation s
-			 WHERE s.record_kind='session' AND s.dataset_id=json_extract(ref.value,'$[0]') AND s.session_id=json_extract(ref.value,'$[1]') AND s.agent_id<>''
-			 ORDER BY s.sort_ts_desc_key, s.user_id LIMIT 1),
-			(SELECT i.agent_id FROM capture_messages i
-			 WHERE i.dataset_id=json_extract(ref.value,'$[0]') AND i.session_id=json_extract(ref.value,'$[1]') AND i.agent_id<>''
-			 ORDER BY i.updated_at DESC LIMIT 1),
-			(SELECT i.agent_id FROM identities alternate JOIN capture_messages i USING(dataset_id)
-			 WHERE alternate.identity=json_extract(ref.value,'$[2]') AND alternate.dataset_id<>json_extract(ref.value,'$[0]')
-			   AND i.session_id=json_extract(ref.value,'$[1]') AND i.agent_id<>''
-			 ORDER BY i.updated_at DESC LIMIT 1),
-			''
-		),
-		COALESCE(
-			(SELECT s.user_id FROM conversation s
-			 WHERE s.record_kind='session' AND s.dataset_id=json_extract(ref.value,'$[0]') AND s.session_id=json_extract(ref.value,'$[1]') AND s.user_id<>''
-			 ORDER BY s.sort_ts_desc_key, s.user_id LIMIT 1),
-			''
-		)
-		FROM json_each(?) ref`, []any{string(raw)}, func(row rowScanner) (resolvedRow, error) {
-		var r resolvedRow
-		err := row.Scan(&r.ds, &r.sid, &r.agentID, &r.userID)
-		return r, err
-	})
-	if err != nil {
-		return err
-	}
-	agentByPair := make(map[[2]string]string, len(resolved))
-	userByPair := make(map[[2]string]string)
-	needPrincipal := false
-	for _, r := range resolved {
-		k := [2]string{r.ds, r.sid}
-		if aid := strings.TrimSpace(r.agentID); aid != "" {
-			agentByPair[k] = aid
-		} else if uid := canonicalDatasetID(r.userID); uid != "" {
-			userByPair[k] = uid
-			needPrincipal = true
-		}
-	}
-	if needPrincipal {
-		principalAgents, err := lookupUniquePrincipalAgents(ctx, db)
+	if len(targets) > 0 {
+		raw, err := json.Marshal(pairs)
 		if err != nil {
 			return err
 		}
-		for k, uid := range userByPair {
-			if aid := principalAgents[uid]; aid != "" {
+		type resolvedRow struct {
+			ds, sid, agentID, userID string
+		}
+		resolved, err := readRows(ctx, db, captureDatasetIdentities+` SELECT json_extract(ref.value,'$[0]'), json_extract(ref.value,'$[1]'),
+			COALESCE(
+				(SELECT s.agent_id FROM conversation s
+				 WHERE s.record_kind='session' AND s.dataset_id=json_extract(ref.value,'$[0]') AND s.session_id=json_extract(ref.value,'$[1]') AND s.agent_id<>''
+				 ORDER BY s.sort_ts_desc_key, s.user_id LIMIT 1),
+				(SELECT i.agent_id FROM capture_messages i
+				 WHERE i.dataset_id=json_extract(ref.value,'$[0]') AND i.session_id=json_extract(ref.value,'$[1]') AND i.agent_id<>''
+				 ORDER BY i.updated_at DESC LIMIT 1),
+				(SELECT i.agent_id FROM identities alternate JOIN capture_messages i USING(dataset_id)
+				 WHERE alternate.identity=json_extract(ref.value,'$[2]') AND alternate.dataset_id<>json_extract(ref.value,'$[0]')
+				   AND i.session_id=json_extract(ref.value,'$[1]') AND i.agent_id<>''
+				 ORDER BY i.updated_at DESC LIMIT 1),
+				''
+			),
+			COALESCE(
+				(SELECT s.user_id FROM conversation s
+				 WHERE s.record_kind='session' AND s.dataset_id=json_extract(ref.value,'$[0]') AND s.session_id=json_extract(ref.value,'$[1]') AND s.user_id<>''
+				 ORDER BY s.sort_ts_desc_key, s.user_id LIMIT 1),
+				''
+			)
+			FROM json_each(?) ref`, []any{string(raw)}, func(row rowScanner) (resolvedRow, error) {
+			var r resolvedRow
+			err := row.Scan(&r.ds, &r.sid, &r.agentID, &r.userID)
+			return r, err
+		})
+		if err != nil {
+			return err
+		}
+		agentByPair := make(map[[2]string]string, len(resolved))
+		userByPair := make(map[[2]string]string)
+		needPrincipal := false
+		for _, r := range resolved {
+			k := [2]string{r.ds, r.sid}
+			if aid := strings.TrimSpace(r.agentID); aid != "" {
 				agentByPair[k] = aid
+			} else if uid := canonicalDatasetID(r.userID); uid != "" {
+				userByPair[k] = uid
+				needPrincipal = true
+			}
+		}
+		if needPrincipal {
+			principalAgents, err := lookupUniquePrincipalAgents(ctx, db)
+			if err != nil {
+				return err
+			}
+			for k, uid := range userByPair {
+				if aid := principalAgents[uid]; aid != "" {
+					agentByPair[k] = aid
+				}
+			}
+		}
+		for _, it := range targets {
+			if aid := agentByPair[[2]string{it.DatasetID, strings.TrimSpace(it.SessionID)}]; aid != "" {
+				it.AgentID = aid
 			}
 		}
 	}
-	for _, it := range targets {
-		if aid := agentByPair[[2]string{it.DatasetID, strings.TrimSpace(it.SessionID)}]; aid != "" {
-			it.AgentID = aid
+	var agentIDs []string
+	for i := range items {
+		if items[i].AgentID != "" && items[i].AgentKind == "" {
+			agentIDs = append(agentIDs, items[i].AgentID)
+		}
+	}
+	if len(agentIDs) > 0 {
+		kinds, err := lookupAgentKinds(ctx, db, agentIDs)
+		if err != nil {
+			return err
+		}
+		for i := range items {
+			if items[i].AgentID != "" && items[i].AgentKind == "" {
+				items[i].AgentKind = kinds[items[i].AgentID]
+			}
 		}
 	}
 	return nil

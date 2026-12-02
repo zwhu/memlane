@@ -136,7 +136,7 @@ CREATE TABLE conversation (
 
 CREATE TABLE operations (
  rid INTEGER PRIMARY KEY,
- kind TEXT NOT NULL CHECK(kind IN ('legacy_history','recall','hit','recall_stats','validation','handoff','profile_current','profile_attempt','tool_graph','model_receipt')),
+ kind TEXT NOT NULL CHECK(kind IN ('legacy_history','recall','hit','recall_stats','validation','handoff','profile_current','profile_attempt','tool_graph','model_receipt','discovered_workspace')),
  namespace TEXT,
  operation_id TEXT,
  legacy_updated_at REAL,
@@ -194,6 +194,10 @@ CREATE TABLE operations (
   operation_id IS NOT NULL AND namespace IS NOT NULL AND op_status IS NOT NULL AND
   ((namespace='generation' AND op_status IN ('legacy_object','legacy_other','recorded')) OR
    (namespace='generation_source' AND operation_id='' AND op_status='source'))
+ )),
+ CHECK(kind<>'discovered_workspace' OR (
+  operation_id IS NOT NULL AND operation_id<>'' AND
+  op_status IN ('pending','linked','dismissed')
  ))
 
 );
@@ -355,6 +359,10 @@ CREATE UNIQUE INDEX idx_operations_legacy_identity ON operations(kind,namespace,
 
 CREATE UNIQUE INDEX idx_operations_model_receipt ON operations(namespace,operation_id) WHERE kind='model_receipt';
 
+CREATE UNIQUE INDEX idx_operations_discovered_workspace ON operations(operation_id) WHERE kind='discovered_workspace';
+
+CREATE INDEX idx_operations_discovered_workspace_pending ON operations(updated_at DESC,operation_id) WHERE kind='discovered_workspace' AND op_status='pending';
+
 CREATE UNIQUE INDEX idx_operations_profile_attempt ON operations(operation_id) WHERE kind='profile_attempt';
 
 CREATE INDEX idx_operations_recall_children ON operations(agent_id,parent_event) WHERE parent_event IS NOT NULL;
@@ -496,7 +504,7 @@ CREATE VIEW registered_projects AS SELECT id, name, dataset_id, dataset_name, co
 		auto_capture, auto_capture_version, auto_capture_updated_at, auto_capture_reason, auto_capture_actor, source, status, desired_revision, operation_id,
 		import_acl, tool_graph_json, applied_json, extra_json FROM registry WHERE record_kind='project' AND trim(id,char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288))<>'';
 
-CREATE VIEW schema_meta AS SELECT 1 AS singleton,24 AS schema_version,
+CREATE VIEW schema_meta AS SELECT 1 AS singleton,25 AS schema_version,
 			schema_created_at AS created_at,schema_updated_at AS updated_at FROM registry WHERE record_kind='global';
 
 CREATE VIEW tool_graph_jobs(scope, operation_id, dataset_id, user_id, status, signature, error_code,
@@ -649,4 +657,9 @@ INSERT INTO conversation(message_row_id,record_kind,dataset_id,agent_id,user_id,
 		) candidates
 	) ranked GROUP BY dataset,agent_id,user_id,session_id; END;
 
-PRAGMA user_version = 24;
+CREATE VIEW discovered_workspaces AS
+SELECT operation_id AS workspace_path, op_status AS status, agent_id, reason AS last_source,
+       created_at AS first_seen_at, updated_at AS last_seen_at, payload_json
+FROM operations WHERE kind='discovered_workspace';
+
+PRAGMA user_version = 25;

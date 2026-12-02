@@ -304,6 +304,7 @@ type CatalogItem struct {
 	StateKey       string `json:"state_key"`
 	SessionID      string `json:"session_id"`
 	AgentID        string `json:"agent_id,omitempty"`
+	AgentKind      string `json:"agent_kind,omitempty"`
 	ContentHash    string `json:"content_hash"`
 	PipelineStatus string `json:"pipeline_status"`
 }
@@ -355,6 +356,7 @@ type RawItem struct {
 	SessionID       string    `json:"session_id,omitempty"`
 	UserID          string    `json:"user_id,omitempty"`
 	AgentID         string    `json:"agent_id,omitempty"`
+	AgentKind       string    `json:"agent_kind,omitempty"`
 	Title           string    `json:"title"`
 	Label           string    `json:"label,omitempty"`
 	MsgCount        int       `json:"msg_count"`

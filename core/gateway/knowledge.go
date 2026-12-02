@@ -35,6 +35,7 @@ type catalogItem struct {
 	StateKey       string `json:"state_key"`
 	SessionID      string `json:"session_id"`
 	AgentID        string `json:"agent_id,omitempty"`
+	AgentKind      string `json:"agent_kind,omitempty"`
 	ContentHash    string `json:"content_hash"`
 	PipelineStatus string `json:"pipeline_status"`
 	location       string
@@ -219,7 +220,7 @@ func (s *Server) loadDocument(ctx context.Context, ds, doc string) (catalogItem,
 	if err != nil && !missing {
 		return item, "", "", err
 	}
-	if !missing && strings.TrimSpace(item.SessionID) != "" && strings.TrimSpace(item.AgentID) == "" {
+	if !missing && (strings.TrimSpace(item.SessionID) != "" || strings.TrimSpace(item.AgentID) != "") && strings.TrimSpace(item.AgentKind) == "" {
 		single := []catalogItem{item}
 		if agentErr := backfillCatalogItemAgents(ctx, s.cfg.Store.DB(), single); agentErr != nil {
 			return item, "", "", agentErr

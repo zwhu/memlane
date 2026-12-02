@@ -43,9 +43,25 @@ type LinkableDataset struct {
 	Name string `json:"name"`
 }
 
+type DiscoveredWorkspace struct {
+	Path       string `json:"path"`
+	Name       string `json:"name"`
+	AgentID    string `json:"agent_id,omitempty"`
+	AgentKind  string `json:"agent_kind,omitempty"`
+	LastSource string `json:"last_source,omitempty"`
+	LastSeenAt string `json:"last_seen_at,omitempty"`
+	SeenCount  int    `json:"seen_count"`
+}
+
 func (c ProjectControlClient) linkableDatasets(ctx context.Context) ([]LinkableDataset, error) {
 	var result []LinkableDataset
 	err := c.request(ctx, "GET", "/v1/linkable-datasets", nil, &result)
+	return result, err
+}
+
+func (c ProjectControlClient) discoveredWorkspaces(ctx context.Context) ([]DiscoveredWorkspace, error) {
+	var result []DiscoveredWorkspace
+	err := c.request(ctx, "GET", "/v1/discovered-workspaces", nil, &result)
 	return result, err
 }
 

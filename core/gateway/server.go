@@ -254,6 +254,7 @@ func (s *Server) routes() http.Handler {
 	both("GET", "/overview/first-memory", s.firstMemory)
 	both("GET", "/projects", s.listProjects)
 	both("GET", "/linkable-datasets", s.listLinkableDatasets)
+	both("GET", "/discovered-workspaces", s.listDiscoveredWorkspaces)
 	both("PUT", "/defaults", s.updateDefaults)
 	both("POST", "/projects", s.createProject)
 	both("GET", "/projects/{id}", s.getProject)

@@ -23,6 +23,24 @@ var knownAgentBrands = []agentBrandSpec{
 	{kind: "cursor", display: "Cursor", aliases: []string{"cursor"}},
 }
 
+func agentBrandFromKind(raw string) (kind, display string, ok bool) {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	if lower == "" {
+		return "", "", false
+	}
+	for _, spec := range knownAgentBrands {
+		if lower == spec.kind {
+			return spec.kind, spec.display, true
+		}
+		for _, alias := range spec.aliases {
+			if lower == alias {
+				return spec.kind, spec.display, true
+			}
+		}
+	}
+	return "", "", false
+}
+
 func agentBrandFromID(raw string) (kind, display string, ok bool) {
 	lower := strings.ToLower(strings.TrimSpace(raw))
 	if lower == "" {
@@ -99,8 +117,16 @@ func sessionIdentity(id string) string {
 }
 
 func sessionIdentityWithAgent(id, agentID string) string {
+	return sessionIdentityWithAgentKind(id, agentID, "")
+}
+
+func sessionIdentityWithAgentKind(id, agentID, agentKind string) string {
 	id = strings.TrimSpace(id)
-	if _, display, ok := agentBrandFromID(agentID); ok {
+	_, display, ok := agentBrandFromKind(agentKind)
+	if !ok {
+		_, display, ok = agentBrandFromID(agentID)
+	}
+	if ok {
 		key := id
 		if prefix, rest, hasUnderscore := strings.Cut(id, "_"); hasUnderscore && rest != "" {
 			if _, prefixDisplay, prefixOK := agentBrandFromID(prefix); prefixOK && prefixDisplay == display {
@@ -113,7 +139,7 @@ func sessionIdentityWithAgent(id, agentID string) string {
 }
 
 func itemSessionIdentity(i Item) string {
-	return sessionIdentityWithAgent(i.ID, itemSourceAgentID(i))
+	return sessionIdentityWithAgentKind(i.ID, itemSourceAgentID(i), itemSourceAgentKind(i))
 }
 
 func sessionCoverage(d SessionDetail) string {
