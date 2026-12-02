@@ -134,6 +134,9 @@ func subagentRoleLabel(s *Session) string {
 
 func subagentBadgeLabel(s *Session) string {
 	if role := subagentRoleLabel(s); role != "" {
+		if role == "btw" {
+			return role
+		}
 		return "子会话 · " + role
 	}
 	return "子会话"
@@ -141,8 +144,8 @@ func subagentBadgeLabel(s *Session) string {
 
 func sessionFallbackTitle(i Item) string {
 	if i.Session != nil && i.Session.IsSubagent {
-		if role := subagentRoleLabel(i.Session); role != "" {
-			return "子会话 · " + role
+		if subagentRoleLabel(i.Session) != "" {
+			return subagentBadgeLabel(i.Session)
 		}
 		return "子会话 · " + itemSessionIdentity(i)
 	}

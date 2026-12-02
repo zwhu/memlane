@@ -136,6 +136,17 @@ func validatePublishedStore(ctx context.Context, db sqlReader, version int) erro
 	if _, err := time.Parse(time.RFC3339Nano, updatedAt); err != nil {
 		return fmt.Errorf("invalid global schema publication time: %w", ErrConflict)
 	}
+	if version >= 24 {
+		var objects int
+		if err := db.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE tbl_name='conversation' AND (
+			(type='index' AND name IN ('idx_archive_session_identity','idx_archive_session_page','idx_archive_session_parent','idx_capture_messages_deleted_session')) OR
+			(type='trigger' AND name IN ('archive_session_insert','archive_session_gain','archive_session_repair','archive_session_delete')))`).Scan(&objects); err != nil {
+			return err
+		}
+		if objects != 8 {
+			return fmt.Errorf("published archive session indexes or triggers missing: %w", ErrConflict)
+		}
+	}
 	return nil
 }
 

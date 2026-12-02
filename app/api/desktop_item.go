@@ -16,6 +16,7 @@ type Document struct {
 }
 
 type Session struct {
+	HostNamed       bool   `json:"host_named,omitempty"`
 	AuxiliaryKind   string `json:"auxiliary_kind,omitempty"`
 	ArchiveBacked   bool   `json:"archive_backed,omitempty"`
 	ID              string `json:"session_id"`

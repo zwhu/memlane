@@ -17,6 +17,7 @@ import (
 )
 
 type rawItem struct {
+	HostNamed       bool      `json:"host_named,omitempty"`
 	AuxiliaryKind   string    `json:"auxiliary_kind,omitempty"`
 	Archived        bool      `json:"archive_backed,omitempty"`
 	DatasetID       string    `json:"dataset_id"`
@@ -50,11 +51,14 @@ type rawItem struct {
 	UpdatedAt       string    `json:"updated_at,omitempty"`
 }
 
-const rawSessions = `SELECT x.dataset_id,project_id,'session','','',x.session_id,x.user_id,x.agent_id,COALESCE(NULLIF(x.archive_title,''),x.session_id),'','',
+const rawSessionColumns = `x.dataset_id,project_id,'session','','',x.session_id,x.user_id,x.agent_id,COALESCE(NULLIF(x.archive_title,''),x.session_id),'','',
 	x.status,x.started_at,x.last_activity_at,x.parent_session_id,x.root_session_id,x.subagent_role,x.nesting_depth,x.is_top_level,
 	x.child_count,'','','',x.msg_count,x.tool_calls,x.archived,x.archive_title,x.auxiliary_kind,
-	x.sort_ts_desc_key AS k1,0 AS k2,json_array(x.dataset_id,x.user_id,x.agent_id) AS k3,x.session_id AS k4
-	FROM ` + rawSessionSource + ` x`
+	x.sort_ts_desc_key AS k1,0 AS k2,json_array(x.dataset_id,x.user_id,x.agent_id) AS k3,x.session_id AS k4`
+
+func (s *Server) rawSessions() string {
+	return "SELECT " + rawSessionColumns + " FROM " + s.rawDirectory() + " x"
+}
 
 const rawDocuments = `SELECT x.dataset_id,project_id,'document',x.doc_id,x.doc_id,x.session_id,'','',
 	COALESCE(NULLIF(x.doc_label,''),x.doc_name),x.doc_name,x.doc_label,x.pipeline_status,'','','','','',0,0,0,
@@ -62,12 +66,16 @@ const rawDocuments = `SELECT x.dataset_id,project_id,'document',x.doc_id,x.doc_i
 	FROM catalog_docs x`
 
 func scanRaw(row rowScanner) (pageRow[rawItem], error) {
+	return scanRawWithPrefix(row, nil)
+}
+
+func scanRawWithPrefix(row rowScanner, prefix []any) (pageRow[rawItem], error) {
 	var i rawItem
 	var k pageKey
-	err := row.Scan(&i.DatasetID, &i.ProjectID, &i.Kind, &i.DocID, &i.DocumentID, &i.SessionID, &i.UserID, &i.AgentID,
+	err := row.Scan(append(prefix, &i.DatasetID, &i.ProjectID, &i.Kind, &i.DocID, &i.DocumentID, &i.SessionID, &i.UserID, &i.AgentID,
 		&i.Title, &i.DocName, &i.DocLabel, &i.Status, &i.StartedAt, &i.LastActivityAt, &i.ParentSessionID, &i.RootSessionID,
 		&i.SubagentRole, &i.NestingDepth, &i.IsTopLevel, &i.ChildCount, &i.EffectiveDate, &i.CreatedAt, &i.UpdatedAt, &i.MsgCount, &i.ToolCalls, &i.Archived, &i.Label, &i.AuxiliaryKind,
-		&k.first, &k.second, &k.dataset, &k.id)
+		&k.first, &k.second, &k.dataset, &k.id)...)
 	if i.Kind != "session" {
 		i.Label = i.Title
 	}
@@ -196,7 +204,7 @@ func (s *Server) rawRecords(w http.ResponseWriter, r *http.Request) {
 		}
 		sessionScope := scope + ") p ON memlane_catalog_identity(p.dataset_id)=memlane_catalog_identity(x.dataset_id)"
 		docScope := scope + ") p ON p.dataset_id=x.dataset_id"
-		sessions, docs := rawSessions+sessionScope+` WHERE x.is_top_level=1`, rawDocuments+docScope+` WHERE x.kind='raw_doc'`
+		sessions, docs := s.rawSessions()+sessionScope+` WHERE x.is_top_level=1 AND x.auxiliary_kind<>'codex_title'`, rawDocuments+docScope+` WHERE x.kind='raw_doc'`
 		source := docs
 		switch kind {
 		case "all":
@@ -205,7 +213,7 @@ func (s *Server) rawRecords(w http.ResponseWriter, r *http.Request) {
 		case "session":
 			source = sessions
 			if parent != "" {
-				source = rawSessions + sessionScope + " WHERE x.parent_session_id=? AND x.is_top_level=0"
+				source = s.rawSessions() + sessionScope + " WHERE x.parent_session_id=? AND x.is_top_level=0 AND x.auxiliary_kind<>'codex_title'"
 				args = append(args, parent)
 				agentID := q.Get("agent_id")
 				if agentID != "" {
@@ -245,28 +253,8 @@ func (s *Server) rawRecords(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		if parent == "" {
-			const childrenPreviewLimit = 5
-			childQuery := rawSessions + " CROSS JOIN (SELECT ? AS project_id) WHERE memlane_catalog_identity(x.dataset_id)=memlane_catalog_identity(?) AND x.parent_session_id=? AND x.is_top_level=0"
-			for i := range out.Items {
-				if out.Items[i].Kind != "session" || out.Items[i].ChildCount <= 0 {
-					continue
-				}
-				query := childQuery
-				args := []any{out.Items[i].ProjectID, out.Items[i].DatasetID, out.Items[i].SessionID}
-				if out.Items[i].Archived {
-					query += " AND x.agent_id=? AND x.user_id=?"
-					args = append(args, out.Items[i].AgentID, out.Items[i].UserID)
-				}
-				rows, err := readRows(ctx, tx, query+" ORDER BY k1,k3,k4 LIMIT ?", append(args, childrenPreviewLimit), scanRaw)
-				if err != nil {
-					return err
-				}
-				preview := make([]rawItem, 0, len(rows))
-				for _, row := range rows {
-					preview = append(preview, row.item)
-				}
-				out.Items[i].ChildrenPreview = preview
-				out.Items[i].ChildrenHasMore = out.Items[i].ChildCount > len(preview)
+			if err := s.addChildrenPreviews(ctx, tx, out.Items); err != nil {
+				return err
 			}
 		}
 		return backfillRawSessionAgents(ctx, tx, out.Items)
@@ -276,6 +264,7 @@ func (s *Server) rawRecords(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	hydratedAttempted, hydratedReady := s.hydrateRawSessions(ctx, out.Items)
+	applyCodexThreadNames(ctx, s.cfg.Store.DB(), out.Items)
 	if !strings.HasPrefix(r.URL.Path, "/v1/") {
 		writeJSON(w, 200, out)
 		return
@@ -341,7 +330,7 @@ func parseNonNegativeInt(raw string) (int, error) {
 }
 
 func (s *Server) lookupRawSession(ctx context.Context, ds, sid, user, agent string) (rawItem, error) {
-	base := rawSessions + " CROSS JOIN (SELECT '' AS project_id) WHERE memlane_catalog_identity(x.dataset_id)=memlane_catalog_identity(?) AND x.session_id=?"
+	base := s.rawSessions() + " CROSS JOIN (SELECT '' AS project_id) WHERE memlane_catalog_identity(x.dataset_id)=memlane_catalog_identity(?) AND x.session_id=?"
 	query, args := base, []any{ds, sid}
 	if user != "" {
 		query += " AND x.user_id=?"
@@ -486,19 +475,21 @@ func (s *Server) rawSessionHistory(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var parentLabel string
+	var parentInScope bool
 	if sess.Archived && sess.ParentSessionID != "" {
-		_ = s.cfg.Store.DB().QueryRowContext(ctx, "SELECT archive_title FROM "+rawSessionSource+
+		parentInScope = s.cfg.Store.DB().QueryRowContext(ctx, "SELECT archive_title FROM "+s.rawDirectory()+
 			" WHERE memlane_catalog_identity(dataset_id)=memlane_catalog_identity(?) AND session_id=? AND agent_id=? AND user_id=?",
-			ds, sess.ParentSessionID, sess.AgentID, sess.UserID).Scan(&parentLabel)
-	} else if reader != nil && sess.ParentSessionID != "" {
+			ds, sess.ParentSessionID, sess.AgentID, sess.UserID).Scan(&parentLabel) == nil
+	} else if sess.ParentSessionID != "" {
 		parentUserID := sess.UserID
-		var resolvedParentUser string
+		var resolvedParentUser, resolvedParentAgent string
 		if err := s.cfg.Store.DB().QueryRowContext(ctx,
-			`SELECT user_id FROM conversation WHERE record_kind='session' AND dataset_id=? AND session_id=? ORDER BY (user_id=?) DESC, user_id LIMIT 1`,
-			ds, sess.ParentSessionID, sess.UserID).Scan(&resolvedParentUser); err == nil && resolvedParentUser != "" {
+			`SELECT user_id,agent_id FROM conversation WHERE record_kind='session' AND dataset_id=? AND session_id=? ORDER BY (user_id=?) DESC, user_id LIMIT 1`,
+			ds, sess.ParentSessionID, sess.UserID).Scan(&resolvedParentUser, &resolvedParentAgent); err == nil && resolvedParentUser != "" {
+			parentInScope = resolvedParentUser == sess.UserID && resolvedParentAgent == sess.AgentID
 			parentUserID = resolvedParentUser
 		}
-		if parentUserID != "" {
+		if parentUserID != "" && reader != nil {
 			parentRef := engine.SessionRef{DatasetID: ds, UserID: parentUserID, SessionID: sess.ParentSessionID}
 			if parentInfo, err := reader.HydrateSessionsFromCache(ctx, []engine.SessionRef{parentRef}); err == nil {
 				info, _ := hydratedSessionInfo(parentInfo, parentRef)
@@ -509,7 +500,7 @@ func (s *Server) rawSessionHistory(w http.ResponseWriter, r *http.Request) {
 
 	var subagents []rawItem
 	if sess.ChildCount > 0 {
-		childQuery := rawSessions + " CROSS JOIN (SELECT '' AS project_id) WHERE memlane_catalog_identity(x.dataset_id)=memlane_catalog_identity(?) AND x.parent_session_id=? AND x.is_top_level=0"
+		childQuery := s.rawSessions() + " CROSS JOIN (SELECT '' AS project_id) WHERE memlane_catalog_identity(x.dataset_id)=memlane_catalog_identity(?) AND x.parent_session_id=? AND x.is_top_level=0 AND x.auxiliary_kind<>'codex_title'"
 		childArgs := []any{ds, sid}
 		if sess.Archived {
 			childQuery += " AND x.agent_id=? AND x.user_id=?"
@@ -525,6 +516,21 @@ func (s *Server) rawSessionHistory(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			s.hydrateRawSessions(ctx, subagents)
+		}
+	}
+
+	var parentHostNamed bool
+	related := []rawItem{sess}
+	if parentInScope {
+		related = append(related, rawItem{Kind: "session", DatasetID: sess.DatasetID, AgentID: sess.AgentID, SessionID: sess.ParentSessionID, Label: parentLabel})
+	}
+	if catalogFound {
+		related[0].Label = history.Label
+		related[0].ChildrenPreview = subagents
+		applyCodexThreadNames(ctx, s.cfg.Store.DB(), related)
+		history.Label = related[0].Label
+		if len(related) > 1 {
+			parentLabel, parentHostNamed = related[1].Label, related[1].HostNamed
 		}
 	}
 
@@ -545,6 +551,8 @@ func (s *Server) rawSessionHistory(w http.ResponseWriter, r *http.Request) {
 		"subagent_role":     sess.SubagentRole,
 		"nesting_depth":     sess.NestingDepth,
 		"label":             history.Label,
+		"host_named":        related[0].HostNamed,
+		"parent_host_named": parentHostNamed,
 		"qas":               history.QAs,
 		"traces":            history.Traces,
 		"msg_count":         history.MsgCount,
@@ -600,11 +608,12 @@ func (s *Server) session(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.hydrateRawSessions(ctx, items)
+	applyCodexThreadNames(ctx, s.cfg.Store.DB(), items)
 	writeJSON(w, 200, items[0])
 }
 
-func rawSessionSearch(ctx context.Context, db sqlRead, scope string, args []any, limit int) ([]rawItem, error) {
-	rows, err := readRows(ctx, db, rawSessions+scope+" ORDER BY k1,k3,k4 LIMIT ?", append(args, limit), scanRaw)
+func (s *Server) rawSessionSearch(ctx context.Context, db sqlRead, scope string, args []any, limit int) ([]rawItem, error) {
+	rows, err := readRows(ctx, db, s.rawSessions()+scope+" AND x.auxiliary_kind<>'codex_title' ORDER BY k1,k3,k4 LIMIT ?", append(args, limit), scanRaw)
 	if err != nil {
 		return nil, err
 	}

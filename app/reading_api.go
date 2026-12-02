@@ -103,8 +103,8 @@ func rawSessionFromAPI(row api.RawItem) rawSessionEntry {
 	return rawSessionEntry{
 		Session: Session{
 			ID: row.SessionID, Dataset: row.DatasetID, User: row.UserID, Agent: row.AgentID, ArchiveBacked: row.ArchiveBacked,
-			AuxiliaryKind: row.AuxiliaryKind,
-			Started:       row.StartedAt, Updated: row.LastActivityAt, IsSubagent: row.IsSubagent || row.ParentSessionID != "",
+			AuxiliaryKind: row.AuxiliaryKind, HostNamed: row.HostNamed,
+			Started: row.StartedAt, Updated: row.LastActivityAt, IsSubagent: row.IsSubagent || row.ParentSessionID != "",
 			ParentSessionID: row.ParentSessionID, SubagentRole: row.SubagentRole, NestingDepth: row.NestingDepth,
 		},
 		Label:     label,

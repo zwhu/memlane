@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -200,8 +199,7 @@ func lookupSession(path, identity string) (*SessionModel, error) {
 		}
 		path = target
 	}
-	uri := url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro&immutable=0&_pragma=query_only(ON)&_pragma=busy_timeout(1000)"}
-	db, err := sql.Open("sqlite", uri.String())
+	db, err := openSessionDB(path, false)
 	if err != nil {
 		return nil, err
 	}

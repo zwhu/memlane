@@ -1,5 +1,5 @@
--- Memlane 业务库四表结构。由已验收的 SQLite 结构导出，包含物理表、索引与兼容视图。
--- 此文件用于在空库复现结构与索引。新建可运行的 Memlane 库请对空路径调用 core/domain.OpenStore，由其写入业务初值。
+-- Memlane 业务库四表结构。包含物理表、索引、兼容视图与归档维护触发器。
+-- 此文件用于在空库复现结构。新建可运行的 Memlane 库请对空路径调用 core/domain.OpenStore，由其写入业务初值并注册 SQLite 函数。
 
 PRAGMA foreign_keys = ON;
 
@@ -46,7 +46,7 @@ CREATE TABLE catalog (
 
 CREATE TABLE conversation (
  message_row_id INTEGER PRIMARY KEY,
- record_kind TEXT NOT NULL DEFAULT 'message' CHECK(record_kind IN ('message','session','binding','relation','removed_owner','removed_binding','filter')),
+ record_kind TEXT NOT NULL DEFAULT 'message' CHECK(record_kind IN ('message','session','binding','relation','removed_owner','removed_binding','filter','archive_session')),
  id TEXT NOT NULL DEFAULT '', project_id TEXT NOT NULL DEFAULT '', dataset_id TEXT NOT NULL DEFAULT '',
  agent_id TEXT NOT NULL DEFAULT '', session_id TEXT NOT NULL DEFAULT '', message_id TEXT NOT NULL DEFAULT '',
  capture_key TEXT NOT NULL DEFAULT '', user_id TEXT NOT NULL DEFAULT '', payload_sha256 TEXT NOT NULL DEFAULT '',
@@ -112,8 +112,22 @@ CREATE TABLE conversation (
  reason TEXT NOT NULL DEFAULT '',
  next_action TEXT NOT NULL DEFAULT '',
  occurred_at TEXT NOT NULL DEFAULT '',
+
+ msg_count INTEGER NOT NULL DEFAULT 0 CHECK(msg_count>=0),
+ tool_calls INTEGER NOT NULL DEFAULT 0 CHECK(tool_calls>=0),
+ archive_message_count INTEGER NOT NULL DEFAULT 0 CHECK(archive_message_count>=0),
+ archive_title_row_id INTEGER NOT NULL DEFAULT 0,
+ archive_title_event_at TEXT NOT NULL DEFAULT '',
+ archive_title_priority INTEGER NOT NULL DEFAULT 2 CHECK(archive_title_priority IN (0,1,2)),
+ archive_min_auxiliary_kind TEXT NOT NULL DEFAULT '',
+ archive_max_auxiliary_kind TEXT NOT NULL DEFAULT '',
+
  filter_owner TEXT GENERATED ALWAYS AS (CASE WHEN record_kind='filter' THEN project_id END) VIRTUAL
     REFERENCES registry(project_identity) ON DELETE CASCADE,
+ CHECK(record_kind<>'archive_session' OR
+   (archive_state='' AND id='' AND capture_key='' AND payload_json='{}' AND status=''
+    AND receipt_status='' AND delivery_purpose='' AND extract_target='')),
+
  CHECK(record_kind <> 'binding' OR binding_updated_at IS NOT NULL),
  CHECK(record_kind <> 'removed_binding' OR (dataset_id<>'' AND session_id<>'' AND session_key IS NOT NULL AND session_key<>'')),
  CHECK (record_kind<>'message' OR capture_key<>'' OR id<>''),
@@ -236,6 +250,15 @@ CREATE TABLE registry (
 
 );
 
+CREATE UNIQUE INDEX idx_archive_session_identity ON conversation(dataset_id,agent_id,user_id,session_id)
+ WHERE record_kind='archive_session';
+
+CREATE INDEX idx_archive_session_page ON conversation(dataset_id,sort_ts_desc_key,user_id,agent_id,session_id)
+ WHERE record_kind='archive_session';
+
+CREATE INDEX idx_archive_session_parent ON conversation(dataset_id,agent_id,user_id,parent_session_id,sort_ts_desc_key,session_id)
+ WHERE record_kind='archive_session';
+
 CREATE INDEX idx_capture_archive_cleanup ON conversation(updated_at,message_row_id)
  WHERE archive_state='deleted' AND archive_cleanup_state='pending';
 
@@ -252,6 +275,9 @@ CREATE INDEX idx_capture_messages_batch ON conversation(extract_batch_id,extract
 CREATE INDEX idx_capture_messages_claim ON conversation(status,created_at) WHERE record_kind='message';
 
 CREATE INDEX idx_capture_messages_dataset_session_agent ON conversation(dataset_id,session_id,updated_at DESC,agent_id,record_kind) WHERE record_kind='message';
+
+CREATE INDEX idx_capture_messages_deleted_session ON conversation(session_id,dataset_id)
+ WHERE record_kind='message' AND archive_state='deleted';
 
 CREATE INDEX idx_capture_messages_extract_ready ON conversation(extract_target,extract_work_phase,extract_ready_at) WHERE record_kind='message';
 
@@ -470,7 +496,7 @@ CREATE VIEW registered_projects AS SELECT id, name, dataset_id, dataset_name, co
 		auto_capture, auto_capture_version, auto_capture_updated_at, auto_capture_reason, auto_capture_actor, source, status, desired_revision, operation_id,
 		import_acl, tool_graph_json, applied_json, extra_json FROM registry WHERE record_kind='project' AND trim(id,char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288))<>'';
 
-CREATE VIEW schema_meta AS SELECT 1 AS singleton,23 AS schema_version,
+CREATE VIEW schema_meta AS SELECT 1 AS singleton,24 AS schema_version,
 			schema_created_at AS created_at,schema_updated_at AS updated_at FROM registry WHERE record_kind='global';
 
 CREATE VIEW tool_graph_jobs(scope, operation_id, dataset_id, user_id, status, signature, error_code,
@@ -489,4 +515,138 @@ CREATE VIEW user_profiles(instance_id, kind, operation_id, method, status, datas
 	document_data_id,previous_dataset_id,previous_data_id,content_hash,started_epoch,updated_epoch,progress_json,extra_json
  FROM operations WHERE kind='profile_current';
 
-PRAGMA user_version = 23;
+CREATE TRIGGER archive_session_delete AFTER DELETE ON conversation WHEN OLD.record_kind='message' AND OLD.archive_state IN ('available','legacy_missing') AND EXISTS(SELECT 1 FROM conversation WHERE record_kind='archive_session' AND dataset_id=memlane_catalog_identity(OLD.dataset_id)
+	AND agent_id=OLD.agent_id AND user_id=OLD.user_id AND session_id=OLD.session_id) BEGIN DELETE FROM conversation WHERE record_kind='archive_session' AND dataset_id=memlane_catalog_identity(OLD.dataset_id)
+	AND agent_id=OLD.agent_id AND user_id=OLD.user_id AND session_id=OLD.session_id;
+INSERT INTO conversation(message_row_id,record_kind,dataset_id,agent_id,user_id,session_id,
+	started_at,last_activity_at,sort_ts_desc_key,archive_message_count,msg_count,tool_calls,
+	parent_session_id,subagent_role,archive_min_auxiliary_kind,archive_max_auxiliary_kind,archive_auxiliary_kind,
+	archive_title_priority,archive_title_event_at,archive_title_row_id,archive_title)
+	SELECT (SELECT min(0,coalesce(min(message_row_id),0)) FROM conversation) - row_number() OVER (), 'archive_session',
+		dataset,agent_id,user_id,session_id,min(event_at),max(event_at),
+		coalesce(-CAST(unixepoch(max(event_at),'subsec')*1000000000 AS INTEGER),0),
+		count(*),sum(qa),sum(trace),max(archive_parent_id),max(archive_subagent_role),
+		min(archive_auxiliary_kind),max(archive_auxiliary_kind),
+		CASE WHEN min(archive_auxiliary_kind)=max(archive_auxiliary_kind) THEN min(archive_auxiliary_kind) ELSE '' END,
+		min(priority),max(CASE WHEN rank=1 AND priority<2 THEN event_at ELSE '' END),
+		coalesce(max(CASE WHEN rank=1 AND priority<2 THEN message_row_id END),0),
+		max(CASE WHEN rank=1 AND priority<2 THEN archive_title ELSE '' END)
+	FROM (
+		SELECT candidates.*,row_number() OVER (
+			PARTITION BY dataset,agent_id,user_id,session_id ORDER BY priority,event_at,message_row_id
+		) AS rank
+		FROM (
+			SELECT memlane_catalog_identity(m.dataset_id) AS dataset,m.agent_id,m.user_id,m.session_id,m.event_at,
+				m.message_row_id,m.archive_parent_id,m.archive_subagent_role,m.archive_auxiliary_kind,m.archive_title,
+				(m.kind='capture_qa' AND m.archive_state='available') AS qa,
+				(m.kind='capture_trace' AND m.archive_state='available') AS trace,
+				CASE WHEN m.kind='capture_qa' AND m.archive_state='available' AND m.archive_title<>''
+					THEN (m.archive_auxiliary_kind<>'') ELSE 2 END AS priority
+			FROM conversation m WHERE m.record_kind='message' AND m.archive_state IN ('available','legacy_missing') AND m.session_id=OLD.session_id AND m.agent_id=OLD.agent_id
+	AND m.user_id=OLD.user_id AND memlane_catalog_identity(m.dataset_id)=memlane_catalog_identity(OLD.dataset_id)
+		) candidates
+	) ranked GROUP BY dataset,agent_id,user_id,session_id; END;
+
+CREATE TRIGGER archive_session_gain AFTER UPDATE OF record_kind,archive_state,dataset_id,agent_id,user_id,session_id,kind,event_at,message_row_id,archive_parent_id,archive_subagent_role,archive_auxiliary_kind,archive_title ON conversation
+		WHEN NEW.record_kind='message' AND NEW.archive_state IN ('available','legacy_missing') AND (NOT (OLD.record_kind='message' AND OLD.archive_state IN ('available','legacy_missing')) OR (memlane_catalog_identity(NEW.dataset_id),NEW.agent_id,NEW.user_id,NEW.session_id)
+	IS NOT (memlane_catalog_identity(OLD.dataset_id),OLD.agent_id,OLD.user_id,OLD.session_id))
+		BEGIN INSERT INTO conversation(message_row_id,record_kind,dataset_id,agent_id,user_id,session_id,
+	started_at,last_activity_at,sort_ts_desc_key,archive_message_count,msg_count,tool_calls,
+	parent_session_id,subagent_role,archive_min_auxiliary_kind,archive_max_auxiliary_kind,archive_auxiliary_kind,
+	archive_title_priority,archive_title_event_at,archive_title_row_id,archive_title)
+	VALUES ((SELECT min(0,coalesce(min(message_row_id),0)) FROM conversation)-1,'archive_session',memlane_catalog_identity(NEW.dataset_id),
+		NEW.agent_id,NEW.user_id,NEW.session_id,NEW.event_at,NEW.event_at,
+		coalesce(-CAST(unixepoch(NEW.event_at,'subsec')*1000000000 AS INTEGER),0),1,
+		(NEW.archive_state='available' AND NEW.kind='capture_qa'),(NEW.archive_state='available' AND NEW.kind='capture_trace'),
+		NEW.archive_parent_id,NEW.archive_subagent_role,NEW.archive_auxiliary_kind,NEW.archive_auxiliary_kind,NEW.archive_auxiliary_kind,
+		CASE WHEN NEW.kind='capture_qa' AND NEW.archive_state='available' AND NEW.archive_title<>'' THEN (NEW.archive_auxiliary_kind<>'') ELSE 2 END,
+		CASE WHEN NEW.kind='capture_qa' AND NEW.archive_state='available' AND NEW.archive_title<>'' THEN NEW.event_at ELSE '' END,
+		CASE WHEN NEW.kind='capture_qa' AND NEW.archive_state='available' AND NEW.archive_title<>'' THEN NEW.message_row_id ELSE 0 END,
+		CASE WHEN NEW.kind='capture_qa' AND NEW.archive_state='available' AND NEW.archive_title<>'' THEN NEW.archive_title ELSE '' END)
+	ON CONFLICT (dataset_id,agent_id,user_id,session_id) WHERE record_kind='archive_session' DO UPDATE SET
+		started_at=min(conversation.started_at,excluded.started_at),
+		last_activity_at=max(conversation.last_activity_at,excluded.last_activity_at),
+		sort_ts_desc_key=CASE WHEN excluded.last_activity_at>conversation.last_activity_at THEN excluded.sort_ts_desc_key ELSE conversation.sort_ts_desc_key END,
+		archive_message_count=conversation.archive_message_count+1,
+		msg_count=conversation.msg_count+excluded.msg_count,tool_calls=conversation.tool_calls+excluded.tool_calls,
+		parent_session_id=max(conversation.parent_session_id,excluded.parent_session_id),
+		subagent_role=max(conversation.subagent_role,excluded.subagent_role),
+		archive_min_auxiliary_kind=min(conversation.archive_min_auxiliary_kind,excluded.archive_min_auxiliary_kind),
+		archive_max_auxiliary_kind=max(conversation.archive_max_auxiliary_kind,excluded.archive_max_auxiliary_kind),
+		archive_auxiliary_kind=CASE WHEN conversation.archive_auxiliary_kind=excluded.archive_auxiliary_kind THEN excluded.archive_auxiliary_kind ELSE '' END,
+		archive_title_priority=CASE WHEN (excluded.archive_title_priority,excluded.archive_title_event_at,excluded.archive_title_row_id)
+	< (conversation.archive_title_priority,conversation.archive_title_event_at,conversation.archive_title_row_id) THEN excluded.archive_title_priority ELSE conversation.archive_title_priority END,
+		archive_title_event_at=CASE WHEN (excluded.archive_title_priority,excluded.archive_title_event_at,excluded.archive_title_row_id)
+	< (conversation.archive_title_priority,conversation.archive_title_event_at,conversation.archive_title_row_id) THEN excluded.archive_title_event_at ELSE conversation.archive_title_event_at END,
+		archive_title_row_id=CASE WHEN (excluded.archive_title_priority,excluded.archive_title_event_at,excluded.archive_title_row_id)
+	< (conversation.archive_title_priority,conversation.archive_title_event_at,conversation.archive_title_row_id) THEN excluded.archive_title_row_id ELSE conversation.archive_title_row_id END,
+		archive_title=CASE WHEN (excluded.archive_title_priority,excluded.archive_title_event_at,excluded.archive_title_row_id)
+	< (conversation.archive_title_priority,conversation.archive_title_event_at,conversation.archive_title_row_id) THEN excluded.archive_title ELSE conversation.archive_title END; END;
+
+CREATE TRIGGER archive_session_insert AFTER INSERT ON conversation WHEN NEW.record_kind='message' AND NEW.archive_state IN ('available','legacy_missing') BEGIN INSERT INTO conversation(message_row_id,record_kind,dataset_id,agent_id,user_id,session_id,
+	started_at,last_activity_at,sort_ts_desc_key,archive_message_count,msg_count,tool_calls,
+	parent_session_id,subagent_role,archive_min_auxiliary_kind,archive_max_auxiliary_kind,archive_auxiliary_kind,
+	archive_title_priority,archive_title_event_at,archive_title_row_id,archive_title)
+	VALUES ((SELECT min(0,coalesce(min(message_row_id),0)) FROM conversation)-1,'archive_session',memlane_catalog_identity(NEW.dataset_id),
+		NEW.agent_id,NEW.user_id,NEW.session_id,NEW.event_at,NEW.event_at,
+		coalesce(-CAST(unixepoch(NEW.event_at,'subsec')*1000000000 AS INTEGER),0),1,
+		(NEW.archive_state='available' AND NEW.kind='capture_qa'),(NEW.archive_state='available' AND NEW.kind='capture_trace'),
+		NEW.archive_parent_id,NEW.archive_subagent_role,NEW.archive_auxiliary_kind,NEW.archive_auxiliary_kind,NEW.archive_auxiliary_kind,
+		CASE WHEN NEW.kind='capture_qa' AND NEW.archive_state='available' AND NEW.archive_title<>'' THEN (NEW.archive_auxiliary_kind<>'') ELSE 2 END,
+		CASE WHEN NEW.kind='capture_qa' AND NEW.archive_state='available' AND NEW.archive_title<>'' THEN NEW.event_at ELSE '' END,
+		CASE WHEN NEW.kind='capture_qa' AND NEW.archive_state='available' AND NEW.archive_title<>'' THEN NEW.message_row_id ELSE 0 END,
+		CASE WHEN NEW.kind='capture_qa' AND NEW.archive_state='available' AND NEW.archive_title<>'' THEN NEW.archive_title ELSE '' END)
+	ON CONFLICT (dataset_id,agent_id,user_id,session_id) WHERE record_kind='archive_session' DO UPDATE SET
+		started_at=min(conversation.started_at,excluded.started_at),
+		last_activity_at=max(conversation.last_activity_at,excluded.last_activity_at),
+		sort_ts_desc_key=CASE WHEN excluded.last_activity_at>conversation.last_activity_at THEN excluded.sort_ts_desc_key ELSE conversation.sort_ts_desc_key END,
+		archive_message_count=conversation.archive_message_count+1,
+		msg_count=conversation.msg_count+excluded.msg_count,tool_calls=conversation.tool_calls+excluded.tool_calls,
+		parent_session_id=max(conversation.parent_session_id,excluded.parent_session_id),
+		subagent_role=max(conversation.subagent_role,excluded.subagent_role),
+		archive_min_auxiliary_kind=min(conversation.archive_min_auxiliary_kind,excluded.archive_min_auxiliary_kind),
+		archive_max_auxiliary_kind=max(conversation.archive_max_auxiliary_kind,excluded.archive_max_auxiliary_kind),
+		archive_auxiliary_kind=CASE WHEN conversation.archive_auxiliary_kind=excluded.archive_auxiliary_kind THEN excluded.archive_auxiliary_kind ELSE '' END,
+		archive_title_priority=CASE WHEN (excluded.archive_title_priority,excluded.archive_title_event_at,excluded.archive_title_row_id)
+	< (conversation.archive_title_priority,conversation.archive_title_event_at,conversation.archive_title_row_id) THEN excluded.archive_title_priority ELSE conversation.archive_title_priority END,
+		archive_title_event_at=CASE WHEN (excluded.archive_title_priority,excluded.archive_title_event_at,excluded.archive_title_row_id)
+	< (conversation.archive_title_priority,conversation.archive_title_event_at,conversation.archive_title_row_id) THEN excluded.archive_title_event_at ELSE conversation.archive_title_event_at END,
+		archive_title_row_id=CASE WHEN (excluded.archive_title_priority,excluded.archive_title_event_at,excluded.archive_title_row_id)
+	< (conversation.archive_title_priority,conversation.archive_title_event_at,conversation.archive_title_row_id) THEN excluded.archive_title_row_id ELSE conversation.archive_title_row_id END,
+		archive_title=CASE WHEN (excluded.archive_title_priority,excluded.archive_title_event_at,excluded.archive_title_row_id)
+	< (conversation.archive_title_priority,conversation.archive_title_event_at,conversation.archive_title_row_id) THEN excluded.archive_title ELSE conversation.archive_title END; END;
+
+CREATE TRIGGER archive_session_repair AFTER UPDATE OF record_kind,archive_state,dataset_id,agent_id,user_id,session_id,kind,event_at,message_row_id,archive_parent_id,archive_subagent_role,archive_auxiliary_kind,archive_title ON conversation
+		WHEN OLD.record_kind='message' AND OLD.archive_state IN ('available','legacy_missing') AND (NEW.record_kind,NEW.archive_state,NEW.dataset_id,NEW.agent_id,NEW.user_id,NEW.session_id,NEW.kind,NEW.event_at,NEW.message_row_id,NEW.archive_parent_id,NEW.archive_subagent_role,NEW.archive_auxiliary_kind,NEW.archive_title) IS NOT (OLD.record_kind,OLD.archive_state,OLD.dataset_id,OLD.agent_id,OLD.user_id,OLD.session_id,OLD.kind,OLD.event_at,OLD.message_row_id,OLD.archive_parent_id,OLD.archive_subagent_role,OLD.archive_auxiliary_kind,OLD.archive_title) AND EXISTS(SELECT 1 FROM conversation WHERE record_kind='archive_session' AND dataset_id=memlane_catalog_identity(OLD.dataset_id)
+	AND agent_id=OLD.agent_id AND user_id=OLD.user_id AND session_id=OLD.session_id) BEGIN DELETE FROM conversation WHERE record_kind='archive_session' AND dataset_id=memlane_catalog_identity(OLD.dataset_id)
+	AND agent_id=OLD.agent_id AND user_id=OLD.user_id AND session_id=OLD.session_id;
+INSERT INTO conversation(message_row_id,record_kind,dataset_id,agent_id,user_id,session_id,
+	started_at,last_activity_at,sort_ts_desc_key,archive_message_count,msg_count,tool_calls,
+	parent_session_id,subagent_role,archive_min_auxiliary_kind,archive_max_auxiliary_kind,archive_auxiliary_kind,
+	archive_title_priority,archive_title_event_at,archive_title_row_id,archive_title)
+	SELECT (SELECT min(0,coalesce(min(message_row_id),0)) FROM conversation) - row_number() OVER (), 'archive_session',
+		dataset,agent_id,user_id,session_id,min(event_at),max(event_at),
+		coalesce(-CAST(unixepoch(max(event_at),'subsec')*1000000000 AS INTEGER),0),
+		count(*),sum(qa),sum(trace),max(archive_parent_id),max(archive_subagent_role),
+		min(archive_auxiliary_kind),max(archive_auxiliary_kind),
+		CASE WHEN min(archive_auxiliary_kind)=max(archive_auxiliary_kind) THEN min(archive_auxiliary_kind) ELSE '' END,
+		min(priority),max(CASE WHEN rank=1 AND priority<2 THEN event_at ELSE '' END),
+		coalesce(max(CASE WHEN rank=1 AND priority<2 THEN message_row_id END),0),
+		max(CASE WHEN rank=1 AND priority<2 THEN archive_title ELSE '' END)
+	FROM (
+		SELECT candidates.*,row_number() OVER (
+			PARTITION BY dataset,agent_id,user_id,session_id ORDER BY priority,event_at,message_row_id
+		) AS rank
+		FROM (
+			SELECT memlane_catalog_identity(m.dataset_id) AS dataset,m.agent_id,m.user_id,m.session_id,m.event_at,
+				m.message_row_id,m.archive_parent_id,m.archive_subagent_role,m.archive_auxiliary_kind,m.archive_title,
+				(m.kind='capture_qa' AND m.archive_state='available') AS qa,
+				(m.kind='capture_trace' AND m.archive_state='available') AS trace,
+				CASE WHEN m.kind='capture_qa' AND m.archive_state='available' AND m.archive_title<>''
+					THEN (m.archive_auxiliary_kind<>'') ELSE 2 END AS priority
+			FROM conversation m WHERE m.record_kind='message' AND m.archive_state IN ('available','legacy_missing') AND m.session_id=OLD.session_id AND m.agent_id=OLD.agent_id
+	AND m.user_id=OLD.user_id AND memlane_catalog_identity(m.dataset_id)=memlane_catalog_identity(OLD.dataset_id)
+		) candidates
+	) ranked GROUP BY dataset,agent_id,user_id,session_id; END;
+
+PRAGMA user_version = 24;

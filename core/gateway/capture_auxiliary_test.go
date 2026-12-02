@@ -32,8 +32,7 @@ func TestCodexAuxiliaryUsesOrdinarySessionArchive(t *testing.T) {
 	}
 	for _, kind := range []string{"all", "session"} {
 		list := decodeResponse[struct{ Items []rawItem }](t, manage(t, s, "GET", "/api/projects/p/raw-records?kind="+kind, "", 200))
-		if len(list.Items) != 1 || list.Items[0].SessionID != session || list.Items[0].AuxiliaryKind != "codex_title" ||
-			list.Items[0].ParentSessionID != "" || !strings.HasPrefix(list.Items[0].Title, codexTitleTemplate[:50]) {
+		if len(list.Items) != 0 {
 			t.Fatalf("original records list = %+v", list.Items)
 		}
 	}

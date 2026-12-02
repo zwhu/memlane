@@ -693,12 +693,12 @@ func TestSubagentUILinkingQAsToolsAndReturnLightDark(t *testing.T) {
 		},
 	}
 
-	childrenPreview := append([]rawSessionEntry(nil), rawResp.Sessions[1:4]...)
-	for _, id := range []string{"child-extra-1", "child-extra-2"} {
-		child := rawResp.Sessions[1]
-		child.ID, child.Label = id, id
-		childrenPreview = append(childrenPreview, child)
-	}
+	btwChild := rawResp.Sessions[1]
+	btwChild.ID, btwChild.SubagentRole, btwChild.Label = "child-btw", "btw", "汇报进度"
+	childrenPreview := append([]rawSessionEntry{btwChild}, rawResp.Sessions[1:4]...)
+	extra := rawResp.Sessions[1]
+	extra.ID, extra.Label = "child-extra-2", "child-extra-2"
+	childrenPreview = append(childrenPreview, extra)
 	feed := v2RawRecordsResponse{DatasetID: "ds-sub", CacheReady: true}
 	for _, index := range []int{0, 4} {
 		row := rawResp.Sessions[index]
@@ -759,6 +759,11 @@ func TestSubagentUILinkingQAsToolsAndReturnLightDark(t *testing.T) {
 			},
 		},
 	}
+
+	btw := histories[childQAID]
+	btw.Session, btw.Label = btwChild.Session, btwChild.Label
+	btw.QAs = []QA{{ID: "btw-qa", Question: "汇报进度", Answer: "已完成第一轮检查。"}}
+	histories[btw.ID] = btw
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -839,6 +844,17 @@ func TestSubagentUILinkingQAsToolsAndReturnLightDark(t *testing.T) {
 			if !s.SessionSubagents || !tt.HasText("共 13 个关联子会话") || !tt.HasText("排查子会话并发") || !tt.HasText("已保存 1 轮问答 · 2 条工具记录") || !tt.HasText("已保存 0 轮问答 · 1 条工具记录") {
 				t.Fatalf("[%s] subagents list view missing QA/tool subagent cards: %v", appearance, tt.Texts())
 			}
+			clickProjectUI(t, tt, "btw：汇报进度")
+			drainReading(t, updates, func() bool {
+				return !s.Reading && s.Selected != nil && s.Selected.ID == btwChild.ID && s.SourcePage != nil
+			})
+			tt.Frame()
+			if !tt.HasText("btw") || !tt.HasText("用户") || tt.HasText("上游消息") {
+				t.Fatalf("btw reader lost its label or question author: %v", tt.Texts())
+			}
+			fixtureImage(t, tt, "btw-reader-"+appearance)
+			clickProjectUI(t, tt, "返回主会话")
+			tt.Frame()
 
 			// 3. Click research subagent (has QA + tools) -> opens full reader defaulting to 问答 with 上游消息 label.
 			clickProjectUI(t, tt, "子会话 · research：排查子会话并发")

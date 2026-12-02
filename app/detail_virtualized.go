@@ -194,7 +194,7 @@ func buildSessionDetailRows(a *App, s *pane, i Item, paged bool) []detailRow {
 		})
 	}
 	promptRole := "用户"
-	if i.Session != nil && i.Session.IsSubagent {
+	if i.Session != nil && i.Session.IsSubagent && subagentRoleLabel(i.Session) != "btw" {
 		promptRole = "上游消息"
 	}
 	for _, q := range i.Detail.QAs {

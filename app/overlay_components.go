@@ -114,7 +114,11 @@ func (a *App) itemList(c *ui.Context, s *pane, common bool) {
 						if label := codexAuxiliaryLabel(i.Session.AuxiliaryKind); label != "" {
 							v4CategoryChip(c, label)
 						} else if i.Session.IsSubagent {
-							v4SubagentChip(c, "子会话", subagentBadgeLabel(i.Session))
+							label := "子会话"
+							if subagentRoleLabel(i.Session) == "btw" {
+								label = "btw"
+							}
+							v4SubagentChip(c, label, subagentBadgeLabel(i.Session))
 						} else {
 							v4CategoryChip(c, "会话")
 						}

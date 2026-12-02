@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -2602,8 +2603,17 @@ func TestGatewayWireParityRawRecordsShowsCodexTypeBeforeOpeningSession(t *testin
 	store, err := domain.OpenStore(filepath.Join(dir, "memlane.sqlite3"))
 	check(err)
 	t.Cleanup(func() { check(store.Close()) })
-	check(store.UpsertProject(ctx, domain.Project{ID: "project", Name: "Project", DatasetID: "dataset"}))
-	wantLabel := map[string]string{"title": "Codex 标题", "summary": "Codex 摘要", "ordinary": ""}
+	check(store.UpsertProject(ctx, domain.Project{ID: "project", Name: "Project", DatasetID: "dataset", Aliases: []string{dir}}))
+	check(store.UpsertAgent(ctx, domain.Agent{ID: "agent", Name: "test Codex", Kind: "codex", HostProfile: dir}))
+	names, err := sql.Open("sqlite", filepath.Join(dir, "state_5.sqlite"))
+	check(err)
+	_, err = names.Exec("CREATE TABLE threads(id TEXT PRIMARY KEY, name TEXT, cwd TEXT)")
+	check(err)
+	fullName := "问题？" + strings.Repeat("保留完整标题", 15)
+	_, err = names.Exec("INSERT INTO threads VALUES ('ordinary',?,?)", fullName, dir)
+	check(err)
+	check(names.Close())
+	wantLabel := map[string]string{"summary": "Codex 摘要", "ordinary": ""}
 	kindBySession := map[string]string{"title": "codex_title", "summary": "codex_summary", "ordinary": ""}
 	for id, kind := range kindBySession {
 		_, err := store.DB().ExecContext(ctx, `INSERT INTO conversation(id,capture_key,project_id,dataset_id,agent_id,user_id,session_id,message_id,
@@ -2632,7 +2642,7 @@ func TestGatewayWireParityRawRecordsShowsCodexTypeBeforeOpeningSession(t *testin
 			if err := control.request(ctx, "GET", "/api/raw-records?project_id=project&kind="+filter.wire, nil, &wire); err != nil {
 				t.Fatal(err)
 			}
-			if len(wire.Items) != len(kindBySession) {
+			if len(wire.Items) != len(wantLabel) {
 				t.Fatalf("normal list response: %+v", wire)
 			}
 			for _, row := range wire.Items {
@@ -2651,7 +2661,18 @@ func TestGatewayWireParityRawRecordsShowsCodexTypeBeforeOpeningSession(t *testin
 			if len(items) != len(wantLabel) {
 				t.Fatalf("desktop first page: %+v", items)
 			}
+			for _, entry := range page.Items {
+				if entry.Session != nil && entry.Session.ID == "ordinary" {
+					legacyItem := rawSessionEntryToItem("dataset", rawSessionEntry{Session: entry.Session.Session, Label: entry.Session.Label}, false)
+					if legacyItem.Title != fullName {
+						t.Errorf("unavailable cache discarded native name: %q", legacyItem.Title)
+					}
+				}
+			}
 			for _, item := range items {
+				if item.ID == "ordinary" && (item.Title != fullName || !item.Session.HostNamed) {
+					t.Fatalf("desktop truncated native title: %q", item.Title)
+				}
 				if label, ok := wantLabel[item.ID]; !ok || item.Session == nil ||
 					codexAuxiliaryLabel(item.Session.AuxiliaryKind) != label || item.Detail != nil {
 					t.Errorf("first page item %q missing its initial label, session: %+v", item.ID, item.Session)

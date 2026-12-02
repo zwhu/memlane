@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
 	"slices"
 	"strconv"
@@ -23,6 +24,7 @@ import (
 )
 
 type Config struct {
+	RawSessionsFromMessages bool // rollback to the message-based raw directory
 	Store                   *domain.Store
 	Engine                  engine.MemoryEngine
 	Models                  engine.ModelController
@@ -145,6 +147,7 @@ type loopback struct {
 }
 
 func NewServer(cfg Config) (*Server, error) {
+	cfg.RawSessionsFromMessages = cfg.RawSessionsFromMessages || os.Getenv("MEMLANE_RAW_SESSIONS_FROM_MESSAGES") == "1"
 	if cfg.Store == nil || cfg.Engine == nil || len(cfg.ManagementToken) < 24 {
 		return nil, errors.New("store, engine and management token of at least 24 bytes required")
 	}

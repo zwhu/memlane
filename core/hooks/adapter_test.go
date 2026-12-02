@@ -1594,6 +1594,34 @@ func TestCodexStopQARecovery(t *testing.T) {
 	})
 	cfg := Config{GatewayURL: "http://127.0.0.1:1234", KeyFile: key, HTTPClient: client}
 
+	t.Run("only a matching Codex side chat header supplies the btw relation", func(t *testing.T) {
+		const child = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+		const parent = "11111111-2222-4333-8444-555555555555"
+		for _, tc := range []struct {
+			source, id, forkedFrom, wantParent string
+		}{
+			{"tui_side_chat", child, parent, parent},
+			{"user", child, parent, ""},
+			{"tui_side_chat", parent, child, ""},
+			{"tui_side_chat", child, child, ""},
+		} {
+			meta := object{"id": tc.id, "thread_source": tc.source, "forked_from_id": tc.forkedFrom}
+			transcript := writeTranscriptJSONL(t, string(mustJSON(t, object{"type": "session_meta", "payload": meta})))
+			body := mustJSON(t, object{"cwd": workspace, "session_id": child, "transcript_path": transcript,
+				"question": "q", "last_assistant_message": "a", "tool_name": "read", "tool_use_id": "t"})
+			for _, event := range []string{PostToolUse, Stop} {
+				if _, err := Handle(context.Background(), HostCodex, event, body, cfg); err != nil {
+					t.Fatal(err)
+				}
+				got := <-requests
+				role := stringField(got, "subagent_role")
+				if stringField(got, "parent_session_id") != tc.wantParent || (role == "btw") != (tc.wantParent != "") {
+					t.Fatalf("%s header %+v: unexpected relation in %+v", event, tc, got)
+				}
+			}
+		}
+	})
+
 	t.Run("recovers QA from Codex event_msg rollout JSONL", func(t *testing.T) {
 		transcript := writeTranscriptJSONL(t,
 			`{"timestamp":"2026-11-26T10:00:00Z","type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-1","item":{"type":"UserMessage","id":"u1","content":[{"type":"text","text":"First question"}]}}}`,

@@ -106,9 +106,9 @@ func rawSessionEntryToItem(dataset string, entry rawSessionEntry, cacheReady boo
 	if cacheReady {
 		readingState = "ready"
 		summary = sessionCoverage(SessionDetail{Count: entry.MsgCount, ToolCount: entry.ToolCalls})
-		if strings.TrimSpace(entry.Label) != "" {
-			title = sessionTitle(entry.Label)
-		}
+	}
+	if (cacheReady || entry.HostNamed) && strings.TrimSpace(entry.Label) != "" {
+		title = sessionLabelTitle(entry.Label, entry.HostNamed)
 	}
 	return Item{
 		ID:             entry.ID,

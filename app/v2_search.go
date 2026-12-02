@@ -9,6 +9,7 @@ import (
 )
 
 type v2SearchSessionItem struct {
+	HostNamed      bool   `json:"host_named,omitempty"`
 	SessionID      string `json:"session_id"`
 	DatasetID      string `json:"dataset_id"`
 	ProjectID      string `json:"project_id"`
@@ -32,7 +33,7 @@ func (row v2SearchSessionItem) toItem() Item {
 	}
 	title := row.SessionID
 	if strings.TrimSpace(row.Label) != "" {
-		title = sessionTitle(row.Label)
+		title = sessionLabelTitle(row.Label, row.HostNamed)
 	}
 	summary := sessionCoverage(SessionDetail{Count: row.MsgCount, ToolCount: row.ToolCalls})
 	return Item{
