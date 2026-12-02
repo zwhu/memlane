@@ -232,15 +232,15 @@ func TestExtractCommitReplayAndLiveArrival(t *testing.T) {
 	_, err = reopened.ProjectCodeActivity(t.Context(), "ds")
 	expectError(t, err, engine.ErrUnsupportedCapability)
 	_, err = reopened.Extract(t.Context(), engine.ExtractRequest{Mode: engine.ExtractModeToolGraph})
-	expectError(t, err, engine.ErrUnsupportedCapability)
+	expectError(t, err, engine.ErrInvalidArgument)
 	if _, ok := engine.AsCodeIndexer(reopened); ok {
 		t.Fatal("code indexer exposed")
 	}
-	if _, ok := engine.AsToolGraphPreviewer(reopened); ok {
-		t.Fatal("tool graph preview exposed")
+	if _, ok := engine.AsToolGraphPreviewer(reopened); !ok {
+		t.Fatal("tool graph preview unavailable")
 	}
-	if _, ok := any(reopened).(engine.ToolGraphBatchEngine); ok {
-		t.Fatal("tool graph batch exposed")
+	if _, ok := any(reopened).(engine.ToolGraphBatchEngine); !ok {
+		t.Fatal("tool graph batch unavailable")
 	}
 }
 

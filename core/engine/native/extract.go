@@ -140,7 +140,7 @@ func (e *Engine) replayExtraction(ctx context.Context, id, digest string) (out e
 func (e *Engine) Extract(ctx context.Context, req engine.ExtractRequest) (out engine.ExtractResult, err error) {
 	switch req.Mode {
 	case engine.ExtractModeToolGraph:
-		return out, engine.ErrUnsupportedCapability
+		return e.extractToolGraph(ctx, req)
 	case engine.ExtractModeSessions, engine.ExtractModeDocuments, engine.ExtractModeConflictReview:
 	default:
 		return out, engine.ErrInvalidArgument

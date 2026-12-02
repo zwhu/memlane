@@ -140,3 +140,45 @@ func TestToolGraphPreviewSupportedSemantics(t *testing.T) {
 		t.Fatalf("expected IsUnsupportedCapabilityError=false for 503")
 	}
 }
+
+func TestSupportedToolGraphShowsPreviewAndStartActions(t *testing.T) {
+	tokenFile := filepath.Join(t.TempDir(), "management.token")
+	if err := os.WriteFile(tokenFile, []byte("0123456789abcdef0123456789abcdef"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const controlURL = "http://127.0.0.1:19992"
+	t.Cleanup(func() { InvalidateControlCapabilitiesCache(controlURL) })
+	ctrl := &Controller{
+		config:         Config{ProjectControl: &ProjectControlConfig{URL: controlURL, ManagementTokenFile: tokenFile}},
+		fallbackTokens: kitui.LightTokens(),
+	}
+	client, ok := ctrl.accessClient()
+	if !ok {
+		t.Fatal("expected project control client")
+	}
+	cacheKey, _, err := client.capabilityCacheKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	yes := true
+	controlCapabilitiesCache.mu.Lock()
+	controlCapabilitiesCache.entries[cacheKey] = cachedCapabilitiesEntry{
+		supported: true,
+		expiresAt: time.Now().Add(time.Minute),
+		caps:      ControlCapabilities{EngineReady: true, Capabilities: &ControlEngineCapabilities{ToolGraph: &yes}},
+	}
+	controlCapabilitiesCache.mu.Unlock()
+
+	settings := ui.NewTester(func(c *ui.Context) {
+		ctrl.projectToolGraphSettings(c, AccessProject{ID: "p1", Name: "Demo"})
+	}, 800, 600)
+	if !settings.HasText("预览建图范围") || settings.HasText(toolGraphUnsupportedNotice) {
+		t.Fatal("supported project settings did not show the tool graph preview action")
+	}
+	ctrl.SetToolGraphDialogForTest("p1", 1, 2)
+	ctrl.toolGraph.Preview.Supported = &yes
+	dialog := ui.NewTester(ctrl.toolGraphDialog, 800, 600)
+	if !dialog.HasText("开始建图") || dialog.HasText(toolGraphUnsupportedNotice) {
+		t.Fatal("supported preview did not show the start action")
+	}
+}

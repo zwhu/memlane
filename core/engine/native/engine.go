@@ -203,7 +203,7 @@ func (e *Engine) Close() error {
 }
 func (e *Engine) Health(ctx context.Context) (engine.HealthStatus, error) {
 	status := engine.HealthStatus{Engine: EngineName, Version: EngineVersion, StorePath: e.path, Mode: engine.HealthModeSetupReady, VectorMode: string(VectorModeFTSFallback),
-		Capabilities: engine.Capabilities{ModelHandoff: true, HybridRecall: true, SessionContext: true, FileSync: true, SearchModes: []string{"chunks", "hybrid", "graph"}}}
+		Capabilities: engine.Capabilities{ToolGraph: true, ModelHandoff: true, HybridRecall: true, SessionContext: true, FileSync: true, SearchModes: []string{"chunks", "hybrid", "graph"}}}
 	end, err := e.begin()
 	if err != nil {
 		return status, err

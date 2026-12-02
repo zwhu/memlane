@@ -226,7 +226,7 @@ func TestNativeGatewayStack(t *testing.T) {
 	if codeSearch, ok := caps["code_search"].(bool); !ok || codeSearch {
 		t.Fatalf("capabilities.code_search = %#v (present=%v), want explicit false", caps["code_search"], ok)
 	}
-	if caps["tool_graph"] != false || caps["file_sync"] != true ||
+	if caps["tool_graph"] != true || caps["file_sync"] != true ||
 		!reflect.DeepEqual(caps["search_modes"], []any{"chunks", "hybrid", "graph"}) {
 		t.Fatalf("capabilities = %v", caps)
 	}
@@ -247,19 +247,23 @@ func TestNativeGatewayStack(t *testing.T) {
 	require(t, err)
 	item, err := store.GetInboxItem(ctx, legacy.ID)
 	require(t, err)
-	if !worked || item.Status != "failed" || item.LastError != "unsupported_capability" || item.PayloadJSON != legacyPayload {
+	if worked || item.Status != "pending" || item.LastError != "" || item.PayloadJSON != legacyPayload {
 		t.Fatalf("legacy tool graph with no active model: worked=%v item=%+v", worked, item)
 	}
 
-	for _, route := range []string{"code-index", "tool-graph"} {
+	for _, route := range []string{"code-index"} {
 		out := nativeHandlerRequest(t, handler, "POST", "/api/projects/native-project/"+route, "{}", 501)
 		if out["error"] != "unsupported_capability" {
 			t.Fatalf("%s = %v", route, out)
 		}
 	}
 	preview := nativeHandlerRequest(t, handler, "GET", "/api/projects/native-project/tool-graph/preview", "", 200)
-	if preview["supported"] != false {
+	if preview["supported"] != true {
 		t.Fatalf("preview = %v", preview)
+	}
+	out := nativeHandlerRequest(t, handler, "POST", "/api/projects/native-project/tool-graph", "{}", 400)
+	if out["error"] != "invalid_tool_graph_request" {
+		t.Fatalf("tool graph = %v", out)
 	}
 
 	applied, err := eng.ApplyModel(ctx, engine.ApplyModelRequest{OperationID: "native-test-apply",
@@ -698,9 +702,12 @@ func TestNativeStartupRetriesPreparation(t *testing.T) {
 	defer opened.Close()
 	eng := &retryNativeEngine{Engine: opened}
 	require(t, store.UpsertProject(ctx, domain.Project{ID: "p", Name: "Project", DatasetID: "ds"}))
+	require(t, store.ConnectAgent(ctx, domain.Agent{ID: "agent", Name: "Test Agent", Kind: "pi"}))
+	maintain := domain.AccessMaintain
+	require(t, store.SetACLOverride(ctx, domain.ACLOverride{TargetKind: "project", TargetID: "p", AgentID: "agent", Access: &maintain}))
 	row, err := store.EnqueueInboxItem(ctx, domain.CaptureInboxItem{
 		ProjectID: "p", DatasetID: "ds", MessageID: "legacy", AgentID: "agent", SessionID: "legacy-session", Kind: "capture_trace",
-		PayloadJSON: `{"content":{"origin_function":"Read"},"extract_mode":"tool_graph"}`,
+		PayloadJSON: `{"content":{"origin_function":"Read"},"source_meta":{"session_id":"legacy-session"}}`,
 	})
 	require(t, err)
 
@@ -749,7 +756,7 @@ func TestNativeStartupRetriesPreparation(t *testing.T) {
 	require(t, err)
 	item, err := store.GetInboxItem(ctx, row.ID)
 	require(t, err)
-	if !eng.projected.Load() || !worked || item.LastError != "unsupported_capability" {
+	if !eng.projected.Load() || !worked || item.Status != "succeeded" {
 		t.Fatalf("catalog prepared=%v consumed=%v inbox=%+v", eng.projected.Load(), worked, item)
 	}
 }

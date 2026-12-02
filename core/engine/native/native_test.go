@@ -175,7 +175,7 @@ func TestStoreWALPermissionsAndClosed(t *testing.T) {
 	}
 	h, err := e.Health(t.Context())
 	must(t, err)
-	if !h.OK || h.Mode != "setup_ready" || h.VectorMode != "fts_fallback" || !h.Capabilities.FileSync || !h.Capabilities.ModelHandoff || h.Capabilities.ToolGraph || h.Capabilities.CodeSearch || !h.Capabilities.HybridRecall || !h.Capabilities.SessionContext || h.Capabilities.LanguageEgress ||
+	if !h.OK || h.Mode != "setup_ready" || h.VectorMode != "fts_fallback" || !h.Capabilities.FileSync || !h.Capabilities.ModelHandoff || !h.Capabilities.ToolGraph || h.Capabilities.CodeSearch || !h.Capabilities.HybridRecall || !h.Capabilities.SessionContext || h.Capabilities.LanguageEgress ||
 		!slices.Equal(h.Capabilities.SearchModes, []string{"chunks", "hybrid", "graph"}) {
 		t.Fatalf("health: %+v", h)
 	}
@@ -188,11 +188,11 @@ func TestStoreWALPermissionsAndClosed(t *testing.T) {
 	if _, ok := engine.AsCodeIndexer(e); ok {
 		t.Fatal("advertises code indexing")
 	}
-	if _, ok := engine.AsToolGraphPreviewer(e); ok {
-		t.Fatal("advertises trace preview")
+	if _, ok := engine.AsToolGraphPreviewer(e); !ok {
+		t.Fatal("missing trace preview")
 	}
-	if _, ok := any(e).(engine.ToolGraphBatchEngine); ok {
-		t.Fatal("advertises trace batch")
+	if _, ok := any(e).(engine.ToolGraphBatchEngine); !ok {
+		t.Fatal("missing trace batch")
 	}
 	must(t, e.Close())
 	must(t, e.Close())
