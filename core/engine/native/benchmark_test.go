@@ -426,10 +426,6 @@ var scaleScope = engine.Scope{DatasetID: scaleDataset}
 func (db *scaleDB) searchSample(ctx context.Context, i int) (time.Duration, error) {
 	topic := scaleTopics[i%len(scaleTopics)]
 	req := engine.SearchRequest{Mode: db.mode, Query: topic.query(), Scopes: []engine.Scope{scaleScope}, Limit: scaleLimit}
-	var before int64
-	if db.mock != nil {
-		before = db.mock.calls.Load()
-	}
 	start := time.Now()
 	out, err := db.Search(ctx, req)
 	elapsed := time.Since(start)
@@ -441,8 +437,8 @@ func (db *scaleDB) searchSample(ctx context.Context, i int) (time.Duration, erro
 	}
 	if db.mode == engine.SearchModeHybrid {
 		graph := out.GraphContext
-		if db.mock.calls.Load() <= before || graph == nil || len(graph.Entities) == 0 || len(graph.Facts) == 0 {
-			return elapsed, fmt.Errorf("hybrid search %q missing embedding, entities or facts", req.Query)
+		if graph == nil || len(graph.Entities) == 0 || len(graph.Facts) == 0 {
+			return elapsed, fmt.Errorf("hybrid search %q missing entities or facts", req.Query)
 		}
 		if i%len(scaleTopics) == 0 && len(graph.Conflicts) == 0 {
 			return elapsed, fmt.Errorf("hybrid search %q missed its superseded fact", req.Query)
@@ -640,11 +636,11 @@ func runScaleLoad(parent context.Context, db *scaleDB, perReader int, pin bool) 
 	if err := context.Cause(ctx); err != nil {
 		return load, err
 	}
-	// Each query and each single-chunk ingest makes exactly one Embed call.
+	// Each single-chunk ingest embeds once. Reads may reuse a cached vector.
 	if db.mock != nil {
-		want := int64(len(load.times) + load.writes)
-		if got := db.mock.calls.Load() - before; got != want {
-			return load, fmt.Errorf("hybrid workload made %d embedding calls, want %d", got, want)
+		minCalls, maxCalls := int64(load.writes), int64(load.writes+len(load.times))
+		if got := db.mock.calls.Load() - before; got < minCalls || got > maxCalls {
+			return load, fmt.Errorf("hybrid workload made %d embedding calls, want %d–%d", got, minCalls, maxCalls)
 		}
 	}
 	var err error

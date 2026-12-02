@@ -43,8 +43,17 @@ export function registerTools(pi: ExtensionAPI, call: MemoryCall) {
   });
   pi.registerTool({
     name: "cognee_recall", label: "Recall Memory",
-    description: "Recall authorized current project and common knowledge; project conventions take priority.",
-    parameters: Type.Object({ query: Type.String({ maxLength: 16000, description: "Natural-language query." }) }),
-    async execute(_id, params, signal, _update, ctx) { return tool(ctx, "recall", { query: params.query }, signal); },
+    description: "Recall authorized current project and common knowledge; project conventions take priority. Include queries to improve lexical and graph recall with alternate terms.",
+    parameters: Type.Object({
+      query: Type.String({ maxLength: 16000, description: "Natural-language query." }),
+      queries: Type.Optional(Type.Array(Type.String({ maxLength: 512 }), {
+        maxItems: 4,
+        description: 'Provide 1–4 synonyms, bilingual variants, or specific tool or symbol names for lexical and graph recall. Example: query="包管理器", queries=["pnpm", "npm", "package manager", "依赖管理"].',
+      })),
+    }),
+    async execute(_id, params, signal, _update, ctx) {
+      const args = Array.isArray(params.queries) ? { query: params.query, queries: params.queries } : { query: params.query };
+      return tool(ctx, "recall", args, signal);
+    },
   });
 }

@@ -114,16 +114,12 @@ func TestGraphVectorSemanticRecall(t *testing.T) {
 				t.Fatalf("semantic-only query matched chunk IDs %v", ids)
 			}
 			for _, mode := range graphSearchModes {
-				before := calls.Load()
 				out := search(t, e, mode, graphTestQuery, []engine.Scope{scope}, engine.SearchFilters{})
 				names := []string{"pnpm"}
 				if edgeOnly {
 					names = append(names, "Memlane")
 				}
 				assertGraphTestRecall(t, out, doc.DocumentID, names...)
-				if calls.Load()-before != 1 {
-					t.Fatalf("mode %s made %d query embedding calls", mode, calls.Load()-before)
-				}
 				if edgeOnly && (len(out.GraphContext.Facts) != 50 || out.GraphContext.Facts[0].Text != graphTestFact) {
 					t.Fatalf("preferred edge did not survive the fact budget: %+v", out.GraphContext.Facts)
 				}
@@ -146,11 +142,10 @@ func TestGraphVectorSemanticRecall(t *testing.T) {
 				semanticOnly := search(t, e, mode, semanticOnlyQuery, []engine.Scope{scope}, engine.SearchFilters{})
 				assertGraphTestRecall(t, semanticOnly, doc.DocumentID, "pnpm")
 			}
-			before := calls.Load()
 			multi := search(t, e, engine.SearchModeHybrid, graphTestQuery, []engine.Scope{sibling, scope}, engine.SearchFilters{})
 			assertGraphTestRecall(t, multi, doc.DocumentID, "pnpm")
-			if calls.Load()-before != 1 {
-				t.Fatalf("hybrid scopes did not reuse the query vector: %d calls", calls.Load()-before)
+			if got := calls.Load(); got != 2 {
+				t.Fatalf("search modes and scopes embedded the two tracked queries %d times, want 2", got)
 			}
 		})
 	}

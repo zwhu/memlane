@@ -33,14 +33,15 @@ type Engine struct {
 	datasetLocks           keyedLocks
 	attemptLocks           keyedLocks
 
-	store     Store
-	chunks    ChunkRepo
-	embedder  Embedder
-	location  *time.Location
-	path      string
-	lifecycle sync.RWMutex
-	closed    bool
-	closeErr  error
+	store         Store
+	chunks        ChunkRepo
+	embedder      Embedder
+	queryVecCache *queryVecCache
+	location      *time.Location
+	path          string
+	lifecycle     sync.RWMutex
+	closed        bool
+	closeErr      error
 
 	conflictRetryMu sync.Mutex
 	conflictRetries map[string]int
@@ -164,6 +165,8 @@ func Open(ctx context.Context, cfg Config) (*Engine, error) {
 		return nil, errors.Join(err, store.Close())
 	}
 	e.bgCtx, e.bgCancel = context.WithCancel(context.WithoutCancel(ctx))
+	e.queryVecCache = newQueryVecCache(defaultQueryVecCacheCapacity, defaultQueryVecCacheTTL, nil)
+	e.queryVecCache.shutdown = e.bgCtx
 	if e.embedder != nil {
 		if err := e.startBackfills(ctx); err != nil {
 			return nil, errors.Join(err, e.Close())
@@ -192,6 +195,10 @@ func (e *Engine) Close() error {
 	e.bgMu.Lock()
 	e.bgCancel()
 	e.bgMu.Unlock()
+	// Searches hold the lifecycle read lock while waiting for query embeddings.
+	if e.queryVecCache != nil {
+		e.queryVecCache.Close()
+	}
 	e.bgWG.Wait()
 	e.lifecycle.Lock()
 	defer e.lifecycle.Unlock()

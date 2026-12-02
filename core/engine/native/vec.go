@@ -163,7 +163,11 @@ func (e *Engine) EnsureDatasetSpace(ctx context.Context, datasetID string, info 
 	return err
 }
 func (e *Engine) SwitchDatasetEmbeddingSpace(ctx context.Context, datasetID string, info EmbeddingSpaceInfo) error {
-	return e.EnsureDatasetSpace(ctx, datasetID, info)
+	err := e.EnsureDatasetSpace(ctx, datasetID, info)
+	if err == nil && e.queryVecCache != nil {
+		e.queryVecCache.Clear()
+	}
+	return err
 }
 
 func (e *Engine) startBackfills(ctx context.Context) error {

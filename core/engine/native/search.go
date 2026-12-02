@@ -129,6 +129,24 @@ type searchCandidate struct {
 	updated string
 }
 
+func (e *Engine) embedQuery(ctx context.Context, expected EmbeddingSpaceInfo, query string) ([]float32, error) {
+	load := func(ctx context.Context) ([]float32, error) {
+		embedded, err := e.embedder.Embed(ctx, []string{query})
+		if err != nil {
+			return nil, err
+		}
+		embedded, err = validateEmbeddings(embedded, 1, expected)
+		if err != nil {
+			return nil, err
+		}
+		return embedded[0], nil
+	}
+	if e.queryVecCache == nil {
+		return load(ctx)
+	}
+	return e.queryVecCache.get(ctx, queryVecCacheKey{expected.ID, expected.Dims, query}, load)
+}
+
 func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.SearchResult, error) {
 	out := engine.SearchResult{Hits: []engine.SearchHit{}}
 	end, err := e.begin()
@@ -170,11 +188,7 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 	if e.embedder != nil {
 		embedInfo = e.embedder.Info()
 	}
-	type queryVector struct {
-		value       []float32
-		unavailable bool
-	}
-	vectors := map[int]queryVector{}
+	unavailable := map[queryVecCacheKey]bool{}
 	for _, scope := range req.Scopes {
 		if seen[scope] {
 			continue
@@ -202,25 +216,13 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 			}
 		}
 		var query []float32
-		if expected.ID != "" {
-			cached, exists := vectors[expected.Dims]
-			if !exists {
-				embedded, err := e.embedder.Embed(ctx, []string{req.Query})
-				if errors.Is(err, ErrEmbedderUnavailable) {
-					cached.unavailable = true
-				} else if err != nil {
-					return out, err
-				} else {
-					embedded, err = validateEmbeddings(embedded, 1, expected)
-					if err != nil {
-						return out, err
-					}
-					cached.value = embedded[0]
-				}
-				vectors[expected.Dims] = cached
-			}
-			if !cached.unavailable {
-				query = cached.value
+		key := queryVecCacheKey{expected.ID, expected.Dims, req.Query}
+		if expected.ID != "" && !unavailable[key] {
+			query, err = e.embedQuery(ctx, expected, req.Query)
+			if errors.Is(err, ErrEmbedderUnavailable) {
+				unavailable[key] = true
+			} else if err != nil {
+				return out, err
 			}
 		}
 		scopes = append(scopes, scopedRecall{scope: scope, space: expected.ID, vector: query})

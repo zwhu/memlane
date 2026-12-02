@@ -94,7 +94,7 @@ try {
   assert.equal(recall.length, 2);
   assert.equal(recall[0].query, 'synthetic question');
   assert.ok(calls.every(c => c.session_id === 'synthetic-session' && c.workspace === root));
-  for (const [name, args] of Object.entries({ health: {}, remember: { data: 'note' }, recall: { query: 'note' } })) {
+  for (const [name, args] of Object.entries({ health: {}, remember: { data: 'note' } })) {
     const entry = extension.tools.get('cognee_' + name);
     const result = await (entry.definition ?? entry).execute('call', args, undefined, undefined, ctx);
     assert.equal(result.details.structuredContent.ok, true);
@@ -102,6 +102,31 @@ try {
     assert.equal(calls.at(-1).method, 'tools/call');
     assert.equal(calls.at(-1).params.name, name);
     assert.equal(calls.at(-1).params.arguments.project_path, root);
+  }
+  const recallEntry = extension.tools.get('cognee_recall');
+  const recallTool = recallEntry.definition ?? recallEntry;
+  assert.deepEqual(recallTool.parameters.required, ['query']);
+  assert.equal(recallTool.parameters.properties.query.type, 'string');
+  assert.equal(recallTool.parameters.properties.query.maxLength, 16000);
+  const queriesSchema = recallTool.parameters.properties.queries;
+  assert.equal(queriesSchema.type, 'array');
+  assert.equal(queriesSchema.maxItems, 4);
+  assert.equal(queriesSchema.items.type, 'string');
+  assert.equal(queriesSchema.items.maxLength, 512);
+  assert.match(queriesSchema.description, /Provide 1–4 synonyms/);
+  assert.ok(queriesSchema.description.includes('Example: query="包管理器", queries=["pnpm", "npm", "package manager", "依赖管理"]'));
+  const alternateQueries = ['pnpm', 'npm', 'package manager'];
+  for (const [args, expected] of [
+    [{ query: 'note' }, { query: 'note', project_path: root }],
+    [{ query: 'note', queries: undefined }, { query: 'note', project_path: root }],
+    [{ query: '包管理器', queries: alternateQueries }, { query: '包管理器', queries: alternateQueries, project_path: root }],
+  ]) {
+    const result = await recallTool.execute('call', args, undefined, undefined, ctx);
+    assert.equal(result.details.structuredContent.ok, true);
+    assert.equal(calls.at(-1).path, '/mcp');
+    assert.equal(calls.at(-1).method, 'tools/call');
+    assert.equal(calls.at(-1).params.name, 'recall');
+    assert.deepEqual(calls.at(-1).params.arguments, expected);
   }
   const rememberEntry = extension.tools.get('cognee_remember');
   const firstRemember = calls.find(c => c.path === '/mcp' && c.params?.name === 'remember');
