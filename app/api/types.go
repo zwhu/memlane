@@ -25,16 +25,35 @@ type CaptureFilterEvent struct {
 	OccurredAt string `json:"occurred_at"`
 }
 
+type ExtractionReminder struct {
+	Fingerprint string `json:"fingerprint"`
+	Count       int    `json:"count"`
+	Interrupted int    `json:"interrupted"`
+	Archived    int    `json:"archived"`
+}
+
+type InboxWorkCounts struct {
+	CapturePending      int `json:"capture_pending"`
+	CaptureProcessing   int `json:"capture_processing"`
+	ExtractionPending   int `json:"extraction_pending"`
+	ExtractionBatches   int `json:"extraction_batches"`
+	ExtractionRecords   int `json:"extraction_records"`
+	ExtractionUnbatched int `json:"extraction_unbatched"`
+	ExtractionUnknown   int `json:"extraction_unknown"`
+}
+
 type InboxSummary struct {
-	Running                   bool           `json:"running"`
-	Pending                   int            `json:"pending"`
-	Processing                int            `json:"processing"`
-	Succeeded                 int            `json:"succeeded"`
-	Failed                    int            `json:"failed"`
-	RecentFailures            []InboxFailure `json:"recent_failures"`
-	ExtractionUnconfirmed     int            `json:"extraction_unconfirmed,omitempty"`
-	ExtractionChecked         int            `json:"extraction_checked,omitempty"`
-	ExtractionCheckedArchived int            `json:"extraction_checked_archived,omitempty"`
+	Work                      *InboxWorkCounts    `json:"work,omitempty"`
+	Running                   bool                `json:"running"`
+	Pending                   int                 `json:"pending"`
+	Processing                int                 `json:"processing"`
+	Succeeded                 int                 `json:"succeeded"`
+	Failed                    int                 `json:"failed"`
+	RecentFailures            []InboxFailure      `json:"recent_failures"`
+	ExtractionUnconfirmed     int                 `json:"extraction_unconfirmed,omitempty"`
+	ExtractionChecked         int                 `json:"extraction_checked,omitempty"`
+	ExtractionCheckedArchived int                 `json:"extraction_checked_archived,omitempty"`
+	ExtractionReminder        *ExtractionReminder `json:"extraction_reminder,omitempty"`
 
 	FilteredCount  int                  `json:"filtered_count,omitempty"`
 	RecentFiltered []CaptureFilterEvent `json:"recent_filtered,omitempty"`

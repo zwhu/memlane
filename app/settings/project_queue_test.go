@@ -943,3 +943,74 @@ func TestEngineInternalErrorFormattingAvoidsUnavailableCopy(t *testing.T) {
 		t.Fatalf("unexpected monitor alert for HTTP 500: %q", alert)
 	}
 }
+
+func TestProjectExtractionReminderDismissal(t *testing.T) {
+	for _, scenario := range []string{"dismissed", "newly-arrived", "replaced"} {
+		t.Run(scenario, func(t *testing.T) {
+			a, q := projectQueueFixture()
+			p := a.access.Directory.Projects[0]
+			q.InboxFailed = 0
+			q.ExtractionReminder = &api.ExtractionReminder{Fingerprint: "visible-attempts", Count: 22, Interrupted: 22, Archived: 22}
+			q.BacklogNext = time.Now().Add(time.Hour)
+			a.config.ProjectControl = readingControlConfig(t, "http://127.0.0.1:16529")
+			a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/v1/capabilities":
+					fmt.Fprint(w, `{"reading_contract":"catalog-cursor-v1","features":{"async_capture":true}}`)
+				case r.Method == http.MethodGet && r.URL.Path == "/api/projects/p":
+					switch scenario {
+					case "replaced":
+						fmt.Fprint(w, `{"id":"p","dataset_id":"ds","inbox":{"extraction_unconfirmed":22,"extraction_reminder":{"count":22,"fingerprint":"current-attempts","interrupted":1,"archived":2}}}`)
+					case "newly-arrived":
+						fmt.Fprint(w, `{"id":"p","dataset_id":"ds","inbox":{"extraction_unconfirmed":23,"extraction_reminder":{"count":1,"fingerprint":"new-attempt"}}}`)
+					default:
+						fmt.Fprint(w, `{"id":"p","dataset_id":"ds","inbox":{"extraction_unconfirmed":22,"extraction_reminder":{}}}`)
+					}
+				case r.Method == http.MethodPost && r.URL.Path == "/api/projects/p/dismiss-extraction-reminder":
+					var body map[string]string
+					if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body["fingerprint"] != "visible-attempts" {
+						t.Errorf("unexpected dismissal payload %v: %v", body, err)
+					}
+					if scenario == "replaced" {
+						w.WriteHeader(http.StatusConflict)
+						fmt.Fprint(w, `{"error":"extraction_reminder_changed"}`)
+					} else {
+						w.WriteHeader(http.StatusNoContent)
+					}
+				default:
+					t.Errorf("unexpected reminder request %s %s", r.Method, r.URL)
+				}
+			})}
+			updates := make(chan func(), 10)
+			a.dispatch = func(fn func()) { updates <- fn }
+			tt := ui.NewTester(func(c *ui.Context) { a.projectQueueSection(c, p) }, 1200, 820)
+			tt.Frame()
+			if !tt.HasText("整理记忆时与后台的连接中断了，可能是服务退出或电脑重启所致。原文已保存。") ||
+				tt.HasText("核对提炼结果") || tt.HasText("一键重试") {
+				t.Fatalf("unexpected reminder before dismissal: %v", tt.Texts())
+			}
+			clickProjectUI(t, tt, "忽略本次提醒")
+			drainReading(t, updates, func() bool { return !q.InboxRetryBusy && !q.Loading })
+			tt.Frame()
+			switch scenario {
+			case "replaced":
+				if q.ExtractionReminder.Fingerprint != "current-attempts" || !tt.HasText("忽略本次提醒") ||
+					!tt.HasText("提醒内容已变化，请查看刷新后的提醒。") ||
+					!tt.HasText("其中 1 条在整理记忆时与后台服务的连接中断，其余消息的提炼结果也暂未确认。其中 2 条原文已保存。") {
+					t.Fatalf("changed reminder must remain actionable: %v", tt.Texts())
+				}
+			case "newly-arrived":
+				if q.ExtractionReminder.Fingerprint != "new-attempt" || !tt.HasText("忽略本次提醒") ||
+					!tt.HasText("有 1 条消息的提炼结果未确认") || !tt.HasText("后台没有留下可确认的提炼结果。") ||
+					tt.HasText("有 22 条消息的提炼结果未确认") || q.ExtractionDismissError != "" {
+					t.Fatalf("only the newly arrived reminder should remain: %v", tt.Texts())
+				}
+			default:
+				if q.ExtractionUnconfirmed != 22 || q.hasExtractionReminder() || tt.HasText("忽略本次提醒") ||
+					tt.HasText("核对提炼结果") || tt.HasText("有 22 条消息缺少提炼回执") {
+					t.Fatalf("dismissed reminder returned after refresh: %v", tt.Texts())
+				}
+			}
+		})
+	}
+}

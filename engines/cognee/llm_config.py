@@ -2,21 +2,15 @@
 import hashlib
 import json
 
+from . import cognee_adapter_rules
 from .capacity import DEFAULT_CONCURRENCY_LIMIT
 
 
-PROVIDERS = {'openai': 'openai', 'anthropic': 'anthropic', 'gemini': 'gemini',
-             'custom': 'openai', 'ollama': 'ollama_chat'}
+PROVIDERS = cognee_adapter_rules()['llm_provider_prefixes']
 
 
 def native_llm_kwargs(environment):
-    fields = {
-        'LLM_PROVIDER': 'llm_provider', 'LLM_MODEL': 'llm_model',
-        'LLM_ENDPOINT': 'llm_endpoint', 'LLM_API_KEY': 'llm_api_key',
-        'LLM_TEMPERATURE': 'llm_temperature',
-        'LLM_MAX_COMPLETION_TOKENS': 'llm_max_completion_tokens',
-        'LLM_ARGS': 'llm_args', 'STRUCTURED_OUTPUT_FRAMEWORK': 'structured_output_framework',
-    }
+    fields = cognee_adapter_rules()['llm_environment_fields']
     result = {'_env_file': None, '_env_prefix': 'MEMLANE_HANDOFF_ISOLATED_'}
     for key, field in fields.items():
         value = environment.get(key)
@@ -36,13 +30,7 @@ def environment_from_generation_config(config):
             raise ValueError('invalid_generation_environment')
         env = dict(explicit_environment)
     else:
-        fields = {
-            'provider': 'LLM_PROVIDER', 'model': 'LLM_MODEL', 'endpoint': 'LLM_ENDPOINT',
-            'api_key': 'LLM_API_KEY', 'temperature': 'LLM_TEMPERATURE',
-            'max_output_tokens': 'LLM_MAX_COMPLETION_TOKENS', 'llm_args': 'LLM_ARGS',
-            'structured_output_framework': 'STRUCTURED_OUTPUT_FRAMEWORK',
-            'ollama_schema_evidence': 'MEMLANE_OLLAMA_SCHEMA_EVIDENCE', 'chunks_per_batch': 'CHUNKS_PER_BATCH',
-        }
+        fields = cognee_adapter_rules()['generation_profile_fields']
         env = {key: config[field] for field, key in fields.items() if config.get(field) is not None}
         if config.get('mode') == 'agent_bridge':
             env['LLM_PROVIDER'] = 'openai'

@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from datetime import date
 import hashlib, hmac, json, logging, os, re
+from pathlib import Path
 from typing import Any, Literal
 from uuid import UUID
 
@@ -22,7 +23,6 @@ from .tool_graph import read_tool_graph_trace, advance_trace_watermark, session_
 logger = logging.getLogger(__name__)
 _EXTRACT_PROGRESS = {}
 _SUPERSEDED_TAG_RE = re.compile(r'\[superseded(?:;|\])', re.IGNORECASE)
-_SEARCH_MODES = ['hybrid', 'graph', 'chunks', 'code']
 _HYBRID_EXTERNAL_METADATA_KEYS = ('kind', 'memlane_kind', 'lesson_type', 'state_key', 'category', 'common_category', 'session_id', 'session_date', 'node_set')
 _BRIDGE_REPLY = re.compile(r'\bmemlane-bridge ([a-z0-9_]+) ref:((?:[a-f0-9]{4}\.){7}[a-f0-9]{4})\b')
 _EXTRACT_BRIDGE_REPLIES = ContextVar('extract_bridge_replies', default=None)
@@ -498,18 +498,18 @@ class CogneeBackend:
         from cognee.modules.retrieval.exceptions.exceptions import NoDataError
         node_sets = _clean_strings(payload.filters.node_sets) or None
         authorized = await asyncio.gather(*(self._dataset(scope) for scope in payload.scopes))
-        async def search_chunks(user, dataset):
+        async def search_chunks(user, dataset, *, degraded=False):
             kwargs = {'query_text': payload.query, 'query_type': SearchType.CHUNKS, 'user': user, 'dataset_ids': [dataset], 'top_k': limit}
             if node_sets:
                 kwargs['node_name'] = node_sets
             try:
-                return _parse_chunk_results(await search(**kwargs), dataset, payload.filters.kind)
+                hits, conflicts = _parse_chunk_results(await search(**kwargs), dataset, payload.filters.kind)
+                return _scope_result(hits=hits, conflicts=conflicts, degraded_to_chunks=degraded)
             except NoDataError:
-                return None
+                return _scope_result()
         async def search_scope(user, dataset):
             if payload.mode == 'chunks':
-                parsed = await search_chunks(user, dataset)
-                return _empty_scope_result() if parsed is None else {'hits': parsed[0], 'entities': [], 'facts': [], 'conflicts': parsed[1], 'code_facts': [], 'degraded_to_chunks': False}
+                return await search_chunks(user, dataset)
             if payload.mode in ('hybrid', 'graph'):
                 query_type = SearchType.HYBRID_COMPLETION if payload.mode == 'hybrid' else SearchType.GRAPH_COMPLETION
                 search_kwargs = {'query_text': payload.query, 'query_type': query_type, 'user': user, 'dataset_ids': [dataset],
@@ -519,19 +519,18 @@ class CogneeBackend:
                 try:
                     result = await search(**search_kwargs)
                 except NoDataError:
-                    degraded = await search_chunks(user, dataset)
-                    return _empty_scope_result() if degraded is None else {'hits': degraded[0], 'entities': [], 'facts': [], 'conflicts': degraded[1], 'code_facts': [], 'degraded_to_chunks': True}
+                    return await search_chunks(user, dataset, degraded=True)
                 hits, entities, facts, conflicts = _parse_verbose_results(result, dataset, payload.filters.kind, graph_only=payload.mode == 'graph')
-                return {'hits': hits, 'entities': entities, 'facts': facts, 'conflicts': conflicts, 'code_facts': [], 'degraded_to_chunks': False}
+                return _scope_result(hits=hits, entities=entities, facts=facts, conflicts=conflicts)
             if not payload.query.strip():
-                return _empty_scope_result()
+                return _scope_result()
             from cognee.modules.retrieval.code_retriever import CodeSeedNotFoundError
             try:
                 result = await search(query_text=payload.query, query_type=SearchType.CODE, user=user, dataset_ids=[dataset], top_k=limit,
                                       retriever_specific_config={'operation': 'ask', 'question': payload.query, 'max_seeds': min(limit, 10), 'max_nodes': min(max(limit * 4, limit), 200)})
             except (NoDataError, CodeSeedNotFoundError):
-                return _empty_scope_result()
-            return {'hits': [], 'entities': [], 'facts': [], 'conflicts': [], 'code_facts': _parse_code_results(result, dataset, limit), 'degraded_to_chunks': False}
+                return _scope_result()
+            return _scope_result(code_facts=_parse_code_results(result, dataset, limit))
         scope_results = await asyncio.gather(*(search_scope(user, dataset) for user, dataset in authorized))
         hits, entities, facts, conflicts, code_facts = [], [], [], [], []
         seen_facts, seen_conflicts, seen_code_facts, degraded_to_chunks = set(), set(), set(), False
@@ -659,23 +658,88 @@ class CogneeBackend:
         return {'id': str(ds.id), 'name': ds.name, 'created_at': created.isoformat() if hasattr(created, 'isoformat') else _text(created)}
 
     async def index_code(self, payload: CodeIndex) -> dict:
-        from cognee import remember
-        repo = payload.repo_path.strip()
-        lower = repo.lower()
-        if (not repo or '://' in repo or lower.startswith(('http:', 'https:', 'ssh:', 'git@', 'file:'))
-                or not os.path.isabs(repo) or os.path.islink(repo) or not os.path.isdir(repo)):
-            raise PolicyError('invalid_repo_path', 422)
-        user, dataset = await self._dataset(Scope(dataset_id=payload.dataset_id), 'write', allow_provision=True)
-        result = await remember([repo], dataset_id=dataset, user=user, content_type='code',
-                                run_in_background=False, index_vectors=False, self_improvement=False, raise_on_error=False)
-        as_dict = _as_dict(result) or {}
-        status = _text(getattr(result, 'status', None) if not isinstance(result, dict) else as_dict.get('status'))
-        run_id = _text(getattr(result, 'pipeline_run_id', None) if not isinstance(result, dict) else as_dict.get('pipeline_run_id'))
-        raw_items = getattr(result, 'items_processed', None) if not isinstance(result, dict) else as_dict.get('items_processed')
-        return {'status': status, 'dataset_id': str(dataset), 'pipeline_run_id': run_id, 'items_processed': int(raw_items or 0)}
+        from cognee.infrastructure.locks.dataset_lock import dataset_lock
+        from cognee.modules.data.methods import get_authorized_existing_datasets
+        from cognee.tasks.code_graph.cluster import code_repo_path, dataset_code_repo_rows, refresh_dataset_code_graph
+        from cognee.tasks.code_graph.resolve_repo import CodeRepositoryError, resolve_repo_source
 
-def _empty_scope_result() -> dict:
-    return {'hits': [], 'entities': [], 'facts': [], 'conflicts': [], 'code_facts': [], 'degraded_to_chunks': False}
+        repo = payload.repo_path.strip()
+        if '://' in repo or not os.path.isabs(repo) or Path(repo).is_symlink() or not os.path.isdir(repo):
+            raise PolicyError('invalid_repo_path', 422)
+        try:
+            repo_path = await resolve_repo_source(repo)
+        except CodeRepositoryError:
+            raise PolicyError('invalid_repo_path', 422) from None
+        user, dataset = await self._dataset(Scope(dataset_id=payload.dataset_id), 'write', allow_provision=True)
+        async with dataset_lock(dataset):
+            authorized = await get_authorized_existing_datasets(user=user, datasets=[dataset], permission_type='write')
+            if not authorized:
+                raise PolicyError('dataset_access_required', 403)
+            rows = [row for row in await dataset_code_repo_rows(dataset) if code_repo_path(row) == repo_path]
+            if len(rows) > 1:
+                raise PolicyError('ambiguous_code_repository', 409)
+            result = {'status': 'errored', 'dataset_id': str(dataset), 'pipeline_run_id': '', 'items_processed': 0}
+            try:
+                row = await _store_code_repository(authorized[0], user, repo_path, rows[0].id if rows else None)
+                runs = await refresh_dataset_code_graph(authorized[0], user, known_repos=[(row, repo_path)])
+            except Exception:
+                logger.exception('Code graph indexing failed for dataset %s', dataset)
+                return result
+
+        completed = True
+        for run in runs:
+            pipeline_result = run.pipeline_result
+            receipt = pipeline_result.get(dataset) if isinstance(pipeline_result, dict) else None
+            run_id = _text(getattr(receipt, 'pipeline_run_id', None))
+            ok = (run.error is None and run_id and getattr(receipt, 'status', '') in
+                  ('PipelineRunCompleted', 'PipelineRunAlreadyCompleted'))
+            completed = completed and bool(ok)
+            if run.data.id == row.id and run.repo_path == repo_path:
+                result.update(pipeline_run_id=run_id, items_processed=int(bool(ok)))
+        if completed and result['items_processed']:
+            result['status'] = 'completed'
+        return result
+
+def _code_manifest(repo_path, skipped, extensions, manifests, build):
+    covered = []
+    for root, dirs, files in os.walk(repo_path, followlinks=False):
+        directory = Path(root)
+        dirs[:] = [name for name in dirs if not skipped((directory / name).relative_to(repo_path))]
+        for name in files:
+            path = directory / name
+            if (not skipped(path.relative_to(repo_path)) and not path.is_symlink() and path.is_file()
+                    and (path.suffix.lstrip('.').lower() in extensions or path.name in manifests)):
+                covered.append(path)
+    return build(repo_path, sorted(covered)), len(covered)
+
+async def _store_code_repository(dataset, user, repo_path, data_id=None):
+    from cognee.api.v1.add import add
+    from cognee.infrastructure.loaders.core.code_loader import SUPPORTED_CODE_EXTENSIONS
+    from cognee.modules.data.methods import get_data, reset_data_pipeline_status
+    from cognee.modules.data.methods.get_unique_data_id import get_unique_data_id
+    from cognee.modules.pipelines.models.PipelineRunInfo import get_errored_run_info
+    from cognee.tasks.code_graph.code_repo import PROJECT_MANIFEST_FILES, _is_skipped_path, build_repo_manifest
+    from cognee.tasks.ingestion.data_item import DataItem
+
+    # Match Cognee's local code_repo item identity and manifest. Only the
+    # filesystem walk and hashing run off-loop, with ignored subtrees pruned.
+    manifest, file_count = await asyncio.to_thread(
+        _code_manifest, repo_path, _is_skipped_path, SUPPORTED_CODE_EXTENSIONS, PROJECT_MANIFEST_FILES, build_repo_manifest)
+    if data_id is None:
+        data_id = await get_unique_data_id(f'code_repo:{repo_path}', user, dataset.id)
+    await reset_data_pipeline_status(data_id, dataset.id, pipeline_names=('add_pipeline',))
+    item = DataItem(data=manifest, label=f'code_repo:{repo_path.name}', data_id=data_id,
+                    system_metadata={'source': 'code_repo', 'repo_path': str(repo_path), 'file_count': file_count})
+    added = await add(item, dataset_name=dataset.name, dataset_id=dataset.id, user=user, skip_connection_test=True)
+    if error := get_errored_run_info(added):
+        raise RuntimeError(error.error_message or error.error_class or 'Code manifest ingestion failed')
+    row = await get_data(user.id, data_id, dataset.id)
+    if row is None:
+        raise RuntimeError('Code manifest registration did not produce a data row')
+    return row
+
+def _scope_result(**result) -> dict:
+    return {'hits': [], 'entities': [], 'facts': [], 'conflicts': [], 'code_facts': [], 'degraded_to_chunks': False, **result}
 def _text(value: Any) -> str:
     if value is None or isinstance(value, bool):
         return ''
@@ -1086,7 +1150,7 @@ def install_engine_api(app, *, handoff, store_path, token=None, token_file=None,
     @router.get('/health')
     async def health():
         return {'ok': True, 'engine': ENGINE_NAME, 'version': ENGINE_VERSION, 'mode': handoff.mode, 'model_digest': handoff.active_digest, 'store_path': str(store_path),
-                'capabilities': {'tool_graph': True, 'language_egress': True, 'model_handoff': True, 'hybrid_recall': True, 'session_context': True, 'code_search': True, 'search_modes': list(_SEARCH_MODES)}}
+                'capabilities': {'tool_graph': True, 'language_egress': True, 'model_handoff': True, 'hybrid_recall': True, 'session_context': True, 'code_search': True, 'search_modes': list(cognee_adapter_rules()['search_modes'])}}
     @router.post('/ingest')
     async def ingest(payload: Ingest):
         try:

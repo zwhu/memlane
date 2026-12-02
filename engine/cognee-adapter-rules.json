@@ -217,5 +217,118 @@
     "/api/v1/agents": [
       "GET"
     ]
-  }
+  },
+  "llm_provider_prefixes": {
+    "openai": "openai",
+    "anthropic": "anthropic",
+    "gemini": "gemini",
+    "custom": "openai",
+    "ollama": "ollama_chat"
+  },
+  "llm_environment_fields": {
+    "LLM_PROVIDER": "llm_provider",
+    "LLM_MODEL": "llm_model",
+    "LLM_ENDPOINT": "llm_endpoint",
+    "LLM_API_KEY": "llm_api_key",
+    "LLM_TEMPERATURE": "llm_temperature",
+    "LLM_MAX_COMPLETION_TOKENS": "llm_max_completion_tokens",
+    "LLM_ARGS": "llm_args",
+    "STRUCTURED_OUTPUT_FRAMEWORK": "structured_output_framework"
+  },
+  "generation_profile_fields": {
+    "provider": "LLM_PROVIDER",
+    "model": "LLM_MODEL",
+    "endpoint": "LLM_ENDPOINT",
+    "api_key": "LLM_API_KEY",
+    "temperature": "LLM_TEMPERATURE",
+    "max_output_tokens": "LLM_MAX_COMPLETION_TOKENS",
+    "llm_args": "LLM_ARGS",
+    "structured_output_framework": "STRUCTURED_OUTPUT_FRAMEWORK",
+    "ollama_schema_evidence": "MEMLANE_OLLAMA_SCHEMA_EVIDENCE",
+    "chunks_per_batch": "CHUNKS_PER_BATCH"
+  },
+  "first_install_environment": {
+    "HF_HUB_OFFLINE": "1",
+    "TRANSFORMERS_OFFLINE": "1",
+    "EMBEDDING_PROVIDER": "fastembed",
+    "EMBEDDING_MODEL": "BAAI/bge-small-zh-v1.5",
+    "EMBEDDING_DIMENSIONS": "512",
+    "EMBEDDING_MAX_TOKENS": "512",
+    "EMBEDDING_MAX_COMPLETION_TOKENS": "512",
+    "DEFAULT_USER_EMAIL": "memlane-local@example.com"
+  },
+  "store_environment": {
+    "CACHE_BACKEND": "sqlite",
+    "CACHING": "true",
+    "ENABLE_BACKEND_ACCESS_CONTROL": "true",
+    "REQUIRE_AUTHENTICATION": "true",
+    "COGNEE_AGENT_MODE": "false",
+    "DISTILLATION_MODE": "coding"
+  },
+  "probe_schema_fields": [
+    "project",
+    "name",
+    "rules",
+    "contact",
+    "ports",
+    "source"
+  ],
+  "probe_schema_error_types": [
+    "missing",
+    "extra_forbidden",
+    "string_type",
+    "list_type",
+    "int_type",
+    "int_parsing",
+    "model_type",
+    "json_invalid",
+    "none_required"
+  ],
+  "probe_provider_errors": {
+    "LLMQuotaExceededError": "quota_exhausted",
+    "UnsupportedParamsError": "unsupported_model_parameters",
+    "ContentPolicyViolationError": "provider_refusal",
+    "ContentPolicyFilterError": "provider_refusal"
+  },
+  "probe_sample": {
+    "user_prompt": "Synthetic facts: project name is 样例项目. Rules in order: pnpm, TypeScript. No contact is given. Ports in order: 43127 and 43128. Source is synthetic.",
+    "system_prompt": "Extract only the supplied facts. Missing contact must be null. Preserve order and Unicode. Do not invent facts.",
+    "expected": {
+      "project": {
+        "name": "样例项目",
+        "rules": [
+          "pnpm",
+          "TypeScript"
+        ],
+        "contact": null
+      },
+      "ports": [
+        43127,
+        43128
+      ],
+      "source": "synthetic"
+    },
+    "receipt_defaults": {
+      "status": "failed",
+      "plain_passed": false,
+      "schema_passed": false,
+      "quality_passed": false,
+      "structured_mode": "unknown",
+      "structured_mode_evidence": "official_adapter_request",
+      "sample_version": "nested-unicode-null-3",
+      "boundary": "official_adapter_synthetic_extraction"
+    }
+  },
+  "isolated_environment": {
+    "TELEMETRY_DISABLED": "true",
+    "COGNEE_TRACING_ENABLED": "false",
+    "PYTHON_DOTENV_DISABLED": "1",
+    "LITELLM_LOCAL_MODEL_COST_MAP": "true"
+  },
+  "search_modes": [
+    "hybrid",
+    "graph",
+    "chunks",
+    "code"
+  ]
 }

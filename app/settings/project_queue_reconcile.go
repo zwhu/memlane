@@ -69,7 +69,8 @@ func (q *ProjectQueueState) clearInboxStatus() {
 	q.LastErrorAt, q.RecentFailures = "", nil
 	q.ExtractionUnconfirmed = 0
 	q.ExtractionChecked, q.ExtractionCheckedArchived = 0, 0
-	q.ExtractionCheckError = ""
+	q.ExtractionCheckError, q.ExtractionDismissError = "", ""
+	q.ExtractionReminder = nil
 	q.CatalogPublishPending, q.CatalogPublishFailed, q.CatalogPublishError, q.CatalogPublishErrorAt = 0, 0, "", ""
 	q.FilteredCount, q.RecentFiltered, q.inboxLoaded = 0, nil, false
 	q.ShowFailureTech, q.ShowFilteredDetails = false, false
@@ -106,6 +107,10 @@ func (a *Controller) applyProjectQueueResult(q *ProjectQueueState, p AccessProje
 		q.InboxPending = snap.inbox.InboxPending
 		q.InboxProcessing = max(snap.inbox.InboxProcessing, snap.inbox.Inbox.Processing)
 		q.InboxFailed = snap.inbox.InboxFailed
+		q.ExtractionReminder = snap.inbox.Inbox.ExtractionReminder
+		if q.ExtractionReminder == nil || q.ExtractionReminder.Count == 0 {
+			q.ExtractionDismissError = ""
+		}
 		q.ExtractionUnconfirmed = snap.inbox.Inbox.ExtractionUnconfirmed
 		q.ExtractionChecked, q.ExtractionCheckedArchived = snap.inbox.Inbox.ExtractionChecked, snap.inbox.Inbox.ExtractionCheckedArchived
 		if q.ExtractionUnconfirmed == 0 {
@@ -175,15 +180,23 @@ func (a *Controller) applyProjectQueueResult(q *ProjectQueueState, p AccessProje
 	}
 }
 
+type projectInboxAction int
+
+const (
+	retryInboxFailures projectInboxAction = iota
+	reconcileInboxExtractions
+	dismissExtractionReminder
+)
+
 func (a *Controller) RetryProjectInbox(q *ProjectQueueState, p AccessProject) {
-	a.runProjectInboxAction(q, p, false)
+	a.runProjectInboxAction(q, p, retryInboxFailures, "")
 }
 
 func (a *Controller) ReconcileProjectInbox(q *ProjectQueueState, p AccessProject) {
-	a.runProjectInboxAction(q, p, true)
+	a.runProjectInboxAction(q, p, reconcileInboxExtractions, "")
 }
 
-func (a *Controller) runProjectInboxAction(q *ProjectQueueState, p AccessProject, reconcile bool) {
+func (a *Controller) runProjectInboxAction(q *ProjectQueueState, p AccessProject, action projectInboxAction, fingerprint string) {
 	if a.isSetupOnlyRuntime() || q.InboxRetryBusy || a.access.Busy || !a.canDispatch() {
 		return
 	}
@@ -192,8 +205,14 @@ func (a *Controller) runProjectInboxAction(q *ProjectQueueState, p AccessProject
 		return
 	}
 	message := &q.InboxRetryError
-	if reconcile {
+	switch action {
+	case reconcileInboxExtractions:
 		message = &q.ExtractionCheckError
+	case dismissExtractionReminder:
+		if fingerprint == "" {
+			return
+		}
+		message = &q.ExtractionDismissError
 	}
 	identity, baseIdentity, err := readingIdentityPair(a.client)
 	if err != nil {
@@ -209,9 +228,12 @@ func (a *Controller) runProjectInboxAction(q *ProjectQueueState, p AccessProject
 		client, err := newAppAPIClient(control)
 		var response api.RetryProjectResponse
 		if err == nil {
-			if reconcile {
+			switch action {
+			case reconcileInboxExtractions:
 				response, err = client.ReconcileProjectExtractions(ctx, p.ID)
-			} else {
+			case dismissExtractionReminder:
+				err = client.DismissProjectExtractionReminder(ctx, p.ID, fingerprint)
+			case retryInboxFailures:
 				response, err = client.RetryProjectFailures(ctx, p.ID)
 			}
 		}
@@ -224,21 +246,10 @@ func (a *Controller) runProjectInboxAction(q *ProjectQueueState, p AccessProject
 				return
 			}
 			if err != nil {
-				*message = "重试未确认，请刷新后查看队列。"
-				if reconcile {
-					*message = "暂时无法核对提炼结果，请稍后再核对。"
-				}
-				var rejected *api.APIError
-				if errors.As(err, &rejected) && rejected.Code == "engine_timeout" {
-					if reconcile {
-						*message = "读取引擎回执超时，原结果仍待核对。"
-					} else {
-						*message = "请求引擎超时，请稍后重试。"
-					}
-				} else if !reconcile && rejected != nil && rejected.Code == "engine_unavailable" {
-					*message = "采集服务暂不可用，请稍后重试。"
-				}
-			} else if response.Partial && !reconcile {
+				*message = projectInboxActionError(action, err)
+			} else if action == dismissExtractionReminder && q.ExtractionReminder != nil && q.ExtractionReminder.Fingerprint == fingerprint {
+				q.ExtractionReminder = &api.ExtractionReminder{}
+			} else if response.Partial && action == retryInboxFailures {
 				*message = "部分失败项已重新排队，其余项目请刷新后重试。"
 			}
 			q.inboxRevision++
@@ -248,4 +259,31 @@ func (a *Controller) runProjectInboxAction(q *ProjectQueueState, p AccessProject
 			}
 		})
 	}()
+}
+
+func projectInboxActionError(action projectInboxAction, err error) string {
+	var rejected *api.APIError
+	errors.As(err, &rejected)
+	switch action {
+	case dismissExtractionReminder:
+		if rejected != nil && rejected.Code == "extraction_reminder_changed" {
+			return "提醒内容已变化，请查看刷新后的提醒。"
+		}
+		return "暂时无法忽略这次提醒，请稍后再试。"
+	case reconcileInboxExtractions:
+		if rejected != nil && rejected.Code == "engine_timeout" {
+			return "读取引擎回执超时，原结果仍待核对。"
+		}
+		return "暂时无法核对提炼结果，请稍后再核对。"
+	default:
+		if rejected != nil {
+			switch rejected.Code {
+			case "engine_timeout":
+				return "请求引擎超时，请稍后重试。"
+			case "engine_unavailable":
+				return "采集服务暂不可用，请稍后重试。"
+			}
+		}
+		return "重试未确认，请刷新后查看队列。"
+	}
 }

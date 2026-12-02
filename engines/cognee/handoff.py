@@ -1,6 +1,5 @@
 """Switch models in memory after the pinned SDK confirms old work is drained."""
 import asyncio
-import contextvars
 import copy
 import json
 import os
@@ -14,9 +13,6 @@ from .capacity import DEFAULT_CONCURRENCY_LIMIT, EndpointCapacity
 from .language_egress import DEFAULT_LANGUAGE, set_default_language
 from .llm_config import compute_model_digest, environment_from_generation_config, native_llm_configuration
 from .ollama_schema import evidence_matches, register_verified_schema
-
-scope = contextvars.ContextVar('memlane_generation_scope', default=None)
-
 
 def _clear_cognify_config_cache():
     module = sys.modules.get('cognee.modules.cognify.config')
@@ -275,10 +271,8 @@ class _ModelContextMiddleware:
         ticket = object()
         controller.requests.add(ticket)
         token = self.config_context.set(controller.config)
-        marker = scope.set(path)
         try:
             await self.app(request, receive, send)
         finally:
-            scope.reset(marker)
             self.config_context.reset(token)
             controller.requests.discard(ticket)

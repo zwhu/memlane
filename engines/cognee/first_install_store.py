@@ -3,13 +3,13 @@
 No SDK imports occur until paths, ownership and the fixed source are verified.
 Credentials never appear on stdout or in the non-secret completion receipt.
 """
-import argparse, asyncio, json, os, stat, sys, tempfile
+import argparse, asyncio, json, os, stat, tempfile
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from . import COMPONENT_MANIFEST, private_write, read_secret as read_private
+from . import COMPONENT_MANIFEST, cognee_adapter_rules, private_write, read_secret as read_private
 from .ladybug_extension import prepare_json_extension, probe_json_extension
-from .runner import verify_source, _install_source_only_import_hook, configure_store_paths
+from .runner import verify_source, install_pinned_source, configure_store_paths
 
 class StoreInitializationError(RuntimeError):
     pass
@@ -34,21 +34,15 @@ def configure_environment(spec, root):
     os.environ.clear()
     os.environ.update(preserved)
     configure_store_paths(root)
-    os.environ.update(
-        HF_HOME=spec['model_cache'], HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1',
-        EMBEDDING_PROVIDER='fastembed', EMBEDDING_MODEL='BAAI/bge-small-zh-v1.5',
-        EMBEDDING_DIMENSIONS='512', EMBEDDING_MAX_TOKENS='512', EMBEDDING_MAX_COMPLETION_TOKENS='512',
-        DEFAULT_USER_EMAIL='memlane-local@example.com',
-    )
+    os.environ.update(cognee_adapter_rules()['first_install_environment'], HF_HOME=spec['model_cache'])
 
 
 class PinnedSDK:
     def __init__(self, spec):
-        source = verify_source({'official_source': spec['source'], 'official_archive': spec['archive'],
-                                'verify_cache_path': spec.get('verify_cache_path')})
-        sys.dont_write_bytecode = True
-        _install_source_only_import_hook(source)
-        sys.path.insert(0, str(source))
+        install_pinned_source(verify_source({
+            'official_source': spec['source'], 'official_archive': spec['archive'],
+            'verify_cache_path': spec.get('verify_cache_path'),
+        }))
         from cognee.modules.migrations.startup import run_migrations
         from cognee.modules.users.methods.get_default_user import get_default_user
         from cognee.modules.users.api_key.get_api_keys import get_api_keys

@@ -1758,6 +1758,69 @@ func TestGatewayWireParityMissingSessionHistoryDegradation(t *testing.T) {
 	_ = control
 }
 
+func TestGatewayWireParityRuntimeMonitorQueueWork(t *testing.T) {
+	ctx := context.Background()
+	store, err := domain.OpenStore(filepath.Join(t.TempDir(), "memlane.sqlite3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	if err := store.UpsertProject(ctx, domain.Project{ID: "p", Name: "Project", DatasetID: "ds"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertProject(ctx, domain.Project{ID: "p2", Name: "Second Project", DatasetID: "ds2"}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = store.DB().ExecContext(ctx, `WITH RECURSIVE members(i) AS (
+		SELECT 1 UNION ALL SELECT i+1 FROM members WHERE i<464
+	), work(project_id,dataset_id,session_id,status,capture_phase,extract_target,extract_work_phase,extract_batch_id,extract_result_unknown) AS (
+	SELECT 'p','ds','session','succeeded','saved','session',
+		CASE i%4 WHEN 0 THEN 'claimed' WHEN 1 THEN 'dispatched' WHEN 2 THEN 'engine_waiting' ELSE 'engine_started' END,
+		'batch',0 FROM members
+	UNION ALL SELECT 'p','ds','session','succeeded','saved','session','engine_started','batch',1
+	UNION ALL SELECT 'p','ds','session','succeeded','saved','session','claimed','',0
+	UNION ALL SELECT 'p','ds','session','succeeded','saved','session','debouncing','waiting',0
+	UNION ALL SELECT 'p','ds','session','pending','saved','message','queued','',0
+	UNION ALL SELECT 'p','ds','session','processing','saved','message','engine_started','immediate',0
+	UNION ALL SELECT 'p','ds','session','pending','pending','','awaiting_capture','',0
+	UNION ALL SELECT 'p','ds','session','processing','claimed','','awaiting_capture','',0
+	UNION ALL SELECT 'p2','ds2','session','succeeded','saved','session','engine_waiting','second-project-batch',0
+	UNION ALL SELECT 'removed','ds','session','succeeded','saved','session','engine_started','removed-batch',0
+	)
+	INSERT INTO conversation (id,project_id,dataset_id,session_id,status,capture_phase,extract_target,extract_work_phase,extract_batch_id,extract_result_unknown)
+	SELECT 'record-' || row_number() OVER (), work.* FROM work`)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const token = "runtime-monitor-queue-work-token"
+	server, err := gateway.NewServer(gateway.Config{Store: store, Engine: wireEngine{}, ManagementToken: token})
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpClient := &http.Client{Transport: queueTestTransport(server.Handler().ServeHTTP)}
+	client, err := api.NewClient(api.Config{
+		BaseURL: "http://127.0.0.1:61262", ManagementToken: token, HTTPClient: httpClient,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	monitor, err := client.RuntimeMonitor(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := api.InboxWorkCounts{
+		CapturePending: 1, CaptureProcessing: 1, ExtractionPending: 2,
+		ExtractionBatches: 3, ExtractionRecords: 466, ExtractionUnbatched: 1, ExtractionUnknown: 1,
+	}
+	if got := monitor.Inbox.Work; got == nil || *got != want {
+		t.Fatalf("queue work = %+v, want %+v", got, want)
+	}
+	if monitor.Inbox.Pending != 3 || monitor.Inbox.Processing != 468 || monitor.Inbox.ExtractionUnconfirmed != 1 {
+		t.Fatalf("legacy inbox totals = %+v", monitor.Inbox)
+	}
+}
+
 func TestGatewayWireParityInboxProcessingAndProjectRemoval(t *testing.T) {
 	ctx := context.Background()
 	check := func(err error) {

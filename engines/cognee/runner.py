@@ -110,6 +110,11 @@ def _install_source_only_import_hook(source):
         sys.path_importer_cache.pop(cached_path, None)
     return _source_only_path_hook
 
+def install_pinned_source(source):
+    sys.dont_write_bytecode = True
+    _install_source_only_import_hook(source)
+    sys.path.insert(0, str(source))
+
 def _read_verify_cache(cache_path):
     if cache_path is None:
         return None
@@ -407,20 +412,17 @@ class SetupOnlyMiddleware:
             # complete. Setup readiness must not initialize vector/graph engines
             # through the normal comprehensive health route. Owner identity is
             # checked separately through the authenticated users/me endpoint.
+            status = 200
             body = b'{"status":"setup_ready","generation":"unconfigured","checks":"liveness_only"}'
-            await send({'type': 'http.response.start', 'status': 200,
-                        'headers': [(b'content-type', b'application/json'),
-                                    (b'cache-control', b'no-store')]})
-            await send({'type': 'http.response.body', 'body': body})
-            return
-        if kind == 'http' and not setup_request_allowed(scope['method'], scope['path']):
+        elif kind == 'http' and not setup_request_allowed(scope['method'], scope['path']):
+            status = 503
             body = b'{"detail":"generation_not_configured"}'
-            await send({'type': 'http.response.start', 'status': 503,
-                        'headers': [(b'content-type', b'application/json'),
-                                    (b'cache-control', b'no-store')]})
-            await send({'type': 'http.response.body', 'body': body})
+        else:
+            await self.app(scope, receive, send)
             return
-        await self.app(scope, receive, send)
+        await send({'type': 'http.response.start', 'status': status,
+                    'headers': [(b'content-type', b'application/json'), (b'cache-control', b'no-store')]})
+        await send({'type': 'http.response.body', 'body': body})
 
 
 def scrub_environment():
@@ -528,14 +530,15 @@ def configure_store_paths(root):
         if path.is_symlink():
             raise ValueError('linked official store destination rejected')
         path.mkdir(mode=0o700, exist_ok=True)
-    os.environ.update(
-        HOME=str(root / 'home'), SYSTEM_ROOT_DIRECTORY=str(root / 'system'),
-        DATA_ROOT_DIRECTORY=str(root / 'data'), CACHE_ROOT_DIRECTORY=str(root / 'cache'),
-        DB_PATH=str(root / 'system/databases'), CACHE_BACKEND='sqlite', CACHING='true',
-        LOGS_ROOT_DIRECTORY=str(root / 'logs'), COGNEE_LOGS_DIR=str(root / 'logs'),
-        TELEMETRY_DISABLED='true', COGNEE_TRACING_ENABLED='false', PYTHON_DOTENV_DISABLED='1',
-        ENABLE_BACKEND_ACCESS_CONTROL='true', REQUIRE_AUTHENTICATION='true',
-        COGNEE_AGENT_MODE='false', DISTILLATION_MODE='coding', LITELLM_LOCAL_MODEL_COST_MAP='true')
+    os.environ.update(cognee_adapter_rules()['store_environment'])
+    configure_isolated_paths(root, root / 'home')
+
+
+def configure_isolated_paths(root, home):
+    os.environ.update(cognee_adapter_rules()['isolated_environment'],
+        HOME=str(home), SYSTEM_ROOT_DIRECTORY=str(root / 'system'), DATA_ROOT_DIRECTORY=str(root / 'data'),
+        CACHE_ROOT_DIRECTORY=str(root / 'cache'), DB_PATH=str(root / 'system/databases'),
+        LOGS_ROOT_DIRECTORY=str(root / 'logs'), COGNEE_LOGS_DIR=str(root / 'logs'))
 
 
 def _configure_store(config, root):
@@ -606,9 +609,7 @@ def main():
         if config.get('prepare_json_extension'):
             from .ladybug_extension import prepare_json_extension
             prepare_json_extension(root / 'home')
-        sys.dont_write_bytecode = True
-        _install_source_only_import_hook(source)
-        sys.path.insert(0, str(source))
+        install_pinned_source(source)
         verify_ladybug_abi()
         recover_corrupted_ladybug_wals(root)
         asyncio.run(_serve(config, root, token))

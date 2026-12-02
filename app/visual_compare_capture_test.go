@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/zwhu/memlane/app/api"
 	"github.com/zwhu/memlane/app/settings"
 )
 
@@ -283,9 +284,13 @@ func TestCaptureDualStateBannerScreenshots(t *testing.T) {
 			EngineOK:    settings.BoolPtr(true),
 			EnginePhase: "ready",
 			State:       "ready",
-			Inbox:       &settings.MonitorInboxSummary{Pending: 5, ExtractionPaused: true, PauseReason: "no_active_profile"},
+			Inbox: &settings.MonitorInboxSummary{
+				Pending: 1, Processing: 464, ExtractionPaused: true, PauseReason: "no_active_profile",
+				Work: &api.InboxWorkCounts{ExtractionBatches: 1, ExtractionRecords: 464, CapturePending: 1},
+			},
 		}
 		save("banner-paused-manage", ui.NewTester(pausedApp.View, 1200, 820), dark)
+		save("tray-paused", ui.NewTester(pausedApp.TrayFlyoutView, TrayFlyoutWidth, pausedApp.TrayFlyoutHeight()), dark)
 
 		// 3. Project 3-column view with accent-tone engine starting strip
 		startApp := projectUIFixture()

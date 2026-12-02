@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/zwhu/memlane/app/api"
 	"github.com/zwhu/memlane/app/settings"
 )
 
@@ -1096,8 +1097,11 @@ func TestWave4DDualStateMainWindowAndTrayAcrossAppearances(t *testing.T) {
 				LastError:     "cognee_boot_failed: port 18171 in use",
 				StatusSummary: "Cognee 进程已退出，服务未自动重启",
 				Inbox: &settings.MonitorInboxSummary{
-					Pending:          4,
-					Processing:       1,
+					Pending:    1,
+					Processing: 464,
+					Work: &api.InboxWorkCounts{
+						ExtractionBatches: 1, ExtractionRecords: 464, CapturePending: 1,
+					},
 					Failed:           0,
 					ExtractionPaused: true,
 					PauseReason:      "cognee_boot_failed",
@@ -1106,7 +1110,7 @@ func TestWave4DDualStateMainWindowAndTrayAcrossAppearances(t *testing.T) {
 			pausedHeight := a.TrayFlyoutHeight()
 			mainTT.Frame()
 			for _, want := range []string{
-				"继续接收新消息，暂缓启动新提炼任务。采集与提炼队列中，4 项待处理，1 项处理中。",
+				"继续接收新消息，暂缓启动新提炼任务。采集与提炼队列中，1 个提炼批次处理中（464 条记录），1 条等待采集。",
 				"原因：cognee_boot_failed: port 18171 in use",
 				"查看服务与日志",
 			} {
@@ -1119,13 +1123,13 @@ func TestWave4DDualStateMainWindowAndTrayAcrossAppearances(t *testing.T) {
 			}
 
 			_, _, pausedTip := a.TrayIconState()
-			if !strings.Contains(pausedTip, "新提炼暂缓 · 4 项待处理，1 项处理中") {
+			if !strings.Contains(pausedTip, "新提炼暂缓 · 1 个提炼批次处理中（464 条记录），1 条等待采集") {
 				t.Fatalf("unexpected paused tray tooltip: %q", pausedTip)
 			}
 			trayPausedTT := ui.NewTester(a.TrayFlyoutView, TrayFlyoutWidth, pausedHeight)
 			trayPausedTT.SetDark(appearance.dark)
 			trayPausedTT.Frame()
-			if !trayPausedTT.HasText("新提炼暂缓 · 4 项待处理，1 项处理中") {
+			if !trayPausedTT.HasText("新提炼暂缓") || !trayPausedTT.HasText("1 个提炼批次处理中（464 条记录），1 条等待采集") {
 				t.Fatalf("missing paused dual-state text in %s tray flyout: %v", appearance.name, trayPausedTT.Texts())
 			}
 

@@ -134,8 +134,11 @@
 | 原文有没有保存，属于谁 | `conversation` 的消息行按 `capture_key` 查消息，按 `id` 查已发给宿主的任务。核对项目、数据集、Agent、原始消息 ID、采集阶段和引擎条目 ID。 |
 | 这条问答是否已经提炼 | 同一行的 `extract_phase` 记录消息本身的提炼阶段。会话可以一次处理多条问答。只有本次认领且有对应引擎证据的成员才能确认成功。 |
 | 为什么还在等待 | 查本次作业的到期时间、批次和尝试标识、最后确认阶段与错误。同一会话中新到的消息可以进入后一批。 |
+| 提炼结果未知的提醒是否已忽略 | 查该尝试的 `extract_reminder_ignored_at`。忽略会解除同一会话后续批次的等待条件，原文、提炼结果和核对时间各自保留。新尝试再次出现未知时重新提醒。 |
 | 为什么已保存的内容还没有出现在列表 | 按 `dataset_id` 查 `catalog` 的 `dataset` 行，读取 `catalog_version`、`publish_phase` 与 `publish_error`。发布失败后只刷新目录。 |
 | 旧记录能证明什么 | v8 的回执、收件项与会话作业升级时归并。只有保存回执的旧记录仍可去重；缺少逐条提炼证据的历史材料保留未知。 |
+
+项目详情的 `inbox.extraction_reminder` 提供当前可见提醒及其快照指纹。忽略时只核对并隐藏当时的尝试，后来到达的提醒继续显示。如果原尝试已被替换，则刷新提醒。相同指纹可重复提交。核对接口仍可独立检查提炼回执。
 
 查一条消息时，采集键能定位同一份保存回执。下面的只读查询同时给出消息结果、批次尝试及最后一次引擎确认。
 
@@ -143,7 +146,8 @@
 SELECT message_id, capture_phase, entry_id, extract_phase,
        extract_work_phase, extract_batch_id, extract_attempt_id,
        extract_ready_at, extract_dispatched_at, extract_engine_waiting_at,
-       extract_engine_started_at, extract_result_unknown, extract_error
+       extract_engine_started_at, extract_result_unknown, extract_error,
+       extract_checked_at, extract_reminder_ignored_at
 FROM conversation
 WHERE record_kind = 'message' AND capture_key = ? AND capture_key <> '';
 ```

@@ -2,8 +2,8 @@
 import asyncio, contextlib, io, json, os, sys, tempfile
 from pathlib import Path
 
-from . import watch_owner
-from .runner import verify_source, _install_source_only_import_hook, scrub_environment
+from . import cognee_adapter_rules, watch_owner
+from .runner import verify_source, install_pinned_source, configure_isolated_paths, scrub_environment
 
 class ProbeFailure(Exception):
     def __init__(self, reason, *, unknown=False):
@@ -13,13 +13,12 @@ class ProbeFailure(Exception):
 def schema_error_summary(error):
     """Bounded field/type diagnostics for this synthetic schema, never values."""
     from pydantic import ValidationError
+    rules = cognee_adapter_rules()
     seen = set()
     while error is not None and id(error) not in seen and len(seen) < 16:
         seen.add(id(error))
         if isinstance(error, ValidationError):
-            fields = {'project', 'name', 'rules', 'contact', 'ports', 'source'}
-            kinds = {'missing', 'extra_forbidden', 'string_type', 'list_type', 'int_type',
-                     'int_parsing', 'model_type', 'json_invalid', 'none_required'}
+            fields, kinds = rules['probe_schema_fields'], rules['probe_schema_error_types']
             result = []
             for issue in error.errors(include_input=False, include_context=False, include_url=False)[:8]:
                 path = [str(part) if type(part) is int and 0 <= part <= 999 else
@@ -103,8 +102,7 @@ def failure(error, *, structured=False):
             return 'failed', 'provider_redirect_rejected'
         if code in (401, 403, 402):
             return 'failed', {401: 'authentication_failed', 403: 'permission_denied', 402: 'payment_required'}[code]
-        provider_causes = {'LLMQuotaExceededError': 'quota_exhausted', 'UnsupportedParamsError': 'unsupported_model_parameters',
-                           'ContentPolicyViolationError': 'provider_refusal', 'ContentPolicyFilterError': 'provider_refusal'}
+        provider_causes = cognee_adapter_rules()['probe_provider_errors']
         if reason := provider_causes.get(name):
             return 'failed', reason
         if name in ('APIConnectionError', 'ConnectError'):
@@ -171,10 +169,7 @@ async def probe(config):
 
 
 async def _probe(config):
-    source = verify_source(config)
-    sys.dont_write_bytecode = True
-    _install_source_only_import_hook(source)
-    sys.path.insert(0, str(source))
+    install_pinned_source(verify_source(config))
     if 'generation_environment' not in config:
         return await _probe_in_context(config)
     from .llm_config import native_llm_configuration
@@ -203,9 +198,8 @@ async def _probe_in_context(config):
         ports: list[int]
         source: str
 
-    receipt = {'status': 'failed', 'plain_passed': False, 'schema_passed': False, 'quality_passed': False,
-               'structured_mode': 'unknown', 'structured_mode_evidence': 'official_adapter_request',
-               'sample_version': 'nested-unicode-null-3', 'boundary': 'official_adapter_synthetic_extraction'}
+    sample = cognee_adapter_rules()['probe_sample']
+    receipt = dict(sample['receipt_defaults'])
     client = get_native_client()
     observation = CompletionObservation(client, litellm.acompletion)
     structured = False
@@ -232,12 +226,8 @@ async def _probe_in_context(config):
             evidence = await verify_native_schema(client, observation.complete)
             receipt['native_schema_evidence'] = evidence
             restore_schema = register_verified_schema(evidence, client.model, client.endpoint)
-        result = await complete(client,
-            'Synthetic facts: project name is 样例项目. Rules in order: pnpm, TypeScript. '
-            'No contact is given. Ports in order: 43127 and 43128. Source is synthetic.',
-            'Extract only the supplied facts. Missing contact must be null. Preserve order and Unicode. Do not invent facts.', Extraction, num_retries=0)
-        expected = {'project': {'name': '样例项目', 'rules': ['pnpm', 'TypeScript'], 'contact': None},
-                    'ports': [43127, 43128], 'source': 'synthetic'}
+        result = await complete(client, sample['user_prompt'], sample['system_prompt'], Extraction, num_retries=0)
+        expected = sample['expected']
         receipt['schema_passed'] = isinstance(result, Extraction)
         receipt['quality_passed'] = receipt['schema_passed'] and result.model_dump() == expected
         receipt['status'] = 'passed' if receipt['quality_passed'] else 'failed'
@@ -284,12 +274,7 @@ def main():
             environment = request['environment']
             if environment.get('LLM_PROVIDER') == 'ollama':
                 os.environ['OLLAMA_API_BASE'] = environment['LLM_ENDPOINT']
-            os.environ.update(HOME=str(root), SYSTEM_ROOT_DIRECTORY=str(root / 'system'),
-                              DATA_ROOT_DIRECTORY=str(root / 'data'), CACHE_ROOT_DIRECTORY=str(root / 'cache'),
-                              DB_PATH=str(root / 'system/databases'), LOGS_ROOT_DIRECTORY=str(root / 'logs'),
-                              COGNEE_LOGS_DIR=str(root / 'logs'), TELEMETRY_DISABLED='true',
-                              COGNEE_TRACING_ENABLED='false', PYTHON_DOTENV_DISABLED='1',
-                              LITELLM_LOCAL_MODEL_COST_MAP='true')
+            configure_isolated_paths(root, root)
             with contextlib.redirect_stdout(io.StringIO()):
                 result = asyncio.run(probe({**request['runtime'], 'generation_environment': environment}))
     except Exception as error:

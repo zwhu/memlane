@@ -1,8 +1,14 @@
 import asyncio
+from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from datetime import date
 import hashlib
+from importlib.util import find_spec
 import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
@@ -14,7 +20,7 @@ from pydantic import BaseModel
 
 from engines.cognee import PolicyError
 from engines.cognee.engine_api import (
-    CogneeBackend, Extract, Ingest, Scope, Search, SearchFilters, SessionCacheDelete, SourceMeta, ToolGraphPreview, install_engine_api,
+    CodeIndex, CogneeBackend, Extract, Ingest, Scope, Search, SearchFilters, SessionCacheDelete, SourceMeta, ToolGraphPreview, install_engine_api,
 )
 from engines.cognee.handoff import ModelHandoffController
 from engines.cognee.language_egress import current_output_language, set_default_language
@@ -106,6 +112,146 @@ class CogneeBackendTests(unittest.IsolatedAsyncioTestCase):
         session.rollback = AsyncMock()
         grant = self.enterContext(patch('cognee.modules.users.permissions.methods.give_permission_on_dataset'))
         return CogneeBackend(), owner, default, authorize, session, grant
+
+    async def test_code_index_uses_registered_row_and_checks_refresh_receipts(self):
+        locked = False
+        repo = Path(self.enterContext(TemporaryDirectory())).resolve()
+        data = SimpleNamespace(id=uuid4(), repo_path=repo)
+        dataset = SimpleNamespace(id=self.dataset)
+        run_id = uuid4()
+        receipt = SimpleNamespace(status='PipelineRunCompleted', pipeline_run_id=run_id)
+        authorize = AsyncMock(return_value=[dataset])
+        rows = AsyncMock(return_value=[data])
+
+        def member(result, error=None):
+            return SimpleNamespace(data=data, repo_path=repo, pipeline_result=result, error=error)
+
+        runs = [member({self.dataset: receipt})]
+
+        @asynccontextmanager
+        async def lock(dataset_id):
+            nonlocal locked
+            self.assertEqual(dataset_id, self.dataset)
+            self.assertFalse(locked)
+            locked = True
+            try:
+                yield
+            finally:
+                locked = False
+
+        async def refresh(*args, **kwargs):
+            self.assertTrue(locked)
+            return runs
+
+        refresh_mock = AsyncMock(side_effect=refresh)
+        store = self.enterContext(patch(
+            'engines.cognee.engine_api._store_code_repository', return_value=data))
+        self.enterContext(patch.dict(sys.modules, {
+            'cognee.infrastructure.locks.dataset_lock': SimpleNamespace(dataset_lock=lock),
+            'cognee.modules.data.methods': SimpleNamespace(get_authorized_existing_datasets=authorize),
+            'cognee.tasks.code_graph.cluster': SimpleNamespace(
+                code_repo_path=lambda row: row.repo_path, dataset_code_repo_rows=rows,
+                refresh_dataset_code_graph=refresh_mock),
+            'cognee.tasks.code_graph.resolve_repo': SimpleNamespace(
+                CodeRepositoryError=ValueError, resolve_repo_source=AsyncMock(return_value=repo)),
+        }))
+        payload = CodeIndex(dataset_id=str(self.dataset), repo_path=str(repo))
+        result = await self.backend.index_code(payload)
+        self.assertEqual(result, {'status': 'completed', 'dataset_id': str(self.dataset),
+                                  'pipeline_run_id': str(run_id), 'items_processed': 1})
+        store.assert_awaited_once_with(dataset, self.user, repo, data.id)
+        authorize.assert_awaited_once_with(user=self.user, datasets=[self.dataset], permission_type='write')
+        rows.assert_awaited_once_with(self.dataset)
+        refresh_mock.assert_awaited_once_with(dataset, self.user, known_repos=[(data, repo)])
+
+        for runs, result_run_id in [
+            ([], ''),
+            ([member({})], ''),
+            ([member({uuid4(): receipt})], ''),
+            ([member({self.dataset: receipt}, error=RuntimeError())], str(run_id)),
+        ]:
+            with self.subTest(runs=runs):
+                result = await self.backend.index_code(payload)
+                self.assertEqual(result, {'status': 'errored', 'dataset_id': str(self.dataset),
+                                          'pipeline_run_id': result_run_id, 'items_processed': 0})
+        store.reset_mock()
+        rows.return_value = [SimpleNamespace(repo_path=repo / 'other')]
+        runs = [member({self.dataset: receipt})]
+        result = await self.backend.index_code(payload)
+        self.assertEqual(result['status'], 'completed')
+        store.assert_awaited_once_with(dataset, self.user, repo, None)
+
+    def test_first_code_registration_matches_pinned_sdk_and_prunes_ignored_trees(self):
+        with TemporaryDirectory() as directory:
+            workdir = Path(directory)
+            repo = workdir / 'repo'
+            for filename in ('z/é.PY', 'z/A.go', 'a.ts', 'go.mod', 'Makefile', 'README.md', '.hidden.py',
+                             'z/.hidden/inside.py', 'z/node_modules/pkg/inside.py', 'build/generated.py'):
+                path = repo / filename
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(filename, encoding='utf-8')
+            (repo / 'symlink.py').symlink_to(repo / 'a.ts')
+            (repo / 'linked').symlink_to(repo / 'z', target_is_directory=True)
+            script = """
+import asyncio
+import os
+from pathlib import Path
+import sys
+import threading
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+from uuid import uuid4
+
+from cognee.tasks.code_graph.code_repo import add_code_repository
+from engines.cognee.engine_api import _store_code_repository
+
+async def compare():
+    main_thread = threading.get_ident()
+    repo = Path(sys.argv[1])
+    dataset = SimpleNamespace(id=uuid4(), name='code')
+    user = SimpleNamespace(id=uuid4())
+    row = SimpleNamespace(id=uuid4())
+    async def add(*args, **kwargs):
+        assert threading.get_ident() == main_thread
+        return {}
+    scandir = os.scandir
+    def check_scan(path):
+        relative = Path(path).relative_to(repo)
+        assert threading.get_ident() != main_thread
+        assert not set(relative.parts).intersection({'node_modules', 'build', '.hidden', 'linked'})
+        return scandir(path)
+    with (
+        patch('cognee.api.v1.add.add', side_effect=add) as add_call,
+        patch('cognee.modules.data.methods.get_data', return_value=row) as get,
+        patch('cognee.modules.data.methods.get_unique_data_id.get_unique_data_id', return_value=row.id) as identify,
+        patch('cognee.modules.data.methods.reset_data_pipeline_status', new_callable=AsyncMock) as reset,
+    ):
+        assert await add_code_repository(repo, user, dataset, skip_connection_test=True) is row
+        expected = [mock.await_args for mock in (add_call, get, identify, reset)]
+        with patch('os.scandir', side_effect=check_scan):
+            assert await _store_code_repository(dataset, user, repo) is row
+        assert [mock.await_args for mock in (add_call, get, identify, reset)] == expected
+        (repo / 'z/A.go').rename(repo / 'z/renamed.go')
+        (repo / 'a.ts').unlink()
+        assert await add_code_repository(repo, user, dataset, skip_connection_test=True) is row
+        expected_replacement = add_call.await_args
+        assert expected_replacement != expected[0]
+        identify.reset_mock()
+        with patch('os.scandir', side_effect=check_scan):
+            assert await _store_code_repository(dataset, user, repo, row.id) is row
+        assert add_call.await_args == expected_replacement
+        identify.assert_not_awaited()
+
+asyncio.run(compare())
+"""
+            root = str(Path(__file__).resolve().parents[2])
+            sdk_root = str(Path(find_spec('cognee').origin).resolve().parents[1])
+            env = {'PATH': os.environ['PATH'], 'HOME': directory, 'PYTHONPATH': os.pathsep.join((root, sdk_root)),
+                   'COGNEE_LOG_FILE': 'false', 'LITELLM_LOCAL_MODEL_COST_MAP': 'true', 'TELEMETRY_DISABLED': 'true',
+                   'DATA_ROOT_DIRECTORY': str(workdir / 'data'), 'SYSTEM_ROOT_DIRECTORY': str(workdir / 'system')}
+            check = subprocess.run([sys.executable, '-B', '-c', script, str(repo)], env=env, cwd=directory,
+                                   capture_output=True, text=True, timeout=60)
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
 
     async def test_owner_ingest_provisions_a_fresh_dataset(self):
         from cognee.modules.data.models import Dataset
@@ -202,10 +348,7 @@ class CogneeBackendTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((raised.exception.code, raised.exception.status), ('dataset_not_provisioned', 404))
 
     async def test_ensure_dataset_and_index_code(self):
-        import tempfile
-        from engines.cognee.engine_api import CodeIndex
-
-        backend, owner, _, _, _, _ = self.dataset_access()
+        backend, owner, _, authorize, _, _ = self.dataset_access()
         created_ds = SimpleNamespace(id=self.dataset, name='proj-code', created_at='2026-11-27T00:00:00Z')
         with patch('cognee.modules.data.methods.create_authorized_dataset.create_authorized_dataset',
                    new_callable=AsyncMock, return_value=created_ds) as create_ds:
@@ -218,22 +361,25 @@ class CogneeBackendTests(unittest.IsolatedAsyncioTestCase):
                 await backend.index_code(CodeIndex(dataset_id=str(self.dataset), repo_path=bad_path))
             self.assertEqual((raised.exception.code, raised.exception.status), ('invalid_repo_path', 422))
 
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with TemporaryDirectory() as tmpdir:
             link_path = os.path.join(tmpdir, 'sym')
             os.symlink(tmpdir, link_path)
             with self.assertRaises(PolicyError) as raised:
                 await backend.index_code(CodeIndex(dataset_id=str(self.dataset), repo_path=link_path))
             self.assertEqual((raised.exception.code, raised.exception.status), ('invalid_repo_path', 422))
 
-            with (patch.object(backend, '_dataset', return_value=(owner, self.dataset)),
-                  patch('cognee.remember', new_callable=AsyncMock,
-                        return_value=SimpleNamespace(status='completed', pipeline_run_id='run-42', items_processed=7)) as remember):
+            authorize.return_value = [created_ds]
+            repo = Path(tmpdir).resolve()
+            row = SimpleNamespace(id=uuid4())
+            receipt = SimpleNamespace(status='PipelineRunCompleted', pipeline_run_id=uuid4())
+            run = SimpleNamespace(data=row, repo_path=repo, error=None, pipeline_result={self.dataset: receipt})
+            with (patch('cognee.tasks.code_graph.cluster.dataset_code_repo_rows', return_value=[]),
+                  patch('engines.cognee.engine_api._store_code_repository', return_value=row) as register,
+                  patch('cognee.tasks.code_graph.cluster.refresh_dataset_code_graph', return_value=[run])):
                 res = await backend.index_code(CodeIndex(dataset_id=str(self.dataset), repo_path=tmpdir))
-            self.assertEqual(res, {'status': 'completed', 'dataset_id': str(self.dataset), 'pipeline_run_id': 'run-42', 'items_processed': 7})
-            remember.assert_awaited_once_with(
-                [tmpdir], dataset_id=self.dataset, user=owner, content_type='code',
-                run_in_background=False, index_vectors=False, self_improvement=False, raise_on_error=False,
-            )
+            self.assertEqual(res, {'status': 'completed', 'dataset_id': str(self.dataset),
+                                   'pipeline_run_id': str(receipt.pipeline_run_id), 'items_processed': 1})
+            register.assert_awaited_once_with(created_ds, owner, repo, None)
 
     async def test_insert_race_rolls_back_and_rechecks_acl(self):
         from sqlalchemy.exc import IntegrityError

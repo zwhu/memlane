@@ -110,6 +110,10 @@ func (c *Client) ReconcileProjectExtractions(ctx context.Context, id string) (Re
 	return requestValue[RetryProjectResponse](ctx, c, http.MethodPost, projectPath(id)+"/reconcile-extractions", nil, nil)
 }
 
+func (c *Client) DismissProjectExtractionReminder(ctx context.Context, id, fingerprint string) error {
+	return c.request(ctx, http.MethodPost, projectPath(id)+"/dismiss-extraction-reminder", nil, map[string]string{"fingerprint": fingerprint}, nil)
+}
+
 func (c *Client) SetProjectACL(ctx context.Context, id, agentID string, input ACLOverride) (ACLOverride, error) {
 	input.AgentID = agentID
 	return requestValue[ACLOverride](ctx, c, http.MethodPut, projectPath(id)+"/acl/"+segment(agentID), nil, input)

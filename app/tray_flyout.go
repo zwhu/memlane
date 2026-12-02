@@ -204,6 +204,9 @@ func (a *App) TrayFlyoutHeight() int {
 	dual := a.settingsController.DualStateSummary()
 	if dual.GatewayHealthy && (dual.EngineStarting || dual.ExtractionPaused || dual.EngineFault) {
 		height += 38
+		if counts := dual.QueueCountsText(); dual.Work != nil && counts != "" {
+			height += 4 + 16*((len([]rune(counts))+23)/24)
+		}
 		if !dual.EngineStarting && dual.Reason != "" {
 			for _, line := range strings.Split(dual.Reason, "\n") {
 				height += 16 * max(1, (len([]rune(line))+23)/24)
@@ -297,6 +300,14 @@ func (a *App) trayFlyoutDualStateSection(c *ui.Context, dual settings.DualStateS
 	if !dual.GatewayHealthy || label == "" {
 		return
 	}
+	title, details := label, ""
+	if dual.Work != nil {
+		details = dual.QueueCountsText()
+		if details != "" {
+			title, _, _ = strings.Cut(label, " · ")
+		}
+	}
+
 	dotState := "warn"
 	if dual.EngineStarting {
 		dotState = "run"
@@ -312,9 +323,13 @@ func (a *App) trayFlyoutDualStateSection(c *ui.Context, dual settings.DualStateS
 		ui.Column(c).FillWidth().Gap(4).Children(func() {
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 				v4StatusDot(c, dotState)
-				ui.Text(c, label).Font(fontUI).FontSize(fsCaption).FontWeight(500).TextColor(tok.Text1).SingleLine().Grow(1).MinWidth(0)
+				ui.Text(c, title).Font(fontUI).FontSize(fsCaption).FontWeight(500).TextColor(tok.Text1).SingleLine().Grow(1).MinWidth(0)
 				ui.Icon(c, v4IconChev).FontSize(12).TextColor(tok.Text3).Shrink(0)
 			})
+			if details != "" {
+				ui.Text(c, details).Font(fontUI).FontSize(fsCaption).FontWeight(400).TextColor(tok.Text1).LineHeight(1.4)
+			}
+
 			if !dual.EngineStarting && dual.Reason != "" {
 				ui.Text(c, dual.Reason).Font(fontUI).FontSize(fsCaption).FontWeight(400).TextColor(tok.Text2).LineHeight(1.4)
 			}

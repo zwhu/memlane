@@ -58,12 +58,12 @@ flowchart TD
 | `capture_filter_events` | 一次规则拦截，含项目、规则、原因、时间 | 解释为什么该材料未入队。每项目最多保留最近 200 条，摘要最多取最近 10 条，不能作全历史漏采统计。 |
 | `capture_receipts` | 一个 `capture_key` 一行，校验 dataset、主体、session、message、种类和载荷摘要，记 `pending/saved`、引擎条目 ID | 解释某次写入有无引擎回执，供重试去重。无法单靠这里判断会话提炼和目录。 |
 | `capture_inbox` | 一个执行任务一行，含项目、Agent、消息、`capture_key`、种类、待处理正文、尝试次数及最近错误 | `pending → processing → succeeded/failed`，也有项目移除取消态和回队路径。成功项默认满 24 小时后可将正文裁为 `{}`，保留元数据。因此收件箱可追踪执行，完整历史正文另有读取路径。 |
-| Cognee `cache.db` | 按用户、会话读写的 QA 和 trace 条目 | 原始会话详情从这里读，先核实项目目录中的会话归属，再按用户和会话取正文。当前受管引擎为新写入设置 `SESSION_TTL_SECONDS=0`。日常缓存仍可查到带旧到期时间的行，读取器会过滤过期项。独立长期归档仍在路线图中。 |
+| Cognee `cache.db` | 按用户、会话读写的 QA 和 trace 条目 | 原始会话详情从这里读，先核实项目目录中的会话归属，再按用户和会话取正文。当前受管引擎为新写入设置 `SESSION_TTL_SECONDS=0`。日常缓存仍可查到带旧到期时间的行，读取器会过滤过期项。此次统计早于 schema v10 的业务库原文归档。 |
 | `session_flush_jobs` | `UNIQUE(dataset_id,session_id)`，同一行可经历多批问答。包括 `ready_at`、`first_queued_at`、`pending_qa_count`、`rerun_requested` | 解释这个会话是否到期、在执行或需再跑。认领会清掉本批待计数，运行期间的新材料可请求下一轮。一行成功无法还原该会话历次尝试和每个阶段耗时。 |
 | Cognee `cognee_db`、正文文件、Ladybug、LanceDB | 文档元数据与流水线、实际正文、图关系、向量索引 | 分别承载不同产物。可以读到原始 QA，但图写入失败。也可以成功读回知识正文，但某次授权查询没有命中。 |
 | `catalog_publish_state`、`catalog_docs`、`catalog_sessions`、`catalog_sync_state` | 发布按 dataset 记录 `pending/failed/ok`。目录按数据集和文档或会话身份组织，并有目录版本 | 解释列表已发布到哪个状态。发布失败可独立处理。一次纯会话目录刷新失败也会进入发布错误分支，此时「记忆已生成」超出了现有证据。 |
 
-表结构及保留期可从实现逐项核查。[回执、收件箱与会话任务](../../core/domain/capture.go) · [过滤记录](../../core/domain/capture_filter.go) · [目录表](../../core/domain/catalog.go) · [会话读取](../../core/engine/cognee/cache.go) · [引擎运行配置](../../engines/cognee/runner.py) · [原始会话归档路线图](../product/roadmap.md)
+表结构及保留期可从实现逐项核查。[回执、收件箱与会话任务](../../core/domain/capture.go) · [过滤记录](../../core/domain/capture_filter.go) · [目录表](../../core/domain/catalog.go) · [会话读取](../../core/engine/cognee/cache.go) · [引擎运行配置](../../engines/cognee/runner.py) · [当前会话归档规则](../product/product.md#会话归档与知识来源)
 
 ### 为什么同一运行库能给出看似矛盾的数字
 

@@ -1560,3 +1560,124 @@ func TestSessionEndACLFlushDeduplicationAndStopSafety(t *testing.T) {
 	}
 	_ = store
 }
+
+func TestProjectExtractionReminder(t *testing.T) {
+	ctx := context.Background()
+	s, store, fake := testServer(t, nil)
+	must(t, store.UpsertProject(ctx, domain.Project{ID: "other", Name: "Other project", DatasetID: "other-ds"}))
+	_, err := store.DB().ExecContext(ctx, `INSERT INTO conversation
+		(id,kind,project_id,dataset_id,session_id,message_id,created_at,updated_at,status,archive_state,
+		payload_json,extract_result_unknown,extract_batch_id,extract_attempt_id,extract_work_phase,extract_target,
+		extract_dispatched_at,extract_error)
+		VALUES('old','capture_qa','p','ds','s','old','2026-11-29','2026-11-29','succeeded','available',
+		  '{"content":{"question":"q","answer":"a"}}',1,'old-batch','old-attempt','engine_started','session','sent',?),
+		('next','capture_qa','p','ds','s','next','2026-11-30','2026-11-30','succeeded','available',
+		  '{}',0,'new-batch','','queued','session','',''),
+		('other','capture_qa','other','other-ds','s','other','2026-11-30','2026-11-30','succeeded','',
+		  '{}',1,'other-batch','other-attempt','engine_started','session','sent','engine coverage unconfirmed')`,
+		"extraction result unconfirmed\nunavailable: contact engine runner")
+	must(t, err)
+
+	reminder := func(project string) *domain.ExtractionReminder {
+		t.Helper()
+		view := decodeResponse[projectView](t, manage(t, s, http.MethodGet, "/api/projects/"+project, "", http.StatusOK))
+		if view.Inbox.ExtractionReminder == nil {
+			t.Fatal("project response lacks reminder support")
+		}
+		return view.Inbox.ExtractionReminder
+	}
+	dismiss := func(project string, notice *domain.ExtractionReminder, status int) {
+		t.Helper()
+		manage(t, s, http.MethodPost, "/api/projects/"+project+"/dismiss-extraction-reminder",
+			fmt.Sprintf(`{"fingerprint":%q}`, notice.Fingerprint), status)
+	}
+
+	first := reminder("p")
+	if first.Count != 1 || first.Interrupted != 1 || first.Archived != 1 {
+		t.Fatalf("transport interruption with archived original: %+v", first)
+	}
+	for _, reason := range []string{
+		"",
+		"engine coverage unconfirmed",
+		"extraction result unconfirmed\nunavailable: engine response exceeds size limit",
+		"extraction result unconfirmed\nunavailable: decode engine response",
+	} {
+		_, err := store.DB().ExecContext(ctx, `UPDATE conversation SET extract_error=? WHERE record_kind='message' AND id='other'`, reason)
+		must(t, err)
+		other := reminder("other")
+		if other.Count != 1 || other.Interrupted != 0 || other.Archived != 0 {
+			t.Fatalf("unexpected cause or archive claim for %q: %+v", reason, other)
+		}
+	}
+	other := reminder("other")
+	dismiss("other", first, http.StatusConflict)
+	if _, err := store.ClaimNextSessionFlushExcludingDatasets(ctx, nil); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("unchecked extraction should hold the next batch, got %v", err)
+	}
+
+	// Same number of reminders, different attempt on the same message.
+	_, err = store.DB().ExecContext(ctx, `UPDATE conversation SET extract_attempt_id='second-attempt',extract_work_phase_at='2026-11-30' WHERE record_kind='message' AND id='old'`)
+	must(t, err)
+	dismiss("p", first, http.StatusConflict)
+	second := reminder("p")
+	if second.Count != 1 || second.Fingerprint == first.Fingerprint {
+		t.Fatalf("replacement attempt must receive a new fingerprint: %+v", second)
+	}
+	// A message becomes unconfirmed just before the user acts on the old view.
+	// The timestamps tie, so the row ID supplies the remaining ordering.
+	_, err = store.DB().ExecContext(ctx, `INSERT INTO conversation
+		(id,kind,project_id,dataset_id,session_id,message_id,created_at,updated_at,status,extract_result_unknown,
+		 extract_attempt_id,extract_work_phase,extract_work_phase_at,extract_target)
+		VALUES('incoming','capture_qa','p','ds','another-session','incoming','2026-11-30','2026-11-30','succeeded',
+		 1,'incoming-attempt','engine_started','2026-11-30','session')`)
+	must(t, err)
+	if current := reminder("p"); current.Count != 2 {
+		t.Fatalf("new reminder should arrive before dismissal: %+v", current)
+	}
+	request(t, s, http.MethodPost, "/api/projects/p/dismiss-extraction-reminder",
+		fmt.Sprintf(`{"fingerprint":%q}`, second.Fingerprint), map[string]string{"X-Api-Key": testAgent}, http.StatusForbidden)
+	dismiss("p", second, http.StatusNoContent)
+	dismiss("p", second, http.StatusNoContent)
+	incoming := reminder("p")
+	if incoming.Count != 1 || incoming.Fingerprint == second.Fingerprint || incoming.Archived != 0 {
+		t.Fatalf("only the incoming unarchived record should remain after dismissing the displayed one: %+v", incoming)
+	}
+	dismiss("p", incoming, http.StatusNoContent)
+	if refreshed := reminder("p"); refreshed.Count != 0 || refreshed.Fingerprint != "" {
+		t.Fatalf("dismissed reminder returned on refresh: %+v", refreshed)
+	}
+	if current := reminder("other"); *current != *other {
+		t.Fatalf("another project changed: %+v", current)
+	}
+	reopened, err := domain.OpenStore(store.Path())
+	must(t, err)
+	t.Cleanup(func() { must(t, reopened.Close()) })
+	if current, err := reopened.ReadExtractionReminder(ctx, "p"); err != nil || current != nil {
+		t.Fatalf("dismissed reminder returned on reopen: %+v, %v", current, err)
+	}
+
+	var ignored, checked, attempt, phase, body, archive string
+	var unknown int
+	must(t, store.DB().QueryRowContext(ctx, `SELECT extract_reminder_ignored_at,extract_checked_at,
+		extract_attempt_id,extract_work_phase,extract_result_unknown,payload_json,archive_state
+		FROM capture_messages WHERE id='old'`).Scan(&ignored, &checked, &attempt, &phase, &unknown, &body, &archive))
+	if ignored == "" || checked != "" || attempt != "second-attempt" || phase != "engine_started" ||
+		unknown != 1 || archive != "available" || body != `{"content":{"question":"q","answer":"a"}}` {
+		t.Fatalf("dismissal changed the extraction outcome or original: ignored=%q checked=%q attempt=%q phase=%q unknown=%d archive=%q body=%q",
+			ignored, checked, attempt, phase, unknown, archive, body)
+	}
+	if len(fake.calls) != 0 {
+		t.Fatalf("dismissal called engine operations: %v", fake.calls)
+	}
+	job, err := store.ClaimNextSessionFlushExcludingDatasets(ctx, nil)
+	must(t, err)
+	if job.ID != "new-batch" {
+		t.Fatalf("claimed %q, want the new batch", job.ID)
+	}
+	must(t, store.MarkSessionExtractionDispatched(ctx, job))
+	must(t, store.CompleteSessionExtraction(ctx, job, "unknown", "engine timeout", "", nil))
+	dismiss("p", second, http.StatusNoContent)
+	if current := reminder("p"); current.Count != 1 || current.Fingerprint == second.Fingerprint || current.Interrupted != 0 {
+		t.Fatalf("the next interruption must be independently visible: %+v", current)
+	}
+}
