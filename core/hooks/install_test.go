@@ -768,3 +768,120 @@ func TestPiUninstallPreservesUserOwnedExtensionsAndTheirCompanions(t *testing.T)
 		})
 	}
 }
+
+func TestStandaloneLegacyHookMigrationAndUninstall(t *testing.T) {
+	for _, migrate := range []bool{true, false} {
+		t.Run(fmt.Sprintf("migrate=%v", migrate), func(t *testing.T) {
+			profile := t.TempDir()
+			path := filepath.Join(profile, "hooks.json")
+			writeConfig(t, path, `{"hooks":{"Stop":[{"matcher":"keep","_memlane_managed":"memlane-hook","hooks":[
+				{"type":"command","command":"/old/bin/memlane-hook codex Stop","timeout":12},
+				{"type":"command","command":"echo \"memlane-hook\""},
+				{"type":"command","command":"/usr/local/bin/my-tool --memlane-hook"}
+			]}]}}`)
+			configPath := filepath.Join(profile, "config.toml")
+			writeConfig(t, configPath, fmt.Sprintf("[hooks.state.%q]\nenabled = true\n", path+":stop:0:1"))
+			host := agents.DetectedHost{Kind: HostCodex, ProfileDir: profile}
+			policy := agents.ConflictPolicy{ManagedMarkers: []string{"memlane"}, ConflictKeywords: []string{"cognee"}}
+			opts := InstallOptions{Host: HostCodex, ProfileDir: profile, BinaryPath: "/new/Memlane",
+				GatewayURL: "http://localhost:18174", KeyFile: "/new/key", Apply: true}
+			checkTrust := func(want int) {
+				t.Helper()
+				if got := agents.HasManagedHostHooks(HostCodex, profile, nil); got != (want > 0) {
+					t.Fatalf("HasManagedHostHooks = %v with %d expected managed", got, want)
+				}
+				report := agents.ProbeHostHookTrust(t.Context(), HostCodex, "", profile, nil)
+				if report.TotalManaged != want || report.NeedsTrust() != (want > 0) {
+					t.Fatalf("trust report: %+v", report)
+				}
+			}
+			checkTrust(1)
+			if migrate {
+				if _, err := InstallHostConfig(opts); err != nil {
+					t.Fatal(err)
+				}
+				doc, err := agents.ParseJSONC([]byte(readConfig(t, path)))
+				if err != nil {
+					t.Fatal(err)
+				}
+				row := doc["hooks"].(object)[Stop].([]any)[0].(object)["hooks"].([]any)[0].(object)
+				if row["command"] != "'/new/Memlane' hook codex Stop --gateway-url 'http://localhost:18174' --key-file '/new/key'" ||
+					row["timeout"] != float64(12) {
+					t.Fatalf("legacy handler not migrated in place: %+v", row)
+				}
+				checkTrust(7)
+			}
+			if result, err := UninstallHostConfig(opts); err != nil || len(result.RetainedHooks) != 0 {
+				t.Fatalf("uninstall: %+v, %v", result, err)
+			}
+			doc, err := agents.ParseJSONC([]byte(readConfig(t, path)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			group := doc["hooks"].(object)[Stop].([]any)[0].(object)
+			want := object{"matcher": "keep", "hooks": []any{
+				object{"type": "command", "command": `echo "memlane-hook"`},
+				object{"type": "command", "command": "/usr/local/bin/my-tool --memlane-hook"},
+			}}
+			if !reflect.DeepEqual(group, want) {
+				t.Fatalf("unexpected remaining handlers: %+v", group)
+			}
+			checkTrust(0)
+			report, err := agents.ScanHostConflicts(host, policy)
+			if err != nil || report.Blocked || len(report.ManagedLegacy) != 0 || report.UnrelatedCount != 2 {
+				t.Fatalf("uninstall conflict report: %+v, %v", report, err)
+			}
+		})
+	}
+}
+
+func TestUninstallReportsRetainedModifiedStandaloneLegacyHook(t *testing.T) {
+	profile := t.TempDir()
+	path := filepath.Join(profile, "hooks.json")
+	const original = `{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"/old/bin/memlane-hook codex Stop; echo keep"}]}]}}`
+	writeConfig(t, path, original)
+
+	result, err := UninstallHostConfig(InstallOptions{Host: HostCodex, ProfileDir: profile, Apply: true})
+	if err != nil || !slices.Equal(result.RetainedHooks, []RetainedHook{{Path: path, Event: Stop}}) {
+		t.Fatalf("retained hooks: %+v, %v", result.RetainedHooks, err)
+	}
+	if got := readConfig(t, path); got != original {
+		t.Fatalf("uninstall changed the retained hook: %s", got)
+	}
+}
+
+func TestAntigravityMovesFlatManagedHooksIntoNamedGroup(t *testing.T) {
+	profile := t.TempDir()
+	path := filepath.Join(profile, "hooks.json")
+	writeConfig(t, path, `{
+		"Stop":[
+			{"type":"command","command":"/old/memlane-hook Stop"},
+			{"type":"command","command":"echo keep flat"}
+		],
+		"hooks":{"Stop":[{"type":"command","command":"/old/memlane-hook antigravity Stop"}]},
+		"memlane":{"Stop":[{"type":"command","command":"echo keep named"}]}
+	}`)
+	opts := InstallOptions{Host: HostAntigravity, ProfileDir: profile, BinaryPath: "/bin/memlane",
+		GatewayURL: "http://localhost:18174", KeyFile: "/tmp/k", Apply: true}
+	if _, err := InstallHostConfig(opts); err != nil {
+		t.Fatal(err)
+	}
+	installed := readConfig(t, path)
+	if strings.Contains(installed, "/old/memlane-hook") || !strings.Contains(installed, "hook antigravity Stop") {
+		t.Fatalf("flat/wrapped managed hook left behind: %s", installed)
+	}
+	if _, err := UninstallHostConfig(opts); err != nil {
+		t.Fatal(err)
+	}
+	doc, err := agents.ParseJSONC([]byte(readConfig(t, path)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := object{
+		Stop:      []any{object{"type": "command", "command": "echo keep flat"}},
+		"memlane": object{Stop: []any{object{"type": "command", "command": "echo keep named"}}},
+	}
+	if !reflect.DeepEqual(doc, want) {
+		t.Fatalf("uninstall changed user handlers: %+v", doc)
+	}
+}

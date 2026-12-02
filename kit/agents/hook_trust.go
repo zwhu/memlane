@@ -79,24 +79,7 @@ func HookTrustConfigFiles(hostKind, profileDir string) (hookPaths []string, toml
 // IsManagedHookCommand reports whether a hook command string belongs to a
 // Memlane-managed hook entry.
 func IsManagedHookCommand(command string) bool {
-	if strings.Contains(command, "memlane-hook") {
-		return true
-	}
-	lower := strings.ToLower(command)
-	if strings.Contains(lower, "memlane hook") {
-		return true
-	}
-	if strings.Contains(lower, " hook ") &&
-		strings.Contains(lower, "--gateway-url ") &&
-		strings.Contains(lower, "--key-file ") {
-		return true
-	}
-	for _, marker := range []string{"/memlane-cognee/", "/memlane_cognee/", "/memlane-memory/"} {
-		if strings.Contains(lower, marker) {
-			return true
-		}
-	}
-	return false
+	return ClassifyHookCommand(command, false, HookCommandContext{}) != HookCommandOther
 }
 
 // HasManagedHostHooks reports whether any hook configuration file for the
@@ -108,7 +91,7 @@ func HasManagedHostHooks(hostKind, profileDir string, hookPaths []string) bool {
 	if len(hookPaths) == 0 {
 		hookPaths, _ = HookTrustConfigFiles(hostKind, profileDir)
 	}
-	_, managedEntries, _ := collectManagedHookIndex(hookPaths)
+	_, managedEntries, _ := collectManagedHookIndex(hostKind, hookPaths)
 	return len(managedEntries) > 0
 }
 
@@ -130,7 +113,7 @@ func ProbeHostHookTrust(ctx context.Context, hostKind, executable, profileDir st
 		hookPaths = defaultHooks
 	}
 
-	allowedPaths, managedEntries, managedCommands := collectManagedHookIndex(hookPaths)
+	allowedPaths, managedEntries, managedCommands := collectManagedHookIndex(hostKind, hookPaths)
 
 	if strings.TrimSpace(executable) != "" && isHostExecutable(executable) {
 		if report, ok := probeHostHookTrustAppServer(ctx, hostKind, executable, profileDir, allowedPaths, managedCommands); ok {
@@ -167,9 +150,11 @@ func canonicalHookPath(p string) string {
 	return cleaned
 }
 
-func collectManagedHookIndex(hookPaths []string) (map[string]bool, []managedHookFileEntry, map[string]bool) {
+type hookEventCommand struct{ event, command string }
+
+func collectManagedHookIndex(hostKind string, hookPaths []string) (map[string]bool, []managedHookFileEntry, map[hookEventCommand]bool) {
 	allowed := make(map[string]bool, len(hookPaths)*2)
-	managedCommands := make(map[string]bool)
+	managedCommands := make(map[hookEventCommand]bool)
 	var entries []managedHookFileEntry
 
 	for _, rawPath := range hookPaths {
@@ -200,48 +185,34 @@ func collectManagedHookIndex(hookPaths []string) (map[string]bool, []managedHook
 			if !ok {
 				continue
 			}
+			eventName := DisplayHookEventName(event)
+			if !hookEventMatches(eventName, "") {
+				continue
+			}
+			ctx := HookCommandContext{HostKind: hostKind, Event: eventName}
+			add := func(obj map[string]any, groupIdx, handlerIdx int) {
+				if ClassifyHookEntry(obj, ctx) == HookCommandOther {
+					return
+				}
+				cmd := strings.TrimSpace(obj["command"].(string))
+				entries = append(entries, managedHookFileEntry{
+					sourcePath: cleaned,
+					event:      eventName,
+					groupIdx:   groupIdx,
+					handlerIdx: handlerIdx,
+					command:    cmd,
+				})
+				managedCommands[hookEventCommand{eventName, cmd}] = true
+			}
 			for groupIdx, row := range rows {
-				obj, ok := row.(map[string]any)
-				if !ok {
-					continue
-				}
-				groupManaged := obj["_memlane_managed"] == "memlane-hook"
-				if nested, hasNested := obj["hooks"].([]any); hasNested {
+				obj, _ := row.(map[string]any)
+				if nested, ok := obj["hooks"].([]any); ok {
 					for handlerIdx, child := range nested {
-						childObj, ok := child.(map[string]any)
-						if !ok {
-							continue
-						}
-						cmd, _ := childObj["command"].(string)
-						cmdTrimmed := strings.TrimSpace(cmd)
-						if groupManaged || childObj["_memlane_managed"] == "memlane-hook" || IsManagedHookCommand(cmdTrimmed) {
-							entries = append(entries, managedHookFileEntry{
-								sourcePath: cleaned,
-								event:      event,
-								groupIdx:   groupIdx,
-								handlerIdx: handlerIdx,
-								command:    cmdTrimmed,
-							})
-							if cmdTrimmed != "" {
-								managedCommands[cmdTrimmed] = true
-							}
-						}
+						childObj, _ := child.(map[string]any)
+						add(childObj, groupIdx, handlerIdx)
 					}
-					continue
-				}
-				cmd, _ := obj["command"].(string)
-				cmdTrimmed := strings.TrimSpace(cmd)
-				if groupManaged || IsManagedHookCommand(cmdTrimmed) {
-					entries = append(entries, managedHookFileEntry{
-						sourcePath: cleaned,
-						event:      event,
-						groupIdx:   groupIdx,
-						handlerIdx: 0,
-						command:    cmdTrimmed,
-					})
-					if cmdTrimmed != "" {
-						managedCommands[cmdTrimmed] = true
-					}
+				} else {
+					add(obj, groupIdx, 0)
 				}
 			}
 		}
@@ -329,7 +300,7 @@ func probeHostHookTrustAppServer(
 	ctx context.Context,
 	hostKind, executable, profileDir string,
 	allowedPaths map[string]bool,
-	managedCommands map[string]bool,
+	managedCommands map[hookEventCommand]bool,
 ) (HostHookTrustReport, bool) {
 	probeCtx, cancel := context.WithTimeout(ctx, defaultHookTrustProbeTimeout)
 	defer cancel()
@@ -488,23 +459,23 @@ func probeHostHookTrustAppServer(
 		if sourcePath == "" {
 			sourcePath = strings.TrimSpace(item.SourcePathSnk)
 		}
-		if !matchesManagedRPCHook(cmdStr, sourcePath, allowedPaths, managedCommands) {
+		eventName := strings.TrimSpace(item.EventName)
+		if eventName == "" {
+			eventName = strings.TrimSpace(item.EventNameSnake)
+		}
+		eventName = DisplayHookEventName(eventName)
+
+		if !matchesManagedRPCHook(hostKind, eventName, item.Command, sourcePath, allowedPaths, managedCommands) {
 			continue
 		}
 		dedupKey := item.Key
 		if dedupKey == "" {
-			dedupKey = sourcePath + "|" + item.EventName + "|" + cmdStr
+			dedupKey = sourcePath + "|" + eventName + "|" + cmdStr
 		}
 		if seenKeys[dedupKey] {
 			continue
 		}
 		seenKeys[dedupKey] = true
-
-		eventName := strings.TrimSpace(item.EventName)
-		if eventName == "" {
-			eventName = strings.TrimSpace(item.EventNameSnake)
-		}
-		eventName = displayHookEventName(eventName)
 
 		trustStatus := strings.ToLower(strings.TrimSpace(item.TrustStatus))
 		if trustStatus == "" {
@@ -527,7 +498,10 @@ func probeHostHookTrustAppServer(
 	return report, true
 }
 
-func matchesManagedRPCHook(command, sourcePath string, allowedPaths, managedCommands map[string]bool) bool {
+func matchesManagedRPCHook(hostKind, event, command, sourcePath string, allowedPaths map[string]bool, managedCommands map[hookEventCommand]bool) bool {
+	if !hookEventMatches(event, "") {
+		return false
+	}
 	if sourcePath != "" && len(allowedPaths) > 0 {
 		cleaned := filepath.Clean(sourcePath)
 		canon := canonicalHookPath(sourcePath)
@@ -535,7 +509,10 @@ func matchesManagedRPCHook(command, sourcePath string, allowedPaths, managedComm
 			return false
 		}
 	}
-	return IsManagedHookCommand(command) || managedCommands[command]
+	ctx := HookCommandContext{HostKind: hostKind, Event: event}
+	// A four-word native command needs the marker recorded in hooks.json.
+	hasMarker := managedCommands[hookEventCommand{event, strings.TrimSpace(command)}]
+	return ClassifyHookCommand(command, hasMarker, ctx) != HookCommandOther
 }
 
 func recordHookTrustEntry(report *HostHookTrustReport, entry HostHookTrustEntry) {
@@ -635,7 +612,7 @@ func probeHostHookTrustTOML(
 		if !ok {
 			stateObj, ok = stateByKey[rawKey]
 		}
-		displayEvent := displayHookEventName(entry.event)
+		displayEvent := DisplayHookEventName(entry.event)
 		if !ok {
 			recordHookTrustEntry(&report, HostHookTrustEntry{
 				Key:         canonKey,
@@ -710,7 +687,8 @@ func snakeHookEventName(event string) string {
 	return b.String()
 }
 
-func displayHookEventName(event string) string {
+// DisplayHookEventName normalizes host event spellings to their display names.
+func DisplayHookEventName(event string) string {
 	switch snakeHookEventName(event) {
 	case "session_start":
 		return "SessionStart"

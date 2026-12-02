@@ -325,79 +325,45 @@ func isReceiptStaleAfterHookConfig(kind string, hookStatus managedHookStatus, st
 	return hookStatus.configModAt-stats.lastSavedAt > hookConfigStaleReceiptGrace.Seconds()
 }
 
-func isSupportedTraeIDEHookEvent(event string) bool {
-	switch event {
-	case "SessionStart", "UserPromptSubmit", "PostToolUse", "Stop":
-		return true
+func supportedHookEvent(hostKind, event string) bool {
+	switch hostKind {
+	case agents.HostTraeIDE:
+		return event == hooks.SessionStart || event == hooks.UserPromptSubmit || event == hooks.PostToolUse || event == hooks.Stop
+	case agents.HostAntigravity:
+		return event == hooks.SessionStart || event == hooks.PreInvocation || event == hooks.PostToolUse || event == hooks.Stop
 	default:
-		return false
+		return true
 	}
 }
 
-func isLegacyTraeIDECommand(command string) bool {
-	return strings.Contains(command, "trae_ide_hook.py")
-}
-
-func isLegacyManagedHookCommand(command string) bool {
-	for _, name := range []string{"memlane-cognee", "memlane_cognee", "memlane-memory"} {
-		if strings.Contains(command, "/"+name+"/") {
-			return true
-		}
-	}
-	return false
-}
-
-func isManagedHookEntry(entry any, hostKind string) (managed bool, needsRepair bool) {
-	obj, ok := entry.(map[string]any)
-	if !ok {
-		return false, false
-	}
-	if obj["_memlane_managed"] == "memlane-hook" {
-		managed = true
-	}
-	if cmd, ok := obj["command"].(string); ok {
-		if strings.Contains(cmd, "memlane-hook") ||
-			(strings.Contains(cmd, " hook ") && strings.Contains(cmd, "--gateway-url ") && strings.Contains(cmd, "--key-file ")) {
-			managed = true
-		}
-		if hostKind == agents.HostTraeIDE && isLegacyTraeIDECommand(cmd) {
-			managed = true
-			needsRepair = true
-		}
-		if hostKind == agents.HostTraeX && isLegacyManagedHookCommand(cmd) {
-			managed = true
-			needsRepair = true
-		}
-	}
-	if nested, ok := obj["hooks"].([]any); ok {
-		for _, child := range nested {
-			m, nr := isManagedHookEntry(child, hostKind)
-			managed = managed || m
-			needsRepair = needsRepair || nr
-		}
-	}
-	return managed, needsRepair
-}
-
-func scanHookEventGroups(groups map[string]any, hostKind string) (installed bool, needsRepair bool) {
+func scanHookEventGroups(groups map[string]any, hostKind, name string, legacyLayout bool) (installed bool, needsRepair bool) {
 	for event, raw := range groups {
 		rows, ok := raw.([]any)
 		if !ok {
 			continue
 		}
-		eventManaged := false
-		for _, row := range rows {
-			m, nr := isManagedHookEntry(row, hostKind)
-			if m {
-				eventManaged = true
+		event = agents.DisplayHookEventName(event)
+		if event == "" {
+			continue
+		}
+		ctx := agents.HookCommandContext{HostKind: hostKind, Event: event, GroupName: name}
+		inspect := func(row map[string]any) {
+			kind := agents.ClassifyHookEntry(row, ctx)
+			if kind != agents.HookCommandOther {
 				installed = true
-			}
-			if nr {
-				needsRepair = true
+				needsRepair = needsRepair || kind == agents.HookCommandManagedLegacy || legacyLayout || !supportedHookEvent(hostKind, event)
 			}
 		}
-		if eventManaged && hostKind == agents.HostTraeIDE && !isSupportedTraeIDEHookEvent(event) {
-			needsRepair = true
+		for _, row := range rows {
+			obj, _ := row.(map[string]any)
+			if nested, ok := obj["hooks"].([]any); ok {
+				for _, child := range nested {
+					entry, _ := child.(map[string]any)
+					inspect(entry)
+				}
+			} else {
+				inspect(obj)
+			}
 		}
 	}
 	return installed, needsRepair
@@ -409,36 +375,31 @@ func scanHooksFile(path, kind string) (installed bool, needsRepair bool) {
 		return false, false
 	}
 	doc, err := agents.ParseJSONC(raw)
-	if err != nil || doc == nil {
+	if err != nil {
 		return false, false
 	}
-	if kind == agents.HostAntigravity {
-		if memlaneGroup, ok := doc["memlane"].(map[string]any); ok {
-			if inst, _ := scanHookEventGroups(memlaneGroup, kind); inst {
-				return true, false
-			}
+	wrapper, wrapped := doc["hooks"].(map[string]any)
+	if kind != agents.HostAntigravity {
+		if wrapped {
+			v := doc["version"]
+			legacyLayout := kind == agents.HostTraeIDE && v != float64(1) && v != json.Number("1")
+			return scanHookEventGroups(wrapper, kind, "", legacyLayout)
+		}
+		return scanHookEventGroups(doc, kind, "", kind == agents.HostTraeIDE)
+	}
+
+	merge := func(groups map[string]any, name string, legacyLayout bool) {
+		inst, repair := scanHookEventGroups(groups, kind, name, legacyLayout)
+		installed = installed || inst
+		needsRepair = needsRepair || repair
+	}
+	merge(doc, "", true)
+	for name, value := range doc {
+		if group, ok := value.(map[string]any); ok {
+			merge(group, name, name != "memlane")
 		}
 	}
-	if wrapper, ok := doc["hooks"].(map[string]any); ok {
-		inst, repair := scanHookEventGroups(wrapper, kind)
-		if inst {
-			if kind == agents.HostTraeIDE {
-				if v, hasVersion := doc["version"]; !hasVersion || (v != float64(1) && v != json.Number("1")) {
-					repair = true
-				}
-			}
-			return true, repair
-		}
-		return false, false
-	}
-	inst, repair := scanHookEventGroups(doc, kind)
-	if inst {
-		if kind == agents.HostTraeIDE {
-			repair = true
-		}
-		return true, repair
-	}
-	return false, false
+	return installed, needsRepair
 }
 
 func inspectManagedHookStatus(kind, profileDir string) managedHookStatus {

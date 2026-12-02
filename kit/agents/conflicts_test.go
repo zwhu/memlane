@@ -250,7 +250,8 @@ func TestAntigravityEmptyConfigsNamedHooksAndDisabledPlugins(t *testing.T) {
     "PreInvocation": [{"type": "command", "command": "cognee-hook"}]
   },
   "third-party-cognee": {
-    "PreInvocation": [{"type": "command", "command": "./run.sh"}]
+    "PreInvocation": [{"type": "command", "command": "./run.sh"}],
+    "Stop": [{"type": "command", "command": "./stop.sh"}]
   },
   "mixed-tools": {
     "Stop": [{"type": "command", "command": "echo keep"}],
@@ -549,5 +550,84 @@ func TestSafeConfigPaths(t *testing.T) {
 	}
 	if _, err := SafeReadFile(filepath.Dir(real), 64); err == nil {
 		t.Fatal("directory accepted")
+	}
+}
+
+func TestMemlaneConflictScanCountsCommandsAndDisablesOnlyConflicts(t *testing.T) {
+	const ideLegacy = "python3 -B /old/managed-marketplaces/trae_ide-0123456789abcdef01234567/0123456789abcdef0123/plugins/cognee/scripts/trae_ide_hook.py Stop"
+	for _, tc := range []struct {
+		kind, commandHost, config, group, legacy string
+	}{
+		{HostCodex, HostCodex, "hooks.json", "hooks", "/old/memlane-cognee/hook.py Stop"},
+		{HostTraeX, HostTraeX, "cli/hooks.json", "hooks", "/old/memlane-memory/scripts/traex_hook.py Stop"},
+		{HostTraeIDE, "trae-ide", "hooks.json", "hooks", ideLegacy},
+		{HostAntigravity, HostAntigravity, "hooks.json", "memlane", "/old/memlane-hook antigravity Stop"},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			profile := t.TempDir()
+			path := filepath.Join(profile, tc.config)
+			policy := ConflictPolicy{
+				ManagedMarkers:   []string{"memlane", "memlane-cognee", "memlane_cognee", "managed-marketplaces/trae_ide-"},
+				ConflictKeywords: []string{"cognee"},
+				BackupDir:        t.TempDir(),
+			}
+			host := DetectedHost{Kind: tc.kind, ProfileDir: profile}
+			current := "/bin/memlane hook " + tc.commandHost + " Stop --gateway-url http://localhost:18174 --key-file /tmp/k"
+			similar := strings.Replace(current, "/bin/memlane", "/other/binary", 1)
+			extra := ""
+			if tc.kind == HostAntigravity {
+				extra = `,"memlane-cognee":{"Stop":[{"type":"command","command":"./scripts/run-agy-hook"}]}`
+			}
+			const users = `
+				{"type":"command","command":"echo \"memlane hook\""},
+				{"type":"command","command":"echo \"memlane-cognee\""},
+				{"type":"command","command":"./memlane_cognee/custom.sh"},
+				{"type":"command","command":"/usr/local/bin/my-tool --memlane-hook"},
+				{"type":"command","command":"/opt/memlane-cognee/custom-review Stop"},
+				{"type":"command","command":"cognee", "disabled":true},
+				{"type":"command","command":%q}`
+			const disabled = `{"disabled":true,"hooks":[{"type":"command","command":"cognee-audit"}]},
+				{"disabled":true,"hooks":[]}`
+			putFile(t, path, fmt.Sprintf(`{%q:{"Stop":[
+				{"_memlane_managed":"memlane-hook","hooks":[`+users+`,
+					{"type":"command","command":%q},
+					{"type":"command","command":"external-cognee-hook"},
+					{"type":"command","command":"echo \"memlane-cognee\" && external-cognee"},
+					{"type":"command","command":"cognee-audit"},
+					{"type":"command","command":"cognee"}
+				]},
+				{"disabled":true,"hooks":[{"type":"command","command":%q}]},
+				`+disabled+`
+			]}%s}`, tc.group, similar, current, tc.legacy, extra), 0o600)
+			wantManaged := 2
+			if extra != "" {
+				wantManaged++
+			}
+			report, err := ScanHostConflicts(host, policy)
+			if err != nil || !report.Blocked || len(report.ThirdPartyConflicts) != 4 ||
+				len(report.ManagedLegacy) != wantManaged || report.UnrelatedCount != 8 {
+				t.Fatalf("unexpected mixed report: %+v, %v", report, err)
+			}
+			records, err := DisableThirdPartyConflicts(report, policy, true)
+			if err != nil || len(records) != 4 {
+				t.Fatalf("disable conflicts: %+v, %v", records, err)
+			}
+			after, err := os.ReadFile(path)
+			if err != nil || !strings.Contains(string(after), current) || !strings.Contains(string(after), tc.legacy) ||
+				!strings.Contains(string(after), similar) || strings.Contains(string(after), "external-cognee") ||
+				!strings.Contains(string(after), `echo \"memlane-cognee\"`) ||
+				!strings.Contains(string(after), "./memlane_cognee/custom.sh") ||
+				strings.Count(string(after), "cognee-audit") != 1 || strings.Count(string(after), `"cognee"`) != 1 {
+				t.Fatalf("surgical disable changed neighbors: %s, %v", after, err)
+			}
+			putFile(t, path, fmt.Sprintf(`{%q:{"Stop":[
+				{"_memlane_managed":"memlane-hook","hooks":[`+users+`]},`+disabled+`
+			]}}`, tc.group, similar), 0o600)
+			report, err = ScanHostConflicts(host, policy)
+			if err != nil || report.Blocked || len(report.ManagedLegacy) != 0 ||
+				len(report.ThirdPartyConflicts) != 0 || report.UnrelatedCount != 8 {
+				t.Fatalf("unexpected user-only report: %+v, %v", report, err)
+			}
+		})
 	}
 }

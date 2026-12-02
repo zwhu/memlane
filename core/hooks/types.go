@@ -4,7 +4,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -62,16 +61,7 @@ type HTTPError int
 func (e HTTPError) Error() string { return "gateway returned HTTP " + strconv.Itoa(int(e)) }
 
 func ValidateGatewayURL(raw string) error {
-	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "http" || u.User != nil || u.RawQuery != "" || u.ForceQuery ||
-		strings.Contains(raw, "#") || (u.Path != "" && u.Path != "/") || u.RawPath != "" {
-		return ErrInvalidGateway
-	}
-	if host := u.Hostname(); host != "localhost" && host != "127.0.0.1" {
-		return ErrInvalidGateway
-	}
-	port, err := strconv.ParseUint(u.Port(), 10, 16)
-	if err != nil || port == 0 {
+	if !agents.ValidLoopbackHTTPURL(raw) {
 		return ErrInvalidGateway
 	}
 	return nil

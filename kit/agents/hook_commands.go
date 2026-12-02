@@ -1,0 +1,174 @@
+package agents
+
+import (
+	"net/url"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+)
+
+type HookCommandKind int
+
+const (
+	HookCommandOther HookCommandKind = iota
+	HookCommandManagedCurrent
+	HookCommandManagedLegacy
+)
+
+type HookCommandContext struct {
+	HostKind, Event, GroupName, BinaryPath string
+}
+
+// The installer uses literal shell words, including adjacent quoted parts
+// such as '/path'"'"'s directory/Memlane'. Unquoted shell operators and
+// expansions are outside this grammar.
+const hookWord = `(?:[-a-zA-Z0-9_./:@%+=,]+|'[^']*'|"[^"$` + "`" + `\\]*")+`
+
+var literalHookCommand = regexp.MustCompile(`^` + hookWord + `(?:[ \t]+` + hookWord + `)*$`)
+var literalHookPart = regexp.MustCompile(`[-a-zA-Z0-9_./:@%+=,]+|'[^']*'|"[^"$` + "`" + `\\]*"|[ \t]+`)
+var legacyIDEScript = regexp.MustCompile(`/managed-marketplaces/trae_ide-[a-f0-9]{24}/[a-f0-9]{20}/plugins/cognee/scripts/trae_ide_hook\.py$`)
+var pythonExecutable = regexp.MustCompile(`^python(?:3(?:\.[0-9]+)?)?$`)
+var legacyHookNames = []string{"memlane-cognee", "memlane_cognee", "memlane-memory"}
+
+func literalHookWords(command string) []string {
+	if strings.ContainsAny(command, "\r\n\x00") {
+		return nil
+	}
+	command = strings.Trim(command, " \t")
+	if !literalHookCommand.MatchString(command) {
+		return nil
+	}
+	var words []string
+	var word strings.Builder
+	for _, part := range literalHookPart.FindAllString(command, -1) {
+		switch part[0] {
+		case ' ', '\t':
+			words = append(words, word.String())
+			word.Reset()
+		case '\'', '"':
+			word.WriteString(part[1 : len(part)-1])
+		default:
+			word.WriteString(part)
+		}
+	}
+	return append(words, word.String())
+}
+
+// ValidLoopbackHTTPURL reports whether a hook can use this local gateway URL.
+func ValidLoopbackHTTPURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "http" || u.User != nil || u.RawQuery != "" || u.ForceQuery ||
+		strings.Contains(raw, "#") || (u.Path != "" && u.Path != "/") || u.RawPath != "" {
+		return false
+	}
+	host, port := u.Hostname(), u.Port()
+	if (host != "localhost" && host != "127.0.0.1") || u.Host != host+":"+port {
+		return false
+	}
+	n, err := strconv.ParseUint(port, 10, 16)
+	return err == nil && n != 0
+}
+
+func hookConnectionArgs(words []string) bool {
+	return len(words) == 4 && words[0] == "--gateway-url" && ValidLoopbackHTTPURL(words[1]) &&
+		words[2] == "--key-file" && filepath.IsAbs(words[3])
+}
+
+func hookHostMatches(host, want string) bool {
+	host = strings.ReplaceAll(strings.ToLower(host), "_", "-")
+	if want != "" && host != strings.ReplaceAll(strings.ToLower(want), "_", "-") {
+		return false
+	}
+	switch host {
+	case HostCodex, HostTraeX, "trae-ide", HostAntigravity:
+		return true
+	default:
+		return false
+	}
+}
+
+func hookEventMatches(event, want string) bool {
+	event = DisplayHookEventName(event)
+	if want != "" && event != DisplayHookEventName(want) {
+		return false
+	}
+	switch event {
+	case "SessionStart", "UserPromptSubmit", "PreInvocation", "PostToolUse", "PostToolUseFailure", "Stop", "PreCompact", "SessionEnd":
+		return true
+	default:
+		return false
+	}
+}
+
+// ClassifyHookCommand matches known Memlane command forms without executing them.
+func ClassifyHookCommand(command string, hasManagedMarker bool, ctx HookCommandContext) HookCommandKind {
+	words := literalHookWords(command)
+	if len(words) == 0 {
+		return HookCommandOther
+	}
+	program := words[0]
+	base := filepath.Base(program)
+	absolute := filepath.IsAbs(program)
+	if absolute && (strings.EqualFold(base, "memlane") || program == ctx.BinaryPath) {
+		if len(words) >= 4 && words[1] == "hook" && hookHostMatches(words[2], ctx.HostKind) &&
+			hookEventMatches(words[3], ctx.Event) {
+			switch {
+			case hookConnectionArgs(words[4:]):
+				return HookCommandManagedCurrent
+			case len(words) == 4 && hasManagedMarker:
+				return HookCommandManagedLegacy
+			}
+		}
+	}
+	if absolute && strings.EqualFold(base, "memlane-hook") {
+		if len(words) == 2 && hookEventMatches(words[1], ctx.Event) ||
+			len(words) >= 3 && hookHostMatches(words[1], ctx.HostKind) && hookEventMatches(words[2], ctx.Event) &&
+				(len(words) == 3 || hookConnectionArgs(words[3:])) {
+			return HookCommandManagedLegacy
+		}
+	}
+	if len(words) == 1 && program == "./scripts/run-agy-hook" &&
+		hookHostMatches(HostAntigravity, ctx.HostKind) && slices.Contains(legacyHookNames, ctx.GroupName) &&
+		(ctx.Event == "" || hookEventMatches(ctx.Event, "")) {
+		return HookCommandManagedLegacy
+	}
+	if hookHostMatches(HostTraeIDE, ctx.HostKind) && pythonExecutable.MatchString(base) {
+		args := words[1:]
+		if len(args) == 3 && args[0] == "-B" {
+			args = args[1:]
+		}
+		if len(args) == 2 && filepath.IsAbs(args[0]) && legacyIDEScript.MatchString(args[0]) &&
+			hookEventMatches(args[1], ctx.Event) {
+			return HookCommandManagedLegacy
+		}
+	}
+	if len(words) == 2 && absolute && hookEventMatches(words[1], ctx.Event) {
+		dir := filepath.Dir(program)
+		if filepath.Base(dir) == "scripts" {
+			dir = filepath.Dir(dir)
+		}
+		if slices.Contains(legacyHookNames, filepath.Base(dir)) {
+			switch base {
+			case "hook.py", "legacy-hook":
+				if hookHostMatches(HostCodex, ctx.HostKind) {
+					return HookCommandManagedLegacy
+				}
+			case "traex_hook.py":
+				if hookHostMatches(HostTraeX, ctx.HostKind) {
+					return HookCommandManagedLegacy
+				}
+			}
+		}
+	}
+	return HookCommandOther
+}
+
+func ClassifyHookEntry(entry map[string]any, ctx HookCommandContext) HookCommandKind {
+	if entry["type"] != "command" {
+		return HookCommandOther
+	}
+	command, _ := entry["command"].(string)
+	return ClassifyHookCommand(command, entry["_memlane_managed"] == "memlane-hook", ctx)
+}

@@ -9,6 +9,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+
+	"github.com/zwhu/memlane/kit/agents"
 )
 
 // RetainedHook locates a Hook that resembles a Memlane command but could not be matched.
@@ -63,6 +65,26 @@ func (e hookEdit) antigravity(doc object, remove bool) error {
 		}
 		if changed && len(wrapper) == 0 {
 			delete(doc, "hooks")
+		}
+	}
+
+	// Older configs put event arrays alongside the named groups.
+	flat := object{}
+	for _, event := range hookEvents {
+		if rows, ok := doc[event].([]any); ok {
+			flat[event] = rows
+		}
+	}
+	flatEvents := slices.Collect(maps.Keys(flat))
+	if changed, err := e.events(flat, "", nil); err != nil {
+		return err
+	} else if changed {
+		for _, event := range flatEvents {
+			if rows, exists := flat[event]; exists {
+				doc[event] = rows
+			} else {
+				delete(doc, event)
+			}
 		}
 	}
 
@@ -200,59 +222,13 @@ func (e hookEdit) newRow(event string, command object) object {
 
 func shellWord(value string) string { return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'" }
 
-// Match only literal shell words. This accepts our installer’s quoting and
-// simple historical paths without treating shell expansions as arguments.
-const hookWord = `(?:[-a-zA-Z0-9_./:@%+=,]+|'[^']*'|"[^"$` + "`" + `\\]*")+`
-
-var literalHookCommand = regexp.MustCompile(`^` + hookWord + `(?:[ \t]+` + hookWord + `)*$`)
 var legacyIDEScript = regexp.MustCompile(`/managed-marketplaces/trae_ide-[a-f0-9]{24}/[a-f0-9]{20}/plugins/cognee/scripts/trae_ide_hook\.py$`)
 var pythonExecutable = regexp.MustCompile(`^python(?:3(?:\.[0-9]+)?)?$`)
 
 func (e hookEdit) managed(row object, event, name string) bool {
-	command := stringField(row, "command")
-	if row["type"] != "command" || !literalHookCommand.MatchString(command) {
-		return false
-	}
-	args := shellTokens(command)
-	program := args[0].text
-	memlane := filepath.IsAbs(program) &&
-		(strings.EqualFold(filepath.Base(program), "memlane") || program == e.opts.BinaryPath)
-	if len(args) >= 4 && args[1].text == "hook" && args[2].text == e.host && args[3].text == event {
-		if len(args) == 4 {
-			return memlane && row["_memlane_managed"] == marker
-		}
-		return memlane &&
-			len(args) == 8 && args[4].text == "--gateway-url" && ValidateGatewayURL(args[5].text) == nil &&
-			args[6].text == "--key-file" && filepath.IsAbs(args[7].text)
-	}
-	if e.host == HostAntigravity && slices.Contains(legacyNames, name) {
-		return len(args) == 1 && program == "./scripts/run-agy-hook"
-	}
-	if e.host == HostTraeIDE && pythonExecutable.MatchString(filepath.Base(program)) {
-		if len(args) == 4 && args[1].text == "-B" {
-			args = args[1:]
-		}
-		return len(args) == 3 && args[2].text == event && filepath.IsAbs(args[1].text) &&
-			legacyIDEScript.MatchString(args[1].text)
-	}
-	if len(args) != 2 || args[1].text != event || !filepath.IsAbs(program) {
-		return false
-	}
-	dir := filepath.Dir(program)
-	if filepath.Base(dir) == "scripts" {
-		dir = filepath.Dir(dir)
-	}
-	if !slices.Contains(legacyNames, filepath.Base(dir)) {
-		return false
-	}
-	switch e.host {
-	case HostCodex:
-		return filepath.Base(program) == "hook.py" || filepath.Base(program) == "legacy-hook"
-	case HostTraeX:
-		return filepath.Base(program) == "traex_hook.py"
-	default:
-		return false
-	}
+	return agents.ClassifyHookEntry(row, agents.HookCommandContext{
+		HostKind: e.host, Event: event, GroupName: name, BinaryPath: e.opts.BinaryPath,
+	}) != agents.HookCommandOther
 }
 
 func (e hookEdit) suspect(row object) bool {
@@ -266,6 +242,9 @@ func (e hookEdit) suspect(row object) bool {
 	program := tokens[0].text
 	if strings.EqualFold(filepath.Base(program), "memlane") {
 		return len(tokens) > 1 && tokens[1].text == "hook"
+	}
+	if strings.EqualFold(filepath.Base(program), "memlane-hook") {
+		return true
 	}
 	if pythonExecutable.MatchString(filepath.Base(program)) && len(tokens) > 1 {
 		script := tokens[1].text

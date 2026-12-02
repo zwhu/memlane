@@ -1550,7 +1550,8 @@ func TestOptionCHostConfiguration(t *testing.T) {
 			if len(preview.Artifacts.ReviewedSHA) != 64 || f.writes != 0 {
 				t.Fatal("dry-run did not return a digest or issued a write")
 			}
-			if kind == agents.HostTraeIDE && (preview.Artifacts.HookRepair == nil || preview.Artifacts.HookRepair.PreservedThirdPartyGroups != 1) {
+			// Both user commands survive, including the custom script inside the old namespace.
+			if kind == agents.HostTraeIDE && (preview.Artifacts.HookRepair == nil || preview.Artifacts.HookRepair.PreservedThirdPartyGroups != 2) {
 				t.Fatal("repair did not account for the user hook")
 			}
 			keyDir := filepath.Join(f.store, "agent-keys")

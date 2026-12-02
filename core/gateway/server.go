@@ -204,7 +204,7 @@ func NewServer(cfg Config) (*Server, error) {
 	cfg.DiscoveryOptions.AppDirs = slices.Clone(cfg.DiscoveryOptions.AppDirs)
 	cfg.DiscoveryOptions.RuntimeOverrides = maps.Clone(cfg.DiscoveryOptions.RuntimeOverrides)
 	policy := agents.ConflictPolicy{
-		ManagedMarkers:   []string{"memlane-cognee", "memlane_cognee", "memlane-memory", "memlane"},
+		ManagedMarkers:   []string{"memlane-cognee", "memlane_cognee", "memlane-memory", "memlane hook", "memlane", "managed-marketplaces/trae_ide-"},
 		ConflictKeywords: []string{"cognee"},
 	}
 	if cfg.ConflictPolicy != nil {

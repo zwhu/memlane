@@ -10,9 +10,13 @@
 
 - [x] **日常库已迁入 `~/.memlane/library`。** 开发与桌面配置共用原库，旧路径仍可读。已验证旧正文、历史问答、项目权限、真实 Pi 新写入、重启读回及跨会话召回。[迁移与回滚](../engineering/database-location-todo.md)
 
+## 原生记忆引擎
+
+- [x] **纯 Go 原生引擎已完成去 Cognee 能力对齐。** 已实现 CodeSearch 与 ToolGraph，Schema v3 提供图向量索引和 `graph_fts`。召回支持多词扩召回和主查询加权 RRF 融合。[代码索引](../../core/engine/native/code_index.go) · [工具图谱](../../core/engine/native/tool_graph.go) · [图向量与全文索引](../../core/engine/native/graph_vec.go) · [搜索](../../core/engine/native/search.go) · [召回融合](../../core/gateway/recall/recall.go)
+
 ## P1 · 近期缺陷与体验
 
-- [ ] **让 Hook 诊断只统计 Memlane 的命令。** 安装与卸载已逐条匹配。设置页、信任诊断和安装前扫描仍可能把同组或参数相似的用户命令算作 Memlane。用混合组核对这三处的识别结果，特别是卸载后只剩用户命令的情况。[设置页状态](../../core/gateway/agents.go) · [信任诊断](../../kit/agents/hook_trust.go) · [安装前扫描](../../kit/agents/conflicts.go)
+- [x] **让 Hook 诊断只统计 Memlane 的命令。** 安装、卸载、设置页、信任诊断和安装前扫描共用逐条命令分类。回归覆盖混合组、旧版修复提示和卸载后只剩用户命令的场景。[命令分类](../../kit/agents/hook_commands.go) · [设置页回归](../../core/gateway/agents_hook_trust_test.go) · [信任回归](../../kit/agents/hook_trust_test.go) · [冲突回归](../../kit/agents/conflicts_test.go) · [安装卸载回归](../../core/hooks/install_test.go)
 - [x] **项目记忆页首次进入已修复。** 筛选栏保持固定，首批列表只入场一次，已选正文可先于召回统计显示；热返回后项目已空会撤下旧正文。已在 macOS 浅、深色原生窗口验收。[动效契约](../design/motion-implementation.md) · [入口回归](../../app/project_memory_entry_test.go)
 
 ### 待补验收
@@ -39,7 +43,7 @@
 由早期公测发版规划沉淀的正式版必做增量：
 
 - [ ] **Apple Developer ID 签名与公证装订**。在浏览器下载的正式包上验证 Gatekeeper 首次打开体验。[安装验收边界](../engineering/beta-install-issues.md#验收边界)
-- [ ] **自维护只读国内静态镜像源**：将 Cognee 上游源码与官方插件原始归档（保持原归档字节与固定 SHA256）同步至自维护国内静态存储作为一级源，公益反代（`gh-proxy.org` / `gh-proxy.com`）降级为二级备选。
+- [ ] **自维护只读国内静态下载源**。为纯 Go 单二进制正式版发行包和更新清单提供国内只读静态下载源，保留发行包原始字节和固定 SHA256。
 - [ ] **用户确认后在应用内安装更新**。现有设置已支持手动检查和跳到下载页。正式版尚需在确认安装后协调签名校验、停服与运行包替换。[更新机制调研](../research/macos-updater-20261119.md)
 - [ ] **图形化卸载与依赖资源清理**：在早期 CLI 安全卸载能力（原 `scripts/uninstall.py`）基础上补齐 GUI 卸载入口——执行前展示独占/共享/用户原有资源清单与预计释放空间，允许保留记忆库与配置，按所有权备份清理宿主接入项并严禁删除运行中或其他应用仍引用的资源（防复发规则见 [运行包误清理复盘](../engineering/runtime-package-cleanup-incident-20261111.md)）。
 - [ ] **逐步开放其余编码宿主**：按真机闭环验收进度恢复开放 Claude Code、Cursor 与 OpenCode。
@@ -48,10 +52,10 @@
 
 ## P4 · 中远期方向
 
-### 本机 Docker、远程 Cognee 与跨主机记忆管理
+### 本机容器化、远程原生引擎与跨主机记忆管理
 
 - **来源**：2026-11-07、2026-11-17 提出，2026-11-25 完成架构调研。
-- [ ] 评估并落地本机 Docker 与远程 Cognee 部署，以及桌面端管理其他主机记忆的能力（见 [Docker 部署架构调研](../research/docker-deployment-architecture-20261125.md)）。
+- [ ] 评估纯 Go 原生引擎的本机容器化与远程部署，以及桌面端管理其他主机记忆的能力。
 - **边界**：坚持单人定位、不做多租户；远程管理不自动包含主机间数据同步、合并或本地/远程库自动合并；当前不提前引入多主机数据模型或远程端口。
 
 ### 大量 Agent 统一驱动适配与多客户端能力识别

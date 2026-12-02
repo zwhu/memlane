@@ -9,12 +9,14 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/gateway"
+	"github.com/zwhu/memlane/core/hooks"
 	"github.com/zwhu/memlane/kit/agents"
 )
 
@@ -594,5 +596,210 @@ done
 	}
 	if calls := countCalls(); calls != 3 {
 		t.Fatalf("evaluated result should be cached, got %d calls want 3", calls)
+	}
+}
+
+func TestConnectionsHookOwnershipThroughInstallAndUninstall(t *testing.T) {
+	store := openHookConnectionStore(t)
+	eng := newContractMockEngine()
+	for _, host := range []string{agents.HostCodex, agents.HostTraeX, agents.HostTraeIDE, agents.HostAntigravity} {
+		t.Run(host, func(t *testing.T) {
+			row, profile := hookConnectionHarness(t, host, store, eng)
+			active := filepath.Join(profile, "hooks.json")
+			if host == agents.HostTraeX {
+				active = filepath.Join(profile, "cli", "hooks.json")
+			}
+			layout := "hooks"
+			if host == agents.HostAntigravity {
+				layout = "memlane"
+			}
+			version := ""
+			if host == agents.HostTraeIDE {
+				version = `"version":1,`
+			}
+			userOnly := fmt.Sprintf(`{%s%q:{"Stop":[
+				{"_memlane_managed":"memlane-hook","hooks":[
+					{"type":"command","command":"echo \"memlane hook\""},
+					{"type":"command","command":"/usr/local/bin/my-tool --memlane-hook"},
+					{"type":"command","command":"/other/binary hook %s Stop --gateway-url http://localhost:18174 --key-file /tmp/k","_memlane_managed":"memlane-hook"}
+				]}
+			]}}`, version, layout, hooks.CanonicalHost(host))
+			writeHookStatusConfig(t, active, userOnly)
+			if host == agents.HostTraeX {
+				writeHookStatusConfig(t, filepath.Join(profile, "hooks.json"), userOnly)
+			}
+			options := hooks.InstallOptions{Host: host, ProfileDir: profile, BinaryPath: "/bin/memlane",
+				KeyFile: "/tmp/k", GatewayURL: "http://localhost:18174", Apply: true}
+			hostConfig := agents.DetectedHost{Kind: host, ProfileDir: profile}
+			policy := agents.ConflictPolicy{ManagedMarkers: []string{"memlane"}, ConflictKeywords: []string{"cognee"}}
+			check := func(status string, wantManaged int) {
+				t.Helper()
+				assertHookConnection(t, row(), host, status, false)
+				if host == agents.HostCodex || host == agents.HostTraeX {
+					if got := agents.HasManagedHostHooks(host, profile, nil); got != (wantManaged > 0) {
+						t.Fatalf("trust identifies managed hooks = %v, want %d managed", got, wantManaged)
+					}
+				}
+				report, err := agents.ScanHostConflicts(hostConfig, policy)
+				managed, users := 0, 3
+				for _, finding := range report.ManagedLegacy {
+					if finding.Surface == "hook" {
+						managed++
+					}
+				}
+				if host == agents.HostTraeX {
+					users *= 2
+				}
+				if err != nil || report.Blocked || managed != wantManaged || report.UnrelatedCount != users {
+					t.Fatalf("hook conflict scan = %+v, %v, want %d managed hooks and %d user commands", report, err, wantManaged, users)
+				}
+			}
+			check("registered", 0)
+			if _, err := hooks.InstallHostConfig(options); err != nil {
+				t.Fatal(err)
+			}
+			wantManaged := 7
+			if host == agents.HostTraeIDE || host == agents.HostAntigravity {
+				wantManaged = 4
+			}
+			check("configured_pending_new_session", wantManaged)
+			if _, err := hooks.UninstallHostConfig(options); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := os.ReadFile(active)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The separate user-only group and its stale marker survive the round trip.
+			got, err := agents.ParseJSONC(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want, err := agents.ParseJSONC([]byte(userOnly))
+			if err != nil || !reflect.DeepEqual(got, want) {
+				t.Fatalf("user config changed: %s, error %v", raw, err)
+			}
+			check("registered", 0)
+		})
+	}
+}
+
+func TestConnectionsLegacyAndMisplacedManagedHooksNeedRepair(t *testing.T) {
+	const flags = " --gateway-url http://localhost:18174 --key-file /tmp/k"
+	const codexCurrent = "/bin/memlane hook codex Stop" + flags
+	const traexCurrent = "/bin/memlane hook traex Stop" + flags
+	const ideCurrent = "/bin/memlane hook trae_ide Stop" + flags
+	const agyStop = "/bin/memlane hook antigravity Stop" + flags
+	const ideLegacy = "python3 -B /old/managed-marketplaces/trae_ide-0123456789abcdef01234567/0123456789abcdef0123/plugins/cognee/scripts/trae_ide_hook.py Stop"
+	rows := func(event, command string) string {
+		return fmt.Sprintf(`{%q:[{"type":"command","command":%q}]}`, event, command)
+	}
+	wrap := func(group, events string) string {
+		return fmt.Sprintf(`{%q:%s}`, group, events)
+	}
+	store := openHookConnectionStore(t)
+	eng := newContractMockEngine()
+	for _, tc := range []struct{ name, host, file, content, status string }{
+		{"codex script", agents.HostCodex, "hooks.json", wrap("hooks", rows("Stop", "/old/memlane-cognee/scripts/hook.py Stop")), ""},
+		{"codex legacy executable", agents.HostCodex, "hooks.json", wrap("hooks", rows("Stop", "/old/memlane-hook codex Stop")), ""},
+		{"codex legacy helper", agents.HostCodex, "hooks.json", wrap("hooks", rows("Stop", "/old/memlane-memory/legacy-hook Stop")), ""},
+		{"codex marked four words", agents.HostCodex, "hooks.json", `{"hooks":{"Stop":[{"type":"command","command":"/bin/memlane hook codex Stop","_memlane_managed":"memlane-hook"}]}}`, ""},
+		{"codex wrong event", agents.HostCodex, "hooks.json", wrap("hooks", rows("SessionStart", codexCurrent)), "registered"},
+		{"traex script", agents.HostTraeX, "cli/hooks.json", wrap("hooks", rows("Stop", "/old/memlane-cognee/scripts/traex_hook.py Stop")), ""},
+		{"traex deprecated file", agents.HostTraeX, "hooks.json", wrap("hooks", rows("Stop", traexCurrent)), "registered"},
+		{"ide script", agents.HostTraeIDE, "hooks.json", `{"version":1,"hooks":` + rows("Stop", ideLegacy) + "}", ""},
+		{"ide missing version", agents.HostTraeIDE, "hooks.json", wrap("hooks", rows("Stop", ideCurrent)), ""},
+		{"ide wrong version", agents.HostTraeIDE, "hooks.json", `{"version":2,"hooks":` + rows("Stop", ideCurrent) + "}", ""},
+		{"ide flat", agents.HostTraeIDE, "hooks.json", rows("Stop", ideCurrent), ""},
+		{"ide unsupported event", agents.HostTraeIDE, "hooks.json", `{"version":1,"hooks":` +
+			rows("PreCompact", "/bin/memlane hook trae-ide PreCompact"+flags) + "}", ""},
+		{"agy old named group", agents.HostAntigravity, "hooks.json", fmt.Sprintf(`{"memlane":%s,"memlane-cognee":%s}`, rows("Stop", agyStop), rows("PreInvocation", "./scripts/run-agy-hook")), ""},
+		{"agy wrapper alongside healthy group", agents.HostAntigravity, "hooks.json", fmt.Sprintf(`{"memlane":%s,"hooks":%s}`, rows("Stop", agyStop), rows("Stop", agyStop)), ""},
+		{"agy wrong name", agents.HostAntigravity, "hooks.json", wrap("alternate", rows("Stop", agyStop)), ""},
+		{"agy flat", agents.HostAntigravity, "hooks.json", rows("Stop", agyStop), ""},
+		{"agy unsupported event", agents.HostAntigravity, "hooks.json", wrap("memlane", rows("UserPromptSubmit", "/bin/memlane hook antigravity UserPromptSubmit"+flags)), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			row, profile := hookConnectionHarness(t, tc.host, store, eng)
+			writeHookStatusConfig(t, filepath.Join(profile, tc.file), tc.content)
+			status := tc.status
+			if status == "" {
+				status = "configured_pending_new_session"
+			}
+			assertHookConnection(t, row(), tc.host, status, tc.name != "codex wrong event")
+		})
+	}
+}
+
+func openHookConnectionStore(t *testing.T) *domain.Store {
+	t.Helper()
+	store, err := domain.OpenStore(filepath.Join(t.TempDir(), "memlane.sqlite3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	for _, host := range []string{agents.HostCodex, agents.HostTraeX, agents.HostTraeIDE, agents.HostAntigravity} {
+		if err := store.UpsertAgent(context.Background(), domain.Agent{
+			ID: "agent-" + host, Kind: host, Name: host, PrincipalID: "u-hook", DefaultAccess: domain.AccessMaintain,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return store
+}
+
+func hookConnectionHarness(t *testing.T, host string, store *domain.Store, eng *contractMockEngine) (func() map[string]any, string) {
+	t.Helper()
+	profile := t.TempDir()
+	executable := writeSyntheticExecutable(t, filepath.Join(profile, "bin", "host"))
+	srv, err := gateway.NewServer(gateway.Config{
+		Store: store, Engine: eng, Projector: eng, ManagementToken: contractMgmtToken,
+		DiscoveryOptions: agents.DiscoveryOptions{
+			Home: profile, Kinds: []string{host}, AppDirs: []string{profile},
+			LookPath: func(string) (string, error) { return "", os.ErrNotExist },
+			Environ:  func(string) string { return "" },
+			RuntimeOverrides: map[string]agents.HostOverride{
+				host: {Executable: executable, ProfileDir: profile},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return func() map[string]any {
+		t.Helper()
+		code, body := doHTTPJSON(t, srv, http.MethodGet, "/v1/connections?force=1", "", mgmtHeaders())
+		if code != http.StatusOK {
+			t.Fatalf("GET /v1/connections = %d: %+v", code, body)
+		}
+		for _, item := range body["connections"].([]any) {
+			row := item.(map[string]any)
+			if row["instance_id"] == "agent-"+host {
+				return row
+			}
+		}
+		t.Fatalf("GET /v1/connections missing agent-%s: %+v", host, body)
+		return nil
+	}, profile
+}
+
+func writeHookStatusConfig(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertHookConnection(t *testing.T, row map[string]any, host, status string, repair bool) {
+	t.Helper()
+	if row["instance_id"] != "agent-"+host || row["detected"] != true || row["status"] != status ||
+		row["needs_hook_repair"] != repair || row["needs_hook_trust"] != nil {
+		t.Fatalf("want %s, repair=%v, got %+v", status, repair, row)
+	}
+	if status == "registered" && row["capture"] != nil {
+		t.Fatalf("unexpected capture status on registered host: %+v", row)
 	}
 }

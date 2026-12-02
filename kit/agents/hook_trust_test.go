@@ -635,3 +635,152 @@ sleep 0.03
 	}
 	wg.Wait()
 }
+
+func TestClassifyHookCommand(t *testing.T) {
+	const flags = " --gateway-url http://localhost:18174 --key-file /tmp/k"
+	const current = "/bin/memlane hook codex Stop" + flags
+	const ideScript = "/old/managed-marketplaces/trae_ide-0123456789abcdef01234567/0123456789abcdef0123/plugins/cognee/scripts/trae_ide_hook.py"
+	for _, tc := range []struct {
+		name, command string
+		marked        bool
+		ctx           HookCommandContext
+		want          HookCommandKind
+	}{
+		{"native", current, false, HookCommandContext{}, HookCommandManagedCurrent},
+		{"quoted", `'/new'"'"'s path/Memlane' hook trae_ide post_tool_use --gateway-url 'http://127.0.0.1:1/' --key-file '/a key'`, false, HookCommandContext{HostKind: "trae-ide", Event: "PostToolUse"}, HookCommandManagedCurrent},
+		{"configured executable", "/my/app-runner hook traex Stop" + flags, false, HookCommandContext{BinaryPath: "/my/app-runner"}, HookCommandManagedCurrent},
+		{"four words marked", "/bin/memlane hook codex Stop", true, HookCommandContext{}, HookCommandManagedLegacy},
+		{"standalone", "/bin/MEMLANE-HOOK Stop", false, HookCommandContext{}, HookCommandManagedLegacy},
+		{"standalone with host", "/bin/memlane-hook trae-ide stop", false, HookCommandContext{HostKind: HostTraeIDE}, HookCommandManagedLegacy},
+		{"standalone with flags", "/bin/memlane-hook codex Stop" + flags, false, HookCommandContext{}, HookCommandManagedLegacy},
+		{"agy script", "./scripts/run-agy-hook", false, HookCommandContext{HostKind: HostAntigravity, Event: "Stop", GroupName: "memlane_cognee"}, HookCommandManagedLegacy},
+		{"ide python", "/usr/bin/python3.12 -B " + ideScript + " Stop", false, HookCommandContext{HostKind: HostTraeIDE}, HookCommandManagedLegacy},
+		{"ide python no flag", "python " + ideScript + " Stop", false, HookCommandContext{}, HookCommandManagedLegacy},
+		{"codex script", "/opt/memlane-cognee/scripts/hook.py Stop", false, HookCommandContext{HostKind: HostCodex}, HookCommandManagedLegacy},
+		{"codex helper", "/opt/memlane_cognee/legacy-hook Stop", false, HookCommandContext{}, HookCommandManagedLegacy},
+		{"traex script", "/opt/memlane-memory/scripts/traex_hook.py Stop", false, HookCommandContext{HostKind: HostTraeX}, HookCommandManagedLegacy},
+		{"four words unmarked", "/bin/memlane hook codex Stop", false, HookCommandContext{}, HookCommandOther},
+		{"wrong event", current, true, HookCommandContext{Event: "SessionStart"}, HookCommandOther},
+		{"wrong host", current, true, HookCommandContext{HostKind: HostTraeX}, HookCommandOther},
+		{"unknown host", "/bin/memlane hook other Stop" + flags, true, HookCommandContext{}, HookCommandOther},
+		{"unknown event", "/bin/memlane hook codex PreToolUse" + flags, true, HookCommandContext{}, HookCommandOther},
+		{"wrong binary", "/other/binary hook codex Stop" + flags, true, HookCommandContext{}, HookCommandOther},
+		{"relative binary", "memlane hook codex Stop" + flags, true, HookCommandContext{}, HookCommandOther},
+		{"relative key", "/bin/memlane hook codex Stop --gateway-url http://localhost:18174 --key-file k", true, HookCommandContext{}, HookCommandOther},
+		{"extra arg", current + " --verbose", true, HookCommandContext{}, HookCommandOther},
+		{"echo", `echo "memlane hook"`, true, HookCommandContext{}, HookCommandOther},
+		{"echo helper", `echo "memlane-hook"`, true, HookCommandContext{}, HookCommandOther},
+		{"same flag", "/usr/local/bin/my-tool --memlane-hook", true, HookCommandContext{}, HookCommandOther},
+		{"wrong group", "./scripts/run-agy-hook", true, HookCommandContext{HostKind: HostAntigravity, GroupName: "memlane"}, HookCommandOther},
+		{"wrong script host", "/opt/memlane-cognee/hook.py Stop", true, HookCommandContext{HostKind: HostTraeX}, HookCommandOther},
+		{"wrong ide script", "python3 /user/trae_ide_hook.py Stop", true, HookCommandContext{HostKind: HostTraeIDE}, HookCommandOther},
+		{"same namespace", "/opt/memlane-cognee/custom-review Stop", true, HookCommandContext{}, HookCommandOther},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ClassifyHookCommand(tc.command, tc.marked, tc.ctx); got != tc.want {
+				t.Fatalf("classification = %v, want %v", got, tc.want)
+			}
+			if ctxFree := ClassifyHookCommand(tc.command, false, HookCommandContext{}); IsManagedHookCommand(tc.command) != (ctxFree != HookCommandOther) {
+				t.Fatal("context-free trust classifier diverged")
+			}
+		})
+	}
+	for _, command := range []string{current + "\n", "\n" + current, current + "; echo keep", current + " && true",
+		current + " || true", current + " | cat", current + " &", "(" + current + ")", current + " >/tmp/output",
+		current + " </tmp/input", current + "$HOME", current + "`pwd`", current + `"$(pwd)"`} {
+		if IsManagedHookCommand(command) {
+			t.Errorf("accepted nonliteral command %q", command)
+		}
+	}
+	for _, url := range []string{"https://localhost:8080", "http://example.net:8080", "http://localhost",
+		"http://localhost:0", "http://localhost:65536", "http://user@localhost:8080", "http://localhost:8080/path",
+		"http://localhost:8080?", "http://localhost:8080#fragment", "http://[::1]:8080"} {
+		cmd := fmt.Sprintf("/bin/memlane hook codex Stop --gateway-url '%s' --key-file /tmp/k", url)
+		if IsManagedHookCommand(cmd) {
+			t.Errorf("accepted invalid gateway %q", url)
+		}
+	}
+	if got := ClassifyHookEntry(map[string]any{"type": "prompt", "command": current}, HookCommandContext{}); got != HookCommandOther {
+		t.Fatalf("non-command handler classified as %v", got)
+	}
+}
+
+func TestHookTrustCountsCommandsInMixedGroup(t *testing.T) {
+	for _, host := range []string{HostCodex, HostTraeX} {
+		t.Run(host, func(t *testing.T) {
+			profile := t.TempDir()
+			hookPaths, tomlPaths := HookTrustConfigFiles(host, profile)
+			path := hookPaths[0]
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			users := []string{
+				`echo "memlane hook"`,
+				"/usr/local/bin/my-tool --memlane-hook",
+				"/other/binary hook " + host + " Stop --gateway-url http://localhost:18174 --key-file /tmp/k",
+				"/bin/memlane hook pi Stop --gateway-url http://localhost:18174 --key-file /tmp/k",
+			}
+			legacyScript := "/old/memlane-cognee/scripts/hook.py Stop"
+			if host == HostTraeX {
+				legacyScript = "/old/memlane-cognee/scripts/traex_hook.py Stop"
+			}
+			managed := []string{"/bin/memlane hook " + host + " Stop --gateway-url http://localhost:18174 --key-file /tmp/k",
+				legacyScript, "/old/memlane-hook Stop", "/bin/memlane hook " + host + " Stop"}
+			respFile := filepath.Join(profile, "response.json")
+			executable := writeFakeAppServerScript(t, profile, "trust-host", fmt.Sprintf(`
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) printf '%%s\n' '{"id":1,"result":{}}' ;;
+    *'"method":"hooks/list"'*) IFS= read -r resp < %q; printf '%%s\n' "$resp" ;;
+  esac
+done
+`, respFile))
+			for _, installed := range []bool{true, false} {
+				commands := slices.Clone(users)
+				if installed {
+					commands = append(commands, managed...)
+				}
+				var rows, rpc []map[string]any
+				for i, cmd := range commands {
+					row := map[string]any{"type": "command", "command": cmd}
+					if cmd == managed[len(managed)-1] {
+						row["_memlane_managed"] = "memlane-hook"
+					}
+					rows = append(rows, row)
+					rpc = append(rpc, map[string]any{"key": fmt.Sprint(i), "eventName": "stop",
+						"command": cmd, "sourcePath": path, "trustStatus": "untrusted"})
+				}
+				// The same four-word command under a different RPC event must not borrow its marker.
+				rpc = append(rpc, map[string]any{"event_name": "sessionStart", "command": managed[len(managed)-1],
+					"sourcePath": path, "trustStatus": "untrusted"})
+				writeJSON := func(path string, body any) {
+					t.Helper()
+					raw, err := json.Marshal(body)
+					if err != nil {
+						t.Fatal(err)
+					}
+					putFile(t, path, string(raw)+"\n", 0o600)
+				}
+				writeJSON(path, map[string]any{"hooks": map[string]any{"Stop": []any{
+					map[string]any{"_memlane_managed": "memlane-hook", "hooks": rows},
+				}}})
+				writeJSON(respFile, map[string]any{"id": 2, "result": map[string]any{"hooks": rpc}})
+				putFile(t, tomlPaths[0], fmt.Sprintf("[hooks.state.%q]\nenabled = false\n", path+":stop:0:0"), 0o600)
+				if got := HasManagedHostHooks(host, profile, nil); got != installed {
+					t.Fatalf("HasManagedHostHooks = %v, want %v", got, installed)
+				}
+				wantCount, wantFallback := 0, "none"
+				if installed {
+					wantCount, wantFallback = len(managed), "toml_fallback"
+				}
+				for _, probe := range []struct{ bin, source string }{{executable, "app_server"}, {"", wantFallback}} {
+					report := ProbeHostHookTrust(context.Background(), host, probe.bin, profile, nil)
+					if report.Source != probe.source || report.TotalManaged != wantCount || report.UntrustedCount != wantCount ||
+						report.DisabledCount != 0 || report.NeedsTrust() != installed {
+						t.Fatalf("installed=%v: report %+v, want source %s with %d untrusted", installed, report, probe.source, wantCount)
+					}
+				}
+			}
+		})
+	}
+}
