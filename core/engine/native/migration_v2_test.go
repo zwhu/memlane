@@ -15,11 +15,11 @@ import (
 	"github.com/zwhu/memlane/core/engine"
 )
 
-func TestNativeFreshV2Schema(t *testing.T) {
+func TestNativeFreshV3Schema(t *testing.T) {
 	e, err := Open(t.Context(), Config{StorePath: t.TempDir(), OutputLanguage: "ja"})
 	must(t, err)
 	t.Cleanup(func() { must(t, e.Close()) })
-	assertNativeV2Schema(t, e.store)
+	assertNativeV3Schema(t, e.store)
 	state, err := e.LoadRuntimeState(t.Context())
 	must(t, err)
 	if state != (ModelRuntimeSnapshot{Mode: "setup_ready"}) || e.model.OutputLanguage != "ja" {
@@ -109,7 +109,7 @@ func TestNativeV0MigrationPreservesRowsAndIndexes(t *testing.T) {
 	e, err := Open(t.Context(), Config{DBPath: path})
 	must(t, err)
 	t.Cleanup(func() { must(t, e.Close()) })
-	assertNativeV2Schema(t, e.store)
+	assertNativeV3Schema(t, e.store)
 	for query, want := range snapshots {
 		if got := migrationStrings(t, e.store.Reader(), query); got != want {
 			t.Errorf("%s\ngot  %s\nwant %s", query, got, want)
@@ -131,6 +131,14 @@ func TestNativeV0MigrationPreservesRowsAndIndexes(t *testing.T) {
 	assertMigrationValue(t, reader, "SELECT json_array(embed_space_id,embed_content_hash,embedded_at) FROM chunks WHERE id=90", `[null,"",""]`)
 	assertMigrationValue(t, reader, "SELECT count(*) FROM sqlite_schema WHERE type='index' AND name='idx_edges_src'", 1)
 	assertMigrationValue(t, reader, "SELECT seq FROM sqlite_sequence WHERE name='chunks'", 208)
+	assertMigrationValue(t, reader, "SELECT count(*) FROM graph_vectors", 3)
+	assertMigrationValue(t, reader, `SELECT group_concat(target_id,',') FROM
+ (SELECT target_id FROM graph_vectors WHERE vector_state='pending' ORDER BY target_id)`, "new,port,service")
+	assertMigrationValue(t, reader, "SELECT count(*) FROM graph_vectors WHERE target_id='old'", 0)
+	assertGraphFTSIntegrity(t, e)
+	assertGraphFTSCount(t, e, `"daemon"`, 1)
+	assertGraphFTSCount(t, e, `"uses new port"`, 1)
+	assertGraphFTSCount(t, e, `"used old port"`, 0)
 	assertMigrationValue(t, reader, "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH 'retention'", 7)
 	execSQL(t, e, "INSERT INTO chunks_fts(chunks_fts) VALUES('integrity-check')")
 	execSQL(t, e, "INSERT INTO chunks_fts(chunks_fts,rank) VALUES('integrity-check',1)")
@@ -177,7 +185,7 @@ DROP TABLE chunk_embeddings;
 			e, err := Open(t.Context(), Config{DBPath: path})
 			must(t, err)
 			t.Cleanup(func() { must(t, e.Close()) })
-			assertNativeV2Schema(t, e.store)
+			assertNativeV3Schema(t, e.store)
 			state, err := e.LoadRuntimeState(t.Context())
 			must(t, err)
 			if state != (ModelRuntimeSnapshot{Mode: "ready", ModelDigest: "digest", ConfigDigest: "config",
@@ -242,17 +250,22 @@ func TestNativeV0MigrationConcurrentOpen(t *testing.T) {
 			continue
 		}
 		t.Cleanup(func() { must(t, result.store.Close()) })
-		assertNativeV2Schema(t, result.store)
+		assertNativeV3Schema(t, result.store)
 		assertMigrationValue(t, result.store.Reader(), "SELECT name FROM datasets WHERE id='ds'", "Test")
 	}
 }
 
 func TestNativeOpenRejectsUnsupportedSchemaWithoutWrites(t *testing.T) {
 	for _, tc := range []struct{ name, schema string }{
-		{"future", "CREATE TABLE datasets(id); PRAGMA user_version=3"},
+		{"future", "CREATE TABLE datasets(id); PRAGMA user_version=4"},
 		{"negative", "PRAGMA user_version=-1"},
 		{"version one", "PRAGMA user_version=1"},
 		{"v2 missing datasets", "CREATE TABLE other(id); PRAGMA user_version=2"},
+		{"v2 missing entities", "CREATE TABLE datasets(id); CREATE TABLE edges(id); PRAGMA user_version=2"},
+		{"v2 missing edges", "CREATE TABLE datasets(id); CREATE TABLE entities(id); PRAGMA user_version=2"},
+		{"v3 missing datasets", "CREATE TABLE graph_vectors(id); PRAGMA user_version=3"},
+		{"v3 missing graph_vectors", "CREATE TABLE datasets(id); PRAGMA user_version=3"},
+		{"v3 missing graph_fts", "CREATE TABLE datasets(id); CREATE TABLE graph_vectors(id); PRAGMA user_version=3"},
 		{"unrecognized v0", "CREATE TABLE unrelated(id)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -308,13 +321,15 @@ func TestConflictReviewOptimisticMergeIgnoresEmbeddingUpdates(t *testing.T) {
 
 // vec0 creates internal tables under the dimension table's prefix.
 const nativeBusinessTableCountSQL = `SELECT count(*) FROM pragma_table_list
- WHERE schema='main' AND type='table' AND name NOT GLOB 'sqlite_*' AND name NOT GLOB 'chunks_vec_[0-9]*'`
+ WHERE schema='main' AND type='table' AND name NOT GLOB 'sqlite_*' AND name NOT GLOB 'chunks_vec_[0-9]*'
+ AND name NOT GLOB 'graph_vec_[0-9]*'`
 
-func assertNativeV2Schema(t *testing.T, s Store) {
+func assertNativeV3Schema(t *testing.T, s Store) {
 	t.Helper()
 	reader := s.Reader()
-	assertMigrationValue(t, reader, "PRAGMA user_version", 2)
-	assertMigrationValue(t, reader, nativeBusinessTableCountSQL, 14)
+	assertMigrationValue(t, reader, "PRAGMA user_version", 3)
+	assertMigrationValue(t, reader, nativeBusinessTableCountSQL, 15)
+	assertMigrationValue(t, reader, "SELECT count(*) FROM pragma_table_list WHERE name='graph_fts' AND type='virtual'", 1)
 	assertMigrationValue(t, reader, `SELECT count(*) FROM sqlite_schema WHERE name IN
  ('dataset_embedding_state','chunk_embeddings','idx_chunk_emb_ds','conflict_watermarks','model_runtime_state')`, 0)
 	assertMigrationValue(t, reader, "SELECT count(*) FROM pragma_foreign_key_check", 0)
@@ -373,4 +388,129 @@ func mustBeginMigrationTestTx(t *testing.T, db *sql.DB) *sql.Tx {
 	tx, err := db.BeginTx(t.Context(), nil)
 	must(t, err)
 	return tx
+}
+
+func TestNativeV2MigrationPreservesRowsAndBackfillsGraph(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), NativeDBFilename)
+	legacy := openMigrationTestDB(t, path)
+	schema, err := os.ReadFile("testdata/schema_v2.sql")
+	must(t, err)
+	_, err = legacy.ExecContext(ctx, string(schema))
+	must(t, err)
+	_, err = legacy.ExecContext(ctx, `
+PRAGMA user_version=2;
+INSERT INTO embedding_spaces(id,provider,model,dims,created_at) VALUES('space','test','v2-graph',4,'now');
+INSERT INTO datasets(id,name,created_at,embed_active_space_id,embed_backfill_state) VALUES('ds','Project','now','space','ready');
+INSERT INTO project_content_roots(root_id,dataset_id,canonical_path,updated_at) VALUES('root','ds','/example','now');
+INSERT INTO documents(id,dataset_id,kind,content,content_hash,root_id,source_path,created_at,updated_at) VALUES
+ ('memory','ds','memory','Memlane 使用 pnpm 管理依赖','memory-hash',NULL,'','now','now'),
+ ('code','ds','code','package example','code-hash','root','main.go','now','now');
+INSERT INTO chunks(id,dataset_id,document_id,kind,text,fts_tokens,content_hash,vector_state,embed_space_id,embed_content_hash,embedded_at,created_at)
+ VALUES(7,'ds','memory','memory','Memlane 使用 pnpm 管理依赖','memlane pnpm','chunk-hash','indexed','space','chunk-hash','prior','now');
+INSERT INTO chunks_fts(rowid,exact_tokens,fts_tokens,title,heading_path)
+ SELECT id,exact_tokens,fts_tokens,title,heading_path FROM chunks;
+UPDATE sqlite_sequence SET seq=42 WHERE name='chunks';
+INSERT INTO entities VALUES
+ ('project','ds','Memlane','project','memlane','','now'),
+ ('tool','ds','pnpm','tool','pnpm','Package tool','now'),
+ ('file','ds','main.go','CodeFile','main.go','','now'),
+ ('symbol','ds','Run','Symbol','run','','now');
+INSERT INTO entity_aliases VALUES ('ds','zeta','tool'),('ds','package manager','tool'),('ds','pnpm','tool');
+INSERT INTO edges(id,dataset_id,src_id,dst_id,rel,fact_text,superseded_by,created_at) VALUES
+ ('new','ds','project','tool','uses',' Memlane 使用 pnpm 管理依赖 ',NULL,'now'),
+ ('old','ds','project','tool','uses','prior tool','new','now'),
+ ('defines','ds','file','symbol','defines','defines Run',NULL,'now');
+INSERT INTO edge_sources VALUES ('ds','new','memory','memory-hash'),('ds','old','memory','memory-hash'),('ds','defines','code','code-hash');
+`)
+	must(t, err)
+	must(t, finishTx(mustBeginMigrationTestTx(t, legacy), func(tx *sql.Tx) error {
+		table, err := ensureVecTable(ctx, tx, 4)
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, "INSERT INTO "+table+"(chunk_id,dataset_id,kind,embedding) VALUES(7,'ds','memory',?)",
+			vectorBytes([]float32{0, 4, 0, 0}))
+		return err
+	}))
+	assertMigrationValue(t, legacy, "PRAGMA user_version", 2)
+	assertMigrationValue(t, legacy, nativeBusinessTableCountSQL, 14)
+	snapshots := make(map[string]string)
+	for _, table := range []string{
+		"datasets", "documents", "raw_entries", "extract_attempts", "chunks", "file_scan_runs", "model_handoffs",
+		"embedding_spaces", "project_content_roots", "extract_attempt_entries", "entities", "entity_aliases", "edges", "edge_sources",
+	} {
+		var columns string
+		must(t, legacy.QueryRowContext(ctx, "SELECT group_concat(name,',') FROM pragma_table_info(?)", table).Scan(&columns))
+		query := "SELECT json_array(" + columns + ") FROM " + table + " ORDER BY 1"
+		snapshots[query] = migrationStrings(t, legacy, query)
+	}
+	const ftsSnapshot = "SELECT json_array(rowid,fts_tokens) FROM chunks_fts WHERE chunks_fts MATCH 'pnpm' ORDER BY rowid"
+	const vecSnapshot = "SELECT json_array(chunk_id,dataset_id,kind,hex(embedding)) FROM chunks_vec_4 ORDER BY chunk_id"
+	for _, query := range []string{ftsSnapshot, vecSnapshot} {
+		snapshots[query] = migrationStrings(t, legacy, query)
+		if snapshots[query] == "" {
+			t.Fatalf("empty v2 index snapshot for %s", query)
+		}
+	}
+	must(t, legacy.Close())
+
+	e, err := Open(ctx, Config{DBPath: path})
+	must(t, err)
+	t.Cleanup(func() { must(t, e.Close()) })
+	assertNativeV3Schema(t, e.store)
+	for query, want := range snapshots {
+		if got := migrationStrings(t, e.store.Reader(), query); got != want {
+			t.Errorf("%s\ngot  %s\nwant %s", query, got, want)
+		}
+	}
+	reader := e.store.Reader()
+	assertMigrationValue(t, reader, "SELECT seq FROM sqlite_sequence WHERE name='chunks'", 42)
+	assertMigrationValue(t, reader, "SELECT count(*) FROM sqlite_schema WHERE name GLOB 'graph_vec_[0-9]*'", 0)
+	wantText := map[string]string{"project": "Memlane (project)", "tool": "pnpm (tool) | package manager, zeta | Package tool", "new": graphTestFact}
+	assertMigrationValue(t, reader, "SELECT count(*) FROM graph_vectors", len(wantText))
+	for id, want := range wantText {
+		var text, hash, state string
+		must(t, reader.QueryRowContext(ctx, "SELECT text,content_hash,vector_state FROM graph_vectors WHERE target_id=?", id).Scan(&text, &hash, &state))
+		if text != want || hash != contentHash(want) || state != "pending" {
+			t.Errorf("migrated %s: text=%q hash=%q state=%q", id, text, hash, state)
+		}
+	}
+	assertGraphFTSIntegrity(t, e)
+	assertGraphFTSCount(t, e, `"package manager"`, 1)
+	assertGraphFTSCount(t, e, `"管理"`, 1)
+	assertGraphFTSCount(t, e, `"prior tool"`, 0)
+	assertGraphFTSCount(t, e, `"defines run"`, 0)
+	out := search(t, e, engine.SearchModeGraph, "管理依赖", []engine.Scope{{DatasetID: "ds"}}, engine.SearchFilters{})
+	assertGraphTestRecall(t, out, "memory", "Memlane", "pnpm")
+	var schemaVersion int
+	must(t, reader.QueryRowContext(ctx, "PRAGMA schema_version").Scan(&schemaVersion))
+	must(t, e.Close())
+
+	// A plain v3 reopen must not rewrite the schema.
+	s, err := OpenStore(ctx, path, 1)
+	must(t, err)
+	assertMigrationValue(t, s.Reader(), "PRAGMA schema_version", schemaVersion)
+	must(t, s.Close())
+
+	embed := graphTestEmbedder("v2-graph", 4, func(text string) int {
+		if text == graphTestQuery || text == graphTestFact {
+			return 0
+		}
+		return 1
+	})
+	reopened, err := Open(ctx, Config{DBPath: path, Embedder: embed})
+	must(t, err)
+	t.Cleanup(func() { must(t, reopened.Close()) })
+	waitForIndexedGraphVectors(t, reopened, 3)
+	assertMigrationValue(t, reopened.store.Reader(), "SELECT count(*) FROM graph_vec_4", 3)
+	assertMigrationValue(t, reopened.store.Reader(), "SELECT embed_backfill_state FROM datasets", "ready")
+	if got := migrationStrings(t, reopened.store.Reader(), vecSnapshot); got != snapshots[vecSnapshot] {
+		t.Fatalf("graph backfill changed pre-existing chunk embeddings: %s", got)
+	}
+	assertGraphVectorIntegrity(t, reopened)
+	for _, mode := range graphSearchModes {
+		out := search(t, reopened, mode, graphTestQuery, []engine.Scope{{DatasetID: "ds"}}, engine.SearchFilters{})
+		assertGraphTestRecall(t, out, "memory", "Memlane", "pnpm")
+	}
 }

@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/zwhu/memlane/core/engine"
 )
@@ -31,11 +32,9 @@ func readStoreSchema(ctx context.Context, tx *sql.Tx) (version int, empty bool, 
 	}
 	switch version {
 	case NativeSchemaVersion:
-		hasDatasets, err := migrationTableExists(ctx, tx, "datasets")
-		if err == nil && !hasDatasets {
-			err = fmt.Errorf("%w: native schema version %d is missing datasets", engine.ErrConflict, version)
-		}
-		return version, false, err
+		return version, false, requireMigrationTables(ctx, tx, version, "datasets", "graph_vectors", "graph_fts")
+	case 2:
+		return version, false, requireMigrationTables(ctx, tx, version, "datasets", "entities", "edges")
 	case 0:
 		var count, legacyCore int
 		err := tx.QueryRowContext(ctx, `SELECT count(*),coalesce(sum(name IN ('datasets','documents')),0)
@@ -47,6 +46,19 @@ func readStoreSchema(ctx context.Context, tx *sql.Tx) (version int, empty bool, 
 	default:
 		return version, false, fmt.Errorf("%w: unsupported native schema version %d", engine.ErrConflict, version)
 	}
+}
+
+func requireMigrationTables(ctx context.Context, tx *sql.Tx, version int, names ...string) error {
+	for _, name := range names {
+		exists, err := migrationTableExists(ctx, tx, name)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			return fmt.Errorf("%w: native schema version %d is missing %s", engine.ErrConflict, version, name)
+		}
+	}
+	return nil
 }
 
 func migrationTableExists(ctx context.Context, tx *sql.Tx, name string) (bool, error) {
@@ -81,10 +93,15 @@ func (s *sqliteStore) upgradeSchema(ctx context.Context) (err error) {
 		if err != nil || version == NativeSchemaVersion {
 			return err
 		}
-		if empty {
+		switch {
+		case version == 2:
+			err = migrateV2ToV3(ctx, tx)
+		case empty:
 			_, err = tx.ExecContext(ctx, SchemaSQL)
-		} else {
-			err = migrateLegacySchema(ctx, tx)
+		default:
+			if err = migrateLegacySchema(ctx, tx); err == nil {
+				err = finishGraphVectorMigration(ctx, tx)
+			}
 		}
 		if err != nil {
 			return err
@@ -128,17 +145,35 @@ func migrateLegacySchema(ctx context.Context, tx *sql.Tx) error {
 			return err
 		}
 	}
+	return nil
+}
+
+func migrateV2ToV3(ctx context.Context, tx *sql.Tx) error {
+	_, schema, ok := strings.Cut(SchemaSQL, "-- Graph vector schema (v3)\n")
+	if !ok {
+		return errors.New("native graph vector schema is missing")
+	}
+	if _, err := tx.ExecContext(ctx, schema); err != nil {
+		return err
+	}
+	return finishGraphVectorMigration(ctx, tx)
+}
+
+func finishGraphVectorMigration(ctx context.Context, tx *sql.Tx) error {
+	if err := seedGraphVectorsMigrationTx(ctx, tx); err != nil {
+		return err
+	}
 	var table, parent string
 	var rowID sql.NullInt64
 	var fk int
-	err = tx.QueryRowContext(ctx, "PRAGMA foreign_key_check").Scan(&table, &rowID, &parent, &fk)
+	err := tx.QueryRowContext(ctx, "PRAGMA foreign_key_check").Scan(&table, &rowID, &parent, &fk)
 	if isMissing(err) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	return fmt.Errorf("native v2 foreign key violation: %s row %v references %s (key %d)", table, rowID, parent, fk)
+	return fmt.Errorf("native v3 foreign key violation: %s row %v references %s (key %d)", table, rowID, parent, fk)
 }
 
 func stageLegacyTables(ctx context.Context, tx *sql.Tx) ([]string, error) {

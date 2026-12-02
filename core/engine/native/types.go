@@ -18,7 +18,7 @@ const (
 	EngineName               = "native"
 	EngineVersion            = "0.1.0"
 	NativeDBFilename         = "memory.sqlite3"
-	NativeSchemaVersion      = 2
+	NativeSchemaVersion      = 3
 	RawQADocPrefix           = "rawqa:"
 	ReservedProfileDatasetID = "ml-user-profiles"
 	ReservedCommonDatasetID  = "common"

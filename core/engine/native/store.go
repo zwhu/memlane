@@ -63,7 +63,7 @@ func OpenStore(ctx context.Context, path string, maxReadConns int) (Store, error
 	if err := verifySQLiteFiles(path, &preDir, &preMain); err != nil {
 		return nil, errors.Join(err, writer.Close(), reader.Close())
 	}
-	if version == 0 {
+	if version != NativeSchemaVersion {
 		err = s.upgradeSchema(ctx)
 	}
 	if err == nil {
@@ -394,6 +394,9 @@ func (s *sqliteStore) VerifyExtensions(ctx context.Context) error {
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM chunks_fts WHERE chunks_fts MATCH '"nativeextensionprobe"'`).Scan(&count); err != nil {
 			return err
 		}
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM graph_fts WHERE graph_fts MATCH '"nativeextensionprobe"'`).Scan(&count); err != nil {
+			return err
+		}
 		rows, err := tx.QueryContext(ctx, `SELECT DISTINCT e.dims FROM embedding_spaces e JOIN datasets d
  ON e.id=d.embed_active_space_id OR e.id=d.embed_building_space_id`)
 		if err != nil {
@@ -416,6 +419,20 @@ func (s *sqliteStore) VerifyExtensions(ctx context.Context) error {
 			err = tx.QueryRowContext(ctx, "SELECT chunk_id FROM "+table+" LIMIT 1").Scan(&id)
 			if err != nil && !isMissing(err) {
 				return err
+			}
+			graphTable, err := graphVecTable(dims)
+			if err != nil {
+				return err
+			}
+			exists, err := migrationTableExists(ctx, tx, graphTable)
+			if err != nil {
+				return err
+			}
+			if exists {
+				err = tx.QueryRowContext(ctx, "SELECT graph_vec_id FROM "+graphTable+" LIMIT 1").Scan(&id)
+				if err != nil && !isMissing(err) {
+					return err
+				}
 			}
 		}
 		return nil

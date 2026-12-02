@@ -610,7 +610,8 @@ func (e *Engine) clearToolGraphDocumentIndex(ctx context.Context, tx *sql.Tx, ds
 	if _, err := e.chunks.DeleteByDocumentTx(ctx, tx, ds, doc); err != nil {
 		return err
 	}
-	return deleteGraphDocumentSources(ctx, tx, ds, doc)
+	_, err := deleteGraphDocumentSources(ctx, tx, ds, doc)
+	return err
 }
 
 func (e *Engine) cleanupToolGraphBatch(ctx context.Context, req engine.ToolGraphBatchRequest, out *engine.ToolGraphBatchResult) error {

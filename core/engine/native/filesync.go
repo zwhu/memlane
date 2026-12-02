@@ -740,13 +740,13 @@ func (e *Engine) revokeIndexedFileTx(ctx context.Context, tx *sql.Tx, ds, id, st
 	if _, err := e.chunks.DeleteByDocumentTx(ctx, tx, ds, id); err != nil {
 		return nil, false, err
 	}
-	entities, changed, err := revokeGraphDocumentSourcesCollect(ctx, tx, ds, id, "", false)
+	revoked, err := revokeGraphDocumentSourcesCollect(ctx, tx, ds, id, "", false)
 	if err != nil {
 		return nil, false, err
 	}
 	_, err = tx.ExecContext(ctx, `UPDATE documents SET superseded_by_doc=NULL,lifecycle_state='deleted',index_revoked_at=?,updated_at=?
 		WHERE dataset_id=? AND id=?`, stamp, stamp, ds, id)
-	return entities, changed, err
+	return revoked.affected, revoked.changed, err
 }
 
 func (e *Engine) retitleFileChunks(ctx context.Context, tx *sql.Tx, ds string, old indexedFile, path string) (bool, error) {
@@ -832,11 +832,11 @@ func (e *Engine) commitScannedFile(ctx context.Context, tx *sql.Tx, old indexedF
 		}
 		out.AddedCount++
 	} else {
-		entities, _, err := revokeGraphDocumentSourcesCollect(ctx, tx, ds, id, f.hash, false)
+		revoked, err := revokeGraphDocumentSourcesCollect(ctx, tx, ds, id, f.hash, false)
 		if err != nil {
 			return err
 		}
-		*affected = append(*affected, entities...)
+		*affected = append(*affected, revoked.affected...)
 		*graphDirty = true
 		if _, err := tx.ExecContext(ctx, `UPDATE documents SET title=?,content=?,content_hash=?,source_mtime_ns=?,last_seen_gen=?,
 			effective_date=?,effective_date_src='file_mtime',extract_state=CASE WHEN extract_state IN ('extracted','queued') THEN 'stale' ELSE extract_state END,

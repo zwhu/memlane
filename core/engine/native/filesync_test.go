@@ -728,7 +728,7 @@ func TestFileSyncDiscardedReadsSpendBudget(t *testing.T) {
 }
 
 func TestFileSyncRenameReindexesFilename(t *testing.T) {
-	e := openTest(t, embedded("file", 4))
+	e := openTest(t, &scaleMockEmbedder{dims: 64})
 	req := fileScanRequest(t)
 	writeScannedFile(t, req.CanonicalPath, "firstlabel.txt", "unchanged body")
 	runFileScan(t, e, req, FileScanCompleted)

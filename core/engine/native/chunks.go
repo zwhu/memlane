@@ -54,7 +54,11 @@ func insertFTS(ctx context.Context, tx *sql.Tx, c ChunkRecord) error {
 }
 
 func vecTables(ctx context.Context, tx *sql.Tx) ([]string, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type='table' AND name GLOB 'chunks_vec_[0-9]*'`)
+	return dimensionVecTables(ctx, tx, "chunks_vec_")
+}
+
+func dimensionVecTables(ctx context.Context, tx *sql.Tx, prefix string) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, "SELECT name FROM sqlite_master WHERE type='table' AND name GLOB ?", prefix+"[0-9]*")
 	if err != nil {
 		return nil, err
 	}
@@ -65,8 +69,8 @@ func vecTables(ctx context.Context, tx *sql.Tx) ([]string, error) {
 		if err := rows.Scan(&name); err != nil {
 			return nil, err
 		}
-		dims, err := strconv.Atoi(strings.TrimPrefix(name, "chunks_vec_"))
-		if err == nil && dims >= 1 && dims <= 8192 && name == "chunks_vec_"+strconv.Itoa(dims) {
+		dims, err := strconv.Atoi(strings.TrimPrefix(name, prefix))
+		if err == nil && dims >= 1 && dims <= 8192 && name == prefix+strconv.Itoa(dims) {
 			names = append(names, name)
 		}
 	}

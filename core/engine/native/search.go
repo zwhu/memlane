@@ -138,11 +138,13 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 	compiled := CompileFTSQuery(req.Query)
 	seen := map[engine.Scope]bool{}
 	type scopedRecall struct {
-		scope  engine.Scope
-		space  string
-		vector []float32
-		hits   map[[2]string]searchCandidate
-		err    error
+		scope     engine.Scope
+		space     string
+		vector    []float32
+		lexical   []int64
+		neighbors []int64
+		hits      map[[2]string]searchCandidate
+		err       error
 	}
 	scopes := make([]scopedRecall, 0, len(req.Scopes))
 	candidates := map[[2]string]searchCandidate{}
@@ -161,13 +163,21 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 		}
 		seen[scope] = true
 		var expected EmbeddingSpaceInfo
-		if compiled.Match != "" && e.embedder != nil && mode != engine.SearchModeGraph && embedInfo.Egress != EmbeddingEgressDisabled {
+		if compiled.Match != "" && e.embedder != nil && embedInfo.Egress != EmbeddingEgressDisabled {
 			err := e.store.WithReadTx(ctx, func(tx *sql.Tx) error {
 				space, err := activeDatasetSpace(ctx, tx, scope.DatasetID)
-				if matchesEmbedder(space.Provider, space.Model, embedInfo) && (embedInfo.Dims == 0 || space.Dims == embedInfo.Dims) {
-					expected = space
+				if err != nil || space.ID == "" || !matchesEmbedder(space.Provider, space.Model, embedInfo) ||
+					(embedInfo.Dims != 0 && space.Dims != embedInfo.Dims) {
+					return err
 				}
-				return err
+				if mode == engine.SearchModeGraph {
+					indexed, err := hasIndexedGraphVectors(ctx, tx, scope.DatasetID, space)
+					if err != nil || !indexed {
+						return err
+					}
+				}
+				expected = space
+				return nil
 			})
 			if err != nil {
 				return out, err
@@ -209,7 +219,8 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 	}
 	graphFiltered := req.Filters.Kind != "" || len(req.Filters.NodeSets) > 0 || recallSessionFilter(req.Filters) != ""
 	selectedSeeds := 0
-	queryGraph := func(tx *sql.Tx, scope engine.Scope, chunksFilter recallScope) ([]string, error) {
+	queryGraph := func(tx *sql.Tx, part *scopedRecall, chunksFilter recallScope, query []float32, lexical []int64) ([]string, error) {
+		scope := part.scope
 		if compiled.Match == "" || selectedSeeds >= 10 {
 			return nil, nil
 		}
@@ -218,7 +229,6 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 			return nil, err
 		}
 		seeds = seeds[:min(len(seeds), 10-selectedSeeds)]
-		selectedSeeds += len(seeds)
 		var filter *recallScope
 		switch {
 		case graphFiltered:
@@ -226,15 +236,66 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 		case chunksFilter.excludeCode:
 			filter = &recallScope{graphSourceOnly: true}
 		}
-		return graphSearch(ctx, tx, scope.DatasetID, seeds, out.GraphContext, filter)
-	}
-	includeSession := req.Filters.IncludeSessionContext && req.Filters.SessionID != "" && mode != engine.SearchModeCode
-	readContext := func(tx *sql.Tx, scope engine.Scope, filter recallScope, readGraph bool) error {
-		if readGraph {
-			if _, err := queryGraph(tx, scope, filter); err != nil {
-				return err
+		var preferred []string
+		aliasCount := len(seeds)
+		seen := make(map[string]bool, aliasCount)
+		for _, seed := range seeds {
+			seen[seed.ID] = true
+		}
+		appendSeeds := func(matches []aliasSeed) {
+			for _, seed := range matches {
+				if selectedSeeds+len(seeds) >= 10 {
+					break
+				}
+				if !seen[seed.ID] {
+					seeds = append(seeds, seed)
+					seen[seed.ID] = true
+				}
 			}
 		}
+		textSeeds, edges, err := graphFTSSeeds(ctx, tx, scope.DatasetID, compiled, chunksFilter.excludeCode, filter)
+		if err != nil {
+			return nil, err
+		}
+		appendSeeds(textSeeds)
+		preferred = append(preferred, edges...)
+		if len(query) > 0 && part.space != "" {
+			semantic, edges, err := graphVectorSeeds(ctx, tx, scope.DatasetID, part.space, query, chunksFilter.excludeCode, filter)
+			if err != nil {
+				return nil, err
+			}
+			appendSeeds(semantic)
+			preferred = append(preferred, edges...)
+		}
+		var hasDocSeeds bool
+		if mode == engine.SearchModeHybrid && len(lexical) > 0 && selectedSeeds+len(seeds) < 10 {
+			docSeeds, err := lexicalDocGraphSeeds(ctx, tx, scope.DatasetID, lexical, chunksFilter.excludeCode, filter)
+			if err != nil {
+				return nil, err
+			}
+			hasDocSeeds = len(docSeeds) > 0
+			appendSeeds(docSeeds)
+		}
+		selectedSeeds += len(seeds)
+		docs, err := graphSearchWithPreferred(ctx, tx, scope.DatasetID, seeds, uniqueStrings(preferred), out.GraphContext, filter)
+		if mode == engine.SearchModeHybrid && aliasCount == len(seeds) && len(preferred) == 0 && !hasDocSeeds {
+			return nil, err
+		}
+		return docs, err
+	}
+	currentQueryVector := func(tx *sql.Tx, part *scopedRecall) ([]float32, error) {
+		if len(part.vector) == 0 {
+			return nil, nil
+		}
+		// A model switch might have committed while embedding or between read transactions.
+		current, err := activeDatasetSpace(ctx, tx, part.scope.DatasetID)
+		if err != nil || current.ID != part.space {
+			return nil, err
+		}
+		return part.vector, nil
+	}
+	includeSession := req.Filters.IncludeSessionContext && req.Filters.SessionID != "" && mode != engine.SearchModeCode
+	readSession := func(tx *sql.Tx, scope engine.Scope) error {
 		if includeSession {
 			guidance, err := sessionGuidance(ctx, tx, scope, req.Filters.SessionID)
 			if err != nil {
@@ -250,24 +311,16 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 		}
 		return nil
 	}
+	size := max(64, min(limit, 1024)*4)
 	rankScope := func(part *scopedRecall) {
 		scope := part.scope
-		query := part.vector
 		part.hits = map[[2]string]searchCandidate{}
 		part.err = e.store.WithReadTx(ctx, func(tx *sql.Tx) error {
-			// A model switch might have committed while the query was embedding.
-			if len(query) > 0 {
-				current, err := activeDatasetSpace(ctx, tx, scope.DatasetID)
-				if err != nil {
-					return err
-				}
-				if current.ID != part.space {
-					query = nil
-				}
+			query, err := currentQueryVector(tx, part)
+			if err != nil {
+				return err
 			}
 			filter := scopeFilter(scope)
-			var err error
-			size := max(64, min(limit, 1024)*4)
 			var lexical, neighbors []int64
 			if compiled.Match != "" {
 				lexical, err = ftsCandidates(ctx, tx, compiled, filter, size)
@@ -275,14 +328,15 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 					return err
 				}
 			}
-			if len(query) > 0 {
+			hybrid := len(query) > 0 && mode != engine.SearchModeGraph
+			if hybrid {
 				neighbors, err = knnCandidates(ctx, tx, scope, query, size, filter)
 				if err != nil {
 					return err
 				}
 			}
-			if mode == engine.SearchModeGraph {
-				support, err := queryGraph(tx, scope, filter)
+			if mode == engine.SearchModeGraph || (mode == engine.SearchModeHybrid && len(scopes) == 1) {
+				support, err := queryGraph(tx, part, filter, query, lexical)
 				if err != nil {
 					return err
 				}
@@ -291,14 +345,20 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 					if err != nil {
 						return err
 					}
-					lexical = uniqueIDs(append(ids, lexical...))
+					if mode == engine.SearchModeGraph {
+						lexical = uniqueIDs(append(ids, lexical...))
+					} else {
+						lexical = uniqueIDs(append(lexical, ids...))
+					}
 				}
+			} else if mode == engine.SearchModeHybrid {
+				part.lexical, part.neighbors = lexical, neighbors
 			}
-			if err := scoreCandidates(ctx, tx, scope.DatasetID, lexical, neighbors, len(query) > 0, part.hits); err != nil {
+			if err := scoreCandidates(ctx, tx, scope.DatasetID, lexical, neighbors, hybrid, part.hits); err != nil {
 				return err
 			}
 			if len(scopes) == 1 {
-				return readContext(tx, scope, filter, mode == engine.SearchModeHybrid)
+				return readSession(tx, scope)
 			}
 			return nil
 		})
@@ -320,28 +380,52 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 		}
 		group.Wait()
 	}
-	for _, part := range scopes {
+	for i := range scopes {
+		part := &scopes[i]
 		if part.err != nil {
 			return out, part.err
+		}
+		readGraph := mode == engine.SearchModeHybrid && compiled.Match != "" && selectedSeeds < 10
+		if len(scopes) > 1 && (readGraph || includeSession) {
+			err := e.store.WithReadTx(ctx, func(tx *sql.Tx) error {
+				if readGraph {
+					query, err := currentQueryVector(tx, part)
+					if err != nil {
+						return err
+					}
+					filter := scopeFilter(part.scope)
+					docs, err := queryGraph(tx, part, filter, query, part.lexical)
+					if err != nil {
+						return err
+					}
+					if len(docs) > 0 {
+						ids, err := supportingChunks(ctx, tx, filter, docs, size)
+						if err != nil {
+							return err
+						}
+						lexical := uniqueIDs(append(part.lexical, ids...))
+						if len(lexical) > len(part.lexical) {
+							clear(part.hits)
+							neighbors := part.neighbors
+							if len(query) == 0 {
+								neighbors = nil
+							}
+							if err := scoreCandidates(ctx, tx, part.scope.DatasetID, lexical, neighbors, len(query) > 0, part.hits); err != nil {
+								return err
+							}
+						}
+					}
+				}
+				return readSession(tx, part.scope)
+			})
+			if err != nil {
+				return out, err
+			}
 		}
 		for key, hit := range part.hits {
 			if prior, exists := candidates[key]; !exists || betterCandidate(hit, prior) {
 				candidates[key] = hit
 			}
-		}
-		if len(scopes) == 1 {
-			continue
-		}
-		readGraph := mode == engine.SearchModeHybrid && compiled.Match != "" && selectedSeeds < 10
-		if !readGraph && !includeSession {
-			continue
-		}
-		err := e.store.WithReadTx(ctx, func(tx *sql.Tx) error {
-			filter := scopeFilter(part.scope)
-			return readContext(tx, part.scope, filter, readGraph)
-		})
-		if err != nil {
-			return out, err
 		}
 	}
 	ranked := make([]searchCandidate, 0, len(candidates))
@@ -531,6 +615,59 @@ func supportingChunks(ctx context.Context, tx *sql.Tx, scope recallScope, docs [
 	}
 	return collectRows(rows, func(rows *sql.Rows) (int64, error) { var id int64; err := rows.Scan(&id); return id, err })
 }
+
+func lexicalDocGraphEdgesSQL() string {
+	// Start with the bounded list of lexical matches and look up chunks by row ID.
+	return `WITH docs AS MATERIALIZED (
+ SELECT c.document_id,d.content_hash,MIN(r.key) AS pos
+ FROM json_each(?1) r
+ CROSS JOIN chunks c ON c.id=r.value
+ CROSS JOIN documents d ON d.dataset_id=c.dataset_id AND d.id=c.document_id
+ WHERE c.dataset_id=?2 AND c.document_id IS NOT NULL AND ` + activeNonCodeGraphSource + `
+ GROUP BY c.document_id ORDER BY pos LIMIT 5
+ )
+ SELECT g.id,g.src_id,g.dst_id FROM docs
+ CROSS JOIN edge_sources s INDEXED BY idx_edge_sources_doc
+   ON s.dataset_id=?2 AND s.document_id=docs.document_id AND s.content_hash=docs.content_hash
+ CROSS JOIN edges g ON g.dataset_id=s.dataset_id AND g.id=s.edge_id
+ WHERE g.superseded_by IS NULL AND g.rel<>'defines'
+ GROUP BY g.id ORDER BY MIN(docs.pos),g.seq DESC LIMIT 30`
+}
+
+func lexicalDocGraphSeeds(ctx context.Context, tx *sql.Tx, ds string, lexical []int64, excludeCode bool, filter *recallScope) ([]aliasSeed, error) {
+	rows, err := tx.QueryContext(ctx, lexicalDocGraphEdgesSQL(), jsonList(lexical[:min(len(lexical), 32)]), ds)
+	if err != nil {
+		return nil, err
+	}
+	type endpoints struct{ id, source, target string }
+	edges, err := collectRows(rows, func(rows *sql.Rows) (endpoints, error) {
+		var edge endpoints
+		err := rows.Scan(&edge.id, &edge.source, &edge.target)
+		return edge, err
+	})
+	if err != nil || len(edges) == 0 {
+		return nil, err
+	}
+	var docs map[string][]string
+	if filter != nil && !filter.graphSourceOnly {
+		ids := make([]string, 0, len(edges))
+		for _, edge := range edges {
+			ids = append(ids, edge.id)
+		}
+		docs, err = edgeActiveDocIDs(ctx, tx, ds, ids, filter)
+		if err != nil {
+			return nil, err
+		}
+	}
+	entityIDs := make([]string, 0, 2*len(edges))
+	for _, edge := range edges {
+		if docs == nil || len(docs[edge.id]) > 0 {
+			entityIDs = append(entityIDs, edge.source, edge.target)
+		}
+	}
+	return orderedGraphEntitySeeds(ctx, tx, ds, entityIDs, excludeCode)
+}
+
 func uniqueIDs(ids []int64) []int64 {
 	out := make([]int64, 0, len(ids))
 	seen := map[int64]bool{}

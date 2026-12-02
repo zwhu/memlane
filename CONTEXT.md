@@ -17,7 +17,9 @@ _Avoid_: Agent 整理通道、整理通道、模型通道、补全端点、补�
 
 **单一 Go 二进制与三段分层**：`cmd/memlane` 收口 `app` | `daemon` | `hook` | `mcp` | `setup` | `dev`。三段分别为零业务底座 `kit/*`、领域与应用层 `core/*`（含隔离的原生引擎）和 `app/*`（六个无环页面包及 `app/api`）、最小非 Go 区（`engine/agents/pi/` 无状态 TypeScript 扩展和 `web/official-graph/` 沙箱 JS/TS 图谱，以及 `web/website/` 静态官网）。全仓 `0` 个 `.py` 文件，工程命令由仅用标准库的独立 Go 工具 `tools/devtool/` 与薄 POSIX sh 包装器驱动。产品运行时零 Python、Cognee、uv、venv。
 
-**原生日常库**：新库默认 `~/.memlane/library-native`。其中 `memlane.sqlite3` 为 schema v25 四表治理库，`memory.sqlite3` 为 schema v2 原生记忆库，含 14 张物理业务表、FTS5 与按维度创建的 `vec0` 虚表，支持 `v0 → v2` 无损迁移。两库均为 `0600`，启用 WAL 与 `journal_size_limit`。历史 Cognee 库只读保护，原生启动拒绝打开。空引擎配置默认 `native`，显式 `cognee` 返回退役错误。
+**原生日常库**：新库默认 `~/.memlane/library-native`。其中 `memlane.sqlite3` 为 schema v25 四表治理库，`memory.sqlite3` 为 schema v3 原生记忆库（`PRAGMA user_version=3`），含 15 张物理业务表（含 `graph_vectors`）、FTS5 虚表 `chunks_fts`、`graph_fts` 和按维度创建的 `chunks_vec_<DIMS>`、`graph_vec_<DIMS>` 虚表，支持 `v0 → v3` 与 `v2 → v3` 原子无损迁移。两库均为 `0600`，启用 WAL 与 `journal_size_limit`。历史 Cognee 库只读保护，原生启动拒绝打开。空引擎配置默认 `native`，显式 `cognee` 返回退役错误。
+
+**图谱词法召回**：`graph_fts` 是复用 `graph_vectors` 的 FTS5 外部内容虚表。纯 FTS5 模式也能按实体名、别名、摘要和关系文本选种。`SearchModeHybrid` 还能从 FTS5 命中文档通过 `edge_sources` 进入图谱，展开一跳跨文档关系。
 
 ### 二、两层记忆内容与「采集 → 提炼」链路
 

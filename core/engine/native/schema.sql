@@ -276,3 +276,40 @@ CREATE TABLE IF NOT EXISTS file_scan_runs (
     FOREIGN KEY(dataset_id, root_id) REFERENCES project_content_roots(dataset_id, root_id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_file_scan_runs_ds ON file_scan_runs(dataset_id, started_at DESC);
+
+-- Graph vector schema (v3)
+CREATE INDEX IF NOT EXISTS idx_entity_aliases_entity ON entity_aliases(entity_id, dataset_id, norm_alias);
+CREATE TABLE IF NOT EXISTS graph_vectors (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    dataset_id         TEXT NOT NULL REFERENCES datasets(id) ON DELETE RESTRICT,
+    target_kind        TEXT NOT NULL CHECK(target_kind IN ('entity','edge')),
+    target_id          TEXT NOT NULL,
+    text               TEXT NOT NULL,
+    exact_tokens       TEXT NOT NULL DEFAULT '',
+    fts_tokens         TEXT NOT NULL DEFAULT '',
+    content_hash       TEXT NOT NULL,
+    embed_space_id     TEXT NULL REFERENCES embedding_spaces(id) ON DELETE SET NULL,
+    embed_content_hash TEXT NOT NULL DEFAULT '',
+    embedded_at        TEXT NOT NULL DEFAULT '',
+    vector_state       TEXT NOT NULL DEFAULT 'pending'
+                       CHECK(vector_state IN ('pending','indexed','embed_unavailable','embed_failed','stale')),
+    vector_error       TEXT NOT NULL DEFAULT '',
+    updated_at         TEXT NOT NULL,
+    UNIQUE(dataset_id, target_kind, target_id)
+);
+CREATE INDEX IF NOT EXISTS idx_graph_vec_embed ON graph_vectors(dataset_id, embed_space_id);
+CREATE VIRTUAL TABLE IF NOT EXISTS graph_fts USING fts5(
+    exact_tokens,
+    fts_tokens,
+    content='graph_vectors',
+    content_rowid='id',
+    tokenize='unicode61'
+);
+
+-- Created on demand for each embedding dimension:
+-- CREATE VIRTUAL TABLE IF NOT EXISTS graph_vec_<DIMS> USING vec0(
+--     dataset_id   text partition key,
+--     graph_vec_id integer primary key,
+--     target_kind  text,
+--     embedding    float[<DIMS>]
+-- );

@@ -333,7 +333,7 @@ func (e *Engine) Extract(ctx context.Context, req engine.ExtractRequest) (out en
 		return engine.ExtractResult{}, modelErr
 	}
 	out.OK = true
-	if e.embedder != nil && req.Mode == engine.ExtractModeSessions && len(out.TouchedDocIDs) > 0 {
+	if e.embedder != nil && len(out.TouchedDocIDs) > 0 && (req.Mode == engine.ExtractModeSessions || req.Mode == engine.ExtractModeDocuments) {
 		e.scheduleBackfill(ds)
 	}
 	return out, nil
@@ -990,7 +990,7 @@ func (e *Engine) supersedeMemory(ctx context.Context, tx *sql.Tx, ds, newDoc, le
 		if _, err := e.chunks.DeleteByDocumentTx(ctx, tx, ds, entry[0]); err != nil {
 			return err
 		}
-		if err := deleteGraphDocumentSources(ctx, tx, ds, entry[0]); err != nil {
+		if _, err := deleteGraphDocumentSources(ctx, tx, ds, entry[0]); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE documents SET lifecycle_state='superseded',superseded_by_doc=?,index_revoked_at=?,updated_at=? WHERE dataset_id=? AND id=?`, winner, stamp, stamp, ds, entry[0]); err != nil {

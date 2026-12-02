@@ -659,7 +659,8 @@ func (e *Engine) DeleteItem(ctx context.Context, scope engine.Scope, id string) 
 		return err
 	}
 	defer end()
-	return e.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
+	var revived bool
+	err = e.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
 		ds := scope.DatasetID
 		if err := requireDataset(ctx, tx, ds); err != nil {
 			return err
@@ -675,12 +676,17 @@ func (e *Engine) DeleteItem(ctx context.Context, scope engine.Scope, id string) 
 		if _, err := e.chunks.DeleteByDocumentTx(ctx, tx, ds, id); err != nil {
 			return err
 		}
-		if err := deleteGraphDocumentSources(ctx, tx, ds, id); err != nil {
+		revived, err = deleteGraphDocumentSources(ctx, tx, ds, id)
+		if err != nil {
 			return err
 		}
 		_, err = tx.ExecContext(ctx, "UPDATE documents SET superseded_by_doc=NULL,lifecycle_state='deleted',index_revoked_at=?,updated_at=? WHERE dataset_id=? AND id=?", nowText(), nowText(), ds, id)
 		return err
 	})
+	if err == nil && revived {
+		e.scheduleBackfill(scope.DatasetID)
+	}
+	return err
 }
 func (e *Engine) PurgeDataset(ctx context.Context, ds string) error {
 	end, err := e.begin()
@@ -693,6 +699,9 @@ func (e *Engine) PurgeDataset(ctx context.Context, ds string) error {
 			return err
 		}
 		if _, err := e.chunks.DeleteByDatasetTx(ctx, tx, ds); err != nil {
+			return err
+		}
+		if err := deleteGraphVectorsByDatasetTx(ctx, tx, ds); err != nil {
 			return err
 		}
 		for _, query := range []string{"UPDATE edges SET superseded_by=NULL WHERE dataset_id=?", "UPDATE documents SET superseded_by_doc=NULL WHERE dataset_id=?", "DELETE FROM datasets WHERE id=?"} {

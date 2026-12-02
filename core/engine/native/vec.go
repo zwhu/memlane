@@ -77,8 +77,10 @@ func (chunkRepo) clearDatasetVectors(ctx context.Context, tx *sql.Tx, ds string)
 			}
 		}
 	}
-	_, err = tx.ExecContext(ctx, `UPDATE chunks SET vector_state='stale',vector_error='',embed_space_id=NULL,embed_content_hash='',embedded_at='' WHERE dataset_id=?`, ds)
-	return err
+	if _, err := tx.ExecContext(ctx, `UPDATE chunks SET vector_state='stale',vector_error='',embed_space_id=NULL,embed_content_hash='',embedded_at='' WHERE dataset_id=?`, ds); err != nil {
+		return err
+	}
+	return clearDatasetGraphVectors(ctx, tx, ds)
 }
 
 type datasetSpace struct {
@@ -175,12 +177,17 @@ func (e *Engine) startBackfills(ctx context.Context) error {
  OR (d.embed_backfill_state='ready' AND d.embed_building_space_id IS NULL
      AND (a.provider<>? OR a.model<>? OR (? > 0 AND a.dims<>?)))
  OR (d.embed_backfill_state='ready' AND d.embed_active_space_id IS NOT NULL
- AND EXISTS(SELECT 1 FROM chunks WHERE dataset_id=d.id AND `+activeChunkSQL+`
+ AND (
+ EXISTS(SELECT 1 FROM chunks WHERE dataset_id=d.id AND `+activeChunkSQL+`
  AND (chunks.embed_space_id IS NULL OR chunks.embed_space_id<>d.embed_active_space_id
-      OR chunks.embed_content_hash<>chunks.content_hash)))
+      OR chunks.embed_content_hash<>chunks.content_hash))
+ OR EXISTS(SELECT 1 FROM graph_vectors WHERE dataset_id=d.id AND `+activeGraphVectorSQL+`
+ AND (graph_vectors.embed_space_id IS NULL OR graph_vectors.embed_space_id<>d.embed_active_space_id
+      OR graph_vectors.embed_content_hash<>graph_vectors.content_hash))))
  OR (d.embed_active_space_id IS NULL
  AND d.embed_backfill_state IN ('idle','degraded_fts')
- AND EXISTS(SELECT 1 FROM chunks WHERE dataset_id=d.id AND `+activeChunkSQL+"))", info.Provider, info.Model, info.Dims, info.Dims)
+ AND (EXISTS(SELECT 1 FROM chunks WHERE dataset_id=d.id AND `+activeChunkSQL+`)
+ OR EXISTS(SELECT 1 FROM graph_vectors WHERE dataset_id=d.id AND `+activeGraphVectorSQL+")))", info.Provider, info.Model, info.Dims, info.Dims)
 		if err != nil {
 			return err
 		}
@@ -279,7 +286,9 @@ const missingEmbeddingSQL = `(chunks.embed_space_id IS NULL OR chunks.embed_spac
 
 func promoteSpace(ctx context.Context, tx *sql.Tx, ds, space string) error {
 	_, err := tx.ExecContext(ctx, `UPDATE datasets SET embed_active_space_id=embed_building_space_id,embed_building_space_id=NULL,embed_backfill_state='ready',embed_last_error='',embed_updated_at=?
- WHERE id=? AND embed_building_space_id=? AND NOT EXISTS(SELECT 1 FROM chunks WHERE dataset_id=? AND `+activeChunkSQL+" AND "+missingEmbeddingSQL+")", nowText(), ds, space, ds, space)
+ WHERE id=? AND embed_building_space_id=? AND NOT EXISTS(SELECT 1 FROM chunks WHERE dataset_id=? AND `+activeChunkSQL+" AND "+missingEmbeddingSQL+`)
+ AND NOT EXISTS(SELECT 1 FROM graph_vectors WHERE dataset_id=? AND `+activeGraphVectorSQL+" AND "+missingGraphEmbeddingSQL+")",
+		nowText(), ds, space, ds, space, ds, space)
 	return err
 }
 
@@ -322,6 +331,7 @@ func (e *Engine) backfillDatasetEmbeddings(ctx context.Context, ds string, batch
 		var replaceReady string
 		var observed datasetSpace
 		var chunks []ChunkRecord
+		var graphRows []graphVectorRow
 		err := e.store.WithReadTx(ctx, func(tx *sql.Tx) error {
 			if err := requireDataset(ctx, tx, ds); err != nil {
 				return err
@@ -350,13 +360,17 @@ func (e *Engine) backfillDatasetEmbeddings(ctx context.Context, ds string, batch
 				}
 			}
 			chunks, err = readEmbeddingChunks(ctx, tx, ds, space.ID, " ORDER BY id LIMIT ?", batchSize)
+			if err != nil || len(chunks) > 0 {
+				return err
+			}
+			graphRows, err = readGraphEmbeddingRows(ctx, tx, ds, space.ID, batchSize)
 			return err
 		})
 		if err != nil {
 			return err
 		}
 		transitionOnly := replaceReady != "" && info.Dims > 0
-		if len(chunks) == 0 && !transitionOnly {
+		if len(chunks) == 0 && len(graphRows) == 0 && !transitionOnly {
 			if !building {
 				return nil
 			}
@@ -378,13 +392,23 @@ func (e *Engine) backfillDatasetEmbeddings(ctx context.Context, ds string, batch
 			if space.ID == "" {
 				target = info
 			}
-			vectors, err = e.embed(ctx, chunks, target)
+			if len(graphRows) > 0 {
+				vectors, err = e.embedGraphVectors(ctx, graphRows, target)
+			} else {
+				vectors, err = e.embed(ctx, chunks, target)
+			}
 			if err != nil {
 				// Keep the ready space eligible for reconciliation on the next Open.
 				if replaceReady != "" {
 					return err
 				}
-				if storageErr := e.markEmbeddingFailure(ctx, chunks, err, space.ID, &observed); storageErr != nil {
+				var storageErr error
+				if len(graphRows) > 0 {
+					storageErr = e.markGraphEmbeddingFailure(ctx, graphRows, err, space.ID, &observed)
+				} else {
+					storageErr = e.markEmbeddingFailure(ctx, chunks, err, space.ID, &observed)
+				}
+				if storageErr != nil {
 					return storageErr
 				}
 				return err
@@ -417,6 +441,9 @@ func (e *Engine) backfillDatasetEmbeddings(ctx context.Context, ds string, batch
 			}
 			if transitionOnly {
 				return nil
+			}
+			if len(graphRows) > 0 {
+				return writeGraphEmbeddings(ctx, tx, graphRows, space.ID, vectors)
 			}
 			return writeEmbeddings(ctx, tx, chunks, space.ID, vectors)
 		}); err != nil {
@@ -463,12 +490,17 @@ func writeEmbeddings(ctx context.Context, tx *sql.Tx, chunks []ChunkRecord, spac
 		wrote = true
 	}
 	if wrote && state.Building == space {
-		if _, err := tx.ExecContext(ctx, `UPDATE datasets SET embed_backfill_state='building',embed_last_error='',embed_updated_at=?
- WHERE id=? AND embed_building_space_id=? AND embed_backfill_state='degraded_fts'`, nowText(), ds, space); err != nil {
+		if err := resumeBuildingSpace(ctx, tx, ds, space); err != nil {
 			return err
 		}
 	}
 	return promoteSpace(ctx, tx, ds, space)
+}
+
+func resumeBuildingSpace(ctx context.Context, tx *sql.Tx, ds, space string) error {
+	_, err := tx.ExecContext(ctx, `UPDATE datasets SET embed_backfill_state='building',embed_last_error='',embed_updated_at=?
+ WHERE id=? AND embed_building_space_id=? AND embed_backfill_state='degraded_fts'`, nowText(), ds, space)
+	return err
 }
 
 func (e *Engine) markEmbeddingFailure(ctx context.Context, chunks []ChunkRecord, cause error, space string, observed *datasetSpace) error {
@@ -486,22 +518,15 @@ func (e *Engine) markEmbeddingFailure(ctx context.Context, chunks []ChunkRecord,
 			if err != nil || current != *observed {
 				return err
 			}
-			if state == VectorStateEmbedUnavailable {
-				_, err := tx.ExecContext(ctx, `UPDATE datasets SET embed_backfill_state='degraded_fts',embed_last_error=?,embed_updated_at=? WHERE id=?`, cause.Error(), nowText(), ds)
-				if err != nil {
-					return err
-				}
-			}
 		}
 		if space != "" {
-			result, err := tx.ExecContext(ctx, `UPDATE datasets SET embed_last_error=?,embed_updated_at=?,
- embed_backfill_state=CASE WHEN embed_building_space_id=? AND ? THEN 'degraded_fts' ELSE embed_backfill_state END
- WHERE id=? AND (embed_active_space_id=? OR embed_building_space_id=?)`, cause.Error(), nowText(), space, state == VectorStateEmbedUnavailable, ds, space, space)
-			if err != nil {
+			current, err := readDatasetSpace(ctx, tx, ds)
+			if err != nil || (current.Active != space && current.Building != space) {
 				return err
 			}
-			n, err := result.RowsAffected()
-			if err != nil || n == 0 {
+		}
+		if space != "" || observed != nil {
+			if err := recordEmbeddingFailure(ctx, tx, ds, space, state, cause.Error()); err != nil {
 				return err
 			}
 		}
@@ -519,6 +544,20 @@ func (e *Engine) markEmbeddingFailure(ctx context.Context, chunks []ChunkRecord,
 		}
 		return nil
 	})
+}
+
+func recordEmbeddingFailure(ctx context.Context, tx *sql.Tx, ds, space string, state VectorState, message string) error {
+	if space == "" {
+		if state != VectorStateEmbedUnavailable {
+			return nil
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE datasets SET embed_backfill_state='degraded_fts',embed_last_error=?,embed_updated_at=? WHERE id=?`, message, nowText(), ds)
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE datasets SET embed_last_error=?,embed_updated_at=?,
+ embed_backfill_state=CASE WHEN embed_building_space_id=? AND ? THEN 'degraded_fts' ELSE embed_backfill_state END WHERE id=?`,
+		message, nowText(), space, state == VectorStateEmbedUnavailable, ds)
+	return err
 }
 
 func knn(ctx context.Context, tx *sql.Tx, ds string, vector []float32, k int, restriction string, args ...any) ([]int64, error) {

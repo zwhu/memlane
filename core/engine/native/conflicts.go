@@ -520,13 +520,22 @@ func applySupersessions(ctx context.Context, tx *sql.Tx, ds string, proposals []
 			id = next.String
 		}
 	}
+	var supersededIDs []string
 	for old, next := range pending {
 		if cyclic[old] {
 			continue
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE edges SET superseded_by=?,superseded_at=? WHERE dataset_id=? AND id=? AND superseded_by IS NULL`, next, nowText(), ds, old); err != nil {
+		result, err := tx.ExecContext(ctx, `UPDATE edges SET superseded_by=?,superseded_at=? WHERE dataset_id=? AND id=? AND superseded_by IS NULL`, next, nowText(), ds, old)
+		if err != nil {
 			return err
 		}
+		count, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if count > 0 {
+			supersededIDs = append(supersededIDs, old)
+		}
 	}
-	return nil
+	return revokeGraphVectorsTx(ctx, tx, ds, GraphVectorTargetEdge, supersededIDs)
 }

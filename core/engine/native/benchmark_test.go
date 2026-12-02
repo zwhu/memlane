@@ -313,6 +313,9 @@ func buildScaleFixture(ctx context.Context, path string, s scaleFixtureSpec) (er
 			return err
 		}
 	}
+	if err := e.BackfillDatasetEmbeddings(ctx, scaleDataset, 256); err != nil {
+		return err
+	}
 	return checkScaleCounts(ctx, e, s)
 }
 

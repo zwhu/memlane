@@ -500,11 +500,11 @@ func (e *Engine) commitCodeFile(ctx context.Context, tx *sql.Tx, f scannedFile, 
 		scan.AddedCount++
 	} else {
 		renamed := old.hash == f.hash
-		entities, _, err := revokeGraphDocumentSourcesCollect(ctx, tx, ds, id, "", renamed)
+		revoked, err := revokeGraphDocumentSourcesCollect(ctx, tx, ds, id, "", renamed)
 		if err != nil {
 			return err
 		}
-		*affected = append(*affected, entities...)
+		*affected = append(*affected, revoked.affected...)
 		metaUpdate := "?"
 		if renamed {
 			metaUpdate = `json_patch(` + graphMetadata + `,?)`
