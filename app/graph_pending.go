@@ -112,7 +112,7 @@ func (a *App) graphPendingHint(c *ui.Context, p Project) {
 		dotState = "run"
 	}
 	if s.Preview != nil && s.Preview.Steps > 0 {
-		label = fmt.Sprintf("当前可建图：缓存中的 %d 个会话 · %d 条工具记录", s.Preview.Sessions, s.Preview.Steps)
+		label = fmt.Sprintf("当前可建图：缓存中的 %d 个会话 · %d 条工具记录 · 建图消耗较多 LLM Token", s.Preview.Sessions, s.Preview.Steps)
 		dotState = "idle"
 	}
 	if s.Preview != nil && settings.ToolGraphActive(s.Preview.Job) {

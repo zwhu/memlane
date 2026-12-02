@@ -193,7 +193,7 @@ func (a *Controller) toolGraphAction(action string) {
 }
 
 func (a *Controller) toolGraphDialog(c *ui.Context) {
-	tok := a.tokens()
+	tok := a.toolGraphTokens()
 	s := &a.toolGraph
 	if !s.Open || a.isSetupOnlyRuntime() {
 		return
@@ -212,7 +212,7 @@ func (a *Controller) toolGraphDialog(c *ui.Context) {
 	completed := s.completedReview()
 	hint := ""
 	if !unsupported && !blocked && !completed && !s.ScopeChanged && s.Preview != nil && s.Preview.Sessions > 0 {
-		hint = "开始建图会调用当前模型并消耗 Token。"
+		hint = "开始建图会调用当前模型，消耗较多 LLM Token、成本较高。"
 	}
 	kitui.Dialog(c, tok, &s.Open, kitui.DialogOptions{
 		Key:             "tool-graph-modal",

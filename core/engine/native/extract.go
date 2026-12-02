@@ -513,7 +513,7 @@ func (e *Engine) readSessionEntries(ctx context.Context, req engine.ExtractReque
 		rows, err := tx.QueryContext(ctx, `SELECT id,dataset_id,session_id,user_id,agent_id,kind,content_hash,payload_json,context_date,distill_state,created_at
   FROM raw_entries WHERE dataset_id=? AND (?='' OR user_id=?)
   AND (? OR session_id IN (SELECT value FROM json_each(?))) AND (
-  (? AND id IN (SELECT value FROM json_each(?))) OR (NOT ? AND distill_state IN ('pending','deferred_overflow','model_failed')))`,
+  (? AND id IN (SELECT value FROM json_each(?))) OR (NOT ? AND kind='qa' AND distill_state IN ('pending','deferred_overflow','model_failed')))`,
 			req.Scope.DatasetID, req.Scope.UserID, req.Scope.UserID, len(req.SessionIDs) == 0, jsonList(req.SessionIDs), len(req.ExpectedEntryIDs) > 0, jsonList(req.ExpectedEntryIDs), len(req.ExpectedEntryIDs) > 0)
 		if err != nil {
 			return err

@@ -34,8 +34,15 @@ func (a *Controller) saveToolGraphSetting(project string, enabled *bool) {
 	})
 }
 
+func (a *Controller) toolGraphTokens() *kitui.Tokens {
+	tok := *a.tokens()
+	// Cost and delivery policy carry information users need to make a choice.
+	tok.Text3 = tok.Text2
+	return &tok
+}
+
 func (a *Controller) globalToolGraphSettings(c *ui.Context) {
-	tok := a.tokens()
+	tok := a.toolGraphTokens()
 	if a.isSetupOnlyRuntime() {
 		return
 	}
@@ -43,15 +50,15 @@ func (a *Controller) globalToolGraphSettings(c *ui.Context) {
 	desc := "正在读取工具消息的提炼设置。"
 	if a.access.Loaded {
 		if enabled {
-			desc = "当前开启，新收到的工具记录可作为会话提炼证据。项目可单独设置。"
+			desc = "当前开启，新收到的工具记录会参与会话提炼（消耗较多 LLM Token、成本较高）。项目可单独设置。"
 		} else {
-			desc = "当前关闭，新收到的工具记录只在本地归档。项目可单独设置。"
+			desc = "当前关闭，工具记录仅本地归档，未提炼的工具记录不会再送入会话提炼。项目可单独设置。"
 		}
 	}
 	if a.access.Message != "" {
 		message := a.access.Message
 		if message == "设置已保存；生效状态以官方核对结果为准" {
-			message = "已保存，新设置适用于以后接收的工具记录。"
+			message = "已保存；关闭后会立即停止未提炼工具记录参与提炼，开启仅适用于以后接收的新记录。"
 		}
 		desc = message
 	}
@@ -98,7 +105,7 @@ func (a *Controller) codeSearchSupported() bool {
 }
 
 func (a *Controller) projectToolGraphSettings(c *ui.Context, project AccessProject) {
-	tok := a.tokens()
+	tok := a.toolGraphTokens()
 	if a.isSetupOnlyRuntime() {
 		kitui.Group(c, tok, "工具记录与图谱", "", nil, func() {
 			kitui.Row(c, tok, kitui.RowOptions{
@@ -117,9 +124,9 @@ func (a *Controller) projectToolGraphSettings(c *ui.Context, project AccessProje
 			selected = 1
 		}
 	}
-	state := "当前关闭"
+	desc := "当前关闭 · 工具记录仅本地归档，未提炼记录不再送入会话提炼；开启会消耗较多 LLM Token、成本较高。"
 	if project.ToolGraph.Effective {
-		state = "当前开启"
+		desc = "当前开启 · 提炼工具记忆会消耗较多 LLM Token、成本较高；关闭后仅本地归档，未提炼记录不再送入提炼。"
 	}
 	supported := a.toolGraphSupported()
 	var headerAction func()
@@ -132,7 +139,7 @@ func (a *Controller) projectToolGraphSettings(c *ui.Context, project AccessProje
 		kitui.Row(c, tok, kitui.RowOptions{
 			Key:   "project-tool-graph-row-" + project.ID,
 			Title: "工具消息参与会话提炼",
-			Desc:  state + " · 开启后，新收到的工具记录可作为会话提炼证据。",
+			Desc:  desc,
 			Control: func() {
 				kitui.Segmented(c, tok, "project-tool-graph-"+project.ID, "工具消息参与会话提炼", &selected, []string{"跟随全局", "开启", "关闭"}, func() {
 					if a.access.Busy {

@@ -585,24 +585,37 @@ func TestToolGraphGlobalProjectSettingsAndCostConfirmation(t *testing.T) {
 	a := projectUIFixture()
 	a.access.Loaded = true
 	p := AccessProject{ID: "p", Name: "项目", ToolGraph: ToolGraphSettings{Source: "global"}}
+	const projectDisabled = "当前关闭 · 工具记录仅本地归档，未提炼记录不再送入会话提炼；开启会消耗较多 LLM Token、成本较高。"
+	const projectEnabled = "当前开启 · 提炼工具记忆会消耗较多 LLM Token、成本较高；关闭后仅本地归档，未提炼记录不再送入提炼。"
 	tt := ui.NewTester(func(c *ui.Context) {
 		ui.Column(c).Fill().Padding(24).Gap(20).Children(func() { a.globalToolGraphSettings(c); a.projectToolGraphSettings(c, p) })
 	}, 1200, 820)
-	for _, text := range []string{"工具消息参与会话提炼", "跟随全局", "开启", "关闭", "预览建图范围", "当前关闭 · 开启后，新收到的工具记录可作为会话提炼证据。"} {
+	for _, text := range []string{"工具消息参与会话提炼", "跟随全局", "开启", "关闭", "预览建图范围", projectDisabled} {
 		if !tt.HasText(text) {
 			t.Fatal("missing setting", text)
 		}
 	}
-	const enabled = "当前开启，新收到的工具记录可作为会话提炼证据。项目可单独设置。"
-	const disabled = "当前关闭，新收到的工具记录只在本地归档。项目可单独设置。"
+	const enabled = "当前开启，新收到的工具记录会参与会话提炼（消耗较多 LLM Token、成本较高）。项目可单独设置。"
+	const disabled = "当前关闭，工具记录仅本地归档，未提炼的工具记录不会再送入会话提炼。项目可单独设置。"
 	if !tt.HasText(disabled) {
 		t.Fatal("global policy does not explain archive-only tools")
 	}
 	a.access.Directory.ToolGraph.GlobalEnabled = true
+	p.ToolGraph.Effective = true
 	tt.Frame()
 	if !tt.HasText(enabled) || tt.HasText(disabled) {
 		t.Fatal("global policy does not reflect enabled tool evidence")
 	}
+	if !tt.HasText(projectEnabled) || tt.HasText(projectDisabled) {
+		t.Fatal("project policy does not reflect enabled tool evidence")
+	}
+	a.access.Message = "设置已保存；生效状态以官方核对结果为准"
+	tt.Frame()
+	if !tt.HasText("已保存；关闭后会立即停止未提炼工具记录参与提炼，开启仅适用于以后接收的新记录。") {
+		t.Fatal("saved policy does not explain the effect on existing records")
+	}
+	a.access.Message = ""
+	tt.Frame()
 	projectOnly := ui.NewTester(func(c *ui.Context) {
 		ui.Column(c).Fill().Padding(24).Children(func() { a.projectToolGraphSettings(c, p) })
 	}, 1200, 820)
@@ -617,7 +630,7 @@ func TestToolGraphGlobalProjectSettingsAndCostConfirmation(t *testing.T) {
 	fixtureImage(t, tt, "tool-graph-settings")
 	a.toolGraph = toolGraphUIState{Open: true, Project: "p", Preview: &ToolGraphPreview{Sessions: 2, Steps: 7, Token: "reviewed"}}
 	tt = ui.NewTester(func(c *ui.Context) { ui.Column(c).Fill(); a.toolGraphDialog(c) }, 1200, 820)
-	for _, text := range []string{"工具记录建图", "采集到的工具记录会自动保存在「原始记录」中。需要在图谱中查看工具、文件等关系时，可以手动建图。", "可建图：2 个会话 · 7 条工具记录", "仅统计本地记忆引擎中仍可用且尚未建图的工具记录。", "开始建图", "开始建图会调用当前模型并消耗 Token。"} {
+	for _, text := range []string{"工具记录建图", "采集到的工具记录会自动保存在「原始记录」中。需要在图谱中查看工具、文件等关系时，可以手动建图。", "可建图：2 个会话 · 7 条工具记录", "仅统计本地记忆引擎中仍可用且尚未建图的工具记录。", "开始建图", "开始建图会调用当前模型，消耗较多 LLM Token、成本较高。"} {
 		if !tt.HasText(text) {
 			t.Fatal("missing reviewed/cost boundary", text)
 		}
@@ -702,7 +715,7 @@ func TestToolGraphCompletedScopeClosesOldConfirmation(t *testing.T) {
 	drainReading(t, updates, func() bool { return !a.toolGraph.Busy })
 	tt := ui.NewTester(func(c *ui.Context) { ui.Column(c).Fill(); a.toolGraphDialog(c) }, 1200, 820)
 	if !tt.HasText("本次已处理：1 个会话 · 3 条工具记录") ||
-		tt.HasText("可建图：1 个会话 · 3 条工具记录") || tt.HasText("开始建图会调用当前模型并消耗 Token。") || tt.HasText("开始建图") || !tt.HasText("重新预览") {
+		tt.HasText("可建图：1 个会话 · 3 条工具记录") || tt.HasText("开始建图会调用当前模型，消耗较多 LLM Token、成本较高。") || tt.HasText("开始建图") || !tt.HasText("重新预览") {
 		t.Fatal("completed scope is still displayed as actionable", tt.Texts())
 	}
 	if os.Getenv("MEMLANE_OVERVIEW_UI_EVIDENCE") != "" {

@@ -528,6 +528,10 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Age
 		writeError(w, 400, "invalid_kind", "unsupported ingest kind")
 		return
 	}
+	if req.Kind == engine.IngestKindDocument && req.ExtractMode == captureExtractToolGraph {
+		writeError(w, 400, "invalid_extract_mode", "tool graph extraction requires explicit review")
+		return
+	}
 	var content any
 	decoder := json.NewDecoder(strings.NewReader(string(req.Content)))
 	decoder.UseNumber()

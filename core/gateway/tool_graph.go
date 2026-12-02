@@ -25,11 +25,6 @@ type toolGraphSettingsView struct {
 	ChangedAt     string `json:"changed_at,omitempty"`
 }
 
-type toolGraphStoredConfig struct {
-	Enabled   *bool  `json:"enabled"`
-	ChangedAt string `json:"changed_at,omitempty"`
-}
-
 type toolGraphJobView struct {
 	OperationID string `json:"operation_id"`
 	Status      string `json:"status"`
@@ -105,20 +100,8 @@ const (
 	toolGraphMaxActiveJobTTL = 2 * time.Hour
 )
 
-func parseToolGraphStoredConfig(raw string) toolGraphStoredConfig {
-	raw = strings.TrimSpace(raw)
-	if raw == "" || raw == "{}" || raw == "null" {
-		return toolGraphStoredConfig{}
-	}
-	var cfg toolGraphStoredConfig
-	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
-		return toolGraphStoredConfig{}
-	}
-	return cfg
-}
-
 func computeToolGraphSettings(defaultsJSON string, projectJSON *string) toolGraphSettingsView {
-	defCfg := parseToolGraphStoredConfig(defaultsJSON)
+	defCfg := domain.ParseToolGraphConfig(defaultsJSON)
 	globalEnabled := defCfg.Enabled != nil && *defCfg.Enabled
 	view := toolGraphSettingsView{
 		GlobalEnabled: globalEnabled,
@@ -129,7 +112,7 @@ func computeToolGraphSettings(defaultsJSON string, projectJSON *string) toolGrap
 	if projectJSON == nil {
 		return view
 	}
-	projCfg := parseToolGraphStoredConfig(*projectJSON)
+	projCfg := domain.ParseToolGraphConfig(*projectJSON)
 	view.Override = projCfg.Enabled
 	if projCfg.Enabled != nil {
 		view.Effective = *projCfg.Enabled
@@ -187,47 +170,9 @@ func (s *Server) updateToolGraphSettings(w http.ResponseWriter, r *http.Request)
 		writeDomainError(w, err)
 		return
 	}
-	defaults, err := s.cfg.Store.GetRegistryDefaults(ctx)
-	if err != nil {
+	if err := s.cfg.Store.UpdateToolGraphSettings(ctx, projectID, in.Enabled, toolGraphNowUTC()); err != nil {
 		writeDomainError(w, err)
 		return
-	}
-	now := toolGraphNowUTC()
-	if projectID == "" {
-		cur := parseToolGraphStoredConfig(defaults.ToolGraphJSON)
-		oldEnabled := cur.Enabled != nil && *cur.Enabled
-		if oldEnabled != *in.Enabled {
-			raw, _ := json.Marshal(toolGraphStoredConfig{Enabled: in.Enabled, ChangedAt: now})
-			defaults.ToolGraphJSON = string(raw)
-			defaults.Revision++
-			if err := s.cfg.Store.UpsertRegistryDefaults(ctx, defaults); err != nil {
-				writeDomainError(w, err)
-				return
-			}
-		}
-		s.listProjects(w, r)
-		return
-	}
-
-	proj, err := s.cfg.Store.GetProject(ctx, projectID)
-	if err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	cur := parseToolGraphStoredConfig(proj.ToolGraphJSON)
-	changed := (cur.Enabled == nil) != (in.Enabled == nil) || (cur.Enabled != nil && in.Enabled != nil && *cur.Enabled != *in.Enabled)
-	if changed {
-		raw, _ := json.Marshal(toolGraphStoredConfig{Enabled: in.Enabled, ChangedAt: now})
-		proj.ToolGraphJSON = string(raw)
-		if err := s.cfg.Store.UpsertProject(ctx, proj); err != nil {
-			writeDomainError(w, err)
-			return
-		}
-		defaults.Revision++
-		if err := s.cfg.Store.UpsertRegistryDefaults(ctx, defaults); err != nil {
-			writeDomainError(w, err)
-			return
-		}
 	}
 	s.listProjects(w, r)
 }
@@ -238,7 +183,8 @@ func (s *Server) projectTraceSessionIDs(ctx context.Context, projectID, datasetI
 			SELECT session_id FROM conversation WHERE record_kind='session' AND dataset_id=? AND session_id<>''
 			UNION
 			SELECT session_id FROM capture_messages WHERE project_id=? AND kind='capture_trace' AND session_id<>''
-			AND delivery_purpose<>'archive_only' AND archive_state<>'deleted'
+			AND (delivery_purpose<>'archive_only' OR capture_phase='saved' AND COALESCE(entry_id,'')<>'')
+			AND archive_state<>'deleted'
 		) t WHERE NOT EXISTS (
 			SELECT 1 FROM capture_messages other WHERE other.session_id=t.session_id AND other.dataset_id<>?
 			AND (other.receipt_status='saved' OR other.status='processing')

@@ -225,7 +225,7 @@ func TestGraphPendingShowsOfficialUnprocessedScopeWithoutStartingWork(t *testing
 	tt := ui.NewTester(a.View, 1200, 820)
 	// MyGo Texts includes both the button's accessibility label and its visible text.
 	hasSinglePreviewButton := func() bool { return strings.Count(strings.Join(tt.Texts(), "\n"), "预览建图范围") == 2 }
-	const pending = "当前可建图：缓存中的 2 个会话 · 47 条工具记录"
+	const pending = "当前可建图：缓存中的 2 个会话 · 47 条工具记录 · 建图消耗较多 LLM Token"
 	if !tt.HasText(pending) || !hasSinglePreviewButton() {
 		t.Fatal("pending official scope is not visible", tt.Texts())
 	}

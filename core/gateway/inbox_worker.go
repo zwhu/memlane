@@ -597,6 +597,7 @@ func (w *InboxWorker) flushSession(ctx context.Context, job domain.SessionFlushJ
 
 var errExtractionResultUnconfirmed = errors.New("extraction result unconfirmed")
 var errExtractionNotStarted = errors.New("extraction request not started")
+var errExtractionSkippedNoEntries = errors.New("extraction skipped: no entries")
 var errArchiveDeliveryUnconfirmed = errors.New("capture delivery result unconfirmed")
 
 func authorizeArchivedExtraction(ctx context.Context, store *domain.Store, job domain.SessionFlushJob) error {
@@ -636,11 +637,20 @@ func runCaptureExtraction(ctx context.Context, store *domain.Store, runner engin
 	if err := authorizeArchivedExtraction(ctx, store, job); err != nil {
 		return engine.ExtractResult{}, extractionBeforeRequest(err)
 	}
-	if err := store.BeginSessionExtractionRequest(ctx, job); err != nil {
-		return engine.ExtractResult{}, extractionBeforeRequest(err)
-	}
 	if req.Mode == engine.ExtractModeSessions {
+		hasWork, err := store.BeginSessionExtractionAttempt(ctx, &job)
+		if err != nil {
+			return engine.ExtractResult{}, extractionBeforeRequest(err)
+		}
+		if !hasWork || len(job.EntryIDs) == 0 {
+			return engine.ExtractResult{}, errExtractionSkippedNoEntries
+		}
 		req.ExpectedEntryIDs = job.EntryIDs
+	} else if err := store.BeginSessionExtractionRequest(ctx, job); err != nil {
+		if errors.Is(err, domain.ErrToolGraphExtractionSkipped) {
+			return engine.ExtractResult{}, errExtractionSkippedNoEntries
+		}
+		return engine.ExtractResult{}, extractionBeforeRequest(err)
 	}
 	req.AttemptID = job.AttemptID
 	req.OnEnginePhase = func(phase string) error {
@@ -693,6 +703,12 @@ func runImmediateCaptureExtraction(ctx context.Context, store *domain.Store, run
 func runImmediateCaptureExtractionWithPublished(ctx context.Context, store *domain.Store, runner engine.MemoryEngine, items []domain.CaptureInboxItem, req engine.ExtractRequest, publish bool, coordinator ...*Server) ([]domain.CaptureInboxItem, bool, error) {
 	job, err := store.ClaimMessageExtraction(ctx, items)
 	if errors.Is(err, domain.ErrNotFound) {
+		if req.Mode == engine.ExtractModeToolGraph && len(items) == 1 && items[0].Kind == string(engine.IngestKindCaptureTrace) {
+			phase, err := store.MessageExtractionOutcome(ctx, items[0])
+			if err != nil || phase == "not_required" {
+				return items, false, err
+			}
+		}
 		confirmed, err := confirmedImmediateMembers(ctx, store, items)
 		return confirmed, false, err
 	}
@@ -708,6 +724,9 @@ func runImmediateCaptureExtractionWithPublished(ctx context.Context, store *doma
 		err = toolGraphTraceCoverageError()
 	} else {
 		result, err = runCaptureExtraction(ctx, store, runner, job, req, coordinator...)
+	}
+	if errors.Is(err, errExtractionSkippedNoEntries) {
+		return items, false, nil
 	}
 	if isToolGraphCleanupPending(err) {
 		finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -1716,8 +1735,16 @@ func (w *InboxWorker) finishCoalescedSessionQABatch(ctx context.Context, batch [
 	return true, nil
 }
 
+// FinishSessionFlushJob dispatches and settles a job already claimed by the caller.
+func (w *InboxWorker) FinishSessionFlushJob(ctx context.Context, job domain.SessionFlushJob) (bool, error) {
+	return w.finishSessionFlushJob(ctx, job)
+}
+
 func (w *InboxWorker) finishSessionFlushJob(ctx context.Context, job domain.SessionFlushJob) (bool, error) {
 	extracted, elapsed, err := w.flushSession(ctx, job)
+	if errors.Is(err, errExtractionSkippedNoEntries) {
+		return true, nil
+	}
 	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	if isToolGraphCleanupPending(err) {
@@ -1921,13 +1948,35 @@ func (w *InboxWorker) process(ctx context.Context, item domain.CaptureInboxItem,
 	default:
 		return 0, fmt.Errorf("invalid persisted capture extract mode: %w", engine.ErrInvalidArgument)
 	}
-	if mode == captureExtractToolGraph && !supportsToolGraphExtraction(w.cfg.Engine) {
-		return 0, engine.ErrUnsupportedCapability
+	skipToolGraph := false
+	if mode == captureExtractToolGraph {
+		if !supportsToolGraphExtraction(w.cfg.Engine) {
+			return 0, engine.ErrUnsupportedCapability
+		}
+		enabled, err := w.cfg.Store.IsProjectToolGraphEnabled(ctx, item.ProjectID)
+		if err != nil {
+			return 0, err
+		}
+		skipToolGraph = !enabled
+		if skipToolGraph && item.Kind != string(engine.IngestKindDocument) {
+			return 0, w.cfg.Store.SkipInboxToolGraphExtraction(ctx, item)
+		}
 	}
 	scope := engine.Scope{DatasetID: item.DatasetID, UserID: payload.EngineUserID}
 	docID, err := w.ingestInboxItem(ctx, item, payload, fastLane)
 	if err != nil {
 		return 0, err
+	}
+	if skipToolGraph {
+		// Older clients could queue documents in this mode. Preserve the
+		// document write and its catalog entry without extracting a graph.
+		if err := w.cfg.Store.SkipInboxToolGraphExtraction(ctx, item); err != nil {
+			return 0, err
+		}
+		if err := w.syncDatasetCatalog(ctx, item.DatasetID); err != nil {
+			return 0, &catalogPublishError{datasetID: item.DatasetID, projectID: item.ProjectID, err: err}
+		}
+		return 0, nil
 	}
 	isTraceOnly := item.Kind == string(engine.IngestKindCaptureTrace) && mode == captureExtractDefault
 	// Tools count toward the next closed Q&A turn. Trace-only sessions wait for an answer.
@@ -1990,7 +2039,7 @@ func (w *InboxWorker) process(ctx context.Context, item domain.CaptureInboxItem,
 		if err := w.syncDatasetSessions(ctx, item.DatasetID); err != nil {
 			return cooldownDur, &catalogPublishError{datasetID: item.DatasetID, projectID: item.ProjectID, err: err}
 		}
-	} else if mode != captureExtractToolGraph || toolGraphPublished {
+	} else if mode != captureExtractToolGraph || toolGraphPublished || item.Kind == string(engine.IngestKindDocument) {
 		if err := w.syncDatasetCatalog(ctx, item.DatasetID); err != nil {
 			return cooldownDur, &catalogPublishError{datasetID: item.DatasetID, projectID: item.ProjectID, err: err}
 		}
