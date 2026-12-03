@@ -12,7 +12,7 @@ import (
 	"modernc.org/sqlite"
 )
 
-const SchemaVersion = 25
+const SchemaVersion = 26
 const utcNSLayout = "2006-01-02T15:04:05.000000000Z"
 const utcMicroLayout = "2006-01-02T15:04:05.000000+00:00"
 
@@ -82,6 +82,11 @@ func OpenStore(path string) (*Store, error) {
 			if version < 25 {
 				if err := migrateDiscoveredWorkspaces(ctx, tx); err != nil {
 					return fmt.Errorf("migrate discovered workspaces: %w", err)
+				}
+			}
+			if version < 26 {
+				if err := migrateSessionSchedulerColumns(ctx, tx); err != nil {
+					return fmt.Errorf("migrate session scheduler columns: %w", err)
 				}
 			}
 			if err := publishStoreVersion(ctx, tx, SchemaVersion, NowUTCNS()); err != nil {
@@ -217,6 +222,9 @@ func OpenStore(path string) (*Store, error) {
 		}
 		if err := migrateDiscoveredWorkspaces(ctx, tx); err != nil {
 			return fmt.Errorf("migrate discovered workspaces: %w", err)
+		}
+		if err := migrateSessionSchedulerColumns(ctx, tx); err != nil {
+			return fmt.Errorf("migrate session scheduler columns: %w", err)
 		}
 		if err := migrateStoreVersionMarker(ctx, tx, now); err != nil {
 			return err

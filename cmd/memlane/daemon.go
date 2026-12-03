@@ -339,7 +339,7 @@ func serveResolvedDaemon(ctx context.Context, cfg runtimeConfig, resolved resolv
 	stackCfg.InboxWorkers = 4
 	stackCfg.SessionExtractFallback = 24 * time.Hour
 	stackCfg.SessionExtractBatchSize = 150
-	stackCfg.DatasetExtractCooldown = 15 * time.Second
+	stackCfg.DatasetExtractCooldown = 0
 	stackCfg.ConflictReviewInterval = gateway.DefaultConflictReviewInterval
 	stackCfg.ConflictReviewIdleDelay = gateway.DefaultConflictReviewIdleDelay
 	if err := validateNativeStoreFiles(cfg.StoreRoot, cfg.Path); err != nil {

@@ -158,6 +158,18 @@ func validatePublishedStore(ctx context.Context, db sqlReader, version int) erro
 			return fmt.Errorf("published discovered workspace indexes or view missing: %w", ErrConflict)
 		}
 	}
+	if version >= 26 {
+		for _, target := range []string{"conversation", "capture_messages", "capture_work_messages"} {
+			var cols int
+			if err := db.QueryRowContext(ctx, `SELECT count(*) FROM pragma_table_info(?)
+				WHERE name IN ('extract_queued_at','extract_trigger_reason','extract_slice_index','extract_last_progress_at')`, target).Scan(&cols); err != nil {
+				return err
+			}
+			if cols != 4 {
+				return fmt.Errorf("published session scheduler columns missing on %s: %w", target, ErrConflict)
+			}
+		}
+	}
 	return nil
 }
 
