@@ -232,7 +232,7 @@ func TestNativeGatewayStack(t *testing.T) {
 		t.Fatalf("capabilities = %v", caps)
 	}
 	monitor := nativeHandlerRequest(t, handler, "GET", "/v1/runtime/monitor", "", 200)
-	if monitor["vector_mode"] != "fts_fallback" || asObject(t, monitor["inbox"])["extraction_paused"] != true ||
+	if mode := monitor["vector_mode"]; (mode != nil && mode != "") || asObject(t, monitor["inbox"])["extraction_paused"] != true ||
 		asObject(t, monitor["engine"])["mode"] != "setup_ready" {
 		t.Fatalf("initial monitor = %v", monitor)
 	}
@@ -1912,7 +1912,10 @@ func TestLegacyQAProvenanceForTwoMemories(t *testing.T) {
 	for _, key := range []string{"source_qa_ids", "qa_ids"} {
 		doc, err := mem.Ingest(ctx, engine.IngestRequest{
 			Scope: scope, Kind: engine.IngestKindDocument, Content: "moonvault legacy memory " + key,
-			SourceMeta: engine.SourceMeta{ExternalMetadata: map[string]any{"kind": "memory", key: []string{hostQAID}}},
+			SourceMeta: engine.SourceMeta{
+				SessionID:        sessionID,
+				ExternalMetadata: map[string]any{"kind": "memory", key: []string{hostQAID}},
+			},
 		})
 		if err != nil || doc.DocumentID == "" {
 			t.Fatalf("legacy memory ingest = %+v, err=%v", doc, err)
@@ -1923,6 +1926,12 @@ func TestLegacyQAProvenanceForTwoMemories(t *testing.T) {
 	db, err := sql.Open("sqlite", dbPath)
 	require(t, err)
 	t.Cleanup(func() { require(t, db.Close()) })
+	// This duplicate sorts first in the legacy host-QA lookup.
+	_, err = db.ExecContext(ctx, `INSERT INTO raw_entries
+		(id,dataset_id,kind,session_id,user_id,idempotency_key,content_hash,payload_json,created_at)
+		SELECT '!other-qa',dataset_id,kind,'other-session',user_id,'other-key',content_hash,payload_json,created_at
+		FROM raw_entries WHERE id=?`, qa.EntryID)
+	require(t, err)
 	if _, err := db.ExecContext(ctx, `INSERT INTO extract_attempts
 		(attempt_id,dataset_id,mode,input_digest,claimed_ids_json,phase,started_at)
 		VALUES ('legacy-attempt',?,'sessions','digest','[]','committed','2026-12-03T13:00:00Z')`, ds); err != nil {

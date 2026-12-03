@@ -576,70 +576,81 @@ func TestSessionFlushFailedBatchBlocksNewerSameSessionBatch(t *testing.T) {
 }
 
 func TestSessionFlushFailedFinalSliceKeepsEvidence(t *testing.T) {
-	s, base := openSchedulerRegressionStore(t)
-	ctx := t.Context()
-	trace := insertSavedCaptureForScheduler(t, s, "p1", "ds1", "session", "trace", "capture_trace", "tool_evidence", FormatUTCMicro(base), `{"content":{"origin_function":"Read"}}`)
-	finishScheduledInboxItem(t, s, trace)
-	seedSchedulerQA(t, s, base.Add(time.Second), "qa1", "first")
-	flush := func() {
-		t.Helper()
-		_, _, err := s.EnqueueSessionFlushJob(ctx, "p1", "ds1", "session")
-		must(t, err)
-	}
-	flush()
-	b1, err := s.ClaimNextSessionFlushExcludingDatasetsAt(ctx, nil, base.Add(2*time.Second))
-	must(t, err)
-	if len(b1.EntryIDs) != 2 || len(b1.ToolEvidenceIDs) != 1 {
-		t.Fatalf("B1 members=%v evidence=%v", b1.EntryIDs, b1.ToolEvidenceIDs)
-	}
-	qa2 := seedSchedulerQA(t, s, base.Add(3*time.Second), "qa2", "second")
-	flush()
-	must(t, s.CompleteSessionExtraction(ctx, b1, "failed", "permanent error", "", nil))
-	var failed, waiting int
-	must(t, s.DB().QueryRowContext(ctx, `SELECT SUM(extract_work_phase='failed'),SUM(extract_work_phase IN ('queued','debouncing'))
-		FROM capture_messages WHERE extract_batch_id=?`, b1.ID).Scan(&failed, &waiting))
-	if failed != 2 || waiting != 0 {
-		t.Fatalf("B1 failed=%d waiting=%d, want 2 and 0", failed, waiting)
-	}
+	for _, tc := range []struct {
+		name       string
+		waitingQAs int
+	}{
+		{name: "terminal failure"},
+		{name: "partial failure", waitingQAs: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, base := openSchedulerRegressionStore(t)
+			ctx := t.Context()
+			trace := insertSavedCaptureForScheduler(t, s, "p1", "ds1", "session", "trace", "capture_trace", "tool_evidence", FormatUTCMicro(base), `{"content":{"origin_function":"Read"}}`)
+			finishScheduledInboxItem(t, s, trace)
+			seedSchedulerQA(t, s, base.Add(time.Second), "qa1", "first")
+			if tc.waitingQAs > 0 {
+				seedSchedulerQA(t, s, base.Add(2*time.Second), "qa1-tail", "still waiting")
+			}
+			flush := func() {
+				t.Helper()
+				_, _, err := s.EnqueueSessionFlushJob(ctx, "p1", "ds1", "session")
+				must(t, err)
+			}
+			flush()
+			quantum := SessionFlushQuantum{MaxQAs: 1, MaxEntries: 10, MaxBytes: 64 * 1024}
+			b1, err := s.ClaimNextSessionFlushExcludingDatasetsWithQuantum(ctx, nil, base.Add(3*time.Second), quantum)
+			must(t, err)
+			if len(b1.EntryIDs) != 2 || len(b1.ToolEvidenceIDs) != 1 {
+				t.Fatalf("B1 members=%v evidence=%v", b1.EntryIDs, b1.ToolEvidenceIDs)
+			}
+			must(t, s.CompleteSessionExtraction(ctx, b1, "failed", "permanent error", "", nil))
 
-	var b2 SessionFlushJob
-	b2.ProjectID, b2.DatasetID, b2.SessionID = "p1", "ds1", "session"
-	var phase string
-	must(t, s.DB().QueryRowContext(ctx, `SELECT extract_batch_id,extract_work_phase FROM capture_messages WHERE id=?`, qa2.ID).Scan(&b2.ID, &phase))
-	if b2.ID == b1.ID || b2.ID == "" || phase != "queued" {
-		t.Fatalf("B2 batch=%q phase=%q", b2.ID, phase)
-	}
-	if job, err := s.ClaimNextSessionFlushExcludingDatasetsAt(ctx, nil, base.Add(4*time.Second)); err != ErrNotFound {
-		t.Fatalf("B2 bypassed failed B1: job=%+v err=%v", job, err)
-	}
+			qa2 := seedSchedulerQA(t, s, base.Add(4*time.Second), "qa2", "second")
+			flush()
 
-	// Exercise the ownership guard independently of FIFO using a closed B2 attempt.
-	must(t, s.WithTx(ctx, func(tx *sql.Tx) error {
-		b2.AttemptID = "ownership-check"
-		if err := execSQL(ctx, tx, `UPDATE conversation SET extract_attempt_id=? WHERE record_kind='message' AND id=?`, b2.AttemptID, qa2.ID); err != nil {
-			return err
-		}
-		return pinToolEvidenceTx(ctx, tx, b2, "session", FormatUTCMicro(base), 1)
-	}))
-	var owner string
-	must(t, s.DB().QueryRowContext(ctx, `SELECT extract_batch_id,extract_work_phase FROM capture_messages WHERE id=?`, trace.ID).Scan(&owner, &phase))
-	if owner != b1.ID || phase != "failed" {
-		t.Fatalf("B1 trace moved or changed phase: batch=%q phase=%q", owner, phase)
-	}
+			var failed, queued, unresolved int
+			must(t, s.DB().QueryRowContext(ctx, `SELECT SUM(extract_work_phase='failed'), SUM(extract_work_phase='queued'),
+				SUM(extract_work_phase IN ('queued','debouncing','claimed','dispatched','engine_waiting','engine_started') OR extract_result_unknown<>0)
+				FROM capture_messages WHERE extract_batch_id=?`, b1.ID).Scan(&failed, &queued, &unresolved))
+			if failed != 2 || queued != tc.waitingQAs || unresolved != tc.waitingQAs {
+				t.Fatalf("B1 failed=%d queued=%d unresolved=%d, want 2, %d, %d", failed, queued, unresolved, tc.waitingQAs, tc.waitingQAs)
+			}
 
-	_, err = s.RetrySessionFlushJob(ctx, b1.ID)
-	must(t, err)
-	retry, err := s.ClaimNextSessionFlushExcludingDatasetsAt(ctx, nil, base.Add(5*time.Second))
-	must(t, err)
-	if retry.ID != b1.ID || !slices.Equal(retry.ToolEvidenceIDs, b1.ToolEvidenceIDs) {
-		t.Fatalf("retry did not reclaim B1 with its original evidence: %+v", retry)
-	}
-	must(t, s.CompleteSessionExtraction(ctx, retry, "succeeded", "", "", retry.EntryIDs))
-	flush()
-	next, err := s.ClaimNextSessionFlushExcludingDatasetsAt(ctx, nil, base.Add(6*time.Second))
-	must(t, err)
-	if next.ID != b2.ID || len(next.ToolEvidenceIDs) != 0 {
-		t.Fatalf("expected B2 without B1 evidence after retry completed, got %+v", next)
+			var b2ID, phase string
+			must(t, s.DB().QueryRowContext(ctx, `SELECT extract_batch_id,extract_work_phase FROM capture_messages WHERE id=?`, qa2.ID).Scan(&b2ID, &phase))
+			if b2ID == b1.ID || b2ID == "" || phase != "queued" {
+				t.Fatalf("B2 batch=%q phase=%q", b2ID, phase)
+			}
+
+			next, err := s.ClaimNextSessionFlushExcludingDatasetsAt(ctx, nil, base.Add(5*time.Second))
+			if tc.waitingQAs > 0 {
+				if err != ErrNotFound {
+					t.Fatalf("expected B1's queued slice to block B2, got job=%+v err=%v", next, err)
+				}
+				return
+			}
+			must(t, err)
+			if next.ID != b2ID || len(next.EntryIDs) != 1 || len(next.ToolEvidenceIDs) != 0 {
+				t.Fatalf("expected B2 with only its own QA, got %+v", next)
+			}
+			must(t, s.CompleteSessionExtraction(ctx, next, "succeeded", "", "", next.EntryIDs))
+
+			var owner string
+			must(t, s.DB().QueryRowContext(ctx, `SELECT extract_batch_id,extract_work_phase FROM capture_messages WHERE id=?`, trace.ID).Scan(&owner, &phase))
+			if owner != b1.ID || phase != "failed" {
+				t.Fatalf("B1 trace moved or changed phase: batch=%q phase=%q", owner, phase)
+			}
+
+			_, err = s.RetrySessionFlushJob(ctx, b1.ID)
+			must(t, err)
+			retry, err := s.ClaimNextSessionFlushExcludingDatasetsAt(ctx, nil, base.Add(6*time.Second))
+			must(t, err)
+			if retry.ID != b1.ID || !slices.Equal(retry.EntryIDs, b1.EntryIDs) || !slices.Equal(retry.ToolEvidenceIDs, b1.ToolEvidenceIDs) {
+				t.Fatalf("retry did not reclaim B1 with its original entries and evidence: %+v", retry)
+			}
+			must(t, s.CompleteSessionExtraction(ctx, retry, "succeeded", "", "", retry.EntryIDs))
+		})
 	}
 }
 

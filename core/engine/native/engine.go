@@ -476,7 +476,7 @@ func (e *Engine) GetItem(ctx context.Context, scope engine.Scope, id string) (en
 func getItemTx(ctx context.Context, tx *sql.Tx, scope engine.Scope, id string) (engine.Item, error) {
 	item, err := scanItem(tx.QueryRowContext(ctx, "SELECT "+itemColumns+" FROM documents WHERE dataset_id=? AND id=? AND lifecycle_state='active'", scope.DatasetID, id))
 	if err == nil && item.Metadata["native_kind"] == "memory" {
-		ids, err := documentSourceEntryIDs(ctx, tx, scope.DatasetID, id, item.Metadata)
+		ids, err := documentSourceEntryIDs(ctx, tx, scope.DatasetID, id, field(item.Metadata, "session_id"), item.Metadata)
 		if err != nil {
 			return engine.Item{}, err
 		}

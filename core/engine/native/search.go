@@ -690,7 +690,7 @@ func scoreCandidates(ctx context.Context, tx *sql.Tx, ds string, lexical []int64
 		}
 		var sourceIDs []string
 		if isMemory {
-			sourceIDs, err = documentSourceEntryIDs(ctx, tx, ds, hit.DocumentID, parsed)
+			sourceIDs, err = documentSourceEntryIDs(ctx, tx, ds, hit.DocumentID, session, parsed)
 		} else {
 			sourceIDs, err = engine.ResolveSourceEntryIDs(parsed, nil)
 		}

@@ -68,15 +68,22 @@ func TestMCPReadArchiveByArchiveIDEntryIDDocumentIDAndSession(t *testing.T) {
 	}
 	setTestACL(t, store, "proj-1", agent.ID, domain.AccessRead)
 
-	enqueueQA := func(key, msg, entryID, eventAt, q, a, purpose string) string {
+	enqueueSessionQA := func(key, msg, entryID, eventAt, q, a, purpose, sessionID, qaID string) string {
 		t.Helper()
-		payload, _ := json.Marshal(map[string]any{"question": q, "answer": a})
+		content := map[string]any{"question": q, "answer": a}
+		var payload []byte
+		if qaID == "" {
+			payload, _ = json.Marshal(content)
+		} else {
+			content["qa_id"] = qaID
+			payload, _ = json.Marshal(map[string]any{"content": content})
+		}
 		res, err := store.ReserveAndEnqueueCapture(ctx, domain.EnqueueCaptureInput{
 			Receipt: domain.CaptureReceipt{
 				CaptureKey:    key,
 				UserID:        agent.PrincipalID,
 				DatasetID:     ds,
-				SessionID:     "sess-1",
+				SessionID:     sessionID,
 				MessageID:     msg,
 				PayloadSHA256: "sha-" + key,
 				EntryType:     "capture_qa",
@@ -86,7 +93,7 @@ func TestMCPReadArchiveByArchiveIDEntryIDDocumentIDAndSession(t *testing.T) {
 				ProjectID:   "proj-1",
 				DatasetID:   ds,
 				AgentID:     agent.ID,
-				SessionID:   "sess-1",
+				SessionID:   sessionID,
 				MessageID:   msg,
 				CaptureKey:  key,
 				Kind:        "capture_qa",
@@ -106,6 +113,10 @@ func TestMCPReadArchiveByArchiveIDEntryIDDocumentIDAndSession(t *testing.T) {
 			}
 		}
 		return res.ArchiveID
+	}
+	enqueueQA := func(key, msg, entryID, eventAt, q, a, purpose string) string {
+		t.Helper()
+		return enqueueSessionQA(key, msg, entryID, eventAt, q, a, purpose, "sess-1", "")
 	}
 
 	aid1 := enqueueQA("k1", "m1", "entry-1", "2026-12-03T10:00:00Z", "Q1", "A1", "qa")
@@ -319,7 +330,29 @@ func TestMCPReadArchiveByArchiveIDEntryIDDocumentIDAndSession(t *testing.T) {
 			}
 		}
 	})
-
+	t.Run("host QA fallback uses document session and skips archive-only rows", func(t *testing.T) {
+		const qaID, sessionID = "reused-qa", "target-session"
+		const eventAt = "2026-12-03T13:00:00Z"
+		enqueueSessionQA("archive-only", "archive-only", "", eventAt, "Archive only", "A", "archive_only", sessionID, qaID)
+		other := enqueueSessionQA("other", "other", "entry-other", eventAt, "Other session", "A", "qa", "other-session", qaID)
+		target := enqueueSessionQA("target", "target", "entry-target", eventAt, "Target session", "A", "qa", sessionID, qaID)
+		eng.items[ds+":legacy-doc"] = engine.Item{
+			ID: "legacy-doc", Metadata: map[string]any{"source_qa_ids": []string{qaID}, "session_id": sessionID},
+		}
+		zero := 0
+		for _, tc := range []struct {
+			req  ReadArchiveRequest
+			want string
+		}{
+			{ReadArchiveRequest{ProjectID: "proj-1", DocumentID: "legacy-doc", ContextTurns: &zero}, target},
+			{ReadArchiveRequest{ProjectID: "proj-1", EntryID: qaID, ContextTurns: &zero}, other},
+		} {
+			got, err := svc.ReadArchive(ctx, agent, tc.req)
+			if err != nil || len(got.Messages) != 1 || got.Messages[0].ArchiveID != tc.want || !got.Messages[0].IsAnchor {
+				t.Fatalf("ReadArchive %+v = %+v, err = %v, want anchor %s", tc.req, got, err, tc.want)
+			}
+		}
+	})
 }
 
 func TestMCPReadArchiveACLProtectedCrossProjectAndAntiProbing(t *testing.T) {

@@ -120,7 +120,7 @@ func (s *Store) ClaimNextSessionFlushInDatasetsWithQuantum(ctx context.Context, 
 	return s.claimSessionFlushWhere(ctx, now, quantum, " AND memlane_catalog_identity(sf.dataset_id) IN ("+strings.Join(placeholders, ",")+")", args)
 }
 
-const unresolvedSessionBatchPhases = `('failed','processing','claimed','dispatched','engine_waiting','engine_started','queued','debouncing')`
+const unresolvedSessionBatchPhases = `('queued','debouncing','claimed','dispatched','engine_waiting','engine_started')`
 
 const extractionActive = `('claimed','dispatched','engine_waiting','engine_started')`
 const batchMaxSliceSQL = `SELECT MAX(x.extract_slice_index) FROM capture_messages x
@@ -784,7 +784,7 @@ func (s *Store) claimSessionFlushWhere(ctx context.Context, nowTime time.Time, q
 			}, `WITH open_batches AS (
 			 SELECT DISTINCT extract_batch_id AS id FROM capture_messages
 			 WHERE extract_batch_id<>'' AND extract_target IN ('session','session_end')
-			  AND extract_work_phase IN `+unresolvedSessionBatchPhases+`
+			  AND ((extract_result_unknown=0 AND extract_work_phase IN `+unresolvedSessionBatchPhases+`) OR (extract_result_unknown<>0 AND extract_checked_at='' AND extract_reminder_ignored_at=''))
 			 ), batch_summary AS (
 			 SELECT x.extract_batch_id AS id,
 			  COALESCE(MIN(NULLIF(extract_first_queued_at,'')),MIN(created_at)) AS batch_start,
@@ -817,8 +817,7 @@ func (s *Store) claimSessionFlushWhere(ctx context.Context, nowTime time.Time, q
 			  WHERE m.dataset_id=sf.dataset_id AND m.project_id=sf.project_id AND m.session_id=sf.session_id
 			  AND m.extract_batch_id<>'' AND m.extract_batch_id<>sf.id AND m.extract_target IN ('session','session_end')
 			  AND (earlier.batch_start,earlier.first_row)<(bs.batch_start,bs.first_row)
-			  AND m.extract_work_phase IN `+unresolvedSessionBatchPhases+`
-			  AND (m.extract_result_unknown=0 OR (m.extract_checked_at='' AND m.extract_reminder_ignored_at='')))`, args...)
+			  AND ((m.extract_result_unknown=0 AND m.extract_work_phase IN `+unresolvedSessionBatchPhases+`) OR (m.extract_result_unknown<>0 AND m.extract_checked_at='' AND m.extract_reminder_ignored_at='')))`, args...)
 			if err != nil {
 				return err
 			}

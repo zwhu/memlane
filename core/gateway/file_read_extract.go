@@ -224,9 +224,17 @@ func shellReadSegments(command string) [][]string {
 			return true
 		}
 		// Even an unindexed branch can change the directory for later reads.
-		switch tokens[0] {
-		case "cd", "pushd", "popd", "source", ".":
-			return false
+		for _, token := range tokens {
+			if strings.Contains(token, "=") {
+				continue
+			}
+			switch token {
+			case "builtin", "command", "exec", "env", "nohup", "time", "!":
+				continue
+			case "cd", "pushd", "popd", "source", ".", "eval":
+				return false
+			}
+			break
 		}
 		if !unsafe && !conditional {
 			segments = append(segments, tokens)

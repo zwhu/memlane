@@ -300,9 +300,10 @@ func (svc *DefaultArchiveService) ReadArchive(ctx context.Context, agent domain.
 	agentKinds := svc.loadAgentKinds(ctx)
 	var sourceProject domain.Project
 	var sourceEntryIDs []string
+	var sourceSessionID string
 	if archiveIDStr == "" && entryID == "" && docID != "" {
 		// Resolve engine provenance before acquiring the archive connection.
-		sourceProject, sourceEntryIDs, err = svc.resolveDocumentSourceEntries(ctx, agent, docID, projects)
+		sourceProject, sourceEntryIDs, sourceSessionID, err = svc.resolveDocumentSourceEntries(ctx, agent, docID, projects)
 		if err != nil || len(sourceEntryIDs) == 0 {
 			return ReadArchiveResponse{}, domain.ErrNotFound
 		}
@@ -335,9 +336,9 @@ func (svc *DefaultArchiveService) ReadArchive(ctx context.Context, agent domain.
 		if strings.TrimSpace(cleanEntryID) == "" {
 			return ReadArchiveResponse{}, domain.ErrInvalidArgument
 		}
-		anchor, project, err := lookupArchiveByEntryID(ctx, tx, entryID, byDataset)
+		anchor, project, err := lookupArchiveByEntryID(ctx, tx, entryID, "", byDataset)
 		if cleanEntryID != entryID && errors.Is(err, domain.ErrNotFound) {
-			anchor, project, err = lookupArchiveByEntryID(ctx, tx, cleanEntryID, byDataset)
+			anchor, project, err = lookupArchiveByEntryID(ctx, tx, cleanEntryID, "", byDataset)
 		}
 		if err != nil {
 			return ReadArchiveResponse{}, err
@@ -364,7 +365,7 @@ func (svc *DefaultArchiveService) ReadArchive(ctx context.Context, agent domain.
 		seenRow := make(map[int64]bool)
 		singleMap := map[string]domain.Project{domain.CatalogIdentityKey(project.DatasetID): project}
 		for _, eid := range sourceEntryIDs {
-			row, _, lookupErr := lookupArchiveByEntryID(ctx, tx, eid, singleMap)
+			row, _, lookupErr := lookupArchiveByEntryID(ctx, tx, eid, sourceSessionID, singleMap)
 			if errors.Is(lookupErr, domain.ErrNotFound) {
 				continue
 			}
@@ -420,9 +421,9 @@ func (svc *DefaultArchiveService) ReadArchive(ctx context.Context, agent domain.
 	}
 }
 
-func (svc *DefaultArchiveService) resolveDocumentSourceEntries(ctx context.Context, agent domain.Agent, docID string, projects []domain.Project) (domain.Project, []string, error) {
+func (svc *DefaultArchiveService) resolveDocumentSourceEntries(ctx context.Context, agent domain.Agent, docID string, projects []domain.Project) (domain.Project, []string, string, error) {
 	if svc.engine == nil {
-		return domain.Project{}, nil, domain.ErrNotFound
+		return domain.Project{}, nil, "", domain.ErrNotFound
 	}
 	userID := recall.AgentUserID(agent)
 	for _, p := range projects {
@@ -434,9 +435,10 @@ func (svc *DefaultArchiveService) resolveDocumentSourceEntries(ctx context.Conte
 			continue
 		}
 		ids, err := engine.ResolveSourceEntryIDs(item.Metadata, nil)
-		return p, ids, err
+		sessionID, _ := item.Metadata["session_id"].(string)
+		return p, ids, sessionID, err
 	}
-	return domain.Project{}, nil, domain.ErrNotFound
+	return domain.Project{}, nil, "", domain.ErrNotFound
 }
 
 func lookupArchiveByRowID(ctx context.Context, tx *sql.Tx, rowID int64, byDataset map[string]domain.Project) (archiveRow, domain.Project, error) {
@@ -458,20 +460,25 @@ func lookupArchiveByRowID(ctx context.Context, tx *sql.Tx, rowID int64, byDatase
 	return r, p, nil
 }
 
-func lookupArchiveByEntryID(ctx context.Context, tx *sql.Tx, entryID string, byDataset map[string]domain.Project) (archiveRow, domain.Project, error) {
+func lookupArchiveByEntryID(ctx context.Context, tx *sql.Tx, entryID, sessionID string, byDataset map[string]domain.Project) (archiveRow, domain.Project, error) {
 	row, project, err := lookupArchiveEntry(ctx, tx, byDataset, "entry_id=? AND entry_id<>''", entryID)
 	if !errors.Is(err, domain.ErrNotFound) {
 		return row, project, err
 	}
-	return lookupArchiveEntry(ctx, tx, byDataset,
-		"kind='capture_qa' AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.content.qa_id') END=?", entryID)
+	predicate := "kind='capture_qa' AND COALESCE(entry_id,'')<>'' AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.content.qa_id') END=?"
+	args := []any{entryID}
+	if sessionID != "" {
+		predicate += " AND session_id=?"
+		args = append(args, sessionID)
+	}
+	return lookupArchiveEntry(ctx, tx, byDataset, predicate, args...)
 }
 
-func lookupArchiveEntry(ctx context.Context, tx *sql.Tx, byDataset map[string]domain.Project, predicate string, entryID string) (archiveRow, domain.Project, error) {
+func lookupArchiveEntry(ctx context.Context, tx *sql.Tx, byDataset map[string]domain.Project, predicate string, args ...any) (archiveRow, domain.Project, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT message_row_id, project_id, dataset_id, COALESCE(entry_id,''), session_id, agent_id, user_id, kind, event_at, payload_json
 			FROM conversation
 			WHERE record_kind='message' AND archive_state='available' AND `+predicate+`
-			ORDER BY message_row_id ASC`, entryID)
+			ORDER BY message_row_id ASC`, args...)
 	if err != nil {
 		return archiveRow{}, domain.Project{}, err
 	}
