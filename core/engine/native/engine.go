@@ -33,15 +33,13 @@ type Engine struct {
 	datasetLocks           keyedLocks
 	attemptLocks           keyedLocks
 
-	store         Store
-	chunks        ChunkRepo
-	embedder      Embedder
-	queryVecCache *queryVecCache
-	location      *time.Location
-	path          string
-	lifecycle     sync.RWMutex
-	closed        bool
-	closeErr      error
+	store     Store
+	chunks    ChunkRepo
+	location  *time.Location
+	path      string
+	lifecycle sync.RWMutex
+	closed    bool
+	closeErr  error
 
 	conflictRetryMu sync.Mutex
 	conflictRetries map[string]int
@@ -49,11 +47,7 @@ type Engine struct {
 	bgCtx           context.Context
 	bgCancel        context.CancelFunc
 	bgWG            sync.WaitGroup
-	bgSlots         chan struct{}
-	bgWake          chan struct{}
 	bgMu            sync.Mutex
-	bgQueue         []string
-	bgJobs          map[string]bool        // true when a running job needs another pass
 	fileScans       map[[2]string]struct{} // guarded by bgMu
 }
 
@@ -142,10 +136,7 @@ func Open(ctx context.Context, cfg Config) (*Engine, error) {
 	if cfg.Location == nil {
 		cfg.Location = time.Local
 	}
-	if cfg.Embedder == nil && (cfg.Embedding.BaseURL != "" || cfg.Embedding.Model != "") {
-		cfg.Embedder = NewHTTPEmbedder(cfg.Embedding)
-	}
-	e := &Engine{store: store, chunks: NewChunkRepo(), embedder: cfg.Embedder, location: cfg.Location, path: filepath.Dir(path)}
+	e := &Engine{store: store, chunks: NewChunkRepo(), location: cfg.Location, path: filepath.Dir(path)}
 	e.completer = cfg.Completer
 	e.httpCompleter = NewHTTPCompleter()
 	e.model.Mode, e.model.OutputLanguage = "setup_ready", cfg.OutputLanguage
@@ -165,13 +156,6 @@ func Open(ctx context.Context, cfg Config) (*Engine, error) {
 		return nil, errors.Join(err, store.Close())
 	}
 	e.bgCtx, e.bgCancel = context.WithCancel(context.WithoutCancel(ctx))
-	e.queryVecCache = newQueryVecCache(defaultQueryVecCacheCapacity, defaultQueryVecCacheTTL, nil)
-	e.queryVecCache.shutdown = e.bgCtx
-	if e.embedder != nil {
-		if err := e.startBackfills(ctx); err != nil {
-			return nil, errors.Join(err, e.Close())
-		}
-	}
 	e.conflictWake = make(chan struct{}, 1)
 	e.bgWG.Go(e.recoverConflictReviews)
 	return e, nil
@@ -195,10 +179,6 @@ func (e *Engine) Close() error {
 	e.bgMu.Lock()
 	e.bgCancel()
 	e.bgMu.Unlock()
-	// Searches hold the lifecycle read lock while waiting for query embeddings.
-	if e.queryVecCache != nil {
-		e.queryVecCache.Close()
-	}
 	e.bgWG.Wait()
 	e.lifecycle.Lock()
 	defer e.lifecycle.Unlock()
@@ -209,7 +189,7 @@ func (e *Engine) Close() error {
 	return e.closeErr
 }
 func (e *Engine) Health(ctx context.Context) (engine.HealthStatus, error) {
-	status := engine.HealthStatus{Engine: EngineName, Version: EngineVersion, StorePath: e.path, Mode: engine.HealthModeSetupReady, VectorMode: string(VectorModeFTSFallback),
+	status := engine.HealthStatus{Engine: EngineName, Version: EngineVersion, StorePath: e.path, Mode: engine.HealthModeSetupReady,
 		Capabilities: engine.Capabilities{ToolGraph: true, ModelHandoff: true, HybridRecall: true, SessionContext: true, FileSync: true, CodeSearch: false, SearchModes: []string{"chunks", "hybrid", "graph"}}}
 	end, err := e.begin()
 	if err != nil {
@@ -226,17 +206,7 @@ func (e *Engine) Health(ctx context.Context) (engine.HealthStatus, error) {
 		} else if !isMissing(err) {
 			return err
 		}
-		if e.embedder == nil {
-			return nil
-		}
-		info := e.embedder.Info()
-		var ready bool
-		err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM datasets d JOIN embedding_spaces es ON es.id=d.embed_active_space_id
-    WHERE d.embed_backfill_state='ready' AND es.provider=? AND es.model=? AND (?=0 OR es.dims=?))`, info.Provider, info.Model, info.Dims, info.Dims).Scan(&ready)
-		if ready && info.Egress != EmbeddingEgressDisabled {
-			status.VectorMode = string(VectorModeHybrid)
-		}
-		return err
+		return nil
 	})
 	status.OK = err == nil
 	return status, err
@@ -360,12 +330,6 @@ func (e *Engine) Ingest(ctx context.Context, req engine.IngestRequest) (engine.I
 	if key == "" && req.Kind != engine.IngestKindDocument {
 		key = id
 	}
-	var chunks []ChunkRecord
-	var observed datasetSpace
-	var embedInfo EmbeddingSpaceInfo
-	if e.embedder != nil {
-		embedInfo = e.embedder.Info()
-	}
 	stamp := nowText()
 	err = e.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
 		dsKind := DatasetKindProject
@@ -391,19 +355,7 @@ func (e *Engine) Ingest(ctx context.Context, req engine.IngestRequest) (engine.I
 				}
 				id = previous
 				out.Deduplicated = true
-				if e.embedder == nil || kind == "trace" || kind == "profile" {
-					return nil
-				}
-				observed, err = readDatasetSpace(ctx, tx, ds)
-				if err != nil {
-					return err
-				}
-				spaceID := observed.Active
-				if observed.Building != "" {
-					spaceID = observed.Building
-				}
-				chunks, err = readEmbeddingChunks(ctx, tx, ds, spaceID, " AND (document_id=? OR raw_entry_id=?)", id, id)
-				return err
+				return nil
 			}
 			if !isMissing(err) {
 				return err
@@ -441,15 +393,9 @@ func (e *Engine) Ingest(ctx context.Context, req engine.IngestRequest) (engine.I
 			} else {
 				c.DocumentID = id
 			}
-			c.ID, err = e.chunks.InsertTx(ctx, tx, c)
-			if err != nil {
+			if _, err = e.chunks.InsertTx(ctx, tx, c); err != nil {
 				return err
 			}
-			chunks = append(chunks, c)
-		}
-		if e.embedder != nil && len(chunks) > 0 {
-			observed, err = readDatasetSpace(ctx, tx, ds)
-			return err
 		}
 		return nil
 	})
@@ -462,69 +408,7 @@ func (e *Engine) Ingest(ctx context.Context, req engine.IngestRequest) (engine.I
 		out.EntryID = id
 	}
 	out.OK = true
-	if e.embedder == nil || len(chunks) == 0 {
-		return out, nil
-	}
-	return out, e.encodeCommittedChunks(ctx, chunks, embedInfo, observed)
-}
-
-func (e *Engine) encodeCommittedChunks(ctx context.Context, chunks []ChunkRecord, embedInfo EmbeddingSpaceInfo, observed datasetSpace) error {
-	ds := chunks[0].DatasetID
-	vectors, err := e.embed(ctx, chunks, embedInfo)
-	if err != nil {
-		if storageErr := e.markEmbeddingFailure(ctx, chunks, err, "", nil); storageErr != nil {
-			return storageErr
-		}
-		if errors.Is(err, ErrEmbedderUnavailable) {
-			return nil
-		}
-		return err
-	}
-	embedInfo.Dims = len(vectors[0])
-	var building bool
-	err = e.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
-		current, err := readDatasetSpace(ctx, tx, ds)
-		if err != nil {
-			return err
-		}
-		if current != observed || current.Building != "" {
-			// A concurrent ingest may have established this exact space. An
-			// in-flight embedding cannot override a different building space.
-			var id string
-			err := tx.QueryRowContext(ctx, "SELECT id FROM embedding_spaces WHERE provider=? AND model=? AND dims=?", embedInfo.Provider, embedInfo.Model, embedInfo.Dims).Scan(&id)
-			if isMissing(err) {
-				return nil
-			}
-			if err != nil {
-				return err
-			}
-			if id != current.Active && id != current.Building {
-				return nil
-			}
-		}
-		var remaining bool
-		ids := make([]int64, len(chunks))
-		for i, chunk := range chunks {
-			ids[i] = chunk.ID
-		}
-		err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM chunks WHERE dataset_id=? AND
-		 id IN (SELECT value FROM json_each(?)) AND `+activeChunkSQL+")", ds, jsonList(ids)).Scan(&remaining)
-		if err != nil || !remaining {
-			return err
-		}
-		space, err := ensureSpaceTx(ctx, tx, ds, embedInfo)
-		if err != nil {
-			return err
-		}
-		if err := writeEmbeddings(ctx, tx, chunks, space.Info.ID, vectors); err != nil {
-			return err
-		}
-		return tx.QueryRowContext(ctx, "SELECT embed_backfill_state='building' FROM datasets WHERE id=?", ds).Scan(&building)
-	})
-	if err == nil && building {
-		e.scheduleBackfill(ds)
-	}
-	return err
+	return out, nil
 }
 func dateSource(day string) string {
 	if day != "" {
@@ -667,8 +551,7 @@ func (e *Engine) DeleteItem(ctx context.Context, scope engine.Scope, id string) 
 		return err
 	}
 	defer end()
-	var revived bool
-	err = e.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
+	return e.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
 		ds := scope.DatasetID
 		if err := requireDataset(ctx, tx, ds); err != nil {
 			return err
@@ -684,17 +567,12 @@ func (e *Engine) DeleteItem(ctx context.Context, scope engine.Scope, id string) 
 		if _, err := e.chunks.DeleteByDocumentTx(ctx, tx, ds, id); err != nil {
 			return err
 		}
-		revived, err = deleteGraphDocumentSources(ctx, tx, ds, id)
-		if err != nil {
+		if _, err := deleteGraphDocumentSources(ctx, tx, ds, id); err != nil {
 			return err
 		}
 		_, err = tx.ExecContext(ctx, "UPDATE documents SET superseded_by_doc=NULL,lifecycle_state='deleted',index_revoked_at=?,updated_at=? WHERE dataset_id=? AND id=?", nowText(), nowText(), ds, id)
 		return err
 	})
-	if err == nil && revived {
-		e.scheduleBackfill(scope.DatasetID)
-	}
-	return err
 }
 func (e *Engine) PurgeDataset(ctx context.Context, ds string) error {
 	end, err := e.begin()
@@ -709,7 +587,7 @@ func (e *Engine) PurgeDataset(ctx context.Context, ds string) error {
 		if _, err := e.chunks.DeleteByDatasetTx(ctx, tx, ds); err != nil {
 			return err
 		}
-		if err := deleteGraphVectorsByDatasetTx(ctx, tx, ds); err != nil {
+		if err := deleteGraphLexicalByDatasetTx(ctx, tx, ds); err != nil {
 			return err
 		}
 		for _, query := range []string{"UPDATE edges SET superseded_by=NULL WHERE dataset_id=?", "UPDATE documents SET superseded_by_doc=NULL WHERE dataset_id=?", "DELETE FROM datasets WHERE id=?"} {

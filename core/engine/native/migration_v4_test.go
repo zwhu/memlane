@@ -16,7 +16,7 @@ func TestMigrateV3ToV4RetiresStaticCodePreservesKnowledgeAndSessions(t *testing.
 	// mixed into a project dataset).
 	rawDB, err := sql.Open("sqlite", dbPath)
 	must(t, err)
-	_, err = rawDB.ExecContext(t.Context(), SchemaSQL)
+	_, err = rawDB.ExecContext(t.Context(), testV5SchemaSQL)
 	must(t, err)
 	_, err = rawDB.ExecContext(t.Context(), `
 INSERT INTO datasets(id, name, kind, created_at) VALUES

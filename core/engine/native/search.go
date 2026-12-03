@@ -3,7 +3,6 @@ package native
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"math"
 	"slices"
 	"sort"
@@ -116,24 +115,6 @@ type searchCandidate struct {
 	updated string
 }
 
-func (e *Engine) embedQuery(ctx context.Context, expected EmbeddingSpaceInfo, query string) ([]float32, error) {
-	load := func(ctx context.Context) ([]float32, error) {
-		embedded, err := e.embedder.Embed(ctx, []string{query})
-		if err != nil {
-			return nil, err
-		}
-		embedded, err = validateEmbeddings(embedded, 1, expected)
-		if err != nil {
-			return nil, err
-		}
-		return embedded[0], nil
-	}
-	if e.queryVecCache == nil {
-		return load(ctx)
-	}
-	return e.queryVecCache.get(ctx, newQueryVecCacheKey(expected.ID, expected.Dims, query), load)
-}
-
 func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.SearchResult, error) {
 	out := engine.SearchResult{Hits: []engine.SearchHit{}}
 	end, err := e.begin()
@@ -159,67 +140,23 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 	compiled := CompileFTSQuery(req.Query)
 	seen := map[engine.Scope]bool{}
 	type scopedRecall struct {
-		scope     engine.Scope
-		space     string
-		vector    []float32
-		lexical   []int64
-		neighbors []int64
-		hits      map[[2]string]searchCandidate
-		err       error
+		scope   engine.Scope
+		lexical []int64
+		hits    map[[2]string]searchCandidate
+		err     error
 	}
 	scopes := make([]scopedRecall, 0, len(req.Scopes))
 	candidates := map[[2]string]searchCandidate{}
-	var embedInfo EmbeddingSpaceInfo
-	if e.embedder != nil {
-		embedInfo = e.embedder.Info()
-	}
-	// The query is shared across all scopes in this search.
-	type spaceKey struct {
-		id   string
-		dims int
-	}
-	unavailable := map[spaceKey]bool{}
 	for _, scope := range req.Scopes {
 		if seen[scope] {
 			continue
 		}
 		seen[scope] = true
-		var expected EmbeddingSpaceInfo
-		if compiled.Match != "" && e.embedder != nil && embedInfo.Egress != EmbeddingEgressDisabled {
-			err := e.store.WithReadTx(ctx, func(tx *sql.Tx) error {
-				space, err := activeDatasetSpace(ctx, tx, scope.DatasetID)
-				if err != nil || space.ID == "" || !matchesEmbedder(space.Provider, space.Model, embedInfo) ||
-					(embedInfo.Dims != 0 && space.Dims != embedInfo.Dims) {
-					return err
-				}
-				if mode == engine.SearchModeGraph {
-					indexed, err := hasIndexedGraphVectors(ctx, tx, scope.DatasetID, space)
-					if err != nil || !indexed {
-						return err
-					}
-				}
-				expected = space
-				return nil
-			})
-			if err != nil {
-				return out, err
-			}
-		}
-		var query []float32
-		key := spaceKey{expected.ID, expected.Dims}
-		if expected.ID != "" && !unavailable[key] {
-			query, err = e.embedQuery(ctx, expected, req.Query)
-			if errors.Is(err, ErrEmbedderUnavailable) {
-				unavailable[key] = true
-			} else if err != nil {
-				return out, err
-			}
-		}
-		scopes = append(scopes, scopedRecall{scope: scope, space: expected.ID, vector: query})
+		scopes = append(scopes, scopedRecall{scope: scope})
 	}
 	graphFiltered := req.Filters.Kind != "" || len(req.Filters.NodeSets) > 0 || recallSessionFilter(req.Filters) != ""
 	selectedSeeds := 0
-	queryGraph := func(tx *sql.Tx, part *scopedRecall, chunksFilter recallScope, query []float32, lexical []int64) ([]string, error) {
+	queryGraph := func(tx *sql.Tx, part *scopedRecall, chunksFilter recallScope, lexical []int64) ([]string, error) {
 		scope := part.scope
 		if compiled.Match == "" || selectedSeeds >= 10 {
 			return nil, nil
@@ -264,14 +201,6 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 		if err := appendFTS(compiled.Match); err != nil {
 			return nil, err
 		}
-		if len(query) > 0 && part.space != "" {
-			semantic, edges, err := graphVectorSeeds(ctx, tx, ds, part.space, query, chunksFilter.excludeCode, filter, seen, maxSeeds-len(seeds))
-			if err != nil {
-				return nil, err
-			}
-			appendSeeds(semantic)
-			matchedEdges = append(matchedEdges, edges...)
-		}
 		var hasDocSeeds bool
 		if mode == engine.SearchModeHybrid && len(lexical) > 0 && len(seeds) < maxSeeds {
 			docSeeds, err := lexicalDocGraphSeeds(ctx, tx, ds, lexical, chunksFilter.excludeCode, filter)
@@ -293,17 +222,6 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 			return nil, err
 		}
 		return docs, err
-	}
-	currentQueryVector := func(tx *sql.Tx, part *scopedRecall) ([]float32, error) {
-		if len(part.vector) == 0 {
-			return nil, nil
-		}
-		// A model switch might have committed while embedding or between read transactions.
-		current, err := activeDatasetSpace(ctx, tx, part.scope.DatasetID)
-		if err != nil || current.ID != part.space {
-			return nil, err
-		}
-		return part.vector, nil
 	}
 	includeSession := req.Filters.IncludeSessionContext && req.Filters.SessionID != ""
 	readSession := func(tx *sql.Tx, scope engine.Scope) error {
@@ -327,21 +245,11 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 		scope := part.scope
 		part.hits = map[[2]string]searchCandidate{}
 		part.err = e.store.WithReadTx(ctx, func(tx *sql.Tx) error {
-			query, err := currentQueryVector(tx, part)
-			if err != nil {
-				return err
-			}
 			filter := makeRecallScope(scope, req.Filters, mode)
-			var lexical, neighbors []int64
+			var lexical []int64
+			var err error
 			if compiled.ChunkMatch != "" {
 				lexical, err = ftsCandidates(ctx, tx, compiled, filter, size, req.Filters.StrictHookRelevance)
-				if err != nil {
-					return err
-				}
-			}
-			hybrid := len(query) > 0 && mode != engine.SearchModeGraph
-			if hybrid {
-				neighbors, err = knnCandidates(ctx, tx, scope, query, size, filter)
 				if err != nil {
 					return err
 				}
@@ -349,7 +257,7 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 			directLexicalCount := len(lexical)
 			allowGraph := !req.Filters.StrictHookRelevance || len(lexical) > 0
 			if allowGraph && (mode == engine.SearchModeGraph || (mode == engine.SearchModeHybrid && len(scopes) == 1)) {
-				support, err := queryGraph(tx, part, filter, query, lexical)
+				support, err := queryGraph(tx, part, filter, lexical)
 				if err != nil {
 					return err
 				}
@@ -365,12 +273,12 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 					}
 				}
 			} else if mode == engine.SearchModeHybrid {
-				part.lexical, part.neighbors = lexical, neighbors
+				part.lexical = lexical
 			}
 			if mode != engine.SearchModeHybrid {
 				directLexicalCount = len(lexical)
 			}
-			if err := scoreCandidates(ctx, tx, scope.DatasetID, lexical, neighbors, directLexicalCount, hybrid, part.hits); err != nil {
+			if err := scoreCandidates(ctx, tx, scope.DatasetID, lexical, directLexicalCount, part.hits); err != nil {
 				return err
 			}
 			if len(scopes) == 1 {
@@ -405,12 +313,8 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 		if len(scopes) > 1 && (readGraph || includeSession) {
 			err := e.store.WithReadTx(ctx, func(tx *sql.Tx) error {
 				if readGraph {
-					query, err := currentQueryVector(tx, part)
-					if err != nil {
-						return err
-					}
 					filter := makeRecallScope(part.scope, req.Filters, mode)
-					docs, err := queryGraph(tx, part, filter, query, part.lexical)
+					docs, err := queryGraph(tx, part, filter, part.lexical)
 					if err != nil {
 						return err
 					}
@@ -422,11 +326,7 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 						lexical := uniqueIDs(append(part.lexical, ids...))
 						if len(lexical) > len(part.lexical) {
 							clear(part.hits)
-							neighbors := part.neighbors
-							if len(query) == 0 {
-								neighbors = nil
-							}
-							if err := scoreCandidates(ctx, tx, part.scope.DatasetID, lexical, neighbors, len(part.lexical), len(query) > 0, part.hits); err != nil {
+							if err := scoreCandidates(ctx, tx, part.scope.DatasetID, lexical, len(part.lexical), part.hits); err != nil {
 								return err
 							}
 						}
@@ -736,26 +636,18 @@ func betterCandidate(a, b searchCandidate) bool {
 	return a.hit.DatasetID < b.hit.DatasetID
 }
 
-func scoreCandidates(ctx context.Context, tx *sql.Tx, ds string, lexical, neighbors []int64, directLexicalCount int, hybrid bool, out map[[2]string]searchCandidate) error {
-	if len(lexical)+len(neighbors) == 0 {
+func scoreCandidates(ctx context.Context, tx *sql.Tx, ds string, lexical []int64, directLexicalCount int, out map[[2]string]searchCandidate) error {
+	if len(lexical) == 0 {
 		return nil
 	}
 	weights := map[int64]float64{}
-	direct := make(map[int64]bool, directLexicalCount+len(neighbors))
-	weight := 1.0
-	if hybrid {
-		weight = 0.5
-	}
-	ids := uniqueIDs(append(slices.Clone(lexical), neighbors...))
+	direct := make(map[int64]bool, directLexicalCount)
+	ids := uniqueIDs(lexical)
 	for i, id := range lexical {
-		weights[id] += weight / (61 + float64(i))
+		weights[id] += 1.0 / (61 + float64(i))
 		if i < directLexicalCount {
 			direct[id] = true
 		}
-	}
-	for i, id := range neighbors {
-		weights[id] += 0.5 / (61 + float64(i))
-		direct[id] = true
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT chunks.id,coalesce(d.id,'rawqa:'||r.id),chunks.kind,chunks.title,chunks.text,
  coalesce(d.session_id,r.session_id,''),coalesce(d.updated_at,r.created_at),coalesce(d.metadata_json,r.payload_json,'{}')

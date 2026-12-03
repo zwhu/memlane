@@ -240,10 +240,6 @@ func serveResolvedDaemon(ctx context.Context, cfg runtimeConfig, resolved resolv
 			return fmt.Errorf("completion token: %w", err)
 		}
 	}
-	embedding, err := nativeEmbedding(cfg.Embedding)
-	if err != nil {
-		return err
-	}
 	if original := cfg.localPath(cfg.ExplicitStore); original != "" && original != cfg.StoreRoot {
 		if err := validateNativeStoreFiles(original, cfg.Path); err != nil {
 			return err
@@ -331,7 +327,7 @@ func serveResolvedDaemon(ctx context.Context, cfg runtimeConfig, resolved resolv
 	}
 	stackCfg.Native = &native.Config{
 		StorePath: cfg.StoreRoot, DBPath: resolved.NativeDBPath,
-		Embedding: embedding, OutputLanguage: cfg.OutputLanguage,
+		OutputLanguage: cfg.OutputLanguage,
 	}
 	stackCfg.ProbeRuntime = map[string]any{"output_language": cfg.OutputLanguage}
 

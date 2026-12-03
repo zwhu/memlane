@@ -1,25 +1,9 @@
-CREATE TABLE IF NOT EXISTS embedding_spaces (
-    id            TEXT PRIMARY KEY,
-    provider      TEXT NOT NULL,
-    model         TEXT NOT NULL,
-    dims          INTEGER NOT NULL CHECK(dims > 0),
-    mrl_supported INTEGER NOT NULL DEFAULT 0,
-    created_at    TEXT NOT NULL,
-    UNIQUE(provider, model, dims)
-);
-
 CREATE TABLE IF NOT EXISTS datasets (
     id                              TEXT PRIMARY KEY,
     name                            TEXT NOT NULL,
-    kind                            TEXT NOT NULL DEFAULT 'project' CHECK(kind IN ('project','common','profile','code')),
+    kind                            TEXT NOT NULL DEFAULT 'project' CHECK(kind IN ('project','common','profile')),
     protected                       INTEGER NOT NULL DEFAULT 0,
     created_at                      TEXT NOT NULL,
-    embed_active_space_id           TEXT NULL REFERENCES embedding_spaces(id),
-    embed_building_space_id         TEXT NULL REFERENCES embedding_spaces(id),
-    embed_backfill_state            TEXT NOT NULL DEFAULT 'idle'
-                                    CHECK(embed_backfill_state IN ('idle','building','ready','degraded_fts','failed')),
-    embed_last_error                TEXT NOT NULL DEFAULT '',
-    embed_updated_at                TEXT NOT NULL DEFAULT '',
     conflict_last_reviewed_seq      INTEGER NOT NULL DEFAULT 0,
     conflict_dirty                  INTEGER NOT NULL DEFAULT 0,
     conflict_failed_entity_ids_json TEXT NOT NULL DEFAULT '[]',
@@ -42,7 +26,7 @@ CREATE TABLE IF NOT EXISTS project_content_roots (
 CREATE TABLE IF NOT EXISTS documents (
     id                 TEXT PRIMARY KEY,
     dataset_id         TEXT NOT NULL REFERENCES datasets(id) ON DELETE CASCADE,
-    kind               TEXT NOT NULL CHECK(kind IN ('memory','common','direct','file','profile','code')),
+    kind               TEXT NOT NULL CHECK(kind IN ('memory','common','direct','file','profile')),
     idempotency_key    TEXT NOT NULL DEFAULT '',
     title              TEXT NOT NULL DEFAULT '',
     content            TEXT NOT NULL,
@@ -67,7 +51,7 @@ CREATE TABLE IF NOT EXISTS documents (
     created_at         TEXT NOT NULL,
     updated_at         TEXT NOT NULL,
     UNIQUE(dataset_id, id),
-    CHECK((kind IN ('file','code') AND root_id IS NOT NULL) OR (kind NOT IN ('file','code') AND root_id IS NULL)),
+    CHECK((kind = 'file' AND root_id IS NOT NULL) OR (kind <> 'file' AND root_id IS NULL)),
     CHECK(superseded_by_doc IS NULL OR superseded_by_doc <> id),
     FOREIGN KEY(dataset_id, root_id)           REFERENCES project_content_roots(dataset_id, root_id),
     FOREIGN KEY(dataset_id, superseded_by_doc) REFERENCES documents(dataset_id, id)
@@ -77,7 +61,7 @@ CREATE INDEX IF NOT EXISTS idx_docs_active ON documents(dataset_id, kind, update
 CREATE UNIQUE INDEX IF NOT EXISTS idx_docs_idem ON documents(dataset_id, kind, idempotency_key)
     WHERE idempotency_key <> '' AND lifecycle_state <> 'deleted';
 CREATE UNIQUE INDEX IF NOT EXISTS idx_docs_file_path ON documents(dataset_id, root_id, source_path)
-    WHERE kind IN ('file','code') AND lifecycle_state = 'active';
+    WHERE kind = 'file' AND lifecycle_state = 'active';
 
 -- Raw session QAs and tool traces.
 CREATE TABLE IF NOT EXISTS raw_entries (
@@ -143,34 +127,27 @@ CREATE INDEX IF NOT EXISTS idx_extract_attempt_entries_raw ON extract_attempt_en
 -- Retrieval chunks: nullable composite FKs, XOR source CHECK, same-dataset FKs,
 -- and ON DELETE RESTRICT to mechanically prevent bypassing ChunkRepo.
 CREATE TABLE IF NOT EXISTS chunks (
-    id           INTEGER PRIMARY KEY AUTOINCREMENT,
-    dataset_id   TEXT NOT NULL REFERENCES datasets(id) ON DELETE RESTRICT,
-    document_id  TEXT NULL,
-    raw_entry_id TEXT NULL,
-    kind         TEXT NOT NULL CHECK(kind IN ('memory','common','direct','file','qa','code')),
-    chunk_index  INTEGER NOT NULL DEFAULT 0,
-    title        TEXT NOT NULL DEFAULT '',
-    heading_path TEXT NOT NULL DEFAULT '',
-    text         TEXT NOT NULL,
-    exact_tokens TEXT NOT NULL DEFAULT '',
-    fts_tokens   TEXT NOT NULL,
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    dataset_id          TEXT NOT NULL REFERENCES datasets(id) ON DELETE RESTRICT,
+    document_id         TEXT NULL,
+    raw_entry_id        TEXT NULL,
+    kind                TEXT NOT NULL CHECK(kind IN ('memory','common','direct','file','qa')),
+    chunk_index         INTEGER NOT NULL DEFAULT 0,
+    title               TEXT NOT NULL DEFAULT '',
+    heading_path        TEXT NOT NULL DEFAULT '',
+    text                TEXT NOT NULL,
+    exact_tokens        TEXT NOT NULL DEFAULT '',
+    fts_tokens          TEXT NOT NULL,
     phrase_exact_tokens TEXT NOT NULL DEFAULT '',
     phrase_fts_tokens   TEXT NOT NULL DEFAULT '',
-    content_hash TEXT NOT NULL,
-    vector_state TEXT NOT NULL DEFAULT 'pending'
-                 CHECK(vector_state IN ('pending','indexed','embed_unavailable','embed_failed','stale')),
-    vector_error TEXT NOT NULL DEFAULT '',
-    created_at   TEXT NOT NULL,
-    embed_space_id     TEXT NULL REFERENCES embedding_spaces(id) ON DELETE SET NULL,
-    embed_content_hash TEXT NOT NULL DEFAULT '',
-    embedded_at        TEXT NOT NULL DEFAULT '',
+    content_hash        TEXT NOT NULL,
+    created_at          TEXT NOT NULL,
     CHECK((document_id IS NOT NULL) <> (raw_entry_id IS NOT NULL)),
     FOREIGN KEY(dataset_id, document_id)  REFERENCES documents(dataset_id, id)  ON DELETE RESTRICT,
     FOREIGN KEY(dataset_id, raw_entry_id) REFERENCES raw_entries(dataset_id, id) ON DELETE RESTRICT
 );
 CREATE INDEX IF NOT EXISTS idx_chunks_doc ON chunks(dataset_id, document_id) WHERE document_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_chunks_raw ON chunks(dataset_id, raw_entry_id) WHERE raw_entry_id IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_chunks_embed ON chunks(dataset_id, embed_space_id);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
     exact_tokens,
@@ -183,14 +160,6 @@ CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
     content_rowid='id',
     tokenize='unicode61'
 );
-
--- Dynamic fixed-dimension vec0 table template (created on demand per embedding space dims):
--- CREATE VIRTUAL TABLE IF NOT EXISTS chunks_vec_<DIMS> USING vec0(
---     dataset_id text partition key,
---     chunk_id   integer primary key,
---     kind       text,
---     embedding  float[<DIMS>]
--- );
 
 -- Lightweight property graph with type disambiguation, alias index, same-dataset FKs, and versioned provenance.
 CREATE TABLE IF NOT EXISTS entities (
@@ -276,44 +245,29 @@ CREATE TABLE IF NOT EXISTS file_scan_runs (
     error_dirs_json TEXT NOT NULL DEFAULT '[]',
     started_at      TEXT NOT NULL,
     finished_at     TEXT NOT NULL DEFAULT '',
-    scan_kind       TEXT NOT NULL DEFAULT 'file_sync' CHECK(scan_kind IN ('file_sync','code_index')),
+    scan_kind       TEXT NOT NULL DEFAULT 'file_sync' CHECK(scan_kind IN ('file_sync')),
     FOREIGN KEY(dataset_id, root_id) REFERENCES project_content_roots(dataset_id, root_id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_file_scan_runs_ds ON file_scan_runs(dataset_id, started_at DESC);
 
--- Graph vector schema (v3)
+-- Graph lexical schema (v6)
 CREATE INDEX IF NOT EXISTS idx_entity_aliases_entity ON entity_aliases(entity_id, dataset_id, norm_alias);
-CREATE TABLE IF NOT EXISTS graph_vectors (
-    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
-    dataset_id         TEXT NOT NULL REFERENCES datasets(id) ON DELETE RESTRICT,
-    target_kind        TEXT NOT NULL CHECK(target_kind IN ('entity','edge')),
-    target_id          TEXT NOT NULL,
-    text               TEXT NOT NULL,
-    exact_tokens       TEXT NOT NULL DEFAULT '',
-    fts_tokens         TEXT NOT NULL DEFAULT '',
-    content_hash       TEXT NOT NULL,
-    embed_space_id     TEXT NULL REFERENCES embedding_spaces(id) ON DELETE SET NULL,
-    embed_content_hash TEXT NOT NULL DEFAULT '',
-    embedded_at        TEXT NOT NULL DEFAULT '',
-    vector_state       TEXT NOT NULL DEFAULT 'pending'
-                       CHECK(vector_state IN ('pending','indexed','embed_unavailable','embed_failed','stale')),
-    vector_error       TEXT NOT NULL DEFAULT '',
-    updated_at         TEXT NOT NULL,
+CREATE TABLE IF NOT EXISTS graph_lexical (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    dataset_id   TEXT NOT NULL REFERENCES datasets(id) ON DELETE RESTRICT,
+    target_kind  TEXT NOT NULL CHECK(target_kind IN ('entity','edge')),
+    target_id    TEXT NOT NULL,
+    text         TEXT NOT NULL,
+    exact_tokens TEXT NOT NULL DEFAULT '',
+    fts_tokens   TEXT NOT NULL DEFAULT '',
+    content_hash TEXT NOT NULL,
+    updated_at   TEXT NOT NULL,
     UNIQUE(dataset_id, target_kind, target_id)
 );
-CREATE INDEX IF NOT EXISTS idx_graph_vec_embed ON graph_vectors(dataset_id, embed_space_id);
 CREATE VIRTUAL TABLE IF NOT EXISTS graph_fts USING fts5(
     exact_tokens,
     fts_tokens,
-    content='graph_vectors',
+    content='graph_lexical',
     content_rowid='id',
     tokenize='unicode61'
 );
-
--- Created on demand for each embedding dimension:
--- CREATE VIRTUAL TABLE IF NOT EXISTS graph_vec_<DIMS> USING vec0(
---     dataset_id   text partition key,
---     graph_vec_id integer primary key,
---     target_kind  text,
---     embedding    float[<DIMS>]
--- );

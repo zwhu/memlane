@@ -4,11 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/url"
 	"strconv"
 	"strings"
-	"time"
 	"unicode"
 
 	"github.com/zwhu/memlane/core/domain"
@@ -16,29 +14,9 @@ import (
 	"github.com/zwhu/memlane/core/engine/native"
 	"github.com/zwhu/memlane/core/gateway"
 	"github.com/zwhu/memlane/core/gateway/completion"
-	"github.com/zwhu/memlane/core/hooks"
 	"github.com/zwhu/memlane/kit/agents"
 	"github.com/zwhu/memlane/kit/agents/bridge"
 )
-
-func nativeEmbedding(cfg *runtimeEmbeddingConfig) (native.EmbeddingConfig, error) {
-	if cfg == nil {
-		return native.EmbeddingConfig{}, nil
-	}
-	if cfg.APIKeyFile != "" {
-		if _, err := hooks.ReadPrivateKey(cfg.APIKeyFile); err != nil {
-			return native.EmbeddingConfig{}, fmt.Errorf("embedding.api_key_file: %w", err)
-		}
-	}
-	if cfg.BaseURL == "" || cfg.Model == "" {
-		return native.EmbeddingConfig{}, nil
-	}
-	return native.EmbeddingConfig{
-		Provider: cfg.Provider, BaseURL: cfg.BaseURL, Model: cfg.Model,
-		APIKeyFile: cfg.APIKeyFile, Dims: cfg.Dims, MRLSupported: cfg.MRLSupported,
-		Timeout: time.Duration(cfg.TimeoutMS) * time.Millisecond,
-	}, nil
-}
 
 type bridgeCompleter struct {
 	executor interface {

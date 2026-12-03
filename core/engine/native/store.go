@@ -15,7 +15,6 @@ import (
 
 	"golang.org/x/sys/unix"
 	"modernc.org/sqlite"
-	_ "modernc.org/sqlite/vec"
 )
 
 type sqliteStore struct {
@@ -396,54 +395,12 @@ func finishTx(tx *sql.Tx, fn func(*sql.Tx) error) error {
 }
 func (s *sqliteStore) VerifyExtensions(ctx context.Context) error {
 	return s.WithReadTx(ctx, func(tx *sql.Tx) error {
-		var version string
-		if err := tx.QueryRowContext(ctx, "SELECT vec_version()").Scan(&version); err != nil {
-			return err
-		}
 		var count int
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM chunks_fts WHERE chunks_fts MATCH '"nativeextensionprobe"'`).Scan(&count); err != nil {
 			return err
 		}
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM graph_fts WHERE graph_fts MATCH '"nativeextensionprobe"'`).Scan(&count); err != nil {
 			return err
-		}
-		rows, err := tx.QueryContext(ctx, `SELECT DISTINCT e.dims FROM embedding_spaces e JOIN datasets d
- ON e.id=d.embed_active_space_id OR e.id=d.embed_building_space_id`)
-		if err != nil {
-			return err
-		}
-		dimensions, err := collectRows(rows, func(rows *sql.Rows) (int, error) {
-			var dim int
-			err := rows.Scan(&dim)
-			return dim, err
-		})
-		if err != nil {
-			return err
-		}
-		for _, dims := range dimensions {
-			table, err := vecTable(dims)
-			if err != nil {
-				return err
-			}
-			var id int64
-			err = tx.QueryRowContext(ctx, "SELECT chunk_id FROM "+table+" LIMIT 1").Scan(&id)
-			if err != nil && !isMissing(err) {
-				return err
-			}
-			graphTable, err := graphVecTable(dims)
-			if err != nil {
-				return err
-			}
-			exists, err := migrationTableExists(ctx, tx, graphTable)
-			if err != nil {
-				return err
-			}
-			if exists {
-				err = tx.QueryRowContext(ctx, "SELECT graph_vec_id FROM "+graphTable+" LIMIT 1").Scan(&id)
-				if err != nil && !isMissing(err) {
-					return err
-				}
-			}
 		}
 		return nil
 	})

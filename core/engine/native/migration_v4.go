@@ -75,6 +75,10 @@ WHERE kind = 'code'
 }
 
 func retireCodeGraphVectorsTx(ctx context.Context, tx *sql.Tx) error {
+	exists, err := migrationTableExists(ctx, tx, "graph_vectors")
+	if err != nil || !exists {
+		return err
+	}
 	type gvRow struct {
 		id          int64
 		exactTokens string

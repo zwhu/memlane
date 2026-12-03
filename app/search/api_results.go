@@ -107,7 +107,7 @@ func MapSearchResponse(resp api.SearchResponse, query string, allowedDatasets ma
 			continue
 		}
 		i := ResultItem{ID: hit.DocumentID, DatasetID: hit.DatasetID, Kind: "知识片段", SourceDocument: hit.DocumentID,
-			Title: readableCatalogTitle(hit.Title), Preview: hit.Snippet, SearchMatch: "语义相关"}
+			Title: readableCatalogTitle(hit.Title), Preview: hit.Snippet, SearchMatch: "正文/关联命中"}
 		if KeywordMatch(i.Title, i.Preview, query) {
 			i.SearchMatch = "关键词匹配"
 		}

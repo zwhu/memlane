@@ -85,7 +85,7 @@ func TestFileSyncSafeWalkAndChunks(t *testing.T) {
 	files := listScannedFiles(t, e, req)
 	wantPaths := []string{"guide.MDX", "inside/note.txt", "module.go"}
 	for i, f := range files {
-		if f.SourcePath != wantPaths[i] || f.VectorState != "pending" || f.EffectiveDate == "" {
+		if f.SourcePath != wantPaths[i] || f.VectorState != "" || f.EffectiveDate == "" {
 			t.Fatal(files)
 		}
 	}
@@ -192,20 +192,19 @@ func TestFileSyncIncompleteDiffAndBinding(t *testing.T) {
 }
 
 func TestFileSyncRenameUpdateAndIndexRevocation(t *testing.T) {
-	e := openTest(t, embedded("file", 4))
+	e := openTest(t, nil)
 	req := fileScanRequest(t)
 	root, ds := req.CanonicalPath, req.Scope.DatasetID
 	writeScannedFile(t, root, "a.md", "stalevectorword")
 	writeScannedFile(t, root, "b.md", "shared")
 	first := runFileScan(t, e, req, FileScanCompleted)
-	if first.EmbeddingEgress != "local" {
+	if first.EmbeddingEgress != "disabled" {
 		t.Fatal(first)
 	}
-	waitForFileVectorState(t, e, req, "indexed")
 	files := listScannedFiles(t, e, req)
 	a, b := files[0], files[1]
 	original := rawFTSIDs(t, e, "stalevectorword")
-	if len(original) != 1 || !slices.Contains(nearest(t, e, ds, 4), original[0]) || a.VectorState != "indexed" {
+	if len(original) != 1 {
 		t.Fatal(files, original)
 	}
 	entities := []EntityInput{{Name: "Store", Type: "Module"}, {Name: "Index", Type: "Component"}, {Name: "Orphan", Type: "Component"}}
@@ -243,27 +242,21 @@ func TestFileSyncRenameUpdateAndIndexRevocation(t *testing.T) {
 		count("SELECT count(*) FROM edges WHERE rel='manages' AND superseded_by IS NULL") != 1 ||
 		count("SELECT count(*) FROM edges WHERE rel='links'") != 0 ||
 		count("SELECT count(*) FROM entities WHERE name='Orphan'") != 0 ||
-		len(rawFTSIDs(t, e, "stalevectorword")) != 0 || slices.Contains(nearest(t, e, ds, 4), original[0]) {
+		len(rawFTSIDs(t, e, "stalevectorword")) != 0 {
 		t.Fatal(update, updated)
 	}
 	must(t, os.Remove(filepath.Join(root, "z.md")))
 	must(t, os.Remove(filepath.Join(root, "b.md")))
 	deleted := runFileScan(t, e, req, FileScanCompleted)
 	if deleted.DeletedCount != 2 || len(listScannedFiles(t, e, req)) != 0 ||
-		len(rawFTSIDs(t, e, "replacementword")) != 0 || len(nearest(t, e, ds, 4)) != 0 ||
+		len(rawFTSIDs(t, e, "replacementword")) != 0 ||
 		count("SELECT count(*) FROM edges") != 0 {
 		t.Fatal(deleted)
-	}
-	// Query vec0 directly so missing chunk joins cannot hide stale rows.
-	if n := count("SELECT count(*) FROM chunks_vec_4 WHERE embedding MATCH ? AND k=10", vectorBytes([]float32{1, 0, 0, 0})); n != 0 {
-		t.Fatalf("stale vec0 rows: %d", n)
 	}
 }
 
 func TestFileSyncListAndRecovery(t *testing.T) {
-	embedder := embedded("remote", 4)
-	embedder.info.Egress = EmbeddingEgressRemote
-	e := openTest(t, embedder)
+	e := openTest(t, nil)
 	req := fileScanRequest(t)
 	query := engine.FileListRequest{Scope: req.Scope, Limit: 1}
 	empty, err := e.ListFiles(t.Context(), query)
@@ -279,7 +272,7 @@ func TestFileSyncListAndRecovery(t *testing.T) {
 	writeScannedFile(t, req.CanonicalPath, "same.txt", "one")
 	writeScannedFile(t, req.CanonicalPath, "z.txt", "z")
 	res := runFileScan(t, e, req, FileScanCompleted)
-	if res.EmbeddingEgress != "remote" {
+	if res.EmbeddingEgress != "disabled" {
 		t.Fatal(res)
 	}
 	other := fileScanRequest(t)
@@ -364,20 +357,16 @@ func TestFileSyncExclusiveAndClose(t *testing.T) {
 	}
 }
 
-func TestFileSyncAmbiguousRenameAndUnavailableEmbedding(t *testing.T) {
-	embedder := embedded("offline", 4)
-	embedder.call = func([]string) ([][]float32, error) { return nil, ErrEmbedderUnavailable }
-	e := openTest(t, embedder)
+func TestFileSyncAmbiguousRename(t *testing.T) {
+	e := openTest(t, nil)
 	req := fileScanRequest(t)
 	root := req.CanonicalPath
 	for _, name := range []string{"a.txt", "b.txt"} {
 		writeScannedFile(t, root, name, "duplicateword")
 	}
 	runFileScan(t, e, req, FileScanCompleted)
-	waitForFileVectorState(t, e, req, "embed_unavailable")
 	before := listScannedFiles(t, e, req)
-	if len(before) != 2 || before[0].VectorState != "embed_unavailable" ||
-		before[1].VectorState != "embed_unavailable" || len(rawFTSIDs(t, e, "duplicateword")) != 2 {
+	if len(before) != 2 || len(rawFTSIDs(t, e, "duplicateword")) != 2 {
 		t.Fatal(before)
 	}
 	must(t, os.Rename(filepath.Join(root, "a.txt"), filepath.Join(root, "c.txt")))
@@ -516,73 +505,6 @@ func TestFileSyncReusesLegacyRoot(t *testing.T) {
 	if first.RootID != second.RootID || second.Generation != first.Generation+1 || after.DocumentID != original.DocumentID ||
 		runs != 2 || sources != 1 || version != 2 || resolved != req.RootID {
 		t.Fatal(first, second, after, runs, sources, version)
-	}
-}
-
-func TestFileSyncReadyBackfillRestarts(t *testing.T) {
-	good := embedded("resume", 4)
-	blocked := embedded("resume", 4)
-	started, release := make(chan struct{}), make(chan struct{})
-	blocked.call = func(text []string) ([][]float32, error) {
-		if slices.Contains(text, "deferredword") {
-			close(started)
-			<-release
-			return nil, ErrEmbedderUnavailable
-		}
-		return good.Embed(t.Context(), text)
-	}
-	e := openTest(t, blocked)
-	req := fileScanRequest(t)
-	writeScannedFile(t, req.CanonicalPath, "a.txt", "already indexed")
-	runFileScan(t, e, req, FileScanCompleted)
-	waitForFileVectorState(t, e, req, "indexed")
-	writeScannedFile(t, req.CanonicalPath, "b.txt", "deferredword")
-	writeScannedFile(t, req.CanonicalPath, "c.txt", strings.Repeat("nextbatch ", maxChunkRunes*64/10))
-	done := make(chan error, 1)
-	go func() {
-		_, err := e.SyncFiles(t.Context(), req)
-		done <- err
-	}()
-	within(t, started)
-	select {
-	case err := <-done:
-		close(release)
-		must(t, err)
-	case <-time.After(time.Second):
-		close(release)
-		t.Fatal("file sync blocked on embedding")
-	}
-	for deadline := time.Now().Add(5 * time.Second); ; {
-		items := listScannedFiles(t, e, req)
-		if len(items) == 3 && items[0].VectorState == "indexed" && items[1].VectorState == "embed_unavailable" {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal(items)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	var pending int
-	must(t, e.store.Reader().QueryRow("SELECT count(*) FROM chunks WHERE dataset_id=? AND vector_state='pending'", req.Scope.DatasetID).Scan(&pending))
-	if pending == 0 {
-		t.Fatal("expected the next embedding batch to remain pending")
-	}
-	var space string
-	must(t, e.store.Reader().QueryRow("SELECT embed_active_space_id FROM datasets WHERE id=? AND embed_backfill_state='ready'", req.Scope.DatasetID).Scan(&space))
-	must(t, e.Close())
-	reopened := openSlice2(t, Config{DBPath: filepath.Join(e.path, NativeDBFilename), Embedder: good})
-	waitForFileVectorState(t, reopened, req, "indexed")
-	var after string
-	must(t, reopened.store.Reader().QueryRow("SELECT embed_active_space_id FROM datasets WHERE id=? AND embed_backfill_state='ready'", req.Scope.DatasetID).Scan(&after))
-	hits := rawFTSIDs(t, reopened, "deferredword")
-	var neighbors []int64
-	read(t, reopened, func(tx *sql.Tx) error {
-		var err error
-		neighbors, err = knn(t.Context(), tx, req.Scope.DatasetID, []float32{1, 0, 0, 0}, 100, "")
-		return err
-	})
-	if after != space || len(hits) != 1 || !slices.Contains(neighbors, hits[0]) {
-		t.Fatal(space, after, hits)
 	}
 }
 
@@ -728,11 +650,11 @@ func TestFileSyncDiscardedReadsSpendBudget(t *testing.T) {
 }
 
 func TestFileSyncRenameReindexesFilename(t *testing.T) {
-	e := openTest(t, &scaleMockEmbedder{dims: 64})
+	e := openTest(t, nil)
 	req := fileScanRequest(t)
 	writeScannedFile(t, req.CanonicalPath, "firstlabel.txt", "unchanged body")
 	runFileScan(t, e, req, FileScanCompleted)
-	waitForFileVectorState(t, e, req, "indexed")
+	// vector indexing removed in v6; FTS5 is synchronous
 	original := listScannedFiles(t, e, req)[0]
 	ds := req.Scope.DatasetID
 	write(t, e, func(tx *sql.Tx) error {
@@ -751,7 +673,7 @@ func TestFileSyncRenameReindexesFilename(t *testing.T) {
 	}
 	must(t, os.Rename(filepath.Join(req.CanonicalPath, "firstlabel.txt"), filepath.Join(req.CanonicalPath, "nextlabel.txt")))
 	runFileScan(t, e, req, FileScanCompleted)
-	waitForFileVectorState(t, e, req, "indexed")
+	// vector indexing removed in v6; FTS5 is synchronous
 	hits := search("nextlabel")
 	var sources int
 	must(t, e.store.Reader().QueryRow("SELECT count(*) FROM edge_sources WHERE document_id=? AND content_hash=?", original.DocumentID, original.ContentHash).Scan(&sources))
@@ -855,11 +777,11 @@ func TestFileSyncExclusionUsesDirectoryIdentity(t *testing.T) {
 }
 
 func TestFileSyncFormatChangingRename(t *testing.T) {
-	e := openTest(t, embedded("file", 4))
+	e := openTest(t, nil)
 	req := fileScanRequest(t)
 	writeScannedFile(t, req.CanonicalPath, "notes.txt", "# First\n\nalpha body\n\n# Second\n\nbeta body")
 	runFileScan(t, e, req, FileScanCompleted)
-	waitForFileVectorState(t, e, req, "indexed")
+	// vector indexing removed in v6; FTS5 is synchronous
 	original := listScannedFiles(t, e, req)[0]
 	write(t, e, func(tx *sql.Tx) error {
 		return UpsertEntitiesAndEdgesTx(t.Context(), tx, req.Scope.DatasetID, original.DocumentID, original.ContentHash,
@@ -873,7 +795,7 @@ func TestFileSyncFormatChangingRename(t *testing.T) {
 	}
 	must(t, os.Rename(filepath.Join(req.CanonicalPath, "notes.txt"), filepath.Join(req.CanonicalPath, "notes.md")))
 	runFileScan(t, e, req, FileScanCompleted)
-	waitForFileVectorState(t, e, req, "indexed")
+	// vector indexing removed in v6; FTS5 is synchronous
 	files := listScannedFiles(t, e, req)
 	if len(files) != 1 || files[0].DocumentID != original.DocumentID || files[0].SourcePath != "notes.md" {
 		t.Fatal(files)
