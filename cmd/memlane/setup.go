@@ -123,6 +123,15 @@ func runUninstall(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		if err != nil {
 			return reportError(stderr, err)
 		}
+		if *apply && opts.Host != agents.HostPi {
+			bindingPath, err := hooks.ResolveBindingFilePath(home, os.Getenv)
+			if err != nil {
+				return reportError(stderr, err)
+			}
+			if _, err := hooks.RemoveHookBinding(bindingPath, opts.Host, opts.ProfileDir); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return reportError(stderr, err)
+			}
+		}
 		item := uninstalledHost{
 			Host: out.Host, Applied: out.Applied, Files: make([]string, 0, len(out.Previews)),
 			RetainedHooks: out.RetainedHooks,
