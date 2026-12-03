@@ -56,7 +56,7 @@ func writeHooksListJSON(t *testing.T, path, hooksPath, hostKind string, specs []
 		items = append(items, map[string]any{
 			"key":         hooksPath + ":" + sp.event + ":0:0",
 			"eventName":   sp.event,
-			"command":     fmt.Sprintf("'/bin/memlane' hook %s %s --gateway-url 'http://127.0.0.1:18174' --key-file '/tmp/k'", hostKind, sp.event),
+			"command":     fmt.Sprintf("'/bin/memlane' hook %s %s", hostKind, sp.event),
 			"sourcePath":  hooksPath,
 			"enabled":     sp.enabled,
 			"trustStatus": sp.trustStatus,
@@ -408,7 +408,8 @@ func TestConnectionsHookBindingAgainstHistoricalReceipt(t *testing.T) {
 					break
 				}
 			}
-			assertHookConnection(t, row, tc.host, "configured_pending_new_session", tc.wantMismatch || tc.deprecated || tc.variant != "")
+			wantRepair := tc.wantMismatch || tc.deprecated || tc.variant != "" || tc.host != agents.HostPi
+			assertHookConnection(t, row, tc.host, "configured_pending_new_session", wantRepair)
 			capture, _ := row["capture"].(map[string]any)
 			lastReceipt, _ := row["last_receipt_at"].(float64)
 			checkedAt, _ := capture["checked_at"].(float64)
@@ -619,7 +620,7 @@ func TestConnectionsStaleReceiptDowngradesAfterHookRewrite(t *testing.T) {
 	if err := os.MkdirAll(codexProfile, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(codexHooks, []byte(`{"hooks":{"Stop":[{"_memlane_managed":"memlane-hook","hooks":[{"type":"command","command":"'/bin/memlane' hook codex Stop --gateway-url 'http://127.0.0.1:18174' --key-file '/tmp/k'","_memlane_managed":"memlane-hook"}]}]}}`), 0o600); err != nil {
+	if err := os.WriteFile(codexHooks, []byte(`{"hooks":{"Stop":[{"_memlane_managed":"memlane-hook","hooks":[{"type":"command","command":"'/bin/memlane' hook codex Stop","_memlane_managed":"memlane-hook"}]}]}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	codexBin := writeSyntheticExecutable(t, filepath.Join(binDir, "codex"))
@@ -735,7 +736,7 @@ func TestConnectionsHookTrustDoesNotCacheCanceledOrUnevaluatedProbe(t *testing.T
 	if err := os.MkdirAll(codexProfile, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(codexHooks, []byte(`{"hooks":{"Stop":[{"_memlane_managed":"memlane-hook","hooks":[{"type":"command","command":"'/bin/memlane' hook codex Stop --gateway-url 'http://127.0.0.1:18174' --key-file '/tmp/k'","_memlane_managed":"memlane-hook"}]}]}}`), 0o600); err != nil {
+	if err := os.WriteFile(codexHooks, []byte(`{"hooks":{"Stop":[{"_memlane_managed":"memlane-hook","hooks":[{"type":"command","command":"'/bin/memlane' hook codex Stop","_memlane_managed":"memlane-hook"}]}]}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(codexTOML, []byte("model = \"gpt-5.4\"\n"), 0o600); err != nil {
@@ -1052,7 +1053,7 @@ func TestConnectionsLegacyAndMisplacedManagedHooksNeedRepair(t *testing.T) {
 			if status == "" {
 				status = "configured_pending_new_session"
 			}
-			assertHookConnection(t, row(), tc.host, status, tc.name != "codex wrong event")
+			assertHookConnection(t, row(), tc.host, status, tc.name != "codex wrong event" && tc.name != "codex marked four words")
 		})
 	}
 }

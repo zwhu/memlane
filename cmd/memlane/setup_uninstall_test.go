@@ -9,8 +9,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/zwhu/memlane/core/hooks"
 	"github.com/zwhu/memlane/internal/bootstrap"
 	"github.com/zwhu/memlane/internal/setupcli"
+	"github.com/zwhu/memlane/kit/agents"
 )
 
 func TestUninstallReportsRetainedHooks(t *testing.T) {
@@ -92,5 +94,57 @@ func TestUninstallPreviewResolvesUninitializedDefaultStoreReadOnly(t *testing.T)
 	}
 	if _, err := os.Stat(filepath.Join(home, ".memlane")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("preview created the default library parent: %v", err)
+	}
+}
+
+func TestSetupUninstallRemovesHookBinding(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	require(t, err)
+	home := filepath.Join(base, "home")
+	stateDir := filepath.Join(base, "state")
+	storeRoot := filepath.Join(base, "store")
+	profileDir := filepath.Join(home, ".codex")
+	for _, dir := range []string{profileDir, stateDir, filepath.Join(storeRoot, "agent-keys")} {
+		require(t, os.MkdirAll(dir, 0o700))
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("MEMLANE_STATE_DIR", stateDir)
+	t.Setenv("CODEX_HOME", profileDir)
+
+	keyFile := filepath.Join(storeRoot, "agent-keys", "codex-uninstall.token")
+	require(t, os.WriteFile(keyFile, []byte("uninstall-secret-key"), 0o600))
+	configPath := filepath.Join(base, "runtime.json")
+	require(t, os.WriteFile(configPath, []byte(`{"store_root":`+`"`+storeRoot+`"}`), 0o600))
+	_, err = hooks.InstallHostConfig(hooks.InstallOptions{
+		Host:       agents.HostCodex,
+		ProfileDir: profileDir,
+		HomeDir:    home,
+		BinaryPath: "/Applications/Memlane.app/Contents/MacOS/Memlane",
+		GatewayURL: "http://127.0.0.1:18790",
+		KeyFile:    keyFile,
+		Apply:      true,
+	})
+	require(t, err)
+
+	bindingPath, err := hooks.ResolveBindingFilePath(home, os.Getenv)
+	require(t, err)
+	_, err = hooks.UpsertHookBinding(bindingPath, storeRoot, "http://127.0.0.1:18790", hooks.HookBindingUpdate{
+		Host:       agents.HostCodex,
+		ProfileDir: profileDir,
+		AgentID:    "codex-uninstall",
+		KeyFile:    keyFile,
+		GatewayURL: "http://127.0.0.1:18790",
+		BinaryPath: "/Applications/Memlane.app/Contents/MacOS/Memlane",
+	})
+	require(t, err)
+
+	var stdout, stderr bytes.Buffer
+	if code := runUninstall(t.Context(), []string{"--host", "codex", "--config", configPath, "--apply", "--json"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("uninstall exited %d: %s", code, stderr.String())
+	}
+	_, _, found, err := hooks.ReadHookBinding(bindingPath, agents.HostCodex, profileDir)
+	require(t, err)
+	if found {
+		t.Fatalf("expected codex binding to be removed from %s after uninstall", bindingPath)
 	}
 }

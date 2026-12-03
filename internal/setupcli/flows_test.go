@@ -1595,7 +1595,7 @@ func TestOptionCHostConfiguration(t *testing.T) {
 			case agents.HostCodex:
 				hooks, err := os.ReadFile(filepath.Join(profile, "hooks.json"))
 				if err != nil || !strings.Contains(string(hooks), " hook codex ") || !bytes.Contains(raw, []byte(`"mcp"`)) ||
-					!bytes.Contains(raw, []byte(`"--key-file"`)) || bytes.Contains(raw, []byte("bearer_token_file")) ||
+					!bytes.Contains(raw, []byte(`"--host"`)) || bytes.Contains(raw, []byte(`"--key-file"`)) || bytes.Contains(raw, []byte("bearer_token_file")) ||
 					!bytes.Contains(raw, []byte("mcp_servers.user")) || bytes.Contains(raw, []byte("memlane-cognee")) {
 					t.Fatal("Codex hook/MCP migration was not applied")
 				}
@@ -1614,7 +1614,8 @@ func TestOptionCHostConfiguration(t *testing.T) {
 					strings.Contains(string(legacyHooks), "memlane-hook") ||
 					strings.Contains(string(legacyHooks), " hook traex ") ||
 					!bytes.Contains(raw, []byte(`"mcp"`)) ||
-					!bytes.Contains(raw, []byte(`"--key-file"`)) ||
+					!bytes.Contains(raw, []byte(`"--host"`)) ||
+					bytes.Contains(raw, []byte(`"--key-file"`)) ||
 					!bytes.Contains(raw, []byte("mcp_servers.user")) {
 					t.Fatalf("TRAE CLI hook/MCP migration incomplete:\ncli=%s\nlegacy=%s\ntoml=%s", cliHooks, legacyHooks, raw)
 				}
@@ -1645,7 +1646,8 @@ func TestOptionCHostConfiguration(t *testing.T) {
 					!strings.Contains(string(hooksRaw), `"matcher"`) ||
 					strings.Contains(string(hooksRaw), `"UserPromptSubmit"`) ||
 					!strings.Contains(string(mcpRaw), `"command"`) ||
-					!strings.Contains(string(mcpRaw), `"--key-file"`) ||
+					!strings.Contains(string(mcpRaw), `"--host"`) ||
+					strings.Contains(string(mcpRaw), `"--key-file"`) ||
 					strings.Contains(string(mcpRaw), `"serverUrl"`) ||
 					!bytes.Contains(raw, []byte(`"swarm"`)) {
 					t.Fatalf("Antigravity migration incomplete:\nhooks=%s\nmcp=%s\ncfg=%s", hooksRaw, mcpRaw, raw)
@@ -1897,10 +1899,11 @@ func TestHookTrustDetectionInDoctorVerifyAndConnect(t *testing.T) {
 			if kind == agents.HostTraeX {
 				hooksPath = filepath.Join(profile, "cli", "hooks.json")
 			}
-			profileHash := sha256.Sum256([]byte(profile))
-			keyFile := filepath.Join(lf.store, "agent-keys", fmt.Sprintf("%s-%x.token", kind, profileHash[:12]))
-			stopCommand := fmt.Sprintf("'%s' hook %s Stop --gateway-url '%s' --key-file '%s'",
-				lf.r.Executable, kind, lf.doc.Control.URL, keyFile)
+			stableBin, _, err := hooks.ResolveStableHookBinary(lf.r.Executable, lf.r.HomeDir, lf.r.Environ)
+			if err != nil || stableBin == "" {
+				stableBin = lf.r.Executable
+			}
+			stopCommand := fmt.Sprintf("'%s' hook %s Stop --profile '%s'", stableBin, kind, profile)
 			writeResp := func(trustStatus string) {
 				raw, err := json.Marshal(map[string]any{
 					"id": 2,

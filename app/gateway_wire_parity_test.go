@@ -3551,3 +3551,162 @@ func TestGatewayWireParityMCPAndHostHistoryDiscoveredWorkspaces(t *testing.T) {
 		t.Fatalf("desktop /api/discovered-workspaces = %+v, want %+v", apiRows, want)
 	}
 }
+
+func TestGatewayWireParityDynamicHookBindingMatchAndMismatch(t *testing.T) {
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	const (
+		gatewayA  = "http://127.0.0.1:61271"
+		gatewayB  = "http://127.0.0.1:61272"
+		mgmtToken = "wire-parity-dynamic-binding-mgmt-token"
+		agentID   = "codex-wire-dynamic-1"
+	)
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	check(err)
+	home := filepath.Join(base, "home")
+	stateDir := filepath.Join(base, "state")
+	storeA := filepath.Join(base, "store-a")
+	storeB := filepath.Join(base, "store-b")
+	profileDir := filepath.Join(home, ".codex")
+	binDir := filepath.Join(base, "bin")
+	for _, dir := range []string{
+		profileDir, stateDir,
+		filepath.Join(storeA, "agent-keys"),
+		filepath.Join(storeB, "agent-keys"),
+		binDir,
+	} {
+		check(os.MkdirAll(dir, 0o700))
+	}
+	codexBin := filepath.Join(binDir, "codex")
+	check(os.WriteFile(codexBin, []byte("#!/bin/sh\necho codex 0.173.0\n"), 0o700))
+	stableBin := filepath.Join(binDir, "Memlane")
+	check(os.WriteFile(stableBin, []byte("#!/bin/sh\nexit 0\n"), 0o700))
+
+	keyA := filepath.Join(storeA, "agent-keys", agentID+".token")
+	keyB := filepath.Join(storeB, "agent-keys", agentID+".token")
+	check(os.WriteFile(keyA, []byte("wire-dynamic-key-a"), 0o600))
+	check(os.WriteFile(keyB, []byte("wire-dynamic-key-b"), 0o600))
+	tokenFile := filepath.Join(storeA, "management.token")
+	check(os.WriteFile(tokenFile, []byte(mgmtToken), 0o600))
+
+	store, err := domain.OpenStore(filepath.Join(storeA, "memlane.sqlite3"))
+	check(err)
+	t.Cleanup(func() { check(store.Close()) })
+	check(store.UpsertAgent(ctx, domain.Agent{
+		ID:          agentID,
+		Name:        "Codex Dynamic",
+		Kind:        agents.HostCodex,
+		KeyFile:     keyA,
+		HostProfile: profileDir,
+	}))
+
+	envMap := map[string]string{
+		"PATH":              binDir,
+		"MEMLANE_STATE_DIR": stateDir,
+	}
+	envFn := func(k string) string { return envMap[k] }
+	server, err := gateway.NewServer(gateway.Config{
+		Store:           store,
+		Engine:          wireEngine{},
+		ManagementToken: mgmtToken,
+		GatewayURL:      gatewayA,
+		HookBinaryPath:  stableBin,
+		DiscoveryOptions: agents.DiscoveryOptions{
+			Home:     home,
+			LookPath: func(string) (string, error) { return "", os.ErrNotExist },
+			Environ:  envFn,
+			RuntimeOverrides: map[string]agents.HostOverride{
+				agents.HostCodex: {Executable: codexBin, ProfileDir: profileDir},
+			},
+		},
+	})
+	check(err)
+
+	_, err = hooks.InstallHostConfig(hooks.InstallOptions{
+		Host:       agents.HostCodex,
+		ProfileDir: profileDir,
+		HomeDir:    home,
+		BinaryPath: stableBin,
+		GatewayURL: gatewayA,
+		KeyFile:    keyA,
+		Apply:      true,
+	})
+	check(err)
+
+	bindingPath, err := hooks.ResolveBindingFilePath(home, envFn)
+	check(err)
+	_, err = hooks.UpsertHookBinding(bindingPath, storeA, gatewayA, hooks.HookBindingUpdate{
+		Host:       agents.HostCodex,
+		ProfileDir: profileDir,
+		AgentID:    agentID,
+		KeyFile:    keyA,
+		GatewayURL: gatewayA,
+		BinaryPath: stableBin,
+	})
+	check(err)
+
+	httpClient := &http.Client{Transport: queueTestTransport(server.Handler().ServeHTTP)}
+	control := settings.ProjectControlClient{
+		Config: settings.ProjectControlConfig{URL: gatewayA, ManagementTokenFile: tokenFile},
+		HTTP:   httpClient,
+	}
+
+	findDesktop := func(rows []settings.AgentConnection) settings.AgentConnection {
+		t.Helper()
+		for _, r := range rows {
+			if r.ID == agentID {
+				return r
+			}
+		}
+		t.Fatalf("desktop connection %q not found in %+v", agentID, rows)
+		return settings.AgentConnection{}
+	}
+	findAPI := func(rows []api.AgentConnection) api.AgentConnection {
+		t.Helper()
+		for _, r := range rows {
+			if r.ID == agentID {
+				return r
+			}
+		}
+		t.Fatalf("API connection %q not found in %+v", agentID, rows)
+		return api.AgentConnection{}
+	}
+
+	// 1. Matching V2 dynamic binding => no hook repair, no mismatch.
+	var desktopRows settings.ConnectionsDirectory
+	check(control.RequestWithHeaders(ctx, http.MethodGet, "/api/connections", nil, nil, &desktopRows, 0))
+	gotDesktop := findDesktop(desktopRows.Connections)
+	if gotDesktop.NeedsHookRepair || (gotDesktop.Capture != nil && gotDesktop.Capture.Reason == "hook_binding_mismatch") {
+		t.Fatalf("matching dynamic binding should not require repair, got %+v", gotDesktop)
+	}
+
+	// 2. Switch hook-binding.json to Store B => Store A reports needs_hook_repair + hook_binding_mismatch.
+	_, err = hooks.UpsertHookBinding(bindingPath, storeB, gatewayB, hooks.HookBindingUpdate{
+		Host:       agents.HostCodex,
+		ProfileDir: profileDir,
+		AgentID:    agentID,
+		KeyFile:    keyB,
+		GatewayURL: gatewayB,
+		BinaryPath: stableBin,
+	})
+	check(err)
+
+	desktopRows = settings.ConnectionsDirectory{}
+	check(control.RequestWithHeaders(ctx, http.MethodGet, "/api/connections", nil, nil, &desktopRows, 0))
+	gotDesktop = findDesktop(desktopRows.Connections)
+	if !gotDesktop.NeedsHookRepair || gotDesktop.Capture == nil ||
+		gotDesktop.Capture.State != "needs_hook_repair" || gotDesktop.Capture.Reason != "hook_binding_mismatch" {
+		t.Fatalf("mismatched dynamic binding should report needs_hook_repair/hook_binding_mismatch, got %+v", gotDesktop)
+	}
+	var apiRows api.ListConnectionsResponse
+	check(control.RequestWithHeaders(ctx, http.MethodGet, "/api/connections", nil, nil, &apiRows, 0))
+	gotAPI := findAPI(apiRows.Connections)
+	if !gotAPI.NeedsHookRepair || gotAPI.Capture == nil || gotAPI.Capture.Reason != "hook_binding_mismatch" {
+		t.Fatalf("API /api/connections mismatch assertion failed: %+v", gotAPI)
+	}
+}

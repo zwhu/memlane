@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/zwhu/memlane/core/hooks"
@@ -145,6 +146,12 @@ func (s *session) storeRoot() string {
 }
 
 func (s *session) hookBinaryPath(host agents.DetectedHost) string {
+	if synced := hooks.ReadSyncedHookBinary(s.storeRoot(), host.Kind, host.ProfileDir); synced != "" && !hooks.IsLegacyDevCacheBinary(synced) {
+		return synced
+	}
+	if path, _, err := hooks.ResolveStableHookBinary(s.Executable, s.HomeDir, s.Environ); err == nil && strings.TrimSpace(path) != "" {
+		return path
+	}
 	return hooks.ResolveHookBinary(s.storeRoot(), host.Kind, host.ProfileDir, s.Executable)
 }
 

@@ -60,7 +60,7 @@ func agentConnectionBadgeTone(row AgentConnection, pending *generationUIOperatio
 }
 
 func agentConnectionDesc(row AgentConnection, pending *generationUIOperation, repair, review bool) (string, bool) {
-	if pending == nil && !repair && needsHookTrust(row) {
+	if pending == nil && needsHookTrust(row) {
 		return hookTrustSummary(row), false
 	}
 	compactProfile := compactHomePath(row.Profile)

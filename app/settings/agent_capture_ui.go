@@ -20,11 +20,11 @@ func captureVerifiedHealthy(row AgentConnection) bool {
 }
 
 func shouldExpandChecklist(row AgentConnection) bool {
-	if needsHookRepair(row) && !needsTraeIDEHooksRepair(row) {
-		return false
-	}
 	if needsHookTrust(row) {
 		return true
+	}
+	if needsHookRepair(row) && !needsTraeIDEHooksRepair(row) {
+		return false
 	}
 	if captureVerifiedHealthy(row) {
 		return false
