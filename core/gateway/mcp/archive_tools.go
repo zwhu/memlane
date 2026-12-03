@@ -472,6 +472,9 @@ func (svc *DefaultArchiveService) lookupArchiveByEntryID(ctx context.Context, en
 			return r, p, nil
 		}
 	}
+	if err := rows.Err(); err != nil {
+		return archiveRow{}, domain.Project{}, err
+	}
 	return archiveRow{}, domain.Project{}, domain.ErrNotFound
 }
 
@@ -500,11 +503,51 @@ func (svc *DefaultArchiveService) expandAroundAnchor(
 		return buildBudgetedArchiveResponse(project, anchorType, []archiveRow{anchor}, map[int64]bool{anchor.rowID: true}, includeTraces, contains, agentKinds, false, false), nil
 	}
 
-	start := max(0, anchorIdx-contextTurns)
-	end := min(len(allSessionRows), anchorIdx+contextTurns+1)
-	selected := allSessionRows[start:end]
-	hasPrev := start > 0
-	hasNext := end < len(allSessionRows)
+	eligible := func(r archiveRow) bool {
+		if !matchesTraceFilter(r, includeTraces) {
+			return false
+		}
+		if contains != "" && !rowContainsText(r, contains) {
+			return false
+		}
+		return true
+	}
+
+	var prevRows []archiveRow
+	hasPrev := false
+	for i := anchorIdx - 1; i >= 0; i-- {
+		if !eligible(allSessionRows[i]) {
+			continue
+		}
+		if len(prevRows) < contextTurns {
+			prevRows = append(prevRows, allSessionRows[i])
+		} else {
+			hasPrev = true
+			break
+		}
+	}
+	for i, j := 0, len(prevRows)-1; i < j; i, j = i+1, j-1 {
+		prevRows[i], prevRows[j] = prevRows[j], prevRows[i]
+	}
+
+	var nextRows []archiveRow
+	hasNext := false
+	for i := anchorIdx + 1; i < len(allSessionRows); i++ {
+		if !eligible(allSessionRows[i]) {
+			continue
+		}
+		if len(nextRows) < contextTurns {
+			nextRows = append(nextRows, allSessionRows[i])
+		} else {
+			hasNext = true
+			break
+		}
+	}
+
+	selected := make([]archiveRow, 0, len(prevRows)+1+len(nextRows))
+	selected = append(selected, prevRows...)
+	selected = append(selected, allSessionRows[anchorIdx])
+	selected = append(selected, nextRows...)
 	return buildBudgetedArchiveResponse(project, anchorType, selected, map[int64]bool{anchor.rowID: true}, includeTraces, contains, agentKinds, hasPrev, hasNext), nil
 }
 
@@ -690,6 +733,25 @@ func buildBudgetedArchiveResponse(
 	return resp
 }
 
+func unpackArchivePayloadContent(payloadJSON string) map[string]any {
+	var top map[string]any
+	if err := json.Unmarshal([]byte(payloadJSON), &top); err != nil || top == nil {
+		return nil
+	}
+	if rawContent, ok := top["content"]; ok && rawContent != nil {
+		switch typed := rawContent.(type) {
+		case map[string]any:
+			return typed
+		case string:
+			var nested map[string]any
+			if err := json.Unmarshal([]byte(typed), &nested); err == nil && nested != nil {
+				return nested
+			}
+		}
+	}
+	return top
+}
+
 func decodeArchiveMessage(r archiveRow, isAnchor bool, includeTraces, agentKind string) ArchiveMessage {
 	msg := ArchiveMessage{
 		ArchiveID: strconv.FormatInt(r.rowID, 10),
@@ -701,8 +763,8 @@ func decodeArchiveMessage(r archiveRow, isAnchor bool, includeTraces, agentKind 
 		EventAt:   r.eventAt,
 		IsAnchor:  isAnchor,
 	}
-	var payload map[string]any
-	if err := json.Unmarshal([]byte(r.payloadJSON), &payload); err != nil {
+	payload := unpackArchivePayloadContent(r.payloadJSON)
+	if payload == nil {
 		return msg
 	}
 	if r.kind == "capture_qa" {
@@ -731,7 +793,7 @@ func decodeArchiveMessage(r archiveRow, isAnchor bool, includeTraces, agentKind 
 					break
 				}
 			}
-			for _, k := range []string{"result", "output", "tool_output"} {
+			for _, k := range []string{"method_return_value", "result", "output", "tool_output"} {
 				if v, ok := payload[k]; ok && v != nil {
 					if s, ok := v.(string); ok {
 						msg.Result, msg.ResultTruncated = truncateRunes(s, maxTraceResultRunes)
@@ -754,8 +816,8 @@ func matchesTraceFilter(r archiveRow, includeTraces string) bool {
 	case "none":
 		return false
 	case "errors":
-		var payload map[string]any
-		if err := json.Unmarshal([]byte(r.payloadJSON), &payload); err != nil {
+		payload := unpackArchivePayloadContent(r.payloadJSON)
+		if payload == nil {
 			return false
 		}
 		status := strings.ToLower(strings.TrimSpace(fmt.Sprint(payload["status"])))
@@ -769,7 +831,13 @@ func matchesTraceFilter(r archiveRow, includeTraces string) bool {
 }
 
 func rowContainsText(r archiveRow, needle string) bool {
-	return strings.Contains(strings.ToLower(r.payloadJSON), strings.ToLower(needle))
+	lowerNeedle := strings.ToLower(needle)
+	if payload := unpackArchivePayloadContent(r.payloadJSON); payload != nil {
+		if b, err := json.Marshal(payload); err == nil {
+			return strings.Contains(strings.ToLower(string(b)), lowerNeedle)
+		}
+	}
+	return strings.Contains(strings.ToLower(r.payloadJSON), lowerNeedle)
 }
 
 func truncateRunes(s string, maxRunes int) (string, bool) {
@@ -780,8 +848,17 @@ func truncateRunes(s string, maxRunes int) (string, bool) {
 	return string(runes[:maxRunes]), true
 }
 
+func normalizeQueryFileReadPath(raw string) string {
+	p := strings.TrimSpace(raw)
+	p = strings.ReplaceAll(p, "\\", "/")
+	for strings.HasPrefix(p, "./") {
+		p = strings.TrimPrefix(p, "./")
+	}
+	return p
+}
+
 func (svc *DefaultArchiveService) QueryFileReads(ctx context.Context, agent domain.Agent, req QueryFileReadsRequest) (QueryFileReadsResponse, error) {
-	relPath := strings.TrimSpace(req.Path)
+	relPath := normalizeQueryFileReadPath(req.Path)
 	sessionID := strings.TrimSpace(req.SessionID)
 	if relPath == "" && sessionID == "" {
 		return QueryFileReadsResponse{}, domain.ErrInvalidArgument
@@ -801,41 +878,79 @@ func (svc *DefaultArchiveService) QueryFileReads(ctx context.Context, agent doma
 	if err != nil {
 		return QueryFileReadsResponse{}, err
 	}
-	project := projects[0]
 	agentKinds := svc.loadAgentKinds(ctx)
 
 	if relPath != "" && sessionID == "" {
-		sessions, err := svc.store.QueryFileReadSessionsByPath(ctx, project.DatasetID, relPath, "", limit)
-		if err != nil {
-			return QueryFileReadsResponse{}, err
+		var matchedProjects []domain.Project
+		var allItems []FileReadSessionItem
+		for _, p := range projects {
+			sessions, err := svc.store.QueryFileReadSessionsByPath(ctx, p.DatasetID, relPath, "", limit)
+			if err != nil {
+				return QueryFileReadsResponse{}, err
+			}
+			if len(sessions) == 0 {
+				continue
+			}
+			matchedProjects = append(matchedProjects, p)
+			for _, s := range sessions {
+				allItems = append(allItems, FileReadSessionItem{
+					SessionID:    s.SessionID,
+					AgentID:      s.AgentID,
+					AgentKind:    agentKinds[s.AgentID],
+					SessionTitle: s.SessionTitle,
+					ReadCount:    s.ReadCount,
+					FirstReadAt:  s.FirstReadAt,
+					LastReadAt:   s.LastReadAt,
+					ArchiveIDs:   s.ArchiveIDs,
+				})
+			}
 		}
-		items := make([]FileReadSessionItem, 0, len(sessions))
-		for _, s := range sessions {
-			items = append(items, FileReadSessionItem{
-				SessionID:    s.SessionID,
-				AgentID:      s.AgentID,
-				AgentKind:    agentKinds[s.AgentID],
-				SessionTitle: s.SessionTitle,
-				ReadCount:    s.ReadCount,
-				FirstReadAt:  s.FirstReadAt,
-				LastReadAt:   s.LastReadAt,
-				ArchiveIDs:   s.ArchiveIDs,
-			})
+		sort.Slice(allItems, func(i, j int) bool {
+			if allItems[i].LastReadAt != allItems[j].LastReadAt {
+				return allItems[i].LastReadAt > allItems[j].LastReadAt
+			}
+			return allItems[i].SessionID < allItems[j].SessionID
+		})
+		if len(allItems) > limit {
+			allItems = allItems[:limit]
+		}
+		respProjectID := ""
+		if len(matchedProjects) == 1 {
+			respProjectID = matchedProjects[0].ID
+		} else if len(projects) == 1 {
+			respProjectID = projects[0].ID
 		}
 		return QueryFileReadsResponse{
 			Mode:      "sessions_for_path",
-			ProjectID: project.ID,
+			ProjectID: respProjectID,
 			Path:      relPath,
-			Sessions:  items,
+			Sessions:  allItems,
 		}, nil
 	}
 
-	files, err := svc.store.QueryFileReadsBySession(ctx, project.DatasetID, sessionID, relPath, limit)
-	if err != nil {
-		return QueryFileReadsResponse{}, err
+	var matchedProject domain.Project
+	var matchedFiles []domain.FileReadFileSummary
+	matchedCount := 0
+	for _, p := range projects {
+		files, err := svc.store.QueryFileReadsBySession(ctx, p.DatasetID, sessionID, relPath, limit)
+		if err != nil {
+			return QueryFileReadsResponse{}, err
+		}
+		if len(files) > 0 {
+			matchedProject = p
+			matchedFiles = files
+			matchedCount++
+		}
 	}
-	items := make([]FileReadFileItem, 0, len(files))
-	for _, f := range files {
+	if matchedCount > 1 {
+		return QueryFileReadsResponse{}, domain.ErrForbidden
+	}
+	respProjectID := matchedProject.ID
+	if respProjectID == "" && len(projects) == 1 {
+		respProjectID = projects[0].ID
+	}
+	items := make([]FileReadFileItem, 0, len(matchedFiles))
+	for _, f := range matchedFiles {
 		items = append(items, FileReadFileItem{
 			RelPath:     f.RelPath,
 			ToolNames:   f.ToolNames,
@@ -847,7 +962,7 @@ func (svc *DefaultArchiveService) QueryFileReads(ctx context.Context, agent doma
 	}
 	return QueryFileReadsResponse{
 		Mode:      "files_for_session",
-		ProjectID: project.ID,
+		ProjectID: respProjectID,
 		Path:      relPath,
 		SessionID: sessionID,
 		Files:     items,

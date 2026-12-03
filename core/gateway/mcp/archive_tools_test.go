@@ -335,3 +335,197 @@ func TestMCPQueryFileReadsBidirectionalAndACL(t *testing.T) {
 		t.Fatalf("expected ErrForbidden for denied agent, got %v", err)
 	}
 }
+
+func TestMCPReadArchiveEnvelopeDecodingAndMethodReturnValue(t *testing.T) {
+	ctx := context.Background()
+	store, err := domain.OpenStore(filepath.Join(t.TempDir(), "mcp-envelope.sqlite3"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer store.Close()
+
+	ds := "55555555-5555-5555-5555-555555555555"
+	requireOK(t, store.UpsertProject(ctx, domain.Project{ID: "proj-env", Name: "Env", DatasetID: ds, Aliases: []string{"/tmp/env"}}))
+	agent := domain.Agent{ID: "agent-env", Name: "Codex", Kind: "codex", PrincipalID: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"}
+	requireOK(t, store.UpsertAgent(ctx, agent))
+	setTestACL(t, store, "proj-env", agent.ID, domain.AccessRead)
+
+	enqueue := func(key, msg, kind, ts string, payload map[string]any) string {
+		t.Helper()
+		b, _ := json.Marshal(payload)
+		res, err := store.ReserveAndEnqueueCapture(ctx, domain.EnqueueCaptureInput{
+			Receipt: domain.CaptureReceipt{
+				CaptureKey: key, UserID: agent.PrincipalID, DatasetID: ds, SessionID: "sess-env",
+				MessageID: msg, PayloadSHA256: "sha-" + key, EntryType: kind, Status: "pending",
+			},
+			Inbox: domain.CaptureInboxItem{
+				ProjectID: "proj-env", DatasetID: ds, AgentID: agent.ID, SessionID: "sess-env",
+				MessageID: msg, CaptureKey: key, Kind: kind, PayloadJSON: string(b),
+			},
+			Archive: &domain.CaptureArchiveInput{EventAt: ts, DeliveryPurpose: "archive_only"},
+		})
+		requireOK(t, err)
+		return res.ArchiveID
+	}
+
+	// Standard POST /ingest envelope: {"content": {...}}.
+	enqueue("k-qa", "m-qa", "capture_qa", "2026-12-03T10:00:00Z", map[string]any{
+		"content": map[string]any{"question": "Real QA question?", "answer": "Real QA answer!"},
+	})
+	enqueue("k-tr-ok", "m-tr-ok", "capture_trace", "2026-12-03T10:01:00Z", map[string]any{
+		"content": map[string]any{
+			"origin_function":     "read_file",
+			"status":              "success",
+			"method_params":       map[string]any{"path": "core/gateway/hooks.go"},
+			"method_return_value": "package gateway\n// ok",
+		},
+	})
+	enqueue("k-tr-err", "m-tr-err", "capture_trace", "2026-12-03T10:02:00Z", map[string]any{
+		"content": map[string]any{
+			"origin_function": "run_command",
+			"status":          "error",
+			"method_params":   map[string]any{"command": "go test ./..."},
+			"error_message":   "SQLITE_BUSY: database is locked",
+		},
+	})
+
+	svc := NewDefaultArchiveService(store, &archiveStubEngine{})
+
+	// 1. include_traces="full" decodes wrapped content including method_return_value.
+	fullResp, err := svc.ReadArchive(ctx, agent, ReadArchiveRequest{
+		ProjectID: "proj-env", SessionID: "sess-env", IncludeTraces: "full",
+	})
+	requireOK(t, err)
+	if len(fullResp.Messages) != 3 {
+		t.Fatalf("fullResp messages = %d, want 3", len(fullResp.Messages))
+	}
+	if fullResp.Messages[0].Question != "Real QA question?" || fullResp.Messages[0].Answer != "Real QA answer!" {
+		t.Fatalf("decoded QA = %+v", fullResp.Messages[0])
+	}
+	if fullResp.Messages[1].ToolName != "read_file" || fullResp.Messages[1].Status != "success" ||
+		!strings.Contains(fullResp.Messages[1].Params, "hooks.go") ||
+		!strings.Contains(fullResp.Messages[1].Result, "package gateway") {
+		t.Fatalf("decoded success trace = %+v", fullResp.Messages[1])
+	}
+	if fullResp.Messages[2].ToolName != "run_command" || fullResp.Messages[2].Status != "error" ||
+		!strings.Contains(fullResp.Messages[2].ErrorMessage, "SQLITE_BUSY") {
+		t.Fatalf("decoded error trace = %+v", fullResp.Messages[2])
+	}
+
+	// 2. include_traces="errors" matches wrapped error trace and excludes success trace.
+	errResp, err := svc.ReadArchive(ctx, agent, ReadArchiveRequest{
+		ProjectID: "proj-env", SessionID: "sess-env", IncludeTraces: "errors",
+	})
+	requireOK(t, err)
+	if len(errResp.Messages) != 2 || errResp.Messages[1].ToolName != "run_command" {
+		t.Fatalf("errors filter got %+v, want [QA, error trace]", errResp.Messages)
+	}
+}
+
+func TestMCPReadArchiveContextTurnsSkipsFilteredTraces(t *testing.T) {
+	ctx := context.Background()
+	store, err := domain.OpenStore(filepath.Join(t.TempDir(), "mcp-turns.sqlite3"))
+	requireOK(t, err)
+	defer store.Close()
+
+	ds := "66666666-6666-6666-6666-666666666666"
+	requireOK(t, store.UpsertProject(ctx, domain.Project{ID: "proj-t", Name: "Turns", DatasetID: ds, Aliases: []string{"/tmp/t"}}))
+	agent := domain.Agent{ID: "agent-t", Name: "Codex", Kind: "codex", PrincipalID: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"}
+	requireOK(t, store.UpsertAgent(ctx, agent))
+	setTestACL(t, store, "proj-t", agent.ID, domain.AccessRead)
+
+	enqueue := func(key, kind, ts, text string) string {
+		t.Helper()
+		var payload map[string]any
+		if kind == "capture_qa" {
+			payload = map[string]any{"content": map[string]any{"question": text, "answer": "ans-" + text}}
+		} else {
+			payload = map[string]any{"content": map[string]any{"origin_function": "read_file", "status": "success", "method_return_value": text}}
+		}
+		b, _ := json.Marshal(payload)
+		res, err := store.ReserveAndEnqueueCapture(ctx, domain.EnqueueCaptureInput{
+			Receipt: domain.CaptureReceipt{
+				CaptureKey: key, UserID: agent.PrincipalID, DatasetID: ds, SessionID: "sess-t",
+				MessageID: "m-" + key, PayloadSHA256: "sha-" + key, EntryType: kind, Status: "pending",
+			},
+			Inbox: domain.CaptureInboxItem{
+				ProjectID: "proj-t", DatasetID: ds, AgentID: agent.ID, SessionID: "sess-t",
+				MessageID: "m-" + key, CaptureKey: key, Kind: kind, PayloadJSON: string(b),
+			},
+			Archive: &domain.CaptureArchiveInput{EventAt: ts, DeliveryPurpose: "archive_only"},
+		})
+		requireOK(t, err)
+		return res.ArchiveID
+	}
+
+	qa1 := enqueue("qa1", "capture_qa", "2026-12-03T10:00:00Z", "QA1")
+	enqueue("tr1", "capture_trace", "2026-12-03T10:01:00Z", "T1")
+	enqueue("tr2", "capture_trace", "2026-12-03T10:02:00Z", "T2")
+	qa2 := enqueue("qa2", "capture_qa", "2026-12-03T10:03:00Z", "QA2")
+	enqueue("tr3", "capture_trace", "2026-12-03T10:04:00Z", "T3")
+	enqueue("tr4", "capture_trace", "2026-12-03T10:05:00Z", "T4")
+	qa3 := enqueue("qa3", "capture_qa", "2026-12-03T10:06:00Z", "QA3")
+
+	svc := NewDefaultArchiveService(store, &archiveStubEngine{})
+	turns1 := 1
+	resp, err := svc.ReadArchive(ctx, agent, ReadArchiveRequest{
+		ProjectID:     "proj-t",
+		ArchiveID:     qa2,
+		ContextTurns:  &turns1,
+		IncludeTraces: "none",
+	})
+	requireOK(t, err)
+	if len(resp.Messages) != 3 {
+		t.Fatalf("expected 3 QA messages [QA1, QA2, QA3], got %d: %+v", len(resp.Messages), resp.Messages)
+	}
+	if resp.Messages[0].ArchiveID != qa1 || resp.Messages[1].ArchiveID != qa2 || resp.Messages[2].ArchiveID != qa3 {
+		t.Fatalf("unexpected sequence: %+v", resp.Messages)
+	}
+}
+
+func TestMCPQueryFileReadsMultiProjectAndPathNormalization(t *testing.T) {
+	ctx := context.Background()
+	store, err := domain.OpenStore(filepath.Join(t.TempDir(), "mcp-multip.sqlite3"))
+	requireOK(t, err)
+	defer store.Close()
+
+	dsA := "77777777-7777-7777-7777-777777777771"
+	dsB := "77777777-7777-7777-7777-777777777772"
+	requireOK(t, store.UpsertProject(ctx, domain.Project{ID: "proj-a", Name: "A", DatasetID: dsA, Aliases: []string{"/tmp/a"}}))
+	requireOK(t, store.UpsertProject(ctx, domain.Project{ID: "proj-b", Name: "B", DatasetID: dsB, Aliases: []string{"/tmp/b"}}))
+	agent := domain.Agent{ID: "agent-m", Name: "Codex", Kind: "codex", PrincipalID: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"}
+	requireOK(t, store.UpsertAgent(ctx, agent))
+	setTestACL(t, store, "proj-a", agent.ID, domain.AccessRead)
+	setTestACL(t, store, "proj-b", agent.ID, domain.AccessRead)
+
+	// Only proj-b has file_read rows.
+	_, err = store.ReserveAndEnqueueCapture(ctx, domain.EnqueueCaptureInput{
+		Receipt: domain.CaptureReceipt{
+			CaptureKey: "k-b", UserID: agent.PrincipalID, DatasetID: dsB, SessionID: "sess-b",
+			MessageID: "m-b", PayloadSHA256: "sha-b", EntryType: "capture_trace", Status: "pending",
+		},
+		Inbox: domain.CaptureInboxItem{
+			ProjectID: "proj-b", DatasetID: dsB, AgentID: agent.ID, SessionID: "sess-b",
+			MessageID: "m-b", CaptureKey: "k-b", Kind: "capture_trace", PayloadJSON: `{"content":{"origin_function":"read_file","status":"success"}}`,
+		},
+		Archive: &domain.CaptureArchiveInput{
+			EventAt:         "2026-12-03T10:00:00Z",
+			DeliveryPurpose: "archive_only",
+			FileReads:       []domain.CaptureFileReadInput{{RelPath: "pkg/service.go", ToolName: "read_file"}},
+		},
+	})
+	requireOK(t, err)
+
+	svc := NewDefaultArchiveService(store, &archiveStubEngine{})
+	// Without project_id, finds proj-b and normalizes leading "./" and "\".
+	byPath, err := svc.QueryFileReads(ctx, agent, QueryFileReadsRequest{Path: `./pkg\service.go`})
+	requireOK(t, err)
+	if byPath.ProjectID != "proj-b" || len(byPath.Sessions) != 1 || byPath.Sessions[0].SessionID != "sess-b" {
+		t.Fatalf("multi-project byPath = %+v", byPath)
+	}
+	bySess, err := svc.QueryFileReads(ctx, agent, QueryFileReadsRequest{SessionID: "sess-b"})
+	requireOK(t, err)
+	if bySess.ProjectID != "proj-b" || len(bySess.Files) != 1 || bySess.Files[0].RelPath != "pkg/service.go" {
+		t.Fatalf("multi-project bySess = %+v", bySess)
+	}
+}
