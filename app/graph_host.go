@@ -35,8 +35,7 @@ func (a *App) initGraph(dir string) {
 		CodeSearchSupported: a.codeSearchSupported,
 		OnOpenSettings:     a.openSettingsFromDeferredBanner,
 		OnPreviewToolGraph: a.previewToolGraph,
-		OnToggleCode:       a.toggleCode, OnIndexCode: a.indexCode, OnRestoreCodeState: a.restoreCodeState,
-		OnOpenNodeSource:  a.graphSource,
+		OnOpenNodeSource:   a.graphSource,
 		OnLoadPending:     func(p shell.ProjectRef) { a.loadGraphPending(desktopProject(p)) },
 		RenderPendingHint: func(c *ui.Context, p shell.ProjectRef) { a.graphPendingHint(c, desktopProject(p)) },
 		OnWindowClosed:    a.startupDeferred.stopAllTimers,
@@ -91,8 +90,7 @@ func (a *App) loadGraph() {
 }
 func (a *App) graphView(c *ui.Context)    { a.graphController.RenderView(c) }
 func (a *App) resetGraphView(mode string) { a.graphController.ResetView(mode) }
-func (a *App) cancelGraphLoad()           { a.graphController.CancelLoad() }
-func (a *App) codeIndexBlocked() bool     { return a.graphController.CodeIndexBlocked() }
+func (a *App) cancelGraphLoad() { a.graphController.CancelLoad() }
 
 func (a *App) reloadGraphAssetsAfterOwnerSwitch(dir string) {
 	a.configureGraphTransport()

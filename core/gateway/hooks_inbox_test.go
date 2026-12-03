@@ -148,9 +148,8 @@ func TestRecallScopesAndMetrics(t *testing.T) {
 	s, store, fake := testServer(t, nil)
 	ctx := context.Background()
 	must(t, store.UpsertProject(ctx, domain.Project{ID: "private", Name: "Private", DatasetID: "private-ds"}))
-	manage(t, s, "PATCH", "/api/projects/p", `{"code_enabled":true,"code_dataset_id":"code-ds"}`, 200)
 	fake.hits = []engine.SearchHit{{DatasetID: "ds", DocumentID: "a"}, {DatasetID: "ds", DocumentID: "a"},
-		{DatasetID: "common", DocumentID: "c"}, {DatasetID: "private-ds", DocumentID: "leak"}, {DatasetID: "code-ds", DocumentID: "code"}}
+		{DatasetID: "common", DocumentID: "c"}, {DatasetID: "private-ds", DocumentID: "leak"}}
 	manage(t, s, "PUT", "/v1/projects/p/overrides", `{"agent_id":"agent","access":"read"}`, 200)
 	agentRequest(t, s, "/recall", `{"query":"q","dataset_ids":["ds","private-ds"]}`, 403)
 	if len(fake.search) != 0 {
@@ -162,13 +161,11 @@ func TestRecallScopesAndMetrics(t *testing.T) {
 		t.Fatal(out)
 	}
 	for _, body := range []string{
-		`{"query":"q","project_id":"p","kind":"CoDe"}`, `{"query":"q","project_id":"p","scope":"code"}`,
-		`{"query":"q","dataset_ids":["code-ds"]}`,
+		`{"query":"q","project_id":"p","kind":"CoDe"}`,
+		`{"query":"q","project_id":"p","scope":"code"}`,
+		`{"query":"q","project_id":"p","mode":"code"}`,
 	} {
-		out := agentRequest(t, s, "/recall", body, 200)
-		if out["common_included"] != false || len(out["hits"].([]any)) != 1 {
-			t.Fatal(out)
-		}
+		agentRequest(t, s, "/recall", body, 400)
 	}
 	if fake.remaining < 14*time.Second || fake.remaining > 15*time.Second {
 		t.Fatalf("search deadline = %s", fake.remaining)
@@ -178,12 +175,12 @@ func TestRecallScopesAndMetrics(t *testing.T) {
 	if count.TotalHits != 1 || count.ExplicitHits != 1 {
 		t.Fatal(count)
 	}
-	if countRows(t, store, "recall_events") != 4 || countRows(t, store, "recall_hits") != 5 {
+	if countRows(t, store, "recall_events") != 1 || countRows(t, store, "recall_hits") != 2 {
 		t.Fatal("recall events and hits diverged")
 	}
 	stats, err := store.GetRecallQueryStats(ctx)
 	must(t, err)
-	if len(stats) != 2 || stats[0].TotalHits+stats[1].TotalHits != 5 {
+	if len(stats) != 1 || stats[0].TotalHits != 2 {
 		t.Fatal(stats)
 	}
 }
@@ -905,12 +902,7 @@ func TestRecallHybridFormattingDenoisingAndACL(t *testing.T) {
 			{DatasetID: "ds", Text: "Ingest switched from sync to async inbox."},
 			{DatasetID: "ds", Text: "Ingest switched from sync to async inbox."},
 		},
-		SessionGuidance: "## Active session guidance\nKeep focus on recall ACL filtering.",
-		CodeFacts: []engine.CodeSearchFact{
-			{DatasetID: "secret-ds", Name: "secretFunc", Kind: "func", File: "secret.go", Line: 10},
-			{DatasetID: "ds", Name: "recallScopes", Kind: "func", File: "core/gateway/hooks.go", Line: 304,
-				Relations: []engine.CodeSearchRelation{{Type: "calls", Target: "EvaluateProjectACL"}}},
-		},
+		SessionGuidance:  "## Active session guidance\nKeep focus on recall ACL filtering.",
 		DegradedToChunks: true,
 	}
 
@@ -990,8 +982,6 @@ func TestRecallHybridFormattingDenoisingAndACL(t *testing.T) {
 		"Daemon holds flock on .service-owner.",
 		"## Active Session Guidance",
 		"Keep focus on recall ACL filtering.",
-		"## Code Graph",
-		"`recallScopes` (func, core/gateway/hooks.go:304): calls -> EvaluateProjectACL",
 		"## Project Memories",
 		"WAL rule",
 		"## Project Transcripts",
@@ -1010,7 +1000,6 @@ func TestRecallHybridFormattingDenoisingAndACL(t *testing.T) {
 		"## Relevant Entities",
 		"## Related Facts",
 		"## Active Session Guidance",
-		"## Code Graph",
 		"## Project Memories",
 		"## Project Transcripts",
 		"## Common Reference",

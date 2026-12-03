@@ -70,17 +70,13 @@ func makeRecallScope(scope engine.Scope, filters engine.SearchFilters, mode engi
 		filter.docArgs = append(filter.docArgs, session)
 		filter.hasOptionalFilters = true
 	}
-	kinds := recallKinds(filters.Kind, mode)
+	kinds := recallKinds(filters.Kind)
 	switch {
 	case len(kinds) == 1:
 		addKind("=?", kinds[0])
 		filter.exactKind = kinds[0]
 	case len(kinds) > 1:
 		addKind(" IN (SELECT value FROM json_each(?))", jsonList(kinds))
-	case mode == engine.SearchModeCode:
-		filter.where += " AND 0"
-		filter.docWhere += " AND 0"
-		filter.hasOptionalFilters = true
 	}
 	if len(filters.NodeSets) > 0 {
 		filter.where += recallNodeSets
@@ -89,28 +85,17 @@ func makeRecallScope(scope engine.Scope, filters engine.SearchFilters, mode engi
 		filter.docArgs = append(filter.docArgs, jsonList(filters.NodeSets))
 		filter.hasOptionalFilters = true
 	}
-	if mode != engine.SearchModeCode {
-		filter.where += " AND chunks.kind<>'code'"
-		filter.docWhere += " AND d.kind<>'code'"
-		filter.hasOptionalFilters = true
-		filter.excludeCode = true
-	}
+	filter.where += " AND chunks.kind<>'code'"
+	filter.docWhere += " AND d.kind<>'code'"
+	filter.hasOptionalFilters = true
+	filter.excludeCode = true
 	return filter
 }
 
-func recallKinds(raw string, mode engine.SearchMode) []string {
+func recallKinds(raw string) []string {
 	var kinds []string
 	for _, value := range strings.Split(strings.ToLower(raw), ",") {
 		kind := strings.TrimSpace(value)
-		if mode == engine.SearchModeCode {
-			switch kind {
-			case "", "raw_doc", "code":
-				kinds = append(kinds, "code", "file")
-			case "file":
-				kinds = append(kinds, kind)
-			}
-			continue
-		}
 		switch kind {
 		case "knowledge":
 			kinds = append(kinds, "memory", "direct")
@@ -161,8 +146,6 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 	switch mode {
 	case engine.SearchModeChunks:
 	case engine.SearchModeHybrid, engine.SearchModeGraph:
-		out.GraphContext = &engine.GraphSearchContext{}
-	case engine.SearchModeCode:
 		out.GraphContext = &engine.GraphSearchContext{}
 	default:
 		return out, engine.ErrInvalidArgument
@@ -320,7 +303,7 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 		}
 		return part.vector, nil
 	}
-	includeSession := req.Filters.IncludeSessionContext && req.Filters.SessionID != "" && mode != engine.SearchModeCode
+	includeSession := req.Filters.IncludeSessionContext && req.Filters.SessionID != ""
 	readSession := func(tx *sql.Tx, scope engine.Scope) error {
 		if includeSession {
 			guidance, err := sessionGuidance(ctx, tx, scope, req.Filters.SessionID)
@@ -460,18 +443,11 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 	}
 	ranked := make([]searchCandidate, 0, len(candidates))
 	for _, candidate := range candidates {
-		if mode == engine.SearchModeCode && candidate.hit.Metadata["kind"] == "code" {
-			// RRF distances are at least 1/2. Rank indexed code ahead of legacy files.
-			candidate.hit.Score *= 0.5
-		}
 		ranked = append(ranked, candidate)
 	}
 	sort.Slice(ranked, func(i, j int) bool { return betterCandidate(ranked[i], ranked[j]) })
 	for _, entry := range ranked[:min(limit, len(ranked))] {
 		out.Hits = append(out.Hits, entry.hit)
-	}
-	if mode == engine.SearchModeCode {
-		out.GraphContext.CodeFacts = matchedCodeFacts(compiled, out.Hits)
 	}
 	out.OK = true
 	return out, nil
@@ -796,58 +772,6 @@ func scoreCandidates(ctx context.Context, tx *sql.Tx, ds string, lexical, neighb
 	return rows.Err()
 }
 
-func matchedCodeFacts(query CompiledFTSQuery, hits []engine.SearchHit) []engine.CodeSearchFact {
-	const limit = 20
-	type factKey struct {
-		dataset, name, path string
-		line                int
-	}
-	var exact, matched, fallback []engine.CodeSearchFact
-	seen := make(map[factKey]bool)
-	for _, hit := range hits {
-		if hit.Metadata["kind"] != "code" {
-			continue
-		}
-		path := field(hit.Metadata, "source_path")
-		symbols, _ := hit.Metadata["symbols"].([]any)
-		for _, raw := range symbols {
-			symbol, ok := raw.(map[string]any)
-			if !ok {
-				continue
-			}
-			fact := engine.CodeSearchFact{DatasetID: hit.DatasetID, Name: field(symbol, "name"), Kind: field(symbol, "kind"), File: path, Line: int(numberField(symbol, "line"))}
-			if fact.Name == "" || fact.Line < 1 {
-				continue
-			}
-			key := factKey{fact.DatasetID, fact.Name, fact.File, fact.Line}
-			if seen[key] {
-				continue
-			}
-			seen[key] = true
-			identifiers, words := tokenize(fact.Name)
-			switch {
-			case NormalizeText(fact.Name) == query.Phrase ||
-				slices.ContainsFunc(identifiers, func(word string) bool { return slices.Contains(query.ExactTerms, word) }):
-				exact = append(exact, fact)
-				if len(exact) == limit {
-					return exact
-				}
-			case slices.ContainsFunc(words, func(word string) bool { return slices.Contains(query.Terms, word) }):
-				if len(matched) < limit {
-					matched = append(matched, fact)
-				}
-			default:
-				if len(fallback) < limit {
-					fallback = append(fallback, fact)
-				}
-			}
-		}
-	}
-	if len(exact)+len(matched) > 0 {
-		return append(exact, matched[:min(limit-len(exact), len(matched))]...)
-	}
-	return fallback
-}
 func sessionGuidance(ctx context.Context, tx *sql.Tx, scope engine.Scope, session string) (string, error) {
 	var payload string
 	err := tx.QueryRowContext(ctx, `SELECT payload_json FROM raw_entries WHERE dataset_id=? AND session_id=? AND kind='qa' AND

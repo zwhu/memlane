@@ -20,9 +20,6 @@ func (a *App) graphSource() {
 		return
 	}
 	dataset := p.Dataset
-	if a.graphController.Mode == "代码结构" {
-		dataset = p.CodeDataset
-	}
 	adapter := appShellAdapter{a}
 	fence := shell.CaptureFence(adapter)
 	client, update := a.Client, a.Update

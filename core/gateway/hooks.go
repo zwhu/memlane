@@ -867,15 +867,15 @@ type recallRequest struct {
 }
 
 func resolveRecallMode(raw engine.SearchMode, kind, scope string) (engine.SearchMode, bool) {
+	if strings.EqualFold(strings.TrimSpace(kind), "code") || strings.EqualFold(strings.TrimSpace(scope), "code") {
+		return "", false
+	}
 	mode := engine.SearchMode(strings.TrimSpace(string(raw)))
 	if mode == "" {
-		if strings.EqualFold(kind, "code") || strings.EqualFold(scope, "code") {
-			return engine.SearchModeCode, true
-		}
 		return engine.SearchModeHybrid, true
 	}
 	switch mode {
-	case engine.SearchModeHybrid, engine.SearchModeGraph, engine.SearchModeChunks, engine.SearchModeCode:
+	case engine.SearchModeHybrid, engine.SearchModeGraph, engine.SearchModeChunks:
 		return mode, true
 	default:
 		return "", false
@@ -903,7 +903,6 @@ func (s *Server) recallScopes(ctx context.Context, req recallRequest, agent doma
 		projects = []domain.Project{p}
 		resolvedProjectID = p.ID
 	}
-	codeOnly := strings.EqualFold(req.Kind, "code") || strings.EqualFold(req.Scope, "code") || req.Mode == engine.SearchModeCode
 	resolved, err := recall.ResolveScopes(ctx, recall.ResolveInput{
 		Store:      s.cfg.Store,
 		Agent:      agent,
@@ -911,7 +910,6 @@ func (s *Server) recallScopes(ctx context.Context, req recallRequest, agent doma
 		Projects:   projects,
 		Explicit:   explicit,
 		DatasetIDs: req.DatasetIDs,
-		CodeOnly:   codeOnly,
 	})
 	return resolved.Scopes, resolved.CommonIncluded, resolved.CommonDatasetID, resolvedProjectID, err
 }

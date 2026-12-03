@@ -270,50 +270,10 @@ func TestGraphRecallFromLexicalDocumentWithoutEmbedder(t *testing.T) {
 	})
 	sibling := engine.Scope{DatasetID: "sibling"}
 	ingestDoc(t, e, sibling.DatasetID, "unrelated notes", nil)
-	root := t.TempDir()
-	writeScannedFile(t, root, "private.go", "package private\nfunc PrivateHandler() { _ = \"构建锁版 依赖漂移 管理依赖\" }")
-	runCodeIndex(t, e, engine.CodeIndexRequest{DatasetID: ds, RepoPath: root}, 1)
-	var code engine.IngestResult
-	must(t, e.store.Reader().QueryRow("SELECT id,content_hash FROM documents WHERE kind='code'").Scan(&code.DocumentID, &code.ContentHash))
-	const privateFact = "管理依赖的私有实现"
-	write(t, e, func(tx *sql.Tx) error {
-		return UpsertEntitiesAndEdgesTx(t.Context(), tx, ds, code.DocumentID, code.ContentHash,
-			[]EntityInput{{Name: "Memlane", Type: "project"}, {Name: "PrivateStore", Summary: "管理依赖"}, {Name: "PrivateStandalone", Summary: "管理依赖"}},
-			[]EdgeInput{{Source: 0, Target: 1, Relationship: "private", FactText: privateFact}})
-	})
-	assertGraphFTSCount(t, e, `"private handler"`, 0)
-	assertGraphFTSCount(t, e, `"私有"`, 1)
-	assertNoLexicalGraphSeeds(t, e, ds, "构建锁版")
-	read(t, e, func(tx *sql.Tx) error {
-		var codeChunk int64
-		if err := tx.QueryRowContext(t.Context(), "SELECT id FROM chunks WHERE document_id=? AND kind='code' LIMIT 1", code.DocumentID).Scan(&codeChunk); err != nil {
-			return err
-		}
-		seeds, err := lexicalDocGraphSeeds(t.Context(), tx, ds, []int64{codeChunk}, true, nil)
-		if err == nil && len(seeds) != 0 {
-			t.Errorf("explicit code chunk opened the document bridge: %+v", seeds)
-		}
-		return err
-	})
-	assertNoCode := func(out engine.SearchResult) {
-		t.Helper()
-		if slices.ContainsFunc(out.Hits, func(hit engine.SearchHit) bool { return hit.DocumentID == code.DocumentID }) ||
-			slices.ContainsFunc(out.GraphContext.Entities, func(ent engine.GraphSearchEntity) bool { return strings.HasPrefix(ent.Name, "Private") }) {
-			t.Fatalf("code document or entity in recall: hits=%+v graph=%+v", out.Hits, out.GraphContext)
-		}
-		for _, entity := range out.GraphContext.Entities {
-			for _, edge := range entity.Edges {
-				if edge.Relationship == "defines" || strings.HasPrefix(edge.Source, "Private") || strings.HasPrefix(edge.Target, "Private") {
-					t.Fatalf("code edge in recall: %+v", edge)
-				}
-			}
-		}
-	}
 	for _, scopes := range [][]engine.Scope{{scope}, {sibling, scope}} {
 		for _, query := range []string{"依赖漂移", "构建锁版"} {
 			out := search(t, e, engine.SearchModeHybrid, query, scopes, engine.SearchFilters{})
 			assertGraphTestRecall(t, out, origin.DocumentID, "pnpm")
-			assertNoCode(out)
 			if len(out.Hits) != 2 || out.Hits[0].DocumentID != origin.DocumentID || out.Hits[1].DocumentID != related.DocumentID ||
 				!slices.Contains(out.GraphContext.Facts, engine.GraphSearchFact{DatasetID: ds, Text: pitfall}) {
 				t.Fatalf("%q with %d scopes: hits=%+v graph=%+v", query, len(scopes), out.Hits, out.GraphContext)
@@ -332,8 +292,6 @@ func TestGraphRecallFromLexicalDocumentWithoutEmbedder(t *testing.T) {
 		{engine.SearchModeHybrid, "管理依赖"},
 		{engine.SearchModeGraph, "管理依赖"},
 	} {
-		out := search(t, e, tc.mode, tc.query, []engine.Scope{scope}, engine.SearchFilters{})
-		assertNoCode(out)
 		filtered := search(t, e, tc.mode, tc.query, []engine.Scope{scope}, engine.SearchFilters{NodeSets: []string{"frontend"}})
 		assertGraphTestRecall(t, filtered, origin.DocumentID, "pnpm")
 		if len(filtered.Hits) != 1 || len(filtered.GraphContext.Facts) != 1 || len(filtered.GraphContext.Entities) != 2 ||
@@ -703,47 +661,6 @@ func TestGraphVectorSpaceSwitchKeepsOtherPartitions(t *testing.T) {
 	assertMigrationValue(t, reader, "SELECT count(*) FROM graph_vec_8", 0)
 	assertMigrationValue(t, reader, "SELECT count(*) FROM graph_vec_4", 3)
 	assertGraphVectorIntegrity(t, e)
-}
-
-func TestGraphVectorCodeIsolation(t *testing.T) {
-	embed := graphTestEmbedder("isolation", 4, func(text string) int {
-		if text == graphTestQuery || strings.HasPrefix(text, "Private") ||
-			strings.HasPrefix(text, "pnpm (tool)") || text == graphTestFact {
-			return 0
-		}
-		return 1
-	})
-	e := openTest(t, embed)
-	scope := engine.Scope{DatasetID: "mixed"}
-	memory := ingestDoc(t, e, scope.DatasetID, graphTestFact, nil)
-	seedGraphTestFact(t, e, scope.DatasetID, memory)
-	root := t.TempDir()
-	writeScannedFile(t, root, "private.go", "package private\nfunc PrivateHandler() {}")
-	runCodeIndex(t, e, engine.CodeIndexRequest{DatasetID: scope.DatasetID, RepoPath: root}, 1)
-	reader := e.store.Reader()
-	assertMigrationValue(t, reader, "SELECT count(*) FROM entities WHERE entity_type IN ('CodeFile','Symbol')", 2)
-	assertMigrationValue(t, reader, "SELECT count(*) FROM edges WHERE rel='defines'", 1)
-	assertMigrationValue(t, reader, "SELECT count(*) FROM graph_vectors", 3)
-	var code engine.IngestResult
-	must(t, reader.QueryRow("SELECT id,content_hash FROM documents WHERE kind='code'").Scan(&code.DocumentID, &code.ContentHash))
-	addConflictEdge(t, e, scope.DatasetID, code, "PrivateComponent", "PrivateStore", "Private relation")
-	write(t, e, func(tx *sql.Tx) error {
-		return UpsertEntitiesAndEdgesTx(t.Context(), tx, scope.DatasetID, code.DocumentID, code.ContentHash, []EntityInput{{Name: "PrivateStandalone"}}, nil)
-	})
-	must(t, e.BackfillDatasetEmbeddings(t.Context(), scope.DatasetID, 64))
-	assertMigrationValue(t, reader, "SELECT count(*) FROM graph_vectors WHERE vector_state='indexed' AND text LIKE 'Private%'", 4)
-	assertMigrationValue(t, reader, "SELECT count(*) FROM graph_vec_4", 7)
-	for _, mode := range graphSearchModes {
-		for _, query := range []string{graphTestQuery, "PrivateStandalone"} {
-			out := search(t, e, mode, query, []engine.Scope{scope}, engine.SearchFilters{})
-			assertGraphTestRecall(t, out, memory.DocumentID, "pnpm")
-			if len(out.GraphContext.Facts) != 1 || len(out.GraphContext.Conflicts) != 0 ||
-				slices.ContainsFunc(out.GraphContext.Entities, func(ent engine.GraphSearchEntity) bool { return strings.HasPrefix(ent.Name, "Private") }) ||
-				len(out.Hits) != 1 || out.Hits[0].DocumentID == code.DocumentID {
-				t.Fatalf("code source leaked into %s recall: %+v graph=%+v", mode, out, out.GraphContext)
-			}
-		}
-	}
 }
 
 func TestGraphVectorBackfillFailureAndRetry(t *testing.T) {

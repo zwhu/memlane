@@ -45,17 +45,6 @@ func (a *App) settingsHost() settings.Host {
 		KnowledgeCatalogChanged: a.handleKnowledgeCatalogVersionChanged,
 		ReloadGraphAssets:       a.reloadGraphAssetsAfterOwnerSwitch,
 		RefreshGraph:            a.loadGraph,
-		IndexProjectCode:        a.indexProjectCode,
-		ProjectCodeBusy:         func() bool { return a.graphController.CodeBusy },
-		ProjectCodeStatus: func(busy bool, status, problem string) {
-			if busy || a.settingsCodeBusy {
-				a.settingsCodeBusy, a.graphController.CodeBusy = busy, busy
-			}
-			a.graphController.Error = problem
-			if status != "" {
-				a.graphController.CodeStatus = status
-			}
-		},
 		ChooseProjectFolder: func() (string, error) {
 			if a.ChooseProjectFolder != nil {
 				return a.ChooseProjectFolder()

@@ -177,9 +177,10 @@ func TestProjectsAndZeroDefaultGrant(t *testing.T) {
 	requireCode(t, manage(t, s, "POST", "/api/projects", `{"id":"test","name":"Duplicate"}`, 409), "conflict")
 	manage(t, s, "PUT", "/api/projects/test/name", `{"name":"Renamed"}`, 200)
 	manage(t, s, "POST", "/v1/projects/test/aliases", `{"alias_path":"/work/other"}`, 200)
-	manage(t, s, "PATCH", "/api/projects/test", `{"status":"ready","code_enabled":true,"code_dataset_id":"code"}`, 200)
+	manage(t, s, "PATCH", "/api/projects/test", `{"status":"ready","code_enabled":true}`, 501)
+	manage(t, s, "PATCH", "/api/projects/test", `{"status":"ready"}`, 200)
 	changed := decodeResponse[projectView](t, manage(t, s, "PUT", "/v1/projects/test/auto-capture", `{"auto_capture":true}`, 200))
-	if changed.Name != "Renamed" || !changed.AutoCapture || changed.AutoCaptureVersion != 2 || !changed.CodeEnabled || len(changed.Aliases) != 2 {
+	if changed.Name != "Renamed" || !changed.AutoCapture || changed.AutoCaptureVersion != 2 || changed.CodeEnabled || len(changed.Aliases) != 2 {
 		t.Fatal(changed)
 	}
 	toggle := "/v1/projects/test/auto-capture"
@@ -380,7 +381,7 @@ func TestCreateProjectInitialAgentAccess(t *testing.T) {
 
 func TestCreateProjectReattachesOnlyCodeDataset(t *testing.T) {
 	projector := &reconnectProjector{}
-	s, store, _ := testServer(t, func(c *Config) { c.Projector = projector })
+	s, _, _ := testServer(t, func(c *Config) { c.Projector = projector })
 	for _, tc := range []struct {
 		id, grants string
 		want       domain.AccessLevel
@@ -391,15 +392,7 @@ func TestCreateProjectReattachesOnlyCodeDataset(t *testing.T) {
 		t.Run(tc.id, func(t *testing.T) {
 			codeDataset := "existing-code-" + tc.id
 			body := fmt.Sprintf(`{"name":"Reconnect code","code_enabled":true,"code_dataset_id":%q%s}`, codeDataset, tc.grants)
-			p := decodeResponse[projectView](t, manage(t, s, http.MethodPost, "/api/projects", body, http.StatusCreated))
-			acl, err := store.EvaluateProjectACL(t.Context(), p.ID, "agent")
-			must(t, err)
-			if p.DatasetID == "" || p.DatasetID == codeDataset || p.CodeDatasetID != codeDataset || !p.CodeEnabled || acl.Access != tc.want {
-				t.Fatalf("reattached project = %+v, access = %s, want %s", p, acl.Access, tc.want)
-			}
-			if n := projector.calls.Load(); n != 0 {
-				t.Fatalf("reattaching only the code dataset triggered %d main catalog syncs", n)
-			}
+			manage(t, s, http.MethodPost, "/api/projects", body, http.StatusNotImplemented)
 		})
 	}
 }
@@ -832,12 +825,6 @@ type codeActivityTestEngine struct {
 	activity      map[string]engine.CodeActivitySnapshot
 	activityErr   map[string]error
 	pipelineRuns  []engine.PipelineRun
-	ensured       engine.DatasetRecord
-	ensureCalls   int
-	ensureName    string
-	indexResult   engine.CodeIndexResult
-	indexCalls    []engine.CodeIndexRequest
-	indexHook     func(engine.CodeIndexRequest)
 	searchByScope func(engine.Scope) (engine.SearchResult, error)
 }
 
@@ -846,32 +833,6 @@ func (e *codeActivityTestEngine) Search(ctx context.Context, req engine.SearchRe
 		return e.searchByScope(req.Scopes[0])
 	}
 	return e.fakeEngine.Search(ctx, req)
-}
-
-func (e *codeActivityTestEngine) EnsureDataset(_ context.Context, name string) (engine.DatasetRecord, error) {
-	e.ensureCalls++
-	e.ensureName = name
-	if e.ensured.ID != "" {
-		return e.ensured, nil
-	}
-	return engine.DatasetRecord{ID: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", Name: name}, nil
-}
-
-func (e *codeActivityTestEngine) IndexCode(_ context.Context, req engine.CodeIndexRequest) (engine.CodeIndexResult, error) {
-	e.indexCalls = append(e.indexCalls, req)
-	if e.indexHook != nil {
-		e.indexHook(req)
-	}
-	if e.indexResult.Status != "" {
-		return e.indexResult, nil
-	}
-	return engine.CodeIndexResult{
-		OK:             true,
-		Status:         "completed",
-		DatasetID:      req.DatasetID,
-		PipelineRunID:  "run-code-1",
-		ItemsProcessed: 5,
-	}, nil
 }
 
 func (e *codeActivityTestEngine) ProjectCodeActivity(_ context.Context, datasetID string) (engine.CodeActivitySnapshot, error) {
@@ -938,148 +899,26 @@ func TestCodeActivityAndPipelineRunsRoutes(t *testing.T) {
 	})
 	ctx := t.Context()
 	repoDir := t.TempDir()
-	resolvedRepoDir, err := filepath.EvalSymlinks(repoDir)
-	must(t, err)
-	symlinkAlias := filepath.Join(t.TempDir(), "sym-repo")
-	must(t, os.Symlink(repoDir, symlinkAlias))
 	p, err := store.GetProject(ctx, "p")
 	must(t, err)
-	p.Aliases = []string{repoDir, symlinkAlias}
+	p.Aliases = []string{repoDir}
 	must(t, store.UpsertProject(ctx, p))
 
-	// 1. code-activity before code dataset is configured -> 409 code_dataset_not_configured.
+	// Retired static code graph endpoints return 501 unsupported_capability.
 	for _, prefix := range []string{"/api", "/v1"} {
-		out := decodeRecMap(t, manage(t, s, "GET", prefix+"/projects/p/code-activity", "", http.StatusConflict))
-		if out["error"] != "code_dataset_not_configured" {
-			t.Fatalf("%s code-activity error = %+v", prefix, out)
+		for _, tc := range []struct{ method, path, body string }{
+			{"GET", prefix + "/projects/p/code-activity", ""},
+			{"POST", prefix + "/projects/p/code-dataset", ""},
+			{"POST", prefix + "/projects/p/code-index", `{}`},
+		} {
+			out := decodeRecMap(t, manage(t, s, tc.method, tc.path, tc.body, http.StatusNotImplemented))
+			if out["error"] != "unsupported_capability" {
+				t.Fatalf("%s %s error = %+v", tc.method, tc.path, out)
+			}
 		}
 	}
 
-	// 2. POST code-dataset creates and persists CodeDatasetID + CodeConfigured=true;
-	// second call preserves existing binding without calling EnsureDataset again.
-	dsOut := decodeRecMap(t, manage(t, s, "POST", "/api/projects/p/code-dataset", "", http.StatusOK))
-	codeDS := dsOut["id"].(string)
-	if codeDS != "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee" || dsOut["name"] != "p-code" || dsOut["project_id"] != "p" {
-		t.Fatalf("unexpected code-dataset response: %+v", dsOut)
-	}
-	eng.activity[codeDS] = engine.CodeActivitySnapshot{CodeDatasetID: codeDS}
-	dsOut2 := decodeRecMap(t, manage(t, s, "POST", "/api/projects/p/code-dataset", "", http.StatusOK))
-	if dsOut2["id"] != codeDS || eng.ensureCalls != 1 {
-		t.Fatalf("second code-dataset should preserve existing binding: out=%+v calls=%d", dsOut2, eng.ensureCalls)
-	}
-	updated, err := store.GetProject(ctx, "p")
-	must(t, err)
-	if updated.CodeDatasetID != codeDS || !updated.CodeConfigured {
-		t.Fatalf("project not persisted with code dataset: %+v", updated)
-	}
-
-	// 3. code-activity when dataset not yet in official store -> 404 code_dataset_not_found.
-	delete(eng.activity, codeDS)
-	notFoundOut := decodeRecMap(t, manage(t, s, "GET", "/v1/projects/p/code-activity", "", http.StatusNotFound))
-	if notFoundOut["error"] != "code_dataset_not_found" {
-		t.Fatalf("expected code_dataset_not_found, got %+v", notFoundOut)
-	}
-
-	// 4. code-activity returns exact contract when present (even with CodeEnabled=false),
-	// while POST code-index rejects when CodeEnabled=false (409 code_indexing_disabled).
-	eng.activity[codeDS] = engine.CodeActivitySnapshot{
-		CodeDatasetID:    codeDS,
-		DatasetCreatedAt: "2026-11-27T10:00:00Z",
-		Active:           false,
-		Status:           "DATASET_PROCESSING_COMPLETED",
-		RunID:            "run-prev",
-		LatestCreatedAt:  "2026-11-27T10:05:00Z",
-	}
-	actOut := decodeRecMap(t, manage(t, s, "GET", "/v1/projects/p/code-activity", "", http.StatusOK))
-	if actOut["project_id"] != "p" || actOut["code_dataset_id"] != codeDS || actOut["active"] != false || actOut["run_id"] != "run-prev" {
-		t.Fatalf("unexpected code-activity response: %+v", actOut)
-	}
-	disabledIdx := decodeRecMap(t, manage(t, s, "POST", "/api/projects/p/code-index", `{}`, http.StatusConflict))
-	if disabledIdx["error"] != "code_indexing_disabled" {
-		t.Fatalf("expected code_indexing_disabled, got %+v", disabledIdx)
-	}
-	updated.CodeEnabled = true
-	must(t, store.UpsertProject(ctx, updated))
-
-	// 5. POST code-index rejects unregistered & symlink paths (403), succeeds with default alias (200),
-	// rejects concurrent in-flight request (409), and rejects when active (409).
-	deniedIdx := decodeRecMap(t, manage(t, s, "POST", "/api/projects/p/code-index", `{"repo_path":"/etc/passwd"}`, http.StatusForbidden))
-	if deniedIdx["error"] != "repo_path_not_allowed" {
-		t.Fatalf("expected repo_path_not_allowed, got %+v", deniedIdx)
-	}
-	symBody, _ := json.Marshal(map[string]string{"repo_path": symlinkAlias})
-	symIdx := decodeRecMap(t, manage(t, s, "POST", "/api/projects/p/code-index", string(symBody), http.StatusForbidden))
-	if symIdx["error"] != "repo_path_not_allowed" {
-		t.Fatalf("expected symlink alias rejected with repo_path_not_allowed, got %+v", symIdx)
-	}
-	okIdx := decodeRecMap(t, manage(t, s, "POST", "/v1/projects/p/code-index", `{}`, http.StatusOK))
-	if okIdx["status"] != "completed" || okIdx["dataset_id"] != codeDS || len(eng.indexCalls) != 1 || eng.indexCalls[0].RepoPath != resolvedRepoDir {
-		t.Fatalf("unexpected code-index response: %+v calls=%+v", okIdx, eng.indexCalls)
-	}
-
-	// Concurrent re-entrancy guard returns 409 code_index_already_active,
-	// AND stays held even if the original HTTP client disconnects early!
-	started := make(chan struct{})
-	release := make(chan struct{})
-	eng.indexHook = func(engine.CodeIndexRequest) {
-		close(started)
-		<-release
-	}
-	reqCtx, cancelReq := context.WithCancel(t.Context())
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		req := httptest.NewRequest(http.MethodPost, "/api/projects/p/code-index", strings.NewReader(`{}`)).WithContext(reqCtx)
-		req.Header.Set("Authorization", "Bearer "+testManagement)
-		req.Header.Set("Content-Type", "application/json")
-		rec := httptest.NewRecorder()
-		s.Handler().ServeHTTP(rec, req)
-	}()
-	<-started
-	// Disconnect original client while engine IndexCode is still running.
-	cancelReq()
-	wg.Wait()
-	// Retry must still see 409 code_index_already_active until engine finishes.
-	dupIdx := decodeRecMap(t, manage(t, s, "POST", "/api/projects/p/code-index", `{}`, http.StatusConflict))
-	if dupIdx["error"] != "code_index_already_active" {
-		t.Fatalf("post-disconnect retry code-index = %+v, want code_index_already_active", dupIdx)
-	}
-	close(release)
-	// Wait briefly for detached goroutine to release in-flight lock.
-	for i := 0; i < 50; i++ {
-		s.codeIndexMu.Lock()
-		_, busy := s.codeIndexInFlight[codeDS]
-		s.codeIndexMu.Unlock()
-		if !busy {
-			break
-		}
-		os.Stat(repoDir)
-	}
-	eng.indexHook = nil
-
-	// Parent directory replaced by a symlink pointing elsewhere must be rejected (403).
-	parentBase := t.TempDir()
-	realTarget := t.TempDir()
-	must(t, os.MkdirAll(filepath.Join(realTarget, "sub"), 0o700))
-	parentLink := filepath.Join(parentBase, "parent-link")
-	must(t, os.Symlink(realTarget, parentLink))
-	escapedAlias := filepath.Join(parentLink, "sub")
-	updated.Aliases = append(updated.Aliases, escapedAlias)
-	must(t, store.UpsertProject(ctx, updated))
-	escBody, _ := json.Marshal(map[string]string{"repo_path": escapedAlias})
-	escIdx := decodeRecMap(t, manage(t, s, "POST", "/api/projects/p/code-index", string(escBody), http.StatusForbidden))
-	if escIdx["error"] != "repo_path_not_allowed" {
-		t.Fatalf("parent-symlink alias = %+v, want 403 repo_path_not_allowed", escIdx)
-	}
-
-	eng.activity[codeDS] = engine.CodeActivitySnapshot{CodeDatasetID: codeDS, Active: true, Status: "running", RunID: "run-active"}
-	activeIdx := decodeRecMap(t, manage(t, s, "POST", "/api/projects/p/code-index", `{}`, http.StatusConflict))
-	if activeIdx["error"] != "code_index_already_active" {
-		t.Fatalf("expected code_index_already_active, got %+v", activeIdx)
-	}
-
-	// 6. GET activity/pipeline-runs filters out unmanaged datasets and rejects unmanaged dataset_id.
+	// GET activity/pipeline-runs filters out unmanaged datasets and rejects unmanaged dataset_id.
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/api/activity/pipeline-runs?limit=50&offset=0", nil)
 	req.Header.Set("Authorization", "Bearer "+testManagement)
@@ -1093,45 +932,6 @@ func TestCodeActivityAndPipelineRunsRoutes(t *testing.T) {
 		t.Fatalf("expected only 2 managed runs (excluding unmanaged-ds), got %+v", runs)
 	}
 	manage(t, s, "GET", "/v1/activity/pipeline-runs?dataset_id=unmanaged-ds", "", http.StatusForbidden)
-}
-
-func TestEnsurePreboundProjectCodeDataset(t *testing.T) {
-	const codeDS = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
-	var eng *codeActivityTestEngine
-	s, store, _ := testServer(t, func(cfg *Config) {
-		eng = &codeActivityTestEngine{
-			fakeEngine: cfg.Engine.(*fakeEngine),
-			ensured:    engine.DatasetRecord{ID: "bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee"},
-		}
-		cfg.Engine = eng
-	})
-	ctx := t.Context()
-	project, err := store.GetProject(ctx, "p")
-	must(t, err)
-	project.CodeDatasetID = codeDS
-	must(t, store.UpsertProject(ctx, project))
-
-	const route = "/api/projects/p/code-dataset"
-	mismatch := decodeRecMap(t, manage(t, s, "POST", route, "", http.StatusBadGateway))
-	if mismatch["error"] != "engine_error" || eng.ensureCalls != 1 || eng.ensureName != codeDS {
-		t.Fatalf("mismatched ensure = %+v, calls=%d name=%q", mismatch, eng.ensureCalls, eng.ensureName)
-	}
-	project, err = store.GetProject(ctx, "p")
-	must(t, err)
-	if project.CodeConfigured || project.CodeDatasetID != codeDS {
-		t.Fatalf("project after mismatched ensure = %+v", project)
-	}
-
-	eng.ensured.ID = codeDS
-	out := decodeRecMap(t, manage(t, s, "POST", route, "", http.StatusOK))
-	if out["id"] != codeDS || out["name"] != "p-code" || eng.ensureCalls != 2 || eng.ensureName != codeDS {
-		t.Fatalf("prebound ensure = %+v, calls=%d name=%q", out, eng.ensureCalls, eng.ensureName)
-	}
-	project, err = store.GetProject(ctx, "p")
-	must(t, err)
-	if !project.CodeConfigured || project.CodeDatasetID != codeDS {
-		t.Fatalf("project after successful ensure = %+v", project)
-	}
 }
 
 func TestRecallPartialAndSharedMCPAuthenticator(t *testing.T) {

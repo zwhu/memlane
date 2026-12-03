@@ -90,14 +90,13 @@ func TestProjectHeaderDividerAndFilterInsets(t *testing.T) {
 		t.Fatal("record filter absent")
 	}
 	clickProjectUI(t, tt, "图谱")
-	graph, ok := tt.Find("实体关系")
-	if !ok {
-		t.Fatal("graph filter absent")
+	if !tt.HasText("实体关系") {
+		t.Fatal("graph heading absent")
 	}
-	// Project tabs and their secondary filters retain the same page baseline across views.
-	if graph.Y != filter.Y || graph.X != filter.X {
-		t.Fatalf("secondary filter insets differ: records=%+v graph=%+v", filter, graph)
+	if tt.HasText("代码图谱") {
+		t.Fatal("retired code graph mode still visible")
 	}
+	_ = filter
 	graphTab, ok := tt.Find("记忆")
 	if !ok || graphTab.X != recordTab.X || graphTab.Y != recordTab.Y {
 		t.Fatalf("project tabs shifted between records and graph: %v %v", recordTab, graphTab)
@@ -120,28 +119,7 @@ func TestGraphToolbarAndCodeGraphEmptyV4Alignment(t *testing.T) {
 		t.Fatal("entity graph toolbar missing V4 action buttons")
 	}
 
-	// Switch to code graph (disabled) -> V4 empty state + primary CTA + codeStatus filtering.
-	a.graphController.Mode = "代码结构"
-	a.graphController.Error = "代码索引暂不可用"
-	a.graphController.CodeStatus = "官方代码索引状态：全局缓存不应展示"
-	tt.Frame()
-	if !tt.HasText("代码图谱尚未开启") || !tt.HasText("开启代码图谱") || !tt.HasText("仅当前项目 · 由你选择是否开启") {
-		t.Fatal("code graph empty state missing V4 elements or footer")
-	}
-	if !tt.HasText("代码索引暂不可用") {
-		t.Fatal("code graph empty state hid graphError")
-	}
-	if tt.HasText("官方代码索引状态：全局缓存不应展示") {
-		t.Fatal("code graph empty state leaked global restored codeStatus")
-	}
-	a.graphController.CodeStatus = "正在等待索引确认"
-	tt.Frame()
-	if !tt.HasText("正在等待索引确认") {
-		t.Fatal("code graph empty state hid project-scoped codeStatus")
-	}
-
-	// Enable code graph -> toolbar shows V4 code index actions.
-	a.Config.Projects[0].CodeEnabled = true
+	// Entity node source lookup sets SourceError without polluting graph-level Error.
 	a.graphController.Error = ""
 	a.graphController.Selection = `{"id":"ent-1","name":"drainreading","stage":"entity","type":"Entity"}`
 	a.Update = func(fn func()) { fn() }
@@ -153,51 +131,8 @@ func TestGraphToolbarAndCodeGraphEmptyV4Alignment(t *testing.T) {
 		t.Fatal("graphSource on entity node did not set SourceError")
 	}
 	tt.Frame()
-	if !tt.HasText("关闭代码索引") || !tt.HasText("更新代码图谱") || !tt.HasText("刷新图谱") {
-		t.Fatal("enabled code graph toolbar missing V4 action buttons")
-	}
-}
-
-func TestCodeActivityStatusHumanizedAndScoped(t *testing.T) {
-	completed := formatCodeActivityStatus(codeActivityState{
-		Status:        "DATASET_PROCESSING_COMPLETED",
-		Run:           "807eee39-a3d0-47a6-b597-a0ad9082657f",
-		LatestEndedAt: "2026-11-12T18:00:12Z",
-	})
-	if strings.Contains(completed, "DATASET_PROCESSING_COMPLETED") || strings.Contains(completed, "807eee39") {
-		t.Fatalf("completed code status leaked raw enum or run UUID: %q", completed)
-	}
-	if !strings.Contains(completed, "代码图谱已就绪") || !strings.Contains(completed, "更新代码图谱") {
-		t.Fatalf("completed code status missing humanized manual-update hint: %q", completed)
-	}
-
-	active := formatCodeActivityStatus(codeActivityState{Active: true, Status: "DATASET_PROCESSING_STARTED"})
-	if !strings.Contains(active, "正在更新中") {
-		t.Fatalf("active code status not humanized: %q", active)
-	}
-
-	empty := formatCodeActivityStatus(codeActivityState{})
-	if !strings.Contains(empty, "尚未生成代码图谱") {
-		t.Fatalf("empty code status not humanized: %q", empty)
-	}
-
-	// Disabled project must also suppress new humanized global restored code status strings.
-	a := projectUIFixture()
-	a.Config.ProjectControl = &ProjectControlConfig{}
-	a.page = "图谱"
-	a.graphController.Mode = "代码结构"
-	a.graphController.CodeStatus = completed
-	tt := ui.NewTester(a.View, 1200, 820)
-	if tt.HasText(completed) {
-		t.Fatalf("disabled code graph leaked humanized restored status: %q", completed)
-	}
-
-	// Enabled project renders the humanized code status strip inside window bounds.
-	a.Config.Projects[0].CodeEnabled = true
-	tt.Frame()
-	strip, ok := tt.Find(completed)
-	if !ok || strip.W <= 0 || strip.X+strip.W > 1200 {
-		t.Fatalf("enabled code graph status strip missing or clipped: ok=%v rect=%+v", ok, strip)
+	if tt.HasText("代码图谱") || tt.HasText("关闭代码索引") || tt.HasText("更新代码图谱") {
+		t.Fatal("retired static code graph controls still visible in graph toolbar")
 	}
 }
 

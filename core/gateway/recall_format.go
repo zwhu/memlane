@@ -1,7 +1,6 @@
 package gateway
 
 import (
-	"fmt"
 	"regexp"
 	"strings"
 	"unicode/utf8"
@@ -376,18 +375,7 @@ func formatRecallContext(hits []engine.SearchHit, gc *engine.GraphSearchContext,
 		}
 	}
 
-	// 4. Code graph facts.
-	if gc != nil && len(gc.CodeFacts) > 0 {
-		codeLines := make([]string, 0, len(gc.CodeFacts))
-		for _, cf := range gc.CodeFacts {
-			if line := formatCodeFact(cf); line != "" {
-				codeLines = append(codeLines, "- "+truncateWithEllipsis(line, maxPassage))
-			}
-		}
-		doc.addSection("## Code Graph", codeLines, true)
-	}
-
-	// 5. Project distilled memories before raw transcripts; 6. Cross-project common reference.
+	// 4. Project distilled memories before raw transcripts; 5. Cross-project common reference.
 	var distilledProject, rawProject, commonHits []engine.SearchHit
 	for _, hit := range filteredHits {
 		if opts.CommonDatasetID != "" && hit.DatasetID == opts.CommonDatasetID {
@@ -476,45 +464,6 @@ func orderFactsProjectFirst(facts []engine.GraphSearchFact, commonDatasetID stri
 		}
 	}
 	return append(project, common...)
-}
-
-func formatCodeFact(cf engine.CodeSearchFact) string {
-	name := strings.TrimSpace(cf.Name)
-	if name == "" {
-		return ""
-	}
-	var b strings.Builder
-	b.WriteString("`")
-	b.WriteString(name)
-	b.WriteString("`")
-	var meta []string
-	if kind := strings.TrimSpace(cf.Kind); kind != "" {
-		meta = append(meta, kind)
-	}
-	if file := strings.TrimSpace(cf.File); file != "" {
-		if cf.Line > 0 {
-			meta = append(meta, fmt.Sprintf("%s:%d", file, cf.Line))
-		} else {
-			meta = append(meta, file)
-		}
-	}
-	if len(meta) > 0 {
-		b.WriteString(" (")
-		b.WriteString(strings.Join(meta, ", "))
-		b.WriteString(")")
-	}
-	var rels []string
-	for _, rel := range cf.Relations {
-		relType, target := strings.TrimSpace(rel.Type), strings.TrimSpace(rel.Target)
-		if relType != "" && target != "" {
-			rels = append(rels, relType+" -> "+target)
-		}
-	}
-	if len(rels) > 0 {
-		b.WriteString(": ")
-		b.WriteString(strings.Join(rels, "; "))
-	}
-	return b.String()
 }
 
 func formatHitPassages(hits []engine.SearchHit, maxPassage int) []string {

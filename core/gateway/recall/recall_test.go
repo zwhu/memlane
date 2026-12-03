@@ -237,7 +237,7 @@ func TestExplicitProjectACLCannotBeBypassedByCommonDataset(t *testing.T) {
 	}
 }
 
-func TestMultiProjectScoreSortAndCodeFactsLimit(t *testing.T) {
+func TestMultiProjectScoreSort(t *testing.T) {
 	projA := AuthorizedScope{Scope: engine.Scope{DatasetID: "ds-a"}, ProjectID: "p-a", Kind: ScopeKindProject}
 	projB := AuthorizedScope{Scope: engine.Scope{DatasetID: "ds-b"}, ProjectID: "p-b", Kind: ScopeKindProject}
 	eng := &stubSearchEngine{search: func(_ context.Context, req engine.SearchRequest) (engine.SearchResult, error) {
@@ -245,22 +245,11 @@ func TestMultiProjectScoreSortAndCodeFactsLimit(t *testing.T) {
 			return engine.SearchResult{
 				OK:   true,
 				Hits: []engine.SearchHit{{DatasetID: "ds-a", DocumentID: "a-far", Score: 0.9}},
-				GraphContext: &engine.GraphSearchContext{
-					CodeFacts: []engine.CodeSearchFact{
-						{DatasetID: "ds-a", Name: "F1"},
-						{DatasetID: "ds-a", Name: "F2"},
-					},
-				},
 			}, nil
 		}
 		return engine.SearchResult{
 			OK:   true,
 			Hits: []engine.SearchHit{{DatasetID: "ds-b", DocumentID: "b-near", Score: 0.1}},
-			GraphContext: &engine.GraphSearchContext{
-				CodeFacts: []engine.CodeSearchFact{
-					{DatasetID: "ds-b", Name: "F3"},
-				},
-			},
 		}, nil
 	}}
 	out, err := Execute(t.Context(), SearchOptions{
@@ -275,9 +264,6 @@ func TestMultiProjectScoreSortAndCodeFactsLimit(t *testing.T) {
 	}
 	if len(out.Hits) != 2 || out.Hits[0].DocumentID != "b-near" || out.Hits[1].DocumentID != "a-far" {
 		t.Fatalf("expected ascending distance sort [b-near a-far], got %+v", out.Hits)
-	}
-	if out.GraphContext == nil || len(out.GraphContext.CodeFacts) != 2 {
-		t.Fatalf("expected codeFacts truncated to limit=2, got %+v", out.GraphContext)
 	}
 }
 
@@ -545,126 +531,6 @@ func TestExecuteExpandedQueryTiesAndLimit(t *testing.T) {
 	}
 }
 
-func TestExecuteExpandedCodeFactsFollowFusedHits(t *testing.T) {
-	const ds = "code"
-	eng := &stubSearchEngine{search: func(_ context.Context, req engine.SearchRequest) (engine.SearchResult, error) {
-		file, name := "B.go", "FuncB"
-		if req.Query == "primary" {
-			file, name = "A.go", "FuncA"
-		}
-		facts := []engine.CodeSearchFact{{DatasetID: ds, File: " " + file + " ", Name: name}}
-		switch req.Query {
-		case "primary":
-			facts = append(facts, engine.CodeSearchFact{DatasetID: ds, File: "unmatched.go", Name: "Unmatched"})
-		case "secondary":
-			facts = append(facts, engine.CodeSearchFact{DatasetID: ds, File: file, Name: "AnotherFuncB"})
-		}
-		return engine.SearchResult{
-			OK:           true,
-			Hits:         []engine.SearchHit{{DatasetID: ds, DocumentID: file, Metadata: map[string]any{"source_path": " " + file + " "}}},
-			GraphContext: &engine.GraphSearchContext{CodeFacts: facts},
-		}, nil
-	}}
-	for _, tc := range []struct {
-		limit int
-		files []string
-		facts [][2]string
-	}{
-		{1, []string{"B.go"}, [][2]string{{"B.go", "FuncB"}}},
-		{2, []string{"B.go", "A.go"}, [][2]string{{"B.go", "FuncB"}, {"A.go", "FuncA"}}},
-		{3, []string{"B.go", "A.go"}, [][2]string{{"B.go", "FuncB"}, {"B.go", "AnotherFuncB"}, {"A.go", "FuncA"}}},
-	} {
-		t.Run(fmt.Sprintf("limit=%d", tc.limit), func(t *testing.T) {
-			queries := []string{"first", "second"}
-			if tc.limit == 3 {
-				queries[1] = "secondary"
-			}
-			out, err := Execute(t.Context(), SearchOptions{
-				Engine: eng, Scopes: []AuthorizedScope{{Scope: engine.Scope{DatasetID: ds}, Kind: ScopeKindCode}},
-				Query: "primary", Queries: queries, Mode: engine.SearchModeCode, Limit: tc.limit,
-			})
-			if err != nil || out.GraphContext == nil {
-				t.Fatalf("code recall returned %+v, %v", out, err)
-			}
-			var files []string
-			for _, hit := range out.Hits {
-				files = append(files, hit.DocumentID)
-			}
-			var facts [][2]string
-			for _, fact := range out.GraphContext.CodeFacts {
-				facts = append(facts, [2]string{strings.TrimSpace(fact.File), fact.Name})
-			}
-			if !slices.Equal(files, tc.files) || !slices.Equal(facts, tc.facts) {
-				t.Fatalf("hits = %v, code facts = %v, want %v and %v", files, facts, tc.files, tc.facts)
-			}
-		})
-	}
-}
-
-func TestExecuteExpandedCodeFactsRecoverWinningFileSymbols(t *testing.T) {
-	const ds = "code"
-	symbols := []map[string]any{
-		{"name": "InvalidLine", "line": 1.5},
-		{"name": "OverflowLine", "line": json.Number("9223372036854775808")},
-		{"name": "FirstDeclaration", "kind": "type", "line": float64(2)},
-		{"name": "OpenStream", "kind": "method", "line": int64(4)},
-		{"name": "OpenHTTPServer", "kind": "function", "line": json.Number("6")},
-		{"name": "TrailingDeclaration", "kind": "function", "line": 8},
-	}
-	for _, tc := range []struct {
-		name, expanded string
-		symbols        any
-		graphParts     bool
-		want           engine.CodeSearchFact
-	}{
-		{"exact", "find (open_http_server) usage", []any{"invalid", symbols[0], symbols[2], symbols[3], symbols[4]}, true,
-			engine.CodeSearchFact{DatasetID: ds, File: "C.go", Name: "OpenHTTPServer", Kind: "function", Line: 6}},
-		{"word", "where does the stream start", symbols, true,
-			engine.CodeSearchFact{DatasetID: ds, File: "C.go", Name: "OpenStream", Kind: "method", Line: 4}},
-		{"fallback", "unrelated terms", symbols, true,
-			engine.CodeSearchFact{DatasetID: ds, File: "C.go", Name: "FirstDeclaration", Kind: "type", Line: 2}},
-		{"without graph parts", "trailing declaration", symbols, false,
-			engine.CodeSearchFact{DatasetID: ds, File: "C.go", Name: "TrailingDeclaration", Kind: "function", Line: 8}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			eng := &stubSearchEngine{search: func(_ context.Context, req engine.SearchRequest) (engine.SearchResult, error) {
-				first := "B.go"
-				if req.Query == "primary" {
-					first = "A.go"
-				}
-				metadata := map[string]any{"source_path": " C.go ", "symbols": tc.symbols}
-				if tc.graphParts {
-					metadata["kind"] = "code"
-				}
-				res := engine.SearchResult{OK: true, Hits: []engine.SearchHit{
-					{DatasetID: ds, DocumentID: first, Metadata: map[string]any{"source_path": first}, Score: 0.3},
-					{DatasetID: ds, DocumentID: "C.go", Metadata: metadata, Score: 0.5},
-				}}
-				if tc.graphParts {
-					res.GraphContext = &engine.GraphSearchContext{}
-					for i := 1; i <= 20; i++ {
-						res.GraphContext.CodeFacts = append(res.GraphContext.CodeFacts,
-							engine.CodeSearchFact{DatasetID: ds, File: first, Name: fmt.Sprintf("Symbol%d", i), Line: i})
-					}
-				}
-				return res, nil
-			}}
-			out, err := Execute(t.Context(), SearchOptions{
-				Engine: eng, Scopes: []AuthorizedScope{{Scope: engine.Scope{DatasetID: ds}, Kind: ScopeKindCode}},
-				Query: "primary", Queries: []string{tc.expanded}, Mode: engine.SearchModeCode, Limit: 1,
-			})
-			if err != nil || len(out.Hits) != 1 || out.Hits[0].DocumentID != "C.go" || out.GraphContext == nil {
-				t.Fatalf("expected winning file and its synthesized graph context, got %+v, %v", out, err)
-			}
-			facts := out.GraphContext.CodeFacts
-			if len(facts) != 1 || facts[0].DatasetID != tc.want.DatasetID || facts[0].File != tc.want.File ||
-				facts[0].Name != tc.want.Name || facts[0].Kind != tc.want.Kind || facts[0].Line != tc.want.Line {
-				t.Fatalf("code facts = %+v, want %+v", facts, tc.want)
-			}
-		})
-	}
-}
-
 func TestExecuteExpandedQueryGraphAndFilters(t *testing.T) {
 	const ds = "project"
 	first := engine.GraphSearchEdge{Text: "depends on a"}
@@ -686,13 +552,11 @@ func TestExecuteExpandedQueryGraphAndFilters(t *testing.T) {
 			},
 			Facts:           []engine.GraphSearchFact{{DatasetID: ds, Text: " fact "}, {DatasetID: "private", Text: "hidden"}},
 			Conflicts:       []engine.GraphSearchConflict{{DatasetID: ds, Text: " issue "}, {DatasetID: "private", Text: "hidden"}},
-			CodeFacts:       []engine.CodeSearchFact{{DatasetID: ds, Name: "fn1"}, {DatasetID: "private", Name: "hidden"}},
 			SessionGuidance: "primary",
 		}
 		if req.Query != "manager" {
 			gc.Entities[0] = engine.GraphSearchEntity{DatasetID: ds, Name: " Pkg ", Type: "tool ", Edges: []engine.GraphSearchEdge{first, second},
 				Conflicts: []string{"old", " new ", " "}}
-			gc.CodeFacts = append(gc.CodeFacts, engine.CodeSearchFact{DatasetID: ds, Name: "fn2"}, engine.CodeSearchFact{DatasetID: ds, Name: "fn3"})
 			gc.SessionGuidance = "expansion"
 			gc.DegradedToChunks = true
 		}
@@ -732,8 +596,7 @@ func TestExecuteExpandedQueryGraphAndFilters(t *testing.T) {
 	gc := out.GraphContext
 	if err != nil || gc == nil || !out.DegradedToChunks || gc.SessionGuidance != "primary" || len(gc.Entities) != 1 ||
 		!slices.Equal(gc.Facts, []engine.GraphSearchFact{{DatasetID: ds, Text: "fact"}}) ||
-		!slices.Equal(gc.Conflicts, []engine.GraphSearchConflict{{DatasetID: ds, Text: "issue"}}) ||
-		len(gc.CodeFacts) != 2 || gc.CodeFacts[0].Name != "fn1" || gc.CodeFacts[1].Name != "fn2" {
+		!slices.Equal(gc.Conflicts, []engine.GraphSearchConflict{{DatasetID: ds, Text: "issue"}}) {
 		t.Fatalf("merged graph = %+v, %v", gc, err)
 	}
 	entity := gc.Entities[0]

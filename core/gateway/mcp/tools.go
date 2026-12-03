@@ -54,7 +54,7 @@ func (s *Server) memoryTools() []tool {
 				"maxItems":    recall.MaxExpandedQueries,
 				"description": `Provide 1–4 synonyms, bilingual variants, or specific tool or symbol names for lexical and graph recall. Example: query="包管理器", queries=["pnpm", "npm", "package manager", "依赖管理"].`,
 			},
-			"mode":  map[string]any{"type": "string", "enum": []string{"hybrid", "graph", "chunks", "code"}, "default": "hybrid"},
+			"mode":  map[string]any{"type": "string", "enum": []string{"hybrid", "graph", "chunks"}, "default": "hybrid"},
 			"limit": map[string]any{"type": "integer", "minimum": 1, "maximum": 50, "default": 10},
 		}, "query")}, s.recall},
 		{toolDefinition{"health", "Show engine health and authorized scopes.", schema(map[string]any{})}, s.health},

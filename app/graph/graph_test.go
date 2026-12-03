@@ -252,22 +252,22 @@ func TestControllerLoadsAPIAndDropsStaleEpoch(t *testing.T) {
 	if g.Host.HasFrame() || g.Loading {
 		t.Fatal("stale graph crossed the session fence")
 	}
-	g.ResetView(ModeCode)
+	g.ResetView(ModeEntity)
 	g.Load()
-	if got := awaitGraph(t, requests); got != "code" {
-		t.Fatalf("code mode requested %q", got)
+	if got := awaitGraph(t, requests); got != "entity" {
+		t.Fatalf("entity mode requested %q", got)
 	}
 	awaitGraph(t, updates)()
-	if g.Host.Dataset() != "code" || g.Host.Node("node") == nil || g.Loading || g.Error != "" {
+	if g.Host.Dataset() != "entity" || g.Host.Node("node") == nil || g.Loading || g.Error != "" {
 		t.Fatalf("graph response not applied: %+v", g)
 	}
-	g.InvalidateReading("entity")
+	g.InvalidateReading("other")
 	if !g.Host.HasFrame() {
-		t.Fatal("unrelated dataset invalidation cleared code graph")
+		t.Fatal("unrelated dataset invalidation cleared entity graph")
 	}
-	g.InvalidateReading("code")
+	g.InvalidateReading("entity")
 	if g.Host.HasFrame() {
-		t.Fatal("invalidated code graph remained visible")
+		t.Fatal("invalidated entity graph remained visible")
 	}
 }
 
@@ -276,11 +276,14 @@ func TestGraphViewRendersBothAppearances(t *testing.T) {
 		g := New(Deps{Theme: graphTheme{dark}, CurrentProject: func() (shell.ProjectRef, bool) {
 			return shell.ProjectRef{ID: "p", DatasetID: "ds"}, true
 		}})
-		g.Mode = ModeCode
+		g.Mode = ModeEntity
 		tt := ui.NewTester(g.RenderView, 1200, 820)
-		for _, title := range []string{"实体关系", "代码图谱", "代码图谱尚未开启", "开启代码图谱"} {
-			if !tt.HasText(title) {
-				t.Errorf("dark=%v missing %q", dark, title)
+		if !tt.HasText("实体关系") {
+			t.Errorf("dark=%v missing %q", dark, "实体关系")
+		}
+		for _, retired := range []string{"代码图谱", "代码图谱尚未开启", "开启代码图谱"} {
+			if tt.HasText(retired) {
+				t.Errorf("dark=%v unexpectedly rendered retired %q", dark, retired)
 			}
 		}
 

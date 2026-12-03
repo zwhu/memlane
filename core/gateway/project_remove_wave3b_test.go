@@ -97,7 +97,7 @@ func TestCreateProjectNormalizesUUIDAndRejectsAlternateFormatDuplicate(t *testin
 	created := decodeResponse[projectView](t, manage(t, s, "POST", "/api/projects",
 		`{"id":"p-uuid","name":"UUID","dataset_id":"{11111111-2222-3333-4444-555566667777}","code_dataset_id":"urn:uuid:AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"}`,
 		http.StatusCreated))
-	if created.DatasetID != "11111111-2222-3333-4444-555566667777" || created.CodeDatasetID != "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee" {
+	if created.DatasetID != "11111111-2222-3333-4444-555566667777" || created.CodeDatasetID != "" {
 		t.Fatalf("UUIDs were not normalized: dataset=%q code=%q", created.DatasetID, created.CodeDatasetID)
 	}
 	manage(t, s, "POST", "/api/projects",

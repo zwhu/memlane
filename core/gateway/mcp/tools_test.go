@@ -223,10 +223,9 @@ func TestRecallAuthorizationFilteringAndTelemetry(t *testing.T) {
 	check(`{"query":"text","project_id":"read"}`, []string{"read-dataset"}, []string{"read-doc"}, 10)
 	allow(t, store, "common", "common", domain.AccessRead)
 	check(`{"query":"text","project_id":"read","limit":100}`, []string{"read-dataset", "common-dataset"}, []string{"read-doc", "common-doc"}, 50)
-	check(`{"query":"text","kind":"code"}`, []string{"write-code"}, []string{"code-doc"}, 10)
 	check(`{"query":"text"}`, []string{"read-dataset", "write-dataset", "common-dataset"}, []string{"read-doc", "write-doc", "common-doc"}, 10)
 	check(`{"query":"text","project_id":"write"}`, []string{"write-dataset", "common-dataset"}, []string{"write-doc", "common-doc"}, 10)
-	if len(observations) != 5 || observations[1].Channel != "mcp" || !strings.HasPrefix(observations[1].EventID, "mcp:") ||
+	if len(observations) != 4 || observations[1].Channel != "mcp" || !strings.HasPrefix(observations[1].EventID, "mcp:") ||
 		observations[1].AgentID != "active" || len(observations[1].Hits) != 2 {
 		t.Fatalf("observations %+v", observations)
 	}
@@ -235,7 +234,7 @@ func TestRecallAuthorizationFilteringAndTelemetry(t *testing.T) {
 		t.Fatalf("counts %+v (%v)", count, err)
 	}
 	stats, err := store.GetRecallQueryStats(t.Context())
-	if err != nil || len(stats) != 1 || stats[0].Channel != "explicit" || stats[0].TotalQueries != 5 || stats[0].TotalHits != 9 {
+	if err != nil || len(stats) != 1 || stats[0].Channel != "explicit" || stats[0].TotalQueries != 4 || stats[0].TotalHits != 8 {
 		t.Fatalf("query stats %+v (%v)", stats, err)
 	}
 	eng.search = func(context.Context, engine.SearchRequest) (engine.SearchResult, error) {
@@ -259,7 +258,7 @@ func TestRecallAuthorizationFilteringAndTelemetry(t *testing.T) {
 	}
 	stats, err = store.GetRecallQueryStats(t.Context())
 	requireOK(t, err)
-	if len(stats) != 1 || stats[0].TotalQueries != 6 || stats[0].HitQueries != 5 || stats[0].EmptyQueries != 1 || stats[0].TotalHits != 9 {
+	if len(stats) != 1 || stats[0].TotalQueries != 5 || stats[0].HitQueries != 4 || stats[0].EmptyQueries != 1 || stats[0].TotalHits != 8 {
 		t.Fatalf("query stats after MCP empty query: %+v", stats)
 	}
 
@@ -273,10 +272,10 @@ func TestRecallAuthorizationFilteringAndTelemetry(t *testing.T) {
 	if msg != "" || !strings.Contains(string(data), "read-doc") {
 		t.Fatalf("telemetry failure blocked MCP recall: %s %s", data, msg)
 	}
-	if len(observations) != 7 {
+	if len(observations) != 6 {
 		t.Fatalf("successful search was not observed: %+v", observations)
 	}
-	if obs := observations[6]; obs.EventID != "" || len(obs.Hits) != 1 {
+	if obs := observations[5]; obs.EventID != "" || len(obs.Hits) != 1 {
 		t.Fatalf("callback reported a non-persisted event ID: %+v", obs)
 	}
 
@@ -313,7 +312,7 @@ func TestRecallTimeoutAndHealthScopePrivacy(t *testing.T) {
 	for _, scope := range health.Scopes {
 		ids = append(ids, scope.DatasetID)
 	}
-	if !slices.Equal(ids, []string{"read-dataset", "write-dataset", "write-code", "common-dataset"}) ||
+	if !slices.Equal(ids, []string{"read-dataset", "write-dataset", "common-dataset"}) ||
 		!health.Engine.OK || health.Engine.StorePath != "" {
 		t.Fatalf("health data: %s", data)
 	}
@@ -397,17 +396,15 @@ func TestRecallModesAndAuthorizedGraphContext(t *testing.T) {
 		t.Fatal("recall tool schema missing mode property")
 	}
 
-	// 2. Default mode is hybrid; kind=code defaults to code; explicit modes pass through.
+	// 2. Default mode is hybrid; explicit modes pass through; retired code mode/kind are rejected.
 	for _, tc := range []struct {
 		args      string
 		wantMode  engine.SearchMode
 		wantScope string
 	}{
 		{`{"project_id":"write","query":"auth"}`, engine.SearchModeHybrid, "write-dataset"},
-		{`{"project_id":"write","query":"auth","kind":"code"}`, engine.SearchModeCode, "write-code"},
 		{`{"project_id":"write","query":"auth","mode":"graph"}`, engine.SearchModeGraph, "write-dataset"},
 		{`{"project_id":"write","query":"auth","mode":"chunks"}`, engine.SearchModeChunks, "write-dataset"},
-		{`{"project_id":"write","query":"auth","mode":"code"}`, engine.SearchModeCode, "write-code"},
 	} {
 		mu.Lock()
 		before := len(requests)
@@ -477,10 +474,6 @@ func TestRecallModesAndAuthorizedGraphContext(t *testing.T) {
 			{DatasetID: "write-dataset", Text: "allowed-conflict"},
 			{DatasetID: "write-dataset", Text: "allowed-conflict"},
 		},
-		CodeFacts: []engine.CodeSearchFact{
-			{DatasetID: "hidden-code", Name: "hiddenFn"},
-			{DatasetID: "write-dataset", Name: "allowedFn"},
-		},
 		DegradedToChunks: true,
 	}
 	mu.Unlock()
@@ -507,8 +500,7 @@ func TestRecallModesAndAuthorizedGraphContext(t *testing.T) {
 	wantConflicts := []engine.GraphSearchConflict{{DatasetID: "write-dataset", Text: "allowed-conflict"}}
 	if len(out.GraphContext.Entities) != 1 || out.GraphContext.Entities[0].Name != "AllowedEntity" ||
 		len(out.GraphContext.Facts) != 1 || out.GraphContext.Facts[0].Text != "allowed fact" ||
-		!slices.Equal(out.GraphContext.Conflicts, wantConflicts) ||
-		len(out.GraphContext.CodeFacts) != 1 || out.GraphContext.CodeFacts[0].Name != "allowedFn" {
+		!slices.Equal(out.GraphContext.Conflicts, wantConflicts) {
 		t.Fatalf("unexpected filtered graph_context: %+v", out.GraphContext)
 	}
 

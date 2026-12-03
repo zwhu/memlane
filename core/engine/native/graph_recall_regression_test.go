@@ -4,7 +4,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -251,23 +250,14 @@ func TestGraphRecallFiltersBeforeCandidateLimit(t *testing.T) {
 	for _, tc := range []struct {
 		source string
 		count  int
-	}{{"nodeset", 24}, {"nodeset", 120}, {"code", 24}} {
+	}{{"nodeset", 24}, {"nodeset", 120}} {
 		for _, kind := range []string{"entity", "edge"} {
 			t.Run(fmt.Sprintf("%s/%s/%d", tc.source, kind, tc.count), func(t *testing.T) {
 				e := openTest(t, nil)
 				scope := engine.Scope{DatasetID: ds}
 				target := ingestDoc(t, e, ds, "Eligible source", map[string]any{"node_sets": []string{"B"}})
-				var rejected engine.IngestResult
-				var filters engine.SearchFilters
-				if tc.source == "code" {
-					root := t.TempDir()
-					writeScannedFile(t, root, filepath.Join("nested", "example.go"), "package example\nfunc Sample() {}")
-					runCodeIndex(t, e, engine.CodeIndexRequest{DatasetID: ds, RepoPath: root}, 1)
-					must(t, e.store.Reader().QueryRow("SELECT id,content_hash FROM documents WHERE kind='code'").Scan(&rejected.DocumentID, &rejected.ContentHash))
-				} else {
-					rejected = ingestDoc(t, e, ds, "Excluded source", map[string]any{"node_set": "A"})
-					filters.NodeSets = []string{"B"}
-				}
+				rejected := ingestDoc(t, e, ds, "Excluded source", map[string]any{"node_set": "A"})
+				filters := engine.SearchFilters{NodeSets: []string{"B"}}
 				var entities []EntityInput
 				var edges []EdgeInput
 				for i := range tc.count {
