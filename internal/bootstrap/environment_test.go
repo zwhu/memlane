@@ -216,13 +216,13 @@ func TestPrivateReadRejectsFIFOWithoutBlocking(t *testing.T) {
 	}
 }
 
-func TestManualPathsSurviveRestartWithoutGrantingInstallConsent(t *testing.T) {
+func TestSelectionsSurviveRestartAndIgnoreLegacyDependencyKeys(t *testing.T) {
 	base, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	root := filepath.Join(base, "components")
-	options := EnvironmentOptions{Root: root, Python: "/existing/venv/bin/python", UV: "/existing/uv", Source: "/existing/source", Archive: "/existing/archive", ModelCache: "/existing/model"}
+	options := EnvironmentOptions{Root: root, SelectedAgents: []string{"codex", "pi"}}
 	if _, err := LoadSelections(root, "/daily/runtime.json"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal(err)
 	}
@@ -233,21 +233,46 @@ func TestManualPathsSurviveRestartWithoutGrantingInstallConsent(t *testing.T) {
 		t.Fatal(err)
 	}
 	reopened, err := LoadSelections(root, "/daily/runtime.json")
-	if err != nil || reopened.Python != options.Python || reopened.ModelCache != options.ModelCache {
+	if err != nil || !reopened.SelectedAgentsConfigured || strings.Join(reopened.SelectedAgents, ",") != "codex,pi" {
 		t.Fatal(reopened, err)
 	}
 	if _, err := LoadSelections(root, "/different/runtime.json"); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("another configuration inherited selected paths", err)
+		t.Fatal("another configuration inherited selected agents", err)
 	}
 	if _, err := os.Stat(filepath.Join(root, "installation/installation.json")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("path choice granted installation permission")
+		t.Fatal("selection choice granted installation permission")
 	}
-	if err := SaveSelections(EnvironmentOptions{Root: root}, "/daily/runtime.json"); err != nil {
+	legacyPath := selectionPath(root, "/daily/runtime.json")
+	writeBootstrapTestJSON(t, legacyPath, map[string]any{
+		"schema":                     1,
+		"binding":                    selectionBinding("/daily/runtime.json"),
+		"selected_agents_configured": true,
+		"selected_agents":            []string{"codex", "antigravity"},
+		"python":                     "/existing/venv/bin/python",
+		"uv":                         "/existing/uv",
+		"source":                     "/existing/source",
+		"archive":                    "/existing/archive",
+		"model_cache":                "/existing/model",
+		"plugin":                     "/existing/plugin",
+	})
+	reopened, err = LoadSelections(root, "/daily/runtime.json")
+	if err != nil || reopened.Schema != 1 || reopened.Binding != selectionBinding("/daily/runtime.json") ||
+		!reopened.SelectedAgentsConfigured || strings.Join(reopened.SelectedAgents, ",") != "codex,antigravity" {
+		t.Fatalf("legacy selection load = %+v, %v", reopened, err)
+	}
+	if err := SaveSelectedAgents(root, "/daily/runtime.json", []string{"pi"}); err != nil {
 		t.Fatal(err)
 	}
 	reopened, err = LoadSelections(root, "/daily/runtime.json")
-	if err != nil || reopened.Python != "" {
-		t.Fatal("explicit automatic selection was not retained", reopened, err)
+	if err != nil || !reopened.SelectedAgentsConfigured || strings.Join(reopened.SelectedAgents, ",") != "pi" {
+		t.Fatalf("post-update legacy selection load = %+v, %v", reopened, err)
+	}
+	if err := SaveSelections(EnvironmentOptions{Root: root, SelectedAgents: []string{}}, "/daily/runtime.json"); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err = LoadSelections(root, "/daily/runtime.json")
+	if err != nil || !reopened.SelectedAgentsConfigured || len(reopened.SelectedAgents) != 0 {
+		t.Fatal("explicit empty selection was not retained", reopened, err)
 	}
 }
 
@@ -368,22 +393,22 @@ func TestSelectedAgentsPersistAcrossLegacySelectionChanges(t *testing.T) {
 		t.Fatal(err)
 	}
 	config := filepath.Join(root, "runtime.json")
-	assertSelections := func(agents, python string) {
+	assertSelections := func(agents string) {
 		t.Helper()
 		got, err := LoadSelections(root, config)
-		if err != nil || !got.SelectedAgentsConfigured || strings.Join(got.SelectedAgents, ",") != agents || got.Python != python {
+		if err != nil || !got.SelectedAgentsConfigured || strings.Join(got.SelectedAgents, ",") != agents {
 			t.Fatal(got, err)
 		}
 	}
 	if err := SaveSelectedAgents(root, config, []string{"antigravity", "invalid", "codex", "codex"}); err != nil {
 		t.Fatal(err)
 	}
-	assertSelections("codex,antigravity", "")
-	opts := EnvironmentOptions{Root: root, Python: "/usr/bin/python3"}
+	assertSelections("codex,antigravity")
+	opts := EnvironmentOptions{Root: root}
 	if err := SaveSelections(opts, config); err != nil {
 		t.Fatal(err)
 	}
-	assertSelections("codex,antigravity", opts.Python)
+	assertSelections("codex,antigravity")
 	selection := selectionPath(root, config)
 	raw, err := os.ReadFile(selection)
 	if err != nil {
@@ -393,12 +418,14 @@ func TestSelectedAgentsPersistAcrossLegacySelectionChanges(t *testing.T) {
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		t.Fatal(err)
 	}
+	doc["python"] = json.RawMessage(`"/usr/bin/python3"`)
+	doc["uv"] = json.RawMessage(`"/usr/local/bin/uv"`)
 	doc["future_field"] = json.RawMessage(`{"value":9007199254740993}`)
 	writeBootstrapTestJSON(t, selection, doc)
 	if err := SaveSelectedAgents(root, config, []string{"pi", "trae_ide"}); err != nil {
 		t.Fatal(err)
 	}
-	assertSelections("trae_ide,pi", opts.Python)
+	assertSelections("trae_ide,pi")
 	if raw, err := os.ReadFile(selection); err != nil || !strings.Contains(string(raw), "9007199254740993") {
 		t.Fatal(string(raw), err)
 	}
@@ -406,7 +433,7 @@ func TestSelectedAgentsPersistAcrossLegacySelectionChanges(t *testing.T) {
 	if err := SaveSelections(opts, config); err != nil {
 		t.Fatal(err)
 	}
-	assertSelections("", opts.Python)
+	assertSelections("")
 }
 
 func TestSelectedAgentsConfiguredDistinguishesLegacyAndExplicitEmpty(t *testing.T) {

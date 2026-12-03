@@ -1053,9 +1053,24 @@ func TestRepairStaleDaemonStagesNativeResourcesWithoutChangingConfig(t *testing.
 			if err := os.Chmod(python, 0700); err != nil {
 				t.Fatal(err)
 			}
-			if err := bootstrap.SaveSelections(bootstrap.EnvironmentOptions{Root: f.root, Python: python}, f.config); err != nil {
+			if err := bootstrap.SaveSelections(bootstrap.EnvironmentOptions{Root: f.root}, f.config); err != nil {
 				t.Fatal(err)
 			}
+			matches, err := filepath.Glob(filepath.Join(f.root, "installation", "selection-*.json"))
+			if err != nil || len(matches) != 1 {
+				t.Fatalf("selection file glob = %v, %v", matches, err)
+			}
+			var selDoc map[string]any
+			if err := json.Unmarshal(readTestFile(t, matches[0]), &selDoc); err != nil {
+				t.Fatal(err)
+			}
+			selDoc["python"] = python
+			selDoc["uv"] = "/legacy/uv"
+			selBytes, err := json.MarshalIndent(selDoc, "", "  ")
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, matches[0], selBytes)
 			restarted := false
 			f.r.RestartStaleOwnerFn = func(_ context.Context, prepared bootstrap.FirstRuntime, fingerprint string, assets fs.FS) error {
 				restarted = true

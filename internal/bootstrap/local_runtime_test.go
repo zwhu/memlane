@@ -30,7 +30,7 @@ func TestPrepareAndOpenNativeLocalRuntime(t *testing.T) {
 	config := filepath.Join(root, "runtime.json")
 	components := filepath.Join(root, "components")
 	assets := nativeTestAssets()
-	opts := EnvironmentOptions{Root: components, Python: "/missing/python", UV: "/missing/uv", ModelCache: "/missing/models"}
+	opts := EnvironmentOptions{Root: components}
 	status, err := InspectLocalRuntime(t.Context(), config, "", assets, opts)
 	if err != nil || status.State != "stopped" || status.Detail != "" || len(status.Plan.Items) != 1 ||
 		status.Plan.Items[0].Requirement.ID != "native-engine" || status.Plan.Items[0].Observation.Status != Available {
@@ -40,7 +40,7 @@ func TestPrepareAndOpenNativeLocalRuntime(t *testing.T) {
 		t.Fatalf("inspect wrote components: %v", err)
 	}
 	prepared, err := PrepareLocalRuntime(t.Context(), config, "", assets, opts)
-	if err != nil || prepared.StoreRoot != filepath.Join(root, "library") || prepared.Python != "" {
+	if err != nil || prepared.StoreRoot != filepath.Join(root, "library") {
 		t.Fatalf("prepare = %+v, %v", prepared, err)
 	}
 	data, err := os.ReadFile(config)
@@ -67,7 +67,7 @@ func TestPrepareAndOpenNativeLocalRuntime(t *testing.T) {
 		}
 	}
 	opened, err := OpenLocalRuntime(config, "")
-	if err != nil || opened.StoreRoot != prepared.StoreRoot || opened.Resources != prepared.Resources || opened.Python != "" {
+	if err != nil || opened.StoreRoot != prepared.StoreRoot || opened.Resources != prepared.Resources {
 		t.Fatalf("open = %+v, %v", opened, err)
 	}
 	upgrades := nativeTestAssets()
@@ -86,6 +86,19 @@ func TestPrepareAndOpenNativeLocalRuntime(t *testing.T) {
 	binding, err := loadFirstRuntimeConfig(config)
 	if err != nil || binding.ResourcesDir != staged.Resources {
 		t.Fatalf("daemon resource binding = %q, %v", binding.ResourcesDir, err)
+	}
+	doc["python"] = "/legacy/venv/bin/python"
+	doc["official_source"] = "/legacy/source"
+	legacyBytes, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(config, legacyBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	legacyOpened, err := OpenLocalRuntime(config, "")
+	if err != nil || legacyOpened.StoreRoot != prepared.StoreRoot {
+		t.Fatalf("open legacy runtime.json = %+v, %v", legacyOpened, err)
 	}
 
 }

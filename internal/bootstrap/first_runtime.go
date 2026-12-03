@@ -28,11 +28,9 @@ type FirstInstallation struct {
 
 type FirstRuntime struct {
 	ConfigPath, StoreRoot, Resources, HostHome string
-	// Deprecated: ignored by Go-native runtime; retained temporarily for Slice B3 frontend migration.
-	Python         string
-	Plan           Plan
-	ActivationFile string
-	Executable     string
+	Plan                                       Plan
+	ActivationFile                             string
+	Executable                                 string
 }
 
 type firstRuntimeConfig struct {

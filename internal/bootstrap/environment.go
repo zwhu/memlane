@@ -9,19 +9,7 @@ import (
 )
 
 type EnvironmentOptions struct {
-	Root string
-	// Deprecated: ignored by Go-native runtime; retained temporarily for Slice B3 frontend migration.
-	Python string
-	// Deprecated: ignored by Go-native runtime; retained temporarily for Slice B3 frontend migration.
-	UV string
-	// Deprecated: ignored by Go-native runtime; retained temporarily for Slice B3 frontend migration.
-	Source string
-	// Deprecated: ignored by Go-native runtime; retained temporarily for Slice B3 frontend migration.
-	Archive string
-	// Deprecated: ignored by Go-native runtime; retained temporarily for Slice B3 frontend migration.
-	ModelCache string
-	// Deprecated: ignored by Go-native runtime; retained temporarily for Slice B3 frontend migration.
-	Plugin         string
+	Root           string
 	ProtectedStore string
 
 	SelectedAgents []string

@@ -217,19 +217,93 @@ func (s *Server) catalogSearch(ctx context.Context, db sqlRead, in searchInput, 
 		if resolveErr != nil {
 			return nil, nil, resolveErr
 		}
-		scope := ` JOIN (SELECT json_extract(value,'$.project') AS project_id,json_extract(value,'$.id') AS dataset
-			FROM json_each(?1) WHERE json_extract(value,'$.kind')='project') p ON memlane_catalog_identity(p.dataset)=memlane_catalog_identity(x.dataset_id)
+		datasetSpellingsJSON, spellingErr := resolveArchiveDatasetSpellings(ctx, db, refs)
+		if spellingErr != nil {
+			return nil, nil, spellingErr
+		}
+		scope := ` JOIN (SELECT json_extract(value,'$.project') AS project_id,json_extract(value,'$.id') AS dataset,
+				memlane_catalog_identity(json_extract(value,'$.id')) AS identity
+			FROM json_each(?1) WHERE json_extract(value,'$.kind')='project') p ON p.identity=memlane_catalog_identity(x.dataset_id)
 			WHERE (instr(lower(x.session_id),lower(?2))>0 OR instr(lower(x.agent_id),lower(?2))>0
 				OR instr(lower(x.archive_title),lower(?2))>0 OR (x.auxiliary_kind='' AND (
 					CASE WHEN x.agent_id='' THEN x.dataset_id ELSE memlane_catalog_identity(x.dataset_id) END,
 					x.agent_id,x.session_id,CASE WHEN x.agent_id='' THEN x.user_id ELSE '' END
 				) IN (SELECT value->>'$[0]',value->>'$[1]',value->>'$[2]',value->>'$[3]' FROM json_each(?3))) OR EXISTS (
-				SELECT 1 FROM capture_messages m WHERE m.dataset_id=x.dataset_id AND m.session_id=x.session_id
-				 AND m.agent_id=x.agent_id AND m.user_id=x.user_id AND m.archive_state='available'
-				 AND instr(lower(json_extract(m.payload_json,'$.content')),lower(?2))>0))`
-		sessions, err = s.rawSessionSearch(ctx, db, scope, []any{string(raw), in.Query, matchJSON}, in.Limit-len(items))
+				SELECT 1 FROM json_each(?4) ds
+				JOIN conversation m INDEXED BY idx_capture_messages_archive
+				  ON m.dataset_id=json_extract(ds.value,'$.raw')
+				 AND m.session_id=x.session_id
+				 AND m.agent_id=x.agent_id
+				 AND m.user_id=x.user_id
+				WHERE json_extract(ds.value,'$.id')=p.identity
+				  AND m.record_kind='message'
+				  AND m.archive_state IN ('available','legacy_missing')
+				  AND m.archive_state='available'
+				  AND instr(lower(json_extract(m.payload_json,'$.content')),lower(?2))>0))`
+		sessions, err = s.rawSessionSearch(ctx, db, scope, []any{string(raw), in.Query, matchJSON, datasetSpellingsJSON}, in.Limit-len(items))
 	}
 	return items, sessions, err
+}
+
+func resolveArchiveDatasetSpellings(ctx context.Context, db sqlRead, refs []datasetRef) (string, error) {
+	allowed := make(map[string]bool, len(refs))
+	for _, ref := range refs {
+		if ref.Kind == "project" && ref.ID != "" {
+			allowed[domain.CatalogIdentityKey(ref.ID)] = true
+		}
+	}
+	if len(allowed) == 0 {
+		return "[]", nil
+	}
+	const q = `WITH RECURSIVE raw_ds(dataset_id) AS (
+		SELECT MIN(dataset_id) FROM conversation INDEXED BY idx_capture_messages_archive
+		WHERE record_kind='message' AND archive_state IN ('available','legacy_missing')
+		UNION ALL
+		SELECT (
+			SELECT MIN(m.dataset_id) FROM conversation m INDEXED BY idx_capture_messages_archive
+			WHERE m.record_kind='message' AND m.archive_state IN ('available','legacy_missing')
+			  AND m.dataset_id > raw_ds.dataset_id
+		)
+		FROM raw_ds WHERE raw_ds.dataset_id IS NOT NULL
+	)
+	SELECT dataset_id FROM raw_ds WHERE dataset_id IS NOT NULL`
+	rows, err := db.QueryContext(ctx, q)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	type datasetSpelling struct {
+		ID  string `json:"id"`
+		Raw string `json:"raw"`
+	}
+	seen := make(map[datasetSpelling]bool)
+	out := make([]datasetSpelling, 0, len(allowed))
+	for rows.Next() {
+		var rawID string
+		if err := rows.Scan(&rawID); err != nil {
+			return "", err
+		}
+		canon := domain.CatalogIdentityKey(rawID)
+		if !allowed[canon] {
+			continue
+		}
+		item := datasetSpelling{ID: canon, Raw: rawID}
+		if !seen[item] {
+			seen[item] = true
+			out = append(out, item)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	if len(out) == 0 {
+		return "[]", nil
+	}
+	encoded, err := json.Marshal(out)
+	if err != nil {
+		return "", err
+	}
+	return string(encoded), nil
 }
 
 func (s *Server) searchRecent(w http.ResponseWriter, r *http.Request) {

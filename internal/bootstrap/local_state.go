@@ -37,25 +37,14 @@ func atomicPrivateFile(path string, data []byte) error {
 	return aiinstaller.AtomicPrivateFile(path, data)
 }
 
-// Selections contains only user-selected dependency paths, never environment
-// variables, account credentials, memory data, or installation permission.
+// Selections contains user-selected host agent choices and configuration binding
+// metadata, never environment variables, account credentials, memory data, or
+// installation permission.
 type Selections struct {
 	SelectedAgentsConfigured bool     `json:"selected_agents_configured,omitempty"`
 	SelectedAgents           []string `json:"selected_agents,omitempty"`
 	Schema                   int      `json:"schema"`
 	Binding                  string   `json:"binding"`
-	// Deprecated: ignored by Go-native runtime; retained temporarily for Slice B3 frontend migration.
-	Python string `json:"python"`
-	// Deprecated: ignored by Go-native runtime; retained temporarily for Slice B3 frontend migration.
-	UV string `json:"uv"`
-	// Deprecated: ignored by Go-native runtime; retained temporarily for Slice B3 frontend migration.
-	Source string `json:"source"`
-	// Deprecated: ignored by Go-native runtime; retained temporarily for Slice B3 frontend migration.
-	Archive string `json:"archive"`
-	// Deprecated: ignored by Go-native runtime; retained temporarily for Slice B3 frontend migration.
-	ModelCache string `json:"model_cache"`
-	// Deprecated: ignored by Go-native runtime; retained temporarily for Slice B3 frontend migration.
-	Plugin string `json:"plugin"`
 }
 
 func selectionBinding(configPath string) string {
@@ -97,7 +86,7 @@ func SaveSelections(options EnvironmentOptions, configPath string) error {
 	if err := validateComponentLocation(options); err != nil {
 		return err
 	}
-	s := Selections{Schema: 1, Binding: selectionBinding(configPath), Python: options.Python, UV: options.UV, Source: options.Source, Archive: options.Archive, ModelCache: options.ModelCache, Plugin: options.Plugin}
+	s := Selections{Schema: 1, Binding: selectionBinding(configPath)}
 	i := Installer{Root: filepath.Join(root, "installation")}
 	return i.withLock(func() error {
 		existing, err := LoadSelections(root, configPath)
