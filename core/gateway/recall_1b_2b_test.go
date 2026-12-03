@@ -35,6 +35,11 @@ func TestCompactRestoreDeduplicatesCurrentSessionRawAndFollowupZeroHitEmpty(t *t
 		must(t, err)
 	}
 
+	// Also seed a legacy/archive_only row with NULL entry_id to verify COALESCE scan safety.
+	_, err := store.DB().ExecContext(ctx, `INSERT INTO conversation(message_row_id,id,entry_id,project_id,dataset_id,agent_id,session_id,user_id,message_id,kind,payload_json,attempts,archive_state,archive_auxiliary_kind,event_at,updated_at)
+		VALUES(81099,'e-null-entry',NULL,'p','ds','agent','sess-1','agent','m-null-entry','capture_qa','{"content":{"question":"Question NULL_ENTRY_OK","answer":"Answer NULL_ENTRY_OK"}}',1,'available','','2026-12-03T10:09:00Z','')`)
+	must(t, err)
+
 	// 1. compact_restore: rawqa:e-1 / rawqa:e-2 suppressed from hits & recall_hits; distilled + cross-session retained; auxiliary excluded.
 	compact := agentRequest(t, s, "/recall", `{"project_id":"p","session_id":"sess-1","query":"ALPHA_TOKEN_901 BETA_TOKEN_902","purpose":"compact_restore","include_session_context":true}`, 200)
 	rawHits := compact["hits"].([]any)
@@ -51,8 +56,8 @@ func TestCompactRestoreDeduplicatesCurrentSessionRawAndFollowupZeroHitEmpty(t *t
 	if !strings.Contains(ctxText, "Recent session history") {
 		t.Fatalf("compact_restore missing Recent session history:\n%s", ctxText)
 	}
-	if strings.Count(ctxText, "Question ALPHA_TOKEN_901") != 1 || strings.Count(ctxText, "Question BETA_TOKEN_902") != 1 {
-		t.Fatalf("compact_restore duplicated QA in context:\n%s", ctxText)
+	if strings.Count(ctxText, "Question ALPHA_TOKEN_901") != 1 || strings.Count(ctxText, "Question BETA_TOKEN_902") != 1 || strings.Count(ctxText, "Question NULL_ENTRY_OK") != 1 {
+		t.Fatalf("compact_restore duplicated or missed QA in context:\n%s", ctxText)
 	}
 	if strings.Contains(ctxText, "Auxiliary prompt") {
 		t.Fatalf("compact_restore included auxiliary archive:\n%s", ctxText)

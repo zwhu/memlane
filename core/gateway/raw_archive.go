@@ -215,7 +215,7 @@ type archivedSessionQA struct {
 }
 
 func (s *Server) recentArchivedQA(ctx context.Context, datasetID, sessionID, agentID, userID string) ([]archivedSessionQA, error) {
-	return readRows(ctx, s.cfg.Store.DB(), `SELECT m.entry_id, json_extract(m.payload_json,'$.content') FROM capture_work_messages m
+	return readRows(ctx, s.cfg.Store.DB(), `SELECT COALESCE(m.entry_id,''), COALESCE(json_extract(m.payload_json,'$.content'),'') FROM capture_work_messages m
 		WHERE memlane_catalog_identity(m.dataset_id)=memlane_catalog_identity(?)
 		AND EXISTS(SELECT 1 FROM registered_projects p WHERE memlane_catalog_identity(p.dataset_id)=memlane_catalog_identity(m.dataset_id)) AND m.session_id=? AND m.agent_id=? AND m.user_id=? AND m.kind='capture_qa' AND m.archive_state='available' AND m.archive_auxiliary_kind=''
 		ORDER BY m.event_at DESC,m.message_row_id DESC LIMIT 6`,
