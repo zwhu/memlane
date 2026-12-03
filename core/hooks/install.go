@@ -18,10 +18,10 @@ import (
 )
 
 type InstallOptions struct {
-	Host, ProfileDir, BinaryPath, GatewayURL, KeyFile string
-	MCPConfigPath                                     string
-	Apply                                             bool
-	ConflictPolicy                                    *agents.ConflictPolicy
+	Host, ProfileDir, HomeDir, BinaryPath, GatewayURL, KeyFile string
+	MCPConfigPath                                              string
+	Apply                                                      bool
+	ConflictPolicy                                             *agents.ConflictPolicy
 }
 
 // DefaultHostMCPConfigPath returns an out-of-profile MCP config file path when
@@ -300,12 +300,31 @@ func newPreview(path string, data []byte) agents.EditPreview {
 	return agents.EditPreview{Path: path, After: data, BeforeSHA256: fmt.Sprintf("%x", sha256.Sum256(nil)), AfterSHA256: fmt.Sprintf("%x", sha256.Sum256(data)), Changed: true, Summary: "add managed Memlane integration"}
 }
 
-func mcpStdioArgs(opts InstallOptions) []any {
-	return []any{
-		"mcp",
-		"--gateway-url", strings.TrimRight(opts.GatewayURL, "/"),
-		"--key-file", opts.KeyFile,
+func nonDefaultProfileArg(host, profileDir, homeDir string) string {
+	home := strings.TrimSpace(homeDir)
+	if home == "" {
+		return ""
 	}
+	kind := host
+	if kind == HostTraeIDE {
+		kind = agents.HostTraeIDE
+	}
+	defaultDir := agents.DefaultProfileDir(kind, agents.DiscoveryOptions{Home: home})
+	_, canonicalProfile := CanonicalHookProfileKey(profileDir)
+	_, canonicalDefault := CanonicalHookProfileKey(defaultDir)
+	if canonicalProfile == "" || canonicalProfile == canonicalDefault {
+		return ""
+	}
+	return canonicalProfile
+}
+
+func mcpStdioArgs(opts InstallOptions) []any {
+	host := CanonicalHost(opts.Host)
+	args := []any{"mcp", "--host", host}
+	if profileArg := nonDefaultProfileArg(host, opts.ProfileDir, opts.HomeDir); profileArg != "" {
+		args = append(args, "--profile", profileArg)
+	}
+	return args
 }
 
 func editMCPServersJSON(doc object, opts InstallOptions, remove bool) error {

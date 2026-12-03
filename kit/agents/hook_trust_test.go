@@ -646,17 +646,21 @@ func TestClassifyHookCommand(t *testing.T) {
 		ctx           HookCommandContext
 		want          HookCommandKind
 	}{
-		{"native", current, false, HookCommandContext{}, HookCommandManagedCurrent},
-		{"quoted", `'/new'"'"'s path/Memlane' hook trae_ide PostToolUse --gateway-url 'http://127.0.0.1:1/' --key-file '/a key'`, false, HookCommandContext{HostKind: "trae-ide", Event: "PostToolUse"}, HookCommandManagedCurrent},
-		{"configured executable", "/opt/./memlane-beta hook traex Stop" + flags, false, HookCommandContext{BinaryPath: "/opt/memlane-beta"}, HookCommandManagedCurrent},
+		{"native_v1_legacy", current, false, HookCommandContext{}, HookCommandManagedLegacy},
+		{"quoted_v1_legacy", `'/new'"'"'s path/Memlane' hook trae_ide PostToolUse --gateway-url 'http://127.0.0.1:1/' --key-file '/a key'`, false, HookCommandContext{HostKind: "trae-ide", Event: "PostToolUse"}, HookCommandManagedLegacy},
+		{"configured executable", "/opt/./memlane-beta hook traex Stop" + flags, false, HookCommandContext{BinaryPath: "/opt/memlane-beta"}, HookCommandManagedLegacy},
 		{"different executable", "/opt/other-tool hook traex Stop" + flags, false, HookCommandContext{BinaryPath: "/opt/memlane-beta"}, HookCommandOther},
 		{"snake case CLI event", `'/new'"'"'s path/Memlane' hook trae_ide post_tool_use --gateway-url 'http://127.0.0.1:1/' --key-file '/a key'`, false, HookCommandContext{Event: "postToolUse"}, HookCommandOther},
 		{"lowercase CLI event", "/bin/memlane hook codex stop" + flags, false, HookCommandContext{Event: "stop"}, HookCommandOther},
 		{"codex pre invocation", "/bin/memlane hook codex PreInvocation" + flags, false, HookCommandContext{}, HookCommandOther},
-		{"antigravity pre invocation", "/bin/memlane hook antigravity PreInvocation" + flags, false, HookCommandContext{}, HookCommandManagedCurrent},
-		{"camel case display event", "/bin/memlane hook trae_ide PostToolUse" + flags, false, HookCommandContext{Event: "postToolUse"}, HookCommandManagedCurrent},
-		{"snake case display event", "/bin/memlane hook trae_ide PostToolUse" + flags, false, HookCommandContext{Event: "post_tool_use"}, HookCommandManagedCurrent},
-		{"four words marked", "/bin/memlane hook codex Stop", true, HookCommandContext{}, HookCommandManagedLegacy},
+		{"antigravity pre invocation", "/bin/memlane hook antigravity PreInvocation" + flags, false, HookCommandContext{}, HookCommandManagedLegacy},
+		{"camel case display event", "/bin/memlane hook trae_ide PostToolUse" + flags, false, HookCommandContext{Event: "postToolUse"}, HookCommandManagedLegacy},
+		{"snake case display event", "/bin/memlane hook trae_ide PostToolUse" + flags, false, HookCommandContext{Event: "post_tool_use"}, HookCommandManagedLegacy},
+		{"four words marked v2", "/bin/memlane hook codex Stop", true, HookCommandContext{}, HookCommandManagedCurrent},
+		{"four words unmarked v2", "/bin/memlane hook codex Stop", false, HookCommandContext{}, HookCommandManagedCurrent},
+		{"six words profile v2", `'/Applications/Memlane.app/Contents/MacOS/Memlane' hook codex SessionStart --profile '/Users/alice/.codex-work'`, false, HookCommandContext{HostKind: HostCodex, Event: "SessionStart"}, HookCommandManagedCurrent},
+		{"five words profile equals v2", `/bin/memlane hook traex Stop --profile=/Users/alice/.trae-work`, false, HookCommandContext{HostKind: HostTraeX, Event: "Stop"}, HookCommandManagedCurrent},
+		{"profile relative rejected", `/bin/memlane hook codex Stop --profile .codex-work`, true, HookCommandContext{}, HookCommandOther},
 		{"standalone", "/bin/MEMLANE-HOOK Stop", false, HookCommandContext{}, HookCommandManagedLegacy},
 		{"standalone with host", "/bin/memlane-hook trae-ide stop", false, HookCommandContext{HostKind: HostTraeIDE}, HookCommandManagedLegacy},
 		{"standalone with flags", "/bin/memlane-hook codex Stop" + flags, false, HookCommandContext{}, HookCommandManagedLegacy},
@@ -666,7 +670,6 @@ func TestClassifyHookCommand(t *testing.T) {
 		{"codex script", "/opt/memlane-cognee/scripts/hook.py Stop", false, HookCommandContext{HostKind: HostCodex}, HookCommandManagedLegacy},
 		{"codex helper", "/opt/memlane_cognee/legacy-hook Stop", false, HookCommandContext{}, HookCommandManagedLegacy},
 		{"traex script", "/opt/memlane-memory/scripts/traex_hook.py Stop", false, HookCommandContext{HostKind: HostTraeX}, HookCommandManagedLegacy},
-		{"four words unmarked", "/bin/memlane hook codex Stop", false, HookCommandContext{}, HookCommandOther},
 		{"wrong event", current, true, HookCommandContext{Event: "SessionStart"}, HookCommandOther},
 		{"wrong host", current, true, HookCommandContext{HostKind: HostTraeX}, HookCommandOther},
 		{"unknown host", "/bin/memlane hook other Stop" + flags, true, HookCommandContext{}, HookCommandOther},
@@ -748,39 +751,44 @@ func TestInspectManagedHookBinding(t *testing.T) {
 	const staleGateway = "http://localhost:18175"
 	const staleKey = "/previous-library/agent.key"
 	ctx := HookCommandContext{HostKind: HostCodex, Event: "Stop", BinaryPath: "/opt/custom-memlane"}
-	static := HookBindingInspection{Managed: true, Static: true, GatewayURL: gateway, KeyFile: key}
-	stale := HookBindingInspection{Managed: true, Static: true, GatewayURL: staleGateway, KeyFile: staleKey}
-	dynamic := HookBindingInspection{Managed: true}
+	static := HookBindingInspection{Managed: true, Static: true, BinaryPath: "/bin/memlane", GatewayURL: gateway, KeyFile: key}
+	stale := HookBindingInspection{Managed: true, Static: true, BinaryPath: "/bin/memlane", GatewayURL: staleGateway, KeyFile: staleKey}
+	unknown := HookBindingInspection{Managed: true, BinaryPath: "/bin/memlane"}
+	shellOnly := HookBindingInspection{Managed: true}
+	v2Default := HookBindingInspection{Managed: true, Dynamic: true, BinaryPath: "/bin/memlane"}
+	v2Profile := HookBindingInspection{Managed: true, Dynamic: true, BinaryPath: "/bin/memlane", ProfileDir: "/Users/alice/.codex-work"}
 	for _, tc := range []struct {
 		name, command string
 		marked        bool
+		allowCurrent  bool
 		want          HookBindingInspection
 	}{
 		{name: "equals", command: prefix + " --gateway-url=" + gateway + " --key-file=" + key, want: static},
 		{name: "single dash", command: prefix + " -gateway-url " + gateway + " -key-file=" + key, want: static},
-		{name: "swapped standalone", command: "/bin/memlane-hook codex Stop -key-file " + key + " -gateway-url=" + gateway, want: static},
-		{name: "configured binary", command: "/opt/custom-memlane hook codex Stop --key-file " + key + " --gateway-url " + gateway, want: static},
+		{name: "swapped standalone", command: "/bin/memlane-hook codex Stop -key-file " + key + " -gateway-url=" + gateway, want: HookBindingInspection{Managed: true, Static: true, BinaryPath: "/bin/memlane-hook", GatewayURL: gateway, KeyFile: key}},
+		{name: "configured binary", command: "/opt/custom-memlane hook codex Stop --key-file " + key + " --gateway-url " + gateway, want: HookBindingInspection{Managed: true, Static: true, BinaryPath: "/opt/custom-memlane", GatewayURL: gateway, KeyFile: key}},
 		{name: "standalone verbose", command: prefix + " --verbose" + flags, want: static},
 		{name: "single dash verbose with stale binding", command: prefix + " -verbose=true --gateway-url=" + staleGateway + " --key-file=" + staleKey, want: stale},
 		{name: "verbose false and timeout", command: prefix + " --verbose=false --timeout 2s" + flags, want: static},
 		{name: "single dash timeout with stale binding", command: prefix + " -timeout=1500ms --gateway-url=" + staleGateway + " --key-file=" + staleKey, want: stale},
 		{name: "final flag terminator", command: prefix + " -verbose" + flags + " --", want: static},
-		{name: "invalid timeout", command: prefix + flags + " --timeout notaduration", want: dynamic},
-		{name: "missing timeout value", command: prefix + flags + " --timeout", want: dynamic},
-		{name: "invalid verbose", command: prefix + flags + " --verbose=maybe", want: dynamic},
-		{name: "positional argument after verbose", command: prefix + flags + " --verbose true", want: dynamic},
-		{name: "positional argument after terminator", command: prefix + flags + " -- other", want: dynamic},
-		{name: "missing both", command: prefix, want: dynamic},
-		{name: "missing key", command: prefix + " --gateway-url " + gateway, want: dynamic},
-		{name: "duplicate gateway", command: prefix + " -gateway-url=" + gateway + " --key-file=" + key + " --gateway-url=" + gateway, want: dynamic},
-		{name: "duplicate key", command: prefix + " --key-file " + key + " --gateway-url " + gateway + " -key-file " + key, want: dynamic},
-		{name: "unknown flag", command: prefix + " --gateway-url=" + gateway + " --key-file=" + key + " --other", want: dynamic},
-		{name: "trailing argument", command: prefix + " --gateway-url=" + gateway + " --key-file=" + key + " other", want: dynamic},
-		{name: "remote gateway", command: prefix + " --gateway-url http://example.net:18174 --key-file " + key, want: dynamic},
-		{name: "relative key", command: prefix + " --gateway-url " + gateway + " --key-file agent.key", want: dynamic},
-		{name: "shell expansion", command: `'/opt/old app/Memlane' hook codex Stop --gateway-url="$OLD_URL" --key-file "$OLD_KEY"`, want: dynamic},
-		{name: "shell operator", command: prefix + "&& true", want: dynamic},
-		{name: "marked shell wrapper", command: `exec "$MEMLANE" hook codex Stop`, marked: true, want: dynamic},
+		{name: "invalid timeout", command: prefix + flags + " --timeout notaduration", want: unknown},
+		{name: "missing timeout value", command: prefix + flags + " --timeout", want: unknown},
+		{name: "invalid verbose", command: prefix + flags + " --verbose=maybe", want: unknown},
+		{name: "positional argument after verbose", command: prefix + flags + " --verbose true", want: unknown},
+		{name: "positional argument after terminator", command: prefix + flags + " -- other", want: unknown},
+		{name: "v2 dynamic default", command: prefix, allowCurrent: true, want: v2Default},
+		{name: "v2 dynamic profile", command: prefix + " --profile /Users/alice/.codex-work", allowCurrent: true, want: v2Profile},
+		{name: "missing key", command: prefix + " --gateway-url " + gateway, want: unknown},
+		{name: "duplicate gateway", command: prefix + " -gateway-url=" + gateway + " --key-file=" + key + " --gateway-url=" + gateway, want: unknown},
+		{name: "duplicate key", command: prefix + " --key-file " + key + " --gateway-url " + gateway + " -key-file " + key, want: unknown},
+		{name: "unknown flag", command: prefix + " --gateway-url=" + gateway + " --key-file=" + key + " --other", want: unknown},
+		{name: "trailing argument", command: prefix + " --gateway-url=" + gateway + " --key-file=" + key + " other", want: unknown},
+		{name: "remote gateway", command: prefix + " --gateway-url http://example.net:18174 --key-file " + key, want: unknown},
+		{name: "relative key", command: prefix + " --gateway-url " + gateway + " --key-file agent.key", want: unknown},
+		{name: "shell expansion", command: `'/opt/old app/Memlane' hook codex Stop --gateway-url="$OLD_URL" --key-file "$OLD_KEY"`, want: shellOnly},
+		{name: "shell operator", command: prefix + "&& true", want: shellOnly},
+		{name: "marked shell wrapper", command: `exec "$MEMLANE" hook codex Stop`, marked: true, want: shellOnly},
 		{name: "literal unrelated binary", command: "/opt/unrelated hook codex Stop --gateway-url=" + gateway + " --key-file=" + key, marked: true},
 		{name: "unmarked shell wrapper", command: `exec "$MEMLANE" hook codex Stop`},
 		{name: "wrong event", command: "/bin/memlane hook codex SessionStart --gateway-url=$OLD_URL"},
@@ -793,8 +801,10 @@ func TestInspectManagedHookBinding(t *testing.T) {
 			if got := InspectManagedHookBinding(entry, ctx); got != tc.want {
 				t.Errorf("inspection = %+v, want %+v", got, tc.want)
 			}
-			if got := ClassifyHookEntry(entry, ctx); got != HookCommandOther {
-				t.Errorf("diagnostic case acquired rewrite ownership: %v", got)
+			if !tc.allowCurrent {
+				if got := ClassifyHookEntry(entry, ctx); got != HookCommandOther {
+					t.Errorf("diagnostic case acquired rewrite ownership: %v", got)
+				}
 			}
 		})
 	}
@@ -1026,12 +1036,15 @@ func TestHookTrustMarkerBelongsToExactHandler(t *testing.T) {
 				{"key": path + ":stop:0:0", "sourcePath": path, "eventName": "stop", "command": "/other/memlane hook codex Stop", "enabled": false},
 			}
 			executable := writeHookTrustResponse(t, items)
-			for _, probe := range []struct{ binary, source string }{{executable, "app_server"}, {"", "toml_fallback"}} {
-				report := ProbeHostHookTrust(context.Background(), HostCodex, probe.binary, profile, nil)
-				if report.Source != probe.source || report.TotalManaged != 1 || report.TrustedCount != 1 ||
-					report.DisabledCount != 0 || report.UntrustedCount != 0 || report.NeedsTrust() {
-					t.Fatalf("expected one trusted handler from %s, got %+v", probe.source, report)
-				}
+			// Under V2, four-word native commands are managed even without _memlane_managed,
+			// so both handlers in hooks.json are recognized (1 trusted + 1 untrusted/disabled).
+			report := ProbeHostHookTrust(context.Background(), HostCodex, executable, profile, nil)
+			if report.Source != "app_server" || report.TotalManaged != 3 || report.TrustedCount != 1 || report.UntrustedCount != 2 {
+				t.Fatalf("unexpected V2 unmarked handler report from app_server: %+v", report)
+			}
+			fallback := ProbeHostHookTrust(context.Background(), HostCodex, "", profile, nil)
+			if fallback.Source != "toml_fallback" || fallback.TotalManaged != 2 || fallback.TrustedCount != 1 || fallback.UntrustedCount != 1 {
+				t.Fatalf("unexpected V2 unmarked handler report from toml_fallback: %+v", fallback)
 			}
 		})
 	}
@@ -1120,9 +1133,17 @@ func TestConfiguredHookBinaryUsesFileIdentity(t *testing.T) {
 		{root + "/alias", binary, HookCommandManagedCurrent},
 		{root + "/linked-dir/future", child + "/future", HookCommandManagedCurrent},
 	} {
-		cmd := fmt.Sprintf("%q hook codex Stop --gateway-url http://localhost:18174 --key-file /tmp/k", tc.program)
-		if got := ClassifyHookCommand(cmd, false, HookCommandContext{BinaryPath: tc.binary}); got != tc.want {
-			t.Errorf("program %s against %s: got %v, want %v", tc.program, tc.binary, got, tc.want)
+		cmdV2 := fmt.Sprintf("%q hook codex Stop", tc.program)
+		if got := ClassifyHookCommand(cmdV2, false, HookCommandContext{BinaryPath: tc.binary}); got != tc.want {
+			t.Errorf("V2 program %s against %s: got %v, want %v", tc.program, tc.binary, got, tc.want)
+		}
+		wantV1 := tc.want
+		if wantV1 == HookCommandManagedCurrent {
+			wantV1 = HookCommandManagedLegacy
+		}
+		cmdV1 := fmt.Sprintf("%q hook codex Stop --gateway-url http://localhost:18174 --key-file /tmp/k", tc.program)
+		if got := ClassifyHookCommand(cmdV1, false, HookCommandContext{BinaryPath: tc.binary}); got != wantV1 {
+			t.Errorf("V1 program %s against %s: got %v, want %v", tc.program, tc.binary, got, wantV1)
 		}
 	}
 }
@@ -1192,5 +1213,94 @@ done
 	if !report.Evaluated || report.Source != "app_server" || report.TotalManaged != 1 ||
 		report.TrustedCount != 1 || report.NeedsTrust() || report.Entries[0].Command != updated {
 		t.Fatalf("expected only the newly synced trusted hook, got %+v", report)
+	}
+}
+
+func TestSafeReadPrivateFile(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	privDir := filepath.Join(root, "private")
+	if err := os.MkdirAll(privDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	good := filepath.Join(privDir, "good.json")
+	if err := os.WriteFile(good, []byte(`{"ok":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got, info, err := SafeReadPrivateFile(good, 1024)
+	if err != nil {
+		t.Fatalf("SafeReadPrivateFile(good) failed: %v", err)
+	}
+	if string(got) != `{"ok":true}` || info.Mode().Perm() != 0o600 {
+		t.Fatalf("unexpected read result: %q, mode=%o", string(got), info.Mode().Perm())
+	}
+
+	// Reject symlink file.
+	symFile := filepath.Join(privDir, "sym.json")
+	if err := os.Symlink(good, symFile); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := SafeReadPrivateFile(symFile, 1024); err == nil {
+		t.Fatal("expected symlink file to be rejected")
+	}
+
+	// Reject symlink parent directory.
+	symDir := filepath.Join(root, "symdir")
+	if err := os.Symlink(privDir, symDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := SafeReadPrivateFile(filepath.Join(symDir, "good.json"), 1024); err == nil {
+		t.Fatal("expected symlink parent directory to be rejected")
+	}
+
+	// Reject 0644 and 0640 permissions.
+	for _, perm := range []os.FileMode{0o644, 0o640} {
+		badPerm := filepath.Join(privDir, fmt.Sprintf("perm-%o.json", perm))
+		if err := os.WriteFile(badPerm, []byte("secret"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(badPerm, perm); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := SafeReadPrivateFile(badPerm, 1024); err == nil {
+			t.Fatalf("expected perm %04o to be rejected", perm)
+		}
+	}
+
+	// Reject hardlink (nlink > 1).
+	hardTarget := filepath.Join(privDir, "hard-target.json")
+	hardLink := filepath.Join(privDir, "hard-link.json")
+	if err := os.WriteFile(hardTarget, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(hardTarget, hardLink); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := SafeReadPrivateFile(hardTarget, 1024); err == nil {
+		t.Fatal("expected hardlinked file (nlink>1) to be rejected")
+	}
+
+	// Reject oversized file.
+	if _, _, err := SafeReadPrivateFile(good, 4); err == nil {
+		t.Fatal("expected oversized file to be rejected")
+	}
+
+	// Reject group/world-writable parent directory with actionable chmod 700 hint.
+	wideDir := filepath.Join(root, "wide")
+	if err := os.MkdirAll(wideDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	wideFile := filepath.Join(wideDir, "binding.json")
+	if err := os.WriteFile(wideFile, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(wideDir, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(wideDir, 0o700) })
+	_, _, err = SafeReadPrivateFile(wideFile, 1024)
+	if err == nil || !strings.Contains(err.Error(), "chmod 700") {
+		t.Fatalf("expected group-writable parent dir error with chmod 700 hint, got: %v", err)
 	}
 }

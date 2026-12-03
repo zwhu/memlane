@@ -154,7 +154,7 @@ func TestContractAntigravityInstallAndMigration(t *testing.T) {
 		}
 		servers, _ := mcpDoc["mcpServers"].(map[string]any)
 		memlaneMCP, _ := servers["memlane"].(map[string]any)
-		wantArgs := []any{"mcp", "--gateway-url", syntheticGatewayURL, "--key-file", keyFile}
+		wantArgs := []any{"mcp", "--host", hooks.HostAntigravity}
 		gotArgs, _ := memlaneMCP["args"].([]any)
 		if memlaneMCP["command"] != syntheticBinaryPath || memlaneMCP["serverUrl"] != nil || len(gotArgs) != len(wantArgs) {
 			t.Fatalf("unexpected mcp_config.json memlane server: %+v", mcpDoc)
@@ -484,7 +484,7 @@ func TestContractCodexAndTraeIDELegacyMigration(t *testing.T) {
 		if userTools["url"] != "http://127.0.0.1:9910/mcp" {
 			t.Fatalf("unrelated mcp_servers.user_tools altered: %+v", servers)
 		}
-		wantArgs := []any{"mcp", "--gateway-url", syntheticGatewayURL, "--key-file", keyFile}
+		wantArgs := []any{"mcp", "--host", hooks.HostCodex}
 		gotArgs, _ := memlaneSrv["args"].([]any)
 		if memlaneSrv["command"] != syntheticBinaryPath || memlaneSrv["url"] != nil || memlaneSrv["bearer_token_file"] != nil || len(gotArgs) != len(wantArgs) {
 			t.Fatalf("unexpected mcp_servers.memlane: %+v", memlaneSrv)

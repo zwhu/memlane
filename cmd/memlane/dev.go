@@ -317,11 +317,15 @@ const devAppInfoPlist = `<?xml version="1.0" encoding="UTF-8"?>
 </plist>
 `
 
-func resolveDetachedExecutable(storeRoot, executable string) (string, error) {
+func resolveDetachedExecutable(_ string, executable string) (string, error) {
 	if !isEphemeralExecutable(executable) {
 		return executable, nil
 	}
-	return stageDevExecutable(storeRoot, executable)
+	stateDir, err := hooks.UserStateDir("", os.Getenv)
+	if err != nil {
+		return "", err
+	}
+	return stageDevExecutable(stateDir, executable)
 }
 
 func isEphemeralExecutable(executable string) bool {
@@ -347,12 +351,8 @@ func isEphemeralExecutable(executable string) bool {
 	return false
 }
 
-func devStagedExecutablePath(storeRoot string) string {
-	baseDir := filepath.Join(storeRoot, "cache", "dev-bin")
-	if runtime.GOOS == "darwin" {
-		return filepath.Join(baseDir, "Memlane.app", "Contents", "MacOS", "Memlane")
-	}
-	return filepath.Join(baseDir, "memlane")
+func devStagedExecutablePath(stateDir string) string {
+	return hooks.DevStagedExecutablePath(stateDir)
 }
 
 type syncedHost struct {
@@ -391,12 +391,16 @@ func runDevSyncHooks(args []string, stdout, stderr io.Writer) int {
 			return reportError(stderr, err)
 		}
 	}
-	binaryPath, err := resolveSyncHooksBinary(cfg.StoreRoot, *binary, *apply)
+	binaryPath, err := resolveSyncHooksBinary(*binary, *apply)
 	if err != nil {
 		return reportError(stderr, err)
 	}
 	if strings.ContainsAny(binaryPath, "\x00\r\n") {
 		return reportError(stderr, errors.New("invalid hook binary path"))
+	}
+	bindingPath, err := hooks.ResolveBindingFilePath("", os.Getenv)
+	if err != nil {
+		return reportError(stderr, err)
 	}
 	targets, err := resolveSyncHookTargets(cfg, *host, binaryPath)
 	if err != nil {
@@ -415,6 +419,7 @@ func runDevSyncHooks(args []string, stdout, stderr io.Writer) int {
 	}
 	results := make([]syncedHost, 0, len(targets))
 	var synced []hooks.SyncedHookBinary
+	bindingUpdates := make([]hooks.HookBindingUpdate, 0, len(targets))
 	affected := 0
 	for i, opts := range targets {
 		res := previews[i]
@@ -432,6 +437,13 @@ func runDevSyncHooks(args []string, stdout, stderr io.Writer) int {
 		if *apply {
 			synced = append(synced, hooks.SyncedHookBinary{Host: opts.Host, ConfigDir: opts.ProfileDir, BinaryPath: binaryPath})
 		}
+		bindingUpdates = append(bindingUpdates, hooks.HookBindingUpdate{
+			Host:       opts.Host,
+			ProfileDir: opts.ProfileDir,
+			KeyFile:    opts.KeyFile,
+			GatewayURL: cfg.GatewayURL,
+			BinaryPath: binaryPath,
+		})
 		files := make([]string, 0, len(res.Previews))
 		for _, p := range res.Previews {
 			files = append(files, p.Path)
@@ -447,17 +459,32 @@ func runDevSyncHooks(args []string, stdout, stderr io.Writer) int {
 	if err := hooks.RecordSyncedHookBinaries(cfg.StoreRoot, synced); err != nil {
 		return reportError(stderr, err)
 	}
+	replaceStore := strings.TrimSpace(*host) == ""
+	bindingUpdated := false
+	if *apply {
+		bindingUpdated, err = hooks.SyncStoreHookBindings(bindingPath, cfg.StoreRoot, cfg.GatewayURL, bindingUpdates, replaceStore)
+		if err != nil {
+			return reportError(stderr, err)
+		}
+	} else {
+		bindingUpdated, _, err = hooks.PreviewHookBindingUpsert(bindingPath, cfg.StoreRoot, cfg.GatewayURL, bindingUpdates, replaceStore)
+		if err != nil {
+			return reportError(stderr, err)
+		}
+	}
 	return printResult(stdout, stderr, *jsonOut,
 		fmt.Sprintf("Memlane host hook files affected: %d", affected),
 		map[string]any{
-			"schema_version": 1,
-			"applied":        *apply,
-			"binary":         binaryPath,
-			"hosts":          results,
+			"schema_version":     1,
+			"applied":            *apply,
+			"binary":             binaryPath,
+			"host_files_changed": affected,
+			"binding_updated":    bindingUpdated,
+			"hosts":              results,
 		})
 }
 
-func resolveSyncHooksBinary(storeRoot, explicit string, apply bool) (string, error) {
+func resolveSyncHooksBinary(explicit string, apply bool) (string, error) {
 	if explicit = strings.TrimSpace(explicit); explicit != "" {
 		if !filepath.IsAbs(explicit) {
 			return "", errors.New("binary path must be absolute")
@@ -479,10 +506,14 @@ func resolveSyncHooksBinary(storeRoot, explicit string, apply bool) (string, err
 	if !isEphemeralExecutable(exe) {
 		return filepath.Clean(exe), nil
 	}
-	if !apply {
-		return devStagedExecutablePath(storeRoot), nil
+	stateDir, err := hooks.UserStateDir("", os.Getenv)
+	if err != nil {
+		return "", err
 	}
-	return stageDevExecutable(storeRoot, exe)
+	if !apply {
+		return devStagedExecutablePath(stateDir), nil
+	}
+	return stageDevExecutable(stateDir, exe)
 }
 
 func resolveSyncHookTargets(cfg runtimeConfig, selectedHost, binaryPath string) ([]hooks.InstallOptions, error) {
@@ -512,6 +543,7 @@ func resolveSyncHookTargets(cfg runtimeConfig, selectedHost, binaryPath string) 
 		return []hooks.InstallOptions{{
 			Host:          canonical,
 			ProfileDir:    profileDir,
+			HomeDir:       home,
 			BinaryPath:    binaryPath,
 			GatewayURL:    cfg.GatewayURL,
 			KeyFile:       keyFile,
@@ -531,6 +563,7 @@ func resolveSyncHookTargets(cfg runtimeConfig, selectedHost, binaryPath string) 
 		targets = append(targets, hooks.InstallOptions{
 			Host:          canonical,
 			ProfileDir:    item.ProfileDir,
+			HomeDir:       home,
 			BinaryPath:    binaryPath,
 			GatewayURL:    cfg.GatewayURL,
 			KeyFile:       keyFile,
@@ -556,8 +589,8 @@ func existingHostKeyFile(cfg runtimeConfig, canonicalHost, agentKind, profileDir
 	return ""
 }
 
-func stageDevExecutable(storeRoot, sourcePath string) (string, error) {
-	baseDir := filepath.Join(storeRoot, "cache", "dev-bin")
+func stageDevExecutable(stateDir, sourcePath string) (string, error) {
+	baseDir := filepath.Join(stateDir, "dev")
 	target := filepath.Join(baseDir, "memlane")
 	if runtime.GOOS == "darwin" {
 		contentsDir := filepath.Join(baseDir, "Memlane.app", "Contents")

@@ -379,6 +379,8 @@ func TestCanonicalStoreRuntimeDirResolvesSymlinkedStoreAndIgnoresTMPDIR(t *testi
 
 func TestResolveDetachedExecutableStagesEphemeralBinary(t *testing.T) {
 	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	t.Setenv("MEMLANE_STATE_DIR", stateDir)
 	storeRoot := filepath.Join(root, "store")
 	ephemeralDir := filepath.Join(root, "memlane-task-xyz", "go-build123", "b001", "exe")
 	require(t, os.MkdirAll(ephemeralDir, 0o700))
@@ -391,17 +393,18 @@ func TestResolveDetachedExecutableStagesEphemeralBinary(t *testing.T) {
 	if staged == ephemeralBin {
 		t.Fatalf("expected ephemeral binary %q to be staged persistently", ephemeralBin)
 	}
-	if !strings.HasPrefix(staged, filepath.Join(storeRoot, "cache", "dev-bin")+string(filepath.Separator)) {
+	devRoot := filepath.Join(stateDir, "dev")
+	if !strings.HasPrefix(staged, devRoot+string(filepath.Separator)) {
 		t.Fatalf("unexpected staged binary path %q", staged)
 	}
 	if runtime.GOOS == "darwin" {
 		if !strings.HasSuffix(staged, filepath.Join("Memlane.app", "Contents", "MacOS", "Memlane")) {
 			t.Fatalf("expected macOS app bundle staged binary, got %q", staged)
 		}
-		if _, err := os.Stat(filepath.Join(storeRoot, "cache", "dev-bin", "Memlane.app", "Contents", "Info.plist")); err != nil {
+		if _, err := os.Stat(filepath.Join(devRoot, "Memlane.app", "Contents", "Info.plist")); err != nil {
 			t.Fatalf("expected Info.plist in staged dev bundle: %v", err)
 		}
-		if _, err := os.Stat(filepath.Join(storeRoot, "cache", "dev-bin", "Memlane.app", "Contents", "Resources", "AppIcon.icns")); err != nil {
+		if _, err := os.Stat(filepath.Join(devRoot, "Memlane.app", "Contents", "Resources", "AppIcon.icns")); err != nil {
 			t.Fatalf("expected AppIcon.icns in staged dev bundle: %v", err)
 		}
 	}
