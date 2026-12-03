@@ -758,6 +758,9 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Age
 
 		}
 	}
+	if archive != nil && req.Kind == "capture_trace" {
+		archive.FileReads = extractAuthorizedFileReads(project.Aliases, req.Workspace, content)
+	}
 	result, err := s.cfg.Store.ReserveAndEnqueueCapture(ctx, enqueueInput)
 	if errors.Is(err, domain.ErrConflict) {
 		writeError(w, http.StatusConflict, "capture_conflict", "capture key already has another payload or scope")

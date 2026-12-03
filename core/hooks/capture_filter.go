@@ -252,6 +252,12 @@ func secretRule(value string) string {
 	return ""
 }
 
+// SensitivePathRule returns the first matching sensitive path rule for paths,
+// or "" if none match. Single source of truth shared with gateway file_read extraction.
+func SensitivePathRule(paths ...string) string {
+	return sensitiveRule(paths)
+}
+
 func sensitiveRule(paths []string) string {
 	for _, value := range paths {
 		name := strings.ToLower(path.Base(strings.ReplaceAll(strings.TrimSpace(value), "\\", "/")))

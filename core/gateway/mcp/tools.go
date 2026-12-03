@@ -46,7 +46,7 @@ func (s *Server) memoryTools() []tool {
 	remember["anyOf"] = []map[string][]string{{"required": {"project_id"}}, {"required": {"project_path"}}}
 	return []tool{
 		{toolDefinition{"remember", "Save content to an authorized project.", remember}, s.remember},
-		{toolDefinition{"recall", "Search authorized memory scopes. Include queries to improve lexical and graph recall with alternate terms.", schema(map[string]any{
+		{toolDefinition{"recall", `Search authorized project and common distilled memories (fast query). Use when you need prior decisions, conventions, bug pitfalls, or component relationships beyond auto-recalled items. Always supply 1–4 queries (synonyms, bilingual terms, exact symbols/paths) when wording may vary. Use mode="graph" for component dependencies or impact analysis. Results include document_id, session_id, and source_entry_ids; call read_archive when you need exact original wording/context, or query_file_reads to check which files a session read (or which sessions read a file).`, schema(map[string]any{
 			"project_id": text, "project_path": text, "query": text, "kind": text,
 			"queries": map[string]any{
 				"type":        "array",
@@ -61,6 +61,8 @@ func (s *Server) memoryTools() []tool {
 		{toolDefinition{"remember_status", "Check the status of a previously submitted remember task.", schema(map[string]any{
 			"task_id": text,
 		}, "task_id")}, s.rememberStatus},
+		{s.readArchiveToolDef(), s.readArchive},
+		{s.queryFileReadsToolDef(), s.queryFileReads},
 	}
 }
 

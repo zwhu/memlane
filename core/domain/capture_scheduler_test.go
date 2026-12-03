@@ -412,8 +412,8 @@ func TestSessionSchedulerMigrationThreePaths(t *testing.T) {
 		t.Fatalf("OpenStore fresh: %v", err)
 	}
 	ver, err := s.SchemaVersion()
-	if err != nil || ver != 26 {
-		t.Fatalf("fresh SchemaVersion=%d err=%v, want 26", ver, err)
+	if err != nil || ver != SchemaVersion {
+		t.Fatalf("fresh SchemaVersion=%d err=%v, want %d", ver, err, SchemaVersion)
 	}
 	if err := s.Close(); err != nil {
 		t.Fatalf("close fresh: %v", err)
@@ -467,8 +467,8 @@ func TestSessionSchedulerMigrationThreePaths(t *testing.T) {
 		t.Fatalf("OpenStore upgrade v25->v26: %v", err)
 	}
 	defer upgraded.Close()
-	if v, err := upgraded.SchemaVersion(); err != nil || v != 26 {
-		t.Fatalf("upgraded version=%d err=%v, want 26", v, err)
+	if v, err := upgraded.SchemaVersion(); err != nil || v != SchemaVersion {
+		t.Fatalf("upgraded version=%d err=%v, want %d", v, err, SchemaVersion)
 	}
 	var queuedAt, reasonQ, reasonD string
 	if err := upgraded.DB().QueryRowContext(ctx, `SELECT extract_queued_at,extract_trigger_reason FROM capture_messages WHERE id='m-q'`).Scan(&queuedAt, &reasonQ); err != nil {

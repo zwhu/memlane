@@ -3710,3 +3710,200 @@ func TestGatewayWireParityDynamicHookBindingMatchAndMismatch(t *testing.T) {
 		t.Fatalf("API /api/connections mismatch assertion failed: %+v", gotAPI)
 	}
 }
+
+type compactRestoreWireEngine struct {
+	wireEngine
+	hits []engine.SearchHit
+}
+
+func (e compactRestoreWireEngine) Search(_ context.Context, req engine.SearchRequest) (engine.SearchResult, error) {
+	if strings.Contains(req.Query, "UNRELATED_ZERO_HIT") {
+		return engine.SearchResult{OK: true}, nil
+	}
+	return engine.SearchResult{OK: true, Hits: e.hits}, nil
+}
+
+func TestGatewayWireParityCompactRestoreAndFollowupRecall(t *testing.T) {
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	store, err := domain.OpenStore(filepath.Join(t.TempDir(), "memlane.sqlite3"))
+	check(err)
+	t.Cleanup(func() { check(store.Close()) })
+
+	const (
+		datasetID  = "12345678-9abc-4def-8123-123456789abc"
+		docMemID   = "87654321-cba9-4fed-8123-987654321abc"
+		sessionID  = "sess-compact-wire-1"
+		agentID    = "agent-compact-wire"
+		agentToken = "wire-parity-compact-agent-token-32"
+		mgmtToken  = "wire-parity-compact-mgmt-token-32"
+	)
+
+	check(store.UpsertProject(ctx, domain.Project{
+		ID:        "proj-compact",
+		Name:      "CompactProject",
+		DatasetID: datasetID,
+		Aliases:   []string{"/tmp/proj-compact"},
+	}))
+	check(store.UpsertCatalogDoc(ctx, domain.CatalogDoc{
+		DatasetID:   datasetID,
+		DocID:       docMemID,
+		Kind:        "knowledge",
+		IsKnowledge: true,
+	}))
+	agentKeyFile := filepath.Join(t.TempDir(), "agent.token")
+	check(os.WriteFile(agentKeyFile, []byte(agentToken), 0o600))
+	check(store.UpsertAgent(ctx, domain.Agent{
+		ID:          agentID,
+		Name:        "Codex",
+		Kind:        "codex",
+		PrincipalID: "11111111-2222-3333-4444-555555555555",
+		KeyFile:     agentKeyFile,
+	}))
+	readAccess := domain.AccessRead
+	check(store.SetACLOverride(ctx, domain.ACLOverride{
+		TargetKind: "project",
+		TargetID:   "proj-compact",
+		AgentID:    agentID,
+		Access:     &readAccess,
+	}))
+
+	// Archive 3 QA turns in current session.
+	turns := []struct {
+		key, msg, entry, ts, q, a string
+	}{
+		{"ck-1", "m-1", "e-1", "2026-12-03T10:00:00Z", "ALPHA_TOKEN_901 question", "ALPHA_TOKEN_901 answer"},
+		{"ck-2", "m-2", "e-2", "2026-12-03T10:01:00Z", "BETA_TOKEN_902 question", "BETA_TOKEN_902 answer"},
+		{"ck-3", "m-3", "e-3", "2026-12-03T10:02:00Z", "GAMMA_TOKEN_903 question", "GAMMA_TOKEN_903 answer"},
+	}
+	var rawHits []engine.SearchHit
+	for _, tr := range turns {
+		payload, _ := json.Marshal(map[string]any{"content": map[string]any{"question": tr.q, "answer": tr.a}})
+		_, err := store.ReserveAndEnqueueCapture(ctx, domain.EnqueueCaptureInput{
+			Receipt: domain.CaptureReceipt{
+				CaptureKey: tr.key, UserID: "11111111-2222-3333-4444-555555555555",
+				DatasetID: datasetID, SessionID: sessionID, MessageID: tr.msg,
+				PayloadSHA256: "sha-" + tr.key, EntryType: "capture_qa", Status: "pending",
+			},
+			Inbox: domain.CaptureInboxItem{
+				ProjectID: "proj-compact", DatasetID: datasetID, AgentID: agentID,
+				SessionID: sessionID, MessageID: tr.msg, CaptureKey: tr.key,
+				Kind: "capture_qa", PayloadJSON: string(payload),
+			},
+			Archive: &domain.CaptureArchiveInput{EventAt: tr.ts, DeliveryPurpose: "qa"},
+		})
+		check(err)
+		check(store.MarkCaptureReceiptSaved(ctx, tr.key, tr.entry))
+		rawHits = append(rawHits, engine.SearchHit{
+			DatasetID:  datasetID,
+			DocumentID: "rawqa:" + tr.entry,
+			Snippet:    tr.q + " " + tr.a,
+			Metadata:   map[string]any{"session_id": sessionID, "entry_id": tr.entry},
+		})
+	}
+
+	eng := compactRestoreWireEngine{hits: rawHits}
+	server, err := gateway.NewServer(gateway.Config{
+		Store:                   store,
+		Engine:                  eng,
+		ManagementToken:         mgmtToken,
+		RawSessionsFromMessages: true,
+	})
+	check(err)
+	t.Cleanup(func() { check(server.Shutdown(context.Background())) })
+
+	const base = "http://127.0.0.1:61259"
+	httpClient := &http.Client{Transport: queueTestTransport(server.Handler().ServeHTTP)}
+
+	// 1. compact_restore deduplicates current-session rawqa hits (each token appears only once in Recent session history).
+	compactBody := `{"query":"ALPHA_TOKEN_901 BETA_TOKEN_902 GAMMA_TOKEN_903","project_id":"proj-compact","session_id":"` + sessionID + `","channel":"automatic","purpose":"compact_restore","include_session_context":true,"limit":8}`
+	reqCompact, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/recall", strings.NewReader(compactBody))
+	check(err)
+	reqCompact.Header.Set("Content-Type", "application/json")
+	reqCompact.Header.Set("X-Api-Key", agentToken)
+	respCompactHTTP, err := httpClient.Do(reqCompact)
+	check(err)
+	defer respCompactHTTP.Body.Close()
+	if respCompactHTTP.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(respCompactHTTP.Body)
+		t.Fatalf("compact_restore status = %d body=%s", respCompactHTTP.StatusCode, string(body))
+	}
+	var compactResp struct {
+		Context string `json:"context"`
+	}
+	check(json.NewDecoder(respCompactHTTP.Body).Decode(&compactResp))
+	if !strings.Contains(compactResp.Context, "Recent session history") {
+		t.Fatalf("expected Recent session history in compact_restore context: %q", compactResp.Context)
+	}
+	for _, tok := range []string{"ALPHA_TOKEN_901 question", "BETA_TOKEN_902 question", "GAMMA_TOKEN_903 question"} {
+		if c := strings.Count(compactResp.Context, tok); c != 1 {
+			t.Fatalf("expected %q once in compact_restore context, got %d in %q", tok, c, compactResp.Context)
+		}
+	}
+
+	// 2. Follow-up ordinary UserPromptSubmit with 0 hits returns empty context (no Recent session history).
+	nextBody := `{"query":"UNRELATED_ZERO_HIT_XYZ","project_id":"proj-compact","session_id":"` + sessionID + `","channel":"automatic","purpose":"","include_session_context":true,"limit":5}`
+	reqNext, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/recall", strings.NewReader(nextBody))
+	check(err)
+	reqNext.Header.Set("Content-Type", "application/json")
+	reqNext.Header.Set("X-Api-Key", agentToken)
+	respNextHTTP, err := httpClient.Do(reqNext)
+	check(err)
+	defer respNextHTTP.Body.Close()
+	if respNextHTTP.StatusCode != http.StatusOK {
+		t.Fatalf("followup recall status = %d", respNextHTTP.StatusCode)
+	}
+	var nextResp struct {
+		Context string `json:"context"`
+	}
+	check(json.NewDecoder(respNextHTTP.Body).Decode(&nextResp))
+	if nextResp.Context != "" {
+		t.Fatalf("expected empty context for 0-hit followup, got %q", nextResp.Context)
+	}
+
+	// 3. Overview activity distinguishes "3 条原始问答" vs "1 条记忆 · 2 条原始问答".
+	_, err = store.RecordRecallEvent(ctx, domain.RecallEventInput{
+		AgentID: agentID, EventID: "evt-3-rawqa", Channel: "explicit",
+		Hits: []domain.RecallHit{
+			{DatasetID: datasetID, DocumentID: "rawqa:e-1"},
+			{DatasetID: datasetID, DocumentID: "rawqa:e-2"},
+			{DatasetID: datasetID, DocumentID: "rawqa:e-3"},
+		},
+	})
+	check(err)
+	_, err = store.RecordRecallEvent(ctx, domain.RecallEventInput{
+		AgentID: agentID, EventID: "evt-1mem-2qa", Channel: "explicit",
+		Hits: []domain.RecallHit{
+			{DatasetID: datasetID, DocumentID: docMemID},
+			{DatasetID: datasetID, DocumentID: "rawqa:e-1"},
+			{DatasetID: datasetID, DocumentID: "rawqa:e-2"},
+		},
+	})
+	check(err)
+
+	client, err := api.NewClient(api.Config{BaseURL: base, ManagementToken: mgmtToken, HTTPClient: httpClient})
+	check(err)
+	snap, err := client.OverviewBootstrap(ctx, api.OverviewOptions{})
+	check(err)
+	hydrated := overview.FromBootstrap(snap, []shell.ProjectRef{{ID: "proj-compact", DatasetID: datasetID, Name: "CompactProject"}})
+
+	summaries := make(map[string]string)
+	for _, ev := range hydrated.Events {
+		if ev.Recall != nil {
+			label, _ := overview.RecallSummary(*ev.Recall, "CompactProject")
+			summaries[ev.Recall.ID] = label
+		}
+	}
+	if got := summaries["evt-3-rawqa"]; !strings.Contains(got, "3 条原始问答") {
+		t.Fatalf("evt-3-rawqa summary = %q, want containing '3 条原始问答'", got)
+	}
+	if got := summaries["evt-1mem-2qa"]; !strings.Contains(got, "1 条记忆 · 2 条原始问答") {
+		t.Fatalf("evt-1mem-2qa summary = %q, want containing '1 条记忆 · 2 条原始问答'", got)
+	}
+}

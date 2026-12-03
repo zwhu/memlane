@@ -59,6 +59,10 @@ func (s *Store) EraseCaptureArchive(ctx context.Context, a CaptureArchiveScope) 
 			AND dataset_id=memlane_catalog_identity(?) AND session_id=? AND agent_id=? AND user_id=?`, a.args()...); err != nil {
 			return err
 		}
+		if err := execSQL(ctx, tx, `DELETE FROM conversation WHERE record_kind='file_read'
+			AND dataset_id=memlane_catalog_identity(?) AND session_id=? AND agent_id=? AND user_id=?`, a.args()...); err != nil {
+			return err
+		}
 		args := append([]any{cleanup, NowUTCMicro()}, a.args()...)
 		return execSQL(ctx, tx, `UPDATE conversation AS capture_messages
 			SET archive_state='deleted',archive_cleanup_state=?,updated_at=?,payload_json='{}',archive_title='',

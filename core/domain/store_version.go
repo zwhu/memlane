@@ -170,6 +170,23 @@ func validatePublishedStore(ctx context.Context, db sqlReader, version int) erro
 			}
 		}
 	}
+	if version >= 27 {
+		var objects int
+		if err := db.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE
+			(type='index' AND tbl_name='conversation' AND name IN (
+				'idx_file_read_identity',
+				'idx_file_read_by_path',
+				'idx_file_read_by_session',
+				'idx_file_read_by_message',
+				'idx_capture_messages_entry_id'
+			)) OR
+			(type='view' AND name='file_read_index')`).Scan(&objects); err != nil {
+			return err
+		}
+		if objects != 6 {
+			return fmt.Errorf("published file read index objects missing: %w", ErrConflict)
+		}
+	}
 	return nil
 }
 

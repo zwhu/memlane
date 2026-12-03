@@ -71,6 +71,8 @@ type Config struct {
 	Store                   *domain.Store
 	Engine                  engine.MemoryEngine
 	RememberService         RememberService
+	Archive                 ArchiveReader
+	FileReads               FileReadReader
 	RegistryLocker          sync.Locker
 	SearchTimeout           time.Duration
 	SecretReader            func(path string) ([]byte, error)
