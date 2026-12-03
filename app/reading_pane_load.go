@@ -149,6 +149,14 @@ func (a *App) load(s *pane) {
 				s.Error = settings.ControlUserError(err)
 				if readingUnavailable(err) {
 					a.InvalidateReading(p.Dataset)
+				} else if recall := s.RawRecall; recall != nil && !recall.UnavailableOnly && sessionMatchesRawRecall(recall, s.Selected) {
+					if s.Reading && s.readCancel != nil {
+						// Prevent an in-flight history read from restoring the withdrawn body.
+						s.readCancel()
+						s.readRequest++
+						s.Reading = false
+					}
+					withdrawRawRecallBody(s)
 				}
 				return
 			}
@@ -161,9 +169,10 @@ func (a *App) load(s *pane) {
 			var recalledSession *Item
 			recall := s.RawRecall
 			initialRecallLoad := recall != nil && request == recall.InitialListRequest
-			if recall != nil && !recall.UnavailableOnly && sessionMatchesRawRecall(recall, s.Selected) {
+			if recall != nil && !recall.UnavailableOnly &&
+				(sessionMatchesRawRecall(recall, s.Selected) || (s.Selected == nil && recall.SessionID != "")) {
 				for i := range rows {
-					if sessionMatchesRawRecall(recall, &rows[i]) && matchesSessionItem(*s.Selected, rows[i]) {
+					if sessionMatchesRawRecall(recall, &rows[i]) && (s.Selected == nil || matchesSessionItem(*s.Selected, rows[i])) {
 						recalledSession = &rows[i]
 						if initialRecallLoad {
 							s.RevealItem = rows[i].Key()
@@ -172,16 +181,20 @@ func (a *App) load(s *pane) {
 					}
 				}
 				if recalledSession == nil {
+					target := rawRecallSessionItem(recall)
+					if s.Selected != nil {
+						target = *s.Selected
+						if initialRecallLoad {
+							target.Body, target.Detail = "", nil
+						} else {
+							clearUnavailableItem(&target)
+							target.Title = "会话"
+						}
+					}
+					recalledSession = &target
 					if initialRecallLoad {
-						row := *s.Selected
-						row.Body, row.Detail = "", nil
-						rows = append([]Item{row}, rows...)
+						rows = append([]Item{target}, rows...)
 						recalledSession = &rows[0]
-					} else {
-						target := *s.Selected
-						clearUnavailableItem(&target)
-						target.Title = "会话"
-						recalledSession = &target
 					}
 				}
 			}

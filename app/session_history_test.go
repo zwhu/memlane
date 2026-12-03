@@ -18,6 +18,70 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
+func TestArchivedSessionActionsWithEquivalentDatasetUUIDs(t *testing.T) {
+	const base = "http://127.0.0.1:61255"
+	const compact = "123456789abc4def8123123456789abc"
+	const canonical = "12345678-9abc-4def-8123-123456789abc"
+	const sessionPath = "/api/projects/p1/raw-records/sessions/archived"
+	a, updates := p1TestApp(t, base, base, p1TestTokenFile(t))
+	a.Config.Projects[0].Dataset = compact
+	a.page, a.kind = "知识", "原始记录"
+	s := a.state()
+	session := Session{ID: "archived", Dataset: canonical, User: "owner", Agent: "agent", ArchiveBacked: true}
+	var extractCalls, deleteCalls atomic.Int32
+	a.Client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/raw-records/session-history":
+			_ = json.NewEncoder(w).Encode(SessionHistoryPage{Paging: true, Limit: 20, SessionDetail: SessionDetail{
+				Session: session, Count: 1, QAs: []QA{{ArchiveID: "42", ID: "turn", Question: "已归档的问题",
+					Answer: "已归档的回答", ManualExtractState: "available"}},
+			}})
+		case r.Method == http.MethodPost && r.URL.Path == sessionPath+"/extract-qa":
+			extractCalls.Add(1)
+			var target map[string]string
+			if err := json.NewDecoder(r.Body).Decode(&target); err != nil ||
+				target["archive_id"] != "42" || target["user_id"] != session.User || target["agent_id"] != session.Agent {
+				t.Errorf("wrong extraction target: %v, error=%v", target, err)
+			}
+			w.WriteHeader(http.StatusAccepted)
+		case r.Method == http.MethodDelete && r.URL.Path == sessionPath:
+			deleteCalls.Add(1)
+			q := r.URL.Query()
+			if q.Get("dataset_id") != canonical || q.Get("user_id") != session.User || q.Get("agent_id") != session.Agent {
+				t.Errorf("wrong deletion target: %s", r.URL)
+			}
+			fmt.Fprint(w, `{"archive_deleted":true,"cache_cleanup":"pending"}`)
+		default:
+			http.NotFound(w, r)
+		}
+	})}
+	listSession := session
+	listSession.Dataset = compact
+	item := Item{ID: session.ID, Dataset: compact, Kind: "会话", Session: &listSession}
+	s.Items, s.Loaded = []Item{item}, true
+	a.selectItem(s, item)
+	drainReading(t, updates, func() bool { return !s.Reading })
+	if s.Selected == nil || s.Selected.Dataset != canonical || s.SourcePage == nil {
+		t.Fatalf("history did not return the canonical dataset: selected=%+v error=%q", s.Selected, s.Error)
+	}
+
+	tester := ui.NewTester(a.projectReading, 1200, 820)
+	tester.Advance(time.Second)
+	clickProjectUI(t, tester, "提炼这条问答")
+	drainReading(t, updates, func() bool { return !s.Reading })
+	if extractCalls.Load() != 1 || s.SourcePage.QAs[0].ManualExtractState != "queued" {
+		t.Fatalf("extraction did not submit: calls=%d error=%q", extractCalls.Load(), s.Error)
+	}
+	tester.Frame()
+	clickProjectUI(t, tester, "清除原文")
+	tester.Frame()
+	clickProjectUI(t, tester, "确认清除会话原文")
+	drainReading(t, updates, func() bool { return !a.projectUI.DeleteBusy })
+	if deleteCalls.Load() != 1 || a.projectUI.ArchiveCleanup != "pending" {
+		t.Fatalf("clear did not submit: calls=%d error=%q", deleteCalls.Load(), a.projectUI.DeleteError)
+	}
+}
+
 func TestSourceHistoryStartsAtFirstPageAndReturnsToKnowledge(t *testing.T) {
 	// A retained scroll offset requires the same, genuinely scrollable source body.
 	originalBody := strings.Repeat("Original knowledge body with enough saved content to scroll.\n\n", 40)

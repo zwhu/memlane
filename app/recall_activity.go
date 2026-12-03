@@ -49,8 +49,8 @@ func qaMatchesRawRecall(recall *rawRecallContext, q QA) bool {
 	if recall == nil || recall.UnavailableOnly {
 		return false
 	}
-	if len(recall.ArchiveIDs) > 0 && q.ArchiveID != "" {
-		return recall.ArchiveIDs[q.ArchiveID]
+	if archiveID := strings.TrimSpace(q.ArchiveID); archiveID != "" {
+		return recall.ArchiveIDs[archiveID]
 	}
 	return q.ID != "" && recall.MessageIDs[q.ID]
 }
@@ -81,12 +81,16 @@ func (a *App) advanceRawRecallSessionIfNeeded(s *pane) {
 	recall.RevealMessage = false
 }
 
-func withdrawRawRecallSession(s *pane) {
-	s.RawRecall.RevealMessage = false
-	s.RawRecall.UnavailableOnly = true
+func withdrawRawRecallBody(s *pane) {
 	s.Selected, s.SourcePage = nil, nil
-	s.RevealItem = ""
 	s.SessionTools, s.SessionSubagents = false, false
+	s.RawRecall.RevealMessage = false
+}
+
+func withdrawRawRecallSession(s *pane) {
+	withdrawRawRecallBody(s)
+	s.RawRecall.UnavailableOnly = true
+	s.RevealItem = ""
 }
 
 func (c ProjectControlClient) recallEvents(ctx context.Context, limit int) ([]RecallEvent, bool, error) {
@@ -253,12 +257,16 @@ func (a *App) openRawRecallSession(s *pane, index int) {
 		a.selectReadingItem(s, target, false)
 		return
 	}
-	target := Item{ID: primary.SessionID, Dataset: recall.Dataset, Kind: "会话", Title: "会话",
-		Session: &Session{ID: primary.SessionID, Dataset: recall.Dataset, User: primary.UserID,
-			Agent: primary.AgentID, ArchiveBacked: primary.ArchiveBacked}}
+	target := rawRecallSessionItem(recall)
 	s.Items = append([]Item{target}, s.Items...)
 	s.RevealItem = target.Key()
 	a.selectReadingItem(s, target, false)
+}
+
+func rawRecallSessionItem(recall *rawRecallContext) Item {
+	return Item{ID: recall.SessionID, Dataset: recall.Dataset, Kind: "会话", Title: "会话",
+		Session: &Session{ID: recall.SessionID, Dataset: recall.Dataset, User: recall.UserID,
+			Agent: recall.AgentID, ArchiveBacked: recall.ArchiveBacked}}
 }
 
 func rawRecallReadTarget(recall *rawRecallContext, row Item) Item {

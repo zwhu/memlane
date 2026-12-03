@@ -353,12 +353,11 @@ func enrichRecallHits(ctx context.Context, db sqlRead, events []overviewRecall) 
 			COALESCE(CASE WHEN json_valid(m.payload_json) THEN COALESCE(
 				CASE WHEN json_type(m.payload_json,'$.content.qa_id')='text' THEN NULLIF(json_extract(m.payload_json,'$.content.qa_id'), '') END,
 				CASE WHEN json_type(m.payload_json,'$.qa_id')='text' THEN NULLIF(json_extract(m.payload_json,'$.qa_id'), '') END) END, m.entry_id),
-			c.user_id, COALESCE(NULLIF(c.agent_id,''), m.agent_id), '', 0,
+			c.user_id, COALESCE(NULLIF(m.agent_id,''), c.agent_id), '', 0,
 			(c.user_id=m.user_id), (c.agent_id=m.agent_id), m.updated_at, m.message_row_id
 		FROM qa m JOIN conversation c ON c.record_kind='session'
 			AND memlane_catalog_identity(c.dataset_id)=m.identity AND c.session_id=m.session_id
 			AND c.user_id<>'' AND (m.user_id='' OR c.user_id=m.user_id)
-			AND (m.agent_id='' OR c.agent_id='' OR c.agent_id=m.agent_id)
 		WHERE m.archive_state='' AND NOT EXISTS (
 			SELECT 1 FROM capture_messages d
 			WHERE d.dataset_id IN (SELECT dataset_id FROM identities WHERE identity=m.identity)

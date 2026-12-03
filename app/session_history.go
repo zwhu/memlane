@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -179,7 +180,7 @@ func (c Client) readSessionHistory(ctx context.Context, item Item) (Item, *Sessi
 func (a *App) extractRawSessionQA(s *pane, item Item, archiveID string) {
 	p, project := a.current()
 	control, configured := a.accessClient()
-	if !project || !configured || p.Dataset != item.Dataset || p.ID == "" ||
+	if !project || !configured || !api.SameDataset(p.Dataset, item.Dataset) || p.ID == "" ||
 		item.Session == nil || !item.Session.ArchiveBacked || s.SourcePage == nil || s.Reading {
 		return
 	}
@@ -327,7 +328,16 @@ func (a *App) readSessionBatch(s *pane, qa, trace int, appendRows bool) {
 			recalledSession := sessionMatchesRawRecall(s.RawRecall, &item)
 			if err != nil {
 				if recalledSession {
-					s.RawRecall.RevealMessage = false
+					if status, ok := httpStatusCode(err); ok && status == http.StatusNotFound {
+						a.unavailableReadingItem(item)
+						withdrawRawRecallSession(s)
+						return
+					}
+					if appendRows {
+						s.RawRecall.RevealMessage = false
+					} else {
+						withdrawRawRecallBody(s)
+					}
 				}
 				s.Error = "会话读取失败，请重新读取：" + err.Error()
 				if readingUnavailable(err) {

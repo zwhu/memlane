@@ -1984,6 +1984,35 @@ func TestOverviewAndRecallEventsClassifyRawQAHits(t *testing.T) {
 	}
 }
 
+func TestRecallNonArchivedQAKeepsCapturingUserAndAgent(t *testing.T) {
+	s, store, _ := testServer(t, nil)
+	ctx := t.Context()
+	for _, user := range []string{"u1", "u2"} {
+		must(t, store.UpsertCatalogSession(ctx, domain.CatalogSession{
+			DatasetID: "ds", SessionID: "shared", UserID: user, AgentID: "agent-2",
+		}))
+	}
+	_, err := store.DB().ExecContext(ctx, `INSERT INTO conversation
+		(id,dataset_id,entry_id,session_id,message_id,user_id,agent_id,kind,archive_state,payload_json)
+		VALUES ('turn-1','ds','turn-1','shared','host-1','u1','agent-1','capture_qa','','{"qa_id":"qa-1"}'),
+		       ('turn-2','ds','turn-2','shared','host-2','u2','agent-2','capture_qa','','{"qa_id":"qa-2"}')`)
+	must(t, err)
+	_, err = store.RecordRecallEvent(ctx, domain.RecallEventInput{
+		AgentID: "agent-1", EventID: "shared-session-recall", Channel: "automatic",
+		Hits: []domain.RecallHit{{DatasetID: "ds", DocumentID: "rawqa:turn-1"}},
+	})
+	must(t, err)
+
+	page := decodeResponse[struct {
+		Items []overviewRecall `json:"items"`
+	}](t, manage(t, s, http.MethodGet, "/v1/knowledge/recall-events", "", http.StatusOK))
+	want := overviewRecallHit{DatasetID: "ds", DocumentID: "rawqa:turn-1", Kind: "qa",
+		SessionID: "shared", MessageID: "qa-1", UserID: "u1", AgentID: "agent-1"}
+	if len(page.Items) != 1 || !reflect.DeepEqual(page.Items[0].Hits, []overviewRecallHit{want}) {
+		t.Fatalf("recall lost the first user's readable session: %+v, want %+v", page.Items, want)
+	}
+}
+
 func TestKnowledgeRecallFilterMatchesDatasetAndDocumentUUIDSpellings(t *testing.T) {
 	s, store, _ := testServer(t, nil)
 	ctx := t.Context()

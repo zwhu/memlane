@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"net/http"
 	"time"
 
 	"github.com/zwhu/memlane/app/api"
@@ -20,6 +21,10 @@ func (a *App) selectItem(s *pane, i Item) {
 }
 
 func (a *App) selectReadingItem(s *pane, i Item, human bool) {
+	if human && s.RawRecall != nil {
+		s.RawRecall.RevealMessage = false
+		s.RawRecall.AutoAdvancePages = 0
+	}
 	if human && a.page == "知识" && a.kind == "知识" {
 		s.Knowledge.Detail = true
 	}
@@ -97,7 +102,12 @@ func (a *App) selectReadingItem(s *pane, i Item, human bool) {
 			recalledSession := sessionMatchesRawRecall(s.RawRecall, &i)
 			if err != nil {
 				if recalledSession {
-					withdrawRawRecallSession(s)
+					if status, ok := httpStatusCode(err); ok && status == http.StatusNotFound {
+						a.unavailableReadingItem(i)
+						withdrawRawRecallSession(s)
+						return
+					}
+					withdrawRawRecallBody(s)
 				}
 				if i.Session != nil && !readingAuthDenied(err) {
 					s.Error = "原文暂时无法读取：" + err.Error()

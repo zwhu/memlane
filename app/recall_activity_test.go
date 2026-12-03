@@ -271,32 +271,53 @@ func TestRawRecallCyclesDistinctSessions(t *testing.T) {
 }
 
 func TestRawRecallRefreshWithdrawsErasedSession(t *testing.T) {
-	for _, status := range []int{http.StatusOK, http.StatusNotFound, http.StatusServiceUnavailable} {
-		t.Run(strconv.Itoa(status), func(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		historyStatus int
+		listFails     bool
+		directHistory bool
+		unavailable   bool
+	}{
+		{name: "history unavailable", historyStatus: http.StatusOK, unavailable: true},
+		{name: "history 404", historyStatus: http.StatusNotFound, unavailable: true},
+		{name: "history 503 then off-page retry", historyStatus: http.StatusServiceUnavailable},
+		{name: "direct history refresh 503 then retry", historyStatus: http.StatusServiceUnavailable, directHistory: true},
+		{name: "list 503 then listed retry", listFails: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			const base = "http://127.0.0.1:61255"
 			a, updates := p1TestApp(t, base, base, p1TestTokenFile(t))
 			session := Session{ID: "erased", Dataset: "ds-1", User: "user", Agent: "agent", ArchiveBacked: true}
-			var erased atomic.Bool
+			var phase atomic.Int32
 			var historyCalls atomic.Int32
 			a.Client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/api/raw-records":
+					if phase.Load() == 1 && tc.listFails {
+						http.Error(w, "list temporarily unavailable", http.StatusServiceUnavailable)
+						return
+					}
 					page := api.RawRecordsPage{}
-					if !erased.Load() {
+					if phase.Load() == 0 || tc.listFails {
 						page.Items = []api.RawItem{{Kind: "session", DatasetID: session.Dataset, SessionID: session.ID,
 							UserID: session.User, AgentID: session.Agent, ArchiveBacked: true}}
 					}
 					_ = json.NewEncoder(w).Encode(page)
 				case "/v1/raw-records/session-history":
 					historyCalls.Add(1)
-					page := SessionHistoryPage{SessionDetail: SessionDetail{Session: session}, Paging: true, Limit: 20}
-					if !erased.Load() {
+					q := r.URL.Query()
+					if q.Get("dataset_id") != session.Dataset || q.Get("session_id") != session.ID ||
+						q.Get("user_id") != session.User || q.Get("agent_id") != session.Agent {
+						t.Errorf("history request lost recalled identity: %s", r.URL)
+					}
+					page := SessionHistoryPage{SessionDetail: SessionDetail{Session: session, Label: "归档会话"}, Paging: true, Limit: 20}
+					if phase.Load() != 1 {
 						page.Count = 1
 						page.QAs = []QA{{ID: "turn", ArchiveID: "42", Question: "原本可读的旧问题", Answer: "原本可读的旧回答"}}
-					} else if status == http.StatusOK {
+					} else if tc.historyStatus == http.StatusOK {
 						page.HistoryAvailable = boolPtr(false)
 					} else {
-						http.Error(w, "history gone", status)
+						http.Error(w, "history read failed", tc.historyStatus)
 						return
 					}
 					_ = json.NewEncoder(w).Encode(page)
@@ -316,15 +337,51 @@ func TestRawRecallRefreshWithdrawsErasedSession(t *testing.T) {
 			if !tester.HasText("原本可读的旧问题") {
 				t.Fatal("setup did not render recalled QA")
 			}
-			erased.Store(true)
-			a.load(s)
+			s.RawRecall.RevealMessage = true
+			phase.Store(1)
+			if tc.directHistory {
+				a.loadSessionPage(s, 0, 0)
+			} else {
+				a.load(s)
+			}
 			drainReading(t, updates, func() bool { return !s.Loading && !s.Reading })
 			tester.Frame()
-			if historyCalls.Load() != 2 || s.Selected != nil || s.SourcePage != nil || len(s.Items) != 0 ||
-				s.RawRecall == nil || s.RawRecall.RevealMessage || !s.RawRecall.UnavailableOnly ||
-				tester.HasText("原本可读的旧问题") || !tester.HasText("本次召回的原始问答已清除或暂不可用") {
+			wantCalls := int32(2)
+			if tc.listFails {
+				wantCalls = 1
+			}
+			if historyCalls.Load() != wantCalls || s.Selected != nil || s.SourcePage != nil ||
+				s.RawRecall == nil || s.RawRecall.RevealMessage || s.RawRecall.UnavailableOnly != tc.unavailable ||
+				tester.HasText("原本可读的旧问题") || tester.HasText("原本可读的旧回答") || tester.HasText("复制正文") {
 				t.Fatalf("refresh retained erased history: calls=%d selected=%+v items=%+v texts=%v",
 					historyCalls.Load(), s.Selected, s.Items, tester.Texts())
+			}
+			phase.Store(2)
+			if tc.unavailable {
+				if len(s.Items) != 0 || s.RevealItem != "" || tester.HasText("重试读取") ||
+					!tester.HasText("本次召回的原始问答已清除或暂不可用") {
+					t.Fatalf("confirmed removal did not withdraw the recalled row: %v", tester.Texts())
+				}
+				a.load(s)
+				drainReading(t, updates, func() bool { return !s.Loading && !s.Reading })
+				if historyCalls.Load() != wantCalls || s.Selected != nil || !s.RawRecall.UnavailableOnly {
+					t.Fatal("refresh reopened a confirmed unavailable recall")
+				}
+				return
+			}
+			recall := s.RawRecall
+			if s.Error == "" || !tester.HasText("重试读取") || recall.SessionID != session.ID || recall.UserID != session.User ||
+				recall.AgentID != session.Agent || !recall.ArchiveBacked || !recall.ArchiveIDs["42"] || len(recall.Sessions) != 1 {
+				t.Fatalf("transient failure lost the retry or recall target: error=%q recall=%+v", s.Error, recall)
+			}
+			clickProjectUI(t, tester, "重试读取")
+			drainReading(t, updates, func() bool { return !s.Loading && !s.Reading })
+			tester.Frame()
+			if historyCalls.Load() != wantCalls+1 || s.Selected == nil || s.SourcePage == nil ||
+				s.Error != "" || recall.UnavailableOnly || recall.RevealMessage ||
+				!strings.Contains(sessionCopyBody(s, *s.Selected), "原本可读的旧回答") {
+				t.Fatalf("retry did not recover recalled history: calls=%d selected=%+v error=%q",
+					historyCalls.Load(), s.Selected, s.Error)
 			}
 		})
 	}
@@ -382,6 +439,78 @@ func TestRawRecallKeepsDistinctSubjectsAndParentBinding(t *testing.T) {
 	assertParent()
 	if s.Selected.Title != "listed parent" {
 		t.Fatal("V2 return did not use the matching listed parent")
+	}
+}
+
+func TestNonArchivedSubagentReturnsToParent(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		listed    bool
+		archived  bool
+		preferred bool
+	}{
+		{name: "listed cross-user parent", listed: true},
+		{name: "listed cross-user archive", listed: true, archived: true},
+		{name: "prefer child's user when listed", listed: true, preferred: true},
+		{name: "off-page cross-user parent"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const base = "http://127.0.0.1:61255"
+			a, updates := p1TestApp(t, base, base, p1TestTokenFile(t))
+			a.page, a.kind = "知识", "原始记录"
+			s := a.state()
+			child := Session{ID: "child", Dataset: "ds-1", User: "child-user", Agent: "child-agent",
+				IsSubagent: true, ParentSessionID: "parent"}
+			s.Selected = &Item{ID: child.ID, Dataset: child.Dataset, Kind: "会话", Session: &child}
+			parent := Session{ID: "parent", Dataset: child.Dataset, User: "parent-user", Agent: "parent-agent", ArchiveBacked: tc.archived}
+			listItem := func(sess Session) Item {
+				return Item{ID: sess.ID, Dataset: sess.Dataset, Kind: "会话", Session: &sess}
+			}
+			if tc.listed {
+				s.Items = []Item{listItem(parent)}
+			}
+			if tc.preferred {
+				parent.User = child.User
+				s.Items = append(s.Items, listItem(parent))
+			}
+			wantUser, wantAgent := "", ""
+			if tc.listed {
+				wantUser = parent.User
+			}
+			if tc.archived {
+				wantAgent = parent.Agent
+			}
+			a.Client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
+				q := r.URL.Query()
+				if r.URL.Path != "/v1/raw-records/session-history" || q.Get("session_id") != parent.ID ||
+					q.Get("user_id") != wantUser || q.Get("agent_id") != wantAgent {
+					t.Errorf("wrong parent history request: %s", r.URL)
+				}
+				_ = json.NewEncoder(w).Encode(SessionHistoryPage{SessionDetail: SessionDetail{Session: parent}, Paging: true, Limit: 20})
+			})}
+			a.returnToParentSession(s)
+			if s.Selected == nil || s.Selected.Session == nil || s.Selected.Session.ArchiveBacked != tc.archived ||
+				(tc.listed && s.Selected.Session.Agent != parent.Agent) || (!tc.listed && s.Selected.Session.Agent != "") {
+				t.Fatalf("parent selection lost or inherited the wrong subject: %+v", s.Selected)
+			}
+			drainReading(t, updates, func() bool { return !s.Reading })
+			if s.Error != "" || s.SourcePage == nil || s.SourcePage.Session != parent {
+				t.Fatalf("parent history did not resolve: page=%+v error=%q", s.SourcePage, s.Error)
+			}
+		})
+	}
+}
+
+func TestRawRecallDoesNotHighlightArchivedRowByLegacyMessageID(t *testing.T) {
+	recall := &rawRecallContext{ArchiveIDs: map[string]bool{}, MessageIDs: map[string]bool{"m1": true}}
+	legacy := QA{ID: "m1"}
+	archived := QA{ID: "m1", ArchiveID: "42"}
+	if qaMatchesRawRecall(recall, archived) || !qaMatchesRawRecall(recall, legacy) {
+		t.Fatal("cached legacy recall matched the wrong history row")
+	}
+	recall.ArchiveIDs["42"] = true
+	if !qaMatchesRawRecall(recall, archived) {
+		t.Fatal("archive identity did not match its history row")
 	}
 }
 
@@ -481,5 +610,63 @@ func TestRawRecallAutoAdvancesContiguousHistory(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestManualSessionSwitchStopsRawRecallAutoAdvance(t *testing.T) {
+	const base = "http://127.0.0.1:61255"
+	a, updates := p1TestApp(t, base, base, p1TestTokenFile(t))
+	session := Session{ID: "paged", Dataset: "ds-1", User: "user", Agent: "agent", ArchiveBacked: true}
+	other := Session{ID: "other", Dataset: session.Dataset}
+	var firstPageCalls, laterPageCalls atomic.Int32
+	a.Client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/raw-records":
+			_ = json.NewEncoder(w).Encode(api.RawRecordsPage{})
+		case "/v1/raw-records/session-history":
+			q := r.URL.Query()
+			page := SessionHistoryPage{Paging: true, Limit: 20}
+			if q.Get("session_id") == other.ID {
+				page.Session = other
+			} else if q.Get("qa_offset") != "0" {
+				if laterPageCalls.Add(1) > 1 {
+					t.Error("manual return started another auto-advance")
+					http.Error(w, "unexpected page", http.StatusInternalServerError)
+					return
+				}
+				<-r.Context().Done()
+				return
+			} else {
+				firstPageCalls.Add(1)
+				page.Session, page.Count, page.QAMore = session, 25, true
+				for turn := 1; turn <= 20; turn++ {
+					page.QAs = append(page.QAs, QA{ArchiveID: strconv.Itoa(turn), Question: fmt.Sprintf("问答 %d", turn), Answer: "本轮回答"})
+				}
+			}
+			_ = json.NewEncoder(w).Encode(page)
+		default:
+			http.NotFound(w, r)
+		}
+	})}
+	a.openRecalledQA(RecallEvent{Hits: []RecallHit{{Dataset: session.Dataset, Kind: "qa", SessionID: session.ID,
+		UserID: session.User, AgentID: session.Agent, ArchiveID: "25"}}}, session.Dataset)
+	s := a.state()
+	drainReading(t, updates, func() bool { return !s.Loading && s.RawRecall.AutoAdvancePages == 1 })
+	if !s.Reading || !s.RawRecall.RevealMessage || s.Selected == nil {
+		t.Fatal("setup did not auto-advance toward turn 25")
+	}
+	original := *s.Selected
+	a.selectItem(s, Item{ID: other.ID, Dataset: other.Dataset, Kind: "会话", Session: &other})
+	drainReading(t, updates, func() bool { return !s.Reading })
+	if s.Selected == nil || s.Selected.ID != other.ID || s.RawRecall.RevealMessage || s.RawRecall.AutoAdvancePages != 0 {
+		t.Fatalf("manual switch retained the recall scroll: %+v", s.RawRecall)
+	}
+	a.selectItem(s, original)
+	drainReading(t, updates, func() bool { return !s.Reading || s.RawRecall.AutoAdvancePages != 0 })
+	if s.Reading || s.Error != "" || s.Selected == nil || s.Selected.ID != session.ID ||
+		s.SourcePage == nil || len(s.SourcePage.QAs) != 20 || !s.SourcePage.QAMore ||
+		firstPageCalls.Load() != 2 || laterPageCalls.Load() > 1 || s.RawRecall.RevealMessage || s.RawRecall.AutoAdvancePages != 0 {
+		t.Fatalf("manual return did not stop at page one: first=%d later=%d recall=%+v",
+			firstPageCalls.Load(), laterPageCalls.Load(), s.RawRecall)
 	}
 }

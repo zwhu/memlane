@@ -8,6 +8,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
+	"github.com/zwhu/memlane/app/api"
 	"github.com/zwhu/memlane/app/reading"
 	"github.com/zwhu/memlane/app/settings"
 )
@@ -289,7 +290,7 @@ func (a *App) deleteProjectKnowledge(s *pane, target Item) {
 func (a *App) deleteProjectRawSession(s *pane, target Item) {
 	project, isProject := a.current()
 	control, hasControl := a.accessClient()
-	if !isProject || !hasControl || project.ID == "" || project.Dataset != target.Dataset ||
+	if !isProject || !hasControl || project.ID == "" || !api.SameDataset(project.Dataset, target.Dataset) ||
 		target.Session == nil || !target.Session.ArchiveBacked || a.projectUI.DeleteBusy || !a.syncReadingIdentity() {
 		return
 	}
@@ -377,7 +378,7 @@ func (a *App) projectDetailHeader(c *ui.Context, s *pane, i *Item, paged bool) {
 				a.projectUI.DeleteError = ""
 			}).Label("删除记忆").Disabled(a.projectUI.DeleteBusy)
 		}
-		if p, ok := a.current(); ok && p.Dataset == i.Dataset && p.ID != "" &&
+		if p, ok := a.current(); ok && api.SameDataset(p.Dataset, i.Dataset) && p.ID != "" &&
 			i.Session != nil && i.Session.ArchiveBacked && a.Config.ProjectControl != nil && i.ReadingState != "unavailable" {
 			v4DangerOutlineButton(c, "清除原文", true, func() {
 				itemCopy := *i

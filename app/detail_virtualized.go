@@ -6,6 +6,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
+	"github.com/zwhu/memlane/app/api"
 	kitui "github.com/zwhu/memlane/kit/ui"
 )
 
@@ -371,7 +372,7 @@ func (a *App) renderDetailRow(c *ui.Context, s *pane, i Item, r detailRow, mdOpt
 			if r.last && r.messageID != "" {
 				switch r.manualExtractState {
 				case "available":
-					if p, ok := a.current(); ok && p.Dataset == i.Dataset && a.Config.ProjectControl != nil {
+					if p, ok := a.current(); ok && api.SameDataset(p.Dataset, i.Dataset) && a.Config.ProjectControl != nil {
 						projectLink(c, "提炼这条问答", func() { a.extractRawSessionQA(s, i, r.messageID) }).Disabled(s.Reading)
 					}
 				case "queued":

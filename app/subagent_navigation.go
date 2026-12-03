@@ -112,26 +112,42 @@ func (a *App) returnToParentSession(s *pane) {
 	if rows == nil {
 		rows = s.Items
 	}
-	for _, item := range rows {
-		if item.Session != nil && item.ID == parentID && api.SameDataset(s.Selected.Dataset, item.Dataset) &&
-			(cur.User == "" || item.Session.User == cur.User) &&
-			(!cur.ArchiveBacked || cur.Agent == "" || item.Session.Agent == cur.Agent) {
-			s.RevealItem = item.Key()
-			a.selectItem(s, item)
-			s.History = history
-			s.SourceReturn = ret
-			return
+	var parent *Item
+	matches := 0
+	for i := range rows {
+		item := &rows[i]
+		if item.Session == nil || item.ID != parentID || !api.SameDataset(s.Selected.Dataset, item.Dataset) {
+			continue
+		}
+		if cur.ArchiveBacked {
+			if (cur.User == "" || item.Session.User == cur.User) && (cur.Agent == "" || item.Session.Agent == cur.Agent) {
+				parent = item
+				break
+			}
+			continue
+		}
+		if item.Session.User == cur.User {
+			parent = item
+			break
+		}
+		matches++
+		if matches == 1 {
+			parent = item
+		} else {
+			parent = nil
 		}
 	}
-	stub := Item{
-		ID:      parentID,
-		Dataset: s.Selected.Dataset,
-		Kind:    "会话",
-		Title:   parentID,
-		Session: &Session{ID: parentID, Dataset: s.Selected.Dataset,
-			User: cur.User, Agent: cur.Agent, ArchiveBacked: cur.ArchiveBacked},
+	if parent == nil {
+		dataset := s.Selected.Dataset
+		session := &Session{ID: parentID, Dataset: dataset}
+		if cur.ArchiveBacked {
+			session.User, session.Agent, session.ArchiveBacked = cur.User, cur.Agent, true
+		}
+		parent = &Item{ID: parentID, Dataset: dataset, Kind: "会话", Title: parentID, Session: session}
+	} else {
+		s.RevealItem = parent.Key()
 	}
-	a.selectItem(s, stub)
+	a.selectItem(s, *parent)
 	s.History = history
 	s.SourceReturn = ret
 }
