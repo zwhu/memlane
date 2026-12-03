@@ -87,7 +87,7 @@ func upsertEntitiesAndEdgesTx(ctx context.Context, tx *sql.Tx, ds, documentID, h
 		if err != nil {
 			return err
 		}
-		if markDirty && !isStaticCodeEdgeRel(edge.Relationship) {
+		if markDirty && !isStaticCodeEntityType(entities[edge.Source].Type) && !isStaticCodeEntityType(entities[edge.Target].Type) {
 			edgeIDs = append(edgeIDs, id)
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO edge_sources(dataset_id,edge_id,document_id,content_hash) VALUES(?,?,?,?)`, ds, id, documentID, hash); err != nil {
@@ -386,7 +386,7 @@ func graphEntitySeedsSQL(matched, limit string, excludeCode bool, docFilter stri
 	}
 	edgeSource := "d.lifecycle_state='active'"
 	if excludeCode {
-		edgeSource = activeNonCodeGraphSource + " AND g.rel<>'defines'"
+		edgeSource = activeNonCodeGraphSource + " AND NOT " + staticCodeEdgeEndpointsSQL
 	}
 	const incidentEdge = ` WHERE g.dataset_id=?2 AND `
 	standalone := "s.entity_id IS NOT NULL"
@@ -752,7 +752,7 @@ func graphSearchWithPreferred(ctx context.Context, tx *sql.Tx, ds string, seeds 
 	}
 	var codeFilter string
 	if excludeCode {
-		codeFilter = " AND g.rel<>'defines'"
+		codeFilter = " AND NOT " + staticCodeEdgeEndpointsSQL
 	}
 	var sourceFilter string
 	if docFilter, docArgs := graphDocumentFilter(filter); docFilter != "" {

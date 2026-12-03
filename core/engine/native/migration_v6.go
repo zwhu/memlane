@@ -83,7 +83,7 @@ INSERT INTO datasets_new (
     conflict_last_error, conflict_next_retry_at, conflict_updated_at
 )
 SELECT
-    id, name, kind, protected, created_at,
+    id, name, CASE WHEN kind='code' THEN 'project' ELSE kind END, protected, created_at,
     conflict_last_reviewed_seq, conflict_dirty, conflict_failed_entity_ids_json,
     conflict_last_error, conflict_next_retry_at, conflict_updated_at
 FROM datasets;

@@ -4,16 +4,30 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 )
 
 // migrateV3ToV4 retires all static code graph derived data (code datasets,
-// code documents/chunks, CodeFile/Symbol entities, defines edges, code_index
+// code documents/chunks, CodeFile/Symbol entities and their edges, code_index
 // scan runs, and their FTS/vec index entries) while preserving all ordinary
 // project/common/profile datasets, raw_entries, memories, and non-code graph
 // entities and edges.
 func migrateV3ToV4(ctx context.Context, tx *sql.Tx) error {
 	if err := retireCodeChunksTx(ctx, tx); err != nil {
 		return fmt.Errorf("retire code chunks: %w", err)
+	}
+	// Classify edges before removing their source records.
+	if _, err := tx.ExecContext(ctx, `CREATE TEMP TABLE retiring_code_edges AS
+	SELECT g.dataset_id, g.id FROM edges g
+	WHERE `+staticCodeEdgeEndpointsSQL+`
+	   OR (
+	       (EXISTS (SELECT 1 FROM datasets ds WHERE ds.id=g.dataset_id AND ds.kind='code')
+	        OR EXISTS (SELECT 1 FROM edge_sources s JOIN documents d ON d.dataset_id=s.dataset_id AND d.id=s.document_id
+	                   WHERE s.dataset_id=g.dataset_id AND s.edge_id=g.id AND d.kind='code'))
+	       AND NOT EXISTS (SELECT 1 FROM edge_sources s JOIN documents d ON d.dataset_id=s.dataset_id AND d.id=s.document_id
+	                       WHERE s.dataset_id=g.dataset_id AND s.edge_id=g.id AND d.kind<>'code')
+	   )`); err != nil {
+		return fmt.Errorf("classify retiring code edges: %w", err)
 	}
 	if err := retireCodeGraphVectorsTx(ctx, tx); err != nil {
 		return fmt.Errorf("retire code graph vectors: %w", err)
@@ -35,8 +49,7 @@ func retireCodeChunksTx(ctx context.Context, tx *sql.Tx) error {
 	rows, err := tx.QueryContext(ctx, `SELECT id, exact_tokens, fts_tokens, title, heading_path
 FROM chunks
 WHERE kind = 'code'
-   OR dataset_id IN (SELECT id FROM datasets WHERE kind = 'code')
-   OR document_id IN (SELECT id FROM documents WHERE kind = 'code')`)
+   OR (dataset_id, document_id) IN (SELECT dataset_id, id FROM documents WHERE kind = 'code')`)
 	if err != nil {
 		return err
 	}
@@ -86,27 +99,11 @@ func retireCodeGraphVectorsTx(ctx context.Context, tx *sql.Tx) error {
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT id, exact_tokens, fts_tokens
 FROM graph_vectors
-WHERE dataset_id IN (SELECT id FROM datasets WHERE kind = 'code')
-   OR (target_kind = 'entity' AND target_id IN (
-       SELECT id FROM entities
-       WHERE entity_type IN ('CodeFile', 'Symbol')
-          OR dataset_id IN (SELECT id FROM datasets WHERE kind = 'code')
-   ))
-   OR (target_kind = 'edge' AND target_id IN (
-       SELECT id FROM edges
-       WHERE rel = 'defines'
-          OR dataset_id IN (SELECT id FROM datasets WHERE kind = 'code')
-          OR src_id IN (
-              SELECT id FROM entities
-              WHERE entity_type IN ('CodeFile', 'Symbol')
-                 OR dataset_id IN (SELECT id FROM datasets WHERE kind = 'code')
-          )
-          OR dst_id IN (
-              SELECT id FROM entities
-              WHERE entity_type IN ('CodeFile', 'Symbol')
-                 OR dataset_id IN (SELECT id FROM datasets WHERE kind = 'code')
-          )
-   ))`)
+WHERE (target_kind = 'entity' AND EXISTS (
+    SELECT 1 FROM entities e WHERE e.dataset_id=graph_vectors.dataset_id AND e.id=graph_vectors.target_id
+      AND e.entity_type IN ('CodeFile', 'Symbol')
+))
+   OR (target_kind = 'edge' AND (dataset_id, target_id) IN (SELECT dataset_id, id FROM retiring_code_edges))`)
 	if err != nil {
 		return err
 	}
@@ -147,67 +144,55 @@ WHERE dataset_id IN (SELECT id FROM datasets WHERE kind = 'code')
 func retireCodeGraphAndDocsTx(ctx context.Context, tx *sql.Tx) error {
 	stmts := []string{
 		`DELETE FROM edge_sources
-WHERE document_id IN (
-    SELECT id FROM documents
-    WHERE kind = 'code' OR dataset_id IN (SELECT id FROM datasets WHERE kind = 'code')
-)
-   OR edge_id IN (
-    SELECT id FROM edges
-    WHERE rel = 'defines'
-       OR dataset_id IN (SELECT id FROM datasets WHERE kind = 'code')
-       OR src_id IN (SELECT id FROM entities WHERE entity_type IN ('CodeFile', 'Symbol') OR dataset_id IN (SELECT id FROM datasets WHERE kind = 'code'))
-       OR dst_id IN (SELECT id FROM entities WHERE entity_type IN ('CodeFile', 'Symbol') OR dataset_id IN (SELECT id FROM datasets WHERE kind = 'code'))
-)`,
-		`UPDATE edges SET superseded_by = NULL
-WHERE superseded_by IN (
-    SELECT id FROM edges
-    WHERE rel = 'defines'
-       OR dataset_id IN (SELECT id FROM datasets WHERE kind = 'code')
-       OR src_id IN (SELECT id FROM entities WHERE entity_type IN ('CodeFile', 'Symbol') OR dataset_id IN (SELECT id FROM datasets WHERE kind = 'code'))
-       OR dst_id IN (SELECT id FROM entities WHERE entity_type IN ('CodeFile', 'Symbol') OR dataset_id IN (SELECT id FROM datasets WHERE kind = 'code'))
-)
-   OR id IN (
-    SELECT id FROM edges
-    WHERE rel = 'defines'
-       OR dataset_id IN (SELECT id FROM datasets WHERE kind = 'code')
-       OR src_id IN (SELECT id FROM entities WHERE entity_type IN ('CodeFile', 'Symbol') OR dataset_id IN (SELECT id FROM datasets WHERE kind = 'code'))
-       OR dst_id IN (SELECT id FROM entities WHERE entity_type IN ('CodeFile', 'Symbol') OR dataset_id IN (SELECT id FROM datasets WHERE kind = 'code'))
-)`,
-		`DELETE FROM edges
-WHERE rel = 'defines'
-   OR dataset_id IN (SELECT id FROM datasets WHERE kind = 'code')
-   OR src_id IN (SELECT id FROM entities WHERE entity_type IN ('CodeFile', 'Symbol') OR dataset_id IN (SELECT id FROM datasets WHERE kind = 'code'))
-   OR dst_id IN (SELECT id FROM entities WHERE entity_type IN ('CodeFile', 'Symbol') OR dataset_id IN (SELECT id FROM datasets WHERE kind = 'code'))`,
+	WHERE (dataset_id, document_id) IN (SELECT dataset_id, id FROM documents WHERE kind='code')
+	   OR (dataset_id, edge_id) IN (SELECT dataset_id, id FROM retiring_code_edges)`,
+		`UPDATE edges SET superseded_by=NULL
+	WHERE (dataset_id, superseded_by) IN (SELECT dataset_id, id FROM retiring_code_edges)`,
+		`DELETE FROM edges WHERE (dataset_id, id) IN (SELECT dataset_id, id FROM retiring_code_edges)`,
+		`DROP TABLE retiring_code_edges`,
 		`DELETE FROM entity_aliases
-WHERE entity_id IN (
-    SELECT id FROM entities
-    WHERE entity_type IN ('CodeFile', 'Symbol')
-       OR dataset_id IN (SELECT id FROM datasets WHERE kind = 'code')
-)`,
-		`DELETE FROM entities
-WHERE entity_type IN ('CodeFile', 'Symbol')
-   OR dataset_id IN (SELECT id FROM datasets WHERE kind = 'code')`,
-		`UPDATE documents SET superseded_by_doc = NULL
-WHERE superseded_by_doc IN (
-    SELECT id FROM documents
-    WHERE kind = 'code' OR dataset_id IN (SELECT id FROM datasets WHERE kind = 'code')
-)
-   OR kind = 'code'
-   OR dataset_id IN (SELECT id FROM datasets WHERE kind = 'code')`,
-		`DELETE FROM documents
-WHERE kind = 'code'
-   OR dataset_id IN (SELECT id FROM datasets WHERE kind = 'code')`,
-		`DELETE FROM file_scan_runs
-WHERE scan_kind = 'code_index'
-   OR dataset_id IN (SELECT id FROM datasets WHERE kind = 'code')`,
-		`DELETE FROM project_content_roots
-WHERE dataset_id IN (SELECT id FROM datasets WHERE kind = 'code')`,
-		`DELETE FROM datasets WHERE kind = 'code'`,
+	WHERE (dataset_id, entity_id) IN (SELECT dataset_id, id FROM entities WHERE entity_type IN ('CodeFile', 'Symbol'))`,
+		`DELETE FROM entities WHERE entity_type IN ('CodeFile', 'Symbol')`,
+		`UPDATE documents SET superseded_by_doc=NULL
+	WHERE (dataset_id, superseded_by_doc) IN (SELECT dataset_id, id FROM documents WHERE kind='code')`,
+		`DELETE FROM documents WHERE kind='code'`,
+		`DELETE FROM file_scan_runs WHERE scan_kind='code_index'`,
+		`DELETE FROM project_content_roots AS r
+	WHERE dataset_id IN (SELECT id FROM datasets WHERE kind='code')
+	  AND NOT EXISTS (SELECT 1 FROM documents d WHERE d.dataset_id=r.dataset_id AND d.root_id=r.root_id)
+	  AND NOT EXISTS (SELECT 1 FROM file_scan_runs f WHERE f.dataset_id=r.dataset_id AND f.root_id=r.root_id)`,
 	}
 	for _, stmt := range stmts {
 		if _, err := tx.ExecContext(ctx, stmt); err != nil {
 			return err
 		}
 	}
-	return nil
+	// Legacy migrations run with foreign keys disabled. Check every direct
+	// dataset reference, including any tables present only in older layouts.
+	rows, err := tx.QueryContext(ctx, `SELECT m.name, f."from" FROM sqlite_schema m
+      JOIN pragma_foreign_key_list(m.name) f
+      WHERE m.type='table' AND f."table"='datasets' AND (f."to"='id' OR f."to" IS NULL)`)
+	if err != nil {
+		return err
+	}
+	type reference struct{ table, column string }
+	refs, err := collectRows(rows, func(row *sql.Rows) (reference, error) {
+		var ref reference
+		err := row.Scan(&ref.table, &ref.column)
+		return ref, err
+	})
+	if err != nil {
+		return err
+	}
+	stmt := "DELETE FROM datasets WHERE kind='code'"
+	for _, ref := range refs {
+		stmt += " AND NOT EXISTS (SELECT 1 FROM " + quoteMigrationIdentifier(ref.table) +
+			" AS child WHERE child." + quoteMigrationIdentifier(ref.column) + "=datasets.id)"
+	}
+	_, err = tx.ExecContext(ctx, stmt)
+	return err
+}
+
+func quoteMigrationIdentifier(name string) string {
+	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
 }

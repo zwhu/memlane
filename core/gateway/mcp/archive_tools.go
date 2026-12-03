@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -56,6 +57,8 @@ type ArchiveMessage struct {
 	QuestionTruncated bool   `json:"question_truncated,omitempty"`
 	AnswerTruncated   bool   `json:"answer_truncated,omitempty"`
 	ToolName          string `json:"tool_name,omitempty"`
+	ToolNameTruncated bool   `json:"tool_name_truncated,omitempty"`
+	StatusTruncated   bool   `json:"status_truncated,omitempty"`
 	Status            string `json:"status,omitempty"`
 	Params            string `json:"params,omitempty"`
 	Result            string `json:"result,omitempty"`
@@ -66,15 +69,16 @@ type ArchiveMessage struct {
 }
 
 type ReadArchiveResponse struct {
-	ProjectID            string           `json:"project_id"`
-	DatasetID            string           `json:"dataset_id"`
-	AnchorType           string           `json:"anchor_type"`
-	Messages             []ArchiveMessage `json:"messages"`
-	BudgetTruncated      bool             `json:"budget_truncated"`
-	HasPrev              bool             `json:"has_prev"`
-	HasNext              bool             `json:"has_next"`
-	PrevBeforeArchiveID  string           `json:"prev_before_archive_id,omitempty"`
-	NextAfterArchiveID   string           `json:"next_after_archive_id,omitempty"`
+	ProjectID           string           `json:"project_id"`
+	DatasetID           string           `json:"dataset_id"`
+	AnchorType          string           `json:"anchor_type"`
+	Messages            []ArchiveMessage `json:"messages"`
+	Truncated           bool             `json:"truncated"`
+	BudgetTruncated     bool             `json:"budget_truncated"`
+	HasPrev             bool             `json:"has_prev"`
+	HasNext             bool             `json:"has_next"`
+	PrevBeforeArchiveID string           `json:"prev_before_archive_id,omitempty"`
+	NextAfterArchiveID  string           `json:"next_after_archive_id,omitempty"`
 }
 
 type QueryFileReadsRequest struct {
@@ -196,13 +200,7 @@ func (svc *DefaultArchiveService) authorizedProjects(ctx context.Context, agent 
 	projectID = strings.TrimSpace(projectID)
 	projectPath = strings.TrimSpace(projectPath)
 	if projectID != "" || projectPath != "" {
-		var p domain.Project
-		var err error
-		if projectID != "" {
-			p, err = svc.store.GetProject(ctx, projectID)
-		} else {
-			p, err = svc.store.MatchProjectByPath(ctx, projectPath)
-		}
+		p, err := selectProject(ctx, svc.store, projectSelector{ProjectID: projectID, ProjectPath: projectPath})
 		if err != nil {
 			return nil, err
 		}
@@ -300,6 +298,21 @@ func (svc *DefaultArchiveService) ReadArchive(ctx context.Context, agent domain.
 	}
 
 	agentKinds := svc.loadAgentKinds(ctx)
+	var sourceProject domain.Project
+	var sourceEntryIDs []string
+	if archiveIDStr == "" && entryID == "" && docID != "" {
+		// Resolve engine provenance before acquiring the archive connection.
+		sourceProject, sourceEntryIDs, err = svc.resolveDocumentSourceEntries(ctx, agent, docID, projects)
+		if err != nil || len(sourceEntryIDs) == 0 {
+			return ReadArchiveResponse{}, domain.ErrNotFound
+		}
+	}
+
+	tx, err := svc.store.DB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return ReadArchiveResponse{}, err
+	}
+	defer tx.Rollback()
 
 	switch {
 	case archiveIDStr != "":
@@ -307,7 +320,7 @@ func (svc *DefaultArchiveService) ReadArchive(ctx context.Context, agent domain.
 		if err != nil || rowID <= 0 {
 			return ReadArchiveResponse{}, domain.ErrInvalidArgument
 		}
-		anchor, project, err := svc.lookupArchiveByRowID(ctx, rowID, byDataset)
+		anchor, project, err := lookupArchiveByRowID(ctx, tx, rowID, byDataset)
 		if err != nil {
 			return ReadArchiveResponse{}, err
 		}
@@ -315,14 +328,17 @@ func (svc *DefaultArchiveService) ReadArchive(ctx context.Context, agent domain.
 		if req.ContextTurns != nil {
 			turns = clampInt(*req.ContextTurns, 0, 5)
 		}
-		return svc.expandAroundAnchor(ctx, project, anchor, "archive_id", turns, includeTraces, req.Contains, agentKinds)
+		return expandAroundAnchor(ctx, tx, project, anchor, "archive_id", turns, includeTraces, req.Contains, agentKinds)
 
 	case entryID != "":
 		cleanEntryID := strings.TrimPrefix(entryID, "rawqa:")
 		if strings.TrimSpace(cleanEntryID) == "" {
 			return ReadArchiveResponse{}, domain.ErrInvalidArgument
 		}
-		anchor, project, err := svc.lookupArchiveByEntryID(ctx, cleanEntryID, byDataset)
+		anchor, project, err := lookupArchiveByEntryID(ctx, tx, entryID, byDataset)
+		if cleanEntryID != entryID && errors.Is(err, domain.ErrNotFound) {
+			anchor, project, err = lookupArchiveByEntryID(ctx, tx, cleanEntryID, byDataset)
+		}
 		if err != nil {
 			return ReadArchiveResponse{}, err
 		}
@@ -330,18 +346,10 @@ func (svc *DefaultArchiveService) ReadArchive(ctx context.Context, agent domain.
 		if req.ContextTurns != nil {
 			turns = clampInt(*req.ContextTurns, 0, 5)
 		}
-		return svc.expandAroundAnchor(ctx, project, anchor, "entry_id", turns, includeTraces, req.Contains, agentKinds)
+		return expandAroundAnchor(ctx, tx, project, anchor, "entry_id", turns, includeTraces, req.Contains, agentKinds)
 
 	case docID != "":
-		// Anti-probing: only look up document_id within authorized non-protected datasets.
-		// Unauthorized, protected, or missing document_id all return identical domain.ErrNotFound.
-		project, sourceEntryIDs, err := svc.resolveDocumentSourceEntries(ctx, agent, docID, projects)
-		if err != nil {
-			return ReadArchiveResponse{}, domain.ErrNotFound
-		}
-		if len(sourceEntryIDs) == 0 {
-			return ReadArchiveResponse{}, domain.ErrNotFound
-		}
+		project := sourceProject
 		if len(sourceEntryIDs) > maxDocumentSourceEntries {
 			sourceEntryIDs = sourceEntryIDs[:maxDocumentSourceEntries]
 		}
@@ -356,9 +364,12 @@ func (svc *DefaultArchiveService) ReadArchive(ctx context.Context, agent domain.
 		seenRow := make(map[int64]bool)
 		singleMap := map[string]domain.Project{domain.CatalogIdentityKey(project.DatasetID): project}
 		for _, eid := range sourceEntryIDs {
-			row, _, lookupErr := svc.lookupArchiveByEntryID(ctx, strings.TrimPrefix(eid, "rawqa:"), singleMap)
-			if lookupErr != nil {
+			row, _, lookupErr := lookupArchiveByEntryID(ctx, tx, eid, singleMap)
+			if errors.Is(lookupErr, domain.ErrNotFound) {
 				continue
+			}
+			if lookupErr != nil {
+				return ReadArchiveResponse{}, lookupErr
 			}
 			if !foundFirst {
 				firstAnchor = row
@@ -374,7 +385,7 @@ func (svc *DefaultArchiveService) ReadArchive(ctx context.Context, agent domain.
 			return ReadArchiveResponse{}, domain.ErrNotFound
 		}
 		if len(allRows) == 1 && turns > 0 {
-			return svc.expandAroundAnchor(ctx, project, firstAnchor, "document_id", turns, includeTraces, req.Contains, agentKinds)
+			return expandAroundAnchor(ctx, tx, project, firstAnchor, "document_id", turns, includeTraces, req.Contains, agentKinds)
 		}
 		sort.Slice(allRows, func(i, j int) bool {
 			if allRows[i].eventAt != allRows[j].eventAt {
@@ -382,7 +393,7 @@ func (svc *DefaultArchiveService) ReadArchive(ctx context.Context, agent domain.
 			}
 			return allRows[i].rowID < allRows[j].rowID
 		})
-		return buildBudgetedArchiveResponse(project, "document_id", allRows, anchorIDs, includeTraces, req.Contains, agentKinds, false, false), nil
+		return buildBudgetedArchiveResponse(project, "document_id", allRows, anchorIDs, includeTraces, agentKinds, false, false, false)
 
 	default:
 		// Session paging mode.
@@ -405,7 +416,7 @@ func (svc *DefaultArchiveService) ReadArchive(ctx context.Context, agent domain.
 			}
 			afterID = v
 		}
-		return svc.readSessionPage(ctx, projects, sessionID, beforeID, afterID, limit, includeTraces, req.Contains, agentKinds)
+		return readSessionPage(ctx, tx, projects, sessionID, beforeID, afterID, limit, includeTraces, req.Contains, agentKinds)
 	}
 }
 
@@ -422,12 +433,16 @@ func (svc *DefaultArchiveService) resolveDocumentSourceEntries(ctx context.Conte
 		if err != nil {
 			continue
 		}
-		var ids []string
-		if item.Metadata != nil {
-			for _, key := range []string{"source_qa_ids", "source_entry_ids"} {
-				if raw, ok := item.Metadata[key]; ok {
-					ids = append(ids, extractStringSlice(raw)...)
-				}
+		raw, present := item.Metadata["source_entry_ids"]
+		ids := extractStringSlice(raw)
+		if !present {
+			legacy, exists := item.Metadata["source_qa_ids"]
+			if !exists {
+				legacy = item.Metadata["qa_ids"]
+			}
+			ids = slices.Clone(extractStringSlice(legacy))
+			for i := range ids {
+				ids[i] = strings.TrimPrefix(ids[i], "rawqa:")
 			}
 		}
 		return p, dedupeStrings(ids), nil
@@ -435,9 +450,9 @@ func (svc *DefaultArchiveService) resolveDocumentSourceEntries(ctx context.Conte
 	return domain.Project{}, nil, domain.ErrNotFound
 }
 
-func (svc *DefaultArchiveService) lookupArchiveByRowID(ctx context.Context, rowID int64, byDataset map[string]domain.Project) (archiveRow, domain.Project, error) {
+func lookupArchiveByRowID(ctx context.Context, tx *sql.Tx, rowID int64, byDataset map[string]domain.Project) (archiveRow, domain.Project, error) {
 	var r archiveRow
-	err := svc.store.DB().QueryRowContext(ctx, `SELECT message_row_id, project_id, dataset_id, COALESCE(entry_id,''), session_id, agent_id, user_id, kind, event_at, payload_json
+	err := tx.QueryRowContext(ctx, `SELECT message_row_id, project_id, dataset_id, COALESCE(entry_id,''), session_id, agent_id, user_id, kind, event_at, payload_json
 		FROM conversation
 		WHERE record_kind='message' AND archive_state='available' AND message_row_id=?`, rowID).
 		Scan(&r.rowID, &r.projectID, &r.datasetID, &r.entryID, &r.sessionID, &r.agentID, &r.userID, &r.kind, &r.eventAt, &r.payloadJSON)
@@ -454,8 +469,8 @@ func (svc *DefaultArchiveService) lookupArchiveByRowID(ctx context.Context, rowI
 	return r, p, nil
 }
 
-func (svc *DefaultArchiveService) lookupArchiveByEntryID(ctx context.Context, entryID string, byDataset map[string]domain.Project) (archiveRow, domain.Project, error) {
-	rows, err := svc.store.DB().QueryContext(ctx, `SELECT message_row_id, project_id, dataset_id, COALESCE(entry_id,''), session_id, agent_id, user_id, kind, event_at, payload_json
+func lookupArchiveByEntryID(ctx context.Context, tx *sql.Tx, entryID string, byDataset map[string]domain.Project) (archiveRow, domain.Project, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT message_row_id, project_id, dataset_id, COALESCE(entry_id,''), session_id, agent_id, user_id, kind, event_at, payload_json
 		FROM conversation
 		WHERE record_kind='message' AND entry_id=? AND entry_id<>'' AND archive_state='available'
 		ORDER BY message_row_id ASC`, entryID)
@@ -478,8 +493,9 @@ func (svc *DefaultArchiveService) lookupArchiveByEntryID(ctx context.Context, en
 	return archiveRow{}, domain.Project{}, domain.ErrNotFound
 }
 
-func (svc *DefaultArchiveService) expandAroundAnchor(
+func expandAroundAnchor(
 	ctx context.Context,
+	tx *sql.Tx,
 	project domain.Project,
 	anchor archiveRow,
 	anchorType string,
@@ -488,71 +504,29 @@ func (svc *DefaultArchiveService) expandAroundAnchor(
 	contains string,
 	agentKinds map[string]string,
 ) (ReadArchiveResponse, error) {
-	allSessionRows, err := svc.loadSessionRows(ctx, anchor.datasetID, anchor.sessionID, anchor.agentID, anchor.userID)
+	scope := archiveSessionFilter(anchor.datasetID, anchor.sessionID)
+	scope.where += " AND agent_id=? AND user_id=?"
+	scope.args = append(scope.args, anchor.agentID, anchor.userID)
+	prev, err := scope.page(ctx, tx, anchor, true, contextTurns+1, includeTraces, contains)
 	if err != nil {
 		return ReadArchiveResponse{}, err
 	}
-	anchorIdx := -1
-	for i, r := range allSessionRows {
-		if r.rowID == anchor.rowID {
-			anchorIdx = i
-			break
-		}
+	next, err := scope.page(ctx, tx, anchor, false, contextTurns+1, includeTraces, contains)
+	if err != nil {
+		return ReadArchiveResponse{}, err
 	}
-	if anchorIdx < 0 {
-		return buildBudgetedArchiveResponse(project, anchorType, []archiveRow{anchor}, map[int64]bool{anchor.rowID: true}, includeTraces, contains, agentKinds, false, false), nil
-	}
-
-	eligible := func(r archiveRow) bool {
-		if !matchesTraceFilter(r, includeTraces) {
-			return false
-		}
-		if contains != "" && !rowContainsText(r, contains) {
-			return false
-		}
-		return true
-	}
-
-	var prevRows []archiveRow
-	hasPrev := false
-	for i := anchorIdx - 1; i >= 0; i-- {
-		if !eligible(allSessionRows[i]) {
-			continue
-		}
-		if len(prevRows) < contextTurns {
-			prevRows = append(prevRows, allSessionRows[i])
-		} else {
-			hasPrev = true
-			break
-		}
-	}
-	for i, j := 0, len(prevRows)-1; i < j; i, j = i+1, j-1 {
-		prevRows[i], prevRows[j] = prevRows[j], prevRows[i]
-	}
-
-	var nextRows []archiveRow
-	hasNext := false
-	for i := anchorIdx + 1; i < len(allSessionRows); i++ {
-		if !eligible(allSessionRows[i]) {
-			continue
-		}
-		if len(nextRows) < contextTurns {
-			nextRows = append(nextRows, allSessionRows[i])
-		} else {
-			hasNext = true
-			break
-		}
-	}
-
-	selected := make([]archiveRow, 0, len(prevRows)+1+len(nextRows))
-	selected = append(selected, prevRows...)
-	selected = append(selected, allSessionRows[anchorIdx])
-	selected = append(selected, nextRows...)
-	return buildBudgetedArchiveResponse(project, anchorType, selected, map[int64]bool{anchor.rowID: true}, includeTraces, contains, agentKinds, hasPrev, hasNext), nil
+	hasPrev, hasNext := len(prev) > contextTurns, len(next) > contextTurns
+	prev = prev[:min(len(prev), contextTurns)]
+	slices.Reverse(prev)
+	selected := append(prev, anchor)
+	selected = append(selected, next[:min(len(next), contextTurns)]...)
+	return buildBudgetedArchiveResponse(project, anchorType, selected, map[int64]bool{anchor.rowID: true},
+		includeTraces, agentKinds, hasPrev, hasNext, false)
 }
 
-func (svc *DefaultArchiveService) readSessionPage(
+func readSessionPage(
 	ctx context.Context,
+	tx *sql.Tx,
 	projects []domain.Project,
 	sessionID string,
 	beforeID, afterID int64,
@@ -561,108 +535,117 @@ func (svc *DefaultArchiveService) readSessionPage(
 	contains string,
 	agentKinds map[string]string,
 ) (ReadArchiveResponse, error) {
-	// Locate which authorized project owns this session (reject cross-project ambiguity).
-	var matchedProject domain.Project
-	var matchedRows []archiveRow
-	matchedCount := 0
+	var project domain.Project
+	var scope archiveFilter
 	for _, p := range projects {
-		rows, err := svc.loadDatasetSessionRows(ctx, p.DatasetID, sessionID)
+		candidate := archiveSessionFilter(p.DatasetID, sessionID)
+		var exists bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1"+candidate.where+")", candidate.args...).Scan(&exists); err != nil {
+			return ReadArchiveResponse{}, err
+		}
+		if exists {
+			if project.ID != "" {
+				return ReadArchiveResponse{}, domain.ErrForbidden
+			}
+			project, scope = p, candidate
+		}
+	}
+	if project.ID == "" {
+		return ReadArchiveResponse{}, domain.ErrNotFound
+	}
+
+	var cursor archiveRow
+	if rowID := max(beforeID, afterID); rowID > 0 {
+		cursor.rowID = rowID
+		args := append(slices.Clone(scope.args), rowID)
+		err := tx.QueryRowContext(ctx, "SELECT event_at"+scope.where+" AND message_row_id=?", args...).Scan(&cursor.eventAt)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ReadArchiveResponse{}, domain.ErrNotFound
+		}
 		if err != nil {
 			return ReadArchiveResponse{}, err
 		}
-		if len(rows) > 0 {
-			matchedProject = p
-			matchedRows = rows
-			matchedCount++
-		}
-	}
-	if matchedCount == 0 {
-		return ReadArchiveResponse{}, domain.ErrNotFound
-	}
-	if matchedCount > 1 {
-		return ReadArchiveResponse{}, domain.ErrForbidden
 	}
 
-	filtered := make([]archiveRow, 0, len(matchedRows))
-	for _, r := range matchedRows {
-		if beforeID > 0 && r.rowID >= beforeID {
-			continue
-		}
-		if afterID > 0 && r.rowID <= afterID {
-			continue
-		}
-		if !matchesTraceFilter(r, includeTraces) {
-			continue
-		}
-		if contains != "" && !rowContainsText(r, contains) {
-			continue
-		}
-		filtered = append(filtered, r)
+	reverse := beforeID > 0
+	rows, err := scope.page(ctx, tx, cursor, reverse, limit+1, includeTraces, contains)
+	if err != nil {
+		return ReadArchiveResponse{}, err
 	}
-
-	hasPrev := false
-	hasNext := false
-	if beforeID > 0 {
-		if len(filtered) > limit {
-			hasPrev = true
-			filtered = filtered[len(filtered)-limit:]
-		}
-		hasNext = true
-	} else {
-		if len(filtered) > limit {
-			hasNext = true
-			filtered = filtered[:limit]
-		}
-		if afterID > 0 {
-			hasPrev = true
-		}
+	hasMore := len(rows) > limit
+	rows = rows[:min(len(rows), limit)]
+	hasPrev, hasNext := afterID > 0, hasMore
+	if reverse {
+		hasPrev, hasNext = hasMore, true
+		slices.Reverse(rows)
 	}
-
-	return buildBudgetedArchiveResponse(matchedProject, "session_id", filtered, nil, includeTraces, "", agentKinds, hasPrev, hasNext), nil
+	return buildBudgetedArchiveResponse(project, "session_id", rows, nil, includeTraces, agentKinds, hasPrev, hasNext, reverse)
 }
 
-func (svc *DefaultArchiveService) loadSessionRows(ctx context.Context, datasetID, sessionID, agentID, userID string) ([]archiveRow, error) {
-	rows, err := svc.store.DB().QueryContext(ctx, `SELECT message_row_id, project_id, dataset_id, COALESCE(entry_id,''), session_id, agent_id, user_id, kind, event_at, payload_json
-		FROM conversation
-		WHERE record_kind='message' AND archive_state='available'
-		  AND memlane_catalog_identity(dataset_id)=memlane_catalog_identity(?)
-		  AND session_id=? AND agent_id=? AND user_id=?
-		ORDER BY event_at ASC, message_row_id ASC`, datasetID, sessionID, agentID, userID)
+type archiveFilter struct {
+	where string
+	args  []any
+}
+
+func archiveSessionFilter(datasetID, sessionID string) archiveFilter {
+	return archiveFilter{
+		where: ` FROM conversation WHERE record_kind='message' AND archive_state='available'
+          AND memlane_catalog_identity(dataset_id)=memlane_catalog_identity(?) AND session_id=?`,
+		args: []any{datasetID, sessionID},
+	}
+}
+
+func (f archiveFilter) page(ctx context.Context, tx *sql.Tx, cursor archiveRow, reverse bool, limit int, traces, contains string) ([]archiveRow, error) {
+	op, order := ">", " ORDER BY event_at ASC, message_row_id ASC"
+	if reverse {
+		op, order = "<", " ORDER BY event_at DESC, message_row_id DESC"
+	}
+	if traces == "none" {
+		f.where += " AND kind<>'capture_trace'"
+	}
+	const columns = `SELECT message_row_id, project_id, dataset_id, COALESCE(entry_id,''), session_id, agent_id, user_id, kind, event_at, payload_json`
+	result := make([]archiveRow, 0, limit)
+	for len(result) < limit {
+		where, args := f.where, slices.Clone(f.args)
+		if cursor.rowID > 0 {
+			where += " AND (event_at, message_row_id) " + op + " (?, ?)"
+			args = append(args, cursor.eventAt, cursor.rowID)
+		}
+		batchSize := limit - len(result)
+		if traces == "errors" || contains != "" {
+			batchSize = max(32, batchSize)
+		}
+		scanned, err := scanArchivePage(ctx, tx, columns+where+order+" LIMIT ?", append(args, batchSize),
+			traces, contains, limit, &cursor, &result)
+		if err != nil || scanned < batchSize {
+			return result, err
+		}
+	}
+	return result, nil
+}
+
+func scanArchivePage(ctx context.Context, tx *sql.Tx, query string, args []any, traces, contains string, limit int, cursor *archiveRow, result *[]archiveRow) (int, error) {
+	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
 	defer rows.Close()
-	var out []archiveRow
+	scanned := 0
 	for rows.Next() {
 		var r archiveRow
 		if err := rows.Scan(&r.rowID, &r.projectID, &r.datasetID, &r.entryID, &r.sessionID, &r.agentID, &r.userID, &r.kind, &r.eventAt, &r.payloadJSON); err != nil {
-			return nil, err
+			return 0, err
 		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
-}
-
-func (svc *DefaultArchiveService) loadDatasetSessionRows(ctx context.Context, datasetID, sessionID string) ([]archiveRow, error) {
-	rows, err := svc.store.DB().QueryContext(ctx, `SELECT message_row_id, project_id, dataset_id, COALESCE(entry_id,''), session_id, agent_id, user_id, kind, event_at, payload_json
-		FROM conversation
-		WHERE record_kind='message' AND archive_state='available'
-		  AND memlane_catalog_identity(dataset_id)=memlane_catalog_identity(?)
-		  AND session_id=?
-		ORDER BY event_at ASC, message_row_id ASC`, datasetID, sessionID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []archiveRow
-	for rows.Next() {
-		var r archiveRow
-		if err := rows.Scan(&r.rowID, &r.projectID, &r.datasetID, &r.entryID, &r.sessionID, &r.agentID, &r.userID, &r.kind, &r.eventAt, &r.payloadJSON); err != nil {
-			return nil, err
+		cursor.eventAt, cursor.rowID = r.eventAt, r.rowID
+		scanned++
+		if matchesTraceFilter(r, traces) && (contains == "" || rowContainsText(r, contains)) {
+			*result = append(*result, r)
+			if len(*result) == limit {
+				break
+			}
 		}
-		out = append(out, r)
 	}
-	return out, rows.Err()
+	return scanned, rows.Err()
 }
 
 func (svc *DefaultArchiveService) loadAgentKinds(ctx context.Context) map[string]string {
@@ -683,54 +666,120 @@ func buildBudgetedArchiveResponse(
 	rows []archiveRow,
 	anchorIDs map[int64]bool,
 	includeTraces string,
-	contains string,
 	agentKinds map[string]string,
-	hasPrev, hasNext bool,
-) ReadArchiveResponse {
-	resp := ReadArchiveResponse{
-		ProjectID:  project.ID,
-		DatasetID:  project.DatasetID,
-		AnchorType: anchorType,
-		Messages:   make([]ArchiveMessage, 0, min(len(rows), maxArchiveMessagesPerCall)),
-		HasPrev:    hasPrev,
-		HasNext:    hasNext,
+	hasPrev, hasNext, reverse bool,
+) (ReadArchiveResponse, error) {
+	messages := make([]ArchiveMessage, len(rows))
+	for i, r := range rows {
+		messages[i] = decodeArchiveMessage(r, anchorIDs[r.rowID], includeTraces, agentKinds[r.agentID])
+	}
+	response := func(lo, hi int, truncated bool) ReadArchiveResponse {
+		resp := ReadArchiveResponse{
+			ProjectID: project.ID, DatasetID: project.DatasetID, AnchorType: anchorType,
+			Messages: messages[lo:hi], Truncated: truncated, BudgetTruncated: truncated,
+			HasPrev: hasPrev || lo > 0, HasNext: hasNext || hi < len(messages),
+		}
+		if lo < hi && resp.HasPrev {
+			resp.PrevBeforeArchiveID = messages[lo].ArchiveID
+		}
+		if lo < hi && resp.HasNext {
+			resp.NextAfterArchiveID = messages[hi-1].ArchiveID
+		}
+		return resp
+	}
+	if len(messages) == 0 {
+		resp := response(0, 0, false)
+		if !archiveResponseFits(resp) {
+			return ReadArchiveResponse{}, domain.ErrInvalidArgument
+		}
+		return resp, nil
 	}
 
-	for _, r := range rows {
-		isAnchor := anchorIDs[r.rowID]
-		if !isAnchor {
-			if !matchesTraceFilter(r, includeTraces) {
-				continue
+	// Explicit anchors take priority. Session pages start from the row nearest
+	// the cursor so a budget-limited page still advances in its requested direction.
+	lo, hi := len(messages), 0
+	for i, msg := range messages {
+		if msg.IsAnchor {
+			lo, hi = min(lo, i), i+1
+		}
+	}
+	if hi == 0 {
+		lo, hi = 0, 1
+		if reverse {
+			lo, hi = len(messages)-1, len(messages)
+		}
+	}
+	if !archiveResponseFits(response(lo, hi, false)) {
+		original := slices.Clone(messages[lo:hi])
+		// Binary search a rune cap using the actual JSON size, including escape
+		// sequences, field truncation flags, and boundary cursors.
+		capText := func(limit int) {
+			for i, msg := range original {
+				messages[lo+i] = clipArchiveMessage(msg, limit)
 			}
-			if contains != "" && !rowContainsText(r, contains) {
-				continue
+		}
+		capText(0)
+		if !archiveResponseFits(response(lo, hi, true)) {
+			return ReadArchiveResponse{}, domain.ErrInvalidArgument
+		}
+		low, high := 0, maxAnswerRunes
+		for low < high {
+			mid := (low + high + 1) / 2
+			capText(mid)
+			if archiveResponseFits(response(lo, hi, true)) {
+				low = mid
+			} else {
+				high = mid - 1
 			}
 		}
-		if len(resp.Messages) >= maxArchiveMessagesPerCall {
-			resp.HasNext = true
-			break
-		}
-		msg := decodeArchiveMessage(r, isAnchor, includeTraces, agentKinds[r.agentID])
-		candidate := append(resp.Messages, msg)
-		resp.Messages = candidate
-		encoded, err := json.Marshal(resp)
-		if err == nil && len(encoded) > maxArchivePayloadBytes && len(resp.Messages) > 1 {
-			resp.Messages = resp.Messages[:len(resp.Messages)-1]
-			resp.BudgetTruncated = true
-			resp.HasNext = true
-			break
-		}
+		capText(low)
+		return response(lo, hi, true), nil
 	}
 
-	if len(resp.Messages) > 0 {
-		if resp.HasPrev {
-			resp.PrevBeforeArchiveID = resp.Messages[0].ArchiveID
+	previous := !reverse
+	for lo > 0 || hi < len(messages) {
+		nextLo, nextHi := lo, hi
+		if lo > 0 && (previous || hi == len(messages)) {
+			nextLo--
+		} else {
+			nextHi++
 		}
-		if resp.HasNext {
-			resp.NextAfterArchiveID = resp.Messages[len(resp.Messages)-1].ArchiveID
+		if nextHi-nextLo > maxArchiveMessagesPerCall || !archiveResponseFits(response(nextLo, nextHi, false)) {
+			return response(lo, hi, true), nil
+		}
+		lo, hi = nextLo, nextHi
+		previous = !previous
+	}
+	return response(lo, hi, false), nil
+}
+
+func archiveResponseFits(resp ReadArchiveResponse) bool {
+	encoded, err := json.Marshal(resp)
+	return err == nil && len(encoded) <= maxArchivePayloadBytes
+}
+
+func clipArchiveMessage(msg ArchiveMessage, limit int) ArchiveMessage {
+	fields := []struct {
+		value     *string
+		truncated *bool
+	}{
+		{&msg.Question, &msg.QuestionTruncated}, {&msg.Answer, &msg.AnswerTruncated},
+		{&msg.Params, &msg.ParamsTruncated}, {&msg.Result, &msg.ResultTruncated},
+		{&msg.ErrorMessage, &msg.ErrorTruncated}, {&msg.ToolName, &msg.ToolNameTruncated},
+		{&msg.Status, &msg.StatusTruncated},
+	}
+	for _, field := range fields {
+		remaining := limit
+		for i := range *field.value {
+			if remaining == 0 {
+				*field.value = (*field.value)[:i]
+				*field.truncated = true
+				break
+			}
+			remaining--
 		}
 	}
-	return resp
+	return msg
 }
 
 func unpackArchivePayloadContent(payloadJSON string) map[string]any {

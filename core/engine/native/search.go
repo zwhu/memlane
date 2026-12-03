@@ -202,7 +202,7 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 			return nil, err
 		}
 		var hasDocSeeds bool
-		if mode == engine.SearchModeHybrid && len(lexical) > 0 && len(seeds) < maxSeeds {
+		if len(lexical) > 0 && len(seeds) < maxSeeds {
 			docSeeds, err := lexicalDocGraphSeeds(ctx, tx, ds, lexical, chunksFilter.excludeCode, filter)
 			if err != nil {
 				return nil, err
@@ -357,8 +357,8 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 }
 
 type lexicalCandidate struct {
-	id                                                         int64
-	score                                                      float64
+	id                                                           int64
+	score                                                        float64
 	terms, exact, phraseTerms, phraseExact, text, title, heading string
 }
 
@@ -571,7 +571,7 @@ func scopedLexicalDocGraphEdgesSQL(docFilter string) string {
  CROSS JOIN edge_sources s INDEXED BY idx_edge_sources_doc
    ON s.dataset_id=?2 AND s.document_id=docs.document_id AND s.content_hash=docs.content_hash
  CROSS JOIN edges g ON g.dataset_id=s.dataset_id AND g.id=s.edge_id
- WHERE g.superseded_by IS NULL AND g.rel<>'defines'
+ WHERE g.superseded_by IS NULL AND NOT ` + staticCodeEdgeEndpointsSQL + `
  GROUP BY g.id ORDER BY MIN(docs.pos),g.seq DESC LIMIT 30`
 }
 
@@ -686,7 +686,14 @@ func scoreCandidates(ctx context.Context, tx *sql.Tx, ds string, lexical []int64
 				hit.Metadata[key] = value
 			}
 		}
-		if sourceIDs := stringListField(parsed["source_qa_ids"]); len(sourceIDs) > 0 {
+		sourceEntries, present := parsed["source_entry_ids"]
+		if !present {
+			sourceEntries, present = parsed["source_qa_ids"]
+			if !present {
+				sourceEntries = parsed["qa_ids"]
+			}
+		}
+		if sourceIDs := stringListField(sourceEntries); len(sourceIDs) > 0 {
 			hit.Metadata["source_entry_ids"] = sourceIDs
 		}
 		if strings.HasPrefix(hit.DocumentID, RawQADocPrefix) {

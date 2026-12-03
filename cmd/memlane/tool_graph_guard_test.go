@@ -53,7 +53,7 @@ func (c *toolGraphGuardCompleter) Complete(ctx context.Context, req native.Compl
 		if !json.Valid([]byte(ids)) {
 			return res, errors.New("missing claimed entry IDs")
 		}
-		res.Content = fmt.Sprintf(`{"lessons":[{"title":"Storage","statement":"Use SQLite WAL for durable writes.","why_learned":"Verified in the session","lesson_type":"convention","state_key":"","source_entry_ids":%s}],"entities":[],"edges":[]}`, ids)
+		res.Content = fmt.Sprintf(`{"lessons":[{"title":"Storage","statement":"Use SQLite WAL for durable writes.","why_learned":"Verified in the session","lesson_type":"convention","state_key":"","source_entry_ids":%s,"source_phrases":[]}],"entities":[],"edges":[]}`, ids)
 	case "ConflictReview":
 		res.Content = `{"reviewed_entity_ids":[],"supersessions":[]}`
 	case "GraphExtraction":

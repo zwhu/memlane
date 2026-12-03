@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/engine"
@@ -197,6 +198,72 @@ func TestMCPReadArchiveByArchiveIDEntryIDDocumentIDAndSession(t *testing.T) {
 	if len(encoded) > maxArchivePayloadBytes {
 		t.Fatalf("encoded payload %d > %d", len(encoded), maxArchivePayloadBytes)
 	}
+	t.Run("orders both page directions by time then row ID", func(t *testing.T) {
+		if _, err := store.DB().ExecContext(ctx, `UPDATE conversation SET event_at='2026-12-03T09:59:00Z'
+        WHERE record_kind='message' AND message_row_id=?`, aid2); err != nil {
+			t.Fatal(err)
+		}
+		req := ReadArchiveRequest{ProjectID: "proj-1", SessionID: "sess-1", Limit: &limit1}
+		for _, want := range []string{aid2, aid1, aid3} {
+			page, err := svc.ReadArchive(ctx, agent, req)
+			if err != nil || len(page.Messages) != 1 || page.Messages[0].ArchiveID != want {
+				t.Fatalf("forward page = %+v, err = %v, want %s", page, err, want)
+			}
+			req.AfterArchiveID = page.NextAfterArchiveID
+		}
+		req.AfterArchiveID, req.BeforeArchiveID = "", aid3
+		for _, want := range []string{aid1, aid2} {
+			page, err := svc.ReadArchive(ctx, agent, req)
+			if err != nil || len(page.Messages) != 1 || page.Messages[0].ArchiveID != want {
+				t.Fatalf("reverse page = %+v, err = %v, want %s", page, err, want)
+			}
+			req.BeforeArchiveID = page.PrevBeforeArchiveID
+		}
+	})
+
+	t.Run("budgets oversized anchor and retains following anchor", func(t *testing.T) {
+		huge := enqueueQA("huge", "m-huge", "entry-huge", "2026-12-03T12:00:00Z",
+			strings.Repeat("😀", 4000), strings.Repeat("😀", 6000), "qa")
+		small := enqueueQA("small", "m-small", "entry-small", "2026-12-03T12:01:00Z", "Anchor question", "Anchor answer", "qa")
+		one := 1
+		for _, id := range []string{huge, small} {
+			got, err := svc.ReadArchive(ctx, agent, ReadArchiveRequest{ProjectID: "proj-1", ArchiveID: id, ContextTurns: &one})
+			if err != nil {
+				t.Fatal(err)
+			}
+			encoded, err := json.Marshal(got)
+			if err != nil || len(encoded) > maxArchivePayloadBytes || !got.BudgetTruncated || !got.Truncated {
+				t.Fatalf("anchor %s: JSON bytes=%d truncated=%v err=%v", id, len(encoded), got.Truncated, err)
+			}
+			if len(got.Messages) != 1 || !got.Messages[0].IsAnchor || got.Messages[0].ArchiveID != id {
+				t.Fatalf("wanted only anchor %s, got %d messages", id, len(got.Messages))
+			}
+			msg := got.Messages[0]
+			if id == huge && (!msg.AnswerTruncated || !strings.HasPrefix(msg.Answer, "😀") ||
+				!utf8.ValidString(msg.Answer) || !got.HasPrev || !got.HasNext ||
+				got.PrevBeforeArchiveID != id || got.NextAfterArchiveID != id) {
+				t.Fatal("oversized anchor lost text, UTF-8 integrity, truncation flags or cursors")
+			}
+			if id == small && (msg.Question != "Anchor question" || msg.Answer != "Anchor answer" ||
+				!got.HasPrev || got.PrevBeforeArchiveID != id || got.HasNext) {
+				t.Fatalf("small anchor or paging flags were changed: %+v", got)
+			}
+		}
+
+		if _, err := store.DB().ExecContext(ctx, `UPDATE conversation SET archive_state='deleted'
+        WHERE record_kind='message' AND message_row_id=?`, small); err != nil {
+			t.Fatal(err)
+		}
+		for _, req := range []ReadArchiveRequest{
+			{ProjectID: "proj-1", ArchiveID: small},
+			{ProjectID: "proj-1", EntryID: "entry-small"},
+		} {
+			if _, err := svc.ReadArchive(ctx, agent, req); !errors.Is(err, domain.ErrNotFound) {
+				t.Fatalf("tombstoned anchor returned %v, want ErrNotFound", err)
+			}
+		}
+	})
+
 }
 
 func TestMCPReadArchiveACLProtectedCrossProjectAndAntiProbing(t *testing.T) {
@@ -238,6 +305,16 @@ func TestMCPReadArchiveACLProtectedCrossProjectAndAntiProbing(t *testing.T) {
 		},
 	}
 	svc := NewDefaultArchiveService(store, eng)
+	if _, err := svc.ReadArchive(ctx, agent, ReadArchiveRequest{
+		ProjectID: "proj-auth", ProjectPath: "/tmp/denied", SessionID: "s1",
+	}); !errors.Is(err, domain.ErrInvalidArgument) {
+		t.Fatalf("conflicting read_archive selector returned %v, want ErrInvalidArgument", err)
+	}
+	if _, err := svc.QueryFileReads(ctx, agent, QueryFileReadsRequest{
+		ProjectID: "proj-auth", ProjectPath: "/tmp/denied", SessionID: "s1",
+	}); !errors.Is(err, domain.ErrInvalidArgument) {
+		t.Fatalf("conflicting query_file_reads selector returned %v, want ErrInvalidArgument", err)
+	}
 
 	// 1. AccessNone project rejected with ErrForbidden.
 	if _, err := svc.ReadArchive(ctx, agent, ReadArchiveRequest{ProjectID: "proj-denied", SessionID: "s1"}); !errors.Is(err, domain.ErrForbidden) {

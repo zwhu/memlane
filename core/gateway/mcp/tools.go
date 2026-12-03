@@ -89,17 +89,21 @@ func agentUserID(agent domain.Agent) string {
 }
 
 func (s *Server) selectedProject(ctx context.Context, sel projectSelector) (domain.Project, error) {
+	return selectProject(ctx, s.cfg.Store, sel)
+}
+
+func selectProject(ctx context.Context, store *domain.Store, sel projectSelector) (domain.Project, error) {
 	if sel.empty() {
 		return domain.Project{}, domain.ErrInvalidArgument
 	}
 	if sel.ProjectID == "" {
-		return s.cfg.Store.MatchProjectByPath(ctx, sel.ProjectPath)
+		return store.MatchProjectByPath(ctx, sel.ProjectPath)
 	}
-	project, err := s.cfg.Store.GetProject(ctx, sel.ProjectID)
+	project, err := store.GetProject(ctx, sel.ProjectID)
 	if err != nil || sel.ProjectPath == "" {
 		return project, err
 	}
-	matched, err := s.cfg.Store.MatchProjectByPath(ctx, sel.ProjectPath)
+	matched, err := store.MatchProjectByPath(ctx, sel.ProjectPath)
 	if err == nil && matched.ID != project.ID {
 		return project, domain.ErrInvalidArgument
 	}

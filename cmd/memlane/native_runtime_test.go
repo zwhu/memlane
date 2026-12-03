@@ -28,6 +28,7 @@ import (
 	"github.com/zwhu/memlane/core/engine/native"
 	"github.com/zwhu/memlane/core/gateway"
 	"github.com/zwhu/memlane/core/gateway/completion"
+	"github.com/zwhu/memlane/core/gateway/mcp"
 	"github.com/zwhu/memlane/kit/agents"
 	"github.com/zwhu/memlane/kit/agents/bridge"
 )
@@ -1522,7 +1523,7 @@ func (c *splitSchemaInboxCompleter) Complete(_ context.Context, req native.Compl
 		if !ok || !json.Valid([]byte(claimed)) {
 			return native.CompletionResponse{}, fmt.Errorf("missing claimed entry IDs")
 		}
-		return native.CompletionResponse{Content: fmt.Sprintf(`{"lessons":[{"title":"Storage rule","statement":"Store uses SQLite.","why_learned":"Confirmed","lesson_type":"convention","state_key":"","source_entry_ids":%s}]}`, claimed)}, nil
+		return native.CompletionResponse{Content: fmt.Sprintf(`{"lessons":[{"title":"Storage rule","statement":"Store uses SQLite.","why_learned":"Confirmed","lesson_type":"convention","state_key":"","source_entry_ids":%s,"source_phrases":[]}]}`, claimed)}, nil
 	case "GraphExtraction":
 		return native.CompletionResponse{Content: `{"entities":[{"name":"Store","entity_type":"component","summary":"","aliases":[]},{"name":"SQLite","entity_type":"technology","summary":"","aliases":[]}],"edges":[{"lesson_index":0,"src_name":"Store","src_type":"component","dst_name":"SQLite","dst_type":"technology","rel":"uses","fact_text":"Store uses SQLite."}]}`}, nil
 	default:
@@ -1698,5 +1699,141 @@ func TestNativeGatewayReadsLiteralRawQAKnowledgeDocument(t *testing.T) {
 		if body["document_id"] != tc.doc || (tc.exact && content != tc.want) || !strings.Contains(content, tc.want) {
 			t.Fatalf("document %s returned %+v, want %q", tc.doc, body, tc.want)
 		}
+	}
+}
+
+type archiveProvenanceCompleter struct {
+	native.Completer
+}
+
+func (archiveProvenanceCompleter) Complete(_ context.Context, req native.CompletionRequest) (native.CompletionResponse, error) {
+	if req.SchemaName != "CodingDistillAndGraph" {
+		return native.CompletionResponse{}, fmt.Errorf("unexpected schema %q", req.SchemaName)
+	}
+	_, rawIDs, ok := strings.Cut(req.Messages[1].Content, "\nCLAIMED ENTRY IDS\n")
+	var ids []string
+	if !ok || json.Unmarshal([]byte(rawIDs), &ids) != nil || len(ids) != 2 {
+		return native.CompletionResponse{}, fmt.Errorf("expected QA and trace in the same claimed window: %q", rawIDs)
+	}
+	return native.CompletionResponse{Content: fmt.Sprintf(`{"lessons":[{"title":"Checkpoint policy","statement":"Use the checkpoint semaphore for background writes.","why_learned":"Verified in the session","lesson_type":"convention","state_key":"","source_entry_ids":%s,"source_phrases":[]}],"entities":[],"edges":[]}`, rawIDs)}, nil
+}
+
+func TestNativeHookMemorySearchAndArchivePreserveQAAndTraceEntryIDs(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	store, err := domain.OpenStore(filepath.Join(dir, "memlane.sqlite3"))
+	require(t, err)
+	t.Cleanup(func() { require(t, store.Close()) })
+	eng, err := native.Open(ctx, native.Config{StorePath: dir, Completer: archiveProvenanceCompleter{}})
+	require(t, err)
+	t.Cleanup(func() { require(t, eng.Close()) })
+
+	const projectID, sessionID = "project", "hook-session"
+	const principalID = "11111111-1111-1111-1111-111111111111"
+	scope := engine.Scope{DatasetID: "dataset", UserID: principalID}
+	agent := domain.Agent{ID: "agent", Name: "Codex", Kind: "codex", PrincipalID: principalID}
+	require(t, store.UpsertProject(ctx, domain.Project{ID: projectID, Name: "Project", DatasetID: scope.DatasetID}))
+	require(t, store.UpsertAgent(ctx, agent))
+	access := domain.AccessRead
+	require(t, store.SetACLOverride(ctx, domain.ACLOverride{TargetKind: "project", TargetID: projectID, AgentID: agent.ID, Access: &access}))
+
+	const question, answer, result = "How do writes behave?", "The test completed.", "checkpoint response: ok"
+	events := []struct {
+		kind    engine.IngestKind
+		eventAt string
+		content map[string]any
+	}{
+		{engine.IngestKindCaptureTrace, "2026-12-03T10:00:05Z", map[string]any{
+			"origin_function": "Bash", "status": "success",
+			"method_params":       map[string]any{"command": "go test ./..."},
+			"method_return_value": result, "time": "2026-12-03T10:00:05Z",
+		}},
+		{engine.IngestKindCaptureQA, "2026-12-03T10:00:10Z", map[string]any{
+			"question": question, "answer": answer, "time": "2026-12-03T10:00:10Z",
+			"prompt_time": "2026-12-03T10:00:00Z",
+		}},
+	}
+	var ids []string
+	for _, event := range events {
+		key := string(event.kind)
+		payload, err := json.Marshal(map[string]any{"content": event.content})
+		require(t, err)
+		_, err = store.ReserveAndEnqueueCapture(ctx, domain.EnqueueCaptureInput{
+			Receipt: domain.CaptureReceipt{
+				CaptureKey: key, UserID: principalID, DatasetID: scope.DatasetID,
+				SessionID: sessionID, MessageID: key, PayloadSHA256: "sha-" + key, EntryType: key, Status: "pending",
+			},
+			Inbox: domain.CaptureInboxItem{
+				ProjectID: projectID, DatasetID: scope.DatasetID, AgentID: agent.ID, SessionID: sessionID,
+				MessageID: key, CaptureKey: key, Kind: key, PayloadJSON: string(payload),
+			},
+			Archive: &domain.CaptureArchiveInput{EventAt: event.eventAt, DeliveryPurpose: "qa"},
+		})
+		require(t, err)
+		ingest, err := eng.Ingest(ctx, engine.IngestRequest{
+			Scope: scope, Kind: event.kind, IdempotencyKey: key, Content: event.content,
+			SourceMeta: engine.SourceMeta{SessionID: sessionID, ContextDate: "2026-12-03"},
+		})
+		require(t, err)
+		require(t, store.MarkCaptureReceiptSaved(ctx, key, ingest.EntryID))
+		ids = append(ids, ingest.EntryID)
+	}
+
+	distilled, err := eng.Extract(ctx, engine.ExtractRequest{
+		Scope: scope, Mode: engine.ExtractModeSessions, SessionIDs: []string{sessionID}, ExpectedEntryIDs: ids,
+	})
+	require(t, err)
+	if len(distilled.TouchedDocIDs) != 1 {
+		t.Fatalf("wanted one distilled document, got %+v", distilled)
+	}
+	recall, err := eng.Search(ctx, engine.SearchRequest{
+		Scopes: []engine.Scope{scope}, Mode: engine.SearchModeChunks, Query: "checkpoint semaphore",
+		Filters: engine.SearchFilters{Kind: "distilled"},
+	})
+	require(t, err)
+	if len(recall.Hits) != 1 || recall.Hits[0].DocumentID != distilled.TouchedDocIDs[0] {
+		t.Fatalf("search did not return distilled memory: %+v", recall.Hits)
+	}
+	hit := recall.Hits[0]
+	gotIDs, _ := hit.Metadata["source_entry_ids"].([]string)
+	if len(gotIDs) != 2 || !slices.Contains(gotIDs, ids[0]) || !slices.Contains(gotIDs, ids[1]) {
+		t.Fatalf("search source IDs = %v, want QA and trace IDs %v", gotIDs, ids)
+	}
+
+	reader := mcp.NewDefaultArchiveService(store, eng)
+	zero := 0
+	assertOriginal := func(message mcp.ArchiveMessage, id string) {
+		t.Helper()
+		if !message.IsAnchor || message.EntryID != id {
+			t.Fatalf("incorrect archive anchor: %+v, want %s", message, id)
+		}
+		switch id {
+		case ids[0]:
+			if message.Kind != "capture_trace" || message.ToolName != "Bash" || message.Result != result {
+				t.Fatalf("trace payload = %+v", message)
+			}
+		case ids[1]:
+			if message.Kind != "capture_qa" || message.Question != question || message.Answer != answer {
+				t.Fatalf("QA payload = %+v", message)
+			}
+		}
+	}
+	byDoc, err := reader.ReadArchive(ctx, agent, mcp.ReadArchiveRequest{
+		ProjectID: projectID, DocumentID: hit.DocumentID, ContextTurns: &zero,
+	})
+	require(t, err)
+	if len(byDoc.Messages) != len(ids) {
+		t.Fatalf("document archive omitted source entries: %+v", byDoc)
+	}
+	for i, id := range ids {
+		assertOriginal(byDoc.Messages[i], id)
+		byEntry, err := reader.ReadArchive(ctx, agent, mcp.ReadArchiveRequest{
+			ProjectID: projectID, EntryID: id, ContextTurns: &zero,
+		})
+		require(t, err)
+		if len(byEntry.Messages) != 1 {
+			t.Fatalf("entry archive = %+v", byEntry)
+		}
+		assertOriginal(byEntry.Messages[0], id)
 	}
 }

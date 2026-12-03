@@ -74,3 +74,34 @@ func assertGraphTestRecall(t *testing.T, out engine.SearchResult, docID string, 
 		}
 	}
 }
+
+func TestGraphModesExpandFromDocumentTitleAcrossDefinesRelation(t *testing.T) {
+	const ds = "project"
+	const title = "provenancebridge"
+	const fact = "Contract defines Permission"
+	e := openTest(t, nil)
+	docA := ingestDoc(t, e, ds, "Source wording", map[string]any{"title": title})
+	docB := ingestDoc(t, e, ds, "Related details", nil)
+	for _, doc := range []engine.IngestResult{docA, docB} {
+		putRecallGraph(t, e, ds, doc,
+			[]EntityInput{{Name: "Contract"}, {Name: "Permission"}},
+			[]EdgeInput{{Source: 0, Target: 1, Relationship: "defines", FactText: fact}})
+	}
+	assertNoLexicalGraphSeeds(t, e, ds, title)
+	scope := []engine.Scope{{DatasetID: ds}}
+	direct := search(t, e, engine.SearchModeChunks, title, scope, engine.SearchFilters{})
+	if len(direct.Hits) != 1 || direct.Hits[0].DocumentID != docA.DocumentID {
+		t.Fatalf("title should match only the source document: %+v", direct.Hits)
+	}
+	for _, mode := range []engine.SearchMode{engine.SearchModeHybrid, engine.SearchModeGraph} {
+		t.Run(string(mode), func(t *testing.T) {
+			out := search(t, e, mode, title, scope, engine.SearchFilters{})
+			if !slices.ContainsFunc(out.Hits, func(hit engine.SearchHit) bool { return hit.DocumentID == docB.DocumentID }) {
+				t.Fatalf("one-hop document missing: %+v", out.Hits)
+			}
+			if out.GraphContext == nil || !slices.Contains(out.GraphContext.Facts, engine.GraphSearchFact{DatasetID: ds, Text: fact}) {
+				t.Fatalf("defines fact missing: %+v", out.GraphContext)
+			}
+		})
+	}
+}

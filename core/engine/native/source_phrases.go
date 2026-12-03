@@ -22,10 +22,11 @@ type SourcePhrase struct {
 }
 
 type sourceEntryTexts struct {
-	Kind      RawEntryKind
-	User      string
-	Assistant string
-	Tool      string
+	Kind       RawEntryKind
+	User       string
+	Assistant  string
+	Tool       string
+	ToolValues []string
 }
 
 func normalizeForPhraseMatch(s string) string {
@@ -48,11 +49,11 @@ func normalizeForPhraseMatch(s string) string {
 	return b.String()
 }
 
-func traceSourceText(payload map[string]any) string {
+func traceSourceText(payload map[string]any) (string, []string) {
 	if len(payload) == 0 {
-		return ""
+		return "", nil
 	}
-	var parts []string
+	var parts, values []string
 	for _, key := range []string{"origin_function", "tool_name", "error_message", "status"} {
 		if v := field(payload, key); v != "" {
 			parts = append(parts, v)
@@ -67,14 +68,38 @@ func traceSourceText(payload map[string]any) string {
 		case string:
 			if strings.TrimSpace(v) != "" {
 				parts = append(parts, v)
+				var decoded any
+				if json.Unmarshal([]byte(v), &decoded) == nil {
+					values = appendSourceJSONValues(values, decoded)
+				}
 			}
 		default:
 			if data, err := json.Marshal(v); err == nil && len(data) > 0 {
 				parts = append(parts, string(data))
+				var decoded any
+				if json.Unmarshal(data, &decoded) == nil {
+					values = appendSourceJSONValues(values, decoded)
+				}
 			}
 		}
 	}
-	return normalizeForPhraseMatch(strings.Join(parts, "\n"))
+	return normalizeForPhraseMatch(strings.Join(parts, "\n")), values
+}
+
+func appendSourceJSONValues(out []string, value any) []string {
+	switch v := value.(type) {
+	case string:
+		out = append(out, normalizeForPhraseMatch(v))
+	case []any:
+		for _, child := range v {
+			out = appendSourceJSONValues(out, child)
+		}
+	case map[string]any:
+		for _, child := range v {
+			out = appendSourceJSONValues(out, child)
+		}
+	}
+	return out
 }
 
 func buildSourceEntryTexts(rows []RawEntryRow) map[string]sourceEntryTexts {
@@ -88,9 +113,11 @@ func buildSourceEntryTexts(rows []RawEntryRow) map[string]sourceEntryTexts {
 				Assistant: normalizeForPhraseMatch(field(row.Payload, "answer")),
 			}
 		case RawEntryKindTrace:
+			text, values := traceSourceText(row.Payload)
 			out[row.ID] = sourceEntryTexts{
-				Kind: RawEntryKindTrace,
-				Tool: traceSourceText(row.Payload),
+				Kind:       RawEntryKindTrace,
+				Tool:       text,
+				ToolValues: values,
 			}
 		}
 	}
@@ -140,7 +167,13 @@ func verifySourcePhrases(candidates []SourcePhrase, claimedIDs, lessonSourceIDs 
 			dropped++
 			continue
 		}
-		if sourceText == "" || !strings.Contains(sourceText, normPhrase) {
+		matched := strings.Contains(sourceText, normPhrase)
+		if !matched && role == "tool" {
+			matched = slices.ContainsFunc(entry.ToolValues, func(value string) bool {
+				return strings.Contains(value, normPhrase)
+			})
+		}
+		if !matched {
 			dropped++
 			continue
 		}

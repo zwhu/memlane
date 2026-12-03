@@ -11,25 +11,25 @@ import (
 )
 
 const (
-	GraphLexicalTargetEntity  = "entity"
-	GraphLexicalTargetEdge    = "edge"
-	maxGraphLexicalTextRunes  = 2048
-	graphEligibleMatchBudget  = 24
+	GraphLexicalTargetEntity = "entity"
+	GraphLexicalTargetEdge   = "edge"
+	maxGraphLexicalTextRunes = 2048
+	graphEligibleMatchBudget = 24
 )
+
+const staticCodeEdgeEndpointsSQL = `EXISTS(SELECT 1 FROM entities endpoint
+ WHERE endpoint.dataset_id=g.dataset_id AND endpoint.id IN (g.src_id,g.dst_id)
+ AND endpoint.entity_type IN ('CodeFile','Symbol'))`
 
 const activeGraphLexicalSQL = `(
  (graph_lexical.target_kind='entity' AND EXISTS(SELECT 1 FROM entities e
    WHERE e.dataset_id=graph_lexical.dataset_id AND e.id=graph_lexical.target_id AND e.entity_type NOT IN ('CodeFile','Symbol')))
  OR (graph_lexical.target_kind='edge' AND EXISTS(SELECT 1 FROM edges g
-   WHERE g.dataset_id=graph_lexical.dataset_id AND g.id=graph_lexical.target_id AND g.superseded_by IS NULL AND g.rel<>'defines'))
+   WHERE g.dataset_id=graph_lexical.dataset_id AND g.id=graph_lexical.target_id AND g.superseded_by IS NULL AND NOT ` + staticCodeEdgeEndpointsSQL + `))
 )`
 
 func isStaticCodeEntityType(entityType string) bool {
 	return entityType == "CodeFile" || entityType == "Symbol"
-}
-
-func isStaticCodeEdgeRel(rel string) bool {
-	return rel == "defines"
 }
 
 func graphEntityTexts(name, entityType string, normAliases []string, summary string) (display, lexical string) {
@@ -101,7 +101,7 @@ const graphEdgeLexicalRowsSQL = `SELECT g.dataset_id,g.id,g.fact_text,src.name,g
  FROM edges g
  JOIN entities src ON src.dataset_id=g.dataset_id AND src.id=g.src_id
  JOIN entities dst ON dst.dataset_id=g.dataset_id AND dst.id=g.dst_id
- WHERE g.superseded_by IS NULL AND g.rel<>'defines'`
+ WHERE g.superseded_by IS NULL AND NOT ` + staticCodeEdgeEndpointsSQL + ``
 
 func scanGraphEntityLexical(rows *sql.Rows) (graphLexicalRow, error) {
 	row := graphLexicalRow{Kind: GraphLexicalTargetEntity}
@@ -470,7 +470,7 @@ func graphLexicalEdges(ctx context.Context, tx *sql.Tx, ds string, ids []string,
 	}
 	docFilter, docArgs := graphDocumentFilter(filter)
 	query := `SELECT ` + edgeColumns + ` FROM edges g WHERE dataset_id=?1 AND id IN (SELECT value FROM json_each(?2))
- AND superseded_by IS NULL AND rel<>'defines'` + graphLexicalEdgeSourceSQL("?1", excludeCode, docFilter)
+ AND superseded_by IS NULL AND NOT ` + staticCodeEdgeEndpointsSQL + graphLexicalEdgeSourceSQL("?1", excludeCode, docFilter)
 	rows, err := tx.QueryContext(ctx, query, append([]any{ds, jsonList(ids)}, docArgs...)...)
 	if err != nil {
 		return nil, err

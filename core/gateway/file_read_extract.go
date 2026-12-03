@@ -69,10 +69,20 @@ func extractAuthorizedFileReads(projectAliases []string, workspace string, conte
 
 	params := unpackTraceParams(fields)
 	var rawPaths []string
+	var workdir string
 	if _, isDirect := directFileReadTools[toolLower]; isDirect {
 		rawPaths = extractDirectFileReadPaths(params)
 	} else if _, isShell := shellFileReadTools[toolLower]; isShell {
 		rawPaths = extractShellReadPaths(params)
+		for _, key := range []string{"workdir", "cwd"} {
+			workdir = strings.TrimSpace(stringField(params, key))
+			if workdir == "" {
+				workdir = strings.TrimSpace(stringField(fields, key))
+			}
+			if workdir != "" {
+				break
+			}
+		}
 	} else {
 		return nil
 	}
@@ -87,6 +97,19 @@ func extractAuthorizedFileReads(projectAliases []string, workspace string, conte
 	canonWorkspace := ""
 	if strings.TrimSpace(workspace) != "" {
 		canonWorkspace = resolveCanonicalAllowMissing(workspace)
+	}
+	if workdir != "" {
+		if !filepath.IsAbs(workdir) {
+			base := canonWorkspace
+			if base == "" {
+				base = roots[0]
+			}
+			workdir = filepath.Join(base, workdir)
+		}
+		canonWorkspace = resolveCanonicalAllowMissing(workdir)
+		if !workdirInProject(canonWorkspace, roots) {
+			return nil
+		}
 	}
 
 	seen := make(map[string]struct{}, len(rawPaths))
@@ -181,13 +204,82 @@ func extractShellReadPaths(params map[string]any) []string {
 	if cmd == "" {
 		return nil
 	}
-	// Reject write redirections or subshells.
-	if strings.ContainsAny(cmd, ">`") || strings.Contains(cmd, "$(") {
+	var paths []string
+	for _, segment := range shellReadSegments(cmd) {
+		tokens := splitSimpleShellTokens(segment)
+		if len(tokens) == 0 {
+			continue
+		}
+		// A directory change makes subsequent relative operands ambiguous.
+		switch tokens[0] {
+		case "cd", "pushd", "popd", "source", ".":
+			return nil
+		}
+		paths = append(paths, shellReadOperands(tokens)...)
+	}
+	return paths
+}
+
+func shellReadSegments(command string) []string {
+	// Compound shell constructs can change the interpretation of separators.
+	// Leave those commands out of the file-read index.
+	var segments []string
+	var quote byte
+	start := 0
+	unsafe := false
+	for i := 0; i < len(command); i++ {
+		ch := command[i]
+		if quote != '\'' && ch == '\\' {
+			if i+1 == len(command) || command[i+1] == '\n' || quote == '"' {
+				return nil
+			}
+			i++
+			continue
+		}
+		if quote != '\'' && (ch == '`' || ch == '$' && i+1 < len(command) && command[i+1] == '(') {
+			return nil
+		}
+		if quote != 0 {
+			if ch == quote {
+				quote = 0
+			} else if quote == '"' && ch == '$' {
+				unsafe = true
+			}
+			continue
+		}
+		switch ch {
+		case '\'', '"':
+			quote = ch
+		case '(', ')', '{', '}', '#':
+			return nil
+		case '$', '<', '>', '~':
+			unsafe = true
+			if ch == '<' && i+1 < len(command) && command[i+1] == '<' {
+				return nil
+			}
+		case '&', '|', ';', '\n':
+			if ch == '&' && (i+1 == len(command) || command[i+1] != '&') {
+				return nil
+			}
+			if !unsafe {
+				segments = append(segments, command[start:i])
+			}
+			if (ch == '&' || ch == '|') && i+1 < len(command) && command[i+1] == ch {
+				i++
+			}
+			start, unsafe = i+1, false
+		}
+	}
+	if quote != 0 {
 		return nil
 	}
-	// Inspect first segment before any pipe.
-	seg := strings.TrimSpace(strings.SplitN(cmd, "|", 2)[0])
-	tokens := splitSimpleShellTokens(seg)
+	if !unsafe {
+		segments = append(segments, command[start:])
+	}
+	return segments
+}
+
+func shellReadOperands(tokens []string) []string {
 	if len(tokens) < 2 {
 		return nil
 	}
@@ -366,6 +458,15 @@ func canonicalProjectRoots(aliases []string, workspace string) []string {
 		add(workspace)
 	}
 	return roots
+}
+
+func workdirInProject(path string, roots []string) bool {
+	for _, root := range roots {
+		if path == root || strings.HasPrefix(path, root+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
 }
 
 func normalizeRepoRelativePath(raw, canonWorkspace string, roots []string) (string, bool) {

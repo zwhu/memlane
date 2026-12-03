@@ -192,8 +192,8 @@ func TestSearchMatchesVerifiedPhraseDisplaysConclusionAndMultiChunkZeroOnly(t *t
 		t.Fatalf("expected conclusion snippet, got %q", searchRes.Hits[0].Snippet)
 	}
 	sourceIDs, _ := searchRes.Hits[0].Metadata["source_entry_ids"].([]string)
-	if len(sourceIDs) != 1 || sourceIDs[0] != "qa-100" {
-		t.Fatalf("metadata source_entry_ids = %#v, want [qa-100]", searchRes.Hits[0].Metadata["source_entry_ids"])
+	if len(sourceIDs) != 1 || sourceIDs[0] != qaEntryID {
+		t.Fatalf("metadata source_entry_ids = %#v, want [%s]", searchRes.Hits[0].Metadata["source_entry_ids"], qaEntryID)
 	}
 
 	// Fabricated phrase must not match.
@@ -349,5 +349,26 @@ func TestStrictHookRelevanceBlocksChitchatAndUnrelatedQueries(t *testing.T) {
 	must(t, err)
 	if len(rel.Hits) != 1 {
 		t.Fatalf("relevant strict hook query should match, got %+v", rel.Hits)
+	}
+}
+
+func TestVerifySourcePhrasesDecodesStructuredToolOutput(t *testing.T) {
+	const phrase = `unknown column "tenant_id"`
+	for _, output := range []any{
+		map[string]any{"stderr": []any{map[string]any{"message": phrase}}},
+		`{"stderr":[{"message":"unknown column \"tenant_id\""}]}`,
+	} {
+		texts := buildSourceEntryTexts([]RawEntryRow{{
+			ID: "trace", Kind: RawEntryKindTrace,
+			Payload: map[string]any{"method_return_value": output},
+		}})
+		candidates := []SourcePhrase{
+			{EntryID: "trace", Role: "tool", Phrase: phrase},
+			{EntryID: "trace", Role: "assistant", Phrase: phrase},
+		}
+		verified, dropped := verifySourcePhrases(candidates, []string{"trace"}, []string{"trace"}, texts)
+		if len(verified) != 1 || verified[0] != candidates[0] || dropped != 1 {
+			t.Fatalf("output %v: verified=%v dropped=%d", output, verified, dropped)
+		}
 	}
 }

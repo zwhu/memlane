@@ -3,6 +3,7 @@ package gateway
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -134,6 +135,40 @@ func TestExtractAuthorizedFileReadsHostsDeletedAndSecurity(t *testing.T) {
 			got := extractAuthorizedFileReads([]string{root}, root, tc.content)
 			if len(got) != 0 {
 				t.Fatalf("expected 0 file reads for %s, got %+v", tc.name, got)
+			}
+		})
+	}
+}
+
+func TestShellReadOperandsRespectWorkdirAndCommandBoundaries(t *testing.T) {
+	root := t.TempDir()
+	pkg := filepath.Join(root, "pkg")
+	for _, tc := range []struct {
+		name, command, dirKey, dir string
+		want                       []string
+	}{
+		{"workdir", "cat x.go", "workdir", pkg, []string{"pkg/x.go"}},
+		{"cwd", "cat x.go", "cwd", pkg, []string{"pkg/x.go"}},
+		{"operators", "cat a.go && echo b.go || head -n 3 c.go; nl d.go | tail -n 2\ncat e.go", "", "", []string{"a.go", "c.go", "d.go", "e.go"}},
+		{"quoted", "cat 'a;b|c.go' && echo b.go", "", "", []string{"a;b|c.go"}},
+		{"unsafe operands", "cat \"$TARGET\"; cat a.go < input; cat b.go > output; cat safe.go", "", "", []string{"safe.go"}},
+		{"outside", "cat ../../x.go", "workdir", pkg, nil},
+		{"outside workdir", "cat x.go", "workdir", filepath.Dir(root), nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			params := map[string]any{"command": tc.command}
+			if tc.dirKey != "" {
+				params[tc.dirKey] = tc.dir
+			}
+			reads := extractAuthorizedFileReads([]string{root}, root, map[string]any{
+				"tool_name": "exec_command", "status": "success", "arguments": params,
+			})
+			var paths []string
+			for _, read := range reads {
+				paths = append(paths, read.RelPath)
+			}
+			if !slices.Equal(paths, tc.want) {
+				t.Fatalf("paths = %v, want %v", paths, tc.want)
 			}
 		})
 	}

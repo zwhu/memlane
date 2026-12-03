@@ -924,12 +924,13 @@ func (e *Engine) commitSessionWindow(ctx context.Context, tx *sql.Tx, ds, attemp
 		body := lesson.Statement
 		hash := contentHash(body)
 		metaMap := map[string]any{
-			"lesson_type":   lesson.Type,
-			"state_key":     lesson.StateKey,
-			"session_id":    result.session,
-			"source_qa_ids": sourceQA,
-			"why_learned":   lesson.WhyLearned,
-			"node_set":      []string{"session_learnings"},
+			"lesson_type":      lesson.Type,
+			"state_key":        lesson.StateKey,
+			"session_id":       result.session,
+			"source_qa_ids":    sourceQA,
+			"source_entry_ids": lesson.Sources,
+			"why_learned":      lesson.WhyLearned,
+			"node_set":         []string{"session_learnings"},
 		}
 		if len(lesson.SourcePhrases) > 0 {
 			metaMap["source_phrases"] = lesson.SourcePhrases
