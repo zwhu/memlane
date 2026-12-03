@@ -220,11 +220,12 @@ type connectionView struct {
 }
 
 type managedHookStatus struct {
-	installed     bool
-	needsRepair   bool
-	pluginVersion string
-	configPath    string
-	configModAt   float64
+	installed       bool
+	needsRepair     bool
+	bindingMismatch bool
+	pluginVersion   string
+	configPath      string
+	configModAt     float64
 }
 
 const (
@@ -351,7 +352,7 @@ func supportedHookEvent(hostKind, event string) bool {
 	}
 }
 
-func scanHookEventGroups(groups map[string]any, hostKind, name, binaryPath string, legacyLayout bool) (installed bool, needsRepair bool) {
+func scanHookEventGroups(groups map[string]any, hostKind, name, binaryPath string, legacyLayout bool, expectedGatewayURL, expectedKeyFile string) (installed, needsRepair, bindingMismatch bool) {
 	for event, raw := range groups {
 		rows, ok := raw.([]any)
 		if !ok {
@@ -364,9 +365,18 @@ func scanHookEventGroups(groups map[string]any, hostKind, name, binaryPath strin
 		ctx := agents.HookCommandContext{HostKind: hostKind, Event: event, GroupName: name, BinaryPath: binaryPath}
 		inspect := func(row map[string]any) {
 			kind := agents.ClassifyHookEntry(row, ctx)
-			if kind != agents.HookCommandOther {
-				installed = true
-				needsRepair = needsRepair || kind == agents.HookCommandManagedLegacy || legacyLayout || !supportedHookEvent(hostKind, event)
+			if kind == agents.HookCommandOther {
+				return
+			}
+			installed = true
+			needsRepair = needsRepair || kind == agents.HookCommandManagedLegacy || legacyLayout || !supportedHookEvent(hostKind, event)
+			if kind == agents.HookCommandManagedCurrent && (expectedGatewayURL != "" || expectedKeyFile != "") {
+				actualGatewayURL, actualKeyFile, ok := agents.ManagedHookCommandBinding(row, ctx)
+				if !ok || (expectedGatewayURL != "" && !agents.SameLoopbackGatewayURL(actualGatewayURL, expectedGatewayURL)) ||
+					(expectedKeyFile != "" && !agents.SameHookKeyFile(actualKeyFile, expectedKeyFile)) {
+					needsRepair = true
+					bindingMismatch = true
+				}
 			}
 		}
 		for _, row := range rows {
@@ -381,32 +391,33 @@ func scanHookEventGroups(groups map[string]any, hostKind, name, binaryPath strin
 			}
 		}
 	}
-	return installed, needsRepair
+	return installed, needsRepair, bindingMismatch
 }
 
-func scanHooksFile(path, kind, binaryPath string) (installed bool, needsRepair bool) {
+func scanHooksFile(path, kind, binaryPath, expectedGatewayURL, expectedKeyFile string) (installed, needsRepair, bindingMismatch bool) {
 	raw, err := agents.SafeReadFile(path, managedHookConfigLimit)
 	if err != nil {
-		return false, false
+		return false, false, false
 	}
 	doc, err := agents.ParseJSONC(raw)
 	if err != nil {
-		return false, false
+		return false, false, false
 	}
 	wrapper, wrapped := doc["hooks"].(map[string]any)
 	if kind != agents.HostAntigravity {
 		if wrapped {
 			v := doc["version"]
 			legacyLayout := kind == agents.HostTraeIDE && v != float64(1) && v != json.Number("1")
-			return scanHookEventGroups(wrapper, kind, "", binaryPath, legacyLayout)
+			return scanHookEventGroups(wrapper, kind, "", binaryPath, legacyLayout, expectedGatewayURL, expectedKeyFile)
 		}
-		return scanHookEventGroups(doc, kind, "", binaryPath, kind == agents.HostTraeIDE)
+		return scanHookEventGroups(doc, kind, "", binaryPath, kind == agents.HostTraeIDE, expectedGatewayURL, expectedKeyFile)
 	}
 
 	merge := func(groups map[string]any, name string, legacyLayout bool) {
-		inst, repair := scanHookEventGroups(groups, kind, name, binaryPath, legacyLayout)
+		inst, repair, mismatch := scanHookEventGroups(groups, kind, name, binaryPath, legacyLayout, expectedGatewayURL, expectedKeyFile)
 		installed = installed || inst
 		needsRepair = needsRepair || repair
+		bindingMismatch = bindingMismatch || mismatch
 	}
 	merge(doc, "", true)
 	for name, value := range doc {
@@ -414,35 +425,35 @@ func scanHooksFile(path, kind, binaryPath string) (installed bool, needsRepair b
 			merge(group, name, name != "memlane")
 		}
 	}
-	return installed, needsRepair
+	return installed, needsRepair, bindingMismatch
 }
 
-func inspectManagedHookStatus(kind, profileDir, binaryPath string) managedHookStatus {
+func inspectManagedHookStatus(kind, profileDir, binaryPath, expectedGatewayURL, expectedKeyFile string) managedHookStatus {
 	if strings.TrimSpace(profileDir) == "" {
 		return managedHookStatus{}
 	}
 	if kind == agents.HostPi {
-		bindingPath, installed, repair := hooks.InspectPiExtension(profileDir)
+		bindingPath, installed, repair, mismatch := hooks.InspectPiExtensionWithExpected(profileDir, expectedGatewayURL, expectedKeyFile)
 		if installed {
-			return managedHookStatus{installed: true, needsRepair: repair, pluginVersion: "memlane-pi", configPath: bindingPath, configModAt: fileModUnix(bindingPath)}
+			return managedHookStatus{installed: true, needsRepair: repair, bindingMismatch: mismatch,
+				pluginVersion: "memlane-pi", configPath: bindingPath, configModAt: fileModUnix(bindingPath)}
 		}
-		return managedHookStatus{needsRepair: repair}
+		return managedHookStatus{needsRepair: repair, bindingMismatch: mismatch}
 	}
 
 	if kind == agents.HostTraeX {
 		// Current traecli loads hooks from <profile>/cli/hooks.json and ignores deprecated <profile>/hooks.json.
 		cliHooksPath := filepath.Join(profileDir, "cli", "hooks.json")
-		activeInstalled, activeRepair := scanHooksFile(cliHooksPath, kind, binaryPath)
-		deprecatedInstalled, _ := scanHooksFile(filepath.Join(profileDir, "hooks.json"), kind, binaryPath)
+		activeInstalled, activeRepair, activeMismatch := scanHooksFile(cliHooksPath, kind, binaryPath, expectedGatewayURL, expectedKeyFile)
+		deprecatedInstalled, _, _ := scanHooksFile(filepath.Join(profileDir, "hooks.json"), kind, binaryPath, "", "")
 		var result managedHookStatus
 		if activeInstalled {
 			result.installed = true
 			result.pluginVersion = "memlane-hook"
 			result.configPath = cliHooksPath
 			result.configModAt = fileModUnix(cliHooksPath)
-			if activeRepair {
-				result.needsRepair = true
-			}
+			result.needsRepair = activeRepair
+			result.bindingMismatch = activeMismatch
 		}
 		if deprecatedInstalled {
 			result.needsRepair = true
@@ -451,11 +462,12 @@ func inspectManagedHookStatus(kind, profileDir, binaryPath string) managedHookSt
 	}
 
 	hooksPath := filepath.Join(profileDir, "hooks.json")
-	inst, repair := scanHooksFile(hooksPath, kind, binaryPath)
+	inst, repair, mismatch := scanHooksFile(hooksPath, kind, binaryPath, expectedGatewayURL, expectedKeyFile)
 	if !inst {
 		return managedHookStatus{}
 	}
-	return managedHookStatus{installed: true, needsRepair: repair, pluginVersion: "memlane-hook", configPath: hooksPath, configModAt: fileModUnix(hooksPath)}
+	return managedHookStatus{installed: true, needsRepair: repair, bindingMismatch: mismatch,
+		pluginVersion: "memlane-hook", configPath: hooksPath, configModAt: fileModUnix(hooksPath)}
 }
 
 type captureActivityStats struct {
@@ -581,6 +593,7 @@ func (s *Server) listConnections(w http.ResponseWriter, r *http.Request) {
 		hostByKind[host.Kind] = host
 	}
 	checkedAt := float64(time.Now().UnixMilli()) / 1000
+	expectedGatewayURL := strings.TrimSpace(s.cfg.GatewayURL)
 	force := r.URL.Query().Get("force") == "1"
 	out := make([]connectionView, 0, len(hosts)+len(registered))
 	seen := map[string]bool{}
@@ -605,15 +618,29 @@ func (s *Server) listConnections(w http.ResponseWriter, r *http.Request) {
 		row.NewSessions = stats.newSessions
 		if isCaptureManagedHostKind(a.Kind) && row.Detected {
 			binaryPath := s.hookBinaryPath(a.Kind, row.Profile)
-			hookStatus := inspectManagedHookStatus(a.Kind, row.Profile, binaryPath)
+			expectedKeyFile := strings.TrimSpace(a.KeyFile)
+			hookStatus := inspectManagedHookStatus(a.Kind, row.Profile, binaryPath, expectedGatewayURL, expectedKeyFile)
 			row.NeedsHookRepair = hookStatus.needsRepair
 			var trustReport agents.HostHookTrustReport
-			if hookStatus.installed && (a.Kind == agents.HostCodex || a.Kind == agents.HostTraeX) {
+			if hookStatus.installed && !hookStatus.bindingMismatch && (a.Kind == agents.HostCodex || a.Kind == agents.HostTraeX) {
 				trustReport = probeHostHookTrustCached(ctx, a.Kind, detectedHost.Executable, row.Profile, binaryPath, force)
 			}
 			if hookStatus.installed || (a.Kind != agents.HostPi && stats.newSessions > 0) {
 				row.Status = "configured_pending_new_session"
 				switch {
+				case hookStatus.bindingMismatch:
+					row.NeedsHookRepair = true
+					row.EnvironmentVerified = false
+					row.PluginVersion = hookStatus.pluginVersion
+					row.LastReceiptAt = stats.lastSavedAt
+					row.Capture = &connectionCaptureState{
+						State:       "needs_hook_repair",
+						Permission:  "observed",
+						Reason:      "hook_binding_mismatch",
+						SavedCount:  stats.savedCount,
+						LastSavedAt: stats.lastSavedAt,
+						CheckedAt:   checkedAt,
+					}
 				case trustReport.NeedsTrust():
 					row.NeedsHookTrust = true
 					row.UntrustedHookCount = trustReport.UntrustedCount

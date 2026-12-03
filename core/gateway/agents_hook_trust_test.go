@@ -263,6 +263,147 @@ func TestConnectionsNeedsHookTrustOverridesHistoricalReceiptAndCaches(t *testing
 	}
 }
 
+func TestConnectionsHookBindingAgainstHistoricalReceipt(t *testing.T) {
+	const expectedURL = "http://127.0.0.1:18174/"
+	const matchingURL = "http://localhost:18174"
+	const wrongPort = "http://localhost:18175"
+	for _, tc := range []struct {
+		name, host, hookURL string
+		oldKey, deprecated  bool
+		wantMismatch        bool
+	}{
+		{name: "Codex old key", host: agents.HostCodex, hookURL: matchingURL, oldKey: true, wantMismatch: true},
+		{name: "Codex wrong port", host: agents.HostCodex, hookURL: wrongPort, wantMismatch: true},
+		{name: "Codex matching aliases", host: agents.HostCodex, hookURL: matchingURL},
+		{name: "Pi old key", host: agents.HostPi, hookURL: matchingURL, oldKey: true, wantMismatch: true},
+		{name: "Pi wrong port", host: agents.HostPi, hookURL: wrongPort, wantMismatch: true},
+		{name: "TRAE CLI wrong port", host: agents.HostTraeX, hookURL: wrongPort, wantMismatch: true},
+		{name: "TRAE CLI deprecated file only affects repair", host: agents.HostTraeX, hookURL: matchingURL, deprecated: true},
+		{name: "Antigravity named group", host: agents.HostAntigravity, hookURL: wrongPort, wantMismatch: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			home := t.TempDir()
+			profile := filepath.Join(home, "profile")
+			key := filepath.Join(home, "current-store", "agent.key")
+			writeHookStatusConfig(t, key, "test-key")
+			hookDir := filepath.Join(home, "hook-store")
+			hookKey := filepath.Join(hookDir, "agent.key")
+			if tc.oldKey {
+				hookKey = filepath.Join(home, "old-store", "agent.key")
+				writeHookStatusConfig(t, hookKey, "test-key")
+			} else if err := os.Symlink(filepath.Dir(key), hookDir); err != nil {
+				t.Fatal(err)
+			}
+
+			executable := filepath.Join(home, "bin", tc.host)
+			counter := filepath.Join(home, "trust-probe.log")
+			pluginVersion := "memlane-hook"
+			if tc.host == agents.HostPi {
+				pluginVersion = "memlane-pi"
+				executable = writeSyntheticExecutable(t, executable)
+				if _, err := hooks.InstallHostConfig(hooks.InstallOptions{
+					Host: tc.host, ProfileDir: profile, GatewayURL: tc.hookURL, KeyFile: hookKey, Apply: true,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				hookPath := filepath.Join(profile, "hooks.json")
+				if tc.host == agents.HostTraeX {
+					hookPath = filepath.Join(profile, "cli", "hooks.json")
+				}
+				command := fmt.Sprintf("/bin/memlane hook %s Stop --gateway-url '%s' --key-file '%s'", tc.host, tc.hookURL, hookKey)
+				group := "hooks"
+				if tc.host == agents.HostAntigravity {
+					group = "memlane"
+				}
+				writeHookStatusConfig(t, hookPath, fmt.Sprintf(`{%q:{"Stop":[{"hooks":[{"type":"command","command":%q}]}]}}`, group, command))
+				if tc.deprecated {
+					oldCommand := strings.Replace(command, matchingURL, wrongPort, 1)
+					writeHookStatusConfig(t, filepath.Join(profile, "hooks.json"), fmt.Sprintf(`{"hooks":{"Stop":[{"type":"command","command":%q}]}}`, oldCommand))
+				}
+				trustStatus := "trusted"
+				if tc.wantMismatch {
+					trustStatus = "untrusted"
+				}
+				response := fmt.Sprintf(`{"id":2,"result":{"data":[{"hooks":[{"eventName":"Stop","key":%q,"command":%q,"sourcePath":%q,"enabled":true,"trustStatus":%q}]}]}}`,
+					hookPath+":Stop:0:0", command, hookPath, trustStatus)
+				responsePath := filepath.Join(home, "hooks-list.json")
+				writeHookStatusConfig(t, responsePath, response+"\n")
+				executable = writeFakeHookTrustCLI(t, executable, responsePath, counter)
+			}
+
+			store := openHookConnectionStore(t)
+			if err := store.UpsertAgent(ctx, domain.Agent{
+				ID: "agent-" + tc.host, Kind: tc.host, Name: tc.host, PrincipalID: "u-binding",
+				DefaultAccess: domain.AccessMaintain, HostProfile: profile, KeyFile: key,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := store.ReserveCaptureReceipt(ctx, domain.CaptureReceipt{
+				CaptureKey: "historical-binding", UserID: "u-binding", DatasetID: "ds-1", SessionID: "old-session",
+				MessageID: "m-1", PayloadSHA256: "sha-1", EntryType: "capture_qa",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.MarkCaptureReceiptSaved(ctx, "historical-binding", "entry-1"); err != nil {
+				t.Fatal(err)
+			}
+			eng := newContractMockEngine()
+			srv, err := gateway.NewServer(gateway.Config{
+				Store: store, Engine: eng, Projector: eng, ManagementToken: contractMgmtToken, GatewayURL: " " + expectedURL + " ",
+				DiscoveryOptions: agents.DiscoveryOptions{
+					Home: home, Kinds: []string{tc.host}, AppDirs: []string{home},
+					LookPath: func(string) (string, error) { return "", os.ErrNotExist },
+					Environ:  func(string) string { return "" },
+					RuntimeOverrides: map[string]agents.HostOverride{
+						tc.host: {Executable: executable, ProfileDir: profile},
+					},
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			code, body := doHTTPJSON(t, srv, http.MethodGet, "/v1/connections?force=1", "", mgmtHeaders())
+			if code != http.StatusOK {
+				t.Fatalf("GET /v1/connections = %d: %+v", code, body)
+			}
+			var row map[string]any
+			for _, item := range body["connections"].([]any) {
+				candidate := item.(map[string]any)
+				if candidate["instance_id"] == "agent-"+tc.host {
+					row = candidate
+					break
+				}
+			}
+			assertHookConnection(t, row, tc.host, "configured_pending_new_session", tc.wantMismatch || tc.deprecated)
+			capture, _ := row["capture"].(map[string]any)
+			lastReceipt, _ := row["last_receipt_at"].(float64)
+			checkedAt, _ := capture["checked_at"].(float64)
+			if row["plugin_version"] != pluginVersion || row["new_sessions"] != float64(1) || lastReceipt <= 0 ||
+				capture["last_saved_at"] != lastReceipt || capture["saved_count"] != float64(1) ||
+				capture["permission"] != "observed" || checkedAt <= 0 {
+				t.Fatalf("expected installed plugin and historical receipt: %+v", row)
+			}
+			if tc.wantMismatch {
+				if row["environment_verified"] == true || capture["state"] != "needs_hook_repair" || capture["reason"] != "hook_binding_mismatch" {
+					t.Fatalf("expected binding repair to override trust and historical capture: %+v", row)
+				}
+				if _, err := os.Stat(counter); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("binding mismatch should skip the trust probe, counter stat = %v", err)
+				}
+			} else {
+				if row["environment_verified"] != true || capture["state"] != "healthy" || capture["reason"] != nil {
+					t.Fatalf("expected healthy capture with matching active binding: %+v", row)
+				}
+				if _, err := os.Stat(counter); err != nil {
+					t.Fatalf("matching active binding should probe trust: %v", err)
+				}
+			}
+		})
+	}
+}
+
 func TestConnectionsStaleReceiptDowngradesAfterHookRewrite(t *testing.T) {
 	ctx := context.Background()
 	home := t.TempDir()

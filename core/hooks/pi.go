@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	pi "github.com/zwhu/memlane/engine/agents/pi"
 	"github.com/zwhu/memlane/kit/agents"
@@ -73,33 +74,43 @@ func managedPiBinding(doc object) bool {
 // InspectPiExtension reports the current local integration and whether an
 // existing Memlane binding needs repair. A binding alone cannot load in Pi.
 func InspectPiExtension(profile string) (bindingPath string, installed, needsRepair bool) {
+	bindingPath, installed, needsRepair, _ = InspectPiExtensionWithExpected(profile, "", "")
+	return bindingPath, installed, needsRepair
+}
+
+// InspectPiExtensionWithExpected also checks the managed binding against the current gateway and key file.
+func InspectPiExtensionWithExpected(profile, expectedGatewayURL, expectedKeyFile string) (bindingPath string, installed, needsRepair, bindingMismatch bool) {
+	expectedGatewayURL = strings.TrimSpace(expectedGatewayURL)
+	expectedKeyFile = strings.TrimSpace(expectedKeyFile)
 	dir := piExtensionDir(profile)
 	bindingPath = filepath.Join(dir, "host-binding.json")
 	raw, err := agents.SafeReadFile(bindingPath, 1<<20)
 	if err != nil {
-		return bindingPath, false, false
+		return bindingPath, false, false, false
 	}
 	binding, err := agents.ParseJSONC(raw)
 	if err != nil || !managedPiBinding(binding) {
-		return bindingPath, false, false
+		return bindingPath, false, false, false
 	}
 	gateway, _ := binding["gateway_url"].(string)
 	key, _ := binding["token_file"].(string)
 	if ValidateGatewayURL(gateway) != nil || !filepath.IsAbs(key) || piAlternativeEntrypoint(dir) != nil {
-		return bindingPath, false, true
+		return bindingPath, false, true, false
 	}
+	bindingMismatch = (expectedGatewayURL != "" && !agents.SameLoopbackGatewayURL(gateway, expectedGatewayURL)) ||
+		(expectedKeyFile != "" && !agents.SameHookKeyFile(key, expectedKeyFile))
 	files, err := readPiExtensionFiles(dir)
 	if err != nil {
-		return bindingPath, false, true
+		return bindingPath, false, true, bindingMismatch
 	}
 	if !slices.ContainsFunc(files, func(asset piExtensionFile) bool {
 		return !bytes.Equal(asset.current, asset.embedded)
 	}) {
-		return bindingPath, true, false
+		return bindingPath, true, bindingMismatch, bindingMismatch
 	}
 	return bindingPath, !slices.ContainsFunc(files, func(asset piExtensionFile) bool {
 		return !asset.official()
-	}), true
+	}), true, bindingMismatch
 }
 
 func piAlternativeEntrypoint(dir string) error {

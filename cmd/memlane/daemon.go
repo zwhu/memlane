@@ -44,6 +44,8 @@ type StackConfig struct {
 	AgentTokens                     map[string]string
 	DaemonStatus                    func(context.Context) map[string]any
 	DiscoveryOptions                agents.DiscoveryOptions
+	GatewayURL                      string
+	DiscoverHostWorkspaces          bool
 	HookBinaryPath                  string
 	HookBinaryPathFn                func(hostKind, profileDir string) string
 	OutputLanguage                  string
@@ -135,6 +137,7 @@ func mountGatewayStack(ctx context.Context, cfg StackConfig) (_ *GatewayStack, e
 	server, err := gateway.NewServer(gateway.Config{
 		Store: cfg.Store, Engine: adapter, Models: adapter, Projector: adapter,
 		ManagementToken: cfg.ManagementToken, AgentTokens: cfg.AgentTokens, DaemonStatus: cfg.DaemonStatus,
+		GatewayURL: cfg.GatewayURL, DiscoverHostWorkspaces: cfg.DiscoverHostWorkspaces,
 		DiscoveryOptions:  cfg.DiscoveryOptions,
 		HookBinaryPath:    cfg.HookBinaryPath,
 		HookBinaryPathFn:  cfg.HookBinaryPathFn,
@@ -304,6 +307,7 @@ func serveResolvedDaemon(ctx context.Context, cfg runtimeConfig, resolved resolv
 		}
 	}
 	stackCfg := StackConfig{ManagementToken: management, CompletionToken: completionToken,
+		GatewayURL: cfg.GatewayURL, DiscoverHostWorkspaces: true,
 		BridgeTokenFile: cfg.CompletionTokenFile, OutputLanguage: cfg.OutputLanguage,
 		BridgeEndpoint: strings.TrimRight(cfg.GatewayURL, "/") + "/v1"}
 	if exe, err := os.Executable(); err == nil && filepath.IsAbs(exe) && !isEphemeralExecutable(exe) {

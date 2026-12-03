@@ -73,6 +73,39 @@ func ValidLoopbackHTTPURL(raw string) bool {
 	return err == nil && n != 0
 }
 
+// SameLoopbackGatewayURL reports whether both URLs address the same local gateway port.
+func SameLoopbackGatewayURL(actual, expected string) bool {
+	if !ValidLoopbackHTTPURL(actual) || !ValidLoopbackHTTPURL(expected) {
+		return false
+	}
+	actualURL, _ := url.Parse(actual)
+	expectedURL, _ := url.Parse(expected)
+	actualPort, _ := strconv.ParseUint(actualURL.Port(), 10, 16)
+	expectedPort, _ := strconv.ParseUint(expectedURL.Port(), 10, 16)
+	return actualPort == expectedPort
+}
+
+// SameHookKeyFile reports whether the hook key is a regular file matching the expected path.
+func SameHookKeyFile(actual, expected string) bool {
+	if !filepath.IsAbs(actual) || !filepath.IsAbs(expected) {
+		return false
+	}
+	actualInfo, err := os.Stat(actual)
+	if err != nil || !actualInfo.Mode().IsRegular() {
+		return false
+	}
+	expectedInfo, err := os.Stat(expected)
+	if err == nil {
+		return expectedInfo.Mode().IsRegular() && os.SameFile(actualInfo, expectedInfo)
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	actualPath, err := filepath.EvalSymlinks(actual)
+	expectedPath, ok := canonicalMissingHookBinary(expected)
+	return err == nil && ok && actualPath == expectedPath
+}
+
 func hookConnectionArgs(words []string) bool {
 	return len(words) == 4 && words[0] == "--gateway-url" && ValidLoopbackHTTPURL(words[1]) &&
 		words[2] == "--key-file" && filepath.IsAbs(words[3])
@@ -216,4 +249,13 @@ func ClassifyHookEntry(entry map[string]any, ctx HookCommandContext) HookCommand
 	}
 	command, _ := entry["command"].(string)
 	return ClassifyHookCommand(command, entry["_memlane_managed"] == "memlane-hook", ctx)
+}
+
+// ManagedHookCommandBinding extracts the binding from a current Memlane hook command.
+func ManagedHookCommandBinding(entry map[string]any, ctx HookCommandContext) (gatewayURL, keyFile string, ok bool) {
+	if ClassifyHookEntry(entry, ctx) != HookCommandManagedCurrent {
+		return "", "", false
+	}
+	words := literalHookWords(entry["command"].(string))
+	return words[5], words[7], true
 }

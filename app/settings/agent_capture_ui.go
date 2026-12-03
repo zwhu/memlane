@@ -10,7 +10,7 @@ import (
 const hookCommandCopyFeedbackDuration = 3 * time.Second
 
 func captureVerifiedHealthy(row AgentConnection) bool {
-	if needsHookTrust(row) {
+	if needsHookRepair(row) || needsHookTrust(row) {
 		return false
 	}
 	if row.Capture != nil {

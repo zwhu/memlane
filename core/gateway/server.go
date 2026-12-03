@@ -49,6 +49,8 @@ type Config struct {
 	ConflictReviewInterval  time.Duration
 	ConflictReviewIdleDelay time.Duration
 	DiscoveryOptions        agents.DiscoveryOptions
+	GatewayURL              string
+	DiscoverHostWorkspaces  bool
 	ConflictPolicy          *agents.ConflictPolicy
 	HookBinaryPath          string
 	HookBinaryPathFn        func(hostKind, profileDir string) string

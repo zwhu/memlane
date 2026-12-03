@@ -544,6 +544,78 @@ func TestTraexNeedsHookRepairOmitsTraeIDERepairAndRestartChecklist(t *testing.T)
 	}
 }
 
+func TestCaptureVerifiedHealthyRequiresNoHookRepair(t *testing.T) {
+	for _, row := range []AgentConnection{
+		{Kind: "codex", Status: "configured_pending_new_session", Capture: &AgentCaptureState{State: "healthy"}},
+		{Kind: "claude_code", Status: "configured_pending_new_session", NewSessions: 2},
+	} {
+		t.Run(row.Kind, func(t *testing.T) {
+			if !captureVerifiedHealthy(row) {
+				t.Fatalf("expected healthy capture before repair: %+v", row)
+			}
+			row.NeedsHookRepair = true
+			if captureVerifiedHealthy(row) {
+				t.Fatalf("historical capture evidence must not override repair: %+v", row)
+			}
+		})
+	}
+}
+
+func TestAgentConnectionHookBindingMismatchNotice(t *testing.T) {
+	row := AgentConnection{
+		ID: "traex-1", Kind: "traex", Detected: true, AgentRegistered: true,
+		Status: "configured_pending_new_session", NeedsHookRepair: true, NewSessions: 2,
+		Capture: &AgentCaptureState{
+			State: "needs_hook_repair", Permission: "observed", Reason: "hook_binding_mismatch",
+			LastSavedAt: 1794931200,
+		},
+	}
+	const notice = "TRAE CLI 的 Hooks 仍指向旧的或不匹配的密钥文件或网关地址，导致请求被拒绝，无法自动发现项目。请重新连接或修复 TRAE CLI 的 Hooks。"
+	if got := hookRepairNotice(row); got != notice {
+		t.Fatalf("hookRepairNotice = %q, want %q", got, notice)
+	}
+	unknown := row
+	unknown.Kind = ""
+	if got := hookRepairNotice(unknown); !strings.HasPrefix(got, "当前宿主 的 Hooks") {
+		t.Fatalf("expected fallback host name, got %q", got)
+	}
+	if tone := agentConnectionBadgeTone(row, nil, false, needsHookRepair(row), false); tone != "warn" {
+		t.Fatalf("badge tone = %q, want warn", tone)
+	}
+	root := t.TempDir()
+	a := newTestHost(Config{GenerationFile: filepath.Join(root, "generation.json"), ProjectControl: beta3ControlConfig(t, root)}, nil)
+	a.integrations.Loaded = true
+	tt := ui.NewTester(func(c *ui.Context) {
+		applyAppearance(c.Theme().Dark)
+		ui.Themed(c, homeTheme).Fill().FontWeight(400).Children(func() {
+			ui.Column(c).Fill().Background(a.tokens().Bg).Padding(sp4).Children(func() {
+				a.agentConnectionRow(c, row)
+			})
+		})
+	}, 1200, 820)
+	t.Cleanup(func() { applyAppearance(false) })
+	tt.SetScale(2)
+	for _, appearance := range []struct {
+		name string
+		dark bool
+	}{{"light", false}, {"dark", true}} {
+		tt.SetDark(appearance.dark)
+		tt.Frame()
+		fixtureImage(t, tt, "hook-binding-mismatch-"+appearance.name)
+		if !tt.HasText("Hooks 需修复") || !tt.HasText(notice) || tt.HasText("自动采集正常") || tt.HasText("connect --agent traex") {
+			t.Fatalf("%s appearance must show binding repair guidance: %v", appearance.name, tt.Texts())
+		}
+	}
+	row.RepairSummary = "请使用管理员提供的修复指引。"
+	if got := hookRepairNotice(row); got != row.RepairSummary {
+		t.Fatalf("hookRepairNotice = %q, want repair summary %q", got, row.RepairSummary)
+	}
+	tt.Frame()
+	if !tt.HasText(row.RepairSummary) || tt.HasText(notice) {
+		t.Fatalf("repair summary must override binding guidance: %v", tt.Texts())
+	}
+}
+
 func TestOnboardingTraexNeedsHookRepairUsesGuidanceInsteadOfTraeIDERepairPreview(t *testing.T) {
 	root := t.TempDir()
 	a := newTestHost(Config{GenerationFile: filepath.Join(root, "generation.json"), ProjectControl: beta3ControlConfig(t, root)}, nil)

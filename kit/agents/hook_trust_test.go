@@ -712,6 +712,112 @@ func TestClassifyHookCommand(t *testing.T) {
 	}
 }
 
+func TestManagedHookCommandBinding(t *testing.T) {
+	const gateway = "http://localhost:18174"
+	const key = "/old-store/agent.key"
+	const flags = " --gateway-url " + gateway + " --key-file " + key
+	const current = "/bin/memlane hook codex Stop" + flags
+	for _, tc := range []struct {
+		name, entryType, command, host, event string
+		wantGateway, wantKey                  string
+	}{
+		{"current", "command", current, HostCodex, "Stop", gateway, key},
+		{"quoted", "command", `'/new'"'"'s path/Memlane' hook codex Stop --gateway-url "http://127.0.0.1:18174/" --key-file '/old store/agent.key'`, HostCodex, "Stop", "http://127.0.0.1:18174/", "/old store/agent.key"},
+		{"legacy with flags", "command", "/bin/memlane-hook codex Stop" + flags, HostCodex, "Stop", "", ""},
+		{"legacy without flags", "command", "/bin/memlane hook codex Stop", HostCodex, "Stop", "", ""},
+		{"non-command", "prompt", current, HostCodex, "Stop", "", ""},
+		{"wrong host", "command", current, HostTraeX, "Stop", "", ""},
+		{"wrong event", "command", current, HostCodex, "SessionStart", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entry := map[string]any{"type": tc.entryType, "command": tc.command, "_memlane_managed": "memlane-hook"}
+			ctx := HookCommandContext{HostKind: tc.host, Event: tc.event}
+			gotGateway, gotKey, ok := ManagedHookCommandBinding(entry, ctx)
+			if gotGateway != tc.wantGateway || gotKey != tc.wantKey || ok != (tc.wantGateway != "") {
+				t.Errorf("binding = (%q, %q, %t), want (%q, %q, %t)", gotGateway, gotKey, ok, tc.wantGateway, tc.wantKey, tc.wantGateway != "")
+			}
+		})
+	}
+}
+
+func TestSameLoopbackGatewayURL(t *testing.T) {
+	const gateway = "http://localhost:18174"
+	for _, tc := range []struct {
+		name, actual, expected string
+		want                   bool
+	}{
+		{"host alias", "http://127.0.0.1:18174", gateway, true},
+		{"trailing slash", "http://127.0.0.1:18174/", gateway, true},
+		{"numeric port", gateway, "http://127.0.0.1:018174/", true},
+		{"different port", "http://localhost:18175", gateway, false},
+		{"missing port", "http://localhost", gateway, false},
+		{"out of range port", "http://localhost:65536", gateway, false},
+		{"https", "https://localhost:18174", gateway, false},
+		{"remote", "http://example.net:18174", gateway, false},
+		{"invalid expected", gateway, "http://localhost:18174/path", false},
+		{"identical invalid URLs", gateway + "?", gateway + "?", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := SameLoopbackGatewayURL(tc.actual, tc.expected); got != tc.want {
+				t.Errorf("SameLoopbackGatewayURL(%q, %q) = %t, want %t", tc.actual, tc.expected, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSameHookKeyFile(t *testing.T) {
+	dir := t.TempDir()
+	key := filepath.Join(dir, "agent.key")
+	otherKey := filepath.Join(dir, "other.key")
+	for _, file := range []string{key, otherKey} {
+		if err := os.WriteFile(file, []byte("test-key"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	missing := filepath.Join(dir, "missing.key")
+	keyLink := filepath.Join(dir, "linked.key")
+	dirLink := filepath.Join(t.TempDir(), "linked-dir")
+	dangling := filepath.Join(dir, "dangling.key")
+	for link, target := range map[string]string{keyLink: key, dirLink: dir, dangling: missing} {
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hardLink := filepath.Join(dir, "hard-link.key")
+	if err := os.Link(key, hardLink); err != nil {
+		t.Fatal(err)
+	}
+	fifo := filepath.Join(dir, "key.fifo")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, actual, expected string
+		want                   bool
+	}{
+		{"regular file", key, key, true},
+		{"actual symlink", keyLink, key, true},
+		{"expected symlink", key, keyLink, true},
+		{"symlink parent", filepath.Join(dirLink, filepath.Base(key)), key, true},
+		{"hard link", hardLink, key, true},
+		{"different file with same contents", otherKey, key, false},
+		{"missing actual", missing, missing, false},
+		{"missing expected", key, missing, false},
+		{"dangling symlink", dangling, key, false},
+		{"directory actual", dir, dir, false},
+		{"directory expected", key, dir, false},
+		{"non-regular actual", fifo, fifo, false},
+		{"relative actual", filepath.Base(key), key, false},
+		{"relative expected", key, filepath.Base(key), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := SameHookKeyFile(tc.actual, tc.expected); got != tc.want {
+				t.Errorf("SameHookKeyFile(%q, %q) = %t, want %t", tc.actual, tc.expected, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestHookTrustCountsCommandsInMixedGroup(t *testing.T) {
 	for _, host := range []string{HostCodex, HostTraeX} {
 		t.Run(host, func(t *testing.T) {

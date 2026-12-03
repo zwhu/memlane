@@ -94,6 +94,61 @@ func TestPiUpgradesPreviousOfficialBundle(t *testing.T) {
 	}
 }
 
+func TestInspectPiExtensionWithExpected(t *testing.T) {
+	profile := t.TempDir()
+	const installedGatewayURL = "http://localhost:18790/"
+	key := filepath.Join(profile, "agent.key")
+	otherKey := filepath.Join(profile, "other.key")
+	writeConfig(t, key, "test-key")
+	writeConfig(t, otherKey, "test-key")
+	opts := InstallOptions{Host: HostPi, ProfileDir: profile, GatewayURL: installedGatewayURL, KeyFile: key, Apply: true}
+	if _, err := InstallHostConfig(opts); err != nil {
+		t.Fatal(err)
+	}
+	wantBinding := filepath.Join(piExtensionDir(profile), "host-binding.json")
+	for _, tc := range []struct {
+		name, gateway, key string
+		removeKey          bool
+		wantMismatch       bool
+	}{
+		{name: "loopback aliases and whitespace", gateway: " http://127.0.0.1:18790 ", key: " " + key + " "},
+		{name: "gateway only", gateway: "http://127.0.0.1:18790"},
+		{name: "key only", key: key},
+		{name: "gateway mismatch", gateway: "http://127.0.0.1:18791", key: key, wantMismatch: true},
+		{name: "key mismatch", gateway: installedGatewayURL, key: otherKey, wantMismatch: true},
+		{name: "missing key", gateway: installedGatewayURL, key: key, removeKey: true, wantMismatch: true},
+		{name: "empty expectations with missing key", removeKey: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.removeKey {
+				if err := os.Remove(key); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { writeConfig(t, key, "test-key") })
+			}
+			binding, installed, repair, mismatch := InspectPiExtensionWithExpected(profile, tc.gateway, tc.key)
+			if binding != wantBinding || !installed || repair != tc.wantMismatch || mismatch != tc.wantMismatch {
+				t.Fatalf("binding=%q installed=%t needsRepair=%t bindingMismatch=%t, want path %q, installed and repair=%t",
+					binding, installed, repair, mismatch, wantBinding, tc.wantMismatch)
+			}
+			if tc.gateway == "" && tc.key == "" {
+				legacyBinding, legacyInstalled, legacyRepair := InspectPiExtension(profile)
+				if legacyBinding != binding || legacyInstalled != installed || legacyRepair != repair {
+					t.Fatalf("legacy inspection changed for missing key: path=%q installed=%t needsRepair=%t", legacyBinding, legacyInstalled, legacyRepair)
+				}
+			}
+		})
+	}
+}
+
+func TestInspectPiExtensionWithExpectedKeepsOfficialLegacyBundleInstalled(t *testing.T) {
+	opts, _ := seedPreviousPiBundle(t)
+	binding, installed, repair, mismatch := InspectPiExtensionWithExpected(opts.ProfileDir, "http://localhost:18791", "")
+	if binding != filepath.Join(piExtensionDir(opts.ProfileDir), "host-binding.json") || !installed || !repair || !mismatch {
+		t.Fatalf("official legacy bundle: path=%q installed=%t needsRepair=%t bindingMismatch=%t", binding, installed, repair, mismatch)
+	}
+}
+
 func TestPiPreservesModifiedPreviousOfficialBundle(t *testing.T) {
 	opts, files := seedPreviousPiBundle(t)
 	dir := piExtensionDir(opts.ProfileDir)

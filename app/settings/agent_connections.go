@@ -178,6 +178,13 @@ func hookRepairNotice(row AgentConnection) string {
 	if row.RepairSummary != "" {
 		return row.RepairSummary
 	}
+	if row.Capture != nil && row.Capture.Reason == "hook_binding_mismatch" {
+		name := connectionName(row.Kind)
+		if name == "" {
+			name = "当前宿主"
+		}
+		return name + " 的 Hooks 仍指向旧的或不匹配的密钥文件或网关地址，导致请求被拒绝，无法自动发现项目。请重新连接或修复 " + name + " 的 Hooks。"
+	}
 	if row.Kind == "traex" {
 		return "检测到旧版 TRAE CLI Hooks 配置，请复制下方排障指令交给 Agent，或运行 connect --agent traex 将 Hook 迁移到 ~/.trae/cli/hooks.json。"
 	}
