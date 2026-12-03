@@ -636,7 +636,7 @@ func TestManagedHooksPreserveMixedGroups(t *testing.T) {
 			edited := doc[key].(object)[Stop].([]any)[0].(object)
 			rows := edited["hooks"].([]any)
 			command := rows[1].(object)
-			want := "'/new'\"'\"'s path/Memlane' hook " + host + " Stop --gateway-url 'http://127.0.0.1:18790' --key-file '/new'\"'\"'s key/file'"
+			want := "'/new'\"'\"'s path/Memlane' hook " + host + " Stop"
 			if command["command"] != want || command["timeout"] != float64(17) {
 				t.Fatalf("installation did not update the matched command in place: %+v", rows)
 			}
@@ -805,7 +805,8 @@ func TestStandaloneLegacyHookMigrationAndUninstall(t *testing.T) {
 					t.Fatal(err)
 				}
 				row := doc["hooks"].(object)[Stop].([]any)[0].(object)["hooks"].([]any)[0].(object)
-				if row["command"] != "'/new/Memlane' hook codex Stop --gateway-url 'http://localhost:18174' --key-file '/new/key'" ||
+				if row["command"] != "'/new/Memlane' hook codex Stop" ||
+					row["statusMessage"] != "Memlane · 保存本轮对话" ||
 					row["timeout"] != float64(12) {
 					t.Fatalf("legacy handler not migrated in place: %+v", row)
 				}
@@ -883,5 +884,98 @@ func TestAntigravityMovesFlatManagedHooksIntoNamedGroup(t *testing.T) {
 	}
 	if !reflect.DeepEqual(doc, want) {
 		t.Fatalf("uninstall changed user handlers: %+v", doc)
+	}
+}
+
+func TestV2InstallStatusMessageProfileAndEmptyBinaryUninstall(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	customProfile := filepath.Join(root, "custom-codex")
+	if err := os.MkdirAll(customProfile, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	keyFile := filepath.Join(root, "agent.token")
+	if err := os.WriteFile(keyFile, []byte("tok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	opts := InstallOptions{
+		Host:       HostCodex,
+		ProfileDir: customProfile,
+		HomeDir:    home,
+		BinaryPath: "/Applications/Memlane.app/Contents/MacOS/Memlane",
+		GatewayURL: "http://127.0.0.1:18790",
+		KeyFile:    keyFile,
+		Apply:      true,
+	}
+	if _, err := InstallHostConfig(opts); err != nil {
+		t.Fatalf("InstallHostConfig codex custom profile: %v", err)
+	}
+	_, canonicalProfile := CanonicalHookProfileKey(customProfile)
+	hooksRaw := readConfig(t, filepath.Join(customProfile, "hooks.json"))
+	doc, err := agents.ParseJSONC([]byte(hooksRaw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hooksMap := doc["hooks"].(object)
+	wantStatus := map[string]string{
+		SessionStart:       "Memlane · 会话恢复",
+		UserPromptSubmit:   "Memlane · 记忆召回",
+		PostToolUse:        "Memlane · 记录工具调用",
+		PostToolUseFailure: "Memlane · 记录工具失败",
+		Stop:               "Memlane · 保存本轮对话",
+		PreCompact:         "Memlane · 压缩前锚定记忆",
+		SessionEnd:         "Memlane · 会话结束整理",
+	}
+	for ev, wantMsg := range wantStatus {
+		row := hooksMap[ev].([]any)[0].(object)["hooks"].([]any)[0].(object)
+		wantCmd := "'/Applications/Memlane.app/Contents/MacOS/Memlane' hook codex " + ev + " --profile " + shellWord(canonicalProfile)
+		if row["command"] != wantCmd {
+			t.Fatalf("%s command = %q, want %q", ev, row["command"], wantCmd)
+		}
+		if row["statusMessage"] != wantMsg {
+			t.Fatalf("%s statusMessage = %v, want %q", ev, row["statusMessage"], wantMsg)
+		}
+	}
+
+	// Uninstall with BinaryPath == "" must still cleanly remove all V2 managed hooks.
+	uninstOpts := InstallOptions{
+		Host:       HostCodex,
+		ProfileDir: customProfile,
+		Apply:      true,
+	}
+	res, err := UninstallHostConfig(uninstOpts)
+	if err != nil || len(res.RetainedHooks) != 0 {
+		t.Fatalf("UninstallHostConfig(BinaryPath=\"\"): res=%+v err=%v", res, err)
+	}
+	afterDoc, err := agents.ParseJSONC([]byte(readConfig(t, filepath.Join(customProfile, "hooks.json"))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterHooks, _ := afterDoc["hooks"].(object); len(afterHooks) != 0 {
+		t.Fatalf("expected all codex hooks removed, got %+v", afterHooks)
+	}
+
+	// Antigravity and TraeIDE must NOT write statusMessage.
+	for _, host := range []string{HostAntigravity, HostTraeIDE} {
+		p := filepath.Join(root, host+"-profile")
+		if err := os.MkdirAll(p, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := InstallHostConfig(InstallOptions{
+			Host:       host,
+			ProfileDir: p,
+			BinaryPath: "/Applications/Memlane.app/Contents/MacOS/Memlane",
+			GatewayURL: "http://127.0.0.1:18790",
+			KeyFile:    keyFile,
+			Apply:      true,
+		}); err != nil {
+			t.Fatalf("InstallHostConfig(%s): %v", host, err)
+		}
+		raw := readConfig(t, filepath.Join(p, "hooks.json"))
+		if strings.Contains(raw, "statusMessage") {
+			t.Fatalf("%s hooks.json must not contain statusMessage: %s", host, raw)
+		}
 	}
 }

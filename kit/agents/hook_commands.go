@@ -134,6 +134,25 @@ func hookConnectionArgs(words []string) bool {
 		words[2] == "--key-file" && filepath.IsAbs(words[3])
 }
 
+func hookDynamicArgs(words []string) (profileDir string, ok bool) {
+	switch len(words) {
+	case 0:
+		return "", true
+	case 1:
+		if val, found := strings.CutPrefix(words[0], "--profile="); found && filepath.IsAbs(val) {
+			return val, true
+		}
+		return "", false
+	case 2:
+		if words[0] == "--profile" && filepath.IsAbs(words[1]) {
+			return words[1], true
+		}
+		return "", false
+	default:
+		return "", false
+	}
+}
+
 func hookHostMatches(host, want string) bool {
 	host = strings.ReplaceAll(strings.ToLower(host), "_", "-")
 	if want != "" && host != strings.ReplaceAll(strings.ToLower(want), "_", "-") {
@@ -189,10 +208,10 @@ func ClassifyHookCommand(command string, hasManagedMarker bool, ctx HookCommandC
 	base := filepath.Base(program)
 	absolute := filepath.IsAbs(program)
 	if nativeHookInvocation(words, ctx) {
-		switch {
-		case hookConnectionArgs(words[4:]):
+		if _, ok := hookDynamicArgs(words[4:]); ok {
 			return HookCommandManagedCurrent
-		case len(words) == 4 && hasManagedMarker:
+		}
+		if hookConnectionArgs(words[4:]) {
 			return HookCommandManagedLegacy
 		}
 	}
@@ -283,19 +302,26 @@ func ClassifyHookEntry(entry map[string]any, ctx HookCommandContext) HookCommand
 	return ClassifyHookCommand(command, entry["_memlane_managed"] == "memlane-hook", ctx)
 }
 
-// ManagedHookCommandBinding extracts the binding from a current Memlane hook command.
+// ManagedHookCommandBinding extracts a static binding from a legacy V1 Memlane hook command.
 func ManagedHookCommandBinding(entry map[string]any, ctx HookCommandContext) (gatewayURL, keyFile string, ok bool) {
-	if ClassifyHookEntry(entry, ctx) != HookCommandManagedCurrent {
+	if entry["type"] != "command" {
 		return "", "", false
 	}
-	words := literalHookWords(entry["command"].(string))
+	command, _ := entry["command"].(string)
+	words := literalHookWords(command)
+	if !nativeHookInvocation(words, ctx) || !hookConnectionArgs(words[4:]) {
+		return "", "", false
+	}
 	return words[5], words[7], true
 }
 
 // HookBindingInspection describes a managed hook and any verifiable literal binding.
 type HookBindingInspection struct {
 	Managed    bool
+	Dynamic    bool
 	Static     bool
+	BinaryPath string
+	ProfileDir string
 	GatewayURL string
 	KeyFile    string
 }
@@ -322,17 +348,17 @@ func InspectManagedHookBinding(entry map[string]any, ctx HookCommandContext) Hoo
 	}
 	switch {
 	case nativeHookInvocation(words, ctx):
-		return inspectHookBindingFlags(words[4:])
+		return inspectHookBindingFlags(words[0], words[4:], true)
 	case standaloneHookInvocation(words, ctx):
-		return inspectHookBindingFlags(words[3:])
+		return inspectHookBindingFlags(words[0], words[3:], false)
 	default:
 		return HookBindingInspection{}
 	}
 }
 
-func inspectHookBindingFlags(words []string) HookBindingInspection {
-	result := HookBindingInspection{Managed: true}
-	var gateway, key string
+func inspectHookBindingFlags(binaryPath string, words []string, allowDynamic bool) HookBindingInspection {
+	result := HookBindingInspection{Managed: true, BinaryPath: binaryPath}
+	var gateway, key, profileDir string
 	for len(words) > 0 {
 		if words[0] == "--" {
 			if len(words) != 1 {
@@ -365,6 +391,8 @@ func inspectHookBindingFlags(words []string) HookBindingInspection {
 			gateway = value
 		case name == "key-file" && key == "" && filepath.IsAbs(value):
 			key = value
+		case name == "profile" && profileDir == "" && filepath.IsAbs(value):
+			profileDir = value
 		case name == "timeout":
 			if _, err := time.ParseDuration(value); err != nil {
 				return result
@@ -373,8 +401,11 @@ func inspectHookBindingFlags(words []string) HookBindingInspection {
 			return result
 		}
 	}
+	result.ProfileDir = profileDir
 	if gateway != "" && key != "" {
 		result.Static, result.GatewayURL, result.KeyFile = true, gateway, key
+	} else if allowDynamic && gateway == "" && key == "" {
+		result.Dynamic = true
 	}
 	return result
 }

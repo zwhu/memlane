@@ -14,10 +14,12 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
 	"github.com/zwhu/memlane/core/hooks"
+	"github.com/zwhu/memlane/kit/agents"
 )
 
 const (
@@ -28,11 +30,77 @@ const (
 )
 
 type mcpBridgeConfig struct {
-	GatewayURL string
-	KeyFile    string
-	Timeout    time.Duration
-	Processing bool
-	Client     *http.Client
+	GatewayURL  string
+	KeyFile     string
+	Host        string
+	ProfileDir  string
+	BindingPath string
+	Dynamic     bool
+	Timeout     time.Duration
+	Processing  bool
+	Client      *http.Client
+}
+
+type mcpBindingResolver struct {
+	bindingPath string
+	host        string
+	profileDir  string
+	mu          sync.Mutex
+	cached      bool
+	modTime     time.Time
+	size        int64
+	ino         uint64
+	endpoint    string
+	keyFile     string
+}
+
+func (r *mcpBindingResolver) resolve() (endpoint, keyFile string, err error) {
+	info, statErr := os.Lstat(r.bindingPath)
+	if statErr != nil {
+		r.mu.Lock()
+		r.cached = false
+		r.mu.Unlock()
+		return "", "", statErr
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	secureStat := ok &&
+		info.Mode().IsRegular() &&
+		info.Mode().Perm() == 0o600 &&
+		st.Uid == uint32(os.Geteuid()) &&
+		st.Nlink == 1
+	if secureStat {
+		if _, dirErr := agents.ValidatePrivateDir(filepath.Dir(r.bindingPath)); dirErr != nil {
+			secureStat = false
+		}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !secureStat {
+		r.cached = false
+	} else if r.cached && r.modTime.Equal(info.ModTime()) && r.size == info.Size() && r.ino == st.Ino {
+		return r.endpoint, r.keyFile, nil
+	}
+	_, entry, found, readErr := hooks.ReadHookBinding(r.bindingPath, r.host, r.profileDir)
+	if readErr != nil {
+		r.cached = false
+		return "", "", readErr
+	}
+	if !found {
+		r.cached = false
+		return "", "", errors.New("host binding entry not found")
+	}
+	addr, addrErr := loopbackAddress(entry.GatewayURL)
+	if addrErr != nil {
+		r.cached = false
+		return "", "", addrErr
+	}
+	r.cached = true
+	r.modTime = info.ModTime()
+	r.size = info.Size()
+	r.ino = st.Ino
+	r.endpoint = "http://" + addr + "/mcp"
+	r.keyFile = entry.KeyFile
+	return r.endpoint, r.keyFile, nil
 }
 
 func runMCP(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -41,7 +109,8 @@ func runMCP(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 	gatewayURL := flags.String("gateway-url", os.Getenv("MEMLANE_GATEWAY_URL"), "loopback gateway URL")
 	keyFile := flags.String("key-file", os.Getenv("MEMLANE_AGENT_KEY_FILE"), "private agent key file")
 	configPath := flags.String("config", "", "runtime configuration fallback")
-	host := flags.String("host", "", "host name when resolving key file from runtime config")
+	host := flags.String("host", "", "host name when resolving binding or runtime config")
+	profile := flags.String("profile", "", "explicit host profile directory")
 	timeout := flags.Duration("timeout", mcpDefaultTimeout, "gateway request timeout")
 	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
 		return 0
@@ -55,18 +124,38 @@ func runMCP(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 	cfg := mcpBridgeConfig{
 		GatewayURL: strings.TrimSpace(*gatewayURL),
 		KeyFile:    strings.TrimSpace(*keyFile),
+		Host:       hooks.CanonicalHost(*host),
 		Timeout:    *timeout,
 		Processing: processing,
 	}
-	if !processing && (cfg.GatewayURL == "" || cfg.KeyFile == "") {
-		if runtimeCfg, err := readRuntime(*configPath); err == nil {
-			cfg.GatewayURL = firstNonempty(cfg.GatewayURL, runtimeCfg.GatewayURL)
-			if cfg.KeyFile == "" && *host != "" {
-				cfg.KeyFile = runtimeCfg.agentKeyFile(hooks.CanonicalHost(*host))
+	explicitConfig := strings.TrimSpace(*configPath)
+	if !processing {
+		if cfg.GatewayURL != "" && cfg.KeyFile != "" {
+			// Fixed V1 mode via explicit CLI flags or environment variables.
+		} else if explicitConfig != "" {
+			if runtimeCfg, err := readRuntimeNoCWD(explicitConfig); err == nil {
+				cfg.GatewayURL = firstNonempty(cfg.GatewayURL, runtimeCfg.GatewayURL)
+				if cfg.KeyFile == "" && cfg.Host != "" {
+					cfg.KeyFile = runtimeCfg.agentKeyFile(cfg.Host)
+				}
+			}
+		} else if cfg.Host != "" {
+			// V2 dynamic mode: resolve hook-binding.json per frame so store switches
+			// take effect without restarting long-lived MCP stdio servers.
+			bindingPath, err := hooks.ResolveBindingFilePath("", os.Getenv)
+			if err != nil {
+				return reportError(stderr, err)
+			}
+			cfg.Dynamic = true
+			cfg.BindingPath = bindingPath
+			cfg.ProfileDir = resolveHostProfileDir(cfg.Host, *profile)
+		} else if cfg.GatewayURL == "" || cfg.KeyFile == "" {
+			if runtimeCfg, err := readRuntimeNoCWD(""); err == nil {
+				cfg.GatewayURL = firstNonempty(cfg.GatewayURL, runtimeCfg.GatewayURL)
 			}
 		}
 	}
-	if !processing {
+	if !processing && !cfg.Dynamic {
 		if err := hooks.ValidateGatewayURL(cfg.GatewayURL); err != nil {
 			return reportError(stderr, fmt.Errorf("invalid gateway URL: %w", err))
 		}
@@ -97,12 +186,21 @@ func serveMCPStdio(ctx context.Context, stdin io.Reader, stdout io.Writer, cfg m
 		}
 	}
 	endpoint := ""
+	var resolver *mcpBindingResolver
 	if !cfg.Processing {
-		addr, err := loopbackAddress(cfg.GatewayURL)
-		if err != nil {
-			return err
+		if cfg.Dynamic {
+			resolver = &mcpBindingResolver{
+				bindingPath: cfg.BindingPath,
+				host:        cfg.Host,
+				profileDir:  cfg.ProfileDir,
+			}
+		} else {
+			addr, err := loopbackAddress(cfg.GatewayURL)
+			if err != nil {
+				return err
+			}
+			endpoint = "http://" + addr + "/mcp"
 		}
-		endpoint = "http://" + addr + "/mcp"
 	}
 
 	reader := bufio.NewReaderSize(stdin, 64*1024)
@@ -171,6 +269,13 @@ func serveMCPStdio(ctx context.Context, stdin io.Reader, stdout io.Writer, cfg m
 			var reply []byte
 			if cfg.Processing {
 				reply = handleProcessingMCP(raw)
+			} else if resolver != nil {
+				dynEndpoint, dynKeyFile, err := resolver.resolve()
+				if err != nil {
+					reply = mcpErrorForFrame(raw, -32001, "Memlane MCP binding unavailable")
+				} else {
+					reply = forwardMCPFrame(ctx, client, dynEndpoint, dynKeyFile, cfg.Timeout, raw)
+				}
 			} else {
 				reply = forwardMCPFrame(ctx, client, endpoint, cfg.KeyFile, cfg.Timeout, raw)
 			}

@@ -49,9 +49,20 @@ type runtimeConfig struct {
 }
 
 func readRuntime(path string) (runtimeConfig, error) {
+	return readRuntimeWithOptions(path, true)
+}
+
+func readRuntimeNoCWD(path string) (runtimeConfig, error) {
+	return readRuntimeWithOptions(path, false)
+}
+
+func readRuntimeWithOptions(path string, allowCWD bool) (runtimeConfig, error) {
 	cfg := runtimeConfig{}
 	path = firstNonempty(path, os.Getenv("MEMLANE_DEV_RUNTIME_CONFIG"))
-	if path == "" {
+	if !allowCWD && path != "" && !filepath.IsAbs(path) {
+		return cfg, fmt.Errorf("runtime config path must be absolute: %q", path)
+	}
+	if path == "" && allowCWD {
 		const daily = ".local/daily/runtime.json"
 		if _, err := os.Stat(daily); err == nil {
 			path = daily

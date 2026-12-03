@@ -155,6 +155,14 @@ func (e hookEdit) events(groups object, name string, installEvents []string) (bo
 				row["command"] = replacement["command"]
 				changed = true
 			}
+			if msg, ok := replacement["statusMessage"]; ok && row["statusMessage"] != msg {
+				row["statusMessage"] = msg
+				changed = true
+			}
+			if m, ok := replacement["_memlane_managed"]; ok && row["_memlane_managed"] != m {
+				row["_memlane_managed"] = m
+				changed = true
+			}
 			delete(pending, event)
 			return true
 		}
@@ -200,10 +208,39 @@ func (e hookEdit) events(groups object, name string, installEvents []string) (bo
 	return changed, nil
 }
 
+func hookStatusMessage(host, event string) string {
+	if host != HostCodex && host != HostTraeX {
+		return ""
+	}
+	switch event {
+	case SessionStart:
+		return "Memlane · 会话恢复"
+	case UserPromptSubmit:
+		return "Memlane · 记忆召回"
+	case PostToolUse:
+		return "Memlane · 记录工具调用"
+	case PostToolUseFailure:
+		return "Memlane · 记录工具失败"
+	case Stop:
+		return "Memlane · 保存本轮对话"
+	case PreCompact:
+		return "Memlane · 压缩前锚定记忆"
+	case SessionEnd:
+		return "Memlane · 会话结束整理"
+	default:
+		return ""
+	}
+}
+
 func (e hookEdit) command(event string) object {
-	command := shellWord(e.opts.BinaryPath) + " hook " + e.host + " " + event +
-		" --gateway-url " + shellWord(e.opts.GatewayURL) + " --key-file " + shellWord(e.opts.KeyFile)
+	command := shellWord(e.opts.BinaryPath) + " hook " + e.host + " " + event
+	if profileArg := nonDefaultProfileArg(e.host, e.opts.ProfileDir, e.opts.HomeDir); profileArg != "" {
+		command += " --profile " + shellWord(profileArg)
+	}
 	row := object{"type": "command", "command": command}
+	if msg := hookStatusMessage(e.host, event); msg != "" {
+		row["statusMessage"] = msg
+	}
 	if e.host != HostAntigravity {
 		row["_memlane_managed"] = marker
 	}

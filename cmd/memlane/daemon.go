@@ -315,6 +315,18 @@ func serveResolvedDaemon(ctx context.Context, cfg runtimeConfig, resolved resolv
 		stackCfg.HookBinaryPath = filepath.Clean(exe)
 	}
 	stackCfg.HookBinaryPathFn = func(hostKind, profileDir string) string {
+		if bindingPath, err := hooks.ResolveBindingFilePath("", os.Getenv); err == nil {
+			if file, entry, found, err := hooks.ReadHookBinding(bindingPath, hostKind, profileDir); err == nil && found && entry.BinaryPath != "" {
+				_, bindingStore := hooks.CanonicalHookProfileKey(file.StoreRoot)
+				_, currentStore := hooks.CanonicalHookProfileKey(cfg.StoreRoot)
+				if bindingStore != "" && bindingStore == currentStore {
+					return entry.BinaryPath
+				}
+			}
+		}
+		if stable, _, err := hooks.ResolveStableHookBinary(stackCfg.HookBinaryPath, "", os.Getenv); err == nil && stable != "" {
+			return stable
+		}
 		return hooks.ReadSyncedHookBinary(cfg.StoreRoot, hostKind, profileDir)
 	}
 	stackCfg.Native = &native.Config{
