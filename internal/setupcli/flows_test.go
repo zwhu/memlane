@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -1688,9 +1689,19 @@ func TestConnectApplyReconcilesRegisteredHookAgentKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
-	if err := store.UpsertAgent(t.Context(), domain.Agent{
+	original := domain.Agent{
 		ID: id, Name: "Pi", Kind: kind, HostProfile: profile, KeyFile: oldKey, PrincipalID: "u-pi", DefaultAccess: domain.AccessRead,
-	}); err != nil {
+	}
+	if err := store.UpsertAgent(t.Context(), original); err != nil {
+		t.Fatal(err)
+	}
+	project := domain.Project{ID: "project", Name: "Project"}
+	if err := store.UpsertProject(t.Context(), project); err != nil {
+		t.Fatal(err)
+	}
+	access, capture := domain.AccessMaintain, false
+	override := domain.ACLOverride{TargetKind: "project", TargetID: project.ID, AgentID: id, Access: &access, Capture: &capture}
+	if err := store.SetACLOverride(t.Context(), override); err != nil {
 		t.Fatal(err)
 	}
 	server, err := gateway.NewServer(gateway.Config{
@@ -1736,7 +1747,8 @@ func TestConnectApplyReconcilesRegisteredHookAgentKey(t *testing.T) {
 	client := f.r.ControlClientFn(f.doc.Control)
 	connection := func() controlplane.AgentConnection {
 		t.Helper()
-		dir, err := client.Connections(t.Context(), false)
+		var dir controlplane.ConnectionsDirectory
+		err := client.Request(t.Context(), http.MethodGet, "/api/connections", nil, &dir)
 		if err != nil || len(dir.Connections) != 1 || dir.Connections[0].ID != id {
 			t.Fatalf("expected Pi connection %q: %+v, %v", id, dir, err)
 		}
@@ -1745,10 +1757,27 @@ func TestConnectApplyReconcilesRegisteredHookAgentKey(t *testing.T) {
 	if row := connection(); !row.NeedsHookRepair || row.Capture == nil || row.Capture.Reason != "hook_binding_mismatch" {
 		t.Fatalf("expected stale key mismatch before reconnect: %+v", row)
 	}
-	preview := f.command(ExitOK, "connect", "--agent", kind, "--dry-run")
-	f.command(ExitOK, "connect", "--agent", kind, "--apply", "--reviewed-sha", preview.Artifacts.ReviewedSHA)
+	preview := f.command(ExitActionRequired, "connect", "--agent", kind, "--dry-run")
+	if !hasBlocker(preview, "connection_confirmation_required") || preview.Artifacts.ReviewedSHA != hookPreviewSHA(nil) || posts != 0 {
+		t.Fatalf("expected read-only registration confirmation with no hook edits: %+v (posts=%d)", preview, posts)
+	}
+	wantArgs := []string{"connect", "--agent", kind, "--apply", "--reviewed-sha", preview.Artifacts.ReviewedSHA, "--json"}
+	action := slices.IndexFunc(preview.NextActions, func(action nextAction) bool {
+		return action.Requires == confirmation && slices.Equal(action.Args, wantArgs)
+	})
+	if action == -1 {
+		t.Fatalf("expected confirmation command %v, got %+v", wantArgs, preview.NextActions)
+	}
+	f.command(ExitOK, preview.NextActions[action].Args...)
 	if posts != 1 || !posted.Reconcile || posted.ID != id || posted.Kind != kind || posted.KeyFile != newKey || posted.HostProfile != profile {
 		t.Fatalf("expected one reconciliation with the current key and profile, got %d: %+v", posts, posted)
+	}
+	got, err := store.GetAgent(t.Context(), id)
+	if err != nil || got.KeyFile != newKey || got.PrincipalID != original.PrincipalID || got.DefaultAccess != original.DefaultAccess {
+		t.Fatalf("expected reconciled key and preserved agent identity and access: %+v, %v", got, err)
+	}
+	if got, err := store.GetACLOverride(t.Context(), override.TargetKind, override.TargetID, id); err != nil || !reflect.DeepEqual(got, override) {
+		t.Fatalf("expected preserved project ACL override: %+v, %v", got, err)
 	}
 	if row := connection(); row.NeedsHookRepair || row.Capture == nil || row.Capture.State != "waiting_session" || row.Capture.Reason != "" {
 		t.Fatalf("expected binding mismatch to clear after reconnect: %+v", row)

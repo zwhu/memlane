@@ -2,6 +2,7 @@ package agents
 
 import (
 	"errors"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -9,6 +10,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
+	"time"
 )
 
 type HookCommandKind int
@@ -86,20 +89,44 @@ func SameLoopbackGatewayURL(actual, expected string) bool {
 	return actualPort == expectedPort
 }
 
-// SameHookKeyFile checks the hook key's mode, size, and file identity.
+// SameHookKeyFile reports whether both paths identify the same valid private hook key.
 func SameHookKeyFile(actual, expected string) bool {
-	if !filepath.IsAbs(actual) || !filepath.IsAbs(expected) {
+	actualInfo, ok := ValidPrivateKeyFile(actual)
+	if !ok {
 		return false
 	}
-	actualInfo, err := os.Lstat(actual)
-	if err != nil || actualInfo.Mode() != 0o600 || actualInfo.Size() < 1 || actualInfo.Size() > 4096 {
-		return false
+	expectedInfo, ok := ValidPrivateKeyFile(expected)
+	return ok && os.SameFile(actualInfo, expectedInfo)
+}
+
+// ValidPrivateKeyFile checks an absolute hook key path and returns the validated file's identity.
+func ValidPrivateKeyFile(path string) (os.FileInfo, bool) {
+	if !filepath.IsAbs(path) {
+		return nil, false
 	}
-	expectedInfo, err := os.Stat(expected)
-	if err != nil || !expectedInfo.Mode().IsRegular() {
-		return false
+	valid := func(info os.FileInfo) bool {
+		return info.Mode() == 0o600 && info.Size() >= 1 && info.Size() <= 4096
 	}
-	return os.SameFile(actualInfo, expectedInfo)
+	initial, err := os.Lstat(path)
+	if err != nil || !valid(initial) {
+		return nil, false
+	}
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, false
+	}
+	f := os.NewFile(uintptr(fd), path)
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !valid(info) || !os.SameFile(initial, info) {
+		return nil, false
+	}
+	data, err := io.ReadAll(io.LimitReader(f, 4097))
+	key := strings.TrimSpace(string(data))
+	if err != nil || len(data) > 4096 || key == "" || strings.ContainsFunc(key, func(r rune) bool { return r < 0x21 || r > 0x7e }) {
+		return nil, false
+	}
+	return info, true
 }
 
 func hookConnectionArgs(words []string) bool {
@@ -307,13 +334,30 @@ func inspectHookBindingFlags(words []string) HookBindingInspection {
 	result := HookBindingInspection{Managed: true}
 	var gateway, key string
 	for len(words) > 0 {
+		if words[0] == "--" {
+			if len(words) != 1 {
+				return result
+			}
+			break
+		}
 		arg, ok := strings.CutPrefix(words[0], "-")
 		if !ok {
 			return result
 		}
 		name, value, assigned := strings.Cut(strings.TrimPrefix(arg, "-"), "=")
 		words = words[1:]
-		if !assigned && len(words) > 0 {
+		if name == "verbose" {
+			if assigned {
+				if _, err := strconv.ParseBool(value); err != nil {
+					return result
+				}
+			}
+			continue
+		}
+		if !assigned {
+			if len(words) == 0 {
+				return result
+			}
 			value, words = words[0], words[1:]
 		}
 		switch {
@@ -321,6 +365,10 @@ func inspectHookBindingFlags(words []string) HookBindingInspection {
 			gateway = value
 		case name == "key-file" && key == "" && filepath.IsAbs(value):
 			key = value
+		case name == "timeout":
+			if _, err := time.ParseDuration(value); err != nil {
+				return result
+			}
 		default:
 			return result
 		}

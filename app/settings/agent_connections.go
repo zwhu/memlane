@@ -182,7 +182,7 @@ func hookRepairNotice(row AgentConnection) string {
 		return row.RepairSummary
 	}
 	if row.Capture != nil && row.Capture.Reason == "hook_binding_mismatch" {
-		return "检测到此宿主的 Hook 配置与当前网关地址或密钥文件不一致，请重新接入或修复该宿主 Hooks 并用新会话验证。"
+		return "请核对此宿主 Hook 配置的网关地址与密钥文件，必要时重新接入并用新会话验证。"
 	}
 	if row.Kind == "traex" {
 		return "检测到旧版 TRAE CLI Hooks 配置，请复制下方排障指令交给 Agent，或运行 connect --agent traex 将 Hook 迁移到 ~/.trae/cli/hooks.json。"

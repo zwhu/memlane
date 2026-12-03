@@ -521,3 +521,59 @@ func TestWorkspaceHistoryFlightsShareScanAcrossCallerCancellation(t *testing.T) 
 		t.Fatalf("sequential caller got %+v across %d scans, want %+v from a fresh scan", got, scans.Load(), want)
 	}
 }
+
+func TestWorkspaceHistoryFlightsReleaseWaitersAtDeadline(t *testing.T) {
+	flights := workspaceHistoryFlights{timeout: 50 * time.Millisecond}
+	const key = "same"
+	want := []agents.HostWorkspace{{Path: "/workspace"}}
+	var scans atomic.Int32
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	defer unblock()
+	scan := func(context.Context) []agents.HostWorkspace {
+		if scans.Add(1) == 1 {
+			close(started)
+		}
+		<-release
+		return want
+	}
+
+	first := make(chan []agents.HostWorkspace, 1)
+	go func() { first <- flights.run(t.Context(), key, scan) }()
+	awaitDiscoveredWorkspaceTestResult(t, started)
+	joined := make(chan struct{})
+	joinCtx := discoveredWorkspaceWaitContext{t.Context(), func() { close(joined) }}
+	second := make(chan []agents.HostWorkspace, 1)
+	go func() { second <- flights.run(joinCtx, key, scan) }()
+	awaitDiscoveredWorkspaceTestResult(t, joined)
+	if got := awaitDiscoveredWorkspaceTestResult(t, first); got != nil {
+		t.Fatalf("first waiter returned %+v, want nil", got)
+	}
+	if got := awaitDiscoveredWorkspaceTestResult(t, second); got != nil {
+		t.Fatalf("joining waiter returned %+v, want nil", got)
+	}
+
+	flights.mu.Lock()
+	expired := flights.calls[key]
+	flights.mu.Unlock()
+	if expired == nil {
+		t.Fatal("expired flight was removed while its scan was still blocked")
+	}
+	select {
+	case <-expired.deadline:
+	default:
+		t.Fatal("waiters returned before the shared deadline")
+	}
+	late := make(chan []agents.HostWorkspace, 1)
+	go func() { late <- flights.run(t.Context(), key, scan) }()
+	if got := awaitDiscoveredWorkspaceTestResult(t, late); got != nil || scans.Load() != 1 {
+		t.Fatalf("late waiter returned %+v across %d scans, want nil with only one scan", got, scans.Load())
+	}
+	unblock()
+	awaitDiscoveredWorkspaceTestResult(t, expired.done)
+	if got := flights.run(t.Context(), key, scan); !slices.Equal(got, want) || scans.Load() != 2 {
+		t.Fatalf("subsequent waiter returned %+v across %d scans, want %+v from a fresh scan", got, scans.Load(), want)
+	}
+}

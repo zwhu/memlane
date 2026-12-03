@@ -2,6 +2,7 @@ package hooks
 
 import (
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -174,6 +175,49 @@ func TestInspectPiExtensionRequiresStrictBinding(t *testing.T) {
 					path, installed, repair, mismatch, bindingPath, tc.repair, tc.mismatch)
 			}
 		})
+	}
+}
+
+func TestPiRepairsCommentedBindingWithMatchingValues(t *testing.T) {
+	profile := t.TempDir()
+	const gateway = "http://localhost:18174"
+	key := filepath.Join(profile, "agent.key")
+	writeConfig(t, key, "test-key")
+	opts := InstallOptions{Host: HostPi, ProfileDir: profile, GatewayURL: gateway, KeyFile: key, Apply: true}
+	if _, err := InstallHostConfig(opts); err != nil {
+		t.Fatal(err)
+	}
+	bindingPath := filepath.Join(piExtensionDir(profile), "host-binding.json")
+	strict := readConfig(t, bindingPath)
+	commented := "{/* managed binding */" + strict[1:]
+	writeConfig(t, bindingPath, commented)
+	if _, installed, repair, mismatch := InspectPiExtensionWithExpected(profile, gateway, key); installed || !repair || mismatch {
+		t.Fatalf("commented binding: installed=%t needsRepair=%t bindingMismatch=%t", installed, repair, mismatch)
+	}
+
+	opts.Apply = false
+	preview, err := InstallHostConfig(opts)
+	if err != nil || preview.Applied || len(preview.Previews) != 1 {
+		t.Fatalf("preview applied=%t edits=%d err=%v, want one unapplied edit", preview.Applied, len(preview.Previews), err)
+	}
+	edit := preview.Previews[0]
+	if edit.Path != bindingPath || !edit.Changed || string(edit.Before) != commented || string(edit.After) != strict {
+		t.Fatalf("expected strict JSON rewrite for %s, got %+v", bindingPath, edit)
+	}
+	if got := readConfig(t, bindingPath); got != commented {
+		t.Fatal("preview changed the binding on disk")
+	}
+
+	opts.Apply = true
+	result, err := InstallHostConfig(opts)
+	if err != nil || !result.Applied {
+		t.Fatalf("repair applied=%t err=%v", result.Applied, err)
+	}
+	if got := readConfig(t, bindingPath); got != strict || !json.Valid([]byte(got)) {
+		t.Fatalf("repaired binding is not the expected strict JSON: %q", got)
+	}
+	if _, installed, repair, mismatch := InspectPiExtensionWithExpected(profile, gateway, key); !installed || repair || mismatch {
+		t.Fatalf("repaired binding: installed=%t needsRepair=%t bindingMismatch=%t", installed, repair, mismatch)
 	}
 }
 

@@ -570,7 +570,7 @@ func TestAgentConnectionHookBindingMismatchNotice(t *testing.T) {
 			LastSavedAt: 1794931200,
 		},
 	}
-	const notice = "检测到此宿主的 Hook 配置与当前网关地址或密钥文件不一致，请重新接入或修复该宿主 Hooks 并用新会话验证。"
+	const notice = "请核对此宿主 Hook 配置的网关地址与密钥文件，必要时重新接入并用新会话验证。"
 	if got := hookRepairNotice(row); got != notice {
 		t.Fatalf("hookRepairNotice = %q, want %q", got, notice)
 	}

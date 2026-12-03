@@ -744,8 +744,12 @@ func TestInspectManagedHookBinding(t *testing.T) {
 	const prefix = "/bin/memlane hook codex Stop"
 	const gateway = "http://localhost:18174"
 	const key = "/library/agent.key"
+	const flags = " --gateway-url=" + gateway + " --key-file=" + key
+	const staleGateway = "http://localhost:18175"
+	const staleKey = "/previous-library/agent.key"
 	ctx := HookCommandContext{HostKind: HostCodex, Event: "Stop", BinaryPath: "/opt/custom-memlane"}
 	static := HookBindingInspection{Managed: true, Static: true, GatewayURL: gateway, KeyFile: key}
+	stale := HookBindingInspection{Managed: true, Static: true, GatewayURL: staleGateway, KeyFile: staleKey}
 	dynamic := HookBindingInspection{Managed: true}
 	for _, tc := range []struct {
 		name, command string
@@ -756,6 +760,16 @@ func TestInspectManagedHookBinding(t *testing.T) {
 		{name: "single dash", command: prefix + " -gateway-url " + gateway + " -key-file=" + key, want: static},
 		{name: "swapped standalone", command: "/bin/memlane-hook codex Stop -key-file " + key + " -gateway-url=" + gateway, want: static},
 		{name: "configured binary", command: "/opt/custom-memlane hook codex Stop --key-file " + key + " --gateway-url " + gateway, want: static},
+		{name: "standalone verbose", command: prefix + " --verbose" + flags, want: static},
+		{name: "single dash verbose with stale binding", command: prefix + " -verbose=true --gateway-url=" + staleGateway + " --key-file=" + staleKey, want: stale},
+		{name: "verbose false and timeout", command: prefix + " --verbose=false --timeout 2s" + flags, want: static},
+		{name: "single dash timeout with stale binding", command: prefix + " -timeout=1500ms --gateway-url=" + staleGateway + " --key-file=" + staleKey, want: stale},
+		{name: "final flag terminator", command: prefix + " -verbose" + flags + " --", want: static},
+		{name: "invalid timeout", command: prefix + flags + " --timeout notaduration", want: dynamic},
+		{name: "missing timeout value", command: prefix + flags + " --timeout", want: dynamic},
+		{name: "invalid verbose", command: prefix + flags + " --verbose=maybe", want: dynamic},
+		{name: "positional argument after verbose", command: prefix + flags + " --verbose true", want: dynamic},
+		{name: "positional argument after terminator", command: prefix + flags + " -- other", want: dynamic},
 		{name: "missing both", command: prefix, want: dynamic},
 		{name: "missing key", command: prefix + " --gateway-url " + gateway, want: dynamic},
 		{name: "duplicate gateway", command: prefix + " -gateway-url=" + gateway + " --key-file=" + key + " --gateway-url=" + gateway, want: dynamic},
@@ -832,6 +846,9 @@ func TestSameHookKeyFile(t *testing.T) {
 	insecure := filepath.Join(dir, "insecure.key")
 	empty := filepath.Join(dir, "empty.key")
 	oversized := filepath.Join(dir, "oversized.key")
+	whitespace := filepath.Join(dir, "whitespace.key")
+	nonASCII := filepath.Join(dir, "non-ascii.key")
+	control := filepath.Join(dir, "control.key")
 	if err := os.WriteFile(insecure, []byte("test-key"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -843,6 +860,11 @@ func TestSameHookKeyFile(t *testing.T) {
 	}
 	if err := os.WriteFile(oversized, []byte(strings.Repeat("x", 4097)), 0o600); err != nil {
 		t.Fatal(err)
+	}
+	for path, content := range map[string]string{whitespace: "\n", nonASCII: "clé", control: "test\tkey"} {
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	missing := filepath.Join(dir, "missing.key")
 	keyLink := filepath.Join(dir, "linked.key")
@@ -867,12 +889,16 @@ func TestSameHookKeyFile(t *testing.T) {
 	}{
 		{"regular file", key, key, true},
 		{"actual leaf symlink", keyLink, key, false},
-		{"expected symlink", key, keyLink, true},
+		{"expected symlink", key, keyLink, false},
 		{"symlink parent", filepath.Join(dirLink, filepath.Base(key)), key, true},
+		{"expected symlink parent", key, filepath.Join(dirLink, filepath.Base(key)), true},
 		{"hard link", hardLink, key, true},
 		{"different file with same contents", otherKey, key, false},
 		{"insecure mode", insecure, insecure, false},
 		{"empty key", empty, empty, false},
+		{"whitespace-only key", whitespace, whitespace, false},
+		{"non-ASCII key", nonASCII, nonASCII, false},
+		{"control character in key", control, control, false},
 		{"oversized key", oversized, oversized, false},
 		{"missing actual", missing, missing, false},
 		{"missing expected", key, missing, false},

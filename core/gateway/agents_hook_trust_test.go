@@ -504,16 +504,43 @@ func TestReconcileManagedAgentBinding(t *testing.T) {
 	if capture, ok := row["capture"].(map[string]any); !ok || capture["reason"] != "hook_binding_mismatch" {
 		t.Fatalf("expected stale registered key to require repair: %+v", row)
 	}
-	post := func(t *testing.T, id, kind string, wantCode int) map[string]any {
+	post := func(t *testing.T, id, kind, keyFile, hostProfile string, wantCode int) map[string]any {
 		t.Helper()
-		input := fmt.Sprintf(`{"id":%q,"kind":%q,"key_file":%q,"host_profile":%q,"reconcile":true}`, id, kind, newKey, profile)
+		input := fmt.Sprintf(`{"id":%q,"kind":%q,"key_file":%q,"host_profile":%q,"reconcile":true}`, id, kind, keyFile, hostProfile)
 		code, body := doHTTPJSON(t, srv, http.MethodPost, "/api/agents", input, mgmtHeaders())
 		if code != wantCode {
 			t.Fatalf("POST /api/agents = %d, want %d: %+v", code, wantCode, body)
 		}
 		return body
 	}
-	updated := post(t, original.ID, original.Kind, http.StatusOK)
+	insecureKey := filepath.Join(home, "insecure.key")
+	emptyKey := filepath.Join(home, "empty.key")
+	whitespaceKey := filepath.Join(home, "whitespace.key")
+	linkedKey := filepath.Join(home, "linked.key")
+	writeHookStatusConfig(t, insecureKey, "test-key")
+	check(os.Chmod(insecureKey, 0o644))
+	writeHookStatusConfig(t, emptyKey, "")
+	writeHookStatusConfig(t, whitespaceKey, "\n")
+	check(os.Symlink(newKey, linkedKey))
+	for _, tc := range []struct {
+		name, keyFile, hostProfile string
+	}{
+		{"missing key file", filepath.Join(home, "missing.key"), profile},
+		{"relative key path", filepath.Base(newKey), profile},
+		{"insecure key permissions", insecureKey, profile},
+		{"empty key file", emptyKey, profile},
+		{"whitespace-only key file", whitespaceKey, profile},
+		{"leaf symlink key file", linkedKey, profile},
+		{"relative host profile", newKey, filepath.Base(profile)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			post(t, original.ID, original.Kind, tc.keyFile, tc.hostProfile, http.StatusBadRequest)
+			if got, err := store.GetAgent(ctx, original.ID); err != nil || got != original {
+				t.Fatalf("invalid reconcile changed existing agent: %+v, %v", got, err)
+			}
+		})
+	}
+	updated := post(t, original.ID, original.Kind, " "+newKey+" ", " "+profile+" ", http.StatusOK)
 	if updated["principal_id"] != original.PrincipalID || updated["default_access"] != string(original.DefaultAccess) {
 		t.Fatalf("reconcile changed access or identity: %+v", updated)
 	}
@@ -552,13 +579,13 @@ func TestReconcileManagedAgentBinding(t *testing.T) {
 			if err := store.UpsertAgent(ctx, agent); err != nil {
 				t.Fatal(err)
 			}
-			post(t, agent.ID, agents.HostPi, http.StatusConflict)
+			post(t, agent.ID, agents.HostPi, newKey, profile, http.StatusConflict)
 			if got, err := store.GetAgent(ctx, agent.ID); err != nil || got != agent {
 				t.Fatalf("conflicting agent changed: %+v, %v", got, err)
 			}
 		})
 	}
-	created := post(t, "new-agent", agents.HostPi, http.StatusCreated)
+	created := post(t, "new-agent", agents.HostPi, newKey, profile, http.StatusCreated)
 	if created["default_access"] != string(domain.AccessNone) {
 		t.Fatalf("reconcile fallback should register with default access none: %+v", created)
 	}

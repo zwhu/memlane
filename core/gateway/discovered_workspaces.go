@@ -173,13 +173,15 @@ func pathCoveredByAliases(rawPath string, aliases *managedWorkspaceAliases) bool
 }
 
 type workspaceHistoryCall struct {
-	done   chan struct{}
-	result []agents.HostWorkspace
+	done     chan struct{}
+	deadline <-chan struct{}
+	result   []agents.HostWorkspace
 }
 
 type workspaceHistoryFlights struct {
-	mu    sync.Mutex
-	calls map[string]*workspaceHistoryCall
+	mu      sync.Mutex
+	calls   map[string]*workspaceHistoryCall
+	timeout time.Duration
 }
 
 func (f *workspaceHistoryFlights) run(ctx context.Context, key string, scan func(context.Context) []agents.HostWorkspace) []agents.HostWorkspace {
@@ -189,14 +191,18 @@ func (f *workspaceHistoryFlights) run(ctx context.Context, key string, scan func
 	f.mu.Lock()
 	call := f.calls[key]
 	if call == nil {
-		call = &workspaceHistoryCall{done: make(chan struct{})}
+		timeout := f.timeout
+		if timeout <= 0 {
+			timeout = 15 * time.Second
+		}
+		// A caller can leave without cancelling the shared scan for other waiters.
+		scanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+		call = &workspaceHistoryCall{done: make(chan struct{}), deadline: scanCtx.Done()}
 		if f.calls == nil {
 			f.calls = make(map[string]*workspaceHistoryCall)
 		}
 		f.calls[key] = call
 		go func() {
-			// A caller can leave without cancelling the shared scan for other waiters.
-			scanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 			defer cancel()
 			call.result = scan(scanCtx)
 			f.mu.Lock()
@@ -210,6 +216,15 @@ func (f *workspaceHistoryFlights) run(ctx context.Context, key string, scan func
 	case <-call.done:
 		if ctx.Err() == nil {
 			return call.result
+		}
+	case <-call.deadline:
+		// Closing the scan context after completion can make both cases ready.
+		select {
+		case <-call.done:
+			if ctx.Err() == nil {
+				return call.result
+			}
+		default:
 		}
 	case <-ctx.Done():
 	}

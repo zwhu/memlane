@@ -939,9 +939,10 @@ func (s *session) configureHostHooks(kind string, repair bool) {
 		return
 	}
 	if !s.has("apply") {
-		if needsEdit {
+		needsReconcile := !needsEdit && s.hookRegistrationNeedsReconcile(host, opts.KeyFile)
+		if needsEdit || needsReconcile {
 			code, args := "connection_confirmation_required", []string{"connect", "--agent", kind}
-			if repair {
+			if repair && needsEdit {
 				code, args = "trae_hooks_repair_required", []string{"repair", "trae-hooks"}
 			}
 			s.block(ExitActionRequired, code)
@@ -974,6 +975,40 @@ func (s *session) configureHostHooks(kind string, repair bool) {
 		s.block(ExitHumanRequired, "connection_receipt_required")
 		s.reloadSteps(kind)
 	}
+}
+
+func (s *session) hookRegistrationNeedsReconcile(host agents.DetectedHost, keyFile string) bool {
+	owner, ok := s.inspectOwner()
+	if !ok {
+		return false
+	}
+	client := s.liveClient(owner)
+	if client == nil {
+		return false
+	}
+	id := strings.TrimSuffix(filepath.Base(keyFile), ".token")
+	var directory struct {
+		Connections []struct {
+			ID              string `json:"instance_id"`
+			Kind            string `json:"kind"`
+			Profile         string `json:"profile"`
+			NeedsHookRepair bool   `json:"needs_hook_repair"`
+			Capture         *struct {
+				Reason string `json:"reason"`
+			} `json:"capture"`
+		} `json:"connections"`
+	}
+	if err := client.Request(s.ctx, "GET", "/api/connections", nil, &directory); err != nil {
+		return false
+	}
+	for _, row := range directory.Connections {
+		if row.ID == id {
+			return row.NeedsHookRepair || (row.Capture != nil && row.Capture.Reason == "hook_binding_mismatch") ||
+				(strings.TrimSpace(host.ProfileDir) != "" && strings.TrimSpace(row.Profile) != "" &&
+					filepath.Clean(row.Profile) != filepath.Clean(host.ProfileDir))
+		}
+	}
+	return false
 }
 
 // Registration grants the Agent a principal with default access set to none.

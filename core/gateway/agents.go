@@ -90,11 +90,19 @@ func (s *Server) connectAgent(w http.ResponseWriter, r *http.Request) {
 				writeDomainError(w, domain.ErrConflict)
 				return
 			}
-			if strings.TrimSpace(in.KeyFile) != "" {
-				existing.KeyFile = in.KeyFile
+			if keyFile := strings.TrimSpace(in.KeyFile); keyFile != "" {
+				if _, ok := agents.ValidPrivateKeyFile(keyFile); !ok {
+					writeDomainError(w, domain.ErrInvalidArgument)
+					return
+				}
+				existing.KeyFile = keyFile
 			}
-			if strings.TrimSpace(in.HostProfile) != "" {
-				existing.HostProfile = in.HostProfile
+			if hostProfile := strings.TrimSpace(in.HostProfile); hostProfile != "" {
+				if !filepath.IsAbs(hostProfile) {
+					writeDomainError(w, domain.ErrInvalidArgument)
+					return
+				}
+				existing.HostProfile = hostProfile
 			}
 			if err := s.cfg.Store.UpsertAgent(r.Context(), existing); err != nil {
 				writeDomainError(w, err)
