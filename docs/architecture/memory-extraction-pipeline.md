@@ -1,8 +1,28 @@
 # 记忆提炼拆分、切块与冲突审查设计
 
-本文档记录 Memlane 接入网关与固定版本记忆引擎（Cognee `1.6.7`）在 **自动采集 → 记忆提炼 → 冲突审查** 链路中的实际拆分策略、参数口径、工程动机、调度条件与已知权衡，作为后续性能调优与记忆质量演进的基准说明。LLM 在各阶段的具体角色与执行顺序见 [LLM 在记忆引擎（Cognee）中的角色与执行顺序设计](cognee-llm-roles.md)，术语约定见 [CONTEXT.md](../../CONTEXT.md)，架构红线见 [架构边界契约](boundaries.md)。
+## 原生引擎的会话提炼
 
-> **一句话结论**：Memlane 与 Cognee **不会**把一场完整长对话一次性整段送给 LLM 提取记忆，而是在接入网关按会话合批、Cognee 抽图切块（`512 tokens`）、经验蒸馏截断分批三个环节逐层拆分；同时将高开销的 `review_conflicts`（Stage 8）从提炼热路径剥离，改为系统完全空闲时按项目低频增量批处理。
+当前 Memlane 由 Go 原生引擎处理会话。以 Agent 读取 `docs/release.md` 后确认「发版前要跑集成测试」为例：
+
+| 要回答的问题 | 哪份数据提供依据 | 当前如何读取或索引 |
+| --- | --- | --- |
+| 这次工具调用读了什么？ | 已获准归档的工具记录包含工具名、参数、宿主返回的内容和状态。读取长文件和命令报错都属于 `capture_trace`。 | 网关可按会话分页或按归档 ID 读消息。桌面归档搜索还会对子串逐条匹配。进入原生引擎的问答会切片，原始工具记录则跳过 `chunks_fts`。 |
+| 这个项目发版前要求什么？ | 后台从会话中提炼出可复用的结论，允许本批产出零条。 | 提炼时工具记录以包含路径、命令或报错等可用字段的摘要进入窗口；成功读取的长篇正文通常不会完整进入提示词。生成的记忆文档按标题、结论正文等字段建立 FTS5 索引。若这些字段没有路径，单靠结论命中无法覆盖每次文件读取。 |
+| 哪些组件依赖这项约定？ | 会话提炼可以同时给出实体和关系。每条关系引用本批的一条结论，每条结论必须引用本窗口可认领的来源条目。 | 记忆与有依据的关系在同一事务提交，`edge_sources` 记录支持关系的文档及内容哈希。跨文档查询可据此回到有效来源。 |
+
+[归档读取](../../core/gateway/raw_archive.go) · [归档搜索](../../core/gateway/search_reading_graph.go) · [原生写入](../../core/engine/native/engine.go) · [工具摘要](../../core/engine/native/turns.go) · [提炼提示词](../../core/engine/native/prompts/coding_distill_and_graph.txt) · [提炼校验与提交](../../core/engine/native/extract.go)
+
+**何时进入提炼队列。** 宿主报告会话结束或触发手动同步时，有符合条件的新材料即可排队。自动批次默认累计 150 条已保存问答和可参与的工具记录；低流量会话从本批首条待提炼问答起算 24 小时兜底。自动批次还受同会话上次成功后的 24 小时冷却约束。进入队列与执行完成各自有回执。普通图谱关系随记忆批次提炼，模型通常在同一请求输出结论和关系；对不接受组合格式的模型，引擎支持先提炼结论、再据此抽图。[默认参数](../../cmd/memlane/daemon.go) · [批次调度](../../core/domain/capture_batches.go) · [提炼执行](../../core/engine/native/extract.go)
+
+**记忆如何换版。** 同一数据集、同一记忆类型且具有相同状态键的状态或经验记录，按生效日期选择当前版本；同日新写入的记录胜出。旧文档保留替代指针，旧的可检索片段被撤下。对图谱中同一实体的新旧事实，后台冲突审查可判定旧关系被哪条新关系替代。若同一事项被分配了不同状态键、关系又没有对齐到同一实体，这两条路径都可能漏掉冲突。[记忆换版](../../core/engine/native/extract.go) · [图谱冲突审查](../../core/engine/native/conflicts.go)
+
+**怎样找到关系和证据。** RAG 描述检索材料供模型生成回答的流程，FTS5 和向量相似度都是可用的检索方式。FTS5 按词项匹配，原生查询可用 OR 组合多个词。搜索「刷盘间隔」时，只有「WAL 检查点」的结论可能漏召回。图检索有两个词法入口：直接从 `graph_fts` 命中实体或关系；或在混合检索中从命中文档经 `edge_sources` 找到关系，沿实体展开一跳、取回其他来源。两条词法路径均可在关闭向量时使用。查一个错误码的原话通常只需文本命中；追查某个包依赖哪些组件时，另一份来源记录可能改变答案。[查询编译](../../core/engine/native/fts_query.go) · [图谱检索边界](boundaries.md#4-可替换记忆引擎接口边界memoryengine) · [文档入图回归](../../core/engine/native/graph_recall_regression_test.go)
+
+宿主触发及返回内容见 [Hook 与 MCP](mcp.md#会话检索与上下文注入)。拟调整的索引范围与提炼标准见 [Roadmap](../product/roadmap.md#本期检索精简待办2026-12-03)。
+
+## 历史对照 · Cognee 1.6.7
+
+以下编号章节记录 Memlane 曾接入 Cognee 1.6.7 时的实现、测量与权衡。512 token 抽图块、分阶段蒸馏和旧库统计均按该版本阅读。旧适配器源码可按 Git 提交 `44eb7c03` 中的路径查阅。历史调用顺序见 [Cognee 模型角色](cognee-llm-roles.md)。
 
 ---
 
@@ -35,7 +55,7 @@ flowchart TD
 
 ### 2.1 第一层：接入网关按会话合批（会话 → 多份窗口文档）
 
-1. **逐轮零 LLM 入库**：宿主钩子在每轮问答结束后逐轮上报 `capture_qa`（以及工具调用 `capture_trace`）。网关在业务库归档原文及投递决定。关闭工具参与时，新工具归档后即完成。对于获准投递的材料，引擎薄壳 [engine_api.py](../../engines/cognee/engine_api.py) 在 `_no_llm_context()` 下调用 `cognee.remember(QAEntry / TraceEntry)`，写入 Cognee 会话缓存（`cache.db`），**不调用 LLM**。
+1. **逐轮零 LLM 入库**：宿主钩子在每轮问答结束后逐轮上报 `capture_qa`（以及工具调用 `capture_trace`）。网关在业务库归档原文及投递决定。关闭工具参与时，新工具归档后即完成。对于获准投递的材料，引擎薄壳 `engines/cognee/engine_api.py` 在 `_no_llm_context()` 下调用 `cognee.remember(QAEntry / TraceEntry)`，写入 Cognee 会话缓存（`cache.db`），**不调用 LLM**。
 2. **按会话选择提炼时机**。收到 `SessionEnd` 或手动同步请求时，有新增待处理材料即可排队。平时参照 Cognee 官方 Codex 插件的规则，累计 **150 条**后可自动排队，同一项目、数据集、会话距上次确认成功的提炼至少 **24 小时**。成功的手动同步和结束提炼也会开始下一次自动冷却。[官方插件](https://github.com/topoteretes/cognee-integrations/blob/main/integrations/codex/README.md#session-sync-and-watchers) · [调度实现](../../core/domain/capture_batches.go)
    - 一轮已保存问答计一条。工具调用需已获准投递、收到 Cognee 保存回执，且能随已有最终回答一起提炼，才计入门槛。仅在本地归档的工具不计数。
    - Memlane 为收不到结束事件的会话增加兜底。本批首条待提炼问答确认写入后满 **24 小时**即可自动排队，期间新增问答不延后这个期限。自动触发均遵守上述冷却。到期时间和成功回执保存在 SQLite，重启后继续使用。
@@ -49,14 +69,14 @@ flowchart TD
 
 1. **按段落/句子/词元切块**：默认流水线使用 `TextChunker`（底层 `chunk_by_paragraph` → `chunk_by_sentence` → `chunk_by_word`），由 `cognee/infrastructure/llm/utils.py` 中的 `resolve_chunk_size()` 自动计算单块 token 上限：
    $$\text{max\_chunk\_tokens} = \min(\text{embedding\_engine.max\_completion\_tokens},\ \lfloor\text{llm\_token\_ceiling} / 2\rfloor)$$
-2. **当前硬上限为 `512 tokens`**：Memlane 默认本地向量模型固定为 `fastembed` 的 `BAAI/bge-small-zh-v1.5`，在 [first_runtime.go](../../internal/bootstrap/first_runtime.go) 与 [first_install_store.py](../../engines/cognee/first_install_store.py) 中显式配置 `EMBEDDING_MAX_COMPLETION_TOKENS=512`，并由 [runner.py](../../engines/cognee/runner.py) 兼容旧环境键 `EMBEDDING_MAX_TOKENS`。切块时直接用该向量模型的分词器计数。
+2. **当前硬上限为 `512 tokens`**：Memlane 默认本地向量模型固定为 `fastembed` 的 `BAAI/bge-small-zh-v1.5`，在 [first_runtime.go](../../internal/bootstrap/first_runtime.go) 与 `engines/cognee/first_install_store.py` 中显式配置 `EMBEDDING_MAX_COMPLETION_TOKENS=512`，并由 `engines/cognee/runner.py` 兼容旧环境键 `EMBEDDING_MAX_TOKENS`。切块时直接用该向量模型的分词器计数。
 3. **逐块独立调 LLM 抽图**：`cognee/tasks/graph/extract_graph_from_data.py` 对每个 `DocumentChunk` 分别发起一次 `extract_content_graph(chunk.text, ...)` 并发 LLM 调用，彼此不拼接跨块上下文；摘要阶段默认 `summary_method="from_extraction"`，直接基于抽出的实体关系组装，不额外调用 LLM。
 
 > **结果**：只要一轮问答或一个攒批窗口超过 **512 tokens**，就会被切分成多个 chunk 分别抽图；只有总长 `<= 512 tokens` 且单次触发完的极短会话，才会作为一整块喂给 LLM。
 
 ### 2.3 第三层：轨迹上下文提炼与经验蒸馏的截断与分批
 
-在同一次 `improve()` 中，Memlane 通过 `IMPROVE_STAGES_DISABLED='persist_agent_traces'`（[runner.py](../../engines/cognee/runner.py)）关闭冗余原始轨迹图谱化，由以下两个阶段提炼结构化记忆条目（`session_learnings`）：
+在同一次 `improve()` 中，Memlane 通过 `IMPROVE_STAGES_DISABLED='persist_agent_traces'`（`engines/cognee/runner.py`）关闭冗余原始轨迹图谱化，由以下两个阶段提炼结构化记忆条目（`session_learnings`）：
 
 - **Stage 4 工具证据提炼** 使用固定版 Cognee 的编码模式。引擎从水位后选取已有最终回答的轨迹，按时间从旧到新读取，每窗最多 400 条。窗口按探索、修改、验证等工作阶段及约 120,000 字符的预算拆分。每块携带相关用户请求与最终回答，调用一次 LLM，可接受最多 10 条候选。工具输入摘要最多 200 字符，输出和错误各截取最多 600 字符。整窗成功后推进水位。字符预算与模型实际 token 窗口须分别评估。[编码模式实现](https://github.com/topoteretes/cognee/blob/ec6f40859e5f2df9e7862dde27d580ac3268ed43/cognee/infrastructure/session/coding_unit_extraction.py)
 - **Stage 5：`distill_sessions`（蒸馏为正式记忆条目）**（Cognee `cognee/modules/session_distillation/distill.py`、`models.py`）
@@ -111,7 +131,7 @@ flowchart TD
 
 `review_conflicts`（Cognee Stage 8）需要对受影响实体的跨时期事实做串行/高耗时 LLM 判别，放在每次会话提炼热路径里会显著拖慢入库吞吐并造成队列积压。因此在提交 `d080fa9` 后，热路径与空闲冲突审查彻底分离：
 
-- **热路径关闭**：常规会话提炼（`mode="sessions"`）调用 `cognee.improve()` 时固定传 `review_conflicts=False`（[engine_api.py](../../engines/cognee/engine_api.py)），直接跳过 Stage 8。
+- **热路径关闭**：常规会话提炼（`mode="sessions"`）调用 `cognee.improve()` 时固定传 `review_conflicts=False`（`engines/cognee/engine_api.py`），直接跳过 Stage 8。
 - **写入打脏标**：每当某项目（dataset）完成一次 QA 会话提取后，[inbox_worker.go](../../core/gateway/inbox_worker.go) 调用 `markConflictReviewDirty(datasetID)`，在内存中为该项目置 `dirty=true` 并更新 `dirtyGen`、`lastDirtyAt`。
 
 ### 4.2 触发条件（全部满足才执行）

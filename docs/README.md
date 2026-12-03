@@ -15,13 +15,13 @@
 
 | 文档 | 说明 |
 | --- | --- |
-| [overview.md](architecture/overview.md) | 现行系统分层、Go 单二进制 + `kit/*`/`core/*`/`app/*`/`engines/cognee` 源码映射、五条核心数据流与架构全景图 |
+| [overview.md](architecture/overview.md) | 现行系统分层、Go 单二进制与内嵌原生引擎的源码映射、五条核心数据流与架构全景图 |
 | [boundaries.md](architecture/boundaries.md) | 现行生效架构边界契约（Go 单二进制收口、内嵌原生引擎与全仓零 `.py`、方案 C `memlane hook` 与三级冲突策略、6 原语 `MemoryEngine`、`kit/*` 跨 App 复用边界与机械门禁） |
 | [mcp.md](architecture/mcp.md) | MCP 在方案 C 架构中的职责定位、`memlane mcp` stdio 桥接与网关 `/mcp` 两段式架构、4 项工具契约（`remember` 快路径/收件箱回退、`remember_status`、`recall` 故障隔离配额、`health`）与安全边界 |
 | [development.md](architecture/development.md) | 日常开发入口 `cmd/memlane dev`、统一门禁（`devtool.sh check` / `lint` / `diff-guard`）、运行配置与凭据隔离、多 Agent/Provider 调试及国内镜像源手工终端兜底 |
 | [agent-effective-model-contract-20261118.md](architecture/agent-effective-model-contract-20261118.md) | 多 Agent 有效模型读取、Bridge 与 Provider 互斥激活及调用契约 |
 | [Agent 会话采集规则设计](architecture/agent-capture-policy.md) | Codex 标题与摘要在原始会话中的标识、归档和提炼策略，以及其他宿主的接入规则。 |
-| [memory-extraction-pipeline.md](architecture/memory-extraction-pipeline.md) | 记忆提炼三层拆分（按会话合批、512 token 切块抽图、经验蒸馏分批）、设计动机、`review_conflicts` 空闲批处理调度与已知权衡 |
+| [memory-extraction-pipeline.md](architecture/memory-extraction-pipeline.md) | 原生引擎的会话提炼时机、原文与结论索引、关系溯源和冲突换版，附 Cognee 1.6.7 历史实现对照 |
 | [cognee-llm-roles.md](architecture/cognee-llm-roles.md) | LLM 在记忆引擎（Cognee `1.6.7`）中的 4 类核心职责、全链路调用矩阵、`improve()` 精确执行顺序（为何原文先抽图再生成记忆）、零 LLM 路径与外置边界治理 |
 | [memory-flow-3d/](architecture/memory-flow-3d/) | Memlane × Cognee 3D / 2D 记忆流转交互动画图解（离线 WebGL 3D + 零依赖 2D Canvas 双版本一键互切，均支持浅色/深空双风格，含切段/分词、GPT 代理提炼、三库与零大模型召回演示） |
 
@@ -42,6 +42,7 @@
 | [agent-driving-protocols-20261118.md](research/agent-driving-protocols-20261118.md) | 多宿主 Coding Agent 驱动协议与接入参考 |
 | [社区项目如何卸载自己的 Hook](research/agent-hook-ownership-20261130.md) | 共享配置的逐条匹配、混合组保留及来源不确定时的卸载提示 |
 | [hindsight-vs-memlane-20261117.md](research/hindsight-vs-memlane-20261117.md) | Hindsight 能力边界与替换可行性审计 |
+| [工具输出与长期记忆](research/tool-output-memory-defaults-20261203.md) | Mem0、Hindsight、Cognee、TencentDB Agent Memory 的默认输入、隔离对照与测试源码 token 成本 |
 | [macos-updater-20261119.md](research/macos-updater-20261119.md) | macOS 应用更新机制调研与方案建议 |
 | [trae-ide-memory-processing-20261119.md](research/trae-ide-memory-processing-20261119.md) | TRAE IDE 场景下记忆整理模型执行入口调研 |
 | [native-first-screen-performance-20261122.md](research/native-first-screen-performance-20261122.md) | Native 客户端首屏 20× 性能基线拆解、启动并发风暴归因与优化路线研究 |
