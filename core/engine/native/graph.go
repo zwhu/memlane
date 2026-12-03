@@ -87,7 +87,7 @@ func upsertEntitiesAndEdgesTx(ctx context.Context, tx *sql.Tx, ds, documentID, h
 		if err != nil {
 			return err
 		}
-		if markDirty && !isStaticCodeEntityType(entities[edge.Source].Type) && !isStaticCodeEntityType(entities[edge.Target].Type) {
+		if markDirty {
 			edgeIDs = append(edgeIDs, id)
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO edge_sources(dataset_id,edge_id,document_id,content_hash) VALUES(?,?,?,?)`, ds, id, documentID, hash); err != nil {
@@ -106,13 +106,7 @@ func upsertEntitiesAndEdgesTx(ctx context.Context, tx *sql.Tx, ds, documentID, h
 		}
 	}
 	if markDirty && len(entities) > 0 {
-		var semanticIDs []string
-		for i, id := range ids {
-			if !isStaticCodeEntityType(entities[i].Type) {
-				semanticIDs = append(semanticIDs, id)
-			}
-		}
-		if _, err := syncGraphLexicalTx(ctx, tx, ds, semanticIDs, edgeIDs, stamp); err != nil {
+		if _, err := syncGraphLexicalTx(ctx, tx, ds, ids, edgeIDs, stamp); err != nil {
 			return err
 		}
 		return markGraphDirty(ctx, tx, ds)
@@ -386,7 +380,7 @@ func graphEntitySeedsSQL(matched, limit string, excludeCode bool, docFilter stri
 	}
 	edgeSource := "d.lifecycle_state='active'"
 	if excludeCode {
-		edgeSource = activeNonCodeGraphSource + " AND NOT " + staticCodeEdgeEndpointsSQL
+		edgeSource = activeNonCodeGraphSource
 	}
 	const incidentEdge = ` WHERE g.dataset_id=?2 AND `
 	standalone := "s.entity_id IS NOT NULL"
@@ -750,10 +744,6 @@ func graphSearchWithPreferred(ctx context.Context, tx *sql.Tx, ds string, seeds 
 		preferredJoin = " LEFT JOIN (SELECT value AS edge_id,MIN(key) AS priority FROM json_each(?3) GROUP BY value) p ON p.edge_id=incident.id"
 		args = append(args, jsonList(preferredEdgeIDs))
 	}
-	var codeFilter string
-	if excludeCode {
-		codeFilter = " AND NOT " + staticCodeEdgeEndpointsSQL
-	}
 	var sourceFilter string
 	if docFilter, docArgs := graphDocumentFilter(filter); docFilter != "" {
 		predicate := "d.lifecycle_state='active'"
@@ -765,10 +755,10 @@ func graphSearchWithPreferred(ctx context.Context, tx *sql.Tx, ds string, seeds 
 	}
 	rows, err := tx.QueryContext(ctx, `WITH incident AS (
  SELECT g.src_id AS seed_id,g.id,g.src_id,g.dst_id,g.rel,g.fact_text,g.superseded_by IS NOT NULL AS superseded,g.seq
- FROM edges g INDEXED BY idx_edges_src WHERE g.dataset_id=?1 AND g.src_id IN (SELECT value FROM json_each(?2))`+codeFilter+`
+ FROM edges g INDEXED BY idx_edges_src WHERE g.dataset_id=?1 AND g.src_id IN (SELECT value FROM json_each(?2))
  UNION ALL
  SELECT g.dst_id,g.id,g.src_id,g.dst_id,g.rel,g.fact_text,g.superseded_by IS NOT NULL,g.seq
- FROM edges g INDEXED BY idx_edges_dst WHERE g.dataset_id=?1 AND g.dst_id IN (SELECT value FROM json_each(?2)) AND g.src_id<>g.dst_id`+codeFilter+`
+ FROM edges g INDEXED BY idx_edges_dst WHERE g.dataset_id=?1 AND g.dst_id IN (SELECT value FROM json_each(?2)) AND g.src_id<>g.dst_id
  ),
  ranked AS (
  SELECT incident.*,ROW_NUMBER() OVER (PARTITION BY seed_id ORDER BY `+order+`) AS rn

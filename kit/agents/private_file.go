@@ -63,15 +63,54 @@ func SafeReadPrivateFile(path string, maxBytes int64) ([]byte, os.FileInfo, erro
 	if !filepath.IsAbs(path) || maxBytes <= 0 {
 		return nil, nil, errors.New("absolute private file path and positive size limit required")
 	}
-	dir, name, err := openParent(path)
+	dir, name, err := OpenPrivateFileParent(path, false)
 	if err != nil {
-		return nil, nil, fmt.Errorf("open private file directory %s: %w", filepath.Dir(path), err)
+		return nil, nil, err
 	}
 	defer dir.Close()
+	return readPrivateFileAt(dir, name, maxBytes)
+}
+
+// OpenPrivateFileParent pins the directory used for private reads and writes.
+func OpenPrivateFileParent(path string, create bool) (*os.File, string, error) {
+	if !filepath.IsAbs(path) {
+		return nil, "", errors.New("absolute private file path required")
+	}
+	dir, name, err := openParentWithCreation(path, create)
+	if err != nil {
+		return nil, "", fmt.Errorf("open private file directory %s: %w", filepath.Dir(path), err)
+	}
+	if err := checkPrivateDirectory(dir, false); err != nil {
+		dir.Close()
+		return nil, "", err
+	}
+	return dir, name, nil
+}
+
+// ReadPrivateFileAt reads a single file from a pinned private directory.
+func ReadPrivateFileAt(dir *os.File, name string, maxBytes int64) ([]byte, os.FileInfo, error) {
+	if maxBytes <= 0 || !privateLeafName(name) {
+		return nil, nil, errors.New("private file name and positive size limit required")
+	}
 	if err := checkPrivateDirectory(dir, false); err != nil {
 		return nil, nil, err
 	}
 	return readPrivateFileAt(dir, name, maxBytes)
+}
+
+// AtomicWritePrivateFileAt publishes a 0600 file in a pinned private directory.
+func AtomicWritePrivateFileAt(dir *os.File, name string, data []byte) error {
+	if !privateLeafName(name) {
+		return errors.New("private file name required")
+	}
+	if err := checkPrivateDirectory(dir, false); err != nil {
+		return err
+	}
+	return atomicWriteFileAt(dir, name, data, 0o600, "", 0)
+}
+
+func privateLeafName(name string) bool {
+	return name != "" && name != "." && name != ".." && filepath.Base(name) == name && !filepath.IsAbs(name)
 }
 
 // SafeReadPrivateFileInPrivateDir reads from a private child directory of a

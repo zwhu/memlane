@@ -382,3 +382,44 @@ func TestBindingApplyRejectsChangedBaselineBeforeHostEdit(t *testing.T) {
 		t.Fatalf("apply with stale baseline returned %v", err)
 	}
 }
+
+func TestBindingPlanAndApplyRejectSymlinkAncestors(t *testing.T) {
+	root := t.TempDir()
+	store := filepath.Join(root, "store")
+	update := HookBindingUpdate{
+		Host: HostCodex, ProfileDir: filepath.Join(root, ".codex"),
+		KeyFile: createTestStoreKey(t, store, "codex.token", "secret"),
+	}
+	const gateway = "http://127.0.0.1:18790"
+	original := filepath.Join(root, "profiles")
+	real := filepath.Join(root, "moved")
+	path := filepath.Join(original, "private", "hook-binding.json")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := PlanHookBindingUpsert(path, store, gateway, []HookBindingUpdate{update}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(original, real); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(real, original); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PlanHookBindingUpsert(path, store, gateway, []HookBindingUpdate{update}, false); err == nil {
+		t.Fatal("preview accepted a symlink ancestor")
+	}
+	if _, err := plan.Apply(func() error {
+		t.Fatal("host edit ran after the binding ancestor became a symlink")
+		return nil
+	}); err == nil {
+		t.Fatal("apply accepted a symlink ancestor")
+	}
+	if _, _, _, _, err := ResolveHookBinding(path, HostCodex, update.ProfileDir); err == nil || errors.Is(err, ErrHookBindingMissing) {
+		t.Fatalf("reader did not fail closed: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(real, "private", "hook-binding.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("binding was published through the symlink: %v", err)
+	}
+}

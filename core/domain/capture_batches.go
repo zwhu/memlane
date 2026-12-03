@@ -236,12 +236,13 @@ func (s *Store) ScheduleSessionMaterial(ctx context.Context, item CaptureInboxIt
 		if isQA && (target != "" || phase != "awaiting_capture" && phase != "queued" && phase != "historical_unknown") {
 			return nil
 		}
+		// A retry or recovery can clear the slice number. Attempts still seal the batch.
 		batch, err := scanSessionFlushJob(tx.QueryRowContext(ctx, `SELECT sf.* FROM (`+batchRows+`) sf
 		 WHERE sf.dataset_id=? AND sf.session_id=? AND sf.project_id=? AND sf.status='pending'
 		 AND NOT EXISTS (
 		   SELECT 1 FROM capture_work_messages x
 		   WHERE x.extract_batch_id=sf.id
-		     AND (x.extract_slice_index>0 OR x.extract_work_phase NOT IN `+extractionWaiting+`)
+		     AND (x.extract_slice_index>0 OR x.extract_attempts>0 OR x.extract_work_phase NOT IN `+extractionWaiting+`)
 		 )
 		 ORDER BY sf.first_queued_at,sf.id LIMIT 1`, item.DatasetID, item.SessionID, item.ProjectID))
 		if err != nil && !errors.Is(err, ErrNotFound) {

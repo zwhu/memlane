@@ -17,20 +17,12 @@ const (
 	graphEligibleMatchBudget = 24
 )
 
-const staticCodeEdgeEndpointsSQL = `EXISTS(SELECT 1 FROM entities endpoint
- WHERE endpoint.dataset_id=g.dataset_id AND endpoint.id IN (g.src_id,g.dst_id)
- AND endpoint.entity_type IN ('CodeFile','Symbol'))`
-
 const activeGraphLexicalSQL = `(
  (graph_lexical.target_kind='entity' AND EXISTS(SELECT 1 FROM entities e
-   WHERE e.dataset_id=graph_lexical.dataset_id AND e.id=graph_lexical.target_id AND e.entity_type NOT IN ('CodeFile','Symbol')))
+   WHERE e.dataset_id=graph_lexical.dataset_id AND e.id=graph_lexical.target_id))
  OR (graph_lexical.target_kind='edge' AND EXISTS(SELECT 1 FROM edges g
-   WHERE g.dataset_id=graph_lexical.dataset_id AND g.id=graph_lexical.target_id AND g.superseded_by IS NULL AND NOT ` + staticCodeEdgeEndpointsSQL + `))
+   WHERE g.dataset_id=graph_lexical.dataset_id AND g.id=graph_lexical.target_id AND g.superseded_by IS NULL))
 )`
-
-func isStaticCodeEntityType(entityType string) bool {
-	return entityType == "CodeFile" || entityType == "Symbol"
-}
 
 func graphEntityTexts(name, entityType string, normAliases []string, summary string) (display, lexical string) {
 	name = strings.TrimSpace(name)
@@ -47,9 +39,14 @@ func graphEntityTexts(name, entityType string, normAliases []string, summary str
 		return strings.Join(slices.DeleteFunc(parts, func(part string) bool { return part == "" }), separator)
 	}
 	summary = strings.TrimSpace(summary)
-	lexical = join(label, strings.Join(aliases, ", "), summary)
-	if utf8.RuneCountInString(lexical) <= maxGraphLexicalTextRunes {
-		return lexical, lexical
+	display = join(label, strings.Join(aliases, ", "), summary)
+	lexical = display
+	// Keep the normalized alias searchable when tokenization splits the display name.
+	if normalizedName != "" && name != normalizedName && slices.Contains(normAliases, normalizedName) {
+		lexical = join(lexical, normalizedName)
+	}
+	if utf8.RuneCountInString(display) <= maxGraphLexicalTextRunes {
+		return display, lexical
 	}
 
 	label, _ = truncateRunes(label, maxGraphLexicalTextRunes)
@@ -95,13 +92,13 @@ type graphLexicalRow struct {
 const graphEntityLexicalRowsSQL = `SELECT e.dataset_id,e.id,e.name,e.entity_type,e.summary,
  (SELECT json_group_array(a.norm_alias ORDER BY a.norm_alias) FROM entity_aliases a
   WHERE a.dataset_id=e.dataset_id AND a.entity_id=e.id)
- FROM entities e WHERE e.entity_type NOT IN ('CodeFile','Symbol')`
+ FROM entities e WHERE 1=1`
 
 const graphEdgeLexicalRowsSQL = `SELECT g.dataset_id,g.id,g.fact_text,src.name,g.rel,dst.name
  FROM edges g
  JOIN entities src ON src.dataset_id=g.dataset_id AND src.id=g.src_id
  JOIN entities dst ON dst.dataset_id=g.dataset_id AND dst.id=g.dst_id
- WHERE g.superseded_by IS NULL AND NOT ` + staticCodeEdgeEndpointsSQL + ``
+ WHERE g.superseded_by IS NULL`
 
 func scanGraphEntityLexical(rows *sql.Rows) (graphLexicalRow, error) {
 	row := graphLexicalRow{Kind: GraphLexicalTargetEntity}
@@ -214,19 +211,19 @@ func seedGraphLexicalRows(ctx context.Context, tx *sql.Tx, query string, scan fu
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		row, err := scan(rows)
-		if err != nil {
+	entries, err := collectRows(rows, scan)
+	if err != nil {
+		return err
+	}
+	for _, row := range entries {
+		if row.Text == "" {
+			continue
+		}
+		if _, err := insertGraphLexicalTx(ctx, tx, row, contentHash(row.lexicalText), stamp); err != nil {
 			return err
 		}
-		if row.Text != "" {
-			if _, err := insertGraphLexicalTx(ctx, tx, row, contentHash(row.lexicalText), stamp); err != nil {
-				return err
-			}
-		}
 	}
-	return rows.Err()
+	return nil
 }
 
 func upsertGraphLexicalTx(ctx context.Context, tx *sql.Tx, row graphLexicalRow, stamp string) (bool, error) {
@@ -470,7 +467,7 @@ func graphLexicalEdges(ctx context.Context, tx *sql.Tx, ds string, ids []string,
 	}
 	docFilter, docArgs := graphDocumentFilter(filter)
 	query := `SELECT ` + edgeColumns + ` FROM edges g WHERE dataset_id=?1 AND id IN (SELECT value FROM json_each(?2))
- AND superseded_by IS NULL AND NOT ` + staticCodeEdgeEndpointsSQL + graphLexicalEdgeSourceSQL("?1", excludeCode, docFilter)
+ AND superseded_by IS NULL` + graphLexicalEdgeSourceSQL("?1", excludeCode, docFilter)
 	rows, err := tx.QueryContext(ctx, query, append([]any{ds, jsonList(ids)}, docArgs...)...)
 	if err != nil {
 		return nil, err

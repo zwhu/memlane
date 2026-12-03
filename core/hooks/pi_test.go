@@ -15,6 +15,7 @@ import (
 
 const (
 	previousPiToolsSHA256 = "ff546c88733c6fed21c9eb507b23f689d9500f61af13eb20d99d7ff31ca63422"
+	currentPiToolsSHA256  = "1faacc0b6f05613576b9a0899e1dfec27e656af348e017a364deca3659b52f5a"
 	queriesPiToolsSHA256  = "ee03f196380fab5fe9e52a0cc398df9885506393f70d84f009b1290ba4fcb4d6"
 )
 
@@ -69,7 +70,7 @@ func TestPiUpgradesPreviousOfficialBundle(t *testing.T) {
 	}
 	edit := preview.Previews[0]
 	if edit.Path != toolsPath || !edit.Changed || string(edit.Before) != previousPiTools ||
-		edit.BeforeSHA256 != previousPiToolsSHA256 || edit.AfterSHA256 != queriesPiToolsSHA256 ||
+		edit.BeforeSHA256 != previousPiToolsSHA256 || edit.AfterSHA256 != currentPiToolsSHA256 ||
 		edit.Summary != "upgrade managed Memlane Pi file" {
 		t.Fatalf("unexpected edit: path=%q changed=%t before=%s after=%s summary=%q",
 			edit.Path, edit.Changed, edit.BeforeSHA256, edit.AfterSHA256, edit.Summary)
@@ -82,8 +83,8 @@ func TestPiUpgradesPreviousOfficialBundle(t *testing.T) {
 		t.Fatalf("install applied=%t edits=%d err=%v, want one applied edit", result.Applied, len(result.Previews), err)
 	}
 	upgraded := readConfig(t, toolsPath)
-	if got := fmt.Sprintf("%x", sha256.Sum256([]byte(upgraded))); got != queriesPiToolsSHA256 || !strings.Contains(upgraded, "queries") {
-		t.Fatalf("upgraded tools SHA-256 = %s, want %s and support for queries", got, queriesPiToolsSHA256)
+	if got := fmt.Sprintf("%x", sha256.Sum256([]byte(upgraded))); got != currentPiToolsSHA256 || !strings.Contains(upgraded, "queries") || !strings.Contains(upgraded, "mode") {
+		t.Fatalf("upgraded tools SHA-256 = %s, want %s and support for queries and mode", got, currentPiToolsSHA256)
 	}
 	files["tools.ts"] = string(edit.After)
 	checkPiFiles(t, dir, files)
@@ -399,6 +400,42 @@ func TestPiPartialOfficialUpgrade(t *testing.T) {
 				if _, installed, repair := InspectPiExtension(opts.ProfileDir); !installed || repair {
 					t.Fatalf("restored bundle inspection: installed=%t needsRepair=%t", installed, repair)
 				}
+			}
+		})
+	}
+}
+
+func TestPiRecognizesBaselineToolsForUpgradeAndUninstall(t *testing.T) {
+	baseline, err := os.ReadFile("testdata/pi_tools_queries.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fmt.Sprintf("%x", sha256.Sum256(baseline)); got != queriesPiToolsSHA256 {
+		t.Fatalf("baseline tools digest = %s, want %s", got, queriesPiToolsSHA256)
+	}
+	for _, action := range []string{"upgrade", "uninstall"} {
+		t.Run(action, func(t *testing.T) {
+			opts, files := seedPreviousPiBundle(t)
+			dir := piExtensionDir(opts.ProfileDir)
+			path := filepath.Join(dir, "tools.ts")
+			writeConfig(t, path, string(baseline))
+			opts.Apply = true
+			if action == "uninstall" {
+				if _, err := UninstallHostConfig(opts); err != nil {
+					t.Fatal(err)
+				}
+				for name := range files {
+					if _, err := os.Lstat(filepath.Join(dir, name)); !errors.Is(err, os.ErrNotExist) {
+						t.Errorf("baseline file %s was not removed: %v", name, err)
+					}
+				}
+				return
+			}
+			if _, err := InstallHostConfig(opts); err != nil {
+				t.Fatal(err)
+			}
+			if got := fmt.Sprintf("%x", sha256.Sum256([]byte(readConfig(t, path)))); got != currentPiToolsSHA256 {
+				t.Fatalf("installed tools digest = %s, want %s", got, currentPiToolsSHA256)
 			}
 		})
 	}

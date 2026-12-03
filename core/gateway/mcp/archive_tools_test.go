@@ -4,7 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -224,6 +227,40 @@ func TestMCPReadArchiveByArchiveIDEntryIDDocumentIDAndSession(t *testing.T) {
 	t.Run("budgets oversized anchor and retains following anchor", func(t *testing.T) {
 		huge := enqueueQA("huge", "m-huge", "entry-huge", "2026-12-03T12:00:00Z",
 			strings.Repeat("😀", 4000), strings.Repeat("😀", 6000), "qa")
+		server, err := NewServer(Config{Store: store, Engine: eng})
+		if err != nil {
+			t.Fatal(err)
+		}
+		request := `{"jsonrpc":"2.0","id":"archive-budget-\u003ctest\u003e","method":"tools/call","params":{"name":"read_archive","arguments":{"project_id":"proj-1","archive_id":"` +
+			huge + `","context_turns":5}}}`
+		rec := httptest.NewRecorder()
+		server.serveRPC(rec, httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(request)), agent)
+		var wire struct {
+			Result struct {
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+				Structured ReadArchiveResponse `json:"structuredContent"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &wire); err != nil {
+			t.Fatal(err)
+		}
+		got := wire.Result.Structured
+		if rec.Code != http.StatusOK || rec.Body.Len() > 32768 || !got.BudgetTruncated ||
+			len(got.Messages) != 1 || len(wire.Result.Content) != 1 {
+			t.Fatalf("MCP wire response: HTTP=%d bytes=%d messages=%d content=%d truncated=%v",
+				rec.Code, rec.Body.Len(), len(got.Messages), len(wire.Result.Content), got.BudgetTruncated)
+		}
+		var duplicate ReadArchiveResponse
+		if err := json.Unmarshal([]byte(wire.Result.Content[0].Text), &duplicate); err != nil {
+			t.Fatal(err)
+		}
+		msg := got.Messages[0]
+		if !msg.IsAnchor || msg.ArchiveID != huge || msg.EntryID != "entry-huge" || !msg.AnswerTruncated ||
+			!strings.HasPrefix(msg.Answer, "😀") || !slices.Equal(duplicate.Messages, got.Messages) {
+			t.Fatalf("MCP wire response lost the anchor or its text counterpart: id=%s", msg.ArchiveID)
+		}
 		small := enqueueQA("small", "m-small", "entry-small", "2026-12-03T12:01:00Z", "Anchor question", "Anchor answer", "qa")
 		one := 1
 		for _, id := range []string{huge, small} {

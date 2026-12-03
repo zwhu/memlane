@@ -149,7 +149,12 @@ func TestShellReadOperandsRespectWorkdirAndCommandBoundaries(t *testing.T) {
 	}{
 		{"workdir", "cat x.go", "workdir", pkg, []string{"pkg/x.go"}},
 		{"cwd", "cat x.go", "cwd", pkg, []string{"pkg/x.go"}},
-		{"operators", "cat a.go && echo b.go || head -n 3 c.go; nl d.go | tail -n 2\ncat e.go", "", "", []string{"a.go", "c.go", "d.go", "e.go"}},
+		{"operators", "cat a.go && echo b.go || head -n 3 c.go; nl d.go | tail -n 2\ncat e.go", "", "", []string{"a.go", "d.go", "e.go"}},
+		{"skipped fallback", "true || cat never.go", "", "", nil},
+		{"and list", "cat a.go && cat b.go", "", "", []string{"a.go", "b.go"}},
+		{"or list", "cat a.go || cat fallback.go", "", "", []string{"a.go"}},
+		{"conditional chain", "true || cat a.go | cat b.go && cat c.go; cat d.go", "", "", []string{"d.go"}},
+		{"continued fallback", "true ||\n cat never.go\ncat after.go", "", "", []string{"after.go"}},
 		{"quoted", "cat 'a;b|c.go' && echo b.go", "", "", []string{"a;b|c.go"}},
 		{"unsafe operands", "cat \"$TARGET\"; cat a.go < input; cat b.go > output; cat safe.go", "", "", []string{"safe.go"}},
 		{"outside", "cat ../../x.go", "workdir", pkg, nil},

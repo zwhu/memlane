@@ -202,6 +202,14 @@ type rpcResponse struct {
 	Error   *rpcError       `json:"error,omitempty"`
 }
 
+type archiveRPCIDKey struct{}
+
+func archiveToolResultFits(id json.RawMessage, result any) bool {
+	encoded, err := json.Marshal(rpcResponse{JSONRPC: "2.0", ID: id, Result: result})
+	// The HTTP encoder appends a newline.
+	return err == nil && len(encoded)+1 <= maxArchivePayloadBytes
+}
+
 func rpcFailure(id json.RawMessage, code int, message string) *rpcResponse {
 	if id == nil {
 		id = json.RawMessage("null")
@@ -382,6 +390,9 @@ func (s *Server) dispatch(ctx context.Context, agent domain.Agent, req rpcReques
 		}
 		for _, t := range s.tools {
 			if t.Name == call.Name {
+				if call.Name == "read_archive" {
+					ctx = context.WithValue(ctx, archiveRPCIDKey{}, req.ID)
+				}
 				result, err := t.call(ctx, agent, call.Arguments)
 				if errors.Is(err, domain.ErrInvalidArgument) || errors.Is(err, engine.ErrInvalidArgument) ||
 					errors.Is(err, engine.ErrNotUTF8Text) || errors.Is(err, engine.ErrContentTooLarge) {
@@ -393,7 +404,11 @@ func (s *Server) dispatch(ctx context.Context, agent domain.Agent, req rpcReques
 					}
 					return nil, &rpcError{-32603, "Internal error"}
 				}
-				return toolResult(result, ""), nil
+				reply := toolResult(result, "")
+				if call.Name == "read_archive" && !archiveToolResultFits(req.ID, reply) {
+					return nil, &rpcError{-32603, "Archive response exceeds size limit"}
+				}
+				return reply, nil
 			}
 		}
 		return nil, invalid

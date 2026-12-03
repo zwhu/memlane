@@ -470,6 +470,15 @@ WHERE name GLOB '*_vec_*' OR name IN ('embedding_spaces', 'graph_vectors')`).Sca
 		}
 	}
 
+	// The legacy index omitted ent-av. The seed must fill its FTS posting
+	// exactly once, even when called again with existing rows.
+	const entityPosting = `SELECT count(*) FROM graph_fts JOIN graph_lexical ON graph_lexical.id=graph_fts.rowid
+	WHERE graph_fts MATCH '"auroravault"' AND target_kind='entity' AND target_id='ent-av'`
+	assertMigrationValue(t, reader, entityPosting, 1)
+	must(t, eng.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		return seedGraphLexicalMigrationTx(ctx, tx)
+	}))
+	assertMigrationValue(t, reader, entityPosting, 1)
 	// 5. Verify zero-vector 1-hop graph recall finds doc-b when searching for ZephyrGateway (doc-a).
 	for _, mode := range []engine.SearchMode{engine.SearchModeHybrid, engine.SearchModeGraph} {
 		res, err := eng.Search(ctx, engine.SearchRequest{

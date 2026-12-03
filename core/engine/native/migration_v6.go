@@ -241,7 +241,7 @@ CREATE INDEX IF NOT EXISTS idx_chunks_raw ON chunks(dataset_id, raw_entry_id) WH
 		return fmt.Errorf("rebuild chunks for v6: %w", err)
 	}
 
-	// 5. Create graph_lexical, migrate rows from graph_vectors if present, or seed from entities/edges.
+	// 5. Create graph_lexical and retain rows from graph_vectors if present.
 	hasGraphVectors, err := migrationTableExists(ctx, tx, "graph_vectors")
 	if err != nil {
 		return fmt.Errorf("check graph_vectors existence: %w", err)
@@ -306,14 +306,13 @@ INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild');
 	if _, err := tx.ExecContext(ctx, rebuildFTSSQL); err != nil {
 		return fmt.Errorf("rebuild fts tables for v6: %w", err)
 	}
-	if hasGraphVectors {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO graph_fts(graph_fts) VALUES('rebuild');`); err != nil {
-			return fmt.Errorf("rebuild graph_fts for v6: %w", err)
-		}
-	} else {
-		if err := seedGraphLexicalMigrationTx(ctx, tx); err != nil {
-			return fmt.Errorf("seed graph_lexical for v6: %w", err)
-		}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO graph_fts(graph_fts) VALUES('rebuild');`); err != nil {
+		return fmt.Errorf("rebuild graph_fts for v6: %w", err)
+	}
+	// Legacy vector indexing skipped some ordinary relations. Seed missing
+	// entries from the graph itself after the copied postings have been rebuilt.
+	if err := seedGraphLexicalMigrationTx(ctx, tx); err != nil {
+		return fmt.Errorf("seed graph_lexical for v6: %w", err)
 	}
 
 	// 8. Verify foreign key integrity before committing.

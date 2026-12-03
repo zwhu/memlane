@@ -45,6 +45,7 @@ func readPiExtensionFiles(dir string) ([]piExtensionFile, error) {
 
 var piLegacyDigests = map[string][]string{
 	"tools.ts": {
+		"ee03f196380fab5fe9e52a0cc398df9885506393f70d84f009b1290ba4fcb4d6",
 		"f82dd101bcdffa87369303bbd266a4bb040365ca7207103204e974119b8bad6e",
 		"ff546c88733c6fed21c9eb507b23f689d9500f61af13eb20d99d7ff31ca63422",
 		"e638fd8279e2cbdafa6374a6e15e3a17503c692c6009490d3271cfd51b1a5afb",

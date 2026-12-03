@@ -393,7 +393,7 @@ func (svc *DefaultArchiveService) ReadArchive(ctx context.Context, agent domain.
 			}
 			return allRows[i].rowID < allRows[j].rowID
 		})
-		return buildBudgetedArchiveResponse(project, "document_id", allRows, anchorIDs, includeTraces, agentKinds, false, false, false)
+		return buildBudgetedArchiveResponse(ctx, project, "document_id", allRows, anchorIDs, includeTraces, agentKinds, false, false, false)
 
 	default:
 		// Session paging mode.
@@ -433,19 +433,8 @@ func (svc *DefaultArchiveService) resolveDocumentSourceEntries(ctx context.Conte
 		if err != nil {
 			continue
 		}
-		raw, present := item.Metadata["source_entry_ids"]
-		ids := extractStringSlice(raw)
-		if !present {
-			legacy, exists := item.Metadata["source_qa_ids"]
-			if !exists {
-				legacy = item.Metadata["qa_ids"]
-			}
-			ids = slices.Clone(extractStringSlice(legacy))
-			for i := range ids {
-				ids[i] = strings.TrimPrefix(ids[i], "rawqa:")
-			}
-		}
-		return p, dedupeStrings(ids), nil
+		ids, err := engine.ResolveSourceEntryIDs(item.Metadata, nil)
+		return p, ids, err
 	}
 	return domain.Project{}, nil, domain.ErrNotFound
 }
@@ -520,7 +509,7 @@ func expandAroundAnchor(
 	slices.Reverse(prev)
 	selected := append(prev, anchor)
 	selected = append(selected, next[:min(len(next), contextTurns)]...)
-	return buildBudgetedArchiveResponse(project, anchorType, selected, map[int64]bool{anchor.rowID: true},
+	return buildBudgetedArchiveResponse(ctx, project, anchorType, selected, map[int64]bool{anchor.rowID: true},
 		includeTraces, agentKinds, hasPrev, hasNext, false)
 }
 
@@ -579,7 +568,7 @@ func readSessionPage(
 		hasPrev, hasNext = hasMore, true
 		slices.Reverse(rows)
 	}
-	return buildBudgetedArchiveResponse(project, "session_id", rows, nil, includeTraces, agentKinds, hasPrev, hasNext, reverse)
+	return buildBudgetedArchiveResponse(ctx, project, "session_id", rows, nil, includeTraces, agentKinds, hasPrev, hasNext, reverse)
 }
 
 type archiveFilter struct {
@@ -661,6 +650,7 @@ func (svc *DefaultArchiveService) loadAgentKinds(ctx context.Context) map[string
 }
 
 func buildBudgetedArchiveResponse(
+	ctx context.Context,
 	project domain.Project,
 	anchorType string,
 	rows []archiveRow,
@@ -689,7 +679,7 @@ func buildBudgetedArchiveResponse(
 	}
 	if len(messages) == 0 {
 		resp := response(0, 0, false)
-		if !archiveResponseFits(resp) {
+		if !archiveResponseFits(ctx, resp) {
 			return ReadArchiveResponse{}, domain.ErrInvalidArgument
 		}
 		return resp, nil
@@ -709,7 +699,7 @@ func buildBudgetedArchiveResponse(
 			lo, hi = len(messages)-1, len(messages)
 		}
 	}
-	if !archiveResponseFits(response(lo, hi, false)) {
+	if !archiveResponseFits(ctx, response(lo, hi, false)) {
 		original := slices.Clone(messages[lo:hi])
 		// Binary search a rune cap using the actual JSON size, including escape
 		// sequences, field truncation flags, and boundary cursors.
@@ -719,14 +709,14 @@ func buildBudgetedArchiveResponse(
 			}
 		}
 		capText(0)
-		if !archiveResponseFits(response(lo, hi, true)) {
+		if !archiveResponseFits(ctx, response(lo, hi, true)) {
 			return ReadArchiveResponse{}, domain.ErrInvalidArgument
 		}
 		low, high := 0, maxAnswerRunes
 		for low < high {
 			mid := (low + high + 1) / 2
 			capText(mid)
-			if archiveResponseFits(response(lo, hi, true)) {
+			if archiveResponseFits(ctx, response(lo, hi, true)) {
 				low = mid
 			} else {
 				high = mid - 1
@@ -744,7 +734,7 @@ func buildBudgetedArchiveResponse(
 		} else {
 			nextHi++
 		}
-		if nextHi-nextLo > maxArchiveMessagesPerCall || !archiveResponseFits(response(nextLo, nextHi, false)) {
+		if nextHi-nextLo > maxArchiveMessagesPerCall || !archiveResponseFits(ctx, response(nextLo, nextHi, false)) {
 			return response(lo, hi, true), nil
 		}
 		lo, hi = nextLo, nextHi
@@ -753,9 +743,9 @@ func buildBudgetedArchiveResponse(
 	return response(lo, hi, false), nil
 }
 
-func archiveResponseFits(resp ReadArchiveResponse) bool {
-	encoded, err := json.Marshal(resp)
-	return err == nil && len(encoded) <= maxArchivePayloadBytes
+func archiveResponseFits(ctx context.Context, resp ReadArchiveResponse) bool {
+	id, _ := ctx.Value(archiveRPCIDKey{}).(json.RawMessage)
+	return archiveToolResultFits(id, toolResult(resp, ""))
 }
 
 func clipArchiveMessage(msg ArchiveMessage, limit int) ArchiveMessage {
@@ -1016,40 +1006,6 @@ func (svc *DefaultArchiveService) QueryFileReads(ctx context.Context, agent doma
 		SessionID: sessionID,
 		Files:     items,
 	}, nil
-}
-
-func extractStringSlice(raw any) []string {
-	switch v := raw.(type) {
-	case []string:
-		return v
-	case []any:
-		out := make([]string, 0, len(v))
-		for _, elem := range v {
-			if s, ok := elem.(string); ok && strings.TrimSpace(s) != "" {
-				out = append(out, strings.TrimSpace(s))
-			}
-		}
-		return out
-	default:
-		return nil
-	}
-}
-
-func dedupeStrings(in []string) []string {
-	seen := make(map[string]struct{}, len(in))
-	out := make([]string, 0, len(in))
-	for _, s := range in {
-		s = strings.TrimSpace(s)
-		if s == "" {
-			continue
-		}
-		if _, dup := seen[s]; dup {
-			continue
-		}
-		seen[s] = struct{}{}
-		out = append(out, s)
-	}
-	return out
 }
 
 func clampInt(v, lo, hi int) int {

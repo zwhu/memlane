@@ -739,3 +739,62 @@ func TestSessionFlushBatchMaxSliceUsesPartialIndex(t *testing.T) {
 	}
 	t.Fatalf("MAX slice lookup did not use a batch index search: %v", plan)
 }
+
+func TestSessionFlushFirstClaimSealsBatchAcrossRetryAndRecovery(t *testing.T) {
+	for _, recovery := range []string{"retry", "recover unstarted claim"} {
+		t.Run(recovery, func(t *testing.T) {
+			s, base := openSchedulerRegressionStore(t)
+			ctx := t.Context()
+			seedSchedulerQA(t, s, base, "qa1", "first")
+			seedSchedulerQA(t, s, base.Add(time.Second), "qa2", "second")
+			flush := func() {
+				t.Helper()
+				_, _, err := s.EnqueueSessionFlushJob(ctx, "p1", "ds1", "session")
+				must(t, err)
+			}
+			flush()
+			first, err := s.ClaimNextSessionFlushExcludingDatasetsAt(ctx, nil, base.Add(2*time.Second))
+			must(t, err)
+			if recovery == "retry" {
+				must(t, s.CompleteSessionExtraction(ctx, first, "failed", "initial failure", "", nil))
+				_, err := s.RetrySessionFlushJob(ctx, first.ID)
+				must(t, err)
+			} else {
+				_, count, err := s.RecoverStaleProcessing(ctx)
+				must(t, err)
+				if count != 2 {
+					t.Fatalf("recovered %d claimed QA rows, want 2", count)
+				}
+			}
+			var attempts, sliceIndex int
+			must(t, s.DB().QueryRowContext(ctx, `SELECT MIN(extract_attempts), MAX(extract_slice_index)
+				FROM capture_work_messages WHERE extract_batch_id=?`, first.ID).Scan(&attempts, &sliceIndex))
+			if attempts != 1 || sliceIndex != 0 {
+				t.Fatalf("requeued batch attempts=%d slice=%d, want 1 and 0", attempts, sliceIndex)
+			}
+			trace := insertSavedCaptureForScheduler(t, s, "p1", "ds1", "session", "trace3", "capture_trace", "tool_evidence",
+				FormatUTCMicro(base.Add(3*time.Second)), `{"content":{"origin_function":"Read"}}`)
+			finishScheduledInboxItem(t, s, trace)
+			qa3 := seedSchedulerQA(t, s, base.Add(4*time.Second), "qa3", "late")
+			var secondID string
+			must(t, s.DB().QueryRowContext(ctx, `SELECT extract_batch_id FROM capture_messages WHERE id=?`, qa3.ID).Scan(&secondID))
+			if secondID == "" || secondID == first.ID {
+				t.Fatalf("QA3 batch=%q, expected a new batch after %q", secondID, first.ID)
+			}
+
+			retry, err := s.ClaimNextSessionFlushExcludingDatasetsAt(ctx, nil, base.Add(5*time.Second))
+			must(t, err)
+			if retry.ID != first.ID || !slices.Equal(retry.EntryIDs, first.EntryIDs) || len(retry.ToolEvidenceIDs) != 0 {
+				t.Fatalf("B1 changed members or acquired late evidence: %+v", retry)
+			}
+			must(t, s.CompleteSessionExtraction(ctx, retry, "succeeded", "", "", retry.EntryIDs))
+			flush()
+			second, err := s.ClaimNextSessionFlushExcludingDatasetsAt(ctx, nil, base.Add(6*time.Second))
+			must(t, err)
+			if second.ID != secondID || !slices.Equal(second.ToolEvidenceIDs, []string{"entry-session-trace3"}) ||
+				!slices.Contains(second.EntryIDs, "entry-session-qa3") {
+				t.Fatalf("B2 did not claim QA3 and trace3: %+v", second)
+			}
+		})
+	}
+}

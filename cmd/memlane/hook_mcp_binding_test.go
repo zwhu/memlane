@@ -493,6 +493,13 @@ func TestHookMissingBoundKeyDoesNotFallBack(t *testing.T) {
 		Host: hooks.HostCodex, ProfileDir: profile, KeyFile: keyB,
 	})
 	require(t, err)
+	var missingProfileOut, missingProfileNotes bytes.Buffer
+	unregistered := filepath.Join(root, "unregistered")
+	payload := strings.NewReader(`{"session_id":"s1","cwd":"` + root + `","prompt":"hi"}`)
+	code := runHook(t.Context(), []string{"codex", "UserPromptSubmit", "--profile", unregistered}, payload, &missingProfileOut, &missingProfileNotes)
+	if code == 0 || hitsA.Load() != 0 || hitsB.Load() != 0 || !strings.Contains(missingProfileNotes.String(), "store does not match") {
+		t.Fatalf("missing profile: exit=%d A=%d B=%d stderr=%s", code, hitsA.Load(), hitsB.Load(), &missingProfileNotes)
+	}
 	require(t, os.Remove(keyB))
 	if code, notes := run(); code == 0 || hitsA.Load() != 0 || hitsB.Load() != 0 {
 		t.Fatalf("missing bound key: exit=%d A=%d B=%d stderr=%s", code, hitsA.Load(), hitsB.Load(), notes)
@@ -502,10 +509,14 @@ func TestHookMissingBoundKeyDoesNotFallBack(t *testing.T) {
 func TestMCPRevalidatesBoundKeyOnEveryFrame(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
+		fixed  bool
 		change func(string) error
 	}{
-		{"directory mode", func(key string) error { return os.Chmod(filepath.Dir(key), 0o755) }},
-		{"hardlink", func(key string) error { return os.Link(key, key+".link") }},
+		{"bound directory mode", false, func(key string) error { return os.Chmod(filepath.Dir(key), 0o755) }},
+		{"bound hardlink", false, func(key string) error { return os.Link(key, key+".link") }},
+		{"fixed file mode", true, func(key string) error { return os.Chmod(key, 0o644) }},
+		{"fixed hardlink", true, func(key string) error { return os.Link(key, key+".link") }},
+		{"fixed directory mode", true, func(key string) error { return os.Chmod(filepath.Dir(key), 0o777) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -523,10 +534,17 @@ func TestMCPRevalidatesBoundKeyOnEveryFrame(t *testing.T) {
 			}))
 			defer server.Close()
 			bindingPath := filepath.Join(state, "hook-binding.json")
-			_, err := hooks.UpsertHookBinding(bindingPath, store, server.URL, hooks.HookBindingUpdate{
-				Host: hooks.HostCodex, ProfileDir: profile, KeyFile: key,
-			})
-			require(t, err)
+			if tc.fixed {
+				customDir := filepath.Join(root, "custom-credentials")
+				require(t, os.Mkdir(customDir, 0o700))
+				key = filepath.Join(customDir, "custom.secret")
+				require(t, os.WriteFile(key, []byte("secret"), 0o600))
+			} else {
+				_, err := hooks.UpsertHookBinding(bindingPath, store, server.URL, hooks.HookBindingUpdate{
+					Host: hooks.HostCodex, ProfileDir: profile, KeyFile: key,
+				})
+				require(t, err)
+			}
 			t.Setenv("MEMLANE_HOOK_BINDING_FILE", bindingPath)
 			t.Setenv("MEMLANE_GATEWAY_URL", "")
 			t.Setenv("MEMLANE_AGENT_KEY_FILE", "")
@@ -537,9 +555,13 @@ func TestMCPRevalidatesBoundKeyOnEveryFrame(t *testing.T) {
 			outR, outW := io.Pipe()
 			defer outR.Close()
 			done := make(chan int, 1)
+			args := []string{"--host", "codex", "--profile", profile}
+			if tc.fixed {
+				args = append(args, "--gateway-url", server.URL, "--key-file", key)
+			}
 			go func() {
 				defer outW.Close()
-				done <- runMCP(t.Context(), []string{"--host", "codex", "--profile", profile}, inR, outW, io.Discard)
+				done <- runMCP(t.Context(), args, inR, outW, io.Discard)
 			}()
 			reader := bufio.NewReader(outR)
 			frame := func() string {

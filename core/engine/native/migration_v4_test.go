@@ -54,7 +54,8 @@ INSERT INTO chunks_fts(rowid, exact_tokens, fts_tokens, title, heading_path) VAL
 INSERT INTO entities(id, dataset_id, name, entity_type, norm_name, summary, updated_at) VALUES
   ('ent-a', 'ds-proj', 'ServiceA', 'component', 'servicea', 'keepgraphtoken service', '2026-12-01T00:00:00Z'),
   ('ent-b', 'ds-proj', 'ServiceB', 'component', 'serviceb', 'downstream service', '2026-12-01T00:00:00Z'),
-('ent-contract', 'ds-proj', 'Contract', 'concept', 'contract', '', '2026-12-01T00:00:00Z'),
+  ('ent-ordinary-symbol', 'ds-proj', 'Ordinary Symbol', 'Symbol', 'ordinary symbol', '', '2026-12-01T00:00:00Z'),
+  ('ent-contract', 'ds-proj', 'Contract', 'concept', 'contract', '', '2026-12-01T00:00:00Z'),
 ('ent-permission', 'ds-proj', 'Permission', 'concept', 'permission', '', '2026-12-01T00:00:00Z'),
   ('ent-cf', 'ds-proj', 'mixed.go', 'CodeFile', 'mixed.go', 'retiredgraphtoken file', '2026-12-01T00:00:00Z'),
   ('ent-sym', 'ds-proj', 'Mixed', 'Symbol', 'mixed', 'retiredgraphtoken sym', '2026-12-01T00:00:00Z'),
@@ -62,17 +63,21 @@ INSERT INTO entities(id, dataset_id, name, entity_type, norm_name, summary, upda
 
 INSERT INTO entity_aliases(dataset_id, norm_alias, entity_id) VALUES
   ('ds-proj', 'servicea', 'ent-a'),
+  ('ds-proj', 'symbol alias', 'ent-ordinary-symbol'),
+  ('ds-proj', 'permission alias', 'ent-permission'),
   ('ds-proj', 'mixed', 'ent-sym');
 
 INSERT INTO edges(id, dataset_id, src_id, dst_id, rel, fact_text, created_at) VALUES
   ('edge-keep', 'ds-proj', 'ent-a', 'ent-b', 'uses', 'ServiceA uses ServiceB', '2026-12-01T00:00:00Z'),
-('edge-ordinary-defines', 'ds-proj', 'ent-contract', 'ent-permission', 'defines', 'Contract defines Permission by policyaxiom', '2026-12-01T00:00:00Z'),
+  ('edge-ordinary-symbol', 'ds-proj', 'ent-ordinary-symbol', 'ent-permission', 'explains', 'Ordinary Symbol explains Permission via symbolaxiom', '2026-12-01T00:00:00Z'),
+  ('edge-ordinary-defines', 'ds-proj', 'ent-contract', 'ent-permission', 'defines', 'Contract defines Permission by policyaxiom', '2026-12-01T00:00:00Z'),
 ('edge-code-source-only', 'ds-proj', 'ent-contract', 'ent-permission', 'mentions', 'Code-only provenance', '2026-12-01T00:00:00Z'),
   ('edge-def', 'ds-proj', 'ent-cf', 'ent-sym', 'defines', 'mixed.go defines Mixed', '2026-12-01T00:00:00Z');
 
 INSERT INTO edge_sources(dataset_id, edge_id, document_id, content_hash) VALUES
   ('ds-proj', 'edge-keep', 'doc-mem', 'h-mem'),
-('ds-proj', 'edge-ordinary-defines', 'doc-mem', 'h-mem'),
+  ('ds-proj', 'edge-ordinary-symbol', 'doc-mem', 'h-mem'),
+  ('ds-proj', 'edge-ordinary-defines', 'doc-mem', 'h-mem'),
 ('ds-proj', 'edge-ordinary-defines', 'doc-file', 'h-file'),
 ('ds-proj', 'edge-ordinary-defines', 'doc-code-proj', 'h-cp'),
 ('ds-proj', 'edge-code-source-only', 'doc-code-proj', 'h-cp'),
@@ -82,14 +87,12 @@ INSERT INTO graph_vectors(id, dataset_id, target_kind, target_id, text, exact_to
   (1, 'ds-proj', 'entity', 'ent-a', 'ServiceA keepgraphtoken', 'keepgraphtoken', 'servicea keepgraphtoken', 'gv1', '2026-12-01T00:00:00Z'),
   (2, 'ds-proj', 'entity', 'ent-sym', 'Mixed retiredgraphtoken', 'retiredgraphtoken', 'mixed retiredgraphtoken', 'gv2', '2026-12-01T00:00:00Z'),
   (3, 'ds-proj', 'edge', 'edge-def', 'mixed.go defines Mixed', 'retiredgraphtoken', 'mixed defines retiredgraphtoken', 'gv3', '2026-12-01T00:00:00Z'),
-(5, 'ds-proj', 'edge', 'edge-ordinary-defines', 'Contract defines Permission by policyaxiom', 'policyaxiom', 'contract defines permission by policyaxiom', 'gv5', '2026-12-01T00:00:00Z'),
   (4, 'ds-code', 'entity', 'ent-cd', 'main.go retiredgraphtoken', 'retiredgraphtoken', 'main retiredgraphtoken', 'gv4', '2026-12-01T00:00:00Z');
 
 INSERT INTO graph_fts(rowid, exact_tokens, fts_tokens) VALUES
   (1, 'keepgraphtoken', 'servicea keepgraphtoken'),
   (2, 'retiredgraphtoken', 'mixed retiredgraphtoken'),
   (3, 'retiredgraphtoken', 'mixed defines retiredgraphtoken'),
-  (5, 'policyaxiom', 'contract defines permission by policyaxiom'),
   (4, 'retiredgraphtoken', 'main retiredgraphtoken');
 
 INSERT INTO file_scan_runs(scan_id, dataset_id, root_id, generation, phase, started_at, scan_kind) VALUES
@@ -100,6 +103,7 @@ INSERT INTO file_scan_runs(scan_id, dataset_id, root_id, generation, phase, star
 PRAGMA user_version = 3;
 `)
 	must(t, err)
+	assertMigrationValue(t, rawDB, "SELECT count(*) FROM graph_vectors WHERE target_id='edge-ordinary-defines'", 0)
 	must(t, rawDB.Close())
 
 	// Open with native engine to trigger the complete v3 -> v6 upgrade.
@@ -117,6 +121,7 @@ PRAGMA user_version = 3;
 	for rows.Next() {
 		fkViolations++
 	}
+	must(t, rows.Err())
 	must(t, rows.Close())
 	if fkViolations != 0 {
 		t.Fatalf("PRAGMA foreign_key_check reported %d violations", fkViolations)
@@ -126,13 +131,17 @@ PRAGMA user_version = 3;
 	assertMigrationValue(t, reader, "SELECT count(*) FROM datasets WHERE kind='code'", 0)
 	assertMigrationValue(t, reader, "SELECT count(*) FROM documents WHERE kind='code'", 0)
 	assertMigrationValue(t, reader, "SELECT count(*) FROM chunks WHERE kind='code'", 0)
-	assertMigrationValue(t, reader, "SELECT count(*) FROM entities WHERE entity_type IN ('CodeFile','Symbol')", 0)
+	assertMigrationValue(t, reader, "SELECT count(*) FROM entities WHERE id IN ('ent-cf','ent-sym','ent-cd')", 0)
 	assertMigrationValue(t, reader, "SELECT count(*) FROM edges WHERE id IN ('edge-def','edge-code-source-only')", 0)
 	assertMigrationValue(t, reader, "SELECT count(*) FROM edge_sources WHERE edge_id IN ('edge-def','edge-code-source-only')", 0)
 	assertMigrationValue(t, reader, "SELECT count(*) FROM datasets WHERE id='ds-code'", 0)
 	assertMigrationValue(t, reader, "SELECT count(*) FROM datasets WHERE id='ds-mixed' AND kind='project'", 1)
 	assertMigrationValue(t, reader, "SELECT payload_json FROM raw_entries WHERE dataset_id='ds-mixed' AND id='trace-mixed'", `{"tool_name":"read_file"}`)
-	assertMigrationValue(t, reader, "SELECT count(*) FROM edges WHERE id='edge-ordinary-defines' AND rel='defines' AND superseded_by IS NULL", 1)
+	assertMigrationValue(t, reader, "SELECT count(*) FROM edges WHERE id='edge-ordinary-symbol' AND src_id='ent-ordinary-symbol' AND dst_id='ent-permission' AND superseded_by IS NULL", 1)
+	assertMigrationValue(t, reader, "SELECT count(*) FROM edge_sources WHERE edge_id='edge-ordinary-symbol' AND document_id='doc-mem' AND content_hash='h-mem'", 1)
+	assertMigrationValue(t, reader, "SELECT count(*) FROM edges WHERE id='edge-ordinary-defines' AND src_id='ent-contract' AND dst_id='ent-permission' AND rel='defines' AND superseded_by IS NULL", 1)
+	assertMigrationValue(t, reader, "SELECT count(*) FROM entities WHERE (id='ent-ordinary-symbol' AND entity_type='Symbol') OR (id='ent-permission' AND entity_type='concept')", 2)
+	assertMigrationValue(t, reader, "SELECT count(*) FROM entity_aliases WHERE (entity_id='ent-ordinary-symbol' AND norm_alias='symbol alias') OR (entity_id='ent-permission' AND norm_alias='permission alias')", 2)
 	assertMigrationValue(t, reader, "SELECT count(*) FROM edge_sources WHERE edge_id='edge-ordinary-defines'", 2)
 	assertMigrationValue(t, reader, "SELECT count(*) FROM edge_sources WHERE edge_id='edge-ordinary-defines' AND ((document_id='doc-mem' AND content_hash='h-mem') OR (document_id='doc-file' AND content_hash='h-file'))", 2)
 	assertMigrationValue(t, reader, "SELECT count(*) FROM file_scan_runs WHERE scan_kind='code_index'", 0)
@@ -143,7 +152,7 @@ PRAGMA user_version = 3;
 	assertMigrationValue(t, reader, "SELECT count(*) FROM datasets WHERE id='ds-proj' AND kind='project'", 1)
 	assertMigrationValue(t, reader, "SELECT count(*) FROM documents WHERE dataset_id='ds-proj'", 2)
 	assertMigrationValue(t, reader, "SELECT count(*) FROM raw_entries WHERE dataset_id='ds-proj'", 1)
-	assertMigrationValue(t, reader, "SELECT count(*) FROM entities WHERE dataset_id='ds-proj'", 4)
+	assertMigrationValue(t, reader, "SELECT count(*) FROM entities WHERE dataset_id='ds-proj'", 5)
 	assertMigrationValue(t, reader, "SELECT count(*) FROM edges WHERE dataset_id='ds-proj' AND rel='uses'", 1)
 	assertMigrationValue(t, reader, "SELECT count(*) FROM file_scan_runs WHERE scan_id='scan-file' AND scan_kind='file_sync'", 1)
 	assertMigrationValue(t, reader, `SELECT count(*) FROM chunks_fts WHERE chunks_fts MATCH '"keepmemorytoken"'`, 1)
@@ -162,6 +171,13 @@ PRAGMA user_version = 3;
 	}
 	if !slices.ContainsFunc(graph.Hits, func(hit engine.SearchHit) bool { return hit.DocumentID == "doc-mem" }) {
 		t.Fatalf("ordinary defines relation did not return its supporting memory: %+v", graph.Hits)
+	}
+
+	symbol := search(t, e, engine.SearchModeGraph, "symbolaxiom", []engine.Scope{{DatasetID: "ds-proj"}}, engine.SearchFilters{})
+	if symbol.GraphContext == nil || !slices.Contains(symbol.GraphContext.Facts, engine.GraphSearchFact{
+		DatasetID: "ds-proj", Text: "Ordinary Symbol explains Permission via symbolaxiom",
+	}) {
+		t.Fatalf("ordinary Symbol relation missing from graph recall: %+v", symbol.GraphContext)
 	}
 
 	retired := search(t, e, engine.SearchModeHybrid, "retiredcodetoken", []engine.Scope{{DatasetID: "ds-proj"}}, engine.SearchFilters{})

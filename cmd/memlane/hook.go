@@ -6,6 +6,7 @@ import (
 	"flag"
 	"io"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -55,6 +56,7 @@ func runHook(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 	if err := flags.Parse(args[2:]); err != nil || flags.NArg() != 0 {
 		return 2
 	}
+	var boundStore string
 	host := args[0]
 	event := args[1]
 	if cfg.GatewayURL == "" || cfg.KeyFile == "" {
@@ -63,16 +65,34 @@ func runHook(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 			return reportError(stderr, err)
 		}
 		resolvedProfile := resolveHostProfileDir(host, profileDir)
-		_, entry, token, found, err := hooks.ResolveHookBinding(bindingPath, host, resolvedProfile)
+		file, entry, token, found, err := hooks.ResolveHookBinding(bindingPath, host, resolvedProfile)
 		if err != nil && !errors.Is(err, hooks.ErrHookBindingMissing) {
 			return reportError(stderr, err)
 		}
+		boundStore = file.StoreRoot
 		if err == nil && found {
 			cfg.GatewayURL, cfg.KeyFile, cfg.KeyToken = entry.GatewayURL, entry.KeyFile, token
 		}
 	}
 	if cfg.GatewayURL == "" || cfg.KeyFile == "" {
-		if runtime, err := readRuntimeNoCWD(""); err == nil {
+		runtime, err := readRuntimeNoCWD("")
+		if err != nil && boundStore != "" {
+			return reportError(stderr, err)
+		}
+		if err == nil {
+			if boundStore != "" {
+				if !filepath.IsAbs(runtime.StoreRoot) {
+					return reportError(stderr, errors.New("fallback runtime has no absolute store root"))
+				}
+				expected, bindingErr := canonicalizeExistingOrParent(boundStore)
+				actual, runtimeErr := canonicalizeExistingOrParent(runtime.StoreRoot)
+				if err := errors.Join(bindingErr, runtimeErr); err != nil {
+					return reportError(stderr, err)
+				}
+				if actual != expected {
+					return reportError(stderr, errors.New("fallback runtime store does not match hook binding store"))
+				}
+			}
 			cfg.GatewayURL = runtime.GatewayURL
 			cfg.KeyFile = runtime.agentKeyFile(hooks.CanonicalHost(host))
 		}

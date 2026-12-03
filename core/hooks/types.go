@@ -94,3 +94,15 @@ func ReadPrivateKey(path string) (string, error) {
 	}
 	return key, nil
 }
+
+func ReadPrivateKeyFile(path string) (string, error) {
+	data, _, err := agents.SafeReadPrivateFile(path, hookKeyFileLimit)
+	if err != nil {
+		return "", ErrInvalidKey
+	}
+	key := strings.TrimSpace(string(data))
+	if key == "" || strings.ContainsFunc(key, func(r rune) bool { return r < 0x21 || r > 0x7e }) {
+		return "", ErrInvalidKey
+	}
+	return key, nil
+}

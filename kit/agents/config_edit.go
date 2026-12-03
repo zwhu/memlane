@@ -23,6 +23,10 @@ const configLimit = 1 << 20
 // openParent walks every component without following symlinks. On macOS,
 // start at the canonical system aliases for its standard temporary paths.
 func openParent(path string) (*os.File, string, error) {
+	return openParentWithCreation(path, false)
+}
+
+func openParentWithCreation(path string, create bool) (*os.File, string, error) {
 	path, err := filepath.Abs(path)
 	if err != nil {
 		return nil, "", err
@@ -38,6 +42,12 @@ func openParent(path string) (*os.File, string, error) {
 	}
 	for _, part := range parts[:len(parts)-1] {
 		next, e := unix.Openat(fd, part, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if create && errors.Is(e, unix.ENOENT) {
+			e = unix.Mkdirat(fd, part, 0o700)
+			if e == nil || errors.Is(e, unix.EEXIST) {
+				next, e = unix.Openat(fd, part, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+			}
+		}
 		unix.Close(fd)
 		if e != nil {
 			return nil, "", e
@@ -108,14 +118,18 @@ func AtomicWriteFile(path string, data []byte, perm os.FileMode) error {
 }
 
 func atomicWriteFile(path string, data []byte, perm os.FileMode, expected string, limit int64) error {
-	if perm == 0 {
-		perm = 0o600
-	}
 	dir, name, err := openParent(path)
 	if err != nil {
 		return err
 	}
 	defer dir.Close()
+	return atomicWriteFileAt(dir, name, data, perm, expected, limit)
+}
+
+func atomicWriteFileAt(dir *os.File, name string, data []byte, perm os.FileMode, expected string, limit int64) error {
+	if perm == 0 {
+		perm = 0o600
+	}
 	if err := checkWriteTarget(dir, name); err != nil {
 		return err
 	}

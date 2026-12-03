@@ -15,6 +15,7 @@ import (
 
 	"github.com/zwhu/memlane/kit/agents"
 	"github.com/zwhu/memlane/kit/daemon"
+	"golang.org/x/sys/unix"
 )
 
 // ErrHookBindingMissing identifies absence of the binding file itself.
@@ -303,7 +304,6 @@ func PlanHookBindingUpsert(bindingPath, storeRoot, gatewayURL string, updates []
 	if !filepath.IsAbs(bindingPath) {
 		return HookBindingPlan{}, fmt.Errorf("binding file path must be absolute: %q", bindingPath)
 	}
-	_, path := CanonicalHookProfileKey(bindingPath)
 	existing, hasExisting, err := readExistingBindingForEdit(bindingPath)
 	if err != nil {
 		return HookBindingPlan{}, err
@@ -313,12 +313,7 @@ func PlanHookBindingUpsert(bindingPath, storeRoot, gatewayURL string, updates []
 		return HookBindingPlan{}, err
 	}
 	existing.UpdatedAt, next.UpdatedAt = "", ""
-	// Preserve the final path component for the actual file operation.
-	_, parent := CanonicalHookProfileKey(filepath.Dir(bindingPath))
-	if path != filepath.Join(parent, filepath.Base(bindingPath)) {
-		return HookBindingPlan{}, errors.New("hook binding file must not be a symlink")
-	}
-	return HookBindingPlan{Path: path, Baseline: existing, Target: next, Changed: changed}, nil
+	return HookBindingPlan{Path: filepath.Clean(bindingPath), Baseline: existing, Target: next, Changed: changed}, nil
 }
 
 // Validate checks the complete proposed binding against the reader's rules.
@@ -335,12 +330,12 @@ var ErrHookBindingChanged = errors.New("hook binding changed since preview")
 // Apply verifies the reviewed baseline while holding the exclusive binding
 // lock. Host edits run only after the complete target passes credential checks.
 func (p HookBindingPlan) Apply(editHost func() error) (bool, error) {
-	unlock, err := lockBindingDir(filepath.Dir(p.Path))
+	dir, name, unlock, err := lockBindingDir(p.Path, true)
 	if err != nil {
 		return false, err
 	}
 	defer unlock()
-	existing, _, err := readExistingBindingForEdit(p.Path)
+	existing, _, err := readLockedBinding(dir, name)
 	if err != nil {
 		return false, err
 	}
@@ -362,7 +357,7 @@ func (p HookBindingPlan) Apply(editHost func() error) (bool, error) {
 	if err := validateHookBindingEntries(p.Target); err != nil {
 		return false, err
 	}
-	if err := writeHookBindingFile(p.Path, p.Target); err != nil {
+	if err := writeHookBindingFile(dir, name, p.Target); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -378,13 +373,13 @@ func SyncStoreHookBindings(bindingPath, storeRoot, gatewayURL string, updates []
 	if !filepath.IsAbs(bindingPath) {
 		return false, fmt.Errorf("binding file path must be absolute: %q", bindingPath)
 	}
-	unlock, err := lockBindingDir(filepath.Dir(bindingPath))
+	dir, name, unlock, err := lockBindingDir(bindingPath, true)
 	if err != nil {
 		return false, err
 	}
 	defer unlock()
 
-	existing, hasExisting, err := readExistingBindingForEdit(bindingPath)
+	existing, hasExisting, err := readLockedBinding(dir, name)
 	if err != nil {
 		return false, err
 	}
@@ -399,7 +394,7 @@ func SyncStoreHookBindings(bindingPath, storeRoot, gatewayURL string, updates []
 		return false, nil
 	}
 	next.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-	if err := writeHookBindingFile(bindingPath, next); err != nil {
+	if err := writeHookBindingFile(dir, name, next); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -418,13 +413,16 @@ func RemoveHookBinding(bindingPath, host, profileDir string) (bool, error) {
 	if canonical == "" {
 		return false, fmt.Errorf("invalid profile directory: %q", profileDir)
 	}
-	unlock, err := lockBindingDir(filepath.Dir(bindingPath))
+	dir, name, unlock, err := lockBindingDir(bindingPath, false)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
 	if err != nil {
 		return false, err
 	}
 	defer unlock()
 
-	existing, hasExisting, err := readExistingBindingForEdit(bindingPath)
+	existing, hasExisting, err := readLockedBinding(dir, name)
 	if err != nil {
 		return false, err
 	}
@@ -454,45 +452,55 @@ func RemoveHookBinding(bindingPath, host, profileDir string) (bool, error) {
 		existing.Hosts = make(map[string]map[string]HookHostBinding)
 	}
 	existing.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-	if err := writeHookBindingFile(bindingPath, existing); err != nil {
+	if err := writeHookBindingFile(dir, name, existing); err != nil {
 		return false, err
 	}
 	return true, nil
 }
 
-func lockBindingDir(stateDir string) (func(), error) {
-	if !filepath.IsAbs(stateDir) {
-		return nil, fmt.Errorf("state directory must be absolute: %q", stateDir)
-	}
-	if err := os.MkdirAll(stateDir, 0o700); err != nil {
-		return nil, fmt.Errorf("create state directory %s: %w", stateDir, err)
-	}
-	if _, err := agents.ValidatePrivateDir(stateDir); err != nil {
-		return nil, err
-	}
-	lockPath := filepath.Join(stateDir, ".hook-binding.lock")
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+func lockBindingDir(path string, create bool) (*os.File, string, func(), error) {
+	dir, name, err := agents.OpenPrivateFileParent(path, create)
 	if err != nil {
-		return nil, fmt.Errorf("open hook binding lock %s: %w", lockPath, err)
+		return nil, "", nil, err
 	}
+	const lockName = ".hook-binding.lock"
+	const flags = unix.O_RDWR | unix.O_NOFOLLOW | unix.O_NONBLOCK | unix.O_CLOEXEC
+	// Concurrent Openat calls with O_CREAT alone can return ENOENT on macOS.
+	// Create exclusively, then open the lock published by the winning writer.
+	fd, err := unix.Openat(int(dir.Fd()), lockName, flags|unix.O_CREAT|unix.O_EXCL, 0o600)
+	if errors.Is(err, unix.EEXIST) {
+		fd, err = unix.Openat(int(dir.Fd()), lockName, flags, 0)
+	}
+	if err != nil {
+		dir.Close()
+		return nil, "", nil, fmt.Errorf("open hook binding lock: %w", err)
+	}
+	f := os.NewFile(uintptr(fd), lockName)
 	if err := daemon.Flock(f, syscall.LOCK_EX); err != nil {
-		_ = f.Close()
-		return nil, fmt.Errorf("lock hook binding %s: %w", lockPath, err)
+		f.Close()
+		dir.Close()
+		return nil, "", nil, fmt.Errorf("lock hook binding: %w", err)
 	}
-	return func() {
-		_ = f.Close()
+	return dir, name, func() {
+		f.Close()
+		dir.Close()
 	}, nil
 }
 
 func readExistingBindingForEdit(bindingPath string) (HookBindingFile, bool, error) {
-	_, err := os.Lstat(bindingPath)
+	raw, _, err := agents.SafeReadPrivateFile(bindingPath, hookBindingFileLimit)
+	return decodeBindingForEdit(raw, err)
+}
+
+func readLockedBinding(dir *os.File, name string) (HookBindingFile, bool, error) {
+	raw, _, err := agents.ReadPrivateFileAt(dir, name, hookBindingFileLimit)
+	return decodeBindingForEdit(raw, err)
+}
+
+func decodeBindingForEdit(raw []byte, err error) (HookBindingFile, bool, error) {
 	if errors.Is(err, os.ErrNotExist) {
 		return HookBindingFile{}, false, nil
 	}
-	if err != nil {
-		return HookBindingFile{}, false, err
-	}
-	raw, _, err := agents.SafeReadPrivateFile(bindingPath, hookBindingFileLimit)
 	if err != nil {
 		return HookBindingFile{}, false, err
 	}
@@ -629,12 +637,12 @@ func hookBindingContentEqual(a, b HookBindingFile) bool {
 	return true
 }
 
-func writeHookBindingFile(bindingPath string, file HookBindingFile) error {
+func writeHookBindingFile(dir *os.File, name string, file HookBindingFile) error {
 	raw, err := encodeHookBinding(file)
 	if err != nil {
 		return err
 	}
-	return agents.AtomicWriteFile(bindingPath, raw, 0o600)
+	return agents.AtomicWritePrivateFileAt(dir, name, raw)
 }
 
 func encodeHookBinding(file HookBindingFile) ([]byte, error) {

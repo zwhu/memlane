@@ -8,7 +8,7 @@ import (
 )
 
 // migrateV3ToV4 retires all static code graph derived data (code datasets,
-// code documents/chunks, CodeFile/Symbol entities and their edges, code_index
+// code documents/chunks, code-derived entities and edges, code_index
 // scan runs, and their FTS/vec index entries) while preserving all ordinary
 // project/common/profile datasets, raw_entries, memories, and non-code graph
 // entities and edges.
@@ -19,8 +19,7 @@ func migrateV3ToV4(ctx context.Context, tx *sql.Tx) error {
 	// Classify edges before removing their source records.
 	if _, err := tx.ExecContext(ctx, `CREATE TEMP TABLE retiring_code_edges AS
 	SELECT g.dataset_id, g.id FROM edges g
-	WHERE `+staticCodeEdgeEndpointsSQL+`
-	   OR (
+	WHERE (
 	       (EXISTS (SELECT 1 FROM datasets ds WHERE ds.id=g.dataset_id AND ds.kind='code')
 	        OR EXISTS (SELECT 1 FROM edge_sources s JOIN documents d ON d.dataset_id=s.dataset_id AND d.id=s.document_id
 	                   WHERE s.dataset_id=g.dataset_id AND s.edge_id=g.id AND d.kind='code'))
@@ -28,6 +27,29 @@ func migrateV3ToV4(ctx context.Context, tx *sql.Tx) error {
 	                       WHERE s.dataset_id=g.dataset_id AND s.edge_id=g.id AND d.kind<>'code')
 	   )`); err != nil {
 		return fmt.Errorf("classify retiring code edges: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `CREATE UNIQUE INDEX temp.retiring_code_edges_key ON retiring_code_edges(dataset_id,id);
+	CREATE TEMP TABLE retiring_code_entities AS
+	WITH code_endpoints(dataset_id,id) AS MATERIALIZED (
+	    SELECT g.dataset_id,g.src_id FROM retiring_code_edges r JOIN edges g ON g.dataset_id=r.dataset_id AND g.id=r.id
+	    UNION
+	    SELECT g.dataset_id,g.dst_id FROM retiring_code_edges r JOIN edges g ON g.dataset_id=r.dataset_id AND g.id=r.id
+	),
+	document_entities(dataset_id,kind,id) AS MATERIALIZED (
+	    SELECT d.dataset_id,d.kind,ids.value FROM documents d JOIN json_each(`+graphEntityIDs+`) ids
+	)
+	SELECT e.dataset_id,e.id FROM entities e
+	WHERE (
+	    EXISTS (SELECT 1 FROM datasets ds WHERE ds.id=e.dataset_id AND ds.kind='code')
+	    OR EXISTS (SELECT 1 FROM code_endpoints c WHERE c.dataset_id=e.dataset_id AND c.id=e.id)
+	    OR EXISTS (SELECT 1 FROM document_entities d WHERE d.dataset_id=e.dataset_id AND d.kind='code' AND d.id=e.id)
+	)
+	AND NOT EXISTS (
+	    SELECT 1 FROM edges g WHERE g.dataset_id=e.dataset_id AND (g.src_id=e.id OR g.dst_id=e.id)
+	    AND NOT EXISTS (SELECT 1 FROM retiring_code_edges r WHERE r.dataset_id=g.dataset_id AND r.id=g.id)
+	)
+	AND NOT EXISTS (SELECT 1 FROM document_entities d WHERE d.dataset_id=e.dataset_id AND d.kind<>'code' AND d.id=e.id)`); err != nil {
+		return fmt.Errorf("classify retiring code entities: %w", err)
 	}
 	if err := retireCodeGraphVectorsTx(ctx, tx); err != nil {
 		return fmt.Errorf("retire code graph vectors: %w", err)
@@ -99,10 +121,7 @@ func retireCodeGraphVectorsTx(ctx context.Context, tx *sql.Tx) error {
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT id, exact_tokens, fts_tokens
 FROM graph_vectors
-WHERE (target_kind = 'entity' AND EXISTS (
-    SELECT 1 FROM entities e WHERE e.dataset_id=graph_vectors.dataset_id AND e.id=graph_vectors.target_id
-      AND e.entity_type IN ('CodeFile', 'Symbol')
-))
+WHERE (target_kind = 'entity' AND (dataset_id, target_id) IN (SELECT dataset_id,id FROM retiring_code_entities))
    OR (target_kind = 'edge' AND (dataset_id, target_id) IN (SELECT dataset_id, id FROM retiring_code_edges))`)
 	if err != nil {
 		return err
@@ -151,8 +170,9 @@ func retireCodeGraphAndDocsTx(ctx context.Context, tx *sql.Tx) error {
 		`DELETE FROM edges WHERE (dataset_id, id) IN (SELECT dataset_id, id FROM retiring_code_edges)`,
 		`DROP TABLE retiring_code_edges`,
 		`DELETE FROM entity_aliases
-	WHERE (dataset_id, entity_id) IN (SELECT dataset_id, id FROM entities WHERE entity_type IN ('CodeFile', 'Symbol'))`,
-		`DELETE FROM entities WHERE entity_type IN ('CodeFile', 'Symbol')`,
+	WHERE (dataset_id, entity_id) IN (SELECT dataset_id,id FROM retiring_code_entities)`,
+		`DELETE FROM entities WHERE (dataset_id,id) IN (SELECT dataset_id,id FROM retiring_code_entities)`,
+		`DROP TABLE retiring_code_entities`,
 		`UPDATE documents SET superseded_by_doc=NULL
 	WHERE (dataset_id, superseded_by_doc) IN (SELECT dataset_id, id FROM documents WHERE kind='code')`,
 		`DELETE FROM documents WHERE kind='code'`,

@@ -226,7 +226,7 @@ func shellReadSegments(command string) []string {
 	var segments []string
 	var quote byte
 	start := 0
-	unsafe := false
+	unsafe, conditional := false, false
 	for i := 0; i < len(command); i++ {
 		ch := command[i]
 		if quote != '\'' && ch == '\\' {
@@ -261,11 +261,20 @@ func shellReadSegments(command string) []string {
 			if ch == '&' && (i+1 == len(command) || command[i+1] != '&') {
 				return nil
 			}
-			if !unsafe {
-				segments = append(segments, command[start:i])
+			// A newline immediately after a control operator continues its list.
+			segment := command[start:i]
+			if ch == '\n' && strings.TrimSpace(segment) == "" {
+				start = i + 1
+				continue
+			}
+			if !unsafe && !conditional {
+				segments = append(segments, segment)
 			}
 			if (ch == '&' || ch == '|') && i+1 < len(command) && command[i+1] == ch {
+				conditional = conditional || ch == '|'
 				i++
+			} else if ch == ';' || ch == '\n' {
+				conditional = false
 			}
 			start, unsafe = i+1, false
 		}
@@ -273,7 +282,7 @@ func shellReadSegments(command string) []string {
 	if quote != 0 {
 		return nil
 	}
-	if !unsafe {
+	if !unsafe && !conditional {
 		segments = append(segments, command[start:])
 	}
 	return segments

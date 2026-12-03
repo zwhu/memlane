@@ -571,7 +571,7 @@ func scopedLexicalDocGraphEdgesSQL(docFilter string) string {
  CROSS JOIN edge_sources s INDEXED BY idx_edge_sources_doc
    ON s.dataset_id=?2 AND s.document_id=docs.document_id AND s.content_hash=docs.content_hash
  CROSS JOIN edges g ON g.dataset_id=s.dataset_id AND g.id=s.edge_id
- WHERE g.superseded_by IS NULL AND NOT ` + staticCodeEdgeEndpointsSQL + `
+ WHERE g.superseded_by IS NULL
  GROUP BY g.id ORDER BY MIN(docs.pos),g.seq DESC LIMIT 30`
 }
 
@@ -650,7 +650,8 @@ func scoreCandidates(ctx context.Context, tx *sql.Tx, ds string, lexical []int64
 		}
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT chunks.id,coalesce(d.id,'rawqa:'||r.id),chunks.kind,chunks.title,chunks.text,
- coalesce(d.session_id,r.session_id,''),coalesce(d.updated_at,r.created_at),coalesce(d.metadata_json,r.payload_json,'{}')
+ coalesce(d.session_id,r.session_id,''),coalesce(d.updated_at,r.created_at),coalesce(d.metadata_json,r.payload_json,'{}'),
+ coalesce(d.kind='memory',0)
  FROM chunks`+recallJoins+` WHERE chunks.dataset_id=? AND chunks.id IN (SELECT value FROM json_each(?))
  ORDER BY chunks.id`, ds, jsonList(ids))
 	if err != nil {
@@ -661,8 +662,9 @@ func scoreCandidates(ctx context.Context, tx *sql.Tx, ds string, lexical []int64
 		candidate := searchCandidate{hit: engine.SearchHit{DatasetID: ds}}
 		var id int64
 		var session, kind, meta string
+		var isMemory bool
 		hit := &candidate.hit
-		if err := rows.Scan(&id, &hit.DocumentID, &kind, &hit.Title, &hit.Snippet, &session, &candidate.updated, &meta); err != nil {
+		if err := rows.Scan(&id, &hit.DocumentID, &kind, &hit.Title, &hit.Snippet, &session, &candidate.updated, &meta, &isMemory); err != nil {
 			return err
 		}
 		hit.DirectMatch = direct[id]
@@ -686,14 +688,16 @@ func scoreCandidates(ctx context.Context, tx *sql.Tx, ds string, lexical []int64
 				hit.Metadata[key] = value
 			}
 		}
-		sourceEntries, present := parsed["source_entry_ids"]
-		if !present {
-			sourceEntries, present = parsed["source_qa_ids"]
-			if !present {
-				sourceEntries = parsed["qa_ids"]
-			}
+		var sourceIDs []string
+		if isMemory {
+			sourceIDs, err = documentSourceEntryIDs(ctx, tx, ds, hit.DocumentID, parsed)
+		} else {
+			sourceIDs, err = engine.ResolveSourceEntryIDs(parsed, nil)
 		}
-		if sourceIDs := stringListField(sourceEntries); len(sourceIDs) > 0 {
+		if err != nil {
+			return err
+		}
+		if len(sourceIDs) > 0 {
 			hit.Metadata["source_entry_ids"] = sourceIDs
 		}
 		if strings.HasPrefix(hit.DocumentID, RawQADocPrefix) {
@@ -706,29 +710,6 @@ func scoreCandidates(ctx context.Context, tx *sql.Tx, ds string, lexical []int64
 		}
 	}
 	return rows.Err()
-}
-
-func stringListField(raw any) []string {
-	switch values := raw.(type) {
-	case []string:
-		out := make([]string, 0, len(values))
-		for _, v := range values {
-			if s := strings.TrimSpace(v); s != "" {
-				out = append(out, s)
-			}
-		}
-		return out
-	case []any:
-		out := make([]string, 0, len(values))
-		for _, item := range values {
-			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
-				out = append(out, strings.TrimSpace(s))
-			}
-		}
-		return out
-	default:
-		return nil
-	}
 }
 
 func sessionGuidance(ctx context.Context, tx *sql.Tx, scope engine.Scope, session string) (string, error) {

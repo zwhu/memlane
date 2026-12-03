@@ -236,7 +236,7 @@ func serveMCPStdio(ctx context.Context, stdin io.Reader, stdout io.Writer, cfg m
 					reply = forwardMCPFrame(ctx, client, dynEndpoint, dynToken, cfg.Timeout, raw)
 				}
 			} else {
-				token, err := hooks.ReadPrivateKey(cfg.KeyFile)
+				token, err := hooks.ReadPrivateKeyFile(cfg.KeyFile)
 				if err != nil {
 					reply = mcpErrorForFrame(raw, -32001, "Memlane MCP key unavailable")
 				} else {

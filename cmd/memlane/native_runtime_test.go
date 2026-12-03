@@ -1836,4 +1836,44 @@ func TestNativeHookMemorySearchAndArchivePreserveQAAndTraceEntryIDs(t *testing.T
 		}
 		assertOriginal(byEntry.Messages[0], id)
 	}
+
+	t.Run("historical document with only extraction receipts", func(t *testing.T) {
+		db, err := sql.Open("sqlite", filepath.Join(dir, native.NativeDBFilename))
+		require(t, err)
+		t.Cleanup(func() { require(t, db.Close()) })
+		_, err = db.ExecContext(ctx, `UPDATE documents
+		SET metadata_json=json_remove(metadata_json,'$.source_entry_ids','$.source_qa_ids','$.qa_ids')
+		WHERE dataset_id=? AND id=?`, scope.DatasetID, hit.DocumentID)
+		require(t, err)
+		var receiptCount int
+		require(t, db.QueryRowContext(ctx, `SELECT COUNT(DISTINCT raw_entry_id) FROM extract_attempt_entries
+		WHERE dataset_id=? AND output_doc_id=? AND outcome='accepted'`, scope.DatasetID, hit.DocumentID).Scan(&receiptCount))
+		if receiptCount != len(ids) {
+			t.Fatalf("legacy harness has %d receipts, want %d", receiptCount, len(ids))
+		}
+
+		got, err := eng.Search(ctx, engine.SearchRequest{
+			Scopes: []engine.Scope{scope}, Mode: engine.SearchModeChunks, Query: "checkpoint semaphore",
+			Filters: engine.SearchFilters{Kind: "distilled"},
+		})
+		require(t, err)
+		if len(got.Hits) != 1 || got.Hits[0].DocumentID != hit.DocumentID {
+			t.Fatalf("search did not return the historical document: %+v", got.Hits)
+		}
+		recovered, ok := got.Hits[0].Metadata["source_entry_ids"].([]string)
+		if !ok || len(recovered) != len(ids) || !slices.Contains(recovered, ids[0]) || !slices.Contains(recovered, ids[1]) {
+			t.Fatalf("historical search source IDs = %v, want %v", recovered, ids)
+		}
+
+		archive, err := reader.ReadArchive(ctx, agent, mcp.ReadArchiveRequest{
+			ProjectID: projectID, DocumentID: hit.DocumentID, ContextTurns: &zero,
+		})
+		require(t, err)
+		if len(archive.Messages) != len(ids) {
+			t.Fatalf("historical archive omitted source entries: %+v", archive)
+		}
+		for i, id := range ids {
+			assertOriginal(archive.Messages[i], id)
+		}
+	})
 }
