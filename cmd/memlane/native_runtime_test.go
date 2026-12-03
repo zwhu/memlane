@@ -1877,3 +1877,109 @@ func TestNativeHookMemorySearchAndArchivePreserveQAAndTraceEntryIDs(t *testing.T
 		}
 	})
 }
+
+func TestLegacyQAProvenanceForTwoMemories(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	store, err := domain.OpenStore(filepath.Join(dir, "memlane.sqlite3"))
+	require(t, err)
+	t.Cleanup(func() { require(t, store.Close()) })
+
+	const projectID, sessionID = "legacy-project", "legacy-session"
+	const ds, principalID = "legacy-dataset", "11111111-1111-1111-1111-111111111111"
+	agent := domain.Agent{ID: "agent", Name: "Codex", Kind: "codex", PrincipalID: principalID}
+	require(t, store.UpsertProject(ctx, domain.Project{ID: projectID, Name: "Legacy project", DatasetID: ds}))
+	require(t, store.UpsertAgent(ctx, agent))
+	access := domain.AccessRead
+	require(t, store.SetACLOverride(ctx, domain.ACLOverride{TargetKind: "project", TargetID: projectID, AgentID: agent.ID, Access: &access}))
+
+	dbPath := filepath.Join(dir, native.NativeDBFilename)
+	mem, err := native.Open(ctx, native.Config{DBPath: dbPath})
+	require(t, err)
+	t.Cleanup(func() { require(t, mem.Close()) })
+	scope := engine.Scope{DatasetID: ds, UserID: agent.PrincipalID}
+	const hostQAID = "legacy-host-qa"
+	const question, answer = "What was the original question?", "This is the original answer."
+	qa, err := mem.Ingest(ctx, engine.IngestRequest{
+		Scope: scope, Kind: engine.IngestKindCaptureQA,
+		Content:    map[string]any{"qa_id": hostQAID, "question": question, "answer": answer},
+		SourceMeta: engine.SourceMeta{SessionID: sessionID},
+	})
+	if err != nil || qa.EntryID == "" || qa.EntryID == hostQAID {
+		t.Fatalf("legacy QA ingest = %+v, err=%v", qa, err)
+	}
+	var docs []string
+	for _, key := range []string{"source_qa_ids", "qa_ids"} {
+		doc, err := mem.Ingest(ctx, engine.IngestRequest{
+			Scope: scope, Kind: engine.IngestKindDocument, Content: "moonvault legacy memory " + key,
+			SourceMeta: engine.SourceMeta{ExternalMetadata: map[string]any{"kind": "memory", key: []string{hostQAID}}},
+		})
+		if err != nil || doc.DocumentID == "" {
+			t.Fatalf("legacy memory ingest = %+v, err=%v", doc, err)
+		}
+		docs = append(docs, doc.DocumentID)
+	}
+
+	db, err := sql.Open("sqlite", dbPath)
+	require(t, err)
+	t.Cleanup(func() { require(t, db.Close()) })
+	if _, err := db.ExecContext(ctx, `INSERT INTO extract_attempts
+		(attempt_id,dataset_id,mode,input_digest,claimed_ids_json,phase,started_at)
+		VALUES ('legacy-attempt',?,'sessions','digest','[]','committed','2026-12-03T13:00:00Z')`, ds); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO extract_attempt_entries
+		(attempt_id,dataset_id,raw_entry_id,outcome,output_doc_id) VALUES ('legacy-attempt',?,?,'accepted',?)`,
+		ds, qa.EntryID, docs[0]); err != nil {
+		t.Fatal(err)
+	}
+	hits, err := mem.Search(ctx, engine.SearchRequest{
+		Scopes: []engine.Scope{scope}, Query: "moonvault", Mode: engine.SearchModeChunks, Limit: 10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, docID := range docs {
+		i := slices.IndexFunc(hits.Hits, func(hit engine.SearchHit) bool { return hit.DocumentID == docID })
+		if i < 0 {
+			t.Fatalf("Search missed %s: %+v", docID, hits.Hits)
+		}
+		ids, ok := hits.Hits[i].Metadata["source_entry_ids"].([]string)
+		if !ok || !slices.Equal(ids, []string{qa.EntryID}) {
+			t.Fatalf("Search source_entry_ids for %s = %v, want [%s]", docID, ids, qa.EntryID)
+		}
+	}
+	const captureKey = "legacy-qa"
+	payload, err := json.Marshal(map[string]any{"content": map[string]any{
+		"qa_id": hostQAID, "question": question, "answer": answer,
+	}})
+	require(t, err)
+	archived, err := store.ReserveAndEnqueueCapture(ctx, domain.EnqueueCaptureInput{
+		Receipt: domain.CaptureReceipt{
+			CaptureKey: captureKey, UserID: principalID, DatasetID: ds,
+			SessionID: sessionID, MessageID: captureKey, PayloadSHA256: "sha-legacy", EntryType: "capture_qa", Status: "pending",
+		},
+		Inbox: domain.CaptureInboxItem{
+			ProjectID: projectID, DatasetID: ds, AgentID: agent.ID, SessionID: sessionID,
+			MessageID: captureKey, CaptureKey: captureKey, Kind: "capture_qa", PayloadJSON: string(payload),
+		},
+		Archive: &domain.CaptureArchiveInput{EventAt: "2026-12-03T13:00:00Z", DeliveryPurpose: "qa"},
+	})
+	require(t, err)
+	require(t, store.MarkCaptureReceiptSaved(ctx, captureKey, qa.EntryID))
+	service := mcp.NewDefaultArchiveService(store, mem)
+	zero := 0
+	for _, req := range []mcp.ReadArchiveRequest{
+		{ProjectID: projectID, DocumentID: docs[1], ContextTurns: &zero},
+		{ProjectID: projectID, EntryID: hostQAID, ContextTurns: &zero},
+	} {
+		got, err := service.ReadArchive(ctx, agent, req)
+		if err != nil || len(got.Messages) != 1 {
+			t.Fatalf("read_archive %+v: messages=%+v err=%v", req, got.Messages, err)
+		}
+		msg := got.Messages[0]
+		if !msg.IsAnchor || msg.ArchiveID != archived.ArchiveID || msg.EntryID != qa.EntryID || msg.Question != question || msg.Answer != answer {
+			t.Fatalf("read_archive %+v returned the wrong anchor: %+v", req, msg)
+		}
+	}
+}

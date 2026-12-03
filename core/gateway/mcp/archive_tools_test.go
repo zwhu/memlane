@@ -235,7 +235,7 @@ func TestMCPReadArchiveByArchiveIDEntryIDDocumentIDAndSession(t *testing.T) {
 			huge + `","context_turns":5}}}`
 		rec := httptest.NewRecorder()
 		server.serveRPC(rec, httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(request)), agent)
-		var wire struct {
+		type archiveWire struct {
 			Result struct {
 				Content []struct {
 					Text string `json:"text"`
@@ -243,6 +243,7 @@ func TestMCPReadArchiveByArchiveIDEntryIDDocumentIDAndSession(t *testing.T) {
 				Structured ReadArchiveResponse `json:"structuredContent"`
 			} `json:"result"`
 		}
+		var wire archiveWire
 		if err := json.Unmarshal(rec.Body.Bytes(), &wire); err != nil {
 			t.Fatal(err)
 		}
@@ -260,6 +261,24 @@ func TestMCPReadArchiveByArchiveIDEntryIDDocumentIDAndSession(t *testing.T) {
 		if !msg.IsAnchor || msg.ArchiveID != huge || msg.EntryID != "entry-huge" || !msg.AnswerTruncated ||
 			!strings.HasPrefix(msg.Answer, "😀") || !slices.Equal(duplicate.Messages, got.Messages) {
 			t.Fatalf("MCP wire response lost the anchor or its text counterpart: id=%s", msg.ArchiveID)
+		}
+		// Vary the RPC ID across one truncation step (two copies of both emoji fields).
+		for padding := range 16 {
+			batch := "[" + strings.Replace(request, "archive-budget-", strings.Repeat("x", padding)+"archive-budget-", 1) + "]"
+			rec := httptest.NewRecorder()
+			server.serveRPC(rec, httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(batch)), agent)
+			var replies []archiveWire
+			if err := json.Unmarshal(rec.Body.Bytes(), &replies); err != nil {
+				t.Fatal(err)
+			}
+			if rec.Code != http.StatusOK || rec.Body.Len() > 32768 || len(replies) != 1 {
+				t.Fatalf("MCP batch response: HTTP=%d bytes=%d replies=%d padding=%d", rec.Code, rec.Body.Len(), len(replies), padding)
+			}
+			got := replies[0].Result.Structured
+			if !got.BudgetTruncated || len(got.Messages) != 1 || !got.Messages[0].IsAnchor ||
+				got.Messages[0].ArchiveID != huge || got.Messages[0].EntryID != "entry-huge" {
+				t.Fatalf("MCP batch lost the oversized anchor at RPC ID padding %d", padding)
+			}
 		}
 		small := enqueueQA("small", "m-small", "entry-small", "2026-12-03T12:01:00Z", "Anchor question", "Anchor answer", "qa")
 		one := 1

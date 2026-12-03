@@ -219,7 +219,7 @@ func seedGraphLexicalRows(ctx context.Context, tx *sql.Tx, query string, scan fu
 		if row.Text == "" {
 			continue
 		}
-		if _, err := insertGraphLexicalTx(ctx, tx, row, contentHash(row.lexicalText), stamp); err != nil {
+		if _, err := upsertGraphLexicalTx(ctx, tx, row, stamp); err != nil {
 			return err
 		}
 	}

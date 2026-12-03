@@ -14,6 +14,29 @@ func documentSourceEntryIDs(ctx context.Context, tx *sql.Tx, datasetID, document
 		if err != nil {
 			return nil, err
 		}
+		ids, err := collectRows(rows, func(row *sql.Rows) (string, error) {
+			var id string
+			err := row.Scan(&id)
+			return id, err
+		})
+		if err != nil || len(ids) > 0 {
+			return ids, err
+		}
+		legacyIDs, err := engine.ResolveSourceEntryIDs(metadata, nil)
+		if err != nil || len(legacyIDs) == 0 {
+			return legacyIDs, err
+		}
+		rows, err = tx.QueryContext(ctx, `SELECT COALESCE(
+			(SELECT id FROM raw_entries WHERE dataset_id=?1 AND id=legacy.value),
+			(SELECT id FROM raw_entries WHERE dataset_id=?1 AND kind='qa'
+			 AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.qa_id') END=legacy.value
+			 ORDER BY id LIMIT 1),
+			legacy.value) AS resolved_id
+			FROM json_each(?2) AS legacy
+			GROUP BY resolved_id ORDER BY min(legacy.key)`, datasetID, jsonList(legacyIDs))
+		if err != nil {
+			return nil, err
+		}
 		return collectRows(rows, func(row *sql.Rows) (string, error) {
 			var id string
 			err := row.Scan(&id)

@@ -56,7 +56,7 @@ func runHook(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 	if err := flags.Parse(args[2:]); err != nil || flags.NArg() != 0 {
 		return 2
 	}
-	var boundStore string
+	var binding hooks.HookBindingFile
 	host := args[0]
 	event := args[1]
 	if cfg.GatewayURL == "" || cfg.KeyFile == "" {
@@ -69,22 +69,23 @@ func runHook(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 		if err != nil && !errors.Is(err, hooks.ErrHookBindingMissing) {
 			return reportError(stderr, err)
 		}
-		boundStore = file.StoreRoot
+		binding = file
 		if err == nil && found {
 			cfg.GatewayURL, cfg.KeyFile, cfg.KeyToken = entry.GatewayURL, entry.KeyFile, token
 		}
 	}
 	if cfg.GatewayURL == "" || cfg.KeyFile == "" {
 		runtime, err := readRuntimeNoCWD("")
-		if err != nil && boundStore != "" {
+		if err != nil && binding.StoreRoot != "" {
 			return reportError(stderr, err)
 		}
 		if err == nil {
-			if boundStore != "" {
+			keyFile := runtime.agentKeyFile(hooks.CanonicalHost(host))
+			if binding.StoreRoot != "" {
 				if !filepath.IsAbs(runtime.StoreRoot) {
 					return reportError(stderr, errors.New("fallback runtime has no absolute store root"))
 				}
-				expected, bindingErr := canonicalizeExistingOrParent(boundStore)
+				expected, bindingErr := canonicalizeExistingOrParent(binding.StoreRoot)
 				actual, runtimeErr := canonicalizeExistingOrParent(runtime.StoreRoot)
 				if err := errors.Join(bindingErr, runtimeErr); err != nil {
 					return reportError(stderr, err)
@@ -92,9 +93,16 @@ func runHook(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 				if actual != expected {
 					return reportError(stderr, errors.New("fallback runtime store does not match hook binding store"))
 				}
+				if !agents.SameLoopbackGatewayURL(runtime.GatewayURL, binding.GatewayURL) {
+					return reportError(stderr, errors.New("fallback runtime gateway does not match hook binding gateway"))
+				}
+				cfg.KeyToken, err = hooks.ValidateBoundKeyFile(binding.StoreRoot, keyFile)
+				if err != nil {
+					return reportError(stderr, err)
+				}
 			}
 			cfg.GatewayURL = runtime.GatewayURL
-			cfg.KeyFile = runtime.agentKeyFile(hooks.CanonicalHost(host))
+			cfg.KeyFile = keyFile
 		}
 	}
 	return reportError(stderr, hooks.Run(ctx, host, event, stdin, stdout, cfg))

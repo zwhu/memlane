@@ -500,6 +500,34 @@ func TestHookMissingBoundKeyDoesNotFallBack(t *testing.T) {
 	if code == 0 || hitsA.Load() != 0 || hitsB.Load() != 0 || !strings.Contains(missingProfileNotes.String(), "store does not match") {
 		t.Fatalf("missing profile: exit=%d A=%d B=%d stderr=%s", code, hitsA.Load(), hitsB.Load(), &missingProfileNotes)
 	}
+	for _, tc := range []struct {
+		name, gatewayURL, keyFile, wantError string
+	}{
+		{"old gateway", a.URL, keyB, "gateway does not match"},
+		{"old key", b.URL, keyA, "escapes"},
+		{"valid fallback", b.URL + "/", keyB, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := json.Marshal(map[string]any{
+				"store_root": storeB, "gateway_url": tc.gatewayURL,
+				"agent_key_files": map[string]string{"codex": tc.keyFile},
+			})
+			require(t, err)
+			require(t, os.WriteFile(fallback, raw, 0o600))
+			var out, notes bytes.Buffer
+			payload := strings.NewReader(`{"session_id":"s1","cwd":"` + root + `","prompt":"hi"}`)
+			code := runHook(t.Context(), []string{"codex", "UserPromptSubmit", "--profile", unregistered}, payload, &out, &notes)
+			if tc.wantError == "" {
+				if code != 0 || hitsA.Load() != 0 || hitsB.Load() != 1 {
+					t.Fatalf("valid fallback: exit=%d A=%d B=%d stderr=%s", code, hitsA.Load(), hitsB.Load(), &notes)
+				}
+				hitsB.Store(0)
+			} else if code == 0 || hitsA.Load() != 0 || hitsB.Load() != 0 || !strings.Contains(notes.String(), tc.wantError) {
+				t.Fatalf("mixed runtime: exit=%d A=%d B=%d stderr=%s", code, hitsA.Load(), hitsB.Load(), &notes)
+			}
+		})
+	}
+	require(t, os.WriteFile(fallback, raw, 0o600))
 	require(t, os.Remove(keyB))
 	if code, notes := run(); code == 0 || hitsA.Load() != 0 || hitsB.Load() != 0 {
 		t.Fatalf("missing bound key: exit=%d A=%d B=%d stderr=%s", code, hitsA.Load(), hitsB.Load(), notes)

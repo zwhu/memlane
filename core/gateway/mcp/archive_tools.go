@@ -459,10 +459,19 @@ func lookupArchiveByRowID(ctx context.Context, tx *sql.Tx, rowID int64, byDatase
 }
 
 func lookupArchiveByEntryID(ctx context.Context, tx *sql.Tx, entryID string, byDataset map[string]domain.Project) (archiveRow, domain.Project, error) {
+	row, project, err := lookupArchiveEntry(ctx, tx, byDataset, "entry_id=? AND entry_id<>''", entryID)
+	if !errors.Is(err, domain.ErrNotFound) {
+		return row, project, err
+	}
+	return lookupArchiveEntry(ctx, tx, byDataset,
+		"kind='capture_qa' AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.content.qa_id') END=?", entryID)
+}
+
+func lookupArchiveEntry(ctx context.Context, tx *sql.Tx, byDataset map[string]domain.Project, predicate string, entryID string) (archiveRow, domain.Project, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT message_row_id, project_id, dataset_id, COALESCE(entry_id,''), session_id, agent_id, user_id, kind, event_at, payload_json
-		FROM conversation
-		WHERE record_kind='message' AND entry_id=? AND entry_id<>'' AND archive_state='available'
-		ORDER BY message_row_id ASC`, entryID)
+			FROM conversation
+			WHERE record_kind='message' AND archive_state='available' AND `+predicate+`
+			ORDER BY message_row_id ASC`, entryID)
 	if err != nil {
 		return archiveRow{}, domain.Project{}, err
 	}

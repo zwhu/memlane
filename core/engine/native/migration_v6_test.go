@@ -365,7 +365,7 @@ func TestMigrateV5ToV6DropsAllVecTablesPreservesDataAndGraph1Hop(t *testing.T) {
 		{`INSERT INTO chunks(id,dataset_id,document_id,kind,chunk_index,title,text,exact_tokens,fts_tokens,phrase_exact_tokens,phrase_fts_tokens,content_hash,vector_state,created_at,embed_space_id,embed_content_hash,embedded_at) VALUES (10,?,'doc-a','memory',0,'ZephyrGateway TLS',?,?,?,?,?,?,'indexed',?,'sp-4',?,?), (11,?,'doc-b','memory',0,'AuroraVault Enclave',?,?,?,'','',?,'indexed',?,'sp-4',?,?)`, []any{ds, docAText, exactA, ftsA, phraseExactA, phraseFTSA, docAHash, now, docAHash, now, ds, docBText, exactB, ftsB, docBHash, now, docBHash, now}},
 		{`INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild')`, nil},
 		{`INSERT INTO entities(id,dataset_id,name,entity_type,norm_name,summary,updated_at) VALUES ('ent-zg',?,'ZephyrGateway','service','zephyrgateway','edge ingress proxy',?), ('ent-av',?,'AuroraVault','service','auroravault','certificate vault',?)`, []any{ds, now, ds, now}},
-		{`INSERT INTO entity_aliases(dataset_id,norm_alias,entity_id) VALUES (?,'zephyrgateway','ent-zg'),(?,'auroravault','ent-av')`, []any{ds, ds}},
+		{`INSERT INTO entity_aliases(dataset_id,norm_alias,entity_id) VALUES (?,'zephyrgateway','ent-zg'),(?,'auroravault','ent-av'),(?,'zephyrgatewaylegacy','ent-zg')`, []any{ds, ds, ds}},
 		{`INSERT INTO edges(id,dataset_id,src_id,dst_id,rel,fact_text,created_at) VALUES ('edge-1',?,'ent-zg','ent-av','depends_on','ZephyrGateway loads mTLS certificates from AuroraVault',?)`, []any{ds, now}},
 		{`INSERT INTO edge_sources(dataset_id,edge_id,document_id,content_hash) VALUES (?,'edge-1','doc-a',?),(?,'edge-1','doc-b',?)`, []any{ds, docAHash, ds, docBHash}},
 		{`INSERT INTO graph_vectors(id,dataset_id,target_kind,target_id,text,exact_tokens,fts_tokens,content_hash,embed_space_id,embed_content_hash,embedded_at,vector_state,updated_at) VALUES (1,?,'entity','ent-zg','ZephyrGateway (service) | edge ingress proxy','zephyrgateway','zephyrgateway service edge ingress proxy','gh1','sp-4','gh1',?,'indexed',?), (2,?,'edge','edge-1','ZephyrGateway loads mTLS certificates from AuroraVault','zephyrgateway auroravault','zephyrgateway loads mtls certificates from auroravault','gh2','sp-4','gh2',?,'indexed',?)`, []any{ds, now, now, ds, now, now}},
@@ -474,11 +474,17 @@ WHERE name GLOB '*_vec_*' OR name IN ('embedding_spaces', 'graph_vectors')`).Sca
 	// exactly once, even when called again with existing rows.
 	const entityPosting = `SELECT count(*) FROM graph_fts JOIN graph_lexical ON graph_lexical.id=graph_fts.rowid
 	WHERE graph_fts MATCH '"auroravault"' AND target_kind='entity' AND target_id='ent-av'`
+	const copiedPosting = `SELECT count(*) FROM graph_fts JOIN graph_lexical ON graph_lexical.id=graph_fts.rowid
+		WHERE graph_fts MATCH '"zephyrgatewaylegacy"' AND target_kind='entity' AND target_id='ent-zg' AND graph_lexical.id=1`
 	assertMigrationValue(t, reader, entityPosting, 1)
+	assertMigrationValue(t, reader, copiedPosting, 1)
+	execSQL(t, eng, "UPDATE graph_lexical SET updated_at='test-before-reseed' WHERE id=1")
 	must(t, eng.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
 		return seedGraphLexicalMigrationTx(ctx, tx)
 	}))
 	assertMigrationValue(t, reader, entityPosting, 1)
+	assertMigrationValue(t, reader, copiedPosting, 1)
+	assertMigrationValue(t, reader, "SELECT updated_at FROM graph_lexical WHERE id=1", "test-before-reseed")
 	// 5. Verify zero-vector 1-hop graph recall finds doc-b when searching for ZephyrGateway (doc-a).
 	for _, mode := range []engine.SearchMode{engine.SearchModeHybrid, engine.SearchModeGraph} {
 		res, err := eng.Search(ctx, engine.SearchRequest{

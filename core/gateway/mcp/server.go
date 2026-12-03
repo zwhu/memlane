@@ -206,8 +206,8 @@ type archiveRPCIDKey struct{}
 
 func archiveToolResultFits(id json.RawMessage, result any) bool {
 	encoded, err := json.Marshal(rpcResponse{JSONRPC: "2.0", ID: id, Result: result})
-	// The HTTP encoder appends a newline.
-	return err == nil && len(encoded)+1 <= maxArchivePayloadBytes
+	// Reserve room for the HTTP newline and JSON-RPC batch brackets.
+	return err == nil && len(encoded)+5 <= maxArchivePayloadBytes
 }
 
 func rpcFailure(id json.RawMessage, code int, message string) *rpcResponse {

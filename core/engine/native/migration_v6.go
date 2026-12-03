@@ -309,8 +309,8 @@ INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild');
 	if _, err := tx.ExecContext(ctx, `INSERT INTO graph_fts(graph_fts) VALUES('rebuild');`); err != nil {
 		return fmt.Errorf("rebuild graph_fts for v6: %w", err)
 	}
-	// Legacy vector indexing skipped some ordinary relations. Seed missing
-	// entries from the graph itself after the copied postings have been rebuilt.
+	// Refresh copied postings with normalized aliases and seed missing targets.
+	// Upserts need the rebuilt index to remove the old postings.
 	if err := seedGraphLexicalMigrationTx(ctx, tx); err != nil {
 		return fmt.Errorf("seed graph_lexical for v6: %w", err)
 	}

@@ -205,28 +205,34 @@ func extractShellReadPaths(params map[string]any) []string {
 		return nil
 	}
 	var paths []string
-	for _, segment := range shellReadSegments(cmd) {
-		tokens := splitSimpleShellTokens(segment)
-		if len(tokens) == 0 {
-			continue
-		}
-		// A directory change makes subsequent relative operands ambiguous.
-		switch tokens[0] {
-		case "cd", "pushd", "popd", "source", ".":
-			return nil
-		}
+	for _, tokens := range shellReadSegments(cmd) {
 		paths = append(paths, shellReadOperands(tokens)...)
 	}
 	return paths
 }
 
-func shellReadSegments(command string) []string {
+func shellReadSegments(command string) [][]string {
 	// Compound shell constructs can change the interpretation of separators.
 	// Leave those commands out of the file-read index.
-	var segments []string
+	var segments [][]string
 	var quote byte
 	start := 0
 	unsafe, conditional := false, false
+	addSegment := func(segment string) bool {
+		tokens := splitSimpleShellTokens(segment)
+		if len(tokens) == 0 {
+			return true
+		}
+		// Even an unindexed branch can change the directory for later reads.
+		switch tokens[0] {
+		case "cd", "pushd", "popd", "source", ".":
+			return false
+		}
+		if !unsafe && !conditional {
+			segments = append(segments, tokens)
+		}
+		return true
+	}
 	for i := 0; i < len(command); i++ {
 		ch := command[i]
 		if quote != '\'' && ch == '\\' {
@@ -267,8 +273,8 @@ func shellReadSegments(command string) []string {
 				start = i + 1
 				continue
 			}
-			if !unsafe && !conditional {
-				segments = append(segments, segment)
+			if !addSegment(segment) {
+				return nil
 			}
 			if (ch == '&' || ch == '|') && i+1 < len(command) && command[i+1] == ch {
 				conditional = conditional || ch == '|'
@@ -279,11 +285,8 @@ func shellReadSegments(command string) []string {
 			start, unsafe = i+1, false
 		}
 	}
-	if quote != 0 {
+	if quote != 0 || !addSegment(command[start:]) {
 		return nil
-	}
-	if !unsafe && !conditional {
-		segments = append(segments, command[start:])
 	}
 	return segments
 }
