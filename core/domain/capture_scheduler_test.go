@@ -405,7 +405,7 @@ func TestSessionFlushBatchSealingAndCooldownExemption(t *testing.T) {
 func TestSessionSchedulerMigrationThreePaths(t *testing.T) {
 	ctx := context.Background()
 
-	// Path A: fresh empty store -> v26 directly, idempotent reopen.
+	// Path A: fresh empty store -> v27 directly, idempotent reopen.
 	freshPath := filepath.Join(t.TempDir(), "fresh.sqlite3")
 	s, err := OpenStore(freshPath)
 	if err != nil {
@@ -420,13 +420,13 @@ func TestSessionSchedulerMigrationThreePaths(t *testing.T) {
 	}
 	s2, err := OpenStore(freshPath)
 	if err != nil {
-		t.Fatalf("reopen fresh v26: %v", err)
+		t.Fatalf("reopen fresh v27: %v", err)
 	}
 	if err := s2.Close(); err != nil {
 		t.Fatalf("close reopened fresh: %v", err)
 	}
 
-	// Path B: published v25 store -> upgrades to v26, backfills queued/debouncing, preserves 4 archive_session triggers.
+	// Path B: published v25 store -> upgrades to v27, backfills queued/debouncing, preserves 4 archive_session triggers.
 	v25Path := filepath.Join(t.TempDir(), "v25.sqlite3")
 	sV25, err := OpenStore(v25Path)
 	if err != nil {
@@ -435,16 +435,12 @@ func TestSessionSchedulerMigrationThreePaths(t *testing.T) {
 	if err := sV25.UpsertProject(ctx, Project{ID: "p1", Name: "P1", DatasetID: "ds1"}); err != nil {
 		t.Fatalf("UpsertProject: %v", err)
 	}
-	// Downgrade schema to simulate a real v25 database without the 4 v26 columns.
+	// Rebuild the empty conversation table with the v25-era physical DDL.
 	if err := sV25.WithTx(ctx, func(tx *sql.Tx) error {
-		if err := execSQL(ctx, tx, `
-			DROP VIEW IF EXISTS capture_work_messages;
-			DROP VIEW IF EXISTS capture_messages;
-			ALTER TABLE conversation DROP COLUMN extract_queued_at;
-			ALTER TABLE conversation DROP COLUMN extract_trigger_reason;
-			ALTER TABLE conversation DROP COLUMN extract_slice_index;
-			ALTER TABLE conversation DROP COLUMN extract_last_progress_at;
-		`+captureConversationViews); err != nil {
+		if err := execSQL(ctx, tx, `DROP VIEW file_read_index`); err != nil {
+			return err
+		}
+		if err := migrateArchiveSessions(ctx, tx); err != nil {
 			return err
 		}
 		if err := execSQL(ctx, tx, `
@@ -452,6 +448,13 @@ func TestSessionSchedulerMigrationThreePaths(t *testing.T) {
 			VALUES('message','m-q','p1','ds1','s1','ck-q','capture_qa','session','queued','2026-12-01T00:00:00.000000+00:00','2026-12-01T00:00:00.000000+00:00','2026-12-01T00:00:00.000000+00:00'),
 			      ('message','m-d','p1','ds1','s2','ck-d','capture_qa','session','debouncing','2026-12-01T00:00:00.000000+00:00','2026-12-01T00:00:00.000000+00:00','2026-12-01T00:00:00.000000+00:00');
 		`); err != nil {
+			return err
+		}
+		weakOperationsDDL := strings.Replace(operationsDiscoveredWorkspaceDDL,
+			discoveredWorkspaceStatusCheck, "op_status IN ('pending','linked','dismissed')", 1)
+		if err := execSQL(ctx, tx, `DROP TABLE operations;`+weakOperationsDDL+`
+			INSERT INTO operations(kind,operation_id,op_status,event_at,created_at,updated_at)
+			VALUES('discovered_workspace','/tmp/v25-null-status',NULL,'2026-12-01','2026-12-01','2026-12-01');`); err != nil {
 			return err
 		}
 		return publishStoreVersion(ctx, tx, 25, NowUTCNS())
@@ -464,11 +467,19 @@ func TestSessionSchedulerMigrationThreePaths(t *testing.T) {
 
 	upgraded, err := OpenStore(v25Path)
 	if err != nil {
-		t.Fatalf("OpenStore upgrade v25->v26: %v", err)
+		t.Fatalf("OpenStore upgrade v25->v27: %v", err)
 	}
 	defer upgraded.Close()
 	if v, err := upgraded.SchemaVersion(); err != nil || v != SchemaVersion {
 		t.Fatalf("upgraded version=%d err=%v, want %d", v, err, SchemaVersion)
+	}
+	var workspaceStatus string
+	must(t, upgraded.DB().QueryRowContext(ctx, `SELECT status FROM discovered_workspaces WHERE workspace_path='/tmp/v25-null-status'`).Scan(&workspaceStatus))
+	if workspaceStatus != "pending" {
+		t.Fatalf("v25 NULL status after first open = %q, want pending", workspaceStatus)
+	}
+	if _, err := upgraded.DB().ExecContext(ctx, `UPDATE operations SET op_status=NULL WHERE kind='discovered_workspace' AND operation_id='/tmp/v25-null-status'`); err == nil || !strings.Contains(err.Error(), "CHECK constraint failed") {
+		t.Fatalf("v27 must reject NULL status on first open, got %v", err)
 	}
 	var queuedAt, reasonQ, reasonD string
 	if err := upgraded.DB().QueryRowContext(ctx, `SELECT extract_queued_at,extract_trigger_reason FROM capture_messages WHERE id='m-q'`).Scan(&queuedAt, &reasonQ); err != nil {
@@ -562,4 +573,169 @@ func TestSessionFlushFailedBatchBlocksNewerSameSessionBatch(t *testing.T) {
 	if blocked, err := s.ClaimNextSessionFlushExcludingDatasetsWithQuantum(ctx, nil, base.Add(50*time.Second), q); err != ErrNotFound {
 		t.Fatalf("expected ErrNotFound (B2 blocked by failed B1), got job=%+v err=%v", blocked, err)
 	}
+}
+
+func TestSessionFlushFailedFinalSliceKeepsEvidence(t *testing.T) {
+	s, base := openSchedulerRegressionStore(t)
+	ctx := t.Context()
+	trace := insertSavedCaptureForScheduler(t, s, "p1", "ds1", "session", "trace", "capture_trace", "tool_evidence", FormatUTCMicro(base), `{"content":{"origin_function":"Read"}}`)
+	finishScheduledInboxItem(t, s, trace)
+	seedSchedulerQA(t, s, base.Add(time.Second), "qa1", "first")
+	flush := func() {
+		t.Helper()
+		_, _, err := s.EnqueueSessionFlushJob(ctx, "p1", "ds1", "session")
+		must(t, err)
+	}
+	flush()
+	b1, err := s.ClaimNextSessionFlushExcludingDatasetsAt(ctx, nil, base.Add(2*time.Second))
+	must(t, err)
+	if len(b1.EntryIDs) != 2 || len(b1.ToolEvidenceIDs) != 1 {
+		t.Fatalf("B1 members=%v evidence=%v", b1.EntryIDs, b1.ToolEvidenceIDs)
+	}
+	qa2 := seedSchedulerQA(t, s, base.Add(3*time.Second), "qa2", "second")
+	flush()
+	must(t, s.CompleteSessionExtraction(ctx, b1, "failed", "permanent error", "", nil))
+	var failed, waiting int
+	must(t, s.DB().QueryRowContext(ctx, `SELECT SUM(extract_work_phase='failed'),SUM(extract_work_phase IN ('queued','debouncing'))
+		FROM capture_messages WHERE extract_batch_id=?`, b1.ID).Scan(&failed, &waiting))
+	if failed != 2 || waiting != 0 {
+		t.Fatalf("B1 failed=%d waiting=%d, want 2 and 0", failed, waiting)
+	}
+
+	var b2 SessionFlushJob
+	b2.ProjectID, b2.DatasetID, b2.SessionID = "p1", "ds1", "session"
+	var phase string
+	must(t, s.DB().QueryRowContext(ctx, `SELECT extract_batch_id,extract_work_phase FROM capture_messages WHERE id=?`, qa2.ID).Scan(&b2.ID, &phase))
+	if b2.ID == b1.ID || b2.ID == "" || phase != "queued" {
+		t.Fatalf("B2 batch=%q phase=%q", b2.ID, phase)
+	}
+	if job, err := s.ClaimNextSessionFlushExcludingDatasetsAt(ctx, nil, base.Add(4*time.Second)); err != ErrNotFound {
+		t.Fatalf("B2 bypassed failed B1: job=%+v err=%v", job, err)
+	}
+
+	// Exercise the ownership guard independently of FIFO using a closed B2 attempt.
+	must(t, s.WithTx(ctx, func(tx *sql.Tx) error {
+		b2.AttemptID = "ownership-check"
+		if err := execSQL(ctx, tx, `UPDATE conversation SET extract_attempt_id=? WHERE record_kind='message' AND id=?`, b2.AttemptID, qa2.ID); err != nil {
+			return err
+		}
+		return pinToolEvidenceTx(ctx, tx, b2, "session", FormatUTCMicro(base), 1)
+	}))
+	var owner string
+	must(t, s.DB().QueryRowContext(ctx, `SELECT extract_batch_id,extract_work_phase FROM capture_messages WHERE id=?`, trace.ID).Scan(&owner, &phase))
+	if owner != b1.ID || phase != "failed" {
+		t.Fatalf("B1 trace moved or changed phase: batch=%q phase=%q", owner, phase)
+	}
+
+	_, err = s.RetrySessionFlushJob(ctx, b1.ID)
+	must(t, err)
+	retry, err := s.ClaimNextSessionFlushExcludingDatasetsAt(ctx, nil, base.Add(5*time.Second))
+	must(t, err)
+	if retry.ID != b1.ID || !slices.Equal(retry.ToolEvidenceIDs, b1.ToolEvidenceIDs) {
+		t.Fatalf("retry did not reclaim B1 with its original evidence: %+v", retry)
+	}
+	must(t, s.CompleteSessionExtraction(ctx, retry, "succeeded", "", "", retry.EntryIDs))
+	flush()
+	next, err := s.ClaimNextSessionFlushExcludingDatasetsAt(ctx, nil, base.Add(6*time.Second))
+	must(t, err)
+	if next.ID != b2.ID || len(next.ToolEvidenceIDs) != 0 {
+		t.Fatalf("expected B2 without B1 evidence after retry completed, got %+v", next)
+	}
+}
+
+func openSchedulerRegressionStore(t *testing.T) (*Store, time.Time) {
+	t.Helper()
+	s, err := OpenStore(filepath.Join(t.TempDir(), "memlane.sqlite3"))
+	must(t, err)
+	t.Cleanup(func() { must(t, s.Close()) })
+	must(t, s.UpsertProject(t.Context(), Project{ID: "p1", Name: "P1", DatasetID: "ds1", ToolGraphJSON: `{"enabled":true}`}))
+	return s, time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+}
+
+func seedSchedulerQA(t *testing.T, s *Store, at time.Time, id, answer string) CaptureInboxItem {
+	t.Helper()
+	payload := fmt.Sprintf(`{"content":{"question":"q","answer":%q}}`, answer)
+	item := insertSavedCaptureForScheduler(t, s, "p1", "ds1", "session", id, "capture_qa", "qa", FormatUTCMicro(at), payload)
+	_, err := s.ScheduleSessionMaterial(t.Context(), item, at, 24*time.Hour, 150)
+	must(t, err)
+	finishScheduledInboxItem(t, s, item)
+	return item
+}
+
+func TestSessionFlushQuantumCountsUTF8AndRecoveredEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name, firstAnswer, secondAnswer string
+		recoverTrace                    bool
+	}{
+		{"UTF-8", strings.Repeat("字", 9000), strings.Repeat("字", 9000), false},
+		{"bound evidence", strings.Repeat("x", 1024), strings.Repeat("x", 20*1024), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, base := openSchedulerRegressionStore(t)
+			ctx := t.Context()
+			if tc.recoverTrace {
+				payload := fmt.Sprintf(`{"content":{"origin_function":"Read","output":%q}}`, strings.Repeat("x", 32*1024))
+				trace := insertSavedCaptureForScheduler(t, s, "p1", "ds1", "session", "trace", "capture_trace", "tool_evidence", FormatUTCMicro(base), payload)
+				finishScheduledInboxItem(t, s, trace)
+			}
+			seedSchedulerQA(t, s, base.Add(time.Second), "qa1", tc.firstAnswer)
+			seedSchedulerQA(t, s, base.Add(2*time.Second), "qa2", tc.secondAnswer)
+			_, _, err := s.EnqueueSessionFlushJob(ctx, "p1", "ds1", "session")
+			must(t, err)
+
+			if tc.recoverTrace {
+				original, err := s.ClaimNextSessionFlushExcludingDatasetsWithQuantum(ctx, nil, base, SessionFlushQuantum{MaxQAs: 1})
+				must(t, err)
+				if len(original.ToolEvidenceIDs) != 1 || len(original.EntryIDs) != 2 {
+					t.Fatalf("expected one bound trace before recovery: %+v", original)
+				}
+				_, recovered, err := s.RecoverStaleProcessing(ctx)
+				must(t, err)
+				if recovered != 2 {
+					t.Fatalf("recovered=%d, want QA and bound trace", recovered)
+				}
+			}
+
+			for i := 1; i <= 2; i++ {
+				job, err := s.ClaimNextSessionFlushExcludingDatasetsAt(ctx, nil, base.Add(3*time.Second))
+				must(t, err)
+				wantQA := fmt.Sprintf("entry-session-qa%d", i)
+				wantTrace := tc.recoverTrace && i == 1
+				if job.PendingQACount != 1 || !slices.Contains(job.EntryIDs, wantQA) || (len(job.ToolEvidenceIDs) == 1) != wantTrace {
+					t.Fatalf("slice %d wrong members: %+v", i, job)
+				}
+				payloads, err := queryList(ctx, s.DB(), func(row scanner) (string, error) {
+					var payload string
+					err := row.Scan(&payload)
+					return payload, err
+				}, `SELECT payload_json FROM capture_messages WHERE extract_batch_id=? AND extract_attempt_id=?`, job.ID, job.AttemptID)
+				must(t, err)
+				var total int
+				for _, payload := range payloads {
+					total += len(payload)
+				}
+				if total > DefaultSessionFlushQuantum().MaxBytes {
+					t.Fatalf("slice %d payload size=%d exceeds 48 KiB", i, total)
+				}
+				must(t, s.CompleteSessionExtraction(ctx, job, "succeeded", "", "", job.EntryIDs))
+			}
+		})
+	}
+}
+
+func TestSessionFlushBatchMaxSliceUsesPartialIndex(t *testing.T) {
+	s, _ := openSchedulerRegressionStore(t)
+	plan, err := queryList(t.Context(), s.DB(), func(row scanner) (string, error) {
+		var id, parent, unused int
+		var detail string
+		err := row.Scan(&id, &parent, &unused, &detail)
+		return detail, err
+	}, `EXPLAIN QUERY PLAN `+batchMaxSliceSQL+`?`, "batch")
+	must(t, err)
+	for _, detail := range plan {
+		if strings.Contains(detail, "idx_capture_messages_batch (extract_batch_id=?)") {
+			return
+		}
+	}
+	t.Fatalf("MAX slice lookup did not use a batch index search: %v", plan)
 }

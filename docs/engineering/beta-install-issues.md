@@ -2,6 +2,8 @@
 
 本清单记录 `v0.1.0-beta.1` 与 `v0.1.0-beta.2` 在 macOS 26.6.2 arm64 UTM 客体上的安装、登录启动与 Pi 验收问题及修复状态，也收录日常使用中发现的安装与升级待办。旧安装升级、空库首装和无缓存下载分别追踪验收边界。正式发布标准见[首装发版门禁](workflow.md#首装发版门禁)。
 
+**适用范围。** 下文保留早期内测证据。I-01、I-03、I-05、I-07 至 I-11、I-14 中的 Cognee/Python/uv 安装路径已随纯 Go 单二进制退役，I-05 的原库与失败回执继续保留。Apple 签名、公证、Gatekeeper 与国内静态下载源仍在发行验收范围内。
+
 ## 问题与复验记录
 
 | 编号 | 问题与证据 | 处理结果与待验项 |
@@ -62,7 +64,7 @@
   - Pi 端到端连续场景（配置启用为唯一 `active` → 真实编码对话自动采集 1 条问答/6 条工具轨迹 → 自动提炼 2 条关联记忆 → 实窗打开来源会话）；
   - I-17 静默登录启动（用户人工冷重启 UTM 确认主窗口保持隐藏、后台服务正常启动、托盘与 Dock 唤窗正常）。
 - **尚未闭环 / 保持诚实留白项**：
-  - 旧库完整升级场景（I-05）；
+  - I-05 的旧库完整升级为历史失败，保留原库与回执；
   - UTM 客体默认 DNS 长期解析异常（I-06）；
   - 纯问答中细粒度约束的跨会话召回保真（I-15）。早期测试库的 `CogneeSystemError` 根因未确认；
   - 独立 DMG 经浏览器下载触发 macOS Quarantine / Gatekeeper 实窗放行，以及其余 3 个首发宿主（Codex、Antigravity、TraeX）在独立 DMG 下的同轮实机验收。
@@ -71,7 +73,6 @@
 
 以下为 `v0.1.0-beta.3` 发布候选的验收标准，UTM 实跑待 Wave 3／发版验收执行。
 
-- **Level 1 · 场景 1，净室首装与已有第三方 Hooks。** 从 `clean-codex-traecn` 和 `dirty-hooks-preexisting` 快照分别运行 `doctor --check-network --json`，先确认 DNS 正常（I-06），从 `install --plan` 取得摘要后执行 `install --apply --plan-digest <PLAN_DIGEST> --wait 45` 并轮询到 `verify --stage setup` 返回 `0`。预览并接入 Codex 与 TRAE CN，检查 TRAE CN 的 `hooks.json` 严格采用 `SessionStart`、`UserPromptSubmit`、`PostToolUse`、`Stop` 四个事件，清除空键并保留第三方配置。真实新会话前，两者的 `verify --stage connection` 均须返回 `11`（原 UTM 验收脚本 `scripts/verify_setup_cli.py`）。
-- **Level 1 · 场景 2，半装中断恢复与就地升级。** 从 `clean-codex-traecn` 快照用 `SIGKILL` 终止安装父 CLI，检查后台 worker 持锁续跑、无孤儿 `uv`，最终通过安装核验。用 `stuck-beta2-upgrade` 快照验证 `beta.2` 就地升级，依次修复旧后台、可安全解锁的 409 和 TRAE CN 旧 Hooks。歧义回执保持待人工核对（退出码 `40`），TRAE CN 配置原子迁移至四事件并清除空键。`verify --stage setup --expect-zero-downloads --expect-runtime-current` 须返回 `0`，确认零重下载与受管运行资源切换。执行 `stop --apply --owner-fingerprint <OWNER_FINGERPRINT>` 后，卸载预览须确认无活动服务锁（原 UTM 验收脚本 `scripts/verify_setup_cli.py`）。
-- **Level 2a · 真实安装介质与空库三步首装（`--level 2a-check`）。** 用浏览器下载候选 DMG，记录真实 Quarantine / Gatekeeper 放行，并在未初始化空库（可配 `--warm-components-from <pool>` APFS 克隆免重复下载，严禁复用 Level 1 已初始化热库）下留证浅、深色 Native 实窗三步首装、重启复用同一 `store_id` 与 `0600` 属主令牌（原 UTM 验收脚本 `scripts/verify_setup_cli.py`）。
+- **Level 1 · CLI 与原生首启回归。** 运行 `sh scripts/go.sh test ./internal/setupcli/... ./internal/bootstrap/...`，核对原生首启、运行配置、宿主接入预览及修复。
+- **Level 2a · 真实安装介质与空库首启。** 从浏览器下载候选 DMG，记录 Quarantine、Gatekeeper 放行与浅深色首启，重启后核对同一库和 `0600` 主体令牌。
 - **Level 2b · 热后台实窗总览与真实宿主会话（`--level 2b-check`）。** 复用 Level 2a（或非发版迭代轮 Level 1 `--keep-isolated`）同版本热后台，分别在 Codex 和 TRAE CN 中运行带工具调用的新会话，留证自动采集、记忆提炼、跨会话记忆召回与 `verify --stage connection` 返回 `0`（TRAE CN 须先用 `⌘Q` 完全退出并重开，再检查全局 Hooks 开关），完成后统一执行 `--teardown-isolated` 停服、还原配置并安全清理。发版时单独核对脱敏实测证据。[首装发版门禁](workflow.md#首装发版门禁)

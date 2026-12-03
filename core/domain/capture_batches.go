@@ -120,7 +120,12 @@ func (s *Store) ClaimNextSessionFlushInDatasetsWithQuantum(ctx context.Context, 
 	return s.claimSessionFlushWhere(ctx, now, quantum, " AND memlane_catalog_identity(sf.dataset_id) IN ("+strings.Join(placeholders, ",")+")", args)
 }
 
+const unresolvedSessionBatchPhases = `('failed','processing','claimed','dispatched','engine_waiting','engine_started','queued','debouncing')`
+
 const extractionActive = `('claimed','dispatched','engine_waiting','engine_started')`
+const batchMaxSliceSQL = `SELECT MAX(x.extract_slice_index) FROM capture_messages x
+ WHERE x.extract_batch_id<>'' AND x.extract_batch_id=`
+
 const extractionWaiting = `('queued','debouncing')`
 const batchStatus = `CASE WHEN extract_result_unknown<>0 THEN 'unknown'
  WHEN extract_work_phase IN ` + extractionActive + ` THEN 'processing'
@@ -310,7 +315,7 @@ func automaticSessionReadyAt(ctx context.Context, tx *sql.Tx, item CaptureInboxI
 			var count int
 			err := tx.QueryRowContext(ctx, `WITH closed_turns AS (`+closedTurnScope+` GROUP BY agent_id,user_id)
 			 SELECT COUNT(*) FROM (SELECT 1 FROM conversation t JOIN closed_turns qa ON `+eligibleToolEvidence+` LIMIT ?)`,
-				batch.ID, item.DatasetID, item.ProjectID, item.SessionID, needed).Scan(&count)
+				batch.ID, item.DatasetID, item.ProjectID, item.SessionID, batch.ID, needed).Scan(&count)
 			if err != nil {
 				return "", "", err
 			}
@@ -428,6 +433,7 @@ const eligibleToolEvidence = `t.record_kind='message' AND t.dataset_id=? AND t.p
 	 AND t.receipt_status='saved' AND COALESCE(t.entry_id,'')<>'' AND t.extract_result_unknown=0
 	 AND (t.extract_work_phase IN ('not_required','failed') OR
 	      t.extract_target='message' AND t.extract_work_phase='queued')
+	 AND (t.extract_batch_id='' OR t.extract_batch_id=?)
 	 AND t.event_at<=qa.last_answer
 	 AND NOT EXISTS(SELECT 1 FROM capture_messages late WHERE late.dataset_id=t.dataset_id
 	  AND late.session_id=t.session_id AND late.agent_id=t.agent_id AND late.user_id=t.user_id
@@ -436,7 +442,7 @@ const eligibleToolEvidence = `t.record_kind='message' AND t.dataset_id=? AND t.p
 	  AND (late.receipt_updated_at,late.message_row_id)<(t.receipt_updated_at,t.message_row_id))`
 
 // pinToolEvidenceTx attaches confirmed tool evidence to the current QA attempt.
-// Cognee only consumes the leading trace prefix through the last final answer.
+// Evidence is limited to the leading trace prefix through the last final answer.
 func pinToolEvidenceTx(ctx context.Context, tx *sql.Tx, job SessionFlushJob, target, now string, sliceIndex int) error {
 	enabled, err := projectToolGraphEnabledTx(ctx, tx, job.ProjectID)
 	if err != nil || !enabled {
@@ -448,7 +454,7 @@ func pinToolEvidenceTx(ctx context.Context, tx *sql.Tx, job SessionFlushJob, tar
 	 extract_request_started_at='',extract_dispatched_at='',extract_checked_at='',extract_engine_waiting_at='',
 	 extract_engine_started_at='',extract_engine_result_at='',extract_engine_run_id='',extract_error='',extract_error_at=''
 	FROM closed_turns qa WHERE `+eligibleToolEvidence,
-		job.ID, job.AttemptID, now, now, target, job.ID, job.AttemptID, job.ReadyAt, sliceIndex, job.DatasetID, job.ProjectID, job.SessionID)
+		job.ID, job.AttemptID, now, now, target, job.ID, job.AttemptID, job.ReadyAt, sliceIndex, job.DatasetID, job.ProjectID, job.SessionID, job.ID)
 }
 
 func loadExtractionEntryIDs(ctx context.Context, tx *sql.Tx, job *SessionFlushJob) error {
@@ -500,8 +506,6 @@ func detachBlockedToolTracesTx(ctx context.Context, tx *sql.Tx, now string, enab
 type flushCandidate struct {
 	Job                SessionFlushJob
 	BatchMaxSliceIndex int
-	MinEventAt         string
-	MinRowID           int64
 	QACount            int
 	QABytes            int
 	EligibleTraceCount int
@@ -515,11 +519,9 @@ type quantumRow struct {
 	UserID       string
 	EventAt      string
 	PayloadBytes int
-	IsDebouncing bool
 }
 
 type quantumTrace struct {
-	RowID        int64
 	AgentID      string
 	UserID       string
 	EventAt      string
@@ -635,46 +637,6 @@ func compareFlushCandidates(a, b flushCandidate, now time.Time, policy SessionFl
 	return strings.Compare(a.Job.ID, b.Job.ID)
 }
 
-func filterSessionFIFO(candidates []flushCandidate) []flushCandidate {
-	type sessionKey struct {
-		datasetID, projectID, sessionID string
-	}
-	bestBySession := make(map[sessionKey]flushCandidate, len(candidates))
-	order := make([]sessionKey, 0, len(candidates))
-	for _, c := range candidates {
-		k := sessionKey{datasetID: c.Job.DatasetID, projectID: c.Job.ProjectID, sessionID: c.Job.SessionID}
-		prev, ok := bestBySession[k]
-		if !ok {
-			bestBySession[k] = c
-			order = append(order, k)
-			continue
-		}
-		if isEarlierSessionBatch(c, prev) {
-			bestBySession[k] = c
-		}
-	}
-	out := make([]flushCandidate, 0, len(order))
-	for _, k := range order {
-		out = append(out, bestBySession[k])
-	}
-	return out
-}
-
-func isEarlierSessionBatch(a, b flushCandidate) bool {
-	aStarted := a.BatchMaxSliceIndex > 0
-	bStarted := b.BatchMaxSliceIndex > 0
-	if aStarted != bStarted {
-		return aStarted
-	}
-	if a.MinEventAt != b.MinEventAt {
-		return a.MinEventAt < b.MinEventAt
-	}
-	if a.MinRowID != b.MinRowID {
-		return a.MinRowID < b.MinRowID
-	}
-	return a.Job.ID < b.Job.ID
-}
-
 func selectBestFlushCandidate(candidates []flushCandidate, now time.Time, policy SessionFlushQuantum) (flushCandidate, bool) {
 	if len(candidates) == 0 {
 		return flushCandidate{}, false
@@ -693,93 +655,106 @@ func selectQuantumRows(rows []quantumRow, traces []quantumTrace, policy SessionF
 		return nil
 	}
 	policy = normalizeSessionFlushQuantum(policy)
-	consumedTrace := make([]bool, len(traces))
 	type ownerKey struct {
 		agentID, userID string
 	}
-	maxQAEventAt := make(map[ownerKey]string)
-	var selected []quantumRow
-	qaCount := 0
-	entryCount := 0
-	totalBytes := 0
-	qaCapped := false
-	for i, r := range rows {
+	// Both trace lists are ordered by event time. Keep a per-owner cursor so
+	// each trace is budgeted once, with the first QA that closes its turn.
+	type turnTrace struct {
+		eventAt string
+		bytes   int
+		bound   *quantumRow
+	}
+	boundByOwner := make(map[ownerKey][]turnTrace)
+	newByOwner := make(map[ownerKey][]turnTrace)
+	for i := range rows {
+		r := &rows[i]
 		if r.Kind == "capture_trace" {
-			// Traces already attached to this batch (e.g. after crash recovery)
-			// that fall within an already-selected QA turn must stay with that turn.
-			if maxEv, ok := maxQAEventAt[ownerKey{agentID: r.AgentID, userID: r.UserID}]; ok && r.EventAt <= maxEv {
+			key := ownerKey{r.AgentID, r.UserID}
+			boundByOwner[key] = append(boundByOwner[key], turnTrace{r.EventAt, r.PayloadBytes, r})
+		}
+	}
+	for _, tr := range traces {
+		key := ownerKey{tr.AgentID, tr.UserID}
+		newByOwner[key] = append(newByOwner[key], turnTrace{tr.EventAt, tr.PayloadBytes, nil})
+	}
+	var selected []quantumRow
+	qaCount, entryCount, totalBytes := 0, 0, 0
+	for _, r := range rows {
+		if r.Kind != "capture_qa" {
+			continue
+		}
+		key := ownerKey{r.AgentID, r.UserID}
+		addEntries, addBytes := 1, r.PayloadBytes
+		var attached []quantumRow
+		for _, byOwner := range []map[ownerKey][]turnTrace{boundByOwner, newByOwner} {
+			pending := byOwner[key]
+			for len(pending) > 0 && pending[0].eventAt <= r.EventAt {
+				tr := pending[0]
+				addEntries++
+				addBytes += tr.bytes
+				if tr.bound != nil {
+					attached = append(attached, *tr.bound)
+				}
+				pending = pending[1:]
+			}
+			byOwner[key] = pending
+		}
+		if qaCount > 0 && (qaCount+1 > policy.MaxQAs || entryCount+addEntries > policy.MaxEntries || totalBytes+addBytes > policy.MaxBytes) {
+			return selected
+		}
+		selected = append(selected, r)
+		selected = append(selected, attached...)
+		qaCount++
+		entryCount += addEntries
+		totalBytes += addBytes
+	}
+	if qaCount > 0 {
+		// Once all QAs fit, use remaining capacity for unmatched bound traces.
+		selectedIDs := make(map[int64]bool, len(selected))
+		for _, r := range selected {
+			selectedIDs[r.RowID] = true
+		}
+		for _, r := range rows {
+			if r.Kind != "capture_trace" || selectedIDs[r.RowID] {
+				continue
+			}
+			if entryCount+1 <= policy.MaxEntries && totalBytes+r.PayloadBytes <= policy.MaxBytes {
 				selected = append(selected, r)
 				entryCount++
 				totalBytes += r.PayloadBytes
-				continue
 			}
 		}
-		if qaCapped && r.Kind == "capture_qa" {
-			continue
-		}
-		addQA := 0
-		if r.Kind == "capture_qa" {
-			addQA = 1
-		}
-		addEntries := 1
-		addBytes := r.PayloadBytes
-		var newlyMatched []int
-		if r.Kind == "capture_qa" && len(traces) > 0 {
-			for ti, tr := range traces {
-				if consumedTrace[ti] {
-					continue
-				}
-				if tr.AgentID == r.AgentID && tr.UserID == r.UserID && tr.EventAt <= r.EventAt {
-					newlyMatched = append(newlyMatched, ti)
-					addEntries++
-					addBytes += tr.PayloadBytes
-				}
-			}
-		}
-		if i > 0 {
-			if qaCount+addQA > policy.MaxQAs || entryCount+addEntries > policy.MaxEntries || totalBytes+addBytes > policy.MaxBytes {
-				if r.Kind == "capture_qa" {
-					// Stop adding more QA turns, but continue scanning trailing
-					// batch-attached traces belonging to already-selected turns.
-					qaCapped = true
-					continue
-				}
-				break
-			}
+		return selected
+	}
+	// Legacy or partially reconciled batches can have only evidence left.
+	for _, r := range rows {
+		if len(selected) > 0 && (len(selected)+1 > policy.MaxEntries || totalBytes+r.PayloadBytes > policy.MaxBytes) {
+			break
 		}
 		selected = append(selected, r)
-		qaCount += addQA
-		entryCount += addEntries
-		totalBytes += addBytes
-		if r.Kind == "capture_qa" {
-			k := ownerKey{agentID: r.AgentID, userID: r.UserID}
-			if r.EventAt > maxQAEventAt[k] {
-				maxQAEventAt[k] = r.EventAt
-			}
-		}
-		for _, ti := range newlyMatched {
-			consumedTrace[ti] = true
-		}
+		totalBytes += r.PayloadBytes
 	}
 	return selected
 }
 
-func loadCandidateEligibleTracesTx(ctx context.Context, tx *sql.Tx, c flushCandidate) ([]quantumTrace, error) {
-	return queryList(ctx, tx, func(row scanner) (quantumTrace, error) {
-		var tr quantumTrace
-		err := row.Scan(&tr.RowID, &tr.AgentID, &tr.UserID, &tr.EventAt, &tr.PayloadBytes)
-		return tr, err
-	}, `WITH closed_turns AS (
+const candidateEligibleTraces = `WITH closed_turns AS (
 	  SELECT agent_id,user_id,MAX(event_at) AS last_answer FROM capture_work_messages
-	  WHERE extract_batch_id=? AND extract_work_phase IN `+extractionWaiting+` AND extract_result_unknown=0
+	  WHERE extract_batch_id=? AND extract_work_phase IN ` + extractionWaiting + ` AND extract_result_unknown=0
 	    AND kind='capture_qa' AND archive_state='available' AND COALESCE(entry_id,'')<>''
 	    AND TRIM(COALESCE(json_extract(payload_json,'$.content.answer'),''))<>''
 	  GROUP BY agent_id,user_id
 	)
-	SELECT t.message_row_id,t.agent_id,t.user_id,t.event_at,LENGTH(t.payload_json)
-	FROM conversation t JOIN closed_turns qa ON `+eligibleToolEvidence+`
-	ORDER BY t.event_at ASC,t.message_row_id ASC`,
-		c.Job.ID, c.Job.DatasetID, c.Job.ProjectID, c.Job.SessionID)
+	SELECT t.agent_id,t.user_id,t.event_at,LENGTH(CAST(t.payload_json AS BLOB)) AS payload_bytes
+	FROM conversation t JOIN closed_turns qa ON ` + eligibleToolEvidence
+
+func loadCandidateEligibleTracesTx(ctx context.Context, tx *sql.Tx, c flushCandidate) ([]quantumTrace, error) {
+	return queryList(ctx, tx, func(row scanner) (quantumTrace, error) {
+		var tr quantumTrace
+		err := row.Scan(&tr.AgentID, &tr.UserID, &tr.EventAt, &tr.PayloadBytes)
+		return tr, err
+	}, candidateEligibleTraces+` ORDER BY t.event_at ASC,t.message_row_id ASC`,
+		c.Job.ID, c.Job.DatasetID, c.Job.ProjectID, c.Job.SessionID, c.Job.ID)
 }
 
 func (s *Store) claimSessionFlushWhere(ctx context.Context, nowTime time.Time, quantum SessionFlushQuantum, extraWhere string, extraArgs []any) (job SessionFlushJob, err error) {
@@ -790,6 +765,8 @@ func (s *Store) claimSessionFlushWhere(ctx context.Context, nowTime time.Time, q
 	now := FormatUTCMicro(nowTime)
 	err = s.WithTx(ctx, func(tx *sql.Tx) error {
 		args := append(append([]any{}, extraArgs...), now)
+		// FIFO is based on the start of the whole batch, including completed
+		// slices. Its ordering must survive retry and crash requeue.
 		for {
 			candidates, err := queryList(ctx, tx, func(row scanner) (flushCandidate, error) {
 				var c flushCandidate
@@ -799,17 +776,28 @@ func (s *Store) claimSessionFlushWhere(ctx context.Context, nowTime time.Time, q
 					&c.Job.LastError, &c.Job.LastErrorAt, &c.Job.Attempts, &rerun, &c.Job.ReadyAt, &c.Job.FirstQueuedAt,
 					&c.Job.PendingQACount, &c.Job.CreatedAt, &c.Job.UpdatedAt, &c.Job.AttemptID,
 					&c.Job.QueuedAt, &c.Job.TriggerReason, &c.Job.SliceIndex, &c.Job.LastProgressAt,
-					&c.BatchMaxSliceIndex, &c.MinEventAt, &c.MinRowID, &c.QACount, &c.QABytes,
+					&c.BatchMaxSliceIndex, &c.QACount, &c.QABytes, &c.EligibleTraceCount, &c.EligibleTraceBytes,
 				)
 				c.Job.RerunRequested = rerun != 0
 				return c, err
-			}, `SELECT sf.*,
-			 COALESCE((SELECT MAX(x.extract_slice_index) FROM capture_messages x WHERE x.extract_batch_id=sf.id),0) AS batch_max_slice_index,
-			 COALESCE((SELECT MIN(x.event_at) FROM capture_work_messages x WHERE x.extract_batch_id=sf.id AND x.extract_work_phase IN `+extractionWaiting+` AND x.extract_result_unknown=0),'') AS min_event_at,
-			 COALESCE((SELECT MIN(x.message_row_id) FROM capture_work_messages x WHERE x.extract_batch_id=sf.id AND x.extract_work_phase IN `+extractionWaiting+` AND x.extract_result_unknown=0),0) AS min_row_id,
-			 COALESCE((SELECT COUNT(*) FROM capture_work_messages x WHERE x.extract_batch_id=sf.id AND x.extract_work_phase IN `+extractionWaiting+` AND x.extract_result_unknown=0 AND x.kind='capture_qa'),0) AS qa_count,
-			 COALESCE((SELECT COALESCE(SUM(LENGTH(x.payload_json)),0) FROM capture_work_messages x WHERE x.extract_batch_id=sf.id AND x.extract_work_phase IN `+extractionWaiting+` AND x.extract_result_unknown=0 AND x.kind='capture_qa'),0) AS qa_bytes
-			 FROM (`+batchRows+`) sf
+			}, `WITH open_batches AS (
+			 SELECT DISTINCT extract_batch_id AS id FROM capture_messages
+			 WHERE extract_batch_id<>'' AND extract_target IN ('session','session_end')
+			  AND extract_work_phase IN `+unresolvedSessionBatchPhases+`
+			 ), batch_summary AS (
+			 SELECT x.extract_batch_id AS id,
+			  COALESCE(MIN(NULLIF(extract_first_queued_at,'')),MIN(created_at)) AS batch_start,
+			  COALESCE(MIN(CASE WHEN kind='capture_qa' THEN message_row_id END),MIN(message_row_id)) AS first_row,
+			  COUNT(*) FILTER (WHERE extract_work_phase IN `+extractionWaiting+` AND extract_result_unknown=0 AND kind='capture_qa') AS qa_count,
+			  COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB))) FILTER (WHERE extract_work_phase IN `+extractionWaiting+` AND extract_result_unknown=0 AND kind='capture_qa'),0) AS qa_bytes,
+			  COUNT(*) FILTER (WHERE extract_work_phase IN `+extractionWaiting+` AND extract_result_unknown=0 AND kind='capture_trace') AS trace_count,
+			  COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB))) FILTER (WHERE extract_work_phase IN `+extractionWaiting+` AND extract_result_unknown=0 AND kind='capture_trace'),0) AS trace_bytes
+			 FROM open_batches b CROSS JOIN capture_messages x
+			 WHERE x.extract_batch_id<>'' AND x.extract_batch_id=b.id
+			 GROUP BY x.extract_batch_id
+			 )
+			 SELECT sf.*, COALESCE((`+batchMaxSliceSQL+`sf.id),0), bs.qa_count, bs.qa_bytes, bs.trace_count, bs.trace_bytes
+			 FROM (`+batchRows+`) sf JOIN batch_summary bs ON bs.id=sf.id
 			 WHERE sf.status='pending'`+extraWhere+` AND (sf.ready_at='' OR sf.ready_at<=?)
 			 AND NOT EXISTS(SELECT 1 FROM tool_graph_jobs WHERE dataset_id=sf.dataset_id AND `+unresolvedToolGraphBatches+`)
 			 AND EXISTS (SELECT 1 FROM registered_projects p WHERE p.id=sf.project_id
@@ -822,27 +810,20 @@ func (s *Store) claimSessionFlushWhere(ctx context.Context, nowTime time.Time, q
 			 AND NOT EXISTS(SELECT 1 FROM capture_messages m WHERE m.dataset_id=sf.dataset_id AND m.session_id=sf.session_id
 			  AND m.extract_result_unknown<>0 AND m.extract_checked_at='' AND m.extract_reminder_ignored_at=''
 			  AND m.extract_target IN ('session','session_end') AND m.extract_work_phase IN `+extractionActive+`)
-			 AND NOT EXISTS(SELECT 1 FROM capture_messages m WHERE m.extract_batch_id=sf.id
+			 AND NOT EXISTS(SELECT 1 FROM capture_messages m WHERE m.extract_batch_id<>'' AND m.extract_batch_id=sf.id
 			  AND (m.extract_work_phase='failed' OR (m.extract_result_unknown<>0 AND m.extract_checked_at='' AND m.extract_reminder_ignored_at='')))
-			 AND NOT EXISTS(SELECT 1 FROM capture_messages m WHERE m.dataset_id=sf.dataset_id AND m.project_id=sf.project_id
-			  AND m.session_id=sf.session_id AND m.extract_batch_id<>'' AND m.extract_batch_id<>sf.id
-			  AND m.extract_target IN ('session','session_end') AND m.extract_work_phase='failed' AND m.extract_result_unknown=0
-			  AND EXISTS(SELECT 1 FROM capture_messages rem WHERE rem.extract_batch_id=m.extract_batch_id
-			   AND rem.extract_work_phase IN `+extractionWaiting+` AND rem.extract_result_unknown=0)
-			  AND (
-			    (m.extract_slice_index>0 AND COALESCE((SELECT MAX(x.extract_slice_index) FROM capture_messages x WHERE x.extract_batch_id=sf.id),0)=0)
-			    OR (m.event_at,m.message_row_id)<(
-			      COALESCE((SELECT MIN(x.event_at) FROM capture_work_messages x WHERE x.extract_batch_id=sf.id AND x.extract_work_phase IN `+extractionWaiting+` AND x.extract_result_unknown=0),''),
-			      COALESCE((SELECT MIN(x.message_row_id) FROM capture_work_messages x WHERE x.extract_batch_id=sf.id AND x.extract_work_phase IN `+extractionWaiting+` AND x.extract_result_unknown=0),0)
-			    )
-			  ))`, args...)
+			 AND NOT EXISTS(SELECT 1 FROM capture_messages m JOIN batch_summary earlier ON earlier.id=m.extract_batch_id
+			  WHERE m.dataset_id=sf.dataset_id AND m.project_id=sf.project_id AND m.session_id=sf.session_id
+			  AND m.extract_batch_id<>'' AND m.extract_batch_id<>sf.id AND m.extract_target IN ('session','session_end')
+			  AND (earlier.batch_start,earlier.first_row)<(bs.batch_start,bs.first_row)
+			  AND m.extract_work_phase IN `+unresolvedSessionBatchPhases+`
+			  AND (m.extract_result_unknown=0 OR (m.extract_checked_at='' AND m.extract_reminder_ignored_at='')))`, args...)
 			if err != nil {
 				return err
 			}
 			if len(candidates) == 0 {
 				return nil
 			}
-			candidates = filterSessionFIFO(candidates)
 			toolGraphCache := make(map[string]bool, len(candidates))
 			for i := range candidates {
 				enabled, ok := toolGraphCache[candidates[i].Job.ProjectID]
@@ -854,14 +835,15 @@ func (s *Store) claimSessionFlushWhere(ctx context.Context, nowTime time.Time, q
 					toolGraphCache[candidates[i].Job.ProjectID] = enabled
 				}
 				if enabled {
-					traces, err := loadCandidateEligibleTracesTx(ctx, tx, candidates[i])
+					c := &candidates[i]
+					var count, bytes int
+					err := tx.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(SUM(payload_bytes),0) FROM (`+candidateEligibleTraces+`)`,
+						c.Job.ID, c.Job.DatasetID, c.Job.ProjectID, c.Job.SessionID, c.Job.ID).Scan(&count, &bytes)
 					if err != nil {
 						return err
 					}
-					candidates[i].EligibleTraceCount = len(traces)
-					for _, tr := range traces {
-						candidates[i].EligibleTraceBytes += tr.PayloadBytes
-					}
+					c.EligibleTraceCount += count
+					c.EligibleTraceBytes += bytes
 				}
 			}
 			candidate, ok := selectBestFlushCandidate(candidates, nowTime, quantum)
@@ -876,11 +858,11 @@ func (s *Store) claimSessionFlushWhere(ctx context.Context, nowTime time.Time, q
 			}
 			waitingRows, err := queryList(ctx, tx, func(row scanner) (quantumRow, error) {
 				var qr quantumRow
-				err := row.Scan(&qr.RowID, &qr.Kind, &qr.AgentID, &qr.UserID, &qr.EventAt, &qr.PayloadBytes, &qr.IsDebouncing)
+				err := row.Scan(&qr.RowID, &qr.Kind, &qr.AgentID, &qr.UserID, &qr.EventAt, &qr.PayloadBytes)
 				return qr, err
-			}, `SELECT message_row_id,kind,agent_id,user_id,event_at,LENGTH(payload_json),extract_work_phase='debouncing'
+			}, `SELECT message_row_id,kind,agent_id,user_id,event_at,LENGTH(CAST(payload_json AS BLOB))
 			 FROM capture_work_messages
-			 WHERE extract_batch_id=? AND extract_work_phase IN `+extractionWaiting+`
+			 WHERE extract_batch_id<>'' AND extract_batch_id=? AND extract_work_phase IN `+extractionWaiting+`
 			 AND extract_result_unknown=0 AND NOT `+blockedToolTrace+`
 			 ORDER BY (kind='capture_qa') DESC,event_at ASC,message_row_id ASC`, candidate.Job.ID, !enabled)
 			if err != nil {

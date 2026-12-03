@@ -35,7 +35,7 @@ Memlane keeps that project knowledge on your own Mac, lets every connected agent
 - **Shared memory across agents** — a convention confirmed in one agent can be recalled by another.
 - **Traceable provenance** — every memory keeps its key points and source date, and links back to the original Q&A and tool calls.
 - **Distill with the agents you already pay for** — reuse the model of a locally signed-in agent (its coding plan or subscription) to distill memories, with no extra API key; direct LLM providers and local Ollama are also supported.
-- **Local-first** — the memory store, vectors, and graph live on your machine; the embedding model (`bge-small-zh-v1.5`) runs fully offline.
+- **Local-first** — the memory store, FTS5 indexes, and knowledge graph live on your machine.
 - **Per-project authorization** — connecting an agent to your Mac does not grant project access; each project is authorized separately, and general memory and user profiles are stored independently.
 - **Native macOS app** — overview, project memory, general memory, user profiles, raw records, knowledge graph, and global `⌘K` search, in both light and dark appearance.
 
@@ -52,7 +52,7 @@ Memlane keeps that project knowledge on your own Mac, lets every connected agent
 
 ## Installation
 
-**Requirements:** Apple Silicon (M1 or later), macOS 26 or later, and about 4–6 GiB of free disk space for first-time setup.
+**Requirements:** Apple Silicon (M1 or later), macOS 26 or later, and at least 2 GiB of free disk space for the installed app.
 
 1. Download the latest `.dmg` from [GitHub Releases](https://github.com/zwhu/memlane/releases) and drag Memlane into Applications.
 2. Beta builds are ad-hoc signed and not yet notarized, so macOS blocks the first launch. Open **System Settings → Privacy & Security** and click **Open Anyway**.
@@ -67,13 +67,13 @@ See the [beta installation guide](docs/product/beta-install-guide.md) (Chinese) 
 
 - **Single Go binary (`cmd/memlane`)** — unifies `app` (native macOS client built with [MyGo](https://github.com/egoist/mygo), reading exclusively over loopback APIs with no local body cache), `daemon` (loopback access gateway, agent model bridge, and process supervisor), `hook` (stateless host event forwarder), `setup` (zero-skill Setup CLI), and `dev` (local dev lifecycle), structured cleanly into business-free `kit/*`, domain/gateway `core/*`, and acyclic UI subpackages `app/*`.
 - **Option C host integration** — core hosts forward events via `memlane hook` (`pi` keeps a thin stateless extension under `engine/agents/pi/`), and long-tail hosts connect via the gateway's native `/mcp` endpoint; project ACLs, the 2-layer `Capture → Memory` pipeline, and recall merging all live in the Go gateway backed by a single-writer private `memlane.sqlite3`.
-- **Embedded native memory engine (`core/engine/native`)** runs inside the daemon and implements the six `MemoryEngine` primitives. It stores memory, vectors, and graph data in `memory.sqlite3`.
+- **Embedded native memory engine (`core/engine/native`)** runs inside the daemon and implements the six `MemoryEngine` primitives. It stores memory, FTS5 indexes, and graph data in `memory.sqlite3`.
 
 See the [architecture overview](docs/architecture/overview.md) and [architecture boundaries](docs/architecture/boundaries.md) (Chinese) for details.
 
 ## Privacy
 
-- Memory content, vectors, and graphs are stored locally. Memlane has no cloud service and uploads nothing to its own servers.
+- Memory content, FTS5 indexes, and graphs are stored locally. Memlane has no cloud service and uploads nothing to its own servers.
 - When distilling memories, relevant conversation content is sent to **the model you choose**: a local agent's model bridge, an LLM provider you configure, or local Ollama.
 - **Check for Updates** contacts GitHub Releases.
 

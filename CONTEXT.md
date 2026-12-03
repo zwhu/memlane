@@ -6,7 +6,7 @@ Memlane 积累项目记忆，并供获准的 Agent 使用。这里约定系统�
 
 ### 一、系统三组件与代码分层（唯一名称）
 
-**记忆引擎（原生 Go 引擎）**：`core/engine/native` 在守护进程内实现 `core/engine` 的 `MemoryEngine` 六组原语。`memory.sqlite3` 持久化文档、分块、FTS5、向量（`modernc.org/sqlite/vec` 的 vec0）、实体、边与冲突。引擎提供 `code_search`（纯 Go 代码索引、静态代码图与 `mode=code` 隔离检索）和 `tool_graph`（独立 `tool_graph_*` 水位与分批补图）能力。治理、项目登记、ACL、采集、目录和操作由 `core/domain` 存入 `memlane.sqlite3`。
+**记忆引擎（原生 Go 引擎）** 由 `core/engine/native` 在守护进程内实现 `MemoryEngine` 六组原语。`memory.sqlite3` 持久化文档、分块、FTS5、实体、边与冲突，工具补图通过独立的 `tool_graph_*` 水位分批处理。治理、项目登记、ACL、采集、目录和回执由 `core/domain` 存入 `memlane.sqlite3`。
 _Avoid_: Cognee 引擎、Cognee 记忆服务（状态列表与服务详情统一称为「记忆引擎（原生 Go 引擎）」）。
 
 **接入网关**：由 Go 单二进制 `cmd/memlane daemon` 承载的本地控制面与宿主入口（`core/gateway`），暴露 `/api/*`（兼容 `/v1/*`）、`/ingest`、`/recall`、`/mcp`，并由单点独占写入的私有 SQLite（`memlane.sqlite3`，`core/domain`）维护项目注册表、主体 ACL、获准采集的会话原文、投递回执、溯源日期、召回打点与目录投影。
@@ -17,9 +17,9 @@ _Avoid_: Agent 整理通道、整理通道、模型通道、补全端点、补�
 
 **单一 Go 二进制与三段分层**：`cmd/memlane` 收口 `app` | `daemon` | `hook` | `mcp` | `setup` | `dev`。三段分别为零业务底座 `kit/*`、领域与应用层 `core/*`（含隔离的原生引擎）和 `app/*`（六个无环页面包及 `app/api`）、最小非 Go 区（`engine/agents/pi/` 无状态 TypeScript 扩展和 `web/official-graph/` 沙箱 JS/TS 图谱，以及 `web/website/` 静态官网）。全仓 `0` 个 `.py` 文件，工程命令由仅用标准库的独立 Go 工具 `tools/devtool/` 与薄 POSIX sh 包装器驱动。产品运行时零 Python、Cognee、uv、venv。
 
-**原生日常库**：新库默认 `~/.memlane/library-native`。其中 `memlane.sqlite3` 为 schema v25 四表治理库，`memory.sqlite3` 为 schema v3 原生记忆库（`PRAGMA user_version=3`），含 15 张物理业务表（含 `graph_vectors`）、FTS5 虚表 `chunks_fts`、`graph_fts` 和按维度创建的 `chunks_vec_<DIMS>`、`graph_vec_<DIMS>` 虚表，支持 `v0 → v3` 与 `v2 → v3` 原子无损迁移。两库均为 `0600`，启用 WAL 与 `journal_size_limit`。历史 Cognee 库只读保护，原生启动拒绝打开。空引擎配置默认 `native`，显式 `cognee` 返回退役错误。
+**原生日常库**默认位于 `~/.memlane/library-native`，包含 Domain v27 四表治理库 `memlane.sqlite3` 与 Native v6 记忆库 `memory.sqlite3`。Domain v26 增加调度诊断字段，v27 增加 `file_read`。Native v4 退役静态代码图谱，v5 索引核验后的来源短语，v6 退役向量检索。两库使用 `0600` 和 WAL，历史 `~/.memlane/library` 与带 Cognee 标记的库只读保护。
 
-**图谱词法召回**：`graph_fts` 是复用 `graph_vectors` 的 FTS5 外部内容虚表。纯 FTS5 模式也能按实体名、别名、摘要和关系文本选种。`SearchModeHybrid` 还能从 FTS5 命中文档通过 `edge_sources` 进入图谱，展开一跳跨文档关系。
+**图谱词法召回**使用 `graph_fts` 从 `graph_lexical` 的实体或关系文本选种。混合检索还可从 FTS5 命中文档经 `edge_sources` 展开一跳，找回其他文档提供的证据。
 
 ### 二、两层记忆内容与「采集 → 提炼」链路
 

@@ -61,28 +61,24 @@ func OpenStore(path string) (*Store, error) {
 			return err
 		}
 		if published {
-			if version == SchemaVersion {
-				var operationsDDL string
-				if err := tx.QueryRowContext(ctx, `SELECT sql FROM sqlite_schema WHERE type='table' AND name='operations'`).Scan(&operationsDDL); err != nil {
-					return err
-				}
-				if strings.Contains(operationsDDL, discoveredWorkspaceStatusCheck) {
-					return nil
-				}
-				if err := migrateDiscoveredWorkspaces(ctx, tx); err != nil {
-					return fmt.Errorf("repair discovered workspace status constraint: %w", err)
-				}
-				return validatePublishedStore(ctx, tx, SchemaVersion)
-			}
 			if version < 24 {
 				if err := migrateArchiveSessions(ctx, tx); err != nil {
 					return fmt.Errorf("migrate archive sessions: %w", err)
 				}
 			}
-			if version < 25 {
+			var operationsDDL string
+			if err := tx.QueryRowContext(ctx, `SELECT sql FROM sqlite_schema WHERE type='table' AND name='operations'`).Scan(&operationsDDL); err != nil {
+				return err
+			}
+			if version < 25 || !strings.Contains(operationsDDL, discoveredWorkspaceStatusCheck) {
 				if err := migrateDiscoveredWorkspaces(ctx, tx); err != nil {
 					return fmt.Errorf("migrate discovered workspaces: %w", err)
 				}
+			} else if version == SchemaVersion {
+				return nil
+			}
+			if version == SchemaVersion {
+				return validatePublishedStore(ctx, tx, SchemaVersion)
 			}
 			if version < 26 {
 				if err := migrateSessionSchedulerColumns(ctx, tx); err != nil {

@@ -7,7 +7,7 @@ Memlane 是面向程序员的 macOS 记忆客户端，采用 **纯 Go 单二进�
 | 目录 | 语言 | 核心职责 |
 | --- | --- | --- |
 | `app/` | Go | MyGo 原生桌面端（`1200×820`）。根包负责窗口装配、托盘与跨页交互；子包拆为 6 个无环页面域（`shell`/`overview`/`reading`/`search`/`graph`/`settings`）及统一网关客户端 `api/`，不落盘缓存正文副本。 |
-| `core/` | Go | Memlane 业务核心。`domain/` 管单点私有 SQLite（`memlane.sqlite3`）、项目注册与主体 ACL；`gateway/` 管 `/api/*`（兼容 `/v1/*`）、`/ingest`、`/recall`、`/mcp`、Agent 模型代理与异步提炼；另含引擎无关接口 `engine/`及内嵌实现 `core/engine/native`（`memory.sqlite3`，SQLite WAL、FTS5、`modernc.org/sqlite/vec`）、`hooks/`、`profiles/`、`setup/`。 |
+| `core/` | Go | Memlane 业务核心。`domain/` 管单点私有 SQLite（`memlane.sqlite3`）、项目注册与主体 ACL；`gateway/` 管 `/api/*`（兼容 `/v1/*`）、`/ingest`、`/recall`、`/mcp`、Agent 模型代理与异步提炼；另含引擎无关接口 `engine/`及内嵌实现 `core/engine/native`（`memory.sqlite3`，SQLite WAL、FTS5，运行期零向量 RAG；仅 `core/engine/native/migration_v6.go` 单点保留 `_ "modernc.org/sqlite/vec"`，用于安全卸载历史 `vec0` 虚表）、`hooks/`、`profiles/`、`setup/`。 |
 | `kit/` | Go | 零业务通用底座。`agents/` 管宿主发现、三级冲突检测与 CLI 模型代理（`bridge/`），`aiinstaller/` 管本地资源校验、代理适配与诊断，`daemon/` 管单实例锁与进程组守护，`ui/` 管原生组件、双外观令牌与动效原语。 |
 | `internal/` | Go | Memlane 运行编排。`bootstrap/` 管首装与首次启动，`setupcli/` 串联安装/修复流程，另含控制面客户端与守护适配。 |
 | `cmd/memlane/` | Go | 单一多模式二进制入口，分发 `app`、`daemon`、`hook`、`mcp`、`setup`、`dev` 六种模式。 |

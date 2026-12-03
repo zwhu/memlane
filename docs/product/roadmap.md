@@ -6,39 +6,29 @@
 
 ## 业务数据库
 
-- [x] 2026-11-30 日常库已从 36 张物理表收敛到 **四张**。库版本为 v23，旧数据、权限与模型回执已对账，真实 Pi 采集、提炼、召回及重启读回通过。[分批记录与读写成本](../engineering/database-consolidation-todo.md)
+- [x] 日常库在 v23 收敛为四张物理表，当前 Domain Schema 为 **v27**。v26 增加四个调度诊断字段，v27 增加会话文件读取索引。 [收敛与验收记录](../engineering/database-consolidation-todo.md) · [当前 DDL](../engineering/database-four-table-design.sql)
 
-- [x] **日常库已迁入 `~/.memlane/library`。** 开发与桌面配置共用原库，旧路径仍可读。已验证旧正文、历史问答、项目权限、真实 Pi 新写入、重启读回及跨会话召回。[迁移与回滚](../engineering/database-location-todo.md)
+- [x] 原生新库默认 `~/.memlane/library-native`，开发与桌面按运行配置共用同一库。历史 `~/.memlane/library` 只读保护。 [迁移与回滚](../engineering/database-location-todo.md)
 
 ## 原生记忆引擎
 
-- [x] **纯 Go 原生引擎已完成去 Cognee 能力对齐。** 已实现 CodeSearch 与 ToolGraph，Schema v3 提供图向量索引和 `graph_fts`。召回支持多词扩召回和主查询加权 RRF 融合。[代码索引](../../core/engine/native/code_index.go) · [工具图谱](../../core/engine/native/tool_graph.go) · [图向量与全文索引](../../core/engine/native/graph_vec.go) · [搜索](../../core/engine/native/search.go) · [召回融合](../../core/gateway/recall/recall.go)
+- [x] **Native Schema v6**。v4 退役静态代码图谱，v5 将核验过的来源短语纳入 FTS5，v6 退役向量检索和 `graph_vec`，保留词法检索、普通知识图谱与工具补图。 [v4](../../core/engine/native/migration_v4.go) · [v5](../../core/engine/native/migration_v5.go) · [v6](../../core/engine/native/migration_v6.go)
 
 ### 本期检索精简待办（2026-12-03）
 
-本期按快慢查询重构。验收时，先更新一条有来源的提炼记忆，确认快查给出新结论，再遗忘这条记忆，确认它退出快查。每一步都应能通过慢查找回原始记录。[快慢查询设计](../architecture/mcp.md#本次重构的快慢查询设计)
-
-- [ ] **提炼时为每条记忆索引来源原话，改善 Hook 首轮召回（2026-12-03）。** 在现有会话提炼调用中，从该条结论引用的用户描述、助手回复、工具输出或报错中摘取少量有辨识度的原文短语，保留来源条目 ID 和角色。写入前按条目和角色核对原文，核对通过的短语用于 FTS5 检索，召回时展示记忆结论。允许只从助手或工具取词，保留原文对诊断的确定程度。中英文互译和跨语言扩词留待以后考虑。用真实首问对照有无来源短语时，前 5 条覆盖有用线索的首问比例、无关记忆注入率，并保留前三条的指标以观察排序变化。[提炼输入](../../core/engine/native/turns.go) · [来源与记忆写入](../../core/engine/native/extract.go)
-
-- [ ] **缩小普通会话 Hook 的自动召回范围。** 已确定每次最多注入 **5 条**有权读取的相关提炼记忆。命中不足 5 条就按实际条数注入，没有相关记忆就留空。26 个真实首问的来源关键词对照中，上限 3、5、8 条分别让 14、16、17 个首问取得有用线索。验收覆盖零命中、不足 5 条、超过 5 条，以及与项目无关的首问。图谱和出处由 Agent 按需通过 MCP 追查。普通 Hook 的触发频率待定，暂不设计会话中途的话题转向检测。后续轮次继续采集。[Hook 与 MCP 的当前职责](../architecture/mcp.md#会话检索与上下文注入)
-  - **压缩恢复后重复注入原始问答。** 12 月 3 日 15:35，Codex 恢复会话时，三轮旧问答同时出现在搜索结果和附加的近期历史里。紧接着提交新消息，搜索命中为零，Hook 仍再次附上这三轮问答。后续优化时，连续检查恢复会话和提交新消息两次实际送给 Codex 的内容，并核对活动列表把原始问答命中显示为「3 条记忆」的问题。[恢复入口](../../core/hooks/adapter.go) · [近期历史的拼接](../../core/gateway/hooks.go) · [活动文案](../../app/overview/activity_view.go)
-- [ ] **本期移除向量 RAG 的查询路径。** 暂按取消文本片段的 embedding 相似度召回拆项，盘点桌面搜索、Hook 与 MCP 的调用，让同一批关键词查询可仅靠 FTS5 返回记忆或已索引问答。按保留普通知识图谱的方向规划，验收关闭向量时 FTS5 仍能沿已有关系找回其他来源。[原生查询](../../core/engine/native/search.go) · [桌面搜索](../../app/client_search.go)
-- [ ] **清理向量 RAG 的写入和配置依赖。** 盘点片段向量的生成、回填、持久化和模型配置，区分知识图谱共用项与文本检索专用项。根据最终范围迁移已有索引，核对记忆正文、原始会话和来源引用可读。[片段向量](../../core/engine/native/vec.go) · [图向量与全文索引](../../core/engine/native/graph_vec.go)
-- [ ] **移除静态代码图谱的产品入口。** 退役项目设置、图谱页中的代码选项、代码索引任务和 MCP 的 `mode=code`，同步更新引擎能力声明。[桌面图谱](../../app/graph/view.go) · [代码索引入口](../../core/gateway/code_activity.go) · [MCP 工具定义](../../core/gateway/mcp/tools.go)
-- [ ] **迁移静态代码图谱的派生数据。** 识别已有代码数据集、文件与符号索引、静态关系和项目绑定，按来源退役，核对普通知识、会话及工具记录的可读性。[原生代码索引](../../core/engine/native/code_index.go)
-- [ ] **支持按文件路径追查读取记录。** 对已获准归档、能从工具参数识别文件的成功读取，关联项目、仓库相对路径、会话和原始工具记录。在允许读取的范围内，既能列出「这次会话读过哪些文档」，也能查到「哪些会话读过这个文件」并打开对应记录。验收覆盖同一文件被两个会话读取、两次都未提炼出记忆的情况。候选实现是归档时维护 SQLite 路径索引。[归档单条读取](../../core/gateway/raw_archive.go)
-
-- [ ] **为 MCP 主动检索配套 skill。** 工具描述说明何时值得查。Skill 指导 Agent 在当前项目和权限内使用 `recall`。追问历史决定时，用命中记录里的专有名词改词，找回支持结论的原话。追问组件依赖时，用 `mode=graph` 查关系，核对返回的来源。用这两类问题验收。[当前 MCP 能力](../architecture/mcp.md#会话检索与上下文注入)
-
-**待决的设计问题**
-
-- **MCP 怎样带 Agent 追到原文？** 当前可以搜已索引问答。候选方案是先返回命中片段和来源 ID，再在同一授权范围按需读取原消息或前后几轮。按归档 ID 回读的接口与返回范围待定。
-- **工具输出的正文搜到什么范围？** 已明确需要能按文件路径找会话。是否另建报错全文索引、是否覆盖成功读取的长正文，以及只在业务库归档的问答如何纳入全文检索，待定。
-- **哪些结论值得入图？** 建议沿用现有后台会话批次。若本批来源足以支持一项可复用关系，就随结论写入；孤立结论只存记忆。「计划移除」和「已验证移除」分别表达。是否调整目前鼓励部分类型尽量产出关系的提炼提示词，以及是否保留图向量，待定。[当前提炼与换版机制](../architecture/memory-extraction-pipeline.md#原生引擎的会话提炼)
+- [x] 提炼时核验来源原话，按条目 ID 与角色匹配后写入 FTS5，召回展示记忆结论。 [来源短语回归](../../core/engine/native/source_phrases_test.go)
+- [x] 普通 Hook 自动召回最多 5 条有权读取的相关提炼记忆，零命中留空。 [普通 Hook 回归](../../core/gateway/recall_1b_2b_test.go)
+  - [x] 压缩恢复独立组装近期问答并去重，随后普通召回零命中时留空。 [连续回归](../../core/gateway/recall_1b_2b_test.go)
+- [x] 移除向量相似度查询，由 FTS5 与普通知识图谱提供直接命中及一跳来源扩展。 [原生检索](../../core/engine/native/search.go) · [图谱召回回归](../../core/engine/native/graph_recall_regression_test.go)
+- [x] 移除向量生成、回填、持久化及运行配置，原生 v6 卸载历史派生向量数据。 [v6 迁移](../../core/engine/native/migration_v6.go)
+- [x] 退役静态代码图谱设置、任务、图谱入口及 `mode=code`。 [桌面图谱](../../app/graph/view.go) · [MCP 工具定义](../../core/gateway/mcp/tools.go)
+- [x] 迁移历史静态代码图谱派生数据与项目绑定，保留普通知识与会话。 [原生 v4 迁移回归](../../core/engine/native/migration_v4_test.go)
+- [x] 为已获准归档的成功文件读取维护双向路径索引，按会话查文件或按路径查会话，使用归档 ID 回读。 [索引](../../core/domain/file_read_index.go) · [MCP 回归](../../core/gateway/mcp/archive_tools_test.go)
+- [x] 受管 `memlane-recall` Skill 指导 Agent 改词、追查组件依赖及通过 `read_archive` 核对原话。 [Skill](../../engine/skills/memlane-recall/SKILL.md)
 
 ## P1 · 近期缺陷与体验
 
-- [ ] **重新梳理受管 Hooks 的二进制与密钥存放位置（2026-12-03）。** 当前受管 Hook 命令直接指向具体库缓存下的二进制（`<store_root>/cache/dev-bin/Memlane.app/Contents/MacOS/Memlane`）并把库内密钥路径（`--key-file <store_root>/agent-keys/...`）硬编码进宿主 `hooks.json`；一旦换库、开发态/正式包切换或缓存路径变化，命令字符串就会漂移，导致 Codex 等宿主频繁触发「Modified since last trusted - review required」重复信任，且运行二进制混在库 `cache/` 下语义不清。需重新设计稳定且与具体存储库解耦的 Hook 入口与密钥解析位置（区分开发态与正式安装态），减少升级/换库导致的命令漂移与重复信任，并同步评估宿主 `/hooks` 列表中的可读性（如 `Unnamed hook` 命名支持）。[Hook 安装](../../core/hooks/install_hooks.go) · [命令分类](../../kit/agents/hook_commands.go) · [连接诊断](../../core/gateway/agents.go)
+- [x] **受管 Hook 入口与库路径解耦。** 正式安装使用稳定可执行文件，开发态使用用户状态目录下的稳定入口。命令只携带宿主、事件和必要的 profile。执行时由用户级 `hook-binding.json` 解析 Loopback 网关与当前库内的 Agent 密钥。 [命令生成](../../core/hooks/install_hooks.go) · [稳定可执行文件](../../core/hooks/synced_binary.go) · [绑定回归](../../core/hooks/binding_test.go)
 - [x] **让 Hook 诊断只统计 Memlane 的命令。** 安装、卸载、设置页、信任诊断和安装前扫描共用逐条命令分类。回归覆盖混合组、旧版修复提示和卸载后只剩用户命令的场景。[命令分类](../../kit/agents/hook_commands.go) · [设置页回归](../../core/gateway/agents_hook_trust_test.go) · [信任回归](../../kit/agents/hook_trust_test.go) · [冲突回归](../../kit/agents/conflicts_test.go) · [安装卸载回归](../../core/hooks/install_test.go)
 - [x] **项目记忆页首次进入已修复。** 筛选栏保持固定，首批列表只入场一次，已选正文可先于召回统计显示；热返回后项目已空会撤下旧正文。已在 macOS 浅、深色原生窗口验收。[动效契约](../design/motion-implementation.md) · [入口回归](../../app/project_memory_entry_test.go)
 
@@ -47,17 +37,17 @@
 - [ ] **关闭自动采集后的真实长会话。** 开关修复已通过隔离 HTTP 验收（`39cac4c3`）。在 Codex、TRAE CN 长会话里关闭、重启、重开，按回执核对在途记录，确认关闭期间的问答与工具记录均未被补采。
 - [ ] **首装向导实窗。** 向导已完成重设计和浅、深色渲染检查。在 macOS 原生 `1200×820` 窗口逐屏核对浅色、深色与「减少动态效果」。[设计与交互规范](../design/visual-standards-v4-20261120.md#77-首次启动向导2026-11-25-专注式向导重设计)
 - **宿主与图谱样本。** 在有登录态的 Antigravity 原生提炼会话中核对压缩通知及实际发给模型的工具列表。图谱仍缺真实空图样本；聚合概念节点没有单篇来源，已按此行为覆盖回归。[桥接复盘](../engineering/defect-postmortems.md#2026-11-30-提炼队列把上下文压缩和命令请求报成同一种失败) · [图谱来源回归](../../app/graph/graph_test.go)
-- **Beta 安装与升级**由[安装问题清单](../engineering/beta-install-issues.md#验收边界)跟踪。原旧库升级 I-05 已在第四轮失败后暂停，保留原库与回执，等待用户决定方向。
+- **Beta 安装与升级**由[安装问题清单](../engineering/beta-install-issues.md#验收边界)跟踪。旧库 I-05 的四轮失败作为历史记录保留，原库与回执继续保护。
 
 ---
 
 ## P2 · 性能与体积优化
 
-- [ ] **评审会话提炼的调度算法（2026-11-30）**。用同一项目的长、短会话对照触发时机、批次大小与领取顺序。以 Pi 两条问答排队 20 分 18 秒、实际执行约 41 秒的案例为基线，分别记录短会话等待时间、长批次占用时间及两批全部完成的时间，再决定调度规则。
+- [x] **会话提炼防饿死调度。** 同会话批次按 FIFO 处理，单次领取按完整轮次限量，同数据集其他会话可在切片之间运行。调度按大小分档，并对等候过久的首片和续片提权。隔离基准使用真实 Go 调度和 SQLite 领取与结项，以每窗 41 秒继承历史案例的模型用时。候选 A/B 各连续运行 3 次，结果一致。同步就绪场景的模型基线 → 候选为 `S_wait` 343 → 0 秒、`L_max_hold` 328 → 82 秒、`both_done` 384 → 369 秒。中途到达场景为 825 → 72 秒、820 → 82 秒、876 → 861 秒。这些数字是调度模拟口径，实际模型和磁盘耗时另计。 [基准](../../core/gateway/inbox_scheduler_benchmark_test.go) · [调度规则](../architecture/memory-extraction-pipeline.md)
 - ~~评估 Agent 快速模型提炼的实际收益，包括整批耗时、短会话等待、失败重试和关键经验召回。~~ 暂缓，现阶段这项评估作用有限。[模型选择与启用契约](../architecture/agent-effective-model-contract-20261118.md)
-- [ ] **首次安装依赖瘦身**：按 [安装依赖瘦身调研](../research/install-dependency-slimming-20261125.md) 推进零侵入分级瘦身，压缩首次安装下载量与运行库解压体积。
+
 - [ ] **复测原生冷启动与大项目首屏。** 启动时阻塞显示和首屏前预热已调整。复测从启动到可见首帧、从选择大项目到首批内容可读的时间，按当前耗时决定后续优化。[首屏测量口径](../research/native-first-screen-performance-20261122.md) · [启动调度回归](../../app/cold_start_scheduling_test.go)
-- [ ] **定时 Loop 架构巡检（2026-11-25）**：见 [架构守护、Python 扩张冻结与定时架构巡检规划](../engineering/architecture-governance-and-py-freeze.md)——`diff_guard.py`（`DG001–DG006`）、`arch_guard_test.go`、`ML023` 与原 `internal/simpledesktop/` 旧回退及 `ML019` 清理已在 Wave 0–4 全部落地，后续按需设计定时 Loop 巡检架构漂移与僵尸 lint 规则。
+- [ ] **定时架构巡检。** 现有守卫包括 [diff_guard.go](../../tools/devtool/diff_guard.go)（DG002–DG007）、[lint.go](../../tools/devtool/lint.go) 与 [arch_guard_test.go](../../arch_guard_test.go)。后续按需设计定时巡检。
 
 ---
 
@@ -68,7 +58,7 @@
 - [ ] **Apple Developer ID 签名与公证装订**。在浏览器下载的正式包上验证 Gatekeeper 首次打开体验。[安装验收边界](../engineering/beta-install-issues.md#验收边界)
 - [ ] **自维护只读国内静态下载源**。为纯 Go 单二进制正式版发行包和更新清单提供国内只读静态下载源，保留发行包原始字节和固定 SHA256。
 - [ ] **用户确认后在应用内安装更新**。现有设置已支持手动检查和跳到下载页。正式版尚需在确认安装后协调签名校验、停服与运行包替换。[更新机制调研](../research/macos-updater-20261119.md)
-- [ ] **图形化卸载与依赖资源清理**：在早期 CLI 安全卸载能力（原 `scripts/uninstall.py`）基础上补齐 GUI 卸载入口——执行前展示独占/共享/用户原有资源清单与预计释放空间，允许保留记忆库与配置，按所有权备份清理宿主接入项并严禁删除运行中或其他应用仍引用的资源（防复发规则见 [运行包误清理复盘](../engineering/runtime-package-cleanup-incident-20261111.md)）。
+- [ ] **图形化卸载与依赖资源清理**：在CLI 安全卸载能力（`cmd/memlane setup uninstall`）基础上补齐 GUI 卸载入口——执行前展示独占/共享/用户原有资源清单与预计释放空间，允许保留记忆库与配置，按所有权备份清理宿主接入项并严禁删除运行中或其他应用仍引用的资源（防复发规则见 [运行包误清理复盘](../engineering/runtime-package-cleanup-incident-20261111.md)）。
 - [ ] **逐步开放其余编码宿主**：按真机闭环验收进度恢复开放 Claude Code、Cursor 与 OpenCode。
 
 ---

@@ -1,5 +1,7 @@
 # Memlane 用户库位置与迁移
 
+**迁移记录。** 2026-12-01 完成旧路径迁入 `~/.memlane/library`。纯 Go 原生新库默认 `~/.memlane/library-native`，历史 `~/.memlane/library` 与带 Cognee 标记的库只读保护。下文记录当时的路径和操作。
+
 默认用户库为 `~/.memlane/library`。桌面、Agent、网关与 Cognee 共用这个目录。已有安装按运行配置中的绑定启动。四张物理业务表的设计见[业务库结构与迁移记录](database-consolidation-todo.md)。
 
 ## 迁移前的数据库位置

@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -81,6 +82,35 @@ func seedBenchSession(t *testing.T, s *domain.Store, projectID, datasetID, sessi
 	}
 }
 
+// Stamp the store's wall-clock transitions with the simulation clock before the
+// next claim so aging and readiness are independent of the host date and load.
+func enqueueBenchSession(t *testing.T, s *domain.Store, sessionID string, now time.Time) {
+	t.Helper()
+	ctx := t.Context()
+	job, _, err := s.EnqueueSessionFlushJob(ctx, "p1", "ds1", sessionID)
+	if err != nil {
+		t.Fatalf("enqueue %s: %v", sessionID, err)
+	}
+	if _, err := s.DB().ExecContext(ctx, `UPDATE conversation SET extract_queued_at=?
+		WHERE record_kind='message' AND extract_batch_id=? AND extract_work_phase='queued'`,
+		domain.FormatUTCMicro(now), job.ID); err != nil {
+		t.Fatalf("stamp queued time for %s: %v", sessionID, err)
+	}
+}
+
+func completeBenchSlice(t *testing.T, s *domain.Store, job domain.SessionFlushJob, now time.Time) {
+	t.Helper()
+	ctx := t.Context()
+	if err := s.CompleteSessionExtraction(ctx, job, "succeeded", "", "bench-run", job.EntryIDs); err != nil {
+		t.Fatalf("complete %s: %v", job.SessionID, err)
+	}
+	if _, err := s.DB().ExecContext(ctx, `UPDATE conversation SET extract_last_progress_at=?
+		WHERE record_kind='message' AND extract_batch_id=? AND extract_work_phase='queued'`,
+		domain.FormatUTCMicro(now), job.ID); err != nil {
+		t.Fatalf("stamp slice progress for %s: %v", job.SessionID, err)
+	}
+}
+
 // simulatedWindows estimates LLM windows for a claimed slice (8 QAs per window, min 1).
 func simulatedWindows(qaCount int) int {
 	if qaCount <= 0 {
@@ -118,20 +148,19 @@ func TestSessionFlushSchedulerBenchmark(t *testing.T) {
 		}
 		seedBenchSession(t, s, "p1", "ds1", "sess-L", 60, base.Add(-3*time.Hour), 512)
 		seedBenchSession(t, s, "p1", "ds1", "sess-S", 2, base.Add(-20*time.Second), 256)
-		if _, _, err := s.EnqueueSessionFlushJob(ctx, "p1", "ds1", "sess-L"); err != nil {
-			t.Fatalf("Enqueue L: %v", err)
-		}
-		if _, _, err := s.EnqueueSessionFlushJob(ctx, "p1", "ds1", "sess-S"); err != nil {
-			t.Fatalf("Enqueue S: %v", err)
-		}
+		enqueueBenchSession(t, s, "sess-L", base)
+		enqueueBenchSession(t, s, "sess-S", base)
 
 		simNow := base
 		candWaitS := -1
 		candMaxHold := 0
 		for {
 			job, err := s.ClaimNextSessionFlushExcludingDatasetsWithQuantum(ctx, nil, simNow, domain.DefaultSessionFlushQuantum())
-			if err != nil {
+			if errors.Is(err, domain.ErrNotFound) {
 				break
+			}
+			if err != nil {
+				t.Fatalf("claim next slice: %v", err)
 			}
 			durSec := simulatedWindows(job.PendingQACount) * windowSec
 			if job.SessionID == "sess-S" && candWaitS < 0 {
@@ -141,11 +170,12 @@ func TestSessionFlushSchedulerBenchmark(t *testing.T) {
 				candMaxHold = durSec
 			}
 			simNow = simNow.Add(time.Duration(durSec) * time.Second)
-			if err := s.CompleteSessionExtraction(ctx, job, "succeeded", "", "run-a", job.EntryIDs); err != nil {
-				t.Fatalf("Complete A: %v", err)
-			}
+			completeBenchSlice(t, s, job, simNow)
 		}
 		candTotalS := int(simNow.Sub(base).Seconds())
+		if candTotalS != 9*windowSec {
+			t.Fatalf("Scenario A: completed window time=%ds, want %ds", candTotalS, 9*windowSec)
+		}
 		if candWaitS != 0 {
 			t.Fatalf("Scenario A: Candidate S_wait=%ds, want 0s", candWaitS)
 		}
@@ -181,9 +211,7 @@ func TestSessionFlushSchedulerBenchmark(t *testing.T) {
 			t.Fatalf("UpsertProject B: %v", err)
 		}
 		seedBenchSession(t, s, "p1", "ds1", "sess-L", 160, base.Add(-2*time.Hour), 256)
-		if _, _, err := s.EnqueueSessionFlushJob(ctx, "p1", "ds1", "sess-L"); err != nil {
-			t.Fatalf("Enqueue L: %v", err)
-		}
+		enqueueBenchSession(t, s, "sess-L", base)
 
 		// L claims slice 1 at t=0
 		simNow := base
@@ -197,21 +225,20 @@ func TestSessionFlushSchedulerBenchmark(t *testing.T) {
 		// S arrives at t=+10s while L slice 1 is running
 		sArrive := base.Add(10 * time.Second)
 		seedBenchSession(t, s, "p1", "ds1", "sess-S", 2, sArrive.Add(-5*time.Second), 256)
-		if _, _, err := s.EnqueueSessionFlushJob(ctx, "p1", "ds1", "sess-S"); err != nil {
-			t.Fatalf("Enqueue S: %v", err)
-		}
+		enqueueBenchSession(t, s, "sess-S", sArrive)
 
 		// Complete L slice 1
 		simNow = simNow.Add(time.Duration(firstDur) * time.Second)
-		if err := s.CompleteSessionExtraction(ctx, firstJob, "succeeded", "", "run-b-1", firstJob.EntryIDs); err != nil {
-			t.Fatalf("Complete L slice 1: %v", err)
-		}
+		completeBenchSlice(t, s, firstJob, simNow)
 
 		candWaitS := -1
 		for {
 			job, err := s.ClaimNextSessionFlushExcludingDatasetsWithQuantum(ctx, nil, simNow, domain.DefaultSessionFlushQuantum())
-			if err != nil {
+			if errors.Is(err, domain.ErrNotFound) {
 				break
+			}
+			if err != nil {
+				t.Fatalf("claim next slice: %v", err)
 			}
 			durSec := simulatedWindows(job.PendingQACount) * windowSec
 			if job.SessionID == "sess-S" && candWaitS < 0 {
@@ -221,11 +248,12 @@ func TestSessionFlushSchedulerBenchmark(t *testing.T) {
 				candMaxHold = durSec
 			}
 			simNow = simNow.Add(time.Duration(durSec) * time.Second)
-			if err := s.CompleteSessionExtraction(ctx, job, "succeeded", "", "run-b", job.EntryIDs); err != nil {
-				t.Fatalf("Complete B: %v", err)
-			}
+			completeBenchSlice(t, s, job, simNow)
 		}
 		candTotalS := int(simNow.Sub(base).Seconds())
+		if candTotalS != 21*windowSec || candMaxHold > 2*windowSec {
+			t.Fatalf("Scenario B: completed window time=%ds, max hold=%ds", candTotalS, candMaxHold)
+		}
 		if candWaitS < 0 || candWaitS > 2*windowSec {
 			t.Fatalf("Scenario B: Candidate S_wait=%ds, want <= %ds", candWaitS, 2*windowSec)
 		}
@@ -253,9 +281,7 @@ func TestSessionFlushSchedulerBenchmark(t *testing.T) {
 			t.Fatalf("UpsertProject C: %v", err)
 		}
 		seedBenchSession(t, s, "p1", "ds1", "sess-L", 64, base.Add(-1*time.Hour), 256)
-		if _, _, err := s.EnqueueSessionFlushJob(ctx, "p1", "ds1", "sess-L"); err != nil {
-			t.Fatalf("Enqueue L: %v", err)
-		}
+		enqueueBenchSession(t, s, "sess-L", base)
 
 		// L completes slice 1 at t=0..82s
 		simNow := base
@@ -264,10 +290,9 @@ func TestSessionFlushSchedulerBenchmark(t *testing.T) {
 			t.Fatalf("Claim L slice 1: %v", err)
 		}
 		simNow = simNow.Add(time.Duration(simulatedWindows(s1.PendingQACount)*windowSec) * time.Second)
-		if err := s.CompleteSessionExtraction(ctx, s1, "succeeded", "", "run-c-1", s1.EntryIDs); err != nil {
-			t.Fatalf("Complete L slice 1: %v", err)
-		}
+		completeBenchSlice(t, s, s1, simNow)
 		lastLFinish := simNow
+		longCompleted := s1.PendingQACount
 		maxLGap := 0
 
 		// Schedule 12 short sessions arriving every 30s starting from simNow
@@ -285,14 +310,15 @@ func TestSessionFlushSchedulerBenchmark(t *testing.T) {
 			for i := range shorts {
 				if !shorts[i].seeded && !shorts[i].arrived.After(simNow) {
 					seedBenchSession(t, s, "p1", "ds1", shorts[i].id, 2, shorts[i].arrived.Add(-2*time.Second), 256)
-					if _, _, err := s.EnqueueSessionFlushJob(ctx, "p1", "ds1", shorts[i].id); err != nil {
-						t.Fatalf("Enqueue %s: %v", shorts[i].id, err)
-					}
+					enqueueBenchSession(t, s, shorts[i].id, shorts[i].arrived)
 					shorts[i].seeded = true
 				}
 			}
 			job, err := s.ClaimNextSessionFlushExcludingDatasetsWithQuantum(ctx, nil, simNow, domain.DefaultSessionFlushQuantum())
 			if err != nil {
+				if !errors.Is(err, domain.ErrNotFound) {
+					t.Fatalf("claim next slice: %v", err)
+				}
 				// Advance to next unseeded short session if any
 				advanced := false
 				for i := range shorts {
@@ -309,6 +335,7 @@ func TestSessionFlushSchedulerBenchmark(t *testing.T) {
 			}
 			durSec := simulatedWindows(job.PendingQACount) * windowSec
 			if job.SessionID == "sess-L" {
+				longCompleted += job.PendingQACount
 				gap := int(simNow.Sub(lastLFinish).Seconds())
 				if gap > maxLGap {
 					maxLGap = gap
@@ -324,9 +351,13 @@ func TestSessionFlushSchedulerBenchmark(t *testing.T) {
 				}
 				simNow = simNow.Add(time.Duration(durSec) * time.Second)
 			}
-			if err := s.CompleteSessionExtraction(ctx, job, "succeeded", "", "run-c", job.EntryIDs); err != nil {
-				t.Fatalf("Complete C: %v", err)
-			}
+			completeBenchSlice(t, s, job, simNow)
+		}
+		if longCompleted != 64 {
+			t.Fatalf("Scenario C: completed %d of 64 long-session QAs", longCompleted)
+		}
+		if len(shortWaits) != len(shorts) {
+			t.Fatalf("only %d of %d short sessions completed", len(shortWaits), len(shorts))
 		}
 		slices.Sort(shortWaits)
 		p50 := shortWaits[len(shortWaits)/2]

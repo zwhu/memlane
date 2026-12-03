@@ -1,4 +1,4 @@
--- Memlane 业务库四表结构。包含物理表、索引、兼容视图与归档维护触发器。
+-- Memlane 业务库四表结构（SchemaVersion = 27）。包含物理表、索引、兼容视图与归档维护触发器。
 -- 此文件用于在空库复现结构。新建可运行的 Memlane 库请对空路径调用 core/domain.OpenStore，由其写入业务初值并注册 SQLite 函数。
 
 PRAGMA foreign_keys = ON;
@@ -46,7 +46,7 @@ CREATE TABLE catalog (
 
 CREATE TABLE conversation (
  message_row_id INTEGER PRIMARY KEY,
- record_kind TEXT NOT NULL DEFAULT 'message' CHECK(record_kind IN ('message','session','binding','relation','removed_owner','removed_binding','filter','archive_session')),
+ record_kind TEXT NOT NULL DEFAULT 'message' CHECK(record_kind IN ('message','session','binding','relation','removed_owner','removed_binding','filter','archive_session','file_read')),
  id TEXT NOT NULL DEFAULT '', project_id TEXT NOT NULL DEFAULT '', dataset_id TEXT NOT NULL DEFAULT '',
  agent_id TEXT NOT NULL DEFAULT '', session_id TEXT NOT NULL DEFAULT '', message_id TEXT NOT NULL DEFAULT '',
  capture_key TEXT NOT NULL DEFAULT '', user_id TEXT NOT NULL DEFAULT '', payload_sha256 TEXT NOT NULL DEFAULT '',
@@ -122,11 +122,28 @@ CREATE TABLE conversation (
  archive_min_auxiliary_kind TEXT NOT NULL DEFAULT '',
  archive_max_auxiliary_kind TEXT NOT NULL DEFAULT '',
 
+
+ extract_queued_at TEXT NOT NULL DEFAULT '',
+ extract_trigger_reason TEXT NOT NULL DEFAULT '' CHECK(extract_trigger_reason IN ('','debouncing','cooldown_24h','threshold_150','fallback_24h','session_end','manual','retry','legacy')),
+ extract_slice_index INTEGER NOT NULL DEFAULT 0 CHECK(extract_slice_index>=0),
+ extract_last_progress_at TEXT NOT NULL DEFAULT '',
+
+ file_rel_path TEXT NOT NULL DEFAULT '',
+ source_message_row_id INTEGER NOT NULL DEFAULT 0,
+
  filter_owner TEXT GENERATED ALWAYS AS (CASE WHEN record_kind='filter' THEN project_id END) VIRTUAL
     REFERENCES registry(project_identity) ON DELETE CASCADE,
  CHECK(record_kind<>'archive_session' OR
    (archive_state='' AND id='' AND capture_key='' AND payload_json='{}' AND status=''
     AND receipt_status='' AND delivery_purpose='' AND extract_target='')),
+
+ CHECK(record_kind<>'file_read' OR (
+   dataset_id<>'' AND project_id<>'' AND session_id<>''
+   AND file_rel_path<>'' AND source_message_row_id>0
+   AND archive_state='' AND id='' AND capture_key=''
+   AND payload_json='{}' AND status='' AND receipt_status=''
+   AND delivery_purpose='' AND extract_target=''
+ )),
 
  CHECK(record_kind <> 'binding' OR binding_updated_at IS NOT NULL),
  CHECK(record_kind <> 'removed_binding' OR (dataset_id<>'' AND session_id<>'' AND session_key IS NOT NULL AND session_key<>'')),
@@ -253,6 +270,17 @@ CREATE TABLE registry (
  CHECK(defaults_present=0 OR (access IS NOT NULL AND capture IS NOT NULL AND auto_process IS NOT NULL))
 
 );
+
+CREATE UNIQUE INDEX idx_file_read_identity ON conversation(dataset_id,source_message_row_id,file_rel_path)
+ WHERE record_kind='file_read';
+CREATE INDEX idx_file_read_by_path ON conversation(dataset_id,file_rel_path,event_at DESC,session_id)
+ WHERE record_kind='file_read';
+CREATE INDEX idx_file_read_by_session ON conversation(dataset_id,session_id,event_at DESC,file_rel_path)
+ WHERE record_kind='file_read';
+CREATE INDEX idx_file_read_by_message ON conversation(source_message_row_id)
+ WHERE record_kind='file_read';
+CREATE INDEX idx_capture_messages_entry_id ON conversation(entry_id,dataset_id)
+ WHERE record_kind='message' AND entry_id<>'';
 
 CREATE UNIQUE INDEX idx_archive_session_identity ON conversation(dataset_id,agent_id,user_id,session_id)
  WHERE record_kind='archive_session';
@@ -420,7 +448,8 @@ extract_request_started_at,extract_dispatched_at,extract_engine_waiting_at,extra
 session_end_phase,extract_target,legacy_task_aliases,archive_state,archive_manual_requested_at,archive_cleanup_state,
 archive_parent_id,archive_subagent_role,archive_title,archived_at,event_at,delivery_purpose,
 delivery_policy_version,archive_auxiliary_kind,auxiliary_turn_id,auxiliary_stop_hash,auxiliary_answer_hash,auxiliary_question_hash,
-extract_reminder_ignored_at,extract_reminder_ignored_fingerprint FROM conversation WHERE record_kind='message';
+extract_reminder_ignored_at,extract_reminder_ignored_fingerprint,
+extract_queued_at,extract_trigger_reason,extract_slice_index,extract_last_progress_at FROM conversation WHERE record_kind='message';
 
 CREATE VIEW capture_work_messages AS SELECT * FROM capture_messages WHERE NOT (archive_auxiliary_kind<>'' AND (archive_state<>'available' OR
 	(delivery_purpose='archive_only' AND archive_manual_requested_at='')));
@@ -504,7 +533,7 @@ CREATE VIEW registered_projects AS SELECT id, name, dataset_id, dataset_name, co
 		auto_capture, auto_capture_version, auto_capture_updated_at, auto_capture_reason, auto_capture_actor, source, status, desired_revision, operation_id,
 		import_acl, tool_graph_json, applied_json, extra_json FROM registry WHERE record_kind='project' AND trim(id,char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288))<>'';
 
-CREATE VIEW schema_meta AS SELECT 1 AS singleton,25 AS schema_version,
+CREATE VIEW schema_meta AS SELECT 1 AS singleton,27 AS schema_version,
 			schema_created_at AS created_at,schema_updated_at AS updated_at FROM registry WHERE record_kind='global';
 
 CREATE VIEW tool_graph_jobs(scope, operation_id, dataset_id, user_id, status, signature, error_code,
@@ -662,4 +691,20 @@ SELECT operation_id AS workspace_path, op_status AS status, agent_id, reason AS 
        created_at AS first_seen_at, updated_at AS last_seen_at, payload_json
 FROM operations WHERE kind='discovered_workspace';
 
-PRAGMA user_version = 25;
+DROP VIEW IF EXISTS file_read_index;
+CREATE VIEW file_read_index AS
+SELECT
+ project_id,
+ dataset_id,
+ session_id,
+ agent_id,
+ user_id,
+ source_message_row_id AS archive_id,
+ message_id,
+ tool_name,
+ file_rel_path AS rel_path,
+ event_at
+FROM conversation
+WHERE record_kind='file_read';
+
+PRAGMA user_version = 27;

@@ -1,5 +1,7 @@
 # Memlane 业务库四表迁移与验收
 
+**已完成记录（v23 收敛基线）。** 当前 Domain Schema v27 的结构与状态口径见 [四表 DDL](database-four-table-design.sql) 与 [架构边界](../architecture/boundaries.md#database-state-rules)。
+
 **2026-11-30，日常库已从 36 张物理表迁移到四张，schema v23。** 物理表为 `registry`、`catalog`、`conversation` 和 `operations`。21:59 演练后再次停写备份，使用实际提交点完成迁移。首次演练起点为 v11，实际停服起点为 v13。表数只统计 Memlane 自有物理表，Cognee 自主管理知识正文、向量与图。数据库位置另有独立计划。[实际建表 SQL](database-four-table-design.sql) · [数据库位置迁移](database-location-todo.md)
 
 反复发生的采集问题揭示了两种维护成本。把同一份事实写到两个地方，部分成功后就要对账。把不同执行阶段压成一个状态，出错后就难以决定从哪一步恢复。v9 已把旧采集回执、收件项和会话提炼作业归到消息行。此次继续精简整库，同时保留直接查库排障的能力。[历史缺陷与重构讨论](../research/message-capture-status-20261130.md)

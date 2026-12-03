@@ -8,7 +8,7 @@
 | --- | --- |
 | [product.md](product/product.md) | Memlane 产品定位、内容分层与唯一真相、核心页面交互与依赖复用原则（已合并原 `content-model.md`） |
 | [roadmap.md](product/roadmap.md) | 当前开发、待补验收与正式版规划 |
-| [beta-install-guide.md](product/beta-install-guide.md) | `v0.1.0-beta.3` 内测安装、Gatekeeper 放行、零 Skill Setup CLI、首次下载源与安全卸载指南 |
+| [beta-install-guide.md](product/beta-install-guide.md) | 纯 Go 内测包安装、Gatekeeper、首次启动向导及安全卸载 |
 | [THIRD_PARTY_LICENSES.md](../THIRD_PARTY_LICENSES.md) | 第三方开源组件、本地运行依赖与向量模型许可说明 |
 
 ## 2. 系统架构与技术契约 (`architecture/`)
@@ -17,7 +17,7 @@
 | --- | --- |
 | [overview.md](architecture/overview.md) | 现行系统分层、Go 单二进制与内嵌原生引擎的源码映射、五条核心数据流与架构全景图 |
 | [boundaries.md](architecture/boundaries.md) | 现行生效架构边界契约（Go 单二进制收口、内嵌原生引擎与全仓零 `.py`、方案 C `memlane hook` 与三级冲突策略、6 原语 `MemoryEngine`、`kit/*` 跨 App 复用边界与机械门禁） |
-| [mcp.md](architecture/mcp.md) | MCP 在方案 C 架构中的职责定位、`memlane mcp` stdio 桥接与网关 `/mcp` 两段式架构、4 项工具契约（`remember` 快路径/收件箱回退、`remember_status`、`recall` 故障隔离配额、`health`）与安全边界 |
+| [mcp.md](architecture/mcp.md) | Hook 快查、MCP 六项工具、原文回读、文件路径追查与权限边界 |
 | [development.md](architecture/development.md) | 日常开发入口 `cmd/memlane dev`、统一门禁（`devtool.sh check` / `lint` / `diff-guard`）、运行配置与凭据隔离、多 Agent/Provider 调试及国内镜像源手工终端兜底 |
 | [agent-effective-model-contract-20261118.md](architecture/agent-effective-model-contract-20261118.md) | 多 Agent 有效模型读取、Bridge 与 Provider 互斥激活及调用契约 |
 | [Agent 会话采集规则设计](architecture/agent-capture-policy.md) | Codex 标题与摘要在原始会话中的标识、归档和提炼策略，以及其他宿主的接入规则。 |
@@ -46,7 +46,7 @@
 | [macos-updater-20261119.md](research/macos-updater-20261119.md) | macOS 应用更新机制调研与方案建议 |
 | [trae-ide-memory-processing-20261119.md](research/trae-ide-memory-processing-20261119.md) | TRAE IDE 场景下记忆整理模型执行入口调研 |
 | [native-first-screen-performance-20261122.md](research/native-first-screen-performance-20261122.md) | Native 客户端首屏 20× 性能基线拆解、启动并发风暴归因与优化路线研究 |
-| [install-dependency-slimming-20261125.md](research/install-dependency-slimming-20261125.md) | 首次安装 7 项依赖体积实测、171 包导入链路与零侵入分级瘦身研究 |
+| [install-dependency-slimming-20261125.md](research/install-dependency-slimming-20261125.md) | 历史调研，记录 Cognee/Python 时代的安装依赖与体积 |
 | [docker-deployment-architecture-20261125.md](research/docker-deployment-architecture-20261125.md) | 本机/远程 Docker 部署边界选型、安全穿透、数据卷锁语义与分阶段落地路线图 |
 | [消息与采集状态设计图解](research/message-capture-design-20261130.html) · [历史缺陷与现场对账](research/message-capture-status-20261130.md) · [重构讨论记录](research/message-capture-status-20261130.md#discussion-record) | 分层与表关系、字段及 DDL、消息 JSON、入库与恢复时序，以及项目页和托盘计数。相关设计遵循[数据库状态字段准则](architecture/boundaries.md#database-state-rules)。 |
 
@@ -58,7 +58,9 @@
 | [architecture-governance-and-py-freeze.md](engineering/architecture-governance-and-py-freeze.md) | 架构守护硬门禁（`DG002–DG007`、`arch_guard_test.go`、`ML008–ML012` 与 `ML018`）、Wave 0–4 收口状态及定时 Loop 巡检规划 |
 | [管理页核对提炼结果超时](engineering/project-extraction-reconcile-timeout-20261130.md) | 项目级重试的引入与漏验原因、历史提炼回执的判断依据，以及长提炼期间 22 条原记录的日常实窗验收 |
 | [工具补图阻塞采集](engineering/tool-graph-capture-timeout-20261130.md) | 会话锁冲突的引入与漏检原因、日常实例并发验收、7 条超时问答恢复结果，以及取消状态提前完成的待办 |
-| [个人库位置与迁移](engineering/database-location-todo.md) | 新装与既有库位置、开发日常库的搬迁和回滚、旧路径兼容与验收 |
+| [个人库位置与迁移](engineering/database-location-todo.md) | 历史迁移与回滚、原生默认库及旧库保护 |
+| [四表收敛记录](engineering/database-consolidation-todo.md) | v23 收敛分批记录与验收 |
+| [四表 DDL](engineering/database-four-table-design.sql) | Domain v27 表、索引、视图及触发器 |
 | [agent-workflow-efficiency-retrospective-20261125.md](engineering/agent-workflow-efficiency-retrospective-20261125.md) | `v0.1.0-beta.3` 多 Agent 研发、双审与 UTM 验收耗时复盘及提速改进方案 |
 | [beta-install-issues.md](engineering/beta-install-issues.md) | Beta 安装问题、根因、修复与 UTM 复验边界 |
 | [defect-postmortems.md](engineering/defect-postmortems.md) | 近期关键缺陷复盘汇总（登录启动窗、画像文档误入项目队列、Codex 重试通知） |

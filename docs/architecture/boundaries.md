@@ -105,23 +105,23 @@
 1. `Health()`：引擎就绪状态、版本、运行模式、模型摘要、存储路径与能力标记。
 2. `Ingest(scope, kind, idempotency_key, content, source_meta)`：写入原始采集材料（`capture_qa` / `capture_trace` / `document`），返回引擎侧稳定标识与去重结果。
 3. `Extract` 按当前激活的模型配置提炼。 `documents` 接收 `doc_ids`，`sessions` 与 `tool_graph` 接收 `session_ids`，`conflict_review` 以数据集为目标。
-4. `Search(scopes, query, filters, limit)`：语义、关键词或图谱联合召回，返回标准化命中列表与出处引用。
+4. `Search(scopes, query, filters, limit)`：FTS5 词法或图谱联合召回，返回标准化命中列表与出处引用。
 5. `ListItems / GetItem / DeleteItem(scope, item_id)`：原始记录与结构化记忆条目的受授权读取与删除。
 6. `Graph(scope, filter)`：返回引擎无关的标准 `{nodes, edges}` 图谱载荷供 `web/official-graph` 沙箱渲染。
 
 **原生引擎能力**：
 
-- **`code_search=true`**：纯 Go `CodeIndexer` 静态扫描并提取符号，写入代码切片及轻量静态代码图（`CodeFile --defines--> Symbol`，由 `edge_sources` 记录来源）。扫描复用已注册子项目排除与提交前绑定复核。召回遵守 R3-N02 隔离，代码文档、切片及纯代码图实体仅在规范化后的 `mode=code` 下可见，`hybrid`、`graph`、`chunks` 统一排除代码正文与纯代码实体。[代码索引](../../core/engine/native/code_index.go) · [检索](../../core/engine/native/search.go)
+- **检索范围**涵盖 FTS5 记忆和授权知识图谱。原生 v4 退役静态代码结构索引。 [迁移](../../core/engine/native/migration_v4.go) · [检索](../../core/engine/native/search.go)
 - **`tool_graph=true`**：原生实现 `ToolGraphPreviewer`、`ToolGraphBatchEngine` 与 `Extract(tool_graph)`。`raw_entries` 以 `tool_graph_state`、`tool_graph_doc_id`、`tool_graph_op_id` 维护独立于 `distill_state` 的水位。补图保留源 `node_set` 标签并与 `tool_graph` 合并，空图标记为 `skipped`。重启时将未提交的 `staged` 释放回 `pending`。图谱清理按文档溯源回收失去有效来源的边和无边实体。[工具图谱](../../core/engine/native/tool_graph.go) · [引擎恢复](../../core/engine/native/model.go) · [图谱溯源](../../core/engine/native/graph.go)
 
 **存储真相与记忆日期边界**：
 
-- **原生记忆存储**：`core/engine/native` 管理 `memory.sqlite3`（`0600`、WAL 与 `journal_size_limit`），schema v3（`PRAGMA user_version=3`）支持 `v0 → v3` 与 `v2 → v3` 原子无损迁移。15 张物理业务表为 `embedding_spaces`、`datasets`、`project_content_roots`、`documents`、`raw_entries`、`extract_attempts`、`extract_attempt_entries`、`chunks`、`entities`、`entity_aliases`、`edges`、`edge_sources`、`model_handoffs`、`file_scan_runs`、`graph_vectors`，另有 FTS5 虚表 `chunks_fts`、`graph_fts` 和按维度动态创建的 `chunks_vec_<DIMS>`、`graph_vec_<DIMS>`（`modernc.org/sqlite/vec`）。通用记忆与用户画像按来源独立保存。[原生库结构](../../core/engine/native/schema.sql) · [原生库迁移](../../core/engine/native/migration_v2.go)
+- **原生记忆存储。** `memory.sqlite3` 使用 Native Schema v6、`0600`、WAL 与 `journal_size_limit`，包含记忆文档、来源条目、分块、实体、关系和提炼回执，词法索引为 `chunks_fts` 与 `graph_fts`。v5 加入来源短语，v6 卸载历史 vec0 虚表并把图谱索引改为 `graph_lexical`。 [原生 DDL](../../core/engine/native/schema.sql) · [v6 迁移](../../core/engine/native/migration_v6.go)
 - **Memlane 自有治理状态**：Go 网关单点独占读写 `memlane.sqlite3`（`0600`、WAL 与 `journal_size_limit`）。新建原生库默认 `~/.memlane/library-native`。旧 `~/.memlane/library`、`.local/daily/official-store` 及带 `cognee_db`、`cache.db`、`cognee.lancedb`、`cognee_graph_kuzu` 等标记的历史库只读保护，原生启动拒绝打开。
-- **语义图谱索引**由 `graph_vectors` 记录实体和关系的索引文本、分词、内容哈希及编码状态。`graph_fts` 是复用 `graph_vectors` 的 FTS5 外部内容虚表，在同一事务中随图谱索引更新。活跃图向量按数据集与嵌入空间隔离。嵌入空间补算或切换期间，全部活跃分块完成嵌入且每条活跃 `graph_vectors` 记录均有当前空间与内容哈希的回执后，数据集进入 `ready`。经健康服务确认永久拒绝的记录也计入完成，其 `vector_state='embed_failed'` 且 `embed_space_id`、`embed_content_hash` 与当前值一致。首条可写入的向量产生时按需创建 `graph_vec_<DIMS>`。排查缺失向量时，可查询 `graph_vectors.vector_state='embed_failed'` 及其 `vector_error`。图谱与混合检索依次按别名、`graph_fts` 实体或关系文本、可用的图向量距离选种。混合检索（`SearchModeHybrid`）还能用 FTS5 命中文档通过 `edge_sources` 补充种子，做一跳跨文档展开，并把支持分块排在直接词法命中之后。纯 FTS5 模式可走两条词法路径，静态代码图跳过这两类图谱索引。
+- **词法图谱索引。** `graph_fts` 索引 `graph_lexical` 的实体及关系文本。混合检索还可从 FTS5 命中文档经 `edge_sources` 做一跳跨文档扩展，支持分块排在直接词法命中之后。 [检索编排](../../core/engine/native/search.go)
   - 受来源约束的事实、冲突及通过边溯源得到的支持分块，均须有符合当前检索过滤条件的有效非代码文档来源。查询带有 `node_sets`、`kind`、`session_id` 等文档过滤条件时，无边独立实体也必须有符合条件的当前有效非代码支撑文档，通过文档的 `graph_entity_ids` 校验。
-  - `PureLegacy` 兼容例外适用于没有代码文档历史的非代码数据集，且查询未附加文档过滤条件。早期未写入 `graph_entity_ids` 的无边历史实体可以作为独立实体出现在实体列表中。事实、冲突和支持分块仍须满足来源要求。[图谱索引实现](../../core/engine/native/graph_vec.go) · [检索编排](../../core/engine/native/search.go)
-- **物理表与版本**。`memlane.sqlite3` schema v25 共四张物理表。`registry` 保存项目、Agent、授权、模型配置和全局设置。`catalog` 保存数据集快照与发布、文档、来源证据和召回计数。`conversation` 保存会话归属、归档消息、每个数据集／Agent／用户／会话的一条归档汇总和过滤记录。`operations` 保存操作、回执、命中明细及未关联工作区发现记录。`discovered_workspace` 记录强制满足 `op_status IS NOT NULL AND op_status IN ('pending','linked','dismissed')`，启动时修补缺少此约束的旧 v25 库，将历史 `NULL` 状态回填为 `'pending'`。SQLite 的 `PRAGMA user_version` 记录库版本，`registry` 全局行保存建库与升级时间。旧名称作为只读视图提供现有字段，模型操作回执按各自的编号和命名空间索引。[可执行表结构](../engineering/database-four-table-design.sql) · [工作区发现迁移](../../core/domain/discovered_workspaces.go) · [迁移与读写成本](../engineering/database-consolidation-todo.md)
+  - `PureLegacy` 兼容例外适用于没有代码文档历史的非代码数据集，且查询未附加文档过滤条件。早期未写入 `graph_entity_ids` 的无边历史实体可以作为独立实体出现在实体列表中。事实、冲突和支持分块仍须满足来源要求。[检索编排](../../core/engine/native/search.go)
+- **物理表与版本**。`memlane.sqlite3` Schema v27 共四张物理表。`registry` 保存项目、Agent、授权、模型配置和全局设置。`catalog` 保存数据集快照与发布、文档、来源证据和召回计数。`conversation` 保存会话归属、归档消息、每个数据集／Agent／用户／会话的一条归档汇总、过滤记录与 v27 文件读取索引。`operations` 保存操作、回执、命中明细及未关联工作区发现记录。`discovered_workspace` 记录强制满足 `op_status IS NOT NULL AND op_status IN ('pending','linked','dismissed')`，启动时修补缺少此约束的旧 v25 库，将历史 `NULL` 状态回填为 `'pending'`。SQLite 的 `PRAGMA user_version` 记录库版本，`registry` 全局行保存建库与升级时间。旧名称作为只读视图提供现有字段，模型操作回执按各自的编号和命名空间索引。[可执行表结构](../engineering/database-four-table-design.sql) · [工作区发现迁移](../../core/domain/discovered_workspaces.go) · [迁移与读写成本](../engineering/database-consolidation-todo.md)
 - **记忆日期口径与同键刷新契约**：目录展示日期优先取 `core/domain`（`memlane.sqlite3`）锁定日期（`system_metadata` 优先于用户可编辑 `external_metadata`，GET 目录纯只读无写副作用），其次取原生 `session_date`，缺失时回退 `createdAt` 对应本地日历日（`createdAt` 单独保留）。对同 `doc_id` 重扫/回填锁定该文档自身最早来源日期；对 `state` / `pitfall` 且带 `state_key` 的同键自动替换，新 `doc_id` 采用本次来源证据日期并同步更新 `catalog` 中的同键来源证据，同时原子迁移旧文档的召回计数，避免「新内容、新出处、旧日期」倒挂。旧读接口分别通过 `keyed_provenance` 和 `recall_doc_counts` 视图取数。其他类型（`convention` / `constraint` / `location` / `change`）自然并存不自动替换。除上述 `state`/`pitfall` 同键自动刷新外，AI 提出的合并、覆盖、删除或跨项目移动，在用户明确确认前不得改变已有有效记忆。
 
 ---
@@ -145,6 +145,9 @@
 | 原文有没有保存，属于谁 | `conversation` 的消息行按 `capture_key` 查消息，按 `id` 查已发给宿主的任务。核对项目、数据集、Agent、原始消息 ID、采集阶段和引擎条目 ID。 |
 | 这条问答是否已经提炼 | 同一行的 `extract_phase` 记录消息本身的提炼阶段。会话可以一次处理多条问答。只有本次认领且有对应引擎证据的成员才能确认成功。 |
 | 为什么还在等待 | 查本次作业的到期时间、批次和尝试标识、最后确认阶段与错误。同一会话中新到的消息可以进入后一批。 |
+| 本批何时开始排队、为何入队 | v26 的 `extract_queued_at` 是实际就绪入队时刻，`extract_trigger_reason` 区分等待、自动阈值、兜底、冷却、会话结束、手工、重试或旧库回填。 |
+| 一次领取属于哪片、上次推进在何时 | v26 的 `extract_slice_index` 标识批内领取片序号（0 为尚未分配），`extract_last_progress_at` 记录前片成功后续片等待的起点。 |
+| 哪条工具记录读过这个文件 | v27 的 `conversation.record_kind='file_read'` 按项目、数据集、会话与仓库相对路径定位。凭 `source_message_row_id` 关联获准归档的工具记录。每条索引保留其原文归属并通过部分索引按路径或会话查询。 |
 | 提炼结果未知的提醒是否已忽略 | 查该尝试的 `extract_reminder_ignored_at`。忽略会解除同一会话后续批次的等待条件，原文、提炼结果和核对时间各自保留。新尝试再次出现未知时重新提醒。 |
 | 为什么已保存的内容还没有出现在列表 | 按 `dataset_id` 查 `catalog` 的 `dataset` 行，读取 `catalog_version`、`publish_phase` 与 `publish_error`。发布失败后只刷新目录。 |
 | 旧记录能证明什么 | v8 的回执、收件项与会话作业升级时归并。只有保存回执的旧记录仍可去重；缺少逐条提炼证据的历史材料保留未知。 |
@@ -156,7 +159,8 @@
 ```sql
 SELECT message_id, capture_phase, entry_id, extract_phase,
        extract_work_phase, extract_batch_id, extract_attempt_id,
-       extract_ready_at, extract_dispatched_at, extract_engine_waiting_at,
+       extract_ready_at, extract_queued_at, extract_trigger_reason,
+       extract_slice_index, extract_last_progress_at, extract_dispatched_at, extract_engine_waiting_at,
        extract_engine_started_at, extract_result_unknown, extract_error,
        extract_checked_at, extract_reminder_ignored_at
 FROM conversation

@@ -14,11 +14,17 @@
 
 **何时进入提炼队列。** 宿主报告会话结束或触发手动同步时，有符合条件的新材料即可排队。自动批次默认累计 150 条已保存问答和可参与的工具记录；低流量会话从本批首条待提炼问答起算 24 小时兜底。自动批次还受同会话上次成功后的 24 小时冷却约束。进入队列与执行完成各自有回执。普通图谱关系随记忆批次提炼，模型通常在同一请求输出结论和关系；对不接受组合格式的模型，引擎支持先提炼结论、再据此抽图。[默认参数](../../cmd/memlane/daemon.go) · [批次调度](../../core/domain/capture_batches.go) · [提炼执行](../../core/engine/native/extract.go)
 
+**如何有界领取。** 同一数据集同一时间运行一个会话切片，4 个收件 Worker 中保留 1 个快采集槽。同一项目、数据集、会话内，等待中、在途或尚未处置的早期失败批次继续阻断后继。候选按大小分三档，小档至多 4 轮、20 条、24 KiB，中档在单片预算内，其余进大档。首片从就绪入队起等满 15 分钟优先，续片从上一片推进起等满 5 分钟优先，老化候选按等待起点排序。
+
+每片默认 16 轮、48 条、48 KiB UTF-8 载荷。把一轮问答及其新绑定和恢复后仍有归属的工具记录一起计入，首个超大轮次可以独占一片。新问答进入新批，旧批续片可继续排空，单片失败后此前已经提交的切片仍可用。 [领取与恢复](../../core/domain/capture_batches.go) · [收件 Worker](../../core/gateway/inbox_worker.go)
+
+**来源短语如何进入 FTS5。** 模型可为结论提交来源条目 ID、角色与原话。写入时先核对该来源属于本窗口和本条结论，再按角色匹配原始文本。只索引核验通过的短语，召回展示记忆结论，主动 MCP 可回读原文。 [来源核验](../../core/engine/native/source_phrases.go) · [回归](../../core/engine/native/source_phrases_test.go)
+
 **记忆如何换版。** 同一数据集、同一记忆类型且具有相同状态键的状态或经验记录，按生效日期选择当前版本；同日新写入的记录胜出。旧文档保留替代指针，旧的可检索片段被撤下。对图谱中同一实体的新旧事实，后台冲突审查可判定旧关系被哪条新关系替代。若同一事项被分配了不同状态键、关系又没有对齐到同一实体，这两条路径都可能漏掉冲突。[记忆换版](../../core/engine/native/extract.go) · [图谱冲突审查](../../core/engine/native/conflicts.go)
 
-**怎样找到关系和证据。** RAG 描述检索材料供模型生成回答的流程，FTS5 和向量相似度都是可用的检索方式。FTS5 按词项匹配，原生查询可用 OR 组合多个词。搜索「刷盘间隔」时，只有「WAL 检查点」的结论可能漏召回。图检索有两个词法入口：直接从 `graph_fts` 命中实体或关系；或在混合检索中从命中文档经 `edge_sources` 找到关系，沿实体展开一跳、取回其他来源。两条词法路径均可在关闭向量时使用。查一个错误码的原话通常只需文本命中；追查某个包依赖哪些组件时，另一份来源记录可能改变答案。[查询编译](../../core/engine/native/fts_query.go) · [图谱检索边界](boundaries.md#4-可替换记忆引擎接口边界memoryengine) · [文档入图回归](../../core/engine/native/graph_recall_regression_test.go)
+**怎样找到关系和证据。** 原生检索使用 FTS5 和已保存的图谱关系。FTS5 按词项匹配，原生查询可用 OR 组合多个词。搜索「刷盘间隔」时，只有「WAL 检查点」的结论可能漏召回。图检索有两个词法入口：直接从 `graph_fts` 命中实体或关系；或在混合检索中从命中文档经 `edge_sources` 找到关系，沿实体展开一跳、取回其他来源。查一个错误码的原话通常只需文本命中；追查某个包依赖哪些组件时，另一份来源记录可能改变答案。[查询编译](../../core/engine/native/fts_query.go) · [图谱检索边界](boundaries.md#4-可替换记忆引擎接口边界memoryengine) · [文档入图回归](../../core/engine/native/graph_recall_regression_test.go)
 
-宿主触发及返回内容见 [Hook 与 MCP](mcp.md#会话检索与上下文注入)。拟调整的索引范围与提炼标准见 [Roadmap](../product/roadmap.md#本期检索精简待办2026-12-03)。
+宿主触发及返回内容见 [Hook 与 MCP](mcp.md#会话检索与上下文注入)。当前索引范围与提炼标准见 [Roadmap](../product/roadmap.md#本期检索精简待办2026-12-03)。
 
 ## 历史对照 · Cognee 1.6.7
 
@@ -69,7 +75,7 @@ flowchart TD
 
 1. **按段落/句子/词元切块**：默认流水线使用 `TextChunker`（底层 `chunk_by_paragraph` → `chunk_by_sentence` → `chunk_by_word`），由 `cognee/infrastructure/llm/utils.py` 中的 `resolve_chunk_size()` 自动计算单块 token 上限：
    $$\text{max\_chunk\_tokens} = \min(\text{embedding\_engine.max\_completion\_tokens},\ \lfloor\text{llm\_token\_ceiling} / 2\rfloor)$$
-2. **当前硬上限为 `512 tokens`**：Memlane 默认本地向量模型固定为 `fastembed` 的 `BAAI/bge-small-zh-v1.5`，在 [first_runtime.go](../../internal/bootstrap/first_runtime.go) 与 `engines/cognee/first_install_store.py` 中显式配置 `EMBEDDING_MAX_COMPLETION_TOKENS=512`，并由 `engines/cognee/runner.py` 兼容旧环境键 `EMBEDDING_MAX_TOKENS`。切块时直接用该向量模型的分词器计数。
+2. **历史抽图块上限为 512 tokens。** 当时使用 `bge-small-zh-v1.5` 的分词器计数。
 3. **逐块独立调 LLM 抽图**：`cognee/tasks/graph/extract_graph_from_data.py` 对每个 `DocumentChunk` 分别发起一次 `extract_content_graph(chunk.text, ...)` 并发 LLM 调用，彼此不拼接跨块上下文；摘要阶段默认 `summary_method="from_extraction"`，直接基于抽出的实体关系组装，不额外调用 LLM。
 
 > **结果**：只要一轮问答或一个攒批窗口超过 **512 tokens**，就会被切分成多个 chunk 分别抽图；只有总长 `<= 512 tokens` 且单次触发完的极短会话，才会作为一整块喂给 LLM。
@@ -92,7 +98,7 @@ flowchart TD
 | 会话提炼 | `InboxWorker` | `SessionExtractBatchSize` | 150 条问答与可提炼工具记录 | [daemon.go](../../cmd/memlane/daemon.go) |
 | 会话提炼 | `InboxWorker` | `SessionExtractFallback` | 首条待提炼问答确认后 24 小时 | [daemon.go](../../cmd/memlane/daemon.go) |
 | 会话提炼 | 会话队列 | `SessionImproveCooldown` | 上次成功后 24 小时，仅约束自动触发 | [capture_batches.go](../../core/domain/capture_batches.go) |
-| 抽图切块上限 | Cognee `cognify()` | `EMBEDDING_MAX_COMPLETION_TOKENS` | `512` tokens (`BAAI/bge-small-zh-v1.5`) | [internal/bootstrap/first_runtime.go](../../internal/bootstrap/first_runtime.go) |
+| 抽图切块上限 | Cognee `cognify()` | 历史固定值 | 512 tokens | 固定版 Cognee |
 | 轨迹候选提炼 | Cognee Stage 4 | `TRACE_WINDOW_SIZE` / `MAX_INPUT_CHARS` / 输出与错误截取 | 400 条 / 120,000 字符 / 各 600 字符 | Cognee `coding_unit_extraction.py` |
 | 经验蒸馏分批 | Cognee Stage 5 | `CURATOR_BLOCKS_PER_BATCH` / QA 截断 / 候选截断 | `6` 块 / `1,200` 字符 / `280` 字符 | Cognee `session_distillation/models.py` |
 | 空闲冲突审查 | `InboxWorker` | `ConflictReviewIdleDelay` / `ConflictReviewInterval` | `2m` / `1h` | [core/gateway/inbox_worker.go](../../core/gateway/inbox_worker.go) |
@@ -174,5 +180,5 @@ flowchart TD
 ### 5.3 后续演进杠杆（备选方向）
 
 - **低侵入参数层（不改上游）**：调大网关 `SessionExtractBatchSize` 或延长 `SessionExtractFallback` 可减少第一层窗口切分，但无法消除 `512 tokens` 第二层切块；若需确保重启后不漏审冲突，可将 `conflictReviews` 脏标持久化到 `memlane.sqlite3`。
-- **向量模型层（根治 512 上限）**：在满足离线体积与本机 CPU 性能预算前提下，评估将默认本地 Embedding 模型升级为支持更长输入窗口（如 `2048` / `8192 tokens`）的模型，可从源头同步抬高 `resolve_chunk_size` 并成倍减少切块抽图碎片与调用次数。
-- **长远引擎层**：若后续引入或自研新的 `MemoryEngine` 实现，建议将「大窗口语义理解/抽图」与「小粒度向量切片索引」解耦，让抽图面向完整问答回合或语义段落，检索面向细粒度片段并回指同一出处。
+
+- **长远引擎层**：当时曾规划引入新的 `MemoryEngine` 实现，建议将「大窗口语义理解/抽图」与「小粒度向量切片索引」解耦，让抽图面向完整问答回合或语义段落，检索面向细粒度片段并回指同一出处。
