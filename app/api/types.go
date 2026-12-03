@@ -270,7 +270,13 @@ type OverviewSnapshot struct {
 type OverviewRecallHit struct {
 	DatasetID  string `json:"dataset_id"`
 	DocumentID string `json:"document_id"`
+	Kind       string `json:"kind,omitempty"`
+	SessionID  string `json:"session_id,omitempty"`
+	MessageID  string `json:"message_id,omitempty"`
+	UserID     string `json:"user_id,omitempty"`
 }
+
+func (h OverviewRecallHit) IsQA() bool { return isRawQARecallHit(h.Kind, h.DocumentID) }
 
 type OverviewRecall struct {
 	AgentName  string              `json:"agent_name"`

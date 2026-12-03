@@ -63,6 +63,7 @@ type detailRow struct {
 	truncated          bool
 	showLoadFull       bool
 	codeSplit          bool
+	recalled           bool
 }
 
 func hasDetailTail(i Item) bool {
@@ -197,6 +198,9 @@ func buildSessionDetailRows(a *App, s *pane, i Item, paged bool) []detailRow {
 	if i.Session != nil && i.Session.IsSubagent && subagentRoleLabel(i.Session) != "btw" {
 		promptRole = "上游消息"
 	}
+	recall := s.RawRecall
+	showRecall := recall != nil && !recall.UnavailableOnly && i.Session != nil && i.ID == recall.SessionID &&
+		(recall.UserID == "" || i.Session.User == "" || i.Session.User == recall.UserID)
 	for _, q := range i.Detail.QAs {
 		qBase := uniqueKey("q:" + q.ID)
 		var qChunks []string
@@ -219,6 +223,7 @@ func buildSessionDetailRows(a *App, s *pane, i Item, paged bool) []detailRow {
 				last:      idx == len(qChunks)-1,
 				truncated: q.QuestionTruncated,
 				messageID: q.ArchiveID,
+				recalled:  showRecall && q.ID != "" && recall.MessageIDs[q.ID],
 			})
 		}
 		aBase := uniqueKey("a:" + q.ID)
@@ -255,6 +260,15 @@ func buildSessionDetailRows(a *App, s *pane, i Item, paged bool) []detailRow {
 
 func (a *App) renderDetailRowList(c *ui.Context, s *pane, i Item, scrollKey string, scroll *ui.ScrollState, rows []detailRow) {
 	listState := projectDetailList(s, scrollKey)
+	if recall := s.RawRecall; recall != nil && recall.RevealMessage && i.Session != nil && i.ID == recall.SessionID {
+		for idx, row := range rows {
+			if row.recalled {
+				listState.ScrollTo(idx, ui.Center)
+				recall.RevealMessage = false
+				break
+			}
+		}
+	}
 	mdOpts := a.v4MarkdownOptions(fsReading)
 	kitui.VirtualizedList(c, "detail-list-"+scrollKey, listState, scroll, len(rows), func(n int) any {
 		return rows[n].key
@@ -306,15 +320,24 @@ func (a *App) renderDetailRow(c *ui.Context, s *pane, i Item, r detailRow, mdOpt
 		if r.last {
 			padBot, bwBot = 11, 1
 		}
+		bg, outline := tok.Fill1, tok.Border
+		if r.recalled {
+			bg, outline = tok.AccentSofter, tok.AccentSoft
+		}
 		ui.Column(c).FillWidth().MaxWidth(readerMaxW).Padding(0, 0, padOut, 0).Children(func() {
-			card := ui.Column(c).FillWidth().Padding(padTop, 16, padBot, 16).Background(tok.Fill1).
-				BorderWidth(bwTop, 1, bwBot, 1).BorderColor(tok.Border).Gap(8)
+			card := ui.Column(c).FillWidth().Padding(padTop, 16, padBot, 16).Background(bg).
+				BorderWidth(bwTop, 1, bwBot, 1).BorderColor(outline).Gap(8)
 			if r.first && r.last {
 				card.Radius(radius)
 			}
 			card.Children(func() {
 				if r.first {
-					ui.Text(c, r.roleLabel).Font(fontUI).FontSize(fsCaption).FontWeight(500).TextColor(tok.Text3)
+					ui.Row(c).Gap(sp2).AlignItems(ui.Center).Children(func() {
+						ui.Text(c, r.roleLabel).Font(fontUI).FontSize(fsCaption).FontWeight(500).TextColor(tok.Text3)
+						if r.recalled {
+							ui.Text(c, "本次召回").Font(fontUI).FontSize(fsCaption).FontWeight(600).TextColor(tok.Accent)
+						}
+					})
 				}
 				markdown.View(c.Key(r.key), r.text, mdOpts)
 				if r.last && r.truncated {

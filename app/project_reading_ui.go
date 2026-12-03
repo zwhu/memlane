@@ -271,6 +271,9 @@ func (a *App) projectReading(c *ui.Context) {
 						ui.Spacer(c)
 						refreshAction(c, "刷新列表", func() { a.load(s) })
 					})
+					if s.RawRecall != nil {
+						a.rawRecallBanner(c, s)
+					}
 					if s.Error != "" {
 						ui.Row(c).FillWidth().Padding(sp1, 0, 0, 0).Gap(sp2).AlignItems(ui.Center).Shrink(0).Children(func() {
 							homeText(c, "读取未完成 · "+s.Error, homeMeta).MaxLines(2)
@@ -299,4 +302,32 @@ func (a *App) projectReading(c *ui.Context) {
 			})
 		})
 	}, func() { a.projectDetail(c, s) })
+}
+
+func (a *App) rawRecallBanner(c *ui.Context, s *pane) {
+	recall := s.RawRecall
+	title := fmt.Sprintf("本次召回 · %d 条原始问答", recall.TotalHits)
+	if recall.UnavailableOnly {
+		title = "本次召回的原始问答已清除或暂不可用"
+	}
+	ui.Column(c.Key("raw-recall-banner")).FillWidth().Shrink(0).Padding(sp2, sp3).
+		Radius(radius).Background(tok.AccentSofter).Gap(sp1).Children(func() {
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
+			ui.Icon(c, v4IconRecall).FontSize(fsBody).TextColor(tok.Accent).Shrink(0)
+			ui.Text(c, title).Font(fontUI).FontSize(fsFootnote).FontWeight(600).TextColor(tok.Accent).MinWidth(0).MaxLines(2)
+			if !recall.UnavailableOnly && recall.UnavailableCount > 0 {
+				homeText(c, fmt.Sprintf("%d 条暂不可用", recall.UnavailableCount), homeMeta).Shrink(0)
+			}
+		})
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
+			if count := len(recall.Sessions); count > 1 {
+				homeLink(c, fmt.Sprintf("切换会话 (%d/%d)", recall.SessionIndex+1, count), func() {
+					a.openRawRecallSession(s, (recall.SessionIndex+1)%count)
+				})
+			}
+			ui.Spacer(c)
+			homeLink(c, "返回动态", func() { a.navigate("总览", 0) })
+			homeLink(c, "关闭", func() { s.RawRecall = nil })
+		})
+	})
 }

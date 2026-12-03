@@ -31,9 +31,25 @@ type ActivityEvent struct {
 	Recall                     *ActivityRecallEvent
 }
 type ActivityRecallHit struct {
-	Dataset  string `json:"dataset_id"`
-	Document string `json:"document_id"`
+	Dataset   string `json:"dataset_id"`
+	Document  string `json:"document_id"`
+	Kind      string `json:"kind,omitempty"`
+	SessionID string `json:"session_id,omitempty"`
+	MessageID string `json:"message_id,omitempty"`
+	UserID    string `json:"user_id,omitempty"`
 }
+
+func isRawQARecallHit(kind, document string) bool {
+	if kind == "qa" {
+		return true
+	}
+	return kind == "" && strings.HasPrefix(document, "rawqa:") && len(document) > len("rawqa:")
+}
+
+func (h ActivityRecallHit) IsQA() bool {
+	return isRawQARecallHit(h.Kind, h.Document)
+}
+
 type ActivityRecallEvent struct {
 	ID        string              `json:"event_id"`
 	AgentID   string              `json:"agent_id"`

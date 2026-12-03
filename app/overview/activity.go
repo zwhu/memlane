@@ -32,10 +32,6 @@ func MergeRecallActivity(events []Event, recalls []RecallEvent, projects []shell
 		}
 		merged = append(merged, event)
 	}
-	names := map[string]string{}
-	for _, p := range projects {
-		names[p.DatasetID] = p.Name
-	}
 	for _, recall := range recalls {
 		if len(recall.Hits) == 0 {
 			continue
@@ -44,9 +40,15 @@ func MergeRecallActivity(events []Event, recalls []RecallEvent, projects []shell
 		if label, ok := map[string]string{"codex": "Codex", "pi": "pi", "traex": "TRAE CLI", "trae_ide": "TRAE CN", "claude_code": "Claude Code", "cursor": "Cursor", "opencode": "OpenCode"}[recall.AgentKind]; ok {
 			name = label
 		}
+		knowledgeCount, qaCount := RecallHitCounts(recall.Hits)
 		title := name + " 召回记忆"
-		if recall.Channel == "automatic" {
+		switch {
+		case recall.Channel == "automatic":
 			title = name + " 自动召回"
+		case knowledgeCount == 0 && qaCount > 0:
+			title = name + " 召回原始问答"
+		case qaCount > 0:
+			title = name + " 召回内容"
 		}
 		at, ok := OfficialTime(recall.Received)
 		if !ok {
@@ -56,12 +58,18 @@ func MergeRecallActivity(events []Event, recalls []RecallEvent, projects []shell
 		if first := recall.Hits[0].Dataset; first != "" {
 			same := true
 			for _, hit := range recall.Hits {
-				if hit.Dataset != first {
+				if !api.SameDataset(hit.Dataset, first) {
 					same = false
+					break
 				}
 			}
-			if same && names[first] != "" {
-				project = names[first]
+			if same {
+				for _, p := range projects {
+					if p.Name != "" && api.SameDataset(first, p.DatasetID) {
+						project = p.Name
+						break
+					}
+				}
 			}
 		}
 		copy := recall
@@ -134,15 +142,52 @@ func EventDatasets(ev Event) []string {
 	return datasets
 }
 
-func RecallGroups(event RecallEvent, projects []shell.ProjectRef) []RecallGroup {
-	counts := make(map[string]int)
-	for _, hit := range event.Hits {
-		counts[hit.Dataset]++
+func RecallHitCounts(hits []RecallHit) (knowledgeCount, qaCount int) {
+	for _, hit := range hits {
+		if hit.IsQA() {
+			qaCount++
+		}
 	}
+	return len(hits) - qaCount, qaCount
+}
+
+func RecallSummary(event RecallEvent, project string) (label, tooltip string) {
+	knowledgeCount, qaCount := RecallHitCounts(event.Hits)
+	switch {
+	case knowledgeCount > 0 && qaCount > 0:
+		return fmt.Sprintf("%s · %d 条记忆 · %d 条原始问答", project, knowledgeCount, qaCount), "查看本次召回的内容"
+	case qaCount > 0:
+		return fmt.Sprintf("%s · %d 条原始问答", project, qaCount), "查看本次召回的原始问答"
+	default:
+		return fmt.Sprintf("%s · %d 条记忆", project, len(event.Hits)), "查看本次召回的记忆"
+	}
+}
+
+func RecallGroupMenuLabel(g RecallGroup) string {
+	if g.Kind == "qa" {
+		return fmt.Sprintf("%s · %d 条原始问答", g.Name, g.Count)
+	}
+	return fmt.Sprintf("%s · %d 条记忆", g.Name, g.Count)
+}
+
+func RecallGroups(event RecallEvent, projects []shell.ProjectRef) []RecallGroup {
 	var groups []RecallGroup
 	for _, p := range projects {
-		if count := counts[p.DatasetID]; count > 0 {
-			groups = append(groups, RecallGroup{p.DatasetID, p.Name, count})
+		var knowledgeCount, qaCount int
+		for _, hit := range event.Hits {
+			if api.SameDataset(hit.Dataset, p.DatasetID) {
+				if hit.IsQA() {
+					qaCount++
+				} else {
+					knowledgeCount++
+				}
+			}
+		}
+		if knowledgeCount > 0 {
+			groups = append(groups, RecallGroup{p.DatasetID, p.Name, "knowledge", knowledgeCount})
+		}
+		if qaCount > 0 {
+			groups = append(groups, RecallGroup{p.DatasetID, p.Name, "qa", qaCount})
 		}
 	}
 	return groups

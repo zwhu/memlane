@@ -81,29 +81,29 @@ func (a *ControllerOf[T]) RenderActivities(c *ui.Context, now time.Time) {
 					running = true
 				}
 				var recallGroups []RecallGroup
+				var summaryLabel, tooltip string
 				if ev.Recall != nil {
 					recallGroups = RecallGroups(*ev.Recall, a.projects())
+					summaryLabel, tooltip = RecallSummary(*ev.Recall, ev.Project)
 				}
 				var row ui.Element
 				evKey := fmt.Sprintf("overview-event-%d-%s", v.ActivityRun, ev.Key)
 				if ev.Recall != nil && len(recallGroups) > 0 && a.OpenRecalled != nil {
 					btn := ui.ButtonBase(c.Key(evKey)).Role(ui.RoleButton).
-						Label(fmt.Sprintf("%s · %s · %d 条记忆", ev.Title, ev.Project, len(ev.Recall.Hits))).
+						Label(ev.Title+" · "+summaryLabel).
 						FillWidth().Justify(ui.Start).AlignItems(ui.Stretch).
 						Padding(sp2, sp2, sp3, sp2).Gap(sp3).Radius(radius).BorderWidth(0).
-						Cursor(ui.CursorPointer).Tooltip("查看本次召回的记忆")
+						Cursor(ui.CursorPointer).Tooltip(tooltip)
 					btn.Background(kitui.HoverColor(btn, "ev-hover", ui.Transparent, tok.Hover))
+					rc := *ev.Recall
 					if len(recallGroups) == 1 {
-						ds := recallGroups[0].Dataset
-						rc := *ev.Recall
-						btn.OnClick(func() { a.OpenRecalled(rc, ds) })
+						group := recallGroups[0]
+						btn.OnClick(func() { a.OpenRecalled(rc, group.Dataset, group.Kind) })
 					} else {
-						rc := *ev.Recall
-						groupsCopy := recallGroups
 						btn.PopoverMenuButton(func(m *ui.Menu) {
-							for _, g := range groupsCopy {
-								if m.Item(fmt.Sprintf("%s · %d 条", g.Name, g.Count)).Chosen() {
-									a.OpenRecalled(rc, g.Dataset)
+							for _, g := range recallGroups {
+								if m.Item(RecallGroupMenuLabel(g)).Chosen() {
+									a.OpenRecalled(rc, g.Dataset, g.Kind)
 								}
 							}
 						})
@@ -144,7 +144,7 @@ func (a *ControllerOf[T]) RenderActivities(c *ui.Context, now time.Time) {
 						} else {
 							label := ev.Project + " · " + ev.State
 							if ev.Recall != nil {
-								label = fmt.Sprintf("%s · %d 条记忆", ev.Project, len(ev.Recall.Hits))
+								label = summaryLabel
 							}
 							kitui.Text(c, tok, label, homeReadableMeta)
 						}

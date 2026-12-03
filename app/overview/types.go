@@ -202,6 +202,6 @@ type DayPage[T any] struct {
 }
 
 type RecallGroup struct {
-	Dataset, Name string
-	Count         int
+	Dataset, Name, Kind string
+	Count               int
 }

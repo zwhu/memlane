@@ -29,6 +29,7 @@ type pane struct {
 	RawV2Mode                      bool
 	RawNextCursor                  string
 	RawAppending                   bool
+	RawRecall                      *rawRecallContext
 	CommonV2Mode                   bool
 	CommonNav                      []v2KnowledgePageOpts
 	CommonCursors                  []string

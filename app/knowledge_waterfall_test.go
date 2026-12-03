@@ -798,7 +798,7 @@ func TestScalingP1ProjectKnowledgeCursorV2AndSlidingWindow(t *testing.T) {
 		ID:      "ev-99",
 		AgentID: "ag-codex",
 		Hits:    []RecallHit{{Dataset: "ds-1", Document: "k-0000"}},
-	}, "ds-1")
+	}, "ds-1", "knowledge")
 	s = a.state()
 	drainReading(t, updates, func() bool { return s.Loaded && !s.Loading })
 	mu.Lock()

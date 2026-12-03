@@ -65,6 +65,12 @@ func TestCaptureVisualCompareScreenshots(t *testing.T) {
 		// Add realistic historical memory dates so the heatmap shows multi-level activity
 		// while keeping overviewSelectedAFixture's rich recent titles at the top.
 		now := time.Now()
+		receipt := RecallEvent{ID: "mixed", AgentID: "codex", AgentKind: "codex", Channel: "automatic",
+			Received: now.Format(time.RFC3339), Hits: []RecallHit{
+				{Dataset: "0", Document: "memory", Kind: "knowledge"},
+				{Dataset: "0", Document: "rawqa:entry", Kind: "qa"},
+			}}
+		ov.overviewState.Events, _ = mergeRecallActivity(ov.overviewState.Events, []RecallEvent{receipt}, ov.Config.Projects, 10)
 		for _, spec := range []struct {
 			daysAgo int
 			count   int
@@ -159,6 +165,21 @@ func TestCaptureVisualCompareScreenshots(t *testing.T) {
 		save("session-archive-clear-confirmation", tArchive, dark)
 		if !tArchive.HasText("清除会话原文？") || !tArchive.HasText("已生成的记忆会保留。") {
 			t.Fatal("archive clear confirmation is missing its scope")
+		}
+		archive.projectUI.DeleteTarget = nil
+		panel.RawRecall = &rawRecallContext{
+			Dataset: session.Dataset, SessionID: session.ID, UserID: session.User,
+			TotalHits: 1, MessageIDs: map[string]bool{"turn-1": true}, RevealMessage: true,
+		}
+		save("raw-recall-session", tArchive, dark)
+		if _, ok := tArchive.Find("本次召回"); !ok || !tArchive.HasText("本次召回 · 1 条原始问答") {
+			t.Fatal("raw recall screenshot is missing the banner or prompt highlight")
+		}
+		panel.Selected = nil
+		panel.RawRecall = &rawRecallContext{Dataset: session.Dataset, TotalHits: 1, UnavailableCount: 1, UnavailableOnly: true}
+		save("raw-recall-unavailable", tArchive, dark)
+		if !tArchive.HasText("本次召回的原始问答已清除或暂不可用") {
+			t.Fatal("raw recall screenshot is missing the unavailable banner")
 		}
 
 		// 3. Common knowledge 3-column

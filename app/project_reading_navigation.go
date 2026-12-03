@@ -20,6 +20,7 @@ func (a *App) switchProjectKind(kind string) {
 	}
 	oldKind := a.kind
 	old := a.state()
+	old.RawRecall = nil
 	a.cancelTitles(old)
 	if old.cancel != nil {
 		old.cancel()
@@ -33,13 +34,14 @@ func (a *App) switchProjectKind(kind string) {
 	a.epoch++
 	a.kind = kind
 	a.projectUI.InfoOpen = false
+	n := a.state()
+	n.RawRecall = nil
 	if kind == "管理" {
 		if p, ok := a.current(); ok {
 			a.access.OpenProject = p.ID
 		}
 		return
 	}
-	n := a.state()
 	// Each filter keeps its reading position, but its metadata snapshot can be
 	// older than another filter's. Revalidate on entry while retaining content.
 	if kind == "知识" {

@@ -1870,3 +1870,84 @@ func TestOverviewRecentRecallKeepsHitsAheadOfEmptyQueries(t *testing.T) {
 		t.Fatalf("expected a second displayable event beyond limit: events=%+v more=%v", next.RecallEvents, next.RecallEventsMore)
 	}
 }
+
+func TestOverviewAndRecallEventsClassifyRawQAHits(t *testing.T) {
+	s, store, _ := testServer(t, nil)
+	ctx := t.Context()
+	const dataset = "12345678-9abc-4def-8123-123456789abc"
+	const compact = "123456789abc4def8123123456789abc"
+	const archive = `{"question":"private-prompt-marker","answer":"private-answer-marker","workspace":"/private/workspace-marker"}`
+	must(t, store.UpsertCatalogDoc(ctx, domain.CatalogDoc{
+		DatasetID: dataset, DocID: "rawqa:literal", Kind: "knowledge", IsKnowledge: true,
+	}))
+	must(t, store.UpsertCatalogDoc(ctx, domain.CatalogDoc{
+		DatasetID: dataset, DocID: "rawqa:turn", Kind: "raw_doc",
+	}))
+	seed := func(id, ds, entry, session, message, user, kind, state, updated string) {
+		t.Helper()
+		_, err := store.DB().ExecContext(ctx, `INSERT INTO conversation
+			(id,dataset_id,entry_id,session_id,message_id,user_id,agent_id,kind,archive_state,updated_at,payload_json)
+			VALUES(?,?,?,?,?,?,'archive-agent',?,?,?,?)`, id, ds, entry, session, message, user, kind, state, updated, archive)
+		must(t, err)
+	}
+	seed("best", dataset, "turn", "session", "message", "user", "capture_qa", "available", "2026-12-01")
+	seed("legacy", compact, "turn", "legacy-session", "legacy-message", "user", "capture_qa", "legacy_missing", "2026-12-02")
+	seed("tool", dataset, "turn", "tool-session", "tool-message", "user", "capture_tool", "available", "2026-12-02")
+	seed("older", compact, "turn", "older-session", "older-message", "user", "capture_qa", "available", "2026-11-30")
+	seed("foreign", "ds", "turn", "foreign-session", "foreign-message", "user", "capture_qa", "available", "2026-12-03")
+	seed("literal", dataset, "literal", "literal-session", "literal-message", "user", "capture_qa", "available", "2026-12-02")
+	seed("deleted", dataset, "gone", "deleted-session", "deleted-message", "user", "capture_qa", "deleted", "2026-12-02")
+	seed("tombstoned", dataset, "purged", "purged-session", "retained-row", "user", "capture_qa", "available", "2026-12-01")
+	seed("tombstone", compact, "", "purged-session", "", "user", "capture_qa", "deleted", "2026-12-02")
+	seed("empty-session", dataset, "unbound", "", "unbound-message", "user", "capture_qa", "available", "2026-12-02")
+	record := func(event string, docs ...string) {
+		t.Helper()
+		var hits []domain.RecallHit
+		for _, doc := range docs {
+			hits = append(hits, domain.RecallHit{DatasetID: compact, DocumentID: doc})
+		}
+		_, err := store.RecordRecallEvent(ctx, domain.RecallEventInput{AgentID: "agent", EventID: event, Channel: "automatic", Hits: hits})
+		must(t, err)
+	}
+	record("qa-only", "rawqa:turn")
+	record("mixed", "knowledge-doc", "rawqa:turn", "rawqa:literal", "rawqa:")
+	record("unavailable", "rawqa:gone", "rawqa:purged", "rawqa:missing", "rawqa:unbound")
+	qa := overviewRecallHit{DatasetID: compact, DocumentID: "rawqa:turn", Kind: "qa", SessionID: "session", MessageID: "message", UserID: "user"}
+	want := map[string]map[string]overviewRecallHit{
+		"qa-only": {"rawqa:turn": qa},
+		"mixed": {
+			"knowledge-doc": {DatasetID: compact, DocumentID: "knowledge-doc", Kind: "knowledge"},
+			"rawqa:literal": {DatasetID: compact, DocumentID: "rawqa:literal", Kind: "knowledge"},
+			"rawqa:":        {DatasetID: compact, DocumentID: "rawqa:", Kind: "knowledge"},
+			"rawqa:turn":    qa,
+		},
+		"unavailable": {},
+	}
+	for _, id := range []string{"rawqa:gone", "rawqa:purged", "rawqa:missing", "rawqa:unbound"} {
+		want["unavailable"][id] = overviewRecallHit{DatasetID: compact, DocumentID: id, Kind: "qa"}
+	}
+	for _, path := range []string{"/api/overview/bootstrap", "/v1/overview/bootstrap", "/v1/knowledge/recall-events"} {
+		t.Run(path, func(t *testing.T) {
+			response := manage(t, s, "GET", path, "", http.StatusOK)
+			for _, secret := range []string{"private-prompt-marker", "private-answer-marker", "workspace-marker"} {
+				if strings.Contains(response.Body.String(), secret) {
+					t.Fatalf("recall response contains %q", secret)
+				}
+			}
+			page := decodeResponse[struct {
+				RecallEvents []overviewRecall `json:"recall_events"`
+				Items        []overviewRecall `json:"items"`
+			}](t, response)
+			got := map[string]map[string]overviewRecallHit{}
+			for _, event := range append(page.RecallEvents, page.Items...) {
+				got[event.EventID] = map[string]overviewRecallHit{}
+				for _, hit := range event.Hits {
+					got[event.EventID][hit.DocumentID] = hit
+				}
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("recall hits = %#v, want %#v", got, want)
+			}
+		})
+	}
+}

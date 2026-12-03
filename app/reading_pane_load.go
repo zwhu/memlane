@@ -9,6 +9,10 @@ import (
 )
 
 func (a *App) load(s *pane) {
+	update := a.Update
+	if update == nil {
+		return
+	}
 	a.syncReadingIdentity()
 	if a.page == "知识" && a.kind == "知识" && s.Knowledge.Initialized && s.HomeAnchor == nil && s.Query == "" {
 		a.loadKnowledgeFeed(s)
@@ -136,7 +140,7 @@ func (a *App) load(s *pane) {
 		} else {
 			rows, more, err = client.documents(ctx, p, offset, kind == "文档")
 		}
-		a.Update(func() {
+		update(func() {
 			if a.epoch != epoch || a.authEpoch != authEpoch || s.request != request {
 				return
 			}
@@ -153,6 +157,23 @@ func (a *App) load(s *pane) {
 			}
 			if s.SourceReturn != nil && sourceSession(s) && !containsReadingItem(rows, s.Selected.Key()) {
 				rows = append([]Item{*s.Selected}, rows...)
+			}
+			var recalledSession *Item
+			if s.RawRecall != nil && !s.RawRecall.UnavailableOnly && s.Selected != nil &&
+				s.Selected.Session != nil && s.Selected.ID == s.RawRecall.SessionID {
+				for i := range rows {
+					if matchesSessionItem(*s.Selected, rows[i]) {
+						recalledSession = &rows[i]
+						if s.RevealItem == s.Selected.Key() {
+							s.RevealItem = rows[i].Key()
+						}
+						break
+					}
+				}
+				if recalledSession == nil {
+					rows = append([]Item{*s.Selected}, rows...)
+					recalledSession = &rows[0]
+				}
 			}
 			if refreshing && !rawCacheReady && !usedV2Common {
 				preserveResolvedReadingTitles(rows, s.Items)
@@ -201,6 +222,12 @@ func (a *App) load(s *pane) {
 			if len(s.History) > 0 {
 				return
 			}
+			if recalledSession != nil {
+				if !s.Reading && s.Selected.Detail == nil {
+					a.selectReadingItem(s, *recalledSession, false)
+				}
+				return
+			}
 			if s.Selected != nil {
 				targetKey := s.Selected.Key()
 				if s.SubagentParent != nil {
@@ -220,7 +247,7 @@ func (a *App) load(s *pane) {
 					s.SessionSubagents = false
 					s.Error = "选中内容已不在当前官方页面，请重新选择"
 				}
-			} else if rawFeed && len(s.Items) > 0 && !s.Locating && usedV2Raw {
+			} else if rawFeed && len(s.Items) > 0 && !s.Locating && usedV2Raw && (s.RawRecall == nil || !s.RawRecall.UnavailableOnly) {
 				a.selectReadingItem(s, s.Items[0], false)
 			}
 		})

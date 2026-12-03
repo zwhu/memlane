@@ -124,7 +124,7 @@ func TestBootstrapAndSearchHistoryFromAPI(t *testing.T) {
 	})
 	deps, _, queued := overviewDeps(client)
 	var selected string
-	deps.OpenRecalled = func(event RecallEvent, dataset string) { selected = event.ID + "/" + dataset }
+	deps.OpenRecalled = func(event RecallEvent, dataset, kind string) { selected = event.ID + "/" + dataset + "/" + kind }
 	c := New(deps)
 	c.Load()
 	applyNext(t, queued)
@@ -141,13 +141,105 @@ func TestBootstrapAndSearchHistoryFromAPI(t *testing.T) {
 	if err := tester.Click("Codex 自动召回 · Project · 1 条记忆"); err != nil {
 		t.Fatal(err)
 	}
-	if selected != "recall/ds" {
+	if selected != "recall/ds/knowledge" {
 		t.Fatalf("recall callback = %q", selected)
 	}
 	c.SetSearchHistory(true)
 	applyNext(t, queued)
 	if historyCalls.Load() != 1 || bootstrapCalls.Load() != 1 || v.History[0].Title != "new user search" || v.Events[0].Recall == nil {
 		t.Fatal("search history refresh crossed into agent recall")
+	}
+}
+
+func TestRecallActivityLabelsGroupsAndNavigation(t *testing.T) {
+	const dataset = "12345678-9abc-4def-8123-123456789abc"
+	const compact = "123456789abc4def8123123456789abc"
+	projects := []shell.ProjectRef{{ID: "project", DatasetID: dataset, Name: "Project"}}
+	knowledge := []RecallHit{{Dataset: dataset, Document: "doc"}, {Dataset: compact, Document: "rawqa:literal", Kind: "knowledge"}}
+	qa := []RecallHit{{Dataset: compact, Document: "rawqa:legacy"}, {Dataset: dataset, Document: "rawqa:two", Kind: "qa"}, {Dataset: dataset, Document: "rawqa:three", Kind: "qa"}}
+	for _, tt := range []struct {
+		name, summary, tooltip, explicit string
+		hits                             []RecallHit
+		groups                           []RecallGroup
+		menuLabels                       []string
+	}{
+		{"knowledge", "Project · 2 条记忆", "查看本次召回的记忆", "Codex 召回记忆", knowledge,
+			[]RecallGroup{{dataset, "Project", "knowledge", 2}}, []string{"Project · 2 条记忆"}},
+		{"qa", "Project · 3 条原始问答", "查看本次召回的原始问答", "Codex 召回原始问答", qa,
+			[]RecallGroup{{dataset, "Project", "qa", 3}}, []string{"Project · 3 条原始问答"}},
+		{"mixed", "Project · 2 条记忆 · 1 条原始问答", "查看本次召回的内容", "Codex 召回内容",
+			append(slices.Clone(knowledge), qa[0]), []RecallGroup{{dataset, "Project", "knowledge", 2}, {dataset, "Project", "qa", 1}},
+			[]string{"Project · 2 条记忆", "Project · 1 条原始问答"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			now := time.Now()
+			recall := RecallEvent{ID: "recall", AgentID: "agent", AgentKind: "codex", Received: now.Format(time.RFC3339), Hits: tt.hits}
+			if label, tooltip := RecallSummary(recall, "Project"); label != tt.summary || tooltip != tt.tooltip {
+				t.Fatalf("summary = %q, %q", label, tooltip)
+			}
+			if groups := RecallGroups(recall, projects); !slices.Equal(groups, tt.groups) {
+				t.Fatalf("groups = %+v, want %+v", groups, tt.groups)
+			}
+			for i, group := range tt.groups {
+				if label := RecallGroupMenuLabel(group); label != tt.menuLabels[i] {
+					t.Fatalf("menu label = %q, want %q", label, tt.menuLabels[i])
+				}
+			}
+			events, _ := MergeRecallActivity(nil, []RecallEvent{recall}, projects, 1)
+			if len(events) != 1 || events[0].Title != tt.explicit || events[0].Project != "Project" {
+				t.Fatalf("explicit recall = %+v", events)
+			}
+			recall.Channel = "automatic"
+			var opened []string
+			c := New(Deps{
+				Projects: func() []shell.ProjectRef { return projects },
+				OpenRecalled: func(event RecallEvent, ds, kind string) {
+					opened = append(opened, event.ID+"/"+ds+"/"+kind)
+				},
+			})
+			c.State.ActivityLoaded = true
+			c.State.Events, _ = MergeRecallActivity(nil, []RecallEvent{recall}, projects, 1)
+			tester := ui.NewTester(func(ctx *ui.Context) { c.RenderActivities(ctx, now) }, 450, 300)
+			tester.Advance(time.Second)
+			if !tester.HasText(tt.summary) {
+				t.Fatalf("recall subtitle %q not rendered", tt.summary)
+			}
+			for i, group := range tt.groups {
+				if err := tester.Click("Codex 自动召回 · " + tt.summary); err != nil {
+					t.Fatal(err)
+				}
+				if len(tt.groups) > 1 {
+					if len(opened) != i {
+						t.Fatalf("recall opened before choosing a group: %v", opened)
+					}
+					if err := tester.Click(tt.menuLabels[i]); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if len(opened) != i+1 || opened[i] != "recall/"+dataset+"/"+group.Kind {
+					t.Fatalf("recall callback = %v, want kind %q", opened, group.Kind)
+				}
+			}
+		})
+	}
+}
+
+func TestRecallHitIsQA(t *testing.T) {
+	for _, tt := range []struct {
+		kind, document string
+		want           bool
+	}{
+		{"qa", "document", true},
+		{"", "rawqa:legacy", true},
+		{"knowledge", "rawqa:literal", false},
+		{"", "rawqa:", false},
+		{"", "document", false},
+	} {
+		activity := api.ActivityRecallHit{Kind: tt.kind, Document: tt.document}
+		bootstrap := api.OverviewRecallHit{Kind: tt.kind, DocumentID: tt.document}
+		if activity.IsQA() != tt.want || bootstrap.IsQA() != tt.want {
+			t.Errorf("IsQA(%q, %q) = activity %v, bootstrap %v, want %v", tt.kind, tt.document, activity.IsQA(), bootstrap.IsQA(), tt.want)
+		}
 	}
 }
 

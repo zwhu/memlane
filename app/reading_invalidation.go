@@ -2,6 +2,8 @@ package app
 
 import (
 	"strings"
+
+	"github.com/zwhu/memlane/app/api"
 )
 
 func (a *App) cancelOverviewRequests() { a.overviewPageController().CancelAll() }
@@ -87,11 +89,13 @@ func invalidateReadingPane(s *pane, dataset string) {
 	s.Knowledge.Prepending = false
 	s.RawAppending = false
 	paneMatches := dataset == "" ||
+		(s.RawRecall != nil && api.SameDataset(s.RawRecall.Dataset, dataset)) ||
 		(len(s.Items) > 0 && s.Items[0].Dataset == dataset) ||
 		(s.Selected != nil && s.Selected.Dataset == dataset) ||
 		(s.HomeAnchor != nil && s.HomeAnchor.Dataset == dataset) ||
 		(s.SubagentParent != nil && s.SubagentParent.Dataset == dataset)
 	if paneMatches {
+		s.RawRecall = nil
 		s.request++
 		s.Knowledge.NextCursor = ""
 		s.Knowledge.PrevCursor = ""

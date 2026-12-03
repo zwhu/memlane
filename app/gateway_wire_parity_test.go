@@ -51,6 +51,77 @@ func (wireEngine) ModelStatus(context.Context) (engine.ModelStatusResult, error)
 	return engine.ModelStatusResult{OK: true, Mode: "ready", ModelDigest: "live-digest", OutputLanguage: "zh-CN"}, nil
 }
 
+func TestGatewayWireParityOverviewRawQARecallHits(t *testing.T) {
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	store, err := domain.OpenStore(filepath.Join(t.TempDir(), "memlane.sqlite3"))
+	check(err)
+	t.Cleanup(func() { check(store.Close()) })
+	const dataset = "project-ds"
+	check(store.UpsertProject(ctx, domain.Project{ID: "project", Name: "Project", DatasetID: dataset}))
+	check(store.UpsertCatalogDoc(ctx, domain.CatalogDoc{DatasetID: dataset, DocID: "lesson", Kind: "knowledge", IsKnowledge: true}))
+	_, err = store.DB().ExecContext(ctx, `INSERT INTO conversation
+		(id,dataset_id,entry_id,session_id,message_id,user_id,agent_id,kind,archive_state)
+		VALUES('archive-row',?,'entry','session','message','user','agent','capture_qa','available')`, dataset)
+	check(err)
+	_, err = store.RecordRecallEvent(ctx, domain.RecallEventInput{
+		AgentID: "agent", EventID: "mixed", Channel: "explicit",
+		Hits: []domain.RecallHit{{DatasetID: dataset, DocumentID: "lesson"}, {DatasetID: dataset, DocumentID: "rawqa:entry"}},
+	})
+	check(err)
+	const token = "wire-parity-raw-qa-recall-token-32"
+	tokenFile := filepath.Join(t.TempDir(), "manager.token")
+	check(os.WriteFile(tokenFile, []byte(token), 0o600))
+	server, err := gateway.NewServer(gateway.Config{Store: store, Engine: wireEngine{}, ManagementToken: token})
+	check(err)
+	t.Cleanup(func() { check(server.Shutdown(context.Background())) })
+	const base = "http://127.0.0.1:61255"
+	httpClient := &http.Client{Transport: queueTestTransport(server.Handler().ServeHTTP)}
+	control := ProjectControlClient{Config: ProjectControlConfig{URL: base, ManagementTokenFile: tokenFile}, HTTP: httpClient}
+	client, err := api.NewClient(api.Config{BaseURL: base, ManagementToken: token, HTTPClient: httpClient})
+	check(err)
+	apiSnapshot, err := client.OverviewBootstrap(ctx, api.OverviewOptions{})
+	check(err)
+	controlSnapshot, err := control.overviewBootstrap(ctx, 7, 10, 10, 10)
+	check(err)
+	receipts, more, err := control.recallEvents(ctx, 10)
+	check(err)
+	hydrated := overview.FromBootstrap(apiSnapshot, []shell.ProjectRef{{ID: "project", DatasetID: dataset, Name: "Project"}})
+	if more || len(apiSnapshot.RecallEvents) != 1 || len(controlSnapshot.RecallEvents) != 1 || len(receipts) != 1 ||
+		len(hydrated.Events) != 1 || hydrated.Events[0].Recall == nil {
+		t.Fatalf("recall event missing from one or more consumers: API=%+v control=%+v receipts=%+v hydrated=%+v",
+			apiSnapshot.RecallEvents, controlSnapshot.RecallEvents, receipts, hydrated.Events)
+	}
+	want := []RecallHit{
+		{Dataset: dataset, Document: "lesson", Kind: "knowledge"},
+		{Dataset: dataset, Document: "rawqa:entry", Kind: "qa", SessionID: "session", MessageID: "message", UserID: "user"},
+	}
+	apiHits := apiSnapshot.RecallEvents[0].Hits
+	if len(apiHits) != 2 {
+		t.Fatalf("typed bootstrap hits: %+v", apiHits)
+	}
+	for _, hit := range apiHits {
+		if hit.IsQA() != (hit.DocumentID == "rawqa:entry") {
+			t.Errorf("unexpected typed recall classification: %+v", hit)
+		}
+	}
+	for name, got := range map[string][]RecallHit{
+		"control bootstrap": controlSnapshot.RecallEvents[0].Hits,
+		"recall events":     receipts[0].Hits,
+		"typed hydration":   hydrated.Events[0].Recall.Hits,
+	} {
+		slices.SortFunc(got, func(a, b RecallHit) int { return strings.Compare(a.Document, b.Document) })
+		if !slices.Equal(got, want) {
+			t.Errorf("%s hits = %+v, want %+v", name, got, want)
+		}
+	}
+}
+
 func TestGatewayWireParity(t *testing.T) {
 	ctx := context.Background()
 	check := func(err error) {

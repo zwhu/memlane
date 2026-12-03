@@ -94,7 +94,10 @@ func fromBootstrap[T any](source api.OverviewSnapshot, projects []shell.ProjectR
 		recall := RecallEvent{ID: event.EventID, AgentID: event.AgentID, AgentName: event.AgentName,
 			AgentKind: event.AgentKind, Channel: event.Channel, Received: event.ReceivedAt}
 		for _, hit := range event.Hits {
-			recall.Hits = append(recall.Hits, RecallHit{Dataset: hit.DatasetID, Document: hit.DocumentID})
+			recall.Hits = append(recall.Hits, RecallHit{
+				Dataset: hit.DatasetID, Document: hit.DocumentID, Kind: hit.Kind,
+				SessionID: hit.SessionID, MessageID: hit.MessageID, UserID: hit.UserID,
+			})
 		}
 		recalls = append(recalls, recall)
 	}

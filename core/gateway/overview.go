@@ -190,6 +190,10 @@ func recentKnowledge(ctx context.Context, db sqlRead, refs []datasetRef, limit i
 type overviewRecallHit struct {
 	DatasetID  string `json:"dataset_id"`
 	DocumentID string `json:"document_id"`
+	Kind       string `json:"kind,omitempty"`
+	SessionID  string `json:"session_id,omitempty"`
+	MessageID  string `json:"message_id,omitempty"`
+	UserID     string `json:"user_id,omitempty"`
 }
 
 type overviewRecall struct {
@@ -233,6 +237,9 @@ func (out *overviewSnapshot) loadRecall(ctx context.Context, db sqlRead, limit i
 	}
 	out.RecallEventsMore = len(out.RecallEvents) > limit
 	out.RecallEvents = out.RecallEvents[:min(limit, len(out.RecallEvents))]
+	if err := enrichRecallHits(ctx, db, out.RecallEvents); err != nil {
+		return err
+	}
 	err = db.QueryRowContext(ctx, `SELECT COALESCE(MIN(received_at),'') FROM recall_events`).Scan(&out.RecallStartedAt)
 	if err != nil {
 		return err
@@ -244,6 +251,106 @@ func (out *overviewSnapshot) loadRecall(ctx context.Context, db sqlRead, limit i
 		return stat, err
 	})
 	return err
+}
+
+const recallQAWanted = `, wanted AS MATERIALIZED (
+	SELECT json_extract(value,'$[0]') AS identity, json_extract(value,'$[1]') AS entry_id
+	FROM json_each(?)
+)`
+
+func enrichRecallHits(ctx context.Context, db sqlRead, events []overviewRecall) error {
+	candidates := map[[2]string][]*overviewRecallHit{}
+	var wanted [][2]string
+	for _, event := range events {
+		for i := range event.Hits {
+			hit := &event.Hits[i]
+			hit.Kind = "knowledge"
+			entryID, candidate := strings.CutPrefix(hit.DocumentID, "rawqa:")
+			if !candidate || entryID == "" {
+				continue
+			}
+			hit.Kind = "qa"
+			key := [2]string{domain.CatalogIdentityKey(hit.DatasetID), entryID}
+			if len(candidates[key]) == 0 {
+				wanted = append(wanted, key)
+			}
+			candidates[key] = append(candidates[key], hit)
+		}
+	}
+	if len(wanted) == 0 {
+		return nil
+	}
+	encoded, err := json.Marshal(wanted)
+	if err != nil {
+		return err
+	}
+	knowledge, err := readRows(ctx, db, `WITH ds_identities AS MATERIALIZED (
+		SELECT dataset_id, memlane_catalog_identity(dataset_id) AS identity
+		FROM (SELECT DISTINCT dataset_id FROM catalog_docs)
+	)`+recallQAWanted+`
+	SELECT w.identity, w.entry_id FROM wanted w WHERE EXISTS (
+		SELECT 1 FROM ds_identities ds JOIN catalog_docs d ON d.dataset_id=ds.dataset_id
+		WHERE ds.identity=w.identity AND d.doc_id='rawqa:' || w.entry_id AND d.is_knowledge=1
+	)`, []any{string(encoded)}, func(row rowScanner) ([2]string, error) {
+		var key [2]string
+		err := row.Scan(&key[0], &key[1])
+		return key, err
+	})
+	if err != nil {
+		return err
+	}
+	for _, key := range knowledge {
+		for _, hit := range candidates[key] {
+			hit.Kind = "knowledge"
+		}
+		delete(candidates, key)
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+	if len(knowledge) > 0 {
+		wanted = wanted[:0]
+		for key := range candidates {
+			wanted = append(wanted, key)
+		}
+		encoded, err = json.Marshal(wanted)
+		if err != nil {
+			return err
+		}
+	}
+	type archiveTarget struct {
+		key                          [2]string
+		sessionID, messageID, userID string
+	}
+	targets, err := readRows(ctx, db, captureDatasetIdentities+recallQAWanted+`, ranked AS (
+		SELECT ds.identity, m.entry_id, m.session_id, m.message_id, m.user_id,
+			row_number() OVER (PARTITION BY ds.identity, m.entry_id ORDER BY
+				(m.archive_state='available') DESC, (m.archive_state='legacy_missing') DESC,
+				(m.kind='capture_qa') DESC, m.updated_at DESC, m.message_row_id DESC) AS rank
+		FROM identities ds JOIN capture_messages m ON m.dataset_id=ds.dataset_id
+		WHERE ds.identity IN (SELECT identity FROM wanted)
+			AND (ds.identity, m.entry_id) IN (SELECT identity, entry_id FROM wanted)
+			AND m.archive_state<>'deleted' AND m.session_id<>'' AND NOT EXISTS (
+			SELECT 1 FROM capture_messages d
+			WHERE d.dataset_id IN (SELECT dataset_id FROM identities WHERE identity=ds.identity)
+				AND d.session_id=m.session_id AND d.agent_id=m.agent_id AND d.user_id=m.user_id
+				AND d.archive_state='deleted'
+		)
+	) SELECT identity, entry_id, session_id, message_id, user_id FROM ranked WHERE rank=1`,
+		[]any{string(encoded)}, func(row rowScanner) (archiveTarget, error) {
+			var target archiveTarget
+			err := row.Scan(&target.key[0], &target.key[1], &target.sessionID, &target.messageID, &target.userID)
+			return target, err
+		})
+	if err != nil {
+		return err
+	}
+	for _, target := range targets {
+		for _, hit := range candidates[target.key] {
+			hit.SessionID, hit.MessageID, hit.UserID = target.sessionID, target.messageID, target.userID
+		}
+	}
+	return nil
 }
 
 func (s *Server) overviewDay(w http.ResponseWriter, r *http.Request) {

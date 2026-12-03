@@ -3,7 +3,16 @@ package app
 import (
 	"context"
 	"time"
+
+	"github.com/zwhu/memlane/app/api"
 )
+
+func matchesSessionItem(a, b Item) bool {
+	return a.Key() == b.Key() || (a.Session != nil && b.Session != nil &&
+		api.SameDataset(a.Dataset, b.Dataset) && a.ID == b.ID &&
+		(a.Session.User == "" || b.Session.User == "" || a.Session.User == b.Session.User) &&
+		(a.Session.Agent == "" || b.Session.Agent == "" || a.Session.Agent == b.Session.Agent))
+}
 
 func (a *App) selectItem(s *pane, i Item) {
 	a.selectReadingItem(s, i, true)
@@ -42,6 +51,12 @@ func (a *App) selectReadingItem(s *pane, i Item, human bool) {
 	if !sameSelected || keyForReading("", *s.Selected, generation) != keyForReading("", i, generation) {
 		s.Selected = &i
 	}
+	update := a.Update
+	if update == nil {
+		cancel()
+		s.Reading = false
+		return
+	}
 	client, titles := a.Client, a.titles
 	control, hasControl := a.accessClient()
 	revision := a.readingRevisions[i.Key()]
@@ -73,7 +88,7 @@ func (a *App) selectReadingItem(s *pane, i Item, human bool) {
 		if result.RecallStats == nil {
 			result.RecallStats = i.RecallStats
 		}
-		a.Update(func() {
+		update(func() {
 			if !valid() {
 				return
 			}
@@ -94,27 +109,44 @@ func (a *App) selectReadingItem(s *pane, i Item, human bool) {
 				s.SessionTools = true
 			}
 			a.publishOverviewTitle(result)
-			for idx, row := range s.Items {
-				if row.Key() == result.Key() {
-					s.Items[idx].Title = result.Title
+			kept := s.Items[:0]
+			updatedSession := false
+			recalledSession := s.RawRecall != nil && i.Session != nil && i.ID == s.RawRecall.SessionID
+			for _, row := range s.Items {
+				rowKey := row.Key()
+				if rowKey == result.Key() || (i.Session != nil && rowKey == i.Key()) || (recalledSession && matchesSessionItem(result, row)) {
+					if result.Session != nil && s.RevealItem == rowKey {
+						s.RevealItem = result.Key()
+					}
+					if updatedSession {
+						continue
+					}
+					row.Title = result.Title
 					if result.SessionSummary != "" {
-						s.Items[idx].SessionSummary = result.SessionSummary
+						row.SessionSummary = result.SessionSummary
 					}
 					if len(result.Subagents) > 0 {
-						s.Items[idx].Subagents = result.Subagents
+						row.Subagents = result.Subagents
 					}
 					if result.Session != nil {
+						updatedSession = true
 						sCopy := *result.Session
-						s.Items[idx].Session = &sCopy
+						row.Dataset, row.Session = result.Dataset, &sCopy
+						if result.Date != "" {
+							row.Date = result.Date
+						}
 					}
 					if result.ParentTitle != "" {
-						s.Items[idx].ParentTitle = result.ParentTitle
+						row.ParentTitle = result.ParentTitle
 					}
 					if result.ReadingState == "ready" {
-						s.Items[idx].ReadingState = "ready"
+						row.ReadingState = "ready"
 					}
 				}
+				kept = append(kept, row)
 			}
+			clear(s.Items[len(kept):])
+			s.Items = kept
 		})
 		// The catalog already supplies available recall counts. Revalidate them
 		// independently so a slow stats request cannot hold back readable text.
@@ -123,7 +155,7 @@ func (a *App) selectReadingItem(s *pane, i Item, human bool) {
 			stats, statsErr := control.knowledgeRecall(statsCtx, result)
 			statsCancel()
 			if statsErr == nil {
-				a.Update(func() {
+				update(func() {
 					if valid() && s.Selected != nil && s.Selected.Key() == result.Key() {
 						s.Selected.RecallStats = stats
 					}

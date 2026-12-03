@@ -45,6 +45,7 @@ func (a *App) navigateKind(page string, index int, kind string) {
 	a.cancelGraphLoad()
 	a.graphController.Host.Clear()
 	for _, p := range a.panes {
+		p.RawRecall = nil
 		p.Knowledge.RecallFilter = nil
 		p.Knowledge.RecallAgentID = ""
 		p.Knowledge.RecallEventID = ""

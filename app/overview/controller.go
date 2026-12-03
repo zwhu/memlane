@@ -51,7 +51,7 @@ type DepsOf[T any] struct {
 	FromItem                          func(Item) T
 	Describe                          func(T) Item
 	OpenItem, RetryTitle              func(T)
-	OpenRecalled                      func(RecallEvent, string)
+	OpenRecalled                      func(RecallEvent, string, string)
 	NavigateProject                   func(string)
 	SourceName                        func(T) string
 	ItemDate                          func(T, *time.Location) (string, bool)
