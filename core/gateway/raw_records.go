@@ -675,10 +675,17 @@ func lookupUniquePrincipalAgents(ctx context.Context, db sqlRead) (map[string]st
 // backfillRawSessionAgents fills empty AgentID fields on session items (including
 // nested children_preview rows) with a single covering-index batch lookup against
 // capture_messages and an optional unambiguous agents.principal_id fallback.
-const captureDatasetIdentities = `WITH identities AS MATERIALIZED (
-	SELECT dataset_id,memlane_catalog_identity(dataset_id) AS identity
-	FROM (SELECT DISTINCT dataset_id FROM capture_messages)
-)`
+const captureDatasetIdentities = `WITH RECURSIVE
+	message_datasets AS NOT MATERIALIZED (
+		SELECT dataset_id FROM conversation INDEXED BY idx_capture_messages_dataset_session_agent WHERE record_kind='message'
+	), dataset_keys(dataset_id) AS (
+		SELECT MIN(dataset_id) FROM message_datasets
+		UNION ALL
+		SELECT (SELECT MIN(m.dataset_id) FROM message_datasets m WHERE m.dataset_id>d.dataset_id)
+		FROM dataset_keys d WHERE d.dataset_id IS NOT NULL
+	), identities AS MATERIALIZED (
+		SELECT dataset_id,memlane_catalog_identity(dataset_id) AS identity FROM dataset_keys WHERE dataset_id IS NOT NULL
+	)`
 
 func lookupAgentKinds(ctx context.Context, db sqlRead, ids []string) (map[string]string, error) {
 	unique := make([]string, 0, len(ids))

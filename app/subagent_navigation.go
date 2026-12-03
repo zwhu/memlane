@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/zwhu/memlane/app/api"
 )
 
 func (a *App) openSubagentSession(s *pane, parent, child Item) {
@@ -103,11 +104,18 @@ func (a *App) returnToParentSession(s *pane) {
 	if s.Selected == nil || s.Selected.Session == nil || s.Selected.Session.ParentSessionID == "" {
 		return
 	}
-	parentID := s.Selected.Session.ParentSessionID
+	cur := s.Selected.Session
+	parentID := cur.ParentSessionID
 	history := append([]Item(nil), s.History...)
 	ret := s.SourceReturn
-	for _, item := range s.RawCatalog {
-		if item.Session != nil && item.ID == parentID {
+	rows := s.RawCatalog
+	if rows == nil {
+		rows = s.Items
+	}
+	for _, item := range rows {
+		if item.Session != nil && item.ID == parentID && api.SameDataset(s.Selected.Dataset, item.Dataset) &&
+			(cur.User == "" || item.Session.User == cur.User) &&
+			(!cur.ArchiveBacked || cur.Agent == "" || item.Session.Agent == cur.Agent) {
 			s.RevealItem = item.Key()
 			a.selectItem(s, item)
 			s.History = history
@@ -120,7 +128,8 @@ func (a *App) returnToParentSession(s *pane) {
 		Dataset: s.Selected.Dataset,
 		Kind:    "会话",
 		Title:   parentID,
-		Session: &Session{ID: parentID, Dataset: s.Selected.Dataset},
+		Session: &Session{ID: parentID, Dataset: s.Selected.Dataset,
+			User: cur.User, Agent: cur.Agent, ArchiveBacked: cur.ArchiveBacked},
 	}
 	a.selectItem(s, stub)
 	s.History = history

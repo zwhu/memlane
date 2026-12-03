@@ -97,6 +97,7 @@ func fromBootstrap[T any](source api.OverviewSnapshot, projects []shell.ProjectR
 			recall.Hits = append(recall.Hits, RecallHit{
 				Dataset: hit.DatasetID, Document: hit.DocumentID, Kind: hit.Kind,
 				SessionID: hit.SessionID, MessageID: hit.MessageID, UserID: hit.UserID,
+				AgentID: hit.AgentID, ArchiveID: hit.ArchiveID,
 			})
 		}
 		recalls = append(recalls, recall)

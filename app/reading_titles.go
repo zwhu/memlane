@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/zwhu/memlane/app/api"
 	"github.com/zwhu/memlane/app/settings"
 )
 
@@ -254,7 +255,7 @@ func (r *ReadingTitles) putLocked(key readingKey, i Item) {
 }
 func (r *ReadingTitles) evictLocked(dataset string) {
 	for key, entry := range r.cache {
-		if dataset == "" || key.Dataset == dataset {
+		if dataset == "" || api.SameDataset(key.Dataset, dataset) {
 			r.bytes -= len(entry.item.Body)
 			delete(r.cache, key)
 		}
@@ -268,7 +269,7 @@ func (r *ReadingTitles) Invalidate(dataset string) {
 	defer r.mu.Unlock()
 	r.evictLocked(dataset)
 	for key, f := range r.flights {
-		if dataset == "" || key.Dataset == dataset {
+		if dataset == "" || api.SameDataset(key.Dataset, dataset) {
 			f.cancel()
 			delete(r.flights, key)
 		}
@@ -279,13 +280,13 @@ func (r *ReadingTitles) InvalidateObject(dataset, id string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for key, entry := range r.cache {
-		if key.Dataset == dataset && key.ID == id {
+		if (dataset == "" || api.SameDataset(key.Dataset, dataset)) && key.ID == id {
 			r.bytes -= len(entry.item.Body)
 			delete(r.cache, key)
 		}
 	}
 	for key, f := range r.flights {
-		if key.Dataset == dataset && key.ID == id {
+		if (dataset == "" || api.SameDataset(key.Dataset, dataset)) && key.ID == id {
 			f.cancel()
 			delete(r.flights, key)
 		}

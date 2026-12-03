@@ -194,6 +194,8 @@ type overviewRecallHit struct {
 	SessionID  string `json:"session_id,omitempty"`
 	MessageID  string `json:"message_id,omitempty"`
 	UserID     string `json:"user_id,omitempty"`
+	AgentID    string `json:"agent_id,omitempty"`
+	ArchiveID  string `json:"archive_id,omitempty"`
 }
 
 type overviewRecall struct {
@@ -284,9 +286,17 @@ func enrichRecallHits(ctx context.Context, db sqlRead, events []overviewRecall) 
 	if err != nil {
 		return err
 	}
-	knowledge, err := readRows(ctx, db, `WITH ds_identities AS MATERIALIZED (
-		SELECT dataset_id, memlane_catalog_identity(dataset_id) AS identity
-		FROM (SELECT DISTINCT dataset_id FROM catalog_docs)
+	knowledge, err := readRows(ctx, db, `WITH RECURSIVE
+	document_datasets AS NOT MATERIALIZED (
+		SELECT dataset_id FROM catalog INDEXED BY idx_catalog_docs_knowledge_page
+		WHERE record_kind='document' AND visible=1
+	), dataset_keys(dataset_id) AS (
+		SELECT MIN(dataset_id) FROM document_datasets
+		UNION ALL
+		SELECT (SELECT MIN(d.dataset_id) FROM document_datasets d WHERE d.dataset_id>k.dataset_id)
+		FROM dataset_keys k WHERE k.dataset_id IS NOT NULL
+	), ds_identities AS MATERIALIZED (
+		SELECT dataset_id,memlane_catalog_identity(dataset_id) AS identity FROM dataset_keys WHERE dataset_id IS NOT NULL
 	)`+recallQAWanted+`
 	SELECT w.identity, w.entry_id FROM wanted w WHERE EXISTS (
 		SELECT 1 FROM ds_identities ds JOIN catalog_docs d ON d.dataset_id=ds.dataset_id
@@ -318,28 +328,50 @@ func enrichRecallHits(ctx context.Context, db sqlRead, events []overviewRecall) 
 			return err
 		}
 	}
-	type archiveTarget struct {
-		key                          [2]string
-		sessionID, messageID, userID string
+	type recallTarget struct {
+		key                                              [2]string
+		sessionID, messageID, userID, agentID, archiveID string
 	}
-	targets, err := readRows(ctx, db, captureDatasetIdentities+recallQAWanted+`, ranked AS (
-		SELECT ds.identity, m.entry_id, m.session_id, m.message_id, m.user_id,
-			row_number() OVER (PARTITION BY ds.identity, m.entry_id ORDER BY
-				(m.archive_state='available') DESC, (m.archive_state='legacy_missing') DESC,
-				(m.kind='capture_qa') DESC, m.updated_at DESC, m.message_row_id DESC) AS rank
+	targets, err := readRows(ctx, db, captureDatasetIdentities+recallQAWanted+`, qa AS MATERIALIZED (
+		SELECT ds.identity, m.entry_id, m.session_id, m.message_id, m.user_id, m.agent_id,
+			m.message_row_id, m.updated_at, m.archive_state, m.payload_json
 		FROM identities ds JOIN capture_messages m ON m.dataset_id=ds.dataset_id
-		WHERE ds.identity IN (SELECT identity FROM wanted)
-			AND (ds.identity, m.entry_id) IN (SELECT identity, entry_id FROM wanted)
-			AND m.archive_state<>'deleted' AND m.session_id<>'' AND NOT EXISTS (
+		JOIN wanted w ON w.identity=ds.identity AND w.entry_id=m.entry_id
+		WHERE m.kind='capture_qa' AND m.session_id<>'' AND m.archive_state IN ('available','')
+	), readable AS (
+		SELECT m.identity, m.entry_id, m.session_id, m.message_id, m.user_id, m.agent_id,
+			CAST(m.message_row_id AS TEXT) AS archive_id, 1 AS archived, 0 AS exact_user, 0 AS exact_agent,
+			m.updated_at, m.message_row_id
+		FROM qa m WHERE m.archive_state='available' AND NOT EXISTS (
 			SELECT 1 FROM capture_messages d
-			WHERE d.dataset_id IN (SELECT dataset_id FROM identities WHERE identity=ds.identity)
+			WHERE d.dataset_id IN (SELECT dataset_id FROM identities WHERE identity=m.identity)
 				AND d.session_id=m.session_id AND d.agent_id=m.agent_id AND d.user_id=m.user_id
 				AND d.archive_state='deleted'
 		)
-	) SELECT identity, entry_id, session_id, message_id, user_id FROM ranked WHERE rank=1`,
-		[]any{string(encoded)}, func(row rowScanner) (archiveTarget, error) {
-			var target archiveTarget
-			err := row.Scan(&target.key[0], &target.key[1], &target.sessionID, &target.messageID, &target.userID)
+		UNION ALL
+		SELECT m.identity, m.entry_id, m.session_id,
+			COALESCE(CASE WHEN json_valid(m.payload_json) THEN COALESCE(
+				CASE WHEN json_type(m.payload_json,'$.content.qa_id')='text' THEN NULLIF(json_extract(m.payload_json,'$.content.qa_id'), '') END,
+				CASE WHEN json_type(m.payload_json,'$.qa_id')='text' THEN NULLIF(json_extract(m.payload_json,'$.qa_id'), '') END) END, m.entry_id),
+			c.user_id, COALESCE(NULLIF(c.agent_id,''), m.agent_id), '', 0,
+			(c.user_id=m.user_id), (c.agent_id=m.agent_id), m.updated_at, m.message_row_id
+		FROM qa m JOIN conversation c ON c.record_kind='session'
+			AND memlane_catalog_identity(c.dataset_id)=m.identity AND c.session_id=m.session_id
+			AND c.user_id<>'' AND (m.user_id='' OR c.user_id=m.user_id)
+			AND (m.agent_id='' OR c.agent_id='' OR c.agent_id=m.agent_id)
+		WHERE m.archive_state='' AND NOT EXISTS (
+			SELECT 1 FROM capture_messages d
+			WHERE d.dataset_id IN (SELECT dataset_id FROM identities WHERE identity=m.identity)
+				AND d.session_id=m.session_id AND d.archive_state IN ('available','legacy_missing','deleted')
+		)
+	), ranked AS (
+		SELECT *, row_number() OVER (PARTITION BY identity, entry_id ORDER BY
+			archived DESC, exact_user DESC, exact_agent DESC, updated_at DESC, message_row_id DESC, user_id, agent_id) AS rank
+		FROM readable
+	) SELECT identity, entry_id, session_id, message_id, user_id, agent_id, archive_id FROM ranked WHERE rank=1`,
+		[]any{string(encoded)}, func(row rowScanner) (recallTarget, error) {
+			var target recallTarget
+			err := row.Scan(&target.key[0], &target.key[1], &target.sessionID, &target.messageID, &target.userID, &target.agentID, &target.archiveID)
 			return target, err
 		})
 	if err != nil {
@@ -348,6 +380,7 @@ func enrichRecallHits(ctx context.Context, db sqlRead, events []overviewRecall) 
 	for _, target := range targets {
 		for _, hit := range candidates[target.key] {
 			hit.SessionID, hit.MessageID, hit.UserID = target.sessionID, target.messageID, target.userID
+			hit.AgentID, hit.ArchiveID = target.agentID, target.archiveID
 		}
 	}
 	return nil

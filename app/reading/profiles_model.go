@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/zwhu/memlane/app/api"
 )
 
 type ProfileDocument struct {
@@ -202,10 +203,12 @@ func (s *ProfilesState) Select(id string) bool {
 }
 
 func (s *ProfilesState) Invalidate(dataset string) {
-	matched := dataset == "" || strings.Contains(s.BodyKey, "/"+dataset+"/")
+	_, bodyKey, _ := strings.Cut(s.BodyKey, "/")
+	bodyDataset, _, hasBodyKey := strings.Cut(bodyKey, "/")
+	matched := dataset == "" || (hasBodyKey && api.SameDataset(bodyDataset, dataset))
 	if !matched {
 		for _, p := range s.Directory.Profiles {
-			if p.Document != nil && p.Document.Dataset == dataset {
+			if p.Document != nil && api.SameDataset(p.Document.Dataset, dataset) {
 				matched = true
 				break
 			}

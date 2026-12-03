@@ -8,10 +8,11 @@ import (
 )
 
 func matchesSessionItem(a, b Item) bool {
-	return a.Key() == b.Key() || (a.Session != nil && b.Session != nil &&
-		api.SameDataset(a.Dataset, b.Dataset) && a.ID == b.ID &&
-		(a.Session.User == "" || b.Session.User == "" || a.Session.User == b.Session.User) &&
-		(a.Session.Agent == "" || b.Session.Agent == "" || a.Session.Agent == b.Session.Agent))
+	if a.Session == nil || b.Session == nil {
+		return a.Key() == b.Key()
+	}
+	return api.SameDataset(a.Dataset, b.Dataset) && a.ID == b.ID &&
+		compatibleRecallSubject(a.Session.User, a.Session.Agent, b.Session.User, b.Session.Agent)
 }
 
 func (a *App) selectItem(s *pane, i Item) {
@@ -47,7 +48,7 @@ func (a *App) selectReadingItem(s *pane, i Item, human bool) {
 	s.SourceReturn = nil
 	a.resetOverviewFloor(s)
 	s.Error = ""
-	sameSelected := s.Selected != nil && s.Selected.Key() == i.Key()
+	sameSelected := s.Selected != nil && s.Selected.Key() == i.Key() && matchesSessionItem(*s.Selected, i)
 	if !sameSelected || keyForReading("", *s.Selected, generation) != keyForReading("", i, generation) {
 		s.Selected = &i
 	}
@@ -93,13 +94,23 @@ func (a *App) selectReadingItem(s *pane, i Item, human bool) {
 				return
 			}
 			s.Reading = false
+			recalledSession := sessionMatchesRawRecall(s.RawRecall, &i)
 			if err != nil {
+				if recalledSession {
+					withdrawRawRecallSession(s)
+				}
 				if i.Session != nil && !readingAuthDenied(err) {
 					s.Error = "原文暂时无法读取：" + err.Error()
 				} else {
 					s.Error = err.Error()
 				}
 				a.handleReadingFailure(i, err)
+				return
+			}
+			if recalledSession && sessionPage != nil &&
+				sessionPage.HistoryAvailable != nil && !*sessionPage.HistoryAvailable {
+				a.unavailableReadingItem(i)
+				withdrawRawRecallSession(s)
 				return
 			}
 			s.Selected = &result
@@ -111,10 +122,9 @@ func (a *App) selectReadingItem(s *pane, i Item, human bool) {
 			a.publishOverviewTitle(result)
 			kept := s.Items[:0]
 			updatedSession := false
-			recalledSession := s.RawRecall != nil && i.Session != nil && i.ID == s.RawRecall.SessionID
 			for _, row := range s.Items {
 				rowKey := row.Key()
-				if rowKey == result.Key() || (i.Session != nil && rowKey == i.Key()) || (recalledSession && matchesSessionItem(result, row)) {
+				if matchesSessionItem(result, row) && (recalledSession || rowKey == result.Key() || (i.Session != nil && rowKey == i.Key())) {
 					if result.Session != nil && s.RevealItem == rowKey {
 						s.RevealItem = result.Key()
 					}
@@ -147,6 +157,7 @@ func (a *App) selectReadingItem(s *pane, i Item, human bool) {
 			}
 			clear(s.Items[len(kept):])
 			s.Items = kept
+			a.advanceRawRecallSessionIfNeeded(s)
 		})
 		// The catalog already supplies available recall counts. Revalidate them
 		// independently so a slow stats request cannot hold back readable text.

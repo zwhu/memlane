@@ -274,6 +274,8 @@ type OverviewRecallHit struct {
 	SessionID  string `json:"session_id,omitempty"`
 	MessageID  string `json:"message_id,omitempty"`
 	UserID     string `json:"user_id,omitempty"`
+	AgentID    string `json:"agent_id,omitempty"`
+	ArchiveID  string `json:"archive_id,omitempty"`
 }
 
 func (h OverviewRecallHit) IsQA() bool { return isRawQARecallHit(h.Kind, h.DocumentID) }

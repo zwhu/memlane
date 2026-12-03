@@ -837,3 +837,26 @@ func TestScalingP1RawRecordsCursorV2AndSubagentChildrenPagination(t *testing.T) 
 		t.Fatalf("expected raw records sliding window %d, got %d", maxActiveListItems, len(s.Items))
 	}
 }
+
+func TestV2RawRecordsAcceptsEquivalentDatasetIdentities(t *testing.T) {
+	const compact = "123456789abc4def8123123456789abc"
+	const hyphenated = "12345678-9abc-4def-8123-123456789abc"
+	const other = "22345678-9abc-4def-8123-123456789abc"
+	session := &v2RawSessionEntry{Session: Session{ID: "archived", Dataset: hyphenated, User: "user", Agent: "agent", ArchiveBacked: true}}
+	doc := &Document{ID: "document", Dataset: hyphenated}
+	response := v2RawRecordsResponse{DatasetID: hyphenated, Items: []v2RawRecordItem{
+		{ItemKind: "session", Session: session},
+		{ItemKind: "document", Document: doc},
+	}}
+	rows, err := v2RawRecordsToItems(compact, response)
+	if err != nil || len(rows) != 2 || !rows[0].Session.ArchiveBacked {
+		t.Fatalf("equivalent datasets rejected: rows=%+v err=%v", rows, err)
+	}
+	for _, id := range []*string{&response.DatasetID, &session.Dataset, &doc.Dataset} {
+		*id = other
+		if _, err := v2RawRecordsToItems(compact, response); err == nil {
+			t.Fatal("accepted a different dataset")
+		}
+		*id = hyphenated
+	}
+}

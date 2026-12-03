@@ -434,3 +434,19 @@ func TestHeatmapCanvasFrameBudget(t *testing.T) {
 		})
 	}
 }
+
+func TestRecallGroupsSkipsCommonQA(t *testing.T) {
+	event := RecallEvent{Hits: []RecallHit{
+		{Dataset: "common", Document: "rawqa:turn", Kind: "qa"},
+		{Dataset: "common", Document: "doc", Kind: "knowledge"},
+		{Dataset: "project", Document: "rawqa:turn", Kind: "qa"},
+	}}
+	groups := RecallGroups(event, []shell.ProjectRef{
+		{Name: "Common", DatasetID: "common", Common: true},
+		{Name: "Project", DatasetID: "project"},
+	})
+	want := []RecallGroup{{"common", "Common", "knowledge", 1}, {"project", "Project", "qa", 1}}
+	if !slices.Equal(groups, want) {
+		t.Fatalf("recall groups = %+v, want %+v", groups, want)
+	}
+}

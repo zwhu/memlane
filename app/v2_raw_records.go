@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net/url"
 	"strconv"
+
+	"github.com/zwhu/memlane/app/api"
 )
 
 type v2RawSessionEntry struct {
@@ -84,7 +86,7 @@ func (c ProjectControlClient) sessionChildrenV2(ctx context.Context, projectID, 
 }
 
 func v2RawRecordsToItems(dataset string, resp v2RawRecordsResponse) ([]Item, error) {
-	if resp.DatasetID != "" && dataset != "" && resp.DatasetID != dataset {
+	if resp.DatasetID != "" && dataset != "" && !api.SameDataset(resp.DatasetID, dataset) {
 		return nil, fmt.Errorf("官方数据组不匹配")
 	}
 	ds := dataset
@@ -98,7 +100,7 @@ func v2RawRecordsToItems(dataset string, resp v2RawRecordsResponse) ([]Item, err
 			if entry.Session == nil || entry.Session.ID == "" {
 				continue
 			}
-			if entry.Session.Dataset != "" && ds != "" && entry.Session.Dataset != ds {
+			if entry.Session.Dataset != "" && ds != "" && !api.SameDataset(entry.Session.Dataset, ds) {
 				return nil, fmt.Errorf("官方会话身份不匹配")
 			}
 			base := rawSessionEntry{
@@ -135,7 +137,7 @@ func v2RawRecordsToItems(dataset string, resp v2RawRecordsResponse) ([]Item, err
 			if docCopy.Dataset == "" {
 				docCopy.Dataset = ds
 			}
-			if ds != "" && docCopy.Dataset != ds {
+			if ds != "" && !api.SameDataset(docCopy.Dataset, ds) {
 				return nil, fmt.Errorf("官方内容身份不匹配")
 			}
 			if documentKnowledge(docCopy) || derivedMaterial(docCopy) {

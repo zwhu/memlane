@@ -771,16 +771,18 @@ func TestInvalidateReadingUnifiedHooks(t *testing.T) {
 		t.Fatalf("built-in hook order = %v, want %v", names, wantOrder)
 	}
 
-	first := Item{Dataset: "ds-1", ID: "one", Body: "private body", BodyLoaded: true, Preview: "preview"}
+	const compact = "123456789abc4def8123123456789abc"
+	const hyphenated = "12345678-9abc-4def-8123-123456789abc"
+	first := Item{Dataset: hyphenated, ID: "one", Body: "private body", BodyLoaded: true, Preview: "preview"}
 	second := Item{Dataset: "ds-2", ID: "two", Body: "other body", BodyLoaded: true}
 	newPane := func(item Item) *pane {
 		return &pane{
 			Items: []Item{item}, Selected: &item, HomeAnchor: &item, SubagentParent: &item,
 			SubagentParentPage: &SessionHistoryPage{}, SessionSubagents: true, SourcePage: &SessionHistoryPage{Dataset: item.Dataset},
 			History: []Item{first, second}, RawCatalog: []Item{first, second},
-			DetailLists: map[string]*ui.ListState{"ds-1/one": {}, "ds-2/two": {}},
+			DetailLists: map[string]*ui.ListState{hyphenated + "/one": {}, "ds-2/two": {}},
 			Knowledge: knowledgeFeedState{
-				Catalog: []Item{first, second}, Measurements: map[string]knowledgeCardMeasurement{"ds-1/one": {}, "ds-2/two": {}},
+				Catalog: []Item{first, second}, Measurements: map[string]knowledgeCardMeasurement{hyphenated + "/one": {}, "ds-2/two": {}},
 				Appending: true, Prepending: true, NextCursor: "next", PrevCursor: "prev", HasPrev: true,
 			},
 			Loading: true, Locating: true, Reading: true, RawAppending: true, RawNextCursor: "raw",
@@ -799,7 +801,7 @@ func TestInvalidateReadingUnifiedHooks(t *testing.T) {
 	}
 	q1, q2, qAlias := newQueue(), newQueue(), newQueue()
 	a.access.Queues = map[string]*ProjectQueueState{
-		"project/ds-1": q1, "project/ds-2": q2, "alias/ds-1": qAlias,
+		"project/" + hyphenated: q1, "project/ds-2": q2, "alias/" + hyphenated: qAlias,
 	}
 
 	a.commonEdit = commonEditorState{Open: true, Existing: &Document{Dataset: first.Dataset}, Draft: CommonDraft{Body: first.Body},
@@ -807,7 +809,7 @@ func TestInvalidateReadingUnifiedHooks(t *testing.T) {
 	a.searchUI = unifiedSearchState{Open: true, Loading: true, Rows: []Item{first, second}, Submitted: "search"}
 	a.searchOrigin, a.searchAnchor, a.searchPane = &readingLocation{}, &second, p2
 	a.projectUI.InfoOpen = true
-	a.userProfiles = userProfilesState{Body: first.Body, BodyKey: "profile/ds-1/one", Reading: true}
+	a.userProfiles = userProfilesState{Body: first.Body, BodyKey: "profile/" + hyphenated + "/one", Reading: true}
 	a.graphController.Host, a.graphController.Selection, a.graphController.PendingLoad, a.graphController.Loading = graphFixtureHost(t, second.Dataset), "node", &graphLoad{}, true
 	a.recentScope, a.recent = "recent", []Item{second}
 	for _, item := range []Item{first, second} {
@@ -837,14 +839,14 @@ func TestInvalidateReadingUnifiedHooks(t *testing.T) {
 	a.registerReadingInvalidator("last", readingInvalidatorFunc(func(dataset string) { customCalls = append(customCalls, "last:"+dataset) }))
 	a.registerReadingInvalidator("probe", readingInvalidatorFunc(func(dataset string) {
 		customCalls = append(customCalls, "probe:"+dataset)
-		if a.authEpoch != 1 && dataset == first.Dataset || a.authEpoch != 2 && dataset == "" ||
+		if a.authEpoch != 1 && dataset == compact || a.authEpoch != 2 && dataset == "" ||
 			a.projectUI.InfoOpen || q1.Documents != nil || p1.Selected != nil {
 			t.Error("custom hook ran before the fence or a built-in hook")
 		}
 	}))
 
-	a.InvalidateReading(first.Dataset)
-	if !slices.Equal(customCalls, []string{"probe:ds-1", "last:ds-1"}) || cancelCount != 8 {
+	a.InvalidateReading(compact)
+	if !slices.Equal(customCalls, []string{"probe:" + compact, "last:" + compact}) || cancelCount != 8 {
 		t.Fatalf("scoped invalidation calls = %v, cancellations = %d", customCalls, cancelCount)
 	}
 	if a.commonEdit.Open || a.commonEdit.Existing != nil || a.commonEdit.Draft.Body != "" ||
@@ -908,7 +910,7 @@ func TestInvalidateReadingUnifiedHooks(t *testing.T) {
 	a.userProfiles.Body, a.userProfiles.BodyKey = second.Body, "profile/ds-2/two"
 	a.projectUI.InfoOpen = true
 	a.InvalidateReading("")
-	if !slices.Equal(customCalls, []string{"probe:ds-1", "last:ds-1", "probe:", "last:"}) {
+	if !slices.Equal(customCalls, []string{"probe:" + compact, "last:" + compact, "probe:", "last:"}) {
 		t.Fatalf("global invalidation hook order = %v", customCalls)
 	}
 	if a.commonEdit.Open || a.commonEdit.Existing != nil || a.userProfiles.Body != "" || a.userProfiles.ReadGeneration != 2 ||

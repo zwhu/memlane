@@ -178,7 +178,8 @@ func (a *App) startTitles(s *pane) {
 	scheduled := 0
 	for n := start; n < end && scheduled < maxTitlePreheatWindow; n++ {
 		row := s.Items[n]
-		if row.ReadingState == "ready" || row.Preview != "" {
+		if row.ReadingState == "ready" || row.Preview != "" ||
+			(s.RawRecall != nil && !s.RawRecall.UnavailableOnly && sessionMatchesRawRecall(s.RawRecall, &row)) {
 			continue
 		}
 		if row.Session == nil && (row.Kind != "知识" || row.Document == nil || (a.page != "通用知识" && readableDocumentTitle(*row.Document) != "")) {

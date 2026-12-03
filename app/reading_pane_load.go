@@ -159,20 +159,30 @@ func (a *App) load(s *pane) {
 				rows = append([]Item{*s.Selected}, rows...)
 			}
 			var recalledSession *Item
-			if s.RawRecall != nil && !s.RawRecall.UnavailableOnly && s.Selected != nil &&
-				s.Selected.Session != nil && s.Selected.ID == s.RawRecall.SessionID {
+			recall := s.RawRecall
+			initialRecallLoad := recall != nil && request == recall.InitialListRequest
+			if recall != nil && !recall.UnavailableOnly && sessionMatchesRawRecall(recall, s.Selected) {
 				for i := range rows {
-					if matchesSessionItem(*s.Selected, rows[i]) {
+					if sessionMatchesRawRecall(recall, &rows[i]) && matchesSessionItem(*s.Selected, rows[i]) {
 						recalledSession = &rows[i]
-						if s.RevealItem == s.Selected.Key() {
+						if initialRecallLoad {
 							s.RevealItem = rows[i].Key()
 						}
 						break
 					}
 				}
 				if recalledSession == nil {
-					rows = append([]Item{*s.Selected}, rows...)
-					recalledSession = &rows[0]
+					if initialRecallLoad {
+						row := *s.Selected
+						row.Body, row.Detail = "", nil
+						rows = append([]Item{row}, rows...)
+						recalledSession = &rows[0]
+					} else {
+						target := *s.Selected
+						clearUnavailableItem(&target)
+						target.Title = "会话"
+						recalledSession = &target
+					}
 				}
 			}
 			if refreshing && !rawCacheReady && !usedV2Common {
@@ -223,8 +233,10 @@ func (a *App) load(s *pane) {
 				return
 			}
 			if recalledSession != nil {
-				if !s.Reading && s.Selected.Detail == nil {
-					a.selectReadingItem(s, *recalledSession, false)
+				if !initialRecallLoad {
+					// Withdraw the old copy target while revalidating against history.
+					s.Selected = nil
+					a.selectReadingItem(s, rawRecallReadTarget(recall, *recalledSession), false)
 				}
 				return
 			}

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/zwhu/memlane/app/api"
 	"github.com/zwhu/memlane/internal/bootstrap"
 	kitui "github.com/zwhu/memlane/kit/ui"
 )
@@ -214,7 +215,8 @@ func (a *Controller) authEpoch() uint64 {
 // ClearProjectQueues withdraws cached queue data after the host advances its session fence.
 func (a *Controller) ClearProjectQueues(dataset string) {
 	for key, q := range a.access.Queues {
-		if dataset != "" && !strings.HasSuffix(key, "/"+dataset) {
+		i := strings.LastIndexByte(key, '/')
+		if dataset != "" && (i < 0 || !api.SameDataset(key[i+1:], dataset)) {
 			continue
 		}
 		resetProjectQueue(q)

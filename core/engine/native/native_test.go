@@ -860,3 +860,29 @@ func TestEdgeIndexesAndGraphPreservedOnV2Reopen(t *testing.T) {
 		t.Fatalf("filtered graph changed across reopen: before %+v %v, after %+v %v", beforeFiltered, filteredDocs, after, afterDocs)
 	}
 }
+
+func TestGetItemPrefersLiteralRawQAKnowledgeDocument(t *testing.T) {
+	e := openTest(t, nil)
+	ds, err := e.EnsureDataset(t.Context(), "rawqa collision")
+	must(t, err)
+	const body = "Literal knowledge document body."
+	execSQL(t, e, `INSERT INTO documents (id,dataset_id,kind,content,content_hash,created_at,updated_at)
+		VALUES ('rawqa:literal',?,'memory',?,'doc-hash','2026-12-01','2026-12-01')`, ds.ID, body)
+	execSQL(t, e, `INSERT INTO raw_entries (id,dataset_id,kind,session_id,user_id,idempotency_key,content_hash,payload_json,created_at)
+		VALUES ('literal',?,'qa','session','user','literal','raw-hash','{"question":"Archive turn question","answer":"Archive turn answer"}','2026-12-01')`, ds.ID)
+	raw := capture(t, e, ds.ID, "user", "session", engine.IngestKindCaptureQA, map[string]any{
+		"question": "Unshadowed raw question", "answer": "Unshadowed raw answer",
+	})
+
+	scope := engine.Scope{DatasetID: ds.ID}
+	item, err := e.GetItem(t.Context(), scope, "rawqa:literal")
+	must(t, err)
+	if item.Content != body || item.Kind == "raw_doc" {
+		t.Fatalf("literal knowledge document was shadowed: %+v", item)
+	}
+	item, err = e.GetItem(t.Context(), scope, RawQADocPrefix+raw.EntryID)
+	must(t, err)
+	if item.Kind != "raw_doc" || !strings.Contains(item.Content, "Unshadowed raw answer") {
+		t.Fatalf("unshadowed raw QA did not resolve: %+v", item)
+	}
+}

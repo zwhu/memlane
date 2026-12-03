@@ -199,8 +199,7 @@ func buildSessionDetailRows(a *App, s *pane, i Item, paged bool) []detailRow {
 		promptRole = "上游消息"
 	}
 	recall := s.RawRecall
-	showRecall := recall != nil && !recall.UnavailableOnly && i.Session != nil && i.ID == recall.SessionID &&
-		(recall.UserID == "" || i.Session.User == "" || i.Session.User == recall.UserID)
+	showRecall := sessionMatchesRawRecall(recall, &i)
 	for _, q := range i.Detail.QAs {
 		qBase := uniqueKey("q:" + q.ID)
 		var qChunks []string
@@ -223,7 +222,7 @@ func buildSessionDetailRows(a *App, s *pane, i Item, paged bool) []detailRow {
 				last:      idx == len(qChunks)-1,
 				truncated: q.QuestionTruncated,
 				messageID: q.ArchiveID,
-				recalled:  showRecall && q.ID != "" && recall.MessageIDs[q.ID],
+				recalled:  showRecall && qaMatchesRawRecall(recall, q),
 			})
 		}
 		aBase := uniqueKey("a:" + q.ID)
@@ -260,13 +259,16 @@ func buildSessionDetailRows(a *App, s *pane, i Item, paged bool) []detailRow {
 
 func (a *App) renderDetailRowList(c *ui.Context, s *pane, i Item, scrollKey string, scroll *ui.ScrollState, rows []detailRow) {
 	listState := projectDetailList(s, scrollKey)
-	if recall := s.RawRecall; recall != nil && recall.RevealMessage && i.Session != nil && i.ID == recall.SessionID {
+	if recall := s.RawRecall; sessionMatchesRawRecall(recall, &i) && recall.RevealMessage {
 		for idx, row := range rows {
 			if row.recalled {
 				listState.ScrollTo(idx, ui.Center)
 				recall.RevealMessage = false
 				break
 			}
+		}
+		if !s.Reading && (s.SourcePage == nil || !s.SourcePage.QAMore || recall.AutoAdvancePages >= maxRawRecallAutoAdvancePages) {
+			recall.RevealMessage = false
 		}
 	}
 	mdOpts := a.v4MarkdownOptions(fsReading)

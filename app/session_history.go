@@ -324,7 +324,11 @@ func (a *App) readSessionBatch(s *pane, qa, trace int, appendRows bool) {
 				return
 			}
 			s.Reading = false
+			recalledSession := sessionMatchesRawRecall(s.RawRecall, &item)
 			if err != nil {
+				if recalledSession {
+					s.RawRecall.RevealMessage = false
+				}
 				s.Error = "会话读取失败，请重新读取：" + err.Error()
 				if readingUnavailable(err) {
 					s.SourcePage = nil
@@ -333,6 +337,11 @@ func (a *App) readSessionBatch(s *pane, qa, trace int, appendRows bool) {
 				return
 			}
 			if page.HistoryAvailable != nil && !*page.HistoryAvailable {
+				if recalledSession {
+					a.unavailableReadingItem(item)
+					withdrawRawRecallSession(s)
+					return
+				}
 				page.QAs, page.Traces = nil, nil
 				page.QAOffset, page.TraceOffset = 0, 0
 				page.QAMore, page.TraceMore = false, false
@@ -373,6 +382,7 @@ func (a *App) readSessionBatch(s *pane, qa, trace int, appendRows bool) {
 			item.Detail, item.Body = &page.SessionDetail, sessionPageBody(page.SessionDetail)
 			item.SessionSummary = sessionCoverage(page.SessionDetail)
 			s.Selected, s.SourcePage = &item, &page
+			a.advanceRawRecallSessionIfNeeded(s)
 		})
 	}()
 }

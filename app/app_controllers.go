@@ -3,6 +3,9 @@ package app
 import (
 	"context"
 	"fmt"
+	"strings"
+	"time"
+
 	"github.com/egoist/mygo/ui"
 	"github.com/zwhu/memlane/app/api"
 	appgraph "github.com/zwhu/memlane/app/graph"
@@ -11,7 +14,6 @@ import (
 	"github.com/zwhu/memlane/app/settings"
 	"github.com/zwhu/memlane/app/shell"
 	kitui "github.com/zwhu/memlane/kit/ui"
-	"time"
 )
 
 // searchController owns unified search modal state, result-origin navigation,
@@ -39,7 +41,7 @@ func (c *searchController) clearSearchOrigin() {
 }
 func (c *searchController) invalidateReading(dataset string) {
 	c.invalidateUnifiedSearch(dataset)
-	if dataset == "" || (c.searchAnchor != nil && c.searchAnchor.Dataset == dataset) {
+	if dataset == "" || (c.searchAnchor != nil && api.SameDataset(c.searchAnchor.Dataset, dataset)) {
 		c.clearSearchOrigin()
 	}
 }
@@ -127,8 +129,18 @@ func (c *readingController) invalidateReading(dataset string) {
 	if c.titles != nil {
 		c.titles.Invalidate(dataset)
 	}
-	if c.detailChunks != nil {
-		c.detailChunks.Invalidate(dataset)
+	spellings := map[string]bool{dataset: true}
+	collect := func(ds string) {
+		if dataset != "" && api.SameDataset(ds, dataset) {
+			spellings[ds] = true
+		}
+	}
+	for key := range c.readingRevisions {
+		if datasetKeyMatches(key, dataset) {
+			ds, _, _ := strings.Cut(key, "/")
+			collect(ds)
+			delete(c.readingRevisions, key)
+		}
 	}
 	c.recentScope = ""
 	if c.recentCancel != nil {
@@ -141,7 +153,8 @@ func (c *readingController) invalidateReading(dataset string) {
 	} else if len(c.recent) > 0 {
 		kept := c.recent[:0]
 		for _, item := range c.recent {
-			if item.Dataset != dataset {
+			collect(item.Dataset)
+			if !api.SameDataset(item.Dataset, dataset) {
 				kept = append(kept, item)
 			}
 		}
@@ -156,8 +169,16 @@ func (c *readingController) invalidateReading(dataset string) {
 	for _, s := range c.panes {
 		if s != nil && !seen[s] {
 			seen[s] = true
+			visitPaneDatasets(s, collect)
+			for key := range s.DetailLists {
+				ds, _, _ := strings.Cut(key, "/")
+				collect(ds)
+			}
 			invalidateReadingPane(s, dataset)
 		}
+	}
+	for ds := range spellings {
+		c.detailChunks.Invalidate(ds)
 	}
 }
 

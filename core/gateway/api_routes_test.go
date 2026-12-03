@@ -1900,6 +1900,30 @@ func TestOverviewAndRecallEventsClassifyRawQAHits(t *testing.T) {
 	seed("tombstoned", dataset, "purged", "purged-session", "retained-row", "user", "capture_qa", "available", "2026-12-01")
 	seed("tombstone", compact, "", "purged-session", "", "user", "capture_qa", "deleted", "2026-12-02")
 	seed("empty-session", dataset, "unbound", "", "unbound-message", "user", "capture_qa", "available", "2026-12-02")
+	seed("legacy-only", dataset, "legacy-only", "legacy-only", "legacy-turn", "user", "capture_qa", "legacy_missing", "2026-12-02")
+	seed("tool-only", dataset, "tool-only", "tool-only", "tool-turn", "user", "capture_tool", "available", "2026-12-02")
+	seed("native-fallback", compact, "native-fallback", "native-session", "wrong-host-id", "", "capture_qa", "", "2026-12-02")
+	seed("native-nested", compact, "native-nested", "native-session", "wrong-host-id", "user", "capture_qa", "", "2026-12-02")
+	seed("native-object", compact, "native-object", "native-session", "wrong-host-id", "user", "capture_qa", "", "2026-12-02")
+	seed("native-root", compact, "native-root", "native-session", "wrong-host-id", "user", "capture_qa", "", "2026-12-02")
+	seed("native-missing", dataset, "native-missing", "no-catalog-session", "wrong-host-id", "user", "capture_qa", "", "2026-12-02")
+	seed("native-hidden", dataset, "native-hidden", "hidden-session", "wrong-host-id", "user", "capture_qa", "", "2026-12-02")
+	seed("hidden-archived", compact, "hidden-archived", "hidden-session", "legacy-turn", "different-user", "capture_qa", "legacy_missing", "2026-12-02")
+	for _, session := range []string{"native-session", "hidden-session"} {
+		must(t, store.UpsertCatalogSession(ctx, domain.CatalogSession{
+			DatasetID: dataset, SessionID: session, UserID: "user", AgentID: "archive-agent",
+		}))
+	}
+	_, err := store.DB().ExecContext(ctx, `UPDATE conversation SET payload_json=CASE id
+		WHEN 'native-fallback' THEN 'invalid legacy payload'
+		WHEN 'native-nested' THEN '{"content":{"qa_id":"nested-qa","question":"private-prompt-marker"}}'
+		WHEN 'native-root' THEN '{"qa_id":"root-qa"}'
+		WHEN 'native-object' THEN '{"qa_id":{"question":"private-prompt-marker"}}' END
+		WHERE id IN ('native-fallback','native-nested','native-root','native-object')`)
+	must(t, err)
+	var archiveID string
+	must(t, store.DB().QueryRowContext(ctx, "SELECT CAST(message_row_id AS TEXT) FROM conversation WHERE id='best'").Scan(&archiveID))
+
 	record := func(event string, docs ...string) {
 		t.Helper()
 		var hits []domain.RecallHit
@@ -1911,8 +1935,11 @@ func TestOverviewAndRecallEventsClassifyRawQAHits(t *testing.T) {
 	}
 	record("qa-only", "rawqa:turn")
 	record("mixed", "knowledge-doc", "rawqa:turn", "rawqa:literal", "rawqa:")
-	record("unavailable", "rawqa:gone", "rawqa:purged", "rawqa:missing", "rawqa:unbound")
-	qa := overviewRecallHit{DatasetID: compact, DocumentID: "rawqa:turn", Kind: "qa", SessionID: "session", MessageID: "message", UserID: "user"}
+	unavailable := []string{"rawqa:gone", "rawqa:purged", "rawqa:missing", "rawqa:unbound",
+		"rawqa:legacy-only", "rawqa:tool-only", "rawqa:native-missing", "rawqa:native-hidden"}
+	record("unavailable", unavailable...)
+	record("native", "rawqa:native-fallback", "rawqa:native-nested", "rawqa:native-root", "rawqa:native-object")
+	qa := overviewRecallHit{DatasetID: compact, DocumentID: "rawqa:turn", Kind: "qa", SessionID: "session", MessageID: "message", UserID: "user", AgentID: "archive-agent", ArchiveID: archiveID}
 	want := map[string]map[string]overviewRecallHit{
 		"qa-only": {"rawqa:turn": qa},
 		"mixed": {
@@ -1922,8 +1949,13 @@ func TestOverviewAndRecallEventsClassifyRawQAHits(t *testing.T) {
 			"rawqa:turn":    qa,
 		},
 		"unavailable": {},
+		"native":      {},
 	}
-	for _, id := range []string{"rawqa:gone", "rawqa:purged", "rawqa:missing", "rawqa:unbound"} {
+	for doc, id := range map[string]string{"rawqa:native-fallback": "native-fallback", "rawqa:native-nested": "nested-qa", "rawqa:native-root": "root-qa", "rawqa:native-object": "native-object"} {
+		want["native"][doc] = overviewRecallHit{DatasetID: compact, DocumentID: doc, Kind: "qa",
+			SessionID: "native-session", UserID: "user", AgentID: "archive-agent", MessageID: id}
+	}
+	for _, id := range unavailable {
 		want["unavailable"][id] = overviewRecallHit{DatasetID: compact, DocumentID: id, Kind: "qa"}
 	}
 	for _, path := range []string{"/api/overview/bootstrap", "/v1/overview/bootstrap", "/v1/knowledge/recall-events"} {
@@ -1949,5 +1981,29 @@ func TestOverviewAndRecallEventsClassifyRawQAHits(t *testing.T) {
 				t.Fatalf("recall hits = %#v, want %#v", got, want)
 			}
 		})
+	}
+}
+
+func TestKnowledgeRecallFilterMatchesDatasetAndDocumentUUIDSpellings(t *testing.T) {
+	s, store, _ := testServer(t, nil)
+	ctx := t.Context()
+	const dataset = "12345678-9abc-4def-8123-123456789abc"
+	const datasetHit = "123456789abc4def8123123456789abc"
+	const doc = "87654321-cba9-4fed-8123-987654321abc"
+	const docHit = "87654321cba94fed8123987654321abc"
+	must(t, store.UpsertProject(ctx, domain.Project{ID: "uuid-project", Name: "UUID", DatasetID: dataset}))
+	seedDoc(t, store, dataset, doc, "knowledge", "rules", time.Now(), 0)
+	seedDoc(t, store, dataset, "unrecalled", "knowledge", "rules", time.Now(), 0)
+	_, err := store.RecordRecallEvent(ctx, domain.RecallEventInput{AgentID: "agent", EventID: "uuid", Channel: "explicit",
+		Hits: []domain.RecallHit{{DatasetID: datasetHit, DocumentID: docHit}}})
+	must(t, err)
+	for _, route := range []string{"/api/knowledge", "/api/projects/uuid-project/knowledge"} {
+		got := decodeResponse[struct {
+			Items         []catalogItem `json:"items"`
+			TotalFiltered int           `json:"total_filtered"`
+		}](t, manage(t, s, "GET", route+"?recall_agent_id=agent&recall_event_id=uuid", "", 200))
+		if got.TotalFiltered != 1 || len(got.Items) != 1 || got.Items[0].DocID != doc {
+			t.Fatalf("%s recall filter returned %+v", route, got)
+		}
 	}
 }

@@ -52,7 +52,7 @@ func (a *App) ensureReadingInvalidators() []namedReadingInvalidator {
 
 func (a *App) invalidateProjectUI(dataset string) {
 	a.projectUI.InfoOpen = false
-	if a.projectUI.DeleteTarget != nil && (dataset == "" || a.projectUI.DeleteTarget.Dataset == dataset) {
+	if a.projectUI.DeleteTarget != nil && (dataset == "" || api.SameDataset(a.projectUI.DeleteTarget.Dataset, dataset)) {
 		a.projectUI.DeleteTarget = nil
 		a.projectUI.DeleteBusy = false
 		a.projectUI.DeleteError = ""
@@ -65,6 +65,17 @@ func (a *App) invalidateProjectUI(dataset string) {
 // It withdraws cached content and fences in-flight callbacks before any reset.
 func (a *App) InvalidateReading(dataset string) {
 	a.authEpoch++
+	for s, floor := range a.overviewSourceFloor {
+		if paneMatchesDataset(s, dataset) {
+			delete(a.overviewSourceFloor, s)
+			continue
+		}
+		for _, item := range s.History[:min(floor, len(s.History))] {
+			if api.SameDataset(item.Dataset, dataset) {
+				a.overviewSourceFloor[s]--
+			}
+		}
+	}
 	for _, entry := range a.ensureReadingInvalidators() {
 		entry.invalidator.invalidateReading(dataset)
 	}
@@ -72,6 +83,54 @@ func (a *App) InvalidateReading(dataset string) {
 
 func (c *overviewController) invalidateReading(dataset string) {
 	c.overview.Invalidate(dataset)
+}
+
+func datasetKeyMatches(key, dataset string) bool {
+	if dataset == "" {
+		return true
+	}
+	prefix, _, ok := strings.Cut(key, "/")
+	return ok && api.SameDataset(prefix, dataset)
+}
+
+func visitPaneDatasets(s *pane, visit func(string)) {
+	for _, rows := range [][]Item{s.Items, s.RawCatalog, s.Knowledge.Catalog, s.History} {
+		for _, row := range rows {
+			visit(row.Dataset)
+		}
+	}
+	for _, item := range []*Item{s.Selected, s.HomeAnchor, s.SubagentParent} {
+		if item != nil {
+			visit(item.Dataset)
+		}
+	}
+	for _, page := range []*SessionHistoryPage{s.SourcePage, s.SubagentParentPage} {
+		if page != nil {
+			visit(page.Dataset)
+		}
+	}
+	if s.RawRecall != nil {
+		visit(s.RawRecall.Dataset)
+	}
+}
+
+func paneMatchesDataset(s *pane, dataset string) bool {
+	if dataset == "" ||
+		(s.RawRecall != nil && api.SameDataset(s.RawRecall.Dataset, dataset)) ||
+		(s.SourcePage != nil && api.SameDataset(s.SourcePage.Dataset, dataset)) {
+		return true
+	}
+	for _, item := range []*Item{s.Selected, s.HomeAnchor, s.SubagentParent} {
+		if item != nil && api.SameDataset(item.Dataset, dataset) {
+			return true
+		}
+	}
+	for _, item := range s.Items {
+		if api.SameDataset(item.Dataset, dataset) {
+			return true
+		}
+	}
+	return false
 }
 
 func invalidateReadingPane(s *pane, dataset string) {
@@ -88,13 +147,7 @@ func invalidateReadingPane(s *pane, dataset string) {
 	s.Knowledge.Appending = false
 	s.Knowledge.Prepending = false
 	s.RawAppending = false
-	paneMatches := dataset == "" ||
-		(s.RawRecall != nil && api.SameDataset(s.RawRecall.Dataset, dataset)) ||
-		(len(s.Items) > 0 && s.Items[0].Dataset == dataset) ||
-		(s.Selected != nil && s.Selected.Dataset == dataset) ||
-		(s.HomeAnchor != nil && s.HomeAnchor.Dataset == dataset) ||
-		(s.SubagentParent != nil && s.SubagentParent.Dataset == dataset)
-	if paneMatches {
+	if paneMatchesDataset(s, dataset) {
 		s.RawRecall = nil
 		s.request++
 		s.Knowledge.NextCursor = ""
@@ -108,16 +161,9 @@ func invalidateReadingPane(s *pane, dataset string) {
 		s.CommonCursors = nil
 		s.CommonPageIndex = 0
 	}
-	if s.DetailLists != nil {
-		if dataset == "" {
-			clear(s.DetailLists)
-		} else {
-			prefix := dataset + "/"
-			for k := range s.DetailLists {
-				if strings.HasPrefix(k, prefix) {
-					delete(s.DetailLists, k)
-				}
-			}
+	for k := range s.DetailLists {
+		if datasetKeyMatches(k, dataset) {
+			delete(s.DetailLists, k)
 		}
 	}
 	if len(s.RawCatalog) > 0 {
@@ -128,7 +174,7 @@ func invalidateReadingPane(s *pane, dataset string) {
 		} else {
 			kept := s.RawCatalog[:0]
 			for _, row := range s.RawCatalog {
-				if row.Dataset != dataset {
+				if !api.SameDataset(row.Dataset, dataset) {
 					kept = append(kept, row)
 				}
 			}
@@ -148,7 +194,7 @@ func invalidateReadingPane(s *pane, dataset string) {
 		} else {
 			kept := s.Knowledge.Catalog[:0]
 			for _, row := range s.Knowledge.Catalog {
-				if row.Dataset != dataset {
+				if !api.SameDataset(row.Dataset, dataset) {
 					kept = append(kept, row)
 				}
 			}
@@ -160,27 +206,23 @@ func invalidateReadingPane(s *pane, dataset string) {
 			}
 		}
 	}
-	if s.Knowledge.Measurements != nil {
-		if dataset == "" {
-			clear(s.Knowledge.Measurements)
-		} else {
-			prefix := dataset + "/"
-			for k := range s.Knowledge.Measurements {
-				if strings.HasPrefix(k, prefix) {
-					delete(s.Knowledge.Measurements, k)
-				}
-			}
+	for k := range s.Knowledge.Measurements {
+		if datasetKeyMatches(k, dataset) {
+			delete(s.Knowledge.Measurements, k)
 		}
 	}
-	if s.HomeAnchor != nil && (dataset == "" || s.HomeAnchor.Dataset == dataset) {
+	if s.HomeAnchor != nil && (dataset == "" || api.SameDataset(s.HomeAnchor.Dataset, dataset)) {
 		s.HomeAnchor = nil
 	}
-	if s.SubagentParent != nil && (dataset == "" || s.SubagentParent.Dataset == dataset) {
+	if s.SubagentParent != nil && (dataset == "" || api.SameDataset(s.SubagentParent.Dataset, dataset)) {
 		s.SubagentParent = nil
 		s.SubagentParentPage = nil
 		s.SessionSubagents = false
 	}
-	if s.SourcePage != nil && (dataset == "" || s.SourcePage.Dataset == dataset) {
+	if s.SubagentParentPage != nil && (dataset == "" || api.SameDataset(s.SubagentParentPage.Dataset, dataset)) {
+		s.SubagentParentPage = nil
+	}
+	if s.SourcePage != nil && (dataset == "" || api.SameDataset(s.SourcePage.Dataset, dataset)) {
 		s.SourcePage = nil
 	}
 	if s.readCancel != nil {
@@ -189,7 +231,7 @@ func invalidateReadingPane(s *pane, dataset string) {
 	}
 	s.Reading = false
 	s.ReadingSource = false
-	if dataset == "" || (s.Selected != nil && s.Selected.Dataset == dataset) {
+	if dataset == "" || (s.Selected != nil && api.SameDataset(s.Selected.Dataset, dataset)) {
 		s.readRequest++
 		if s.Selected != nil {
 			s.Selected = nil
@@ -198,14 +240,14 @@ func invalidateReadingPane(s *pane, dataset string) {
 	}
 	history := s.History[:0]
 	for _, i := range s.History {
-		if dataset != "" && i.Dataset != dataset {
+		if dataset != "" && !api.SameDataset(i.Dataset, dataset) {
 			history = append(history, i)
 		}
 	}
 	clear(s.History[len(history):])
 	s.History = history
 	for n, i := range s.Items {
-		if dataset == "" || i.Dataset == dataset {
+		if dataset == "" || api.SameDataset(i.Dataset, dataset) {
 			clearUnavailableItem(&s.Items[n])
 		}
 	}

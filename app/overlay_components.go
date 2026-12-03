@@ -58,10 +58,17 @@ func (a *App) itemList(c *ui.Context, s *pane, common bool) {
 	} else if s.SubagentParent != nil {
 		listItem = s.SubagentParent
 	}
+	recalled := sessionMatchesRawRecall(s.RawRecall, listItem)
 	for n, item := range s.Items {
-		if listItem != nil && listItem.Key() == item.Key() {
+		if listItem == nil {
+			break
+		}
+		if listItem.Key() == item.Key() {
 			s.ListSelection = n
 			break
+		}
+		if recalled && s.RevealItem == item.Key() && matchesSessionItem(*listItem, item) {
+			s.ListSelection = n
 		}
 	}
 	s.WidgetList.Key = func(n int) any { return s.Items[n].Key() }
@@ -73,9 +80,12 @@ func (a *App) itemList(c *ui.Context, s *pane, common bool) {
 		return s.Items[n].Title
 	}
 	s.WidgetList.Selected = &s.ListSelection
-	if s.Selected != nil && s.RevealItem == s.Selected.Key() && s.ListSelection >= 0 {
+	if s.Selected != nil && s.ListSelection >= 0 &&
+		(s.RevealItem == s.Selected.Key() || (recalled && s.RevealItem == s.Items[s.ListSelection].Key())) {
 		s.WidgetList.ScrollTo(s.ListSelection, ui.Center)
-		s.RevealItem = ""
+		if !(s.Loading && s.RawRecall != nil) {
+			s.RevealItem = ""
+		}
 	}
 	ui.Themed(c, listTheme).Grow(1).MinHeight(0).FillWidth().Background(ui.Transparent).Children(func() {
 		ui.List(c.Key("items-"+a.routeKey()), &s.WidgetList, len(s.Items), func(n int) {

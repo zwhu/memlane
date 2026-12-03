@@ -186,7 +186,7 @@ func RecallGroups(event RecallEvent, projects []shell.ProjectRef) []RecallGroup 
 		if knowledgeCount > 0 {
 			groups = append(groups, RecallGroup{p.DatasetID, p.Name, "knowledge", knowledgeCount})
 		}
-		if qaCount > 0 {
+		if qaCount > 0 && !p.Common {
 			groups = append(groups, RecallGroup{p.DatasetID, p.Name, "qa", qaCount})
 		}
 	}

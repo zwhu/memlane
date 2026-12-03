@@ -152,7 +152,7 @@ func (s *Server) queryKnowledge(ctx context.Context, db sqlRead, r *http.Request
 		args = append(args, in.day)
 	}
 	if in.agent != "" {
-		from += ` AND EXISTS(SELECT 1 FROM recall_hits h WHERE h.agent_id=? AND h.event_id=? AND h.dataset_id=d.dataset_id AND h.document_id=d.doc_id)`
+		from += ` AND EXISTS(SELECT 1 FROM recall_hits h WHERE h.agent_id=? AND h.event_id=? AND memlane_catalog_identity(h.dataset_id)=memlane_catalog_identity(d.dataset_id) AND memlane_catalog_identity(h.document_id)=memlane_catalog_identity(d.doc_id))`
 		args = append(args, in.agent, in.event)
 	}
 	type count struct {

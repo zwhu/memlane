@@ -1654,3 +1654,48 @@ func TestNativeDailyRuntimeConfigDoesNotSelfBlock(t *testing.T) {
 		})
 	}
 }
+
+func TestNativeGatewayReadsLiteralRawQAKnowledgeDocument(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	store, err := domain.OpenStore(filepath.Join(dir, "memlane.sqlite3"))
+	require(t, err)
+	t.Cleanup(func() { require(t, store.Close()) })
+	dbPath := filepath.Join(dir, "memory.sqlite3")
+	eng, err := native.Open(ctx, native.Config{DBPath: dbPath})
+	require(t, err)
+	t.Cleanup(func() { require(t, eng.Close()) })
+	ds, err := eng.EnsureDataset(ctx, "Literal raw QA knowledge")
+	require(t, err)
+	require(t, store.UpsertProject(ctx, domain.Project{ID: "rawqa-literal", Name: "Literal raw QA", DatasetID: ds.ID}))
+	scope := engine.Scope{DatasetID: ds.ID, UserID: "reader"}
+	const knowledgeBody = "Literal rawqa knowledge body."
+	ordinary, err := eng.Ingest(ctx, engine.IngestRequest{Scope: scope, Kind: engine.IngestKindCaptureQA,
+		SourceMeta: engine.SourceMeta{SessionID: "session"},
+		Content:    map[string]any{"question": "Original question", "answer": "Unshadowed QA answer"}})
+	require(t, err)
+	db, err := sql.Open("sqlite", dbPath)
+	require(t, err)
+	t.Cleanup(func() { require(t, db.Close()) })
+	_, err = db.ExecContext(ctx, `INSERT INTO raw_entries (id,dataset_id,kind,session_id,user_id,idempotency_key,content_hash,payload_json,created_at)
+		VALUES ('literal',?,'qa','session','reader','literal','raw-hash','{"question":"Original question","answer":"Colliding QA answer"}','2026-12-01')`, ds.ID)
+	require(t, err)
+	_, err = db.ExecContext(ctx, `INSERT INTO documents (id,dataset_id,kind,content,content_hash,created_at,updated_at)
+		VALUES ('rawqa:literal',?,'memory',?,'doc-hash','2026-12-01','2026-12-01')`, ds.ID, knowledgeBody)
+	require(t, err)
+	require(t, store.UpsertCatalogDoc(ctx, domain.CatalogDoc{DatasetID: ds.ID, DocID: "rawqa:literal", Kind: "knowledge", IsKnowledge: true}))
+
+	s, err := gateway.NewServer(gateway.Config{Store: store, Engine: eng, ManagementToken: nativeTestManagement})
+	require(t, err)
+	t.Cleanup(func() { require(t, s.Shutdown(context.Background())) })
+	for _, tc := range []struct {
+		doc, want string
+		exact     bool
+	}{{"rawqa:literal", knowledgeBody, true}, {native.RawQADocPrefix + ordinary.EntryID, "Unshadowed QA answer", false}} {
+		body := nativeHandlerRequest(t, s.Handler(), "GET", "/api/knowledge/"+ds.ID+"/"+tc.doc+"/body", "", http.StatusOK)
+		content, _ := body["content"].(string)
+		if body["document_id"] != tc.doc || (tc.exact && content != tc.want) || !strings.Contains(content, tc.want) {
+			t.Fatalf("document %s returned %+v, want %q", tc.doc, body, tc.want)
+		}
+	}
+}

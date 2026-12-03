@@ -1,5 +1,7 @@
 package overview
 
+import "github.com/zwhu/memlane/app/api"
+
 func failureDetailMatchesDataset(detail *FailureDetail, dataset string) (matched, known bool) {
 	if detail == nil {
 		return false, false
@@ -9,7 +11,7 @@ func failureDetailMatchesDataset(detail *FailureDetail, dataset string) (matched
 			continue
 		}
 		known = true
-		if ds == dataset {
+		if api.SameDataset(ds, dataset) {
 			return true, true
 		}
 	}
@@ -18,7 +20,7 @@ func failureDetailMatchesDataset(detail *FailureDetail, dataset string) (matched
 			continue
 		}
 		known = true
-		if rec.Dataset == dataset {
+		if api.SameDataset(rec.Dataset, dataset) {
 			return true, true
 		}
 	}
@@ -29,17 +31,17 @@ func overviewEventMatchesDataset(ev Event, dataset string) bool {
 	if dataset == "" {
 		return true
 	}
-	if ev.Record.Dataset == dataset {
+	if api.SameDataset(ev.Record.Dataset, dataset) {
 		return true
 	}
 	for _, f := range ev.Failures {
-		if f.Dataset == dataset {
+		if api.SameDataset(f.Dataset, dataset) {
 			return true
 		}
 	}
 	if ev.Recall != nil {
 		for _, hit := range ev.Recall.Hits {
-			if hit.Dataset == dataset {
+			if api.SameDataset(hit.Dataset, dataset) {
 				return true
 			}
 		}
@@ -79,7 +81,7 @@ func (a *ControllerOf[T]) Invalidate(dataset string) {
 		if len(v.DayItems) > 0 {
 			keptDay := make([]T, 0, len(v.DayItems))
 			for _, i := range v.DayItems {
-				if a.Describe(i).Dataset != dataset {
+				if !api.SameDataset(a.Describe(i).Dataset, dataset) {
 					keptDay = append(keptDay, i)
 				}
 			}
@@ -106,13 +108,13 @@ func (a *ControllerOf[T]) Invalidate(dataset string) {
 						expandedMatchesEvent = true
 					}
 				}
-				if ev.Record.Dataset == dataset {
+				if api.SameDataset(ev.Record.Dataset, dataset) {
 					continue
 				}
 				if len(ev.Failures) > 0 {
 					keptFailures := make([]ActivityRow, 0, len(ev.Failures))
 					for _, f := range ev.Failures {
-						if f.Dataset != dataset {
+						if !api.SameDataset(f.Dataset, dataset) {
 							keptFailures = append(keptFailures, f)
 						}
 					}
@@ -124,7 +126,7 @@ func (a *ControllerOf[T]) Invalidate(dataset string) {
 				if ev.Recall != nil {
 					keptHits := make([]RecallHit, 0, len(ev.Recall.Hits))
 					for _, h := range ev.Recall.Hits {
-						if h.Dataset != dataset {
+						if !api.SameDataset(h.Dataset, dataset) {
 							keptHits = append(keptHits, h)
 						}
 					}
@@ -149,7 +151,7 @@ func (a *ControllerOf[T]) Invalidate(dataset string) {
 		if len(v.History) > 0 {
 			keptHistory := make([]Event, 0, len(v.History))
 			for _, ev := range v.History {
-				if ev.Record.Dataset != dataset {
+				if !api.SameDataset(ev.Record.Dataset, dataset) {
 					keptHistory = append(keptHistory, ev)
 				}
 			}
@@ -159,7 +161,7 @@ func (a *ControllerOf[T]) Invalidate(dataset string) {
 	if a.WithdrawItem == nil {
 		var kept []T
 		for _, item := range v.Snapshot.Knowledge {
-			if dataset != "" && a.Describe(item).Dataset != dataset {
+			if dataset != "" && !api.SameDataset(a.Describe(item).Dataset, dataset) {
 				kept = append(kept, item)
 			}
 		}
@@ -167,7 +169,7 @@ func (a *ControllerOf[T]) Invalidate(dataset string) {
 		return
 	}
 	for n, i := range v.Snapshot.Knowledge {
-		if dataset == "" || a.Describe(i).Dataset == dataset {
+		if dataset == "" || api.SameDataset(a.Describe(i).Dataset, dataset) {
 			a.WithdrawItem(&v.Snapshot.Knowledge[n])
 		}
 	}

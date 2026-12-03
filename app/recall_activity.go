@@ -12,20 +12,81 @@ import (
 type RecallHit = appoverview.RecallHit
 type RecallEvent = appoverview.RecallEvent
 
+const maxRawRecallAutoAdvancePages = 10
+
 type rawRecallContext struct {
-	Dataset, SessionID, UserID  string
-	TotalHits, UnavailableCount int
-	UnavailableOnly             bool
-	MessageIDs                  map[string]bool
-	RevealMessage               bool
-	Sessions                    []rawRecallSessionTarget
-	SessionIndex                int
+	Dataset, SessionID, UserID, AgentID string
+	ArchiveBacked                       bool
+	ArchiveIDs, MessageIDs              map[string]bool
+	TotalHits, UnavailableCount         int
+	UnavailableOnly                     bool
+	RevealMessage                       bool
+	Sessions                            []rawRecallSessionTarget
+	SessionIndex                        int
+	InitialListRequest                  uint64
+	AutoAdvancePages                    int
 }
 
 type rawRecallSessionTarget struct {
-	SessionID, UserID string
-	MessageIDs        map[string]bool
-	HitCount          int
+	SessionID, UserID, AgentID string
+	ArchiveBacked              bool
+	ArchiveIDs, MessageIDs     map[string]bool
+	HitCount                   int
+}
+
+func compatibleRecallSubject(user, agent, otherUser, otherAgent string) bool {
+	return (user == "" || otherUser == "" || user == otherUser) &&
+		(agent == "" || otherAgent == "" || agent == otherAgent)
+}
+
+func sessionMatchesRawRecall(recall *rawRecallContext, item *Item) bool {
+	return recall != nil && item != nil && item.Session != nil &&
+		api.SameDataset(recall.Dataset, item.Dataset) && recall.SessionID == item.ID &&
+		compatibleRecallSubject(recall.UserID, recall.AgentID, item.Session.User, item.Session.Agent)
+}
+
+func qaMatchesRawRecall(recall *rawRecallContext, q QA) bool {
+	if recall == nil || recall.UnavailableOnly {
+		return false
+	}
+	if len(recall.ArchiveIDs) > 0 && q.ArchiveID != "" {
+		return recall.ArchiveIDs[q.ArchiveID]
+	}
+	return q.ID != "" && recall.MessageIDs[q.ID]
+}
+
+func sessionHasRecalledQA(recall *rawRecallContext, qas []QA) bool {
+	for _, q := range qas {
+		if qaMatchesRawRecall(recall, q) {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) advanceRawRecallSessionIfNeeded(s *pane) {
+	if s == nil || s.RawRecall == nil || !s.RawRecall.RevealMessage || s.RawRecall.UnavailableOnly ||
+		!sessionMatchesRawRecall(s.RawRecall, s.Selected) || s.Selected.Detail == nil {
+		return
+	}
+	recall := s.RawRecall
+	if sessionHasRecalledQA(recall, s.Selected.Detail.QAs) {
+		return
+	}
+	if s.SourcePage != nil && s.SourcePage.QAMore && recall.AutoAdvancePages < maxRawRecallAutoAdvancePages && !s.Reading {
+		recall.AutoAdvancePages++
+		a.readSessionBatch(s, len(s.SourcePage.QAs), 0, true)
+		return
+	}
+	recall.RevealMessage = false
+}
+
+func withdrawRawRecallSession(s *pane) {
+	s.RawRecall.RevealMessage = false
+	s.RawRecall.UnavailableOnly = true
+	s.Selected, s.SourcePage = nil, nil
+	s.RevealItem = ""
+	s.SessionTools, s.SessionSubagents = false, false
 }
 
 func (c ProjectControlClient) recallEvents(ctx context.Context, limit int) ([]RecallEvent, bool, error) {
@@ -93,7 +154,7 @@ func (a *App) openRecalledCards(event RecallEvent, dataset, kind string) {
 
 func (a *App) openRecalledQA(event RecallEvent, dataset string) {
 	recall := &rawRecallContext{}
-	bySession := map[string]int{}
+	bySession := map[string][]int{}
 	for _, hit := range event.Hits {
 		if !api.SameDataset(hit.Dataset, dataset) || !hit.IsQA() {
 			continue
@@ -104,18 +165,37 @@ func (a *App) openRecalledQA(event RecallEvent, dataset string) {
 			recall.UnavailableCount++
 			continue
 		}
-		index, found := bySession[sessionID]
-		if !found {
+		index := -1
+		for _, candidate := range bySession[sessionID] {
+			target := recall.Sessions[candidate]
+			if !compatibleRecallSubject(target.UserID, target.AgentID, hit.UserID, hit.AgentID) {
+				continue
+			}
+			if index >= 0 {
+				index = -1
+				break
+			}
+			index = candidate
+		}
+		if index < 0 {
 			index = len(recall.Sessions)
-			bySession[sessionID] = index
-			recall.Sessions = append(recall.Sessions, rawRecallSessionTarget{SessionID: sessionID, MessageIDs: map[string]bool{}})
+			bySession[sessionID] = append(bySession[sessionID], index)
+			recall.Sessions = append(recall.Sessions, rawRecallSessionTarget{
+				SessionID: sessionID, MessageIDs: map[string]bool{}, ArchiveIDs: map[string]bool{},
+			})
 		}
 		target := &recall.Sessions[index]
 		target.HitCount++
 		if target.UserID == "" {
 			target.UserID = hit.UserID
 		}
-		if hit.MessageID != "" {
+		if target.AgentID == "" {
+			target.AgentID = hit.AgentID
+		}
+		if hit.ArchiveID != "" {
+			target.ArchiveBacked = true
+			target.ArchiveIDs[hit.ArchiveID] = true
+		} else if hit.MessageID != "" {
 			target.MessageIDs[hit.MessageID] = true
 		}
 	}
@@ -129,6 +209,7 @@ func (a *App) openRecalledQA(event RecallEvent, dataset string) {
 		a.navigateKind("知识", index, "原始记录")
 		s := a.state()
 		recall.Dataset = p.Dataset
+		recall.InitialListRequest = s.request
 		recall.UnavailableOnly = len(recall.Sessions) == 0
 		s.RawRecall = recall
 		if recall.UnavailableOnly {
@@ -149,25 +230,46 @@ func (a *App) openRawRecallSession(s *pane, index int) {
 	}
 	primary := recall.Sessions[index]
 	recall.SessionIndex = index
-	recall.SessionID, recall.UserID, recall.MessageIDs = primary.SessionID, primary.UserID, primary.MessageIDs
-	recall.RevealMessage = len(primary.MessageIDs) > 0
+	recall.SessionID, recall.UserID, recall.AgentID = primary.SessionID, primary.UserID, primary.AgentID
+	recall.ArchiveBacked, recall.ArchiveIDs, recall.MessageIDs = primary.ArchiveBacked, primary.ArchiveIDs, primary.MessageIDs
+	recall.UnavailableOnly = false
+	recall.AutoAdvancePages = 0
+	recall.RevealMessage = len(primary.ArchiveIDs) > 0 || len(primary.MessageIDs) > 0
+	rowIndex, matches := -1, 0
 	for index, row := range s.Items {
-		if row.Session != nil && row.ID == primary.SessionID &&
-			(primary.UserID == "" || row.Session.User == "" || row.Session.User == primary.UserID) {
-			if row.Session.User == "" && primary.UserID != "" {
-				session := *row.Session
-				session.User = primary.UserID
-				row.Session = &session
-				s.Items[index] = row
-			}
-			s.RevealItem = row.Key()
-			a.selectReadingItem(s, row, false)
-			return
+		if !sessionMatchesRawRecall(recall, &row) {
+			continue
 		}
+		if row.Session.User == primary.UserID && row.Session.Agent == primary.AgentID {
+			rowIndex, matches = index, 1
+			break
+		}
+		rowIndex, matches = index, matches+1
+	}
+	if matches == 1 {
+		target := rawRecallReadTarget(recall, s.Items[rowIndex])
+		s.Items[rowIndex] = target
+		s.RevealItem = target.Key()
+		a.selectReadingItem(s, target, false)
+		return
 	}
 	target := Item{ID: primary.SessionID, Dataset: recall.Dataset, Kind: "会话", Title: "会话",
-		Session: &Session{ID: primary.SessionID, Dataset: recall.Dataset, User: primary.UserID}}
+		Session: &Session{ID: primary.SessionID, Dataset: recall.Dataset, User: primary.UserID,
+			Agent: primary.AgentID, ArchiveBacked: primary.ArchiveBacked}}
 	s.Items = append([]Item{target}, s.Items...)
 	s.RevealItem = target.Key()
 	a.selectReadingItem(s, target, false)
+}
+
+func rawRecallReadTarget(recall *rawRecallContext, row Item) Item {
+	session := *row.Session
+	if session.User == "" {
+		session.User = recall.UserID
+	}
+	if session.Agent == "" {
+		session.Agent = recall.AgentID
+	}
+	session.ArchiveBacked = session.ArchiveBacked || recall.ArchiveBacked
+	row.Session = &session
+	return row
 }

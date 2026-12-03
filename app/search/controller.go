@@ -170,7 +170,7 @@ func (c *ControllerOf[T, L]) Invalidate(dataset string) {
 	}
 	rows := s.Rows[:0]
 	for _, row := range s.Rows {
-		if c.Describe(row).DatasetID != dataset {
+		if !api.SameDataset(c.Describe(row).DatasetID, dataset) {
 			rows = append(rows, row)
 		}
 	}

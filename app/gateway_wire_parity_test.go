@@ -62,22 +62,31 @@ func TestGatewayWireParityOverviewRawQARecallHits(t *testing.T) {
 	store, err := domain.OpenStore(filepath.Join(t.TempDir(), "memlane.sqlite3"))
 	check(err)
 	t.Cleanup(func() { check(store.Close()) })
-	const dataset = "project-ds"
+	const dataset = "12345678-9abc-4def-8123-123456789abc"
+	const compact = "123456789abc4def8123123456789abc"
+	const docID = "87654321-cba9-4fed-8123-987654321abc"
+	const compactDoc = "87654321cba94fed8123987654321abc"
 	check(store.UpsertProject(ctx, domain.Project{ID: "project", Name: "Project", DatasetID: dataset}))
-	check(store.UpsertCatalogDoc(ctx, domain.CatalogDoc{DatasetID: dataset, DocID: "lesson", Kind: "knowledge", IsKnowledge: true}))
+	for _, doc := range []string{docID, "rawqa:literal"} {
+		check(store.UpsertCatalogDoc(ctx, domain.CatalogDoc{DatasetID: dataset, DocID: doc, Kind: "knowledge", IsKnowledge: true}))
+	}
 	_, err = store.DB().ExecContext(ctx, `INSERT INTO conversation
-		(id,dataset_id,entry_id,session_id,message_id,user_id,agent_id,kind,archive_state)
-		VALUES('archive-row',?,'entry','session','message','user','agent','capture_qa','available')`, dataset)
+		(id,dataset_id,entry_id,session_id,message_id,user_id,agent_id,kind,archive_state,event_at,payload_json)
+		VALUES('archive-row',?,'entry','session','message','user','archive-agent','capture_qa','available','2026-12-03T01:00:00Z','{"content":{"question":"private prompt","answer":"target answer"}}'),
+		('duplicate',?,'duplicate','session','message','user','archive-agent','capture_qa','available','2026-12-03T01:00:00Z','{"content":{"question":"duplicate prompt","answer":"duplicate answer"}}'),
+		('other-agent',?,'other','session','message','user','other-agent','capture_qa','available','2026-12-03T01:00:00Z','{"content":{"question":"other prompt","answer":"other answer"}}')`, dataset, dataset, dataset)
 	check(err)
+	var archiveID string
+	check(store.DB().QueryRowContext(ctx, "SELECT CAST(message_row_id AS TEXT) FROM conversation WHERE id='archive-row'").Scan(&archiveID))
 	_, err = store.RecordRecallEvent(ctx, domain.RecallEventInput{
-		AgentID: "agent", EventID: "mixed", Channel: "explicit",
-		Hits: []domain.RecallHit{{DatasetID: dataset, DocumentID: "lesson"}, {DatasetID: dataset, DocumentID: "rawqa:entry"}},
+		AgentID: "search-agent", EventID: "mixed", Channel: "explicit",
+		Hits: []domain.RecallHit{{DatasetID: compact, DocumentID: compactDoc}, {DatasetID: compact, DocumentID: "rawqa:entry"}},
 	})
 	check(err)
 	const token = "wire-parity-raw-qa-recall-token-32"
 	tokenFile := filepath.Join(t.TempDir(), "manager.token")
 	check(os.WriteFile(tokenFile, []byte(token), 0o600))
-	server, err := gateway.NewServer(gateway.Config{Store: store, Engine: wireEngine{}, ManagementToken: token})
+	server, err := gateway.NewServer(gateway.Config{Store: store, Engine: wireEngine{}, ManagementToken: token, RawSessionsFromMessages: true})
 	check(err)
 	t.Cleanup(func() { check(server.Shutdown(context.Background())) })
 	const base = "http://127.0.0.1:61255"
@@ -98,16 +107,17 @@ func TestGatewayWireParityOverviewRawQARecallHits(t *testing.T) {
 			apiSnapshot.RecallEvents, controlSnapshot.RecallEvents, receipts, hydrated.Events)
 	}
 	want := []RecallHit{
-		{Dataset: dataset, Document: "lesson", Kind: "knowledge"},
-		{Dataset: dataset, Document: "rawqa:entry", Kind: "qa", SessionID: "session", MessageID: "message", UserID: "user"},
+		{Dataset: compact, Document: compactDoc, Kind: "knowledge"},
+		{Dataset: compact, Document: "rawqa:entry", Kind: "qa", SessionID: "session", MessageID: "message", UserID: "user", AgentID: "archive-agent", ArchiveID: archiveID},
 	}
 	apiHits := apiSnapshot.RecallEvents[0].Hits
 	if len(apiHits) != 2 {
 		t.Fatalf("typed bootstrap hits: %+v", apiHits)
 	}
 	for _, hit := range apiHits {
-		if hit.IsQA() != (hit.DocumentID == "rawqa:entry") {
-			t.Errorf("unexpected typed recall classification: %+v", hit)
+		if hit.IsQA() != (hit.DocumentID == "rawqa:entry") ||
+			(hit.IsQA() && (hit.AgentID != "archive-agent" || hit.ArchiveID != archiveID)) {
+			t.Errorf("unexpected typed recall hit: %+v", hit)
 		}
 	}
 	for name, got := range map[string][]RecallHit{
@@ -118,6 +128,46 @@ func TestGatewayWireParityOverviewRawQARecallHits(t *testing.T) {
 		slices.SortFunc(got, func(a, b RecallHit) int { return strings.Compare(a.Document, b.Document) })
 		if !slices.Equal(got, want) {
 			t.Errorf("%s hits = %+v, want %+v", name, got, want)
+		}
+	}
+	options := api.KnowledgePageOptions{RecallAgentID: "search-agent", RecallEventID: "mixed"}
+	knowledge, err := client.ListKnowledge(ctx, options)
+	check(err)
+	assertKnowledge := func(page api.KnowledgePage) {
+		t.Helper()
+		if page.TotalFiltered != 1 || len(page.Items) != 1 || page.Items[0].DocID != docID {
+			t.Fatalf("UUID recall filter returned %+v", page)
+		}
+	}
+	assertKnowledge(knowledge)
+	var projectKnowledge api.KnowledgePage
+	check(control.request(ctx, "GET", "/api/projects/project/knowledge?recall_agent_id=search-agent&recall_event_id=mixed", nil, &projectKnowledge))
+	assertKnowledge(projectKnowledge)
+	body, err := client.GetKnowledgeDocumentBody(ctx, dataset, "rawqa:literal")
+	check(err)
+	if body.DocumentID != "rawqa:literal" || body.Content != "Document text" {
+		t.Fatalf("literal rawqa document failed wire reading: %+v", body)
+	}
+
+	var ambiguous SessionHistoryPage
+	err = control.request(ctx, "GET", "/v1/raw-records/session-history?dataset_id="+compact+"&session_id=session&user_id=user", nil, &ambiguous)
+	if status, ok := httpStatusCode(err); !ok || status != http.StatusConflict {
+		t.Fatalf("ambiguous history without agent_id = %v, want 409", err)
+	}
+	a, updates := p1TestApp(t, base, base, tokenFile)
+	a.Client.HTTP = httpClient
+	a.Config.Projects[0].ID, a.Config.Projects[0].Dataset = "project", compact
+	a.openRecalledQA(*hydrated.Events[0].Recall, dataset)
+	pane := a.state()
+	drainReading(t, updates, func() bool { return !pane.Loading && !pane.Reading })
+	if pane.Selected == nil || pane.Selected.Session.Agent != "archive-agent" || !pane.Selected.Session.ArchiveBacked ||
+		pane.Selected.Detail == nil || len(pane.Selected.Detail.QAs) != 2 {
+		t.Fatalf("recall did not open the correct agent's history: selected=%+v error=%q", pane.Selected, pane.Error)
+	}
+	for _, qa := range pane.Selected.Detail.QAs {
+		if qa.ID != "message" || qaMatchesRawRecall(pane.RawRecall, qa) != (qa.ArchiveID == archiveID) ||
+			(qa.ArchiveID == archiveID && qa.Answer != "target answer") {
+			t.Fatalf("archive ID did not resolve the exact QA: %+v", qa)
 		}
 	}
 }

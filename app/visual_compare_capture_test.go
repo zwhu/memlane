@@ -168,15 +168,15 @@ func TestCaptureVisualCompareScreenshots(t *testing.T) {
 		}
 		archive.projectUI.DeleteTarget = nil
 		panel.RawRecall = &rawRecallContext{
-			Dataset: session.Dataset, SessionID: session.ID, UserID: session.User,
-			TotalHits: 1, MessageIDs: map[string]bool{"turn-1": true}, RevealMessage: true,
+			Dataset: session.Dataset, SessionID: session.ID, UserID: session.User, AgentID: session.Agent,
+			ArchiveBacked: true, ArchiveIDs: map[string]bool{"109": true}, TotalHits: 1, RevealMessage: true,
 		}
 		save("raw-recall-session", tArchive, dark)
 		if _, ok := tArchive.Find("本次召回"); !ok || !tArchive.HasText("本次召回 · 1 条原始问答") {
 			t.Fatal("raw recall screenshot is missing the banner or prompt highlight")
 		}
-		panel.Selected = nil
-		panel.RawRecall = &rawRecallContext{Dataset: session.Dataset, TotalHits: 1, UnavailableCount: 1, UnavailableOnly: true}
+		panel.Items = nil
+		withdrawRawRecallSession(panel)
 		save("raw-recall-unavailable", tArchive, dark)
 		if !tArchive.HasText("本次召回的原始问答已清除或暂不可用") {
 			t.Fatal("raw recall screenshot is missing the unavailable banner")

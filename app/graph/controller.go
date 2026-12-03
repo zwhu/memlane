@@ -19,16 +19,16 @@ const (
 )
 
 type Deps struct {
-	Dispatcher                              shell.Dispatcher
-	Router                                  shell.Router
-	Fence                                   shell.SessionFence
-	Theme                                   shell.ThemeProvider
-	Client                                  *api.Client
-	ClientFactory                           func() (*api.Client, error)
+	Dispatcher                                                                       shell.Dispatcher
+	Router                                                                           shell.Router
+	Fence                                                                            shell.SessionFence
+	Theme                                                                            shell.ThemeProvider
+	Client                                                                           *api.Client
+	ClientFactory                                                                    func() (*api.Client, error)
 	CurrentProject                                                                   func() (shell.ProjectRef, bool)
 	IsSetupOnly, IsWindowHidden, HasControl, ToolGraphSupported, CodeSearchSupported func() bool
-	AssetsDir                               string
-	EmbeddedAssets                          fs.FS
+	AssetsDir                                                                        string
+	EmbeddedAssets                                                                   fs.FS
 
 	OnOpenSettings                                    func()
 	OnPreviewToolGraph                                func(projectID string)
@@ -370,7 +370,7 @@ func (g *Controller) CancelLoad() {
 
 func (g *Controller) InvalidateReading(dataset string) {
 	g.CancelLoad()
-	if dataset == "" || g.Host == nil || g.Host.Dataset() == "" || g.Host.Dataset() == dataset {
+	if dataset == "" || g.Host == nil || g.Host.Dataset() == "" || api.SameDataset(g.Host.Dataset(), dataset) {
 		g.Host.Clear()
 		g.Selection, g.SourceError = "", ""
 	}

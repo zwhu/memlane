@@ -4,6 +4,8 @@ import (
 	"context"
 	"strings"
 	"time"
+
+	"github.com/zwhu/memlane/app/api"
 )
 
 func clearUnavailableItem(item *Item) {
@@ -47,31 +49,38 @@ func (a *App) allReadingPanes() []*pane {
 
 func (a *App) clearUserProfileBody(dataset, id string) {
 	s := &a.userProfiles
-	match := dataset == ""
-	if !match && id != "" {
-		if strings.HasSuffix(s.BodyKey, "/"+dataset+"/"+id) {
-			match = true
-		}
-		if p, ok := a.selectedUserProfile(); ok && p.Document != nil && p.Document.Dataset == dataset && p.Document.ID == id {
-			match = true
-		}
-	} else if !match {
-		if s.BodyKey == "" || strings.Contains(s.BodyKey, "/"+dataset+"/") {
-			match = true
-		}
-		if p, ok := a.selectedUserProfile(); ok && p.Document != nil && p.Document.Dataset == dataset {
-			match = true
-		}
+	_, bodyKey, _ := strings.Cut(s.BodyKey, "/")
+	bodyDataset, bodyID, hasBodyKey := strings.Cut(bodyKey, "/")
+	match := dataset == "" || (id == "" && s.BodyKey == "") ||
+		(hasBodyKey && api.SameDataset(bodyDataset, dataset) && (id == "" || bodyID == id))
+	if p, ok := a.selectedUserProfile(); ok && p.Document != nil &&
+		api.SameDataset(p.Document.Dataset, dataset) && (id == "" || p.Document.ID == id) {
+		match = true
 	}
 	if match {
 		s.ClearBody()
 	}
 }
 
+func sameReadingItem(a, b Item) bool {
+	_, aKey, _ := strings.Cut(a.Key(), "/")
+	_, bKey, _ := strings.Cut(b.Key(), "/")
+	return aKey == bKey && api.SameDataset(a.Dataset, b.Dataset)
+}
+
+func readingItemKeyMatches(key string, item Item) bool {
+	if !datasetKeyMatches(key, item.Dataset) {
+		return false
+	}
+	_, suffix, _ := strings.Cut(key, "/")
+	_, identity, _ := strings.Cut(item.Key(), "/")
+	return suffix == identity || suffix == identity+"/tools" || suffix == identity+"/subagents"
+}
+
 func (a *App) unavailableReadingItem(i Item) {
 	a.projectUI.InfoOpen = false
 	for n, r := range a.searchUI.Rows {
-		if r.Dataset == i.Dataset && (r.ID == i.ID || r.SourceDocument == i.ID) {
+		if api.SameDataset(r.Dataset, i.Dataset) && (r.ID == i.ID || r.SourceDocument == i.ID) {
 			a.searchUI.Rows[n].Body = ""
 			a.searchUI.Rows[n].BodyLoaded = false
 			a.searchUI.Rows[n].Detail = nil
@@ -81,11 +90,11 @@ func (a *App) unavailableReadingItem(i Item) {
 			a.searchUI.Rows[n].ReadingState = "unavailable"
 		}
 	}
-	if a.searchAnchor != nil && a.searchAnchor.Dataset == i.Dataset && (a.searchAnchor.ID == i.ID || a.searchAnchor.SourceDocument == i.ID) {
+	if a.searchAnchor != nil && api.SameDataset(a.searchAnchor.Dataset, i.Dataset) && (a.searchAnchor.ID == i.ID || a.searchAnchor.SourceDocument == i.ID) {
 		a.clearSearchOrigin()
 	}
 	a.clearUserProfileBody(i.Dataset, i.ID)
-	if a.graphController.Host != nil && a.graphController.Host.Dataset() == i.Dataset {
+	if a.graphController.Host != nil && api.SameDataset(a.graphController.Host.Dataset(), i.Dataset) {
 		a.graphController.Host.Clear()
 		a.graphController.Selection = ""
 		a.graphController.Loading = false
@@ -93,87 +102,103 @@ func (a *App) unavailableReadingItem(i Item) {
 		a.graphController.Selection = ""
 	}
 	a.titles.InvalidateObject(i.Dataset, i.ID)
-	a.detailChunks.InvalidateObject(i.Dataset, i.ID)
+	spellings := map[string]bool{i.Dataset: true}
 	if a.readingRevisions == nil {
 		a.readingRevisions = map[string]uint64{}
 	}
 	a.readingRevisions[i.Key()]++
-	for _, s := range a.allReadingPanes() {
-		if s.DetailLists != nil {
-			k := i.Key()
-			delete(s.DetailLists, k)
-			delete(s.DetailLists, k+"/tools")
-			delete(s.DetailLists, k+"/subagents")
+	for key := range a.readingRevisions {
+		if key != i.Key() && readingItemKeyMatches(key, i) {
+			a.readingRevisions[key]++
 		}
-		if s.SourcePage != nil && s.SourcePage.ID == i.ID && s.SourcePage.Dataset == i.Dataset {
+	}
+	for _, s := range a.allReadingPanes() {
+		visitPaneDatasets(s, func(ds string) {
+			if api.SameDataset(ds, i.Dataset) {
+				spellings[ds] = true
+			}
+		})
+		for key := range s.DetailLists {
+			if readingItemKeyMatches(key, i) {
+				ds, _, _ := strings.Cut(key, "/")
+				spellings[ds] = true
+				delete(s.DetailLists, key)
+			}
+		}
+		if s.SourcePage != nil && s.SourcePage.ID == i.ID && api.SameDataset(s.SourcePage.Dataset, i.Dataset) {
 			s.SourcePage = nil
 		}
-		if s.SubagentParent != nil && s.SubagentParent.Key() == i.Key() {
+		if s.SubagentParent != nil && sameReadingItem(*s.SubagentParent, i) {
 			s.SubagentParent = nil
 			s.SubagentParentPage = nil
 		} else if s.SubagentParent != nil {
 			for idx := range s.SubagentParent.Subagents {
-				if s.SubagentParent.Subagents[idx].Key() == i.Key() {
+				if sameReadingItem(s.SubagentParent.Subagents[idx], i) {
 					clearUnavailableItem(&s.SubagentParent.Subagents[idx])
 				}
 			}
 		}
-		if s.SubagentParentPage != nil && s.SubagentParentPage.ID == i.ID && s.SubagentParentPage.Dataset == i.Dataset {
+		if s.SubagentParentPage != nil && s.SubagentParentPage.ID == i.ID && api.SameDataset(s.SubagentParentPage.Dataset, i.Dataset) {
 			s.SubagentParentPage = nil
 		}
-		if s.HomeAnchor != nil && s.HomeAnchor.Key() == i.Key() {
+		if s.HomeAnchor != nil && sameReadingItem(*s.HomeAnchor, i) {
 			s.HomeAnchor = nil
 		}
-		if s.Selected != nil && s.Selected.Key() == i.Key() {
+		if s.Selected != nil && sameReadingItem(*s.Selected, i) {
 			s.Selected = nil
 			s.Reading = false
 			s.SessionSubagents = false
 		}
 		history := s.History[:0]
 		for _, h := range s.History {
-			if h.Key() != i.Key() {
+			if !sameReadingItem(h, i) {
 				history = append(history, h)
 			}
 		}
 		clear(s.History[len(history):])
 		s.History = history
 		for n, row := range s.Items {
-			if row.Key() == i.Key() {
+			if sameReadingItem(row, i) {
 				clearUnavailableItem(&s.Items[n])
 			}
 		}
 		for n, row := range s.RawCatalog {
-			if row.Key() == i.Key() {
+			if sameReadingItem(row, i) {
 				clearUnavailableItem(&s.RawCatalog[n])
 			}
 		}
 		for n, row := range s.Knowledge.Catalog {
-			if row.Key() == i.Key() {
+			if sameReadingItem(row, i) {
 				clearUnavailableItem(&s.Knowledge.Catalog[n])
 			}
 		}
-		if s.Knowledge.Measurements != nil {
-			delete(s.Knowledge.Measurements, i.Key())
+		for key := range s.Knowledge.Measurements {
+			if readingItemKeyMatches(key, i) {
+				delete(s.Knowledge.Measurements, key)
+			}
 		}
+	}
+	for ds := range spellings {
+		a.detailChunks.InvalidateObject(ds, i.ID)
 	}
 	for _, rows := range [][]Item{a.overviewState.Snapshot.Knowledge, a.overviewState.DayItems} {
 		for n, row := range rows {
-			if row.Key() == i.Key() || (row.Session == nil && i.Session != nil &&
-				row.Dataset == i.Dataset && row.Kind == i.Kind && row.ID == i.ID) {
+			if sameReadingItem(row, i) || (row.Session == nil && i.Session != nil &&
+				api.SameDataset(row.Dataset, i.Dataset) && row.Kind == i.Kind && row.ID == i.ID) {
 				clearUnavailableItem(&rows[n])
 			}
 		}
 	}
 }
 
-func spliceDeletedItem(items []Item, key string) ([]Item, bool) {
+func spliceDeletedItem(items []Item, item Item) ([]Item, bool) {
 	if len(items) == 0 {
 		return items, false
 	}
 	kept := items[:0]
 	removed := false
 	for _, row := range items {
-		if row.Key() == key {
+		if sameReadingItem(row, item) {
 			removed = true
 			continue
 		}
@@ -216,7 +241,6 @@ func (a *App) applyKnowledgeDocumentDeleted(item Item, allowOptimisticStats bool
 	a.authEpoch++
 	a.unavailableReadingItem(item)
 
-	key := item.Key()
 	existedLocally := false
 	for _, s := range a.allReadingPanes() {
 		if s.cancel != nil {
@@ -236,13 +260,13 @@ func (a *App) applyKnowledgeDocumentDeleted(item Item, allowOptimisticStats bool
 		s.Knowledge.Prepending = false
 		s.RawAppending = false
 		var removedItems, removedCatalog bool
-		s.Items, removedItems = spliceDeletedItem(s.Items, key)
-		s.Knowledge.Catalog, removedCatalog = spliceDeletedItem(s.Knowledge.Catalog, key)
+		s.Items, removedItems = spliceDeletedItem(s.Items, item)
+		s.Knowledge.Catalog, removedCatalog = spliceDeletedItem(s.Knowledge.Catalog, item)
 		if removedItems || removedCatalog {
 			existedLocally = true
 		}
 	}
-	a.recent, _ = spliceDeletedItem(a.recent, key)
+	a.recent, _ = spliceDeletedItem(a.recent, item)
 
 	v := &a.overviewState
 	day, ok := overviewItemDate(item, time.Local)
@@ -250,8 +274,8 @@ func (a *App) applyKnowledgeDocumentDeleted(item Item, allowOptimisticStats bool
 		day = item.Date[:10]
 	}
 	var removedSnap, removedDay bool
-	v.Snapshot.Knowledge, removedSnap = spliceDeletedItem(v.Snapshot.Knowledge, key)
-	v.DayItems, removedDay = spliceDeletedItem(v.DayItems, key)
+	v.Snapshot.Knowledge, removedSnap = spliceDeletedItem(v.Snapshot.Knowledge, item)
+	v.DayItems, removedDay = spliceDeletedItem(v.DayItems, item)
 	if removedSnap || removedDay {
 		existedLocally = true
 	}
@@ -292,7 +316,7 @@ func (a *App) applyKnowledgeDocumentDeleted(item Item, allowOptimisticStats bool
 
 	// If another visible pane had an in-flight load canceled by authEpoch++, restart it
 	// so it never gets stranded in an empty/loading state.
-	if curPane != nil && curPaneWasLoading && curDataset != item.Dataset && a.Update != nil {
+	if curPane != nil && curPaneWasLoading && !api.SameDataset(curDataset, item.Dataset) && a.Update != nil {
 		a.load(curPane)
 	}
 }
@@ -304,7 +328,7 @@ func (a *App) retryReadingTitle(s *pane, i Item) {
 	}
 	ctx, cancel := context.WithCancel(parent)
 	for n, row := range s.Items {
-		if row.Key() == i.Key() {
+		if sameReadingItem(row, i) {
 			s.Items[n].ReadingState = "pending"
 			s.Items[n].ReadingError = ""
 		}
@@ -321,7 +345,7 @@ func (a *App) retryReadingTitle(s *pane, i Item) {
 			}
 			a.handleReadingFailure(i, err)
 			for n, row := range s.Items {
-				if row.Key() == i.Key() {
+				if sameReadingItem(row, i) {
 					if err != nil {
 						s.Items[n].ReadingState = "failed"
 						return

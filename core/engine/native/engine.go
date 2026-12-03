@@ -590,7 +590,12 @@ func (e *Engine) GetItem(ctx context.Context, scope engine.Scope, id string) (en
 	return item, err
 }
 func getItemTx(ctx context.Context, tx *sql.Tx, scope engine.Scope, id string) (engine.Item, error) {
-	if rawID, ok := strings.CutPrefix(id, RawQADocPrefix); ok {
+	item, err := scanItem(tx.QueryRowContext(ctx, "SELECT "+itemColumns+" FROM documents WHERE dataset_id=? AND id=? AND lifecycle_state='active'", scope.DatasetID, id))
+	if !isMissing(err) {
+		return item, err
+	}
+
+	if rawID, ok := strings.CutPrefix(id, RawQADocPrefix); ok && rawID != "" {
 		item := engine.Item{ID: id, DatasetID: scope.DatasetID, Kind: "raw_doc", MimeType: "text/markdown"}
 		var session, payload string
 		err := tx.QueryRowContext(ctx, `SELECT session_id,payload_json,content_hash,created_at FROM raw_entries WHERE dataset_id=? AND id=? AND kind='qa' AND (?='' OR user_id=?)`, scope.DatasetID, rawID, scope.UserID, scope.UserID).
@@ -612,11 +617,7 @@ func getItemTx(ctx context.Context, tx *sql.Tx, scope engine.Scope, id string) (
 		setSessionMetadata(item.Metadata, session)
 		return item, nil
 	}
-	item, err := scanItem(tx.QueryRowContext(ctx, "SELECT "+itemColumns+" FROM documents WHERE dataset_id=? AND id=? AND lifecycle_state='active'", scope.DatasetID, id))
-	if isMissing(err) {
-		err = engine.ErrNotFound
-	}
-	return item, err
+	return engine.Item{}, engine.ErrNotFound
 }
 
 type itemCursor struct{ UpdatedAt, ID string }

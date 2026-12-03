@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/zwhu/memlane/app/api"
 	"github.com/zwhu/memlane/app/reading"
 )
 
@@ -14,14 +15,14 @@ type commonEditorState = reading.CommonEditorState[Document, Project, CommonWrit
 
 func (a *App) withdrawCommonEditor(dataset string) {
 	e := &a.commonEdit
-	if e.Delete != nil && (dataset == "" || e.Delete.Dataset == dataset || e.DeleteTarget.Dataset == dataset) {
+	if e.Delete != nil && (dataset == "" || api.SameDataset(e.Delete.Dataset, dataset) || api.SameDataset(e.DeleteTarget.Dataset, dataset)) {
 		e.Delete = nil
 		e.DeleteTarget = Project{}
 		e.DeleteSubmitted = false
 	}
-	existingMatches := e.Existing != nil && (dataset == "" || e.Target.Dataset == dataset || e.Existing.Dataset == dataset)
+	existingMatches := e.Existing != nil && (dataset == "" || api.SameDataset(e.Target.Dataset, dataset) || api.SameDataset(e.Existing.Dataset, dataset))
 	hasUnsavedDraft := e.Open || strings.TrimSpace(e.Draft.Title+e.Draft.Body+e.Draft.Applicability+e.Draft.Source) != ""
-	draftMatches := hasUnsavedDraft && (dataset == "" || e.Target.Dataset == dataset)
+	draftMatches := hasUnsavedDraft && (dataset == "" || api.SameDataset(e.Target.Dataset, dataset))
 	if existingMatches || draftMatches {
 		e.Open = false
 		e.Existing = nil
