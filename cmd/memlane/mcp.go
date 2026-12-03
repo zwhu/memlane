@@ -19,6 +19,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/zwhu/memlane/core/hooks"
+	"github.com/zwhu/memlane/kit/agents"
 )
 
 const (
@@ -56,15 +57,27 @@ type mcpBindingResolver struct {
 func (r *mcpBindingResolver) resolve() (endpoint, keyFile string, err error) {
 	info, statErr := os.Lstat(r.bindingPath)
 	if statErr != nil {
+		r.mu.Lock()
+		r.cached = false
+		r.mu.Unlock()
 		return "", "", statErr
 	}
-	var ino uint64
-	if st, ok := info.Sys().(*syscall.Stat_t); ok {
-		ino = st.Ino
+	st, ok := info.Sys().(*syscall.Stat_t)
+	secureStat := ok &&
+		info.Mode().IsRegular() &&
+		info.Mode().Perm() == 0o600 &&
+		st.Uid == uint32(os.Geteuid()) &&
+		st.Nlink == 1
+	if secureStat {
+		if _, dirErr := agents.ValidatePrivateDir(filepath.Dir(r.bindingPath)); dirErr != nil {
+			secureStat = false
+		}
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.cached && r.modTime.Equal(info.ModTime()) && r.size == info.Size() && r.ino == ino {
+	if !secureStat {
+		r.cached = false
+	} else if r.cached && r.modTime.Equal(info.ModTime()) && r.size == info.Size() && r.ino == st.Ino {
 		return r.endpoint, r.keyFile, nil
 	}
 	_, entry, found, readErr := hooks.ReadHookBinding(r.bindingPath, r.host, r.profileDir)
@@ -84,7 +97,7 @@ func (r *mcpBindingResolver) resolve() (endpoint, keyFile string, err error) {
 	r.cached = true
 	r.modTime = info.ModTime()
 	r.size = info.Size()
-	r.ino = ino
+	r.ino = st.Ino
 	r.endpoint = "http://" + addr + "/mcp"
 	r.keyFile = entry.KeyFile
 	return r.endpoint, r.keyFile, nil

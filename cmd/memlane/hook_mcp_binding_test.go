@@ -289,3 +289,163 @@ func TestDevStagedExecutableIsolationDoesNotTouchStoreCacheOrBinding(t *testing.
 		t.Fatalf("dev staging modified existing hook-binding.json: got %q", string(gotBinding))
 	}
 }
+
+func TestRunHookFailClosedOnInsecureBindingDespiteFallbackRuntime(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	stateDir := filepath.Join(root, "state")
+	store := filepath.Join(root, "store")
+	codexProfile := filepath.Join(home, ".codex")
+	if err := os.MkdirAll(codexProfile, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	keyFile := createCmdTestKey(t, store, "codex.token", "fallback-tok")
+
+	var fallbackHits atomic.Int32
+	fallbackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fallbackHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer fallbackSrv.Close()
+
+	fallbackRuntimePath := filepath.Join(root, "fallback-runtime.json")
+	runtimeJSON, err := json.Marshal(map[string]any{
+		"gateway_url":     fallbackSrv.URL,
+		"agent_key_files": map[string]string{"codex": keyFile},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fallbackRuntimePath, runtimeJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	bindingPath := filepath.Join(stateDir, "hook-binding.json")
+	if _, err := hooks.UpsertHookBinding(bindingPath, store, fallbackSrv.URL, hooks.HookBindingUpdate{
+		Host:       hooks.HostCodex,
+		ProfileDir: codexProfile,
+		KeyFile:    keyFile,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("HOME", home)
+	t.Setenv("MEMLANE_STATE_DIR", stateDir)
+	t.Setenv("MEMLANE_HOOK_BINDING_FILE", "")
+	t.Setenv("MEMLANE_GATEWAY_URL", "")
+	t.Setenv("MEMLANE_AGENT_KEY_FILE", "")
+	t.Setenv("MEMLANE_DEV_RUNTIME_CONFIG", fallbackRuntimePath)
+	t.Setenv("CODEX_HOME", "")
+
+	// Case 1: 0644 permissions on hook-binding.json -> must fail-closed.
+	if err := os.Chmod(bindingPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	code := runHook(context.Background(), []string{"codex", "UserPromptSubmit"}, strings.NewReader(`{"session_id":"s1","cwd":"`+root+`","prompt":"hi"}`), &stdout, &stderr)
+	if code == 0 {
+		t.Fatalf("expected non-zero exit for 0644 hook-binding.json, got 0")
+	}
+	if fallbackHits.Load() != 0 {
+		t.Fatalf("runHook fell back to MEMLANE_DEV_RUNTIME_CONFIG on 0644 binding (%d hits)", fallbackHits.Load())
+	}
+
+	// Case 2: symlink hook-binding.json -> must fail-closed.
+	realCopy := filepath.Join(root, "real-binding.json")
+	if err := os.Chmod(bindingPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(bindingPath, realCopy); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realCopy, bindingPath); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = runHook(context.Background(), []string{"codex", "UserPromptSubmit"}, strings.NewReader(`{"session_id":"s1","cwd":"`+root+`","prompt":"hi"}`), &stdout, &stderr)
+	if code == 0 {
+		t.Fatalf("expected non-zero exit for symlink hook-binding.json, got 0")
+	}
+	if fallbackHits.Load() != 0 {
+		t.Fatalf("runHook fell back to MEMLANE_DEV_RUNTIME_CONFIG on symlink binding (%d hits)", fallbackHits.Load())
+	}
+}
+
+func TestRunMCPCacheInvalidatesOnChmod0644(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	stateDir := filepath.Join(root, "state")
+	codexProfile := filepath.Join(home, ".codex")
+	if err := os.MkdirAll(codexProfile, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	store := filepath.Join(root, "store")
+	keyFile := createCmdTestKey(t, store, "codex.token", "tok-mcp-chmod")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{"ok":true}}`)
+	}))
+	defer srv.Close()
+
+	bindingPath := filepath.Join(stateDir, "hook-binding.json")
+	if _, err := hooks.UpsertHookBinding(bindingPath, store, srv.URL, hooks.HookBindingUpdate{
+		Host:       hooks.HostCodex,
+		ProfileDir: codexProfile,
+		KeyFile:    keyFile,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("HOME", home)
+	t.Setenv("MEMLANE_STATE_DIR", stateDir)
+	t.Setenv("MEMLANE_HOOK_BINDING_FILE", "")
+	t.Setenv("MEMLANE_GATEWAY_URL", "")
+	t.Setenv("MEMLANE_AGENT_KEY_FILE", "")
+	t.Setenv("MEMLANE_DEV_RUNTIME_CONFIG", "")
+	t.Setenv("CODEX_HOME", "")
+
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	var errBuf bytes.Buffer
+	done := make(chan int, 1)
+	go func() {
+		done <- runMCP(context.Background(), []string{"--host", "codex"}, inR, outW, &errBuf)
+		_ = outW.Close()
+	}()
+
+	reader := bufio.NewReader(outR)
+
+	// Frame 1 succeeds and populates stat cache.
+	if _, err := io.WriteString(inW, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`+"\n"); err != nil {
+		t.Fatal(err)
+	}
+	line1, err := reader.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read frame 1: %v", err)
+	}
+	if !strings.Contains(line1, `"ok":true`) {
+		t.Fatalf("frame 1 = %q, want ok:true", line1)
+	}
+
+	// Chmod hook-binding.json to 0644 (modTime, size, ino unchanged) -> cache must invalidate and return -32001.
+	if err := os.Chmod(bindingPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(inW, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`+"\n"); err != nil {
+		t.Fatal(err)
+	}
+	line2, err := reader.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read frame 2: %v", err)
+	}
+	if !strings.Contains(line2, `-32001`) {
+		t.Fatalf("frame 2 after chmod 0644 = %q, want JSON-RPC error -32001", line2)
+	}
+
+	_ = inW.Close()
+	if code := <-done; code != 0 {
+		t.Fatalf("runMCP exited %d, stderr=%q", code, errBuf.String())
+	}
+}

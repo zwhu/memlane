@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"io"
 	"os"
@@ -57,12 +58,18 @@ func runHook(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 	host := args[0]
 	event := args[1]
 	if cfg.GatewayURL == "" || cfg.KeyFile == "" {
-		if bindingPath, err := hooks.ResolveBindingFilePath("", os.Getenv); err == nil {
-			resolvedProfile := resolveHostProfileDir(host, profileDir)
-			if _, entry, found, err := hooks.ReadHookBinding(bindingPath, host, resolvedProfile); err == nil && found {
-				cfg.GatewayURL = firstNonempty(cfg.GatewayURL, entry.GatewayURL)
-				cfg.KeyFile = firstNonempty(cfg.KeyFile, entry.KeyFile)
-			}
+		bindingPath, err := hooks.ResolveBindingFilePath("", os.Getenv)
+		if err != nil {
+			return reportError(stderr, err)
+		}
+		resolvedProfile := resolveHostProfileDir(host, profileDir)
+		_, entry, found, err := hooks.ReadHookBinding(bindingPath, host, resolvedProfile)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return reportError(stderr, err)
+		}
+		if err == nil && found {
+			cfg.GatewayURL = firstNonempty(cfg.GatewayURL, entry.GatewayURL)
+			cfg.KeyFile = firstNonempty(cfg.KeyFile, entry.KeyFile)
 		}
 	}
 	if cfg.GatewayURL == "" || cfg.KeyFile == "" {

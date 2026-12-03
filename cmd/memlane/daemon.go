@@ -324,7 +324,7 @@ func serveResolvedDaemon(ctx context.Context, cfg runtimeConfig, resolved resolv
 				}
 			}
 		}
-		if stable, _, err := hooks.ResolveStableHookBinary("", "", os.Getenv); err == nil && stable != "" {
+		if stable, _, err := hooks.ResolveStableHookBinary(stackCfg.HookBinaryPath, "", os.Getenv); err == nil && stable != "" {
 			return stable
 		}
 		return hooks.ReadSyncedHookBinary(cfg.StoreRoot, hostKind, profileDir)
