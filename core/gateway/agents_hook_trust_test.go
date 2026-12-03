@@ -1056,6 +1056,354 @@ func TestConnectionsLegacyAndMisplacedManagedHooksNeedRepair(t *testing.T) {
 	}
 }
 
+const (
+	hookErrorAgentID     = "agent-pi"
+	hookErrorProjectID   = "hook-diagnostics-project"
+	hookErrorToken       = "hook-diagnostics-agent-key"
+	hookErrorPrompt      = "private-hook-diagnostics-prompt"
+	hookErrorAnswer      = "private-hook-diagnostics-answer"
+	hookErrorWorkspace   = "private-hook-diagnostics-workspace"
+	hookErrorUnlinked    = "private-hook-diagnostics-unlinked"
+	hookErrorSession     = "private-hook-diagnostics-session"
+	hookErrorProjectPath = "/api/projects/" + hookErrorProjectID
+)
+
+func TestConnectionsLastHookErrorForWriteDenials(t *testing.T) {
+	for _, path := range []string{"/ingest", "/session-end"} {
+		for _, tc := range []struct {
+			name, acl, reason, state string
+			projectPaused, protected bool
+		}{
+			{name: "read ACL", acl: `{"access":"read"}`, reason: "dataset_write_denied", state: "project_write_denied"},
+			{name: "project paused", projectPaused: true, reason: "capture_paused", state: "project_disabled"},
+			{name: "agent capture paused", acl: `{"access":"maintain","capture":false}`, reason: "capture_paused", state: "project_disabled"},
+			{name: "protected project", protected: true, reason: "project_protected", state: "project_write_denied"},
+		} {
+			t.Run(strings.TrimPrefix(path, "/")+"/"+tc.name, func(t *testing.T) {
+				h := newHookErrorHarness(t, tc.protected)
+				if tc.acl != "" {
+					h.setACL(tc.acl)
+				}
+				if tc.projectPaused {
+					h.setAutoCapture(false)
+				}
+				h.hook(path, "", http.StatusForbidden, tc.reason)
+				h.assertDiagnostic(path, tc.reason, tc.state)
+			})
+		}
+	}
+}
+
+func TestConnectionsLastHookErrorForRecallKeepsCaptureStatus(t *testing.T) {
+	h := newHookErrorHarness(t, false)
+	if _, _, err := h.store.ReserveCaptureReceipt(t.Context(), domain.CaptureReceipt{
+		CaptureKey: "saved-hook-diagnostics", UserID: h.agent.PrincipalID, DatasetID: h.project.DatasetID,
+		SessionID: "saved-hook-session", MessageID: "saved-message", PayloadSHA256: "saved-sha", EntryType: "capture_qa",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.MarkCaptureReceiptSaved(t.Context(), "saved-hook-diagnostics", "saved-entry"); err != nil {
+		t.Fatal(err)
+	}
+	h.setACL(`{"access":"none"}`)
+	h.hook("/recall", "", http.StatusForbidden, "dataset_read_denied")
+	row := h.assertDiagnostic("/recall", "dataset_read_denied", "healthy")
+	capture, _ := row["capture"].(map[string]any)
+	if capture["reason"] != nil || capture["saved_count"] != float64(1) {
+		t.Fatalf("recall denial changed the capture status: %+v", capture)
+	}
+	// Grant read directly so the successful recall itself has to clear the record.
+	access := domain.AccessRead
+	override := domain.ACLOverride{TargetKind: "project", TargetID: h.project.ID, AgentID: h.agent.ID, Access: &access}
+	if err := h.store.SetACLOverride(t.Context(), override); err != nil {
+		t.Fatal(err)
+	}
+	h.hook("/recall", "", http.StatusOK, "")
+	access = domain.AccessNone
+	if err := h.store.SetACLOverride(t.Context(), override); err != nil {
+		t.Fatal(err)
+	}
+	if rec := h.connection()["last_hook_error"]; rec != nil {
+		t.Fatalf("successful recall did not clear read denial: %+v", rec)
+	}
+}
+
+func TestConnectionsLastHookErrorRequiresAssociatedAuthenticatedHook(t *testing.T) {
+	h := newHookErrorHarness(t, false)
+	h.setACL(`{"access":"none"}`)
+	h.request(http.MethodPost, "/ingest", h.payload(h.workspace, ""), agentHeaders("wrong-key"),
+		http.StatusForbidden, "agent_not_registered")
+	h.assertClear()
+
+	unlinked := filepath.Join(filepath.Dir(h.workspace), hookErrorUnlinked)
+	if err := os.Mkdir(unlinked, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ path, reason string }{
+		{"/ingest", "project_access_denied"},
+		{"/recall", "dataset_read_denied"},
+		{"/session-end", "project_access_denied"},
+	} {
+		h.request(http.MethodPost, tc.path, h.payload(unlinked, ""), agentHeaders(hookErrorToken), http.StatusForbidden, tc.reason)
+		h.assertClear()
+	}
+}
+
+func TestConnectionsLastHookErrorClearsWhenPolicyChanges(t *testing.T) {
+	t.Run("project ACL", func(t *testing.T) {
+		h := newHookErrorHarness(t, false)
+		h.setACL(`{"access":"read"}`)
+		h.hook("/ingest", "", http.StatusForbidden, "dataset_write_denied")
+		h.assertDiagnostic("/ingest", "dataset_write_denied", "project_write_denied")
+		h.setACL(`{"access":"maintain","capture":true}`)
+		h.assertClear()
+	})
+	t.Run("project auto-capture", func(t *testing.T) {
+		h := newHookErrorHarness(t, false)
+		h.setAutoCapture(false)
+		h.hook("/session-end", "", http.StatusForbidden, "capture_paused")
+		h.assertDiagnostic("/session-end", "capture_paused", "project_disabled")
+		h.setAutoCapture(true)
+		h.assertClear()
+	})
+	t.Run("live database ACL", func(t *testing.T) {
+		h := newHookErrorHarness(t, false)
+		h.setACL(`{"access":"read","capture":true}`)
+		h.hook("/ingest", "", http.StatusForbidden, "dataset_write_denied")
+		h.assertDiagnostic("/ingest", "dataset_write_denied", "project_write_denied")
+		result, err := h.store.DB().ExecContext(t.Context(), `UPDATE registry SET access='maintain'
+			WHERE record_kind='acl' AND target_kind='project' AND target_id=? AND agent_id=?`, h.project.ID, h.agent.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if changed, err := result.RowsAffected(); err != nil || changed != 1 {
+			t.Fatalf("live ACL update changed %d rows: %v", changed, err)
+		}
+		h.assertClear()
+	})
+}
+
+func TestConnectionsLastHookErrorClearsOnAcceptedIngest(t *testing.T) {
+	h := newHookErrorHarness(t, false)
+	h.setAutoCapture(false)
+	h.hook("/ingest", "", http.StatusForbidden, "capture_paused")
+	h.assertDiagnostic("/ingest", "capture_paused", "project_disabled")
+	h.hook("/ingest", "manual", http.StatusAccepted, "")
+	h.assertClear()
+}
+
+func TestConnectionsLastHookErrorClearsOnSavedReceiptAtSameMicrosecond(t *testing.T) {
+	h := newHookErrorHarness(t, false)
+	h.setAutoCapture(false)
+	h.hook("/ingest", "", http.StatusForbidden, "capture_paused")
+	row := h.assertDiagnostic("/ingest", "capture_paused", "project_disabled")
+	at := row["last_hook_error"].(map[string]any)["at"].(float64)
+	const captureKey = "saved-receipt-microsecond"
+	if _, _, err := h.store.ReserveCaptureReceipt(t.Context(), domain.CaptureReceipt{
+		CaptureKey: captureKey, UserID: h.agent.PrincipalID, DatasetID: h.project.DatasetID,
+		SessionID: "saved-receipt-session", MessageID: "saved-receipt-message", PayloadSHA256: "saved-sha", EntryType: "capture_qa",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.MarkCaptureReceiptSaved(t.Context(), captureKey, "saved-entry"); err != nil {
+		t.Fatal(err)
+	}
+	savedAt := domain.FormatUTCMicro(time.UnixMicro(int64(at * 1e6)))
+	if _, err := h.store.DB().ExecContext(t.Context(), `UPDATE conversation SET receipt_updated_at=?,capture_phase_at=?
+		WHERE record_kind='message' AND capture_key=?`, savedAt, savedAt, captureKey); err != nil {
+		t.Fatal(err)
+	}
+	row = h.connection()
+	if row["last_hook_error"] != nil || row["last_receipt_at"] != at {
+		t.Fatalf("receipt at %f did not supersede denial: %+v", at, row)
+	}
+}
+
+func TestConnectionsLastHookErrorClearsOnProjectDeletionAndAgentRetirement(t *testing.T) {
+	t.Run("deleted project", func(t *testing.T) {
+		h := newHookErrorHarness(t, false)
+		h.setACL(`{"access":"read"}`)
+		h.hook("/ingest", "", http.StatusForbidden, "dataset_write_denied")
+		h.assertDiagnostic("/ingest", "dataset_write_denied", "project_write_denied")
+		h.request(http.MethodDelete, hookErrorProjectPath, "", mgmtHeaders(), http.StatusNoContent, "")
+		if err := h.store.UpsertProject(t.Context(), h.project); err != nil {
+			t.Fatal(err)
+		}
+		access := domain.AccessRead
+		if err := h.store.SetACLOverride(t.Context(), domain.ACLOverride{
+			TargetKind: "project", TargetID: h.project.ID, AgentID: h.agent.ID, Access: &access,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		h.assertClear()
+	})
+	t.Run("retired agent", func(t *testing.T) {
+		h := newHookErrorHarness(t, false)
+		h.setACL(`{"access":"read"}`)
+		h.hook("/ingest", "", http.StatusForbidden, "dataset_write_denied")
+		h.assertDiagnostic("/ingest", "dataset_write_denied", "project_write_denied")
+		h.request(http.MethodPost, "/api/agents/"+h.agent.ID+"/retire", "", mgmtHeaders(), http.StatusOK, "")
+		if row := h.connection(); row != nil {
+			t.Fatalf("retired agent still returned in connections: %+v", row)
+		}
+		h.hook("/ingest", "", http.StatusForbidden, "agent_retired")
+		if err := h.store.UpsertAgent(t.Context(), h.agent); err != nil {
+			t.Fatal(err)
+		}
+		h.assertClear()
+	})
+}
+
+type hookErrorHarness struct {
+	t         *testing.T
+	srv       *gateway.Server
+	store     *domain.Store
+	agent     domain.Agent
+	project   domain.Project
+	workspace string
+}
+
+func newHookErrorHarness(t *testing.T, protected bool) *hookErrorHarness {
+	t.Helper()
+	const gatewayURL = "http://127.0.0.1:18174"
+	home := t.TempDir()
+	profile := filepath.Join(home, "pi-profile")
+	workspace := filepath.Join(home, hookErrorWorkspace)
+	if err := os.Mkdir(workspace, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	executable := writeSyntheticExecutable(t, filepath.Join(home, "bin", "pi"))
+	keyFile := filepath.Join(home, "pi.key")
+	writeHookStatusConfig(t, keyFile, hookErrorToken+"\n")
+	if _, err := hooks.InstallHostConfig(hooks.InstallOptions{
+		Host: agents.HostPi, ProfileDir: profile, GatewayURL: gatewayURL, KeyFile: keyFile, Apply: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	store := openHookConnectionStore(t)
+	agent := domain.Agent{
+		ID: hookErrorAgentID, Kind: agents.HostPi, Name: "Pi", PrincipalID: "u-diagnostic",
+		DefaultAccess: domain.AccessMaintain, KeyFile: keyFile, HostProfile: profile,
+	}
+	if err := store.UpsertAgent(t.Context(), agent); err != nil {
+		t.Fatal(err)
+	}
+	project := domain.Project{
+		ID: hookErrorProjectID, Name: "Hook diagnostics", DatasetID: "hook-diagnostics-dataset",
+		AutoCapture: true, Aliases: []string{workspace},
+	}
+	if protected {
+		project.DatasetName = "ml-user-profiles"
+	}
+	if err := store.UpsertProject(t.Context(), project); err != nil {
+		t.Fatal(err)
+	}
+	eng := newContractMockEngine()
+	srv, err := gateway.NewServer(gateway.Config{
+		Store: store, Engine: eng, ManagementToken: contractMgmtToken, GatewayURL: gatewayURL,
+		DiscoveryOptions: agents.DiscoveryOptions{
+			Home: home, Kinds: []string{agents.HostPi}, AppDirs: []string{home},
+			LookPath: func(string) (string, error) { return "", os.ErrNotExist },
+			Environ:  func(string) string { return "" },
+			RuntimeOverrides: map[string]agents.HostOverride{
+				agents.HostPi: {Executable: executable, ProfileDir: profile},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
+	h := &hookErrorHarness{t: t, srv: srv, store: store, agent: agent, project: project, workspace: workspace}
+	assertHookConnection(t, h.connection(), agents.HostPi, "configured_pending_new_session", false)
+	return h
+}
+
+func (h *hookErrorHarness) setACL(body string) {
+	h.t.Helper()
+	h.request(http.MethodPut, hookErrorProjectPath+"/acl/"+h.agent.ID, body, mgmtHeaders(), http.StatusOK, "")
+}
+
+func (h *hookErrorHarness) setAutoCapture(enabled bool) {
+	h.t.Helper()
+	h.request(http.MethodPut, hookErrorProjectPath+"/auto-capture", fmt.Sprintf(`{"auto_capture":%t}`, enabled),
+		mgmtHeaders(), http.StatusOK, "")
+}
+
+func (h *hookErrorHarness) payload(workspace, mode string) string {
+	return fmt.Sprintf(`{"workspace":%q,"session_id":%q,"message_id":"diagnostics-message","mode":%q,
+		"query":%q,"content":{"question":%q,"answer":%q}}`, workspace, hookErrorSession, mode,
+		hookErrorPrompt, hookErrorPrompt, hookErrorAnswer)
+}
+
+func (h *hookErrorHarness) hook(path, mode string, status int, reason string) {
+	h.t.Helper()
+	h.request(http.MethodPost, path, h.payload(h.workspace, mode), agentHeaders(hookErrorToken), status, reason)
+}
+
+func (h *hookErrorHarness) request(method, path, body string, headers map[string]string, status int, reason string) map[string]any {
+	h.t.Helper()
+	code, out := doHTTPJSON(h.t, h.srv, method, path, body, headers)
+	if code != status || (reason != "" && out["error"] != reason) {
+		h.t.Fatalf("%s %s = %d %+v, want %d %q", method, path, code, out, status, reason)
+	}
+	return out
+}
+
+func (h *hookErrorHarness) connection() map[string]any {
+	h.t.Helper()
+	out := h.request(http.MethodGet, "/api/connections", "", mgmtHeaders(), http.StatusOK, "")
+	raw, err := json.Marshal(out)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	for _, private := range []string{hookErrorPrompt, hookErrorAnswer, hookErrorWorkspace, hookErrorUnlinked, hookErrorSession, hookErrorToken} {
+		if strings.Contains(string(raw), private) {
+			h.t.Fatalf("connections exposed %q: %s", private, raw)
+		}
+	}
+	for _, item := range out["connections"].([]any) {
+		row := item.(map[string]any)
+		if row["instance_id"] == h.agent.ID {
+			return row
+		}
+	}
+	return nil
+}
+
+func (h *hookErrorHarness) assertDiagnostic(path, reason, state string) map[string]any {
+	h.t.Helper()
+	row := h.connection()
+	last, _ := row["last_hook_error"].(map[string]any)
+	at, _ := last["at"].(float64)
+	script := strings.ReplaceAll(strings.TrimPrefix(path, "/"), "-", "_")
+	errorType := state
+	if path == "/recall" {
+		errorType = reason
+	}
+	if len(last) != 4 || at <= 0 || last["reason"] != reason ||
+		last["script"] != script || last["error_type"] != errorType {
+		h.t.Fatalf("last_hook_error = %+v, want script %q, error_type %q, reason %q and timestamp", last, script, errorType, reason)
+	}
+	capture, _ := row["capture"].(map[string]any)
+	if capture["state"] != state {
+		h.t.Fatalf("capture = %+v, want state %q", capture, state)
+	}
+	if reason != "dataset_read_denied" && (capture["reason"] != reason || capture["project_id"] != h.project.ID) {
+		h.t.Fatalf("capture = %+v, want reason %q for project %q", capture, reason, h.project.ID)
+	}
+	return row
+}
+
+func (h *hookErrorHarness) assertClear() {
+	h.t.Helper()
+	row := h.connection()
+	capture, _ := row["capture"].(map[string]any)
+	if row == nil || row["last_hook_error"] != nil || capture["state"] != "waiting_session" || capture["reason"] != nil {
+		h.t.Fatalf("expected connection to wait for capture without a diagnostic: %+v", row)
+	}
+}
+
 func openHookConnectionStore(t *testing.T) *domain.Store {
 	t.Helper()
 	store, err := domain.OpenStore(filepath.Join(t.TempDir(), "memlane.sqlite3"))

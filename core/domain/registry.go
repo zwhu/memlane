@@ -158,6 +158,115 @@ func (s *Store) UpsertProject(ctx context.Context, p Project) error {
 	})
 }
 
+// ValidateProjectInitialACL checks the grants before the gateway revokes code paths.
+// CreateProjectWithACL validates them again in the write transaction.
+func (s *Store) ValidateProjectInitialACL(ctx context.Context, p Project, initialACL map[string]AccessLevel) error {
+	protected := IsProtectedProject(p.Name, p.DatasetName) || IsProtectedProject(p.ID, p.DatasetID)
+	return validateProjectInitialACL(ctx, s.db, p.ID, protected, initialACL)
+}
+
+func validateProjectInitialACL(ctx context.Context, db sqlReader, projectID string, protected bool, initialACL map[string]AccessLevel) error {
+	for agentID, access := range initialACL {
+		if agentID == "" || strings.TrimSpace(agentID) != agentID {
+			return ErrInvalidArgument
+		}
+		if err := ValidateAccessLevel(access); err != nil {
+			return err
+		}
+		if protected && access != AccessNone {
+			return fmt.Errorf("protected project %s cannot grant agent access: %w", projectID, ErrProjectProtected)
+		}
+		var archived bool
+		var retiredAt string
+		if err := db.QueryRowContext(ctx, `SELECT archived, retired_at FROM registered_agents WHERE id=?`, agentID).
+			Scan(&archived, &retiredAt); err != nil {
+			return rowError(err)
+		}
+		if archived || strings.TrimSpace(retiredAt) != "" {
+			return ErrForbidden
+		}
+	}
+	return nil
+}
+
+// CreateProjectWithACL inserts the project, aliases, and initial grants as one transaction.
+// A nil initialACL selects the creation policy. An empty map explicitly denies all agents.
+func (s *Store) CreateProjectWithACL(ctx context.Context, p Project, initialACL map[string]AccessLevel, grantActiveMaintain bool) error {
+	if err := requireIDs(p.ID, p.Name); err != nil {
+		return err
+	}
+	for _, alias := range p.Aliases {
+		if !filepath.IsAbs(alias) {
+			return fmt.Errorf("project alias must be absolute: %w", ErrInvalidArgument)
+		}
+	}
+	return s.WithTx(ctx, func(tx *sql.Tx) error {
+		protected := IsProtectedProject(p.Name, p.DatasetName) || IsProtectedProject(p.ID, p.DatasetID)
+		if err := validateProjectInitialACL(ctx, tx, p.ID, protected, initialACL); err != nil {
+			return err
+		}
+
+		result, err := tx.ExecContext(ctx, `INSERT INTO registry(record_kind,id,name) VALUES('project',?,?)
+			ON CONFLICT(id) WHERE record_kind='project' DO NOTHING`, p.ID, p.Name)
+		if err != nil {
+			return err
+		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return ErrConflict
+		}
+		if err := execSQL(ctx, tx, `UPDATE registry SET name=?,dataset_id=?,dataset_name=?,code_dataset_id=?,code_enabled=?,
+			code_configured=?,auto_capture=?,auto_capture_version=?,auto_capture_updated_at=?,auto_capture_reason=?,auto_capture_actor=?,source=?,status=?,desired_revision=?,
+			operation_id=?,import_acl=?,tool_graph_json=?,applied_json=?,extra_json=? WHERE record_kind='project' AND id=?`, p.Name, p.DatasetID, p.DatasetName, p.CodeDatasetID,
+			boolToInt(p.CodeEnabled), boolToInt(p.CodeConfigured), boolToInt(p.AutoCapture), max(1, p.AutoCaptureVersion), p.AutoCaptureUpdatedAt,
+			p.AutoCaptureReason, p.AutoCaptureActor, p.Source, p.Status, p.DesiredRevision, p.OperationID, boolToInt(p.ImportACL), defaultText(p.ToolGraphJSON, "{}"),
+			defaultText(p.AppliedJSON, "{}"), defaultText(p.ExtraJSON, "{}"), p.ID); err != nil {
+			return err
+		}
+		for _, alias := range p.Aliases {
+			if err := execSQL(ctx, tx, `INSERT INTO registry(record_kind,project_id,alias_path) VALUES('alias',?,?) ON CONFLICT DO NOTHING`,
+				p.ID, filepath.Clean(alias)); err != nil {
+				return err
+			}
+		}
+
+		type activeAgent struct {
+			id     string
+			access AccessLevel
+		}
+		active, err := queryList(ctx, tx, func(row scanner) (activeAgent, error) {
+			var a activeAgent
+			err := row.Scan(&a.id, &a.access)
+			return a, err
+		}, `SELECT id, default_access FROM registered_agents WHERE archived=0 AND retired_at='' ORDER BY id`)
+		if err != nil {
+			return err
+		}
+		for _, a := range active {
+			access := AccessNone
+			switch {
+			case protected:
+			case initialACL != nil:
+				if level, ok := initialACL[a.id]; ok {
+					access = level
+				}
+			case grantActiveMaintain:
+				access = AccessMaintain
+			case a.access != AccessNone:
+				continue
+			}
+			if err := execSQL(ctx, tx, `INSERT INTO registry(record_kind,target_kind,target_id,agent_id,access)
+				VALUES('acl','project',?,?,?) ON CONFLICT DO NOTHING`, p.ID, a.id, access); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
 func projectWithAliases(ctx context.Context, db sqlReader, id string) (Project, error) {
 	p, err := scanProject(db.QueryRowContext(ctx, `SELECT `+projectColumns+` FROM registered_projects WHERE id=?`, id))
 	if err != nil {

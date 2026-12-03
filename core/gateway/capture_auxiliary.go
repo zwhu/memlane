@@ -86,6 +86,9 @@ func (s *Server) replayAuxiliaryCapture(w http.ResponseWriter, ctx context.Conte
 		}
 		s.prompts.ackPending(agent.ID, req.SessionID, pending)
 	}
+	if c.ArchiveState == "available" {
+		s.clearHookErrorForAgent(agent.ID)
+	}
 	writeAuxiliaryCaptureReceipt(w, c)
 	return true
 }

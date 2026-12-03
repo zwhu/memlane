@@ -89,10 +89,66 @@ func (a *App) discoveredWorkspaceSection(c *ui.Context, title string, workspaces
 	})
 }
 
+func projectCreateAgentDisplayName(agent AccessAgent) string {
+	if name := strings.TrimSpace(agent.Name); name != "" {
+		return name
+	}
+	if _, name, ok := agentBrandFromKind(agent.Kind); ok {
+		return name
+	}
+	if _, name, ok := agentBrandFromID(agent.ID); ok {
+		return name
+	}
+	return agent.ID
+}
+
+func (a *App) projectCreateAgentSection(c *ui.Context) {
+	s := &a.projectCreate
+	disabled := s.Saving || s.Submitted
+	ui.Column(c).FillWidth().Gap(sp2).Children(func() {
+		ui.Column(c).Gap(sp1).Children(func() {
+			ui.Text(c, "授权 Agent").Font(fontUI).FontSize(fsCaption).FontWeight(600).TextColor(tok.Text2)
+			ui.Text(c, "新建或一键加入时默认开启读写，可按需取消").Font(fontUI).FontSize(fsCaption).TextColor(tok.Text2)
+		})
+		ui.Column(c).FillWidth().Gap(1).Dividers(1, tok.Border).Background(tok.Fill1).Border(1, tok.Border).Radius(radiusMenu).Clip().Children(func() {
+			for _, agent := range a.access.Directory.Agents {
+				displayName := projectCreateAgentDisplayName(agent)
+				enabled := s.AgentAccess[agent.ID] != "none"
+				v4Row(c, v4RowOptions{
+					Key:         "create-project-agent-" + agent.ID,
+					Title:       displayName,
+					HideChevron: true,
+					Disabled:    disabled,
+					Leading:     func() { agentLogo(c, agentBrandIconFor(agent.Kind, agent.Name), 18).Shrink(0) },
+					Control: func() {
+						ui.Row(c).Gap(sp2).AlignItems(ui.Center).Children(func() {
+							if enabled {
+								v4Badge(c, "读写", "")
+							} else {
+								v4Badge(c, "不可访问", "")
+							}
+							v4Switch(c, "create-project-agent-switch-"+agent.ID, &enabled, "", func() {
+								level := "none"
+								if enabled {
+									level = "maintain"
+								}
+								s.AgentAccess[agent.ID] = level
+							}).Label("授权 Agent：" + displayName).Disabled(disabled)
+						})
+					},
+				})
+			}
+		})
+	})
+}
+
 func (a *App) projectCreateDialog(c *ui.Context) {
 	s := &a.projectCreate
 	if !s.Open {
 		return
+	}
+	if s.TargetProject == "" && !s.Saving && !s.Submitted {
+		a.syncProjectCreateAgentAccess()
 	}
 	title := "创建项目"
 	if s.TargetProject != "" {
@@ -180,6 +236,9 @@ func (a *App) projectCreateDialog(c *ui.Context) {
 							}
 						})
 					} else if s.TargetProject == "" {
+						if len(a.access.Directory.Agents) > 0 {
+							a.projectCreateAgentSection(c)
+						}
 						var chatWorkspaces, hostWorkspaces []DiscoveredWorkspace
 						for _, ws := range s.Workspaces {
 							if ws.LastSource == "host_history" {

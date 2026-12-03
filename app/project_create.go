@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -19,6 +20,7 @@ type projectCreateState struct {
 	Selected                                                        *projectSuggestion
 	Suggestions                                                     []projectSuggestion
 	Workspaces                                                      []DiscoveredWorkspace
+	AgentAccess                                                     map[string]string
 	Request                                                         uint64
 	SuggestionRequest                                               uint64
 }
@@ -46,11 +48,31 @@ func (a *App) openProjectCreation(projectID string) {
 				break
 			}
 		}
+	} else {
+		a.syncProjectCreateAgentAccess()
 	}
 	if projectID == "" && !s.Loading && !s.Saving {
 		a.loadProjectSuggestions()
 	}
 }
+
+func (a *App) syncProjectCreateAgentAccess() {
+	agents := a.access.Directory.Agents
+	if len(agents) == 0 {
+		return
+	}
+	s := &a.projectCreate
+	access := make(map[string]string, len(agents))
+	for _, agent := range agents {
+		if level, ok := s.AgentAccess[agent.ID]; ok {
+			access[agent.ID] = level
+		} else {
+			access[agent.ID] = "maintain"
+		}
+	}
+	s.AgentAccess = access
+}
+
 func (a *App) loadProjectSuggestions() {
 	s := &a.projectCreate
 	client, ok := a.accessClient()
@@ -183,6 +205,22 @@ func (a *App) submitProjectCreation() {
 	revision := a.access.Directory.Revision
 	selected := s.Selected
 	target := s.TargetProject
+	var agentAccess map[string]string
+	if target == "" && selected == nil {
+		if agents := a.access.Directory.Agents; len(agents) > 0 {
+			a.syncProjectCreateAgentAccess()
+			agentAccess = make(map[string]string, len(agents))
+			for _, agent := range agents {
+				level := s.AgentAccess[agent.ID]
+				if level != "none" {
+					level = "maintain"
+				}
+				agentAccess[agent.ID] = level
+			}
+		} else if len(s.AgentAccess) > 0 {
+			agentAccess = maps.Clone(s.AgentAccess)
+		}
+	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 125*time.Second)
 		defer cancel()
@@ -199,7 +237,7 @@ func (a *App) submitProjectCreation() {
 			if selected != nil {
 				dataset = selected.ID
 			}
-			project, err = client.create(ctx, revision, name, folder, dataset)
+			project, err = client.create(ctx, revision, name, folder, dataset, agentAccess)
 		}
 		var directory AccessDirectory
 		if err == nil {
@@ -314,6 +352,7 @@ func (a *App) finishProjectCreation(directory AccessDirectory, id string) {
 	s.Loaded = false
 	s.Suggestions = nil
 	s.Workspaces = nil
+	s.AgentAccess = nil
 	s.TargetProject = ""
 	if editing {
 		return

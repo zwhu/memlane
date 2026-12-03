@@ -138,6 +138,7 @@ func (s *Server) retireAgent(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	s.clearHookErrorForAgent(a.ID)
 	writeJSON(w, 200, publicAgent(a))
 }
 
@@ -233,6 +234,14 @@ type connectionCaptureState struct {
 	CheckedAt   float64 `json:"checked_at,omitempty"`
 }
 
+type hookErrorView struct {
+	At          float64  `json:"at"`
+	Script      string   `json:"script"`
+	ErrorType   string   `json:"error_type"`
+	Reason      string   `json:"reason"`
+	PayloadKeys []string `json:"payload_keys,omitempty"`
+}
+
 type connectionView struct {
 	ID                  string                  `json:"instance_id"`
 	Kind                string                  `json:"kind"`
@@ -252,6 +261,7 @@ type connectionView struct {
 	PluginVersion       string                  `json:"plugin_version,omitempty"`
 	EnvironmentVerified bool                    `json:"environment_verified,omitempty"`
 	Capture             *connectionCaptureState `json:"capture,omitempty"`
+	LastHookError       *hookErrorView          `json:"last_hook_error,omitempty"`
 }
 
 type managedHookStatus struct {
@@ -546,7 +556,7 @@ func parseUnixTimestamp(raw string) float64 {
 		"2006-01-02 15:04:05",
 	} {
 		if t, err := time.Parse(layout, raw); err == nil {
-			return float64(t.UnixMilli()) / 1000
+			return float64(t.UnixMicro()) / 1e6
 		}
 	}
 	if sec, err := strconv.ParseFloat(raw, 64); err == nil && sec > 0 && !math.IsNaN(sec) && !math.IsInf(sec, 0) {
@@ -609,6 +619,39 @@ func mergeCaptureStats(a domain.Agent, inboxByAgent, receiptByUser map[string]ca
 		merge(r)
 	}
 	return stats
+}
+
+func (s *Server) resolveActiveHookError(ctx context.Context, agentID string, lastSavedAt float64) *agentHookErrorRecord {
+	rec, ok := s.getHookError(agentID)
+	if !ok {
+		return nil
+	}
+	if rec.At <= lastSavedAt {
+		s.clearHookErrorIfSame(agentID, rec)
+		return nil
+	}
+	if rec.ProjectID == "" {
+		return &rec
+	}
+	p, err := s.cfg.Store.GetProject(ctx, rec.ProjectID)
+	if errors.Is(err, domain.ErrNotFound) {
+		s.clearHookErrorIfSame(agentID, rec)
+	}
+	if err != nil {
+		return nil
+	}
+	protected := domain.IsProtectedProject(p.Name, p.DatasetName) || domain.IsProtectedProject(p.ID, p.DatasetID)
+	acl, err := s.cfg.Store.EvaluateProjectACL(ctx, p.ID, agentID)
+	if err == nil && !protected {
+		resolved := rec.ErrorType == "project_write_denied" && acl.Access == domain.AccessMaintain ||
+			rec.ErrorType == "project_disabled" && p.AutoCapture && acl.CanCapture ||
+			rec.ErrorType == "dataset_read_denied" && (acl.Access == domain.AccessRead || acl.Access == domain.AccessMaintain)
+		if resolved {
+			s.clearHookErrorIfSame(agentID, rec)
+			return nil
+		}
+	}
+	return &rec
 }
 
 func (s *Server) listConnections(w http.ResponseWriter, r *http.Request) {
@@ -733,6 +776,23 @@ func (s *Server) listConnections(w http.ResponseWriter, r *http.Request) {
 						State:      "waiting_session",
 						Permission: "observed",
 						CheckedAt:  checkedAt,
+					}
+				}
+				if hookStatus.installed && !hookStatus.bindingMismatch && !trustReport.NeedsTrust() {
+					if activeErr := s.resolveActiveHookError(ctx, a.ID, stats.lastSavedAt); activeErr != nil {
+						row.LastHookError = &hookErrorView{
+							At: activeErr.At, Script: activeErr.Script, ErrorType: activeErr.ErrorType, Reason: activeErr.Reason,
+						}
+						if (activeErr.ErrorType == "project_write_denied" || activeErr.ErrorType == "project_disabled") &&
+							(stats.newSessions == 0 || activeErr.At > stats.lastSavedAt) {
+							row.PluginVersion = hookStatus.pluginVersion
+							row.LastReceiptAt = stats.lastSavedAt
+							row.EnvironmentVerified = false
+							row.Capture = &connectionCaptureState{
+								ProjectID: activeErr.ProjectID, State: activeErr.ErrorType, Permission: "observed",
+								Reason: activeErr.Reason, SavedCount: stats.savedCount, LastSavedAt: stats.lastSavedAt, CheckedAt: checkedAt,
+							}
+						}
 					}
 				}
 			}

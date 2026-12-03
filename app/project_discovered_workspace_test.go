@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"image/png"
+	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,9 +14,11 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/zwhu/memlane/core/domain"
+	"github.com/zwhu/memlane/core/engine"
 	"github.com/zwhu/memlane/core/gateway"
 )
 
@@ -49,45 +54,20 @@ func TestDiscoveredWorkspaceOneClickAddFlow(t *testing.T) {
 
 	srv, err := gateway.NewServer(gateway.Config{
 		Store:           store,
-		Engine:          rawAgentParityEngine{},
+		Engine:          &zeroDirectStubEngine{},
 		ManagementToken: mgmtToken,
 		AgentTokens:     map[string]string{"e2e-codex-agent": agentToken},
 	})
 	check(err)
 
 	// 1. Agent starts a chat in the unregistered repo subdirectory -> hook /recall returns 403 and records repo root.
-	recallPayload, _ := json.Marshal(map[string]any{
+	recallPayload := map[string]any{
 		"workspace": subDir, "session_id": "sess-new-1", "query": "hello", "channel": "automatic",
-	})
-	req := httptest.NewRequest(http.MethodPost, "/recall", bytes.NewReader(recallPayload))
-	req.Header.Set("Authorization", "Bearer "+agentToken)
-	req.Header.Set("Content-Type", "application/json")
-	rec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rec, req)
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("unregistered /recall status = %d, want 403 (%s)", rec.Code, rec.Body.String())
 	}
+	projectCreationHookRequest(t, srv.Handler(), agentToken, "/recall", recallPayload, http.StatusForbidden)
 
 	// 2. Wire desktop App against the real gateway server.
-	tokenDir, err := filepath.EvalSymlinks(t.TempDir())
-	check(err)
-	check(os.Chmod(tokenDir, 0o700))
-	tokenFile := filepath.Join(tokenDir, "management.token")
-	check(os.WriteFile(tokenFile, []byte(mgmtToken), 0o600))
-
-	httpClient := &http.Client{Transport: queueTestTransport(srv.Handler().ServeHTTP)}
-	cfg := Config{
-		ProjectControl: &ProjectControlConfig{
-			URL:                 "http://127.0.0.1:61256",
-			ManagementTokenFile: tokenFile,
-		},
-	}
-	a := New(cfg, nil)
-	a.Client.HTTP = httpClient
-	a.syncSettingsTransport()
-	a.access.Loaded = true
-	updates := make(chan func(), 64)
-	a.Update = func(fn func()) { updates <- fn }
+	a, updates := newProjectCreationTestApp(t, mgmtToken, srv.Handler())
 
 	// 3. Open「新建项目」dialog -> automatically loads discovered workspace with Codex brand info.
 	a.openProjectCreation("")
@@ -121,6 +101,16 @@ func TestDiscoveredWorkspaceOneClickAddFlow(t *testing.T) {
 	if len(a.Config.Projects) != 1 || a.Config.Projects[0].Name != "my-new-service" {
 		t.Fatalf("project not created/applied: %+v", a.Config.Projects)
 	}
+	project := a.Config.Projects[0]
+	assertProjectCreationIngest(t, srv.Handler(), agentToken, subDir, project, http.StatusAccepted)
+	recall := projectCreationHookRequest(t, srv.Handler(), agentToken, "/recall", recallPayload, http.StatusOK)
+	var recalled struct {
+		Scopes []engine.Scope `json:"scopes"`
+	}
+	check(json.Unmarshal(recall.Body.Bytes(), &recalled))
+	if len(recalled.Scopes) != 1 || recalled.Scopes[0].DatasetID != project.Dataset {
+		t.Fatalf("Codex recalled scopes = %+v, want newly created dataset %q", recalled.Scopes, project.Dataset)
+	}
 
 	// 5. Reopen「新建项目」-> discovered workspace is now linked and no longer listed.
 	a.openProjectCreation("")
@@ -131,6 +121,202 @@ func TestDiscoveredWorkspaceOneClickAddFlow(t *testing.T) {
 	tt.Frame()
 	if !tt.HasText("没有发现尚未关联的项目") {
 		t.Fatalf("expected empty suggestion notice after linking, got %v", tt.Texts())
+	}
+}
+
+func TestProjectCreateAgentAuthorizationOptOut(t *testing.T) {
+	ctx := context.Background()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const (
+		managementToken = "project-create-authorization-management-token"
+		codexToken      = "project-create-authorization-codex-token"
+		piToken         = "project-create-authorization-pi-token"
+	)
+	codex := domain.Agent{ID: "codex-agent", Kind: "codex", Name: "Codex"}
+	pi := domain.Agent{ID: "pi-agent", Kind: "pi", Name: "Pi"}
+	store, err := domain.OpenStore(filepath.Join(t.TempDir(), "memlane.sqlite3"))
+	check(err)
+	t.Cleanup(func() { _ = store.Close() })
+	for _, agent := range []domain.Agent{
+		codex, pi,
+		{ID: "archived-agent", Kind: "codex", Name: "Archived Agent", Archived: true},
+		{ID: "retired-agent", Kind: "codex", Name: "Retired Agent", RetiredAt: domain.NowUTCNS()},
+	} {
+		check(store.UpsertAgent(ctx, agent))
+	}
+	srv, err := gateway.NewServer(gateway.Config{
+		Store: store, Engine: &zeroDirectStubEngine{}, ManagementToken: managementToken,
+		AgentTokens: map[string]string{codex.ID: codexToken, pi.ID: piToken},
+	})
+	check(err)
+	var submitted struct {
+		AgentAccess map[string]domain.AccessLevel `json:"agent_access"`
+	}
+	a, updates := newProjectCreationTestApp(t, managementToken, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/projects" {
+			var body bytes.Buffer
+			if err := json.NewDecoder(io.TeeReader(r.Body, &body)).Decode(&submitted); err != nil {
+				t.Errorf("decode project submission: %v", err)
+			}
+			r.Body = io.NopCloser(io.MultiReader(&body, r.Body))
+		}
+		srv.Handler().ServeHTTP(w, r)
+	}))
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	check(err)
+	workspace := filepath.Join(base, "project-authorization")
+	check(os.Mkdir(workspace, 0o755))
+	a.ChooseProjectFolder = func() (string, error) { return workspace, nil }
+
+	a.openProjectCreation("")
+	drainReading(t, updates, func() bool { return a.projectCreate.Loaded && !a.projectCreate.Loading })
+	tt := ui.NewTester(a.View, 1200, 820)
+	for _, label := range []string{"授权 Agent", "授权 Agent：" + codex.Name, "授权 Agent：" + pi.Name} {
+		if _, ok := tt.Find(label); !ok {
+			t.Fatalf("missing %q in project creation, got %v", label, tt.Texts())
+		}
+	}
+	for _, label := range []string{"Archived Agent", "Retired Agent"} {
+		if tt.HasText(label) {
+			t.Fatalf("inactive Agent %q appeared in project creation, got %v", label, tt.Texts())
+		}
+	}
+	maintainCount := func() int {
+		count := 0
+		for _, label := range tt.Texts() {
+			if label == "读写" {
+				count++
+			}
+		}
+		return count
+	}
+	if maintainCount() != 2 {
+		t.Fatalf("expected both active Agents to show 读写 by default, got %v", tt.Texts())
+	}
+	clickProjectUI(t, tt, "授权 Agent："+codex.Name)
+	if maintainCount() != 1 || !tt.HasText("不可访问") {
+		t.Fatalf("expected one 读写 Agent and one 不可访问 Agent after turning Codex off, got %v", tt.Texts())
+	}
+	captureProjectAuthorizationView(t, "project-create-agent-authorization", a.View)
+	tt.Frame()
+	clickProjectUI(t, tt, "添加文件夹")
+	tt.Key(0, ui.KeyEnter)
+	drainReading(t, updates, func() bool { return !a.projectCreate.Saving && !a.projectCreate.Open })
+
+	want := map[string]domain.AccessLevel{codex.ID: domain.AccessNone, pi.ID: domain.AccessMaintain}
+	if !maps.Equal(submitted.AgentAccess, want) {
+		t.Fatalf("create agent_access = %v, want explicit %v", submitted.AgentAccess, want)
+	}
+	if len(a.Config.Projects) != 1 || a.Config.Projects[0].Path != workspace {
+		t.Fatalf("project not created/applied: %+v", a.Config.Projects)
+	}
+	project := a.Config.Projects[0]
+	assertProjectCreationIngest(t, srv.Handler(), codexToken, workspace, project, http.StatusForbidden)
+	assertProjectCreationIngest(t, srv.Handler(), piToken, workspace, project, http.StatusAccepted)
+}
+
+func captureProjectAuthorizationView(t *testing.T, name string, view func(*ui.Context)) {
+	t.Helper()
+	outDir := os.Getenv("MEMLANE_CAPTURE_UI_DIR")
+	if outDir == "" {
+		return
+	}
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, dark := range []bool{false, true} {
+		tt := ui.NewTester(view, 1200, 820)
+		tt.SetScale(2)
+		tt.SetDark(dark)
+		tt.SetPreferences(ui.Preferences{ReduceMotion: true})
+		tt.Advance(time.Second)
+		tt.Frame()
+		suffix := "-light.png"
+		if dark {
+			suffix = "-dark.png"
+		}
+		var data bytes.Buffer
+		if err := png.Encode(&data, tt.Image()); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(outDir, name+suffix), data.Bytes(), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func newProjectCreationTestApp(t *testing.T, managementToken string, handler http.Handler) (*App, chan func()) {
+	t.Helper()
+	tokenDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(tokenDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tokenFile := filepath.Join(tokenDir, "management.token")
+	if err := os.WriteFile(tokenFile, []byte(managementToken), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a := New(Config{ProjectControl: &ProjectControlConfig{
+		URL: "http://127.0.0.1:61256", ManagementTokenFile: tokenFile,
+	}}, nil)
+	a.Client.HTTP = &http.Client{Transport: queueTestTransport(handler.ServeHTTP)}
+	updates := make(chan func(), 64)
+	a.Update = func(fn func()) { updates <- fn }
+	a.RefreshProjectDirectory()
+	drainReading(t, updates, func() bool { return !a.access.Loading })
+	if !a.access.Loaded {
+		t.Fatalf("project directory not loaded: %s", a.access.DirectoryError)
+	}
+	return a, updates
+}
+
+func projectCreationHookRequest(t *testing.T, handler http.Handler, token, path string, payload any, wantStatus int) *httptest.ResponseRecorder {
+	t.Helper()
+	body, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != wantStatus {
+		t.Fatalf("%s status = %d, want %d (%s)", path, rec.Code, wantStatus, rec.Body.String())
+	}
+	return rec
+}
+
+func assertProjectCreationIngest(t *testing.T, handler http.Handler, token, workspace string, project Project, wantStatus int) {
+	t.Helper()
+	rec := projectCreationHookRequest(t, handler, token, "/ingest", map[string]any{
+		"workspace": workspace, "session_id": "capture-session", "message_id": "capture-turn",
+		"content": map[string]string{"question": "How is this project configured?", "answer": "Project configuration is described in the README."},
+	}, wantStatus)
+	var reply struct {
+		ProjectID string `json:"project_id"`
+		DatasetID string `json:"dataset_id"`
+		Error     string `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &reply); err != nil {
+		t.Fatal(err)
+	}
+	if wantStatus == http.StatusForbidden {
+		if reply.Error != "dataset_write_denied" {
+			t.Fatalf("expected denial based on the project write grant, got %s", rec.Body.String())
+		}
+		return
+	}
+	if reply.ProjectID != project.ID || reply.DatasetID != project.Dataset {
+		t.Fatalf("ingest did not resolve the newly created project %q and dataset %q: %s", project.ID, project.Dataset, rec.Body.String())
 	}
 }
 

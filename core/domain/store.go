@@ -21,6 +21,7 @@ var (
 	ErrConflict              = errors.New("conflict")
 	ErrInvalidArgument       = errors.New("invalid argument")
 	ErrForbidden             = errors.New("forbidden")
+	ErrProjectProtected      = fmt.Errorf("project protected: %w", ErrForbidden)
 	ErrInboxCapacityExceeded = errors.New("inbox capacity exceeded")
 )
 

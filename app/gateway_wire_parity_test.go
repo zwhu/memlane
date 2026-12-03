@@ -3073,13 +3073,174 @@ func TestGatewayWireParityAgentKindAndDiscoveredWorkspaces(t *testing.T) {
 
 	directory, err := desktop.directory(ctx)
 	check(err)
-	_, err = desktop.create(ctx, directory.Revision, discovered[0].Name, discovered[0].Path, "")
+	_, err = desktop.create(ctx, directory.Revision, discovered[0].Name, discovered[0].Path, "", nil)
 	check(err)
 	remaining, err := desktop.discoveredWorkspaces(ctx)
 	check(err)
 	if len(remaining) != 0 {
 		t.Fatalf("expected discovered workspaces cleared after project creation, got %+v", remaining)
 	}
+}
+
+func TestGatewayWireParityProjectCreationACLAndHookDenial(t *testing.T) {
+	ctx := t.Context()
+	check := func(t *testing.T, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	const (
+		gatewayURL = "http://127.0.0.1:61266"
+		mgmtToken  = "wire-project-acl-management-token"
+		piToken    = "wire-project-acl-pi-token"
+		piID       = "wire-pi"
+		codexID    = "wire-codex"
+	)
+	home := t.TempDir()
+	profile := filepath.Join(home, "pi-profile")
+	piBin := filepath.Join(home, "pi")
+	keyFile := filepath.Join(home, "agent.key")
+	tokenFile := filepath.Join(home, "management.token")
+	check(t, os.WriteFile(piBin, []byte("#!/bin/sh\nexit 0\n"), 0o700))
+	check(t, os.WriteFile(keyFile, []byte(piToken), 0o600))
+	check(t, os.WriteFile(tokenFile, []byte(mgmtToken), 0o600))
+	_, err := hooks.InstallHostConfig(hooks.InstallOptions{
+		Host: agents.HostPi, ProfileDir: profile, GatewayURL: gatewayURL, KeyFile: keyFile, Apply: true,
+	})
+	check(t, err)
+
+	store, err := domain.OpenStore(filepath.Join(home, "memlane.sqlite3"))
+	check(t, err)
+	t.Cleanup(func() { check(t, store.Close()) })
+	check(t, store.ConnectAgent(ctx, domain.Agent{
+		ID: piID, Name: "Pi", Kind: agents.HostPi, HostProfile: profile, KeyFile: keyFile,
+	}))
+	check(t, store.ConnectAgent(ctx, domain.Agent{ID: codexID, Name: "Codex", Kind: agents.HostCodex}))
+	server, err := gateway.NewServer(gateway.Config{
+		Store: store, Engine: wireEngine{}, ManagementToken: mgmtToken, GatewayURL: gatewayURL,
+		DiscoveryOptions: agents.DiscoveryOptions{
+			Home: home, Kinds: []string{agents.HostPi}, AppDirs: []string{home},
+			LookPath: func(string) (string, error) { return "", os.ErrNotExist },
+			Environ:  func(string) string { return "" },
+			RuntimeOverrides: map[string]agents.HostOverride{
+				agents.HostPi: {Executable: piBin, ProfileDir: profile},
+			},
+		},
+	})
+	check(t, err)
+	t.Cleanup(func() { check(t, server.Shutdown(context.Background())) })
+	httpClient := &http.Client{Transport: queueTestTransport(server.Handler().ServeHTTP)}
+	desktop := ProjectControlClient{
+		Config: ProjectControlConfig{URL: gatewayURL, ManagementTokenFile: tokenFile},
+		HTTP:   httpClient,
+	}
+	apiClient, err := api.NewClient(api.Config{BaseURL: gatewayURL, ManagementToken: mgmtToken, HTTPClient: httpClient})
+	check(t, err)
+	directory, err := desktop.directory(ctx)
+	check(t, err)
+
+	assertACL := func(t *testing.T, project AccessProject, typed api.ProjectView, want map[string]string) {
+		t.Helper()
+		if project.ID == "" || typed.ID != project.ID {
+			t.Fatalf("project IDs differ: desktop=%q API=%q", project.ID, typed.ID)
+		}
+		for agentID, access := range want {
+			desktopAccess := project.Overrides[agentID].Access
+			apiAccess := typed.Overrides[agentID].Access
+			if desktopAccess == nil || *desktopAccess != access || apiAccess == nil || string(*apiAccess) != access {
+				t.Fatalf("initial access for agent %s in project %s: desktop=%+v API=%+v, want %s",
+					agentID, project.Name, project.Overrides[agentID], typed.Overrides[agentID], access)
+			}
+		}
+	}
+	var deniedProjectID string
+	for _, tc := range []struct {
+		name   string
+		grants map[string]string
+		want   map[string]string
+	}{
+		{"default", nil, map[string]string{piID: "maintain", codexID: "maintain"}},
+		{"subset", map[string]string{codexID: "read"}, map[string]string{piID: "none", codexID: "read"}},
+		{"empty", map[string]string{}, map[string]string{piID: "none", codexID: "none"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			project, err := desktop.create(ctx, directory.Revision, "desktop-"+tc.name, "", "", tc.grants)
+			check(t, err)
+			typed, err := apiClient.GetProject(ctx, project.ID)
+			check(t, err)
+			assertACL(t, project, typed, tc.want)
+			if tc.name == "subset" {
+				deniedProjectID = project.ID
+			}
+
+			var apiGrants map[string]api.AccessLevel
+			if tc.grants != nil {
+				apiGrants = make(map[string]api.AccessLevel, len(tc.grants))
+				for id, access := range tc.grants {
+					apiGrants[id] = api.AccessLevel(access)
+				}
+			}
+			created, err := apiClient.CreateProject(ctx, api.CreateProjectRequest{Name: "api-" + tc.name, AgentAccess: apiGrants})
+			check(t, err)
+			var view AccessProject
+			check(t, desktop.request(ctx, http.MethodGet, "/api/projects/"+created.ID, nil, &view))
+			assertACL(t, view, created, tc.want)
+		})
+	}
+	if deniedProjectID == "" {
+		t.Fatal("missing project with explicit Pi denial")
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, gatewayURL+"/ingest",
+		strings.NewReader(fmt.Sprintf(`{"project_id":%q,"content":{"question":"Synthetic question","answer":"Synthetic answer"}}`, deniedProjectID)))
+	check(t, err)
+	request.Header.Set("Authorization", "Bearer "+piToken)
+	request.Header.Set("Content-Type", "application/json")
+	response, err := httpClient.Do(request)
+	check(t, err)
+	check(t, response.Body.Close())
+	if response.StatusCode != http.StatusForbidden {
+		t.Fatalf("opted-out Pi ingest status = %d, want 403", response.StatusCode)
+	}
+
+	var desktopRows settings.ConnectionsDirectory
+	for _, path := range []string{"/api/connections", "/v1/connections"} {
+		check(t, desktop.request(ctx, http.MethodGet, path, nil, &desktopRows))
+		var apiRows api.ListConnectionsResponse
+		check(t, desktop.request(ctx, http.MethodGet, path, nil, &apiRows))
+		desktopIndex := slices.IndexFunc(desktopRows.Connections, func(row settings.AgentConnection) bool { return row.ID == piID })
+		apiIndex := slices.IndexFunc(apiRows.Connections, func(row api.AgentConnection) bool { return row.ID == piID })
+		if desktopIndex < 0 || apiIndex < 0 {
+			t.Fatalf("%s missing Pi connection", path)
+		}
+		desktopPi, apiPi := desktopRows.Connections[desktopIndex], apiRows.Connections[apiIndex]
+		if desktopPi.Capture == nil || desktopPi.Capture.State != "project_write_denied" || desktopPi.Capture.ProjectID != deniedProjectID ||
+			apiPi.Capture == nil || apiPi.Capture.State != desktopPi.Capture.State || apiPi.Capture.ProjectID != deniedProjectID {
+			t.Fatalf("%s capture parity: desktop=%+v API=%+v", path, desktopPi.Capture, apiPi.Capture)
+		}
+		desktopError, apiError := desktopPi.LastHookError, apiPi.LastHookError
+		if desktopError == nil || desktopError.At <= 0 || desktopError.Script != "ingest" ||
+			desktopError.ErrorType != "project_write_denied" || desktopError.Reason != "dataset_write_denied" ||
+			apiError == nil || apiError.At != desktopError.At || apiError.Script != desktopError.Script ||
+			apiError.ErrorType != desktopError.ErrorType || apiError.Reason != desktopError.Reason {
+			t.Fatalf("%s Hook error parity: desktop=%+v API=%+v", path, desktopError, apiError)
+		}
+	}
+	a := settingsFixture()
+	currentDirectory, err := desktop.directory(ctx)
+	check(t, err)
+	a.applyAccessDirectory(currentDirectory)
+	a.page = "设置"
+	a.settingsController.SetSection("Agent 连接")
+	integrations := a.settingsController.IntegrationState()
+	integrations.Loaded, integrations.ConnectionsLoaded = true, true
+	integrations.Connections = desktopRows
+	tt := ui.NewTester(a.View, 1200, 820)
+	tt.Frame()
+	if !tt.HasText("当前 Agent 没有该项目的读写权限") || !tt.HasText("项目设置") {
+		t.Fatalf("settings did not explain the Hook denial: %v", tt.Texts())
+	}
+	captureProjectAuthorizationView(t, "connection-hook-write-denied", a.View)
 }
 
 func TestGatewayWireParityHookBindingMismatchWithHistory(t *testing.T) {

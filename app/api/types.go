@@ -181,16 +181,31 @@ type ProjectView struct {
 }
 
 type CreateProjectRequest struct {
-	ID            string   `json:"id,omitempty"`
-	ProjectID     string   `json:"project_id,omitempty"`
-	Name          string   `json:"name,omitempty"`
-	DatasetID     string   `json:"dataset_id,omitempty"`
-	DatasetName   string   `json:"dataset_name,omitempty"`
-	AutoCapture   *bool    `json:"auto_capture,omitempty"`
-	Aliases       []string `json:"aliases,omitempty"`
-	Status        *string  `json:"status,omitempty"`
-	CodeEnabled   *bool    `json:"code_enabled,omitempty"`
-	CodeDatasetID *string  `json:"code_dataset_id,omitempty"`
+	ID            string                 `json:"id,omitempty"`
+	ProjectID     string                 `json:"project_id,omitempty"`
+	Name          string                 `json:"name,omitempty"`
+	DatasetID     string                 `json:"dataset_id,omitempty"`
+	DatasetName   string                 `json:"dataset_name,omitempty"`
+	AutoCapture   *bool                  `json:"auto_capture,omitempty"`
+	Aliases       []string               `json:"aliases,omitempty"`
+	Workspace     string                 `json:"workspace,omitempty"`
+	AgentAccess   map[string]AccessLevel `json:"agent_access,omitempty"`
+	Status        *string                `json:"status,omitempty"`
+	CodeEnabled   *bool                  `json:"code_enabled,omitempty"`
+	CodeDatasetID *string                `json:"code_dataset_id,omitempty"`
+}
+
+func (r CreateProjectRequest) MarshalJSON() ([]byte, error) {
+	type request CreateProjectRequest
+	// A pointer preserves an explicit empty map on the wire.
+	wire := struct {
+		request
+		AgentAccess *map[string]AccessLevel `json:"agent_access,omitempty"`
+	}{request: request(r)}
+	if r.AgentAccess != nil {
+		wire.AgentAccess = &r.AgentAccess
+	}
+	return json.Marshal(wire)
 }
 
 type UpdateProjectRequest struct {

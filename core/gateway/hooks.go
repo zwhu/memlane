@@ -494,7 +494,8 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Age
 		writeDomainError(w, err)
 		return
 	}
-	if domain.IsProtectedProject(project.Name, project.DatasetName) {
+	if recall.IsProtectedProject(project) {
+		s.recordHookError(agent.ID, "ingest", "project_write_denied", "project_protected", project.ID)
 		writeError(w, 403, "project_protected", "host capture is disabled for protected projects")
 		return
 	}
@@ -504,6 +505,7 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Age
 	}
 	acl, err := s.cfg.Store.EvaluateProjectACL(ctx, project.ID, agent.ID)
 	if errors.Is(err, domain.ErrForbidden) || err == nil && acl.Access != domain.AccessMaintain {
+		s.recordHookError(agent.ID, "ingest", "project_write_denied", "dataset_write_denied", project.ID)
 		writeError(w, 403, "dataset_write_denied", "project maintain access required")
 		return
 	}
@@ -513,6 +515,7 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Age
 	}
 	manual := req.Mode == "manual" || strings.EqualFold(r.Header.Get("X-Memlane-Capture-Mode"), "manual")
 	if !manual && !acl.CanCapture {
+		s.recordHookError(agent.ID, "ingest", "project_disabled", "capture_paused", project.ID)
 		writeJSON(w, 403, map[string]any{"error": "capture_paused", "message": "automatic capture is paused",
 			"capture_scope": acl.CaptureScope, "project_auto_capture": acl.ProjectAutoCapture, "auto_capture_version": acl.AutoCaptureVersion})
 		return
@@ -809,6 +812,8 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Age
 		response["accepted"] = false
 		response["archived"] = false
 		response["status"] = "deleted"
+	} else {
+		s.clearHookErrorForAgent(agent.ID)
 	}
 	writeJSON(w, status, response)
 }
@@ -886,15 +891,17 @@ func validRecallPurpose(purpose string) bool {
 	}
 }
 
-func (s *Server) recallScopes(ctx context.Context, req recallRequest, agent domain.Agent) ([]recall.AuthorizedScope, bool, string, error) {
+func (s *Server) recallScopes(ctx context.Context, req recallRequest, agent domain.Agent) ([]recall.AuthorizedScope, bool, string, string, error) {
 	explicit := req.ProjectID != "" || req.Workspace != "" || req.SessionID != ""
 	var projects []domain.Project
+	var resolvedProjectID string
 	if explicit {
 		p, err := s.hookProject(ctx, req.hookScope, agent.ID)
 		if err != nil {
-			return nil, false, "", err
+			return nil, false, "", "", err
 		}
 		projects = []domain.Project{p}
+		resolvedProjectID = p.ID
 	}
 	codeOnly := strings.EqualFold(req.Kind, "code") || strings.EqualFold(req.Scope, "code") || req.Mode == engine.SearchModeCode
 	resolved, err := recall.ResolveScopes(ctx, recall.ResolveInput{
@@ -906,10 +913,7 @@ func (s *Server) recallScopes(ctx context.Context, req recallRequest, agent doma
 		DatasetIDs: req.DatasetIDs,
 		CodeOnly:   codeOnly,
 	})
-	if err != nil {
-		return nil, false, "", err
-	}
-	return resolved.Scopes, resolved.CommonIncluded, resolved.CommonDatasetID, nil
+	return resolved.Scopes, resolved.CommonIncluded, resolved.CommonDatasetID, resolvedProjectID, err
 }
 
 func projectScopeDatasets(scopes []engine.Scope, commonDatasetID string) []string {
@@ -1262,9 +1266,21 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 	}
 	ctx := r.Context()
 	s.registryMu.Lock()
-	authScopes, include, commonDatasetID, err := s.recallScopes(ctx, req, agent)
+	authScopes, include, commonDatasetID, resolvedProjectID, err := s.recallScopes(ctx, req, agent)
+	var staleReadDenial agentHookErrorRecord
 	if errors.Is(err, domain.ErrNotFound) {
 		s.observeUnassociatedWorkspace(ctx, req.hookScope, agent, "hook_recall")
+	} else if resolvedProjectID != "" {
+		if errors.Is(err, domain.ErrForbidden) {
+			acl, aclErr := s.cfg.Store.EvaluateProjectACL(ctx, resolvedProjectID, agent.ID)
+			if errors.Is(aclErr, domain.ErrForbidden) || (aclErr == nil && acl.Access != domain.AccessRead && acl.Access != domain.AccessMaintain) {
+				s.recordHookError(agent.ID, "recall", "dataset_read_denied", "dataset_read_denied", resolvedProjectID)
+			}
+		} else if err == nil {
+			if rec, ok := s.getHookError(agent.ID); ok && rec.ProjectID == resolvedProjectID && rec.ErrorType == "dataset_read_denied" {
+				staleReadDenial = rec
+			}
+		}
 	}
 	s.registryMu.Unlock()
 	if errors.Is(err, domain.ErrForbidden) || errors.Is(err, domain.ErrNotFound) {
@@ -1274,6 +1290,11 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 	if err != nil {
 		writeDomainError(w, err)
 		return
+	}
+	clearReadDenial := func() {
+		if staleReadDenial.ProjectID != "" {
+			s.clearHookErrorIfSame(agent.ID, staleReadDenial)
+		}
 	}
 	scopes := make([]engine.Scope, 0, len(authScopes))
 	for _, sc := range authScopes {
@@ -1288,6 +1309,7 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 	if query == "" {
 		query = s.resolveCompactQuery(ctx, agent, req.SessionID, scopes, commonDatasetID, ownership, sessionUserID, archivedHistory, archivePresent)
 		if query == "" {
+			clearReadDenial()
 			writeJSON(w, 200, map[string]any{
 				"ok":              true,
 				"event_id":        "",
@@ -1417,6 +1439,7 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 	if graphContext != nil {
 		resp["graph_context"] = graphContext
 	}
+	clearReadDenial()
 	writeJSON(w, 200, resp)
 }
 
@@ -1450,7 +1473,8 @@ func (s *Server) sessionEnd(w http.ResponseWriter, r *http.Request, agent domain
 		writeDomainError(w, err)
 		return
 	}
-	if domain.IsProtectedProject(project.Name, project.DatasetName) {
+	if recall.IsProtectedProject(project) {
+		s.recordHookError(agent.ID, "session_end", "project_write_denied", "project_protected", project.ID)
 		writeError(w, 403, "project_protected", "host capture is disabled for protected projects")
 		return
 	}
@@ -1460,6 +1484,7 @@ func (s *Server) sessionEnd(w http.ResponseWriter, r *http.Request, agent domain
 	}
 	acl, err := s.cfg.Store.EvaluateProjectACL(ctx, project.ID, agent.ID)
 	if errors.Is(err, domain.ErrForbidden) || err == nil && acl.Access != domain.AccessMaintain {
+		s.recordHookError(agent.ID, "session_end", "project_write_denied", "dataset_write_denied", project.ID)
 		writeError(w, 403, "dataset_write_denied", "project maintain access required")
 		return
 	}
@@ -1469,6 +1494,7 @@ func (s *Server) sessionEnd(w http.ResponseWriter, r *http.Request, agent domain
 	}
 	manual := req.Mode == "manual" || strings.EqualFold(r.Header.Get("X-Memlane-Capture-Mode"), "manual")
 	if !manual && !acl.CanCapture {
+		s.recordHookError(agent.ID, "session_end", "project_disabled", "capture_paused", project.ID)
 		writeJSON(w, 403, map[string]any{"error": "capture_paused", "message": "automatic capture is paused",
 			"capture_scope": acl.CaptureScope, "project_auto_capture": acl.ProjectAutoCapture, "auto_capture_version": acl.AutoCaptureVersion})
 		return

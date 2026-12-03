@@ -253,17 +253,18 @@ func (s *Server) getProject(w http.ResponseWriter, r *http.Request) {
 }
 
 type projectInput struct {
-	ID            string    `json:"id"`
-	ProjectID     string    `json:"project_id"`
-	Name          *string   `json:"name"`
-	DatasetID     string    `json:"dataset_id"`
-	DatasetName   string    `json:"dataset_name"`
-	AutoCapture   *bool     `json:"auto_capture"`
-	Aliases       *[]string `json:"aliases"`
-	Workspace     string    `json:"workspace"`
-	Status        *string   `json:"status"`
-	CodeEnabled   *bool     `json:"code_enabled"`
-	CodeDatasetID *string   `json:"code_dataset_id"`
+	ID            string                        `json:"id"`
+	ProjectID     string                        `json:"project_id"`
+	Name          *string                       `json:"name"`
+	DatasetID     string                        `json:"dataset_id"`
+	DatasetName   string                        `json:"dataset_name"`
+	AutoCapture   *bool                         `json:"auto_capture"`
+	Aliases       *[]string                     `json:"aliases"`
+	Workspace     string                        `json:"workspace"`
+	Status        *string                       `json:"status"`
+	CodeEnabled   *bool                         `json:"code_enabled"`
+	CodeDatasetID *string                       `json:"code_dataset_id"`
+	AgentAccess   map[string]domain.AccessLevel `json:"agent_access,omitempty"`
 }
 
 func (in projectInput) apply(p *domain.Project) {
@@ -423,14 +424,19 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, err)
 		return
 	}
+	if err := s.cfg.Store.ValidateProjectInitialACL(ctx, p, in.AgentAccess); err != nil {
+		s.registryMu.Unlock()
+		writeProjectCreationError(w, err)
+		return
+	}
 	if err := s.revokeAffectedCodePathsLocked(ctx, p); err != nil {
 		s.registryMu.Unlock()
 		writeEngineError(w, err)
 		return
 	}
-	if err := s.cfg.Store.UpsertProject(ctx, p); err != nil {
+	if err := s.cfg.Store.CreateProjectWithACL(ctx, p, in.AgentAccess, !reconnected); err != nil {
 		s.registryMu.Unlock()
-		writeDomainError(w, err)
+		writeProjectCreationError(w, err)
 		return
 	}
 	s.markProjectWorkspacesLinked(ctx, p.ID, p.Aliases)
@@ -447,6 +453,14 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.getCreatedProject(w, r, id)
+}
+
+func writeProjectCreationError(w http.ResponseWriter, err error) {
+	if errors.Is(err, domain.ErrProjectProtected) {
+		writeError(w, http.StatusForbidden, "project_protected", "protected projects cannot grant agent access")
+		return
+	}
+	writeDomainError(w, err)
 }
 
 func (s *Server) getCreatedProject(w http.ResponseWriter, r *http.Request, id string) {
@@ -467,6 +481,7 @@ func (s *Server) changeProject(w http.ResponseWriter, r *http.Request, change fu
 		writeDomainError(w, err)
 		return
 	}
+	wasAutoCapture := p.AutoCapture
 	change(&p)
 	if err := s.validProject(ctx, p); err != nil {
 		writeDomainError(w, err)
@@ -479,6 +494,9 @@ func (s *Server) changeProject(w http.ResponseWriter, r *http.Request, change fu
 	if err := s.cfg.Store.UpsertProject(ctx, p); err != nil {
 		writeDomainError(w, err)
 		return
+	}
+	if !wasAutoCapture && p.AutoCapture {
+		s.clearHookErrorsForProject(p.ID)
 	}
 	s.markProjectWorkspacesLinked(ctx, p.ID, p.Aliases)
 	s.bumpProjectBindingGen(p.ID)
@@ -523,6 +541,9 @@ func (s *Server) toggleCapture(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, err)
 		return
 	}
+	if *enabled {
+		s.clearHookErrorsForProject(p.ID)
+	}
 	s.bumpProjectBindingGen(p.ID)
 	s.respondProject(w, r, p, 200)
 }
@@ -561,6 +582,7 @@ func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, err)
 		return
 	}
+	s.clearHookErrorsForProject(id)
 	s.bumpProjectBindingGen(id)
 	w.WriteHeader(204)
 }
@@ -650,6 +672,9 @@ func (s *Server) projectACL(w http.ResponseWriter, r *http.Request) {
 		Access: in.Access, Capture: in.Capture, AutoProcess: in.AutoProcess}, request.ExpectedRevision); err != nil {
 		writeDomainError(w, err)
 		return
+	}
+	if targetKind == "project" {
+		s.clearHookErrorForProjectAgent(id, in.AgentID)
 	}
 	if directory {
 		s.listProjects(w, r)

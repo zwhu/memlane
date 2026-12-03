@@ -515,6 +515,200 @@ func TestRegistryAgentGrantsAndCaptureScope(t *testing.T) {
 	}
 }
 
+func TestCreateProjectWithACL(t *testing.T) {
+	s := newTestStore(t)
+	ctx := t.Context()
+	must(t, s.UpsertRegistryDefaults(ctx, RegistryDefaults{Access: AccessMaintain, Capture: true, AutoProcess: true}))
+	must(t, s.UpsertCommonConfig(ctx, CommonConfig{ID: "common", Name: "Common"}))
+	for _, agent := range []Agent{
+		{ID: "connected", Name: "Connected", DefaultAccess: AccessNone},
+		{ID: "legacy", Name: "Legacy", DefaultAccess: AccessMaintain},
+		{ID: "archived", Name: "Archived", Archived: true},
+		{ID: "retired", Name: "Retired", RetiredAt: "2026-11-25T00:00:00Z"},
+	} {
+		must(t, s.UpsertAgent(ctx, agent))
+	}
+
+	for _, tc := range []struct {
+		name                string
+		project             Project
+		initial             map[string]AccessLevel
+		grantActiveMaintain bool
+		wantOverrides       map[string]AccessLevel
+		wantLegacy          AccessLevel
+	}{
+		{
+			name: "default", project: Project{ID: "default", Name: "Default"},
+			grantActiveMaintain: true,
+			wantOverrides:       map[string]AccessLevel{"connected": AccessMaintain, "legacy": AccessMaintain},
+			wantLegacy:          AccessMaintain,
+		},
+		{
+			name: "explicit subset", project: Project{ID: "subset", Name: "Subset"},
+			initial: map[string]AccessLevel{"connected": AccessRead}, grantActiveMaintain: true,
+			wantOverrides: map[string]AccessLevel{"connected": AccessRead, "legacy": AccessNone},
+			wantLegacy:    AccessNone,
+		},
+		{
+			name: "explicit empty", project: Project{ID: "empty", Name: "Empty"},
+			initial: map[string]AccessLevel{}, grantActiveMaintain: true,
+			wantOverrides: map[string]AccessLevel{"connected": AccessNone, "legacy": AccessNone},
+			wantLegacy:    AccessNone,
+		},
+		{
+			name: "reconnect preserves inherited access", project: Project{ID: "reconnect", Name: "Reconnect", DatasetID: "existing-dataset"},
+			wantOverrides: map[string]AccessLevel{"connected": AccessNone},
+			wantLegacy:    AccessMaintain,
+		},
+		{
+			name: "reconnect with explicit access", project: Project{ID: "reconnect-explicit", Name: "Reconnect", DatasetID: "another-dataset"},
+			initial:       map[string]AccessLevel{"connected": AccessMaintain, "legacy": AccessNone},
+			wantOverrides: map[string]AccessLevel{"connected": AccessMaintain, "legacy": AccessNone},
+			wantLegacy:    AccessNone,
+		},
+		{
+			name: "protected name", project: Project{ID: "protected-name", Name: "ml-user-profiles"},
+			grantActiveMaintain: true,
+			wantOverrides:       map[string]AccessLevel{"connected": AccessNone, "legacy": AccessNone},
+			wantLegacy:          AccessNone,
+		},
+		{
+			name: "protected dataset name allows explicit none", project: Project{ID: "protected-dataset-name", Name: "Profiles", DatasetName: "ml-user-profiles"},
+			initial: map[string]AccessLevel{"connected": AccessNone}, grantActiveMaintain: true,
+			wantOverrides: map[string]AccessLevel{"connected": AccessNone, "legacy": AccessNone},
+			wantLegacy:    AccessNone,
+		},
+		{
+			name: "protected project ID", project: Project{ID: "ml-user-profiles", Name: "Profiles"},
+			grantActiveMaintain: true,
+			wantOverrides:       map[string]AccessLevel{"connected": AccessNone, "legacy": AccessNone},
+			wantLegacy:          AccessNone,
+		},
+		{
+			name: "protected dataset ID", project: Project{ID: "protected-dataset-id", Name: "Profiles", DatasetID: "ml-user-profiles"},
+			grantActiveMaintain: true,
+			wantOverrides:       map[string]AccessLevel{"connected": AccessNone, "legacy": AccessNone},
+			wantLegacy:          AccessNone,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := tc.project
+			p.Aliases = []string{"/work/" + p.ID}
+			p.AutoCapture = true
+			must(t, s.CreateProjectWithACL(ctx, p, tc.initial, tc.grantActiveMaintain))
+			record, err := s.GetProject(ctx, p.ID)
+			must(t, err)
+			if record.Name != p.Name || record.DatasetID != p.DatasetID || record.DatasetName != p.DatasetName ||
+				!record.AutoCapture || !reflect.DeepEqual(record.Aliases, p.Aliases) {
+				t.Fatalf("stored project = %+v, want %+v", record, p)
+			}
+
+			overrides, err := s.ListACLOverrides(ctx, "project", p.ID)
+			must(t, err)
+			gotOverrides := make(map[string]AccessLevel)
+			for _, override := range overrides {
+				if override.Access == nil || override.Capture != nil || override.AutoProcess != nil {
+					t.Fatalf("unexpected initial override: %+v", override)
+				}
+				gotOverrides[override.AgentID] = *override.Access
+			}
+			if !reflect.DeepEqual(gotOverrides, tc.wantOverrides) {
+				t.Fatalf("overrides = %v, want %v", gotOverrides, tc.wantOverrides)
+			}
+			for agentID, want := range map[string]AccessLevel{"connected": tc.wantOverrides["connected"], "legacy": tc.wantLegacy} {
+				acl, err := s.EvaluateProjectACL(ctx, p.ID, agentID)
+				must(t, err)
+				if acl.Access != want || acl.CanCapture != (want == AccessMaintain) || acl.CanAutoProcess != (want == AccessMaintain) {
+					t.Errorf("%s effective ACL = %+v, want %s", agentID, acl, want)
+				}
+			}
+		})
+	}
+
+	must(t, s.ConnectAgent(ctx, Agent{ID: "later", Name: "Later", DefaultAccess: AccessMaintain}))
+	agent, err := s.GetAgent(ctx, "later")
+	must(t, err)
+	if agent.DefaultAccess != AccessNone {
+		t.Fatalf("connected agent default access = %s, want none", agent.DefaultAccess)
+	}
+	projects, err := s.ListProjects(ctx)
+	must(t, err)
+	for _, p := range projects {
+		acl, err := s.EvaluateProjectACL(ctx, p.ID, "later")
+		must(t, err)
+		if acl.Access != AccessNone || acl.CanCapture || acl.CanAutoProcess {
+			t.Errorf("later agent on project %s = %+v, want none", p.ID, acl)
+		}
+	}
+	common, err := s.EvaluateCommonACL(ctx, "later")
+	must(t, err)
+	if common.Access != AccessNone {
+		t.Fatalf("later agent common ACL = %+v, want none", common)
+	}
+}
+
+func TestCreateProjectWithACLRejectsInvalidCreation(t *testing.T) {
+	s := newTestStore(t)
+	ctx := t.Context()
+	for _, agent := range []Agent{
+		{ID: "active", Name: "Active"},
+		{ID: "archived", Name: "Archived", Archived: true},
+		{ID: "retired", Name: "Retired", RetiredAt: "2026-11-25T00:00:00Z"},
+	} {
+		must(t, s.UpsertAgent(ctx, agent))
+	}
+
+	for _, tc := range []struct {
+		id, agentID string
+		level       AccessLevel
+		protected   bool
+		want        error
+	}{
+		{id: "invalid-level", agentID: "active", level: "write", want: ErrInvalidArgument},
+		{id: "missing-level", agentID: "active", level: "", want: ErrInvalidArgument},
+		{id: "empty-agent", agentID: "", level: AccessRead, want: ErrInvalidArgument},
+		{id: "unknown-agent", agentID: "unknown", level: AccessRead, want: ErrNotFound},
+		{id: "archived-agent", agentID: "archived", level: AccessNone, want: ErrForbidden},
+		{id: "retired-agent", agentID: "retired", level: AccessMaintain, want: ErrForbidden},
+		{id: "protected-read", agentID: "active", level: AccessRead, protected: true, want: ErrProjectProtected},
+		{id: "protected-maintain", agentID: "active", level: AccessMaintain, protected: true, want: ErrProjectProtected},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			p := Project{ID: tc.id, Name: "Project", Aliases: []string{"/work/" + tc.id}}
+			if tc.protected {
+				p.DatasetName = "ml-user-profiles"
+			}
+			err := s.CreateProjectWithACL(ctx, p, map[string]AccessLevel{tc.agentID: tc.level}, true)
+			wantError(t, err, tc.want)
+			if tc.protected {
+				wantError(t, err, ErrForbidden)
+			}
+			_, err = s.GetProject(ctx, p.ID)
+			wantError(t, err, ErrNotFound)
+			overrides, err := s.ListACLOverrides(ctx, "project", p.ID)
+			must(t, err)
+			var aliases int
+			must(t, s.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM project_aliases WHERE project_id=?", p.ID).Scan(&aliases))
+			if len(overrides) != 0 || aliases != 0 {
+				t.Fatalf("failed creation left %d ACL overrides and %d aliases", len(overrides), aliases)
+			}
+		})
+	}
+
+	p := Project{ID: "duplicate", Name: "Original", Aliases: []string{"/work/original"}}
+	must(t, s.CreateProjectWithACL(ctx, p, map[string]AccessLevel{"active": AccessRead}, true))
+	replacement := Project{ID: p.ID, Name: "Replacement", Aliases: []string{"/work/replacement"}}
+	wantError(t, s.CreateProjectWithACL(ctx, replacement, nil, true), ErrConflict)
+	persisted, err := s.GetProject(ctx, p.ID)
+	must(t, err)
+	override, err := s.GetACLOverride(ctx, "project", p.ID, "active")
+	must(t, err)
+	if persisted.Name != p.Name || !reflect.DeepEqual(persisted.Aliases, p.Aliases) ||
+		override.Access == nil || *override.Access != AccessRead {
+		t.Fatalf("duplicate changed existing project or ACL: project=%+v ACL=%+v", persisted, override)
+	}
+}
+
 func TestRegistryACLRejectsInactiveAgents(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()

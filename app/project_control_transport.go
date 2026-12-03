@@ -25,7 +25,7 @@ func (c ProjectControlClient) directory(ctx context.Context) (AccessDirectory, e
 	return result, err
 }
 
-func (c ProjectControlClient) create(ctx context.Context, revision int64, name, workspace, dataset string) (AccessProject, error) {
+func (c ProjectControlClient) create(ctx context.Context, revision int64, name, workspace, dataset string, agentAccess map[string]string) (AccessProject, error) {
 	var result AccessProject
 	input := map[string]any{"expected_revision": revision, "name": name}
 	if workspace != "" {
@@ -33,6 +33,9 @@ func (c ProjectControlClient) create(ctx context.Context, revision int64, name, 
 	}
 	if dataset != "" {
 		input["dataset_id"] = dataset
+	}
+	if agentAccess != nil {
+		input["agent_access"] = agentAccess
 	}
 	err := c.request(ctx, "POST", "/v1/projects", input, &result)
 	return result, err

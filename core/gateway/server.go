@@ -118,6 +118,9 @@ type Server struct {
 	commonMu     sync.Mutex
 	catalogSync  catalogSyncCoordinator
 
+	hookErrorsMu   sync.Mutex
+	lastHookErrors map[string]agentHookErrorRecord
+
 	workspaceHistory workspaceHistoryFlights
 
 	validationMu        sync.Mutex
@@ -142,6 +145,63 @@ type Server struct {
 
 	toolGraph      toolGraphCoordinator
 	monitorHistory runtimeMonitorHistory
+}
+
+// agentHookErrorRecord holds only identifiers and fixed reason codes.
+type agentHookErrorRecord struct {
+	At                                   float64
+	Script, ErrorType, Reason, ProjectID string
+}
+
+func (s *Server) recordHookError(agentID, script, errorType, reason, projectID string) {
+	s.hookErrorsMu.Lock()
+	defer s.hookErrorsMu.Unlock()
+	if s.lastHookErrors == nil {
+		s.lastHookErrors = make(map[string]agentHookErrorRecord)
+	}
+	s.lastHookErrors[agentID] = agentHookErrorRecord{
+		At:     float64(time.Now().UnixMicro()) / 1e6,
+		Script: script, ErrorType: errorType, Reason: reason, ProjectID: projectID,
+	}
+}
+
+func (s *Server) getHookError(agentID string) (agentHookErrorRecord, bool) {
+	s.hookErrorsMu.Lock()
+	defer s.hookErrorsMu.Unlock()
+	record, ok := s.lastHookErrors[agentID]
+	return record, ok
+}
+
+func (s *Server) clearHookErrorForAgent(agentID string) {
+	s.hookErrorsMu.Lock()
+	defer s.hookErrorsMu.Unlock()
+	delete(s.lastHookErrors, agentID)
+}
+
+func (s *Server) clearHookErrorIfSame(agentID string, target agentHookErrorRecord) {
+	s.hookErrorsMu.Lock()
+	defer s.hookErrorsMu.Unlock()
+	if s.lastHookErrors[agentID] == target {
+		delete(s.lastHookErrors, agentID)
+	}
+}
+
+func (s *Server) clearHookErrorForProjectAgent(projectID, agentID string) {
+	s.hookErrorsMu.Lock()
+	defer s.hookErrorsMu.Unlock()
+	if record, ok := s.lastHookErrors[agentID]; ok && record.ProjectID == projectID {
+		delete(s.lastHookErrors, agentID)
+	}
+}
+
+func (s *Server) clearHookErrorsForProject(projectID string) {
+	s.hookErrorsMu.Lock()
+	defer s.hookErrorsMu.Unlock()
+	for agentID, record := range s.lastHookErrors {
+		if record.ProjectID == projectID {
+			delete(s.lastHookErrors, agentID)
+		}
+	}
 }
 
 type loopback struct {

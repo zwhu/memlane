@@ -31,6 +31,14 @@ func TestProjectRegistrationRequiresCodeRevocation(t *testing.T) {
 	must(t, store.UpsertProject(ctx, parent))
 	child := filepath.Join(parent.Aliases[0], "nested")
 
+	t.Run("invalid initial ACL", func(t *testing.T) {
+		body, err := json.Marshal(map[string]any{
+			"id": "invalid-acl", "name": "Invalid ACL", "aliases": []string{child},
+			"agent_access": map[string]string{"unknown-agent": "maintain"},
+		})
+		must(t, err)
+		manage(t, s, "POST", "/api/projects", string(body), http.StatusNotFound)
+	})
 	t.Run("create", func(t *testing.T) {
 		body, err := json.Marshal(map[string]any{"id": "new", "name": "New", "aliases": []string{child}})
 		must(t, err)

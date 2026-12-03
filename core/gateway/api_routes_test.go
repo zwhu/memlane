@@ -242,6 +242,142 @@ func TestProjectsAndZeroDefaultGrant(t *testing.T) {
 	manage(t, s, "GET", "/api/projects/test", "", 404)
 }
 
+func TestCreateProjectInitialAgentAccess(t *testing.T) {
+	for _, path := range []string{"/api/projects", "/v1/projects"} {
+		t.Run(path, func(t *testing.T) {
+			s, store, _ := testServer(t, nil)
+			ctx := t.Context()
+			defaults, err := store.GetRegistryDefaults(ctx)
+			must(t, err)
+			defaults.Access = domain.AccessMaintain
+			must(t, store.UpsertRegistryDefaults(ctx, defaults))
+			for _, agent := range []domain.Agent{
+				{ID: "legacy", Name: "Legacy", DefaultAccess: domain.AccessMaintain},
+				{ID: "archived", Name: "Archived", Archived: true},
+				{ID: "retired", Name: "Retired", RetiredAt: "2026-11-25T00:00:00Z"},
+			} {
+				must(t, store.UpsertAgent(ctx, agent))
+			}
+
+			for _, tc := range []struct {
+				id, fields string
+				protected  bool
+				overrides  map[string]domain.AccessLevel
+				legacy     domain.AccessLevel
+			}{
+				{
+					id: "default", fields: `"name":"Default"`,
+					overrides: map[string]domain.AccessLevel{"agent": domain.AccessMaintain, "legacy": domain.AccessMaintain},
+					legacy:    domain.AccessMaintain,
+				},
+				{
+					id: "null", fields: `"name":"Null","agent_access":null`,
+					overrides: map[string]domain.AccessLevel{"agent": domain.AccessMaintain, "legacy": domain.AccessMaintain},
+					legacy:    domain.AccessMaintain,
+				},
+				{
+					id: "subset", fields: `"name":"Subset","agent_access":{"agent":"read"}`,
+					overrides: map[string]domain.AccessLevel{"agent": domain.AccessRead, "legacy": domain.AccessNone},
+					legacy:    domain.AccessNone,
+				},
+				{
+					id: "empty", fields: `"name":"Empty","agent_access":{}`,
+					overrides: map[string]domain.AccessLevel{"agent": domain.AccessNone, "legacy": domain.AccessNone},
+					legacy:    domain.AccessNone,
+				},
+				{
+					id: "reconnect", fields: `"name":"Reconnect","dataset_id":"old-dataset"`,
+					overrides: map[string]domain.AccessLevel{"agent": domain.AccessNone},
+					legacy:    domain.AccessMaintain,
+				},
+				{
+					id: "reconnect-explicit", fields: `"name":"Reconnect explicit","dataset_id":"other-dataset","agent_access":{"agent":"read","legacy":"none"}`,
+					overrides: map[string]domain.AccessLevel{"agent": domain.AccessRead, "legacy": domain.AccessNone},
+					legacy:    domain.AccessNone,
+				},
+				{
+					id: "protected-name", fields: `"name":"ml-user-profiles"`, protected: true,
+					overrides: map[string]domain.AccessLevel{"agent": domain.AccessNone, "legacy": domain.AccessNone},
+					legacy:    domain.AccessNone,
+				},
+				{
+					id: "protected-dataset", fields: `"name":"Profiles","dataset_id":"ml-user-profiles","agent_access":{"agent":"none"}`, protected: true,
+					overrides: map[string]domain.AccessLevel{"agent": domain.AccessNone, "legacy": domain.AccessNone},
+					legacy:    domain.AccessNone,
+				},
+			} {
+				t.Run(tc.id, func(t *testing.T) {
+					body := fmt.Sprintf(`{"id":%q,%s}`, tc.id, tc.fields)
+					view := decodeResponse[projectView](t, manage(t, s, http.MethodPost, path, body, http.StatusCreated))
+					if view.ID != tc.id || view.ProjectID != tc.id || view.Protected != tc.protected {
+						t.Fatalf("created project ID=%q project_id=%q protected=%t", view.ID, view.ProjectID, view.Protected)
+					}
+					got := make(map[string]domain.AccessLevel)
+					for id, override := range view.Overrides {
+						if id != override.AgentID || override.Access == nil {
+							t.Fatalf("unexpected override for %s: %+v", id, override)
+						}
+						got[id] = *override.Access
+					}
+					if !reflect.DeepEqual(got, tc.overrides) {
+						t.Fatalf("response overrides = %v, want %v", got, tc.overrides)
+					}
+					for id, want := range map[string]domain.AccessLevel{"agent": tc.overrides["agent"], "legacy": tc.legacy} {
+						acl, err := store.EvaluateProjectACL(ctx, tc.id, id)
+						must(t, err)
+						if acl.Access != want {
+							t.Errorf("stored access for %s = %s, want %s", id, acl.Access, want)
+						}
+					}
+				})
+			}
+
+			for _, tc := range []struct {
+				id, fields, code string
+				status           int
+			}{
+				{"invalid-level", `"name":"Project","agent_access":{"agent":"write"}`, "invalid_argument", http.StatusBadRequest},
+				{"unknown-agent", `"name":"Project","agent_access":{"unknown":"read"}`, "not_found", http.StatusNotFound},
+				{"archived-agent", `"name":"Project","agent_access":{"archived":"none"}`, "forbidden", http.StatusForbidden},
+				{"retired-agent", `"name":"Project","agent_access":{"retired":"maintain"}`, "forbidden", http.StatusForbidden},
+				{"protected-read", `"name":"Project","dataset_name":"ml-user-profiles","agent_access":{"agent":"read"}`, "project_protected", http.StatusForbidden},
+				{"protected-maintain", `"name":"ml-user-profiles","agent_access":{"agent":"maintain"}`, "project_protected", http.StatusForbidden},
+			} {
+				t.Run(tc.id, func(t *testing.T) {
+					body := fmt.Sprintf(`{"id":%q,%s}`, tc.id, tc.fields)
+					requireCode(t, manage(t, s, http.MethodPost, path, body, tc.status), tc.code)
+					requireCode(t, manage(t, s, http.MethodGet, path+"/"+tc.id, "", http.StatusNotFound), "not_found")
+				})
+			}
+
+			requireCode(t, manage(t, s, http.MethodPost, path, `{"id":"subset","name":"Duplicate"}`, http.StatusConflict), "conflict")
+			subset := decodeResponse[projectView](t, manage(t, s, http.MethodGet, path+"/subset", "", http.StatusOK))
+			agentAccess := subset.Overrides["agent"].Access
+			if subset.Name != "Subset" || agentAccess == nil || *agentAccess != domain.AccessRead {
+				t.Fatalf("duplicate creation changed existing project: %+v", subset)
+			}
+
+			agentPath := strings.TrimSuffix(path, "/projects") + "/agents"
+			later := decodeResponse[agentView](t, manage(t, s, http.MethodPost, agentPath, `{"id":"later","kind":"pi","default_access":"maintain"}`, http.StatusCreated))
+			if later.DefaultAccess != domain.AccessNone {
+				t.Fatalf("connected agent default access = %s, want none", later.DefaultAccess)
+			}
+			for _, id := range []string{"p", "default", "subset", "reconnect", "protected-name"} {
+				acl, err := store.EvaluateProjectACL(ctx, id, "later")
+				must(t, err)
+				if acl.Access != domain.AccessNone {
+					t.Errorf("later agent access on project %s = %s, want none", id, acl.Access)
+				}
+			}
+			common, err := store.EvaluateCommonACL(ctx, "later")
+			must(t, err)
+			if common.Access != domain.AccessNone {
+				t.Fatalf("later agent common access = %s, want none", common.Access)
+			}
+		})
+	}
+}
+
 func TestListProjectsReturnsRealDefaultsAndAgentDefaultAccess(t *testing.T) {
 	s, store, _ := testServer(t, nil)
 	ctx := context.Background()

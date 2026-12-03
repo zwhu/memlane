@@ -106,10 +106,17 @@ func (a *Controller) captureConnectionDetails(c *ui.Context, row AgentConnection
 			kitui.Text(c, tok, "暂时无法读取采集结果，请重新检测。", kitui.RoleMeta)
 		})
 	}
-	if row.LastHookError != nil && (row.Capture == nil || row.Capture.State != "healthy") {
-		ui.Row(c).FillWidth().Padding(0, sp4, sp2, sp4+36).Children(func() {
-			kitui.Text(c, tok, "最近一次 Hook 未记录："+hookErrorSummary(row.LastHookError)+" · "+formatUnixTimeLocal(row.LastHookError.At), kitui.RoleMeta).LineHeight(1.5)
-		})
+	if e := row.LastHookError; e != nil {
+		readDenied := e.ErrorType == "dataset_read_denied"
+		if readDenied || row.Capture == nil || row.Capture.State != "healthy" {
+			prefix := "最近一次 Hook 未记录："
+			if readDenied {
+				prefix = "最近一次记忆召回被拒绝："
+			}
+			ui.Row(c).FillWidth().Padding(0, sp4, sp2, sp4+36).Children(func() {
+				kitui.Text(c, tok, prefix+hookErrorSummary(e)+" · "+formatUnixTimeLocal(e.At), kitui.RoleMeta).TextColor(tok.Text2).LineHeight(1.5)
+			})
+		}
 	}
 	if !shouldExpandChecklist(row) || s.CaptureHelpCollapsed[row.ID] {
 		return
@@ -127,7 +134,7 @@ func (a *Controller) captureConnectionDetails(c *ui.Context, row AgentConnection
 			message := ""
 			switch projectState {
 			case "project_disabled":
-				message = "最近会话所属项目未开启会话采集。"
+				message = "当前 Agent 在最近会话所属项目中的自动采集已暂停。"
 			case "project_pending":
 				message = "最近会话所属项目的权限设置尚未生效。"
 			case "project_write_denied":
@@ -236,6 +243,14 @@ func hookErrorSummary(e *AgentHookError) string {
 		return "记录因采集规则保留在本机，可在项目的采集状态中查看原因"
 	}
 	switch e.Reason {
+	case "dataset_write_denied":
+		return "当前 Agent 没有该项目的读写权限"
+	case "capture_paused":
+		return "当前 Agent 在该项目中的自动采集已暂停"
+	case "project_protected":
+		return "受保护项目禁止 Agent 采集"
+	case "dataset_read_denied":
+		return "当前 Agent 没有该项目的读取权限"
 	case "installation_not_activated":
 		return "插件尚未完成激活（" + e.Reason + "）"
 	case "native_transcript_identity_required":

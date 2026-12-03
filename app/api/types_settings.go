@@ -136,6 +136,14 @@ type AgentCaptureStatus struct {
 	CheckedAt   float64 `json:"checked_at,omitempty"`
 }
 
+type AgentHookError struct {
+	At          float64  `json:"at"`
+	Script      string   `json:"script"`
+	ErrorType   string   `json:"error_type"`
+	Reason      string   `json:"reason"`
+	PayloadKeys []string `json:"payload_keys,omitempty"`
+}
+
 type AgentConnection struct {
 	ID                  string              `json:"instance_id"`
 	Kind                string              `json:"kind"`
@@ -155,6 +163,7 @@ type AgentConnection struct {
 	PluginVersion       string              `json:"plugin_version,omitempty"`
 	EnvironmentVerified bool                `json:"environment_verified,omitempty"`
 	Capture             *AgentCaptureStatus `json:"capture,omitempty"`
+	LastHookError       *AgentHookError     `json:"last_hook_error,omitempty"`
 }
 
 type ListConnectionsResponse struct {
