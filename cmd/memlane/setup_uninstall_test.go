@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,6 +18,9 @@ import (
 
 func TestUninstallReportsRetainedHooks(t *testing.T) {
 	dir := t.TempDir()
+	t.Setenv("HOME", filepath.Join(dir, "home"))
+	t.Setenv("MEMLANE_HOOK_BINDING_FILE", "")
+	t.Setenv("MEMLANE_STATE_DIR", filepath.Join(dir, "state"))
 	t.Setenv("CODEX_HOME", dir)
 	if err := os.Mkdir(filepath.Join(dir, "store"), 0o700); err != nil {
 		t.Fatal(err)
@@ -146,5 +150,94 @@ func TestSetupUninstallRemovesHookBinding(t *testing.T) {
 	require(t, err)
 	if found {
 		t.Fatalf("expected codex binding to be removed from %s after uninstall", bindingPath)
+	}
+}
+
+func TestUninstallRegisteredProfilesAndLastHostSkill(t *testing.T) {
+	for _, managed := range []bool{true, false} {
+		name := "user-owned skill"
+		if managed {
+			name = "managed skill"
+		}
+		t.Run(name, func(t *testing.T) {
+			base := t.TempDir()
+			home, store, state := filepath.Join(base, "home"), filepath.Join(base, "store"), filepath.Join(base, "state")
+			codex, extra, pi := filepath.Join(home, ".codex"), filepath.Join(home, "custom-codex"), filepath.Join(home, "custom-pi")
+			for _, profile := range []string{codex, extra, pi} {
+				require(t, os.MkdirAll(profile, 0o700))
+			}
+			t.Setenv("HOME", home)
+			t.Setenv("CODEX_HOME", codex)
+			t.Setenv("MEMLANE_STATE_DIR", state)
+			t.Setenv("MEMLANE_HOOK_BINDING_FILE", "")
+			bindingPath := filepath.Join(state, "hook-binding.json")
+			configPath := filepath.Join(base, "runtime.json")
+			require(t, os.WriteFile(configPath, []byte(fmt.Sprintf(`{"store_root":%q}`, store)), 0o600))
+			const gateway = "http://127.0.0.1:18790"
+			const binary = "/Applications/Memlane.app/Contents/MacOS/Memlane"
+			for _, profile := range []struct{ host, path string }{
+				{hooks.HostCodex, codex}, {hooks.HostCodex, extra}, {hooks.HostPi, pi},
+			} {
+				key := createCmdTestKey(t, store, filepath.Base(profile.path)+".token", "secret")
+				_, err := hooks.InstallHostConfig(hooks.InstallOptions{
+					Host: profile.host, ProfileDir: profile.path, HomeDir: home, BinaryPath: binary,
+					GatewayURL: gateway, KeyFile: key, Apply: true,
+				})
+				require(t, err)
+				_, err = hooks.UpsertHookBinding(bindingPath, store, gateway, hooks.HookBindingUpdate{
+					Host: profile.host, ProfileDir: profile.path, KeyFile: key, BinaryPath: binary,
+				})
+				require(t, err)
+			}
+			skill, err := hooks.InstallHostSkill(hooks.SkillInstallOptions{HomeDir: home})
+			require(t, err)
+			const userSkill = "# My custom skill\nThe former file used managed-by: memlane.\n"
+			if !managed {
+				require(t, os.WriteFile(skill.Path, []byte(userSkill), 0o600))
+			}
+			uninstall := func(host string) {
+				t.Helper()
+				var out, notes bytes.Buffer
+				code := runUninstall(t.Context(), []string{"--host", host, "--config", configPath, "--apply", "--json"}, &out, &notes)
+				if code != 0 {
+					t.Fatalf("uninstall %s: exit=%d stdout=%s stderr=%s", host, code, out.String(), notes.String())
+				}
+			}
+			uninstall(hooks.HostCodex)
+			file, _, _, err := hooks.ReadHookBinding(bindingPath, "", "")
+			require(t, err)
+			if len(file.Hosts[hooks.HostCodex]) != 0 || len(file.Hosts[hooks.HostPi]) != 1 {
+				t.Fatalf("unexpected registered profiles after Codex uninstall: %+v", file.Hosts)
+			}
+			for _, profile := range []string{codex, extra} {
+				post, err := hooks.UninstallHostConfig(hooks.InstallOptions{Host: hooks.HostCodex, ProfileDir: profile, BinaryPath: binary})
+				require(t, err)
+				if len(post.Previews) != 0 || len(post.RetainedHooks) != 0 {
+					t.Fatalf("managed Codex configuration remains in %s: %+v", profile, post)
+				}
+			}
+			_, err = os.Stat(skill.Path)
+			require(t, err)
+			uninstall(hooks.HostPi)
+			file, _, _, err = hooks.ReadHookBinding(bindingPath, "", "")
+			require(t, err)
+			if len(file.Hosts) != 0 {
+				t.Fatalf("registered profiles remain after Pi uninstall: %+v", file.Hosts)
+			}
+			if _, installed, repair := hooks.InspectPiExtension(pi); installed || repair {
+				t.Fatal("managed Pi profile extension remains")
+			}
+			raw, err := os.ReadFile(skill.Path)
+			if managed {
+				if !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("managed skill should be removed: %v", err)
+				}
+			} else {
+				require(t, err)
+				if string(raw) != userSkill {
+					t.Fatalf("user skill was modified: %q", raw)
+				}
+			}
+		})
 	}
 }

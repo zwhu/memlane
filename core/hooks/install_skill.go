@@ -14,8 +14,8 @@ import (
 )
 
 const (
-	MemlaneRecallSkillName    = "memlane-recall"
-	memlaneRecallSkillMarker  = "managed-by: memlane"
+	MemlaneRecallSkillName   = "memlane-recall"
+	memlaneRecallSkillMarker = "managed-by: memlane"
 )
 
 type SkillInstallOptions struct {
@@ -24,9 +24,9 @@ type SkillInstallOptions struct {
 }
 
 type SkillInstallResult struct {
-	Path      string
-	Action    string // "created" | "updated" | "unchanged" | "skipped_user_modified" | "removed" | "not_installed"
-	SHA256    string
+	Path   string
+	Action string // "created" | "updated" | "unchanged" | "skipped_user_modified" | "removed" | "not_installed"
+	SHA256 string
 }
 
 func MemlaneRecallSkillPath(homeDir string) (string, error) {
@@ -90,6 +90,16 @@ func UninstallHostSkill(opts SkillInstallOptions) (SkillInstallResult, error) {
 	if err != nil {
 		return SkillInstallResult{}, err
 	}
+	info, err := os.Lstat(target)
+	if errors.Is(err, os.ErrNotExist) {
+		return SkillInstallResult{Path: target, Action: "not_installed"}, nil
+	}
+	if err != nil {
+		return SkillInstallResult{}, err
+	}
+	if !info.Mode().IsRegular() {
+		return SkillInstallResult{Path: target, Action: "skipped_user_modified"}, nil
+	}
 	existing, err := os.ReadFile(target)
 	if errors.Is(err, os.ErrNotExist) {
 		return SkillInstallResult{Path: target, Action: "not_installed"}, nil
@@ -103,6 +113,16 @@ func UninstallHostSkill(opts SkillInstallOptions) (SkillInstallResult, error) {
 	if opts.DryRun {
 		return SkillInstallResult{Path: target, Action: "removed"}, nil
 	}
+	current, err := os.Lstat(target)
+	if errors.Is(err, os.ErrNotExist) {
+		return SkillInstallResult{Path: target, Action: "not_installed"}, nil
+	}
+	if err != nil {
+		return SkillInstallResult{}, err
+	}
+	if !os.SameFile(info, current) || !current.ModTime().Equal(info.ModTime()) || current.Size() != info.Size() {
+		return SkillInstallResult{Path: target, Action: "skipped_user_modified"}, nil
+	}
 	if err := os.Remove(target); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return SkillInstallResult{}, err
 	}
@@ -110,7 +130,13 @@ func UninstallHostSkill(opts SkillInstallOptions) (SkillInstallResult, error) {
 }
 
 func isManagedSkillContent(content []byte) bool {
-	return strings.Contains(string(content), memlaneRecallSkillMarker)
+	lines := strings.SplitSeq(string(content), "\n")
+	for line := range lines {
+		if strings.TrimSpace(line) == memlaneRecallSkillMarker {
+			return true
+		}
+	}
+	return false
 }
 
 func writeSkillAtomic(target string, data []byte) error {

@@ -406,6 +406,7 @@ func runDevSyncHooks(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return reportError(stderr, err)
 	}
+	bindingUpdates := make([]hooks.HookBindingUpdate, 0, len(targets))
 	previews := make([]hooks.InstallResult, len(targets))
 	for i, opts := range targets {
 		policy := hooks.DefaultConflictPolicy(hooks.ReadSyncedHookBinary(cfg.StoreRoot, opts.Host, opts.ProfileDir))
@@ -416,27 +417,6 @@ func runDevSyncHooks(args []string, stdout, stderr io.Writer) int {
 			return reportError(stderr, fmt.Errorf("%s: %w", opts.Host, err))
 		}
 		previews[i] = res
-	}
-	results := make([]syncedHost, 0, len(targets))
-	var synced []hooks.SyncedHookBinary
-	bindingUpdates := make([]hooks.HookBindingUpdate, 0, len(targets))
-	affected := 0
-	for i, opts := range targets {
-		res := previews[i]
-		changed := len(res.Previews) != 0
-		applied := false
-		if *apply && changed {
-			opts.Apply = true
-			res, err = hooks.InstallHostConfig(opts)
-			if err != nil {
-				return reportError(stderr, errors.Join(fmt.Errorf("%s: %w", opts.Host, err),
-					hooks.RecordSyncedHookBinaries(cfg.StoreRoot, synced)))
-			}
-			applied = res.Applied
-		}
-		if *apply {
-			synced = append(synced, hooks.SyncedHookBinary{Host: opts.Host, ConfigDir: opts.ProfileDir, BinaryPath: binaryPath})
-		}
 		bindingUpdates = append(bindingUpdates, hooks.HookBindingUpdate{
 			Host:       opts.Host,
 			ProfileDir: opts.ProfileDir,
@@ -444,33 +424,53 @@ func runDevSyncHooks(args []string, stdout, stderr io.Writer) int {
 			GatewayURL: cfg.GatewayURL,
 			BinaryPath: binaryPath,
 		})
-		files := make([]string, 0, len(res.Previews))
-		for _, p := range res.Previews {
-			files = append(files, p.Path)
-		}
-		affected += len(files)
-		results = append(results, syncedHost{
-			Host:    res.Host,
-			Changed: changed,
-			Applied: applied,
-			Files:   files,
-		})
 	}
-	if err := hooks.RecordSyncedHookBinaries(cfg.StoreRoot, synced); err != nil {
+	plan, err := hooks.PlanHookBindingUpsert(bindingPath, cfg.StoreRoot, cfg.GatewayURL, bindingUpdates, false)
+	if err != nil {
 		return reportError(stderr, err)
 	}
-	replaceStore := strings.TrimSpace(*host) == ""
-	bindingUpdated := false
+	results := make([]syncedHost, 0, len(targets))
+	var synced []hooks.SyncedHookBinary
+	affected := 0
+	editHosts := func() error {
+		for i, opts := range targets {
+			res := previews[i]
+			changed := len(res.Previews) != 0
+			applied := false
+			if *apply && changed {
+				opts.Apply = true
+				res, err = hooks.InstallHostConfig(opts)
+				if err != nil {
+					return errors.Join(fmt.Errorf("%s: %w", opts.Host, err),
+						hooks.RecordSyncedHookBinaries(cfg.StoreRoot, synced))
+				}
+				applied = res.Applied
+			}
+			if *apply {
+				synced = append(synced, hooks.SyncedHookBinary{Host: opts.Host, ConfigDir: opts.ProfileDir, BinaryPath: binaryPath})
+			}
+			files := make([]string, 0, len(res.Previews))
+			for _, p := range res.Previews {
+				files = append(files, p.Path)
+			}
+			affected += len(files)
+			results = append(results, syncedHost{
+				Host:    res.Host,
+				Changed: changed,
+				Applied: applied,
+				Files:   files,
+			})
+		}
+		return hooks.RecordSyncedHookBinaries(cfg.StoreRoot, synced)
+	}
+	bindingUpdated := plan.Changed
 	if *apply {
-		bindingUpdated, err = hooks.SyncStoreHookBindings(bindingPath, cfg.StoreRoot, cfg.GatewayURL, bindingUpdates, replaceStore)
-		if err != nil {
-			return reportError(stderr, err)
-		}
-	} else {
-		bindingUpdated, _, err = hooks.PreviewHookBindingUpsert(bindingPath, cfg.StoreRoot, cfg.GatewayURL, bindingUpdates, replaceStore)
-		if err != nil {
-			return reportError(stderr, err)
-		}
+		bindingUpdated, err = plan.Apply(editHosts)
+	} else if err = plan.Validate(); err == nil {
+		err = editHosts()
+	}
+	if err != nil {
+		return reportError(stderr, err)
 	}
 	return printResult(stdout, stderr, *jsonOut,
 		fmt.Sprintf("Memlane host hook files affected: %d", affected),

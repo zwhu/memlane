@@ -14,12 +14,10 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 	"unicode/utf8"
 
 	"github.com/zwhu/memlane/core/hooks"
-	"github.com/zwhu/memlane/kit/agents"
 )
 
 const (
@@ -45,62 +43,21 @@ type mcpBindingResolver struct {
 	bindingPath string
 	host        string
 	profileDir  string
-	mu          sync.Mutex
-	cached      bool
-	modTime     time.Time
-	size        int64
-	ino         uint64
-	endpoint    string
-	keyFile     string
 }
 
-func (r *mcpBindingResolver) resolve() (endpoint, keyFile string, err error) {
-	info, statErr := os.Lstat(r.bindingPath)
-	if statErr != nil {
-		r.mu.Lock()
-		r.cached = false
-		r.mu.Unlock()
-		return "", "", statErr
-	}
-	st, ok := info.Sys().(*syscall.Stat_t)
-	secureStat := ok &&
-		info.Mode().IsRegular() &&
-		info.Mode().Perm() == 0o600 &&
-		st.Uid == uint32(os.Geteuid()) &&
-		st.Nlink == 1
-	if secureStat {
-		if _, dirErr := agents.ValidatePrivateDir(filepath.Dir(r.bindingPath)); dirErr != nil {
-			secureStat = false
-		}
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if !secureStat {
-		r.cached = false
-	} else if r.cached && r.modTime.Equal(info.ModTime()) && r.size == info.Size() && r.ino == st.Ino {
-		return r.endpoint, r.keyFile, nil
-	}
-	_, entry, found, readErr := hooks.ReadHookBinding(r.bindingPath, r.host, r.profileDir)
-	if readErr != nil {
-		r.cached = false
-		return "", "", readErr
+func (r *mcpBindingResolver) resolve() (endpoint, token string, err error) {
+	_, entry, token, found, err := hooks.ResolveHookBinding(r.bindingPath, r.host, r.profileDir)
+	if err != nil {
+		return "", "", err
 	}
 	if !found {
-		r.cached = false
 		return "", "", errors.New("host binding entry not found")
 	}
-	addr, addrErr := loopbackAddress(entry.GatewayURL)
-	if addrErr != nil {
-		r.cached = false
-		return "", "", addrErr
+	addr, err := loopbackAddress(entry.GatewayURL)
+	if err != nil {
+		return "", "", err
 	}
-	r.cached = true
-	r.modTime = info.ModTime()
-	r.size = info.Size()
-	r.ino = st.Ino
-	r.endpoint = "http://" + addr + "/mcp"
-	r.keyFile = entry.KeyFile
-	return r.endpoint, r.keyFile, nil
+	return "http://" + addr + "/mcp", token, nil
 }
 
 func runMCP(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -269,15 +226,22 @@ func serveMCPStdio(ctx context.Context, stdin io.Reader, stdout io.Writer, cfg m
 			var reply []byte
 			if cfg.Processing {
 				reply = handleProcessingMCP(raw)
+			} else if !utf8.Valid(raw) || !json.Valid(raw) {
+				reply = mcpErrorJSON(nil, -32700, "Parse error")
 			} else if resolver != nil {
-				dynEndpoint, dynKeyFile, err := resolver.resolve()
+				dynEndpoint, dynToken, err := resolver.resolve()
 				if err != nil {
 					reply = mcpErrorForFrame(raw, -32001, "Memlane MCP binding unavailable")
 				} else {
-					reply = forwardMCPFrame(ctx, client, dynEndpoint, dynKeyFile, cfg.Timeout, raw)
+					reply = forwardMCPFrame(ctx, client, dynEndpoint, dynToken, cfg.Timeout, raw)
 				}
 			} else {
-				reply = forwardMCPFrame(ctx, client, endpoint, cfg.KeyFile, cfg.Timeout, raw)
+				token, err := hooks.ReadPrivateKey(cfg.KeyFile)
+				if err != nil {
+					reply = mcpErrorForFrame(raw, -32001, "Memlane MCP key unavailable")
+				} else {
+					reply = forwardMCPFrame(ctx, client, endpoint, token, cfg.Timeout, raw)
+				}
 			}
 			if len(reply) > 0 {
 				writeLine(reply)
@@ -319,14 +283,7 @@ func readBoundedLine(r *bufio.Reader, limit int) (line []byte, tooLong bool, eof
 	}
 }
 
-func forwardMCPFrame(ctx context.Context, client *http.Client, endpoint, keyFile string, timeout time.Duration, raw []byte) []byte {
-	if !utf8.Valid(raw) || !json.Valid(raw) {
-		return mcpErrorJSON(nil, -32700, "Parse error")
-	}
-	token, err := hooks.ReadPrivateKey(keyFile)
-	if err != nil {
-		return mcpErrorForFrame(raw, -32001, "Memlane MCP key unavailable")
-	}
+func forwardMCPFrame(ctx context.Context, client *http.Client, endpoint, token string, timeout time.Duration, raw []byte) []byte {
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(raw))

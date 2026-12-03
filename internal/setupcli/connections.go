@@ -794,7 +794,11 @@ func (s *session) generation(client *controlplane.Client) bool {
 }
 
 func (s *session) hookConflictPolicyFor(host agents.DetectedHost) agents.ConflictPolicy {
-	return hooks.DefaultConflictPolicy(s.hookBinaryPath(host))
+	previous := hooks.ReadSyncedHookBinary(s.storeRoot(), host.Kind, host.ProfileDir)
+	if previous == "" {
+		previous = s.hookBinaryPath(host)
+	}
+	return hooks.DefaultConflictPolicy(previous)
 }
 
 func (s *session) localHosts() []agents.DetectedHost {
@@ -843,7 +847,7 @@ func (s *session) hostHookOptions(host agents.DetectedHost) (hooks.InstallOption
 	keyName := host.Kind + "-" + hex.EncodeToString(sum[:12])
 	policy := s.hookConflictPolicyFor(host)
 	return hooks.InstallOptions{
-		Host: host.Kind, ProfileDir: host.ProfileDir, HomeDir: s.HomeDir, BinaryPath: policy.HookBinaryPath,
+		Host: host.Kind, ProfileDir: host.ProfileDir, HomeDir: s.HomeDir, BinaryPath: s.hookBinaryPath(host),
 		GatewayURL: s.config.Control.URL, KeyFile: filepath.Join(root, "agent-keys", keyName+".token"),
 		MCPConfigPath:  hooks.DefaultHostMCPConfigPath(host.Kind, s.HomeDir),
 		ConflictPolicy: &policy,
@@ -890,7 +894,7 @@ func (s *session) hookResultOK(host agents.DetectedHost, result hooks.InstallRes
 	return true
 }
 
-func hookPreviewSHA(previews []agents.EditPreview) string {
+func hookPreviewSHA(previews []agents.EditPreview, binding ...hooks.HookBindingPlan) string {
 	type digest struct{ Path, Before, After string }
 	rows := make([]digest, 0, len(previews))
 	for _, p := range previews {
@@ -905,6 +909,10 @@ func hookPreviewSHA(previews []agents.EditPreview) string {
 		return 0
 	})
 	data, _ := json.Marshal(rows)
+	if len(binding) > 0 && binding[0].Changed {
+		bindingData, _ := json.Marshal(binding[0])
+		data = append(data, bindingData...)
+	}
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
 }
@@ -927,11 +935,15 @@ func (s *session) configureHostHooks(kind string, repair bool) {
 	if !ok {
 		return
 	}
-	sha := hookPreviewSHA(res.Previews)
+	plan, err := s.previewHookBindingChange(host, opts)
+	if err != nil {
+		s.block(ExitNeedsReview, "hook_binding_update_failed")
+		return
+	}
+	sha := hookPreviewSHA(res.Previews, plan)
 	s.Artifacts.ReviewedSHA = sha
 	hostConfigChanged := len(res.Previews) != 0
-	bindingPath, bindingChanged := s.previewHookBindingChange(host, opts)
-	needsEdit := hostConfigChanged || bindingChanged
+	needsEdit := hostConfigChanged || plan.Changed
 	if repair {
 		s.Artifacts.HookRepair = &hookRepairSummary{
 			NeedsHookRepair: needsEdit, Repairable: true, PreservedThirdPartyGroups: res.Conflicts.UnrelatedCount,
@@ -964,22 +976,34 @@ func (s *session) configureHostHooks(kind string, repair bool) {
 		s.block(ExitFatal, "agent_key_unavailable")
 		return
 	}
-	if hostConfigChanged {
+	hostEditFailed := false
+	editHost := func() error {
+		if !hostConfigChanged {
+			return nil
+		}
 		opts.Apply = true
 		applied, err := s.InstallHostConfigFn(opts)
 		if !s.hookResultOK(host, applied, err) {
-			return
+			hostEditFailed = true
+			return errors.New("host configuration edit failed")
 		}
+		return nil
 	}
-	if host.Kind != agents.HostPi {
-		if bindingPath == "" {
-			s.block(ExitNeedsReview, "hook_binding_update_failed")
+	if plan.Path == "" {
+		if _, err := hooks.ValidateBoundKeyFile(s.storeRoot(), opts.KeyFile); err != nil {
+			s.block(ExitFatal, "agent_key_unavailable")
 			return
 		}
-		if _, err := hooks.UpsertHookBinding(bindingPath, s.storeRoot(), opts.GatewayURL, hookBindingUpdateFor(host, opts)); err != nil {
-			s.block(ExitNeedsReview, "hook_binding_update_failed")
+		if editHost() != nil {
 			return
 		}
+	} else if _, err := plan.Apply(editHost); err != nil {
+		if errors.Is(err, hooks.ErrHookBindingChanged) {
+			s.block(ExitPreflightBlocked, "reviewed_sha_mismatch")
+		} else if !hostEditFailed {
+			s.block(ExitNeedsReview, "hook_binding_update_failed")
+		}
+		return
 	}
 	if repair {
 		s.Artifacts.HookRepair.Repaired = needsEdit
@@ -1007,19 +1031,15 @@ func hookBindingUpdateFor(host agents.DetectedHost, opts hooks.InstallOptions) h
 	}
 }
 
-func (s *session) previewHookBindingChange(host agents.DetectedHost, opts hooks.InstallOptions) (string, bool) {
+func (s *session) previewHookBindingChange(host agents.DetectedHost, opts hooks.InstallOptions) (hooks.HookBindingPlan, error) {
 	if host.Kind == agents.HostPi {
-		return "", false
+		return hooks.HookBindingPlan{}, nil
 	}
 	bindingPath, err := hooks.ResolveBindingFilePath(s.HomeDir, s.Environ)
 	if err != nil {
-		return "", true
+		return hooks.HookBindingPlan{}, err
 	}
-	changed, _, err := hooks.PreviewHookBindingUpsert(bindingPath, s.storeRoot(), opts.GatewayURL, []hooks.HookBindingUpdate{hookBindingUpdateFor(host, opts)}, false)
-	if err != nil {
-		return bindingPath, true
-	}
-	return bindingPath, changed
+	return hooks.PlanHookBindingUpsert(bindingPath, s.storeRoot(), opts.GatewayURL, []hooks.HookBindingUpdate{hookBindingUpdateFor(host, opts)}, false)
 }
 
 func (s *session) hookRegistrationNeedsReconcile(host agents.DetectedHost, keyFile string) bool {
@@ -1200,8 +1220,8 @@ func (s *session) verifyHostHooks() {
 		if !ok {
 			continue
 		}
-		_, bindingChanged := s.previewHookBindingChange(host, opts)
-		needsRepair := len(result.Previews) != 0 || bindingChanged
+		plan, bindingErr := s.previewHookBindingChange(host, opts)
+		needsRepair := len(result.Previews) != 0 || bindingErr != nil || plan.Changed
 		summary := hostSummary{
 			Kind: kind, Detected: true, NeedsHookRepair: needsRepair,
 		}

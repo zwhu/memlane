@@ -6,7 +6,9 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
+	"slices"
 
 	"github.com/zwhu/memlane"
 	"github.com/zwhu/memlane/core/hooks"
@@ -71,31 +73,23 @@ func runUninstall(ctx context.Context, args []string, stdout, stderr io.Writer) 
 			return reportError(stderr, err)
 		}
 	}
-	var targets []hooks.InstallOptions
-	home, _ := os.UserHomeDir()
-	discovery := agents.DiscoveryOptions{}
-	if *host != "" {
-		kind := hooks.CanonicalHost(*host)
-		if kind == "" {
-			return reportError(stderr, errors.New("unknown uninstall host"))
-		}
-		if kind == hooks.HostTraeIDE {
-			kind = agents.HostTraeIDE
-		}
-		targets = append(targets, hooks.InstallOptions{
-			Host: kind, ProfileDir: agents.DefaultProfileDir(kind, discovery),
-			MCPConfigPath: hooks.DefaultHostMCPConfigPath(kind, home),
-		})
-	} else {
-		for _, item := range agents.DetectHosts(discovery) {
-			if hooks.CanonicalHost(item.Kind) != "" && item.ProfileFound {
-				targets = append(targets, hooks.InstallOptions{
-					Host: item.Kind, ProfileDir: item.ProfileDir,
-					MCPConfigPath: hooks.DefaultHostMCPConfigPath(item.Kind, home),
-				})
-			}
-		}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return reportError(stderr, err)
 	}
+	bindingPath, err := hooks.ResolveBindingFilePath(home, os.Getenv)
+	if err != nil {
+		return reportError(stderr, err)
+	}
+	binding, _, _, err := hooks.ReadHookBinding(bindingPath, "", "")
+	if err != nil && !errors.Is(err, hooks.ErrHookBindingMissing) {
+		return reportError(stderr, err)
+	}
+	selected := hooks.CanonicalHost(*host)
+	if *host != "" && selected == "" {
+		return reportError(stderr, errors.New("unknown uninstall host"))
+	}
+	targets := uninstallHookTargets(home, selected, binding)
 	if *apply {
 		for _, opts := range targets {
 			if _, err := hooks.UninstallHostConfig(opts); err != nil {
@@ -123,12 +117,8 @@ func runUninstall(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		if err != nil {
 			return reportError(stderr, err)
 		}
-		if *apply && opts.Host != agents.HostPi {
-			bindingPath, err := hooks.ResolveBindingFilePath(home, os.Getenv)
-			if err != nil {
-				return reportError(stderr, err)
-			}
-			if _, err := hooks.RemoveHookBinding(bindingPath, opts.Host, opts.ProfileDir); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if *apply && len(binding.Hosts[hooks.CanonicalHost(opts.Host)]) != 0 {
+			if _, err := hooks.RemoveHookBinding(bindingPath, opts.Host, opts.ProfileDir); err != nil {
 				return reportError(stderr, err)
 			}
 		}
@@ -147,6 +137,21 @@ func runUninstall(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		count += len(item.Files)
 		results = append(results, item)
 	}
+	if *apply {
+		binding, _, _, err = hooks.ReadHookBinding(bindingPath, "", "")
+		if err != nil && !errors.Is(err, hooks.ErrHookBindingMissing) {
+			return reportError(stderr, err)
+		}
+		if !hasRemainingSkillBinding(home, binding) {
+			skill, err := hooks.UninstallHostSkill(hooks.SkillInstallOptions{HomeDir: home})
+			if err != nil {
+				return reportError(stderr, err)
+			}
+			if skill.Action == "removed" {
+				count++
+			}
+		}
+	}
 	storePath := setupcli.SanitizeString(cfg.StoreRoot, home)
 	summary := fmt.Sprintf("Memlane configuration files affected: %d", count)
 	if storePath != "" {
@@ -154,4 +159,56 @@ func runUninstall(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	}
 	return printResult(stdout, stderr, *jsonOut, summary,
 		map[string]any{"schema_version": 1, "applied": *apply, "store_root": storePath, "hosts": results})
+}
+
+func uninstallHookTargets(home, selected string, binding hooks.HookBindingFile) []hooks.InstallOptions {
+	var targets []hooks.InstallOptions
+	seen := make(map[[2]string]bool)
+	add := func(host, profile, binary string) {
+		_, canonical := hooks.CanonicalHookProfileKey(profile)
+		key := [2]string{host, canonical}
+		if host == "" || canonical == "" || seen[key] {
+			return
+		}
+		seen[key] = true
+		targets = append(targets, hooks.InstallOptions{
+			Host: host, ProfileDir: profile, HomeDir: home, BinaryPath: binary,
+			MCPConfigPath: hooks.DefaultHostMCPConfigPath(host, home),
+		})
+	}
+	for _, host := range slices.Sorted(maps.Keys(binding.Hosts)) {
+		if selected != "" && host != selected {
+			continue
+		}
+		for _, profile := range slices.Sorted(maps.Keys(binding.Hosts[host])) {
+			add(host, profile, binding.Hosts[host][profile].BinaryPath)
+		}
+	}
+	discovery := agents.DiscoveryOptions{Home: home}
+	if selected != "" {
+		kind := selected
+		if kind == hooks.HostTraeIDE {
+			kind = agents.HostTraeIDE
+		}
+		add(selected, agents.DefaultProfileDir(kind, discovery), "")
+	} else {
+		for _, item := range agents.DetectHosts(discovery) {
+			if item.ProfileFound {
+				add(hooks.CanonicalHost(item.Kind), item.ProfileDir, "")
+			}
+		}
+	}
+	return targets
+}
+
+func hasRemainingSkillBinding(home string, binding hooks.HookBindingFile) bool {
+	for host, profiles := range binding.Hosts {
+		if hooks.CanonicalHost(host) != "" && len(profiles) != 0 {
+			return true
+		}
+	}
+	// Pi can also be installed through its profile-local extension binding.
+	profile := agents.DefaultProfileDir(agents.HostPi, agents.DiscoveryOptions{Home: home})
+	_, installed, needsRepair := hooks.InspectPiExtension(profile)
+	return installed || needsRepair
 }

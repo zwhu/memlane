@@ -449,3 +449,118 @@ func TestRunMCPCacheInvalidatesOnChmod0644(t *testing.T) {
 		t.Fatalf("runMCP exited %d, stderr=%q", code, errBuf.String())
 	}
 }
+
+func TestHookMissingBoundKeyDoesNotFallBack(t *testing.T) {
+	root := t.TempDir()
+	storeA, storeB := filepath.Join(root, "store-a"), filepath.Join(root, "store-b")
+	state, profile := filepath.Join(root, "state"), filepath.Join(root, ".codex")
+	keyA := createCmdTestKey(t, storeA, "codex.token", "token-a")
+	keyB := createCmdTestKey(t, storeB, "codex.token", "token-b")
+	var hitsA, hitsB atomic.Int32
+	gateway := func(hits *atomic.Int32) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			_, _ = io.WriteString(w, `{}`)
+		}))
+	}
+	a, b := gateway(&hitsA), gateway(&hitsB)
+	defer a.Close()
+	defer b.Close()
+	fallback := filepath.Join(root, "runtime.json")
+	raw, err := json.Marshal(map[string]any{
+		"store_root": storeA, "gateway_url": a.URL,
+		"agent_key_files": map[string]string{"codex": keyA},
+	})
+	require(t, err)
+	require(t, os.WriteFile(fallback, raw, 0o600))
+	t.Setenv("MEMLANE_DEV_RUNTIME_CONFIG", fallback)
+	t.Setenv("MEMLANE_STATE_DIR", state)
+	t.Setenv("MEMLANE_HOOK_BINDING_FILE", "")
+	t.Setenv("MEMLANE_GATEWAY_URL", "")
+	t.Setenv("MEMLANE_AGENT_KEY_FILE", "")
+	t.Setenv("MEMLANE_PROCESSING_SESSION", "")
+	run := func() (int, string) {
+		var out, notes bytes.Buffer
+		payload := strings.NewReader(`{"session_id":"s1","cwd":"` + root + `","prompt":"hi"}`)
+		code := runHook(t.Context(), []string{"codex", "UserPromptSubmit", "--profile", profile}, payload, &out, &notes)
+		return code, notes.String()
+	}
+	if code, notes := run(); code != 0 || hitsA.Load() != 1 {
+		t.Fatalf("V1 fallback harness failed: exit=%d hits=%d stderr=%s", code, hitsA.Load(), notes)
+	}
+	hitsA.Store(0)
+	_, err = hooks.UpsertHookBinding(filepath.Join(state, "hook-binding.json"), storeB, b.URL, hooks.HookBindingUpdate{
+		Host: hooks.HostCodex, ProfileDir: profile, KeyFile: keyB,
+	})
+	require(t, err)
+	require(t, os.Remove(keyB))
+	if code, notes := run(); code == 0 || hitsA.Load() != 0 || hitsB.Load() != 0 {
+		t.Fatalf("missing bound key: exit=%d A=%d B=%d stderr=%s", code, hitsA.Load(), hitsB.Load(), notes)
+	}
+}
+
+func TestMCPRevalidatesBoundKeyOnEveryFrame(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(string) error
+	}{
+		{"directory mode", func(key string) error { return os.Chmod(filepath.Dir(key), 0o755) }},
+		{"hardlink", func(key string) error { return os.Link(key, key+".link") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			store, state, profile := filepath.Join(root, "store"), filepath.Join(root, "state"), filepath.Join(root, ".codex")
+			key := createCmdTestKey(t, store, "codex.token", "secret")
+			var hits atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				if r.Header.Get("X-Api-Key") != "secret" {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{"ok":true}}`)
+			}))
+			defer server.Close()
+			bindingPath := filepath.Join(state, "hook-binding.json")
+			_, err := hooks.UpsertHookBinding(bindingPath, store, server.URL, hooks.HookBindingUpdate{
+				Host: hooks.HostCodex, ProfileDir: profile, KeyFile: key,
+			})
+			require(t, err)
+			t.Setenv("MEMLANE_HOOK_BINDING_FILE", bindingPath)
+			t.Setenv("MEMLANE_GATEWAY_URL", "")
+			t.Setenv("MEMLANE_AGENT_KEY_FILE", "")
+			t.Setenv("MEMLANE_PROCESSING_SESSION", "")
+			inR, inW := io.Pipe()
+			defer inR.Close()
+			defer inW.Close()
+			outR, outW := io.Pipe()
+			defer outR.Close()
+			done := make(chan int, 1)
+			go func() {
+				defer outW.Close()
+				done <- runMCP(t.Context(), []string{"--host", "codex", "--profile", profile}, inR, outW, io.Discard)
+			}()
+			reader := bufio.NewReader(outR)
+			frame := func() string {
+				t.Helper()
+				_, err := io.WriteString(inW, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`+"\n")
+				require(t, err)
+				line, err := reader.ReadString('\n')
+				require(t, err)
+				return line
+			}
+			if line := frame(); !strings.Contains(line, `"ok":true`) {
+				t.Fatalf("initial frame: %s", line)
+			}
+			require(t, tc.change(key))
+			if line := frame(); !strings.Contains(line, `-32001`) || hits.Load() != 1 {
+				t.Fatalf("next frame after %s: %s (gateway hits=%d)", tc.name, line, hits.Load())
+			}
+			require(t, inW.Close())
+			if code := <-done; code != 0 {
+				t.Fatalf("MCP exited %d", code)
+			}
+		})
+	}
+}

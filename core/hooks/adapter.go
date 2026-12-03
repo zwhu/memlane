@@ -459,9 +459,13 @@ func forward(ctx context.Context, cfg Config, path string, payload object, resul
 	if err := ValidateGatewayURL(cfg.GatewayURL); err != nil {
 		return err
 	}
-	token, err := ReadPrivateKey(cfg.KeyFile)
-	if err != nil {
-		return err
+	token := cfg.KeyToken
+	if token == "" {
+		var err error
+		token, err = ReadPrivateKey(cfg.KeyFile)
+		if err != nil {
+			return err
+		}
 	}
 	timeout := cfg.Timeout
 	if timeout <= 0 {

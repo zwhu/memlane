@@ -63,19 +63,18 @@ func runHook(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 			return reportError(stderr, err)
 		}
 		resolvedProfile := resolveHostProfileDir(host, profileDir)
-		_, entry, found, err := hooks.ReadHookBinding(bindingPath, host, resolvedProfile)
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
+		_, entry, token, found, err := hooks.ResolveHookBinding(bindingPath, host, resolvedProfile)
+		if err != nil && !errors.Is(err, hooks.ErrHookBindingMissing) {
 			return reportError(stderr, err)
 		}
 		if err == nil && found {
-			cfg.GatewayURL = firstNonempty(cfg.GatewayURL, entry.GatewayURL)
-			cfg.KeyFile = firstNonempty(cfg.KeyFile, entry.KeyFile)
+			cfg.GatewayURL, cfg.KeyFile, cfg.KeyToken = entry.GatewayURL, entry.KeyFile, token
 		}
 	}
 	if cfg.GatewayURL == "" || cfg.KeyFile == "" {
 		if runtime, err := readRuntimeNoCWD(""); err == nil {
-			cfg.GatewayURL = firstNonempty(cfg.GatewayURL, runtime.GatewayURL)
-			cfg.KeyFile = firstNonempty(cfg.KeyFile, runtime.agentKeyFile(hooks.CanonicalHost(host)))
+			cfg.GatewayURL = runtime.GatewayURL
+			cfg.KeyFile = runtime.agentKeyFile(hooks.CanonicalHost(host))
 		}
 	}
 	return reportError(stderr, hooks.Run(ctx, host, event, stdin, stdout, cfg))

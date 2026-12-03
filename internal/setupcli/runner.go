@@ -146,20 +146,34 @@ func (s *session) storeRoot() string {
 }
 
 func (s *session) hookBinaryPath(host agents.DetectedHost) string {
-	if synced := hooks.ReadSyncedHookBinary(s.storeRoot(), host.Kind, host.ProfileDir); synced != "" && !hooks.IsLegacyDevCacheBinary(synced) {
-		return synced
-	}
-	if path, _, err := hooks.ResolveStableHookBinary(s.Executable, s.HomeDir, s.Environ); err == nil && strings.TrimSpace(path) != "" {
+	path, isDev, err := hooks.ResolveStableHookBinary(s.Executable, s.HomeDir, s.Environ)
+	if err == nil && !isDev && strings.Contains(filepath.ToSlash(filepath.Clean(s.Executable)), ".app/Contents/MacOS/") {
 		return path
 	}
-	return hooks.ResolveHookBinary(s.storeRoot(), host.Kind, host.ProfileDir, s.Executable)
+	if synced := hooks.ReadSyncedHookBinary(s.storeRoot(), host.Kind, host.ProfileDir); synced != "" {
+		var env []string
+		if s.Environ != nil {
+			env = []string{"MEMLANE_STATE_DIR=" + s.Environ("MEMLANE_STATE_DIR")}
+		}
+		if !hooks.IsDevHookBinary(synced, s.HomeDir, env) {
+			return synced
+		}
+	}
+	if err == nil {
+		return path
+	}
+	return s.Executable
 }
 
 func (s *session) probeHookTrust(ctx context.Context, host agents.DetectedHost, hookPaths []string) agents.HostHookTrustReport {
 	if s.ProbeHookTrustFn != nil {
 		return s.ProbeHookTrustFn(ctx, host.Kind, host.Executable, host.ProfileDir, hookPaths)
 	}
-	return agents.ProbeHostHookTrustWithBinary(ctx, host.Kind, host.Executable, host.ProfileDir, hookPaths, s.hookBinaryPath(host))
+	binary := hooks.ReadSyncedHookBinary(s.storeRoot(), host.Kind, host.ProfileDir)
+	if binary == "" {
+		binary = s.hookBinaryPath(host)
+	}
+	return agents.ProbeHostHookTrustWithBinary(ctx, host.Kind, host.Executable, host.ProfileDir, hookPaths, binary)
 }
 
 func sleep(ctx context.Context, delay time.Duration) error {

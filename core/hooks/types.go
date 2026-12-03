@@ -42,6 +42,7 @@ func CanonicalHost(host string) string {
 
 type Config struct {
 	GatewayURL, KeyFile string
+	KeyToken            string
 	Timeout             time.Duration
 	HTTPClient          *http.Client
 	MaxInputBytes       int64

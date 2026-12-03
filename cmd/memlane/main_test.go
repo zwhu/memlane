@@ -744,3 +744,68 @@ func TestDevSyncHooksPreservesEachHostBinary(t *testing.T) {
 		t.Fatalf("old binary survived re-sync: %s", hooksJSON)
 	}
 }
+
+func TestSyncHooksPreservesManualProfileAndRejectsExternalKey(t *testing.T) {
+	root := t.TempDir()
+	home, store := filepath.Join(root, "home"), filepath.Join(root, "store")
+	defaultProfile, manualProfile := filepath.Join(home, ".codex"), filepath.Join(home, "custom")
+	state := filepath.Join(root, "state")
+	t.Setenv("HOME", home)
+	t.Setenv("CODEX_HOME", defaultProfile)
+	t.Setenv("MEMLANE_STATE_DIR", state)
+	t.Setenv("MEMLANE_HOOK_BINDING_FILE", "")
+	require(t, os.MkdirAll(defaultProfile, 0o700))
+	require(t, os.MkdirAll(manualProfile, 0o700))
+	sum := sha256.Sum256([]byte(defaultProfile))
+	defaultKey := createCmdTestKey(t, store, "codex-"+hex.EncodeToString(sum[:12])+".token", "default")
+	manualKey := createCmdTestKey(t, store, "manual.token", "manual")
+	outsideKey := createCmdTestKey(t, filepath.Join(root, "other-store"), "outside.token", "outside")
+	binary := filepath.Join(root, "memlane")
+	require(t, os.WriteFile(binary, []byte("#!/bin/sh\nexit 0\n"), 0o700))
+	bindingPath := filepath.Join(state, "hook-binding.json")
+	const gateway = "http://127.0.0.1:18777"
+	_, err := hooks.UpsertHookBinding(bindingPath, store, gateway, hooks.HookBindingUpdate{
+		Host: hooks.HostCodex, ProfileDir: manualProfile, KeyFile: manualKey, AgentID: "manual",
+	})
+	require(t, err)
+	cfgPath := filepath.Join(root, "runtime.json")
+	writeConfig := func(key string) {
+		t.Helper()
+		raw, err := json.Marshal(map[string]any{
+			"store_root": store, "gateway_url": gateway, "agent_key_files": map[string]string{"codex": key},
+		})
+		require(t, err)
+		require(t, os.WriteFile(cfgPath, raw, 0o600))
+	}
+	writeConfig(defaultKey)
+	code, out, notes := invoke(t, "", "dev", "sync-hooks", "--config", cfgPath, "--binary", binary, "--apply")
+	if code != 0 {
+		t.Fatalf("sync failed: exit=%d out=%q stderr=%q", code, out, notes)
+	}
+	_, entry, found, err := hooks.ReadHookBinding(bindingPath, hooks.HostCodex, manualProfile)
+	require(t, err)
+	if !found || entry.AgentID != "manual" {
+		t.Fatalf("manual profile disappeared after full sync: %+v", entry)
+	}
+
+	require(t, os.Remove(defaultKey))
+	writeConfig(outsideKey)
+	hostPath := filepath.Join(defaultProfile, "hooks.json")
+	before, err := os.ReadFile(hostPath)
+	require(t, err)
+	bindingBefore, err := os.ReadFile(bindingPath)
+	require(t, err)
+	nextBinary := filepath.Join(root, "memlane-next")
+	require(t, os.WriteFile(nextBinary, []byte("#!/bin/sh\nexit 0\n"), 0o700))
+	code, out, notes = invoke(t, "", "dev", "sync-hooks", "--config", cfgPath, "--binary", nextBinary, "--apply")
+	if code == 0 || !strings.Contains(notes, "escapes") {
+		t.Fatalf("sync accepted out-of-store key: exit=%d out=%q stderr=%q", code, out, notes)
+	}
+	after, err := os.ReadFile(hostPath)
+	require(t, err)
+	bindingAfter, err := os.ReadFile(bindingPath)
+	require(t, err)
+	if string(before) != string(after) || string(bindingBefore) != string(bindingAfter) {
+		t.Fatal("rejected sync modified host config or binding")
+	}
+}

@@ -17,6 +17,9 @@ import (
 	"github.com/zwhu/memlane/kit/daemon"
 )
 
+// ErrHookBindingMissing identifies absence of the binding file itself.
+var ErrHookBindingMissing = errors.New("hook binding file missing")
+
 const (
 	HookBindingSchemaVersion = 1
 	hookBindingFileLimit     = 256 << 10
@@ -79,6 +82,35 @@ func UserStateDir(home string, env func(string) string) (string, error) {
 	return filepath.Join(resolvedHome, ".local", "state", "memlane"), nil
 }
 
+// IsDevHookBinary reports whether binaryPath is a staged or ephemeral development executable.
+func IsDevHookBinary(binaryPath, home string, env []string) bool {
+	binaryPath = strings.TrimSpace(binaryPath)
+	if binaryPath == "" {
+		return false
+	}
+	if IsLegacyDevCacheBinary(binaryPath) {
+		return true
+	}
+	lookupEnv := func(key string) string {
+		for _, entry := range env {
+			if name, value, ok := strings.Cut(entry, "="); ok && name == key {
+				return value
+			}
+		}
+		return ""
+	}
+	if stateDir, err := UserStateDir(home, lookupEnv); err == nil {
+		devDir, canonicalDevDir := hookProfilePaths(filepath.Join(stateDir, "dev"))
+		clean, canonical := hookProfilePaths(binaryPath)
+		sep := string(filepath.Separator)
+		if strings.HasPrefix(clean, devDir+sep) || strings.HasPrefix(canonical, canonicalDevDir+sep) {
+			return true
+		}
+	}
+	_, isDev, _ := ResolveStableHookBinary(binaryPath, home, lookupEnv)
+	return isDev
+}
+
 // CanonicalHookProfileKey normalizes an absolute profile directory path to both
 // its cleaned spelling and its symlink-resolved canonical spelling (resolving
 // the deepest existing ancestor so non-existent leaf paths are also stable,
@@ -106,33 +138,15 @@ func ResolveBindingFilePath(home string, env func(string) string) (string, error
 }
 
 // ValidateBoundKeyFile verifies that keyFile is a private 0600 regular file
-// strictly contained inside <storeRoot>/agent-keys/ (no symlinks, hardlinks,
-// traversal, or group/world-writable agent-keys directory) and returns its
+// directly inside the private <storeRoot>/agent-keys/ directory, rejecting
+// symlinks, hardlinks and traversal. It returns the
 // trimmed printable-ASCII token.
 func ValidateBoundKeyFile(storeRoot, keyFile string) (string, error) {
-	if !filepath.IsAbs(storeRoot) || !filepath.IsAbs(keyFile) {
-		return "", errors.New("storeRoot and keyFile must be absolute paths")
+	resolvedKeyPath, err := boundKeyPath(storeRoot, keyFile)
+	if err != nil {
+		return "", err
 	}
-	_, canonicalStore := CanonicalHookProfileKey(storeRoot)
-	if canonicalStore == "" {
-		return "", fmt.Errorf("invalid store root: %q", storeRoot)
-	}
-	agentKeysDir := filepath.Join(canonicalStore, "agent-keys")
-	if _, err := agents.ValidatePrivateDir(agentKeysDir); err != nil {
-		return "", fmt.Errorf("invalid agent-keys directory: %w", err)
-	}
-	cleanKey := filepath.Clean(keyFile)
-	base := filepath.Base(cleanKey)
-	if base == "" || base == "." || base == ".." || strings.ContainsRune(base, filepath.Separator) {
-		return "", fmt.Errorf("invalid key file name: %q", keyFile)
-	}
-	_, canonicalKeyDir := CanonicalHookProfileKey(filepath.Dir(cleanKey))
-	_, canonicalAgentKeysDir := CanonicalHookProfileKey(agentKeysDir)
-	if canonicalKeyDir == "" || canonicalAgentKeysDir == "" || canonicalKeyDir != canonicalAgentKeysDir {
-		return "", fmt.Errorf("key file %s escapes %s", keyFile, agentKeysDir)
-	}
-	resolvedKeyPath := filepath.Join(canonicalAgentKeysDir, base)
-	raw, _, err := agents.SafeReadPrivateFile(resolvedKeyPath, hookKeyFileLimit)
+	raw, _, err := agents.SafeReadPrivateFileInPrivateDir(resolvedKeyPath, hookKeyFileLimit)
 	if err != nil {
 		return "", fmt.Errorf("read bound key file: %w", err)
 	}
@@ -143,55 +157,101 @@ func ValidateBoundKeyFile(storeRoot, keyFile string) (string, error) {
 	return key, nil
 }
 
+// boundKeyPath accepts the canonical store spelling and macOS system aliases.
+func boundKeyPath(storeRoot, keyFile string) (string, error) {
+	cleanKey := filepath.Clean(keyFile)
+	cleanStore := filepath.Clean(storeRoot)
+	if runtime.GOOS == "darwin" {
+		for _, alias := range []string{"/var/", "/tmp/"} {
+			if strings.HasPrefix(cleanKey, alias) {
+				cleanKey = "/private" + cleanKey
+			}
+			if strings.HasPrefix(cleanStore, alias) {
+				cleanStore = "/private" + cleanStore
+			}
+		}
+	}
+	agentKeysDir := filepath.Join(cleanStore, "agent-keys")
+	if !filepath.IsAbs(storeRoot) || !filepath.IsAbs(keyFile) ||
+		slices.Contains(strings.Split(keyFile, string(filepath.Separator)), "..") ||
+		filepath.Dir(cleanKey) != agentKeysDir {
+		return "", fmt.Errorf("key file %s escapes %s", keyFile, agentKeysDir)
+	}
+	return cleanKey, nil
+}
+
 // ReadHookBinding safely loads hook-binding.json and optionally resolves the
 // binding entry for (host, profileDir) using CanonicalHookProfileKey.
 func ReadHookBinding(bindingPath, host, profileDir string) (HookBindingFile, HookHostBinding, bool, error) {
-	raw, _, err := agents.SafeReadPrivateFile(bindingPath, hookBindingFileLimit)
+	file, entry, _, found, err := ResolveHookBinding(bindingPath, host, profileDir)
+	return file, entry, found, err
+}
+
+// ResolveHookBinding reads a binding and its token as one credential pair.
+func ResolveHookBinding(bindingPath, host, profileDir string) (HookBindingFile, HookHostBinding, string, bool, error) {
+	file, err := readHookBindingFile(bindingPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return HookBindingFile{}, HookHostBinding{}, "", false, fmt.Errorf("%w: %w", ErrHookBindingMissing, err)
+	}
 	if err != nil {
-		return HookBindingFile{}, HookHostBinding{}, false, err
-	}
-	var file HookBindingFile
-	if err := json.Unmarshal(raw, &file); err != nil {
-		return HookBindingFile{}, HookHostBinding{}, false, fmt.Errorf("decode hook binding file: %w", err)
-	}
-	if file.SchemaVersion != HookBindingSchemaVersion {
-		return HookBindingFile{}, HookHostBinding{}, false, fmt.Errorf("unsupported hook binding schema_version %d", file.SchemaVersion)
-	}
-	if !filepath.IsAbs(file.StoreRoot) {
-		return HookBindingFile{}, HookHostBinding{}, false, errors.New("hook binding store_root must be absolute")
-	}
-	if err := ValidateGatewayURL(file.GatewayURL); err != nil {
-		return HookBindingFile{}, HookHostBinding{}, false, fmt.Errorf("invalid hook binding gateway_url: %w", err)
+		return HookBindingFile{}, HookHostBinding{}, "", false, err
 	}
 	if strings.TrimSpace(host) == "" {
-		return file, HookHostBinding{}, false, nil
+		return file, HookHostBinding{}, "", false, nil
 	}
 	ch := CanonicalHost(host)
 	if ch == "" {
-		return file, HookHostBinding{}, false, fmt.Errorf("unsupported hook host: %q", host)
+		return file, HookHostBinding{}, "", false, fmt.Errorf("unsupported hook host: %q", host)
 	}
 	profiles := file.Hosts[ch]
 	if len(profiles) == 0 {
-		return file, HookHostBinding{}, false, nil
+		return file, HookHostBinding{}, "", false, nil
 	}
 	cleaned, canonical := CanonicalHookProfileKey(profileDir)
 	if canonical == "" {
-		return file, HookHostBinding{}, false, fmt.Errorf("invalid profile directory: %q", profileDir)
+		return file, HookHostBinding{}, "", false, fmt.Errorf("invalid profile directory: %q", profileDir)
 	}
 	entry, found := lookupHookHostBinding(profiles, cleaned, canonical)
 	if !found {
-		return file, HookHostBinding{}, false, nil
+		return file, HookHostBinding{}, "", false, nil
 	}
+	entry, token, err := resolveBoundEntry(file, entry)
+	if err != nil {
+		return file, HookHostBinding{}, "", false, err
+	}
+	return file, entry, token, true, nil
+}
+
+func resolveBoundEntry(file HookBindingFile, entry HookHostBinding) (HookHostBinding, string, error) {
 	if strings.TrimSpace(entry.GatewayURL) == "" {
 		entry.GatewayURL = file.GatewayURL
 	}
 	if err := ValidateGatewayURL(entry.GatewayURL); err != nil {
-		return file, HookHostBinding{}, false, fmt.Errorf("invalid host binding gateway_url: %w", err)
+		return HookHostBinding{}, "", fmt.Errorf("invalid host binding gateway_url: %w", err)
 	}
-	if _, err := ValidateBoundKeyFile(file.StoreRoot, entry.KeyFile); err != nil {
-		return file, HookHostBinding{}, false, err
+	token, err := ValidateBoundKeyFile(file.StoreRoot, entry.KeyFile)
+	return entry, token, err
+}
+
+func readHookBindingFile(bindingPath string) (HookBindingFile, error) {
+	raw, _, err := agents.SafeReadPrivateFile(bindingPath, hookBindingFileLimit)
+	if err != nil {
+		return HookBindingFile{}, err
 	}
-	return file, entry, true, nil
+	var file HookBindingFile
+	if err := json.Unmarshal(raw, &file); err != nil {
+		return HookBindingFile{}, fmt.Errorf("decode hook binding file: %w", err)
+	}
+	if file.SchemaVersion != HookBindingSchemaVersion {
+		return HookBindingFile{}, fmt.Errorf("unsupported hook binding schema_version %d", file.SchemaVersion)
+	}
+	if !filepath.IsAbs(file.StoreRoot) {
+		return HookBindingFile{}, errors.New("hook binding store_root must be absolute")
+	}
+	if err := ValidateGatewayURL(file.GatewayURL); err != nil {
+		return HookBindingFile{}, fmt.Errorf("invalid hook binding gateway_url: %w", err)
+	}
+	return file, nil
 }
 
 func lookupHookHostBinding(profiles map[string]HookHostBinding, cleaned, canonical string) (HookHostBinding, bool) {
@@ -220,15 +280,92 @@ func lookupHookHostBinding(profiles map[string]HookHostBinding, cleaned, canonic
 // PreviewHookBindingUpsert computes the next HookBindingFile and reports whether
 // applying the updates would change the persisted binding state.
 func PreviewHookBindingUpsert(bindingPath, storeRoot, gatewayURL string, updates []HookBindingUpdate, replaceStore bool) (bool, HookBindingFile, error) {
-	existing, hasExisting, err := readExistingBindingForEdit(bindingPath)
+	preview, err := PlanHookBindingUpsert(bindingPath, storeRoot, gatewayURL, updates, replaceStore)
 	if err != nil {
 		return false, HookBindingFile{}, err
+	}
+	if err := preview.Validate(); err != nil {
+		return false, HookBindingFile{}, err
+	}
+	return preview.Changed, preview.Target, nil
+}
+
+// HookBindingPlan snapshots the reviewed change without timestamps.
+type HookBindingPlan struct {
+	Path             string
+	Baseline, Target HookBindingFile
+	Changed          bool
+}
+
+// PlanHookBindingUpsert computes a read-only plan. Setup can plan an entry before
+// provisioning its key. Apply validates every credential before editing files.
+func PlanHookBindingUpsert(bindingPath, storeRoot, gatewayURL string, updates []HookBindingUpdate, replaceStore bool) (HookBindingPlan, error) {
+	if !filepath.IsAbs(bindingPath) {
+		return HookBindingPlan{}, fmt.Errorf("binding file path must be absolute: %q", bindingPath)
+	}
+	_, path := CanonicalHookProfileKey(bindingPath)
+	existing, hasExisting, err := readExistingBindingForEdit(bindingPath)
+	if err != nil {
+		return HookBindingPlan{}, err
 	}
 	next, changed, err := computeNextHookBinding(existing, hasExisting, storeRoot, gatewayURL, updates, replaceStore)
 	if err != nil {
-		return false, HookBindingFile{}, err
+		return HookBindingPlan{}, err
 	}
-	return changed, next, nil
+	existing.UpdatedAt, next.UpdatedAt = "", ""
+	// Preserve the final path component for the actual file operation.
+	_, parent := CanonicalHookProfileKey(filepath.Dir(bindingPath))
+	if path != filepath.Join(parent, filepath.Base(bindingPath)) {
+		return HookBindingPlan{}, errors.New("hook binding file must not be a symlink")
+	}
+	return HookBindingPlan{Path: path, Baseline: existing, Target: next, Changed: changed}, nil
+}
+
+// Validate checks the complete proposed binding against the reader's rules.
+func (p HookBindingPlan) Validate() error {
+	if err := validateHookBindingEntries(p.Target); err != nil {
+		return err
+	}
+	_, err := encodeHookBinding(p.Target)
+	return err
+}
+
+var ErrHookBindingChanged = errors.New("hook binding changed since preview")
+
+// Apply verifies the reviewed baseline while holding the exclusive binding
+// lock. Host edits run only after the complete target passes credential checks.
+func (p HookBindingPlan) Apply(editHost func() error) (bool, error) {
+	unlock, err := lockBindingDir(filepath.Dir(p.Path))
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
+	existing, _, err := readExistingBindingForEdit(p.Path)
+	if err != nil {
+		return false, err
+	}
+	if !hookBindingContentEqual(existing, p.Baseline) {
+		return false, ErrHookBindingChanged
+	}
+	p.Target.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	if err := p.Validate(); err != nil {
+		return false, err
+	}
+	if editHost != nil {
+		if err := editHost(); err != nil {
+			return false, err
+		}
+	}
+	if !p.Changed {
+		return false, nil
+	}
+	if err := validateHookBindingEntries(p.Target); err != nil {
+		return false, err
+	}
+	if err := writeHookBindingFile(p.Path, p.Target); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // UpsertHookBinding atomically updates one host profile entry in hook-binding.json.
@@ -253,6 +390,9 @@ func SyncStoreHookBindings(bindingPath, storeRoot, gatewayURL string, updates []
 	}
 	next, changed, err := computeNextHookBinding(existing, hasExisting, storeRoot, gatewayURL, updates, replaceStore)
 	if err != nil {
+		return false, err
+	}
+	if err := validateHookBindingEntries(next); err != nil {
 		return false, err
 	}
 	if !changed {
@@ -420,8 +560,8 @@ func computeNextHookBinding(existing HookBindingFile, hasExisting bool, storeRoo
 		if err := ValidateGatewayURL(entryGateway); err != nil {
 			return HookBindingFile{}, false, fmt.Errorf("invalid gateway URL for %s: %w", ch, err)
 		}
-		if !filepath.IsAbs(upd.KeyFile) {
-			return HookBindingFile{}, false, fmt.Errorf("key_file for %s must be absolute: %q", ch, upd.KeyFile)
+		if _, err := boundKeyPath(canonicalStore, upd.KeyFile); err != nil {
+			return HookBindingFile{}, false, err
 		}
 		if next.Hosts[ch] == nil {
 			next.Hosts[ch] = make(map[string]HookHostBinding)
@@ -450,6 +590,23 @@ func computeNextHookBinding(existing HookBindingFile, hasExisting bool, storeRoo
 	return next, !hookBindingContentEqual(existing, next), nil
 }
 
+func validateHookBindingEntries(file HookBindingFile) error {
+	for host, profiles := range file.Hosts {
+		if CanonicalHost(host) != host || host == "" {
+			return fmt.Errorf("invalid binding host %q", host)
+		}
+		for profile, entry := range profiles {
+			if !filepath.IsAbs(profile) {
+				return fmt.Errorf("invalid binding profile %q", profile)
+			}
+			if _, _, err := resolveBoundEntry(file, entry); err != nil {
+				return fmt.Errorf("invalid binding for %s profile %s: %w", host, profile, err)
+			}
+		}
+	}
+	return nil
+}
+
 func hookBindingContentEqual(a, b HookBindingFile) bool {
 	if a.SchemaVersion != b.SchemaVersion || a.StoreRoot != b.StoreRoot || a.GatewayURL != b.GatewayURL {
 		return false
@@ -473,12 +630,20 @@ func hookBindingContentEqual(a, b HookBindingFile) bool {
 }
 
 func writeHookBindingFile(bindingPath string, file HookBindingFile) error {
+	raw, err := encodeHookBinding(file)
+	if err != nil {
+		return err
+	}
+	return agents.AtomicWriteFile(bindingPath, raw, 0o600)
+}
+
+func encodeHookBinding(file HookBindingFile) ([]byte, error) {
 	raw, err := json.MarshalIndent(file, "", "  ")
 	if err != nil {
-		return fmt.Errorf("encode hook binding file: %w", err)
+		return nil, fmt.Errorf("encode hook binding file: %w", err)
 	}
 	if len(raw)+1 > hookBindingFileLimit {
-		return errors.New("hook binding file exceeds size limit")
+		return nil, errors.New("hook binding file exceeds size limit")
 	}
-	return agents.AtomicWriteFile(bindingPath, append(raw, '\n'), 0o600)
+	return append(raw, '\n'), nil
 }

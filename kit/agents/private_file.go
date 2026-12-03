@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 // ValidatePrivateDir verifies that dir is an existing, non-symlink directory
@@ -58,47 +60,79 @@ func ValidatePrivateDir(dir string) (os.FileInfo, error) {
 // hardlinks (nlink != 1), group/world-writable parent directories, and files
 // exceeding maxBytes.
 func SafeReadPrivateFile(path string, maxBytes int64) ([]byte, os.FileInfo, error) {
-	if !filepath.IsAbs(path) {
-		return nil, nil, fmt.Errorf("private file path must be absolute: %q", path)
+	if !filepath.IsAbs(path) || maxBytes <= 0 {
+		return nil, nil, errors.New("absolute private file path and positive size limit required")
 	}
-	if maxBytes <= 0 {
-		return nil, nil, errors.New("maxBytes must be positive")
-	}
-	clean := filepath.Clean(path)
-	dir := filepath.Dir(clean)
-	if _, err := ValidatePrivateDir(dir); err != nil {
-		return nil, nil, err
-	}
-
-	initial, err := os.Lstat(clean)
+	dir, name, err := openParent(path)
 	if err != nil {
+		return nil, nil, fmt.Errorf("open private file directory %s: %w", filepath.Dir(path), err)
+	}
+	defer dir.Close()
+	if err := checkPrivateDirectory(dir, false); err != nil {
 		return nil, nil, err
 	}
-	if initial.Mode()&os.ModeSymlink != 0 {
-		return nil, nil, fmt.Errorf("private file must not be a symlink: %s", clean)
-	}
-	if !initial.Mode().IsRegular() {
-		return nil, nil, fmt.Errorf("private file must be a regular file: %s", clean)
-	}
+	return readPrivateFileAt(dir, name, maxBytes)
+}
 
-	fd, err := syscall.Open(clean, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+// SafeReadPrivateFileInPrivateDir reads from a private child directory of a
+// private root. All path components are opened without following symlinks.
+func SafeReadPrivateFileInPrivateDir(path string, maxBytes int64) ([]byte, os.FileInfo, error) {
+	if !filepath.IsAbs(path) || maxBytes <= 0 {
+		return nil, nil, errors.New("absolute private file path and positive size limit required")
+	}
+	dirPath := filepath.Dir(path)
+	root, dirName, err := openParent(dirPath)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open private root %s: %w", filepath.Dir(dirPath), err)
+	}
+	defer root.Close()
+	if err := checkPrivateDirectory(root, true); err != nil {
+		return nil, nil, err
+	}
+	fd, err := unix.Openat(int(root.Fd()), dirName, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open private directory %s: %w", dirPath, err)
+	}
+	dir := os.NewFile(uintptr(fd), dirPath)
+	defer dir.Close()
+	if err := checkPrivateDirectory(dir, true); err != nil {
+		return nil, nil, err
+	}
+	return readPrivateFileAt(dir, filepath.Base(path), maxBytes)
+}
+
+func checkPrivateDirectory(dir *os.File, ownerOnly bool) error {
+	info, err := dir.Stat()
+	if err != nil {
+		return err
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || st.Uid != uint32(os.Geteuid()) {
+		return fmt.Errorf("unexpected private directory owner: %s", dir.Name())
+	}
+	perm := info.Mode() & (os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky)
+	if perm&0o022 != 0 || ownerOnly && perm != 0o700 {
+		return fmt.Errorf("insecure directory permissions %04o on %s (run: chmod 700 %q)", perm, dir.Name(), dir.Name())
+	}
+	return nil
+}
+
+func readPrivateFileAt(dir *os.File, name string, maxBytes int64) ([]byte, os.FileInfo, error) {
+	clean := filepath.Join(dir.Name(), name)
+	fd, err := unix.Openat(int(dir.Fd()), name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, nil, fmt.Errorf("open private file %s: %w", clean, err)
 	}
 	f := os.NewFile(uintptr(fd), clean)
 	defer f.Close()
-
 	info, err := f.Stat()
 	if err != nil {
 		return nil, nil, fmt.Errorf("stat private file %s: %w", clean, err)
 	}
-	if !os.SameFile(initial, info) {
-		return nil, nil, fmt.Errorf("private file changed during open: %s", clean)
-	}
 	if !info.Mode().IsRegular() {
 		return nil, nil, fmt.Errorf("private file must be a regular file: %s", clean)
 	}
-	if perm := info.Mode().Perm(); perm != 0o600 {
+	if perm := info.Mode(); perm != 0o600 {
 		return nil, nil, fmt.Errorf("insecure private file permissions %04o on %s (expected 0600)", perm, clean)
 	}
 	st, ok := info.Sys().(*syscall.Stat_t)

@@ -13,6 +13,15 @@ import (
 )
 
 func TestSetupCLISwitchStoreFastPathZeroHostEdits(t *testing.T) {
+	testConnectSwitchStoreFastPath(t)
+}
+
+func TestConnectReviewedSHAIncludesBinding(t *testing.T) {
+	testConnectSwitchStoreFastPath(t)
+}
+
+func testConnectSwitchStoreFastPath(t *testing.T) {
+	t.Helper()
 	base, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -95,6 +104,19 @@ func TestSetupCLISwitchStoreFastPathZeroHostEdits(t *testing.T) {
 	if previewB.ExitCode != ExitActionRequired {
 		t.Fatalf("expected Store B preview to require confirmation for binding update, got exit=%d blockers=%+v", previewB.ExitCode, previewB.Blockers)
 	}
+	storeC := filepath.Join(base, "store-c")
+	previewC := newSess(storeC, "http://127.0.0.1:18793", map[string]string{}, countingInstall)
+	previewC.configureHostHooks(agents.HostCodex, false)
+	if previewC.Artifacts.ReviewedSHA == "" || previewC.Artifacts.ReviewedSHA == previewB.Artifacts.ReviewedSHA {
+		t.Fatalf("store-specific previews have invalid SHA values: B=%q C=%q", previewB.Artifacts.ReviewedSHA, previewC.Artifacts.ReviewedSHA)
+	}
+	applyC := newSess(storeC, "http://127.0.0.1:18793", map[string]string{
+		"apply": "true", "reviewed-sha": previewB.Artifacts.ReviewedSHA,
+	}, countingInstall)
+	applyC.configureHostHooks(agents.HostCodex, false)
+	if applyC.ExitCode != ExitPreflightBlocked || !hasBlocker(*applyC.envelope, "reviewed_sha_mismatch") {
+		t.Fatalf("applying C with B's reviewed SHA: exit=%d blockers=%+v", applyC.ExitCode, applyC.Blockers)
+	}
 	applyB := newSess(storeB, "http://127.0.0.1:18792", map[string]string{
 		"apply":        "true",
 		"reviewed-sha": previewB.Artifacts.ReviewedSHA,
@@ -133,5 +155,46 @@ func TestSetupCLISwitchStoreFastPathZeroHostEdits(t *testing.T) {
 	_, _, found, err = hooks.ReadHookBinding(bindingPath, agents.HostCodex, profileDir)
 	if err != nil || found {
 		t.Fatalf("expected codex binding removed, found=%v err=%v", found, err)
+	}
+}
+
+func TestConnectFormalExecutableTakesPriorityOverStagedDev(t *testing.T) {
+	root := t.TempDir()
+	stateDir, store := filepath.Join(root, "state"), filepath.Join(root, "store")
+	host := agents.DetectedHost{Kind: agents.HostCodex, ProfileDir: filepath.Join(root, ".codex")}
+	historical := filepath.Join(stateDir, "dev", "memlane")
+	if err := os.MkdirAll(filepath.Dir(historical), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(historical, []byte("dev"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := hooks.RecordSyncedHookBinaries(store, []hooks.SyncedHookBinary{{
+		Host: host.Kind, ConfigDir: host.ProfileDir, BinaryPath: historical,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	s := &session{Runner: Runner{
+		HomeDir: root,
+		Environ: func(key string) string {
+			if key == "MEMLANE_STATE_DIR" {
+				return stateDir
+			}
+			return ""
+		},
+	}, config: runtimeConfig{Root: store}}
+	for name, formal := range map[string]string{
+		"app": "/Applications/Memlane.app/Contents/MacOS/Memlane",
+		"cli": "/usr/local/bin/memlane",
+	} {
+		t.Run(name, func(t *testing.T) {
+			s.Executable = formal
+			if got := s.hookBinaryPath(host); got != formal {
+				t.Fatalf("formal hook binary = %q, want %q", got, formal)
+			}
+			if got := s.hookConflictPolicyFor(host).HookBinaryPath; got != historical {
+				t.Fatalf("expected the historical binary for migration, got %q", got)
+			}
+		})
 	}
 }

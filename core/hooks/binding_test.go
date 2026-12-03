@@ -1,6 +1,7 @@
 package hooks
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -338,5 +339,46 @@ func TestUserStateDirAndResolveStableHookBinary(t *testing.T) {
 	}
 	if resolved := ResolveHookBinary(store, HostCodex, filepath.Join(root, ".codex"), installed); resolved != installed {
 		t.Fatalf("ResolveHookBinary was hijacked by legacy cache/dev-bin: got %q, want %q", resolved, installed)
+	}
+}
+
+func TestBindingRejectsOutsideKeyBeforePublishing(t *testing.T) {
+	root := t.TempDir()
+	store := filepath.Join(root, "store")
+	outsideKey := createTestStoreKey(t, filepath.Join(root, "other-store"), "codex.token", "secret")
+	path := filepath.Join(root, "state", "hook-binding.json")
+	update := HookBindingUpdate{Host: HostCodex, ProfileDir: filepath.Join(root, ".codex"), KeyFile: outsideKey}
+	const gateway = "http://127.0.0.1:18790"
+	if _, _, err := PreviewHookBindingUpsert(path, store, gateway, []HookBindingUpdate{update}, false); err == nil {
+		t.Fatal("preview accepted a key from another store")
+	}
+	if _, err := UpsertHookBinding(path, store, gateway, update); err == nil {
+		t.Fatal("publish accepted a key from another store")
+	}
+	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+		t.Fatalf("rejected binding should not be published: %v", err)
+	}
+}
+
+func TestBindingApplyRejectsChangedBaselineBeforeHostEdit(t *testing.T) {
+	root := t.TempDir()
+	store := filepath.Join(root, "store")
+	path := filepath.Join(root, "state", "hook-binding.json")
+	update := HookBindingUpdate{
+		Host: HostCodex, ProfileDir: filepath.Join(root, ".codex"),
+		KeyFile: createTestStoreKey(t, store, "codex.token", "secret"),
+	}
+	plan, err := PlanHookBindingUpsert(path, store, "http://127.0.0.1:18790", []HookBindingUpdate{update}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := UpsertHookBinding(path, store, "http://127.0.0.1:18791", update); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := plan.Apply(func() error {
+		t.Fatal("host edit ran with a stale binding baseline")
+		return nil
+	}); !errors.Is(err, ErrHookBindingChanged) {
+		t.Fatalf("apply with stale baseline returned %v", err)
 	}
 }
