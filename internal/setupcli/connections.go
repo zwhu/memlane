@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"maps"
 	"os"
 	"path/filepath"
@@ -983,6 +984,10 @@ func (s *session) configureHostHooks(kind string, repair bool) {
 	if repair {
 		s.Artifacts.HookRepair.Repaired = needsEdit
 		s.Artifacts.HookRepair.NeedsHookRepair = false
+	}
+	// Best-effort install managed memlane-recall SKILL.md without blocking hook/MCP setup.
+	if _, skillErr := hooks.InstallHostSkill(hooks.SkillInstallOptions{HomeDir: s.HomeDir}); skillErr != nil {
+		log.Printf("memlane-recall skill install skipped: %v", skillErr)
 	}
 	registered := s.registerHookAgent(host, opts.KeyFile)
 	if needsEdit || !registered {

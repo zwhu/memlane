@@ -43,7 +43,7 @@ export function registerTools(pi: ExtensionAPI, call: MemoryCall) {
   });
   pi.registerTool({
     name: "cognee_recall", label: "Recall Memory",
-    description: "Recall authorized current project and common knowledge; project conventions take priority. Include queries to improve lexical and graph recall with alternate terms.",
+    description: "Recall authorized current project and common knowledge; project conventions take priority. Include queries to improve lexical and graph recall with alternate terms. Call memlane_read_archive to inspect exact original wording/context, or memlane_query_file_reads to check file read history.",
     parameters: Type.Object({
       query: Type.String({ maxLength: 16000, description: "Natural-language query." }),
       queries: Type.Optional(Type.Array(Type.String({ maxLength: 512 }), {
@@ -54,6 +54,37 @@ export function registerTools(pi: ExtensionAPI, call: MemoryCall) {
     async execute(_id, params, signal, _update, ctx) {
       const args = Array.isArray(params.queries) ? { query: params.query, queries: params.queries } : { query: params.query };
       return tool(ctx, "recall", args, signal);
+    },
+  });
+  pi.registerTool({
+    name: "memlane_read_archive", label: "Read Archived Conversation",
+    description: "Read exact archived QA turns or tool traces by archive_id, entry_id, document_id, or session_id within authorized projects.",
+    parameters: Type.Object({
+      archive_id: Type.Optional(Type.String()),
+      entry_id: Type.Optional(Type.String()),
+      document_id: Type.Optional(Type.String()),
+      session_id: Type.Optional(Type.String()),
+      context_turns: Type.Optional(Type.Integer({ minimum: 0, maximum: 5 })),
+      limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 10 })),
+      before_archive_id: Type.Optional(Type.String()),
+      after_archive_id: Type.Optional(Type.String()),
+      include_traces: Type.Optional(Type.String()),
+      contains: Type.Optional(Type.String({ maxLength: 200 })),
+    }),
+    async execute(_id, params, signal, _update, ctx) {
+      return tool(ctx, "read_archive", params as Record<string, unknown>, signal);
+    },
+  });
+  pi.registerTool({
+    name: "memlane_query_file_reads", label: "Query File Reads",
+    description: "Find which sessions read a repo-relative file path (or directory prefix ending with '/'), or which files a session read.",
+    parameters: Type.Object({
+      path: Type.Optional(Type.String({ maxLength: 512 })),
+      session_id: Type.Optional(Type.String({ maxLength: 256 })),
+      limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 50 })),
+    }),
+    async execute(_id, params, signal, _update, ctx) {
+      return tool(ctx, "query_file_reads", params as Record<string, unknown>, signal);
     },
   });
 }

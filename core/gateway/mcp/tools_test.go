@@ -1002,8 +1002,8 @@ func TestJSONRPCProtocol(t *testing.T) {
 	reply = rpc(t, h, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
 	var list struct{ Tools []toolDefinition }
 	requireOK(t, json.Unmarshal(reply.Result, &list))
-	if len(list.Tools) != 4 {
-		t.Fatalf("wrong tool list (expected 4 without forget): %+v", list)
+	if len(list.Tools) != 6 {
+		t.Fatalf("wrong tool list (expected 6 without forget): %+v", list)
 	}
 	names := make(map[string]bool, len(list.Tools))
 	for _, tool := range list.Tools {
@@ -1012,7 +1012,7 @@ func TestJSONRPCProtocol(t *testing.T) {
 		}
 		names[tool.Name] = true
 	}
-	for _, want := range []string{"remember", "recall", "health", "remember_status"} {
+	for _, want := range []string{"remember", "recall", "health", "remember_status", "read_archive", "query_file_reads"} {
 		if !names[want] {
 			t.Fatalf("missing expected MCP tool %q: %+v", want, list.Tools)
 		}

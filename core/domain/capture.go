@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -93,6 +94,7 @@ type CaptureArchiveInput struct {
 	ParentSessionID, SubagentRole, AuxiliaryKind        string
 	AuxiliaryTurnID, StopHash, AnswerHash, QuestionHash string
 	ExplicitManual                                      bool
+	FileReads                                           []CaptureFileReadInput
 }
 
 type EnqueueCaptureInput struct {
@@ -362,6 +364,20 @@ func (s *Store) submitCapture(ctx context.Context, in EnqueueCaptureInput, remem
 			out.ArchiveID, err = recordCaptureArchiveTx(ctx, tx, out.InboxItem.ID, now, *in.Archive)
 			if err != nil {
 				return err
+			}
+			if len(in.Archive.FileReads) > 0 && out.ArchiveID != "" {
+				sourceRowID, parseErr := strconv.ParseInt(out.ArchiveID, 10, 64)
+				if parseErr != nil {
+					return fmt.Errorf("parse archive_id %q: %w", out.ArchiveID, parseErr)
+				}
+				if err := insertCaptureFileReadsTx(
+					ctx, tx,
+					item.ProjectID, item.DatasetID, item.SessionID, item.AgentID, r.UserID,
+					item.MessageID, defaultText(in.Archive.EventAt, now),
+					sourceRowID, in.Archive.FileReads,
+				); err != nil {
+					return err
+				}
 			}
 			if archiveOnly {
 				out.InboxItem.Status = "succeeded"
