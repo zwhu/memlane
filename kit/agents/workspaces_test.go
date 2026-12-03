@@ -1,6 +1,7 @@
 package agents
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/url"
@@ -75,7 +76,7 @@ func workspaceTestEntry(kind, path, timestamp string) HostWorkspace {
 
 func workspaceTestWant(t *testing.T, opts DiscoveryOptions, want ...HostWorkspace) {
 	t.Helper()
-	if got := DiscoverHostWorkspaces(opts); !slices.Equal(got, want) {
+	if got := DiscoverHostWorkspaces(t.Context(), opts); !slices.Equal(got, want) {
 		t.Fatalf("workspaces = %+v\nwant        %+v", got, want)
 	}
 }
@@ -102,7 +103,7 @@ func TestDiscoverHostWorkspacesCodexSessionOrderAndLimit(t *testing.T) {
 	root := filepath.Join(opts.Home, ".codex", "sessions")
 	newestDay := filepath.Join(root, "2025", "12", "03")
 	for i := range 58 {
-		file := filepath.Join(newestDay, fmt.Sprintf("invalid-%02d.jsonl", i))
+		file := filepath.Join(newestDay, fmt.Sprintf("rollout-2025-12-03T03-00-%02d-invalid.jsonl", i))
 		workspaceTestWrite(t, file, "{\"type\":\"message\"}\n")
 		workspaceTestMtime(t, file, 3)
 	}
@@ -111,57 +112,62 @@ func TestDiscoverHostWorkspacesCodexSessionOrderAndLimit(t *testing.T) {
 		mtime                       int64
 		large                       bool
 	}{
-		{"large", "2025/12/03", "a-mtime.jsonl", "2025-12-03T10:00:00.123+08:00", 2, true},
-		{"tie-winner", "2025/12/03", "z-tie.jsonl", workspaceOlder, 1, false},
-		{"tie-loser", "2025/12/03", "y-tie.jsonl", workspaceNewer, 1, false},
+		{"large", "2025/12/03", "rollout-2025-12-03T02-00-00-large.jsonl", "2025-12-03T10:00:00.123+08:00", 2, true},
+		{"last-included", "2025/12/03", "rollout-2025-12-03T01-00-01-included.jsonl", workspaceOlder, 1, false},
+		{"first-excluded", "2025/12/03", "rollout-2025-12-03T01-00-00-excluded.jsonl", workspaceNewer, 9, false},
 		{"older-day", "2025/12/02", "session.jsonl", workspaceNewer, 9, false},
 		{"older-month", "2025/11/30", "session.jsonl", workspaceNewer, 9, false},
 		{"older-year", "2024/12/31", "session.jsonl", workspaceNewer, 9, false},
 	} {
 		path := workspaceTestDir(t, filepath.Join(opts.Home, tc.name))
-		data := workspaceTestCodexRecord(t, path, tc.timestamp) + "\n"
+		record := workspaceTestCodexRecord(t, path, tc.timestamp)
 		if tc.large {
-			data += strings.Repeat("{}\n", 4000)
+			record = workspaceTestJSON(t, map[string]any{
+				"type": "session_meta", "timestamp": tc.timestamp,
+				"payload": map[string]string{"cwd": path, "base_instructions": strings.Repeat("x", 40<<10)},
+			})
 		}
 		file := filepath.Join(root, tc.date, tc.file)
-		workspaceTestWrite(t, file, data)
+		workspaceTestWrite(t, file, record+"\n"+strings.Repeat("{}\n", 4000))
 		workspaceTestMtime(t, file, tc.mtime)
 	}
 	// A non-regular JSONL entry cannot consume a slot.
 	workspaceTestDir(t, filepath.Join(newestDay, "zzz.jsonl"))
-	workspaceTestLink(t, filepath.Join(newestDay, "a-mtime.jsonl"), filepath.Join(newestDay, "symlink.jsonl"))
+	workspaceTestLink(t, filepath.Join(newestDay, "rollout-2025-12-03T02-00-00-large.jsonl"), filepath.Join(newestDay, "symlink.jsonl"))
 	workspaceTestWant(t, opts,
 		workspaceTestEntry(HostCodex, filepath.Join(opts.Home, "large"), workspaceNewer),
-		workspaceTestEntry(HostCodex, filepath.Join(opts.Home, "tie-winner"), workspaceOlder))
+		workspaceTestEntry(HostCodex, filepath.Join(opts.Home, "last-included"), workspaceOlder))
 }
 
 func TestDiscoverHostWorkspacesCodexConfig(t *testing.T) {
-	for _, tc := range []struct {
-		name, prefix string
-	}{
-		{"valid", ""},
-		{"fallback", "unrelated = @unsupported-value\n"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+	for _, valid := range []bool{true, false} {
+		t.Run(fmt.Sprintf("valid=%t", valid), func(t *testing.T) {
 			opts := workspaceTestOptions(t, HostCodex)
 			profile := filepath.Join(opts.Home, ".codex")
 			active := workspaceTestDir(t, filepath.Join(opts.Home, "active\"repo"))
 			configOnly := workspaceTestDir(t, filepath.Join(opts.Home, "config # [repo]"))
 			badTime := workspaceTestDir(t, filepath.Join(opts.Home, "bad-time"))
 			later := workspaceTestDir(t, filepath.Join(opts.Home, "only-on-second-line"))
-			config := tc.prefix + fmt.Sprintf("[projects.%q]\ntrust_level = 'trusted'\n", active) +
+			config := fmt.Sprintf("[projects.%q]\ntrust_level = 'trusted'\n", active) +
 				fmt.Sprintf("  [ projects . '%s' ] # comment\n", configOnly) +
 				fmt.Sprintf("# [projects.%q]\n[other.%q]\n", later, later)
+			if !valid {
+				config = fmt.Sprintf("instructions = \"\"\"\n[projects.%q]\n\"\"\"\nunrelated = @unsupported-value\n", later) + config
+			}
 			workspaceTestWrite(t, filepath.Join(profile, "config.toml"), config)
 			day := filepath.Join(profile, "sessions", "2025", "12", "03")
 			workspaceTestWrite(t, filepath.Join(day, "active.jsonl"), workspaceTestCodexRecord(t, active, workspaceNewer))
 			workspaceTestWrite(t, filepath.Join(day, "bad-time.jsonl"), workspaceTestCodexRecord(t, badTime, 123))
 			workspaceTestWrite(t, filepath.Join(day, "ignore.jsonl"),
 				"{\"type\":\"message\"}\n"+workspaceTestCodexRecord(t, later, workspaceNewer))
-			workspaceTestWant(t, opts,
+			want := []HostWorkspace{
 				workspaceTestEntry(HostCodex, active, workspaceNewer),
 				workspaceTestEntry(HostCodex, badTime, ""),
-				workspaceTestEntry(HostCodex, configOnly, ""))
+			}
+			if valid {
+				want = append(want, workspaceTestEntry(HostCodex, configOnly, ""))
+			}
+			workspaceTestWant(t, opts, want...)
 		})
 	}
 }
@@ -351,6 +357,26 @@ func TestDiscoverHostWorkspacesTraeScansBothStoragePaths(t *testing.T) {
 	workspaceTestWant(t, opts, workspaceTestEntry(HostTraeIDE, first, ""), workspaceTestEntry(HostTraeIDE, second, ""))
 }
 
+func TestDiscoverHostWorkspacesTraeRejectedSymlinkDoesNotHideRealStorage(t *testing.T) {
+	opts := workspaceTestOptions(t, HostTraeIDE)
+	path := workspaceTestDir(t, filepath.Join(opts.Home, "workspace"))
+	real := workspaceTestStoragePath(opts.Home, "TRAE CN")
+	alias := workspaceTestStoragePath(opts.Home, "Trae CN")
+	workspaceTestWrite(t, real, workspaceTestJSON(t, map[string]any{
+		"profileAssociations": map[string]any{
+			"workspaces": map[string]string{workspaceTestURI(path): "default"},
+		},
+	}))
+	if _, err := os.Stat(alias); err == nil {
+		t.Skip("the editor directory spellings refer to a single path on this volume")
+	} else if !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	workspaceTestDir(t, filepath.Dir(alias))
+	workspaceTestLink(t, real, alias)
+	workspaceTestWant(t, opts, workspaceTestEntry(HostTraeIDE, path, ""))
+}
+
 func TestDiscoverHostWorkspacesOptionsIsolation(t *testing.T) {
 	opts := workspaceTestOptions(t)
 	processHome := t.TempDir()
@@ -413,6 +439,94 @@ func TestDiscoverHostWorkspacesOptionsIsolation(t *testing.T) {
 	}
 }
 
+func TestDiscoverHostWorkspacesForProfiles(t *testing.T) {
+	opts := workspaceTestOptions(t, HostCodex, HostClaudeCode, HostPi)
+	opts.RuntimeOverrides = map[string]HostOverride{HostCodex: {ProfileDir: filepath.Join(opts.Home, "codex-override")}}
+	extra := make(map[string][]string)
+	var want []HostWorkspace
+	for _, tc := range []struct {
+		kind, profile, session string
+	}{
+		{HostClaudeCode, ".claude", "projects/project/session.jsonl"},
+		{HostCodex, "codex-override", "sessions/2025/12/03/session.jsonl"},
+		{HostPi, ".pi/agent", "sessions/project/session.jsonl"},
+	} {
+		custom := filepath.Join(opts.Home, "profile-"+tc.kind)
+		var wantPaths []string
+		for _, profile := range []struct{ path, suffix string }{
+			{custom, "custom"}, {filepath.Join(opts.Home, tc.profile), "default"},
+		} {
+			path := workspaceTestDir(t, filepath.Join(opts.Home, tc.kind+"-"+profile.suffix))
+			record := workspaceTestJSON(t, map[string]string{"type": "session", "cwd": path, "timestamp": workspaceNewer})
+			if tc.kind == HostCodex {
+				record = workspaceTestCodexRecord(t, path, workspaceNewer)
+			}
+			workspaceTestWrite(t, filepath.Join(profile.path, tc.session), record+"\n")
+			wantPaths = append(wantPaths, path)
+			want = append(want, workspaceTestEntry(tc.kind, path, workspaceNewer))
+		}
+		alias := workspaceTestLink(t, custom, custom+"-alias")
+		extra[tc.kind] = []string{"", custom, custom + "/.", alias}
+		var scanned []string
+		scanProfileWorkspaceHistory(t.Context(), opts, tc.kind, extra[tc.kind], func(path, _ string) {
+			scanned = append(scanned, path)
+		})
+		slices.Sort(scanned)
+		if !slices.Equal(scanned, wantPaths) {
+			t.Fatalf("%s scans returned %q, want %q", tc.kind, scanned, wantPaths)
+		}
+	}
+	if got := DiscoverHostWorkspacesForProfiles(t.Context(), opts, extra); !slices.Equal(got, want) {
+		t.Fatalf("workspaces = %+v, want %+v", got, want)
+	}
+	opts.Kinds = []string{HostPi}
+	if got := DiscoverHostWorkspacesForProfiles(t.Context(), opts, extra); !slices.Equal(got, want[4:]) {
+		t.Fatalf("Pi-only workspaces = %+v, want %+v", got, want[4:])
+	}
+}
+
+func TestDiscoverHostWorkspacesCancellation(t *testing.T) {
+	opts := workspaceTestOptions(t, HostCodex, HostPi)
+	path := workspaceTestDir(t, filepath.Join(opts.Home, "workspace"))
+	root := filepath.Join(opts.Home, ".codex", "sessions")
+	for _, name := range []string{"a.jsonl", "b.jsonl"} {
+		workspaceTestWrite(t, filepath.Join(root, "2025", "12", "03", name), workspaceTestCodexRecord(t, path, workspaceNewer))
+	}
+	want := []HostWorkspace{workspaceTestEntry(HostCodex, path, workspaceNewer)}
+	if got := DiscoverHostWorkspaces(nil, opts); !slices.Equal(got, want) {
+		t.Fatalf("nil-context workspaces = %+v, want %+v", got, want)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if got := DiscoverHostWorkspaces(ctx, opts); got != nil {
+		t.Fatalf("pre-cancelled discovery returned %+v", got)
+	}
+
+	scanCtx, stopScan := context.WithCancel(t.Context())
+	defer stopScan()
+	var scanned int
+	scanCodexWorkspaceSessions(scanCtx, root, func(_, _ string) {
+		scanned++
+		stopScan()
+	})
+	if scanned != 1 {
+		t.Fatalf("read %d sessions after cancelling at the first record", scanned)
+	}
+
+	partialCtx, stopPartial := context.WithCancel(t.Context())
+	defer stopPartial()
+	opts.Environ = func(key string) string {
+		if key == "PI_CODING_AGENT_DIR" {
+			stopPartial()
+		}
+		return ""
+	}
+	if got := DiscoverHostWorkspaces(partialCtx, opts); got != nil || partialCtx.Err() == nil {
+		t.Fatalf("discovery cancelled between profiles returned %+v, context error %v", got, partialCtx.Err())
+	}
+}
+
 func TestDiscoverHostWorkspacesFilters(t *testing.T) {
 	opts := workspaceTestOptions(t, HostClaudeCode)
 	valid := workspaceTestDir(t, filepath.Join(opts.Home, "valid"))
@@ -440,6 +554,17 @@ func TestDiscoverHostWorkspacesFilters(t *testing.T) {
 		path := workspaceTestDir(t, filepath.Join(opts.Home, "scratch", segment, "workspace"))
 		paths = append(paths, path)
 	}
+	for _, segment := range []string{
+		".ssh", ".gnupg", ".aws", ".kube", ".docker", ".npm", ".cargo", ".rustup", ".nvm", ".pyenv",
+	} {
+		dir := workspaceTestDir(t, filepath.Join(opts.Home, segment, "workspace"))
+		paths = append(paths, filepath.Dir(dir), dir)
+	}
+	sshAlias := workspaceTestLink(t, filepath.Join(opts.Home, ".ssh"), filepath.Join(opts.Home, "credential-alias"))
+	paths = append(paths, sshAlias)
+	if info, err := os.Stat(filepath.Join(opts.Home, ".SSH")); err == nil && info.IsDir() {
+		paths = append(paths, filepath.Join(opts.Home, ".SSH", "workspace"))
+	}
 	scratch := filepath.Join(opts.Home, "scratch", ".cache", "workspace")
 	paths = append(paths,
 		workspaceTestLink(t, scratch, filepath.Join(opts.Home, "scratch-alias")),
@@ -448,6 +573,32 @@ func TestDiscoverHostWorkspacesFilters(t *testing.T) {
 	paths = append(paths, nearMatch)
 	workspaceTestClaudeConfig(t, opts.Home, paths...)
 	workspaceTestWant(t, opts, workspaceTestEntry(HostClaudeCode, nearMatch, ""), workspaceTestEntry(HostClaudeCode, valid, ""))
+}
+
+func TestDiscoverHostWorkspacesExcludesSystemTrees(t *testing.T) {
+	opts := workspaceTestOptions(t, HostClaudeCode)
+	allowed := workspaceTestDir(t, filepath.Join(opts.Home, "workspace"))
+	for i, path := range []string{
+		"/System", "/usr", "/bin", "/sbin", "/etc", "/Library", "/Applications", "/private/etc",
+		"/dev", "/proc", "/sys", "/opt/homebrew", "/private/var", "/private/var/log",
+	} {
+		t.Run(path, func(t *testing.T) {
+			info, err := os.Stat(path)
+			if os.IsNotExist(err) {
+				t.Skip("system tree is absent")
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			alias := workspaceTestLink(t, path, filepath.Join(opts.Home, fmt.Sprintf("system-alias-%d", i)))
+			paths := []string{allowed, path, alias}
+			variant := strings.ToUpper(path)
+			if variantInfo, err := os.Stat(variant); err == nil && os.SameFile(info, variantInfo) {
+				paths = append(paths, variant)
+			}
+			workspaceTestClaudeConfig(t, opts.Home, paths...)
+			workspaceTestWant(t, opts, workspaceTestEntry(HostClaudeCode, allowed, ""))
+		})
+	}
 }
 
 func TestDiscoverHostWorkspacesFiltersRelativeToHome(t *testing.T) {
@@ -479,15 +630,41 @@ func TestDiscoverHostWorkspacesClimbsAndRechecksRepositoryRoot(t *testing.T) {
 	ordinary := workspaceTestDir(t, filepath.Join(opts.Home, "ordinary", "deep"))
 	scratch := workspaceTestDir(t, filepath.Join(opts.Home, ".cache", "scratch"))
 	workspaceTestDir(t, filepath.Join(scratch, ".git"))
-	bridge := workspaceTestLink(t, scratch, filepath.Join(opts.Home, "bridge"))
+	bridge := workspaceTestLink(t, scratch, filepath.Join(opts.Home, "z-bridge"))
 	workspaceTestLink(t, ordinary, filepath.Join(scratch, "return"))
-	// The child resolves to an ordinary folder, but the enclosing repo resolves into .cache.
+	// The child resolves to an ordinary folder, while the logical repo resolves into .cache.
 	escape := filepath.Join(bridge, "return")
+	workspaceTestClaudeConfig(t, opts.Home, escape)
+	workspaceTestWant(t, opts, workspaceTestEntry(HostClaudeCode, escape, ""))
 	workspaceTestClaudeConfig(t, opts.Home, dirChild, childAlias, dirtyChild, ordinary, escape)
 	workspaceTestWant(t, opts,
 		workspaceTestEntry(HostClaudeCode, dirRepo, ""),
 		workspaceTestEntry(HostClaudeCode, fileRepo, ""),
 		workspaceTestEntry(HostClaudeCode, ordinary, ""))
+}
+
+func TestDiscoverHostWorkspacesUsesPhysicalRepositoryForSubdirSymlinks(t *testing.T) {
+	opts := workspaceTestOptions(t, HostClaudeCode)
+	home, err := filepath.EvalSymlinks(opts.Home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts.Home = home
+	repoA := filepath.Join(opts.Home, "RepoA")
+	repoB := filepath.Join(opts.Home, "RepoB")
+	workspaceTestDir(t, filepath.Join(repoA, ".git"))
+	workspaceTestDir(t, filepath.Join(repoB, ".git"))
+	packageDir := workspaceTestDir(t, filepath.Join(repoB, "pkg"))
+	plain := workspaceTestDir(t, filepath.Join(opts.Home, "outside-plain-dir"))
+	depLink := workspaceTestLink(t, packageDir, filepath.Join(repoA, "dep"))
+	plainLink := workspaceTestLink(t, plain, filepath.Join(repoA, "plain-link"))
+	workspaceTestClaudeConfig(t, opts.Home, depLink, plainLink)
+	workspaceTestWant(t, opts,
+		workspaceTestEntry(HostClaudeCode, plainLink, ""),
+		workspaceTestEntry(HostClaudeCode, repoB, ""))
+	alias := workspaceTestLink(t, repoB, filepath.Join(opts.Home, "repo-alias"))
+	workspaceTestClaudeConfig(t, opts.Home, filepath.Join(alias, "pkg"))
+	workspaceTestWant(t, opts, workspaceTestEntry(HostClaudeCode, alias, ""))
 }
 
 func TestDiscoverHostWorkspacesDeduplicatesCanonicalPaths(t *testing.T) {
@@ -519,6 +696,30 @@ func TestDiscoverHostWorkspacesDeduplicatesCanonicalPaths(t *testing.T) {
 	})
 }
 
+func TestDiscoverHostWorkspacesDeduplicatesCaseVariantsByIdentity(t *testing.T) {
+	opts := workspaceTestOptions(t, HostCodex)
+	upper := workspaceTestDir(t, filepath.Join(opts.Home, "Work", "Repo"))
+	lower := filepath.Join(opts.Home, "work", "repo")
+	upperInfo, err := os.Stat(upper)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lowerInfo, err := os.Stat(lower)
+	if os.IsNotExist(err) {
+		workspaceTestDir(t, lower)
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	day := filepath.Join(opts.Home, ".codex", "sessions", "2025", "12", "03")
+	workspaceTestWrite(t, filepath.Join(day, "older.jsonl"), workspaceTestCodexRecord(t, upper, workspaceOlder))
+	workspaceTestWrite(t, filepath.Join(day, "newer.jsonl"), workspaceTestCodexRecord(t, lower, workspaceNewer))
+	want := []HostWorkspace{workspaceTestEntry(HostCodex, lower, workspaceNewer)}
+	if lowerInfo == nil || !os.SameFile(upperInfo, lowerInfo) {
+		want = append(want, workspaceTestEntry(HostCodex, upper, workspaceOlder))
+	}
+	workspaceTestWant(t, opts, want...)
+}
+
 func TestDiscoverHostWorkspacesSortsBeforeCapping(t *testing.T) {
 	opts := workspaceTestOptions(t, HostClaudeCode, HostCodex)
 	day := filepath.Join(opts.Home, ".codex", "sessions", "2025", "12", "03")
@@ -536,9 +737,7 @@ func TestDiscoverHostWorkspacesSortsBeforeCapping(t *testing.T) {
 	for i := range 32 {
 		path := workspaceTestDir(t, filepath.Join(opts.Home, fmt.Sprintf("empty-%02d", i)))
 		paths = append(paths, path)
-		if i < 27 {
-			want = append(want, workspaceTestEntry(HostClaudeCode, path, ""))
-		}
+		want = append(want, workspaceTestEntry(HostClaudeCode, path, ""))
 	}
 	workspaceTestClaudeConfig(t, opts.Home, paths...)
 	workspaceTestWant(t, opts, want...)

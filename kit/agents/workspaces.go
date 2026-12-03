@@ -3,13 +3,16 @@ package agents
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/json"
 	"io"
+	"iter"
 	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -23,7 +26,18 @@ type HostWorkspace struct {
 }
 
 // DiscoverHostWorkspaces returns recent workspace directories from local host history.
-func DiscoverHostWorkspaces(opts DiscoveryOptions) []HostWorkspace {
+func DiscoverHostWorkspaces(ctx context.Context, opts DiscoveryOptions) []HostWorkspace {
+	return DiscoverHostWorkspacesForProfiles(ctx, opts, nil)
+}
+
+// DiscoverHostWorkspacesForProfiles includes additional profile directories for the selected hosts.
+func DiscoverHostWorkspacesForProfiles(ctx context.Context, opts DiscoveryOptions, extraProfiles map[string][]string) []HostWorkspace {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
 	opts = normalizeDiscovery(opts)
 	kinds := AllowedKinds()
 	if len(opts.Kinds) > 0 {
@@ -33,9 +47,8 @@ func DiscoverHostWorkspaces(opts DiscoveryOptions) []HostWorkspace {
 	filter := newWorkspacePathFilter(opts.Home)
 	workspaces := make(map[string]HostWorkspace)
 	for _, kind := range kinds {
-		profile := func() string {
-			spec, _ := HostSpecification(kind)
-			return profileDir(spec, opts)
+		if ctx.Err() != nil {
+			return nil
 		}
 		add := func(path, lastSeenAt string) {
 			path, canonical, ok := filter.workspace(path)
@@ -51,29 +64,119 @@ func DiscoverHostWorkspaces(opts DiscoveryOptions) []HostWorkspace {
 			}
 		}
 		switch kind {
-		case HostCodex:
-			if dir := profile(); dir != "" {
-				scanCodexWorkspaceHistory(dir, add)
-			}
-		case HostClaudeCode:
-			scanClaudeWorkspaceHistory(opts.Home, profile(), add)
+		case HostCodex, HostClaudeCode, HostPi:
+			scanProfileWorkspaceHistory(ctx, opts, kind, extraProfiles[kind], add)
 		case HostTraeIDE, HostCursor:
 			if opts.Home != "" {
-				scanEditorWorkspaceHistory(opts.Home, kind, add)
-			}
-		case HostPi:
-			if dir := profile(); dir != "" {
-				scanRecentWorkspaceSessions(filepath.Join(dir, "sessions"), readPiWorkspaceSession, add)
+				scanEditorWorkspaceHistory(ctx, opts.Home, kind, add)
 			}
 		}
 	}
 
-	var result []HostWorkspace
+	var sorted []HostWorkspace
 	for _, workspace := range workspaces {
-		result = append(result, workspace)
+		if ctx.Err() != nil {
+			return nil
+		}
+		sorted = append(sorted, workspace)
 	}
-	slices.SortFunc(result, compareHostWorkspaces)
-	return result[:min(len(result), 30)]
+	slices.SortFunc(sorted, compareHostWorkspaces)
+	var identities FileIdentitySet
+	result := sorted[:0]
+	for _, workspace := range sorted {
+		if ctx.Err() != nil {
+			return nil
+		}
+		info, err := os.Stat(workspace.Path)
+		if err == nil && info.IsDir() && identities.Add(info) {
+			result = append(result, workspace)
+		}
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
+	return result
+}
+
+func scanProfileWorkspaceHistory(ctx context.Context, opts DiscoveryOptions, kind string, extraProfiles []string, add func(string, string)) {
+	if kind == HostClaudeCode {
+		scanClaudeWorkspaceConfig(ctx, opts.Home, add)
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	spec, _ := HostSpecification(kind)
+	profiles := append([]string{profileDir(spec, opts)}, extraProfiles...)
+	seen := make(map[string]struct{}, len(profiles))
+	var identities FileIdentitySet
+	for _, profile := range profiles {
+		if ctx.Err() != nil {
+			return
+		}
+		if profile == "" {
+			continue
+		}
+		profile = filepath.Clean(profile)
+		if _, dup := seen[profile]; dup {
+			continue
+		}
+		seen[profile] = struct{}{}
+		resolved, err := filepath.EvalSymlinks(profile)
+		if err != nil {
+			continue
+		}
+		info, err := os.Stat(resolved)
+		if err != nil || !info.IsDir() || !identities.Add(info) {
+			continue
+		}
+		switch kind {
+		case HostCodex:
+			scanCodexWorkspaceHistory(ctx, resolved, add)
+		case HostClaudeCode:
+			scanRecentWorkspaceSessions(ctx, filepath.Join(resolved, "projects"), readClaudeWorkspaceSession, add)
+		case HostPi:
+			scanRecentWorkspaceSessions(ctx, filepath.Join(resolved, "sessions"), readPiWorkspaceSession, add)
+		}
+	}
+}
+
+// FileIdentitySet tracks filesystem objects across different path spellings.
+// Its zero value is ready to use.
+type FileIdentitySet struct {
+	unix  map[[2]uint64]struct{}
+	other []os.FileInfo
+}
+
+func unixFileIdentity(info os.FileInfo) ([2]uint64, bool) {
+	if stat, ok := info.Sys().(*syscall.Stat_t); ok {
+		return [2]uint64{uint64(stat.Dev), uint64(stat.Ino)}, true
+	}
+	return [2]uint64{}, false
+}
+
+// Contains reports whether the set already contains the file's identity.
+func (s *FileIdentitySet) Contains(info os.FileInfo) bool {
+	if id, ok := unixFileIdentity(info); ok {
+		_, found := s.unix[id]
+		return found
+	}
+	return slices.ContainsFunc(s.other, func(old os.FileInfo) bool { return os.SameFile(old, info) })
+}
+
+// Add records the file's identity and reports whether it was new.
+func (s *FileIdentitySet) Add(info os.FileInfo) bool {
+	if s.Contains(info) {
+		return false
+	}
+	if id, ok := unixFileIdentity(info); ok {
+		if s.unix == nil {
+			s.unix = make(map[[2]uint64]struct{})
+		}
+		s.unix[id] = struct{}{}
+	} else {
+		s.other = append(s.other, info)
+	}
+	return true
 }
 
 func compareHostWorkspaces(a, b HostWorkspace) int {
@@ -115,50 +218,52 @@ func readFilePrefix(path string, maxBytes int64) ([]byte, error) {
 	return io.ReadAll(io.LimitReader(file, maxBytes))
 }
 
-func scanCodexWorkspaceHistory(profile string, add func(string, string)) {
-	scanCodexWorkspaceSessions(filepath.Join(profile, "sessions"), add)
+func scanCodexWorkspaceHistory(ctx context.Context, profile string, add func(string, string)) {
+	scanCodexWorkspaceSessions(ctx, filepath.Join(profile, "sessions"), add)
+	if ctx.Err() != nil {
+		return
+	}
 	raw, err := SafeReadFile(filepath.Join(profile, "config.toml"), 512<<10)
 	if err != nil {
 		return
 	}
-	if config, err := ParseTOML(raw); err == nil {
-		projects, _ := config["projects"].(map[string]any)
-		for path := range projects {
-			add(path, "")
-		}
+	config, err := ParseTOML(raw)
+	if err != nil {
 		return
 	}
-
-	for line := range strings.SplitSeq(string(raw), "\n") {
-		p := tomlParser{s: line}
-		p.space(false)
-		if !p.take('[') {
-			continue
+	projects, _ := config["projects"].(map[string]any)
+	for path := range projects {
+		if ctx.Err() != nil {
+			return
 		}
-		keys, err := p.key()
-		if err != nil || len(keys) != 2 || keys[0] != "projects" || !p.take(']') {
-			continue
-		}
-		p.space(false)
-		if p.i == len(p.s) || p.at() == '#' {
-			add(keys[1], "")
-		}
+		add(path, "")
 	}
 }
 
-func scanCodexWorkspaceSessions(root string, add func(string, string)) {
+func scanCodexWorkspaceSessions(ctx context.Context, root string, add func(string, string)) {
 	remaining := 60
-	for _, year := range workspaceDateDirs(root, 4) {
+	for _, year := range workspaceDateDirs(ctx, root, 4) {
 		yearDir := filepath.Join(root, year)
-		for _, month := range workspaceDateDirs(yearDir, 2) {
+		for _, month := range workspaceDateDirs(ctx, yearDir, 2) {
 			monthDir := filepath.Join(yearDir, month)
-			for _, day := range workspaceDateDirs(monthDir, 2) {
+			for _, day := range workspaceDateDirs(ctx, monthDir, 2) {
+				if ctx.Err() != nil {
+					return
+				}
 				if _, err := time.Parse("2006/01/02", year+"/"+month+"/"+day); err != nil {
 					continue
 				}
 				dayDir := filepath.Join(monthDir, day)
-				files := workspaceHistoryEntries(dayDir, false)
-				for _, file := range files[:min(len(files), remaining)] {
+				files, _ := os.ReadDir(dayDir)
+				// Codex rollout filenames start with their timestamp.
+				for i := len(files) - 1; i >= 0; i-- {
+					if ctx.Err() != nil {
+						return
+					}
+					file := files[i]
+					if !file.Type().IsRegular() || filepath.Ext(file.Name()) != ".jsonl" {
+						continue
+					}
 					var record struct {
 						Type      string          `json:"type"`
 						Timestamp json.RawMessage `json:"timestamp"`
@@ -166,79 +271,140 @@ func scanCodexWorkspaceSessions(root string, add func(string, string)) {
 							CWD string `json:"cwd"`
 						} `json:"payload"`
 					}
-					if readWorkspaceFirstRecord(filepath.Join(dayDir, file.Name()), &record) && record.Type == "session_meta" && record.Payload.CWD != "" {
+					read, parsed := readWorkspaceFirstRecord(filepath.Join(dayDir, file.Name()), &record)
+					if !read {
+						continue
+					}
+					if parsed && record.Type == "session_meta" && record.Payload.CWD != "" {
 						add(record.Payload.CWD, workspaceTimestamp(record.Timestamp))
 					}
 					remaining--
-				}
-				if remaining == 0 {
-					return
+					if remaining == 0 {
+						return
+					}
 				}
 			}
 		}
 	}
 }
 
-func workspaceDateDirs(dir string, digits int) []string {
+func workspaceDateDirs(ctx context.Context, dir string, digits int) []string {
+	if ctx.Err() != nil {
+		return nil
+	}
 	entries, _ := os.ReadDir(dir)
 	var names []string
-	for _, entry := range entries {
+	for i := len(entries) - 1; i >= 0; i-- {
+		if ctx.Err() != nil {
+			return nil
+		}
+		entry := entries[i]
 		name := entry.Name()
 		if entry.IsDir() && len(name) == digits && strings.Trim(name, "0123456789") == "" {
 			names = append(names, name)
 		}
 	}
-	slices.Reverse(names) // os.ReadDir returns entries in name order.
 	return names
 }
 
-func workspaceHistoryEntries(dir string, directories bool) []os.FileInfo {
-	entries, _ := os.ReadDir(dir)
-	var result []os.FileInfo
-	for _, entry := range entries {
-		if directories != entry.IsDir() || !directories && filepath.Ext(entry.Name()) != ".jsonl" {
+// Read directory entries in batches without sorting or retaining the full directory.
+func workspaceHistoryDirEntries(ctx context.Context, path string) iter.Seq[os.DirEntry] {
+	return func(yield func(os.DirEntry) bool) {
+		if ctx.Err() != nil {
+			return
+		}
+		dir, err := os.OpenFile(path, os.O_RDONLY|syscall.O_DIRECTORY, 0)
+		if err != nil {
+			return
+		}
+		defer dir.Close()
+		for ctx.Err() == nil {
+			entries, err := dir.ReadDir(128)
+			for _, entry := range entries {
+				if ctx.Err() != nil || !yield(entry) {
+					return
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}
+}
+
+func compareWorkspaceHistoryMtime(a, b os.FileInfo) int {
+	if order := b.ModTime().Compare(a.ModTime()); order != 0 {
+		return order
+	}
+	return cmp.Compare(b.Name(), a.Name())
+}
+
+func recentWorkspaceSessionDirs(ctx context.Context, root string) []os.FileInfo {
+	const limit = 40
+	dirs := make([]os.FileInfo, 0, limit)
+	for entry := range workspaceHistoryDirEntries(ctx, root) {
+		if !entry.IsDir() {
 			continue
 		}
 		info, err := entry.Info()
-		if err == nil && (info.IsDir() || info.Mode().IsRegular()) {
-			result = append(result, info)
+		if err != nil || !info.IsDir() {
+			continue
+		}
+		index, _ := slices.BinarySearchFunc(dirs, info, compareWorkspaceHistoryMtime)
+		if index < limit {
+			if len(dirs) == limit {
+				dirs = dirs[:limit-1]
+			}
+			dirs = slices.Insert(dirs, index, info)
 		}
 	}
-	slices.SortFunc(result, func(a, b os.FileInfo) int {
-		if order := b.ModTime().Compare(a.ModTime()); order != 0 {
-			return order
-		}
-		return cmp.Compare(b.Name(), a.Name())
-	})
-	return result
+	return dirs
 }
 
-func scanRecentWorkspaceSessions(root string, readSession func(string) (string, string), add func(string, string)) {
-	dirs := workspaceHistoryEntries(root, true)
-	for _, dir := range dirs[:min(len(dirs), 40)] {
+func newestWorkspaceSession(ctx context.Context, path string) os.FileInfo {
+	var newest os.FileInfo
+	for entry := range workspaceHistoryDirEntries(ctx, path) {
+		if !entry.Type().IsRegular() || filepath.Ext(entry.Name()) != ".jsonl" {
+			continue
+		}
+		info, err := entry.Info()
+		if err == nil && info.Mode().IsRegular() && (newest == nil || compareWorkspaceHistoryMtime(info, newest) < 0) {
+			newest = info
+		}
+	}
+	return newest
+}
+
+func scanRecentWorkspaceSessions(ctx context.Context, root string, readSession func(string) (string, string), add func(string, string)) {
+	for _, dir := range recentWorkspaceSessionDirs(ctx, root) {
 		path := filepath.Join(root, dir.Name())
-		files := workspaceHistoryEntries(path, false)
-		if len(files) > 0 {
-			cwd, timestamp := readSession(filepath.Join(path, files[0].Name()))
+		file := newestWorkspaceSession(ctx, path)
+		if ctx.Err() != nil {
+			return
+		}
+		if file != nil {
+			cwd, timestamp := readSession(filepath.Join(path, file.Name()))
 			add(cwd, timestamp)
 		}
 	}
 }
 
-func scanClaudeWorkspaceHistory(home, profile string, add func(string, string)) {
-	if home != "" {
-		var config struct {
-			Projects map[string]json.RawMessage `json:"projects"`
-		}
-		raw, err := SafeReadFile(filepath.Join(home, ".claude.json"), 2<<20)
-		if err == nil && json.Unmarshal(raw, &config) == nil {
-			for path := range config.Projects {
-				add(path, "")
-			}
-		}
+func scanClaudeWorkspaceConfig(ctx context.Context, home string, add func(string, string)) {
+	if home == "" || ctx.Err() != nil {
+		return
 	}
-	if profile != "" {
-		scanRecentWorkspaceSessions(filepath.Join(profile, "projects"), readClaudeWorkspaceSession, add)
+	var config struct {
+		Projects map[string]json.RawMessage `json:"projects"`
+	}
+	raw, err := SafeReadFile(filepath.Join(home, ".claude.json"), 2<<20)
+	if err != nil || json.Unmarshal(raw, &config) != nil {
+		return
+	}
+	for path := range config.Projects {
+		if ctx.Err() != nil {
+			return
+		}
+		add(path, "")
 	}
 }
 
@@ -276,38 +442,41 @@ func readPiWorkspaceSession(path string) (string, string) {
 		CWD       string          `json:"cwd"`
 		Timestamp json.RawMessage `json:"timestamp"`
 	}
-	if !readWorkspaceFirstRecord(path, &record) || record.Type != "session" || record.CWD == "" {
+	if _, parsed := readWorkspaceFirstRecord(path, &record); !parsed || record.Type != "session" || record.CWD == "" {
 		return "", ""
 	}
 	return record.CWD, workspaceTimestamp(record.Timestamp)
 }
 
-func readWorkspaceFirstRecord(path string, record any) bool {
-	raw, err := readFilePrefix(path, 8<<10)
+func readWorkspaceFirstRecord(path string, record any) (read, parsed bool) {
+	raw, err := readFilePrefix(path, 128<<10)
 	if err != nil {
-		return false
+		return false, false
 	}
 	line, _, _ := bytes.Cut(raw, []byte("\n"))
-	return json.Unmarshal(line, record) == nil
+	return true, json.Unmarshal(line, record) == nil
 }
 
-func scanEditorWorkspaceHistory(home, kind string, add func(string, string)) {
+func scanEditorWorkspaceHistory(ctx context.Context, home, kind string, add func(string, string)) {
 	names := []string{"Cursor"}
 	if kind == HostTraeIDE {
 		names = []string{"Trae CN", "TRAE CN"}
 	}
 	var previous os.FileInfo
 	for _, name := range names {
+		if ctx.Err() != nil {
+			return
+		}
 		path := filepath.Join(home, "Library", "Application Support", name, "User", "globalStorage", "storage.json")
 		info, err := os.Stat(path)
 		if err != nil || previous != nil && os.SameFile(previous, info) {
 			continue
 		}
-		previous = info
 		raw, err := SafeReadFile(path, 4<<20)
 		if err != nil {
 			continue
 		}
+		previous = info
 		var state struct {
 			BackupWorkspaces struct {
 				Folders []struct {
@@ -330,13 +499,22 @@ func scanEditorWorkspaceHistory(home, kind string, add func(string, string)) {
 			continue
 		}
 		for _, folder := range state.BackupWorkspaces.Folders {
+			if ctx.Err() != nil {
+				return
+			}
 			add(workspaceURIPath(folder.FolderURI), "")
 		}
 		add(workspaceURIPath(state.WindowsState.LastActiveWindow.Folder), "")
 		for _, window := range state.WindowsState.OpenedWindows {
+			if ctx.Err() != nil {
+				return
+			}
 			add(workspaceURIPath(window.Folder), "")
 		}
 		for uri := range state.ProfileAssociations.Workspaces {
+			if ctx.Err() != nil {
+				return
+			}
 			add(workspaceURIPath(uri), "")
 		}
 	}
@@ -388,7 +566,22 @@ func workspaceRelativePath(root, path string) (string, bool) {
 		return "", true
 	}
 	separator := string(filepath.Separator)
-	return strings.CutPrefix(path, strings.TrimSuffix(root, separator)+separator)
+	prefix := strings.TrimSuffix(root, separator)
+	if relative, ok := strings.CutPrefix(path, prefix+separator); ok {
+		return relative, true
+	}
+	// On a case-insensitive volume the caller can spell any ancestor differently.
+	if len(path) < len(prefix) || !strings.EqualFold(prefix, path[:len(prefix)]) {
+		return "", false
+	}
+	remainder := path[len(prefix):]
+	if remainder != "" && !strings.HasPrefix(remainder, separator) {
+		return "", false
+	}
+	if !sameWorkspaceDirectory(root, path[:len(prefix)]) {
+		return "", false
+	}
+	return strings.TrimPrefix(remainder, separator), true
 }
 
 func workspaceUnderAny(path string, roots []string) bool {
@@ -410,16 +603,29 @@ func (filter workspacePathFilter) workspace(raw string) (path, canonical string,
 	if !ok {
 		return "", "", false
 	}
-	root := filter.repoRoot(path)
-	if root == "" && canonical != path {
-		// A symlink to a repo subdirectory can hide its enclosing .git marker.
-		root = filter.repoRoot(canonical)
+	canonicalRoot := filter.repoRoot(canonical)
+	if canonicalRoot == "" {
+		return path, canonical, true
 	}
-	if root != "" && root != path {
-		path = root
-		canonical, ok = filter.allowedDirectory(path)
+	if path != canonical {
+		logicalRoot := filter.repoRoot(path)
+		if logicalRoot != "" {
+			if resolved, allowed := filter.allowedDirectory(logicalRoot); allowed && sameWorkspaceDirectory(resolved, canonicalRoot) {
+				return logicalRoot, resolved, true
+			}
+		}
 	}
-	return path, canonical, ok
+	canonical, ok = filter.allowedDirectory(canonicalRoot)
+	return canonicalRoot, canonical, ok
+}
+
+func sameWorkspaceDirectory(a, b string) bool {
+	if a == b {
+		return true
+	}
+	first, firstErr := os.Stat(a)
+	second, secondErr := os.Stat(b)
+	return firstErr == nil && secondErr == nil && os.SameFile(first, second)
 }
 
 func (filter workspacePathFilter) allowedDirectory(path string) (string, bool) {
@@ -438,29 +644,47 @@ func (filter workspacePathFilter) allowedDirectory(path string) (string, bool) {
 }
 
 func (filter workspacePathFilter) excluded(path string) bool {
-	if path == string(filepath.Separator) || slices.Contains(filter.home, path) {
+	if path == string(filepath.Separator) {
 		return true
 	}
 	relative := path
+	parent := string(filepath.Separator)
 	for _, home := range filter.home {
 		if child, underHome := workspaceRelativePath(home, path); underHome {
+			if child == "" || workspaceUnderAny(path, []string{
+				filepath.Join(home, "Library"), filepath.Join(home, "Documents", "Codex"), filepath.Join(home, "Documents", "ChatGPT"),
+			}) {
+				return true
+			}
 			relative = child
+			parent = home
 			break
 		}
 	}
-	if relative != path {
-		for _, dir := range []string{"Library", filepath.Join("Documents", "Codex"), filepath.Join("Documents", "ChatGPT")} {
-			if _, underDir := workspaceRelativePath(dir, relative); underDir {
+	if workspaceUnderAny(path, []string{
+		"/System", "/usr", "/bin", "/sbin", "/etc", "/Library", "/Applications", "/private/etc",
+		"/dev", "/proc", "/sys", "/opt/homebrew",
+	}) {
+		return true
+	}
+	if _, underPrivateVar := workspaceRelativePath("/private/var", path); underPrivateVar && !(filter.homeInTemp && relative != path) {
+		return true
+	}
+	for _, segment := range splitPath(relative) {
+		dir := filepath.Join(parent, segment)
+		blocked := strings.ToLower(segment)
+		switch blocked {
+		case ".local", ".cache", ".trash", ".memlane", ".codex", ".claude", ".trae", ".trae-cn",
+			".pi", ".gemini", ".cursor", ".opencode", "node_modules", ".worktrees", "worktrees",
+			".ssh", ".gnupg", ".aws", ".kube", ".docker", ".npm", ".cargo", ".rustup", ".nvm", ".pyenv":
+			if blocked == ".trash" {
+				blocked = ".Trash"
+			}
+			if segment == blocked || sameWorkspaceDirectory(dir, filepath.Join(parent, blocked)) {
 				return true
 			}
 		}
-	}
-	for _, segment := range splitPath(relative) {
-		switch segment {
-		case ".local", ".cache", ".Trash", ".memlane", ".codex", ".claude", ".trae", ".trae-cn",
-			".pi", ".gemini", ".cursor", ".opencode", "node_modules", ".worktrees", "worktrees":
-			return true
-		}
+		parent = dir
 	}
 	return false
 }
@@ -468,7 +692,9 @@ func (filter workspacePathFilter) excluded(path string) bool {
 func (filter workspacePathFilter) repoRoot(path string) string {
 	for {
 		parent := filepath.Dir(path)
-		if parent == path || slices.Contains(filter.home, path) {
+		if parent == path || slices.ContainsFunc(filter.home, func(home string) bool {
+			return strings.EqualFold(home, path) && sameWorkspaceDirectory(home, path)
+		}) {
 			return ""
 		}
 		if _, err := os.Lstat(filepath.Join(path, ".git")); err == nil {

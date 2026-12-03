@@ -141,6 +141,42 @@ func TestInspectPiExtensionWithExpected(t *testing.T) {
 	}
 }
 
+func TestInspectPiExtensionRequiresStrictBinding(t *testing.T) {
+	profile := t.TempDir()
+	const gateway = "http://localhost:18174"
+	key := filepath.Join(profile, "agent.key")
+	writeConfig(t, key, "test-key")
+	if _, err := InstallHostConfig(InstallOptions{
+		Host: HostPi, ProfileDir: profile, GatewayURL: gateway, KeyFile: key, Apply: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	bindingPath := filepath.Join(piExtensionDir(profile), "host-binding.json")
+	valid := fmt.Sprintf(`{"managed_by":"memlane","gateway_url":%q,"token_file":%q}`, gateway, key)
+	commented := "{/* managed binding */" + valid[1:]
+	for _, tc := range []struct {
+		name, binding    string
+		repair, mismatch bool
+	}{
+		{name: "commented", binding: commented, repair: true},
+		{name: "commented and stale", binding: strings.Replace(commented, gateway, "http://localhost:18175", 1), repair: true, mismatch: true},
+		{name: "trailing comma", binding: strings.TrimSuffix(valid, "}") + ",}", repair: true},
+		{name: "leading zero port", binding: strings.Replace(valid, gateway, "http://localhost:018174", 1), repair: true, mismatch: true},
+		{name: "commented third-party binding", binding: strings.Replace(commented, `"memlane"`, `"other"`, 1)},
+		{name: "array", binding: "[" + valid + "]"},
+		{name: "null", binding: "null"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writeConfig(t, bindingPath, tc.binding)
+			path, installed, repair, mismatch := InspectPiExtensionWithExpected(profile, gateway, key)
+			if path != bindingPath || installed || repair != tc.repair || mismatch != tc.mismatch {
+				t.Fatalf("binding=%q installed=%t repair=%t mismatch=%t, want path %q, uninstalled, repair=%t mismatch=%t",
+					path, installed, repair, mismatch, bindingPath, tc.repair, tc.mismatch)
+			}
+		})
+	}
+}
+
 func TestInspectPiExtensionWithExpectedKeepsOfficialLegacyBundleInstalled(t *testing.T) {
 	opts, _ := seedPreviousPiBundle(t)
 	binding, installed, repair, mismatch := InspectPiExtensionWithExpected(opts.ProfileDir, "http://localhost:18791", "")

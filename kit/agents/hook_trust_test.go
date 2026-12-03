@@ -740,6 +740,60 @@ func TestManagedHookCommandBinding(t *testing.T) {
 	}
 }
 
+func TestInspectManagedHookBinding(t *testing.T) {
+	const prefix = "/bin/memlane hook codex Stop"
+	const gateway = "http://localhost:18174"
+	const key = "/library/agent.key"
+	ctx := HookCommandContext{HostKind: HostCodex, Event: "Stop", BinaryPath: "/opt/custom-memlane"}
+	static := HookBindingInspection{Managed: true, Static: true, GatewayURL: gateway, KeyFile: key}
+	dynamic := HookBindingInspection{Managed: true}
+	for _, tc := range []struct {
+		name, command string
+		marked        bool
+		want          HookBindingInspection
+	}{
+		{name: "equals", command: prefix + " --gateway-url=" + gateway + " --key-file=" + key, want: static},
+		{name: "single dash", command: prefix + " -gateway-url " + gateway + " -key-file=" + key, want: static},
+		{name: "swapped standalone", command: "/bin/memlane-hook codex Stop -key-file " + key + " -gateway-url=" + gateway, want: static},
+		{name: "configured binary", command: "/opt/custom-memlane hook codex Stop --key-file " + key + " --gateway-url " + gateway, want: static},
+		{name: "missing both", command: prefix, want: dynamic},
+		{name: "missing key", command: prefix + " --gateway-url " + gateway, want: dynamic},
+		{name: "duplicate gateway", command: prefix + " -gateway-url=" + gateway + " --key-file=" + key + " --gateway-url=" + gateway, want: dynamic},
+		{name: "duplicate key", command: prefix + " --key-file " + key + " --gateway-url " + gateway + " -key-file " + key, want: dynamic},
+		{name: "unknown flag", command: prefix + " --gateway-url=" + gateway + " --key-file=" + key + " --other", want: dynamic},
+		{name: "trailing argument", command: prefix + " --gateway-url=" + gateway + " --key-file=" + key + " other", want: dynamic},
+		{name: "remote gateway", command: prefix + " --gateway-url http://example.net:18174 --key-file " + key, want: dynamic},
+		{name: "relative key", command: prefix + " --gateway-url " + gateway + " --key-file agent.key", want: dynamic},
+		{name: "shell expansion", command: `'/opt/old app/Memlane' hook codex Stop --gateway-url="$OLD_URL" --key-file "$OLD_KEY"`, want: dynamic},
+		{name: "shell operator", command: prefix + "&& true", want: dynamic},
+		{name: "marked shell wrapper", command: `exec "$MEMLANE" hook codex Stop`, marked: true, want: dynamic},
+		{name: "literal unrelated binary", command: "/opt/unrelated hook codex Stop --gateway-url=" + gateway + " --key-file=" + key, marked: true},
+		{name: "unmarked shell wrapper", command: `exec "$MEMLANE" hook codex Stop`},
+		{name: "wrong event", command: "/bin/memlane hook codex SessionStart --gateway-url=$OLD_URL"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entry := map[string]any{"type": "command", "command": tc.command}
+			if tc.marked {
+				entry["_memlane_managed"] = "memlane-hook"
+			}
+			if got := InspectManagedHookBinding(entry, ctx); got != tc.want {
+				t.Errorf("inspection = %+v, want %+v", got, tc.want)
+			}
+			if got := ClassifyHookEntry(entry, ctx); got != HookCommandOther {
+				t.Errorf("diagnostic case acquired rewrite ownership: %v", got)
+			}
+		})
+	}
+	for _, entry := range []map[string]any{
+		{"type": "prompt", "command": prefix, "_memlane_managed": "memlane-hook"},
+		{"type": "command", "command": []string{prefix}, "_memlane_managed": "memlane-hook"},
+	} {
+		if got := InspectManagedHookBinding(entry, ctx); got != (HookBindingInspection{}) {
+			t.Errorf("non-command entry inspection = %+v", got)
+		}
+	}
+}
+
 func TestSameLoopbackGatewayURL(t *testing.T) {
 	const gateway = "http://localhost:18174"
 	for _, tc := range []struct {
@@ -748,7 +802,8 @@ func TestSameLoopbackGatewayURL(t *testing.T) {
 	}{
 		{"host alias", "http://127.0.0.1:18174", gateway, true},
 		{"trailing slash", "http://127.0.0.1:18174/", gateway, true},
-		{"numeric port", gateway, "http://127.0.0.1:018174/", true},
+		{"leading zero in expected port", gateway, "http://127.0.0.1:018174/", false},
+		{"leading zero in actual port", "http://localhost:018174", gateway, false},
 		{"different port", "http://localhost:18175", gateway, false},
 		{"missing port", "http://localhost", gateway, false},
 		{"out of range port", "http://localhost:65536", gateway, false},
@@ -774,6 +829,21 @@ func TestSameHookKeyFile(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	insecure := filepath.Join(dir, "insecure.key")
+	empty := filepath.Join(dir, "empty.key")
+	oversized := filepath.Join(dir, "oversized.key")
+	if err := os.WriteFile(insecure, []byte("test-key"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(insecure, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(empty, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(oversized, []byte(strings.Repeat("x", 4097)), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	missing := filepath.Join(dir, "missing.key")
 	keyLink := filepath.Join(dir, "linked.key")
 	dirLink := filepath.Join(t.TempDir(), "linked-dir")
@@ -796,11 +866,14 @@ func TestSameHookKeyFile(t *testing.T) {
 		want                   bool
 	}{
 		{"regular file", key, key, true},
-		{"actual symlink", keyLink, key, true},
+		{"actual leaf symlink", keyLink, key, false},
 		{"expected symlink", key, keyLink, true},
 		{"symlink parent", filepath.Join(dirLink, filepath.Base(key)), key, true},
 		{"hard link", hardLink, key, true},
 		{"different file with same contents", otherKey, key, false},
+		{"insecure mode", insecure, insecure, false},
+		{"empty key", empty, empty, false},
+		{"oversized key", oversized, oversized, false},
 		{"missing actual", missing, missing, false},
 		{"missing expected", key, missing, false},
 		{"dangling symlink", dangling, key, false},

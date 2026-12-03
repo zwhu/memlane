@@ -30,6 +30,7 @@ const hookWord = `(?:[-a-zA-Z0-9_./:@%+=,]+|'[^']*'|"[^"$` + "`" + `\\]*")+`
 
 var literalHookCommand = regexp.MustCompile(`^` + hookWord + `(?:[ \t]+` + hookWord + `)*$`)
 var literalHookPart = regexp.MustCompile(`[-a-zA-Z0-9_./:@%+=,]+|'[^']*'|"[^"$` + "`" + `\\]*"|[ \t]+`)
+var literalHookInvocation = regexp.MustCompile(`^(` + hookWord + `(?:[ \t]+` + hookWord + `){2,3})(?:[ \t;&|<>()\r\n]|$)`)
 var legacyIDEScript = regexp.MustCompile(`/managed-marketplaces/trae_ide-[a-f0-9]{24}/[a-f0-9]{20}/plugins/cognee/scripts/trae_ide_hook\.py$`)
 var pythonExecutable = regexp.MustCompile(`^python(?:3(?:\.[0-9]+)?)?$`)
 var legacyHookNames = []string{"memlane-cognee", "memlane_cognee", "memlane-memory"}
@@ -70,7 +71,7 @@ func ValidLoopbackHTTPURL(raw string) bool {
 		return false
 	}
 	n, err := strconv.ParseUint(port, 10, 16)
-	return err == nil && n != 0
+	return err == nil && n != 0 && strconv.FormatUint(n, 10) == port
 }
 
 // SameLoopbackGatewayURL reports whether both URLs address the same local gateway port.
@@ -85,25 +86,20 @@ func SameLoopbackGatewayURL(actual, expected string) bool {
 	return actualPort == expectedPort
 }
 
-// SameHookKeyFile reports whether the hook key is a regular file matching the expected path.
+// SameHookKeyFile checks the hook key's mode, size, and file identity.
 func SameHookKeyFile(actual, expected string) bool {
 	if !filepath.IsAbs(actual) || !filepath.IsAbs(expected) {
 		return false
 	}
-	actualInfo, err := os.Stat(actual)
-	if err != nil || !actualInfo.Mode().IsRegular() {
+	actualInfo, err := os.Lstat(actual)
+	if err != nil || actualInfo.Mode() != 0o600 || actualInfo.Size() < 1 || actualInfo.Size() > 4096 {
 		return false
 	}
 	expectedInfo, err := os.Stat(expected)
-	if err == nil {
-		return expectedInfo.Mode().IsRegular() && os.SameFile(actualInfo, expectedInfo)
-	}
-	if !errors.Is(err, os.ErrNotExist) {
+	if err != nil || !expectedInfo.Mode().IsRegular() {
 		return false
 	}
-	actualPath, err := filepath.EvalSymlinks(actual)
-	expectedPath, ok := canonicalMissingHookBinary(expected)
-	return err == nil && ok && actualPath == expectedPath
+	return os.SameFile(actualInfo, expectedInfo)
 }
 
 func hookConnectionArgs(words []string) bool {
@@ -145,6 +141,17 @@ func validHookEvent(event, want string) bool {
 	}
 }
 
+func nativeHookInvocation(words []string, ctx HookCommandContext) bool {
+	return len(words) >= 4 && filepath.IsAbs(words[0]) && words[1] == "hook" &&
+		hookHostMatches(words[2], ctx.HostKind) && cliHookEventMatches(words[2], words[3], ctx.Event) &&
+		(strings.EqualFold(filepath.Base(words[0]), "memlane") || sameConfiguredHookBinary(words[0], ctx.BinaryPath))
+}
+
+func standaloneHookInvocation(words []string, ctx HookCommandContext) bool {
+	return len(words) >= 3 && filepath.IsAbs(words[0]) && strings.EqualFold(filepath.Base(words[0]), "memlane-hook") &&
+		hookHostMatches(words[1], ctx.HostKind) && hookDisplayEventMatches(words[2], ctx.Event)
+}
+
 // ClassifyHookCommand matches known Memlane command forms without executing them.
 func ClassifyHookCommand(command string, hasManagedMarker bool, ctx HookCommandContext) HookCommandKind {
 	words := literalHookWords(command)
@@ -154,9 +161,7 @@ func ClassifyHookCommand(command string, hasManagedMarker bool, ctx HookCommandC
 	program := words[0]
 	base := filepath.Base(program)
 	absolute := filepath.IsAbs(program)
-	if absolute && len(words) >= 4 && words[1] == "hook" && hookHostMatches(words[2], ctx.HostKind) &&
-		cliHookEventMatches(words[2], words[3], ctx.Event) &&
-		(strings.EqualFold(base, "memlane") || sameConfiguredHookBinary(program, ctx.BinaryPath)) {
+	if nativeHookInvocation(words, ctx) {
 		switch {
 		case hookConnectionArgs(words[4:]):
 			return HookCommandManagedCurrent
@@ -166,7 +171,7 @@ func ClassifyHookCommand(command string, hasManagedMarker bool, ctx HookCommandC
 	}
 	if absolute && strings.EqualFold(base, "memlane-hook") {
 		if len(words) == 2 && hookDisplayEventMatches(words[1], ctx.Event) ||
-			len(words) >= 3 && hookHostMatches(words[1], ctx.HostKind) && hookDisplayEventMatches(words[2], ctx.Event) &&
+			standaloneHookInvocation(words, ctx) &&
 				(len(words) == 3 || hookConnectionArgs(words[3:])) {
 			return HookCommandManagedLegacy
 		}
@@ -258,4 +263,70 @@ func ManagedHookCommandBinding(entry map[string]any, ctx HookCommandContext) (ga
 	}
 	words := literalHookWords(entry["command"].(string))
 	return words[5], words[7], true
+}
+
+// HookBindingInspection describes a managed hook and any verifiable literal binding.
+type HookBindingInspection struct {
+	Managed    bool
+	Static     bool
+	GatewayURL string
+	KeyFile    string
+}
+
+// InspectManagedHookBinding diagnoses bindings without granting installer ownership.
+func InspectManagedHookBinding(entry map[string]any, ctx HookCommandContext) HookBindingInspection {
+	command, ok := entry["command"].(string)
+	if entry["type"] != "command" || !ok {
+		return HookBindingInspection{}
+	}
+	words := literalHookWords(command)
+	if words == nil {
+		if entry["_memlane_managed"] == "memlane-hook" {
+			return HookBindingInspection{Managed: true}
+		}
+		// Only use the literal invocation prefix for identification. The shell
+		// can change what gets executed, so its binding cannot be verified.
+		prefix := literalHookInvocation.FindStringSubmatch(strings.TrimLeft(command, " \t"))
+		if prefix == nil {
+			return HookBindingInspection{}
+		}
+		words = literalHookWords(prefix[1])
+		return HookBindingInspection{Managed: nativeHookInvocation(words, ctx) || standaloneHookInvocation(words, ctx)}
+	}
+	switch {
+	case nativeHookInvocation(words, ctx):
+		return inspectHookBindingFlags(words[4:])
+	case standaloneHookInvocation(words, ctx):
+		return inspectHookBindingFlags(words[3:])
+	default:
+		return HookBindingInspection{}
+	}
+}
+
+func inspectHookBindingFlags(words []string) HookBindingInspection {
+	result := HookBindingInspection{Managed: true}
+	var gateway, key string
+	for len(words) > 0 {
+		arg, ok := strings.CutPrefix(words[0], "-")
+		if !ok {
+			return result
+		}
+		name, value, assigned := strings.Cut(strings.TrimPrefix(arg, "-"), "=")
+		words = words[1:]
+		if !assigned && len(words) > 0 {
+			value, words = words[0], words[1:]
+		}
+		switch {
+		case name == "gateway-url" && gateway == "" && ValidLoopbackHTTPURL(value):
+			gateway = value
+		case name == "key-file" && key == "" && filepath.IsAbs(value):
+			key = value
+		default:
+			return result
+		}
+	}
+	if gateway != "" && key != "" {
+		result.Static, result.GatewayURL, result.KeyFile = true, gateway, key
+	}
+	return result
 }

@@ -570,14 +570,14 @@ func TestAgentConnectionHookBindingMismatchNotice(t *testing.T) {
 			LastSavedAt: 1794931200,
 		},
 	}
-	const notice = "TRAE CLI 的 Hooks 仍指向旧的或不匹配的密钥文件或网关地址，导致请求被拒绝，无法自动发现项目。请重新连接或修复 TRAE CLI 的 Hooks。"
+	const notice = "检测到此宿主的 Hook 配置与当前网关地址或密钥文件不一致，请重新接入或修复该宿主 Hooks 并用新会话验证。"
 	if got := hookRepairNotice(row); got != notice {
 		t.Fatalf("hookRepairNotice = %q, want %q", got, notice)
 	}
 	unknown := row
 	unknown.Kind = ""
-	if got := hookRepairNotice(unknown); !strings.HasPrefix(got, "当前宿主 的 Hooks") {
-		t.Fatalf("expected fallback host name, got %q", got)
+	if got := hookRepairNotice(unknown); got != notice {
+		t.Fatalf("hookRepairNotice with no host = %q, want %q", got, notice)
 	}
 	if tone := agentConnectionBadgeTone(row, nil, false, needsHookRepair(row), false); tone != "warn" {
 		t.Fatalf("badge tone = %q, want warn", tone)
@@ -613,6 +613,21 @@ func TestAgentConnectionHookBindingMismatchNotice(t *testing.T) {
 	tt.Frame()
 	if !tt.HasText(row.RepairSummary) || tt.HasText(notice) {
 		t.Fatalf("repair summary must override binding guidance: %v", tt.Texts())
+	}
+	row.ID, row.Kind, row.RepairSummary = "trae-1", "trae_ide", ""
+	if needsTraeIDEHooksRepair(row) {
+		t.Fatal("TRAE CN binding mismatch should use troubleshooting guidance")
+	}
+	for _, appearance := range []struct {
+		name string
+		dark bool
+	}{{"light", false}, {"dark", true}} {
+		tt.SetDark(appearance.dark)
+		tt.Frame()
+		fixtureImage(t, tt, "trae-hook-binding-mismatch-"+appearance.name)
+		if tt.HasText("一键修复 TRAE Hooks") || !tt.HasText(notice) || !tt.HasText("复制排障指令交给 Agent") {
+			t.Fatalf("%s appearance must show TRAE CN binding guidance: %v", appearance.name, tt.Texts())
+		}
 	}
 }
 

@@ -268,15 +268,26 @@ func TestConnectionsHookBindingAgainstHistoricalReceipt(t *testing.T) {
 	const matchingURL = "http://localhost:18174"
 	const wrongPort = "http://localhost:18175"
 	for _, tc := range []struct {
-		name, host, hookURL string
-		oldKey, deprecated  bool
-		wantMismatch        bool
+		name, host, hookURL, variant string
+		oldKey, deprecated           bool
+		missingAsset, modifiedAsset  bool
+		noExpectations, wantMismatch bool
 	}{
 		{name: "Codex old key", host: agents.HostCodex, hookURL: matchingURL, oldKey: true, wantMismatch: true},
 		{name: "Codex wrong port", host: agents.HostCodex, hookURL: wrongPort, wantMismatch: true},
 		{name: "Codex matching aliases", host: agents.HostCodex, hookURL: matchingURL},
+		{name: "Codex equals flags", host: agents.HostCodex, hookURL: wrongPort, variant: "--gateway-url={url} --key-file={key}", wantMismatch: true},
+		{name: "Codex single dash flags", host: agents.HostCodex, hookURL: matchingURL, variant: "-gateway-url {url} -key-file {key}", oldKey: true, wantMismatch: true},
+		{name: "Codex swapped flags", host: agents.HostCodex, hookURL: wrongPort, variant: "--key-file {key} --gateway-url {url}", wantMismatch: true},
+		{name: "Codex matching flag variant", host: agents.HostCodex, hookURL: matchingURL, variant: "-key-file={key} --gateway-url={url}"},
+		{name: "Codex missing flag", host: agents.HostCodex, hookURL: matchingURL, variant: "--gateway-url {url}", wantMismatch: true},
+		{name: "Codex duplicate flag", host: agents.HostCodex, hookURL: matchingURL, variant: "--gateway-url {url} --key-file {key} -key-file {key}", wantMismatch: true},
+		{name: "Codex shell-expanded binding", host: agents.HostCodex, variant: `--gateway-url="$OLD_URL" --key-file "$OLD_KEY"`, wantMismatch: true},
+		{name: "Codex shell expansion without expectations", host: agents.HostCodex, variant: `--gateway-url="$OLD_URL" --key-file "$OLD_KEY"`, noExpectations: true},
 		{name: "Pi old key", host: agents.HostPi, hookURL: matchingURL, oldKey: true, wantMismatch: true},
 		{name: "Pi wrong port", host: agents.HostPi, hookURL: wrongPort, wantMismatch: true},
+		{name: "Pi stale binding and missing index", host: agents.HostPi, hookURL: wrongPort, missingAsset: true, wantMismatch: true},
+		{name: "Pi stale binding and modified tools", host: agents.HostPi, hookURL: matchingURL, oldKey: true, modifiedAsset: true, wantMismatch: true},
 		{name: "TRAE CLI wrong port", host: agents.HostTraeX, hookURL: wrongPort, wantMismatch: true},
 		{name: "TRAE CLI deprecated file only affects repair", host: agents.HostTraeX, hookURL: matchingURL, deprecated: true},
 		{name: "Antigravity named group", host: agents.HostAntigravity, hookURL: wrongPort, wantMismatch: true},
@@ -307,17 +318,33 @@ func TestConnectionsHookBindingAgainstHistoricalReceipt(t *testing.T) {
 				}); err != nil {
 					t.Fatal(err)
 				}
+				extensionDir := filepath.Join(profile, "extensions", "memlane-cognee")
+				if tc.missingAsset {
+					if err := os.Remove(filepath.Join(extensionDir, "index.ts")); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if tc.modifiedAsset {
+					writeHookStatusConfig(t, filepath.Join(extensionDir, "tools.ts"), "// modified extension")
+				}
 			} else {
 				hookPath := filepath.Join(profile, "hooks.json")
 				if tc.host == agents.HostTraeX {
 					hookPath = filepath.Join(profile, "cli", "hooks.json")
 				}
 				command := fmt.Sprintf("/bin/memlane hook %s Stop --gateway-url '%s' --key-file '%s'", tc.host, tc.hookURL, hookKey)
+				var extraEvent string
+				if tc.variant != "" {
+					flags := strings.NewReplacer("{url}", fmt.Sprintf("%q", tc.hookURL), "{key}", fmt.Sprintf("%q", hookKey)).Replace(tc.variant)
+					command = fmt.Sprintf("/bin/memlane hook %s Stop %s", tc.host, flags)
+					healthy := fmt.Sprintf("/bin/memlane hook %s SessionStart --gateway-url %q --key-file %q", tc.host, matchingURL, key)
+					extraEvent = fmt.Sprintf(`,"SessionStart":[{"hooks":[{"type":"command","command":%q}]}]`, healthy)
+				}
 				group := "hooks"
 				if tc.host == agents.HostAntigravity {
 					group = "memlane"
 				}
-				writeHookStatusConfig(t, hookPath, fmt.Sprintf(`{%q:{"Stop":[{"hooks":[{"type":"command","command":%q}]}]}}`, group, command))
+				writeHookStatusConfig(t, hookPath, fmt.Sprintf(`{%q:{"Stop":[{"hooks":[{"type":"command","command":%q}]}]%s}}`, group, command, extraEvent))
 				if tc.deprecated {
 					oldCommand := strings.Replace(command, matchingURL, wrongPort, 1)
 					writeHookStatusConfig(t, filepath.Join(profile, "hooks.json"), fmt.Sprintf(`{"hooks":{"Stop":[{"type":"command","command":%q}]}}`, oldCommand))
@@ -334,9 +361,13 @@ func TestConnectionsHookBindingAgainstHistoricalReceipt(t *testing.T) {
 			}
 
 			store := openHookConnectionStore(t)
+			gatewayExpectation, keyExpectation := " "+expectedURL+" ", key
+			if tc.noExpectations {
+				gatewayExpectation, keyExpectation = "", ""
+			}
 			if err := store.UpsertAgent(ctx, domain.Agent{
 				ID: "agent-" + tc.host, Kind: tc.host, Name: tc.host, PrincipalID: "u-binding",
-				DefaultAccess: domain.AccessMaintain, HostProfile: profile, KeyFile: key,
+				DefaultAccess: domain.AccessMaintain, HostProfile: profile, KeyFile: keyExpectation,
 			}); err != nil {
 				t.Fatal(err)
 			}
@@ -351,7 +382,7 @@ func TestConnectionsHookBindingAgainstHistoricalReceipt(t *testing.T) {
 			}
 			eng := newContractMockEngine()
 			srv, err := gateway.NewServer(gateway.Config{
-				Store: store, Engine: eng, Projector: eng, ManagementToken: contractMgmtToken, GatewayURL: " " + expectedURL + " ",
+				Store: store, Engine: eng, Projector: eng, ManagementToken: contractMgmtToken, GatewayURL: gatewayExpectation,
 				DiscoveryOptions: agents.DiscoveryOptions{
 					Home: home, Kinds: []string{tc.host}, AppDirs: []string{home},
 					LookPath: func(string) (string, error) { return "", os.ErrNotExist },
@@ -376,7 +407,7 @@ func TestConnectionsHookBindingAgainstHistoricalReceipt(t *testing.T) {
 					break
 				}
 			}
-			assertHookConnection(t, row, tc.host, "configured_pending_new_session", tc.wantMismatch || tc.deprecated)
+			assertHookConnection(t, row, tc.host, "configured_pending_new_session", tc.wantMismatch || tc.deprecated || tc.variant != "")
 			capture, _ := row["capture"].(map[string]any)
 			lastReceipt, _ := row["last_receipt_at"].(float64)
 			checkedAt, _ := capture["checked_at"].(float64)
@@ -401,6 +432,135 @@ func TestConnectionsHookBindingAgainstHistoricalReceipt(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestReconcileManagedAgentBinding(t *testing.T) {
+	ctx := t.Context()
+	const gatewayURL = "http://localhost:18174"
+	home := t.TempDir()
+	profile := filepath.Join(home, "profile")
+	executable := writeSyntheticExecutable(t, filepath.Join(home, "bin", "pi"))
+	oldKey, newKey := filepath.Join(home, "old.key"), filepath.Join(home, "new.key")
+	writeHookStatusConfig(t, oldKey, "old-test-key")
+	writeHookStatusConfig(t, newKey, "new-test-key")
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, err := hooks.InstallHostConfig(hooks.InstallOptions{
+		Host: agents.HostPi, ProfileDir: profile, GatewayURL: gatewayURL, KeyFile: newKey, Apply: true,
+	})
+	check(err)
+	store := openHookConnectionStore(t)
+	original := domain.Agent{
+		ID: "agent-pi", Kind: agents.HostPi, Name: "My Pi", PrincipalID: "u-pi",
+		KeyFile: oldKey, ControlTokenFile: "/existing/control.token", DefaultAccess: domain.AccessMaintain,
+		HostProfileFingerprint: "existing-fingerprint", CapabilitiesJSON: `{"capture":true}`,
+		EntrypointsJSON: `["capture"]`, InstallationJSON: `{"managed":true}`, ExtraJSON: `{"custom":true}`,
+	}
+	check(store.UpsertAgent(ctx, original))
+	project := domain.Project{ID: "project", Name: "Project"}
+	check(store.UpsertProject(ctx, project))
+	common := domain.CommonConfig{ID: "common", Name: "Common"}
+	check(store.UpsertCommonConfig(ctx, common))
+	access, capture := domain.AccessRead, false
+	overrides := []domain.ACLOverride{
+		{TargetKind: "project", TargetID: project.ID, AgentID: original.ID, Access: &access, Capture: &capture},
+		{TargetKind: "common", TargetID: common.ID, AgentID: original.ID, Access: &access, Capture: &capture},
+	}
+	for _, override := range overrides {
+		check(store.SetACLOverride(ctx, override))
+	}
+	srv, err := gateway.NewServer(gateway.Config{
+		Store: store, Engine: newContractMockEngine(), ManagementToken: contractMgmtToken, GatewayURL: gatewayURL,
+		DiscoveryOptions: agents.DiscoveryOptions{
+			Home: home, Kinds: []string{agents.HostPi}, AppDirs: []string{home},
+			LookPath: func(string) (string, error) { return "", os.ErrNotExist },
+			Environ:  func(string) string { return "" },
+			RuntimeOverrides: map[string]agents.HostOverride{
+				agents.HostPi: {Executable: executable, ProfileDir: profile},
+			},
+		},
+	})
+	check(err)
+	connection := func() map[string]any {
+		t.Helper()
+		code, body := doHTTPJSON(t, srv, http.MethodGet, "/api/connections", "", mgmtHeaders())
+		if code != http.StatusOK {
+			t.Fatalf("GET /api/connections = %d: %+v", code, body)
+		}
+		for _, item := range body["connections"].([]any) {
+			if row := item.(map[string]any); row["instance_id"] == original.ID {
+				return row
+			}
+		}
+		t.Fatalf("Pi connection missing: %+v", body)
+		return nil
+	}
+	row := connection()
+	if capture, ok := row["capture"].(map[string]any); !ok || capture["reason"] != "hook_binding_mismatch" {
+		t.Fatalf("expected stale registered key to require repair: %+v", row)
+	}
+	post := func(t *testing.T, id, kind string, wantCode int) map[string]any {
+		t.Helper()
+		input := fmt.Sprintf(`{"id":%q,"kind":%q,"key_file":%q,"host_profile":%q,"reconcile":true}`, id, kind, newKey, profile)
+		code, body := doHTTPJSON(t, srv, http.MethodPost, "/api/agents", input, mgmtHeaders())
+		if code != wantCode {
+			t.Fatalf("POST /api/agents = %d, want %d: %+v", code, wantCode, body)
+		}
+		return body
+	}
+	updated := post(t, original.ID, original.Kind, http.StatusOK)
+	if updated["principal_id"] != original.PrincipalID || updated["default_access"] != string(original.DefaultAccess) {
+		t.Fatalf("reconcile changed access or identity: %+v", updated)
+	}
+	got, err := store.GetAgent(ctx, original.ID)
+	check(err)
+	want := original
+	want.KeyFile, want.HostProfile = newKey, profile
+	if got != want {
+		t.Fatalf("reconciled agent = %+v, want %+v", got, want)
+	}
+	for _, override := range overrides {
+		got, err := store.GetACLOverride(ctx, override.TargetKind, override.TargetID, override.AgentID)
+		check(err)
+		if !reflect.DeepEqual(got, override) {
+			t.Fatalf("reconcile changed %s ACL: %+v", override.TargetKind, got)
+		}
+	}
+	row = connection()
+	assertHookConnection(t, row, agents.HostPi, "configured_pending_new_session", false)
+	if capture, ok := row["capture"].(map[string]any); !ok || capture["reason"] != nil || capture["state"] != "waiting_session" {
+		t.Fatalf("expected repaired binding awaiting capture: %+v", row)
+	}
+
+	for _, tc := range []struct {
+		name, kind, retiredAt string
+		archived              bool
+	}{
+		{name: "kind mismatch", kind: agents.HostCodex},
+		{name: "retired", kind: agents.HostPi, retiredAt: "2026-12-01T12:00:00Z"},
+		{name: "archived", kind: agents.HostPi, archived: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			agent := original
+			agent.ID = "agent-conflict"
+			agent.Kind, agent.RetiredAt, agent.Archived = tc.kind, tc.retiredAt, tc.archived
+			if err := store.UpsertAgent(ctx, agent); err != nil {
+				t.Fatal(err)
+			}
+			post(t, agent.ID, agents.HostPi, http.StatusConflict)
+			if got, err := store.GetAgent(ctx, agent.ID); err != nil || got != agent {
+				t.Fatalf("conflicting agent changed: %+v, %v", got, err)
+			}
+		})
+	}
+	created := post(t, "new-agent", agents.HostPi, http.StatusCreated)
+	if created["default_access"] != string(domain.AccessNone) {
+		t.Fatalf("reconcile fallback should register with default access none: %+v", created)
 	}
 }
 

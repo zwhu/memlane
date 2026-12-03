@@ -118,6 +118,8 @@ type Server struct {
 	commonMu     sync.Mutex
 	catalogSync  catalogSyncCoordinator
 
+	workspaceHistory workspaceHistoryFlights
+
 	validationMu        sync.Mutex
 	activeValidations   map[string]*activeValidation
 	validationClosing   bool

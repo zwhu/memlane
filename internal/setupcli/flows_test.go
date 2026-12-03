@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io/fs"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -22,6 +23,8 @@ import (
 	"time"
 
 	"github.com/zwhu/memlane"
+	"github.com/zwhu/memlane/core/domain"
+	"github.com/zwhu/memlane/core/gateway"
 	"github.com/zwhu/memlane/core/hooks"
 	"github.com/zwhu/memlane/internal/bootstrap"
 	"github.com/zwhu/memlane/internal/controlplane"
@@ -1652,6 +1655,103 @@ func TestOptionCHostConfiguration(t *testing.T) {
 				t.Fatal("healthy capture missing from connection result")
 			}
 		})
+	}
+}
+
+func TestConnectApplyReconcilesRegisteredHookAgentKey(t *testing.T) {
+	f := newFixture(t)
+	f.doc.Control.PluginDir = ""
+	f.writeConfig()
+	const kind = agents.HostPi
+	profile := filepath.Join(f.base, "pi-profile")
+	executable := filepath.Join(f.base, "bin", "pi")
+	writeFile(t, executable, []byte("#!/bin/sh\nexit 0\n"))
+	if err := os.Chmod(executable, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f.r.DetectAgentsFn = func(agents.DiscoveryOptions) []agents.DetectedHost {
+		return []agents.DetectedHost{{Kind: kind, Detected: true, ProfileDir: profile, Executable: executable}}
+	}
+	hash := sha256.Sum256([]byte(profile))
+	id := kind + "-" + hex.EncodeToString(hash[:12])
+	oldKey := filepath.Join(f.base, "previous-store", "agent-keys", id+".token")
+	newKey := filepath.Join(f.store, "agent-keys", id+".token")
+	writeFile(t, oldKey, []byte("old-test-key"))
+	writeFile(t, newKey, []byte("new-test-key"))
+	if _, err := hooks.InstallHostConfig(hooks.InstallOptions{
+		Host: kind, ProfileDir: profile, GatewayURL: f.doc.Control.URL, KeyFile: newKey, Apply: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	store, err := domain.OpenStore(filepath.Join(f.base, "gateway.sqlite3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	if err := store.UpsertAgent(t.Context(), domain.Agent{
+		ID: id, Name: "Pi", Kind: kind, HostProfile: profile, KeyFile: oldKey, PrincipalID: "u-pi", DefaultAccess: domain.AccessRead,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	server, err := gateway.NewServer(gateway.Config{
+		Store: store, Engine: generationTestEngine{}, ManagementToken: testToken, GatewayURL: f.doc.Control.URL,
+		DiscoveryOptions: agents.DiscoveryOptions{
+			Home: f.base, Kinds: []string{kind}, AppDirs: []string{f.base},
+			LookPath: func(string) (string, error) { return "", os.ErrNotExist },
+			Environ:  func(string) string { return "" },
+			RuntimeOverrides: map[string]agents.HostOverride{
+				kind: {Executable: executable, ProfileDir: profile},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var posted struct {
+		ID          string `json:"id"`
+		Kind        string `json:"kind"`
+		KeyFile     string `json:"key_file"`
+		HostProfile string `json:"host_profile"`
+		Reconcile   bool   `json:"reconcile"`
+	}
+	var posts int
+	f.r.ControlClientFn = func(config controlplane.Config) *controlplane.Client {
+		return &controlplane.Client{Config: config, HTTP: &http.Client{Transport: transportFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodPost && req.URL.Path == "/api/agents" {
+				posts++
+				body, err := req.GetBody()
+				if err != nil {
+					return nil, err
+				}
+				defer body.Close()
+				if err := json.NewDecoder(body).Decode(&posted); err != nil {
+					return nil, err
+				}
+			}
+			w := httptest.NewRecorder()
+			server.Handler().ServeHTTP(w, req)
+			return w.Result(), nil
+		})}}
+	}
+	client := f.r.ControlClientFn(f.doc.Control)
+	connection := func() controlplane.AgentConnection {
+		t.Helper()
+		dir, err := client.Connections(t.Context(), false)
+		if err != nil || len(dir.Connections) != 1 || dir.Connections[0].ID != id {
+			t.Fatalf("expected Pi connection %q: %+v, %v", id, dir, err)
+		}
+		return dir.Connections[0]
+	}
+	if row := connection(); !row.NeedsHookRepair || row.Capture == nil || row.Capture.Reason != "hook_binding_mismatch" {
+		t.Fatalf("expected stale key mismatch before reconnect: %+v", row)
+	}
+	preview := f.command(ExitOK, "connect", "--agent", kind, "--dry-run")
+	f.command(ExitOK, "connect", "--agent", kind, "--apply", "--reviewed-sha", preview.Artifacts.ReviewedSHA)
+	if posts != 1 || !posted.Reconcile || posted.ID != id || posted.Kind != kind || posted.KeyFile != newKey || posted.HostProfile != profile {
+		t.Fatalf("expected one reconciliation with the current key and profile, got %d: %+v", posts, posted)
+	}
+	if row := connection(); row.NeedsHookRepair || row.Capture == nil || row.Capture.State != "waiting_session" || row.Capture.Reason != "" {
+		t.Fatalf("expected binding mismatch to clear after reconnect: %+v", row)
 	}
 }
 

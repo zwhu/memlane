@@ -999,18 +999,23 @@ func (s *session) registerHookAgent(host agents.DetectedHost, keyFile string) bo
 	if err := client.Request(s.ctx, "GET", "/api/agents", nil, &directory); err != nil {
 		return false
 	}
+	request := map[string]any{"id": id, "kind": host.Kind, "key_file": keyFile, "host_profile": host.ProfileDir}
+	reconcile := false
 	for _, row := range directory.Agents {
 		if row.ID == id {
-			return row.Kind == host.Kind && !row.Archived && row.RetiredAt == ""
+			if row.Kind != host.Kind || row.Archived || row.RetiredAt != "" {
+				return false
+			}
+			reconcile = true
+			request["reconcile"] = true
+			break
 		}
 	}
-	err := client.Request(s.ctx, "POST", "/api/agents", map[string]string{
-		"id": id, "kind": host.Kind, "key_file": keyFile, "host_profile": host.ProfileDir,
-	}, nil)
-	if err != nil {
+	if err := client.Request(s.ctx, "POST", "/api/agents", request, nil); err != nil {
 		s.HumanSteps = append(s.HumanSteps, "Memlane 尚未确认 Agent 登记，请检查服务后重新预览接入。")
+		return false
 	}
-	return false
+	return reconcile
 }
 
 func (s *session) legacyAgentKeyPaths(keyFile string) []string {

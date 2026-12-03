@@ -168,6 +168,9 @@ func hookTrustSummary(row AgentConnection) string {
 }
 
 func needsTraeIDEHooksRepair(row AgentConnection) bool {
+	if row.Capture != nil && row.Capture.Reason == "hook_binding_mismatch" {
+		return false
+	}
 	if isTraeIDEHookRepairErrorCode(row.ErrorCode) {
 		return row.Kind == "" || row.Kind == "trae_ide"
 	}
@@ -179,11 +182,7 @@ func hookRepairNotice(row AgentConnection) string {
 		return row.RepairSummary
 	}
 	if row.Capture != nil && row.Capture.Reason == "hook_binding_mismatch" {
-		name := connectionName(row.Kind)
-		if name == "" {
-			name = "当前宿主"
-		}
-		return name + " 的 Hooks 仍指向旧的或不匹配的密钥文件或网关地址，导致请求被拒绝，无法自动发现项目。请重新连接或修复 " + name + " 的 Hooks。"
+		return "检测到此宿主的 Hook 配置与当前网关地址或密钥文件不一致，请重新接入或修复该宿主 Hooks 并用新会话验证。"
 	}
 	if row.Kind == "traex" {
 		return "检测到旧版 TRAE CLI Hooks 配置，请复制下方排障指令交给 Agent，或运行 connect --agent traex 将 Hook 迁移到 ~/.trae/cli/hooks.json。"

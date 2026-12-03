@@ -88,17 +88,25 @@ func InspectPiExtensionWithExpected(profile, expectedGatewayURL, expectedKeyFile
 	if err != nil {
 		return bindingPath, false, false, false
 	}
-	binding, err := agents.ParseJSONC(raw)
-	if err != nil || !managedPiBinding(binding) {
+	var binding object
+	strict := json.Unmarshal(raw, &binding) == nil
+	if !strict {
+		// JSONC can identify a managed binding that Pi's JSON.parse rejects.
+		binding, err = agents.ParseJSONC(raw)
+		if err != nil {
+			return bindingPath, false, false, false
+		}
+	}
+	if !managedPiBinding(binding) {
 		return bindingPath, false, false, false
 	}
-	gateway, _ := binding["gateway_url"].(string)
-	key, _ := binding["token_file"].(string)
-	if ValidateGatewayURL(gateway) != nil || !filepath.IsAbs(key) || piAlternativeEntrypoint(dir) != nil {
-		return bindingPath, false, true, false
+	gateway, hasGateway := binding["gateway_url"].(string)
+	key, hasKey := binding["token_file"].(string)
+	bindingMismatch = (hasGateway && expectedGatewayURL != "" && !agents.SameLoopbackGatewayURL(gateway, expectedGatewayURL)) ||
+		(hasKey && expectedKeyFile != "" && !agents.SameHookKeyFile(key, expectedKeyFile))
+	if !strict || ValidateGatewayURL(gateway) != nil || !filepath.IsAbs(key) || piAlternativeEntrypoint(dir) != nil {
+		return bindingPath, false, true, bindingMismatch
 	}
-	bindingMismatch = (expectedGatewayURL != "" && !agents.SameLoopbackGatewayURL(gateway, expectedGatewayURL)) ||
-		(expectedKeyFile != "" && !agents.SameHookKeyFile(key, expectedKeyFile))
 	files, err := readPiExtensionFiles(dir)
 	if err != nil {
 		return bindingPath, false, true, bindingMismatch

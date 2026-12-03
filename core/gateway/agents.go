@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -56,6 +57,7 @@ func (s *Server) connectAgent(w http.ResponseWriter, r *http.Request) {
 		KeyFile          string `json:"key_file"`
 		ControlTokenFile string `json:"control_token_file"`
 		HostProfile      string `json:"host_profile"`
+		Reconcile        bool   `json:"reconcile"`
 	}
 	if !decodeJSON(w, r, s.cfg.MaxBodyBytes, &in) {
 		return
@@ -80,6 +82,31 @@ func (s *Server) connectAgent(w http.ResponseWriter, r *http.Request) {
 		ControlTokenFile: in.ControlTokenFile, HostProfile: in.HostProfile, DefaultAccess: domain.AccessNone}
 	s.registryMu.Lock()
 	defer s.registryMu.Unlock()
+	if in.Reconcile {
+		existing, err := s.cfg.Store.GetAgent(r.Context(), in.ID)
+		switch {
+		case err == nil:
+			if existing.Kind != in.Kind || existing.Archived || strings.TrimSpace(existing.RetiredAt) != "" {
+				writeDomainError(w, domain.ErrConflict)
+				return
+			}
+			if strings.TrimSpace(in.KeyFile) != "" {
+				existing.KeyFile = in.KeyFile
+			}
+			if strings.TrimSpace(in.HostProfile) != "" {
+				existing.HostProfile = in.HostProfile
+			}
+			if err := s.cfg.Store.UpsertAgent(r.Context(), existing); err != nil {
+				writeDomainError(w, err)
+				return
+			}
+			writeJSON(w, 200, publicAgent(existing))
+			return
+		case !errors.Is(err, domain.ErrNotFound):
+			writeDomainError(w, err)
+			return
+		}
+	}
 	if err := s.cfg.Store.ConnectAgent(r.Context(), a); err != nil {
 		writeDomainError(w, err)
 		return
@@ -353,6 +380,7 @@ func supportedHookEvent(hostKind, event string) bool {
 }
 
 func scanHookEventGroups(groups map[string]any, hostKind, name, binaryPath string, legacyLayout bool, expectedGatewayURL, expectedKeyFile string) (installed, needsRepair, bindingMismatch bool) {
+	checkBinding := expectedGatewayURL != "" || expectedKeyFile != ""
 	for event, raw := range groups {
 		rows, ok := raw.([]any)
 		if !ok {
@@ -366,11 +394,22 @@ func scanHookEventGroups(groups map[string]any, hostKind, name, binaryPath strin
 		inspect := func(row map[string]any) {
 			kind := agents.ClassifyHookEntry(row, ctx)
 			if kind == agents.HookCommandOther {
+				diag := agents.InspectManagedHookBinding(row, ctx)
+				if !diag.Managed {
+					return
+				}
+				installed = true
+				needsRepair = true
+				if checkBinding && (!diag.Static ||
+					(expectedGatewayURL != "" && !agents.SameLoopbackGatewayURL(diag.GatewayURL, expectedGatewayURL)) ||
+					(expectedKeyFile != "" && !agents.SameHookKeyFile(diag.KeyFile, expectedKeyFile))) {
+					bindingMismatch = true
+				}
 				return
 			}
 			installed = true
 			needsRepair = needsRepair || kind == agents.HookCommandManagedLegacy || legacyLayout || !supportedHookEvent(hostKind, event)
-			if kind == agents.HookCommandManagedCurrent && (expectedGatewayURL != "" || expectedKeyFile != "") {
+			if kind == agents.HookCommandManagedCurrent && checkBinding {
 				actualGatewayURL, actualKeyFile, ok := agents.ManagedHookCommandBinding(row, ctx)
 				if !ok || (expectedGatewayURL != "" && !agents.SameLoopbackGatewayURL(actualGatewayURL, expectedGatewayURL)) ||
 					(expectedKeyFile != "" && !agents.SameHookKeyFile(actualKeyFile, expectedKeyFile)) {
@@ -434,8 +473,8 @@ func inspectManagedHookStatus(kind, profileDir, binaryPath, expectedGatewayURL, 
 	}
 	if kind == agents.HostPi {
 		bindingPath, installed, repair, mismatch := hooks.InspectPiExtensionWithExpected(profileDir, expectedGatewayURL, expectedKeyFile)
-		if installed {
-			return managedHookStatus{installed: true, needsRepair: repair, bindingMismatch: mismatch,
+		if installed || mismatch {
+			return managedHookStatus{installed: installed, needsRepair: repair, bindingMismatch: mismatch,
 				pluginVersion: "memlane-pi", configPath: bindingPath, configModAt: fileModUnix(bindingPath)}
 		}
 		return managedHookStatus{needsRepair: repair, bindingMismatch: mismatch}
@@ -625,7 +664,7 @@ func (s *Server) listConnections(w http.ResponseWriter, r *http.Request) {
 			if hookStatus.installed && !hookStatus.bindingMismatch && (a.Kind == agents.HostCodex || a.Kind == agents.HostTraeX) {
 				trustReport = probeHostHookTrustCached(ctx, a.Kind, detectedHost.Executable, row.Profile, binaryPath, force)
 			}
-			if hookStatus.installed || (a.Kind != agents.HostPi && stats.newSessions > 0) {
+			if hookStatus.installed || hookStatus.bindingMismatch || (a.Kind != agents.HostPi && stats.newSessions > 0) {
 				row.Status = "configured_pending_new_session"
 				switch {
 				case hookStatus.bindingMismatch:

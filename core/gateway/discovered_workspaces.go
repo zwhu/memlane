@@ -2,12 +2,17 @@ package gateway
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/kit/agents"
@@ -78,6 +83,8 @@ func resolveDiscoverableWorkspace(rawPath string) (string, bool) {
 }
 
 func (s *Server) ObserveUnassociatedWorkspace(ctx context.Context, agent domain.Agent, workspacePath, source string) {
+	s.registryMu.Lock()
+	defer s.registryMu.Unlock()
 	s.observeUnassociatedWorkspace(ctx, hookScope{Workspace: workspacePath}, agent, source)
 }
 
@@ -128,12 +135,34 @@ func (s *Server) markProjectWorkspacesLinked(ctx context.Context, projectID stri
 	}
 }
 
-func pathCoveredByAliases(rawPath string, aliases map[string]struct{}) bool {
-	if len(aliases) == 0 || !filepath.IsAbs(rawPath) {
+type managedWorkspaceAliases struct {
+	paths      map[string]struct{}
+	identities agents.FileIdentitySet
+}
+
+func (aliases *managedWorkspaceAliases) add(raw string) {
+	path := filepath.Clean(strings.TrimSpace(raw))
+	if !filepath.IsAbs(path) {
+		return
+	}
+	aliases.paths[path] = struct{}{}
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		aliases.paths[resolved] = struct{}{}
+	}
+	if info, err := os.Stat(path); err == nil && info.IsDir() {
+		aliases.identities.Add(info)
+	}
+}
+
+func pathCoveredByAliases(rawPath string, aliases *managedWorkspaceAliases) bool {
+	if len(aliases.paths) == 0 || !filepath.IsAbs(rawPath) {
 		return false
 	}
 	for path := filepath.Clean(rawPath); ; path = filepath.Dir(path) {
-		if _, ok := aliases[path]; ok {
+		if _, ok := aliases.paths[path]; ok {
+			return true
+		}
+		if info, err := os.Stat(path); err == nil && aliases.identities.Contains(info) {
 			return true
 		}
 		parent := filepath.Dir(path)
@@ -141,6 +170,109 @@ func pathCoveredByAliases(rawPath string, aliases map[string]struct{}) bool {
 			return false
 		}
 	}
+}
+
+type workspaceHistoryCall struct {
+	done   chan struct{}
+	result []agents.HostWorkspace
+}
+
+type workspaceHistoryFlights struct {
+	mu    sync.Mutex
+	calls map[string]*workspaceHistoryCall
+}
+
+func (f *workspaceHistoryFlights) run(ctx context.Context, key string, scan func(context.Context) []agents.HostWorkspace) []agents.HostWorkspace {
+	if ctx.Err() != nil {
+		return nil
+	}
+	f.mu.Lock()
+	call := f.calls[key]
+	if call == nil {
+		call = &workspaceHistoryCall{done: make(chan struct{})}
+		if f.calls == nil {
+			f.calls = make(map[string]*workspaceHistoryCall)
+		}
+		f.calls[key] = call
+		go func() {
+			// A caller can leave without cancelling the shared scan for other waiters.
+			scanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			defer cancel()
+			call.result = scan(scanCtx)
+			f.mu.Lock()
+			delete(f.calls, key)
+			close(call.done)
+			f.mu.Unlock()
+		}()
+	}
+	f.mu.Unlock()
+	select {
+	case <-call.done:
+		if ctx.Err() == nil {
+			return call.result
+		}
+	case <-ctx.Done():
+	}
+	return nil
+}
+
+func (s *Server) scanHostWorkspaceHistory(ctx context.Context, extraProfiles map[string][]string) []agents.HostWorkspace {
+	if ctx.Err() != nil {
+		return nil
+	}
+	opts := s.cfg.DiscoveryOptions
+	if opts.Home == "" {
+		opts.Home, _ = os.UserHomeDir()
+	}
+	if opts.Home != "" {
+		opts.Home = filepath.Clean(opts.Home)
+	}
+	kinds := agents.AllowedKinds()
+	if len(opts.Kinds) > 0 {
+		kinds = agents.NormalizeKinds(opts.Kinds)
+	}
+	// Resolve the environment-provided profile paths once for both the key and the scan.
+	opts.RuntimeOverrides = maps.Clone(opts.RuntimeOverrides)
+	if opts.RuntimeOverrides == nil {
+		opts.RuntimeOverrides = make(map[string]agents.HostOverride)
+	}
+	profiles := make(map[string][]string)
+	for _, kind := range kinds {
+		if ctx.Err() != nil {
+			return nil
+		}
+		switch kind {
+		case agents.HostCodex, agents.HostClaudeCode, agents.HostPi:
+			override := opts.RuntimeOverrides[kind]
+			if override.ProfileDir == "" {
+				override.ProfileDir = agents.DefaultProfileDir(kind, opts)
+			}
+			if override.ProfileDir != "" {
+				override.ProfileDir = filepath.Clean(override.ProfileDir)
+			}
+			opts.RuntimeOverrides[kind] = override
+			for _, dir := range extraProfiles[kind] {
+				if ctx.Err() != nil {
+					return nil
+				}
+				profiles[kind] = append(profiles[kind], filepath.Clean(dir))
+			}
+			slices.Sort(profiles[kind])
+			if len(profiles[kind]) != 0 {
+				profiles[kind] = slices.Compact(profiles[kind])
+			}
+		}
+	}
+	opts.Environ = func(string) string { return "" }
+	key, _ := json.Marshal(struct {
+		Home      string
+		Kinds     []string
+		Overrides map[string]agents.HostOverride
+		Profiles  map[string][]string
+	}{opts.Home, kinds, opts.RuntimeOverrides, profiles})
+	return s.workspaceHistory.run(ctx, string(key), func(scanCtx context.Context) []agents.HostWorkspace {
+		return agents.DiscoverHostWorkspacesForProfiles(scanCtx, opts, profiles)
+	})
 }
 
 func (s *Server) listDiscoveredWorkspaces(w http.ResponseWriter, r *http.Request) {
@@ -155,17 +287,10 @@ func (s *Server) listDiscoveredWorkspaces(w http.ResponseWriter, r *http.Request
 		writeDomainError(w, err)
 		return
 	}
-	managedAliases := make(map[string]struct{}, len(projects))
+	managedAliases := managedWorkspaceAliases{paths: make(map[string]struct{}, len(projects))}
 	for _, p := range projects {
 		for _, alias := range p.Aliases {
-			clean := filepath.Clean(strings.TrimSpace(alias))
-			if clean == "" || !filepath.IsAbs(clean) {
-				continue
-			}
-			managedAliases[clean] = struct{}{}
-			if resolved, err := filepath.EvalSymlinks(clean); err == nil && filepath.IsAbs(resolved) {
-				managedAliases[filepath.Clean(resolved)] = struct{}{}
-			}
+			managedAliases.add(alias)
 		}
 	}
 	registeredAgents, err := s.cfg.Store.ListAgents(ctx, true)
@@ -174,34 +299,45 @@ func (s *Server) listDiscoveredWorkspaces(w http.ResponseWriter, r *http.Request
 		return
 	}
 	agentKinds := make(map[string]string, len(registeredAgents))
+	extraProfiles := make(map[string][]string)
 	for _, a := range registeredAgents {
-		if strings.TrimSpace(a.Kind) != "" {
-			agentKinds[a.ID] = strings.TrimSpace(a.Kind)
+		kind := strings.TrimSpace(a.Kind)
+		if kind != "" {
+			agentKinds[a.ID] = kind
+			if profile := strings.TrimSpace(a.HostProfile); profile != "" && !a.Archived && strings.TrimSpace(a.RetiredAt) == "" {
+				extraProfiles[kind] = append(extraProfiles[kind], profile)
+			}
 		}
 	}
 	seen := make(map[string]struct{}, len(rows))
-	out := make([]discoveredWorkspaceView, 0, len(rows))
-	for _, row := range rows {
-		info, err := os.Stat(row.WorkspacePath)
-		if err != nil || !info.IsDir() {
-			continue
+	var seenIdentities agents.FileIdentitySet
+	include := func(cleanPath string) bool {
+		if !filepath.IsAbs(cleanPath) || ctx.Err() != nil {
+			return false
 		}
-		cleanPath := filepath.Clean(row.WorkspacePath)
-		if pathCoveredByAliases(cleanPath, managedAliases) {
-			continue
+		info, err := os.Stat(cleanPath)
+		if err != nil || !info.IsDir() || pathCoveredByAliases(cleanPath, &managedAliases) {
+			return false
 		}
 		dedupKey := cleanPath
-		if resolved, err := filepath.EvalSymlinks(cleanPath); err == nil && filepath.IsAbs(resolved) {
-			resolved = filepath.Clean(resolved)
-			if resolved != cleanPath && pathCoveredByAliases(resolved, managedAliases) {
-				continue
+		if resolved, err := filepath.EvalSymlinks(cleanPath); err == nil && resolved != cleanPath {
+			if pathCoveredByAliases(resolved, &managedAliases) {
+				return false
 			}
 			dedupKey = resolved
 		}
-		if _, dup := seen[dedupKey]; dup {
-			continue
+		if _, dup := seen[dedupKey]; dup || !seenIdentities.Add(info) {
+			return false
 		}
 		seen[dedupKey] = struct{}{}
+		return true
+	}
+	out := make([]discoveredWorkspaceView, 0, len(rows))
+	for _, row := range rows {
+		cleanPath := filepath.Clean(row.WorkspacePath)
+		if !include(cleanPath) {
+			continue
+		}
 		kind := strings.TrimSpace(row.AgentKind)
 		if kind == "" && row.AgentID != "" {
 			kind = agentKinds[row.AgentID]
@@ -222,30 +358,14 @@ func (s *Server) listDiscoveredWorkspaces(w http.ResponseWriter, r *http.Request
 	}
 	if s.cfg.DiscoverHostWorkspaces && len(out) < 50 {
 		hostAdded := 0
-		for _, hw := range agents.DiscoverHostWorkspaces(s.cfg.DiscoveryOptions) {
-			if hostAdded >= 20 || len(out) >= 50 {
+		for _, hw := range s.scanHostWorkspaceHistory(ctx, extraProfiles) {
+			if hostAdded >= 20 || len(out) >= 50 || ctx.Err() != nil {
 				break
 			}
 			cleanPath := filepath.Clean(strings.TrimSpace(hw.Path))
-			if cleanPath == "" || !filepath.IsAbs(cleanPath) {
+			if !include(cleanPath) {
 				continue
 			}
-			info, err := os.Stat(cleanPath)
-			if err != nil || !info.IsDir() || pathCoveredByAliases(cleanPath, managedAliases) {
-				continue
-			}
-			dedupKey := cleanPath
-			if resolved, err := filepath.EvalSymlinks(cleanPath); err == nil && filepath.IsAbs(resolved) {
-				resolved = filepath.Clean(resolved)
-				if resolved != cleanPath && pathCoveredByAliases(resolved, managedAliases) {
-					continue
-				}
-				dedupKey = resolved
-			}
-			if _, dup := seen[dedupKey]; dup {
-				continue
-			}
-			seen[dedupKey] = struct{}{}
 			name := strings.TrimSpace(hw.Name)
 			if name == "" {
 				name = filepath.Base(cleanPath)

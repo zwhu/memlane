@@ -3148,7 +3148,9 @@ func TestGatewayWireParityHookBindingMismatchWithHistory(t *testing.T) {
 	}
 	desktop := desktopRows.Connections[0]
 	if desktop.ID != agentID || !desktop.NeedsHookRepair || desktop.EnvironmentVerified || desktop.NewSessions != 1 || desktop.LastReceiptAt <= 0 ||
+		desktop.Status != "configured_pending_new_session" || desktop.PluginVersion != "memlane-hook" ||
 		desktop.Capture == nil || desktop.Capture.State != "needs_hook_repair" || desktop.Capture.Reason != "hook_binding_mismatch" ||
+		desktop.Capture.Permission != "observed" || desktop.Capture.CheckedAt <= 0 ||
 		desktop.Capture.LastSavedAt != desktop.LastReceiptAt {
 		t.Fatalf("desktop connection should require hook repair with capture history: %+v, capture=%+v", desktop, desktop.Capture)
 	}
@@ -3160,7 +3162,9 @@ func TestGatewayWireParityHookBindingMismatchWithHistory(t *testing.T) {
 	}
 	row := apiRows.Connections[0]
 	if row.ID != agentID || !row.NeedsHookRepair || row.EnvironmentVerified || row.NewSessions != 1 || row.LastReceiptAt <= 0 ||
+		row.Status != "configured_pending_new_session" || row.PluginVersion != "memlane-hook" ||
 		row.Capture == nil || row.Capture.State != "needs_hook_repair" || row.Capture.Reason != "hook_binding_mismatch" ||
+		row.Capture.Permission != "observed" || row.Capture.CheckedAt <= 0 ||
 		row.Capture.SavedCount != 1 || row.Capture.LastSavedAt != row.LastReceiptAt {
 		t.Fatalf("API connection should require hook repair with capture history: %+v, capture=%+v", row, row.Capture)
 	}
