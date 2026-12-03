@@ -81,7 +81,7 @@
 
 ### 3.1 宿主接入原则
 - **唯一决策点**：是否允许采集、项目权限校验（`none` / `read` / `maintain`，坚持电脑级连接零默认项目授权红线）、去重与入队，100% 在 Go 接入网关（`core/gateway`）一处裁决；宿主侧保持无状态哑转发。
-- **项目初始授权（方案 A）**：电脑级连接仅建立 Agent 身份与凭据，对已有项目、通用记忆及受保护项目 `ml-user-profiles` 的权限均为 `none`。创建或一键加入新的非保护项目时，项目与初始 ACL 在同一事务写入，活跃 Agent 默认获得 `maintain`（读写），用户可在「创建项目」中逐个关闭授权。关联已有数据组沿用原权限，不扩大访问范围。`ml-user-profiles` 始终拒绝 Agent 访问，创建时只接受 `none` 初始授权。
+- **项目初始授权（方案 A）**：电脑级连接仅建立 Agent 身份与凭据，对已有项目、通用记忆及受保护项目 `ml-user-profiles` 的权限均为 `none`。创建或一键加入新的非保护项目时，项目与初始 ACL 在同一事务写入，活跃 Agent 默认获得 `maintain`（读写），用户可在「创建项目」中逐个关闭授权。通过 `dataset_id` 或 `code_dataset_id` 关联已有数据组时，省略 `agent_access` 会保留既有默认权限及仍存的项目 ACL，默认权限为 `none` 的已接入 Agent 不会获得方案 A 的 `maintain`。移除项目会清理该项目原有的 ACL 覆盖。显式提供 `agent_access` 时按该字段设置初始授权。`ml-user-profiles` 始终拒绝 Agent 访问，创建时只接受 `none` 初始授权。
 - Hook 自动采集与 MCP `remember` 分别校验各自的授权条件，随后由 `core/domain` 在同一事务中核对采集回执、检查新增积压的条数与字节数并登记任务。相同请求重放可取回已有任务；MCP 可在原请求内执行新任务并返回保存结果。
 - **Agent 模型代理归 Go**：`agent_bridge` 作为本地 OpenAI 兼容 HTTP 接口转发至本机 Agent CLI 子进程，已由 `kit/agents/bridge` 与 `core/gateway/completion` 实现，不再依赖 Python 补全端点。
 - **仅改受管项**：安装与配置写入只修改明确带有 Memlane 受管标识的条目，严禁触碰用户无关第三方插件、MCP、密钥与历史会话。

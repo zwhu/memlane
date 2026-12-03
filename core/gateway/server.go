@@ -119,7 +119,7 @@ type Server struct {
 	catalogSync  catalogSyncCoordinator
 
 	hookErrorsMu   sync.Mutex
-	lastHookErrors map[string]agentHookErrorRecord
+	lastHookErrors map[string]agentHookErrorSlots
 
 	workspaceHistory workspaceHistoryFlights
 
@@ -153,23 +153,34 @@ type agentHookErrorRecord struct {
 	Script, ErrorType, Reason, ProjectID string
 }
 
+type agentHookErrorSlots struct {
+	capture *agentHookErrorRecord
+	recall  *agentHookErrorRecord
+}
+
 func (s *Server) recordHookError(agentID, script, errorType, reason, projectID string) {
 	s.hookErrorsMu.Lock()
 	defer s.hookErrorsMu.Unlock()
 	if s.lastHookErrors == nil {
-		s.lastHookErrors = make(map[string]agentHookErrorRecord)
+		s.lastHookErrors = make(map[string]agentHookErrorSlots)
 	}
-	s.lastHookErrors[agentID] = agentHookErrorRecord{
+	record := &agentHookErrorRecord{
 		At:     float64(time.Now().UnixMicro()) / 1e6,
 		Script: script, ErrorType: errorType, Reason: reason, ProjectID: projectID,
 	}
+	slots := s.lastHookErrors[agentID]
+	if errorType == "dataset_read_denied" {
+		slots.recall = record
+	} else {
+		slots.capture = record
+	}
+	s.lastHookErrors[agentID] = slots
 }
 
-func (s *Server) getHookError(agentID string) (agentHookErrorRecord, bool) {
+func (s *Server) getHookErrors(agentID string) agentHookErrorSlots {
 	s.hookErrorsMu.Lock()
 	defer s.hookErrorsMu.Unlock()
-	record, ok := s.lastHookErrors[agentID]
-	return record, ok
+	return s.lastHookErrors[agentID]
 }
 
 func (s *Server) clearHookErrorForAgent(agentID string) {
@@ -178,29 +189,50 @@ func (s *Server) clearHookErrorForAgent(agentID string) {
 	delete(s.lastHookErrors, agentID)
 }
 
-func (s *Server) clearHookErrorIfSame(agentID string, target agentHookErrorRecord) {
+func (s *Server) clearHookErrorIfSame(agentID string, target *agentHookErrorRecord) {
 	s.hookErrorsMu.Lock()
 	defer s.hookErrorsMu.Unlock()
-	if s.lastHookErrors[agentID] == target {
+	slots := s.lastHookErrors[agentID]
+	if slots.capture == target {
+		slots.capture = nil
+	}
+	if slots.recall == target {
+		slots.recall = nil
+	}
+	s.saveHookErrorSlotsLocked(agentID, slots)
+}
+
+func (s *Server) saveHookErrorSlotsLocked(agentID string, slots agentHookErrorSlots) {
+	if slots.capture == nil && slots.recall == nil {
 		delete(s.lastHookErrors, agentID)
+	} else {
+		s.lastHookErrors[agentID] = slots
+	}
+}
+
+func (slots *agentHookErrorSlots) clearProject(projectID string) {
+	if slots.capture != nil && slots.capture.ProjectID == projectID {
+		slots.capture = nil
+	}
+	if slots.recall != nil && slots.recall.ProjectID == projectID {
+		slots.recall = nil
 	}
 }
 
 func (s *Server) clearHookErrorForProjectAgent(projectID, agentID string) {
 	s.hookErrorsMu.Lock()
 	defer s.hookErrorsMu.Unlock()
-	if record, ok := s.lastHookErrors[agentID]; ok && record.ProjectID == projectID {
-		delete(s.lastHookErrors, agentID)
-	}
+	slots := s.lastHookErrors[agentID]
+	slots.clearProject(projectID)
+	s.saveHookErrorSlotsLocked(agentID, slots)
 }
 
 func (s *Server) clearHookErrorsForProject(projectID string) {
 	s.hookErrorsMu.Lock()
 	defer s.hookErrorsMu.Unlock()
-	for agentID, record := range s.lastHookErrors {
-		if record.ProjectID == projectID {
-			delete(s.lastHookErrors, agentID)
-		}
+	for agentID, slots := range s.lastHookErrors {
+		slots.clearProject(projectID)
+		s.saveHookErrorSlotsLocked(agentID, slots)
 	}
 }
 

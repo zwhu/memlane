@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1128,6 +1129,34 @@ func TestConnectionsLastHookErrorForRecallKeepsCaptureStatus(t *testing.T) {
 	}
 }
 
+func TestConnectionsRecallDenialDoesNotHideCaptureDenial(t *testing.T) {
+	h := newHookErrorHarness(t, false)
+	h.saveReceipt(h.project.DatasetID, "historical", time.Now().Add(-time.Minute))
+	h.setACL(`{"access":"none"}`)
+	h.hook("/ingest", "", http.StatusForbidden, "dataset_write_denied")
+	h.hook("/recall", "", http.StatusForbidden, "dataset_read_denied")
+	row := h.assertDiagnostic("/ingest", "dataset_write_denied", "project_write_denied")
+	if row["environment_verified"] == true || row["last_receipt_at"] == nil {
+		t.Fatalf("historical receipt concealed current capture denial: %+v", row)
+	}
+
+	// Restoring capture on the original project reveals the recall denial on the other project.
+	other := domain.Project{ID: "other", Name: "Other", DatasetID: "other-dataset", AutoCapture: true, Aliases: []string{t.TempDir()}}
+	if err := h.store.UpsertProject(t.Context(), other); err != nil {
+		t.Fatal(err)
+	}
+	none := domain.AccessNone
+	if err := h.store.SetACLOverride(t.Context(), domain.ACLOverride{
+		TargetKind: "project", TargetID: other.ID, AgentID: h.agent.ID, Access: &none,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.request(http.MethodPost, "/recall", h.payload(other.Aliases[0], ""), agentHeaders(hookErrorToken),
+		http.StatusForbidden, "dataset_read_denied")
+	h.setACL(`{"access":"maintain"}`)
+	h.assertDiagnostic("/recall", "dataset_read_denied", "healthy")
+}
+
 func TestConnectionsLastHookErrorRequiresAssociatedAuthenticatedHook(t *testing.T) {
 	h := newHookErrorHarness(t, false)
 	h.setACL(`{"access":"none"}`)
@@ -1183,6 +1212,52 @@ func TestConnectionsLastHookErrorClearsWhenPolicyChanges(t *testing.T) {
 	})
 }
 
+func TestConnectionsWriteDenialSurvivesUnrelatedPolicyChanges(t *testing.T) {
+	h := newHookErrorHarness(t, false)
+	h.setAutoCapture(false)
+	h.setACL(`{"access":"read"}`)
+	h.hook("/ingest", "", http.StatusForbidden, "dataset_write_denied")
+	h.setACL(`{"access":"read"}`)
+	h.assertDiagnostic("/ingest", "dataset_write_denied", "project_write_denied")
+	h.request(http.MethodPut, "/v1/projects/"+h.project.ID+"/overrides",
+		fmt.Sprintf(`{"agent_id":%q,"fields":{"auto_process":true}}`, h.agent.ID), mgmtHeaders(), http.StatusOK, "")
+	h.assertDiagnostic("/ingest", "dataset_write_denied", "project_write_denied")
+	h.setAutoCapture(true)
+	h.assertDiagnostic("/ingest", "dataset_write_denied", "project_write_denied")
+	h.setAutoCapture(false)
+	h.request(http.MethodPatch, hookErrorProjectPath, `{"auto_capture":true}`, mgmtHeaders(), http.StatusOK, "")
+	h.assertDiagnostic("/ingest", "dataset_write_denied", "project_write_denied")
+
+	h.request(http.MethodDelete, hookErrorProjectPath+"/acl/"+h.agent.ID, "", mgmtHeaders(), http.StatusNoContent, "")
+	acl, err := h.store.EvaluateProjectACL(t.Context(), h.project.ID, h.agent.ID)
+	if err != nil || acl.Access != domain.AccessMaintain {
+		t.Fatalf("deleting override must restore the legacy policy: %+v, %v", acl, err)
+	}
+	// Reapply the denial before polling to prove DELETE cleared the old diagnostic immediately.
+	read := domain.AccessRead
+	if err := h.store.SetACLOverride(t.Context(), domain.ACLOverride{
+		TargetKind: "project", TargetID: h.project.ID, AgentID: h.agent.ID, Access: &read,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.assertClear()
+}
+
+func TestConnectionsAutoCaptureEnableKeepsUnresolvedDenials(t *testing.T) {
+	h := newHookErrorHarness(t, false)
+	h.setACL(`{"access":"maintain","capture":false}`)
+	h.setAutoCapture(false)
+	h.hook("/session-end", "", http.StatusForbidden, "capture_paused")
+	h.setAutoCapture(true)
+	h.assertDiagnostic("/session-end", "capture_paused", "project_disabled")
+	h.setACL(`{"access":"maintain","capture":true}`)
+	h.assertClear()
+	h.setACL(`{"access":"none"}`)
+	h.hook("/recall", "", http.StatusForbidden, "dataset_read_denied")
+	h.setAutoCapture(true)
+	h.assertDiagnostic("/recall", "dataset_read_denied", "waiting_session")
+}
+
 func TestConnectionsLastHookErrorClearsOnAcceptedIngest(t *testing.T) {
 	h := newHookErrorHarness(t, false)
 	h.setAutoCapture(false)
@@ -1208,7 +1283,7 @@ func TestConnectionsLastHookErrorClearsOnSavedReceiptAtSameMicrosecond(t *testin
 	if err := h.store.MarkCaptureReceiptSaved(t.Context(), captureKey, "saved-entry"); err != nil {
 		t.Fatal(err)
 	}
-	savedAt := domain.FormatUTCMicro(time.UnixMicro(int64(at * 1e6)))
+	savedAt := domain.FormatUTCMicro(time.UnixMicro(int64(math.Round(at * 1e6))))
 	if _, err := h.store.DB().ExecContext(t.Context(), `UPDATE conversation SET receipt_updated_at=?,capture_phase_at=?
 		WHERE record_kind='message' AND capture_key=?`, savedAt, savedAt, captureKey); err != nil {
 		t.Fatal(err)
@@ -1216,6 +1291,131 @@ func TestConnectionsLastHookErrorClearsOnSavedReceiptAtSameMicrosecond(t *testin
 	row = h.connection()
 	if row["last_hook_error"] != nil || row["last_receipt_at"] != at {
 		t.Fatalf("receipt at %f did not supersede denial: %+v", at, row)
+	}
+}
+
+func TestConnectionsOtherProjectCaptureAndReceiptKeepDenial(t *testing.T) {
+	h := newHookErrorHarness(t, false)
+	other := domain.Project{ID: "allowed-project", Name: "Allowed", DatasetID: "allowed-dataset", AutoCapture: true, Aliases: []string{t.TempDir()}}
+	if err := h.store.UpsertProject(t.Context(), other); err != nil {
+		t.Fatal(err)
+	}
+	h.setACL(`{"access":"read"}`)
+	h.hook("/ingest", "", http.StatusForbidden, "dataset_write_denied")
+	row := h.assertDiagnostic("/ingest", "dataset_write_denied", "project_write_denied")
+	at := row["last_hook_error"].(map[string]any)["at"].(float64)
+
+	out := h.request(http.MethodPost, "/ingest", h.payload(other.Aliases[0], "manual"), agentHeaders(hookErrorToken),
+		http.StatusAccepted, "")
+	if out["accepted"] != true || out["project_id"] != other.ID {
+		t.Fatalf("expected an accepted ingest for %s, got %+v", other.ID, out)
+	}
+	h.assertDiagnostic("/ingest", "dataset_write_denied", "project_write_denied")
+
+	h.saveReceipt(other.DatasetID, "other-project", time.UnixMicro(int64(math.Round(at*1e6))+1))
+	row = h.assertDiagnostic("/ingest", "dataset_write_denied", "project_write_denied")
+	if savedAt, _ := row["last_receipt_at"].(float64); savedAt <= at || row["environment_verified"] == true {
+		t.Fatalf("later receipt for another project concealed the denial: %+v", row)
+	}
+}
+
+func TestConnectionsReconcileBindingClearsHookErrors(t *testing.T) {
+	for _, field := range []string{"key_file", "host_profile"} {
+		t.Run(field, func(t *testing.T) {
+			h := newHookErrorHarness(t, false)
+			h.setACL(`{"access":"none"}`)
+			h.hook("/ingest", "", http.StatusForbidden, "dataset_write_denied")
+			h.hook("/recall", "", http.StatusForbidden, "dataset_read_denied")
+			originalBinding := piHookErrorBindingPath(h.agent.HostProfile)
+			info, err := os.Stat(originalBinding)
+			if err != nil {
+				t.Fatal(err)
+			}
+			request := map[string]any{"id": h.agent.ID, "kind": h.agent.Kind, "reconcile": true}
+			reconcile := func() {
+				body, err := json.Marshal(request)
+				if err != nil {
+					t.Fatal(err)
+				}
+				h.request(http.MethodPost, "/api/agents", string(body), mgmtHeaders(), http.StatusOK, "")
+			}
+			reconcile()
+			h.assertDiagnostic("/ingest", "dataset_write_denied", "project_write_denied")
+
+			keyFile, profile := h.agent.KeyFile, h.agent.HostProfile
+			if field == "key_file" {
+				keyFile = filepath.Join(t.TempDir(), "replacement.key")
+				writeHookStatusConfig(t, keyFile, hookErrorToken+"\n")
+				request[field] = keyFile
+			} else {
+				profile = t.TempDir()
+				request[field] = profile
+			}
+			if _, err := hooks.InstallHostConfig(hooks.InstallOptions{
+				Host: agents.HostPi, ProfileDir: profile, GatewayURL: hookErrorGatewayURL, KeyFile: keyFile, Apply: true,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			// Keep the original mtime so config inspection cannot clear the slots on its own.
+			if err := os.Chtimes(piHookErrorBindingPath(profile), info.ModTime(), info.ModTime()); err != nil {
+				t.Fatal(err)
+			}
+			reconcile()
+			h.assertClear()
+		})
+	}
+}
+
+func TestConnectionsHookConfigRewriteClearsPreUpdateDenial(t *testing.T) {
+	h := newHookErrorHarness(t, false)
+	h.setACL(`{"access":"read"}`)
+	h.hook("/ingest", "", http.StatusForbidden, "dataset_write_denied")
+	row := h.assertDiagnostic("/ingest", "dataset_write_denied", "project_write_denied")
+	at := row["last_hook_error"].(map[string]any)["at"].(float64)
+	changed := time.UnixMicro(int64(math.Round(at*1e6)) + 1)
+	binding := piHookErrorBindingPath(h.agent.HostProfile)
+	data, err := os.ReadFile(binding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeHookStatusConfig(t, binding, string(data)+"\n")
+	if err := os.Chtimes(binding, changed, changed); err != nil {
+		t.Fatal(err)
+	}
+	h.assertClear()
+}
+
+func TestConnectionsHookErrorLiveCheckFailureRetainsDiagnostic(t *testing.T) {
+	for _, view := range []string{"registered_projects", "project_acl_overrides"} {
+		t.Run(view, func(t *testing.T) {
+			h := newHookErrorHarness(t, false)
+			h.saveReceipt(h.project.DatasetID, "historical", time.Now().Add(-time.Minute))
+			h.setACL(`{"access":"read"}`)
+			h.hook("/ingest", "", http.StatusForbidden, "dataset_write_denied")
+			record := h.assertDiagnostic("/ingest", "dataset_write_denied", "project_write_denied")["last_hook_error"]
+
+			db := h.store.DB()
+			var restoreSQL string
+			if err := db.QueryRowContext(t.Context(), "SELECT sql FROM sqlite_schema WHERE type='view' AND name=?", view).Scan(&restoreSQL); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.ExecContext(t.Context(), "DROP VIEW "+view); err != nil {
+				t.Fatal(err)
+			}
+			row := h.connection()
+			capture := row["capture"].(map[string]any)
+			if capture["state"] != "check_failed" || capture["reason"] != "hook_error_check_failed" ||
+				capture["permission"] != "observed" || capture["saved_count"] != float64(1) || row["plugin_version"] != "memlane-pi" ||
+				row["environment_verified"] == true || !reflect.DeepEqual(record, row["last_hook_error"]) {
+				t.Fatalf("live check failure lost the diagnostic or showed healthy capture: %+v", row)
+			}
+			if _, err := db.ExecContext(t.Context(), restoreSQL); err != nil {
+				t.Fatal(err)
+			}
+			if got := h.assertDiagnostic("/ingest", "dataset_write_denied", "project_write_denied")["last_hook_error"]; !reflect.DeepEqual(record, got) {
+				t.Fatalf("diagnostic changed across transient failure: got %+v, want %+v", got, record)
+			}
+		})
 	}
 }
 
@@ -1263,9 +1463,14 @@ type hookErrorHarness struct {
 	workspace string
 }
 
+const hookErrorGatewayURL = "http://127.0.0.1:18174"
+
+func piHookErrorBindingPath(profile string) string {
+	return filepath.Join(profile, "extensions", "memlane-cognee", "host-binding.json")
+}
+
 func newHookErrorHarness(t *testing.T, protected bool) *hookErrorHarness {
 	t.Helper()
-	const gatewayURL = "http://127.0.0.1:18174"
 	home := t.TempDir()
 	profile := filepath.Join(home, "pi-profile")
 	workspace := filepath.Join(home, hookErrorWorkspace)
@@ -1276,7 +1481,7 @@ func newHookErrorHarness(t *testing.T, protected bool) *hookErrorHarness {
 	keyFile := filepath.Join(home, "pi.key")
 	writeHookStatusConfig(t, keyFile, hookErrorToken+"\n")
 	if _, err := hooks.InstallHostConfig(hooks.InstallOptions{
-		Host: agents.HostPi, ProfileDir: profile, GatewayURL: gatewayURL, KeyFile: keyFile, Apply: true,
+		Host: agents.HostPi, ProfileDir: profile, GatewayURL: hookErrorGatewayURL, KeyFile: keyFile, Apply: true,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -1300,7 +1505,7 @@ func newHookErrorHarness(t *testing.T, protected bool) *hookErrorHarness {
 	}
 	eng := newContractMockEngine()
 	srv, err := gateway.NewServer(gateway.Config{
-		Store: store, Engine: eng, ManagementToken: contractMgmtToken, GatewayURL: gatewayURL,
+		Store: store, Engine: eng, ManagementToken: contractMgmtToken, GatewayURL: hookErrorGatewayURL,
 		DiscoveryOptions: agents.DiscoveryOptions{
 			Home: home, Kinds: []string{agents.HostPi}, AppDirs: []string{home},
 			LookPath: func(string) (string, error) { return "", os.ErrNotExist },
@@ -1322,6 +1527,25 @@ func newHookErrorHarness(t *testing.T, protected bool) *hookErrorHarness {
 func (h *hookErrorHarness) setACL(body string) {
 	h.t.Helper()
 	h.request(http.MethodPut, hookErrorProjectPath+"/acl/"+h.agent.ID, body, mgmtHeaders(), http.StatusOK, "")
+}
+
+func (h *hookErrorHarness) saveReceipt(datasetID, key string, at time.Time) {
+	h.t.Helper()
+	ctx := h.t.Context()
+	if _, _, err := h.store.ReserveCaptureReceipt(ctx, domain.CaptureReceipt{
+		CaptureKey: key, UserID: h.agent.PrincipalID, DatasetID: datasetID, SessionID: key,
+		MessageID: "saved-message", PayloadSHA256: "saved-sha", EntryType: "capture_qa",
+	}); err != nil {
+		h.t.Fatal(err)
+	}
+	if err := h.store.MarkCaptureReceiptSaved(ctx, key, "saved-entry"); err != nil {
+		h.t.Fatal(err)
+	}
+	savedAt := domain.FormatUTCMicro(at)
+	if _, err := h.store.DB().ExecContext(ctx, `UPDATE conversation SET receipt_updated_at=?,capture_phase_at=?
+		WHERE record_kind='message' AND capture_key=?`, savedAt, savedAt, key); err != nil {
+		h.t.Fatal(err)
+	}
 }
 
 func (h *hookErrorHarness) setAutoCapture(enabled bool) {

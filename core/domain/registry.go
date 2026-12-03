@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/google/uuid"
@@ -53,7 +54,12 @@ func ValidateAccessLevel(access AccessLevel) error {
 }
 
 func IsProtectedProject(name, datasetName string) bool {
-	return name == "ml-user-profiles" || datasetName == "ml-user-profiles"
+	return strings.EqualFold(strings.TrimSpace(name), "ml-user-profiles") ||
+		strings.EqualFold(strings.TrimSpace(datasetName), "ml-user-profiles")
+}
+
+func isProtectedProject(p Project) bool {
+	return IsProtectedProject(p.Name, p.DatasetName) || IsProtectedProject(p.ID, p.DatasetID)
 }
 
 type Project struct {
@@ -154,22 +160,27 @@ func (s *Store) UpsertProject(ctx context.Context, p Project) error {
 		}
 		return execSQL(ctx, tx, `INSERT INTO registry(record_kind,target_kind,target_id,agent_id,access)
 			SELECT 'acl','project',?,id,'none' FROM registered_agents WHERE archived=0 AND retired_at='' AND (? OR default_access='none')
-			ON CONFLICT DO NOTHING`, p.ID, IsProtectedProject(p.Name, p.DatasetName))
+			ON CONFLICT DO NOTHING`, p.ID, isProtectedProject(p))
 	})
 }
 
 // ValidateProjectInitialACL checks the grants before the gateway revokes code paths.
 // CreateProjectWithACL validates them again in the write transaction.
 func (s *Store) ValidateProjectInitialACL(ctx context.Context, p Project, initialACL map[string]AccessLevel) error {
-	protected := IsProtectedProject(p.Name, p.DatasetName) || IsProtectedProject(p.ID, p.DatasetID)
-	return validateProjectInitialACL(ctx, s.db, p.ID, protected, initialACL)
+	return validateProjectInitialACL(ctx, s.db, p.ID, isProtectedProject(p), initialACL)
 }
 
 func validateProjectInitialACL(ctx context.Context, db sqlReader, projectID string, protected bool, initialACL map[string]AccessLevel) error {
-	for agentID, access := range initialACL {
-		if agentID == "" || strings.TrimSpace(agentID) != agentID {
+	agentIDs := make([]string, 0, len(initialACL))
+	for agentID := range initialACL {
+		agentIDs = append(agentIDs, agentID)
+	}
+	slices.Sort(agentIDs)
+	for _, agentID := range agentIDs {
+		if strings.TrimSpace(agentID) == "" {
 			return ErrInvalidArgument
 		}
+		access := initialACL[agentID]
 		if err := ValidateAccessLevel(access); err != nil {
 			return err
 		}
@@ -201,7 +212,7 @@ func (s *Store) CreateProjectWithACL(ctx context.Context, p Project, initialACL 
 		}
 	}
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
-		protected := IsProtectedProject(p.Name, p.DatasetName) || IsProtectedProject(p.ID, p.DatasetID)
+		protected := isProtectedProject(p)
 		if err := validateProjectInitialACL(ctx, tx, p.ID, protected, initialACL); err != nil {
 			return err
 		}
@@ -233,19 +244,34 @@ func (s *Store) CreateProjectWithACL(ctx context.Context, p Project, initialACL 
 			}
 		}
 
+		if protected {
+			if err := execSQL(ctx, tx, `UPDATE registry SET access='none', capture=NULL, auto_process=NULL
+				WHERE record_kind='acl' AND target_kind='project' AND target_id=?`, p.ID); err != nil {
+				return err
+			}
+		}
+		insertACL := `INSERT INTO registry(record_kind,target_kind,target_id,agent_id,access) VALUES('acl','project',?,?,?)`
+		if protected || initialACL != nil || grantActiveMaintain {
+			insertACL += ` ON CONFLICT(target_kind,target_id,agent_id) WHERE record_kind='acl' DO UPDATE SET access=excluded.access`
+		} else {
+			insertACL += ` ON CONFLICT DO NOTHING`
+		}
 		type activeAgent struct {
-			id     string
-			access AccessLevel
+			id, retiredAt string
+			access        AccessLevel
 		}
 		active, err := queryList(ctx, tx, func(row scanner) (activeAgent, error) {
 			var a activeAgent
-			err := row.Scan(&a.id, &a.access)
+			err := row.Scan(&a.id, &a.access, &a.retiredAt)
 			return a, err
-		}, `SELECT id, default_access FROM registered_agents WHERE archived=0 AND retired_at='' ORDER BY id`)
+		}, `SELECT id, default_access, retired_at FROM registered_agents WHERE archived=0 ORDER BY id`)
 		if err != nil {
 			return err
 		}
 		for _, a := range active {
+			if strings.TrimSpace(a.retiredAt) != "" {
+				continue
+			}
 			access := AccessNone
 			switch {
 			case protected:
@@ -258,8 +284,7 @@ func (s *Store) CreateProjectWithACL(ctx context.Context, p Project, initialACL 
 			case a.access != AccessNone:
 				continue
 			}
-			if err := execSQL(ctx, tx, `INSERT INTO registry(record_kind,target_kind,target_id,agent_id,access)
-				VALUES('acl','project',?,?,?) ON CONFLICT DO NOTHING`, p.ID, a.id, access); err != nil {
+			if err := execSQL(ctx, tx, insertACL, p.ID, a.id, access); err != nil {
 				return err
 			}
 		}
@@ -325,12 +350,12 @@ func (s *Store) ListProjects(ctx context.Context) ([]Project, error) {
 
 func (s *Store) DeleteProject(ctx context.Context, id string) error {
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
-		var name, datasetID, datasetName, codeDatasetID string
+		p := Project{ID: id}
 		if err := tx.QueryRowContext(ctx, `SELECT name,dataset_id,dataset_name,code_dataset_id FROM registered_projects WHERE id=?`, id).
-			Scan(&name, &datasetID, &datasetName, &codeDatasetID); err != nil {
+			Scan(&p.Name, &p.DatasetID, &p.DatasetName, &p.CodeDatasetID); err != nil {
 			return rowError(err)
 		}
-		if IsProtectedProject(name, datasetName) || IsProtectedProject(id, datasetID) {
+		if isProtectedProject(p) {
 			return fmt.Errorf("cannot delete protected project %s: %w", id, ErrForbidden)
 		}
 		if err := requireAffected(tx.ExecContext(ctx, `DELETE FROM registry WHERE record_kind='project' AND id=?`, id)); err != nil {
@@ -366,7 +391,7 @@ func (s *Store) DeleteProject(ctx context.Context, id string) error {
 
 		now := NowUTCMicro()
 		seenDatasets := make(map[string]bool, 2)
-		for i, rawDS := range []string{datasetID, codeDatasetID} {
+		for i, rawDS := range []string{p.DatasetID, p.CodeDatasetID} {
 			canon := CatalogIdentityKey(rawDS)
 			if canon == "" || seenDatasets[canon] {
 				continue
@@ -634,7 +659,7 @@ func (s *Store) UpdateACLOverride(ctx context.Context, a ACLOverride, expected *
 	})
 }
 
-func writeACLOverride(ctx context.Context, db sqlExecer, a ACLOverride) error {
+func writeACLOverride(ctx context.Context, tx *sql.Tx, a ACLOverride) error {
 	if a.TargetKind != "project" && a.TargetKind != "common" {
 		return ErrInvalidArgument
 	}
@@ -646,7 +671,21 @@ func writeACLOverride(ctx context.Context, db sqlExecer, a ACLOverride) error {
 			return err
 		}
 	}
-	return execSQL(ctx, db, `INSERT INTO registry(record_kind,`+aclColumns+`) VALUES('acl',?,?,?,?,?,?)
+	if a.TargetKind == "project" && (a.Access != nil && *a.Access != AccessNone ||
+		a.Capture != nil && *a.Capture || a.AutoProcess != nil && *a.AutoProcess) {
+		p := Project{ID: a.TargetID}
+		if !isProtectedProject(p) {
+			err := tx.QueryRowContext(ctx, `SELECT name,dataset_id,dataset_name FROM registered_projects WHERE id=?`, p.ID).
+				Scan(&p.Name, &p.DatasetID, &p.DatasetName)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+		}
+		if isProtectedProject(p) {
+			return fmt.Errorf("protected project %s cannot grant agent access: %w", a.TargetID, ErrProjectProtected)
+		}
+	}
+	return execSQL(ctx, tx, `INSERT INTO registry(record_kind,`+aclColumns+`) VALUES('acl',?,?,?,?,?,?)
 		ON CONFLICT(target_kind,target_id,agent_id) WHERE record_kind='acl' DO UPDATE SET access=excluded.access,capture=excluded.capture,
 		auto_process=excluded.auto_process`, a.TargetKind, a.TargetID, a.AgentID, a.Access, a.Capture, a.AutoProcess)
 }
@@ -709,9 +748,6 @@ func evaluateACL(ctx context.Context, tx *sql.Tx, kind, id, agentID string, p Pr
 	if err != nil {
 		return EffectiveACL{}, err
 	}
-	if IsProtectedProject(p.Name, p.DatasetName) {
-		d.Access, d.Capture, d.AutoProcess = AccessNone, false, false
-	}
 	var agentDefault AccessLevel
 	var archived bool
 	var retiredAt string
@@ -749,6 +785,10 @@ func evaluateACL(ctx context.Context, tx *sql.Tx, kind, id, agentID string, p Pr
 	if o.AutoProcess != nil {
 		d.AutoProcess = *o.AutoProcess
 	}
+	protected := isProtectedProject(p)
+	if protected {
+		d.Access, d.Capture, d.AutoProcess = AccessNone, false, false
+	}
 	permissions := []string{}
 	switch d.Access {
 	case AccessRead:
@@ -758,6 +798,8 @@ func evaluateACL(ctx context.Context, tx *sql.Tx, kind, id, agentID string, p Pr
 	}
 	scope := "ok"
 	switch {
+	case protected:
+		scope = "default"
 	case !p.AutoCapture:
 		scope = "project"
 	case !d.Capture && o.Capture != nil:

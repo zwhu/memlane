@@ -221,6 +221,143 @@ func TestProjectCreateAgentAuthorizationOptOut(t *testing.T) {
 	assertProjectCreationIngest(t, srv.Handler(), piToken, workspace, project, http.StatusAccepted)
 }
 
+func TestProjectCreationOmitsAgentAccessAfterRetirementOrForProtectedName(t *testing.T) {
+	for _, tc := range []struct {
+		desc, name       string
+		retire, oneClick bool
+	}{
+		{desc: "manual after retirement", name: "fresh-project", retire: true},
+		{desc: "one-click after retirement", name: "fresh-project", retire: true, oneClick: true},
+		{desc: "manual protected", name: "ml-user-profiles"},
+		{desc: "one-click protected", name: "ml-user-profiles", oneClick: true},
+		{desc: "case-insensitive protected", name: "ML-USER-PROFILES"},
+	} {
+		t.Run(tc.desc, func(t *testing.T) {
+			const managementToken = "project-create-regression-management-token"
+			ctx := t.Context()
+			agent := domain.Agent{ID: "last-agent", Kind: "pi", Name: "Pi"}
+			store, err := domain.OpenStore(filepath.Join(t.TempDir(), "memlane.sqlite3"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = store.Close() })
+			if err := store.ConnectAgent(ctx, agent); err != nil {
+				t.Fatal(err)
+			}
+			srv, err := gateway.NewServer(gateway.Config{
+				Store: store, Engine: &zeroDirectStubEngine{}, ManagementToken: managementToken,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
+
+			type submission struct {
+				req map[string]json.RawMessage
+				rec *httptest.ResponseRecorder
+			}
+			submissions := make(chan submission, 1)
+			a, updates := newProjectCreationTestApp(t, managementToken, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || r.URL.Path != "/v1/projects" {
+					srv.Handler().ServeHTTP(w, r)
+					return
+				}
+				var req map[string]json.RawMessage
+				var body bytes.Buffer
+				if err := json.NewDecoder(io.TeeReader(r.Body, &body)).Decode(&req); err != nil {
+					t.Errorf("decode project submission: %v", err)
+				}
+				r.Body = io.NopCloser(io.MultiReader(&body, r.Body))
+				rec := httptest.NewRecorder()
+				srv.Handler().ServeHTTP(rec, r)
+				submissions <- submission{req, rec}
+				maps.Copy(w.Header(), rec.Header())
+				w.WriteHeader(rec.Code)
+				_, _ = w.Write(rec.Body.Bytes())
+			}))
+			root, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			workspace := filepath.Join(root, tc.name)
+			if err := os.Mkdir(workspace, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			a.openProjectCreation("")
+			drainReading(t, updates, func() bool { return a.projectCreate.Loaded && !a.projectCreate.Loading })
+			choices := a.projectCreate.AgentAccess
+			if choices[agent.ID] != "maintain" {
+				t.Fatalf("expected active agent to start with a grant, got %v", choices)
+			}
+			tt := ui.NewTester(a.View, 1200, 820)
+			tt.Frame()
+			choices[agent.ID] = "none"
+			if a.projectCreate.AgentAccess[agent.ID] != "none" {
+				t.Fatal("rendering the dialog replaced the authorization map")
+			}
+			choices[agent.ID] = "maintain"
+
+			if tc.retire {
+				req := httptest.NewRequest(http.MethodPost, "/api/agents/"+agent.ID+"/retire", nil)
+				req.Header.Set("Authorization", "Bearer "+managementToken)
+				rec := httptest.NewRecorder()
+				srv.Handler().ServeHTTP(rec, req)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("retirement status = %d, want 200", rec.Code)
+				}
+				a.RefreshProjectDirectory()
+				drainReading(t, updates, func() bool { return !a.access.Loading })
+				if len(a.access.Directory.Agents) != 0 || a.projectCreate.AgentAccess != nil {
+					t.Fatalf("stale grants after retirement: %v", a.projectCreate.AgentAccess)
+				}
+			} else {
+				a.projectCreate.Name = " " + tc.name + " "
+				tt.Frame()
+				if tt.HasText("授权 Agent") {
+					t.Fatal("protected project showed Agent authorization controls")
+				}
+			}
+			if tc.oneClick {
+				a.projectCreate.Workspaces = []DiscoveredWorkspace{{Name: tc.name, Path: workspace}}
+				tt.Frame()
+				clickProjectUI(t, tt, "一键加入项目："+tc.name)
+			} else {
+				a.projectCreate.Name = tc.name
+				if tc.name == "ml-user-profiles" {
+					captureProjectAuthorizationView(t, "project-create-protected", a.View)
+				}
+				a.projectCreate.Folder = workspace
+				a.submitProjectCreation()
+			}
+			drainReading(t, updates, func() bool { return !a.projectCreate.Saving })
+			select {
+			case submitted := <-submissions:
+				if submitted.rec.Code != http.StatusCreated || a.projectCreate.Open {
+					t.Fatalf("create status = %d, dialog open = %t, message = %q", submitted.rec.Code, a.projectCreate.Open, a.projectCreate.Message)
+				}
+				if _, ok := submitted.req["agent_access"]; ok {
+					t.Fatal("project creation sent agent_access")
+				}
+				var p AccessProject
+				if err := json.Unmarshal(submitted.rec.Body.Bytes(), &p); err != nil {
+					t.Fatal(err)
+				}
+				if p.ID == "" || p.Name != tc.name || len(p.Aliases) != 1 || p.Aliases[0] != workspace || p.IsProtected() != !tc.retire {
+					t.Fatalf("created project has unexpected name, workspace, or protection")
+				}
+				if !tc.retire {
+					acl, err := store.EvaluateProjectACL(ctx, p.ID, agent.ID)
+					if err != nil || acl.Access != domain.AccessNone {
+						t.Fatalf("protected project enabled Agent access: %+v, %v", acl, err)
+					}
+				}
+			default:
+				t.Fatal("project creation did not submit a request")
+			}
+		})
+	}
+}
+
 func captureProjectAuthorizationView(t *testing.T, name string, view func(*ui.Context)) {
 	t.Helper()
 	outDir := os.Getenv("MEMLANE_CAPTURE_UI_DIR")

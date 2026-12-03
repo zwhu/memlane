@@ -813,7 +813,7 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Age
 		response["archived"] = false
 		response["status"] = "deleted"
 	} else {
-		s.clearHookErrorForAgent(agent.ID)
+		s.clearHookErrorForProjectAgent(project.ID, agent.ID)
 	}
 	writeJSON(w, status, response)
 }
@@ -1267,7 +1267,7 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 	ctx := r.Context()
 	s.registryMu.Lock()
 	authScopes, include, commonDatasetID, resolvedProjectID, err := s.recallScopes(ctx, req, agent)
-	var staleReadDenial agentHookErrorRecord
+	var staleReadDenial *agentHookErrorRecord
 	if errors.Is(err, domain.ErrNotFound) {
 		s.observeUnassociatedWorkspace(ctx, req.hookScope, agent, "hook_recall")
 	} else if resolvedProjectID != "" {
@@ -1277,7 +1277,7 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 				s.recordHookError(agent.ID, "recall", "dataset_read_denied", "dataset_read_denied", resolvedProjectID)
 			}
 		} else if err == nil {
-			if rec, ok := s.getHookError(agent.ID); ok && rec.ProjectID == resolvedProjectID && rec.ErrorType == "dataset_read_denied" {
+			if rec := s.getHookErrors(agent.ID).recall; rec != nil && rec.ProjectID == resolvedProjectID {
 				staleReadDenial = rec
 			}
 		}
@@ -1292,7 +1292,7 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 		return
 	}
 	clearReadDenial := func() {
-		if staleReadDenial.ProjectID != "" {
+		if staleReadDenial != nil {
 			s.clearHookErrorIfSame(agent.ID, staleReadDenial)
 		}
 	}

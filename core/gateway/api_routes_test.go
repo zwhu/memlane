@@ -378,6 +378,65 @@ func TestCreateProjectInitialAgentAccess(t *testing.T) {
 	}
 }
 
+func TestCreateProjectReattachesOnlyCodeDataset(t *testing.T) {
+	projector := &reconnectProjector{}
+	s, store, _ := testServer(t, func(c *Config) { c.Projector = projector })
+	for _, tc := range []struct {
+		id, grants string
+		want       domain.AccessLevel
+	}{
+		{id: "implicit", want: domain.AccessNone},
+		{id: "explicit", grants: `,"agent_access":{"agent":"maintain"}`, want: domain.AccessMaintain},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			codeDataset := "existing-code-" + tc.id
+			body := fmt.Sprintf(`{"name":"Reconnect code","code_enabled":true,"code_dataset_id":%q%s}`, codeDataset, tc.grants)
+			p := decodeResponse[projectView](t, manage(t, s, http.MethodPost, "/api/projects", body, http.StatusCreated))
+			acl, err := store.EvaluateProjectACL(t.Context(), p.ID, "agent")
+			must(t, err)
+			if p.DatasetID == "" || p.DatasetID == codeDataset || p.CodeDatasetID != codeDataset || !p.CodeEnabled || acl.Access != tc.want {
+				t.Fatalf("reattached project = %+v, access = %s, want %s", p, acl.Access, tc.want)
+			}
+			if n := projector.calls.Load(); n != 0 {
+				t.Fatalf("reattaching only the code dataset triggered %d main catalog syncs", n)
+			}
+		})
+	}
+}
+
+func TestProtectedProjectRejectsACLUpdatesByEveryIdentifier(t *testing.T) {
+	s, store, _ := testServer(t, nil)
+	for _, tc := range []struct{ id, fields string }{
+		{"by-name", `"name":"ml-user-profiles","dataset_name":"Profiles"`},
+		{"by-normalized-name", `"name":" ML-USER-PROFILES ","dataset_name":"Profiles"`},
+		{"by-dataset-name", `"name":"Profiles","dataset_name":"ml-user-profiles"`},
+		{"ml-user-profiles", `"name":"Profiles"`},
+		{"by-dataset-id", `"name":"Profiles","dataset_id":"ml-user-profiles"`},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			body := fmt.Sprintf(`{"id":%q,%s}`, tc.id, tc.fields)
+			p := decodeResponse[projectView](t, manage(t, s, http.MethodPost, "/api/projects", body, http.StatusCreated))
+			if !p.Protected {
+				t.Fatal("project should be protected")
+			}
+			direct := "/api/projects/" + tc.id + "/acl/agent"
+			directory := "/v1/projects/" + tc.id + "/overrides"
+			for _, fields := range []string{`"access":"read"`, `"access":"maintain"`, `"capture":true`, `"auto_process":true`} {
+				requireCode(t, manage(t, s, http.MethodPut, direct, "{"+fields+"}", http.StatusForbidden), "project_protected")
+				body := `{"agent_id":"agent","fields":{` + fields + `}}`
+				requireCode(t, manage(t, s, http.MethodPut, directory, body, http.StatusForbidden), "project_protected")
+			}
+			manage(t, s, http.MethodPut, direct, `{"access":"none","capture":false,"auto_process":false}`, http.StatusOK)
+			manage(t, s, http.MethodPut, directory, `{"agent_id":"agent","fields":{"access":"none"}}`, http.StatusOK)
+			acl, err := store.EvaluateProjectACL(t.Context(), p.ID, "agent")
+			must(t, err)
+			if acl.Access != domain.AccessNone || acl.CanCapture || acl.CanAutoProcess || acl.CaptureScope != "default" {
+				t.Fatalf("protected project ACL = %+v", acl)
+			}
+		})
+	}
+}
+
 func TestListProjectsReturnsRealDefaultsAndAgentDefaultAccess(t *testing.T) {
 	s, store, _ := testServer(t, nil)
 	ctx := context.Background()

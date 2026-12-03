@@ -147,9 +147,6 @@ func (a *App) projectCreateDialog(c *ui.Context) {
 	if !s.Open {
 		return
 	}
-	if s.TargetProject == "" && !s.Saving && !s.Submitted {
-		a.syncProjectCreateAgentAccess()
-	}
 	title := "创建项目"
 	if s.TargetProject != "" {
 		title = "编辑项目"
@@ -236,7 +233,7 @@ func (a *App) projectCreateDialog(c *ui.Context) {
 							}
 						})
 					} else if s.TargetProject == "" {
-						if len(a.access.Directory.Agents) > 0 {
+						if len(a.access.Directory.Agents) > 0 && !isProtectedProjectName(s.Name) {
 							a.projectCreateAgentSection(c)
 						}
 						var chatWorkspaces, hostWorkspaces []DiscoveredWorkspace

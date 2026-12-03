@@ -3154,7 +3154,7 @@ func TestGatewayWireParityProjectCreationACLAndHookDenial(t *testing.T) {
 			}
 		}
 	}
-	var deniedProjectID string
+	var deniedProjectID, deniedWorkspace string
 	for _, tc := range []struct {
 		name   string
 		grants map[string]string
@@ -3170,10 +3170,6 @@ func TestGatewayWireParityProjectCreationACLAndHookDenial(t *testing.T) {
 			typed, err := apiClient.GetProject(ctx, project.ID)
 			check(t, err)
 			assertACL(t, project, typed, tc.want)
-			if tc.name == "subset" {
-				deniedProjectID = project.ID
-			}
-
 			var apiGrants map[string]api.AccessLevel
 			if tc.grants != nil {
 				apiGrants = make(map[string]api.AccessLevel, len(tc.grants))
@@ -3181,18 +3177,28 @@ func TestGatewayWireParityProjectCreationACLAndHookDenial(t *testing.T) {
 					apiGrants[id] = api.AccessLevel(access)
 				}
 			}
-			created, err := apiClient.CreateProject(ctx, api.CreateProjectRequest{Name: "api-" + tc.name, AgentAccess: apiGrants})
+			workspace, err := filepath.EvalSymlinks(t.TempDir())
+			check(t, err)
+			created, err := apiClient.CreateProject(ctx, api.CreateProjectRequest{
+				Name: "api-" + tc.name, Workspace: workspace, AgentAccess: apiGrants,
+			})
 			check(t, err)
 			var view AccessProject
 			check(t, desktop.request(ctx, http.MethodGet, "/api/projects/"+created.ID, nil, &view))
 			assertACL(t, view, created, tc.want)
+			if !slices.Equal(created.Aliases, []string{workspace}) || !slices.Equal(view.Aliases, []string{workspace}) {
+				t.Fatal("created workspace alias is missing from the typed client or desktop project view")
+			}
+			if tc.name == "subset" {
+				deniedProjectID, deniedWorkspace = created.ID, workspace
+			}
 		})
 	}
 	if deniedProjectID == "" {
 		t.Fatal("missing project with explicit Pi denial")
 	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, gatewayURL+"/ingest",
-		strings.NewReader(fmt.Sprintf(`{"project_id":%q,"content":{"question":"Synthetic question","answer":"Synthetic answer"}}`, deniedProjectID)))
+		strings.NewReader(fmt.Sprintf(`{"workspace":%q,"content":{"question":"Synthetic question","answer":"Synthetic answer"}}`, deniedWorkspace)))
 	check(t, err)
 	request.Header.Set("Authorization", "Bearer "+piToken)
 	request.Header.Set("Content-Type", "application/json")

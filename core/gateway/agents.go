@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/zwhu/memlane/core/domain"
+	"github.com/zwhu/memlane/core/gateway/recall"
 	"github.com/zwhu/memlane/core/hooks"
 	"github.com/zwhu/memlane/kit/agents"
 )
@@ -90,6 +91,7 @@ func (s *Server) connectAgent(w http.ResponseWriter, r *http.Request) {
 				writeDomainError(w, domain.ErrConflict)
 				return
 			}
+			origKeyFile, origHostProfile := existing.KeyFile, existing.HostProfile
 			if keyFile := strings.TrimSpace(in.KeyFile); keyFile != "" {
 				if _, ok := agents.ValidPrivateKeyFile(keyFile); !ok {
 					writeDomainError(w, domain.ErrInvalidArgument)
@@ -107,6 +109,9 @@ func (s *Server) connectAgent(w http.ResponseWriter, r *http.Request) {
 			if err := s.cfg.Store.UpsertAgent(r.Context(), existing); err != nil {
 				writeDomainError(w, err)
 				return
+			}
+			if existing.KeyFile != origKeyFile || existing.HostProfile != origHostProfile {
+				s.clearHookErrorForAgent(existing.ID)
 			}
 			writeJSON(w, 200, publicAgent(existing))
 			return
@@ -235,11 +240,10 @@ type connectionCaptureState struct {
 }
 
 type hookErrorView struct {
-	At          float64  `json:"at"`
-	Script      string   `json:"script"`
-	ErrorType   string   `json:"error_type"`
-	Reason      string   `json:"reason"`
-	PayloadKeys []string `json:"payload_keys,omitempty"`
+	At        float64 `json:"at"`
+	Script    string  `json:"script"`
+	ErrorType string  `json:"error_type"`
+	Reason    string  `json:"reason"`
 }
 
 type connectionView struct {
@@ -304,7 +308,7 @@ func fileModUnix(path string) float64 {
 	if err != nil || info.ModTime().IsZero() {
 		return 0
 	}
-	return float64(info.ModTime().UnixMilli()) / 1000
+	return float64(info.ModTime().UnixMicro()) / 1e6
 }
 
 func hookTrustFilesStamp(executable string, hookPaths, tomlPaths []string) string {
@@ -621,37 +625,72 @@ func mergeCaptureStats(a domain.Agent, inboxByAgent, receiptByUser map[string]ca
 	return stats
 }
 
-func (s *Server) resolveActiveHookError(ctx context.Context, agentID string, lastSavedAt float64) *agentHookErrorRecord {
-	rec, ok := s.getHookError(agentID)
-	if !ok {
-		return nil
+func (s *Server) projectLastSavedAt(ctx context.Context, a domain.Agent, p domain.Project) (float64, error) {
+	var inboxAt, receiptAt string
+	err := s.cfg.Store.DB().QueryRowContext(ctx, `SELECT
+		(SELECT COALESCE(MAX(COALESCE(NULLIF(capture_phase_at,''),updated_at)), '') FROM capture_messages
+		 WHERE agent_id=? AND project_id=? AND (capture_phase='saved' OR status='succeeded')),
+		(SELECT COALESCE(MAX(receipt_updated_at), '') FROM capture_messages
+		 WHERE receipt_status='saved' AND user_id IN (?,?) AND (project_id=? OR
+		 (dataset_id<>'' AND memlane_catalog_identity(dataset_id)=memlane_catalog_identity(?))))`,
+		a.ID, p.ID, a.ID, a.PrincipalID, p.ID, p.DatasetID).Scan(&inboxAt, &receiptAt)
+	if err != nil {
+		return 0, err
 	}
-	if rec.At <= lastSavedAt {
-		s.clearHookErrorIfSame(agentID, rec)
-		return nil
+	return max(parseUnixTimestamp(inboxAt), parseUnixTimestamp(receiptAt)), nil
+}
+
+func hookErrorResolved(rec *agentHookErrorRecord, p domain.Project, acl domain.EffectiveACL) bool {
+	if recall.IsProtectedProject(p) {
+		return false
 	}
-	if rec.ProjectID == "" {
-		return &rec
+	switch rec.ErrorType {
+	case "project_write_denied":
+		return acl.Access == domain.AccessMaintain
+	case "project_disabled":
+		return p.AutoCapture && acl.CanCapture
+	case "dataset_read_denied":
+		return acl.Access == domain.AccessRead || acl.Access == domain.AccessMaintain
+	default:
+		return false
+	}
+}
+
+func (s *Server) resolveActiveHookErrorSlot(ctx context.Context, a domain.Agent, rec *agentHookErrorRecord, configModAt float64) (*agentHookErrorRecord, error) {
+	if rec == nil {
+		return nil, nil
+	}
+	if configModAt >= minRealisticUnixTimestamp && rec.At <= configModAt {
+		s.clearHookErrorIfSame(a.ID, rec)
+		return nil, nil
 	}
 	p, err := s.cfg.Store.GetProject(ctx, rec.ProjectID)
 	if errors.Is(err, domain.ErrNotFound) {
-		s.clearHookErrorIfSame(agentID, rec)
+		s.clearHookErrorIfSame(a.ID, rec)
+		return nil, nil
 	}
 	if err != nil {
-		return nil
+		return rec, err
 	}
-	protected := domain.IsProtectedProject(p.Name, p.DatasetName) || domain.IsProtectedProject(p.ID, p.DatasetID)
-	acl, err := s.cfg.Store.EvaluateProjectACL(ctx, p.ID, agentID)
-	if err == nil && !protected {
-		resolved := rec.ErrorType == "project_write_denied" && acl.Access == domain.AccessMaintain ||
-			rec.ErrorType == "project_disabled" && p.AutoCapture && acl.CanCapture ||
-			rec.ErrorType == "dataset_read_denied" && (acl.Access == domain.AccessRead || acl.Access == domain.AccessMaintain)
-		if resolved {
-			s.clearHookErrorIfSame(agentID, rec)
-			return nil
-		}
+	acl, err := s.cfg.Store.EvaluateProjectACL(ctx, p.ID, a.ID)
+	switch {
+	case errors.Is(err, domain.ErrNotFound):
+		s.clearHookErrorIfSame(a.ID, rec)
+		return nil, nil
+	case errors.Is(err, domain.ErrForbidden):
+		return rec, nil
+	case err != nil:
+		return rec, err
 	}
-	return &rec
+	projectSavedAt, err := s.projectLastSavedAt(ctx, a, p)
+	if err != nil {
+		return rec, err
+	}
+	if rec.At <= projectSavedAt || hookErrorResolved(rec, p, acl) {
+		s.clearHookErrorIfSame(a.ID, rec)
+		return nil, nil
+	}
+	return rec, nil
 }
 
 func (s *Server) listConnections(w http.ResponseWriter, r *http.Request) {
@@ -779,21 +818,7 @@ func (s *Server) listConnections(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 				if hookStatus.installed && !hookStatus.bindingMismatch && !trustReport.NeedsTrust() {
-					if activeErr := s.resolveActiveHookError(ctx, a.ID, stats.lastSavedAt); activeErr != nil {
-						row.LastHookError = &hookErrorView{
-							At: activeErr.At, Script: activeErr.Script, ErrorType: activeErr.ErrorType, Reason: activeErr.Reason,
-						}
-						if (activeErr.ErrorType == "project_write_denied" || activeErr.ErrorType == "project_disabled") &&
-							(stats.newSessions == 0 || activeErr.At > stats.lastSavedAt) {
-							row.PluginVersion = hookStatus.pluginVersion
-							row.LastReceiptAt = stats.lastSavedAt
-							row.EnvironmentVerified = false
-							row.Capture = &connectionCaptureState{
-								ProjectID: activeErr.ProjectID, State: activeErr.ErrorType, Permission: "observed",
-								Reason: activeErr.Reason, SavedCount: stats.savedCount, LastSavedAt: stats.lastSavedAt, CheckedAt: checkedAt,
-							}
-						}
-					}
+					s.applyConnectionHookErrors(ctx, a, hookStatus, stats, checkedAt, &row)
 				}
 			}
 		}
@@ -817,4 +842,37 @@ func (s *Server) listConnections(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, 200, map[string]any{"revision": defaults.Revision, "connections": out})
+}
+
+func (s *Server) applyConnectionHookErrors(ctx context.Context, a domain.Agent, hookStatus managedHookStatus, stats captureActivityStats, checkedAt float64, row *connectionView) {
+	slots := s.getHookErrors(a.ID)
+	activeCapture, captureErr := s.resolveActiveHookErrorSlot(ctx, a, slots.capture, hookStatus.configModAt)
+	activeRecall, recallErr := s.resolveActiveHookErrorSlot(ctx, a, slots.recall, hookStatus.configModAt)
+	diagnostic := activeCapture
+	if diagnostic == nil {
+		diagnostic = activeRecall
+	}
+	if diagnostic != nil {
+		row.LastHookError = &hookErrorView{
+			At: diagnostic.At, Script: diagnostic.Script, ErrorType: diagnostic.ErrorType, Reason: diagnostic.Reason,
+		}
+	}
+	capture := connectionCaptureState{
+		Permission: "observed", SavedCount: stats.savedCount, LastSavedAt: stats.lastSavedAt, CheckedAt: checkedAt,
+	}
+	switch {
+	case captureErr != nil || recallErr != nil:
+		capture.State = "check_failed"
+		capture.Reason = "hook_error_check_failed"
+	case activeCapture != nil:
+		capture.State = activeCapture.ErrorType
+		capture.ProjectID = activeCapture.ProjectID
+		capture.Reason = activeCapture.Reason
+	default:
+		return
+	}
+	row.EnvironmentVerified = false
+	row.PluginVersion = hookStatus.pluginVersion
+	row.LastReceiptAt = stats.lastSavedAt
+	row.Capture = &capture
 }

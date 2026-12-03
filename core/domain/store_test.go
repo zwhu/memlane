@@ -647,6 +647,140 @@ func TestCreateProjectWithACL(t *testing.T) {
 	}
 }
 
+func TestCreateProjectWithACLReplacesDormantGrants(t *testing.T) {
+	for _, tc := range []struct {
+		name, projectName string
+		initial           map[string]AccessLevel
+		grantMaintain     bool
+		dormant, want     AccessLevel
+	}{
+		{name: "explicit denial", initial: map[string]AccessLevel{"returning": AccessNone}, dormant: AccessMaintain, want: AccessNone},
+		{name: "explicit empty", initial: map[string]AccessLevel{}, dormant: AccessMaintain, want: AccessNone},
+		{name: "protected", projectName: "ml-user-profiles", dormant: AccessMaintain, want: AccessNone},
+		{name: "new project default", grantMaintain: true, dormant: AccessNone, want: AccessMaintain},
+		{name: "reconnect", dormant: AccessMaintain, want: AccessMaintain},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			s := newTestStore(t)
+			p := Project{ID: "project", Name: defaultText(tc.projectName, "Project")}
+			must(t, s.UpsertAgent(ctx, Agent{ID: "returning", Name: "Returning", DefaultAccess: AccessNone}))
+			for _, agentID := range []string{"returning", "unregistered"} {
+				_, err := s.DB().ExecContext(ctx, `INSERT INTO registry(record_kind,target_kind,target_id,agent_id,access,capture,auto_process)
+					VALUES('acl','project',?,?,?,1,1)`, p.ID, agentID, tc.dormant)
+				must(t, err)
+			}
+			must(t, s.CreateProjectWithACL(ctx, p, tc.initial, tc.grantMaintain))
+			if tc.projectName == "ml-user-profiles" {
+				for _, agentID := range []string{"returning", "unregistered"} {
+					override, err := s.GetACLOverride(ctx, "project", p.ID, agentID)
+					must(t, err)
+					if override.Access == nil || *override.Access != AccessNone || override.Capture != nil || override.AutoProcess != nil {
+						t.Fatalf("protected dormant override for %s = %+v", agentID, override)
+					}
+				}
+				must(t, s.ConnectAgent(ctx, Agent{ID: "unregistered", Name: "Newly returned"}))
+				acl, err := s.EvaluateProjectACL(ctx, p.ID, "unregistered")
+				must(t, err)
+				if acl.Access != AccessNone {
+					t.Fatalf("returning unregistered agent got %+v", acl)
+				}
+			}
+			acl, err := s.EvaluateProjectACL(ctx, p.ID, "returning")
+			must(t, err)
+			if acl.Access != tc.want {
+				t.Fatalf("access = %s, want %s", acl.Access, tc.want)
+			}
+			if tc.name == "reconnect" && (!acl.Capture || !acl.AutoProcess) {
+				t.Fatalf("reconnect discarded dormant policy: %+v", acl)
+			}
+		})
+	}
+}
+
+func TestCreateProjectWithACLIncludesWhitespaceRetirement(t *testing.T) {
+	ctx := t.Context()
+	s := newTestStore(t)
+	must(t, s.UpsertRegistryDefaults(ctx, RegistryDefaults{Access: AccessMaintain}))
+	must(t, s.UpsertAgent(ctx, Agent{ID: "ws-agent", Name: "Whitespace retirement", RetiredAt: " ", DefaultAccess: AccessMaintain}))
+	for id, initial := range map[string]map[string]AccessLevel{
+		"empty": {}, "denied": {"ws-agent": AccessNone},
+	} {
+		must(t, s.CreateProjectWithACL(ctx, Project{ID: id, Name: id}, initial, true))
+		acl, err := s.EvaluateProjectACL(ctx, id, "ws-agent")
+		must(t, err)
+		if acl.Access != AccessNone {
+			t.Errorf("%s access = %s, want none", id, acl.Access)
+		}
+	}
+}
+
+func TestValidateProjectInitialACLUsesSortedExactAgentIDs(t *testing.T) {
+	ctx := t.Context()
+	s := newTestStore(t)
+	p := Project{ID: "project", Name: "Project"}
+	must(t, s.UpsertAgent(ctx, Agent{ID: " legacy ", Name: "Legacy"}))
+	must(t, s.UpsertAgent(ctx, Agent{ID: "z-retired", Name: "Retired", RetiredAt: "2026-11-25T00:00:00Z"}))
+	for range 32 {
+		wantError(t, s.ValidateProjectInitialACL(ctx, p, map[string]AccessLevel{
+			"a-unknown": AccessNone, "z-retired": AccessNone,
+		}), ErrNotFound)
+	}
+	wantError(t, s.ValidateProjectInitialACL(ctx, p, map[string]AccessLevel{" ": AccessNone}), ErrInvalidArgument)
+	wantError(t, s.ValidateProjectInitialACL(ctx, p, map[string]AccessLevel{"legacy": AccessRead}), ErrNotFound)
+	must(t, s.CreateProjectWithACL(ctx, p, map[string]AccessLevel{" legacy ": AccessRead}, true))
+	acl, err := s.EvaluateProjectACL(ctx, p.ID, " legacy ")
+	must(t, err)
+	if acl.Access != AccessRead {
+		t.Fatalf("legacy agent access = %s, want read", acl.Access)
+	}
+}
+
+func TestProtectedProjectACLRejectsGrantsAndIgnoresStaleOverrides(t *testing.T) {
+	ctx := t.Context()
+	s := newTestStore(t)
+	must(t, s.UpsertRegistryDefaults(ctx, RegistryDefaults{Access: AccessMaintain, Capture: true, AutoProcess: true}))
+	must(t, s.UpsertAgent(ctx, Agent{ID: "agent", Name: "Agent", DefaultAccess: AccessMaintain}))
+	none, read, maintain, off, on := AccessNone, AccessRead, AccessMaintain, false, true
+	for field, p := range map[string]Project{
+		"name":         {ID: "by-name", Name: "ml-user-profiles"},
+		"dataset name": {ID: "by-dataset-name", Name: "Profiles", DatasetName: "ml-user-profiles"},
+		"project ID":   {ID: "ml-user-profiles", Name: "Profiles"},
+		"dataset ID":   {ID: "by-dataset-id", Name: "Profiles", DatasetID: "ml-user-profiles"},
+	} {
+		t.Run(field, func(t *testing.T) {
+			p.AutoCapture = field != "dataset ID"
+			must(t, s.CreateProjectWithACL(ctx, p, nil, true))
+			before, err := s.GetRegistryDefaults(ctx)
+			must(t, err)
+			for _, grant := range []ACLOverride{
+				{Access: &read}, {Access: &maintain}, {Capture: &on}, {AutoProcess: &on},
+			} {
+				grant.TargetKind, grant.TargetID, grant.AgentID = "project", p.ID, "agent"
+				wantError(t, s.SetACLOverride(ctx, grant), ErrProjectProtected)
+				wantError(t, s.UpdateACLOverride(ctx, grant, &before.Revision), ErrProjectProtected)
+			}
+			after, err := s.GetRegistryDefaults(ctx)
+			must(t, err)
+			if before.Revision != after.Revision {
+				t.Fatalf("rejected grants changed revision from %d to %d", before.Revision, after.Revision)
+			}
+			must(t, s.UpdateACLOverride(ctx, ACLOverride{TargetKind: "project", TargetID: p.ID, AgentID: "agent",
+				Access: &none, Capture: &off, AutoProcess: &off}, &before.Revision))
+			_, err = s.DB().ExecContext(ctx, `INSERT OR REPLACE INTO registry(record_kind,target_kind,target_id,agent_id,access,capture,auto_process)
+				VALUES('acl','project',?,'agent','maintain',1,1)`, p.ID)
+			must(t, err)
+			acl, err := s.EvaluateProjectACL(ctx, p.ID, "agent")
+			must(t, err)
+			if acl.Access != AccessNone || acl.Capture || acl.AutoProcess || acl.CanCapture || acl.CanAutoProcess ||
+				!reflect.DeepEqual(acl.Permissions, []string{}) || acl.CaptureScope != "default" || acl.ProjectAutoCapture != p.AutoCapture {
+				t.Fatalf("protected project ACL = %+v", acl)
+			}
+			wantError(t, s.DeleteProject(ctx, p.ID), ErrForbidden)
+		})
+	}
+}
+
 func TestCreateProjectWithACLRejectsInvalidCreation(t *testing.T) {
 	s := newTestStore(t)
 	ctx := t.Context()

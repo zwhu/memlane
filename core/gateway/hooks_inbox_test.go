@@ -115,7 +115,9 @@ func TestIngestRejectsProtectedProjects(t *testing.T) {
 		{"protected-by-dataset", `{"id":"protected-by-dataset","name":"Profiles","dataset_name":"ml-user-profiles","dataset_id":"profiles-2"}`},
 	} {
 		manage(t, s, "POST", "/api/projects", tc.body, 201)
-		manage(t, s, "PUT", "/api/projects/"+tc.id+"/acl/agent", `{"access":"maintain","capture":true}`, 200)
+		requireCode(t, manage(t, s, "PUT", "/api/projects/"+tc.id+"/acl/agent",
+			`{"access":"maintain","capture":true}`, http.StatusForbidden), "project_protected")
+		insertTamperedProtectedProjectACL(t, store, tc.id)
 		for _, mode := range []string{"automatic", "manual"} {
 			body := fmt.Sprintf(`{"project_id":%q,"mode":%q,"content":"profile"}`, tc.id, mode)
 			if got := agentRequest(t, s, "/ingest", body, 403); got["error"] != "project_protected" {
@@ -126,6 +128,19 @@ func TestIngestRejectsProtectedProjects(t *testing.T) {
 	}
 	if countRows(t, store, "capture_messages") != 0 || countRows(t, store, "capture_messages") != 0 {
 		t.Fatal("protected ingest persisted capture data")
+	}
+}
+
+func insertTamperedProtectedProjectACL(t *testing.T, store *domain.Store, projectID string) {
+	t.Helper()
+	_, err := store.DB().ExecContext(t.Context(), `INSERT OR REPLACE INTO registry(record_kind,target_kind,target_id,agent_id,access,capture)
+		VALUES('acl','project',?,'agent','maintain',1)`, projectID)
+	must(t, err)
+	acl, err := store.EvaluateProjectACL(t.Context(), projectID, "agent")
+	must(t, err)
+	if acl.Access != domain.AccessNone || acl.Capture || acl.AutoProcess || acl.CanCapture || acl.CanAutoProcess ||
+		acl.CaptureScope != "default" || acl.Permissions == nil || len(acl.Permissions) != 0 {
+		t.Fatalf("tampered protected project ACL = %+v", acl)
 	}
 }
 
@@ -1439,7 +1454,9 @@ func TestSessionEndACLFlushDeduplicationAndStopSafety(t *testing.T) {
 
 	// Protected project rejected.
 	manage(t, s, "POST", "/api/projects", `{"id":"prot","name":"ml-user-profiles","dataset_name":"ml-user-profiles","dataset_id":"prot-ds"}`, 201)
-	manage(t, s, "PUT", "/api/projects/prot/acl/agent", `{"access":"maintain","capture":true}`, 200)
+	requireCode(t, manage(t, s, "PUT", "/api/projects/prot/acl/agent",
+		`{"access":"maintain","capture":true}`, http.StatusForbidden), "project_protected")
+	insertTamperedProtectedProjectACL(t, store, "prot")
 	if got := agentRequest(t, s, "/session-end", `{"project_id":"prot","session_id":"s1"}`, 403); got["error"] != "project_protected" {
 		t.Fatalf("protected session-end = %+v", got)
 	}

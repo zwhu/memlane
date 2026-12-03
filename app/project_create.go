@@ -3,7 +3,6 @@ package app
 import (
 	"context"
 	"fmt"
-	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -59,6 +58,9 @@ func (a *App) openProjectCreation(projectID string) {
 func (a *App) syncProjectCreateAgentAccess() {
 	agents := a.access.Directory.Agents
 	if len(agents) == 0 {
+		if a.access.Loaded {
+			a.projectCreate.AgentAccess = nil
+		}
 		return
 	}
 	s := &a.projectCreate
@@ -71,6 +73,10 @@ func (a *App) syncProjectCreateAgentAccess() {
 		}
 	}
 	s.AgentAccess = access
+}
+
+func isProtectedProjectName(name string) bool {
+	return strings.EqualFold(strings.TrimSpace(name), "ml-user-profiles")
 }
 
 func (a *App) loadProjectSuggestions() {
@@ -206,9 +212,9 @@ func (a *App) submitProjectCreation() {
 	selected := s.Selected
 	target := s.TargetProject
 	var agentAccess map[string]string
-	if target == "" && selected == nil {
+	if target == "" && selected == nil && !isProtectedProjectName(name) {
+		a.syncProjectCreateAgentAccess()
 		if agents := a.access.Directory.Agents; len(agents) > 0 {
-			a.syncProjectCreateAgentAccess()
 			agentAccess = make(map[string]string, len(agents))
 			for _, agent := range agents {
 				level := s.AgentAccess[agent.ID]
@@ -217,8 +223,6 @@ func (a *App) submitProjectCreation() {
 				}
 				agentAccess[agent.ID] = level
 			}
-		} else if len(s.AgentAccess) > 0 {
-			agentAccess = maps.Clone(s.AgentAccess)
 		}
 	}
 	go func() {

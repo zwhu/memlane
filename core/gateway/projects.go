@@ -17,6 +17,7 @@ import (
 
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/engine"
+	"github.com/zwhu/memlane/core/gateway/recall"
 )
 
 func (s *Server) RegistryLocker() sync.Locker { return &s.registryMu }
@@ -114,7 +115,7 @@ func (s *Server) populateProjectAccess(ctx context.Context, view *projectView, k
 
 func (s *Server) projectView(ctx context.Context, p domain.Project) (projectView, error) {
 	view := projectView{projectSummary: projectSummary{ProjectID: p.ID, Name: p.Name, DatasetID: p.DatasetID,
-		Protected:   domain.IsProtectedProject(p.Name, p.DatasetName) || domain.IsProtectedProject(p.ID, p.DatasetID),
+		Protected:   recall.IsProtectedProject(p),
 		AutoCapture: p.AutoCapture, AutoCaptureVersion: p.AutoCaptureVersion, AutoCaptureUpdatedAt: p.AutoCaptureUpdatedAt,
 		AutoCaptureReason: p.AutoCaptureReason, AutoCaptureActor: p.AutoCaptureActor}, ID: p.ID, DatasetName: p.DatasetName,
 		CodeDatasetID: p.CodeDatasetID, CodeEnabled: p.CodeEnabled, Status: p.Status, Aliases: append([]string{}, p.Aliases...),
@@ -390,7 +391,8 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 	if id == "" {
 		id = rand.Text()
 	}
-	reconnected := strings.TrimSpace(in.DatasetID) != ""
+	reconnectedMain := strings.TrimSpace(in.DatasetID) != ""
+	reconnected := reconnectedMain || (in.CodeDatasetID != nil && strings.TrimSpace(*in.CodeDatasetID) != "")
 	p := domain.Project{ID: id, DatasetID: domain.CanonicalUUID(in.DatasetID), DatasetName: in.DatasetName, AutoCapture: true}
 	if p.DatasetID == "" {
 		var id [16]byte
@@ -426,7 +428,7 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.cfg.Store.ValidateProjectInitialACL(ctx, p, in.AgentAccess); err != nil {
 		s.registryMu.Unlock()
-		writeProjectCreationError(w, err)
+		writeProjectACLError(w, err)
 		return
 	}
 	if err := s.revokeAffectedCodePathsLocked(ctx, p); err != nil {
@@ -436,18 +438,18 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.cfg.Store.CreateProjectWithACL(ctx, p, in.AgentAccess, !reconnected); err != nil {
 		s.registryMu.Unlock()
-		writeProjectCreationError(w, err)
+		writeProjectACLError(w, err)
 		return
 	}
 	s.markProjectWorkspacesLinked(ctx, p.ID, p.Aliases)
 	s.bumpProjectBindingGen(p.ID)
-	if reconnected && p.DatasetID != "" {
+	if reconnectedMain {
 		if err := s.cfg.Store.ClearRemovedSessionOwners(ctx, p.DatasetID); err != nil {
 			log.Printf("gateway project reconnect clear removed session owners: %s", sanitizeError(err))
 		}
 	}
 	s.registryMu.Unlock()
-	if reconnected && s.cfg.Projector != nil {
+	if reconnectedMain && s.cfg.Projector != nil {
 		if _, err := s.SyncDatasetCatalog(ctx, p.DatasetID); err != nil && !errors.Is(err, os.ErrNotExist) {
 			log.Printf("gateway project reconnect catalog sync: %s", sanitizeError(err))
 		}
@@ -455,7 +457,7 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 	s.getCreatedProject(w, r, id)
 }
 
-func writeProjectCreationError(w http.ResponseWriter, err error) {
+func writeProjectACLError(w http.ResponseWriter, err error) {
 	if errors.Is(err, domain.ErrProjectProtected) {
 		writeError(w, http.StatusForbidden, "project_protected", "protected projects cannot grant agent access")
 		return
@@ -496,7 +498,7 @@ func (s *Server) changeProject(w http.ResponseWriter, r *http.Request, change fu
 		return
 	}
 	if !wasAutoCapture && p.AutoCapture {
-		s.clearHookErrorsForProject(p.ID)
+		s.reconcileHookErrorsForProject(ctx, p)
 	}
 	s.markProjectWorkspacesLinked(ctx, p.ID, p.Aliases)
 	s.bumpProjectBindingGen(p.ID)
@@ -542,7 +544,7 @@ func (s *Server) toggleCapture(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if *enabled {
-		s.clearHookErrorsForProject(p.ID)
+		s.reconcileHookErrorsForProject(r.Context(), p)
 	}
 	s.bumpProjectBindingGen(p.ID)
 	s.respondProject(w, r, p, 200)
@@ -614,7 +616,8 @@ func (s *Server) projectACL(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	targetKind := "project"
 	directory := r.Pattern == "PUT /v1/projects/{id}/overrides"
-	if _, err := s.cfg.Store.GetProject(ctx, id); err != nil {
+	p, err := s.cfg.Store.GetProject(ctx, id)
+	if err != nil {
 		if !directory || !errors.Is(err, domain.ErrNotFound) {
 			writeDomainError(w, err)
 			return
@@ -635,6 +638,7 @@ func (s *Server) projectACL(w http.ResponseWriter, r *http.Request) {
 			writeDomainError(w, err)
 			return
 		}
+		s.reconcileHookErrorForProjectAgent(ctx, id, agentID)
 		w.WriteHeader(204)
 		return
 	}
@@ -659,6 +663,11 @@ func (s *Server) projectACL(w http.ResponseWriter, r *http.Request) {
 		in.Capture = cmp.Or(request.Fields.Capture, previous.Capture)
 		in.AutoProcess = cmp.Or(request.Fields.AutoProcess, previous.AutoProcess)
 	}
+	if targetKind == "project" && recall.IsProtectedProject(p) && (in.Access != nil && *in.Access != domain.AccessNone ||
+		in.Capture != nil && *in.Capture || in.AutoProcess != nil && *in.AutoProcess) {
+		writeProjectACLError(w, domain.ErrProjectProtected)
+		return
+	}
 	if request.Fields == nil && in.Access == nil {
 		writeDomainError(w, domain.ErrInvalidArgument)
 		return
@@ -670,17 +679,56 @@ func (s *Server) projectACL(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.cfg.Store.UpdateACLOverride(ctx, domain.ACLOverride{TargetKind: targetKind, TargetID: id, AgentID: in.AgentID,
 		Access: in.Access, Capture: in.Capture, AutoProcess: in.AutoProcess}, request.ExpectedRevision); err != nil {
-		writeDomainError(w, err)
+		writeProjectACLError(w, err)
 		return
 	}
 	if targetKind == "project" {
-		s.clearHookErrorForProjectAgent(id, in.AgentID)
+		s.reconcileHookErrorForProjectAgent(ctx, id, in.AgentID)
 	}
 	if directory {
 		s.listProjects(w, r)
 		return
 	}
 	writeJSON(w, 200, in)
+}
+
+func (s *Server) reconcileHookErrorsForProject(ctx context.Context, p domain.Project) {
+	s.hookErrorsMu.Lock()
+	paused := make(map[string]*agentHookErrorRecord)
+	for agentID, slots := range s.lastHookErrors {
+		if rec := slots.capture; rec != nil && rec.ProjectID == p.ID && rec.ErrorType == "project_disabled" {
+			paused[agentID] = rec
+		}
+	}
+	s.hookErrorsMu.Unlock()
+	for agentID, rec := range paused {
+		s.reconcileProjectHookErrors(ctx, p, agentID, rec)
+	}
+}
+
+func (s *Server) reconcileHookErrorForProjectAgent(ctx context.Context, projectID, agentID string) {
+	slots := s.getHookErrors(agentID)
+	if (slots.capture == nil || slots.capture.ProjectID != projectID) &&
+		(slots.recall == nil || slots.recall.ProjectID != projectID) {
+		return
+	}
+	p, err := s.cfg.Store.GetProject(ctx, projectID)
+	if err == nil {
+		s.reconcileProjectHookErrors(ctx, p, agentID, slots.capture, slots.recall)
+	}
+}
+
+func (s *Server) reconcileProjectHookErrors(ctx context.Context, p domain.Project, agentID string, records ...*agentHookErrorRecord) {
+	acl, err := s.cfg.Store.EvaluateProjectACL(ctx, p.ID, agentID)
+	if err != nil {
+		// Preserve the diagnostics until a live check can confirm the new policy.
+		return
+	}
+	for _, rec := range records {
+		if rec != nil && rec.ProjectID == p.ID && hookErrorResolved(rec, p, acl) {
+			s.clearHookErrorIfSame(agentID, rec)
+		}
+	}
 }
 
 func (s *Server) dismissProjectExtractionReminder(w http.ResponseWriter, r *http.Request) {

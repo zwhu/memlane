@@ -33,7 +33,10 @@ func configureScopes(t *testing.T, store *domain.Store) {
 	}
 	allow(t, store, "project", "write", domain.AccessMaintain)
 	allow(t, store, "project", "read", domain.AccessRead)
-	allow(t, store, "project", "protected", domain.AccessMaintain)
+	// Keep exercising the denial paths with a stale grant on the protected project.
+	_, err := store.DB().ExecContext(t.Context(), `INSERT OR REPLACE INTO registry(record_kind,target_kind,target_id,agent_id,access)
+		VALUES('acl','project','protected','active','maintain')`)
+	requireOK(t, err)
 	requireOK(t, store.UpsertCommonConfig(t.Context(), domain.CommonConfig{ID: "common", Name: "Common", DatasetID: "common-dataset"}))
 }
 
