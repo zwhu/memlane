@@ -1004,3 +1004,78 @@ func testImmediateExtractionBatchCoverage(t *testing.T, extractErr error, coverA
 		t.Fatalf("extract calls = %d, want 1", extracts)
 	}
 }
+
+func TestMCPUnassociatedWorkspacesReachGatewayDiscovery(t *testing.T) {
+	const agentID = "workspace-test-agent"
+	const token = "mcp-workspace-test-agent-token"
+	var mcpServer *mcp.Server
+	srv, store, _ := testServer(t, func(cfg *Config) {
+		var err error
+		mcpServer, err = mcp.NewServer(mcp.Config{Store: cfg.Store, Engine: cfg.Engine})
+		must(t, err)
+		cfg.AgentTokens[agentID] = token
+		cfg.MCPHandler = mcpServer.Handler()
+	})
+	mcpServer.SetRememberService(srv.MCPRememberService())
+	mcpServer.SetRegistryLocker(srv.RegistryLocker())
+	mcpServer.SetUnassociatedWorkspaceObserver(srv.ObserveUnassociatedWorkspace)
+	must(t, store.UpsertAgent(t.Context(), domain.Agent{ID: agentID, Name: "Workspace test Codex", Kind: "codex"}))
+
+	root := t.TempDir()
+	repo := filepath.Join(root, "recall-repo")
+	subdir := filepath.Join(repo, "pkg", "worker")
+	rememberPath := filepath.Join(root, "remember-workspace")
+	unknownPath := filepath.Join(root, "explicit-project-workspace")
+	for _, path := range []string{filepath.Join(repo, ".git"), subdir, rememberPath, unknownPath} {
+		must(t, os.MkdirAll(path, 0o700))
+	}
+
+	callDenied := func(tool string, args map[string]any) {
+		t.Helper()
+		if _, msg := callMCPTool(t, srv.Handler(), token, tool, args); msg != "Access denied" {
+			t.Fatalf("%s with %v returned %q, want Access denied", tool, args, msg)
+		}
+	}
+	list := func() []discoveredWorkspaceView {
+		t.Helper()
+		return decodeResponse[[]discoveredWorkspaceView](t, manage(t, srv, http.MethodGet, "/api/discovered-workspaces", "", http.StatusOK))
+	}
+	wantObservation := func(rows []discoveredWorkspaceView, path, source string) {
+		t.Helper()
+		for _, row := range rows {
+			if row.Path == path && row.Name == filepath.Base(path) && row.LastSource == source &&
+				row.AgentID == agentID && row.AgentKind == "codex" && row.SeenCount == 1 {
+				return
+			}
+		}
+		t.Fatalf("missing %s observation for %q: %+v", source, path, rows)
+	}
+
+	callDenied("recall", map[string]any{"project_path": subdir, "query": "architecture"})
+	rows := list()
+	if len(rows) != 1 {
+		t.Fatalf("expected one observation after recall, got %+v", rows)
+	}
+	wantObservation(rows, repo, "mcp_recall")
+
+	callDenied("remember", map[string]any{"project_path": rememberPath, "content": "workspace note"})
+	rows = list()
+	if len(rows) != 2 {
+		t.Fatalf("expected two observations after remember, got %+v", rows)
+	}
+	wantObservation(rows, repo, "mcp_recall")
+	wantObservation(rows, rememberPath, "mcp_remember")
+
+	for _, tool := range []struct{ name, input string }{{"recall", "query"}, {"remember", "content"}} {
+		args := map[string]any{"project_id": "unknown-project", tool.input: "workspace note"}
+		callDenied(tool.name, args)
+		if got := list(); !slices.Equal(got, rows) {
+			t.Fatalf("%s with unknown project ID changed discovered workspaces: %+v", tool.name, got)
+		}
+		args["project_path"] = unknownPath
+		callDenied(tool.name, args)
+		if got := list(); !slices.Equal(got, rows) {
+			t.Fatalf("%s with unknown project ID and path %q changed discovered workspaces: %+v", tool.name, unknownPath, got)
+		}
+	}
+}

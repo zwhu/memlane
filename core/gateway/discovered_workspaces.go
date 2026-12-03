@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/zwhu/memlane/core/domain"
+	"github.com/zwhu/memlane/kit/agents"
 )
 
 type discoveredWorkspaceView struct {
@@ -74,6 +75,10 @@ func resolveDiscoverableWorkspace(rawPath string) (string, bool) {
 		}
 	}
 	return clean, true
+}
+
+func (s *Server) ObserveUnassociatedWorkspace(ctx context.Context, agent domain.Agent, workspacePath, source string) {
+	s.observeUnassociatedWorkspace(ctx, hookScope{Workspace: workspacePath}, agent, source)
 }
 
 func (s *Server) observeUnassociatedWorkspace(ctx context.Context, scope hookScope, agent domain.Agent, source string) {
@@ -163,13 +168,13 @@ func (s *Server) listDiscoveredWorkspaces(w http.ResponseWriter, r *http.Request
 			}
 		}
 	}
-	agents, err := s.cfg.Store.ListAgents(ctx, true)
+	registeredAgents, err := s.cfg.Store.ListAgents(ctx, true)
 	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
-	agentKinds := make(map[string]string, len(agents))
-	for _, a := range agents {
+	agentKinds := make(map[string]string, len(registeredAgents))
+	for _, a := range registeredAgents {
 		if strings.TrimSpace(a.Kind) != "" {
 			agentKinds[a.ID] = strings.TrimSpace(a.Kind)
 		}
@@ -214,6 +219,47 @@ func (s *Server) listDiscoveredWorkspaces(w http.ResponseWriter, r *http.Request
 			LastSeenAt: row.LastSeenAt,
 			SeenCount:  row.SeenCount,
 		})
+	}
+	if s.cfg.DiscoverHostWorkspaces && len(out) < 50 {
+		hostAdded := 0
+		for _, hw := range agents.DiscoverHostWorkspaces(s.cfg.DiscoveryOptions) {
+			if hostAdded >= 20 || len(out) >= 50 {
+				break
+			}
+			cleanPath := filepath.Clean(strings.TrimSpace(hw.Path))
+			if cleanPath == "" || !filepath.IsAbs(cleanPath) {
+				continue
+			}
+			info, err := os.Stat(cleanPath)
+			if err != nil || !info.IsDir() || pathCoveredByAliases(cleanPath, managedAliases) {
+				continue
+			}
+			dedupKey := cleanPath
+			if resolved, err := filepath.EvalSymlinks(cleanPath); err == nil && filepath.IsAbs(resolved) {
+				resolved = filepath.Clean(resolved)
+				if resolved != cleanPath && pathCoveredByAliases(resolved, managedAliases) {
+					continue
+				}
+				dedupKey = resolved
+			}
+			if _, dup := seen[dedupKey]; dup {
+				continue
+			}
+			seen[dedupKey] = struct{}{}
+			name := strings.TrimSpace(hw.Name)
+			if name == "" {
+				name = filepath.Base(cleanPath)
+			}
+			out = append(out, discoveredWorkspaceView{
+				Path:       cleanPath,
+				Name:       name,
+				AgentKind:  strings.TrimSpace(hw.HostKind),
+				LastSource: hw.Source,
+				LastSeenAt: hw.LastSeenAt,
+				SeenCount:  0,
+			})
+			hostAdded++
+		}
 	}
 	writeJSON(w, http.StatusOK, out)
 }

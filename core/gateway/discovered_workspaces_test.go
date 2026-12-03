@@ -2,11 +2,14 @@ package gateway
 
 import (
 	"encoding/json"
+	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/zwhu/memlane/core/domain"
+	"github.com/zwhu/memlane/kit/agents"
 )
 
 func TestDiscoveredWorkspacesFromHooksAndProjectLink(t *testing.T) {
@@ -101,5 +104,131 @@ func TestDiscoveredWorkspacesFromHooksAndProjectLink(t *testing.T) {
 	afterAlias := decodeResponse[[]discoveredWorkspaceView](t, manage(t, s, "GET", "/v1/discovered-workspaces", "", 200))
 	if len(afterAlias) != 0 {
 		t.Fatalf("after alias expected empty discovered workspaces, got %+v", afterAlias)
+	}
+}
+
+func TestDiscoveredWorkspacesMergeHostHistory(t *testing.T) {
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	must(t, err)
+	opts := agents.DiscoveryOptions{Home: home, Environ: func(string) string { return "" }}
+	managedRoot := filepath.Join(home, "managed")
+	managedChild := filepath.Join(managedRoot, "direct")
+	managedTarget := filepath.Join(managedRoot, "nested")
+	managedLink := filepath.Join(home, "managed-link")
+	hookPath := filepath.Join(home, "seen-by-hook")
+	hookLink := filepath.Join(home, "seen-by-host-too")
+	codexOnly := filepath.Join(home, "codex-only")
+	claudeOnly := filepath.Join(home, "claude-only")
+	for _, path := range []string{managedChild, managedTarget, hookPath, codexOnly, claudeOnly} {
+		must(t, os.MkdirAll(path, 0o700))
+	}
+	must(t, os.Symlink(managedTarget, managedLink))
+	must(t, os.Symlink(hookPath, hookLink))
+
+	const codexSeen = "2025-12-03T02:00:00Z"
+	const claudeSeen = "2025-12-03T01:00:00Z"
+	dayDir := filepath.Join(home, ".codex", "sessions", "2025", "12", "03")
+	must(t, os.MkdirAll(dayDir, 0o700))
+	for i, path := range []string{managedChild, managedLink, hookLink, codexOnly} {
+		record := fmt.Sprintf(`{"type":"session_meta","timestamp":%q,"payload":{"cwd":%q}}`, codexSeen, path)
+		must(t, os.WriteFile(filepath.Join(dayDir, fmt.Sprintf("session-%d.jsonl", i)), []byte(record+"\n"), 0o600))
+	}
+	claudeProject := filepath.Join(home, ".claude", "projects", "claude-only")
+	must(t, os.MkdirAll(claudeProject, 0o700))
+	record := fmt.Sprintf(`{"cwd":%q,"timestamp":%q}`, claudeOnly, claudeSeen)
+	must(t, os.WriteFile(filepath.Join(claudeProject, "session.jsonl"), []byte(record+"\n"), 0o600))
+	if history := agents.DiscoverHostWorkspaces(opts); len(history) != 5 {
+		t.Fatalf("expected all five seeded host-history workspaces before gateway filtering, got %+v", history)
+	}
+
+	for _, enabled := range []bool{true, false} {
+		t.Run(fmt.Sprintf("enabled=%t", enabled), func(t *testing.T) {
+			s, store, _ := testServer(t, func(cfg *Config) {
+				cfg.DiscoverHostWorkspaces = enabled
+				cfg.DiscoveryOptions = opts
+			})
+			must(t, store.UpsertProject(t.Context(), domain.Project{
+				ID: "managed", Name: "Managed", DatasetID: "managed-ds", Aliases: []string{managedRoot},
+			}))
+			body := fmt.Sprintf(`{"workspace":%q,"query":"architecture","channel":"automatic"}`, hookPath)
+			headers := map[string]string{"Authorization": "Bearer " + testAgent}
+			requireCode(t, request(t, s, http.MethodPost, "/recall", body, headers, http.StatusForbidden), "dataset_read_denied")
+
+			rows := decodeResponse[[]discoveredWorkspaceView](t, manage(t, s, http.MethodGet, "/api/discovered-workspaces", "", http.StatusOK))
+			wantLen := 1
+			if enabled {
+				wantLen = 3
+			}
+			if len(rows) != wantLen {
+				t.Fatalf("got %d discovered workspaces, want %d: %+v", len(rows), wantLen, rows)
+			}
+			hook := rows[0]
+			if hook.Path != hookPath || hook.Name != filepath.Base(hookPath) || hook.AgentID != "agent" || hook.AgentKind != agents.HostCodex ||
+				hook.LastSource != "hook_recall" || hook.LastSeenAt == "" || hook.SeenCount <= 0 {
+				t.Fatalf("first workspace should retain the hook observation: %+v", hook)
+			}
+			if enabled {
+				want := []discoveredWorkspaceView{
+					{Path: codexOnly, Name: "codex-only", AgentKind: agents.HostCodex, LastSource: "host_history", LastSeenAt: codexSeen},
+					{Path: claudeOnly, Name: "claude-only", AgentKind: agents.HostClaudeCode, LastSource: "host_history", LastSeenAt: claudeSeen},
+				}
+				for i, expected := range want {
+					if got := rows[i+1]; got != expected {
+						t.Fatalf("host-history workspace %d = %+v, want %+v", i, got, expected)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestDiscoveredWorkspacesHostHistoryLimits(t *testing.T) {
+	home := t.TempDir()
+	opts := agents.DiscoveryOptions{Home: home, Environ: func(string) string { return "" }}
+	projects := make(map[string]struct{}, 25)
+	for i := range 25 {
+		path := filepath.Join(home, fmt.Sprintf("host-%02d", i))
+		must(t, os.Mkdir(path, 0o700))
+		projects[path] = struct{}{}
+	}
+	config, err := json.Marshal(map[string]any{"projects": projects})
+	must(t, err)
+	must(t, os.WriteFile(filepath.Join(home, ".claude.json"), config, 0o600))
+
+	for _, tc := range []struct {
+		pending, wantHost int
+	}{
+		{pending: 0, wantHost: 20},
+		{pending: 35, wantHost: 15},
+		{pending: 50, wantHost: 0},
+	} {
+		t.Run(fmt.Sprintf("pending=%d", tc.pending), func(t *testing.T) {
+			s, store, _ := testServer(t, func(cfg *Config) {
+				cfg.DiscoverHostWorkspaces = true
+				cfg.DiscoveryOptions = opts
+			})
+			root := t.TempDir()
+			for i := range tc.pending {
+				path := filepath.Join(root, fmt.Sprintf("pending-%02d", i))
+				must(t, os.Mkdir(path, 0o700))
+				must(t, store.RecordDiscoveredWorkspace(t.Context(), domain.DiscoveredWorkspaceInput{
+					WorkspacePath: path, Source: "hook_recall",
+				}))
+			}
+			rows := decodeResponse[[]discoveredWorkspaceView](t, manage(t, s, http.MethodGet, "/api/discovered-workspaces", "", http.StatusOK))
+			if want := tc.pending + tc.wantHost; len(rows) != want {
+				t.Fatalf("got %d discovered workspaces, want %d", len(rows), want)
+			}
+			for _, row := range rows[:tc.pending] {
+				if row.LastSource != "hook_recall" || row.SeenCount != 1 {
+					t.Fatalf("expected pending observations first, got %+v", row)
+				}
+			}
+			for _, row := range rows[tc.pending:] {
+				if _, ok := projects[row.Path]; !ok || row.LastSource != "host_history" || row.AgentKind != agents.HostClaudeCode || row.LastSeenAt != "" || row.SeenCount != 0 {
+					t.Fatalf("unexpected Claude config workspace: %+v", row)
+				}
+			}
+		})
 	}
 }

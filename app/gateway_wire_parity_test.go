@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -27,6 +28,7 @@ import (
 	"github.com/zwhu/memlane/core/engine"
 	"github.com/zwhu/memlane/core/gateway"
 	"github.com/zwhu/memlane/core/gateway/completion"
+	"github.com/zwhu/memlane/core/gateway/mcp"
 	"github.com/zwhu/memlane/core/hooks"
 	"github.com/zwhu/memlane/core/profiles"
 	"github.com/zwhu/memlane/kit/agents"
@@ -3077,5 +3079,183 @@ func TestGatewayWireParityAgentKindAndDiscoveredWorkspaces(t *testing.T) {
 	check(err)
 	if len(remaining) != 0 {
 		t.Fatalf("expected discovered workspaces cleared after project creation, got %+v", remaining)
+	}
+}
+
+func TestGatewayWireParityHookBindingMismatchWithHistory(t *testing.T) {
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	const (
+		gatewayURL = "http://127.0.0.1:61266"
+		oldURL     = "http://127.0.0.1:61267"
+		mgmtToken  = "wire-parity-hook-binding-management-token"
+		agentID    = "agent-codex"
+		principal  = "u-wire-binding"
+		captureKey = "previous-binding-capture"
+	)
+	home := t.TempDir()
+	profile := filepath.Join(home, ".codex")
+	codexBin := filepath.Join(home, "codex")
+	keyFile := filepath.Join(home, "agent.key")
+	tokenFile := filepath.Join(home, "management.token")
+	check(os.MkdirAll(profile, 0o700))
+	check(os.WriteFile(codexBin, []byte("#!/bin/sh\nexit 0\n"), 0o700))
+	check(os.WriteFile(keyFile, []byte("wire-parity-codex-agent-key"), 0o600))
+	check(os.WriteFile(tokenFile, []byte(mgmtToken), 0o600))
+	command := fmt.Sprintf("/bin/memlane hook codex Stop --gateway-url '%s' --key-file '%s'", oldURL, keyFile)
+	hookConfig := fmt.Sprintf(`{"hooks":{"Stop":[{"hooks":[{"type":"command","command":%q}]}]}}`, command)
+	check(os.WriteFile(filepath.Join(profile, "hooks.json"), []byte(hookConfig), 0o600))
+
+	store, err := domain.OpenStore(filepath.Join(home, "memlane.sqlite3"))
+	check(err)
+	t.Cleanup(func() { check(store.Close()) })
+	check(store.UpsertAgent(ctx, domain.Agent{
+		ID: agentID, Name: "Codex", Kind: agents.HostCodex, PrincipalID: principal,
+		HostProfile: profile, KeyFile: keyFile, DefaultAccess: domain.AccessMaintain,
+	}))
+	_, _, err = store.ReserveCaptureReceipt(ctx, domain.CaptureReceipt{
+		CaptureKey: captureKey, UserID: principal, DatasetID: "ds-wire", SessionID: "previous-session",
+		MessageID: "previous-message", PayloadSHA256: "previous-sha", EntryType: "capture_qa",
+	})
+	check(err)
+	check(store.MarkCaptureReceiptSaved(ctx, captureKey, "previous-entry"))
+
+	server, err := gateway.NewServer(gateway.Config{
+		Store: store, Engine: wireEngine{}, ManagementToken: mgmtToken, GatewayURL: gatewayURL,
+		DiscoveryOptions: agents.DiscoveryOptions{
+			Home: home, Kinds: []string{agents.HostCodex}, AppDirs: []string{home},
+			LookPath: func(string) (string, error) { return "", os.ErrNotExist },
+			Environ:  func(string) string { return "" },
+			RuntimeOverrides: map[string]agents.HostOverride{
+				agents.HostCodex: {Executable: codexBin, ProfileDir: profile},
+			},
+		},
+	})
+	check(err)
+	control := settings.ProjectControlClient{
+		Config: settings.ProjectControlConfig{URL: gatewayURL, ManagementTokenFile: tokenFile},
+		HTTP:   &http.Client{Transport: queueTestTransport(server.Handler().ServeHTTP)},
+	}
+	var desktopRows settings.ConnectionsDirectory
+	check(control.RequestWithHeaders(ctx, http.MethodGet, "/api/connections", nil, nil, &desktopRows, 0))
+	if len(desktopRows.Connections) != 1 {
+		t.Fatalf("expected one desktop connection, got %+v", desktopRows.Connections)
+	}
+	desktop := desktopRows.Connections[0]
+	if desktop.ID != agentID || !desktop.NeedsHookRepair || desktop.EnvironmentVerified || desktop.NewSessions != 1 || desktop.LastReceiptAt <= 0 ||
+		desktop.Capture == nil || desktop.Capture.State != "needs_hook_repair" || desktop.Capture.Reason != "hook_binding_mismatch" ||
+		desktop.Capture.LastSavedAt != desktop.LastReceiptAt {
+		t.Fatalf("desktop connection should require hook repair with capture history: %+v, capture=%+v", desktop, desktop.Capture)
+	}
+
+	var apiRows api.ListConnectionsResponse
+	check(control.RequestWithHeaders(ctx, http.MethodGet, "/api/connections", nil, nil, &apiRows, 0))
+	if len(apiRows.Connections) != 1 {
+		t.Fatalf("expected one API connection, got %+v", apiRows.Connections)
+	}
+	row := apiRows.Connections[0]
+	if row.ID != agentID || !row.NeedsHookRepair || row.EnvironmentVerified || row.NewSessions != 1 || row.LastReceiptAt <= 0 ||
+		row.Capture == nil || row.Capture.State != "needs_hook_repair" || row.Capture.Reason != "hook_binding_mismatch" ||
+		row.Capture.SavedCount != 1 || row.Capture.LastSavedAt != row.LastReceiptAt {
+		t.Fatalf("API connection should require hook repair with capture history: %+v, capture=%+v", row, row.Capture)
+	}
+}
+
+func TestGatewayWireParityMCPAndHostHistoryDiscoveredWorkspaces(t *testing.T) {
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	const (
+		gatewayURL = "http://127.0.0.1:61268"
+		mgmtToken  = "wire-parity-mcp-discovery-management-token"
+		agentToken = "wire-parity-mcp-discovery-agent-token"
+		agentID    = "wire-mcp-workspace-agent"
+		hostSeenAt = "2025-12-03T02:00:00Z"
+	)
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	check(err)
+	mcpWorkspace := filepath.Join(home, "mcp-workspace")
+	hostWorkspace := filepath.Join(home, "host-workspace")
+	check(os.Mkdir(mcpWorkspace, 0o700))
+	check(os.Mkdir(hostWorkspace, 0o700))
+	dayDir := filepath.Join(home, ".codex", "sessions", "2025", "12", "03")
+	check(os.MkdirAll(dayDir, 0o700))
+	hostRecord := fmt.Sprintf(`{"type":"session_meta","timestamp":%q,"payload":{"cwd":%q}}`, hostSeenAt, hostWorkspace)
+	check(os.WriteFile(filepath.Join(dayDir, "session.jsonl"), []byte(hostRecord+"\n"), 0o600))
+	tokenFile := filepath.Join(home, "management.token")
+	check(os.WriteFile(tokenFile, []byte(mgmtToken), 0o600))
+
+	store, err := domain.OpenStore(filepath.Join(home, "memlane.sqlite3"))
+	check(err)
+	t.Cleanup(func() { check(store.Close()) })
+	check(store.UpsertAgent(ctx, domain.Agent{ID: agentID, Name: "Workspace Codex", Kind: agents.HostCodex}))
+	eng := wireEngine{}
+	mcpServer, err := mcp.NewServer(mcp.Config{Store: store, Engine: eng})
+	check(err)
+	server, err := gateway.NewServer(gateway.Config{
+		Store: store, Engine: eng, ManagementToken: mgmtToken,
+		AgentTokens: map[string]string{agentID: agentToken}, MCPHandler: mcpServer.Handler(),
+		DiscoverHostWorkspaces: true,
+		DiscoveryOptions:       agents.DiscoveryOptions{Home: home, Environ: func(string) string { return "" }},
+	})
+	check(err)
+	mcpServer.SetRegistryLocker(server.RegistryLocker())
+	mcpServer.SetUnassociatedWorkspaceObserver(server.ObserveUnassociatedWorkspace)
+
+	httpClient := &http.Client{Transport: queueTestTransport(server.Handler().ServeHTTP)}
+	body := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"recall","arguments":{"project_path":%q,"query":"architecture"}}}`, mcpWorkspace)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, gatewayURL+"/mcp", strings.NewReader(body))
+	check(err)
+	req.Header.Set("X-Api-Key", agentToken)
+	req.Header.Set("Content-Type", "application/json")
+	res, err := httpClient.Do(req)
+	check(err)
+	raw, err := io.ReadAll(res.Body)
+	check(err)
+	check(res.Body.Close())
+	var reply struct {
+		Result struct {
+			IsError bool `json:"isError"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+	}
+	check(json.Unmarshal(raw, &reply))
+	if res.StatusCode != http.StatusOK || !reply.Result.IsError || len(reply.Result.Content) != 1 || reply.Result.Content[0].Text != "Access denied" {
+		t.Fatalf("MCP recall should return Access denied, got HTTP %d: %s", res.StatusCode, raw)
+	}
+
+	pending, err := store.ListPendingDiscoveredWorkspaces(ctx, 2)
+	check(err)
+	if len(pending) != 1 || pending[0].LastSeenAt == "" {
+		t.Fatalf("expected a timestamped MCP observation in the store, got %+v", pending)
+	}
+	want := []DiscoveredWorkspace{
+		{Path: mcpWorkspace, Name: "mcp-workspace", AgentID: agentID, AgentKind: agents.HostCodex, LastSource: "mcp_recall", LastSeenAt: pending[0].LastSeenAt, SeenCount: 1},
+		{Path: hostWorkspace, Name: "host-workspace", AgentKind: agents.HostCodex, LastSource: "host_history", LastSeenAt: hostSeenAt, SeenCount: 0},
+	}
+	control := settings.ProjectControlClient{
+		Config: settings.ProjectControlConfig{URL: gatewayURL, ManagementTokenFile: tokenFile}, HTTP: httpClient,
+	}
+	desktop := ProjectControlClient(control)
+	rows, err := desktop.discoveredWorkspaces(ctx)
+	check(err)
+	if !slices.Equal(rows, want) {
+		t.Fatalf("desktop /v1/discovered-workspaces = %+v, want %+v", rows, want)
+	}
+	var apiRows []DiscoveredWorkspace
+	check(control.RequestWithHeaders(ctx, http.MethodGet, "/api/discovered-workspaces", nil, nil, &apiRows, 0))
+	if !slices.Equal(apiRows, want) {
+		t.Fatalf("desktop /api/discovered-workspaces = %+v, want %+v", apiRows, want)
 	}
 }

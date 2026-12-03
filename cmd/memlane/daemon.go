@@ -156,6 +156,7 @@ func mountGatewayStack(ctx context.Context, cfg StackConfig) (_ *GatewayStack, e
 	}
 	mcpServer.SetRememberService(server.MCPRememberService())
 	mcpServer.SetRegistryLocker(server.RegistryLocker())
+	mcpServer.SetUnassociatedWorkspaceObserver(server.ObserveUnassociatedWorkspace)
 	return &GatewayStack{Gateway: server, Profiles: profileService, EngineCloser: adapter}, nil
 }
 
