@@ -209,20 +209,26 @@ func (s *Server) readArchivedSession(ctx context.Context, sess rawItem, qaOffset
 	return out, s.cursors.encode(binding, []string{strconv.FormatInt(upper, 10)}), err
 }
 
-func (s *Server) recentArchivedQA(ctx context.Context, datasetID, sessionID, agentID, userID string) ([]engine.SessionQA, error) {
-	return readRows(ctx, s.cfg.Store.DB(), `SELECT json_extract(m.payload_json,'$.content') FROM capture_work_messages m
+type archivedSessionQA struct {
+	EntryID string
+	QA      engine.SessionQA
+}
+
+func (s *Server) recentArchivedQA(ctx context.Context, datasetID, sessionID, agentID, userID string) ([]archivedSessionQA, error) {
+	return readRows(ctx, s.cfg.Store.DB(), `SELECT m.entry_id, json_extract(m.payload_json,'$.content') FROM capture_work_messages m
 		WHERE memlane_catalog_identity(m.dataset_id)=memlane_catalog_identity(?)
-		AND EXISTS(SELECT 1 FROM registered_projects p WHERE memlane_catalog_identity(p.dataset_id)=memlane_catalog_identity(m.dataset_id)) AND m.session_id=? AND m.agent_id=? AND m.user_id=? AND m.kind='capture_qa' AND m.archive_state='available'
+		AND EXISTS(SELECT 1 FROM registered_projects p WHERE memlane_catalog_identity(p.dataset_id)=memlane_catalog_identity(m.dataset_id)) AND m.session_id=? AND m.agent_id=? AND m.user_id=? AND m.kind='capture_qa' AND m.archive_state='available' AND m.archive_auxiliary_kind=''
 		ORDER BY m.event_at DESC,m.message_row_id DESC LIMIT 6`,
-		[]any{datasetID, sessionID, agentID, userID}, func(row rowScanner) (engine.SessionQA, error) {
-			var body string
-			var entry engine.SessionQA
-			if err := row.Scan(&body); err != nil {
-				return entry, err
+		[]any{datasetID, sessionID, agentID, userID}, func(row rowScanner) (archivedSessionQA, error) {
+			var entryID, body string
+			var item archivedSessionQA
+			if err := row.Scan(&entryID, &body); err != nil {
+				return item, err
 			}
-			_ = json.Unmarshal([]byte(body), &entry)
-			entry.Question = strings.TrimSpace(entry.Question)
-			return entry, nil
+			item.EntryID = strings.TrimSpace(entryID)
+			_ = json.Unmarshal([]byte(body), &item.QA)
+			item.QA.Question = strings.TrimSpace(item.QA.Question)
+			return item, nil
 		})
 }
 

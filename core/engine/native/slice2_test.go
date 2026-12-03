@@ -134,7 +134,7 @@ const emptyDistillation = `{"lessons":[],"entities":[],"edges":[]}`
 const testEntities = `[{"name":"Store","entity_type":"component","summary":"","aliases":[]},{"name":"SQLite","entity_type":"technology","summary":"","aliases":[]}]`
 
 func lessonJSON(id, kind, key, statement string) string {
-	return fmt.Sprintf(`{"title":"Storage rule","statement":%q,"why_learned":"Confirmed","lesson_type":%q,"state_key":%q,"source_entry_ids":[%q]}`, statement, kind, key, id)
+	return fmt.Sprintf(`{"title":"Storage rule","statement":%q,"why_learned":"Confirmed","lesson_type":%q,"state_key":%q,"source_entry_ids":[%q],"source_phrases":[]}`, statement, kind, key, id)
 }
 func graphJSON(index string) string {
 	return fmt.Sprintf(`"entities":%s,"edges":[{%s"src_name":"Store","src_type":"component","dst_name":"SQLite","dst_type":"technology","rel":"uses","fact_text":"Store uses SQLite."}]`, testEntities, index)

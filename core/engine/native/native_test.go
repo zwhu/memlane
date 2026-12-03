@@ -99,7 +99,7 @@ func lexicalIDs(t *testing.T, e *Engine, ds, query string) []int64 {
 	var ids []int64
 	read(t, e, func(tx *sql.Tx) error {
 		var err error
-		ids, err = ftsCandidates(t.Context(), tx, CompileFTSQuery(query), makeRecallScope(engine.Scope{DatasetID: ds}, engine.SearchFilters{}, engine.SearchModeChunks), 30)
+		ids, err = ftsCandidates(t.Context(), tx, CompileFTSQuery(query), makeRecallScope(engine.Scope{DatasetID: ds}, engine.SearchFilters{}, engine.SearchModeChunks), 30, false)
 		return err
 	})
 	return ids

@@ -18,7 +18,7 @@ const (
 	EngineName               = "native"
 	EngineVersion            = "0.1.0"
 	NativeDBFilename         = "memory.sqlite3"
-	NativeSchemaVersion      = 4
+	NativeSchemaVersion      = 5
 	RawQADocPrefix           = "rawqa:"
 	ReservedProfileDatasetID = "ml-user-profiles"
 	ReservedCommonDatasetID  = "common"
@@ -267,21 +267,24 @@ type Store interface {
 }
 
 type ChunkRecord struct {
-	ID          int64
-	DatasetID   string
-	DocumentID  string
-	RawEntryID  string
-	Kind        ChunkKind
-	ChunkIndex  int
-	Title       string
-	HeadingPath string
-	Text        string
-	ExactTokens string
-	FTSTokens   string
-	ContentHash string
-	VectorState VectorState
-	VectorError string
-	CreatedAt   string
+	ID                int64
+	DatasetID         string
+	DocumentID        string
+	RawEntryID        string
+	Kind              ChunkKind
+	ChunkIndex        int
+	Title             string
+	HeadingPath       string
+	Text              string
+	ExactTokens       string
+	FTSTokens         string
+	SourcePhrases     []string
+	PhraseExactTokens string
+	PhraseFTSTokens   string
+	ContentHash       string
+	VectorState       VectorState
+	VectorError       string
+	CreatedAt         string
 }
 
 // ChunkRepo is the single transactional mutation gateway for chunks and their

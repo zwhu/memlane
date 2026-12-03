@@ -907,7 +907,7 @@ func TestRecallHybridFormattingDenoisingAndACL(t *testing.T) {
 	}
 
 	out := agentRequest(t, s, "/recall", `{
-		"project_id":"p","session_id":"sess-1","query":"gateway acl",
+		"project_id":"p","session_id":"sess-1","query":"gateway acl","channel":"explicit",
 		"include_session_context":true,"node_sets":["session_learnings","session_learnings","user_context"]
 	}`, 200)
 
@@ -924,7 +924,7 @@ func TestRecallHybridFormattingDenoisingAndACL(t *testing.T) {
 	if primaryReq.Mode != engine.SearchModeHybrid {
 		t.Fatalf("default mode = %q, want hybrid", primaryReq.Mode)
 	}
-	if !primaryReq.Filters.IncludeSessionContext || primaryReq.Filters.SessionID != "sess-1" ||
+	if primaryReq.Filters.IncludeSessionContext ||
 		!slices.Equal(primaryReq.Filters.NodeSets, []string{"session_learnings", "user_context"}) {
 		t.Fatalf("unexpected search filters: %+v", primaryReq.Filters)
 	}
@@ -1306,7 +1306,7 @@ func TestRecallSessionOwnershipACLAndPromptScopeIsolation(t *testing.T) {
 
 	// 3. Authorized session via session_bindings allows IncludeSessionContext=true and passes SessionID on primary scope.
 	beforeBound := len(fake.search)
-	agentRequest(t, s, "/recall", `{"project_id":"p","session_id":"sess-p-bound","query":"probe","include_session_context":true}`, 200)
+	agentRequest(t, s, "/recall", `{"project_id":"p","session_id":"sess-p-bound","query":"probe","purpose":"compact_restore","include_session_context":true}`, 200)
 	var sawBoundPrimary bool
 	for _, sr := range fake.search[beforeBound:] {
 		if len(sr.Scopes) == 1 && sr.Scopes[0].DatasetID == "ds" && sr.Filters.IncludeSessionContext && sr.Filters.SessionID == "sess-p-bound" {
@@ -1402,7 +1402,7 @@ func TestRecallSessionOwnershipACLAndPromptScopeIsolation(t *testing.T) {
 	})
 	must(t, err)
 	beforeReceiptOnly := len(fake.search)
-	agentRequest(t, s, "/recall", `{"project_id":"p","session_id":"sess-receipt-only","query":"legit","include_session_context":true}`, 200)
+	agentRequest(t, s, "/recall", `{"project_id":"p","session_id":"sess-receipt-only","query":"legit","purpose":"compact_restore","include_session_context":true}`, 200)
 	var sawReceiptPrimary bool
 	for _, sr := range fake.search[beforeReceiptOnly:] {
 		if len(sr.Scopes) == 1 && sr.Scopes[0].DatasetID == "ds" && sr.Filters.IncludeSessionContext && sr.Filters.SessionID == "sess-receipt-only" {

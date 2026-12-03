@@ -125,6 +125,9 @@ type SearchFilters struct {
 	NodeSets              []string `json:"node_sets,omitempty"`
 	SessionID             string   `json:"session_id,omitempty"`
 	IncludeSessionContext bool     `json:"include_session_context,omitempty"`
+	// StrictHookRelevance disables noisy CJK single-character fallback and
+	// enforces minimum term coverage for ordinary automatic hook recall.
+	StrictHookRelevance bool `json:"-"`
 	// MultiScope preserves the original scope count when a caller fans out a search.
 	MultiScope bool `json:"-"`
 }

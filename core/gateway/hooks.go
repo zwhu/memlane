@@ -1132,9 +1132,15 @@ func (s *Server) verifyAuthorizedSession(ctx context.Context, agent domain.Agent
 	return sessionOwnershipUnknown, ""
 }
 
-func (s *Server) authorizedRecentArchive(ctx context.Context, agent domain.Agent, sid string, scopes []engine.Scope, commonDatasetID string) ([]engine.SessionQA, bool) {
+const defaultRecentArchiveMaxChars = 2400
+
+func isCompactionRecallPurpose(purpose string) bool {
+	return purpose == "compact_restore" || purpose == "precompact"
+}
+
+func (s *Server) authorizedRecentArchive(ctx context.Context, agent domain.Agent, sid string, scopes []engine.Scope, commonDatasetID string) ([]archivedSessionQA, bool) {
 	var found bool
-	var history []engine.SessionQA
+	var history []archivedSessionQA
 	userID := agent.PrincipalID
 	if userID == "" {
 		userID = agent.ID
@@ -1169,15 +1175,77 @@ func (s *Server) authorizedRecentArchive(ctx context.Context, agent domain.Agent
 	return history, found
 }
 
-func formatRecentArchive(history []engine.SessionQA) string {
+func formatArchivedTurn(qa engine.SessionQA) string {
+	return "User: " + truncateRunes(qa.Question, 500) + "\nAgent: " + truncateRunes(qa.Answer, 800)
+}
+
+func formatOversizedLatestTurn(qa engine.SessionQA, maxChars int) string {
+	const suffix = "… [truncated]"
+	suffixRunes := utf8.RuneCountInString(suffix)
+	userPrefix := "User: "
+	agentPrefix := "\nAgent: "
+	overhead := utf8.RuneCountInString(userPrefix) + utf8.RuneCountInString(agentPrefix)
+	if maxChars <= overhead+suffixRunes {
+		return truncateRunes(userPrefix+qa.Question+agentPrefix+qa.Answer, maxChars)
+	}
+	qRunes := utf8.RuneCountInString(qa.Question)
+	qLimit := min(qRunes, 800)
+	maxQBudget := maxChars - overhead - suffixRunes
+	if qLimit > maxQBudget {
+		qLimit = maxQBudget
+	}
+	qText := qa.Question
+	if qRunes > qLimit {
+		qKeep := max(qLimit-suffixRunes, 0)
+		qText = truncateRunes(qa.Question, qKeep) + suffix
+	}
+	used := overhead + utf8.RuneCountInString(qText)
+	remForAgent := maxChars - used
+	aText := qa.Answer
+	if utf8.RuneCountInString(aText) > remForAgent {
+		aKeep := max(remForAgent-suffixRunes, 0)
+		aText = truncateRunes(qa.Answer, aKeep) + suffix
+	}
+	return userPrefix + qText + agentPrefix + aText
+}
+
+func formatRecentArchive(history []archivedSessionQA) string {
+	return formatRecentArchiveWithBudget(history, defaultRecentArchiveMaxChars)
+}
+
+func formatRecentArchiveWithBudget(history []archivedSessionQA, maxChars int) string {
+	if len(history) == 0 || maxChars <= 0 {
+		return ""
+	}
+	selected := make([]string, 0, len(history))
+	used := 0
+	for i := 0; i < len(history); i++ {
+		block := formatArchivedTurn(history[i].QA)
+		blockRunes := utf8.RuneCountInString(block)
+		sepRunes := 0
+		if len(selected) > 0 {
+			sepRunes = 1
+		}
+		if used+sepRunes+blockRunes > maxChars {
+			if i == 0 {
+				selected = append(selected, formatOversizedLatestTurn(history[i].QA, maxChars))
+			}
+			break
+		}
+		selected = append(selected, block)
+		used += sepRunes + blockRunes
+	}
 	var content strings.Builder
-	for i := len(history) - 1; i >= 0; i-- {
-		content.WriteString("User: " + truncateRunes(history[i].Question, 500) + "\nAgent: " + truncateRunes(history[i].Answer, 800) + "\n")
+	for i := len(selected) - 1; i >= 0; i-- {
+		if content.Len() > 0 {
+			content.WriteByte('\n')
+		}
+		content.WriteString(selected[i])
 	}
 	return strings.TrimSpace(content.String())
 }
 
-func (s *Server) resolveCompactQuery(ctx context.Context, agent domain.Agent, sessionID string, scopes []engine.Scope, commonDatasetID string, ownership sessionOwnership, sessionUserID string, archivedHistory []engine.SessionQA, archivePresent bool) string {
+func (s *Server) resolveCompactQuery(ctx context.Context, agent domain.Agent, sessionID string, scopes []engine.Scope, commonDatasetID string, ownership sessionOwnership, sessionUserID string, archivedHistory []archivedSessionQA, archivePresent bool) string {
 	sid := strings.TrimSpace(sessionID)
 	if sid == "" || ownership == sessionOwnershipConflict && len(archivedHistory) == 0 {
 		return ""
@@ -1187,9 +1255,9 @@ func (s *Server) resolveCompactQuery(ctx context.Context, agent domain.Agent, se
 		return strings.TrimSpace(last.Prompt)
 	}
 	if archivePresent {
-		for _, qa := range archivedHistory {
-			if qa.Question != "" {
-				return truncateRunes(qa.Question, 1000)
+		for _, item := range archivedHistory {
+			if item.QA.Question != "" {
+				return truncateRunes(item.QA.Question, 1000)
 			}
 		}
 		return ""
@@ -1299,7 +1367,7 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 		scopes = append(scopes, sc.Scope)
 	}
 	ownership, sessionUserID := s.verifyAuthorizedSession(ctx, agent, req.SessionID, scopes, commonDatasetID)
-	var archivedHistory []engine.SessionQA
+	var archivedHistory []archivedSessionQA
 	var archivePresent bool
 	if sid := strings.TrimSpace(req.SessionID); sid != "" {
 		archivedHistory, archivePresent = s.authorizedRecentArchive(ctx, agent, sid, scopes, commonDatasetID)
@@ -1355,24 +1423,46 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 			DatasetIDs:   projectScopeDatasets(scopes, commonDatasetID),
 		})
 	}
+	isOrdinaryHook := req.Channel == "automatic" && req.Purpose == ""
 	limit := req.Limit
-	if limit < 1 {
-		limit = 30
+	if isOrdinaryHook {
+		if limit < 1 {
+			limit = 5
+		}
+		limit = min(limit, 5)
+	} else {
+		if limit < 1 {
+			limit = 30
+		}
+		limit = min(limit, 50)
 	}
-	limit = min(limit, 50)
 	searchCtx, cancel := context.WithTimeout(ctx, s.cfg.SearchTimeout)
 	defer cancel()
 	kind := req.Kind
-	if kind == "" && strings.EqualFold(req.Scope, "code") {
+	if isOrdinaryHook {
+		kind = "distilled"
+	} else if kind == "" && strings.EqualFold(req.Scope, "code") {
 		kind = "code"
 	}
 	nodeSets := dedupeTrimmedStrings(req.NodeSets)
+	sessionContextAllowed := req.IncludeSessionContext && isCompactionRecallPurpose(req.Purpose)
+	attachRecentArchive := sessionContextAllowed && archivePresent && len(archivedHistory) > 0
 	searchSessionID := ""
 	includeSessionCtx := false
 	if ownership == sessionOwnershipAuthorized {
 		searchSessionID = strings.TrimSpace(req.SessionID)
-		includeSessionCtx = req.IncludeSessionContext && searchSessionID != "" && !archivePresent
+		includeSessionCtx = sessionContextAllowed && searchSessionID != "" && !archivePresent
 	}
+	var suppressedEntryIDs map[string]struct{}
+	if attachRecentArchive {
+		suppressedEntryIDs = make(map[string]struct{}, len(archivedHistory))
+		for _, item := range archivedHistory {
+			if item.EntryID != "" {
+				suppressedEntryIDs[item.EntryID] = struct{}{}
+			}
+		}
+	}
+	suppressCurrentSessionRaw := attachRecentArchive || includeSessionCtx
 	out, err := recall.Execute(searchCtx, recall.SearchOptions{
 		Engine:                s.cfg.Engine,
 		Scopes:                authScopes,
@@ -1384,8 +1474,9 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 		NodeSets:              nodeSets,
 		SessionID:             searchSessionID,
 		IncludeSessionContext: includeSessionCtx,
+		StrictHookRelevance:   isOrdinaryHook,
 		HitFilter: func(raw []engine.SearchHit) []engine.SearchHit {
-			return filterCurrentSessionHits(raw, req.SessionID, req.Purpose)
+			return filterRecallHitsForSession(raw, req.SessionID, req.Purpose, suppressCurrentSessionRaw, suppressedEntryIDs)
 		},
 	})
 	if err != nil {
@@ -1397,9 +1488,10 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 	contextText := formatRecallContext(hits, graphContext, recallFormatOptions{
 		CommonDatasetID: commonDatasetID,
 		SessionID:       req.SessionID,
+		Channel:         req.Channel,
 		Purpose:         req.Purpose,
 	})
-	if req.IncludeSessionContext && archivePresent && len(archivedHistory) > 0 {
+	if attachRecentArchive {
 		if localContext := formatRecentArchive(archivedHistory); localContext != "" {
 			contextText = strings.TrimSpace(contextText + "\n\nRecent session history\n" + localContext)
 		}

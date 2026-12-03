@@ -154,6 +154,8 @@ CREATE TABLE IF NOT EXISTS chunks (
     text         TEXT NOT NULL,
     exact_tokens TEXT NOT NULL DEFAULT '',
     fts_tokens   TEXT NOT NULL,
+    phrase_exact_tokens TEXT NOT NULL DEFAULT '',
+    phrase_fts_tokens   TEXT NOT NULL DEFAULT '',
     content_hash TEXT NOT NULL,
     vector_state TEXT NOT NULL DEFAULT 'pending'
                  CHECK(vector_state IN ('pending','indexed','embed_unavailable','embed_failed','stale')),
@@ -175,6 +177,8 @@ CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
     fts_tokens,
     title,
     heading_path,
+    phrase_exact_tokens,
+    phrase_fts_tokens,
     content='chunks',
     content_rowid='id',
     tokenize='unicode61'

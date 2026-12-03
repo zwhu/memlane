@@ -221,6 +221,7 @@ type SearchOptions struct {
 	NodeSets              []string
 	SessionID             string
 	IncludeSessionContext bool
+	StrictHookRelevance   bool
 	HitFilter             func([]engine.SearchHit) []engine.SearchHit
 }
 
@@ -344,10 +345,11 @@ func searchQueries(ctx context.Context, opts SearchOptions, queries []string, li
 	}
 
 	filters := engine.SearchFilters{
-		Kind:       opts.Kind,
-		Limit:      limit,
-		NodeSets:   opts.NodeSets,
-		MultiScope: len(opts.Scopes) > 1,
+		Kind:                opts.Kind,
+		Limit:               limit,
+		NodeSets:            opts.NodeSets,
+		StrictHookRelevance: opts.StrictHookRelevance,
+		MultiScope:          len(opts.Scopes) > 1,
 	}
 	outcomes := make([][]scopeOutcome, len(queries))
 	sem := make(chan struct{}, maxConcurrentScopeSearches)

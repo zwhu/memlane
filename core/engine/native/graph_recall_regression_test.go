@@ -429,7 +429,7 @@ func TestLexicalDocGraphSeedsPastRepeatedChunks(t *testing.T) {
 	assertNoLexicalGraphSeeds(t, e, ds, query)
 	read(t, e, func(tx *sql.Tx) error {
 		filter := makeRecallScope(scope, engine.SearchFilters{}, engine.SearchModeHybrid)
-		ids, err := ftsCandidates(t.Context(), tx, CompileFTSQuery(query), filter, 64)
+		ids, err := ftsCandidates(t.Context(), tx, CompileFTSQuery(query), filter, 64, false)
 		if err != nil {
 			return err
 		}

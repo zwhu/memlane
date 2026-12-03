@@ -18,6 +18,11 @@ func NewChunkRepo() ChunkRepo { return chunkRepo{} }
 
 func prepareChunk(c *ChunkRecord) {
 	c.ExactTokens, c.FTSTokens = TokenizeForIndex(c.Text, c.Title, c.HeadingPath)
+	if len(c.SourcePhrases) > 0 {
+		c.PhraseExactTokens, c.PhraseFTSTokens = TokenizeForIndex(strings.Join(c.SourcePhrases, "\n"), "", "")
+	} else {
+		c.PhraseExactTokens, c.PhraseFTSTokens = "", ""
+	}
 	if c.ContentHash == "" {
 		c.ContentHash = contentHash(c.Text)
 	}
@@ -37,8 +42,8 @@ func optionalID(id string) any {
 
 func (chunkRepo) InsertTx(ctx context.Context, tx *sql.Tx, c ChunkRecord) (int64, error) {
 	prepareChunk(&c)
-	result, err := tx.ExecContext(ctx, `INSERT INTO chunks(dataset_id,document_id,raw_entry_id,kind,chunk_index,title,heading_path,text,exact_tokens,fts_tokens,content_hash,vector_state,vector_error,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		c.DatasetID, optionalID(c.DocumentID), optionalID(c.RawEntryID), c.Kind, c.ChunkIndex, c.Title, c.HeadingPath, c.Text, c.ExactTokens, c.FTSTokens, c.ContentHash, c.VectorState, c.VectorError, c.CreatedAt)
+	result, err := tx.ExecContext(ctx, `INSERT INTO chunks(dataset_id,document_id,raw_entry_id,kind,chunk_index,title,heading_path,text,exact_tokens,fts_tokens,phrase_exact_tokens,phrase_fts_tokens,content_hash,vector_state,vector_error,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		c.DatasetID, optionalID(c.DocumentID), optionalID(c.RawEntryID), c.Kind, c.ChunkIndex, c.Title, c.HeadingPath, c.Text, c.ExactTokens, c.FTSTokens, c.PhraseExactTokens, c.PhraseFTSTokens, c.ContentHash, c.VectorState, c.VectorError, c.CreatedAt)
 	if err != nil {
 		return 0, err
 	}
@@ -49,7 +54,7 @@ func (chunkRepo) InsertTx(ctx context.Context, tx *sql.Tx, c ChunkRecord) (int64
 	return c.ID, insertFTS(ctx, tx, c)
 }
 func insertFTS(ctx context.Context, tx *sql.Tx, c ChunkRecord) error {
-	_, err := tx.ExecContext(ctx, `INSERT INTO chunks_fts(rowid,exact_tokens,fts_tokens,title,heading_path) VALUES(?,?,?,?,?)`, c.ID, c.ExactTokens, c.FTSTokens, c.Title, c.HeadingPath)
+	_, err := tx.ExecContext(ctx, `INSERT INTO chunks_fts(rowid,exact_tokens,fts_tokens,title,heading_path,phrase_exact_tokens,phrase_fts_tokens) VALUES(?,?,?,?,?,?,?)`, c.ID, c.ExactTokens, c.FTSTokens, c.Title, c.HeadingPath, c.PhraseExactTokens, c.PhraseFTSTokens)
 	return err
 }
 
@@ -77,7 +82,7 @@ func dimensionVecTables(ctx context.Context, tx *sql.Tx, prefix string) ([]strin
 	return names, rows.Err()
 }
 func revokeChunks(ctx context.Context, tx *sql.Tx, ds, condition string, args ...any) ([]int64, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT id,exact_tokens,fts_tokens,title,heading_path FROM chunks WHERE dataset_id=?`+condition, append([]any{ds}, args...)...)
+	rows, err := tx.QueryContext(ctx, `SELECT id,exact_tokens,fts_tokens,title,heading_path,phrase_exact_tokens,phrase_fts_tokens FROM chunks WHERE dataset_id=?`+condition, append([]any{ds}, args...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -85,7 +90,7 @@ func revokeChunks(ctx context.Context, tx *sql.Tx, ds, condition string, args ..
 	var old []ChunkRecord
 	for rows.Next() {
 		var c ChunkRecord
-		if err := rows.Scan(&c.ID, &c.ExactTokens, &c.FTSTokens, &c.Title, &c.HeadingPath); err != nil {
+		if err := rows.Scan(&c.ID, &c.ExactTokens, &c.FTSTokens, &c.Title, &c.HeadingPath, &c.PhraseExactTokens, &c.PhraseFTSTokens); err != nil {
 			return nil, err
 		}
 		old = append(old, c)
@@ -102,7 +107,7 @@ func revokeChunks(ctx context.Context, tx *sql.Tx, ds, condition string, args ..
 	}
 	ids := make([]int64, 0, len(old))
 	for _, c := range old {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO chunks_fts(chunks_fts,rowid,exact_tokens,fts_tokens,title,heading_path) VALUES('delete',?,?,?,?,?)`, c.ID, c.ExactTokens, c.FTSTokens, c.Title, c.HeadingPath); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO chunks_fts(chunks_fts,rowid,exact_tokens,fts_tokens,title,heading_path,phrase_exact_tokens,phrase_fts_tokens) VALUES('delete',?,?,?,?,?,?,?)`, c.ID, c.ExactTokens, c.FTSTokens, c.Title, c.HeadingPath, c.PhraseExactTokens, c.PhraseFTSTokens); err != nil {
 			return nil, err
 		}
 		for _, table := range tables {
@@ -124,8 +129,8 @@ func (chunkRepo) UpdateTx(ctx context.Context, tx *sql.Tx, c ChunkRecord) error 
 	}
 	c.VectorState, c.VectorError = VectorStatePending, ""
 	prepareChunk(&c)
-	_, err = tx.ExecContext(ctx, `UPDATE chunks SET document_id=?,raw_entry_id=?,kind=?,chunk_index=?,title=?,heading_path=?,text=?,exact_tokens=?,fts_tokens=?,content_hash=?,vector_state=?,vector_error='',
- embed_space_id=NULL,embed_content_hash='',embedded_at='' WHERE id=? AND dataset_id=?`, optionalID(c.DocumentID), optionalID(c.RawEntryID), c.Kind, c.ChunkIndex, c.Title, c.HeadingPath, c.Text, c.ExactTokens, c.FTSTokens, c.ContentHash, c.VectorState, c.ID, c.DatasetID)
+	_, err = tx.ExecContext(ctx, `UPDATE chunks SET document_id=?,raw_entry_id=?,kind=?,chunk_index=?,title=?,heading_path=?,text=?,exact_tokens=?,fts_tokens=?,phrase_exact_tokens=?,phrase_fts_tokens=?,content_hash=?,vector_state=?,vector_error='',
+ embed_space_id=NULL,embed_content_hash='',embedded_at='' WHERE id=? AND dataset_id=?`, optionalID(c.DocumentID), optionalID(c.RawEntryID), c.Kind, c.ChunkIndex, c.Title, c.HeadingPath, c.Text, c.ExactTokens, c.FTSTokens, c.PhraseExactTokens, c.PhraseFTSTokens, c.ContentHash, c.VectorState, c.ID, c.DatasetID)
 	if err != nil {
 		return err
 	}

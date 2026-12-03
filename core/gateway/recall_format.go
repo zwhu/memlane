@@ -22,6 +22,7 @@ var (
 type recallFormatOptions struct {
 	CommonDatasetID string
 	SessionID       string
+	Channel         string
 	Purpose         string
 	MaxChars        int
 	MaxPassageChars int
@@ -36,12 +37,39 @@ func isNoiseGraphEdge(text string) bool {
 }
 
 func filterCurrentSessionHits(hits []engine.SearchHit, sessionID, purpose string) []engine.SearchHit {
-	if purpose != "" || strings.TrimSpace(sessionID) == "" || len(hits) == 0 {
+	return filterRecallHitsForSession(hits, sessionID, purpose, false, nil)
+}
+
+func filterRecallHitsForSession(hits []engine.SearchHit, sessionID, purpose string, suppressCurrentSessionRaw bool, suppressedEntryIDs map[string]struct{}) []engine.SearchHit {
+	if len(hits) == 0 {
+		return hits
+	}
+	sid := strings.TrimSpace(sessionID)
+	if purpose == "" {
+		if sid == "" {
+			return hits
+		}
+		filtered := make([]engine.SearchHit, 0, len(hits))
+		for _, hit := range hits {
+			if isCurrentSessionHit(hit, sid) {
+				continue
+			}
+			filtered = append(filtered, hit)
+		}
+		return filtered
+	}
+	if !suppressCurrentSessionRaw || !isCompactionRecallPurpose(purpose) {
 		return hits
 	}
 	filtered := make([]engine.SearchHit, 0, len(hits))
 	for _, hit := range hits {
-		if isCurrentSessionHit(hit, sessionID) {
+		if len(suppressedEntryIDs) > 0 && strings.HasPrefix(hit.DocumentID, "rawqa:") {
+			entryID := strings.TrimSpace(strings.TrimPrefix(hit.DocumentID, "rawqa:"))
+			if _, ok := suppressedEntryIDs[entryID]; ok {
+				continue
+			}
+		}
+		if sid != "" && isCurrentSessionHit(hit, sid) && isRawTranscriptHit(hit) {
 			continue
 		}
 		filtered = append(filtered, hit)
@@ -291,10 +319,14 @@ func formatRecallContext(hits []engine.SearchHit, gc *engine.GraphSearchContext,
 	}
 
 	filteredHits := filterCurrentSessionHits(hits, opts.SessionID, opts.Purpose)
+	ordinaryHook := opts.Channel == "automatic" && opts.Purpose == ""
+	if ordinaryHook && len(filteredHits) == 0 {
+		return ""
+	}
 	doc := newBudgetedMarkdown(maxChars)
 
 	// 1. Conflicts / Updates (highest priority, deduplicated, project dataset ahead of common).
-	if gc != nil {
+	if gc != nil && !ordinaryHook {
 		var rawConflicts []string
 		for _, conflict := range orderConflictsProjectFirst(gc.Conflicts, opts.CommonDatasetID) {
 			rawConflicts = append(rawConflicts, conflict.Text)
@@ -313,7 +345,7 @@ func formatRecallContext(hits []engine.SearchHit, gc *engine.GraphSearchContext,
 	}
 
 	// 2. Relevant entities & Related facts (denoised; project dataset ordered ahead of common).
-	if gc != nil {
+	if gc != nil && !ordinaryHook {
 		renderedEdges := make(map[string]bool)
 		orderedEntities := orderEntitiesProjectFirst(gc.Entities, opts.CommonDatasetID)
 		entityBlocks := make([]string, 0, len(orderedEntities))
@@ -369,7 +401,7 @@ func formatRecallContext(hits []engine.SearchHit, gc *engine.GraphSearchContext,
 	}
 
 	// 3. Active session guidance.
-	if gc != nil {
+	if gc != nil && !ordinaryHook {
 		if guidance := stripLeadingHeading(gc.SessionGuidance, "## Active Session Guidance"); guidance != "" {
 			doc.addSection("## Active Session Guidance", []string{truncateWithEllipsis(guidance, maxPassage)}, true)
 		}
@@ -392,8 +424,10 @@ func formatRecallContext(hits []engine.SearchHit, gc *engine.GraphSearchContext,
 	if lines := formatHitPassages(distilledProject, maxPassage); len(lines) > 0 {
 		doc.addSection("## Project Memories", lines, true)
 	}
-	if lines := formatHitPassages(rawProject, maxPassage); len(lines) > 0 {
-		doc.addSection("## Project Transcripts", lines, true)
+	if !ordinaryHook {
+		if lines := formatHitPassages(rawProject, maxPassage); len(lines) > 0 {
+			doc.addSection("## Project Transcripts", lines, true)
+		}
 	}
 	if lines := formatHitPassages(commonHits, maxPassage); len(lines) > 0 {
 		header := "## Common Reference\n> Project conventions take precedence over common reference."

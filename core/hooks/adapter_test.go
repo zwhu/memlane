@@ -101,8 +101,9 @@ func TestHookEvents(t *testing.T) {
 					t.Fatalf("%+v", got)
 				}
 				if tc.path == "/recall" {
-					if got.body["query"] != "question" || got.body["channel"] != "automatic" ||
-						got.body["mode"] != "hybrid" || got.body["include_session_context"] != true ||
+					if _, hasInclude := got.body["include_session_context"]; hasInclude ||
+						got.body["query"] != "question" || got.body["channel"] != "automatic" ||
+						got.body["mode"] != "hybrid" || got.body["kind"] != "distilled" || got.body["limit"] != float64(5) ||
 						!bytes.Contains(out, []byte("Lesson: Use the contract")) {
 						t.Fatalf("%+v %s", got, out)
 					}
@@ -1328,7 +1329,8 @@ func TestHybridRecallContextAndHitsFallback(t *testing.T) {
 				t.Fatal(err)
 			}
 			got := <-requests
-			if got.path != "/recall" || got.body["mode"] != "hybrid" || got.body["include_session_context"] != true ||
+			if _, hasInclude := got.body["include_session_context"]; hasInclude ||
+				got.path != "/recall" || got.body["mode"] != "hybrid" || got.body["kind"] != "distilled" || got.body["limit"] != float64(5) ||
 				got.body["turn_id"] != "turn-42" || got.body["channel"] != "automatic" {
 				t.Fatalf("unexpected recall payload: %+v", got)
 			}

@@ -179,7 +179,7 @@ func TestDeleteProjectRetainsBindingOnlyOwnersAcrossDatasetReconnect(t *testing.
 			manage(t, s, "PUT", "/api/projects/reconnect/acl/agent", `{"access":"maintain"}`, http.StatusOK)
 			must(t, store.UpsertSessionBinding(ctx, key("same-session"), "reconnect", 30))
 			fake.hits = []engine.SearchHit{{DatasetID: "ds", DocumentID: "original-doc", Title: "Original"}}
-			agentRequest(t, s, "/recall", `{"project_id":"reconnect","session_id":"same-session","query":"reconnected","include_session_context":true}`, http.StatusOK)
+			agentRequest(t, s, "/recall", `{"project_id":"reconnect","session_id":"same-session","query":"reconnected","purpose":"compact_restore","include_session_context":true}`, http.StatusOK)
 			if filter := fake.search[len(fake.search)-1].Filters; filter.SessionID != "same-session" || !filter.IncludeSessionContext {
 				t.Fatalf("original dataset lost session context on reconnect: %+v", filter)
 			}

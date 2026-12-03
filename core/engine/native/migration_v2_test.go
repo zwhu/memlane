@@ -334,7 +334,7 @@ func TestNativeOpenRejectsUnsupportedSchemaInLiveWAL(t *testing.T) {
 	must(t, err)
 	must(t, store.Close())
 	db := openMigrationTestDB(t, path)
-	_, err = db.ExecContext(ctx, "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA user_version=5")
+	_, err = db.ExecContext(ctx, "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA user_version=6")
 	must(t, err)
 	wal, err := os.Stat(path + "-wal")
 	must(t, err)
@@ -374,9 +374,9 @@ func TestNativeOpenRejectsFutureWALCreatedAfterSidecarCheck(t *testing.T) {
 
 	store, err = openStore(ctx, path, 1, func() {
 		concurrent := openMigrationTestDB(t, path)
-		_, err := concurrent.ExecContext(ctx, "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA user_version=5")
+		_, err := concurrent.ExecContext(ctx, "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA user_version=6")
 		must(t, err)
-		assertMigrationValue(t, concurrent, "PRAGMA user_version", 5)
+		assertMigrationValue(t, concurrent, "PRAGMA user_version", 6)
 		wal, err := os.Stat(path + "-wal")
 		must(t, err)
 		if wal.Size() == 0 {

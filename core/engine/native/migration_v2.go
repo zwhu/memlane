@@ -39,6 +39,8 @@ func readStoreSchema(ctx context.Context, tx *sql.Tx) (version int, empty bool, 
 	switch version {
 	case NativeSchemaVersion:
 		return version, false, requireMigrationTables(ctx, tx, version, "datasets", "graph_vectors", "graph_fts")
+	case 4:
+		return version, false, requireMigrationTables(ctx, tx, version, "datasets", "graph_vectors", "graph_fts")
 	case 3:
 		return version, false, requireMigrationTables(ctx, tx, version, "datasets", "graph_vectors", "graph_fts")
 	case 2:
@@ -115,18 +117,26 @@ func (s *sqliteStore) upgradeSchema(ctx context.Context) (err error) {
 			return err
 		}
 		switch {
+		case version == 4:
+			err = migrateV4ToV5(ctx, tx)
 		case version == 3:
-			err = migrateV3ToV4(ctx, tx)
+			if err = migrateV3ToV4(ctx, tx); err == nil {
+				err = migrateV4ToV5(ctx, tx)
+			}
 		case version == 2:
 			if err = migrateV2ToV3(ctx, tx); err == nil {
-				err = migrateV3ToV4(ctx, tx)
+				if err = migrateV3ToV4(ctx, tx); err == nil {
+					err = migrateV4ToV5(ctx, tx)
+				}
 			}
 		case empty:
 			_, err = tx.ExecContext(ctx, SchemaSQL)
 		default:
 			if err = migrateLegacySchema(ctx, tx); err == nil {
 				if err = finishGraphVectorMigration(ctx, tx); err == nil {
-					err = migrateV3ToV4(ctx, tx)
+					if err = migrateV3ToV4(ctx, tx); err == nil {
+						err = migrateV4ToV5(ctx, tx)
+					}
 				}
 			}
 		}

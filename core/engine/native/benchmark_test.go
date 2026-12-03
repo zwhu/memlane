@@ -805,7 +805,7 @@ func scaleStageBreakdown(t *testing.T, db *scaleDB) [len(scaleStages)]scaleLaten
 				sqlTotal += elapsed
 			}
 			start := time.Now()
-			lexical, err := ftsCandidates(ctx, tx, compiled, filter, size)
+			lexical, err := ftsCandidates(ctx, tx, compiled, filter, size, false)
 			recordSQL(1, start)
 			if err != nil {
 				return err

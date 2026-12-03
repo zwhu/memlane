@@ -4,11 +4,20 @@ import "encoding/json"
 
 const lessonSchema = `"lessons":{"type":"array","items":{
   "type":"object","additionalProperties":false,
-  "required":["title","statement","why_learned","lesson_type","state_key","source_entry_ids"],
+  "required":["title","statement","why_learned","lesson_type","state_key","source_entry_ids","source_phrases"],
   "properties":{
     "title":{"type":"string"},"statement":{"type":"string"},"why_learned":{"type":"string"},
     "lesson_type":{"type":"string","enum":["pitfall","state","convention","location","change","constraint","other"]},
-    "state_key":{"type":"string"},"source_entry_ids":{"type":"array","items":{"type":"string"}}
+    "state_key":{"type":"string"},"source_entry_ids":{"type":"array","items":{"type":"string"}},
+    "source_phrases":{"type":"array","items":{
+      "type":"object","additionalProperties":false,
+      "required":["entry_id","role","phrase"],
+      "properties":{
+        "entry_id":{"type":"string"},
+        "role":{"type":"string","enum":["user","assistant","tool"]},
+        "phrase":{"type":"string"}
+      }
+    }}
   }
 }}`
 

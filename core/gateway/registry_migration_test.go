@@ -197,7 +197,7 @@ func TestRegistryReconnectedUUIDArchiveGuardsRecallAndLateCapture(t *testing.T) 
 			'capture_qa','{"content":{"question":"local reconnected archive","answer":"retained"}}',1,'available','2026-11-29T01:00:00Z','')`, compact)
 	must(t, err)
 	recall := func() map[string]any {
-		return agentRequest(t, s, "/recall", `{"project_id":"p","session_id":"releft","query":"look back","include_session_context":true}`, 200)
+		return agentRequest(t, s, "/recall", `{"project_id":"p","session_id":"releft","query":"look back","purpose":"compact_restore","include_session_context":true}`, 200)
 	}
 	out := recall()
 	if value, _ := out["context"].(string); !strings.Contains(value, "local reconnected archive") {

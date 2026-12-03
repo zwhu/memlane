@@ -194,11 +194,8 @@ func Handle(ctx context.Context, host, event string, rawInput []byte, cfg Config
 			}
 		}
 		scope["project_id"], scope["query"] = projectID, string(query[:min(len(query), 16000)])
-		scope["channel"], scope["limit"] = "automatic", 10
-		scope["mode"] = "hybrid"
-		if sessionID != "" {
-			scope["include_session_context"] = true
-		}
+		scope["channel"], scope["limit"] = "automatic", 5
+		scope["mode"], scope["kind"] = "hybrid", "distilled"
 		if turnID := stringField(in, "turn_id", "turnId"); turnID != "" {
 			scope["turn_id"] = turnID
 		}

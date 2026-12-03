@@ -461,12 +461,13 @@ func getPrompt(name string) string {
 }
 
 type lessonOutput struct {
-	Title      string   `json:"title"`
-	Statement  string   `json:"statement"`
-	WhyLearned string   `json:"why_learned"`
-	Type       string   `json:"lesson_type"`
-	StateKey   string   `json:"state_key"`
-	Sources    []string `json:"source_entry_ids"`
+	Title         string         `json:"title"`
+	Statement     string         `json:"statement"`
+	WhyLearned    string         `json:"why_learned"`
+	Type          string         `json:"lesson_type"`
+	StateKey      string         `json:"state_key"`
+	Sources       []string       `json:"source_entry_ids"`
+	SourcePhrases []SourcePhrase `json:"source_phrases,omitempty"`
 }
 type entityOutput struct {
 	Name    string   `json:"name"`
@@ -620,6 +621,7 @@ func (e *Engine) distillSessions(ctx context.Context, req engine.ExtractRequest,
 				qaIDs[trace.ID] = turn.QAID
 			}
 		}
+		sourceTexts := buildSourceEntryTexts(rows)
 		for _, window := range windows {
 			windowsRun++
 			similar, err := e.similarLessons(ctx, ds, window.FormattedText)
@@ -628,7 +630,7 @@ func (e *Engine) distillSessions(ctx context.Context, req engine.ExtractRequest,
 			}
 			result := sessionOutput{session: session, window: window, qaIDs: qaIDs}
 			var discovered bool
-			result.result, discovered, err = e.distillWindow(ctx, run, ds, glossary, similar, window)
+			result.result, discovered, err = e.distillWindow(ctx, run, ds, glossary, similar, window, sourceTexts)
 			discoveredSplit = discoveredSplit || discovered
 			if err != nil {
 				if ctx.Err() != nil {
@@ -730,7 +732,7 @@ func (e *Engine) prefersSplitSchema(ctx context.Context, modelDigest string) (bo
 	return split, err
 }
 
-func (e *Engine) distillWindow(ctx context.Context, run structuredRun, ds, glossary, similar string, window BudgetWindow) (distillOutput, bool, error) {
+func (e *Engine) distillWindow(ctx context.Context, run structuredRun, ds, glossary, similar string, window BudgetWindow, sourceTexts map[string]sourceEntryTexts) (distillOutput, bool, error) {
 	prompt := strings.ReplaceAll(getPrompt("coding_distill_and_graph"), "{{OUTPUT_LANGUAGE}}", run.model.OutputLanguage)
 	input := fmt.Sprintf("ENTITY GLOSSARY\n%s\nSIMILAR EXISTING LESSONS\n%s\nLEAD-IN CONTEXT (READ-ONLY)\n%s\nSESSION WINDOW\n%s\nCLAIMED ENTRY IDS\n%s",
 		glossary, similar, window.LeadInContext, window.FormattedText, jsonList(window.ClaimedEntryIDs))
@@ -743,7 +745,7 @@ func (e *Engine) distillWindow(ctx context.Context, run structuredRun, ds, gloss
 	if !split {
 		err := run.call(ctx, prompt, input, "CodingDistillAndGraph", CodingDistillAndGraphSchema, &result)
 		if err == nil {
-			err = e.validateDistillation(ctx, ds, &result, window)
+			err = e.validateDistillation(ctx, ds, &result, window, sourceTexts)
 			return result, false, err
 		}
 		if !isCombinedSchemaRejection(err) {
@@ -756,7 +758,7 @@ func (e *Engine) distillWindow(ctx context.Context, run structuredRun, ds, gloss
 	if err := run.call(ctx, prompt+"\n本次只输出 lessons。", input, "CodingDistillOnly", CodingDistillOnlySchema, &result); err != nil {
 		return distillOutput{}, discoveredSplit, err
 	}
-	if err := validateLessons(result.Lessons, window.ClaimedEntryIDs); err != nil {
+	if err := validateLessons(result.Lessons, window.ClaimedEntryIDs, sourceTexts); err != nil {
 		return distillOutput{}, discoveredSplit, err
 	}
 	if len(result.Lessons) == 0 {
@@ -765,7 +767,7 @@ func (e *Engine) distillWindow(ctx context.Context, run structuredRun, ds, gloss
 	graphInput := "ENTITY GLOSSARY\n" + glossary + "\nLESSONS (zero-based)\n" + jsonList(result.Lessons)
 	err = run.call(ctx, prompt+"\n本次只根据已提炼的 lessons 输出 entities 和 edges。", graphInput, "GraphExtraction", sessionGraphSchema, &result.graphOutput)
 	if err == nil {
-		err = e.validateDistillation(ctx, ds, &result, window)
+		err = e.validateDistillation(ctx, ds, &result, window, sourceTexts)
 	}
 	return result, discoveredSplit, err
 }
@@ -783,7 +785,7 @@ func completionErrorCode(err error) string {
 	}
 	return err.Error()
 }
-func validateLessons(lessons []lessonOutput, claimed []string) error {
+func validateLessons(lessons []lessonOutput, claimed []string, sourceTexts map[string]sourceEntryTexts) error {
 	for i := range lessons {
 		l := &lessons[i]
 		if strings.TrimSpace(l.Title) == "" || strings.TrimSpace(l.Statement) == "" || len(l.Sources) == 0 {
@@ -805,11 +807,12 @@ func validateLessons(lessons []lessonOutput, claimed []string) error {
 		default:
 			return &schemaError{"lesson_type_invalid"}
 		}
+		l.SourcePhrases, _ = verifySourcePhrases(l.SourcePhrases, claimed, l.Sources, sourceTexts)
 	}
 	return nil
 }
-func (e *Engine) validateDistillation(ctx context.Context, ds string, result *distillOutput, window BudgetWindow) error {
-	if err := validateLessons(result.Lessons, window.ClaimedEntryIDs); err != nil {
+func (e *Engine) validateDistillation(ctx context.Context, ds string, result *distillOutput, window BudgetWindow, sourceTexts map[string]sourceEntryTexts) error {
+	if err := validateLessons(result.Lessons, window.ClaimedEntryIDs, sourceTexts); err != nil {
 		return err
 	}
 	return e.validateGraph(ctx, ds, result.graphOutput, len(result.Lessons))
@@ -923,7 +926,18 @@ func (e *Engine) commitSessionWindow(ctx context.Context, tx *sql.Tx, ds, attemp
 		}
 		body := lesson.Statement
 		hash := contentHash(body)
-		meta, err := marshalJSON(map[string]any{"lesson_type": lesson.Type, "state_key": lesson.StateKey, "session_id": result.session, "source_qa_ids": sourceQA, "why_learned": lesson.WhyLearned, "node_set": []string{"session_learnings"}})
+		metaMap := map[string]any{
+			"lesson_type":   lesson.Type,
+			"state_key":     lesson.StateKey,
+			"session_id":    result.session,
+			"source_qa_ids": sourceQA,
+			"why_learned":   lesson.WhyLearned,
+			"node_set":      []string{"session_learnings"},
+		}
+		if len(lesson.SourcePhrases) > 0 {
+			metaMap["source_phrases"] = lesson.SourcePhrases
+		}
+		meta, err := marshalJSON(metaMap)
 		if err != nil {
 			return err
 		}
@@ -931,8 +945,12 @@ func (e *Engine) commitSessionWindow(ctx context.Context, tx *sql.Tx, ds, attemp
   VALUES(?,?,'memory',?,?,?,?,?,?,?,?,'extracted',?,?,?)`, doc, ds, lesson.Title, body, hash, result.session, lesson.Type, lesson.StateKey, date, origin, meta, stamp, stamp); err != nil {
 			return err
 		}
+		phraseStrings := extractPhraseStrings(lesson.SourcePhrases)
 		for _, chunk := range SplitChunks(body) {
 			chunk.DatasetID, chunk.DocumentID, chunk.Kind, chunk.Title = ds, doc, ChunkKindMemory, lesson.Title
+			if chunk.ChunkIndex == 0 && len(phraseStrings) > 0 {
+				chunk.SourcePhrases = phraseStrings
+			}
 			if _, err := e.chunks.InsertTx(ctx, tx, chunk); err != nil {
 				return err
 			}

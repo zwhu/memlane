@@ -99,6 +99,8 @@ func recallKinds(raw string) []string {
 		switch kind {
 		case "knowledge":
 			kinds = append(kinds, "memory", "direct")
+		case "distilled":
+			kinds = append(kinds, "memory", "common", "direct")
 		case "raw_doc":
 			kinds = append(kinds, "file", "qa")
 		case "":
@@ -331,8 +333,8 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 			}
 			filter := makeRecallScope(scope, req.Filters, mode)
 			var lexical, neighbors []int64
-			if compiled.Match != "" {
-				lexical, err = ftsCandidates(ctx, tx, compiled, filter, size)
+			if compiled.ChunkMatch != "" {
+				lexical, err = ftsCandidates(ctx, tx, compiled, filter, size, req.Filters.StrictHookRelevance)
 				if err != nil {
 					return err
 				}
@@ -345,7 +347,8 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 				}
 			}
 			directLexicalCount := len(lexical)
-			if mode == engine.SearchModeGraph || (mode == engine.SearchModeHybrid && len(scopes) == 1) {
+			allowGraph := !req.Filters.StrictHookRelevance || len(lexical) > 0
+			if allowGraph && (mode == engine.SearchModeGraph || (mode == engine.SearchModeHybrid && len(scopes) == 1)) {
 				support, err := queryGraph(tx, part, filter, query, lexical)
 				if err != nil {
 					return err
@@ -398,7 +401,7 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 		if part.err != nil {
 			return out, part.err
 		}
-		readGraph := mode == engine.SearchModeHybrid && compiled.Match != "" && selectedSeeds < 10
+		readGraph := mode == engine.SearchModeHybrid && compiled.Match != "" && selectedSeeds < 10 && (!req.Filters.StrictHookRelevance || len(part.lexical) > 0)
 		if len(scopes) > 1 && (readGraph || includeSession) {
 			err := e.store.WithReadTx(ctx, func(tx *sql.Tx) error {
 				if readGraph {
@@ -454,18 +457,25 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 }
 
 type lexicalCandidate struct {
-	id                                 int64
-	score                              float64
-	terms, exact, text, title, heading string
+	id                                                         int64
+	score                                                      float64
+	terms, exact, phraseTerms, phraseExact, text, title, heading string
 }
 
-func ftsCandidates(ctx context.Context, tx *sql.Tx, q CompiledFTSQuery, scope recallScope, limit int) ([]int64, error) {
-	matches, err := readFTSCandidates(ctx, tx, q.Match, scope, limit)
+func ftsCandidates(ctx context.Context, tx *sql.Tx, q CompiledFTSQuery, scope recallScope, limit int, strictHook bool) ([]int64, error) {
+	if strictHook && !q.HasInformative {
+		return nil, nil
+	}
+	match := q.ChunkMatch
+	if match == "" {
+		match = q.Match
+	}
+	matches, err := readFTSCandidates(ctx, tx, match, scope, limit)
 	if err != nil {
 		return nil, err
 	}
-	if len(matches) == 0 && q.FallbackMatch != "" {
-		matches, err = readFTSCandidates(ctx, tx, q.FallbackMatch, scope, limit)
+	if len(matches) == 0 && !strictHook && q.ChunkFallbackMatch != "" {
+		matches, err = readFTSCandidates(ctx, tx, q.ChunkFallbackMatch, scope, limit)
 		if err != nil {
 			return nil, err
 		}
@@ -480,31 +490,52 @@ func ftsCandidates(ctx context.Context, tx *sql.Tx, q CompiledFTSQuery, scope re
 		return padded
 	}
 	terms, exactTerms := padTerms(q.Terms), padTerms(q.ExactTerms)
+	minTermMatches := min(2, len(q.Terms))
+	kept := matches[:0]
 	for i := range matches {
-		c := &matches[i]
-		words := " " + c.terms + " "
-		exact := " " + c.exact + " "
+		c := matches[i]
+		words := " " + c.terms + " " + c.phraseTerms + " "
+		exact := " " + c.exact + " " + c.phraseExact + " "
 		gain := 0.0
+		matchedTerms := 0
 		for _, term := range terms {
 			if strings.Contains(words, term) {
+				matchedTerms++
 				gain += 1 / float64(len(q.Terms))
 			}
 		}
+		matchedExact := 0
 		for _, term := range exactTerms {
 			if strings.Contains(exact, term) {
+				matchedExact++
 				gain += 2
 			}
 		}
-		if strings.Contains(NormalizeText(c.title+" "+c.heading+" "+c.text), q.Phrase) {
+		matchedPhraseOrProx := false
+		if q.Phrase != "" && strings.Contains(NormalizeText(c.title+" "+c.heading+" "+c.text), q.Phrase) {
 			gain += 1
+			matchedPhraseOrProx = true
 		} else if len(q.Proximity) > 0 {
-			gain += nearbyTerms(c.terms, q.Proximity) * 0.5
+			prox := nearbyTerms(c.terms, q.Proximity)
+			if c.phraseTerms != "" {
+				prox = max(prox, nearbyTerms(c.phraseTerms, q.Proximity))
+			}
+			if prox > 0 {
+				gain += prox * 0.5
+				matchedPhraseOrProx = true
+			}
+		}
+		if strictHook {
+			if matchedExact == 0 && !matchedPhraseOrProx && (minTermMatches == 0 || matchedTerms < minTermMatches) {
+				continue
+			}
 		}
 		c.score = math.Log1p(-c.score) + gain
+		kept = append(kept, c)
 	}
-	sort.SliceStable(matches, func(i, j int) bool { return matches[i].score > matches[j].score })
-	ids := make([]int64, len(matches))
-	for i, c := range matches {
+	sort.SliceStable(kept, func(i, j int) bool { return kept[i].score > kept[j].score })
+	ids := make([]int64, len(kept))
+	for i, c := range kept {
 		ids[i] = c.id
 	}
 	return ids, nil
@@ -519,7 +550,7 @@ func readFTSCandidates(ctx context.Context, tx *sql.Tx, match string, scope reca
 		id    int64
 		score float64
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT rowid, bm25(chunks_fts,8,1,0,0) AS score
+	rows, err := tx.QueryContext(ctx, `SELECT rowid, bm25(chunks_fts,4.0,1.5,2.5,1.5,3.0,1.2) AS score
  FROM chunks_fts
  WHERE chunks_fts MATCH ?
  ORDER BY score, rowid
@@ -540,7 +571,7 @@ func readFTSCandidates(ctx context.Context, tx *sql.Tx, match string, scope reca
 	for i, item := range ranked {
 		ids[i] = item.id
 	}
-	rows, err = tx.QueryContext(ctx, `SELECT chunks.id, chunks.fts_tokens, chunks.exact_tokens, chunks.text, chunks.title, chunks.heading_path
+	rows, err = tx.QueryContext(ctx, `SELECT chunks.id, chunks.fts_tokens, chunks.exact_tokens, chunks.phrase_fts_tokens, chunks.phrase_exact_tokens, chunks.text, chunks.title, chunks.heading_path
  FROM chunks`+recallJoins+`
  WHERE chunks.id IN (SELECT value FROM json_each(?)) AND `+scope.where, append([]any{jsonList(ids)}, scope.args...)...)
 	if err != nil {
@@ -550,7 +581,7 @@ func readFTSCandidates(ctx context.Context, tx *sql.Tx, match string, scope reca
 	byID := make(map[int64]lexicalCandidate, len(ranked))
 	for rows.Next() {
 		var c lexicalCandidate
-		if err := rows.Scan(&c.id, &c.terms, &c.exact, &c.text, &c.title, &c.heading); err != nil {
+		if err := rows.Scan(&c.id, &c.terms, &c.exact, &c.phraseTerms, &c.phraseExact, &c.text, &c.title, &c.heading); err != nil {
 			return nil, err
 		}
 		byID[c.id] = c
@@ -578,12 +609,12 @@ func readFTSCandidates(ctx context.Context, tx *sql.Tx, match string, scope reca
 	// FTS matches beyond the cap may still satisfy the scope.
 	args := append(append([]any{match}, scope.args...), limit)
 	rows, err = tx.QueryContext(ctx, `WITH top AS MATERIALIZED (
- SELECT chunks.id, bm25(chunks_fts,8,1,0,0) AS score
+ SELECT chunks.id, bm25(chunks_fts,4.0,1.5,2.5,1.5,3.0,1.2) AS score
  FROM chunks_fts JOIN chunks ON chunks.id=chunks_fts.rowid`+recallJoins+`
  WHERE chunks_fts MATCH ? AND `+scope.where+`
  ORDER BY score, chunks.id LIMIT ?
  )
- SELECT c.id, top.score, c.fts_tokens, c.exact_tokens, c.text, c.title, c.heading_path
+ SELECT c.id, top.score, c.fts_tokens, c.exact_tokens, c.phrase_fts_tokens, c.phrase_exact_tokens, c.text, c.title, c.heading_path
  FROM top JOIN chunks c ON c.id=top.id
  ORDER BY top.score, c.id`, args...)
 	if err != nil {
@@ -591,7 +622,7 @@ func readFTSCandidates(ctx context.Context, tx *sql.Tx, match string, scope reca
 	}
 	return collectRows(rows, func(rows *sql.Rows) (lexicalCandidate, error) {
 		var c lexicalCandidate
-		err := rows.Scan(&c.id, &c.score, &c.terms, &c.exact, &c.text, &c.title, &c.heading)
+		err := rows.Scan(&c.id, &c.score, &c.terms, &c.exact, &c.phraseTerms, &c.phraseExact, &c.text, &c.title, &c.heading)
 		return c, err
 	})
 }
@@ -763,6 +794,12 @@ func scoreCandidates(ctx context.Context, tx *sql.Tx, ds string, lexical, neighb
 				hit.Metadata[key] = value
 			}
 		}
+		if sourceIDs := stringListField(parsed["source_qa_ids"]); len(sourceIDs) > 0 {
+			hit.Metadata["source_entry_ids"] = sourceIDs
+		}
+		if strings.HasPrefix(hit.DocumentID, RawQADocPrefix) {
+			hit.Metadata["entry_id"] = strings.TrimPrefix(hit.DocumentID, RawQADocPrefix)
+		}
 		setSessionMetadata(hit.Metadata, session)
 		key := [2]string{ds, hit.DocumentID}
 		if previous, ok := out[key]; !ok || betterCandidate(candidate, previous) {
@@ -770,6 +807,29 @@ func scoreCandidates(ctx context.Context, tx *sql.Tx, ds string, lexical, neighb
 		}
 	}
 	return rows.Err()
+}
+
+func stringListField(raw any) []string {
+	switch values := raw.(type) {
+	case []string:
+		out := make([]string, 0, len(values))
+		for _, v := range values {
+			if s := strings.TrimSpace(v); s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	case []any:
+		out := make([]string, 0, len(values))
+		for _, item := range values {
+			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+				out = append(out, strings.TrimSpace(s))
+			}
+		}
+		return out
+	default:
+		return nil
+	}
 }
 
 func sessionGuidance(ctx context.Context, tx *sql.Tx, scope engine.Scope, session string) (string, error) {
