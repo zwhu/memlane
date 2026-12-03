@@ -842,7 +842,7 @@ func (s *session) hostHookOptions(host agents.DetectedHost) (hooks.InstallOption
 	keyName := host.Kind + "-" + hex.EncodeToString(sum[:12])
 	policy := s.hookConflictPolicyFor(host)
 	return hooks.InstallOptions{
-		Host: host.Kind, ProfileDir: host.ProfileDir, BinaryPath: policy.HookBinaryPath,
+		Host: host.Kind, ProfileDir: host.ProfileDir, HomeDir: s.HomeDir, BinaryPath: policy.HookBinaryPath,
 		GatewayURL: s.config.Control.URL, KeyFile: filepath.Join(root, "agent-keys", keyName+".token"),
 		MCPConfigPath:  hooks.DefaultHostMCPConfigPath(host.Kind, s.HomeDir),
 		ConflictPolicy: &policy,
@@ -928,7 +928,9 @@ func (s *session) configureHostHooks(kind string, repair bool) {
 	}
 	sha := hookPreviewSHA(res.Previews)
 	s.Artifacts.ReviewedSHA = sha
-	needsEdit := len(res.Previews) != 0
+	hostConfigChanged := len(res.Previews) != 0
+	bindingPath, bindingChanged := s.previewHookBindingChange(host, opts)
+	needsEdit := hostConfigChanged || bindingChanged
 	if repair {
 		s.Artifacts.HookRepair = &hookRepairSummary{
 			NeedsHookRepair: needsEdit, Repairable: true, PreservedThirdPartyGroups: res.Conflicts.UnrelatedCount,
@@ -961,10 +963,22 @@ func (s *session) configureHostHooks(kind string, repair bool) {
 		s.block(ExitFatal, "agent_key_unavailable")
 		return
 	}
-	opts.Apply = true
-	applied, err := s.InstallHostConfigFn(opts)
-	if !s.hookResultOK(host, applied, err) {
-		return
+	if hostConfigChanged {
+		opts.Apply = true
+		applied, err := s.InstallHostConfigFn(opts)
+		if !s.hookResultOK(host, applied, err) {
+			return
+		}
+	}
+	if host.Kind != agents.HostPi {
+		if bindingPath == "" {
+			s.block(ExitNeedsReview, "hook_binding_update_failed")
+			return
+		}
+		if _, err := hooks.UpsertHookBinding(bindingPath, s.storeRoot(), opts.GatewayURL, hookBindingUpdateFor(host, opts)); err != nil {
+			s.block(ExitNeedsReview, "hook_binding_update_failed")
+			return
+		}
 	}
 	if repair {
 		s.Artifacts.HookRepair.Repaired = needsEdit
@@ -975,6 +989,32 @@ func (s *session) configureHostHooks(kind string, repair bool) {
 		s.block(ExitHumanRequired, "connection_receipt_required")
 		s.reloadSteps(kind)
 	}
+}
+
+func hookBindingUpdateFor(host agents.DetectedHost, opts hooks.InstallOptions) hooks.HookBindingUpdate {
+	return hooks.HookBindingUpdate{
+		Host:       host.Kind,
+		ProfileDir: host.ProfileDir,
+		AgentID:    strings.TrimSuffix(filepath.Base(opts.KeyFile), ".token"),
+		KeyFile:    opts.KeyFile,
+		GatewayURL: opts.GatewayURL,
+		BinaryPath: opts.BinaryPath,
+	}
+}
+
+func (s *session) previewHookBindingChange(host agents.DetectedHost, opts hooks.InstallOptions) (string, bool) {
+	if host.Kind == agents.HostPi {
+		return "", false
+	}
+	bindingPath, err := hooks.ResolveBindingFilePath(s.HomeDir, s.Environ)
+	if err != nil {
+		return "", true
+	}
+	changed, _, err := hooks.PreviewHookBindingUpsert(bindingPath, s.storeRoot(), opts.GatewayURL, []hooks.HookBindingUpdate{hookBindingUpdateFor(host, opts)}, false)
+	if err != nil {
+		return bindingPath, true
+	}
+	return bindingPath, changed
 }
 
 func (s *session) hookRegistrationNeedsReconcile(host agents.DetectedHost, keyFile string) bool {
@@ -1151,14 +1191,16 @@ func (s *session) verifyHostHooks() {
 			s.unavailableConnectionTarget(kind)
 			continue
 		}
-		_, result, ok := s.previewHostHooks(host)
+		opts, result, ok := s.previewHostHooks(host)
 		if !ok {
 			continue
 		}
+		_, bindingChanged := s.previewHookBindingChange(host, opts)
+		needsRepair := len(result.Previews) != 0 || bindingChanged
 		summary := hostSummary{
-			Kind: kind, Detected: true, NeedsHookRepair: len(result.Previews) != 0,
+			Kind: kind, Detected: true, NeedsHookRepair: needsRepair,
 		}
-		if len(result.Previews) != 0 {
+		if needsRepair {
 			s.Connections.Hosts = append(s.Connections.Hosts, summary)
 			s.block(ExitActionRequired, "connection_confirmation_required")
 			s.action(readOnly, "connect", "--agent", kind, "--dry-run")

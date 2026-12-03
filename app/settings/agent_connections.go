@@ -37,11 +37,11 @@ func connectionName(kind string) string {
 }
 
 func connectionStatus(row AgentConnection) string {
-	if needsHookRepair(row) {
-		return "Hooks 需修复"
-	}
 	if needsHookTrust(row) {
 		return "待信任 Hooks"
+	}
+	if needsHookRepair(row) {
+		return "Hooks 需修复"
 	}
 	if row.Capture != nil && row.Capture.State == "awaiting_generation_activation" {
 		return "等待启用提炼后验证保存"
@@ -139,7 +139,7 @@ func needsHookRepair(row AgentConnection) bool {
 }
 
 func needsHookTrust(row AgentConnection) bool {
-	if needsHookRepair(row) {
+	if row.Capture != nil && row.Capture.Reason == "hook_binding_mismatch" {
 		return false
 	}
 	return row.NeedsHookTrust || (row.Capture != nil && row.Capture.State == "needs_hook_trust")
@@ -182,13 +182,13 @@ func hookRepairNotice(row AgentConnection) string {
 		return row.RepairSummary
 	}
 	if row.Capture != nil && row.Capture.Reason == "hook_binding_mismatch" {
-		return "请核对此宿主 Hook 配置的网关地址与密钥文件，必要时重新接入并用新会话验证。"
+		return "当前记忆库的 Hook 动态绑定与宿主配置不一致（或绑定文件缺失），请运行修复/同步命令更新绑定；更新后切换记忆库不会再触发宿主重新信任。"
 	}
 	if row.Kind == "traex" {
 		return "检测到旧版 TRAE CLI Hooks 配置，请复制下方排障指令交给 Agent，或运行 connect --agent traex 将 Hook 迁移到 ~/.trae/cli/hooks.json。"
 	}
 	if !needsTraeIDEHooksRepair(row) {
-		return "检测到 Hooks 配置需要修复，请复制下方排障指令交给 Agent 处理。"
+		return "检测到旧版 Hook 配置（命令内嵌网关与密钥路径），建议执行一次迁移升级；升级后切换记忆库或重新构建将不再触发宿主重新信任。"
 	}
 	return ""
 }

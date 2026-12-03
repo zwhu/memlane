@@ -401,8 +401,56 @@ func supportedHookEvent(hostKind, event string) bool {
 	}
 }
 
-func scanHookEventGroups(groups map[string]any, hostKind, name, binaryPath string, legacyLayout bool, expectedGatewayURL, expectedKeyFile string) (installed, needsRepair, bindingMismatch bool) {
-	checkBinding := expectedGatewayURL != "" || expectedKeyFile != ""
+type hookBindingExpectation struct {
+	expectedGatewayURL string
+	expectedKeyFile    string
+	bindingPath        string
+	profileDir         string
+}
+
+func dynamicHookBinaryStatus(binaryPath string) (existsExecutable bool, legacyDevCache bool) {
+	binaryPath = strings.TrimSpace(binaryPath)
+	if binaryPath == "" || !filepath.IsAbs(binaryPath) {
+		return false, false
+	}
+	info, err := os.Stat(binaryPath)
+	if err != nil || info.IsDir() || info.Mode()&0o111 == 0 {
+		return false, false
+	}
+	return true, hooks.IsLegacyDevCacheBinary(binaryPath)
+}
+
+func dynamicHookBindingMatches(hostKind string, diag agents.HookBindingInspection, exp hookBindingExpectation) bool {
+	if strings.TrimSpace(exp.bindingPath) == "" {
+		return false
+	}
+	lookupProfile := strings.TrimSpace(diag.ProfileDir)
+	if lookupProfile == "" {
+		lookupProfile = strings.TrimSpace(exp.profileDir)
+	}
+	if lookupProfile == "" {
+		return false
+	}
+	file, entry, found, err := hooks.ReadHookBinding(exp.bindingPath, hostKind, lookupProfile)
+	if err != nil || !found {
+		return false
+	}
+	actualGatewayURL := strings.TrimSpace(entry.GatewayURL)
+	if actualGatewayURL == "" {
+		actualGatewayURL = strings.TrimSpace(file.GatewayURL)
+	}
+	actualKeyFile := strings.TrimSpace(entry.KeyFile)
+	if exp.expectedGatewayURL != "" && !agents.SameLoopbackGatewayURL(actualGatewayURL, exp.expectedGatewayURL) {
+		return false
+	}
+	if exp.expectedKeyFile != "" && !agents.SameHookKeyFile(actualKeyFile, exp.expectedKeyFile) {
+		return false
+	}
+	return true
+}
+
+func scanHookEventGroups(groups map[string]any, hostKind, name, binaryPath string, legacyLayout bool, exp hookBindingExpectation) (installed, needsRepair, bindingMismatch bool) {
+	checkBinding := exp.expectedGatewayURL != "" || exp.expectedKeyFile != ""
 	for event, raw := range groups {
 		rows, ok := raw.([]any)
 		if !ok {
@@ -415,26 +463,53 @@ func scanHookEventGroups(groups map[string]any, hostKind, name, binaryPath strin
 		ctx := agents.HookCommandContext{HostKind: hostKind, Event: event, GroupName: name, BinaryPath: binaryPath}
 		inspect := func(row map[string]any) {
 			kind := agents.ClassifyHookEntry(row, ctx)
+			diag := agents.InspectManagedHookBinding(row, ctx)
 			if kind == agents.HookCommandOther {
-				diag := agents.InspectManagedHookBinding(row, ctx)
 				if !diag.Managed {
 					return
 				}
 				installed = true
 				needsRepair = true
-				if checkBinding && (!diag.Static ||
-					(expectedGatewayURL != "" && !agents.SameLoopbackGatewayURL(diag.GatewayURL, expectedGatewayURL)) ||
-					(expectedKeyFile != "" && !agents.SameHookKeyFile(diag.KeyFile, expectedKeyFile))) {
-					bindingMismatch = true
+				if checkBinding {
+					switch {
+					case diag.Dynamic:
+						existsExec, _ := dynamicHookBinaryStatus(diag.BinaryPath)
+						if !existsExec || !dynamicHookBindingMatches(hostKind, diag, exp) {
+							bindingMismatch = true
+						}
+					case diag.Static:
+						if (exp.expectedGatewayURL != "" && !agents.SameLoopbackGatewayURL(diag.GatewayURL, exp.expectedGatewayURL)) ||
+							(exp.expectedKeyFile != "" && !agents.SameHookKeyFile(diag.KeyFile, exp.expectedKeyFile)) {
+							bindingMismatch = true
+						}
+					default:
+						bindingMismatch = true
+					}
 				}
 				return
 			}
 			installed = true
-			needsRepair = needsRepair || kind == agents.HookCommandManagedLegacy || legacyLayout || !supportedHookEvent(hostKind, event)
-			if kind == agents.HookCommandManagedCurrent && checkBinding {
-				actualGatewayURL, actualKeyFile, ok := agents.ManagedHookCommandBinding(row, ctx)
-				if !ok || (expectedGatewayURL != "" && !agents.SameLoopbackGatewayURL(actualGatewayURL, expectedGatewayURL)) ||
-					(expectedKeyFile != "" && !agents.SameHookKeyFile(actualKeyFile, expectedKeyFile)) {
+			if diag.Dynamic {
+				needsRepair = needsRepair || legacyLayout || !supportedHookEvent(hostKind, event)
+				if hooks.IsLegacyDevCacheBinary(diag.BinaryPath) {
+					needsRepair = true
+				}
+				if checkBinding {
+					existsExec, _ := dynamicHookBinaryStatus(diag.BinaryPath)
+					if !existsExec || !dynamicHookBindingMatches(hostKind, diag, exp) {
+						needsRepair = true
+						bindingMismatch = true
+					}
+				}
+				return
+			}
+			needsRepair = needsRepair || legacyLayout || !supportedHookEvent(hostKind, event)
+			if kind == agents.HookCommandManagedLegacy && (checkBinding || !diag.Static) {
+				needsRepair = true
+			}
+			if checkBinding && diag.Static {
+				if (exp.expectedGatewayURL != "" && !agents.SameLoopbackGatewayURL(diag.GatewayURL, exp.expectedGatewayURL)) ||
+					(exp.expectedKeyFile != "" && !agents.SameHookKeyFile(diag.KeyFile, exp.expectedKeyFile)) {
 					needsRepair = true
 					bindingMismatch = true
 				}
@@ -455,7 +530,7 @@ func scanHookEventGroups(groups map[string]any, hostKind, name, binaryPath strin
 	return installed, needsRepair, bindingMismatch
 }
 
-func scanHooksFile(path, kind, binaryPath, expectedGatewayURL, expectedKeyFile string) (installed, needsRepair, bindingMismatch bool) {
+func scanHooksFile(path, kind, binaryPath string, exp hookBindingExpectation) (installed, needsRepair, bindingMismatch bool) {
 	raw, err := agents.SafeReadFile(path, managedHookConfigLimit)
 	if err != nil {
 		return false, false, false
@@ -469,13 +544,13 @@ func scanHooksFile(path, kind, binaryPath, expectedGatewayURL, expectedKeyFile s
 		if wrapped {
 			v := doc["version"]
 			legacyLayout := kind == agents.HostTraeIDE && v != float64(1) && v != json.Number("1")
-			return scanHookEventGroups(wrapper, kind, "", binaryPath, legacyLayout, expectedGatewayURL, expectedKeyFile)
+			return scanHookEventGroups(wrapper, kind, "", binaryPath, legacyLayout, exp)
 		}
-		return scanHookEventGroups(doc, kind, "", binaryPath, kind == agents.HostTraeIDE, expectedGatewayURL, expectedKeyFile)
+		return scanHookEventGroups(doc, kind, "", binaryPath, kind == agents.HostTraeIDE, exp)
 	}
 
 	merge := func(groups map[string]any, name string, legacyLayout bool) {
-		inst, repair, mismatch := scanHookEventGroups(groups, kind, name, binaryPath, legacyLayout, expectedGatewayURL, expectedKeyFile)
+		inst, repair, mismatch := scanHookEventGroups(groups, kind, name, binaryPath, legacyLayout, exp)
 		installed = installed || inst
 		needsRepair = needsRepair || repair
 		bindingMismatch = bindingMismatch || mismatch
@@ -489,7 +564,7 @@ func scanHooksFile(path, kind, binaryPath, expectedGatewayURL, expectedKeyFile s
 	return installed, needsRepair, bindingMismatch
 }
 
-func inspectManagedHookStatus(kind, profileDir, binaryPath, expectedGatewayURL, expectedKeyFile string) managedHookStatus {
+func inspectManagedHookStatus(kind, profileDir, binaryPath, expectedGatewayURL, expectedKeyFile, bindingPath string) managedHookStatus {
 	if strings.TrimSpace(profileDir) == "" {
 		return managedHookStatus{}
 	}
@@ -502,11 +577,18 @@ func inspectManagedHookStatus(kind, profileDir, binaryPath, expectedGatewayURL, 
 		return managedHookStatus{needsRepair: repair, bindingMismatch: mismatch}
 	}
 
+	exp := hookBindingExpectation{
+		expectedGatewayURL: expectedGatewayURL,
+		expectedKeyFile:    expectedKeyFile,
+		bindingPath:        bindingPath,
+		profileDir:         profileDir,
+	}
+
 	if kind == agents.HostTraeX {
 		// Current traecli loads hooks from <profile>/cli/hooks.json and ignores deprecated <profile>/hooks.json.
 		cliHooksPath := filepath.Join(profileDir, "cli", "hooks.json")
-		activeInstalled, activeRepair, activeMismatch := scanHooksFile(cliHooksPath, kind, binaryPath, expectedGatewayURL, expectedKeyFile)
-		deprecatedInstalled, _, _ := scanHooksFile(filepath.Join(profileDir, "hooks.json"), kind, binaryPath, "", "")
+		activeInstalled, activeRepair, activeMismatch := scanHooksFile(cliHooksPath, kind, binaryPath, exp)
+		deprecatedInstalled, _, _ := scanHooksFile(filepath.Join(profileDir, "hooks.json"), kind, binaryPath, hookBindingExpectation{})
 		var result managedHookStatus
 		if activeInstalled {
 			result.installed = true
@@ -523,7 +605,7 @@ func inspectManagedHookStatus(kind, profileDir, binaryPath, expectedGatewayURL, 
 	}
 
 	hooksPath := filepath.Join(profileDir, "hooks.json")
-	inst, repair, mismatch := scanHooksFile(hooksPath, kind, binaryPath, expectedGatewayURL, expectedKeyFile)
+	inst, repair, mismatch := scanHooksFile(hooksPath, kind, binaryPath, exp)
 	if !inst {
 		return managedHookStatus{}
 	}
@@ -730,6 +812,7 @@ func (s *Server) listConnections(w http.ResponseWriter, r *http.Request) {
 	}
 	checkedAt := float64(time.Now().UnixMilli()) / 1000
 	expectedGatewayURL := strings.TrimSpace(s.cfg.GatewayURL)
+	bindingPath, _ := hooks.ResolveBindingFilePath(s.cfg.DiscoveryOptions.Home, s.cfg.DiscoveryOptions.Environ)
 	force := r.URL.Query().Get("force") == "1"
 	out := make([]connectionView, 0, len(hosts)+len(registered))
 	seen := map[string]bool{}
@@ -755,7 +838,7 @@ func (s *Server) listConnections(w http.ResponseWriter, r *http.Request) {
 		if isCaptureManagedHostKind(a.Kind) && row.Detected {
 			binaryPath := s.hookBinaryPath(a.Kind, row.Profile)
 			expectedKeyFile := strings.TrimSpace(a.KeyFile)
-			hookStatus := inspectManagedHookStatus(a.Kind, row.Profile, binaryPath, expectedGatewayURL, expectedKeyFile)
+			hookStatus := inspectManagedHookStatus(a.Kind, row.Profile, binaryPath, expectedGatewayURL, expectedKeyFile, bindingPath)
 			row.NeedsHookRepair = hookStatus.needsRepair
 			var trustReport agents.HostHookTrustReport
 			if hookStatus.installed && !hookStatus.bindingMismatch && (a.Kind == agents.HostCodex || a.Kind == agents.HostTraeX) {

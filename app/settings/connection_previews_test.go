@@ -570,9 +570,14 @@ func TestAgentConnectionHookBindingMismatchNotice(t *testing.T) {
 			LastSavedAt: 1794931200,
 		},
 	}
-	const notice = "请核对此宿主 Hook 配置的网关地址与密钥文件，必要时重新接入并用新会话验证。"
+	const notice = "当前记忆库的 Hook 动态绑定与宿主配置不一致（或绑定文件缺失），请运行修复/同步命令更新绑定；更新后切换记忆库不会再触发宿主重新信任。"
 	if got := hookRepairNotice(row); got != notice {
 		t.Fatalf("hookRepairNotice = %q, want %q", got, notice)
+	}
+	legacy := AgentConnection{Kind: "codex", NeedsHookRepair: true}
+	const legacyNotice = "检测到旧版 Hook 配置（命令内嵌网关与密钥路径），建议执行一次迁移升级；升级后切换记忆库或重新构建将不再触发宿主重新信任。"
+	if got := hookRepairNotice(legacy); got != legacyNotice {
+		t.Fatalf("legacy hookRepairNotice = %q, want %q", got, legacyNotice)
 	}
 	unknown := row
 	unknown.Kind = ""
