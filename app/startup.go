@@ -112,7 +112,6 @@ func (a *App) finishDeferredStartup(settingsRefreshed bool) {
 		a.settingsController.InspectOwnerRuntimeStatusAsync()
 	}
 	a.triggerProvenanceBackfillOnce()
-	a.restoreCodeState()
 	if !settingsRefreshed {
 		a.RefreshIntegrations()
 	}

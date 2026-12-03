@@ -261,49 +261,6 @@ type DatasetRecord struct {
 	CreatedAt string `json:"created_at,omitempty"`
 }
 
-type CodeIndexRequest struct {
-	DatasetID     string                      `json:"dataset_id"`
-	RepoPath      string                      `json:"repo_path"`
-	ExcludePaths  []string                    `json:"exclude_paths,omitempty"`
-	VerifyBinding func(context.Context) error `json:"-"`
-}
-
-type CodeIndexResult struct {
-	OK             bool   `json:"ok,omitempty"`
-	Status         string `json:"status"`
-	DatasetID      string `json:"dataset_id"`
-	PipelineRunID  string `json:"pipeline_run_id"`
-	ItemsProcessed int    `json:"items_processed"`
-}
-
-type CodeIndexer interface {
-	EnsureDataset(ctx context.Context, name string) (DatasetRecord, error)
-	IndexCode(ctx context.Context, req CodeIndexRequest) (CodeIndexResult, error)
-}
-
-func AsCodeIndexer(e MemoryEngine) (CodeIndexer, bool) {
-	indexer, ok := e.(CodeIndexer)
-	return indexer, ok
-}
-
-type CodePathRevoker interface {
-	RevokeCodePaths(ctx context.Context, datasetID string, excludedPaths []string) error
-}
-
-func AsCodePathRevoker(e MemoryEngine) (CodePathRevoker, bool) {
-	revoker, ok := e.(CodePathRevoker)
-	return revoker, ok
-}
-
-type CodeDatasetProvisioner interface {
-	EnsureCodeDatasetID(ctx context.Context, id, name string) (DatasetRecord, error)
-}
-
-func AsCodeDatasetProvisioner(e MemoryEngine) (CodeDatasetProvisioner, bool) {
-	provisioner, ok := e.(CodeDatasetProvisioner)
-	return provisioner, ok
-}
-
 type CodeActivitySnapshot struct {
 	CodeDatasetID    string `json:"code_dataset_id"`
 	DatasetCreatedAt string `json:"dataset_created_at"`

@@ -258,7 +258,7 @@ func TestNativeV0MigrationConcurrentOpen(t *testing.T) {
 
 func TestNativeOpenRejectsUnsupportedSchemaWithoutWrites(t *testing.T) {
 	for _, tc := range []struct{ name, schema string }{
-		{"future", "CREATE TABLE datasets(id); PRAGMA user_version=4"},
+		{"future", "CREATE TABLE datasets(id); PRAGMA user_version=5"},
 		{"negative", "PRAGMA user_version=-1"},
 		{"version one", "PRAGMA user_version=1"},
 		{"v2 missing datasets", "CREATE TABLE other(id); PRAGMA user_version=2"},
@@ -299,7 +299,7 @@ func TestNativeOpenRejectsUnsupportedSchemaInCheckpointedWAL(t *testing.T) {
 	path := filepath.Join(dir, NativeDBFilename)
 	db := openMigrationTestDB(t, path)
 	_, err := db.ExecContext(ctx, `PRAGMA journal_mode=WAL;
- CREATE TABLE datasets(id); PRAGMA user_version=4; PRAGMA wal_checkpoint(TRUNCATE)`)
+ CREATE TABLE datasets(id); PRAGMA user_version=5; PRAGMA wal_checkpoint(TRUNCATE)`)
 	must(t, err)
 	must(t, db.Close())
 	before, err := os.ReadFile(path)
@@ -334,7 +334,7 @@ func TestNativeOpenRejectsUnsupportedSchemaInLiveWAL(t *testing.T) {
 	must(t, err)
 	must(t, store.Close())
 	db := openMigrationTestDB(t, path)
-	_, err = db.ExecContext(ctx, "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA user_version=4")
+	_, err = db.ExecContext(ctx, "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA user_version=5")
 	must(t, err)
 	wal, err := os.Stat(path + "-wal")
 	must(t, err)
@@ -343,8 +343,8 @@ func TestNativeOpenRejectsUnsupportedSchemaInLiveWAL(t *testing.T) {
 	}
 	main, err := os.ReadFile(path)
 	must(t, err)
-	if version := binary.BigEndian.Uint32(main[60:64]); version != 3 {
-		t.Fatalf("main database schema version = %d, want 3", version)
+	if version := binary.BigEndian.Uint32(main[60:64]); version != NativeSchemaVersion {
+		t.Fatalf("main database schema version = %d, want %d", version, NativeSchemaVersion)
 	}
 
 	store, err = OpenStore(ctx, path, 1)
@@ -374,9 +374,9 @@ func TestNativeOpenRejectsFutureWALCreatedAfterSidecarCheck(t *testing.T) {
 
 	store, err = openStore(ctx, path, 1, func() {
 		concurrent := openMigrationTestDB(t, path)
-		_, err := concurrent.ExecContext(ctx, "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA user_version=4")
+		_, err := concurrent.ExecContext(ctx, "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA user_version=5")
 		must(t, err)
-		assertMigrationValue(t, concurrent, "PRAGMA user_version", 4)
+		assertMigrationValue(t, concurrent, "PRAGMA user_version", 5)
 		wal, err := os.Stat(path + "-wal")
 		must(t, err)
 		if wal.Size() == 0 {
@@ -429,7 +429,7 @@ const nativeBusinessTableCountSQL = `SELECT count(*) FROM pragma_table_list
 func assertNativeV3Schema(t *testing.T, s Store) {
 	t.Helper()
 	reader := s.Reader()
-	assertMigrationValue(t, reader, "PRAGMA user_version", 3)
+	assertMigrationValue(t, reader, "PRAGMA user_version", NativeSchemaVersion)
 	assertMigrationValue(t, reader, nativeBusinessTableCountSQL, 15)
 	assertMigrationValue(t, reader, "SELECT count(*) FROM pragma_table_list WHERE name='graph_fts' AND type='virtual'", 1)
 	assertMigrationValue(t, reader, `SELECT count(*) FROM sqlite_schema WHERE name IN
@@ -506,8 +506,7 @@ INSERT INTO embedding_spaces(id,provider,model,dims,created_at) VALUES('space','
 INSERT INTO datasets(id,name,created_at,embed_active_space_id,embed_backfill_state) VALUES('ds','Project','now','space','ready');
 INSERT INTO project_content_roots(root_id,dataset_id,canonical_path,updated_at) VALUES('root','ds','/example','now');
 INSERT INTO documents(id,dataset_id,kind,content,content_hash,root_id,source_path,created_at,updated_at) VALUES
- ('memory','ds','memory','Memlane 使用 pnpm 管理依赖','memory-hash',NULL,'','now','now'),
- ('code','ds','code','package example','code-hash','root','main.go','now','now');
+ ('memory','ds','memory','Memlane 使用 pnpm 管理依赖','memory-hash',NULL,'','now','now');
 INSERT INTO chunks(id,dataset_id,document_id,kind,text,fts_tokens,content_hash,vector_state,embed_space_id,embed_content_hash,embedded_at,created_at)
  VALUES(7,'ds','memory','memory','Memlane 使用 pnpm 管理依赖','memlane pnpm','chunk-hash','indexed','space','chunk-hash','prior','now');
 INSERT INTO chunks_fts(rowid,exact_tokens,fts_tokens,title,heading_path)
@@ -515,15 +514,12 @@ INSERT INTO chunks_fts(rowid,exact_tokens,fts_tokens,title,heading_path)
 UPDATE sqlite_sequence SET seq=42 WHERE name='chunks';
 INSERT INTO entities VALUES
  ('project','ds','Memlane','project','memlane','','now'),
- ('tool','ds','pnpm','tool','pnpm','Package tool','now'),
- ('file','ds','main.go','CodeFile','main.go','','now'),
- ('symbol','ds','Run','Symbol','run','','now');
+ ('tool','ds','pnpm','tool','pnpm','Package tool','now');
 INSERT INTO entity_aliases VALUES ('ds','zeta','tool'),('ds','package manager','tool'),('ds','pnpm','tool');
 INSERT INTO edges(id,dataset_id,src_id,dst_id,rel,fact_text,superseded_by,created_at) VALUES
  ('new','ds','project','tool','uses',' Memlane 使用 pnpm 管理依赖 ',NULL,'now'),
- ('old','ds','project','tool','uses','prior tool','new','now'),
- ('defines','ds','file','symbol','defines','defines Run',NULL,'now');
-INSERT INTO edge_sources VALUES ('ds','new','memory','memory-hash'),('ds','old','memory','memory-hash'),('ds','defines','code','code-hash');
+ ('old','ds','project','tool','uses','prior tool','new','now');
+INSERT INTO edge_sources VALUES ('ds','new','memory','memory-hash'),('ds','old','memory','memory-hash');
 `)
 	must(t, err)
 	must(t, finishTx(mustBeginMigrationTestTx(t, legacy), func(tx *sql.Tx) error {

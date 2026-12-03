@@ -62,7 +62,7 @@ func TestBeta3SetupOnlyGraphTabDoesNotRequestGraph(t *testing.T) {
 
 func TestBeta3OwnerSwitchHostReverifiesReloadedGraphAssets(t *testing.T) {
 	config := Config{ServiceURL: coldStartTestURL,
-		Projects:  []Project{{ID: "project", CodeDataset: "code-dataset"}},
+		Projects:  []Project{{ID: "project", Dataset: "entity-dataset"}},
 		TokenFile: p1TestTokenFile(t)}
 	assetsDir := t.TempDir()
 	entries, err := fs.ReadDir(memlane.RuntimeAssets, "web/official-graph/dist")
@@ -105,14 +105,14 @@ func TestBeta3OwnerSwitchHostReverifiesReloadedGraphAssets(t *testing.T) {
 				a.graphController.Host = oldHost
 				a.graphController.Error = "old host render error"
 				a.graphController.Selection = "old node"
-				a.page, a.project, a.graphController.Mode = "图谱", 0, "代码结构"
+				a.page, a.project, a.graphController.Mode = "图谱", 0, "实体关系"
 			}
 			attachRequested := scenario != "asset_error"
 			updates := make(chan func(), 16)
 			a.Update = func(fn func()) { updates <- fn }
 			a.Client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/api/graph" && r.URL.Query().Get("dataset_id") == "code-dataset" {
-					w.Write([]byte(`{"ok":true,"dataset_id":"code-dataset","nodes":[{"id":"reloaded"}],"edges":[]}`))
+				if r.URL.Path == "/api/graph" && r.URL.Query().Get("dataset_id") == "entity-dataset" {
+					w.Write([]byte(`{"ok":true,"dataset_id":"entity-dataset","nodes":[{"id":"reloaded"}],"edges":[]}`))
 					return
 				}
 				w.Write([]byte("{}"))

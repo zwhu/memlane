@@ -16,7 +16,6 @@ import (
 	"sync"
 
 	"github.com/zwhu/memlane/core/domain"
-	"github.com/zwhu/memlane/core/engine"
 	"github.com/zwhu/memlane/core/gateway/recall"
 )
 
@@ -118,7 +117,7 @@ func (s *Server) projectView(ctx context.Context, p domain.Project) (projectView
 		Protected:   recall.IsProtectedProject(p),
 		AutoCapture: p.AutoCapture, AutoCaptureVersion: p.AutoCaptureVersion, AutoCaptureUpdatedAt: p.AutoCaptureUpdatedAt,
 		AutoCaptureReason: p.AutoCaptureReason, AutoCaptureActor: p.AutoCaptureActor}, ID: p.ID, DatasetName: p.DatasetName,
-		CodeDatasetID: p.CodeDatasetID, CodeEnabled: p.CodeEnabled, Status: p.Status, Aliases: append([]string{}, p.Aliases...),
+		CodeDatasetID: "", CodeEnabled: false, Status: p.Status, Aliases: append([]string{}, p.Aliases...),
 		DesiredRevision: int64(p.DesiredRevision), CodeConfigured: p.CodeConfigured}
 	err := catalogCounts(ctx, s.cfg.Store.DB(), p.DatasetID, &view.projectSummary)
 	if err != nil {
@@ -287,12 +286,6 @@ func (in projectInput) apply(p *domain.Project) {
 	if in.Status != nil {
 		p.Status = *in.Status
 	}
-	if in.CodeEnabled != nil {
-		p.CodeEnabled = *in.CodeEnabled
-	}
-	if in.CodeDatasetID != nil {
-		p.CodeDatasetID = domain.CanonicalUUID(*in.CodeDatasetID)
-	}
 }
 
 func (s *Server) validProject(ctx context.Context, p domain.Project) error {
@@ -335,38 +328,6 @@ func (s *Server) validProject(ctx context.Context, p domain.Project) error {
 	return nil
 }
 
-// revokeAffectedCodePathsLocked runs under registryMu before publishing the project binding.
-func (s *Server) revokeAffectedCodePathsLocked(ctx context.Context, project domain.Project) error {
-	revoker, ok := engine.AsCodePathRevoker(s.cfg.Engine)
-	if !ok {
-		return nil
-	}
-	projects, err := s.cfg.Store.ListProjects(ctx)
-	if err != nil {
-		return err
-	}
-	childPaths := boundaryPathsForAliases(project.Aliases)
-	hasCodeDataset := strings.TrimSpace(project.CodeDatasetID) != ""
-	var otherAliases []string
-	for _, other := range projects {
-		if other.ID == project.ID {
-			continue
-		}
-		if len(childPaths) > 0 && strings.TrimSpace(other.CodeDatasetID) != "" {
-			if err := revoker.RevokeCodePaths(ctx, other.CodeDatasetID, childPaths); err != nil {
-				return err
-			}
-		}
-		if hasCodeDataset {
-			otherAliases = append(otherAliases, other.Aliases...)
-		}
-	}
-	if otherPaths := boundaryPathsForAliases(otherAliases); len(otherPaths) > 0 {
-		return revoker.RevokeCodePaths(ctx, project.CodeDatasetID, otherPaths)
-	}
-	return nil
-}
-
 // Both generation helpers require registryMu to be held.
 func (s *Server) projectBindingGen(projectID string) uint64 {
 	return s.bindingGen[projectID]
@@ -382,6 +343,10 @@ func (s *Server) bumpProjectBindingGen(projectID string) {
 func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 	var in projectInput
 	if !decodeJSON(w, r, s.cfg.MaxBodyBytes, &in) {
+		return
+	}
+	if in.CodeEnabled != nil && *in.CodeEnabled {
+		writeError(w, http.StatusNotImplemented, "unsupported_capability", "静态代码图谱已退役")
 		return
 	}
 	id := strings.TrimSpace(in.ID)
@@ -429,11 +394,6 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 	if err := s.cfg.Store.ValidateProjectInitialACL(ctx, p, in.AgentAccess); err != nil {
 		s.registryMu.Unlock()
 		writeProjectACLError(w, err)
-		return
-	}
-	if err := s.revokeAffectedCodePathsLocked(ctx, p); err != nil {
-		s.registryMu.Unlock()
-		writeEngineError(w, err)
 		return
 	}
 	if err := s.cfg.Store.CreateProjectWithACL(ctx, p, in.AgentAccess, !reconnected); err != nil {
@@ -489,10 +449,6 @@ func (s *Server) changeProject(w http.ResponseWriter, r *http.Request, change fu
 		writeDomainError(w, err)
 		return
 	}
-	if err := s.revokeAffectedCodePathsLocked(ctx, p); err != nil {
-		writeEngineError(w, err)
-		return
-	}
 	if err := s.cfg.Store.UpsertProject(ctx, p); err != nil {
 		writeDomainError(w, err)
 		return
@@ -510,12 +466,19 @@ func (s *Server) updateProject(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, s.cfg.MaxBodyBytes, &in) {
 		return
 	}
+	if in.CodeEnabled != nil && *in.CodeEnabled {
+		writeError(w, http.StatusNotImplemented, "unsupported_capability", "静态代码图谱已退役")
+		return
+	}
 	if r.Method == http.MethodPut {
 		if in.Name == nil {
 			writeDomainError(w, domain.ErrInvalidArgument)
 			return
 		}
 		in = projectInput{Name: in.Name}
+	} else if in.CodeEnabled != nil && *in.CodeEnabled {
+		writeError(w, http.StatusNotImplemented, "unsupported_capability", "静态代码图谱已退役")
+		return
 	}
 	s.changeProject(w, r, in.apply)
 }
@@ -787,7 +750,6 @@ type datasetRef struct {
 
 func datasetRefs(ctx context.Context, db sqlRead) ([]datasetRef, error) {
 	return readRows(ctx, db, `SELECT dataset_id,id,'project' FROM registered_projects WHERE dataset_id<>''
-		UNION ALL SELECT code_dataset_id,id,'code' FROM registered_projects WHERE code_enabled=1 AND code_dataset_id<>''
 		UNION ALL SELECT dataset_id,id,'common' FROM common_config WHERE dataset_id<>'' ORDER BY 1,2,3`, nil, func(row rowScanner) (datasetRef, error) {
 		var ref datasetRef
 		err := row.Scan(&ref.ID, &ref.ProjectID, &ref.Kind)
@@ -802,7 +764,6 @@ func (s *Server) managedDataset(ctx context.Context, ds string) error {
 	var found bool
 	err := s.cfg.Store.DB().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM registered_projects
 		WHERE memlane_catalog_identity(dataset_id)=memlane_catalog_identity(?1)
-		OR (code_enabled=1 AND memlane_catalog_identity(code_dataset_id)=memlane_catalog_identity(?1))
 		UNION ALL SELECT 1 FROM common_config WHERE memlane_catalog_identity(dataset_id)=memlane_catalog_identity(?1))`, ds).Scan(&found)
 	if err != nil {
 		return err

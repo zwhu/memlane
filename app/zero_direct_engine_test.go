@@ -3,7 +3,6 @@ package app
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -95,7 +94,6 @@ type zeroDirectStubEngine struct {
 var (
 	_ engine.MemoryEngine         = (*zeroDirectStubEngine)(nil)
 	_ engine.ActivityReader       = (*zeroDirectStubEngine)(nil)
-	_ engine.CodeIndexer          = (*zeroDirectStubEngine)(nil)
 	_ engine.SessionHistoryReader = (*zeroDirectStubEngine)(nil)
 )
 
@@ -167,27 +165,6 @@ func (e *zeroDirectStubEngine) Graph(_ context.Context, req engine.GraphRequest)
 		OK:    true,
 		Nodes: []engine.GraphNode{{ID: "node-1", Label: "GatewayNode", Type: "Entity"}},
 		Edges: []engine.GraphEdge{},
-	}, nil
-}
-
-func (e *zeroDirectStubEngine) EnsureDataset(_ context.Context, name string) (engine.DatasetRecord, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.codeDSID == "" {
-		e.codeDSID = "11111111-2222-3333-4444-555555555555"
-	}
-	return engine.DatasetRecord{ID: e.codeDSID, Name: name}, nil
-}
-
-func (e *zeroDirectStubEngine) IndexCode(_ context.Context, req engine.CodeIndexRequest) (engine.CodeIndexResult, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.codeIndexCnt++
-	return engine.CodeIndexResult{
-		Status:         "completed",
-		DatasetID:      req.DatasetID,
-		PipelineRunID:  "code-run-1",
-		ItemsProcessed: 1,
 	}, nil
 }
 
@@ -337,8 +314,7 @@ func TestZeroDirectEngineEndToEndThroughGateway(t *testing.T) {
 	}
 	client := Client{Config: cfg, HTTP: httpClient}
 
-	// 1. Full toggleCode(true) -> ensureCodeDataset + PATCH /v1/projects/{id} + GET /v1/projects + indexProjectCode,
-	//    followed by toggleCode(false) through real gateway.NewServer!
+	// 1. Project directory refresh through real gateway.NewServer!
 	appInst := New(cfg, nil)
 	appInst.Client.HTTP = httpClient
 	updates := make(chan func(), 64)
@@ -346,57 +322,9 @@ func TestZeroDirectEngineEndToEndThroughGateway(t *testing.T) {
 	appInst.syncSettingsTransport()
 	appInst.RefreshProjectDirectory()
 	drainReading(t, updates, func() bool { return appInst.access.Loaded })
-	appInst.toggleCode(true)
-	drainReading(t, updates, func() bool {
-		return !appInst.access.Busy && !appInst.graphController.CodeBusy
-	})
-	if !appInst.Config.Projects[0].CodeEnabled || stub.codeIndexCnt != 1 {
-		t.Fatalf("toggleCode(true) failed: enabled=%v codeDS=%q cnt=%d err=%q status=%q",
-			appInst.Config.Projects[0].CodeEnabled, appInst.Config.Projects[0].CodeDataset,
-			stub.codeIndexCnt, appInst.graphController.Error, appInst.graphController.CodeStatus)
-	}
-	codeDS := appInst.Config.Projects[0].CodeDataset
-	if codeDS == "" || codeDS == projectDS {
-		t.Fatalf("toggleCode(true) did not assign code dataset: %+v", appInst.Config.Projects[0])
-	}
-	appInst.toggleCode(false)
-	drainReading(t, updates, func() bool {
-		return !appInst.access.Busy
-	})
-	if appInst.Config.Projects[0].CodeEnabled {
-		t.Fatalf("toggleCode(false) did not disable: err=%q status=%q", appInst.graphController.Error, appInst.graphController.CodeStatus)
-	}
-	// Re-enable for remaining code-activity/index checks.
-	appInst.toggleCode(true)
-	drainReading(t, updates, func() bool {
-		return !appInst.access.Busy && !appInst.graphController.CodeBusy
-	})
-	if !appInst.Config.Projects[0].CodeEnabled || stub.codeIndexCnt != 2 {
-		t.Fatalf("second toggleCode(true) failed: enabled=%v cnt=%d err=%q status=%q",
-			appInst.Config.Projects[0].CodeEnabled, stub.codeIndexCnt, appInst.graphController.Error, appInst.graphController.CodeStatus)
-	}
-	cfg.Projects[0].CodeDataset = codeDS
-	cfg.Projects[0].CodeEnabled = true
 	client.Config = cfg
 
-	// 2. Code activity query via gateway GET /v1/projects/{id}/code-activity.
-	act, err := client.codeActivity(ctx, cfg.Projects[0])
-	if err != nil || act.Active || act.Status != "DATASET_PROCESSING_COMPLETED" {
-		t.Fatalf("codeActivity via gateway failed: act=%+v err=%v", act, err)
-	}
-
-	// 3. Code index trigger via gateway POST /v1/projects/{id}/code-index + active 409 check.
-	idxRes, err := client.indexProject(ctx, cfg.Projects[0])
-	if err != nil || idxRes.Status != "completed" || idxRes.Dataset != codeDS || stub.codeIndexCnt != 3 {
-		t.Fatalf("indexProject via gateway failed: res=%+v cnt=%d err=%v", idxRes, stub.codeIndexCnt, err)
-	}
-	stub.codeActive = true
-	if _, err := client.indexProject(ctx, cfg.Projects[0]); err != errOfficialCodeActive {
-		t.Fatalf("active code index expected errOfficialCodeActive, got %v", err)
-	}
-	stub.codeActive = false
-
-	// 4. Overview activity via gateway GET /v1/activity/pipeline-runs.
+	// 2. Overview activity via gateway GET /v1/activity/pipeline-runs.
 	events, _, err := client.overviewActivity(ctx, 10)
 	if err != nil || len(events) != 1 || events[0].Project != "ZeroDirect" {
 		t.Fatalf("overviewActivity via gateway failed: events=%+v err=%v", events, err)
@@ -609,33 +537,6 @@ func TestR1ReviewRegressionFixes(t *testing.T) {
 			t.Fatalf("404 delete sent %d DELETE requests, want 1", deleteCalls.Load())
 		}
 	})
-
-	t.Run("toggleCode_without_gateway_fails_closed_without_mutating_projects", func(t *testing.T) {
-		a := New(Config{Projects: []Project{{ID: "p", Path: "/tmp/repo", Dataset: "ds", CodeEnabled: false}}}, nil)
-		a.toggleCode(true)
-		if a.graphController.Error != "本地网关尚未配置" || a.Config.Projects[0].CodeEnabled {
-			t.Fatalf("toggleCode(true) without gateway mutated state: err=%q enabled=%v", a.graphController.Error, a.Config.Projects[0].CodeEnabled)
-		}
-		a.Config.Projects[0].CodeEnabled = true
-		a.toggleCode(false)
-		if a.graphController.Error != "本地网关尚未配置" || !a.Config.Projects[0].CodeEnabled {
-			t.Fatalf("toggleCode(false) without gateway mutated state: err=%q enabled=%v", a.graphController.Error, a.Config.Projects[0].CodeEnabled)
-		}
-	})
-
-	t.Run("triggerProjectCodeIndexV2_preserves_context_canceled", func(t *testing.T) {
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			<-r.Context().Done()
-		}))
-		defer server.Close()
-		ctrl := ProjectControlClient{Config: *readingControlConfig(t, server.URL)}
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-		_, err := ctrl.triggerProjectCodeIndexV2(ctx, "p", "/tmp/repo")
-		if err == nil || !errors.Is(err, context.Canceled) {
-			t.Fatalf("expected wrapped context.Canceled, got %v", err)
-		}
-	})
 }
 
 func TestR3ReviewConvergenceFixes(t *testing.T) {
@@ -666,75 +567,6 @@ func TestR3ReviewConvergenceFixes(t *testing.T) {
 		a.nextViewIdentityCheck = time.Time{}
 		a.pollViewReadingIdentity(time.Now())
 		drainReading(t, updates, func() bool { return s.Selected == nil && !s.Loaded })
-	})
-
-	t.Run("stale_directory_refresh_cannot_rollback_SetCodeIndexEnabled", func(t *testing.T) {
-		var getCount atomic.Int32
-		staleEntered := make(chan struct{})
-		releaseStale := make(chan struct{})
-		var codeEnabled atomic.Bool
-
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/v1/projects":
-				n := getCount.Add(1)
-				if n == 2 {
-					close(staleEntered)
-					<-releaseStale
-					// Return stale directory with CodeEnabled=false.
-					_ = json.NewEncoder(w).Encode(AccessDirectory{
-						Revision: 1,
-						Projects: []AccessProject{{ID: "p", Name: "P", Dataset: "ds", Status: "verified", CodeDataset: "code-ds", CodeEnabled: false, Aliases: []string{"/tmp/repo"}}},
-					})
-					return
-				}
-				_ = json.NewEncoder(w).Encode(AccessDirectory{
-					Revision: 2,
-					Projects: []AccessProject{{ID: "p", Name: "P", Dataset: "ds", Status: "verified", CodeDataset: "code-ds", CodeEnabled: codeEnabled.Load(), Aliases: []string{"/tmp/repo"}}},
-				})
-			case r.Method == http.MethodPatch && r.URL.Path == "/v1/projects/p":
-				codeEnabled.Store(true)
-				_ = json.NewEncoder(w).Encode(map[string]any{"id": "p", "code_enabled": true, "code_dataset_id": "code-ds"})
-			case r.URL.Path == "/v1/projects/p/code-activity":
-				_ = json.NewEncoder(w).Encode(codeActivityV2Response{ProjectID: "p", CodeDatasetID: "code-ds", Active: false, Status: "completed"})
-			case r.URL.Path == "/v1/projects/p/code-index":
-				_ = json.NewEncoder(w).Encode(codeIndexResult{Status: "completed", Dataset: "code-ds", Run: "r1", Items: 1})
-			default:
-				http.NotFound(w, r)
-			}
-		}))
-		defer server.Close()
-
-		a := New(Config{
-			ProjectControl: readingControlConfig(t, server.URL),
-			Projects:       []Project{{ID: "p", Name: "P", Path: "/tmp/repo", Dataset: "ds", CodeDataset: "code-ds", CodeEnabled: false}},
-		}, nil)
-		updates := make(chan func(), 32)
-		a.Update = func(fn func()) { updates <- fn }
-		a.syncSettingsTransport()
-
-		// 1. Initial directory load.
-		a.RefreshProjectDirectory()
-		drainReading(t, updates, func() bool { return a.access.Loaded })
-
-		// 2. Start a slow RefreshProjectDirectory (GET #2) that will finish late.
-		a.access.Next = time.Time{}
-		a.RefreshProjectDirectory()
-		<-staleEntered
-
-		// 3. Toggle code enabled via SetCodeIndexEnabled (PATCH + GET #3).
-		a.toggleCode(true)
-		drainReading(t, updates, func() bool { return !a.access.Busy && !a.graphController.CodeBusy && a.Config.Projects[0].CodeEnabled })
-
-		// 4. Release stale GET #2 and drain its queued callback; CodeEnabled must remain true!
-		close(releaseStale)
-		time.Sleep(30 * time.Millisecond)
-		for len(updates) > 0 {
-			(<-updates)()
-		}
-		if !a.Config.Projects[0].CodeEnabled {
-			t.Fatal("stale RefreshProjectDirectory rolled back CodeEnabled to false")
-		}
 	})
 
 	t.Run("documentInfoByID_preserves_pitfall_category_matching_list", func(t *testing.T) {

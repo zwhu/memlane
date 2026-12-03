@@ -257,14 +257,12 @@ func (g *Controller) Load() {
 		return
 	}
 	dataset := project.DatasetID
-	if g.Mode == ModeCode {
-		dataset = project.CodeDatasetID
-	} else if g.OnLoadPending != nil {
+	if g.OnLoadPending != nil {
 		g.OnLoadPending(project)
 	}
 	g.CancelLoad()
 	if dataset == "" {
-		g.Error = "尚未配置代码数据组"
+		g.Error = "尚未配置项目数据组"
 		return
 	}
 	g.Error, g.SourceError, g.Loading = "", "", true

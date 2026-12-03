@@ -513,17 +513,7 @@ func TestCaptureGraphStatesScreenshots(t *testing.T) {
 		dialogApp.settingsController.SetToolGraphDialogForTest(p.ID, 79, 9113)
 		save("graph-tool-dialog", ui.NewTester(dialogApp.View, 1200, 820), dark)
 
-		// 6. Enabled code graph with humanized V4 status strip (timestamp + manual update hint)
-		codeApp := mkApp()
-		codeApp.Config.Projects[0].CodeEnabled = true
-		codeApp.graphController.Mode = "代码结构"
-		codeApp.graphController.CodeStatus = formatCodeActivityStatus(codeActivityState{
-			Status:        "DATASET_PROCESSING_COMPLETED",
-			LatestEndedAt: "2026-11-12T18:00:12Z",
-		})
-		save("graph-code-status", ui.NewTester(codeApp.View, 1200, 820), dark)
-
-		// 7. Project knowledge list anchored cleanly on target row 0 with HasPrev banner and zero stale refresh banner
+		// 6. Project knowledge list anchored cleanly on target row 0 with HasPrev banner and zero stale refresh banner
 		locApp := projectUIFixture()
 		locApp.SetAppearancePreferenceForTest(dark)
 		locApp.page = "知识"

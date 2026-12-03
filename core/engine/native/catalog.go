@@ -300,39 +300,7 @@ func (e *Engine) DiscoverDatasets(ctx context.Context) ([]engine.DiscoveredDatas
 	return out, err
 }
 func (e *Engine) ProjectCodeActivity(ctx context.Context, datasetID string) (engine.CodeActivitySnapshot, error) {
-	var out engine.CodeActivitySnapshot
-	end, err := e.begin()
-	if err != nil {
-		return out, err
-	}
-	defer end()
-	ds := canonicalDatasetID(datasetID)
-	if ds == "" {
-		return out, engine.ErrInvalidArgument
-	}
-	err = e.store.WithReadTx(ctx, func(tx *sql.Tx) error {
-		err := tx.QueryRowContext(ctx, "SELECT id,created_at FROM datasets WHERE id=?", ds).
-			Scan(&out.CodeDatasetID, &out.DatasetCreatedAt)
-		if errors.Is(err, sql.ErrNoRows) {
-			return engine.ErrNotFound
-		}
-		if err != nil {
-			return err
-		}
-		out.DatasetCreatedAt = isoText(out.DatasetCreatedAt)
-		err = tx.QueryRowContext(ctx, `SELECT scan_id,phase,started_at,finished_at FROM file_scan_runs
-			WHERE dataset_id=? AND scan_kind='code_index'
-			ORDER BY started_at DESC,generation DESC,scan_id DESC LIMIT 1`, ds).
-			Scan(&out.RunID, &out.Status, &out.LatestStartedAt, &out.LatestEndedAt)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
-		out.Active = out.Status == string(FileScanRunning)
-		out.LatestStartedAt, out.LatestEndedAt = isoText(out.LatestStartedAt), isoText(out.LatestEndedAt)
-		out.LatestCreatedAt = out.LatestStartedAt
-		return err
-	})
-	return out, err
+	return engine.CodeActivitySnapshot{}, engine.ErrUnsupportedCapability
 }
 func (e *Engine) ListPipelineRuns(ctx context.Context, q engine.PipelineRunsQuery) ([]engine.PipelineRun, error) {
 	end, err := e.begin()

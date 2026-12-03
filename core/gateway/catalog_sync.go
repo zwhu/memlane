@@ -103,7 +103,6 @@ func (s *Server) listManagedCatalogTargets(ctx context.Context) ([]managedCatalo
 	}
 	for _, p := range projects {
 		add(p.DatasetID, p.ID, domain.IsProtectedProject(p.Name, p.DatasetName))
-		add(p.CodeDatasetID, p.ID, false)
 	}
 	add(common.DatasetID, "", domain.IsProtectedProject(common.Name, common.DatasetName))
 	out := make([]managedCatalogTarget, 0, len(order))

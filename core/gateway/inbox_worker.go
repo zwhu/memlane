@@ -1389,7 +1389,6 @@ func (w *InboxWorker) hasClaimableRegularWork(ctx context.Context, now time.Time
 			SELECT 1 FROM catalog_dataset_states cps
 			WHERE cps.publish_phase='pending' AND (
 				memlane_catalog_identity(cps.dataset_id) IN (SELECT memlane_catalog_identity(dataset_id) FROM registered_projects WHERE dataset_id<>'')
-				OR memlane_catalog_identity(cps.dataset_id) IN (SELECT memlane_catalog_identity(code_dataset_id) FROM registered_projects WHERE code_dataset_id<>'')
 				OR memlane_catalog_identity(cps.dataset_id) IN (SELECT memlane_catalog_identity(dataset_id) FROM common_config WHERE dataset_id<>'')
 			)
 		)

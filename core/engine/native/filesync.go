@@ -27,17 +27,13 @@ var _ engine.FileSyncer = (*Engine)(nil)
 type scannedFile struct {
 	path, body, hash string
 	mtime            time.Time
-	language         string
-	symbols          []codeSymbol
 	chunks           []ChunkRecord
 	prepared         bool
-	symbolsPrepared  bool
 }
 
 type indexedFile struct {
-	id, hash, path   string
-	mtime            int64
-	codeGraphVersion int
+	id, hash, path string
+	mtime          int64
 }
 
 func (e *Engine) beginFileScan(key [2]string) (func(), error) {
@@ -297,8 +293,7 @@ func finishFileScan(ctx context.Context, tx *sql.Tx, out engine.FileSyncResult) 
 }
 
 func activeIndexedFiles(ctx context.Context, tx *sql.Tx, ds, rootID, kind string) (map[string]indexedFile, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT source_path,id,content_hash,source_mtime_ns,
-		coalesce(json_extract(`+graphMetadata+`,'$.code_graph_version'),0) FROM documents
+	rows, err := tx.QueryContext(ctx, `SELECT source_path,id,content_hash,source_mtime_ns FROM documents
 		WHERE dataset_id=? AND root_id=? AND kind=? AND lifecycle_state='active'`, ds, rootID, kind)
 	if err != nil {
 		return nil, err
@@ -307,7 +302,7 @@ func activeIndexedFiles(ctx context.Context, tx *sql.Tx, ds, rootID, kind string
 	files := make(map[string]indexedFile)
 	for rows.Next() {
 		var f indexedFile
-		if err := rows.Scan(&f.path, &f.id, &f.hash, &f.mtime, &f.codeGraphVersion); err != nil {
+		if err := rows.Scan(&f.path, &f.id, &f.hash, &f.mtime); err != nil {
 			return nil, err
 		}
 		files[f.path] = f
@@ -469,10 +464,6 @@ func (w *fileWalk) subdirectory(parent *os.Root, rel, name string, expected os.F
 		w.out.SkippedCount++
 		return
 	}
-	if w.codeIndex && excludedCodeDirectory(name) {
-		w.out.SkippedCount++
-		return
-	}
 	check, err := parent.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY, 0)
 	if err != nil {
 		w.out.ErrorDirs = append(w.out.ErrorDirs, rel)
@@ -547,9 +538,6 @@ func (w *fileWalk) file(root *os.Root, rel, name string, info os.FileInfo) {
 	}
 	w.attemptedFiles++
 	supported := textFile(name)
-	if w.codeIndex {
-		supported = codeFile(name)
-	}
 	if !supported || info.Size() > w.req.MaxFileBytes {
 		w.out.SkippedCount++
 		return
@@ -587,13 +575,7 @@ func (w *fileWalk) file(root *os.Root, rel, name string, info os.FileInfo) {
 	f := scannedFile{path: rel, body: string(raw), mtime: info.ModTime()}
 	f.hash = contentHash(f.body)
 	old := w.previous[rel]
-	if w.codeIndex {
-		if old.hash != f.hash {
-			f.prepareCode(true)
-		} else if old.codeGraphVersion < currentCodeGraphVersion {
-			f.prepareCode(false)
-		}
-	} else if old.hash != f.hash {
+	if old.hash != f.hash {
 		f.chunks = splitFileChunks(f.path, f.body)
 		f.prepared = true
 	}

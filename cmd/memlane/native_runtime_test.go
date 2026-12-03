@@ -223,11 +223,11 @@ func TestNativeGatewayStack(t *testing.T) {
 	handler := stack.Gateway.Handler()
 	assertNativeSetupHealth(t, nativeHandlerRequest(t, handler, "GET", "/api/health", "", 200))
 	caps := asObject(t, nativeHandlerRequest(t, handler, "GET", "/api/capabilities", "", 200)["capabilities"])
-	if codeSearch, ok := caps["code_search"].(bool); !ok || !codeSearch {
-		t.Fatalf("capabilities.code_search = %#v (present=%v), want explicit true", caps["code_search"], ok)
+	if codeSearch, ok := caps["code_search"].(bool); ok && codeSearch {
+		t.Fatalf("capabilities.code_search = %#v (present=%v), want false", caps["code_search"], ok)
 	}
 	if caps["tool_graph"] != true || caps["file_sync"] != true ||
-		!reflect.DeepEqual(caps["search_modes"], []any{"chunks", "hybrid", "graph", "code"}) {
+		!reflect.DeepEqual(caps["search_modes"], []any{"chunks", "hybrid", "graph"}) {
 		t.Fatalf("capabilities = %v", caps)
 	}
 	monitor := nativeHandlerRequest(t, handler, "GET", "/v1/runtime/monitor", "", 200)
@@ -251,8 +251,8 @@ func TestNativeGatewayStack(t *testing.T) {
 		t.Fatalf("legacy tool graph with no active model: worked=%v item=%+v", worked, item)
 	}
 
-	codeIndex := nativeHandlerRequest(t, handler, "POST", "/api/projects/native-project/code-index", "{}", 409)
-	if codeIndex["error"] != "code_indexing_disabled" {
+	codeIndex := nativeHandlerRequest(t, handler, "POST", "/api/projects/native-project/code-index", "{}", 501)
+	if codeIndex["error"] != "unsupported_capability" {
 		t.Fatalf("code-index = %v", codeIndex)
 	}
 	preview := nativeHandlerRequest(t, handler, "GET", "/api/projects/native-project/tool-graph/preview", "", 200)
@@ -1665,10 +1665,9 @@ func TestNativeGatewayReadsLiteralRawQAKnowledgeDocument(t *testing.T) {
 	eng, err := native.Open(ctx, native.Config{DBPath: dbPath})
 	require(t, err)
 	t.Cleanup(func() { require(t, eng.Close()) })
-	ds, err := eng.EnsureDataset(ctx, "Literal raw QA knowledge")
-	require(t, err)
-	require(t, store.UpsertProject(ctx, domain.Project{ID: "rawqa-literal", Name: "Literal raw QA", DatasetID: ds.ID}))
-	scope := engine.Scope{DatasetID: ds.ID, UserID: "reader"}
+	const dsID = "rawqa-literal-ds"
+	require(t, store.UpsertProject(ctx, domain.Project{ID: "rawqa-literal", Name: "Literal raw QA", DatasetID: dsID}))
+	scope := engine.Scope{DatasetID: dsID, UserID: "reader"}
 	const knowledgeBody = "Literal rawqa knowledge body."
 	ordinary, err := eng.Ingest(ctx, engine.IngestRequest{Scope: scope, Kind: engine.IngestKindCaptureQA,
 		SourceMeta: engine.SourceMeta{SessionID: "session"},
@@ -1678,12 +1677,12 @@ func TestNativeGatewayReadsLiteralRawQAKnowledgeDocument(t *testing.T) {
 	require(t, err)
 	t.Cleanup(func() { require(t, db.Close()) })
 	_, err = db.ExecContext(ctx, `INSERT INTO raw_entries (id,dataset_id,kind,session_id,user_id,idempotency_key,content_hash,payload_json,created_at)
-		VALUES ('literal',?,'qa','session','reader','literal','raw-hash','{"question":"Original question","answer":"Colliding QA answer"}','2026-12-01')`, ds.ID)
+		VALUES ('literal',?,'qa','session','reader','literal','raw-hash','{"question":"Original question","answer":"Colliding QA answer"}','2026-12-01')`, dsID)
 	require(t, err)
 	_, err = db.ExecContext(ctx, `INSERT INTO documents (id,dataset_id,kind,content,content_hash,created_at,updated_at)
-		VALUES ('rawqa:literal',?,'memory',?,'doc-hash','2026-12-01','2026-12-01')`, ds.ID, knowledgeBody)
+		VALUES ('rawqa:literal',?,'memory',?,'doc-hash','2026-12-01','2026-12-01')`, dsID, knowledgeBody)
 	require(t, err)
-	require(t, store.UpsertCatalogDoc(ctx, domain.CatalogDoc{DatasetID: ds.ID, DocID: "rawqa:literal", Kind: "knowledge", IsKnowledge: true}))
+	require(t, store.UpsertCatalogDoc(ctx, domain.CatalogDoc{DatasetID: dsID, DocID: "rawqa:literal", Kind: "knowledge", IsKnowledge: true}))
 
 	s, err := gateway.NewServer(gateway.Config{Store: store, Engine: eng, ManagementToken: nativeTestManagement})
 	require(t, err)
@@ -1692,7 +1691,7 @@ func TestNativeGatewayReadsLiteralRawQAKnowledgeDocument(t *testing.T) {
 		doc, want string
 		exact     bool
 	}{{"rawqa:literal", knowledgeBody, true}, {native.RawQADocPrefix + ordinary.EntryID, "Unshadowed QA answer", false}} {
-		body := nativeHandlerRequest(t, s.Handler(), "GET", "/api/knowledge/"+ds.ID+"/"+tc.doc+"/body", "", http.StatusOK)
+		body := nativeHandlerRequest(t, s.Handler(), "GET", "/api/knowledge/"+dsID+"/"+tc.doc+"/body", "", http.StatusOK)
 		content, _ := body["content"].(string)
 		if body["document_id"] != tc.doc || (tc.exact && content != tc.want) || !strings.Contains(content, tc.want) {
 			t.Fatalf("document %s returned %+v, want %q", tc.doc, body, tc.want)

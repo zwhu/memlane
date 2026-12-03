@@ -135,65 +135,6 @@ func TestNestedOfficialSourceReturnsToOriginalSearch(t *testing.T) {
 	}
 }
 
-func TestOfficialActiveIndexPreventsNewSubmission(t *testing.T) {
-	posts := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == "POST" {
-			posts++
-		}
-		if r.URL.Path == "/v1/projects/p/code-activity" {
-			_, _ = w.Write([]byte(`{"project_id":"p","code_dataset_id":"code","active":true,"status":"running","run_id":"running-op"}`))
-			return
-		}
-		w.WriteHeader(404)
-	}))
-	defer server.Close()
-	_, err := (Client{Config: Config{ProjectControl: readingControlConfig(t, server.URL)}}).indexProject(context.Background(), Project{ID: "p", CodeDataset: "code"})
-	if err != errOfficialCodeActive || posts != 0 {
-		t.Fatalf("active official operation resubmitted: %v, posts=%d", err, posts)
-	}
-}
-
-func TestRecreatedOfficialDatasetDoesNotAdoptHistoricalRun(t *testing.T) {
-	cases := []struct {
-		name            string
-		codeDatasetID   string
-		active          bool
-		status          string
-		httpStatus      int
-		wantErr         bool
-		wantActiveState bool
-	}{
-		{"inactive-historical", "code", false, "DATASET_PROCESSING_COMPLETED", 200, false, false},
-		{"active-current", "code", true, "running", 200, false, true},
-		{"mismatched-dataset", "other-code", true, "running", 200, true, false},
-		{"not-configured", "", false, "", 409, true, false},
-	}
-	for _, test := range cases {
-		t.Run(test.name, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path != "/v1/projects/p/code-activity" {
-					w.WriteHeader(404)
-					return
-				}
-				if test.httpStatus != 200 {
-					w.WriteHeader(test.httpStatus)
-					_, _ = w.Write([]byte(`{"error":"code_dataset_not_configured"}`))
-					return
-				}
-				_ = json.NewEncoder(w).Encode(codeActivityV2Response{
-					ProjectID: "p", CodeDatasetID: test.codeDatasetID, Active: test.active, Status: test.status, RunID: "run",
-				})
-			}))
-			defer server.Close()
-			state, err := (Client{Config: Config{ProjectControl: readingControlConfig(t, server.URL)}}).codeActivity(context.Background(), Project{ID: "p", CodeDataset: "code"})
-			if (err != nil) != test.wantErr || !test.wantErr && state.Active != test.wantActiveState {
-				t.Fatalf("state=%+v err=%v", state, err)
-			}
-		})
-	}
-}
-
 func TestClientSearchKindConsistencyAndMachineNameFiltering(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
@@ -791,11 +732,6 @@ func TestManagedPointLookupsUseOnlyUnifiedRoutes(t *testing.T) {
 		if err != nil || sessItem.ID != "sess-1" || sessItem.Session == nil || sessItem.Session.User != "user-1" || sessItem.Session.Agent != "codex" {
 			t.Fatalf("unexpected v2 session lookup: item=%+v err=%v", sessItem, err)
 		}
-		// 3. O(1) code activity lookup
-		act, err := client.codeActivity(ctx, Project{ID: "proj-1", CodeDataset: "code-ds-1"})
-		if err != nil || !act.Active || act.Status != "running" || act.Run != "run-42" {
-			t.Fatalf("unexpected v2 code activity: state=%+v err=%v", act, err)
-		}
 		// Non-colliding routes use only their own response and authorization.
 		if capCalls.Load() != 0 {
 			t.Fatalf("point reads issued %d capability probes", capCalls.Load())
@@ -837,9 +773,6 @@ func TestManagedPointLookupsUseOnlyUnifiedRoutes(t *testing.T) {
 		}
 		if _, err := client.source(ctx, Item{Dataset: "ds", Source: "session"}); !isControlNotFound(err) {
 			t.Fatalf("session lookup: %v", err)
-		}
-		if _, err := client.codeActivity(ctx, Project{ID: "project", CodeDataset: "code"}); !isControlNotFound(err) {
-			t.Fatalf("code activity: %v", err)
 		}
 		if officialReads.Load() != 0 {
 			t.Fatalf("unified reads fell back to %d official requests", officialReads.Load())
@@ -894,9 +827,6 @@ func TestReviewFixFailClosedCapability401NoOfficialFallback(t *testing.T) {
 	}
 	if _, err := a.Client.documentInfoByID(ctx, "ds-1", "doc-1"); !settings.IsControlAuthDenied(err) {
 		t.Fatalf("Client.documentInfoByID must fail closed on 401, got %v", err)
-	}
-	if _, err := a.Client.codeActivity(ctx, Project{ID: "p1", Dataset: "ds-1", CodeDataset: "code-1"}); !settings.IsControlAuthDenied(err) {
-		t.Fatalf("Client.codeActivity must fail closed on 401, got %v", err)
 	}
 
 	// 2. loadOverview, loadKnowledgeFeed, loadProjectQueue, runUnifiedSearch must also fail closed.

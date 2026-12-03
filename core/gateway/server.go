@@ -138,10 +138,8 @@ type Server struct {
 	reconcileNext         time.Time
 	reconcileBackoff      time.Duration
 
-	codeIndexMu       sync.Mutex
-	codeIndexInFlight map[string]struct{}
-	fileSyncMu        sync.Mutex
-	fileSyncActive    map[[2]string]struct{}
+	fileSyncMu     sync.Mutex
+	fileSyncActive map[[2]string]struct{}
 
 	toolGraph      toolGraphCoordinator
 	monitorHistory runtimeMonitorHistory

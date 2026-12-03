@@ -11,95 +11,23 @@ import (
 
 func (g *Controller) toolbar(c *ui.Context, tok *kitui.Tokens) {
 	p, ok := g.project()
-	code := g.Mode == ModeCode
 	ui.Row(c).Shrink(0).Padding(kitui.Sp3, kitui.Sp4, kitui.Sp2, kitui.Sp4).Gap(kitui.Sp3).AlignItems(ui.Center).
 		BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).Children(func() {
-		selected := 0
-		if code {
-			selected = 1
-		}
-		kitui.Segmented(c, tok, "graph-mode-seg", "图谱类型", &selected, []string{"实体关系", "代码图谱"}, func() {
-			g.ResetView([]string{ModeEntity, ModeCode}[selected])
-			if selected == 1 && ok && !p.CodeEnabled {
-				return
-			}
-			g.Load()
-			if selected == 1 {
-				run(g.OnRestoreCodeState)
-			}
-		})
+		kitui.Text(c, tok, "实体关系", kitui.RoleHeading).SingleLine()
 		ui.Spacer(c.Key("graph-toolbar-spacer"))
-		if !code && ok && flag(g.HasControl) && g.OnPreviewToolGraph != nil && (g.ToolGraphSupported == nil || g.ToolGraphSupported()) {
+		if ok && flag(g.HasControl) && g.OnPreviewToolGraph != nil && (g.ToolGraphSupported == nil || g.ToolGraphSupported()) {
 			kitui.SmallButton(c, tok, "预览建图范围", nil, func() { g.OnPreviewToolGraph(p.ID) })
-		}
-		if code && ok && !p.CodeEnabled {
-			return
-		}
-		if code && ok && (g.CodeSearchSupported == nil || g.CodeSearchSupported()) {
-			kitui.SmallButton(c, tok, "关闭代码索引", nil, func() { runToggle(g.OnToggleCode, false) })
-			kitui.SmallPrimaryButton(c, tok, "更新代码图谱", func() { run(g.OnIndexCode) }).Disabled(g.CodeIndexBlocked())
 		}
 		kitui.SmallButton(c.Key("graph-refresh"), tok, "刷新图谱", kitui.IconRefresh, func() {
 			g.Load()
-			run(g.OnRestoreCodeState)
 		}).Disabled(g.Loading)
 	})
-	if !code && ok && g.RenderPendingHint != nil {
+	if ok && g.RenderPendingHint != nil {
 		g.RenderPendingHint(c, p)
 	}
 }
 
-func (g *Controller) codeGraphEmpty(c *ui.Context, tok *kitui.Tokens) {
-	ui.Column(c).Grow(1).MinHeight(0).FillWidth().Background(tok.Bg).Padding(kitui.Sp8).AlignItems(ui.Center).Justify(ui.Center).Children(func() {
-		ui.Column(c).MaxWidth(480).FillWidth().AlignItems(ui.Center).Gap(kitui.Sp3).Children(func() {
-			ui.Column(c).FillWidth().MaxHeight(200).AlignItems(ui.Center).Children(func() {
-				kitui.EmptyState(c, tok, "code-graph-empty", "代码图谱尚未开启", "从文件、函数与调用关系，了解这个项目的代码结构。首次开启会建立代码索引，后续由你手动更新。")
-			})
-			if g.CodeSearchSupported != nil && !g.CodeSearchSupported() {
-				kitui.Text(c, tok, "当前引擎暂不支持静态代码索引", kitui.RoleMeta).MaxLines(2).TextAlign(ui.Center)
-			} else {
-				label := "开启代码图谱"
-				if g.CodeBusy {
-					label = "正在开启…"
-				}
-				ui.PrimaryButton(c, label).Disabled(g.CodeIndexBlocked()).OnClick(func() { runToggle(g.OnToggleCode, true) })
-			}
-			if g.Error != "" {
-				ui.Text(c, g.Error).Font(kitui.FontUI).FontSize(kitui.FSFootnote).TextColor(tok.Danger).MaxLines(4).TextAlign(ui.Center)
-			}
-			// Restored index activity is cached globally and is not scoped to this
-			// disabled project. Do not present it as this project's enable result.
-			if g.CodeStatus != "" && !isRestoredCodeStatus(g.CodeStatus) {
-				kitui.Text(c, tok, g.CodeStatus, kitui.RoleMeta).MaxLines(4).TextAlign(ui.Center)
-			}
-		})
-	})
-	ui.Row(c).Label("图谱状态栏").Height(48).Shrink(0).BorderWidth(1, 0, 0, 0).BorderColor(tok.Border).AlignItems(ui.Center).Padding(0, kitui.Sp4).Children(func() {
-		kitui.Text(c, tok, "仅当前项目 · 由你选择是否开启", kitui.RoleMeta)
-	})
-}
-
 type PendingHintRenderer func(*ui.Context, shell.ProjectRef)
-
-func isRestoredCodeStatus(status string) bool {
-	return strings.HasPrefix(status, "官方代码索引状态：") ||
-		strings.HasPrefix(status, "代码图谱") ||
-		strings.HasPrefix(status, "上次代码图谱") ||
-		strings.HasPrefix(status, "尚未生成代码图谱")
-}
-
-func codeStatusDotState(g *Controller) string {
-	switch {
-	case g.CodeBusy || g.CodeRemoteActive || strings.Contains(g.CodeStatus, "正在"):
-		return "run"
-	case g.CodeUnknown || strings.Contains(g.CodeStatus, "失败") || strings.Contains(g.CodeStatus, "未确认"):
-		return "warn"
-	case strings.Contains(g.CodeStatus, "尚未生成"):
-		return "idle"
-	default:
-		return "ok"
-	}
-}
 
 func humanizeGraphError(raw string) string {
 	trimmed := strings.TrimSpace(raw)
@@ -140,19 +68,6 @@ func (g *Controller) RenderView(c *ui.Context) {
 	emptyFrame := hasFrame && g.Host.NodeCount() == 0
 	ui.Column(c).Grow(1).MinHeight(0).FillWidth().Children(func() {
 		g.toolbar(c, tok)
-		if p, ok := g.project(); ok && g.Mode == ModeCode && !p.CodeEnabled {
-			g.codeGraphEmpty(c, tok)
-			return
-		}
-		if g.Mode == ModeCode && g.CodeStatus != "" {
-			ui.Row(c.Key("graph-code-status-strip")).FillWidth().Shrink(0).MinHeight(32).
-				Padding(kitui.Sp1, kitui.Sp4).Gap(kitui.Sp2).AlignItems(ui.Center).
-				Background(tok.Fill1).BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).Children(func() {
-				kitui.StatusDot(c, tok, codeStatusDotState(g))
-				ui.Text(c, g.CodeStatus).Font(kitui.FontUI).FontSize(kitui.FSCaption).FontWeight(400).
-					TextColor(tok.Text2).Grow(1).MinWidth(0).MaxLines(2)
-			})
-		}
 		if g.Error != "" && hasFrame && !emptyFrame {
 			ui.Row(c.Key("graph-inline-error")).FillWidth().Shrink(0).Padding(kitui.Sp2, kitui.Sp4).Gap(kitui.Sp2).AlignItems(ui.Center).
 				Background(tok.Danger.Alpha(0.08)).BorderWidth(0, 0, 1, 0).BorderColor(tok.Danger.Alpha(0.24)).Children(func() {
@@ -194,9 +109,6 @@ func (g *Controller) RenderView(c *ui.Context) {
 			})
 		default:
 			emptyTitle, emptyDesc := "当前项目还没有可展示的图谱", "新对话完成记忆提炼后，实体与关系会自动呈现在这里。"
-			if g.Mode == ModeCode {
-				emptyTitle, emptyDesc = "当前项目还没有代码图谱数据", "点击右上角「更新代码图谱」扫描仓库后，文件与调用关系会呈现在这里。"
-			}
 			ui.Column(c.Key("graph-empty-state")).Grow(1).MinHeight(0).FillWidth().Background(tok.Bg).
 				Padding(kitui.Sp8).AlignItems(ui.Center).Justify(ui.Center).Children(func() {
 				ui.Column(c).MaxWidth(480).FillWidth().MaxHeight(220).AlignItems(ui.Center).Children(func() {

@@ -27,14 +27,12 @@ func (s *Server) scopes(ctx context.Context, agent domain.Agent, selected projec
 		projects = []domain.Project{project}
 	}
 	out, err := recall.ResolveScopes(ctx, recall.ResolveInput{
-		Store:       s.cfg.Store,
-		Agent:       agent,
-		UserID:      recall.AgentUserID(agent),
-		Projects:    projects,
-		Explicit:    explicit,
-		CodeOnly:    strings.EqualFold(kind, "code"),
-		IncludeCode: health,
-		AllowEmpty:  health,
+		Store:      s.cfg.Store,
+		Agent:      agent,
+		UserID:     recall.AgentUserID(agent),
+		Projects:   projects,
+		Explicit:   explicit,
+		AllowEmpty: health,
 	})
 	if err != nil {
 		return nil, err
@@ -66,16 +64,15 @@ func (s *Server) recall(ctx context.Context, agent domain.Agent, raw json.RawMes
 	if err != nil {
 		return nil, err
 	}
+	if strings.EqualFold(strings.TrimSpace(args.Kind), "code") {
+		return nil, domain.ErrInvalidArgument
+	}
 	mode := engine.SearchMode(strings.TrimSpace(string(args.Mode)))
 	if mode == "" {
-		if strings.EqualFold(args.Kind, "code") {
-			mode = engine.SearchModeCode
-		} else {
-			mode = engine.SearchModeHybrid
-		}
+		mode = engine.SearchModeHybrid
 	}
 	switch mode {
-	case engine.SearchModeHybrid, engine.SearchModeGraph, engine.SearchModeChunks, engine.SearchModeCode:
+	case engine.SearchModeHybrid, engine.SearchModeGraph, engine.SearchModeChunks:
 	default:
 		return nil, domain.ErrInvalidArgument
 	}
@@ -83,11 +80,7 @@ func (s *Server) recall(ctx context.Context, agent domain.Agent, raw json.RawMes
 		args.Limit = 10
 	}
 	args.Limit = min(args.Limit, 50)
-	scopeKind := args.Kind
-	if strings.EqualFold(scopeKind, "code") || mode == engine.SearchModeCode {
-		scopeKind = "code"
-	}
-	scopes, err := s.scopes(ctx, agent, args.projectSelector, scopeKind, false)
+	scopes, err := s.scopes(ctx, agent, args.projectSelector, args.Kind, false)
 	if err != nil {
 		s.observeUnassociatedWorkspace(ctx, agent, args.projectSelector, err, "mcp_recall")
 		return nil, err

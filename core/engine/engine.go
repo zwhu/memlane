@@ -117,7 +117,6 @@ const (
 	SearchModeChunks SearchMode = "chunks"
 	SearchModeHybrid SearchMode = "hybrid"
 	SearchModeGraph  SearchMode = "graph"
-	SearchModeCode   SearchMode = "code"
 )
 
 type SearchFilters struct {
@@ -205,26 +204,11 @@ type GraphSearchConflict struct {
 	Text      string `json:"text"`
 }
 
-type CodeSearchRelation struct {
-	Type   string `json:"type"`
-	Target string `json:"target"`
-}
-
-type CodeSearchFact struct {
-	DatasetID string               `json:"dataset_id,omitempty"`
-	Name      string               `json:"name"`
-	Kind      string               `json:"kind,omitempty"`
-	File      string               `json:"file,omitempty"`
-	Line      int                  `json:"line,omitempty"`
-	Relations []CodeSearchRelation `json:"relations,omitempty"`
-}
-
 type GraphSearchContext struct {
 	Entities         []GraphSearchEntity   `json:"entities,omitempty"`
 	Facts            []GraphSearchFact     `json:"facts,omitempty"`
 	Conflicts        []GraphSearchConflict `json:"conflicts,omitempty"`
 	SessionGuidance  string                `json:"session_guidance,omitempty"`
-	CodeFacts        []CodeSearchFact      `json:"code_facts,omitempty"`
 	DegradedToChunks bool                  `json:"degraded_to_chunks,omitempty"`
 }
 

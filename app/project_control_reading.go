@@ -2,12 +2,10 @@ package app
 
 import (
 	"context"
-	"fmt"
-	"net/http"
+	"errors"
 	"net/url"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/zwhu/memlane/app/settings"
 )
@@ -79,40 +77,14 @@ type codeDatasetV2Response struct {
 	ProjectID string `json:"project_id"`
 }
 
+var errCodeIndexUnsupported = errors.New("静态代码图谱已退役")
+
 func (c ProjectControlClient) ensureProjectCodeDatasetV2(ctx context.Context, projectID string) (codeDatasetV2Response, error) {
 	var result codeDatasetV2Response
 	path := "/v1/projects/" + url.PathEscape(projectID) + "/code-dataset"
 	err := c.request(ctx, "POST", path, nil, &result)
 	if settings.IsUnsupportedCapabilityError(err) {
 		return codeDatasetV2Response{}, errCodeIndexUnsupported
-	}
-	return result, err
-}
-
-func (c ProjectControlClient) triggerProjectCodeIndexV2(ctx context.Context, projectID, repoPath string) (codeIndexResult, error) {
-	var result codeIndexResult
-	longClient := c
-	if longClient.HTTP != nil {
-		cloned := *longClient.HTTP
-		cloned.Timeout = 30 * time.Minute
-		longClient.HTTP = &cloned
-	} else {
-		longClient.HTTP = &http.Client{Timeout: 30 * time.Minute, Transport: sharedHTTPTransport, CheckRedirect: noRedirectFunc}
-	}
-	payload := map[string]any{}
-	if trimmed := strings.TrimSpace(repoPath); trimmed != "" {
-		payload["repo_path"] = trimmed
-	}
-	path := "/v1/projects/" + url.PathEscape(projectID) + "/code-index"
-	err := longClient.request(ctx, "POST", path, payload, &result)
-	if settings.IsUnsupportedCapabilityError(err) {
-		return codeIndexResult{}, errCodeIndexUnsupported
-	}
-	if settings.IsControlErrorCode(err, http.StatusConflict, "code_index_already_active") {
-		return codeIndexResult{}, errOfficialCodeActive
-	}
-	if err != nil && ctx.Err() != nil {
-		return codeIndexResult{}, fmt.Errorf("%s: %w", err.Error(), ctx.Err())
 	}
 	return result, err
 }

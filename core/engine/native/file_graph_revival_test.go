@@ -47,52 +47,6 @@ func TestFileSyncBackfillsRevivedGraphEdge(t *testing.T) {
 	}
 }
 
-func TestCodeIndexBackfillsRevivedGraphEdge(t *testing.T) {
-	for _, operation := range []string{"delete", "update without chunks"} {
-		t.Run(operation, func(t *testing.T) {
-			e := openGraphRevivalEngine(t)
-			req := engine.CodeIndexRequest{DatasetID: "code", RepoPath: t.TempDir()}
-			writeScannedFile(t, req.RepoPath, "keep.go", "package example\nfunc Keep() {}")
-			writeScannedFile(t, req.RepoPath, "remove.go", "package example\nfunc Remove() {}")
-			runCodeIndex(t, e, req, 2)
-			oldDoc := ingestDoc(t, e, req.DatasetID, "Original configuration notes", nil)
-			newDoc := indexedGraphSource(t, e, req.DatasetID, "remove.go")
-			oldEdge, newEdge := seedSupersededGraphEdge(t, e, req.DatasetID, oldDoc, newDoc)
-
-			var deleted, updated int
-			if operation == "delete" {
-				must(t, os.Remove(filepath.Join(req.RepoPath, "remove.go")))
-				deleted = 1
-			} else {
-				writeScannedFile(t, req.RepoPath, "remove.go", "")
-				updated = 1
-			}
-			out := runCodeIndex(t, e, req, 2-deleted)
-			var added, scanUpdated, scanDeleted int
-			must(t, e.store.Reader().QueryRowContext(t.Context(), `SELECT added_count,updated_count,deleted_count
- FROM file_scan_runs WHERE scan_id=?`, out.PipelineRunID).Scan(&added, &scanUpdated, &scanDeleted))
-			if added != 0 || scanUpdated != updated || scanDeleted != deleted {
-				t.Fatalf("unexpected code scan counts: added=%d updated=%d deleted=%d", added, scanUpdated, scanDeleted)
-			}
-			assertGraphEdgeBackfilled(t, e, req.DatasetID, oldEdge, newEdge, newDoc.DocumentID)
-		})
-	}
-}
-
-func TestRevokeCodePathsBackfillsRevivedGraphEdge(t *testing.T) {
-	e := openGraphRevivalEngine(t)
-	req := engine.CodeIndexRequest{DatasetID: "code", RepoPath: t.TempDir()}
-	writeScannedFile(t, req.RepoPath, "keep.go", "package example\nfunc Keep() {}")
-	writeScannedFile(t, req.RepoPath, "private/excluded.go", "package example\nfunc Excluded() {}")
-	runCodeIndex(t, e, req, 2)
-	oldDoc := ingestDoc(t, e, req.DatasetID, "Original configuration notes", nil)
-	newDoc := indexedGraphSource(t, e, req.DatasetID, "private/excluded.go")
-	oldEdge, newEdge := seedSupersededGraphEdge(t, e, req.DatasetID, oldDoc, newDoc)
-
-	must(t, e.RevokeCodePaths(t.Context(), req.DatasetID, []string{filepath.Join(req.RepoPath, "private")}))
-	assertGraphEdgeBackfilled(t, e, req.DatasetID, oldEdge, newEdge, newDoc.DocumentID)
-}
-
 func openGraphRevivalEngine(t *testing.T) *Engine {
 	t.Helper()
 	return openTest(t, graphTestEmbedder("revival", 4, func(text string) int {
