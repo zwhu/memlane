@@ -112,7 +112,7 @@ func upsertEntitiesAndEdgesTx(ctx context.Context, tx *sql.Tx, ds, documentID, h
 				semanticIDs = append(semanticIDs, id)
 			}
 		}
-		if _, err := syncGraphVectorsTx(ctx, tx, ds, semanticIDs, edgeIDs, stamp); err != nil {
+		if _, err := syncGraphLexicalTx(ctx, tx, ds, semanticIDs, edgeIDs, stamp); err != nil {
 			return err
 		}
 		return markGraphDirty(ctx, tx, ds)
@@ -249,14 +249,14 @@ func revokeGraphDocumentSourcesCollect(ctx context.Context, tx *sql.Tx, ds, id, 
 		if err != nil {
 			return graphSourceRevocation{}, err
 		}
-		if err := revokeGraphVectorsTx(ctx, tx, ds, GraphVectorTargetEdge, orphans); err != nil {
+		if err := revokeGraphLexicalTx(ctx, tx, ds, GraphLexicalTargetEdge, orphans); err != nil {
 			return graphSourceRevocation{}, err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM edges
  WHERE dataset_id=? AND id IN (SELECT value FROM json_each(?))`, ds, ids); err != nil {
 			return graphSourceRevocation{}, err
 		}
-		revocation.revived, err = syncGraphVectorsTx(ctx, tx, ds, nil, revivedIDs, nowText())
+		revocation.revived, err = syncGraphLexicalTx(ctx, tx, ds, nil, revivedIDs, nowText())
 		if err != nil {
 			return graphSourceRevocation{}, err
 		}
@@ -299,7 +299,7 @@ func pruneOrphanEntitiesTx(ctx context.Context, tx *sql.Tx, ds string, candidate
 	if err != nil {
 		return err
 	}
-	return revokeGraphVectorsTx(ctx, tx, ds, GraphVectorTargetEntity, deletedIDs)
+	return revokeGraphLexicalTx(ctx, tx, ds, GraphLexicalTargetEntity, deletedIDs)
 }
 
 func (e *Engine) QueryEntityGlossary(ctx context.Context, ds, query string, limit int) ([]EntityGlossaryEntry, error) {

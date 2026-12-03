@@ -461,9 +461,6 @@ func (e *Engine) runToolGraphBatch(ctx context.Context, req engine.ToolGraphBatc
 	out.Outcome, out.WatermarkConfirmed, out.PipelineRunID, out.Skipped = "completed", true, runID, !input.indexed
 	if input.indexed {
 		e.wakeConflictRecovery()
-		if e.embedder != nil {
-			e.scheduleBackfill(req.Scope.DatasetID)
-		}
 	}
 	return input, nil
 }

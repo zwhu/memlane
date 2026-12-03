@@ -394,7 +394,7 @@ func TestExtractOverflowAndTraceOnlyContext(t *testing.T) {
 
 func TestExtractMemoryRefreshAndDocumentProvenance(t *testing.T) {
 	var id, kind, statement string
-	e := openSlice2(t, Config{StorePath: t.TempDir(), Embedder: embedded("slice2", 4), Completer: completionFunc(func(_ context.Context, r CompletionRequest) (string, error) {
+	e := openSlice2(t, Config{StorePath: t.TempDir(), Completer: completionFunc(func(_ context.Context, r CompletionRequest) (string, error) {
 		if r.SchemaName == "GraphExtraction" {
 			return "{" + graphJSON("") + "}", nil
 		}
@@ -412,7 +412,6 @@ func TestExtractMemoryRefreshAndDocumentProvenance(t *testing.T) {
 	}
 	for _, typ := range []string{"state", "pitfall", "convention", "constraint", "location", "change"} {
 		first := extract(typ, "2026-12-01", "old"+typ+" Store SQLite")
-		must(t, e.BackfillDatasetEmbeddings(t.Context(), "ds", 32))
 		var chunk int64
 		must(t, e.store.Reader().QueryRow("SELECT id FROM chunks WHERE document_id=?", first).Scan(&chunk))
 		second := extract(typ, "2026-12-02", "new"+typ+" Store SQLite")
@@ -428,16 +427,6 @@ func TestExtractMemoryRefreshAndDocumentProvenance(t *testing.T) {
 		if (hits == 0) != replaced || (sources == 0) != replaced {
 			t.Fatal(typ, hits, sources)
 		}
-		read(t, e, func(tx *sql.Tx) error {
-			results, err := knn(t.Context(), tx, "ds", []float32{1, 0, 0, 0}, 100, "")
-			if err != nil {
-				return err
-			}
-			if slices.Contains(results, chunk) == replaced {
-				return fmt.Errorf("%s: KNN has stale/missing chunk %d", typ, chunk)
-			}
-			return nil
-		})
 		if replaced {
 			older := extract(typ, "2026-11-01", "late old "+typ)
 			must(t, e.store.Reader().QueryRow("SELECT superseded_by_doc FROM documents WHERE id=?", older).Scan(&successor))

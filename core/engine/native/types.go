@@ -18,7 +18,7 @@ const (
 	EngineName               = "native"
 	EngineVersion            = "0.1.0"
 	NativeDBFilename         = "memory.sqlite3"
-	NativeSchemaVersion      = 5
+	NativeSchemaVersion      = 6
 	RawQADocPrefix           = "rawqa:"
 	ReservedProfileDatasetID = "ml-user-profiles"
 	ReservedCommonDatasetID  = "common"
@@ -32,10 +32,6 @@ const (
 )
 
 var (
-	// ErrEmbedderUnavailable indicates the embedding endpoint is unconfigured,
-	// unreachable, or returned a transient 5xx failure, allowing FTS5 fallback.
-	// Local SQLite / disk / index corruption errors MUST NEVER be mapped to this error.
-	ErrEmbedderUnavailable  = errors.New("native embedder unavailable")
 	ErrCompleterUnavailable = errors.New("native completer unavailable")
 	ErrEngineClosed         = errors.New("native engine closed")
 )
@@ -122,26 +118,6 @@ const (
 	ChunkKindCode   ChunkKind = "code"
 )
 
-type VectorState string
-
-const (
-	VectorStatePending          VectorState = "pending"
-	VectorStateIndexed          VectorState = "indexed"
-	VectorStateEmbedUnavailable VectorState = "embed_unavailable"
-	VectorStateEmbedFailed      VectorState = "embed_failed"
-	VectorStateStale            VectorState = "stale"
-)
-
-type BackfillState string
-
-const (
-	BackfillIdle        BackfillState = "idle"
-	BackfillBuilding    BackfillState = "building"
-	BackfillReady       BackfillState = "ready"
-	BackfillDegradedFTS BackfillState = "degraded_fts"
-	BackfillFailed      BackfillState = "failed"
-)
-
 type ModelHandoffStatus string
 
 const (
@@ -161,62 +137,16 @@ const (
 	FileScanAbortedUnbind FileScanPhase = "aborted_unbind"
 )
 
-type EmbeddingEgress string
-
-const (
-	EmbeddingEgressLocal    EmbeddingEgress = "local"
-	EmbeddingEgressRemote   EmbeddingEgress = "remote"
-	EmbeddingEgressDisabled EmbeddingEgress = "disabled"
-)
-
-type VectorMode string
-
-const (
-	VectorModeHybrid      VectorMode = "vec_hybrid"
-	VectorModeFTSFallback VectorMode = "fts_fallback"
-)
-
-// EmbeddingConfig configures the pure-Go HTTP embeddings endpoint (OpenAI-compatible
-// /v1/embeddings or local Ollama). When BaseURL and Model are unset and no custom
-// Embedder is injected, the engine runs cleanly in FTS5 + 1-hop graph fallback mode.
-type EmbeddingConfig struct {
-	Provider     string        `json:"provider,omitempty"`
-	BaseURL      string        `json:"base_url,omitempty"`
-	Model        string        `json:"model,omitempty"`
-	APIKey       string        `json:"-"`
-	APIKeyFile   string        `json:"api_key_file,omitempty"`
-	Dims         int           `json:"dims,omitempty"`
-	MRLSupported bool          `json:"mrl_supported,omitempty"`
-	Timeout      time.Duration `json:"-"`
-}
-
 // Config configures a native engine instance bound to an isolated store root.
 // Construction and io.Closer lifecycle ownership belong to cmd/memlane.
 type Config struct {
 	StorePath         string
 	DBPath            string
 	Location          *time.Location
-	Embedding         EmbeddingConfig
-	Embedder          Embedder
 	Completer         Completer
 	OutputLanguage    string
 	ModelDrainTimeout time.Duration
 	MaxReadConns      int
-}
-
-type EmbeddingSpaceInfo struct {
-	ID           string
-	Provider     string
-	Model        string
-	Dims         int
-	MRLSupported bool
-	Egress       EmbeddingEgress
-}
-
-// Embedder produces dense vector embeddings outside SQLite write transactions.
-type Embedder interface {
-	Info() EmbeddingSpaceInfo
-	Embed(ctx context.Context, texts []string) ([][]float32, error)
 }
 
 type CompletionMessage struct {
@@ -282,13 +212,11 @@ type ChunkRecord struct {
 	PhraseExactTokens string
 	PhraseFTSTokens   string
 	ContentHash       string
-	VectorState       VectorState
-	VectorError       string
 	CreatedAt         string
 }
 
 // ChunkRepo is the single transactional mutation gateway for chunks and their
-// chunks_fts and chunks_vec_<dims> indexes.
+// chunks_fts indexes.
 type ChunkRepo interface {
 	InsertTx(ctx context.Context, tx *sql.Tx, chunk ChunkRecord) (int64, error)
 	UpdateTx(ctx context.Context, tx *sql.Tx, chunk ChunkRecord) error

@@ -7,20 +7,19 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
-	"time"
 
 	"github.com/zwhu/memlane/core/engine"
 )
 
 const (
 	revivedEdgeFact  = "The worker reads from the original queue"
-	revivedEdgeQuery = "message delivery infrastructure"
+	revivedEdgeQuery = "original queue"
 )
 
-func TestFileSyncBackfillsRevivedGraphEdge(t *testing.T) {
+func TestFileSyncRevivesGraphLexicalEdge(t *testing.T) {
 	for _, operation := range []string{"delete", "update without chunks"} {
 		t.Run(operation, func(t *testing.T) {
-			e := openGraphRevivalEngine(t)
+			e := openTest(t, nil)
 			req := fileScanRequest(t)
 			writeScannedFile(t, req.CanonicalPath, "f1.md", "Original configuration notes")
 			writeScannedFile(t, req.CanonicalPath, "f2.md", "Replacement configuration notes")
@@ -42,19 +41,9 @@ func TestFileSyncBackfillsRevivedGraphEdge(t *testing.T) {
 			if out.AddedCount != 0 || out.UpdatedCount != updated || out.DeletedCount != deleted {
 				t.Fatalf("unexpected scan counts: %+v", out)
 			}
-			assertGraphEdgeBackfilled(t, e, ds, oldEdge, newEdge, newDoc.DocumentID)
+			assertGraphEdgeRevived(t, e, ds, oldEdge, newEdge, newDoc.DocumentID)
 		})
 	}
-}
-
-func openGraphRevivalEngine(t *testing.T) *Engine {
-	t.Helper()
-	return openTest(t, graphTestEmbedder("revival", 4, func(text string) int {
-		if text == revivedEdgeQuery || text == revivedEdgeFact {
-			return 0
-		}
-		return 1
-	}))
 }
 
 func indexedGraphSource(t *testing.T, e *Engine, ds, path string) engine.IngestResult {
@@ -67,34 +56,13 @@ func indexedGraphSource(t *testing.T, e *Engine, ds, path string) engine.IngestR
 
 func seedSupersededGraphEdge(t *testing.T, e *Engine, ds string, oldDoc, newDoc engine.IngestResult) (oldEdge, newEdge string) {
 	t.Helper()
-	// Drain work scheduled by the initial scan before setting up the edges.
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	ticker := time.NewTicker(10 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		e.bgMu.Lock()
-		_, running := e.bgJobs[ds]
-		e.bgMu.Unlock()
-		if !running {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			t.Fatal("initial embedding backfill did not finish")
-		case <-ticker.C:
-		}
-	}
 	oldEdge = addConflictEdge(t, e, ds, oldDoc, "Worker", "Queue", revivedEdgeFact)
 	newEdge = addConflictEdge(t, e, ds, newDoc, "Worker", "Archive", "The worker reads from the replacement archive")
 	write(t, e, func(tx *sql.Tx) error {
 		return applySupersessions(t.Context(), tx, ds, []edgeSupersession{{Old: oldEdge, New: newEdge, Confidence: 1}})
 	})
-	must(t, e.BackfillDatasetEmbeddings(t.Context(), ds, 64))
-	var state string
-	must(t, e.store.Reader().QueryRowContext(t.Context(), "SELECT embed_backfill_state FROM datasets WHERE id=?", ds).Scan(&state))
-	if state != "ready" || indexedGraphEdge(t, t.Context(), e, ds, oldEdge) || !indexedGraphEdge(t, t.Context(), e, ds, newEdge) {
-		t.Fatalf("expected a ready dataset with only the superseding edge indexed, state=%s", state)
+	if indexedGraphEdge(t, t.Context(), e, ds, oldEdge) || !indexedGraphEdge(t, t.Context(), e, ds, newEdge) {
+		t.Fatalf("expected only the superseding edge indexed in graph_lexical")
 	}
 	return oldEdge, newEdge
 }
@@ -102,24 +70,15 @@ func seedSupersededGraphEdge(t *testing.T, e *Engine, ds string, oldDoc, newDoc 
 func indexedGraphEdge(t *testing.T, ctx context.Context, e *Engine, ds, edgeID string) bool {
 	t.Helper()
 	var indexed bool
-	must(t, e.store.Reader().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM graph_vectors g
- JOIN graph_vec_4 v ON v.graph_vec_id=g.id AND v.dataset_id=g.dataset_id AND v.target_kind=g.target_kind
- WHERE g.dataset_id=? AND g.target_kind='edge' AND g.target_id=? AND g.vector_state='indexed')`, ds, edgeID).Scan(&indexed))
+	must(t, e.store.Reader().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM graph_lexical g
+ WHERE g.dataset_id=? AND g.target_kind='edge' AND g.target_id=?)`, ds, edgeID).Scan(&indexed))
 	return indexed
 }
 
-func assertGraphEdgeBackfilled(t *testing.T, e *Engine, ds, oldEdge, newEdge, revokedDoc string) {
+func assertGraphEdgeRevived(t *testing.T, e *Engine, ds, oldEdge, newEdge, revokedDoc string) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	ticker := time.NewTicker(10 * time.Millisecond)
-	defer ticker.Stop()
-	for !indexedGraphEdge(t, t.Context(), e, ds, oldEdge) {
-		select {
-		case <-ctx.Done():
-			t.Fatalf("background backfill did not index revived edge %s", oldEdge)
-		case <-ticker.C:
-		}
+	if !indexedGraphEdge(t, t.Context(), e, ds, oldEdge) {
+		t.Fatalf("revived edge %s was not synchronously indexed in graph_lexical", oldEdge)
 	}
 	var remaining int
 	must(t, e.store.Reader().QueryRowContext(t.Context(), `SELECT count(*) FROM edges WHERE id=?`, newEdge).Scan(&remaining))
@@ -132,6 +91,6 @@ func assertGraphEdgeBackfilled(t *testing.T, e *Engine, ds, oldEdge, newEdge, re
 	}
 	result := search(t, e, engine.SearchModeGraph, revivedEdgeQuery, []engine.Scope{{DatasetID: ds}}, engine.SearchFilters{})
 	if !slices.ContainsFunc(result.GraphContext.Facts, func(f engine.GraphSearchFact) bool { return f.Text == revivedEdgeFact }) {
-		t.Fatalf("semantic search did not recall revived edge: %+v", result.GraphContext)
+		t.Fatalf("lexical graph search did not recall revived edge: %+v", result.GraphContext)
 	}
 }

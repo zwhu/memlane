@@ -333,9 +333,6 @@ func (e *Engine) Extract(ctx context.Context, req engine.ExtractRequest) (out en
 		return engine.ExtractResult{}, modelErr
 	}
 	out.OK = true
-	if e.embedder != nil && len(out.TouchedDocIDs) > 0 && (req.Mode == engine.ExtractModeSessions || req.Mode == engine.ExtractModeDocuments) {
-		e.scheduleBackfill(ds)
-	}
 	return out, nil
 }
 

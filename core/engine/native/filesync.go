@@ -108,9 +108,6 @@ func (e *Engine) SyncFiles(ctx context.Context, req engine.FileSyncRequest) (eng
 		ScanID: uuid.NewString(), DatasetID: ds, RootID: req.RootID,
 		StartedAt: nowText(), EmbeddingEgress: "disabled",
 	}
-	if e.embedder != nil {
-		out.EmbeddingEgress = string(e.embedder.Info().Egress)
-	}
 	// Even a pre-cancelled caller receives a terminal scan receipt.
 	startCtx, cancelStart := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	err = e.store.WithWriteTx(startCtx, func(tx *sql.Tx) error { return startFileScan(startCtx, tx, req, &out) })
@@ -198,9 +195,8 @@ func (e *Engine) SyncFiles(ctx context.Context, req engine.FileSyncRequest) (eng
 	}
 	cancel()
 	out.OK = true
-	if e.embedder != nil && (insertedChunks || revived) {
-		e.scheduleBackfill(ds)
-	}
+	_ = insertedChunks
+	_ = revived
 	return out, nil
 }
 
@@ -897,9 +893,7 @@ func (e *Engine) ListFiles(ctx context.Context, req engine.FileListRequest) (eng
 			args = append(args, req.RootID)
 		}
 		rows, err := tx.QueryContext(ctx, `SELECT d.id,d.dataset_id,d.root_id,d.source_path,d.title,d.content_hash,d.source_mtime_ns,d.last_seen_gen,
-			CASE (SELECT MAX(CASE vector_state WHEN 'embed_failed' THEN 4 WHEN 'embed_unavailable' THEN 3 WHEN 'stale' THEN 2
-				WHEN 'pending' THEN 1 ELSE 0 END) FROM chunks c WHERE c.dataset_id=d.dataset_id AND c.document_id=d.id)
-				WHEN 4 THEN 'embed_failed' WHEN 3 THEN 'embed_unavailable' WHEN 2 THEN 'stale' WHEN 0 THEN 'indexed' ELSE 'pending' END,
+			'',
 			d.extract_state,d.effective_date,d.updated_at FROM documents d WHERE `+where+
 			` AND kind='file' AND lifecycle_state='active' AND (source_path,id)>(?,?) ORDER BY source_path,id LIMIT ?`,
 			append(slices.Clone(args), cursorPath, cursorID, limit+1)...)

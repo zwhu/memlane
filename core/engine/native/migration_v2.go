@@ -6,7 +6,6 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/zwhu/memlane/core/engine"
 )
@@ -38,10 +37,8 @@ func readStoreSchema(ctx context.Context, tx *sql.Tx) (version int, empty bool, 
 	}
 	switch version {
 	case NativeSchemaVersion:
-		return version, false, requireMigrationTables(ctx, tx, version, "datasets", "graph_vectors", "graph_fts")
-	case 4:
-		return version, false, requireMigrationTables(ctx, tx, version, "datasets", "graph_vectors", "graph_fts")
-	case 3:
+		return version, false, requireMigrationTables(ctx, tx, version, "datasets", "graph_lexical", "graph_fts")
+	case 5, 4, 3:
 		return version, false, requireMigrationTables(ctx, tx, version, "datasets", "graph_vectors", "graph_fts")
 	case 2:
 		return version, false, requireMigrationTables(ctx, tx, version, "datasets", "entities", "edges")
@@ -106,6 +103,13 @@ func (s *sqliteStore) upgradeSchema(ctx context.Context) (err error) {
 	if _, err := conn.ExecContext(ctx, "PRAGMA foreign_keys = OFF"); err != nil {
 		return err
 	}
+	var fkEnabled int
+	if err := conn.QueryRowContext(ctx, "PRAGMA foreign_keys").Scan(&fkEnabled); err != nil {
+		return fmt.Errorf("verify native foreign keys disabled: %w", err)
+	}
+	if fkEnabled != 0 {
+		return fmt.Errorf("native foreign keys failed to disable before migration (got %d)", fkEnabled)
+	}
 	// The writer's _txlock=immediate serializes schema changes across concurrent opens.
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
@@ -117,27 +121,23 @@ func (s *sqliteStore) upgradeSchema(ctx context.Context) (err error) {
 			return err
 		}
 		switch {
+		case version == 5:
+			err = migrateV5ToV6(ctx, tx)
 		case version == 4:
-			err = migrateV4ToV5(ctx, tx)
-		case version == 3:
-			if err = migrateV3ToV4(ctx, tx); err == nil {
-				err = migrateV4ToV5(ctx, tx)
+			if err = migrateV4ToV5(ctx, tx); err == nil {
+				err = migrateV5ToV6(ctx, tx)
 			}
-		case version == 2:
-			if err = migrateV2ToV3(ctx, tx); err == nil {
-				if err = migrateV3ToV4(ctx, tx); err == nil {
-					err = migrateV4ToV5(ctx, tx)
+		case version == 3 || version == 2:
+			if err = migrateV3ToV4(ctx, tx); err == nil {
+				if err = migrateV4ToV5(ctx, tx); err == nil {
+					err = migrateV5ToV6(ctx, tx)
 				}
 			}
 		case empty:
 			_, err = tx.ExecContext(ctx, SchemaSQL)
 		default:
 			if err = migrateLegacySchema(ctx, tx); err == nil {
-				if err = finishGraphVectorMigration(ctx, tx); err == nil {
-					if err = migrateV3ToV4(ctx, tx); err == nil {
-						err = migrateV4ToV5(ctx, tx)
-					}
-				}
+				err = finishGraphLexicalMigration(ctx, tx)
 			}
 		}
 		if err != nil {
@@ -163,6 +163,9 @@ func restoreMigrationForeignKeys(ctx context.Context, conn *sql.Conn) error {
 }
 
 func migrateLegacySchema(ctx context.Context, tx *sql.Tx) error {
+	if err := dropAllVecTablesTx(ctx, tx); err != nil {
+		return fmt.Errorf("drop legacy vec tables: %w", err)
+	}
 	tables, err := stageLegacyTables(ctx, tx)
 	if err != nil {
 		return fmt.Errorf("stage native v0 schema: %w", err)
@@ -174,8 +177,14 @@ func migrateLegacySchema(ctx context.Context, tx *sql.Tx) error {
 			return err
 		}
 	}
+	if _, err := tx.ExecContext(ctx, "DROP TABLE IF EXISTS main.embedding_spaces; DROP TABLE IF EXISTS main.chunks_fts;"); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, SchemaSQL+copyNativeV2Rows); err != nil {
-		return fmt.Errorf("copy native v2 rows: %w", err)
+		return fmt.Errorf("copy native v0 rows: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild');`); err != nil {
+		return fmt.Errorf("rebuild chunks_fts for v0 migration: %w", err)
 	}
 	for _, table := range append(tables, "chunk_sequence") {
 		if _, err := tx.ExecContext(ctx, "DROP TABLE temp._mig_"+table); err != nil {
@@ -185,32 +194,11 @@ func migrateLegacySchema(ctx context.Context, tx *sql.Tx) error {
 	return nil
 }
 
-func migrateV2ToV3(ctx context.Context, tx *sql.Tx) error {
-	_, schema, ok := strings.Cut(SchemaSQL, "-- Graph vector schema (v3)\n")
-	if !ok {
-		return errors.New("native graph vector schema is missing")
-	}
-	if _, err := tx.ExecContext(ctx, schema); err != nil {
+func finishGraphLexicalMigration(ctx context.Context, tx *sql.Tx) error {
+	if err := seedGraphLexicalMigrationTx(ctx, tx); err != nil {
 		return err
 	}
-	return finishGraphVectorMigration(ctx, tx)
-}
-
-func finishGraphVectorMigration(ctx context.Context, tx *sql.Tx) error {
-	if err := seedGraphVectorsMigrationTx(ctx, tx); err != nil {
-		return err
-	}
-	var table, parent string
-	var rowID sql.NullInt64
-	var fk int
-	err := tx.QueryRowContext(ctx, "PRAGMA foreign_key_check").Scan(&table, &rowID, &parent, &fk)
-	if isMissing(err) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	return fmt.Errorf("native v3 foreign key violation: %s row %v references %s (key %d)", table, rowID, parent, fk)
+	return verifyMigrationForeignKeysTx(ctx, tx, "v6")
 }
 
 func stageLegacyTables(ctx context.Context, tx *sql.Tx) ([]string, error) {
@@ -247,15 +235,13 @@ func stageLegacyTables(ctx context.Context, tx *sql.Tx) ([]string, error) {
 
 const copyNativeV2Rows = `
 INSERT INTO datasets(id,name,kind,protected,created_at,
-    embed_active_space_id,embed_building_space_id,embed_backfill_state,embed_last_error,embed_updated_at,
     conflict_last_reviewed_seq,conflict_dirty,conflict_failed_entity_ids_json,conflict_last_error,conflict_next_retry_at,conflict_updated_at)
 SELECT d.id,d.name,d.kind,d.protected,d.created_at,
-    s.active_space_id,s.building_space_id,coalesce(s.backfill_state,'idle'),coalesce(s.last_error,''),coalesce(s.updated_at,''),
     coalesce(w.last_reviewed_seq,0),coalesce(w.dirty,0),coalesce(w.failed_entity_ids_json,'[]'),
     coalesce(w.last_error,''),coalesce(w.next_retry_at,''),coalesce(w.updated_at,'')
 FROM _mig_datasets d
-LEFT JOIN _mig_dataset_embedding_state s ON s.dataset_id=d.id
-LEFT JOIN _mig_conflict_watermarks w ON w.dataset_id=d.id;
+LEFT JOIN _mig_conflict_watermarks w ON w.dataset_id=d.id
+WHERE d.kind <> 'code';
 
 INSERT INTO documents(id,dataset_id,kind,idempotency_key,title,content,content_hash,session_id,lesson_type,state_key,
     common_category,root_id,source_path,source_mtime_ns,last_seen_gen,effective_date,effective_date_src,extract_state,
@@ -263,34 +249,29 @@ INSERT INTO documents(id,dataset_id,kind,idempotency_key,title,content,content_h
 SELECT id,dataset_id,kind,idempotency_key,title,content,content_hash,session_id,lesson_type,state_key,
     common_category,root_id,source_path,source_mtime_ns,last_seen_gen,effective_date,effective_date_src,extract_state,
     lifecycle_state,superseded_by_doc,index_revoked_at,metadata_json,created_at,updated_at
-FROM _mig_documents;
+FROM _mig_documents
+WHERE kind <> 'code' AND dataset_id IN (SELECT id FROM datasets);
 
 INSERT INTO raw_entries(id,dataset_id,session_id,user_id,agent_id,kind,idempotency_key,content_hash,payload_json,
     context_date,distill_state,last_attempt_id,distilled_at,created_at)
 SELECT id,dataset_id,session_id,user_id,agent_id,kind,idempotency_key,content_hash,payload_json,
     context_date,distill_state,last_attempt_id,distilled_at,created_at
-FROM _mig_raw_entries;
+FROM _mig_raw_entries
+WHERE dataset_id IN (SELECT id FROM datasets);
 
 INSERT INTO extract_attempts(attempt_id,dataset_id,mode,input_digest,claimed_ids_json,phase,model_digest,pipeline_run_id,
     covered_entry_ids_json,touched_doc_ids_json,llm_calls,error_class,error_message,started_at,finished_at)
 SELECT attempt_id,dataset_id,mode,input_digest,claimed_ids_json,phase,model_digest,pipeline_run_id,
     covered_entry_ids_json,touched_doc_ids_json,llm_calls,error_class,error_message,started_at,finished_at
-FROM _mig_extract_attempts;
+FROM _mig_extract_attempts
+WHERE dataset_id IN (SELECT id FROM datasets);
 
-WITH ranked AS (
-    SELECT ce.*, ROW_NUMBER() OVER (PARTITION BY ce.chunk_id ORDER BY
-        CASE WHEN ce.space_id=coalesce(s.building_space_id,s.active_space_id) THEN 0 ELSE 1 END,
-        CASE WHEN ce.content_hash=c.content_hash THEN 0 ELSE 1 END,
-        ce.embedded_at DESC, ce.space_id DESC) AS receipt_rank
-    FROM _mig_chunk_embeddings ce
-    JOIN _mig_chunks c ON c.id=ce.chunk_id
-    LEFT JOIN _mig_dataset_embedding_state s ON s.dataset_id=c.dataset_id
-)
 INSERT INTO chunks(id,dataset_id,document_id,raw_entry_id,kind,chunk_index,title,heading_path,text,exact_tokens,fts_tokens,
-    content_hash,vector_state,vector_error,created_at,embed_space_id,embed_content_hash,embedded_at)
+    content_hash,created_at)
 SELECT c.id,c.dataset_id,c.document_id,c.raw_entry_id,c.kind,c.chunk_index,c.title,c.heading_path,c.text,c.exact_tokens,c.fts_tokens,
-    c.content_hash,c.vector_state,c.vector_error,c.created_at,r.space_id,coalesce(r.content_hash,''),coalesce(r.embedded_at,'')
-FROM _mig_chunks c LEFT JOIN ranked r ON r.chunk_id=c.id AND r.receipt_rank=1;
+    c.content_hash,c.created_at
+FROM _mig_chunks c
+WHERE c.kind <> 'code' AND c.dataset_id IN (SELECT id FROM datasets);
 
 -- Explicit inserts restore max(id). Also keep a higher historical sequence when
 -- the last allocated row was deleted, including when no chunks survive.

@@ -6,8 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
-	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -16,7 +14,6 @@ import (
 	"testing"
 	"text/tabwriter"
 	"time"
-	"unicode"
 
 	"github.com/zwhu/memlane/core/engine"
 	"modernc.org/sqlite"
@@ -79,85 +76,6 @@ var scaleQueryTexts = func() map[string]bool {
 type scaleEmbedStats struct {
 	total, chunks int64
 	queries       map[string]int64
-}
-
-type scaleMockEmbedder struct {
-	dims  int
-	mu    sync.Mutex
-	stats scaleEmbedStats
-}
-
-var _ Embedder = (*scaleMockEmbedder)(nil)
-
-func (m *scaleMockEmbedder) Info() EmbeddingSpaceInfo {
-	return EmbeddingSpaceInfo{Provider: "bench-local", Model: fmt.Sprintf("deterministic-%d", m.dims), Dims: m.dims, Egress: EmbeddingEgressLocal}
-}
-
-func (m *scaleMockEmbedder) recordCall(texts []string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.stats.total++
-	if len(texts) != 1 {
-		return
-	}
-	text := texts[0]
-	switch {
-	case strings.HasPrefix(text, scaleCaptureHeading):
-		m.stats.chunks++
-	case scaleQueryTexts[text]:
-		if m.stats.queries == nil {
-			m.stats.queries = make(map[string]int64)
-		}
-		m.stats.queries[text]++
-	}
-}
-
-func (m *scaleMockEmbedder) snapshot() scaleEmbedStats {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	stats := m.stats
-	stats.queries = maps.Clone(stats.queries)
-	return stats
-}
-
-func (m *scaleMockEmbedder) Embed(ctx context.Context, texts []string) ([][]float32, error) {
-	m.recordCall(texts)
-	out := make([][]float32, len(texts))
-	for i, text := range texts {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		v := make([]float32, m.dims)
-		tokens := strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
-			return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' && r != '$'
-		})
-		for _, token := range tokens {
-			hash := uint32(2166136261)
-			var prev rune
-			for _, r := range token {
-				hash = (hash ^ uint32(r)) * 16777619
-				if isCJK(r) && isCJK(prev) {
-					bigram := uint32(prev)*16777619 ^ uint32(r)
-					v[bigram%uint32(m.dims)]++
-				}
-				prev = r
-			}
-			v[hash%uint32(m.dims)]++
-		}
-		if len(tokens) == 0 {
-			v[0] = 1
-		}
-		norm, err := vectorNorm(v)
-		if err != nil {
-			return nil, err
-		}
-		inverse := float32(1 / norm)
-		for k := range v {
-			v[k] *= inverse
-		}
-		out[i] = v
-	}
-	return out, nil
 }
 
 type scaleSource struct{ id, hash string }
@@ -263,10 +181,6 @@ func seedScaleGraph(ctx context.Context, tx *sql.Tx, s scaleFixtureSpec, evidenc
 }
 
 func checkScaleCounts(ctx context.Context, e *Engine, s scaleFixtureSpec) error {
-	table, err := vecTable(s.dims)
-	if err != nil {
-		return err
-	}
 	n := s.documents * s.sections
 	for _, check := range []struct {
 		from string
@@ -280,8 +194,7 @@ func checkScaleCounts(ctx context.Context, e *Engine, s scaleFixtureSpec) error 
 			AND d.content_hash=s.content_hash AND d.lifecycle_state='active'`, s.edges},
 		{`edges o JOIN edges n ON n.dataset_id=o.dataset_id AND n.id=o.superseded_by
 			AND n.seq>o.seq AND n.superseded_by IS NULL`, s.superseded()},
-		{"datasets WHERE conflict_dirty=0 AND conflict_updated_at<>''", 1}, {"datasets WHERE embed_backfill_state='ready'", 1},
-		{"chunks WHERE embed_space_id IS NOT NULL AND embed_content_hash=content_hash", n}, {table, n},
+		{"datasets WHERE conflict_dirty=0 AND conflict_updated_at<>''", 1},
 	} {
 		var count int
 		if err := e.store.Reader().QueryRowContext(ctx, "SELECT COUNT(*) FROM "+check.from).Scan(&count); err != nil {
@@ -298,22 +211,13 @@ func buildScaleFixture(ctx context.Context, path string, s scaleFixtureSpec) (er
 	if s.documents < 1 || s.sections < 1 || s.documents*s.sections < len(scaleTopics) || s.entities < 2 || s.edges < s.entities {
 		return fmt.Errorf("insufficient scale for corpus and graph: %+v", s)
 	}
-	if _, err := vecTable(s.dims); err != nil {
-		return err
-	}
-	mock := &scaleMockEmbedder{dims: s.dims}
-	e, err := Open(ctx, Config{DBPath: path, Embedder: mock})
+	e, err := Open(ctx, Config{DBPath: path})
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, e.Close()) }()
-	var space datasetSpace
 	err = e.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, "INSERT INTO datasets(id,name,created_at) VALUES(?,?,?)", scaleDataset, scaleDataset, scaleStamp); err != nil {
-			return err
-		}
-		var err error
-		space, err = ensureSpaceTx(ctx, tx, scaleDataset, mock.Info())
+		_, err := tx.ExecContext(ctx, "INSERT INTO datasets(id,name,created_at) VALUES(?,?,?)", scaleDataset, scaleDataset, scaleStamp)
 		return err
 	})
 	if err != nil {
@@ -341,21 +245,6 @@ func buildScaleFixture(ctx context.Context, path string, s scaleFixtureSpec) (er
 		}
 	}
 	if err := e.store.WithWriteTx(ctx, func(tx *sql.Tx) error { return seedScaleGraph(ctx, tx, s, evidence) }); err != nil {
-		return err
-	}
-	for batch := range slices.Chunk(chunks, 256) {
-		// Engine.embed calls Embed and validates the complete batch before taking the writer.
-		vectors, err := e.embed(ctx, batch, mock.Info())
-		if err != nil {
-			return err
-		}
-		if err := e.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
-			return writeEmbeddings(ctx, tx, batch, space.Info.ID, vectors)
-		}); err != nil {
-			return err
-		}
-	}
-	if err := e.BackfillDatasetEmbeddings(ctx, scaleDataset, 256); err != nil {
 		return err
 	}
 	return checkScaleCounts(ctx, e, s)
@@ -418,22 +307,16 @@ type scaleDB struct {
 	*Engine
 	path                 string
 	mode                 engine.SearchMode
-	mock                 *scaleMockEmbedder
 	close                func() error
 	openTime, healthTime time.Duration
 }
 
 // Cold means a new engine and connection pools over a closed database copy.
 // The OS file cache is shared. Neither copying nor fixture checks are timed.
-func openScaleDB(tb testing.TB, path string, mode engine.SearchMode, dims int) *scaleDB {
+func openScaleDB(tb testing.TB, path string, mode engine.SearchMode, _ int) *scaleDB {
 	tb.Helper()
 	db := &scaleDB{path: path, mode: mode}
 	cfg := Config{DBPath: path}
-	want := VectorModeFTSFallback
-	if mode == engine.SearchModeHybrid {
-		db.mock = &scaleMockEmbedder{dims: dims}
-		cfg.Embedder, want = db.mock, VectorModeHybrid
-	}
 	ctx := tb.Context()
 	start := time.Now()
 	e, err := Open(ctx, cfg)
@@ -443,8 +326,8 @@ func openScaleDB(tb testing.TB, path string, mode engine.SearchMode, dims int) *
 	}
 	status, err := e.Health(ctx)
 	db.healthTime = time.Since(start)
-	if err != nil || !status.OK || status.VectorMode != string(want) {
-		tb.Fatalf("Health for %s = %+v, want %s, error=%v, close=%v", mode, status, want, err, e.Close())
+	if err != nil || !status.OK {
+		tb.Fatalf("Health for %s = %+v, error=%v, close=%v", mode, status, err, e.Close())
 	}
 	db.Engine, db.close = e, sync.OnceValue(e.Close)
 	return db
@@ -590,12 +473,6 @@ func runScaleLoad(parent context.Context, db *scaleDB, perReader int, pin bool) 
 	ctx, cancel := context.WithCancelCause(parent)
 	defer cancel(nil)
 	load := scaleLoad{times: make([]time.Duration, scaleReaders*perReader)}
-	var before scaleEmbedStats
-	if db.mock != nil {
-		// Every distinct query in this workload must start cold.
-		db.queryVecCache.Clear()
-		before = db.mock.snapshot()
-	}
 
 	samplerStop := make(chan struct{})
 	var sampler sync.WaitGroup
@@ -680,34 +557,6 @@ func runScaleLoad(parent context.Context, db *scaleDB, perReader int, pin bool) 
 	if err := context.Cause(ctx); err != nil {
 		return load, err
 	}
-	if db.mock != nil {
-		after := db.mock.snapshot()
-		chunkDelta := after.chunks - before.chunks
-		if chunkDelta != int64(load.writes) {
-			return load, fmt.Errorf("hybrid workload made %d write chunk embedding calls, want %d", chunkDelta, load.writes)
-		}
-		distinctQueries := make(map[string]bool, len(scaleTopics))
-		for worker := range scaleReaders {
-			for i := range min(perReader, len(scaleTopics)) {
-				distinctQueries[scaleTopics[(i+worker*7)%len(scaleTopics)].query()] = true
-			}
-		}
-		var queryDelta int64
-		for query := range distinctQueries {
-			delta := after.queries[query] - before.queries[query]
-			if delta < 1 {
-				return load, fmt.Errorf("hybrid workload did not embed query %q", query)
-			}
-			queryDelta += delta
-		}
-		// Repeated reads can reuse a cached vector.
-		if queryDelta < int64(len(distinctQueries)) || queryDelta > int64(len(load.times)) {
-			return load, fmt.Errorf("hybrid workload made %d query embedding calls, want %d–%d", queryDelta, len(distinctQueries), len(load.times))
-		}
-		if total := after.total - before.total; total != chunkDelta+queryDelta {
-			return load, fmt.Errorf("hybrid workload made %d embedding calls outside the write chunks and issued queries", total-chunkDelta-queryDelta)
-		}
-	}
 	var err error
 	load.pre, err = scaleWALSize(db.path)
 	load.peak = max(load.peak, load.pre)
@@ -749,19 +598,6 @@ func TestNativeScaleFixtureSmoke(t *testing.T) {
 	db := openScaleDB(t, path, engine.SearchModeHybrid, spec.dims)
 	defer func() { must(t, db.close()) }()
 	must(t, checkScaleCounts(t.Context(), db.Engine, spec))
-	a, b := scaleTopics[0].query(), scaleTopics[1].query()
-	vectors, err := db.mock.Embed(t.Context(), []string{a, b, a})
-	must(t, err)
-	if !slices.Equal(vectors[0], vectors[2]) || slices.Equal(vectors[0], vectors[1]) {
-		t.Fatalf("feature hashing failed to distinguish the queries reproducibly")
-	}
-	for _, v := range vectors {
-		norm, err := vectorNorm(v)
-		must(t, err)
-		if len(v) != spec.dims || math.Abs(norm-1) > 1e-5 {
-			t.Fatalf("vector dims=%d norm=%g, want %d unit features", len(v), norm, spec.dims)
-		}
-	}
 	scaleSerial(t, db, 1)
 	load, err := runScaleLoad(t.Context(), db, 1, false)
 	must(t, err)
@@ -781,24 +617,19 @@ func scalePercentiles(times []time.Duration) scaleLatency {
 
 func scaleMS(d time.Duration) float64 { return float64(d) / float64(time.Millisecond) }
 
-var scaleStages = [...]string{"embed", "ftsCandidates", "knn", "aliasSeeds+graphSearch", "scoreCandidates", "endToEndSearch", "endToEndMinusSQL"}
+var scaleStages = [...]string{"ftsCandidates", "aliasSeeds+graphSearch", "scoreCandidates", "endToEndSearch", "endToEndMinusSQL"}
 
 func scaleStageBreakdown(t *testing.T, db *scaleDB) [len(scaleStages)]scaleLatency {
 	t.Helper()
 	ctx := t.Context()
 	filter := makeRecallScope(scaleScope, engine.SearchFilters{}, engine.SearchModeHybrid)
-	restriction := " AND chunk_id IN (SELECT chunks.id FROM chunks" + recallJoins + " WHERE " + filter.where + ")"
 	size := max(64, scaleLimit*4)
 	var samples [len(scaleStages)][]time.Duration
 	for i := range 3 * len(scaleTopics) {
 		query := scaleTopics[i%len(scaleTopics)].query()
 		compiled := CompileFTSQuery(query)
-		start := time.Now()
-		vectors, err := db.mock.Embed(ctx, []string{query})
-		samples[0] = append(samples[0], time.Since(start))
-		must(t, err)
 		var sqlTotal time.Duration
-		err = db.store.WithReadTx(ctx, func(tx *sql.Tx) error {
+		err := db.store.WithReadTx(ctx, func(tx *sql.Tx) error {
 			recordSQL := func(stage int, start time.Time) {
 				elapsed := time.Since(start)
 				samples[stage] = append(samples[stage], elapsed)
@@ -806,13 +637,7 @@ func scaleStageBreakdown(t *testing.T, db *scaleDB) [len(scaleStages)]scaleLaten
 			}
 			start := time.Now()
 			lexical, err := ftsCandidates(ctx, tx, compiled, filter, size, false)
-			recordSQL(1, start)
-			if err != nil {
-				return err
-			}
-			start = time.Now()
-			neighbors, err := knn(ctx, tx, scaleDataset, vectors[0], size, restriction, filter.args...)
-			recordSQL(2, start)
+			recordSQL(0, start)
 			if err != nil {
 				return err
 			}
@@ -823,29 +648,29 @@ func scaleStageBreakdown(t *testing.T, db *scaleDB) [len(scaleStages)]scaleLaten
 			}
 			var graph engine.GraphSearchContext
 			_, err = graphSearch(ctx, tx, scaleDataset, seeds, &graph, nil)
-			recordSQL(3, start)
+			recordSQL(1, start)
 			if err != nil {
 				return err
 			}
 			hits := make(map[[2]string]searchCandidate)
 			start = time.Now()
-			err = scoreCandidates(ctx, tx, scaleDataset, lexical, neighbors, len(lexical), true, hits)
-			recordSQL(4, start)
+			err = scoreCandidates(ctx, tx, scaleDataset, lexical, len(lexical), hits)
+			recordSQL(2, start)
 			if err != nil {
 				return err
 			}
-			if len(lexical) == 0 || len(neighbors) == 0 || len(graph.Entities) == 0 || len(graph.Facts) == 0 || len(hits) == 0 {
-				return fmt.Errorf("empty retrieval stage for %q: fts=%d knn=%d entities=%d facts=%d scored=%d",
-					query, len(lexical), len(neighbors), len(graph.Entities), len(graph.Facts), len(hits))
+			if len(lexical) == 0 || len(graph.Entities) == 0 || len(graph.Facts) == 0 || len(hits) == 0 {
+				return fmt.Errorf("empty retrieval stage for %q: fts=%d entities=%d facts=%d scored=%d",
+					query, len(lexical), len(graph.Entities), len(graph.Facts), len(hits))
 			}
 			return nil
 		})
 		must(t, err)
 		elapsed, err := db.searchSample(ctx, i)
 		must(t, err)
-		samples[5] = append(samples[5], elapsed)
+		samples[3] = append(samples[3], elapsed)
 		// Pair the two runs before taking percentiles. The warm repeat can be faster.
-		samples[6] = append(samples[6], elapsed-sqlTotal)
+		samples[4] = append(samples[4], elapsed-sqlTotal)
 	}
 	var result [len(scaleStages)]scaleLatency
 	for i, times := range samples {

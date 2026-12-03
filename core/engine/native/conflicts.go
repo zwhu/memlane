@@ -537,5 +537,5 @@ func applySupersessions(ctx context.Context, tx *sql.Tx, ds string, proposals []
 			supersededIDs = append(supersededIDs, old)
 		}
 	}
-	return revokeGraphVectorsTx(ctx, tx, ds, GraphVectorTargetEdge, supersededIDs)
+	return revokeGraphLexicalTx(ctx, tx, ds, GraphLexicalTargetEdge, supersededIDs)
 }

@@ -1,13 +1,11 @@
 package native
 
 import (
-	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -19,29 +17,6 @@ import (
 	"github.com/zwhu/memlane/core/engine"
 )
 
-type testEmbedder struct {
-	info EmbeddingSpaceInfo
-	call func([]string) ([][]float32, error)
-}
-
-func (e *testEmbedder) Info() EmbeddingSpaceInfo { return e.info }
-func (e *testEmbedder) Embed(_ context.Context, text []string) ([][]float32, error) {
-	if e.call != nil {
-		return e.call(text)
-	}
-	result := make([][]float32, len(text))
-	for i, value := range text {
-		result[i] = make([]float32, e.info.Dims)
-		result[i][0] = 1
-		if strings.Contains(value, "vector tail") {
-			result[i][1] = 10
-		}
-	}
-	return result, nil
-}
-func embedded(model string, dims int) *testEmbedder {
-	return &testEmbedder{info: EmbeddingSpaceInfo{Model: model, Provider: "test", Dims: dims, Egress: EmbeddingEgressLocal}}
-}
 func must(t *testing.T, err error) {
 	t.Helper()
 	if err != nil {
@@ -54,9 +29,9 @@ func expectError(t *testing.T, err, want error) {
 		t.Fatalf("error=%v, want %v", err, want)
 	}
 }
-func openTest(t *testing.T, embedder Embedder) *Engine {
+func openTest(t *testing.T, _ any) *Engine {
 	t.Helper()
-	e, err := Open(t.Context(), Config{StorePath: t.TempDir(), Location: time.UTC, Embedder: embedder})
+	e, err := Open(t.Context(), Config{StorePath: t.TempDir(), Location: time.UTC})
 	must(t, err)
 	t.Cleanup(func() { must(t, e.Close()) })
 	return e
@@ -124,19 +99,6 @@ func rawFTSIDs(t *testing.T, e *Engine, query string) []int64 {
 	return ids
 }
 
-func nearest(t *testing.T, e *Engine, ds string, dims int) []int64 {
-	t.Helper()
-	var ids []int64
-	read(t, e, func(tx *sql.Tx) error {
-		v := make([]float32, dims)
-		v[0] = 1
-		var err error
-		ids, err = knn(t.Context(), tx, ds, v, 20, "")
-		return err
-	})
-	return ids
-}
-
 func TestStoreWALPermissionsAndClosed(t *testing.T) {
 	e := openTest(t, nil)
 	path := filepath.Join(e.path, NativeDBFilename)
@@ -175,7 +137,7 @@ func TestStoreWALPermissionsAndClosed(t *testing.T) {
 	}
 	h, err := e.Health(t.Context())
 	must(t, err)
-	if !h.OK || h.Mode != "setup_ready" || h.VectorMode != "fts_fallback" || !h.Capabilities.FileSync || !h.Capabilities.ModelHandoff || !h.Capabilities.ToolGraph || h.Capabilities.CodeSearch || !h.Capabilities.HybridRecall || !h.Capabilities.SessionContext || h.Capabilities.LanguageEgress ||
+	if !h.OK || h.Mode != "setup_ready" || h.VectorMode != "" || !h.Capabilities.FileSync || !h.Capabilities.ModelHandoff || !h.Capabilities.ToolGraph || h.Capabilities.CodeSearch || !h.Capabilities.HybridRecall || !h.Capabilities.SessionContext || h.Capabilities.LanguageEgress ||
 		!slices.Equal(h.Capabilities.SearchModes, []string{"chunks", "hybrid", "graph"}) {
 		t.Fatalf("health: %+v", h)
 	}
@@ -202,18 +164,15 @@ func TestStoreWALPermissionsAndClosed(t *testing.T) {
 	}
 }
 
-func TestChunkRepoRevokesOldFTSAndAllVectors(t *testing.T) {
-	e := openTest(t, embedded("a", 4))
+func TestChunkRepoRevokesOldFTS(t *testing.T) {
+	e := openTest(t, nil)
 	original := ingestDoc(t, e, "a", "originaltoken", nil)
 	ingestDoc(t, e, "b", "otherdataset", nil)
 	ids := lexicalIDs(t, e, "a", "originaltoken")
-	if len(ids) != 1 || !slices.Equal(ids, nearest(t, e, "a", 4)) {
+	if len(ids) != 1 {
 		t.Fatal(ids)
 	}
 	id := ids[0]
-	if other := nearest(t, e, "b", 4); len(other) != 1 || other[0] == id {
-		t.Fatal(other)
-	}
 	for _, statement := range []string{"DELETE FROM datasets WHERE id='a'", "DELETE FROM documents WHERE dataset_id='a'"} {
 		err := e.store.WithWriteTx(t.Context(), func(tx *sql.Tx) error { _, err := tx.Exec(statement); return err })
 		if err == nil || !strings.Contains(err.Error(), "FOREIGN KEY") {
@@ -221,15 +180,9 @@ func TestChunkRepoRevokesOldFTSAndAllVectors(t *testing.T) {
 		}
 	}
 	write(t, e, func(tx *sql.Tx) error {
-		if _, err := ensureVecTable(t.Context(), tx, 8); err != nil {
-			return err
-		}
-		if _, err := tx.Exec("INSERT INTO chunks_vec_8(chunk_id,dataset_id,kind,embedding) VALUES(?,?,?,?)", id, "a", "direct", vectorBytes([]float32{1, 0, 0, 0, 0, 0, 0, 0})); err != nil {
-			return err
-		}
 		return e.chunks.UpdateTx(t.Context(), tx, ChunkRecord{ID: id, DatasetID: "a", DocumentID: original.DocumentID, Kind: ChunkKindDirect, Text: "newtoken"})
 	})
-	if len(rawFTSIDs(t, e, "originaltoken")) != 0 || len(nearest(t, e, "a", 4)) != 0 || len(nearest(t, e, "a", 8)) != 0 || !slices.Equal(lexicalIDs(t, e, "a", "newtoken"), ids) {
+	if len(rawFTSIDs(t, e, "originaltoken")) != 0 || !slices.Equal(lexicalIDs(t, e, "a", "newtoken"), ids) {
 		t.Fatal("update left stale index")
 	}
 	write(t, e, func(tx *sql.Tx) error { return e.chunks.DeleteByIDsTx(t.Context(), tx, "b", ids) })
@@ -243,74 +196,6 @@ func TestChunkRepoRevokesOldFTSAndAllVectors(t *testing.T) {
 	pieces := SplitChunks("# One\ntext\n## Two\n```md\n# Not a heading\n```\n")
 	if len(pieces) != 2 || pieces[1].HeadingPath != "One > Two" || pieces[1].ChunkIndex != 1 || !strings.Contains(pieces[1].Text, "# Not a heading") {
 		t.Fatal(pieces)
-	}
-}
-
-func TestEmbeddingSpaceSwitchAndRecall(t *testing.T) {
-	embed := embedded("a", 4)
-	e := openTest(t, embed)
-	scope := engine.Scope{DatasetID: "ds", UserID: "owner"}
-	qa := capture(t, e, "ds", "owner", "s", engine.IngestKindCaptureQA, map[string]any{"question": "ML023", "answer": "searchtoken"})
-	ingestDoc(t, e, "ds", "vector tail", nil)
-	ingestDoc(t, e, "other", "searchtoken", nil)
-	scopes := []engine.Scope{scope}
-	result := search(t, e, engine.SearchModeChunks, "searchtoken", scopes, engine.SearchFilters{})
-	if len(result.Hits) != 2 {
-		t.Fatalf("hybrid: %+v", result)
-	}
-	top, tail := result.Hits[0], result.Hits[1]
-	if top.DocumentID != RawQADocPrefix+qa.EntryID || top.Score >= tail.Score || tail.Score >= 1 || math.IsNaN(top.Score) || math.IsNaN(tail.Score) ||
-		top.Metadata["session_id"] != "s" || top.Metadata["source_session_id"] != "s" || top.Score != 1/(1+60*top.Metadata["native_rrf"].(float64)) {
-		t.Fatalf("hybrid scores: %+v", result)
-	}
-	item, err := e.GetItem(t.Context(), scope, top.DocumentID)
-	must(t, err)
-	if item.Kind != "raw_doc" || !strings.Contains(item.Content, "ML023") {
-		t.Fatal(item)
-	}
-	for _, step := range []struct {
-		model string
-		dims  int
-	}{{"b", 4}, {"c", 8}} {
-		previousDims := embed.info.Dims
-		embed.info = embedded(step.model, step.dims).info
-		// Stage the space directly so this test controls the manual batch boundaries.
-		write(t, e, func(tx *sql.Tx) error {
-			_, err := ensureSpaceTx(t.Context(), tx, "ds", embed.Info())
-			return err
-		})
-		if len(nearest(t, e, "ds", previousDims)) != 0 || len(nearest(t, e, "other", 4)) != 1 {
-			t.Fatal("stale partition or sibling loss")
-		}
-		fts := search(t, e, engine.SearchModeChunks, "searchtoken", scopes, engine.SearchFilters{})
-		if len(fts.Hits) != 1 || fts.Hits[0].Metadata["native_rrf"] != 1.0/61 {
-			t.Fatalf("building used vectors: %+v", fts)
-		}
-		calls := 0
-		embed.call = func(_ []string) ([][]float32, error) {
-			calls++
-			if calls == 2 {
-				var active, building sql.NullString
-				var status string
-				must(t, e.store.Reader().QueryRow("SELECT embed_active_space_id,embed_building_space_id,embed_backfill_state FROM datasets WHERE id='ds'").Scan(&active, &building, &status))
-				if active.Valid || !building.Valid || status != "building" {
-					t.Fatalf("promoted before full coverage: %v %v %s", active, building, status)
-				}
-			}
-			v := make([]float32, step.dims)
-			v[0] = 1
-			return [][]float32{v}, nil
-		}
-		must(t, e.BackfillDatasetEmbeddings(t.Context(), "ds", 1))
-		embed.call = nil
-		if calls != 3 || len(nearest(t, e, "ds", step.dims)) != 3 {
-			t.Fatalf("backfill batches: %d", calls)
-		}
-		health, err := e.Health(t.Context())
-		must(t, err)
-		if health.VectorMode != "vec_hybrid" {
-			t.Fatal(health)
-		}
 	}
 }
 
@@ -514,7 +399,7 @@ func TestCatalogProfileActivityAndSessions(t *testing.T) {
 }
 
 func TestSessionEraseDocumentDeleteAndPurge(t *testing.T) {
-	e := openTest(t, embedded("a", 4))
+	e := openTest(t, nil)
 	ctx := t.Context()
 	scope := engine.Scope{DatasetID: "ds"}
 	qa := capture(t, e, "ds", "u", "s", engine.IngestKindCaptureQA, map[string]any{"question": "erasethis"})
@@ -523,7 +408,7 @@ func TestSessionEraseDocumentDeleteAndPurge(t *testing.T) {
 	doomed := ingestDoc(t, e, "ds", "doomedtext", nil)
 	others := ingestDoc(t, e, "neighbor", "unrelated", nil)
 	rawIDs := lexicalIDs(t, e, "ds", "erasethis")
-	doomedID := lexicalIDs(t, e, "ds", "doomedtext")[0]
+	_ = lexicalIDs(t, e, "ds", "doomedtext")[0]
 	err := e.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
 		_, err := tx.Exec("DELETE FROM raw_entries WHERE id=?", qa.EntryID)
 		return err
@@ -555,20 +440,19 @@ func TestSessionEraseDocumentDeleteAndPurge(t *testing.T) {
 	}
 	execSQL(t, e, `INSERT INTO extract_attempts(attempt_id,dataset_id,mode,input_digest,claimed_ids_json,phase,started_at) VALUES('attempt','ds','sessions','d',?,'engine_started',?)`, jsonList([]string{qa.EntryID}), nowText())
 	expectError(t, e.DeleteSessionCache(ctx, scope, "s"), engine.ErrConflict)
-	if !slices.Equal(lexicalIDs(t, e, "ds", "erasethis"), rawIDs) || !slices.Contains(nearest(t, e, "ds", 4), rawIDs[0]) {
+	if !slices.Equal(lexicalIDs(t, e, "ds", "erasethis"), rawIDs) {
 		t.Fatal("conflict partially removed session")
 	}
 	execSQL(t, e, "UPDATE extract_attempts SET phase='committed' WHERE attempt_id='attempt'")
 	must(t, e.DeleteSessionCache(ctx, scope, "s"))
-	remainingVectors := nearest(t, e, "ds", 4)
 	memIDs := lexicalIDs(t, e, "ds", "preservememory")
-	if slices.ContainsFunc(rawIDs, func(id int64) bool { return slices.Contains(remainingVectors, id) }) || len(rawFTSIDs(t, e, "erasethis")) != 0 || len(memIDs) != 1 || !slices.Contains(remainingVectors, memIDs[0]) {
+	if len(rawFTSIDs(t, e, "erasethis")) != 0 || len(memIDs) != 1 {
 		t.Fatal("session erase left stale hits or removed memory")
 	}
 	execSQL(t, e, `UPDATE edges SET superseded_by=(SELECT id FROM edges WHERE rel='links') WHERE rel='manages'`)
 	execSQL(t, e, `UPDATE documents SET superseded_by_doc=? WHERE id=?`, mem.DocumentID, doomed.DocumentID)
 	must(t, e.DeleteItem(ctx, scope, doomed.DocumentID))
-	if slices.Contains(nearest(t, e, "ds", 4), doomedID) || len(rawFTSIDs(t, e, "doomedtext")) != 0 {
+	if len(rawFTSIDs(t, e, "doomedtext")) != 0 {
 		t.Fatal("delete left stale hits")
 	}
 	var lifecycle, revoked string
@@ -595,8 +479,8 @@ func TestSessionEraseDocumentDeleteAndPurge(t *testing.T) {
 		t.Fatal(snapshot)
 	}
 	must(t, e.PurgeDataset(ctx, "ds"))
-	if len(nearest(t, e, "ds", 4)) != 0 || len(rawFTSIDs(t, e, "preservememory")) != 0 || len(nearest(t, e, "neighbor", 4)) != 1 {
-		t.Fatal("purge left stale or removed sibling vectors")
+	if len(rawFTSIDs(t, e, "preservememory")) != 0 {
+		t.Fatal("purge left stale hits")
 	}
 	_, err = e.GetItem(ctx, scope, mem.DocumentID)
 	expectError(t, err, engine.ErrDatasetNotProvisioned)
@@ -683,23 +567,6 @@ func TestGraphPayloadClosureUnderTruncation(t *testing.T) {
 	}
 }
 
-func TestMultiScopeFilteredVectorCandidates(t *testing.T) {
-	e := openTest(t, embedded("a", 4))
-	excluded := ingestDoc(t, e, "one", "target", map[string]any{"node_set": []string{"other"}})
-	included := ingestDoc(t, e, "one", "vector tail", map[string]any{"node_set": []string{"selected"}})
-	lexical := ingestDoc(t, e, "two", "target", map[string]any{"node_set": []string{"selected"}})
-	ingestDoc(t, e, "unauthorized", "target", map[string]any{"node_set": []string{"selected"}})
-	scopes := []engine.Scope{{DatasetID: "one"}, {DatasetID: "two"}, {DatasetID: "one"}}
-	result := search(t, e, engine.SearchModeChunks, "target", scopes, engine.SearchFilters{NodeSets: []string{"selected"}})
-	if len(result.Hits) != 2 || result.Hits[0].DocumentID != lexical.DocumentID || result.Hits[1].DocumentID != included.DocumentID || result.Hits[1].DocumentID == excluded.DocumentID {
-		t.Fatalf("scoped hybrid filtering: %+v", result)
-	}
-	result = search(t, e, engine.SearchModeChunks, "target", scopes, engine.SearchFilters{NodeSets: []string{"selected"}, Limit: 1})
-	if len(result.Hits) != 1 || result.Hits[0].DocumentID != lexical.DocumentID {
-		t.Fatal(result)
-	}
-}
-
 func TestCompileFTSQueryAvoidsUnigramFanoutAndFallsBack(t *testing.T) {
 	const query = "inbox_worker.go 提炼失败重试 redelivery"
 	compiled := CompileFTSQuery(query)
@@ -725,63 +592,6 @@ func TestCompileFTSQueryAvoidsUnigramFanoutAndFallsBack(t *testing.T) {
 	if len(result.Hits) != 1 || result.Hits[0].DocumentID != doc.DocumentID {
 		t.Fatalf("unigram fallback: %+v", result.Hits)
 	}
-}
-
-func TestKNNCandidatesOversampleAndExactFallback(t *testing.T) {
-	t.Run("unfiltered with and without stale vector", func(t *testing.T) {
-		e := openTest(t, embedded("a", 4))
-		scope := engine.Scope{DatasetID: "ds"}
-		closest := ingestDoc(t, e, scope.DatasetID, "closest", nil)
-		next := ingestDoc(t, e, scope.DatasetID, "vector tail", nil)
-		filter := makeRecallScope(scope, engine.SearchFilters{}, engine.SearchModeChunks)
-		checkNearest := func(want string) {
-			t.Helper()
-			read(t, e, func(tx *sql.Tx) error {
-				ids, err := knnCandidates(t.Context(), tx, scope, []float32{1, 0, 0, 0}, 1, filter)
-				if err != nil {
-					return err
-				}
-				if len(ids) != 1 {
-					t.Fatalf("expected one neighbor, got %v", ids)
-				}
-				var doc string
-				if err := tx.QueryRowContext(t.Context(), "SELECT document_id FROM chunks WHERE id=?", ids[0]).Scan(&doc); err != nil {
-					return err
-				}
-				if doc != want {
-					t.Fatalf("nearest document = %s, want %s", doc, want)
-				}
-				return nil
-			})
-		}
-		checkNearest(closest.DocumentID)
-		// Bypass the normal atomic vector revocation to simulate stale storage.
-		execSQL(t, e, "UPDATE documents SET lifecycle_state='deleted' WHERE id=?", closest.DocumentID)
-		checkNearest(next.DocumentID)
-	})
-
-	t.Run("selective node sets beyond the oversampling window", func(t *testing.T) {
-		e := openTest(t, embedded("a", 4))
-		scope := engine.Scope{DatasetID: "ds"}
-		other := map[string]any{"node_set": []string{"other"}}
-		for i := range 257 {
-			ingestDoc(t, e, scope.DatasetID, fmt.Sprintf("distractor %d", i), other)
-		}
-		target := map[string]any{"node_set": []string{"target"}}
-		first := ingestDoc(t, e, scope.DatasetID, "vector tail first", target)
-		second := ingestDoc(t, e, scope.DatasetID, "vector tail second", target)
-		result := search(t, e, engine.SearchModeChunks, "needle", []engine.Scope{scope}, engine.SearchFilters{NodeSets: []string{"target"}})
-		if len(result.Hits) != 2 {
-			t.Fatalf("exact fallback returned %d hits, want 2", len(result.Hits))
-		}
-		got := []string{result.Hits[0].DocumentID, result.Hits[1].DocumentID}
-		want := []string{first.DocumentID, second.DocumentID}
-		slices.Sort(got)
-		slices.Sort(want)
-		if !slices.Equal(got, want) {
-			t.Fatalf("exact fallback returned %v, want %v", got, want)
-		}
-	})
 }
 
 func TestEdgeIndexesAndGraphPreservedOnV2Reopen(t *testing.T) {

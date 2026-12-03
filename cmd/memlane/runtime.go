@@ -1,32 +1,27 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/zwhu/memlane/core/hooks"
 	"github.com/zwhu/memlane/internal/bootstrap"
 )
 
-type runtimeEmbeddingConfig struct {
-	Provider     string `json:"provider,omitempty"`
-	BaseURL      string `json:"base_url,omitempty"`
-	Model        string `json:"model,omitempty"`
-	APIKeyFile   string `json:"api_key_file,omitempty"`
-	Dims         int    `json:"dims,omitempty"`
-	MRLSupported bool   `json:"mrl_supported,omitempty"`
-	TimeoutMS    int    `json:"timeout_ms,omitempty"`
-}
+var deprecatedEmbeddingWarnOnce sync.Once
 
 type runtimeConfig struct {
-	Engine              string                  `json:"engine,omitempty"`
-	Embedding           *runtimeEmbeddingConfig `json:"embedding,omitempty"`
+	Engine              string            `json:"engine,omitempty"`
+	Embedding           json.RawMessage   `json:"embedding,omitempty"`
 	ExplicitStore       string                  `json:"-"`
 	ExplicitGateway     string                  `json:"-"`
 	Path                string                  `json:"-"`
@@ -92,8 +87,10 @@ func readRuntimeWithOptions(path string, allowCWD bool) (runtimeConfig, error) {
 	cfg.Engine = strings.TrimSpace(cfg.Engine)
 	cfg.ExplicitStore = strings.TrimSpace(cfg.StoreRoot)
 	cfg.ExplicitGateway = strings.TrimSpace(firstNonempty(cfg.GatewayURL, cfg.ControlURL, cfg.Control.URL))
-	if cfg.Embedding != nil {
-		cfg.Embedding.APIKeyFile = cfg.localPath(cfg.Embedding.APIKeyFile)
+	if trimmed := bytes.TrimSpace(cfg.Embedding); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+		deprecatedEmbeddingWarnOnce.Do(func() {
+			log.Printf(`runtime config: "embedding" config is deprecated and ignored`)
+		})
 	}
 	cfg.StoreRoot = cfg.localPath(cfg.ExplicitStore)
 	cfg.OfficialData = cfg.localPath(strings.TrimSpace(cfg.OfficialData))

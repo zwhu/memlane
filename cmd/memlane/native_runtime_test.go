@@ -91,8 +91,8 @@ func TestResolveNativeRuntime(t *testing.T) {
 	})
 	cfg, err := readRuntime(path)
 	require(t, err)
-	if cfg.Embedding.APIKeyFile != filepath.Join(filepath.Dir(config), "embedding.token") {
-		t.Fatalf("embedding key path = %q", cfg.Embedding.APIKeyFile)
+	if len(cfg.Embedding) == 0 {
+		t.Fatalf("expected legacy embedding raw JSON to be preserved for deprecation logging")
 	}
 	got, err := resolveRuntime(cfg)
 	require(t, err)
@@ -646,26 +646,28 @@ func TestNativeDaemonRejectsCogneeStoreHardLink(t *testing.T) {
 	}
 }
 
-func TestNativeEmbeddingPrivateKey(t *testing.T) {
+func TestDaemonIgnoresLegacyEmbeddingConfigGracefully(t *testing.T) {
 	dir := t.TempDir()
-	key := filepath.Join(dir, "key")
-	link := filepath.Join(dir, "link")
-	require(t, os.WriteFile(key, []byte("test-embedding-key\n"), 0o600))
-	require(t, os.Symlink(key, link))
-	cfg := &runtimeEmbeddingConfig{BaseURL: "http://127.0.0.1:11434/v1", Model: "test", APIKeyFile: key}
-	embedding, err := nativeEmbedding(cfg)
+	root := filepath.Join(dir, "native-store")
+	config := filepath.Join(dir, "runtime.json")
+	path := writeNativeRuntime(t, config, map[string]any{
+		"engine":        "native",
+		"store_root":    root,
+		"official_data": root,
+		"gateway_url":   "http://127.0.0.1:18790",
+		"embedding": map[string]any{
+			"provider":     "openai",
+			"base_url":     "http://127.0.0.1:11434/v1",
+			"model":        "text-embedding-3-small",
+			"api_key_file": "/nonexistent/legacy-embedding.token",
+		},
+	})
+	cfg, err := readRuntime(path)
 	require(t, err)
-	if embedding.APIKeyFile != key {
-		t.Fatalf("embedding key path = %q", embedding.APIKeyFile)
-	}
-	cfg.APIKeyFile = link
-	if _, err := nativeEmbedding(cfg); err == nil {
-		t.Fatal("startup accepted symlinked embedding key")
-	}
-	cfg.APIKeyFile = key
-	require(t, os.Chmod(key, 0o644))
-	if _, err := nativeEmbedding(cfg); err == nil {
-		t.Fatal("startup accepted world-readable embedding key")
+	got, err := resolveRuntime(cfg)
+	require(t, err)
+	if got.Engine != "native" {
+		t.Fatalf("resolved engine = %q, want native", got.Engine)
 	}
 }
 

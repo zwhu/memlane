@@ -19,62 +19,33 @@ func putRecallGraph(t *testing.T, e *Engine, ds string, doc engine.IngestResult,
 	})
 }
 
-func TestGraphCJKFallbackYieldsToSemanticAndDocumentSeeds(t *testing.T) {
+func TestGraphCJKFallbackYieldsToDocumentSeeds(t *testing.T) {
 	const query = "前端包工具"
-	for _, path := range []string{"vector", "lexical-document"} {
-		t.Run(path, func(t *testing.T) {
-			const ds = "project"
-			var embed Embedder
-			if path == "vector" {
-				embed = graphTestEmbedder("cjk-fallback", 4, func(text string) int {
-					if text == query || text == graphTestFact {
-						return 0
-					}
-					return 1
-				})
-			}
-			e := openTest(t, embed)
-			scope := engine.Scope{DatasetID: ds}
-			distracting := ingestDoc(t, e, ds, "Unrelated notes", nil)
-			var entities []EntityInput
-			var edges []EdgeInput
-			for i, form := range []string{"当前", "桌面端", "包装", "工程", "具体", "前任", "终端", "皮包", "员工", "家具", "前沿", "末端"} {
-				entities = append(entities, EntityInput{Name: form}, EntityInput{Name: fmt.Sprintf("Bystander%d", i)})
-				edges = append(edges, EdgeInput{Source: 2 * i, Target: 2*i + 1, Relationship: "mentions", FactText: form + " 情况"})
-			}
-			putRecallGraph(t, e, ds, distracting, entities, edges)
-			compiled := CompileFTSQuery(query)
-			assertGraphFTSCount(t, e, compiled.Match, 0)
-			assertGraphFTSCount(t, e, compiled.FallbackMatch, 24)
-			fallback := search(t, e, engine.SearchModeGraph, query, []engine.Scope{scope}, engine.SearchFilters{})
-			if len(fallback.GraphContext.Entities) == 0 || len(fallback.GraphContext.Facts) == 0 {
-				t.Fatalf("all earlier seed sources were empty but CJK fallback did not run: %+v", fallback.GraphContext)
-			}
+	const ds = "project"
+	e := openTest(t, nil)
+	scope := engine.Scope{DatasetID: ds}
+	distracting := ingestDoc(t, e, ds, "Unrelated notes", nil)
+	var entities []EntityInput
+	var edges []EdgeInput
+	for i, form := range []string{"当前", "桌面端", "包装", "工程", "具体", "前任", "终端", "皮包", "员工", "家具", "前沿", "末端"} {
+		entities = append(entities, EntityInput{Name: form}, EntityInput{Name: fmt.Sprintf("Bystander%d", i)})
+		edges = append(edges, EdgeInput{Source: 2 * i, Target: 2*i + 1, Relationship: "mentions", FactText: form + " 情况"})
+	}
+	putRecallGraph(t, e, ds, distracting, entities, edges)
+	compiled := CompileFTSQuery(query)
+	assertGraphFTSCount(t, e, compiled.Match, 0)
+	assertGraphFTSCount(t, e, compiled.FallbackMatch, 24)
+	fallback := search(t, e, engine.SearchModeGraph, query, []engine.Scope{scope}, engine.SearchFilters{})
+	if len(fallback.GraphContext.Entities) == 0 || len(fallback.GraphContext.Facts) == 0 {
+		t.Fatalf("all earlier seed sources were empty but CJK fallback did not run: %+v", fallback.GraphContext)
+	}
 
-			body := "Project package notes"
-			modes := graphSearchModes
-			if path == "lexical-document" {
-				body = query + "选型记录"
-				modes = []engine.SearchMode{engine.SearchModeHybrid}
-			}
-			target := ingestDoc(t, e, ds, body, nil)
-			seedGraphTestFact(t, e, ds, target)
-			if embed != nil {
-				// Keep distractor graph provenance while excluding direct chunk KNN hits.
-				write(t, e, func(tx *sql.Tx) error {
-					_, err := e.chunks.DeleteByDocumentTx(t.Context(), tx, ds, distracting.DocumentID)
-					return err
-				})
-				must(t, e.BackfillDatasetEmbeddings(t.Context(), ds, 64))
-			}
-			for _, mode := range modes {
-				out := search(t, e, mode, query, []engine.Scope{scope}, engine.SearchFilters{})
-				assertGraphTestRecall(t, out, target.DocumentID, "pnpm")
-				if len(out.Hits) != 1 || len(out.GraphContext.Facts) != 1 {
-					t.Fatalf("%s leaked CJK fallback matches: hits=%+v graph=%+v", mode, out.Hits, out.GraphContext)
-				}
-			}
-		})
+	target := ingestDoc(t, e, ds, query+"选型记录", nil)
+	seedGraphTestFact(t, e, ds, target)
+	out := search(t, e, engine.SearchModeHybrid, query, []engine.Scope{scope}, engine.SearchFilters{})
+	assertGraphTestRecall(t, out, target.DocumentID, "pnpm")
+	if len(out.Hits) != 1 || len(out.GraphContext.Facts) != 1 {
+		t.Fatalf("hybrid leaked CJK fallback matches: hits=%+v graph=%+v", out.Hits, out.GraphContext)
 	}
 }
 
@@ -106,92 +77,56 @@ func TestGraphPreferredEdgeAfterFullAliasSeeds(t *testing.T) {
 	const preferred = keyword + " identifies the original deployment plan with extra context"
 	scope := engine.Scope{DatasetID: ds}
 	filters := engine.SearchFilters{NodeSets: []string{"B"}}
-	for _, backend := range []string{"graph_fts", "graph_vec"} {
-		t.Run(backend, func(t *testing.T) {
-			query := keyword
-			var embed Embedder
-			if backend == "graph_vec" {
-				query = "semanticword"
-				vectors := embedded("preferred-edge", 4)
-				vectors.call = func(texts []string) ([][]float32, error) {
-					result := make([][]float32, len(texts))
-					for i, text := range texts {
-						switch {
-						case text == query || strings.HasPrefix(text, keyword+" "+keyword):
-							result[i] = []float32{1, 0, 0, 0}
-						case text == preferred:
-							result[i] = []float32{0.8, 0.6, 0, 0}
-						default:
-							result[i] = []float32{0, 0, 1, 0}
-						}
-					}
-					return result, nil
-				}
-				embed = vectors
-			}
-			e := openTest(t, embed)
-			eligible := ingestDoc(t, e, ds, "Eligible source", map[string]any{"node_set": []string{"B"}})
-			rejected := ingestDoc(t, e, ds, "Excluded source", map[string]any{"node_set": []string{"A"}})
-			var entities []EntityInput
-			for i := range 10 {
-				entities = append(entities, EntityInput{
-					Name: fmt.Sprintf("Named%d", i), Aliases: []string{query},
-					Summary: "Reference for the names used throughout the deployment and operations notes",
-				})
-			}
-			putRecallGraph(t, e, ds, eligible, entities,
-				[]EdgeInput{{Source: 0, Target: 1, Relationship: "uses", FactText: preferred}})
-			var distractors, neighbors []EdgeInput
-			for i := range 24 {
-				distractors = append(distractors, EdgeInput{Source: 0, Target: 1, Relationship: "uses",
-					FactText: fmt.Sprintf("%s %s %s %d", keyword, keyword, keyword, i)})
-				// Newer neighbors fill the per-seed expansion limit without a preferred match.
-				neighbors = append(neighbors, EdgeInput{Source: 0, Target: 1, Relationship: "uses",
-					FactText: fmt.Sprintf("Ordinary neighbor %d", i)})
-			}
-			putRecallGraph(t, e, ds, rejected, entities[:2], distractors)
-			putRecallGraph(t, e, ds, eligible, entities[:2], neighbors)
-
-			compiled := CompileFTSQuery(query)
-			read(t, e, func(tx *sql.Tx) error {
-				filter := makeRecallScope(scope, filters, engine.SearchModeGraph)
-				seeds, err := scopedAliasSeeds(t.Context(), tx, ds, query, compiled, true, &filter)
-				must(t, err)
-				if len(seeds) != 10 {
-					t.Fatalf("alias search returned %d seeds, want 10", len(seeds))
-				}
-				return nil
-			})
-			if embed == nil {
-				var fact string
-				must(t, e.store.Reader().QueryRowContext(t.Context(), `SELECT graph_vectors.text
- FROM graph_fts JOIN graph_vectors ON graph_fts.rowid=graph_vectors.id WHERE graph_fts MATCH ?
- ORDER BY bm25(graph_fts,8,1),graph_fts.rowid LIMIT 1 OFFSET 24`, compiled.Match).Scan(&fact))
-				if fact != preferred {
-					t.Fatalf("graph FTS candidate 25 = %q, want %q", fact, preferred)
-				}
-			} else {
-				// Only the aliases match lexically, so the preferred fact must come from KNN.
-				assertGraphFTSCount(t, e, compiled.Match, 10)
-				must(t, e.BackfillDatasetEmbeddings(t.Context(), ds, 64))
-			}
-			out := search(t, e, engine.SearchModeGraph, query, []engine.Scope{scope}, filters)
-			if !slices.Contains(out.GraphContext.Facts, engine.GraphSearchFact{DatasetID: ds, Text: preferred}) {
-				t.Fatalf("preferred fact missing after 24 rejected candidates: %+v", out.GraphContext.Facts)
-			}
+	query := keyword
+	e := openTest(t, nil)
+	eligible := ingestDoc(t, e, ds, "Eligible source", map[string]any{"node_set": []string{"B"}})
+	rejected := ingestDoc(t, e, ds, "Excluded source", map[string]any{"node_set": []string{"A"}})
+	var entities []EntityInput
+	for i := range 10 {
+		entities = append(entities, EntityInput{
+			Name: fmt.Sprintf("Named%d", i), Aliases: []string{query},
+			Summary: "Reference for the names used throughout the deployment and operations notes",
 		})
+	}
+	putRecallGraph(t, e, ds, eligible, entities,
+		[]EdgeInput{{Source: 0, Target: 1, Relationship: "uses", FactText: preferred}})
+	var distractors, neighbors []EdgeInput
+	for i := range 24 {
+		distractors = append(distractors, EdgeInput{Source: 0, Target: 1, Relationship: "uses",
+			FactText: fmt.Sprintf("%s %s %s %d", keyword, keyword, keyword, i)})
+		// Newer neighbors fill the per-seed expansion limit without a preferred match.
+		neighbors = append(neighbors, EdgeInput{Source: 0, Target: 1, Relationship: "uses",
+			FactText: fmt.Sprintf("Ordinary neighbor %d", i)})
+	}
+	putRecallGraph(t, e, ds, rejected, entities[:2], distractors)
+	putRecallGraph(t, e, ds, eligible, entities[:2], neighbors)
+
+	compiled := CompileFTSQuery(query)
+	read(t, e, func(tx *sql.Tx) error {
+		filter := makeRecallScope(scope, filters, engine.SearchModeGraph)
+		seeds, err := scopedAliasSeeds(t.Context(), tx, ds, query, compiled, true, &filter)
+		must(t, err)
+		if len(seeds) != 10 {
+			t.Fatalf("alias search returned %d seeds, want 10", len(seeds))
+		}
+		return nil
+	})
+	var fact string
+	must(t, e.store.Reader().QueryRowContext(t.Context(), `SELECT graph_lexical.text
+ FROM graph_fts JOIN graph_lexical ON graph_fts.rowid=graph_lexical.id WHERE graph_fts MATCH ?
+ ORDER BY bm25(graph_fts,8,1),graph_fts.rowid LIMIT 1 OFFSET 24`, compiled.Match).Scan(&fact))
+	if fact != preferred {
+		t.Fatalf("graph FTS candidate 25 = %q, want %q", fact, preferred)
+	}
+	out := search(t, e, engine.SearchModeGraph, query, []engine.Scope{scope}, filters)
+	if !slices.Contains(out.GraphContext.Facts, engine.GraphSearchFact{DatasetID: ds, Text: preferred}) {
+		t.Fatalf("preferred fact missing after 24 rejected candidates: %+v", out.GraphContext.Facts)
 	}
 }
 
 func TestGraphEligibleMatchBudgetWithSharedEndpoints(t *testing.T) {
 	const ds, keyword = "project", "budgetword"
-	embed := graphTestEmbedder("match-budget", 4, func(text string) int {
-		if strings.HasPrefix(text, keyword) {
-			return 0
-		}
-		return 1
-	})
-	e := openTest(t, embed)
+	e := openTest(t, nil)
 	doc := ingestDoc(t, e, ds, "Fact source", nil)
 	var facts []EdgeInput
 	for i := range 200 {
@@ -200,18 +135,11 @@ func TestGraphEligibleMatchBudgetWithSharedEndpoints(t *testing.T) {
 	putRecallGraph(t, e, ds, doc, []EntityInput{{Name: "Worker"}, {Name: "Queue"}}, facts)
 	match := CompileFTSQuery(keyword).Match
 	assertGraphFTSCount(t, e, match, 200)
-	must(t, e.BackfillDatasetEmbeddings(t.Context(), ds, 256))
-	assertMigrationValue(t, e.store.Reader(), "SELECT count(*) FROM graph_vec_4 WHERE target_kind='edge'", 200)
 	read(t, e, func(tx *sql.Tx) error {
-		space, err := activeDatasetSpace(t.Context(), tx, ds)
-		must(t, err)
 		ftsSeeds, ftsEdges, err := graphFTSMatchSeeds(t.Context(), tx, ds, match, true, nil, nil, 10)
 		must(t, err)
-		vecSeeds, vecEdges, err := graphVectorSeeds(t.Context(), tx, ds, space.ID, []float32{1, 0, 0, 0}, true, nil, nil, 10)
-		must(t, err)
-		if len(ftsSeeds) != 2 || len(ftsEdges) != 24 || len(vecSeeds) != 2 || len(vecEdges) != 24 {
-			t.Fatalf("want 2 seeds and 24 edges per search, got FTS %d/%d and vec %d/%d",
-				len(ftsSeeds), len(ftsEdges), len(vecSeeds), len(vecEdges))
+		if len(ftsSeeds) != 2 || len(ftsEdges) != 24 {
+			t.Fatalf("want 2 seeds and 24 edges per search, got FTS %d/%d", len(ftsSeeds), len(ftsEdges))
 		}
 		return nil
 	})
@@ -283,8 +211,8 @@ func TestGraphRecallFiltersBeforeCandidateLimit(t *testing.T) {
 				match := CompileFTSQuery(keyword).Match
 				var rank int
 				must(t, e.store.Reader().QueryRowContext(t.Context(), `WITH scores AS MATERIALIZED (
- SELECT bm25(graph_fts,8,1) AS score, graph_fts.rowid AS id, graph_vectors.text
- FROM graph_fts JOIN graph_vectors ON graph_fts.rowid=graph_vectors.id WHERE graph_fts MATCH ?
+ SELECT bm25(graph_fts,8,1) AS score, graph_fts.rowid AS id, graph_lexical.text
+ FROM graph_fts JOIN graph_lexical ON graph_fts.rowid=graph_lexical.id WHERE graph_fts MATCH ?
  ), ranked AS (
  SELECT ROW_NUMBER() OVER (ORDER BY score,id) AS pos,text FROM scores
  )
@@ -314,26 +242,6 @@ func TestGraphRecallFiltersBeforeCandidateLimit(t *testing.T) {
 					}
 				}
 				check(keyword)
-				embed := graphTestEmbedder("eligible-candidates", 4, func(text string) int {
-					if text == semanticQuery || strings.Contains(text, keyword) {
-						return 0
-					}
-					return 3
-				})
-				encode := embed.call
-				embed.call = func(texts []string) ([][]float32, error) {
-					vectors, err := encode(texts)
-					for i, text := range texts {
-						if strings.Contains(text, targetText) {
-							vectors[i][1] = 1
-						}
-					}
-					return vectors, err
-				}
-				e.embedder = embed
-				must(t, e.BackfillDatasetEmbeddings(t.Context(), ds, 64))
-				assertNoLexicalGraphSeeds(t, e, ds, semanticQuery)
-				check(semanticQuery)
 			})
 		}
 	}
@@ -395,15 +303,6 @@ func TestGraphFilteredStandaloneProvenance(t *testing.T) {
 		}
 		return err
 	})
-	e.embedder = graphTestEmbedder("filtered-standalone", 4, func(text string) int {
-		if text == semantic || strings.Contains(text, unique) {
-			return 0
-		}
-		return 1
-	})
-	must(t, e.BackfillDatasetEmbeddings(t.Context(), ds, 32))
-	assertNoLexicalGraphSeeds(t, e, ds, semantic)
-	check(semantic, filter, []string{"Front"})
 }
 
 func TestLexicalDocGraphSeedsPastRepeatedChunks(t *testing.T) {
@@ -544,82 +443,6 @@ func TestGraphRecallRetainsProvenanceAfterFactQuota(t *testing.T) {
 	}
 }
 
-func TestGraphSemanticRecallBeyondOverfetchWindow(t *testing.T) {
-	const ds, entityQuery, edgeQuery = "project", "semanticalphaz", "semanticbetaz"
-	const relatedFact, rankedFact = "Selected concept has an incident edge", "Selected relationship evidence"
-	const conflict = "Selected older concept was replaced"
-	embed := embedded("filtered-semantic-overfetch", 4)
-	embed.call = func(texts []string) ([][]float32, error) {
-		vectors := make([][]float32, len(texts))
-		for i, text := range texts {
-			switch {
-			case text == entityQuery || strings.HasPrefix(text, "NoiseConcept"):
-				vectors[i] = []float32{1, 0, 0, 0}
-			case text == edgeQuery || strings.HasPrefix(text, "Noise relationship"):
-				vectors[i] = []float32{0, 1, 0, 0}
-			case strings.HasPrefix(text, "SelectedConcept ") || strings.HasPrefix(text, "SelectedStandalone ") || strings.HasPrefix(text, "SelectedConflict "):
-				vectors[i] = []float32{0.8, 0, 0.6, 0}
-			case text == rankedFact:
-				vectors[i] = []float32{0, 0.8, 0.6, 0}
-			default:
-				vectors[i] = []float32{0, 0, 0, 1}
-			}
-		}
-		return vectors, nil
-	}
-	e := openTest(t, nil)
-	noise := ingestDoc(t, e, ds, "Distractor source", map[string]any{"node_sets": []string{"A"}})
-	concept := ingestDoc(t, e, ds, "Selected entity source", map[string]any{"node_sets": []string{"B"}})
-	relation := ingestDoc(t, e, ds, "Selected edge source", map[string]any{"node_sets": []string{"B"}})
-	entities := []EntityInput{{Name: "NoiseHub"}}
-	var edges []EdgeInput
-	// Put eligible vectors beyond the old 4096 ceiling as well as the fast-path window.
-	for i := range 4100 {
-		entities = append(entities, EntityInput{Name: fmt.Sprintf("NoiseConcept%04d", i)})
-		edges = append(edges, EdgeInput{Source: 0, Target: i + 1, Relationship: "uses", FactText: fmt.Sprintf("Noise relationship %04d", i)})
-	}
-	putRecallGraph(t, e, ds, noise, entities, edges)
-	putRecallGraph(t, e, ds, concept, []EntityInput{{Name: "SelectedConcept"}, {Name: "ConceptPeer"}, {Name: "SelectedStandalone"}},
-		[]EdgeInput{{Source: 0, Target: 1, Relationship: "uses", FactText: relatedFact}})
-	putRecallGraph(t, e, ds, relation, []EntityInput{{Name: "RelationStart"}, {Name: "RelationEnd"}},
-		[]EdgeInput{{Source: 0, Target: 1, Relationship: "uses", FactText: rankedFact}})
-	oldID := addConflictEdge(t, e, ds, concept, "ConceptPeer", "SelectedConflict", conflict)
-	newID := addConflictEdge(t, e, ds, concept, "ConceptPeer", "Replacement", "Selected replacement")
-	write(t, e, func(tx *sql.Tx) error {
-		return applySupersessions(t.Context(), tx, ds, []edgeSupersession{{Old: oldID, New: newID, Confidence: 1}})
-	})
-
-	e.embedder = embed
-	must(t, e.BackfillDatasetEmbeddings(t.Context(), ds, 64))
-	for _, tc := range []struct {
-		query, fact, doc string
-		want             []string
-	}{
-		{entityQuery, relatedFact, concept.DocumentID, []string{"SelectedConcept", "SelectedStandalone", "SelectedConflict"}},
-		{edgeQuery, rankedFact, relation.DocumentID, []string{"RelationStart", "RelationEnd"}},
-	} {
-		assertNoLexicalGraphSeeds(t, e, ds, tc.query)
-		for _, mode := range graphSearchModes {
-			out := search(t, e, mode, tc.query, []engine.Scope{{DatasetID: ds}}, engine.SearchFilters{NodeSets: []string{"B"}})
-			if !slices.ContainsFunc(out.Hits, func(hit engine.SearchHit) bool { return hit.DocumentID == tc.doc }) ||
-				!slices.Contains(out.GraphContext.Facts, engine.GraphSearchFact{DatasetID: ds, Text: tc.fact}) {
-				t.Fatalf("%s missed eligible source or fact for %q: %+v", mode, tc.query, out)
-			}
-			for _, name := range tc.want {
-				if !slices.ContainsFunc(out.GraphContext.Entities, func(entity engine.GraphSearchEntity) bool { return entity.Name == name }) {
-					t.Fatalf("%s missed eligible %q beyond overfetch window: %+v", mode, name, out.GraphContext)
-				}
-			}
-			if len(out.GraphContext.Facts) != 1 {
-				t.Fatalf("%s admitted additional facts: %+v", mode, out.GraphContext.Facts)
-			}
-			if tc.query == entityQuery && !slices.Contains(out.GraphContext.Conflicts, engine.GraphSearchConflict{DatasetID: ds, Text: conflict}) {
-				t.Fatalf("%s missed eligible conflict-only provenance: %+v", mode, out.GraphContext)
-			}
-		}
-	}
-}
-
 func TestGraphFTSRecallBeyondGlobalWindow(t *testing.T) {
 	const ds, query = "project", "scopedneedle"
 	const fact = "Longer selected reference for " + query
@@ -649,7 +472,7 @@ func TestGraphFTSRecallBeyondGlobalWindow(t *testing.T) {
  SELECT rowid,bm25(graph_fts,8,1) AS score FROM graph_fts WHERE graph_fts MATCH ?
  ) SELECT min(position) FROM (
  SELECT rowid,ROW_NUMBER() OVER (ORDER BY score,rowid) AS position FROM ranked
- ) WHERE rowid IN (SELECT id FROM graph_vectors WHERE text=? OR text LIKE 'SelectedEntity%')`, compiled.Match, fact).Scan(&rank)
+ ) WHERE rowid IN (SELECT id FROM graph_lexical WHERE text=? OR text LIKE 'SelectedEntity%')`, compiled.Match, fact).Scan(&rank)
 		if err == nil && rank != 301 {
 			t.Errorf("first eligible B match is at %d, want 301", rank)
 		}

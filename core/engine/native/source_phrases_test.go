@@ -17,8 +17,8 @@ func TestMigrateV4ToV5AddsSourcePhraseColumnsAndRebuildsFTS(t *testing.T) {
 
 	// Create a v4-shaped database (without phrase_* columns and with 4-col chunks_fts).
 	db := openMigrationTestDB(t, path)
-	v4Schema := strings.ReplaceAll(SchemaSQL, "    phrase_exact_tokens TEXT NOT NULL DEFAULT '',\n    phrase_fts_tokens   TEXT NOT NULL DEFAULT '',\n", "")
-	v4Schema = strings.ReplaceAll(v4Schema, "    phrase_exact_tokens,\n    phrase_fts_tokens,\n", "")
+	v4Schema := strings.ReplaceAll(testV5SchemaSQL, "    phrase_exact_tokens TEXT NOT NULL DEFAULT '',\n    phrase_fts_tokens   TEXT NOT NULL DEFAULT '',\n", "")
+	v4Schema = strings.ReplaceAll(v4Schema, "    exact_tokens, fts_tokens, title, heading_path, phrase_exact_tokens, phrase_fts_tokens,", "    exact_tokens, fts_tokens, title, heading_path,")
 	if _, err := db.ExecContext(ctx, v4Schema); err != nil {
 		t.Fatalf("init v4 schema: %v", err)
 	}
