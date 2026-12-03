@@ -694,11 +694,29 @@ func selectQuantumRows(rows []quantumRow, traces []quantumTrace, policy SessionF
 	}
 	policy = normalizeSessionFlushQuantum(policy)
 	consumedTrace := make([]bool, len(traces))
+	type ownerKey struct {
+		agentID, userID string
+	}
+	maxQAEventAt := make(map[ownerKey]string)
 	var selected []quantumRow
 	qaCount := 0
 	entryCount := 0
 	totalBytes := 0
+	qaCapped := false
 	for i, r := range rows {
+		if r.Kind == "capture_trace" {
+			// Traces already attached to this batch (e.g. after crash recovery)
+			// that fall within an already-selected QA turn must stay with that turn.
+			if maxEv, ok := maxQAEventAt[ownerKey{agentID: r.AgentID, userID: r.UserID}]; ok && r.EventAt <= maxEv {
+				selected = append(selected, r)
+				entryCount++
+				totalBytes += r.PayloadBytes
+				continue
+			}
+		}
+		if qaCapped && r.Kind == "capture_qa" {
+			continue
+		}
 		addQA := 0
 		if r.Kind == "capture_qa" {
 			addQA = 1
@@ -720,6 +738,12 @@ func selectQuantumRows(rows []quantumRow, traces []quantumTrace, policy SessionF
 		}
 		if i > 0 {
 			if qaCount+addQA > policy.MaxQAs || entryCount+addEntries > policy.MaxEntries || totalBytes+addBytes > policy.MaxBytes {
+				if r.Kind == "capture_qa" {
+					// Stop adding more QA turns, but continue scanning trailing
+					// batch-attached traces belonging to already-selected turns.
+					qaCapped = true
+					continue
+				}
 				break
 			}
 		}
@@ -727,6 +751,12 @@ func selectQuantumRows(rows []quantumRow, traces []quantumTrace, policy SessionF
 		qaCount += addQA
 		entryCount += addEntries
 		totalBytes += addBytes
+		if r.Kind == "capture_qa" {
+			k := ownerKey{agentID: r.AgentID, userID: r.UserID}
+			if r.EventAt > maxQAEventAt[k] {
+				maxQAEventAt[k] = r.EventAt
+			}
+		}
 		for _, ti := range newlyMatched {
 			consumedTrace[ti] = true
 		}
@@ -793,7 +823,19 @@ func (s *Store) claimSessionFlushWhere(ctx context.Context, nowTime time.Time, q
 			  AND m.extract_result_unknown<>0 AND m.extract_checked_at='' AND m.extract_reminder_ignored_at=''
 			  AND m.extract_target IN ('session','session_end') AND m.extract_work_phase IN `+extractionActive+`)
 			 AND NOT EXISTS(SELECT 1 FROM capture_messages m WHERE m.extract_batch_id=sf.id
-			  AND (m.extract_work_phase='failed' OR (m.extract_result_unknown<>0 AND m.extract_checked_at='' AND m.extract_reminder_ignored_at='')))`, args...)
+			  AND (m.extract_work_phase='failed' OR (m.extract_result_unknown<>0 AND m.extract_checked_at='' AND m.extract_reminder_ignored_at='')))
+			 AND NOT EXISTS(SELECT 1 FROM capture_messages m WHERE m.dataset_id=sf.dataset_id AND m.project_id=sf.project_id
+			  AND m.session_id=sf.session_id AND m.extract_batch_id<>'' AND m.extract_batch_id<>sf.id
+			  AND m.extract_target IN ('session','session_end') AND m.extract_work_phase='failed' AND m.extract_result_unknown=0
+			  AND EXISTS(SELECT 1 FROM capture_messages rem WHERE rem.extract_batch_id=m.extract_batch_id
+			   AND rem.extract_work_phase IN `+extractionWaiting+` AND rem.extract_result_unknown=0)
+			  AND (
+			    (m.extract_slice_index>0 AND COALESCE((SELECT MAX(x.extract_slice_index) FROM capture_messages x WHERE x.extract_batch_id=sf.id),0)=0)
+			    OR (m.event_at,m.message_row_id)<(
+			      COALESCE((SELECT MIN(x.event_at) FROM capture_work_messages x WHERE x.extract_batch_id=sf.id AND x.extract_work_phase IN `+extractionWaiting+` AND x.extract_result_unknown=0),''),
+			      COALESCE((SELECT MIN(x.message_row_id) FROM capture_work_messages x WHERE x.extract_batch_id=sf.id AND x.extract_work_phase IN `+extractionWaiting+` AND x.extract_result_unknown=0),0)
+			    )
+			  ))`, args...)
 			if err != nil {
 				return err
 			}
@@ -874,7 +916,7 @@ func (s *Store) claimSessionFlushWhere(ctx context.Context, nowTime time.Time, q
 			 extract_claimed_at=?,extract_request_started_at='',extract_dispatched_at='',extract_checked_at='',extract_engine_waiting_at='',extract_engine_started_at='',extract_engine_result_at='',extract_engine_run_id='',
 			 extract_attempt_id=?,extract_slice_index=?,extract_attempts=extract_attempts+1,
 			 extract_queued_at=CASE WHEN extract_queued_at='' THEN COALESCE(NULLIF(extract_ready_at,''),?) ELSE extract_queued_at END,
-			 extract_trigger_reason=CASE WHEN extract_trigger_reason IN ('','debouncing') THEN 'fallback_24h' ELSE extract_trigger_reason END
+			 extract_trigger_reason=CASE WHEN extract_trigger_reason IN ('','debouncing') THEN CASE WHEN extract_ready_at='' THEN 'manual' ELSE 'fallback_24h' END ELSE extract_trigger_reason END
 			 WHERE capture_messages.record_kind='message' AND extract_batch_id=? AND extract_work_phase IN `+extractionWaiting+`
 			 AND extract_result_unknown=0 AND message_row_id IN (`+strings.Join(placeholders, ",")+`) AND `+captureWorkAllowed, updateArgs...)
 			if err != nil {

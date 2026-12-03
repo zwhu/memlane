@@ -493,3 +493,73 @@ func TestSessionSchedulerMigrationThreePaths(t *testing.T) {
 		t.Fatalf("v17/v24 shared constants must not be modified by v26 migration")
 	}
 }
+
+func TestSessionFlushFailedBatchBlocksNewerSameSessionBatch(t *testing.T) {
+	ctx := context.Background()
+	s, err := OpenStore(filepath.Join(t.TempDir(), "memlane.sqlite3"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer s.Close()
+
+	if err := s.UpsertProject(ctx, Project{ID: "p1", Name: "P1", DatasetID: "ds1"}); err != nil {
+		t.Fatalf("UpsertProject: %v", err)
+	}
+
+	base := time.Date(2026, 12, 3, 15, 0, 0, 0, time.UTC)
+	// B1: 4 QAs in sess-A; claim slice 1 (2 QAs) and fail it permanently.
+	for i := 1; i <= 4; i++ {
+		item := insertSavedCaptureForScheduler(t, s, "p1", "ds1", "sess-A", fmt.Sprintf("b1-%d", i), "capture_qa", "qa", FormatUTCMicro(base.Add(time.Duration(i)*time.Second)), fmt.Sprintf(`{"content":{"question":"q%d","answer":"a%d"}}`, i, i))
+		if _, err := s.ScheduleSessionMaterial(ctx, item, base.Add(time.Duration(i)*time.Second), 24*time.Hour, 4); err != nil {
+			t.Fatalf("ScheduleSessionMaterial B1-%d: %v", i, err)
+		}
+		finishScheduledInboxItem(t, s, item)
+	}
+	q := SessionFlushQuantum{MaxQAs: 2, MaxEntries: 10, MaxBytes: 64 * 1024}
+	s1, err := s.ClaimNextSessionFlushExcludingDatasetsWithQuantum(ctx, nil, base.Add(10*time.Second), q)
+	if err != nil {
+		t.Fatalf("claim B1 slice 1: %v", err)
+	}
+	if err := s.CompleteSessionExtraction(ctx, s1, "failed", "permanent error", "run-fail", nil); err != nil {
+		t.Fatalf("fail B1 slice 1: %v", err)
+	}
+
+	// B2: newer 2 QAs in same sess-A, promoted to queued via SessionEnd.
+	for i := 1; i <= 2; i++ {
+		item := insertSavedCaptureForScheduler(t, s, "p1", "ds1", "sess-A", fmt.Sprintf("b2-%d", i), "capture_qa", "qa", FormatUTCMicro(base.Add(time.Duration(20+i)*time.Second)), fmt.Sprintf(`{"content":{"question":"q%d","answer":"a%d"}}`, 10+i, 10+i))
+		if _, err := s.ScheduleSessionMaterial(ctx, item, base.Add(time.Duration(20+i)*time.Second), 24*time.Hour, 150); err != nil {
+			t.Fatalf("ScheduleSessionMaterial B2-%d: %v", i, err)
+		}
+		finishScheduledInboxItem(t, s, item)
+	}
+	if _, _, err := s.EnqueueSessionFlushJob(ctx, "p1", "ds1", "sess-A"); err != nil {
+		t.Fatalf("EnqueueSessionFlushJob sess-A: %v", err)
+	}
+
+	// S_other: another session in the same project/dataset.
+	otherItem := insertSavedCaptureForScheduler(t, s, "p1", "ds1", "sess-other", "o-1", "capture_qa", "qa", FormatUTCMicro(base.Add(30*time.Second)), `{"content":{"question":"oq","answer":"oa"}}`)
+	if _, err := s.ScheduleSessionMaterial(ctx, otherItem, base.Add(30*time.Second), 24*time.Hour, 150); err != nil {
+		t.Fatalf("ScheduleSessionMaterial S_other: %v", err)
+	}
+	finishScheduledInboxItem(t, s, otherItem)
+	if _, _, err := s.EnqueueSessionFlushJob(ctx, "p1", "ds1", "sess-other"); err != nil {
+		t.Fatalf("EnqueueSessionFlushJob S_other: %v", err)
+	}
+
+	// S_other MUST still be claimable without being blocked by sess-A's failed B1.
+	gotOther, err := s.ClaimNextSessionFlushExcludingDatasetsWithQuantum(ctx, nil, base.Add(40*time.Second), q)
+	if err != nil {
+		t.Fatalf("claim S_other: %v", err)
+	}
+	if gotOther.SessionID != "sess-other" {
+		t.Fatalf("expected sess-other, got %s", gotOther.SessionID)
+	}
+	if err := s.CompleteSessionExtraction(ctx, gotOther, "succeeded", "", "run-other", gotOther.EntryIDs); err != nil {
+		t.Fatalf("complete S_other: %v", err)
+	}
+
+	// B2 in sess-A MUST be strictly blocked while earlier B1 has a failed slice.
+	if blocked, err := s.ClaimNextSessionFlushExcludingDatasetsWithQuantum(ctx, nil, base.Add(50*time.Second), q); err != ErrNotFound {
+		t.Fatalf("expected ErrNotFound (B2 blocked by failed B1), got job=%+v err=%v", blocked, err)
+	}
+}
