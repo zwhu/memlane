@@ -89,6 +89,7 @@ func (s *Server) recall(ctx context.Context, agent domain.Agent, raw json.RawMes
 	}
 	scopes, err := s.scopes(ctx, agent, args.projectSelector, scopeKind, false)
 	if err != nil {
+		s.observeUnassociatedWorkspace(ctx, agent, args.projectSelector, err, "mcp_recall")
 		return nil, err
 	}
 

@@ -32,14 +32,22 @@ func compactWorkspacePath(path string) string {
 }
 
 func discoveredWorkspaceSummary(ws DiscoveredWorkspace) string {
-	displayPath := compactWorkspacePath(ws.Path)
-	if _, display, ok := agentBrandFromKind(ws.AgentKind); ok {
-		return display + " 对话发现 · " + displayPath
+	_, brand, ok := agentBrandFromKind(ws.AgentKind)
+	if !ok {
+		_, brand, ok = agentBrandFromID(ws.AgentID)
 	}
-	if _, display, ok := agentBrandFromID(ws.AgentID); ok {
-		return display + " 对话发现 · " + displayPath
+
+	source, summary := "对话发现", "近期对话发现"
+	switch {
+	case ws.LastSource == "host_history":
+		source, summary = "本机历史", "本机历史项目"
+	case strings.HasPrefix(ws.LastSource, "mcp_"):
+		source, summary = "MCP 发现", "近期 MCP 发现"
 	}
-	return "近期对话发现 · " + displayPath
+	if ok {
+		summary = brand + " " + source
+	}
+	return summary + " · " + compactWorkspacePath(ws.Path)
 }
 
 func discoveredWorkspaceLeading(c *ui.Context, ws DiscoveredWorkspace) {
@@ -52,6 +60,33 @@ func discoveredWorkspaceLeading(c *ui.Context, ws DiscoveredWorkspace) {
 		return
 	}
 	ui.Icon(c, v4IconFolder).FontSize(16).TextColor(tok.Text2).Shrink(0)
+}
+
+func (a *App) discoveredWorkspaceSection(c *ui.Context, title string, workspaces []DiscoveredWorkspace) {
+	if len(workspaces) == 0 {
+		return
+	}
+	s := &a.projectCreate
+	ui.Column(c).FillWidth().Gap(sp2).Children(func() {
+		ui.Text(c, title).Font(fontUI).FontSize(fsCaption).FontWeight(600).TextColor(tok.Text3)
+		ui.Column(c).FillWidth().Gap(1).Dividers(1, tok.Border).Background(tok.Fill1).Border(1, tok.Border).Radius(radiusMenu).Clip().Children(func() {
+			for _, ws := range workspaces {
+				v4Row(c, v4RowOptions{
+					Key:         "discovered-ws-" + ws.Path,
+					Title:       ws.Name,
+					Desc:        discoveredWorkspaceSummary(ws),
+					HideChevron: true,
+					Disabled:    s.Saving || s.Submitted,
+					Leading:     func() { discoveredWorkspaceLeading(c, ws) },
+					Control: func() {
+						v4SmallButton(c, "加入项目", v4IconPlus, func() {
+							a.quickAddDiscoveredWorkspace(ws)
+						}).Label("一键加入项目：" + ws.Name).Disabled(s.Saving || s.Submitted || !a.access.Loaded || a.access.Busy)
+					},
+				})
+			}
+		})
+	})
 }
 
 func (a *App) projectCreateDialog(c *ui.Context) {
@@ -145,29 +180,16 @@ func (a *App) projectCreateDialog(c *ui.Context) {
 							}
 						})
 					} else if s.TargetProject == "" {
-						if len(s.Workspaces) > 0 {
-							ui.Column(c).FillWidth().Gap(sp2).Children(func() {
-								ui.Text(c, "近期对话发现的项目").Font(fontUI).FontSize(fsCaption).FontWeight(600).TextColor(tok.Text3)
-								ui.Column(c).FillWidth().Gap(1).Dividers(1, tok.Border).Background(tok.Fill1).Border(1, tok.Border).Radius(radiusMenu).Clip().Children(func() {
-									for _, row := range s.Workspaces {
-										ws := row
-										v4Row(c, v4RowOptions{
-											Key:         "discovered-ws-" + ws.Path,
-											Title:       ws.Name,
-											Desc:        discoveredWorkspaceSummary(ws),
-											HideChevron: true,
-											Disabled:    s.Saving || s.Submitted,
-											Leading:     func() { discoveredWorkspaceLeading(c, ws) },
-											Control: func() {
-												v4SmallButton(c, "加入项目", v4IconPlus, func() {
-													a.quickAddDiscoveredWorkspace(ws)
-												}).Label("一键加入项目：" + ws.Name).Disabled(s.Saving || s.Submitted || !a.access.Loaded || a.access.Busy)
-											},
-										})
-									}
-								})
-							})
+						var chatWorkspaces, hostWorkspaces []DiscoveredWorkspace
+						for _, ws := range s.Workspaces {
+							if ws.LastSource == "host_history" {
+								hostWorkspaces = append(hostWorkspaces, ws)
+							} else {
+								chatWorkspaces = append(chatWorkspaces, ws)
+							}
 						}
+						a.discoveredWorkspaceSection(c, "近期对话发现的项目", chatWorkspaces)
+						a.discoveredWorkspaceSection(c, "本机历史项目", hostWorkspaces)
 						if len(s.Workspaces) == 0 || len(s.Suggestions) > 0 || s.Loading || s.SuggestionError != "" {
 							ui.Column(c).FillWidth().Gap(sp2).Children(func() {
 								ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
@@ -187,7 +209,10 @@ func (a *App) projectCreateDialog(c *ui.Context) {
 									})
 								}
 								if s.Loaded && len(s.Suggestions) == 0 && len(s.Workspaces) == 0 && s.SuggestionError == "" {
-									ui.Text(c, "没有发现尚未关联的项目").Font(fontUI).FontSize(fsFootnote).TextColor(tok.Text3)
+									ui.Column(c).FillWidth().Gap(sp1).Children(func() {
+										ui.Text(c, "没有发现尚未关联的项目").Font(fontUI).FontSize(fsFootnote).TextColor(tok.Text3)
+										ui.Text(c, "在已接入的 Agent 中发起对话，或在「设置 → Agent 与模型」接入宿主后将自动发现项目").Font(fontUI).FontSize(fsCaption).TextColor(tok.Text3).LineHeight(1.5)
+									})
 								}
 								if len(s.Suggestions) > 0 {
 									ui.Column(c).FillWidth().Gap(1).Dividers(1, tok.Border).Background(tok.Fill1).Border(1, tok.Border).Radius(radiusMenu).Clip().Children(func() {

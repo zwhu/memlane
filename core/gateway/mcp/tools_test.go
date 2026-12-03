@@ -706,6 +706,130 @@ func TestMCPServerRegistryLockerUsedWithoutDeadlock(t *testing.T) {
 	}
 }
 
+func TestMCPUnassociatedWorkspaceObservation(t *testing.T) {
+	store, eng := fixture(t)
+	const workspacePath = "/tmp/mcp/unassociated"
+	for _, project := range []domain.Project{
+		{ID: "read", Name: "Read", DatasetID: "read-dataset", Aliases: []string{"/tmp/mcp/read"}},
+		{ID: "denied", Name: "Denied", DatasetID: "denied-dataset", Aliases: []string{"/tmp/mcp/denied"}},
+	} {
+		requireOK(t, store.UpsertProject(t.Context(), project))
+	}
+	allow(t, store, "project", "read", domain.AccessRead)
+	allow(t, store, "project", "denied", domain.AccessNone)
+	agent, err := store.GetAgent(t.Context(), "active")
+	requireOK(t, err)
+	locker := &trackingLocker{}
+	var sources []string
+	srv, err := NewServer(Config{
+		Store: store, Engine: eng, RegistryLocker: locker,
+		OnUnassociatedWorkspace: func(_ context.Context, gotAgent domain.Agent, gotPath, source string) {
+			if gotAgent != agent || gotPath != workspacePath {
+				t.Errorf("%s observer received agent %q and path %q, want agent %q and path %q", source, gotAgent.ID, gotPath, agent.ID, workspacePath)
+			}
+			if locks, unlocks := locker.locks.Load(), locker.unlock.Load(); locks == 0 || unlocks != locks || locker.held.Load() {
+				t.Errorf("%s observer ran before RegistryLocker was released (locks=%d, unlocks=%d)", source, locks, unlocks)
+			}
+			sources = append(sources, source)
+		},
+	})
+	requireOK(t, err)
+	h := srv.Handler()
+	for _, tool := range []struct {
+		name, field, source, forbiddenPath string
+		call                               func(context.Context, domain.Agent, json.RawMessage) (any, error)
+	}{
+		{"remember", "content", "mcp_remember", "/tmp/mcp/read", srv.remember},
+		{"recall", "query", "mcp_recall", "/tmp/mcp/denied", srv.recall},
+	} {
+		for _, tc := range []struct {
+			name, selector string
+			wantErr        error
+			observe        bool
+		}{
+			{"unassociated path", fmt.Sprintf(`"project_id":"","project_path":%q`, workspacePath+" \t\n"), domain.ErrNotFound, true},
+			{"unknown ID", `"project_id":"missing"`, domain.ErrNotFound, false},
+			{"unknown ID with path", fmt.Sprintf(`"project_id":"missing","project_path":%q`, workspacePath), domain.ErrNotFound, false},
+			{"blank path", `"project_path":" \t\n "`, domain.ErrNotFound, false},
+			{"forbidden path", fmt.Sprintf(`"project_path":%q`, tool.forbiddenPath), domain.ErrForbidden, false},
+		} {
+			t.Run(tool.name+"/"+tc.name, func(t *testing.T) {
+				sources = nil
+				args := fmt.Sprintf(`{%s,%q:"note"}`, tc.selector, tool.field)
+				if result, err := tool.call(t.Context(), agent, json.RawMessage(args)); result != nil || !errors.Is(err, tc.wantErr) {
+					t.Fatalf("tool returned (%v, %v), want (nil, %v)", result, err, tc.wantErr)
+				}
+				if _, msg := callTool(t, h, tool.name, args); msg != "Access denied" {
+					t.Fatalf("MCP tool error = %q, want Access denied", msg)
+				}
+				var wantSources []string
+				if tc.observe {
+					wantSources = []string{tool.source, tool.source}
+				}
+				if !slices.Equal(sources, wantSources) {
+					t.Fatalf("observer sources = %q, want %q", sources, wantSources)
+				}
+			})
+		}
+	}
+}
+
+func TestSetUnassociatedWorkspaceObserver(t *testing.T) {
+	store, eng := fixture(t)
+	var initialCalls, replacementCalls atomic.Int32
+	initial := func(context.Context, domain.Agent, string, string) { initialCalls.Add(1) }
+	replacement := func(context.Context, domain.Agent, string, string) { replacementCalls.Add(1) }
+	srv, err := NewServer(Config{Store: store, Engine: eng, OnUnassociatedWorkspace: initial})
+	requireOK(t, err)
+	ctx := t.Context()
+	agent := domain.Agent{ID: "active"}
+	selector := projectSelector{ProjectPath: "/tmp/mcp/unassociated"}
+	lookupErr := fmt.Errorf("project lookup: %w", domain.ErrNotFound)
+	observe := func() { srv.observeUnassociatedWorkspace(ctx, agent, selector, lookupErr, "mcp_remember") }
+
+	observe()
+	if initialCalls.Load() != 1 {
+		t.Fatalf("configured observer calls = %d, want 1", initialCalls.Load())
+	}
+	srv.SetUnassociatedWorkspaceObserver(replacement)
+	observe()
+	if initialCalls.Load() != 1 || replacementCalls.Load() != 1 {
+		t.Fatalf("after replacing observer, calls = %d initial, %d replacement, want 1 each", initialCalls.Load(), replacementCalls.Load())
+	}
+	srv.SetUnassociatedWorkspaceObserver(nil)
+	observe()
+	if initialCalls.Load() != 1 || replacementCalls.Load() != 1 {
+		t.Fatalf("after clearing observer, calls = %d initial, %d replacement, want 1 each", initialCalls.Load(), replacementCalls.Load())
+	}
+
+	srv.SetUnassociatedWorkspaceObserver(initial)
+	const iterations = 100
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for _, fn := range []func(context.Context, domain.Agent, string, string){initial, replacement} {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			for range iterations {
+				srv.SetUnassociatedWorkspaceObserver(fn)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			for range iterations {
+				observe()
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if got, want := initialCalls.Load()+replacementCalls.Load(), int32(2+2*iterations); got != want {
+		t.Fatalf("observer calls after concurrent replacements = %d, want %d", got, want)
+	}
+}
+
 type testEngine struct {
 	engine.MemoryEngine
 	ingest func(context.Context, engine.IngestRequest) (engine.IngestResult, error)

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -67,13 +68,14 @@ type RememberService interface {
 }
 
 type Config struct {
-	Store           *domain.Store
-	Engine          engine.MemoryEngine
-	RememberService RememberService
-	RegistryLocker  sync.Locker
-	SearchTimeout   time.Duration
-	SecretReader    func(path string) ([]byte, error)
-	OnRecall        func(RecallObservation)
+	Store                   *domain.Store
+	Engine                  engine.MemoryEngine
+	RememberService         RememberService
+	RegistryLocker          sync.Locker
+	SearchTimeout           time.Duration
+	SecretReader            func(path string) ([]byte, error)
+	OnRecall                func(RecallObservation)
+	OnUnassociatedWorkspace func(ctx context.Context, agent domain.Agent, workspacePath, source string)
 }
 
 type Server struct {
@@ -84,6 +86,9 @@ type Server struct {
 	registryLocker sync.Locker
 	authMu         sync.RWMutex
 	auth           *agentauth.Authenticator
+
+	observerMu              sync.RWMutex
+	onUnassociatedWorkspace func(ctx context.Context, agent domain.Agent, workspacePath, source string)
 }
 
 func NewServer(cfg Config) (*Server, error) {
@@ -97,7 +102,13 @@ func NewServer(cfg Config) (*Server, error) {
 		Store:        cfg.Store,
 		SecretReader: cfg.SecretReader,
 	})
-	s := &Server{cfg: cfg, rememberSvc: cfg.RememberService, registryLocker: cfg.RegistryLocker, auth: auth}
+	s := &Server{
+		cfg:                     cfg,
+		rememberSvc:             cfg.RememberService,
+		registryLocker:          cfg.RegistryLocker,
+		auth:                    auth,
+		onUnassociatedWorkspace: cfg.OnUnassociatedWorkspace,
+	}
 	s.tools = s.memoryTools()
 	return s, nil
 }
@@ -128,6 +139,28 @@ func (s *Server) SetRegistryLocker(locker sync.Locker) {
 	s.rememberMu.Lock()
 	s.registryLocker = locker
 	s.rememberMu.Unlock()
+}
+
+func (s *Server) SetUnassociatedWorkspaceObserver(fn func(ctx context.Context, agent domain.Agent, workspacePath, source string)) {
+	s.observerMu.Lock()
+	s.onUnassociatedWorkspace = fn
+	s.observerMu.Unlock()
+}
+
+func (s *Server) observeUnassociatedWorkspace(ctx context.Context, agent domain.Agent, sel projectSelector, err error, source string) {
+	if !errors.Is(err, domain.ErrNotFound) || sel.ProjectID != "" {
+		return
+	}
+	workspacePath := strings.TrimSpace(sel.ProjectPath)
+	if workspacePath == "" {
+		return
+	}
+	s.observerMu.RLock()
+	fn := s.onUnassociatedWorkspace
+	s.observerMu.RUnlock()
+	if fn != nil {
+		fn(ctx, agent, workspacePath, source)
+	}
 }
 
 func (s *Server) lockRegistry() func() {

@@ -218,3 +218,181 @@ func TestProjectCreateSuggestionRaceAndErrorSurfacing(t *testing.T) {
 		t.Fatalf("must not display false empty message when discovered-workspaces failed: %v", tt.Texts())
 	}
 }
+
+func TestDiscoveredWorkspaceSummary(t *testing.T) {
+	path, displayPath := "/synthetic/discovered-project", "/synthetic/discovered-project"
+	if home := cachedUserHomeDir(); home != "" {
+		path = filepath.Join(home, "discovered-project")
+		displayPath = "~/discovered-project"
+	}
+	sources := []struct {
+		name, lastSource, branded, fallback string
+	}{
+		{"host_history", "host_history", "本机历史", "本机历史项目"},
+		{"mcp_recall", "mcp_recall", "MCP 发现", "近期 MCP 发现"},
+		{"mcp_remember", "mcp_remember", "MCP 发现", "近期 MCP 发现"},
+		{"hook_recall", "hook_recall", "对话发现", "近期对话发现"},
+		{"empty_source", "", "对话发现", "近期对话发现"},
+	}
+	brands := []struct {
+		name, kind, id, display string
+	}{
+		{"kind_takes_precedence", "codex", "claude-code-local", "Codex"},
+		{"id_fallback", "unknown-kind", "claude-code-local", "Claude Code"},
+		{"unrecognized_brand", "unknown-kind", "unknown-id", ""},
+		{"missing_brand", "", "", ""},
+	}
+	for _, source := range sources {
+		for _, brand := range brands {
+			t.Run(source.name+"/"+brand.name, func(t *testing.T) {
+				ws := DiscoveredWorkspace{
+					Path: path, AgentKind: brand.kind, AgentID: brand.id, LastSource: source.lastSource,
+				}
+				want := source.fallback
+				if brand.display != "" {
+					want = brand.display + " " + source.branded
+				}
+				want += " · " + displayPath
+				if got := discoveredWorkspaceSummary(ws); got != want {
+					t.Errorf("discoveredWorkspaceSummary(%+v) = %q, want %q", ws, got, want)
+				}
+			})
+		}
+	}
+}
+
+const discoveredWorkspaceEmptyCaption = "在已接入的 Agent 中发起对话，或在「设置 → Agent 与模型」接入宿主后将自动发现项目"
+
+func TestDiscoveredWorkspaceMixedSectionsAndHostHistoryAdd(t *testing.T) {
+	ctx := context.Background()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	check(err)
+	const mgmtToken = "discovered-host-history-ui-management-token"
+	tokenFile := filepath.Join(base, "management.token")
+	check(os.Chmod(base, 0o700))
+	check(os.WriteFile(tokenFile, []byte(mgmtToken), 0o600))
+	store, err := domain.OpenStore(filepath.Join(base, "memlane.sqlite3"))
+	check(err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	workspaces := []struct {
+		name, agentKind, source, summary string
+	}{
+		{"hook-project", "codex", "hook_recall", "Codex 对话发现"},
+		{"mcp-project", "claude_code", "mcp_recall", "Claude Code MCP 发现"},
+		{"history-project", "codex", "host_history", "Codex 本机历史"},
+	}
+	for _, ws := range workspaces {
+		dir := filepath.Join(base, ws.name)
+		check(os.Mkdir(dir, 0o755))
+		check(store.RecordDiscoveredWorkspace(ctx, domain.DiscoveredWorkspaceInput{
+			WorkspacePath: dir, Name: ws.name, AgentKind: ws.agentKind, Source: ws.source,
+		}))
+	}
+
+	srv, err := gateway.NewServer(gateway.Config{
+		Store: store, Engine: rawAgentParityEngine{}, ManagementToken: mgmtToken,
+	})
+	check(err)
+	a := New(Config{ProjectControl: &ProjectControlConfig{
+		URL: "http://127.0.0.1:61258", ManagementTokenFile: tokenFile,
+	}}, nil)
+	a.Client.HTTP = &http.Client{Transport: queueTestTransport(srv.Handler().ServeHTTP)}
+	a.syncSettingsTransport()
+	a.access.Loaded = true
+	updates := make(chan func(), 64)
+	a.Update = func(fn func()) { updates <- fn }
+
+	a.openProjectCreation("")
+	drainReading(t, updates, func() bool { return a.projectCreate.Loaded && !a.projectCreate.Loading })
+	tt := ui.NewTester(a.projectCreateDialog, 1200, 820)
+	chatHeader, chatFound := tt.Find("近期对话发现的项目")
+	hostHeader, hostFound := tt.Find("本机历史项目")
+	if !chatFound || !hostFound {
+		t.Fatalf("expected both discovery sections, got %v", tt.Texts())
+	}
+	for _, ws := range workspaces {
+		summary := ws.summary + " · " + compactWorkspacePath(filepath.Join(base, ws.name))
+		row, found := tt.Find(summary)
+		if !found {
+			t.Fatalf("missing workspace summary %q, got %v", summary, tt.Texts())
+		}
+		if ws.source == "host_history" {
+			if row.Y <= hostHeader.Y {
+				t.Errorf("%q should appear below the host history heading", summary)
+			}
+		} else if row.Y <= chatHeader.Y || row.Y >= hostHeader.Y {
+			t.Errorf("%q should appear in the chat section", summary)
+		}
+	}
+	if tt.HasText("没有发现尚未关联的项目") || tt.HasText(discoveredWorkspaceEmptyCaption) {
+		t.Fatalf("empty state shown with discovered workspaces: %v", tt.Texts())
+	}
+
+	const hostName = "history-project"
+	clickProjectUI(t, tt, "一键加入项目："+hostName)
+	drainReading(t, updates, func() bool { return !a.projectCreate.Saving && !a.projectCreate.Open })
+	if a.access.Busy || a.projectCreate.Submitted || a.projectCreate.Message != "" {
+		t.Fatalf("host history save left the dialog in an unfinished state: busy=%v, state=%+v", a.access.Busy, a.projectCreate)
+	}
+	projects := a.Config.Projects
+	if len(projects) != 1 || projects[0].Name != hostName || projects[0].Path != filepath.Join(base, hostName) {
+		t.Fatalf("expected the host history project to be created and applied, got %+v", projects)
+	}
+	a.openProjectCreation("")
+	drainReading(t, updates, func() bool { return a.projectCreate.Loaded && !a.projectCreate.Loading })
+	tt.Frame()
+	if !tt.HasText("近期对话发现的项目") || tt.HasText("本机历史项目") {
+		t.Fatalf("expected only the remaining chat section after linking the host project, got %v", tt.Texts())
+	}
+}
+
+func TestDiscoveredWorkspaceDialogStates(t *testing.T) {
+	const emptyMessage = "没有发现尚未关联的项目"
+	const chatHeading = "近期对话发现的项目"
+	const hostHeading = "本机历史项目"
+	cases := []struct {
+		name       string
+		workspaces []DiscoveredWorkspace
+		visible    []string
+		hidden     []string
+	}{
+		{
+			name: "host_history_only",
+			workspaces: []DiscoveredWorkspace{
+				{Path: "/synthetic/history-project", Name: "history-project", LastSource: "host_history"},
+			},
+			visible: []string{hostHeading, "本机历史项目 · /synthetic/history-project", "一键加入项目：history-project"},
+			hidden:  []string{chatHeading, emptyMessage, discoveredWorkspaceEmptyCaption},
+		},
+		{
+			name:    "empty",
+			visible: []string{emptyMessage, discoveredWorkspaceEmptyCaption},
+			hidden:  []string{chatHeading, hostHeading},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a := New(Config{}, nil)
+			a.projectCreate = projectCreateState{Open: true, Loaded: true, Workspaces: tc.workspaces}
+			tt := ui.NewTester(a.projectCreateDialog, 1200, 820)
+			for _, label := range tc.visible {
+				if _, found := tt.Find(label); !found {
+					t.Errorf("missing %q from dialog, got %v", label, tt.Texts())
+				}
+			}
+			for _, label := range tc.hidden {
+				if tt.HasText(label) {
+					t.Errorf("unexpected %q in dialog, got %v", label, tt.Texts())
+				}
+			}
+		})
+	}
+}

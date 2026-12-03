@@ -206,6 +206,7 @@ func (s *Server) remember(ctx context.Context, agent domain.Agent, raw json.RawM
 	}
 	project, err := s.writableProject(ctx, args.projectSelector, agent, args.AutoCapture)
 	if err != nil {
+		s.observeUnassociatedWorkspace(ctx, agent, args.projectSelector, err, "mcp_remember")
 		return nil, err
 	}
 	userID := agentUserID(agent)
