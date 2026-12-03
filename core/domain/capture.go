@@ -76,6 +76,9 @@ type SessionFlushJob struct {
 	Attempts                            int
 	RerunRequested                      bool
 	ReadyAt, FirstQueuedAt              string
+	QueuedAt, TriggerReason             string
+	SliceIndex                          int
+	LastProgressAt                      string
 	PendingQACount                      int
 	CreatedAt, UpdatedAt                string
 }

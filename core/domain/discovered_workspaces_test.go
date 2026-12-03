@@ -292,8 +292,8 @@ func TestDiscoveredWorkspaceRejectsNullStatus(t *testing.T) {
 		must(t, err)
 		var updatedAt string
 		must(t, reopened.DB().QueryRowContext(ctx, `SELECT schema_updated_at FROM registry WHERE record_kind='global'`).Scan(&updatedAt))
-		if version != 25 || updatedAt != publishedAt {
-			t.Fatalf("publication metadata after repair = (%d, %q), want (25, %q)", version, updatedAt, publishedAt)
+		if version != SchemaVersion || updatedAt != publishedAt {
+			t.Fatalf("publication metadata after repair = (%d, %q), want (%d, %q)", version, updatedAt, SchemaVersion, publishedAt)
 		}
 		var hits, violations int
 		must(t, reopened.DB().QueryRowContext(ctx, `SELECT count(*) FROM recall_events

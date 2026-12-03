@@ -66,6 +66,7 @@ type InboxWorker struct {
 	cfg                    Config
 	server                 *Server
 	now                    func() time.Time
+	sessionFlushQuantum    domain.SessionFlushQuantum
 	wake                   chan struct{}
 	mu                     sync.Mutex
 	claimMu                sync.Mutex
@@ -93,6 +94,12 @@ func (w *InboxWorker) clock() time.Time {
 		return w.now()
 	}
 	return time.Now()
+}
+
+func (w *InboxWorker) SetSessionFlushQuantum(q domain.SessionFlushQuantum) {
+	w.claimMu.Lock()
+	w.sessionFlushQuantum = q
+	w.claimMu.Unlock()
 }
 
 type inboxRun struct {
@@ -1072,7 +1079,7 @@ func (w *InboxWorker) ProcessOnce(ctx context.Context) (bool, error) {
 		slices.Sort(flushPreferred)
 	}
 	if len(flushPreferred) > 0 {
-		job, flushErr := w.cfg.Store.ClaimNextSessionFlushInDatasetsAt(ctx, flushPreferred, now)
+		job, flushErr := w.cfg.Store.ClaimNextSessionFlushInDatasetsWithQuantum(ctx, flushPreferred, now, w.sessionFlushQuantum)
 		if flushErr == nil {
 			delete(w.preferFlush, job.DatasetID)
 			w.markExtractActive(job.DatasetID)
@@ -1119,7 +1126,7 @@ func (w *InboxWorker) ProcessOnce(ctx context.Context) (bool, error) {
 		}
 	}
 
-	job, flushErr := w.cfg.Store.ClaimNextSessionFlushExcludingDatasetsAt(ctx, flushExcluded, now)
+	job, flushErr := w.cfg.Store.ClaimNextSessionFlushExcludingDatasetsWithQuantum(ctx, flushExcluded, now, w.sessionFlushQuantum)
 	if flushErr == nil {
 		delete(w.preferFlush, job.DatasetID)
 		w.markExtractActive(job.DatasetID)
