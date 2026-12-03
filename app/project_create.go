@@ -272,6 +272,9 @@ func (a *App) submitProjectCreation() {
 				status, hasStatus := httpStatusCode(err)
 				if hasStatus && (status == http.StatusConflict || status == http.StatusBadRequest || status == http.StatusForbidden || status == http.StatusNotFound) {
 					s.Submitted = false
+					if s.TargetProject == "" {
+						a.syncProjectCreateAgentAccess()
+					}
 					s.Message = "未能保存，请检查项目名称与记录后重试。"
 					if status == http.StatusConflict {
 						s.Message = settings.ControlUserError(err)

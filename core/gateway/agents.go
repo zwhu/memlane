@@ -631,9 +631,16 @@ func (s *Server) projectLastSavedAt(ctx context.Context, a domain.Agent, p domai
 		(SELECT COALESCE(MAX(COALESCE(NULLIF(capture_phase_at,''),updated_at)), '') FROM capture_messages
 		 WHERE agent_id=? AND project_id=? AND (capture_phase='saved' OR status='succeeded')),
 		(SELECT COALESCE(MAX(receipt_updated_at), '') FROM capture_messages
-		 WHERE receipt_status='saved' AND user_id IN (?,?) AND (project_id=? OR
-		 (dataset_id<>'' AND memlane_catalog_identity(dataset_id)=memlane_catalog_identity(?))))`,
-		a.ID, p.ID, a.ID, a.PrincipalID, p.ID, p.DatasetID).Scan(&inboxAt, &receiptAt)
+		 WHERE receipt_status='saved'
+		   AND (agent_id=? OR (
+		     agent_id='' AND user_id<>'' AND (user_id=? OR (
+		       ?<>'' AND user_id=? AND NOT EXISTS (
+		         SELECT 1 FROM registered_agents other WHERE other.id<>? AND other.principal_id=?
+		       )
+		     ))
+		   ))
+		   AND (project_id=? OR (project_id='' AND dataset_id<>'' AND memlane_catalog_identity(dataset_id)=memlane_catalog_identity(?))))`,
+		a.ID, p.ID, a.ID, a.ID, a.PrincipalID, a.PrincipalID, a.ID, a.PrincipalID, p.ID, p.DatasetID).Scan(&inboxAt, &receiptAt)
 	if err != nil {
 		return 0, err
 	}

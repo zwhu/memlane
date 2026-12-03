@@ -1319,6 +1319,63 @@ func TestConnectionsOtherProjectCaptureAndReceiptKeepDenial(t *testing.T) {
 	}
 }
 
+func TestConnectionsUnattributedReceiptsKeepWriteDenial(t *testing.T) {
+	for _, name := range []string{"shared principal with another agent", "legacy shared principal", "legacy empty user"} {
+		t.Run(name, func(t *testing.T) {
+			h := newHookErrorHarness(t, false)
+			ctx := t.Context()
+			const codexToken = "hook-diagnostics-codex-token"
+			codex := domain.Agent{
+				ID: "agent-codex", Kind: agents.HostCodex, Name: "Codex",
+				PrincipalID: h.agent.PrincipalID, DefaultAccess: domain.AccessMaintain,
+				KeyFile: filepath.Join(t.TempDir(), "codex.key"),
+			}
+			if name == "legacy empty user" {
+				h.agent.PrincipalID = ""
+				if err := h.store.UpsertAgent(ctx, h.agent); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				writeHookStatusConfig(t, codex.KeyFile, codexToken+"\n")
+				if err := h.store.UpsertAgent(ctx, codex); err != nil {
+					t.Fatal(err)
+				}
+			}
+			h.setACL(`{"access":"read"}`)
+			h.hook("/ingest", "", http.StatusForbidden, "dataset_write_denied")
+			row := h.assertDiagnostic("/ingest", "dataset_write_denied", "project_write_denied")
+			at := row["last_hook_error"].(map[string]any)["at"].(float64)
+			later := time.UnixMicro(int64(math.Round(at*1e6)) + 1)
+
+			switch name {
+			case "shared principal with another agent":
+				out := h.request(http.MethodPost, "/ingest", h.payload(h.workspace, "manual"), agentHeaders(codexToken), http.StatusAccepted, "")
+				inboxID, _ := out["inbox_id"].(string)
+				item, err := h.store.GetInboxItem(ctx, inboxID)
+				if err != nil || item.AgentID != codex.ID || item.ProjectID != h.project.ID {
+					t.Fatalf("expected Codex capture for %s, got %+v, %v", h.project.ID, item, err)
+				}
+				if err := h.store.MarkCaptureReceiptSaved(ctx, item.CaptureKey, "codex-entry"); err != nil {
+					t.Fatal(err)
+				}
+				receipt, err := h.store.GetCaptureReceipt(ctx, item.CaptureKey)
+				if err != nil || receipt.UserID != codex.PrincipalID || receipt.Status != "saved" || receipt.UpdatedAt < domain.FormatUTCMicro(later) {
+					t.Fatalf("expected a later saved receipt for the shared principal, got %+v, %v", receipt, err)
+				}
+			case "legacy shared principal":
+				h.saveReceipt(h.project.DatasetID, "shared-principal-receipt", later)
+			case "legacy empty user":
+				if _, err := h.store.DB().ExecContext(ctx, `INSERT INTO conversation
+					(capture_key,dataset_id,agent_id,user_id,capture_phase,receipt_status,receipt_updated_at)
+					VALUES ('empty-user-receipt',?,'','','saved','saved',?)`, h.project.DatasetID, domain.FormatUTCMicro(later)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			h.assertDiagnostic("/ingest", "dataset_write_denied", "project_write_denied")
+		})
+	}
+}
+
 func TestConnectionsReconcileBindingClearsHookErrors(t *testing.T) {
 	for _, field := range []string{"key_file", "host_profile"} {
 		t.Run(field, func(t *testing.T) {

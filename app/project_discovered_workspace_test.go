@@ -221,6 +221,75 @@ func TestProjectCreateAgentAuthorizationOptOut(t *testing.T) {
 	assertProjectCreationIngest(t, srv.Handler(), piToken, workspace, project, http.StatusAccepted)
 }
 
+func TestProjectCreateAgentToggleAfterRejectedSave(t *testing.T) {
+	agent := AccessAgent{ID: "codex-agent", Name: "Codex", Kind: "codex"}
+	var agentConnected atomic.Bool
+	rejectSave := make(chan struct{})
+	a, updates := newProjectCreationTestApp(t, "project-create-rejection-management-token", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/projects":
+			directory := AccessDirectory{Revision: 1}
+			if agentConnected.Load() {
+				directory.Revision++
+				directory.Agents = []AccessAgent{agent}
+			}
+			_ = json.NewEncoder(w).Encode(directory)
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/projects":
+			select {
+			case <-rejectSave:
+				http.Error(w, `{"error":"conflict"}`, http.StatusConflict)
+			case <-t.Context().Done():
+			}
+		case r.URL.Path == "/v1/linkable-datasets" || r.URL.Path == "/v1/discovered-workspaces":
+			_, _ = io.WriteString(w, `[]`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	a.openProjectCreation("")
+	drainReading(t, updates, func() bool { return !a.projectCreate.Loading })
+	s := &a.projectCreate
+	if len(a.access.Directory.Agents) != 0 || s.AgentAccess != nil {
+		t.Fatalf("expected no agents or authorization at open, got %v and %v", a.access.Directory.Agents, s.AgentAccess)
+	}
+
+	s.Name, s.Folder = "demo-project", t.TempDir()
+	agentConnected.Store(true)
+	a.RefreshProjectDirectory()
+	a.submitProjectCreation()
+	drainReading(t, updates, func() bool { return !a.access.Loading })
+	if !s.Saving || !s.Submitted || len(a.access.Directory.Agents) != 1 || s.AgentAccess != nil {
+		t.Fatalf("expected one agent with an uninitialized map during save, got state %+v, agents %v", s, a.access.Directory.Agents)
+	}
+	close(rejectSave)
+	drainReading(t, updates, func() bool { return !s.Saving && !s.Submitted })
+	if !s.Open || s.Message == "" {
+		t.Fatalf("expected the dialog to reopen for editing with a rejection message, got %+v", s)
+	}
+
+	assertToggle := func(t *testing.T) {
+		t.Helper()
+		tt := ui.NewTester(a.View, 1200, 820)
+		for _, want := range []string{"none", "maintain"} {
+			clickProjectUI(t, tt, "授权 Agent："+agent.Name)
+			if got := s.AgentAccess[agent.ID]; got != want {
+				t.Fatalf("agent access = %q, want %q", got, want)
+			}
+		}
+	}
+	t.Run("after rejection", func(t *testing.T) {
+		if got := s.AgentAccess[agent.ID]; got != "maintain" {
+			t.Fatalf("agent access after rejection = %q, want maintain", got)
+		}
+		captureProjectAuthorizationView(t, "project-create-after-rejected-save", a.View)
+		assertToggle(t)
+	})
+	t.Run("nil map on toggle", func(t *testing.T) {
+		s.AgentAccess = nil
+		assertToggle(t)
+	})
+}
+
 func TestProjectCreationOmitsAgentAccessAfterRetirementOrForProtectedName(t *testing.T) {
 	for _, tc := range []struct {
 		desc, name       string

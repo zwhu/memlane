@@ -132,6 +132,12 @@ func (a *App) projectCreateAgentSection(c *ui.Context) {
 								if enabled {
 									level = "maintain"
 								}
+								if s.AgentAccess == nil {
+									a.syncProjectCreateAgentAccess()
+								}
+								if s.AgentAccess == nil {
+									s.AgentAccess = make(map[string]string)
+								}
 								s.AgentAccess[agent.ID] = level
 							}).Label("授权 Agent：" + displayName).Disabled(disabled)
 						})
