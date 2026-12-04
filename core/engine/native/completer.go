@@ -228,6 +228,18 @@ func (h HTTPCompleter) complete(ctx context.Context, req CompletionRequest) (Com
 	})}
 	defer body.Close()
 	if res.StatusCode != http.StatusOK {
+		if res.StatusCode == http.StatusBadGateway && len(req.JSONSchema) > 0 && field(cfg, "mode") == "agent_bridge" {
+			data, readErr := readBodyWithIdleTimeout(ctx, body, 16384, h.IdleReadTimeout)
+			if readErr != nil {
+				return out, choice, readErr
+			}
+			var rejected struct {
+				Error struct{ Code string }
+			}
+			if json.Unmarshal(data, &rejected) == nil && rejected.Error.Code == "codex_model_unavailable" {
+				return out, choice, &engine.EngineError{StatusCode: res.StatusCode, Code: rejected.Error.Code}
+			}
+		}
 		if len(req.JSONSchema) > 0 && (res.StatusCode == 400 || res.StatusCode == 422) {
 			return out, choice, &schemaError{"completion_schema_unsupported"}
 		}

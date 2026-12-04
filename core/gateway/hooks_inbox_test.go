@@ -705,6 +705,43 @@ func TestInboxDeliveryTimeoutReportsArchiveEvidence(t *testing.T) {
 	}
 }
 
+func TestMissingCodexModelOffersManualChange(t *testing.T) {
+	ctx := t.Context()
+	s, store, fake := testServer(t, nil)
+	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, http.StatusOK)
+	before, err := store.GetGenerationState(ctx)
+	must(t, err)
+	fake.extractErr = errors.New("codex_model_unavailable")
+	agentRequest(t, s, "/ingest", `{"project_id":"p","session_id":"s","message_id":"m","content":{"question":"q","answer":"a"}}`, http.StatusAccepted)
+	processExpectedInboxWork(t, s)
+	stats, err := s.Inbox().Summary(ctx, "p")
+	must(t, err)
+	after, err := store.GetGenerationState(ctx)
+	must(t, err)
+	if stats.Failed != 1 || len(stats.RecentFailures) != 1 || stats.RecentFailures[0].ErrorCode != "codex_model_unavailable" ||
+		!strings.Contains(stats.RecentFailures[0].Summary, "原文已保存在本机") ||
+		before.ActiveProfileID != after.ActiveProfileID || before.ActiveRevision != after.ActiveRevision {
+		t.Fatalf("unexpected failure or active model change: %+v, before=%+v after=%+v", stats.RecentFailures, before, after)
+	}
+
+	for _, raw := range []string{
+		"codex_model_unavailable",
+		"extract inbox: codex_model_unavailable",
+		"extract inbox: HTTP 502: codex_model_unavailable: bridge_request_id=0123abcd1234abcd0123abcd1234abcd",
+	} {
+		code, summary, action := describeInboxFailure(raw)
+		if code != "codex_model_unavailable" || !strings.Contains(summary, "找不到") ||
+			!strings.Contains(action, "记忆提炼") || !strings.Contains(action, "一键重试") {
+			t.Errorf("missing model %q: %q / %q / %q", raw, code, summary, action)
+		}
+	}
+	for _, raw := range []string{"codex_process_unavailable", "dial tcp: connection refused", "codex_model_unavailable_detail"} {
+		if code, _, _ := describeInboxFailure(raw); code == "codex_model_unavailable" {
+			t.Errorf("unrelated failure %q offered a model change", raw)
+		}
+	}
+}
+
 func TestDescribeInboxFailureEngineInternalError(t *testing.T) {
 	cases := []struct {
 		raw         string

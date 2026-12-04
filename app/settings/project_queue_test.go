@@ -788,6 +788,39 @@ func TestCaptureStatusFormatting(t *testing.T) {
 	}
 }
 
+func TestMissingCodexModelOpensSettingsForManualChange(t *testing.T) {
+	a, q := projectQueueFixture()
+	q.InboxPending = 0
+	q.LastError = "codex_model_unavailable"
+	q.RecentFailures = []api.InboxFailure{{ErrorCode: q.LastError, LastError: q.LastError,
+		Summary: "Codex 找不到当前提炼模型。原文已保存在本机", LastErrorAt: sampleStatusTime,
+		NextAction: "请在「记忆提炼」设置中更换模型，启用后回到这里点「一键重试」。"}}
+	p := a.access.Directory.Projects[0]
+	t.Cleanup(func() { applyAppearance(false) })
+	view := func(c *ui.Context) {
+		applyAppearance(a.effectiveDark(c.Theme().Dark))
+		ui.Themed(c, homeTheme).Fill().Background(a.tokens().Bg).Children(func() { a.projectQueueSection(c, p) })
+	}
+	var tt *ui.Tester
+	for _, appearance := range []string{"light", "dark"} {
+		a.appearance = appearance
+		tt = ui.NewTester(view, 1200, 820)
+		tt.SetScale(2)
+		tt.SetDark(appearance == "dark")
+		tt.SetPreferences(ui.Preferences{ReduceMotion: true})
+		tt.Advance(time.Second)
+		tt.Frame()
+		if !tt.HasText("打开提炼设置") || !tt.HasText("Codex 找不到当前提炼模型") {
+			t.Fatalf("missing action in %s: %v", appearance, tt.Texts())
+		}
+		fixtureImage(t, tt, "missing-codex-model-"+appearance)
+	}
+	clickProjectUI(t, tt, "打开提炼设置")
+	if a.access.SettingsSection != "记忆提炼" || a.access.OpenProject != "" || q.InboxRetryBusy || a.integrations.HandoffOpen {
+		t.Fatal("expected navigation to model settings only")
+	}
+}
+
 func TestProjectQueueShowsExtractionAttemptEvidence(t *testing.T) {
 	a, q := projectQueueFixture()
 	q.InboxFailed = 1

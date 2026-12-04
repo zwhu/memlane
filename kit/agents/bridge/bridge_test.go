@@ -89,6 +89,19 @@ func makeRequest(t *testing.T, structured bool) *ParsedRequest {
 	return req
 }
 
+func TestCodexMissingModelCodes(t *testing.T) {
+	for _, tc := range []struct{ tag, message, want string }{
+		{"modelNotFound", "", "codex_model_unavailable"},
+		{"other", `{"status":404,"error":{"code":"model_not_found","message":"private detail"}}`, "codex_model_unavailable"},
+		{"other", `{"status":404,"error":{"code":"unknown_endpoint","message":"model_not_found"}}`, "codex_model_failed"},
+	} {
+		err := remoteError(map[string]any{"codexErrorInfo": tc.tag, "message": tc.message})
+		if err.Code != tc.want {
+			t.Errorf("got %s, want %s", err.Code, tc.want)
+		}
+	}
+}
+
 func TestCodexAndTraeProtocol(t *testing.T) {
 	t.Cleanup(CloseAllPools)
 	for _, test := range []struct {

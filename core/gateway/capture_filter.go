@@ -70,8 +70,12 @@ func (s *Server) listFilteredCaptures(w http.ResponseWriter, r *http.Request) {
 }
 
 var bridgeFailureReceipt = regexp.MustCompile(`(?m)(?:^|: )HTTP 502: ([a-z0-9_]+): bridge_request_id=[a-f0-9]{32}$`)
+var missingCodexModel = regexp.MustCompile(`(?m)(?:^|: )codex_model_unavailable(?:: bridge_request_id=[a-f0-9]{32})?$`)
 
 func describeInboxFailure(rawErr string) (code, summary, nextAction string) {
+	if missingCodexModel.MatchString(rawErr) {
+		return "codex_model_unavailable", "Codex 找不到当前提炼模型", "请在「记忆提炼」设置中更换模型，启用后回到这里点「一键重试」。"
+	}
 	if match := bridgeFailureReceipt.FindStringSubmatch(rawErr); len(match) != 0 && engine.IsBridgeExtractionFailure(match[1]) {
 		code = match[1]
 		switch code {

@@ -167,7 +167,7 @@ func (p *agentModelPicker) prefillCurrentCLI(actual AgentModelDefaults) {
 	p.PrefillCLI = false
 	i, found := p.selectedModel()
 	if !found {
-		if len(p.Models) > 0 {
+		if p.Draft.Model == "" && len(p.Models) > 0 {
 			p.selectModel(0)
 		}
 		return
@@ -297,6 +297,9 @@ func (a *Controller) agentModelPickerFields(c *ui.Context, locked bool) {
 	models := make([]kitui.SelectOption, 0, len(p.Models)+1)
 	modelIndex, found := p.selectedModel()
 	if !found {
+		if p.Draft.Model != "" {
+			kitui.Text(c, tok, "可选列表中没有「"+p.Draft.Model+"」，请重新选择。", kitui.RoleBody)
+		}
 		models = append(models, kitui.SelectOption{Value: "", Label: "选择模型"})
 	}
 	for i, model := range p.Models {

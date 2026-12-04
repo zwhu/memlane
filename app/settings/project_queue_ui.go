@@ -107,6 +107,9 @@ func (a *Controller) projectQueueSection(c *ui.Context, p AccessProject) {
 					DescExtra: func() { kitui.Text(c, tok, headline+" · "+detail, kitui.RoleBody).FillWidth().MinWidth(0) },
 					Leading:   func() { kitui.StatusDot(c, tok, "fail") },
 					Control: func() {
+						if len(q.RecentFailures) > 0 && q.RecentFailures[0].ErrorCode == "codex_model_unavailable" {
+							kitui.SmallButton(c, tok, "打开提炼设置", nil, a.openSettingsFromDeferredBanner)
+						}
 						if tech != "" {
 							label := "查看技术详情"
 							if q.ShowFailureTech {

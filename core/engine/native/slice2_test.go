@@ -1664,6 +1664,23 @@ func TestNoticeNativeAttribution(t *testing.T) {
 	}
 }
 
+func TestHTTPBridgePreservesMissingCodexModel(t *testing.T) {
+	h := HTTPCompleter{Client: &http.Client{Transport: transportFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusBadGateway, Body: io.NopCloser(strings.NewReader(
+			`{"error":{"code":"codex_model_unavailable","message":"private upstream detail"}}`))}, nil
+	})}}
+	for _, mode := range []string{"agent_bridge", "provider"} {
+		_, err := h.Complete(t.Context(), CompletionRequest{
+			GenerationConfig: map[string]any{"mode": mode, "endpoint": "http://127.0.0.1/v1", "model": "retired", "api_key": "local"},
+			JSONSchema:       json.RawMessage(`{"type":"object"}`),
+		})
+		if err == nil || strings.Contains(err.Error(), "private upstream detail") ||
+			(completionErrorCode(err) == "codex_model_unavailable") != (mode == "agent_bridge") {
+			t.Errorf("%s returned %v", mode, err)
+		}
+	}
+}
+
 func TestHTTPCompleterPreservesNamespacedModelsAcrossProbeAndComplete(t *testing.T) {
 	for _, tc := range []struct{ provider, model, envModel string }{
 		{"custom", "deepseek/deepseek-chat", "openai/deepseek/deepseek-chat"},

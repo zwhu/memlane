@@ -58,6 +58,8 @@ Codex 画像使用官方 `exec --ignore-user-config` 后显式传入所需模型
 
 设置及初始化共用解析结果展示宿主模型、显式思考级别与服务 tier。常规设置另行展示已启用的提炼专用修订与编辑中的候选。
 
+提炼时收到 Codex 明确的模型缺失回执，项目管理会提示「Codex 找不到当前提炼模型」，并提供「打开提炼设置」入口。打开设置只导航到记忆提炼页。为提炼单独选择模型时，如果原型号已从 Agent 的可选列表移除，编辑器显示原型号，由用户选择替代型号并确认启用。之后可回到项目管理点「一键重试」，使用已保存的原文重新提炼。
+
 **统一启动、防脑裂门控与热切换状态机契约（2026-11-27 同步）**：
 - **Store 单一真相与 `expectedDigest` 防脑裂门控**：`core/gateway/inbox_worker.go` 的 `expectedDigest()` 严禁向引擎调用 `ModelStatus`/`Health` 取回引擎自身 digest 反向背书；必须仅基于 `core/domain`（`memlane.sqlite3`）已提交的 `active` 配置按与 `engines/cognee/llm_config.py:compute_model_digest` 一致的规范计算预期 digest，并核查 `startup_error == ""` 且 `generation_handoffs` 中无在途 `applying`/`result_unknown` 交接。若无有效 `active`、启动应用失败或存在未核实交接，后台必须暂停 `Extract`（保留收件箱任务为 `pending` 待核实后自动恢复，不丢失数据、不使用未确认模型）。在 `agent_bridge` 启用 `FollowAgentDefaults: true` 时，预期 digest 按 Store 中已提交的 `active` 路由配置计算，不因本机 CLI 默认模型切换而误判卡死。
 - **启动应用唯一 `operation_id` 与失败可见性**：`cmd/memlane/daemon.go` 调用 `Server.ApplyActiveGeneration` 时不再静默吞错放行；每次启动应用生成唯一 `operation_id`（`startup-<random>`），避免引擎存活期重放不同配置撞 `engines/cognee/handoff.py` 的 `409 operation_id_conflict`。启动应用失败时持久化并内存记录 `startup_error`，同步暂停提炼并在 `GET /api/generation` 如实暴露。

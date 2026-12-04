@@ -175,6 +175,40 @@ func TestAgentModelPickerSavesAndValidatesBeforeStandardHandoff(t *testing.T) {
 	}
 }
 
+func TestMissingAgentModelRequiresManualSelection(t *testing.T) {
+	a := newTestHost(Config{}, nil)
+	p := &a.integrations.AgentModelPicker
+	p.PrefillCLI = true
+	p.Draft = GenerationProfile{BridgeKind: "codex", AgentModelMode: "custom", Model: "retired"}
+	p.Models = []agentModelOption{{Model: "available"}}
+	p.prefillCurrentCLI(AgentModelDefaults{Model: "retired"})
+	t.Cleanup(func() { applyAppearance(false) })
+	var tt *ui.Tester
+	for _, appearance := range []string{"light", "dark"} {
+		dark := appearance == "dark"
+		applyAppearance(dark)
+		tt = ui.NewTester(func(c *ui.Context) {
+			ui.Themed(c, homeTheme).Fill().Background(a.tokens().Bg).Children(func() {
+				ui.Column(c).FillWidth().Padding(16).Children(func() { a.agentModelPickerFields(c, false) })
+			})
+		}, 720, 240)
+		tt.SetScale(2)
+		tt.SetDark(dark)
+		tt.SetPreferences(ui.Preferences{ReduceMotion: true})
+		tt.Advance(time.Second)
+		tt.Frame()
+		fixtureImage(t, tt, "missing-model-picker-"+appearance)
+	}
+	if p.Draft.Model != "retired" || !tt.HasText("可选列表中没有「retired」") || !tt.HasText("选择模型") || p.canApply(agentModelPickerFixture()) {
+		t.Fatalf("missing model was not left for the user to choose: %+v, %v", p.Draft, tt.Texts())
+	}
+	clickProjectUI(t, tt, "选择模型")
+	clickProjectUI(t, tt, "available")
+	if p.Draft.Model != "available" || tt.HasText("可选列表中没有") || !p.canApply(agentModelPickerFixture()) {
+		t.Fatalf("manual selection did not clear the notice: %+v, %v", p.Draft, tt.Texts())
+	}
+}
+
 func TestAgentModelPickerCatalogOnlyBridgeCanUseCustomModel(t *testing.T) {
 	a := newTestHost(Config{}, nil)
 	g := GenerationDirectory{

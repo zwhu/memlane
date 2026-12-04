@@ -85,6 +85,9 @@ func remoteError(raw any) *BridgeError {
 		var detail map[string]any
 		if decode([]byte(text(row["message"])), &detail) == nil {
 			body := object(detail["error"])
+			if body["code"] == "model_not_found" {
+				return fault("codex_model_unavailable", 502)
+			}
 			if body["code"] == "invalid_json_schema" {
 				return fault("codex_schema_unsupported", 400)
 			}
