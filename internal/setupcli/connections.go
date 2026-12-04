@@ -843,12 +843,10 @@ func (s *session) hostHookOptions(host agents.DetectedHost) (hooks.InstallOption
 	if !filepath.IsAbs(root) || checkPath(root) != nil || hooks.ValidateGatewayURL(s.config.Control.URL) != nil {
 		return hooks.InstallOptions{}, false
 	}
-	sum := sha256.Sum256([]byte(host.ProfileDir))
-	keyName := host.Kind + "-" + hex.EncodeToString(sum[:12])
 	policy := s.hookConflictPolicyFor(host)
 	return hooks.InstallOptions{
 		Host: host.Kind, ProfileDir: host.ProfileDir, HomeDir: s.HomeDir, BinaryPath: s.hookBinaryPath(host),
-		GatewayURL: s.config.Control.URL, KeyFile: filepath.Join(root, "agent-keys", keyName+".token"),
+		GatewayURL: s.config.Control.URL, KeyFile: hooks.AgentKeyPath(root, host.Kind, host.ProfileDir),
 		MCPConfigPath:  hooks.DefaultHostMCPConfigPath(host.Kind, s.HomeDir),
 		ConflictPolicy: &policy,
 	}, true
@@ -940,7 +938,7 @@ func (s *session) configureHostHooks(kind string, repair bool) {
 		s.block(ExitNeedsReview, "hook_binding_update_failed")
 		return
 	}
-	sha := hookPreviewSHA(res.Previews, plan)
+	sha := hookPreviewSHA(res.ReviewedFiles(), plan)
 	s.Artifacts.ReviewedSHA = sha
 	hostConfigChanged := len(res.Previews) != 0
 	needsEdit := hostConfigChanged || plan.Changed
@@ -978,12 +976,7 @@ func (s *session) configureHostHooks(kind string, repair bool) {
 	}
 	hostEditFailed := false
 	editHost := func() error {
-		if !hostConfigChanged {
-			return nil
-		}
-		opts.Apply = true
-		applied, err := s.InstallHostConfigFn(opts)
-		if !s.hookResultOK(host, applied, err) {
+		if err := hooks.ApplyHostInstallResult(res); !s.hookResultOK(host, res, err) {
 			hostEditFailed = true
 			return errors.New("host configuration edit failed")
 		}
@@ -1020,17 +1013,6 @@ func (s *session) configureHostHooks(kind string, repair bool) {
 	}
 }
 
-func hookBindingUpdateFor(host agents.DetectedHost, opts hooks.InstallOptions) hooks.HookBindingUpdate {
-	return hooks.HookBindingUpdate{
-		Host:       host.Kind,
-		ProfileDir: host.ProfileDir,
-		AgentID:    strings.TrimSuffix(filepath.Base(opts.KeyFile), ".token"),
-		KeyFile:    opts.KeyFile,
-		GatewayURL: opts.GatewayURL,
-		BinaryPath: opts.BinaryPath,
-	}
-}
-
 func (s *session) previewHookBindingChange(host agents.DetectedHost, opts hooks.InstallOptions) (hooks.HookBindingPlan, error) {
 	if host.Kind == agents.HostPi {
 		return hooks.HookBindingPlan{}, nil
@@ -1039,7 +1021,7 @@ func (s *session) previewHookBindingChange(host agents.DetectedHost, opts hooks.
 	if err != nil {
 		return hooks.HookBindingPlan{}, err
 	}
-	return hooks.PlanHookBindingUpsert(bindingPath, s.storeRoot(), opts.GatewayURL, []hooks.HookBindingUpdate{hookBindingUpdateFor(host, opts)}, false)
+	return hooks.PlanHookBindingUpsert(bindingPath, s.storeRoot(), opts.GatewayURL, []hooks.HookBindingUpdate{hooks.NewHookBindingUpdate(opts, s.hookAgentID(host, opts.KeyFile), hooks.ManagedHooksVersion)}, false)
 }
 
 func (s *session) hookRegistrationNeedsReconcile(host agents.DetectedHost, keyFile string) bool {
@@ -1052,28 +1034,40 @@ func (s *session) hookRegistrationNeedsReconcile(host agents.DetectedHost, keyFi
 		return false
 	}
 	id := strings.TrimSuffix(filepath.Base(keyFile), ".token")
-	var directory struct {
-		Connections []struct {
-			ID              string `json:"instance_id"`
-			Kind            string `json:"kind"`
-			Profile         string `json:"profile"`
-			NeedsHookRepair bool   `json:"needs_hook_repair"`
-			Capture         *struct {
-				Reason string `json:"reason"`
-			} `json:"capture"`
-		} `json:"connections"`
-	}
+	var directory controlplane.ConnectionsDirectory
 	if err := client.Request(s.ctx, "GET", "/api/connections", nil, &directory); err != nil {
 		return false
 	}
 	for _, row := range directory.Connections {
-		if row.ID == id {
+		if matchesHookProfile(host, row) || row.ID == id && row.Kind == host.Kind {
 			return row.NeedsHookRepair || (row.Capture != nil && row.Capture.Reason == "hook_binding_mismatch") ||
 				(strings.TrimSpace(host.ProfileDir) != "" && strings.TrimSpace(row.Profile) != "" &&
-					filepath.Clean(row.Profile) != filepath.Clean(host.ProfileDir))
+					!matchesHookProfile(host, row))
 		}
 	}
 	return false
+}
+
+func matchesHookProfile(host agents.DetectedHost, row controlplane.AgentConnection) bool {
+	_, profile := hooks.CanonicalHookProfileKey(host.ProfileDir)
+	_, registeredProfile := hooks.CanonicalHookProfileKey(row.Profile)
+	return row.AgentRegistered && row.Kind == host.Kind && profile != "" && registeredProfile == profile
+}
+
+func (s *session) hookAgentID(host agents.DetectedHost, keyFile string) string {
+	if owner, ok := s.inspectOwner(); ok {
+		if client := s.liveClient(owner); client != nil {
+			var directory controlplane.ConnectionsDirectory
+			if err := client.Request(s.ctx, "GET", "/api/connections", nil, &directory); err == nil {
+				for _, row := range directory.Connections {
+					if matchesHookProfile(host, row) {
+						return row.ID
+					}
+				}
+			}
+		}
+	}
+	return strings.TrimSuffix(filepath.Base(keyFile), ".token")
 }
 
 // Registration grants the Agent a principal with default access set to none.
@@ -1087,7 +1081,7 @@ func (s *session) registerHookAgent(host agents.DetectedHost, keyFile string) bo
 		s.HumanSteps = append(s.HumanSteps, "启动 Memlane 服务后，重新预览并确认接入，以登记 Agent 身份。")
 		return false
 	}
-	id := strings.TrimSuffix(filepath.Base(keyFile), ".token")
+	id := s.hookAgentID(host, keyFile)
 	var directory struct {
 		Agents []struct {
 			ID        string `json:"id"`
@@ -1099,7 +1093,7 @@ func (s *session) registerHookAgent(host agents.DetectedHost, keyFile string) bo
 	if err := client.Request(s.ctx, "GET", "/api/agents", nil, &directory); err != nil {
 		return false
 	}
-	request := map[string]any{"id": id, "kind": host.Kind, "key_file": keyFile, "host_profile": host.ProfileDir}
+	request := map[string]any{"id": id, "kind": host.Kind, "key_file": keyFile, "host_profile": host.ProfileDir, "reconcile": true}
 	reconcile := false
 	for _, row := range directory.Agents {
 		if row.ID == id {
@@ -1107,7 +1101,6 @@ func (s *session) registerHookAgent(host agents.DetectedHost, keyFile string) bo
 				return false
 			}
 			reconcile = true
-			request["reconcile"] = true
 			break
 		}
 	}
@@ -1270,17 +1263,15 @@ func (s *session) attachHookReceipts(client *controlplane.Client, hosts []agents
 		if !out.Detected || out.NeedsHookRepair || out.NeedsHookTrust {
 			continue
 		}
-		var expectedID string
-		for _, host := range hosts {
-			if host.Kind == out.Kind {
-				if opts, ok := s.hostHookOptions(host); ok {
-					expectedID = strings.TrimSuffix(filepath.Base(opts.KeyFile), ".token")
-				}
+		var host agents.DetectedHost
+		for _, candidate := range hosts {
+			if candidate.Kind == out.Kind {
+				host = candidate
 				break
 			}
 		}
 		for _, row := range directory.Connections {
-			if row.Kind != out.Kind || expectedID == "" || row.ID != expectedID || !row.AgentRegistered {
+			if !matchesHookProfile(host, row) {
 				continue
 			}
 			out.ID = safeInstanceID(row.ID)

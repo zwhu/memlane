@@ -1,6 +1,7 @@
 package agents
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -123,10 +124,10 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode, expected string
 		return err
 	}
 	defer dir.Close()
-	return atomicWriteFileAt(dir, name, data, perm, expected, limit)
+	return atomicWriteFileAt(dir, name, data, perm, expected, limit, false)
 }
 
-func atomicWriteFileAt(dir *os.File, name string, data []byte, perm os.FileMode, expected string, limit int64) error {
+func atomicWriteFileAt(dir *os.File, name string, data []byte, perm os.FileMode, expected string, limit int64, create bool) error {
 	if perm == 0 {
 		perm = 0o600
 	}
@@ -150,6 +151,9 @@ func atomicWriteFileAt(dir *os.File, name string, data []byte, perm os.FileMode,
 	}
 	if err = temp.Close(); err != nil {
 		return err
+	}
+	if create {
+		return unix.Linkat(int(dir.Fd()), temp.Name(), int(dir.Fd()), name, 0)
 	}
 	if expected != "" {
 		current, err := readWriteTarget(dir, name, limit)
@@ -176,6 +180,14 @@ func ApplyEditPreview(preview EditPreview, perm os.FileMode) error {
 	if digest(preview.Before) != preview.BeforeSHA256 || digest(preview.After) != preview.AfterSHA256 {
 		return fmt.Errorf("invalid edit preview")
 	}
+	if preview.Before == nil && preview.Changed {
+		dir, name, err := openParentWithCreation(preview.Path, true)
+		if err != nil {
+			return err
+		}
+		defer dir.Close()
+		return atomicWriteFileAt(dir, name, preview.After, perm, "", 0, true)
+	}
 	limit := int64(max(configLimit, len(preview.Before)))
 	if preview.BeforeSHA256 != preview.AfterSHA256 {
 		return atomicWriteFile(preview.Path, preview.After, perm, preview.BeforeSHA256, limit)
@@ -188,6 +200,24 @@ func ApplyEditPreview(preview EditPreview, perm os.FileMode) error {
 		return errors.New("edit preview is stale")
 	}
 	return nil
+}
+
+func RemoveReviewedFile(path string, before []byte) error {
+	editMu.Lock()
+	defer editMu.Unlock()
+	dir, name, err := openParent(path)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	current, err := readWriteTarget(dir, name, int64(len(before)))
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(current, before) {
+		return errors.New("edit preview is stale")
+	}
+	return unix.Unlinkat(int(dir.Fd()), name, 0)
 }
 
 func canonicalSystemPath(path string) string {

@@ -1224,7 +1224,7 @@ func TestContractConnectionsReturnsRichCaptureAndProfileState(t *testing.T) {
 	// agent-pi: a managed binding requires the executable extension.
 	piRow := byID["agent-pi"]
 	piProfile := filepath.Join(home, ".pi", "agent")
-	if piRow["status"] != "registered" || piRow["detected"] != true ||
+	if piRow["status"] != "staging_not_complete" || piRow["detected"] != true ||
 		piRow["profile"] != piProfile || piRow["new_sessions"] != float64(0) ||
 		piRow["needs_hook_repair"] != true || piRow["capture"] != nil {
 		t.Fatalf("binding alone marked Pi installed: %+v", piRow)
@@ -1253,7 +1253,7 @@ func TestContractConnectionsReturnsRichCaptureAndProfileState(t *testing.T) {
 
 	// agent-traex: registered & detected, but NO managed hook and NO capture receipts -> stays registered.
 	traexRow := byID["agent-traex"]
-	if traexRow["status"] != "registered" || traexRow["detected"] != true ||
+	if traexRow["status"] != "staging_not_complete" || traexRow["detected"] != true ||
 		traexRow["profile"] != filepath.Join(home, ".trae") || traexRow["capture"] != nil ||
 		traexRow["needs_hook_repair"] != false {
 		t.Fatalf("unexpected agent-traex connection row: %+v", traexRow)
@@ -1342,7 +1342,7 @@ func TestContractConnectionsTraeXCLIHooksDetection(t *testing.T) {
 		t.Fatal(err)
 	}
 	row := fetchTraeX()
-	if row["status"] != "registered" || row["needs_hook_repair"] != false || row["capture"] != nil || row["environment_verified"] != nil {
+	if row["status"] != "staging_not_complete" || row["needs_hook_repair"] != false || row["capture"] != nil || row["environment_verified"] != nil {
 		t.Fatalf("third-party-only traex row mismatch: %+v", row)
 	}
 
@@ -1351,7 +1351,7 @@ func TestContractConnectionsTraeXCLIHooksDetection(t *testing.T) {
 		t.Fatal(err)
 	}
 	row = fetchTraeX()
-	if row["status"] != "registered" || row["needs_hook_repair"] != true || row["capture"] != nil || row["environment_verified"] != nil {
+	if row["status"] != "staging_not_complete" || row["needs_hook_repair"] != true || row["capture"] != nil || row["environment_verified"] != nil {
 		t.Fatalf("deprecated-only traex hook must not report active and must request repair: %+v", row)
 	}
 

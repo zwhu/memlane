@@ -3,19 +3,21 @@ package hooks
 import (
 	"bytes"
 	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/zwhu/memlane/engine/skills"
+	"github.com/zwhu/memlane/kit/agents"
 )
 
 const (
-	MemlaneRecallSkillName   = "memlane-recall"
-	memlaneRecallSkillMarker = "managed-by: memlane"
+	MemlaneRecallSkillVersion = 1
+	MemlaneRecallSkillName    = "memlane-recall"
+	memlaneRecallSkillMarker  = "managed-by: memlane"
 )
 
 type SkillInstallOptions struct {
@@ -24,9 +26,11 @@ type SkillInstallOptions struct {
 }
 
 type SkillInstallResult struct {
-	Path   string
-	Action string // "created" | "updated" | "unchanged" | "skipped_user_modified" | "removed" | "not_installed"
-	SHA256 string
+	Path            string
+	Action          string // "created" | "updated" | "unchanged" | "skipped_user_modified" | "removed" | "not_installed"
+	SHA256          string
+	Version         int
+	PreviousVersion int
 }
 
 func MemlaneRecallSkillPath(homeDir string) (string, error) {
@@ -43,48 +47,65 @@ func MemlaneRecallSkillPath(homeDir string) (string, error) {
 
 // InstallHostSkill installs or updates the managed memlane-recall SKILL.md
 // independently of InstallHostConfig (preserving DG007 preview counts).
-// If an existing SKILL.md does not carry the `managed-by: memlane` marker,
-// it is treated as user-owned and never overwritten.
+// Only an unmodified official release is eligible for automatic upgrade.
 func InstallHostSkill(opts SkillInstallOptions) (SkillInstallResult, error) {
 	target, err := MemlaneRecallSkillPath(opts.HomeDir)
 	if err != nil {
 		return SkillInstallResult{}, err
 	}
 	desired := skills.MemlaneRecallSkillMD
-	sum := sha256.Sum256(desired)
-	digest := hex.EncodeToString(sum[:])
-
-	existing, err := os.ReadFile(target)
+	result := SkillInstallResult{Path: target, Action: "created", SHA256: fmt.Sprintf("%x", sha256.Sum256(desired)), Version: MemlaneRecallSkillVersion}
+	existing, err := agents.SafeReadFile(target, 1<<20)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return SkillInstallResult{}, err
 	}
 	if err == nil {
-		if bytes.Equal(existing, desired) {
-			return SkillInstallResult{Path: target, Action: "unchanged", SHA256: digest}, nil
+		managed, version := parseSkillFrontmatter(existing)
+		result.PreviousVersion = version
+		switch {
+		case bytes.Equal(existing, desired):
+			result.Action = "unchanged"
+			return result, nil
+		case !managed || version >= MemlaneRecallSkillVersion || !isOfficialSkillContent(existing):
+			result.Action, result.Version = "skipped_user_modified", 0
+			return result, nil
 		}
-		if !isManagedSkillContent(existing) {
-			return SkillInstallResult{Path: target, Action: "skipped_user_modified", SHA256: digest}, nil
-		}
-		if opts.DryRun {
-			return SkillInstallResult{Path: target, Action: "updated", SHA256: digest}, nil
-		}
-		if err := writeSkillAtomic(target, desired); err != nil {
+		result.Action = "updated"
+	}
+	if !opts.DryRun {
+		preview := agents.EditPreview{Path: target, Before: existing, After: desired, Changed: true,
+			BeforeSHA256: fmt.Sprintf("%x", sha256.Sum256(existing)), AfterSHA256: result.SHA256}
+		if err := agents.ApplyEditPreview(preview, 0o644); err != nil {
 			return SkillInstallResult{}, err
 		}
-		return SkillInstallResult{Path: target, Action: "updated", SHA256: digest}, nil
 	}
-
-	if opts.DryRun {
-		return SkillInstallResult{Path: target, Action: "created", SHA256: digest}, nil
-	}
-	if err := writeSkillAtomic(target, desired); err != nil {
-		return SkillInstallResult{}, err
-	}
-	return SkillInstallResult{Path: target, Action: "created", SHA256: digest}, nil
+	return result, nil
 }
 
-// UninstallHostSkill removes the managed memlane-recall SKILL.md if and only if
-// it carries the `managed-by: memlane` marker.
+func parseSkillFrontmatter(content []byte) (managed bool, version int) {
+	first, rest, _ := strings.Cut(string(content), "\n")
+	if strings.TrimSuffix(first, "\r") != "---" {
+		return false, 0
+	}
+	for line := range strings.SplitSeq(rest, "\n") {
+		line = strings.TrimRight(line, " \t\r")
+		if line == "---" {
+			return managed, version
+		}
+		if line == memlaneRecallSkillMarker {
+			managed = true
+		}
+		if value, ok := strings.CutPrefix(line, "version:"); ok {
+			n, err := strconv.Atoi(strings.TrimSpace(value))
+			if err == nil && n >= 0 {
+				version = n
+			}
+		}
+	}
+	return false, 0
+}
+
+// UninstallHostSkill removes an unmodified official Memlane skill.
 func UninstallHostSkill(opts SkillInstallOptions) (SkillInstallResult, error) {
 	target, err := MemlaneRecallSkillPath(opts.HomeDir)
 	if err != nil {
@@ -100,68 +121,29 @@ func UninstallHostSkill(opts SkillInstallOptions) (SkillInstallResult, error) {
 	if !info.Mode().IsRegular() {
 		return SkillInstallResult{Path: target, Action: "skipped_user_modified"}, nil
 	}
-	existing, err := os.ReadFile(target)
+	existing, err := agents.SafeReadFile(target, 1<<20)
 	if errors.Is(err, os.ErrNotExist) {
 		return SkillInstallResult{Path: target, Action: "not_installed"}, nil
 	}
 	if err != nil {
 		return SkillInstallResult{}, err
 	}
-	if !isManagedSkillContent(existing) {
+	if managed, _ := parseSkillFrontmatter(existing); !managed || !isOfficialSkillContent(existing) {
 		return SkillInstallResult{Path: target, Action: "skipped_user_modified"}, nil
 	}
 	if opts.DryRun {
 		return SkillInstallResult{Path: target, Action: "removed"}, nil
 	}
-	current, err := os.Lstat(target)
-	if errors.Is(err, os.ErrNotExist) {
-		return SkillInstallResult{Path: target, Action: "not_installed"}, nil
-	}
-	if err != nil {
-		return SkillInstallResult{}, err
-	}
-	if !os.SameFile(info, current) || !current.ModTime().Equal(info.ModTime()) || current.Size() != info.Size() {
-		return SkillInstallResult{Path: target, Action: "skipped_user_modified"}, nil
-	}
-	if err := os.Remove(target); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := agents.RemoveReviewedFile(target, existing); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return SkillInstallResult{}, err
 	}
 	return SkillInstallResult{Path: target, Action: "removed"}, nil
 }
 
-func isManagedSkillContent(content []byte) bool {
-	lines := strings.SplitSeq(string(content), "\n")
-	for line := range lines {
-		if strings.TrimSpace(line) == memlaneRecallSkillMarker {
-			return true
-		}
-	}
-	return false
+var officialSkillDigests = map[string]bool{
+	"618db4852583297343559125734ca759958f0670702866356aba34ad98c5fb1b": true,
 }
 
-func writeSkillAtomic(target string, data []byte) error {
-	dir := filepath.Dir(target)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, ".skill-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return fmt.Errorf("write temp skill: %w", err)
-	}
-	if err := tmp.Chmod(0o644); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	return os.Rename(tmpName, target)
+func isOfficialSkillContent(existing []byte) bool {
+	return bytes.Equal(existing, skills.MemlaneRecallSkillMD) || officialSkillDigests[fmt.Sprintf("%x", sha256.Sum256(existing))]
 }

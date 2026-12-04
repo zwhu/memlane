@@ -54,7 +54,7 @@ try {
   const extension = loaded.extensions[0];
   const declaredTypes = await readFile(join(packageRoot, 'dist/core/extensions/types.d.ts'), 'utf8');
   for (const event of extension.handlers.keys()) assert.ok(declaredTypes.includes(`on(event: "${event}"`), `undeclared pi event: ${event}`);
-  assert.deepEqual([...extension.tools.keys()].sort(), ['cognee_health', 'cognee_recall', 'cognee_remember']);
+  assert.deepEqual([...extension.tools.keys()].sort(), ['cognee_health', 'cognee_recall', 'cognee_remember', 'memlane_query_file_reads', 'memlane_read_archive']);
   const ctx = { cwd: root, sessionManager: { getSessionId: () => 'synthetic-session' } };
   const emit = async (name, value = {}) => {
     let result;

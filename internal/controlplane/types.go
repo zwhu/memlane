@@ -209,6 +209,7 @@ type ServiceMonitorSnapshot struct {
 }
 
 type ConnectionActionResult struct {
+	BackupPath                string          `json:"backup_path,omitempty"`
 	Revision                  int64           `json:"revision"`
 	Connection                AgentConnection `json:"connection"`
 	OperationID               string          `json:"operation_id,omitempty"`
@@ -269,6 +270,7 @@ func (p ConnectionPreview) EffectiveProposedSHA() string {
 }
 
 type ConnectionOperationReceipt struct {
+	BackupPath      string                  `json:"backup_path,omitempty"`
 	Recorded        bool                    `json:"recorded"`
 	OperationID     string                  `json:"operation_id,omitempty"`
 	Revision        int64                   `json:"revision,omitempty"`
@@ -307,5 +309,6 @@ type TraeHooksRepairResult struct {
 	ReviewedSHA               string           `json:"reviewed_sha,omitempty"`
 	ProposedSHA256            string           `json:"proposed_sha256,omitempty"`
 	Summary                   string           `json:"summary,omitempty"`
+	DiffSummary               string           `json:"diff_summary,omitempty"`
 	Connection                *AgentConnection `json:"connection,omitempty"`
 }

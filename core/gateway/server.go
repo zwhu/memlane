@@ -101,6 +101,8 @@ func (m *registryMutex) TryLock() bool {
 func (m *registryMutex) Unlock() { <-m.token() }
 
 type Server struct {
+	preparedConnections map[string]*codexConnectionPreviewView // guarded by registryMu
+
 	cfg          Config
 	handler      http.Handler
 	inbox        *InboxWorker
@@ -320,6 +322,8 @@ func NewServer(cfg Config) (*Server, error) {
 		setter.SetAuthenticator(auth)
 	}
 	s := &Server{
+		preparedConnections: make(map[string]*codexConnectionPreviewView),
+
 		cfg:               cfg,
 		cursors:           cursorCodec{secret},
 		auth:              auth,
@@ -432,6 +436,17 @@ func (s *Server) routes() http.Handler {
 	both("PUT", "/generation/next", s.activateProfile)
 	both("GET", "/agents", s.listAgents)
 	both("GET", "/connections", s.listConnections)
+	both("GET", "/connections/{id}/preview", s.previewConnection)
+	both("POST", "/connections/{id}/prepare", s.prepareConnection)
+	both("POST", "/connections/{id}/activate", s.activateConnection)
+	both("POST", "/connections/{id}/review", s.reviewConnection)
+	both("POST", "/connections/{id}/repair-trae-hooks", s.repairTraeHooks)
+	// Keep operation IDs in their own route namespace, including "preview".
+	operations := http.NewServeMux()
+	for _, version := range []string{"/api", "/v1"} {
+		operations.HandleFunc("GET "+version+"/connections/operations/{op}", s.getConnectionOperation)
+		operations.HandleFunc("POST "+version+"/connections/operations/{op}/reconcile", s.reconcileConnectionOperation)
+	}
 	both("POST", "/agents", s.connectAgent)
 	both("POST", "/agents/{id}/retire", s.retireAgent)
 	mux.HandleFunc("GET /api/agents/conflicts", s.agentConflicts)
@@ -467,6 +482,10 @@ func (s *Server) routes() http.Handler {
 		muxPath, _ := url.PathUnescape(path.Clean(escapedPath))
 		if !completion && (isManagementPath(r.URL.Path) || isManagementPath(cleanPath) || isManagementPath(muxPath)) &&
 			!s.management(w, r) {
+			return
+		}
+		if strings.HasPrefix(muxPath, "/v1/connections/operations/") || strings.HasPrefix(muxPath, "/api/connections/operations/") {
+			operations.ServeHTTP(w, r)
 			return
 		}
 		mux.ServeHTTP(w, r)

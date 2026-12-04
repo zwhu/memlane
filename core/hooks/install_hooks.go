@@ -31,11 +31,18 @@ func (e hookEdit) grouped(doc object, remove bool) error {
 	if e.host == HostTraeIDE && !remove {
 		if version, ok := doc["version"]; !ok {
 			doc["version"] = float64(1)
-			if len(doc) == 1 {
-				doc["hooks"] = object{}
-			}
 		} else if version != float64(1) && version != json.Number("1") {
 			return errors.New("unsupported Trae IDE hooks version")
+		}
+		if _, ok := doc["hooks"]; !ok {
+			groups := object{}
+			for _, event := range hookEvents {
+				if rows, ok := doc[event].([]any); ok {
+					groups[event] = rows
+					delete(doc, event)
+				}
+			}
+			doc["hooks"] = groups
 		}
 	}
 	groups := doc

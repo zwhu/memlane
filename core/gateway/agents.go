@@ -85,6 +85,9 @@ func (s *Server) connectAgent(w http.ResponseWriter, r *http.Request) {
 	defer s.registryMu.Unlock()
 	if in.Reconcile {
 		existing, err := s.cfg.Store.GetAgent(r.Context(), in.ID)
+		if errors.Is(err, domain.ErrNotFound) {
+			existing, err = s.findConnectionAgent(r.Context(), a)
+		}
 		switch {
 		case err == nil:
 			if existing.Kind != in.Kind || existing.Archived || strings.TrimSpace(existing.RetiredAt) != "" {
@@ -125,6 +128,30 @@ func (s *Server) connectAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 201, publicAgent(a))
+}
+
+func (s *Server) findConnectionAgent(ctx context.Context, target domain.Agent) (domain.Agent, error) {
+	registered, err := s.cfg.Store.ListAgents(ctx, false)
+	if err != nil {
+		return domain.Agent{}, err
+	}
+	_, profile := hooks.CanonicalHookProfileKey(target.HostProfile)
+	_, key := hooks.CanonicalHookProfileKey(target.KeyFile)
+	var match domain.Agent
+	for _, a := range registered {
+		_, agentProfile := hooks.CanonicalHookProfileKey(a.HostProfile)
+		_, agentKey := hooks.CanonicalHookProfileKey(a.KeyFile)
+		if a.RetiredAt == "" && a.Kind == target.Kind && (profile != "" && agentProfile == profile || key != "" && agentKey == key) {
+			if match.ID != "" {
+				return domain.Agent{}, domain.ErrConflict
+			}
+			match = a
+		}
+	}
+	if match.ID == "" {
+		return match, domain.ErrNotFound
+	}
+	return match, nil
 }
 
 func (s *Server) retireAgent(w http.ResponseWriter, r *http.Request) {
@@ -247,25 +274,26 @@ type hookErrorView struct {
 }
 
 type connectionView struct {
-	ID                  string                  `json:"instance_id"`
-	Kind                string                  `json:"kind"`
-	Status              string                  `json:"status"`
-	Detected            bool                    `json:"detected"`
-	Registered          bool                    `json:"agent_registered"`
-	Version             string                  `json:"host_version,omitempty"`
-	Profile             string                  `json:"profile,omitempty"`
-	NewSessions         int                     `json:"new_sessions"`
-	NeedsHookRepair     bool                    `json:"needs_hook_repair"`
-	NeedsHookTrust      bool                    `json:"needs_hook_trust,omitempty"`
-	UntrustedHookCount  int                     `json:"untrusted_hook_count,omitempty"`
-	ModifiedHookCount   int                     `json:"modified_hook_count,omitempty"`
-	DisabledHookCount   int                     `json:"disabled_hook_count,omitempty"`
-	UntrustedHookEvents []string                `json:"untrusted_hook_events,omitempty"`
-	LastReceiptAt       float64                 `json:"last_receipt_at,omitempty"`
-	PluginVersion       string                  `json:"plugin_version,omitempty"`
-	EnvironmentVerified bool                    `json:"environment_verified,omitempty"`
-	Capture             *connectionCaptureState `json:"capture,omitempty"`
-	LastHookError       *hookErrorView          `json:"last_hook_error,omitempty"`
+	ID                  string                      `json:"instance_id"`
+	Kind                string                      `json:"kind"`
+	Status              string                      `json:"status"`
+	Detected            bool                        `json:"detected"`
+	Registered          bool                        `json:"agent_registered"`
+	Version             string                      `json:"host_version,omitempty"`
+	Profile             string                      `json:"profile,omitempty"`
+	NewSessions         int                         `json:"new_sessions"`
+	NeedsHookRepair     bool                        `json:"needs_hook_repair"`
+	NeedsHookTrust      bool                        `json:"needs_hook_trust,omitempty"`
+	UntrustedHookCount  int                         `json:"untrusted_hook_count,omitempty"`
+	ModifiedHookCount   int                         `json:"modified_hook_count,omitempty"`
+	DisabledHookCount   int                         `json:"disabled_hook_count,omitempty"`
+	UntrustedHookEvents []string                    `json:"untrusted_hook_events,omitempty"`
+	LastReceiptAt       float64                     `json:"last_receipt_at,omitempty"`
+	PluginVersion       string                      `json:"plugin_version,omitempty"`
+	EnvironmentVerified bool                        `json:"environment_verified,omitempty"`
+	Capture             *connectionCaptureState     `json:"capture,omitempty"`
+	LastHookError       *hookErrorView              `json:"last_hook_error,omitempty"`
+	Preview             *codexConnectionPreviewView `json:"preview,omitempty"`
 }
 
 type managedHookStatus struct {
@@ -574,7 +602,7 @@ func inspectManagedHookStatus(kind, profileDir, binaryPath, expectedGatewayURL, 
 			return managedHookStatus{installed: installed, needsRepair: repair, bindingMismatch: mismatch,
 				pluginVersion: "memlane-pi", configPath: bindingPath, configModAt: fileModUnix(bindingPath)}
 		}
-		return managedHookStatus{needsRepair: repair, bindingMismatch: mismatch}
+		return managedHookStatus{needsRepair: repair, bindingMismatch: mismatch, configPath: bindingPath}
 	}
 
 	exp := hookBindingExpectation{
@@ -783,11 +811,20 @@ func (s *Server) resolveActiveHookErrorSlot(ctx context.Context, a domain.Agent,
 }
 
 func (s *Server) listConnections(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	allAgents, err := s.cfg.Store.ListAgents(ctx, false)
+	s.registryMu.Lock()
+	defer s.registryMu.Unlock()
+	out, revision, err := s.connectionRows(r.Context(), r.URL.Query().Get("force") == "1")
 	if err != nil {
 		writeDomainError(w, err)
 		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"revision": revision, "connections": out})
+}
+
+func (s *Server) connectionRows(ctx context.Context, force bool) ([]connectionView, int, error) {
+	allAgents, err := s.cfg.Store.ListAgents(ctx, false)
+	if err != nil {
+		return nil, 0, err
 	}
 	registered := make([]domain.Agent, 0, len(allAgents))
 	for _, a := range allAgents {
@@ -797,13 +834,11 @@ func (s *Server) listConnections(w http.ResponseWriter, r *http.Request) {
 	}
 	defaults, err := s.cfg.Store.GetRegistryDefaults(ctx)
 	if err != nil {
-		writeDomainError(w, err)
-		return
+		return nil, 0, err
 	}
 	inboxByAgent, receiptByUser, err := s.loadCaptureActivity(ctx)
 	if err != nil {
-		writeDomainError(w, err)
-		return
+		return nil, 0, err
 	}
 	hosts := agents.DetectHosts(s.cfg.DiscoveryOptions)
 	hostByKind := make(map[string]agents.DetectedHost, len(hosts))
@@ -812,8 +847,11 @@ func (s *Server) listConnections(w http.ResponseWriter, r *http.Request) {
 	}
 	checkedAt := float64(time.Now().UnixMilli()) / 1000
 	expectedGatewayURL := strings.TrimSpace(s.cfg.GatewayURL)
-	bindingPath, _ := hooks.ResolveBindingFilePath(s.cfg.DiscoveryOptions.Home, s.cfg.DiscoveryOptions.Environ)
-	force := r.URL.Query().Get("force") == "1"
+	env := s.cfg.DiscoveryOptions.Environ
+	if env == nil {
+		env = os.Getenv
+	}
+	bindingPath, _ := hooks.ResolveBindingFilePath(s.cfg.DiscoveryOptions.Home, env)
 	out := make([]connectionView, 0, len(hosts)+len(registered))
 	seen := map[string]bool{}
 	for _, a := range registered {
@@ -835,7 +873,10 @@ func (s *Server) listConnections(w http.ResponseWriter, r *http.Request) {
 		}
 		stats := mergeCaptureStats(a, inboxByAgent, receiptByUser)
 		row.NewSessions = stats.newSessions
-		if isCaptureManagedHostKind(a.Kind) && row.Detected {
+		if isCaptureManagedHostKind(a.Kind) {
+			row.Status = hookConnectionStatus(true, false)
+		}
+		if isCaptureManagedHostKind(a.Kind) && row.Profile != "" {
 			binaryPath := s.hookBinaryPath(a.Kind, row.Profile)
 			expectedKeyFile := strings.TrimSpace(a.KeyFile)
 			hookStatus := inspectManagedHookStatus(a.Kind, row.Profile, binaryPath, expectedGatewayURL, expectedKeyFile, bindingPath)
@@ -844,8 +885,9 @@ func (s *Server) listConnections(w http.ResponseWriter, r *http.Request) {
 			if hookStatus.installed && !hookStatus.bindingMismatch && (a.Kind == agents.HostCodex || a.Kind == agents.HostTraeX) {
 				trustReport = probeHostHookTrustCached(ctx, a.Kind, detectedHost.Executable, row.Profile, binaryPath, force)
 			}
-			if hookStatus.installed || hookStatus.bindingMismatch || (a.Kind != agents.HostPi && stats.newSessions > 0) {
-				row.Status = "configured_pending_new_session"
+			configured := hookStatus.installed || hookStatus.bindingMismatch
+			row.Status = hookConnectionStatus(true, configured)
+			if configured {
 				switch {
 				case hookStatus.bindingMismatch:
 					row.NeedsHookRepair = true
@@ -921,17 +963,21 @@ func (s *Server) listConnections(w http.ResponseWriter, r *http.Request) {
 			if host.Detected || host.ProfileFound {
 				profile = host.ProfileDir
 			}
-			out = append(out, connectionView{
+			row := connectionView{
 				ID:       host.Kind,
 				Kind:     host.Kind,
 				Status:   "not_connected",
 				Detected: host.Detected,
 				Version:  host.Version,
 				Profile:  profile,
-			})
+			}
+			out = append(out, row)
 		}
 	}
-	writeJSON(w, 200, map[string]any{"revision": defaults.Revision, "connections": out})
+	for i := range out {
+		s.showPreparedConnection(&out[i])
+	}
+	return out, defaults.Revision, nil
 }
 
 func (s *Server) applyConnectionHookErrors(ctx context.Context, a domain.Agent, hookStatus managedHookStatus, stats captureActivityStats, checkedAt float64, row *connectionView) {

@@ -583,14 +583,29 @@ func (s *Store) SetProjectAutoCaptureWithMeta(ctx context.Context, projectID str
 
 func (s *Store) ConnectAgent(ctx context.Context, a Agent) error {
 	a.DefaultAccess = AccessNone
+	return s.WithTx(ctx, func(tx *sql.Tx) error { return connectAgent(ctx, tx, a) })
+}
+
+func connectAgent(ctx context.Context, tx *sql.Tx, a Agent) error {
+	if err := writeAgent(ctx, tx, a, false); err != nil {
+		return err
+	}
+	return execSQL(ctx, tx, `INSERT INTO registry(record_kind,target_kind,target_id,agent_id,access)
+		SELECT 'acl','project',id,?,'none' FROM registered_projects
+		UNION ALL SELECT 'acl','common',id,?,'none' FROM common_config WHERE singleton=1
+		ON CONFLICT DO NOTHING`, a.ID, a.ID)
+}
+
+func (s *Store) SaveConnectionAgent(ctx context.Context, a Agent, registered bool, expected int) error {
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
-		if err := writeAgent(ctx, tx, a, false); err != nil {
+		if err := bumpRegistryRevision(ctx, tx, &expected); err != nil {
 			return err
 		}
-		return execSQL(ctx, tx, `INSERT INTO registry(record_kind,target_kind,target_id,agent_id,access)
-			SELECT 'acl','project',id,?,'none' FROM registered_projects
-			UNION ALL SELECT 'acl','common',id,?,'none' FROM common_config WHERE singleton=1
-			ON CONFLICT DO NOTHING`, a.ID, a.ID)
+		if registered {
+			return writeAgent(ctx, tx, a, true)
+		}
+		a.DefaultAccess = AccessNone
+		return connectAgent(ctx, tx, a)
 	})
 }
 
@@ -631,6 +646,16 @@ func (s *Store) ListAgents(ctx context.Context, includeArchived bool) ([]Agent, 
 	return queryList(ctx, s.db, scanAgent, `SELECT `+agentColumns+` FROM registered_agents WHERE (? OR archived=0) ORDER BY id`, includeArchived)
 }
 
+// ListStoredAgents reads registrations without opening or migrating the store.
+func ListStoredAgents(ctx context.Context, path string) ([]Agent, error) {
+	db, err := openMigrationSQLite(path, "ro")
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	return (&Store{db: db}).ListAgents(ctx, true)
+}
+
 const aclColumns = "target_kind,target_id,agent_id,access,capture,auto_process"
 
 func scanACL(row scanner) (ACLOverride, error) {
@@ -647,19 +672,23 @@ func (s *Store) SetACLOverride(ctx context.Context, a ACLOverride) error {
 
 func (s *Store) UpdateACLOverride(ctx context.Context, a ACLOverride, expected *int) error {
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
-		result, err := tx.ExecContext(ctx, `UPDATE registry SET revision=revision+1 WHERE record_kind='global' AND defaults_present=1 AND (? IS NULL OR revision=?)`, expected, expected)
-		if err != nil {
+		if err := bumpRegistryRevision(ctx, tx, expected); err != nil {
 			return err
-		}
-		changed, err := result.RowsAffected()
-		if err != nil {
-			return err
-		}
-		if changed == 0 {
-			return ErrConflict
 		}
 		return writeACLOverride(ctx, tx, a)
 	})
+}
+
+func bumpRegistryRevision(ctx context.Context, tx *sql.Tx, expected *int) error {
+	result, err := tx.ExecContext(ctx, `UPDATE registry SET revision=revision+1 WHERE record_kind='global' AND defaults_present=1 AND (? IS NULL OR revision=?)`, expected, expected)
+	if err != nil {
+		return err
+	}
+	changed, err := result.RowsAffected()
+	if err == nil && changed == 0 {
+		return ErrConflict
+	}
+	return err
 }
 
 func writeACLOverride(ctx context.Context, tx *sql.Tx, a ACLOverride) error {

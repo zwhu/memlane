@@ -19,7 +19,7 @@ import (
 
 type InstallOptions struct {
 	Host, ProfileDir, HomeDir, BinaryPath, GatewayURL, KeyFile string
-	MCPConfigPath                                              string
+	MCPConfigPath, StoreRoot                                   string
 	Apply                                                      bool
 	ConflictPolicy                                             *agents.ConflictPolicy
 }
@@ -40,6 +40,7 @@ func DefaultHostMCPConfigPath(host, home string) string {
 }
 
 type InstallResult struct {
+	piBinding     agents.EditPreview
 	Host          string
 	Blocked       bool
 	Conflicts     *agents.ConflictReport
@@ -182,37 +183,15 @@ func editHost(opts InstallOptions, remove bool) (InstallResult, error) {
 	if !opts.Apply {
 		return result, nil
 	}
-	for _, preview := range previews {
-		if err := applyHostPreview(preview); err != nil {
-			return result, err
-		}
+	if err := ApplyHostInstallPreview(previews); err != nil {
+		return result, err
 	}
 	result.Applied = true
 	return result, nil
 }
 
-func applyHostPreview(preview agents.EditPreview) (err error) {
-	if preview.Before != nil {
-		return agents.ApplyEditPreview(preview, 0o600)
-	}
-	parent := filepath.Dir(preview.Path)
-	if err := os.MkdirAll(parent, 0o700); err != nil {
-		return err
-	}
-	staging, err := os.CreateTemp(parent, ".memlane-config-")
-	if err != nil {
-		return err
-	}
-	path := staging.Name()
-	defer func() { err = errors.Join(err, os.Remove(path)) }()
-	if err := staging.Close(); err != nil {
-		return err
-	}
-	if err := agents.AtomicWriteFile(path, preview.After, 0o600); err != nil {
-		return err
-	}
-	// Publish a new file without replacing an entry created since the preview.
-	return os.Link(path, preview.Path)
+func applyHostPreview(preview agents.EditPreview) error {
+	return agents.ApplyEditPreview(preview, 0o600)
 }
 
 func configGroup(doc object, key string, create bool) (object, error) {
@@ -481,8 +460,7 @@ func tomlPreview(path, host string, opts InstallOptions, remove bool) (agents.Ed
 			}
 			slices.Sort(names)
 			for _, name := range names {
-				base, _, _ := strings.Cut(name, "@")
-				if slices.Contains(legacyNames, base) || legacyMarketplace.MatchString(name) {
+				if isLegacyPluginName(name) {
 					edits = append(edits, agents.DeleteTable([]string{"plugins", name}), agents.DeleteKey([]string{"plugins"}, name))
 				}
 			}
@@ -502,4 +480,74 @@ func tomlPreview(path, host string, opts InstallOptions, remove bool) (agents.Ed
 		return agents.EditPreview{}, nil
 	}
 	return agents.PreviewTOMLEdit(path, edits, "edit managed Memlane integration")
+}
+
+// ReviewedFiles includes Pi's binding even when only an extension asset changes.
+func (r InstallResult) ReviewedFiles() []agents.EditPreview {
+	if len(r.Previews) > 0 && r.piBinding.Path != "" && !r.piBinding.Changed {
+		return append(slices.Clone(r.Previews), r.piBinding)
+	}
+	return r.Previews
+}
+
+// ApplyHostInstallResult applies the reviewed edits, including Pi's binding check.
+func ApplyHostInstallResult(result InstallResult) error {
+	if result.Host == HostPi {
+		return applyPiPreview(result, false)
+	}
+	return ApplyHostInstallPreview(result.Previews)
+}
+
+func isLegacyPluginName(name string) bool {
+	base, _, _ := strings.Cut(name, "@")
+	return slices.Contains(legacyNames, base) || legacyMarketplace.MatchString(name)
+}
+
+// DisabledLegacyPlugins reports plugins disabled or removed by the reviewed edits.
+func DisabledLegacyPlugins(result InstallResult) []string {
+	var names []string
+	for _, preview := range result.Previews {
+		parse := agents.ParseJSONC
+		serverGroup := "mcpServers"
+		if filepath.Ext(preview.Path) == ".toml" {
+			parse, serverGroup = agents.ParseTOML, "mcp_servers"
+		}
+		before, _ := parse(preview.Before)
+		after, _ := parse(preview.After)
+		oldPlugins, _ := before["plugins"].(object)
+		newPlugins, _ := after["plugins"].(object)
+		oldServers, _ := before[serverGroup].(object)
+		newServers, _ := after[serverGroup].(object)
+		for _, name := range legacyNames {
+			_, removed := oldServers[name]
+			if _, kept := newServers[name]; removed && !kept {
+				names = append(names, name)
+			}
+		}
+		for name := range oldPlugins {
+			if isLegacyPluginName(name) && newPlugins[name] == nil {
+				names = append(names, name)
+			}
+		}
+		for name, value := range newPlugins {
+			oldPlugin, _ := oldPlugins[name].(object)
+			newPlugin, _ := value.(object)
+			if isLegacyPluginName(name) && oldPlugin["enabled"] != false && newPlugin["enabled"] == false {
+				names = append(names, name)
+			}
+		}
+	}
+	slices.Sort(names)
+	return slices.Compact(names)
+}
+
+// ApplyHostInstallPreview writes the reviewed host files with the same
+// baseline checks as InstallHostConfig.
+func ApplyHostInstallPreview(previews []agents.EditPreview) error {
+	for _, preview := range previews {
+		if err := applyHostPreview(preview); err != nil {
+			return err
+		}
+	}
+	return nil
 }

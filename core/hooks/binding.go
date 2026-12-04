@@ -23,6 +23,7 @@ var ErrHookBindingMissing = errors.New("hook binding file missing")
 
 const (
 	HookBindingSchemaVersion = 1
+	ManagedHooksVersion      = 1
 	hookBindingFileLimit     = 256 << 10
 	hookKeyFileLimit         = 4096
 )
@@ -39,20 +40,22 @@ type HookBindingFile struct {
 
 // HookHostBinding stores the active store binding for one host profile.
 type HookHostBinding struct {
-	AgentID    string `json:"agent_id,omitempty"`
-	KeyFile    string `json:"key_file"`
-	GatewayURL string `json:"gateway_url,omitempty"`
-	BinaryPath string `json:"binary_path,omitempty"`
+	HooksVersion int    `json:"hooks_version,omitempty"`
+	AgentID      string `json:"agent_id,omitempty"`
+	KeyFile      string `json:"key_file"`
+	GatewayURL   string `json:"gateway_url,omitempty"`
+	BinaryPath   string `json:"binary_path,omitempty"`
 }
 
 // HookBindingUpdate describes one host profile binding entry to upsert.
 type HookBindingUpdate struct {
-	Host       string
-	ProfileDir string
-	AgentID    string
-	KeyFile    string
-	GatewayURL string
-	BinaryPath string
+	HooksVersion int
+	Host         string
+	ProfileDir   string
+	AgentID      string
+	KeyFile      string
+	GatewayURL   string
+	BinaryPath   string
 }
 
 // UserStateDir returns the user-level Memlane state directory, honoring
@@ -278,6 +281,11 @@ func lookupHookHostBinding(profiles map[string]HookHostBinding, cleaned, canonic
 	return HookHostBinding{}, false
 }
 
+func NewHookBindingUpdate(opts InstallOptions, agentID string, hooksVersion int) HookBindingUpdate {
+	return HookBindingUpdate{Host: opts.Host, ProfileDir: opts.ProfileDir, AgentID: agentID,
+		GatewayURL: opts.GatewayURL, KeyFile: opts.KeyFile, BinaryPath: opts.BinaryPath, HooksVersion: hooksVersion}
+}
+
 // PreviewHookBindingUpsert computes the next HookBindingFile and reports whether
 // applying the updates would change the persisted binding state.
 func PreviewHookBindingUpsert(bindingPath, storeRoot, gatewayURL string, updates []HookBindingUpdate, replaceStore bool) (bool, HookBindingFile, error) {
@@ -316,12 +324,50 @@ func PlanHookBindingUpsert(bindingPath, storeRoot, gatewayURL string, updates []
 	return HookBindingPlan{Path: filepath.Clean(bindingPath), Baseline: existing, Target: next, Changed: changed}, nil
 }
 
-// Validate checks the complete proposed binding against the reader's rules.
-func (p HookBindingPlan) Validate() error {
-	if err := validateHookBindingEntries(p.Target); err != nil {
+type ReviewedHookBinding struct {
+	StoreRoot, GatewayURL string
+	Entry                 HookHostBinding
+}
+
+// ReviewedBinding excludes unrelated profiles from a same-store review.
+func (p HookBindingPlan) ReviewedBinding(proposed bool, host, profile string) (ReviewedHookBinding, []string) {
+	_, baseline := CanonicalHookProfileKey(p.Baseline.StoreRoot)
+	store := p.Target.StoreRoot
+	gateway := p.Baseline.GatewayURL
+	file := p.Baseline
+	var replaced []string
+	if baseline != "" && baseline != store {
+		replaced = slices.Sorted(maps.Keys(file.Hosts))
+	}
+	if proposed {
+		file, gateway = p.Target, p.Target.GatewayURL
+	} else {
+		// An initially absent binding and an equivalent shared binding
+		// created by another host give this profile the same baseline.
+		if baseline == store || baseline == "" {
+			baseline = ""
+		}
+		if gateway == p.Target.GatewayURL {
+			gateway = ""
+		}
+		store = baseline
+	}
+	cleaned, canonical := CanonicalHookProfileKey(profile)
+	entry, _ := lookupHookHostBinding(file.Hosts[CanonicalHost(host)], cleaned, canonical)
+	return ReviewedHookBinding{store, gateway, entry}, replaced
+}
+
+// Validate checks the complete proposed binding. Provisioned keys may still be
+// absent during preflight and must pass the normal checks before apply.
+func (p HookBindingPlan) Validate(provisionedKeys ...string) error {
+	if err := validateHookBindingEntries(p.Target, provisionedKeys...); err != nil {
 		return err
 	}
-	_, err := encodeHookBinding(p.Target)
+	target := p.Target
+	if target.UpdatedAt == "" {
+		target.UpdatedAt = "2000-01-01T00:00:00Z"
+	}
+	_, err := encodeHookBinding(target)
 	return err
 }
 
@@ -330,26 +376,58 @@ var ErrHookBindingChanged = errors.New("hook binding changed since preview")
 // Apply verifies the reviewed baseline while holding the exclusive binding
 // lock. Host edits run only after the complete target passes credential checks.
 func (p HookBindingPlan) Apply(editHost func() error) (bool, error) {
+	return p.apply(nil, func(_ []byte) error {
+		if editHost != nil {
+			return editHost()
+		}
+		return nil
+	})
+}
+
+// ApplyMerged preserves other profiles added after this profile was reviewed.
+// For a store switch, editHost receives the exact binding bytes to back up.
+func (p HookBindingPlan) ApplyMerged(update HookBindingUpdate, editHost func([]byte) error) (bool, error) {
+	return p.apply(&update, editHost)
+}
+
+func (p HookBindingPlan) apply(update *HookBindingUpdate, editHost func([]byte) error) (bool, error) {
 	dir, name, unlock, err := lockBindingDir(p.Path, true)
 	if err != nil {
 		return false, err
 	}
 	defer unlock()
-	existing, _, err := readLockedBinding(dir, name)
+	raw, _, err := agents.ReadPrivateFileAt(dir, name, hookBindingFileLimit)
+	existing, present, err := decodeBindingForEdit(raw, err)
 	if err != nil {
 		return false, err
 	}
-	if !hookBindingContentEqual(existing, p.Baseline) {
-		return false, ErrHookBindingChanged
+	var backup []byte
+	if update == nil {
+		if !hookBindingContentEqual(existing, p.Baseline) {
+			return false, ErrHookBindingChanged
+		}
+	} else {
+		before, names := p.ReviewedBinding(false, update.Host, update.ProfileDir)
+		review := p
+		review.Baseline = existing
+		current, currentNames := review.ReviewedBinding(false, update.Host, update.ProfileDir)
+		if before != current || !slices.Equal(names, currentNames) {
+			return false, ErrHookBindingChanged
+		}
+		p.Target, p.Changed, err = computeNextHookBinding(existing, present, p.Target.StoreRoot, p.Target.GatewayURL, []HookBindingUpdate{*update}, false)
+		if err != nil {
+			return false, err
+		}
+		if current.StoreRoot != "" {
+			backup = raw
+		}
 	}
 	p.Target.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 	if err := p.Validate(); err != nil {
 		return false, err
 	}
-	if editHost != nil {
-		if err := editHost(); err != nil {
-			return false, err
-		}
+	if err := editHost(backup); err != nil {
+		return false, err
 	}
 	if !p.Changed {
 		return false, nil
@@ -585,10 +663,11 @@ func computeNextHookBinding(existing HookBindingFile, hasExisting bool, storeRoo
 			}
 		}
 		next.Hosts[ch][canonical] = HookHostBinding{
-			AgentID:    strings.TrimSpace(upd.AgentID),
-			KeyFile:    filepath.Clean(upd.KeyFile),
-			GatewayURL: entryGateway,
-			BinaryPath: strings.TrimSpace(upd.BinaryPath),
+			HooksVersion: upd.HooksVersion,
+			AgentID:      strings.TrimSpace(upd.AgentID),
+			KeyFile:      filepath.Clean(upd.KeyFile),
+			GatewayURL:   entryGateway,
+			BinaryPath:   strings.TrimSpace(upd.BinaryPath),
 		}
 	}
 
@@ -598,7 +677,7 @@ func computeNextHookBinding(existing HookBindingFile, hasExisting bool, storeRoo
 	return next, !hookBindingContentEqual(existing, next), nil
 }
 
-func validateHookBindingEntries(file HookBindingFile) error {
+func validateHookBindingEntries(file HookBindingFile, provisionedKeys ...string) error {
 	for host, profiles := range file.Hosts {
 		if CanonicalHost(host) != host || host == "" {
 			return fmt.Errorf("invalid binding host %q", host)
@@ -607,7 +686,8 @@ func validateHookBindingEntries(file HookBindingFile) error {
 			if !filepath.IsAbs(profile) {
 				return fmt.Errorf("invalid binding profile %q", profile)
 			}
-			if _, _, err := resolveBoundEntry(file, entry); err != nil {
+			if _, _, err := resolveBoundEntry(file, entry); err != nil &&
+				!(errors.Is(err, os.ErrNotExist) && slices.Contains(provisionedKeys, entry.KeyFile)) {
 				return fmt.Errorf("invalid binding for %s profile %s: %w", host, profile, err)
 			}
 		}

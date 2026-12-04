@@ -86,20 +86,8 @@ func InspectPiExtensionWithExpected(profile, expectedGatewayURL, expectedKeyFile
 	expectedKeyFile = strings.TrimSpace(expectedKeyFile)
 	dir := piExtensionDir(profile)
 	bindingPath = filepath.Join(dir, "host-binding.json")
-	raw, err := agents.SafeReadFile(bindingPath, 1<<20)
-	if err != nil {
-		return bindingPath, false, false, false
-	}
-	var binding object
-	strict := json.Unmarshal(raw, &binding) == nil
-	if !strict {
-		// JSONC can identify a managed binding that Pi's JSON.parse rejects.
-		binding, err = agents.ParseJSONC(raw)
-		if err != nil {
-			return bindingPath, false, false, false
-		}
-	}
-	if !managedPiBinding(binding) {
+	binding, strict := readManagedPiBinding(bindingPath)
+	if binding == nil {
 		return bindingPath, false, false, false
 	}
 	gateway, hasGateway := binding["gateway_url"].(string)
@@ -197,28 +185,53 @@ func editPiExtension(opts InstallOptions, result InstallResult, remove bool) (In
 			previews = append(previews, newPreview(asset.path, asset.embedded))
 		}
 	}
-	result.Previews = previews
+	result.Previews, result.piBinding = previews, binding
 	if !opts.Apply {
 		return result, nil
 	}
-	for _, preview := range previews {
-		if remove {
-			current, err := agents.SafeReadFile(preview.Path, 1<<20)
-			if err != nil {
-				return result, err
-			}
-			if !bytes.Equal(current, preview.Before) {
-				return result, errors.New("Pi extension removal preview is stale")
-			}
-			if err := os.Remove(preview.Path); err != nil {
-				return result, err
-			}
-		} else if err := applyHostPreview(preview); err != nil {
-			return result, err
-		}
+	if err := applyPiPreview(result, remove); err != nil {
+		return result, err
 	}
 	result.Applied = true
 	return result, nil
+}
+
+func applyPiPreview(result InstallResult, remove bool) error {
+	if len(result.Previews) == 0 {
+		return nil
+	}
+	binding := result.piBinding
+	if binding.Path == "" {
+		binding.Path = filepath.Join(filepath.Dir(result.Previews[0].Path), "host-binding.json")
+	}
+	_, _, unlock, err := lockBindingDir(binding.Path, true)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	current, err := agents.SafeReadFile(binding.Path, 1<<20)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if (current == nil) != (binding.Before == nil) || !bytes.Equal(current, binding.Before) {
+		return ErrHookBindingChanged
+	}
+	if !remove {
+		return ApplyHostInstallPreview(result.Previews)
+	}
+	for _, preview := range result.Previews {
+		if err := agents.RemoveReviewedFile(preview.Path, preview.Before); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func piBindingMatches(raw []byte, gatewayURL, keyFile string) bool {
+	binding, _ := agents.ParseJSONC(raw)
+	url, _ := binding["gateway_url"].(string)
+	key, _ := binding["token_file"].(string)
+	return managedPiBinding(binding) && agents.SameHookKeyFile(key, keyFile) && agents.SameLoopbackGatewayURL(url, gatewayURL)
 }
 
 func previewPiBinding(path string, opts InstallOptions, remove bool) (agents.EditPreview, bool, error) {
@@ -240,7 +253,7 @@ func previewPiBinding(path string, opts InstallOptions, remove bool) (agents.Edi
 	}
 	if remove {
 		doc, err := agents.ParseJSONC(current)
-		if err != nil || !managedPiBinding(doc) {
+		if err != nil || !managedPiBinding(doc) || opts.StoreRoot != "" && piBindingDocUsesOtherStore(doc, opts.StoreRoot) {
 			return agents.EditPreview{}, true, nil
 		}
 		return piRemovePreview(path, current), false, nil
@@ -288,4 +301,36 @@ func piRemovePreview(path string, before []byte) agents.EditPreview {
 		Path: path, Before: before, Changed: true, Summary: "remove managed Memlane Pi file",
 		BeforeSHA256: fmt.Sprintf("%x", sha256.Sum256(before)), AfterSHA256: fmt.Sprintf("%x", sha256.Sum256(nil)),
 	}
+}
+
+// PiBindingUsesOtherStore reports whether the managed extension names a key outside this store.
+func PiBindingUsesOtherStore(profile, storeRoot string) bool {
+	binding, _ := readManagedPiBinding(filepath.Join(piExtensionDir(profile), "host-binding.json"))
+	return piBindingDocUsesOtherStore(binding, storeRoot)
+}
+
+func piBindingDocUsesOtherStore(binding object, storeRoot string) bool {
+	key, _ := binding["token_file"].(string)
+	_, err := boundKeyPath(storeRoot, key)
+	return key != "" && err != nil
+}
+
+func readManagedPiBinding(path string) (object, bool) {
+	raw, err := agents.SafeReadFile(path, 1<<20)
+	if err != nil {
+		return nil, false
+	}
+	var binding object
+	strict := json.Unmarshal(raw, &binding) == nil
+	if !strict {
+		// JSONC can identify a managed binding that Pi's JSON.parse rejects.
+		binding, err = agents.ParseJSONC(raw)
+		if err != nil {
+			return nil, false
+		}
+	}
+	if !managedPiBinding(binding) {
+		return nil, false
+	}
+	return binding, strict
 }

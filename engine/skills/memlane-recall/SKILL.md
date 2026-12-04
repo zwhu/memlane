@@ -2,6 +2,7 @@
 name: memlane-recall
 description: Proactively search Memlane project and common memories (fast query) and verify exact original conversations or file-read history (slow query) when answering questions about prior decisions, conventions, pitfalls, or component relationships.
 managed-by: memlane
+version: 1
 ---
 
 # Memlane 主动检索与出处核对指南

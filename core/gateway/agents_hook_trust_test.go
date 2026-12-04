@@ -587,9 +587,15 @@ func TestReconcileManagedAgentBinding(t *testing.T) {
 			}
 		})
 	}
-	created := post(t, "new-agent", agents.HostPi, newKey, profile, http.StatusCreated)
+	matched := post(t, "new-agent", agents.HostPi, newKey, profile, http.StatusOK)
+	if matched["id"] != original.ID || matched["default_access"] != string(original.DefaultAccess) {
+		t.Fatalf("reconcile should reuse the active agent and its access: %+v", matched)
+	}
+	otherKey := filepath.Join(filepath.Dir(newKey), "unregistered-pi.token")
+	check(os.WriteFile(otherKey, []byte("unregistered-pi"), 0o600))
+	created := post(t, "new-agent", agents.HostPi, otherKey, filepath.Join(profile, "other"), http.StatusCreated)
 	if created["default_access"] != string(domain.AccessNone) {
-		t.Fatalf("reconcile fallback should register with default access none: %+v", created)
+		t.Fatalf("a new profile should register with default access none: %+v", created)
 	}
 }
 
@@ -981,7 +987,7 @@ func TestConnectionsHookOwnershipThroughInstallAndUninstall(t *testing.T) {
 					t.Fatalf("hook conflict scan = %+v, %v, want %d managed hooks and %d user commands", report, err, wantManaged, users)
 				}
 			}
-			check("registered", 0)
+			check("staging_not_complete", 0)
 			if _, err := hooks.InstallHostConfig(options); err != nil {
 				t.Fatal(err)
 			}
@@ -1006,7 +1012,7 @@ func TestConnectionsHookOwnershipThroughInstallAndUninstall(t *testing.T) {
 			if err != nil || !reflect.DeepEqual(got, want) {
 				t.Fatalf("user config changed: %s, error %v", raw, err)
 			}
-			check("registered", 0)
+			check("staging_not_complete", 0)
 		})
 	}
 }
@@ -1031,9 +1037,9 @@ func TestConnectionsLegacyAndMisplacedManagedHooksNeedRepair(t *testing.T) {
 		{"codex legacy executable", agents.HostCodex, "hooks.json", wrap("hooks", rows("Stop", "/old/memlane-hook codex Stop")), ""},
 		{"codex legacy helper", agents.HostCodex, "hooks.json", wrap("hooks", rows("Stop", "/old/memlane-memory/legacy-hook Stop")), ""},
 		{"codex marked four words", agents.HostCodex, "hooks.json", `{"hooks":{"Stop":[{"type":"command","command":"/bin/memlane hook codex Stop","_memlane_managed":"memlane-hook"}]}}`, ""},
-		{"codex wrong event", agents.HostCodex, "hooks.json", wrap("hooks", rows("SessionStart", codexCurrent)), "registered"},
+		{"codex wrong event", agents.HostCodex, "hooks.json", wrap("hooks", rows("SessionStart", codexCurrent)), "staging_not_complete"},
 		{"traex script", agents.HostTraeX, "cli/hooks.json", wrap("hooks", rows("Stop", "/old/memlane-cognee/scripts/traex_hook.py Stop")), ""},
-		{"traex deprecated file", agents.HostTraeX, "hooks.json", wrap("hooks", rows("Stop", traexCurrent)), "registered"},
+		{"traex deprecated file", agents.HostTraeX, "hooks.json", wrap("hooks", rows("Stop", traexCurrent)), "staging_not_complete"},
 		{"ide script", agents.HostTraeIDE, "hooks.json", `{"version":1,"hooks":` + rows("Stop", ideLegacy) + "}", ""},
 		{"ide missing version", agents.HostTraeIDE, "hooks.json", wrap("hooks", rows("Stop", ideCurrent)), ""},
 		{"ide wrong version", agents.HostTraeIDE, "hooks.json", `{"version":2,"hooks":` + rows("Stop", ideCurrent) + "}", ""},

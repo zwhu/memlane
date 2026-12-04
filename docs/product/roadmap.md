@@ -26,6 +26,11 @@
 - [x] 为已获准归档的成功文件读取维护双向路径索引，按会话查文件或按路径查会话，使用归档 ID 回读。 [索引](../../core/domain/file_read_index.go) · [MCP 回归](../../core/gateway/mcp/archive_tools_test.go)
 - [x] 受管 `memlane-recall` Skill 指导 Agent 改词、追查组件依赖及通过 `read_archive` 核对原话。 [Skill](../../engine/skills/memlane-recall/SKILL.md)
 
+### 自动遗忘与遗忘盒子
+
+- [ ] 后台空闲整理时，按原始证据识别被新结论完整取代的项目记忆并自动标记；覆盖不同 `state_key` 的替代、分支实验与仅部分内容过期三种情况。
+- [ ] 用同一条已遗忘记忆贯通验证：普通 Hook 与 MCP 快查排除旧结论，桌面遗忘盒子可读旧正文，归档慢查仍能按权限读到原始依据。[产品设计](product.md#遗忘盒子)
+
 ## P1 · 近期缺陷与体验
 
 - [x] **受管 Hook 入口与库路径解耦。** 正式安装使用稳定可执行文件，开发态使用用户状态目录下的稳定入口。命令只携带宿主、事件和必要的 profile。执行时由用户级 `hook-binding.json` 解析 Loopback 网关与当前库内的 Agent 密钥。 [命令生成](../../core/hooks/install_hooks.go) · [稳定可执行文件](../../core/hooks/synced_binary.go) · [绑定回归](../../core/hooks/binding_test.go)

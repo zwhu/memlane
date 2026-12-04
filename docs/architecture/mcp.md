@@ -37,6 +37,12 @@
 
 受管 [memlane-recall Skill](../../engine/skills/memlane-recall/SKILL.md) 指导 Agent 选查询模式、改词以及用归档工具核验出处。
 
+桌面接入按目标宿主的文件和绑定生成摘要。激活须匹配已准备的摘要和当前预览。同库批量接入的宿主可以依次写入。切换库时，预览列出将断开的宿主，写入前备份共享绑定。激活和 TRAE IDE 修复完成后递增登记版本。当前库的 `connection-ops.json` 保留最近 64 条操作回执，守护进程重启后仍可核对。
+
+Hook 模板版本记录在用户级 `hook-binding.json`。守护进程就绪后检查当前库的绑定，包括已登记的自定义 Pi profile。退役 Agent 跳过同步，旧插件迁移等待用户确认。没有宿主文件差异时可单独更新绑定版本。
+
+Skill 的归属和版本取自 `SKILL.md` 的 YAML frontmatter。自动升级和卸载校验官方发布内容，保留用户编辑过的 v0 与 v1。
+
 ### 各宿主当前 MCP 接入形态
 
 以 [core/hooks/install.go](../../core/hooks/install.go) 与 [engine/agents/pi/tools.ts](../../engine/agents/pi/tools.ts) 现行实现为准：

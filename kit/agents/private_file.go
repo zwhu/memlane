@@ -106,7 +106,7 @@ func AtomicWritePrivateFileAt(dir *os.File, name string, data []byte) error {
 	if err := checkPrivateDirectory(dir, false); err != nil {
 		return err
 	}
-	return atomicWriteFileAt(dir, name, data, 0o600, "", 0)
+	return atomicWriteFileAt(dir, name, data, 0o600, "", 0, false)
 }
 
 func privateLeafName(name string) bool {

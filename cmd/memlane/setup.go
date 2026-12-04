@@ -8,9 +8,11 @@ import (
 	"io"
 	"maps"
 	"os"
+	"path/filepath"
 	"slices"
 
 	"github.com/zwhu/memlane"
+	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/hooks"
 	"github.com/zwhu/memlane/core/setup"
 	"github.com/zwhu/memlane/internal/bootstrap"
@@ -89,7 +91,11 @@ func runUninstall(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	if *host != "" && selected == "" {
 		return reportError(stderr, errors.New("unknown uninstall host"))
 	}
-	targets := uninstallHookTargets(home, selected, binding)
+	piProfiles, err := uninstallPiProfiles(ctx, cfg)
+	if err != nil {
+		return reportError(stderr, err)
+	}
+	targets := uninstallHookTargets(home, selected, cfg.StoreRoot, binding, piProfiles)
 	if *apply {
 		for _, opts := range targets {
 			if _, err := hooks.UninstallHostConfig(opts); err != nil {
@@ -142,7 +148,7 @@ func runUninstall(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		if err != nil && !errors.Is(err, hooks.ErrHookBindingMissing) {
 			return reportError(stderr, err)
 		}
-		if !hasRemainingSkillBinding(home, binding) {
+		if !hasRemainingSkillBinding(home, binding, piProfiles) {
 			skill, err := hooks.UninstallHostSkill(hooks.SkillInstallOptions{HomeDir: home})
 			if err != nil {
 				return reportError(stderr, err)
@@ -161,19 +167,38 @@ func runUninstall(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		map[string]any{"schema_version": 1, "applied": *apply, "store_root": storePath, "hosts": results})
 }
 
-func uninstallHookTargets(home, selected string, binding hooks.HookBindingFile) []hooks.InstallOptions {
+func uninstallPiProfiles(ctx context.Context, cfg runtimeConfig) ([]string, error) {
+	var profiles []string
+	path := filepath.Join(cfg.StoreRoot, "memlane.sqlite3")
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		return profiles, nil
+	}
+	if err := validateNativeStoreFiles(cfg.StoreRoot, cfg.Path); err != nil {
+		return nil, err
+	}
+	registered, err := domain.ListStoredAgents(ctx, path)
+	for _, a := range registered {
+		if a.Kind == hooks.HostPi && a.HostProfile != "" {
+			profiles = append(profiles, a.HostProfile)
+		}
+	}
+	return profiles, err
+}
+
+func uninstallHookTargets(home, selected, storeRoot string, binding hooks.HookBindingFile, piProfiles []string) []hooks.InstallOptions {
 	var targets []hooks.InstallOptions
 	seen := make(map[[2]string]bool)
 	add := func(host, profile, binary string) {
 		_, canonical := hooks.CanonicalHookProfileKey(profile)
 		key := [2]string{host, canonical}
-		if host == "" || canonical == "" || seen[key] {
+		if host == "" || canonical == "" || seen[key] ||
+			host == hooks.HostPi && hooks.PiBindingUsesOtherStore(profile, storeRoot) {
 			return
 		}
 		seen[key] = true
 		targets = append(targets, hooks.InstallOptions{
 			Host: host, ProfileDir: profile, HomeDir: home, BinaryPath: binary,
-			MCPConfigPath: hooks.DefaultHostMCPConfigPath(host, home),
+			MCPConfigPath: hooks.DefaultHostMCPConfigPath(host, home), StoreRoot: storeRoot,
 		})
 	}
 	for _, host := range slices.Sorted(maps.Keys(binding.Hosts)) {
@@ -182,6 +207,11 @@ func uninstallHookTargets(home, selected string, binding hooks.HookBindingFile) 
 		}
 		for _, profile := range slices.Sorted(maps.Keys(binding.Hosts[host])) {
 			add(host, profile, binding.Hosts[host][profile].BinaryPath)
+		}
+	}
+	if selected == "" || selected == hooks.HostPi {
+		for _, profile := range piProfiles {
+			add(hooks.HostPi, profile, "")
 		}
 	}
 	discovery := agents.DiscoveryOptions{Home: home}
@@ -201,14 +231,17 @@ func uninstallHookTargets(home, selected string, binding hooks.HookBindingFile) 
 	return targets
 }
 
-func hasRemainingSkillBinding(home string, binding hooks.HookBindingFile) bool {
+func hasRemainingSkillBinding(home string, binding hooks.HookBindingFile, piProfiles []string) bool {
 	for host, profiles := range binding.Hosts {
 		if hooks.CanonicalHost(host) != "" && len(profiles) != 0 {
 			return true
 		}
 	}
-	// Pi can also be installed through its profile-local extension binding.
 	profile := agents.DefaultProfileDir(agents.HostPi, agents.DiscoveryOptions{Home: home})
-	_, installed, needsRepair := hooks.InspectPiExtension(profile)
-	return installed || needsRepair
+	for _, dir := range append(slices.Clone(piProfiles), profile) {
+		if _, installed, repair := hooks.InspectPiExtension(dir); installed || repair {
+			return true
+		}
+	}
+	return false
 }

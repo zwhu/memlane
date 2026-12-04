@@ -1596,7 +1596,7 @@ func TestGatewayWireParityGenerationBridgesAndConnections(t *testing.T) {
 	}
 
 	traexConn := connByID["agent-traex"]
-	if traexConn.Status != "registered" || !traexConn.Detected || !traexConn.AgentRegistered ||
+	if traexConn.Status != "staging_not_complete" || !traexConn.Detected || !traexConn.AgentRegistered ||
 		traexConn.Profile != filepath.Join(home, ".trae") || traexConn.NewSessions != 0 ||
 		traexConn.EnvironmentVerified || traexConn.Capture != nil {
 		t.Fatalf("wire agent-traex (unhooked) connection mismatch: %+v", traexConn)

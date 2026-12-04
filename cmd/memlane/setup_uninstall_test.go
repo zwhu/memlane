@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/hooks"
 	"github.com/zwhu/memlane/internal/bootstrap"
 	"github.com/zwhu/memlane/internal/setupcli"
@@ -175,6 +176,8 @@ func TestUninstallRegisteredProfilesAndLastHostSkill(t *testing.T) {
 			require(t, os.WriteFile(configPath, []byte(fmt.Sprintf(`{"store_root":%q}`, store)), 0o600))
 			const gateway = "http://127.0.0.1:18790"
 			const binary = "/Applications/Memlane.app/Contents/MacOS/Memlane"
+			registry, err := domain.OpenStore(filepath.Join(store, "memlane.sqlite3"))
+			require(t, err)
 			for _, profile := range []struct{ host, path string }{
 				{hooks.HostCodex, codex}, {hooks.HostCodex, extra}, {hooks.HostPi, pi},
 			} {
@@ -184,11 +187,17 @@ func TestUninstallRegisteredProfilesAndLastHostSkill(t *testing.T) {
 					GatewayURL: gateway, KeyFile: key, Apply: true,
 				})
 				require(t, err)
+				if profile.host == hooks.HostPi {
+					require(t, registry.ConnectAgent(t.Context(), domain.Agent{ID: "custom-pi", Kind: hooks.HostPi,
+						Name: "custom-pi", HostProfile: profile.path, KeyFile: key}))
+					continue
+				}
 				_, err = hooks.UpsertHookBinding(bindingPath, store, gateway, hooks.HookBindingUpdate{
 					Host: profile.host, ProfileDir: profile.path, KeyFile: key, BinaryPath: binary,
 				})
 				require(t, err)
 			}
+			require(t, registry.Close())
 			skill, err := hooks.InstallHostSkill(hooks.SkillInstallOptions{HomeDir: home})
 			require(t, err)
 			const userSkill = "# My custom skill\nThe former file used managed-by: memlane.\n"
@@ -206,7 +215,7 @@ func TestUninstallRegisteredProfilesAndLastHostSkill(t *testing.T) {
 			uninstall(hooks.HostCodex)
 			file, _, _, err := hooks.ReadHookBinding(bindingPath, "", "")
 			require(t, err)
-			if len(file.Hosts[hooks.HostCodex]) != 0 || len(file.Hosts[hooks.HostPi]) != 1 {
+			if len(file.Hosts[hooks.HostCodex]) != 0 || len(file.Hosts[hooks.HostPi]) != 0 {
 				t.Fatalf("unexpected registered profiles after Codex uninstall: %+v", file.Hosts)
 			}
 			for _, profile := range []string{codex, extra} {
@@ -240,4 +249,40 @@ func TestUninstallRegisteredProfilesAndLastHostSkill(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestUninstallKeepsPiProfilesBoundToAnotherStore(t *testing.T) {
+	base := t.TempDir()
+	home, store, other := filepath.Join(base, "home"), filepath.Join(base, "store"), filepath.Join(base, "other")
+	t.Setenv("HOME", home)
+	t.Setenv("PI_CODING_AGENT_DIR", "")
+	t.Setenv("MEMLANE_HOOK_BINDING_FILE", filepath.Join(base, "hook-binding.json"))
+	configPath := filepath.Join(base, "runtime.json")
+	require(t, os.WriteFile(configPath, []byte(fmt.Sprintf(`{"store_root":%q}`, store)), 0o600))
+	registry, err := domain.OpenStore(filepath.Join(store, "memlane.sqlite3"))
+	require(t, err)
+	custom := filepath.Join(home, "custom-pi")
+	require(t, registry.ConnectAgent(t.Context(), domain.Agent{ID: "custom-pi", Kind: hooks.HostPi, Name: "custom-pi", HostProfile: custom}))
+	require(t, registry.Close())
+
+	const gateway = "http://127.0.0.1:18790"
+	key := createCmdTestKey(t, other, "pi.token", "other-store-secret")
+	defaultProfile := agents.DefaultProfileDir(agents.HostPi, agents.DiscoveryOptions{Home: home})
+	for _, profile := range []string{defaultProfile, custom} {
+		_, err := hooks.InstallHostConfig(hooks.InstallOptions{Host: hooks.HostPi, ProfileDir: profile, GatewayURL: gateway, KeyFile: key, Apply: true})
+		require(t, err)
+	}
+	skill, err := hooks.InstallHostSkill(hooks.SkillInstallOptions{HomeDir: home})
+	require(t, err)
+	var stdout, stderr bytes.Buffer
+	if code := runUninstall(t.Context(), []string{"--host", "pi", "--config", configPath, "--apply", "--json"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("uninstall exited %d: %s", code, stderr.String())
+	}
+	for _, profile := range []string{defaultProfile, custom} {
+		if _, installed, repair, mismatch := hooks.InspectPiExtensionWithExpected(profile, gateway, key); !installed || repair || mismatch {
+			t.Fatalf("uninstall changed the foreign Pi extension at %s", profile)
+		}
+	}
+	_, err = os.Stat(skill.Path)
+	require(t, err)
 }

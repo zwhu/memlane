@@ -380,6 +380,24 @@ func serveResolvedDaemon(ctx context.Context, cfg runtimeConfig, resolved resolv
 	go func() {
 		defer close(done)
 		runNativeStartup(startupCtx, stack.Gateway, &nativeStartupSettled, time.Second)
+		if nativeStartupSettled.Load() {
+			lock := stack.Gateway.RegistryLocker()
+			lock.Lock()
+			defer lock.Unlock()
+			registered, err := store.ListAgents(startupCtx, true)
+			if err != nil {
+				log.Printf("list agents for managed integration sync: %v", err)
+				return
+			}
+			bound := make([]hooks.BoundAgent, 0, len(registered))
+			for _, a := range registered {
+				bound = append(bound, hooks.BoundAgent{ID: a.ID, Kind: a.Kind, ProfileDir: a.HostProfile,
+					KeyFile: a.KeyFile, Inactive: a.Archived || a.RetiredAt != ""})
+			}
+			if err := hooks.SyncManagedIntegrations(cfg.StoreRoot, cfg.GatewayURL, stackCfg.HookBinaryPath, stackCfg.DiscoveryOptions, bound); err != nil {
+				log.Printf("sync managed integrations: %v", err)
+			}
+		}
 	}()
 	defer func() {
 		cancel()

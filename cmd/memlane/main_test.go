@@ -84,6 +84,7 @@ func TestHookDispatchForwarding(t *testing.T) {
 }
 
 func TestHookSessionStartRuntimeFallback(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	t.Setenv("MEMLANE_PROCESSING_SESSION", "")
 	t.Setenv("MEMLANE_GATEWAY_URL", "")
 	t.Setenv("MEMLANE_AGENT_KEY_FILE", "")
@@ -173,7 +174,8 @@ func TestDevSyncHooksDryRunApplyAndIdempotent(t *testing.T) {
 		t.Fatalf("dry-run failed: code=%d out=%q stderr=%q", code, out, notes)
 	}
 	var dry struct {
-		Applied bool `json:"applied"`
+		Applied bool                     `json:"applied"`
+		Skill   hooks.SkillInstallResult `json:"skill"`
 		Hosts   []struct {
 			Host    string   `json:"host"`
 			Changed bool     `json:"changed"`
@@ -190,6 +192,9 @@ func TestDevSyncHooksDryRunApplyAndIdempotent(t *testing.T) {
 	if string(afterDry) != initial {
 		t.Fatalf("dry-run mutated hooks.json: %s", afterDry)
 	}
+	if _, err := os.Stat(dry.Skill.Path); dry.Skill.Action != "created" || !os.IsNotExist(err) {
+		t.Fatalf("unexpected skill dry-run: %+v, stat=%v", dry.Skill, err)
+	}
 
 	if got := hooks.ReadSyncedHookBinary(storeRoot, "codex", codexProfile); got != "" {
 		t.Fatalf("dry-run persisted a hook binary: %q", got)
@@ -201,7 +206,8 @@ func TestDevSyncHooksDryRunApplyAndIdempotent(t *testing.T) {
 		t.Fatalf("apply failed: code=%d out=%q stderr=%q", code, out, notes)
 	}
 	var applied struct {
-		Applied bool `json:"applied"`
+		Applied bool                     `json:"applied"`
+		Skill   hooks.SkillInstallResult `json:"skill"`
 		Hosts   []struct {
 			Host    string `json:"host"`
 			Changed bool   `json:"changed"`
@@ -211,6 +217,19 @@ func TestDevSyncHooksDryRunApplyAndIdempotent(t *testing.T) {
 	require(t, json.Unmarshal([]byte(out), &applied))
 	if !applied.Applied || len(applied.Hosts) != 1 || !applied.Hosts[0].Applied {
 		t.Fatalf("unexpected apply result: %+v", applied)
+	}
+	skill, err := os.ReadFile(applied.Skill.Path)
+	require(t, err)
+	if applied.Skill.Action != "created" || applied.Skill.Version != hooks.MemlaneRecallSkillVersion ||
+		!strings.Contains(string(skill), "\nversion: 1\n") {
+		t.Fatalf("skill not installed: %+v", applied.Skill)
+	}
+	bindingPath, err := hooks.ResolveBindingFilePath(home, os.Getenv)
+	require(t, err)
+	_, entry, found, err := hooks.ReadHookBinding(bindingPath, "codex", codexProfile)
+	require(t, err)
+	if !found || entry.HooksVersion != hooks.ManagedHooksVersion {
+		t.Fatalf("hook version not recorded: %+v", entry)
 	}
 	written, err := os.ReadFile(hooksPath)
 	require(t, err)
@@ -807,5 +826,37 @@ func TestSyncHooksPreservesManualProfileAndRejectsExternalKey(t *testing.T) {
 	require(t, err)
 	if string(before) != string(after) || string(bindingBefore) != string(bindingAfter) {
 		t.Fatal("rejected sync modified host config or binding")
+	}
+}
+
+func TestDevSyncHooksWithoutTargetsLeavesSkillUninstalled(t *testing.T) {
+	home, store := t.TempDir(), t.TempDir()
+	require(t, os.Chmod(store, 0o700))
+	t.Setenv("HOME", home)
+	t.Setenv("MEMLANE_STATE_DIR", filepath.Join(home, "memlane-state"))
+	cfg := filepath.Join(home, "runtime.json")
+	raw, err := json.Marshal(map[string]string{"store_root": store, "gateway_url": "http://127.0.0.1:18790"})
+	require(t, err)
+	require(t, os.WriteFile(cfg, raw, 0o600))
+	code, out, notes := invoke(t, "", "dev", "sync-hooks", "--config", cfg, "--apply", "--json")
+	if code != 0 {
+		t.Fatalf("sync without targets = %d: %s", code, notes)
+	}
+	var response struct {
+		HostFilesChanged int               `json:"host_files_changed"`
+		BindingUpdated   bool              `json:"binding_updated"`
+		Hosts            []json.RawMessage `json:"hosts"`
+	}
+	require(t, json.Unmarshal([]byte(out), &response))
+	if response.HostFilesChanged != 0 || response.BindingUpdated || len(response.Hosts) != 0 {
+		t.Fatalf("sync without targets changed state: %s", out)
+	}
+	skill, err := hooks.MemlaneRecallSkillPath(home)
+	require(t, err)
+	if _, err := os.Stat(skill); !os.IsNotExist(err) {
+		t.Fatalf("sync without targets installed Skill: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(home, "memlane-state")); !os.IsNotExist(err) {
+		t.Fatalf("sync without targets created runtime state: %v", err)
 	}
 }

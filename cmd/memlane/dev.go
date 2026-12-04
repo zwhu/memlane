@@ -391,6 +391,14 @@ func runDevSyncHooks(args []string, stdout, stderr io.Writer) int {
 			return reportError(stderr, err)
 		}
 	}
+	targets, err := resolveSyncHookTargets(cfg, *host)
+	if err != nil {
+		return reportError(stderr, err)
+	}
+	if len(targets) == 0 {
+		return printResult(stdout, stderr, *jsonOut, "Memlane host hook files affected: 0",
+			map[string]any{"schema_version": 1, "applied": *apply, "host_files_changed": 0, "binding_updated": false, "hosts": []syncedHost{}})
+	}
 	binaryPath, err := resolveSyncHooksBinary(*binary, *apply)
 	if err != nil {
 		return reportError(stderr, err)
@@ -402,13 +410,10 @@ func runDevSyncHooks(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return reportError(stderr, err)
 	}
-	targets, err := resolveSyncHookTargets(cfg, *host, binaryPath)
-	if err != nil {
-		return reportError(stderr, err)
-	}
 	bindingUpdates := make([]hooks.HookBindingUpdate, 0, len(targets))
 	previews := make([]hooks.InstallResult, len(targets))
 	for i, opts := range targets {
+		opts.BinaryPath = binaryPath
 		policy := hooks.DefaultConflictPolicy(hooks.ReadSyncedHookBinary(cfg.StoreRoot, opts.Host, opts.ProfileDir))
 		opts.ConflictPolicy = &policy
 		targets[i] = opts
@@ -417,13 +422,7 @@ func runDevSyncHooks(args []string, stdout, stderr io.Writer) int {
 			return reportError(stderr, fmt.Errorf("%s: %w", opts.Host, err))
 		}
 		previews[i] = res
-		bindingUpdates = append(bindingUpdates, hooks.HookBindingUpdate{
-			Host:       opts.Host,
-			ProfileDir: opts.ProfileDir,
-			KeyFile:    opts.KeyFile,
-			GatewayURL: cfg.GatewayURL,
-			BinaryPath: binaryPath,
-		})
+		bindingUpdates = append(bindingUpdates, hooks.NewHookBindingUpdate(opts, "", hooks.ManagedHooksVersion))
 	}
 	plan, err := hooks.PlanHookBindingUpsert(bindingPath, cfg.StoreRoot, cfg.GatewayURL, bindingUpdates, false)
 	if err != nil {
@@ -438,13 +437,11 @@ func runDevSyncHooks(args []string, stdout, stderr io.Writer) int {
 			changed := len(res.Previews) != 0
 			applied := false
 			if *apply && changed {
-				opts.Apply = true
-				res, err = hooks.InstallHostConfig(opts)
-				if err != nil {
+				if err := hooks.ApplyHostInstallResult(res); err != nil {
 					return errors.Join(fmt.Errorf("%s: %w", opts.Host, err),
 						hooks.RecordSyncedHookBinaries(cfg.StoreRoot, synced))
 				}
-				applied = res.Applied
+				applied = true
 			}
 			if *apply {
 				synced = append(synced, hooks.SyncedHookBinary{Host: opts.Host, ConfigDir: opts.ProfileDir, BinaryPath: binaryPath})
@@ -472,14 +469,19 @@ func runDevSyncHooks(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return reportError(stderr, err)
 	}
+	skill, err := hooks.InstallHostSkill(hooks.SkillInstallOptions{DryRun: !*apply})
+	if err != nil {
+		return reportError(stderr, err)
+	}
 	return printResult(stdout, stderr, *jsonOut,
-		fmt.Sprintf("Memlane host hook files affected: %d", affected),
+		fmt.Sprintf("Memlane host hook files affected: %d, skill: %s", affected, skill.Action),
 		map[string]any{
 			"schema_version":     1,
 			"applied":            *apply,
 			"binary":             binaryPath,
 			"host_files_changed": affected,
 			"binding_updated":    bindingUpdated,
+			"skill":              skill,
 			"hosts":              results,
 		})
 }
@@ -516,7 +518,7 @@ func resolveSyncHooksBinary(explicit string, apply bool) (string, error) {
 	return stageDevExecutable(stateDir, exe)
 }
 
-func resolveSyncHookTargets(cfg runtimeConfig, selectedHost, binaryPath string) ([]hooks.InstallOptions, error) {
+func resolveSyncHookTargets(cfg runtimeConfig, selectedHost string) ([]hooks.InstallOptions, error) {
 	home, _ := os.UserHomeDir()
 	discovery := agents.DiscoveryOptions{}
 	detected := agents.DetectHosts(discovery)
@@ -544,7 +546,6 @@ func resolveSyncHookTargets(cfg runtimeConfig, selectedHost, binaryPath string) 
 			Host:          canonical,
 			ProfileDir:    profileDir,
 			HomeDir:       home,
-			BinaryPath:    binaryPath,
 			GatewayURL:    cfg.GatewayURL,
 			KeyFile:       keyFile,
 			MCPConfigPath: hooks.DefaultHostMCPConfigPath(canonical, home),
@@ -564,7 +565,6 @@ func resolveSyncHookTargets(cfg runtimeConfig, selectedHost, binaryPath string) 
 			Host:          canonical,
 			ProfileDir:    item.ProfileDir,
 			HomeDir:       home,
-			BinaryPath:    binaryPath,
 			GatewayURL:    cfg.GatewayURL,
 			KeyFile:       keyFile,
 			MCPConfigPath: hooks.DefaultHostMCPConfigPath(canonical, home),
@@ -575,8 +575,7 @@ func resolveSyncHookTargets(cfg runtimeConfig, selectedHost, binaryPath string) 
 
 func existingHostKeyFile(cfg runtimeConfig, canonicalHost, agentKind, profileDir string) string {
 	if profileDir != "" {
-		sum := sha256.Sum256([]byte(profileDir))
-		candidate := filepath.Join(cfg.StoreRoot, "agent-keys", agentKind+"-"+hex.EncodeToString(sum[:12])+".token")
+		candidate := hooks.AgentKeyPath(cfg.StoreRoot, agentKind, profileDir)
 		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
 			return candidate
 		}
