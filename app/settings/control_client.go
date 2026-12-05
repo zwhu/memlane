@@ -14,7 +14,6 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/zwhu/memlane/app/api"
@@ -23,12 +22,10 @@ import (
 )
 
 type Project struct {
-	ID          string `json:"id"`
-	Name        string `json:"name"`
-	Path        string `json:"path"`
-	Dataset     string `json:"dataset_id"`
-	CodeDataset string `json:"code_dataset_id"`
-	CodeEnabled bool   `json:"code_enabled"`
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Path    string `json:"path"`
+	Dataset string `json:"dataset_id"`
 }
 
 type Config struct {
@@ -133,64 +130,11 @@ func ReadCredential(path string, minLen int, requirePrivate bool) (string, error
 	}
 }
 
-func (c Client) request(ctx context.Context, method, path string, input any) ([]byte, error) {
-	contentType := "application/json"
-	var body io.Reader
-	if form, ok := input.(url.Values); ok {
-		body, contentType = strings.NewReader(form.Encode()), "application/x-www-form-urlencoded"
-	} else if input != nil {
-		b, err := json.Marshal(input)
-		if err != nil {
-			return nil, err
-		}
-		body = bytes.NewReader(b)
-	}
-	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(c.Config.ServiceURL, "/")+path, body)
-	if err != nil {
-		return nil, err
-	}
-	if c.Config.TokenFile != "" {
-		token, err := ReadCredential(c.Config.TokenFile, 0, false)
-		if err != nil {
-			return nil, fmt.Errorf("official credential unavailable")
-		}
-		req.Header.Set("X-Api-Key", token)
-	}
-	req.Header.Set("Content-Type", contentType)
-	res, err := controlplane.NewLoopbackHTTPClient(c.HTTP, 45*time.Second).Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer res.Body.Close()
-	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		snippet, _ := io.ReadAll(io.LimitReader(res.Body, 256))
-		return nil, &OfficialHTTPError{Status: res.StatusCode, Body: strings.TrimSpace(string(snippet))}
-	}
-	b, err := io.ReadAll(io.LimitReader(res.Body, 8*1024*1024+1))
-	if err != nil {
-		return nil, err
-	}
-	if len(b) > 8*1024*1024 {
-		return nil, fmt.Errorf("official response exceeds reading limit")
-	}
-	return b, nil
-}
-
 func (c ProjectControlClient) request(ctx context.Context, method, path string, input, output any) error {
 	return c.RequestWithHeaders(ctx, method, path, nil, input, output, 2*1024*1024)
 }
 
 func (c ProjectControlClient) RequestWithHeaders(ctx context.Context, method, path string, headers map[string]string, input, output any, maxBytes int64) error {
-	route, _, _ := strings.Cut(path, "?")
-	requiredReadingField := ""
-	if method == http.MethodGet && route == "/api/overview/bootstrap" {
-		requiredReadingField = "generation"
-	}
-	if requiredReadingField != "" {
-		if err := c.RequireReadingContract(ctx); err != nil {
-			return err
-		}
-	}
 	origin, err := controlplane.ValidateLoopbackOrigin(c.Config.URL)
 	if err != nil {
 		return fmt.Errorf("项目管理服务尚未配置")
@@ -217,9 +161,6 @@ func (c ProjectControlClient) RequestWithHeaders(ctx context.Context, method, pa
 		if k != "" && v != "" {
 			req.Header.Set(k, v)
 		}
-	}
-	if requiredReadingField != "" {
-		req.Header.Set("X-Memlane-Reading-Contract", ReadingContract)
 	}
 	response, err := controlplane.NewLoopbackHTTPClient(c.HTTP, 125*time.Second).Do(req)
 	if err != nil {
@@ -248,12 +189,6 @@ func (c ProjectControlClient) RequestWithHeaders(ctx context.Context, method, pa
 	data, err := io.ReadAll(io.LimitReader(response.Body, maxBytes+1))
 	if err != nil || int64(len(data)) > maxBytes {
 		return &ControlReceiptError{Message: "项目管理回执未确认，请刷新核对"}
-	}
-	if requiredReadingField != "" {
-		var fields map[string]json.RawMessage
-		if json.Unmarshal(data, &fields) != nil || fields[requiredReadingField] == nil {
-			return readingContractMismatch()
-		}
 	}
 	if json.Unmarshal(data, output) != nil {
 		return &ControlReceiptError{Message: "项目管理回执未确认，请刷新核对"}
@@ -499,179 +434,7 @@ func IsUnsupportedCapabilityError(err error) bool {
 	return IsControlErrorCode(err, http.StatusNotImplemented, "unsupported_capability")
 }
 
-func readingContractMismatch() error {
-	return &ControlResponseError{
-		Status: http.StatusServiceUnavailable, Code: "reading_contract_mismatch",
-		Message: "本地后台仍在使用旧版读取接口，请停止并重启后台服务",
-	}
-}
-
-func (c ProjectControlClient) RequireReadingContract(ctx context.Context) error {
-	ok, err := c.ProbeFeature(ctx, ReadingContract)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return readingContractMismatch()
-	}
-	return nil
-}
-
-const (
-	controlCapabilitiesReadyTTL    = 5 * time.Minute
-	controlCapabilitiesNotReadyTTL = 5 * time.Second
-)
-
-var capabilitiesNow = time.Now
-
-type cachedCapabilitiesEntry struct {
-	caps         ControlCapabilities
-	supported    bool
-	expiresAt    time.Time
-	updatedAtSeq uint64
-}
-
-var controlCapabilitiesCache = struct {
-	mu                  sync.Mutex
-	globalGen, writeSeq uint64
-	urlGen              map[string]uint64
-	entries             map[string]cachedCapabilitiesEntry
-}{
-	urlGen:  map[string]uint64{},
-	entries: map[string]cachedCapabilitiesEntry{},
-}
-
-func normalizeControlURL(raw string) string { return strings.TrimRight(strings.TrimSpace(raw), "/") }
-
-func (c ProjectControlClient) capabilityCacheKey() (string, string, error) {
-	token, err := ReadCredential(c.Config.ManagementTokenFile, 32, true)
-	if err != nil {
-		return "", "", err
-	}
-	normURL := normalizeControlURL(c.Config.URL)
-	return fmt.Sprintf("%s|%x", normURL, sha256.Sum256([]byte(token))), normURL, nil
-}
-
-func (c ProjectControlClient) CachedCapabilities() (ControlCapabilities, bool) {
-	cacheKey, _, err := c.capabilityCacheKey()
-	if err != nil || cacheKey == "" {
-		return ControlCapabilities{}, false
-	}
-	now := capabilitiesNow()
-	controlCapabilitiesCache.mu.Lock()
-	defer controlCapabilitiesCache.mu.Unlock()
-	if entry, ok := controlCapabilitiesCache.entries[cacheKey]; ok && entry.supported && now.Before(entry.expiresAt) {
-		return entry.caps, true
-	}
-	return ControlCapabilities{}, false
-}
-
-func InvalidateControlCapabilitiesCache(controlURL string) {
-	prefix := normalizeControlURL(controlURL)
-	controlCapabilitiesCache.mu.Lock()
-	defer controlCapabilitiesCache.mu.Unlock()
-	if prefix == "" {
-		clear(controlCapabilitiesCache.entries)
-		controlCapabilitiesCache.globalGen++
-		return
-	}
-	controlCapabilitiesCache.urlGen[prefix]++
-	for key := range controlCapabilitiesCache.entries {
-		if keyURL, _, ok := strings.Cut(key, "|"); (ok && normalizeControlURL(keyURL) == prefix) || (!ok && strings.HasPrefix(key, prefix)) {
-			delete(controlCapabilitiesCache.entries, key)
-		}
-	}
-}
-
-func (c ProjectControlClient) ProbeFeature(ctx context.Context, feature string) (bool, error) {
-	cacheKey, normURL, tokErr := c.capabilityCacheKey()
-	if tokErr != nil {
-		return false, fmt.Errorf("项目管理服务凭据不可用：%w", tokErr)
-	}
-	for attempt := 0; attempt < 2; attempt++ {
-		now := capabilitiesNow()
-		controlCapabilitiesCache.mu.Lock()
-		entry, ok := controlCapabilitiesCache.entries[cacheKey]
-		startGlobalGen, startURLGen, startWriteSeq := controlCapabilitiesCache.globalGen, controlCapabilitiesCache.urlGen[normURL], entry.updatedAtSeq
-		controlCapabilitiesCache.mu.Unlock()
-		if ok && now.Before(entry.expiresAt) && (feature != ReadingContract || entry.caps.ReadingContract == ReadingContract) {
-			return entry.supported && entry.caps.HasFeature(feature), nil
-		}
-		probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		caps, err := controlDo[ControlCapabilities](probeCtx, c, "GET", "/api/capabilities", nil)
-		cancel()
-		supported := err == nil
-		if err != nil && !isControlNotFound(err) {
-			if IsControlAuthDenied(err) {
-				controlCapabilitiesCache.mu.Lock()
-				delete(controlCapabilitiesCache.entries, cacheKey)
-				controlCapabilitiesCache.mu.Unlock()
-			}
-			if ctx.Err() != nil {
-				return false, ctx.Err()
-			}
-			return false, err
-		}
-		writeNow := capabilitiesNow()
-		controlCapabilitiesCache.mu.Lock()
-		if controlCapabilitiesCache.globalGen != startGlobalGen || controlCapabilitiesCache.urlGen[normURL] != startURLGen {
-			cur, curOK := controlCapabilitiesCache.entries[cacheKey]
-			controlCapabilitiesCache.mu.Unlock()
-			if curOK && writeNow.Before(cur.expiresAt) {
-				return cur.supported && cur.caps.HasFeature(feature), nil
-			}
-			if attempt == 0 {
-				continue
-			}
-			return supported && caps.HasFeature(feature), nil
-		}
-		if prev, exists := controlCapabilitiesCache.entries[cacheKey]; exists && prev.updatedAtSeq != startWriteSeq && writeNow.Before(prev.expiresAt) &&
-			prev.supported && (!supported || caps.CapabilitiesEpoch <= prev.caps.CapabilitiesEpoch) {
-			controlCapabilitiesCache.mu.Unlock()
-			return prev.caps.HasFeature(feature), nil
-		}
-		if len(controlCapabilitiesCache.entries) >= 128 {
-			clear(controlCapabilitiesCache.entries)
-			controlCapabilitiesCache.globalGen++
-		}
-		ttl := ternary(supported && !caps.EngineReady, controlCapabilitiesNotReadyTTL, controlCapabilitiesReadyTTL)
-		controlCapabilitiesCache.writeSeq++
-		controlCapabilitiesCache.entries[cacheKey] = cachedCapabilitiesEntry{
-			caps: caps, supported: supported, expiresAt: writeNow.Add(ttl), updatedAtSeq: controlCapabilitiesCache.writeSeq,
-		}
-		controlCapabilitiesCache.mu.Unlock()
-		return supported && caps.HasFeature(feature), nil
-	}
-	return false, nil
-}
-
 // --- Reading identity ---
-
-type readingPrefixCacheEntry struct{ serviceURL, token, prefix string }
-
-var (
-	readingPrefixMu    sync.RWMutex
-	readingPrefixCache = map[string]readingPrefixCacheEntry{}
-)
-
-func cachedReadingPrefix(serviceURL, tokenFile, token string) string {
-	normalizedURL := strings.TrimRight(serviceURL, "/")
-	cacheKey := ternary(tokenFile != "", tokenFile, "\x00"+normalizedURL)
-	readingPrefixMu.RLock()
-	entry, ok := readingPrefixCache[cacheKey]
-	readingPrefixMu.RUnlock()
-	if ok && entry.serviceURL == normalizedURL && entry.token == token {
-		return entry.prefix
-	}
-	prefix := fmt.Sprintf("%s/%x/", normalizedURL, sha256.Sum256([]byte(token)))
-	readingPrefixMu.Lock()
-	if len(readingPrefixCache) >= 64 {
-		clear(readingPrefixCache)
-	}
-	readingPrefixCache[cacheKey] = readingPrefixCacheEntry{normalizedURL, token, prefix}
-	readingPrefixMu.Unlock()
-	return prefix
-}
 
 func EffectiveReadingEndpoint(cfg Config) (endpointURL, tokenFile string, usingControl bool) {
 	if cfg.ProjectControl != nil && strings.TrimSpace(cfg.ProjectControl.URL) != "" {
@@ -695,7 +458,7 @@ func ReadingIdentityPair(cfg Config, policyRevision string) (full, base string, 
 			return "", "", errors.New(ternary(usingControl, "local gateway credential unavailable", "official credential unavailable"))
 		}
 	}
-	prefix := cachedReadingPrefix(serviceURL, tokenFile, token)
+	prefix := fmt.Sprintf("%s/%x/", strings.TrimRight(serviceURL, "/"), sha256.Sum256([]byte(token)))
 	return prefix + policyRevision, prefix, nil
 }
 

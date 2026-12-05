@@ -104,12 +104,6 @@ func (c ProjectControlClient) request(ctx context.Context, method, path string, 
 func (c ProjectControlClient) requestWithHeaders(ctx context.Context, method, path string, headers map[string]string, input, output any, maxBytes int64) error {
 	return settings.ProjectControlClient(c).RequestWithHeaders(ctx, method, path, headers, input, output, maxBytes)
 }
-func (c ProjectControlClient) requireReadingContract(ctx context.Context) error {
-	return settings.ProjectControlClient(c).RequireReadingContract(ctx)
-}
-func (c ProjectControlClient) probeFeature(ctx context.Context, feature string) (bool, error) {
-	return settings.ProjectControlClient(c).ProbeFeature(ctx, feature)
-}
 
 func doControlJSON[T any](c ProjectControlClient, ctx context.Context, method, path string, input any, maxBytes int64) (T, error) {
 	var out T

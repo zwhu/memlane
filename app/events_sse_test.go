@@ -11,13 +11,8 @@ import (
 
 func TestAppEventStreamRefreshesActiveViewsAndStopsCleanly(t *testing.T) {
 	origInit := eventStreamInitialBackoff
-	origRetry := eventStreamFallbackRetryInterval
 	eventStreamInitialBackoff = 10 * time.Millisecond
-	eventStreamFallbackRetryInterval = 40 * time.Millisecond
-	t.Cleanup(func() {
-		eventStreamInitialBackoff = origInit
-		eventStreamFallbackRetryInterval = origRetry
-	})
+	t.Cleanup(func() { eventStreamInitialBackoff = origInit })
 
 	tokenFile := p1TestTokenFile(t)
 	tokenBytes, err := readCachedToken(tokenFile, 32, true)

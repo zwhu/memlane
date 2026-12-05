@@ -241,13 +241,6 @@ func (a *Controller) fetchProjectQueueSummary(ctx context.Context, in projectQue
 		snap.documentErr, snap.activityErr = err, err
 		return
 	}
-	summaryCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	manager := ProjectControlClient{Config: *in.control, HTTP: in.client.HTTP}
-	if err := manager.RequireReadingContract(summaryCtx); err != nil {
-		snap.documentErr, snap.activityErr = err, err
-		return
-	}
 	if !in.setupOnly {
 		snap.gateway = true
 	}

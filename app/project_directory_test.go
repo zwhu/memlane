@@ -48,10 +48,10 @@ func TestProjectDirectoryCatalog(t *testing.T) {
 		a.applyAccessDirectory(next)
 		require(t, !(a.page != "总览" || pane.Selected != nil || a.Config.Projects[0].Dataset != "replacement"), "old association survived")
 	})
-	t.Run("registry alone supplies code and common associations", func(t *testing.T) {
-		a := New(Config{ServiceURL: "http://127.0.0.1:18999", Projects: []Project{{ID: "p", Dataset: "dataset", CodeDataset: "stale-code", CodeEnabled: true}}, Common: []Project{{ID: "stale", Dataset: "stale-common"}}}, nil)
+	t.Run("registry alone supplies common associations", func(t *testing.T) {
+		a := New(Config{ServiceURL: "http://127.0.0.1:18999", Projects: []Project{{ID: "p", Dataset: "dataset"}}, Common: []Project{{ID: "stale", Dataset: "stale-common"}}}, nil)
 		a.applyAccessDirectory(syntheticAccessDirectory())
-		require(t, !(len(a.Config.Common) != 0 || a.Config.Projects[0].CodeDataset != "" || a.Config.Projects[0].CodeEnabled), "local associations overrode registry")
+		require(t, len(a.Config.Common) == 0, "local associations overrode registry")
 	})
 }
 

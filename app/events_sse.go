@@ -10,10 +10,8 @@ import (
 )
 
 var (
-	eventStreamMu                    sync.Mutex
-	eventStreamInitialBackoff        time.Duration
-	eventStreamFallbackRetryInterval time.Duration
-	eventStreamPollInterval          time.Duration
+	eventStreamMu             sync.Mutex
+	eventStreamInitialBackoff time.Duration
 )
 
 type eventStreamRunner struct {
@@ -65,17 +63,15 @@ func (a *App) startEventStream() {
 		}
 	}
 	client, err := api.NewEventStreamClient(api.EventStreamConfig{
-		BaseURL:               a.Config.ProjectControl.URL,
-		ManagementTokenFile:   a.Config.ProjectControl.ManagementTokenFile,
-		HTTPClient:            a.Client.HTTP,
-		InitialBackoff:        eventStreamInitialBackoff,
-		FallbackRetryInterval: eventStreamFallbackRetryInterval,
-		PollInterval:          eventStreamPollInterval,
+		BaseURL:             a.Config.ProjectControl.URL,
+		ManagementTokenFile: a.Config.ProjectControl.ManagementTokenFile,
+		HTTPClient:          a.Client.HTTP,
+		InitialBackoff:      eventStreamInitialBackoff,
 		OnConnected: func(api.EventConnected) {
 			setActiveIfCurrent(true)
 		},
-		OnModeChange: func(fallback bool, _ string) {
-			setActiveIfCurrent(!fallback)
+		OnDisconnected: func() {
+			setActiveIfCurrent(false)
 		},
 		OnEvent: func(ev api.GatewayEvent) {
 			if ctx.Err() != nil || a.foregroundSilent.Load() {

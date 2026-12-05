@@ -996,7 +996,6 @@ func TestReviewFixR2InvalidateQueuedCallbacksAndSubagents(t *testing.T) {
 
 	token := p1TempToken(t)
 	a, updates := p1TestApp(t, control.URL, control.URL, token)
-	a.Config.Projects[0].CodeDataset = "code-1"
 
 	// Launch overview activity + openSubagentSession and wait until BOTH have queued
 	// their a.Update(fn) callbacks in `updates` BEFORE calling InvalidateReading!

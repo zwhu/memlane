@@ -15,17 +15,11 @@ import (
 )
 
 const (
-	defaultSSEInitialBackoff        = 500 * time.Millisecond
-	defaultSSEMaxBackoff            = 30 * time.Second
-	defaultSSEDisconnectThreshold   = 3
-	defaultSSEPollInterval          = 5 * time.Second
-	defaultSSEFallbackRetryInterval = 30 * time.Second
-	defaultSSEMaxLineBytes          = 64 * 1024
+	defaultSSEInitialBackoff = 500 * time.Millisecond
+	defaultSSEMaxBackoff     = 30 * time.Second
+	defaultSSEMaxLineBytes   = 64 * 1024
 )
 
-var errSSEUnsupported = errors.New("sse endpoint unsupported")
-
-// GatewayEvent is a redacted real-time change notification received from GET /api/events.
 type GatewayEvent struct {
 	Seq         uint64 `json:"seq"`
 	DaemonEpoch string `json:"daemon_epoch"`
@@ -35,70 +29,52 @@ type GatewayEvent struct {
 	RawID       string `json:"-"`
 }
 
-// EventConnected is the initial handshake frame emitted on GET /api/events.
 type EventConnected struct {
 	DaemonEpoch string `json:"daemon_epoch"`
 	HeadSeq     uint64 `json:"head_seq"`
 }
 
-// EventResync signals that the client missed events or crossed a daemon epoch boundary
-// and must perform a full state resynchronization.
 type EventResync struct {
 	DaemonEpoch string `json:"daemon_epoch"`
 	HeadSeq     uint64 `json:"head_seq"`
 	Reason      string `json:"reason"`
 }
 
-// EventStreamConfig configures an authenticated SSE client with automatic Last-Event-ID
-// replay, exponential backoff reconnection, and polling fallback.
 type EventStreamConfig struct {
 	BaseURL             string
 	ManagementToken     string
 	ManagementTokenFile string
 	HTTPClient          *http.Client
 
-	InitialBackoff        time.Duration
-	MaxBackoff            time.Duration
-	DisconnectThreshold   int
-	PollInterval          time.Duration
-	FallbackRetryInterval time.Duration
-	MaxLineBytes          int
+	InitialBackoff time.Duration
+	MaxBackoff     time.Duration
+	MaxLineBytes   int
 
-	OnConnected  func(EventConnected)
-	OnEvent      func(GatewayEvent)
-	OnResync     func(EventResync)
-	OnPoll       func(context.Context)
-	OnModeChange func(fallback bool, reason string)
+	OnConnected    func(EventConnected)
+	OnDisconnected func()
+	OnEvent        func(GatewayEvent)
+	OnResync       func(EventResync)
 }
 
-// EventStreamClient maintains an authenticated SSE connection to GET /api/events,
-// falls back to polling when SSE is unsupported or repeatedly unavailable, and
-// probes periodically to recover SSE.
 type EventStreamClient struct {
-	baseURL               string
-	token                 string
-	tokenFile             string
-	http                  *http.Client
-	initialBackoff        time.Duration
-	maxBackoff            time.Duration
-	disconnectThreshold   int
-	pollInterval          time.Duration
-	fallbackRetryInterval time.Duration
-	maxLineBytes          int
+	baseURL        string
+	token          string
+	tokenFile      string
+	http           *http.Client
+	initialBackoff time.Duration
+	maxBackoff     time.Duration
+	maxLineBytes   int
 
-	onConnected  func(EventConnected)
-	onEvent      func(GatewayEvent)
-	onResync     func(EventResync)
-	onPoll       func(context.Context)
-	onModeChange func(fallback bool, reason string)
+	onConnected    func(EventConnected)
+	onDisconnected func()
+	onEvent        func(GatewayEvent)
+	onResync       func(EventResync)
 
 	mu          sync.Mutex
 	lastEventID string
 	lastEpoch   string
-	inFallback  bool
 }
 
-// NewEventStreamClient validates cfg and creates an EventStreamClient.
 func NewEventStreamClient(cfg EventStreamConfig) (*EventStreamClient, error) {
 	u, err := url.Parse(strings.TrimSpace(cfg.BaseURL))
 	if err != nil || !isLoopbackOrigin(u) {
@@ -108,13 +84,10 @@ func NewEventStreamClient(cfg EventStreamConfig) (*EventStreamClient, error) {
 	if strings.ContainsFunc(token, func(r rune) bool { return r < ' ' || r == 0x7f }) {
 		return nil, errors.New("invalid gateway credential")
 	}
-
 	var hc http.Client
 	if cfg.HTTPClient != nil {
 		hc = *cfg.HTTPClient
 	}
-	// Long-lived SSE streams must not be aborted by a per-request timeout;
-	// cancellation is driven by the caller's context.
 	hc.Timeout = 0
 	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
@@ -129,43 +102,17 @@ func NewEventStreamClient(cfg EventStreamConfig) (*EventStreamClient, error) {
 	if maxBackoff < initialBackoff {
 		maxBackoff = initialBackoff
 	}
-	disconnectThreshold := cfg.DisconnectThreshold
-	if disconnectThreshold <= 0 {
-		disconnectThreshold = defaultSSEDisconnectThreshold
-	}
-	pollInterval := cfg.PollInterval
-	if pollInterval <= 0 {
-		pollInterval = defaultSSEPollInterval
-	}
-	fallbackRetry := cfg.FallbackRetryInterval
-	if fallbackRetry <= 0 {
-		fallbackRetry = defaultSSEFallbackRetryInterval
-	}
 	maxLineBytes := cfg.MaxLineBytes
 	if maxLineBytes <= 0 {
 		maxLineBytes = defaultSSEMaxLineBytes
 	}
-
 	return &EventStreamClient{
-		baseURL:               u.Scheme + "://" + u.Host,
-		token:                 token,
-		tokenFile:             strings.TrimSpace(cfg.ManagementTokenFile),
-		http:                  &hc,
-		initialBackoff:        initialBackoff,
-		maxBackoff:            maxBackoff,
-		disconnectThreshold:   disconnectThreshold,
-		pollInterval:          pollInterval,
-		fallbackRetryInterval: fallbackRetry,
-		maxLineBytes:          maxLineBytes,
-		onConnected:           cfg.OnConnected,
-		onEvent:               cfg.OnEvent,
-		onResync:              cfg.OnResync,
-		onPoll:                cfg.OnPoll,
-		onModeChange:          cfg.OnModeChange,
+		baseURL: u.Scheme + "://" + u.Host, token: token, tokenFile: strings.TrimSpace(cfg.ManagementTokenFile),
+		http: &hc, initialBackoff: initialBackoff, maxBackoff: maxBackoff, maxLineBytes: maxLineBytes,
+		onConnected: cfg.OnConnected, onDisconnected: cfg.OnDisconnected, onEvent: cfg.OnEvent, onResync: cfg.OnResync,
 	}, nil
 }
 
-// NewEventStream creates an EventStreamClient sharing the Client's origin, token, and transport.
 func (c *Client) NewEventStream(cfg EventStreamConfig) (*EventStreamClient, error) {
 	if strings.TrimSpace(cfg.BaseURL) == "" {
 		cfg.BaseURL = c.baseURL
@@ -179,67 +126,33 @@ func (c *Client) NewEventStream(cfg EventStreamConfig) (*EventStreamClient, erro
 	return NewEventStreamClient(cfg)
 }
 
-// InFallback reports whether the client is currently operating in polling fallback mode.
-func (c *EventStreamClient) InFallback() bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.inFallback
-}
-
-// LastEventID returns the most recently tracked SSE event identifier.
 func (c *EventStreamClient) LastEventID() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.lastEventID
 }
 
-// Run streams events from GET /api/events until ctx is cancelled, automatically
-// reconnecting with Last-Event-ID and falling back to polling when needed.
 func (c *EventStreamClient) Run(ctx context.Context) {
 	if ctx == nil {
 		return
 	}
 	backoff := c.initialBackoff
-	consecutiveFailures := 0
-
-	for {
+	for ctx.Err() == nil {
+		healthy := c.connectOnce(ctx)
 		if ctx.Err() != nil {
 			return
 		}
-		res := c.connectOnce(ctx)
-		if ctx.Err() != nil {
-			return
+		if c.onDisconnected != nil {
+			c.onDisconnected()
 		}
-		if errors.Is(res.err, errSSEUnsupported) {
-			consecutiveFailures = c.disconnectThreshold
-			c.setFallback(true, "sse_unsupported")
-			c.runFallbackLoop(ctx)
-			continue
-		}
-		if res.healthy {
-			consecutiveFailures = 0
+		if healthy {
 			backoff = c.initialBackoff
-		} else {
-			consecutiveFailures++
-		}
-		if c.InFallback() || consecutiveFailures >= c.disconnectThreshold {
-			c.setFallback(true, "disconnect_threshold")
-			c.runFallbackLoop(ctx)
-			continue
 		}
 		if !sleepWithContext(ctx, backoff) {
 			return
 		}
-		backoff *= 2
-		if backoff > c.maxBackoff {
-			backoff = c.maxBackoff
-		}
+		backoff = min(backoff*2, c.maxBackoff)
 	}
-}
-
-type sseConnectResult struct {
-	healthy bool
-	err     error
 }
 
 func (c *EventStreamClient) resolveToken() (string, error) {
@@ -252,44 +165,14 @@ func (c *EventStreamClient) resolveToken() (string, error) {
 	return "", nil
 }
 
-func (c *EventStreamClient) setFallback(fallback bool, reason string) {
-	c.mu.Lock()
-	changed := c.inFallback != fallback
-	c.inFallback = fallback
-	c.mu.Unlock()
-	if changed && c.onModeChange != nil {
-		c.onModeChange(fallback, reason)
-	}
-}
-
-func (c *EventStreamClient) runFallbackLoop(ctx context.Context) {
-	pollTicker := time.NewTicker(c.pollInterval)
-	defer pollTicker.Stop()
-	retryTimer := time.NewTimer(c.fallbackRetryInterval)
-	defer retryTimer.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-retryTimer.C:
-			return
-		case <-pollTicker.C:
-			if c.onPoll != nil && ctx.Err() == nil {
-				c.onPoll(ctx)
-			}
-		}
-	}
-}
-
-func (c *EventStreamClient) connectOnce(ctx context.Context) sseConnectResult {
+func (c *EventStreamClient) connectOnce(ctx context.Context) bool {
 	token, err := c.resolveToken()
 	if err != nil {
-		return sseConnectResult{err: err}
+		return false
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/api/events", nil)
 	if err != nil {
-		return sseConnectResult{err: err}
+		return false
 	}
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("Cache-Control", "no-cache")
@@ -300,40 +183,23 @@ func (c *EventStreamClient) connectOnce(ctx context.Context) sseConnectResult {
 	if lastID := c.LastEventID(); lastID != "" {
 		req.Header.Set("Last-Event-ID", lastID)
 	}
-
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return sseConnectResult{err: err}
+		return false
 	}
 	defer resp.Body.Close()
-
-	switch resp.StatusCode {
-	case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return sseConnectResult{err: errSSEUnsupported}
-	}
-	if resp.StatusCode != http.StatusOK {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return sseConnectResult{err: fmt.Errorf("sse status %d", resp.StatusCode)}
-	}
 	ct := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type")))
-	if !strings.HasPrefix(ct, "text/event-stream") {
+	if resp.StatusCode != http.StatusOK || !strings.HasPrefix(ct, "text/event-stream") {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return sseConnectResult{err: errSSEUnsupported}
+		return false
 	}
-
 	return c.consumeStream(ctx, resp.Body)
 }
 
-type sseFrame struct {
-	id    string
-	event string
-	data  string
-}
+type sseFrame struct{ id, event, data string }
 
-func (c *EventStreamClient) consumeStream(ctx context.Context, body io.Reader) sseConnectResult {
-	reader := bufio.NewReader(body)
-	started := time.Now()
+func (c *EventStreamClient) consumeStream(ctx context.Context, body io.Reader) bool {
+	reader, started := bufio.NewReader(body), time.Now()
 	var (
 		frame              sseFrame
 		dataLines          []string
@@ -341,7 +207,6 @@ func (c *EventStreamClient) consumeStream(ctx context.Context, body io.Reader) s
 		sawPayload         bool
 		pendingEpochResync *EventResync
 	)
-
 	flushPendingEpochResync := func() {
 		if pendingEpochResync == nil {
 			return
@@ -358,15 +223,13 @@ func (c *EventStreamClient) consumeStream(ctx context.Context, body io.Reader) s
 			c.onResync(resync)
 		}
 	}
-
 	dispatch := func() {
 		if frame.id == "" && frame.event == "" && len(dataLines) == 0 {
 			return
 		}
 		frame.data = strings.Join(dataLines, "\n")
 		cur := frame
-		frame = sseFrame{}
-		dataLines = dataLines[:0]
+		frame, dataLines = sseFrame{}, dataLines[:0]
 
 		switch cur.event {
 		case "connected":
@@ -375,11 +238,8 @@ func (c *EventStreamClient) consumeStream(ctx context.Context, body io.Reader) s
 				_ = json.Unmarshal([]byte(cur.data), &conn)
 			}
 			sawConnected = true
-			c.setFallback(false, "sse_connected")
-
 			c.mu.Lock()
-			prevEpoch := c.lastEpoch
-			prevID := c.lastEventID
+			prevEpoch, prevID := c.lastEpoch, c.lastEventID
 			if prevEpoch == "" && conn.DaemonEpoch != "" {
 				c.lastEpoch = conn.DaemonEpoch
 			}
@@ -387,13 +247,8 @@ func (c *EventStreamClient) consumeStream(ctx context.Context, body io.Reader) s
 				c.lastEventID = fmt.Sprintf("%s:%d", conn.DaemonEpoch, conn.HeadSeq)
 			}
 			c.mu.Unlock()
-
 			if prevEpoch != "" && conn.DaemonEpoch != "" && conn.DaemonEpoch != prevEpoch {
-				pendingEpochResync = &EventResync{
-					DaemonEpoch: conn.DaemonEpoch,
-					HeadSeq:     conn.HeadSeq,
-					Reason:      "daemon_epoch_changed",
-				}
+				pendingEpochResync = &EventResync{DaemonEpoch: conn.DaemonEpoch, HeadSeq: conn.HeadSeq, Reason: "daemon_epoch_changed"}
 			}
 			if c.onConnected != nil {
 				c.onConnected(conn)
@@ -403,8 +258,7 @@ func (c *EventStreamClient) consumeStream(ctx context.Context, body io.Reader) s
 			if cur.data != "" {
 				_ = json.Unmarshal([]byte(cur.data), &resync)
 			}
-			pendingEpochResync = nil
-			sawPayload = true
+			pendingEpochResync, sawPayload = nil, true
 			c.mu.Lock()
 			if resync.DaemonEpoch != "" {
 				c.lastEpoch = resync.DaemonEpoch
@@ -419,16 +273,13 @@ func (c *EventStreamClient) consumeStream(ctx context.Context, body io.Reader) s
 		default:
 			flushPendingEpochResync()
 			var ev GatewayEvent
-			if cur.data != "" {
-				if err := json.Unmarshal([]byte(cur.data), &ev); err != nil {
-					return
-				}
+			if cur.data != "" && json.Unmarshal([]byte(cur.data), &ev) != nil {
+				return
 			}
 			if ev.Kind == "" {
 				ev.Kind = cur.event
 			}
-			ev.RawID = cur.id
-			sawPayload = true
+			ev.RawID, sawPayload = cur.id, true
 			c.mu.Lock()
 			if cur.id != "" {
 				c.lastEventID = cur.id
@@ -447,7 +298,7 @@ func (c *EventStreamClient) consumeStream(ctx context.Context, body io.Reader) s
 
 	for {
 		if ctx.Err() != nil {
-			return sseConnectResult{healthy: sawConnected, err: ctx.Err()}
+			return sawConnected
 		}
 		line, err := readBoundedLine(reader, c.maxLineBytes)
 		if err != nil {
@@ -456,8 +307,7 @@ func (c *EventStreamClient) consumeStream(ctx context.Context, body io.Reader) s
 			}
 			dispatch()
 			flushPendingEpochResync()
-			healthy := sawConnected && (sawPayload || time.Since(started) >= c.initialBackoff)
-			return sseConnectResult{healthy: healthy, err: err}
+			return sawConnected && (sawPayload || time.Since(started) >= c.initialBackoff)
 		}
 		line = strings.TrimRight(line, "\r\n")
 		if line == "" {
@@ -474,10 +324,9 @@ func parseSSELine(line string, frame *sseFrame, dataLines *[]string) {
 	}
 	field, value, found := strings.Cut(line, ":")
 	if !found {
-		field = line
-		value = ""
-	} else if strings.HasPrefix(value, " ") {
-		value = value[1:]
+		field, value = line, ""
+	} else {
+		value = strings.TrimPrefix(value, " ")
 	}
 	switch field {
 	case "id":
@@ -501,11 +350,8 @@ func readBoundedLine(r *bufio.Reader, maxBytes int) (string, error) {
 			}
 			b.Write(chunk)
 		}
-		if err != nil {
+		if err != nil || !isPrefix {
 			return b.String(), err
-		}
-		if !isPrefix {
-			return b.String(), nil
 		}
 	}
 }

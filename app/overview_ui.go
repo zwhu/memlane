@@ -117,9 +117,6 @@ func (a *App) overviewBootstrap(control ProjectControlClient, hasControl bool) f
 		if !hasControl {
 			return result, errors.New("控制面服务不可用，请确认服务已启动")
 		}
-		if err := control.requireReadingContract(ctx); err != nil {
-			return result, err
-		}
 		resp, err := control.overviewBootstrap(ctx, 365, 20, 50, 50)
 		if err != nil {
 			return result, err

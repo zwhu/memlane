@@ -53,7 +53,7 @@ func TestOverviewBootstrapUsesScopedTotalsAndSourceDayBuckets(t *testing.T) {
 	}))
 	defer server.Close()
 	cfg := Config{ServiceURL: server.URL, ProjectControl: readingControlConfig(t, server.URL),
-		Projects: []Project{{Dataset: "p", CodeDataset: "code"}, {Dataset: "p"}}, Common: []Project{{Dataset: "p"}}}
+		Projects: []Project{{Dataset: "p"}, {Dataset: "p"}}, Common: []Project{{Dataset: "p"}}}
 	a := New(cfg, nil)
 	a.access.Loaded = true
 	updates := make(chan func(), 16)

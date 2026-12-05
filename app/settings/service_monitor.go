@@ -303,7 +303,7 @@ func (a *Controller) PollServiceMonitor(allowLogs bool) {
 	if !a.canDispatch() || a.monitor.Polling {
 		return
 	}
-	client, completionURL, setupOnly := a.client, a.config.CompletionURL, a.isSetupOnlyRuntime()
+	setupOnly := a.isSetupOnlyRuntime()
 	controlClient, hasControl := a.accessClient()
 	a.monitor.Request++
 	request := a.monitor.Request
@@ -330,10 +330,6 @@ func (a *Controller) PollServiceMonitor(allowLogs bool) {
 			} else {
 				healthErr = controlErr
 			}
-		} else if strings.TrimSpace(client.Config.ServiceURL) != "" {
-			started := time.Now()
-			_, healthErr = client.request(ctx, "GET", "/health", nil)
-			latencyMs = float64(time.Since(started).Microseconds()) / 1000.0
 		} else {
 			healthErr = errors.New("service_url_not_configured")
 		}
@@ -346,20 +342,6 @@ func (a *Controller) PollServiceMonitor(allowLogs bool) {
 		}
 		var completionLatencyMs float64
 		var hasCompletionLatency bool
-		probeStandalone := func() {
-			if completionURL == "" {
-				return
-			}
-			cc := Client{Config: Config{ServiceURL: completionURL}, HTTP: client.HTTP}
-			started := time.Now()
-			if body, e := cc.request(ctx, "GET", "/health", nil); e == nil {
-				completionLatencyMs, hasCompletionLatency, completion = float64(time.Since(started).Microseconds())/1000.0, true, "端点已连接（登录状态以实际请求为准）"
-				_ = json.Unmarshal(body, &completionPayload)
-			} else {
-				completion = e.Error()
-			}
-			completionEndpoint = completionURL
-		}
 		switch {
 		case setupOnly:
 			completion = SetupOnlyCompletion
@@ -372,15 +354,8 @@ func (a *Controller) PollServiceMonitor(allowLogs bool) {
 				completion, completionEndpoint = "端点已连接（登录状态以实际请求为准）", controlClient.Config.URL
 			case IsControlErrorCode(err, http.StatusServiceUnavailable, "bridge_inactive"):
 				completion, completionEndpoint = CompletionInactiveStatus, controlClient.Config.URL
-			case IsControlErrorCode(err, http.StatusNotFound, "not_configured"):
+			case IsControlErrorCode(err, http.StatusNotFound, "not_configured"), isControlStatus(err, http.StatusNotFound):
 				completion, completionEndpoint = "未配置", ""
-			case isControlStatus(err, http.StatusNotFound):
-				normComp, normCtrl := normalizeControlURL(completionURL), normalizeControlURL(controlClient.Config.URL)
-				if normComp != "" && normComp != normCtrl {
-					probeStandalone()
-				} else if normComp != "" {
-					completion, completionEndpoint = controlplane.RedactSecretText(err.Error()), controlClient.Config.URL
-				}
 			default:
 				completion, completionEndpoint = controlplane.RedactSecretText(err.Error()), controlClient.Config.URL
 				var ctrlErr *ControlResponseError
@@ -388,8 +363,6 @@ func (a *Controller) PollServiceMonitor(allowLogs bool) {
 					completionErrorCode = ctrlErr.Code
 				}
 			}
-		case completionURL != "":
-			probeStandalone()
 		}
 
 		return func() {
@@ -411,7 +384,6 @@ func (a *Controller) PollServiceMonitor(allowLogs bool) {
 
 func (a *Controller) ApplyServiceMonitorResult(now time.Time, healthErr error, latencyMs float64, completion string, completionLatencyMs float64, hasCompletionLatency bool, hasControl bool, snap *ServiceMonitorSnapshot, controlErr error, controlLatencyMs float64, hasControlLatency bool) {
 	m := &a.monitor
-	prevEngineReady := m.State == "ready"
 	m.CompletionStatus, m.Polling, m.LastCheckedAt = completion, false, now
 	m.ControlChecked, m.ControlReachable = hasControl, hasControl && controlErr == nil
 	m.HasControlLatency = m.ControlReachable && hasControlLatency
@@ -456,9 +428,6 @@ func (a *Controller) ApplyServiceMonitorResult(now time.Time, healthErr error, l
 	if healthErr == nil {
 		m.State, m.ConsecutiveFailures, m.LastOKAt, m.LastLatencyMs, m.HasLatency, m.LastError, m.EngineStatus =
 			"ready", 0, now, latencyMs, true, "", "已连接"
-		if !prevEngineReady && a.config.ProjectControl != nil && strings.TrimSpace(a.config.ProjectControl.URL) != "" {
-			InvalidateControlCapabilitiesCache(a.config.ProjectControl.URL)
-		}
 		return
 	}
 	if !hasControl {

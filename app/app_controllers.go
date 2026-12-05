@@ -271,10 +271,10 @@ func (s appShellAdapter) OpenItem(target shell.ItemTarget) error {
 	return s.app.openSearchResult(item)
 }
 func projectRef(p Project) shell.ProjectRef {
-	return shell.ProjectRef{ID: p.ID, Name: p.Name, DatasetID: p.Dataset, CodeDatasetID: p.CodeDataset, CodeEnabled: p.CodeEnabled, Path: p.Path}
+	return shell.ProjectRef{ID: p.ID, Name: p.Name, DatasetID: p.Dataset, Path: p.Path}
 }
 func desktopProject(p shell.ProjectRef) Project {
-	return Project{ID: p.ID, Name: p.Name, Dataset: p.DatasetID, CodeDataset: p.CodeDatasetID, CodeEnabled: p.CodeEnabled, Path: p.Path}
+	return Project{ID: p.ID, Name: p.Name, Dataset: p.DatasetID, Path: p.Path}
 }
 func newAppAPIClient(control ProjectControlClient) (*api.Client, error) {
 	return api.NewClient(api.Config{

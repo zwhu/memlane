@@ -68,15 +68,6 @@ var toolGraphStatusLabels = map[string]string{
 }
 
 func (a *Controller) toolGraphSupported() bool {
-	if client, ok := a.accessClient(); ok {
-		if caps, ok := client.CachedCapabilities(); ok && caps.EngineReady {
-			if caps.ToolGraphSupported() {
-				a.toolGraph.Unsupported = false
-				return true
-			}
-			return false
-		}
-	}
 	return !a.toolGraph.Unsupported
 }
 
