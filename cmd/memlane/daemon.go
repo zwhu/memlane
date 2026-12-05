@@ -292,7 +292,7 @@ func serveResolvedDaemon(ctx context.Context, cfg runtimeConfig, resolved resolv
 		return hooks.ReadSyncedHookBinary(cfg.StoreRoot, hostKind, profileDir)
 	}
 	stackCfg.Native = &native.Config{
-		StorePath: cfg.StoreRoot, DBPath: resolved.NativeDBPath,
+		StorePath:      cfg.StoreRoot,
 		OutputLanguage: cfg.OutputLanguage,
 	}
 	stackCfg.ProbeRuntime = map[string]any{"output_language": cfg.OutputLanguage}

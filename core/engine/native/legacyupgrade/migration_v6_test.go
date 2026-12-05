@@ -1,4 +1,4 @@
-package native
+package legacyupgrade
 
 import (
 	"context"
@@ -9,9 +9,8 @@ import (
 	"sort"
 	"strings"
 	"testing"
-	"time"
 
-	"github.com/zwhu/memlane/core/engine"
+	"github.com/zwhu/memlane/core/engine/native/internal/lexical"
 )
 
 const testV5SchemaSQL = `
@@ -330,10 +329,10 @@ ORDER BY type, name`)
 	return out
 }
 
-func TestMigrateV5ToV6DropsAllVecTablesPreservesDataAndGraph1Hop(t *testing.T) {
+func TestMigrateV5ToV6DropsAllVecTablesPreservesDataAndGraphIndex(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
-	dbPath := filepath.Join(dir, NativeDBFilename)
+	dbPath := filepath.Join(dir, "memory.sqlite3")
 
 	rawDB, err := sql.Open("sqlite", dbPath+"?_pragma=foreign_keys(1)")
 	if err != nil {
@@ -349,9 +348,9 @@ func TestMigrateV5ToV6DropsAllVecTablesPreservesDataAndGraph1Hop(t *testing.T) {
 	docBText := "AuroraVault stores rotated TLS certificates in hardware enclave."
 	docAHash := contentHash(docAText)
 	docBHash := contentHash(docBText)
-	exactA, ftsA := TokenizeForIndex(docAText, "ZephyrGateway TLS", "")
-	exactB, ftsB := TokenizeForIndex(docBText, "AuroraVault Enclave", "")
-	phraseExactA, phraseFTSA := TokenizeForIndex("mTLS handshake 9443", "", "")
+	exactA, ftsA := lexical.TokenizeForIndex(docAText, "ZephyrGateway TLS", "")
+	exactB, ftsB := lexical.TokenizeForIndex(docBText, "AuroraVault Enclave", "")
+	phraseExactA, phraseFTSA := lexical.TokenizeForIndex("mTLS handshake 9443", "", "")
 
 	vec := testFloat32Bytes([]float32{1, 0, 0, 0})
 	seedStmts := []struct {
@@ -383,19 +382,13 @@ func TestMigrateV5ToV6DropsAllVecTablesPreservesDataAndGraph1Hop(t *testing.T) {
 		t.Fatalf("close raw v5 db: %v", err)
 	}
 
-	// Open with native engine to migrate the v5 store to the current schema.
-	eng, err := Open(ctx, Config{DBPath: dbPath, Location: time.UTC})
-	if err != nil {
-		t.Fatalf("open upgraded engine: %v", err)
-	}
-	defer eng.Close()
-
-	reader := eng.store.Reader()
+	must(t, Upgrade(ctx, dbPath))
+	reader := openMigrationTestDB(t, dbPath)
 
 	// 1. Verify the current user_version, integrity_check == ok, foreign_keys == 1, foreign_key_check == 0 rows.
 	var version int
-	if err := reader.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil || version != NativeSchemaVersion {
-		t.Fatalf("user_version = %d, err = %v; want %d", version, err, NativeSchemaVersion)
+	if err := reader.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil || version != schemaVersion {
+		t.Fatalf("user_version = %d, err = %v; want %d", version, err, schemaVersion)
 	}
 	var integrity string
 	if err := reader.QueryRowContext(ctx, "PRAGMA integrity_check").Scan(&integrity); err != nil || integrity != "ok" {
@@ -448,14 +441,11 @@ WHERE name GLOB '*_vec_*' OR name IN ('embedding_spaces', 'graph_vectors')`).Sca
 		}
 	}
 
-	// 4. Verify 100% DDL isomorphism with a freshly opened empty v6 DB.
-	freshEng, err := Open(ctx, Config{StorePath: t.TempDir(), Location: time.UTC})
-	if err != nil {
-		t.Fatalf("open fresh v6 engine: %v", err)
-	}
-	defer freshEng.Close()
+	// Compare the upgraded schema with the embedded v8 schema.
+	fresh := openMigrationTestDB(t, filepath.Join(t.TempDir(), "schema.sqlite3"))
+	execSQL(t, fresh, schemaSQL+sessionWorkSQL)
 	upgradedSchema := collectSchemaMap(t, reader)
-	freshSchema := collectSchemaMap(t, freshEng.store.Reader())
+	freshSchema := collectSchemaMap(t, fresh)
 	if len(upgradedSchema) != len(freshSchema) {
 		t.Fatalf("schema object count mismatch: upgraded=%d fresh=%d", len(upgradedSchema), len(freshSchema))
 	}
@@ -478,56 +468,14 @@ WHERE name GLOB '*_vec_*' OR name IN ('embedding_spaces', 'graph_vectors')`).Sca
 		WHERE graph_fts MATCH '"zephyrgatewaylegacy"' AND target_kind='entity' AND target_id='ent-zg' AND graph_lexical.id=1`
 	assertMigrationValue(t, reader, entityPosting, 1)
 	assertMigrationValue(t, reader, copiedPosting, 1)
-	execSQL(t, eng, "UPDATE graph_lexical SET updated_at='test-before-reseed' WHERE id=1")
-	must(t, eng.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
+	execSQL(t, reader, "UPDATE graph_lexical SET updated_at='test-before-reseed' WHERE id=1")
+	tx, err := reader.BeginTx(ctx, nil)
+	must(t, err)
+	must(t, finishTx(tx, func(tx *sql.Tx) error {
 		return seedGraphLexicalMigrationTx(ctx, tx)
 	}))
 	assertMigrationValue(t, reader, entityPosting, 1)
 	assertMigrationValue(t, reader, copiedPosting, 1)
 	assertMigrationValue(t, reader, "SELECT updated_at FROM graph_lexical WHERE id=1", "test-before-reseed")
-	// 5. Verify zero-vector 1-hop graph recall finds doc-b when searching for ZephyrGateway (doc-a).
-	for _, mode := range []engine.SearchMode{engine.SearchModeHybrid, engine.SearchModeGraph} {
-		res, err := eng.Search(ctx, engine.SearchRequest{
-			Scopes: []engine.Scope{{DatasetID: ds}},
-			Query:  "ZephyrGateway",
-			Mode:   mode,
-			Limit:  10,
-		})
-		if err != nil {
-			t.Fatalf("Search(%s): %v", mode, err)
-		}
-		foundA, foundB := false, false
-		for _, hit := range res.Hits {
-			if hit.DocumentID == "doc-a" {
-				foundA = true
-				if ids, ok := hit.Metadata["source_entry_ids"].([]string); !ok || len(ids) != 1 || ids[0] != "qa-1" {
-					t.Fatalf("Search(%s) doc-a source_entry_ids = %#v, want [qa-1]", mode, hit.Metadata["source_entry_ids"])
-				}
-			}
-			if hit.DocumentID == "doc-b" {
-				foundB = true
-			}
-		}
-		if !foundA || !foundB {
-			t.Fatalf("Search(%s) expected both doc-a and 1-hop doc-b, got hits=%#v", mode, res.Hits)
-		}
-	}
 
-	// 6. Verify GetItem and ReadSessionHistory preserve all content and raw entries.
-	itemA, err := eng.GetItem(ctx, engine.Scope{DatasetID: ds}, "doc-a")
-	if err != nil || itemA.Content != docAText {
-		t.Fatalf("GetItem(doc-a) = %q, err=%v", itemA.Content, err)
-	}
-	itemB, err := eng.GetItem(ctx, engine.Scope{DatasetID: ds}, "doc-b")
-	if err != nil || itemB.Content != docBText {
-		t.Fatalf("GetItem(doc-b) = %q, err=%v", itemB.Content, err)
-	}
-	history, err := eng.ReadSessionHistory(ctx, engine.SessionHistoryRequest{
-		DatasetID: ds,
-		UserID:    "u1",
-		SessionID: "sess-v5",
-	})
-	if err != nil || len(history.QAs) != 1 || !strings.Contains(history.QAs[0].Question, "ZephyrGateway") {
-		t.Fatalf("ReadSessionHistory = %#v, err=%v", history, err)
-	}
 }

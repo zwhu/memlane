@@ -172,7 +172,7 @@ func TestStartupCatalogProjection(t *testing.T) {
 	require(t, db.UpsertProject(ctx, domain.Project{ID: "project", Name: "Project", DatasetID: dataset}))
 	const management = "projector-startup-test-management-token"
 	stack, err := MountGatewayStack(StackConfig{Store: db, ManagementToken: management,
-		Native: &native.Config{StorePath: dir, DBPath: filepath.Join(dir, "memory.sqlite3")}})
+		Native: &native.Config{StorePath: dir}})
 	require(t, err)
 	defer func() { require(t, stack.EngineCloser.Close()) }()
 	defer func() { require(t, stack.Profiles.Close(ctx)) }()

@@ -64,7 +64,7 @@ func (e *Engine) v30Publish(ctx context.Context, req engine.ExtractRequest, fn f
 	if guard == nil {
 		guard = req.GuardSessionPublication
 	}
-	write := func() error { return e.store.WithWriteTx(ctx, fn) }
+	write := func() error { return e.store.WriteTx(ctx, fn) }
 	if guard != nil {
 		return guard(ctx, write)
 	}
@@ -74,7 +74,7 @@ func (e *Engine) v30ReadSession(ctx context.Context, req engine.ExtractRequest) 
 	rows, err := e.store.Reader().QueryContext(ctx, `SELECT entry_id,dataset_id,session_id,`+v30MessageUser+`,agent_id,
  CASE kind WHEN 'capture_qa' THEN 'qa' ELSE 'trace' END,
  coalesce(json_extract(meta_json,'$.content_hash'),json_extract(meta_json,'$.payload_sha256'),''),`+v30MessageContent+`,
- coalesce(json_extract(meta_json,'$.context_date'),''),extract_phase,event_at
+ coalesce(json_extract(meta_json,'$.context_date'),''),event_at
  FROM messages WHERE dataset_id=? AND (? OR session_id IN (SELECT value FROM json_each(?))) AND (?='' OR coalesce(nullif(json_extract(meta_json,'$.engine_user_id'),''),user_id)=?) AND archive_state='available'
  AND capture_phase='saved' AND entry_id<>'' AND kind IN ('capture_qa','capture_trace')
 AND (?='' OR (agent_id=? AND user_id=? AND extract_result_unknown=0
@@ -162,13 +162,13 @@ func (e *Engine) v30ExtractSessions(ctx context.Context, req engine.ExtractReque
 			if !isMissing(err) {
 				return err
 			}
-			result, discoveredSplit, err := e.distillWindow(ctx, run, ds, "", "", window, texts, "", &out.Diagnostics, nil, nil)
+			result, discoveredSplit, err := e.distillWindow(ctx, run, ds, window, texts, &out.Diagnostics)
 			if err != nil {
 				if completionErrorCode(err) == "evidence_rejected" {
 					detail := sessionErrorDiagnostic(err)
 					out.Failure = &detail
 					persist := context.WithoutCancel(ctx)
-					if recordErr := e.store.WithWriteTx(persist, func(tx *sql.Tx) error {
+					if recordErr := e.store.WriteTx(persist, func(tx *sql.Tx) error {
 						stamp := nowText()
 						_, recordErr := tx.ExecContext(persist, `INSERT INTO ops_records(id,kind,scope_id,subject_id,ref_id,status,error_code,payload_json,created_at,updated_at)
                          VALUES(?,'extract_group_run',?,?,?,'failed','evidence_rejected',?,?,?)`, uuid.NewString(), ds, out.PipelineRunID, key, jsonList(map[string]any{"discovered_split": discoveredSplit, "diagnostic": detail, "terminated_at": stamp}), stamp, stamp)
@@ -429,9 +429,6 @@ func v30StoreGraph(ctx context.Context, tx *sql.Tx, ds, doc, hash, date string, 
 }
 
 func (e *Engine) PublishSessionMemoryTx(ctx context.Context, tx *sql.Tx, dataset, session, agent string, input engine.SessionMemory) (string, error) {
-	if !e.unified {
-		return "", engine.ErrUnsupportedCapability
-	}
 	end, err := e.begin()
 	if err != nil {
 		return "", err

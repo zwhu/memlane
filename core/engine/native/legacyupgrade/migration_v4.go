@@ -1,4 +1,4 @@
-package native
+package legacyupgrade
 
 import (
 	"context"
@@ -216,3 +216,7 @@ func retireCodeGraphAndDocsTx(ctx context.Context, tx *sql.Tx) error {
 func quoteMigrationIdentifier(name string) string {
 	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
 }
+
+const graphMetadata = `(CASE WHEN json_valid(metadata_json) THEN metadata_json ELSE '{}' END)`
+const graphEntityIDs = `(CASE WHEN json_type(` + graphMetadata + `,'$.graph_entity_ids')='array'
+ THEN json_extract(` + graphMetadata + `,'$.graph_entity_ids') ELSE '[]' END)`

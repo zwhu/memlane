@@ -1,42 +1,19 @@
-package native
+package legacyupgrade
 
 import (
 	"context"
 	"database/sql"
-	"database/sql/driver"
-	"errors"
 	"fmt"
 
 	"github.com/zwhu/memlane/core/engine"
 )
-
-func inspectSQLiteSchema(ctx context.Context, dsn string, immutable bool) (err error) {
-	// Immutable mode avoids creating sidecars for a checkpointed WAL database.
-	// A live WAL may contain a schema version newer than the main file.
-	params := "?mode=ro&_pragma=busy_timeout(5000)"
-	if immutable {
-		params += "&immutable=1"
-	}
-	db, err := sql.Open("sqlite", dsn+params)
-	if err != nil {
-		return err
-	}
-	defer func() { err = errors.Join(err, db.Close()) }()
-	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	_, _, err = readStoreSchema(ctx, tx)
-	return err
-}
 
 func readStoreSchema(ctx context.Context, tx *sql.Tx) (version int, empty bool, err error) {
 	if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return 0, false, err
 	}
 	switch version {
-	case NativeSchemaVersion, 7:
+	case schemaVersion, 7:
 		return version, false, requireMigrationTables(ctx, tx, version, "datasets", "graph_lexical", "graph_fts", "session_extract_work")
 	case 6:
 		return version, false, requireMigrationTables(ctx, tx, version, "datasets", "graph_lexical", "graph_fts")
@@ -44,12 +21,12 @@ func readStoreSchema(ctx context.Context, tx *sql.Tx) (version int, empty bool, 
 		return version, false, requireMigrationTables(ctx, tx, version, "datasets", "graph_vectors", "graph_fts")
 	case 2:
 		return version, false, requireMigrationTables(ctx, tx, version, "datasets", "entities", "edges")
-	case 0:
+	case 0, 1:
 		var count, legacyCore int
 		err := tx.QueryRowContext(ctx, `SELECT count(*),coalesce(sum(name IN ('datasets','documents')),0)
  FROM main.sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*'`).Scan(&count, &legacyCore)
 		if err == nil && count != 0 && legacyCore != 2 {
-			err = fmt.Errorf("%w: unrecognized unversioned native schema", engine.ErrConflict)
+			err = fmt.Errorf("%w: unrecognized pre-v2 native schema", engine.ErrConflict)
 		}
 		return version, count == 0, err
 	default:
@@ -76,50 +53,14 @@ func migrationTableExists(ctx context.Context, tx *sql.Tx, name string) (bool, e
 	return exists, err
 }
 
-func (s *sqliteStore) verifyOrUpgradeSchema(ctx context.Context) error {
-	// The immutable precheck may have missed a WAL that appeared after stat.
-	tx, err := s.writerDB.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	version, _, err := readStoreSchema(ctx, tx)
-	if err = errors.Join(err, tx.Rollback()); err != nil || version == NativeSchemaVersion {
-		return err
-	}
-	return s.upgradeSchema(ctx)
-}
-
-func (s *sqliteStore) upgradeSchema(ctx context.Context) (err error) {
-	conn, err := s.writerDB.Conn(ctx)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	defer func() {
-		if restoreErr := restoreMigrationForeignKeys(context.WithoutCancel(ctx), conn); restoreErr != nil {
-			// Discard the physical connection if it cannot safely return to the pool.
-			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
-			err = errors.Join(err, restoreErr)
-		}
-	}()
-	if _, err := conn.ExecContext(ctx, "PRAGMA foreign_keys = OFF"); err != nil {
-		return err
-	}
-	var fkEnabled int
-	if err := conn.QueryRowContext(ctx, "PRAGMA foreign_keys").Scan(&fkEnabled); err != nil {
-		return fmt.Errorf("verify native foreign keys disabled: %w", err)
-	}
-	if fkEnabled != 0 {
-		return fmt.Errorf("native foreign keys failed to disable before migration (got %d)", fkEnabled)
-	}
-	// The writer's _txlock=immediate serializes schema changes across concurrent opens.
-	tx, err := conn.BeginTx(ctx, nil)
+func upgradeSchema(ctx context.Context, db *sql.DB) error {
+	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	return finishTx(tx, func(tx *sql.Tx) error {
 		version, empty, err := readStoreSchema(ctx, tx)
-		if err != nil || version == NativeSchemaVersion {
+		if err != nil || version == schemaVersion {
 			return err
 		}
 		switch {
@@ -140,7 +81,7 @@ func (s *sqliteStore) upgradeSchema(ctx context.Context) (err error) {
 				}
 			}
 		case empty:
-			_, err = tx.ExecContext(ctx, SchemaSQL)
+			return fmt.Errorf("%w: empty native schema", engine.ErrConflict)
 		default:
 			if err = migrateLegacySchema(ctx, tx); err == nil {
 				err = finishGraphLexicalMigration(ctx, tx)
@@ -152,7 +93,7 @@ func (s *sqliteStore) upgradeSchema(ctx context.Context) (err error) {
 		if _, err := tx.ExecContext(ctx, sessionWorkSQL); err != nil {
 			return fmt.Errorf("install native session work journal: %w", err)
 		}
-		_, err = tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", NativeSchemaVersion))
+		_, err = tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", schemaVersion))
 		return err
 	})
 }
@@ -175,20 +116,6 @@ PRAGMA user_version = 8;`)
 	return err
 }
 
-func restoreMigrationForeignKeys(ctx context.Context, conn *sql.Conn) error {
-	if _, err := conn.ExecContext(ctx, "PRAGMA foreign_keys = ON"); err != nil {
-		return fmt.Errorf("restore native foreign keys: %w", err)
-	}
-	var enabled bool
-	if err := conn.QueryRowContext(ctx, "PRAGMA foreign_keys").Scan(&enabled); err != nil {
-		return fmt.Errorf("verify native foreign keys: %w", err)
-	}
-	if !enabled {
-		return errors.New("native foreign keys remain disabled after migration")
-	}
-	return nil
-}
-
 func migrateLegacySchema(ctx context.Context, tx *sql.Tx) error {
 	if err := dropAllVecTablesTx(ctx, tx); err != nil {
 		return fmt.Errorf("drop legacy vec tables: %w", err)
@@ -207,7 +134,7 @@ func migrateLegacySchema(ctx context.Context, tx *sql.Tx) error {
 	if _, err := tx.ExecContext(ctx, "DROP TABLE IF EXISTS main.embedding_spaces; DROP TABLE IF EXISTS main.chunks_fts;"); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, SchemaSQL+copyNativeV2Rows); err != nil {
+	if _, err := tx.ExecContext(ctx, schemaSQL+copyNativeV2Rows); err != nil {
 		return fmt.Errorf("copy native v0 rows: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild');`); err != nil {

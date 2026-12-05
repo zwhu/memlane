@@ -27,6 +27,11 @@ func (h testUnifiedHandles) WriteTx(ctx context.Context, fn engine.WriteTxFunc) 
 }
 func openV30Test(t *testing.T, c Completer) (*Engine, *sql.DB) {
 	t.Helper()
+	return openV30TestConfig(t, Config{Completer: c})
+}
+
+func openV30TestConfig(t *testing.T, cfg Config) (*Engine, *sql.DB) {
+	t.Helper()
 	db, err := sql.Open("sqlite", "file:"+filepath.Join(t.TempDir(), "v30.sqlite3")+"?_pragma=foreign_keys(1)")
 	if err != nil {
 		t.Fatal(err)
@@ -43,7 +48,7 @@ func openV30Test(t *testing.T, c Completer) (*Engine, *sql.DB) {
 	if _, err = db.ExecContext(t.Context(), "INSERT INTO projects(dataset_id,id,kind,name,created_at,updated_at) VALUES('d','d','project','Test','','')"); err != nil {
 		t.Fatal(err)
 	}
-	e, err := Open(t.Context(), Config{UnifiedHandles: testUnifiedHandles{db}, Completer: c})
+	e, err := OpenWithHandles(t.Context(), cfg, testUnifiedHandles{db})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -395,7 +400,7 @@ func TestV30ExactReplacementAndIndex(t *testing.T) {
 	publish := func(date string) string {
 		t.Helper()
 		var id string
-		err := store.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		err := store.WriteTx(ctx, func(tx *sql.Tx) error {
 			var err error
 			id, err = v30PublishLesson(ctx, tx, "d", "s", date, lesson, graphOutput{}, 0)
 			return err
@@ -502,7 +507,7 @@ func TestV30GraphSearchExpandsOneHop(t *testing.T) {
 		}
 	}
 	repo := GraphEdgeRepo{}
-	if err := e.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
+	if err := e.store.WriteTx(ctx, func(tx *sql.Tx) error {
 		var ids []string
 		for _, name := range []string{"North", "South", "East", "West"} {
 			id, err := repo.upsertEntityTx(ctx, tx, "d", entityOutput{Name: name, Type: "concept"})

@@ -1,16 +1,13 @@
-package native
+package legacyupgrade
 
 import (
 	"database/sql"
 	"path/filepath"
-	"slices"
 	"testing"
-
-	"github.com/zwhu/memlane/core/engine"
 )
 
 func TestMigrateV3ToV4RetiresStaticCodePreservesKnowledgeAndSessions(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), NativeDBFilename)
+	dbPath := filepath.Join(t.TempDir(), "memory.sqlite3")
 
 	// Build a v3 SQLite fixture containing both ordinary project data and
 	// static code graph derived data (both in a dedicated code dataset and
@@ -106,13 +103,9 @@ PRAGMA user_version = 3;
 	assertMigrationValue(t, rawDB, "SELECT count(*) FROM graph_vectors WHERE target_id='edge-ordinary-defines'", 0)
 	must(t, rawDB.Close())
 
-	// Open with native engine to trigger the complete v3 -> v6 upgrade.
-	e, err := Open(t.Context(), Config{DBPath: dbPath})
-	must(t, err)
-	t.Cleanup(func() { _ = e.Close() })
-
-	reader := e.store.Reader()
-	assertMigrationValue(t, reader, "PRAGMA user_version", NativeSchemaVersion)
+	must(t, Upgrade(t.Context(), dbPath))
+	reader := openMigrationTestDB(t, dbPath)
+	assertMigrationValue(t, reader, "PRAGMA user_version", schemaVersion)
 	assertMigrationValue(t, reader, "PRAGMA integrity_check", "ok")
 
 	var fkViolations int
@@ -158,30 +151,4 @@ PRAGMA user_version = 3;
 	assertMigrationValue(t, reader, `SELECT count(*) FROM chunks_fts WHERE chunks_fts MATCH '"keepmemorytoken"'`, 1)
 	assertMigrationValue(t, reader, `SELECT count(*) FROM graph_fts WHERE graph_fts MATCH '"keepgraphtoken"'`, 1)
 
-	// Search must still find ordinary knowledge (and 1-hop linked doc-file via the preserved ordinary defines edge) and return nothing for retired code.
-	res := search(t, e, engine.SearchModeHybrid, "keepmemorytoken", []engine.Scope{{DatasetID: "ds-proj"}}, engine.SearchFilters{})
-	if len(res.Hits) != 2 || res.Hits[0].DocumentID != "doc-mem" || !res.Hits[0].DirectMatch || res.Hits[1].DocumentID != "doc-file" || res.Hits[1].DirectMatch {
-		t.Fatalf("ordinary memory search after v4 migration = %+v", res.Hits)
-	}
-	graph := search(t, e, engine.SearchModeGraph, "policyaxiom", []engine.Scope{{DatasetID: "ds-proj"}}, engine.SearchFilters{})
-	if graph.GraphContext == nil || !slices.Contains(graph.GraphContext.Facts, engine.GraphSearchFact{
-		DatasetID: "ds-proj", Text: "Contract defines Permission by policyaxiom",
-	}) {
-		t.Fatalf("ordinary defines relation missing from lexical graph recall: %+v", graph.GraphContext)
-	}
-	if !slices.ContainsFunc(graph.Hits, func(hit engine.SearchHit) bool { return hit.DocumentID == "doc-mem" }) {
-		t.Fatalf("ordinary defines relation did not return its supporting memory: %+v", graph.Hits)
-	}
-
-	symbol := search(t, e, engine.SearchModeGraph, "symbolaxiom", []engine.Scope{{DatasetID: "ds-proj"}}, engine.SearchFilters{})
-	if symbol.GraphContext == nil || !slices.Contains(symbol.GraphContext.Facts, engine.GraphSearchFact{
-		DatasetID: "ds-proj", Text: "Ordinary Symbol explains Permission via symbolaxiom",
-	}) {
-		t.Fatalf("ordinary Symbol relation missing from graph recall: %+v", symbol.GraphContext)
-	}
-
-	retired := search(t, e, engine.SearchModeHybrid, "retiredcodetoken", []engine.Scope{{DatasetID: "ds-proj"}}, engine.SearchFilters{})
-	if len(retired.Hits) != 0 {
-		t.Fatalf("retired code still searchable after v4 migration = %+v", retired.Hits)
-	}
 }

@@ -5,11 +5,12 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
-	"github.com/google/uuid"
-	"github.com/zwhu/memlane/core/engine"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/google/uuid"
+	"github.com/zwhu/memlane/core/engine"
 )
 
 const v30MessageUser = `coalesce(nullif(json_extract(meta_json,'$.engine_user_id'),''),user_id)`
@@ -26,23 +27,19 @@ func v30SortTSDescKey(stamp string) int64 {
 
 type unifiedStore struct{ engine.SQLiteHandles }
 
-func (s unifiedStore) Close() error { return nil }
-func (s unifiedStore) WithWriteTx(ctx context.Context, fn func(*sql.Tx) error) error {
-	return s.WriteTx(ctx, fn)
-}
 func (s unifiedStore) WithReadTx(ctx context.Context, fn func(*sql.Tx) error) error {
 	tx, err := s.Reader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
 	return finishTx(tx, fn)
 }
 func (s unifiedStore) VerifyExtensions(ctx context.Context) error {
 	return s.Reader().QueryRowContext(ctx, "SELECT count(*) FROM search_fts WHERE search_fts MATCH 'memlane_health'").Scan(new(int))
 }
-func (s unifiedStore) CheckpointPassive(context.Context) error { return nil }
 
+// OpenWithHandles starts the native engine on a caller-owned Unified v30 store.
+// Closing the engine drains its work and leaves the shared handles available.
 func OpenWithHandles(ctx context.Context, cfg Config, handles engine.SQLiteHandles) (*Engine, error) {
 	if handles == nil || handles.Reader() == nil || handles.Writer() == nil {
 		return nil, engine.ErrInvalidArgument
@@ -50,7 +47,7 @@ func OpenWithHandles(ctx context.Context, cfg Config, handles engine.SQLiteHandl
 	if cfg.Location == nil {
 		cfg.Location = time.Local
 	}
-	e := &Engine{unified: true, store: unifiedStore{handles}, location: cfg.Location, path: cfg.StorePath, completer: cfg.Completer, httpCompleter: NewHTTPCompleter(), activeTasks: make(map[*extractTask]struct{}), drainTimeout: cfg.ModelDrainTimeout}
+	e := &Engine{store: unifiedStore{handles}, location: cfg.Location, path: cfg.StorePath, completer: cfg.Completer, httpCompleter: NewHTTPCompleter(), activeTasks: make(map[*extractTask]struct{}), drainTimeout: cfg.ModelDrainTimeout}
 	if e.drainTimeout <= 0 {
 		e.drainTimeout = DefaultModelDrainTimeout
 	}
@@ -76,7 +73,7 @@ func (e *Engine) VerifySearchIndexIntegrity(ctx context.Context) error {
 		return err
 	}
 	defer end()
-	return e.store.WithWriteTx(ctx, func(tx *sql.Tx) error { return (SearchIndexRepo{}).VerifyIntegrityTx(ctx, tx) })
+	return e.store.WriteTx(ctx, func(tx *sql.Tx) error { return (SearchIndexRepo{}).VerifyIntegrityTx(ctx, tx) })
 }
 
 const v30ItemColumns = "id,dataset_id,kind,title,content,content_hash,created_at,updated_at,coalesce(json_extract(meta_json,'$.extract_state'),'pending'),meta_json,session_id,coalesce(json_extract(meta_json,'$.source_path'),'')"
@@ -160,7 +157,7 @@ func v30IndexMemory(ctx context.Context, tx *sql.Tx, ds, id, kind, title, body s
 func (e *Engine) v30Ingest(ctx context.Context, req engine.IngestRequest, kind, body, payload, title, session, agent, hash string) (out engine.IngestResult, err error) {
 	ds, key, id, stamp := req.Scope.DatasetID, req.IdempotencyKey, uuid.NewString(), nowText()
 	out.ContentHash = hash
-	err = e.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
+	err = e.store.WriteTx(ctx, func(tx *sql.Tx) error {
 		var project string
 		if err := tx.QueryRowContext(ctx, "SELECT id FROM projects WHERE dataset_id=? AND status='active'", ds).Scan(&project); err != nil {
 			if isMissing(err) {
@@ -247,7 +244,7 @@ func (e *Engine) v30Ingest(ctx context.Context, req engine.IngestRequest, kind, 
 	return out, nil
 }
 func (e *Engine) v30Delete(ctx context.Context, scope engine.Scope, id string) error {
-	return e.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
+	return e.store.WriteTx(ctx, func(tx *sql.Tx) error {
 		if entry, ok := strings.CutPrefix(id, RawQADocPrefix); ok {
 			var row int64
 			err := tx.QueryRowContext(ctx, "SELECT row_id FROM messages WHERE dataset_id=? AND entry_id=? AND kind='capture_qa' AND archive_state='available' AND (?='' OR coalesce(nullif(json_extract(meta_json,'$.engine_user_id'),''),user_id)=?)", scope.DatasetID, entry, scope.UserID, scope.UserID).Scan(&row)
@@ -273,4 +270,12 @@ func (e *Engine) v30Delete(ctx context.Context, scope engine.Scope, id string) e
 		_, err := tx.ExecContext(ctx, "UPDATE memories SET lifecycle_state='deleted',updated_at=?,sort_ts_desc_key=? WHERE dataset_id=? AND id=?", stamp, v30SortTSDescKey(stamp), scope.DatasetID, id)
 		return err
 	})
+}
+
+func finishTx(tx *sql.Tx, fn func(*sql.Tx) error) error {
+	defer tx.Rollback()
+	if err := fn(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

@@ -80,13 +80,10 @@ func newToolGraphGuardHarness(t *testing.T, configure ...func(*gateway.Config)) 
 	require(t, err)
 	t.Cleanup(func() { require(t, store.Close()) })
 	model := &toolGraphGuardCompleter{}
-	dbPath := filepath.Join(dir, "memory.sqlite3")
-	eng, err := native.Open(ctx, native.Config{DBPath: dbPath, Completer: model})
+	eng, err := native.OpenWithHandles(ctx, native.Config{Completer: model}, store.SQLiteHandles())
 	require(t, err)
 	t.Cleanup(func() { require(t, eng.Close()) })
-	raw, err := sql.Open("sqlite", dbPath)
-	require(t, err)
-	t.Cleanup(func() { require(t, raw.Close()) })
+	raw := store.Reader()
 	require(t, store.ConnectAgent(ctx, domain.Agent{ID: toolGraphTestAgent, Name: toolGraphTestAgent, Kind: "pi"}))
 	profile, err := store.SaveGenerationProfile(ctx, domain.GenerationProfile{
 		ProfileID: "guard-model", Revision: 1, Mode: "agent_bridge", BridgeKind: agents.HostTraeX, Model: "guard-test",
@@ -94,7 +91,7 @@ func newToolGraphGuardHarness(t *testing.T, configure ...func(*gateway.Config)) 
 	require(t, err)
 	require(t, store.SetActiveGeneration(ctx, profile.ProfileID, profile.Revision))
 	cfg := gateway.Config{
-		Store: store, Engine: eng, Models: eng, Projector: eng, SessionExtractFallback: time.Hour,
+		Store: store, Engine: eng, Models: eng, SessionExtractFallback: time.Hour,
 		ManagementToken: nativeTestManagement, AgentTokens: map[string]string{toolGraphTestAgent: toolGraphTestToken},
 	}
 	for _, option := range configure {
@@ -186,7 +183,7 @@ func (h toolGraphGuardHarness) rawTrace(t *testing.T, key, marker string) string
 	receipt, err := h.store.GetCaptureReceipt(t.Context(), key)
 	require(t, err)
 	var payload string
-	require(t, h.raw.QueryRowContext(t.Context(), `SELECT payload_json FROM raw_entries WHERE id=? AND kind='trace'`, receipt.EntryID).Scan(&payload))
+	require(t, h.raw.QueryRowContext(t.Context(), `SELECT CASE WHEN json_type(payload_json,'$.content')='object' THEN json_extract(payload_json,'$.content') ELSE payload_json END FROM messages WHERE entry_id=? AND kind='capture_trace'`, receipt.EntryID).Scan(&payload))
 	if !strings.Contains(payload, marker) {
 		t.Fatalf("native raw trace %q missing from %s", marker, payload)
 	}
@@ -231,12 +228,10 @@ func (h toolGraphGuardHarness) checkDistillation(t *testing.T, project, session,
 	if job.Status != "succeeded" {
 		t.Errorf("batch status = %s, error = %q", job.Status, job.LastError)
 	}
-	snapshot, err := h.engine.SnapshotCatalog(t.Context(), []engine.CatalogDatasetTarget{{DatasetID: project}}, engine.CatalogSnapshotOptions{})
-	require(t, err)
-	if len(snapshot.Datasets) != 1 || !slices.ContainsFunc(snapshot.Datasets[0].Docs, func(doc engine.CatalogSnapshotDoc) bool {
-		return doc.Kind == "knowledge" && doc.SessionID == session
-	}) {
-		t.Errorf("distilled knowledge document missing for %s: %+v", session, snapshot)
+	var documents int
+	require(t, h.raw.QueryRowContext(t.Context(), "SELECT count(*) FROM memories WHERE dataset_id=? AND kind='memory' AND session_id=?", project, session).Scan(&documents))
+	if documents == 0 {
+		t.Errorf("distilled knowledge document missing for %s", session)
 	}
 	h.model.requests = nil
 }
@@ -252,7 +247,7 @@ func TestPreIngestTraceNativeSkipsNeverWriteRawEntries(t *testing.T) {
 	count := func() int {
 		t.Helper()
 		var rows int
-		require(t, h.raw.QueryRowContext(t.Context(), "SELECT count(*) FROM raw_entries").Scan(&rows))
+		require(t, h.raw.QueryRowContext(t.Context(), "SELECT count(*) FROM messages WHERE capture_phase='saved' AND entry_id<>''").Scan(&rows))
 		return rows
 	}
 	for _, tc := range []struct{ setting, tool, status string }{
@@ -522,7 +517,7 @@ func TestNativeToolGraphGuardRevokesWaitingBatchAndPreservesIssuedReceipt(t *tes
 				h.checkTrace(t, key, trace, "archive_only", "not_required")
 				var phase string
 				var calls int
-				require(t, h.raw.QueryRowContext(ctx, `SELECT phase,llm_calls FROM extract_attempts WHERE attempt_id=?`, job.AttemptID).Scan(&phase, &calls))
+				require(t, h.raw.QueryRowContext(ctx, `SELECT status,json_extract(payload_json,'$.model_calls') FROM ops_records WHERE kind='tool_graph_job' AND id=?`, job.AttemptID).Scan(&phase, &calls))
 				if phase != "failed" || calls != 0 {
 					t.Fatalf("revoked native attempt: phase=%s calls=%d", phase, calls)
 				}
@@ -559,7 +554,7 @@ func TestNativeToolGraphGuardAutomaticBatchExcludesPreviouslyArchivedTrace(t *te
 		t.Fatalf("automatic tool graph: status=%s phase=%s model requests=%q", status, phase, h.model.requests)
 	}
 	var state string
-	require(t, h.raw.QueryRowContext(t.Context(), `SELECT tool_graph_state FROM raw_entries WHERE id=?`, archivedID).Scan(&state))
+	require(t, h.raw.QueryRowContext(t.Context(), `SELECT coalesce(json_extract(meta_json,'$.tool_graph.state'),'pending') FROM messages WHERE entry_id=?`, archivedID).Scan(&state))
 	if state != native.ToolGraphStatePending {
 		t.Fatalf("archived trace unexpectedly received a graph watermark: %s", state)
 	}
@@ -689,8 +684,8 @@ func TestNativeToolGraphGuardRevokesLegacyDocumentWhileWaitingForDatasetLock(t *
 	}
 	var state string
 	var attempts int
-	require(t, h.raw.QueryRowContext(ctx, `SELECT tool_graph_state FROM raw_entries WHERE id=?`, traceID).Scan(&state))
-	require(t, h.raw.QueryRowContext(ctx, `SELECT count(*) FROM extract_attempts WHERE mode='tool_graph'`).Scan(&attempts))
+	require(t, h.raw.QueryRowContext(ctx, `SELECT coalesce(json_extract(meta_json,'$.tool_graph.state'),'pending') FROM messages WHERE entry_id=?`, traceID).Scan(&state))
+	require(t, h.raw.QueryRowContext(ctx, `SELECT count(*) FROM ops_records WHERE kind='tool_graph_job'`).Scan(&attempts))
 	if state != native.ToolGraphStatePending || attempts != 0 || len(h.model.requests) != 0 {
 		t.Fatalf("unissued batch touched native state: trace=%s attempts=%d model requests=%d", state, attempts, len(h.model.requests))
 	}

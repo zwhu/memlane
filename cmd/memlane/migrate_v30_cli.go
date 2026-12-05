@@ -36,13 +36,7 @@ func runMigrateV30(ctx context.Context, args []string, stdout io.Writer) int {
 	case *apply:
 		out["mode"] = "apply"
 		var report domain.UnifiedMigrationReport
-		report, err = domain.MigrateV30(ctx, *root, func(ctx context.Context, path string) error {
-			store, err := native.OpenStore(ctx, path, 1)
-			if err != nil {
-				return err
-			}
-			return store.Close()
-		})
+		report, err = domain.MigrateV30(ctx, *root, native.UpgradeLegacyStoreOffline)
 		if err == nil {
 			rows := make(map[string]int, len(report.Tables))
 			for name, digest := range report.Tables {

@@ -7,7 +7,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -27,8 +26,6 @@ var _ engine.FileSyncer = (*Engine)(nil)
 type scannedFile struct {
 	path, body, hash string
 	mtime            time.Time
-	chunks           []ChunkRecord
-	prepared         bool
 }
 
 type indexedFile struct {
@@ -110,31 +107,21 @@ func (e *Engine) SyncFiles(ctx context.Context, req engine.FileSyncRequest) (eng
 	}
 	// Even a pre-cancelled caller receives a terminal scan receipt.
 	startCtx, cancelStart := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	err = e.store.WithWriteTx(startCtx, func(tx *sql.Tx) error { return e.startFileScan(startCtx, tx, req, &out) })
+	err = e.store.WriteTx(startCtx, func(tx *sql.Tx) error { return v30StartFileScan(startCtx, tx, req, &out) })
 	cancelStart()
 	if err != nil {
 		return engine.FileSyncResult{}, err
 	}
 
 	req.RootID = out.RootID
-	var previous map[string]indexedFile
-	err = e.store.WithReadTx(workCtx, func(tx *sql.Tx) error {
-		var err error
-		previous, err = e.activeIndexedFiles(workCtx, tx, ds, req.RootID, "file")
-		return err
-	})
-	walk := fileWalk{ctx: workCtx, req: req, out: &out, previous: previous, readFile: readScanFile, exclusions: scanExclusions(req, opened, resolved)}
-	if err == nil {
-		walk.directory(root, ".")
-	} else if workCtx.Err() == nil {
-		out.ErrorDirs = append(out.ErrorDirs, ".")
-	}
+	walk := fileWalk{ctx: workCtx, req: req, out: &out, readFile: readScanFile, exclusions: scanExclusions(req, opened, resolved)}
+	walk.directory(root, ".")
 
 	finish := func(phase FileScanPhase) error {
 		out.Phase, out.FinishedAt = string(phase), nowText()
 		finishCtx, cancelFinish := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancelFinish()
-		return e.store.WithWriteTx(finishCtx, func(tx *sql.Tx) error { return e.finishFileScan(finishCtx, tx, out) })
+		return e.store.WriteTx(finishCtx, func(tx *sql.Tx) error { return v30FinishFileScan(finishCtx, tx, out) })
 	}
 	cancelled := func() (engine.FileSyncResult, error) {
 		err := finish(FileScanCancelled)
@@ -176,13 +163,12 @@ func (e *Engine) SyncFiles(ctx context.Context, req engine.FileSyncRequest) (eng
 	if len(out.ErrorDirs) > 0 {
 		out.Phase = string(FileScanPartialError)
 	}
-	insertedChunks, revived := false, false
-	err = e.store.WithWriteTx(workCtx, func(tx *sql.Tx) error {
-		if err := e.commitFileScan(workCtx, tx, walk.files, walk.exclusions, req.CanonicalPath, opened, &out, &insertedChunks, &revived); err != nil {
+	err = e.store.WriteTx(workCtx, func(tx *sql.Tx) error {
+		if err := e.v30CommitFileScan(workCtx, tx, walk.files, walk.exclusions, req.CanonicalPath, opened, &out); err != nil {
 			return err
 		}
 		out.FinishedAt = nowText()
-		return e.finishFileScan(workCtx, tx, out)
+		return v30FinishFileScan(workCtx, tx, out)
 	})
 	if err != nil {
 		out = base
@@ -195,8 +181,6 @@ func (e *Engine) SyncFiles(ctx context.Context, req engine.FileSyncRequest) (eng
 	}
 	cancel()
 	out.OK = true
-	_ = insertedChunks
-	_ = revived
 	return out, nil
 }
 
@@ -244,82 +228,10 @@ func verifyScanRoot(path string, opened os.FileInfo) error {
 	return nil
 }
 
-func (e *Engine) startFileScan(ctx context.Context, tx *sql.Tx, req engine.FileSyncRequest, out *engine.FileSyncResult) error {
-	if e.unified {
-		return v30StartFileScan(ctx, tx, req, out)
-	}
-	ds := out.DatasetID
-	if _, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO datasets(id,name,kind,protected,created_at) VALUES(?,?,'project',0,?)", ds, ds, out.StartedAt); err != nil {
-		return err
-	}
-	err := tx.QueryRowContext(ctx, `INSERT INTO project_content_roots(root_id,dataset_id,canonical_path,binding_version,state,updated_at)
-		VALUES(?,?,?,?,'active',?) ON CONFLICT(dataset_id,canonical_path) DO UPDATE SET binding_version=excluded.binding_version,state='active',updated_at=excluded.updated_at
-		ON CONFLICT(root_id) DO NOTHING RETURNING root_id`,
-		req.RootID, ds, req.CanonicalPath, req.BindingVersion, out.StartedAt).Scan(&out.RootID)
-	if isMissing(err) {
-		return engine.ErrConflict
-	}
-	if err != nil {
-		return err
-	}
-	return tx.QueryRowContext(ctx, `INSERT INTO file_scan_runs(scan_id,dataset_id,root_id,generation,phase,started_at)
-		SELECT ?,?,?,COALESCE(MAX(generation),0)+1,'running',? FROM file_scan_runs WHERE dataset_id=? AND root_id=? RETURNING generation`,
-		out.ScanID, ds, out.RootID, out.StartedAt, ds, out.RootID).Scan(&out.Generation)
-}
-
-func (e *Engine) finishFileScan(ctx context.Context, tx *sql.Tx, out engine.FileSyncResult) error {
-	if e.unified {
-		return v30FinishFileScan(ctx, tx, out)
-	}
-	dirs := out.ErrorDirs
-	if dirs == nil {
-		dirs = []string{}
-	}
-	var result sql.Result
-	var err error
-	if out.Phase == string(FileScanCancelled) {
-		result, err = tx.ExecContext(ctx, `UPDATE file_scan_runs SET phase='cancelled',scanned_count=?,skipped_count=?,error_dirs_json=?,finished_at=?
-		WHERE scan_id=? AND phase='running'`, out.ScannedCount, out.SkippedCount, jsonList(dirs), out.FinishedAt, out.ScanID)
-	} else {
-		result, err = tx.ExecContext(ctx, `UPDATE file_scan_runs SET phase=?,scanned_count=?,added_count=?,updated_count=?,deleted_count=?,skipped_count=?,error_dirs_json=?,finished_at=?
-		WHERE scan_id=? AND phase='running'`, out.Phase, out.ScannedCount, out.AddedCount, out.UpdatedCount, out.DeletedCount,
-			out.SkippedCount, jsonList(dirs), out.FinishedAt, out.ScanID)
-	}
-	if err != nil {
-		return err
-	}
-	if count, err := result.RowsAffected(); err != nil || count != 1 {
-		return errors.Join(engine.ErrConflict, err)
-	}
-	return nil
-}
-
-func (e *Engine) activeIndexedFiles(ctx context.Context, tx *sql.Tx, ds, rootID, kind string) (map[string]indexedFile, error) {
-	if e.unified {
-		return v30IndexedFiles(ctx, tx, ds, rootID, kind)
-	}
-	rows, err := tx.QueryContext(ctx, `SELECT source_path,id,content_hash,source_mtime_ns FROM documents
-		WHERE dataset_id=? AND root_id=? AND kind=? AND lifecycle_state='active'`, ds, rootID, kind)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	files := make(map[string]indexedFile)
-	for rows.Next() {
-		var f indexedFile
-		if err := rows.Scan(&f.path, &f.id, &f.hash, &f.mtime); err != nil {
-			return nil, err
-		}
-		files[f.path] = f
-	}
-	return files, rows.Err()
-}
-
 type fileWalk struct {
 	ctx            context.Context
 	req            engine.FileSyncRequest
 	out            *engine.FileSyncResult
-	previous       map[string]indexedFile
 	files          []scannedFile
 	bytes          int64
 	stopped        bool
@@ -579,11 +491,6 @@ func (w *fileWalk) file(root *os.Root, rel, name string, info os.FileInfo) {
 	w.out.ScannedCount++
 	f := scannedFile{path: rel, body: string(raw), mtime: info.ModTime()}
 	f.hash = contentHash(f.body)
-	old := w.previous[rel]
-	if old.hash != f.hash {
-		f.chunks = splitFileChunks(f.path, f.body)
-		f.prepared = true
-	}
 	w.files = append(w.files, f)
 }
 
@@ -648,219 +555,6 @@ func splitFileChunks(path, body string) []ChunkRecord {
 	return chunks
 }
 
-func (e *Engine) commitFileScan(ctx context.Context, tx *sql.Tx, files []scannedFile, exclusions []scanExclusion, canonicalRoot string, rootInfo os.FileInfo, out *engine.FileSyncResult, insertedChunks, revived *bool) error {
-	if e.unified {
-		return e.v30CommitFileScan(ctx, tx, files, exclusions, canonicalRoot, rootInfo, out)
-	}
-	ds := out.DatasetID
-	existing, err := e.activeIndexedFiles(ctx, tx, ds, out.RootID, "file")
-	if err != nil {
-		return err
-	}
-	revoked := make(map[string]indexedFile)
-	if len(exclusions) > 0 {
-		for path, old := range existing {
-			if isExcludedFilePath(path, canonicalRoot, rootInfo, exclusions) {
-				revoked[path] = old
-				delete(existing, path)
-			}
-		}
-	}
-	missing := make(map[string]indexedFile)
-	renames := make(map[string]indexedFile)
-	if out.Phase == string(FileScanCompleted) {
-		missing, renames = fileDiff(existing, files)
-	}
-	for path, old := range revoked {
-		missing[path] = old
-	}
-	stamp := nowText()
-	var affected []string
-	var graphDirty bool
-	for _, f := range files {
-		if _, excluded := revoked[f.path]; excluded {
-			continue
-		}
-		if old, ok := renames[f.path]; ok {
-			_, err := tx.ExecContext(ctx, `UPDATE documents SET source_path=?,title=?,source_mtime_ns=?,last_seen_gen=?,effective_date=?,effective_date_src='file_mtime',
-				metadata_json=json_patch(`+graphMetadata+`,?),updated_at=?
-				WHERE dataset_id=? AND id=?`, f.path, filepath.Base(f.path), f.mtime.UnixNano(), out.Generation, f.mtime.In(e.location).Format(time.DateOnly), fileMetadata(out.RootID, f.path), stamp, ds, old.id)
-			if err != nil {
-				return err
-			}
-			if markdownFile(old.path) != markdownFile(f.path) {
-				if _, err := e.chunks.DeleteByDocumentTx(ctx, tx, ds, old.id); err != nil {
-					return err
-				}
-				if err := e.insertFileChunks(ctx, tx, ds, old.id, f, stamp, insertedChunks); err != nil {
-					return err
-				}
-				continue
-			}
-			updated, err := e.retitleFileChunks(ctx, tx, ds, old, f.path)
-			if err != nil {
-				return err
-			}
-			*insertedChunks = *insertedChunks || updated
-			continue
-		}
-		if err := e.commitScannedFile(ctx, tx, existing[f.path], f, stamp, out, insertedChunks, revived, &affected, &graphDirty); err != nil {
-			return err
-		}
-	}
-	for _, old := range missing {
-		revoked, err := e.revokeIndexedFileTx(ctx, tx, ds, old.id, stamp)
-		if err != nil {
-			return err
-		}
-		affected = append(affected, revoked.affected...)
-		graphDirty = graphDirty || revoked.changed
-		*revived = *revived || revoked.revived
-		out.DeletedCount++
-	}
-	if err := pruneOrphanEntitiesTx(ctx, tx, ds, affected); err != nil {
-		return err
-	}
-	if graphDirty {
-		return markGraphDirty(ctx, tx, ds)
-	}
-	return nil
-}
-
-func (e *Engine) revokeIndexedFileTx(ctx context.Context, tx *sql.Tx, ds, id, stamp string) (graphSourceRevocation, error) {
-	if _, err := e.chunks.DeleteByDocumentTx(ctx, tx, ds, id); err != nil {
-		return graphSourceRevocation{}, err
-	}
-	revoked, err := revokeGraphDocumentSourcesCollect(ctx, tx, ds, id, "", false)
-	if err != nil {
-		return graphSourceRevocation{}, err
-	}
-	_, err = tx.ExecContext(ctx, `UPDATE documents SET superseded_by_doc=NULL,lifecycle_state='deleted',index_revoked_at=?,updated_at=?
-		WHERE dataset_id=? AND id=?`, stamp, stamp, ds, id)
-	return revoked, err
-}
-
-func (e *Engine) retitleFileChunks(ctx context.Context, tx *sql.Tx, ds string, old indexedFile, path string) (bool, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT id,chunk_index,kind,heading_path,text,content_hash,created_at
-  FROM chunks WHERE dataset_id=? AND document_id=? ORDER BY chunk_index,id`, ds, old.id)
-	if err != nil {
-		return false, err
-	}
-	chunks, err := collectRows(rows, func(row *sql.Rows) (ChunkRecord, error) {
-		c := ChunkRecord{DatasetID: ds, DocumentID: old.id, Title: filepath.Base(path)}
-		err := row.Scan(&c.ID, &c.ChunkIndex, &c.Kind, &c.HeadingPath, &c.Text, &c.ContentHash, &c.CreatedAt)
-		return c, err
-	})
-	if err != nil {
-		return false, err
-	}
-	for _, c := range chunks {
-		if !markdownFile(path) || c.HeadingPath == "" || c.HeadingPath == old.path {
-			c.HeadingPath = path
-		}
-		if err := e.chunks.UpdateTx(ctx, tx, c); err != nil {
-			return false, err
-		}
-	}
-	return len(chunks) > 0, nil
-}
-
-func fileDiff(existing map[string]indexedFile, files []scannedFile) (missing, renames map[string]indexedFile) {
-	missing = make(map[string]indexedFile, len(existing))
-	for path, old := range existing {
-		missing[path] = old
-	}
-	newCounts := make(map[string]int)
-	for _, f := range files {
-		delete(missing, f.path)
-		if _, ok := existing[f.path]; !ok {
-			newCounts[f.hash]++
-		}
-	}
-	oldCounts := make(map[string]int)
-	oldPaths := make(map[string]string)
-	for path, old := range missing {
-		oldCounts[old.hash]++
-		oldPaths[old.hash] = path
-	}
-	renames = make(map[string]indexedFile)
-	for _, f := range files {
-		if _, exists := existing[f.path]; !exists && oldCounts[f.hash] == 1 && newCounts[f.hash] == 1 {
-			oldPath := oldPaths[f.hash]
-			renames[f.path] = missing[oldPath]
-			delete(missing, oldPath)
-		}
-	}
-	return missing, renames
-}
-
-func fileMetadata(rootID, path string) string {
-	return jsonList(map[string]string{"native_kind": "file", "root_id": rootID, "source_path": path})
-}
-
-func (e *Engine) commitScannedFile(ctx context.Context, tx *sql.Tx, old indexedFile, f scannedFile, stamp string, out *engine.FileSyncResult, insertedChunks, revived *bool, affected *[]string, graphDirty *bool) error {
-	ds := out.DatasetID
-	id := old.id
-	mtime := f.mtime.UnixNano()
-	date := f.mtime.In(e.location).Format(time.DateOnly)
-	title := filepath.Base(f.path)
-	if id != "" && old.hash == f.hash {
-		if old.mtime == mtime {
-			_, err := tx.ExecContext(ctx, "UPDATE documents SET last_seen_gen=? WHERE dataset_id=? AND id=?", out.Generation, ds, id)
-			return err
-		}
-		_, err := tx.ExecContext(ctx, `UPDATE documents SET source_mtime_ns=?,last_seen_gen=?,effective_date=?,updated_at=? WHERE dataset_id=? AND id=?`,
-			mtime, out.Generation, date, stamp, ds, id)
-		return err
-	}
-	meta := fileMetadata(out.RootID, f.path)
-	if id == "" {
-		id = uuid.NewString()
-		if _, err := tx.ExecContext(ctx, `INSERT INTO documents(id,dataset_id,kind,root_id,source_path,title,content,content_hash,source_mtime_ns,last_seen_gen,
-			effective_date,effective_date_src,metadata_json,created_at,updated_at) VALUES(?,?,'file',?,?,?,?,?,?,?,?,'file_mtime',?,?,?)`,
-			id, ds, out.RootID, f.path, title, f.body, f.hash, mtime, out.Generation, date, meta, stamp, stamp); err != nil {
-			return err
-		}
-		out.AddedCount++
-	} else {
-		revoked, err := revokeGraphDocumentSourcesCollect(ctx, tx, ds, id, f.hash, false)
-		if err != nil {
-			return err
-		}
-		*affected = append(*affected, revoked.affected...)
-		*revived = *revived || revoked.revived
-		*graphDirty = true
-		if _, err := tx.ExecContext(ctx, `UPDATE documents SET title=?,content=?,content_hash=?,source_mtime_ns=?,last_seen_gen=?,
-			effective_date=?,effective_date_src='file_mtime',extract_state=CASE WHEN extract_state IN ('extracted','queued') THEN 'stale' ELSE extract_state END,
-			metadata_json=json_patch(`+graphMetadata+`,?),updated_at=? WHERE dataset_id=? AND id=?`, title, f.body, f.hash, mtime, out.Generation, date, meta, stamp, ds, id); err != nil {
-			return err
-		}
-		if _, err := e.chunks.DeleteByDocumentTx(ctx, tx, ds, id); err != nil {
-			return err
-		}
-		out.UpdatedCount++
-	}
-	return e.insertFileChunks(ctx, tx, ds, id, f, stamp, insertedChunks)
-}
-
-func (e *Engine) insertFileChunks(ctx context.Context, tx *sql.Tx, ds, id string, f scannedFile, stamp string, insertedChunks *bool) error {
-	title := filepath.Base(f.path)
-	if !f.prepared {
-		f.chunks = splitFileChunks(f.path, f.body)
-	}
-	for _, chunk := range f.chunks {
-		chunk.DatasetID, chunk.DocumentID, chunk.Kind, chunk.Title, chunk.CreatedAt = ds, id, ChunkKindFile, title, stamp
-		chunk.ContentHash = contentHash(chunk.Text)
-		var err error
-		chunk.ID, err = e.chunks.InsertTx(ctx, tx, chunk)
-		if err != nil {
-			return err
-		}
-		*insertedChunks = true
-	}
-	return nil
-}
-
 // LookupFileRootID returns the persisted identity, including roots created
 // before IDs were derived from the dataset and canonical path.
 func (e *Engine) LookupFileRootID(ctx context.Context, scope engine.Scope, canonicalPath string) (string, error) {
@@ -870,17 +564,9 @@ func (e *Engine) LookupFileRootID(ctx context.Context, scope engine.Scope, canon
 	}
 	defer end()
 	var id string
-	if e.unified {
-		err = e.store.Reader().QueryRowContext(ctx, `SELECT json_extract(root.value,'$.root_id') FROM projects p JOIN json_each(p.config_json,'$.content_roots') root
- WHERE p.dataset_id=? AND p.status='active' AND json_extract(root.value,'$.canonical_path')=? AND json_extract(root.value,'$.state')='active'`, scope.DatasetID, canonicalPath).Scan(&id)
-		if isMissing(err) {
-			return "", engine.ErrNotFound
-		}
-		return id, err
-	}
 
-	err = e.store.Reader().QueryRowContext(ctx, `SELECT root_id FROM project_content_roots WHERE dataset_id=? AND canonical_path=?`,
-		scope.DatasetID, canonicalPath).Scan(&id)
+	err = e.store.Reader().QueryRowContext(ctx, `SELECT json_extract(root.value,'$.root_id') FROM projects p JOIN json_each(p.config_json,'$.content_roots') root
+ WHERE p.dataset_id=? AND p.status='active' AND json_extract(root.value,'$.canonical_path')=? AND json_extract(root.value,'$.state')='active'`, scope.DatasetID, canonicalPath).Scan(&id)
 	if isMissing(err) {
 		return "", engine.ErrNotFound
 	}
@@ -913,16 +599,14 @@ func (e *Engine) ListFiles(ctx context.Context, req engine.FileListRequest) (eng
 			where += " AND root_id=?"
 			args = append(args, req.RootID)
 		}
-		prefix := ""
-		if e.unified {
-			prefix = `WITH documents AS (SELECT id,dataset_id,title,content_hash,effective_date,updated_at,kind,lifecycle_state,
+		const prefix = `WITH indexed_files AS (SELECT id,dataset_id,title,content_hash,effective_date,updated_at,kind,lifecycle_state,
             coalesce(json_extract(meta_json,'$.root_id'),'') AS root_id,coalesce(json_extract(meta_json,'$.source_path'),'') AS source_path,
             coalesce(json_extract(meta_json,'$.source_mtime_ns'),0) AS source_mtime_ns,coalesce(json_extract(meta_json,'$.last_seen_gen'),0) AS last_seen_gen,
             coalesce(json_extract(meta_json,'$.extract_state'),'pending') AS extract_state FROM memories) `
-		}
+
 		rows, err := tx.QueryContext(ctx, prefix+`SELECT d.id,d.dataset_id,d.root_id,d.source_path,d.title,d.content_hash,d.source_mtime_ns,d.last_seen_gen,
 			'',
-			d.extract_state,d.effective_date,d.updated_at FROM documents d WHERE `+where+
+			d.extract_state,d.effective_date,d.updated_at FROM indexed_files d WHERE `+where+
 			` AND kind='file' AND lifecycle_state='active' AND (source_path,id)>(?,?) ORDER BY source_path,id LIMIT ?`,
 			append(slices.Clone(args), cursorPath, cursorID, limit+1)...)
 		if err != nil {
@@ -937,38 +621,35 @@ func (e *Engine) ListFiles(ctx context.Context, req engine.FileListRequest) (eng
 		if err != nil {
 			return err
 		}
-		if e.unified {
-			var raw, scanID, rootID, status, started string
-			err := tx.QueryRowContext(ctx, `SELECT payload_json,ref_id,subject_id,status,created_at FROM ops_records WHERE kind='file_scan_run' AND scope_id=? AND (?='' OR subject_id=?) ORDER BY created_at DESC,id DESC LIMIT 1`, req.Scope.DatasetID, req.RootID, req.RootID).Scan(&raw, &scanID, &rootID, &status, &started)
-			if isMissing(err) {
-				return nil
-			}
-			if err != nil {
-				return err
-			}
-			scan := new(engine.FileScanRunSummary)
-			if err := json.Unmarshal([]byte(raw), scan); err != nil {
-				return err
-			}
-			if scanID != "" {
-				scan.ScanID = scanID
-			}
-			scan.RootID = rootID
-			if scan.StartedAt == "" {
-				scan.StartedAt = started
-			}
-			switch status {
-			case "succeeded":
-				status = string(FileScanCompleted)
-			case "partial_failed":
-				status = string(FileScanPartialError)
-			}
-			scan.Phase = status
-			out.LatestScan = scan
+
+		var raw, scanID, rootID, status, started string
+		err = tx.QueryRowContext(ctx, `SELECT payload_json,ref_id,subject_id,status,created_at FROM ops_records WHERE kind='file_scan_run' AND scope_id=? AND (?='' OR subject_id=?) ORDER BY created_at DESC,id DESC LIMIT 1`, req.Scope.DatasetID, req.RootID, req.RootID).Scan(&raw, &scanID, &rootID, &status, &started)
+		if isMissing(err) {
 			return nil
 		}
-		out.LatestScan, err = latestFileScan(ctx, tx, where, args)
-		return err
+		if err != nil {
+			return err
+		}
+		scan := new(engine.FileScanRunSummary)
+		if err := json.Unmarshal([]byte(raw), scan); err != nil {
+			return err
+		}
+		if scanID != "" {
+			scan.ScanID = scanID
+		}
+		scan.RootID = rootID
+		if scan.StartedAt == "" {
+			scan.StartedAt = started
+		}
+		switch status {
+		case "succeeded":
+			status = string(FileScanCompleted)
+		case "partial_failed":
+			status = string(FileScanPartialError)
+		}
+		scan.Phase = status
+		out.LatestScan = scan
+		return nil
 	})
 	if err != nil {
 		return out, err
@@ -981,23 +662,4 @@ func (e *Engine) ListFiles(ctx context.Context, req engine.FileListRequest) (eng
 	}
 	out.OK = true
 	return out, nil
-}
-
-func latestFileScan(ctx context.Context, tx *sql.Tx, where string, args []any) (*engine.FileScanRunSummary, error) {
-	var scan engine.FileScanRunSummary
-	var dirs string
-	err := tx.QueryRowContext(ctx, `SELECT scan_id,root_id,generation,phase,scanned_count,added_count,updated_count,deleted_count,skipped_count,error_dirs_json,started_at,finished_at
-		FROM file_scan_runs WHERE `+where+" AND scan_kind='file_sync' ORDER BY generation DESC, started_at DESC, scan_id DESC LIMIT 1", args...).
-		Scan(&scan.ScanID, &scan.RootID, &scan.Generation, &scan.Phase, &scan.ScannedCount, &scan.AddedCount, &scan.UpdatedCount,
-			&scan.DeletedCount, &scan.SkippedCount, &dirs, &scan.StartedAt, &scan.FinishedAt)
-	if isMissing(err) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	if err := json.Unmarshal([]byte(dirs), &scan.ErrorDirs); err != nil {
-		return nil, fmt.Errorf("decode file scan errors: %w", err)
-	}
-	return &scan, nil
 }

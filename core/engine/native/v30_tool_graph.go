@@ -10,10 +10,7 @@ import (
 )
 
 func (e *Engine) toolGraphReadPrefix() string {
-	if !e.unified {
-		return ""
-	}
-	return `WITH raw_entries AS (
+	return `WITH tool_traces AS (
 SELECT entry_id AS id,dataset_id,` + v30MessageUser + ` AS user_id,session_id,'trace' AS kind,` + v30MessageContent + ` AS payload_json,event_at AS created_at,
 coalesce(json_extract(meta_json,'$.content_hash'),json_extract(meta_json,'$.payload_sha256'),'') AS content_hash,
 coalesce(json_extract(meta_json,'$.context_date'),'') AS context_date,
@@ -45,7 +42,7 @@ func (e *Engine) v30RunToolGraphBatch(ctx context.Context, req engine.ToolGraphB
 		return input, err
 	}
 	input.indexed = len(graph.Edges) > 0
-	err = e.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
+	err = e.store.WriteTx(ctx, func(tx *sql.Tx) error {
 		traces, err := e.readToolGraphTraces(ctx, tx, req.Scope, []string{req.Batch.SessionID}, req.ExcludedEntryIDs)
 		if err != nil {
 			return err
@@ -107,9 +104,6 @@ WHERE kind='tool_graph_job' AND scope_id=? AND ref_id=? AND status='committed'`,
 }
 
 func (e *Engine) requireToolGraphDataset(ctx context.Context, tx *sql.Tx, ds string) error {
-	if !e.unified {
-		return requireDataset(ctx, tx, ds)
-	}
 	var id string
 	err := tx.QueryRowContext(ctx, "SELECT dataset_id FROM projects WHERE dataset_id=? AND status='active'", ds).Scan(&id)
 	if isMissing(err) {

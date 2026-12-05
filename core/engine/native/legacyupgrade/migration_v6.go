@@ -1,8 +1,9 @@
-package native
+package legacyupgrade
 
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	// Retained solely for safely dropping legacy pre-v6 vec0 virtual tables
 	// (chunks_vec_<DIMS>, graph_vec_<DIMS>) during schema migration to v6.
 	// Runtime code performs zero vec0 table creation, writes, queries, or vec_version() checks.
+	_ "modernc.org/sqlite"
 	_ "modernc.org/sqlite/vec"
 )
 
@@ -324,7 +326,7 @@ func verifyMigrationForeignKeysTx(ctx context.Context, tx *sql.Tx, label string)
 	var rowID sql.NullInt64
 	var fk int
 	err := tx.QueryRowContext(ctx, "PRAGMA foreign_key_check").Scan(&table, &rowID, &parent, &fk)
-	if isMissing(err) {
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
 	if err != nil {

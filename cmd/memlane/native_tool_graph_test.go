@@ -55,7 +55,7 @@ func newNativeToolGraphServer(t *testing.T, completer nativeToolGraphCompleter) 
 	store, err := domain.OpenStore(filepath.Join(dir, "memlane.sqlite3"))
 	require(t, err)
 	t.Cleanup(func() { require(t, store.Close()) })
-	eng, err := native.Open(ctx, native.Config{DBPath: filepath.Join(dir, "memory.sqlite3"), Completer: completer})
+	eng, err := native.OpenWithHandles(ctx, native.Config{Completer: completer}, store.SQLiteHandles())
 	require(t, err)
 	t.Cleanup(func() { require(t, eng.Close()) })
 	require(t, store.UpsertProject(ctx, domain.Project{ID: toolGraphTestProject, Name: "Tool Graph", DatasetID: toolGraphTestDataset}))
@@ -67,7 +67,7 @@ func newNativeToolGraphServer(t *testing.T, completer nativeToolGraphCompleter) 
 	}, "")
 	require(t, err)
 	require(t, store.SetActiveGeneration(ctx, profile.ProfileID, profile.Revision))
-	server, err := gateway.NewServer(gateway.Config{Store: store, Engine: eng, Models: eng, Projector: eng,
+	server, err := gateway.NewServer(gateway.Config{Store: store, Engine: eng, Models: eng,
 		ManagementToken: nativeTestManagement, AgentTokens: map[string]string{toolGraphTestAgent: toolGraphTestToken}})
 	require(t, err)
 	t.Cleanup(func() { require(t, server.Shutdown(context.Background())) })
@@ -208,7 +208,7 @@ func TestNativeToolGraphRestartLegacyEmptyGraphReceipt(t *testing.T) {
 		'$.batch_receipts[0].skipped_known', '$.batch_receipts[0].result.skipped')`, job.PayloadJSON).Scan(&job.PayloadJSON))
 	job.Status, job.EndedAt = "running", ""
 	require(t, store.UpsertToolGraphJob(ctx, job))
-	restarted, err := gateway.NewServer(gateway.Config{Store: store, Engine: eng, Projector: eng, ManagementToken: nativeTestManagement})
+	restarted, err := gateway.NewServer(gateway.Config{Store: store, Engine: eng, ManagementToken: nativeTestManagement})
 	require(t, err)
 	t.Cleanup(func() { require(t, restarted.Shutdown(context.Background())) })
 

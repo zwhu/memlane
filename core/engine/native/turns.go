@@ -25,8 +25,8 @@ type RawEntryRow struct {
 	ContentHash                               string
 	Payload                                   map[string]any
 	ContextDate                               string
-	DistillState                              DistillState
-	CreatedAt                                 string
+
+	CreatedAt string
 }
 
 type Turn struct {

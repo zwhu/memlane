@@ -3,7 +3,6 @@ package native
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -285,11 +284,7 @@ func (e *Engine) filterSessionGraph(ctx context.Context, ds string, graph *graph
 }
 
 func (e *Engine) queryEntityTypes(ctx context.Context, dataset, name string) ([]string, error) {
-	table := "entities"
-	if e.unified {
-		table = "graph_entities"
-	}
-	rows, err := e.store.Reader().QueryContext(ctx, "SELECT entity_type FROM "+table+" WHERE dataset_id=? AND norm_name=?", dataset, name)
+	rows, err := e.store.Reader().QueryContext(ctx, "SELECT entity_type FROM graph_entities WHERE dataset_id=? AND norm_name=?", dataset, name)
 	if err != nil {
 		return nil, err
 	}
@@ -303,42 +298,4 @@ func (e *Engine) queryEntityTypes(ctx context.Context, dataset, name string) ([]
 		types = append(types, kind)
 	}
 	return types, rows.Err()
-}
-
-func (e *Engine) recordExtractFailure(ctx context.Context, id, class string, calls int, out engine.ExtractResult, failedEntries []string) error {
-	message := class
-	if class == "evidence_rejected" {
-		counts := map[string]int{}
-		var codes []string
-		for _, detail := range out.Diagnostics {
-			if !isAllowedDiagnosticCode(detail.Code) {
-				continue
-			}
-			if counts[detail.Code] == 0 {
-				codes = append(codes, detail.Code)
-			}
-			counts[detail.Code]++
-		}
-		slices.Sort(codes)
-		for _, code := range codes {
-			message += fmt.Sprintf(" %s=%d", code, counts[code])
-		}
-	}
-
-	return e.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
-		stamp := nowText()
-		if _, err := tx.ExecContext(ctx, `UPDATE extract_attempts SET phase='failed',error_class=?,error_message=?,llm_calls=?,session_run_json=?,finished_at=? WHERE attempt_id=? AND phase IN ('engine_waiting','engine_started')`,
-			class, message, calls, sessionRunJSON(out), stamp, id); err != nil {
-			return err
-		}
-		if len(failedEntries) == 0 {
-			return nil
-		}
-		_, err := tx.ExecContext(ctx, `INSERT INTO extract_attempt_entries(attempt_id,dataset_id,raw_entry_id,outcome,output_doc_id)
-			SELECT a.attempt_id,a.dataset_id,r.id,'model_failed',''
-			FROM extract_attempts a JOIN raw_entries r ON r.dataset_id=a.dataset_id
-			WHERE a.attempt_id=? AND r.id IN (SELECT value FROM json_each(?))
-			ON CONFLICT(attempt_id,raw_entry_id) DO UPDATE SET outcome=excluded.outcome,output_doc_id=excluded.output_doc_id`, id, jsonList(failedEntries))
-		return err
-	})
 }

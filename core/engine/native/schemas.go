@@ -57,15 +57,6 @@ var (
 	CodingDistillOnlySchema     = extractionSchema(`"lessons"`, lessonSchema)
 	sessionGraphSchema          = extractionSchema(`"entities","edges"`, entitiesSchema+","+sessionEdgesSchema)
 	GraphExtractionSchema       = extractionSchema(`"entities","edges"`, entitiesSchema+","+documentEdgesSchema)
-	ConflictReviewSchema        = extractionSchema(`"reviewed_entity_ids","supersessions"`, `
-  "reviewed_entity_ids":{"type":"array","items":{"type":"string"}},
-  "supersessions":{"type":"array","items":{
-    "type":"object","additionalProperties":false,"required":["old_edge_id","new_edge_id","evidence","confidence"],
-    "properties":{
-      "old_edge_id":{"type":"string"},"new_edge_id":{"type":"string"},
-      "evidence":{"type":"string"},"confidence":{"type":"number"}
-    }
-  }}`)
 )
 
 // Direct strict providers require all declared properties on the wire. The
