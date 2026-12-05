@@ -129,9 +129,7 @@ func commandPaths(words []shellWordToken) []string {
 				skip = search && !inline
 			case "-f", "--file":
 				patternSet = patternSet || search
-				if inline {
-					paths = append(paths, argument)
-				}
+				fallthrough
 			default:
 				if inline {
 					paths = append(paths, argument)

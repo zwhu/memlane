@@ -104,14 +104,13 @@ func (c *QuitCoordinator) HandleBeforeQuit(prevent func()) {
 
 func (c *QuitCoordinator) startShutdownAndQuit() {
 	c.mu.Lock()
-	if c.shutdownDone {
-		c.quitting = true
+	if c.shutdownDone || c.shutdownRunning {
+		done := c.shutdownDone
+		c.quitting = c.quitting || done
 		c.mu.Unlock()
-		c.requestQuit()
-		return
-	}
-	if c.shutdownRunning {
-		c.mu.Unlock()
+		if done {
+			c.requestQuit()
+		}
 		return
 	}
 	c.shutdownRunning = true

@@ -139,9 +139,7 @@ func (s *Supervisor) refreshDescendants(ctx context.Context, procs []*ManagedPro
 	if !slices.ContainsFunc(procs, liveService) {
 		return
 	}
-	probeCtx, cancel := context.WithTimeout(backgroundIfNil(ctx), 2*time.Second)
-	defer cancel()
-	table, err := ProcessTable(probeCtx)
+	table, err := inspectProcessTable(backgroundIfNil(ctx), ProcessTable)
 	if err != nil {
 		return
 	}
@@ -198,8 +196,7 @@ func (s *Supervisor) teardownProcesses(ctx context.Context, procs []*ManagedProc
 
 	var errs []error
 	var descGrace, descKillWait time.Duration
-	for i := len(procs) - 1; i >= 0; i-- {
-		proc := procs[i]
+	for i, proc := range slices.Backward(procs) {
 		spec := proc.Spec()
 		descGrace = max(descGrace, spec.StopGrace)
 		descKillWait = max(descKillWait, spec.KillWait)
@@ -390,9 +387,7 @@ func (s *Supervisor) startService(spec ServiceSpec) (*ManagedProcess, error) {
 	if spec.LogRedactor == nil {
 		spec.LogRedactor = s.cfg.LogRedactor
 	}
-	if spec.LogLimitBytes <= 0 {
-		spec.LogLimitBytes = s.cfg.LogLimitBytes
-	}
+	spec.LogLimitBytes = positiveOr(spec.LogLimitBytes, s.cfg.LogLimitBytes)
 	if spec.BindURL != "" {
 		if err := CheckPortFree(spec.BindURL); err != nil {
 			return nil, fmt.Errorf("service %s bind check failed: %w", spec.Role, err)
@@ -500,7 +495,7 @@ func (s *Supervisor) reportReadinessFailure(proc *ManagedProcess, err error) {
 	state := StateExited
 	if !proc.Exited() {
 		state = StateDegraded
-		proc.updateHealth(state, RedactLogLine(err.Error()))
+		proc.setHealth(state, RedactLogLine(err.Error()), true)
 	}
 	s.mu.Lock()
 	if !s.stopped && s.state != StateExited {
@@ -736,7 +731,7 @@ func (s *Supervisor) runMonitor(ctx context.Context) {
 				}
 				state, diagnostic = StateDegraded, RedactLogLine(probeErr.Error())
 			}
-			if proc.updateHealth(state, diagnostic) {
+			if proc.setHealth(state, diagnostic, true) {
 				s.emitEvent(proc.Status())
 			}
 		}

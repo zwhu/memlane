@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -59,12 +60,12 @@ var diagnosticSocksURLs = regexp.MustCompile(`(?i)\b(socks(?:4a?|5h?))://[^\s"'<
 var diagnosticURLs = regexp.MustCompile(`(?i)https?://[^\s"'<>]+`)
 var diagnosticHomes = regexp.MustCompile(`/(?:Users|home)/[^/\s"'<>]+`)
 
-func redactProxyMatch(re *regexp.Regexp, s string) string {
+func redactProxyAddress(re *regexp.Regexp, s string) string {
 	return re.ReplaceAllStringFunc(s, func(match string) string {
 		parts := re.FindStringSubmatch(match)
 		prefix, openQuote, scheme, closeQuote := parts[1], parts[2], parts[3], parts[4]
 		if scheme != "" {
-			return prefix + openQuote + strings.ToLower(scheme) + "://[代理已脱敏]" + closeQuote
+			openQuote += strings.ToLower(scheme) + "://"
 		}
 		return prefix + openQuote + "[代理已脱敏]" + closeQuote
 	})
@@ -75,9 +76,9 @@ func redactProxyMatch(re *regexp.Regexp, s string) string {
 // dumps. Proxy URLs (including socks5/socks5h/http/https userinfo and host:port)
 // and URL query/fragment/userinfo are removed even with unfamiliar key names.
 func RedactText(s string) string {
-	s = redactProxyMatch(diagnosticProxyKV, s)
+	s = redactProxyAddress(diagnosticProxyKV, s)
 	s = diagnosticProxyConnect.ReplaceAllString(s, "${1}[代理已脱敏]")
-	s = redactProxyMatch(diagnosticProxyPhrase, s)
+	s = redactProxyAddress(diagnosticProxyPhrase, s)
 	s = diagnosticSocksURLs.ReplaceAllStringFunc(s, func(raw string) string {
 		scheme, _, _ := strings.Cut(raw, "://")
 		return strings.ToLower(scheme) + "://[代理已脱敏]"
@@ -87,16 +88,14 @@ func RedactText(s string) string {
 		if err != nil {
 			return "[URL已脱敏]"
 		}
-		hasCreds := u.User != nil
-		isProxyHost := strings.Contains(strings.ToLower(u.Hostname()), "proxy")
-		u.User, u.RawQuery, u.Fragment = nil, "", ""
-		if hasCreds || isProxyHost {
-			scheme := strings.ToLower(u.Scheme)
-			if isProxyHost {
-				return scheme + "://[代理已脱敏]"
-			}
+		scheme := strings.ToLower(u.Scheme)
+		switch {
+		case strings.Contains(strings.ToLower(u.Hostname()), "proxy"):
+			return scheme + "://[代理已脱敏]"
+		case u.User != nil:
 			return scheme + "://[已脱敏主机]" + u.Path
 		}
+		u.RawQuery, u.Fragment = "", ""
 		return u.String()
 	})
 	s = diagnosticSecrets.ReplaceAllString(s, "${1}[已脱敏]")
@@ -133,7 +132,7 @@ func DiagnosticArchive(brand AppBrand, input DiagnosticInput) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		if _, err := stream.Write([]byte(file.Body)); err != nil {
+		if _, err := io.WriteString(stream, file.Body); err != nil {
 			return nil, err
 		}
 	}
@@ -222,23 +221,23 @@ func PrivateReadBounded(path string, maxBytes int64) ([]byte, error) {
 	if info.Size() > maxBytes {
 		return nil, errors.New(invalid)
 	}
-	data, err := io.ReadAll(io.LimitReader(f, maxBytes))
+	readLimit := maxBytes
+	if readLimit < math.MaxInt64 {
+		readLimit++
+	}
+	data, err := io.ReadAll(io.LimitReader(f, readLimit))
+	if int64(len(data)) > maxBytes {
+		return nil, errors.New("private state exceeds size limit")
+	}
 	if err != nil {
 		return nil, err
-	}
-	if int64(len(data)) == maxBytes {
-		var extra [1]byte
-		if n, err := io.ReadFull(f, extra[:]); n != 0 {
-			return nil, errors.New("private state exceeds size limit")
-		} else if !errors.Is(err, io.EOF) {
-			return nil, err
-		}
 	}
 	return data, nil
 }
 
 func AtomicPrivateFile(path string, data []byte) error {
-	f, err := os.CreateTemp(filepath.Dir(path), ".aiinstaller-state-")
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, ".aiinstaller-state-")
 	if err != nil {
 		return err
 	}
@@ -256,7 +255,7 @@ func AtomicPrivateFile(path string, data []byte) error {
 	if err := os.Rename(f.Name(), path); err != nil {
 		return err
 	}
-	d, err := os.Open(filepath.Dir(path))
+	d, err := os.Open(dir)
 	if err != nil {
 		return err
 	}

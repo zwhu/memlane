@@ -65,13 +65,9 @@ func UserStateDir(home string, env func(string) string) (string, error) {
 	if path, err := absoluteEnvPath(env, "MEMLANE_STATE_DIR"); path != "" || err != nil {
 		return path, err
 	}
-	resolvedHome := strings.TrimSpace(home)
-	if resolvedHome == "" {
-		var err error
-		resolvedHome, err = os.UserHomeDir()
-		if err != nil {
-			return "", fmt.Errorf("resolve user home dir: %w", err)
-		}
+	resolvedHome, err := homeOrDefault(strings.TrimSpace(home))
+	if err != nil {
+		return "", fmt.Errorf("resolve user home dir: %w", err)
 	}
 	if !filepath.IsAbs(resolvedHome) {
 		return "", fmt.Errorf("home directory must be absolute: %q", resolvedHome)
@@ -262,7 +258,7 @@ func resolveBoundEntry(file HookBindingFile, entry HookHostBinding) (HookHostBin
 
 func readHookBindingFile(bindingPath string) (HookBindingFile, error) {
 	raw, _, err := agents.SafeReadPrivateFile(bindingPath, hookBindingFileLimit)
-	file, err := decodeHookBinding(raw, err)
+	file, err := decodeHookBinding(raw, err, false)
 	if err != nil {
 		return HookBindingFile{}, err
 	}
@@ -282,10 +278,8 @@ func lookupHookHostBinding[T any](profiles map[string]T, cleaned, canonical stri
 	if entry, ok := profiles[canonical]; ok {
 		return entry, true
 	}
-	if cleaned != "" {
-		if entry, ok := profiles[cleaned]; ok {
-			return entry, true
-		}
+	if entry, ok := profiles[cleaned]; cleaned != "" && ok {
+		return entry, true
 	}
 	match := ""
 	for key := range profiles {
@@ -340,11 +334,11 @@ func PlanHookBindingUpsert(bindingPath, storeRoot, gatewayURL string, updates []
 		return HookBindingPlan{}, fmt.Errorf("binding file path must be absolute: %q", bindingPath)
 	}
 	raw, _, err := agents.SafeReadPrivateFile(bindingPath, hookBindingFileLimit)
-	existing, hasExisting, err := decodeBindingForEdit(raw, err)
+	existing, err := decodeHookBinding(raw, err, true)
 	if err != nil {
 		return HookBindingPlan{}, err
 	}
-	next, changed, err := computeNextHookBinding(existing, hasExisting, storeRoot, gatewayURL, updates, replaceStore)
+	next, changed, err := computeNextHookBinding(existing, raw != nil, storeRoot, gatewayURL, updates, replaceStore)
 	if err != nil {
 		return HookBindingPlan{}, err
 	}
@@ -466,23 +460,16 @@ func editLockedBinding(path string, create bool, edit func(HookBindingFile, []by
 	}
 	defer unlock()
 	raw, _, err := agents.ReadPrivateFileAt(dir, name, hookBindingFileLimit)
-	existing, _, err := decodeBindingForEdit(raw, err)
+	existing, err := decodeHookBinding(raw, err, true)
 	if err != nil {
 		return false, err
 	}
 	target, changed, err := edit(existing, raw)
-	if err != nil {
+	if err != nil || !changed {
 		return false, err
 	}
-	return persistBinding(dir, name, target, changed)
-}
-
-func persistBinding(dir *os.File, name string, target HookBindingFile, changed bool) (bool, error) {
-	if !changed {
-		return false, nil
-	}
 	target.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-	raw, err := encodeHookBinding(target)
+	raw, err = encodeHookBinding(target)
 	if err == nil {
 		err = agents.AtomicWritePrivateFileAt(dir, name, raw)
 	}
@@ -561,24 +548,19 @@ func lockBindingDir(path string, create bool) (*os.File, string, func(), error) 
 	}, nil
 }
 
-func decodeBindingForEdit(raw []byte, err error) (HookBindingFile, bool, error) {
-	if errors.Is(err, os.ErrNotExist) {
-		return HookBindingFile{}, false, nil
-	}
-	file, err := decodeHookBinding(raw, err)
-	if err == nil && file.Hosts == nil {
-		file.Hosts = make(map[string]map[string]HookHostBinding)
-	}
-	return file, err == nil, err
-}
-
-func decodeHookBinding(raw []byte, readErr error) (HookBindingFile, error) {
+func decodeHookBinding(raw []byte, readErr error, allowMissing bool) (HookBindingFile, error) {
 	var file HookBindingFile
-	if readErr != nil {
+	switch {
+	case allowMissing && errors.Is(readErr, os.ErrNotExist):
+		return file, nil
+	case readErr != nil:
 		return file, readErr
 	}
 	if err := json.Unmarshal(raw, &file); err != nil {
 		return HookBindingFile{}, fmt.Errorf("decode hook binding file: %w", err)
+	}
+	if allowMissing && file.Hosts == nil {
+		file.Hosts = make(map[string]map[string]HookHostBinding)
 	}
 	return file, nil
 }
@@ -590,11 +572,8 @@ func computeNextHookBinding(existing HookBindingFile, hasExisting bool, storeRoo
 	if err := ValidateGatewayURL(gatewayURL); err != nil {
 		return HookBindingFile{}, false, fmt.Errorf("invalid gateway URL: %w", err)
 	}
-	canonicalStore := canonicalProfile(storeRoot)
-	if canonicalStore == "" {
-		return HookBindingFile{}, false, fmt.Errorf("invalid store root: %q", storeRoot)
-	}
 
+	canonicalStore := canonicalProfile(storeRoot)
 	sameStore := hasExisting && existing.SchemaVersion == HookBindingSchemaVersion && canonicalProfile(existing.StoreRoot) == canonicalStore
 
 	next := HookBindingFile{

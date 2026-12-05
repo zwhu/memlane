@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -106,11 +107,7 @@ func parseLoopbackURL(raw string, requireRootPath bool) (origin string, port str
 		return "", "", "", errors.New("service origin must not carry a path")
 	}
 	origin = "http://127.0.0.1:" + parsed.Port()
-	path := parsed.Path
-	if path == "" {
-		path = "/"
-	}
-	return origin, parsed.Port(), origin + path, nil
+	return origin, parsed.Port(), origin + cmp.Or(parsed.Path, "/"), nil
 }
 
 // ValidateLoopbackURL verifies raw is an http://127.0.0.1:<port> origin with no query, userinfo, or sub-path.
@@ -378,9 +375,7 @@ func (p *ManagedProcess) groupGone(ctx context.Context) bool {
 	if !ProcessGroupExists(p.pid) {
 		return true
 	}
-	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	table, err := ProcessTable(probeCtx)
+	table, err := inspectProcessTable(ctx, ProcessTable)
 	if err != nil {
 		return false
 	}
@@ -535,6 +530,10 @@ func probeProcessTable(ctx context.Context, inspect func(context.Context) (map[i
 	if ctx == nil || ctx.Err() != nil {
 		ctx = context.Background()
 	}
+	return inspectProcessTable(ctx, inspect)
+}
+
+func inspectProcessTable(ctx context.Context, inspect func(context.Context) (map[int]ProcessInfo, error)) (map[int]ProcessInfo, error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	return inspect(ctx)
@@ -572,24 +571,20 @@ func (p *ManagedProcess) Exited() bool {
 
 // SetHealthState updates health-derived state only while the process is still running.
 func (p *ManagedProcess) SetHealthState(state ServiceState) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if !p.exited && !p.stopping {
-		p.status.State = state
-		if state == StateReady {
-			p.status.LastError = ""
-		}
-	}
+	p.setHealth(state, "", state == StateReady)
 }
 
-func (p *ManagedProcess) updateHealth(state ServiceState, diagnostic string) bool {
+func (p *ManagedProcess) setHealth(state ServiceState, diagnostic string, replaceDiagnostic bool) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.exited || p.stopping {
 		return false
 	}
 	changed := p.status.State != state
-	p.status.State, p.status.LastError = state, diagnostic
+	p.status.State = state
+	if replaceDiagnostic {
+		p.status.LastError = diagnostic
+	}
 	return changed
 }
 
@@ -611,11 +606,10 @@ func (p *ManagedProcess) Status() ServiceStatus {
 }
 
 func cloneServiceStatus(in ServiceStatus) ServiceStatus {
-	out := in
-	out.ExitedAt = clonePointer(in.ExitedAt)
-	out.ExitCode = clonePointer(in.ExitCode)
-	out.TailLines = slices.Clone(in.TailLines)
-	return out
+	in.ExitedAt = clonePointer(in.ExitedAt)
+	in.ExitCode = clonePointer(in.ExitCode)
+	in.TailLines = slices.Clone(in.TailLines)
+	return in
 }
 
 func clonePointer[T any](p *T) *T {
@@ -713,21 +707,12 @@ func WaitReady(ctx context.Context, proc *ManagedProcess, check func(context.Con
 	defer ticker.Stop()
 
 	for {
-		if err := checkExited(); err != nil {
+		if err := cmp.Or(checkExited(), waitCtx.Err()); err != nil {
 			return err
-		}
-		if waitCtx.Err() != nil {
-			return waitCtx.Err()
 		}
 		ready, err := check(waitCtx)
 		if err != nil {
-			if exitErr := checkExited(); exitErr != nil {
-				return exitErr
-			}
-			if waitCtx.Err() != nil {
-				return waitCtx.Err()
-			}
-			return err
+			return cmp.Or(checkExited(), waitCtx.Err(), err)
 		}
 		if ready {
 			return nil

@@ -238,13 +238,8 @@ func readBoundedLogTail(file *os.File, size, limit int64) ([]byte, error) {
 	if err != nil || len(raw) <= 1 {
 		return nil, err
 	}
-	if raw[0] == '\n' {
-		return raw[1:], nil
-	}
-	if end := bytes.IndexByte(raw[1:], '\n'); end >= 0 {
-		return raw[end+2:], nil
-	}
-	return nil, nil
+	_, lineAligned, _ := bytes.Cut(raw, []byte{'\n'})
+	return lineAligned, nil
 }
 
 func RedactLogLine(line string) string {

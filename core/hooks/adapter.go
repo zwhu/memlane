@@ -33,9 +33,9 @@ func Run(ctx context.Context, host, event string, stdin io.Reader, stdout io.Wri
 		}
 		if err != nil {
 			if cfg.Verbose && cfg.ErrOut != nil {
-				if _, noteErr := fmt.Fprintln(cfg.ErrOut, "memlane hook:", err); noteErr != nil {
-					_, writeErr := io.WriteString(stdout, neutral+"\n")
-					return writeErr
+				if _, err := fmt.Fprintln(cfg.ErrOut, "memlane hook:", err); err != nil {
+					_, err = io.WriteString(stdout, neutral+"\n")
+					return err
 				}
 			}
 			result = []byte(neutral)
@@ -225,12 +225,11 @@ func Handle(ctx context.Context, host, event string, rawInput []byte, cfg Config
 				"session_id": sessionID,
 				"host":       host,
 			}
-			if err := forward(ctx, cfg, "/session-end", endPayload, nil); err != nil {
-				if ingestErr != nil {
-					return nil, errors.Join(ingestErr, err)
-				}
-				return nil, err
+			endErr := forward(ctx, cfg, "/session-end", endPayload, nil)
+			if ingestErr != nil && endErr != nil {
+				return nil, errors.Join(ingestErr, endErr)
 			}
+			ingestErr = cmp.Or(ingestErr, endErr)
 		}
 		if ingestErr != nil {
 			return nil, ingestErr
@@ -309,7 +308,7 @@ func captureWithOptions(host string, in object, event string, allowEmptyQuestion
 	now := time.Now()
 	timestamp := now.UTC().Format(time.RFC3339)
 	id = stringField(fields, "turn_id", "turnId", "event_id", "message_id")
-	if event == PostToolUse || event == PostToolUseFailure || event == "capture" && stringField(fields, "type") == "trace" {
+	if (event == PostToolUse || event == PostToolUseFailure) || event == "capture" && stringField(fields, "type") == "trace" {
 		name := rawStringField(fields, "tool_name", "origin_function")
 		if name == "" || IsSelfCaptureTool(name) {
 			return "", "", nil, nil
@@ -434,11 +433,12 @@ func recall(ctx context.Context, host, hookEventName string, scope object, cfg C
 	if host == HostPi {
 		return json.Marshal(object{"status": "complete", "context": contextText})
 	}
-	if host == HostAntigravity {
-		return formatAntigravityRecall(contextText)
-	}
 	if contextText == "" {
 		return []byte(neutral), nil
+	}
+	if host == HostAntigravity {
+		message := object{"systemMessage": contextText}
+		return json.Marshal(object{"injectSteps": []object{{"systemMessage": message}}})
 	}
 	return json.Marshal(object{"hookSpecificOutput": object{"hookEventName": hookEventName, "additionalContext": contextText}})
 }

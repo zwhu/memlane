@@ -157,13 +157,10 @@ func appendPromptUnit(units *[]transcriptQA, unit transcriptQA) {
 }
 
 func setTranscriptAnswer(units []transcriptQA, answer, stamp, turnID string) {
-	if len(units) == 0 || answer == "" {
+	if len(units) == 0 || answer == "" || units[len(units)-1].Interrupted {
 		return
 	}
 	last := &units[len(units)-1]
-	if last.Interrupted {
-		return
-	}
 	last.Answer = answer
 	last.AnswerTime = cmp.Or(stamp, last.AnswerTime)
 	last.TurnID = cmp.Or(last.TurnID, turnID)
@@ -296,22 +293,21 @@ func parseTranscriptUnits(raw []byte) []transcriptQA {
 			addTranscriptPrompt(&claudeUnits, rawText, stamp, "", stringField(rec, "uuid"))
 		}
 	}
-	if len(codexEventUnits) > 0 {
-		if len(codexResponseUnits) > 0 {
-			lastEvent := &codexEventUnits[len(codexEventUnits)-1]
-			lastResp := codexResponseUnits[len(codexResponseUnits)-1]
-			if !lastEvent.Interrupted && lastEvent.Answer == "" && lastResp.Answer != "" &&
-				normalizeWhitespace(lastEvent.Question) == normalizeWhitespace(lastResp.Question) {
-				lastEvent.Answer = lastResp.Answer
-				lastEvent.AnswerTime = cmp.Or(lastEvent.AnswerTime, lastResp.AnswerTime)
-			}
+	if len(codexEventUnits) == 0 {
+		if len(codexResponseUnits) != 0 {
+			return codexResponseUnits
 		}
-		return codexEventUnits
+		return claudeUnits
 	}
-	if len(codexResponseUnits) > 0 {
-		return codexResponseUnits
+	lastEvent := &codexEventUnits[len(codexEventUnits)-1]
+	if len(codexResponseUnits) != 0 && !lastEvent.Interrupted && lastEvent.Answer == "" {
+		lastResponse := codexResponseUnits[len(codexResponseUnits)-1]
+		if lastResponse.Answer != "" && normalizeWhitespace(lastEvent.Question) == normalizeWhitespace(lastResponse.Question) {
+			lastEvent.Answer = lastResponse.Answer
+			lastEvent.AnswerTime = cmp.Or(lastEvent.AnswerTime, lastResponse.AnswerTime)
+		}
 	}
-	return claudeUnits
+	return codexEventUnits
 }
 
 type transcriptSelectStatus int
