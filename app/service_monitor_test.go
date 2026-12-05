@@ -1,7 +1,6 @@
 package app
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -199,7 +198,7 @@ func TestServiceMonitorFormatsANSILogsAndHookErrors(t *testing.T) {
 	tt := ui.NewTester(func(c *ui.Context) {
 		ui.Column(c).FillWidth().Padding(24).Children(func() { a.settingsController.ViewServiceOverview(c) })
 	}, 1000, 700)
-	assertHasText(t, tt, "Hook 未记录 1 项", "Gemini App", "当前仍是安装前的旧会话", "最近服务动态（已脱敏）：", "更新项目索引路由（无变更）", "完成后台任务：写入知识图谱节点", "全局上下文索引已更新", "记忆召回完成（命中 1 条）", "完成处理请求（codex，耗时 1.5s）", "failed with Bearer [REDACTED]", "查看原始日志")
+	assertHasText(t, tt, "Hook 未记录 1 项", "Gemini App", "当前仍是安装前的旧会话", "最近服务动态（已脱敏）：", "完成处理请求（codex，耗时 1.5s）", "failed with Bearer [REDACTED]", "查看原始日志")
 	require(t, !(tt.HasText("[2m") || tt.HasText("\x1b")), "ANSI escape codes leaked into monitor UI")
 
 	clickProjectUI(t, tt, "查看原始日志")
@@ -440,30 +439,15 @@ func TestServiceMonitorGatewayOnlyStartingInboxAndCapabilitiesInvalidation(t *te
 	token := filepath.Join(t.TempDir(), "control.token")
 	requireNoErr(t, os.WriteFile(token, []byte(strings.Repeat("z", 40)), 0600))
 	const controlURL = "http://127.0.0.1:61288"
-	settings.InvalidateControlCapabilitiesCache(controlURL)
-	t.Cleanup(func() { settings.InvalidateControlCapabilitiesCache(controlURL) })
 
 	var phase atomic.Int32 // 0=starting, 1=ready
-	var directHealthCalls, monitorCalls, capsCalls atomic.Int32
+	var directHealthCalls, monitorCalls atomic.Int32
 
 	transport := queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/health":
 			directHealthCalls.Add(1)
 			http.Error(w, "must not probe direct engine /health", http.StatusTeapot)
-		case "/api/capabilities":
-			capsCalls.Add(1)
-			ready := phase.Load() == 1
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"api_versions":       []string{"v2", "v1"},
-				"reading_contract":   settings.ReadingContract,
-				"engine_ready":       ready,
-				"capabilities_epoch": int64(phase.Load() + 1),
-				"features": map[string]bool{
-					"async_capture": true,
-					"local_body":    ready,
-				},
-			})
 		case "/api/runtime/monitor":
 			monitorCalls.Add(1)
 			if phase.Load() == 0 {
@@ -520,16 +504,6 @@ func TestServiceMonitorGatewayOnlyStartingInboxAndCapabilitiesInvalidation(t *te
 	a.Update = func(fn func()) { updates <- fn }
 	a.monitor.PollEnabled = true
 
-	// Prime capabilities cache while engine is starting (engine_ready=false).
-	ctrlClient := settings.ProjectControlClient{
-		Config: *a.Config.ProjectControl,
-		HTTP:   a.Client.HTTP,
-	}
-	if ok, err := ctrlClient.ProbeFeature(context.Background(), "local_body"); err != nil || ok {
-		t.Fatalf("expected local_body=false while starting, got (%v, %v)", ok, err)
-	}
-	requiref(t, capsCalls.Load() == 1, "expected 1 capabilities call, got %d", capsCalls.Load())
-
 	// Poll 1: engine is starting -> no direct /health, monitor enters starting state.
 	a.refreshServiceMonitorIfDue(time.Now().Add(time.Hour))
 	require(t, a.monitor.Polling, "RefreshServiceMonitorIfDue skipped pure-gateway config with empty ServiceURL")
@@ -542,40 +516,24 @@ func TestServiceMonitorGatewayOnlyStartingInboxAndCapabilitiesInvalidation(t *te
 	dual := a.settingsController.DualStateSummary()
 	requiref(t, !(!dual.GatewayHealthy || !dual.EngineStarting || dual.Pending != 3 || dual.Processing != 1), "unexpected starting DualStateSummary: %+v", dual)
 
-	// Poll 2: engine transitions starting -> ready -> must invalidate capabilities cache!
+	// Poll 2: engine transitions starting -> ready.
 	phase.Store(1)
 	a.refreshServiceMonitor()
 	drainReading(t, updates, func() bool { return !a.monitor.Polling })
 
 	requiref(t, !(a.monitor.State != "ready" || a.monitor.EngineStatus != "已连接"), "expected ready after recovery, got state=%q engine=%q", a.monitor.State, a.monitor.EngineStatus)
-	if ok, err := ctrlClient.ProbeFeature(context.Background(), "local_body"); err != nil || !ok {
-		t.Fatalf("expected invalidated capabilities cache to refresh local_body=true, got (%v, %v)", ok, err)
-	}
-	requiref(t, capsCalls.Load() == 2, "expected capabilities refetch after engine recovery, calls=%d", capsCalls.Load())
 }
 
 func TestServiceMonitorIncompleteAndContradictoryPayloads(t *testing.T) {
 	token := filepath.Join(t.TempDir(), "control.token")
 	requireNoErr(t, os.WriteFile(token, []byte(strings.Repeat("p", 40)), 0600))
 	const controlURL = "http://127.0.0.1:61289"
-	settings.InvalidateControlCapabilitiesCache(controlURL)
-	t.Cleanup(func() { settings.InvalidateControlCapabilitiesCache(controlURL) })
 
 	var monitorBody atomic.Value
 	monitorBody.Store(`{}`)
-	var capsCalls atomic.Int32
 
 	transport := queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/api/capabilities":
-			capsCalls.Add(1)
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"api_versions":       []string{"v2", "v1"},
-				"reading_contract":   settings.ReadingContract,
-				"engine_ready":       true,
-				"capabilities_epoch": 1,
-				"features":           map[string]bool{"local_body": true},
-			})
 		case "/api/runtime/monitor":
 			_, _ = w.Write([]byte(monitorBody.Load().(string)))
 		case "/api/completion/health":
@@ -594,14 +552,7 @@ func TestServiceMonitorIncompleteAndContradictoryPayloads(t *testing.T) {
 	updates := make(chan func(), 16)
 	a.Update = func(fn func()) { updates <- fn }
 
-	// Prime capabilities cache (engine_ready=true, 5m TTL).
-	ctrlClient := settings.ProjectControlClient{Config: *a.Config.ProjectControl, HTTP: a.Client.HTTP}
-	if _, err := ctrlClient.ProbeFeature(context.Background(), "local_body"); err != nil {
-		t.Fatal(err)
-	}
-	requiref(t, capsCalls.Load() == 1, "expected 1 capabilities fetch, got %d", capsCalls.Load())
-
-	// 1. Empty JSON {} -> state="unknown", EngineStatus="状态未知", ControlReachable=true, no cache invalidation.
+	// 1. Empty JSON {} -> state="unknown", EngineStatus="状态未知", ControlReachable=true.
 	a.refreshServiceMonitor()
 	drainReading(t, updates, func() bool { return !a.monitor.Polling })
 	if a.monitor.State != "unknown" || a.monitor.EngineStatus != "状态未知" || !a.monitor.ControlReachable || a.monitor.HasLatency {
@@ -609,27 +560,18 @@ func TestServiceMonitorIncompleteAndContradictoryPayloads(t *testing.T) {
 			a.monitor.State, a.monitor.EngineStatus, a.monitor.ControlReachable, a.monitor.HasLatency)
 	}
 	require(t, !(a.isExternalManagedStoreStopped()), "empty payload with reachable gateway must not trigger external-store-stopped")
-	if _, err := ctrlClient.ProbeFeature(context.Background(), "local_body"); err != nil || capsCalls.Load() != 1 {
-		t.Fatalf("empty payload must not invalidate capabilities cache: calls=%d err=%v", capsCalls.Load(), err)
-	}
 
-	// 2. Contradictory payload: engine_ok=false + state=ready -> never ready, no cache invalidation.
+	// 2. Contradictory payload: engine_ok=false + state=ready -> never ready.
 	monitorBody.Store(`{"gateway_ok":true,"engine_ok":false,"state":"ready"}`)
 	a.refreshServiceMonitor()
 	drainReading(t, updates, func() bool { return !a.monitor.Polling })
 	requiref(t, !(a.monitor.State == "ready" || a.monitor.EngineStatus == "已连接"), "contradictory engine_ok=false payload must not enter ready: state=%q engine=%q", a.monitor.State, a.monitor.EngineStatus)
-	if _, err := ctrlClient.ProbeFeature(context.Background(), "local_body"); err != nil || capsCalls.Load() != 1 {
-		t.Fatalf("contradictory payload must not invalidate capabilities cache: calls=%d err=%v", capsCalls.Load(), err)
-	}
 
-	// 3. Legacy payload {"state":"ready"} without engine_ok -> enters ready and invalidates cache.
+	// 3. Legacy payload {"state":"ready"} without engine_ok -> enters ready.
 	monitorBody.Store(`{"state":"ready"}`)
 	a.refreshServiceMonitor()
 	drainReading(t, updates, func() bool { return !a.monitor.Polling })
 	requiref(t, !(a.monitor.State != "ready" || a.monitor.EngineStatus != "已连接"), "legacy ready payload did not enter ready: state=%q engine=%q", a.monitor.State, a.monitor.EngineStatus)
-	if _, err := ctrlClient.ProbeFeature(context.Background(), "local_body"); err != nil || capsCalls.Load() != 2 {
-		t.Fatalf("transition to ready must invalidate capabilities cache: calls=%d err=%v", capsCalls.Load(), err)
-	}
 
 	// 4. Explicit gateway_ok=false takes precedence over state=ready and engine_phase=starting.
 	for _, payload := range []string{
@@ -836,37 +778,6 @@ func TestExternalStoreBannerSuppressesAuthAndReceiptErrors(t *testing.T) {
 			if level := a.trayStatusLevel(); level != tc.wantLevel {
 				t.Fatalf("trayStatusLevel = %q, want %q", level, tc.wantLevel)
 			}
-			tt := ui.NewTester(func(c *ui.Context) { a.externalStoreStoppedBanner(c) }, 1200, 350)
-			requiref(t, !(tt.HasText("外部托管记忆库服务尚未运行")), "unexpected stopped banner rendered for %s: %v", tc.name, tt.Texts())
-		})
-	}
-}
-
-func TestExternalStoreBannerSuppressesDirectServiceHTTPAuthAndServerErrors(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		status   int
-		wantKind string
-	}{
-		{"direct 401 unauthorized", http.StatusUnauthorized, "auth"},
-		{"direct 500 server error", http.StatusInternalServerError, "response"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			a := New(Config{
-				ConfigFile: "/synthetic/runtime.json",
-				ServiceURL: "http://127.0.0.1:61278",
-			}, nil)
-			a.Client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
-				w.WriteHeader(tc.status)
-				_, _ = w.Write([]byte("error"))
-			})}
-			updates := make(chan func(), 16)
-			a.Update = func(fn func()) { updates <- fn }
-			a.refreshServiceMonitor()
-			drainReading(t, updates, func() bool { return !a.monitor.Polling })
-
-			requiref(t, a.monitor.HealthErrorKind == tc.wantKind, "HealthErrorKind = %q, want %q", a.monitor.HealthErrorKind, tc.wantKind)
-			requiref(t, !(a.isExternalManagedStoreStopped()), "direct HTTP %d must not trigger external-store-stopped banner", tc.status)
 			tt := ui.NewTester(func(c *ui.Context) { a.externalStoreStoppedBanner(c) }, 1200, 350)
 			requiref(t, !(tt.HasText("外部托管记忆库服务尚未运行")), "unexpected stopped banner rendered for %s: %v", tc.name, tt.Texts())
 		})

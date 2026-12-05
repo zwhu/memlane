@@ -32,7 +32,6 @@ func (a *App) load(s *pane) {
 		}
 		s.HomeAnchor = nil
 	}
-	a.cancelTitles(s)
 	ctx, cancel, request, epoch, authEpoch := a.beginPaneLoad(s, 45*time.Second)
 	refreshing := s.Loaded
 	s.Loading, s.Error = true, ""
@@ -176,28 +175,19 @@ func (a *App) load(s *pane) {
 			a.withdrawChangedReadingBody(s, rows)
 			s.Items = rows
 			if page == "通用知识" {
-				s.CommonV2Mode = usedV2Common
-				if usedV2Common {
-					if v2CommonCursorReset || len(s.CommonNav) == 0 {
-						s.CommonNav, s.CommonCursors, s.CommonPageIndex, s.Offset = []api.KnowledgePageOptions{{}}, []string{""}, 0, 0
-					}
-					s.CommonNextCursor, s.CommonPrevCursor, s.CommonHasPrev, s.CommonTotalFiltered = v2CommonNextCursor, v2CommonPrevCursor, v2CommonHasPrev, v2CommonTotal
-				} else {
-					resetCommonPagination(s)
-					s.CommonTotalFiltered = 0
+				if v2CommonCursorReset || len(s.CommonNav) == 0 {
+					s.CommonNav, s.CommonCursors, s.CommonPageIndex, s.Offset = []api.KnowledgePageOptions{{}}, []string{""}, 0, 0
 				}
+				s.CommonNextCursor, s.CommonPrevCursor, s.CommonHasPrev, s.CommonTotalFiltered = v2CommonNextCursor, v2CommonPrevCursor, v2CommonHasPrev, v2CommonTotal
 			}
 			if rawFeed {
-				s.RawV2Mode, s.RawNextCursor, s.RawAppending, s.RawCatalog, s.Offset = usedV2Raw, v2RawNextCursor, false, nil, 0
+				s.RawNextCursor, s.RawAppending, s.RawCatalog, s.Offset = v2RawNextCursor, false, nil, 0
 				if !refreshing && len(rows) > 0 && a.page == "知识" && a.kind == kind {
 					a.motionRuns.rawPage++
 					a.motionRuns.rawList++
 				}
 			}
 			s.More, s.Loaded = more, true
-			if !usedV2Common {
-				a.startTitles(s)
-			}
 			if len(s.History) > 0 {
 				return
 			}
@@ -232,59 +222,47 @@ func (a *App) load(s *pane) {
 	}()
 }
 
-// Appending uses server cursor pagination in v2 mode (bounded by the 300-item
-// sliding window) or reveals metadata from the last successful legacy catalog.
 func (a *App) appendRawRecords(s *pane) {
 	if s.Loading || !s.Loaded || !s.More {
 		return
 	}
-	if s.RawV2Mode {
-		p, ok := a.current()
-		control, hasControl := a.accessClient()
-		if s.RawAppending || s.RawNextCursor == "" || a.Update == nil || !ok || !hasControl || p.ID == "" {
-			return
+	p, ok := a.current()
+	control, hasControl := a.accessClient()
+	if s.RawAppending || s.RawNextCursor == "" || a.Update == nil || !ok || !hasControl || p.ID == "" {
+		return
+	}
+	s.RawAppending = true
+	fence, cursor, kind := a.captureLoadFence(s), s.RawNextCursor, a.kind
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		resp, err := control.rawPage(ctx, p.ID, kind, cursor)
+		var mapped []Item
+		if err == nil {
+			mapped, err = rawRecordsToItems(p.Dataset, resp)
 		}
-		s.RawAppending = true
-		fence, cursor, kind := a.captureLoadFence(s), s.RawNextCursor, a.kind
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			resp, err := control.rawPage(ctx, p.ID, kind, cursor)
-			var mapped []Item
-			if err == nil {
-				mapped, err = rawRecordsToItems(p.Dataset, resp)
+		a.Update(func() {
+			if !fence.valid(a, s) {
+				return
 			}
-			a.Update(func() {
-				if !fence.valid(a, s) {
+			s.RawAppending = false
+			if err != nil {
+				if isControlInvalidCursor(err) {
+					s.RawNextCursor, s.More, s.Error = "", false, ""
+					a.load(s)
 					return
 				}
-				s.RawAppending = false
-				if err != nil {
-					if isControlInvalidCursor(err) {
-						s.RawNextCursor, s.More, s.Error = "", false, ""
-						a.load(s)
-						return
-					}
-					s.Error = settings.ControlUserError(err)
-					if readingUnavailable(err) {
-						a.InvalidateReading(p.Dataset)
-					}
-					return
+				s.Error = settings.ControlUserError(err)
+				if readingUnavailable(err) {
+					a.InvalidateReading(p.Dataset)
 				}
-				s.Items = reading.AppendDistinct(s.Items, mapped, Item.Key)
-				enforceListSlidingWindow(s)
-				s.RawNextCursor, s.More = resp.NextCursor, resp.HasMore
-				a.startTitles(s)
-			})
-		}()
-		return
-	}
-	if len(s.RawCatalog) <= len(s.Items) {
-		return
-	}
-	end := min(len(s.Items)+reading.RawBatchSize, len(s.RawCatalog))
-	s.Items, s.More = append(s.Items, s.RawCatalog[len(s.Items):end]...), end < len(s.RawCatalog)
-	a.startTitles(s)
+				return
+			}
+			s.Items = reading.AppendDistinct(s.Items, mapped, Item.Key)
+			enforceListSlidingWindow(s)
+			s.RawNextCursor, s.More = resp.NextCursor, resp.HasMore
+		})
+	}()
 }
 
 func (a *App) rawRecordsAutoLoad(s *pane) {

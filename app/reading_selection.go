@@ -57,7 +57,7 @@ func (a *App) selectReadingItem(s *pane, i Item, human bool) {
 		s.Reading = false
 		return
 	}
-	client, titles := a.Client, a.titles
+	client := a.Client
 	control, hasControl := a.accessClient()
 	revision := a.readingRevisions[i.Key()]
 	valid := func() bool {
@@ -78,7 +78,7 @@ func (a *App) selectReadingItem(s *pane, i Item, human bool) {
 					result.ReadingState = "ready"
 				}
 			} else {
-				result, err = titles.read(ctx, client, i, generation, true, false)
+				result, err = readDocumentItem(ctx, client, i)
 			}
 		} else if i.Session != nil {
 			result, sessionPage, err = fetchSessionHistoryPage(ctx, control, hasControl, client, i)
@@ -189,7 +189,6 @@ func (a *App) source(s *pane) {
 	s.ReadingSource = true
 	client := a.Client
 	control, hasControl := a.accessClient()
-	titles, generation := a.titles, a.readingGeneration(s)
 	go func() {
 		defer cancel()
 		var i Item
@@ -198,7 +197,7 @@ func (a *App) source(s *pane) {
 		if original.SourceDocument != "" {
 			i, err = client.documentInfoByID(ctx, original.Dataset, original.SourceDocument)
 			if err == nil {
-				i, err = titles.read(ctx, client, i, generation, true, false)
+				i, err = readDocumentItem(ctx, client, i)
 			}
 		} else if hasControl {
 			target := Item{ID: original.Source, Dataset: original.Dataset, Kind: "会话", Session: &Session{ID: original.Source, Dataset: original.Dataset}}

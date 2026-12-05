@@ -75,21 +75,18 @@ func (a *Controller) agentConnectionSettingsContent(c *ui.Context) {
 		if s.Selected == nil {
 			s.Selected = map[string]bool{}
 		}
-		var pinned, available, unavailable []AgentConnection
+		var available, unavailable []AgentConnection
 		for _, row := range s.Connections.Connections {
-			if !isAgentVisibleInBeta(row, s.pendingConnection(row.ID)) {
+			if !isAgentVisibleInBeta(row) {
 				continue
 			}
-			switch {
-			case slices.Contains(s.PinnedAgentKinds, row.Kind):
-				pinned = append(pinned, row)
-			case connectionUnavailable(row) && s.pendingConnection(row.ID) == nil:
+			if connectionUnavailable(row) {
 				unavailable = append(unavailable, row)
-			default:
+			} else {
 				available = append(available, row)
 			}
 		}
-		a.agentConnectionGrid(c, append(pinned, available...))
+		a.agentConnectionGrid(c, available)
 		if len(unavailable) > 0 {
 			kitui.Row(c, tok, kitui.RowOptions{
 				Key: "agents-toggle-unavailable", Title: ternary(s.ShowUnavailable, "收起其他 Agent", fmt.Sprintf("其他 Agent（%d）", len(unavailable))),
@@ -100,22 +97,6 @@ func (a *Controller) agentConnectionSettingsContent(c *ui.Context) {
 			if s.ShowUnavailable {
 				a.agentConnectionGrid(c, unavailable)
 			}
-		}
-		for _, o := range s.PendingOperations {
-			if !o.IsConnection() || slices.ContainsFunc(s.Connections.Connections, func(r AgentConnection) bool { return r.ID == o.Profile }) {
-				continue
-			}
-			op := o
-			ui.Column(c.Key("pending-connection-item-" + op.Operation)).FillWidth().Gap(0).Children(func() {
-				kitui.Row(c, tok, kitui.RowOptions{
-					Key: "pending-connection-" + op.Operation, Title: "Agent 的连接结果尚未确认",
-					Leading: func() { agentLogo(tok, c, AgentBrandIconFor("", "Agent"), 16) },
-					Control: func() {
-						kitui.SmallButton(c, tok, "检查连接", nil, func() { a.reviewConnectionOperation(op) }).Label("检查连接：Agent " + op.Operation).Disabled(s.Busy)
-					},
-				})
-				a.pendingConnectionReconcileDetails(c, op, "")
-			})
 		}
 		if s.Message != "" && s.MessageScope != "generation" {
 			paddedMetaRow(c, tok, s.Message, tok.Text3)
@@ -140,10 +121,8 @@ var (
 	}
 )
 
-func agentConnectionBadgeTone(row AgentConnection, pending *generationUIOperation, busy, repair, review bool) string {
+func agentConnectionBadgeTone(row AgentConnection, repair, review bool) string {
 	switch {
-	case pending != nil:
-		return ternary(busy, "accent", "warn")
 	case repair || needsHookTrust(row):
 		return "warn"
 	case captureVerifiedHealthy(row):
@@ -157,8 +136,8 @@ func agentConnectionBadgeTone(row AgentConnection, pending *generationUIOperatio
 	}
 }
 
-func agentConnectionDesc(row AgentConnection, pending *generationUIOperation, repair, review bool) (string, bool) {
-	if pending == nil && needsHookTrust(row) {
+func agentConnectionDesc(row AgentConnection, repair, review bool) (string, bool) {
+	if needsHookTrust(row) {
 		return hookTrustSummary(row), false
 	}
 	compactProfile := compactHomePath(row.Profile)
@@ -170,8 +149,6 @@ func agentConnectionDesc(row AgentConnection, pending *generationUIOperation, re
 		return compactProfile, true
 	}
 	switch {
-	case pending != nil:
-		return "上一次连接操作结果尚未确认", false
 	case repair:
 		return "检测到 Hooks 配置异常，修复后可恢复采集", false
 	case review:
@@ -203,7 +180,6 @@ func agentConnectionDesc(row AgentConnection, pending *generationUIOperation, re
 func (a *Controller) agentConnectionRow(c *ui.Context, row AgentConnection) {
 	tok, s := a.tokens(), &a.integrations
 	name := connectionName(row.Kind)
-	pending := s.pendingConnection(row.ID)
 	repair, traeIDERepair := needsHookRepair(row), needsTraeIDEHooksRepair(row)
 	preview, previewOpen := s.ConnectionPreviews[row.ID]
 	repairPreview, repairPreviewOpen := s.TraeRepairPreview[row.ID]
@@ -213,21 +189,14 @@ func (a *Controller) agentConnectionRow(c *ui.Context, row AgentConnection) {
 	allowed := connectionActionAllowed(row, "prepare") || row.Status == "prepared"
 	version := firstNonEmptyText(row.HostVersion, s.HostVersions[row.Kind], "—")
 	status := connectionStatus(row)
-	if pending != nil {
-		isCap := pending.Kind == "connection_allow_capture" || pending.Kind == "connection_defer_capture"
-		status = ternary(s.Busy, ternary(isCap, "正在设置自动采集…", "正在连接…"), ternary(isCap, "自动采集设置待确认", "连接结果待确认"))
-	}
-	badgeTone := agentConnectionBadgeTone(row, pending, s.Busy, repair, review)
-	desc, descMono := agentConnectionDesc(row, pending, repair, review)
+	badgeTone := agentConnectionBadgeTone(row, repair, review)
+	desc, descMono := agentConnectionDesc(row, repair, review)
 	savedTip := captureSavedTip(row)
 	ui.Column(c.Key("agent-connection-" + row.ID)).FillWidth().Gap(0).Children(func() {
 		kitui.Row(c, tok, kitui.RowOptions{
 			Key: "agent-row-" + row.ID, Title: name, Desc: desc, DescMono: descMono,
 			TitleExtra: func() {
 				ui.Text(c, version).Font(kitui.FontMono).FontSize(fsCaption).TextColor(tok.Text3).Label(name + " 版本：" + version).SingleLine()
-				if slices.Contains(s.PinnedAgentKinds, row.Kind) {
-					kitui.Badge(c, tok, "已选", "")
-				}
 			},
 			Leading: func() {
 				ui.Box(c).Size(24, 24).Shrink(0).AlignItems(ui.Center).Justify(ui.Center).Children(func() {
@@ -246,12 +215,10 @@ func (a *Controller) agentConnectionRow(c *ui.Context, row AgentConnection) {
 				if shouldExpandChecklist(row) || captureConnection(row) {
 					a.captureConnectionAction(c, row)
 				}
-				if pending == nil && review && !unknownReview && traeIDERepair && (!repairPreviewOpen || repairPreview.Repairable && len(repairPreview.Blockers) == 0) {
+				if review && !unknownReview && traeIDERepair && (!repairPreviewOpen || repairPreview.Repairable && len(repairPreview.Blockers) == 0) {
 					kitui.SmallButton(c, tok, "核对连接状态", nil, func() { a.connectAgents("review", []string{row.ID}) }).Disabled(s.Busy || s.Loading)
 				}
 				switch {
-				case pending != nil:
-					kitui.SmallButton(c, tok, "核对连接", nil, func() { a.reviewConnectionOperation(*pending) }).Label("核对连接：" + name).Disabled(s.Busy || s.Loading)
 				case unknownReview || (review && !traeIDERepair):
 					kitui.SmallButton(c, tok, "核对连接", nil, func() { a.connectAgents("review", []string{row.ID}) }).Label("核对连接：" + name).Disabled(s.Busy || s.Loading)
 				case traeIDERepair && !repairPreviewOpen:
@@ -259,7 +226,7 @@ func (a *Controller) agentConnectionRow(c *ui.Context, row AgentConnection) {
 				case repair:
 				case allowed && !previewOpen:
 					label := ternary(row.Status == "prepared", "确认连接", "连接")
-					kitui.SmallPrimaryButton(c, tok, label, func() { a.preloadConnectionPreviews([]string{row.ID}) }).Label(label + " " + name).Disabled(s.Busy || s.Loading)
+					kitui.SmallPrimaryButton(c, tok, label, func() { a.previewConnection(row.ID) }).Label(label + " " + name).Disabled(s.Busy || s.Loading)
 				}
 			},
 		})
@@ -277,19 +244,18 @@ func (a *Controller) agentConnectionRow(c *ui.Context, row AgentConnection) {
 		if notice := connectionReviewNotice(name, row); notice != "" {
 			insetMeta(c, tok, notice, ui.Color{}, 1.5)
 		}
-		if repair && pending == nil && !unknownReview {
+		if repair && !unknownReview {
 			if traeIDERepair && repairPreviewOpen {
 				a.traeHooksRepairDetails(c, row.ID, repairPreview, review)
 			} else if summary := hookRepairNotice(row); summary != "" {
 				insetMeta(c, tok, summary, tok.Warning, 1.5)
 			}
 		}
-		if previewOpen && pending == nil && !repair && allowed {
+		if previewOpen && !repair && allowed {
 			a.connectionPreviewDetails(c, row, preview)
 		}
-		ambiguityAction := pending != nil && a.pendingConnectionReconcileDetails(c, *pending, row.Kind)
-		if !ambiguityAction && (repair || review || row.ErrorCode != "" || s.ItemMessages[row.ID] != "" || row.Status == "check_failed" ||
-			(row.Capture != nil && row.Capture.State == "check_failed") || row.LastHookError != nil && !captureVerifiedHealthy(row)) {
+		if repair || review || row.ErrorCode != "" || s.ItemMessages[row.ID] != "" || row.Status == "check_failed" ||
+			(row.Capture != nil && row.Capture.State == "check_failed") || row.LastHookError != nil && !captureVerifiedHealthy(row) {
 			ui.Row(c).Padding(0, sp4, sp2, sp4+36).Children(func() { copyConnectionTroubleshooting(tok, c, row.Kind) })
 		}
 		if row.Profile != "" || row.EnvironmentIssue != "" || len(row.Environments) > 0 {
@@ -306,32 +272,6 @@ func (a *Controller) agentConnectionRow(c *ui.Context, row AgentConnection) {
 
 func copyConnectionTroubleshooting(tok *kitui.Tokens, c *ui.Context, kind string) {
 	kitui.TextButton(c, tok, "复制排障指令交给 Agent", func() { c.WriteClipboard(agentTakeoverConnectionTroubleshootPrompt(kind)) })
-}
-
-func (a *Controller) pendingConnectionReconcileDetails(c *ui.Context, pending generationUIOperation, kind string) bool {
-	tok, s := a.tokens(), &a.integrations
-	preview, present := s.PendingReconcile[pending.Operation]
-	if !present {
-		return false
-	}
-	safe := canSafelyUnlockPreview(preview)
-	reviewHost := (preview.Recorded && (preview.Status == "unknown" || preview.Phase == "post_mutation")) ||
-		slices.ContainsFunc(s.Connections.Connections, func(r AgentConnection) bool { return r.ID == pending.Profile && connectionNeedsReview(r) })
-	insetCard(c, tok, "reconcile-"+pending.Operation, sp2, func() {
-		if safe {
-			kitui.Text(c, tok, "服务端已确认未写入宿主文件。", kitui.RoleMeta)
-			kitui.SmallPrimaryButton(c, tok, "安全解锁", func() { a.reconcilePendingConnectionOperation(pending) }).AlignSelf(ui.Start).Disabled(s.Busy || s.Loading)
-			return
-		}
-		kitui.Text(c, tok, "该待核对操作存在写入风险，需人工核对", kitui.RoleMeta).TextColor(tok.Warning)
-		ui.Row(c).Gap(sp2).AlignItems(ui.Center).Children(func() {
-			if reviewHost {
-				kitui.SmallButton(c, tok, "核对连接状态", nil, func() { a.reviewHostStateForPendingOperation(pending) }).Disabled(s.Busy || s.Loading)
-			}
-			copyConnectionTroubleshooting(tok, c, kind)
-		})
-	})
-	return !safe
 }
 
 func (a *Controller) traeHooksRepairDetails(c *ui.Context, id string, preview controlplane.TraeHooksRepairResult, review bool) {
@@ -424,12 +364,10 @@ func (a *Controller) connectionPreviewDetails(c *ui.Context, row AgentConnection
 		}
 		if !prepared && (sha == "" || preview.Kind == "opencode") {
 			label = "准备连接"
-		} else if !prepared && slices.Contains(s.PinnedAgentKinds, row.Kind) && preview.OK && !preview.NeedsHookRepair {
-			label = "一键确认接入"
 		}
 		ui.Row(c).Gap(sp2).AlignItems(ui.Center).Children(func() {
 			kitui.SmallPrimaryButton(c, tok, label, func() { a.confirmPrepareAndActivateConnection(row.ID, sha) }).
-				Disabled(s.Busy || s.Loading || !previewEligibleForConfirm(preview) || !preview.OK || preview.NeedsHookRepair || (prepared && sha == ""))
+				Disabled(s.Busy || s.Loading || !preview.OK || preview.NeedsHookRepair || (prepared && sha == ""))
 			kitui.TextButton(c, tok, "取消", func() { delete(s.ConnectionPreviews, row.ID) })
 		})
 	})
@@ -493,7 +431,7 @@ func (a *Controller) captureConnectionAction(c *ui.Context, row AgentConnection)
 		label := ternary(s.CaptureHelpCollapsed[row.ID], "查看步骤", "收起步骤")
 		kitui.SmallButton(c, tok, label, nil, func() { toggleMap(&s.CaptureHelpCollapsed, row.ID) }).Label(label + "：" + connectionName(row.Kind))
 	}
-	if row.Capture != nil && row.Capture.State == "deferred" && s.pendingConnection(row.ID) == nil {
+	if row.Capture != nil && row.Capture.State == "deferred" {
 		a.capturePermissionButton(c, row, "开启")
 	}
 }
@@ -507,7 +445,7 @@ func (a *Controller) capturePermissionButton(c *ui.Context, row AgentConnection,
 func (a *Controller) captureConnectionDetails(c *ui.Context, row AgentConnection) {
 	tok, s := a.tokens(), &a.integrations
 	reviewed, consentOpen := s.CaptureReview[row.ID]
-	canConsent := s.pendingConnection(row.ID) == nil && connectionActionAllowed(row, "allow_capture")
+	canConsent := connectionActionAllowed(row, "allow_capture")
 	if consentOpen && canConsent {
 		insetCard(c, tok, "capture-consent-"+row.ID, 12, func() {
 			kitui.Text(c, tok, "允许 Codex 自动采集已授权项目中的会话到 Memlane。", kitui.RoleBody).FontSize(12)

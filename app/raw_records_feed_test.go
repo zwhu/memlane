@@ -74,7 +74,6 @@ func TestRawRecordsScrollAppendsStableSnapshotAndRefreshes(t *testing.T) {
 	a.access.Next = time.Now().Add(time.Hour)
 	s := a.state()
 	t.Cleanup(func() {
-		a.cancelTitles(s)
 		if s.cancel != nil {
 			s.cancel()
 		}
@@ -716,7 +715,7 @@ func TestScalingP1RawRecordsCursorV2AndSubagentChildrenPagination(t *testing.T) 
 	s := a.state()
 	drainReading(t, updates, func() bool { return s.Loaded && !s.Loading && !s.Reading })
 
-	requiref(t, !(!s.RawV2Mode || len(s.Items) != 30 || len(s.Items[0].Subagents) != 5 || !s.Items[0].SubagentsHasMore), "unexpected raw records v2 page 1: mode=%v len=%d sub=%d hasMore=%v", s.RawV2Mode, len(s.Items), len(s.Items[0].Subagents), s.Items[0].SubagentsHasMore)
+	requiref(t, !(len(s.Items) != 30 || len(s.Items[0].Subagents) != 5 || !s.Items[0].SubagentsHasMore), "unexpected raw records v2 page 1: len=%d sub=%d hasMore=%v", len(s.Items), len(s.Items[0].Subagents), s.Items[0].SubagentsHasMore)
 	// Load more subagent children via /children.
 	a.loadMoreSubagents(s, *s.Selected)
 	drainReading(t, updates, func() bool { return s.Selected != nil && !s.Selected.SubagentsLoading })

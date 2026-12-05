@@ -13,6 +13,16 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
+func generationUpdate(t *testing.T, updates <-chan func()) {
+	t.Helper()
+	select {
+	case fn := <-updates:
+		fn()
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for generation update")
+	}
+}
+
 func TestFirstGenerationSetupReadsOnlyConfigurationAndReusesProviderEditor(t *testing.T) {
 	root := t.TempDir()
 	token := filepath.Join(root, "manager")
@@ -120,17 +130,7 @@ func TestGenerationUnknownSaveClearsInputAndDoesNotRepeatMutation(t *testing.T) 
 	case <-time.After(5 * time.Second):
 		t.Fatal("save did not return")
 	}
-	require(t, a.integrations.SaveOperation != "", "unknown save lost original operation")
-	a.saveGeneration()
-	require(t, mutations.Load() == 1, "unknown write repeated")
-	a.reviewGenerationSave()
-	select {
-	case fn := <-updates:
-		fn()
-	case <-time.After(5 * time.Second):
-		t.Fatal("review did not return")
-	}
-	require(t, !(mutations.Load() != 1 || a.integrations.SaveOperation == ""), "absent receipt was treated as safe to resubmit")
+	require(t, mutations.Load() == 1 && a.integrations.Error != "", "failed save did not report error")
 }
 
 func TestIntegrationSettingsUseSeparatePagesAndMaskProviderKey(t *testing.T) {
@@ -254,102 +254,6 @@ func TestAgentRefreshUsesForceAndKeepsLayoutStableWhileSpinning(t *testing.T) {
 	require(t, tt.HasText("自动采集正常"), "forced refresh did not update capture status")
 }
 
-func TestIntegrationRecoveryActionsRemainVisibleWithoutAnOpenEditor(t *testing.T) {
-	a := settingsFixture()
-	a.page = "设置"
-	a.access.SettingsSection = "记忆提炼"
-	a.integrations = IntegrationState{Loaded: true, GenerationLoaded: true, PendingOperations: []generationUIOperation{
-		{Operation: "ui-unconfirmed", Kind: "save", Profile: "saved-before-exit"},
-	}}
-	tt := ui.NewTester(a.View, 1200, 820)
-	assertHasText(t, tt, "待核对操作", "保存配置 · saved-before-exit", "核对原操作")
-	require(t, !(a.integrations.SaveOperation != "" || a.integrations.APIKey != ""), "reading recovery submitted or populated credentials")
-}
-
-func TestConnectionUnknownMutationSurvivesReopenAndDoesNotResubmit(t *testing.T) {
-	for _, action := range []string{"prepare", "activate"} {
-		t.Run(action, func(t *testing.T) {
-			root := t.TempDir()
-			token := filepath.Join(root, "manager.token")
-			requireNoErr(t, os.WriteFile(token, []byte(strings.Repeat("x", 40)), 0600))
-			var mutations atomic.Int32
-			var receiptReady atomic.Bool
-			transport := queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
-				if r.Method == "POST" {
-					if strings.HasPrefix(r.URL.Path, "/api/connections/operations/") && strings.HasSuffix(r.URL.Path, "/reconcile") {
-						var payload map[string]any
-						if err := json.NewDecoder(r.Body).Decode(&payload); err != nil || payload["dry_run"] != true {
-							t.Errorf("receipt review sent a mutating reconcile request: %v, %v", payload, err)
-						}
-						w.Write([]byte(`{"recorded":false,"status":"unrecorded","reconcilable":false}`))
-						return
-					}
-					mutations.Add(1)
-					pending, err := newTestHost(Config{ProjectControl: &ProjectControlConfig{ManagementTokenFile: token}}, nil).loadGenerationOperations()
-					var payload map[string]any
-					json.NewDecoder(r.Body).Decode(&payload)
-					check(t, !(err != nil || len(pending) != 1 || pending[0].Kind != "connection_"+action || pending[0].Operation != payload["operation_id"]), "installation preceded durable original operation", pending, err)
-					w.WriteHeader(503)
-					w.Write([]byte(`{"error":"unconfirmed"}`))
-					return
-				}
-				if strings.HasPrefix(r.URL.Path, "/api/connections/operations/") {
-					if receiptReady.Load() {
-						json.NewEncoder(w).Encode(map[string]any{
-							"recorded": true, "status": "complete", "operation_id": filepath.Base(r.URL.Path), "instance_id": "pi-test", "action": action,
-							"result": map[string]any{"connection": AgentConnection{ID: "pi-test", Status: "prepared"}},
-						})
-					} else {
-						w.Write([]byte(`{"recorded":false}`))
-					}
-					return
-				}
-				status := "not_connected"
-				if action == "activate" {
-					status = "prepared"
-				}
-				writeJSON(w, ConnectionsDirectory{Revision: 1, Connections: []AgentConnection{{ID: "pi-test", Kind: "pi", Detected: true, Status: status, Preview: &CodexConnectionPreview{ProposedSHA: "reviewed"}}}})
-			})
-			config := Config{ProjectControl: &ProjectControlConfig{URL: coldStartTestURL, ManagementTokenFile: token}}
-			a, updates := newAsyncTestHost(config, nil, transport)
-			a.connectAgents(action, []string{"pi-test"})
-			deadline := time.After(5 * time.Second)
-			for a.integrations.Busy {
-				select {
-				case fn := <-updates:
-					fn()
-				case <-deadline:
-					t.Fatal("connection did not finish")
-				}
-			}
-			reopened := newTestHost(config, nil)
-			reopened.client.HTTP = a.client.HTTP
-			pending, err := reopened.loadGenerationOperations()
-			requiref(t, !(err != nil || len(pending) != 1), "unknown connection operation lost on reopen: %v %v", pending, err)
-			reopened.integrations.PendingOperations = pending
-			reopened.dispatch = a.dispatch
-			reopened.connectAgents(action, []string{"pi-test"})
-			require(t, !(reopened.integrations.Busy || mutations.Load() != 1), "unknown connection mutation resubmitted")
-			for _, ready := range []bool{false, true} {
-				receiptReady.Store(ready)
-				reopened.reviewConnectionOperation(pending[0])
-				deadline = time.After(5 * time.Second)
-				for reopened.integrations.Busy {
-					select {
-					case fn := <-updates:
-						fn()
-					case <-deadline:
-						t.Fatal("receipt review did not finish")
-					}
-				}
-				remaining, err := reopened.loadGenerationOperations()
-				requiref(t, !(err != nil || (len(remaining) == 0) != ready), "incorrect review outcome: %v %v", remaining, err)
-				require(t, mutations.Load() == 1, "receipt review repeated installation")
-			}
-		})
-	}
-}
-
 func TestConnectionBatchCancellationPreservesFirstSuccessAndSkipsRemaining(t *testing.T) {
 	root := t.TempDir()
 	token := filepath.Join(root, "manager.token")
@@ -417,9 +321,6 @@ func TestConnectionBatchCancellationPreservesFirstSuccessAndSkipsRemaining(t *te
 		}
 	}
 	require(t, !(mutations.Load() != 1 || len(a.integrations.Connections.Connections) != 2 || a.integrations.Connections.Connections[0].Status != "prepared"), "cancellation lost successful item or started remaining item")
-	if pending, err := a.loadGenerationOperations(); err != nil || len(pending) != 0 {
-		t.Fatalf("successful original receipt not cleared: %v %v", pending, err)
-	}
 }
 
 func TestConnectionBatchRechecksEligibilityFromServerBeforeMutation(t *testing.T) {
@@ -616,9 +517,9 @@ func TestGenerationAgentApplyClearedOnErrorAndNavigation(t *testing.T) {
 	a.integrations.APIKey = "synthetic-key"
 	a.saveGeneration()
 	generationUpdate(t, updates)
-	if nextRequests.Load() != 0 || handoffRequests.Load() != 0 || a.integrations.HandoffOpen {
-		t.Fatalf("saving provider after failed agent apply triggered switch: next=%d handoff=%d open=%v",
-			nextRequests.Load(), handoffRequests.Load(), a.integrations.HandoffOpen)
+	if nextRequests.Load() != 0 || handoffRequests.Load() != 0 {
+		t.Fatalf("saving provider after failed agent apply triggered switch: next=%d handoff=%d",
+			nextRequests.Load(), handoffRequests.Load())
 	}
 }
 
@@ -637,7 +538,7 @@ func TestGenerationSaveConflictRetainsRevisionGuidanceAndClearsKey(t *testing.T)
 	a.dispatch = func(fn func()) { updates <- fn }
 	a.saveGeneration()
 	drainReading(t, updates, func() bool { return !s.Busy })
-	if s.SaveOperation != "" || s.APIKey != "" ||
+	if s.APIKey != "" ||
 		!strings.Contains(s.Error, "设置已被其他窗口或命令行更新，请刷新后再试（revision_conflict）") ||
 		!strings.Contains(s.Error, "新密钥需要重新填写") {
 		t.Fatalf("revision conflict lost its guidance or key handling: %q", s.Error)

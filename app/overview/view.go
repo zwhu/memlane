@@ -53,11 +53,8 @@ func (a *ControllerOf[T]) RenderHome(c *ui.Context) {
 						title := "最近记忆"
 						if v.Day != "" {
 							dayCount := len(a.KnowledgeRows(now))
-							if v.V2Mode {
-								dayCount = v.DayTotal
-								if dayCount == 0 && v.V2DayBuckets[v.Day] > 0 {
-									dayCount = v.V2DayBuckets[v.Day]
-								}
+							if dayCount == 0 && v.V2DayBuckets[v.Day] > 0 {
+								dayCount = v.V2DayBuckets[v.Day]
 							}
 							title = fmt.Sprintf("%s · %d 条记忆", v.Day, dayCount)
 						}
@@ -71,19 +68,10 @@ func (a *ControllerOf[T]) RenderHome(c *ui.Context) {
 					if v.Loaded && v.Day != "" {
 						displayed := len(a.DisplayedRows(now))
 						total := len(a.KnowledgeRows(now))
-						if v.V2Mode {
-							total = max(v.DayTotal, displayed)
-						}
 						ui.Row(c).AlignItems(ui.Center).Gap(sp2).Padding(sp2, 0, sp3, 0).Shrink(0).Children(func() {
 							kitui.Text(c, tok, fmt.Sprintf("已显示 %d 条，共 %d 条", displayed, total), homeReadableMeta)
 							ui.Spacer(c)
-							if v.V2Mode {
-								if v.DayHasMore && !v.DayLoading {
-									kitui.TextButton(c, tok, "加载更多", func() { a.LoadDay(v.Day, true) })
-								} else if v.DayLoading {
-									kitui.Text(c, tok, "正在加载…", homeMeta)
-								}
-							} else if total > 20 && !v.ShowAllForDay {
+							if total > 20 && !v.ShowAllForDay {
 								kitui.TextButton(c, tok, "显示全部", func() { v.ShowAllForDay = true })
 							}
 						})
@@ -168,9 +156,6 @@ func (a *ControllerOf[T]) knowledgeRow(c *ui.Context, now time.Time, item T, idx
 		}
 		ui.Icon(c, kitui.IconChev).FontSize(13).TextColor(row.AnimateColor("chev-col", chevColor, kitui.Fast)).Shrink(0)
 	}).OnClick(func() { a.openItem(item) })
-	if i.ReadingState == "failed" || i.ReadingState == "unavailable" {
-		kitui.TextButton(c, tok, "标题读取失败 · 重试", func() { a.retryTitle(item) })
-	}
 	return hovered
 }
 
@@ -178,31 +163,6 @@ func (a *ControllerOf[T]) RenderKnowledge(c *ui.Context, now time.Time) {
 	tok := a.tokens()
 	v := a.State
 	rows := a.DisplayedRows(now)
-	if !v.V2Mode {
-		if a.PrepareTitles != nil {
-			a.PrepareTitles(rows)
-		}
-	}
-	if v.V2Mode && v.Day != "" && len(rows) > 0 {
-		if v.DayHasMore && !v.DayLoading && v.DayError == "" && v.KnowledgeScroll.MaxY > 0 && v.KnowledgeScroll.Y >= v.KnowledgeScroll.MaxY-160 {
-			a.LoadDay(v.Day, true)
-		}
-		ui.Column(c.Key("overview-knowledge-v2-day")).Grow(1).MinHeight(0).FillWidth().Background(tok.Bg).Children(func() {
-			if v.DayError != "" {
-				ui.Row(c).Gap(sp2).AlignItems(ui.Center).Padding(sp2, sp2).Shrink(0).Children(func() {
-					kitui.Text(c, tok, "读取失败 · "+v.DayError, homeMeta).MaxLines(2)
-					kitui.TextButton(c, tok, "重试", func() { a.LoadDay(v.Day, false) })
-				})
-			}
-			v.DayList.Key = func(n int) any { return a.Describe(rows[n]).Key() }
-			v.DayList.KeepOffset = true
-			v.DayList.Label = func(n int) string { return a.Describe(rows[n]).Title }
-			ui.List(c.Key("overview-day-list-"+v.Day), &v.DayList, len(rows), func(n int) {
-				a.knowledgeRow(c, now, rows[n], n, false)
-			}).Label("当日记忆列表").Grow(1).MinHeight(0).FillWidth().TrackScroll(&v.KnowledgeScroll).Padding(0, 0, sp4, 0)
-		})
-		return
-	}
 	ui.Scroll(c.Key("overview-knowledge")).Label("最近记忆内容").Grow(1).MinHeight(0).FillWidth().TrackScroll(&v.KnowledgeScroll).BorderWidth(0).Radius(0).Background(tok.Bg).Padding(0, 0, sp4, 0).DrawOver(func(p *ui.Painter, r ui.Rect) {
 		bg := tok.Bg
 		if v.KnowledgeScroll.MaxY-v.KnowledgeScroll.Y > 1 {
@@ -212,15 +172,9 @@ func (a *ControllerOf[T]) RenderKnowledge(c *ui.Context, now time.Time) {
 			p.FillGradient(ui.Rect{X: r.X, Y: r.Y, W: r.W - 6, H: 16}, ui.LinearGradient{From: bg, To: bg.Alpha(0), Angle: 180}, 0)
 		}
 	}).Children(func() {
-		if ((!v.Loaded && v.Loading) || (v.V2Mode && v.Day != "" && v.DayLoading)) && len(rows) == 0 {
+		if !v.Loaded && v.Loading && len(rows) == 0 {
 			loadingRows(c, tok, "正在读取记忆", false)
 			return
-		}
-		if v.V2Mode && v.Day != "" && v.DayError != "" {
-			ui.Row(c).Gap(sp2).AlignItems(ui.Center).Padding(sp2, sp2).Children(func() {
-				kitui.Text(c, tok, "读取失败 · "+v.DayError, homeMeta).MaxLines(2)
-				kitui.TextButton(c, tok, "重试", func() { a.LoadDay(v.Day, false) })
-			})
 		}
 		prevHovered := false
 		for index, item := range rows {
@@ -250,12 +204,6 @@ func (a *ControllerOf[T]) openItem(item T) {
 			Kind: i.Kind, SourceDocument: i.SourceDocument, Title: i.Title, Date: i.Date, Preview: i.Preview}); err != nil {
 			a.State.Error = a.message(err)
 		}
-	}
-}
-
-func (a *ControllerOf[T]) retryTitle(item T) {
-	if a.RetryTitle != nil {
-		a.RetryTitle(item)
 	}
 }
 

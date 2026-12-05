@@ -1,7 +1,6 @@
 package app
 
 import (
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,7 +9,6 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
-	"github.com/zwhu/memlane/app/reading"
 )
 
 func TestProjectDetailDeleteDialogFailureAndSuccessSync(t *testing.T) {
@@ -48,14 +46,10 @@ func TestProjectDetailDeleteDialogFailureAndSuccessSync(t *testing.T) {
 	}
 	s.Items[0].Date = day
 	s.Selected.Date = day
-	s.Knowledge.Catalog = []Item{s.Items[0]}
 	a.recent = []Item{s.Items[0], {ID: "other-doc", Dataset: "other", Kind: "知识"}}
-	a.overviewState.V2Mode = true
 	a.overviewState.V2TotalKnowledge = 10
 	a.overviewState.V2DayBuckets = map[string]int{day: 2}
 	a.overviewState.Snapshot.Knowledge = []Item{s.Items[0]}
-	a.overviewState.DayItems = []Item{s.Items[0]}
-	a.overviewState.DayTotal = 1
 
 	tt := ui.NewTester(a.View, 1200, 820)
 	require(t, !(tt.HasText("原生记忆引擎提供 · 只读") || tt.HasText("原生记忆引擎提供")), "project knowledge detail footer must not display retired engine attribution")
@@ -78,8 +72,8 @@ func TestProjectDetailDeleteDialogFailureAndSuccessSync(t *testing.T) {
 	clickProjectUI(t, tt, "确认删除记忆")
 	drainReading(t, updates, func() bool { return !a.projectUI.DeleteBusy && a.projectUI.DeleteTarget == nil })
 	requiref(t, deleteCalls.Load() == 2, "expected 2 delete calls, got %d", deleteCalls.Load())
-	requiref(t, !(s.Selected != nil || len(s.Items) != 0 || len(s.Knowledge.Catalog) != 0), "deleted item remained in project pane: selected=%v items=%d catalog=%d", s.Selected, len(s.Items), len(s.Knowledge.Catalog))
-	requiref(t, !(a.overviewState.V2TotalKnowledge != 9 || a.overviewState.V2DayBuckets[day] != 1 || a.overviewState.DayTotal != 0 || len(a.overviewState.DayItems) != 0), "overview state not synced after delete: total=%d buckets=%v dayTotal=%d", a.overviewState.V2TotalKnowledge, a.overviewState.V2DayBuckets, a.overviewState.DayTotal)
+	requiref(t, !(s.Selected != nil || len(s.Items) != 0), "deleted item remained in project pane: selected=%v items=%d", s.Selected, len(s.Items))
+	requiref(t, !(a.overviewState.V2TotalKnowledge != 9 || a.overviewState.V2DayBuckets[day] != 1), "overview state not synced after delete: total=%d buckets=%v", a.overviewState.V2TotalKnowledge, a.overviewState.V2DayBuckets)
 	requiref(t, !(len(a.recent) != 1 || a.recent[0].ID != "other-doc"), "recent list not synced after delete: %+v", a.recent)
 	requiref(t, a.authEpoch > authBefore, "authEpoch did not advance: before=%d after=%d", authBefore, a.authEpoch)
 }
@@ -113,20 +107,17 @@ func TestCommonDeleteSyncsOverviewHeatmapAndAuthEpoch(t *testing.T) {
 	s := a.state()
 	s.Items = []Item{item}
 	s.Selected = &item
-	a.overviewState.V2Mode = true
 	a.overviewState.V2TotalKnowledge = 5
 	a.overviewState.V2DayBuckets = map[string]int{"2026-11-20": 1}
-	a.overviewState.DayItems = []Item{item}
-	a.overviewState.DayTotal = 1
 
 	authBefore := a.authEpoch
 	a.deleteCommonKnowledge(commonDoc)
 	drainReading(t, updates, func() bool { return !a.commonEdit.Busy })
 
 	requiref(t, deletedPath == "/api/common/cm-1", "expected gateway DELETE /api/common/cm-1, got %q", deletedPath)
-	if a.overviewState.V2TotalKnowledge != 4 || len(a.overviewState.V2DayBuckets) != 0 || a.overviewState.DayTotal != 0 {
-		t.Fatalf("overview stats not synced after common delete: total=%d buckets=%v dayTotal=%d",
-			a.overviewState.V2TotalKnowledge, a.overviewState.V2DayBuckets, a.overviewState.DayTotal)
+	if a.overviewState.V2TotalKnowledge != 4 || len(a.overviewState.V2DayBuckets) != 0 {
+		t.Fatalf("overview stats not synced after common delete: total=%d buckets=%v",
+			a.overviewState.V2TotalKnowledge, a.overviewState.V2DayBuckets)
 	}
 	requiref(t, a.authEpoch > authBefore, "authEpoch did not advance on common delete: before=%d after=%d", authBefore, a.authEpoch)
 }
@@ -140,19 +131,15 @@ func TestReadingInvalidationClosesAllThreeLeaks(t *testing.T) {
 		Open:            true,
 		Target:          Project{Dataset: "ds-1"},
 		Draft:           CommonDraft{Title: "New Draft", Body: "Draft Body", Category: "preference"},
-		Delete:          &Document{ID: "d1", Dataset: "ds-1"},
-		DeleteTarget:    Project{Dataset: "ds-1"},
-		DeleteSubmitted: false,
+		Delete:       &Document{ID: "d1", Dataset: "ds-1"},
+		DeleteTarget: Project{Dataset: "ds-1"},
 	}
 
-	// Leak 2: overview single-dataset invalidation clears V2DayBuckets, V2TotalKnowledge, DayTotal, Snapshot.Raw
-	a.overviewState.V2Mode = true
+	// Leak 2: overview single-dataset invalidation clears V2DayBuckets, V2TotalKnowledge, Snapshot.Raw
 	a.overviewState.V2TotalKnowledge = 12
 	a.overviewState.V2DayBuckets = map[string]int{"2026-11-20": 4}
 	a.overviewState.Snapshot.Raw = 33
 	a.overviewState.RawLoaded = true
-	a.overviewState.DayItems = []Item{{ID: "k1", Dataset: "ds-1", Kind: "知识"}, {ID: "k2", Dataset: "ds-2", Kind: "知识"}}
-	a.overviewState.DayTotal = 2
 
 	// Leak 3: userProfiles metadata/drafts/in-flight cancel AND readingController.recent single-dataset filter
 	var profileRefreshCanceled, profileReadCanceled bool
@@ -195,9 +182,9 @@ func TestReadingInvalidationClosesAllThreeLeaks(t *testing.T) {
 	}
 	// Assert Leak 2 closed (including P2: Loaded=false so other projects don't show fake "0 memories")
 	if a.overviewState.V2DayBuckets != nil || a.overviewState.V2TotalKnowledge != 0 ||
-		a.overviewState.Snapshot.Raw != 0 || a.overviewState.RawLoaded || a.overviewState.Loaded || a.overviewState.DayTotal != 1 {
-		t.Fatalf("leak 2 not closed: buckets=%v total=%d raw=%d rawLoaded=%v loaded=%v dayTotal=%d",
-			a.overviewState.V2DayBuckets, a.overviewState.V2TotalKnowledge, a.overviewState.Snapshot.Raw, a.overviewState.RawLoaded, a.overviewState.Loaded, a.overviewState.DayTotal)
+		a.overviewState.Snapshot.Raw != 0 || a.overviewState.RawLoaded || a.overviewState.Loaded {
+		t.Fatalf("leak 2 not closed: buckets=%v total=%d raw=%d rawLoaded=%v loaded=%v",
+			a.overviewState.V2DayBuckets, a.overviewState.V2TotalKnowledge, a.overviewState.Snapshot.Raw, a.overviewState.RawLoaded, a.overviewState.Loaded)
 	}
 	// Assert Leak 3 closed
 	if !profileRefreshCanceled || !profileReadCanceled || a.userProfiles.Loading || a.userProfiles.Reading ||
@@ -300,14 +287,6 @@ func TestCredentialRotationAbortsConfirmAndDeletesWithoutPanic(t *testing.T) {
 	a.Update = func(func()) {}
 	a.syncReadingIdentity()
 
-	// Case 1: confirmCommonDeletion after rotation must not panic and must not send requests.
-	a.commonEdit.DeleteSubmitted = true
-	a.commonEdit.Delete = &commonDoc
-	a.commonEdit.DeleteTarget = Project{Dataset: "common-ds"}
-	a.Client.Config.ProjectControl.URL = "http://127.0.0.1:19991" // rotate endpoint/identity
-	a.confirmCommonDeletion()
-	requiref(t, !(a.commonEdit.Busy || a.commonEdit.Delete != nil || requests.Load() != 0), "R2-02: confirmCommonDeletion did not abort safely on rotation: busy=%v del=%v reqs=%d", a.commonEdit.Busy, a.commonEdit.Delete, requests.Load())
-
 	// Case 2: deleteCommonKnowledge after rotation must not send DELETE.
 	a.page = "通用知识"
 	a.Client.Config.ProjectControl.URL = "http://127.0.0.1:19992"
@@ -352,7 +331,6 @@ func TestCommonDeleteAuthEpochFenceAndReconcileNoDoubleDecrement(t *testing.T) {
 	updates := make(chan func(), 16)
 	a.Update = func(fn func()) { updates <- fn }
 	a.page = "通用知识"
-	a.overviewState.V2Mode = true
 	a.overviewState.V2TotalKnowledge = 5
 
 	a.deleteCommonKnowledge(commonDoc)
@@ -367,42 +345,4 @@ func TestCommonDeleteAuthEpochFenceAndReconcileNoDoubleDecrement(t *testing.T) {
 	// R1-09: reconciliation path (allowOptimisticStats=false) must not decrement V2TotalKnowledge.
 	a.applyKnowledgeDocumentDeleted(Item{ID: commonDoc.ID, Dataset: commonDoc.Dataset, Kind: "知识", Date: "2026-11-20"}, false)
 	requiref(t, a.overviewState.V2TotalKnowledge == 5, "R1-09: reconciliation double-decremented overview total to %d", a.overviewState.V2TotalKnowledge)
-}
-
-func TestSubmittedCommonDraftVerifiesBySHA256AfterWithdrawal(t *testing.T) {
-	// R1-07: After withdrawal clears Draft plaintext, confirmGatewayCommon verifies via ExpectedSHA256.
-	draft := CommonDraft{Title: "Saved Title", Body: "Saved Body", Category: "preference"}
-	formatted, err := draft.FormatDocument()
-	requireNoErr(t, err)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/common/doc-sha" {
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"dataset_id":      "common-ds",
-				"doc_id":          "doc-sha",
-				"document_id":     "doc-sha",
-				"content":         formatted,
-				"pipeline_status": "completed",
-			})
-			return
-		}
-		w.WriteHeader(http.StatusNotFound)
-	}))
-	defer server.Close()
-
-	client := Client{Config: Config{ProjectControl: readingControlConfig(t, server.URL)}}
-	receipt := CommonWriteReceipt{
-		Gateway:          true,
-		DatasetID:        "common-ds",
-		DataID:           "doc-sha",
-		ExpectedSHA256:   sha256SumTrimmed(formatted),
-		HasExpectedSHA:   true,
-		ExpectedCategory: "preference",
-	}
-	// Pass an empty Draft (as after withdrawCommonEditor).
-	doc, msg, err := confirmGatewayCommon(t.Context(), client, Project{Dataset: "common-ds"}, receipt, CommonDraft{})
-	requiref(t, !(err != nil || doc.ID != "doc-sha" || !strings.Contains(msg, "已核对")), "R1-07: expected SHA-256 verification to succeed after draft withdrawal: doc=%+v msg=%q err=%v", doc, msg, err)
-}
-
-func sha256SumTrimmed(s string) [32]byte {
-	return reading.BaselineSHA256(strings.TrimSuffix(s, "\n"))
 }

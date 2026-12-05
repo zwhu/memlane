@@ -39,7 +39,7 @@ func (a *App) initGraph(dir string) {
 		IsWindowHidden:      func() bool { return a.windowHidden || a.windowInactive },
 		HasControl:          func() bool { return a.Config.ProjectControl != nil },
 		ToolGraphSupported:  a.toolGraphSupported,
-		CodeSearchSupported: a.codeSearchSupported,
+		CodeSearchSupported: func() bool { return false },
 		OnOpenSettings:      a.openSettingsFromDeferredBanner,
 		OnPreviewToolGraph:  a.previewToolGraph,
 		OnOpenNodeSource:    a.graphSource,
@@ -134,27 +134,7 @@ type graphPendingState struct {
 }
 
 func (a *App) toolGraphSupported() bool {
-	if client, ok := a.accessClient(); ok {
-		if caps, ok := settings.ProjectControlClient(client).CachedCapabilities(); ok && caps.EngineReady {
-			if caps.ToolGraphSupported() {
-				if a.graphPending.Preview != nil && !a.graphPending.Preview.IsSupported() {
-					a.graphPending.Preview = nil
-				}
-				return true
-			}
-			return false
-		}
-	}
 	return a.graphPending.Preview == nil || a.graphPending.Preview.IsSupported()
-}
-
-func (a *App) codeSearchSupported() bool {
-	if client, ok := a.accessClient(); ok {
-		if caps, ok := settings.ProjectControlClient(client).CachedCapabilities(); ok {
-			return caps.CodeSearchSupported()
-		}
-	}
-	return true
 }
 
 func (a *App) loadGraphPending(p Project) {

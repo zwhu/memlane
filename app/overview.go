@@ -31,7 +31,6 @@ var (
 	describeFailureClass  = appoverview.DescribeFailureClass
 	eventFailureReason    = appoverview.EventFailureReason
 	formatDurationZH      = appoverview.FormatDurationZH
-	failureLogCandidate   = appoverview.FailureLogCandidate
 	formatLocalWindow     = appoverview.FormatLocalWindow
 	middleProjectName     = appoverview.MiddleProjectName
 	knowledgePreview      = appoverview.KnowledgePreview
@@ -281,7 +280,6 @@ func (a *App) locateOverviewItem(s *pane, item Item) {
 	if !ok || p.Dataset != item.Dataset {
 		return
 	}
-	a.cancelTitles(s)
 	if s.cancel != nil {
 		s.cancel()
 	}
@@ -304,11 +302,7 @@ func (a *App) locateOverviewItem(s *pane, item Item) {
 	}
 	s.Loading, s.Locating, s.Reading, s.Error = true, true, false, ""
 	if s.Selected == nil || s.Selected.Key() != item.Key() {
-		if cached, ok := a.titles.cachedItem(a.Client, item, a.readingGeneration(s)); ok {
-			s.Selected = &cached
-		} else {
-			s.Selected = nil
-		}
+		s.Selected = nil
 	}
 	category, recallStartedAt := a.commonCategoryFilter(), a.overviewState.V2RecallStartedAt
 	control, hasControl := a.accessClient()
@@ -389,14 +383,14 @@ func (a *App) locateOverviewItem(s *pane, item Item) {
 			}
 			s.Error, s.Offset, s.HomeOffset, s.Items, s.More, s.Loaded = "", 0, 0, rows, more, true
 			if common {
-				s.CommonV2Mode, s.CommonNav, s.CommonCursors, s.CommonPageIndex = true, []api.KnowledgePageOptions{{AnchorDocID: found.ID}}, []string{""}, 0
+				s.CommonNav, s.CommonCursors, s.CommonPageIndex = []api.KnowledgePageOptions{{AnchorDocID: found.ID}}, []string{""}, 0
 				s.CommonNextCursor, s.CommonPrevCursor, s.CommonHasPrev, s.CommonTotalFiltered = v2Next, v2Prev, v2HasPrev, v2TotalFiltered
 			} else {
-				s.Knowledge.V2Mode, s.Knowledge.NextCursor, s.Knowledge.PrevCursor, s.Knowledge.HasPrev = true, v2Next, v2Prev, v2HasPrev
+				s.Knowledge.NextCursor, s.Knowledge.PrevCursor, s.Knowledge.HasPrev = v2Next, v2Prev, v2HasPrev
 				s.Knowledge.Prepending, s.Knowledge.AutoPrependArmed, s.Knowledge.PendingChange = false, false, api.KnowledgeChange{}
 				s.Knowledge.TotalFiltered, s.Knowledge.ServerCategoryCounts, s.Knowledge.ServerBaseTotal = v2TotalFiltered, v2CatCounts, v2TotalFiltered
 				s.Knowledge.CatalogVersion, s.Knowledge.LatestChange, s.Knowledge.CheckedVersion = v2CatalogVer, latestChange, v2CatalogVer
-				s.Knowledge.CountsLoaded, s.Knowledge.CountsError, s.Knowledge.Catalog = true, "", nil
+				s.Knowledge.CountsLoaded, s.Knowledge.CountsError = true, ""
 				a.syncProjectCatalogVersion(p.ID, p.Dataset, v2CatalogVer)
 			}
 			s.HomeAnchor = &found
@@ -405,9 +399,6 @@ func (a *App) locateOverviewItem(s *pane, item Item) {
 			}
 			if !common && !wasLoaded {
 				a.startKnowledgeListEntrance(s)
-			}
-			if !common {
-				a.hydrateKnowledgeCards(s)
 			}
 			a.selectItem(s, found)
 		})

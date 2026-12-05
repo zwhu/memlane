@@ -89,7 +89,6 @@ func (a *App) reconcileProjectReading(oldProjects, oldCommon []Project) {
 			}
 			panes[appRoute{Page: r.Page, Project: next, Kind: r.Kind}.Key()] = state
 		} else {
-			a.cancelTitles(state)
 			if state.cancel != nil {
 				state.cancel()
 			}

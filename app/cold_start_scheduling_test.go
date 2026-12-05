@@ -737,23 +737,3 @@ func TestOnWindowFocusDebouncesAsyncIntegrationRefresh(t *testing.T) {
 	require(t, a.settingsController.IntegrationState().Request == 2, "focus at the debounce boundary did not refresh")
 	waitRequest()
 }
-
-func TestOnWindowFocusRefreshesIdleSetupEnvironment(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("MEMLANE_BOOTSTRAP_ROOT", dir)
-	a := New(Config{OfficialData: dir}, nil)
-	updates := make(chan func(), 4)
-	a.Update = func(fn func()) { updates <- fn }
-	a.settingsController.SetInitialSetupForHost(true)
-	a.settingsController.EnvironmentState().Busy = true
-	now := time.Now()
-	a.focusRefreshNow = func() time.Time { return now }
-	a.OnWindowFocus()
-	require(t, !(a.settingsController.EnvironmentState().Loading), "focus interrupted the setup worker")
-	a.settingsController.EnvironmentState().Busy = false
-	now = now.Add(focusRefreshDebounce)
-	a.OnWindowFocus()
-	require(t, !(!a.settingsController.EnvironmentState().Loading || a.settingsController.EnvironmentState().Loaded), "environment read did not run asynchronously")
-	drainReading(t, updates, func() bool { return !a.settingsController.EnvironmentState().Loading })
-	require(t, !(!a.settingsController.EnvironmentState().Loaded || a.settingsController.EnvironmentState().Error == ""), "environment refresh did not report the fixture's missing file")
-}

@@ -6,6 +6,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/zwhu/memlane/app/settings"
+	kitui "github.com/zwhu/memlane/kit/ui"
 )
 
 func (a *App) overviewShell(c *ui.Context) {
@@ -299,4 +300,19 @@ func (a *App) sidebarServicePopover(c *ui.Context, anchor ui.Element, overallDot
 		})
 	})
 	a.syncServicePopoverHover(a.servicePopover.popoverBtnHover, panelHovered, false)
+}
+
+type servicePopoverState struct {
+	PopoverOpen       bool
+	popoverBtnHover   bool
+	popoverPanelHover bool
+	panelBounds       ui.Rect
+	intent            *kitui.HoverIntent
+}
+
+func (s *servicePopoverState) hoverIntent() *kitui.HoverIntent {
+	if s.intent == nil {
+		s.intent = kitui.DefaultHoverIntent()
+	}
+	return s.intent
 }

@@ -6,10 +6,7 @@ import (
 
 func (a *ControllerOf[T]) CachedBuckets(now time.Time) map[string]int {
 	v := a.State
-	if v.V2Mode {
-		if v.V2DayBuckets == nil {
-			return map[string]int{}
-		}
+	if v.V2DayBuckets != nil {
 		return v.V2DayBuckets
 	}
 	day := now.Format("2006-01-02")

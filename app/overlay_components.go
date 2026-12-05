@@ -127,7 +127,7 @@ func (a *App) itemList(c *ui.Context, s *pane, common bool) {
 						ui.Text(c, displayDate(i.Date)).Font(fontUI).FontSize(fsCaption).FontFeatures("tnum").TextColor(tok.Text3).SingleLine().Shrink(0)
 					})
 					if i.ReadingState == "failed" {
-						projectLink(c, "标题读取失败 · 重试", func() { a.retryReadingTitle(s, i) })
+						projectLink(c, "标题读取失败 · 重试", func() { a.selectItem(s, i) })
 					}
 					return
 				}
@@ -145,7 +145,7 @@ func (a *App) itemList(c *ui.Context, s *pane, common bool) {
 					ui.Text(c, displayDate(i.Date)).Font(fontUI).FontSize(fsCaption).FontFeatures("tnum").TextColor(tok.Text3).SingleLine().Shrink(0)
 				})
 				if i.ReadingState == "failed" {
-					projectLink(c, "标题读取失败 · 重试", func() { a.retryReadingTitle(s, i) })
+					projectLink(c, "标题读取失败 · 重试", func() { a.selectItem(s, i) })
 				}
 			})
 		},

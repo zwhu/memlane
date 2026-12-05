@@ -104,12 +104,6 @@ func (c ProjectControlClient) request(ctx context.Context, method, path string, 
 func (c ProjectControlClient) requestWithHeaders(ctx context.Context, method, path string, headers map[string]string, input, output any, maxBytes int64) error {
 	return settings.ProjectControlClient(c).RequestWithHeaders(ctx, method, path, headers, input, output, maxBytes)
 }
-func (c ProjectControlClient) requireReadingContract(ctx context.Context) error {
-	return settings.ProjectControlClient(c).RequireReadingContract(ctx)
-}
-func (c ProjectControlClient) probeFeature(ctx context.Context, feature string) (bool, error) {
-	return settings.ProjectControlClient(c).ProbeFeature(ctx, feature)
-}
 
 func doControlJSON[T any](c ProjectControlClient, ctx context.Context, method, path string, input any, maxBytes int64) (T, error) {
 	var out T
@@ -117,11 +111,6 @@ func doControlJSON[T any](c ProjectControlClient, ctx context.Context, method, p
 		maxBytes = 2 * 1024 * 1024
 	}
 	return out, c.requestWithHeaders(ctx, method, path, nil, input, &out, maxBytes)
-}
-
-type LinkableDataset struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
 }
 
 type DiscoveredWorkspace struct {
@@ -150,14 +139,8 @@ func (c ProjectControlClient) create(ctx context.Context, revision int64, name, 
 	}
 	return doControlJSON[AccessProject](c, ctx, "POST", "/api/projects", input, 0)
 }
-func (c ProjectControlClient) linkableDatasets(ctx context.Context) ([]LinkableDataset, error) {
-	return doControlJSON[[]LinkableDataset](c, ctx, "GET", "/api/linkable-datasets", nil, 0)
-}
 func (c ProjectControlClient) discoveredWorkspaces(ctx context.Context) ([]DiscoveredWorkspace, error) {
 	return doControlJSON[[]DiscoveredWorkspace](c, ctx, "GET", "/api/discovered-workspaces", nil, 0)
-}
-func (c ProjectControlClient) alias(ctx context.Context, revision int64, project, workspace string) (AccessProject, error) {
-	return doControlJSON[AccessProject](c, ctx, "POST", "/api/projects/"+url.PathEscape(project)+"/aliases", map[string]any{"expected_revision": revision, "workspace": workspace}, 0)
 }
 func (c ProjectControlClient) rename(ctx context.Context, revision int64, project, name string) (AccessProject, error) {
 	return doControlJSON[AccessProject](c, ctx, "PUT", "/api/projects/"+url.PathEscape(project)+"/name", map[string]any{"expected_revision": revision, "name": name}, 0)

@@ -53,6 +53,8 @@ func TestSearchRecentDefaultsAndTypeSwitchUseOneCompletedCatalog(t *testing.T) {
 		switch r.URL.Path {
 		case "/api/capabilities":
 			writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
+		case "/api/knowledge":
+			writeJSON(w, api.KnowledgePage{})
 		case "/api/search/recent":
 			check(t, r.URL.Query().Get("limit") == "20", "recent search must request a bounded list")
 			var resp api.RecentSearchResponse
@@ -105,7 +107,7 @@ func TestSearchRecentDefaultsAndTypeSwitchUseOneCompletedCatalog(t *testing.T) {
 	}
 	tt.Key(0, ui.KeyEnter)
 	drainReading(t, updates, func() bool { return !a.searchUI.Loading })
-	require(t, searches.Load() == 2, "Enter did not submit both retrieval lanes once")
+	require(t, searches.Load() == 1, "Enter did not submit search once")
 	if rows, err := a.Client.manualSearchHistory(); err != nil || len(rows) != 1 || rows[0].Query != "new" {
 		t.Fatal("Enter did not record the submitted query", rows, err)
 	}
@@ -180,6 +182,8 @@ func TestSearchSourceDocumentUsesNormalThreePaneReader(t *testing.T) {
 			json.NewEncoder(w).Encode(api.RawRecordsPage{
 				Items: []api.RawItem{{Kind: "document", DocID: doc.ID, DatasetID: doc.Dataset, DocName: doc.Name, CreatedAt: doc.Created}},
 			})
+		case "/api/knowledge":
+			writeJSON(w, api.KnowledgePage{})
 		case "/api/search/recent":
 			writeJSON(w, api.RecentSearchResponse{RecentItems: []api.CatalogItem{{DocID: "k", DatasetID: "ds", Kind: "knowledge", Title: "Readable title"}}})
 		default:
@@ -204,11 +208,12 @@ func TestSearchSourceDocumentUsesNormalThreePaneReader(t *testing.T) {
 	a.returnToSearch()
 	require(t, !(!a.searchUI.Open || a.searchUI.Query != "official" || a.searchUI.Type != "原始记录"), "return lost search state")
 	a.closeUnifiedSearch()
+	a.searchUI.Query = ""
 	// Recent catalog is metadata-only when readable titles already exist.
 	a.OpenSearch()
 	drainReading(t, updates, func() bool { return !a.searchUI.Loading })
 	rows := a.searchUI.Rows
-	require(t, !(len(rows) != 1 || rows[0].Title != "Readable title" || rows[0].BodyLoaded), "recent catalog should remain metadata-only", rows)
+	requiref(t, !(len(rows) != 1 || rows[0].Title != "Readable title" || rows[0].BodyLoaded), "recent catalog should remain metadata-only: rows=%+v err=%q loaded=%v open=%v scope=%q submitted=%q", rows, a.searchUI.Error, a.searchUI.Loaded, a.searchUI.Open, a.searchUI.Scope, a.searchUI.Submitted)
 }
 
 func TestSearchRestingRowsHaveNoSelectionAndHoverShowsContent(t *testing.T) {
@@ -364,6 +369,8 @@ func TestSearchPageUsesGoGatewayEndpoints(t *testing.T) {
 	var searchCalls, recentCalls atomic.Int32
 	a.Client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
+		case "/api/knowledge":
+			writeJSON(w, api.KnowledgePage{})
 		case "/api/search/recent":
 			recentCalls.Add(1)
 			fmt.Fprint(w, `{"recent_items":[{"doc_id":"recent","dataset_id":"ds","kind":"knowledge"}]}`)
@@ -473,107 +480,6 @@ func TestOverviewSearchHistoryDiscardsUnsubmittedTypingOnClose(t *testing.T) {
 	requiref(t, !(err != nil || len(rows) != 0), "unsubmitted dialog input was persisted: %+v %v", rows, err)
 }
 
-func TestScalingP1ThreeLaneProgressiveSearchAndLexicalSoftTimeout(t *testing.T) {
-	prevTimeout := lexicalSearchSoftTimeout
-	lexicalSearchSoftTimeout = 80 * time.Millisecond
-	t.Cleanup(func() { lexicalSearchSoftTimeout = prevTimeout })
-
-	token := p1TestTokenFile(t)
-	var recentV2Calls, metaCalls, semanticCalls, lexicalCalls, overviewDocsCalls atomic.Int32
-	semanticGate := make(chan struct{})
-
-	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/api/capabilities":
-			_ = json.NewEncoder(w).Encode(ControlCapabilities{
-				APIVersions: []string{"v1"}, ReadingContract: readingContract,
-				Features: []string{"search_v2"},
-			})
-		case "/api/search/recent":
-			recentV2Calls.Add(1)
-			_ = json.NewEncoder(w).Encode(api.RecentSearchResponse{
-				RecentItems: []api.CatalogItem{
-					{DocID: "rec-k1", DatasetID: "ds-1", ProjectID: "p1", Title: "最近知识", EffectiveDate: "2026-11-21", Kind: "knowledge"},
-					{SessionID: "codex_rec1", DatasetID: "ds-1", ProjectID: "p1", Title: "最近会话主题", EffectiveDate: "2026-11-21", Kind: "session"},
-				},
-			})
-		case "/api/search":
-			if r.Method == http.MethodGet {
-				metaCalls.Add(1)
-				_ = json.NewEncoder(w).Encode(api.SearchResponse{
-					OK:    true,
-					Query: r.URL.Query().Get("q"),
-					Items: []api.SearchItem{
-						{CatalogItem: api.CatalogItem{DocID: "meta-1", DatasetID: "ds-1", ProjectID: "p1", Title: "WAL 模式配置", EffectiveDate: "2026-11-21", Kind: "knowledge"}},
-						{CatalogItem: api.CatalogItem{DocID: "meta-raw-1", DatasetID: "ds-1", ProjectID: "p1", Title: "WAL 原始文档", EffectiveDate: "2026-11-21", Kind: "raw_doc"}},
-					},
-				})
-				return
-			}
-			var body map[string]any
-			_ = json.NewDecoder(r.Body).Decode(&body)
-			if sem, _ := body["semantic"].(bool); !sem {
-				lexicalCalls.Add(1)
-				select {
-				case <-r.Context().Done():
-					return
-				case <-time.After(300 * time.Millisecond):
-					_ = writeJSON(w, map[string]any{"ok": true, "items": []any{}, "semantic_hits": []any{}})
-				}
-				return
-			}
-			semanticCalls.Add(1)
-			<-semanticGate
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"ok":    true,
-				"items": []any{},
-				"semantic_hits": []map[string]any{
-					{"dataset_id": "ds-1", "document_id": "doc-sem-1", "title": "WAL 讨论", "snippet": "语义命中 WAL 相关讨论", "metadata": map[string]any{"node_set": []any{"session_learnings"}}},
-				},
-			})
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer control.Close()
-
-	cognee := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/data") {
-			overviewDocsCalls.Add(1)
-		}
-		http.NotFound(w, r)
-	}))
-	defer cognee.Close()
-
-	a, updates := p1TestApp(t, cognee.URL, control.URL, token)
-	// 1. Empty query hits /api/search/recent (0 full-catalog calls).
-	a.openUnifiedSearch(false)
-	drainReading(t, updates, func() bool { return !a.searchUI.Loading && a.searchUI.Loaded })
-	requiref(t, !(recentV2Calls.Load() != 1 || overviewDocsCalls.Load() != 0 || len(a.visibleSearchRows()) != 2), "expected /api/search/recent=1 overview=0 rows=2, got recent=%d overview=%d rows=%d", recentV2Calls.Load(), overviewDocsCalls.Load(), len(a.visibleSearchRows()))
-
-	// 2. Non-empty query renders Lane 1 (metadata) progressively while semantic & lexical are still running!
-	a.searchUI.Query = "WAL"
-	a.submitUnifiedSearch()
-	drainReading(t, updates, func() bool { return len(a.visibleSearchRows()) >= 1 })
-	requiref(t, a.searchUI.Loading, "expected Loading=true while semantic & lexical lanes are still in flight")
-	requiref(t, a.visibleSearchRows()[0].ID == "meta-1", "expected progressive Lane 1 metadata hit meta-1 first, got %+v", a.visibleSearchRows())
-
-	// Unblock semantic lane; lexical lane will exceed 80ms soft timeout and yield non-blocking hint.
-	close(semanticGate)
-	drainReading(t, updates, func() bool { return !a.searchUI.Loading })
-	requiref(t, !(metaCalls.Load() != 1 || semanticCalls.Load() != 1 || lexicalCalls.Load() != 1), "expected 3 search lanes fired, got meta=%d sem=%d lex=%d", metaCalls.Load(), semanticCalls.Load(), lexicalCalls.Load())
-	requiref(t, len(a.visibleSearchRows()) >= 3, "expected merged metadata (knowledge+raw_doc) + semantic rows >=3, got %d", len(a.visibleSearchRows()))
-	foundRawDoc := false
-	for _, row := range a.visibleSearchRows() {
-		if row.ID == "meta-raw-1" {
-			foundRawDoc = true
-			requiref(t, row.Kind == "文档", "expected raw_doc mapped to Kind=文档, got %q", row.Kind)
-		}
-	}
-	requiref(t, foundRawDoc, "missing raw_doc metadata search hit meta-raw-1")
-	requiref(t, !(!a.searchUI.Lanes.KeywordTimedOut || !strings.Contains(a.searchUI.Error, "词法全文检索超时")), "expected non-blocking lexical soft-timeout hint, got timedOut=%v err=%q", a.searchUI.Lanes.KeywordTimedOut, a.searchUI.Error)
-}
-
 // TestSearchEmptyScopeStaysLocal verifies GO-P1-10.
 func TestSearchEmptyScopeStaysLocal(t *testing.T) {
 
@@ -585,6 +491,8 @@ func TestSearchEmptyScopeStaysLocal(t *testing.T) {
 				APIVersions: []string{"v1"}, ReadingContract: readingContract,
 				Features: []string{"search_v2"},
 			})
+		case "/api/knowledge":
+			writeJSON(w, api.KnowledgePage{})
 		case "/api/search/recent":
 			searchCalls.Add(1)
 			_ = json.NewEncoder(w).Encode(api.RecentSearchResponse{
@@ -593,18 +501,16 @@ func TestSearchEmptyScopeStaysLocal(t *testing.T) {
 				},
 			})
 		case "/api/search":
-			if r.Method == http.MethodGet {
-				searchCalls.Add(1)
-				_ = json.NewEncoder(w).Encode(api.SearchResponse{
-					OK:    true,
-					Query: r.URL.Query().Get("q"),
-					Items: []api.SearchItem{
-						{CatalogItem: api.CatalogItem{DocID: "m-1", DatasetID: "ds-1", ProjectID: "p1", Title: "命中记忆 1", Kind: "knowledge"}},
-					},
-				})
-				return
-			}
-			_ = writeJSON(w, map[string]any{"ok": true, "items": []any{}, "semantic_hits": []any{}})
+			searchCalls.Add(1)
+			var req api.SearchRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			_ = json.NewEncoder(w).Encode(api.SearchResponse{
+				OK:    true,
+				Query: req.Query,
+				Items: []api.SearchItem{
+					{CatalogItem: api.CatalogItem{DocID: "m-1", DatasetID: "ds-1", ProjectID: "p1", Title: "命中记忆 1", Kind: "knowledge"}},
+				},
+			})
 		default:
 			http.NotFound(w, r)
 		}

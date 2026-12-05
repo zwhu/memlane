@@ -2,8 +2,6 @@ package settings
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -43,26 +41,17 @@ type (
 
 type IntegrationState struct {
 	HostVersions                                                                                                map[string]string
-	HandoffOpen, HandoffLoading, HandoffReady                                                                   bool
-	HandoffRef                                                                                                  *GenerationRef
-	HandoffOperation                                                                                            string
-	HandoffRequest                                                                                              uint64
-	Handoff                                                                                                     GenerationHandoffDirectory
-	PendingOperations                                                                                           []generationUIOperation
 	Connections                                                                                                 ConnectionsDirectory
 	Generation                                                                                                  GenerationDirectory
 	ShowUnavailable, ConnectionBulk                                                                             bool
 	EnvironmentOpen, CaptureHelpCollapsed                                                                       map[string]bool
 	HookCommandCopiedAt                                                                                         map[string]time.Time
-	PendingReconcile                                                                                            map[string]controlplane.ConnectionOperationReceipt
-	PendingReconcileHasRevision                                                                                 map[string]bool
 	TraeRepairPreview                                                                                           map[string]controlplane.TraeHooksRepairResult
 	TraeRepairHasRevision                                                                                       map[string]bool
 	ConnectionPreviews                                                                                          map[string]controlplane.ConnectionPreview
-	PinnedAgentKinds                                                                                            []string
 	CaptureReview                                                                                               map[string]string
 	ReceiptCheckLoading                                                                                         bool
-	NextReceiptCheck, NextHandoffCheck                                                                          time.Time
+	NextReceiptCheck                                                                                            time.Time
 	Loaded, Loading, Busy                                                                                       bool
 	Request                                                                                                     uint64
 	GenerationLoaded, ConnectionsLoaded                                                                         bool
@@ -85,7 +74,7 @@ type IntegrationState struct {
 	Temperature, MaxOutputTokens                                                                                string
 	CredentialConfigured                                                                                        bool
 	Saved                                                                                                       *GenerationRef
-	SavedSignature, SaveOperation, ValidationOperation, NextOperation                                           string
+	SavedSignature, ValidationOperation                                                                         string
 	ValidationStartedAt                                                                                         time.Time
 	Validation                                                                                                  GenerationValidation
 	ValidationCancel                                                                                            context.CancelFunc
@@ -121,11 +110,6 @@ func (s *IntegrationState) syncHostVersions(rows []AgentConnection) {
 	}
 }
 
-func (s *IntegrationState) clearPendingReconcile(op string) {
-	delete(s.PendingReconcile, op)
-	delete(s.PendingReconcileHasRevision, op)
-}
-
 func (s *IntegrationState) clearTraeRepairPreview(id string) {
 	delete(s.TraeRepairPreview, id)
 	delete(s.TraeRepairHasRevision, id)
@@ -157,8 +141,8 @@ func connectionNeedsReview(row AgentConnection) bool {
 	return slices.Contains(reviewConnectionStatuses, row.Status)
 }
 
-func isAgentVisibleInBeta(row AgentConnection, pending *generationUIOperation) bool {
-	return isBetaSupportedAgentKind(row.Kind) || pending != nil || slices.Contains(activeConnectionStatuses, row.Status)
+func isAgentVisibleInBeta(row AgentConnection) bool {
+	return isBetaSupportedAgentKind(row.Kind) || slices.Contains(activeConnectionStatuses, row.Status)
 }
 
 func connectionUnavailable(row AgentConnection) bool {
@@ -405,20 +389,11 @@ func (a *Controller) refreshIntegrations(includeGeneration bool) {
 	if !ok || s.Loading || s.Busy || !a.canDispatch() {
 		return
 	}
-	opsDir := a.generationOperationsDir()
 	s.Loading = true
 	s.Request++
 	s.NextReceiptCheck = time.Now().Add(10 * time.Second)
 	request, config := s.Request, a.config
 	a.goTimeout(25*time.Second, func(ctx context.Context) func() {
-		pending, err := loadGenerationOperationsFromDir(opsDir)
-		if err != nil {
-			return func() {
-				if request == s.Request {
-					s.Loading, s.Error = false, "无法读取待核对操作，已停止发送新配置请求"
-				}
-			}
-		}
 		var connections ConnectionsDirectory
 		var generation GenerationDirectory
 		var connErr, genErr error
@@ -451,19 +426,12 @@ func (a *Controller) refreshIntegrations(includeGeneration bool) {
 				a.config.GenerationSetupOnly != config.GenerationSetupOnly {
 				return
 			}
-			s.PendingOperations, s.ConnectionsError = pending, ControlUserError(connErr)
+			s.ConnectionsError = ControlUserError(connErr)
 			if includeGeneration {
 				s.GenerationError = ControlUserError(genErr)
 				s.Error = firstNonEmptyText(s.GenerationError, s.ConnectionsError)
 				if genErr == nil {
 					s.Generation, s.GenerationLoaded, s.Loaded = generation, true, true
-					for _, op := range append([]generationUIOperation(nil), s.PendingOperations...) {
-						if op.Kind == "validations" {
-							if v, ok := generation.Validations[op.Operation]; ok && generationValidationCanFinish(v) {
-								a.finishGenerationOperation(op.Operation)
-							}
-						}
-					}
 				}
 			} else {
 				s.Error = s.ConnectionsError
@@ -472,8 +440,7 @@ func (a *Controller) refreshIntegrations(includeGeneration bool) {
 				a.captureReadFailed()
 			}
 			if connectionsLoaded {
-				a.acceptConnectionsDirectory(connections)
-				s.ConnectionsLoaded, s.Loaded = true, true
+				s.Connections, s.ConnectionsLoaded, s.Loaded = connections, true, true
 				s.syncHostVersions(connections.Connections)
 			}
 			if (includeGeneration && genErr == nil) || connectionsLoaded {
@@ -483,9 +450,6 @@ func (a *Controller) refreshIntegrations(includeGeneration bool) {
 				if s.ItemMessages == nil {
 					s.ItemMessages = map[string]string{}
 				}
-			}
-			if connectionsLoaded {
-				a.preloadPinnedConnectionPreviews()
 			}
 		}
 	})
@@ -505,7 +469,14 @@ func (s *IntegrationState) hasPendingAgentReceipts() bool {
 func (a *Controller) refreshAgentReceiptsIfDue(now time.Time) {
 	s := &a.integrations
 	client, ok := a.accessClient()
-	if !ok || a.windowIsHidden() || a.windowIsInactive() || !s.hasPendingAgentReceipts() || now.Before(s.NextReceiptCheck) || !a.canDispatch() {
+	if !ok || a.windowIsHidden() || a.windowIsInactive() || !s.hasPendingAgentReceipts() || !a.canDispatch() {
+		return
+	}
+	if s.NextReceiptCheck.IsZero() {
+		s.NextReceiptCheck = now.Add(10 * time.Second)
+		return
+	}
+	if now.Before(s.NextReceiptCheck) {
 		return
 	}
 	s.NextReceiptCheck, s.ReceiptCheckLoading = now.Add(10*time.Second), true
@@ -525,7 +496,7 @@ func (a *Controller) refreshAgentReceiptsIfDue(now time.Time) {
 			if s.Error == agentReceiptCheckError {
 				s.Error = ""
 			}
-			a.acceptConnectionsDirectory(result)
+			s.Connections = result
 		}
 	})
 }
@@ -552,13 +523,9 @@ func (a *Controller) selectAgentEnvironment(row AgentConnection, profile string)
 				s.Error = "环境选择结果未确认，请重新检测核对；不会重复提交。"
 				return
 			}
-			a.acceptConnectionsDirectory(result)
+			s.Connections = result
 			s.Selected, s.EnvironmentOpen = map[string]bool{}, map[string]bool{}
 			s.Message, s.MessageScope = "已选择连接环境，请连接该环境并在 Agent 中新建会话。", "connections"
-			if a.initialSetup {
-				a.environment.pinnedPreviewRequested = nil
-				a.preloadPinnedConnectionPreviews()
-			}
 		}
 	})
 }
@@ -684,7 +651,7 @@ func readTraeBundleVersion(executable string) string {
 	return ""
 }
 
-// --- Connection Actions, Previews, Operations & Reconcile ---
+// --- Connection Actions & Trae Hooks Repair ---
 
 func (a *Controller) connectAgents(action string, identifiers []string) {
 	a.connectAgentsReviewed(action, identifiers, "")
@@ -696,35 +663,18 @@ func (a *Controller) connectAgentsReviewed(action string, identifiers []string, 
 	if !ok || s.Busy || s.Loading || len(identifiers) == 0 || !a.canDispatch() {
 		return
 	}
-	pending, err := a.loadGenerationOperations()
-	if err != nil {
-		s.Error = "无法读取待核对操作，已停止发送新接入请求"
-		return
-	}
-	s.PendingOperations = pending
-	var eligible []string
-	for _, id := range identifiers {
-		if action == "review" || s.pendingConnection(id) == nil {
-			eligible = append(eligible, id)
-		}
-	}
-	if len(eligible) == 0 {
-		s.Message, s.MessageScope = "请先核对 Agent 原操作；未重新提交", "connections"
-		return
-	}
 	s.Busy, s.Error, s.Message, s.MessageScope = true, "", "", ""
 	stop := &atomic.Bool{}
 	s.BatchStop = stop
 	if s.ItemMessages == nil {
 		s.ItemMessages = map[string]string{}
 	}
-	opsDir := a.generationOperationsDir()
 	go func() {
-		for _, id := range eligible {
+		for _, id := range identifiers {
 			if stop.Load() {
 				break
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 			current, err := controlDo[ConnectionsDirectory](ctx, client, "GET", "/api/connections", nil)
 			var target *AgentConnection
 			if idx := slices.IndexFunc(current.Connections, func(r AgentConnection) bool { return r.ID == id }); idx >= 0 {
@@ -743,64 +693,29 @@ func (a *Controller) connectAgentsReviewed(action string, identifiers []string, 
 					continue
 				}
 			}
-			if err == nil && isCapture && (target.Capture == nil || target.Capture.ReviewSHA != reviewedSHA) {
-				err = fmt.Errorf("接入配置已变化，请重新检测后再操作")
-			}
-			o, rejected := generationUIOperation{}, false
 			if err == nil {
-				o = generationUIOperation{Operation: integrationOperation(), Kind: "connection_" + action, Profile: id}
-				payload := map[string]any{"expected_revision": current.Revision, "operation_id": o.Operation}
-				if action == "activate" {
-					if target.Preview == nil || target.Status != "prepared" {
-						cancel()
-						continue
-					}
-					if reviewedSHA != "" && target.Preview.ProposedSHA != reviewedSHA {
-						cancel()
-						a.dispatch(func() { s.ItemMessages[id] = formatControlConflictMessage("reviewed_preview_required", "pre_mutation") })
-						continue
-					}
-					payload["proposed_sha256"] = target.Preview.ProposedSHA
+				payload := map[string]any{"expected_revision": current.Revision, "operation_id": integrationOperation()}
+				if action == "activate" && target.Preview != nil {
+					payload["proposed_sha256"] = firstNonEmptyText(reviewedSHA, target.Preview.ProposedSHA)
 				}
 				if isCapture {
 					payload["proposed_sha256"] = reviewedSHA
-				}
-				if action != "review" {
-					var updatedPending []generationUIOperation
-					updatedPending, err = recordGenerationOperationAt(opsDir, o)
-					if err == nil {
-						a.dispatch(func() { s.PendingOperations = updatedPending })
-					}
 				}
 				var result struct {
 					Revision   int64           `json:"revision"`
 					Connection AgentConnection `json:"connection"`
 				}
-				if err == nil {
-					err = client.request(ctx, "POST", connectionActionPath(id, action), payload, &result)
-					if action != "review" {
-						rejected = client.confirmedConnectionRejection(ctx, o, err)
-					}
-					if err == nil && result.Connection.ID != id {
-						err = fmt.Errorf("Agent 原操作回执未确认，请核对")
-					}
-				}
+				err = client.request(ctx, "POST", connectionActionPath(id, action), payload, &result)
 			}
 			directory, readErr := controlDo[ConnectionsDirectory](ctx, client, "GET", "/api/connections", nil)
 			cancel()
 			a.dispatch(func() {
 				if readErr == nil {
-					a.acceptConnectionsDirectory(directory)
+					s.Connections = directory
 				}
 				if err != nil {
-					if rejected {
-						a.finishGenerationOperation(o.Operation)
-					}
 					s.ItemMessages[id] = ControlUserError(err)
 				} else {
-					if action != "review" {
-						a.finishGenerationOperation(o.Operation)
-					}
 					s.ItemMessages[id] = ""
 					if action == "activate" {
 						delete(s.Selected, id)
@@ -814,242 +729,92 @@ func (a *Controller) connectAgentsReviewed(action string, identifiers []string, 
 		a.dispatch(func() {
 			s.Busy, s.BatchStop = false, nil
 			a.RefreshProjectDirectory()
-			a.preloadPinnedConnectionPreviews()
 		})
 	}()
 }
 
-func (a *Controller) preloadPinnedConnectionPreviews() {
-	s, wizard := &a.integrations, &a.environment
-	if !a.initialSetup || wizard.InitialStep != 3 || !wizard.RuntimeStarted || wizard.staleRuntimeOwner() ||
-		!s.Loaded || s.Loading || s.Busy || !a.canDispatch() || len(s.PinnedAgentKinds) == 0 {
-		return
-	}
-	if _, ok := a.accessClient(); !ok {
-		return
-	}
-	var ids []string
-	for _, row := range s.Connections.Connections {
-		if row.ID == "" || !slices.Contains(s.PinnedAgentKinds, row.Kind) {
-			continue
-		}
-		version := pinnedPreviewVersion{status: row.Status, revision: s.Connections.Revision}
-		if previous, ok := wizard.pinnedPreviewRequested[row.ID]; !ok || previous != version {
-			setMap(&wizard.pinnedPreviewRequested, row.ID, version)
-			ids = append(ids, row.ID)
-		}
-	}
-	a.preloadConnectionPreviews(ids)
-}
-
-func (a *Controller) preloadConnectionPreviews(ids []string) {
-	s := &a.integrations
+func (a *Controller) previewConnection(id string) {
 	client, ok := a.accessClient()
-	if !ok || s.Busy || s.Loading || !a.canDispatch() || len(ids) == 0 {
+	s := &a.integrations
+	if !ok || s.Busy || s.Loading || !a.canDispatch() {
 		return
 	}
-	ids = slices.Clone(ids)
-	s.Busy, s.Error, s.Message = true, "", ""
-	for _, id := range ids {
-		delete(s.ConnectionPreviews, id)
-	}
-	a.goTimeout(20*time.Second, func(ctx context.Context) func() {
-		previews := make(map[string]controlplane.ConnectionPreview, len(ids))
-		var firstErr error
-		for _, id := range ids {
-			preview, err := controlDo[controlplane.ConnectionPreview](ctx, client, http.MethodGet, connectionActionPath(id, "preview"), nil)
-			if err == nil && preview.InstanceID != id {
-				err = fmt.Errorf("接入预览未确认，请重新预览")
-			}
-			if err != nil {
-				if firstErr == nil {
-					firstErr = err
-				}
-				continue
-			}
-			previews[id] = preview
-		}
+	s.Busy, s.Error = true, ""
+	a.goTimeout(30*time.Second, func(ctx context.Context) func() {
+		preview, err := controlDo[controlplane.ConnectionPreview](ctx, client, "GET", connectionActionPath(id, "preview"), nil)
 		return func() {
 			s.Busy = false
-			for id, preview := range previews {
-				setMap(&s.ConnectionPreviews, id, preview)
+			if err != nil {
+				setMap(&s.ItemMessages, id, ControlUserError(err))
+				return
 			}
-			s.Error = ControlUserError(firstErr)
+			setMap(&s.ConnectionPreviews, id, preview)
 		}
 	})
 }
 
-func previewEligibleForConfirm(preview controlplane.ConnectionPreview) bool {
-	return preview.Status == "not_connected" || preview.Status == "prepared" || preview.Status == "staging_not_complete"
-}
-
 func (a *Controller) confirmPrepareAndActivateConnection(id, previewSHA string) {
-	s := &a.integrations
-	preview, present := s.ConnectionPreviews[id]
-	if !present || !previewEligibleForConfirm(preview) || !preview.OK || preview.NeedsHookRepair ||
-		preview.InstanceID != id || preview.EffectiveProposedSHA() != previewSHA || s.pendingConnection(id) != nil {
-		return
-	}
-	a.startReviewedConnectionMutation(preview, false)
-}
-
-func (a *Controller) startReviewedConnectionMutation(preview controlplane.ConnectionPreview, refresh bool) {
-	s := &a.integrations
 	client, ok := a.accessClient()
+	s := &a.integrations
 	if !ok || s.Busy || s.Loading || !a.canDispatch() {
 		return
 	}
-	if refresh {
-		a.onboardingConnection.Writing = preview.InstanceID
-	} else {
-		delete(s.ConnectionPreviews, preview.InstanceID)
-	}
-	s.Busy, s.Error, s.Message = true, "", ""
-	root := a.generationOperationsDir()
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
-		defer cancel()
-		var checked *controlplane.ConnectionPreview
-		if refresh {
-			current, err := refreshReviewedOnboardingPreview(ctx, client, preview)
-			if current.InstanceID == preview.InstanceID {
-				checked = &current
+	s.Busy, s.Error, s.Message, s.MessageScope = true, "", "", ""
+	a.goTimeout(60*time.Second, func(ctx context.Context) func() {
+		current, err := controlDo[ConnectionsDirectory](ctx, client, "GET", "/api/connections", nil)
+		var out struct {
+			Revision   int64           `json:"revision"`
+			Connection AgentConnection `json:"connection"`
+		}
+		if err == nil {
+			err = client.request(ctx, "POST", connectionActionPath(id, "prepare"), map[string]any{
+				"expected_revision": current.Revision, "operation_id": integrationOperation(),
+			}, &out)
+		}
+		if err == nil {
+			sha := firstNonEmptyText(previewSHA, func() string {
+				if out.Connection.Preview != nil {
+					return out.Connection.Preview.ProposedSHA
+				}
+				return ""
+			}())
+			err = client.request(ctx, "POST", connectionActionPath(id, "activate"), map[string]any{
+				"expected_revision": out.Revision, "operation_id": integrationOperation(), "proposed_sha256": sha,
+			}, &out)
+		}
+		directory, readErr := controlDo[ConnectionsDirectory](ctx, client, "GET", "/api/connections", nil)
+		return func() {
+			s.Busy = false
+			if readErr == nil {
+				s.Connections = directory
 			}
 			if err != nil {
-				a.updateConnectionMutation(client, root, "", "", checked, err)
+				setMap(&s.ItemMessages, id, ControlUserError(err))
 				return
 			}
-			preview = current
-		}
-		nextPreviewID, latest, err := applyReviewedConnection(ctx, client, root, preview)
-		if latest == nil {
-			latest = checked
-		}
-		a.updateConnectionMutation(client, root, "", nextPreviewID, latest, err)
-	}()
-}
-
-func applyReviewedConnection(ctx context.Context, client ProjectControlClient, root string, preview controlplane.ConnectionPreview) (string, *controlplane.ConnectionPreview, error) {
-	id, previewSHA := preview.InstanceID, preview.EffectiveProposedSHA()
-	type actionResult struct {
-		Revision   int64           `json:"revision"`
-		Connection AgentConnection `json:"connection"`
-	}
-	run := func(action string, revision int64, sha string) (actionResult, error) {
-		o := generationUIOperation{Operation: integrationOperation(), Kind: "connection_" + action, Profile: id, Revision: revision}
-		var result actionResult
-		if _, err := recordGenerationOperationAt(root, o); err != nil {
-			return result, err
-		}
-		payload := map[string]any{"operation_id": o.Operation, "expected_revision": revision}
-		if action == "activate" {
-			payload["proposed_sha256"] = sha
-		}
-		err := client.request(ctx, http.MethodPost, connectionActionPath(id, action), payload, &result)
-		complete := err == nil && result.Connection.ID == id
-		if complete || client.confirmedConnectionRejection(ctx, o, err) {
-			if controlplane.FinishUIOperation(root, o.Operation) != nil {
-				return result, fmt.Errorf("原回执已确认，但操作记录尚未清理，请重新核对")
-			}
-		} else if err == nil {
-			err = fmt.Errorf("Agent 原操作回执未确认，请核对")
-		}
-		return result, err
-	}
-	var err error
-	var nextPreviewID string
-	var refreshedPreview *controlplane.ConnectionPreview
-	if preview.Status == "prepared" {
-		if previewSHA == "" {
-			err = fmt.Errorf("接入预览缺少确认信息，请重新预览")
-		} else {
-			_, err = run("activate", preview.Revision, previewSHA)
-		}
-	} else {
-		var prepared actionResult
-		if prepared, err = run("prepare", preview.Revision, ""); err == nil {
-			switch {
-			case previewSHA == "" || preview.Kind == "opencode":
-				nextPreviewID = id
-			case prepared.Connection.Status != "prepared" || prepared.Connection.Preview == nil || prepared.Connection.Preview.ProposedSHA != previewSHA ||
-				prepared.Connection.Preview.BaselineSHA256 != preview.BaselineSHA256:
-				if refreshed, readErr := client.previewConnection(ctx, id); readErr == nil && refreshed.InstanceID == id {
-					refreshedPreview = &refreshed
-				}
-				err = fmt.Errorf("准备后的接入配置或宿主文件已变化，请重新确认连接")
-			default:
-				_, err = run("activate", prepared.Revision, previewSHA)
-			}
-		}
-	}
-	return nextPreviewID, refreshedPreview, err
-}
-
-func (a *Controller) updateConnectionMutation(client ProjectControlClient, root, message, nextPreviewID string, refreshedPreview *controlplane.ConnectionPreview, mutationErr error) {
-	pending, journalErr := loadGenerationOperationsFromDir(root)
-	var directory ConnectionsDirectory
-	readErr := client.requestWithTimeout(20*time.Second, http.MethodGet, "/api/connections", nil, &directory)
-	a.dispatch(func() {
-		s := &a.integrations
-		s.Busy, a.onboardingConnection.Writing, s.Message = false, "", message
-		if refreshedPreview != nil {
-			setMap(&s.ConnectionPreviews, refreshedPreview.InstanceID, *refreshedPreview)
-		}
-		s.ConnectionsError = ControlUserError(readErr)
-		if readErr == nil {
-			a.acceptConnectionsDirectory(directory)
-		}
-		if journalErr == nil {
-			s.PendingOperations, s.Error = pending, firstNonEmptyText(ControlUserError(mutationErr), ControlUserError(readErr))
-		} else {
-			s.Error = "无法读取待核对操作，请重新检测连接"
-		}
-		a.RefreshProjectDirectory()
-		if mutationErr == nil && readErr == nil && journalErr == nil {
-			if nextPreviewID != "" {
-				a.preloadConnectionPreviews([]string{nextPreviewID})
-			} else {
-				a.preloadPinnedConnectionPreviews()
-			}
+			delete(s.ConnectionPreviews, id)
+			setMap(&s.ItemMessages, id, "")
+			a.RefreshProjectDirectory()
 		}
 	})
 }
 
 func (a *Controller) previewTraeHooksRepair(id string) {
-	s := &a.integrations
 	client, ok := a.accessClient()
-	if !ok || s.Busy || s.Loading || !a.canDispatch() || s.pendingConnection(id) != nil {
+	s := &a.integrations
+	if !ok || s.Busy || s.Loading || !a.canDispatch() {
 		return
 	}
-	if i := slices.IndexFunc(s.Connections.Connections, func(row AgentConnection) bool { return row.ID == id }); i >= 0 {
-		if kind := s.Connections.Connections[i].Kind; kind != "" && kind != "trae_ide" {
-			return
-		}
-	}
-	s.clearTraeRepairPreview(id)
-	s.Busy, s.Error, s.Message = true, "", ""
-	revision := s.Connections.Revision
-	a.goTimeout(20*time.Second, func(ctx context.Context) func() {
-		raw, err := controlDo[json.RawMessage](ctx, client, http.MethodPost, connectionActionPath(id, "repair-trae-hooks"), map[string]bool{"dry_run": true})
-		var preview controlplane.TraeHooksRepairResult
-		var fields struct {
-			Revision *int64 `json:"revision"`
-		}
-		if err == nil && (json.Unmarshal(raw, &preview) != nil || json.Unmarshal(raw, &fields) != nil) {
-			err = fmt.Errorf("TRAE Hooks 修复预览未确认，请重新检查")
-		}
+	s.Busy, s.Error = true, ""
+	a.goTimeout(30*time.Second, func(ctx context.Context) func() {
+		preview, err := controlDo[controlplane.TraeHooksRepairResult](ctx, client, "GET", connectionActionPath(id, "repair-trae-hooks"), nil)
 		return func() {
 			s.Busy = false
 			if err != nil {
-				s.Error = ControlUserError(err)
+				setMap(&s.ItemMessages, id, ControlUserError(err))
 				return
 			}
-			hasRevision := fields.Revision != nil
-			if !hasRevision {
-				preview.Revision = revision
-			}
 			setMap(&s.TraeRepairPreview, id, preview)
-			setMap(&s.TraeRepairHasRevision, id, hasRevision)
 		}
 	})
 }
@@ -1059,268 +824,32 @@ func (a *Controller) applyTraeHooksRepair(id string) {
 	client, ok := a.accessClient()
 	preview, present := s.TraeRepairPreview[id]
 	if !ok || !present || !preview.Repairable || len(preview.Blockers) != 0 || preview.ReviewedSHA == "" ||
-		s.Busy || s.Loading || !a.canDispatch() || s.pendingConnection(id) != nil {
+		s.Busy || s.Loading || !a.canDispatch() {
 		return
 	}
-	if !s.TraeRepairHasRevision[id] {
-		preview.Revision = s.Connections.Revision
+	rev := preview.Revision
+	if rev == 0 {
+		rev = s.Connections.Revision
 	}
 	s.clearTraeRepairPreview(id)
 	s.Busy, s.Error, s.Message = true, "", ""
-	root := a.generationOperationsDir()
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
-		defer cancel()
-		o := generationUIOperation{Operation: integrationOperation(), Kind: "connection_repair_trae_hooks", Profile: id, Revision: preview.Revision}
-		_, err := recordGenerationOperationAt(root, o)
-		message := ""
-		if err == nil {
-			payload := map[string]any{"expected_revision": preview.Revision, "operation_id": o.Operation, "reviewed_sha": preview.ReviewedSHA}
-			result, reqErr := controlDo[controlplane.TraeHooksRepairResult](ctx, client, http.MethodPost, connectionActionPath(id, "repair-trae-hooks"), payload)
-			err = reqErr
-			repaired := err == nil && result.Repaired && result.OperationID == o.Operation && (result.Connection == nil || result.Connection.ID == id)
-			if repaired || client.confirmedConnectionRejection(ctx, o, err) {
-				if controlplane.FinishUIOperation(root, o.Operation) != nil {
-					err = fmt.Errorf("修复回执已确认，但操作记录尚未清理，请重新核对")
-				}
-			} else if err == nil {
-				err = fmt.Errorf("TRAE Hooks 修复回执未确认，请核对原操作")
-			}
-			if repaired && err == nil {
-				message = "TRAE Hooks 已修复，原配置已备份。"
-			}
-		}
-		a.updateConnectionMutation(client, root, message, "", nil, err)
-	}()
-}
-
-func normalizeConnectionAction(action string) string {
-	action = strings.TrimSpace(action)
-	return ternary(action == "repair_trae_hooks", "repair-trae-hooks", action)
-}
-
-func connectionReceiptMatches(o generationUIOperation, receipt controlplane.ConnectionOperationReceipt) bool {
-	wantAction, action := normalizeConnectionAction(controlplane.UIOperation(o).ConnectionAction()), normalizeConnectionAction(receipt.Action)
-	if receipt.Recorded {
-		return receipt.OperationID == o.Operation && receipt.OperationID != "" &&
-			receipt.InstanceID == o.Profile && receipt.InstanceID != "" && (wantAction == "" || action == wantAction)
-	}
-	return (receipt.OperationID == "" || receipt.OperationID == o.Operation) &&
-		(receipt.InstanceID == "" || receipt.InstanceID == o.Profile) && (receipt.Action == "" || action == wantAction)
-}
-
-func (c ProjectControlClient) previewConnection(ctx context.Context, id string) (controlplane.ConnectionPreview, error) {
-	return controlDo[controlplane.ConnectionPreview](ctx, c, http.MethodGet, connectionActionPath(id, "preview"), nil)
-}
-
-func (c ProjectControlClient) connectionOperation(ctx context.Context, op string) (controlplane.ConnectionOperationReceipt, error) {
-	return controlDo[controlplane.ConnectionOperationReceipt](ctx, c, http.MethodGet, connectionOperationPath(op), nil)
-}
-
-func (c ProjectControlClient) reviewConnection(ctx context.Context, id string, expectedRevision int64, operationID string) (ConnectionsDirectory, error) {
-	return controlDo[ConnectionsDirectory](ctx, c, http.MethodPost, connectionActionPath(id, "review"), map[string]any{
-		"expected_revision": expectedRevision, "operation_id": operationID,
-	})
-}
-
-func (c ProjectControlClient) reconcilePendingOperationFor(ctx context.Context, operationID string, expectedRevision int64, instanceID, action string) (controlplane.ConnectionOperationReceipt, error) {
-	if expectedRevision < 0 {
-		return controlplane.ConnectionOperationReceipt{}, errors.New("expected_revision must be non-negative")
-	}
-	input := map[string]any{"expected_revision": expectedRevision}
-	if instanceID != "" {
-		input["instance_id"] = instanceID
-	}
-	if action != "" {
-		input["action"] = action
-	}
-	return controlDo[controlplane.ConnectionOperationReceipt](ctx, c, http.MethodPost, connectionOperationPath(operationID)+"/reconcile", input)
-}
-
-func previewPendingConnection(ctx context.Context, client ProjectControlClient, o generationUIOperation) (controlplane.ConnectionOperationReceipt, bool, error) {
-	input := map[string]any{"dry_run": true}
-	if o.Profile != "" {
-		input["instance_id"] = o.Profile
-	}
-	if action := controlplane.UIOperation(o).ConnectionAction(); action != "" {
-		input["action"] = action
-	}
-	var raw json.RawMessage
-	if err := client.request(ctx, http.MethodPost, connectionOperationPath(o.Operation)+"/reconcile", input, &raw); err != nil {
-		return controlplane.ConnectionOperationReceipt{}, false, err
-	}
-	var preview controlplane.ConnectionOperationReceipt
-	if err := json.Unmarshal(raw, &preview); err != nil {
-		return controlplane.ConnectionOperationReceipt{}, false, err
-	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &fields); err != nil {
-		return preview, false, err
-	}
-	_, hasRevision := fields["revision"]
-	return preview, hasRevision, nil
-}
-
-func (c ProjectControlClient) confirmedConnectionRejection(ctx context.Context, o generationUIOperation, err error) bool {
-	var response *ControlResponseError
-	if !errors.As(err, &response) || response.Status != http.StatusConflict || response.Phase != "pre_mutation" {
-		return false
-	}
-	receipt, reqErr := controlDo[controlplane.ConnectionOperationReceipt](ctx, c, http.MethodGet, connectionOperationPath(o.Operation), nil)
-	return reqErr == nil && connectionReceiptMatches(o, receipt) && receipt.Recorded && receipt.Status == "complete" && receipt.Outcome == "rejected"
-}
-
-func canSafelyUnlockPreview(p controlplane.ConnectionOperationReceipt) bool {
-	return (p.Recorded || p.Status == "unrecorded") && p.Reconcilable && p.Phase != "post_mutation"
-}
-
-func (a *Controller) reviewConnectionOperation(o generationUIOperation) {
-	s := &a.integrations
-	client, ok := a.accessClient()
-	if !ok || s.Busy || s.Loading || !a.canDispatch() || !o.IsConnection() || !o.Valid() {
-		return
-	}
-	s.Busy, s.Error, s.Message = true, "", ""
-	s.clearPendingReconcile(o.Operation)
-	a.goTimeout(20*time.Second, func(ctx context.Context) func() {
-		receipt, err := client.connectionOperation(ctx, o.Operation)
-		var preview controlplane.ConnectionOperationReceipt
-		complete := err == nil && receipt.Recorded && receipt.Status == "complete" && connectionReceiptMatches(o, receipt) &&
-			(receipt.Outcome == "rejected" || receipt.Result == nil || receipt.Result.Connection.ID == "" || receipt.Result.Connection.ID == o.Profile)
-		var previewErr error
-		var hasRevision bool
-		if err == nil && !complete && (!receipt.Recorded || receipt.Status != "complete") && connectionReceiptMatches(o, receipt) {
-			preview, hasRevision, previewErr = previewPendingConnection(ctx, client, o)
-		}
-		if !connectionReceiptMatches(o, receipt) || !connectionReceiptMatches(o, preview) || previewErr != nil || preview.Status == "" && !preview.Recorded {
-			preview, hasRevision = controlplane.ConnectionOperationReceipt{}, false
-			if receipt.Recorded && connectionReceiptMatches(o, receipt) {
-				preview, preview.Reconcilable = receipt, false
-			}
-		}
-		if receipt.Recorded && connectionReceiptMatches(o, receipt) {
-			preview.Recorded = true
-			if receipt.Phase == "post_mutation" {
-				preview.Phase = receipt.Phase
-			}
-			if receipt.Status == "unknown" {
-				preview.Status = receipt.Status
-			}
-		}
+	a.goTimeout(60*time.Second, func(ctx context.Context) func() {
+		payload := map[string]any{"expected_revision": rev, "operation_id": integrationOperation(), "reviewed_sha": preview.ReviewedSHA}
+		_, err := controlDo[controlplane.TraeHooksRepairResult](ctx, client, http.MethodPost, connectionActionPath(id, "repair-trae-hooks"), payload)
+		directory, readErr := controlDo[ConnectionsDirectory](ctx, client, "GET", "/api/connections", nil)
 		return func() {
 			s.Busy = false
+			if readErr == nil {
+				s.Connections = directory
+			}
 			if err != nil {
-				s.Error = "无法读取 Agent 原操作回执，请重新核对。"
+				setMap(&s.ItemMessages, id, ControlUserError(err))
 				return
 			}
-			if complete {
-				msg := ternary(receipt.Outcome == "rejected", "原接入操作已确认拒绝。"+formatControlConflictMessage(receipt.ErrorCode, receipt.Phase), "Agent 原操作回执已核对。")
-				a.finishPendingConnection(o.Operation, msg)
-				return
-			}
-			setMap(&s.PendingReconcile, o.Operation, preview)
-			setMap(&s.PendingReconcileHasRevision, o.Operation, hasRevision)
-			if canSafelyUnlockPreview(preview) {
-				s.Message = "已核对该待确认操作：服务端确认未写入宿主文件，可点击「安全解锁」解除锁定。"
-			} else {
-				s.Message = "该操作存在写入歧义或状态未确认，已保留原记录，请人工核对或交给 Agent 排障。"
-				if previewErr != nil {
-					s.Error = ControlUserError(previewErr)
-				}
-			}
+			s.Message, s.MessageScope = "TRAE Hooks 已修复，原配置已备份。", "connections"
+			a.RefreshProjectDirectory()
 		}
 	})
-}
-
-func (a *Controller) reconcilePendingConnectionOperation(o generationUIOperation) {
-	s := &a.integrations
-	client, ok := a.accessClient()
-	preview, pending := s.PendingReconcile[o.Operation], s.pendingConnection(o.Profile)
-	if !ok || s.Busy || s.Loading || !a.canDispatch() || pending == nil || *pending != o || !o.Valid() || !canSafelyUnlockPreview(preview) {
-		return
-	}
-	s.Busy, s.Error, s.Message = true, "", ""
-	revision := ternary(s.PendingReconcileHasRevision[o.Operation], preview.Revision, s.Connections.Revision)
-	a.goTimeout(20*time.Second, func(ctx context.Context) func() {
-		receipt, err := client.reconcilePendingOperationFor(ctx, o.Operation, revision, o.Profile, controlplane.UIOperation(o).ConnectionAction())
-		return func() {
-			s.Busy = false
-			if err != nil {
-				s.clearPendingReconcile(o.Operation)
-				if IsControlErrorCode(err, http.StatusConflict, ambiguousConnectionOperation) {
-					s.PendingReconcile[o.Operation] = controlplane.ConnectionOperationReceipt{}
-				}
-				s.Error = ControlUserError(err)
-				return
-			}
-			if !connectionReceiptMatches(o, receipt) || !receipt.Recorded || !(receipt.Reconciled || receipt.SafeToUnlock || receipt.AlreadyComplete ||
-				(receipt.Status == "complete" && receipt.Outcome == "rejected")) {
-				s.PendingReconcile[o.Operation] = controlplane.ConnectionOperationReceipt{}
-				delete(s.PendingReconcileHasRevision, o.Operation)
-				s.Error = "解锁回执尚未确认，已保留原记录，请重新核对。"
-				return
-			}
-			a.finishPendingConnection(o.Operation, "已安全解锁该连接操作。")
-		}
-	})
-}
-
-func (a *Controller) reviewHostStateForPendingOperation(o generationUIOperation) {
-	s := &a.integrations
-	client, ok := a.accessClient()
-	if !ok || s.Busy || s.Loading || !a.canDispatch() || !o.IsConnection() || !o.Valid() {
-		return
-	}
-	s.Busy, s.Error, s.Message = true, "", ""
-	a.goTimeout(20*time.Second, func(ctx context.Context) func() {
-		directory, reviewErr := controlDo[ConnectionsDirectory](ctx, client, http.MethodGet, "/api/connections", nil)
-		if reviewErr == nil {
-			_, reviewErr = client.reviewConnection(ctx, o.Profile, directory.Revision, integrationOperation())
-		}
-		var receipt controlplane.ConnectionOperationReceipt
-		receiptRead := false
-		if reviewErr == nil {
-			var err error
-			receipt, err = client.connectionOperation(ctx, o.Operation)
-			receiptRead = err == nil && connectionReceiptMatches(o, receipt)
-		}
-		terminal := receiptRead && receipt.Recorded && (receipt.Status == "complete" || receipt.Reconciled || receipt.AlreadyComplete || receipt.SafeToUnlock)
-		var refreshErr error
-		if !terminal {
-			directory, refreshErr = controlDo[ConnectionsDirectory](ctx, client, http.MethodGet, "/api/connections", nil)
-		}
-		return func() {
-			s.Busy = false
-			if terminal {
-				a.finishPendingConnection(o.Operation, "已核对连接状态并确认原操作回执。")
-				return
-			}
-			if refreshErr == nil {
-				a.acceptConnectionsDirectory(directory)
-				s.ConnectionsLoaded = true
-			}
-			s.ConnectionsError = ControlUserError(refreshErr)
-			if receiptRead {
-				receipt.Reconcilable = false
-				setMap(&s.PendingReconcile, o.Operation, receipt)
-				delete(s.PendingReconcileHasRevision, o.Operation)
-			}
-			if reviewErr != nil {
-				s.Error = "无法核对连接状态，原操作仍待确认。" + ControlUserError(reviewErr)
-			} else {
-				s.Message = "已核对连接状态，原操作回执仍待确认，请重新核对。"
-			}
-		}
-	})
-}
-
-func (a *Controller) finishPendingConnection(operation, message string) {
-	if a.finishGenerationOperation(operation) {
-		s := &a.integrations
-		s.clearPendingReconcile(operation)
-		s.Message = message
-		a.RefreshIntegrations()
-	}
 }
 
 // --- Agent Takeover Prompts ---

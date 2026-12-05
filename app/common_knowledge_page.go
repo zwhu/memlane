@@ -1,11 +1,8 @@
 package app
 
 import (
-	"context"
 	"fmt"
-	"net/http"
 	"strings"
-	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
@@ -31,10 +28,6 @@ func resetCommonPagination(s *pane) {
 func (a *App) beginCommonDraft(item *Item) {
 	e := &a.commonEdit
 	a.projectUI.InfoOpen = false
-	if e.DeleteSubmitted {
-		e.Message = "先核对原删除结果，再开始新的修改。"
-		return
-	}
 	if commonHasDraft(*e) || e.Busy {
 		e.Open = true
 		return
@@ -76,13 +69,10 @@ func (a *App) commonListHeader(c *ui.Context) {
 		label, icon := "新增通用记忆", v4IconPlus
 		if commonHasDraft(*e) {
 			label, icon = "继续草稿", nil
-			if e.Submitted {
-				label = "查看保存结果"
-			}
 		}
 		p, ok := a.current()
 		v4SmallButton(c, label, icon, func() { a.beginCommonDraft(nil) }).
-			Disabled(a.Config.ProjectControl == nil || !ok || p.Dataset == "" || e.DeleteSubmitted)
+			Disabled(a.Config.ProjectControl == nil || !ok || p.Dataset == "")
 		refreshAction(c, "刷新通用记忆", func() { resetCommonPagination(s); a.load(s) })
 	})
 }
@@ -111,7 +101,7 @@ func (a *App) commonFilterBar(c *ui.Context) {
 			selectOpts[i] = v4SelectOption{Value: opt, Label: opt}
 		}
 		v4Select(c, "common-library-select", "通用记忆库", sel, selectOpts,
-			e.Open || e.Busy || (e.Submitted && !e.Completed) || e.DeleteSubmitted, false,
+			e.Open || e.Busy, false,
 			func(next string) {
 				for n, label := range options {
 					if label == next {
@@ -155,35 +145,19 @@ func (a *App) commonKnowledgePage(c *ui.Context) {
 				if !e.Open && e.Message != "" {
 					homeText(c, e.Message, homeMeta).MaxLines(3)
 				}
-				if e.DeleteSubmitted {
-					v4SmallButton(c, "核对原删除结果", nil, a.confirmCommonDeletion).Disabled(e.Busy)
-				}
 			})
 			a.commonKnowledgeList(c, s)
 			appFooter(c, "通用记忆分页栏").Padding(0, sp4).Gap(sp2).Children(func() {
 				homeText(c, projectListStatus(s), homeMeta)
 				ui.Spacer(c)
-				pageNum, prevDisabled := s.Offset/30+1, s.Offset == 0 || s.Loading
-				if s.CommonV2Mode {
-					pageNum, prevDisabled = s.CommonPageIndex+1, (s.CommonPageIndex == 0 && !s.CommonHasPrev) || s.Loading
-				}
+				pageNum, prevDisabled := s.CommonPageIndex+1, (s.CommonPageIndex == 0 && !s.CommonHasPrev) || s.Loading
 				v4SmallButton(c, "上一页", nil, func() {
-					if s.CommonV2Mode {
-						a.stepCommonKnowledge(s, -1)
-					} else {
-						s.Offset = max(0, s.Offset-30)
-						a.load(s)
-					}
+					a.stepCommonKnowledge(s, -1)
 				}).Disabled(prevDisabled)
 				ui.Text(c, fmt.Sprint(pageNum)).Font(fontUI).FontSize(fsCaption).FontFeatures("tnum").TextColor(tok.Text3).SingleLine()
 				v4SmallButton(c, "下一页", nil, func() {
-					if s.CommonV2Mode {
-						a.stepCommonKnowledge(s, 1)
-					} else {
-						s.Offset += 30
-						a.load(s)
-					}
-				}).Disabled(!s.More || s.Loading || (s.CommonV2Mode && s.CommonNextCursor == ""))
+					a.stepCommonKnowledge(s, 1)
+				}).Disabled(!s.More || s.Loading || s.CommonNextCursor == "")
 			})
 		})
 	}, func() {
@@ -255,7 +229,7 @@ func (a *App) commonListItem(c *ui.Context, s *pane, i Item, index int, selected
 		switch {
 		case i.ReadingState == "failed":
 			homeText(c, "标题读取失败", homeMeta)
-			v4SmallButton(c, "重试读取", nil, func() { a.retryReadingTitle(s, i) })
+			v4SmallButton(c, "重试读取", nil, func() { a.selectItem(s, i) })
 		case preview == "":
 			ui.Column(c).FillWidth().MinHeight(38).Gap(8).Justify(ui.Center).Children(func() {
 				ui.Box(c).FillWidth().Height(11).Radius(radiusSmall).Background(tok.Fill2)
@@ -293,16 +267,12 @@ func (a *App) commonReadActions(c *ui.Context, i Item) {
 		return
 	}
 	e := &a.commonEdit
-	pending := e.Submitted && !e.Completed
 	label := "编辑"
 	if commonHasDraft(*e) {
 		label = "继续草稿"
-		if pending {
-			label = "查看保存结果"
-		}
 	}
-	v4SmallButton(c, label, nil, func() { a.beginCommonDraft(&i) }).Disabled(e.Busy || e.DeleteSubmitted)
-	v4DangerOutlineButton(c, "删除", true, func() { d := *i.Document; e.Delete = &d; e.Message = "" }).Disabled(e.Busy || pending || e.DeleteSubmitted)
+	v4SmallButton(c, label, nil, func() { a.beginCommonDraft(&i) }).Disabled(e.Busy)
+	v4DangerOutlineButton(c, "删除", true, func() { d := *i.Document; e.Delete = &d; e.Message = "" }).Disabled(e.Busy)
 }
 
 func commonReadingParts(i Item) (CommonDraft, bool) {
@@ -414,76 +384,15 @@ func (a *App) commonMarkdown(c *ui.Context, key, body string) {
 
 func (a *App) commonDeletionBanner(c *ui.Context, i Item) {
 	e := &a.commonEdit
-	if !e.DeleteSubmitted {
-		asking := true
-		reading.ConfirmDelete(c, &tok.Tokens, &asking, i.ID, e.Busy,
-			func() { e.Delete = nil }, func() { a.deleteCommonKnowledge(*i.Document) })
-		return
-	}
-	ui.Row(c).Shrink(0).Padding(sp2, sp10).Gap(sp3).AlignItems(ui.Center).
-		BorderWidth(0, 0, 1, 0).BorderColor(tok.Danger.Alpha(.35)).Background(tok.Danger.Alpha(.08)).Children(func() {
-		v4StatusDot(c, "fail")
-		ui.Text(c, "删除结果尚未确认，请核对原操作，不重复删除。").Font(fontUI).FontSize(fsCaption).TextColor(tok.Text1).Grow(1).MinWidth(0).MaxLines(2)
-		v4SmallButton(c, "核对原删除结果", nil, a.confirmCommonDeletion).Disabled(e.Busy)
-	})
-}
-
-func (a *App) confirmCommonDeletion() {
-	e := &a.commonEdit
-	if e.Busy || !a.syncReadingIdentity() || !e.DeleteSubmitted || e.Delete == nil {
-		return
-	}
-	e.Busy = true
-	d, p, op, authEpoch := *e.Delete, e.DeleteTarget, e.Generation, a.authEpoch
-	control, ok := a.accessClient()
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-		defer cancel()
-		var present bool
-		var err error
-		if ok {
-			var controller reading.CommonController
-			controller, err = commonControllerFor(control)
-			if err == nil {
-				_, err = controller.Get(ctx, d.ID)
-			}
-			present = err == nil
-			if reading.Status(err, 404) || settings.IsControlErrorCode(err, http.StatusNotFound, "document_not_found") {
-				err = nil
-			}
-		} else {
-			err = fmt.Errorf("控制面服务不可用，无法核对官方删除结果")
-		}
-		a.Update(func() {
-			if op != a.commonEdit.Generation {
-				return
-			}
-			e.Busy = false
-			if authEpoch != a.authEpoch || !a.syncReadingIdentity() {
-				return
-			}
-			if err != nil {
-				e.Message = "删除结果仍未确认：" + err.Error()
-				return
-			}
-			if present {
-				e.DeleteSubmitted = false
-				e.Message = "官方仍保留此条记忆；可重新确认删除，未自动重发。"
-				return
-			}
-			e.DeleteSubmitted, e.Delete, e.Message = false, nil, "已核对：官方记忆已移除"
-			a.applyKnowledgeDocumentDeleted(Item{ID: d.ID, Dataset: p.Dataset, Kind: "知识", Date: documentDate(d), Document: &d}, false)
-			if cur, ok := a.current(); ok && a.page == "通用知识" && cur.Dataset == p.Dataset {
-				a.load(a.state())
-			}
-		})
-	}()
+	asking := true
+	reading.ConfirmDelete(c, &tok.Tokens, &asking, i.ID, e.Busy,
+		func() { e.Delete = nil }, func() { a.deleteCommonKnowledge(*i.Document) })
 }
 
 func (a *App) commonKnowledgeEditor(c *ui.Context) {
 	e := &a.commonEdit
 	_, h := c.Size()
-	locked := e.Busy || e.Submitted
+	locked := e.Busy
 	gen := fmt.Sprint(e.Generation)
 	ui.Column(c).Grow(1).MinWidth(0).MinHeight(0).Background(tok.Bg).Children(func() {
 		ui.Row(c).Label("通用记忆编辑工具栏").Height(listHeaderH).Shrink(0).Padding(0, sp10).AlignItems(ui.Center).
@@ -492,9 +401,6 @@ func (a *App) commonKnowledgeEditor(c *ui.Context) {
 				title := "新增通用记忆"
 				if e.Existing != nil {
 					title = "编辑通用记忆"
-				}
-				if e.Submitted {
-					title = "保存结果"
 				}
 				ui.Text(c, title).Font(fontUI).FontSize(fsBody).FontWeight(550).TextColor(tok.Text1).SingleLine()
 				ui.Spacer(c)
@@ -546,22 +452,6 @@ func (a *App) commonKnowledgeEditor(c *ui.Context) {
 						}
 					}
 				})
-				if e.Submitted {
-					ui.Column(c).FillWidth().Padding(sp3, sp4).Gap(sp2).BorderWidth(1, 0, 0, 0).BorderColor(tok.Border).Background(tok.Fill1).Radius(radius).Children(func() {
-						saved, proc := "待核对", e.Processing
-						if e.SaveVerified {
-							saved = "已核对"
-						}
-						if proc == "" {
-							proc = "待核对"
-						}
-						homeText(c, "正文保存："+saved, homeBody).FontSize(fsFootnote)
-						homeText(c, "提炼状态："+proc, homeBody).FontSize(fsFootnote)
-						if e.Receipt.PipelineRunID != "" {
-							homeText(c, "原提炼记录："+e.Receipt.PipelineRunID, homeMeta).MaxLines(2)
-						}
-					})
-				}
 				if e.Message != "" {
 					homeText(c, e.Message, homeBody).FontSize(fsFootnote).LineHeight(1.7)
 				}
@@ -570,31 +460,13 @@ func (a *App) commonKnowledgeEditor(c *ui.Context) {
 		appFooter(c, "通用记忆编辑栏").Padding(0, sp6).Gap(sp2).Children(func() {
 			status := "仅保存在当前编辑草稿"
 			if e.Busy {
-				status = "正在核对官方操作…"
-			} else if e.Submitted {
-				status = "本次已提交，不重复发送"
+				status = "正在保存…"
 			}
 			homeText(c, status, homeMeta).Grow(1).MinWidth(0).MaxLines(2)
-			if !e.Submitted {
-				v4SmallButton(c, "放弃草稿", nil, func() { a.commonPage.Discard = true }).Disabled(e.Busy)
-			}
+			v4SmallButton(c, "放弃草稿", nil, func() { a.commonPage.Discard = true }).Disabled(e.Busy)
 			v4OutlineButton(c, "返回阅读", nil, func() { e.Open = false }).Disabled(e.Busy)
-			if e.Submitted {
-				ui.PrimaryButton(c, "核对保存结果").OnClick(a.confirmCommonKnowledge).Disabled(e.Busy)
-				if e.SaveVerified && (e.Processing == "已完成" || strings.HasPrefix(e.Processing, "失败")) {
-					v4OutlineButton(c, "完成", nil, func() { e.Completed = true; e.Open = false })
-				} else {
-					v4SmallButton(c, "结束本次记录", nil, func() {
-						cat := e.Category
-						a.commonGeneration++
-						a.commonEdit = commonEditorState{Generation: a.commonGeneration, Category: cat}
-						a.commonPage = commonKnowledgePageState{}
-					}).Disabled(e.Busy)
-				}
-			} else {
-				_, err := e.Draft.FormatDocument()
-				ui.PrimaryButton(c, "保存").OnClick(a.saveCommonKnowledge).Disabled(e.Busy || err != nil)
-			}
+			_, err := e.Draft.FormatDocument()
+			ui.PrimaryButton(c, "保存").OnClick(a.saveCommonKnowledge).Disabled(e.Busy || err != nil)
 		})
 	})
 	reading.ConfirmDiscard(c, &tok.Tokens, &a.commonPage.Discard, func() {

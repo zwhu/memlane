@@ -3,6 +3,7 @@ package settings
 import (
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -36,7 +37,8 @@ func TestFirstMemoryGuideContinuesAcrossOverviewAndOpensExactTargets(t *testing.
 		_ = writeJSON(w, p)
 	}))
 	defer server.Close()
-	a := setupLayoutFixture()
+	a := newTestHost(Config{ConfigFile: filepath.Join(t.TempDir(), "runtime.json")}, nil)
+	a.initialSetup = false
 	a.config.FirstInstall = &bootstrap.FirstInstallation{StoreID: "store"}
 	a.config.ProjectControl = readingControlConfig(t, server.URL)
 	a.config.Projects = []Project{{ID: "p", Dataset: "ds"}}
@@ -45,13 +47,8 @@ func TestFirstMemoryGuideContinuesAcrossOverviewAndOpensExactTargets(t *testing.
 	a.host.Router = router
 	updates := make(chan func(), 8)
 	a.dispatch = func(fn func()) { updates <- fn }
-	a.showOnboardingDone("pi · sample")
 	tt := ui.NewTester(func(c *ui.Context) {
-		if a.initialSetup {
-			a.ViewOnboarding(c)
-		} else {
-			a.ViewFirstMemoryGuide(c)
-		}
+		a.ViewFirstMemoryGuide(c)
 	}, 1200, 820)
 	nextStartupUpdate(t, updates)()
 	tt.Frame()
@@ -80,7 +77,8 @@ func TestFirstMemoryGuideContinuesAcrossOverviewAndOpensExactTargets(t *testing.
 }
 
 func TestFirstMemoryGuideShowsReceiptFailuresAndConnectionReadErrors(t *testing.T) {
-	a := setupLayoutFixture()
+	a := newTestHost(Config{ConfigFile: filepath.Join(t.TempDir(), "runtime.json")}, nil)
+	a.initialSetup = true
 	a.initialSetup = false
 	a.integrations = IntegrationState{Loaded: true, GenerationLoaded: true}
 	check := func(state, hint, action string) {

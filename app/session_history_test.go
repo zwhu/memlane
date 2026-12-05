@@ -535,7 +535,8 @@ func TestReviewFixBodyValidationSessionUserIDAndPendingDocs(t *testing.T) {
 				Features: []string{"local_body_fastpath_v2", "raw_records_v2"},
 			})
 		case "/api/knowledge/ds-1/doc-null/body":
-			_, _ = w.Write([]byte(`{"document_id":"doc-null","dataset_id":"ds-1","content":""}`))
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":"not_found"}`))
 		case "/api/knowledge/ds-1/doc-mismatch/body":
 			_ = json.NewEncoder(w).Encode(api.DocumentBody{
 				DocumentID: "other-id", DatasetID: "ds-1", Content: "wrong doc",
@@ -567,15 +568,11 @@ func TestReviewFixBodyValidationSessionUserIDAndPendingDocs(t *testing.T) {
 	resMis, errMis := a.Client.read(ctx, Item{ID: "doc-mismatch", Dataset: "ds-1", Kind: "知识", Document: &dMis})
 	requiref(t, !(errMis == nil || resMis.BodyLoaded), "mismatched id must fail without BodyLoaded=true: err=%v loaded=%v", errMis, resMis.BodyLoaded)
 
-	// 2. ReadingTitles cache hits preserve BodyTruncated=true.
+	// 2. Direct document read preserves BodyTruncated=true.
 	dTrunc := Document{ID: "doc-trunc", Dataset: "ds-1", ContentHash: "h-trunc"}
 	itemTrunc := Item{ID: "doc-trunc", Dataset: "ds-1", Kind: "知识", Document: &dTrunc}
-	firstRead, err := a.titles.read(ctx, a.Client, itemTrunc, "g1", true, true)
-	requiref(t, !(err != nil || !firstRead.BodyTruncated), "first read expected BodyTruncated=true, got err=%v trunc=%v", err, firstRead.BodyTruncated)
-	cachedRead, err := a.titles.read(ctx, a.Client, itemTrunc, "g1", false, true)
-	requiref(t, !(err != nil || !cachedRead.BodyTruncated), "titles.read cache hit dropped BodyTruncated: err=%v trunc=%v", err, cachedRead.BodyTruncated)
-	cachedFast, ok := a.titles.cachedItem(a.Client, itemTrunc, "g1")
-	requiref(t, !(!ok || !cachedFast.BodyTruncated), "titles.cachedItem dropped BodyTruncated: ok=%v trunc=%v", ok, cachedFast.BodyTruncated)
+	firstRead, err := readDocumentItem(ctx, a.Client, itemTrunc)
+	requiref(t, !(err != nil || !firstRead.BodyLoaded || firstRead.Body != "truncated content"), "first read expected loaded body, got err=%v loaded=%v body=%q", err, firstRead.BodyLoaded, firstRead.Body)
 
 	// 3. Session Item.Key() distinguishes same session_id across different user_id owners, and loadMoreSubagents sends user_id.
 	sA := Item{ID: "shared-sid", Dataset: "ds-1", Kind: "会话", Session: &Session{ID: "shared-sid", Dataset: "ds-1", User: "user-A"}}
@@ -766,8 +763,6 @@ func TestSubagentUILinkingQAsToolsAndReturnLightDark(t *testing.T) {
 		case "/api/capabilities":
 			http.NotFound(w, r)
 		case "/api/raw-records":
-			http.NotFound(w, r)
-		case "/api/projects/p-sub/raw-records":
 			_ = writeJSON(w, feed)
 		case "/api/raw-records/session-history":
 			sid := r.URL.Query().Get("session_id")

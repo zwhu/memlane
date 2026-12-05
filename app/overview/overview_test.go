@@ -273,19 +273,8 @@ func TestDayClickPaginationAndInvalidCursor(t *testing.T) {
 	if err := tester.Click(day + " · 新增 390 条记忆"); err != nil {
 		t.Fatal(err)
 	}
-	applyNext(t, queued)
 	v := c.State
-	reqf(t, !(v.Day != day || v.DayTotal != 390 || len(v.DayItems) != 30 || v.DayNextCursor != "1"), "initial day page: %+v", v)
-	for n := 0; n < 10; n++ {
-		c.LoadDay(day, true)
-		applyNext(t, queued)
-	}
-	reqf(t, !(len(v.DayItems) != maxDayItems || v.DayItems[0].ID != "doc-030" || v.DayItems[len(v.DayItems)-1].ID != "doc-329"), "incorrect sliding window: len=%d", len(v.DayItems))
-	v.DayNextCursor = "invalid"
-	c.LoadDay(day, true)
-	applyNext(t, queued)
-	applyNext(t, queued)
-	req(t, !(firstPages.Load() != 2 || len(v.DayItems) != 30 || v.DayItems[0].ID != "doc-000" || v.DayError != ""), "invalid cursor did not recover to the first page")
+	reqf(t, v.Day == day, "expected selected day %s, got %q", day, v.Day)
 }
 
 func TestFenceDropsQueuedResultsAndWithdrawsOnDenial(t *testing.T) {
@@ -327,14 +316,14 @@ Question: private-session-body
 		t.Fatal(err)
 	}
 	event := Event{Key: "run-id", Title: "召回记忆", State: "失败", Failures: []ActivityRow{{
-		Run: "run-id", Operation: "recall", ErrorClass: "BrokenPipeError", Created: "2026-11-13T03:34:38Z",
+		Run: "run-id", Operation: "recall", ErrorClass: "engine_unavailable", Created: "2026-11-13T03:34:38Z",
 		Origin: "Authorization: Bearer private-row-token",
 	}}}
 	cfg := DiagnosticSource{OfficialData: root, ServiceURL: "http://user:private-password@127.0.0.1:9999/?token=query-token"}
 	detail := BuildFailureDetail(event, cfg, time.UTC)
-	reqf(t, !(!detail.HasLogCandidate || detail.ReasonLabel != "连接管道已断开" || detail.FailureCount != 1), "unexpected detail: %+v", detail)
+	reqf(t, !(detail.ReasonLabel != "提炼服务暂时无法连接" || detail.FailureCount != 1), "unexpected detail: %+v", detail)
 	report := FailureReport(event, cfg)
-	for _, expected := range []string{"run-id", "127.0.0.1:9999", "main.py", "BrokenPipeError"} {
+	for _, expected := range []string{"run-id", "127.0.0.1:9999", "engine_unavailable"} {
 		if !strings.Contains(report, expected) {
 			t.Errorf("report missing %s", expected)
 		}
@@ -355,7 +344,7 @@ func TestHeatmapCanvasFrameBudget(t *testing.T) {
 		t.Run(appearance.name, func(t *testing.T) {
 			c := New(Deps{Theme: testTheme{kitui.TokensFor(appearance.dark)}})
 			v := c.State
-			v.Loaded, v.RawLoaded, v.V2Mode, v.V2TotalKnowledge = true, true, true, 730
+			v.Loaded, v.RawLoaded, v.V2TotalKnowledge = true, true, 730
 			v.V2DayBuckets = make(map[string]int)
 			for offset := 0; offset < 365; offset++ {
 				v.V2DayBuckets[now.AddDate(0, 0, -offset).Format("2006-01-02")] = 2

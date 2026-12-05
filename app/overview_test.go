@@ -53,7 +53,7 @@ func TestOverviewBootstrapUsesScopedTotalsAndSourceDayBuckets(t *testing.T) {
 	}))
 	defer server.Close()
 	cfg := Config{ServiceURL: server.URL, ProjectControl: readingControlConfig(t, server.URL),
-		Projects: []Project{{Dataset: "p", CodeDataset: "code"}, {Dataset: "p"}}, Common: []Project{{Dataset: "p"}}}
+		Projects: []Project{{Dataset: "p"}, {Dataset: "p"}}, Common: []Project{{Dataset: "p"}}}
 	a := New(cfg, nil)
 	a.access.Loaded = true
 	updates := make(chan func(), 16)
@@ -288,42 +288,6 @@ func TestOverviewOpenLocatesSecondPageAndScrollsToTarget(t *testing.T) {
 	a.load(s)
 	drainReading(t, updates, func() bool { return !s.Loading && !s.Reading })
 	require(t, !(s.Selected == nil || s.Selected.ID != "58" || s.Error != ""), "refresh lost a located target", s.Error)
-}
-
-func TestOverviewTitlesCoverAllTwentyDisplayedRows(t *testing.T) {
-	var reads atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		reads.Add(1)
-		parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/knowledge/"), "/")
-		docID := ""
-		if len(parts) >= 2 {
-			docID = parts[1]
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"dataset_id":  "ds",
-			"document_id": docID,
-			"content":     "A real readable knowledge title.",
-			"mime_type":   "text/plain",
-		})
-	}))
-	defer server.Close()
-	a := New(Config{ProjectControl: readingControlConfig(t, server.URL)}, nil)
-	updates := make(chan func(), 25)
-	a.Update = func(fn func()) { updates <- fn }
-	for n := 0; n < 20; n++ {
-		d := Document{ID: fmt.Sprint(n), Dataset: "ds", Name: "text_0123456789abcdef0123456789abcdef"}
-		a.overviewState.Snapshot.Knowledge = append(a.overviewState.Snapshot.Knowledge, Item{ID: d.ID, Dataset: d.Dataset, Kind: "知识", Document: &d})
-	}
-	a.startRecentTitles(a.overviewState.Snapshot.Knowledge)
-	drainReading(t, updates, func() bool {
-		for _, row := range a.overviewState.Snapshot.Knowledge {
-			if row.ReadingState != "ready" {
-				return false
-			}
-		}
-		return true
-	})
-	require(t, !(reads.Load() != 20 || a.overviewState.Snapshot.Knowledge[19].Title != "A real readable knowledge title."), "displayed titles beyond the eighth row were skipped", reads.Load())
 }
 
 func TestDetailTitleBackfillsOnlyMatchingOverviewVersion(t *testing.T) {
@@ -609,18 +573,14 @@ func TestScalingP1OverviewV2BootstrapAndDayDrilldown(t *testing.T) {
 	a.loadOverview()
 	drainReading(t, updates, func() bool { return a.overviewState.Loaded && !a.overviewState.Loading })
 
-	requiref(t, !(!a.overviewState.V2Mode || a.overviewState.V2TotalKnowledge != 50000 || a.overviewState.Snapshot.Raw != 1200), "unexpected overview v2 state: v2=%v total=%d raw=%d", a.overviewState.V2Mode, a.overviewState.V2TotalKnowledge, a.overviewState.Snapshot.Raw)
+	requiref(t, !(a.overviewState.V2TotalKnowledge != 50000 || a.overviewState.Snapshot.Raw != 1200), "unexpected overview v2 state: total=%d raw=%d", a.overviewState.V2TotalKnowledge, a.overviewState.Snapshot.Raw)
 	if got := a.trayTodayMemoryCount(time.Now()); got != 17 {
 		t.Fatalf("expected trayTodayMemoryCount=17 from V2DayBuckets, got %d", got)
 	}
 
-	// Day drilldown page 1 + cursor page 2.
+	// Day selection filters locally without hitting retired /api/overview/day.
 	a.selectOverviewDay("2026-11-20")
-	drainReading(t, updates, func() bool { return !a.overviewState.DayLoading && len(a.overviewState.DayItems) == 1 })
-	requiref(t, !(a.overviewState.DayTotal != 35 || !a.overviewState.DayHasMore || a.overviewState.DayNextCursor != "day-c2"), "unexpected day page 1 state: total=%d more=%v cursor=%q", a.overviewState.DayTotal, a.overviewState.DayHasMore, a.overviewState.DayNextCursor)
-	a.loadOverviewDay("2026-11-20", true)
-	drainReading(t, updates, func() bool { return !a.overviewState.DayLoading && len(a.overviewState.DayItems) == 2 })
-	requiref(t, !(a.overviewState.DayHasMore || dayCalls.Load() != 2), "expected 2 day cursor calls and DayHasMore=false, got calls=%d more=%v", dayCalls.Load(), a.overviewState.DayHasMore)
+	requiref(t, a.overviewState.Day == "2026-11-20" && dayCalls.Load() == 0, "expected local day selection, day=%q calls=%d", a.overviewState.Day, dayCalls.Load())
 
 	// 503 catalog_index_rebuilding must Fail-Closed and NEVER fall back to /api/overview/bootstrap.
 	rebuildFail.Store(true)
@@ -667,7 +627,6 @@ func TestReviewFixOverviewRawCountKPIAndV2DayVirtualization(t *testing.T) {
 	a.overviewState.ScopeKey = a.overviewScope()
 	a.overview.RefreshAt = time.Now().Add(time.Hour)
 	a.overviewState.Loaded = true
-	a.overviewState.V2Mode = true
 	a.overviewState.Day = "2026-11-21"
 	a.overviewState.V2DayBuckets = map[string]int{"2026-11-21": 250}
 	dayItems := make([]Item, 120)
@@ -679,13 +638,12 @@ func TestReviewFixOverviewRawCountKPIAndV2DayVirtualization(t *testing.T) {
 			ReadingState: "ready", Document: &doc,
 		}
 	}
-	a.overviewState.DayItems = dayItems
-	a.overviewState.DayHasMore = true
+	a.overviewState.Snapshot.Knowledge = dayItems
 	for _, pref := range []string{appearanceLight, appearanceDark} {
 		a.setAppearancePreference(pref)
 		tt := ui.NewTester(a.View, 1200, 820)
 		tt.Frame()
-		requiref(t, !(!tt.HasText("当日记忆 000") || !tt.HasText("加载更多")), "[%s] virtualized v2 day list did not render expected rows/load-more", pref)
+		requiref(t, !(!tt.HasText("当日记忆 000") || !tt.HasText("显示全部")), "[%s] day list did not render expected rows/show-all", pref)
 	}
 	requiref(t, bodyHits.Load() == 0, "expected 0 secondary body HTTP calls for v2 overview rows, got %d", bodyHits.Load())
 }
@@ -888,7 +846,6 @@ func TestReviewFixAnchorPositioningAndBidirectionalWindow300(t *testing.T) {
 		s.Items[i] = catalogItemToItem(makeV2Item(50+i), "")
 	}
 	s.ListSelection = 10
-	s.Knowledge.V2Mode = true
 	s.Knowledge.HasPrev = true
 	s.Knowledge.PrevCursor = "" // Simulates front-trimmed window!
 	a.prependKnowledgeBatch(s)
@@ -909,7 +866,7 @@ func TestReviewFixAnchorPositioningAndBidirectionalWindow300(t *testing.T) {
 	s.More = true
 	a.appendKnowledgeBatch(s)
 	drainReading(t, updates, func() bool { return !s.Knowledge.Appending && !s.Loading && resetFilterCategory.Load() != nil })
-	requiref(t, !(!s.Knowledge.V2Mode || resetFilterCategory.Load() != "踩坑经验"), "invalid_cursor must stay in V2Mode and reload same filter, v2=%v cat=%v", s.Knowledge.V2Mode, resetFilterCategory.Load())
+	requiref(t, resetFilterCategory.Load() == "踩坑经验", "invalid_cursor must reload same filter, cat=%v", resetFilterCategory.Load())
 
 	// 6. CC2-P0-03: Common Knowledge deep-page anchor supports bidirectional paging:
 	// locate(c-0065) -> next (80..109) -> prev (back to anchor 50..79, NOT page 1!) -> prev (20..49 via PrevCursor).
@@ -918,7 +875,7 @@ func TestReviewFixAnchorPositioningAndBidirectionalWindow300(t *testing.T) {
 	commonTargetDoc := Document{ID: "c-0065", Dataset: "ds-common"}
 	a.locateOverviewItem(cs, Item{ID: "c-0065", Dataset: "ds-common", Kind: "知识", CommonCategory: "通用约定", Document: &commonTargetDoc})
 	drainReading(t, updates, func() bool { return !cs.Loading && !cs.Locating && cs.Loaded && !cs.Reading })
-	requiref(t, !(!cs.CommonV2Mode || !cs.CommonHasPrev || cs.CommonPrevCursor != "c-prev-50" || cs.Selected == nil || cs.Selected.ID != "c-0065"), "unexpected common anchor state: v2=%v hasPrev=%v prev=%q sel=%v", cs.CommonV2Mode, cs.CommonHasPrev, cs.CommonPrevCursor, cs.Selected)
+	requiref(t, !(!cs.CommonHasPrev || cs.CommonPrevCursor != "c-prev-50" || cs.Selected == nil || cs.Selected.ID != "c-0065"), "unexpected common anchor state: hasPrev=%v prev=%q sel=%v", cs.CommonHasPrev, cs.CommonPrevCursor, cs.Selected)
 	for _, pref := range []string{appearanceLight, appearanceDark} {
 		a.setAppearancePreference(pref)
 		tt := ui.NewTester(a.View, 1200, 820)

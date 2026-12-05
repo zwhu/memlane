@@ -79,14 +79,12 @@ type generationEditorDraft struct {
 	Profile                                                              GenerationProfile
 	Model, Endpoint, ProviderLabel, APIKey, Temperature, MaxOutputTokens string
 	Saved                                                                *GenerationRef
-	SavedSignature, SaveOperation, ValidationOperation                   string
+	SavedSignature, ValidationOperation                                  string
 	CredentialConfigured                                                 bool
 	ValidationStartedAt                                                  time.Time
 	Validation                                                           GenerationValidation
 	Error, Message                                                       string
 }
-
-type generationUIOperation = controlplane.UIOperation
 
 var (
 	providerToLabel = map[string]string{"openai": "OpenAI", "anthropic": "Anthropic", "gemini": "Gemini", "custom": "OpenAI 兼容", "ollama": "Ollama"}
@@ -133,10 +131,11 @@ func (a *Controller) isDetectedProcessingCLI(kind string) bool {
 	if s.GenerationLoaded && s.GenerationError == "" && s.Generation.DetectedProcessingCLIs != nil {
 		return false
 	}
-	return slices.ContainsFunc(s.Connections.Connections, func(r AgentConnection) bool { return r.Detected && r.Kind == kind }) ||
-		slices.ContainsFunc(a.environment.Hosts, func(h bootstrap.DetectedHost) bool {
-			return h.Detected && h.SupportsProcessingCLI && h.Executable != "" && h.Kind == kind
-		})
+	return slices.ContainsFunc(s.Connections.Connections, func(r AgentConnection) bool { return r.Detected && r.Kind == kind })
+}
+
+func agentSwitchModel(g GenerationDirectory, profile GenerationProfile) string {
+	return strings.ReplaceAll(generationAgentModelLabel(g, profile), " / ", " · ")
 }
 
 func (a *Controller) hasDetectedProcessingCLI() bool {
@@ -333,101 +332,6 @@ func generationWorkspaceGroups(g GenerationDirectory, mode string, includeCatalo
 	return groups
 }
 
-// --- Operations journal helpers ---
-
-func (s *IntegrationState) pendingConnection(id string) *generationUIOperation {
-	for _, o := range s.PendingOperations {
-		if o.IsConnection() && o.Profile == id {
-			v := o
-			return &v
-		}
-	}
-	return nil
-}
-
-func (s *IntegrationState) hasPendingGeneration() bool {
-	return slices.ContainsFunc(s.PendingOperations, func(o generationUIOperation) bool { return !o.IsConnection() })
-}
-
-func (s *IntegrationState) pendingGenerationProfile(id string) bool {
-	return slices.ContainsFunc(s.PendingOperations, func(o generationUIOperation) bool { return !o.IsConnection() && o.Profile == id })
-}
-
-func (a *Controller) generationOperationsDir() string {
-	tokenFile := ""
-	if c := a.config.ProjectControl; c != nil {
-		tokenFile = c.ManagementTokenFile
-	}
-	return controlplane.OperationsDir(a.config.GenerationFile, tokenFile)
-}
-
-func recordGenerationOperationAt(root string, o generationUIOperation) ([]generationUIOperation, error) {
-	return controlplane.RecordUIOperation(root, o)
-}
-
-func loadGenerationOperationsFromDir(root string) ([]generationUIOperation, error) {
-	return controlplane.LoadUIOperations(root)
-}
-
-func (a *Controller) recordGenerationOperation(o generationUIOperation) error {
-	pending, err := recordGenerationOperationAt(a.generationOperationsDir(), o)
-	if err == nil {
-		a.integrations.PendingOperations = pending
-	}
-	return err
-}
-
-func (a *Controller) loadGenerationOperations() ([]generationUIOperation, error) {
-	return loadGenerationOperationsFromDir(a.generationOperationsDir())
-}
-
-func (a *Controller) finishGenerationOperation(operation string) bool {
-	s := &a.integrations
-	if i := slices.IndexFunc(s.PendingOperations, func(op generationUIOperation) bool { return op.Operation == operation }); i >= 0 {
-		if err := controlplane.FinishUIOperation(a.generationOperationsDir(), operation); err != nil {
-			s.Error = "原回执已确认，但操作记录的清理尚未确认，请重新核对"
-			return false
-		}
-		s.PendingOperations = slices.Delete(s.PendingOperations, i, i+1)
-	}
-	return true
-}
-
-func (a *Controller) reviewPendingGeneration(o generationUIOperation) {
-	s := &a.integrations
-	if s.Busy {
-		return
-	}
-	switch o.Kind {
-	case "handoffs":
-		if s.missingHandoff(o) {
-			if client, ok := a.accessClient(); ok {
-				a.sendGenerationHandoff(client, o)
-			}
-			return
-		}
-		s.HandoffOperation = o.Operation
-		a.pollGenerationHandoff(o.Operation)
-	case "delete":
-		a.reviewGenerationDelete(o)
-	case "save":
-		s.SaveOperation = o.Operation
-		a.reviewGenerationSave()
-	case "next":
-		s.NextOperation = o.Operation
-		a.reviewGenerationNext()
-	case "validations":
-		if row, found := s.Generation.row(&GenerationRef{ID: o.Profile, Revision: o.Revision}); found {
-			s.editProfile(o.Profile, row)
-			if row.Profile.Mode == "provider" && !a.initialSetup && !a.config.GenerationSetupOnly {
-				s.GenerationProviderDialog = true
-			}
-		}
-		s.ValidationOperation = o.Operation
-		a.pollGenerationValidation(o.Operation)
-	}
-}
-
 // --- Draft, save, validate, next, delete ---
 
 func (s *IntegrationState) draftProfile() GenerationProfile {
@@ -464,7 +368,7 @@ func (s *IntegrationState) signature() string {
 }
 
 func (s *IntegrationState) cleanSaved() bool {
-	return s.generationParameterError() == nil && s.Saved != nil && (s.APIKey == "" || s.draftProfile().Provider == "ollama") && s.signature() == s.SavedSignature && s.SaveOperation == ""
+	return s.generationParameterError() == nil && s.Saved != nil && (s.APIKey == "" || s.draftProfile().Provider == "ollama") && s.signature() == s.SavedSignature
 }
 
 func (s *IntegrationState) editProfile(id string, row GenerationRow) {
@@ -484,7 +388,7 @@ func (s *IntegrationState) editProfile(id string, row GenerationRow) {
 		s.MaxOutputTokens = strconv.Itoa(*row.Profile.MaxOutputTokens)
 	}
 	s.CredentialVersion, s.CredentialConfigured, s.ProviderLabel = row.Profile.CredentialVersion, row.Profile.CredentialConfigured, providerToLabel[row.Profile.Provider]
-	s.Saved, s.SavedSignature, s.SaveOperation = &GenerationRef{ID: id, Revision: row.Revision}, s.signature(), ""
+	s.Saved, s.SavedSignature = &GenerationRef{ID: id, Revision: row.Revision}, s.signature()
 	s.ValidationOperation, s.Validation = s.Generation.latestValidation(row.Digest)
 	s.ValidationStartedAt = time.Time{}
 }
@@ -495,7 +399,7 @@ func (a *Controller) saveGenerationCandidate(agentApply bool) {
 	client, ok := a.accessClient()
 	s := &a.integrations
 	s.GenerationAgentApply = false
-	if !ok || s.Busy || s.SaveOperation != "" {
+	if !ok || s.Busy {
 		return
 	}
 	profile := s.draftProfile()
@@ -512,11 +416,7 @@ func (a *Controller) saveGenerationCandidate(agentApply bool) {
 		return
 	}
 	op := integrationOperation()
-	if err := a.recordGenerationOperation(generationUIOperation{Operation: op, Kind: "save", Profile: s.ProfileID}); err != nil {
-		s.Error = "无法保存操作回执位置，本次配置尚未发送"
-		return
-	}
-	s.SaveOperation, s.Busy, s.Error = op, true, ""
+	s.Busy, s.Error = true, ""
 	key := ternary(profile.Provider == "ollama", "", s.APIKey)
 	s.APIKey = ""
 	s.KeyEpoch++
@@ -530,7 +430,6 @@ func (a *Controller) saveGenerationCandidate(agentApply bool) {
 			Result GenerationRef `json:"result"`
 		}
 		err := client.request(ctx, "PUT", "/api/generation/profiles/"+url.PathEscape(id), payload, &response)
-		submitted := err == nil
 		key = ""
 		delete(payload, "api_key")
 		var directory GenerationDirectory
@@ -541,19 +440,11 @@ func (a *Controller) saveGenerationCandidate(agentApply bool) {
 			s.Busy = false
 			if err != nil {
 				s.GenerationAgentApply = false
-				if rejected, ok := isClientRejection(err); !submitted && ok {
-					if !a.finishGenerationOperation(op) {
-						return
-					}
-					s.SaveOperation = ""
-					if rejected.Status == http.StatusConflict || rejected.Code != "" {
-						s.Error = "保存未通过：" + ControlUserError(err) + ternary(profile.Mode == "provider", "；新密钥需要重新填写。", "")
-					} else {
-						s.Error = "保存未通过，请检查配置后再次保存。" + ternary(profile.Mode == "provider", "新密钥需要重新填写。", "")
-					}
-					return
+				if rejected, ok := isClientRejection(err); ok && (rejected.Status == http.StatusConflict || rejected.Code != "") {
+					s.Error = "保存未通过：" + ControlUserError(err) + ternary(profile.Mode == "provider", "；新密钥需要重新填写。", "")
+				} else {
+					s.Error = "保存未通过，请检查配置后再次保存。" + ternary(profile.Mode == "provider", "新密钥需要重新填写。", "")
 				}
-				s.Error = "保存结果尚未确认，请核对原操作。"
 				return
 			}
 			s.Generation = directory
@@ -562,35 +453,11 @@ func (a *Controller) saveGenerationCandidate(agentApply bool) {
 				s.GenerationAgentApply, s.Error = false, "尚未找到原保存回执"
 				return
 			}
-			if !a.finishGenerationOperation(op) {
-				s.GenerationAgentApply = false
-				return
-			}
 			s.editProfile(id, row)
 			s.Message, s.MessageScope = "配置已保存，当前使用未改变", "generation"
 			if agentApply && s.AgentModelPicker.ID == id {
 				a.validateAgentModelCandidate()
 			}
-		}
-	})
-}
-
-func (a *Controller) reviewGenerationSave() {
-	op := a.integrations.SaveOperation
-	runGenerationOpReview(a, op, true, func(s *IntegrationState, recorded bool, result GenerationRef, dir GenerationDirectory, err error) {
-		if err != nil || !recorded {
-			s.Error = "尚无可确认的原操作回执，不会重复提交"
-			return
-		}
-		row, found := dir.row(&result)
-		if !found {
-			s.Error = "原保存配置尚未找到"
-			return
-		}
-		s.Generation = dir
-		if a.finishGenerationOperation(op) {
-			s.editProfile(result.ID, row)
-			s.Error, s.Message, s.MessageScope = "", "原保存结果已核对，当前使用未改变", "generation"
 		}
 	})
 }
@@ -604,15 +471,9 @@ func (a *Controller) generationAction(action string) {
 		return
 	}
 	ref, revision, op := *s.Saved, s.Generation.Revision, integrationOperation()
-	if err := a.recordGenerationOperation(generationUIOperation{Operation: op, Kind: action, Profile: ref.ID, Revision: ref.Revision}); err != nil {
-		s.Error = "无法保存操作回执位置，本次请求尚未发送"
-		return
-	}
 	s.Busy, s.Error = true, ""
 	if action == "validations" {
 		s.ValidationOperation, s.Validation, s.ValidationStartedAt = op, GenerationValidation{Status: "queued", Phase: "queued"}, time.Now()
-	} else {
-		s.NextOperation = op
 	}
 	a.goTimeout(20*time.Second, func(ctx context.Context) func() {
 		method, varReceipt, varResult := "POST", GenerationValidation{}, any(nil)
@@ -629,20 +490,15 @@ func (a *Controller) generationAction(action string) {
 			}
 			if err != nil {
 				s.Error = err.Error()
-				if _, ok := isClientRejection(err); action == "next" && ok {
-					if a.finishGenerationOperation(op) {
-						s.NextOperation = ""
-					}
+				if action == "next" {
 					return
 				}
 			} else if action == "next" {
-				if a.finishGenerationOperation(op) {
-					s.NextOperation, s.Message, s.MessageScope = "", "已设为下次启动使用", "generation"
-				}
+				s.Message, s.MessageScope = "已设为下次启动使用", "generation"
 				return
 			} else if varReceipt.Status == "passed" || varReceipt.Status == "failed" || varReceipt.Status == "result_unknown" {
 				s.Validation, s.Message, s.MessageScope = varReceipt, "", ""
-				if generationValidationCanFinish(varReceipt) && a.finishGenerationOperation(op) {
+				if generationValidationCanFinish(varReceipt) {
 					a.finishAgentModelValidation(op, varReceipt)
 				} else {
 					s.GenerationAgentApply = false
@@ -656,29 +512,11 @@ func (a *Controller) generationAction(action string) {
 			}
 			if action == "validations" {
 				if rejected, ok := isClientRejection(err); ok && rejected.Code != "operation_id_conflict" {
-					if a.finishGenerationOperation(op) {
-						s.Validation, s.GenerationAgentApply = GenerationValidation{Status: "failed"}, false
-					}
+					s.Validation, s.GenerationAgentApply = GenerationValidation{Status: "failed"}, false
 					return
 				}
 				a.pollGenerationValidation(op)
 			}
-		}
-	})
-}
-
-func (a *Controller) reviewGenerationNext() {
-	op := a.integrations.NextOperation
-	runGenerationOpReview(a, op, true, func(s *IntegrationState, recorded bool, result struct {
-		Next *GenerationRef `json:"next"`
-	}, dir GenerationDirectory, err error) {
-		if err != nil || !recorded || result.Next == nil {
-			s.Error = "待应用设置尚无确认回执，不会重复提交"
-			return
-		}
-		s.Generation = dir
-		if a.finishGenerationOperation(op) {
-			s.NextOperation, s.Error, s.Message, s.MessageScope = "", "", "原待应用设置已核对", "generation"
 		}
 	})
 }
@@ -765,16 +603,12 @@ func (a *Controller) pollGenerationValidationWithTiming(operation string, interv
 					if isControlNotFound(err) {
 						s.Validation = GenerationValidation{Status: "result_unknown", ErrorCode: "validation_not_recorded"}
 						s.Error = "未找到该次验证记录，可能尚未成功提交，可点击「重新验证」重新发起。"
-						if IsControlErrorCode(err, 404, "generation_validation_not_found") && a.finishGenerationOperation(operation) &&
-							a.initialSetup && a.onboardingPage() == onboardingProcess {
-							a.onboardingGeneration.phase, a.onboardingGeneration.failure = onboardingValidating, "服务端未登记这次验证，可以重新验证或修改配置。"
-						}
 					} else {
 						s.Error = "验证回执暂时不可用，请核对原验证"
 					}
 				} else {
 					s.Validation = receipt
-					if generationValidationCanFinish(receipt) && a.finishGenerationOperation(operation) {
+					if generationValidationCanFinish(receipt) {
 						if refreshed != nil {
 							s.Generation = *refreshed
 						}
@@ -820,7 +654,6 @@ func (a *Controller) cancelGenerationValidation() {
 			case IsControlErrorCode(err, http.StatusNotFound, "generation_validation_not_found"):
 				s.Validation, s.Message = GenerationValidation{Status: "result_unknown", ErrorCode: "validation_not_recorded"}, ""
 				s.Error = "未找到该次验证记录，可能尚未成功提交，可点击「重新验证」重新发起。"
-				a.finishGenerationOperation(op)
 				a.RefreshIntegrations()
 				return
 			case errors.Is(err, errGenerationValidationExitUnconfirmed):
@@ -843,8 +676,6 @@ func (s *IntegrationState) generationDeleteBlock(id string) string {
 		return "当前正在使用，切换模型后再删除"
 	case s.Generation.Next != nil && s.Generation.Next.ID == id:
 		return "请先改选下次启动使用的模型"
-	case s.pendingGenerationProfile(id):
-		return "请先核对这个配置的未完成操作"
 	}
 	for _, v := range s.Generation.Validations {
 		if v.Status != "queued" && v.Status != "running" && v.Status != "result_unknown" {
@@ -865,29 +696,18 @@ func (a *Controller) deleteGeneration() {
 		return
 	}
 	ref := *s.DeleteProfile
-	pending, err := a.loadGenerationOperations()
-	if err != nil {
-		s.DeleteError = "无法读取未完成操作，请稍后再试"
-		return
-	}
-	s.PendingOperations = pending
 	if reason := s.generationDeleteBlock(ref.ID); reason != "" {
 		s.DeleteError = reason
 		return
 	}
-	op := generationUIOperation{Operation: integrationOperation(), Kind: "delete", Profile: ref.ID, Revision: ref.Revision}
-	if err := a.recordGenerationOperation(op); err != nil {
-		s.DeleteError = "无法记录删除操作，尚未发送请求"
-		return
-	}
 	s.Busy, s.DeleteError = true, ""
-	revision := s.Generation.Revision
+	revision, op := s.Generation.Revision, integrationOperation()
 	a.goTimeout(20*time.Second, func(ctx context.Context) func() {
 		var reply struct {
 			Result generationDeletionReceipt `json:"result"`
 		}
 		err := client.request(ctx, "POST", "/api/generation/profiles/"+url.PathEscape(ref.ID)+"/delete",
-			map[string]any{"expected_revision": revision, "operation_id": op.Operation, "profile_revision": ref.Revision}, &reply)
+			map[string]any{"expected_revision": revision, "operation_id": op, "profile_revision": ref.Revision}, &reply)
 		dir, readErr := controlDo[GenerationDirectory](ctx, client, "GET", "/api/generation", nil)
 		return func() {
 			s.Busy = false
@@ -895,305 +715,165 @@ func (a *Controller) deleteGeneration() {
 				s.Generation = dir
 			}
 			if rejection, ok := isClientRejection(err); ok && slices.Contains([]int{400, 401, 403, 404, 409}, rejection.Status) {
-				a.finishGenerationOperation(op.Operation)
 				s.DeleteError = "配置已变化或仍在使用，请重新读取后再删除。"
 				return
 			}
 			if err != nil || reply.Result.ID != ref.ID || !reply.Result.Deleted {
-				s.DeleteError = "删除结果暂时无法确认，请核对原操作。"
+				s.DeleteError = "删除失败，请稍后重试。"
 				return
 			}
-			a.applyGenerationDeletion(op)
+			a.applyGenerationDeletion(ref.ID)
+			s.Message, s.MessageScope = "模型配置已删除", "generation"
 		}
 	})
 }
 
-func (a *Controller) applyGenerationDeletion(o generationUIOperation) {
+func (a *Controller) applyGenerationDeletion(profileID string) {
 	s := &a.integrations
-	delete(s.Generation.Profiles, o.Profile)
-	if s.ProviderChoiceID == o.Profile {
+	delete(s.Generation.Profiles, profileID)
+	if s.ProviderChoiceID == profileID {
 		s.ProviderChoiceID = ""
 	}
-	delete(s.GenerationDrafts, o.Profile)
+	delete(s.GenerationDrafts, profileID)
 	for mode, id := range s.GenerationModeSelection {
-		if id == o.Profile {
+		if id == profileID {
 			delete(s.GenerationModeSelection, mode)
 		}
 	}
-	if s.ProfileID == o.Profile {
+	if s.ProfileID == profileID {
 		s.Editor, s.APIKey = false, ""
 		s.KeyEpoch++
 	}
 	s.DeleteProfile, s.DeleteError, s.DeleteOpen = nil, "", false
-	a.finishGenerationOperation(o.Operation)
 }
 
-func (a *Controller) reviewGenerationDelete(o generationUIOperation) {
-	runGenerationOpReview(a, o.Operation, false, func(s *IntegrationState, recorded bool, result generationDeletionReceipt, _ GenerationDirectory, err error) {
-		if err != nil || !recorded || !result.Deleted || result.ID != o.Profile {
-			s.Error = "删除结果仍未确认，保留原操作；未重新发送。"
-			return
-		}
-		a.applyGenerationDeletion(o)
-		s.Message, s.MessageScope = "模型配置已删除", "generation"
-	})
-}
+// --- Synchronous activation ---
 
-// --- Handoff state & polling ---
-
-func isConfirmingHandoffStatus(status string) bool {
-	return slices.Contains([]string{"queued", "preparing", "stopping", "applying", "reconciling", "unknown", "result_unknown"}, status)
-}
-
-func (s *IntegrationState) activeHandoffReceipt() *GenerationHandoffReceipt {
-	local := s.Handoff.Handoff
-	if remote := s.Generation.ActiveHandoff; remote != nil && (isConfirmingHandoffStatus(remote.Status) || local == nil || remote.Operation != local.Operation) {
-		return remote
-	}
-	for _, op := range s.PendingOperations {
-		if op.Kind == "handoffs" && (local == nil || local.Operation != op.Operation) {
-			return &GenerationHandoffReceipt{Operation: op.Operation, Reference: GenerationRef{ID: op.Profile, Revision: op.Revision}, Status: "unknown"}
-		}
-	}
-	return local
-}
-
-func (a *Controller) inlineAgentHandoff() *GenerationHandoffReceipt {
+func (a *Controller) activateGenerationProfile(ref GenerationRef) {
 	s := &a.integrations
-	row := s.activeHandoffReceipt()
-	if row == nil || s.DraftMode != "agent_bridge" || a.initialSetup || a.canActivateFirstRuntimeFromSettings() ||
-		(!s.hasAvailableProcessingBridge() && len(s.Generation.AgentCatalogKinds) == 0) {
-		return nil
-	}
-	target, ok := s.Generation.row(&row.Reference)
-	if !ok || target.Profile.Mode != "agent_bridge" || !supportsAgentModelPicker(target.Profile.BridgeKind) {
-		return nil
-	}
-	return row
-}
-
-func agentSwitchModel(g GenerationDirectory, profile GenerationProfile) string {
-	return strings.ReplaceAll(generationAgentModelLabel(g, profile), " / ", " · ")
-}
-
-func (a *Controller) agentSwitchDetail(receipt *GenerationHandoffReceipt) string {
-	g := a.integrations.Generation
-	row, _ := g.row(&receipt.Reference)
-	model := agentSwitchModel(g, row.Profile)
-	switch receipt.Status {
-	case "queued", "preparing", "stopping", "applying", "unknown", "result_unknown":
-		return "正在切换到 " + model + "，可离开此页"
-	case "reconciling":
-		return "已切换到 " + model + "，正在恢复提炼"
-	case "not_registered":
-		return "服务尚未收到切换到 " + model + " 的请求"
-	case "not_applied":
-		if g.Active != nil && *g.Active == receipt.Reference {
-			return ""
-		}
-		detail := ternary(receipt.Reason == "generation_stop_unconfirmed", "旧任务尚未确认结束，本次未切换", "本次未切换")
-		if active, ok := g.row(g.Active); ok {
-			name := g.handoffTarget(*g.Active)
-			if active.Profile.BridgeKind == row.Profile.BridgeKind && active.Profile.Mode == "agent_bridge" {
-				name = agentSwitchModel(g, active.Profile)
-			}
-			detail += "，仍使用 " + name
-		}
-		return detail
-	}
-	return ""
-}
-
-func (s *IntegrationState) missingHandoff(op generationUIOperation) bool {
-	row := s.Handoff.Handoff
-	return op.Kind == "handoffs" && s.HandoffOperation == op.Operation && row != nil &&
-		row.Operation == op.Operation && row.Reference == (GenerationRef{ID: op.Profile, Revision: op.Revision}) && row.Status == "not_registered"
-}
-
-func (s *IntegrationState) pendingActionLabel(op generationUIOperation) string {
-	return ternary(s.missingHandoff(op), "重试原切换", "核对原操作")
-}
-
-func (a *Controller) openGenerationHandoff(ref *GenerationRef) {
-	s := &a.integrations
-	if !s.Generation.HandoffAvailable || s.Busy || s.HandoffOperation != "" {
-		return
-	}
-	s.HandoffOpen, s.HandoffLoading, s.HandoffReady, s.HandoffRef = true, true, false, nil
-	s.HandoffRequest++
-	req := s.HandoffRequest
-	if ref != nil {
-		chosen := *ref
-		s.HandoffRef = &chosen
-	}
 	client, ok := a.accessClient()
-	if !ok {
-		s.HandoffLoading = false
+	if !ok || s.Busy || !a.generationCanUse(&ref) || !a.canDispatch() {
 		return
 	}
-	a.goTimeout(15*time.Second, func(ctx context.Context) func() {
-		value, err := controlDo[GenerationHandoffDirectory](ctx, client, "GET", "/api/generation/handoffs", nil)
-		return func() {
-			if req != s.HandoffRequest || !s.HandoffOpen {
-				return
-			}
-			s.HandoffLoading = false
-			if err != nil {
-				s.Error = "无法读取待提炼数量"
-				return
-			}
-			s.Handoff, s.HandoffReady, s.Error = value, true, ""
-		}
-	})
-}
-
-func (a *Controller) retryAgentHandoff(receipt *GenerationHandoffReceipt) {
-	s, current := &a.integrations, a.inlineAgentHandoff()
-	client, ok := a.accessClient()
-	if !ok || s.Busy || current == nil || *current != *receipt {
-		return
-	}
-	if receipt.Status == "not_registered" {
-		for _, op := range s.PendingOperations {
-			if s.missingHandoff(op) {
-				a.reviewPendingGeneration(op)
-				return
-			}
-		}
-	}
-	if receipt.Status == "not_applied" && s.HandoffOperation == "" && s.Generation.HandoffAvailable &&
-		!s.hasPendingGeneration() && a.generationCanUse(&receipt.Reference) && (s.Generation.Active == nil || *s.Generation.Active != receipt.Reference) {
-		a.recordAndSendGenerationHandoff(client, receipt.Reference)
-	}
-}
-
-func (a *Controller) startGenerationHandoff() {
-	s := &a.integrations
-	if client, ok := a.accessClient(); ok && !s.Busy && s.HandoffReady && !s.HandoffLoading && s.HandoffOperation == "" && s.HandoffRef != nil && a.generationCanUse(s.HandoffRef) {
-		a.recordAndSendGenerationHandoff(client, *s.HandoffRef)
-	}
-}
-
-func (a *Controller) recordAndSendGenerationHandoff(client ProjectControlClient, ref GenerationRef) {
-	s := &a.integrations
-	op := generationUIOperation{Operation: integrationOperation(), Kind: "handoffs", Profile: ref.ID, Revision: ref.Revision}
-	if err := a.recordGenerationOperation(op); err != nil {
-		s.Error = "无法记录切换操作，尚未发送"
-		return
-	}
-	s.AgentChoiceID, s.ProviderChoiceID = "", ""
-	a.sendGenerationHandoff(client, op)
-}
-
-func (a *Controller) sendGenerationHandoff(client ProjectControlClient, op generationUIOperation) {
-	s, ref := &a.integrations, GenerationRef{ID: op.Profile, Revision: op.Revision}
-	s.Busy, s.HandoffOpen, s.HandoffReady, s.HandoffOperation = true, false, false, op.Operation
-	s.Handoff.Handoff = &GenerationHandoffReceipt{Operation: op.Operation, Reference: ref, Status: "applying"}
+	s.Busy, s.Error, s.AgentChoiceID, s.ProviderChoiceID = true, "", "", ""
 	revision := s.Generation.Revision
 	a.goTimeout(20*time.Second, func(ctx context.Context) func() {
-		value, err := controlDo[GenerationHandoffDirectory](ctx, client, "POST", "/api/generation/handoffs", map[string]any{"profile": ref, "expected_revision": revision, "operation_id": op.Operation})
+		err := client.request(ctx, "POST", "/api/generation/activate", map[string]any{
+			"profile": ref, "expected_revision": revision, "operation_id": integrationOperation(),
+		}, nil)
+		dir, readErr := controlDo[GenerationDirectory](ctx, client, "GET", "/api/generation", nil)
 		return func() {
-			s.Busy = false
-			if err != nil {
-				if rejected, ok := isClientRejection(err); ok {
-					s.Error = err.Error()
-					s.Handoff.Handoff = &GenerationHandoffReceipt{Operation: op.Operation, Reference: ref, Status: "not_applied", Reason: rejected.Code}
-					if a.finishGenerationOperation(op.Operation) {
-						s.HandoffOperation = ""
-					}
-					return
-				}
-				s.Error, s.Handoff.Handoff = "", &GenerationHandoffReceipt{Operation: op.Operation, Reference: ref, Status: "unknown"}
-			} else {
-				s.Handoff, s.HandoffOpen, s.Error = value, false, ""
-			}
-			a.pollGenerationHandoff(op.Operation)
-		}
-	})
-}
-
-func (a *Controller) refreshGenerationHandoffIfDue(now time.Time) {
-	s := &a.integrations
-	if s.Busy || s.Loading || now.Before(s.NextHandoffCheck) || !a.canDispatch() {
-		return
-	}
-	op := s.HandoffOperation
-	if op == "" {
-		if receipt := s.activeHandoffReceipt(); receipt != nil && isConfirmingHandoffStatus(receipt.Status) {
-			op = receipt.Operation
-		}
-	}
-	if op == "" {
-		if i := slices.IndexFunc(s.PendingOperations, func(p generationUIOperation) bool { return p.Kind == "handoffs" }); i >= 0 {
-			op = s.PendingOperations[i].Operation
-		}
-	}
-	if op != "" {
-		a.pollGenerationHandoff(op)
-	}
-}
-
-func (a *Controller) pollGenerationHandoff(operation string) {
-	s := &a.integrations
-	client, ok := a.accessClient()
-	if !ok || s.Busy {
-		return
-	}
-	s.Busy, s.HandoffOperation, s.NextHandoffCheck = true, operation, time.Now().Add(10*time.Second)
-	go func() {
-		var value GenerationHandoffDirectory
-		var err error
-		for range 180 {
-			err = client.requestWithTimeout(15*time.Second, "GET", "/api/generation/handoffs/"+url.PathEscape(operation), nil, &value)
-			if err != nil || value.Handoff == nil {
-				break
-			}
-			snap := value
-			a.dispatch(func() { s.Handoff = snap })
-			if st := value.Handoff.Status; st == "applied" || st == "not_applied" || st == "unknown" || st == "result_unknown" {
-				break
-			}
-			time.Sleep(time.Second)
-		}
-		dir, readErr := client.getGenerationDirectory(15 * time.Second)
-		a.dispatch(func() {
 			s.Busy = false
 			if readErr == nil {
 				s.Generation = dir
 			}
-			if err != nil || value.Handoff == nil {
-				if readErr == nil && IsControlErrorCode(err, http.StatusNotFound, "not_found") {
-					if i := slices.IndexFunc(s.PendingOperations, func(op generationUIOperation) bool { return op.Kind == "handoffs" && op.Operation == operation }); i >= 0 {
-						op := s.PendingOperations[i]
-						s.Handoff.Handoff, s.Error = &GenerationHandoffReceipt{Operation: operation, Reference: GenerationRef{ID: op.Profile, Revision: op.Revision}, Status: "not_registered"}, ""
-						return
-					}
-				}
-				s.Error = "暂时无法读取切换结果，服务恢复后会自动核对"
+			if err != nil {
+				s.Error = ControlUserError(err)
 				return
 			}
-			s.Handoff = value
-			if readErr != nil {
-				s.Error = "暂时无法读取当前模型，将继续核对切换结果"
-				return
-			}
-			terminal := value.Handoff.Status == "applied" || value.Handoff.Status == "not_applied"
-			if !terminal {
-				if dir.ActiveHandoff != nil || dir.Active == nil || *dir.Active != value.Handoff.Reference {
-					return
-				}
-				s.Handoff = GenerationHandoffDirectory{}
-			}
-			if !a.finishGenerationOperation(operation) {
-				return
-			}
-			s.HandoffOperation, s.HandoffOpen, s.Error = "", false, ""
-			if s.AgentModelPicker.ID == value.Handoff.Reference.ID && (terminal || (dir.Active != nil && *dir.Active == value.Handoff.Reference)) {
+			s.Error, s.Message, s.MessageScope = "", "已切换提炼模型", "generation"
+			if s.AgentModelPicker.ID == ref.ID {
 				a.closeAgentModelPicker()
 			}
-			if s.MessageScope == "generation" {
-				s.Message, s.MessageScope = "", ""
-			}
-		})
-	}()
+		}
+	})
+}
+
+// --- Validation display helpers ---
+
+func generationValidationActive(v GenerationValidation) bool {
+	return v.Status == "queued" || v.Status == "running"
+}
+
+func generationValidationCanFinish(v GenerationValidation) bool {
+	return v.Status == "passed" || v.Status == "failed" ||
+		(v.Status == "result_unknown" && v.ErrorCode != "" && v.ErrorCode != "validation_cleanup_unconfirmed")
+}
+
+var generationPhaseLabels = map[string]string{
+	"queued": "正在等待执行", "prepare": "正在准备验证环境", "bridge_start": "正在启动 Agent 模型代理",
+	"process_spawn": "正在启动验证进程", "probe": "正在向模型发送真实验证", "cleanup": "正在清理验证进程",
+}
+
+func generationValidationStageLabel(v GenerationValidation) string {
+	if v.Status == "running" {
+		return firstNonEmptyText(generationPhaseLabels[v.Phase], "正在验证")
+	}
+	return map[string]string{"queued": "验证已登记，正在等待执行", "passed": "验证通过", "failed": "验证未通过", "result_unknown": "验证结果未确认"}[v.Status]
+}
+
+func generationValidationElapsed(now, started time.Time, v GenerationValidation) time.Duration {
+	if !generationValidationActive(v) {
+		if v.ElapsedMs > 0 && v.ElapsedMs < float64(math.MaxInt64)/float64(time.Millisecond) {
+			return time.Duration(v.ElapsedMs * float64(time.Millisecond))
+		}
+		return 0
+	}
+	if started.IsZero() && v.StartedAt > 0 && v.StartedAt < float64(math.MaxInt64)/float64(time.Second) {
+		sec, frac := math.Modf(v.StartedAt)
+		started = time.Unix(int64(sec), int64(frac*float64(time.Second)))
+	}
+	if started.IsZero() || now.Before(started) {
+		return 0
+	}
+	return now.Sub(started)
+}
+
+func generationValidationSlowNotice(elapsed time.Duration, v GenerationValidation) string {
+	if !generationValidationActive(v) || elapsed < 15*time.Second {
+		return ""
+	}
+	return fmt.Sprintf("响应较慢（已等待 %d 秒）：模型或网络仍在处理中，无需重复点击。可继续等待或点击「停止验证」。", elapsed/time.Second)
+}
+
+var (
+	validationDiagnosticCodes = map[string]string{
+		"dns_resolution_failed": "DNS 解析失败", "connection_refused": "连接被拒绝", "connection_error": "连接异常",
+		"probe_output_too_large": "验证回执超过大小上限", "probe_output_invalid_json": "验证回执无法解析",
+		"probe_output_invalid_schema": "验证回执格式无效", "ollama_native_schema_unverified": "Ollama 结构化能力回执缺失或不匹配",
+	}
+	validationBridgeErrors = map[string]string{
+		"pi_authentication_required": "Pi 需要登录",
+	}
+)
+
+func validationBridgeErrorLabel(code string) string {
+	if label := validationBridgeErrors[code]; label != "" {
+		return label
+	}
+	return strings.TrimSuffix(generationValidationMessages[code], "。")
+}
+
+func generationValidationDiagnosticLine(v GenerationValidation) string {
+	var parts []string
+	if stage := generationPhaseLabels[firstNonEmptyText(v.DiagnosticStage, v.FailedPhase)]; stage != "" {
+		parts = append(parts, "失败阶段："+strings.TrimPrefix(stage, "正在"))
+	}
+	if v.HTTPStatus >= 100 && v.HTTPStatus <= 599 {
+		parts = append(parts, fmt.Sprintf("HTTP %d", v.HTTPStatus))
+	}
+	if label := validationDiagnosticCodes[v.DiagnosticCode]; label != "" && !slices.Contains(parts, label) {
+		parts = append(parts, label)
+	}
+	if label := validationBridgeErrorLabel(v.BridgeErrorCode); label != "" {
+		parts = append(parts, label)
+	}
+	if v.ProcessExitCode != nil && *v.ProcessExitCode != 0 {
+		parts = append(parts, fmt.Sprintf("验证进程退出码 %d", *v.ProcessExitCode))
+	}
+	if elapsed := generationValidationElapsed(time.Time{}, time.Time{}, v); elapsed > 0 {
+		parts = append(parts, fmt.Sprintf("耗时 %.1f 秒", elapsed.Seconds()))
+	}
+	return strings.Join(parts, " · ")
+}
+
+func (s *IntegrationState) canRetryGenerationValidation() bool {
+	return (s.Validation.Status == "failed" || s.Validation.Status == "result_unknown") &&
+		!s.Busy && s.cleanSaved() && (s.DraftMode != "agent_bridge" || s.availableProcessingBridge(s.BridgeKind))
+}
+
+func (a *Controller) retryGenerationValidation() {
+	if a.integrations.canRetryGenerationValidation() {
+		a.generationAction("validations")
+	}
 }

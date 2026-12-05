@@ -708,33 +708,7 @@ func TestReviewFixFailClosedCapability401NoOfficialFallback(t *testing.T) {
 	drainReading(t, updates, func() bool { return !s.Loading })
 	requiref(t, s.Error != "", "expected fail-closed knowledge error on 401")
 
-	q := a.projectQueueStateFor(a.access.Directory.Projects[0])
-	a.loadProjectQueue(q, a.access.Directory.Projects[0])
-	drainReading(t, updates, func() bool { return !q.Loading })
-	requiref(t, q.DocumentError != "", "expected fail-closed queue DocumentError on 401")
-
-	a.searchUI.Query = "memory"
-	a.runUnifiedSearch(false)
-	drainReading(t, updates, func() bool { return !a.searchUI.Loading })
-
-	requiref(t, capCalls.Load() >= 3, "shared contract checks must not cache a 401, got %d probes", capCalls.Load())
-
-	// 3. Also test v1 bootstrap / message-summary 403 when /api/capabilities returns 404.
-	capStatus.Store(http.StatusNotFound)
-	a.loadOverview()
-	drainReading(t, updates, func() bool { return !a.overviewState.Loading })
-	a.loadProjectQueue(q, a.access.Directory.Projects[0])
-	drainReading(t, updates, func() bool { return !q.Loading })
-
-	// 4. R2-GO-P0-01: HTTP 500 on /api/capabilities MUST fail closed (never cache false, zero official fallback).
-	requireNoErr(t, os.WriteFile(token, []byte("synthetic-replacement-token-"+token), 0600))
-	previousCalls := capCalls.Load()
-	capStatus.Store(http.StatusInternalServerError)
-	if control, _ := a.accessClient(); control.requireReadingContract(ctx) == nil || capCalls.Load() != previousCalls+1 {
-		t.Fatalf("HTTP 500 on /api/capabilities must fail closed, got nil")
-	}
-
-	// 5. R2-GO-P0-01: Unreadable/missing token file MUST fail closed with zero official fallback.
+	// 5. Unreadable/missing token file MUST fail closed with zero official fallback.
 	badClient := a.Client
 	badCtrl := *a.Config.ProjectControl
 	badCtrl.ManagementTokenFile = filepath.Join(t.TempDir(), "does-not-exist.token")
@@ -742,43 +716,5 @@ func TestReviewFixFailClosedCapability401NoOfficialFallback(t *testing.T) {
 	if _, err := badClient.documentInfoByID(ctx, "ds-1", "doc-1"); err == nil {
 		t.Fatalf("missing management token file must fail closed, got nil")
 	}
-
-	// 6. R2-GO-P0-01: Rotating token content at the SAME file path MUST bust controlCapabilitiesCache.
-	rotatedTokenFile := filepath.Join(t.TempDir(), "rotated.token")
-	goodTok := strings.Repeat("a", 40)
-	revokedTok := strings.Repeat("b", 40)
-	requireNoErr(t, os.WriteFile(rotatedTokenFile, []byte(goodTok), 0600))
-	var rotCapCalls atomic.Int32
-	rotSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/capabilities" {
-			rotCapCalls.Add(1)
-			if r.Header.Get("Authorization") != "Bearer "+goodTok {
-				w.WriteHeader(http.StatusUnauthorized)
-				_ = writeJSON(w, map[string]string{"error": "unauthorized"})
-				return
-			}
-			_ = json.NewEncoder(w).Encode(ControlCapabilities{
-				APIVersions: []string{"v1"}, ReadingContract: readingContract,
-				Features: []string{"overview_v2"},
-			})
-			return
-		}
-		http.NotFound(w, r)
-	}))
-	defer rotSrv.Close()
-
-	rotClient := ProjectControlClient{Config: ProjectControlConfig{URL: rotSrv.URL, ManagementTokenFile: rotatedTokenFile}}
-	has1, err := rotClient.probeFeature(ctx, "overview_v2")
-	requiref(t, !(err != nil || !has1 || rotCapCalls.Load() != 1), "initial token probe expected true/nil/1, got has=%v err=%v calls=%d", has1, err, rotCapCalls.Load())
-	// Cached hit with same token content.
-	has2, err := rotClient.probeFeature(ctx, "overview_v2")
-	requiref(t, !(err != nil || !has2 || rotCapCalls.Load() != 1), "cached probe expected true/nil/1, got has=%v err=%v calls=%d", has2, err, rotCapCalls.Load())
-	// Overwrite same path with revoked token -> cache key digest changes -> MUST re-probe and fail closed 401!
-	requireNoErr(t, os.WriteFile(rotatedTokenFile, []byte(revokedTok), 0600))
-	if _, err := rotClient.probeFeature(ctx, "overview_v2"); !settings.IsControlAuthDenied(err) {
-		t.Fatalf("rotated revoked token at same path must bust cache and return 401, got err=%v calls=%d", err, rotCapCalls.Load())
-	}
-	requiref(t, rotCapCalls.Load() == 2, "expected second /api/capabilities probe after token rotation, got %d", rotCapCalls.Load())
-
 	requiref(t, officialCalls.Load() == 0, "FAIL-CLOSED VIOLATION: official /api/v1/* received %d requests after control-plane errors", officialCalls.Load())
 }

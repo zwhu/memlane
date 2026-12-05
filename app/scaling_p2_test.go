@@ -29,16 +29,14 @@ func TestReviewFixR2CommonSearchAndCanonicalUUIDBody(t *testing.T) {
 				RecentItems: []api.CatalogItem{{DocID: "c-1", DatasetID: "ds-common", Title: "通用最近", Kind: "knowledge"}},
 			})
 		case "/api/search":
-			if r.Method == http.MethodGet {
-				metaDatasetID.Store(r.URL.Query().Get("dataset_id"))
-				_ = json.NewEncoder(w).Encode(api.SearchResponse{
-					OK:    true,
-					Query: r.URL.Query().Get("q"),
-					Items: []api.SearchItem{{CatalogItem: api.CatalogItem{DocID: "c-2", DatasetID: "ds-common", Title: "通用命中", Kind: "knowledge"}}},
-				})
-				return
-			}
-			_ = writeJSON(w, map[string]any{"ok": true, "items": []any{}, "semantic_hits": []any{}})
+			var req api.SearchRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			metaDatasetID.Store(req.DatasetID)
+			_ = json.NewEncoder(w).Encode(api.SearchResponse{
+				OK:    true,
+				Query: req.Query,
+				Items: []api.SearchItem{{CatalogItem: api.CatalogItem{DocID: "c-2", DatasetID: "ds-common", Title: "通用命中", Kind: "knowledge"}}},
+			})
 		case "/api/knowledge/" + canonicalUUID + "/" + canonicalUUID + "/body":
 			_ = json.NewEncoder(w).Encode(api.DocumentBody{
 				DocumentID: hexUUID, DatasetID: hexUUID, Content: "canonical uuid body",

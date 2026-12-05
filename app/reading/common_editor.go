@@ -68,60 +68,31 @@ func CommonCategoryLabel(category string) string {
 	}
 	return "通用记忆"
 }
-func HasDraft(draft CommonDraft, completed, open, submitted, existing bool) bool {
-	return !completed && (open || submitted || existing || strings.TrimSpace(draft.Title+draft.Body+draft.Applicability+draft.Source) != "")
-}
-func ProcessingStatus(message string) string {
-	switch {
-	case strings.Contains(message, "提炼已完成"):
-		return "已完成"
-	case strings.Contains(message, "提炼失败"):
-		return "失败 · 内容保留"
-	case strings.Contains(message, "提炼状态："):
-		_, v, _ := strings.Cut(message, "提炼状态：")
-		return v
-	default:
-		return "待核对"
-	}
+func HasDraft(draft CommonDraft, open, existing bool) bool {
+	return open || existing || strings.TrimSpace(draft.Title+draft.Body+draft.Applicability+draft.Source) != ""
 }
 func FormatDocument(draft CommonDraft) (string, error) { return draft.FormatDocument() }
-
-func BaselineSHA256(body string) [32]byte { return sha256.Sum256([]byte(body)) }
-
-func CommonSaveStatus(pipeline string) string {
-	switch strings.ToLower(strings.TrimSpace(pipeline)) {
-	case "completed", "succeeded", "success", "ready":
-		return "正文保存已核对，提炼已完成"
-	case "failed", "error":
-		return "正文保存已核对，提炼失败"
-	case "running", "processing":
-		return "正文保存已核对，提炼状态：进行中"
-	default:
-		return "正文保存已核对，提炼状态：待核对"
-	}
-}
+func BaselineSHA256(body string) [32]byte              { return sha256.Sum256([]byte(body)) }
 
 type CommonEditorState[D, P, R any] struct {
-	Generation                               uint64
-	Completed, SaveVerified, DeleteSubmitted bool
-	Processing                               string
-	DeleteTarget                             P
-	Draft                                    CommonDraft
-	Existing                                 *D
-	Open, Busy, Submitted                    bool
-	Message                                  string
-	Receipt                                  R
-	Target                                   P
-	Category                                 string
-	Delete                                   *D
-	Baseline                                 [32]byte
+	Generation   uint64
+	DeleteTarget P
+	Draft        CommonDraft
+	Existing     *D
+	Open, Busy   bool
+	Message      string
+	Receipt      R
+	Target       P
+	Category     string
+	Delete       *D
+	Baseline     [32]byte
 }
 
 func (e CommonEditorState[D, P, R]) HasDraft() bool {
-	return HasDraft(e.Draft, e.Completed, e.Open, e.Submitted, e.Existing != nil)
+	return HasDraft(e.Draft, e.Open, e.Existing != nil)
 }
 
-func (e CommonEditorState[D, P, R]) CanDiscard() bool { return !e.Busy && !e.Submitted }
+func (e CommonEditorState[D, P, R]) CanDiscard() bool { return !e.Busy }
 
 func (e *CommonEditorState[D, P, R]) StartSave() bool {
 	if !e.CanDiscard() {
@@ -132,13 +103,6 @@ func (e *CommonEditorState[D, P, R]) StartSave() bool {
 		return false
 	}
 	e.Busy = true
-	e.Message = "正在提交，保存和提炼结果将分别核对…"
+	e.Message = "正在保存…"
 	return true
-}
-
-func (e *CommonEditorState[D, P, R]) ApplyVerification(saved bool, message string) {
-	e.SaveVerified = e.SaveVerified || saved
-	e.Processing = ProcessingStatus(message)
-	e.Busy = false
-	e.Message = message
 }

@@ -283,7 +283,7 @@ func TestZeroDirectEngineEndToEndThroughGateway(t *testing.T) {
 	cfg := Config{
 		// Intentionally NO ServiceURL and NO TokenFile!
 		ProjectControl: &ProjectControlConfig{URL: gwURL, ManagementTokenFile: tokenFile},
-		Projects:       []Project{{ID: projectID, Name: "ZeroDirect", Path: repoDir, Dataset: projectDS, CodeEnabled: false}},
+		Projects:       []Project{{ID: projectID, Name: "ZeroDirect", Path: repoDir, Dataset: projectDS}},
 		Common:         []Project{{ID: "common", Name: "Common", Dataset: commonDS}},
 	}
 	client := Client{Config: cfg, HTTP: httpClient}
@@ -715,7 +715,7 @@ func TestReviewFixR3ConvergenceClosure(t *testing.T) {
 	requiref(t, !(q2.Loading), "P1-1 VIOLATION: unrelated project p2 q.Loading stuck true after InvalidateReading(ds-1)")
 	// Verify p2 can immediately be polled again and loads cleanly.
 	a1.loadProjectQueue(q2, p2)
-	drainReading(t, updates1, func() bool { return !q2.Loading && q2.PendingDocumentsCount == 2 })
+	drainReading(t, updates1, func() bool { return !q2.Loading && q2.InboxPending == 2 })
 
 	// --- 3. P1-2: transitional project B does not block overview for verified A ---
 	var overviewHits atomic.Int32
@@ -782,12 +782,13 @@ func TestReviewFixR3ConvergenceClosure(t *testing.T) {
 	defer srvP6.Close()
 
 	ctrlP6 := ProjectControlClient{Config: ProjectControlConfig{URL: srvP6.URL, ManagementTokenFile: sameMtimeTokFile}}
-	has, err := ctrlP6.probeFeature(context.Background(), "overview_v2")
-	requiref(t, !(err != nil || !has || capReqs.Load() != 1), "initial probe failed: has=%v err=%v calls=%d", has, err, capReqs.Load())
+	var caps ControlCapabilities
+	err := ctrlP6.request(context.Background(), "GET", "/api/capabilities", nil, &caps)
+	requiref(t, !(err != nil || !caps.HasFeature("overview_v2") || capReqs.Load() != 1), "initial probe failed: err=%v calls=%d", err, capReqs.Load())
 	// Replace file with equal-length tokB AND pin exact same mtime!
 	requireNoErr(t, os.WriteFile(sameMtimeTokFile, []byte(tokB), 0600))
 	requireNoErr(t, os.Chtimes(sameMtimeTokFile, fixedTime, fixedTime))
-	if _, err := ctrlP6.probeFeature(context.Background(), "overview_v2"); !settings.IsControlAuthDenied(err) || capReqs.Load() != 2 {
-		t.Fatalf("P1-6 VIOLATION: equal-length same-mtime token swap reused stale capabilities cache: err=%v calls=%d", err, capReqs.Load())
+	if err := ctrlP6.request(context.Background(), "GET", "/api/capabilities", nil, &caps); !settings.IsControlAuthDenied(err) || capReqs.Load() != 2 {
+		t.Fatalf("P1-6 VIOLATION: equal-length same-mtime token swap reused stale credential: err=%v calls=%d", err, capReqs.Load())
 	}
 }

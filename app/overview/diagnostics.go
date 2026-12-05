@@ -2,9 +2,7 @@ package overview
 
 import (
 	"fmt"
-	"io"
 	"net/url"
-	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -225,15 +223,11 @@ func BuildFailureDetail(event Event, c DiagnosticSource, loc *time.Location) Fai
 		stageLabel, stageRaw := FailureStageName(r)
 		reasonLabel := FailureReason(r.ErrorClass)
 		isWrapper := r.ErrorClass == "" && r.Run != "" && childHasError[r.Run]
-		candidate := FailureLogCandidate(c.OfficialData, r)
-		if candidate != "" {
-			detail.HasLogCandidate = true
-		}
 		detail.TechRecords = append(detail.TechRecords, FailureTechRecord{
 			StageLabel: stageLabel, StageRaw: stageRaw, ErrorClass: r.ErrorClass, ReasonLabel: reasonLabel,
 			IsParentWrapper: isWrapper, ID: diagnosticID(r.ID), Run: diagnosticID(r.Run), Parent: diagnosticID(r.Parent),
 			Dataset: diagnosticID(r.Dataset), Origin: diagnosticID(r.Origin), CreatedUTC: diagnosticTime(r.Created),
-			StartedUTC: diagnosticTime(r.Started), EndedUTC: diagnosticTime(r.Ended), LogCandidate: candidate,
+			StartedUTC: diagnosticTime(r.Started), EndedUTC: diagnosticTime(r.Ended),
 		})
 		if isWrapper {
 			continue
@@ -271,89 +265,7 @@ func BuildFailureDetail(event Event, c DiagnosticSource, loc *time.Location) Fai
 var (
 	diagnosticIdentifier = regexp.MustCompile(`^[A-Za-z0-9_./-]{1,160}$`)
 	diagnosticClass      = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.]{0,127}$`)
-	stackFrame           = regexp.MustCompile(`^File "([^"<>?@[:cntrl:]]{1,350}\.py)", line ([0-9]{1,8}), in ([a-zA-Z0-9_.<>]{1,100})$`)
-	logTimestamp         = regexp.MustCompile(`^(\d{4}-\d\d-\d\dT\S+)\s`)
 )
-
-func FailureLogCandidate(root string, failure ActivityRow) string {
-	if root == "" || !diagnosticClass.MatchString(failure.ErrorClass) {
-		return ""
-	}
-	target, ok := OfficialTime(failure.Created)
-	if !ok {
-		return ""
-	}
-	files, _ := filepath.Glob(filepath.Join(root, "logs", "*.log"))
-	sort.Slice(files, func(i, j int) bool {
-		a, e := os.Stat(files[i])
-		b, f := os.Stat(files[j])
-		return e == nil && (f != nil || a.ModTime().After(b.ModTime()))
-	})
-	if len(files) > 3 {
-		files = files[:3]
-	}
-	best, distance := "", 6*time.Second
-	for _, name := range files {
-		file, err := os.Open(name)
-		if err != nil {
-			continue
-		}
-		stat, err := file.Stat()
-		if err != nil {
-			file.Close()
-			continue
-		}
-		if _, err = file.Seek(max(int64(0), stat.Size()-512*1024), io.SeekStart); err != nil {
-			file.Close()
-			continue
-		}
-		data, err := io.ReadAll(io.LimitReader(file, 512*1024))
-		file.Close()
-		if err != nil {
-			continue
-		}
-		lines := strings.Split(string(data), "\n")
-		for i := 0; i < len(lines); i++ {
-			match := logTimestamp.FindStringSubmatch(lines[i])
-			if len(match) < 2 {
-				continue
-			}
-			at, valid := OfficialTime(match[1])
-			if !valid {
-				continue
-			}
-			delta := target.Sub(at)
-			if delta < 0 {
-				delta = -delta
-			}
-			if delta >= distance {
-				continue
-			}
-			end := i + 1
-			for end < len(lines) && logTimestamp.FindStringSubmatch(lines[end]) == nil {
-				end++
-			}
-			block := lines[i:end]
-			if !strings.Contains(strings.Join(block, "\n"), failure.ErrorClass) {
-				continue
-			}
-			var frames []string
-			for _, line := range block {
-				if frame := stackFrame.FindStringSubmatch(strings.TrimSpace(line)); frame != nil {
-					frames = append(frames, fmt.Sprintf(`File "%s", line %s, in %s`, frame[1], frame[2], frame[3]))
-				}
-			}
-			if len(frames) == 0 {
-				continue
-			}
-			if len(frames) > 24 {
-				frames = frames[len(frames)-24:]
-			}
-			best, distance = fmt.Sprintf("日志：%s\n时间：%s\n%s", name, match[1], strings.Join(frames, "\n")), delta
-		}
-	}
-	return best
-}
 
 func FailureReport(event Event, c DiagnosticSource) string {
 	return reportForDetail(event, BuildFailureDetail(event, c, time.Local))

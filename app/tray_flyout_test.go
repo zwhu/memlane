@@ -204,7 +204,6 @@ func TestTrayIconAndFlyoutTreatInProgressStateAsHealthyLightAndDark(t *testing.T
 			a.access.Directory.Projects[0] = p
 			q := a.projectQueueStateFor(p)
 			q.Loaded = true
-			q.Backlog = &BacklogJob{Status: "watching", ProcessingActive: 1}
 			q.InboxPending = 2
 
 			// 1. Menu bar tray icon must stay healthy template icon (no warning/danger badge dot).
@@ -456,7 +455,6 @@ func TestTrayFlyoutSyncsTodayCountAndProjectQueuesFromRuntimeMonitor(t *testing.
 	// 3. Stale overview state (loaded earlier with 5) must NOT downgrade newer monitor count (19),
 	// and InvalidateReading("") wiping overviewState must NOT drop tray back to 0 条.
 	a.overviewState.Loaded = true
-	a.overviewState.V2Mode = true
 	a.overviewState.V2DayBuckets = map[string]int{today: 5}
 	a.overviewState.V2LoadedAt = a.monitor.LastCheckedAt.Add(-time.Minute)
 	if got, known := a.trayTodayMemoryStatus(time.Now()); !known || got != 19 {
@@ -586,10 +584,21 @@ func TestTrayBackgroundPollingWaitsForTickAndOnlyRefreshesHiddenMainWindow(t *te
 	setTrayBackgroundPollInterval(time.Hour)
 	t.Cleanup(func() { setTrayBackgroundPollInterval(0) })
 
-	a := New(Config{ServiceURL: "http://tray-service.test"}, nil)
+	token := filepath.Join(t.TempDir(), "control.token")
+	requireNoErr(t, os.WriteFile(token, []byte(strings.Repeat("t", 40)), 0600))
+	a := New(Config{ProjectControl: &ProjectControlConfig{URL: "http://127.0.0.1:61280", ManagementTokenFile: token}}, nil)
 	a.Client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
-		checkf(t, r.URL.Path == "/health", "unexpected background read: %s", r.URL)
-		fmt.Fprint(w, `{"ok":true}`)
+		switch r.URL.Path {
+		case "/api/runtime/monitor":
+			fmt.Fprint(w, `{"gateway_ok":true,"engine_ok":true,"state":"ready"}`)
+		case "/api/projects":
+			fmt.Fprint(w, `{"revision":1,"projects":[]}`)
+		case "/api/completion/health", "/api/events":
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			t.Errorf("unexpected background read: %s", r.URL)
+			http.NotFound(w, r)
+		}
 	})}
 	updates := make(chan func(), 16)
 	a.Update = func(fn func()) { updates <- fn }

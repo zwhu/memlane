@@ -67,7 +67,6 @@ func projectQueueFixture() (*testHost, *ProjectQueueState) {
 	a.access.OpenProject = "p"
 	p := a.access.Directory.Projects[0]
 	q := a.projectQueue(p)
-	q.BacklogLoaded = true
 	q.Loaded, q.InboxPending, q.InboxFailed = true, 2, 1
 	return a, q
 }
@@ -138,7 +137,6 @@ func TestProjectInboxShowsFailureAndRetriesThroughGateway(t *testing.T) {
 	a, q := projectQueueFixture()
 	p := a.access.Directory.Projects[0]
 	q.InboxPending, q.InboxFailed = 0, 0
-	q.BacklogNext = time.Now().Add(time.Hour)
 	const (
 		token  = "0123456789012345678901234567890123456789"
 		reason = "提炼服务连接超时"
@@ -199,7 +197,6 @@ func TestProjectInboxReconciliationShowsOnlyItsOwnTimeout(t *testing.T) {
 	p := a.access.Directory.Projects[0]
 	q.ExtractionUnconfirmed = 2
 	q.InboxFailed = 0
-	q.BacklogNext = time.Now().Add(time.Hour)
 	a.config.ProjectControl = readingControlConfig(t, "http://127.0.0.1:16529")
 	a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -234,8 +231,7 @@ func TestProjectInboxSuccessfulReconciliationRefreshesRowsWithoutErrors(t *testi
 			a, q := projectQueueFixture()
 			p := a.access.Directory.Projects[0]
 			q.ExtractionUnconfirmed, q.InboxFailed = 2, 0
-			q.BacklogNext = time.Now().Add(time.Hour)
-			a.config.ProjectControl = readingControlConfig(t, "http://127.0.0.1:16529")
+					a.config.ProjectControl = readingControlConfig(t, "http://127.0.0.1:16529")
 			a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/api/projects/p/reconcile-extractions":
@@ -352,7 +348,6 @@ func TestProjectAutoCaptureSwitchWorksWithoutBacklogJob(t *testing.T) {
 	a.dispatch = func(fn func()) { updates <- fn }
 	deferPoll := func() {
 		q.Next = time.Now().Add(time.Hour)
-		q.BacklogNext = q.Next
 	}
 	deferPoll()
 	tt := ui.NewTester(func(c *ui.Context) {
@@ -362,7 +357,7 @@ func TestProjectAutoCaptureSwitchWorksWithoutBacklogJob(t *testing.T) {
 	for _, enabled := range []bool{false, true} {
 		clickProjectUI(t, tt, "自动采集")
 		drainReading(t, updates, func() bool { return !q.AutoCaptureBusy && !a.access.Loading })
-		require(t, !(len(writes) != 1 || <-writes != enabled || q.Backlog != nil), "the project switch must write one setting and leave backlog empty")
+		require(t, !(len(writes) != 1 || <-writes != enabled), "the project switch must write one setting")
 		stale := !enabled
 		q.applyAutoCapture(&stale, q.AutoCaptureVersion-1)
 		deferPoll()
@@ -645,7 +640,7 @@ func TestMissingCodexModelOpensSettingsForManualChange(t *testing.T) {
 		fixtureImage(t, tt, "missing-codex-model-"+appearance)
 	}
 	clickProjectUI(t, tt, "打开提炼设置")
-	require(t, !(a.access.SettingsSection != "记忆提炼" || a.access.OpenProject != "" || q.InboxRetryBusy || a.integrations.HandoffOpen), "expected navigation to model settings only")
+	require(t, !(a.access.SettingsSection != "记忆提炼" || a.access.OpenProject != "" || q.InboxRetryBusy), "expected navigation to model settings only")
 }
 
 func TestProjectQueueShowsExtractionAttemptEvidence(t *testing.T) {
@@ -775,8 +770,7 @@ func TestProjectExtractionReminderDismissal(t *testing.T) {
 			p := a.access.Directory.Projects[0]
 			q.InboxFailed = 0
 			q.ExtractionReminder = &api.ExtractionReminder{Fingerprint: "visible-attempts", Count: 22, Interrupted: 22, Archived: 22}
-			q.BacklogNext = time.Now().Add(time.Hour)
-			a.config.ProjectControl = readingControlConfig(t, "http://127.0.0.1:16529")
+					a.config.ProjectControl = readingControlConfig(t, "http://127.0.0.1:16529")
 			a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 				switch {
 				case r.Method == http.MethodGet && r.URL.Path == "/api/capabilities":

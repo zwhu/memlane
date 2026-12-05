@@ -85,21 +85,16 @@ func TestAgentModelPickerSavesAndValidatesBeforeStandardHandoff(t *testing.T) {
 			_ = writeJSON(w, service.Validations[validationOperation])
 		case "GET /api/generation":
 			_ = writeJSON(w, service)
-		case "GET /api/generation/handoffs":
-			calls <- "review"
-			_ = writeJSON(w, GenerationHandoffDirectory{Running: 1})
-		case "POST /api/generation/handoffs":
+		case "POST /api/generation/activate":
 			calls <- "apply"
 			var payload struct {
 				Operation string        `json:"operation_id"`
 				Profile   GenerationRef `json:"profile"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&payload)
-			checkf(t, payload.Profile == ref, "handoff used wrong profile: %#v", payload.Profile)
+			checkf(t, payload.Profile == ref, "activate used wrong profile: %#v", payload.Profile)
 			service.Active = &ref
 			handoff = GenerationHandoffReceipt{Operation: payload.Operation, Reference: ref, Status: "applied"}
-			_ = writeJSON(w, GenerationHandoffDirectory{Handoff: &handoff})
-		case "GET /api/generation/handoffs/" + handoff.Operation:
 			_ = writeJSON(w, GenerationHandoffDirectory{Handoff: &handoff})
 		default:
 			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
@@ -131,11 +126,9 @@ func TestAgentModelPickerSavesAndValidatesBeforeStandardHandoff(t *testing.T) {
 	clickProjectUI(t, tt, "DeepSeek V4 Pro")
 	tt.Frame()
 	requiref(t, !(!tt.HasText("模型默认（high）") || s.AgentModelPicker.Draft.ReasoningEffort != ""), "new model did not reset current CLI effort: %v", tt.Texts())
-	clickAndDrain(t, tt, updates, "验证并启用", func() bool { return !s.Busy && s.HandoffReady })
-	require(t, !(len(calls) != 4 || <-calls != "save" || <-calls != "validate" || <-calls != "receipt" || <-calls != "review"), "candidate was not saved and validated before handoff review")
-	requiref(t, !(!tt.HasText("确认启用") || !tt.HasText("TRAE CLI · V4 Pro / 模型默认") || *s.Generation.Active != *g.Active), "current changed before handoff confirmation: active=%v texts=%v", s.Generation.Active, tt.Texts())
-	clickAndDrain(t, tt, updates, "确认启用", func() bool { return !s.Busy && s.HandoffOperation == "" })
-	requiref(t, !(len(calls) != 1 || <-calls != "apply" || s.AgentModelPicker.ID != "" || *s.Generation.Active != ref), "handoff did not activate validated candidate: state=%v", s.Generation.Active)
+	clickAndDrain(t, tt, updates, "验证并启用", func() bool { return !s.Busy && s.Generation.Active != nil && *s.Generation.Active == ref })
+	require(t, !(len(calls) != 4 || <-calls != "save" || <-calls != "validate" || <-calls != "receipt" || <-calls != "apply"), "candidate was not saved, validated and activated")
+	requiref(t, !(s.AgentModelPicker.ID != "" || *s.Generation.Active != ref), "activate did not activate validated candidate: state=%v", s.Generation.Active)
 	clickAndDrain(t, tt, updates, "配置模型：agent-traex", func() bool { return !s.AgentModelPicker.Loading })
 	requiref(t, !(s.AgentModelPicker.Draft.AgentModelMode != "custom" || s.AgentModelPicker.Draft.ReasoningEffort != "" || !tt.HasText("使用中 · V4 Pro · 模型默认")), "reopen did not show active custom model: %v", tt.Texts())
 }
@@ -271,28 +264,6 @@ func TestCaptureAgentModelPickerScreenshots(t *testing.T) {
 			t.Fatalf("screenshot must show active TRAE and selected Codex: %v", tt.Texts())
 		}
 		saveScreenshot("agent-choice-selected")
-		a.integrations.AgentChoiceID = ""
-		target := GenerationRef{ID: "agent-codex", Revision: 2}
-		g.Profiles[target.ID] = []GenerationRow{{Revision: 2, Digest: "target", Profile: GenerationProfile{Mode: "agent_bridge", BridgeKind: "codex", AgentModelMode: "custom", Model: "gpt-5.6-luna", ReasoningEffort: "low"}}}
-		a.integrations.Generation.Validations = map[string]GenerationValidation{"done": {Digest: "target", Status: "passed", Plain: true, Schema: true, Quality: true}}
-		sw := &GenerationHandoffReceipt{Operation: "ui-switch", Reference: target, Status: "unknown"}
-		a.integrations.Handoff.Handoff = sw
-		for _, scene := range []struct{ status, label string }{
-			{"unknown", "正在切换到 gpt-5.6-luna · low，可离开此页"},
-			{"not_applied", "旧任务尚未确认结束，本次未切换，仍使用 TRAE CLI"},
-			{"applied", "使用中 · gpt-5.6-luna · low"},
-		} {
-			sw.Status = scene.status
-			if scene.status == "not_applied" {
-				sw.Reason = "generation_stop_unconfirmed"
-			}
-			if scene.status == "applied" {
-				a.integrations.Generation.Active = &target
-			}
-			tt.Frame()
-			require(t, tt.HasText(scene.label), tt.Texts())
-			saveScreenshot("switch-" + scene.status)
-		}
 		a.integrations = IntegrationState{Loaded: true, GenerationLoaded: true, Generation: providerChoiceFixture()}
 		tt.Frame()
 		if _, visible := tt.Find("切换"); visible {
@@ -306,72 +277,5 @@ func TestCaptureAgentModelPickerScreenshots(t *testing.T) {
 			t.Fatalf("missing selected API candidate and its separate active profile: %v", tt.Texts())
 		}
 		saveScreenshot("provider-choice-selected")
-	}
-}
-
-func TestAgentSwitchInlineStatusAndRetry(t *testing.T) {
-	for _, status := range []string{"not_registered", "not_applied"} {
-		t.Run(status, func(t *testing.T) {
-			root := t.TempDir()
-			a := newTestHost(Config{GenerationFile: filepath.Join(root, "generation.json"), ProjectControl: beta3ControlConfig(t, root)}, nil)
-			g := agentModelPickerFixture()
-			ref := GenerationRef{ID: "agent-codex", Revision: 2}
-			profile := GenerationProfile{Mode: "agent_bridge", BridgeKind: "codex", AgentModelMode: "custom", Model: "gpt-5.6-luna", ReasoningEffort: "low"}
-			// Only the requested revision belongs in the switch message, even when a newer draft exists.
-			later := profile
-			later.ReasoningEffort = "high"
-			g.Profiles[ref.ID] = []GenerationRow{{Revision: 2, Digest: "tested", Profile: profile}, {Revision: 3, Digest: "newer", Profile: later}}
-			g.Validations = map[string]GenerationValidation{"done": {Digest: "tested", Status: "passed", Plain: true, Schema: true, Quality: true}}
-			s := &a.integrations
-			s.Generation, s.GenerationLoaded, s.Loaded = g, true, true
-			a.SetSection("记忆提炼")
-			a.chooseGenerationSource("agent_bridge")
-			receipt := GenerationHandoffReceipt{Operation: "ui-original", Reference: ref, Status: "unknown"}
-			s.Handoff.Handoff = &receipt
-			op := generationUIOperation{Operation: receipt.Operation, Kind: "handoffs", Profile: ref.ID, Revision: ref.Revision}
-			requireNoErr(t, a.recordGenerationOperation(op))
-			s.HandoffOperation = op.Operation
-			updates := make(chan func(), 16)
-			a.dispatch = func(f func()) { updates <- f }
-			var sent string
-			a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
-				switch {
-				case r.Method == "POST" && r.URL.Path == "/api/generation/handoffs":
-					var body struct {
-						Operation string        `json:"operation_id"`
-						Profile   GenerationRef `json:"profile"`
-					}
-					if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Profile != ref || sent != "" {
-						t.Error("unexpected retry", body, err)
-					}
-					sent = body.Operation
-				case r.Method == "GET" && r.URL.Path == "/api/generation":
-					out := g
-					out.Active = &ref
-					writeJSON(w, out)
-					return
-				case r.Method == "GET" && r.URL.Path == "/api/generation/handoffs/"+sent:
-				default:
-					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
-				}
-				writeJSON(w, GenerationHandoffDirectory{Handoff: &GenerationHandoffReceipt{Operation: sent, Reference: ref, Status: "applied"}})
-			})}
-			tt := ui.NewTester(func(c *ui.Context) { ui.Column(c).Fill().Children(func() { a.globalSettingsPage(c) }) }, 1200, 820)
-			require(t, !(!tt.HasText("正在切换到 gpt-5.6-luna · low，可离开此页") || tt.HasText("核对原操作") || tt.HasText("查询切换结果") || tt.HasText("重试")), tt.Texts())
-			pause := DualStateSummary{ExtractionPaused: true, Reason: handoffPauseReason}
-			require(t, a.ShowsHandoffPauseInline(pause), "duplicate model pause notice")
-			pause.EngineFault = true
-			require(t, !(a.ShowsHandoffPauseInline(pause)), "unrelated engine fault hidden")
-			s.Handoff.Handoff.Status = status
-			if status == "not_applied" {
-				s.Handoff.Handoff.Reason = "generation_stop_unconfirmed"
-				require(t, a.finishGenerationOperation(op.Operation), "finish original")
-				s.HandoffOperation = ""
-			}
-			tt.Frame()
-			require(t, !(status == "not_applied" && !tt.HasText("旧任务尚未确认结束，本次未切换，仍使用 TRAE CLI")), tt.Texts())
-			clickAndDrain(t, tt, updates, "重试", func() bool { return !s.Busy })
-			require(t, !(sent == "" || (sent == op.Operation) != (status == "not_registered") || !tt.HasText("使用中 · gpt-5.6-luna · low") || tt.HasText("重试") || len(s.PendingOperations) != 0), "unexpected retry result", sent, tt.Texts())
-		})
 	}
 }

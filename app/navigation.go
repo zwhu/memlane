@@ -40,7 +40,6 @@ func (a *App) navigateKind(page string, index int, kind string) {
 		a.enterOverview()
 		a.overviewPageController().StartEntrance(false)
 	}
-	a.cancelRecentTitles()
 	a.epoch++
 	a.cancelGraphLoad()
 	a.graphController.Host.Clear()
@@ -53,7 +52,6 @@ func (a *App) navigateKind(page string, index int, kind string) {
 		p.Knowledge.Detail = false
 		p.Knowledge.ListEnter = 0
 		p.HomeAnchor, p.Locating, p.RevealItem = nil, false, ""
-		a.cancelTitles(p)
 		if p.readCancel != nil {
 			p.readCancel()
 		}

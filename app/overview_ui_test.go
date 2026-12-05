@@ -433,11 +433,10 @@ func TestOverviewRefreshKeepsResolvedTitles(t *testing.T) {
 	drainReading(t, updates, func() bool { return !a.overviewState.Loading && !a.overviewState.ActivityLoading })
 	v := &a.overviewState
 	require(t, !(len(v.Snapshot.Knowledge) != 1 || v.Snapshot.Knowledge[0].Title != title), "bootstrap did not provide the resolved title", v.Snapshot.Knowledge, v.Error)
-	a.recentScope = "already preheated old catalog"
 	a.loadOverview()
 	require(t, v.Snapshot.Knowledge[0].Title == title, "refresh hid the resolved title before publication")
 	drainReading(t, updates, func() bool { return !v.Loading && !v.ActivityLoading })
-	require(t, !(v.Snapshot.Knowledge[0].Title != "Resolved first sentence." || a.recentScope != ""), "catalog publication lost readable title or blocked title hydration")
+	require(t, v.Snapshot.Knowledge[0].Title == "Resolved first sentence.", "catalog publication lost readable title")
 }
 
 func TestOverviewFailureDetailDialogReadabilityAndAppearances(t *testing.T) {
@@ -597,7 +596,6 @@ func TestDesktopPagesSuppressTransientLoadingAndRefreshFlicker(t *testing.T) {
 			q.Next = time.Now().Add(time.Hour)
 			q.Loaded = false
 			q.Loading = true
-			q.BacklogLoading = true
 			stt := ui.NewTester(sa.View, 1200, 820)
 			for _, unwanted := range []string{"更新中…", "正在读取消息状态…", "0 条记录", "0 份文档"} {
 				requiref(t, !(stt.HasText(unwanted)), "[%s] unloaded project queue flashed %q: %v", appearance, unwanted, stt.Texts())
@@ -648,19 +646,14 @@ BrokenPipeError: private-error-payload
 2026-11-13T03:34:39.000000 [INFO] unrelated event
 `
 	os.WriteFile(filepath.Join(root, "logs", "official.log"), []byte(log), 0600)
-	failed := activityRow{ID: "failure-row", Run: "run-id", Dataset: "p", Operation: "recall", Origin: "api", ErrorClass: "BrokenPipeError", Created: "2026-11-13T03:34:38.850027", Outcome: "failed"}
+	failed := activityRow{ID: "failure-row", Run: "run-id", Dataset: "p", Operation: "recall", Origin: "api", ErrorClass: "engine_unavailable", Created: "2026-11-13T03:34:38.850027", Outcome: "failed"}
 	event := overviewEvent{Key: "run-id", Title: "召回记忆", State: "失败", Project: "Project", At: time.Date(2026, 11, 13, 3, 34, 38, 0, time.UTC), Failures: []activityRow{failed}}
 	report := failureReport(event, Config{OfficialData: root, ServiceURL: "http://user:secret-url-password@127.0.0.1:61255/?key=secret-query-token", TokenFile: "secret-token-file", ServiceCommit: "fixed-commit"})
-	for _, want := range []string{"BrokenPipeError", "run-id", "failure-row", "_flush_std_streams", "fixed-commit", "127.0.0.1:61255"} {
+	for _, want := range []string{"engine_unavailable", "run-id", "failure-row", "fixed-commit", "127.0.0.1:61255"} {
 		requiref(t, strings.Contains(report, want), "missing %q in report", want)
 	}
 	for _, secret := range []string{"secret-log-token", "private-session-text", "private-error-payload", "secret-url-password", "secret-query-token", "secret-token-file", "Authorization:"} {
 		requiref(t, !(strings.Contains(report, secret)), "sensitive payload copied: %s", secret)
-	}
-	require(t, strings.Contains(report, "尚未按任务 ID 精确确认"), "temporal candidate claimed to be an exact join")
-	failed.Created = "2026-11-13T06:00:00Z"
-	if got := failureLogCandidate(root, failed); got != "" {
-		t.Fatal("unrelated historical log matched")
 	}
 }
 

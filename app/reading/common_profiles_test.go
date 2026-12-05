@@ -15,7 +15,7 @@ func TestCommonMemoryCRUDAndDraftProtection(t *testing.T) {
 	draft := CommonDraft{Title: "Title", Body: "Body", Category: "preference", Source: "source", Applicability: "condition"}
 	content, err := FormatDocument(draft)
 	if err != nil || ParseDocument("", content, draft.Category, draft.Source) != draft ||
-		!HasDraft(draft, false, false, false, false) || HasDraft(draft, true, true, true, true) {
+		!HasDraft(draft, false, false) || HasDraft(CommonDraft{}, false, false) {
 		t.Fatalf("draft: %q %v", content, err)
 	}
 	stored, writes := "", 0
@@ -52,7 +52,7 @@ func TestCommonMemoryCRUDAndDraftProtection(t *testing.T) {
 		t.Fatalf("list: %+v %v", page, err)
 	}
 	item, err := c.Get(ctx, "doc")
-	reqf(t, !(err != nil || item.Content != content || ProcessingStatus(CommonSaveStatus(item.PipelineStatus)) != "进行中"), "save and processing outcomes: %+v %v", item, err)
+	reqf(t, !(err != nil || item.Content != content), "save outcome: %+v %v", item, err)
 	if _, err := c.Save(ctx, "doc", draft, BaselineSHA256("stale")); !errors.Is(err, ErrCommonChanged) || writes != 1 {
 		t.Fatalf("stale baseline wrote: %v, writes=%d", err, writes)
 	}

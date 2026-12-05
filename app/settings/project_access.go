@@ -298,7 +298,7 @@ func (a *Controller) ApplyAccessDirectory(directory AccessDirectory) {
 	previous := a.config
 	registered := make(map[string]Project, len(directory.Projects))
 	for _, r := range directory.Projects {
-		p := Project{ID: r.ID, Name: r.Name, Dataset: r.Dataset, CodeEnabled: r.CodeEnabled, CodeDataset: r.CodeDataset}
+		p := Project{ID: r.ID, Name: r.Name, Dataset: r.Dataset}
 		if len(r.Aliases) > 0 {
 			p.Path = r.Aliases[0]
 		}

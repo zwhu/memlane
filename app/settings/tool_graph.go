@@ -67,36 +67,11 @@ var toolGraphStatusLabels = map[string]string{
 	"cancelled": "已停止", "stopping": "正在停止", "result_unknown": "结果待核对", "failed": "工具记录转图谱失败",
 }
 
-func toolGraphStatus(job *ToolGraphJob) string {
-	if job == nil {
-		return ""
-	}
-	return firstNonEmptyText(toolGraphStatusLabels[job.Status], "状态待核对")
-}
-
-func (a *Controller) toolGraphTokens() *kitui.Tokens {
-	tok := *a.tokens()
-	tok.Text3 = tok.Text2
-	return &tok
-}
-
 func (a *Controller) toolGraphSupported() bool {
-	if client, ok := a.accessClient(); ok {
-		if caps, ok := client.CachedCapabilities(); ok && caps.EngineReady {
-			if caps.ToolGraphSupported() {
-				a.toolGraph.Unsupported = false
-				return true
-			}
-			return false
-		}
-	}
 	return !a.toolGraph.Unsupported
 }
 
 func (a *Controller) saveToolGraphSetting(project string, enabled *bool) {
-	if a.isSetupOnlyRuntime() {
-		return
-	}
 	a.mutateAccess(func(ctx context.Context, client ProjectControlClient, revision int64) (AccessDirectory, error) {
 		path := ternary(project != "", "/api/projects/"+url.PathEscape(project)+"/tool-graph/settings", "/api/tool-graph/settings")
 		return controlDo[AccessDirectory](ctx, client, "PUT", path, map[string]any{"expected_revision": revision, "enabled": enabled})
@@ -104,10 +79,7 @@ func (a *Controller) saveToolGraphSetting(project string, enabled *bool) {
 }
 
 func (a *Controller) globalToolGraphSettings(c *ui.Context) {
-	if a.isSetupOnlyRuntime() {
-		return
-	}
-	tok, enabled := a.toolGraphTokens(), a.access.Directory.ToolGraph.GlobalEnabled
+	tok, enabled := a.tokens(), a.access.Directory.ToolGraph.GlobalEnabled
 	desc := "正在读取工具消息的提炼设置。"
 	if a.access.Loaded {
 		desc = ternary(enabled, "开启后，仅保存可参与提炼的工具记录。提炼会消耗较多 LLM Token。项目可单独设置。", toolGraphDisabledCopy)
@@ -132,17 +104,7 @@ func (a *Controller) globalToolGraphSettings(c *ui.Context) {
 }
 
 func (a *Controller) projectToolGraphSettings(c *ui.Context, project AccessProject) {
-	tok := a.toolGraphTokens()
-	if a.isSetupOnlyRuntime() {
-		kitui.Group(c, tok, "工具记录与图谱", "", nil, func() {
-			kitui.Row(c, tok, kitui.RowOptions{
-				Key: "project-tool-graph-setup-" + project.ID, Title: "待配置记忆提炼",
-				Desc:    "启用记忆提炼后可选择让工具消息作为会话证据，缓存中的工具记录也可手动建图",
-				Control: func() { kitui.SmallButton(c, tok, "前往配置记忆提炼", nil, a.openSettingsFromDeferredBanner) },
-			})
-		})
-		return
-	}
+	tok := a.tokens()
 	selected := 0
 	if project.ToolGraph.Override != nil {
 		selected = ternary(*project.ToolGraph.Override, 1, 2)
@@ -151,9 +113,7 @@ func (a *Controller) projectToolGraphSettings(c *ui.Context, project AccessProje
 	supported := a.toolGraphSupported()
 	var headerAction func()
 	if supported {
-		headerAction = func() {
-			kitui.SmallButton(c, tok, "预览建图范围", nil, func() { a.PreviewToolGraph(project.ID) })
-		}
+		headerAction = func() { kitui.SmallButton(c, tok, "预览建图范围", nil, func() { a.PreviewToolGraph(project.ID) }) }
 	}
 	kitui.Group(c, tok, "工具记录与图谱", "", headerAction, func() {
 		kitui.Row(c, tok, kitui.RowOptions{
@@ -185,7 +145,7 @@ func (a *Controller) markToolGraphUnsupported() {
 
 func (a *Controller) PreviewToolGraph(project string) {
 	client, ok := a.accessClient()
-	if a.isSetupOnlyRuntime() || !ok || !a.canDispatch() {
+	if !ok || !a.canDispatch() {
 		return
 	}
 	req := a.toolGraph.Request + 1
@@ -213,26 +173,30 @@ func (a *Controller) PreviewToolGraph(project string) {
 func (a *Controller) toolGraphAction(action string) {
 	s := &a.toolGraph
 	client, ok := a.accessClient()
-	if a.isSetupOnlyRuntime() || !ok || s.Busy || !a.canDispatch() {
+	if !ok || s.Busy || !a.canDispatch() {
 		return
 	}
-	project, req, method, path, op := s.Project, s.Request, "GET", "/api/projects/"+url.PathEscape(s.Project)+"/tool-graph", ""
+	project, req, method, path := s.Project, s.Request, "GET", "/api/projects/"+url.PathEscape(s.Project)+"/tool-graph"
 	var body any
 	if action == "start" {
 		if s.Unsupported || s.Preview == nil || !s.Preview.IsSupported() || s.Preview.Sessions == 0 || s.completedReview() ||
 			ToolGraphActive(s.Job) || (s.Job != nil && s.Job.Status == "result_unknown" && !s.Preview.IndependentScope) {
 			return
 		}
-		op, method = integrationOperation(), "POST"
-		body, s.Preview.IndependentScope = map[string]any{"operation_id": op, "review_token": s.Preview.Token}, false
+		method, body = "POST", map[string]any{"operation_id": integrationOperation(), "review_token": s.Preview.Token}
+		s.Preview.IndependentScope = false
 	} else {
 		if s.Job == nil {
 			return
 		}
-		op, path = s.Job.Operation, path+"/"+url.PathEscape(s.Job.Operation)
+		path = path + "/" + url.PathEscape(s.Job.Operation)
 		if action == "cancel" {
 			method = "DELETE"
 		}
+	}
+	op := ""
+	if m, ok := body.(map[string]any); ok {
+		op, _ = m["operation_id"].(string)
 	}
 	s.Busy, s.Error = true, ""
 	a.goTimeout(45*time.Second, func(ctx context.Context) func() {
@@ -270,33 +234,30 @@ func (a *Controller) toolGraphAction(action string) {
 }
 
 func (a *Controller) toolGraphDialog(c *ui.Context) {
-	tok, s := a.toolGraphTokens(), &a.toolGraph
-	if !s.Open || a.isSetupOnlyRuntime() {
+	tok, s := a.tokens(), &a.toolGraph
+	if !s.Open {
 		return
 	}
 	if ToolGraphActive(s.Job) && !s.Busy && time.Now().After(s.Next) {
 		a.toolGraphAction("review")
 	}
-	unknown := s.Job != nil && s.Job.Status == "result_unknown"
-	inProgress := ToolGraphActive(s.Job) || unknown
+	active := ToolGraphActive(s.Job)
 	unsupported := s.Unsupported || (s.Preview != nil && !s.Preview.IsSupported())
-	blocked := ToolGraphActive(s.Job) || (unknown && (s.Preview == nil || !s.Preview.IndependentScope))
 	completed := s.completedReview()
 	hint := ""
-	if !unsupported && !blocked && !completed && !s.ScopeChanged && s.Preview != nil && s.Preview.Sessions > 0 {
+	if !unsupported && !active && !completed && !s.ScopeChanged && s.Preview != nil && s.Preview.Sessions > 0 {
 		hint = "开始建图会调用当前模型，消耗较多 LLM Token、成本较高。"
 	}
 	kitui.Dialog(c, tok, &s.Open, kitui.DialogOptions{
 		Key: "tool-graph-modal", Title: "工具记录建图", Label: "工具记录建图预览", Width: kitui.DialogSmall,
-		CancelText: ternary(s.Job != nil, "关闭", "取消"), ConfirmText: "开始建图", HideConfirm: unsupported || blocked || completed || s.ScopeChanged,
+		CancelText: ternary(s.Job != nil, "关闭", "取消"), ConfirmText: "开始建图", HideConfirm: unsupported || active || completed || s.ScopeChanged,
 		ConfirmDisabled: s.Busy || unsupported || s.Preview == nil || s.Preview.Sessions == 0,
 		Hint:            hint, OnCancel: func() { s.Open = false }, OnConfirm: func() { a.toolGraphAction("start") },
 		ExtraFooter: func() {
-			if completed || unknown || s.ScopeChanged {
+			if completed || s.ScopeChanged {
 				kitui.OutlineButton(c, tok, "重新预览", nil, func() { a.PreviewToolGraph(s.Project) }).Disabled(s.Busy)
 			}
-			if inProgress {
-				kitui.OutlineButton(c, tok, "核对进度", nil, func() { a.toolGraphAction("review") }).Disabled(s.Busy)
+			if active {
 				kitui.DangerOutlineButton(c, tok, "停止本次建图", false, func() { a.toolGraphAction("cancel") }).Disabled(s.Busy)
 			}
 		},
@@ -306,7 +267,7 @@ func (a *Controller) toolGraphDialog(c *ui.Context) {
 				return
 			}
 			if completed {
-				kitui.Text(c, tok, toolGraphStatus(s.Job), kitui.RoleHeading).FontSize(fsBody)
+				kitui.Text(c, tok, firstNonEmptyText(toolGraphStatusLabels[s.Job.Status], "已完成"), kitui.RoleHeading).FontSize(fsBody)
 				if s.Job.Sessions > 0 {
 					kitui.Text(c, tok, fmt.Sprintf("本次已处理：%d 个会话 · %d 条工具记录", s.Job.Sessions, s.Job.Steps), kitui.RoleBody)
 				}
@@ -323,10 +284,10 @@ func (a *Controller) toolGraphDialog(c *ui.Context) {
 				}
 			}
 			if s.Job != nil && s.Job.Status != "completed" {
-				kitui.Text(c, tok, toolGraphStatus(s.Job), kitui.RoleHeading).FontSize(fsBody)
+				kitui.Text(c, tok, firstNonEmptyText(toolGraphStatusLabels[s.Job.Status], s.Job.Status), kitui.RoleHeading).FontSize(fsBody)
 			} else if s.Busy {
 				kitui.SkeletonRow(c, tok, 1, false, false)
-				kitui.Text(c, tok, "正在核对可建图的工具记录…", kitui.RoleMeta)
+				kitui.Text(c, tok, "正在读取可建图的工具记录…", kitui.RoleMeta)
 			}
 			if s.Error != "" {
 				kitui.Text(c, tok, s.Error, kitui.RoleMeta).TextColor(tok.Danger).LineHeight(1.5)

@@ -25,7 +25,7 @@ func (a *App) settingsHost() settings.Host {
 		},
 		RuntimeReady: a.startRuntime,
 		ProjectsChanged: func(previous, _ Config) {
-			if s := &a.projectCreate; s.Open && s.TargetProject == "" && !s.Saving && !s.Submitted {
+			if s := &a.projectCreate; s.Open && s.TargetProject == "" && !s.Saving {
 				a.syncProjectCreateAgentAccess()
 			}
 			a.reconcileProjectReading(previous.Projects, previous.Common)
@@ -121,7 +121,7 @@ func (a *App) RefreshVisibleStatus(now time.Time) {
 	a.syncSettingsTransport()
 	a.settingsController.RefreshVisibleStatus(now)
 	if snap := a.monitor.Snapshot; snap != nil && snap.Summary != nil && snap.Summary.TodayKnowledgeCount != nil &&
-		snap.Summary.TodayDay != "" && a.overviewState.V2Mode && a.overviewState.Loaded &&
+		snap.Summary.TodayDay != "" && a.overviewState.Loaded &&
 		!a.monitor.LastCheckedAt.Before(a.overviewState.V2LoadedAt) &&
 		a.overviewState.V2DayBuckets[snap.Summary.TodayDay] != *snap.Summary.TodayKnowledgeCount {
 		a.overview.RefreshAt = time.Time{}
@@ -162,3 +162,25 @@ func (a *App) isSetupOnlyRuntime() bool {
 }
 
 type ProjectQueueState = settings.ProjectQueueState
+
+func (a *App) openProjectSettings(index int) {
+	if index < 0 || index >= len(a.Config.Projects) {
+		return
+	}
+	id, origin := a.Config.Projects[index].ID, a.readingLocation()
+	a.navigateKind("知识", index, "管理")
+	a.access.OpenProject, a.settingsOrigin = id, origin
+	a.access.RevealQueueProject = ""
+}
+
+func (a *App) openProjectQueueStatus(index int) {
+	if index < 0 || index >= len(a.Config.Projects) {
+		return
+	}
+	a.syncSettingsTransport()
+	a.settingsController.OpenProjectQueue(a.Config.Projects[index].ID)
+}
+
+func (a *App) openSettingsFromDeferredBanner() {
+	appShellAdapter{a}.NavigateSettings("记忆提炼")
+}

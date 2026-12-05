@@ -2,6 +2,8 @@ package app
 
 import (
 	"context"
+	"fmt"
+	"strconv"
 	"strings"
 	"sync/atomic"
 
@@ -27,7 +29,6 @@ type pane struct {
 	ListScroll                     ui.ScrollState
 	Knowledge                      knowledgeFeedState
 	RawCatalog                     []Item
-	RawV2Mode                      bool
 	RawNextCursor                  string
 	RawAppending                   bool
 	RawRecall                      *rawRecallContext
@@ -35,7 +36,6 @@ type pane struct {
 	ForgottenAppending             bool
 	ForgottenUnsupported           bool
 	ForgottenMeta                  map[string]api.ForgottenMemory
-	CommonV2Mode                   bool
 	CommonNav                      []api.KnowledgePageOptions
 	CommonCursors                  []string
 	CommonPageIndex                int
@@ -65,9 +65,6 @@ type pane struct {
 	readRequest                    uint64
 	readCancel                     context.CancelFunc
 	cancel                         context.CancelFunc
-	titleCancel                    context.CancelFunc
-	titleCtx                       context.Context
-	titleRequest                   uint64
 	Technical                      map[string]bool
 }
 type App struct {
@@ -179,3 +176,29 @@ func New(c Config, err error) *App {
 	a.ensureReadingInvalidators()
 	return a
 }
+
+type appRoute struct {
+	Page    string
+	Project int
+	Kind    string
+}
+
+func (r appRoute) Key() string { return fmt.Sprintf("%s/%d/%s", r.Page, r.Project, r.Kind) }
+
+func (r appRoute) IsProjectScoped() bool {
+	return r.Page == "知识" || r.Page == "通用知识" || r.Page == "图谱"
+}
+
+func parsePaneRoute(key string) (appRoute, bool) {
+	parts := strings.SplitN(key, "/", 3)
+	if len(parts) != 3 {
+		return appRoute{}, false
+	}
+	index, err := strconv.Atoi(parts[1])
+	if err != nil {
+		return appRoute{}, false
+	}
+	return appRoute{Page: parts[0], Project: index, Kind: parts[2]}, true
+}
+
+func (a *App) currentRoute() appRoute { return appRoute{Page: a.page, Project: a.project, Kind: a.kind} }

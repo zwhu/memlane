@@ -58,12 +58,6 @@ func (c *Client) OverviewBootstrap(ctx context.Context, opts OverviewOptions) (O
 	return requestValue[OverviewSnapshot](ctx, c, http.MethodGet, "/api/overview/bootstrap", q, nil)
 }
 
-func (c *Client) OverviewDay(ctx context.Context, day string, opts KnowledgePageOptions) (KnowledgePage, error) {
-	q := opts.query()
-	q.Set("day", day)
-	return requestValue[KnowledgePage](ctx, c, http.MethodGet, "/api/overview/day", q, nil)
-}
-
 func projectPath(id string) string { return "/api/projects/" + segment(id) }
 
 func (c *Client) ListProjects(ctx context.Context) (ListProjectsResponse, error) {

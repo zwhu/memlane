@@ -190,9 +190,9 @@ func TestSettingsFourTabsPartitioningAndMessageIsolation(t *testing.T) {
 			requiref(t, !(!tt.HasText("Gemini App") || !tt.HasText("收起步骤")), "[%s] Agent 连接 missing expected hosts or checklist toggle: %v", appearance, tt.Texts())
 			fixtureImage(t, tt, "settings-tab2-agents-"+appearance)
 
-			// Tab 3 (服务): pure service & environment without general settings.
+			// Tab 3 (服务): pure service & diagnostics without general settings.
 			clickProjectUI(t, tt, "服务")
-			requiref(t, !(!tt.HasText("组件状态") || !tt.HasText("诊断") || !tt.HasText("运行环境")), "[%s] 服务 tab missing core sections: %v", appearance, tt.Texts())
+			requiref(t, !(!tt.HasText("组件状态") || !tt.HasText("诊断")), "[%s] 服务 tab missing core sections: %v", appearance, tt.Texts())
 			requiref(t, !(tt.HasText("桌面端运行方式") || tt.HasText("外观与语言")), "[%s] 服务 tab still includes general settings: %v", appearance, tt.Texts())
 			fixtureImage(t, tt, "settings-tab3-service-"+appearance)
 
@@ -213,17 +213,15 @@ func syntheticAccessDirectory() AccessDirectory {
 }
 
 func TestProjectDiscoveryKeepsReadingAndPolicyChangeInvalidates(t *testing.T) {
-	a := newTestHost(Config{ServiceURL: "http://127.0.0.1:18999", Projects: []Project{{ID: "p", Name: "Project", Dataset: "dataset", CodeDataset: "code", CodeEnabled: true}}}, nil)
+	a := newTestHost(Config{ServiceURL: "http://127.0.0.1:18999", Projects: []Project{{ID: "p", Name: "Project", Dataset: "dataset"}}}, nil)
 	first := syntheticAccessDirectory()
-	first.Projects[0].CodeConfigured, first.Projects[0].CodeEnabled, first.Projects[0].CodeDataset = true, true, "code"
 	a.ApplyAccessDirectory(first)
 	initialAuth := a.authVersion
 	discovered := syntheticAccessDirectory()
-	discovered.Projects[0].CodeConfigured, discovered.Projects[0].CodeEnabled, discovered.Projects[0].CodeDataset = true, true, "code"
 	discovered.Revision = 2
 	discovered.Projects = append(discovered.Projects, AccessProject{ID: "new", Name: "New", Dataset: "new-dataset", Status: "verified", DesiredRevision: 2})
 	a.ApplyAccessDirectory(discovered)
-	require(t, !(len(a.config.Projects) != 2 || !a.config.Projects[0].CodeEnabled || a.config.Projects[1].CodeEnabled), "code defaults or original association changed")
+	require(t, len(a.config.Projects) == 2 && a.config.Projects[0].Dataset == "dataset" && a.config.Projects[1].Dataset == "new-dataset", "project discovery did not preserve associations")
 	a.ApplyAccessDirectory(discovered)
 	require(t, a.authVersion == initialAuth, "unchanged permissions invalidated reading")
 	changed := syntheticAccessDirectory()

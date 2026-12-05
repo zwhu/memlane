@@ -11,7 +11,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -72,7 +71,7 @@ func TestKnowledgeFeedFiltersBeforeBatchAndKeepsScroll(t *testing.T) {
 		return true
 	}
 	drainReading(t, updates, ready)
-	requiref(t, !(len(s.Items) != 30 || s.Knowledge.TotalFiltered != 85 || len(s.Knowledge.Catalog) != 0 || !s.More), "first batch=%d total=%d more=%v", len(s.Items), s.Knowledge.TotalFiltered, s.More)
+	requiref(t, !(len(s.Items) != 30 || s.Knowledge.TotalFiltered != 85 || !s.More), "first batch=%d total=%d more=%v", len(s.Items), s.Knowledge.TotalFiltered, s.More)
 	first := s.Items[0].Key()
 	a.appendKnowledgeBatch(s)
 	drainReading(t, updates, ready)
@@ -110,7 +109,6 @@ func TestKnowledgeThreePaneSelectionCopyAndScroll(t *testing.T) {
 			body := fmt.Sprintf("第 %d 条记忆：%s", n, strings.Repeat("保留真实知识内容，不能凭空生成标题。", n%3+1))
 			s.Items = append(s.Items, Item{ID: d.ID, Dataset: d.Dataset, Kind: "知识", Document: &d, Body: "# Session learning (session s)\n\n" + body, BodyLoaded: true, ReadingState: "ready", Date: "2026-11-16", Source: "s"})
 		}
-		s.Knowledge.Catalog = append([]Item(nil), s.Items...)
 		s.Selected = &s.Items[0]
 		tt := ui.NewTester(a.View, wh[0], wh[1])
 		fixtureImage(t, tt, fmt.Sprintf("knowledge-three-pane-%d", wh[0]))
@@ -222,54 +220,6 @@ func TestKnowledgeThreePanePendingAppendKeepsExistingRows(t *testing.T) {
 	requiref(t, final == before, "completed append moved an existing row: %+v -> %+v", before, final)
 }
 
-func TestKnowledgeCardRecallsUseExistingReceiptsAndDistinguishUnknown(t *testing.T) {
-	var calls atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
-		check(t, !(r.Method != "GET" || r.URL.Path != "/api/knowledge/recalls"), "card statistics invoked a write or retrieval")
-		if r.URL.Query().Get("document_id") == "failed" {
-			w.WriteHeader(503)
-			return
-		}
-		count := int64(7)
-		if r.URL.Query().Get("document_id") == "zero" {
-			count = 0
-		}
-		writeJSON(w, KnowledgeRecallStats{Count: count, StartedAt: "2026-11-14T02:00:00Z"})
-	}))
-	defer server.Close()
-	token := filepath.Join(t.TempDir(), "manager.token")
-	requireNoErr(t, os.WriteFile(token, []byte("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), 0600))
-	a := New(Config{Projects: []Project{{ID: "p", Dataset: "ds"}}, ProjectControl: &ProjectControlConfig{URL: server.URL, ManagementTokenFile: token}}, nil)
-	a.page, a.kind = "知识", "知识"
-	a.syncReadingIdentity()
-	updates := make(chan func(), 20)
-	a.Update = func(fn func()) { updates <- fn }
-	s := a.state()
-	s.Loaded = true
-	s.Items = []Item{{ID: "hit", Dataset: "ds", Kind: "知识"}, {ID: "zero", Dataset: "ds", Kind: "知识"}, {ID: "failed", Dataset: "ds", Kind: "知识"}}
-	a.loadKnowledgeCardRecalls(s)
-	drainReading(t, updates, func() bool { return s.Knowledge.RecallPending == 0 })
-	for n, want := range []string{"召回 7", "召回 0", "召回 —"} {
-		label, tip := knowledgeCardRecall(s.Items[n])
-		if n == 2 {
-			require(t, tip == "已记录的检索命中次数尚未读到，请稍后重试。", "missing default-value explanation")
-		} else {
-			wantTip := "已记录的检索命中次数（仅统计已落账的 Agent 检索命中，人工阅读不计入；统计写入失败不阻断召回）。自 " + displayDate("2026-11-14T02:00:00Z") + " 起记录，旧历史不补算。"
-			requiref(t, tip == wantTip, "card %d: tooltip lost full specification: got %q want %q", n, tip, wantTip)
-		}
-		requiref(t, label == want, "card %d: %s, want %s", n, label, want)
-	}
-	a.loadKnowledgeCardRecalls(s)
-	require(t, calls.Load() == 3, "repaint retried every statistic")
-	s.Items = append(s.Items, Item{ID: "new-card", Dataset: "ds", Kind: "知识"})
-	a.loadKnowledgeCardRecalls(s)
-	drainReading(t, updates, func() bool { return s.Knowledge.RecallPending == 0 })
-	require(t, calls.Load() == 4, "new batch reloaded previously checked statistics")
-	a.InvalidateReading("ds")
-	require(t, s.Items[0].RecallStats == nil, "invalidated card retained statistics")
-}
-
 func TestKnowledgeCardRecallShortLabelAndFullTooltip(t *testing.T) {
 	item := Item{
 		ID:      "k1",
@@ -364,7 +314,6 @@ func TestKnowledgeCardMetadataRowFitsNarrowAndDefaultPane(t *testing.T) {
 		s.Knowledge.Initialized = true
 		s.Knowledge.CountsLoaded = true
 		s.Knowledge.SortByRecalls = true
-		s.Knowledge.Catalog = items
 		s.Items = items
 		s.Selected = &items[0]
 		return a
@@ -434,58 +383,6 @@ func TestKnowledgeRecallOfficialIdentityAndDisplay(t *testing.T) {
 	i.Kind = "原始记录"
 	tt = ui.NewTester(func(c *ui.Context) { knowledgeRecallLabel(c, i) }, 500, 100)
 	require(t, !(tt.HasText("召回 —")), "raw records counted as knowledge")
-}
-
-func recallSortFixture() (*App, *pane) {
-	a := New(Config{Projects: []Project{{ID: "project", Name: "项目", Dataset: "dataset"}}}, nil)
-	a.page, a.kind = "知识", "知识"
-	s := a.state()
-	s.Loaded = true
-	s.Knowledge.Initialized = true
-	s.Knowledge.CountsLoaded = true
-	for n := 0; n < 45; n++ {
-		i := Item{ID: fmt.Sprint(n), Dataset: "dataset", Kind: "知识", Date: fmt.Sprintf("2026-11-%02d", 27-n%26), Body: fmt.Sprintf("记忆正文 %d", n), BodyLoaded: true, ReadingState: "ready", RecallStats: &KnowledgeRecallStats{Count: 0, StartedAt: "2026-11-01"}}
-		if n == 44 {
-			i.RecallStats.Count = 9
-		}
-		s.Knowledge.Catalog = append(s.Knowledge.Catalog, i)
-	}
-	a.reorderKnowledge(s)
-	return a, s
-}
-
-func TestRecallSortIncludesUndisplayedCatalogAndStableTimeTies(t *testing.T) {
-	a, s := recallSortFixture()
-	require(t, len(s.Items) == knowledgeBatch, "fixture did not paginate")
-	s.Knowledge.SortByRecalls = true
-	a.reorderKnowledge(s)
-	require(t, !(s.Items[0].ID != "44" || !s.More), "sorted only displayed batch")
-	s.ListScroll.Y = 120
-	s.Knowledge.SortByRecalls = false
-	a.reorderKnowledge(s)
-	require(t, !(s.ListScroll.Y != 0 || s.Items[0].Date != "2026-11-27"), "time order or scroll reset failed")
-	s.Knowledge.RecallFilter = map[string]bool{"44": true, "40": true}
-	a.reorderKnowledge(s)
-	require(t, !(len(s.Items) != 2 || s.More), "recall event filter leaked unrelated memories")
-}
-
-func TestRecallActivityFiltersExactReceiptsWithoutRunningRetrieval(t *testing.T) {
-	a, s := recallSortFixture()
-	a.page = "总览"
-	event := RecallEvent{ID: "event", AgentID: "codex", Hits: []RecallHit{{Dataset: "dataset", Document: "44"}, {Dataset: "dataset", Document: "40"}}}
-	a.overviewState.ActivityLoaded = true
-	a.overviewState.Events = []overviewEvent{{Key: "recall-event", Title: "Codex 自动召回", Project: "项目", State: "已完成", Recall: &event}}
-	tt := ui.NewTester(func(c *ui.Context) {
-		ui.Column(c).Fill().Children(func() { a.overviewActivities(c, time.Now()) })
-	}, 400, 300)
-	require(t, !(tt.HasText("查看 2 条记忆")), "redundant recall link line should not appear in V4 overview activity")
-	clickProjectUI(t, tt, "Codex 自动召回 · 项目 · 2 条记忆")
-	require(t, !(a.page != "知识" || len(s.Items) != 2 || !s.Knowledge.RecallFilter["44"]), "activity failed to locate exact cards")
-	for _, i := range s.Items {
-		require(t, !(i.ID != "44" && i.ID != "40"), "unrelated card present")
-	}
-	a.navigate("知识", 0)
-	require(t, len(s.Knowledge.RecallFilter) == 0, "temporary recall filter survived normal navigation")
 }
 
 func TestRecallActivityReplacesGenericSuccessWithExactReceiptIDs(t *testing.T) {
@@ -632,7 +529,6 @@ func TestScalingP1ProjectKnowledgeCursorV2AndSlidingWindow(t *testing.T) {
 	s := a.state()
 	drainReading(t, updates, func() bool { return s.Loaded && !s.Loading && !s.Reading })
 
-	requiref(t, len(s.Knowledge.Catalog) == 0, "expected empty client Catalog in V2Mode, got %d", len(s.Knowledge.Catalog))
 	baseTotal, counts := a.knowledgeCategoryCounts(s)
 	requiref(t, !(baseTotal != 450 || counts["踩坑经验"] != 300), "unexpected server category counts: total=%d counts=%v", baseTotal, counts)
 
@@ -659,7 +555,7 @@ func TestScalingP1ProjectKnowledgeCursorV2AndSlidingWindow(t *testing.T) {
 	drainReading(t, updates, func() bool {
 		return !s.Knowledge.Appending && !s.Loading && len(s.Items) == 30 && s.Items[0].ID == "k-0000"
 	})
-	requiref(t, !(!s.Knowledge.V2Mode || s.Error != ""), "expected invalid_cursor to reset cleanly to page 1 in V2Mode, v2=%v err=%q", s.Knowledge.V2Mode, s.Error)
+	requiref(t, s.Error == "", "expected invalid_cursor to reset cleanly to page 1, err=%q", s.Error)
 
 	// Verify openRecalledCards sends paired recall_agent_id + recall_event_id.
 	a.openRecalledCards(RecallEvent{

@@ -36,10 +36,6 @@ func (a *App) captureReadFence(s *pane, key string) paneFence {
 	return paneFence{epoch: a.epoch, authEpoch: a.authEpoch, req: s.readRequest, rev: a.readingRevisions[key], key: key, kind: 1}
 }
 
-func (a *App) captureTitleFence(s *pane, key string) paneFence {
-	return paneFence{epoch: a.epoch, authEpoch: a.authEpoch, req: s.titleRequest, rev: a.readingRevisions[key], key: key, kind: 2}
-}
-
 func (f paneFence) valid(a *App, s *pane) bool {
 	if a.epoch != f.epoch || a.authEpoch != f.authEpoch {
 		return false
@@ -51,10 +47,6 @@ func (f paneFence) valid(a *App, s *pane) bool {
 		}
 	case 1:
 		if s.readRequest != f.req {
-			return false
-		}
-	case 2:
-		if s.titleRequest != f.req {
 			return false
 		}
 	}

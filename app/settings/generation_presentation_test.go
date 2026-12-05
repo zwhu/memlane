@@ -4,12 +4,9 @@ import (
 	"encoding/json"
 	"maps"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/egoist/mygo/ui"
 )
@@ -80,9 +77,9 @@ func TestProviderRadioKeepsConfigurationAndDeletionIndependent(t *testing.T) {
 	if _, visible := tt.Find("切换"); visible {
 		clickProjectUI(t, tt, "切换")
 	}
-	require(t, !(s.HandoffOpen || s.Busy || *s.Generation.Active != *g.Active), "unchecked provider could be used")
+	require(t, !(s.Busy || *s.Generation.Active != *g.Active), "unchecked provider could be used")
 	clickProjectUI(t, tt, "选择模型：candidate-api")
-	require(t, !(s.ProviderChoiceID != "candidate-api" || s.HandoffOpen || *s.Generation.Active != *g.Active), "radio selection changed the active provider")
+	require(t, !(s.ProviderChoiceID != "candidate-api" || *s.Generation.Active != *g.Active), "radio selection changed the active provider")
 	if _, visible := tt.Find("切换"); !visible {
 		t.Fatalf("validated candidate did not show a bottom switch: %v", tt.Texts())
 	}
@@ -114,7 +111,7 @@ func TestProviderFirstSetupKeepsExplicitCandidateSelection(t *testing.T) {
 		ui.Column(c).Fill().Children(func() { a.generationConfigurationFor(c, true, true) })
 	}, 1200, 820)
 	clickProjectUI(t, tt, "配置模型：candidate-api")
-	requiref(t, !(a.integrations.ProfileID != "candidate-api" || !tt.HasText("设为待启用") || !tt.HasText("供应商协议")), "first setup lost explicit candidate selection and setup controls: %v", tt.Texts())
+	requiref(t, !(a.integrations.ProfileID != "candidate-api" || !tt.HasText("启用") || !tt.HasText("供应商协议")), "first setup lost explicit candidate selection and setup controls: %v", tt.Texts())
 	if _, visible := tt.Find("选择模型：candidate-api"); visible || a.integrations.ProviderChoiceID != "" || a.integrations.Generation.Active != nil {
 		t.Fatal("regular provider radio leaked into first setup")
 	}
@@ -141,7 +138,7 @@ func TestProcessingSourcesKeepDraftsAndDoNotEnableWhileConfiguring(t *testing.T)
 			})
 		}, 1200, 820)
 		clickProjectUI(t, tt, "直接调用模型 API")
-		require(t, !(a.integrations.HandoffOpen || a.integrations.Generation.Active != active || !tt.HasText("供应商协议")), "configuration source switched runtime or hid fields")
+		require(t, !(a.integrations.Generation.Active != active || !tt.HasText("供应商协议")), "configuration source switched runtime or hid fields")
 		a.integrations.Model = "private-draft-model"
 		a.integrations.APIKey = "unsaved-key"
 		a.integrations.Temperature = "0"
@@ -152,10 +149,6 @@ func TestProcessingSourcesKeepDraftsAndDoNotEnableWhileConfiguring(t *testing.T)
 		require(t, !(a.integrations.cleanSaved()), "unsaved candidate considered eligible to enable")
 		clickProjectUI(t, tt, "取消修改")
 		require(t, !(a.integrations.Model != "target" || a.integrations.APIKey != "" || a.integrations.Generation.Active != active), "discard did not restore saved candidate")
-		clickProjectUI(t, tt, "切换")
-		require(t, !(!a.integrations.HandoffOpen || !tt.HasText("确认启用") || a.integrations.Generation.Active != active), "explicit enable lacks inline review")
-		clickProjectUI(t, tt, "取消")
-		require(t, !(a.integrations.HandoffOpen || a.integrations.Generation.Active != active || !tt.HasText("供应商协议")), "cancel changed active or hid editor")
 	}
 }
 
@@ -243,9 +236,7 @@ func TestAgentPickerFollowSavesAndValidatesUpdatedDefaultBeforeHandoff(t *testin
 			}
 			directory.Validations = map[string]GenerationValidation{body.Operation: receipt}
 			_ = writeJSON(w, receipt)
-		case "GET /api/generation/handoffs":
-			_ = writeJSON(w, GenerationHandoffDirectory{})
-		case "POST /api/generation/handoffs":
+		case "POST /api/generation/activate":
 			posts++
 			var body struct {
 				Operation string        `json:"operation_id"`
@@ -254,8 +245,6 @@ func TestAgentPickerFollowSavesAndValidatesUpdatedDefaultBeforeHandoff(t *testin
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			handoff = GenerationHandoffReceipt{Operation: body.Operation, Reference: body.Profile, Status: "applied"}
 			directory.Active = &handoff.Reference
-			_ = writeJSON(w, GenerationHandoffDirectory{Handoff: &handoff})
-		case "GET /api/generation/handoffs/" + handoff.Operation:
 			_ = writeJSON(w, GenerationHandoffDirectory{Handoff: &handoff})
 		case "GET /api/generation":
 			_ = writeJSON(w, directory)
@@ -298,21 +287,11 @@ func TestAgentPickerFollowSavesAndValidatesUpdatedDefaultBeforeHandoff(t *testin
 	}
 	clickProjectUI(t, tt, "选择 Codex CLI")
 	clickProjectUI(t, tt, "切换")
-	if _, visible := tt.Find("切换"); visible {
-		clickProjectUI(t, tt, "切换")
-	}
-	drainAndFrame(t, tt, updates, func() bool { return !s.Busy && s.HandoffReady })
+	drainAndFrame(t, tt, updates, func() bool { return !s.Busy && s.Generation.Active != nil && *s.Generation.Active == candidate })
 	requiref(t, !(saved.Model != defaults.Model || saved.AgentModelMode != "" || saved.ReasoningEffort != "" || validated != candidate), "expected latest CLI default saved and validated in follow mode: saved=%+v validated=%+v", saved, validated)
-	requiref(t, !(s.Generation.Active == nil || *s.Generation.Active != active || handoff.Operation != ""), "review prematurely changed the active generation: %v", s.Generation.Active)
 	requiref(t, !(tt.HasText("模型设置")), "switching the selected row opened its configuration editor: %v", tt.Texts())
-	clickProjectUI(t, tt, "取消")
-	require(t, !(s.HandoffOpen || *s.Generation.Active != active), "cancelling confirmation changed the current revision")
-	clickProjectUI(t, tt, "选择 Codex CLI")
-	clickAndDrain(t, tt, updates, "切换", func() bool { return !s.Busy && s.HandoffReady })
-	clickProjectUI(t, tt, "确认启用")
-	drainReading(t, updates, func() bool { return !s.Busy && s.HandoffOperation == "" })
-	requiref(t, !(saves != 1 || validations != 1 || posts != 1), "choice repeated requests: saves=%d validations=%d handoffs=%d", saves, validations, posts)
-	requiref(t, !(handoff.Reference != candidate || s.Generation.Active == nil || *s.Generation.Active != candidate), "expected confirmed handoff to revision 3, got handoff=%+v active=%+v", handoff.Reference, s.Generation.Active)
+	requiref(t, !(saves != 1 || validations != 1 || posts != 1), "choice repeated requests: saves=%d validations=%d activations=%d", saves, validations, posts)
+	requiref(t, !(handoff.Reference != candidate || s.Generation.Active == nil || *s.Generation.Active != candidate), "expected activation to revision 3, got handoff=%+v active=%+v", handoff.Reference, s.Generation.Active)
 }
 
 func TestGenerationAgentBridgeRoundTripKeepsKindProviderAndValidationIdentity(t *testing.T) {
@@ -370,61 +349,6 @@ func TestAgentValidationDoesNotClaimAnOldDefaultIsStillVerified(t *testing.T) {
 	require(t, g.Validations["v"].AgentDefaults.Model == "current", "historical validation was rewritten")
 }
 
-func TestActiveHandoffReceiptPrefersGatewayConfirmingOverStaleLocalTerminal(t *testing.T) {
-	s := IntegrationState{
-		Handoff: GenerationHandoffDirectory{
-			Handoff: &GenerationHandoffReceipt{Operation: "op-old", Status: "applied"},
-		},
-		Generation: GenerationDirectory{
-			ActiveHandoff: &GenerationHandoffReceipt{Operation: "op-new", Status: "unknown"},
-		},
-	}
-	got := s.activeHandoffReceipt()
-	requiref(t, !(got == nil || got.Operation != "op-new" || got.Status != "unknown"), "expected gateway confirming ActiveHandoff to override stale local receipt, got %+v", got)
-}
-
-func TestPollGenerationHandoffUnlocksWhenFreshDirectoryConfirmsActive(t *testing.T) {
-	root := t.TempDir()
-	key := filepath.Join(root, "token")
-	requireNoErr(t, os.WriteFile(key, []byte(strings.Repeat("m", 40)), 0o600))
-	targetRef := GenerationRef{ID: "agent-traex", Revision: 1}
-	server := newTestHTTP(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/generation/handoffs/"):
-			op := strings.TrimPrefix(r.URL.Path, "/api/generation/handoffs/")
-			_ = json.NewEncoder(w).Encode(GenerationHandoffDirectory{
-				Handoff: &GenerationHandoffReceipt{Operation: op, Reference: targetRef, Status: "unknown"},
-			})
-		case r.Method == http.MethodGet && r.URL.Path == "/api/generation":
-			_ = json.NewEncoder(w).Encode(GenerationDirectory{
-				Revision:         4,
-				HandoffAvailable: true,
-				Active:           &targetRef,
-				ActiveHandoff:    nil,
-			})
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	})
-	cfg := Config{
-		GenerationFile: filepath.Join(root, "generation.json"),
-		ProjectControl: &ProjectControlConfig{URL: server.URL, ManagementTokenFile: key},
-	}
-	a := newTestHost(cfg, nil)
-	a.client.HTTP = server.client
-	a.integrations.Loaded, a.integrations.GenerationLoaded = true, true
-	updates := make(chan func(), 32)
-	a.dispatch = func(f func()) { updates <- f }
-
-	a.pollGenerationHandoff("op-confirmed-by-dir")
-	drainReading(t, updates, func() bool { return !a.integrations.Busy })
-
-	if a.integrations.HandoffOperation != "" || a.integrations.Handoff.Handoff != nil {
-		t.Fatalf("expected settings unlocked when fresh directory confirms active without ActiveHandoff: op=%q handoff=%+v",
-			a.integrations.HandoffOperation, a.integrations.Handoff.Handoff)
-	}
-}
-
 func TestGeminiProcessingChoiceKeepsOrderAndCurrentProcessor(t *testing.T) {
 	g := GenerationDirectory{Active: &GenerationRef{ID: "existing-codex", Revision: 1},
 		AgentBridges: map[string]GenerationProfile{}, AgentDefaults: map[string]AgentModelDefaults{}}
@@ -470,87 +394,6 @@ func TestGeminiProcessingChoiceKeepsOrderAndCurrentProcessor(t *testing.T) {
 	require(t, a.integrations.BridgeKind == "antigravity", "first setup lost its existing Gemini option")
 }
 
-func TestGenerationHandoffConfirmsThenRecoversOriginalOperationWithoutResending(t *testing.T) {
-	root := t.TempDir()
-	key := filepath.Join(root, "token")
-	requireNoErr(t, os.WriteFile(key, []byte(strings.Repeat("m", 40)), 0600))
-	ref := GenerationRef{ID: "fast", Revision: 1}
-	directory := GenerationDirectory{Revision: 5, HandoffAvailable: true, Active: &GenerationRef{ID: "old", Revision: 1},
-		Profiles:    map[string][]GenerationRow{"fast": {{Revision: 1, Digest: "d", Profile: GenerationProfile{Mode: "provider", Provider: "openai", Model: "fast-model"}}}},
-		Validations: map[string]GenerationValidation{"v": {Digest: "d", Status: "passed", Plain: true, Schema: true, Quality: true}}}
-	var posts atomic.Int32
-	var confirmed atomic.Bool
-	server := newTestHTTP(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == "POST" {
-			posts.Add(1)
-			var body struct {
-				Profile  GenerationRef `json:"profile"`
-				Expected int64         `json:"expected_revision"`
-			}
-			json.NewDecoder(r.Body).Decode(&body)
-			check(t, !(body.Profile != ref || body.Expected != 5), "handoff changed reviewed profile/revision")
-			w.WriteHeader(503)
-			return
-		}
-		if r.URL.Path == "/api/generation" {
-			value := directory
-			if confirmed.Load() {
-				value.Active = &ref
-			}
-			writeJSON(w, value)
-			return
-		}
-		value := GenerationHandoffDirectory{Pending: 12, Unknown: 1}
-		if strings.Contains(r.URL.Path, "/handoffs/") {
-			status := "unknown"
-			if confirmed.Load() {
-				status = "applied"
-			}
-			value.Handoff = &GenerationHandoffReceipt{Operation: strings.TrimPrefix(r.URL.Path, "/api/generation/handoffs/"), Reference: ref, Status: status}
-		}
-		writeJSON(w, value)
-	})
-
-	cfg := Config{GenerationFile: filepath.Join(root, "generation.json"), ProjectControl: &ProjectControlConfig{URL: server.URL, ManagementTokenFile: key}}
-	a := newTestHost(cfg, nil)
-	a.client.HTTP = server.client
-	a.integrations.Loaded, a.integrations.GenerationLoaded = true, true
-	a.integrations.Generation = directory
-	updates := make(chan func(), 32)
-	a.dispatch = func(f func()) { updates <- f }
-	tt := ui.NewTester(func(c *ui.Context) {
-		ui.Column(c).Fill().Padding(24).Children(func() { a.generationConfigurationFor(c, false, true) })
-	}, 1200, 820)
-	clickProjectUI(t, tt, "选择模型：fast")
-	clickAndDrain(t, tt, updates, "切换", func() bool { return !a.integrations.HandoffLoading })
-	require(t, !(a.integrations.Handoff.Pending != 12 || !tt.HasText("另有 1 个会话结果待核对。")), "missing actual backlog preview")
-	fixtureImage(t, tt, "generation-handoff-modal")
-	clickProjectUI(t, tt, "取消")
-	require(t, !(posts.Load() != 0 || a.integrations.HandoffOpen), "cancelling preview mutated model")
-	clickProjectUI(t, tt, "选择模型：fast")
-	clickAndDrain(t, tt, updates, "切换", func() bool { return !a.integrations.HandoffLoading })
-	clickProjectUI(t, tt, "确认启用")
-	drainReading(t, updates, func() bool { return !a.integrations.Busy })
-	require(t, !(posts.Load() != 1 || a.integrations.HandoffOperation == ""), "lost reply discarded original handoff")
-	require(t, !(a.integrations.HandoffOpen), "confirmation dialog stayed open after submission")
-	a.startGenerationHandoff()
-	require(t, !(a.integrations.Busy), "accepted duplicate confirmation during reconciliation")
-	pending, err := a.loadGenerationOperations()
-	require(t, !(err != nil || len(pending) != 1 || pending[0].Kind != "handoffs"), "missing durable original operation", err)
-	confirmed.Store(true)
-	reopened := newTestHost(cfg, nil)
-	reopened.client.HTTP = server.client
-	reopened.integrations.Generation = directory
-	reopened.dispatch = a.dispatch
-	reopened.integrations.PendingOperations = pending
-	reopened.RefreshVisibleStatus(time.Now())
-	drainReading(t, updates, func() bool { return !reopened.integrations.Busy })
-	require(t, !(posts.Load() != 1 || reopened.integrations.HandoffOperation != "" || reopened.integrations.Generation.Active == nil || *reopened.integrations.Generation.Active != ref || len(reopened.integrations.PendingOperations) != 0), "reopen did not reconcile without another POST")
-	reopened.integrations.Handoff.Handoff = &GenerationHandoffReceipt{Operation: "op-reconciling", Reference: ref, Status: "reconciling"}
-	reconcilingView := ui.NewTester(func(c *ui.Context) { ui.Column(c).Fill().Children(func() { reopened.generationHandoffStatus(c) }) }, 1200, 820)
-	requiref(t, reconcilingView.HasText("正在恢复剩余会话提炼"), "missing reconciling handoff label; texts=%v", reconcilingView.Texts())
-}
-
 func TestGenerationParameterDraftLabelsSavedValidation(t *testing.T) {
 	a := settingsFixture()
 	a.page = "设置"
@@ -561,53 +404,4 @@ func TestGenerationParameterDraftLabelsSavedValidation(t *testing.T) {
 	a.integrations.MaxOutputTokens = "8192"
 	tt := ui.NewTester(a.View, 1200, 820)
 	require(t, tt.HasText("已保存配置的原验证：验证通过"), "changed parameters displayed an unqualified validation success")
-}
-
-func TestGenerationHandoffMissingAtGatewayRetriesOnlyOnClickWithOriginalID(t *testing.T) {
-	root := t.TempDir()
-	token := filepath.Join(root, "token")
-	requireNoErr(t, os.WriteFile(token, []byte(strings.Repeat("m", 40)), 0600))
-	op := generationUIOperation{Operation: "ui-original", Kind: "handoffs", Profile: "next", Revision: 2}
-	ref := GenerationRef{ID: op.Profile, Revision: op.Revision}
-	var posts atomic.Int32
-	server := newTestHTTP(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.URL.Path == "/api/generation":
-			directory := GenerationDirectory{Revision: 5, HandoffAvailable: true}
-			if posts.Load() > 0 {
-				directory.Active = &ref
-			}
-			writeJSON(w, directory)
-			return
-		case r.Method == "POST" && r.URL.Path == "/api/generation/handoffs":
-			var body struct {
-				Profile   GenerationRef `json:"profile"`
-				Operation string        `json:"operation_id"`
-			}
-			json.NewDecoder(r.Body).Decode(&body)
-			check(t, !(body.Profile != ref || body.Operation != op.Operation), "retried a different operation")
-			posts.Add(1)
-		case r.Method == "GET" && r.URL.Path == "/api/generation/handoffs/"+op.Operation:
-			if posts.Load() == 0 {
-				w.WriteHeader(http.StatusNotFound)
-				writeJSON(w, map[string]string{"error": "not_found"})
-				return
-			}
-		default:
-			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
-		}
-		writeJSON(w, GenerationHandoffDirectory{Handoff: &GenerationHandoffReceipt{Operation: op.Operation, Reference: ref, Status: "applied"}})
-	})
-	a := newTestHost(Config{GenerationFile: filepath.Join(root, "generation.json"), ProjectControl: &ProjectControlConfig{URL: server.URL, ManagementTokenFile: token}}, nil)
-	a.client.HTTP = server.client
-	updates := make(chan func(), 16)
-	a.dispatch = func(f func()) { updates <- f }
-	requireNoErr(t, a.recordGenerationOperation(op))
-	a.refreshGenerationHandoffIfDue(time.Now())
-	drainReading(t, updates, func() bool { return !a.integrations.Busy })
-	tt := ui.NewTester(func(c *ui.Context) { ui.Column(c).Fill().Children(func() { a.generationPendingExcept(c, nil) }) }, 1200, 820)
-	require(t, !(posts.Load() != 0 || !tt.HasText("重试原切换")), "gateway has no operation, but no explicit retry offered", tt.Texts())
-	clickProjectUI(t, tt, "重试原切换")
-	drainReading(t, updates, func() bool { return !a.integrations.Busy })
-	require(t, !(posts.Load() != 1 || len(a.integrations.PendingOperations) != 0 || a.integrations.Generation.Active == nil || *a.integrations.Generation.Active != ref), "original switch was not recovered")
 }
