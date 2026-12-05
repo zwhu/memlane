@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -166,73 +167,102 @@ func sufficientSourceWideningEvidence(phrase string) bool {
 }
 
 func normalizeForPhraseMatch(s string) string {
-	joined := strings.Join(strings.Fields(s), " ")
-	var b strings.Builder
-	b.Grow(len(joined))
-	for i := 0; i < len(joined); i++ {
-		c := joined[i]
-		if c >= 'A' && c <= 'Z' {
-			c += 'a' - 'A'
+	text := []byte(strings.Join(strings.Fields(s), " "))
+	for i, ch := range text {
+		if ch >= 'A' && ch <= 'Z' {
+			text[i] += 'a' - 'A'
 		}
-		b.WriteByte(c)
 	}
-	return b.String()
+	return string(text)
 }
 
+var traceRetentionMarker = regexp.MustCompile(`⟦(?:media omitted; chars=[0-9]+|omitted [0-9]+ runes|omitted members)⟧`)
+var traceTextKeys = append([]string{"origin_function", "tool_name", "tool", "status"}, traceSnippetKeys[:]...)
+var traceContainerKeys = []string{"method_params", "method_return_value", "tool_input", "params", "result"}
+
 func traceSourceValues(payload map[string]any) []string {
+	retention, _ := payload["trace_retention"].(map[string]any)
+	var retained []string
+	switch retention["version"] {
+	case float64(1), json.Number("1"), 1:
+		retained = listField(retention, "fields")
+	}
 	var values []string
-	retained := retainedTraceFields(payload)
-	for _, key := range append([]string{"origin_function", "tool_name", "tool", "status"}, traceSnippetKeys[:]...) {
-		if retained[key] {
-			values = appendRetainedTraceValues(values, payload[key], true)
-			continue
-		}
-		if value := field(payload, key); value != "" {
-			values = append(values, normalizeForPhraseMatch(value))
+	for _, keys := range [][]string{traceTextKeys, traceContainerKeys, {"output", "tool_output"}} {
+		for _, key := range keys {
+			if slices.Contains(retained, key) {
+				values = appendTraceEvidence(values, key, payload[key], true, true)
+			}
 		}
 	}
-	for _, key := range []string{"method_params", "method_return_value", "tool_input", "params", "result"} {
-		raw := payload[key]
-		if retained[key] {
-			values = appendRetainedTraceValues(values, raw, true)
+	for _, key := range traceTextKeys {
+		if text := field(payload, key); text != "" && !slices.Contains(retained, key) {
+			values = append(values, normalizeForPhraseMatch(text))
+		}
+	}
+	for _, key := range traceContainerKeys {
+		value := payload[key]
+		if value == nil || slices.Contains(retained, key) {
 			continue
 		}
-		if raw == nil {
-			continue
-		}
-		value, ok := raw.(string)
+		text, ok := value.(string)
 		if !ok {
-			data, err := json.Marshal(raw)
+			raw, err := json.Marshal(value)
 			if err != nil {
 				continue
 			}
-			value = string(data)
+			text = string(raw)
 		}
-		values = append(values, normalizeForPhraseMatch(value))
+		values = append(values, normalizeForPhraseMatch(text))
 		var decoded any
-		if json.Unmarshal([]byte(value), &decoded) == nil {
-			values = appendSourceJSONValues(values, decoded)
-		}
-	}
-	for _, key := range []string{"output", "tool_output"} {
-		if retained[key] {
-			values = appendRetainedTraceValues(values, payload[key], true)
+		if json.Unmarshal([]byte(text), &decoded) == nil {
+			values = appendTraceEvidence(values, key, decoded, false, false)
 		}
 	}
 	return values
 }
 
-func appendSourceJSONValues(out []string, value any) []string {
+// Retention markers separate distinct pieces of source text. Preserve numeric
+// spelling and keep synthetic omission members out of the evidence.
+func appendTraceEvidence(out []string, key string, value any, retained, unpack bool) []string {
 	switch v := value.(type) {
-	case string:
-		out = append(out, normalizeForPhraseMatch(v))
+	case map[string]any:
+		for name, child := range v {
+			out = appendTraceEvidence(out, name, child, retained, unpack)
+		}
 	case []any:
 		for _, child := range v {
-			out = appendSourceJSONValues(out, child)
+			out = appendTraceEvidence(out, "", child, retained, unpack)
 		}
-	case map[string]any:
-		for _, child := range v {
-			out = appendSourceJSONValues(out, child)
+	case string:
+		if !retained {
+			return append(out, normalizeForPhraseMatch(v))
+		}
+		if v == "⟦omitted members⟧" && strings.HasPrefix(key, "_memlane_omitted") {
+			return out
+		}
+		if unpack {
+			var decoded any
+			if decodeNumberedJSON(v, &decoded) == nil {
+				switch decoded.(type) {
+				case map[string]any, []any:
+					return appendTraceEvidence(out, "", decoded, true, false)
+				}
+			}
+		}
+		for _, part := range traceRetentionMarker.Split(v, -1) {
+			if text := normalizeForPhraseMatch(part); text != "" {
+				out = append(out, text)
+			}
+		}
+	case json.Number:
+		if retained {
+			out = append(out, v.String())
+		}
+	case bool, float64, int:
+		if retained {
+			raw, _ := json.Marshal(v)
+			out = append(out, string(raw))
 		}
 	}
 	return out
@@ -278,10 +308,7 @@ func matchesSourcePhrase(entry sourceEntryTexts, role, phrase string) bool {
 }
 
 func extractPhraseStrings(phrases []SourcePhrase) []string {
-	if len(phrases) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(phrases))
+	var out []string
 	for _, p := range phrases {
 		if s := strings.TrimSpace(p.Phrase); s != "" {
 			out = append(out, s)

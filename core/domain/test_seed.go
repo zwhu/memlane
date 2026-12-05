@@ -16,15 +16,12 @@ func (s *UnifiedStore) seedWrite(ctx context.Context, f func(*sql.Tx) error) err
 	return s.WriteTx(ctx, f)
 }
 func (s *UnifiedStore) SchemaVersion() (int, error) {
-	var v int
-	err := s.Reader().QueryRow("PRAGMA user_version").Scan(&v)
-	return v, err
+	return queryScalar[int](context.Background(), s.Reader(), sqliteUserVersion)
 }
 
 func SeedArchivedMessagesForTest(ctx context.Context, store TestSeedStore, dataset string) (string, error) {
 	var id string
 	err := store.seedWrite(ctx, func(tx *sql.Tx) error {
-
 		for i, fixture := range []struct{ entry, agent, question, answer string }{
 			{"entry", "archive-agent", "private prompt", "target answer"},
 			{"duplicate", "archive-agent", "duplicate prompt", "duplicate answer"},
@@ -47,10 +44,8 @@ func SeedArchivedMessagesForTest(ctx context.Context, store TestSeedStore, datas
 
 func SeedUnconfirmedAttemptForTest(ctx context.Context, store TestSeedStore, projectID string) error {
 	return store.seedWrite(ctx, func(tx *sql.Tx) error {
-
 		return execSQL(ctx, tx, `INSERT INTO messages(task_id,kind,project_id,dataset_id,session_id,entry_id,extract_result_unknown,extract_batch_id,extract_attempt_id,event_at,updated_at,meta_json,payload_json)
  VALUES('next-unknown','capture_trace',?,'memlane-ds','another-session','next-entry',1,'next-batch','next-attempt',?,?,json_object('message_id','next-message','extract_target','session','extract_phase_at','9999-01-01'),'{}')`, projectID, NowUTCMicro(), NowUTCMicro())
-
 	})
 }
 
@@ -81,7 +76,6 @@ func SeedQueueWorkMatrixForTest(ctx context.Context, store TestSeedStore) error 
 func SeedCodexAuxiliarySessionsForTest(ctx context.Context, store TestSeedStore, kindBySession map[string]string) error {
 	return store.seedWrite(ctx, func(tx *sql.Tx) error {
 		for id, kind := range kindBySession {
-
 			now := NowUTCMicro()
 			if err := execSQL(ctx, tx, `INSERT INTO messages(task_id,capture_key,project_id,dataset_id,agent_id,user_id,session_id,kind,auxiliary_kind,capture_phase,event_at,updated_at,payload_json,meta_json)
  VALUES(?,?,'project','dataset','agent','user',?,'capture_qa',?,'saved',?,?,'{}',json_object('archive_title',?,'message_id',?))`, id, id, id, kind, now, now, "Original "+id, id); err != nil {

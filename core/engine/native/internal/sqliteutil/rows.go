@@ -9,6 +9,20 @@ type Queryer interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 }
 
+type RowQueryer interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func Value[T any](ctx context.Context, db RowQueryer, query string, args ...any) (value T, err error) {
+	err = db.QueryRowContext(ctx, query, args...).Scan(&value)
+	return
+}
+
+func Exec(ctx context.Context, tx *sql.Tx, query string, args ...any) error {
+	_, err := tx.ExecContext(ctx, query, args...)
+	return err
+}
+
 func Query[T any](ctx context.Context, db Queryer, scan func(*sql.Rows) (T, error), query string, args ...any) ([]T, error) {
 	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {

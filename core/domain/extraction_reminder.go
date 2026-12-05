@@ -12,7 +12,9 @@ import (
 )
 
 const extractionReminderScope = `project_id=? AND extract_result_unknown<>0 AND auxiliary_kind=''`
-const extractionReminderBound = ` AND (coalesce(json_extract(meta_json,'$.extract_phase_at'),updated_at),row_id)<=(?,?)`
+const extractionReminderTime = `coalesce(json_extract(meta_json,'$.extract_phase_at'),updated_at)`
+const extractionReminderVisible = `coalesce(json_extract(meta_json,'$.reminder_ignored_at'),'')=''`
+const extractionReminderBound = ` AND (` + extractionReminderTime + `,row_id)<=(?,?)`
 
 type extractionReminderBoundary struct {
 	phaseAt string
@@ -41,12 +43,12 @@ func parseExtractionReminderBoundary(fingerprint string) (extractionReminderBoun
 func readExtractionReminder(ctx context.Context, db sqlReader, projectID string, bound extractionReminderBoundary, fingerprint string) (*ExtractionReminder, error) {
 	// The runner uses different messages for contact failures, body read errors
 	// and invalid responses. Only a contact failure after dispatch proves this cause.
-	where := extractionReminderScope + ` AND coalesce(json_extract(meta_json,'$.reminder_ignored_at'),'')=''`
+	where := extractionReminderScope + ` AND ` + extractionReminderVisible
 	args := []any{projectID}
 	if fingerprint != "" {
 		// Include members already dismissed by this exact request so a retry
 		// can distinguish an applied dismissal from a replaced attempt.
-		where = extractionReminderScope + ` AND (coalesce(json_extract(meta_json,'$.reminder_ignored_at'),'')='' OR json_extract(meta_json,'$.reminder_fingerprint')=?)` + extractionReminderBound
+		where = extractionReminderScope + ` AND (` + extractionReminderVisible + ` OR json_extract(meta_json,'$.reminder_fingerprint')=?)` + extractionReminderBound
 		args = append(args, fingerprint, bound.phaseAt, bound.rowID)
 	}
 	hash := sha256.New()
@@ -65,9 +67,9 @@ func readExtractionReminder(ctx context.Context, db sqlReader, projectID string,
 		reminder.Archived += archived
 		return nil
 	}, `SELECT json_array(row_id,task_id,capture_key,dataset_id,
-		extract_batch_id,extract_attempt_id,coalesce(json_extract(meta_json,'$.extract_phase_at'),updated_at)), coalesce(json_extract(meta_json,'$.extract_phase_at'),updated_at),row_id,archive_state='available',
+		extract_batch_id,extract_attempt_id,`+extractionReminderTime+`),`+extractionReminderTime+`,row_id,archive_state='available',
 		coalesce(json_extract(meta_json,'$.extract_dispatched_at'),'')<>'' AND coalesce(json_extract(meta_json,'$.extract_error'),'')='extraction result unconfirmed'||char(10)||'unavailable: contact engine runner'
-		FROM messages WHERE `+where+` ORDER BY coalesce(json_extract(meta_json,'$.extract_phase_at'),updated_at),row_id`, args...)
+		FROM messages WHERE `+where+` ORDER BY `+extractionReminderTime+`,row_id`, args...)
 	if err != nil || reminder.Count == 0 {
 		return nil, err
 	}
@@ -84,7 +86,7 @@ func (s *Store) DismissExtractionReminder(ctx context.Context, projectID, finger
 	if err != nil {
 		return err
 	}
-	return s.WithTx(ctx, func(tx *sql.Tx) error {
+	return s.WriteTx(ctx, func(tx *sql.Tx) error {
 		reminder, err := readExtractionReminder(ctx, tx, projectID, bound, fingerprint)
 		if err != nil {
 			return err
@@ -93,7 +95,7 @@ func (s *Store) DismissExtractionReminder(ctx context.Context, projectID, finger
 			return ErrConflict
 		}
 		return execSQL(ctx, tx, `UPDATE messages SET meta_json=json_set(meta_json,'$.reminder_ignored_at',?,'$.reminder_fingerprint',?)
-			WHERE `+extractionReminderScope+` AND coalesce(json_extract(meta_json,'$.reminder_ignored_at'),'')=''`+extractionReminderBound,
+			WHERE `+extractionReminderScope+` AND `+extractionReminderVisible+extractionReminderBound,
 			NowUTCMicro(), fingerprint, projectID, bound.phaseAt, bound.rowID)
 	})
 }

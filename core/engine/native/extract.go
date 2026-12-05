@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -143,7 +144,7 @@ func (e *Engine) ConfirmSessionEntryCoverage(ctx context.Context, req engine.Ext
 	}
 	defer end()
 
-	return sqliteutil.Strings(ctx, e.store.Reader(), "SELECT DISTINCT entry_id FROM messages WHERE dataset_id=? AND (?='' OR coalesce(nullif(json_extract(meta_json,'$.engine_user_id'),''),user_id)=?) AND extract_phase IN ('succeeded','reviewed_empty') AND archive_state='available' AND entry_id IN (SELECT value FROM json_each(?)) ORDER BY entry_id", req.Scope.DatasetID, req.Scope.UserID, req.Scope.UserID, jsonList(req.ExpectedEntryIDs))
+	return sqliteutil.Strings(ctx, e.store.Reader(), "SELECT DISTINCT entry_id FROM messages WHERE dataset_id=? AND "+scopedMessageUserSQL+" AND extract_phase IN ('succeeded','reviewed_empty') AND archive_state='available' AND entry_id IN (SELECT value FROM json_each(?)) ORDER BY entry_id", req.Scope.DatasetID, req.Scope.UserID, req.Scope.UserID, jsonList(req.ExpectedEntryIDs))
 }
 
 type structuredRun struct {
@@ -187,8 +188,8 @@ func decodeStructured(raw string, schema json.RawMessage, target any) error {
 	if json.Unmarshal([]byte(raw), &data) != nil || json.Unmarshal(schema, &shape) != nil {
 		return &schemaError{"completion_schema_invalid"}
 	}
-	if path, invalid := shape.invalidPath(data, ""); invalid {
-		return sourceDiagnostic(schemaFailureCode(path), path, 0, 0)
+	if err := shape.validate(data, ""); err != nil {
+		return err
 	}
 	if json.Unmarshal([]byte(raw), target) != nil {
 		return &schemaError{"completion_schema_invalid"}
@@ -204,46 +205,39 @@ type schemaShape struct {
 	Enum       []string
 }
 
-func (s schemaShape) invalidPath(value any, path string) (string, bool) {
+func (s schemaShape) validate(value any, path string) error {
 	switch s.Type {
 	case "object":
-		fields, ok := value.(map[string]any)
-		if !ok {
-			return path, true
-		}
-		for _, key := range s.Required {
-			fieldPath := key
-			if path != "" {
-				fieldPath = path + "." + key
+		if fields, ok := value.(map[string]any); ok {
+			for _, key := range s.Required {
+				childPath := strings.TrimPrefix(path+"."+key, ".")
+				if err := s.Properties[key].validate(fields[key], childPath); err != nil {
+					return err
+				}
 			}
-			field, found := fields[key]
-			if !found {
-				return fieldPath, true
-			}
-			if invalidPath, invalid := s.Properties[key].invalidPath(field, fieldPath); invalid {
-				return invalidPath, true
+			if len(fields) == len(s.Required) {
+				return nil
 			}
 		}
-		return path, len(fields) != len(s.Required)
 	case "array":
-		list, ok := value.([]any)
-		if !ok || s.Items == nil {
-			return path, true
-		}
-		for i, item := range list {
-			if invalidPath, invalid := s.Items.invalidPath(item, fmt.Sprintf("%s[%d]", path, i)); invalid {
-				return invalidPath, true
+		if items, ok := value.([]any); ok && s.Items != nil {
+			for i, item := range items {
+				if err := s.Items.validate(item, fmt.Sprintf("%s[%d]", path, i)); err != nil {
+					return err
+				}
 			}
+			return nil
 		}
-		return "", false
 	case "string":
-		text, ok := value.(string)
-		return path, !ok || len(s.Enum) > 0 && !slices.Contains(s.Enum, text)
+		if text, ok := value.(string); ok && (len(s.Enum) == 0 || slices.Contains(s.Enum, text)) {
+			return nil
+		}
 	case "number", "integer":
-		_, ok := value.(float64)
-		return path, !ok // Typed unmarshalling enforces integer ranges and rejects fractions.
+		if _, ok := value.(float64); ok {
+			return nil // Typed unmarshalling enforces integer ranges and rejects fractions.
+		}
 	}
-	return path, true
+	return sourceDiagnostic(schemaFailureCode(path), path, 0, 0)
 }
 
 func getPrompt(name string) string {
@@ -358,33 +352,26 @@ func scanRawEntry(rows *sql.Rows) (RawEntryRow, error) {
 	var payload string
 	err := rows.Scan(&row.ID, &row.DatasetID, &row.SessionID, &row.UserID, &row.AgentID, &row.Kind, &row.ContentHash, &payload, &row.ContextDate, &row.CreatedAt)
 	if err == nil {
-		if row.Kind == RawEntryKindTrace {
-			row.Payload, err = parseTracePayload(payload)
-		} else {
-			row.Payload, err = parsePayload(payload)
-		}
+		row.Payload, err = parseEntryPayload(row.Kind, payload)
 	}
 	return row, err
 }
 
-func authorizeExtractWork(ctx context.Context, req engine.ExtractRequest) error {
-	if req.AuthorizeWork != nil {
-		return req.AuthorizeWork(ctx)
-	}
-	if req.AuthorizeSessionWork != nil {
-		return req.AuthorizeSessionWork(ctx)
+func authorizeFirst(ctx context.Context, checks ...func(context.Context) error) error {
+	for _, check := range checks {
+		if check != nil {
+			return check(ctx)
+		}
 	}
 	return nil
 }
 
+func authorizeExtractWork(ctx context.Context, req engine.ExtractRequest) error {
+	return authorizeFirst(ctx, req.AuthorizeWork, req.AuthorizeSessionWork)
+}
+
 func authorizeExtractResult(ctx context.Context, req engine.ExtractRequest) error {
-	if req.AuthorizeResult != nil {
-		return req.AuthorizeResult(ctx)
-	}
-	if req.AuthorizeSessionResult != nil {
-		return req.AuthorizeSessionResult(ctx)
-	}
-	return authorizeExtractWork(ctx, req)
+	return authorizeFirst(ctx, req.AuthorizeResult, req.AuthorizeSessionResult, req.AuthorizeWork, req.AuthorizeSessionWork)
 }
 
 func dispatchExtraction(req engine.ExtractRequest, phase string) error {
@@ -420,9 +407,9 @@ func (e *Engine) publishExtraction(ctx context.Context, req engine.ExtractReques
 func (e *Engine) readSessionEntries(ctx context.Context, req engine.ExtractRequest) ([]RawEntryRow, error) {
 	return sqliteutil.Query(ctx, e.store.Reader(), scanRawEntry, `SELECT entry_id,dataset_id,session_id,`+messageUserSQL+`,agent_id,
  CASE kind WHEN 'capture_qa' THEN 'qa' ELSE 'trace' END,
- coalesce(json_extract(meta_json,'$.content_hash'),json_extract(meta_json,'$.payload_sha256'),''),`+messageContentSQL+`,
+ `+messageHashSQL+`,`+messageContentSQL+`,
  coalesce(json_extract(meta_json,'$.context_date'),''),event_at
- FROM messages WHERE dataset_id=? AND (? OR session_id IN (SELECT value FROM json_each(?))) AND (?='' OR coalesce(nullif(json_extract(meta_json,'$.engine_user_id'),''),user_id)=?) AND archive_state='available'
+ FROM messages WHERE dataset_id=? AND (? OR session_id IN (SELECT value FROM json_each(?))) AND `+scopedMessageUserSQL+` AND archive_state='available'
  AND capture_phase='saved' AND entry_id<>'' AND kind IN ('capture_qa','capture_trace')
  AND (kind<>'capture_trace' OR delivery_purpose<>'archive_only')
 AND (?='' OR (agent_id=? AND user_id=? AND extract_result_unknown=0
@@ -433,12 +420,9 @@ ORDER BY event_at,row_id`,
 		req.CaptureAgentID, req.CaptureAgentID, req.CaptureArchiveUserID, jsonList(req.ExpectedEntryIDs))
 }
 
-func groupReceipt(ctx context.Context, db interface {
-	QueryRowContext(context.Context, string, ...any) *sql.Row
-}, ds, key string) ([]string, error) {
-	var raw string
-	err := db.QueryRowContext(ctx, `SELECT coalesce(json_extract(payload_json,'$.document_ids'),'[]') FROM ops_records
- WHERE kind='extract_group_run' AND status='committed' AND scope_id=? AND ref_id=?`, ds, key).Scan(&raw)
+func groupReceipt(ctx context.Context, db sqliteutil.RowQueryer, ds, key string) ([]string, error) {
+	raw, err := sqliteutil.Value[string](ctx, db, `SELECT coalesce(json_extract(payload_json,'$.document_ids'),'[]') FROM ops_records
+ WHERE kind='extract_group_run' AND status='committed' AND scope_id=? AND ref_id=?`, ds, key)
 	if err != nil {
 		return nil, err
 	}
@@ -454,7 +438,7 @@ func (e *Engine) extractSessions(ctx context.Context, req engine.ExtractRequest,
 		return err
 	}
 	sessions := map[string][]RawEntryRow{}
-	available := map[string]bool{}
+	available := make(map[string]bool, len(all))
 	claimed := make(map[string]bool, len(req.ExpectedEntryIDs))
 	for _, entry := range all {
 		sessions[entry.SessionID] = append(sessions[entry.SessionID], entry)
@@ -468,10 +452,7 @@ func (e *Engine) extractSessions(ctx context.Context, req engine.ExtractRequest,
 	}
 	order := uniqueStrings(req.SessionIDs)
 	if len(order) == 0 {
-		for session := range sessions {
-			order = append(order, session)
-		}
-		slices.Sort(order)
+		order = slices.Sorted(maps.Keys(sessions))
 	}
 	for _, session := range order {
 		entries := sessions[session]
@@ -498,9 +479,7 @@ func (e *Engine) extractSessions(ctx context.Context, req engine.ExtractRequest,
 			digest := contentHash(jsonList([]any{key, window.FormattedText, window.LeadInContext, inputHashes}))
 			docs, err := groupReceipt(ctx, e.store.Reader(), ds, key)
 			if err == nil {
-				out.ReusedGroups++
-				out.TouchedDocIDs = append(out.TouchedDocIDs, docs...)
-				out.CoveredEntryIDs = append(out.CoveredEntryIDs, window.ClaimedEntryIDs...)
+				recordGroupResult(out, window.ClaimedEntryIDs, docs, true)
 				continue
 			}
 			if !isMissing(err) {
@@ -514,9 +493,8 @@ func (e *Engine) extractSessions(ctx context.Context, req engine.ExtractRequest,
 					persist := context.WithoutCancel(ctx)
 					if recordErr := e.store.WriteTx(persist, func(tx *sql.Tx) error {
 						stamp := nowText()
-						_, recordErr := tx.ExecContext(persist, `INSERT INTO ops_records(id,kind,scope_id,subject_id,ref_id,status,error_code,payload_json,created_at,updated_at)
+						return sqliteutil.Exec(persist, tx, `INSERT INTO ops_records(id,kind,scope_id,subject_id,ref_id,status,error_code,payload_json,created_at,updated_at)
                          VALUES(?,'extract_group_run',?,?,?,'failed','evidence_rejected',?,?,?)`, uuid.NewString(), ds, out.PipelineRunID, key, jsonList(map[string]any{"discovered_split": discoveredSplit, "diagnostic": detail, "terminated_at": stamp}), stamp, stamp)
-						return recordErr
 					}); recordErr != nil {
 						return errors.Join(err, recordErr)
 					}
@@ -579,7 +557,7 @@ func (e *Engine) extractSessions(ctx context.Context, req engine.ExtractRequest,
 						phase = "succeeded"
 					}
 					res, err := tx.ExecContext(ctx, `UPDATE messages SET extract_phase=?,extract_result_unknown=0,updated_at=?
- WHERE dataset_id=? AND session_id=? AND entry_id=? AND archive_state='available' AND (?='' OR coalesce(nullif(json_extract(meta_json,'$.engine_user_id'),''),user_id)=?) AND coalesce(json_extract(meta_json,'$.content_hash'),json_extract(meta_json,'$.payload_sha256'),'')=?`, phase, stamp, ds, session, entry, req.Scope.UserID, req.Scope.UserID, hashes[entry])
+ WHERE dataset_id=? AND session_id=? AND entry_id=? AND archive_state='available' AND `+scopedMessageUserSQL+` AND `+messageHashSQL+`=?`, phase, stamp, ds, session, entry, req.Scope.UserID, req.Scope.UserID, hashes[entry])
 					if err := requireAffectedRows(res, err, 1, engine.ErrConflict); err != nil {
 						return err
 					}
@@ -589,24 +567,27 @@ func (e *Engine) extractSessions(ctx context.Context, req engine.ExtractRequest,
 			if err != nil {
 				return err
 			}
-			if reused {
-				out.ReusedGroups++
-			}
-			out.TouchedDocIDs = append(out.TouchedDocIDs, docs...)
-			out.CoveredEntryIDs = append(out.CoveredEntryIDs, window.ClaimedEntryIDs...)
+			recordGroupResult(out, window.ClaimedEntryIDs, docs, reused)
 		}
 	}
 	return nil
 }
 
+func recordGroupResult(out *engine.ExtractResult, entries, docs []string, reused bool) {
+	if reused {
+		out.ReusedGroups++
+	}
+	out.TouchedDocIDs = append(out.TouchedDocIDs, docs...)
+	out.CoveredEntryIDs = append(out.CoveredEntryIDs, entries...)
+}
+
 func v30PublishLesson(ctx context.Context, tx *sql.Tx, ds, session, date string, lesson lessonOutput, graph graphOutput, index int) (string, error) {
 	hash, stamp, id := contentHash(lesson.Statement), nowText(), uuid.NewString()
 	sources := jsonList(lesson.Sources)
-	var existing string
-	err := tx.QueryRowContext(ctx, `SELECT id FROM memories WHERE dataset_id=? AND kind='memory' AND content_hash=?
+	existing, err := sqliteutil.Value[string](ctx, tx, `SELECT id FROM memories WHERE dataset_id=? AND kind='memory' AND content_hash=?
  AND lesson_type=? AND state_key=? AND lifecycle_state IN ('active','stale')
  AND (?='' OR (agent_id=? AND session_id=? AND source_message_ids_json=?)) ORDER BY effective_date DESC,id LIMIT 1`,
-		ds, hash, lesson.Type, lesson.StateKey, lesson.AgentID, lesson.AgentID, session, sources).Scan(&existing)
+		ds, hash, lesson.Type, lesson.StateKey, lesson.AgentID, lesson.AgentID, session, sources)
 	if err == nil {
 		return existing, nil
 	}
@@ -614,14 +595,13 @@ func v30PublishLesson(ctx context.Context, tx *sql.Tx, ds, session, date string,
 		return "", err
 	}
 	meta := jsonList(map[string]any{"extract_state": "extracted", "why_learned": lesson.WhyLearned, "node_set": []string{"session_learnings"}, "source_entry_ids": lesson.Sources})
-	_, err = tx.ExecContext(ctx, `INSERT INTO memories(id,dataset_id,kind,title,content,content_hash,session_id,agent_id,lesson_type,state_key,effective_date,
- source_message_ids_json,source_phrases_json,search_terms_json,meta_json,created_at,updated_at,sort_ts_desc_key)
- VALUES(?,?,'memory',?,?,?,?,?,?,?,?,coalesce(nullif(?,'null'),'[]'),coalesce(nullif(?,'null'),'[]'),coalesce(nullif(?,'null'),'[]'),?,?,?,?)`,
-		id, ds, lesson.Title, lesson.Statement, hash, session, lesson.AgentID, lesson.Type, lesson.StateKey, date, sources, jsonList(lesson.SourcePhrases), jsonList(lesson.SearchTerms), meta, stamp, stamp, v30SortTSDescKey(stamp))
-	if err != nil {
-		return "", err
+	memory := memoryWrite{
+		id: id, dataset: ds, kind: "memory", title: lesson.Title, content: lesson.Statement,
+		hash: hash, session: session, agent: lesson.AgentID, date: date, stamp: stamp,
+		lessonType: lesson.Type, stateKey: lesson.StateKey, metadata: meta,
+		sources: lesson.Sources, terms: lesson.SearchTerms, phrases: lesson.SourcePhrases,
 	}
-	if err := indexMemory(ctx, tx, ds, id, "memory", lesson.Title, lesson.Statement, lesson.SearchTerms, extractPhraseStrings(lesson.SourcePhrases)); err != nil {
+	if err := memory.insert(ctx, tx); err != nil {
 		return "", err
 	}
 	if err := storeGraph(ctx, tx, ds, id, hash, date, graph, index); err != nil {
@@ -639,7 +619,7 @@ func v30PublishLesson(ctx context.Context, tx *sql.Tx, ds, session, date string,
 		if err := forgetMemoryIndexes(ctx, tx, ds, []string{loser}); err != nil {
 			return "", err
 		}
-		if _, err := tx.ExecContext(ctx, "UPDATE memories SET lifecycle_state='superseded',superseded_by_id=?,updated_at=?,sort_ts_desc_key=? WHERE dataset_id=? AND id=?", ids[0], stamp, v30SortTSDescKey(stamp), ds, loser); err != nil {
+		if err := sqliteutil.Exec(ctx, tx, "UPDATE memories SET lifecycle_state='superseded',superseded_by_id=?,updated_at=?,sort_ts_desc_key=? WHERE dataset_id=? AND id=?", ids[0], stamp, v30SortTSDescKey(stamp), ds, loser); err != nil {
 			return "", err
 		}
 	}
@@ -660,12 +640,9 @@ func (e *Engine) extractDocuments(ctx context.Context, req engine.ExtractRequest
 			for count < len(body) && !utf8.RuneStart(body[count]) {
 				count--
 			}
-			var graph graphOutput
 			input := "DOC_ID: " + id + "\nTITLE: " + item.Label + "\nCONTENT\n" + body[:count]
-			if err := run.call(ctx, getPrompt("document_distill_and_graph"), input, "GraphExtraction", GraphExtractionSchema, &graph); err != nil {
-				return err
-			}
-			if err := e.filterSessionGraph(ctx, ds, &graph, nil, 1, &out.Diagnostics); err != nil {
+			graph, err := e.extractDocumentGraph(ctx, run, ds, input, &out.Diagnostics)
+			if err != nil {
 				return err
 			}
 			graphs = append(graphs, graph)
@@ -675,7 +652,7 @@ func (e *Engine) extractDocuments(ctx context.Context, req engine.ExtractRequest
 			}
 		}
 		err = e.publishExtraction(ctx, req, func(tx *sql.Tx) error {
-			current, err := getItemTx(ctx, tx, req.Scope, id)
+			current, err := readItem(ctx, tx, req.Scope, id)
 			if err != nil {
 				return err
 			}
@@ -696,8 +673,7 @@ func (e *Engine) extractDocuments(ctx context.Context, req engine.ExtractRequest
 				}
 			}
 			stamp := nowText()
-			_, err = tx.ExecContext(ctx, "UPDATE memories SET meta_json=json_set(meta_json,'$.extract_state','extracted'),updated_at=?,sort_ts_desc_key=? WHERE dataset_id=? AND id=?", stamp, v30SortTSDescKey(stamp), ds, id)
-			return err
+			return sqliteutil.Exec(ctx, tx, "UPDATE memories SET meta_json=json_set(meta_json,'$.extract_state','extracted'),updated_at=?,sort_ts_desc_key=? WHERE dataset_id=? AND id=?", stamp, v30SortTSDescKey(stamp), ds, id)
 		})
 		if err != nil {
 			return err
@@ -705,6 +681,15 @@ func (e *Engine) extractDocuments(ctx context.Context, req engine.ExtractRequest
 		out.TouchedDocIDs = append(out.TouchedDocIDs, id)
 	}
 	return nil
+}
+
+func (e *Engine) extractDocumentGraph(ctx context.Context, run structuredRun, dataset, input string, diagnostics *[]engine.ExtractionDiagnostic) (graphOutput, error) {
+	var graph graphOutput
+	if err := run.call(ctx, getPrompt("document_distill_and_graph"), input, "GraphExtraction", GraphExtractionSchema, &graph); err != nil {
+		return graph, err
+	}
+	err := e.filterSessionGraph(ctx, dataset, &graph, nil, 1, diagnostics)
+	return graph, err
 }
 
 func storeGraph(ctx context.Context, tx *sql.Tx, ds, doc, hash, date string, g graphOutput, index int) error {
@@ -719,32 +704,22 @@ func storeGraph(ctx context.Context, tx *sql.Tx, ds, doc, hash, date string, g g
 		}
 		ids := [2]string{}
 		for i, key := range [][2]string{entityKey(edge.SrcName, edge.SrcType), entityKey(edge.DstName, edge.DstType)} {
-			entity, ok := entities[key]
-			if ok {
-				id, err := repo.upsertEntityTx(ctx, tx, ds, entity)
-				if err != nil {
-					return err
-				}
-				ids[i] = id
+			var err error
+			if entity, ok := entities[key]; ok {
+				ids[i], err = repo.upsertEntityTx(ctx, tx, ds, entity)
 			} else {
-				err := tx.QueryRowContext(ctx, "SELECT id FROM graph_entities WHERE dataset_id=? AND norm_name=? AND entity_type=?", ds, key[0], key[1]).Scan(&ids[i])
-				if err != nil {
-					return err
-				}
+				ids[i], err = sqliteutil.Value[string](ctx, tx, "SELECT id FROM graph_entities WHERE dataset_id=? AND norm_name=? AND entity_type=?", ds, key[0], key[1])
+			}
+			if err != nil {
+				return err
 			}
 		}
 		if ids[0] == ids[1] {
 			continue
 		}
 		record := GraphEdgeRecord{DatasetID: ds, SourceID: ids[0], TargetID: ids[1], Relation: edge.Rel, Fact: edge.Fact, SourceDate: date}
-		if err := loadActiveEdge(ctx, tx, &record); err != nil {
-			return err
-		}
 		source := GraphSource{DocumentID: doc, ContentHash: hash}
-		if !slices.Contains(record.Sources, source) {
-			record.Sources = append(record.Sources, source)
-		}
-		if err := repo.UpsertEdgeSourcesTx(ctx, tx, record); err != nil {
+		if err := repo.addSourceTx(ctx, tx, record, source); err != nil {
 			return err
 		}
 	}
@@ -760,21 +735,13 @@ func (e *Engine) PublishSessionMemoryTx(ctx context.Context, tx *sql.Tx, dataset
 	lesson := lessonOutput{
 		AgentID: agent,
 		Title:   strings.TrimSpace(input.Title), Statement: strings.TrimSpace(input.Statement), WhyLearned: strings.TrimSpace(input.WhyLearned),
-		Type: input.LessonType, StateKey: strings.ToLower(strings.TrimSpace(input.StateKey)),
+		Type: input.LessonType, StateKey: input.StateKey,
 		Sources: input.SourceMessageIDs, SearchTerms: normalizedSearchTerms(input.SearchTerms),
 	}
 	if lesson.Title == "" || lesson.Statement == "" || lesson.WhyLearned == "" || len(lesson.Sources) == 0 {
 		return "", engine.ErrInvalidArgument
 	}
-	switch lesson.Type {
-	case "state":
-		if lesson.StateKey == "" {
-			return "", engine.ErrInvalidArgument
-		}
-	case "pitfall":
-	case "convention", "location", "change", "constraint", "other":
-		lesson.StateKey = ""
-	default:
+	if code, _ := lesson.normalizeType(); code != "" {
 		return "", engine.ErrInvalidArgument
 	}
 	return v30PublishLesson(ctx, tx, dataset, session, time.Now().In(e.location).Format(time.DateOnly), lesson, graphOutput{}, 0)

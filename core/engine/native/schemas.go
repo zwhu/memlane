@@ -66,20 +66,19 @@ func strictSessionSchema(raw json.RawMessage) json.RawMessage {
 	if json.Unmarshal(raw, &root) != nil {
 		return raw
 	}
-	var requireProperties func(map[string]any)
-	requireProperties = func(node map[string]any) {
-		if properties, ok := node["properties"].(map[string]any); ok {
-			node["required"] = slices.Sorted(maps.Keys(properties))
-			for _, field := range properties {
-				if child, ok := field.(map[string]any); ok {
-					requireProperties(child)
-				}
-			}
-		}
-		if items, ok := node["items"].(map[string]any); ok {
-			requireProperties(items)
+	requireSchemaProperties(root)
+	return json.RawMessage(jsonList(root))
+}
+
+func requireSchemaProperties(node map[string]any) {
+	if properties, ok := node["properties"].(map[string]any); ok {
+		node["required"] = slices.Sorted(maps.Keys(properties))
+		for _, field := range properties {
+			child, _ := field.(map[string]any)
+			requireSchemaProperties(child)
 		}
 	}
-	requireProperties(root)
-	return json.RawMessage(jsonList(root))
+	if items, ok := node["items"].(map[string]any); ok {
+		requireSchemaProperties(items)
+	}
 }

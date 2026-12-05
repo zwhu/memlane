@@ -22,26 +22,20 @@ type CaptureInboxItem struct {
 }
 
 type CaptureTaskDetail struct {
-	Item                  CaptureInboxItem
-	Receipt               CaptureReceipt
-	HasReceipt            bool
-	DocumentID            string
-	ArchiveState          string
-	ExtractWorkPhase      string
-	ExtractEngineResultAt string
-	ExtractResultUnknown  bool
+	Item                                                              CaptureInboxItem
+	Receipt                                                           CaptureReceipt
+	HasReceipt                                                        bool
+	DocumentID, ArchiveState, ExtractWorkPhase, ExtractEngineResultAt string
+	ExtractResultUnknown                                              bool
 }
 
 type SessionFlushJob struct {
-	ID, ProjectID, DatasetID, SessionID string
-	AttemptID, PreviousAttemptID        string
-	EntryIDs                            []string
-	ToolEvidenceIDs                     []string
-	Status, LastError, LastErrorAt      string
-	Attempts                            int
-	ReadyAt                             string
-	QueuedAt, TriggerReason             string
-	UpdatedAt                           string
+	ID, ProjectID, DatasetID, SessionID         string
+	AttemptID, PreviousAttemptID                string
+	EntryIDs, ToolEvidenceIDs                   []string
+	Status, LastError, LastErrorAt              string
+	Attempts                                    int
+	ReadyAt, QueuedAt, TriggerReason, UpdatedAt string
 }
 
 type CaptureLimits struct {
@@ -113,9 +107,7 @@ func validateRememberContent(kind string, body json.RawMessage) (CaptureArchiveI
 }
 
 type SessionFlushQuantum struct {
-	MaxQAs     int
-	MaxEntries int
-	MaxBytes   int
+	MaxQAs, MaxEntries, MaxBytes int
 }
 
 type UnknownExtraction struct {

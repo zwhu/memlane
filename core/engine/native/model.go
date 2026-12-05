@@ -2,203 +2,33 @@ package native
 
 import (
 	"bytes"
+	"cmp"
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"maps"
-	"math"
-	"slices"
-	"strconv"
-	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/zwhu/memlane/core/engine"
+	"github.com/zwhu/memlane/core/engine/native/internal/sqliteutil"
 )
 
 var _ engine.ModelController = (*Engine)(nil)
-var _ ModelStateStore = (*Engine)(nil)
 
 func ComputeModelDigest(cfg map[string]any) (string, error) {
-	// Match Python json.dumps with sorted keys, compact separators, UTF-8,
-	// and non-finite values disabled.
-	var canonical bytes.Buffer
-	if err := writePythonJSONValue(&canonical, cfg); err != nil {
+	raw, err := modelJSON(cfg)
+	if err != nil {
 		return "", err
 	}
-	sum := sha256.Sum256(canonical.Bytes())
-	return hex.EncodeToString(sum[:]), nil
+	return contentHash(string(raw)), nil
 }
 
-func decodeJSONNumbers(raw []byte, target any) error {
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.UseNumber()
-	return decoder.Decode(target)
-}
-
-func writePythonJSONValue(buf *bytes.Buffer, v any) error {
-	switch val := v.(type) {
-	case nil:
-		buf.WriteString("null")
-		return nil
-	case bool:
-		buf.WriteString(strconv.FormatBool(val))
-		return nil
-	case string:
-		writePythonJSONString(buf, val)
-		return nil
-	case int:
-		buf.WriteString(strconv.Itoa(val))
-		return nil
-	case int64:
-		buf.WriteString(strconv.FormatInt(val, 10))
-		return nil
-	case json.Number:
-		if _, err := json.Marshal(val); err != nil {
-			return err
-		}
-		if !strings.ContainsAny(string(val), ".eE") {
-			buf.WriteString(string(val))
-			return nil
-		}
-		n, err := val.Float64()
-		if err != nil {
-			return err
-		}
-		// The number already came from the JSON transport. Preserve the
-		// distinction between a floating-point token and an integer token.
-		text, err := pythonFloatRepresentation(n)
-		if err != nil {
-			return err
-		}
-		buf.WriteString(text)
-		return nil
-	case float64:
-		s, err := formatPythonJSONFloat(val)
-		if err != nil {
-			return err
-		}
-		buf.WriteString(s)
-		return nil
-	case map[string]string:
-		return writePythonJSONObject(buf, val)
-	case map[string]any:
-		return writePythonJSONObject(buf, val)
-	case []any:
-		buf.WriteByte('[')
-		for i, item := range val {
-			if i > 0 {
-				buf.WriteByte(',')
-			}
-			if err := writePythonJSONValue(buf, item); err != nil {
-				return err
-			}
-		}
-		buf.WriteByte(']')
-		return nil
-	default:
-		raw, err := json.Marshal(val)
-		if err != nil {
-			return err
-		}
-		var normalized any
-		if err := decodeJSONNumbers(raw, &normalized); err != nil {
-			return err
-		}
-		return writePythonJSONValue(buf, normalized)
-	}
-}
-
-func writePythonJSONObject[V any](buf *bytes.Buffer, values map[string]V) error {
-	buf.WriteByte('{')
-	for i, key := range slices.Sorted(maps.Keys(values)) {
-		if i > 0 {
-			buf.WriteByte(',')
-		}
-		writePythonJSONString(buf, key)
-		buf.WriteByte(':')
-		if err := writePythonJSONValue(buf, values[key]); err != nil {
-			return err
-		}
-	}
-	buf.WriteByte('}')
-	return nil
-}
-
-func writePythonJSONString(buf *bytes.Buffer, s string) {
-	buf.WriteByte('"')
-	for i := 0; i < len(s); {
-		b := s[i]
-		if b < utf8.RuneSelf {
-			switch b {
-			case '"':
-				buf.WriteString(`\"`)
-			case '\\':
-				buf.WriteString(`\\`)
-			case '\b':
-				buf.WriteString(`\b`)
-			case '\f':
-				buf.WriteString(`\f`)
-			case '\n':
-				buf.WriteString(`\n`)
-			case '\r':
-				buf.WriteString(`\r`)
-			case '\t':
-				buf.WriteString(`\t`)
-			default:
-				if b < 0x20 {
-					fmt.Fprintf(buf, `\u%04x`, b)
-				} else {
-					buf.WriteByte(b)
-				}
-			}
-			i++
-			continue
-		}
-		r, size := utf8.DecodeRuneInString(s[i:])
-		if r == utf8.RuneError && size == 1 {
-			buf.WriteString(`\ufffd`)
-		} else {
-			buf.WriteString(s[i : i+size])
-		}
-		i += size
-	}
-	buf.WriteByte('"')
-}
-
-func formatPythonJSONFloat(f float64) (string, error) {
-	// Go's encoding/json sends integral floats in [1e-6, 1e21) (e.g. 0, 1, 2) without a
-	// decimal point, which Python's json.loads parses as int and re-dumps without ".0".
-	goWire, err := json.Marshal(f)
-	if err != nil {
-		return "", errors.New("non-finite float in generation config")
-	}
-	wireStr := string(goWire)
-	if !strings.ContainsAny(wireStr, ".eE") {
-		return wireStr, nil
-	}
-	// Otherwise Python parses it as float and json.dumps formats via Python repr(float):
-	// scientific notation when abs < 1e-4 or abs >= 1e16, fixed decimal otherwise.
-	return pythonFloatRepresentation(f)
-}
-
-func pythonFloatRepresentation(f float64) (string, error) {
-	if math.IsNaN(f) || math.IsInf(f, 0) {
-		return "", errors.New("non-finite float in generation config")
-	}
-	abs := math.Abs(f)
-	if abs != 0 && (abs < 1e-4 || abs >= 1e16) {
-		return strconv.FormatFloat(f, 'e', -1, 64), nil
-	}
-	out := strconv.FormatFloat(f, 'f', -1, 64)
-	if !strings.ContainsRune(out, '.') {
-		out += ".0"
-	}
-	return out, nil
+func modelJSON(config map[string]any) ([]byte, error) {
+	var buf bytes.Buffer
+	encoder := json.NewEncoder(&buf)
+	encoder.SetEscapeHTML(false)
+	err := encoder.Encode(config)
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), err
 }
 
 type modelSnapshot struct {
@@ -206,9 +36,11 @@ type modelSnapshot struct {
 	config map[string]any
 }
 
+const handoffScope = `kind='model_handoff' AND scope_id='native'`
+
 func (e *Engine) LoadRuntimeState(ctx context.Context) (ModelRuntimeSnapshot, error) {
 	state := ModelRuntimeSnapshot{Mode: "ready"}
-	err := e.store.Reader().QueryRowContext(ctx, `SELECT ref_id,json_extract(payload_json,'$.model_digest'),json_extract(payload_json,'$.config_digest'),json_extract(payload_json,'$.output_language'),updated_at FROM ops_records WHERE kind='model_handoff' AND scope_id='native' AND status='applied' AND json_extract(payload_json,'$.is_current')=1 ORDER BY updated_at DESC LIMIT 1`).Scan(&state.LastOpID, &state.ModelDigest, &state.ConfigDigest, &state.OutputLanguage, &state.UpdatedAt)
+	err := e.store.Reader().QueryRowContext(ctx, `SELECT ref_id,json_extract(payload_json,'$.model_digest'),json_extract(payload_json,'$.config_digest'),json_extract(payload_json,'$.output_language'),updated_at FROM ops_records WHERE `+handoffScope+` AND status='applied' AND json_extract(payload_json,'$.is_current')=1 ORDER BY updated_at DESC LIMIT 1`).Scan(&state.LastOpID, &state.ModelDigest, &state.ConfigDigest, &state.OutputLanguage, &state.UpdatedAt)
 	if isMissing(err) {
 		return ModelRuntimeSnapshot{Mode: "setup_ready"}, nil
 	}
@@ -216,9 +48,8 @@ func (e *Engine) LoadRuntimeState(ctx context.Context) (ModelRuntimeSnapshot, er
 }
 
 func (e *Engine) GetHandoff(ctx context.Context, id string) (ModelHandoffRecord, bool, error) {
-	var r ModelHandoffRecord
-	r.OperationID = id
-	err := e.store.Reader().QueryRowContext(ctx, `SELECT json_extract(payload_json,'$.config_digest'),json_extract(payload_json,'$.model_digest'),json_extract(payload_json,'$.output_language'),CASE status WHEN 'running' THEN 'applying' ELSE status END,coalesce(nullif(error_code,''),json_extract(payload_json,'$.error_message'),''),created_at,updated_at FROM ops_records WHERE kind='model_handoff' AND scope_id='native' AND ref_id=?`, id).Scan(&r.ConfigDigest, &r.ModelDigest, &r.OutputLanguage, &r.Status, &r.ErrorMessage, &r.StartedAt, &r.FinishedAt)
+	r := ModelHandoffRecord{OperationID: id}
+	err := e.store.Reader().QueryRowContext(ctx, `SELECT json_extract(payload_json,'$.config_digest'),json_extract(payload_json,'$.model_digest'),json_extract(payload_json,'$.output_language'),CASE status WHEN 'running' THEN 'applying' ELSE status END,coalesce(nullif(error_code,''),json_extract(payload_json,'$.error_message'),''),created_at,updated_at FROM ops_records WHERE `+handoffScope+` AND ref_id=?`, id).Scan(&r.ConfigDigest, &r.ModelDigest, &r.OutputLanguage, &r.Status, &r.ErrorMessage, &r.StartedAt, &r.FinishedAt)
 	if isMissing(err) {
 		return r, false, nil
 	}
@@ -227,18 +58,17 @@ func (e *Engine) GetHandoff(ctx context.Context, id string) (ModelHandoffRecord,
 
 func (e *Engine) BeginHandoff(ctx context.Context, r ModelHandoffRecord) error {
 	return e.store.WriteTx(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `INSERT INTO ops_records(id,kind,scope_id,ref_id,status,payload_json,created_at,updated_at) VALUES(?,'model_handoff','native',?,'running',json_object('config_digest',?,'model_digest',?,'output_language',?,'is_current',0),?,?) ON CONFLICT(id) DO UPDATE SET status='running',error_code='',payload_json=excluded.payload_json,updated_at=excluded.updated_at`,
+		return sqliteutil.Exec(ctx, tx, `INSERT INTO ops_records(id,kind,scope_id,ref_id,status,payload_json,created_at,updated_at) VALUES(?,'model_handoff','native',?,'running',json_object('config_digest',?,'model_digest',?,'output_language',?,'is_current',0),?,?) ON CONFLICT(id) DO UPDATE SET status='running',error_code='',payload_json=excluded.payload_json,updated_at=excluded.updated_at`,
 			"native-handoff:"+r.OperationID, r.OperationID, r.ConfigDigest, r.ModelDigest, r.OutputLanguage, r.StartedAt, r.StartedAt)
-		return err
 	})
 }
 
 func (e *Engine) FinishHandoffAndApply(ctx context.Context, r ModelHandoffRecord, s ModelRuntimeSnapshot) error {
 	return e.store.WriteTx(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `UPDATE ops_records SET payload_json=json_set(payload_json,'$.is_current',0) WHERE kind='model_handoff' AND scope_id='native' AND json_extract(payload_json,'$.is_current')=1`); err != nil {
+		if err := sqliteutil.Exec(ctx, tx, `UPDATE ops_records SET payload_json=json_set(payload_json,'$.is_current',0) WHERE `+handoffScope+` AND json_extract(payload_json,'$.is_current')=1`); err != nil {
 			return err
 		}
-		res, err := tx.ExecContext(ctx, `UPDATE ops_records SET status='applied',payload_json=json_set(payload_json,'$.is_current',1),updated_at=? WHERE kind='model_handoff' AND scope_id='native' AND ref_id=? AND status='running'`, s.UpdatedAt, r.OperationID)
+		res, err := tx.ExecContext(ctx, `UPDATE ops_records SET status='applied',payload_json=json_set(payload_json,'$.is_current',1),updated_at=? WHERE `+handoffScope+` AND ref_id=? AND status='running'`, s.UpdatedAt, r.OperationID)
 		return requireAffectedRows(res, err, 1, toolGraphScopeChanged())
 	})
 }
@@ -261,22 +91,24 @@ func (e *Engine) ApplyModel(ctx context.Context, req engine.ApplyModelRequest) (
 	if req.OperationID == "" || len(req.GenerationConfig) == 0 {
 		return out, engine.ErrInvalidArgument
 	}
-	raw, err := json.Marshal(req.GenerationConfig)
+	input, err := json.Marshal(req.GenerationConfig)
 	if err != nil {
 		return out, err
 	}
 	var config map[string]any
-	if err = decodeJSONNumbers(raw, &config); err != nil {
+	if err := decodeNumberedJSON(string(input), &config); err != nil {
 		return out, err
 	}
-	digest, err := ComputeModelDigest(config)
+	raw, err := modelJSON(config)
 	if err != nil {
 		return out, err
 	}
-	configDigest, err := ComputeModelDigest(map[string]any{"generation_config": config, "output_language": req.OutputLanguage})
+	digest := contentHash(string(raw))
+	receiptJSON, err := modelJSON(map[string]any{"generation_config": json.RawMessage(raw), "output_language": req.OutputLanguage})
 	if err != nil {
 		return out, err
 	}
+	configDigest := contentHash(string(receiptJSON))
 
 	end, err := e.begin()
 	if err != nil {
@@ -327,13 +159,10 @@ func (e *Engine) ApplyModel(ctx context.Context, req engine.ApplyModelRequest) (
 		}
 		persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		if failureClass == "" {
-			failureClass = handoffErrorClass(err)
-		}
+		failureClass = cmp.Or(failureClass, handoffErrorClass(err))
 
 		failure := e.store.WriteTx(persist, func(tx *sql.Tx) error {
-			_, err := tx.ExecContext(persist, `UPDATE ops_records SET status='failed',error_code=?,updated_at=? WHERE kind='model_handoff' AND scope_id='native' AND ref_id=? AND status='running'`, failureClass, nowText(), r.OperationID)
-			return err
+			return sqliteutil.Exec(persist, tx, `UPDATE ops_records SET status='failed',error_code=?,updated_at=? WHERE `+handoffScope+` AND ref_id=? AND status='running'`, failureClass, nowText(), r.OperationID)
 		})
 		err = errors.Join(err, failure)
 	}()

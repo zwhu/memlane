@@ -106,21 +106,21 @@ func (s *Store) RecordDiscoveredWorkspace(ctx context.Context, in DiscoveredWork
 	return s.WriteTx(ctx, func(tx *sql.Tx) error {
 		now := NowUTCMicro()
 		if err := execSQL(ctx, tx, `INSERT INTO ops_records(id,kind,ref_id,status,payload_json,created_at,updated_at)
-			VALUES('discovered:'||?,'discovered_workspace',?,'pending',
-				json_object('agent_id',?,'reason',?,'payload',json_object('name',?,'agent_kind',?,'last_session_id',?,'seen_count',1)),?,?)
-			ON CONFLICT(kind,scope_id,subject_id,ref_id) WHERE ref_id<>'' DO UPDATE SET status='pending',updated_at=excluded.updated_at,
-			payload_json=json_set(ops_records.payload_json,
-				'$.agent_id',coalesce(nullif(json_extract(excluded.payload_json,'$.agent_id'),''),json_extract(ops_records.payload_json,'$.agent_id'),''),
-				'$.reason',coalesce(nullif(json_extract(excluded.payload_json,'$.reason'),''),json_extract(ops_records.payload_json,'$.reason'),''),
-				'$.payload.name',json_extract(excluded.payload_json,'$.payload.name'),
-				'$.payload.agent_kind',CASE WHEN json_extract(excluded.payload_json,'$.agent_id')<>'' AND
-					json_extract(excluded.payload_json,'$.agent_id')<>coalesce(json_extract(ops_records.payload_json,'$.agent_id'),'')
-					THEN json_extract(excluded.payload_json,'$.payload.agent_kind')
-					ELSE coalesce(nullif(json_extract(excluded.payload_json,'$.payload.agent_kind'),''),json_extract(ops_records.payload_json,'$.payload.agent_kind'),'') END,
-				'$.payload.last_session_id',coalesce(nullif(json_extract(excluded.payload_json,'$.payload.last_session_id'),''),json_extract(ops_records.payload_json,'$.payload.last_session_id'),''),
-				'$.payload.linked_project_id','',
-				'$.payload.seen_count',coalesce(json_extract(ops_records.payload_json,'$.payload.seen_count'),0)+1)`,
-			path, path, in.AgentID, in.Source, in.Name, in.AgentKind, in.SessionID, now, now); err != nil {
+	VALUES('discovered:'||@path,'discovered_workspace',@path,'pending',
+		json_object('agent_id',@agent,'reason',@source,'payload',
+			json_object('name',@name,'agent_kind',@kind,'last_session_id',@session,'seen_count',1)),@stamp,@stamp)`+
+			opsRecordConflict+`status='pending',updated_at=excluded.updated_at,
+	payload_json=json_set(ops_records.payload_json,
+		'$.agent_id',coalesce(nullif(@agent,''),json_extract(ops_records.payload_json,'$.agent_id'),''),
+		'$.reason',coalesce(nullif(@source,''),json_extract(ops_records.payload_json,'$.reason'),''),
+		'$.payload.name',@name,
+		'$.payload.agent_kind',CASE WHEN @agent<>'' AND @agent<>coalesce(json_extract(ops_records.payload_json,'$.agent_id'),'')
+			THEN @kind ELSE coalesce(nullif(@kind,''),json_extract(ops_records.payload_json,'$.payload.agent_kind'),'') END,
+		'$.payload.last_session_id',coalesce(nullif(@session,''),json_extract(ops_records.payload_json,'$.payload.last_session_id'),''),
+		'$.payload.linked_project_id','',
+		'$.payload.seen_count',coalesce(json_extract(ops_records.payload_json,'$.payload.seen_count'),0)+1)`,
+			sql.Named("path", path), sql.Named("agent", in.AgentID), sql.Named("source", in.Source), sql.Named("name", in.Name),
+			sql.Named("kind", in.AgentKind), sql.Named("session", in.SessionID), sql.Named("stamp", now)); err != nil {
 			return err
 		}
 		return execSQL(ctx, tx, `DELETE FROM ops_records WHERE id IN (SELECT id `+pendingDiscoveredWorkspaceRows+
@@ -129,9 +129,7 @@ func (s *Store) RecordDiscoveredWorkspace(ctx context.Context, in DiscoveredWork
 }
 
 func (s *Store) ListPendingDiscoveredWorkspaces(ctx context.Context, limit int) ([]DiscoveredWorkspace, error) {
-	if limit <= 0 || limit > maxPendingDiscoveredWorkspaces {
-		limit = maxPendingDiscoveredWorkspaces
-	}
+	limit = min(positiveOr(limit, maxPendingDiscoveredWorkspaces), maxPendingDiscoveredWorkspaces)
 	return queryList(ctx, s.Reader(), func(row scanner) (w DiscoveredWorkspace, err error) {
 		err = row.Scan(&w.WorkspacePath, &w.Status, &w.AgentID, &w.LastSource, &w.FirstSeenAt, &w.LastSeenAt,
 			&w.Name, &w.AgentKind, &w.LastSessionID, &w.LinkedProjectID, &w.SeenCount)

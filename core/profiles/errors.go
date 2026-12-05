@@ -1,6 +1,7 @@
 package profiles
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"net/http"
@@ -10,6 +11,15 @@ import (
 
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/engine"
+)
+
+var (
+	ErrSaveUnconfirmed   = errors.New("profile_save_unconfirmed")
+	ErrCancelUnavailable = errors.New("profile_cancel_unavailable")
+	ErrImportUnavailable = errors.New("profile_automatic_unavailable")
+	ErrInvalidDocument   = errors.New("invalid_profile_document")
+	ErrOutputPipeOpen    = errors.New("output_pipe_open")
+	errInterrupted       = errors.New("profile_interrupted")
 )
 
 type AgentFailure struct {
@@ -27,8 +37,7 @@ func (e *AgentFailure) Unwrap() error {
 }
 
 func agentFailure(code *int, stderr []byte) error {
-	text := string(stderr)
-	return &AgentFailure{ExitCode: code, Reason: ClassifyFailureReason(text), Detail: SanitizeFailureDetail(text)}
+	return &AgentFailure{ExitCode: code, Reason: ClassifyFailureReason(string(stderr)), Detail: SanitizeFailureDetail(string(stderr))}
 }
 
 var ansi = regexp.MustCompile(`\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))`)
@@ -44,9 +53,8 @@ var redactions = []*regexp.Regexp{
 }
 
 func SanitizeFailureDetail(stderr string) string {
-	lines := strings.Split(ansi.ReplaceAllString(stderr, ""), "\n")
-	for i := len(lines) - 1; i >= 0; i-- {
-		line := strings.TrimSpace(lines[i])
+	for _, line := range slices.Backward(strings.Split(ansi.ReplaceAllString(stderr, ""), "\n")) {
+		line = strings.TrimSpace(line)
 		if !errorLine.MatchString(line) {
 			continue
 		}
@@ -59,20 +67,21 @@ func SanitizeFailureDetail(stderr string) string {
 	return ""
 }
 
+var failureReasons = []struct {
+	code    string
+	pattern *regexp.Regexp
+}{
+	{"arguments_rejected", regexp.MustCompile("unexpected argument|unrecognized argument|unknown option")},
+	{"authentication_required", regexp.MustCompile("unauthorized|authentication failed|authentication required|not logged in|please log in")},
+	{"quota_unavailable", regexp.MustCompile("rate limit|quota exceeded|usage limit")},
+	{"connection_failed", regexp.MustCompile("connection refused|failed to connect|network is unreachable")},
+}
+
 func ClassifyFailureReason(stderr string) string {
 	text := strings.ToLower(ansi.ReplaceAllString(stderr, ""))
-	groups := []struct {
-		reason string
-		terms  []string
-	}{
-		{"arguments_rejected", []string{"unexpected argument", "unrecognized argument", "unknown option"}},
-		{"authentication_required", []string{"unauthorized", "authentication failed", "authentication required", "not logged in", "please log in"}},
-		{"quota_unavailable", []string{"rate limit", "quota exceeded", "usage limit"}},
-		{"connection_failed", []string{"connection refused", "failed to connect", "network is unreachable"}},
-	}
-	for _, group := range groups {
-		if slices.ContainsFunc(group.terms, func(term string) bool { return strings.Contains(text, term) }) {
-			return group.reason
+	for _, rule := range failureReasons {
+		if rule.pattern.MatchString(text) {
+			return rule.code
 		}
 	}
 	return "agent_exited"
@@ -99,23 +108,14 @@ func profileError(err error) (string, int) {
 	rank := len(statuses) - 1
 	var code string
 	for _, rule := range profileErrors {
-		matches := errors.Is(err, rule.target)
 		if rule.target == nil {
-			_, matches = errors.AsType[*AgentFailure](err)
-		}
-		if !matches {
-			continue
-		}
-		rank = min(rank, rule.statusRank)
-		if code == "" {
-			code = rule.code
-			if code == "" {
-				code = rule.target.Error()
+			if _, ok := errors.AsType[*AgentFailure](err); ok {
+				code = cmp.Or(code, rule.code)
 			}
+		} else if errors.Is(err, rule.target) {
+			code = cmp.Or(code, rule.code, rule.target.Error())
+			rank = min(rank, rule.statusRank)
 		}
 	}
-	if code == "" {
-		code = "profile_unavailable"
-	}
-	return code, statuses[rank]
+	return cmp.Or(code, "profile_unavailable"), statuses[rank]
 }

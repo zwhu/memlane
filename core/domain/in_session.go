@@ -101,9 +101,9 @@ func (s *UnifiedStore) CommitSessionMemory(ctx context.Context, project Project,
 			status = "succeeded"
 		} else {
 			for _, row := range rows {
-				if err := affectedOne(tx.ExecContext(ctx, `UPDATE messages SET extract_phase='in_session_committed',updated_at=?,
+				if err := execOne(ctx, tx, `UPDATE messages SET extract_phase='in_session_committed',updated_at=?,
 					meta_json=json_set(meta_json,'$.in_session_receipt_id',?)
-					WHERE row_id=? AND extract_phase IN ('in_session_waiting','in_session_failed') AND `+unifiedWorkKnown, stamp, receipt, row)); err != nil {
+					WHERE row_id=? AND extract_phase IN ('in_session_waiting','in_session_failed') AND `+unifiedWorkKnown, stamp, receipt, row); err != nil {
 					return err
 				}
 			}

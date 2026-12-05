@@ -53,7 +53,7 @@ func SplitChunks(text string) []ChunkRecord {
 			runes = runes[end:]
 		}
 	}
-	for _, line := range strings.SplitAfter(text, "\n") {
+	for line := range strings.SplitAfterSeq(text, "\n") {
 		trimmed := strings.TrimSpace(line)
 		if fence != "" {
 			if strings.HasPrefix(trimmed, fence) && strings.Trim(trimmed, fence[:1]) == "" {
@@ -88,9 +88,10 @@ func prepareChunk(c *ChunkRecord) {
 		c.ContentHash = contentHash(c.Text)
 	}
 }
-func optionalID(id string) any {
-	if id == "" {
+func optionalValue[T comparable](value T) any {
+	var zero T
+	if value == zero {
 		return nil
 	}
-	return id
+	return value
 }

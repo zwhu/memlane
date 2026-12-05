@@ -22,7 +22,7 @@ func document(ref domain.DocumentRef) *documentView {
 	if ref.DataID == "" {
 		return nil
 	}
-	return &documentView{ref.DatasetID, ref.DataID}
+	return new(documentView(ref))
 }
 
 type profileView struct {
@@ -45,19 +45,16 @@ type profileView struct {
 	Body        string          `json:"body,omitempty"`
 }
 
-func validJSON(raw string) json.RawMessage {
-	if json.Valid([]byte(raw)) {
-		return json.RawMessage(raw)
-	}
-	return json.RawMessage("{}")
-}
-
 func (source profileSource) view(row domain.UserProfile, body string) profileView {
-	p := profileView{Source: row.InstanceID, InstanceID: row.InstanceID, Name: source.name,
-		Kind: row.Kind, Status: row.Status, CanGenerate: source.automatic,
-		OperationID: row.OperationID, Method: row.Method, Document: document(row.Document),
-		Previous: document(row.Previous), ContentHash: row.ContentHash, StartedAt: row.StartedAt, UpdatedAt: row.UpdatedAt,
-		Progress: validJSON(row.ProgressJSON), Extra: validJSON(row.ExtraJSON), Body: body}
+	p := profileView{Source: row.InstanceID, InstanceID: row.InstanceID, Name: source.name, Kind: row.Kind, Status: row.Status,
+		CanGenerate: source.canGenerate(), OperationID: row.OperationID, Method: row.Method, ContentHash: row.ContentHash,
+		StartedAt: row.StartedAt, UpdatedAt: row.UpdatedAt, Progress: json.RawMessage(row.ProgressJSON), Extra: json.RawMessage(row.ExtraJSON), Body: body,
+		Document: document(row.Document), Previous: document(row.Previous)}
+	for _, raw := range []*json.RawMessage{&p.Progress, &p.Extra} {
+		if !json.Valid(*raw) {
+			*raw = json.RawMessage("{}")
+		}
+	}
 	var extra struct {
 		ErrorCode string `json:"error_code"`
 	}
@@ -67,7 +64,7 @@ func (source profileSource) view(row domain.UserProfile, body string) profileVie
 	return p
 }
 
-func (s *Service) list(ctx context.Context) ([]profileView, error) {
+func (s *Service) directory(ctx context.Context) (any, error) {
 	rows, err := s.cfg.Store.ListUserProfiles(ctx)
 	if err != nil {
 		return nil, err
@@ -84,77 +81,73 @@ func (s *Service) list(ctx context.Context) ([]profileView, error) {
 		}
 		list = append(list, source.view(row, ""))
 	}
-	return list, nil
+	return map[string]any{"profiles": list, "prompt": s.cfg.Prompt}, nil
 }
 
-type profileInput struct {
-	OperationID string  `json:"operation_id"`
-	Body        *string `json:"body"`
-	Content     *string `json:"content"`
-}
-
-func readInput(w http.ResponseWriter, r *http.Request, optional bool) (profileInput, error) {
-	var in profileInput
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 6*MaxDocumentBytes+4096))
-	if err != nil {
-		return in, domain.ErrInvalidArgument
-	}
-	input := bytes.TrimSpace(body)
-	if optional && len(input) == 0 {
-		return in, nil
-	}
-	if !utf8.Valid(body) || len(input) == 0 || input[0] != '{' || json.Unmarshal(body, &in) != nil {
-		return in, domain.ErrInvalidArgument
-	}
-	return in, nil
-}
-
-func (s *Service) Handler() http.Handler { return http.HandlerFunc(s.serveHTTP) }
-
-func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
-	status, body, err := s.response(w, r)
-	writeResult(w, status, body, err)
+func (s *Service) Handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		status, data, err := s.response(w, r)
+		if err != nil {
+			code, errorStatus := profileError(err)
+			status, data = errorStatus, map[string]string{"error_code": code}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(data)
+	})
 }
 
 func (s *Service) response(w http.ResponseWriter, r *http.Request) (int, any, error) {
-	path := r.URL.Path
+	ctx, path := r.Context(), r.URL.Path
 	if rest, ok := strings.CutPrefix(path, "/api/profiles"); ok && (rest == "" || strings.HasPrefix(rest, "/")) {
 		path = rest
 	}
-	ctx := r.Context()
 	source, action, _ := strings.Cut(strings.TrimPrefix(path, "/"), "/")
-	if path == "" || path == "/" {
-		if r.Method != http.MethodGet {
-			return methodNotAllowed(w, "GET")
-		}
-		list, err := s.list(ctx)
-		return http.StatusOK, map[string]any{"profiles": list, "prompt": s.cfg.Prompt}, err
-	}
-	if findSource(sourceID(source, "agent")).id == "" {
+	var allow string
+	switch {
+	case path == "", path == "/":
+		allow = "GET"
+	case findSource(sourceID(source, "agent")).id == "":
 		return 0, nil, domain.ErrNotFound
-	}
-	switch action {
-	case "":
-		switch r.Method {
-		case http.MethodGet:
-			row, body, err := s.Get(ctx, source)
-			return http.StatusOK, findSource(row.InstanceID).view(row, body), err
-		case http.MethodDelete:
-			return http.StatusOK, map[string]bool{"deleted": true}, s.Delete(ctx, source)
-		}
-		return methodNotAllowed(w, "GET, DELETE")
-	case "import", "manual", "cancel":
-		if r.Method != http.MethodPost {
-			return methodNotAllowed(w, "POST")
-		}
+	case action == "":
+		allow = "GET, DELETE"
+	case action == "import", action == "manual", action == "cancel":
+		allow = "POST"
 	default:
 		return 0, nil, domain.ErrNotFound
 	}
-
-	in, err := readInput(w, r, action != "manual")
-	if err != nil {
-		return 0, nil, err
+	switch {
+	case r.Method == "GET" && allow == "GET":
+		list, err := s.directory(ctx)
+		return http.StatusOK, list, err
+	case r.Method == "GET" && allow == "GET, DELETE":
+		return s.read(ctx, source)
+	case r.Method == "DELETE" && allow == "GET, DELETE":
+		return http.StatusOK, map[string]bool{"deleted": true}, s.Delete(ctx, source)
+	case r.Method == "POST" && allow == "POST":
+		return s.submit(w, r, source, action)
 	}
+	w.Header().Set("Allow", allow)
+	return http.StatusMethodNotAllowed, map[string]string{"error_code": "method_not_allowed"}, nil
+}
+
+func (s *Service) submit(w http.ResponseWriter, r *http.Request, source, action string) (int, any, error) {
+	var in struct {
+		OperationID string  `json:"operation_id"`
+		Body        *string `json:"body"`
+		Content     *string `json:"content"`
+	}
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 6*MaxDocumentBytes+4096))
+	input := bytes.TrimSpace(raw)
+	switch {
+	case err != nil:
+		return 0, nil, domain.ErrInvalidArgument
+	case len(input) == 0 && action != "manual":
+		// Import and cancellation can omit the operation ID and the request body.
+	case len(input) == 0 || input[0] != '{' || !utf8.Valid(raw) || json.Unmarshal(raw, &in) != nil:
+		return 0, nil, domain.ErrInvalidArgument
+	}
+	ctx := r.Context()
 	switch action {
 	case "import":
 		id, replay, err := s.Import(ctx, source, in.OperationID)
@@ -173,27 +166,12 @@ func (s *Service) response(w http.ResponseWriter, r *http.Request) (int, any, er
 	if err := s.Manual(ctx, source, in.OperationID, *body); err != nil {
 		return 0, nil, err
 	}
-	row, text, err := s.Get(context.WithoutCancel(ctx), sourceID(source, "manual"))
-	return http.StatusOK, findSource(row.InstanceID).view(row, text), err
+	return s.read(context.WithoutCancel(ctx), sourceID(source, "manual"))
 }
 
-type errorResponse struct {
-	Code string `json:"error_code"`
-}
-
-func methodNotAllowed(w http.ResponseWriter, allow string) (int, any, error) {
-	w.Header().Set("Allow", allow)
-	return http.StatusMethodNotAllowed, errorResponse{Code: "method_not_allowed"}, nil
-}
-
-func writeResult(w http.ResponseWriter, status int, data any, err error) {
-	if err != nil {
-		code, errorStatus := profileError(err)
-		status, data = errorStatus, errorResponse{Code: code}
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(data)
+func (s *Service) read(ctx context.Context, source string) (int, any, error) {
+	row, content, err := s.Get(ctx, source)
+	return http.StatusOK, findSource(row.InstanceID).view(row, content), err
 }
 
 func marshalJSON(value any) string {

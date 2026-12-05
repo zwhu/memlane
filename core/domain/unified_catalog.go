@@ -19,7 +19,7 @@ func (s *Store) UpsertCatalogDoc(ctx context.Context, p CatalogDoc) error {
 		}
 		created := defaultText(p.CreatedAtNS, defaultText(p.CreatedAtRaw, NowUTCMicro()))
 		updated := defaultText(p.UpdatedAtNS, created)
-		return affectedOne(tx.ExecContext(ctx, `INSERT INTO memories(id,dataset_id,kind,title,content,content_hash,category,
+		return execOne(ctx, tx, `INSERT INTO memories(id,dataset_id,kind,title,content,content_hash,category,
 			lesson_type,state_key,session_id,effective_date,sort_ts_desc_key,recall_total,meta_json,created_at,updated_at)
 			VALUES(?,?,?,?,'',?,?,?,?,?,?,coalesce(nullif(?,0),memlane_v30_sort(?)),?,
 			json_object('doc_name',?,'doc_label',?,'common_category',?,'effective_date_src',?,'raw_data_location',?,
@@ -29,7 +29,7 @@ func (s *Store) UpsertCatalogDoc(ctx context.Context, p CatalogDoc) error {
 			effective_date=coalesce(nullif(excluded.effective_date,''),memories.effective_date)
 			WHERE memories.dataset_id=excluded.dataset_id`, p.DocID, p.DatasetID, kind, defaultText(p.DocLabel, p.DocName),
 			p.ContentHash, p.Category, p.LessonType, p.StateKey, p.SessionID, p.EffectiveDate, p.SortTSDescKey, updated, p.RecallCount,
-			p.DocName, p.DocLabel, p.CommonCategory, p.EffectiveDateSource, p.RawDataLocation, p.PipelineStatus, p.SourceUpdatedAt, created, updated))
+			p.DocName, p.DocLabel, p.CommonCategory, p.EffectiveDateSource, p.RawDataLocation, p.PipelineStatus, p.SourceUpdatedAt, created, updated)
 	})
 }
 
@@ -38,7 +38,7 @@ func (s *Store) UpsertCatalogSession(ctx context.Context, p CatalogSession) erro
 		return err
 	}
 	return s.WriteTx(ctx, func(tx *sql.Tx) error {
-		return affectedOne(tx.ExecContext(ctx, `INSERT INTO sessions(dataset_id,session_id,agent_id,user_id,project_id,status,started_at,last_activity_at,
+		return execOne(ctx, tx, `INSERT INTO sessions(dataset_id,session_id,agent_id,user_id,project_id,status,started_at,last_activity_at,
 			sort_ts_desc_key,parent_session_id,root_session_id,subagent_role,nesting_depth,is_top_level,child_count,updated_at)
 			SELECT ?,?,?,?,id,?,?,?,coalesce(nullif(?,0),memlane_v30_sort(?)),?,?,?,?,?,?,? FROM projects WHERE dataset_id=? AND status='active'
 			ON CONFLICT(dataset_id,session_id,agent_id,user_id) DO UPDATE SET
@@ -47,7 +47,7 @@ func (s *Store) UpsertCatalogSession(ctx context.Context, p CatalogSession) erro
 			subagent_role=excluded.subagent_role,nesting_depth=excluded.nesting_depth,is_top_level=excluded.is_top_level,child_count=excluded.child_count,
 			updated_at=excluded.updated_at WHERE sessions.status<>'deleted'`, p.DatasetID, p.SessionID, p.AgentID, p.UserID,
 			defaultText(p.Status, "active"), p.StartedAt, p.LastActivityAt, p.SortTSDescKey, p.LastActivityAt, p.ParentSessionID,
-			p.RootSessionID, p.SubagentRole, p.NestingDepth, p.IsTopLevel, p.ChildCount, NowUTCMicro(), p.DatasetID))
+			p.RootSessionID, p.SubagentRole, p.NestingDepth, p.IsTopLevel, p.ChildCount, NowUTCMicro(), p.DatasetID)
 	})
 }
 
@@ -139,7 +139,7 @@ func (s *UnifiedStore) ListMemoryPage(ctx context.Context, view, dataset string,
 
 func unifiedMemoryPageSQL(view, dataset string, after *UnifiedPageCursor, limit int) (string, []any, error) {
 	predicate := "dataset_id=? AND lifecycle_state IN ('active','stale') AND kind IN ('memory','direct')"
-	var args []any
+	args := []any{dataset}
 	order := "effective_date DESC,sort_ts_desc_key,id"
 	var seek string
 	var keys []any
@@ -156,6 +156,7 @@ func unifiedMemoryPageSQL(view, dataset string, after *UnifiedPageCursor, limit 
 			keys = []any{after.RecallTotal, after.EffectiveDate, after.RecallTotal, after.EffectiveDate, after.ID}
 		}
 	case "recent":
+		args = nil
 		predicate = "lifecycle_state IN ('active','stale') AND kind IN ('memory','direct','common')"
 		order = "effective_date DESC,sort_ts_desc_key,dataset_id,id"
 		seek = "(effective_date<? OR (effective_date=? AND (sort_ts_desc_key,dataset_id,id)>(?,?,?)))"
@@ -182,7 +183,6 @@ func unifiedMemoryPageSQL(view, dataset string, after *UnifiedPageCursor, limit 
 		if err := requireIDs(dataset); err != nil {
 			return "", nil, err
 		}
-		args = append(args, dataset)
 	}
 	if after != nil {
 		predicate += " AND " + seek

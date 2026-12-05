@@ -33,28 +33,23 @@ func recordExtractionDiagnostic(dst *[]engine.ExtractionDiagnostic, diagnostic e
 	}
 }
 
-func isAllowedDiagnosticCode(code string) bool {
-	switch code {
-	case "source_index_stripped", "lesson_rejected_no_valid_source", "lesson_rejected_falsified_evidence",
-		"source_phrase_omitted", "source_phrase_entry_unlisted", "source_phrase_unmatched",
-		"source_phrase_wrong_entry", "source_phrase_ambiguous", "source_phrase_role_repaired",
-		"lesson_source_repaired", "graph_endpoint_name_missing", "graph_endpoint_type_mismatch",
-		"group_graph_dependency_changed", "cancelled", "timeout", "missing_raw_entries",
-		"model_unavailable", "extract_failed":
-		return true
-	default:
-		return isDefiniteSessionOutputCode(code)
-	}
-}
+var extractionDiagnosticCodes = wordSet(`
+source_index_stripped lesson_rejected_no_valid_source lesson_rejected_falsified_evidence
+source_phrase_omitted source_phrase_entry_unlisted source_phrase_unmatched
+source_phrase_wrong_entry source_phrase_ambiguous source_phrase_role_repaired
+lesson_source_repaired graph_endpoint_name_missing graph_endpoint_type_mismatch
+group_graph_dependency_changed cancelled timeout missing_raw_entries model_unavailable extract_failed`)
 
 func sanitizeExtractionDiagnostic(d engine.ExtractionDiagnostic) engine.ExtractionDiagnostic {
-	if !isAllowedDiagnosticCode(d.Code) {
+	if !extractionDiagnosticCodes[d.Code] && !isDefiniteSessionOutputCode(d.Code) {
 		d.Code = ""
 	}
 	if !sessionOutputPosition.MatchString(d.Field) {
 		d.Field = ""
 	}
-	if d.Role != "user" && d.Role != "assistant" && d.Role != "tool" {
+	switch d.Role {
+	case "user", "assistant", "tool":
+	default:
 		d.Role = ""
 	}
 	if d.Reason != "qa_header_match" {
@@ -88,15 +83,15 @@ func bridgeOutputError(code, path string) error {
 }
 
 func isDefiniteSessionOutputCode(code string) bool {
-	switch code {
-	case "codex_schema_failed", "pi_schema_failed", "antigravity_schema_failed", "antigravity_structured_output_missing",
-		"completion_schema_invalid", "completion_response_invalid", "lesson_source_invalid", "evidence_rejected",
-		"lesson_invalid", "lesson_state_key_required", "lesson_type_invalid", "graph_entity_invalid",
-		"graph_edge_invalid", "graph_endpoint_invalid":
-		return true
-	}
-	return false
+	return definiteSessionOutputCodes[code]
 }
+
+var definiteSessionOutputCodes = wordSet(`
+codex_schema_failed pi_schema_failed antigravity_schema_failed antigravity_structured_output_missing
+completion_schema_invalid completion_response_invalid lesson_source_invalid evidence_rejected
+lesson_invalid lesson_state_key_required lesson_type_invalid graph_entity_invalid
+graph_edge_invalid graph_endpoint_invalid`)
+
 func sessionErrorDiagnostic(err error) engine.ExtractionDiagnostic {
 	var detail *outputDiagnosticError
 	if errors.As(err, &detail) {
@@ -107,11 +102,13 @@ func sessionErrorDiagnostic(err error) engine.ExtractionDiagnostic {
 
 func sessionErrorCode(err error) string {
 	var schema *schemaError
-	switch {
-	case errors.As(err, &schema):
+	if errors.As(err, &schema) {
 		return schema.code
-	case isDefiniteSessionOutputCode(completionErrorCode(err)):
-		return completionErrorCode(err)
+	}
+	if code := completionErrorCode(err); isDefiniteSessionOutputCode(code) {
+		return code
+	}
+	switch {
 	case errors.Is(err, context.Canceled):
 		return "cancelled"
 	case errors.Is(err, context.DeadlineExceeded):

@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io/fs"
 	"regexp"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -25,15 +24,6 @@ const (
 	defaultIdleThreshold = 5 * time.Second
 )
 
-var (
-	ErrSaveUnconfirmed   = errors.New("profile_save_unconfirmed")
-	ErrCancelUnavailable = errors.New("profile_cancel_unavailable")
-	ErrImportUnavailable = errors.New("profile_automatic_unavailable")
-	ErrInvalidDocument   = errors.New("invalid_profile_document")
-	ErrOutputPipeOpen    = errors.New("output_pipe_open")
-	errInterrupted       = errors.New("profile_interrupted")
-)
-
 // DefaultPrompt is the built-in profile export prompt.
 var DefaultPrompt = func() string {
 	raw, err := fs.ReadFile(memlane.RuntimeAssets, "engine/prompts/user-profile-export.md")
@@ -44,32 +34,37 @@ var DefaultPrompt = func() string {
 }()
 
 type profileSource struct {
-	id, name  string
-	automatic bool
+	id, name string
 }
 
 var sources = []profileSource{
-	{"codex", "Codex", true},
-	{"claude_code", "Claude Code", true},
-	{"traex", "TraeX", true},
-	{"antigravity", "Gemini App", true},
-	{"pi", "pi", true},
-	{"cursor", "Cursor", false},
-	{"trae_ide", "TRAE IDE", false},
-	{"opencode", "OpenCode", false},
-	{"manual:chatgpt", "ChatGPT", false},
-	{"manual:claude", "Claude", false},
-	{"manual:gemini", "Gemini", false},
-	{"manual:grok", "Grok", false},
-	{"manual:deepseek", "DeepSeek", false},
+	{"codex", "Codex"},
+	{"claude_code", "Claude Code"},
+	{"traex", "TraeX"},
+	{"antigravity", "Gemini App"},
+	{"pi", "pi"},
+	{"cursor", "Cursor"},
+	{"trae_ide", "TRAE IDE"},
+	{"opencode", "OpenCode"},
+	{"manual:chatgpt", "ChatGPT"},
+	{"manual:claude", "Claude"},
+	{"manual:gemini", "Gemini"},
+	{"manual:grok", "Grok"},
+	{"manual:deepseek", "DeepSeek"},
+}
+
+func (source profileSource) canGenerate() bool {
+	_, ok := commands[source.id]
+	return ok
 }
 
 func findSource(id string) profileSource {
-	index := slices.IndexFunc(sources, func(source profileSource) bool { return source.id == id })
-	if index < 0 {
-		return profileSource{}
+	for _, source := range sources {
+		if source.id == id {
+			return source
+		}
 	}
-	return sources[index]
+	return profileSource{}
 }
 
 func sourceID(source, method string) string {
@@ -156,11 +151,7 @@ func NewService(cfg Config) (*Service, error) {
 }
 
 func canCancel(status string) bool {
-	switch status {
-	case "queued", "waiting", "activity", "exited":
-		return true
-	}
-	return false
+	return status == "queued" || status == "waiting" || status == "activity" || status == "exited"
 }
 
 func timestamp() float64 { return float64(time.Now().UnixNano()) / float64(time.Second) }
@@ -189,17 +180,15 @@ func (s *Service) persist(ctx context.Context, row domain.UserProfile, failure e
 		extra["error_code"] = a.ErrorCode
 	}
 	if agent, ok := errors.AsType[*AgentFailure](failure); ok {
-		if agent.ExitCode != nil {
-			a.ExitCode = agent.ExitCode
-		}
+		a.ExitCode = cmp.Or(agent.ExitCode, a.ExitCode)
 		a.FailureReason = agent.Reason
 		extra["exit_code"], extra["failure_reason"] = a.ExitCode, a.FailureReason
 		if detail := SanitizeFailureDetail(agent.Detail); detail != "" {
 			extra["failure_detail"] = detail
 		}
 	}
-	a.ExtraJSON = marshalJSON(extra)
-	row.ExtraJSON = a.ExtraJSON
+	row.ExtraJSON = marshalJSON(extra)
+	a.ExtraJSON = row.ExtraJSON
 	if strings.TrimSpace(row.OperationID) != "" {
 		if err := s.cfg.Store.UpsertUserProfileAttempt(ctx, a); err != nil {
 			return err
@@ -210,86 +199,97 @@ func (s *Service) persist(ctx context.Context, row domain.UserProfile, failure e
 
 var operationPattern = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
 
-func (s *Service) begin(ctx context.Context, source, opID, method string) (*operation, bool, error) {
-	entry := findSource(source)
+// begin reserves a source. A nil operation with no error means a successful replay.
+func (s *Service) begin(ctx context.Context, source, id, method string) (*operation, error) {
+	entry := findSource(sourceID(source, method))
 	if entry.id == "" {
-		return nil, false, domain.ErrNotFound
+		return nil, domain.ErrNotFound
 	}
-	if opID == "" {
-		var random [16]byte
-		rand.Read(random[:])
-		opID = fmt.Sprintf("profile:%x", random)
+	if method != "delete" {
+		if id == "" {
+			var random [16]byte
+			rand.Read(random[:])
+			id = fmt.Sprintf("profile:%x", random)
+		}
+		if !operationPattern.MatchString(id) {
+			return nil, domain.ErrInvalidArgument
+		}
 	}
-	if !operationPattern.MatchString(opID) {
-		return nil, false, domain.ErrInvalidArgument
-	}
-
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return nil, false, engine.ErrUnavailable
+		return nil, engine.ErrUnavailable
 	}
-	attempt, err := s.cfg.Store.GetUserProfileAttempt(ctx, opID)
+	if method != "delete" {
+		attempt, err := s.cfg.Store.GetUserProfileAttempt(ctx, id)
+		switch {
+		case err == nil && attempt.InstanceID != entry.id:
+			return nil, domain.ErrConflict
+		case err == nil:
+			return nil, replayError(method, attempt.Method, attempt.Status, attempt.ErrorCode)
+		case !errors.Is(err, domain.ErrNotFound):
+			return nil, err
+		}
+	}
 	switch {
-	case err == nil:
-		if attempt.InstanceID != source || attempt.Method != method {
-			return nil, false, domain.ErrConflict
+	case s.active[entry.id] != nil:
+		return nil, domain.ErrConflict
+	case method == "agent" && !entry.canGenerate():
+		return nil, ErrImportUnavailable
+	case method == "delete":
+		row, err := s.profile(ctx, source, entry.id)
+		if err != nil {
+			return nil, err
 		}
-		return nil, true, replayError(method, attempt.Status, attempt.ErrorCode)
-	case !errors.Is(err, domain.ErrNotFound):
-		return nil, false, err
+		if s.active[row.InstanceID] != nil {
+			return nil, domain.ErrConflict
+		}
+		row.Status = "saving"
+		return s.track(row, nil, nil), nil
 	}
-	if s.active[source] != nil {
-		return nil, false, domain.ErrConflict
-	}
-	if method == "agent" && !entry.automatic {
-		return nil, false, ErrImportUnavailable
-	}
-	old, err := s.cfg.Store.GetUserProfile(ctx, source)
+
+	old, err := s.cfg.Store.GetUserProfile(ctx, entry.id)
 	if err != nil && !errors.Is(err, domain.ErrNotFound) {
-		return nil, false, err
+		return nil, err
 	}
-	if old.OperationID == opID {
-		if old.Method != method {
-			return nil, false, domain.ErrConflict
-		}
-		return nil, true, replayError(method, old.Status, "")
+	if old.OperationID == id {
+		return nil, replayError(method, old.Method, old.Status, "")
 	}
-	op := &operation{done: make(chan struct{}), row: domain.UserProfile{
-		InstanceID: source, Kind: sourceKind(source), OperationID: opID, Method: method, Status: "queued",
+	row := domain.UserProfile{
+		InstanceID: entry.id, Kind: sourceKind(entry.id), OperationID: id, Method: method, Status: "queued",
 		StartedAt: timestamp(), Document: old.Document, Previous: old.Document, ContentHash: old.ContentHash,
-	}}
-	if op.row.Previous.DataID == "" {
-		op.row.Previous = old.Previous
 	}
-	if err := s.persist(ctx, op.row, nil); err != nil {
-		return nil, false, err
+	if row.Previous.DataID == "" {
+		row.Previous = old.Previous
 	}
-	base := ctx
+	if err := s.persist(ctx, row, nil); err != nil {
+		return nil, err
+	}
 	if method == "agent" {
-		base = context.WithoutCancel(ctx)
+		ctx = context.WithoutCancel(ctx)
 	}
-	op.ctx, op.cancel = context.WithCancel(base)
-	s.active[source] = op
-	return op, false, nil
+	opCtx, cancel := context.WithCancel(ctx)
+	return s.track(row, opCtx, cancel), nil
 }
 
-func replayError(method, status, code string) error {
-	if method != "manual" || status == "saved" {
+func replayError(method, storedMethod, status, code string) error {
+	switch {
+	case method != storedMethod:
+		return domain.ErrConflict
+	case method != "manual", status == "saved":
 		return nil
-	}
-	if code == ErrSaveUnconfirmed.Error() || status == "failed" || status == "unknown" {
+	case code == ErrSaveUnconfirmed.Error(), status == "failed", status == "unknown":
 		return ErrSaveUnconfirmed
+	default:
+		return domain.ErrConflict
 	}
-	return domain.ErrConflict
 }
 
 // Import starts an explicitly requested export and returns its operation ID.
 func (s *Service) Import(ctx context.Context, source, opID string) (string, bool, error) {
-	source = sourceID(source, "agent")
-	op, replay, err := s.begin(ctx, source, opID, "agent")
-	if err != nil || replay {
-		return opID, replay, err
+	op, err := s.begin(ctx, source, opID, "agent")
+	if op == nil {
+		return opID, err == nil, err
 	}
 	id := op.row.OperationID
 	go s.run(op, "")
@@ -301,8 +301,8 @@ func (s *Service) Manual(ctx context.Context, source, opID, body string) error {
 	if err := validateBody(body); err != nil {
 		return err
 	}
-	op, replay, err := s.begin(ctx, sourceID(source, "manual"), opID, "manual")
-	if err != nil || replay {
+	op, err := s.begin(ctx, source, opID, "manual")
+	if op == nil {
 		return err
 	}
 	return s.run(op, body)
@@ -338,4 +338,137 @@ func (s *Service) Close(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+type Progress struct {
+	ExitCode       *int    `json:"exit_code,omitempty"`
+	State          string  `json:"-"`
+	LastActivityAt float64 `json:"last_activity_at,omitempty"`
+	ElapsedSeconds float64 `json:"elapsed_seconds"`
+	IdleSeconds    float64 `json:"idle_seconds"`
+	ProcessState   string  `json:"process_state"`
+}
+
+type RunRequest struct {
+	Source        string
+	Prompt        string
+	IdleThreshold time.Duration
+}
+
+// Runner reports progress synchronously during Run and stops when ctx is cancelled.
+// Report callbacks must complete before Run returns.
+type Runner interface {
+	Run(ctx context.Context, req RunRequest, report func(Progress)) (string, error)
+}
+
+// track is called with mu held. Delete operations have no cancel function.
+func (s *Service) track(row domain.UserProfile, ctx context.Context, cancel context.CancelFunc) *operation {
+	op := &operation{row: row, ctx: ctx, cancel: cancel, done: make(chan struct{})}
+	s.active[row.InstanceID] = op
+	return op
+}
+
+func (s *Service) finish(op *operation) {
+	s.mu.Lock()
+	delete(s.active, op.row.InstanceID)
+	close(op.done)
+	s.mu.Unlock()
+}
+
+func (s *Service) run(op *operation, body string) error {
+	defer s.finish(op)
+	defer op.cancel()
+	ctx, stop := context.WithCancel(op.ctx)
+	defer stop()
+	persistCtx := context.WithoutCancel(ctx)
+	var progressErr error
+	var last Progress
+	report := func(p Progress) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if op.ctx.Err() != nil || progressErr != nil || op.row.Status == "exited" {
+			return
+		}
+		switch p.State {
+		case "waiting", "activity":
+			p.ProcessState = "running"
+		case "exited":
+			p.ProcessState = "exited"
+		default:
+			return
+		}
+		last = p
+		op.row.ProgressJSON = marshalJSON(p)
+		op.row.Status = p.State
+		progressErr = s.persist(persistCtx, op.row, nil)
+		if progressErr != nil {
+			stop()
+		}
+	}
+
+	var err error
+	if op.row.Method == "agent" {
+		body, err = s.export(ctx, op.row.InstanceID, report)
+		if err = cmp.Or(progressErr, err); err == nil {
+			last.State, last.ExitCode = "exited", new(0)
+			report(last)
+			err = cmp.Or(progressErr, validateBody(body))
+		}
+	}
+	if err == nil && ctx.Err() == nil {
+		if resolve := s.cfg.DatasetResolver; resolve == nil {
+			op.row.DatasetID = s.cfg.DatasetID
+		} else if op.row.DatasetID, err = resolve(ctx); err == nil && strings.TrimSpace(op.row.DatasetID) == "" {
+			err = domain.ErrInvalidArgument
+		}
+	}
+
+	s.mu.Lock()
+	if op.ctx.Err() != nil {
+		err = context.Canceled
+	}
+	switch {
+	case err == nil:
+		op.row.Status = "saving"
+	case errors.Is(err, context.Canceled):
+		op.row.Status = "cancelled"
+	default:
+		op.row.Status = "failed"
+	}
+	err = s.persistResult(persistCtx, op.row, err)
+	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
+
+	doc, digest, err := s.save(persistCtx, op.row, body)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err == nil {
+		op.row.Status, op.row.Document, op.row.ContentHash = "saved", doc, digest
+	} else {
+		op.row.Status = "failed"
+	}
+	return s.persistResult(persistCtx, op.row, err)
+}
+
+func (s *Service) persistResult(ctx context.Context, row domain.UserProfile, failure error) error {
+	err := s.persist(ctx, row, failure)
+	if failure != nil {
+		return errors.Join(failure, err)
+	}
+	return err
+}
+
+func (s *Service) export(ctx context.Context, source string, report func(Progress)) (string, error) {
+	select {
+	case s.slot <- struct{}{}:
+		defer func() { <-s.slot }()
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	return s.cfg.Runner.Run(ctx, RunRequest{Source: source, Prompt: s.cfg.Prompt, IdleThreshold: s.cfg.IdleThreshold}, report)
 }

@@ -1,9 +1,10 @@
 package native
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/zwhu/memlane/core/engine"
@@ -26,10 +27,7 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 		return out, engine.ErrInvalidArgument
 	}
 	query := CompileFTSQuery(req.Query)
-	match := query.ChunkMatch
-	if match == "" {
-		match = query.ChunkFallbackMatch
-	}
+	match := cmp.Or(query.ChunkMatch, query.ChunkFallbackMatch)
 	if match == "" {
 		out.OK = true
 		return out, nil
@@ -55,7 +53,16 @@ func (e *Engine) searchMatch(ctx context.Context, req engine.SearchRequest, out 
 	session, kinds, tags := recallSessionFilter(req.Filters), jsonList(recallKinds(req.Filters.Kind)), jsonList(req.Filters.NodeSets)
 	err := e.readTx(ctx, func(tx *sql.Tx) error {
 		for _, scope := range req.Scopes {
-			rows, err := tx.QueryContext(ctx, `
+			hits, err := sqliteutil.Query(ctx, tx, func(row *sql.Rows) (hit engine.SearchHit, err error) {
+				var kind string
+				hit.DatasetID = scope.DatasetID
+				err = row.Scan(&hit.DocumentID, &kind, &hit.Title, &hit.Snippet, &hit.Score, &hit.DirectMatch)
+				if kind == "qa" {
+					hit.DocumentID = RawQADocPrefix + hit.DocumentID
+				}
+				hit.Metadata = map[string]any{"native_kind": kind}
+				return
+			}, `
 WITH matches AS MATERIALIZED (
  SELECT c.*, -bm25(search_fts) AS relevance FROM search_fts JOIN search_chunks c ON c.chunk_rowid=search_fts.rowid
  WHERE search_fts MATCH ? AND c.dataset_id=? AND c.lifecycle_state IN ('active','stale')
@@ -91,19 +98,6 @@ ORDER BY 5 DESC,id`, match, scope.DatasetID, req.Mode, scope.UserID, scope.UserI
 			if err != nil {
 				return err
 			}
-			hits, err := sqliteutil.CollectRows(rows, func(row *sql.Rows) (hit engine.SearchHit, err error) {
-				var kind string
-				hit.DatasetID = scope.DatasetID
-				err = row.Scan(&hit.DocumentID, &kind, &hit.Title, &hit.Snippet, &hit.Score, &hit.DirectMatch)
-				if kind == "qa" {
-					hit.DocumentID = RawQADocPrefix + hit.DocumentID
-				}
-				hit.Metadata = map[string]any{"native_kind": kind}
-				return
-			})
-			if err != nil {
-				return err
-			}
 			for _, hit := range hits {
 				if !hit.DirectMatch && out.GraphContext != nil && len(out.GraphContext.Facts) < limit {
 					key := [2]string{hit.DatasetID, hit.Snippet}
@@ -126,15 +120,12 @@ ORDER BY 5 DESC,id`, match, scope.DatasetID, req.Mode, scope.UserID, scope.UserI
 	for _, hit := range seen {
 		out.Hits = append(out.Hits, hit)
 	}
-	sort.Slice(out.Hits, func(i, j int) bool {
-		a, b := out.Hits[i], out.Hits[j]
+	slices.SortFunc(out.Hits, func(a, b engine.SearchHit) int {
+		// Keep the original score order and stable identity tie-breaks.
 		if a.Score != b.Score {
-			return a.Score > b.Score
+			return cmp.Compare(b.Score, a.Score)
 		}
-		if a.DatasetID != b.DatasetID {
-			return a.DatasetID < b.DatasetID
-		}
-		return a.DocumentID < b.DocumentID
+		return cmp.Or(cmp.Compare(a.DatasetID, b.DatasetID), cmp.Compare(a.DocumentID, b.DocumentID))
 	})
 	out.Hits = out.Hits[:min(limit, len(out.Hits))]
 	out.OK = true
@@ -197,7 +188,7 @@ func recallSessionFilter(filters engine.SearchFilters) string {
 
 func recallKinds(raw string) []string {
 	var kinds []string
-	for _, value := range strings.Split(strings.ToLower(raw), ",") {
+	for value := range strings.SplitSeq(strings.ToLower(raw), ",") {
 		kind := strings.TrimSpace(value)
 		switch kind {
 		case "knowledge":

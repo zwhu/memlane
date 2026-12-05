@@ -3,6 +3,8 @@ package native
 import (
 	"strings"
 	"unicode/utf8"
+
+	"github.com/zwhu/memlane/core/engine/native/internal/lexical"
 )
 
 type CompiledFTSQuery struct {
@@ -29,31 +31,22 @@ check works work you your and but not all any
 some there here`)
 
 func CompileFTSQuery(rawQuery string) CompiledFTSQuery {
-	exact, words := tokenize(rawQuery)
+	exact, words := lexical.Tokenize(rawQuery)
 	var single, informative []string
-	seen := map[string]bool{}
-	for _, word := range words {
-		if seen[word] {
-			continue
-		}
-		seen[word] = true
+	for _, word := range uniqueStrings(words) {
 		if ftsStopwords[word] {
 			continue
 		}
 		r, n := utf8.DecodeRuneInString(word)
-		if n == len(word) && isCJK(r) {
+		if n == len(word) && lexical.IsCJK(r) {
 			single = append(single, word)
 		} else {
 			informative = append(informative, word)
 		}
 	}
-	hasInformative := len(informative) > 0 || len(exact) > 0
-	terms := sampleFTSTerms(informative)
-	var fallbackTerms []string
-	if !hasInformative {
-		terms = sampleFTSTerms(single)
-	} else {
-		fallbackTerms = sampleFTSTerms(single)
+	terms, fallbackTerms := sampleFTSTerms(informative), sampleFTSTerms(single)
+	if len(terms) == 0 && len(exact) == 0 {
+		terms, fallbackTerms = fallbackTerms, nil
 	}
 	exact = uniqueStrings(exact)
 	exact = exact[:min(64, len(exact))]
@@ -101,4 +94,10 @@ func uniqueStrings(values []string) []string {
 		}
 	}
 	return out
+}
+
+func NormalizeText(text string) string { return lexical.NormalizeText(text) }
+
+func TokenizeForIndex(text, title, headingPath string) (string, string) {
+	return lexical.TokenizeForIndex(text, title, headingPath)
 }

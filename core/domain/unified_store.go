@@ -66,7 +66,7 @@ func (s *UnifiedStore) Close() error {
 
 func OpenUnifiedStore(path string) (*UnifiedStore, error) {
 	ctx := context.Background()
-	path, err := sqliteAbsolutePath(path)
+	path, err := privatesqlite.AbsolutePath(path)
 	if err != nil {
 		return nil, err
 	}
@@ -81,7 +81,8 @@ func OpenUnifiedStore(path string) (*UnifiedStore, error) {
 			return nil, ErrInvalidArgument
 		}
 		if err := probeUnifiedDatabase(path, func(db *sql.DB) error {
-			return unifiedVersion(ctx, db, true)
+			_, err := unifiedVersion(ctx, db, true)
+			return err
 		}); err != nil {
 			return nil, err
 		}
@@ -89,7 +90,7 @@ func OpenUnifiedStore(path string) (*UnifiedStore, error) {
 		return nil, err
 	}
 
-	writer, err := openPrivateSQLite(path, true, "temp_store=MEMORY", "cache_size=-16384")
+	writer, err := privatesqlite.Open(path, true, "temp_store=MEMORY", "cache_size=-16384")
 	if err != nil {
 		return nil, err
 	}
@@ -236,39 +237,33 @@ func openUnifiedReader(path string) (*sql.DB, error) {
 	return db, nil
 }
 
-func unifiedVersion(ctx context.Context, db sqlReader, allowEmpty bool) error {
-	var version, objects int
-	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
-		return err
-	}
-	if version == UnifiedSchemaVersion {
-		return nil
+const sqliteUserVersion = "PRAGMA user_version"
+
+func unifiedVersion(ctx context.Context, db sqlReader, allowEmpty bool) (int, error) {
+	version, err := queryScalar[int](ctx, db, sqliteUserVersion)
+	if err != nil || version == UnifiedSchemaVersion {
+		return version, err
 	}
 	if allowEmpty && version == 0 {
-		if err := db.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_schema").Scan(&objects); err != nil {
-			return err
-		}
-		if objects == 0 {
-			return nil
+		objects, err := queryScalar[int](ctx, db, "SELECT count(*) FROM sqlite_schema")
+		if err != nil || objects == 0 {
+			return version, err
 		}
 	}
-	return fmt.Errorf("unsupported unified schema version %d: %w", version, ErrConflict)
+	return version, fmt.Errorf("unsupported unified schema version %d: %w", version, ErrConflict)
 }
 
 // InitUnifiedSchema initializes an empty database through the configured writer.
 func InitUnifiedSchema(ctx context.Context, writer *sql.DB) error {
 	return transact(ctx, writer, nil, func(tx *sql.Tx) error {
-		if err := unifiedVersion(ctx, tx, true); err != nil {
-			return err
-		}
-		var version int
-		if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		version, err := unifiedVersion(ctx, tx, true)
+		if err != nil {
 			return err
 		}
 		if version == UnifiedSchemaVersion {
-			var covering bool
-			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
- SELECT 1 FROM pragma_index_info('idx_memories_superseded') WHERE name='superseded_by_id')`).Scan(&covering); err != nil || covering {
+			covering, err := queryScalar[bool](ctx, tx, `SELECT EXISTS(
+ SELECT 1 FROM pragma_index_info('idx_memories_superseded') WHERE name='superseded_by_id')`)
+			if err != nil || covering {
 				return err
 			}
 			return execSQL(ctx, tx, `DROP INDEX IF EXISTS idx_memories_superseded;
@@ -288,7 +283,7 @@ func (s *UnifiedStore) SQLiteHandles() *WriteCoordinator { return s.WriteCoordin
 
 // IsUnifiedDatabase reports whether the database has the current schema version.
 func IsUnifiedDatabase(ctx context.Context, path string) (bool, error) {
-	path, err := sqliteAbsolutePath(path)
+	path, err := privatesqlite.AbsolutePath(path)
 	if err != nil {
 		return false, err
 	}
@@ -308,7 +303,9 @@ func IsUnifiedDatabase(ctx context.Context, path string) (bool, error) {
 	}
 	var version int
 	err = probeUnifiedDatabase(path, func(db *sql.DB) error {
-		return db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version)
+		var err error
+		version, err = queryScalar[int](ctx, db, sqliteUserVersion)
+		return err
 	})
 	return err == nil && version == UnifiedSchemaVersion, err
 }

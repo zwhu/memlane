@@ -12,24 +12,22 @@ const unifiedGenerationProfileColumns = `profile_id,revision,digest,mode,provide
 	credential_ref,coalesce(json_extract(validation_json,'$.legacy_credential_version'),nullif(CAST(credential_version AS TEXT),'0'),''),
 	temperature,max_output_tokens,max_concurrent_requests,removed,created_at,agent_model_mode,reasoning_effort`
 
-const unifiedGenerationConfig = "kind='app_config' AND scope_id='global' AND subject_id='' AND ref_id='generation_state'"
+const unifiedGenerationConfig = appConfigScope + " AND ref_id='generation_state'"
 
 func (s *UnifiedStore) GetGenerationConfiguration(ctx context.Context) (GenerationState, error) {
 	return readUnifiedGenerationConfiguration(ctx, s.Reader())
 }
 
 func readUnifiedGenerationConfiguration(ctx context.Context, db sqlReader) (state GenerationState, err error) {
-	err = db.QueryRowContext(ctx, `WITH config AS (SELECT payload_json,updated_at FROM ops_records WHERE `+unifiedGenerationConfig+`)
-	SELECT coalesce((SELECT json_extract(payload_json,'$.schema_version') FROM config),1),
-		coalesce((SELECT json_extract(payload_json,'$.revision') FROM config),0),
-		coalesce((SELECT profile_id FROM model_profiles WHERE is_active=1 AND removed=0),''),
-		coalesce((SELECT revision FROM model_profiles WHERE is_active=1 AND removed=0),0),
-		coalesce((SELECT profile_id FROM model_profiles WHERE is_next=1 AND removed=0),''),
-		coalesce((SELECT revision FROM model_profiles WHERE is_next=1 AND removed=0),0),
-		coalesce((SELECT json_extract(payload_json,'$.startup_error') FROM config),''),
-		coalesce((SELECT json_extract(payload_json,'$.connected_agent_selections') FROM config),'{}'),
-		coalesce((SELECT json_extract(payload_json,'$.removed_profiles') FROM config),'{}'),
-		coalesce((SELECT updated_at FROM config),'')`).Scan(&state.SchemaVersion, &state.Revision, &state.ActiveProfileID, &state.ActiveRevision,
+	err = db.QueryRowContext(ctx, `SELECT coalesce(json_extract(c.payload_json,'$.schema_version'),1), coalesce(json_extract(c.payload_json,'$.revision'),0),
+			coalesce(a.profile_id,''),coalesce(a.revision,0),coalesce(n.profile_id,''),coalesce(n.revision,0),
+			coalesce(json_extract(c.payload_json,'$.startup_error'),''),
+			coalesce(json_extract(c.payload_json,'$.connected_agent_selections'),'{}'),
+			coalesce(json_extract(c.payload_json,'$.removed_profiles'),'{}'),coalesce(c.updated_at,'')
+		FROM (SELECT 1)
+		LEFT JOIN (SELECT payload_json,updated_at FROM ops_records WHERE `+unifiedGenerationConfig+`) c ON true
+		LEFT JOIN model_profiles a ON a.is_active=1 AND a.removed=0
+		LEFT JOIN model_profiles n ON n.is_next=1 AND n.removed=0`).Scan(&state.SchemaVersion, &state.Revision, &state.ActiveProfileID, &state.ActiveRevision,
 		&state.NextProfileID, &state.NextRevision, &state.StartupError, &state.ConnectedAgentSelectionsJSON, &state.RemovedProfilesJSON, &state.UpdatedAt)
 	return
 }
@@ -57,7 +55,9 @@ func (s *UnifiedStore) SaveGenerationProfile(ctx context.Context, p GenerationPr
 	}
 	err = s.WriteTx(ctx, func(tx *sql.Tx) error {
 		if p.Revision == 0 {
-			if err := tx.QueryRowContext(ctx, `SELECT coalesce(max(revision),0)+1 FROM model_profiles WHERE profile_id=?`, p.ProfileID).Scan(&p.Revision); err != nil {
+			var err error
+			p.Revision, err = queryScalar[int](ctx, tx, `SELECT coalesce(max(revision),0)+1 FROM model_profiles WHERE profile_id=?`, p.ProfileID)
+			if err != nil {
 				return err
 			}
 		}
@@ -127,7 +127,7 @@ func (s *UnifiedStore) selectGeneration(ctx context.Context, id string, revision
 			if err := execSQL(ctx, tx, `UPDATE model_profiles SET `+column+`=0 WHERE `+column+`=1`); err != nil {
 				return err
 			}
-			if err := affectedOne(tx.ExecContext(ctx, `UPDATE model_profiles SET `+column+`=1 WHERE profile_id=? AND revision=?`, id, revision)); err != nil {
+			if err := execOne(ctx, tx, `UPDATE model_profiles SET `+column+`=1 WHERE profile_id=? AND revision=?`, id, revision); err != nil {
 				return err
 			}
 			if err := ensureAppConfig(ctx, tx, "config:generation", "generation_state", initialGenerationConfig, stamp); err != nil {
@@ -248,9 +248,7 @@ func (s *Store) recordGenerationValidation(ctx context.Context, v GenerationVali
 		}
 		return execSQL(ctx, tx, `INSERT INTO ops_records(id,kind,subject_id,ref_id,status,error_code,payload_json,created_at,updated_at)
 			VALUES('validation:'||?,'model_validation',?,?,?,?,json_object('profile_revision',?,'digest',?,'registered_revision',?,
-			'legacy_status',?,'plain_passed',?,'schema_passed',?,'quality_passed',?,'structured_mode',?,'payload',json(?)),?,?)
-			ON CONFLICT(kind,scope_id,subject_id,ref_id) WHERE ref_id<>'' DO UPDATE SET status=excluded.status,error_code=excluded.error_code,
-			payload_json=excluded.payload_json,updated_at=excluded.updated_at`, v.OperationID, v.ProfileID, v.OperationID, status, v.ErrorCode,
+			'legacy_status',?,'plain_passed',?,'schema_passed',?,'quality_passed',?,'structured_mode',?,'payload',json(?)),?,?)`+upsertOpStatusAndError, v.OperationID, v.ProfileID, v.OperationID, status, v.ErrorCode,
 			v.ProfileRevision, v.Digest, v.RegisteredRevision, v.Status, v.PlainPassed, v.SchemaPassed, v.QualityPassed, v.StructuredMode, v.PayloadJSON, v.UpdatedAt, v.UpdatedAt)
 	})
 	return v, err
@@ -296,9 +294,7 @@ func (s *UnifiedStore) UpsertGenerationHandoff(ctx context.Context, p Generation
 	return s.write(ctx, `INSERT INTO ops_records(id,kind,scope_id,ref_id,status,payload_json,created_at,updated_at)
 		VALUES('gateway-handoff:'||?,'model_handoff','gateway',?,?,json_object('profile_id',?,'profile_revision',?,'digest',?,
 		'previous_profile_id',?,'previous_revision',?,'legacy_status',?,'reason',?,'started_epoch',?,'ended_epoch',?,
-		'active_committed',?,'cancelled_sessions',?,'pending_sessions',?,'unconfirmed_sessions',?,'payload',json(?),'runtime_payload',json(?)),?,?)
-		ON CONFLICT(kind,scope_id,subject_id,ref_id) WHERE ref_id<>'' DO UPDATE SET status=excluded.status,
-		payload_json=excluded.payload_json,updated_at=excluded.updated_at`, p.OperationID, p.OperationID, status,
+		'active_committed',?,'cancelled_sessions',?,'pending_sessions',?,'unconfirmed_sessions',?,'payload',json(?),'runtime_payload',json(?)),?,?)`+upsertOpStatus, p.OperationID, p.OperationID, status,
 		p.ProfileID, p.ProfileRevision, p.Digest, p.PreviousProfileID, p.PreviousRevision, p.Status, p.Reason, p.StartedAt, p.EndedAt,
 		p.ActiveCommitted, p.CancelledSessions, p.PendingSessions, p.UnconfirmedSessions, defaultText(p.PayloadJSON, "{}"),
 		defaultText(p.RuntimePayloadJSON, "{}"), stamp, stamp)
@@ -321,8 +317,9 @@ func (s *Store) GetGenerationState(ctx context.Context) (state GenerationState, 
 		if err != nil {
 			return err
 		}
-		return tx.QueryRowContext(ctx, `SELECT json_group_object(ref_id,json(json_extract(payload_json,'$.payload')))
-			FROM ops_records WHERE kind='model_receipt' AND scope_id='generation'`).Scan(&state.OperationsJSON)
+		state.OperationsJSON, err = queryScalar[string](ctx, tx, `SELECT json_group_object(ref_id,json(json_extract(payload_json,'$.payload')))
+			FROM ops_records WHERE kind='model_receipt' AND scope_id='generation'`)
+		return err
 	})
 	return
 }
@@ -348,7 +345,7 @@ func ReadGenerationSnapshot(ctx context.Context, path string) (GenerationState, 
 		return state, nil, nil, err
 	}
 	defer tx.Rollback()
-	if err := unifiedVersion(ctx, tx, false); err != nil {
+	if _, err := unifiedVersion(ctx, tx, false); err != nil {
 		return state, nil, nil, err
 	}
 	state, err = readUnifiedGenerationConfiguration(ctx, tx)

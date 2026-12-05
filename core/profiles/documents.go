@@ -49,13 +49,11 @@ func (s *Service) save(ctx context.Context, row domain.UserProfile, body string)
 		return fail(err)
 	}
 	item, err := s.cfg.Engine.GetItem(ctx, scope, receipt.DocumentID)
-	if err != nil || item.ID != "" && item.ID != receipt.DocumentID || item.DatasetID != "" && item.DatasetID != scope.DatasetID ||
-		!matches(item.ContentHash) {
+	missingEvidence := item.Content == "" && item.ContentHash == "" && (receipt.Deduplicated || receipt.ContentHash == "")
+	if err != nil || item.ID != "" && item.ID != receipt.DocumentID ||
+		item.DatasetID != "" && item.DatasetID != scope.DatasetID || !matches(item.ContentHash) ||
+		item.Content != "" && item.Content != marked || missingEvidence {
 		return fail(err)
-	}
-	if body := item.Content; body != "" && body != marked ||
-		body == "" && item.ContentHash == "" && (receipt.Deduplicated || receipt.ContentHash == "") {
-		return fail(nil)
 	}
 	return domain.DocumentRef{DatasetID: scope.DatasetID, DataID: receipt.DocumentID}, digest, nil
 }
@@ -70,11 +68,7 @@ func stripMarker(body string) string {
 	return body
 }
 
-func (s *Service) profile(ctx context.Context, source string) (domain.UserProfile, error) {
-	id := sourceID(source, "agent")
-	if findSource(id).id == "" {
-		return domain.UserProfile{}, domain.ErrNotFound
-	}
+func (s *Service) profile(ctx context.Context, source, id string) (domain.UserProfile, error) {
 	row, err := s.cfg.Store.GetUserProfile(ctx, id)
 	if errors.Is(err, domain.ErrNotFound) && strings.EqualFold(strings.TrimSpace(source), "claude") {
 		return s.cfg.Store.GetUserProfile(ctx, "manual:claude")
@@ -83,7 +77,11 @@ func (s *Service) profile(ctx context.Context, source string) (domain.UserProfil
 }
 
 func (s *Service) Get(ctx context.Context, source string) (domain.UserProfile, string, error) {
-	row, err := s.profile(ctx, source)
+	id := sourceID(source, "agent")
+	if findSource(id).id == "" {
+		return domain.UserProfile{}, "", domain.ErrNotFound
+	}
+	row, err := s.profile(ctx, source, id)
 	if err != nil || row.Document.DataID == "" {
 		return row, "", cmp.Or(err, domain.ErrNotFound)
 	}
@@ -97,7 +95,7 @@ func (s *Service) Get(ctx context.Context, source string) (domain.UserProfile, s
 }
 
 func (s *Service) Delete(ctx context.Context, source string) error {
-	op, err := s.beginDelete(ctx, source)
+	op, err := s.begin(ctx, source, "", "delete")
 	if err != nil {
 		return err
 	}
@@ -110,30 +108,4 @@ func (s *Service) Delete(ctx context.Context, source string) error {
 		}
 	}
 	return s.cfg.Store.DeleteUserProfile(ctx, op.row.InstanceID)
-}
-
-func (s *Service) beginDelete(ctx context.Context, source string) (*operation, error) {
-	id := sourceID(source, "agent")
-	if findSource(id).id == "" {
-		return nil, domain.ErrNotFound
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return nil, engine.ErrUnavailable
-	}
-	if s.active[id] != nil {
-		return nil, domain.ErrConflict
-	}
-	row, err := s.profile(ctx, source)
-	if err != nil {
-		return nil, err
-	}
-	if s.active[row.InstanceID] != nil {
-		return nil, domain.ErrConflict
-	}
-	row.Status = "saving"
-	op := &operation{row: row, done: make(chan struct{})}
-	s.active[row.InstanceID] = op
-	return op, nil
 }

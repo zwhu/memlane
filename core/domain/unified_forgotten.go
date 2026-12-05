@@ -106,8 +106,7 @@ func (s *UnifiedStore) RestoreForgottenMemory(ctx context.Context, datasetID, me
 				return err
 			}
 			if err := execSQL(ctx, tx, `INSERT INTO ops_records(id,kind,scope_id,subject_id,ref_id,status,payload_json,created_at,updated_at)
- VALUES('doc:redirect:'||json_array(?,?),'doc_redirect',?,?,'redirect','active',json_object('target_dataset_id',?,'target_doc_id',?),?,?)
- ON CONFLICT(kind,scope_id,subject_id,ref_id) WHERE ref_id<>'' DO UPDATE SET status='active',payload_json=excluded.payload_json,updated_at=excluded.updated_at`,
+ VALUES('doc:redirect:'||json_array(?,?),'doc_redirect',?,?,'redirect','active',json_object('target_dataset_id',?,'target_doc_id',?),?,?)`+opsRecordConflict+`status='active',payload_json=excluded.payload_json,updated_at=excluded.updated_at`,
 				datasetID, m.id, datasetID, m.id, datasetID, memoryID, now, now); err != nil {
 				return err
 			}

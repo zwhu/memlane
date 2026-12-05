@@ -36,9 +36,7 @@ func (s *Store) UpsertToolGraphJob(ctx context.Context, p ToolGraphJob) error {
 		now := NowUTCMicro()
 		return execSQL(ctx, tx, `INSERT INTO ops_records(id,kind,scope_id,subject_id,ref_id,status,error_code,payload_json,created_at,updated_at)
 			VALUES('tool-graph:'||json_array(?,?),'tool_graph_job',?,?,?,?,?,json_object('legacy_status',?,'user_id',?,'signature',?,
-			'started_at',?,'ended_at',?,'payload',json(?)),?,?)
-			ON CONFLICT(kind,scope_id,subject_id,ref_id) WHERE ref_id<>'' DO UPDATE SET
-			status=excluded.status,error_code=excluded.error_code,payload_json=excluded.payload_json,updated_at=excluded.updated_at`,
+			'started_at',?,'ended_at',?,'payload',json(?)),?,?)`+upsertOpStatusAndError,
 			p.Scope, p.OperationID, p.DatasetID, p.Scope, p.OperationID, status, p.ErrorCode, p.Status, p.UserID, p.Signature,
 			p.StartedAt, p.EndedAt, defaultText(p.PayloadJSON, "{}"), defaultText(p.CreatedAt, now), now)
 	})
@@ -64,15 +62,8 @@ func (s *Store) ToolGraphCleanupPending(ctx context.Context, dataset string) (bo
 }
 
 type ToolGraphJob struct {
-	Scope       string
-	OperationID string
-	DatasetID   string
-	UserID      string
-	Status      string
-	Signature   string
-	ErrorCode   string
-	CreatedAt   string
-	StartedAt   string
-	EndedAt     string
-	PayloadJSON string
+	Scope, OperationID, DatasetID, UserID string
+	Status, Signature, ErrorCode          string
+	CreatedAt, StartedAt, EndedAt         string
+	PayloadJSON                           string
 }
