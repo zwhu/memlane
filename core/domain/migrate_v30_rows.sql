@@ -42,6 +42,20 @@ FROM (
 ) AS old_dataset
 WHERE coalesce(dataset_id,'')<>'' AND NOT EXISTS (SELECT 1 FROM projects p WHERE p.dataset_id=old_dataset.dataset_id);
 
+UPDATE projects AS p SET config_json=json_set(p.config_json,'$.catalog_sync',
+ json_object('dataset_hex',c.dataset_hex,'doc_count',c.doc_count,'max_row_id',c.max_rowid,'sum_row_id',c.sum_rowid,
+ 'max_updated_at',c.max_updated_at,'id_checksum',c.id_checksum,'data_hash',c.data_hash,'knowledge_count',c.knowledge_count,
+ 'raw_doc_count',c.raw_doc_count,'common_count',c.common_count,'session_count',c.session_count,
+ 'session_sig',c.session_sig,'synced_at',c.synced_at)),catalog_version=coalesce(nullif(c.catalog_version,''),p.catalog_version)
+FROM old_domain.catalog c WHERE c.record_kind='dataset' AND c.has_snapshot=1 AND c.dataset_id=p.dataset_id;
+
+INSERT INTO ops_records(id,kind,scope_id,ref_id,status,attempt_count,payload_json,created_at,updated_at)
+SELECT 'catalog:publish:'||c.dataset_id,'app_config',c.dataset_id,'catalog_publish',
+ CASE c.publish_phase WHEN 'ok' THEN 'succeeded' ELSE c.publish_phase END,c.publish_attempts,
+ json_object('project_id',c.project_id,'last_error',c.publish_error,'last_error_at',c.publish_error_at,'revision',c.publish_revision),
+ c.publish_updated_at,c.publish_updated_at
+FROM old_domain.catalog c WHERE c.record_kind='dataset' AND c.publish_phase IN ('ok','failed','pending') AND c.dataset_id<>'';
+
 UPDATE projects SET kind='code',
  status=CASE WHEN status='unbound' AND EXISTS (SELECT 1 FROM projects owner WHERE owner.code_dataset_id=projects.dataset_id
  AND owner.dataset_id<>projects.dataset_id AND owner.status='active') THEN 'active' ELSE status END WHERE EXISTS (
@@ -140,7 +154,8 @@ SELECT m.message_row_id,nullif(m.id,''),coalesce(m.entry_id,''),m.capture_key,
  'archive_subagent_role',m.archive_subagent_role,'extract_claimed_at',m.extract_claimed_at,
  'extract_request_started_at',m.extract_request_started_at,'extract_engine_result_at',m.extract_engine_result_at,
  'extract_engine_run_id',m.extract_engine_run_id,'capture_phase_at',m.capture_phase_at,
- 'receipt_status',m.receipt_status,'receipt_updated_at',m.receipt_updated_at,'archived_at',m.archived_at,'auxiliary_turn_id',m.auxiliary_turn_id,
+ 'receipt_status',m.receipt_status,'receipt_updated_at',m.receipt_updated_at,'capture_attempts',m.attempts,'capture_created_at',m.created_at,
+ 'archived_at',m.archived_at,'auxiliary_turn_id',m.auxiliary_turn_id,
  'auxiliary_stop_hash',m.auxiliary_stop_hash,'auxiliary_answer_hash',m.auxiliary_answer_hash,
  'auxiliary_question_hash',m.auxiliary_question_hash,'baseline_count',m.baseline_count,'document_id',m.document_id,
  'task_aliases',json(m.legacy_task_aliases),'legacy_status',m.status),
@@ -363,7 +378,7 @@ SELECT 'domain:'||o.rid,
  WHEN 'model_receipt' THEN 'active' ELSE CASE WHEN o.op_status IN ('pending','running','staged','linked','dismissed','passed',
  'applied','succeeded','failed','rejected_conflict','result_unknown','cancelled') THEN o.op_status ELSE 'archived' END END,
  json_object('legacy_status',o.op_status,'namespace',o.namespace,'legacy_updated_at',o.legacy_updated_at,
- 'payload',json(o.payload_json),'runtime_payload',json(o.runtime_payload_json),'extra',json(o.extra_json),
+ 'payload',json(o.payload_json),'runtime_payload',json(o.runtime_payload_json),'extra',json(o.extra_json),'user_id',o.user_id,
  'progress',json(o.progress_json),'details',json(coalesce(nullif(o.op_details_json,''),'null')),'agent_id',o.agent_id,
  'channel',o.channel,'request_hash',o.request_hash,'query_hit_count',o.query_hit_count,'total_queries',o.total_queries,
  'hit_queries',o.hit_queries,'empty_queries',o.empty_queries,'total_hits',o.total_hits,'last_query_at',o.last_query_at,

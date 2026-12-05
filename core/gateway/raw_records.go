@@ -61,10 +61,12 @@ func (s *Server) rawSessions() string {
 	return "SELECT " + rawSessionColumns + " FROM " + s.rawDirectory() + " x"
 }
 
-const rawDocuments = `SELECT x.dataset_id,project_id,'document',x.doc_id,x.doc_id,x.session_id,'','',
-	COALESCE(NULLIF(x.doc_label,''),x.doc_name),x.doc_name,x.doc_label,x.pipeline_status,'','','','','',0,0,0,
-	x.effective_date,x.created_at_raw,x.updated_at_ns,0,0,0,'','',x.sort_ts_desc_key AS k1,1 AS k2,json_array(x.dataset_id) AS k3,x.doc_id AS k4
-	FROM catalog_docs x`
+const rawDocuments = `SELECT x.dataset_id,project_id,'document',x.id,x.id,x.session_id,'',x.agent_id,
+	coalesce(nullif(json_extract(x.meta_json,'$.doc_label'),''),x.title),
+	coalesce(json_extract(x.meta_json,'$.doc_name'),''),coalesce(json_extract(x.meta_json,'$.doc_label'),''),
+	coalesce(json_extract(x.meta_json,'$.pipeline_status'),''),'','','','','',0,0,0,
+	x.effective_date,x.created_at,x.updated_at,0,0,0,'','',x.sort_ts_desc_key AS k1,1 AS k2,json_array(x.dataset_id) AS k3,x.id AS k4
+	FROM memories x`
 
 func scanRaw(row rowScanner) (pageRow[rawItem], error) {
 	return scanRawWithPrefix(row, nil)
@@ -179,9 +181,9 @@ func (s *Server) rawRecords(w http.ResponseWriter, r *http.Request) {
 	err := snapshot(ctx, s.cfg.Store, func(tx *sql.Tx) error {
 		args := []any{}
 		var cursorDatasets []string
-		scope := ` JOIN (SELECT dataset_id,id AS project_id FROM registered_projects WHERE dataset_id<>''`
+		scope := ` JOIN (SELECT dataset_id,id AS project_id FROM projects WHERE kind='project' AND status='active'`
 		if project != "" {
-			if err := tx.QueryRowContext(ctx, "SELECT dataset_id FROM registered_projects WHERE id=?", project).Scan(&dataset); err != nil {
+			if err := tx.QueryRowContext(ctx, "SELECT dataset_id FROM projects WHERE id=? AND kind='project' AND status='active'", project).Scan(&dataset); err != nil {
 				return err
 			}
 			if dataset == "" {
@@ -193,7 +195,7 @@ func (s *Server) rawRecords(w http.ResponseWriter, r *http.Request) {
 		} else {
 			var err error
 			cursorDatasets, err = readRows(ctx, tx,
-				"SELECT dataset_id FROM registered_projects WHERE dataset_id<>'' ORDER BY dataset_id,id", nil,
+				"SELECT dataset_id FROM projects WHERE kind='project' AND status='active' ORDER BY dataset_id,id", nil,
 				func(row rowScanner) (string, error) {
 					var dataset string
 					err := row.Scan(&dataset)
@@ -205,7 +207,7 @@ func (s *Server) rawRecords(w http.ResponseWriter, r *http.Request) {
 		}
 		sessionScope := scope + ") p ON memlane_catalog_identity(p.dataset_id)=memlane_catalog_identity(x.dataset_id)"
 		docScope := scope + ") p ON p.dataset_id=x.dataset_id"
-		sessions, docs := s.rawSessions()+sessionScope+` WHERE x.is_top_level=1 AND x.auxiliary_kind<>'codex_title'`, rawDocuments+docScope+` WHERE x.kind='raw_doc'`
+		sessions, docs := s.rawSessions()+sessionScope+` WHERE x.is_top_level=1 AND x.auxiliary_kind<>'codex_title'`, rawDocuments+docScope+` WHERE x.kind='file' AND x.lifecycle_state='active'`
 		source := docs
 		switch kind {
 		case "all":
@@ -226,8 +228,8 @@ func (s *Server) rawRecords(w http.ResponseWriter, r *http.Request) {
 					if !filterUser {
 						// Archived children belong to the parent's subject. A unique legacy parent may have cross-user children.
 						if err := tx.QueryRowContext(ctx, `SELECT EXISTS (
-							SELECT 1 FROM capture_messages WHERE memlane_catalog_identity(dataset_id)=memlane_catalog_identity(?) AND session_id=? AND archive_state IN ('available','legacy_missing')
-						) OR (SELECT COUNT(DISTINCT user_id) > 1 FROM conversation WHERE record_kind='session' AND dataset_id=? AND session_id=?)`,
+							SELECT 1 FROM messages WHERE memlane_catalog_identity(dataset_id)=memlane_catalog_identity(?) AND session_id=? AND archive_state IN ('available','legacy_missing')
+						) OR (SELECT COUNT(DISTINCT user_id) > 1 FROM sessions WHERE status<>'deleted' AND dataset_id=? AND session_id=?)`,
 							dataset, parent, dataset, parent).Scan(&filterUser); err != nil {
 							return err
 						}
@@ -310,7 +312,7 @@ func (s *Server) rawRecords(w http.ResponseWriter, r *http.Request) {
 	}
 	ready := hydratedReady
 	if !hydratedAttempted && dataset != "" {
-		if err := s.cfg.Store.DB().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM catalog_dataset_states WHERE has_snapshot=1 AND dataset_id=?)", dataset).Scan(&ready); err != nil {
+		if err := s.cfg.Store.DB().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM projects WHERE dataset_id=? AND (catalog_version<>'1' OR json_type(config_json,'$.catalog_sync')='object'))", dataset).Scan(&ready); err != nil {
 			writeDomainError(w, err)
 			return
 		}
@@ -356,8 +358,8 @@ func (s *Server) lookupRawSession(ctx context.Context, ds, sid, user, agent stri
 	// old identity and exactly one compatible host identity remains.
 	if user != "" && agent == "" {
 		var catalogAgent string
-		err = s.cfg.Store.DB().QueryRowContext(ctx, `SELECT agent_id FROM conversation
-			WHERE record_kind='session' AND dataset_id=? AND session_id=? AND user_id=?`, ds, sid, user).Scan(&catalogAgent)
+		err = s.cfg.Store.DB().QueryRowContext(ctx, `SELECT agent_id FROM sessions
+			WHERE status<>'deleted' AND dataset_id=? AND session_id=? AND user_id=?`, ds, sid, user).Scan(&catalogAgent)
 		if errors.Is(err, sql.ErrNoRows) {
 			return rawItem{}, domain.ErrNotFound
 		}
@@ -381,7 +383,7 @@ func (s *Server) lookupRawSession(ctx context.Context, ds, sid, user, agent stri
 
 func (s *Server) hasLegacySessionProvenance(ctx context.Context, dataset, sessionID string) bool {
 	var exists bool
-	_ = s.cfg.Store.DB().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM catalog_docs WHERE dataset_id=? AND session_id=?)`,
+	_ = s.cfg.Store.DB().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM memories WHERE dataset_id=? AND session_id=? AND lifecycle_state<>'deleted')`,
 		dataset, sessionID).Scan(&exists)
 	return exists
 }
@@ -486,7 +488,7 @@ func (s *Server) rawSessionHistory(w http.ResponseWriter, r *http.Request) {
 		parentUserID := sess.UserID
 		var resolvedParentUser, resolvedParentAgent string
 		if err := s.cfg.Store.DB().QueryRowContext(ctx,
-			`SELECT user_id,agent_id FROM conversation WHERE record_kind='session' AND dataset_id=? AND session_id=? ORDER BY (user_id=?) DESC, user_id LIMIT 1`,
+			`SELECT user_id,agent_id FROM sessions WHERE status<>'deleted' AND dataset_id=? AND session_id=? ORDER BY (user_id=?) DESC, user_id LIMIT 1`,
 			ds, sess.ParentSessionID, sess.UserID).Scan(&resolvedParentUser, &resolvedParentAgent); err == nil && resolvedParentUser != "" {
 			parentInScope = resolvedParentUser == sess.UserID && resolvedParentAgent == sess.AgentID
 			parentUserID = resolvedParentUser
@@ -599,7 +601,7 @@ func (s *Server) session(w http.ResponseWriter, r *http.Request) {
 	if errors.Is(err, domain.ErrNotFound) && s.hasLegacySessionProvenance(ctx, ds, sid) {
 		var hidden bool
 		if err := s.cfg.Store.DB().QueryRowContext(ctx, `SELECT
-			EXISTS(SELECT 1 FROM capture_messages WHERE memlane_catalog_identity(dataset_id)=memlane_catalog_identity(?1) AND session_id=?2 AND archive_state='deleted')`, ds, sid).Scan(&hidden); err != nil {
+			EXISTS(SELECT 1 FROM messages WHERE memlane_catalog_identity(dataset_id)=memlane_catalog_identity(?1) AND session_id=?2 AND archive_state='deleted')`, ds, sid).Scan(&hidden); err != nil {
 			writeDomainError(w, err)
 			return
 		}
@@ -643,7 +645,7 @@ func lookupUniquePrincipalAgents(ctx context.Context, db sqlRead) (map[string]st
 	type rowData struct {
 		id, principalID string
 	}
-	rows, err := readRows(ctx, db, `SELECT id, principal_id FROM registered_agents WHERE principal_id<>''`, nil,
+	rows, err := readRows(ctx, db, `SELECT id, principal_id FROM agents WHERE principal_id<>''`, nil,
 		func(row rowScanner) (rowData, error) {
 			var r rowData
 			err := row.Scan(&r.id, &r.principalID)
@@ -677,7 +679,7 @@ func lookupUniquePrincipalAgents(ctx context.Context, db sqlRead) (map[string]st
 // capture_messages and an optional unambiguous agents.principal_id fallback.
 const captureDatasetIdentities = `WITH RECURSIVE
 	message_datasets AS NOT MATERIALIZED (
-		SELECT dataset_id FROM conversation INDEXED BY idx_capture_messages_dataset_session_agent WHERE record_kind='message'
+		SELECT dataset_id FROM messages INDEXED BY idx_messages_session_timeline
 	), dataset_keys(dataset_id) AS (
 		SELECT MIN(dataset_id) FROM message_datasets
 		UNION ALL
@@ -774,10 +776,10 @@ func backfillRawSessionAgents(ctx context.Context, db sqlRead, items []rawItem) 
 		}
 		resolved, err := readRows(ctx, db, captureDatasetIdentities+` SELECT json_extract(ref.value,'$[0]'), json_extract(ref.value,'$[1]'),
 			COALESCE(
-				(SELECT i.agent_id FROM capture_messages i
+				(SELECT i.agent_id FROM messages i
 				 WHERE i.dataset_id=json_extract(ref.value,'$[0]') AND i.session_id=json_extract(ref.value,'$[1]') AND i.agent_id<>''
 				 ORDER BY i.updated_at DESC LIMIT 1),
-				(SELECT i.agent_id FROM identities alternate JOIN capture_messages i USING(dataset_id)
+				(SELECT i.agent_id FROM identities alternate JOIN messages i USING(dataset_id)
 				 WHERE alternate.identity=json_extract(ref.value,'$[2]') AND alternate.dataset_id<>json_extract(ref.value,'$[0]')
 				   AND i.session_id=json_extract(ref.value,'$[1]') AND i.agent_id<>''
 				 ORDER BY i.updated_at DESC LIMIT 1),
@@ -877,21 +879,21 @@ func backfillCatalogItemAgents(ctx context.Context, db sqlRead, items []catalogI
 		}
 		resolved, err := readRows(ctx, db, captureDatasetIdentities+` SELECT json_extract(ref.value,'$[0]'), json_extract(ref.value,'$[1]'),
 			COALESCE(
-				(SELECT s.agent_id FROM conversation s
-				 WHERE s.record_kind='session' AND s.dataset_id=json_extract(ref.value,'$[0]') AND s.session_id=json_extract(ref.value,'$[1]') AND s.agent_id<>''
+				(SELECT s.agent_id FROM sessions s
+				 WHERE s.status<>'deleted' AND s.dataset_id=json_extract(ref.value,'$[0]') AND s.session_id=json_extract(ref.value,'$[1]') AND s.agent_id<>''
 				 ORDER BY s.sort_ts_desc_key, s.user_id LIMIT 1),
-				(SELECT i.agent_id FROM capture_messages i
+				(SELECT i.agent_id FROM messages i
 				 WHERE i.dataset_id=json_extract(ref.value,'$[0]') AND i.session_id=json_extract(ref.value,'$[1]') AND i.agent_id<>''
 				 ORDER BY i.updated_at DESC LIMIT 1),
-				(SELECT i.agent_id FROM identities alternate JOIN capture_messages i USING(dataset_id)
+				(SELECT i.agent_id FROM identities alternate JOIN messages i USING(dataset_id)
 				 WHERE alternate.identity=json_extract(ref.value,'$[2]') AND alternate.dataset_id<>json_extract(ref.value,'$[0]')
 				   AND i.session_id=json_extract(ref.value,'$[1]') AND i.agent_id<>''
 				 ORDER BY i.updated_at DESC LIMIT 1),
 				''
 			),
 			COALESCE(
-				(SELECT s.user_id FROM conversation s
-				 WHERE s.record_kind='session' AND s.dataset_id=json_extract(ref.value,'$[0]') AND s.session_id=json_extract(ref.value,'$[1]') AND s.user_id<>''
+				(SELECT s.user_id FROM sessions s
+				 WHERE s.status<>'deleted' AND s.dataset_id=json_extract(ref.value,'$[0]') AND s.session_id=json_extract(ref.value,'$[1]') AND s.user_id<>''
 				 ORDER BY s.sort_ts_desc_key, s.user_id LIMIT 1),
 				''
 			)

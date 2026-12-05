@@ -43,10 +43,6 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 		in.Limit = 30
 	}
 	in.Limit = min(in.Limit, 50)
-	if s.cfg.Unified != nil {
-		s.unifiedSearch(w, r, in)
-		return
-	}
 	metadata := r.URL.Path == "/v1/search/metadata"
 	ctx := r.Context()
 	var items []catalogItem
@@ -152,8 +148,8 @@ func (s *Server) filterSemanticHits(ctx context.Context, filter string, hits []e
 		return nil, err
 	}
 	// A search adapter can search whole datasets. Qualify each result using the catalog.
-	query := `SELECT CAST(ref.key AS INTEGER), d.kind FROM json_each(?) ref
-  JOIN catalog_docs d ON d.dataset_id=json_extract(ref.value,'$[0]') AND d.doc_id=json_extract(ref.value,'$[1]')`
+	query := `SELECT CAST(ref.key AS INTEGER), ` + documentKind + ` FROM json_each(?) ref
+  JOIN memories d ON d.dataset_id=json_extract(ref.value,'$[0]') AND d.id=json_extract(ref.value,'$[1]') WHERE ` + visibleDocument
 	kind := filter
 	if filter == "raw" {
 		kind = "raw_doc"
@@ -195,19 +191,19 @@ func (s *Server) catalogSearch(ctx context.Context, db sqlRead, in searchInput, 
 	if err != nil {
 		return nil, nil, err
 	}
-	match := `(instr(lower(d.doc_name),lower(?2))>0 OR instr(lower(d.doc_label),lower(?2))>0 OR instr(lower(d.category),lower(?2))>0
-		OR instr(lower(d.common_category),lower(?2))>0 OR d.doc_id=?2 OR d.session_id=?2)`
-	query := "SELECT " + docFields + "," + projectField + ` FROM json_each(?1) ref JOIN catalog d ON d.dataset_id=json_extract(ref.value,'$.id') WHERE ` +
+	match := `(instr(lower(` + documentName + `),lower(?2))>0 OR instr(lower(` + documentLabel + `),lower(?2))>0
+    OR instr(lower(d.category),lower(?2))>0 OR instr(lower(` + commonCategory + `),lower(?2))>0 OR d.id=?2 OR d.session_id=?2)`
+	query := "SELECT " + docFields + "," + projectField + ` FROM json_each(?1) ref JOIN memories d ON d.dataset_id=json_extract(ref.value,'$.id') WHERE ` +
 		visibleDocument + " AND " + match
 	switch in.Filter {
 	case "knowledge":
-		query += " AND d.is_knowledge=1 AND d.kind<>'common'"
+		query += " AND d.kind IN ('memory','direct')"
 	case "common":
 		query += " AND d.kind='common'"
 	case "raw":
-		query += " AND d.kind='raw_doc'"
+		query += " AND d.kind='file'"
 	}
-	items, err := readRows(ctx, db, query+" ORDER BY d.sort_ts_desc_key,d.dataset_id,d.doc_id LIMIT ?3",
+	items, err := readRows(ctx, db, query+" ORDER BY d.sort_ts_desc_key,d.dataset_id,d.id LIMIT ?3",
 		[]any{string(raw), in.Query, in.Limit}, func(row rowScanner) (catalogItem, error) { return scanCatalog(row) })
 	if err != nil {
 		return nil, nil, err
@@ -234,14 +230,12 @@ func (s *Server) catalogSearch(ctx context.Context, db sqlRead, in searchInput, 
 					x.agent_id,x.session_id,CASE WHEN x.agent_id='' THEN x.user_id ELSE '' END
 				) IN (SELECT value->>'$[0]',value->>'$[1]',value->>'$[2]',value->>'$[3]' FROM json_each(?3))) OR EXISTS (
 				SELECT 1 FROM json_each(?4) ds
-				JOIN conversation m INDEXED BY idx_capture_messages_archive
+				JOIN messages m
 				  ON m.dataset_id=json_extract(ds.value,'$.raw')
 				 AND m.session_id=x.session_id
 				 AND m.agent_id=x.agent_id
 				 AND m.user_id=x.user_id
 				WHERE json_extract(ds.value,'$.id')=p.identity
-				  AND m.record_kind='message'
-				  AND m.archive_state IN ('available','legacy_missing')
 				  AND m.archive_state='available'
 				  AND instr(lower(json_extract(m.payload_json,'$.content')),lower(?2))>0))`
 		sessions, err = s.rawSessionSearch(ctx, db, scope, []any{string(raw), in.Query, matchJSON, datasetSpellingsJSON}, in.Limit-len(items))
@@ -260,12 +254,12 @@ func resolveArchiveDatasetSpellings(ctx context.Context, db sqlRead, refs []data
 		return "[]", nil
 	}
 	const q = `WITH RECURSIVE raw_ds(dataset_id) AS (
-		SELECT MIN(dataset_id) FROM conversation INDEXED BY idx_capture_messages_archive
-		WHERE record_kind='message' AND archive_state IN ('available','legacy_missing')
+		SELECT MIN(dataset_id) FROM messages
+		WHERE archive_state IN ('available','legacy_missing')
 		UNION ALL
 		SELECT (
-			SELECT MIN(m.dataset_id) FROM conversation m INDEXED BY idx_capture_messages_archive
-			WHERE m.record_kind='message' AND m.archive_state IN ('available','legacy_missing')
+			SELECT MIN(m.dataset_id) FROM messages m
+			WHERE m.archive_state IN ('available','legacy_missing')
 			  AND m.dataset_id > raw_ds.dataset_id
 		)
 		FROM raw_ds WHERE raw_ds.dataset_id IS NOT NULL

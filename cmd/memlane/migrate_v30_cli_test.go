@@ -4,13 +4,13 @@ import (
 	"bytes"
 	"database/sql"
 	"encoding/json"
+	"github.com/zwhu/memlane/core/domain/legacymigrate"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 
-	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/kit/daemon"
 )
 
@@ -37,7 +37,7 @@ func TestMigrateV30CLI(t *testing.T) {
 		return result
 	}
 	root := t.TempDir()
-	legacy, err := domain.OpenStore(filepath.Join(root, "memlane.sqlite3"))
+	legacy, err := legacymigrate.OpenV29ForTest(filepath.Join(root, "memlane.sqlite3"))
 	check(err)
 	check(legacy.Close())
 	fixture, err := os.ReadFile(filepath.Join("..", "..", "core", "engine", "native", "testdata", "schema_v0.sql"))

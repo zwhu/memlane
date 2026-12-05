@@ -697,15 +697,15 @@ func (s *Server) loadCaptureActivity(ctx context.Context) (map[string]captureAct
 		err := row.Scan(&r.key, &r.newSessions, &r.savedCount, &r.maxUpdated)
 		return r, err
 	}
-	inboxRows, err := readRows(ctx, s.cfg.Store.DB(),
-		`SELECT agent_id, COUNT(DISTINCT session_id), COUNT(*), COALESCE(MAX(COALESCE(NULLIF(capture_phase_at,''),updated_at)), '')
-		 FROM capture_messages WHERE agent_id<>'' AND (capture_phase='saved' OR status='succeeded') GROUP BY agent_id`, nil, scanRow)
+	inboxRows, err := readRows(ctx, s.cfg.Store.Reader(),
+		`SELECT agent_id, COUNT(DISTINCT session_id), COUNT(*), coalesce(max(coalesce(nullif(json_extract(meta_json,'$.capture_phase_at'),''),updated_at)),'')
+		 FROM messages WHERE agent_id<>'' AND capture_phase='saved' GROUP BY agent_id`, nil, scanRow)
 	if err != nil {
 		return nil, nil, err
 	}
-	receiptRows, err := readRows(ctx, s.cfg.Store.DB(),
-		`SELECT user_id, COUNT(DISTINCT session_id), COUNT(*), COALESCE(MAX(receipt_updated_at), '')
-		 FROM capture_messages WHERE receipt_status='saved' GROUP BY user_id`, nil, scanRow)
+	receiptRows, err := readRows(ctx, s.cfg.Store.Reader(),
+		`SELECT user_id, COUNT(DISTINCT session_id), COUNT(*), coalesce(max(coalesce(nullif(json_extract(meta_json,'$.receipt_updated_at'),''),updated_at)),'')
+		 FROM messages WHERE capture_phase='saved' AND entry_id<>'' GROUP BY user_id`, nil, scanRow)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -743,15 +743,15 @@ func mergeCaptureStats(a domain.Agent, inboxByAgent, receiptByUser map[string]ca
 
 func (s *Server) projectLastSavedAt(ctx context.Context, a domain.Agent, p domain.Project) (float64, error) {
 	var inboxAt, receiptAt string
-	err := s.cfg.Store.DB().QueryRowContext(ctx, `SELECT
-		(SELECT COALESCE(MAX(COALESCE(NULLIF(capture_phase_at,''),updated_at)), '') FROM capture_messages
-		 WHERE agent_id=? AND project_id=? AND (capture_phase='saved' OR status='succeeded')),
-		(SELECT COALESCE(MAX(receipt_updated_at), '') FROM capture_messages
-		 WHERE receipt_status='saved'
+	err := s.cfg.Store.Reader().QueryRowContext(ctx, `SELECT
+		(SELECT coalesce(max(coalesce(nullif(json_extract(meta_json,'$.capture_phase_at'),''),updated_at)),'') FROM messages
+		 WHERE agent_id=? AND project_id=? AND capture_phase='saved'),
+		(SELECT coalesce(max(coalesce(nullif(json_extract(meta_json,'$.receipt_updated_at'),''),updated_at)),'') FROM messages
+		 WHERE capture_phase='saved' AND entry_id<>''
 		   AND (agent_id=? OR (
 		     agent_id='' AND user_id<>'' AND (user_id=? OR (
 		       ?<>'' AND user_id=? AND NOT EXISTS (
-		         SELECT 1 FROM registered_agents other WHERE other.id<>? AND other.principal_id=?
+		         SELECT 1 FROM agents other WHERE other.id<>? AND other.principal_id=?
 		       )
 		     ))
 		   ))

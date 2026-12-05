@@ -6,7 +6,7 @@ import (
 )
 
 func TestRecordRecallQueryExpandedRequestHash(t *testing.T) {
-	store := newTestStore(t)
+	store := openTestUnified(t)
 	ctx := t.Context()
 	a := RecallHit{DatasetID: "scope", DocumentID: "a"}
 	b := RecallHit{DatasetID: "scope", DocumentID: "b"}
@@ -20,11 +20,11 @@ func TestRecordRecallQueryExpandedRequestHash(t *testing.T) {
 	}
 	hash := func() string {
 		t.Helper()
-		var hash, operationHash string
-		must(t, store.DB().QueryRow(`SELECT e.payload_hash,o.request_hash FROM recall_events e JOIN operations o
-			ON o.header_agent=e.agent_id AND o.header_event=e.event_id WHERE e.agent_id=? AND e.event_id=?`, in.AgentID, in.EventID).Scan(&hash, &operationHash))
-		if hash != operationHash || hash == "" {
-			t.Fatalf("event hash %q differs from operation hash %q", hash, operationHash)
+		var hash string
+		must(t, store.Reader().QueryRow(`SELECT json_extract(payload_json,'$.request_hash') FROM ops_records
+			WHERE kind='recall_event' AND subject_id=? AND ref_id=?`, in.AgentID, in.EventID).Scan(&hash))
+		if hash == "" {
+			t.Fatal("missing event request hash")
 		}
 		return hash
 	}

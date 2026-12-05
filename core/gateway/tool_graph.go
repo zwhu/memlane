@@ -181,20 +181,20 @@ func (s *Server) updateToolGraphSettings(w http.ResponseWriter, r *http.Request)
 func (s *Server) projectTraceSessionIDs(ctx context.Context, projectID, datasetID string) ([]string, error) {
 	rows, err := s.cfg.Store.DB().QueryContext(ctx, `
 		SELECT DISTINCT t.session_id FROM (
-			SELECT session_id FROM conversation WHERE record_kind='session' AND dataset_id=? AND session_id<>''
+			SELECT session_id FROM sessions WHERE status<>'deleted' AND dataset_id=? AND session_id<>''
 			UNION
-			SELECT session_id FROM capture_messages WHERE project_id=? AND kind='capture_trace' AND session_id<>''
+			SELECT session_id FROM messages WHERE project_id=? AND kind='capture_trace' AND session_id<>''
 			AND (delivery_purpose<>'archive_only' OR capture_phase='saved' AND COALESCE(entry_id,'')<>'')
 			AND archive_state<>'deleted'
 		) t WHERE NOT EXISTS (
-			SELECT 1 FROM capture_messages other WHERE other.session_id=t.session_id AND other.dataset_id<>?
+			SELECT 1 FROM messages other WHERE other.session_id=t.session_id AND other.dataset_id<>?
 			AND (other.receipt_status='saved' OR other.status='processing')
-		) AND NOT EXISTS (SELECT 1 FROM capture_messages deleted WHERE deleted.dataset_id=? AND deleted.session_id=t.session_id
+		) AND NOT EXISTS (SELECT 1 FROM messages deleted WHERE deleted.dataset_id=? AND deleted.session_id=t.session_id
 			AND deleted.archive_state='deleted')
 		AND NOT EXISTS (
-			SELECT 1 FROM capture_messages aux WHERE aux.dataset_id=? AND aux.session_id=t.session_id AND aux.archive_auxiliary_kind<>''
-			AND aux.archive_state='available' AND aux.delivery_purpose='archive_only' AND aux.archive_manual_requested_at='' AND NOT EXISTS (SELECT 1 FROM capture_messages normal
-				WHERE normal.dataset_id=aux.dataset_id AND normal.session_id=aux.session_id AND normal.archive_auxiliary_kind=''
+			SELECT 1 FROM messages aux WHERE aux.dataset_id=? AND aux.session_id=t.session_id AND aux.auxiliary_kind<>''
+			AND aux.archive_state='available' AND aux.delivery_purpose='archive_only' AND coalesce(json_extract(aux.meta_json,'$.manual_requested_at'),'')='' AND NOT EXISTS (SELECT 1 FROM messages normal
+				WHERE normal.dataset_id=aux.dataset_id AND normal.session_id=aux.session_id AND normal.auxiliary_kind=''
 				AND normal.archive_state='available'))
 		ORDER BY t.session_id`, datasetID, projectID, datasetID, datasetID, datasetID)
 	if err != nil {

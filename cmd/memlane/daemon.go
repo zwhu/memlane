@@ -108,72 +108,13 @@ func mountGatewayStack(ctx context.Context, cfg StackConfig) (_ *GatewayStack, e
 	if cfg.Native == nil {
 		return nil, errors.New("native engine configuration is required")
 	}
-	if cfg.Unified != nil {
-		return mountUnifiedGatewayStack(ctx, cfg)
+	if cfg.Unified == nil {
+		cfg.Unified = cfg.Store
 	}
-	gate := activeProfileGate{store: cfg.Store, discovery: cfg.DiscoveryOptions}
-	sharedExec, err := completion.NewExecutor(completion.ExecutorConfig{
-		MaxConcurrency: cfg.CompletionMaxConcurrency, TurnTimeout: cfg.CompletionTurnTimeout, Gate: gate,
-	})
-	if err != nil {
-		return nil, err
+	if cfg.Unified == nil {
+		return nil, errors.New("domain store is required")
 	}
-	nativeCfg := *cfg.Native
-	nativeCfg.Completer = bridgeCompleter{executor: sharedExec, discovery: cfg.DiscoveryOptions}
-	adapter, err := native.Open(ctx, nativeCfg)
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		if err != nil {
-			err = errors.Join(err, adapter.Close())
-		}
-	}()
-	mcpServer, err := mcp.NewServer(mcp.Config{Store: cfg.Store, Engine: adapter})
-	if err != nil {
-		return nil, err
-	}
-	if cfg.CompletionToken == "" {
-		var secret [32]byte
-		if _, err := rand.Read(secret[:]); err != nil {
-			return nil, err
-		}
-		cfg.CompletionToken = hex.EncodeToString(secret[:])
-	}
-	completions, err := completion.NewServer(completion.Config{
-		Token: cfg.CompletionToken, SharedExecutor: sharedExec,
-	})
-	if err != nil {
-		return nil, err
-	}
-	profileService, err := profiles.NewService(profiles.Config{Store: cfg.Store, Engine: adapter})
-	if err != nil {
-		return nil, err
-	}
-	server, err := gateway.NewServer(gateway.Config{
-		Store: cfg.Store, Engine: adapter, Models: adapter, Projector: adapter,
-		ManagementToken: cfg.ManagementToken, AgentTokens: cfg.AgentTokens, DaemonStatus: cfg.DaemonStatus,
-		GatewayURL: cfg.GatewayURL, DiscoverHostWorkspaces: cfg.DiscoverHostWorkspaces,
-		DiscoveryOptions:  cfg.DiscoveryOptions,
-		HookBinaryPath:    cfg.HookBinaryPath,
-		HookBinaryPathFn:  cfg.HookBinaryPathFn,
-		CompletionHandler: completions.Handler(), MCPHandler: mcpServer.Handler(), ProfilesHandler: profileService.Handler(),
-		InProcessBridge: true,
-		OutputLanguage:  cfg.OutputLanguage, BridgeEndpoint: cfg.BridgeEndpoint, BridgeTokenFile: cfg.BridgeTokenFile,
-		ProbeRuntime: cfg.ProbeRuntime, InboxWorkers: cfg.InboxWorkers,
-		SessionExtractFallback:  cfg.SessionExtractFallback,
-		SessionExtractBatchSize: cfg.SessionExtractBatchSize,
-		DatasetExtractCooldown:  cfg.DatasetExtractCooldown,
-		ConflictReviewInterval:  cfg.ConflictReviewInterval,
-		ConflictReviewIdleDelay: cfg.ConflictReviewIdleDelay,
-	})
-	if err != nil {
-		return nil, errors.Join(err, profileService.Close(context.Background()))
-	}
-	mcpServer.SetRememberService(server.MCPRememberService())
-	mcpServer.SetRegistryLocker(server.RegistryLocker())
-	mcpServer.SetUnassociatedWorkspaceObserver(server.ObserveUnassociatedWorkspace)
-	return &GatewayStack{Gateway: server, Profiles: profileService, EngineCloser: adapter}, nil
+	return mountUnifiedGatewayStack(ctx, cfg)
 }
 
 func runDaemon(ctx context.Context, args []string, stdout, stderr io.Writer) int {
@@ -275,7 +216,6 @@ func serveResolvedDaemon(ctx context.Context, cfg runtimeConfig, resolved resolv
 	if err := supervisor.StartOwner(ctx); err != nil {
 		return err
 	}
-	var store *domain.Store
 	var unified *domain.UnifiedStore
 	var stack *GatewayStack
 	shutdown := func() {
@@ -298,16 +238,13 @@ func serveResolvedDaemon(ctx context.Context, cfg runtimeConfig, resolved resolv
 		if stack != nil && stack.EngineCloser != nil {
 			err = errors.Join(err, stack.EngineCloser.Close())
 		}
-		if store != nil {
-			err = errors.Join(err, store.Close())
-		}
 		if unified != nil {
 			err = errors.Join(err, unified.Close())
 		}
 	}
 	// Cover failures before the gateway and its dependencies have been assembled.
 	defer func() {
-		if store == nil && unified == nil {
+		if unified == nil {
 			shutdown()
 		}
 	}()
@@ -387,51 +324,33 @@ func serveResolvedDaemon(ctx context.Context, cfg runtimeConfig, resolved resolv
 	if err != nil {
 		return err
 	}
-	if useUnified {
-		unified, err = domain.OpenUnifiedStore(resolved.GovernanceDBPath)
-		stackCfg.Unified = unified
-	} else {
-		store, err = domain.OpenStore(resolved.GovernanceDBPath)
+	if !useUnified {
+		if _, err := os.Lstat(resolved.NativeDBPath); err == nil {
+			return fmt.Errorf("legacy native database requires memlane setup migrate-v30 before startup: %w", domain.ErrConflict)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 	}
+	unified, err = domain.OpenUnifiedStore(resolved.GovernanceDBPath)
 	if err != nil {
 		return err
 	}
 	defer shutdown()
-	stackCfg.Store = store
+	stackCfg.Unified = unified
 	stack, err = mountGatewayStack(ctx, stackCfg)
 	if err != nil {
 		return err
 	}
-
-	// P1 #7: gate InboxWorker consumption until the target engine is verified
-	// ready and startup preparation completes so new captures stay pending.
-	if unified != nil {
-		if err := unified.RecoverGatewayWork(ctx); err != nil {
-			return err
-		}
-		if err := stack.Gateway.ApplyActiveGeneration(ctx); err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			stack.Gateway.RecordStartupGenerationFailure(ctx, err)
-		}
-		address, err := loopbackAddress(cfg.GatewayURL)
-		if err != nil {
-			return err
-		}
-		if _, err := stack.Gateway.StartLoopback(address); err != nil {
-			return err
-		}
-		if err := supervisor.StartServicesAsync(ctx, nil, nil); err != nil {
-			return err
-		}
-		if _, err := fmt.Fprintf(stdout, "Memlane gateway listening on %s\n", address); err != nil {
-			return err
-		}
-		return stack.Gateway.WaitLoopback(ctx)
+	if err := unified.RecoverGatewayWork(ctx); err != nil {
+		return err
 	}
-	stack.Gateway.SetManagedEngineGate(false)
-
+	if err := stack.Gateway.ApplyActiveGeneration(ctx); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		stack.Gateway.RecordStartupGenerationFailure(ctx, err)
+	}
+	nativeStartupSettled.Store(true)
 	address, err := loopbackAddress(cfg.GatewayURL)
 	if err != nil {
 		return err
@@ -439,35 +358,7 @@ func serveResolvedDaemon(ctx context.Context, cfg runtimeConfig, resolved resolv
 	if _, err := stack.Gateway.StartLoopback(address); err != nil {
 		return err
 	}
-	startupCtx, cancel := context.WithCancel(ctx)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		runNativeStartup(startupCtx, stack.Gateway, &nativeStartupSettled, time.Second)
-		if nativeStartupSettled.Load() {
-			lock := stack.Gateway.RegistryLocker()
-			lock.Lock()
-			defer lock.Unlock()
-			registered, err := store.ListAgents(startupCtx, true)
-			if err != nil {
-				log.Printf("list agents for managed integration sync: %v", err)
-				return
-			}
-			bound := make([]hooks.BoundAgent, 0, len(registered))
-			for _, a := range registered {
-				bound = append(bound, hooks.BoundAgent{ID: a.ID, Kind: a.Kind, ProfileDir: a.HostProfile,
-					KeyFile: a.KeyFile, Inactive: a.Archived || a.RetiredAt != ""})
-			}
-			if err := hooks.SyncManagedIntegrations(cfg.StoreRoot, cfg.GatewayURL, stackCfg.HookBinaryPath, stackCfg.DiscoveryOptions, bound); err != nil {
-				log.Printf("sync managed integrations: %v", err)
-			}
-		}
-	}()
-	defer func() {
-		cancel()
-		<-done
-	}()
-	if err := supervisor.StartServicesAsync(startupCtx, nil, nil); err != nil {
+	if err := supervisor.StartServicesAsync(ctx, nil, nil); err != nil {
 		return err
 	}
 	if _, err := fmt.Fprintf(stdout, "Memlane gateway listening on %s\n", address); err != nil {
@@ -819,7 +710,11 @@ func mountUnifiedGatewayStack(ctx context.Context, cfg StackConfig) (_ *GatewayS
 		OutputLanguage: cfg.OutputLanguage, InboxWorkers: cfg.InboxWorkers, InProcessBridge: true,
 		BridgeEndpoint: cfg.BridgeEndpoint, BridgeTokenFile: cfg.BridgeTokenFile, DiscoveryOptions: cfg.DiscoveryOptions,
 		GatewayURL: cfg.GatewayURL, ProbeRuntime: cfg.ProbeRuntime, MCPHandler: mcpServer.Handler(),
-		CompletionHandler: completions.Handler(), ProfilesHandler: profileService.Handler()})
+		DiscoverHostWorkspaces: cfg.DiscoverHostWorkspaces, HookBinaryPath: cfg.HookBinaryPath, HookBinaryPathFn: cfg.HookBinaryPathFn,
+		SessionExtractFallback: cfg.SessionExtractFallback, SessionExtractBatchSize: cfg.SessionExtractBatchSize,
+		DatasetExtractCooldown: cfg.DatasetExtractCooldown, ConflictReviewInterval: cfg.ConflictReviewInterval,
+		ConflictReviewIdleDelay: cfg.ConflictReviewIdleDelay,
+		CompletionHandler:       completions.Handler(), ProfilesHandler: profileService.Handler()})
 	if err != nil {
 		return nil, errors.Join(err, profileService.Close(context.Background()))
 	}

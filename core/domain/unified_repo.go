@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 )
@@ -51,25 +52,42 @@ func affectedOne(result sql.Result, err error) error {
 	return nil
 }
 
-func advanceUnifiedRevision(ctx context.Context, tx *sql.Tx, expected int, now string) error {
+func advanceUnifiedRevision(ctx context.Context, tx *sql.Tx, now string, revision ...int) error {
+	if len(revision) > 1 {
+		return ErrInvalidArgument
+	}
 	if err := execSQL(ctx, tx, `INSERT INTO ops_records(id,kind,scope_id,ref_id,status,payload_json,created_at,updated_at)
 		VALUES('config:defaults','app_config','global','global_defaults','active','{"registry_revision":0}',?,?) ON CONFLICT DO NOTHING`, now, now); err != nil {
 		return err
 	}
-	return affectedOne(tx.ExecContext(ctx, `UPDATE ops_records SET payload_json=json_set(payload_json,'$.registry_revision',?+1),updated_at=?
-		WHERE `+unifiedDefaults+` AND coalesce(json_extract(payload_json,'$.registry_revision'),0)=?`, expected, now, expected))
+	var expected *int
+	if len(revision) == 1 {
+		expected = &revision[0]
+	}
+	return affectedOne(tx.ExecContext(ctx, `UPDATE ops_records SET payload_json=json_set(payload_json,'$.registry_revision',
+		coalesce(json_extract(payload_json,'$.registry_revision'),0)+1),updated_at=?
+		WHERE `+unifiedDefaults+` AND (? IS NULL OR coalesce(json_extract(payload_json,'$.registry_revision'),0)=?)`, now, expected, expected))
 }
 
 func (s *UnifiedStore) GetProject(ctx context.Context, id string) (Project, error) {
-	var p Project
-	var aliases string
-	err := s.Reader().QueryRowContext(ctx, `SELECT id,dataset_id,name,dataset_name,code_dataset_id,aliases_json,status,
+	return getUnifiedProject(ctx, s.Reader(), id)
+}
+
+func getUnifiedProject(ctx context.Context, db sqlReader, id string) (Project, error) {
+	return scanUnifiedProject(db.QueryRowContext(ctx, `SELECT `+unifiedProjectColumns+`
+		FROM projects WHERE id=? AND kind='project' AND status<>'unbound'`, id))
+}
+
+const unifiedProjectColumns = `id,dataset_id,name,dataset_name,code_dataset_id,aliases_json,status,
 		auto_capture,auto_capture_version,auto_capture_updated_at,auto_capture_reason,auto_capture_actor,tool_graph_json,
 		coalesce(json_extract(config_json,'$.code_enabled'),0),coalesce(json_extract(config_json,'$.code_configured'),0),
 		coalesce(json_extract(config_json,'$.source'),''),coalesce(json_extract(config_json,'$.desired_revision'),0),
 		coalesce(json_extract(config_json,'$.operation_id'),''),coalesce(json_extract(config_json,'$.import_acl'),0),
-		coalesce(json_extract(config_json,'$.applied'),'{}'),coalesce(json_extract(config_json,'$.extra'),'{}')
-		FROM projects WHERE id=? AND kind='project' AND status<>'unbound'`, id).Scan(&p.ID, &p.DatasetID, &p.Name, &p.DatasetName, &p.CodeDatasetID, &aliases, &p.Status,
+		coalesce(json_extract(config_json,'$.applied'),'{}'),coalesce(json_extract(config_json,'$.extra'),'{}')`
+
+func scanUnifiedProject(row scanner) (p Project, err error) {
+	var aliases string
+	err = row.Scan(&p.ID, &p.DatasetID, &p.Name, &p.DatasetName, &p.CodeDatasetID, &aliases, &p.Status,
 		&p.AutoCapture, &p.AutoCaptureVersion, &p.AutoCaptureUpdatedAt, &p.AutoCaptureReason, &p.AutoCaptureActor, &p.ToolGraphJSON,
 		&p.CodeEnabled, &p.CodeConfigured, &p.Source, &p.DesiredRevision, &p.OperationID, &p.ImportACL, &p.AppliedJSON, &p.ExtraJSON)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -82,36 +100,50 @@ func (s *UnifiedStore) GetProject(ctx context.Context, id string) (Project, erro
 }
 
 // UpsertProject creates, updates or reattaches a project under a registry revision.
-func (s *UnifiedStore) UpsertProject(ctx context.Context, p Project, revision int) error {
+func (s *UnifiedStore) UpsertProject(ctx context.Context, p Project, revision ...int) error {
+	return s.WriteTx(ctx, func(tx *sql.Tx) error {
+		return upsertUnifiedProject(ctx, tx, p, revision...)
+	})
+}
+
+func upsertUnifiedProject(ctx context.Context, tx *sql.Tx, p Project, revision ...int) error {
 	if err := requireIDs(p.ID, p.DatasetID, p.Name); err != nil {
 		return err
 	}
-	if p.Aliases == nil {
-		p.Aliases = []string{}
+	paths := make([]string, 0, len(p.Aliases))
+	for _, alias := range p.Aliases {
+		if !filepath.IsAbs(alias) || strings.ContainsRune(alias, 0) {
+			return ErrInvalidArgument
+		}
+		paths = append(paths, filepath.Clean(alias))
 	}
-	aliases, err := json.Marshal(p.Aliases)
+	aliases, err := json.Marshal(paths)
 	if err != nil {
 		return err
 	}
-	return s.WriteTx(ctx, func(tx *sql.Tx) error {
-		now := NowUTCMicro()
-		if err := advanceUnifiedRevision(ctx, tx, revision, now); err != nil {
+	now := NowUTCMicro()
+	var activeDataset string
+	err = tx.QueryRowContext(ctx, `SELECT dataset_id FROM projects WHERE id=? AND status<>'unbound'`, p.ID).Scan(&activeDataset)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	rebind := activeDataset != "" && activeDataset != p.DatasetID
+	if len(revision) > 0 || rebind {
+		if err := advanceUnifiedRevision(ctx, tx, now, revision...); err != nil {
 			return err
 		}
-		var activeDataset string
-		err := tx.QueryRowContext(ctx, `SELECT dataset_id FROM projects WHERE id=? AND status<>'unbound'`, p.ID).Scan(&activeDataset)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	}
+	if rebind {
+		if err := unbindUnifiedProject(ctx, tx, p.ID, activeDataset, now); err != nil {
 			return err
 		}
-		if activeDataset != p.DatasetID && activeDataset != "" {
-			return ErrConflict
+	}
+	if activeDataset == "" {
+		if err := execSQL(ctx, tx, `DELETE FROM acl_overrides WHERE target_kind='project' AND target_id=?`, p.ID); err != nil {
+			return err
 		}
-		if activeDataset == "" {
-			if err := execSQL(ctx, tx, `DELETE FROM acl_overrides WHERE target_kind='project' AND target_id=?`, p.ID); err != nil {
-				return err
-			}
-		}
-		return affectedOne(tx.ExecContext(ctx, `INSERT INTO projects(dataset_id,id,kind,name,dataset_name,code_dataset_id,
+	}
+	return affectedOne(tx.ExecContext(ctx, `INSERT INTO projects(dataset_id,id,kind,name,dataset_name,code_dataset_id,
 			aliases_json,is_protected,auto_capture,auto_capture_version,auto_capture_updated_at,auto_capture_reason,auto_capture_actor,
 			tool_graph_json,config_json,created_at,updated_at)
 			VALUES(?,?,'project',?,?,?,?,?,?,?,?,?,?,?,json_object('code_enabled',?,'code_configured',?,'source',?,
@@ -125,11 +157,10 @@ func (s *UnifiedStore) UpsertProject(ctx context.Context, p Project, revision in
 			config_json=json_patch(projects.config_json,excluded.config_json),
 			status=CASE WHEN projects.status='unbound' THEN 'active' ELSE projects.status END,deleted_at='',updated_at=excluded.updated_at
 			WHERE projects.id=excluded.id AND projects.kind='project' AND projects.status IN ('active','unbound')`,
-			p.DatasetID, p.ID, p.Name, p.DatasetName, p.CodeDatasetID, string(aliases), isProtectedProject(p),
-			p.AutoCapture, p.AutoCaptureVersion, p.AutoCaptureUpdatedAt, p.AutoCaptureReason, p.AutoCaptureActor, defaultText(p.ToolGraphJSON, "{}"),
-			p.CodeEnabled, p.CodeConfigured, p.Source, p.DesiredRevision, p.OperationID, p.ImportACL,
-			defaultText(p.AppliedJSON, "{}"), defaultText(p.ExtraJSON, "{}"), now, now))
-	})
+		p.DatasetID, p.ID, p.Name, p.DatasetName, p.CodeDatasetID, string(aliases), isProtectedProject(p),
+		p.AutoCapture, p.AutoCaptureVersion, p.AutoCaptureUpdatedAt, p.AutoCaptureReason, p.AutoCaptureActor, defaultText(p.ToolGraphJSON, "{}"),
+		p.CodeEnabled, p.CodeConfigured, p.Source, p.DesiredRevision, p.OperationID, p.ImportACL,
+		defaultText(p.AppliedJSON, "{}"), defaultText(p.ExtraJSON, "{}"), now, now))
 }
 
 func (s *UnifiedStore) GetACLOverride(ctx context.Context, kind, id, agent string) (ACLOverride, error) {
@@ -143,7 +174,7 @@ func (s *UnifiedStore) GetACLOverride(ctx context.Context, kind, id, agent strin
 	return o, err
 }
 
-func (s *UnifiedStore) SetACLOverride(ctx context.Context, o ACLOverride, revision int) error {
+func (s *UnifiedStore) SetACLOverride(ctx context.Context, o ACLOverride, revision ...int) error {
 	if err := requireIDs(o.TargetID, o.AgentID); err != nil {
 		return err
 	}
@@ -163,7 +194,7 @@ func (s *UnifiedStore) SetACLOverride(ctx context.Context, o ACLOverride, revisi
 			return ErrNotFound
 		}
 		now := NowUTCMicro()
-		if err := advanceUnifiedRevision(ctx, tx, revision, now); err != nil {
+		if err := advanceUnifiedRevision(ctx, tx, now, revision...); err != nil {
 			return err
 		}
 		if o.Access == nil && o.Capture == nil && o.AutoProcess == nil {
@@ -176,33 +207,69 @@ func (s *UnifiedStore) SetACLOverride(ctx context.Context, o ACLOverride, revisi
 	})
 }
 
-func (s *UnifiedStore) DeleteProject(ctx context.Context, id, dataset string, revision int) error {
-	if err := requireIDs(id, dataset); err != nil {
+// DeleteProject unbinds the current dataset, or checks an explicit dataset and revision.
+func (s *UnifiedStore) DeleteProject(ctx context.Context, id string, guard ...any) error {
+	if err := requireIDs(id); err != nil {
 		return err
 	}
+	var dataset string
+	var revision []int
+	switch len(guard) {
+	case 0:
+	case 2:
+		var ok bool
+		dataset, ok = guard[0].(string)
+		expected, valid := guard[1].(int)
+		if !ok || !valid || requireIDs(dataset) != nil {
+			return ErrInvalidArgument
+		}
+		revision = []int{expected}
+	default:
+		return ErrInvalidArgument
+	}
 	return s.WriteTx(ctx, func(tx *sql.Tx) error {
+		if dataset == "" {
+			p, err := getUnifiedProject(ctx, tx, id)
+			if err != nil {
+				return err
+			}
+			if isProtectedProject(p) {
+				return ErrProjectProtected
+			}
+			dataset = p.DatasetID
+		}
 		now := NowUTCMicro()
-		if err := advanceUnifiedRevision(ctx, tx, revision, now); err != nil {
+		if err := advanceUnifiedRevision(ctx, tx, now, revision...); err != nil {
 			return err
 		}
-		if err := affectedOne(tx.ExecContext(ctx, `UPDATE projects SET status='unbound',deleted_at=?,updated_at=?
+		if err := unbindUnifiedProject(ctx, tx, id, dataset, now); err != nil {
+			return err
+		}
+		return execSQL(ctx, tx, `DELETE FROM acl_overrides WHERE target_kind='project' AND target_id=?`, id)
+	})
+}
+
+func unbindUnifiedProject(ctx context.Context, tx *sql.Tx, id, dataset, now string) error {
+	if err := affectedOne(tx.ExecContext(ctx, `UPDATE projects SET status='unbound',deleted_at=?,updated_at=?
 			WHERE id=? AND dataset_id=? AND status='active' AND kind='project' AND is_protected=0`, now, now, id, dataset)); err != nil {
-			return err
-		}
-		if err := execSQL(ctx, tx, `DELETE FROM acl_overrides WHERE target_kind='project' AND target_id=?`, id); err != nil {
-			return err
-		}
-		if err := execSQL(ctx, tx, `INSERT INTO ops_records(id,kind,scope_id,subject_id,ref_id,status,payload_json,created_at,updated_at)
+		return err
+	}
+	if err := execSQL(ctx, tx, `UPDATE messages SET capture_phase='cancelled_project_removed',
+			extract_phase='cancelled_project_removed',updated_at=? WHERE dataset_id=? AND project_id=?
+			AND capture_phase IN ('pending','failed') AND extract_result_unknown=0
+			AND extract_phase NOT IN ('claimed','dispatched','engine_waiting','engine_started')`, now, dataset, id); err != nil {
+		return err
+	}
+	if err := execSQL(ctx, tx, `INSERT INTO ops_records(id,kind,scope_id,subject_id,ref_id,status,payload_json,created_at,updated_at)
 			SELECT 'unbound:owner:'||json_array(dataset_id,session_id,agent_id,user_id),'removed_owner',dataset_id,session_id,
 			json_array(agent_id,user_id),'archived',json_object('project_id',?,'agent_id',agent_id,'user_id',user_id,'removed_at',?),?,?
 			FROM (SELECT session_id,agent_id,user_id,dataset_id FROM sessions WHERE dataset_id=?
 			UNION SELECT session_id,agent_id,user_id,dataset_id FROM messages WHERE dataset_id=?)
 			WHERE session_id<>'' ON CONFLICT(kind,scope_id,subject_id,ref_id) WHERE ref_id<>''
 			DO UPDATE SET payload_json=excluded.payload_json,updated_at=excluded.updated_at`, id, now, now, now, dataset, dataset); err != nil {
-			return err
-		}
-		return removeUnifiedBindings(ctx, tx, id, dataset, now)
-	})
+		return err
+	}
+	return removeUnifiedBindings(ctx, tx, id, dataset, now)
 }
 
 func removeUnifiedBindings(ctx context.Context, tx *sql.Tx, id, dataset, now string) error {
@@ -325,27 +392,14 @@ func authorizeUnifiedCommit(ctx context.Context, tx *sql.Tx, l UnifiedCommitLeas
 	if err := requireIDs(l.ProjectID, l.DatasetID, l.AgentID, l.AttemptID, l.BatchID); err != nil {
 		return err
 	}
-	var allowed bool
-	var revision, version int
-	err := tx.QueryRowContext(ctx, `SELECT
-		coalesce(o.access,CASE WHEN a.default_access<>'none' THEN json_extract(d.payload_json,'$.access') END,'none')='maintain'
-		AND (NOT ? OR coalesce(o.auto_process,json_extract(d.payload_json,'$.auto_process'),0)=1),
-		coalesce(json_extract(d.payload_json,'$.registry_revision'),0),p.auto_capture_version
-		FROM projects p JOIN agents a ON a.id=? AND a.archived=0 AND a.retired_at=''
-		LEFT JOIN acl_overrides o ON o.target_kind='project' AND o.target_id=p.id AND o.agent_id=a.id
-		LEFT JOIN (SELECT payload_json FROM ops_records WHERE `+unifiedDefaults+`) d ON true
-		WHERE p.dataset_id=? AND p.id=? AND p.kind='project' AND p.is_protected=0 AND p.status='active'`, l.Automatic, l.AgentID, l.DatasetID, l.ProjectID).
-		Scan(&allowed, &revision, &version)
-	if errors.Is(err, sql.ErrNoRows) {
-		return ErrForbidden
-	}
+	acl, revision, err := unifiedGatewayAccess(ctx, tx, l.ProjectID, l.DatasetID, l.AgentID)
 	if err != nil {
 		return err
 	}
-	if !allowed {
+	if acl.Access != AccessMaintain || l.Automatic && !acl.CanAutoProcess {
 		return ErrForbidden
 	}
-	if revision != l.RegistryRevision || version != l.AutoCaptureVersion {
+	if revision != l.RegistryRevision || acl.AutoCaptureVersion != l.AutoCaptureVersion {
 		return ErrConflict
 	}
 	return nil
@@ -422,7 +476,10 @@ type UnifiedPageCursor struct {
 
 type UnifiedMemoryPageRow struct {
 	UnifiedPageCursor
-	Kind, Title, LifecycleState string
+	Kind, Title, LifecycleState                 string
+	DocName, DocLabel, Category, CommonCategory string
+	ContentHash, SessionID, AgentID, AgentKind  string
+	CreatedAt, UpdatedAt, LessonType, StateKey  string
 }
 
 func (s *UnifiedStore) ListMemoryPage(ctx context.Context, view, dataset string, after *UnifiedPageCursor, limit int) ([]UnifiedMemoryPageRow, error) {
@@ -438,7 +495,9 @@ func (s *UnifiedStore) ListMemoryPage(ctx context.Context, view, dataset string,
 	var out []UnifiedMemoryPageRow
 	for rows.Next() {
 		var r UnifiedMemoryPageRow
-		if err := rows.Scan(&r.DatasetID, &r.ID, &r.Kind, &r.Title, &r.LifecycleState, &r.EffectiveDate, &r.SortKey, &r.RecallTotal); err != nil {
+		if err := rows.Scan(&r.DatasetID, &r.ID, &r.Kind, &r.Title, &r.LifecycleState, &r.EffectiveDate, &r.SortKey, &r.RecallTotal,
+			&r.DocName, &r.DocLabel, &r.Category, &r.CommonCategory, &r.ContentHash, &r.SessionID, &r.AgentID, &r.AgentKind, &r.CreatedAt,
+			&r.UpdatedAt, &r.LessonType, &r.StateKey); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -497,7 +556,11 @@ func unifiedMemoryPageSQL(view, dataset string, after *UnifiedPageCursor, limit 
 		predicate += " AND " + seek
 		args = append(args, keys...)
 	}
-	return "SELECT dataset_id,id,kind,title,lifecycle_state,effective_date,sort_ts_desc_key,recall_total FROM memories WHERE " + predicate + " ORDER BY " + order + " LIMIT ?", append(args, limit), nil
+	return `SELECT dataset_id,id,kind,title,lifecycle_state,effective_date,sort_ts_desc_key,recall_total,
+		coalesce(json_extract(meta_json,'$.doc_name'),''),coalesce(json_extract(meta_json,'$.doc_label'),''),
+		category,coalesce(json_extract(meta_json,'$.common_category'),''),content_hash,session_id,agent_id,
+		coalesce((SELECT kind FROM agents WHERE id=memories.agent_id),''),
+		created_at,updated_at,lesson_type,state_key FROM memories WHERE ` + predicate + " ORDER BY " + order + " LIMIT ?", append(args, limit), nil
 }
 
 type UnifiedSessionPageRow struct {
@@ -639,17 +702,7 @@ func (s *UnifiedStore) recordUnifiedRecall(ctx context.Context, in RecallEventIn
 			}
 		}
 		if countQuery {
-			if err := execSQL(ctx, tx, `INSERT INTO ops_records(id,kind,scope_id,subject_id,ref_id,status,payload_json,created_at,updated_at)
-				VALUES('recall:stat:'||?,'recall_stat','global','channel',?,'active',
-					json_object('total_queries',1,'hit_queries',?>0,'empty_queries',?=0,'total_hits',?,'last_query_at',?),?,?)
-				ON CONFLICT(kind,scope_id,subject_id,ref_id) WHERE ref_id<>'' DO UPDATE SET
-					payload_json=json_set(ops_records.payload_json,
-					'$.total_queries',coalesce(json_extract(ops_records.payload_json,'$.total_queries'),0)+1,
-					'$.hit_queries',coalesce(json_extract(ops_records.payload_json,'$.hit_queries'),0)+(? > 0),
-					'$.empty_queries',coalesce(json_extract(ops_records.payload_json,'$.empty_queries'),0)+(? = 0),
-					'$.total_hits',coalesce(json_extract(ops_records.payload_json,'$.total_hits'),0)+?,
-					'$.last_query_at',max(coalesce(json_extract(ops_records.payload_json,'$.last_query_at'),''),?)),updated_at=?`,
-				in.Channel, in.Channel, len(hits), len(hits), len(hits), now, now, now, len(hits), len(hits), len(hits), now, now); err != nil {
+			if err := recordUnifiedRecallStat(ctx, tx, in.Channel, len(hits), now); err != nil {
 				return err
 			}
 		}
@@ -862,4 +915,18 @@ func (s *UnifiedStore) CheckHotQueryPlans(ctx context.Context, dataset, parent s
 		}
 	}
 	return explain("idx_memories_recent_all", unifiedHeatmapSQL, "2025-12-05", "2026-12-05")
+}
+
+func recordUnifiedRecallStat(ctx context.Context, tx *sql.Tx, channel string, hits int, now string) error {
+	return execSQL(ctx, tx, `INSERT INTO ops_records(id,kind,scope_id,subject_id,ref_id,status,payload_json,created_at,updated_at)
+				VALUES('recall:stat:'||?,'recall_stat','global','channel',?,'active',
+					json_object('total_queries',1,'hit_queries',?>0,'empty_queries',?=0,'total_hits',?,'last_query_at',?),?,?)
+				ON CONFLICT(kind,scope_id,subject_id,ref_id) WHERE ref_id<>'' DO UPDATE SET
+					payload_json=json_set(ops_records.payload_json,
+					'$.total_queries',coalesce(json_extract(ops_records.payload_json,'$.total_queries'),0)+1,
+					'$.hit_queries',coalesce(json_extract(ops_records.payload_json,'$.hit_queries'),0)+(? > 0),
+					'$.empty_queries',coalesce(json_extract(ops_records.payload_json,'$.empty_queries'),0)+(? = 0),
+					'$.total_hits',coalesce(json_extract(ops_records.payload_json,'$.total_hits'),0)+?,
+					'$.last_query_at',max(coalesce(json_extract(ops_records.payload_json,'$.last_query_at'),''),?)),updated_at=?`,
+		channel, channel, hits, hits, hits, now, now, now, hits, hits, hits, now, now)
 }

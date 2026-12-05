@@ -6,7 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
+
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/zwhu/memlane/core/domain"
+	"github.com/zwhu/memlane/core/domain/legacymigrate"
 	"github.com/zwhu/memlane/core/engine"
 	"github.com/zwhu/memlane/core/gateway/mcp"
 	"github.com/zwhu/memlane/kit/agents"
@@ -1159,69 +1160,56 @@ func TestOverviewSnapshotParityAndLatency(t *testing.T) {
 
 func overviewTableCounts(t *testing.T, store *domain.Store) [3]int {
 	t.Helper()
-	return [3]int{countRows(t, store, "capture_messages"), countRows(t, store, "recall_events"), countRows(t, store, "recall_query_stats")}
+	var out [3]int
+	must(t, store.Reader().QueryRow(`SELECT (SELECT count(*) FROM messages),
+	  (SELECT count(*) FROM ops_records WHERE kind='recall_event'),(SELECT count(*) FROM ops_records WHERE kind='recall_stat')`).
+		Scan(&out[0], &out[1], &out[2]))
+	return out
 }
 
-func TestOverviewImportedDailyShadow(t *testing.T) {
-	daily := filepath.Join("..", "..", ".local", "daily")
-	if info, err := os.Stat(daily); errors.Is(err, os.ErrNotExist) {
-		t.Skip("legacy daily store is absent")
-	} else if err != nil || !info.IsDir() {
-		t.Fatalf("cannot inspect daily store directory: %v", err)
-	}
-	temp := t.TempDir()
-	shadow := filepath.Join(temp, "legacy")
-	must(t, os.Mkdir(shadow, 0o700))
-	names := strings.Fields("project-registry.json generation.json generation-handoff-runtime.json user-profiles.json " +
-		"tool-graph-control-jobs.json tool-graph-service-jobs.json tool-graph-trace-watermarks.json")
-	for _, db := range strings.Fields("registry-sessions.sqlite3 lesson-provenance.sqlite3 knowledge-recall.sqlite3 " +
-		"capture-receipts.sqlite3 session-drift.sqlite3") {
-		names = append(names, db, db+"-wal", db+"-shm")
-	}
-	for _, name := range names {
-		copyDailyFile(t, filepath.Join(daily, name), filepath.Join(shadow, name))
-	}
-	path := filepath.Join(temp, "shadow.sqlite3")
-	report, err := domain.ImportLegacyDailyStore(shadow, path)
+func TestOverviewMigratedV30Snapshot(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	t.Cleanup(func() {
+		entries, _ := os.ReadDir(filepath.Join(root, "backups"))
+		for _, entry := range entries {
+			if entry.IsDir() {
+				must(t, os.Chmod(filepath.Join(root, "backups", entry.Name()), 0o700))
+			}
+		}
+	})
+	path := filepath.Join(root, "memlane.sqlite3")
+	v29, err := legacymigrate.OpenV29ForTest(path)
 	must(t, err)
-	if !report.InvariantsVerified {
-		t.Fatal("shadow migration did not verify its invariants")
+	_, err = v29.ExecContext(ctx, `INSERT INTO registry(record_kind,id,name,dataset_id) VALUES('project','p','Project','ds')`)
+	must(t, err)
+	must(t, v29.Close())
+
+	native, err := domain.OpenPrivateSQLite(filepath.Join(root, "memory.sqlite3"))
+	must(t, err)
+	for _, name := range []string{"schema.sql", "session_work.sql"} {
+		ddl, err := os.ReadFile(filepath.Join("..", "engine", "native", name))
+		must(t, err)
+		_, err = native.ExecContext(ctx, string(ddl))
+		must(t, err)
 	}
+	_, err = native.ExecContext(ctx, `PRAGMA user_version=8`)
+	must(t, err)
+	must(t, native.Close())
+
+	_, err = domain.MigrateV30(ctx, root)
+	must(t, err)
 	store, err := domain.OpenStore(path)
 	must(t, err)
 	t.Cleanup(func() { must(t, store.Close()) })
 	s, err := NewServer(Config{Store: store, Engine: newFakeEngine(), ManagementToken: testManagement})
 	must(t, err)
 	before := overviewTableCounts(t, store)
-	projects, err := store.ListProjects(context.Background())
+	projects, err := store.ListProjects(ctx)
 	must(t, err)
 	out := decodeResponse[overviewSnapshot](t, manage(t, s, "GET", "/api/overview/bootstrap?recent_limit=5", "", 200))
-	if len(out.Projects) != len(projects) || overviewTableCounts(t, store) != before {
-		t.Fatal("shadow overview differs from the imported registry")
-	}
-}
-
-func copyDailyFile(t *testing.T, source, dest string) {
-	t.Helper()
-	info, err := os.Lstat(source)
-	if errors.Is(err, os.ErrNotExist) {
-		return
-	}
-	must(t, err)
-	if !info.Mode().IsRegular() {
-		t.Fatalf("daily source %s is not a regular file", filepath.Base(source))
-	}
-	in, err := os.Open(source)
-	must(t, err)
-	out, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		must(t, errors.Join(err, in.Close()))
-	}
-	n, copyErr := io.Copy(out, in)
-	after, statErr := in.Stat()
-	must(t, errors.Join(copyErr, statErr, in.Close(), out.Close()))
-	if n != info.Size() || !os.SameFile(info, after) || !info.ModTime().Equal(after.ModTime()) {
-		t.Fatalf("daily source %s changed during read-only copy", filepath.Base(source))
+	if len(projects) != 1 || len(out.Projects) != 1 || out.Projects[0].ProjectID != projects[0].ID || overviewTableCounts(t, store) != before {
+		t.Fatal("overview differs from the migrated registry or modified the store")
 	}
 }
 

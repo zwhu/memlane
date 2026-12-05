@@ -1543,6 +1543,18 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 		writeEngineError(w, err)
 		return
 	}
+	// Access and dataset bindings can change while the engine is searching.
+	currentScopes, _, _, _, err := s.recallScopes(ctx, req, agent)
+	if err != nil && !errors.Is(err, domain.ErrForbidden) && !errors.Is(err, domain.ErrNotFound) {
+		writeDomainError(w, err)
+		return
+	}
+	for _, scope := range authScopes {
+		if !slices.Contains(currentScopes, scope) {
+			writeError(w, 403, "dataset_read_denied", "dataset read access required")
+			return
+		}
+	}
 	hits := out.Hits
 	graphContext, degraded := out.GraphContext, out.DegradedToChunks
 	contextText := formatRecallContext(hits, graphContext, recallFormatOptions{

@@ -2767,39 +2767,6 @@ func (w *InboxWorker) PruneSucceededPayloads(ctx context.Context, retention time
 }
 
 func (w *InboxWorker) Summary(ctx context.Context, projectID string) (InboxSummary, error) {
-	if store := w.cfg.Unified; store != nil {
-		counts, err := store.ReadInboxWorkSnapshot(ctx, projectID)
-		if err != nil {
-			return InboxSummary{}, err
-		}
-		failures, err := store.ReadInboxFailures(ctx, projectID)
-		if err != nil {
-			return InboxSummary{}, err
-		}
-		out := InboxSummary{
-			Pending: counts.Pending, Processing: counts.Processing, Succeeded: counts.Succeeded, Failed: counts.Failed,
-			ExtractionUnconfirmed: counts.Unconfirmed, ExtractionChecked: counts.Checked, ExtractionCheckedArchived: counts.CheckedArchived,
-			RecentFailures: inboxFailureViews(failures),
-			Work: &InboxWorkCounts{CapturePending: counts.CapturePending, CaptureProcessing: counts.CaptureProcessing,
-				ExtractionPending: counts.ExtractionPending, ExtractionUnknown: counts.Unconfirmed, ExtractionBatches: counts.ExtractionBatches,
-				ExtractionRecords: counts.ExtractionRecords, ExtractionUnbatched: counts.ExtractionUnbatched},
-		}
-		w.mu.Lock()
-		run := w.run
-		w.mu.Unlock()
-		if run != nil {
-			select {
-			case <-run.done:
-			default:
-				out.Running = true
-			}
-		}
-		out.FilteredCount, err = store.CountCaptureFilterEvents(ctx, projectID)
-		if err == nil && out.FilteredCount > 0 {
-			out.RecentFiltered, err = store.ListCaptureFilterEvents(ctx, projectID, 10)
-		}
-		return out, err
-	}
 	out, err := w.summary(ctx, w.cfg.Store.DB(), projectID)
 	if err == nil && projectID != "" {
 		if out.ExtractionUnconfirmed > 0 {
@@ -2828,10 +2795,10 @@ func (w *InboxWorker) summary(ctx context.Context, db sqlRead, projectID string)
 	if err != nil {
 		return out, err
 	}
-	out.Pending = counts.Pending + counts.FlushPending
-	out.Processing = counts.Processing + counts.FlushProcessing
+	out.Pending = counts.Pending
+	out.Processing = counts.Processing
 	out.Succeeded = counts.Succeeded
-	out.Failed = counts.Failed + counts.FlushFailed
+	out.Failed = counts.Failed
 	out.ExtractionUnconfirmed = counts.Unconfirmed
 	out.ExtractionChecked = counts.Checked
 	out.ExtractionCheckedArchived = counts.CheckedArchived
@@ -2879,7 +2846,8 @@ func (w *InboxWorker) processUnifiedOnce(ctx context.Context) (bool, error) {
 	}
 	item := work[0]
 	scope := engine.Scope{DatasetID: item.DatasetID, UserID: item.EngineUserID}
-	if item.CapturePhase == "pending" {
+	delivered := item.CapturePhase == "pending"
+	if delivered {
 		var payload inboxPayload
 		if err := json.Unmarshal([]byte(item.PayloadJSON), &payload); err != nil {
 			return true, errors.Join(err, store.FailGatewayDelivery(ctx, item))
@@ -2902,13 +2870,35 @@ func (w *InboxWorker) processUnifiedOnce(ctx context.Context) (bool, error) {
 		if err != nil {
 			return false, err
 		}
-		if item.Kind == string(engine.IngestKindDocument) {
-			return true, store.FinishGatewayDelivery(ctx, item, result.DocumentID, result.ContentHash)
+		if !result.OK {
+			return false, engine.ErrUnavailable
 		}
-		return true, nil
+		finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if err := store.FinishGatewayDelivery(finish, item, result.EntryID, result.DocumentID, result.ContentHash); err != nil {
+			return true, err
+		}
+		if w.cfg.SessionExtractFallback > 0 {
+			return true, nil
+		}
+		if item.Kind == string(engine.IngestKindDocument) {
+			work, err = store.GatewayExtractionForDelivery(ctx, item.RowID)
+		} else {
+			// Keep the zero-fallback fast path for a lone capture. Let the queue
+			// finish pending deliveries and give session batches their own turn.
+			work, err = store.NextGatewayWork(ctx)
+			if err == nil && (len(work) != 1 || work[0].RowID != item.RowID) {
+				return true, nil
+			}
+		}
+		if err != nil || len(work) == 0 {
+			return true, err
+		}
+		item = work[0]
 	}
+	scope = engine.Scope{DatasetID: item.DatasetID, UserID: item.EngineUserID}
 	if w.server.startupModelError() != "" {
-		return false, nil
+		return delivered, nil
 	}
 	attempt := uuid.NewString()
 	lease, err := store.ClaimGatewayExtraction(ctx, work, attempt)
@@ -2971,7 +2961,10 @@ func (w *InboxWorker) processUnifiedOnce(ctx context.Context) (bool, error) {
 	defer cancel()
 	phase, code := unifiedExtractionOutcome(ctx, result, err)
 	persistErr := store.SettleGatewayExtraction(finish, work, attempt, phase, code)
-	return true, errors.Join(err, persistErr)
+	if errors.Is(err, domain.ErrForbidden) {
+		return true, errors.Join(err, persistErr)
+	}
+	return true, persistErr
 }
 
 func unifiedExtractionOutcome(ctx context.Context, result engine.ExtractResult, err error) (phase, code string) {
@@ -2985,6 +2978,12 @@ func unifiedExtractionOutcome(ctx context.Context, result engine.ExtractResult, 
 	switch {
 	case ctx.Err() != nil || extractionTransportUnconfirmed(err) || errors.Is(err, context.Canceled):
 		return "unknown", "result_unconfirmed"
+	case code == "engine_internal_error" || errors.Is(err, engine.ErrInternal):
+		detail := strings.ToLower(err.Error())
+		if strings.Contains(detail, "fd_limit_exceeded") || strings.Contains(detail, "too many open files") {
+			return "failed_permanent", "fd_limit_exceeded"
+		}
+		return "failed_permanent", "engine_internal_error"
 	case code == "evidence_rejected":
 		return "failed_permanent", code
 	}

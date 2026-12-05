@@ -169,14 +169,10 @@ func recentKnowledge(ctx context.Context, db sqlRead, refs []datasetRef, limit i
 	if err != nil {
 		return nil, err
 	}
-	query := `WITH recent AS MATERIALIZED (
-		SELECT ref.value,d.dataset_id,d.doc_id,d.day_desc_key,d.sort_ts_desc_key FROM json_each(?) ref
-		JOIN catalog_docs d ON d.dataset_id=json_extract(ref.value,'$.id')
-		WHERE d.is_knowledge=1 AND json_extract(ref.value,'$.kind')<>'code'
-		ORDER BY d.day_desc_key,d.sort_ts_desc_key,d.dataset_id,d.doc_id LIMIT ?
-	) SELECT ` + docFields + "," + projectField +
-		` FROM recent ref JOIN catalog d USING(dataset_id,doc_id) WHERE ` + visibleDocument +
-		` ORDER BY ref.day_desc_key,ref.sort_ts_desc_key,ref.dataset_id,ref.doc_id`
+	query := "SELECT " + docFields + "," + projectField +
+		` FROM json_each(?) ref JOIN memories d ON d.dataset_id=json_extract(ref.value,'$.id')
+  WHERE json_extract(ref.value,'$.kind')<>'code' AND ` + visibleDocument + " AND " + knowledgeDocument +
+		" ORDER BY " + documentDay + ",d.sort_ts_desc_key,d.dataset_id,d.id LIMIT ?"
 	items, err := readRows(ctx, db, query, []any{string(raw), limit}, func(row rowScanner) (catalogItem, error) { return scanCatalog(row) })
 	if err != nil {
 		return nil, err
@@ -219,12 +215,13 @@ type overviewRecallStat struct {
 
 func (out *overviewSnapshot) loadRecall(ctx context.Context, db sqlRead, limit int) error {
 	var err error
-	out.RecallEvents, err = readRows(ctx, db, `SELECT e.agent_id,e.event_id,e.channel,e.received_at,COALESCE(a.name,''),COALESCE(a.kind,''),
-		(SELECT json_group_array(json_object('dataset_id',h.dataset_id,'document_id',h.document_id))
-		 FROM recall_hits h WHERE h.agent_id=e.agent_id AND h.event_id=e.event_id)
-		FROM recall_events e LEFT JOIN registered_agents a ON a.id=e.agent_id
-		WHERE EXISTS(SELECT 1 FROM recall_hits h WHERE h.agent_id=e.agent_id AND h.event_id=e.event_id)
-		ORDER BY e.received_at DESC,e.agent_id,e.event_id LIMIT ?`, []any{limit + 1},
+	out.RecallEvents, err = readRows(ctx, db, `SELECT e.subject_id,e.ref_id,
+		coalesce(json_extract(e.payload_json,'$.channel'),''),e.created_at,coalesce(a.name,''),coalesce(a.kind,''),
+		coalesce(json_extract(e.payload_json,'$.hits'),'[]')
+		FROM ops_records e LEFT JOIN agents a ON a.id=e.subject_id
+		WHERE e.kind='recall_event' AND json_array_length(e.payload_json,'$.hits')>0
+		ORDER BY e.created_at DESC,e.subject_id,e.ref_id LIMIT ?`,
+		[]any{limit + 1},
 		func(row rowScanner) (overviewRecall, error) {
 			var e overviewRecall
 			var hits string
@@ -242,23 +239,20 @@ func (out *overviewSnapshot) loadRecall(ctx context.Context, db sqlRead, limit i
 	if err := enrichRecallHits(ctx, db, out.RecallEvents); err != nil {
 		return err
 	}
-	err = db.QueryRowContext(ctx, `SELECT COALESCE(MIN(received_at),'') FROM recall_events`).Scan(&out.RecallStartedAt)
+	err = db.QueryRowContext(ctx, `SELECT COALESCE(MIN(created_at),'') FROM ops_records WHERE kind='recall_event'`).Scan(&out.RecallStartedAt)
 	if err != nil {
 		return err
 	}
-	out.RecallStats, err = readRows(ctx, db, `SELECT channel,total_queries,hit_queries,empty_queries,total_hits,COALESCE(last_query_at,'')
-		FROM recall_query_stats WHERE channel IS NOT NULL ORDER BY channel`, nil, func(row rowScanner) (overviewRecallStat, error) {
+	out.RecallStats, err = readRows(ctx, db, `SELECT ref_id,coalesce(json_extract(payload_json,'$.total_queries'),0),
+			coalesce(json_extract(payload_json,'$.hit_queries'),0),coalesce(json_extract(payload_json,'$.empty_queries'),0),
+			coalesce(json_extract(payload_json,'$.total_hits'),0),coalesce(json_extract(payload_json,'$.last_query_at'),'')
+			FROM ops_records WHERE kind='recall_stat' AND scope_id='global' AND subject_id='channel' ORDER BY ref_id`, nil, func(row rowScanner) (overviewRecallStat, error) {
 		var stat overviewRecallStat
 		err := row.Scan(&stat.Channel, &stat.TotalQueries, &stat.HitQueries, &stat.EmptyQueries, &stat.TotalHits, &stat.LastQueryAt)
 		return stat, err
 	})
 	return err
 }
-
-const recallQAWanted = `, wanted AS MATERIALIZED (
-	SELECT json_extract(value,'$[0]') AS identity, json_extract(value,'$[1]') AS entry_id
-	FROM json_each(?)
-)`
 
 func enrichRecallHits(ctx context.Context, db sqlRead, events []overviewRecall) error {
 	candidates := map[[2]string][]*overviewRecallHit{}
@@ -286,22 +280,12 @@ func enrichRecallHits(ctx context.Context, db sqlRead, events []overviewRecall) 
 	if err != nil {
 		return err
 	}
-	knowledge, err := readRows(ctx, db, `WITH RECURSIVE
-	document_datasets AS NOT MATERIALIZED (
-		SELECT dataset_id FROM catalog INDEXED BY idx_catalog_docs_knowledge_page
-		WHERE record_kind='document' AND visible=1
-	), dataset_keys(dataset_id) AS (
-		SELECT MIN(dataset_id) FROM document_datasets
-		UNION ALL
-		SELECT (SELECT MIN(d.dataset_id) FROM document_datasets d WHERE d.dataset_id>k.dataset_id)
-		FROM dataset_keys k WHERE k.dataset_id IS NOT NULL
-	), ds_identities AS MATERIALIZED (
-		SELECT dataset_id,memlane_catalog_identity(dataset_id) AS identity FROM dataset_keys WHERE dataset_id IS NOT NULL
-	)`+recallQAWanted+`
-	SELECT w.identity, w.entry_id FROM wanted w WHERE EXISTS (
-		SELECT 1 FROM ds_identities ds JOIN catalog_docs d ON d.dataset_id=ds.dataset_id
-		WHERE ds.identity=w.identity AND d.doc_id='rawqa:' || w.entry_id AND d.is_knowledge=1
-	)`, []any{string(encoded)}, func(row rowScanner) ([2]string, error) {
+	knowledge, err := readRows(ctx, db, `WITH wanted AS (
+		SELECT json_extract(value,'$[0]') identity,json_extract(value,'$[1]') entry_id FROM json_each(?)
+	)
+	SELECT w.identity,w.entry_id FROM wanted w JOIN memories m ON m.id='rawqa:'||w.entry_id
+	WHERE memlane_catalog_identity(m.dataset_id)=w.identity AND m.kind IN ('memory','direct')
+	AND m.lifecycle_state IN ('active','stale')`, []any{string(encoded)}, func(row rowScanner) ([2]string, error) {
 		var key [2]string
 		err := row.Scan(&key[0], &key[1])
 		return key, err
@@ -332,42 +316,17 @@ func enrichRecallHits(ctx context.Context, db sqlRead, events []overviewRecall) 
 		key                                              [2]string
 		sessionID, messageID, userID, agentID, archiveID string
 	}
-	targets, err := readRows(ctx, db, captureDatasetIdentities+recallQAWanted+`, qa AS MATERIALIZED (
-		SELECT ds.identity, m.entry_id, m.session_id, m.message_id, m.user_id, m.agent_id,
-			m.message_row_id, m.updated_at, m.archive_state, m.payload_json
-		FROM identities ds JOIN capture_messages m ON m.dataset_id=ds.dataset_id
-		JOIN wanted w ON w.identity=ds.identity AND w.entry_id=m.entry_id
-		WHERE m.kind='capture_qa' AND m.session_id<>'' AND m.archive_state IN ('available','')
-	), readable AS (
-		SELECT m.identity, m.entry_id, m.session_id, m.message_id, m.user_id, m.agent_id,
-			CAST(m.message_row_id AS TEXT) AS archive_id, 1 AS archived, 0 AS exact_user, 0 AS exact_agent,
-			m.updated_at, m.message_row_id
-		FROM qa m WHERE m.archive_state='available' AND NOT EXISTS (
-			SELECT 1 FROM capture_messages d
-			WHERE d.dataset_id IN (SELECT dataset_id FROM identities WHERE identity=m.identity)
-				AND d.session_id=m.session_id AND d.agent_id=m.agent_id AND d.user_id=m.user_id
-				AND d.archive_state='deleted'
-		)
-		UNION ALL
-		SELECT m.identity, m.entry_id, m.session_id,
-			COALESCE(CASE WHEN json_valid(m.payload_json) THEN COALESCE(
-				CASE WHEN json_type(m.payload_json,'$.content.qa_id')='text' THEN NULLIF(json_extract(m.payload_json,'$.content.qa_id'), '') END,
-				CASE WHEN json_type(m.payload_json,'$.qa_id')='text' THEN NULLIF(json_extract(m.payload_json,'$.qa_id'), '') END) END, m.entry_id),
-			c.user_id, COALESCE(NULLIF(m.agent_id,''), c.agent_id), '', 0,
-			(c.user_id=m.user_id), (c.agent_id=m.agent_id), m.updated_at, m.message_row_id
-		FROM qa m JOIN conversation c ON c.record_kind='session'
-			AND memlane_catalog_identity(c.dataset_id)=m.identity AND c.session_id=m.session_id
-			AND c.user_id<>'' AND (m.user_id='' OR c.user_id=m.user_id)
-		WHERE m.archive_state='' AND NOT EXISTS (
-			SELECT 1 FROM capture_messages d
-			WHERE d.dataset_id IN (SELECT dataset_id FROM identities WHERE identity=m.identity)
-				AND d.session_id=m.session_id AND d.archive_state IN ('available','legacy_missing','deleted')
-		)
+	targets, err := readRows(ctx, db, `WITH wanted AS (
+		SELECT json_extract(value,'$[0]') identity,json_extract(value,'$[1]') entry_id FROM json_each(?)
 	), ranked AS (
-		SELECT *, row_number() OVER (PARTITION BY identity, entry_id ORDER BY
-			archived DESC, exact_user DESC, exact_agent DESC, updated_at DESC, message_row_id DESC, user_id, agent_id) AS rank
-		FROM readable
-	) SELECT identity, entry_id, session_id, message_id, user_id, agent_id, archive_id FROM ranked WHERE rank=1`,
+		SELECT w.identity,w.entry_id,m.session_id,coalesce(nullif(json_extract(m.meta_json,'$.message_id'),''),m.entry_id) message_id,
+			m.user_id,m.agent_id,cast(m.row_id AS TEXT) archive_id,
+			row_number() OVER (PARTITION BY w.identity,w.entry_id ORDER BY m.updated_at DESC,m.row_id DESC) AS rank
+		FROM wanted w JOIN messages m ON m.entry_id=w.entry_id AND memlane_catalog_identity(m.dataset_id)=w.identity
+		JOIN projects p ON p.dataset_id=m.dataset_id AND p.status='active'
+		WHERE m.kind='capture_qa' AND m.archive_state='available' AND m.session_id<>''
+	)
+	SELECT identity,entry_id,session_id,message_id,user_id,agent_id,archive_id FROM ranked WHERE rank=1`,
 		[]any{string(encoded)}, func(row rowScanner) (recallTarget, error) {
 			var target recallTarget
 			err := row.Scan(&target.key[0], &target.key[1], &target.sessionID, &target.messageID, &target.userID, &target.agentID, &target.archiveID)
@@ -423,12 +382,17 @@ func (s *Server) knowledgeRecalls(w http.ResponseWriter, r *http.Request) {
 	var since string
 	var items []count
 	err := snapshot(ctx, s.cfg.Store, func(tx *sql.Tx) error {
-		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MIN(received_at),'') FROM recall_events`).Scan(&since); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MIN(created_at),'') FROM ops_records WHERE kind='recall_event'`).Scan(&since); err != nil {
 			return err
 		}
 		var err error
-		items, err = readRows(ctx, tx, `SELECT document_id,total_hits,COALESCE(last_recalled_at,'') FROM recall_doc_counts
-   WHERE dataset_id=? AND (?='' OR document_id=?) ORDER BY document_id`, []any{dataset, doc, doc}, func(row rowScanner) (count, error) {
+		items, err = readRows(ctx, tx, `SELECT id,recall_total,coalesce(json_extract(meta_json,'$.last_recalled_at'),'')
+			FROM memories WHERE dataset_id=?1 AND (?2='' OR id=?2) AND lifecycle_state<>'deleted'
+			UNION ALL
+			SELECT subject_id,coalesce(json_extract(payload_json,'$.total_hits'),0),coalesce(json_extract(payload_json,'$.last_recalled_at'),'')
+			FROM ops_records o WHERE kind='recall_count' AND scope_id=?1 AND (?2='' OR subject_id=?2)
+			AND NOT EXISTS(SELECT 1 FROM memories WHERE dataset_id=o.scope_id AND id=o.subject_id)
+			ORDER BY 1`, []any{dataset, doc}, func(row rowScanner) (count, error) {
 			var c count
 			err := row.Scan(&c.DocumentID, &c.Count, &c.Last)
 			return c, err

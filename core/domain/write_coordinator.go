@@ -30,5 +30,5 @@ func (c *WriteCoordinator) WriteTx(ctx context.Context, fn func(*sql.Tx) error) 
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("wait for unified write transaction: %w", err)
 	}
-	return (&Store{db: c.writer}).transact(ctx, nil, fn)
+	return transact(ctx, c.writer, nil, fn)
 }

@@ -87,7 +87,7 @@ func (s *Server) populateProjectAccess(ctx context.Context, view *projectView, k
 	if view.DatasetID == "" {
 		return nil
 	}
-	if view.Status == "" {
+	if view.Status == "" || view.Status == "active" {
 		view.Status = "verified"
 	}
 	var previous map[string]projectApplied
@@ -119,7 +119,7 @@ func (s *Server) projectView(ctx context.Context, p domain.Project) (projectView
 		AutoCaptureReason: p.AutoCaptureReason, AutoCaptureActor: p.AutoCaptureActor}, ID: p.ID, DatasetName: p.DatasetName,
 		CodeDatasetID: "", CodeEnabled: false, Status: p.Status, Aliases: append([]string{}, p.Aliases...),
 		DesiredRevision: int64(p.DesiredRevision), CodeConfigured: p.CodeConfigured}
-	err := catalogCounts(ctx, s.cfg.Store.DB(), p.DatasetID, &view.projectSummary)
+	err := catalogCounts(ctx, s.cfg.Store.Reader(), p.DatasetID, &view.projectSummary)
 	if err != nil {
 		return view, err
 	}
@@ -146,10 +146,10 @@ func catalogCounts(ctx context.Context, db sqlRead, ds string, out *projectSumma
 		return nil
 	}
 	return db.QueryRowContext(ctx, `SELECT
-		(SELECT count(*) FROM catalog_docs WHERE dataset_id=?1 AND is_knowledge=1),
-		(SELECT count(*) FROM catalog_docs WHERE dataset_id=?1 AND kind='raw_doc'),
-		(SELECT count(*) FROM conversation WHERE record_kind='session' AND dataset_id=?1),
-		COALESCE((SELECT catalog_version FROM catalog_dataset_states WHERE has_snapshot=1 AND dataset_id=?1),'')`, ds).
+		(SELECT count(*) FROM memories WHERE dataset_id=?1 AND kind IN ('memory','direct','common') AND lifecycle_state IN ('active','stale')),
+		(SELECT count(*) FROM memories WHERE dataset_id=?1 AND kind='file' AND lifecycle_state='active'),
+		(SELECT count(*) FROM sessions WHERE dataset_id=?1 AND status<>'deleted' AND is_top_level=1 AND auxiliary_kind<>'codex_title'),
+		COALESCE((SELECT catalog_version FROM projects WHERE dataset_id=?1),'')`, ds).
 		Scan(&out.KnowledgeCount, &out.RawDocCount, &out.SessionCount, &out.CatalogVersion)
 }
 
@@ -184,7 +184,7 @@ func (s *Server) listProjects(w http.ResponseWriter, r *http.Request) {
 	if err == nil {
 		common = &projectView{projectSummary: projectSummary{ProjectID: c.ID, Name: c.Name, DatasetID: c.DatasetID},
 			ID: c.ID, DatasetName: c.DatasetName, Status: c.Status, Aliases: []string{}, DesiredRevision: int64(c.DesiredRevision)}
-		err = catalogCounts(ctx, s.cfg.Store.DB(), c.DatasetID, &common.projectSummary)
+		err = catalogCounts(ctx, s.cfg.Store.Reader(), c.DatasetID, &common.projectSummary)
 		if err == nil {
 			err = s.populateProjectAccess(ctx, common, "common", c.AppliedJSON)
 		}
@@ -305,9 +305,9 @@ func (s *Server) validProject(ctx context.Context, p domain.Project) error {
 	if canonDS == "" && canonCodeDS == "" {
 		return nil
 	}
-	existingRows, err := readRows(ctx, s.cfg.Store.DB(), `SELECT dataset_id FROM registered_projects WHERE id<>? AND dataset_id<>''
-		UNION ALL SELECT code_dataset_id FROM registered_projects WHERE id<>? AND code_dataset_id<>''
-		UNION ALL SELECT dataset_id FROM common_config WHERE dataset_id<>''`,
+	existingRows, err := readRows(ctx, s.cfg.Store.Reader(), `SELECT dataset_id FROM projects WHERE id<>? AND status<>'unbound' AND kind='project'
+		UNION ALL SELECT code_dataset_id FROM projects WHERE id<>? AND status<>'unbound' AND kind='project' AND code_dataset_id<>''
+		UNION ALL SELECT dataset_id FROM projects WHERE kind='common' AND status='active'`,
 		[]any{p.ID, p.ID}, func(row rowScanner) (string, error) {
 			var ds string
 			err := row.Scan(&ds)
@@ -751,8 +751,7 @@ type datasetRef struct {
 }
 
 func datasetRefs(ctx context.Context, db sqlRead) ([]datasetRef, error) {
-	return readRows(ctx, db, `SELECT dataset_id,id,'project' FROM registered_projects WHERE dataset_id<>''
-		UNION ALL SELECT dataset_id,id,'common' FROM common_config WHERE dataset_id<>'' ORDER BY 1,2,3`, nil, func(row rowScanner) (datasetRef, error) {
+	return readRows(ctx, db, `SELECT dataset_id,id,kind FROM projects WHERE status='active' AND dataset_id<>'' AND kind IN ('project','common') ORDER BY 1,2,3`, nil, func(row rowScanner) (datasetRef, error) {
 		var ref datasetRef
 		err := row.Scan(&ref.ID, &ref.ProjectID, &ref.Kind)
 		return ref, err
@@ -784,7 +783,7 @@ func (s *Server) managedDataset(ctx context.Context, ds string) error {
 }
 
 func snapshot(ctx context.Context, store *domain.Store, read func(*sql.Tx) error) error {
-	return snapshotDB(ctx, store.DB(), read)
+	return snapshotDB(ctx, store.Reader(), read)
 }
 
 func snapshotDB(ctx context.Context, db *sql.DB, read func(*sql.Tx) error) error {

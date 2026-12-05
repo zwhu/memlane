@@ -836,6 +836,9 @@ func (s *Server) monitor(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp := map[string]any{
+		"ok":             health.OK,
+		"status":         state,
+		"project_queues": projectQueues,
 		"gateway_ok":     true,
 		"engine_ok":      health.OK,
 		"engine_phase":   enginePhase,

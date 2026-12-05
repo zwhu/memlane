@@ -253,6 +253,10 @@ type loopback struct {
 }
 
 func NewServer(cfg Config) (*Server, error) {
+	if cfg.Unified == nil && cfg.Store != nil {
+		cfg.Unified = cfg.Store
+	}
+	cfg.Store = cfg.Unified
 	cfg.RawSessionsFromMessages = cfg.RawSessionsFromMessages || os.Getenv("MEMLANE_RAW_SESSIONS_FROM_MESSAGES") == "1"
 	if (cfg.Store == nil && cfg.Unified == nil) || cfg.Engine == nil || len(cfg.ManagementToken) < 24 {
 		return nil, errors.New("store, engine and management token of at least 24 bytes required")
@@ -452,7 +456,7 @@ func (s *Server) routes() http.Handler {
 	if s.cfg.Unified != nil {
 		both("GET", "/generation/state", s.generation)
 		both("GET", "/projects/{id}/graph", s.unifiedGraph)
-		handle("GET /v1/raw-records", s.unifiedRawRecords)
+		handle("GET /v1/raw-records", s.rawRecords)
 	}
 	both("GET", "/generation/snapshot", s.generationSnapshot)
 	both("GET", "/generation/agent-models", s.agentModels)
@@ -521,10 +525,6 @@ func (s *Server) routes() http.Handler {
 			return
 		}
 		if strings.HasPrefix(muxPath, "/v1/connections/operations/") || strings.HasPrefix(muxPath, "/api/connections/operations/") {
-			if s.cfg.Unified != nil {
-				unifiedUnsupported(w, r)
-				return
-			}
 			operations.ServeHTTP(w, r)
 			return
 		}

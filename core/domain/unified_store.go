@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/zwhu/memlane/core/domain/internal/privatesqlite"
 	"modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
 )
@@ -19,10 +20,13 @@ var unifiedSchema string
 
 const UnifiedSchemaVersion = 30
 
-// UnifiedStore owns the pools lent to its WriteCoordinator.
-type UnifiedStore struct {
+type UnifiedStore = Store
+
+// Store owns the pools lent to its WriteCoordinator.
+type Store struct {
 	*WriteCoordinator
-	path string
+	path            string
+	publicationGate chan struct{}
 }
 
 func (s *UnifiedStore) Close() error {
@@ -33,6 +37,12 @@ func OpenUnifiedStore(path string) (*UnifiedStore, error) {
 	ctx := context.Background()
 	path, err := sqliteAbsolutePath(path)
 	if err != nil {
+		return nil, err
+	}
+	if err := privatesqlite.CheckPath(path); err != nil {
+		return nil, err
+	}
+	if err := rejectV30HistoricalRoot(filepath.Dir(path)); err != nil {
 		return nil, err
 	}
 	if filepath.Base(path) == v30DomainName {
@@ -67,7 +77,31 @@ func OpenUnifiedStore(path string) (*UnifiedStore, error) {
 	if err != nil {
 		return nil, errors.Join(err, writer.Close())
 	}
-	return &UnifiedStore{WriteCoordinator: NewWriteCoordinator(writer, reader), path: path}, nil
+	return &Store{WriteCoordinator: NewWriteCoordinator(writer, reader), path: path, publicationGate: make(chan struct{}, 1)}, nil
+}
+
+func (s *Store) WriteTx(ctx context.Context, fn func(*sql.Tx) error) error {
+	return s.withPublicationGuard(ctx, nil, func() error { return s.WriteCoordinator.WriteTx(ctx, fn) })
+}
+
+// The older publication callbacks invoke engine writes through SQLiteHandles.
+// Keep Store mutations excluded while letting the engine take the writer.
+func (s *Store) withPublicationGuard(ctx context.Context, check, publish func() error) error {
+	select {
+	case s.publicationGate <- struct{}{}:
+		defer func() { <-s.publicationGate }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if check != nil {
+		if err := check(); err != nil {
+			return err
+		}
+	}
+	return publish()
 }
 
 func openUnifiedReader(path string, immutable bool) (*sql.DB, error) {
@@ -108,7 +142,7 @@ func unifiedVersion(ctx context.Context, db sqlReader, allowEmpty bool) error {
 
 // InitUnifiedSchema initializes an empty database through the configured writer.
 func InitUnifiedSchema(ctx context.Context, writer *sql.DB) error {
-	return (&Store{db: writer}).transact(ctx, nil, func(tx *sql.Tx) error {
+	return transact(ctx, writer, nil, func(tx *sql.Tx) error {
 		if err := unifiedVersion(ctx, tx, true); err != nil {
 			return err
 		}

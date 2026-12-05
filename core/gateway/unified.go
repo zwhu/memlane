@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"maps"
@@ -30,12 +31,22 @@ func (s *Server) unifiedIngest(w http.ResponseWriter, r *http.Request, agent dom
 	}
 	p, err := store.ResolveGatewayProject(ctx, req.ProjectID, req.Workspace, sessionBindingKey(agent.ID, req.SessionID), req.SessionID)
 	if err != nil {
+		if errors.Is(err, domain.ErrNotFound) && req.ProjectID == "" && req.Workspace != "" {
+			s.ObserveUnassociatedWorkspace(ctx, agent, req.Workspace, "hook_ingest")
+			err = domain.ErrForbidden
+		}
 		writeDomainError(w, err)
 		return
 	}
 	acl, _, err := store.GatewayAccess(ctx, p.ID, p.DatasetID, agent.ID)
 	automatic := req.Mode != "manual" && !strings.EqualFold(r.Header.Get("X-Memlane-Capture-Mode"), "manual")
-	if err == nil && (acl.Access != domain.AccessMaintain || automatic && !acl.CanCapture) {
+	if errors.Is(err, domain.ErrForbidden) || err == nil && acl.Access != domain.AccessMaintain {
+		s.recordHookError(agent.ID, "ingest", "project_write_denied", "dataset_write_denied", p.ID)
+		writeError(w, 403, "dataset_write_denied", "project maintain access required")
+		return
+	}
+	if err == nil && automatic && !acl.CanCapture {
+		s.recordHookError(agent.ID, "ingest", "project_disabled", "capture_paused", p.ID)
 		err = domain.ErrForbidden
 	}
 	if err != nil {
@@ -121,12 +132,24 @@ func (s *Server) unifiedIngest(w http.ResponseWriter, r *http.Request, agent dom
 		writeDomainError(w, err)
 		return
 	}
+	s.clearHookErrorForProjectAgent(p.ID, agent.ID)
 	status := http.StatusAccepted
 	if deduplicated {
 		status = http.StatusOK
 	} else {
 		s.PublishEvent("session_updated", p.ID, p.DatasetID)
 		s.PublishEvent("queue_updated", p.ID, p.DatasetID)
+	}
+	if purpose == "archive_only" {
+		archiveID, err := store.CaptureArchiveID(ctx, task, agent.ID)
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		writeJSON(w, status, map[string]any{"ok": true, "accepted": true, "archived": true, "archive_id": archiveID,
+			"status": "archived_only", "task_id": task, "capture_key": key, "dataset_id": p.DatasetID, "project_id": p.ID,
+			"delivery_purpose": purpose, "deduplicated": deduplicated})
+		return
 	}
 	writeJSON(w, status, map[string]any{"ok": true, "accepted": true, "archived": true, "task_id": task, "inbox_id": task,
 		"capture_key": key, "dataset_id": p.DatasetID, "project_id": p.ID, "delivery_purpose": purpose, "deduplicated": deduplicated})
@@ -150,6 +173,12 @@ func (s *Server) enqueueUnifiedCapture(ctx context.Context, req captureRequest, 
 	}
 	metadata := map[string]any{"automatic": automatic, "engine_user_id": req.EngineUserID, "message_id": req.MessageID,
 		"archive_parent_id": req.ParentSessionID, "archive_subagent_role": req.SubagentRole}
+	admitted := domain.NowUTCMicro()
+	metadata["capture_created_at"] = admitted
+	eventAt := admitted
+	if stamp, err := time.Parse(time.RFC3339Nano, stringField(fields, "time")); err == nil {
+		eventAt = domain.FormatUTCMicro(stamp)
+	}
 	if title, ok := fields["question"].(string); req.Kind == engine.IngestKindCaptureQA && ok && strings.TrimSpace(title) != "" {
 		metadata["archive_title"] = strings.TrimSpace(title)
 	}
@@ -181,7 +210,7 @@ func (s *Server) enqueueUnifiedCapture(ctx context.Context, req captureRequest, 
 	m := domain.UnifiedMessage{AuxiliaryKind: auxiliary, TaskID: newTask, CaptureKey: key, NativeIdempotencyKey: key, DatasetID: p.DatasetID, ProjectID: p.ID,
 		SessionID: req.SessionID, AgentID: agent.ID, UserID: req.UserID, Kind: string(req.Kind), DeliveryPurpose: purpose,
 		ArchiveState: "available", ExtractPhase: "awaiting_capture", PayloadJSON: string(payload), MetaJSON: string(meta),
-		EventAt: domain.NowUTCMicro()}
+		EventAt: eventAt}
 	task, purpose, err = s.cfg.Unified.EnqueueGatewayCaptureWithPurpose(ctx, m, automatic)
 	if err == nil {
 		s.inbox.Notify()
@@ -189,138 +218,103 @@ func (s *Server) enqueueUnifiedCapture(ctx context.Context, req captureRequest, 
 	return task, key, purpose, task != newTask, err
 }
 
-func (s *Server) unifiedRecall(w http.ResponseWriter, r *http.Request, agent domain.Agent) {
-	var req recallRequest
-	if !decodeJSON(w, r, s.cfg.MaxBodyBytes, &req) {
-		return
-	}
-	ctx := r.Context()
-	store := s.cfg.Unified
-	mode, valid := resolveRecallMode(req.Mode, req.Kind, req.Scope)
-	query := strings.TrimSpace(firstNonEmptyString(req.Query, req.Q))
-	if req.Channel == "" {
-		req.Channel = "automatic"
-	}
-	if query == "" || !valid || (req.Channel != "automatic" && req.Channel != "explicit") {
-		writeDomainError(w, domain.ErrInvalidArgument)
-		return
-	}
-	p, err := store.ResolveGatewayProject(ctx, req.ProjectID, req.Workspace, sessionBindingKey(agent.ID, req.SessionID), req.SessionID)
-	if err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	authorized := func() error {
-		acl, _, err := store.GatewayAccess(ctx, p.ID, p.DatasetID, agent.ID)
-		if err == nil && acl.Access != domain.AccessRead && acl.Access != domain.AccessMaintain {
-			return domain.ErrForbidden
-		}
-		return err
-	}
-	if err := authorized(); err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	searchCtx, cancel := context.WithTimeout(ctx, s.cfg.SearchTimeout)
-	defer cancel()
-	scopes := []engine.Scope{{DatasetID: p.DatasetID}}
-	out, err := s.cfg.Engine.Search(searchCtx, engine.SearchRequest{Scopes: scopes, Query: query, Mode: mode, Limit: req.Limit, Filters: engine.SearchFilters{Kind: req.Kind}})
-	if err != nil {
-		writeEngineError(w, err)
-		return
-	}
-	if err := authorized(); err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	event := domain.RecallEventInput{AgentID: agent.ID, EventID: rand.Text(), Channel: req.Channel, Queries: []string{query}}
-	for _, hit := range out.Hits {
-		event.Hits = append(event.Hits, domain.RecallHit{DatasetID: hit.DatasetID, DocumentID: hit.DocumentID})
-	}
-	if _, err := store.RecordRecallQuery(ctx, event); err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	writeJSON(w, 200, map[string]any{"ok": true, "event_id": event.EventID, "channel": req.Channel, "mode": mode, "hits": out.Hits,
-		"context": formatRecallContext(out.Hits, out.GraphContext, recallFormatOptions{SessionID: req.SessionID, Channel: req.Channel})})
-}
-
 func (s *Server) unifiedKnowledge(w http.ResponseWriter, r *http.Request) {
 	if !s.management(w, r) {
 		return
 	}
-	ctx := r.Context()
-	p, err := s.cfg.Unified.GetProject(ctx, r.PathValue("id"))
-	if err != nil {
-		writeDomainError(w, err)
+	if r.URL.Query().Has("recall_agent_id") || r.URL.Query().Has("recall_event_id") {
+		s.unifiedRecalledKnowledge(w, r)
 		return
 	}
-	q := r.URL.Query()
-	limit := parseLimit(q.Get("limit"), 30, 100)
-	view := "project_date"
-	switch q.Get("sort") {
-	case "", "date":
-	case "recall":
-		view = "project_recall"
-	default:
+	s.knowledge(w, r)
+}
+
+func (s *Server) unifiedRecalledKnowledge(w http.ResponseWriter, r *http.Request) {
+	ctx, params := r.Context(), r.URL.Query()
+	agent, event := params.Get("recall_agent_id"), params.Get("recall_event_id")
+	if agent == "" || event == "" {
 		writeDomainError(w, domain.ErrInvalidArgument)
 		return
 	}
-	binding := cursorBinding{Endpoint: "unified-project-knowledge", Dataset: p.DatasetID, Sort: view}
-	var after *domain.UnifiedPageCursor
-	if token := q.Get("cursor"); token != "" {
-		values, err := s.cursors.decode(binding, token, 4)
+	project := r.PathValue("id")
+	limit := parseLimit(params.Get("limit"), 30, 100)
+	identity, _ := json.Marshal([2]string{agent, event})
+	binding := cursorBinding{Endpoint: "v30-recalled-knowledge", Dataset: project, Filter: string(identity)}
+	var date, doc string
+	var sortKey int64
+	if token := params.Get("cursor"); token != "" {
+		parts, err := s.cursors.decode(binding, token, 3)
 		if err != nil {
 			writeDomainError(w, err)
 			return
 		}
-		sortKey, sortErr := strconv.ParseInt(values[2], 10, 64)
-		recall, recallErr := strconv.Atoi(values[3])
-		if sortErr != nil || recallErr != nil {
+		date, doc = parts[0], parts[2]
+		sortKey, err = strconv.ParseInt(parts[1], 10, 64)
+		if err != nil {
 			writeDomainError(w, domain.ErrInvalidArgument)
 			return
 		}
-		after = &domain.UnifiedPageCursor{ID: values[0], EffectiveDate: values[1], SortKey: sortKey, RecallTotal: recall, DatasetID: p.DatasetID}
 	}
-	rows, err := s.cfg.Unified.ListMemoryPage(ctx, view, p.DatasetID, after, limit+1)
+	type result struct {
+		item catalogItem
+		key  int64
+	}
+	const base = `WITH hits AS MATERIALIZED (SELECT DISTINCT memlane_catalog_identity(json_extract(h.value,'$.dataset_id')) ds,
+		memlane_catalog_identity(json_extract(h.value,'$.document_id')) doc
+		FROM ops_records o,json_each(o.payload_json,'$.hits') h
+		WHERE o.kind='recall_event' AND o.subject_id=?1 AND o.ref_id=?2), docs AS (
+		SELECT p.id project_id,m.dataset_id,m.id,m.title,m.effective_date,m.sort_ts_desc_key,m.recall_total
+		FROM memories m JOIN projects p ON p.dataset_id=m.dataset_id JOIN hits
+			ON hits.ds=memlane_catalog_identity(m.dataset_id) AND hits.doc=memlane_catalog_identity(m.id)
+		WHERE p.kind='project' AND p.status='active' AND (?3='' OR p.id=?3)
+		AND m.kind IN ('memory','direct') AND m.lifecycle_state IN ('active','stale')
+	)`
+	var total int
+	var rows []result
+	err := snapshotDB(ctx, s.cfg.Store.Reader(), func(tx *sql.Tx) error {
+		if err := tx.QueryRowContext(ctx, base+` SELECT count(*) FROM docs`, agent, event, project).Scan(&total); err != nil {
+			return err
+		}
+		var err error
+		rows, err = readRows(ctx, tx, base+` SELECT project_id,dataset_id,id,title,effective_date,sort_ts_desc_key,recall_total
+			FROM docs WHERE ?4='' OR effective_date<?5 OR (effective_date=?5 AND (sort_ts_desc_key,id)>(?6,?4))
+			ORDER BY effective_date DESC,sort_ts_desc_key,id LIMIT ?7`, []any{agent, event, project, doc, date, sortKey, limit + 1},
+			func(row rowScanner) (p result, err error) {
+				i := &p.item
+				err = row.Scan(&i.ProjectID, &i.DatasetID, &i.DocID, &i.Title, &i.EffectiveDate, &p.key, &i.RecallCount)
+				i.DocumentID, i.DocName, i.DocLabel, i.Kind = i.DocID, i.Title, i.Title, "knowledge"
+				return
+			})
+		return err
+	})
 	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
-	out := pageResult[catalogItem]{Items: make([]catalogItem, 0, min(limit, len(rows))), HasMore: len(rows) > limit}
-	for _, row := range rows[:min(len(rows), limit)] {
-		out.Items = append(out.Items, unifiedCatalogItem(p.ID, row))
+	out := struct {
+		pageResult[catalogItem]
+		TotalFiltered int `json:"total_filtered"`
+	}{pageResult[catalogItem]{Items: make([]catalogItem, 0, min(limit, len(rows))), HasMore: len(rows) > limit}, total}
+	for _, row := range rows[:min(limit, len(rows))] {
+		out.Items = append(out.Items, row.item)
 	}
 	if out.HasMore {
 		last := rows[limit-1]
-		out.NextCursor = s.cursors.encode(binding, []string{last.ID, last.EffectiveDate, strconv.FormatInt(last.SortKey, 10), strconv.Itoa(last.RecallTotal)})
+		out.NextCursor = s.cursors.encode(binding, []string{last.item.EffectiveDate, strconv.FormatInt(last.key, 10), last.item.DocID})
 	}
 	writeJSON(w, 200, out)
 }
 
 func unifiedCatalogItem(project string, row domain.UnifiedMemoryPageRow) catalogItem {
+	kind := "knowledge"
+	if row.Kind == "common" {
+		kind = "common"
+	}
 	return catalogItem{ProjectID: project, DatasetID: row.DatasetID, DocID: row.ID, DocumentID: row.ID,
-		Title: row.Title, DocName: row.Title, DocLabel: row.Title, Kind: row.Kind, EffectiveDate: row.EffectiveDate, RecallCount: row.RecallTotal}
-}
-
-func (s *Server) unifiedRawRecords(w http.ResponseWriter, r *http.Request) {
-	if !s.management(w, r) {
-		return
-	}
-	ctx := r.Context()
-	id := firstNonEmptyString(r.PathValue("id"), r.URL.Query().Get("project_id"))
-	rows, err := s.cfg.Unified.ListGatewaySessions(ctx, id)
-	if err != nil && !errors.Is(err, domain.ErrNotFound) {
-		writeDomainError(w, err)
-		return
-	}
-	items := make([]rawItem, 0, len(rows))
-	for _, row := range rows {
-		items = append(items, rawItem{ProjectID: row.ProjectID, DatasetID: row.DatasetID, SessionID: row.ID, AgentID: row.AgentID,
-			UserID: row.UserID, Kind: "session", Title: row.Title, Label: row.Title, IsTopLevel: true, Archived: true,
-			MsgCount: row.MessageCount, ToolCalls: row.ToolCount, ChildCount: row.ChildCount})
-	}
-	writeJSON(w, 200, pageResult[rawItem]{Items: items})
+		Title: row.Title, DocName: firstNonEmptyString(row.DocName, row.Title), DocLabel: firstNonEmptyString(row.DocLabel, row.Title),
+		Kind: kind, EffectiveDate: row.EffectiveDate, RecallCount: row.RecallTotal, Category: row.Category, CommonCategory: row.CommonCategory,
+		ContentHash: row.ContentHash, SessionID: row.SessionID, AgentID: row.AgentID, AgentKind: row.AgentKind, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
+		LessonType: row.LessonType, StateKey: row.StateKey}
 }
 
 func (s *Server) unifiedHealth(w http.ResponseWriter, r *http.Request) {
@@ -344,15 +338,6 @@ func (s *Server) unifiedHealth(w http.ResponseWriter, r *http.Request) {
 		"setup_required": ok && health.Mode == engine.HealthModeSetupReady})
 }
 
-func (s *Server) unifiedProjectView(ctx context.Context, p domain.Project) (projectView, error) {
-	view := projectView{ID: p.ID, DatasetName: p.DatasetName, CodeDatasetID: p.CodeDatasetID, CodeEnabled: p.CodeEnabled,
-		Status: p.Status, Aliases: p.Aliases, projectSummary: projectSummary{ProjectID: p.ID, Name: p.Name, DatasetID: p.DatasetID,
-			AutoCapture: p.AutoCapture, AutoCaptureVersion: p.AutoCaptureVersion}}
-	var err error
-	view.KnowledgeCount, view.RawDocCount, view.SessionCount, err = s.cfg.Unified.GatewayProjectCounts(ctx, p.DatasetID)
-	return view, err
-}
-
 func (s *Server) unifiedProjectViews(ctx context.Context) ([]projectView, error) {
 	projects, err := s.cfg.Unified.ListProjects(ctx)
 	if err != nil {
@@ -360,53 +345,13 @@ func (s *Server) unifiedProjectViews(ctx context.Context) ([]projectView, error)
 	}
 	views := make([]projectView, 0, len(projects))
 	for _, project := range projects {
-		view, err := s.unifiedProjectView(ctx, project)
+		view, err := s.projectView(ctx, project)
 		if err != nil {
 			return nil, err
 		}
 		views = append(views, view)
 	}
 	return views, nil
-}
-
-func (s *Server) unifiedProjects(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	views, err := s.unifiedProjectViews(ctx)
-	if err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	agents, err := s.cfg.Unified.ListAgents(ctx, false)
-	if err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	public := make([]agentView, 0, len(agents))
-	for _, agent := range agents {
-		public = append(public, publicAgent(agent))
-	}
-	defaults, err := s.cfg.Unified.GetRegistryDefaults(ctx)
-	if err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	writeJSON(w, 200, map[string]any{"projects": views, "agents": public, "tool_graph": computeToolGraphSettings(defaults.ToolGraphJSON, nil),
-		"revision": defaults.Revision, "defaults": map[string]any{"access": defaults.Access, "capture": defaults.Capture, "auto_process": defaults.AutoProcess}})
-}
-
-func (s *Server) unifiedProject(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	p, err := s.cfg.Unified.GetProject(ctx, r.PathValue("id"))
-	if err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	view, err := s.unifiedProjectView(ctx, p)
-	if err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	writeJSON(w, 200, view)
 }
 
 func (s *Server) unifiedOverview(w http.ResponseWriter, r *http.Request) {
@@ -424,9 +369,21 @@ func (s *Server) unifiedOverview(w http.ResponseWriter, r *http.Request) {
 		out.TotalKnowledge += view.KnowledgeCount
 		out.TotalRaw += view.RawDocCount + view.SessionCount
 	}
+	if common, err := s.cfg.Store.GetCommonConfig(ctx); err == nil {
+		out.Common = &projectSummary{ProjectID: common.ID, Name: common.Name, DatasetID: common.DatasetID}
+		if err := catalogCounts(ctx, s.cfg.Store.Reader(), common.DatasetID, out.Common); err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		out.TotalKnowledge += out.Common.KnowledgeCount
+		out.TotalRaw += out.Common.RawDocCount
+	} else if !errors.Is(err, domain.ErrNotFound) {
+		writeDomainError(w, err)
+		return
+	}
 	now := time.Now()
 	days := parseLimit(r.URL.Query().Get("days"), 365, 3650)
-	heatmap, err := s.cfg.Unified.MemoryHeatmap(ctx, now.AddDate(0, 0, 1-days).Format(time.DateOnly), now.Format(time.DateOnly))
+	heatmap, err := s.cfg.Unified.MemoryHeatmap(ctx, now.AddDate(0, 0, 1-days).Format(time.DateOnly), now.AddDate(0, 0, 1).Format(time.DateOnly))
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -444,10 +401,23 @@ func (s *Server) unifiedOverview(w http.ResponseWriter, r *http.Request) {
 	for _, view := range views {
 		projects[view.DatasetID] = view.ProjectID
 	}
+	if out.Common != nil {
+		projects[out.Common.DatasetID] = out.Common.ProjectID
+	}
 	for _, row := range recent {
 		if project := projects[row.DatasetID]; project != "" {
 			out.RecentItems = append(out.RecentItems, unifiedCatalogItem(project, row))
 		}
+	}
+	err = snapshotDB(ctx, s.cfg.Store.Reader(), func(tx *sql.Tx) error {
+		if err := backfillCatalogItemAgents(ctx, tx, out.RecentItems); err != nil {
+			return err
+		}
+		return out.loadRecall(ctx, tx, parseLimit(r.URL.Query().Get("recall_limit"), 20, 50))
+	})
+	if err != nil {
+		writeDomainError(w, err)
+		return
 	}
 	out.Inbox, err = s.inbox.Summary(ctx, "")
 	if err != nil {
@@ -501,47 +471,71 @@ func (s *Server) unifiedHandlers() map[string]http.HandlerFunc {
 		return nil
 	}
 	handlers := map[string]http.HandlerFunc{
-		"POST /ingest":            s.agentOnly(s.unifiedIngest),
-		"POST /recall":            s.agentOnly(s.unifiedRecall),
-		"POST /session-end":       s.agentOnly(s.unifiedSessionEnd),
-		"GET /api/search":         s.search,
-		"POST /api/search":        s.search,
-		"GET /v1/search/metadata": s.search,
+		"POST /ingest":                             s.agentOnly(s.unifiedIngest),
+		"POST /recall":                             s.agentOnly(s.recall),
+		"POST /session-end":                        s.agentOnly(s.unifiedSessionEnd),
+		"GET /api/search":                          s.search,
+		"POST /api/search":                         s.search,
+		"GET /v1/search/metadata":                  s.search,
+		"GET /api/knowledge/{ds}/{doc}":            s.document,
+		"GET /api/knowledge/{ds}/{doc}/body":       s.document,
+		"GET /v1/knowledge/recall-events":          s.recallEvents,
+		"GET /v1/knowledge/recalls":                s.knowledgeRecalls,
+		"GET /v1/knowledge/recall-counts":          s.knowledgeRecalls,
+		"GET /api/common":                          s.commonList,
+		"GET /v1/common/knowledge":                 s.commonList,
+		"GET /api/knowledge":                       s.unifiedKnowledge,
+		"PUT /api/projects/{id}/acl":               s.projectACL,
+		"PUT /api/projects/{id}/acl/{agent_id}":    s.projectACL,
+		"PUT /v1/projects/{id}/overrides":          s.projectACL,
+		"DELETE /api/projects/{id}/acl/{agent_id}": s.projectACL,
 	}
 	for path, handler := range map[string]http.HandlerFunc{
-		"/health": s.unifiedHealth, "/capabilities": s.capabilities, "/runtime/monitor": s.unifiedMonitor,
-		"/overview/bootstrap": s.unifiedOverview, "/projects": s.unifiedProjects, "/projects/{id}": s.unifiedProject,
+		"/health": s.unifiedHealth, "/completion/health": s.completionHealth, "/capabilities": s.capabilities, "/runtime/monitor": s.monitor,
+		"/overview/bootstrap": s.unifiedOverview, "/search/recent": s.searchRecent, "/overview/first-memory": s.firstMemory, "/projects": s.listProjects, "/projects/{id}": s.getProject,
+		"/linkable-datasets": s.listLinkableDatasets, "/discovered-workspaces": s.listDiscoveredWorkspaces,
 		"/projects/{id}/knowledge": s.unifiedKnowledge, "/projects/{id}/graph": s.unifiedGraph, "/graph": s.unifiedGraph,
-		"/projects/{id}/filtered-captures": s.listFilteredCaptures, "/raw-records": s.unifiedRawRecords, "/projects/{id}/raw-records": s.unifiedRawRecords, "/agents": s.listAgents,
-		"/raw-records/session-history": s.unifiedRawSessionHistory, "/raw-records/session-message": s.rawSessionMessage,
+		"/projects/{id}/filtered-captures": s.listFilteredCaptures, "/raw-records": s.rawRecords, "/projects/{id}/raw-records": s.rawRecords,
+		"/agents": s.listAgents, "/connections": s.listConnections, "/connections/{id}/preview": s.previewConnection,
+		"/projects/{id}/tool-graph/preview": s.previewToolGraph, "/projects/{id}/tool-graph/{operation}": s.getToolGraphJob,
+		"/raw-records/session-history": s.rawSessionHistory, "/raw-records/session-message": s.rawSessionMessage,
 		"/generation/agent-models": s.agentModels, "/generation": s.generation, "/generation/state": s.generation, "/generation/snapshot": s.generation,
 	} {
 		for _, prefix := range []string{"/api", "/v1"} {
 			handlers["GET "+prefix+path] = handler
 		}
 	}
+	for _, prefix := range []string{"/api", "/v1"} {
+		handlers["POST "+prefix+"/agents"] = s.connectAgent
+		handlers["POST "+prefix+"/agents/{id}/retire"] = s.retireAgent
+		handlers["POST "+prefix+"/connections/{id}/prepare"] = s.prepareConnection
+		handlers["POST "+prefix+"/connections/{id}/activate"] = s.activateConnection
+		handlers["POST "+prefix+"/connections/{id}/review"] = s.reviewConnection
+		handlers["POST "+prefix+"/connections/{id}/repair-trae-hooks"] = s.repairTraeHooks
+		handlers["PUT "+prefix+"/tool-graph/settings"] = s.updateToolGraphSettings
+		handlers["PUT "+prefix+"/projects/{id}/tool-graph/settings"] = s.updateToolGraphSettings
+		handlers["POST "+prefix+"/projects/{id}/tool-graph"] = s.startToolGraph
+		handlers["DELETE "+prefix+"/projects/{id}/tool-graph/{operation}"] = s.cancelToolGraphJob
+		handlers["POST "+prefix+"/projects"] = s.createProject
+		handlers["PATCH "+prefix+"/projects/{id}"] = s.updateProject
+		handlers["PUT "+prefix+"/projects/{id}/name"] = s.updateProject
+		handlers["PUT "+prefix+"/projects/{id}/auto-capture"] = s.toggleCapture
+		handlers["PUT "+prefix+"/defaults"] = s.updateDefaults
+		handlers["POST "+prefix+"/projects/{id}/aliases"] = s.addAlias
+		handlers["DELETE "+prefix+"/projects/{id}"] = s.deleteProject
+		handlers["GET "+prefix+"/datasets/{ds}/documents/{doc}"] = s.document
+		handlers["GET "+prefix+"/datasets/{ds}/documents/{doc}/body"] = s.document
+		handlers["GET "+prefix+"/datasets/{ds}/sessions/{sid}"] = s.session
+		handlers["GET "+prefix+"/projects/{id}/raw-records/sessions/{sid}/children"] = s.rawRecords
+		handlers["GET "+prefix+"/projects/{id}/raw-records/sessions/{sid}"] = s.rawSessionCleanup
+		handlers["DELETE "+prefix+"/projects/{id}/raw-records/sessions/{sid}"] = s.rawSessionCleanup
+		handlers["POST "+prefix+"/projects/{id}/raw-records/sessions/{sid}/extract-qa"] = s.extractArchivedQA
+		handlers["POST "+prefix+"/projects/{id}/retry"] = s.projectRetryHandler(s.inbox.RetryFailed, false)
+		handlers["POST "+prefix+"/projects/{id}/retry-failures"] = s.projectRetryHandler(s.inbox.retryKnownFailures, true)
+		handlers["POST "+prefix+"/projects/{id}/reconcile-extractions"] = s.projectRetryHandler(s.inbox.reconcileUnknownExtractions, true)
+		handlers["POST "+prefix+"/projects/{id}/dismiss-extraction-reminder"] = s.dismissProjectExtractionReminder
+	}
 	return handlers
-}
-
-func (s *Server) unifiedMonitor(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	queues, err := s.cfg.Unified.MonitorProjectQueues(ctx)
-	if err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	inbox, err := s.inbox.Summary(ctx, "")
-	if err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	health := s.engineHealth(ctx)
-	state := "ready"
-	if !health.OK {
-		state = "degraded"
-	}
-	daemon, _, _, _ := s.inspectDaemonEngine(ctx)
-	writeJSON(w, 200, map[string]any{"ok": health.OK, "status": state, "engine": health, "daemon": daemon, "inbox": inbox, "project_queues": queues})
 }
 
 func (s *Server) unifiedSessionEnd(w http.ResponseWriter, r *http.Request, agent domain.Agent) {
@@ -566,69 +560,6 @@ func (s *Server) unifiedSessionEnd(w http.ResponseWriter, r *http.Request, agent
 	}
 	s.inbox.Notify()
 	writeJSON(w, 202, map[string]any{"ok": true, "accepted": true, "project_id": p.ID, "dataset_id": p.DatasetID})
-}
-
-func (s *Server) unifiedSearch(w http.ResponseWriter, r *http.Request, in searchInput) {
-	ctx := r.Context()
-	projects, err := s.cfg.Unified.ListProjects(ctx)
-	if err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	scopes := make([]engine.Scope, 0, len(projects))
-	byDataset := make(map[string]string, len(projects))
-	for _, p := range projects {
-		if (in.ProjectID == "" || in.ProjectID == p.ID) && (in.DatasetID == "" || in.DatasetID == p.DatasetID) {
-			scopes = append(scopes, engine.Scope{DatasetID: p.DatasetID})
-			byDataset[p.DatasetID] = p.ID
-		}
-	}
-	if len(scopes) == 0 && (in.ProjectID != "" || in.DatasetID != "") {
-		writeDomainError(w, domain.ErrForbidden)
-		return
-	}
-	hits := []engine.SearchHit{}
-	items := []catalogItem{}
-	if len(scopes) > 0 && in.Filter != "common" {
-		ctx, cancel := context.WithTimeout(ctx, s.cfg.SearchTimeout)
-		defer cancel()
-		result, err := s.cfg.Engine.Search(ctx, engine.SearchRequest{Scopes: scopes, Query: in.Query, Limit: min(200, in.Limit*4)})
-		if err == nil && !result.OK {
-			err = engine.ErrUnavailable
-		}
-		if err != nil {
-			writeEngineError(w, err)
-			return
-		}
-		for _, hit := range result.Hits {
-			project, allowed := byDataset[hit.DatasetID]
-			if !allowed {
-				continue
-			}
-			kind, _ := hit.Metadata["native_kind"].(string)
-			knowledge := kind == "memory" || kind == "direct"
-			if in.Filter == "knowledge" && !knowledge || in.Filter == "raw" && knowledge {
-				continue
-			}
-			itemKind := "knowledge"
-			switch kind {
-			case "file":
-				itemKind = "raw_doc"
-			case "qa":
-				itemKind = "raw_qa"
-			}
-			items = append(items, catalogItem{ProjectID: project, DatasetID: hit.DatasetID, DocID: hit.DocumentID, DocumentID: hit.DocumentID,
-				Kind: itemKind, Title: hit.Title, DocName: hit.Title, DocLabel: hit.Title})
-			if in.Semantic {
-				hits = append(hits, hit)
-			}
-		}
-	}
-	if r.Method == http.MethodPost {
-		s.searches.add(searchEntry{in.Query, in.Filter, in.ProjectID, in.DatasetID, len(items), domain.NowUTCNS()})
-	}
-	writeJSON(w, 200, map[string]any{"ok": true, "query": in.Query, "filter": in.Filter, "generation": catalogGeneration,
-		"items": items[:min(len(items), in.Limit)], "semantic_hits": hits[:min(len(hits), in.Limit)], "has_more": len(items) > in.Limit})
 }
 
 type unifiedRememberService struct{ server *Server }
@@ -708,44 +639,4 @@ func (m unifiedRememberService) LookupTask(ctx context.Context, agent domain.Age
 	return mcp.TaskStatusResult{OK: true, TaskID: row.TaskID, ProjectID: row.ProjectID, DatasetID: row.DatasetID,
 		Status: row.CapturePhase, Saved: row.CapturePhase == "saved", EntryID: row.EntryID, DocumentID: row.DocumentID,
 		IdempotencyKey: row.Key, UpdatedAt: row.UpdatedAt, LastError: row.ErrorCode}, nil
-}
-
-func (s *Server) unifiedRawSessionHistory(w http.ResponseWriter, r *http.Request) {
-	ctx, q := r.Context(), r.URL.Query()
-	dataset, session := strings.TrimSpace(q.Get("dataset_id")), strings.TrimSpace(q.Get("session_id"))
-	if dataset == "" || session == "" {
-		writeDomainError(w, domain.ErrInvalidArgument)
-		return
-	}
-	if err := s.managedDataset(ctx, dataset); err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	qaOffset, err := parseNonNegativeInt(q.Get("qa_offset"))
-	if err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	traceOffset, err := parseNonNegativeInt(q.Get("trace_offset"))
-	if err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	limit := parseLimit(q.Get("limit"), 20, 50)
-	row, err := s.cfg.Unified.GatewaySession(ctx, dataset, session, q.Get("agent_id"), q.Get("user_id"))
-	if err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	item := rawItem{DatasetID: dataset, SessionID: session, AgentID: row.AgentID, UserID: row.UserID, Label: firstNonEmptyString(row.Title, session)}
-	history, cursor, err := s.readArchivedSession(ctx, item, qaOffset, traceOffset, limit, q.Get("history_cursor"))
-	if err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	writeJSON(w, 200, map[string]any{"dataset_id": dataset, "session_id": session, "agent_id": row.AgentID, "user_id": row.UserID,
-		"label": history.Label, "qas": history.QAs, "traces": history.Traces, "msg_count": history.MsgCount, "tool_calls": history.ToolCalls,
-		"history_available": history.MsgCount+history.ToolCalls > 0, "history_paging": true, "archive_backed": true, "history_cursor": cursor,
-		"qa_offset": qaOffset, "trace_offset": traceOffset, "page_limit": limit,
-		"qa_more": qaOffset+len(history.QAs) < history.MsgCount, "trace_more": traceOffset+len(history.Traces) < history.ToolCalls})
 }
