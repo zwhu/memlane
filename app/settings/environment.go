@@ -104,7 +104,7 @@ type EnvironmentSetupState struct {
 	OwnerStatusChecked, ownerInspecting       bool
 	RestartingStaleDaemon                     bool
 	StaleDaemonError                          string
-	StaleRescueCopied, FastLaneChecked        bool
+	FastLaneChecked                           bool
 }
 
 func loadEnvironmentOptions(config Config, _ EnvironmentSetupState) (bootstrap.EnvironmentOptions, error) {

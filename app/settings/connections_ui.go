@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/zwhu/memlane/internal/bootstrap"
 	"github.com/zwhu/memlane/internal/controlplane"
 	kitui "github.com/zwhu/memlane/kit/ui"
 )
@@ -360,6 +361,46 @@ func (a *Controller) traeHooksRepairDetails(c *ui.Context, id string, preview co
 	})
 }
 
+func (a *Controller) refreshConnectionsControl(c *ui.Context, hostName string) {
+	tok, s := a.tokens(), &a.integrations
+	kitui.SmallButton(c, tok, "重新检测", kitui.IconRefresh, a.RefreshConnections).Label("重新检测自动采集：" + hostName).Disabled(s.Busy || s.Loading)
+	if s.Loading {
+		ui.Spinner(c).Size(13, 13).TextColor(tok.Accent)
+	}
+}
+
+func renderConnectionPreviewSummary(c *ui.Context, tok *kitui.Tokens, preview controlplane.ConnectionPreview, detailed bool) {
+	redact := func(s string) string {
+		if detailed {
+			return bootstrap.RedactInstallerText(s)
+		}
+		return s
+	}
+	if preview.Target != "" {
+		if detailed {
+			kitui.Text(c, tok, redact(preview.Target), kitui.RoleMeta).Font(kitui.FontMono)
+		} else {
+			kitui.Text(c, tok, "配置文件 "+preview.Target, kitui.RoleMeta)
+		}
+	}
+	if detailed {
+		kitui.Text(c, tok, redact(firstNonEmptyText(preview.DiffSummary, preview.Summary, "加入 Memlane 的记忆采集与召回入口")), kitui.RoleMeta)
+		if preview.EnabledPlugin != "" {
+			kitui.Text(c, tok, "启用 "+redact(preview.EnabledPlugin), kitui.RoleMeta)
+		}
+		for _, plugin := range preview.DisabledPlugins {
+			kitui.Text(c, tok, "将停用旧插件："+redact(plugin), kitui.RoleMeta).TextColor(tok.Warning)
+		}
+		if preview.RepairSummary != "" {
+			kitui.Text(c, tok, redact(preview.RepairSummary), kitui.RoleMeta)
+		}
+		kitui.Text(c, tok, ternary(preview.BackupPlan != "", "备份位置 "+redact(preview.BackupPlan), "写入前自动备份原配置文件"), kitui.RoleMeta)
+	} else if len(preview.DisabledPlugins) > 0 {
+		kitui.Text(c, tok, fmt.Sprintf("将替换 %d 个旧 Cognee 连接。", len(preview.DisabledPlugins)), kitui.RoleMeta)
+	}
+	renderPreviewBlockers(c, tok, preview.BlockerDetails, preview.Blockers)
+}
+
 func (a *Controller) connectionPreviewDetails(c *ui.Context, row AgentConnection, preview controlplane.ConnectionPreview) {
 	tok, s := a.tokens(), &a.integrations
 	sha := preview.EffectiveProposedSHA()
@@ -376,13 +417,7 @@ func (a *Controller) connectionPreviewDetails(c *ui.Context, row AgentConnection
 				kitui.Text(c, tok, msg, kitui.RoleMeta).TextColor(tok.Warning)
 			}
 		}
-		if preview.Target != "" {
-			kitui.Text(c, tok, "配置文件 "+preview.Target, kitui.RoleMeta)
-		}
-		if len(preview.DisabledPlugins) > 0 {
-			kitui.Text(c, tok, fmt.Sprintf("将替换 %d 个旧 Cognee 连接。", len(preview.DisabledPlugins)), kitui.RoleMeta)
-		}
-		renderPreviewBlockers(c, tok, preview.BlockerDetails, preview.Blockers)
+		renderConnectionPreviewSummary(c, tok, preview, false)
 		label, prepared := "确认连接", preview.Status == "prepared"
 		if prepared && preview.OK && sha == "" {
 			kitui.Text(c, tok, "接入预览缺少确认信息，请重新预览。", kitui.RoleMeta).TextColor(tok.Warning)
@@ -531,10 +566,7 @@ func (a *Controller) captureConnectionDetails(c *ui.Context, row AgentConnection
 			if canConsent && !consentOpen && row.Capture.State == "needs_permission" {
 				a.capturePermissionButton(c, row, "允许自动采集")
 			}
-			kitui.SmallButton(c, tok, "重新检测", kitui.IconRefresh, a.RefreshConnections).Label("重新检测自动采集：" + connectionName(row.Kind)).Disabled(s.Busy || s.Loading)
-			if s.Loading {
-				ui.Spinner(c).Size(13, 13).TextColor(tok.Accent)
-			}
+			a.refreshConnectionsControl(c, connectionName(row.Kind))
 		})
 	})
 }
@@ -565,10 +597,7 @@ func (a *Controller) hookTrustStepsCard(c *ui.Context, row AgentConnection, inse
 						kitui.Text(c, tok, "已复制", kitui.RoleMeta).TextColor(tok.OK).SingleLine()
 					})
 				}
-				kitui.SmallButton(c, tok, "重新检测", kitui.IconRefresh, a.RefreshConnections).Label("重新检测自动采集：" + hostName).Disabled(s.Busy || s.Loading)
-				if s.Loading {
-					ui.Spinner(c).Size(13, 13).TextColor(tok.Accent)
-				}
+				a.refreshConnectionsControl(c, hostName)
 			})
 		})
 	}

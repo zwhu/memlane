@@ -719,21 +719,7 @@ func (a *Controller) onboardingConnectionRowDetails(c *ui.Context, row AgentConn
 	}
 	if flow.PreviewOpen[row.ID] && preview.InstanceID != "" {
 		ui.Column(c).FillWidth().Padding(sp3).Margin(sp2, 0).Gap(sp1).Radius(radius).Background(tok.Fill1).Children(func() {
-			if preview.Target != "" {
-				kitui.Text(c, tok, bootstrap.RedactInstallerText(preview.Target), kitui.RoleMeta).Font(kitui.FontMono)
-			}
-			kitui.Text(c, tok, bootstrap.RedactInstallerText(firstNonEmptyText(preview.DiffSummary, preview.Summary, "加入 Memlane 的记忆采集与召回入口")), kitui.RoleMeta)
-			if preview.EnabledPlugin != "" {
-				kitui.Text(c, tok, "启用 "+bootstrap.RedactInstallerText(preview.EnabledPlugin), kitui.RoleMeta)
-			}
-			for _, plugin := range preview.DisabledPlugins {
-				kitui.Text(c, tok, "将停用旧插件："+bootstrap.RedactInstallerText(plugin), kitui.RoleMeta).TextColor(tok.Warning)
-			}
-			if preview.RepairSummary != "" {
-				kitui.Text(c, tok, bootstrap.RedactInstallerText(preview.RepairSummary), kitui.RoleMeta)
-			}
-			kitui.Text(c, tok, ternary(preview.BackupPlan != "", "备份位置 "+bootstrap.RedactInstallerText(preview.BackupPlan), "写入前自动备份原配置文件"), kitui.RoleMeta)
-			renderPreviewBlockers(c, tok, preview.BlockerDetails, preview.Blockers)
+			renderConnectionPreviewSummary(c, tok, preview, true)
 		})
 		if eligible && len(preview.DisabledPlugins) != 0 {
 			setMap(&flow.displayedLegacyPreviews, row.ID, preview)

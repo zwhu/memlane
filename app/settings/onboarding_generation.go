@@ -940,12 +940,16 @@ var (
 		"probe_output_invalid_schema": "验证回执格式无效", "ollama_native_schema_unverified": "Ollama 结构化能力回执缺失或不匹配",
 	}
 	validationBridgeErrors = map[string]string{
-		"pi_timeout": "Pi 模型请求超时", "pi_model_failed": "Pi 模型请求失败", "pi_authentication_required": "Pi 需要登录",
-		"codex_timeout": "Codex 模型请求超时", "codex_connection_failed": "Codex 连接失败", "codex_model_failed": "Codex 模型请求失败",
-		"antigravity_timeout": "Antigravity 模型请求超时", "antigravity_model_failed": "Antigravity 模型请求失败",
-		"traex_timeout": "TraeX 模型请求超时", "traex_connection_failed": "TraeX 连接失败", "traex_model_failed": "TraeX 模型请求失败",
+		"pi_authentication_required": "Pi 需要登录",
 	}
 )
+
+func validationBridgeErrorLabel(code string) string {
+	if label := validationBridgeErrors[code]; label != "" {
+		return label
+	}
+	return strings.TrimSuffix(generationValidationMessages[code], "。")
+}
 
 func generationValidationDiagnosticLine(v GenerationValidation) string {
 	var parts []string
@@ -961,7 +965,7 @@ func generationValidationDiagnosticLine(v GenerationValidation) string {
 	if label := validationDiagnosticCodes[v.DiagnosticCode]; label != "" && !slices.Contains(parts, label) {
 		parts = append(parts, label)
 	}
-	if label := validationBridgeErrors[v.BridgeErrorCode]; label != "" {
+	if label := validationBridgeErrorLabel(v.BridgeErrorCode); label != "" {
 		parts = append(parts, label)
 	}
 	if v.ProcessExitCode != nil && *v.ProcessExitCode != 0 {

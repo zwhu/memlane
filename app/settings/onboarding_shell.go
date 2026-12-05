@@ -989,17 +989,21 @@ func (a *Controller) onboardingEnvironment(c *ui.Context) {
 	}
 }
 
-func (a *Controller) onboardingReadyActions(c *ui.Context) {
-	tok, s := a.tokens(), &a.environment
-	var connected, awaiting int
-	for _, row := range a.integrations.Connections.Connections {
+func (a *Controller) countOnboardingConnectionStatuses(rows []AgentConnection) (verified, pending int) {
+	for _, row := range rows {
 		switch label, _ := a.onboardingConnectionStatus(row); label {
 		case "已生效":
-			connected++
+			verified++
 		case "待新会话":
-			awaiting++
+			pending++
 		}
 	}
+	return verified, pending
+}
+
+func (a *Controller) onboardingReadyActions(c *ui.Context) {
+	tok, s := a.tokens(), &a.environment
+	connected, awaiting := a.countOnboardingConnectionStatuses(a.integrations.Connections.Connections)
 	var states []string
 	if connected > 0 {
 		states = append(states, fmt.Sprintf("%d 个已连接", connected))
@@ -1033,15 +1037,7 @@ func (a *Controller) onboardingDoneContent(c *ui.Context, primary string, disabl
 		setupDescription(tok, c, "本地记忆服务正在运行。关闭窗口后它会在菜单栏继续工作。")
 	})
 	rows := a.onboardingConnectionRows()
-	var verified, pending int
-	for _, row := range rows {
-		switch label, _ := a.onboardingConnectionStatus(row); label {
-		case "已生效":
-			verified++
-		case "待新会话":
-			pending++
-		}
-	}
+	verified, pending := a.countOnboardingConnectionStatuses(rows)
 	connectionSummary, connectionDot := "暂未接入", ""
 	if len(rows) > 0 {
 		connectionSummary = fmt.Sprintf("%d 个已生效 · %d 个待新会话", verified, pending)
@@ -1235,13 +1231,14 @@ func (a *Controller) setupDeferredGenerationBanner(c *ui.Context, showAction boo
 	if a.initialSetup || !a.isSetupOnlyRuntime() {
 		return
 	}
-	ui.Row(c.Key("setup-deferred-generation-banner")).FillWidth().Shrink(0).Padding(sp2, sp3).Gap(sp2).AlignItems(ui.Center).
-		Background(tok.Fill1).Border(1, tok.Border).Radius(radius).Children(func() {
-		kitui.Text(c, tok, "尚未配置记忆提炼模型，新会话暂不自动提炼", kitui.RoleMeta).Grow(1).MinWidth(0)
-		if showAction {
-			kitui.SmallButton(c, tok, "立即配置", nil, a.openSettingsFromDeferredBanner)
-		}
-	})
+	kitui.Row(c, tok, kitui.RowOptions{
+		Key: "setup-deferred-generation-banner", Desc: "尚未配置记忆提炼模型，新会话暂不自动提炼",
+		Control: func() {
+			if showAction {
+				kitui.SmallButton(c, tok, "立即配置", nil, a.openSettingsFromDeferredBanner)
+			}
+		},
+	}).Background(tok.Fill1).Border(1, tok.Border).Radius(radius)
 }
 
 func (a *Controller) showSetupDeferredToast(inSettings bool) bool {
