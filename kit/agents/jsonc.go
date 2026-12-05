@@ -123,6 +123,9 @@ func decodeJSONObject(clean []byte) (map[string]any, error) {
 // The decoder has already validated the document. Walk its object members in
 // source order, reading other values as opaque spans.
 func jsonObjectSpans(d *json.Decoder, clean []byte, trailing map[int]int, start int) jsonNode {
+	skipSpace := func(offset int) int {
+		return len(clean) - len(bytes.TrimLeft(clean[offset:], " \r\n\t"))
+	}
 	node := jsonNode{start: start}
 	_, _ = d.Token()
 	for d.More() {
@@ -131,8 +134,7 @@ func jsonObjectSpans(d *json.Decoder, clean []byte, trailing map[int]int, start 
 		key, _ := d.Token()
 		keyEnd := int(d.InputOffset())
 		colon := keyEnd + bytes.IndexByte(clean[keyEnd:], ':')
-		valueStart := colon + 1
-		valueStart += len(clean[valueStart:]) - len(bytes.TrimLeft(clean[valueStart:], " \r\n\t"))
+		valueStart := skipSpace(colon + 1)
 		child := jsonNode{start: valueStart, close: -1}
 		if clean[valueStart] == '{' {
 			child = jsonObjectSpans(d, clean, trailing, valueStart)
@@ -143,7 +145,7 @@ func jsonObjectSpans(d *json.Decoder, clean []byte, trailing map[int]int, start 
 		}
 
 		// Inspect the source comma even when it was masked as trailing.
-		tail := child.end + len(clean[child.end:]) - len(bytes.TrimLeft(clean[child.end:], " \r\n\t"))
+		tail := skipSpace(child.end)
 		comma := -1
 		if clean[tail] == ',' {
 			comma = tail
@@ -247,23 +249,9 @@ func PreviewJSONEdit(path string, mutator func(map[string]any) error, summary st
 	if err := mutator(after); err != nil {
 		return EditPreview{}, err
 	}
-	var result []byte
-	if node.close < 0 {
-		result = raw
-		if len(after) != 0 {
-			formatted, err := json.MarshalIndent(after, "", "  ")
-			if err != nil {
-				return EditPreview{}, err
-			}
-			result = append(formatted, '\n')
-		}
-	} else {
-		spans, err := jsonSpans(node, before, after)
-		if err != nil {
-			return EditPreview{}, err
-		}
-		slices.SortStableFunc(spans, func(a, b spanEdit) int { return a.start - b.start })
-		result = []byte(applySpans(string(raw), spans))
+	result, err := writeJSONEdit(raw, node, before, after)
+	if err != nil {
+		return EditPreview{}, err
 	}
 	actual, err := ParseJSONC(result)
 	if err != nil {
@@ -274,8 +262,24 @@ func PreviewJSONEdit(path string, mutator func(map[string]any) error, summary st
 		return EditPreview{}, err
 	}
 	b, err := json.Marshal(actual)
-	if err != nil || string(a) != string(b) {
+	if err != nil || !bytes.Equal(a, b) {
 		return EditPreview{}, fmt.Errorf("JSON edit did not preserve the intended document")
 	}
 	return previewEdit(path, raw, result, summary), nil
+}
+
+func writeJSONEdit(raw []byte, node jsonNode, before, after map[string]any) ([]byte, error) {
+	if node.close < 0 {
+		if len(after) == 0 {
+			return raw, nil
+		}
+		formatted, err := json.MarshalIndent(after, "", "  ")
+		return append(formatted, '\n'), err
+	}
+	spans, err := jsonSpans(node, before, after)
+	if err != nil {
+		return nil, err
+	}
+	slices.SortStableFunc(spans, func(a, b spanEdit) int { return a.start - b.start })
+	return []byte(applySpans(string(raw), spans)), nil
 }

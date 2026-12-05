@@ -32,37 +32,37 @@ func ListModelOptions(ctx context.Context, kind, executable, home string) (optio
 	}
 	opts := ExecOptions{BridgeKind: kind, Executable: runtime.Executable, LauncherDir: runtime.LauncherDir, AuthHome: runtime.Home,
 		TempPrefix: "agent-catalog", ProcessingEnvKey: "AGENT_BRIDGE_PROCESSING_SESSION", Environ: os.Getenv, IdleTimeout: 10 * time.Second}
-	w, err := createWorkspace(opts, "agent", "catalog_workspace_unavailable")
+	driver := catalogDriver
+	driver.kind = kind
+	if kind == agents.HostPi {
+		driver.args = piRPCArgs
+	}
+	w, err := driver.workspace(opts)
 	if err != nil {
 		return nil, err
 	}
 	defer w.close(&err)
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	var args []string
 	if kind == agents.HostPi {
 		if err = stagePiIdentity(opts, w); err != nil {
 			return nil, err
 		}
-		args = piRPCArgs()
 	} else {
 		auth, e := agents.SafeReadFile(codexAuthPath(opts), 1<<20)
-		if e != nil {
+		if e != nil || stageCodexAuth(opts, w, auth) != nil {
 			return nil, fault("catalog_auth_unavailable", 409)
 		}
-		if err = stageCodexAuth(opts, w, auth); err != nil {
-			return nil, fault("catalog_auth_unavailable", 409)
-		}
-		args = []string{"app-server", "--stdio"}
 	}
-	t, err := w.start(ctx, NewActivityClock(opts.IdleTimeout), true, opts, kind, args, 8<<20, 32<<20)
+	t, err := w.start(ctx, opts, NewActivityClock(opts.IdleTimeout))
 	if err != nil {
 		return nil, err
 	}
+	r := &rpc{transport: t}
 	if kind == agents.HostPi {
-		return listPiModels(ctx, &piRPC{transport: t})
+		return listPiModels(ctx, r)
 	}
-	return listAppServerModels(ctx, &rpc{transport: t})
+	return listAppServerModels(ctx, r)
 }
 
 func catalogText(v any) string {
@@ -94,11 +94,12 @@ func listAppServerModels(ctx context.Context, r *rpc) ([]ModelOption, error) {
 			if m["hidden"] == true {
 				continue
 			}
-			option := ModelOption{Model: catalogText(m["model"]), DisplayName: catalogText(m["displayName"]), DefaultReasoningEffort: catalogText(m["defaultReasoningEffort"]), ReasoningEfforts: []string{}}
-			if option.Model == "" {
+			model := catalogText(m["model"])
+			if model == "" {
 				continue
 			}
-			option.DisplayName = cmp.Or(option.DisplayName, option.Model)
+			option := ModelOption{Model: model, DisplayName: cmp.Or(catalogText(m["displayName"]), model),
+				DefaultReasoningEffort: catalogText(m["defaultReasoningEffort"]), ReasoningEfforts: []string{}}
 			efforts, _ := m["supportedReasoningEfforts"].([]any)
 			for _, item := range efforts {
 				if effort := catalogText(object(item)["reasoningEffort"]); optionIdentifier.MatchString(effort) {
@@ -119,8 +120,8 @@ func listAppServerModels(ctx context.Context, r *rpc) ([]ModelOption, error) {
 	}
 }
 
-func listPiModels(ctx context.Context, p *piRPC) ([]ModelOption, error) {
-	page, err := p.call(ctx, "get_available_models", nil)
+func listPiModels(ctx context.Context, p *rpc) ([]ModelOption, error) {
+	page, err := p.call(ctx, p.process.Clock, "get_available_models", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -135,12 +136,11 @@ func listPiModels(ctx context.Context, p *piRPC) ([]ModelOption, error) {
 		if (provider != "deepseek" && provider != "ollama") || model == "" || m["api"] != "openai-completions" {
 			continue
 		}
-		option := ModelOption{Provider: provider, Model: model, DisplayName: catalogText(m["name"]), ReasoningEfforts: []string{}}
-		option.DisplayName = cmp.Or(option.DisplayName, option.Model)
-		if _, err = p.call(ctx, "set_model", map[string]any{"provider": provider, "modelId": model}); err != nil {
+		option := ModelOption{Provider: provider, Model: model, DisplayName: cmp.Or(catalogText(m["name"]), model), ReasoningEfforts: []string{}}
+		if _, err = p.call(ctx, p.process.Clock, "set_model", map[string]any{"provider": provider, "modelId": model}); err != nil {
 			return nil, err
 		}
-		reply, err := p.call(ctx, "get_available_thinking_levels", nil)
+		reply, err := p.call(ctx, p.process.Clock, "get_available_thinking_levels", nil)
 		if err != nil {
 			return nil, err
 		}

@@ -24,14 +24,10 @@ func ReadCodexThreadNames(ctx context.Context, profile string, ids []string, sea
 	var path string
 	version := -1
 	for _, entry := range entries {
-		name := entry.Name()
-		if !strings.HasPrefix(name, "state_") || !strings.HasSuffix(name, ".sqlite") {
-			continue
-		}
-		part := strings.TrimSuffix(strings.TrimPrefix(name, "state_"), ".sqlite")
-		v, err := strconv.Atoi(part)
-		if err == nil && v > version {
-			version, path = v, filepath.Join(profile, name)
+		if part, ok := stateDBVersion(entry.Name()); ok {
+			if v, err := strconv.Atoi(part); err == nil && v > version {
+				version, path = v, filepath.Join(profile, entry.Name())
+			}
 		}
 	}
 	if path == "" {
@@ -40,6 +36,12 @@ func ReadCodexThreadNames(ctx context.Context, profile string, ids []string, sea
 	return ReadHostSessionDB(path, func(db *sql.DB) ([]CodexThreadName, error) {
 		return selectCodexNames(ctx, db, ids, search)
 	})
+}
+
+func stateDBVersion(name string) (string, bool) {
+	part, prefix := strings.CutPrefix(name, "state_")
+	part, suffix := strings.CutSuffix(part, ".sqlite")
+	return part, prefix && suffix
 }
 
 func selectCodexNames(ctx context.Context, db *sql.DB, ids []string, search string) ([]CodexThreadName, error) {

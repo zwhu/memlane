@@ -19,8 +19,6 @@ var disabledFeatures = []string{
 
 var traeExecDisabledFeatures = []string{"code_mode", "code_mode_only", "model_fallback_scheduler", "step_model_switching"}
 
-func traeFeatureFallback(name string) bool { return name != "view_image" && name != "remote_plugin" }
-
 type featureKey struct {
 	executable, kind string
 	dev, ino         uint64
@@ -58,6 +56,15 @@ func cacheFeatureEntry(entry *featureEntry) {
 		delete(featureCache.entries, oldest.Value.(*featureEntry).key)
 		featureCache.order.Remove(oldest)
 	}
+}
+
+func discoverFeatures(ctx context.Context, opts ExecOptions, clock *ActivityClock) (featureKey, map[string]bool, error) {
+	key, err := featureIdentity(opts)
+	if err != nil {
+		return key, nil, fault("codex_process_unavailable", 503)
+	}
+	supported, err := getFeatures(ctx, opts, key, clock)
+	return key, supported, err
 }
 
 func getFeatures(ctx context.Context, opts ExecOptions, key featureKey, clock *ActivityClock) (map[string]bool, error) {
@@ -107,7 +114,7 @@ func selectedFeatures(key featureKey, supported, excluded map[string]bool) []str
 		if excluded[name] {
 			continue
 		}
-		if supported != nil && supported[name] || supported == nil && (key.kind != "traex" || traeFeatureFallback(name)) {
+		if supported != nil && supported[name] || supported == nil && (key.kind != "traex" || name != "view_image" && name != "remote_plugin") {
 			selected = append(selected, name)
 		}
 	}
@@ -131,7 +138,7 @@ func probeFeatures(ctx context.Context, opts ExecOptions, clock *ActivityClock) 
 			supported = nil
 		}
 	}()
-	w, e := createWorkspace(opts, "probe", "codex_process_unavailable")
+	w, e := featureProbeDriver.workspace(opts)
 	if e != nil {
 		return nil, e
 	}
@@ -166,8 +173,8 @@ var unknownFeaturePatterns = []*regexp.Regexp{
 
 func unknownStartupFeature(stderr []byte, candidates []string) string {
 	for _, line := range strings.Split(string(stderr), "\n") {
+		lower := strings.ToLower(line)
 		for i, pattern := range unknownFeaturePatterns {
-			lower := strings.ToLower(line)
 			if i == 2 && !strings.Contains(lower, "features") && !strings.Contains(lower, "config.toml") && !strings.Contains(lower, "traecli.toml") {
 				continue
 			}

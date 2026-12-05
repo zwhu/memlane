@@ -293,17 +293,24 @@ func takeCommandOption(words []string, takesValue []string) (commandOption, []st
 	return option, words
 }
 
-func commandOptions(words []string, takesValue ...string) ([]commandOption, []string) {
-	var options []commandOption
-	for len(words) > 0 && strings.HasPrefix(words[0], "-") && words[0] != "-" {
-		if words[0] == "--" {
-			return options, words[1:]
-		}
+func hasCommandOption(words []string) bool {
+	return len(words) > 0 && strings.HasPrefix(words[0], "-") && words[0] != "-"
+}
+
+func appendCommandOptions(options []commandOption, words, takesValue []string) ([]commandOption, []string) {
+	for hasCommandOption(words) && words[0] != "--" {
 		var option commandOption
 		option, words = takeCommandOption(words, takesValue)
 		options = append(options, option)
 	}
-	return options, words
+	return options, afterOptionTerminator(words)
+}
+
+func afterOptionTerminator(words []string) []string {
+	if len(words) > 0 && words[0] == "--" {
+		return words[1:]
+	}
+	return words
 }
 
 func matchFirstTarget(words []string, matches func(string) bool) bool {
@@ -320,62 +327,65 @@ func matchCommandWords(words []string, matches func(string) bool, depth int) boo
 		}
 		program := filepath.Base(words[0])
 		args := words[1:]
-		if flags, ok := wrapperFlags[program]; ok {
-			words = unwrapCommand(program, args, flags)
+		if wrapper, ok := commandWrappers[program]; ok {
+			words = wrapper.unwrap(args)
 			continue
 		}
 		switch program {
 		case "sh", "bash", "zsh", "dash", "ksh", "fish":
 			return matchShellTarget(args, matches, depth)
-		case "node", "bun", "deno", "tsx", "ts-node":
-			return matchJSTarget(program, args, matches)
-		case "npx", "pnpx", "uvx", "pipx", "uv":
-			return matchRunnerTarget(program, args, matches, depth)
-		default:
-			if flags, ok := scriptInterpreters[program]; ok {
-				return matchScriptTarget(flags, args, matches)
-			}
-			return pythonExecutable.MatchString(program) && matchPythonTarget(args, matches)
 		}
+		if runner, ok := commandRunners[program]; ok {
+			return runner.match(args, matches, depth)
+		}
+		if script, ok := scriptInterpreters[program]; ok {
+			return script.match(args, matches)
+		}
+		return pythonExecutable.MatchString(program) && matchPythonTarget(args, matches)
 	}
 	return false
 }
 
-var wrapperFlags = map[string][]string{
-	"env":     {"-u", "--unset", "-C", "--chdir"},
-	"exec":    {"-a"},
-	"time":    {"-f", "--format", "-o", "--output"},
-	"nice":    {"-n", "--adjustment"},
-	"timeout": {"-s", "--signal", "-k", "--kill-after"},
-	"sudo":    {"-u", "--user", "-g", "--group", "-C", "-D", "-R", "-p", "-r", "-t", "-T", "--chdir"},
-	"nohup":   nil,
-	"command": nil,
+type commandWrapper struct {
+	values, nonExecuting []string
+	skipOperand          bool
 }
 
-var nonExecutingWrapperFlags = map[string][]string{
-	"command": {"-v", "-V"},
-	"sudo":    {"-v", "--validate", "-l", "--list", "-e", "--edit", "-h", "--help", "-V", "--version"},
+var commandWrappers = map[string]commandWrapper{
+	"env":     {values: []string{"-u", "--unset", "-C", "--chdir"}},
+	"exec":    {values: []string{"-a"}},
+	"time":    {values: []string{"-f", "--format", "-o", "--output"}},
+	"nice":    {values: []string{"-n", "--adjustment"}},
+	"timeout": {values: []string{"-s", "--signal", "-k", "--kill-after"}, skipOperand: true},
+	"sudo": {
+		values:       []string{"-u", "--user", "-g", "--group", "-C", "-D", "-R", "-p", "-r", "-t", "-T", "--chdir"},
+		nonExecuting: []string{"-v", "--validate", "-l", "--list", "-e", "--edit", "-h", "--help", "-V", "--version"},
+	},
+	"nohup":   {},
+	"command": {nonExecuting: []string{"-v", "-V"}},
 }
 
-func unwrapCommand(program string, args, valueFlags []string) []string {
-	opts, rest := commandOptions(args, valueFlags...)
-	for _, opt := range opts {
-		if slices.Contains(nonExecutingWrapperFlags[program], opt.name) {
+func (wrapper commandWrapper) unwrap(args []string) []string {
+	for hasCommandOption(args) && args[0] != "--" {
+		var option commandOption
+		option, args = takeCommandOption(args, wrapper.values)
+		if slices.Contains(wrapper.nonExecuting, option.name) {
 			return nil
 		}
 	}
-	if program == "timeout" && len(rest) > 0 {
-		return rest[1:]
+	args = afterOptionTerminator(args)
+	if wrapper.skipOperand && len(args) > 0 {
+		return args[1:]
 	}
-	return rest
+	return args
 }
 
 func matchShellTarget(args []string, matches func(string) bool, depth int) bool {
 	stdin := false
-	for len(args) > 0 && strings.HasPrefix(args[0], "-") && args[0] != "-" {
+	for hasCommandOption(args) {
 		flag := args[0]
 		if flag == "--" {
-			return !stdin && matchFirstTarget(args[1:], matches)
+			break
 		}
 		if flag == "--command" || !strings.HasPrefix(flag, "--") && strings.Contains(flag, "c") {
 			return len(args) > 1 && shellCommandMatches(args[1], matches, depth+1)
@@ -383,14 +393,11 @@ func matchShellTarget(args []string, matches func(string) bool, depth int) bool 
 		stdin = stdin || flag == "-s"
 		_, args = takeCommandOption(args, []string{"-o", "-O", "--rcfile", "--init-file"})
 	}
-	return !stdin && matchFirstTarget(args, matches)
+	return !stdin && matchFirstTarget(afterOptionTerminator(args), matches)
 }
 
 func matchPythonTarget(args []string, matches func(string) bool) bool {
-	for len(args) > 0 && strings.HasPrefix(args[0], "-") && args[0] != "-" {
-		if args[0] == "--" {
-			return matchFirstTarget(args[1:], matches)
-		}
+	for hasCommandOption(args) && args[0] != "--" {
 		// CPython accepts a run of short flags before a value-taking flag.
 		if flag := args[0]; !strings.HasPrefix(flag, "--") {
 			if i := strings.IndexAny(flag[1:], "cmWX"); i > 0 {
@@ -406,7 +413,7 @@ func matchPythonTarget(args []string, matches func(string) bool) bool {
 			return false
 		}
 	}
-	return matchFirstTarget(args, matches)
+	return matchFirstTarget(afterOptionTerminator(args), matches)
 }
 
 var jsValueOptions = []string{
@@ -429,53 +436,45 @@ var jsValueOptions = []string{
 var jsModuleFlags = []string{"-r", "--require", "--import", "--loader", "--experimental-loader", "--preload"}
 var jsInlineFlags = []string{"-e", "--eval", "-p", "--print"}
 
-func matchJSTarget(program string, args []string, matches func(string) bool) bool {
-	flags := scriptFlags{values: jsValueOptions, inline: jsInlineFlags, imports: jsModuleFlags}
-	if program == "node" {
-		flags.inline = append(slices.Clone(jsInlineFlags), "-c", "--check")
-	} else {
-		flags.values = append(slices.Clone(jsValueOptions), "-c")
-	}
-	options, rest := commandOptions(args, flags.values...)
-	if matched, stop := matchScriptOptions(flags, options, matches, false); stop {
-		return matched
-	}
-	if (program == "bun" || program == "deno") && len(rest) > 0 && rest[0] == "run" {
-		subOptions, args := commandOptions(rest[1:], flags.values...)
-		if matched, stop := matchScriptOptions(flags, subOptions, matches, false); stop {
-			return matched
-		}
-		rest = args
-	}
-	return matchFirstTarget(rest, matches)
+var runnerValueFlags = []string{
+	"-p", "--package", "--from", "--with", "--with-editable", "--with-requirements",
+	"--python", "--spec", "--pip-args", "--index", "--index-url", "--extra-index-url",
+	"--project", "--directory", "--resolution", "--prerelease", "--cache-dir", "-c", "--call",
 }
 
-func matchRunnerTarget(program string, args []string, matches func(string) bool, depth int) bool {
-	valueFlags := []string{"-p", "--package", "--from", "--with", "--with-editable", "--with-requirements",
-		"--python", "--spec", "--pip-args", "--index", "--index-url", "--extra-index-url", "--project", "--directory",
-		"--resolution", "--prerelease", "--cache-dir", "-c", "--call"}
-	options, rest := commandOptions(args, valueFlags...)
-	isRun := (program == "uv" || program == "pipx") && len(rest) > 0 && rest[0] == "run"
-	if isRun {
-		var runOptions []commandOption
-		runOptions, rest = commandOptions(rest[1:], valueFlags...)
-		options = append(options, runOptions...)
-	} else if program == "uv" || program == "pipx" {
-		return false
+type commandRunner struct {
+	runSubcommand, packageTarget, shellCall bool
+}
+
+var commandRunners = map[string]commandRunner{
+	"npx":  {packageTarget: true, shellCall: true},
+	"pnpx": {packageTarget: true, shellCall: true},
+	"uvx":  {packageTarget: true},
+	"pipx": {packageTarget: true, runSubcommand: true},
+	"uv":   {runSubcommand: true},
+}
+
+func (runner commandRunner) match(args []string, matches func(string) bool, depth int) bool {
+	options, rest := appendCommandOptions(nil, args, runnerValueFlags)
+	if runner.runSubcommand {
+		if len(rest) == 0 || rest[0] != "run" {
+			return false
+		}
+		options, rest = appendCommandOptions(options, rest[1:], runnerValueFlags)
 	}
 	for _, opt := range options {
 		switch opt.name {
 		case "-p", "--package", "--from", "--spec":
-			if program != "uv" && matches(opt.value) {
+			if runner.packageTarget && matches(opt.value) {
 				return true
 			}
 		case "-c", "--call":
-			if (program == "npx" || program == "pnpx") && shellCommandMatches(opt.value, matches, depth+1) {
+			if runner.shellCall && shellCommandMatches(opt.value, matches, depth+1) {
 				return true
 			}
 		}
 	}
-	if isRun {
+	if runner.runSubcommand {
 		return matchCommandWords(rest, matches, depth+1)
 	}
 	return matchFirstTarget(rest, matches)
@@ -483,6 +482,14 @@ func matchRunnerTarget(program string, args []string, matches func(string) bool,
 
 type scriptFlags struct {
 	values, inline, targets, imports []string
+	runSubcommand, scanAfterInline   bool
+}
+
+var jsScriptValues = append(slices.Clone(jsValueOptions), "-c")
+
+func jsScript(runSubcommand bool) scriptFlags {
+	return scriptFlags{values: jsScriptValues, inline: jsInlineFlags, imports: jsModuleFlags,
+		runSubcommand: runSubcommand, scanAfterInline: true}
 }
 
 var scriptInterpreters = map[string]scriptFlags{
@@ -490,30 +497,36 @@ var scriptInterpreters = map[string]scriptFlags{
 	"perl":      {values: []string{"-e", "-E", "-I", "-M", "-m"}, inline: []string{"-e", "-E"}, imports: []string{"-M", "-m"}},
 	"php":       {values: []string{"-r", "-f", "-d", "-c", "-B", "-R", "-F", "-E"}, inline: []string{"-r", "-B", "-R", "-E"}, targets: []string{"-f", "-F"}},
 	"osascript": {values: []string{"-e", "-l", "-s"}, inline: []string{"-e"}},
+	"node":      {values: jsValueOptions, inline: append(slices.Clone(jsInlineFlags), "-c", "--check"), imports: jsModuleFlags, scanAfterInline: true},
+	"bun":       jsScript(true), "deno": jsScript(true), "tsx": jsScript(false), "ts-node": jsScript(false),
 }
 
-func matchScriptTarget(flags scriptFlags, args []string, matches func(string) bool) bool {
-	options, script := commandOptions(args, flags.values...)
-	if matched, stop := matchScriptOptions(flags, options, matches, true); stop {
-		return matched
-	}
-	return matchFirstTarget(script, matches)
-}
-
-func matchScriptOptions(flags scriptFlags, options []commandOption, matches func(string) bool, inlineStops bool) (matched, stop bool) {
+func (flags scriptFlags) match(args []string, matches func(string) bool) bool {
 	inline := false
-	for _, opt := range options {
-		switch {
-		case slices.Contains(flags.inline, opt.name):
-			if inlineStops {
-				return false, true
+	for {
+		for hasCommandOption(args) && args[0] != "--" {
+			var opt commandOption
+			opt, args = takeCommandOption(args, flags.values)
+			switch {
+			case slices.Contains(flags.inline, opt.name):
+				if !flags.scanAfterInline {
+					return false
+				}
+				inline = true
+			case slices.Contains(flags.targets, opt.name):
+				return matches(opt.value)
+			case slices.Contains(flags.imports, opt.name) && matches(opt.value):
+				return true
 			}
-			inline = true
-		case slices.Contains(flags.targets, opt.name):
-			return matches(opt.value), true
-		case slices.Contains(flags.imports, opt.name) && matches(opt.value):
-			return true, true
 		}
+		if inline {
+			return false
+		}
+		args = afterOptionTerminator(args)
+		if !flags.runSubcommand || len(args) == 0 || args[0] != "run" {
+			return matchFirstTarget(args, matches)
+		}
+		args = args[1:]
+		flags.runSubcommand = false
 	}
-	return false, inline
 }

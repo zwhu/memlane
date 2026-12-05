@@ -134,28 +134,16 @@ func (w *codexWorker) runTurn(ctx context.Context, opts ExecOptions, req *Parsed
 	if e != nil {
 		return "", w.rpc.issued, e
 	}
-	for {
-		row, e := w.rpc.read(ctx, reqClock)
-		if e != nil {
-			if interrupted(e) && thread.thread != "" && thread.active() != "" {
-				w.rpc.interrupt(map[string]any{
-					"method": "turn/interrupt",
-					"id":     w.rpc.seq + 1,
-					"params": map[string]any{"threadId": thread.thread, "turnId": thread.active()},
-				})
-			}
-			return "", true, e
+	if err := w.rpc.readTurn(ctx, reqClock, func(row map[string]any) (bool, bool, error) {
+		return thread.consume(row, id, opts)
+	}); err != nil {
+		if interrupted(err) && thread.thread != "" && thread.active() != "" {
+			w.rpc.interrupt(map[string]any{
+				"method": "turn/interrupt", "id": w.rpc.seq + 1,
+				"params": map[string]any{"threadId": thread.thread, "turnId": thread.active()},
+			})
 		}
-		finished, progressed, e := thread.consume(row, id, opts)
-		if e != nil {
-			return "", true, withPhase(e, DispatchPhaseTerminal)
-		}
-		if progressed {
-			reqClock.Touch()
-		}
-		if finished {
-			break
-		}
+		return "", true, err
 	}
 	out, err = w.rpc.validateOutput(ctx, reqClock, thread.final, req)
 	return out, true, err
@@ -179,10 +167,9 @@ func newCodexWorkerPool(cfg codexPoolConfig) *codexWorkerPool {
 		cfg.elapsed = elapsedNow
 	}
 	if cfg.sweepInterval <= 0 {
+		cfg.sweepInterval = defaultCodexSweepInterval
 		if cfg.idleTimeout > 0 {
-			cfg.sweepInterval = min(defaultCodexSweepInterval, max(10*time.Millisecond, cfg.idleTimeout/2))
-		} else {
-			cfg.sweepInterval = defaultCodexSweepInterval
+			cfg.sweepInterval = min(cfg.sweepInterval, max(10*time.Millisecond, cfg.idleTimeout/2))
 		}
 	}
 	p := &codexWorkerPool{

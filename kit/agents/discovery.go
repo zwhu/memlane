@@ -1,9 +1,8 @@
 package agents
 
 import (
-	"bytes"
 	"encoding/xml"
-	"io"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -64,71 +63,114 @@ type HostSpec struct {
 	DocsURL                               string
 }
 
-var hostSpecs = []HostSpec{
+// Keep host capabilities alongside discovery metadata. The public specification
+// remains a value type and does not expose the registry's internal slices.
+type hostDefinition struct {
+	HostSpec
+	hookFile, extraTrustState   string
+	conflictFiles, conflictDirs string
+	model                       modelSpec
+	editorStorage               []string
+	profileHistory              string
+}
+
+type modelSpec struct {
+	config, provider, modelKey, authFile string
+	sessionDir                           string
+	sessionEnv                           []string
+}
+
+var hostSpecs = []hostDefinition{
 	{
-		Kind: "trae_ide", DisplayName: "TRAE CN",
-		Apps: []string{"Trae CN.app", "TRAE CN.app"}, BundleExecutable: "Contents/MacOS/Electron",
-		ProfileRelativePath: ".trae-cn", SupportsCapture: true, DocsURL: "https://www.trae.cn/",
+		HostSpec: HostSpec{Kind: HostTraeIDE, DisplayName: "TRAE CN",
+			Apps: []string{"Trae CN.app", "TRAE CN.app"}, BundleExecutable: "Contents/MacOS/Electron",
+			ProfileRelativePath: ".trae-cn", SupportsCapture: true, DocsURL: "https://www.trae.cn/",
+		},
+		conflictFiles: "settings.json mcp.json mcp_config.json hooks.json User/settings.json User/mcp.json", conflictDirs: "extensions plugins",
+		editorStorage: []string{"Trae CN", "TRAE CN"},
 	},
 	{
-		Kind: "codex", DisplayName: "Codex",
-		Commands: []string{"codex"}, Apps: []string{"Codex.app", "ChatGPT.app"}, BundleExecutable: "Contents/Resources/codex-cli/bin/codex",
-		ProfileRelativePath: ".codex", ProfileEnvironment: []string{"CODEX_HOME"},
-		SupportsCapture: true, SupportsProcessingCLI: true, BundlesProcessingCLI: true,
-		InstallCommand: "npm i -g @openai/codex",
-		DocsURL:        "https://developers.openai.com/codex/cli",
+		HostSpec: HostSpec{Kind: HostCodex, DisplayName: "Codex",
+			Commands: []string{"codex"}, Apps: []string{"Codex.app", "ChatGPT.app"}, BundleExecutable: "Contents/Resources/codex-cli/bin/codex",
+			ProfileRelativePath: ".codex", ProfileEnvironment: []string{"CODEX_HOME"},
+			SupportsCapture: true, SupportsProcessingCLI: true, BundlesProcessingCLI: true,
+			InstallCommand: "npm i -g @openai/codex",
+			DocsURL:        "https://developers.openai.com/codex/cli",
+		},
+		hookFile: "hooks.json", conflictDirs: "plugins", profileHistory: "sessions",
+		model: modelSpec{config: "config.toml", provider: "openai", modelKey: "model", authFile: "auth.json",
+			sessionEnv: []string{"CODEX_THREAD_ID", "CODEX_SESSION_ID"}},
 	},
 	{
-		Kind: "pi", DisplayName: "pi",
-		Commands: []string{"pi"}, ProfileRelativePath: ".pi/agent", ProfileEnvironment: []string{"PI_CODING_AGENT_DIR"},
-		SupportsCapture: true, SupportsProcessingCLI: true,
-		InstallCommand: "npm i -g @mariozechner/pi-coding-agent",
-		DocsURL:        "https://github.com/badlogic/pi-mono",
+		HostSpec: HostSpec{Kind: HostPi, DisplayName: "pi",
+			Commands: []string{"pi"}, ProfileRelativePath: ".pi/agent", ProfileEnvironment: []string{"PI_CODING_AGENT_DIR"},
+			SupportsCapture: true, SupportsProcessingCLI: true,
+			InstallCommand: "npm i -g @mariozechner/pi-coding-agent",
+			DocsURL:        "https://github.com/badlogic/pi-mono",
+		},
+		conflictFiles: "settings.json hooks.json mcp.json", conflictDirs: "extensions packages", profileHistory: "sessions",
+		model: modelSpec{config: "settings.json", modelKey: "defaultModel", authFile: "auth.json"},
 	},
 	{
-		Kind: "traex", DisplayName: "TRAE CLI",
-		Commands: []string{"traecli", "traex", "trae-cli"}, ProfileRelativePath: ".trae", ProfileEnvironment: []string{"TRAE_HOME", "TRAECLI_HOME"},
-		SupportsCapture: true, SupportsProcessingCLI: true,
-		InstallCommand: "curl -fsSL https://lf-cdn.trae.com.cn/obj/trae-com-cn/pkg/cli/install.sh | bash",
-		DocsURL:        "https://www.trae.cn/",
+		HostSpec: HostSpec{Kind: HostTraeX, DisplayName: "TRAE CLI",
+			Commands: []string{"traecli", "traex", "trae-cli"}, ProfileRelativePath: ".trae", ProfileEnvironment: []string{"TRAE_HOME", "TRAECLI_HOME"},
+			SupportsCapture: true, SupportsProcessingCLI: true,
+			InstallCommand: "curl -fsSL https://lf-cdn.trae.com.cn/obj/trae-com-cn/pkg/cli/install.sh | bash",
+			DocsURL:        "https://www.trae.cn/",
+		},
+		hookFile: "cli/hooks.json", extraTrustState: "cli/traecli.toml",
+		conflictFiles: "hooks.json mcp_config.json cli/mcp_config.json", conflictDirs: "plugins cli/plugins extensions",
+		model: modelSpec{config: "traecli.toml", provider: "trae", modelKey: "model", authFile: "cli/auth.json",
+			sessionDir: "cli", sessionEnv: []string{"TRAE_THREAD_ID", "TRAE_SESSION_ID", "CODEX_THREAD_ID"}},
 	},
 	{
-		Kind: "antigravity", DisplayName: "Antigravity",
-		Commands: []string{"agy"}, Apps: []string{"Gemini.app"}, BundleExecutable: "Contents/Helpers/agy",
-		ProfileRelativePath: ".gemini/config", SupportsCapture: true, SupportsProcessingCLI: true, BundlesProcessingCLI: true,
-		DocsURL: "https://gemini.google.com/",
+		HostSpec: HostSpec{Kind: HostAntigravity, DisplayName: "Antigravity",
+			Commands: []string{"agy"}, Apps: []string{"Gemini.app"}, BundleExecutable: "Contents/Helpers/agy",
+			ProfileRelativePath: ".gemini/config", SupportsCapture: true, SupportsProcessingCLI: true, BundlesProcessingCLI: true,
+			DocsURL: "https://gemini.google.com/",
+		},
+		conflictFiles: "config.json hooks.json mcp_config.json settings.json", conflictDirs: "plugins extensions",
+		model: modelSpec{config: "antigravity-cli/settings.json", provider: "google", modelKey: "model"},
 	},
 	{
-		Kind: "claude_code", DisplayName: "Claude Code", Commands: []string{"claude"}, Apps: []string{"Claude.app"},
-		ProfileRelativePath: ".claude", ProfileEnvironment: []string{"CLAUDE_CONFIG_DIR"}, SupportsCapture: true,
+		HostSpec: HostSpec{Kind: HostClaudeCode, DisplayName: "Claude Code", Commands: []string{"claude"}, Apps: []string{"Claude.app"},
+			ProfileRelativePath: ".claude", ProfileEnvironment: []string{"CLAUDE_CONFIG_DIR"}, SupportsCapture: true,
+		},
+		conflictFiles: "settings.json settings.local.json .mcp.json mcp.json hooks.json plugins/installed_plugins.json",
+		conflictDirs:  "plugins", profileHistory: "projects",
 	},
 	{
-		Kind: "cursor", DisplayName: "Cursor", Commands: []string{"cursor"}, Apps: []string{"Cursor.app"},
-		BundleExecutable: "Contents/Resources/app/bin/cursor", ProfileRelativePath: ".cursor", SupportsCapture: true,
+		HostSpec: HostSpec{Kind: HostCursor, DisplayName: "Cursor", Commands: []string{"cursor"}, Apps: []string{"Cursor.app"},
+			BundleExecutable: "Contents/Resources/app/bin/cursor", ProfileRelativePath: ".cursor", SupportsCapture: true,
+		},
+		conflictFiles: "settings.json mcp.json mcp_config.json hooks.json", conflictDirs: "extensions plugins", editorStorage: []string{"Cursor"},
 	},
 	{
-		Kind: "opencode", DisplayName: "OpenCode", Commands: []string{"opencode"}, Apps: []string{"OpenCode.app"},
-		ProfileRelativePath: ".config/opencode", ProfileEnvironment: []string{"OPENCODE_CONFIG_DIR"}, SupportsCapture: true,
+		HostSpec: HostSpec{Kind: HostOpenCode, DisplayName: "OpenCode", Commands: []string{"opencode"}, Apps: []string{"OpenCode.app"},
+			ProfileRelativePath: ".config/opencode", ProfileEnvironment: []string{"OPENCODE_CONFIG_DIR"}, SupportsCapture: true,
+		},
+		conflictFiles: "opencode.json opencode.jsonc", conflictDirs: "plugin plugins",
 	},
 }
+
+var hostDefinitions = func() map[string]*hostDefinition {
+	definitions := make(map[string]*hostDefinition, len(hostSpecs))
+	for i := range hostSpecs {
+		definitions[hostSpecs[i].Kind] = &hostSpecs[i]
+	}
+	return definitions
+}()
 
 func HostSpecification(kind HostKind) (HostSpec, bool) {
-	spec, ok := hostSpecification(kind)
-	if ok {
-		spec.Commands = slices.Clone(spec.Commands)
-		spec.Apps = slices.Clone(spec.Apps)
-		spec.ProfileEnvironment = slices.Clone(spec.ProfileEnvironment)
+	def := hostDefinitions[kind]
+	if def == nil {
+		return HostSpec{}, false
 	}
-	return spec, ok
-}
-
-func hostSpecification(kind string) (HostSpec, bool) {
-	for _, spec := range hostSpecs {
-		if spec.Kind == kind {
-			return spec, true
-		}
-	}
-	return HostSpec{}, false
+	spec := def.HostSpec
+	spec.Commands = slices.Clone(spec.Commands)
+	spec.Apps = slices.Clone(spec.Apps)
+	spec.ProfileEnvironment = slices.Clone(spec.ProfileEnvironment)
+	return spec, true
 }
 
 func AllowedKinds() []string {
@@ -153,6 +195,8 @@ func NormalizeKinds(kinds []string) []string {
 	return result
 }
 
+var errBundlePlistLimit = errors.New("bundle plist exceeds limit")
+
 // ReadBundleVersion reads version strings from the root XML plist dictionary.
 func ReadBundleVersion(appPath string) string {
 	const maxPlistBytes = 2 << 20
@@ -165,7 +209,7 @@ func ReadBundleVersion(appPath string) string {
 	if err != nil || !info.Mode().IsRegular() || info.Size() > maxPlistBytes {
 		return ""
 	}
-	raw, err := io.ReadAll(io.LimitReader(f, maxPlistBytes+1))
+	raw, err := readBounded(f, maxPlistBytes, info.Size(), errBundlePlistLimit)
 	if err != nil || int64(len(raw)) != info.Size() {
 		return ""
 	}
@@ -178,7 +222,7 @@ func ReadBundleVersion(appPath string) string {
 			} `xml:",any"`
 		} `xml:"dict"`
 	}
-	if err := xml.NewDecoder(bytes.NewReader(raw)).Decode(&plist); err != nil {
+	if err := xml.Unmarshal(raw, &plist); err != nil {
 		return ""
 	}
 	var fallback string
@@ -205,7 +249,10 @@ func normalizeDiscovery(opts DiscoveryOptions) DiscoveryOptions {
 		opts.Home, _ = os.UserHomeDir()
 	}
 	if opts.AppDirs == nil {
-		opts.AppDirs = defaultHostAppDirs(opts.Home)
+		opts.AppDirs = []string{"/Applications"}
+		if opts.Home != "" {
+			opts.AppDirs = append(opts.AppDirs, filepath.Join(opts.Home, "Applications"))
+		}
 	}
 	if opts.LookPath == nil {
 		opts.LookPath = exec.LookPath
@@ -218,39 +265,24 @@ func normalizeDiscovery(opts DiscoveryOptions) DiscoveryOptions {
 
 func DetectHosts(opts DiscoveryOptions) []DetectedHost {
 	opts = normalizeDiscovery(opts)
-	selected := opts.Kinds
-	if selected == nil {
-		selected = AllowedKinds()
-	}
-	selected = NormalizeKinds(selected)
 	var hosts []DetectedHost
 	for _, spec := range hostSpecs {
-		if !slices.Contains(selected, spec.Kind) {
+		if opts.Kinds != nil && !slices.Contains(opts.Kinds, spec.Kind) {
 			continue
 		}
-		host := detectHostInstallation(spec, opts.AppDirs, opts.LookPath, opts.Home)
-		host.ProfileDir = profileDir(spec, opts)
+		host := detectHostInstallation(spec.HostSpec, opts.AppDirs, opts.LookPath, opts.Home)
+		host.ProfileDir = profileDir(spec.HostSpec, opts)
 		if override := opts.RuntimeOverrides[spec.Kind].Executable; override != "" {
 			host.Executable = checkedOverride(override)
 			host.Detected = host.Executable != "" || host.Application != ""
 		}
-		if info, err := os.Stat(host.ProfileDir); err == nil {
-			host.ProfileFound = info.IsDir()
-		}
+		host.ProfileFound = isDirectory(host.ProfileDir)
 		if host.Application != "" {
 			host.Version = ReadBundleVersion(host.Application)
 		}
 		hosts = append(hosts, host)
 	}
 	return hosts
-}
-
-func defaultHostAppDirs(home string) []string {
-	dirs := []string{"/Applications"}
-	if home != "" {
-		dirs = append(dirs, filepath.Join(home, "Applications"))
-	}
-	return dirs
 }
 
 func profileDir(spec HostSpec, opts DiscoveryOptions) string {
@@ -272,6 +304,11 @@ func profileDir(spec HostSpec, opts DiscoveryOptions) string {
 		return ""
 	}
 	return filepath.Join(opts.Home, spec.ProfileRelativePath)
+}
+
+func isDirectory(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.IsDir()
 }
 
 func isHostExecutable(path string) bool {
@@ -314,8 +351,10 @@ func detectHostInstallation(spec HostSpec, dirs []string, lookup func(string) (s
 	for _, dir := range dirs {
 		for _, name := range spec.Apps {
 			app := filepath.Join(dir, name)
-			if info, err := os.Stat(filepath.Join(app, "Contents/Info.plist")); host.Application == "" && err == nil && info.Mode().IsRegular() {
-				host.Application = app
+			if host.Application == "" {
+				if info, err := os.Stat(filepath.Join(app, "Contents/Info.plist")); err == nil && info.Mode().IsRegular() {
+					host.Application = app
+				}
 			}
 			if spec.BundleExecutable != "" && host.Executable == "" {
 				candidate := filepath.Join(app, spec.BundleExecutable)
@@ -340,8 +379,8 @@ func checkedOverride(path string) string {
 }
 
 func DetectExecutable(kind, override string, opts DiscoveryOptions) string {
-	spec, ok := hostSpecification(kind)
-	if !ok {
+	def := hostDefinitions[kind]
+	if def == nil {
 		return ""
 	}
 	if override == "" {
@@ -351,17 +390,17 @@ func DetectExecutable(kind, override string, opts DiscoveryOptions) string {
 		return checkedOverride(override)
 	}
 	opts = normalizeDiscovery(opts)
-	return detectHostInstallation(spec, opts.AppDirs, opts.LookPath, opts.Home).Executable
+	return detectHostInstallation(def.HostSpec, opts.AppDirs, opts.LookPath, opts.Home).Executable
 }
 
 func DefaultProfileDir(kind string, opts DiscoveryOptions) string {
-	spec, ok := hostSpecification(kind)
-	if !ok {
+	def := hostDefinitions[kind]
+	if def == nil {
 		return ""
 	}
 	opts = normalizeDiscovery(opts)
 	opts.RuntimeOverrides = nil
-	return profileDir(spec, opts)
+	return profileDir(def.HostSpec, opts)
 }
 
 func ResolveHostRuntime(kind string, opts DiscoveryOptions) HostRuntime {

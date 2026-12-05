@@ -34,17 +34,17 @@ func ValidatePrivateDir(dir string) (os.FileInfo, error) {
 	f := os.NewFile(uintptr(fd), clean)
 	defer f.Close()
 
-	finfo, err := f.Stat()
+	infoAfterOpen, err := f.Stat()
 	if err != nil {
 		return nil, fmt.Errorf("stat private directory %s: %w", clean, err)
 	}
-	if !os.SameFile(info, finfo) || !finfo.IsDir() {
+	if !os.SameFile(info, infoAfterOpen) || !infoAfterOpen.IsDir() {
 		return nil, fmt.Errorf("private directory changed during validation: %s", clean)
 	}
-	if err := verifyPrivateDirectory(finfo, clean, false); err != nil {
+	if err := verifyPrivateDirectory(infoAfterOpen, clean, false); err != nil {
 		return nil, err
 	}
-	return finfo, nil
+	return infoAfterOpen, nil
 }
 
 func verifyPrivateDirectory(info os.FileInfo, path string, ownerOnly bool) error {
@@ -83,7 +83,7 @@ func OpenPrivateFileParent(path string, create bool) (*os.File, string, error) {
 	if !filepath.IsAbs(path) {
 		return nil, "", errors.New("absolute private file path required")
 	}
-	dir, name, err := openParentWithCreation(path, create)
+	dir, name, err := openParent(path, create)
 	if err != nil {
 		return nil, "", fmt.Errorf("open private file directory %s: %w", filepath.Dir(path), err)
 	}
@@ -127,7 +127,7 @@ func SafeReadPrivateFileInPrivateDir(path string, maxBytes int64) ([]byte, os.Fi
 		return nil, nil, errors.New("absolute private file path and positive size limit required")
 	}
 	dirPath := filepath.Dir(path)
-	root, dirName, err := openParent(dirPath)
+	root, dirName, err := openParent(dirPath, false)
 	if err != nil {
 		return nil, nil, fmt.Errorf("open private root %s: %w", filepath.Dir(dirPath), err)
 	}
@@ -157,19 +157,14 @@ func checkPrivateDirectory(dir *os.File, ownerOnly bool) error {
 
 func readPrivateFileAt(dir *os.File, name string, maxBytes int64) ([]byte, os.FileInfo, error) {
 	clean := filepath.Join(dir.Name(), name)
-	fd, err := unix.Openat(int(dir.Fd()), name, fileReadFlags, 0)
+	f, info, err := targetAt(dir, name)
+	if errors.Is(err, errRegularFile) {
+		return nil, nil, fmt.Errorf("private file must be a regular file: %s", clean)
+	}
 	if err != nil {
 		return nil, nil, fmt.Errorf("open private file %s: %w", clean, err)
 	}
-	f := os.NewFile(uintptr(fd), clean)
 	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return nil, nil, fmt.Errorf("stat private file %s: %w", clean, err)
-	}
-	if !info.Mode().IsRegular() {
-		return nil, nil, fmt.Errorf("private file must be a regular file: %s", clean)
-	}
 	if perm := info.Mode(); perm != 0o600 {
 		return nil, nil, fmt.Errorf("insecure private file permissions %04o on %s (expected 0600)", perm, clean)
 	}
