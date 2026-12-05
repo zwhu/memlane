@@ -3,7 +3,6 @@ package native
 import (
 	"context"
 	"database/sql"
-	"encoding/base64"
 	"encoding/json"
 	"strings"
 	"sync"
@@ -64,7 +63,6 @@ func OpenWithHandles(ctx context.Context, cfg Config, handles engine.SQLiteHandl
 	if state.Mode == "ready" {
 		e.model.ModelRuntimeSnapshot = state
 	}
-	e.bgCtx, e.bgCancel = context.WithCancel(context.WithoutCancel(ctx))
 	return e, nil
 }
 func (e *Engine) VerifySearchIndexIntegrity(ctx context.Context) error {
@@ -107,33 +105,6 @@ func v30GetItem(ctx context.Context, tx *sql.Tx, scope engine.Scope, id string) 
 		return item, engine.ErrNotFound
 	}
 	return item, err
-}
-func (e *Engine) v30List(ctx context.Context, req engine.ListRequest) (out engine.ListResult, err error) {
-	limit := min(pageLimit(req.Limit, 20), 1000)
-	var cursor itemCursor
-	if req.Cursor != "" {
-		b, err := base64.RawURLEncoding.DecodeString(req.Cursor)
-		if err != nil || json.Unmarshal(b, &cursor) != nil || cursor.ID == "" || cursor.UpdatedAt == "" {
-			return out, engine.ErrInvalidArgument
-		}
-	}
-	err = e.store.WithReadTx(ctx, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, "SELECT "+v30ItemColumns+" FROM memories WHERE dataset_id=? AND lifecycle_state IN ('active','stale') AND (?='' OR (updated_at,id)<(?,?)) ORDER BY updated_at DESC,id DESC LIMIT ?", req.Scope.DatasetID, cursor.ID, cursor.UpdatedAt, cursor.ID, limit+1)
-		if err != nil {
-			return err
-		}
-		out.Items, err = collectRows(rows, func(r *sql.Rows) (engine.Item, error) { return scanItem(r) })
-		return err
-	})
-	if len(out.Items) > limit {
-		out.HasMore = true
-		out.Items = out.Items[:limit]
-		last := out.Items[limit-1]
-		b, _ := json.Marshal(itemCursor{UpdatedAt: last.UpdatedAt, ID: last.ID})
-		out.NextCursor = base64.RawURLEncoding.EncodeToString(b)
-	}
-	out.OK = err == nil
-	return
 }
 func v30RemoveIndex(ctx context.Context, tx *sql.Tx, ds, id string) error {
 	if err := (SearchIndexRepo{}).deleteTx(ctx, tx, "dataset_id=? AND memory_id=?", ds, id); err != nil {

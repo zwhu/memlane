@@ -13,8 +13,4 @@ func init() {
 		}
 		return args[0], nil
 	})
-	sqlite.MustRegisterDeterministicScalarFunction("memlane_has_operation_id", 1, func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
-		raw, ok := args[0].(string)
-		return ok && HasOperationID(raw), nil
-	})
 }

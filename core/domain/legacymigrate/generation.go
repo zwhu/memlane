@@ -1,9 +1,5 @@
 package legacymigrate
 
-import (
-	"strings"
-)
-
 const generationDDL = `
 CREATE TABLE IF NOT EXISTS generation_profiles (
  profile_id TEXT NOT NULL, revision INTEGER NOT NULL, digest TEXT NOT NULL,
@@ -44,10 +40,6 @@ const generationProfileColumns = "profile_id,revision,digest,mode,provider,bridg
 
 const generationValidationColumns = `operation_id, profile_id, profile_revision, digest, registered_revision,
 	status, plain_passed, schema_passed, quality_passed, structured_mode, error_code, payload_json, updated_at`
-
-func HasOperationID(value string) bool {
-	return strings.TrimSpace(value) != ""
-}
 
 const generationHandoffColumns = `operation_id, profile_id, profile_revision, digest, previous_profile_id, previous_revision, status,
 		reason, started_at, ended_at, active_committed, cancelled_sessions, pending_sessions, unconfirmed_sessions,

@@ -22,7 +22,6 @@ type CatalogDoc struct {
 	DayDescKey          int64
 	SortTSDescKey       int64
 	RecallCount         int
-	RecallDescKey       int64
 	PipelineStatus      string
 	SourceUpdatedAt     string
 }

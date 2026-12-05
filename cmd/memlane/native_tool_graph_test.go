@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 
 	"fmt"
 	"net/http"
@@ -45,7 +46,7 @@ func (c nativeToolGraphCompleter) Complete(_ context.Context, req native.Complet
 	if c.emptyGraph {
 		return native.CompletionResponse{Content: `{"entities":[],"edges":[]}`, ModelDigest: req.ExpectedModelDigest}, nil
 	}
-	return (nativeFileTestCompleter{}).Complete(context.Background(), req)
+	return (nativeGraphTestCompleter{}).Complete(context.Background(), req)
 }
 
 func newNativeToolGraphServer(t *testing.T, completer nativeToolGraphCompleter) (*gateway.Server, *domain.Store, *native.Engine) {
@@ -223,4 +224,20 @@ func TestNativeToolGraphRestartLegacyEmptyGraphReceipt(t *testing.T) {
 	if !preview.OK || !preview.EntryCoverage[receipt.EntryID] || preview.ToolSteps != 0 {
 		t.Fatalf("recovered trace watermark = %+v", preview)
 	}
+}
+
+type nativeGraphTestCompleter struct{}
+
+func (nativeGraphTestCompleter) Complete(_ context.Context, req native.CompletionRequest) (native.CompletionResponse, error) {
+	if req.SchemaName != "GraphExtraction" {
+		return native.CompletionResponse{}, fmt.Errorf("unexpected completion schema: %s", req.SchemaName)
+	}
+	return native.CompletionResponse{
+		Content:     `{"entities":[{"name":"Store","entity_type":"component","summary":"","aliases":[]},{"name":"SQLite","entity_type":"technology","summary":"","aliases":[]}],"edges":[{"src_name":"Store","src_type":"component","dst_name":"SQLite","dst_type":"technology","rel":"uses","fact_text":"Store uses SQLite."}]}`,
+		ModelDigest: req.ExpectedModelDigest,
+	}, nil
+}
+
+func (nativeGraphTestCompleter) Probe(context.Context, engine.ProbeRequest) (engine.ProbeResult, error) {
+	return engine.ProbeResult{}, errors.New("unexpected probe")
 }

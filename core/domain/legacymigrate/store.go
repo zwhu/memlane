@@ -20,12 +20,9 @@ const utcNSLayout = "2006-01-02T15:04:05.000000000Z"
 const utcMicroLayout = "2006-01-02T15:04:05.000000+00:00"
 
 var (
-	ErrNotFound              = errors.New("not found")
-	ErrConflict              = errors.New("conflict")
-	ErrInvalidArgument       = errors.New("invalid argument")
-	ErrForbidden             = errors.New("forbidden")
-	ErrProjectProtected      = fmt.Errorf("project protected: %w", ErrForbidden)
-	ErrInboxCapacityExceeded = errors.New("inbox capacity exceeded")
+	ErrNotFound        = errors.New("not found")
+	ErrConflict        = errors.New("conflict")
+	ErrInvalidArgument = errors.New("invalid argument")
 )
 
 const schemaMetaDDL = `

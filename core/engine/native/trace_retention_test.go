@@ -29,7 +29,8 @@ func TestTraceRetentionEvidenceUsesOnlyRealFragments(t *testing.T) {
 		}
 	}
 	row := RawEntryRow{Kind: RawEntryKindTrace, Payload: payload}
-	for _, summary := range []string{traceSnippet(row), distillTraceSnippet(row)} {
+	distilled, _ := distillTraceContent(row)
+	for _, summary := range []string{traceSnippet(row), distilled} {
 		if utf8.RuneCountInString(summary) > 400 || !strings.Contains(summary, "runner timeout") {
 			t.Errorf("bad summary length or diagnostics: %s", summary)
 		}

@@ -13,7 +13,6 @@ import (
 type traceGateStatus string
 
 const (
-	traceKeep          traceGateStatus = ""
 	traceSkipPolicy    traceGateStatus = "skipped_tool_policy"
 	traceSkipLowSignal traceGateStatus = "skipped_low_signal_trace"
 )
@@ -317,10 +316,9 @@ type traceArgRule struct {
 }
 
 var (
-	traceInteger         = regexp.MustCompile(`^[0-9]+$`)
-	tracePositiveInteger = regexp.MustCompile(`^0*[1-9][0-9]*$`)
-	traceSedPrint        = regexp.MustCompile(`^(0*[1-9][0-9]*(,(0*[1-9][0-9]*|\$))?|\$)?p$`)
-	traceLineRange       = regexp.MustCompile(`^[1-9][0-9]*,[1-9][0-9]*$`)
+	traceInteger   = regexp.MustCompile(`^[0-9]+$`)
+	traceSedPrint  = regexp.MustCompile(`^(0*[1-9][0-9]*(,(0*[1-9][0-9]*|\$))?|\$)?p$`)
+	traceLineRange = regexp.MustCompile(`^[1-9][0-9]*,[1-9][0-9]*$`)
 )
 
 // exact reports a standalone long or short flag. Short bundles consist solely

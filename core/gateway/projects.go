@@ -10,13 +10,11 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 
 	"github.com/zwhu/memlane/core/domain"
-	"github.com/zwhu/memlane/core/engine"
 	"github.com/zwhu/memlane/core/gateway/recall"
 )
 
@@ -771,46 +769,6 @@ func canonicalDatasetID(raw string) string {
 	return domain.CanonicalUUID(raw)
 }
 
-type linkableDatasetView struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
-}
-
-func (s *Server) listLinkableDatasets(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	discoverer, ok := engine.AsDatasetDiscoverer(s.cfg.Engine)
-	if !ok {
-		writeJSON(w, http.StatusOK, []linkableDatasetView{})
-		return
-	}
-	discovered, err := discoverer.DiscoverDatasets(ctx)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			writeJSON(w, http.StatusOK, []linkableDatasetView{})
-			return
-		}
-		writeEngineError(w, err)
-		return
-	}
-	out := make([]linkableDatasetView, 0, len(discovered))
-	for _, ds := range discovered {
-		id := canonicalDatasetID(ds.ID)
-		if id == "" || ds.Protected || domain.IsProtectedProject(ds.Name, ds.Name) {
-			continue
-		}
-		managed, err := s.store.IsManagedProjectDataset(ctx, id)
-		if err != nil {
-			writeDomainError(w, err)
-			return
-		}
-		if managed {
-			continue
-		}
-		name := strings.TrimSpace(ds.Name)
-		if name == "" {
-			name = id
-		}
-		out = append(out, linkableDatasetView{ID: id, Name: name})
-	}
-	writeJSON(w, http.StatusOK, out)
+func (s *Server) listLinkableDatasets(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, []any{})
 }

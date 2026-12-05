@@ -548,33 +548,6 @@ func normalizeTraceAdmission(req captureRequest, fields map[string]any, host str
 	return command, event.ConflictingExit || event.UnparseableExit
 }
 
-// Compare decimal values before allowing a lexical rewrite such as 1.0 -> 1.
-// A float64 roundoff or underflow must never make distinct requests equivalent.
-func legacyTraceNumbersMatch(exact, legacy any) bool {
-	switch value := exact.(type) {
-	case json.Number:
-		return hooks.TraceNumberPreserved(value, legacy)
-	case map[string]any:
-		reencoded, _ := legacy.(map[string]any)
-		for key, child := range value {
-			if !legacyTraceNumbersMatch(child, reencoded[key]) {
-				return false
-			}
-		}
-	case []any:
-		reencoded, _ := legacy.([]any)
-		if len(value) != len(reencoded) {
-			return false
-		}
-		for i, child := range value {
-			if !legacyTraceNumbersMatch(child, reencoded[i]) {
-				return false
-			}
-		}
-	}
-	return true
-}
-
 func tracePrivacySupplements(normalized map[string]any, observation *hooks.TraceObservation, command traceCommandInfo) []any {
 	budget, _ := traceOutputBudget(normalized, command)
 	errorMessage, _ := traceErrorText(normalized, budget == 8192)

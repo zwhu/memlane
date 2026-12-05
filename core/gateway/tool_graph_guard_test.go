@@ -30,21 +30,6 @@ func TestToolGraphGuardRejectsDocumentIngestMode(t *testing.T) {
 	}
 }
 
-func assertRetainedArchiveOnlyTrace(t *testing.T, s *Server, store *domain.Store, id, original string) {
-	t.Helper()
-	_, err := s.Inbox().PruneSucceededPayloads(t.Context(), 0)
-	must(t, err)
-	var status, workPhase, purpose, archive, phase, phaseAt, archivedAt, eventAt, payload string
-	must(t, store.DB().QueryRowContext(t.Context(), `SELECT status,extract_work_phase,delivery_purpose,archive_state,
-	 capture_phase,capture_phase_at,archived_at,event_at,payload_json FROM capture_messages WHERE id=?`, id).
-		Scan(&status, &workPhase, &purpose, &archive, &phase, &phaseAt, &archivedAt, &eventAt, &payload))
-	if status != "succeeded" || workPhase != "not_required" || purpose != "archive_only" || archive != "available" ||
-		(phase != "historical_unknown" && phase != "pending") || phaseAt == "" || archivedAt == "" || eventAt == "" || payload != original {
-		t.Fatalf("trace archive after pruning: status=%s extraction=%s purpose=%s archive=%s capture=%s times=%q/%q/%q payload=%s",
-			status, workPhase, purpose, archive, phase, phaseAt, archivedAt, eventAt, payload)
-	}
-}
-
 func TestToolGraphGuardDeliversHistoricalDocumentWithoutExtraction(t *testing.T) {
 	s, store, fake := testServer(t, func(cfg *Config) {
 		cfg.Engine = &previewCapableFakeEngine{fakeEngine: cfg.Engine.(*fakeEngine)}
@@ -220,16 +205,4 @@ func graphGuardTestBatch(req engine.ToolGraphBatchRequest, end int) engine.ToolG
 		res.Outcome, res.DocumentID, res.WatermarkConfirmed = "completed", req.Batch.DocumentID, true
 	}
 	return res
-}
-
-func readGraphGuardTestJob(t *testing.T, store *domain.Store) (domain.ToolGraphJob, toolGraphJobPayload) {
-	t.Helper()
-	jobs, err := store.ListToolGraphJobs(t.Context(), toolGraphJobScopeControl)
-	must(t, err)
-	if len(jobs) != 1 {
-		t.Fatalf("want one tool graph job: %+v", jobs)
-	}
-	var payload toolGraphJobPayload
-	must(t, json.Unmarshal([]byte(jobs[0].PayloadJSON), &payload))
-	return jobs[0], payload
 }

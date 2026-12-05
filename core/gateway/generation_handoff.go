@@ -1000,7 +1000,3 @@ func (s *Server) expectedActiveModelDigest(ctx context.Context) (string, error) 
 	}
 	return digest, nil
 }
-
-func (s *Server) expectedProfileDigest(ctx context.Context, profileID string, revision int) (string, error) {
-	return s.expectedProfileDigestWithEvidence(ctx, profileID, revision, nil)
-}

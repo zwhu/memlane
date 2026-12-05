@@ -33,18 +33,11 @@ type Engine struct {
 	path      string
 	lifecycle sync.RWMutex
 	closed    bool
-
-	bgCtx     context.Context
-	bgCancel  context.CancelFunc
-	bgWG      sync.WaitGroup
-	bgMu      sync.Mutex
-	fileScans map[[2]string]struct{} // guarded by bgMu
 }
 
 var (
-	_ engine.MemoryEngine   = (*Engine)(nil)
-	_ engine.ActivityReader = (*Engine)(nil)
-	_ io.Closer             = (*Engine)(nil)
+	_ engine.MemoryEngine = (*Engine)(nil)
+	_ io.Closer           = (*Engine)(nil)
 )
 
 const timestampLayout = "2006-01-02T15:04:05.000000000Z"
@@ -145,10 +138,6 @@ func (e *Engine) Close() error {
 		e.drainCond.Wait()
 	}
 	e.modelMu.Unlock()
-	e.bgMu.Lock()
-	e.bgCancel()
-	e.bgMu.Unlock()
-	e.bgWG.Wait()
 	e.lifecycle.Lock()
 	defer e.lifecycle.Unlock()
 	e.closed = true
@@ -156,7 +145,7 @@ func (e *Engine) Close() error {
 }
 func (e *Engine) Health(ctx context.Context) (engine.HealthStatus, error) {
 	status := engine.HealthStatus{Engine: EngineName, Version: EngineVersion, StorePath: e.path, Mode: engine.HealthModeSetupReady,
-		Capabilities: engine.Capabilities{ToolGraph: true, ModelHandoff: true, HybridRecall: true, FileSync: true, CodeSearch: false, SearchModes: []string{"chunks", "hybrid", "graph"}}}
+		Capabilities: engine.Capabilities{ToolGraph: true, ModelHandoff: true, HybridRecall: true, CodeSearch: false, SearchModes: []string{"chunks", "hybrid", "graph"}}}
 	end, err := e.begin()
 	if err != nil {
 		return status, err
@@ -328,18 +317,6 @@ func (e *Engine) GetItem(ctx context.Context, scope engine.Scope, id string) (en
 	return item, err
 }
 
-type itemCursor struct{ UpdatedAt, ID string }
-
-func (e *Engine) ListItems(ctx context.Context, req engine.ListRequest) (engine.ListResult, error) {
-	out := engine.ListResult{Items: []engine.Item{}}
-	end, err := e.begin()
-	if err != nil {
-		return out, err
-	}
-	defer end()
-
-	return e.v30List(ctx, req)
-}
 func (e *Engine) DeleteItem(ctx context.Context, scope engine.Scope, id string) error {
 	end, err := e.begin()
 	if err != nil {

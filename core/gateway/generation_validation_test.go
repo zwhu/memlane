@@ -777,7 +777,7 @@ func TestHotSwitchTransportErrorResultUnknownPausesAndReconciles(t *testing.T) {
 			Model:      "traex-v2",
 		})
 		must(t, err)
-		targetDigest, err := s.expectedProfileDigest(ctx, nextProfile.ProfileID, nextProfile.Revision)
+		targetDigest, err := s.expectedProfileDigestWithEvidence(ctx, nextProfile.ProfileID, nextProfile.Revision, nil)
 		must(t, err)
 
 		// Engine switches internally but gateway loses the HTTP reply (transport error).
@@ -1058,7 +1058,7 @@ func TestOllamaRevalidationFailureDoesNotMutateActiveDigest(t *testing.T) {
 		t.Fatalf("failed revalidation mutated active digest: before=%q after=%q", digestBefore, digestAfter)
 	}
 	s.freezeActiveDigest("", 0, "")
-	digestAfterRestart, err := s.expectedProfileDigest(ctx, ollama.ProfileID, ollama.Revision)
+	digestAfterRestart, err := s.expectedProfileDigestWithEvidence(ctx, ollama.ProfileID, ollama.Revision, nil)
 	must(t, err)
 	if digestAfterRestart != digestBefore {
 		t.Fatalf("failed revalidation mutated applyConfig digest: before=%q afterRestart=%q", digestBefore, digestAfterRestart)
@@ -1114,7 +1114,7 @@ func TestStartupErrorDoesNotBlockPendingHandoffReconcile(t *testing.T) {
 		ProfileID: "agent-traex", Mode: "agent_bridge", BridgeKind: "traex", Model: "traex-recovered",
 	})
 	must(t, err)
-	targetDigest, err := s.expectedProfileDigest(ctx, profileB.ProfileID, profileB.Revision)
+	targetDigest, err := s.expectedProfileDigestWithEvidence(ctx, profileB.ProfileID, profileB.Revision, nil)
 	must(t, err)
 
 	fake.mu.Lock()
@@ -1271,7 +1271,7 @@ func TestStartupApplyReconcilesPendingHandoffBeforeRestoringOldActive(t *testing
 		ProfileID: "agent-traex", Mode: "agent_bridge", BridgeKind: "traex", Model: "traex-b",
 	})
 	must(t, err)
-	digestB, err := s.expectedProfileDigest(ctx, profileB.ProfileID, profileB.Revision)
+	digestB, err := s.expectedProfileDigestWithEvidence(ctx, profileB.ProfileID, profileB.Revision, nil)
 	must(t, err)
 
 	// Record a result_unknown handoff A -> B while live engine already switched to B.
@@ -1314,7 +1314,7 @@ func TestReconcileReplayRequiresLiveModelStatusMatch(t *testing.T) {
 		ProfileID: "agent-traex", Mode: "agent_bridge", BridgeKind: "traex", Model: "traex-cached",
 	})
 	must(t, err)
-	digestB, err := s.expectedProfileDigest(ctx, profileB.ProfileID, profileB.Revision)
+	digestB, err := s.expectedProfileDigestWithEvidence(ctx, profileB.ProfileID, profileB.Revision, nil)
 	must(t, err)
 
 	// Seed a result_unknown handoff for B. Engine's ApplyModel returns a stale cached receipt

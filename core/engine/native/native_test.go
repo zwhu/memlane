@@ -27,10 +27,6 @@ func write(t *testing.T, e *Engine, fn func(*sql.Tx) error) {
 	t.Helper()
 	must(t, e.store.WriteTx(t.Context(), fn))
 }
-func read(t *testing.T, e *Engine, fn func(*sql.Tx) error) {
-	t.Helper()
-	must(t, e.store.WithReadTx(t.Context(), fn))
-}
 func execSQL(t *testing.T, e *Engine, query string, args ...any) {
 	t.Helper()
 	write(t, e, func(tx *sql.Tx) error { _, err := tx.Exec(query, args...); return err })

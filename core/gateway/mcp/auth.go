@@ -31,7 +31,3 @@ func (s *Server) authenticate(r *http.Request) (domain.Agent, int, string) {
 		return domain.Agent{}, http.StatusUnauthorized, ""
 	}
 }
-
-func readSecret(path string) ([]byte, error) {
-	return agentauth.ReadPrivateSecret(path)
-}

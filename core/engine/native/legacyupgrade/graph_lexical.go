@@ -19,7 +19,6 @@ const (
 	GraphLexicalTargetEntity = "entity"
 	GraphLexicalTargetEdge   = "edge"
 	maxGraphLexicalTextRunes = 2048
-	graphEligibleMatchBudget = 24
 )
 
 func graphEntityTexts(name, entityType string, normAliases []string, summary string) (display, lexical string) {
@@ -81,9 +80,8 @@ func graphEdgeLexicalText(factText, srcName, rel, dstName string) string {
 }
 
 type graphLexicalRow struct {
-	ID                        int64
 	DatasetID, Kind, TargetID string
-	Text, ContentHash         string
+	Text                      string
 	lexicalText               string // Full source text used when writing the lexical index and content hash.
 }
 

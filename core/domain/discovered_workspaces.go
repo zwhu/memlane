@@ -92,9 +92,7 @@ func pathEqualOrDescendant(candidate, root string) bool {
 }
 
 const (
-	DiscoveredWorkspacePending     = "pending"
 	DiscoveredWorkspaceLinked      = "linked"
-	DiscoveredWorkspaceDismissed   = "dismissed"
 	maxPendingDiscoveredWorkspaces = 50
 )
 

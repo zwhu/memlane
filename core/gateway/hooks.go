@@ -24,19 +24,12 @@ import (
 
 const (
 	maxPendingPromptSessions = 256
-	maxPendingTurnsPerSess   = 8
 	pendingPromptTTL         = 2 * time.Hour
 	maxPendingPromptRunes    = 32000
 )
 
 type pendingPrompt struct {
-	Provenance   hooks.CaptureProvenance
-	SearchPrompt string
-	ProjectID    string
-
 	Prompt     string
-	TurnID     string
-	PromptTime string
 	DatasetIDs []string
 	RecordedAt time.Time
 }
@@ -47,7 +40,6 @@ type sessionPromptKey struct {
 }
 
 type sessionPromptState struct {
-	pending    []pendingPrompt
 	lastPrompt *pendingPrompt
 	updatedAt  time.Time
 }
@@ -80,19 +72,7 @@ func (p *pendingPromptStore) pruneLocked(now time.Time) {
 			delete(p.entries, key)
 			continue
 		}
-		if len(state.pending) > 0 {
-			live := state.pending[:0]
-			for _, item := range state.pending {
-				if now.Sub(item.RecordedAt) <= pendingPromptTTL {
-					live = append(live, item)
-				}
-			}
-			state.pending = live
-		}
-		if state.lastPrompt != nil && now.Sub(state.lastPrompt.RecordedAt) > pendingPromptTTL {
-			state.lastPrompt = nil
-		}
-		if len(state.pending) == 0 && state.lastPrompt == nil {
+		if now.Sub(state.lastPrompt.RecordedAt) > pendingPromptTTL {
 			delete(p.entries, key)
 			continue
 		}
@@ -115,8 +95,6 @@ func (p *pendingPromptStore) record(agentID, sessionID string, item pendingPromp
 	agentID = strings.TrimSpace(agentID)
 	sessionID = strings.TrimSpace(sessionID)
 	item.Prompt = strings.TrimSpace(item.Prompt)
-	item.TurnID = strings.TrimSpace(item.TurnID)
-	item.PromptTime = strings.TrimSpace(item.PromptTime)
 	item.DatasetIDs = dedupeTrimmedStrings(item.DatasetIDs)
 	if agentID == "" || sessionID == "" || item.Prompt == "" {
 		return
@@ -146,28 +124,8 @@ func (p *pendingPromptStore) record(agentID, sessionID string, item pendingPromp
 		state = &sessionPromptState{}
 		p.entries[key] = state
 	}
-	lastCopy := item
-	if item.SearchPrompt != "" && item.Provenance.Transcript == "null" {
-		lastCopy.Prompt = item.SearchPrompt
-	}
-	lastCopy.DatasetIDs = slices.Clone(item.DatasetIDs)
-	state.lastPrompt = &lastCopy
+	state.lastPrompt = &item
 	state.updatedAt = now
-
-	filtered := state.pending[:0]
-	for _, existing := range state.pending {
-		if existing.TurnID == item.TurnID {
-			if existing.Prompt != item.Prompt || existing.Provenance != item.Provenance || existing.ProjectID != item.ProjectID {
-				item.Provenance = hooks.CaptureProvenance{}
-			}
-			continue
-		}
-		filtered = append(filtered, existing)
-	}
-	state.pending = append(filtered, item)
-	if len(state.pending) > maxPendingTurnsPerSess {
-		state.pending = append([]pendingPrompt(nil), state.pending[len(state.pending)-maxPendingTurnsPerSess:]...)
-	}
 	p.touchLocked(key)
 }
 
@@ -191,25 +149,6 @@ func (p *pendingPromptStore) last(agentID, sessionID string) (pendingPrompt, boo
 	out := *state.lastPrompt
 	out.DatasetIDs = slices.Clone(out.DatasetIDs)
 	return out, true
-}
-
-func (p *pendingPromptStore) clear(agentID, sessionID string) {
-	agentID = strings.TrimSpace(agentID)
-	sessionID = strings.TrimSpace(sessionID)
-	if agentID == "" || sessionID == "" {
-		return
-	}
-
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	key := sessionPromptKey{agentID: agentID, sessionID: sessionID}
-	delete(p.entries, key)
-	for i, existing := range p.order {
-		if existing == key {
-			p.order = append(p.order[:i], p.order[i+1:]...)
-			break
-		}
-	}
 }
 
 type hookScope struct {
@@ -844,35 +783,9 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 		// The length was already validated before resolving scopes.
 		expandedQueries, _ = recall.NormalizeExpandedQueries(query, expandedQueries)
 	} else if req.Purpose == "" && strings.TrimSpace(req.SessionID) != "" && (ownership != sessionOwnershipConflict || len(archivedHistory) > 0) {
-		provenance := req.Provenance
-		projectID := ""
-		prompt := query
-		if agent.Kind == hooks.HostCodex && req.Channel == "automatic" && provenance.Transcript == "null" {
-			if project, err := s.hookProject(ctx, req.hookScope, agent.ID); err == nil {
-				projectID = project.ID
-			}
-			if req.CapturePrompt != "" {
-				full := strings.TrimSpace(req.CapturePrompt)
-				if utf8.RuneCountInString(full) > maxPendingPromptRunes || strings.TrimSpace(truncateRunes(full, 16000)) != query {
-					provenance.Incomplete = true
-				} else {
-					prompt = full
-				}
-			}
-			if utf8.RuneCountInString(prompt) > maxPendingPromptRunes {
-				provenance.Incomplete = true
-			}
-		} else {
-			provenance = hooks.CaptureProvenance{}
-		}
 		s.prompts.record(agent.ID, req.SessionID, pendingPrompt{
-			Prompt:       prompt,
-			SearchPrompt: query,
-			Provenance:   provenance,
-			ProjectID:    projectID,
-			TurnID:       req.TurnID,
-			PromptTime:   req.PromptTime,
-			DatasetIDs:   projectScopeDatasets(scopes, commonDatasetID),
+			Prompt:     query,
+			DatasetIDs: projectScopeDatasets(scopes, commonDatasetID),
 		})
 	}
 	isOrdinaryHook := req.Channel == "automatic" && req.Purpose == ""
@@ -1023,102 +936,6 @@ func authorizedHits(hits []engine.SearchHit, scopes []engine.Scope, limit int) [
 		}
 	}
 	return result
-}
-
-func findPendingIndexLocked(state *sessionPromptState, datasetID, turnID, messageID string) int {
-	if turnID != "" {
-		for i := len(state.pending) - 1; i >= 0; i-- {
-			if state.pending[i].TurnID == turnID && state.pending[i].matchesDataset(datasetID) {
-				return i
-			}
-		}
-	}
-	if messageID != "" && messageID != turnID {
-		for i := len(state.pending) - 1; i >= 0; i-- {
-			if state.pending[i].TurnID == messageID && state.pending[i].matchesDataset(datasetID) {
-				return i
-			}
-		}
-	}
-	if turnID != "" {
-		for i := len(state.pending) - 1; i >= 0; i-- {
-			if state.pending[i].TurnID == "" && state.pending[i].matchesDataset(datasetID) {
-				return i
-			}
-		}
-		return -1
-	}
-	for i := len(state.pending) - 1; i >= 0; i-- {
-		if state.pending[i].matchesDataset(datasetID) {
-			return i
-		}
-	}
-	return -1
-}
-
-func (p *pendingPromptStore) popPending(agentID, sessionID, datasetID, turnID, messageID string) (pendingPrompt, bool) {
-	agentID = strings.TrimSpace(agentID)
-	sessionID = strings.TrimSpace(sessionID)
-	datasetID = strings.TrimSpace(datasetID)
-	turnID = strings.TrimSpace(turnID)
-	messageID = strings.TrimSpace(messageID)
-	if agentID == "" || sessionID == "" {
-		return pendingPrompt{}, false
-	}
-
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	now := p.clock()
-	p.pruneLocked(now)
-	key := sessionPromptKey{agentID: agentID, sessionID: sessionID}
-	state, ok := p.entries[key]
-	if !ok || len(state.pending) == 0 {
-		return pendingPrompt{}, false
-	}
-	idx := findPendingIndexLocked(state, datasetID, turnID, messageID)
-	if idx < 0 {
-		return pendingPrompt{}, false
-	}
-	chosen := state.pending[idx]
-	chosen.DatasetIDs = slices.Clone(chosen.DatasetIDs)
-	state.pending = append(state.pending[:idx], state.pending[idx+1:]...)
-	state.updatedAt = now
-	p.touchLocked(key)
-	return chosen, true
-}
-
-func (p *pendingPromptStore) ackPending(agentID, sessionID string, matched pendingPrompt) {
-	agentID = strings.TrimSpace(agentID)
-	sessionID = strings.TrimSpace(sessionID)
-	if agentID == "" || sessionID == "" {
-		return
-	}
-
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	now := p.clock()
-	p.pruneLocked(now)
-	key := sessionPromptKey{agentID: agentID, sessionID: sessionID}
-	state, ok := p.entries[key]
-	if !ok || len(state.pending) == 0 {
-		return
-	}
-	for i := len(state.pending) - 1; i >= 0; i-- {
-		item := state.pending[i]
-		if item.TurnID == matched.TurnID && item.Prompt == matched.Prompt && item.RecordedAt.Equal(matched.RecordedAt) {
-			state.pending = append(state.pending[:i], state.pending[i+1:]...)
-			state.updatedAt = now
-			p.touchLocked(key)
-			return
-		}
-	}
-}
-
-func (p pendingPrompt) matchesDataset(datasetID string) bool {
-	if datasetID == "" {
-		return true
-	}
-	return slices.Contains(p.DatasetIDs, datasetID)
 }
 
 func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Agent) {

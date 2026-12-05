@@ -180,12 +180,6 @@ func beginUnifiedExtractionRequest(ctx context.Context, tx *sql.Tx, p SessionFlu
 		WHERE `+unifiedExtractionBatch+` AND extract_phase='claimed'`, p.ID, p.AttemptID, p.ProjectID, p.DatasetID, NowUTCMicro()))
 }
 
-func (s *Store) checkUnifiedExtraction(ctx context.Context, p SessionFlushJob, ids []string, documents, checkTool bool) error {
-	return transact(ctx, s.Reader(), &sql.TxOptions{ReadOnly: true}, func(tx *sql.Tx) error {
-		return checkUnifiedExtraction(ctx, tx, p, ids, documents, checkTool)
-	})
-}
-
 func checkUnifiedExtraction(ctx context.Context, db sqlReader, p SessionFlushJob, ids []string, documents, checkTool bool) error {
 	var active bool
 	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM projects WHERE id=? AND dataset_id=? AND kind='project'

@@ -1,15 +1,9 @@
 package domain
 
-import (
-	"time"
-)
-
 type SessionFlushQuantum struct {
-	MaxQAs                     int
-	MaxEntries                 int
-	MaxBytes                   int
-	AgingThreshold             time.Duration
-	ContinuationAgingThreshold time.Duration
+	MaxQAs     int
+	MaxEntries int
+	MaxBytes   int
 }
 
 type UnknownExtraction struct {
@@ -17,6 +11,3 @@ type UnknownExtraction struct {
 	BatchID, AttemptID, ProjectID, DatasetID, SessionID, UserID string
 	EntryID, Kind, Target, Mode                                 string
 }
-
-const SessionFlushAgingThreshold = 15 * time.Minute
-const SessionFlushContinuationAgingThreshold = 5 * time.Minute

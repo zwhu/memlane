@@ -266,59 +266,6 @@ func buildSourceEntryTexts(rows []RawEntryRow) map[string]sourceEntryTexts {
 	return out
 }
 
-func verifySourcePhrases(candidates []SourcePhrase, claimedIDs, lessonSourceIDs []string, entryTexts map[string]sourceEntryTexts) ([]SourcePhrase, int) {
-	if len(candidates) == 0 {
-		return nil, 0
-	}
-	type dedupeKey struct {
-		entryID string
-		role    string
-		phrase  string
-	}
-	seen := make(map[dedupeKey]bool, len(candidates))
-	verified := make([]SourcePhrase, 0, min(len(candidates), maxSourcePhrases))
-	dropped := 0
-	for _, cand := range candidates {
-		entryID := strings.TrimSpace(cand.EntryID)
-		role := strings.ToLower(strings.TrimSpace(cand.Role))
-		rawPhrase := strings.TrimSpace(cand.Phrase)
-		normPhrase := normalizeForPhraseMatch(rawPhrase)
-		runeCount := utf8.RuneCountInString(normPhrase)
-		if entryID == "" || runeCount < minSourcePhraseRunes || runeCount > maxSourcePhraseRunes {
-			dropped++
-			continue
-		}
-		if !slices.Contains(claimedIDs, entryID) || !slices.Contains(lessonSourceIDs, entryID) {
-			dropped++
-			continue
-		}
-		entry, ok := entryTexts[entryID]
-		if !ok {
-			dropped++
-			continue
-		}
-		if !matchesSourcePhrase(entry, role, normPhrase) {
-			dropped++
-			continue
-		}
-		key := dedupeKey{entryID: entryID, role: role, phrase: normPhrase}
-		if seen[key] {
-			continue
-		}
-		if len(verified) >= maxSourcePhrases {
-			dropped++
-			continue
-		}
-		seen[key] = true
-		verified = append(verified, SourcePhrase{
-			EntryID: entryID,
-			Role:    role,
-			Phrase:  rawPhrase,
-		})
-	}
-	return verified, dropped
-}
-
 func matchesSourcePhrase(entry sourceEntryTexts, role, phrase string) bool {
 	normalized := normalizeForPhraseMatch(phrase)
 	if n := utf8.RuneCountInString(normalized); n < minSourcePhraseRunes || n > maxSourcePhraseRunes {

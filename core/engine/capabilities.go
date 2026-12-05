@@ -58,95 +58,15 @@ type ProbeResult struct {
 	Details        map[string]any `json:"-"`
 }
 
-type CatalogProjector interface {
-	SnapshotCatalog(ctx context.Context, targets []CatalogDatasetTarget, opts CatalogSnapshotOptions) (*CatalogSnapshot, error)
-	ReadLocalBody(ctx context.Context, ref LocalBodyRef) (string, error)
-}
-
 type CatalogDatasetTarget struct {
 	DatasetID string
-	Protected bool
-}
-
-type CatalogDocKey struct {
-	DatasetID string
-	DocID     string
-}
-
-type CatalogTitleHint struct {
-	DocLabel        string
-	ContentHash     string
-	RawDataLocation string
 }
 
 type CatalogSnapshotOptions struct {
 	SessionsOnly bool
-	TitleHints   map[CatalogDocKey]CatalogTitleHint
 }
 
-type CatalogSnapshot struct {
-	Datasets []CatalogDatasetSnapshot
-}
-
-type CatalogDatasetSnapshot struct {
-	DatasetID string
-	Exists    bool
-	Docs      []CatalogSnapshotDoc
-	Sessions  []CatalogSnapshotSession
-}
-
-type CatalogSnapshotDoc struct {
-	DatasetID           string
-	DocID               string
-	Kind                string
-	IsKnowledge         bool
-	CommonCategory      string
-	LessonType          string
-	StateKey            string
-	Category            string
-	SessionID           string
-	DocName             string
-	DocLabel            string
-	RawDataLocation     string
-	ContentHash         string
-	CreatedAtRaw        string
-	CreatedAtNS         string
-	UpdatedAtNS         string
-	EffectiveDate       string
-	EffectiveDateSource string
-	DayDescKey          int64
-	SortTSDescKey       int64
-	PipelineStatus      string
-	SourceUpdatedAt     string
-	Provenance          *CatalogSnapshotProvenance
-}
-
-type CatalogSnapshotProvenance struct {
-	DatasetID        string
-	DocumentID       string
-	LessonType       string
-	StateKey         string
-	FirstSourceDate  string
-	SourceDateStatus string
-	SourceQAIDs      []string
-}
-
-type CatalogSnapshotSession struct {
-	DatasetID       string
-	UserID          string
-	SessionID       string
-	AgentID         string
-	Status          string
-	StartedAt       string
-	LastActivityAt  string
-	SortTSDescKey   int64
-	ParentSessionID string
-	RootSessionID   string
-	SubagentRole    string
-	NestingDepth    int
-	IsTopLevel      bool
-	ChildCount      int
-}
+type CatalogSnapshot struct{}
 
 type LocalBodyRef struct {
 	DatasetID  string
@@ -156,42 +76,9 @@ type LocalBodyRef struct {
 	MaxBytes   int
 }
 
-type SyncStats struct {
-	Datasets             int
-	DocsProjected        int
-	KnowledgeCount       int
-	CommonCount          int
-	RawDocCount          int
-	PendingRawCount      int
-	SessionsProjected    int
-	DistinctSessionUsers int
-	ProvenanceLocked     int
-	Duration             time.Duration
-}
-
 func AsModelController(e MemoryEngine) (ModelController, bool) {
 	controller, ok := e.(ModelController)
 	return controller, ok
-}
-
-func AsCatalogProjector(e MemoryEngine) (CatalogProjector, bool) {
-	projector, ok := e.(CatalogProjector)
-	return projector, ok
-}
-
-type DiscoveredDataset struct {
-	ID        string
-	Name      string
-	Protected bool
-}
-
-type DatasetDiscoverer interface {
-	DiscoverDatasets(ctx context.Context) ([]DiscoveredDataset, error)
-}
-
-func AsDatasetDiscoverer(e MemoryEngine) (DatasetDiscoverer, bool) {
-	discoverer, ok := e.(DatasetDiscoverer)
-	return discoverer, ok
 }
 
 type SessionRef struct {
@@ -255,12 +142,6 @@ func AsSessionHistoryReader(e MemoryEngine) (SessionHistoryReader, bool) {
 	return reader, ok
 }
 
-type DatasetRecord struct {
-	ID        string `json:"id"`
-	Name      string `json:"name"`
-	CreatedAt string `json:"created_at,omitempty"`
-}
-
 type CodeActivitySnapshot struct {
 	CodeDatasetID    string `json:"code_dataset_id"`
 	DatasetCreatedAt string `json:"dataset_created_at"`
@@ -302,99 +183,6 @@ type ActivityReader interface {
 	ListPipelineRuns(ctx context.Context, query PipelineRunsQuery) ([]PipelineRun, error)
 }
 
-func AsActivityReader(e MemoryEngine) (ActivityReader, bool) {
-	reader, ok := e.(ActivityReader)
-	return reader, ok
-}
-
 type SessionCacheCleaner interface {
 	DeleteSessionCache(ctx context.Context, scope Scope, sessionID string) error
-}
-
-type FileSyncRequest struct {
-	ExcludedPaths  []string                    `json:"excluded_paths,omitempty"`
-	Scope          Scope                       `json:"scope"`
-	RootID         string                      `json:"root_id"`
-	CanonicalPath  string                      `json:"canonical_path"`
-	BindingVersion int64                       `json:"binding_version"`
-	MaxFiles       int                         `json:"max_files,omitempty"`
-	MaxFileBytes   int64                       `json:"max_file_bytes,omitempty"`
-	MaxTotalBytes  int64                       `json:"max_total_bytes,omitempty"`
-	Timeout        time.Duration               `json:"-"`
-	VerifyBinding  func(context.Context) error `json:"-"`
-}
-
-type FileSyncResult struct {
-	OK              bool     `json:"ok"`
-	ScanID          string   `json:"scan_id"`
-	DatasetID       string   `json:"dataset_id"`
-	RootID          string   `json:"root_id"`
-	Generation      int64    `json:"generation"`
-	Phase           string   `json:"phase"`
-	ScannedCount    int      `json:"scanned_count"`
-	AddedCount      int      `json:"added_count"`
-	UpdatedCount    int      `json:"updated_count"`
-	DeletedCount    int      `json:"deleted_count"`
-	SkippedCount    int      `json:"skipped_count"`
-	ErrorDirs       []string `json:"error_dirs,omitempty"`
-	EmbeddingEgress string   `json:"embedding_egress"`
-	StartedAt       string   `json:"started_at"`
-	FinishedAt      string   `json:"finished_at,omitempty"`
-}
-
-type FileListRequest struct {
-	Scope  Scope  `json:"scope"`
-	RootID string `json:"root_id,omitempty"`
-	Limit  int    `json:"limit,omitempty"`
-	Cursor string `json:"cursor,omitempty"`
-}
-
-type FileEntry struct {
-	DocumentID    string `json:"document_id"`
-	DatasetID     string `json:"dataset_id"`
-	RootID        string `json:"root_id"`
-	SourcePath    string `json:"source_path"`
-	Title         string `json:"title"`
-	ContentHash   string `json:"content_hash"`
-	SourceMtimeNS int64  `json:"source_mtime_ns"`
-	LastSeenGen   int64  `json:"last_seen_gen"`
-	VectorState   string `json:"vector_state"`
-	ExtractState  string `json:"extract_state"`
-	EffectiveDate string `json:"effective_date,omitempty"`
-	UpdatedAt     string `json:"updated_at"`
-}
-
-type FileScanRunSummary struct {
-	ScanID       string   `json:"scan_id"`
-	RootID       string   `json:"root_id"`
-	Generation   int64    `json:"generation"`
-	Phase        string   `json:"phase"`
-	ScannedCount int      `json:"scanned_count"`
-	AddedCount   int      `json:"added_count"`
-	UpdatedCount int      `json:"updated_count"`
-	DeletedCount int      `json:"deleted_count"`
-	SkippedCount int      `json:"skipped_count"`
-	ErrorDirs    []string `json:"error_dirs,omitempty"`
-	StartedAt    string   `json:"started_at"`
-	FinishedAt   string   `json:"finished_at,omitempty"`
-}
-
-type FileListResult struct {
-	OK         bool                `json:"ok"`
-	Items      []FileEntry         `json:"items"`
-	NextCursor string              `json:"next_cursor,omitempty"`
-	HasMore    bool                `json:"has_more,omitempty"`
-	LatestScan *FileScanRunSummary `json:"latest_scan,omitempty"`
-}
-
-// FileSyncer is an optional MemoryEngine capability for authorized incremental
-// text-file synchronization within registered project content roots.
-type FileSyncer interface {
-	SyncFiles(ctx context.Context, req FileSyncRequest) (FileSyncResult, error)
-	ListFiles(ctx context.Context, req FileListRequest) (FileListResult, error)
-}
-
-func AsFileSyncer(e MemoryEngine) (FileSyncer, bool) {
-	syncer, ok := e.(FileSyncer)
-	return syncer, ok
 }

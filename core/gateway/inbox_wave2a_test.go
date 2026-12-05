@@ -747,17 +747,6 @@ type blockingStatusModels struct {
 	release <-chan struct{}
 }
 
-func (b *blockingStatusModels) ModelStatus(ctx context.Context) (engine.ModelStatusResult, error) {
-	b.calls.Add(1)
-	b.once.Do(func() { close(b.entered) })
-	select {
-	case <-b.release:
-	case <-ctx.Done():
-		return engine.ModelStatusResult{}, ctx.Err()
-	}
-	return b.fakeEngine.ModelStatus(ctx)
-}
-
 type gateBurstEngine struct {
 	*hybridRecallTestEngine
 	onIngest func(engine.IngestRequest)

@@ -65,14 +65,6 @@ func SecretMatch(a, b string) bool {
 	return subtle.ConstantTimeCompare(left[:], right[:]) == 1
 }
 
-func BearerToken(r *http.Request) string {
-	scheme, token, ok := strings.Cut(r.Header.Get("Authorization"), " ")
-	if ok && strings.EqualFold(scheme, "Bearer") {
-		return strings.TrimSpace(token)
-	}
-	return ""
-}
-
 // RequestToken extracts a single unambiguous agent token from Authorization or X-Api-Key.
 func RequestToken(r *http.Request) string {
 	auth, key := r.Header.Values("Authorization"), r.Header.Values("X-Api-Key")
@@ -255,14 +247,4 @@ func (c *SecretFileCache) Read(path string) (string, error) {
 		return "", domain.ErrConflict
 	}
 	return value, nil
-}
-
-// ReadPrivateSecret performs a one-shot verified read of a 0600 regular file with O_NOFOLLOW.
-func ReadPrivateSecret(path string) ([]byte, error) {
-	var cache SecretFileCache
-	value, err := cache.Read(path)
-	if err != nil {
-		return nil, err
-	}
-	return []byte(value), nil
 }

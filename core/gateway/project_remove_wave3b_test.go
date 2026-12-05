@@ -9,7 +9,6 @@ import (
 
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 
 	"github.com/zwhu/memlane/core/domain"
@@ -332,78 +331,6 @@ func TestConcurrentSessionEndAndDeleteProjectNoOrphanFlush(t *testing.T) {
 	}
 }
 
-type reconnectProjector struct {
-	calls atomic.Int32
-}
-
-func (p *reconnectProjector) SnapshotCatalog(_ context.Context, targets []engine.CatalogDatasetTarget, _ engine.CatalogSnapshotOptions) (*engine.CatalogSnapshot, error) {
-	p.calls.Add(1)
-	datasets := make([]engine.CatalogDatasetSnapshot, 0, len(targets))
-	for _, target := range targets {
-		if target.DatasetID == "ds-reconnected" {
-			datasets = append(datasets, engine.CatalogDatasetSnapshot{
-				DatasetID: target.DatasetID,
-				Exists:    true,
-				Docs: []engine.CatalogSnapshotDoc{{
-					DatasetID:     target.DatasetID,
-					DocID:         "restored-doc",
-					Kind:          "knowledge",
-					IsKnowledge:   true,
-					DocName:       "Restored",
-					EffectiveDate: "2026-11-27",
-				}},
-			})
-		}
-	}
-	return &engine.CatalogSnapshot{Datasets: datasets}, nil
-}
-
-func (p *reconnectProjector) ReadLocalBody(_ context.Context, _ engine.LocalBodyRef) (string, error) {
-	return "", engine.ErrNotFound
-}
-
-type wave3aRecordingProjector struct {
-	err    error
-	calls  []wave3aSnapshotCall
-	onCall func(targets []engine.CatalogDatasetTarget, opts engine.CatalogSnapshotOptions) (*engine.CatalogSnapshot, error)
-}
-
-type wave3aSnapshotCall struct {
-	targets      []engine.CatalogDatasetTarget
-	sessionsOnly bool
-}
-
-func (p *wave3aRecordingProjector) SnapshotCatalog(_ context.Context, targets []engine.CatalogDatasetTarget, opts engine.CatalogSnapshotOptions) (*engine.CatalogSnapshot, error) {
-	p.calls = append(p.calls, wave3aSnapshotCall{targets: append([]engine.CatalogDatasetTarget(nil), targets...), sessionsOnly: opts.SessionsOnly})
-	if p.onCall != nil {
-		return p.onCall(targets, opts)
-	}
-	if p.err != nil {
-		return nil, p.err
-	}
-	return &engine.CatalogSnapshot{}, nil
-}
-
-func (p *wave3aRecordingProjector) ReadLocalBody(context.Context, engine.LocalBodyRef) (string, error) {
-	return "", engine.ErrNotFound
-}
-
-func claimCatalogTrace(t *testing.T, s *Server, store *domain.Store) domain.CaptureInboxItem {
-	t.Helper()
-	enableToolEvidence(t, store)
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, http.StatusOK)
-	reply := agentRequest(t, s, "/ingest", `{
-		"project_id":"p","session_id":"s-trace-fence","message_id":"m-trace","kind":"capture_trace",
-		"content":{"origin_function":"apply_patch"}
-	}`, http.StatusAccepted)
-	item, err := store.ClaimNextInboxItem(context.Background())
-	must(t, err)
-	if item.ID != reply["inbox_id"].(string) {
-		t.Fatalf("claimed another inbox item: %q", item.ID)
-	}
-	return item
-}
-
 func TestMCPRememberRejectsRemovedProjectWithForbidden(t *testing.T) {
 	ctx := context.Background()
 	eng := &mcpFastPathEngine{fakeEngine: newFakeEngine()}
@@ -424,15 +351,6 @@ func TestMCPRememberRejectsRemovedProjectWithForbidden(t *testing.T) {
 	if !errors.Is(err, domain.ErrForbidden) {
 		t.Fatalf("Remember on removed project err = %v, want ErrForbidden", err)
 	}
-}
-
-type discoverableProjector struct {
-	wave3aRecordingProjector
-	datasets []engine.DiscoveredDataset
-}
-
-func (d *discoverableProjector) DiscoverDatasets(context.Context) ([]engine.DiscoveredDataset, error) {
-	return d.datasets, nil
 }
 
 func TestR1MCPRememberRejectsDowngradedACLInLock(t *testing.T) {

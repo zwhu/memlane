@@ -11,9 +11,6 @@ func OpenPrivateSQLite(path string) (*sql.DB, error) {
 	return openPrivateSQLite(path, false)
 }
 
-const DefaultSQLiteJournalSizeLimit = privatesqlite.DefaultSQLiteJournalSizeLimit
-const DefaultSQLiteBusyTimeoutMS = privatesqlite.DefaultSQLiteBusyTimeoutMS
-
 func openPrivateSQLite(path string, immediate bool, pragmas ...string) (*sql.DB, error) {
 	return privatesqlite.Open(path, immediate, pragmas...)
 }

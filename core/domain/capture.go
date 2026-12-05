@@ -39,13 +39,9 @@ type SessionFlushJob struct {
 	ToolEvidenceIDs                     []string
 	Status, LastError, LastErrorAt      string
 	Attempts                            int
-	RerunRequested                      bool
-	ReadyAt, FirstQueuedAt              string
+	ReadyAt                             string
 	QueuedAt, TriggerReason             string
-	SliceIndex                          int
-	LastProgressAt                      string
-	PendingQACount                      int
-	CreatedAt, UpdatedAt                string
+	UpdatedAt                           string
 }
 
 type CaptureLimits struct {
@@ -60,22 +56,13 @@ type CaptureArchiveInput struct {
 	ExplicitManual                                      bool
 }
 
-type LegacyTraceFallback struct {
-	CaptureKey, MessageID, InboxID string
-	Digest                         string
-}
-
 type EnqueueCaptureInput struct {
-	LegacyTraceFallbacks       []LegacyTraceFallback
-	PreviousTraceDigests       []string
-	PreviousPrimaryTraceDigest string
-	LegacyTraceDigest          func(firstEventTime string) string
-	Receipt                    CaptureReceipt
-	Inbox                      CaptureInboxItem
-	SessionBinding             *SessionBinding
-	SessionRelation            *SessionRelation
-	Archive                    *CaptureArchiveInput
-	Limits                     CaptureLimits
+	PreviousTraceDigests []string
+	Receipt              CaptureReceipt
+	Inbox                CaptureInboxItem
+	SessionBinding       *SessionBinding
+	Archive              *CaptureArchiveInput
+	Limits               CaptureLimits
 }
 
 type EnqueueCaptureResult struct {

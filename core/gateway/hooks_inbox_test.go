@@ -457,27 +457,6 @@ func TestIngestPersistsSessionRelations(t *testing.T) {
 	}
 }
 
-type relationCheckProjector struct {
-	store    *domain.Store
-	syncDone chan []domain.SessionRelation
-}
-
-func (p *relationCheckProjector) SnapshotCatalog(ctx context.Context, _ []engine.CatalogDatasetTarget, _ engine.CatalogSnapshotOptions) (*engine.CatalogSnapshot, error) {
-	rels, err := p.store.ListSessionRelations(ctx, "ds")
-	if err != nil {
-		return nil, err
-	}
-	select {
-	case p.syncDone <- rels:
-	default:
-	}
-	return &engine.CatalogSnapshot{}, nil
-}
-
-func (p *relationCheckProjector) ReadLocalBody(context.Context, engine.LocalBodyRef) (string, error) {
-	return "", nil
-}
-
 func TestInboxSkipsDefaultExtractForCaptureTrace(t *testing.T) {
 	s, store, fake := testServer(t, func(c *Config) {
 		c.Engine = &previewCapableFakeEngine{fakeEngine: c.Engine.(*fakeEngine)}
@@ -1224,9 +1203,6 @@ func TestIngestPendingPromptPairingAndCaptureFilter(t *testing.T) {
 	now = now.Add(pendingPromptTTL + time.Minute)
 	if _, ok := ps.last("agent", "sess-269"); ok {
 		t.Fatal("expired prompt survived TTL")
-	}
-	if _, ok := ps.popPending("agent", "sess-269", "ds", "", ""); ok {
-		t.Fatal("expired pending prompt survived TTL")
 	}
 }
 

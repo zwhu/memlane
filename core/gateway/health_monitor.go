@@ -18,7 +18,6 @@ import (
 
 const (
 	healthCacheTTL             = 2 * time.Second
-	healthBoundedWaitLimit     = 150 * time.Millisecond
 	capabilitiesFirstWaitLimit = 50 * time.Millisecond
 	engineHealthProbeTimeout   = 4 * time.Second
 	busyEngineTimeoutGrace     = 30 * time.Second
@@ -103,9 +102,6 @@ type runtimeMonitorHistory struct {
 	pushedEngineErr   string
 	startupEngineErr  string
 	startupPrepareErr string
-
-	managedEngineGateEnforced bool
-	managedEngineGateReady    bool
 }
 
 func (h *runtimeMonitorHistory) effectiveBusyTimeoutGraceLocked() time.Duration {
@@ -199,35 +195,6 @@ func (h *runtimeMonitorHistory) startupErrors() (engineErr, prepareErr string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.startupEngineErr, h.startupPrepareErr
-}
-
-// SetManagedEngineGate enables and updates the consumption gate for InboxWorker.
-// While enforced and not ready, new captures remain pending instead of failing against
-// an unready or mismatched engine port.
-func (s *Server) SetManagedEngineGate(ready bool) {
-	s.monitorHistory.mu.Lock()
-	s.monitorHistory.managedEngineGateEnforced = true
-	s.monitorHistory.managedEngineGateReady = ready
-	s.monitorHistory.mu.Unlock()
-}
-
-func (s *Server) managedEngineGateOpen() bool {
-	s.monitorHistory.mu.Lock()
-	defer s.monitorHistory.mu.Unlock()
-	if !s.monitorHistory.managedEngineGateEnforced {
-		return true
-	}
-	return s.monitorHistory.managedEngineGateReady
-}
-
-// VerifyEngineReachable runs an authenticated Engine.Health probe and updates
-// the health cache. Useful in attach mode before marking the engine ready.
-func (s *Server) VerifyEngineReachable(ctx context.Context) bool {
-	health := s.probeEngineHealth(ctx, engineHealthProbeTimeout)
-	s.monitorHistory.mu.Lock()
-	s.monitorHistory.storeSnapshotLocked(health)
-	s.monitorHistory.mu.Unlock()
-	return health.OK
 }
 
 // NotifyEngineStatus updates the cached engine readiness state when the daemon
@@ -389,29 +356,6 @@ func (s *Server) probeAndCacheEngineHealth(ctx context.Context, timeout time.Dur
 	}
 }
 
-// boundedHealthSnapshot returns a fresh cached snapshot immediately or triggers
-// an async refresh and waits at most waitLimit, preventing /api/health from
-// being stalled by a slow /v1/runtime/monitor probe.
-func (s *Server) boundedHealthSnapshot(ctx context.Context, waitLimit time.Duration) engineHealth {
-	health, _, fresh, _ := s.monitorHistory.snapshot()
-	if fresh {
-		return health
-	}
-	done := s.triggerEngineHealthRefresh(engineHealthProbeTimeout)
-	timer := time.NewTimer(waitLimit)
-	defer timer.Stop()
-	select {
-	case <-done:
-		health, _, _, _ = s.monitorHistory.snapshot()
-		return health
-	case <-timer.C:
-		health, _, _, _ = s.monitorHistory.snapshot()
-		return health
-	case <-ctx.Done():
-		return engineHealth{Error: sanitizeError(ctx.Err())}
-	}
-}
-
 func (s *Server) inspectDaemonEngine(ctx context.Context) (daemonMap map[string]any, phase string, serviceErr string, engineSvc *daemonkit.ServiceStatus) {
 	if s.cfg.DaemonStatus == nil {
 		return nil, "", "", nil
@@ -519,7 +463,6 @@ func (s *Server) capabilities(w http.ResponseWriter, r *http.Request) {
 			FileSync       bool `json:"file_sync"`
 		}{caps, caps.HybridRecall, caps.SessionContext, caps.CodeSearch, caps.FileSync}
 	}
-	_, canFileSync := engine.AsFileSyncer(s.cfg.Engine)
 	writeJSON(w, 200, map[string]any{
 		"api_versions":       []string{"v2", "v1"},
 		"reading_contract":   "catalog-cursor-v1",
@@ -533,7 +476,7 @@ func (s *Server) capabilities(w http.ResponseWriter, r *http.Request) {
 			"local_body":       true,
 			"completion":       s.cfg.CompletionHandler != nil,
 			"mcp":              s.cfg.MCPHandler != nil,
-			"file_sync":        canFileSync,
+			"file_sync":        false,
 			"profiles":         s.cfg.ProfilesHandler != nil,
 		},
 	})

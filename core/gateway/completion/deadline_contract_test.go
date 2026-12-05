@@ -173,7 +173,7 @@ func TestSanitizeBridgeErrorContract(t *testing.T) {
 	}
 	safe := SanitizeBridgeError(bridge.NewBridgeErrorWithSchema("codex_schema_failed", 502, bridge.DispatchPhaseTerminal, nil, "items[0].name"))
 	var be *bridge.BridgeError
-	if !errors.As(safe, &be) || be.OutputSchemaLocation() != "items[0].name" || !SafeCode(be.Code) || !SafeCode("bridge_turn_timeout_invalid") {
+	if !errors.As(safe, &be) || be.OutputSchemaLocation() != "items[0].name" || !safeCode(be.Code) || !safeCode("bridge_turn_timeout_invalid") {
 		t.Fatalf("schema fault = %#v", safe)
 	}
 	unsafePhase := SanitizeBridgeError(bridge.NewBridgeErrorWithSchema("codex_schema_failed", 502, "private phase", nil, "private\npath"))

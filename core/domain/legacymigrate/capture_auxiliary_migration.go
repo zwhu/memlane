@@ -96,11 +96,9 @@ func migrateAuxiliaryRecord(ctx context.Context, tx *sql.Tx, c legacyAuxiliaryRe
 	if c.Status != "pending" {
 		return ErrConflict
 	}
-	receipt := CaptureReceipt{CaptureKey: c.CaptureKey, UserID: c.UserID, DatasetID: c.DatasetID, SessionID: c.SessionID, MessageID: c.MessageID,
-		PayloadSHA256: c.ReceiptHash, EntryType: "capture_qa"}
 	item := CaptureInboxItem{ID: "auxiliary:" + c.CaptureKey, ProjectID: c.ProjectID, DatasetID: c.DatasetID, AgentID: c.AgentID, SessionID: c.SessionID,
 		MessageID: c.MessageID, CaptureKey: c.CaptureKey, Kind: "capture_qa", PayloadJSON: c.PayloadJSON, CreatedAt: c.CreatedAt}
-	if _, _, err := insertNewCaptureTx(ctx, tx, receipt, item, "pending", 0, c.CreatedAt); err != nil {
+	if err := insertNewCaptureTx(ctx, tx, c.UserID, c.ReceiptHash, item, c.CreatedAt); err != nil {
 		return err
 	}
 	eventAt := c.CreatedAt

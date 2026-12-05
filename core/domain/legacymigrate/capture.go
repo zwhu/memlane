@@ -45,17 +45,9 @@ CREATE INDEX IF NOT EXISTS idx_capture_inbox_project_status ON capture_inbox(pro
 CREATE INDEX IF NOT EXISTS idx_capture_inbox_claim ON capture_inbox(status,created_at);
 ` + captureInboxV5IndexesDDL + sessionFlushDDL
 
-type CaptureReceipt struct {
-	CaptureKey, UserID, DatasetID, SessionID, MessageID, PayloadSHA256, EntryType, EntryID string
-	BaselineCount                                                                          *int
-	Status, UpdatedAt                                                                      string
-}
-
 type CaptureInboxItem struct {
 	ID, ProjectID, DatasetID, AgentID, SessionID, MessageID, CaptureKey, Kind, PayloadJSON string
-	Status, LastError, LastErrorAt                                                         string
-	Attempts                                                                               int
-	CreatedAt, UpdatedAt                                                                   string
+	CreatedAt                                                                              string
 }
 
 type CaptureArchiveInput struct {
@@ -98,16 +90,14 @@ func initialCapturePhases(item CaptureInboxItem, status string) (phase, extractP
 	return
 }
 
-func insertNewCaptureTx(ctx context.Context, tx *sql.Tx, r CaptureReceipt, item CaptureInboxItem, status string, attempts int, now string) (CaptureReceipt, CaptureInboxItem, error) {
-	capturePhase, extractPhase := initialCapturePhases(item, status)
-	r.Status, r.EntryID, r.UpdatedAt = "pending", "", now
-	item.Status, item.Attempts, item.CreatedAt, item.UpdatedAt = status, attempts, defaultText(item.CreatedAt, now), now
+func insertNewCaptureTx(ctx context.Context, tx *sql.Tx, userID, payloadSHA256 string, item CaptureInboxItem, now string) error {
+	capturePhase, extractPhase := initialCapturePhases(item, "pending")
 	err := execSQL(ctx, tx, `INSERT INTO conversation (`+inboxColumns+`,
 	 user_id,payload_sha256,baseline_count,receipt_status,receipt_updated_at,
 	 capture_phase,capture_phase_at,extract_work_phase,extract_work_phase_at)
 	 VALUES(?,?,?,?,?,?,?,?,?,?,'','',?,?,?,?,?,?,'pending',?,?,?,?,?)`,
 		item.ID, item.ProjectID, item.DatasetID, item.AgentID, item.SessionID, item.MessageID, item.CaptureKey,
-		item.Kind, item.PayloadJSON, item.Status, item.Attempts, item.CreatedAt, item.UpdatedAt, r.UserID, r.PayloadSHA256,
-		r.BaselineCount, now, capturePhase, now, extractPhase, now)
-	return r, item, insertError(err)
+		item.Kind, item.PayloadJSON, "pending", 0, defaultText(item.CreatedAt, now), now, userID, payloadSHA256,
+		nil, now, capturePhase, now, extractPhase, now)
+	return insertError(err)
 }

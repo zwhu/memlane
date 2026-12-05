@@ -17,10 +17,6 @@ const (
 	ReservedCommonDatasetID  = "common"
 
 	DefaultModelDrainTimeout = 30 * time.Second
-	DefaultFileSyncMaxFiles  = 5000
-	DefaultFileSyncMaxFile   = 1 << 20   // 1 MiB
-	DefaultFileSyncMaxTotal  = 128 << 20 // 128 MiB
-	DefaultFileSyncTimeout   = 30 * time.Second
 )
 
 var (
@@ -36,7 +32,6 @@ const (
 	DocumentKindDirect  DocumentKind = "direct"
 	DocumentKindFile    DocumentKind = "file"
 	DocumentKindProfile DocumentKind = "profile"
-	DocumentKindCode    DocumentKind = "code"
 )
 
 type RawEntryKind string
@@ -44,13 +39,6 @@ type RawEntryKind string
 const (
 	RawEntryKindQA    RawEntryKind = "qa"
 	RawEntryKindTrace RawEntryKind = "trace"
-)
-
-type ExtractAttemptPhase string
-
-const (
-	AttemptPhaseCommitted ExtractAttemptPhase = "committed"
-	AttemptPhaseFailed    ExtractAttemptPhase = "failed"
 )
 
 type ChunkKind string
@@ -61,16 +49,6 @@ const (
 	HandoffApplying         ModelHandoffStatus = "applying"
 	HandoffApplied          ModelHandoffStatus = "applied"
 	HandoffRejectedConflict ModelHandoffStatus = "rejected_conflict"
-	HandoffFailed           ModelHandoffStatus = "failed"
-)
-
-type FileScanPhase string
-
-const (
-	FileScanCompleted     FileScanPhase = "completed"
-	FileScanPartialError  FileScanPhase = "partial_error"
-	FileScanCancelled     FileScanPhase = "cancelled"
-	FileScanAbortedUnbind FileScanPhase = "aborted_unbind"
 )
 
 // Config configures a native engine instance bound to an isolated store root.
@@ -136,18 +114,6 @@ type ChunkRecord struct {
 	PhraseExactTokens string
 	PhraseFTSTokens   string
 	ContentHash       string
-}
-
-// SessionEntryCoverageReader matches the gateway reconciliation contract in
-// core/gateway/inbox_worker.go for crash recovery Timeline #1.
-type SessionEntryCoverageReader interface {
-	ConfirmSessionEntryCoverage(ctx context.Context, req engine.ExtractRequest) ([]string, error)
-}
-
-// Extractor coordinates windowed session/document distillation and attempt receipts.
-type Extractor interface {
-	Extract(ctx context.Context, req engine.ExtractRequest) (engine.ExtractResult, error)
-	SessionEntryCoverageReader
 }
 
 type ModelRuntimeSnapshot struct {

@@ -157,10 +157,6 @@ type InboxFailureRow struct {
 	ArchiveAvailable, Saved                                                                bool
 }
 
-func RawSessionDirectory(_ bool) string {
-	return unifiedRawSessionDirectory
-}
-
 func ArchivedSessionUpper(ctx context.Context, db sqlReader, scope CaptureArchiveScope) (int64, error) {
 	return unifiedArchivedSessionUpper(ctx, db, scope)
 }

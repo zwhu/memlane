@@ -409,7 +409,7 @@ esac
 	case <-ctx.Done():
 		t.Fatal("client did not cancel")
 	}
-	for s.admitted.Load() != 0 {
+	for s.exec.admitted.Load() != 0 {
 		select {
 		case <-tick.C:
 		case <-ctx.Done():
@@ -456,8 +456,8 @@ func TestDefaultConcurrencyAlignedToFour(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s.effectiveLimitFor(nil) != 4 {
-		t.Fatalf("default effective limit = %d, want 4", s.effectiveLimitFor(nil))
+	if s.exec.effectiveLimitFor(nil) != 4 {
+		t.Fatalf("default effective limit = %d, want 4", s.exec.effectiveLimitFor(nil))
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -678,7 +678,7 @@ func TestDynamicConcurrencyStaleRequestCannotOverwriteShrunkLimit(t *testing.T) 
 	case <-ctx.Done():
 		t.Fatal("timed out waiting for stale request A to resolve limit=6")
 	}
-	if got := s.currentLimit(); got != 6 {
+	if got := s.exec.currentLimit(); got != 6 {
 		t.Fatalf("limit after A resolve = %d, want 6", got)
 	}
 
@@ -697,7 +697,7 @@ func TestDynamicConcurrencyStaleRequestCannotOverwriteShrunkLimit(t *testing.T) 
 			t.Fatalf("timed out waiting for 4 active executions (peak=%d)", peak.Load())
 		}
 	}
-	if got := s.currentLimit(); got != 4 {
+	if got := s.exec.currentLimit(); got != 4 {
 		close(bodyRelease)
 		close(releaseExec)
 		t.Fatalf("limit after shrink = %d, want 4", got)
@@ -706,7 +706,7 @@ func TestDynamicConcurrencyStaleRequestCannotOverwriteShrunkLimit(t *testing.T) 
 	// Resume stale Request A; it MUST NOT overwrite effectiveLimit back to 6 or allow >4 executions!
 	close(bodyRelease)
 	time.Sleep(50 * time.Millisecond)
-	if got := s.currentLimit(); got != 4 {
+	if got := s.exec.currentLimit(); got != 4 {
 		close(releaseExec)
 		t.Fatalf("stale request A overwrote shrunk limit: got %d, want 4", got)
 	}
@@ -741,15 +741,15 @@ func TestDynamicConcurrencyStaleRequestCannotOverwriteShrunkLimit(t *testing.T) 
 	current.Store(base)
 	blockResolveA.Store(false)
 	hw := request(s, ctx, "GET", "/health", "", "")
-	if hw.Code != 200 || s.currentLimit() != 4 {
+	if hw.Code != 200 || s.exec.currentLimit() != 4 {
 		close(resolveARelease)
-		t.Fatalf("newer health failed or limit != 4: code=%d limit=%d", hw.Code, s.currentLimit())
+		t.Fatalf("newer health failed or limit != 4: code=%d limit=%d", hw.Code, s.exec.currentLimit())
 	}
 	close(resolveARelease)
 	if w := takeResponse(t, ctx, resStaleResolve); w.Code != 200 {
 		t.Fatalf("stale health failed: %d %s", w.Code, w.Body)
 	}
-	if got := s.currentLimit(); got != 4 {
+	if got := s.exec.currentLimit(); got != 4 {
 		t.Fatalf("stale in-flight ResolveActive overwrote shrunk limit: got %d, want 4", got)
 	}
 }

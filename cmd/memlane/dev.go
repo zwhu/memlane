@@ -184,10 +184,6 @@ func gatewayReadyForOwner(ctx context.Context, cfg runtimeConfig, expectedOwnerP
 	return true
 }
 
-func gatewayReady(ctx context.Context, cfg runtimeConfig) bool {
-	return gatewayReadyForOwner(ctx, cfg, 0)
-}
-
 func startDev(ctx context.Context, cfg runtimeConfig, lockConfig daemon.LockConfig, noUI bool) error {
 	if original := cfg.localPath(cfg.ExplicitStore); original != "" && original != cfg.StoreRoot {
 		if err := validateNativeStoreFiles(original, cfg.Path); err != nil {

@@ -2,11 +2,11 @@ package domain
 
 import (
 	"database/sql"
-	"errors"
-	"github.com/zwhu/memlane/core/domain/legacymigrate"
 	"os"
 	"reflect"
 	"testing"
+
+	"github.com/zwhu/memlane/core/domain/legacymigrate"
 )
 
 func restoreV27FileReadObjects(t *testing.T, tx *sql.Tx, version int) error {
@@ -64,12 +64,5 @@ func must(t *testing.T, err error) {
 	t.Helper()
 	if err != nil {
 		t.Fatal(err)
-	}
-}
-
-func wantError(t *testing.T, err, want error) {
-	t.Helper()
-	if !errors.Is(err, want) {
-		t.Fatalf("error = %v, want %v", err, want)
 	}
 }

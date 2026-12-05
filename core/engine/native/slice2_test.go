@@ -236,26 +236,6 @@ func graphJSON(index string) string {
 	return fmt.Sprintf(`"entities":%s,"edges":[{%s"src_name":"Store","src_type":"component","dst_name":"SQLite","dst_type":"technology","rel":"uses","fact_text":"Store uses SQLite."}]`, testEntities, index)
 }
 
-func within[T any](t *testing.T, ch <-chan T) T {
-	t.Helper()
-	select {
-	case v := <-ch:
-		return v
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for test signal")
-	}
-	var zero T
-	return zero
-}
-
-func assertEngineCode(t *testing.T, err error, code string) {
-	t.Helper()
-	var detail *engine.EngineError
-	if !errors.As(err, &detail) || detail.StatusCode != 409 || detail.Code != code {
-		t.Fatalf("wanted HTTP 409 %s, got %v", code, err)
-	}
-}
-
 func TestProbeOllamaWireAndCandidateIsolation(t *testing.T) {
 	e, _ := openV30Test(t, nil)
 	_, err := e.ApplyModel(t.Context(), engine.ApplyModelRequest{OperationID: "active", GenerationConfig: map[string]any{"mode": "provider", "model": "active"}, OutputLanguage: "en"})

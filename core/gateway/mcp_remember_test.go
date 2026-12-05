@@ -833,32 +833,6 @@ type mcpRememberOutcome struct {
 	err   error
 }
 
-func awaitMCPBarrier[T any](t *testing.T, ch <-chan T) T {
-	t.Helper()
-	select {
-	case value := <-ch:
-		return value
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting at MCP test barrier")
-		var zero T
-		return zero
-	}
-}
-
-func requireMCPRememberDenied(t *testing.T, got mcpRememberOutcome, want error) {
-	t.Helper()
-	if !errors.Is(got.err, want) || got.reply != (mcp.RememberResult{}) {
-		t.Fatalf("remember returned %+v / %v, want empty result and %v", got.reply, got.err, want)
-	}
-}
-
-func setMCPRememberAccess(t *testing.T, store *domain.Store, access domain.AccessLevel) {
-	t.Helper()
-	must(t, store.SetACLOverride(t.Context(), domain.ACLOverride{
-		TargetKind: "project", TargetID: "p", AgentID: "agent-a", Access: &access,
-	}))
-}
-
 func TestMCPRememberRestartBeforeAndAfterAtomicHandoff(t *testing.T) {
 	for _, handedOff := range []bool{false, true} {
 		t.Run(fmt.Sprintf("handed_off=%t", handedOff), func(t *testing.T) {

@@ -1,6 +1,7 @@
 package native
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -75,8 +76,16 @@ func TestSessionHTTPCompletionTransientClassification(t *testing.T) {
 				SchemaName: "CodingDistillAndGraph", JSONSchema: CodingDistillAndGraphSchema,
 				GenerationConfig: map[string]any{"mode": tc.mode, "endpoint": "http://localhost:1234", "model": "test", "api_key": "test"},
 			})
-			if err == nil || completionErrorCode(err) != tc.wantCode || knownTransientCompletion(err) != tc.transient {
-				t.Fatalf("unexpected completion classification: %v", err)
+			if err == nil || completionErrorCode(err) != tc.wantCode {
+				t.Fatalf("unexpected completion error: %v", err)
+			}
+			var remote *engine.EngineError
+			var transient bool
+			if errors.As(err, &remote) {
+				_, transient = engine.ExtractionCompletionClass(remote.Code, remote.StatusCode)
+			}
+			if transient != tc.transient {
+				t.Fatalf("transient = %t for %v, want %t", transient, err, tc.transient)
 			}
 		})
 	}

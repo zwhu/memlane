@@ -86,10 +86,6 @@ func TestV30EngineCRUDAndSearchLifecycle(t *testing.T) {
 	if result.Hits[0].DocumentID != ids[0] || result.Hits[1].DocumentID != ids[1] || result.Hits[1].Score != 0.75*result.Hits[0].Score {
 		t.Fatalf("lifecycle ordering: %+v", result.Hits)
 	}
-	list, err := e.ListItems(ctx, engine.ListRequest{Scope: scope, Limit: 1})
-	if err != nil || len(list.Items) != 1 || !list.HasMore {
-		t.Fatalf("list: %+v %v", list, err)
-	}
 	if _, err := e.GetItem(ctx, scope, ids[0]); err != nil {
 		t.Fatal(err)
 	}
@@ -199,43 +195,6 @@ func TestV30DocumentPublicationHook(t *testing.T) {
 	}
 	if err := e.VerifySearchIndexIntegrity(ctx); err != nil {
 		t.Fatal(err)
-	}
-}
-
-func TestV30FileIndexWritesAndDeletes(t *testing.T) {
-	e, _ := openV30Test(t, nil)
-	ctx := t.Context()
-	path := t.TempDir()
-	req := engine.FileSyncRequest{Scope: engine.Scope{DatasetID: "d"}, RootID: "root", CanonicalPath: path}
-	file := filepath.Join(path, "topic.md")
-	for _, body := range []string{"original content", "replacement content", ""} {
-		var err error
-		if body == "" {
-			err = os.Remove(file)
-		} else {
-			err = os.WriteFile(file, []byte(body), 0600)
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-		out, err := e.SyncFiles(ctx, req)
-		if err != nil || !out.OK {
-			t.Fatalf("sync %+v %v", out, err)
-		}
-		if err := e.VerifySearchIndexIntegrity(ctx); err != nil {
-			t.Fatal(err)
-		}
-		list, err := e.ListFiles(ctx, engine.FileListRequest{Scope: req.Scope, RootID: req.RootID})
-		if err != nil || list.LatestScan == nil {
-			t.Fatalf("files %+v %v", list, err)
-		}
-		want := 1
-		if body == "" {
-			want = 0
-		}
-		if len(list.Items) != want {
-			t.Fatalf("expected %d files, got %+v", want, list.Items)
-		}
 	}
 }
 
@@ -535,55 +494,6 @@ func TestV30GraphSearchExpandsOneHop(t *testing.T) {
 		if hit.DocumentID == docs[2].DocumentID {
 			t.Fatal("search included a two-hop hit")
 		}
-	}
-	if err := e.VerifySearchIndexIntegrity(ctx); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestV30FileScanOverwriteAndRecovery(t *testing.T) {
-	e, db := openV30Test(t, nil)
-	ctx := t.Context()
-	root := t.TempDir()
-	req := engine.FileSyncRequest{Scope: engine.Scope{DatasetID: "d"}, RootID: "root", CanonicalPath: root}
-	a, b := filepath.Join(root, "a.md"), filepath.Join(root, "b.md")
-	for path, body := range map[string]string{a: "moving manuscript", b: "obsolete manuscript"} {
-		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	sync := func() engine.FileSyncResult {
-		result, err := e.SyncFiles(ctx, req)
-		if err != nil || !result.OK {
-			t.Fatalf("sync: %v", err)
-		}
-		return result
-	}
-	sync()
-	var source string
-	if err := db.QueryRowContext(ctx, `SELECT id FROM memories WHERE json_extract(meta_json,'$.source_path')='a.md'`).Scan(&source); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(a, b); err != nil {
-		t.Fatal(err)
-	}
-	scan := sync()
-	if scan.DeletedCount != 1 {
-		t.Fatalf("deleted %d files", scan.DeletedCount)
-	}
-	if id, err := e.LookupFileRootID(ctx, req.Scope, root); err != nil || id != req.RootID {
-		t.Fatalf("root lookup: %v", err)
-	}
-	if _, err := db.ExecContext(ctx, `UPDATE ops_records SET payload_json=json_object('generation',?,'scanned_count',1) WHERE kind='file_scan_run' AND ref_id=?`, scan.Generation, scan.ScanID); err != nil {
-		t.Fatal(err)
-	}
-	result, err := e.ListFiles(ctx, engine.FileListRequest{Scope: req.Scope, RootID: req.RootID})
-	if err != nil || len(result.Items) != 1 || result.LatestScan == nil || result.LatestScan.ScanID != scan.ScanID || result.LatestScan.RootID != req.RootID || result.LatestScan.Phase != "completed" {
-		t.Fatalf("scan recovery: %v", err)
-	}
-	var survivor string
-	if err := db.QueryRowContext(ctx, `SELECT id FROM memories WHERE kind='file' AND lifecycle_state='active'`).Scan(&survivor); err != nil || survivor != source {
-		t.Fatalf("identity after overwrite: %v", err)
 	}
 	if err := e.VerifySearchIndexIntegrity(ctx); err != nil {
 		t.Fatal(err)
