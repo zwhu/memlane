@@ -45,7 +45,7 @@ func TestRegisteredHandoffSurvivesDesktopDisconnect(t *testing.T) {
 			})
 			p, err := store.PutGenerationProfile(t.Context(), domain.GenerationProfile{ProfileID: "next", Mode: "agent_bridge", BridgeKind: "codex", Model: "next-model"})
 			must(t, err)
-			path := "/v1/generation/handoffs"
+			path := "/api/generation/handoffs"
 			if tc.method == "GET" {
 				must(t, store.UpsertGenerationHandoff(t.Context(), domain.GenerationHandoff{OperationID: "once", ProfileID: p.ProfileID, ProfileRevision: p.Revision, Digest: p.Digest, Status: "result_unknown"}))
 				path += "/once"

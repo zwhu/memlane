@@ -196,7 +196,7 @@ func TestTransportErrorIsSafe(t *testing.T) {
 	client := testClient(t, "http://127.0.0.1:123")
 	client.HTTP = &http.Client{Transport: failingTransport{}}
 	for _, method := range []string{"GET", "POST"} {
-		err := client.Request(context.Background(), method, "/v1/connections?secret=hidden", nil, nil)
+		err := client.Request(context.Background(), method, "/api/connections?secret=hidden", nil, nil)
 		if err == nil {
 			t.Fatal("failing transport succeeded")
 		}
@@ -276,162 +276,33 @@ func TestControlErrorReadIsBounded(t *testing.T) {
 	}
 }
 
-func resultOf[T any](result T, err error) (any, error) { return result, err }
-
-func TestTypedClientMethods(t *testing.T) {
-	ctx := context.Background()
-	const (
-		id               = "codex+home?#"
-		path             = "/v1/connections/codex+home%3F%23/"
-		op               = "ui-cli-example"
-		opPath           = "/v1/connections/operations/" + op
-		dryRun           = `{"dry_run":true}`
-		previewReconcile = `{"dry_run":true,"instance_id":"codex+home?#","action":"activate"}`
-		revision         = 4
-		body             = `{"expected_revision":4,"operation_id":"ui-cli-example"}`
-		shaBody          = `{"expected_revision":4,"operation_id":"ui-cli-example","proposed_sha256":"reviewed"}`
-		action           = `{"revision":4,"operation_id":"ui-cli-example","outcome":"ok","phase":"complete","connection":{"instance_id":"codex+home?#","needs_hook_repair":true,"repair_reason":"stale","repair_summary":"remove stale hook"}}`
-		receipt          = `{"recorded":true,"operation_id":"ui-cli-example","safe_to_unlock":true,"result":` + action + `}`
-		directory        = `{"revision":4,"connections":[{"instance_id":"codex+home?#"}]}`
-	)
-	wantAction := ConnectionActionResult{
-		Revision: revision, OperationID: op, Outcome: "ok", Phase: "complete",
-		Connection: AgentConnection{ID: id, NeedsHookRepair: true, RepairReason: "stale", RepairSummary: "remove stale hook"},
-	}
-	wantReceipt := ConnectionOperationReceipt{Recorded: true, OperationID: op, SafeToUnlock: true, Result: &wantAction}
-	wantDirectory := ConnectionsDirectory{Revision: revision, Connections: []AgentConnection{{ID: id}}}
-	tests := []struct {
-		name, method, target, body, response string
-		call                                 func(*Client) (any, error)
-		want                                 any
+func TestRuntimeMonitor(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		includeLogs bool
+		path        string
+		response    string
+		want        ServiceMonitorSnapshot
 	}{
-		{"connections", "GET", "/v1/connections", "", directory,
-			func(c *Client) (any, error) { return resultOf(c.Connections(ctx, false)) }, wantDirectory},
-		{"force connections", "GET", "/v1/connections?force=1", "", directory,
-			func(c *Client) (any, error) { return resultOf(c.Connections(ctx, true)) }, wantDirectory},
-		{"preview", "GET", path + "preview", "", `{"revision":4,"ok":true,"target":"/host/config","preview":{"baseline_sha256":"before","proposed_sha256":"new"},"diff_summary":"change","preserve_other_plugins":true,"requires_reload":false,"requires_host_trust":true}`,
-			func(c *Client) (any, error) { return resultOf(c.PreviewConnection(ctx, id)) },
-			ConnectionPreview{Revision: revision, OK: true, Target: "/host/config", Preview: &CodexConnectionPreview{BaselineSHA256: "before", ProposedSHA: "new"},
-				DiffSummary: "change", PreserveOtherPlugins: new(true), RequiresReload: new(false), RequiresHostTrust: new(true)}},
-		{"blocked preview", "GET", path + "preview", "", `{"revision":4,"ok":false,"blockers":["host_configuration_changed"],"blocker_details":[{"code":"host_configuration_changed","status":409,"phase":"pre_mutation"}]}`,
-			func(c *Client) (any, error) { return resultOf(c.PreviewConnection(ctx, id)) },
-			ConnectionPreview{Revision: revision, Blockers: []string{"host_configuration_changed"},
-				BlockerDetails: []BlockerDetail{{Code: "host_configuration_changed", Status: 409, Phase: "pre_mutation"}}}},
-		{"prepare", "POST", path + "prepare", body, action,
-			func(c *Client) (any, error) { return resultOf(c.PrepareConnection(ctx, id, revision, op)) }, wantAction},
-		{"activate", "POST", path + "activate", shaBody, action,
-			func(c *Client) (any, error) { return resultOf(c.ActivateConnection(ctx, id, revision, op, "reviewed")) }, wantAction},
-		{"review", "POST", path + "review", body, action,
-			func(c *Client) (any, error) { return resultOf(c.ReviewConnection(ctx, id, revision, op)) }, wantAction},
-		{"allow capture", "POST", path + "allow_capture", shaBody, action,
-			func(c *Client) (any, error) { return resultOf(c.AllowCapture(ctx, id, revision, op, "reviewed")) }, wantAction},
-		{"defer capture", "POST", path + "defer_capture", shaBody, action,
-			func(c *Client) (any, error) { return resultOf(c.DeferCapture(ctx, id, revision, op, "reviewed")) }, wantAction},
-		{"environment", "POST", "/v1/connections/environment", `{"kind":"codex","profile":"default","expected_revision":4}`, directory,
-			func(c *Client) (any, error) { return resultOf(c.SelectEnvironment(ctx, "codex", "default", revision)) }, wantDirectory},
-		{"repair", "POST", path + "repair-trae-hooks", `{"expected_revision":4,"operation_id":"ui-cli-example","reviewed_sha":"reviewed"}`,
-			`{"revision":4,"operation_id":"ui-cli-example","repaired":true,"preserved_third_party_groups":2,"removed_events":["end"],"reviewed_sha":"reviewed"}`,
-			func(c *Client) (any, error) { return resultOf(c.RepairTraeHooks(ctx, id, revision, op, "reviewed")) },
-			TraeHooksRepairResult{Revision: revision, OperationID: op, Repaired: true, PreservedThirdPartyGroups: 2, RemovedEvents: []string{"end"}, ReviewedSHA: "reviewed"}},
-		{"preview repair", "POST", "/v1/connections/trae%2Fhome/repair-trae-hooks", dryRun,
-			`{"needs_hook_repair":true,"repairable":true,"mode":"roll_forward","repair_reason":"stale","repair_summary":"update hooks","baseline_sha256":"baseline","proposed_sha256":"proposed","reviewed_sha":"reviewed","removed_events":["end"],"retained_events":["start"],"updated_events":["stop"],"preserved_third_party_groups":2,"backup_plan":"backup hooks","roll_forward_artifact":true,"blockers":[{"code":"example","status":409,"phase":"pre_mutation"}]}`,
-			func(c *Client) (any, error) { return resultOf(c.PreviewRepairTraeHooks(ctx, "trae/home")) },
-			TraeHooksRepairResult{NeedsHookRepair: true, Repairable: true, Mode: "roll_forward", RepairReason: "stale",
-				RepairSummary: "update hooks", BaselineSHA256: "baseline", ProposedSHA256: "proposed", ReviewedSHA: "reviewed",
-				RemovedEvents: []string{"end"}, RetainedEvents: []string{"start"}, UpdatedEvents: []string{"stop"},
-				PreservedThirdPartyGroups: 2, BackupPlan: "backup hooks", RollForwardArtifact: true,
-				Blockers: []BlockerDetail{{Code: "example", Status: 409, Phase: "pre_mutation"}}}},
-		{"operation", "GET", opPath, "", receipt,
-			func(c *Client) (any, error) { return resultOf(c.ConnectionOperation(ctx, op)) }, wantReceipt},
-		{"hook repair receipt", "GET", opPath, "",
-			`{"recorded":true,"operation_id":"ui-cli-example","action":"repair-trae-hooks","status":"complete","result":{"repaired":true,"mode":"orphan_cleanup","removed_events":["SessionEnd"],"retained_events":["Stop"],"preserved_third_party_groups":2}}`,
-			func(c *Client) (any, error) { return resultOf(c.ConnectionOperation(ctx, op)) },
-			ConnectionOperationReceipt{Recorded: true, OperationID: op, Action: "repair-trae-hooks", Status: "complete",
-				Result: &ConnectionActionResult{Repaired: true, Mode: "orphan_cleanup", RemovedEvents: []string{"SessionEnd"},
-					RetainedEvents: []string{"Stop"}, PreservedThirdPartyGroups: 2}}},
-		{"preview reconcile", "POST", "/v1/connections/operations/ui%2Fcli/reconcile", previewReconcile,
-			`{"recorded":true,"operation_id":"ui/cli","revision":4,"instance_id":"codex+home?#","action":"activate","status":"unknown","phase":"pre_mutation","error_code":"interrupted","reconcilable":true,"safe_to_unlock":false,"result":null}`,
-			func(c *Client) (any, error) {
-				return resultOf(c.PreviewReconcilePendingOperationFor(ctx, "ui/cli", id, "activate"))
-			},
-			ConnectionOperationReceipt{Recorded: true, OperationID: "ui/cli", Revision: revision, InstanceID: id,
-				Action: "activate", Status: "unknown", Phase: "pre_mutation", ErrorCode: "interrupted", Reconcilable: true}},
-		{"preview reconcile already complete", "POST", opPath + "/reconcile", previewReconcile,
-			`{"recorded":true,"operation_id":"ui-cli-example","revision":4,"action":"activate","status":"complete","outcome":"ok","phase":"complete","already_complete":true,"safe_to_unlock":true,"result":` + action + `}`,
-			func(c *Client) (any, error) {
-				return resultOf(c.PreviewReconcilePendingOperationFor(ctx, op, id, "activate"))
-			},
-			ConnectionOperationReceipt{Recorded: true, OperationID: op, Revision: revision, Action: "activate", Status: "complete",
-				Outcome: "ok", Phase: "complete", AlreadyComplete: true, SafeToUnlock: true, Result: &wantAction}},
-		{"preview reconcile unrecorded", "POST", opPath + "/reconcile", previewReconcile,
-			`{"recorded":false,"status":"unrecorded","reconcilable":true,"safe_to_unlock":false}`,
-			func(c *Client) (any, error) {
-				return resultOf(c.PreviewReconcilePendingOperationFor(ctx, op, id, "activate"))
-			}, ConnectionOperationReceipt{Status: "unrecorded", Reconcilable: true}},
-		{"apply reconcile unrecorded", "POST", opPath + "/reconcile", `{"expected_revision":4,"instance_id":"codex+home?#","action":"activate"}`,
-			`{"recorded":true,"revision":5,"operation_id":"ui-cli-example","instance_id":"codex+home?#","action":"activate","status":"complete","outcome":"rejected","phase":"pre_mutation","reconcilable":true,"reconciled":true,"safe_to_unlock":true}`,
-			func(c *Client) (any, error) {
-				return resultOf(c.ReconcilePendingOperationFor(ctx, op, revision, id, "activate"))
-			}, ConnectionOperationReceipt{Recorded: true, Revision: 5, OperationID: op, InstanceID: id, Action: "activate",
-				Status: "complete", Outcome: "rejected", Phase: "pre_mutation", Reconcilable: true, Reconciled: true, SafeToUnlock: true}},
-		{"apply reconcile with context and zero revision", "POST", opPath + "/reconcile", `{"expected_revision":0,"instance_id":"codex+home?#","action":"activate"}`, receipt,
-			func(c *Client) (any, error) {
-				return resultOf(c.ReconcilePendingOperationFor(ctx, op, 0, id, "activate"))
-			}, wantReceipt},
-		{"runtime monitor", "GET", "/v1/runtime/monitor", "", `{"state":"running","processes":{"worker":{"pid":42}}}`,
-			func(c *Client) (any, error) { return resultOf(c.RuntimeMonitor(ctx, false)) },
+		{"snapshot", false, "/api/runtime/monitor", `{"state":"running","processes":{"worker":{"pid":42}}}`,
 			ServiceMonitorSnapshot{State: "running", Processes: map[string]MonitoredProcess{"worker": {PID: 42}}}},
-		{"runtime monitor with logs", "GET", "/v1/runtime/monitor?include_logs=1", "", `{"log_tail":["log"]}`,
-			func(c *Client) (any, error) { return resultOf(c.RuntimeMonitor(ctx, true)) }, ServiceMonitorSnapshot{LogTail: []string{"log"}}},
-		{"generation", "GET", "/v1/generation/snapshot", "", `{"revision":4,"active":{"id":"model","revision":2},"profiles":{"model":[{"revision":2,"profile":{"temperature":0}}]}}`,
-			func(c *Client) (any, error) { return resultOf(c.GenerationState(ctx)) },
-			GenerationDirectory{Revision: revision, Active: &GenerationRef{ID: "model", Revision: 2},
-				Profiles: map[string][]GenerationRow{"model": {{Revision: 2, Profile: GenerationProfile{Temperature: new(float64)}}}}}},
-	}
-	for _, tc := range tests {
+		{"with logs", true, "/api/runtime/monitor?include_logs=1", `{"log_tail":["log"]}`,
+			ServiceMonitorSnapshot{LogTail: []string{"log"}}},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			origin, configureTransport := testHTTPServer(t, "127.0.0.1:12345", func(w http.ResponseWriter, r *http.Request) {
-				if r.Method != tc.method || r.RequestURI != tc.target {
-					t.Errorf("request = %s %s, want %s %s", r.Method, r.RequestURI, tc.method, tc.target)
-				}
-				raw, err := io.ReadAll(r.Body)
-				if err != nil {
-					t.Error(err)
-				}
-				if tc.body == "" {
-					if len(raw) != 0 {
-						t.Errorf("unexpected request body %s", raw)
-					}
-				} else {
-					var got, want map[string]any
-					err := json.Unmarshal(raw, &got)
-					if err != nil || json.Unmarshal([]byte(tc.body), &want) != nil || !reflect.DeepEqual(got, want) {
-						t.Errorf("request body %s, want %s", raw, tc.body)
-					}
+				if r.Method != http.MethodGet || r.RequestURI != tc.path {
+					t.Errorf("request = %s %s, want GET %s", r.Method, r.RequestURI, tc.path)
 				}
 				fmt.Fprint(w, tc.response)
 			})
 			client := testClient(t, origin)
 			configureTransport(client)
-
-			got, err := tc.call(client)
+			got, err := client.RuntimeMonitor(t.Context(), tc.includeLogs)
 			if err != nil || !reflect.DeepEqual(got, tc.want) {
-				t.Fatalf("result=%#v err=%v, want %#v", got, err, tc.want)
+				t.Fatalf("monitor = %+v, %v, want %+v", got, err, tc.want)
 			}
 		})
-	}
-}
-
-func TestReconcilePendingOperationRejectsNegativeRevision(t *testing.T) {
-	origin, configureTransport := testHTTPServer(t, "127.0.0.1:12345", func(w http.ResponseWriter, r *http.Request) {
-		t.Errorf("unexpected reconcile request: %s %s", r.Method, r.RequestURI)
-		w.WriteHeader(http.StatusBadRequest)
-	})
-	client := testClient(t, origin)
-	configureTransport(client)
-	_, err := client.ReconcilePendingOperationFor(t.Context(), "reviewed-operation", -1, "", "activate")
-	if err == nil || err.Error() != "expected_revision must be non-negative" {
-		t.Fatalf("reconcile error = %v", err)
 	}
 }
 
@@ -442,7 +313,7 @@ func TestPreMutationControlError(t *testing.T) {
 	})
 	client := testClient(t, origin)
 	configureTransport(client)
-	_, err := client.ActivateConnection(context.Background(), "codex", 4, "ui-cli-example", "sha")
+	err := client.Request(t.Context(), http.MethodPost, "/api/connections/codex/activate", nil, nil)
 	var ce *ControlError
 	if !errors.As(err, &ce) || !ce.IsConflict() || !ce.IsPreMutationRejected() ||
 		!ce.IsCode(http.StatusConflict, "revision_conflict") || strings.Contains(ce.Error(), "canary") {

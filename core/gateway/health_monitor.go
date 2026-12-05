@@ -188,7 +188,7 @@ func (h *runtimeMonitorHistory) finishRefreshLocked() {
 }
 
 // RecordStartupEngineFailure records an engine startup/reachability failure so
-// /api/health and /v1/runtime/monitor expose the exact reason while the gateway stays up.
+// /api/health and /api/runtime/monitor expose the exact reason while the gateway stays up.
 func (s *Server) RecordStartupEngineFailure(_ context.Context, err error) {
 	if err == nil {
 		return
@@ -362,7 +362,7 @@ func (s *Server) capabilities(w http.ResponseWriter, r *http.Request) {
 		}{caps, caps.HybridRecall, caps.SessionContext, caps.CodeSearch, caps.FileSync}
 	}
 	writeJSON(w, 200, map[string]any{
-		"api_versions":       []string{"v2", "v1"},
+		"api_versions":       []string{"v2"},
 		"reading_contract":   "catalog-cursor-v1",
 		"capabilities":       capabilityResponse,
 		"engine_ready":       health.OK,

@@ -42,7 +42,6 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 		in.Limit = 30
 	}
 	in.Limit = min(in.Limit, 50)
-	metadata := r.URL.Path == "/v1/search/metadata"
 	ctx := r.Context()
 	var items []catalogItem
 	var sessions []rawItem
@@ -71,11 +70,7 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 				return false
 			}
 		})
-		query := in
-		if metadata {
-			query.Limit++
-		}
-		items, sessions, err = s.catalogSearch(ctx, tx, query, refs, matchedNames)
+		items, sessions, err = s.catalogSearch(ctx, tx, in, refs, matchedNames)
 		return err
 	})
 	if writeDomainError(w, err) {

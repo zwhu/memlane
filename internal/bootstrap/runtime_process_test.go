@@ -133,7 +133,7 @@ func TestFirstRuntimeHelperProcess(t *testing.T) {
 			"gateway_ok": true, "engine_ok": true, "owner_pid": os.Getpid(),
 		})))
 	}
-	ctlMux.HandleFunc("/v1/projects", managementHandler(testJSONResponse(map[string]any{"revision": 1})))
+	ctlMux.HandleFunc("/api/projects", managementHandler(testJSONResponse(map[string]any{"revision": 1})))
 
 	if mode == "launcher_hot_activation" {
 		db, err := domain.OpenStore(filepath.Join(storeRoot, "memlane.sqlite3"))

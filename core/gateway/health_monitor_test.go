@@ -106,10 +106,10 @@ func TestCapabilitiesEndpointNonBlockingAndEpochRefresh(t *testing.T) {
 
 	// Must not block 3 seconds waiting on a slow/unready engine.
 	started := time.Now()
-	first := manageJSON[map[string]any](t, srv, http.MethodGet, "/v1/capabilities", "", http.StatusOK)
+	first := manageJSON[map[string]any](t, srv, http.MethodGet, "/api/capabilities", "", http.StatusOK)
 	elapsed := time.Since(started)
 	if elapsed > 300*time.Millisecond {
-		t.Fatalf("/v1/capabilities blocked for %s (budget <300ms)", elapsed)
+		t.Fatalf("/api/capabilities blocked for %s (budget <300ms)", elapsed)
 	}
 	if first["engine_ready"] != false {
 		t.Fatalf("expected engine_ready=false while engine is slow/unready, got %+v", first)
@@ -128,7 +128,7 @@ func TestCapabilitiesEndpointNonBlockingAndEpochRefresh(t *testing.T) {
 	deadline := time.Now().Add(2 * time.Second)
 	var second map[string]any
 	for time.Now().Before(deadline) {
-		second = manageJSON[map[string]any](t, srv, http.MethodGet, "/v1/capabilities", "", http.StatusOK)
+		second = manageJSON[map[string]any](t, srv, http.MethodGet, "/api/capabilities", "", http.StatusOK)
 		caps, _ := second["capabilities"].(map[string]any)
 		if second["engine_ready"] == true && caps["hybrid_recall"] == true {
 			break
@@ -163,7 +163,7 @@ func TestRuntimeMonitorExposesGatewayEnginePhaseStartupErrorAndInboxPause(t *tes
 	})
 
 	// 1. Starting phase.
-	mon := manageJSON[map[string]any](t, srv, http.MethodGet, "/v1/runtime/monitor", "", http.StatusOK)
+	mon := manageJSON[map[string]any](t, srv, http.MethodGet, "/api/runtime/monitor", "", http.StatusOK)
 	if mon["gateway_ok"] != true || mon["engine_ok"] != false || mon["engine_phase"] != "starting" || mon["state"] != "starting" {
 		t.Fatalf("unexpected starting monitor payload: %+v", mon)
 	}
@@ -187,7 +187,7 @@ func TestRuntimeMonitorExposesGatewayEnginePhaseStartupErrorAndInboxPause(t *tes
 	statusMu.Unlock()
 	srv.RecordStartupEngineFailure(context.Background(), errors.New("native_boot_failed"))
 
-	mon = manageJSON[map[string]any](t, srv, http.MethodGet, "/v1/runtime/monitor", "", http.StatusOK)
+	mon = manageJSON[map[string]any](t, srv, http.MethodGet, "/api/runtime/monitor", "", http.StatusOK)
 	if mon["gateway_ok"] != true || mon["engine_ok"] != false || mon["engine_phase"] != "exited" || mon["state"] != "exited" {
 		t.Fatalf("unexpected exited monitor payload: %+v", mon)
 	}
@@ -241,12 +241,12 @@ func TestStartupPrepareErrorSurvivesEngineHealthRecovery(t *testing.T) {
 	srv.RecordStartupPrepareFailure(context.Background(), errors.New("initial catalog projection failed"))
 	srv.NotifyEngineStatus(true, "")
 
-	mon := manageJSON[map[string]any](t, srv, http.MethodGet, "/v1/runtime/monitor", "", http.StatusOK)
+	mon := manageJSON[map[string]any](t, srv, http.MethodGet, "/api/runtime/monitor", "", http.StatusOK)
 	if mon["startup_error"] != "initial catalog projection failed" {
 		t.Fatalf("engine health recovery must not clear startupPrepareErr: %+v", mon)
 	}
 	srv.ClearStartupPrepareFailure()
-	mon = manageJSON[map[string]any](t, srv, http.MethodGet, "/v1/runtime/monitor", "", http.StatusOK)
+	mon = manageJSON[map[string]any](t, srv, http.MethodGet, "/api/runtime/monitor", "", http.StatusOK)
 	if mon["startup_error"] == "initial catalog projection failed" {
 		t.Fatalf("ClearStartupPrepareFailure did not clear prepare error: %+v", mon)
 	}
@@ -319,7 +319,7 @@ func TestRuntimeMonitorBusyEngineTimeoutGraceAndExpiry(t *testing.T) {
 			}
 			eng.mu.Unlock()
 			time.Sleep(tc.delay)
-			mon := manageJSON[map[string]any](t, srv, http.MethodGet, "/v1/runtime/monitor", "", http.StatusOK)
+			mon := manageJSON[map[string]any](t, srv, http.MethodGet, "/api/runtime/monitor", "", http.StatusOK)
 			requireJSONFields(t, mon, tc.fields)
 		})
 	}
@@ -336,7 +336,7 @@ func TestRuntimeMonitorEventTimes(t *testing.T) {
 		}
 	})
 	probe := func() map[string]any {
-		return manageJSON[map[string]any](t, s, "GET", "/v1/runtime/monitor?include_logs=1", "", 200)
+		return manageJSON[map[string]any](t, s, "GET", "/api/runtime/monitor?include_logs=1", "", 200)
 	}
 	first := probe()
 	if first["state"] != "degraded" || first["last_ok_at_iso"] != "" || first["last_error_at"] != first["checked_at_iso"] ||

@@ -324,7 +324,7 @@ func (config firstRuntimeConfig) runtimeHealth(ctx context.Context, configPath s
 	if err == nil {
 		pid, _ := health["owner_pid"].(float64)
 		if pid <= 0 {
-			if mon, monErr := config.checkControl(ctx, "/v1/runtime/monitor"); monErr == nil {
+			if mon, monErr := config.checkControl(ctx, "/api/runtime/monitor"); monErr == nil {
 				pid, _ = mon["owner_pid"].(float64)
 			}
 		}
@@ -349,7 +349,7 @@ func (config firstRuntimeConfig) runtimeHealth(ctx context.Context, configPath s
 	if statusErr, ok := errors.AsType[*supervisor.HTTPStatusError](err); !ok || statusErr.StatusCode != 404 {
 		return false, nil, err
 	}
-	projects, err := config.checkControl(ctx, "/v1/projects")
+	projects, err := config.checkControl(ctx, "/api/projects")
 	if err != nil {
 		return false, nil, err
 	}

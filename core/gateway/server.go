@@ -26,7 +26,7 @@ import (
 type Config struct {
 	RawSessionsFromMessages bool // Reserved for callers of the former message-directory rollout.
 	Store                   *domain.Store
-	Unified                 *domain.Store
+	Unified                 *domain.Store // Fallback for callers that omit Store.
 	Engine                  engine.MemoryEngine
 	Models                  engine.ModelController
 	CompletionHandler       http.Handler
@@ -51,7 +51,6 @@ type Config struct {
 	DiscoveryOptions        agents.DiscoveryOptions
 	GatewayURL              string
 	DiscoverHostWorkspaces  bool
-	ConflictPolicy          *agents.ConflictPolicy
 	HookBinaryPath          string
 	HookBinaryPathFn        func(hostKind, profileDir string) string
 	DaemonStatus            func(context.Context) map[string]any
@@ -210,10 +209,7 @@ type loopback struct {
 }
 
 func NewServer(cfg Config) (*Server, error) {
-	store := cfg.Unified
-	if store == nil {
-		store = cfg.Store
-	}
+	store := cmp.Or(cfg.Store, cfg.Unified)
 	cfg.Store, cfg.Unified = nil, nil
 	if store == nil || cfg.Engine == nil || len(cfg.ManagementToken) < 24 {
 		return nil, errors.New("store, engine and management token of at least 24 bytes required")
@@ -249,17 +245,6 @@ func NewServer(cfg Config) (*Server, error) {
 	cfg.DiscoveryOptions.Kinds = slices.Clone(cfg.DiscoveryOptions.Kinds)
 	cfg.DiscoveryOptions.AppDirs = slices.Clone(cfg.DiscoveryOptions.AppDirs)
 	cfg.DiscoveryOptions.RuntimeOverrides = maps.Clone(cfg.DiscoveryOptions.RuntimeOverrides)
-	policy := agents.ConflictPolicy{
-		ManagedMarkers:   []string{"memlane-cognee", "memlane_cognee", "memlane-memory", "memlane hook", "memlane", "managed-marketplaces/trae_ide-"},
-		ConflictKeywords: []string{"cognee"},
-	}
-	if cfg.ConflictPolicy != nil {
-		policy = *cfg.ConflictPolicy
-		policy.ManagedMarkers = slices.Clone(policy.ManagedMarkers)
-		policy.ConflictKeywords = slices.Clone(policy.ConflictKeywords)
-		policy.WorkspaceDirs = slices.Clone(policy.WorkspaceDirs)
-	}
-	cfg.ConflictPolicy = &policy
 	auth := agentauth.New(agentauth.Config{
 		Store:       store,
 		AgentTokens: cfg.AgentTokens,
@@ -292,12 +277,9 @@ type gatewayRoute struct {
 	handler http.HandlerFunc
 }
 
-func registerRoutes(mux *http.ServeMux, routes []gatewayRoute, prefixes ...string) {
+func registerRoutes(mux *http.ServeMux, routes []gatewayRoute) {
 	for _, route := range routes {
-		method, path, _ := strings.Cut(route.pattern, " ")
-		for _, prefix := range prefixes {
-			mux.HandleFunc(method+" "+prefix+path, route.handler)
-		}
+		mux.HandleFunc(route.pattern, route.handler)
 	}
 }
 
@@ -305,87 +287,78 @@ func (s *Server) routes() http.Handler {
 	const completionPath = "/v1/chat/completions"
 	mux := http.NewServeMux()
 	registerRoutes(mux, []gatewayRoute{
-		{"GET /health", s.health},
-		{"GET /completion/health", s.completionHealth},
-		{"GET /capabilities", s.capabilities},
-		{"GET /runtime/monitor", s.monitor},
-		{"GET /overview/bootstrap", s.overview},
-		{"GET /overview/day", unsupportedRoute},
-		{"GET /overview/first-memory", s.firstMemory},
-		{"GET /projects", s.listProjects},
-		{"GET /linkable-datasets", s.listLinkableDatasets},
-		{"GET /discovered-workspaces", s.listDiscoveredWorkspaces},
-		{"PUT /defaults", s.updateDefaults},
-		{"POST /projects", s.createProject},
-		{"GET /projects/{id}", s.getProject},
-		{"GET /projects/{id}/filtered-captures", s.listFilteredCaptures},
-		{"PATCH /projects/{id}", s.updateProject},
-		{"PUT /projects/{id}/name", s.updateProject},
-		{"PUT /projects/{id}/auto-capture", s.toggleCapture},
-		{"POST /projects/{id}/aliases", s.addAlias},
-		{"DELETE /projects/{id}", s.deleteProject},
-		{"POST /projects/{id}/retry", s.projectRetryHandler(s.inbox.RetryFailed, false)},
-		{"POST /projects/{id}/retry-failures", s.projectRetryHandler(s.inbox.retryKnownFailures, true)},
-		{"POST /projects/{id}/reconcile-extractions", s.projectRetryHandler(s.inbox.reconcileUnknownExtractions, true)},
-		{"POST /projects/{id}/dismiss-extraction-reminder", s.dismissProjectExtractionReminder},
-		{"GET /projects/{id}/code-activity", unsupportedRoute},
-		{"POST /projects/{id}/code-dataset", unsupportedRoute},
-		{"POST /projects/{id}/code-index", unsupportedRoute},
-		{"POST /projects/{id}/files/sync", unsupportedRoute},
-		{"GET /projects/{id}/files", unsupportedRoute},
-		{"POST /projects/{id}/files/{doc_id}/extract", unsupportedRoute},
-		{"GET /activity/pipeline-runs", s.listPipelineRuns},
-		{"GET /projects/{id}/knowledge", s.knowledge},
-		{"GET /datasets/{ds}/documents/{doc}", s.document},
-		{"GET /datasets/{ds}/documents/{doc}/body", s.document},
-		{"GET /projects/{id}/raw-records", s.rawRecords},
-		{"GET /projects/{id}/raw-records/sessions/{sid}/children", s.rawRecords},
-		{"GET /raw-records/session-history", s.rawSessionHistory},
-		{"GET /raw-records/session-message", s.rawSessionMessage},
-		{"DELETE /projects/{id}/raw-records/sessions/{sid}", s.rawSessionCleanup},
-		{"GET /projects/{id}/raw-records/sessions/{sid}", s.rawSessionCleanup},
-		{"POST /projects/{id}/raw-records/sessions/{sid}/extract-qa", s.extractArchivedQA},
-		{"GET /datasets/{ds}/sessions/{sid}", s.session},
-		{"GET /search/recent", s.searchRecent},
-		{"GET /graph", s.graph},
-		{"PUT /tool-graph/settings", s.updateToolGraphSettings},
-		{"PUT /projects/{id}/tool-graph/settings", s.updateToolGraphSettings},
-		{"GET /projects/{id}/tool-graph/preview", s.previewToolGraph},
-		{"POST /projects/{id}/tool-graph", s.startToolGraph},
-		{"GET /projects/{id}/tool-graph/{operation}", s.toolGraphJob},
-		{"DELETE /projects/{id}/tool-graph/{operation}", s.toolGraphJob},
-		{"GET /generation", s.generation},
-		{"GET /generation/state", s.generation},
-		{"GET /projects/{id}/graph", s.graph},
-		{"GET /generation/snapshot", s.generationSnapshot},
-		{"GET /generation/agent-models", s.agentModels},
-		{"PUT /generation/profiles/{id}", s.saveProfile},
-		{"PUT /generation/next", s.activateProfile},
-		{"GET /agents", s.listAgents},
-		{"GET /connections", s.listConnections},
-		{"GET /connections/{id}/preview", s.previewConnection},
-		{"POST /connections/{id}/prepare", s.connectionAction("prepare")},
-		{"POST /connections/{id}/activate", s.connectionAction("activate")},
-		{"POST /connections/{id}/review", s.reviewConnection},
-		{"POST /connections/{id}/repair-trae-hooks", s.connectionAction("repair-trae-hooks")},
-		{"POST /agents", s.connectAgent},
-		{"POST /agents/{id}/retire", s.retireAgent},
-		{"GET /raw-records", s.rawRecords},
-		{"GET /events", s.handleEventsSSE},
-		{"PUT /projects/{id}/overrides", s.projectACL},
-		{"GET /knowledge/recall-events", s.recallEvents},
-		{"GET /knowledge/recalls", s.knowledgeRecalls},
-		{"GET /knowledge/recall-counts", s.knowledgeRecalls},
-		{"POST /generation/profiles/{id}/delete", s.removeProfile},
-		{"POST /generation/validations", s.startValidation},
-		{"GET /generation/validations/{op}", s.generationValidation},
-		{"DELETE /generation/validations/{op}", s.cancelGenerationValidation},
-		{"GET /generation/operations/{op}", s.generationOperation},
-		{"GET /generation/handoffs", s.serveHandoffs},
-		{"GET /generation/handoffs/{op}", s.serveHandoffs},
-		{"POST /generation/handoffs", s.activateProfile},
-	}, "/api", "/v1")
-	registerRoutes(mux, []gatewayRoute{
+		{"GET /api/health", s.health},
+		{"GET /api/completion/health", s.completionHealth},
+		{"GET /api/capabilities", s.capabilities},
+		{"GET /api/runtime/monitor", s.monitor},
+		{"GET /api/overview/bootstrap", s.overview},
+		{"GET /api/overview/first-memory", s.firstMemory},
+		{"GET /api/projects", s.listProjects},
+		{"GET /api/linkable-datasets", s.listLinkableDatasets},
+		{"GET /api/discovered-workspaces", s.listDiscoveredWorkspaces},
+		{"PUT /api/defaults", s.updateDefaults},
+		{"POST /api/projects", s.createProject},
+		{"GET /api/projects/{id}", s.getProject},
+		{"GET /api/projects/{id}/filtered-captures", s.listFilteredCaptures},
+		{"PATCH /api/projects/{id}", s.updateProject},
+		{"PUT /api/projects/{id}/name", s.updateProject},
+		{"PUT /api/projects/{id}/auto-capture", s.toggleCapture},
+		{"POST /api/projects/{id}/aliases", s.addAlias},
+		{"DELETE /api/projects/{id}", s.deleteProject},
+		{"POST /api/projects/{id}/retry", s.projectRetryHandler(s.inbox.RetryFailed, false)},
+		{"POST /api/projects/{id}/retry-failures", s.projectRetryHandler(s.inbox.retryKnownFailures, true)},
+		{"POST /api/projects/{id}/reconcile-extractions", s.projectRetryHandler(s.inbox.reconcileUnknownExtractions, true)},
+		{"POST /api/projects/{id}/dismiss-extraction-reminder", s.dismissProjectExtractionReminder},
+		{"GET /api/activity/pipeline-runs", s.listPipelineRuns},
+		{"GET /api/projects/{id}/knowledge", s.knowledge},
+		{"GET /api/datasets/{ds}/documents/{doc}", s.document},
+		{"GET /api/datasets/{ds}/documents/{doc}/body", s.document},
+		{"GET /api/projects/{id}/raw-records", s.rawRecords},
+		{"GET /api/projects/{id}/raw-records/sessions/{sid}/children", s.rawRecords},
+		{"GET /api/raw-records/session-history", s.rawSessionHistory},
+		{"GET /api/raw-records/session-message", s.rawSessionMessage},
+		{"DELETE /api/projects/{id}/raw-records/sessions/{sid}", s.rawSessionCleanup},
+		{"GET /api/projects/{id}/raw-records/sessions/{sid}", s.rawSessionCleanup},
+		{"POST /api/projects/{id}/raw-records/sessions/{sid}/extract-qa", s.extractArchivedQA},
+		{"GET /api/datasets/{ds}/sessions/{sid}", s.session},
+		{"GET /api/search/recent", s.searchRecent},
+		{"GET /api/graph", s.graph},
+		{"PUT /api/tool-graph/settings", s.updateToolGraphSettings},
+		{"PUT /api/projects/{id}/tool-graph/settings", s.updateToolGraphSettings},
+		{"GET /api/projects/{id}/tool-graph/preview", s.previewToolGraph},
+		{"POST /api/projects/{id}/tool-graph", s.startToolGraph},
+		{"GET /api/projects/{id}/tool-graph/{operation}", s.toolGraphJob},
+		{"DELETE /api/projects/{id}/tool-graph/{operation}", s.toolGraphJob},
+		{"GET /api/generation", s.generation},
+		{"GET /api/generation/state", s.generation},
+		{"GET /api/projects/{id}/graph", s.graph},
+		{"GET /api/generation/snapshot", s.generationSnapshot},
+		{"GET /api/generation/agent-models", s.agentModels},
+		{"PUT /api/generation/profiles/{id}", s.saveProfile},
+		{"PUT /api/generation/next", s.activateProfile},
+		{"GET /api/agents", s.listAgents},
+		{"GET /api/connections", s.listConnections},
+		{"GET /api/connections/{id}/preview", s.previewConnection},
+		{"POST /api/connections/{id}/prepare", s.connectionAction("prepare")},
+		{"POST /api/connections/{id}/activate", s.connectionAction("activate")},
+		{"POST /api/connections/{id}/review", s.reviewConnection},
+		{"POST /api/connections/{id}/repair-trae-hooks", s.connectionAction("repair-trae-hooks")},
+		{"POST /api/agents", s.connectAgent},
+		{"POST /api/agents/{id}/retire", s.retireAgent},
+		{"GET /api/raw-records", s.rawRecords},
+		{"GET /api/events", s.handleEventsSSE},
+		{"PUT /api/projects/{id}/overrides", s.projectACL},
+		{"GET /api/knowledge/recall-events", s.recallEvents},
+		{"GET /api/knowledge/recalls", s.knowledgeRecalls},
+		{"GET /api/knowledge/recall-counts", s.knowledgeRecalls},
+		{"POST /api/generation/profiles/{id}/delete", s.removeProfile},
+		{"POST /api/generation/validations", s.startValidation},
+		{"GET /api/generation/validations/{op}", s.generationValidation},
+		{"DELETE /api/generation/validations/{op}", s.cancelGenerationValidation},
+		{"GET /api/generation/operations/{op}", s.generationOperation},
+		{"GET /api/generation/handoffs", s.serveHandoffs},
+		{"GET /api/generation/handoffs/{op}", s.serveHandoffs},
+		{"POST /api/generation/handoffs", s.activateProfile},
 		{"GET /api/projects/{id}/forgotten", s.listForgotten},
 		{"POST /api/projects/{id}/forgotten/{memory_id}/restore", s.restoreForgotten},
 		{"PUT /api/projects/{id}/acl", s.projectACL},
@@ -394,9 +367,7 @@ func (s *Server) routes() http.Handler {
 		{"GET /api/knowledge", s.knowledge},
 		{"GET /api/knowledge/{ds}/{doc}", s.document},
 		{"GET /api/knowledge/{ds}/{doc}/body", s.document},
-		{"DELETE /api/knowledge/{ds}/{doc}", unsupportedRoute},
 		{"GET /api/common", s.commonList},
-		{"GET /v1/common/knowledge", s.commonList},
 		{"GET /api/common/{doc}", s.commonDocument},
 		{"POST /api/common", s.saveCommon},
 		{"PATCH /api/common/{doc}", s.saveCommon},
@@ -405,24 +376,21 @@ func (s *Server) routes() http.Handler {
 		{"PUT /api/common/acl/{agent_id}", s.commonACL},
 		{"GET /api/search", s.search},
 		{"POST /api/search", s.search},
-		{"GET /v1/search/metadata", s.search},
 		{"POST /api/generation/profiles", s.saveProfile},
 		{"DELETE /api/generation/profiles/{id}", s.removeProfile},
 		{"POST /api/generation/validate", s.validateProfileSync},
 		{"POST /api/generation/activate", s.activateProfile},
-		{"GET /api/agents/conflicts", unsupportedRoute},
-		{"POST /api/agents/conflicts", unsupportedRoute},
 		{"POST /ingest", s.agentOnly(s.ingest)},
 		{"POST /recall", s.agentOnly(s.recall)},
 		{"POST /session-end", s.agentOnly(s.sessionEnd)},
-	}, "")
+	})
 
 	// Keep operation IDs in their own namespace, including "preview".
 	operations := http.NewServeMux()
 	registerRoutes(operations, []gatewayRoute{
-		{"GET /connections/operations/{op}", s.getConnectionOperation},
-		{"POST /connections/operations/{op}/reconcile", s.reconcileConnectionOperation},
-	}, "/api", "/v1")
+		{"GET /api/connections/operations/{op}", s.getConnectionOperation},
+		{"POST /api/connections/operations/{op}/reconcile", s.reconcileConnectionOperation},
+	})
 	if s.cfg.CompletionHandler != nil {
 		mux.Handle(completionPath, s.cfg.CompletionHandler)
 	}
@@ -433,9 +401,6 @@ func (s *Server) routes() http.Handler {
 	if s.cfg.ProfilesHandler != nil {
 		mux.Handle("/api/profiles", s.cfg.ProfilesHandler)
 		mux.Handle("/api/profiles/", s.cfg.ProfilesHandler)
-		profiles := http.StripPrefix("/v1/profiles", s.cfg.ProfilesHandler)
-		mux.Handle("/v1/profiles", profiles)
-		mux.Handle("/v1/profiles/", profiles)
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		for _, origin := range r.Header.Values("Origin") {
@@ -446,14 +411,15 @@ func (s *Server) routes() http.Handler {
 		}
 		cleanPath := path.Clean(r.URL.Path)
 		escapedPath := r.URL.EscapedPath()
-		completion := r.URL.Path == completionPath && cleanPath == completionPath && escapedPath == completionPath
 		// ServeMux cleans the escaped path before decoding route segments.
 		muxPath, _ := url.PathUnescape(path.Clean(escapedPath))
-		if !completion && (isManagementPath(r.URL.Path) || isManagementPath(cleanPath) || isManagementPath(muxPath)) &&
+		// Alternate spellings resolved by ServeMux still require management auth.
+		alternateCompletion := muxPath == completionPath && escapedPath != completionPath
+		if (alternateCompletion || isManagementPath(r.URL.Path) || isManagementPath(cleanPath) || isManagementPath(muxPath)) &&
 			!s.management(w, r) {
 			return
 		}
-		if strings.HasPrefix(muxPath, "/v1/connections/operations/") || strings.HasPrefix(muxPath, "/api/connections/operations/") {
+		if strings.HasPrefix(muxPath, "/api/connections/operations/") {
 			operations.ServeHTTP(w, r)
 			return
 		}
@@ -462,7 +428,7 @@ func (s *Server) routes() http.Handler {
 }
 
 func isManagementPath(p string) bool {
-	return p == "/api" || p == "/v1" || strings.HasPrefix(p, "/api/") || strings.HasPrefix(p, "/v1/")
+	return p == "/api" || strings.HasPrefix(p, "/api/")
 }
 
 func secretMatch(a, b string) bool {
@@ -669,8 +635,4 @@ func (s *Server) shutdown(ctx context.Context, l *loopback) error {
 	s.listener = nil
 	s.mu.Unlock()
 	return errors.Join(l.err, valErr)
-}
-
-func unsupportedRoute(w http.ResponseWriter, _ *http.Request) {
-	writeEngineError(w, engine.ErrUnsupportedCapability)
 }

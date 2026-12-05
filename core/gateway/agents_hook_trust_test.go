@@ -198,7 +198,7 @@ func TestConnectionsNeedsHookTrustOverridesHistoricalReceiptAndCaches(t *testing
 	}
 
 	// 1. First request probes app-server and overrides historical healthy receipt with needs_hook_trust.
-	byID := fetch("/v1/connections")
+	byID := fetch("/api/connections")
 	codexRow := byID["agent-codex"]
 	codexCap, _ := codexRow["capture"].(map[string]any)
 	if codexRow["needs_hook_trust"] != true ||
@@ -221,21 +221,21 @@ func TestConnectionsNeedsHookTrustOverridesHistoricalReceiptAndCaches(t *testing
 	}
 
 	// 2. Second non-forced request hits in-memory cache (no new subprocess launch).
-	_ = fetch("/v1/connections")
+	_ = fetch("/api/connections")
 	if calls := countCodexCalls(); calls != 1 {
-		t.Fatalf("cached GET /v1/connections spawned extra probe: calls = %d, want 1", calls)
+		t.Fatalf("cached GET /api/connections spawned extra probe: calls = %d, want 1", calls)
 	}
 
 	// 3. force=1 bypasses cache and re-probes.
-	_ = fetch("/v1/connections?force=1")
+	_ = fetch("/api/connections?force=1")
 	if calls := countCodexCalls(); calls != 2 {
-		t.Fatalf("GET /v1/connections?force=1 did not refresh probe: calls = %d, want 2", calls)
+		t.Fatalf("GET /api/connections?force=1 did not refresh probe: calls = %d, want 2", calls)
 	}
 
 	// 4. Updating config.toml (simulating user running /hooks -> trust all) invalidates cache automatically without force=1.
 	writeHooksListJSON(t, codexRespFile, codexHooks, agents.HostCodex, enabledHookTrustSpecs("trusted", "trusted", "trusted", "trusted", "trusted", "trusted", "trusted"))
 	requireHookOK(t, os.WriteFile(codexTOML, []byte("model = \"gpt-5.4\"\n# trusted in CLI\n"), 0o600))
-	byID = fetch("/v1/connections")
+	byID = fetch("/api/connections")
 	if calls := countCodexCalls(); calls != 3 {
 		t.Fatalf("config.toml change did not invalidate hook trust cache: calls = %d, want 3", calls)
 	}
@@ -365,7 +365,7 @@ func TestConnectionsHookBindingAgainstHistoricalReceipt(t *testing.T) {
 					},
 				},
 			})
-			body := getTestHookJSON(t, srv, "/v1/connections?force=1")
+			body := getTestHookJSON(t, srv, "/api/connections?force=1")
 			var row map[string]any
 			for _, item := range body["connections"].([]any) {
 				candidate := item.(map[string]any)
@@ -640,14 +640,14 @@ done
 	}
 	getCodexRow := func(reqCtx context.Context) map[string]any {
 		t.Helper()
-		req := httptest.NewRequest(http.MethodGet, "/v1/connections", nil).WithContext(reqCtx)
+		req := httptest.NewRequest(http.MethodGet, "/api/connections", nil).WithContext(reqCtx)
 		for k, v := range mgmtHeaders() {
 			req.Header.Set(k, v)
 		}
 		rec := httptest.NewRecorder()
 		srv.Handler().ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
-			t.Fatalf("GET /v1/connections = %d: %s", rec.Code, rec.Body.String())
+			t.Fatalf("GET /api/connections = %d: %s", rec.Code, rec.Body.String())
 		}
 		var body map[string]any
 		requireHookOK(t, json.Unmarshal(rec.Body.Bytes(), &body))
@@ -971,7 +971,7 @@ func TestConnectionsWriteDenialSurvivesUnrelatedPolicyChanges(t *testing.T) {
 	h.hook("/ingest", "", http.StatusForbidden, "dataset_write_denied")
 	h.setACL(`{"access":"read"}`)
 	h.assertDiagnostic("/ingest", "dataset_write_denied", "project_write_denied")
-	h.request(http.MethodPut, "/v1/projects/"+h.project.ID+"/overrides",
+	h.request(http.MethodPut, "/api/projects/"+h.project.ID+"/overrides",
 		fmt.Sprintf(`{"agent_id":%q,"fields":{"auto_process":true}}`, h.agent.ID), mgmtHeaders(), http.StatusOK, "")
 	h.assertDiagnostic("/ingest", "dataset_write_denied", "project_write_denied")
 	h.setAutoCapture(true)
@@ -1282,14 +1282,14 @@ func hookConnectionHarness(t *testing.T, host string, store *domain.Store, eng *
 	})
 	return func() map[string]any {
 		t.Helper()
-		body := getTestHookJSON(t, srv, "/v1/connections?force=1")
+		body := getTestHookJSON(t, srv, "/api/connections?force=1")
 		for _, item := range body["connections"].([]any) {
 			row := item.(map[string]any)
 			if row["instance_id"] == "agent-"+host {
 				return row
 			}
 		}
-		t.Fatalf("GET /v1/connections missing agent-%s: %+v", host, body)
+		t.Fatalf("GET /api/connections missing agent-%s: %+v", host, body)
 		return nil
 	}, profile
 }
@@ -1311,7 +1311,7 @@ func assertHookConnection(t *testing.T, row map[string]any, host, status string,
 	}
 }
 
-func TestCustomHookBinaryInConnectionAndConflictDiagnostics(t *testing.T) {
+func TestCustomHookBinaryInConnectionDiagnostics(t *testing.T) {
 	ctx := context.Background()
 	home := t.TempDir()
 	profile := filepath.Join(home, ".codex")
@@ -1382,12 +1382,6 @@ func TestCustomHookBinaryInConnectionAndConflictDiagnostics(t *testing.T) {
 		}
 	}
 	checkNeedsTrust()
-	conflicts := fetch("/api/agents/conflicts")
-	managed := conflicts["managed_legacy"].([]any)
-	if len(managed) != 1 || managed[0].(map[string]any)["entry_name"] != current ||
-		conflicts["blocked"] != false || conflicts["unrelated_count"] != float64(1) {
-		t.Fatalf("expected a managed custom hook and one unrelated command, got %+v", conflicts)
-	}
 
 	// Keep a standard hook installed so every request probes or hits the cache.
 	// Only the selected binary changes between these requests.
@@ -1403,15 +1397,13 @@ func TestCustomHookBinaryInConnectionAndConflictDiagnostics(t *testing.T) {
 	checkNeedsTrust()
 }
 
-func TestConnectionAndConflictDiagnosticsUseEachSyncedBinary(t *testing.T) {
+func TestConnectionDiagnosticsUseEachSyncedBinary(t *testing.T) {
 	ctx := context.Background()
 	home, cacheRoot := t.TempDir(), t.TempDir()
 	store := openTestHookStore(t)
 	hostKinds := []string{agents.HostCodex, agents.HostTraeX}
 	binaries := []string{"/opt/cognee-codex-hook", "/opt/cognee-trae-hook"}
 	overrides := make(map[string]agents.HostOverride)
-	type expected struct{ own, other string }
-	commands := make(map[string]expected)
 	var synced []hooks.SyncedHookBinary
 	for i, kind := range hostKinds {
 		profile := filepath.Join(home, kind)
@@ -1420,7 +1412,6 @@ func TestConnectionAndConflictDiagnosticsUseEachSyncedBinary(t *testing.T) {
 		path := paths[0]
 		args := " hook " + kind + " Stop --gateway-url http://localhost:18174 --key-file /tmp/k"
 		own, other := binaries[i]+args, binaries[1-i]+args
-		commands[kind] = expected{own, other}
 		writeHookStatusConfig(t, path, fmt.Sprintf(`{"hooks":{"Stop":[{"hooks":[
 			{"type":"command","command":%q},{"type":"command","command":%q}]}]}}`, own, other))
 		resp := filepath.Join(profile, "response.json")
@@ -1456,23 +1447,6 @@ func TestConnectionAndConflictDiagnosticsUseEachSyncedBinary(t *testing.T) {
 		if row["status"] != "configured_pending_new_session" || row["needs_hook_trust"] != true ||
 			row["untrusted_hook_count"] != float64(1) || row["modified_hook_count"] != nil {
 			t.Errorf("only this host's own binary should require trust: %+v", row)
-		}
-	}
-	body = getTestHookJSON(t, server, "/api/agents/conflicts")
-	for key, use := range map[string]func(expected) string{
-		"managed_legacy":        func(c expected) string { return c.own },
-		"third_party_conflicts": func(c expected) string { return c.other },
-	} {
-		findings, _ := body[key].([]any)
-		if len(findings) != 2 {
-			t.Errorf("expected two %s entries, got %+v", key, findings)
-		}
-		for _, raw := range findings {
-			finding := raw.(map[string]any)
-			kind, _ := finding["host_kind"].(string)
-			if finding["entry_name"] != use(commands[kind]) {
-				t.Errorf("incorrect %s entry for %s: %+v", key, kind, finding)
-			}
 		}
 	}
 }

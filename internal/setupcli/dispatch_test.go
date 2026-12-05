@@ -396,7 +396,7 @@ func TestCLIOutputNeverLeaksSecrets(t *testing.T) {
 	}
 	f.handler = func(req *http.Request, _ requestBody) (*http.Response, error) {
 		switch req.URL.Path {
-		case "/v1/runtime/monitor":
+		case "/api/runtime/monitor":
 			return response(200, controlplane.ServiceMonitorSnapshot{LogTail: append(make([]string, 60), payload)})
 		default:
 			return response(503, map[string]string{"code": canary, "error": payload, "phase": canary})

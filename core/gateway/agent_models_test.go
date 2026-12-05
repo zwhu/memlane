@@ -42,26 +42,26 @@ echo '{"id":3,"result":{"data":[{"model":"fixed","displayName":"Fixed","supporte
 	})
 	list := decodeResponse[struct {
 		Models []bridge.ModelOption `json:"models"`
-	}](t, manage(t, s, "GET", "/v1/generation/agent-models?kind=codex", "", 200))
+	}](t, manage(t, s, "GET", "/api/generation/agent-models?kind=codex", "", 200))
 	if len(list.Models) != 2 || list.Models[0].ReasoningEfforts[0] != "low" {
 		t.Fatalf("catalogue: %+v", list)
 	}
 	directory := decodeResponse[struct {
 		Kinds    []string       `json:"agent_catalog_kinds"`
 		Defaults map[string]any `json:"agent_defaults"`
-	}](t, manage(t, s, "GET", "/v1/generation", "", 200))
+	}](t, manage(t, s, "GET", "/api/generation", "", 200))
 	if len(directory.Kinds) != 1 || directory.Kinds[0] != "codex" || directory.Defaults["codex"] != nil {
 		t.Fatalf("catalogue without default: %+v", directory)
 	}
 	before, err := store.GetGenerationState(t.Context())
 	must(t, err)
 	save := func(effort string) generationView {
-		return decodeResponse[generationView](t, manage(t, s, "PUT", "/v1/generation/profiles/agent-codex",
+		return decodeResponse[generationView](t, manage(t, s, "PUT", "/api/generation/profiles/agent-codex",
 			`{"mode":"agent_bridge","bridge_kind":"codex","agent_model_mode":"custom","model":"small","reasoning_effort":"`+effort+`"}`, 200))
 	}
 	first := save("low")
 	const target = `{"profile":{"id":"agent-codex","revision":1}}`
-	manage(t, s, "POST", "/v1/generation/handoffs", target, http.StatusConflict)
+	manage(t, s, "POST", "/api/generation/handoffs", target, http.StatusConflict)
 	response := decodeResponse[map[string]any](t, manage(t, s, "POST", "/api/generation/validate", target, 200))
 	if response["status"] != "passed" {
 		t.Fatalf("probe: %+v", response)
@@ -75,7 +75,7 @@ echo '{"id":3,"result":{"data":[{"model":"fixed","displayName":"Fixed","supporte
 	if state.ActiveProfileID != before.ActiveProfileID || state.ActiveRevision != before.ActiveRevision {
 		t.Fatal("probe changed active")
 	}
-	manage(t, s, "POST", "/v1/generation/handoffs", target, 200)
+	manage(t, s, "POST", "/api/generation/handoffs", target, 200)
 	state, err = store.GetGenerationState(t.Context())
 	must(t, err)
 	p, err := store.GetGenerationProfile(t.Context(), state.ActiveProfileID, state.ActiveRevision)
@@ -92,7 +92,7 @@ echo '{"id":3,"result":{"data":[{"model":"fixed","displayName":"Fixed","supporte
 	if rejected["error_code"] != "agent_model_option_unavailable" {
 		t.Fatalf("unlisted level: %+v", rejected)
 	}
-	manage(t, s, "POST", "/v1/generation/handoffs", bad, 409)
+	manage(t, s, "POST", "/api/generation/handoffs", bad, 409)
 	state, err = store.GetGenerationState(t.Context())
 	must(t, err)
 	if state.ActiveRevision != first.Revision {

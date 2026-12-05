@@ -140,12 +140,6 @@ type CodexConnectionPreview struct {
 	EnabledPlugin   string   `json:"enabled_plugin"`
 }
 
-type ControlCapabilities struct {
-	APIVersions     []string `json:"api_versions"`
-	ReadingContract string   `json:"reading_contract"`
-	Features        []string `json:"features"`
-}
-
 type MonitoredProcess struct {
 	PID          int      `json:"pid"`
 	Alive        *bool    `json:"alive"`

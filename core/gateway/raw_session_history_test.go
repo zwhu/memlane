@@ -91,25 +91,22 @@ func TestRawRecordsHydratesCacheAndServesSessionHistory(t *testing.T) {
 		LastActivityAt: "2026-11-26T02:00:00Z", IsTopLevel: true, SortTSDescKey: -50,
 	}))
 
-	rawRec := manage(t, s, "GET", "/v1/projects/p/raw-records?kind=session&limit=10", "", 200)
+	rawRec := manage(t, s, "GET", "/api/projects/p/raw-records?kind=session&limit=10", "", 200)
 	raw := decodeTestJSON[map[string]any](t, rawRec.Body.Bytes())
-	if raw["cache_ready"] != true {
-		t.Fatalf("expected cache_ready=true, got %+v", raw)
-	}
 	items, _ := raw["items"].([]any)
 	if len(items) != 2 {
 		t.Fatalf("expected 2 sessions, got %+v", raw)
 	}
-	first := items[0].(map[string]any)["session"].(map[string]any)
+	first := items[0].(map[string]any)
 	if first["label"] != "重构目标与边界" || first["msg_count"] != float64(4) || first["tool_calls"] != float64(26) {
 		t.Fatalf("expected hydrated session metadata, got %+v", first)
 	}
-	second := items[1].(map[string]any)["session"].(map[string]any)
+	second := items[1].(map[string]any)
 	if label, _ := second["label"].(string); label != "" {
 		t.Fatalf("expected empty label when cache has no question (not raw session_id), got %q", label)
 	}
 
-	histRec := manage(t, s, "GET", "/v1/raw-records/session-history?dataset_id=ds&session_id=antigravity-s1&user_id=u1&qa_offset=0&trace_offset=0&limit=20", "", 200)
+	histRec := manage(t, s, "GET", "/api/raw-records/session-history?dataset_id=ds&session_id=antigravity-s1&user_id=u1&qa_offset=0&trace_offset=0&limit=20", "", 200)
 	hist := decodeTestJSON[map[string]any](t, histRec.Body.Bytes())
 	if hist["history_paging"] != true || hist["page_limit"] != float64(20) || hist["msg_count"] != float64(2) || hist["tool_calls"] != float64(1) {
 		t.Fatalf("unexpected history envelope: %+v", hist)
@@ -186,14 +183,14 @@ func TestRawRecordsChildrenPreviewAndSubagentHistory(t *testing.T) {
 		NestingDepth: 1, IsTopLevel: true, SortTSDescKey: -100,
 	}))
 
-	rawRec := manage(t, s, "GET", "/v1/projects/p/raw-records?kind=session&limit=10", "", 200)
+	rawRec := manage(t, s, "GET", "/api/projects/p/raw-records?kind=session&limit=10", "", 200)
 	raw := decodeTestJSON[map[string]any](t, rawRec.Body.Bytes())
 	items, _ := raw["items"].([]any)
 	if len(items) != 3 {
 		t.Fatalf("expected 3 top-level items (parent-many, parent-few, orphan-1), got %d: %+v", len(items), items)
 	}
 
-	parentMany := items[0].(map[string]any)["session"].(map[string]any)
+	parentMany := items[0].(map[string]any)
 	previewMany, _ := parentMany["children_preview"].([]any)
 	if parentMany["child_count"] != float64(6) || parentMany["children_has_more"] != true || len(previewMany) != 5 {
 		t.Fatalf("parent-many preview mismatch: %+v", parentMany)
@@ -207,20 +204,20 @@ func TestRawRecordsChildrenPreviewAndSubagentHistory(t *testing.T) {
 		t.Fatalf("second preview child = %+v", secondChild)
 	}
 
-	parentFew := items[1].(map[string]any)["session"].(map[string]any)
+	parentFew := items[1].(map[string]any)
 	previewFew, _ := parentFew["children_preview"].([]any)
 	if parentFew["child_count"] != float64(1) || parentFew["children_has_more"] != false || len(previewFew) != 1 {
 		t.Fatalf("parent-few preview mismatch: %+v", parentFew)
 	}
 
-	orphan := items[2].(map[string]any)["session"].(map[string]any)
+	orphan := items[2].(map[string]any)
 	if orphan["session_id"] != "orphan-1" || orphan["is_subagent"] != true || orphan["subagent_role"] != "explorer" {
 		t.Fatalf("orphan = %+v", orphan)
 	}
 
 	// Session history for parent returns all 6 hydrated subagents.
 	histParent := decodeResponse[map[string]any](t, manage(t, s, "GET",
-		"/v1/raw-records/session-history?dataset_id=ds&session_id=parent-many&user_id=u1", "", 200))
+		"/api/raw-records/session-history?dataset_id=ds&session_id=parent-many&user_id=u1", "", 200))
 	subagents, _ := histParent["subagents"].([]any)
 	if len(subagents) != 6 {
 		t.Fatalf("expected 6 subagents in parent history, got %d: %+v", len(subagents), subagents)
@@ -228,14 +225,14 @@ func TestRawRecordsChildrenPreviewAndSubagentHistory(t *testing.T) {
 
 	// Session history for cross-user child resolves parent_label cleanly.
 	histChild := decodeResponse[map[string]any](t, manage(t, s, "GET",
-		"/v1/raw-records/session-history?dataset_id=ds&session_id=child-2&user_id=u2", "", 200))
+		"/api/raw-records/session-history?dataset_id=ds&session_id=child-2&user_id=u2", "", 200))
 	if histChild["parent_label"] != "主会话规划" || histChild["parent_session_id"] != "parent-many" || histChild["is_subagent"] != true {
 		t.Fatalf("child history = %+v", histChild)
 	}
 
 	// /children with parent's user_id=u1 returns all 6 children (including cross-user child-2) when parent ID is unique in dataset.
 	childrenCross := decodeResponse[pageResult[rawItem]](t, manage(t, s, "GET",
-		"/v1/projects/p/raw-records/sessions/parent-many/children?user_id=u1&limit=10", "", 200))
+		"/api/projects/p/raw-records/sessions/parent-many/children?user_id=u1&limit=10", "", 200))
 	if len(childrenCross.Items) != 6 {
 		t.Fatalf("expected 6 children across users, got %d: %+v", len(childrenCross.Items), childrenCross.Items)
 	}
@@ -246,7 +243,7 @@ func TestRawRecordsChildrenPreviewAndSubagentHistory(t *testing.T) {
 		ParentSessionID: "parent-many", IsTopLevel: true, SortTSDescKey: -430,
 	}))
 	childrenFiltered := decodeResponse[pageResult[rawItem]](t, manage(t, s, "GET",
-		"/v1/projects/p/raw-records/sessions/parent-many/children?limit=10", "", 200))
+		"/api/projects/p/raw-records/sessions/parent-many/children?limit=10", "", 200))
 	if len(childrenFiltered.Items) != 6 {
 		t.Fatalf("top-level row leaked into /children: %d", len(childrenFiltered.Items))
 	}
@@ -261,7 +258,7 @@ func TestRawRecordsChildrenPreviewAndSubagentHistory(t *testing.T) {
 		must(t, store.UpsertCatalogSession(ctx, row))
 	}
 	disambiguated := decodeResponse[pageResult[rawItem]](t, manage(t, s, "GET",
-		"/v1/projects/p/raw-records/sessions/shared-parent/children?user_id=u1&limit=10", "", 200))
+		"/api/projects/p/raw-records/sessions/shared-parent/children?user_id=u1&limit=10", "", 200))
 	if len(disambiguated.Items) != 1 || disambiguated.Items[0].SessionID != "shared-child-u1" {
 		t.Fatalf("shared-parent disambiguation failed: %+v", disambiguated.Items)
 	}
@@ -300,13 +297,13 @@ func TestRawSessionHistoryMissingExpiredVsRealReadError(t *testing.T) {
 	})
 	must(t, err)
 
-	for _, tc := range []struct{ session, prefix, user string }{
-		{"codex_missing-cache", "/v1", "&user_id=u1"},
-		{"codex_expired-rows", "/v1", "&user_id=u1"},
-		{"codex_pruned-catalog", "/api", ""},
+	for _, tc := range []struct{ session, user string }{
+		{"codex_missing-cache", "&user_id=u1"},
+		{"codex_expired-rows", "&user_id=u1"},
+		{"codex_pruned-catalog", ""},
 	} {
 		t.Run(tc.session, func(t *testing.T) {
-			path := tc.prefix + "/raw-records/session-history?dataset_id=ds&session_id=" + tc.session + tc.user
+			path := "/api/raw-records/session-history?dataset_id=ds&session_id=" + tc.session + tc.user
 			got := manageJSON[map[string]any](t, s, "GET", path, "", 200)
 			requireJSONFields(t, got, map[string]any{"history_available": false, "history_missing_reason": "expired_or_missing",
 				"session_id": tc.session, "agent_id": "codex-1"})
@@ -320,7 +317,7 @@ func TestRawSessionHistoryMissingExpiredVsRealReadError(t *testing.T) {
 
 	// 4. Real I/O or DB read failure -> 502 error, NOT silently masked as 0 rows.
 	ioFail := manage(t, s, "GET",
-		"/v1/raw-records/session-history?dataset_id=ds&session_id=codex_io-failure&user_id=u1", "", 502)
+		"/api/raw-records/session-history?dataset_id=ds&session_id=codex_io-failure&user_id=u1", "", 502)
 	if !strings.Contains(ioFail.Body.String(), "engine_error") {
 		t.Fatalf("expected engine_error 502 body, got %s", ioFail.Body.String())
 	}
@@ -411,27 +408,14 @@ func TestRawRecordsAndKnowledgeBackfillBareUUIDAgentID(t *testing.T) {
 		t.Fatalf("Codex session = %+v, want agent_id=%q", apiRaw.Items[1], codexAgentID)
 	}
 
-	// 2. GET /v1/projects/p/raw-records -> nested session.agent_id & children_preview backfilled.
-	v1Raw := manageJSON[map[string]any](t, s, "GET", "/v1/projects/p/raw-records?kind=session&limit=10", "", 200)
-	v1Items, _ := v1Raw["items"].([]any)
-	firstEntry := v1Items[0].(map[string]any)
-	firstSess := firstEntry["session"].(map[string]any)
-	if firstSess["agent_id"] != traeAgentID {
-		t.Fatalf("/v1 session.agent_id = %v, want %q", firstSess["agent_id"], traeAgentID)
-	}
-	preview := firstSess["children_preview"].([]any)
-	if preview[0].(map[string]any)["agent_id"] != traeAgentID {
-		t.Fatalf("/v1 children_preview[0].agent_id = %v, want %q", preview[0].(map[string]any)["agent_id"], traeAgentID)
-	}
-
-	// 3. GET /api/projects/p/raw-records/sessions/{sid}/children -> child agent_id backfilled.
+	// 2. GET /api/projects/p/raw-records/sessions/{sid}/children -> child agent_id backfilled.
 	children := manageJSON[pageResult[rawItem]](t, s, "GET", "/api/projects/p/raw-records/sessions/"+traeSID+"/children?limit=10", "", 200)
 	if len(children.Items) != 1 || children.Items[0].AgentID != traeAgentID {
 		t.Fatalf("/children = %+v, want agent_id=%q", children.Items, traeAgentID)
 	}
 
-	// 4. GET /v1/raw-records/session-history when catalog_sessions row EXISTS with agent_id="" -> backfilled for session & subagents.
-	hist := manageJSON[map[string]any](t, s, "GET", "/v1/raw-records/session-history?dataset_id=ds&session_id="+traeSID+"&user_id=u-shared", "", 200)
+	// 3. GET /api/raw-records/session-history when catalog_sessions row EXISTS with agent_id="" -> backfilled for session & subagents.
+	hist := manageJSON[map[string]any](t, s, "GET", "/api/raw-records/session-history?dataset_id=ds&session_id="+traeSID+"&user_id=u-shared", "", 200)
 	if hist["agent_id"] != traeAgentID {
 		t.Fatalf("session-history agent_id = %v, want %q", hist["agent_id"], traeAgentID)
 	}
@@ -440,27 +424,27 @@ func TestRawRecordsAndKnowledgeBackfillBareUUIDAgentID(t *testing.T) {
 		t.Fatalf("session-history subagents = %+v, want agent_id=%q", subs, traeAgentID)
 	}
 
-	// 5. GET /api/datasets/ds/sessions/{sid} -> source session jump backfilled.
+	// 4. GET /api/datasets/ds/sessions/{sid} -> source session jump backfilled.
 	sessLookup := manageJSON[rawItem](t, s, "GET", "/api/datasets/ds/sessions/"+traeSID, "", 200)
 	if sessLookup.AgentID != traeAgentID {
 		t.Fatalf("/api/datasets/ds/sessions agent_id = %q, want %q", sessLookup.AgentID, traeAgentID)
 	}
 
-	// 6. GET /api/projects/p/knowledge, /v1/overview/bootstrap, /api/datasets/ds/documents/{doc} -> knowledge items include source session agent_id.
+	// 5. GET /api/projects/p/knowledge, /api/overview/bootstrap, /api/datasets/ds/documents/{doc} -> knowledge items include source session agent_id.
 	knowledgePage := manageJSON[pageResult[catalogItem]](t, s, "GET", "/api/projects/p/knowledge?limit=10", "", 200)
 	if len(knowledgePage.Items) != 1 || knowledgePage.Items[0].AgentID != traeAgentID {
 		t.Fatalf("/api/projects/p/knowledge items = %+v, want agent_id=%q", knowledgePage.Items, traeAgentID)
 	}
-	ov := manageJSON[overviewSnapshot](t, s, "GET", "/v1/overview/bootstrap?recent_limit=10", "", 200)
+	ov := manageJSON[overviewSnapshot](t, s, "GET", "/api/overview/bootstrap?recent_limit=10", "", 200)
 	if len(ov.RecentItems) != 1 || ov.RecentItems[0].AgentID != traeAgentID {
-		t.Fatalf("/v1/overview/bootstrap recent_items = %+v, want agent_id=%q", ov.RecentItems, traeAgentID)
+		t.Fatalf("/api/overview/bootstrap recent_items = %+v, want agent_id=%q", ov.RecentItems, traeAgentID)
 	}
 	docDetail := manageJSON[map[string]any](t, s, "GET", "/api/datasets/ds/documents/doc-from-trae", "", 200)
 	if docDetail["agent_id"] != traeAgentID {
 		t.Fatalf("/api/datasets/ds/documents agent_id = %v, want %q", docDetail["agent_id"], traeAgentID)
 	}
 
-	// 7. GET /api/search & /v1/search/recent -> both session and knowledge items carry agent_id.
+	// 6. GET /api/search & /api/search/recent -> both session and knowledge items carry agent_id.
 	searchRes := decodeResponse[struct {
 		Items []json.RawMessage `json:"items"`
 	}](t, manage(t, s, "GET", "/api/search?q="+traeSID+"&filter=all", "", 200))
@@ -476,12 +460,12 @@ func TestRawRecordsAndKnowledgeBackfillBareUUIDAgentID(t *testing.T) {
 	recentRes := decodeResponse[struct {
 		KnowledgeItems []catalogItem `json:"knowledge_items"`
 		SessionItems   []rawItem     `json:"session_items"`
-	}](t, manage(t, s, "GET", "/v1/search/recent?limit=10", "", 200))
+	}](t, manage(t, s, "GET", "/api/search/recent?limit=10", "", 200))
 	if len(recentRes.KnowledgeItems) != 1 || recentRes.KnowledgeItems[0].AgentID != traeAgentID {
-		t.Fatalf("/v1/search/recent knowledge_items = %+v", recentRes.KnowledgeItems)
+		t.Fatalf("/api/search/recent knowledge_items = %+v", recentRes.KnowledgeItems)
 	}
 	if len(recentRes.SessionItems) != 2 || recentRes.SessionItems[0].AgentID != traeAgentID || recentRes.SessionItems[1].AgentID != codexAgentID {
-		t.Fatalf("/v1/search/recent session_items = %+v", recentRes.SessionItems)
+		t.Fatalf("/api/search/recent session_items = %+v", recentRes.SessionItems)
 	}
 }
 

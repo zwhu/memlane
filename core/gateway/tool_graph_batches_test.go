@@ -80,9 +80,9 @@ func TestBatchedToolGraphStopsBeforeReleasingNormalExtraction(t *testing.T) {
 		return res, nil
 	}
 
-	manage(t, s, http.MethodPost, "/v1/projects/p/tool-graph", `{"operation_id":"op","review_token":"preview"}`, http.StatusOK)
+	manage(t, s, http.MethodPost, "/api/projects/p/tool-graph", `{"operation_id":"op","review_token":"preview"}`, http.StatusOK)
 	waitForToolGraphTestSignal(t, running)
-	reply := decodeResponse[toolGraphJobView](t, manage(t, s, http.MethodDelete, "/v1/projects/p/tool-graph/op", "", http.StatusOK))
+	reply := decodeResponse[toolGraphJobView](t, manage(t, s, http.MethodDelete, "/api/projects/p/tool-graph/op", "", http.StatusOK))
 	if reply.Status != "stopping" {
 		t.Fatalf("cancel published %s before engine cleanup", reply.Status)
 	}
@@ -168,7 +168,7 @@ func TestToolGraphGatewayShutdownStopsDispatchAndLeavesInFlightIntent(t *testing
 	stopCtx, cancelStop := context.WithTimeout(ctx, 100*time.Millisecond)
 	defer cancelStop()
 	must(t, s.Shutdown(stopCtx))
-	manage(t, s, http.MethodPost, "/v1/projects/p/tool-graph", `{"operation_id":"next","review_token":"preview"}`, http.StatusServiceUnavailable)
+	manage(t, s, http.MethodPost, "/api/projects/p/tool-graph", `{"operation_id":"next","review_token":"preview"}`, http.StatusServiceUnavailable)
 	releaseOnce.Do(func() { close(release) })
 	waitForToolGraphTestSignal(t, done)
 	final := awaitToolGraphStatus(t, store, "op", "stopping")
