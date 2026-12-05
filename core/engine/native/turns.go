@@ -6,12 +6,7 @@ package native
 
 import (
 	"cmp"
-	"encoding/base64"
-	"encoding/json"
 	"fmt"
-	"maps"
-	"path"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -66,7 +61,6 @@ const (
 	maxWindowsPerRun      = 8
 	minPartTraces         = 5
 	maxParts              = 4
-	smallUnitTraces       = 120
 	tracesPerPart         = 30
 )
 
@@ -97,11 +91,12 @@ func BuildTurns(rows []RawEntryRow) []Turn {
 	var turns []Turn
 	var traces []RawEntryRow
 	for _, row := range sortedEntries(rows) {
-		if row.Kind == RawEntryKindTrace {
+		switch row.Kind {
+		case RawEntryKindTrace:
 			traces = append(traces, row)
 			continue
-		}
-		if row.Kind != RawEntryKindQA {
+		case RawEntryKindQA:
+		default:
 			continue
 		}
 		p := row.Payload
@@ -111,15 +106,14 @@ func BuildTurns(rows []RawEntryRow) []Turn {
 		}
 		turns = append(turns, Turn{QAEntryID: row.ID, Request: field(p, "question"), FinalAnswer: field(p, "answer"), Feedback: field(p, "feedback"), ContextDate: row.ContextDate, Start: start, End: eventTime(row)})
 	}
-	return GroupByTurn(turns, traces)
+	return groupSortedTraces(turns, traces)
 }
 
-func GroupByTurn(turns []Turn, traces []RawEntryRow) []Turn {
-	turns = slices.Clone(turns)
+func groupSortedTraces(turns []Turn, traces []RawEntryRow) []Turn {
 	if len(turns) == 0 && len(traces) > 0 {
 		turns = append(turns, Turn{})
 	}
-	for _, trace := range sortedEntries(traces) {
+	for _, trace := range traces {
 		index := len(turns) - 1
 		if stamp := eventTime(trace); !stamp.IsZero() {
 			for index > 0 && turns[index].Start.After(stamp) {
@@ -128,429 +122,9 @@ func GroupByTurn(turns []Turn, traces []RawEntryRow) []Turn {
 		}
 		turn := &turns[index]
 		turn.Traces = append(turn.Traces, trace)
-		if turn.ContextDate == "" {
-			turn.ContextDate = trace.ContextDate
-		}
+		turn.ContextDate = cmp.Or(turn.ContextDate, trace.ContextDate)
 	}
 	return turns
-}
-
-func wordSet(words string) map[string]bool {
-	result := map[string]bool{}
-	for word := range strings.FieldsSeq(words) {
-		result[word] = true
-	}
-	return result
-}
-
-var (
-	exploreTools = wordSet(`glob grep ls notebookread read webfetch websearch read_file view view_file list list_files search
-search_files web_search web_fetch find get_file_content`)
-	changeTools = wordSet(`edit multiedit notebookedit write edit_file write_file apply_patch patch replace replace_in_file
-create_file delete_file update_file`)
-	shellTools       = wordSet(`bash shell exec exec_command run_command terminal terminal_exec powershell command`)
-	readOnlyPrograms = wordSet(`[ ag awk basename bat cat cmp column comm cut date df diff dirname du egrep env exa eza fd fgrep
-file find grep head hexdump hostname id jq less ll locate look ls lsof md5sum mdfind more nl od
-printenv printf ps pwd readlink realpath rev rg sha256sum shasum sort stat strings tac tail test top
-tr tree type uname uniq wc whereis which whoami xxd yq gofmt`)
-	fileModifyingPrograms = wordSet(`bzip2 chgrp chmod chown cp dd gunzip gzip install ln mkdir mv patch rm rmdir rsync shred sqlite3 tar
-tee touch truncate unzip xz zip apply_patch`)
-	readOnlyGit = wordSet(`blame cat-file check-ignore config count-objects describe diff diff-index diff-tree for-each-ref
-grep help log ls-files ls-tree merge-base name-rev reflog remote rev-list rev-parse shortlog show
-status var version`)
-	filterPrograms = wordSet(`awk cat column cut egrep fgrep fold grep head jq less more nl rg sed sort tac tail tee tr uniq wc
-xargs yq`)
-	noPhasePrograms = wordSet(`! && . : alias builtin case cd clear command declare do doas done echo elif else esac eval exec exit
-export false fi for function history if in let local nohup popd pushd read readonly return select
-set shift sleep source sudo then time trap true typeset ulimit umask unalias unset until wait while
-{ || }`)
-	shellWrappers   = wordSet(`builtin command doas env exec nohup sudo time nice timeout`)
-	scratchPrefixes = []string{"/dev/null", "/tmp", "/var/tmp", "/var/folders", "/private/tmp", "/private/var/folders"}
-	pythonStdlib    = wordSet(`__future__ abc aifc antigravity argparse array ast asyncio atexit audioop base64 bdb binascii bisect
-builtins bz2 cProfile calendar cgi cgitb chunk cmath cmd code codecs codeop cognee_scratch
-collections colorsys compileall concurrent configparser contextlib contextvars copy copyreg crypt
-csv ctypes curses dataclasses datetime dbm decimal difflib dis doctest email encodings ensurepip
-enum errno faulthandler fcntl filecmp fileinput fnmatch fractions ftplib functools gc genericpath
-getopt getpass gettext glob graphlib grp gzip hashlib heapq hmac html http idlelib imaplib imghdr
-importlib inspect io ipaddress itertools json keyword lib2to3 linecache locale logging lzma mailbox
-mailcap marshal math mimetypes mmap modulefinder msilib msvcrt multiprocessing netrc nis nntplib nt
-ntpath nturl2path numbers opcode operator optparse os ossaudiodev pathlib pdb pickle pickletools
-pipes pkgutil platform plistlib poplib posix posixpath pprint profile pstats pty pwd py_compile
-pyclbr pydoc pydoc_data pyexpat queue quopri random re readline reprlib resource rlcompleter runpy
-sched secrets select selectors shelve shlex shutil signal site smtplib sndhdr socket socketserver
-spwd sqlite3 sre_compile sre_constants sre_parse ssl stat statistics string stringprep struct
-subprocess sunau symtable sys sysconfig syslog tabnanny tarfile telnetlib tempfile termios textwrap
-this threading time timeit tkinter token tokenize tomllib trace traceback tracemalloc tty turtle
-turtledemo types typing unicodedata unittest urllib uu uuid venv warnings wave weakref webbrowser
-winreg winsound wsgiref xdrlib xml xmlrpc zipapp zipfile zipimport zlib zoneinfo`)
-	pythonWrite      = regexp.MustCompile(`open\([^)]*,\s*['"][wax]|\.(?:write_text|write_bytes|unlink|rename|replace|touch|mkdir)\(|\bshutil\.(?:copy|move|rmtree)|\bos\.(?:remove|unlink|rename|replace|makedirs|mkdir|rmdir)\(|\b(?:json|pickle|yaml)\.(?:safe_)?dump\(`)
-	pythonSubprocess = regexp.MustCompile(`\bsubprocess\b|\bos\.(?:system\(|exec|popen\()|\bpty\.`)
-	pythonImport     = regexp.MustCompile(`(?m)(?:^|;)\s*(?:from\s+([\w.]+)\s+import|import\s+([\w.]+(?:\s*,\s*[\w.]+)*))`)
-)
-
-type shellPart struct {
-	words     []string
-	piped     bool
-	redirects []string
-	heredoc   string
-}
-
-// splitShell keeps quoted separators intact and skips heredoc bodies. It
-// records output redirects separately from operands for phase classification.
-func splitShell(command string) []shellPart {
-	var parts []shellPart
-	var part shellPart
-	var word strings.Builder
-	var quote byte
-	type hereDoc struct {
-		delimiter string
-		partIndex int
-	}
-	var heredocs []hereDoc
-	var redirect, delimiter, started bool
-	flushWord := func() {
-		if !started {
-			return
-		}
-		value := word.String()
-		switch {
-		case delimiter:
-			heredocs = append(heredocs, hereDoc{delimiter: value, partIndex: len(parts)})
-			delimiter = false
-		case redirect:
-			part.redirects = append(part.redirects, value)
-			redirect = false
-		default:
-			part.words = append(part.words, value)
-		}
-		word.Reset()
-		started = false
-	}
-	flushPart := func(piped bool) {
-		flushWord()
-		if len(part.words) > 0 || len(part.redirects) > 0 {
-			parts = append(parts, part)
-		}
-		part = shellPart{piped: piped}
-	}
-	for i := 0; i < len(command); i++ {
-		ch := command[i]
-		if ch == '\\' && quote != '\'' && i+1 < len(command) &&
-			(quote != '"' || strings.ContainsRune("$`\"\\\n", rune(command[i+1]))) {
-			i++
-			if command[i] != '\n' {
-				word.WriteByte(command[i])
-				started = true
-			}
-			continue
-		}
-		if quote != 0 {
-			if ch == quote {
-				quote = 0
-			} else {
-				word.WriteByte(ch)
-			}
-			continue
-		}
-		switch ch {
-		case '\'', '"', '`':
-			quote = ch
-			started = true
-		case ' ', '\t', '\r':
-			flushWord()
-		case '#':
-			if started {
-				word.WriteByte(ch)
-				continue
-			}
-			for i+1 < len(command) && command[i+1] != '\n' {
-				i++
-			}
-		case ';', '&', '|', '\n':
-			if ch == '&' && i+1 < len(command) && command[i+1] == '>' {
-				flushWord()
-				redirect = true
-				i++
-				if i+1 < len(command) && command[i+1] == '>' {
-					i++
-				}
-				continue
-			}
-			piped := ch == '|'
-			if i+1 < len(command) && (ch == '&' || ch == '|') && command[i+1] == ch {
-				i++
-				piped = false
-			}
-			flushPart(piped)
-			if ch == '\n' {
-				for _, doc := range heredocs {
-					var body string
-					body, i = readHeredoc(command, i+1, doc.delimiter)
-					if doc.partIndex < len(parts) {
-						parts[doc.partIndex].heredoc += body
-					}
-				}
-				heredocs = nil
-			}
-		case '<':
-			flushWord()
-			if i+1 < len(command) && command[i+1] == '<' {
-				i++
-				if i+1 < len(command) && command[i+1] == '<' {
-					i++
-					continue
-				}
-				if i+1 < len(command) && command[i+1] == '-' {
-					i++
-				}
-				delimiter = true
-			}
-		case '>':
-			if value := word.String(); value == "1" || value == "2" {
-				word.Reset()
-				started = false
-			}
-			flushWord()
-			if i+1 < len(command) && (command[i+1] == '>' || command[i+1] == '|') {
-				i++
-			}
-			if i+1 < len(command) && command[i+1] == '&' {
-				i++
-				for i+1 < len(command) && (command[i+1] == '-' || command[i+1] >= '0' && command[i+1] <= '9') {
-					i++
-				}
-				continue
-			}
-			redirect = true
-		default:
-			word.WriteByte(ch)
-			started = true
-		}
-	}
-	flushPart(false)
-	return parts
-}
-
-func readHeredoc(command string, start int, delimiter string) (string, int) {
-	start = min(start, len(command))
-	for offset := start; offset < len(command); {
-		line, rest, newline := strings.Cut(command[offset:], "\n")
-		lineEnd := offset + len(line)
-		if strings.TrimLeft(line, "\t") == delimiter {
-			return command[start:offset], lineEnd
-		}
-		if !newline {
-			break
-		}
-		offset = len(command) - len(rest)
-	}
-	return command[start:], len(command)
-}
-
-func scratch(name string) bool {
-	if strings.HasPrefix(name, "$") {
-		return true
-	}
-	for _, prefix := range scratchPrefixes {
-		if name == prefix || strings.HasPrefix(name, prefix+"/") {
-			return true
-		}
-	}
-	return false
-}
-func scratchOnly(args []string) bool {
-	found := false
-	for _, arg := range args {
-		if strings.HasPrefix(arg, "-") {
-			continue
-		}
-		if !scratch(arg) {
-			return false
-		}
-		found = true
-	}
-	return found
-}
-
-var phaseRank = map[TracePhase]int{PhaseExplore: 1, PhaseVerify: 2, PhaseChange: 3}
-
-func shellPhase(command string, depth int) TracePhase {
-	var highest TracePhase
-	for _, part := range splitShell(command) {
-		phase := commandPhase(part, depth)
-		if phaseRank[phase] > phaseRank[highest] {
-			highest = phase
-		}
-	}
-	return highest
-}
-
-var wrapperOptionsWithValue = map[string][]string{
-	"sudo":    {"-u", "--user", "-g", "--group"},
-	"nice":    {"-n", "--adjustment"},
-	"timeout": {"-k", "--kill-after", "-s", "--signal"},
-	"env":     {"-u", "--unset", "-C", "--chdir"},
-}
-
-func commandPhase(part shellPart, depth int) TracePhase {
-	for _, target := range part.redirects {
-		if !scratch(target) {
-			return PhaseChange
-		}
-	}
-	words := part.words
-	for len(words) > 0 {
-		program := path.Base(words[0])
-		if !shellWrappers[program] && !strings.Contains(words[0], "=") {
-			break
-		}
-		words = words[1:]
-		for len(words) > 0 && strings.HasPrefix(words[0], "-") {
-			opt := words[0]
-			words = words[1:]
-			if len(words) > 0 && slices.Contains(wrapperOptionsWithValue[program], opt) {
-				words = words[1:]
-			}
-		}
-		if program == "timeout" && len(words) > 0 {
-			words = words[1:]
-		}
-	}
-	if len(words) == 0 {
-		return ""
-	}
-	program, args := path.Base(words[0]), words[1:]
-	sedInPlace := program == "sed" && slices.ContainsFunc(args, func(arg string) bool {
-		return strings.HasPrefix(arg, "-i") || arg == "--in-place"
-	})
-	if part.piped && filterPrograms[program] && !sedInPlace {
-		return ""
-	}
-	switch {
-	case depth < 5 && (program == "sh" || program == "bash" || program == "zsh" || program == "fish"):
-		for i, arg := range args {
-			if strings.HasPrefix(arg, "-") && strings.Contains(arg, "c") && i+1 < len(args) {
-				return shellPhase(args[i+1], depth+1)
-			}
-		}
-	case program == "git":
-		return gitPhase(args)
-	case program == "python" || program == "python2" || program == "pypy" || program == "pypy3" || strings.HasPrefix(program, "python3"):
-		if len(args) > 1 && args[0] == "-c" {
-			return pythonScriptPhase(args[1])
-		}
-		if part.heredoc != "" || len(args) > 0 && args[0] == "-" {
-			return pythonScriptPhase(part.heredoc)
-		}
-		return PhaseVerify
-	case sedInPlace:
-		var files []string
-		for _, arg := range args {
-			if !strings.HasPrefix(arg, "-") && strings.ContainsAny(arg, "/.") {
-				files = append(files, arg)
-			}
-		}
-		if scratchOnly(files) {
-			return ""
-		}
-		return PhaseChange
-	case program == "find" && (slices.Contains(args, "-delete") || slices.Contains(args, "-exec")),
-		program == "gofmt" && slices.Contains(args, "-w"):
-		return PhaseChange
-	case fileModifyingPrograms[program]:
-		if scratchOnly(args) {
-			return ""
-		}
-		return PhaseChange
-	case noPhasePrograms[program]:
-		return ""
-	case readOnlyPrograms[program] || filterPrograms[program]:
-		return PhaseExplore
-	}
-	return PhaseVerify // A project CLI or script is a run.
-}
-
-func gitPhase(args []string) TracePhase {
-	for len(args) > 0 && strings.HasPrefix(args[0], "-") {
-		option := args[0]
-		args = args[1:]
-		if len(args) > 0 && slices.Contains([]string{"-C", "-c", "--git-dir", "--work-tree"}, option) {
-			args = args[1:]
-		}
-	}
-	if len(args) == 0 {
-		return ""
-	}
-	sub, rest := args[0], args[1:]
-	switch sub {
-	case "stash":
-		if len(rest) > 0 && (rest[0] == "list" || rest[0] == "show") {
-			return PhaseExplore
-		}
-	case "branch", "tag", "remote", "worktree":
-		if len(rest) == 0 || slices.ContainsFunc(rest, func(arg string) bool {
-			return slices.Contains([]string{"-l", "--list", "-a", "-r", "-v", "-vv", "--all", "list", "show", "get-url"}, arg)
-		}) {
-			return PhaseExplore
-		}
-	default:
-		if readOnlyGit[sub] {
-			return PhaseExplore
-		}
-	}
-	return PhaseChange
-}
-
-func pythonScriptPhase(script string) TracePhase {
-	if pythonWrite.MatchString(script) {
-		return PhaseChange
-	}
-	if pythonSubprocess.MatchString(script) {
-		return PhaseVerify
-	}
-	for _, match := range pythonImport.FindAllStringSubmatch(script, -1) {
-		for _, name := range strings.Split(match[1]+match[2], ",") {
-			root, _, _ := strings.Cut(strings.TrimSpace(name), ".")
-			if !pythonStdlib[root] {
-				return PhaseVerify
-			}
-		}
-	}
-	return PhaseExplore
-}
-
-func toolTrace(row RawEntryRow) (string, map[string]any) {
-	p := row.Payload
-	tool := cmp.Or(field(p, "origin_function"), field(p, "tool_name"), field(p, "tool"))
-	for _, key := range []string{"method_params", "tool_input"} {
-		if params, _ := p[key].(map[string]any); params != nil {
-			return tool, params
-		}
-	}
-	return tool, p
-}
-
-func ClassifyTracePhase(row RawEntryRow) TracePhase {
-	tool, params := toolTrace(row)
-	tool = strings.ToLower(tool)
-	switch {
-	case exploreTools[tool]:
-		return PhaseExplore
-	case changeTools[tool]:
-		for _, key := range []string{"path", "file_path", "filename"} {
-			if scratch(field(params, key)) {
-				return ""
-			}
-		}
-		return PhaseChange
-	case shellTools[tool]:
-		for _, key := range []string{"command", "cmd", "input"} {
-			if value := field(params, key); value != "" {
-				return shellPhase(value, 0)
-			}
-		}
-	}
-	return ""
 }
 
 func BuildPhaseBlocks(traces []RawEntryRow) []PhaseBlock {
@@ -558,9 +132,7 @@ func BuildPhaseBlocks(traces []RawEntryRow) []PhaseBlock {
 	previous := PhaseExplore
 	for i, trace := range traces {
 		phase := ClassifyTracePhase(trace)
-		if phase == "" {
-			phase = previous
-		}
+		phase = cmp.Or(phase, previous)
 		if len(blocks) == 0 || phase != previous {
 			blocks = append(blocks, PhaseBlock{Phase: phase, Start: i, End: i + 1})
 		} else {
@@ -571,10 +143,7 @@ func BuildPhaseBlocks(traces []RawEntryRow) []PhaseBlock {
 	if len(traces) < minPartTraces && len(blocks) > 0 {
 		return []PhaseBlock{{Phase: blocks[0].Phase, Start: 0, End: len(traces)}}
 	}
-	limit := maxParts
-	if len(traces) > smallUnitTraces {
-		limit = (len(traces) + tracesPerPart - 1) / tracesPerPart
-	}
+	limit := max(maxParts, (len(traces)+tracesPerPart-1)/tracesPerPart)
 	for len(blocks) > 1 {
 		index := 0
 		for i, block := range blocks {
@@ -612,314 +181,22 @@ func clipped(s string, limit int) string {
 }
 
 func clippedHeadTail(s string, limit int) string {
-	if limit <= 0 {
-		return ""
-	}
-	if utf8.RuneCountInString(s) <= limit {
-		return s
+
+	if prefix, truncated := truncateRunes(s, limit); !truncated {
+		return prefix
 	}
 	const marker = "\n...[truncated]...\n"
 	budget := limit - utf8.RuneCountInString(marker)
 	if budget <= 20 {
 		return clipped(s, limit)
 	}
-	headRunes := budget * 7 / 10
-	tailRunes := budget - headRunes
-	head := clipped(s, headRunes)
-	tailStart := len(s)
-	for range tailRunes {
-		_, size := utf8.DecodeLastRuneInString(s[:tailStart])
-		tailStart -= size
+	head := budget * 7 / 10
+	tail := len(s)
+	for range budget - head {
+		_, size := utf8.DecodeLastRuneInString(s[:tail])
+		tail -= size
 	}
-	return head + marker + s[tailStart:]
-}
-
-var traceSnippetKeys = [...]string{"exit_code", "exitCode", "error_message", "error", "stderr", "message", "file_path", "path", "command", "cmd", "input"}
-
-func isOpaqueOrSensitiveTraceValue(key, value string) bool {
-	switch strings.ToLower(strings.TrimSpace(key)) {
-	case "password", "passwd", "secret", "token", "access_token", "refresh_token", "api_key", "apikey",
-		"authorization", "cookie", "private_key", "ciphertext", "encrypted", "cipher", "fernet",
-		"signature", "credential", "credentials":
-		return true
-	}
-	value = strings.TrimSpace(value)
-	if strings.HasPrefix(value, "gAAAAA") {
-		decoded, err := base64.URLEncoding.DecodeString(value)
-		if err == nil && len(decoded) >= 57 && decoded[0] == 0x80 {
-			return true
-		}
-	}
-	if parts := strings.SplitN(value, ".", 4); len(parts) == 3 {
-		header, headerErr := base64.RawURLEncoding.DecodeString(parts[0])
-		_, payloadErr := base64.RawURLEncoding.DecodeString(parts[1])
-		_, signatureErr := base64.RawURLEncoding.DecodeString(parts[2])
-		if headerErr == nil && len(header) > 0 && header[0] == '{' && json.Valid(header) && payloadErr == nil && signatureErr == nil {
-			return true
-		}
-	}
-	if begin, _, _ := strings.Cut(value, "\n"); strings.HasPrefix(begin, "-----BEGIN ") && strings.HasSuffix(strings.TrimSpace(begin), "PRIVATE KEY-----") {
-		end := strings.Replace(strings.TrimSpace(begin), "BEGIN", "END", 1)
-		if strings.HasSuffix(value, "\n"+end) {
-			return true
-		}
-	}
-	if media, data, ok := strings.Cut(value, ";base64,"); ok && strings.HasPrefix(media, "data:") && len(value) > 64 {
-		_, err := base64.StdEncoding.DecodeString(data)
-		return err == nil && data != ""
-	}
-	return false
-}
-
-const redactedTraceValue = "[redacted]"
-
-func redactTraceParams(key string, value any) any {
-	text, _ := value.(string)
-	if isOpaqueOrSensitiveTraceValue(key, text) {
-		return redactedTraceValue
-	}
-	switch v := value.(type) {
-	case map[string]any:
-		clean := make(map[string]any, len(v))
-		for key, child := range v {
-			clean[key] = redactTraceParams(key, child)
-		}
-		return clean
-	case []any:
-		clean := make([]any, len(v))
-		for i, child := range v {
-			clean[i] = redactTraceParams("", child)
-		}
-		return clean
-	default:
-		return value
-	}
-}
-
-func writeTraceQueryValues(query *strings.Builder, value any, budget *int) {
-	if *budget <= 1 {
-		return
-	}
-	switch v := value.(type) {
-	case map[string]any:
-		for _, key := range slices.Sorted(maps.Keys(v)) {
-			writeTraceQueryValues(query, v[key], budget)
-		}
-	case []any:
-		for _, child := range v {
-			writeTraceQueryValues(query, child, budget)
-		}
-	case string:
-		if v = strings.TrimSpace(v); v != redactedTraceValue && v != "" {
-			v = clipped(v, *budget-1)
-			query.WriteByte('\n')
-			query.WriteString(v)
-			*budget -= 1 + utf8.RuneCountInString(v)
-		}
-	case float64, int, json.Number, bool:
-		writeTraceQueryValues(query, fmt.Sprint(v), budget)
-	}
-}
-
-func clippedTraceQuote(value string, budget int) string {
-	prefix, truncated := truncateRunes(value, budget)
-	if !truncated {
-		return prefix
-	}
-	end := 0
-	for i, r := range prefix {
-		switch {
-		case unicode.IsSpace(r):
-			end = i
-		case strings.ContainsRune("。，；：、！？）】」》", r):
-			end = i + utf8.RuneLen(r)
-		}
-	}
-	if next, _ := utf8.DecodeRuneInString(value[len(prefix):]); unicode.IsSpace(next) {
-		end = len(prefix)
-	}
-	if end > 0 {
-		return strings.TrimSpace(prefix[:end])
-	}
-	if hasHan(value) && !strings.ContainsFunc(value, func(r rune) bool {
-		return unicode.IsSpace(r) || strings.ContainsRune("。，；：、！？）】」》", r)
-	}) {
-		return prefix
-	}
-	return ""
-}
-
-var distillTraceKeys = [...]string{"exit_code", "exitCode", "status", "error_message", "error", "stderr", "test_summary", "summary", "message", "file_path", "path", "command", "cmd", "input"}
-
-func explorationRunKey(trace RawEntryRow) string {
-	if ClassifyTracePhase(trace) != PhaseExplore {
-		return ""
-	}
-	tool, params := toolTrace(trace)
-	response, _ := trace.Payload["method_return_value"].(map[string]any)
-	result, _ := trace.Payload["result"].(map[string]any)
-	for _, fields := range []map[string]any{trace.Payload, response, result} {
-		switch strings.ToLower(field(fields, "status")) {
-		case "", "success", "succeeded", "ok", "unknown":
-		default:
-			return ""
-		}
-		for _, key := range []string{"error", "error_message", "stderr", "test_summary", "is_error", "isError", "failed", "timed_out", "exit_code", "exitCode"} {
-			switch fmt.Sprint(fields[key]) {
-			case "<nil>", "", "0", "false":
-			default:
-				return ""
-			}
-		}
-	}
-	key := strings.ToLower(tool)
-	if shellTools[key] {
-		for _, fieldName := range []string{"command", "cmd", "input"} {
-			if command := strings.Fields(field(params, fieldName)); len(command) > 0 {
-				program := strings.ToLower(path.Base(command[0]))
-				if readOnlyPrograms[program] || program == "git" {
-					return key + "/" + program
-				}
-				return ""
-			}
-		}
-	}
-	return key
-}
-
-var backgroundMarkers = strings.NewReplacer("[#", "［#", "[entry_id=", "［entry_id=", "</background_context>", "＜/background_context>")
-
-var verificationSummaryPattern = regexp.MustCompile(`(?i)^(FAIL|PASS|ok[[:space:]]|FAILED|[0-9]+ (passed|failed|tests?)|test result:|tests?:|test suites:)`)
-
-func verificationSummary(output string) string {
-	var summary string
-	for line := range strings.SplitSeq(output, "\n") {
-		line = strings.TrimSpace(line)
-		if verificationSummaryPattern.MatchString(line) {
-			summary = line
-		}
-	}
-	return summary
-}
-
-func distillTraceContent(trace RawEntryRow) (string, string) {
-	tool, params := toolTrace(trace)
-	response, _ := trace.Payload["method_return_value"].(map[string]any)
-	result, _ := trace.Payload["result"].(map[string]any)
-	var summary, query strings.Builder
-	var toolText string
-	if !isOpaqueOrSensitiveTraceValue("", tool) {
-		toolText = clipped(strings.TrimSpace(tool), 160)
-	}
-	summary.WriteString(toolText)
-	query.WriteString(toolText)
-	remaining := 400 - utf8.RuneCountInString(toolText)
-	source := sourceEntryTexts{Kind: RawEntryKindTrace, ToolValues: traceSourceValues(trace.Payload)}
-	hasField := false
-	writeField := func(label, value string, includeInQuery bool) {
-		n := utf8.RuneCountInString(label + value)
-		if value == "" || n > remaining {
-			return
-		}
-		hasField = true
-		summary.WriteString(label)
-		summary.WriteString(value)
-		remaining -= n
-		if includeInQuery {
-			query.WriteByte('\n')
-			query.WriteString(value)
-		}
-	}
-	appendField := func(key, value string, limit int) {
-		contextLabel := "\n" + key + ": "
-		if isOpaqueOrSensitiveTraceValue(key, value) {
-			writeField(contextLabel, redactedTraceValue, false)
-			return
-		}
-		value = strings.TrimSpace(value)
-		quoteLabel := "\n" + key + " (quote the value only):\n"
-		budget := min(limit, remaining-utf8.RuneCountInString(quoteLabel))
-		if budget >= minSourcePhraseRunes {
-			quote := clippedTraceQuote(value, budget)
-			if matchesSourcePhrase(source, "tool", quote) {
-				writeField(quoteLabel, quote, true)
-				return
-			}
-		}
-		budget = min(limit, remaining-utf8.RuneCountInString(contextLabel))
-		if budget > 0 {
-			writeField(contextLabel, clipped(value, budget), true)
-		}
-	}
-	if detail, ok := trace.Payload["method_return_value"].(string); ok && field(trace.Payload, "status") == "error" {
-		appendField("error", detail, 120)
-	}
-	if ClassifyTracePhase(trace) == PhaseVerify {
-	findSummary:
-		for _, fields := range []map[string]any{response, result, trace.Payload} {
-			for _, key := range []string{"test_summary", "summary", "stdout", "output"} {
-				if line := verificationSummary(field(fields, key)); line != "" {
-					appendField("test_summary", line, 120)
-					break findSummary
-				}
-			}
-		}
-	}
-	for _, key := range distillTraceKeys {
-		for _, fields := range []map[string]any{response, result, trace.Payload, params} {
-			switch v := fields[key].(type) {
-			case string:
-				appendField(key, v, 160)
-			case float64, int, json.Number, bool:
-				writeField("\n"+key+": ", fmt.Sprint(v), true)
-			default:
-				continue
-			}
-			break
-		}
-	}
-	if !hasField && len(params) > 0 {
-		clean := redactTraceParams("", params)
-		summary.WriteString(clipped("\nParameters (context): "+jsonList(clean), remaining))
-		writeTraceQueryValues(&query, clean, &remaining)
-	}
-	return summary.String(), strings.TrimSpace(query.String())
-}
-
-func traceSnippet(trace RawEntryRow) string {
-	tool, params := toolTrace(trace)
-	response, _ := trace.Payload["method_return_value"].(map[string]any)
-	var parts []string
-	for _, key := range traceSnippetKeys {
-		for _, fields := range []map[string]any{params, trace.Payload, response} {
-			if value := fields[key]; value != nil && value != "" {
-				parts = append(parts, fmt.Sprintf("%s=%s", key, clipped(fmt.Sprint(value), 160)))
-				break
-			}
-		}
-	}
-	if detail, ok := trace.Payload["method_return_value"].(string); ok && field(trace.Payload, "status") == "error" {
-		parts = append([]string{"error=" + clipped(detail, 120)}, parts...)
-	}
-	if len(parts) == 0 {
-		parts = append(parts, jsonList(params))
-	}
-	return clipped(strings.TrimSpace(tool+" "+strings.Join(parts, " ")), 400)
-}
-
-func (block PhaseBlock) heading() string {
-	return fmt.Sprintf("[Phase: %s, %d ops]\n", block.Phase, block.End-block.Start)
-}
-
-func SummarizeTraces(traces []RawEntryRow) string {
-	var summary strings.Builder
-	for _, block := range BuildPhaseBlocks(traces) {
-		summary.WriteString(block.heading())
-		for _, trace := range traces[block.Start:block.End] {
-			fmt.Fprintf(&summary, "[entry_id=%s] %s\n", trace.ID, traceSnippet(trace))
-		}
-	}
-	return summary.String()
+	return clipped(s, head) + marker + s[tail:]
 }
 
 func turnContext(turn Turn) windowQAContext {
@@ -1060,13 +337,14 @@ func PackBudgetWindows(turns []Turn, expected []string, maxWindows int) ([]Budge
 				nextFormatted := active.FormattedText + section + text
 				nextLeadIn, readOnlyQA, allContextsFit := renderWindowLeadIn(nextContexts, MaxLeadInRunes)
 				formattedRunes := utf8.RuneCountInString(nextFormatted)
-				if len(active.ClaimedEntryIDs) > 0 && (!allContextsFit || len(active.ClaimedEntryIDs)+len(fragment.ids) > MaxEntriesPerWindow ||
-					formattedRunes+utf8.RuneCountInString(nextLeadIn) > DefaultWindowMaxChars) {
+				available := DefaultWindowMaxChars - formattedRunes
+				overBudget := utf8.RuneCountInString(nextLeadIn) > available
+				if len(active.ClaimedEntryIDs) > 0 && (!allContextsFit || overBudget || first-1+len(fragment.ids) > MaxEntriesPerWindow) {
 					flush()
 					inWindow = false
 					continue
 				}
-				if available := DefaultWindowMaxChars - formattedRunes; utf8.RuneCountInString(nextLeadIn) > available {
+				if overBudget {
 					nextLeadIn, readOnlyQA, _ = renderWindowLeadIn(nextContexts, available)
 				}
 				active.FormattedText, active.LeadInContext, active.ReadOnlyQATexts = nextFormatted, backgroundMarkers.Replace(nextLeadIn), readOnlyQA

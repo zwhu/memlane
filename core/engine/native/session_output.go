@@ -50,10 +50,10 @@ func (l *lessonOutput) UnmarshalJSON(raw []byte) error {
 	}
 	var terms []json.RawMessage
 	if json.Unmarshal(fields.Terms, &terms) == nil {
-		for _, term := range terms {
-			var value string
-			if json.Unmarshal(term, &value) == nil {
-				l.SearchTerms = append(l.SearchTerms, value)
+		for _, raw := range terms {
+			var term string
+			if json.Unmarshal(raw, &term) == nil {
+				l.SearchTerms = append(l.SearchTerms, term)
 			}
 		}
 	}
@@ -79,12 +79,15 @@ func decodeSessionOutput(raw string, target any) error {
 	} else {
 		graph = target.(*graphOutput)
 	}
-	var entities, edges []json.RawMessage
-	_ = json.Unmarshal(fields["entities"], &entities)
-	_ = json.Unmarshal(fields["edges"], &edges)
-	graph.Entities = appendDecodedItems(graph.Entities, entities, entityOutput{})
-	graph.Edges = appendDecodedItems(graph.Edges, edges, edgeOutput{LessonIndex: -1})
+	graph.Entities = decodeGraphItems(graph.Entities, fields["entities"], entityOutput{})
+	graph.Edges = decodeGraphItems(graph.Edges, fields["edges"], edgeOutput{LessonIndex: -1})
 	return nil
+}
+
+func decodeGraphItems[T any](items []T, raw json.RawMessage, fallback T) []T {
+	var fields []json.RawMessage
+	_ = json.Unmarshal(raw, &fields)
+	return appendDecodedItems(items, fields, fallback)
 }
 
 // Keep invalid array slots so evidence diagnostics and lesson indexes still
@@ -119,6 +122,21 @@ func normalizedSearchTerms(terms []string) []string {
 	return result
 }
 
+func (lesson *lessonOutput) normalizeType() (code, fieldSuffix string) {
+	switch lesson.Type {
+	case "state", "pitfall":
+		lesson.StateKey = strings.ToLower(strings.TrimSpace(lesson.StateKey))
+		if lesson.Type == "state" && lesson.StateKey == "" {
+			return "lesson_state_key_required", ".state_key"
+		}
+	case "convention", "location", "change", "constraint", "other":
+		lesson.StateKey = ""
+	default:
+		return "lesson_type_invalid", ".lesson_type"
+	}
+	return "", ""
+}
+
 func filterSessionLessons(lessons []lessonOutput, window BudgetWindow, texts map[string]sourceEntryTexts, diagnostics *[]engine.ExtractionDiagnostic) ([]lessonOutput, map[int]int, error) {
 	var kept []lessonOutput
 	remap := make(map[int]int, len(lessons))
@@ -132,17 +150,8 @@ func filterSessionLessons(lessons []lessonOutput, window BudgetWindow, texts map
 			record("lesson_invalid", path)
 			continue
 		}
-		switch lesson.Type {
-		case "state", "pitfall":
-			lesson.StateKey = strings.ToLower(strings.TrimSpace(lesson.StateKey))
-			if lesson.Type == "state" && lesson.StateKey == "" {
-				record("lesson_state_key_required", path+".state_key")
-				continue
-			}
-		case "convention", "location", "change", "constraint", "other":
-			lesson.StateKey = ""
-		default:
-			record("lesson_type_invalid", path+".lesson_type")
+		if code, suffix := lesson.normalizeType(); code != "" {
+			record(code, path+suffix)
 			continue
 		}
 		indices := lesson.SourceIndices
@@ -197,10 +206,11 @@ func (e *Engine) filterSessionGraph(ctx context.Context, ds string, graph *graph
 			record("graph_entity_invalid", "entities", i)
 			continue
 		}
-		if !slices.Contains(kinds[key[0]], key[1]) {
-			kinds[key[0]] = append(kinds[key[0]], key[1])
-			entities = append(entities, entity)
+		if slices.Contains(kinds[key[0]], key[1]) {
+			continue
 		}
+		kinds[key[0]] = append(kinds[key[0]], key[1])
+		entities = append(entities, entity)
 	}
 	loaded := map[string]bool{}
 	resolve := func(name, kind string) (string, bool, error) {
@@ -209,7 +219,7 @@ func (e *Engine) filterSessionGraph(ctx context.Context, ds string, graph *graph
 			return "", false, nil
 		}
 		if !loaded[norm] {
-			stored, err := e.queryEntityTypes(ctx, ds, norm)
+			stored, err := sqliteutil.Strings(ctx, e.store.Reader(), "SELECT entity_type FROM graph_entities WHERE dataset_id=? AND norm_name=?", ds, norm)
 			if err != nil {
 				return "", false, err
 			}
@@ -277,8 +287,4 @@ func (e *Engine) filterSessionGraph(ctx context.Context, ds string, graph *graph
 	})
 	graph.Entities, graph.Edges = entities, edges
 	return nil
-}
-
-func (e *Engine) queryEntityTypes(ctx context.Context, dataset, name string) ([]string, error) {
-	return sqliteutil.Strings(ctx, e.store.Reader(), "SELECT entity_type FROM graph_entities WHERE dataset_id=? AND norm_name=?", dataset, name)
 }

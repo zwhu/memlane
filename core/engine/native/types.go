@@ -135,12 +135,3 @@ type ModelHandoffRecord struct {
 	StartedAt      string
 	FinishedAt     string
 }
-
-// ModelStateStore persists model handoffs and the current model for crash recovery
-// Timeline #2 and idempotent ApplyModel replay.
-type ModelStateStore interface {
-	LoadRuntimeState(ctx context.Context) (ModelRuntimeSnapshot, error)
-	GetHandoff(ctx context.Context, operationID string) (ModelHandoffRecord, bool, error)
-	BeginHandoff(ctx context.Context, rec ModelHandoffRecord) error
-	FinishHandoffAndApply(ctx context.Context, rec ModelHandoffRecord, state ModelRuntimeSnapshot) error
-}

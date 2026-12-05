@@ -6,10 +6,10 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"github.com/google/uuid"
 	"slices"
 	"strings"
 
+	"github.com/google/uuid"
 	"github.com/zwhu/memlane/core/engine"
 	"github.com/zwhu/memlane/core/engine/native/internal/sqliteutil"
 )
@@ -41,6 +41,14 @@ func loadActiveEdge(ctx context.Context, tx *sql.Tx, edge *GraphEdgeRecord) erro
 	return json.Unmarshal([]byte(raw), &edge.Sources)
 }
 
+func (r GraphEdgeRepo) addSourceTx(ctx context.Context, tx *sql.Tx, edge GraphEdgeRecord, source GraphSource) error {
+	if err := loadActiveEdge(ctx, tx, &edge); err != nil {
+		return err
+	}
+	edge.Sources = append(edge.Sources, source)
+	return r.UpsertEdgeSourcesTx(ctx, tx, edge)
+}
+
 func validateGraphSources(ctx context.Context, tx *sql.Tx, dataset string, sources []GraphSource) (string, error) {
 	if len(sources) == 0 {
 		return "", fmt.Errorf("%w: edge requires evidence", engine.ErrInvalidArgument)
@@ -52,19 +60,16 @@ func validateGraphSources(ctx context.Context, tx *sql.Tx, dataset string, sourc
 		}
 		return cmp.Compare(a.ContentHash, b.ContentHash)
 	})
-	sources = slices.Compact(sources)
-	for _, source := range sources {
-		var found int
-		err := tx.QueryRowContext(ctx, `SELECT 1 FROM memories WHERE dataset_id=? AND id=? AND content_hash=?
-			AND lifecycle_state IN ('active','stale')`, dataset, source.DocumentID, source.ContentHash).Scan(&found)
-		if isMissing(err) {
-			return "", fmt.Errorf("%w: edge evidence does not match current memory", engine.ErrInvalidArgument)
-		}
-		if err != nil {
-			return "", err
-		}
+	payload := jsonList(slices.Compact(sources))
+	valid, err := sqliteutil.Value[bool](ctx, tx, `SELECT NOT EXISTS (
+	 SELECT 1 FROM json_each(?) AS evidence WHERE NOT EXISTS (
+	  SELECT 1 FROM memories WHERE dataset_id=? AND id=json_extract(evidence.value,'$.document_id')
+	   AND content_hash=json_extract(evidence.value,'$.content_hash') AND lifecycle_state IN ('active','stale')
+	 ))`, payload, dataset)
+	if err == nil && !valid {
+		err = fmt.Errorf("%w: edge evidence does not match current memory", engine.ErrInvalidArgument)
 	}
-	return marshalJSON(sources)
+	return payload, err
 }
 
 func (GraphEdgeRepo) UpsertEdgeSourcesTx(ctx context.Context, tx *sql.Tx, edge GraphEdgeRecord) error {
@@ -72,9 +77,9 @@ func (GraphEdgeRepo) UpsertEdgeSourcesTx(ctx context.Context, tx *sql.Tx, edge G
 	if err != nil {
 		return err
 	}
-	var endpoints int
-	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM graph_entities WHERE dataset_id=? AND id IN (?,?)",
-		edge.DatasetID, edge.SourceID, edge.TargetID).Scan(&endpoints); err != nil {
+	endpoints, err := sqliteutil.Value[int](ctx, tx, "SELECT count(*) FROM graph_entities WHERE dataset_id=? AND id IN (?,?)",
+		edge.DatasetID, edge.SourceID, edge.TargetID)
+	if err != nil {
 		return err
 	}
 	if endpoints != 2 {
@@ -89,13 +94,8 @@ func (GraphEdgeRepo) UpsertEdgeSourcesTx(ctx context.Context, tx *sql.Tx, edge G
 		WHERE graph_edges.dataset_id=excluded.dataset_id AND graph_edges.superseded_by IS NULL`,
 		edge.ID, edge.DatasetID, edge.SourceID, edge.TargetID, edge.Relation, NormalizeText(edge.Relation),
 		edge.Fact, edge.SourceDate, sources, stamp, stamp)
-	if err != nil {
+	if err := requireAffectedRows(result, err, 1, engine.ErrNotFound); err != nil {
 		return err
-	}
-	if n, err := result.RowsAffected(); err != nil {
-		return err
-	} else if n == 0 {
-		return engine.ErrNotFound
 	}
 	return indexGraphEdge(ctx, tx, edge.DatasetID, edge)
 }
@@ -119,12 +119,13 @@ func (r GraphEdgeRepo) pruneDocumentsTx(ctx context.Context, tx *sql.Tx, dataset
 	if err != nil {
 		return err
 	}
-	var removed []string
+	var removed, candidates []string
 	for i := range edges {
 		edge := &edges[i]
 		edge.Sources = slices.DeleteFunc(edge.Sources, func(s GraphSource) bool { return slices.Contains(documentIDs, s.DocumentID) })
 		if len(edge.Sources) == 0 {
 			removed = append(removed, edge.ID)
+			candidates = append(candidates, edge.SourceID, edge.TargetID)
 		}
 	}
 	// Find surviving predecessors before removing their replacement edges.
@@ -133,11 +134,10 @@ func (r GraphEdgeRepo) pruneDocumentsTx(ctx context.Context, tx *sql.Tx, dataset
 		return
 	}, `SELECT id,rel,fact_text FROM graph_edges
      WHERE dataset_id=? AND superseded_by IN (SELECT value FROM json_each(?))
-       AND id NOT IN (SELECT value FROM json_each(?))`, dataset, jsonList(removed), jsonList(removed))
+       AND id NOT IN (SELECT value FROM json_each(?)) ORDER BY id`, dataset, jsonList(removed), jsonList(removed))
 	if err != nil {
 		return err
 	}
-	slices.SortFunc(predecessors, func(a, b GraphEdgeRecord) int { return cmp.Compare(a.ID, b.ID) })
 	index := SearchIndexRepo{}
 	for _, edge := range edges {
 		if len(edge.Sources) > 0 {
@@ -145,7 +145,7 @@ func (r GraphEdgeRepo) pruneDocumentsTx(ctx context.Context, tx *sql.Tx, dataset
 			if err != nil {
 				return err
 			}
-			if _, err := tx.ExecContext(ctx, "UPDATE graph_edges SET sources_json=?,updated_at=? WHERE dataset_id=? AND id=?", sources, nowText(), dataset, edge.ID); err != nil {
+			if err := sqliteutil.Exec(ctx, tx, "UPDATE graph_edges SET sources_json=?,updated_at=? WHERE dataset_id=? AND id=?", sources, nowText(), dataset, edge.ID); err != nil {
 				return err
 			}
 			continue
@@ -156,54 +156,39 @@ func (r GraphEdgeRepo) pruneDocumentsTx(ctx context.Context, tx *sql.Tx, dataset
 	}
 	// Release active fact keys before restoring predecessors, while all FK targets still exist.
 	if len(predecessors) > 0 {
-		if _, err := tx.ExecContext(ctx, `UPDATE graph_edges SET superseded_by=?
+		if err := sqliteutil.Exec(ctx, tx, `UPDATE graph_edges SET superseded_by=?
            WHERE dataset_id=? AND id IN (SELECT value FROM json_each(?))`, predecessors[0].ID, dataset, jsonList(removed)); err != nil {
 			return err
 		}
 	}
 	for _, edge := range predecessors {
-		var active bool
-		err := tx.QueryRowContext(ctx, `UPDATE graph_edges AS predecessor SET
+		active, err := sqliteutil.Value[bool](ctx, tx, `UPDATE graph_edges AS predecessor SET
          superseded_by=(SELECT id FROM graph_edges active WHERE active.dataset_id=predecessor.dataset_id
            AND active.src_id=predecessor.src_id AND active.dst_id=predecessor.dst_id
            AND active.rel=predecessor.rel AND active.fact_text=predecessor.fact_text AND active.superseded_by IS NULL),
          superseded_at=''
-         WHERE dataset_id=? AND id=? RETURNING superseded_by IS NULL`, dataset, edge.ID).Scan(&active)
+         WHERE dataset_id=? AND id=? RETURNING superseded_by IS NULL`, dataset, edge.ID)
 		if err != nil {
 			return err
 		}
-		if !active {
-			continue
-		}
-		if err := indexGraphEdge(ctx, tx, dataset, edge); err != nil {
-			return err
+		if active {
+			if err := indexGraphEdge(ctx, tx, dataset, edge); err != nil {
+				return err
+			}
 		}
 	}
-	if _, err := tx.ExecContext(ctx, "DELETE FROM graph_edges WHERE dataset_id=? AND id IN (SELECT value FROM json_each(?))", dataset, jsonList(removed)); err != nil {
+	if err := sqliteutil.Exec(ctx, tx, "DELETE FROM graph_edges WHERE dataset_id=? AND id IN (SELECT value FROM json_each(?))", dataset, jsonList(removed)); err != nil {
 		return err
 	}
-	for _, edge := range edges {
-		if len(edge.Sources) > 0 {
-			continue
-		}
-		for _, id := range []string{edge.SourceID, edge.TargetID} {
-			var orphan int
-			if err := tx.QueryRowContext(ctx, `SELECT NOT EXISTS (
-				SELECT 1 FROM graph_edges WHERE dataset_id=? AND (src_id=? OR dst_id=?))`, dataset, id, id).Scan(&orphan); err != nil {
-				return err
-			}
-			if orphan == 0 {
-				continue
-			}
-			if err := index.DeleteSourceTx(ctx, tx, dataset, "entity", id); err != nil {
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, "DELETE FROM graph_entities WHERE dataset_id=? AND id=?", dataset, id); err != nil {
-				return err
-			}
-		}
+	const orphans = `SELECT id FROM graph_entities AS entity WHERE dataset_id=?
+	 AND id IN (SELECT value FROM json_each(?)) AND NOT EXISTS (
+	 SELECT 1 FROM graph_edges WHERE dataset_id=entity.dataset_id AND (src_id=entity.id OR dst_id=entity.id))`
+	args := []any{dataset, jsonList(candidates)}
+	if err := index.deleteTx(ctx, tx, "entity_id IN ("+orphans+") AND dataset_id=? AND source_kind='entity'", append(args, dataset)...); err != nil {
+		return err
 	}
-	return nil
+	return sqliteutil.Exec(ctx, tx, "DELETE FROM graph_entities WHERE id IN ("+orphans+") AND dataset_id=?",
+		append(args, dataset)...)
 }
 
 // upsertEntityTx merges aliases by their normalized spelling.
@@ -236,10 +221,10 @@ VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET aliases_json=excluded.al
 	if err != nil {
 		return "", err
 	}
-	index := SearchIndexRepo{}
-	if err := index.DeleteSourceTx(ctx, tx, ds, "entity", id); err != nil {
-		return "", err
-	}
-	_, err = index.InsertTx(ctx, tx, SearchIndexChunk{EntityID: id, ChunkRecord: ChunkRecord{DatasetID: ds, Kind: "entity", Title: entity.Name, Text: strings.Join(append([]string{entity.Name, entity.Summary}, aliases...), " ")}})
+	err = replaceGraphIndex(ctx, tx, ds, "entity", id, SearchIndexChunk{
+		EntityID: id,
+		ChunkRecord: ChunkRecord{DatasetID: ds, Kind: "entity", Title: entity.Name,
+			Text: strings.Join(append([]string{entity.Name, entity.Summary}, aliases...), " ")},
+	})
 	return id, err
 }

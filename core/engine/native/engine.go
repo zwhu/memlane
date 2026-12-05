@@ -1,6 +1,7 @@
 package native
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -8,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"strings"
 	"sync"
 	"time"
@@ -44,7 +46,8 @@ var (
 )
 
 const messageUserSQL = `coalesce(nullif(json_extract(meta_json,'$.engine_user_id'),''),user_id)`
-
+const messageHashSQL = `coalesce(json_extract(meta_json,'$.content_hash'),json_extract(meta_json,'$.payload_sha256'),'')`
+const scopedMessageUserSQL = `(?='' OR ` + messageUserSQL + `=?)`
 const messageContentSQL = `CASE WHEN json_type(payload_json,'$.content')='object' AND json_type(payload_json,'$.source_meta')='object' THEN json_extract(payload_json,'$.content') ELSE payload_json END`
 
 func v30SortTSDescKey(stamp string) int64 {
@@ -137,6 +140,12 @@ func marshalJSON(value any) (string, error) {
 	data, err := json.Marshal(value)
 	return string(data), err
 }
+func sameJSON(left, right string) bool {
+	var a, b any
+	return json.Unmarshal([]byte(left), &a) == nil &&
+		json.Unmarshal([]byte(right), &b) == nil && jsonList(a) == jsonList(b)
+}
+
 func objectJSON(text string) (map[string]any, error) {
 	result := map[string]any{}
 	err := json.Unmarshal([]byte(text), &result)
@@ -144,27 +153,6 @@ func objectJSON(text string) (map[string]any, error) {
 		result = map[string]any{}
 	}
 	return result, err
-}
-
-func parseTracePayload(payload string) (map[string]any, error) {
-	payload, err := unwrapPayload(payload)
-	if err != nil {
-		return nil, err
-	}
-	dec := json.NewDecoder(strings.NewReader(payload))
-	dec.UseNumber()
-	var result map[string]any
-	if err := dec.Decode(&result); err != nil {
-		return nil, err
-	}
-	var extra json.RawMessage
-	if dec.Decode(&extra) != io.EOF {
-		return nil, fmt.Errorf("invalid Trace payload: trailing JSON")
-	}
-	if result == nil {
-		result = map[string]any{}
-	}
-	return result, nil
 }
 
 func field(meta map[string]any, key string) string {
@@ -280,9 +268,9 @@ func (e *Engine) Ingest(ctx context.Context, req engine.IngestRequest) (engine.I
 			title = strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(strings.SplitN(body, "\n", 2)[0]), "#"))
 			title, _ = truncateRunes(title, 120)
 		}
-		metadata := make(map[string]any, len(meta)+1)
-		for key, value := range meta {
-			metadata[key] = value
+		metadata := maps.Clone(meta)
+		if metadata == nil {
+			metadata = map[string]any{}
 		}
 		if len(req.SourceMeta.NodeSet) > 0 {
 			metadata["node_set"] = req.SourceMeta.NodeSet
@@ -298,17 +286,11 @@ func (e *Engine) Ingest(ctx context.Context, req engine.IngestRequest) (engine.I
 		if err != nil {
 			return out, err
 		}
-		parse := parsePayload
-		if kind == "trace" {
-			parse = parseTracePayload
-		}
-		raw, err := parse(payload)
+		raw, err := parseEntryPayload(RawEntryKind(kind), payload)
 		if err != nil {
 			return out, err
 		}
-		if agent == "" {
-			agent = field(raw, "agent_id")
-		}
+		agent = cmp.Or(agent, field(raw, "agent_id"))
 		if len(req.SourceMeta.NodeSet) > 0 {
 			raw["node_set"] = req.SourceMeta.NodeSet
 			payload, err = marshalJSON(raw)
@@ -316,9 +298,7 @@ func (e *Engine) Ingest(ctx context.Context, req engine.IngestRequest) (engine.I
 				return out, err
 			}
 		}
-		if session == "" {
-			session = field(raw, "session_id")
-		}
+		session = cmp.Or(session, field(raw, "session_id"))
 		if session == "" {
 			return out, fmt.Errorf("%w: session ID required", engine.ErrInvalidArgument)
 		}
@@ -368,13 +348,7 @@ func (e *Engine) GetItem(ctx context.Context, scope engine.Scope, id string) (en
 	}
 	defer end()
 
-	var item engine.Item
-	err = e.readTx(ctx, func(tx *sql.Tx) error {
-		var err error
-		item, err = getItemTx(ctx, tx, scope, id)
-		return err
-	})
-	return item, err
+	return readItem(ctx, e.store.Reader(), scope, id)
 }
 
 func isoText(raw string) string {
@@ -420,19 +394,19 @@ func listField(meta map[string]any, key string) []string {
 
 const memoryItemColumns = "id,dataset_id,kind,title,content,content_hash,created_at,updated_at,coalesce(json_extract(meta_json,'$.extract_state'),'pending'),meta_json,session_id,coalesce(json_extract(meta_json,'$.source_path'),'')"
 
-func getItemTx(ctx context.Context, tx *sql.Tx, scope engine.Scope, id string) (engine.Item, error) {
+func readItem(ctx context.Context, db sqliteutil.RowQueryer, scope engine.Scope, id string) (engine.Item, error) {
 	if entry, ok := strings.CutPrefix(id, RawQADocPrefix); ok {
 		var payload, session string
 		item := engine.Item{ID: id, DatasetID: scope.DatasetID, Kind: "raw_doc", MimeType: "text/markdown"}
-		err := tx.QueryRowContext(ctx, `SELECT `+messageContentSQL+`,session_id,event_at,coalesce(json_extract(meta_json,'$.content_hash'),json_extract(meta_json,'$.payload_sha256'),'')
- FROM messages WHERE dataset_id=? AND kind='capture_qa' AND archive_state='available' AND entry_id=? AND (?='' OR coalesce(nullif(json_extract(meta_json,'$.engine_user_id'),''),user_id)=?)`, scope.DatasetID, entry, scope.UserID, scope.UserID).Scan(&payload, &session, &item.CreatedAt, &item.ContentHash)
+		err := db.QueryRowContext(ctx, `SELECT `+messageContentSQL+`,session_id,event_at,`+messageHashSQL+`
+ FROM messages WHERE dataset_id=? AND kind='capture_qa' AND archive_state='available' AND entry_id=? AND `+scopedMessageUserSQL, scope.DatasetID, entry, scope.UserID, scope.UserID).Scan(&payload, &session, &item.CreatedAt, &item.ContentHash)
 		if isMissing(err) {
 			return item, engine.ErrNotFound
 		}
 		if err != nil {
 			return item, err
 		}
-		item.Metadata, err = parsePayload(payload)
+		item.Metadata, err = parseEntryPayload(RawEntryKindQA, payload)
 		if err != nil {
 			return item, err
 		}
@@ -444,7 +418,7 @@ func getItemTx(ctx context.Context, tx *sql.Tx, scope engine.Scope, id string) (
 		return item, nil
 	}
 
-	item, err := scanItem(tx.QueryRowContext(ctx, "SELECT "+memoryItemColumns+" FROM memories WHERE dataset_id=? AND id=? AND lifecycle_state IN ('active','stale')", scope.DatasetID, id))
+	item, err := scanItem(db.QueryRowContext(ctx, "SELECT "+memoryItemColumns+" FROM memories WHERE dataset_id=? AND id=? AND lifecycle_state IN ('active','stale')", scope.DatasetID, id))
 	if isMissing(err) {
 		return item, engine.ErrNotFound
 	}
@@ -466,14 +440,42 @@ func indexMemory(ctx context.Context, tx *sql.Tx, ds, id, kind, title, body stri
 	}}, body)
 }
 
-func activeProjectID(ctx context.Context, tx *sql.Tx, dataset string) (string, error) {
-	var id string
-	err := tx.QueryRowContext(ctx, "SELECT id FROM projects WHERE dataset_id=? AND status='active'", dataset).Scan(&id)
+func activeProjectID(ctx context.Context, db sqliteutil.RowQueryer, dataset string) (string, error) {
+	id, err := sqliteutil.Value[string](ctx, db, "SELECT id FROM projects WHERE dataset_id=? AND status='active'", dataset)
 	if isMissing(err) {
 		return "", engine.ErrDatasetNotProvisioned
 	}
 	return id, err
 }
+
+type memoryWrite struct {
+	id, dataset, kind, key, title, content, hash, session, agent, date string
+	lessonType, stateKey, category, metadata, stamp                    string
+	sources, terms                                                     []string
+	phrases                                                            []SourcePhrase
+}
+
+func (m memoryWrite) insert(ctx context.Context, tx *sql.Tx) error {
+	if err := sqliteutil.Exec(ctx, tx, `INSERT INTO memories(
+ id,dataset_id,kind,idempotency_key,title,content,content_hash,session_id,agent_id,effective_date,
+ lesson_type,state_key,category,meta_json,created_at,updated_at,sort_ts_desc_key,
+ source_message_ids_json,search_terms_json,source_phrases_json)
+ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		m.id, m.dataset, m.kind, m.key, m.title, m.content, m.hash, m.session, m.agent, m.date,
+		m.lessonType, m.stateKey, m.category, m.metadata, m.stamp, m.stamp, v30SortTSDescKey(m.stamp),
+		nonNullJSONArray(m.sources), nonNullJSONArray(m.terms), nonNullJSONArray(m.phrases)); err != nil {
+		return err
+	}
+	return indexMemory(ctx, tx, m.dataset, m.id, m.kind, m.title, m.content, m.terms, extractPhraseStrings(m.phrases))
+}
+
+func nonNullJSONArray[T any](items []T) string {
+	if items == nil {
+		return "[]"
+	}
+	return jsonList(items)
+}
+
 func (e *Engine) persistIngest(ctx context.Context, req engine.IngestRequest, kind, body, payload, title, session, agent, hash string) (out engine.IngestResult, err error) {
 	ds, key, id, stamp := req.Scope.DatasetID, req.IdempotencyKey, uuid.NewString(), nowText()
 	out.ContentHash = hash
@@ -485,24 +487,18 @@ func (e *Engine) persistIngest(ctx context.Context, req engine.IngestRequest, ki
 		var previous, previousHash string
 		if key != "" {
 			query := "SELECT id,content_hash FROM memories WHERE dataset_id=? AND kind=? AND idempotency_key=? AND lifecycle_state<>'deleted'"
-			k := kind
+			args := []any{ds, kind, key}
 			if req.Kind != engine.IngestKindDocument {
-				query = "SELECT entry_id," + messageContentSQL + " FROM messages WHERE dataset_id=? AND kind=? AND native_idem_key=? AND entry_id<>'' AND archive_state='available'"
-				k = string(req.Kind)
-			}
-			args := []any{ds, k, key}
-			if req.Kind != engine.IngestKindDocument {
-				query += " AND coalesce(json_extract(meta_json,'$.engine_user_id'),user_id)=?"
-				args = append(args, req.Scope.UserID)
+				query = "SELECT entry_id," + messageContentSQL + " FROM messages WHERE dataset_id=? AND kind=? AND native_idem_key=? AND entry_id<>'' AND archive_state='available' AND coalesce(json_extract(meta_json,'$.engine_user_id'),user_id)=?"
+				args = []any{ds, req.Kind, key, req.Scope.UserID}
 			}
 			err := tx.QueryRowContext(ctx, query, args...).Scan(&previous, &previousHash)
 			if err == nil {
+				match := previousHash == hash
 				if req.Kind != engine.IngestKindDocument {
-					var previousContent, incomingContent any
-					if json.Unmarshal([]byte(previousHash), &previousContent) != nil || json.Unmarshal([]byte(payload), &incomingContent) != nil || jsonList(previousContent) != jsonList(incomingContent) {
-						return engine.ErrConflict
-					}
-				} else if previousHash != hash {
+					match = sameJSON(previousHash, payload)
+				}
+				if !match {
 					return engine.ErrConflict
 				}
 				id, out.Deduplicated = previous, true
@@ -514,11 +510,12 @@ func (e *Engine) persistIngest(ctx context.Context, req engine.IngestRequest, ki
 		}
 		if req.Kind == engine.IngestKindDocument {
 			meta := req.SourceMeta.ExternalMetadata
-			_, err := tx.ExecContext(ctx, "INSERT INTO memories(id,dataset_id,kind,idempotency_key,title,content,content_hash,session_id,agent_id,effective_date,lesson_type,state_key,category,meta_json,created_at,updated_at,sort_ts_desc_key) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", id, ds, kind, key, title, body, hash, session, agent, req.SourceMeta.ContextDate, field(meta, "lesson_type"), field(meta, "state_key"), field(meta, "common_category"), payload, stamp, stamp, v30SortTSDescKey(stamp))
-			if err != nil {
-				return err
-			}
-			return indexMemory(ctx, tx, ds, id, kind, title, body, nil, nil)
+			return (memoryWrite{
+				id: id, dataset: ds, kind: kind, key: key, title: title, content: body,
+				hash: hash, session: session, agent: agent, date: req.SourceMeta.ContextDate,
+				lessonType: field(meta, "lesson_type"), stateKey: field(meta, "state_key"),
+				category: field(meta, "common_category"), metadata: payload, stamp: stamp,
+			}).insert(ctx, tx)
 		}
 		purpose := "qa"
 		if kind == "trace" {
@@ -566,8 +563,7 @@ func (e *Engine) DeleteItem(ctx context.Context, scope engine.Scope, id string) 
 
 	return e.store.WriteTx(ctx, func(tx *sql.Tx) error {
 		if entry, ok := strings.CutPrefix(id, RawQADocPrefix); ok {
-			var row int64
-			err := tx.QueryRowContext(ctx, "SELECT row_id FROM messages WHERE dataset_id=? AND entry_id=? AND kind='capture_qa' AND archive_state='available' AND (?='' OR coalesce(nullif(json_extract(meta_json,'$.engine_user_id'),''),user_id)=?)", scope.DatasetID, entry, scope.UserID, scope.UserID).Scan(&row)
+			row, err := sqliteutil.Value[int64](ctx, tx, "SELECT row_id FROM messages WHERE dataset_id=? AND entry_id=? AND kind='capture_qa' AND archive_state='available' AND "+scopedMessageUserSQL, scope.DatasetID, entry, scope.UserID, scope.UserID)
 			if isMissing(err) {
 				return engine.ErrNotFound
 			}
@@ -577,17 +573,26 @@ func (e *Engine) DeleteItem(ctx context.Context, scope engine.Scope, id string) 
 			if err := (SearchIndexRepo{}).DeleteSourceTx(ctx, tx, scope.DatasetID, "qa", row); err != nil {
 				return err
 			}
-			_, err = tx.ExecContext(ctx, "UPDATE messages SET archive_state='deleted',payload_json='{}',meta_json=json_set(meta_json,'$.archive_title',''),updated_at=? WHERE row_id=?", nowText(), row)
-			return err
+			return sqliteutil.Exec(ctx, tx, "UPDATE messages SET archive_state='deleted',payload_json='{}',meta_json=json_set(meta_json,'$.archive_title',''),updated_at=? WHERE row_id=?", nowText(), row)
 		}
-		if _, err := getItemTx(ctx, tx, scope, id); err != nil {
+		if _, err := readItem(ctx, tx, scope, id); err != nil {
 			return err
 		}
 		if err := removeMemoryIndexes(ctx, tx, scope.DatasetID, id); err != nil {
 			return err
 		}
 		stamp := nowText()
-		_, err := tx.ExecContext(ctx, "UPDATE memories SET lifecycle_state='deleted',updated_at=?,sort_ts_desc_key=? WHERE dataset_id=? AND id=?", stamp, v30SortTSDescKey(stamp), scope.DatasetID, id)
-		return err
+		return sqliteutil.Exec(ctx, tx, "UPDATE memories SET lifecycle_state='deleted',updated_at=?,sort_ts_desc_key=? WHERE dataset_id=? AND id=?", stamp, v30SortTSDescKey(stamp), scope.DatasetID, id)
 	})
+}
+
+func requireAffectedRows(res sql.Result, err error, want int, mismatch error) error {
+	if err != nil {
+		return err
+	}
+	count, err := res.RowsAffected()
+	if err == nil && count != int64(want) {
+		return mismatch
+	}
+	return err
 }

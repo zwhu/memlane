@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+
+	"github.com/zwhu/memlane/core/engine/native/internal/sqliteutil"
 )
 
 func (e *Engine) SyncForgottenIndex(ctx context.Context, tx *sql.Tx, dataset, restored string, superseded []string) error {
@@ -52,22 +54,20 @@ func forgetMemoryIndexes(ctx context.Context, tx *sql.Tx, dataset string, ids []
 	if len(ids) == 0 {
 		return nil
 	}
-	for _, id := range ids {
-		_, err := tx.ExecContext(ctx, `UPDATE memories SET meta_json=json_set(meta_json,'$.forgotten_edges',
+	if err := sqliteutil.Exec(ctx, tx, `UPDATE memories AS memory SET meta_json=json_set(meta_json,'$.forgotten_edges',
  json((SELECT json_group_array(json_object('SourceID',e.src_id,'TargetID',e.dst_id,
  'Relation',e.rel,'Fact',e.fact_text,'SourceDate',e.source_date,
  'From',json_object('name',src.name,'entity_type',src.entity_type,'summary',src.summary,'aliases',json(src.aliases_json)),
  'To',json_object('name',dst.name,'entity_type',dst.entity_type,'summary',dst.summary,'aliases',json(dst.aliases_json))))
  FROM graph_edges e JOIN graph_entities src ON src.dataset_id=e.dataset_id AND src.id=e.src_id
- JOIN graph_entities dst ON dst.dataset_id=e.dataset_id AND dst.id=e.dst_id WHERE e.dataset_id=?
- AND e.superseded_by IS NULL AND EXISTS(SELECT 1 FROM json_each(e.sources_json) WHERE json_extract(value,'$.document_id')=?))))
- WHERE dataset_id=? AND id=?`, dataset, id, dataset, id)
-		if err != nil {
-			return err
-		}
-		if err := (SearchIndexRepo{}).deleteTx(ctx, tx, "dataset_id=? AND memory_id=?", dataset, id); err != nil {
-			return err
-		}
+ JOIN graph_entities dst ON dst.dataset_id=e.dataset_id AND dst.id=e.dst_id WHERE e.dataset_id=memory.dataset_id
+ AND e.superseded_by IS NULL AND EXISTS(SELECT 1 FROM json_each(e.sources_json)
+ WHERE json_extract(value,'$.document_id')=memory.id))))
+ WHERE dataset_id=? AND id IN (SELECT value FROM json_each(?))`, dataset, jsonList(ids)); err != nil {
+		return err
+	}
+	if err := (SearchIndexRepo{}).deleteTx(ctx, tx, "dataset_id=? AND memory_id IN (SELECT value FROM json_each(?))", dataset, jsonList(ids)); err != nil {
+		return err
 	}
 	return (GraphEdgeRepo{}).pruneDocumentsTx(ctx, tx, dataset, ids)
 }
@@ -84,16 +84,11 @@ func restoreForgottenEdge(ctx context.Context, tx *sql.Tx, edge forgottenEdge, d
 	if err != nil || edge.SourceID == edge.TargetID {
 		return err
 	}
-	if err := loadActiveEdge(ctx, tx, &edge.GraphEdgeRecord); err != nil {
-		return err
-	}
-	edge.Sources = append(edge.Sources, source)
-	return repo.UpsertEdgeSourcesTx(ctx, tx, edge.GraphEdgeRecord)
+	return repo.addSourceTx(ctx, tx, edge.GraphEdgeRecord, source)
 }
 
 func resolveForgottenEntity(ctx context.Context, tx *sql.Tx, repo GraphEdgeRepo, dataset, id string, snapshot entityOutput) (string, error) {
-	var found string
-	err := tx.QueryRowContext(ctx, "SELECT id FROM graph_entities WHERE dataset_id=? AND id=?", dataset, id).Scan(&found)
+	found, err := sqliteutil.Value[string](ctx, tx, "SELECT id FROM graph_entities WHERE dataset_id=? AND id=?", dataset, id)
 	if isMissing(err) {
 		return repo.upsertEntityTx(ctx, tx, dataset, snapshot)
 	}

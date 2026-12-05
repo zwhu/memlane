@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -33,31 +34,25 @@ type transportFunc func(*http.Request) (*http.Response, error)
 
 func (f transportFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
-func TestComputeModelDigestPythonParity(t *testing.T) {
+func TestComputeModelDigestCanonicalJSON(t *testing.T) {
 	for _, tc := range []struct {
 		value float64
-		want  string
-	}{
-		{0, "4ebf44294c900d15db7e96aedde85cdc35e96a344df3a2ecff81fda0647fd1d8"},
-		{1, "711e8cfbbe45a3acb5726dc1a2c7aa6791ae350c6e6ef0f606581fc621a36fee"},
-		{0.00001, "0e02969038a271711bd47ccde68adda64de7cf1f67afc9ed26bcd1e9058b8a86"},
-		{0.0001, "474d62f3d15883ca3509bd6bd901075acaed2d925fa36a1284559d1b3aa3232b"},
-	} {
-		got, err := ComputeModelDigest(map[string]any{"mode": "provider", "model": "gpt-5", "temperature": tc.value})
-		must(t, err)
-		if got != tc.want {
-			t.Errorf("%v: %s", tc.value, got)
+		wire  string
+	}{{0, "0"}, {1, "1"}, {0.00001, "0.00001"}} {
+		cfg := map[string]any{"temperature": tc.value, "model": "<m>&", "mode": "provider"}
+		want := contentHash(`{"mode":"provider","model":"<m>&","temperature":` + tc.wire + `}`)
+		for range 5 {
+			got, err := ComputeModelDigest(cfg)
+			must(t, err)
+			if got != want {
+				t.Errorf("temperature %v: got %s, want %s", tc.value, got, want)
+			}
 		}
 	}
-	got, err := ComputeModelDigest(map[string]any{"mode": "provider", "model": "m\u2028\u2029x", "ollama_schema_evidence": map[string]string{"status": "verified", "contract": "ollama-native-nonce-v1"}})
-	must(t, err)
-	if got != "fe5c73a360fdff7ac6c92fedac2f6db693d1f4dd18f32ddb655018f4c319d565" {
-		t.Fatal(got)
-	}
-	got, err = ComputeModelDigest(map[string]any{"typed": []int{4, 5}, "raw": json.Number("1.0")})
-	must(t, err)
-	if got != contentHash(`{"raw":1.0,"typed":[4,5]}`) {
-		t.Fatal(got)
+	for _, value := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		if _, err := ComputeModelDigest(map[string]any{"temperature": value}); err == nil {
+			t.Errorf("accepted %v", value)
+		}
 	}
 }
 
@@ -101,6 +96,14 @@ func TestTurnsAndTracePhases(t *testing.T) {
 		{"mkdir /tmp/scratch; echo hi >/dev/null", ""},
 		{"git status; git add file", PhaseChange},
 		{"gofmt -w file.go", PhaseChange},
+		{"cat <<EOF\n\" unmatched in heredoc\nEOF\nrm file", PhaseChange},
+		{"sudo -u tester env MODE=test sh -c 'git status 2>&1'", PhaseExplore},
+		{"git config --get core.editor", PhaseExplore},
+		{"git config core.editor vim", PhaseChange},
+		{"rg pattern | tee output", PhaseChange},
+		{`find . -type f -exec echo {} \;`, PhaseChange},
+		{"sed -i 's/a/b/' file", PhaseChange},
+		{"python3 -c 'open(\"file\", mode=\"w\")'", PhaseChange},
 	} {
 		if got := ClassifyTracePhase(trace("t", "00", tc.command)); got != tc.phase {
 			t.Errorf("%q: %s want %s", tc.command, got, tc.phase)

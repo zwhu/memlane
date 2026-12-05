@@ -1,11 +1,13 @@
 package native
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"fmt"
 
 	"github.com/zwhu/memlane/core/engine"
+	"github.com/zwhu/memlane/core/engine/native/internal/sqliteutil"
 )
 
 // SearchIndexRepo maintains the v30 external-content FTS index in the caller's transaction.
@@ -34,26 +36,16 @@ func indexText(ctx context.Context, tx *sql.Tx, source SearchIndexChunk, body st
 
 func (SearchIndexRepo) InsertTx(ctx context.Context, tx *sql.Tx, c SearchIndexChunk) (int64, error) {
 	prepareChunk(&c.ChunkRecord)
-	if c.State == "" {
-		c.State = "active"
-	}
-	var message any
-	if c.MessageRowID != 0 {
-		message = c.MessageRowID
-	}
-	result, err := tx.ExecContext(ctx, `INSERT INTO search_chunks
+	c.State = cmp.Or(c.State, "active")
+	id, err := sqliteutil.Value[int64](ctx, tx, `INSERT INTO search_chunks
 		(dataset_id,source_kind,memory_id,message_row_id,entity_id,edge_id,ordinal,lifecycle_state,content,content_hash,updated_at,`+searchIndexColumns+`)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, c.DatasetID, c.Kind, optionalID(c.DocumentID), message,
-		optionalID(c.EntityID), optionalID(c.EdgeID), c.ChunkIndex, c.State, c.Text, c.ContentHash, nowText(),
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING chunk_rowid`, c.DatasetID, c.Kind, optionalValue(c.DocumentID), optionalValue(c.MessageRowID),
+		optionalValue(c.EntityID), optionalValue(c.EdgeID), c.ChunkIndex, c.State, c.Text, c.ContentHash, nowText(),
 		c.ExactTokens, c.FTSTokens, c.Title, c.HeadingPath, c.PhraseExactTokens, c.PhraseFTSTokens, c.Synonyms)
 	if err != nil {
 		return 0, err
 	}
-	id, err := result.LastInsertId()
-	if err != nil {
-		return 0, err
-	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO search_fts(rowid,`+searchIndexColumns+`)
+	err = sqliteutil.Exec(ctx, tx, `INSERT INTO search_fts(rowid,`+searchIndexColumns+`)
 		SELECT chunk_rowid,`+searchIndexColumns+` FROM search_chunks WHERE chunk_rowid=?`, id)
 	return id, err
 }
@@ -78,27 +70,29 @@ func (r SearchIndexRepo) DeleteSourceTx(ctx context.Context, tx *sql.Tx, dataset
 
 // predicate is built exclusively from repository-owned SQL identifiers.
 func (SearchIndexRepo) deleteTx(ctx context.Context, tx *sql.Tx, predicate string, args ...any) error {
-	if _, err := tx.ExecContext(ctx, `INSERT INTO search_fts(search_fts,rowid,`+searchIndexColumns+`)
+	if err := sqliteutil.Exec(ctx, tx, `INSERT INTO search_fts(search_fts,rowid,`+searchIndexColumns+`)
 		SELECT 'delete',chunk_rowid,`+searchIndexColumns+` FROM search_chunks WHERE `+predicate, args...); err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, "DELETE FROM search_chunks WHERE "+predicate, args...)
-	return err
+	return sqliteutil.Exec(ctx, tx, "DELETE FROM search_chunks WHERE "+predicate, args...)
 }
 
 func indexGraphEdge(ctx context.Context, tx *sql.Tx, dataset string, edge GraphEdgeRecord) error {
-	index := SearchIndexRepo{}
-	if err := index.DeleteSourceTx(ctx, tx, dataset, "edge", edge.ID); err != nil {
-		return err
-	}
-	_, err := index.InsertTx(ctx, tx, SearchIndexChunk{
+	return replaceGraphIndex(ctx, tx, dataset, "edge", edge.ID, SearchIndexChunk{
 		EdgeID:      edge.ID,
 		ChunkRecord: ChunkRecord{DatasetID: dataset, Kind: "edge", Title: edge.Relation, Text: edge.Fact},
 	})
+}
+
+func replaceGraphIndex(ctx context.Context, tx *sql.Tx, dataset, kind, id string, chunk SearchIndexChunk) error {
+	index := SearchIndexRepo{}
+	if err := index.DeleteSourceTx(ctx, tx, dataset, kind, id); err != nil {
+		return err
+	}
+	_, err := index.InsertTx(ctx, tx, chunk)
 	return err
 }
 
 func (SearchIndexRepo) VerifyIntegrityTx(ctx context.Context, tx *sql.Tx) error {
-	_, err := tx.ExecContext(ctx, "INSERT INTO search_fts(search_fts, rank) VALUES('integrity-check', 1)")
-	return err
+	return sqliteutil.Exec(ctx, tx, "INSERT INTO search_fts(search_fts, rank) VALUES('integrity-check', 1)")
 }
