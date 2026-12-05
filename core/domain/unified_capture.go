@@ -104,7 +104,7 @@ func scanUnifiedInboxItem(row scanner) (p CaptureInboxItem, err error) {
 }
 
 func (s *Store) GetInboxItem(ctx context.Context, id string) (CaptureInboxItem, error) {
-	return scanUnifiedInboxItem(s.Reader().QueryRowContext(ctx, `SELECT `+unifiedInboxCols+` FROM messages WHERE task_id=?`, id))
+	return queryRow(ctx, s.Reader(), scanUnifiedInboxItem, `SELECT `+unifiedInboxCols+` FROM messages WHERE task_id=?`, id)
 }
 
 func (s *Store) ListInboxItems(ctx context.Context, project, status string, limit int) ([]CaptureInboxItem, error) {
@@ -117,13 +117,10 @@ func (s *Store) EnqueueInboxItem(ctx context.Context, item CaptureInboxItem) (Ca
 	if err := requireIDs(item.ProjectID, item.DatasetID, item.AgentID, item.SessionID, item.MessageID, item.Kind); err != nil || !json.Valid([]byte(item.PayloadJSON)) {
 		return CaptureInboxItem{}, ErrInvalidArgument
 	}
-	var out CaptureInboxItem
-	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
-		_, p, err := enqueueUnifiedInboxItem(ctx, tx, EnqueueCaptureInput{Inbox: item})
-		out = p
-		return err
+	return writeValue(ctx, s, func(tx *sql.Tx) (CaptureInboxItem, error) {
+		_, item, err := enqueueUnifiedInboxItem(ctx, tx, EnqueueCaptureInput{Inbox: item})
+		return item, err
 	})
-	return out, err
 }
 
 func enqueueUnifiedInboxItem(ctx context.Context, tx *sql.Tx, in EnqueueCaptureInput) (int64, CaptureInboxItem, error) {
@@ -163,7 +160,7 @@ func enqueueUnifiedInboxItem(ctx context.Context, tx *sql.Tx, in EnqueueCaptureI
 	if err := insertUnifiedMessage(ctx, tx, m, &rowID); err != nil {
 		return 0, CaptureInboxItem{}, insertError(err)
 	}
-	p, err := scanUnifiedInboxItem(tx.QueryRowContext(ctx, `SELECT `+unifiedInboxCols+` FROM messages WHERE row_id=?`, rowID))
+	p, err := queryRow(ctx, tx, scanUnifiedInboxItem, `SELECT `+unifiedInboxCols+` FROM messages WHERE row_id=?`, rowID)
 	return rowID, p, err
 }
 
@@ -196,7 +193,7 @@ func (s *Store) reserveAndEnqueueUnifiedCapture(ctx context.Context, in EnqueueC
 			if archive == "available" {
 				out.ArchiveID = strconv.FormatInt(rowID, 10)
 			}
-			out.InboxItem, err = scanUnifiedInboxItem(tx.QueryRowContext(ctx, `SELECT `+unifiedInboxCols+` FROM messages WHERE row_id=?`, rowID))
+			out.InboxItem, err = queryRow(ctx, tx, scanUnifiedInboxItem, `SELECT `+unifiedInboxCols+` FROM messages WHERE row_id=?`, rowID)
 			out.HasInboxItem = out.InboxItem.ID != ""
 			return err
 		}
@@ -211,9 +208,9 @@ func (s *Store) reserveAndEnqueueUnifiedCapture(ctx context.Context, in EnqueueC
 			return err
 		}
 		if claimInline && p.ID != "" && p.Status == "pending" {
-			p, err = scanUnifiedInboxItem(tx.QueryRowContext(ctx, `UPDATE messages SET capture_phase='claimed',
+			p, err = queryRow(ctx, tx, scanUnifiedInboxItem, `UPDATE messages SET capture_phase='claimed',
 				meta_json=json_set(meta_json,'$.capture_attempts',1) WHERE row_id=? AND capture_phase='pending'
-				RETURNING `+unifiedInboxCols, rowID))
+				RETURNING `+unifiedInboxCols, rowID)
 			if err != nil {
 				return err
 			}

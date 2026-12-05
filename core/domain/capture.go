@@ -111,3 +111,32 @@ func validateRememberContent(kind string, body json.RawMessage) (CaptureArchiveI
 	}
 	return archive, true
 }
+
+type SessionFlushQuantum struct {
+	MaxQAs     int
+	MaxEntries int
+	MaxBytes   int
+}
+
+type UnknownExtraction struct {
+	RowID                                                       int64
+	BatchID, AttemptID, ProjectID, DatasetID, SessionID, UserID string
+	EntryID, Kind, Target, Mode                                 string
+}
+
+const captureFilterRetention = 200
+
+type CaptureFilterEvent struct {
+	ID         string `json:"id"`
+	ProjectID  string `json:"project_id"`
+	AgentID    string `json:"agent_id"`
+	HostKind   string `json:"host_kind"`
+	SessionID  string `json:"session_id"`
+	ToolName   string `json:"tool_name"`
+	Rule       string `json:"rule"`
+	Category   string `json:"category"`
+	Source     string `json:"source"`
+	Reason     string `json:"reason"`
+	NextAction string `json:"next_action"`
+	OccurredAt string `json:"occurred_at"`
+}

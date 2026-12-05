@@ -42,7 +42,7 @@ func (s *UnifiedStore) GatewayExtractionForDelivery(ctx context.Context, rowID i
 }
 
 func (s *UnifiedStore) nextGatewayWork(ctx context.Context, deliveredRow int64) ([]UnifiedGatewayWork, error) {
-	return readGatewayRows(ctx, s.Reader(), `WITH eligible AS NOT MATERIALIZED (
+	return queryOptionalList(ctx, s.Reader(), `WITH eligible AS NOT MATERIALIZED (
 		SELECT m.*, (`+unifiedGatewayExtractable+`) AS ready_to_extract FROM messages m WHERE `+unifiedWorkKnown+`
 		AND (m.capture_phase='pending' OR m.extract_ready_at='' OR m.extract_ready_at<=?)
 		AND NOT EXISTS (SELECT 1 FROM messages u WHERE u.dataset_id=m.dataset_id AND u.session_id=m.session_id AND u.agent_id=m.agent_id AND u.user_id=m.user_id AND u.archive_state<>'deleted'
@@ -230,17 +230,16 @@ func (s *UnifiedStore) EnqueueGatewayCaptureWithPurpose(ctx context.Context, m U
 	return task, m.DeliveryPurpose, err
 }
 
-func (s *Store) CaptureArchiveID(ctx context.Context, task, agent string) (id string, err error) {
-	err = s.Reader().QueryRowContext(ctx, `SELECT cast(row_id AS TEXT) FROM messages
-		WHERE task_id=? AND agent_id=? AND archive_state='available'`, task, agent).Scan(&id)
-	return id, rowError(err)
+func (s *Store) CaptureArchiveID(ctx context.Context, task, agent string) (string, error) {
+	return queryRequiredScalar[string](ctx, s.Reader(), `SELECT cast(row_id AS TEXT) FROM messages
+		WHERE task_id=? AND agent_id=? AND archive_state='available'`, task, agent)
 }
 
 func (s *UnifiedStore) FailGatewayDelivery(ctx context.Context, w UnifiedGatewayWork, code string) error {
 	return s.WriteTx(ctx, func(tx *sql.Tx) error {
 		return affectedOne(tx.ExecContext(ctx, `UPDATE messages SET capture_phase='failed',extract_phase='failed_permanent',updated_at=? ,
- meta_json=json_set(meta_json,'$.extract_error_code',?,'$.extract_error_at',?)
- WHERE row_id=? AND capture_phase='pending'`, NowUTCMicro(), code, NowUTCMicro(), w.RowID))
+			meta_json=json_set(meta_json,'$.extract_error_code',?,'$.extract_error_at',?)
+			WHERE row_id=? AND capture_phase='pending'`, NowUTCMicro(), code, NowUTCMicro(), w.RowID))
 	})
 }
 
@@ -297,7 +296,7 @@ func (s *UnifiedStore) RecoverGatewayWork(ctx context.Context) error {
 		dataset string
 		id      int64
 	}
-	rows, err := readGatewayRows(ctx, s.Reader(), `SELECT dataset_id,row_id FROM messages
+	rows, err := queryOptionalList(ctx, s.Reader(), `SELECT dataset_id,row_id FROM messages
 		WHERE archive_state<>'deleted' AND NOT (`+unifiedWorkKnown+`)`, func(row scanner) (r attemptRow, err error) {
 		err = row.Scan(&r.dataset, &r.id)
 		return
@@ -368,29 +367,29 @@ func (s *UnifiedStore) ListProjects(ctx context.Context) ([]Project, error) {
 }
 
 func (s *UnifiedStore) ListUserProfiles(ctx context.Context) ([]UserProfile, error) {
-	return readGatewayRows(ctx, s.Reader(), `SELECT `+unifiedUserProfileColumns+` FROM ops_records
+	return queryOptionalList(ctx, s.Reader(), `SELECT `+unifiedUserProfileColumns+` FROM ops_records
 		WHERE kind='user_profile' ORDER BY json_extract(payload_json,'$.instance_id')`, scanUserProfile)
 }
 
-const unifiedUserProfileColumns = `coalesce(json_extract(payload_json,'$.instance_id'),''),
-	coalesce(json_extract(payload_json,'$.profile_kind'),''),
-	coalesce(json_extract(payload_json,'$.operation_id'),''),coalesce(json_extract(payload_json,'$.method'),''),
-	coalesce(json_extract(payload_json,'$.legacy_status'),status),scope_id,
+const userProfileData = `coalesce(json_extract(payload_json,'$.legacy_status'),status),scope_id,
 	coalesce(json_extract(payload_json,'$.document_dataset_id'),''),coalesce(json_extract(payload_json,'$.document_data_id'),''),
 	coalesce(json_extract(payload_json,'$.previous_dataset_id'),''),coalesce(json_extract(payload_json,'$.previous_data_id'),''),
 	coalesce(json_extract(payload_json,'$.content_hash'),''),coalesce(json_extract(payload_json,'$.started_epoch'),0),
 	coalesce(json_extract(payload_json,'$.updated_epoch'),0),coalesce(json_extract(payload_json,'$.progress'),'{}'),
 	coalesce(json_extract(payload_json,'$.extra'),'{}')`
 
+const unifiedUserProfileColumns = `coalesce(json_extract(payload_json,'$.instance_id'),''),
+	coalesce(json_extract(payload_json,'$.profile_kind'),''),
+	coalesce(json_extract(payload_json,'$.operation_id'),''),coalesce(json_extract(payload_json,'$.method'),''),
+	` + userProfileData
+
 func (s *UnifiedStore) GetUserProfile(ctx context.Context, id string) (UserProfile, error) {
-	return scanUserProfile(s.Reader().QueryRowContext(ctx, `SELECT `+unifiedUserProfileColumns+` FROM ops_records
-		WHERE kind='user_profile' AND ref_id='current:'||?`, id))
+	return queryRow(ctx, s.Reader(), scanUserProfile, `SELECT `+unifiedUserProfileColumns+` FROM ops_records
+		WHERE kind='user_profile' AND ref_id='current:'||?`, id)
 }
 
 func (s *UnifiedStore) DeleteUserProfile(ctx context.Context, id string) error {
-	return s.WriteTx(ctx, func(tx *sql.Tx) error {
-		return requireAffected(tx.ExecContext(ctx, `DELETE FROM ops_records WHERE kind='user_profile' AND ref_id='current:'||?`, id))
-	})
+	return s.writeRequired(ctx, `DELETE FROM ops_records WHERE kind='user_profile' AND ref_id='current:'||?`, id)
 }
 
 func (s *UnifiedStore) UpsertUserProfile(ctx context.Context, p UserProfile) error {
@@ -424,14 +423,10 @@ func (s *UnifiedStore) upsertProfileOperation(ctx context.Context, kind, ref str
 	})
 }
 
-func (s *UnifiedStore) GetUserProfileAttempt(ctx context.Context, id string) (p UserProfileAttempt, err error) {
-	err = s.Reader().QueryRowContext(ctx, `SELECT ref_id,`+unifiedUserProfileColumns+`,
-		coalesce(json_extract(payload_json,'$.error_code'),''),json_extract(payload_json,'$.exit_code'),
-		coalesce(json_extract(payload_json,'$.failure_reason'),'') FROM ops_records WHERE kind='profile_attempt' AND ref_id=?`, id).
-		Scan(&p.OperationID, &p.InstanceID, &p.Kind, new(string), &p.Method, &p.Status, &p.DatasetID, &p.Document.DatasetID,
-			&p.Document.DataID, &p.Previous.DatasetID, &p.Previous.DataID, &p.ContentHash, &p.StartedAt, &p.UpdatedAt, &p.ProgressJSON,
-			&p.ExtraJSON, &p.ErrorCode, &p.ExitCode, &p.FailureReason)
-	return p, rowError(err)
+func (s *UnifiedStore) GetUserProfileAttempt(ctx context.Context, id string) (UserProfileAttempt, error) {
+	return queryRow(ctx, s.Reader(), scanProfileAttempt, `SELECT ref_id,coalesce(json_extract(payload_json,'$.instance_id'),''),
+    `+profileAttemptColumns+`,coalesce(json_extract(payload_json,'$.error_code'),'')
+    FROM ops_records WHERE kind='profile_attempt' AND ref_id=?`, id)
 }
 
 func (s *UnifiedStore) MatchProjectByPath(ctx context.Context, path string) (Project, error) {
@@ -481,7 +476,7 @@ func (s *UnifiedStore) ListCaptureFilterEvents(ctx context.Context, project stri
 }
 
 func ReadCaptureFilterEvents(ctx context.Context, db sqlReader, project string, limit int) ([]CaptureFilterEvent, error) {
-	return readGatewayRows(ctx, db, `SELECT id,created_at,payload_json FROM ops_records WHERE kind='filter_event'
+	return queryOptionalList(ctx, db, `SELECT id,created_at,payload_json FROM ops_records WHERE kind='filter_event'
 		AND (?1='' OR json_extract(payload_json,'$.project_id')=?1) ORDER BY created_at DESC,id LIMIT ?2`, func(row scanner) (event CaptureFilterEvent, err error) {
 		var id, stamp, payload string
 		if err = row.Scan(&id, &stamp, &payload); err != nil {
@@ -522,19 +517,47 @@ func (s *UnifiedStore) GatewayTask(ctx context.Context, agent, task string) (out
 	return out, err
 }
 
+const profileAttemptColumns = `coalesce(json_extract(payload_json,'$.profile_kind'),''),coalesce(json_extract(payload_json,'$.method'),''),
+  ` + userProfileData + `,json_extract(payload_json,'$.exit_code'),
+  coalesce(json_extract(payload_json,'$.failure_reason'),'')`
+
+func scanProfileAttempt(row scanner) (p UserProfileAttempt, err error) {
+	err = row.Scan(&p.OperationID, &p.InstanceID, &p.Kind, &p.Method, &p.Status, &p.DatasetID,
+		&p.Document.DatasetID, &p.Document.DataID, &p.Previous.DatasetID, &p.Previous.DataID, &p.ContentHash,
+		&p.StartedAt, &p.UpdatedAt, &p.ProgressJSON, &p.ExtraJSON, &p.ExitCode, &p.FailureReason, &p.ErrorCode)
+	return p, rowError(err)
+}
+
 func (s *Store) ListUserProfileAttempts(ctx context.Context, instance string) ([]UserProfileAttempt, error) {
-	return queryList(ctx, s.Reader(), func(row scanner) (p UserProfileAttempt, err error) {
-		err = row.Scan(&p.OperationID, &p.InstanceID, &p.Kind, &p.Method, &p.Status, &p.DatasetID, &p.Document.DatasetID, &p.Document.DataID,
-			&p.Previous.DatasetID, &p.Previous.DataID, &p.ContentHash, &p.ErrorCode, &p.ExitCode, &p.FailureReason,
-			&p.StartedAt, &p.UpdatedAt, &p.ProgressJSON, &p.ExtraJSON)
-		return
-	}, `SELECT ref_id,subject_id,coalesce(json_extract(payload_json,'$.profile_kind'),''),coalesce(json_extract(payload_json,'$.method'),''),
-		coalesce(json_extract(payload_json,'$.legacy_status'),status),scope_id,
-		coalesce(json_extract(payload_json,'$.document_dataset_id'),''),coalesce(json_extract(payload_json,'$.document_data_id'),''),
-		coalesce(json_extract(payload_json,'$.previous_dataset_id'),''),coalesce(json_extract(payload_json,'$.previous_data_id'),''),
-		coalesce(json_extract(payload_json,'$.content_hash'),''),coalesce(json_extract(payload_json,'$.error_code'),error_code),
-		json_extract(payload_json,'$.exit_code'),coalesce(json_extract(payload_json,'$.failure_reason'),''),
-		coalesce(json_extract(payload_json,'$.started_epoch'),0),coalesce(json_extract(payload_json,'$.updated_epoch'),0),
-		coalesce(json_extract(payload_json,'$.progress'),'{}'),coalesce(json_extract(payload_json,'$.extra'),'{}')
-		FROM ops_records WHERE kind='profile_attempt' AND (?1='' OR subject_id=?1) ORDER BY ref_id`, instance)
+	return queryList(ctx, s.Reader(), scanProfileAttempt, `SELECT ref_id,subject_id,`+profileAttemptColumns+`,
+    coalesce(json_extract(payload_json,'$.error_code'),error_code)
+    FROM ops_records WHERE kind='profile_attempt' AND (?1='' OR subject_id=?1) ORDER BY ref_id`, instance)
+}
+
+type DocumentRef struct{ DatasetID, DataID string }
+
+type UserProfile struct {
+	InstanceID, Kind, OperationID, Method, Status, DatasetID string
+	Document, Previous                                       DocumentRef
+	ContentHash                                              string
+	StartedAt, UpdatedAt                                     float64
+	ProgressJSON, ExtraJSON                                  string
+}
+
+type UserProfileAttempt struct {
+	OperationID, InstanceID, Kind, Method, Status, DatasetID string
+	Document, Previous                                       DocumentRef
+	ContentHash, ErrorCode                                   string
+	ExitCode                                                 *int
+	FailureReason                                            string
+	StartedAt, UpdatedAt                                     float64
+	ProgressJSON, ExtraJSON                                  string
+}
+
+func scanUserProfile(row scanner) (UserProfile, error) {
+	var p UserProfile
+	err := row.Scan(&p.InstanceID, &p.Kind, &p.OperationID, &p.Method, &p.Status, &p.DatasetID, &p.Document.DatasetID,
+		&p.Document.DataID, &p.Previous.DatasetID, &p.Previous.DataID, &p.ContentHash, &p.StartedAt, &p.UpdatedAt, &p.ProgressJSON,
+		&p.ExtraJSON)
+	return p, rowError(err)
 }

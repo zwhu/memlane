@@ -22,10 +22,9 @@ func (s *Store) CaptureArchiveCleanupState(ctx context.Context, a CaptureArchive
 	return readUnifiedArchiveCleanupState(ctx, s.Reader(), a)
 }
 
-func readUnifiedArchiveCleanupState(ctx context.Context, db sqlReader, a CaptureArchiveScope) (state string, err error) {
-	err = db.QueryRowContext(ctx, `SELECT `+unifiedArchiveCleanupState+` FROM messages WHERE `+unifiedArchiveScope+
-		` AND archive_state='deleted' ORDER BY row_id LIMIT 1`, a.args()...).Scan(&state)
-	return state, rowError(err)
+func readUnifiedArchiveCleanupState(ctx context.Context, db sqlReader, a CaptureArchiveScope) (string, error) {
+	return queryRequiredScalar[string](ctx, db, `SELECT `+unifiedArchiveCleanupState+` FROM messages WHERE `+unifiedArchiveScope+
+		` AND archive_state='deleted' ORDER BY row_id LIMIT 1`, a.args()...)
 }
 
 func (s *Store) EraseCaptureArchive(ctx context.Context, a CaptureArchiveScope) (state string, err error) {
@@ -55,7 +54,7 @@ func (s *Store) EraseCaptureArchive(ctx context.Context, a CaptureArchiveScope) 
 				state = "needs_review"
 			}
 		}
-		datasets, err := readStringGatewayRows(ctx, tx, `SELECT DISTINCT dataset_id FROM messages WHERE `+unifiedArchiveScope+
+		datasets, err := queryStrings(ctx, tx, `SELECT DISTINCT dataset_id FROM messages WHERE `+unifiedArchiveScope+
 			` AND archive_state NOT IN ('','deleted')`, a.args()...)
 		if err != nil {
 			return err
@@ -80,14 +79,13 @@ func (s *Store) EraseCaptureArchive(ctx context.Context, a CaptureArchiveScope) 
 	return
 }
 
-func unifiedArchiveCleanupAmbiguous(ctx context.Context, db sqlReader, a CaptureArchiveScope) (ambiguous bool, err error) {
+func unifiedArchiveCleanupAmbiguous(ctx context.Context, db sqlReader, a CaptureArchiveScope) (bool, error) {
 	args := append([]any{a.SessionID}, a.args()...)
 	args = append(args, a.SessionID, CatalogIdentityKey(a.DatasetID), a.AgentID, a.UserID)
-	err = db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM messages WHERE session_id=? AND NOT (`+unifiedArchiveScope+`)
+	return queryScalar[bool](ctx, db, `SELECT EXISTS(SELECT 1 FROM messages WHERE session_id=? AND NOT (`+unifiedArchiveScope+`)
 		AND (entry_id<>'' OR capture_phase IN ('claimed','historical_unknown','saved') OR archive_state NOT IN ('','available','deleted')))
 		OR EXISTS(SELECT 1 FROM sessions WHERE session_id=? AND status<>'deleted'
-			AND (memlane_catalog_identity(dataset_id)<>? OR agent_id<>? OR user_id<>?))`, args...).Scan(&ambiguous)
-	return
+			AND (memlane_catalog_identity(dataset_id)<>? OR agent_id<>? OR user_id<>?))`, args...)
 }
 
 func (s *Store) SetCaptureArchiveCleanupOutcome(ctx context.Context, a CaptureArchiveScope, state string) error {
@@ -169,4 +167,62 @@ func (s *Store) QueueArchivedQA(ctx context.Context, project string, a CaptureAr
 		return 0, err
 	}
 	return queued, nil
+}
+
+type ArchivedSessionMessage struct{ ID, ArchiveID, Body, ManualState, AuxiliaryKind string }
+
+const unifiedArchiveRows = ` FROM messages m WHERE dataset_id=? AND session_id=? AND agent_id=? AND user_id=?
+	AND archive_state='available' AND EXISTS(SELECT 1 FROM projects p WHERE p.dataset_id=m.dataset_id AND p.kind='project' AND p.status='active')`
+
+const unifiedArchiveMessageID = `coalesce(nullif(json_extract(m.meta_json,'$.message_id'),''),nullif(m.entry_id,''),m.task_id,'')`
+
+const unifiedArchiveBody = `coalesce(json_extract(m.payload_json,'$.content'),m.payload_json)`
+
+func (s *UnifiedStore) ArchivedSessionUpper(ctx context.Context, scope CaptureArchiveScope) (upper int64, err error) {
+	return ArchivedSessionUpper(ctx, s.Reader(), scope)
+}
+
+func ArchivedSessionUpper(ctx context.Context, db sqlReader, scope CaptureArchiveScope) (upper int64, err error) {
+	err = db.QueryRowContext(ctx, `SELECT coalesce(max(row_id),0)`+unifiedArchiveRows,
+		scope.DatasetID, scope.SessionID, scope.AgentID, scope.UserID).Scan(&upper)
+	return
+}
+
+func (s *UnifiedStore) ArchivedSessionCounts(ctx context.Context, scope CaptureArchiveScope, upper int64) (messages, tools int, err error) {
+	return ArchivedSessionCounts(ctx, s.Reader(), scope, upper)
+}
+
+func ArchivedSessionCounts(ctx context.Context, db sqlReader, scope CaptureArchiveScope, upper int64) (messages, tools int, err error) {
+	err = db.QueryRowContext(ctx, `SELECT count(*) FILTER(WHERE kind='capture_qa'),count(*) FILTER(WHERE kind='capture_trace')`+
+		unifiedArchiveRows+` AND row_id<=?`, scope.DatasetID, scope.SessionID, scope.AgentID, scope.UserID, upper).Scan(&messages, &tools)
+	return
+}
+
+func (s *UnifiedStore) ReadArchivedSessionPage(ctx context.Context, scope CaptureArchiveScope, kind string, upper int64, limit, offset int) ([]ArchivedSessionMessage, error) {
+	return ReadArchivedSessionPage(ctx, s.Reader(), scope, kind, upper, limit, offset)
+}
+
+func ReadArchivedSessionPage(ctx context.Context, db sqlReader, scope CaptureArchiveScope, kind string, upper int64, limit, offset int) ([]ArchivedSessionMessage, error) {
+	return queryOptionalList(ctx, db, `SELECT `+unifiedArchiveMessageID+`,CAST(row_id AS TEXT),`+unifiedArchiveBody+`,
+		CASE WHEN kind<>'capture_qa' OR auxiliary_kind<>'' THEN '' WHEN coalesce(json_extract(meta_json,'$.manual_requested_at'),'')<>'' THEN 'queued'
+			WHEN delivery_purpose='archive_only' THEN 'available' ELSE '' END,auxiliary_kind`+unifiedArchiveRows+
+		` AND kind=? AND row_id<=? ORDER BY event_at,row_id LIMIT ? OFFSET ?`, scanUnifiedArchiveMessage,
+		scope.DatasetID, scope.SessionID, scope.AgentID, scope.UserID, kind, upper, limit, offset)
+}
+
+func scanUnifiedArchiveMessage(row scanner) (m ArchivedSessionMessage, err error) {
+	err = row.Scan(&m.ID, &m.ArchiveID, &m.Body, &m.ManualState, &m.AuxiliaryKind)
+	return
+}
+
+func (s *UnifiedStore) RecentArchivedQA(ctx context.Context, dataset, session, agent, user string) ([]ArchivedSessionMessage, error) {
+	return queryOptionalList(ctx, s.Reader(), `SELECT entry_id,CAST(row_id AS TEXT),`+unifiedArchiveBody+`,'',auxiliary_kind`+
+		unifiedArchiveRows+` AND kind='capture_qa' AND auxiliary_kind='' ORDER BY event_at DESC,row_id DESC LIMIT 6`,
+		scanUnifiedArchiveMessage, dataset, session, agent, user)
+}
+
+func (s *UnifiedStore) ArchivedSessionMessage(ctx context.Context, dataset, session, agent, user, kind, id string) (message, body string, err error) {
+	err = s.Reader().QueryRowContext(ctx, `SELECT `+unifiedArchiveMessageID+`,`+unifiedArchiveBody+` `+
+		unifiedArchiveRows+` AND kind=? AND row_id=?`, dataset, session, agent, user, kind, id).Scan(&message, &body)
+	return
 }

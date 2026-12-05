@@ -3,7 +3,6 @@ package domain
 import (
 	"context"
 	"database/sql"
-	"errors"
 )
 
 type ForgottenCursor struct {
@@ -32,20 +31,10 @@ func (s *UnifiedStore) ListForgottenMemories(ctx context.Context, datasetID stri
 		query += " AND (sort_ts_desc_key,id)>(?,?)"
 		args = append(args, cursor.SortKey, cursor.ID)
 	}
-	rows, err := s.Reader().QueryContext(ctx, query+" ORDER BY sort_ts_desc_key,id LIMIT ?", append(args, limit)...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := make([]ForgottenMemory, 0, limit)
-	for rows.Next() {
-		var item ForgottenMemory
-		if err := rows.Scan(&item.SortKey, &item.ID, &item.Title, &item.SupersededBy); err != nil {
-			return nil, err
-		}
-		out = append(out, item)
-	}
-	return out, rows.Err()
+	return queryList(ctx, s.Reader(), func(row scanner) (item ForgottenMemory, err error) {
+		err = row.Scan(&item.SortKey, &item.ID, &item.Title, &item.SupersededBy)
+		return
+	}, query+" ORDER BY sort_ts_desc_key,id LIMIT ?", append(args, limit)...)
 }
 
 // ForgottenIndexSync runs inside the coordinator transaction after lifecycle changes.
@@ -82,11 +71,7 @@ func (s *UnifiedStore) RestoreForgottenMemory(ctx context.Context, datasetID, me
 		return ErrInvalidArgument
 	}
 	return s.WriteTx(ctx, func(tx *sql.Tx) error {
-		var state string
-		err := tx.QueryRowContext(ctx, "SELECT lifecycle_state FROM memories WHERE dataset_id=? AND id=?", datasetID, memoryID).Scan(&state)
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrNotFound
-		}
+		state, err := queryRequiredScalar[string](ctx, tx, "SELECT lifecycle_state FROM memories WHERE dataset_id=? AND id=?", datasetID, memoryID)
 		if err != nil {
 			return err
 		}
@@ -94,26 +79,14 @@ func (s *UnifiedStore) RestoreForgottenMemory(ctx context.Context, datasetID, me
 			return ErrConflict
 		}
 
-		rows, err := tx.QueryContext(ctx, forgottenFamily+`SELECT f.id,coalesce(m.lifecycle_state,'')
- FROM family f LEFT JOIN memories m ON m.dataset_id=@ds AND m.id=f.id WHERE f.id<>@id ORDER BY f.id`,
+		type member struct{ id, state string }
+		family, err := queryList(ctx, tx, func(row scanner) (m member, err error) {
+			err = row.Scan(&m.id, &m.state)
+			return
+		}, forgottenFamily+`SELECT f.id,coalesce(m.lifecycle_state,'')
+	FROM family f LEFT JOIN memories m ON m.dataset_id=@ds AND m.id=f.id WHERE f.id<>@id ORDER BY f.id`,
 			sql.Named("ds", datasetID), sql.Named("id", memoryID))
 		if err != nil {
-			return err
-		}
-		type member struct{ id, state string }
-		var family []member
-		for rows.Next() {
-			var m member
-			if err := rows.Scan(&m.id, &m.state); err != nil {
-				rows.Close()
-				return err
-			}
-			family = append(family, m)
-		}
-		if err := rows.Close(); err != nil {
-			return err
-		}
-		if err := rows.Err(); err != nil {
 			return err
 		}
 

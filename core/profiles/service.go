@@ -43,9 +43,34 @@ var DefaultPrompt = func() string {
 	return string(raw)
 }()
 
-var automaticSources = []string{"codex", "claude_code", "traex", "antigravity", "pi"}
-var sources = append(slices.Clone(automaticSources), "cursor", "trae_ide", "opencode",
-	"manual:chatgpt", "manual:claude", "manual:gemini", "manual:grok", "manual:deepseek")
+type profileSource struct {
+	id, name  string
+	automatic bool
+}
+
+var sources = []profileSource{
+	{"codex", "Codex", true},
+	{"claude_code", "Claude Code", true},
+	{"traex", "TraeX", true},
+	{"antigravity", "Gemini App", true},
+	{"pi", "pi", true},
+	{"cursor", "Cursor", false},
+	{"trae_ide", "TRAE IDE", false},
+	{"opencode", "OpenCode", false},
+	{"manual:chatgpt", "ChatGPT", false},
+	{"manual:claude", "Claude", false},
+	{"manual:gemini", "Gemini", false},
+	{"manual:grok", "Grok", false},
+	{"manual:deepseek", "DeepSeek", false},
+}
+
+func findSource(id string) profileSource {
+	index := slices.IndexFunc(sources, func(source profileSource) bool { return source.id == id })
+	if index < 0 {
+		return profileSource{}
+	}
+	return sources[index]
+}
 
 func sourceID(source, method string) string {
 	source = strings.ToLower(strings.TrimSpace(source))
@@ -60,9 +85,6 @@ func sourceID(source, method string) string {
 	}
 	return source
 }
-
-func knownSource(source string) bool { return slices.Contains(sources, source) }
-func canGenerate(source string) bool { return slices.Contains(automaticSources, source) }
 
 func sourceKind(source string) string {
 	if strings.HasPrefix(source, "manual:") {
@@ -99,10 +121,10 @@ type Service struct {
 }
 
 type operation struct {
-	row             domain.UserProfile
-	cancel          context.CancelFunc
-	cancelRequested bool
-	done            chan struct{}
+	row    domain.UserProfile
+	ctx    context.Context
+	cancel context.CancelFunc
+	done   chan struct{}
 }
 
 func NewService(cfg Config) (*Service, error) {
@@ -122,7 +144,7 @@ func NewService(cfg Config) (*Service, error) {
 		return nil, err
 	}
 	for _, row := range rows {
-		if strings.TrimSpace(row.InstanceID) == "" || !inFlight(row.Status) {
+		if strings.TrimSpace(row.InstanceID) == "" || (row.Status != "saving" && !canCancel(row.Status)) {
 			continue
 		}
 		row.Status = "unknown"
@@ -133,10 +155,12 @@ func NewService(cfg Config) (*Service, error) {
 	return s, nil
 }
 
-var cancellableStates = []string{"queued", "waiting", "activity", "exited"}
-
-func inFlight(status string) bool {
-	return status == "saving" || slices.Contains(cancellableStates, status)
+func canCancel(status string) bool {
+	switch status {
+	case "queued", "waiting", "activity", "exited":
+		return true
+	}
+	return false
 }
 
 func timestamp() float64 { return float64(time.Now().UnixNano()) / float64(time.Second) }
@@ -187,7 +211,8 @@ func (s *Service) persist(ctx context.Context, row domain.UserProfile, failure e
 var operationPattern = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
 
 func (s *Service) begin(ctx context.Context, source, opID, method string) (*operation, bool, error) {
-	if !knownSource(source) {
+	entry := findSource(source)
+	if entry.id == "" {
 		return nil, false, domain.ErrNotFound
 	}
 	if opID == "" {
@@ -217,7 +242,7 @@ func (s *Service) begin(ctx context.Context, source, opID, method string) (*oper
 	if s.active[source] != nil {
 		return nil, false, domain.ErrConflict
 	}
-	if method == "agent" && !canGenerate(source) {
+	if method == "agent" && !entry.automatic {
 		return nil, false, ErrImportUnavailable
 	}
 	old, err := s.cfg.Store.GetUserProfile(ctx, source)
@@ -230,17 +255,21 @@ func (s *Service) begin(ctx context.Context, source, opID, method string) (*oper
 		}
 		return nil, true, replayError(method, old.Status, "")
 	}
-	previous := old.Document
-	if previous.DataID == "" {
-		previous = old.Previous
-	}
 	op := &operation{done: make(chan struct{}), row: domain.UserProfile{
 		InstanceID: source, Kind: sourceKind(source), OperationID: opID, Method: method, Status: "queued",
-		StartedAt: timestamp(), Document: old.Document, Previous: previous, ContentHash: old.ContentHash,
+		StartedAt: timestamp(), Document: old.Document, Previous: old.Document, ContentHash: old.ContentHash,
 	}}
+	if op.row.Previous.DataID == "" {
+		op.row.Previous = old.Previous
+	}
 	if err := s.persist(ctx, op.row, nil); err != nil {
 		return nil, false, err
 	}
+	base := ctx
+	if method == "agent" {
+		base = context.WithoutCancel(ctx)
+	}
+	op.ctx, op.cancel = context.WithCancel(base)
 	s.active[source] = op
 	return op, false, nil
 }
@@ -263,7 +292,7 @@ func (s *Service) Import(ctx context.Context, source, opID string) (string, bool
 		return opID, replay, err
 	}
 	id := op.row.OperationID
-	go s.run(context.WithoutCancel(ctx), op, "")
+	go s.run(op, "")
 	return id, false, nil
 }
 
@@ -276,24 +305,17 @@ func (s *Service) Manual(ctx context.Context, source, opID, body string) error {
 	if err != nil || replay {
 		return err
 	}
-	return s.run(ctx, op, body)
-}
-
-func (op *operation) requestCancel() {
-	op.cancelRequested = true
-	if op.cancel != nil {
-		op.cancel()
-	}
+	return s.run(op, body)
 }
 
 func (s *Service) Cancel(_ context.Context, source, opID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	op := s.active[sourceID(source, "agent")]
-	if op == nil || !slices.Contains(cancellableStates, op.row.Status) || (opID != "" && opID != op.row.OperationID) {
+	if op == nil || !canCancel(op.row.Status) || (opID != "" && opID != op.row.OperationID) {
 		return ErrCancelUnavailable
 	}
-	op.requestCancel()
+	op.cancel()
 	return nil
 }
 
@@ -302,8 +324,8 @@ func (s *Service) Close(ctx context.Context) error {
 	s.closed = true
 	var pending []chan struct{}
 	for _, op := range s.active {
-		if slices.Contains(cancellableStates, op.row.Status) {
-			op.requestCancel()
+		if canCancel(op.row.Status) {
+			op.cancel()
 		}
 		pending = append(pending, op.done)
 	}

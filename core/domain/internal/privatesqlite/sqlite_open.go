@@ -100,12 +100,14 @@ func pingSQLite(db *sql.DB) error {
 const sqliteDirFlags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC
 
 func normalizeDarwinRootPrefix(dir string) string {
-	if runtime.GOOS == "darwin" {
-		for _, prefix := range []string{"/tmp", "/var", "/etc"} {
-			if dir == prefix || strings.HasPrefix(dir, prefix+"/") {
-				if resolved, err := filepath.EvalSymlinks(prefix); err == nil && resolved == "/private"+prefix {
-					return "/private" + dir
-				}
+	if runtime.GOOS != "darwin" {
+		return dir
+	}
+
+	for _, prefix := range []string{"/tmp", "/var", "/etc"} {
+		if dir == prefix || strings.HasPrefix(dir, prefix+"/") {
+			if resolved, err := filepath.EvalSymlinks(prefix); err == nil && resolved == "/private"+prefix {
+				return "/private" + dir
 			}
 		}
 	}
@@ -152,7 +154,11 @@ func walkSQLiteDir(dir string, create bool) (int, unix.Stat_t, error) {
 		_ = unix.Close(curFD)
 		curFD = nextFD
 	}
-	return statSQLiteDir(curFD, nil)
+	var st unix.Stat_t
+	if err := unix.Fstat(curFD, &st); err != nil {
+		return -1, unix.Stat_t{}, errors.Join(err, unix.Close(curFD))
+	}
+	return curFD, st, nil
 }
 
 func OpenDirNoFollow(dir string) (int, unix.Stat_t, error) {
@@ -189,17 +195,6 @@ func CheckPath(path string) error {
 
 func EnsureDir(dir string) (int, unix.Stat_t, error) {
 	return walkSQLiteDir(dir, true)
-}
-
-func statSQLiteDir(fd int, err error) (int, unix.Stat_t, error) {
-	var st unix.Stat_t
-	if err != nil {
-		return -1, st, err
-	}
-	if err := unix.Fstat(fd, &st); err != nil {
-		return -1, unix.Stat_t{}, errors.Join(err, unix.Close(fd))
-	}
-	return fd, st, nil
 }
 
 func prepareSQLiteFiles(dirFD int, path string) (_ unix.Stat_t, err error) {

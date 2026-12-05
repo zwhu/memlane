@@ -38,43 +38,38 @@ func (s *Service) finish(op *operation) {
 	close(op.done)
 }
 
-var exportStates = map[string]string{"waiting": "running", "activity": "running", "exited": "exited"}
+var processStates = map[string]string{
+	"waiting":  "running",
+	"activity": "running",
+	"exited":   "exited",
+}
 
-func (s *Service) run(base context.Context, op *operation, body string) error {
-	source := op.row.InstanceID
+func (s *Service) run(op *operation, body string) error {
 	defer s.finish(op)
-	ctx, cancel := context.WithCancel(base)
-	defer cancel()
-	s.mu.Lock()
-	op.cancel = cancel
-	if op.cancelRequested {
-		cancel()
-	}
-	s.mu.Unlock()
-
-	persistCtx := context.WithoutCancel(base)
+	defer op.cancel()
+	ctx, stop := context.WithCancel(op.ctx)
+	defer stop()
+	persistCtx := context.WithoutCancel(ctx)
 	var progressErr error
 	var last Progress
 	report := func(p Progress) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		processState := exportStates[p.State]
-		if op.cancelRequested || progressErr != nil || op.row.Status == "exited" || processState == "" {
+		p.ProcessState = processStates[p.State]
+		if op.ctx.Err() != nil || progressErr != nil || op.row.Status == "exited" || p.ProcessState == "" {
 			return
 		}
-		p.ProcessState = processState
 		last = p
 		op.row.ProgressJSON = marshalJSON(p)
-		op.row.Status = p.State
-		progressErr = s.persist(persistCtx, op.row, nil)
+		progressErr = s.transition(persistCtx, op, p.State, nil)
 		if progressErr != nil {
-			cancel()
+			stop()
 		}
 	}
 
 	var err error
 	if op.row.Method == "agent" {
-		body, err = s.export(ctx, source, report)
+		body, err = s.export(ctx, op.row.InstanceID, report)
 		if err = cmp.Or(progressErr, err); err == nil {
 			last.State, last.ExitCode = "exited", new(0)
 			report(last)
@@ -86,7 +81,7 @@ func (s *Service) run(base context.Context, op *operation, body string) error {
 	}
 
 	s.mu.Lock()
-	if op.cancelRequested || base.Err() != nil {
+	if op.ctx.Err() != nil {
 		err = context.Canceled
 	}
 	status := "saving"

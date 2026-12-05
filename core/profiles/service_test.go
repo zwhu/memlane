@@ -324,7 +324,7 @@ func TestRestartAndSanitizedFailureTelemetry(t *testing.T) {
 	ctx := t.Context()
 	states := []string{"queued", "waiting", "activity", "exited", "saving"}
 	for i, status := range states {
-		id := sources[i]
+		id := sources[i].id
 		row := domain.UserProfile{InstanceID: id, Kind: id, OperationID: status, Status: status,
 			Document: domain.DocumentRef{DatasetID: "protected-id", DataID: "prior"}}
 		noError(t, store.UpsertUserProfile(ctx, row))
@@ -337,7 +337,7 @@ func TestRestartAndSanitizedFailureTelemetry(t *testing.T) {
 		return "", agentFailure(&code, []byte(stderr))
 	})})
 	for i, status := range states {
-		row := waitStatus(t, store, sources[i], "unknown")
+		row := waitStatus(t, store, sources[i].id, "unknown")
 		a, err := store.GetUserProfileAttempt(ctx, status)
 		failIf(t, err != nil || a.ErrorCode != "profile_interrupted" || a.Document != row.Document || row.Document.DataID != "prior", "recovery %+v %+v (%v)", row, a, err)
 	}

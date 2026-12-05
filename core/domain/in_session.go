@@ -16,15 +16,13 @@ func (s *UnifiedStore) CommitSessionMemory(ctx context.Context, project Project,
 		return "", "", false, ErrInvalidArgument
 	}
 	err = s.WriteTx(ctx, func(tx *sql.Tx) error {
-		principal := agent.PrincipalID
-		if principal == "" {
-			principal = agent.ID
+		principal := defaultText(agent.PrincipalID, agent.ID)
+		current, err := queryScalar[string](ctx, tx,
+			"SELECT coalesce(nullif(principal_id,''),id) FROM agents WHERE id=? AND archived=0 AND retired_at=''", agent.ID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrForbidden
 		}
-		var current string
-		if err := tx.QueryRowContext(ctx, "SELECT coalesce(nullif(principal_id,''),id) FROM agents WHERE id=? AND archived=0 AND retired_at=''", agent.ID).Scan(&current); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return ErrForbidden
-			}
+		if err != nil {
 			return err
 		}
 		if principal != current {
@@ -32,7 +30,7 @@ func (s *UnifiedStore) CommitSessionMemory(ctx context.Context, project Project,
 		}
 		ref := "in_session:" + key
 		var previousHash, previousPrincipal string
-		err := tx.QueryRowContext(ctx, `SELECT status,json_extract(payload_json,'$.document_id'),
+		err = tx.QueryRowContext(ctx, `SELECT status,json_extract(payload_json,'$.document_id'),
 			json_extract(payload_json,'$.hash'),json_extract(payload_json,'$.principal')
 			FROM ops_records WHERE kind='extract_attempt' AND scope_id=? AND subject_id=? AND ref_id=?`,
 			project.DatasetID, agent.ID, ref).Scan(&status, &document, &previousHash, &previousPrincipal)

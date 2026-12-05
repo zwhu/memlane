@@ -22,6 +22,24 @@ func Exec(ctx context.Context, db Execer, query string, args ...any) error {
 	return err
 }
 
+func QueryEach(ctx context.Context, db Reader, visit func(Scanner) error, query string, args ...any) error {
+	rows, err := db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	return visitRows(rows, visit)
+}
+
+func visitRows(rows *sql.Rows, visit func(Scanner) error) error {
+	for rows.Next() {
+		if err := visit(rows); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
+
 func QueryList[T any](ctx context.Context, db Reader, scan func(Scanner) (T, error), empty []T, query string, args ...any) ([]T, error) {
 	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -29,14 +47,16 @@ func QueryList[T any](ctx context.Context, db Reader, scan func(Scanner) (T, err
 	}
 	defer rows.Close()
 	items := empty
-	for rows.Next() {
-		item, err := scan(rows)
+	err = visitRows(rows, func(row Scanner) error {
+		item, err := scan(row)
 		if err != nil {
-			return nil, err
+			items = nil
+			return err
 		}
 		items = append(items, item)
-	}
-	return items, rows.Err()
+		return nil
+	})
+	return items, err
 }
 
 func Transact(ctx context.Context, db *sql.DB, options *sql.TxOptions, fn func(tx *sql.Tx) error) (err error) {

@@ -1,12 +1,13 @@
 package profiles
 
 import (
+	"cmp"
 	"context"
 	"crypto/md5"
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"unicode/utf8"
 
@@ -36,8 +37,8 @@ func (s *Service) save(ctx context.Context, row domain.UserProfile, body string)
 	meta := map[string]any{"memlane_kind": "user_profile", "profile_source": row.InstanceID, "profile_operation": row.OperationID,
 		"profile_method": row.Method, "generated_at": row.StartedAt}
 	marked := markerPrefix + marshalJSON(markerFields{row.InstanceID, row.OperationID}) + markerEnd + body
-	sha, md := sha256.Sum256([]byte(marked)), md5.Sum([]byte(marked))
-	digest, legacyDigest := hex.EncodeToString(sha[:]), hex.EncodeToString(md[:])
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(marked)))
+	legacyDigest := fmt.Sprintf("%x", md5.Sum([]byte(marked)))
 	matches := func(hash string) bool {
 		return hash == "" || strings.EqualFold(hash, digest) || strings.EqualFold(hash, legacyDigest)
 	}
@@ -60,19 +61,18 @@ func (s *Service) save(ctx context.Context, row domain.UserProfile, body string)
 }
 
 func stripMarker(body string) string {
-	if rest, ok := strings.CutPrefix(body, markerPrefix); ok {
-		metadata, markdown, found := strings.Cut(rest, markerEnd)
-		var marker markerFields
-		if found && json.Unmarshal([]byte(metadata), &marker) == nil && marker.Source != "" && marker.Operation != "" {
-			return markdown
-		}
+	rest, ok := strings.CutPrefix(body, markerPrefix)
+	metadata, markdown, found := strings.Cut(rest, markerEnd)
+	var marker markerFields
+	if ok && found && json.Unmarshal([]byte(metadata), &marker) == nil && marker.Source != "" && marker.Operation != "" {
+		return markdown
 	}
 	return body
 }
 
 func (s *Service) profile(ctx context.Context, source string) (domain.UserProfile, error) {
 	id := sourceID(source, "agent")
-	if !knownSource(id) {
+	if findSource(id).id == "" {
 		return domain.UserProfile{}, domain.ErrNotFound
 	}
 	row, err := s.cfg.Store.GetUserProfile(ctx, id)
@@ -84,11 +84,8 @@ func (s *Service) profile(ctx context.Context, source string) (domain.UserProfil
 
 func (s *Service) Get(ctx context.Context, source string) (domain.UserProfile, string, error) {
 	row, err := s.profile(ctx, source)
-	if err == nil && row.Document.DataID == "" {
-		err = domain.ErrNotFound
-	}
-	if err != nil {
-		return row, "", err
+	if err != nil || row.Document.DataID == "" {
+		return row, "", cmp.Or(err, domain.ErrNotFound)
 	}
 	scope := engine.Scope{DatasetID: row.Document.DatasetID}
 	item, err := s.cfg.Engine.GetItem(ctx, scope, row.Document.DataID)
@@ -106,19 +103,18 @@ func (s *Service) Delete(ctx context.Context, source string) error {
 	}
 	defer s.finish(op)
 	ctx = context.WithoutCancel(ctx)
-	row := op.row
-	if ref := row.Document; ref.DataID != "" {
+	if ref := op.row.Document; ref.DataID != "" {
 		err = s.cfg.Engine.DeleteItem(ctx, engine.Scope{DatasetID: ref.DatasetID}, ref.DataID)
 		if err != nil && !errors.Is(err, engine.ErrNotFound) {
 			return err
 		}
 	}
-	return s.cfg.Store.DeleteUserProfile(ctx, row.InstanceID)
+	return s.cfg.Store.DeleteUserProfile(ctx, op.row.InstanceID)
 }
 
 func (s *Service) beginDelete(ctx context.Context, source string) (*operation, error) {
 	id := sourceID(source, "agent")
-	if !knownSource(id) {
+	if findSource(id).id == "" {
 		return nil, domain.ErrNotFound
 	}
 	s.mu.Lock()
