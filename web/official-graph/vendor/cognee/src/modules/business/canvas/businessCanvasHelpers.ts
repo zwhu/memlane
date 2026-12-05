@@ -1,5 +1,5 @@
 import type { BrainState } from "../sceneTypes";
-import { createSourceEncoding, createTypeEncoding } from "../colorEncoding";
+import { createSourceEncoding } from "../colorEncoding";
 import type { Spotlight } from "./businessDraw";
 
 // Ports the hover handler's `!spotlight` check (customer_tutorial.html
@@ -76,7 +76,6 @@ export function hashSeed(key: string): number {
   return Math.abs(h % 1000) / 1000;
 }
 
-export const EMPTY_ANSWERED_IDS: Set<string> = new Set();
 export const EMPTY_PATH_IDS: Set<string> = new Set();
 export const EMPTY_PATH_EDGE_KEYS: Set<string> = new Set();
 
@@ -93,7 +92,7 @@ export const EMPTY_BRAIN_STATE: Pick<
   graphLinks: [],
   docLinks: [],
   byId: {},
-  encodings: { source: createSourceEncoding({}, () => false), type: createTypeEncoding({}, () => false) },
+  encodings: { source: createSourceEncoding({}, () => false) },
   sourceNames: [],
   anchors: {},
   entityAnchors: {},

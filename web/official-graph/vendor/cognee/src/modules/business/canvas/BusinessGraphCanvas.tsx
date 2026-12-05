@@ -14,8 +14,7 @@ const MemoCanvas = memo(BusinessCanvas);
 const BusinessGraphCanvas = forwardRef<BusinessCanvasHandle, Props>(function BusinessGraphCanvas(props, ref) {
   const [hover, setHover] = useState<{ hit: SceneHit; datasetId: Props["activeDatasetId"] } | null>(null);
   const [position, setPosition] = useState({ x: 0, y: 0, containerWidth: 0 });
-  const { brainState, viewState = null, activeDatasetId } = props;
-  const visibleBrain = viewState ?? brainState;
+  const { brainState, activeDatasetId } = props;
   const onHover = useCallback((hit: SceneHit) => {
     setHover((previous) => previous?.hit === hit && previous.datasetId === activeDatasetId
       ? previous : { hit, datasetId: activeDatasetId });
@@ -26,9 +25,7 @@ const BusinessGraphCanvas = forwardRef<BusinessCanvasHandle, Props>(function Bus
   }, []);
 
   const hovered = hover?.datasetId === activeDatasetId ? hover?.hit ?? null : null;
-  const filtered = visibleBrain !== brainState;
-  const hit = hovered?.kind === "entity" && !visibleBrain?.entityById[hovered.node.id]
-    ? null : filtered && hovered?.kind === "type" ? null : hovered;
+  const hit = hovered?.kind === "entity" && !brainState?.entityById[hovered.node.id] ? null : hovered;
   const entityId = hit?.kind === "entity" ? hit.node.id : null;
   // Counts are facts about the data, not the filtered view, so they match the
   // node panel's.

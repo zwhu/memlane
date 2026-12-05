@@ -1,4 +1,3 @@
-import { isTabularStructureLink } from "@/modules/business/structuredGraphStyle";
 import { mean } from "d3-array";
 import type { BusinessEntity, TypeNode, TypeLink, SemanticLink } from "../sceneTypes";
 import type { BusinessGraphNode } from "../types";
@@ -55,10 +54,6 @@ export interface DrawState {
   entityType: Record<string, string>;
   reducedMotion: boolean;
   importanceMax: number;
-  // Every entity id that has EVER answered a live search this session — a
-  // lasting "this has been useful" mark, distinct from spotlight's current
-  // 9s window (see businessEntityLayer's drawEntities).
-  answeredIds: Set<string>;
   // The shortest path between two shift-clicked entities (useShortestPath) —
   // empty sets when no path is active. edgeKeys use businessGraphFocus's
   // undirected edgeKey so a rendered link's (source,target) order never
@@ -254,7 +249,6 @@ function drawSemanticLinks(
     // endpoint used to still draw at full length, reading as a loose,
     // unconnected line to nothing.
     if (!visibleEntityIds.has(s.id) || !visibleEntityIds.has(t.id)) return;
-    const structural = isTabularStructureLink(s, t);
     const inSpot = spotIds ? spotIds.has(s.id) && spotIds.has(t.id) : false;
     const touchesSelected = state.selectedId !== null && (s.id === state.selectedId || t.id === state.selectedId);
     const inPath = state.pathEdgeKeys.has(edgeKey(l._sid, l._tid));
@@ -285,15 +279,7 @@ function drawSemanticLinks(
       ctx.strokeStyle = `rgba(126,140,166,${0.4 * dimmed})`;
       ctx.lineWidth = 1.1 / state.transform.k;
     }
-    if (structural) {
-      ctx.setLineDash([3 / state.transform.k, 4 / state.transform.k]);
-      if (!highlighted) {
-        ctx.globalAlpha *= 0.45;
-        ctx.lineWidth = 0.8 / state.transform.k;
-      }
-    }
     ctx.stroke();
-    ctx.setLineDash([]);
     // The relation name — invisible at the instance layer otherwise — only
     // for links a click or a path actually calls out, so it answers "how
     // are these two connected" instead of adding more label soup.
@@ -301,15 +287,7 @@ function drawSemanticLinks(
       const [lx, ly] = quadraticPoint(s.x, s.y, mx, my, t.x, t.y, 0.5);
       drawLinkRelationLabel(ctx, String(l.relation).replace(/_/g, " "), lx, ly, state.transform.k);
     }
-    // A single traveling glint per link — new in this port (no source
-    // equivalent), the same "data is flowing" language as the source-card
-    // filaments, just spread across the whole model instead of only the
-    // rail. Reuses the stroke's own just-set globalAlpha (density fade,
-    // selection/spotlight override, all already baked in) and only further
-    // dims it with a smooth sine pulse, so it never reads brighter than the
-    // line it rides on. Skipped above the same density threshold that
-    // fades the lines themselves — a hairball doesn't need more motion.
-    if (!structural && !state.reducedMotion && state.semanticLinks.length <= DENSE_LINK_THRESHOLD) {
+    if (!state.reducedMotion && state.semanticLinks.length <= DENSE_LINK_THRESHOLD) {
       const travelT = ((now / PARTICLE_TRAVEL_MS + hashSeed(l._sid + l._tid)) % 1 + 1) % 1;
       const [px, py] = quadraticPoint(s.x, s.y, mx, my, t.x, t.y, travelT);
       ctx.globalAlpha = ctx.globalAlpha * Math.sin(travelT * Math.PI);

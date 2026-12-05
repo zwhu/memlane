@@ -100,9 +100,4 @@ export interface BrainState {
   // for why: neither depends on x/y, only on the graph's own data.
   importanceCut: number;
   connectedIds: Set<string>;
-  // The highest-degree entity — a "single point of failure" callout, same
-  // idea as a graph-dashboard hub metric: whichever record the model relies
-  // on most, and how many distinct sources it bridges. null on a graph too
-  // small/sparse for the number to mean anything (degree < 2).
-  hub: { entityId: string; name: string; degree: number; sourceCount: number } | null;
 }
