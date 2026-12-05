@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -78,11 +79,15 @@ func TestTurnsAndTracePhases(t *testing.T) {
 		t.Fatalf("%+v", turns)
 	}
 	windows, deferred := PackBudgetWindows(turns, []string{"t1", "t2"}, 0)
-	if len(windows) != 1 || len(deferred) != 0 || !strings.Contains(windows[0].FormattedText, "User: q2") || strings.Contains(windows[0].FormattedText, "[entry_id=q2]") || !slices.Equal(windows[0].ClaimedEntryIDs, []string{"t1", "t2"}) {
+	if len(windows) != 1 || len(deferred) != 0 ||
+		!strings.Contains(windows[0].LeadInContext, "[Context for Turn 1 — read-only, do not cite]\nUser: q1\nAssistant: response\n") ||
+		!strings.Contains(windows[0].LeadInContext, "[Context for Turn 2 — read-only, do not cite]\nUser: q2\nAssistant: response\n") ||
+		!strings.Contains(windows[0].FormattedText, "[Turn 2]\n") || strings.Contains(windows[0].FormattedText, "User: q2") ||
+		strings.Contains(windows[0].FormattedText, "[entry_id=q2]") || !slices.Equal(windows[0].ClaimedEntryIDs, []string{"t1", "t2"}) {
 		t.Fatalf("%+v %v", windows, deferred)
 	}
 	windows, _ = PackBudgetWindows(BuildTurns([]RawEntryRow{first}), []string{"q1"}, 0)
-	if len(windows) != 1 || !strings.Contains(windows[0].FormattedText, "[entry_id=q1]") {
+	if len(windows) != 1 || !strings.Contains(windows[0].FormattedText, "[#1]") {
 		t.Fatal(windows)
 	}
 	for _, tc := range []struct {
@@ -127,6 +132,107 @@ func TestTurnsAndTracePhases(t *testing.T) {
 	}
 	if summary := SummarizeTraces(many[:1]); !strings.Contains(summary, "[entry_id=trace-0000]") || utf8.RuneCountInString(summary) > 460 {
 		t.Fatal(summary)
+	}
+}
+
+func TestPackBudgetWindowsExactFinalRepresentation(t *testing.T) {
+	turns := []Turn{
+		{Request: strings.Repeat("先", MaxLeadInRunes)},
+		{QAEntryID: "first", Request: strings.Repeat("问", MaxQAQuestionRunes), FinalAnswer: strings.Repeat("答", MaxQAAnswerRunes)},
+		{QAEntryID: "second", Request: strings.Repeat("问", MaxQAQuestionRunes), FinalAnswer: strings.Repeat("答", MaxQAAnswerRunes)},
+		{QAEntryID: "third", FinalAnswer: "答"},
+	}
+	ids := []string{"first", "second", "third"}
+	windows, _ := PackBudgetWindows(turns, ids, 0)
+	if len(windows) != 1 || utf8.RuneCountInString(windows[0].LeadInContext) != MaxLeadInRunes ||
+		len(windows[0].ReadOnlyQATexts) != 1 || !strings.Contains(windows[0].LeadInContext, "User: "+windows[0].ReadOnlyQATexts[0]) {
+		t.Fatal(len(windows))
+	}
+	spare := DefaultWindowMaxChars - utf8.RuneCountInString(windows[0].FormattedText+windows[0].LeadInContext)
+	turns[3].FinalAnswer += strings.Repeat("答", spare)
+	windows, _ = PackBudgetWindows(turns, ids, 0)
+	if len(windows) != 1 || utf8.RuneCountInString(windows[0].FormattedText+windows[0].LeadInContext) != DefaultWindowMaxChars {
+		t.Fatal("exact fit must stay in one window", len(windows))
+	}
+	turns[3].FinalAnswer += "答"
+	windows, _ = PackBudgetWindows(turns, ids, 0)
+	if len(windows) != 2 || !slices.Equal(windows[0].ClaimedEntryIDs, ids[:2]) ||
+		!slices.Equal(windows[1].ClaimedEntryIDs, ids[2:]) || !strings.HasPrefix(windows[1].FormattedText, "[Turn 1]\n") {
+		t.Fatal("one rune over must flush", len(windows))
+	}
+}
+
+func TestPackBudgetWindowsContinuationAndClaimedQuery(t *testing.T) {
+	turns := []Turn{
+		{Request: "older context"},
+		{QAEntryID: "qa", Request: "first question", FinalAnswer: "first answer", Feedback: "background feedback", ContextDate: "2026-12-03"},
+		{QAEntryID: "next", Request: "next question", FinalAnswer: "next answer", ContextDate: "2026-12-02"},
+	}
+	ids := []string{"qa", "qa"}
+	for i := range MaxEntriesPerWindow {
+		id := fmt.Sprintf("trace-%d", i)
+		ids = append(ids, id, id)
+		turns[1].Traces = append(turns[1].Traces, RawEntryRow{
+			ID: id, Kind: RawEntryKindTrace, Payload: map[string]any{"tool_name": "shell", "command": "go test ./..."},
+		})
+	}
+	ids = append(ids, "next")
+	windows, deferred := PackBudgetWindows(turns, ids, 0)
+	if len(windows) != 2 || len(windows[0].ClaimedEntryIDs) != MaxEntriesPerWindow || len(deferred) != 0 {
+		t.Fatal(len(windows), deferred)
+	}
+	if w := windows[0]; !strings.Contains(w.FormattedText, "[#1] [role=user] User: first question\n") ||
+		!strings.Contains(w.FormattedText, "[#1] [role=assistant] Assistant: first answer\n") ||
+		!strings.Contains(w.LeadInContext, "Feedback (read-only context): background feedback") ||
+		!slices.Equal(w.ReadOnlyQATexts, []string{"older context"}) {
+		t.Fatal(w)
+	}
+	w := windows[1]
+	if w.WindowIndex != 1 || !slices.Equal(w.ClaimedEntryIDs, []string{"trace-39", "next"}) ||
+		w.SessionDate != "2026-12-03" || !strings.HasPrefix(w.FormattedText, "[Turn 1 (continued)]\n[Phase: ") ||
+		!strings.Contains(w.FormattedText, "[Turn 2]\n[#2] [role=user] User: next question\n") ||
+		strings.Contains(w.FormattedText, "first question") ||
+		!strings.HasPrefix(w.LeadInContext, "[Context for Turn 1 — read-only, do not cite]\n") ||
+		!slices.Equal(w.ReadOnlyQATexts, []string{"first question", "first answer"}) ||
+		w.QueryText != "shell\ngo test ./...\nnext question\nnext answer" {
+		t.Fatal(w)
+	}
+	windows, _ = PackBudgetWindows([]Turn{{Traces: turns[1].Traces[:1]}}, []string{"trace-0"}, 0)
+	if w := windows[0]; w.LeadInContext != "" || len(w.ReadOnlyQATexts) != 0 ||
+		strings.Contains(w.FormattedText, "User:") || strings.Contains(w.FormattedText, "Assistant:") {
+		t.Fatal(w)
+	}
+}
+
+func TestPackBudgetWindowsLeadInClipping(t *testing.T) {
+	var turns []Turn
+	var ids []string
+	for i := range MaxEntriesPerWindow {
+		id := fmt.Sprintf("trace-%d", i)
+		ids = append(ids, id)
+		turns = append(turns, Turn{Request: "问", Traces: []RawEntryRow{{ID: id}}})
+	}
+	windows, _ := PackBudgetWindows(turns, ids, 0)
+	var claimed []string
+	for _, w := range windows {
+		claimed = append(claimed, w.ClaimedEntryIDs...)
+		if len(w.ReadOnlyQATexts) != len(w.ClaimedEntryIDs) || utf8.RuneCountInString(w.LeadInContext) > MaxLeadInRunes {
+			t.Fatal(w)
+		}
+	}
+	if !slices.Equal(claimed, ids) {
+		t.Fatal(claimed)
+	}
+
+	turn := Turn{Request: strings.Repeat("问", MaxLeadInRunes), Traces: []RawEntryRow{{ID: "trace"}}}
+	windows, _ = PackBudgetWindows([]Turn{turn}, []string{"trace"}, 0)
+	turn.Traces[0].ID += strings.Repeat("字", DefaultWindowMaxChars)
+	largeID, _ := PackBudgetWindows([]Turn{turn}, []string{turn.Traces[0].ID}, 0)
+	if len(largeID) != 1 || largeID[0].FormattedText != windows[0].FormattedText ||
+		largeID[0].LeadInContext != windows[0].LeadInContext ||
+		utf8.RuneCountInString(largeID[0].LeadInContext) != MaxLeadInRunes ||
+		len(largeID[0].ReadOnlyQATexts) != 1 {
+		t.Fatal("entry ID changed projection or clipping")
 	}
 }
 
@@ -289,8 +395,8 @@ func TestExtractFallbackClosureAndOutcomes(t *testing.T) {
 	id = qaCapture(t, e, "s", "")
 	reply, err := e.Extract(ctx, extractionRequest("semantic", id))
 	var schema *schemaError
-	if !errors.As(err, &schema) || schema.code != "lesson_source_invalid" || reply.OK ||
-		outcome(t, e, id) != "pending" || !slices.Equal(readSchemas(), []string{"CodingDistillAndGraph"}) {
+	if !errors.As(err, &schema) || schema.code != "evidence_rejected" || reply.OK ||
+		outcome(t, e, id) != "pending" || !slices.Equal(readSchemas(), []string{"CodingDistillAndGraph", "CodingDistillAndGraph"}) {
 		t.Fatal(reply, err, readSchemas())
 	}
 
@@ -339,17 +445,17 @@ func TestExtractFallbackClosureAndOutcomes(t *testing.T) {
 	resetSchemas()
 	req := extractionRequest("same-retry-id", id)
 	reply, err = e.Extract(ctx, req)
-	if !errors.As(err, &schema) || schema.code != "graph_endpoint_invalid" || reply.OK ||
-		outcome(t, e, id) != "pending" || !slices.Equal(readSchemas(), allSchemas) {
-		t.Fatal(reply, err, readSchemas())
+	must(t, err)
+	if !reply.OK || len(reply.TouchedDocIDs) != 1 || !slices.Equal(readSchemas(), allSchemas) {
+		t.Fatal(reply, readSchemas())
 	}
-	must(t, e.store.Reader().QueryRow("SELECT count(*) FROM documents WHERE kind='memory'").Scan(&count))
+	must(t, e.store.Reader().QueryRow("SELECT count(*) FROM edge_sources WHERE document_id=?", reply.TouchedDocIDs[0]).Scan(&count))
 	if count != 0 {
-		t.Fatalf("failed graph published %d memory documents", count)
+		t.Fatalf("invalid graph published %d edge sources", count)
 	}
 
 	fail = false
-	for _, attempt := range []string{"same-retry-id", "after-second-restart"} {
+	for _, attempt := range []string{"after-first-restart", "after-second-restart"} {
 		must(t, e.Close())
 		e = openRetryEngine()
 		if attempt != req.AttemptID {
@@ -370,7 +476,7 @@ func TestExtractOverflowAndTraceOnlyContext(t *testing.T) {
 	var calls int
 	e := openSlice2(t, Config{StorePath: t.TempDir(), Completer: completionFunc(func(_ context.Context, r CompletionRequest) (string, error) {
 		calls++
-		if !strings.Contains(r.Messages[1].Content, "User: How does Store use SQLite?") || !strings.Contains(r.Messages[1].Content, "[entry_id=") {
+		if !strings.Contains(r.Messages[1].Content, "User: How does Store use SQLite?") || !strings.Contains(r.Messages[1].Content, "[#1]") {
 			t.Error("expected QA context and tagged traces")
 		}
 		return emptyDistillation, nil
@@ -670,8 +776,8 @@ func TestConflictReviewAnchorAndRetry(t *testing.T) {
 		if calls == 2 && !strings.Contains(input, "inserted during review") {
 			t.Error("late edge skipped")
 		}
-		if calls == 2 && len(subjects) < 3 {
-			t.Errorf("expected retry plus new endpoints: %v", subjects)
+		if calls == 2 && len(subjects) != 2 {
+			t.Errorf("expected retried subject and eligible late endpoint: %v", subjects)
 		}
 		return fmt.Sprintf(`{"reviewed_entity_ids":%s,"supersessions":[]}`, jsonList(subjects)), nil
 	})}
@@ -681,6 +787,7 @@ func TestConflictReviewAnchorAndRetry(t *testing.T) {
 	foreign = addConflictEdge(t, e, "other", other, "Service", "Other", "other dataset")
 	first = addConflictEdge(t, e, "ds", doc, "Service", "Old", "previous")
 	second = addConflictEdge(t, e, "ds", doc, "Service", "Current", "replacement")
+	addConflictEdge(t, e, "ds", doc, "Current", "New", "existing dependency")
 	var start int
 	must(t, e.store.Reader().QueryRow("SELECT max(seq) FROM edges WHERE dataset_id='ds'").Scan(&start))
 	if err := e.ReviewDatasetConflicts(t.Context(), "ds"); err == nil {
@@ -843,15 +950,21 @@ func TestClaimedSessionWindowFailureIsAtomic(t *testing.T) {
 	var windowOrder []bool
 	failed := errors.New("second window failed")
 	e := openSlice2(t, Config{StorePath: t.TempDir(), Completer: completionFunc(func(_ context.Context, r CompletionRequest) (string, error) {
-		isFirst := strings.Contains(r.Messages[1].Content, "[entry_id="+first+"]")
+		isFirst := strings.Contains(r.Messages[1].Content, "first window marker")
 		windowOrder = append(windowOrder, isFirst)
 		if !isFirst {
 			return "", failed
 		}
 		return fmt.Sprintf(`{"lessons":[%s],%s}`, lessonJSON(first, "state", "key", "Store uses SQLite"), graphJSON(`"lesson_index":0,`)), nil
 	})})
-	first = qaCapture(t, e, "s1", "2026-12-01")
-	second := qaCapture(t, e, "s2", "2026-12-02")
+	first = capture(t, e, "ds", "", "s1", engine.IngestKindCaptureQA, map[string]any{
+		"qa_id": "qa", "question": "first window marker", "answer": "Store uses SQLite",
+		"time": "2026-12-01T00:00:00Z",
+	}).EntryID
+	second := capture(t, e, "ds", "", "s2", engine.IngestKindCaptureQA, map[string]any{
+		"qa_id": "qa", "question": "second window", "answer": "Second answer",
+		"time": "2026-12-02T00:00:00Z",
+	}).EntryID
 	const countArtifacts = `(SELECT count(*) FROM documents)+(SELECT count(*) FROM chunks)+
  (SELECT count(*) FROM edges)+(SELECT count(*) FROM extract_attempt_entries)`
 	var baseline int
@@ -892,8 +1005,8 @@ func TestConflictPartialReviewPersistsRetry(t *testing.T) {
 		return fmt.Sprintf(`{"reviewed_entity_ids":%s,"supersessions":[]}`, jsonList(reviewSubjects(r.Messages[1].Content))), nil
 	})})
 	doc := conflictDocument(t, e, "ds")
-	for i := range 6 {
-		addConflictEdge(t, e, "ds", doc, fmt.Sprint("from", i), fmt.Sprint("to", i), fmt.Sprint("fact", i))
+	for i := range 12 {
+		addConflictEdge(t, e, "ds", doc, fmt.Sprint("node", i), fmt.Sprint("node", (i+1)%12), fmt.Sprint("fact", i))
 	}
 	expectError(t, e.ReviewDatasetConflicts(t.Context(), "ds"), failure)
 	var dirty bool
@@ -937,6 +1050,7 @@ func TestConflictRecoveryOnOpenAndApply(t *testing.T) {
 			}
 			doc := conflictDocument(t, e, "ds")
 			addConflictEdge(t, e, "ds", doc, "Service", "Port", "first")
+			addConflictEdge(t, e, "ds", doc, "Service", "Dependency", "second incident fact")
 			due := time.Now().Add(250 * time.Millisecond)
 			execSQL(t, e, fmt.Sprintf("UPDATE datasets SET conflict_next_retry_at='%s' WHERE id='ds'", due.UTC().Format(timestampLayout)))
 			if restart {
@@ -1043,6 +1157,7 @@ func TestConflictReviewExponentialBackoffAndRetryCap(t *testing.T) {
 	e := openSlice2(t, cfg)
 	doc := conflictDocument(t, e, "ds")
 	addConflictEdge(t, e, "ds", doc, "Service", "Port", "first")
+	addConflictEdge(t, e, "ds", doc, "Service", "Dependency", "second incident fact")
 	for i, delay := range []time.Duration{time.Minute, 2 * time.Minute, 4 * time.Minute, 8 * time.Minute, 16 * time.Minute, 0} {
 		if i == 2 {
 			must(t, e.Close())
@@ -1113,6 +1228,7 @@ func TestRestartUnhydratedModelDefersConflictAndRejectsExtract(t *testing.T) {
 	entry := qaCapture(t, e, "restart-session", "2026-11-01")
 	doc := conflictDocument(t, e, "ds")
 	addConflictEdge(t, e, "ds", doc, "Service", "Port", "pending")
+	addConflictEdge(t, e, "ds", doc, "Service", "Dependency", "second incident fact")
 	must(t, e.Close())
 	e = openSlice2(t, cfg)
 
@@ -1756,5 +1872,303 @@ func TestTurnHeaderPreservesLongAuditAnswerAndHeadTailClips(t *testing.T) {
 			!strings.Contains(block.text, "\n...[truncated]...\n") {
 			t.Errorf("%s did not preserve both ends within its rune budget", block.name)
 		}
+	}
+}
+
+func TestConflictReviewTrivialSubjectsCommitWithoutModelCalls(t *testing.T) {
+	for _, failedSubject := range []string{"", "trivial", "deleted"} {
+		t.Run("previously-failed="+failedSubject, func(t *testing.T) {
+			e := openSlice2(t, Config{StorePath: t.TempDir(), Completer: completionFunc(func(_ context.Context, _ CompletionRequest) (string, error) {
+				t.Fatal("trivial subject sent to the model")
+				return "", nil
+			})})
+			doc := conflictDocument(t, e, "ds")
+			edge := addConflictEdge(t, e, "ds", doc, "Service", "Port", "single fact")
+			var expectedAnchor int
+			must(t, e.store.Reader().QueryRow("SELECT seq FROM edges WHERE id=?", edge).Scan(&expectedAnchor))
+			if failedSubject != "" {
+				subjectID := "deleted-entity"
+				if failedSubject == "trivial" {
+					must(t, e.store.Reader().QueryRow("SELECT id FROM entities WHERE dataset_id='ds' AND name='Service'").Scan(&subjectID))
+				}
+				execSQL(t, e, "UPDATE datasets SET conflict_failed_entity_ids_json=? WHERE id='ds'", jsonList([]string{subjectID}))
+			}
+			execSQL(t, e, `UPDATE datasets SET conflict_last_error='old failure',conflict_next_retry_at='exhausted' WHERE id='ds'`)
+			e.setConflictRetryCount("ds", 5)
+			req := engine.ExtractRequest{Scope: engine.Scope{DatasetID: "ds"}, Mode: engine.ExtractModeConflictReview, AttemptID: "trivial"}
+			out, err := e.Extract(t.Context(), req)
+			must(t, err)
+			var anchor, calls int
+			var dirty bool
+			var failed, lastError, retry, phase string
+			must(t, e.store.Reader().QueryRow(`SELECT conflict_last_reviewed_seq,conflict_dirty,conflict_failed_entity_ids_json,
+				conflict_last_error,conflict_next_retry_at FROM datasets WHERE id='ds'`).Scan(&anchor, &dirty, &failed, &lastError, &retry))
+			must(t, e.store.Reader().QueryRow("SELECT phase,llm_calls FROM extract_attempts WHERE attempt_id=?", req.AttemptID).Scan(&phase, &calls))
+			if !out.OK || out.ModelCalls != 0 || calls != 0 || phase != "committed" || anchor != expectedAnchor || dirty ||
+				failed != "[]" || lastError != "" || retry != "" || e.conflictRetryCount("ds") != 0 {
+				t.Fatal(out, calls, phase, anchor, dirty, failed, lastError, retry, e.conflictRetryCount("ds"))
+			}
+		})
+	}
+}
+
+func TestConflictReviewOnlySendsEligibleSubjectsAndKeepsLateArrival(t *testing.T) {
+	var e *Engine
+	var doc engine.IngestResult
+	var inputs []string
+	e = openSlice2(t, Config{StorePath: t.TempDir(), Completer: completionFunc(func(_ context.Context, req CompletionRequest) (string, error) {
+		input := req.Messages[1].Content
+		inputs = append(inputs, input)
+		if len(inputs) == 1 {
+			addConflictEdge(t, e, "ds", doc, "Service", "LateEndpoint", "late fact")
+		}
+		return fmt.Sprintf(`{"reviewed_entity_ids":%s,"supersessions":[]}`, jsonList(reviewSubjects(input))), nil
+	})})
+	doc = conflictDocument(t, e, "ds")
+	addConflictEdge(t, e, "ds", doc, "Service", "Old", "old fact")
+	addConflictEdge(t, e, "ds", doc, "Service", "Current", "current fact")
+	addConflictEdge(t, e, "ds", doc, "TrivialSource", "TrivialTarget", "isolated fact")
+	var serviceID string
+	var start int
+	must(t, e.store.Reader().QueryRow("SELECT id FROM entities WHERE name='Service'").Scan(&serviceID))
+	must(t, e.store.Reader().QueryRow("SELECT max(seq) FROM edges").Scan(&start))
+	must(t, e.ReviewDatasetConflicts(t.Context(), "ds"))
+	if len(inputs) != 1 || !slices.Equal(reviewSubjects(inputs[0]), []string{serviceID}) ||
+		strings.Contains(inputs[0], "isolated fact") || strings.Contains(inputs[0], "late fact") {
+		t.Fatal(inputs)
+	}
+
+	var dirty bool
+	var anchor int
+	var failed string
+	must(t, e.store.Reader().QueryRow(`SELECT conflict_dirty,conflict_last_reviewed_seq,conflict_failed_entity_ids_json
+		FROM datasets WHERE id='ds'`).Scan(&dirty, &anchor, &failed))
+	if !dirty || anchor != start || failed != "[]" {
+		t.Fatal(dirty, anchor, failed)
+	}
+	must(t, e.ReviewDatasetConflicts(t.Context(), "ds"))
+	if len(inputs) != 2 || !strings.Contains(inputs[1], "late fact") {
+		t.Fatal(inputs)
+	}
+	must(t, e.store.Reader().QueryRow("SELECT conflict_dirty FROM datasets WHERE id='ds'").Scan(&dirty))
+	if dirty {
+		t.Fatal("late arrival remained dirty after review")
+	}
+}
+
+func TestConflictReviewMissingSubjectFromOneWindowRemainsFailed(t *testing.T) {
+	calls := 0
+	var serviceID string
+	e := openSlice2(t, Config{StorePath: t.TempDir(), Completer: completionFunc(func(_ context.Context, req CompletionRequest) (string, error) {
+		calls++
+		subjects := reviewSubjects(req.Messages[1].Content)
+		if !slices.Equal(subjects, []string{serviceID}) {
+			t.Fatal(subjects)
+		}
+		if calls == 2 {
+			subjects = []string{}
+		}
+		return fmt.Sprintf(`{"reviewed_entity_ids":%s,"supersessions":[]}`, jsonList(subjects)), nil
+	})})
+	doc := conflictDocument(t, e, "ds")
+	for i := range maxReviewEdges + 1 {
+		addConflictEdge(t, e, "ds", doc, "Service", fmt.Sprint("endpoint-", i), fmt.Sprint("fact-", i))
+	}
+	must(t, e.store.Reader().QueryRow("SELECT id FROM entities WHERE name='Service'").Scan(&serviceID))
+	err := e.ReviewDatasetConflicts(t.Context(), "ds")
+	if err == nil || err.Error() != "conflict_review_incomplete" {
+		t.Fatal(err)
+	}
+	var failed string
+	must(t, e.store.Reader().QueryRow("SELECT conflict_failed_entity_ids_json FROM datasets WHERE id='ds'").Scan(&failed))
+	if calls != 3 || failed != jsonList([]string{serviceID}) {
+		t.Fatal(calls, failed)
+	}
+}
+
+func TestConflictReviewAutomaticGatePreservesRetryState(t *testing.T) {
+	for _, retry := range []string{conflictRetryExhausted, time.Now().Add(time.Hour).UTC().Format(timestampLayout)} {
+		t.Run(retry, func(t *testing.T) {
+			calls := 0
+			e := openSlice2(t, Config{StorePath: t.TempDir(), Completer: completionFunc(func(_ context.Context, req CompletionRequest) (string, error) {
+				calls++
+				return fmt.Sprintf(`{"reviewed_entity_ids":%s,"supersessions":[]}`, jsonList(reviewSubjects(req.Messages[1].Content))), nil
+			})})
+			doc := conflictDocument(t, e, "ds")
+			addConflictEdge(t, e, "ds", doc, "Service", "Old", "old fact")
+			addConflictEdge(t, e, "ds", doc, "Service", "Current", "current fact")
+			var serviceID string
+			must(t, e.store.Reader().QueryRow("SELECT id FROM entities WHERE name='Service'").Scan(&serviceID))
+			lastError := "conflict_review_incomplete"
+			if retry == conflictRetryExhausted {
+				lastError = conflictExhaustedPrefix + lastError
+			}
+			execSQL(t, e, `UPDATE datasets SET conflict_failed_entity_ids_json=?,conflict_last_error=?,conflict_next_retry_at=? WHERE id='ds'`,
+				jsonList([]string{serviceID}), lastError, retry)
+			e.setConflictRetryCount("ds", 5)
+			type datasetReviewState struct {
+				dirty                       bool
+				anchor                      int
+				failed, err, retry, updated string
+			}
+			readState := func() (state datasetReviewState) {
+				t.Helper()
+				must(t, e.store.Reader().QueryRow(`SELECT conflict_dirty,conflict_last_reviewed_seq,
+					conflict_failed_entity_ids_json,conflict_last_error,conflict_next_retry_at,conflict_updated_at
+					FROM datasets WHERE id='ds'`).Scan(&state.dirty, &state.anchor, &state.failed, &state.err, &state.retry, &state.updated))
+				return state
+			}
+			before := readState()
+			must(t, e.reviewDatasetConflicts(t.Context(), "ds", true))
+			req := engine.ExtractRequest{Scope: engine.Scope{DatasetID: "ds"}, Mode: engine.ExtractModeConflictReview,
+				AttemptID: "automatic", AutomaticConflictReview: true}
+			out, err := e.Extract(t.Context(), req)
+			must(t, err)
+			var phase string
+			var recordedCalls int
+			must(t, e.store.Reader().QueryRow("SELECT phase,llm_calls FROM extract_attempts WHERE attempt_id=?", req.AttemptID).Scan(&phase, &recordedCalls))
+			if after := readState(); !out.OK || out.ModelCalls != 0 || calls != 0 || after != before ||
+				phase != "committed" || recordedCalls != 0 || e.conflictRetryCount("ds") != 5 {
+				t.Fatal(out, calls, before, after, phase, recordedCalls)
+			}
+
+			req.AutomaticConflictReview, req.AttemptID = false, "manual"
+			out, err = e.Extract(t.Context(), req)
+			must(t, err)
+			if after := readState(); !out.OK || calls != 1 || out.ModelCalls != 1 || after.dirty ||
+				after.failed != "[]" || after.err != "" || after.retry != "" || e.conflictRetryCount("ds") != 0 {
+				t.Fatal(out, calls, after)
+			}
+		})
+	}
+}
+
+func TestConflictReviewGroundingAndConflictingSuccessors(t *testing.T) {
+	e := openTest(t, nil)
+	doc := conflictDocument(t, e, "ds")
+	old := addConflictEdge(t, e, "ds", doc, "Service", "Old", "old fact")
+	left := addConflictEdge(t, e, "ds", doc, "Service", "Left", "left successor")
+	right := addConflictEdge(t, e, "ds", doc, "Service", "Right", "right successor")
+	other := addConflictEdge(t, e, "ds", doc, "Other", "Endpoint", "other fact")
+	batch := []conflictSubject{
+		{id: "service", facts: []conflictFact{{id: old}, {id: left}, {id: right}}},
+		{id: "other", facts: []conflictFact{{id: other}}},
+	}
+	p := edgeSupersession{Old: old, New: left, Evidence: "dated handover", Confidence: .6}
+	q := edgeSupersession{Old: old, New: right, Evidence: "alternative handover", Confidence: 1}
+	response := normalizeConflictReview(conflictReview{
+		Reviewed: []string{" e: service ", "service", " e: ", "e:other", "other"},
+		Supersessions: []edgeSupersession{
+			{Old: old, New: left, Evidence: "   ", Confidence: .9},
+			{Old: old, New: left, Evidence: "too high", Confidence: 1.01},
+			{Old: old, New: left, Evidence: "too low", Confidence: .59},
+			{Old: old, New: left, Evidence: "non-finite", Confidence: math.NaN()},
+			{Old: old, New: left, Evidence: "non-finite", Confidence: math.Inf(1)},
+			{Old: old, New: other, Evidence: "cross subject", Confidence: .9},
+			{Old: old, New: old, Evidence: "same edge", Confidence: .9},
+			{Old: "", New: left, Evidence: "missing edge", Confidence: .9},
+			{Old: "e:" + old, New: "e:" + left, Evidence: p.Evidence, Confidence: p.Confidence},
+			p, q,
+		},
+	})
+	if !slices.Equal(response.Reviewed, []string{"service", "other"}) {
+		t.Fatal(response.Reviewed)
+	}
+	grounded := groundedSupersessions(batch, response)
+	if !slices.Equal(grounded, []edgeSupersession{p, q}) {
+		t.Fatal(grounded)
+	}
+	if unreviewed := groundedSupersessions(batch, conflictReview{Reviewed: []string{"other"}, Supersessions: []edgeSupersession{p}}); len(unreviewed) != 0 {
+		t.Fatal(unreviewed)
+	}
+	write(t, e, func(tx *sql.Tx) error {
+		return applySupersessions(t.Context(), tx, "ds", grounded)
+	})
+	var successor sql.NullString
+	must(t, e.store.Reader().QueryRow("SELECT superseded_by FROM edges WHERE id=?", old).Scan(&successor))
+	if successor.Valid {
+		t.Fatal("applied a competing successor", successor)
+	}
+	write(t, e, func(tx *sql.Tx) error {
+		return applySupersessions(t.Context(), tx, "ds", []edgeSupersession{
+			{Old: old, New: left, Confidence: math.NaN()},
+			{Old: old, New: right, Confidence: 2},
+			{Old: old, New: right, Confidence: .59},
+		})
+	})
+	must(t, e.store.Reader().QueryRow("SELECT superseded_by FROM edges WHERE id=?", old).Scan(&successor))
+	if successor.Valid {
+		t.Fatal("applied a proposal with invalid confidence", successor)
+	}
+}
+
+func TestHTTPCompleterBridgeHeaderTimeoutSelection(t *testing.T) {
+	h := NewHTTPCompleter()
+	if h.Client != defaultCompletionClient {
+		t.Fatal("constructor should use the default client")
+	}
+	transport := func(bridge bool) *http.Transport {
+		return h.completionClient(bridge).Transport.(*http.Transport)
+	}
+	if got := transport(true).ResponseHeaderTimeout; got != 6*time.Minute {
+		t.Fatal(got)
+	}
+	if got := transport(false).ResponseHeaderTimeout; got != 90*time.Second {
+		t.Fatal(got)
+	}
+	var override = 12 * time.Second
+	e := openSlice2(t, Config{StorePath: t.TempDir(), BridgeResponseHeaderTimeout: override})
+	h = e.httpCompleter
+	if transport(true).ResponseHeaderTimeout != override || transport(false).ResponseHeaderTimeout != 90*time.Second ||
+		defaultBridgeCompletionClient.Transport.(*http.Transport).ResponseHeaderTimeout != 6*time.Minute {
+		t.Fatal("default client override leaked across modes")
+	}
+	custom := &http.Transport{ResponseHeaderTimeout: time.Second}
+	h.Client = &http.Client{Transport: custom}
+	if got := transport(true); got == custom || got.ResponseHeaderTimeout != override ||
+		transport(false) != custom || custom.ResponseHeaderTimeout != time.Second {
+		t.Fatal("custom transport was not cloned exclusively for bridge requests")
+	}
+	opaque := transportFunc(func(*http.Request) (*http.Response, error) { return nil, errors.New("unexpected request") })
+	h.Client.Transport = &opaque
+	if h.completionClient(true).Transport != &opaque {
+		t.Fatal("custom round tripper was replaced")
+	}
+}
+
+func TestHTTPCompleterSanitizesBridgeErrorDetails(t *testing.T) {
+	const validID = "abcdef0123456789abcdef0123456789"
+	for _, tc := range []struct {
+		code, requestID, message string
+	}{
+		{"antigravity_structured_output_missing", validID, "bridge_request_id=" + validID},
+		{"codex_process_cleanup_unknown", strings.ToUpper(validID), ""},
+		{"bridge_busy", validID, ""},
+		{"private_internal_error", validID, ""},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			h := HTTPCompleter{Client: &http.Client{Transport: transportFunc(func(*http.Request) (*http.Response, error) {
+				res := &http.Response{
+					StatusCode: http.StatusBadGateway,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(fmt.Sprintf(`{"error":{"code":%q,"message":"private message"}}`, tc.code))),
+				}
+				res.Header.Set("X-Memlane-Bridge-Request-Id", tc.requestID)
+				return res, nil
+			})}}
+			_, err := h.Complete(t.Context(), CompletionRequest{
+				GenerationConfig: map[string]any{"mode": "agent_bridge", "endpoint": "http://127.0.0.1", "model": "local", "api_key": "local"},
+			})
+			if tc.code == "private_internal_error" {
+				if err == nil || err.Error() != "completion HTTP status 502" {
+					t.Fatal(err)
+				}
+				return
+			}
+			var actual *engine.EngineError
+			if !errors.As(err, &actual) || actual.Code != tc.code || actual.StatusCode != http.StatusBadGateway || actual.Message != tc.message {
+				t.Fatal(err)
+			}
+		})
 	}
 }

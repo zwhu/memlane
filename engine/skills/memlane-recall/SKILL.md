@@ -1,48 +1,30 @@
 ---
 name: memlane-recall
-description: Proactively search Memlane project and common memories (fast query) and verify exact original conversations or file-read history (slow query) when answering questions about prior decisions, conventions, pitfalls, or component relationships.
+description: Find Memlane memories, related entities and original evidence when an agent needs project history, prior decisions, conventions or archived conversations.
 managed-by: memlane
-version: 1
+version: 3
 ---
 
-# Memlane 主动检索与出处核对指南
+# Memlane 主动检索与出处核对
 
-## 1. 宿主工具名映射
+普通 Hook 自动带入少量当前有效的结论。用户问「当时怎么说」「依据是什么」，或现有上下文不足时，Agent 可以主动慢查，即使 Hook 没有命中。已知出处可以直接读原文。下文使用标准 MCP 工具名，Pi 对应使用 `cognee_recall` 和 `memlane_read_archive`。
 
-- **标准 MCP 宿主（Codex / Antigravity / TRAE CLI / TRAE CN）**：
-  - 快查：`recall`
-  - 原文与上下文慢查：`read_archive`
-  - 文件读取双向追查：`query_file_reads`
-- **Pi 扩展宿主（保留既有前缀兼容）**：
-  - 快查：`cognee_recall`
-  - 原文与上下文慢查：`memlane_read_archive`
-  - 文件读取双向追查：`memlane_query_file_reads`
+## 三类资料
 
-## 2. 快查 vs 慢查分工
-
-- **快查（`recall` / `cognee_recall`）**：查 `memory.sqlite3` 中已提炼的项目记忆、通用约定与词法知识图谱，返回简洁结论以及 `document_id`、`session_id`、`source_entry_ids` 等轻量出处锚点。
-- **慢查（`read_archive` + `query_file_reads`）**：直接查 `memlane.sqlite3` 原始会话归档（含未进入长期记忆的 `archive_only` 会话）与文件路径读取索引，用于核对精确原话、完整命令/报错堆栈、前后轮次上下文或文件阅读轨迹。
-
-## 3. 何时主动检索 & 模式选择
-
-仅当问题涉及历史决策、项目约定、已知踩坑、跨模块依赖或过往阅读轨迹，且自动召回结果不足时主动调用，避免重复盲目检索：
-
-| 场景 | 推荐 `mode` | 说明 |
+| 资料 | 能回答什么 | 存储与出处 |
 | --- | --- | --- |
-| 历史决定、约定、踩坑根因、通用问答 | `"hybrid"`（默认） | 结合 FTS5 结论/原话短语与 1-hop 词法图谱 |
-| 模块/组件依赖、调用链、表结构影响范围 | `"graph"` | 优先展开实体关系边并拉回关联来源文档 |
-| 精确命令、配置键、错误码、标识符直查 | `"chunks"` | 纯词法 FTS5 直查，避免图扩展噪音 |
+| 提炼记忆 | 当前已知的项目决定、约定、状态和经验。结论可更新或被遗忘。 | 有效正文和搜索索引在 `memory.sqlite3`。结果可带文档、会话和来源条目 ID。 |
+| 知识图谱 | 哪些实体有关联、哪些来源支持这条关系。适合沿组件、配置或文件追查出处。 | 实体、关系及其来源也在 `memory.sqlite3`。一条边和一条记忆可能来自同一段原话。 |
+| 原始记录 | 当时谁说了什么、用了哪条命令、工具返回了什么。记忆更新后仍可回读有权访问的历史。 | 会话和工具记录归档在 `memlane.sqlite3`。进入引擎文本索引的原始问答也能直接被 `recall` 命中。 |
 
-## 4. 改词与多查询策略（`queries`）
+## 怎样找到原文
 
-首查零命中、命中偏少或用户措辞与代码术语不一致时，**务必传入 1–4 个 `queries`** 补充同义词、中英文双语变体、代码符号、文件名或错误码。
+- 只有主题或几个字时，用 `recall` 搜授权项目。默认 `hybrid` 可返回文本命中、相关实体和关系以及可用的来源 ID。用 `chunks` 搜原话、配置名或错误码，用 `graph` 优先找组件关系。图谱模式也使用文本候选。
+- 命中少时，用 `queries` 补 1–4 种说法，例如用户的用词、代码标识符或文件名。只记得「平级」也可直接搜：若返回 `rawqa:` 命中，用其 `metadata.entry_id` 调 `read_archive(entry_id=...)` 读原话和前后文，无需预先知道会话 ID。
+- 有提炼记忆的出处时，用 `read_archive(document_id=...)` 或传入一个来源 `entry_id`。已知会话可直接按 `session_id` 回读，`contains` 只在该会话内过滤。这条路径也适用于仅归档的会话。
 
-示例：
-- 用户问「之前的归档策略是怎么定的？」
-- 调用 `recall(query="归档策略", queries=["archive_only", "capture_messages", "raw_archive", "自动提炼"], mode="hybrid")`
+## 何时采用结果，何时继续查
 
-## 5. 出处核对与慢查升级
+Agent 按当前问题决定证据是否够用。回答项目约定时，范围吻合且仍有效的结论通常已足够。核对一次历史决定时，看原话、说话人、生效时间和适用范围。来自同一原话的记忆和图谱关系只算一份依据。问「现在修好了吗」时，历史中的“准备修”只能证明当时的计划，需要查对应版本的代码、测试或运行记录。
 
-1. **绝不把记忆结论当唯一真相直接下结论**：需要精确原话、参数细节或上下文时，使用快查返回的 `document_id` 或 `source_entry_ids` 调用 `read_archive(document_id=...)` / `read_archive(entry_id=..., context_turns=2)` 核对原始对话。
-2. **图谱依赖必须交叉核验**：用 `mode="graph"` 查到组件依赖边后，先核对来源记忆或原话，再与当前工作区代码现状交叉验证。
-3. **追查文件阅读记录**：想知道「某文件在哪些会话被分析过」或「某会话读过哪些文件」时，调用 `query_file_reads(path=...)` 或 `query_file_reads(session_id=...)`；对 `archive_only` 会话，直接用返回的 `archive_ids` 调用 `read_archive(archive_id=...)` 读回原文。
+Agent 也可以在已有读取权限内自行写代码继续搜索，例如用只读脚本筛选已授权的查询结果，或用 `rg` 查当前工作区的实现和测试。使用本地 SQLite 做开发诊断时，按实际授权的数据范围读取；`-readonly` 只限制写入，本身不会执行 Memlane 的项目权限过滤。一次搜索零命中只说明这次没找到，尤其要区分已索引问答与仅归档记录。

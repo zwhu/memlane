@@ -36,7 +36,13 @@ func publicAgent(a domain.Agent) agentView {
 }
 
 func (s *Server) listAgents(w http.ResponseWriter, r *http.Request) {
-	registered, err := s.cfg.Store.ListAgents(r.Context(), true)
+	var registered []domain.Agent
+	var err error
+	if s.cfg.Unified != nil {
+		registered, err = s.cfg.Unified.ListAgents(r.Context(), true)
+	} else {
+		registered, err = s.cfg.Store.ListAgents(r.Context(), true)
+	}
 	if err != nil {
 		writeDomainError(w, err)
 		return

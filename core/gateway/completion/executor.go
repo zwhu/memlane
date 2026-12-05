@@ -47,14 +47,14 @@ func (g StaticProfileGate) ResolveActive(ctx context.Context) (*ActiveProfile, e
 }
 
 type ExecutorConfig struct {
-	MaxConcurrency          int
-	MaxInflight             int
-	MaxBodyBytes            int64
-	IdleTimeout             time.Duration
-	Gate                    ActiveProfileGate
-	Executor                func(context.Context, bridge.ExecOptions, *bridge.ParsedRequest) (string, error)
-	BridgeOptionsCustomizer func(*bridge.ExecOptions)
-	OnTrace                 func(bridge.TraceEvent)
+	MaxConcurrency           int
+	MaxInflight              int
+	MaxBodyBytes             int64
+	IdleTimeout, TurnTimeout time.Duration
+	Gate                     ActiveProfileGate
+	Executor                 func(context.Context, bridge.ExecOptions, *bridge.ParsedRequest) (string, error)
+	BridgeOptionsCustomizer  func(*bridge.ExecOptions)
+	OnTrace                  func(bridge.TraceEvent)
 }
 
 type ExecuteRequest struct {
@@ -107,7 +107,7 @@ func NewExecutor(cfg ExecutorConfig) (*Executor, error) {
 		cfg.MaxBodyBytes = bridge.MaxBodyBytes
 	}
 	if cfg.IdleTimeout == 0 {
-		cfg.IdleTimeout = 90 * time.Second
+		cfg.IdleTimeout = bridge.DefaultIdleTimeout
 	}
 	if cfg.MaxBodyBytes < 0 || cfg.IdleTimeout < 0 {
 		return nil, errors.New("completion body or idle limit invalid")
@@ -115,19 +115,11 @@ func NewExecutor(cfg ExecutorConfig) (*Executor, error) {
 	if cfg.Executor == nil {
 		cfg.Executor = bridge.Execute
 	}
-	if cfg.OnTrace == nil {
-		cfg.OnTrace = func(event bridge.TraceEvent) {
-			switch event.Event {
-			case "codex_item_rejected":
-				log.Printf("completion bridge request_id=%s bridge=%s event=%s code=%s method=%s item_type=%s",
-					event.RequestID, event.BridgeKind, event.Event, event.Code, event.Method, event.ItemType)
-			case "codex_context_compaction":
-				log.Printf("completion bridge request_id=%s bridge=%s event=%s method=%s", event.RequestID, event.BridgeKind, event.Event, event.Method)
-			case "codex_token_usage":
-				log.Printf("completion bridge request_id=%s bridge=%s event=%s last_input_tokens=%s model_context_window=%s auto_compact_limit=%s",
-					event.RequestID, event.BridgeKind, event.Event, event.LastInputTokens, event.ModelContextWindow, event.AutoCompactTokenLimit)
-			}
-		}
+	if cfg.TurnTimeout == 0 {
+		cfg.TurnTimeout = bridge.DefaultTurnTimeout
+	}
+	if cfg.TurnTimeout < 0 || cfg.TurnTimeout > bridge.MaxTurnTimeout {
+		return nil, gatewayError("bridge_turn_timeout_invalid", 400)
 	}
 	e := &Executor{cfg: cfg, effectiveLimit: cfg.MaxConcurrency}
 	e.slotCond = sync.NewCond(&e.slotMu)
@@ -221,7 +213,11 @@ func (e *Executor) releaseSlot() {
 }
 
 func gatewayError(code string, status int) *bridge.BridgeError {
-	return &bridge.BridgeError{Code: code, Status: status}
+	return bridge.NewBridgeError(code, status, bridge.DispatchPhasePreDispatch, nil)
+}
+
+func admissionCancelled(ctx context.Context) *bridge.BridgeError {
+	return bridge.NewBridgeError("bridge_busy", 429, bridge.DispatchPhasePreDispatch, ctx.Err())
 }
 
 func checkProfile(input *ActiveProfile) (*ActiveProfile, string, error) {
@@ -283,9 +279,14 @@ func checkProfile(input *ActiveProfile) (*ActiveProfile, string, error) {
 	return &active, fingerprint, nil
 }
 
-func (e *Executor) resolve(ctx context.Context) (*ActiveProfile, string, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, "", gatewayError("bridge_busy", 429)
+func (e *Executor) resolve(ctx context.Context) (active *ActiveProfile, stamp string, err error) {
+	defer func() {
+		if ctx.Err() != nil {
+			active, stamp, err = nil, "", admissionCancelled(ctx)
+		}
+	}()
+	if ctx.Err() != nil {
+		return nil, "", admissionCancelled(ctx)
 	}
 	switch gate := e.cfg.Gate.(type) {
 	case StaticProfileGate:
@@ -358,11 +359,17 @@ func (e *Executor) execute(ctx context.Context, input ExecuteRequest, readBody f
 	}
 	if readBody != nil {
 		input.RawBody, err = readBody()
+		if ctx.Err() != nil {
+			return ExecuteResult{}, admissionCancelled(ctx)
+		}
 		if err != nil {
 			return ExecuteResult{}, err
 		}
 	}
 	req, err := e.parseRequest(active, input)
+	if ctx.Err() != nil {
+		return ExecuteResult{}, admissionCancelled(ctx)
+	}
 	if err != nil {
 		return ExecuteResult{}, err
 	}
@@ -376,7 +383,7 @@ func (e *Executor) execute(ctx context.Context, input ExecuteRequest, readBody f
 			curLimit := e.currentLimit()
 			log.Printf("completion bridge status=429 code=bridge_busy bridge=%s model=%s wait_ms=%d exec_ms=0 total_ms=%d inflight=%d/%d",
 				active.BridgeKind, active.Model, time.Since(admittedAt).Milliseconds(), time.Since(admittedAt).Milliseconds(), e.admitted.Load(), curLimit)
-			return ExecuteResult{}, gatewayError("bridge_busy", 429)
+			return ExecuteResult{}, admissionCancelled(ctx)
 		}
 		waitDur = time.Since(admittedAt)
 		if ctx.Err() != nil {
@@ -384,7 +391,7 @@ func (e *Executor) execute(ctx context.Context, input ExecuteRequest, readBody f
 			curLimit := e.currentLimit()
 			log.Printf("completion bridge status=429 code=bridge_busy bridge=%s model=%s wait_ms=%d exec_ms=0 total_ms=%d inflight=%d/%d",
 				active.BridgeKind, active.Model, waitDur.Milliseconds(), time.Since(admittedAt).Milliseconds(), e.admitted.Load(), curLimit)
-			return ExecuteResult{}, gatewayError("bridge_busy", 429)
+			return ExecuteResult{}, admissionCancelled(ctx)
 		}
 		queued, queuedStamp, queuedLimit, err = e.resolveAndSyncLimit(ctx)
 		if err != nil {
@@ -419,13 +426,19 @@ func (e *Executor) execute(ctx context.Context, input ExecuteRequest, readBody f
 
 func (e *Executor) ExecuteWithProfile(ctx context.Context, candidate *ActiveProfile, req ExecuteRequest) (ExecuteResult, error) {
 	if ctx.Err() != nil {
-		return ExecuteResult{}, gatewayError("bridge_busy", 429)
+		return ExecuteResult{}, admissionCancelled(ctx)
 	}
 	active, _, err := checkProfile(candidate)
+	if ctx.Err() != nil {
+		return ExecuteResult{}, admissionCancelled(ctx)
+	}
 	if err != nil {
 		return ExecuteResult{}, err
 	}
 	parsed, err := e.parseRequest(active, req)
+	if ctx.Err() != nil {
+		return ExecuteResult{}, admissionCancelled(ctx)
+	}
 	if err != nil {
 		return ExecuteResult{}, err
 	}
@@ -451,15 +464,40 @@ func (e *Executor) parseRequest(active *ActiveProfile, req ExecuteRequest) (*bri
 }
 
 func (e *Executor) run(ctx context.Context, active *ActiveProfile, req *bridge.ParsedRequest, bodyBytes int, admittedAt time.Time, waitDur time.Duration, limit int, admitted *atomic.Int32) (ExecuteResult, error) {
+	if ctx.Err() != nil {
+		return ExecuteResult{}, admissionCancelled(ctx)
+	}
 	id := randomID()
 	opts := bridge.ExecOptions{RequestID: id, BridgeKind: active.BridgeKind, Executable: active.Executable, LauncherDir: active.LauncherDir, AuthHome: active.AuthHome,
-		Model: active.Model, BridgeProvider: active.BridgeProvider, Defaults: active.Defaults, IdleTimeout: e.cfg.IdleTimeout, OnTrace: e.cfg.OnTrace}
+		Model: active.Model, BridgeProvider: active.BridgeProvider, Defaults: active.Defaults, IdleTimeout: e.cfg.IdleTimeout, TurnTimeout: e.cfg.TurnTimeout, OnTrace: e.cfg.OnTrace}
 	DefaultMemlaneBridgeOptions(&opts)
 	if e.cfg.BridgeOptionsCustomizer != nil {
 		e.cfg.BridgeOptionsCustomizer(&opts)
 	}
+	if ctx.Err() != nil {
+		return ExecuteResult{}, admissionCancelled(ctx)
+	}
+	if opts.IdleTimeout == 0 {
+		opts.IdleTimeout = bridge.DefaultIdleTimeout
+	}
+	if opts.IdleTimeout < 0 {
+		return ExecuteResult{}, gatewayError("bridge_idle_timeout_invalid", 400)
+	}
+	if opts.TurnTimeout == 0 {
+		opts.TurnTimeout = bridge.DefaultTurnTimeout
+	}
+	if opts.TurnTimeout < 0 || opts.TurnTimeout > bridge.MaxTurnTimeout {
+		return ExecuteResult{}, gatewayError("bridge_turn_timeout_invalid", 400)
+	}
+	reqClock := bridge.NewExecutionClock(opts.IdleTimeout, opts.TurnTimeout)
+	opts.OnTrace = e.cfg.OnTrace
+	if opts.OnTrace == nil {
+		trace := requestTrace{id: id}
+		opts.OnTrace = trace.log
+		defer trace.summary()
+	}
 	execStart := time.Now()
-	content, err := e.cfg.Executor(ctx, opts, req)
+	content, err := e.cfg.Executor(bridge.WithExecutionClock(ctx, reqClock), opts, req)
 	execDur := time.Since(execStart)
 	totalDur := time.Since(admittedAt)
 	status, code := 200, "ok"
@@ -486,10 +524,10 @@ func randomID() string {
 func failureStatusAndCode(err error) (int, string) {
 	var be *bridge.BridgeError
 	var ae *agents.AgentError
-	if errors.As(err, &be) && be != nil && safeCode(be.Code) && be.Status >= 400 && be.Status <= 599 {
+	if errors.As(err, &be) && be != nil && safeCode(be.Code) && validErrorStatus(be.Status) {
 		return be.Status, be.Code
 	}
-	if errors.As(err, &ae) && ae != nil && safeCode(ae.Code) && ae.Status >= 400 && ae.Status <= 599 {
+	if errors.As(err, &ae) && ae != nil && safeCode(ae.Code) && validErrorStatus(ae.Status) {
 		return ae.Status, ae.Code
 	}
 	return 502, "bridge_execution_failed"

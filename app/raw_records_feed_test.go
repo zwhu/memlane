@@ -860,3 +860,32 @@ func TestV2RawRecordsAcceptsEquivalentDatasetIdentities(t *testing.T) {
 		*id = hyphenated
 	}
 }
+
+func TestTraceRetentionStatusAndExpandedStoredContent(t *testing.T) {
+	for _, palette := range []*kitui.Tokens{kitui.LightTokens(), kitui.DarkTokens()} {
+		if traceStatusColor(Trace{Status: "unknown"}, palette) != palette.Text3 ||
+			traceStatusColor(Trace{Status: "error"}, palette) != palette.Danger ||
+			traceStatusColor(Trace{Status: "success"}, palette) != palette.OK {
+			t.Fatal("Trace status picked the wrong color token")
+		}
+	}
+	a := &App{detailChunks: newDetailChunkCache()}
+	i := Item{ID: "s", Dataset: "ds", Session: &Session{ID: "s", ArchiveBacked: true}}
+	s := &pane{Tools: map[string]bool{i.Key() + "/25": true}}
+	trace := Trace{ID: "tool-1", ArchiveID: "25", Name: "Bash", Status: "error",
+		Params: json.RawMessage(`{"command":"cat README.md"}`),
+		Result: json.RawMessage(`"kept head ⟦omitted 5000 runes⟧ kept tail"`), Error: "real diagnostic"}
+	rows := appendTraceRows(nil, a, s, i, []Trace{trace}, func(key string) string { return key })
+	if len(rows) < 2 || !rows[0].expanded || rows[0].trace.Truncated {
+		t.Fatalf("storage omission requested another transport read: %+v", rows[0])
+	}
+	var body strings.Builder
+	for _, row := range rows[1:] {
+		body.WriteString(row.text)
+	}
+	for _, text := range []string{"cat README.md", "kept head", "omitted 5000 runes", "kept tail", "real diagnostic"} {
+		if !strings.Contains(body.String(), text) {
+			t.Errorf("expanded record lost %q", text)
+		}
+	}
+}

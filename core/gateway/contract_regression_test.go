@@ -470,7 +470,7 @@ func TestContractBatchCaptureTraceFastPathAndQASessionExtract(t *testing.T) {
 	for i := 1; i <= 10; i++ {
 		body := fmt.Sprintf(`{
 			"project_id":"proj-batch","session_id":"sess-batch","message_id":"tool:call-%02d",
-			"kind":"capture_trace","content":{"origin_function":"read_file","method_params":{"step":%d},"status":"success"}
+			"kind":"capture_trace","content":{"origin_function":"apply_patch","method_params":{"step":%d},"status":"success"}
 		}`, i, i)
 		if status, resp := doHTTPJSON(t, srv, http.MethodPost, "/ingest", body, agentHeaders(agentToken)); status != http.StatusAccepted {
 			t.Fatalf("trace %d POST /ingest = %d: %+v", i, status, resp)

@@ -216,7 +216,7 @@ func TestProjectMemoryEntryKeepsNavigationAndRevealsBodyBeforeRecallStats(t *tes
 
 			projectEmptied.Store(true)
 			previousRead := s.readRequest
-			a.requestKnowledgeFeed(s, true)
+			a.requestKnowledgeFeed(s, knowledgeKeepRange)
 			drainReading(t, updates, func() bool { return !s.Loading })
 			tt.Frame()
 			assertVisible("此项目暂无记忆")

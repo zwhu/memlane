@@ -153,7 +153,6 @@ func (a *Controller) applyProjectQueueResult(q *ProjectQueueState, p AccessProje
 		q.Activity = rec.Activity
 	}
 	q.DocumentError = rec.DocumentError
-	prevCatalogVersion := q.KnowledgeCatalogVersion
 	if rec.DocumentError == "" {
 		if snap.v2SummaryOK {
 			q.PendingDocumentsCount = rec.PendingDocumentsCount
@@ -172,7 +171,7 @@ func (a *Controller) applyProjectQueueResult(q *ProjectQueueState, p AccessProje
 		}
 	}
 	q.StateVersion++
-	if prevCatalogVersion != "" && q.KnowledgeCatalogVersion != "" && prevCatalogVersion != q.KnowledgeCatalogVersion {
+	if rec.DocumentError == "" && rec.KnowledgeCatalogVersion != "" {
 		a.handleKnowledgeCatalogVersionChanged(p.ID, p.Dataset, q.KnowledgeCatalogVersion)
 	}
 	if meta.inboxRevision != q.inboxRevision {

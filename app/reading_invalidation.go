@@ -59,6 +59,12 @@ func (a *App) invalidateProjectUI(dataset string) {
 		a.projectUI.ArchiveCleanup = ""
 		a.projectUI.DeleteGeneration++
 	}
+	if a.projectUI.RestoreTarget != nil && (dataset == "" || api.SameDataset(a.projectUI.RestoreTarget.Dataset, dataset)) {
+		a.projectUI.RestoreTarget = nil
+		a.projectUI.RestoreBusy = false
+		a.projectUI.RestoreError = ""
+		a.projectUI.RestoreGeneration++
+	}
 }
 
 // InvalidateReading must be called on the UI thread when access is revoked.
@@ -147,6 +153,7 @@ func invalidateReadingPane(s *pane, dataset string) {
 	s.Knowledge.Appending = false
 	s.Knowledge.Prepending = false
 	s.RawAppending = false
+	s.ForgottenAppending = false
 	if paneMatchesDataset(s, dataset) {
 		s.RawRecall = nil
 		s.request++
@@ -154,6 +161,8 @@ func invalidateReadingPane(s *pane, dataset string) {
 		s.Knowledge.PrevCursor = ""
 		s.Knowledge.HasPrev = false
 		s.RawNextCursor = ""
+		s.ForgottenNextCursor = ""
+		s.ForgottenMeta = nil
 		s.CommonNextCursor = ""
 		s.CommonPrevCursor = ""
 		s.CommonHasPrev = false

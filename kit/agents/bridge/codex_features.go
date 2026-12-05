@@ -3,6 +3,7 @@ package bridge
 import (
 	"container/list"
 	"context"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -11,7 +12,6 @@ import (
 	"strings"
 	"sync"
 	"syscall"
-	"time"
 )
 
 var disabledFeatures = []string{
@@ -63,8 +63,11 @@ func cacheFeatureEntry(entry *featureEntry) {
 	}
 }
 
-func getFeatures(ctx context.Context, opts ExecOptions, key featureKey) (map[string]bool, error) {
+func getFeatures(ctx context.Context, opts ExecOptions, key featureKey, clock *ActivityClock) (map[string]bool, error) {
 	for {
+		if err := preflightFailure(ctx, clock, "codex"); err != nil {
+			return nil, err
+		}
 		featureCache.Lock()
 		if elem := featureCache.entries[key]; elem != nil {
 			featureCache.order.MoveToFront(elem)
@@ -74,17 +77,15 @@ func getFeatures(ctx context.Context, opts ExecOptions, key featureKey) (map[str
 		}
 		if done := featureCache.probes[key]; done != nil {
 			featureCache.Unlock()
-			select {
-			case <-done:
-				continue
-			case <-ctx.Done():
-				return nil, ctx.Err()
+			if err := waitForDone(ctx, clock.probeClock(), done); err != nil {
+				return nil, preflightFailure(ctx, clock, "codex")
 			}
+			continue
 		}
 		done := make(chan struct{})
 		featureCache.probes[key] = done
 		featureCache.Unlock()
-		supported, err := probeFeatures(ctx, opts)
+		supported, err := probeFeatures(ctx, opts, clock)
 		featureCache.Lock()
 		if err == nil && ctx.Err() == nil {
 			cacheFeatureEntry(&featureEntry{key: key, supported: supported, excluded: map[string]bool{}})
@@ -133,7 +134,14 @@ func codexEnvironment(w workspace, opts ExecOptions) []string {
 
 var featureName = regexp.MustCompile(`^[a-z0-9_]+$`)
 
-func probeFeatures(ctx context.Context, opts ExecOptions) (supported map[string]bool, err error) {
+func probeFeatures(ctx context.Context, opts ExecOptions, clock *ActivityClock) (supported map[string]bool, err error) {
+	defer func() {
+		if !errors.Is(err, ErrCleanupUnknown) {
+			if budgetErr := preflightFailure(ctx, clock, "codex"); budgetErr != nil {
+				supported, err = nil, budgetErr
+			}
+		}
+	}()
 	w, e := createWorkspace(opts, "probe")
 	if e != nil {
 		return nil, fault("codex_process_unavailable", 503)
@@ -149,11 +157,10 @@ func probeFeatures(ctx context.Context, opts ExecOptions) (supported map[string]
 			return nil, fault("codex_process_unavailable", 503)
 		}
 	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
+	probe := clock.probeClock()
 	cmd := exec.Command(opts.Executable, "features", "list")
 	cmd.Dir, cmd.Env = w.task, codexEnvironment(w, opts)
-	p, e := StartIsolatedProcess(ctx, cmd, NewActivityClock(5*time.Second))
+	p, e := startIsolatedProcess(ctx, cmd, probe, false)
 	if e != nil {
 		return nil, nil
 	}
@@ -164,7 +171,7 @@ func probeFeatures(ctx context.Context, opts ExecOptions) (supported map[string]
 	result := map[string]bool{}
 	received := 0
 	for {
-		line, e := ReadLineWithIdle(ctx, p.Stdout, p.Clock, 16<<10)
+		line, e := readLineWithClock(ctx, p.Stdout, probe, 16<<10, false)
 		if e == io.EOF {
 			break
 		}
@@ -180,13 +187,8 @@ func probeFeatures(ctx context.Context, opts ExecOptions) (supported map[string]
 			}
 		}
 	}
-	select {
-	case <-ctx.Done():
+	if waitForDone(ctx, probe, p.done) != nil || p.waitErr != nil || len(result) == 0 {
 		return nil, nil
-	case <-p.done:
-		if p.waitErr != nil || len(result) == 0 {
-			return nil, nil
-		}
 	}
 	return result, nil
 }

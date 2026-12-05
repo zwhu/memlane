@@ -41,6 +41,8 @@ func (a *Controller) toolGraphTokens() *kitui.Tokens {
 	return &tok
 }
 
+const toolGraphDisabledCopy = "关闭后，新的自动工具记录不再保存。已归档记录仍可查看。"
+
 func (a *Controller) globalToolGraphSettings(c *ui.Context) {
 	tok := a.toolGraphTokens()
 	if a.isSetupOnlyRuntime() {
@@ -50,9 +52,9 @@ func (a *Controller) globalToolGraphSettings(c *ui.Context) {
 	desc := "正在读取工具消息的提炼设置。"
 	if a.access.Loaded {
 		if enabled {
-			desc = "当前开启，新收到的工具记录会参与会话提炼（消耗较多 LLM Token、成本较高）。项目可单独设置。"
+			desc = "开启后，仅保存可参与提炼的工具记录。提炼会消耗较多 LLM Token。项目可单独设置。"
 		} else {
-			desc = "当前关闭，工具记录仅本地归档，未提炼的工具记录不会再送入会话提炼。项目可单独设置。"
+			desc = toolGraphDisabledCopy
 		}
 	}
 	if a.access.Message != "" {
@@ -124,9 +126,9 @@ func (a *Controller) projectToolGraphSettings(c *ui.Context, project AccessProje
 			selected = 1
 		}
 	}
-	desc := "当前关闭 · 工具记录仅本地归档，未提炼记录不再送入会话提炼；开启会消耗较多 LLM Token、成本较高。"
+	desc := toolGraphDisabledCopy
 	if project.ToolGraph.Effective {
-		desc = "当前开启 · 提炼工具记忆会消耗较多 LLM Token、成本较高；关闭后仅本地归档，未提炼记录不再送入提炼。"
+		desc = "开启后，仅保存可参与提炼的工具记录。提炼会消耗较多 LLM Token。"
 	}
 	supported := a.toolGraphSupported()
 	var headerAction func()

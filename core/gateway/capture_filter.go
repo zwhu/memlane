@@ -32,11 +32,17 @@ func (s *Server) filterCapture(w http.ResponseWriter, ctx context.Context, req c
 	if !result.Blocked {
 		return false
 	}
-	event, err := s.cfg.Store.RecordCaptureFilterEvent(ctx, domain.CaptureFilterEvent{
+	input := domain.CaptureFilterEvent{
 		ProjectID: project.ID, AgentID: agent.ID, HostKind: result.HostKind, SessionID: safeFilterSessionID(req.SessionID),
 		ToolName: result.ToolName, Rule: result.Rule, Category: result.Category, Source: result.Source,
-		Reason: result.Reason, NextAction: result.NextAction,
-	})
+		Reason: result.Reason, NextAction: result.NextAction}
+	var event domain.CaptureFilterEvent
+	var err error
+	if s.cfg.Unified != nil {
+		event, err = s.cfg.Unified.RecordCaptureFilterEvent(ctx, input)
+	} else {
+		event, err = s.cfg.Store.RecordCaptureFilterEvent(ctx, input)
+	}
 	if err != nil {
 		writeDomainError(w, err)
 		return true
@@ -52,6 +58,24 @@ func (s *Server) filterCapture(w http.ResponseWriter, ctx context.Context, req c
 
 func (s *Server) listFilteredCaptures(w http.ResponseWriter, r *http.Request) {
 	ctx, id := r.Context(), r.PathValue("id")
+	if store := s.cfg.Unified; store != nil {
+		if _, err := store.GetProject(ctx, id); err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		items, err := store.ListCaptureFilterEvents(ctx, id, parseLimit(r.URL.Query().Get("limit"), 20, 200))
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		count, err := store.CountCaptureFilterEvents(ctx, id)
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"items": items, "filtered_count": count})
+		return
+	}
 	if _, err := s.cfg.Store.GetProject(ctx, id); err != nil {
 		writeDomainError(w, err)
 		return
@@ -71,6 +95,19 @@ func (s *Server) listFilteredCaptures(w http.ResponseWriter, r *http.Request) {
 
 var bridgeFailureReceipt = regexp.MustCompile(`(?m)(?:^|: )HTTP 502: ([a-z0-9_]+): bridge_request_id=[a-f0-9]{32}$`)
 var missingCodexModel = regexp.MustCompile(`(?m)(?:^|: )codex_model_unavailable(?:: bridge_request_id=[a-f0-9]{32})?$`)
+var nativeSourceValidationCode = regexp.MustCompile(`\b(?:lesson_source_invalid|source_phrase_wrong_entry)\b`)
+var nativeSchemaValidationCode = regexp.MustCompile(`\b(?:graph_endpoint_invalid|graph_edge_invalid|graph_entity_invalid|lesson_invalid|lesson_state_key_required|lesson_type_invalid|completion_schema_invalid|completion_response_invalid|conflict_review_incomplete|codex_schema_failed|pi_schema_failed|antigravity_schema_failed|antigravity_structured_output_missing)\b`)
+
+func describeNativeValidationFailure(errText string) (code, summary, nextAction string, ok bool) {
+	const retry = "请点击「一键重试」，或展开技术详情查看具体出错位置。"
+	if code := nativeSourceValidationCode.FindString(errText); code != "" {
+		return code, "模型输出的来源引用未通过校验", retry, true
+	}
+	if code := nativeSchemaValidationCode.FindString(errText); code != "" {
+		return code, "模型返回的提炼内容未通过格式校验", retry, true
+	}
+	return "", "", "", false
+}
 
 func describeInboxFailure(rawErr string) (code, summary, nextAction string) {
 	if missingCodexModel.MatchString(rawErr) {
@@ -91,6 +128,7 @@ func describeInboxFailure(rawErr string) (code, summary, nextAction string) {
 		strings.Contains(errText, "timeout") ||
 		strings.Contains(errText, "deadline") ||
 		strings.Contains(errText, "超时")
+	nativeCode, nativeSummary, nativeAction, isNativeValidation := describeNativeValidationFailure(errText)
 	switch {
 	case errText == "unsupported_capability":
 		return "unsupported_capability", "当前记忆引擎不支持此提炼操作", ""
@@ -106,6 +144,8 @@ func describeInboxFailure(rawErr string) (code, summary, nextAction string) {
 		code, summary, nextAction = "extract_timeout", "记忆提炼超时（耗时超过上限）", "引擎可能仍在处理大数据集，请稍后刷新或点击「一键重试」。"
 	case isTimeout:
 		code, summary, nextAction = "engine_timeout", "提炼服务连接超时", "请确认提炼服务可以连接，然后一键重试。"
+	case isNativeValidation:
+		return nativeCode, nativeSummary, nativeAction
 	case strings.Contains(errText, "fd_limit_exceeded"), strings.Contains(errText, "too many open files"),
 		strings.Contains(errText, "os error 24"), strings.Contains(errText, "emfile"):
 		code, summary, nextAction = "engine_internal_error", "记忆提炼内部出错（文件句柄不足）", "请重启本地服务以刷新文件句柄上限，然后点击「一键重试」。"

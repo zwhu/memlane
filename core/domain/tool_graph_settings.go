@@ -153,15 +153,22 @@ const archiveUnsavedTrace = `
  event_at=CASE WHEN kind='capture_trace' AND NOT ` + savedTrace + ` AND archive_state=''
    THEN COALESCE(NULLIF(event_at,''),NULLIF(created_at,''),?) ELSE event_at END,
  archive_state=CASE WHEN kind='capture_trace' AND NOT ` + savedTrace + ` AND archive_state='' THEN 'available' ELSE archive_state END,
- capture_phase_at=CASE WHEN kind='capture_trace' AND NOT ` + savedTrace + ` THEN ? ELSE capture_phase_at END,
- capture_phase=CASE WHEN kind='capture_trace' AND NOT ` + savedTrace + ` THEN 'historical_unknown' ELSE capture_phase END`
+ capture_phase_at=CASE WHEN kind='capture_trace' AND NOT ` + savedTrace + ` THEN ? ELSE capture_phase_at END`
+
+const archiveHistoricalTracePhase = `capture_phase=CASE WHEN kind='capture_trace' AND NOT ` + savedTrace + ` THEN 'historical_unknown' ELSE capture_phase END`
+
+// Preserve the claim evidence until the worker reaches the dispatch boundary.
+const pristineTraceClaim = `attempts=1 AND capture_phase IN ('claimed','pending') AND receipt_status<>'saved'
+	AND COALESCE(entry_id,'')='' AND extract_result_unknown=0 AND extract_attempts=0
+	AND last_error='' AND extract_work_phase IN ('not_required','awaiting_capture','queued')`
 
 func downgradePendingToolEvidenceTx(ctx context.Context, tx *sql.Tx, projectID, now string) error {
 	const eligible = `record_kind='message' AND project_id=? AND archive_state<>'deleted'
 	 AND extract_work_phase<>'succeeded' AND extract_result_unknown=0
 	 AND ((kind='capture_trace' AND (delivery_purpose='tool_evidence' OR (delivery_purpose='' AND
 	   ((` + storedCaptureExtractMode + `)='tool_graph' OR
-	    ((` + storedCaptureExtractMode + `) IN ('','default') AND (archive_state<>'' OR ` + savedTrace + `))))))
+	    ((` + storedCaptureExtractMode + `) IN ('','default') AND (archive_state<>'' OR ` + savedTrace + `)
+	      AND COALESCE(CASE WHEN json_valid(payload_json) THEN json_extract(payload_json,'$.capture_origin') END,'')<>'mcp_remember')))))
 	   OR (kind='document' AND (` + storedCaptureExtractMode + `)='tool_graph')
 	   OR (kind='capture_trace' AND status='succeeded' AND delivery_purpose='archive_only'
 	     AND archive_state='' AND receipt_status<>'saved' AND payload_json<>'' AND payload_json<>'{}'))`
@@ -177,6 +184,8 @@ func downgradePendingToolEvidenceTx(ctx context.Context, tx *sql.Tx, projectID, 
 	 last_error_at=CASE WHEN kind='capture_trace' AND status IN ('pending','failed') THEN '' ELSE last_error_at END,
 	 updated_at=CASE WHEN kind='capture_trace' AND status IN ('pending','failed') THEN ? ELSE updated_at END,
 	 `+archiveUnsavedTrace+`,
+	 capture_phase=CASE WHEN kind='capture_trace' AND NOT `+savedTrace+` AND
+	   NOT (status='processing' AND `+pristineTraceClaim+`) THEN 'historical_unknown' ELSE capture_phase END,
 	 `+resetExtractionWork+` WHERE `+eligible+` AND extract_work_phase NOT IN `+extractionActive,
 		now, now, now, now, now, projectID)
 }
@@ -214,6 +223,17 @@ func (s *Store) AuthorizeOrArchiveClaimedCapture(ctx context.Context, item Captu
 	return archived && err == nil, err
 }
 
+// ArchiveDisabledClaimedTrace applies the same dispatch-boundary decision to
+// legacy tool-graph jobs that cannot proceed to Native ingestion.
+func (s *Store) ArchiveDisabledClaimedTrace(ctx context.Context, item CaptureInboxItem) (archived bool, err error) {
+	err = s.WithTx(ctx, func(tx *sql.Tx) error {
+		var txErr error
+		archived, txErr = archiveDisabledClaimedTraceTx(ctx, tx, item)
+		return txErr
+	})
+	return archived && err == nil, err
+}
+
 func archiveDisabledClaimedTraceTx(ctx context.Context, tx *sql.Tx, item CaptureInboxItem) (bool, error) {
 	const trace = claimedInboxRow + ` AND kind='capture_trace' AND archive_state<>'deleted'`
 	var purpose, mode string
@@ -236,9 +256,14 @@ func archiveDisabledClaimedTraceTx(ctx context.Context, tx *sql.Tx, item Capture
 			return false, err
 		}
 	}
+	// The first pristine claim has not crossed the Native dispatch boundary.
+	// Pending plus archive_only records that fact without changing the claim ID.
 	now := NowUTCMicro()
 	err = requireAffected(tx.ExecContext(ctx, `UPDATE conversation SET delivery_purpose='archive_only',
-	 `+archiveUnsavedTrace+`, `+resetExtractionWork+` WHERE `+trace, now, now, now, now, item.ID, item.Attempts))
+	 status='succeeded',updated_at=?,last_error='',last_error_at='',
+	 `+archiveUnsavedTrace+`,
+	 capture_phase=CASE WHEN `+pristineTraceClaim+` THEN 'pending' ELSE 'historical_unknown' END,
+	 `+resetExtractionWork+` WHERE `+trace, now, now, now, now, now, item.ID, item.Attempts))
 	return err == nil, err
 }
 
@@ -282,7 +307,7 @@ func (s *Store) SkipInboxToolGraphExtraction(ctx context.Context, item CaptureIn
 		}
 		now := NowUTCMicro()
 		return requireAffected(tx.ExecContext(ctx, `UPDATE conversation SET delivery_purpose='archive_only',
-		 `+archiveUnsavedTrace+`, `+resetExtractionWork+` WHERE `+claimedInboxRow+`
+		 `+archiveUnsavedTrace+`, `+archiveHistoricalTracePhase+`, `+resetExtractionWork+` WHERE `+claimedInboxRow+`
 		 AND archive_state<>'deleted' AND extract_result_unknown=0 AND extract_work_phase<>'succeeded'
 		 AND extract_work_phase NOT IN `+extractionActive,
 			now, now, now, now, item.ID, item.Attempts))
@@ -293,7 +318,7 @@ func (s *Store) SkipClaimedToolGraphExtraction(ctx context.Context, job SessionF
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
 		now := NowUTCMicro()
 		return requireAffected(tx.ExecContext(ctx, `UPDATE conversation SET delivery_purpose='archive_only',
-		 `+archiveUnsavedTrace+`, `+resetExtractionWork+` WHERE record_kind='message' AND extract_batch_id=? AND extract_attempt_id=?
+		 `+archiveUnsavedTrace+`, `+archiveHistoricalTracePhase+`, `+resetExtractionWork+` WHERE record_kind='message' AND extract_batch_id=? AND extract_attempt_id=?
 		 AND extract_work_phase='claimed' AND extract_result_unknown=0 AND (`+storedCaptureExtractMode+`)='tool_graph'`,
 			now, now, now, now, job.ID, job.AttemptID))
 	})

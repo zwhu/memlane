@@ -109,12 +109,7 @@ func captureStopHash(req captureRequest, fields map[string]any) string {
 }
 
 func (s *Server) knownCaptureSource(ctx context.Context, datasetID, sessionID string) (bool, error) {
-	var known bool
-	err := s.cfg.Store.DB().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM conversation
-		WHERE record_kind='relation' AND dataset_id=?1 AND session_id=?2 AND (parent_session_id<>'' OR subagent_role<>''))
-		OR EXISTS(SELECT 1 FROM conversation WHERE record_kind='session' AND dataset_id=?1 AND session_id=?2
-			AND (parent_session_id<>'' OR subagent_role<>''))`, datasetID, sessionID).Scan(&known)
-	return known, err
+	return s.cfg.Store.KnownCaptureSource(ctx, datasetID, sessionID)
 }
 
 func firstCaptureKey(req captureRequest) string {

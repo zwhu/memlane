@@ -405,7 +405,7 @@ func TestSessionFlushBatchSealingAndCooldownExemption(t *testing.T) {
 func TestSessionSchedulerMigrationThreePaths(t *testing.T) {
 	ctx := context.Background()
 
-	// Path A: fresh empty store -> v27 directly, idempotent reopen.
+	// Path A: fresh empty store -> current version directly, idempotent reopen.
 	freshPath := filepath.Join(t.TempDir(), "fresh.sqlite3")
 	s, err := OpenStore(freshPath)
 	if err != nil {
@@ -420,13 +420,13 @@ func TestSessionSchedulerMigrationThreePaths(t *testing.T) {
 	}
 	s2, err := OpenStore(freshPath)
 	if err != nil {
-		t.Fatalf("reopen fresh v27: %v", err)
+		t.Fatalf("reopen fresh store: %v", err)
 	}
 	if err := s2.Close(); err != nil {
 		t.Fatalf("close reopened fresh: %v", err)
 	}
 
-	// Path B: published v25 store -> upgrades to v27, backfills queued/debouncing, preserves 4 archive_session triggers.
+	// Path B: published v25 store -> upgrades to the current version, backfills queued/debouncing, preserves 4 archive_session triggers.
 	v25Path := filepath.Join(t.TempDir(), "v25.sqlite3")
 	sV25, err := OpenStore(v25Path)
 	if err != nil {
@@ -437,7 +437,7 @@ func TestSessionSchedulerMigrationThreePaths(t *testing.T) {
 	}
 	// Rebuild the empty conversation table with the v25-era physical DDL.
 	if err := sV25.WithTx(ctx, func(tx *sql.Tx) error {
-		if err := execSQL(ctx, tx, `DROP VIEW file_read_index`); err != nil {
+		if err := execSQL(ctx, tx, `DROP VIEW IF EXISTS file_read_index`); err != nil {
 			return err
 		}
 		if err := migrateArchiveSessions(ctx, tx); err != nil {
@@ -467,7 +467,7 @@ func TestSessionSchedulerMigrationThreePaths(t *testing.T) {
 
 	upgraded, err := OpenStore(v25Path)
 	if err != nil {
-		t.Fatalf("OpenStore upgrade v25->v27: %v", err)
+		t.Fatalf("OpenStore upgrade from v25: %v", err)
 	}
 	defer upgraded.Close()
 	if v, err := upgraded.SchemaVersion(); err != nil || v != SchemaVersion {

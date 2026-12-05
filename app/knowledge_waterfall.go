@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/zwhu/memlane/app/api"
 	"github.com/zwhu/memlane/app/reading"
 	"github.com/zwhu/memlane/app/settings"
 )
@@ -59,7 +60,9 @@ type knowledgeFeedState struct {
 	CatalogVersion       string
 	LoadedQuery          knowledgeFeedQuery
 	CatalogCheck         uint64
-	NewCatalogAvailable  bool
+	LatestChange           api.KnowledgeChange
+	PendingChange          api.KnowledgeChange
+	CheckedVersion         string
 	Appending            bool
 }
 
@@ -133,17 +136,29 @@ func (a *App) startKnowledgeListEntrance(s *pane) {
 }
 
 func (a *App) loadKnowledgeFeed(s *pane) {
-	a.requestKnowledgeFeed(s, false)
+	a.requestKnowledgeFeed(s, knowledgeReload)
 }
 
-func (a *App) requestKnowledgeFeed(s *pane, keepCurrentRange bool) {
+type knowledgeFeedIntent int
+
+const (
+	knowledgeReload knowledgeFeedIntent = iota
+	knowledgeKeepRange
+	knowledgeCheckForChanges
+	knowledgeOpenChange
+)
+
+func (a *App) requestKnowledgeFeed(s *pane, intent knowledgeFeedIntent) {
 	a.syncReadingIdentity()
 	p, ok := a.current()
 	update := a.Update
 	if !ok || update == nil {
 		return
 	}
-	a.cancelTitles(s)
+	target := s.Knowledge.PendingChange
+	if intent != knowledgeCheckForChanges {
+		a.cancelTitles(s)
+	}
 	if s.cancel != nil {
 		s.cancel()
 	}
@@ -155,7 +170,6 @@ func (a *App) requestKnowledgeFeed(s *pane, keepCurrentRange bool) {
 	s.Knowledge.Appending = false
 	s.Knowledge.Prepending = false
 	s.Knowledge.AutoPrependArmed = false
-	s.Knowledge.NewCatalogAvailable = false
 	s.Knowledge.RecallRequest++
 	s.Knowledge.RecallPending = 0
 	s.Knowledge.RecallChecked = nil
@@ -192,7 +206,11 @@ func (a *App) requestKnowledgeFeed(s *pane, keepCurrentRange bool) {
 		if query.SortByRecalls {
 			sortParam = "recall"
 		}
-		v2Resp, v2Err := control.listKnowledgePage(ctx, p.ID, sortParam, query.Category, query.Agent, query.Event, knowledgeBatch, v2KnowledgePageOpts{})
+		opts := v2KnowledgePageOpts{}
+		if intent == knowledgeOpenChange {
+			opts.AnchorDocID = target.DocID
+		}
+		v2Resp, v2Err := control.listKnowledgePage(ctx, p.ID, sortParam, query.Category, query.Agent, query.Event, knowledgeBatch, opts)
 		if v2Err == nil {
 			mapped := mapKnowledgePage(v2Resp.Items, recallStartedAt)
 			baseTotal := v2Resp.TotalFiltered
@@ -209,6 +227,14 @@ func (a *App) requestKnowledgeFeed(s *pane, keepCurrentRange bool) {
 				}
 				s.Loading = false
 				s.Error = ""
+				s.Knowledge.CheckedVersion = v2Resp.CatalogVersion
+				if intent == knowledgeCheckForChanges && !a.applyCatalogChangeNow(s, v2Resp) {
+					return
+				}
+				if intent == knowledgeOpenChange && (len(mapped) == 0 || mapped[0].ID != target.DocID || mapped[0].Dataset != p.Dataset) {
+					s.Error = "这条记忆已不在当前列表中"
+					return
+				}
 				// A warm revalidation of the same catalog keeps the loaded cursor
 				// range and its hydrated rows, including the current scroll position.
 				emptyProject := v2Resp.DatasetID == p.Dataset && len(mapped) == 0 && v2Resp.TotalFiltered == 0 &&
@@ -216,7 +242,7 @@ func (a *App) requestKnowledgeFeed(s *pane, keepCurrentRange bool) {
 				if emptyProject {
 					a.clearEmptyProjectReading(s)
 				}
-				if !emptyProject && keepCurrentRange && s.Loaded && s.Knowledge.V2Mode && query == s.Knowledge.LoadedQuery &&
+				if !emptyProject && intent == knowledgeKeepRange && s.Loaded && s.Knowledge.V2Mode && query == s.Knowledge.LoadedQuery &&
 					v2Resp.CatalogVersion != "" && v2Resp.CatalogVersion == s.Knowledge.CatalogVersion {
 					a.ensureKnowledgeSelection(s)
 					return
@@ -231,7 +257,11 @@ func (a *App) requestKnowledgeFeed(s *pane, keepCurrentRange bool) {
 				s.Knowledge.ServerCategoryCounts = v2Resp.CategoryCounts
 				s.Knowledge.ServerBaseTotal = baseTotal
 				s.Knowledge.CatalogVersion = v2Resp.CatalogVersion
-				s.Knowledge.NewCatalogAvailable = false
+				s.Knowledge.LatestChange = v2Resp.LatestChange
+				s.Knowledge.PendingChange = api.KnowledgeChange{}
+				if intent == knowledgeOpenChange && newerKnowledgeChange(v2Resp.LatestChange, target) {
+					s.Knowledge.PendingChange = v2Resp.LatestChange
+				}
 				s.Knowledge.CountsLoaded = true
 				s.Knowledge.CountsError = ""
 				s.Knowledge.Catalog = nil
@@ -243,7 +273,15 @@ func (a *App) requestKnowledgeFeed(s *pane, keepCurrentRange bool) {
 				s.More = v2Resp.HasMore
 				s.Loaded = true
 				a.syncProjectCatalogVersion(p.ID, p.Dataset, v2Resp.CatalogVersion)
-				a.ensureKnowledgeSelection(s)
+				if intent == knowledgeOpenChange {
+					s.ListScroll.Y = 0
+					s.RevealItem = ""
+					s.WidgetList.ScrollTo(0, ui.Start)
+					a.projectUI.InfoOpen = false
+					a.selectItem(s, mapped[0])
+				} else {
+					a.ensureKnowledgeSelection(s)
+				}
 				a.hydrateKnowledgeCards(s)
 			})
 			return

@@ -6,7 +6,10 @@ package native
 
 import (
 	"cmp"
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
+	"maps"
 	"path"
 	"regexp"
 	"slices"
@@ -51,6 +54,8 @@ type BudgetWindow struct {
 	LeadInContext, FormattedText string
 	ClaimedEntryIDs              []string
 	SessionDate                  string
+	ReadOnlyQATexts              []string `json:"read_only_qa_texts,omitempty"`
+	QueryText                    string   `json:"-"`
 }
 
 const (
@@ -663,11 +668,268 @@ func clippedHeadTail(s string, limit int) string {
 	return head + marker + s[tailStart:]
 }
 
+var traceSnippetKeys = [...]string{"exit_code", "exitCode", "error_message", "error", "stderr", "message", "file_path", "path", "command", "cmd", "input"}
+
+func isOpaqueOrSensitiveTraceValue(key, value string) bool {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "password", "passwd", "secret", "token", "access_token", "refresh_token", "api_key", "apikey",
+		"authorization", "cookie", "private_key", "ciphertext", "encrypted", "cipher", "fernet",
+		"signature", "credential", "credentials":
+		return true
+	}
+	value = strings.TrimSpace(value)
+	if strings.HasPrefix(value, "gAAAAA") {
+		decoded, err := base64.URLEncoding.DecodeString(value)
+		if err == nil && len(decoded) >= 57 && decoded[0] == 0x80 {
+			return true
+		}
+	}
+	if parts := strings.SplitN(value, ".", 4); len(parts) == 3 {
+		header, headerErr := base64.RawURLEncoding.DecodeString(parts[0])
+		_, payloadErr := base64.RawURLEncoding.DecodeString(parts[1])
+		_, signatureErr := base64.RawURLEncoding.DecodeString(parts[2])
+		if headerErr == nil && len(header) > 0 && header[0] == '{' && json.Valid(header) && payloadErr == nil && signatureErr == nil {
+			return true
+		}
+	}
+	if begin, _, _ := strings.Cut(value, "\n"); strings.HasPrefix(begin, "-----BEGIN ") && strings.HasSuffix(strings.TrimSpace(begin), "PRIVATE KEY-----") {
+		end := strings.Replace(strings.TrimSpace(begin), "BEGIN", "END", 1)
+		if strings.HasSuffix(value, "\n"+end) {
+			return true
+		}
+	}
+	if media, data, ok := strings.Cut(value, ";base64,"); ok && strings.HasPrefix(media, "data:") && len(value) > 64 {
+		_, err := base64.StdEncoding.DecodeString(data)
+		return err == nil && data != ""
+	}
+	return false
+}
+
+const redactedTraceValue = "[redacted]"
+
+func redactTraceParams(key string, value any) any {
+	text, _ := value.(string)
+	if isOpaqueOrSensitiveTraceValue(key, text) {
+		return redactedTraceValue
+	}
+	switch v := value.(type) {
+	case map[string]any:
+		clean := make(map[string]any, len(v))
+		for key, child := range v {
+			clean[key] = redactTraceParams(key, child)
+		}
+		return clean
+	case []any:
+		clean := make([]any, len(v))
+		for i, child := range v {
+			clean[i] = redactTraceParams("", child)
+		}
+		return clean
+	default:
+		return value
+	}
+}
+
+func writeTraceQueryValues(query *strings.Builder, value any, budget *int) {
+	if *budget <= 1 {
+		return
+	}
+	switch v := value.(type) {
+	case map[string]any:
+		for _, key := range slices.Sorted(maps.Keys(v)) {
+			writeTraceQueryValues(query, v[key], budget)
+		}
+	case []any:
+		for _, child := range v {
+			writeTraceQueryValues(query, child, budget)
+		}
+	case string:
+		if v = strings.TrimSpace(v); v != redactedTraceValue && v != "" {
+			v = clipped(v, *budget-1)
+			query.WriteByte('\n')
+			query.WriteString(v)
+			*budget -= 1 + utf8.RuneCountInString(v)
+		}
+	case float64, int, json.Number, bool:
+		writeTraceQueryValues(query, fmt.Sprint(v), budget)
+	}
+}
+
+func clippedTraceQuote(value string, budget int) string {
+	prefix, truncated := truncateRunes(value, budget)
+	if !truncated {
+		return prefix
+	}
+	end := 0
+	for i, r := range prefix {
+		switch {
+		case unicode.IsSpace(r):
+			end = i
+		case strings.ContainsRune("。，；：、！？）】」》", r):
+			end = i + utf8.RuneLen(r)
+		}
+	}
+	if next, _ := utf8.DecodeRuneInString(value[len(prefix):]); unicode.IsSpace(next) {
+		end = len(prefix)
+	}
+	if end > 0 {
+		return strings.TrimSpace(prefix[:end])
+	}
+	if hasHan(value) && !strings.ContainsFunc(value, func(r rune) bool {
+		return unicode.IsSpace(r) || strings.ContainsRune("。，；：、！？）】」》", r)
+	}) {
+		return prefix
+	}
+	return ""
+}
+
+var distillTraceKeys = [...]string{"exit_code", "exitCode", "status", "error_message", "error", "stderr", "test_summary", "summary", "message", "file_path", "path", "command", "cmd", "input"}
+
+func explorationRunKey(trace RawEntryRow) string {
+	if ClassifyTracePhase(trace) != PhaseExplore {
+		return ""
+	}
+	tool, params := toolTrace(trace)
+	response, _ := trace.Payload["method_return_value"].(map[string]any)
+	result, _ := trace.Payload["result"].(map[string]any)
+	for _, fields := range []map[string]any{trace.Payload, response, result} {
+		switch strings.ToLower(field(fields, "status")) {
+		case "", "success", "succeeded", "ok", "unknown":
+		default:
+			return ""
+		}
+		for _, key := range []string{"error", "error_message", "stderr", "test_summary", "is_error", "isError", "failed", "timed_out", "exit_code", "exitCode"} {
+			switch fmt.Sprint(fields[key]) {
+			case "<nil>", "", "0", "false":
+			default:
+				return ""
+			}
+		}
+	}
+	key := strings.ToLower(tool)
+	if shellTools[key] {
+		for _, fieldName := range []string{"command", "cmd", "input"} {
+			if command := strings.Fields(field(params, fieldName)); len(command) > 0 {
+				program := strings.ToLower(path.Base(command[0]))
+				if readOnlyPrograms[program] || program == "git" {
+					return key + "/" + program
+				}
+				return ""
+			}
+		}
+	}
+	return key
+}
+
+var backgroundMarkers = strings.NewReplacer("[#", "［#", "[entry_id=", "［entry_id=", "</background_context>", "＜/background_context>")
+
+var verificationSummaryPattern = regexp.MustCompile(`(?i)^(FAIL|PASS|ok[[:space:]]|FAILED|[0-9]+ (passed|failed|tests?)|test result:|tests?:|test suites:)`)
+
+func verificationSummary(output string) string {
+	var summary string
+	for line := range strings.SplitSeq(output, "\n") {
+		line = strings.TrimSpace(line)
+		if verificationSummaryPattern.MatchString(line) {
+			summary = line
+		}
+	}
+	return summary
+}
+
+func distillTraceSnippet(trace RawEntryRow) string {
+	snippet, _ := distillTraceContent(trace)
+	return snippet
+}
+
+func distillTraceContent(trace RawEntryRow) (string, string) {
+	tool, params := toolTrace(trace)
+	response, _ := trace.Payload["method_return_value"].(map[string]any)
+	result, _ := trace.Payload["result"].(map[string]any)
+	var summary, query strings.Builder
+	var toolText string
+	if !isOpaqueOrSensitiveTraceValue("", tool) {
+		toolText = clipped(strings.TrimSpace(tool), 160)
+	}
+	summary.WriteString(toolText)
+	query.WriteString(toolText)
+	remaining := 400 - utf8.RuneCountInString(toolText)
+	source := sourceEntryTexts{Kind: RawEntryKindTrace, ToolValues: traceSourceValues(trace.Payload)}
+	hasField := false
+	writeField := func(label, value string, includeInQuery bool) {
+		n := utf8.RuneCountInString(label + value)
+		if value == "" || n > remaining {
+			return
+		}
+		hasField = true
+		summary.WriteString(label)
+		summary.WriteString(value)
+		remaining -= n
+		if includeInQuery {
+			query.WriteByte('\n')
+			query.WriteString(value)
+		}
+	}
+	appendField := func(key, value string, limit int) {
+		contextLabel := "\n" + key + ": "
+		if isOpaqueOrSensitiveTraceValue(key, value) {
+			writeField(contextLabel, redactedTraceValue, false)
+			return
+		}
+		value = strings.TrimSpace(value)
+		quoteLabel := "\n" + key + " (quote the value only):\n"
+		budget := min(limit, remaining-utf8.RuneCountInString(quoteLabel))
+		if budget >= minSourcePhraseRunes {
+			quote := clippedTraceQuote(value, budget)
+			if matchesSourcePhrase(source, "tool", quote) {
+				writeField(quoteLabel, quote, true)
+				return
+			}
+		}
+		budget = min(limit, remaining-utf8.RuneCountInString(contextLabel))
+		if budget > 0 {
+			writeField(contextLabel, clipped(value, budget), true)
+		}
+	}
+	if detail, ok := trace.Payload["method_return_value"].(string); ok && field(trace.Payload, "status") == "error" {
+		appendField("error", detail, 120)
+	}
+	if ClassifyTracePhase(trace) == PhaseVerify {
+	findSummary:
+		for _, fields := range []map[string]any{response, result, trace.Payload} {
+			for _, key := range []string{"test_summary", "summary", "stdout", "output"} {
+				if line := verificationSummary(field(fields, key)); line != "" {
+					appendField("test_summary", line, 120)
+					break findSummary
+				}
+			}
+		}
+	}
+	for _, key := range distillTraceKeys {
+		for _, fields := range []map[string]any{response, result, trace.Payload, params} {
+			switch v := fields[key].(type) {
+			case string:
+				appendField(key, v, 160)
+			case float64, int, json.Number, bool:
+				writeField("\n"+key+": ", fmt.Sprint(v), true)
+			default:
+				continue
+			}
+			break
+		}
+	}
+	if !hasField && len(params) > 0 {
+		clean := redactTraceParams("", params)
+		summary.WriteString(clipped("\nParameters (context): "+jsonList(clean), remaining))
+		writeTraceQueryValues(&query, clean, &remaining)
+	}
+	return summary.String(), strings.TrimSpace(query.String())
+}
+
 func traceSnippet(trace RawEntryRow) string {
 	tool, params := toolTrace(trace)
 	response, _ := trace.Payload["method_return_value"].(map[string]any)
 	var parts []string
-	for _, key := range []string{"exit_code", "exitCode", "error_message", "error", "stderr", "message", "file_path", "path", "command", "cmd", "input"} {
+	for _, key := range traceSnippetKeys {
 		for _, fields := range []map[string]any{params, trace.Payload, response} {
 			if value := fields[key]; value != nil && value != "" {
 				parts = append(parts, fmt.Sprintf("%s=%s", key, clipped(fmt.Sprint(value), 160)))
@@ -703,24 +965,88 @@ func turnHeader(turn Turn) string {
 	return header
 }
 
-// PackBudgetWindows packs only claimed entries. QA context on continued and
-// trace-only turns has no entry tag and cannot be cited by a lesson.
+type windowFragment struct {
+	ids         []string
+	text, query string
+	readOnly    string
+	exploration string
+	qa          bool
+	phaseStart  int
+	phaseLabel  string
+}
+
+type windowQAContext struct {
+	label, header, question, answer string
+}
+
+func renderWindowLeadIn(blocks []windowQAContext, budget int) (string, []string, bool) {
+	const userLabel, assistantLabel = "User: ", "\nAssistant: "
+	var leadIn strings.Builder
+	var texts []string
+	var labels int
+	allFit := true
+	for i, block := range blocks {
+		n := utf8.RuneCountInString(block.label)
+		// Leave room for text and a newline after each association label.
+		if labels+n+(i+1)*(len(userLabel)+2) > budget {
+			blocks = blocks[:i]
+			allFit = false
+			break
+		}
+		labels += n
+	}
+	for i, block := range blocks {
+		labelRunes := utf8.RuneCountInString(block.label)
+		bodyBudget := (budget - labels) / (len(blocks) - i)
+		body := clipped(block.header, bodyBudget)
+		leadIn.WriteString(block.label)
+		bodyRunes := utf8.RuneCountInString(body)
+		separatorRunes := 0
+		if !strings.HasSuffix(body, "\n") {
+			if bodyRunes == bodyBudget {
+				bodyRunes--
+				body = clipped(body, bodyRunes)
+			}
+			separatorRunes = 1
+		}
+		leadIn.WriteString(body)
+		if separatorRunes > 0 {
+			leadIn.WriteByte('\n')
+		}
+		if question := clipped(block.question, max(0, bodyRunes-len(userLabel))); question != "" {
+			texts = append(texts, question)
+		}
+		answerStart := len(userLabel) + utf8.RuneCountInString(block.question) + len(assistantLabel)
+		if answer := clipped(block.answer, max(0, bodyRunes-answerStart)); answer != "" {
+			texts = append(texts, answer)
+		}
+		budget -= labelRunes + bodyRunes + separatorRunes
+		labels -= labelRunes
+	}
+	return leadIn.String(), texts, allFit
+}
+
+// PackBudgetWindows packs claimed entries in turn order, with read-only QA
+// context kept separate from the tagged evidence.
 func PackBudgetWindows(turns []Turn, expected []string, maxWindows int) ([]BudgetWindow, []string) {
-	claimed := map[string]bool{}
+	remaining := make(map[string]bool, len(expected))
 	for _, id := range expected {
-		claimed[id] = true
+		remaining[id] = true
 	}
 	take := func(id string) bool {
-		if !claimed[id] {
+		if !remaining[id] {
 			return false
 		}
-		delete(claimed, id)
+		delete(remaining, id)
 		return true
 	}
+
 	var windows []BudgetWindow
 	var deferred []string
 	var active BudgetWindow
-	var priorHeader string
+	var contexts []windowQAContext
+	var ordinal int
+	var prior windowQAContext
 	flush := func() {
 		if len(active.ClaimedEntryIDs) == 0 {
 			return
@@ -731,61 +1057,119 @@ func PackBudgetWindows(turns []Turn, expected []string, maxWindows int) ([]Budge
 			active.WindowIndex = len(windows)
 			windows = append(windows, active)
 		}
-		active = BudgetWindow{}
+		active, contexts, ordinal = BudgetWindow{}, nil, 0
 	}
 	for _, turn := range turns {
-		header := turnHeader(turn)
-		qa := take(turn.QAEntryID)
-		usedHeader := false
-		add := func(id, label, text string, qaTag bool) {
-			prefix := ""
-			if !usedHeader {
-				prefix = header
-			}
-			if qaTag {
-				prefix = "[entry_id=" + turn.QAEntryID + "] " + prefix
-			}
-			if len(active.ClaimedEntryIDs) > 0 && (len(active.ClaimedEntryIDs) == MaxEntriesPerWindow ||
-				utf8.RuneCountInString(active.FormattedText+prefix+text)+utf8.RuneCountInString(active.LeadInContext) > DefaultWindowMaxChars) {
-				flush()
-				if label != "" && !strings.HasPrefix(text, label) {
-					text = label + text
-				}
-				prefix = header
-				if qaTag {
-					prefix = "[entry_id=" + turn.QAEntryID + "] " + prefix
-				}
-			}
-			if len(active.ClaimedEntryIDs) == 0 {
-				active.LeadInContext = clipped(priorHeader, MaxLeadInRunes)
-			}
-			active.FormattedText += prefix + text
-			active.ClaimedEntryIDs = append(active.ClaimedEntryIDs, id)
-			if turn.ContextDate > active.SessionDate {
-				active.SessionDate = turn.ContextDate
-			}
-			usedHeader = true
+		qaContext := windowQAContext{
+			header:   turnHeader(turn),
+			question: clippedHeadTail(turn.Request, MaxQAQuestionRunes),
+			answer:   clippedHeadTail(turn.FinalAnswer, MaxQAAnswerRunes),
 		}
-		if qa {
-			add(turn.QAEntryID, "", "", true)
+		hasContext := strings.TrimSpace(turn.Request+turn.FinalAnswer+turn.Feedback) != ""
+		started, inWindow := false, false
+		lastPhase := -1
+		add := func(fragment windowFragment) {
+			for {
+				nextOrdinal := ordinal
+				nextContexts := contexts
+				var section string
+				if !inWindow {
+					nextOrdinal++
+					turnLabel := fmt.Sprintf("Turn %d", nextOrdinal)
+					heading := turnLabel
+					if started {
+						heading += " (continued)"
+					}
+					section = "[" + heading + "]\n"
+					switch {
+					case !fragment.qa && hasContext:
+						block := qaContext
+						block.label = "[Context for " + turnLabel + " — read-only, do not cite]\n"
+						nextContexts = append(slices.Clip(contexts), block)
+					case fragment.qa && ordinal == 0 && prior.header != "":
+						nextContexts = []windowQAContext{prior}
+					}
+				}
+				if fragment.phaseLabel != "" && (!inWindow || lastPhase != fragment.phaseStart) {
+					section += fragment.phaseLabel
+				}
+				if fragment.readOnly != "" {
+					nextContexts = append(slices.Clip(nextContexts), windowQAContext{label: "Feedback (read-only context): ", header: fragment.readOnly})
+				}
+				first := len(active.ClaimedEntryIDs) + 1
+				tag := fmt.Sprintf("[#%d]", first)
+				text := tag + " " + fragment.text
+				if fragment.qa {
+					text = fmt.Sprintf("%s [role=user] User: %s\n%s [role=assistant] Assistant: %s\n",
+						tag, qaContext.question, tag, qaContext.answer)
+				}
+				if fragment.exploration != "" {
+					text = fmt.Sprintf("[#%d]–[#%d] %d consecutive read-only operations (%s)\n",
+						first, first+len(fragment.ids)-1, len(fragment.ids), fragment.exploration)
+				}
+				nextFormatted := active.FormattedText + section + text
+				nextLeadIn, readOnlyQA, allContextsFit := renderWindowLeadIn(nextContexts, MaxLeadInRunes)
+				formattedRunes := utf8.RuneCountInString(nextFormatted)
+				if len(active.ClaimedEntryIDs) > 0 && (!allContextsFit || len(active.ClaimedEntryIDs)+len(fragment.ids) > MaxEntriesPerWindow ||
+					formattedRunes+utf8.RuneCountInString(nextLeadIn) > DefaultWindowMaxChars) {
+					flush()
+					inWindow = false
+					continue
+				}
+				if available := DefaultWindowMaxChars - formattedRunes; utf8.RuneCountInString(nextLeadIn) > available {
+					nextLeadIn, readOnlyQA, _ = renderWindowLeadIn(nextContexts, available)
+				}
+				active.FormattedText, active.LeadInContext, active.ReadOnlyQATexts = nextFormatted, backgroundMarkers.Replace(nextLeadIn), readOnlyQA
+				if fragment.query != "" {
+					if active.QueryText != "" {
+						active.QueryText += "\n"
+					}
+					active.QueryText += fragment.query
+				}
+				active.ClaimedEntryIDs = append(active.ClaimedEntryIDs, fragment.ids...)
+				active.SessionDate = max(active.SessionDate, turn.ContextDate)
+				contexts, ordinal = nextContexts, nextOrdinal
+				started, inWindow, lastPhase = true, true, fragment.phaseStart
+				return
+			}
+		}
+		if take(turn.QAEntryID) {
+			query := clipped(turn.Request, MaxQAQuestionRunes) + "\n" + clipped(turn.FinalAnswer, MaxQAAnswerRunes)
+			add(windowFragment{ids: []string{turn.QAEntryID}, query: strings.TrimSpace(query), qa: true,
+				readOnly: clipped(turn.Feedback, MaxLeadInRunes)})
 		}
 		for _, block := range BuildPhaseBlocks(turn.Traces) {
 			label := fmt.Sprintf("[Phase: %s, %d ops]\n", block.Phase, block.End-block.Start)
-			needsLabel := true
-			for _, trace := range turn.Traces[block.Start:block.End] {
+			for i := block.Start; i < block.End; {
+				trace := turn.Traces[i]
+				i++
 				if !take(trace.ID) {
 					continue
 				}
-				text := fmt.Sprintf("[entry_id=%s] %s\n", trace.ID, traceSnippet(trace))
-				if needsLabel {
-					text = label + text
+				fragment := windowFragment{ids: []string{trace.ID}, phaseStart: block.Start, phaseLabel: label}
+				key := explorationRunKey(trace)
+				limit := max(1, MaxEntriesPerWindow-len(active.ClaimedEntryIDs))
+				for key != "" && i < block.End && len(fragment.ids) < limit {
+					next := turn.Traces[i]
+					if !remaining[next.ID] || explorationRunKey(next) != key {
+						break
+					}
+					take(next.ID)
+					fragment.ids = append(fragment.ids, next.ID)
+					i++
 				}
-				add(trace.ID, label, text, false)
-				needsLabel = false
+				if len(fragment.ids) > 1 {
+					fragment.exploration = clipped(key, 100)
+				} else {
+					snippet, query := distillTraceContent(trace)
+					fragment.text, fragment.query = snippet+"\n", query
+				}
+				add(fragment)
 			}
 		}
-		if strings.TrimSpace(turn.Request+turn.FinalAnswer) != "" {
-			priorHeader = header
+		if hasContext {
+			prior = qaContext
+			prior.label = "[Prior turn context — read-only, do not cite]\n"
 		}
 	}
 	flush()

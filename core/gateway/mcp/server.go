@@ -26,6 +26,7 @@ type RememberRequest struct {
 	UserID         string
 	ReceiptUser    string
 	Kind           engine.IngestKind
+	Automatic      bool
 	Content        any
 	RawContent     any
 	SessionID      string
@@ -69,10 +70,10 @@ type RememberService interface {
 
 type Config struct {
 	Store                   *domain.Store
+	Unified                 *domain.UnifiedStore
 	Engine                  engine.MemoryEngine
 	RememberService         RememberService
 	Archive                 ArchiveReader
-	FileReads               FileReadReader
 	RegistryLocker          sync.Locker
 	SearchTimeout           time.Duration
 	SecretReader            func(path string) ([]byte, error)
@@ -94,14 +95,18 @@ type Server struct {
 }
 
 func NewServer(cfg Config) (*Server, error) {
-	if cfg.Store == nil || cfg.Engine == nil {
+	if (cfg.Store == nil && cfg.Unified == nil) || cfg.Engine == nil {
 		return nil, domain.ErrInvalidArgument
 	}
 	if cfg.SearchTimeout <= 0 {
 		cfg.SearchTimeout = 15 * time.Second
 	}
+	var store agentauth.AgentLister = cfg.Store
+	if cfg.Unified != nil {
+		store = cfg.Unified
+	}
 	auth := agentauth.New(agentauth.Config{
-		Store:        cfg.Store,
+		Store:        store,
 		SecretReader: cfg.SecretReader,
 	})
 	s := &Server{

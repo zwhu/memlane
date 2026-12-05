@@ -569,14 +569,14 @@ func TestOverviewOpenAnchoredAtIndexZeroDoesNotAutoPrependAvalanche(t *testing.T
 	a.navigate("知识", 0)
 	s := a.state()
 	drainReading(t, updates, func() bool { return !s.Loading })
-	s.Knowledge.NewCatalogAvailable = true
+	s.Knowledge.PendingChange.DocID = "previous"
 
 	d := Document{ID: "k-096", Dataset: "ds", Name: "Knowledge k-096"}
 	a.openOverviewItem(Item{ID: d.ID, Dataset: d.Dataset, Kind: "知识", Title: d.Name, Document: &d})
 	s = a.state()
 	drainReading(t, updates, func() bool { return !s.Loading && !s.Reading })
 
-	if s.Knowledge.NewCatalogAvailable {
+	if s.Knowledge.PendingChange.DocID != "" {
 		t.Fatal("locateOverviewItem left stale NewCatalogAvailable banner visible")
 	}
 	if !s.Knowledge.HasPrev || len(s.Items) != 30 || s.Items[0].ID != "k-096" {

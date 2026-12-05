@@ -90,25 +90,68 @@ const (
 )
 
 type ExtractRequest struct {
-	Scope               Scope                     `json:"scope"`
-	DocIDs              []string                  `json:"doc_ids"`
-	SessionIDs          []string                  `json:"session_ids"`
-	ExpectedModelDigest string                    `json:"expected_model_digest"`
-	OutputLanguage      string                    `json:"output_language"`
-	Mode                ExtractMode               `json:"mode"`
-	ExpectedEntryIDs    []string                  `json:"expected_entry_ids,omitempty"`
-	ToolGraphScope      []ToolGraphSessionPreview `json:"tool_graph_scope,omitempty"`
-	OnDispatched        func() error              `json:"-"`
-	AttemptID           string                    `json:"attempt_id,omitempty"`
-	OnEnginePhase       func(string) error        `json:"-"`
+	SQLiteHandles   SQLiteHandles   `json:"-"`
+	OnGroupCommitTx OnGroupCommitTx `json:"-"`
+	// PrepareGroupCommit receives the engine's exact group membership before OnGroupCommitTx.
+	PrepareGroupCommit   func(groupKey string, entryIDs []string) error `json:"-"`
+	OnDocCommitTx        OnDocCommitTx                                  `json:"-"`
+	Scope                Scope                                          `json:"scope"`
+	DocIDs               []string                                       `json:"doc_ids"`
+	SessionIDs           []string                                       `json:"session_ids"`
+	ExpectedModelDigest  string                                         `json:"expected_model_digest"`
+	OutputLanguage       string                                         `json:"output_language"`
+	Mode                 ExtractMode                                    `json:"mode"`
+	CaptureAgentID       string                                         `json:"-"`
+	CaptureArchiveUserID string                                         `json:"-"`
+	ExpectedEntryIDs     []string                                       `json:"expected_entry_ids,omitempty"`
+	ToolGraphScope       []ToolGraphSessionPreview                      `json:"tool_graph_scope,omitempty"`
+	OnDispatched         func() error                                   `json:"-"`
+	AttemptID            string                                         `json:"attempt_id,omitempty"`
+	// Session work is identified independently of the transport attempt.
+	SessionWorkID            string `json:"session_work_id,omitempty"`
+	SessionRetryID           string `json:"session_retry_id,omitempty"`
+	PreviousSessionAttemptID string `json:"-"`
+	// Work authorization gates new model requests. Result authorization
+	// rechecks the lease, source access and actor ACL for issued requests.
+	AuthorizeSessionWork    func(context.Context) error               `json:"-"`
+	AuthorizeSessionResult  func(context.Context) error               `json:"-"`
+	GuardSessionPublication func(context.Context, func() error) error `json:"-"`
+	// General extraction authorization and publication guards apply to both
+	// ExtractModeSessions and ExtractModeDocuments. When unset, sessions and
+	// documents fall back to AuthorizeSessionWork, AuthorizeSessionResult, and
+	// GuardSessionPublication for backward compatibility.
+	AuthorizeWork    func(context.Context) error               `json:"-"`
+	AuthorizeResult  func(context.Context) error               `json:"-"`
+	GuardPublication func(context.Context, func() error) error `json:"-"`
+	// AutomaticConflictReview enforces the persisted due-time and retry-exhaustion
+	// gate under the dataset lock when Mode == ExtractModeConflictReview.
+	// Manual conflict review callers leave this false.
+	AutomaticConflictReview bool               `json:"automatic_conflict_review,omitempty"`
+	OnEnginePhase           func(string) error `json:"-"`
+}
+
+// ExtractionDiagnostic contains schema positions and enum values only.
+type ExtractionDiagnostic struct {
+	Group          int    `json:"group,omitempty"`
+	Code           string `json:"code"`
+	Field          string `json:"field,omitempty"`
+	Role           string `json:"role,omitempty"`
+	Reason         string `json:"reason,omitempty"`
+	SourcePosition int    `json:"source_position,omitempty"`
+	OtherPosition  int    `json:"other_position,omitempty"`
 }
 
 type ExtractResult struct {
-	OK              bool     `json:"ok"`
-	TouchedDocIDs   []string `json:"touched_doc_ids"`
-	ModelDigest     string   `json:"model_digest"`
-	PipelineRunID   string   `json:"pipeline_run_id"`
-	CoveredEntryIDs []string `json:"covered_entry_ids,omitempty"`
+	OK              bool                   `json:"ok"`
+	TouchedDocIDs   []string               `json:"touched_doc_ids"`
+	ModelDigest     string                 `json:"model_digest"`
+	PipelineRunID   string                 `json:"pipeline_run_id"`
+	CoveredEntryIDs []string               `json:"covered_entry_ids,omitempty"`
+	ModelCalls      int                    `json:"model_calls,omitempty"`
+	ReusedGroups    int                    `json:"reused_groups,omitempty"`
+	PendingGroups   int                    `json:"pending_groups,omitempty"`
+	Diagnostics     []ExtractionDiagnostic `json:"diagnostics,omitempty"`
+	Failure         *ExtractionDiagnostic  `json:"failure,omitempty"`
 }
 
 type SearchMode string

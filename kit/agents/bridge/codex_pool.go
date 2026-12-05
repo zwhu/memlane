@@ -25,7 +25,7 @@ type codexPoolConfig struct {
 	idleTimeout      time.Duration
 	maxIdlePerKey    int
 	sweepInterval    time.Duration
-	now              func() time.Time
+	elapsed          func() time.Duration
 }
 
 func defaultCodexPoolConfig() codexPoolConfig {
@@ -34,7 +34,7 @@ func defaultCodexPoolConfig() codexPoolConfig {
 		idleTimeout:      defaultCodexIdleTimeout,
 		maxIdlePerKey:    defaultCodexMaxIdlePerKey,
 		sweepInterval:    defaultCodexSweepInterval,
-		now:              time.Now,
+		elapsed:          elapsedNow,
 	}
 }
 
@@ -126,7 +126,7 @@ type codexWorker struct {
 	w          workspace
 	rpc        rpc
 	uses       int
-	lastUsedAt time.Time
+	lastUsedAt time.Duration
 	idleCancel chan struct{}
 	closeOnce  sync.Once
 	clean      bool
@@ -152,14 +152,14 @@ func (w *codexWorker) destroy() bool {
 	return w.destroyWithErr(&discard)
 }
 
-func (w *codexWorker) runTurn(ctx context.Context, opts ExecOptions, req *ParsedRequest, provider string) (out string, turnSent bool, err error) {
-	w.rpc.received = 0
-	w.rpc.process.Clock.Reset(opts.IdleTimeout)
+func (w *codexWorker) runTurn(ctx context.Context, opts ExecOptions, req *ParsedRequest, provider string, reqClock *ActivityClock) (out string, turnSent bool, err error) {
+	w.rpc.bytesReceived = 0
+	w.rpc.issued = false
 	instructions := "Complete only this isolated model request."
 	if provider == "trae" {
 		instructions += " Return only the JSON object constrained by outputSchema, without Markdown. For a text envelope put the answer in its text field. Required output schema: " + encodeJSON(req.TransportSchema)
 	}
-	start, e := w.rpc.call(ctx, "thread/start", map[string]any{
+	start, e := w.rpc.call(ctx, reqClock, "thread/start", map[string]any{
 		"cwd": w.w.task, "runtimeWorkspaceRoots": []any{}, "permissions": opts.PermissionProfile,
 		"model": opts.Model, "modelProvider": provider, "approvalPolicy": "never", "ephemeral": true,
 		"allowProviderModelFallback": false, "dynamicTools": []any{}, "baseInstructions": req.System, "developerInstructions": instructions,
@@ -174,16 +174,15 @@ func (w *codexWorker) runTurn(ctx context.Context, opts ExecOptions, req *Parsed
 		object(start["activePermissionProfile"])["id"] != opts.PermissionProfile {
 		return "", false, fault("codex_model_or_permissions_changed")
 	}
-	turnSent = true
-	id, e := w.rpc.request(ctx, "turn/start", map[string]any{
+	id, e := w.rpc.request(ctx, reqClock, "turn/start", map[string]any{
 		"threadId": thread.thread, "input": []any{map[string]any{"type": "text", "text": req.Prompt, "text_elements": []any{}}},
 		"outputSchema": req.TransportSchema, "permissions": opts.PermissionProfile,
 	})
 	if e != nil {
-		return "", true, e
+		return "", w.rpc.issued, e
 	}
 	for {
-		row, e := w.rpc.read(ctx)
+		row, e := w.rpc.read(ctx, reqClock)
 		if e != nil {
 			if w.rpc.interrupted(e) && thread.thread != "" && thread.active() != "" {
 				w.rpc.interrupt(map[string]any{
@@ -194,17 +193,23 @@ func (w *codexWorker) runTurn(ctx context.Context, opts ExecOptions, req *Parsed
 			}
 			return "", true, e
 		}
-		finished, e := thread.consume(row, id, opts)
+		finished, progressed, e := thread.consume(row, id, opts)
 		if e != nil {
-			return "", true, e
+			return "", true, withPhase(e, DispatchPhaseTerminal)
+		}
+		if progressed {
+			reqClock.Touch()
 		}
 		if finished {
 			break
 		}
 	}
 	out, e = ValidateOutput(thread.final, req.OriginalSchema, req.TransportSchema, MaxBodyBytes)
+	if err := w.rpc.check(ctx, reqClock); err != nil {
+		return "", true, err
+	}
 	if e != nil {
-		return "", true, fault("codex_schema_failed")
+		return "", true, outputSchemaFault("codex_schema_failed", e)
 	}
 	return out, true, nil
 }
@@ -223,8 +228,8 @@ type codexWorkerPool struct {
 }
 
 func newCodexWorkerPool(cfg codexPoolConfig) *codexWorkerPool {
-	if cfg.now == nil {
-		cfg.now = time.Now
+	if cfg.elapsed == nil {
+		cfg.elapsed = elapsedNow
 	}
 	if cfg.sweepInterval <= 0 {
 		if cfg.idleTimeout > 0 {
@@ -324,13 +329,13 @@ func (p *codexWorkerPool) acquire(scope codexPoolScope, key codexPoolKey) (*code
 	}
 	p.scopeKey[scope] = key
 
-	now := p.cfg.now()
+	now := p.cfg.elapsed()
 	bucket := p.idle[key]
 	for len(bucket) > 0 {
 		last := bucket[len(bucket)-1]
 		bucket = bucket[:len(bucket)-1]
 		detachIdleLocked(last)
-		if !last.alive() || p.cfg.idleTimeout <= 0 || now.Sub(last.lastUsedAt) >= p.cfg.idleTimeout {
+		if !last.alive() || p.cfg.idleTimeout <= 0 || now-last.lastUsedAt >= p.cfg.idleTimeout {
 			stale = append(stale, last)
 			continue
 		}
@@ -373,7 +378,7 @@ func (p *codexWorkerPool) release(w *codexWorker) {
 		len(p.idle[w.key]) < p.cfg.maxIdlePerKey &&
 		w.alive()
 	if canPool {
-		w.lastUsedAt = p.cfg.now()
+		w.lastUsedAt = p.cfg.elapsed()
 		stop := make(chan struct{})
 		w.idleCancel = stop
 		p.idle[w.key] = append(p.idle[w.key], w)
@@ -469,11 +474,11 @@ func (p *codexWorkerPool) sweep(stop chan struct{}) bool {
 		p.mu.Unlock()
 		return false
 	}
-	now := p.cfg.now()
+	now := p.cfg.elapsed()
 	for key, bucket := range p.idle {
 		var keep []*codexWorker
 		for _, w := range bucket {
-			if !w.alive() || p.cfg.idleTimeout <= 0 || now.Sub(w.lastUsedAt) >= p.cfg.idleTimeout {
+			if !w.alive() || p.cfg.idleTimeout <= 0 || now-w.lastUsedAt >= p.cfg.idleTimeout {
 				detachIdleLocked(w)
 				expired = append(expired, w)
 			} else {

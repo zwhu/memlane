@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strconv"
 	"strings"
 )
 
@@ -61,6 +60,8 @@ type CaptureReceipt struct {
 	Status, UpdatedAt                                                                      string
 }
 
+const RememberCaptureOrigin = rememberCaptureOrigin
+
 type CaptureInboxItem struct {
 	ID, ProjectID, DatasetID, AgentID, SessionID, MessageID, CaptureKey, Kind, PayloadJSON string
 	Status, LastError, LastErrorAt                                                         string
@@ -68,9 +69,20 @@ type CaptureInboxItem struct {
 	CreatedAt, UpdatedAt                                                                   string
 }
 
+type CaptureTaskDetail struct {
+	Item                  CaptureInboxItem
+	Receipt               CaptureReceipt
+	HasReceipt            bool
+	DocumentID            string
+	ArchiveState          string
+	ExtractWorkPhase      string
+	ExtractEngineResultAt string
+	ExtractResultUnknown  bool
+}
+
 type SessionFlushJob struct {
 	ID, ProjectID, DatasetID, SessionID string
-	AttemptID                           string
+	AttemptID, PreviousAttemptID        string
 	EntryIDs                            []string
 	ToolEvidenceIDs                     []string
 	Status, LastError, LastErrorAt      string
@@ -94,16 +106,24 @@ type CaptureArchiveInput struct {
 	ParentSessionID, SubagentRole, AuxiliaryKind        string
 	AuxiliaryTurnID, StopHash, AnswerHash, QuestionHash string
 	ExplicitManual                                      bool
-	FileReads                                           []CaptureFileReadInput
+}
+
+type LegacyTraceFallback struct {
+	CaptureKey, MessageID, InboxID string
+	Digest                         string
 }
 
 type EnqueueCaptureInput struct {
-	Receipt         CaptureReceipt
-	Inbox           CaptureInboxItem
-	SessionBinding  *SessionBinding
-	SessionRelation *SessionRelation
-	Archive         *CaptureArchiveInput
-	Limits          CaptureLimits
+	LegacyTraceFallbacks       []LegacyTraceFallback
+	PreviousTraceDigests       []string
+	PreviousPrimaryTraceDigest string
+	LegacyTraceDigest          func(firstEventTime string) string
+	Receipt                    CaptureReceipt
+	Inbox                      CaptureInboxItem
+	SessionBinding             *SessionBinding
+	SessionRelation            *SessionRelation
+	Archive                    *CaptureArchiveInput
+	Limits                     CaptureLimits
 }
 
 type EnqueueCaptureResult struct {
@@ -210,14 +230,20 @@ func (s *Store) ReserveAndEnqueueCapture(ctx context.Context, in EnqueueCaptureI
 type rememberCaptureOptions struct {
 	legacyDigests []string
 	claimInline   bool
+	archiveErr    error
 }
 
 // SubmitRememberCapture gives explicit saves a pollable task and optionally claims
 // a newly submitted task for immediate processing. Replays stay with the inbox worker.
 func (s *Store) SubmitRememberCapture(ctx context.Context, in EnqueueCaptureInput, legacyDigests []string, claimInline bool) (EnqueueCaptureResult, error) {
+	var archiveErr error
+	if isRememberArchiveKind(in.Inbox.Kind) {
+		in.Archive, in.Inbox.PayloadJSON, archiveErr = prepareRememberArchive(in.Inbox.Kind, in.Inbox.PayloadJSON)
+	}
 	return s.submitCapture(ctx, in, &rememberCaptureOptions{
 		legacyDigests: legacyDigests,
 		claimInline:   claimInline,
+		archiveErr:    archiveErr,
 	})
 }
 
@@ -262,8 +288,41 @@ func (s *Store) submitCapture(ctx context.Context, in EnqueueCaptureInput, remem
 		if err != nil && !errors.Is(err, ErrNotFound) {
 			return err
 		}
-		if replay && !receiptScopeMatches(existing, r, legacyDigests...) {
-			return fmt.Errorf("capture receipt scope or payload changed: %w", ErrConflict)
+		matchedLegacy := false
+		for _, fallback := range in.LegacyTraceFallbacks {
+			if replay {
+				break
+			}
+			prior, err := getCaptureReceipt(ctx, tx, fallback.CaptureKey)
+			if err != nil && !errors.Is(err, ErrNotFound) {
+				return err
+			}
+			if err == nil {
+				old := in
+				old.Receipt.CaptureKey, old.Receipt.MessageID = fallback.CaptureKey, fallback.MessageID
+				old.Inbox.CaptureKey, old.Inbox.MessageID, old.Inbox.ID = fallback.CaptureKey, fallback.MessageID, fallback.InboxID
+				match := prior.PayloadSHA256 == fallback.Digest && receiptScopeMatches(prior, old.Receipt, old.PreviousTraceDigests...)
+				if !match && prior.PayloadSHA256 == fallback.Digest {
+					match, err = bindLegacyTraceReceipt(ctx, tx, old, prior)
+					if err != nil {
+						return err
+					}
+				}
+				if match {
+					in, r, item, existing, replay = old, old.Receipt, old.Inbox, prior, true
+					matchedLegacy = true
+				}
+			}
+		}
+		legacyDigests = append(legacyDigests, in.PreviousTraceDigests...)
+		if replay && !matchedLegacy && !receiptScopeMatches(existing, r, legacyDigests...) {
+			match, err := bindLegacyTraceReceipt(ctx, tx, in, existing)
+			if err != nil {
+				return err
+			}
+			if !match {
+				return fmt.Errorf("capture receipt scope or payload changed: %w", ErrConflict)
+			}
 		}
 		if replay && in.Archive != nil {
 			var parent, role, policy string
@@ -275,13 +334,23 @@ func (s *Store) submitCapture(ctx context.Context, in EnqueueCaptureInput, remem
 				return fmt.Errorf("capture session relation changed: %w", ErrConflict)
 			}
 		}
-		if in.Archive != nil {
+		if in.Archive != nil || remember != nil && isRememberArchiveKind(item.Kind) {
 			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM conversation INDEXED BY idx_capture_messages_deleted_session
 				WHERE record_kind='message' AND archive_state='deleted' AND `+captureArchiveScopeSQL+`)`,
 				item.DatasetID, item.SessionID, item.AgentID, r.UserID).Scan(&out.Deleted); err != nil {
 				return err
 			}
-			if out.Deleted && !replay {
+			if out.Deleted && (!replay || remember != nil) {
+				return fmt.Errorf("capture session was deleted: %w", ErrConflict)
+			}
+		}
+
+		if replay && remember != nil && isRememberArchiveKind(item.Kind) {
+			var deleted bool
+			if err := tx.QueryRowContext(ctx, `SELECT archive_state='deleted' FROM capture_messages WHERE capture_key=?`, r.CaptureKey).Scan(&deleted); err != nil {
+				return err
+			}
+			if deleted {
 				return fmt.Errorf("capture session was deleted: %w", ErrConflict)
 			}
 		}
@@ -340,6 +409,10 @@ func (s *Store) submitCapture(ctx context.Context, in EnqueueCaptureInput, remem
 			// Older pending receipts may predate the inbox.
 			out.Deduplicated = remember != nil
 		}
+		if remember != nil && remember.archiveErr != nil {
+			return remember.archiveErr
+		}
+
 		archiveOnly := in.Archive != nil && in.Archive.DeliveryPurpose == "archive_only"
 		if !archiveOnly {
 			if err := checkInboxCapacityTx(ctx, tx, in.Limits, len(item.PayloadJSON)); err != nil {
@@ -364,20 +437,6 @@ func (s *Store) submitCapture(ctx context.Context, in EnqueueCaptureInput, remem
 			out.ArchiveID, err = recordCaptureArchiveTx(ctx, tx, out.InboxItem.ID, now, *in.Archive)
 			if err != nil {
 				return err
-			}
-			if len(in.Archive.FileReads) > 0 && out.ArchiveID != "" {
-				sourceRowID, parseErr := strconv.ParseInt(out.ArchiveID, 10, 64)
-				if parseErr != nil {
-					return fmt.Errorf("parse archive_id %q: %w", out.ArchiveID, parseErr)
-				}
-				if err := insertCaptureFileReadsTx(
-					ctx, tx,
-					item.ProjectID, item.DatasetID, item.SessionID, item.AgentID, r.UserID,
-					item.MessageID, defaultText(in.Archive.EventAt, now),
-					sourceRowID, in.Archive.FileReads,
-				); err != nil {
-					return err
-				}
 			}
 			if archiveOnly {
 				out.InboxItem.Status = "succeeded"
@@ -479,6 +538,59 @@ func (s *Store) CaptureDocumentID(ctx context.Context, id string) (string, error
 	return doc, rowError(err)
 }
 
+// ConfirmCaptureAndHandoff saves the inline receipt and releases the same
+// attempt to the worker without a window between the two state changes.
+func (s *Store) ConfirmCaptureAndHandoff(ctx context.Context, item CaptureInboxItem, entryID, documentID string) error {
+	if item.ID == "" || entryID == "" {
+		return ErrInvalidArgument
+	}
+	return s.WithTx(ctx, func(tx *sql.Tx) error {
+		active, err := projectMatchesDatasetTx(ctx, tx, item.ProjectID, item.DatasetID)
+		if err != nil {
+			return err
+		}
+		if !active {
+			return ErrForbidden
+		}
+		if isRememberArchiveKind(item.Kind) {
+			var deleted bool
+			err := tx.QueryRowContext(ctx, `SELECT EXISTS(
+				SELECT 1 FROM conversation AS m
+				JOIN conversation AS tombstone INDEXED BY idx_capture_messages_deleted_session
+				ON tombstone.session_id=m.session_id AND tombstone.agent_id=m.agent_id AND tombstone.user_id=m.user_id
+				AND memlane_catalog_identity(tombstone.dataset_id)=memlane_catalog_identity(m.dataset_id)
+				WHERE m.record_kind='message' AND m.id=? AND tombstone.record_kind='message' AND tombstone.archive_state='deleted'
+			)`, item.ID).Scan(&deleted)
+			if err != nil {
+				return err
+			}
+			if deleted {
+				return ErrConflict
+			}
+		}
+		now := NowUTCMicro()
+		return requireCaptureAttemptAffected(tx.ExecContext(ctx, `UPDATE conversation AS capture_messages SET
+			receipt_status=CASE WHEN receipt_status='' THEN '' ELSE 'saved' END,
+			receipt_updated_at=?,entry_id=?,document_id=?,capture_phase='saved',capture_phase_at=?,status='pending',updated_at=?
+			WHERE capture_messages.record_kind='message' AND id=? AND id<>'' AND status='processing' AND attempts=?
+			AND agent_id=? AND archive_state<>'deleted' AND (COALESCE(entry_id,'')='' OR entry_id=?)
+			AND extract_request_started_at='' AND extract_result_unknown=0
+			AND extract_work_phase IN ('awaiting_capture','not_required','queued')
+			AND project_id=? AND memlane_catalog_identity(dataset_id)=memlane_catalog_identity(?)
+			AND `+projectDatasetMatchSQL,
+			now, entryID, documentID, now, now, item.ID, item.Attempts, item.AgentID, entryID,
+			item.ProjectID, item.DatasetID, item.ProjectID, item.DatasetID))
+	})
+}
+
+func requireCaptureAttemptAffected(result sql.Result, err error) error {
+	err = requireAffected(result, err)
+	if errors.Is(err, ErrNotFound) {
+		return ErrConflict
+	}
+	return err
+}
+
 func (s *Store) AbortPendingCaptureReceipt(ctx context.Context, captureKey string) error {
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
 		return execSQL(ctx, tx, `DELETE FROM conversation AS capture_messages WHERE capture_messages.record_kind='message' AND capture_key=? AND capture_key<>'' AND receipt_status='pending' AND id=''`, captureKey)
@@ -493,10 +605,24 @@ func (s *Store) AbortInlineCapture(ctx context.Context, taskID, captureKey strin
 	})
 }
 
+// AbortInlineCaptureAttempt drops only the pending receipt owned by this attempt.
+func (s *Store) AbortInlineCaptureAttempt(ctx context.Context, item CaptureInboxItem) error {
+	return s.WithTx(ctx, func(tx *sql.Tx) error {
+		return requireCaptureAttemptAffected(tx.ExecContext(ctx, `DELETE FROM conversation AS capture_messages
+			WHERE capture_messages.record_kind='message' AND id=? AND id<>'' AND capture_key=? AND status='processing'
+			AND attempts=? AND agent_id=? AND receipt_status='pending' AND archive_state<>'deleted'
+			AND extract_request_started_at=''`, item.ID, item.CaptureKey, item.Attempts, item.AgentID))
+	})
+}
+
+func inboxItemScanFields(item *CaptureInboxItem) []any {
+	return []any{&item.ID, &item.ProjectID, &item.DatasetID, &item.AgentID, &item.SessionID, &item.MessageID, &item.CaptureKey,
+		&item.Kind, &item.PayloadJSON, &item.Status, &item.LastError, &item.LastErrorAt, &item.Attempts, &item.CreatedAt, &item.UpdatedAt}
+}
+
 func scanInboxItem(row scanner) (CaptureInboxItem, error) {
 	var item CaptureInboxItem
-	err := row.Scan(&item.ID, &item.ProjectID, &item.DatasetID, &item.AgentID, &item.SessionID, &item.MessageID, &item.CaptureKey,
-		&item.Kind, &item.PayloadJSON, &item.Status, &item.LastError, &item.LastErrorAt, &item.Attempts, &item.CreatedAt, &item.UpdatedAt)
+	err := row.Scan(inboxItemScanFields(&item)...)
 	return item, rowError(err)
 }
 
@@ -527,6 +653,44 @@ func getInboxItemByCaptureKey(ctx context.Context, db sqlReader, captureKey, pre
 
 func (s *Store) GetInboxItem(ctx context.Context, id string) (CaptureInboxItem, error) {
 	return getInboxItem(ctx, s.db, id)
+}
+
+// GetCaptureTaskDetail reads task and publication state from one snapshot.
+func (s *Store) GetCaptureTaskDetail(ctx context.Context, id string) (CaptureTaskDetail, error) {
+	var detail CaptureTaskDetail
+	err := s.readTx(ctx, func(tx *sql.Tx) error {
+		const columns = inboxColumns + `,` + receiptColumns + `,document_id,archive_state,extract_work_phase,extract_engine_result_at,extract_result_unknown`
+		scan := func(row scanner) error {
+			r := &detail.Receipt
+			var entryID sql.NullString
+			err := row.Scan(append(inboxItemScanFields(&detail.Item),
+				&r.CaptureKey, &r.UserID, &r.DatasetID, &r.SessionID, &r.MessageID, &r.PayloadSHA256, &r.EntryType,
+				&entryID, &r.BaselineCount, &r.Status, &r.UpdatedAt, &detail.DocumentID, &detail.ArchiveState,
+				&detail.ExtractWorkPhase, &detail.ExtractEngineResultAt, &detail.ExtractResultUnknown)...)
+			r.EntryID = entryID.String
+			detail.HasReceipt = r.CaptureKey != "" && r.Status != ""
+			if !detail.HasReceipt {
+				detail.Receipt = CaptureReceipt{}
+			}
+			return rowError(err)
+		}
+		err := scan(tx.QueryRowContext(ctx, `SELECT `+columns+` FROM capture_work_messages WHERE id=? AND id<>''`, id))
+		if !errors.Is(err, ErrNotFound) {
+			return err
+		}
+		alias, err := getInboxItem(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		if err := scan(tx.QueryRowContext(ctx, `SELECT `+columns+` FROM capture_work_messages
+			WHERE capture_key=? AND legacy_task_aliases<>'[]'
+			AND EXISTS(SELECT 1 FROM json_each(legacy_task_aliases) a WHERE json_extract(a.value,'$.id')=?)`, alias.CaptureKey, id)); err != nil {
+			return err
+		}
+		detail.Item = alias
+		return nil
+	})
+	return detail, err
 }
 
 func enqueueInboxItemTx(ctx context.Context, tx *sql.Tx, item CaptureInboxItem, now string) (CaptureInboxItem, error) {
@@ -659,11 +823,13 @@ func (s *Store) ClaimNextInboxItemExcludingDatasets(ctx context.Context, exclude
 		}
 		var err error
 		item, err = scanInboxItem(tx.QueryRowContext(ctx, `UPDATE conversation AS capture_messages SET status='processing',attempts=attempts+1,updated_at=?,
-			capture_phase=CASE WHEN capture_phase='saved' THEN 'saved' ELSE 'claimed' END,
+			capture_phase=CASE WHEN capture_phase='saved' OR kind='capture_trace' AND capture_phase='failed' THEN capture_phase ELSE 'claimed' END,
 			capture_phase_at=CASE WHEN capture_phase='saved' THEN capture_phase_at ELSE strftime('%Y-%m-%dT%H:%M:%f000+00:00','now') END
 			WHERE capture_messages.record_kind='message' AND id=(
 				SELECT ci.id FROM capture_work_messages ci
-				WHERE ci.status='pending'`+excludeClause+`
+				WHERE ci.status='pending' AND ci.archive_state<>'deleted'`+excludeClause+`
+				  AND (ci.extract_target<>'message' OR NOT (ci.`+transientSessionRetry+`)
+				    OR ci.extract_ready_at<=strftime('%Y-%m-%dT%H:%M:%f000+00:00','now'))
 				  AND EXISTS (
 				      SELECT 1 FROM registered_projects p
 				      WHERE p.id=ci.project_id AND memlane_catalog_identity(p.dataset_id)=memlane_catalog_identity(ci.dataset_id)
@@ -692,7 +858,8 @@ func fastInboxPredicateSQL(allowDeferredQA bool) string {
 	qaPred := `(ci.kind='capture_qa' AND ci.session_id<>'' AND ` + validDefaultMode + `
 		AND NOT EXISTS (
 			SELECT 1 FROM json_each(ci.payload_json)
-			WHERE LOWER(key)='engine_user_id' AND COALESCE(CAST(value AS TEXT),'')<>''
+			WHERE (LOWER(key)='engine_user_id' AND COALESCE(CAST(value AS TEXT),'')<>'')
+			   OR (LOWER(key)='capture_origin' AND value='` + RememberCaptureOrigin + `')
 		))`
 	return `(` + tracePred + ` OR ` + qaPred + `)`
 }
@@ -706,11 +873,12 @@ func (s *Store) claimNextFastInboxWhere(ctx context.Context, allowDeferredQA boo
 		args = append(args, extraArgs...)
 		var err error
 		item, err = scanInboxItem(tx.QueryRowContext(ctx, `UPDATE conversation AS capture_messages SET status='processing',attempts=attempts+1,updated_at=?,
-			capture_phase=CASE WHEN capture_phase='saved' THEN 'saved' ELSE 'claimed' END,
+			capture_phase=CASE WHEN capture_phase='saved' OR kind='capture_trace' AND capture_phase='failed' THEN capture_phase ELSE 'claimed' END,
 			capture_phase_at=CASE WHEN capture_phase='saved' THEN capture_phase_at ELSE strftime('%Y-%m-%dT%H:%M:%f000+00:00','now') END
 			WHERE capture_messages.record_kind='message' AND id=(
 				SELECT ci.id FROM capture_work_messages ci
-				WHERE ci.status='pending'`+extraWhere+`
+				WHERE ci.status='pending' AND ci.archive_state<>'deleted'`+extraWhere+`
+				  AND NOT (ci.extract_target='message' AND ci.`+transientSessionRetry+`)
 				  AND `+fastInboxPredicateSQL(allowDeferredQA)+`
 				  AND EXISTS (
 				      SELECT 1 FROM registered_projects p
@@ -753,25 +921,31 @@ func (s *Store) ClaimNextFastInboxItemExcludingDatasets(ctx context.Context, exc
 	return s.claimNextFastInboxWhere(ctx, allowDeferredQA, ` AND memlane_catalog_identity(ci.dataset_id) NOT IN (`+strings.Join(placeholders, ",")+`)`, args)
 }
 
-func (s *Store) ClaimPendingSessionQAItems(ctx context.Context, datasetID, sessionID string, limit int) ([]CaptureInboxItem, error) {
-	datasetID = strings.TrimSpace(datasetID)
-	sessionID = strings.TrimSpace(sessionID)
+func (s *Store) ClaimPendingSessionQAItems(ctx context.Context, head CaptureInboxItem, limit int) ([]CaptureInboxItem, error) {
+	datasetID := strings.TrimSpace(head.DatasetID)
+	sessionID := strings.TrimSpace(head.SessionID)
 	if datasetID == "" || sessionID == "" || limit <= 0 {
 		return nil, nil
 	}
 	var items []CaptureInboxItem
 	err := s.WithTx(ctx, func(tx *sql.Tx) error {
+		var pinnedBatch string
+		if err := tx.QueryRowContext(ctx, `SELECT CASE WHEN `+retryableMessageExtraction+` THEN extract_batch_id ELSE '' END
+			FROM capture_work_messages WHERE id=?`, head.ID).Scan(&pinnedBatch); err != nil {
+			return rowError(err)
+		}
 		ids, err := queryList(ctx, tx, func(row scanner) (string, error) {
 			var id string
 			err := row.Scan(&id)
 			return id, err
 		}, `SELECT ci.id FROM capture_work_messages ci
-			WHERE ci.status='pending' AND ci.dataset_id=? AND ci.session_id=? AND ci.kind='capture_qa'
+			WHERE ci.status='pending' AND ci.archive_state<>'deleted' AND ci.dataset_id=? AND ci.session_id=? AND ci.kind='capture_qa' AND ci.project_id=?
+			  AND ((?<>'' AND ci.extract_batch_id=?) OR (?='' AND NOT (`+retryableMessageExtraction+`)))
 			  AND EXISTS (
 			      SELECT 1 FROM registered_projects p
 			      WHERE p.id=ci.project_id AND memlane_catalog_identity(p.dataset_id)=memlane_catalog_identity(ci.dataset_id)
 			  )
-			ORDER BY ci.created_at,ci.message_row_id LIMIT ?`, datasetID, sessionID, limit)
+			ORDER BY ci.created_at,ci.message_row_id LIMIT ?`, datasetID, sessionID, head.ProjectID, pinnedBatch, pinnedBatch, pinnedBatch, limit)
 		if err != nil || len(ids) == 0 {
 			return err
 		}
@@ -782,7 +956,7 @@ func (s *Store) ClaimPendingSessionQAItems(ctx context.Context, datasetID, sessi
 				`UPDATE conversation AS capture_messages SET status='processing',attempts=attempts+1,updated_at=?,
 			capture_phase=CASE WHEN capture_phase='saved' THEN 'saved' ELSE 'claimed' END,
 			capture_phase_at=CASE WHEN capture_phase='saved' THEN capture_phase_at ELSE strftime('%Y-%m-%dT%H:%M:%f000+00:00','now') END
-				 WHERE capture_messages.record_kind='message' AND id=? AND id<>'' AND status='pending' RETURNING `+inboxColumns, now, id))
+				 WHERE capture_messages.record_kind='message' AND id=? AND id<>'' AND status='pending' AND archive_state<>'deleted' RETURNING `+inboxColumns, now, id))
 			if errors.Is(err, ErrNotFound) {
 				continue
 			}
@@ -891,6 +1065,41 @@ func (s *Store) RequeueInboxItemWithStatus(ctx context.Context, id string) (stri
 	return s.requeueInboxItem(ctx, id, false)
 }
 
+// RequeueInboxItemAttemptWithStatus releases only the attempt the caller owns.
+func (s *Store) RequeueInboxItemAttemptWithStatus(ctx context.Context, item CaptureInboxItem) (string, error) {
+	var status string
+	err := s.WithTx(ctx, func(tx *sql.Tx) error {
+		existing, err := getInboxItem(ctx, tx, item.ID)
+		if err != nil {
+			return err
+		}
+		status = existing.Status
+		if status != "processing" || existing.Attempts != item.Attempts || existing.AgentID != item.AgentID {
+			return ErrConflict
+		}
+		active, err := projectMatchesDatasetTx(ctx, tx, existing.ProjectID, existing.DatasetID)
+		if err != nil {
+			return err
+		}
+		next := "pending"
+		if !active {
+			next = "cancelled_project_removed"
+		}
+		now := NowUTCMicro()
+		if err := requireCaptureAttemptAffected(tx.ExecContext(ctx, `UPDATE conversation AS capture_messages SET status=?,updated_at=?,
+			capture_phase=CASE WHEN capture_phase='saved' THEN 'saved' ELSE ? END,
+			capture_phase_at=CASE WHEN capture_phase='saved' THEN capture_phase_at ELSE ? END
+			WHERE capture_messages.record_kind='message' AND id=? AND id<>'' AND status='processing' AND attempts=?
+			AND agent_id=? AND archive_state<>'deleted' AND extract_request_started_at=''`,
+			next, now, next, now, item.ID, item.Attempts, item.AgentID)); err != nil {
+			return err
+		}
+		status = next
+		return nil
+	})
+	return status, err
+}
+
 func (s *Store) DeferToolGraphBlockedInboxItem(ctx context.Context, id string) error {
 	_, err := s.requeueInboxItem(ctx, id, true)
 	return err
@@ -927,8 +1136,36 @@ func (s *Store) requeueInboxItem(ctx context.Context, id string, restoreAttempt 
 	return status, nil
 }
 
-func (s *Store) RetryInboxItem(ctx context.Context, id string) (CaptureInboxItem, error) {
-	return s.transitionInboxItem(ctx, id, "failed", "pending", "")
+const retryableMessageExtraction = `extract_target='message' AND extract_batch_id<>'' AND (extract_attempt_id<>'' OR ` + transientSessionRetry + `)
+ AND extract_result_unknown=0 AND extract_work_phase IN ('failed','queued')`
+
+func (s *Store) RetryInboxItem(ctx context.Context, id string) (out CaptureInboxItem, err error) {
+	err = s.WithTx(ctx, func(tx *sql.Tx) error {
+		now := NowUTCMicro()
+		var err error
+		out, err = transitionInboxItemTx(ctx, tx, id, "failed", "pending", "", "", now)
+		if err != nil {
+			return err
+		}
+		var batchID, attemptID string
+		err = tx.QueryRowContext(ctx, `SELECT extract_batch_id,extract_attempt_id FROM capture_work_messages
+			WHERE id=? AND `+retryableMessageExtraction, id).Scan(&batchID, &attemptID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		// An immediate extraction can have several inbox members and saved trace
+		// evidence. Stamp the single explicit action and requeue its failed inbox
+		// members together so a running worker cannot claim a partial retry.
+		return execSQL(ctx, tx, `UPDATE conversation AS m SET extract_trigger_reason='retry',extract_queued_at=?,
+			status=CASE WHEN status='failed' AND id<>'' THEN 'pending' ELSE status END,
+			last_error='',last_error_at='',updated_at=?
+			WHERE record_kind='message' AND extract_batch_id=? AND extract_attempt_id=? AND `+retryableMessageExtraction+`
+			AND `+projectDatasetMatchSQL, now, now, batchID, attemptID, out.ProjectID, out.DatasetID)
+	})
+	return out, err
 }
 
 func (s *Store) ListInboxItems(ctx context.Context, projectID, status string, limit int) ([]CaptureInboxItem, error) {

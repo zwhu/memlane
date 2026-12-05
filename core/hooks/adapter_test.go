@@ -135,7 +135,11 @@ func TestHookEvents(t *testing.T) {
 				}
 				switch tc.event {
 				case PostToolUse:
-					if content["status"] != "success" || got.body["message_id"] != "tool:a" {
+					wantStatus := "success"
+					if host == HostCodex {
+						wantStatus = "unknown"
+					}
+					if content["status"] != wantStatus || got.body["message_id"] != "tool:a" {
 						t.Fatal(got)
 					}
 				case PostToolUseFailure:

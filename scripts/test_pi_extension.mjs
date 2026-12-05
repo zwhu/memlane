@@ -22,15 +22,21 @@ const server = createServer(async (req, res) => {
     res.statusCode = denied ? 403 : 200;
     res.end(JSON.stringify({ hits: [{ title: 'Project', snippet: 'synthetic lesson' }] }));
   } else if (req.url === '/ingest') {
-    res.statusCode = 202;
-    res.end(JSON.stringify({ status: 'queued' }));
+    if (calls.at(-1).message_id === 'tool:low-signal') {
+      res.statusCode = 200;
+      res.end(JSON.stringify({ ok: true, accepted: false, status: 'skipped_low_signal_trace' }));
+    } else {
+      res.statusCode = 202;
+      res.end(JSON.stringify({ status: 'queued' }));
+    }
   } else {
     res.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { structuredContent: { ok: true } } }));
   }
 });
-server.listen(0, '127.0.0.1');
 try {
-  await once(server, 'listening');
+  const listening = once(server, 'listening');
+  server.listen(0, '127.0.0.1');
+  await listening;
   for (const key of Object.keys(process.env)) {
     if (/^(COGNEE_|MEMLANE_|PI_|LLM_|EMBEDDING_|OPENAI_|ANTHROPIC_|GEMINI_)/.test(key)) delete process.env[key];
   }
@@ -54,7 +60,7 @@ try {
   const extension = loaded.extensions[0];
   const declaredTypes = await readFile(join(packageRoot, 'dist/core/extensions/types.d.ts'), 'utf8');
   for (const event of extension.handlers.keys()) assert.ok(declaredTypes.includes(`on(event: "${event}"`), `undeclared pi event: ${event}`);
-  assert.deepEqual([...extension.tools.keys()].sort(), ['cognee_health', 'cognee_recall', 'cognee_remember', 'memlane_query_file_reads', 'memlane_read_archive']);
+  assert.deepEqual([...extension.tools.keys()].sort(), ['cognee_health', 'cognee_recall', 'cognee_remember', 'memlane_read_archive']);
   const ctx = { cwd: root, sessionManager: { getSessionId: () => 'synthetic-session' } };
   const emit = async (name, value = {}) => {
     let result;
@@ -70,6 +76,8 @@ try {
   denied = true;
   context = await emit('context', { messages: context.messages });
   assert.deepEqual(context.messages, []);
+  await emit('tool_execution_start', { toolCallId: 'low-signal', toolName: 'read', args: { path: 'README.md' } });
+  await emit('tool_execution_end', { toolCallId: 'low-signal', toolName: 'read', result: { content: [{ type: 'text', text: 'file content' }] }, isError: false });
   await emit('tool_execution_start', { toolCallId: 'tool-1', toolName: 'bash', args: { command: 'synthetic' } });
   await emit('tool_execution_end', { toolCallId: 'tool-1', toolName: 'bash', result: { content: [{ type: 'text', text: 'x'.repeat(1100) + '\nfailed' }] }, isError: true });
   await emit('message_end', { message: { role: 'assistant', stopReason: 'toolUse', content: [{ type: 'text', text: 'intermediate tool commentary' }] } });
@@ -79,12 +87,11 @@ try {
   await emit('agent_end');
   await emit('session_shutdown');
   const traces = calls.filter(c => c.path === '/ingest' && c.kind === 'capture_trace');
-  assert.equal(traces.length, 1);
-  assert.equal(traces[0].message_id, 'tool:tool-1');
-  assert.equal(traces[0].content.status, 'error');
-  assert.equal(traces[0].content.error_message.length, 1000);
-  assert.ok(traces[0].content.error_message.endsWith('failed'));
-  assert.deepEqual(traces[0].content.method_params, { command: 'synthetic' });
+  assert.deepEqual(traces.map(trace => trace.message_id), ['tool:low-signal', 'tool:tool-1']);
+  assert.equal(traces[1].content.status, 'error');
+  assert.equal(traces[1].content.error_message.length, 1000);
+  assert.ok(traces[1].content.error_message.endsWith('failed'));
+  assert.deepEqual(traces[1].content.method_params, { command: 'synthetic' });
   const qa = calls.filter(c => c.path === '/ingest' && c.kind === 'capture_qa');
   assert.equal(qa.length, 1);
   assert.equal(qa[0].content.question, 'synthetic question');
@@ -135,6 +142,18 @@ try {
   assert.equal(calls.at(-1).params.arguments.idempotency_key, firstRemember.params.arguments.idempotency_key);
   await (rememberEntry.definition ?? rememberEntry).execute('call-explicit', { data: 'note', idempotency_key: 'explicit-pi-key' }, undefined, undefined, ctx);
   assert.equal(calls.at(-1).params.arguments.idempotency_key, 'explicit-pi-key');
+  const memory = {
+    kind: 'memory', title: 'Publication', statement: 'Publish atomically', why_learned: 'Observed rollback',
+    lesson_type: 'state', state_key: 'publication', source_message_ids: ['synthetic-entry'], search_terms: ['commit barrier'],
+  };
+  await (rememberEntry.definition ?? rememberEntry).execute('reflect', memory, undefined, undefined, ctx);
+  const reflected = calls.at(-1);
+  assert.equal(reflected.params.name, 'remember');
+  const { idempotency_key: reflectedKey, ...reflection } = reflected.params.arguments;
+  assert.ok(reflectedKey.startsWith('pi:'));
+  assert.deepEqual(reflection, { ...memory, session_id: 'synthetic-session', project_path: root });
+  await (rememberEntry.definition ?? rememberEntry).execute('reflect-retry', memory, undefined, undefined, ctx);
+  assert.equal(calls.at(-1).params.arguments.idempotency_key, reflectedKey);
   assert.ok(calls.every(c => c.token === 'synthetic-key'));
   const requests = calls.length;
   process.env.MEMLANE_PROCESSING_SESSION = '1';
@@ -142,7 +161,7 @@ try {
   assert.deepEqual((await emit('context', { messages: [stale] })).messages, []);
   await emit('tool_execution_end', { toolCallId: 'internal', toolName: 'bash' });
   assert.equal(calls.length, requests);
-  console.log(JSON.stringify({ status: 'passed', boundary: 'real_pi_loader_loopback_gateway', tools: 3, trace: 1, qa: 1 }));
+  console.log(JSON.stringify({ status: 'passed', boundary: 'real_pi_loader_loopback_gateway', tools: extension.tools.size, trace: traces.length, qa: qa.length }));
 } finally {
   await new Promise(resolve => server.close(resolve));
   await rm(root, { recursive: true, force: true });

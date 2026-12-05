@@ -336,7 +336,7 @@ func processExpectedInboxWork(t *testing.T, s *Server) {
 func captureAndQueuePairedSession(t *testing.T, s *Server, project, session string) {
 	t.Helper()
 	agentRequest(t, s, "/ingest", fmt.Sprintf(`{"project_id":%q,"session_id":%q,"message_id":"trace",
-		"kind":"capture_trace","content":{"origin_function":"Read"}}`, project, session), http.StatusAccepted)
+		"kind":"capture_trace","content":{"origin_function":"apply_patch"}}`, project, session), http.StatusAccepted)
 	processExpectedInboxWork(t, s)
 	captureCompletedQA(t, s, project, session, "final")
 	processExpectedInboxWork(t, s)
@@ -438,4 +438,11 @@ func countRows(t *testing.T, store *domain.Store, table string) int {
 	var n int
 	must(t, store.DB().QueryRow(fmt.Sprintf("SELECT COUNT(*) FROM %s", table)).Scan(&n))
 	return n
+}
+
+func countRetiredFileReadRows(t *testing.T, store *domain.Store) int {
+	t.Helper()
+	var count int
+	must(t, store.DB().QueryRowContext(t.Context(), `SELECT count(*) FROM conversation WHERE record_kind='file_read'`).Scan(&count))
+	return count
 }

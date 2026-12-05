@@ -399,11 +399,6 @@ func TestMCPReadArchiveACLProtectedCrossProjectAndAntiProbing(t *testing.T) {
 	}); !errors.Is(err, domain.ErrInvalidArgument) {
 		t.Fatalf("conflicting read_archive selector returned %v, want ErrInvalidArgument", err)
 	}
-	if _, err := svc.QueryFileReads(ctx, agent, QueryFileReadsRequest{
-		ProjectID: "proj-auth", ProjectPath: "/tmp/denied", SessionID: "s1",
-	}); !errors.Is(err, domain.ErrInvalidArgument) {
-		t.Fatalf("conflicting query_file_reads selector returned %v, want ErrInvalidArgument", err)
-	}
 
 	// 1. AccessNone project rejected with ErrForbidden.
 	if _, err := svc.ReadArchive(ctx, agent, ReadArchiveRequest{ProjectID: "proj-denied", SessionID: "s1"}); !errors.Is(err, domain.ErrForbidden) {
@@ -444,7 +439,7 @@ func TestMCPReadArchiveACLProtectedCrossProjectAndAntiProbing(t *testing.T) {
 	}
 }
 
-func TestMCPQueryFileReadsBidirectionalAndACL(t *testing.T) {
+func TestRetireFileReadsPreservesArchiveReadbackAndACL(t *testing.T) {
 	ctx := context.Background()
 	store, err := domain.OpenStore(filepath.Join(t.TempDir(), "mcp-filereads.sqlite3"))
 	if err != nil {
@@ -472,12 +467,11 @@ func TestMCPQueryFileReadsBidirectionalAndACL(t *testing.T) {
 		},
 		Inbox: domain.CaptureInboxItem{
 			ProjectID: "proj-1", DatasetID: ds, AgentID: agentRead.ID, SessionID: "sess-1",
-			MessageID: "m-fr", CaptureKey: "k-fr", Kind: "capture_trace", PayloadJSON: `{"tool_name":"read_file","status":"success"}`,
+			MessageID: "m-fr", CaptureKey: "k-fr", Kind: "capture_trace", PayloadJSON: `{"tool_name":"read_file","status":"success","method_params":{"path":"core/gateway/hooks.go"},"method_return_value":"original read output"}`,
 		},
 		Archive: &domain.CaptureArchiveInput{
 			EventAt:         "2026-12-03T10:00:00Z",
 			DeliveryPurpose: "archive_only",
-			FileReads:       []domain.CaptureFileReadInput{{RelPath: "core/gateway/hooks.go", ToolName: "read_file"}},
 		},
 	})
 	if err != nil {
@@ -485,19 +479,17 @@ func TestMCPQueryFileReadsBidirectionalAndACL(t *testing.T) {
 	}
 
 	svc := NewDefaultArchiveService(store, &archiveStubEngine{})
-
-	// By path.
-	byPath, err := svc.QueryFileReads(ctx, agentRead, QueryFileReadsRequest{ProjectID: "proj-1", Path: "core/gateway/hooks.go"})
-	if err != nil || byPath.Mode != "sessions_for_path" || len(byPath.Sessions) != 1 || byPath.Sessions[0].SessionID != "sess-1" {
-		t.Fatalf("QueryFileReads by path = %+v, err = %v", byPath, err)
+	req := ReadArchiveRequest{ProjectID: "proj-1", SessionID: "sess-1", IncludeTraces: "full"}
+	page, err := svc.ReadArchive(ctx, agentRead, req)
+	if err != nil || len(page.Messages) != 1 {
+		t.Fatalf("read trace archive page = %+v, err = %v", page, err)
 	}
-	// By session.
-	bySess, err := svc.QueryFileReads(ctx, agentRead, QueryFileReadsRequest{ProjectID: "proj-1", SessionID: "sess-1"})
-	if err != nil || bySess.Mode != "files_for_session" || len(bySess.Files) != 1 || bySess.Files[0].RelPath != "core/gateway/hooks.go" {
-		t.Fatalf("QueryFileReads by session = %+v, err = %v", bySess, err)
+	trace := page.Messages[0]
+	if trace.ToolName != "read_file" || !strings.Contains(trace.Params, "core/gateway/hooks.go") ||
+		!strings.Contains(trace.Result, "original read output") {
+		t.Fatalf("read trace lost archived content: %+v", trace)
 	}
-	// Denied agent rejected.
-	if _, err := svc.QueryFileReads(ctx, agentNone, QueryFileReadsRequest{ProjectID: "proj-1", SessionID: "sess-1"}); !errors.Is(err, domain.ErrForbidden) {
+	if _, err := svc.ReadArchive(ctx, agentNone, req); !errors.Is(err, domain.ErrForbidden) {
 		t.Fatalf("expected ErrForbidden for denied agent, got %v", err)
 	}
 }
@@ -649,49 +641,56 @@ func TestMCPReadArchiveContextTurnsSkipsFilteredTraces(t *testing.T) {
 	}
 }
 
-func TestMCPQueryFileReadsMultiProjectAndPathNormalization(t *testing.T) {
-	ctx := context.Background()
-	store, err := domain.OpenStore(filepath.Join(t.TempDir(), "mcp-multip.sqlite3"))
-	requireOK(t, err)
-	defer store.Close()
-
-	dsA := "77777777-7777-7777-7777-777777777771"
-	dsB := "77777777-7777-7777-7777-777777777772"
-	requireOK(t, store.UpsertProject(ctx, domain.Project{ID: "proj-a", Name: "A", DatasetID: dsA, Aliases: []string{"/tmp/a"}}))
-	requireOK(t, store.UpsertProject(ctx, domain.Project{ID: "proj-b", Name: "B", DatasetID: dsB, Aliases: []string{"/tmp/b"}}))
-	agent := domain.Agent{ID: "agent-m", Name: "Codex", Kind: "codex", PrincipalID: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"}
-	requireOK(t, store.UpsertAgent(ctx, agent))
-	setTestACL(t, store, "proj-a", agent.ID, domain.AccessRead)
-	setTestACL(t, store, "proj-b", agent.ID, domain.AccessRead)
-
-	// Only proj-b has file_read rows.
-	_, err = store.ReserveAndEnqueueCapture(ctx, domain.EnqueueCaptureInput{
-		Receipt: domain.CaptureReceipt{
-			CaptureKey: "k-b", UserID: agent.PrincipalID, DatasetID: dsB, SessionID: "sess-b",
-			MessageID: "m-b", PayloadSHA256: "sha-b", EntryType: "capture_trace", Status: "pending",
-		},
-		Inbox: domain.CaptureInboxItem{
-			ProjectID: "proj-b", DatasetID: dsB, AgentID: agent.ID, SessionID: "sess-b",
-			MessageID: "m-b", CaptureKey: "k-b", Kind: "capture_trace", PayloadJSON: `{"content":{"origin_function":"read_file","status":"success"}}`,
-		},
-		Archive: &domain.CaptureArchiveInput{
-			EventAt:         "2026-12-03T10:00:00Z",
-			DeliveryPurpose: "archive_only",
-			FileReads:       []domain.CaptureFileReadInput{{RelPath: "pkg/service.go", ToolName: "read_file"}},
-		},
-	})
-	requireOK(t, err)
-
-	svc := NewDefaultArchiveService(store, &archiveStubEngine{})
-	// Without project_id, finds proj-b and normalizes leading "./" and "\".
-	byPath, err := svc.QueryFileReads(ctx, agent, QueryFileReadsRequest{Path: `./pkg\service.go`})
-	requireOK(t, err)
-	if byPath.ProjectID != "proj-b" || len(byPath.Sessions) != 1 || byPath.Sessions[0].SessionID != "sess-b" {
-		t.Fatalf("multi-project byPath = %+v", byPath)
+func TestRememberArchiveReadUsesStoredRecordsThroughDeletion(t *testing.T) {
+	ctx := t.Context()
+	store, err := domain.OpenStore(filepath.Join(t.TempDir(), "archive.sqlite3"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	bySess, err := svc.QueryFileReads(ctx, agent, QueryFileReadsRequest{SessionID: "sess-b"})
-	requireOK(t, err)
-	if bySess.ProjectID != "proj-b" || len(bySess.Files) != 1 || bySess.Files[0].RelPath != "pkg/service.go" {
-		t.Fatalf("multi-project bySess = %+v", bySess)
+	defer store.Close()
+	agent := domain.Agent{ID: "a", Name: "Agent", Kind: "codex", PrincipalID: "u"}
+	for _, err := range []error{
+		store.UpsertProject(ctx, domain.Project{ID: "p", DatasetID: "ds", Name: "P"}),
+		store.UpsertAgent(ctx, agent),
+	} {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	setTestACL(t, store, "p", "a", domain.AccessRead)
+	req := domain.EnqueueCaptureInput{
+		Receipt: domain.CaptureReceipt{CaptureKey: "k", UserID: "u", DatasetID: "ds", SessionID: "s", MessageID: "k", PayloadSHA256: "sha", EntryType: "capture_trace"},
+		Inbox: domain.CaptureInboxItem{ID: "task", ProjectID: "p", DatasetID: "ds", AgentID: "a", SessionID: "s", MessageID: "k", CaptureKey: "k", Kind: "capture_trace",
+			PayloadJSON: `{"content":{"origin_function":"Bash","status":"error","method_params":{"command":"go test"},"method_return_value":"alpha head ⟦omitted 12000 runes⟧ omega tail","error_message":"real failure"}}`},
+	}
+	submitted, err := store.SubmitRememberCapture(ctx, req, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := NewDefaultArchiveService(store, &archiveStubEngine{})
+	for _, mode := range []string{"full", "errors"} {
+		report, err := svc.ReadArchive(ctx, agent, ReadArchiveRequest{ProjectID: "p", ArchiveID: submitted.ArchiveID, IncludeTraces: mode, Contains: "omega"})
+		if err != nil || len(report.Messages) != 1 {
+			t.Fatalf("read mode %s: %+v / %v", mode, report, err)
+		}
+		row := report.Messages[0]
+		if !row.IsAnchor || row.ResultTruncated || row.Result != "alpha head ⟦omitted 12000 runes⟧ omega tail" || row.ErrorMessage != "real failure" ||
+			!strings.Contains(row.Params, "go test") {
+			t.Fatalf("wrong saved trace: %+v", row)
+		}
+	}
+	filtered, err := svc.ReadArchive(ctx, agent, ReadArchiveRequest{ProjectID: "p", SessionID: "s", IncludeTraces: "full", Contains: "lost middle"})
+	if err == nil && len(filtered.Messages) != 0 {
+		t.Fatal("archive found omitted bytes")
+	}
+	state, err := store.EraseCaptureArchive(ctx, domain.CaptureArchiveScope{DatasetID: "ds", SessionID: "s", AgentID: "a", UserID: "u"})
+	if err != nil || state != "complete" {
+		t.Fatalf("erase state %s: %v", state, err)
+	}
+	if _, err := svc.ReadArchive(ctx, agent, ReadArchiveRequest{ProjectID: "p", ArchiveID: submitted.ArchiveID}); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("deleted anchor fetched: %v", err)
+	}
+	if _, err := store.SubmitRememberCapture(ctx, req, nil, false); !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("replay restored deleted anchor: %v", err)
 	}
 }

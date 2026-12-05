@@ -137,10 +137,11 @@ type AgentCaptureStatus struct {
 }
 
 type AgentHookError struct {
-	At        float64 `json:"at"`
-	Script    string  `json:"script"`
-	ErrorType string  `json:"error_type"`
-	Reason    string  `json:"reason"`
+	At          float64  `json:"at"`
+	Script      string   `json:"script"`
+	ErrorType   string   `json:"error_type"`
+	Reason      string   `json:"reason"`
+	PayloadKeys []string `json:"payload_keys,omitempty"`
 }
 
 type AgentConnection struct {

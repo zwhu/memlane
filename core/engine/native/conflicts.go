@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -64,9 +65,7 @@ func (e *Engine) reviewDatasetConflicts(ctx context.Context, ds string, backgrou
 	}
 	defer unlock()
 	if background {
-		var due bool
-		err := e.store.Reader().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM datasets
- WHERE id=? AND `+pendingAutoConflictReview+` AND conflict_next_retry_at<=?)`, ds, nowText()).Scan(&due)
+		due, err := e.conflictReviewAutoDue(ctx, ds)
 		if err != nil || !due {
 			return err
 		}
@@ -92,6 +91,13 @@ func (e *Engine) reviewDatasetConflicts(ctx context.Context, ds string, backgrou
 		e.wakeConflictRecovery()
 	}
 	return plan.err
+}
+
+func (e *Engine) conflictReviewAutoDue(ctx context.Context, ds string) (bool, error) {
+	var due bool
+	err := e.store.Reader().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM datasets
+ WHERE id=? AND `+pendingAutoConflictReview+` AND conflict_next_retry_at<=?)`, ds, nowText()).Scan(&due)
+	return due, err
 }
 
 func (e *Engine) conflictSnapshot(ctx context.Context, ds string) (s reviewSnapshot, err error) {
@@ -192,6 +198,9 @@ func conflictBatches(subjects []conflictSubject, last int64) [][]conflictSubject
 	var batch []conflictSubject
 	count := 0
 	for _, subject := range subjects {
+		if len(subject.facts) < 2 {
+			continue
+		}
 		anchor := last
 		if subject.retried {
 			anchor = 0
@@ -285,9 +294,16 @@ func normalizeConflictReview(r conflictReview) conflictReview {
 	normalize := func(id string) string {
 		return strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(id), "e:"))
 	}
-	for i, id := range r.Reviewed {
-		r.Reviewed[i] = normalize(id)
+	reviewed := r.Reviewed[:0]
+	seen := make(map[string]bool, len(r.Reviewed))
+	for _, id := range r.Reviewed {
+		id = normalize(id)
+		if id != "" && !seen[id] {
+			reviewed = append(reviewed, id)
+			seen[id] = true
+		}
 	}
+	r.Reviewed = reviewed
 	for i := range r.Supersessions {
 		p := &r.Supersessions[i]
 		p.Old, p.New = normalize(p.Old), normalize(p.New)
@@ -449,8 +465,13 @@ func (e *Engine) waitForConflictRecovery(delay time.Duration) bool {
 }
 
 // A supersession must be grounded in the facts of one reviewed subject.
+func validSupersessionConfidence(confidence float64) bool {
+	return !math.IsNaN(confidence) && !math.IsInf(confidence, 0) && confidence >= 0.6 && confidence <= 1.0
+}
+
 func groundedSupersessions(batch []conflictSubject, response conflictReview) []edgeSupersession {
 	var grounded []edgeSupersession
+	seen := map[[2]string]bool{}
 	for _, subject := range batch {
 		if !slices.Contains(response.Reviewed, subject.id) {
 			continue
@@ -460,9 +481,13 @@ func groundedSupersessions(batch []conflictSubject, response conflictReview) []e
 			shown[fact.id] = true
 		}
 		for _, proposal := range response.Supersessions {
-			if shown[proposal.Old] && shown[proposal.New] {
-				grounded = append(grounded, proposal)
+			pair := [2]string{proposal.Old, proposal.New}
+			if !shown[proposal.Old] || !shown[proposal.New] || proposal.Old == "" || proposal.New == "" || proposal.Old == proposal.New ||
+				strings.TrimSpace(proposal.Evidence) == "" || !validSupersessionConfidence(proposal.Confidence) || seen[pair] {
+				continue
 			}
+			grounded = append(grounded, proposal)
+			seen[pair] = true
 		}
 	}
 	return grounded
@@ -472,13 +497,14 @@ func groundedSupersessions(batch []conflictSubject, response conflictReview) []e
 // chain before mutating any edge. A node may be both a successor and a source.
 func applySupersessions(ctx context.Context, tx *sql.Tx, ds string, proposals []edgeSupersession) error {
 	pending := map[string]string{}
+	conflicting := map[string]bool{}
 	lookup := func(id string) (sql.NullString, error) {
 		var next sql.NullString
 		err := tx.QueryRowContext(ctx, "SELECT superseded_by FROM edges WHERE dataset_id=? AND id=?", ds, id).Scan(&next)
 		return next, err
 	}
 	for _, p := range proposals {
-		if p.Old == p.New || p.Confidence < 0.6 || pending[p.Old] != "" {
+		if p.Old == p.New || !validSupersessionConfidence(p.Confidence) || pending[p.Old] == p.New {
 			continue
 		}
 		old, err := lookup(p.Old)
@@ -498,7 +524,13 @@ func applySupersessions(ctx context.Context, tx *sql.Tx, ds string, proposals []
 		if old.Valid || next.Valid {
 			continue
 		}
+		if prev, exists := pending[p.Old]; exists && prev != p.New {
+			conflicting[p.Old] = true
+		}
 		pending[p.Old] = p.New
+	}
+	for old := range conflicting {
+		delete(pending, old)
 	}
 	cyclic := map[string]bool{}
 	for old := range pending {

@@ -81,54 +81,14 @@ type ReadArchiveResponse struct {
 	NextAfterArchiveID  string           `json:"next_after_archive_id,omitempty"`
 }
 
-type QueryFileReadsRequest struct {
-	ProjectID   string `json:"project_id"`
-	ProjectPath string `json:"project_path"`
-	Path        string `json:"path"`
-	SessionID   string `json:"session_id"`
-	Limit       int    `json:"limit"`
-}
-
-type FileReadSessionItem struct {
-	SessionID    string   `json:"session_id"`
-	AgentID      string   `json:"agent_id"`
-	AgentKind    string   `json:"agent_kind,omitempty"`
-	SessionTitle string   `json:"session_title,omitempty"`
-	ReadCount    int      `json:"read_count"`
-	FirstReadAt  string   `json:"first_read_at,omitempty"`
-	LastReadAt   string   `json:"last_read_at,omitempty"`
-	ArchiveIDs   []string `json:"archive_ids"`
-}
-
-type FileReadFileItem struct {
-	RelPath     string   `json:"rel_path"`
-	ToolNames   []string `json:"tool_names,omitempty"`
-	ReadCount   int      `json:"read_count"`
-	FirstReadAt string   `json:"first_read_at,omitempty"`
-	LastReadAt  string   `json:"last_read_at,omitempty"`
-	ArchiveIDs  []string `json:"archive_ids"`
-}
-
-type QueryFileReadsResponse struct {
-	Mode      string                `json:"mode"`
-	ProjectID string                `json:"project_id"`
-	Path      string                `json:"path,omitempty"`
-	SessionID string                `json:"session_id,omitempty"`
-	Sessions  []FileReadSessionItem `json:"sessions,omitempty"`
-	Files     []FileReadFileItem    `json:"files,omitempty"`
-}
-
 type ArchiveReader interface {
 	ReadArchive(ctx context.Context, agent domain.Agent, req ReadArchiveRequest) (ReadArchiveResponse, error)
 }
 
-type FileReadReader interface {
-	QueryFileReads(ctx context.Context, agent domain.Agent, req QueryFileReadsRequest) (QueryFileReadsResponse, error)
-}
-
 type DefaultArchiveService struct {
-	store  *domain.Store
-	engine engine.MemoryEngine
+	store   *domain.Store
+	unified *domain.UnifiedStore
+	engine  engine.MemoryEngine
 }
 
 func NewDefaultArchiveService(store *domain.Store, eng engine.MemoryEngine) *DefaultArchiveService {
@@ -143,7 +103,7 @@ func (s *Server) readArchiveToolDef() toolDefinition {
 		InputSchema: schema(map[string]any{
 			"project_id":        text,
 			"project_path":      text,
-			"archive_id":        map[string]any{"type": "string", "description": "Exact archived message row ID from query_file_reads or previous read_archive."},
+			"archive_id":        map[string]any{"type": "string", "description": "Exact archived message row ID from a previous read_archive."},
 			"entry_id":          map[string]any{"type": "string", "description": "Source entry ID from recall metadata.source_entry_ids or rawqa:<id>."},
 			"document_id":       map[string]any{"type": "string", "description": "Distilled memory document_id from recall; resolves its cited source entries."},
 			"session_id":        map[string]any{"type": "string", "description": "Session ID to inspect chronologically."},
@@ -157,21 +117,6 @@ func (s *Server) readArchiveToolDef() toolDefinition {
 	}
 }
 
-func (s *Server) queryFileReadsToolDef() toolDefinition {
-	text := map[string]string{"type": "string"}
-	return toolDefinition{
-		Name:        "query_file_reads",
-		Description: "Bidirectional lookup of repo-relative files read in authorized projects (works even for archive_only sessions). Pass path (exact or directory prefix ending with '/') to find sessions, or session_id to list files read.",
-		InputSchema: schema(map[string]any{
-			"project_id":   text,
-			"project_path": text,
-			"path":         map[string]any{"type": "string", "maxLength": 512, "description": "Repo-relative file path (or directory prefix ending with '/')."},
-			"session_id":   map[string]any{"type": "string", "maxLength": 256, "description": "Session ID to list which repo-relative files were read."},
-			"limit":        map[string]any{"type": "integer", "minimum": 1, "maximum": 50, "default": 20},
-		}),
-	}
-}
-
 func (s *Server) readArchive(ctx context.Context, agent domain.Agent, raw json.RawMessage) (any, error) {
 	var req ReadArchiveRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
@@ -179,26 +124,43 @@ func (s *Server) readArchive(ctx context.Context, agent domain.Agent, raw json.R
 	}
 	reader := s.cfg.Archive
 	if reader == nil {
-		reader = NewDefaultArchiveService(s.cfg.Store, s.cfg.Engine)
+		reader = &DefaultArchiveService{store: s.cfg.Store, unified: s.cfg.Unified, engine: s.cfg.Engine}
 	}
 	return reader.ReadArchive(ctx, agent, req)
-}
-
-func (s *Server) queryFileReads(ctx context.Context, agent domain.Agent, raw json.RawMessage) (any, error) {
-	var req QueryFileReadsRequest
-	if err := json.Unmarshal(raw, &req); err != nil {
-		return nil, domain.ErrInvalidArgument
-	}
-	reader := s.cfg.FileReads
-	if reader == nil {
-		reader = NewDefaultArchiveService(s.cfg.Store, s.cfg.Engine)
-	}
-	return reader.QueryFileReads(ctx, agent, req)
 }
 
 func (svc *DefaultArchiveService) authorizedProjects(ctx context.Context, agent domain.Agent, projectID, projectPath string) ([]domain.Project, error) {
 	projectID = strings.TrimSpace(projectID)
 	projectPath = strings.TrimSpace(projectPath)
+	if store := svc.unified; store != nil {
+		var projects []domain.Project
+		var err error
+		if projectID != "" || projectPath != "" {
+			project, selectErr := selectProject(ctx, store, projectSelector{ProjectID: projectID, ProjectPath: projectPath})
+			if selectErr != nil {
+				return nil, selectErr
+			}
+			projects = []domain.Project{project}
+		} else {
+			projects, err = store.ListProjects(ctx)
+			if err != nil {
+				return nil, err
+			}
+		}
+		allowed := make([]domain.Project, 0, len(projects))
+		for _, p := range projects {
+			acl, _, err := store.GatewayAccess(ctx, p.ID, p.DatasetID, agent.ID)
+			if err == nil && !protected(p) && (acl.Access == domain.AccessRead || acl.Access == domain.AccessMaintain) {
+				allowed = append(allowed, p)
+			} else if err != nil && !errors.Is(err, domain.ErrForbidden) {
+				return nil, err
+			}
+		}
+		if len(allowed) == 0 {
+			return nil, domain.ErrForbidden
+		}
+		return allowed, nil
+	}
 	if projectID != "" || projectPath != "" {
 		p, err := selectProject(ctx, svc.store, projectSelector{ProjectID: projectID, ProjectPath: projectPath})
 		if err != nil {
@@ -309,11 +271,18 @@ func (svc *DefaultArchiveService) ReadArchive(ctx context.Context, agent domain.
 		}
 	}
 
-	tx, err := svc.store.DB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	var db *sql.DB
+	if svc.unified != nil {
+		db = svc.unified.Reader()
+	} else {
+		db = svc.store.DB()
+	}
+	transaction, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return ReadArchiveResponse{}, err
 	}
-	defer tx.Rollback()
+	defer transaction.Rollback()
+	tx := archiveReadTx{Tx: transaction, source: domain.GatewayArchiveSource(svc.unified != nil)}
 
 	switch {
 	case archiveIDStr != "":
@@ -441,11 +410,14 @@ func (svc *DefaultArchiveService) resolveDocumentSourceEntries(ctx context.Conte
 	return domain.Project{}, nil, "", domain.ErrNotFound
 }
 
-func lookupArchiveByRowID(ctx context.Context, tx *sql.Tx, rowID int64, byDataset map[string]domain.Project) (archiveRow, domain.Project, error) {
+type archiveReadTx struct {
+	*sql.Tx
+	source string
+}
+
+func lookupArchiveByRowID(ctx context.Context, tx archiveReadTx, rowID int64, byDataset map[string]domain.Project) (archiveRow, domain.Project, error) {
 	var r archiveRow
-	err := tx.QueryRowContext(ctx, `SELECT message_row_id, project_id, dataset_id, COALESCE(entry_id,''), session_id, agent_id, user_id, kind, event_at, payload_json
-		FROM conversation
-		WHERE record_kind='message' AND archive_state='available' AND message_row_id=?`, rowID).
+	err := tx.QueryRowContext(ctx, `SELECT message_row_id, project_id, dataset_id, COALESCE(entry_id,''), session_id, agent_id, user_id, kind, event_at, payload_json`+tx.source+` AND message_row_id=?`, rowID).
 		Scan(&r.rowID, &r.projectID, &r.datasetID, &r.entryID, &r.sessionID, &r.agentID, &r.userID, &r.kind, &r.eventAt, &r.payloadJSON)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -460,7 +432,7 @@ func lookupArchiveByRowID(ctx context.Context, tx *sql.Tx, rowID int64, byDatase
 	return r, p, nil
 }
 
-func lookupArchiveByEntryID(ctx context.Context, tx *sql.Tx, entryID, sessionID string, byDataset map[string]domain.Project) (archiveRow, domain.Project, error) {
+func lookupArchiveByEntryID(ctx context.Context, tx archiveReadTx, entryID, sessionID string, byDataset map[string]domain.Project) (archiveRow, domain.Project, error) {
 	row, project, err := lookupArchiveEntry(ctx, tx, byDataset, "entry_id=? AND entry_id<>''", entryID)
 	if !errors.Is(err, domain.ErrNotFound) {
 		return row, project, err
@@ -474,10 +446,8 @@ func lookupArchiveByEntryID(ctx context.Context, tx *sql.Tx, entryID, sessionID 
 	return lookupArchiveEntry(ctx, tx, byDataset, predicate, args...)
 }
 
-func lookupArchiveEntry(ctx context.Context, tx *sql.Tx, byDataset map[string]domain.Project, predicate string, args ...any) (archiveRow, domain.Project, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT message_row_id, project_id, dataset_id, COALESCE(entry_id,''), session_id, agent_id, user_id, kind, event_at, payload_json
-			FROM conversation
-			WHERE record_kind='message' AND archive_state='available' AND `+predicate+`
+func lookupArchiveEntry(ctx context.Context, tx archiveReadTx, byDataset map[string]domain.Project, predicate string, args ...any) (archiveRow, domain.Project, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT message_row_id, project_id, dataset_id, COALESCE(entry_id,''), session_id, agent_id, user_id, kind, event_at, payload_json`+tx.source+` AND `+predicate+`
 			ORDER BY message_row_id ASC`, args...)
 	if err != nil {
 		return archiveRow{}, domain.Project{}, err
@@ -500,7 +470,7 @@ func lookupArchiveEntry(ctx context.Context, tx *sql.Tx, byDataset map[string]do
 
 func expandAroundAnchor(
 	ctx context.Context,
-	tx *sql.Tx,
+	tx archiveReadTx,
 	project domain.Project,
 	anchor archiveRow,
 	anchorType string,
@@ -509,7 +479,7 @@ func expandAroundAnchor(
 	contains string,
 	agentKinds map[string]string,
 ) (ReadArchiveResponse, error) {
-	scope := archiveSessionFilter(anchor.datasetID, anchor.sessionID)
+	scope := archiveSessionFilter(tx.source, anchor.datasetID, anchor.sessionID)
 	scope.where += " AND agent_id=? AND user_id=?"
 	scope.args = append(scope.args, anchor.agentID, anchor.userID)
 	prev, err := scope.page(ctx, tx, anchor, true, contextTurns+1, includeTraces, contains)
@@ -531,7 +501,7 @@ func expandAroundAnchor(
 
 func readSessionPage(
 	ctx context.Context,
-	tx *sql.Tx,
+	tx archiveReadTx,
 	projects []domain.Project,
 	sessionID string,
 	beforeID, afterID int64,
@@ -543,7 +513,7 @@ func readSessionPage(
 	var project domain.Project
 	var scope archiveFilter
 	for _, p := range projects {
-		candidate := archiveSessionFilter(p.DatasetID, sessionID)
+		candidate := archiveSessionFilter(tx.source, p.DatasetID, sessionID)
 		var exists bool
 		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1"+candidate.where+")", candidate.args...).Scan(&exists); err != nil {
 			return ReadArchiveResponse{}, err
@@ -592,15 +562,14 @@ type archiveFilter struct {
 	args  []any
 }
 
-func archiveSessionFilter(datasetID, sessionID string) archiveFilter {
+func archiveSessionFilter(source, datasetID, sessionID string) archiveFilter {
 	return archiveFilter{
-		where: ` FROM conversation WHERE record_kind='message' AND archive_state='available'
-          AND memlane_catalog_identity(dataset_id)=memlane_catalog_identity(?) AND session_id=?`,
-		args: []any{datasetID, sessionID},
+		where: source + ` AND memlane_catalog_identity(dataset_id)=memlane_catalog_identity(?) AND session_id=?`,
+		args:  []any{datasetID, sessionID},
 	}
 }
 
-func (f archiveFilter) page(ctx context.Context, tx *sql.Tx, cursor archiveRow, reverse bool, limit int, traces, contains string) ([]archiveRow, error) {
+func (f archiveFilter) page(ctx context.Context, tx archiveReadTx, cursor archiveRow, reverse bool, limit int, traces, contains string) ([]archiveRow, error) {
 	op, order := ">", " ORDER BY event_at ASC, message_row_id ASC"
 	if reverse {
 		op, order = "<", " ORDER BY event_at DESC, message_row_id DESC"
@@ -629,7 +598,7 @@ func (f archiveFilter) page(ctx context.Context, tx *sql.Tx, cursor archiveRow, 
 	return result, nil
 }
 
-func scanArchivePage(ctx context.Context, tx *sql.Tx, query string, args []any, traces, contains string, limit int, cursor *archiveRow, result *[]archiveRow) (int, error) {
+func scanArchivePage(ctx context.Context, tx archiveReadTx, query string, args []any, traces, contains string, limit int, cursor *archiveRow, result *[]archiveRow) (int, error) {
 	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return 0, err
@@ -655,7 +624,13 @@ func scanArchivePage(ctx context.Context, tx *sql.Tx, query string, args []any, 
 
 func (svc *DefaultArchiveService) loadAgentKinds(ctx context.Context) map[string]string {
 	out := make(map[string]string)
-	agents, err := svc.store.ListAgents(ctx, false)
+	var agents []domain.Agent
+	var err error
+	if svc.unified != nil {
+		agents, err = svc.unified.ListAgents(ctx, false)
+	} else {
+		agents, err = svc.store.ListAgents(ctx, false)
+	}
 	if err != nil {
 		return out
 	}
@@ -901,127 +876,6 @@ func truncateRunes(s string, maxRunes int) (string, bool) {
 	}
 	runes := []rune(s)
 	return string(runes[:maxRunes]), true
-}
-
-func normalizeQueryFileReadPath(raw string) string {
-	p := strings.TrimSpace(raw)
-	p = strings.ReplaceAll(p, "\\", "/")
-	for strings.HasPrefix(p, "./") {
-		p = strings.TrimPrefix(p, "./")
-	}
-	return p
-}
-
-func (svc *DefaultArchiveService) QueryFileReads(ctx context.Context, agent domain.Agent, req QueryFileReadsRequest) (QueryFileReadsResponse, error) {
-	relPath := normalizeQueryFileReadPath(req.Path)
-	sessionID := strings.TrimSpace(req.SessionID)
-	if relPath == "" && sessionID == "" {
-		return QueryFileReadsResponse{}, domain.ErrInvalidArgument
-	}
-	if utf8.RuneCountInString(relPath) > 512 || utf8.RuneCountInString(sessionID) > 256 {
-		return QueryFileReadsResponse{}, domain.ErrInvalidArgument
-	}
-	limit := req.Limit
-	if limit <= 0 {
-		limit = 20
-	}
-	if limit > 50 {
-		limit = 50
-	}
-
-	projects, err := svc.authorizedProjects(ctx, agent, req.ProjectID, req.ProjectPath)
-	if err != nil {
-		return QueryFileReadsResponse{}, err
-	}
-	agentKinds := svc.loadAgentKinds(ctx)
-
-	if relPath != "" && sessionID == "" {
-		var matchedProjects []domain.Project
-		var allItems []FileReadSessionItem
-		for _, p := range projects {
-			sessions, err := svc.store.QueryFileReadSessionsByPath(ctx, p.DatasetID, relPath, "", limit)
-			if err != nil {
-				return QueryFileReadsResponse{}, err
-			}
-			if len(sessions) == 0 {
-				continue
-			}
-			matchedProjects = append(matchedProjects, p)
-			for _, s := range sessions {
-				allItems = append(allItems, FileReadSessionItem{
-					SessionID:    s.SessionID,
-					AgentID:      s.AgentID,
-					AgentKind:    agentKinds[s.AgentID],
-					SessionTitle: s.SessionTitle,
-					ReadCount:    s.ReadCount,
-					FirstReadAt:  s.FirstReadAt,
-					LastReadAt:   s.LastReadAt,
-					ArchiveIDs:   s.ArchiveIDs,
-				})
-			}
-		}
-		sort.Slice(allItems, func(i, j int) bool {
-			if allItems[i].LastReadAt != allItems[j].LastReadAt {
-				return allItems[i].LastReadAt > allItems[j].LastReadAt
-			}
-			return allItems[i].SessionID < allItems[j].SessionID
-		})
-		if len(allItems) > limit {
-			allItems = allItems[:limit]
-		}
-		respProjectID := ""
-		if len(matchedProjects) == 1 {
-			respProjectID = matchedProjects[0].ID
-		} else if len(projects) == 1 {
-			respProjectID = projects[0].ID
-		}
-		return QueryFileReadsResponse{
-			Mode:      "sessions_for_path",
-			ProjectID: respProjectID,
-			Path:      relPath,
-			Sessions:  allItems,
-		}, nil
-	}
-
-	var matchedProject domain.Project
-	var matchedFiles []domain.FileReadFileSummary
-	matchedCount := 0
-	for _, p := range projects {
-		files, err := svc.store.QueryFileReadsBySession(ctx, p.DatasetID, sessionID, relPath, limit)
-		if err != nil {
-			return QueryFileReadsResponse{}, err
-		}
-		if len(files) > 0 {
-			matchedProject = p
-			matchedFiles = files
-			matchedCount++
-		}
-	}
-	if matchedCount > 1 {
-		return QueryFileReadsResponse{}, domain.ErrForbidden
-	}
-	respProjectID := matchedProject.ID
-	if respProjectID == "" && len(projects) == 1 {
-		respProjectID = projects[0].ID
-	}
-	items := make([]FileReadFileItem, 0, len(matchedFiles))
-	for _, f := range matchedFiles {
-		items = append(items, FileReadFileItem{
-			RelPath:     f.RelPath,
-			ToolNames:   f.ToolNames,
-			ReadCount:   f.ReadCount,
-			FirstReadAt: f.FirstReadAt,
-			LastReadAt:  f.LastReadAt,
-			ArchiveIDs:  f.ArchiveIDs,
-		})
-	}
-	return QueryFileReadsResponse{
-		Mode:      "files_for_session",
-		ProjectID: respProjectID,
-		Path:      relPath,
-		SessionID: sessionID,
-		Files:     items,
-	}, nil
 }
 
 func clampInt(v, lo, hi int) int {

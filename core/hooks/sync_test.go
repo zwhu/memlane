@@ -67,10 +67,12 @@ func TestSyncManagedHookVersions(t *testing.T) {
 			}
 			skill, err := MemlaneRecallSkillPath(home)
 			syncMust(t, err)
-			if !tc.current && !tc.foreign && !tc.retired {
+			var installedSkill string
+			if !tc.current && !tc.retired {
 				syncMust(t, os.MkdirAll(filepath.Dir(skill), 0o700))
-				official, err := os.ReadFile("testdata/memlane-recall-v0.md")
+				official, err := os.ReadFile("testdata/memlane-recall-v2.md")
 				syncMust(t, err)
+				installedSkill = string(official)
 				syncMust(t, os.WriteFile(skill, official, 0o600))
 			}
 			var bound []BoundAgent
@@ -107,8 +109,13 @@ func TestSyncManagedHookVersions(t *testing.T) {
 				if syncRead(t, bindingPath) != bindingBefore {
 					t.Fatal("foreign binding changed")
 				}
-				if _, err := os.Stat(skill); !os.IsNotExist(err) {
-					t.Fatalf("skill written for foreign store: %v", err)
+				if tc.foreign && syncRead(t, skill) != installedSkill {
+					t.Fatal("foreign store upgraded an existing skill")
+				}
+				if tc.retired {
+					if _, err := os.Stat(skill); !os.IsNotExist(err) {
+						t.Fatalf("skill written for retired profile: %v", err)
+					}
 				}
 				return
 			}
@@ -118,6 +125,13 @@ func TestSyncManagedHookVersions(t *testing.T) {
 			}
 			if _, got := parseSkillFrontmatter([]byte(syncRead(t, skill))); got != MemlaneRecallSkillVersion {
 				t.Fatalf("skill version after sync = %d", got)
+			}
+			syncMust(t, os.Chtimes(skill, mt, mt))
+			syncMust(t, SyncManagedIntegrations(target, url, binary, discovery, bound))
+			skillInfo, err := os.Stat(skill)
+			syncMust(t, err)
+			if !skillInfo.ModTime().Equal(mt) {
+				t.Fatal("second sync rewrote the current skill")
 			}
 		})
 	}

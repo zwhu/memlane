@@ -54,14 +54,9 @@ func (a *App) knowledgePage(c *ui.Context, s *pane) {
 			})
 			ui.Column(c.Key("knowledge-list-body")).Grow(1).MinHeight(0).FillWidth().Children(func() {
 				a.knowledgeFilterBar(c, s)
-				if s.Knowledge.NewCatalogAvailable {
+				if s.Knowledge.PendingChange.DocID != "" {
 					reading.CatalogUpdateBanner(c, &tok.Tokens, func() {
-						homeLink(c, "点击刷新", func() {
-							s.Knowledge.NewCatalogAvailable = false
-							s.ListScroll.Y = 0
-							s.WidgetList.ScrollTo(0, ui.Start)
-							a.loadKnowledgeFeed(s)
-						})
+						homeLink(c, "查看记忆", func() { a.requestKnowledgeFeed(s, knowledgeOpenChange) })
 					})
 				}
 				if s.Knowledge.V2Mode && s.Knowledge.HasPrev {

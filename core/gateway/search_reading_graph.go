@@ -43,6 +43,10 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 		in.Limit = 30
 	}
 	in.Limit = min(in.Limit, 50)
+	if s.cfg.Unified != nil {
+		s.unifiedSearch(w, r, in)
+		return
+	}
 	metadata := r.URL.Path == "/v1/search/metadata"
 	ctx := r.Context()
 	var items []catalogItem

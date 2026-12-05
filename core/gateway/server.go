@@ -26,6 +26,7 @@ import (
 type Config struct {
 	RawSessionsFromMessages bool // rollback to the message-based raw directory
 	Store                   *domain.Store
+	Unified                 *domain.UnifiedStore
 	Engine                  engine.MemoryEngine
 	Models                  engine.ModelController
 	Projector               engine.CatalogProjector
@@ -101,6 +102,7 @@ func (m *registryMutex) TryLock() bool {
 func (m *registryMutex) Unlock() { <-m.token() }
 
 type Server struct {
+	anchors             anchorChecker
 	preparedConnections map[string]*codexConnectionPreviewView // guarded by registryMu
 
 	cfg          Config
@@ -125,9 +127,13 @@ type Server struct {
 
 	workspaceHistory workspaceHistoryFlights
 
-	validationMu        sync.Mutex
-	activeValidations   map[string]*activeValidation
-	validationClosing   bool
+	validationMu      sync.Mutex
+	activeValidations map[string]*activeValidation
+	validationClosing bool
+
+	observerStopMu      sync.Mutex
+	observerStop        chan struct{}
+	observerStopped     bool
 	probeBridgeExecutor func(context.Context, bridge.ExecOptions, *bridge.ParsedRequest) (string, error)
 
 	startupModelMu        sync.Mutex
@@ -145,6 +151,7 @@ type Server struct {
 
 	toolGraph      toolGraphCoordinator
 	monitorHistory runtimeMonitorHistory
+	events         *eventBus
 }
 
 // agentHookErrorRecord holds only identifiers and fixed reason codes.
@@ -237,16 +244,17 @@ func (s *Server) clearHookErrorsForProject(projectID string) {
 }
 
 type loopback struct {
-	http   *http.Server
-	stopMu sync.Mutex
-	cancel context.CancelFunc
-	done   chan struct{}
-	err    error
+	http       *http.Server
+	stopMu     sync.Mutex
+	cancel     context.CancelFunc
+	done       chan struct{}
+	anchorDone chan struct{}
+	err        error
 }
 
 func NewServer(cfg Config) (*Server, error) {
 	cfg.RawSessionsFromMessages = cfg.RawSessionsFromMessages || os.Getenv("MEMLANE_RAW_SESSIONS_FROM_MESSAGES") == "1"
-	if cfg.Store == nil || cfg.Engine == nil || len(cfg.ManagementToken) < 24 {
+	if (cfg.Store == nil && cfg.Unified == nil) || cfg.Engine == nil || len(cfg.ManagementToken) < 24 {
 		return nil, errors.New("store, engine and management token of at least 24 bytes required")
 	}
 	if cfg.MaxBodyBytes < 0 || cfg.SearchTimeout < 0 || cfg.InboxWorkers < 0 || cfg.InboxPollInterval < 0 ||
@@ -312,8 +320,12 @@ func NewServer(cfg Config) (*Server, error) {
 		policy.WorkspaceDirs = slices.Clone(policy.WorkspaceDirs)
 	}
 	cfg.ConflictPolicy = &policy
+	var agentStore agentauth.AgentLister = cfg.Store
+	if cfg.Unified != nil {
+		agentStore = cfg.Unified
+	}
 	auth := agentauth.New(agentauth.Config{
-		Store:       cfg.Store,
+		Store:       agentStore,
 		AgentTokens: cfg.AgentTokens,
 	})
 	if setter, ok := cfg.MCPHandler.(interface {
@@ -329,10 +341,14 @@ func NewServer(cfg Config) (*Server, error) {
 		auth:              auth,
 		since:             time.Now(),
 		activeValidations: make(map[string]*activeValidation),
+		observerStop:      make(chan struct{}),
+		events:            newEventBus(),
 	}
 	s.inbox = &InboxWorker{cfg: cfg, wake: make(chan struct{}, cfg.InboxWorkers), server: s}
 	s.toolGraph.resetDispatch()
-	s.reconcileStaleToolGraphJobs(context.Background())
+	if cfg.Unified == nil {
+		s.reconcileStaleToolGraphJobs(context.Background())
+	}
 	s.handler = s.routes()
 	return s, nil
 }
@@ -340,9 +356,24 @@ func NewServer(cfg Config) (*Server, error) {
 func (s *Server) routes() http.Handler {
 	const completionPath = "/v1/chat/completions"
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/events", s.handleEventsSSE)
+	if s.cfg.Unified != nil {
+		mux.HandleFunc("GET /api/projects/{id}/forgotten", s.listForgotten)
+		mux.HandleFunc("POST /api/projects/{id}/forgotten/{memory_id}/restore", s.restoreForgotten)
+	}
+	unified := s.unifiedHandlers()
+	handle := func(pattern string, f http.HandlerFunc) {
+		if s.cfg.Unified != nil && !strings.Contains(pattern, "/generation") {
+			f = unified[pattern]
+			if f == nil {
+				f = unifiedUnsupported
+			}
+		}
+		mux.HandleFunc(pattern, f)
+	}
 	both := func(method, path string, f http.HandlerFunc) {
 		for _, version := range []string{"/api", "/v1"} {
-			mux.HandleFunc(method+" "+version+path, f)
+			handle(method+" "+version+path, f)
 		}
 	}
 	both("GET", "/health", s.health)
@@ -375,21 +406,21 @@ func (s *Server) routes() http.Handler {
 	both("GET", "/projects/{id}/files", s.listProjectFiles)
 	both("POST", "/projects/{id}/files/{doc_id}/extract", s.extractProjectFile)
 	both("GET", "/activity/pipeline-runs", s.listPipelineRuns)
-	mux.HandleFunc("PUT /api/projects/{id}/acl", s.projectACL)
-	mux.HandleFunc("PUT /api/projects/{id}/acl/{agent_id}", s.projectACL)
-	mux.HandleFunc("PUT /v1/projects/{id}/overrides", s.projectACL)
-	mux.HandleFunc("DELETE /api/projects/{id}/acl/{agent_id}", s.projectACL)
-	mux.HandleFunc("GET /api/knowledge", s.knowledge)
-	mux.HandleFunc("GET /v1/knowledge/recall-events", s.recallEvents)
-	mux.HandleFunc("GET /v1/knowledge/recalls", s.knowledgeRecalls)
-	mux.HandleFunc("GET /v1/knowledge/recall-counts", s.knowledgeRecalls)
+	handle("PUT /api/projects/{id}/acl", s.projectACL)
+	handle("PUT /api/projects/{id}/acl/{agent_id}", s.projectACL)
+	handle("PUT /v1/projects/{id}/overrides", s.projectACL)
+	handle("DELETE /api/projects/{id}/acl/{agent_id}", s.projectACL)
+	handle("GET /api/knowledge", s.knowledge)
+	handle("GET /v1/knowledge/recall-events", s.recallEvents)
+	handle("GET /v1/knowledge/recalls", s.knowledgeRecalls)
+	handle("GET /v1/knowledge/recall-counts", s.knowledgeRecalls)
 	both("GET", "/projects/{id}/knowledge", s.knowledge)
-	mux.HandleFunc("GET /api/knowledge/{ds}/{doc}", s.document)
-	mux.HandleFunc("GET /api/knowledge/{ds}/{doc}/body", s.document)
-	mux.HandleFunc("DELETE /api/knowledge/{ds}/{doc}", s.deleteDocument)
+	handle("GET /api/knowledge/{ds}/{doc}", s.document)
+	handle("GET /api/knowledge/{ds}/{doc}/body", s.document)
+	handle("DELETE /api/knowledge/{ds}/{doc}", s.deleteDocument)
 	both("GET", "/datasets/{ds}/documents/{doc}", s.document)
 	both("GET", "/datasets/{ds}/documents/{doc}/body", s.document)
-	mux.HandleFunc("GET /api/raw-records", s.rawRecords)
+	handle("GET /api/raw-records", s.rawRecords)
 	both("GET", "/projects/{id}/raw-records", s.rawRecords)
 	both("GET", "/projects/{id}/raw-records/sessions/{sid}/children", s.rawRecords)
 	both("GET", "/raw-records/session-history", s.rawSessionHistory)
@@ -398,17 +429,17 @@ func (s *Server) routes() http.Handler {
 	both("GET", "/projects/{id}/raw-records/sessions/{sid}", s.rawSessionCleanup)
 	both("POST", "/projects/{id}/raw-records/sessions/{sid}/extract-qa", s.extractArchivedQA)
 	both("GET", "/datasets/{ds}/sessions/{sid}", s.session)
-	mux.HandleFunc("GET /api/common", s.commonList)
-	mux.HandleFunc("GET /v1/common/knowledge", s.commonList)
-	mux.HandleFunc("GET /api/common/{doc}", s.commonDocument)
-	mux.HandleFunc("POST /api/common", s.saveCommon)
-	mux.HandleFunc("PATCH /api/common/{doc}", s.saveCommon)
-	mux.HandleFunc("PUT /api/common/{doc}", s.saveCommon)
-	mux.HandleFunc("DELETE /api/common/{doc}", s.deleteCommon)
-	mux.HandleFunc("PUT /api/common/acl/{agent_id}", s.commonACL)
-	mux.HandleFunc("GET /api/search", s.search)
-	mux.HandleFunc("POST /api/search", s.search)
-	mux.HandleFunc("GET /v1/search/metadata", s.search)
+	handle("GET /api/common", s.commonList)
+	handle("GET /v1/common/knowledge", s.commonList)
+	handle("GET /api/common/{doc}", s.commonDocument)
+	handle("POST /api/common", s.saveCommon)
+	handle("PATCH /api/common/{doc}", s.saveCommon)
+	handle("PUT /api/common/{doc}", s.saveCommon)
+	handle("DELETE /api/common/{doc}", s.deleteCommon)
+	handle("PUT /api/common/acl/{agent_id}", s.commonACL)
+	handle("GET /api/search", s.search)
+	handle("POST /api/search", s.search)
+	handle("GET /v1/search/metadata", s.search)
 	both("GET", "/search/recent", s.searchRecent)
 	both("GET", "/graph", s.graph)
 	both("PUT", "/tool-graph/settings", s.updateToolGraphSettings)
@@ -418,21 +449,26 @@ func (s *Server) routes() http.Handler {
 	both("GET", "/projects/{id}/tool-graph/{operation}", s.getToolGraphJob)
 	both("DELETE", "/projects/{id}/tool-graph/{operation}", s.cancelToolGraphJob)
 	both("GET", "/generation", s.generation)
+	if s.cfg.Unified != nil {
+		both("GET", "/generation/state", s.generation)
+		both("GET", "/projects/{id}/graph", s.unifiedGraph)
+		handle("GET /v1/raw-records", s.unifiedRawRecords)
+	}
 	both("GET", "/generation/snapshot", s.generationSnapshot)
 	both("GET", "/generation/agent-models", s.agentModels)
 	both("PUT", "/generation/profiles/{id}", s.saveProfile)
-	mux.HandleFunc("POST /api/generation/profiles", s.saveProfile)
-	mux.HandleFunc("DELETE /api/generation/profiles/{id}", s.removeProfile)
-	mux.HandleFunc("POST /v1/generation/profiles/{id}/delete", s.removeProfile)
-	mux.HandleFunc("POST /api/generation/validate", s.validateProfileSync)
-	mux.HandleFunc("POST /v1/generation/validations", s.startValidation)
-	mux.HandleFunc("GET /v1/generation/validations/{op}", s.generationValidation)
-	mux.HandleFunc("DELETE /v1/generation/validations/{op}", s.cancelGenerationValidation)
-	mux.HandleFunc("GET /v1/generation/operations/{op}", s.generationOperation)
-	mux.HandleFunc("GET /v1/generation/handoffs", s.serveHandoffs)
-	mux.HandleFunc("GET /v1/generation/handoffs/{op}", s.serveHandoffs)
-	mux.HandleFunc("POST /v1/generation/handoffs", s.activateProfile)
-	mux.HandleFunc("POST /api/generation/activate", s.activateProfile)
+	handle("POST /api/generation/profiles", s.saveProfile)
+	handle("DELETE /api/generation/profiles/{id}", s.removeProfile)
+	handle("POST /v1/generation/profiles/{id}/delete", s.removeProfile)
+	handle("POST /api/generation/validate", s.validateProfileSync)
+	handle("POST /v1/generation/validations", s.startValidation)
+	handle("GET /v1/generation/validations/{op}", s.generationValidation)
+	handle("DELETE /v1/generation/validations/{op}", s.cancelGenerationValidation)
+	handle("GET /v1/generation/operations/{op}", s.generationOperation)
+	handle("GET /v1/generation/handoffs", s.serveHandoffs)
+	handle("GET /v1/generation/handoffs/{op}", s.serveHandoffs)
+	handle("POST /v1/generation/handoffs", s.activateProfile)
+	handle("POST /api/generation/activate", s.activateProfile)
 	both("PUT", "/generation/next", s.activateProfile)
 	both("GET", "/agents", s.listAgents)
 	both("GET", "/connections", s.listConnections)
@@ -449,11 +485,11 @@ func (s *Server) routes() http.Handler {
 	}
 	both("POST", "/agents", s.connectAgent)
 	both("POST", "/agents/{id}/retire", s.retireAgent)
-	mux.HandleFunc("GET /api/agents/conflicts", s.agentConflicts)
-	mux.HandleFunc("POST /api/agents/conflicts", s.agentConflicts)
-	mux.HandleFunc("POST /ingest", s.agentOnly(s.ingest))
-	mux.HandleFunc("POST /recall", s.agentOnly(s.recall))
-	mux.HandleFunc("POST /session-end", s.agentOnly(s.sessionEnd))
+	handle("GET /api/agents/conflicts", s.agentConflicts)
+	handle("POST /api/agents/conflicts", s.agentConflicts)
+	handle("POST /ingest", s.agentOnly(s.ingest))
+	handle("POST /recall", s.agentOnly(s.recall))
+	handle("POST /session-end", s.agentOnly(s.sessionEnd))
 	if s.cfg.CompletionHandler != nil {
 		mux.Handle(completionPath, s.cfg.CompletionHandler)
 	}
@@ -485,6 +521,10 @@ func (s *Server) routes() http.Handler {
 			return
 		}
 		if strings.HasPrefix(muxPath, "/v1/connections/operations/") || strings.HasPrefix(muxPath, "/api/connections/operations/") {
+			if s.cfg.Unified != nil {
+				unifiedUnsupported(w, r)
+				return
+			}
 			operations.ServeHTTP(w, r)
 			return
 		}
@@ -619,7 +659,15 @@ func (s *Server) start(addr string) (string, *loopback, error) {
 	s.listener = l
 	s.toolGraph.resetDispatch()
 	s.inbox.Start(ctx)
-	go s.recoverToolGraphBatches(ctx)
+	if s.cfg.Unified == nil {
+		go s.recoverToolGraphBatches(ctx)
+	} else {
+		l.anchorDone = make(chan struct{})
+		go func() {
+			defer close(l.anchorDone)
+			s.runAnchorChecks(ctx)
+		}()
+	}
 	go func() {
 		if err := l.http.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
 			l.err = err
@@ -652,6 +700,34 @@ func (s *Server) ListenAndServeLoopback(ctx context.Context, addr string) error 
 	return s.shutdown(stopCtx, l)
 }
 
+func (s *Server) beginObserverShutdown() {
+	s.observerStopMu.Lock()
+	defer s.observerStopMu.Unlock()
+	if s.observerStopped {
+		return
+	}
+	if s.observerStop == nil {
+		s.observerStop = make(chan struct{})
+	}
+	s.observerStopped = true
+	close(s.observerStop)
+}
+
+func (s *Server) isObserverShuttingDown() bool {
+	s.observerStopMu.Lock()
+	defer s.observerStopMu.Unlock()
+	return s.observerStopped
+}
+
+func (s *Server) observerStopChan() <-chan struct{} {
+	s.observerStopMu.Lock()
+	defer s.observerStopMu.Unlock()
+	if s.observerStop == nil {
+		s.observerStop = make(chan struct{})
+	}
+	return s.observerStop
+}
+
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
 	l := s.listener
@@ -660,6 +736,8 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	}
 	s.mu.Unlock()
 	if l == nil {
+		s.events.Close()
+		s.beginObserverShutdown()
 		return errors.Join(s.stopActiveValidations(ctx), s.inbox.Stop(ctx))
 	}
 	return s.shutdown(ctx, l)
@@ -675,11 +753,20 @@ func (s *Server) shutdown(ctx context.Context, l *loopback) error {
 		return l.err
 	}
 	s.toolGraph.stop()
+	s.events.Close()
+	s.beginObserverShutdown()
 	active := s.beginValidationShutdown()
 	httpErr := l.http.Shutdown(ctx)
 	valErr := s.waitActiveValidations(ctx, active)
 	inboxErr := s.inbox.Stop(ctx)
 	l.cancel()
+	if l.anchorDone != nil {
+		select {
+		case <-l.anchorDone:
+		case <-ctx.Done():
+			return errors.Join(ctx.Err(), httpErr, inboxErr, valErr)
+		}
+	}
 	if httpErr != nil || inboxErr != nil {
 		return errors.Join(httpErr, inboxErr, valErr)
 	}

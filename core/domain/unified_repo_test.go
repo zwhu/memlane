@@ -1,0 +1,260 @@
+package domain
+
+import (
+	"database/sql"
+	"errors"
+
+	"testing"
+)
+
+func TestUnifiedRegistryCASAndReattach(t *testing.T) {
+	s := openUnifiedRepoTest(t)
+	ctx := t.Context()
+	write := func(q string, args ...any) { t.Helper(); must(t, execSQL(ctx, s.Writer(), q, args...)) }
+	write(`INSERT INTO agents(id,name,created_at,updated_at) VALUES('a','Agent','','')`)
+	write(`INSERT INTO memories(id,dataset_id,kind,title,content,content_hash,created_at,updated_at) VALUES('m','d','memory','M','','','','')`)
+	write(`INSERT INTO sessions(dataset_id,session_id,agent_id,user_id,updated_at) VALUES('d','s','a','u','')`)
+	write(`INSERT INTO ops_records(id,kind,ref_id,status,payload_json,created_at,updated_at)
+		VALUES('binding','session_binding','["u","s"]','active','{"project_id":"p"}','','')`)
+	access := AccessMaintain
+	capture, auto := false, true
+	acl := ACLOverride{"project", "p", "a", &access, &capture, &auto}
+	must(t, s.SetACLOverride(ctx, acl, 1))
+	got, err := s.GetACLOverride(ctx, "project", "p", "a")
+	must(t, err)
+	if got.Access == nil || *got.Access != access || got.Capture == nil || *got.Capture || got.AutoProcess == nil || !*got.AutoProcess {
+		t.Fatalf("ACL: %+v", got)
+	}
+	if err := s.DeleteProject(ctx, "p", "d", 1); !errors.Is(err, ErrConflict) {
+		t.Fatalf("stale delete: %v", err)
+	}
+	must(t, s.DeleteProject(ctx, "p", "d", 2))
+	_, err = s.GetACLOverride(ctx, "project", "p", "a")
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("persisted old ACL: %v", err)
+	}
+	var owners, bindings, memory int
+	must(t, s.Reader().QueryRowContext(ctx, `SELECT
+		(SELECT count(*) FROM ops_records WHERE kind='removed_owner' AND scope_id='d' AND subject_id='s'),
+		(SELECT count(*) FROM ops_records WHERE kind='removed_binding' AND scope_id='d' AND subject_id='s'),
+		(SELECT count(*) FROM memories WHERE dataset_id='d')`).Scan(&owners, &bindings, &memory))
+	if owners != 1 || bindings != 2 || memory != 1 {
+		t.Fatalf("owners=%d bindings=%d memories=%d", owners, bindings, memory)
+	}
+	must(t, s.UpsertProject(ctx, Project{ID: "p", Name: "New project", DatasetID: "new"}, 3))
+	p, err := s.GetProject(ctx, "p")
+	must(t, err)
+	if p.DatasetID != "new" {
+		t.Fatalf("active project: %+v", p)
+	}
+	_, err = s.GetACLOverride(ctx, "project", "p", "a")
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("old access revived: %v", err)
+	}
+	must(t, s.DeleteProject(ctx, "p", "new", 4))
+	must(t, s.UpsertProject(ctx, Project{ID: "p", Name: "Reattached project", DatasetID: "d"}, 5))
+	rev, err := s.RegistryRevision(ctx)
+	must(t, err)
+	if rev != 6 {
+		t.Fatalf("revision = %d", rev)
+	}
+}
+
+func TestUnifiedCommitHooksLeaseAndRollback(t *testing.T) {
+	s := openUnifiedRepoTest(t)
+	ctx := t.Context()
+	must(t, execSQL(ctx, s.Writer(), `INSERT INTO agents(id,name,created_at,updated_at) VALUES('a','Agent','','')`))
+	access := AccessMaintain
+	must(t, s.SetACLOverride(ctx, ACLOverride{TargetKind: "project", TargetID: "p", AgentID: "a", Access: &access}, 1))
+	must(t, execSQL(ctx, s.Writer(), `INSERT INTO memories(id,dataset_id,kind,title,content,content_hash,created_at,updated_at)
+		VALUES('doc','d','file','','','digest','','')`))
+	seed := func(kind, entry string) UnifiedMessageVersion {
+		t.Helper()
+		row, err := s.InsertMessage(ctx, UnifiedMessage{EntryID: entry, DatasetID: "d", ProjectID: "p", SessionID: "s", Kind: kind,
+			CapturePhase: "saved", ArchiveState: "available", ExtractPhase: "claimed", BatchID: "batch", AttemptID: "attempt",
+			PayloadJSON: "{}", MetaJSON: `{"document_id":"doc"}`, EventAt: "2026-12-04T00:00:00Z"})
+		must(t, err)
+		var stamp string
+		must(t, s.Reader().QueryRowContext(ctx, "SELECT updated_at FROM messages WHERE row_id=?", row).Scan(&stamp))
+		return UnifiedMessageVersion{row, stamp}
+	}
+	a, b := seed("capture_qa", "a"), seed("capture_trace", "b")
+	doc := seed("document", "doc-entry")
+	phase := func(row UnifiedMessageVersion, want string) {
+		t.Helper()
+		var got string
+		must(t, s.Reader().QueryRowContext(ctx, "SELECT extract_phase FROM messages WHERE row_id=?", row.RowID).Scan(&got))
+		if got != want {
+			t.Fatalf("phase = %s, want %s", got, want)
+		}
+	}
+	lease := UnifiedCommitLease{DatasetID: "d", ProjectID: "p", AgentID: "a", BatchID: "batch", AttemptID: "attempt", RegistryRevision: 2}
+	group := func(members ...UnifiedMessageVersion) error {
+		hook := BuildGroupCommitHook(lease, map[string]UnifiedGroupCommit{"group": {InputDigest: "input", Members: members}})
+		return s.WriteTx(ctx, func(tx *sql.Tx) error { return hook(ctx, tx, "group", "input") })
+	}
+	if err := group(a, UnifiedMessageVersion{b.RowID, "stale"}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("stale member: %v", err)
+	}
+	phase(a, "claimed")
+	must(t, group(a, b))
+	phase(a, "succeeded")
+	phase(b, "succeeded")
+	if err := group(a, b); !errors.Is(err, ErrConflict) {
+		t.Fatalf("duplicate commit: %v", err)
+	}
+	docHook := BuildDocCommitHook(lease, map[string]UnifiedDocCommit{"doc": {ContentHash: "digest", Member: doc}})
+	runDoc := func(digest string) error {
+		return s.WriteTx(ctx, func(tx *sql.Tx) error { return docHook(ctx, tx, "doc", digest) })
+	}
+	if err := runDoc("stale"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("stale document: %v", err)
+	}
+	phase(doc, "claimed")
+	must(t, runDoc("digest"))
+	phase(doc, "succeeded")
+}
+
+func TestUnifiedPagingAndRecall(t *testing.T) {
+	s := openUnifiedRepoTest(t)
+	ctx := t.Context()
+	must(t, execSQL(ctx, s.Writer(), `INSERT INTO memories(id,dataset_id,kind,title,content,content_hash,lifecycle_state,effective_date,sort_ts_desc_key,created_at,updated_at)
+		VALUES('a','d','memory','A','','','active','2026-12-04',-3,'',''),
+		('b','d','direct','B','','','stale','2026-12-04',-2,'',''),
+		('c','d','common','C','','','active','2026-12-03',-1,'',''),
+		('old','d','memory','Old','','','superseded','2026-12-03',-4,'','')`))
+	seed := RecallEventInput{AgentID: "a", EventID: "event", Channel: "automatic", Hits: []RecallHit{{"d", "b"}, {"d", "b"}, {"d", "rawqa:item"}}}
+	applied, err := s.RecordRecallQuery(ctx, seed)
+	must(t, err)
+	if !applied {
+		t.Fatal("missing new recall event")
+	}
+	applied, err = s.RecordRecallQuery(ctx, seed)
+	must(t, err)
+	if applied {
+		t.Fatal("recall replay double counted")
+	}
+	seed.Channel = "explicit"
+	if _, err := s.RecordRecallQuery(ctx, seed); !errors.Is(err, ErrConflict) {
+		t.Fatalf("event identity collision: %v", err)
+	}
+	seed.EventID = "explicit"
+	_, err = s.RecordRecallEvent(ctx, seed)
+	must(t, err)
+	for _, id := range []string{"b", "rawqa:item"} {
+		count, err := s.RecallCount(ctx, "d", id)
+		must(t, err)
+		if count.TotalHits != 2 || count.AutoHits != 1 || count.ExplicitHits != 1 {
+			t.Fatalf("recall count: %+v", count)
+		}
+	}
+	for _, tt := range []struct{ view, first, next string }{{"project_date", "a", "b"}, {"project_recall", "b", "a"}, {"recent", "a", "b"}, {"common", "c", ""}, {"superseded", "old", ""}} {
+		page, err := s.ListMemoryPage(ctx, tt.view, "d", nil, 1)
+		must(t, err)
+		if len(page) != 1 || page[0].ID != tt.first {
+			t.Fatalf("%s: first page %+v", tt.view, page)
+		}
+		next, err := s.ListMemoryPage(ctx, tt.view, "d", &page[0].UnifiedPageCursor, 1)
+		must(t, err)
+		if tt.next == "" && len(next) != 0 || tt.next != "" && (len(next) != 1 || next[0].ID != tt.next) {
+			t.Fatalf("%s: next page %+v", tt.view, next)
+		}
+	}
+	heat, err := s.MemoryHeatmap(ctx, "2026-12-03", "2026-12-05")
+	must(t, err)
+	if heat["2026-12-03"] != 1 || heat["2026-12-04"] != 2 {
+		t.Fatalf("heatmap: %+v", heat)
+	}
+}
+
+func TestUnifiedUnknownAttemptRequiresIndependentProof(t *testing.T) {
+	s := openUnifiedRepoTest(t)
+	ctx := t.Context()
+	row, err := s.InsertMessage(ctx, UnifiedMessage{DatasetID: "d", ProjectID: "p", SessionID: "s", EntryID: "entry", Kind: "capture_qa",
+		ArchiveState: "available", EventAt: "2026-12-04T00:00:00Z", PayloadJSON: "{}", AttemptID: "message", ExtractPhase: "engine_started",
+		SessionEndPhase: "engine_started", MetaJSON: `{"session_end_attempt_id":"end","session_end_result_unknown":1}`})
+	must(t, err)
+	must(t, execSQL(ctx, s.Writer(), "UPDATE messages SET extract_result_unknown=1 WHERE row_id=?", row))
+	must(t, execSQL(ctx, s.Writer(), `INSERT INTO ops_records(id,kind,scope_id,ref_id,status,payload_json,created_at,updated_at)
+		VALUES('message','extract_attempt','d','message','committed','{"entries":[{"entry_id":"entry","outcome":"reviewed_empty"}]}','',''),
+		('end','extract_attempt','d','end','failed','{}','','')`))
+	out, err := s.ReconcileUnknownAttempt(ctx, "d", row)
+	must(t, err)
+	if out.Extraction != "reviewed_empty" || out.SessionEnd != "unknown" {
+		t.Fatalf("independent result: %+v", out)
+	}
+	var unknown, endUnknown int
+	must(t, s.Reader().QueryRowContext(ctx, `SELECT extract_result_unknown,json_extract(meta_json,'$.session_end_result_unknown') FROM messages WHERE row_id=?`, row).Scan(&unknown, &endUnknown))
+	if unknown != 0 || endUnknown != 1 {
+		t.Fatalf("unknown flags: %d %d", unknown, endUnknown)
+	}
+	must(t, execSQL(ctx, s.Writer(), `UPDATE ops_records SET payload_json='{"terminated_at":"2026-12-04T00:00:01Z"}' WHERE id='end'`))
+	out, err = s.ReconcileUnknownAttempt(ctx, "d", row)
+	must(t, err)
+	if out.Extraction != "" || out.SessionEnd != "queued" {
+		t.Fatalf("terminated result: %+v", out)
+	}
+}
+
+func TestUnifiedIndexedPageQueries(t *testing.T) {
+	s := openUnifiedRepoTest(t)
+	must(t, s.CheckHotQueryPlans(t.Context(), "d", "parent"))
+}
+
+func TestUnifiedWireSeeds(t *testing.T) {
+	s := openUnifiedRepoTest(t)
+	ctx := t.Context()
+	must(t, s.UpsertProject(ctx, Project{ID: "project", DatasetID: "dataset", Name: "Project"}, 1))
+	archiveID, err := SeedArchivedMessagesForTest(ctx, s, "dataset")
+	must(t, err)
+	must(t, SeedUnconfirmedAttemptForTest(ctx, s, "p"))
+	must(t, SeedQueueWorkMatrixForTest(ctx, s))
+	must(t, SeedCodexAuxiliarySessionsForTest(ctx, s, map[string]string{"title": "codex_title", "summary": "codex_summary", "ordinary": ""}))
+	var entry string
+	must(t, s.Reader().QueryRowContext(ctx, "SELECT entry_id FROM messages WHERE row_id=? AND archive_state='available'", archiveID).Scan(&entry))
+	if entry != "entry" {
+		t.Fatalf("archive ID resolves to %q", entry)
+	}
+	var n int
+	must(t, s.Reader().QueryRowContext(ctx, "SELECT count(*) FROM messages WHERE task_id LIKE 'record-%'").Scan(&n))
+	if n != 473 {
+		t.Fatalf("queue matrix: %d rows", n)
+	}
+	must(t, s.Reader().QueryRowContext(ctx, "SELECT extract_result_unknown FROM messages WHERE task_id='next-unknown'").Scan(&n))
+	if n != 1 {
+		t.Fatalf("unconfirmed fixture: %d", n)
+	}
+	top, err := s.ListSessionPage(ctx, "dataset", "", nil, 10)
+	must(t, err)
+	for _, row := range top {
+		if row.ID == "title" {
+			t.Fatal("title-only auxiliary session appeared in the directory")
+		}
+	}
+}
+
+func TestUnifiedUnknownAttemptRecoversEmptyGroup(t *testing.T) {
+	s := openUnifiedRepoTest(t)
+	ctx := t.Context()
+	for _, tc := range []struct{ documents, want string }{
+		{"[]", "reviewed_empty"},
+		{"null", "reviewed_empty"},
+		{`["document"]`, "succeeded"},
+	} {
+		t.Run(tc.documents, func(t *testing.T) {
+			must(t, s.WriteTx(ctx, func(tx *sql.Tx) error {
+				if err := execSQL(ctx, tx, `INSERT INTO ops_records(id,kind,scope_id,subject_id,ref_id,status,payload_json,created_at,updated_at)
+					VALUES('empty-group','extract_group_run','d','previous','group','committed',
+					json_object('entry_ids',json_array('entry'),'document_ids',json(?)),'','')
+					ON CONFLICT(id) DO UPDATE SET payload_json=excluded.payload_json`, tc.documents); err != nil {
+					return err
+				}
+				got, err := resolveUnifiedAttempt(ctx, tx, "d", "session", "entry", "attempt", "engine_started", false)
+				if err == nil && got != tc.want {
+					t.Errorf("recovered phase = %q, want %q", got, tc.want)
+				}
+				return err
+			}))
+		})
+	}
+}

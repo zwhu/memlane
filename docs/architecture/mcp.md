@@ -24,7 +24,7 @@
 
 ### 会话检索与上下文注入
 
-以 Codex 为例，普通新会话在首条消息提交前跳过召回。随后普通消息触发自动快查，最多注入 **5 条**相关且有权读取的提炼记忆，零命中留空。压缩恢复通过 `compact_restore` 独立读取近期问答，按归档与引擎条目身份去重，并使用独立的条数和大小预算。图谱、原话及文件读取历史由 Agent 主动追查。 [宿主事件](../../core/hooks/adapter.go) · [网关组装](../../core/gateway/hooks.go) · [连续回归](../../core/gateway/recall_1b_2b_test.go)
+以 Codex 为例，普通新会话在首条消息提交前跳过召回。随后普通消息触发自动快查，最多注入 **5 条**相关且有权读取的提炼记忆，零命中留空。压缩恢复通过 `compact_restore` 独立读取近期问答，按归档与引擎条目身份去重，并使用独立的条数和大小预算。图谱和已归档的原话、工具记录由 Agent 主动查证。 [宿主事件](../../core/hooks/adapter.go) · [网关组装](../../core/gateway/hooks.go) · [连续回归](../../core/gateway/recall_1b_2b_test.go)
 
 #### 本次重构的快慢查询设计
 
@@ -35,13 +35,13 @@
 
 例如，问「普通 Hook 最多注入几条」，快查可直接返回已定的 5 条。问「当时为什么选 5 条」，慢查可回到比较 3、5、8 条的实验及随后确认的原话。即使将来上限调整，仍能查到这次决定的过程。
 
-受管 [memlane-recall Skill](../../engine/skills/memlane-recall/SKILL.md) 指导 Agent 选查询模式、改词以及用归档工具核验出处。
+受管 `memlane-recall` Skill v3 指导 Agent 在提炼记忆、知识图谱和原始记录之间按需查证。主动检索也能直接命中已索引的原始问答，再按条目 ID 回读会话。Agent 根据适用范围、生效时间和证据来源判断结果，需要时可在已有权限内写代码进一步核验。[memlane-recall Skill](../../engine/skills/memlane-recall/SKILL.md)
 
 桌面接入按目标宿主的文件和绑定生成摘要。激活须匹配已准备的摘要和当前预览。同库批量接入的宿主可以依次写入。切换库时，预览列出将断开的宿主，写入前备份共享绑定。激活和 TRAE IDE 修复完成后递增登记版本。当前库的 `connection-ops.json` 保留最近 64 条操作回执，守护进程重启后仍可核对。
 
 Hook 模板版本记录在用户级 `hook-binding.json`。守护进程就绪后检查当前库的绑定，包括已登记的自定义 Pi profile。退役 Agent 跳过同步，旧插件迁移等待用户确认。没有宿主文件差异时可单独更新绑定版本。
 
-Skill 的归属和版本取自 `SKILL.md` 的 YAML frontmatter。自动升级和卸载校验官方发布内容，保留用户编辑过的 v0 与 v1。
+Skill 的归属和版本取自 `SKILL.md` 的 YAML frontmatter。自动升级和卸载校验官方发布内容，保留用户编辑过的版本。
 
 ### 各宿主当前 MCP 接入形态
 
@@ -53,7 +53,7 @@ Skill 的归属和版本取自 `SKILL.md` 的 YAML frontmatter。自动升级和
 | **TraeX** | `<profile>/traecli.toml`（`[mcp_servers.memlane]`） | 同上 |
 | **Antigravity** | `<profile>/mcp_config.json`（`mcpServers.memlane`） | 同上 |
 | **TRAE CN IDE** | `~/Library/Application Support/Trae CN/User/mcp.json`（`mcpServers.memlane`） | 同上（由 `DefaultHostMCPConfigPath` 解析外部配置路径） |
-| **pi** | 极薄扩展 [engine/agents/pi/tools.ts](../../engine/agents/pi/tools.ts) | 注册 `cognee_health` / `cognee_remember` / `cognee_recall` 及 `memlane_read_archive` / `memlane_query_file_reads`，直接转发 JSON-RPC 请求至网关 `POST /mcp`（并在客户端按 `[cwd, data]` 生成确定性幂等键） |
+| **pi** | 极薄扩展 [engine/agents/pi/tools.ts](../../engine/agents/pi/tools.ts) | 注册 `cognee_health` / `cognee_remember` / `cognee_recall` 及 `memlane_read_archive`，直接转发 JSON-RPC 请求至网关 `POST /mcp`（并在客户端按 `[cwd, data]` 生成确定性幂等键） |
 | **长尾标准 MCP 宿主** | 宿主自有 MCP 配置 | 通过 `memlane mcp` stdio 桥接或直接请求 Loopback `GET/POST /mcp`（携 `Authorization: Bearer` 或 `X-Api-Key`） |
 
 ---
@@ -100,20 +100,23 @@ MCP 链路分为「宿主侧轻量 stdio 桥接」与「接入网关内嵌 MCP S
 
 ## 3. 标准工具契约与执行链路
 
-接入网关 `/mcp` 当前向宿主暴露 **6 个工具**（定义见 [core/gateway/mcp/tools.go](../../core/gateway/mcp/tools.go) 与 [core/gateway/mcp/recall.go](../../core/gateway/mcp/recall.go)）。
+接入网关 `/mcp` 当前向宿主暴露 **5 个工具**（定义见 [core/gateway/mcp/tools.go](../../core/gateway/mcp/tools.go) 与 [core/gateway/mcp/recall.go](../../core/gateway/mcp/recall.go)）。
 
 > **删除权限收口边界**：宿主侧**不提供任何删除工具**（`maintain` 权限仅含 `read/write`，不授 `delete` 与 `share`）。项目记忆与通用记忆的主动删除统一收口在 Memlane 桌面客户端经用户二次确认执行（见 [product.md](../product/product.md#4-自动采集记忆提炼与权限原则)）。
 
 | 工具 | 定位 | 必填参数 | 所需权限 | 关键输出 |
 | --- | --- | --- | --- | --- |
 | `remember` | 显式保存内容到指定授权项目 | `content` +（`project_id` 或 `project_path`） | 项目 `maintain`（仅当 `auto_capture=true` 时额外校验自动采集开关） | `status`（`saved` / `queued` / `unconfirmed`）、`saved`、`task_id`、`entry_id`、`document_id`、`idempotency_key`、`deduplicated` |
-| `remember_status` | 查询之前提交的 `remember` 任务进度 | `task_id` | 任务所属 Agent 本人 + 项目 `read`/`maintain` | `status`（`pending`/`processing`/`succeeded`/`failed`/`unconfirmed`/`cancelled_project_removed`）、`saved`、`entry_id`、`document_id`、`last_error`（脱敏） |
+| `remember_status` | 查询之前提交的 `remember` 任务进度 | `task_id` | 任务所属 Agent 本人 + 项目 `read`/`maintain` | `status`（`pending`/`processing`/`succeeded`/`failed`/`unconfirmed`/`cancelled_project_removed`/`deleted`）、`saved`、`entry_id`、`document_id`、`last_error`（脱敏） |
 | `recall` | 主动按自然语言检索授权记忆与图谱 | `query`（可选 `queries`、`project_id`/`project_path`、`kind`、`mode`、`limit`） | 项目与/或通用记忆 `read`/`maintain` | `hits`、`graph_context`、`mode`、`degraded_to_chunks`、`partial`、`scope_errors` |
 | `health` | 查看记忆引擎状态与当前主体授权范围 | 无（`{}`） | 已注册且未退役的 Agent 身份 | `engine`（不含本机 `StorePath`）、`scopes`（项目与通用记忆列表） |
 | `read_archive` | 主动核验原始问答、工具与前后文 | `archive_id`、`entry_id`、`document_id` 或 `session_id` | 授权项目读取 | 分页归档记录，每次最多 10 条、载荷 32 KiB |
-| `query_file_reads` | 按路径找会话，或按会话找文件 | `path`（仓库相对路径，目录前缀以 `/` 结尾）或 `session_id` | 授权项目读取 | 读取汇总和可用于 `read_archive` 的归档 ID |
 
-两个归档工具支持可选 `project_id` 或 `project_path`，并排除无权读取及已删除来源。原文查询还支持前后游标、上下文轮数和工具内容级别。 [工具参数与鉴权](../../core/gateway/mcp/archive_tools.go)
+`read_archive` 支持可选 `project_id` 或 `project_path`，并排除无权读取及已删除来源。原文查询还支持前后游标、上下文轮数和工具内容级别。 [工具参数与鉴权](../../core/gateway/mcp/archive_tools.go)
+
+`read_archive` 的全文、错误筛选及 `contains` 查询以已保存记录为准。新 Trace 的返回内容由网关限量保留，正文内的省略标记会随记录返回。RPC 单次响应沿用 32 KiB 上限，工具结果预览沿用 2,000 rune 限制。历史记录按原有正文读取。
+
+已退役的 `query_file_reads` 在鉴权后返回 JSON-RPC `-32602`（`Invalid params`）。
 
 ### 3.1 `remember`：确定性幂等 + 3 秒快路径 + 收件箱异步回退
 
@@ -124,6 +127,9 @@ MCP 链路分为「宿主侧轻量 stdio 桥接」与「接入网关内嵌 MCP S
    - 同幂等键但载荷或归属不一致 → 返回冲突错误（`ErrConflict`）。
    - 同幂等键且任务已经确认完成 → 直接返回 `status: "saved", saved: true, deduplicated: true`。
    - 排队中或处理中的重复请求返回原任务的 `task_id` 和 `queued` 状态。之前失败或因项目移除而取消的任务，成功重排后会唤醒 `InboxWorker`。
+   - 新写的 QA、Trace 要求 `content` 字符串可解出消息对象，已知字段须符合类型。消息、回执和归档汇总一起提交，排队时即可慢查。显式保存的入口记在 inbox 包装层；工具调用由用户主动保存，沿用默认提炼模式。
+   - 网关用裁剪前的规范内容校验回执。新 Trace 与 Native 共用同一份裁剪后投影。旧任务重放沿用已有结果，历史仅有回执的操作仍可查询保存状态。
+   - 同主体会话已清除时，`remember` 返回冲突。原任务查询显示 `deleted`、`saved: false`，不返回可用条目 ID。快路径占用相应数据集的写入与提炼槽，缓存清理等在途操作结束。清除结果以 `complete`、`pending` 或 `needs_review` 返回；`needs_review` 时 Native 缓存可能仍存在。
    - 新建任务、补建待处理任务或恢复已取消任务时，与 Hook 共用收件箱容量。超过条数或字节数上限时，MCP 返回工具错误 `Capture inbox capacity limit reached`，事务回滚。已计入积压的失败任务原位重排，已保存的旧回执仍可补建用于查询的完成记录。
 3. **3 秒快路径（Fast-Path）**：当当前无在途模型热切换且存在有效 `active` 模型摘要时，尝试在 3 秒预算内（且为上游 context 预留 500ms 余量）连续完成：
    - `MemoryEngine.Ingest` 写入原始记录 → 在消息行记下引擎条目 ID 和采集成功；
@@ -135,6 +141,12 @@ MCP 链路分为「宿主侧轻量 stdio 桥接」与「接入网关内嵌 MCP S
    - **无有效模型摘要、正处模型切换、快路径超时或引擎暂时不可用**：将可安全续跑的任务置回 `pending` 并唤醒 `InboxWorker` 后台异步续跑，向调用方返回 `status: "queued", saved: false, task_id, message: "已接收，等待保存"`，宿主可按 `task_id` 轮询 `remember_status`。
    - **原文已保存，提炼结果待核对**。已提交的请求中断，或者引擎返回的覆盖集合未包含本条时，返回 `status: "unconfirmed"`、`saved: false` 和原任务 ID。调用方可用 `entry_id` 核对原文回执；同键重放仍指向原任务。
    - **仅目录投影发布超时或失败**：因 `Ingest` + `Extract` 已经完成，原位标记收件箱完成并登记独立 `catalog_publish_state`（返回 `status: "queued", saved: false, message: "记忆已生成，目录待更新"`），后台重试仅重跑目录发布，**不再重复调用大模型**。
+
+在单库运行时，`remember(kind="memory")` 接收宿主已提炼的单条记忆。传入 `project_id` 或 `project_path`、当前 `session_id`、`title`、`statement`、`why_learned`、`lesson_type`，以及 `source_message_ids`。来源使用 `read_archive` 返回的 `entry_id`。可选字段包括 `state_key`、`search_terms` 和 `idempotency_key`。
+
+首次提交校验项目维护权限和逐条来源的会话、主体、状态与隐私。自动采集的来源还要求项目当前允许自动提炼。`scope="common"` 会被拒绝。记忆、搜索索引、来源状态和回执同事务落盘。断线后以相同键和载荷重放可取回回执，备用提炼先完成时返回 `already_processed`。
+
+`in_session` 模型配置可以只启用宿主反思。显式配置 `provider`、`model` 和 `endpoint` 并通过模型验证后，同一配置可在会话结束或等待一小时后启用备用提炼。源处于 `in_session_failed` 时，宿主也可以再次提交。
 
 ### 3.2 `recall`：共享召回引擎、故障隔离与项目优先配额
 

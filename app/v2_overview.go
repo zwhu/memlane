@@ -4,28 +4,13 @@ import (
 	"context"
 	"net/url"
 	"strconv"
+
+	"github.com/zwhu/memlane/app/api"
 )
 
-type v2OverviewDayBucket struct {
-	Day   string `json:"day"`
-	Count int    `json:"count"`
-}
-
-type v2OverviewProjectSummary struct {
-	ProjectID      string `json:"project_id"`
-	DatasetID      string `json:"dataset_id"`
-	KnowledgeCount int    `json:"knowledge_count"`
-	RawDocCount    int    `json:"raw_doc_count"`
-	SessionCount   int    `json:"session_count"`
-	CatalogVersion string `json:"catalog_version"`
-}
-
-type v2OverviewCommonSummary struct {
-	DatasetID      string `json:"dataset_id"`
-	KnowledgeCount int    `json:"knowledge_count"`
-	RawDocCount    int    `json:"raw_doc_count"`
-	CatalogVersion string `json:"catalog_version"`
-}
+type v2OverviewDayBucket = api.DayBucket
+type v2OverviewProjectSummary = api.ProjectSummary
+type v2OverviewCommonSummary = api.ProjectSummary
 
 type v2OverviewBootstrapResponse struct {
 	Generation          int64                      `json:"generation"`

@@ -31,19 +31,37 @@ export function registerTools(pi: ExtensionAPI, call: MemoryCall) {
   });
   pi.registerTool({
     name: "cognee_remember", label: "Remember (Store Memory)",
-    description: "Store text in the current authorized project. Submission and knowledge completion are separate.",
+    description: "Store text or submit a reflected memory with source entry IDs from the current session.",
     parameters: Type.Object({
-      data: Type.String({ maxLength: 32000, description: "Text content to store." }),
+      data: Type.Optional(Type.String({ maxLength: 32000, description: "Text content to store." })),
+      kind: Type.Optional(Type.Union([Type.Literal("document"), Type.Literal("capture_qa"), Type.Literal("capture_trace"), Type.Literal("memory")])),
+      title: Type.Optional(Type.String()),
+      statement: Type.Optional(Type.String()),
+      why_learned: Type.Optional(Type.String()),
+      lesson_type: Type.Optional(Type.String()),
+      state_key: Type.Optional(Type.String()),
+      source_message_ids: Type.Optional(Type.Array(Type.String())),
+      search_terms: Type.Optional(Type.Array(Type.String())),
       idempotency_key: Type.Optional(Type.String({ maxLength: 256, description: "Optional idempotency key for safe retries." })),
     }),
     async execute(_id, params, signal, _update, ctx) {
-      const idempotency_key = deterministicRememberKey(ctx.cwd, params.data, params.idempotency_key);
-      return tool(ctx, "remember", { content: params.data, idempotency_key }, signal);
+      const { data, idempotency_key: explicit, ...fields } = params;
+      if (fields.kind === "memory") {
+        const { kind, title, statement, why_learned, lesson_type, state_key, source_message_ids, search_terms } = fields;
+        const payload = {
+          kind, session_id: ctx.sessionManager.getSessionId(),
+          title, statement, why_learned, lesson_type, state_key, source_message_ids, search_terms,
+        };
+        const idempotency_key = deterministicRememberKey(ctx.cwd, JSON.stringify(payload), explicit);
+        return tool(ctx, "remember", { ...payload, idempotency_key }, signal);
+      }
+      const idempotency_key = deterministicRememberKey(ctx.cwd, data ?? "", explicit);
+      return tool(ctx, "remember", { ...fields, content: data, idempotency_key }, signal);
     },
   });
   pi.registerTool({
     name: "cognee_recall", label: "Recall Memory",
-    description: "Recall authorized current project and common knowledge; project conventions take priority. Include queries to improve lexical and graph recall with alternate terms. Call memlane_read_archive to inspect exact original wording/context, or memlane_query_file_reads to check file read history.",
+    description: "Recall authorized current project and common knowledge; project conventions take priority. Include queries to improve lexical and graph recall with alternate terms. Call memlane_read_archive to inspect exact original wording/context.",
     parameters: Type.Object({
       query: Type.String({ maxLength: 16000, description: "Natural-language query." }),
       mode: Type.Optional(Type.Union([Type.Literal("hybrid"), Type.Literal("graph"), Type.Literal("chunks")])),
@@ -74,18 +92,6 @@ export function registerTools(pi: ExtensionAPI, call: MemoryCall) {
     }),
     async execute(_id, params, signal, _update, ctx) {
       return tool(ctx, "read_archive", params as Record<string, unknown>, signal);
-    },
-  });
-  pi.registerTool({
-    name: "memlane_query_file_reads", label: "Query File Reads",
-    description: "Find which sessions read a repo-relative file path (or directory prefix ending with '/'), or which files a session read.",
-    parameters: Type.Object({
-      path: Type.Optional(Type.String({ maxLength: 512 })),
-      session_id: Type.Optional(Type.String({ maxLength: 256 })),
-      limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 50 })),
-    }),
-    async execute(_id, params, signal, _update, ctx) {
-      return tool(ctx, "query_file_reads", params as Record<string, unknown>, signal);
     },
   });
 }

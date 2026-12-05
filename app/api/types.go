@@ -338,7 +338,14 @@ type KnowledgePageOptions struct {
 	Limit                                                                   int
 }
 
+type KnowledgeChange struct {
+	DocID string `json:"doc_id"`
+	ChangedAt string `json:"changed_at"`
+	ContentHash string `json:"content_hash"`
+}
+
 type KnowledgePage struct {
+	LatestChange KnowledgeChange `json:"latest_change"`
 	ProjectID      string         `json:"project_id"`
 	DatasetID      string         `json:"dataset_id"`
 	Sort           string         `json:"sort"`

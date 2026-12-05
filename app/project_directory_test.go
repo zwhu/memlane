@@ -679,68 +679,77 @@ func TestWritePrivateJSONFileRejectsSymlink(t *testing.T) {
 }
 
 func TestProjectCatalogNonDisruptiveRefresh(t *testing.T) {
-	token := p1TestTokenFile(t)
-	var catalogVersion atomic.Value
-	catalogVersion.Store("cv-1")
-	var knowledgeV2Calls atomic.Int32
-
 	const endpoint = "http://127.0.0.1:16231"
-	a, updates := p1TestApp(t, endpoint, endpoint, token)
-	a.Client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/v1/capabilities":
-			_ = json.NewEncoder(w).Encode(ControlCapabilities{
-				APIVersions: []string{"v1"}, ReadingContract: readingContract, Features: []string{"async_capture"},
-			})
-		case "/api/projects/p1":
-			_ = json.NewEncoder(w).Encode(api.ProjectView{ID: "p1", DatasetID: "ds-1", CatalogVersion: catalogVersion.Load().(string)})
-		case "/api/knowledge":
-			knowledgeV2Calls.Add(1)
-			_ = json.NewEncoder(w).Encode(api.KnowledgePage{
-				ProjectID: "p1", DatasetID: "ds-1", CatalogVersion: catalogVersion.Load().(string), TotalFiltered: 25,
-				Items: []api.CatalogItem{{DocID: "u-0", DatasetID: "ds-1", ProjectID: "p1", Title: "项目记忆", EffectiveDate: "2026-11-21", Kind: "knowledge"}},
-			})
-		case "/api/knowledge/ds-1/u-0/body":
-			_ = json.NewEncoder(w).Encode(api.DocumentBody{DatasetID: "ds-1", DocumentID: "u-0", Content: "正文"})
-		default:
-			http.NotFound(w, r)
-		}
-	})}
-	p := a.access.Directory.Projects[0]
-
-	q := a.projectQueueStateFor(p)
-	a.loadProjectQueue(q, p)
-	drainReading(t, updates, func() bool { return q.Loaded && !q.Loading })
-
-	a.navigateKind("知识", 0, "知识")
-	s := a.state()
-	drainReading(t, updates, func() bool { return s.Loaded && !s.Loading })
-
-	// A: user scrolled down -> banner appears, viewport stays fixed!
-	s.ListScroll.Y = 320
-	s.Knowledge.NewCatalogAvailable = false
-	beforeCalls := knowledgeV2Calls.Load()
-	catalogVersion.Store("cv-2")
-	a.loadProjectQueue(q, p)
-	drainReading(t, updates, func() bool { return !q.Loading })
-	if !s.Knowledge.NewCatalogAvailable || knowledgeV2Calls.Load() != beforeCalls {
-		t.Fatalf("scrolled view should show non-disruptive banner without auto-reloading: banner=%v calls=%d/%d", s.Knowledge.NewCatalogAvailable, knowledgeV2Calls.Load(), beforeCalls)
+	old := api.CatalogItem{DocID: "old", DatasetID: "ds-1", ProjectID: "p1", Title: "原先的记忆", EffectiveDate: "2026-12-04", Kind: "knowledge"}
+	added := api.CatalogItem{DocID: "added", DatasetID: "ds-1", ProjectID: "p1", Title: "补录的记忆", EffectiveDate: "2026-12-03", Kind: "knowledge"}
+	for _, tc := range []struct {
+		name string
+		add bool
+	}{
+		{"only project activity changed", false},
+		{"new memory on a later page", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, updates := p1TestApp(t, endpoint, endpoint, p1TestTokenFile(t))
+			var revision atomic.Int32
+			revision.Store(1)
+			a.Client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
+				v := revision.Load()
+				switch r.URL.Path {
+				case "/v1/capabilities":
+					_ = json.NewEncoder(w).Encode(ControlCapabilities{APIVersions: []string{"v1"}, ReadingContract: readingContract, Features: []string{"async_capture"}})
+				case "/api/projects/p1":
+					_ = json.NewEncoder(w).Encode(api.ProjectView{ID: "p1", DatasetID: "ds-1", CatalogVersion: fmt.Sprint(v)})
+				case "/api/knowledge":
+					row, latest, changed, count := old, old.DocID, "2026-12-04T01:00:00Z", 35
+					if v > 1 && tc.add {
+						latest, changed, count = added.DocID, "2026-12-04T02:00:00Z", 36
+						if r.URL.Query().Get("anchor_doc_id") == added.DocID {
+							row = added
+						}
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"dataset_id": "ds-1", "project_id": "p1", "catalog_version": fmt.Sprint(v),
+						"total_filtered": count, "items": []api.CatalogItem{row}, "has_more": true, "next_cursor": "next",
+						"latest_change": map[string]string{"doc_id": latest, "changed_at": changed},
+					})
+				case "/api/knowledge/ds-1/old/body", "/api/knowledge/ds-1/added/body":
+					id := strings.Split(r.URL.Path, "/")[4]
+					_ = json.NewEncoder(w).Encode(api.DocumentBody{DatasetID: "ds-1", DocumentID: id, Content: "正文 " + id})
+				default:
+					http.NotFound(w, r)
+				}
+			})}
+			p := a.access.Directory.Projects[0]
+			q := a.projectQueueStateFor(p)
+			a.loadProjectQueue(q, p)
+			drainReading(t, updates, func() bool { return q.Loaded && !q.Loading })
+			a.navigateKind("知识", 0, "知识")
+			s := a.state()
+			drainReading(t, updates, func() bool { return s.Selected != nil && s.Selected.BodyLoaded })
+			s.ListScroll.Y, s.Knowledge.Detail = 320, true
+			revision.Store(2)
+			a.loadProjectQueue(q, p)
+			drainReading(t, updates, func() bool { return !q.Loading && !s.Loading && s.Knowledge.CheckedVersion == "2" })
+			if !tc.add {
+				if s.Knowledge.PendingChange.DocID != "" {
+					t.Fatal("identical memories triggered the new-memory banner")
+				}
+				return
+			}
+			drainReading(t, updates, func() bool { return s.Knowledge.PendingChange.DocID != "" })
+			if s.Selected.ID != old.DocID || s.ListScroll.Y != 320 {
+				t.Fatal("notification interrupted the current reader")
+			}
+			tt := ui.NewTester(a.View, 1200, 820)
+			tt.Frame()
+			if err := tt.Click("查看记忆"); err != nil {
+				t.Fatal(err)
+			}
+			drainReading(t, updates, func() bool { return !s.Loading && !s.Reading })
+			if len(s.Items) == 0 || s.Items[0].ID != added.DocID || s.Selected == nil || s.Selected.Body != "正文 added" {
+				t.Fatalf("clicked banner but list and reader did not open the newly published memory: first=%v selected=%v", s.Items, s.Selected)
+			}
+		})
 	}
-	tt := ui.NewTester(a.View, 1200, 820)
-	tt.Frame()
-	if !tt.HasText("有新记忆可用") || !tt.HasText("点击刷新") {
-		t.Fatalf("expected non-disruptive new-catalog banner in UI")
-	}
-
-	// B: user at top & not deep-reading -> silently refreshes!
-	s.ListScroll.Y = 0
-	s.Knowledge.Detail = false
-	s.Knowledge.NewCatalogAvailable = false
-	catalogVersion.Store("cv-3")
-	a.loadProjectQueue(q, p)
-	drainReading(t, updates, func() bool { return !q.Loading && !s.Loading && knowledgeV2Calls.Load() > beforeCalls })
-	if s.Knowledge.NewCatalogAvailable {
-		t.Fatalf("top-of-list silent refresh should clear NewCatalogAvailable")
-	}
-
 }

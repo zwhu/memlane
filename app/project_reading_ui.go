@@ -21,6 +21,10 @@ type projectReadingState struct {
 	DeleteError        string
 	ArchiveCleanup     string
 	DeleteGeneration   uint64
+	RestoreTarget      *Item
+	RestoreBusy        bool
+	RestoreError       string
+	RestoreGeneration  uint64
 }
 type readingLocation struct {
 	Page, Kind, ProjectID string
@@ -205,26 +209,32 @@ func (a *App) projectNavigation(c *ui.Context) {
 }
 
 func (a *App) projectTabs(c *ui.Context) {
-	labels := []string{"记忆", "原始记录", "图谱", "管理"}
+	labels := []string{"记忆", "遗忘盒子", "原始记录", "图谱", "管理"}
 	selected := 0
 	switch {
 	case a.page == "图谱":
-		selected = 2
-	case a.kind == "管理" || (a.page == "设置" && a.settingsOrigin != nil):
 		selected = 3
-	case a.kind != "知识":
+	case a.kind == "管理" || (a.page == "设置" && a.settingsOrigin != nil):
+		selected = 4
+	case a.kind == "遗忘盒子":
 		selected = 1
+	case a.kind != "知识":
+		selected = 2
 	}
 	v4UnderlineTabs(c, "project-view-tabs", "项目视图", &selected, labels, func() {
 		a.projectUI.InfoOpen = false
 		switch selected {
+		case 0:
+			a.switchProjectKind("知识")
+		case 1:
+			a.switchProjectKind("遗忘盒子")
 		case 2:
+			a.switchProjectKind("原始记录")
+		case 3:
 			a.navigate("图谱", a.project)
 			a.loadGraph()
-		case 3:
+		case 4:
 			a.openProjectSettings(a.project)
-		default:
-			a.switchProjectKind([]string{"知识", "原始记录"}[selected])
 		}
 	})
 }
@@ -240,6 +250,10 @@ func (a *App) projectReading(c *ui.Context) {
 	s := a.state()
 	if a.kind == "知识" {
 		a.knowledgePage(c, s)
+		return
+	}
+	if a.kind == "遗忘盒子" {
+		a.forgottenPage(c, s)
 		return
 	}
 	readingSplit(c, "project-reading-split", &a.layout.ProjectListWidth, func() {

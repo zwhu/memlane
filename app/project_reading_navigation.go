@@ -45,7 +45,11 @@ func (a *App) switchProjectKind(kind string) {
 	// Each filter keeps its reading position, but its metadata snapshot can be
 	// older than another filter's. Revalidate on entry while retaining content.
 	if kind == "知识" {
-		a.requestKnowledgeFeed(n, true)
+		a.requestKnowledgeFeed(n, knowledgeKeepRange)
+		return
+	}
+	if kind == "遗忘盒子" {
+		a.loadForgottenMemories(n, false)
 		return
 	}
 	if isRawRecordKind(kind) {

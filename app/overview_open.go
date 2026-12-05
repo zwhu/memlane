@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/zwhu/memlane/app/api"
 	"github.com/zwhu/memlane/app/settings"
 )
 
@@ -41,7 +42,7 @@ func (a *App) locateOverviewItem(s *pane, item Item) {
 		s.Knowledge.Appending = false
 		s.Knowledge.Prepending = false
 		s.Knowledge.AutoPrependArmed = false
-		s.Knowledge.NewCatalogAvailable = false
+		s.Knowledge.PendingChange = api.KnowledgeChange{}
 	}
 	s.Loading, s.Locating, s.Reading, s.Error = true, true, false, ""
 	if s.Selected == nil || s.Selected.Key() != item.Key() {
@@ -68,6 +69,7 @@ func (a *App) locateOverviewItem(s *pane, item Item) {
 		var v2TotalFiltered int
 		var v2CatCounts map[string]int
 		var v2CatalogVersion string
+		var latestChange api.KnowledgeChange
 		if !hasControl {
 			err = fmt.Errorf("控制面服务不可用，无法定位这条记忆")
 		} else if !common {
@@ -82,6 +84,7 @@ func (a *App) locateOverviewItem(s *pane, item Item) {
 					v2TotalFiltered = v2Resp.TotalFiltered
 					v2CatCounts = v2Resp.CategoryCounts
 					v2CatalogVersion = v2Resp.CatalogVersion
+					latestChange = v2Resp.LatestChange
 					more = v2Resp.HasMore
 					rows = make([]Item, 0, len(v2Resp.Items))
 					for _, r := range v2Resp.Items {
@@ -181,11 +184,13 @@ func (a *App) locateOverviewItem(s *pane, item Item) {
 				s.Knowledge.HasPrev = v2HasPrev
 				s.Knowledge.Prepending = false
 				s.Knowledge.AutoPrependArmed = false
-				s.Knowledge.NewCatalogAvailable = false
+				s.Knowledge.PendingChange = api.KnowledgeChange{}
 				s.Knowledge.TotalFiltered = v2TotalFiltered
 				s.Knowledge.ServerCategoryCounts = v2CatCounts
 				s.Knowledge.ServerBaseTotal = v2TotalFiltered
 				s.Knowledge.CatalogVersion = v2CatalogVersion
+				s.Knowledge.LatestChange = latestChange
+				s.Knowledge.CheckedVersion = v2CatalogVersion
 				s.Knowledge.CountsLoaded = true
 				s.Knowledge.CountsError = ""
 				s.Knowledge.Catalog = nil

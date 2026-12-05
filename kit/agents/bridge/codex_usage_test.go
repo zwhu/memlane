@@ -18,7 +18,7 @@ func TestCodexUsageBelongsToActiveRequest(t *testing.T) {
 		if err := decode([]byte(wire), &row); err != nil {
 			t.Fatal(err)
 		}
-		if done, err := turn.consume(row, 0, opts); err != nil || done {
+		if done, _, err := turn.consume(row, 0, opts); err != nil || done {
 			t.Fatalf("usage notification ended turn: done=%v err=%v", done, err)
 		}
 	}

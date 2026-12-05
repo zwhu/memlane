@@ -458,6 +458,7 @@ func (s *Server) changeProject(w http.ResponseWriter, r *http.Request, change fu
 	}
 	s.markProjectWorkspacesLinked(ctx, p.ID, p.Aliases)
 	s.bumpProjectBindingGen(p.ID)
+	s.PublishEvent("project_updated", p.ID, p.DatasetID)
 	s.getProject(w, r)
 }
 
@@ -549,6 +550,7 @@ func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
 	}
 	s.clearHookErrorsForProject(id)
 	s.bumpProjectBindingGen(id)
+	s.PublishEvent("project_updated", id, "")
 	w.WriteHeader(204)
 }
 
@@ -761,6 +763,13 @@ func (s *Server) managedDataset(ctx context.Context, ds string) error {
 	if ds == "" {
 		return domain.ErrForbidden
 	}
+	if s.cfg.Unified != nil {
+		found, err := s.cfg.Unified.IsManagedProjectDataset(ctx, ds)
+		if err == nil && !found {
+			err = domain.ErrForbidden
+		}
+		return err
+	}
 	var found bool
 	err := s.cfg.Store.DB().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM registered_projects
 		WHERE memlane_catalog_identity(dataset_id)=memlane_catalog_identity(?1)
@@ -775,7 +784,11 @@ func (s *Server) managedDataset(ctx context.Context, ds string) error {
 }
 
 func snapshot(ctx context.Context, store *domain.Store, read func(*sql.Tx) error) error {
-	tx, err := store.DB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	return snapshotDB(ctx, store.DB(), read)
+}
+
+func snapshotDB(ctx context.Context, db *sql.DB, read func(*sql.Tx) error) error {
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return err
 	}

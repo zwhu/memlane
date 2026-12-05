@@ -83,6 +83,10 @@ func writeEngineError(w http.ResponseWriter, err error) {
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, maxBytes int64, dst any) bool {
+	return decodeJSONObject(w, r, maxBytes, dst, json.Unmarshal)
+}
+
+func decodeJSONObject(w http.ResponseWriter, r *http.Request, maxBytes int64, dst any, unmarshal func([]byte, any) error) bool {
 	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || media != "application/json" {
 		writeError(w, 415, "unsupported_media_type", "application/json required")
@@ -95,7 +99,7 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, maxBytes int64, dst any)
 		return false
 	}
 	raw = bytes.TrimSpace(raw)
-	if err != nil || len(raw) == 0 || raw[0] != '{' || json.Unmarshal(raw, dst) != nil {
+	if err != nil || len(raw) == 0 || raw[0] != '{' || unmarshal(raw, dst) != nil {
 		writeError(w, 400, "invalid_json", "valid JSON object required")
 		return false
 	}

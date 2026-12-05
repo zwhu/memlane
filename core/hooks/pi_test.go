@@ -15,7 +15,8 @@ import (
 
 const (
 	previousPiToolsSHA256 = "ff546c88733c6fed21c9eb507b23f689d9500f61af13eb20d99d7ff31ca63422"
-	currentPiToolsSHA256  = "1faacc0b6f05613576b9a0899e1dfec27e656af348e017a364deca3659b52f5a"
+	currentPiToolsSHA256  = "85dac899571277f0b0c714a27c6d3ee482c8a51c3f9dc2db56ff29c7abdf5956"
+	preV29PiToolsSHA256   = "1faacc0b6f05613576b9a0899e1dfec27e656af348e017a364deca3659b52f5a"
 	queriesPiToolsSHA256  = "ee03f196380fab5fe9e52a0cc398df9885506393f70d84f009b1290ba4fcb4d6"
 )
 
@@ -439,4 +440,55 @@ func TestPiRecognizesBaselineToolsForUpgradeAndUninstall(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRetireFileReadsUpgradesOfficialPiBundle(t *testing.T) {
+	baseline, err := os.ReadFile("testdata/pi_tools_pre_v29.txt")
+	syncMust(t, err)
+	if got := fmt.Sprintf("%x", sha256.Sum256(baseline)); got != preV29PiToolsSHA256 {
+		t.Fatalf("frozen Pi tools digest = %s, want %s", got, preV29PiToolsSHA256)
+	}
+	opts, files := seedPreviousPiBundle(t)
+	dir := piExtensionDir(opts.ProfileDir)
+	files["tools.ts"] = string(baseline)
+	writeConfig(t, filepath.Join(dir, "tools.ts"), files["tools.ts"])
+
+	preview, err := InstallHostConfig(opts)
+	if err != nil || preview.Applied || len(preview.Previews) != 1 ||
+		preview.Previews[0].BeforeSHA256 != preV29PiToolsSHA256 || preview.Previews[0].AfterSHA256 != currentPiToolsSHA256 {
+		t.Fatalf("expected a single preview of the tools upgrade: %+v, %v", preview, err)
+	}
+	checkPiFiles(t, dir, files)
+	opts.Apply = true
+	result, err := InstallHostConfig(opts)
+	if err != nil || !result.Applied || len(result.Previews) != 1 {
+		t.Fatalf("expected a single applied tools upgrade: %+v, %v", result, err)
+	}
+	files["tools.ts"] = string(preview.Previews[0].After)
+	checkPiFiles(t, dir, files)
+	if repeat, err := InstallHostConfig(opts); err != nil || len(repeat.Previews) != 0 {
+		t.Fatalf("repeat install changed files: %+v, %v", repeat, err)
+	}
+}
+
+func TestRetireFileReadsKeepsPiToolsSymlinkProtected(t *testing.T) {
+	baseline, err := os.ReadFile("testdata/pi_tools_pre_v29.txt")
+	syncMust(t, err)
+	opts, files := seedPreviousPiBundle(t)
+	dir := piExtensionDir(opts.ProfileDir)
+	path := filepath.Join(dir, "tools.ts")
+	target := filepath.Join(t.TempDir(), "linked-tools.ts")
+	writeConfig(t, target, string(baseline))
+	syncMust(t, os.Remove(path))
+	syncMust(t, os.Symlink(target, path))
+
+	opts.Apply = true
+	if _, err := InstallHostConfig(opts); err == nil {
+		t.Fatal("Pi upgrade accepted a symlinked tools.ts")
+	}
+	if link, err := os.Readlink(path); err != nil || link != target {
+		t.Fatalf("tools link changed: %q, %v", link, err)
+	}
+	files["tools.ts"] = string(baseline)
+	checkPiFiles(t, dir, files)
 }

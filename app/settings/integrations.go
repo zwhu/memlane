@@ -1,18 +1,14 @@
 package settings
 
+import "github.com/zwhu/memlane/app/api"
+
 type ConnectionCapability struct {
 	Available bool   `json:"available"`
 	Verified  bool   `json:"verified"`
 	Condition string `json:"condition"`
 }
 
-type AgentHookError struct {
-	At          float64  `json:"at"`
-	Script      string   `json:"script"`
-	ErrorType   string   `json:"error_type"`
-	Reason      string   `json:"reason"`
-	PayloadKeys []string `json:"payload_keys,omitempty"`
-}
+type AgentHookError = api.AgentHookError
 
 type AgentConnection struct {
 	NeedsHookRepair            bool                            `json:"needs_hook_repair"`
@@ -45,15 +41,7 @@ type AgentConnection struct {
 	AwaitingPostUpgradeReceipt bool                            `json:"awaiting_post_upgrade_receipt,omitempty"`
 }
 
-type AgentCaptureState struct {
-	ProjectID   string  `json:"project_id"`
-	State       string  `json:"state"`
-	Permission  string  `json:"permission"`
-	ReviewSHA   string  `json:"review_sha"`
-	Reason      string  `json:"reason"`
-	LastSavedAt float64 `json:"last_saved_at"`
-	CheckedAt   float64 `json:"checked_at"`
-}
+type AgentCaptureState = api.AgentCaptureStatus
 
 type AgentEnvironment struct {
 	Profile      string `json:"profile"`

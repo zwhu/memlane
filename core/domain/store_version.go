@@ -171,20 +171,40 @@ func validatePublishedStore(ctx context.Context, db sqlReader, version int) erro
 		}
 	}
 	if version >= 27 {
+		var entryIndex bool
+		if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema
+			WHERE type='index' AND tbl_name='conversation' AND name='idx_capture_messages_entry_id')`).Scan(&entryIndex); err != nil {
+			return err
+		}
+		if !entryIndex {
+			return fmt.Errorf("published archive entry index missing: %w", ErrConflict)
+		}
+	}
+	if version == 27 || version == 28 {
 		var objects int
 		if err := db.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE
 			(type='index' AND tbl_name='conversation' AND name IN (
 				'idx_file_read_identity',
 				'idx_file_read_by_path',
 				'idx_file_read_by_session',
-				'idx_file_read_by_message',
-				'idx_capture_messages_entry_id'
+				'idx_file_read_by_message'
 			)) OR
 			(type='view' AND name='file_read_index')`).Scan(&objects); err != nil {
 			return err
 		}
-		if objects != 6 {
+		if objects != 5 {
 			return fmt.Errorf("published file read index objects missing: %w", ErrConflict)
+		}
+	}
+	if version >= 29 {
+		var retiredObjects bool
+		if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN (
+			'file_read_index','idx_file_read_identity','idx_file_read_by_path',
+			'idx_file_read_by_session','idx_file_read_by_message'))`).Scan(&retiredObjects); err != nil {
+			return err
+		}
+		if retiredObjects {
+			return fmt.Errorf("published store contains retired file read objects: %w", ErrConflict)
 		}
 	}
 	return nil

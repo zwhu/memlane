@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -105,6 +107,47 @@ func setupMCPGateway(t *testing.T, activateModel bool, eng *mcpFastPathEngine) (
 	return srv, store, srv.Handler(), agentToken
 }
 
+func startMCPWorker(t *testing.T, srv *Server) {
+	t.Helper()
+	srv.Inbox().Start(context.Background())
+	t.Cleanup(func() {
+		stop, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		must(t, srv.Shutdown(stop))
+	})
+}
+
+func mcpDocumentRequest(t *testing.T, store *domain.Store, key string) mcp.RememberRequest {
+	t.Helper()
+	proj, err := store.GetProject(t.Context(), "p")
+	must(t, err)
+	agent, err := store.GetAgent(t.Context(), "agent-a")
+	must(t, err)
+	return mcp.RememberRequest{
+		Agent: agent, Project: proj, UserID: agent.PrincipalID, ReceiptUser: agent.PrincipalID,
+		Kind: engine.IngestKindDocument, Content: "document for " + key, IdempotencyKey: key,
+	}
+}
+
+func waitMCPTask(t *testing.T, store *domain.Store, taskID, status string) domain.CaptureTaskDetail {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		detail, err := store.GetCaptureTaskDetail(ctx, taskID)
+		if err == nil && detail.Item.Status == status {
+			return detail
+		}
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
+			t.Fatalf("task %s = %q (%v), want %q", taskID, detail.Item.Status, err, status)
+		}
+	}
+}
+
 func callMCPTool(t *testing.T, h http.Handler, token, name string, args map[string]any) (map[string]any, string) {
 	t.Helper()
 	body, err := json.Marshal(map[string]any{
@@ -149,6 +192,7 @@ func callMCPTool(t *testing.T, h http.Handler, token, name string, args map[stri
 func TestMCPRememberFastPathSyncAndRecallable(t *testing.T) {
 	ctx := context.Background()
 	var store *domain.Store
+	var mu sync.Mutex
 	var ingested []engine.IngestRequest
 	var extracted []engine.ExtractRequest
 	syncCalls := 0
@@ -156,6 +200,8 @@ func TestMCPRememberFastPathSyncAndRecallable(t *testing.T) {
 
 	eng := &mcpFastPathEngine{fakeEngine: &fakeEngine{}}
 	eng.ingestFn = func(ctx context.Context, req engine.IngestRequest) (engine.IngestResult, error) {
+		mu.Lock()
+		defer mu.Unlock()
 		ingested = append(ingested, req)
 		receipt, err := store.GetCaptureReceipt(ctx, req.IdempotencyKey)
 		if err != nil || receipt.Status != "pending" {
@@ -164,6 +210,8 @@ func TestMCPRememberFastPathSyncAndRecallable(t *testing.T) {
 		return engine.IngestResult{OK: true, EntryID: "doc-fast-1", DocumentID: "doc-fast-1"}, nil
 	}
 	eng.extractFn = func(_ context.Context, req engine.ExtractRequest) (engine.ExtractResult, error) {
+		mu.Lock()
+		defer mu.Unlock()
 		extracted = append(extracted, req)
 		for _, id := range req.DocIDs {
 			readyDocs[id] = "fast path memory"
@@ -171,6 +219,8 @@ func TestMCPRememberFastPathSyncAndRecallable(t *testing.T) {
 		return engine.ExtractResult{OK: true, TouchedDocIDs: req.DocIDs}, nil
 	}
 	eng.searchFn = func(_ context.Context, req engine.SearchRequest) (engine.SearchResult, error) {
+		mu.Lock()
+		defer mu.Unlock()
 		hits := make([]engine.SearchHit, 0, len(readyDocs))
 		for id, text := range readyDocs {
 			hits = append(hits, engine.SearchHit{DatasetID: "ds", DocumentID: id, Title: "Memory", Snippet: text})
@@ -178,11 +228,14 @@ func TestMCPRememberFastPathSyncAndRecallable(t *testing.T) {
 		return engine.SearchResult{OK: true, Hits: hits}, nil
 	}
 	eng.snapshotCatalogFn = func(_ context.Context, _ []engine.CatalogDatasetTarget, _ engine.CatalogSnapshotOptions) (*engine.CatalogSnapshot, error) {
+		mu.Lock()
+		defer mu.Unlock()
 		syncCalls++
 		return &engine.CatalogSnapshot{}, nil
 	}
 
 	srv, store, h, token := setupMCPGateway(t, true, eng)
+	startMCPWorker(t, srv)
 	wantDigest, err := srv.expectedActiveModelDigest(ctx)
 	must(t, err)
 
@@ -197,17 +250,22 @@ func TestMCPRememberFastPathSyncAndRecallable(t *testing.T) {
 		res["document_id"] != "doc-fast-1" || res["deduplicated"] != false || res["task_id"] == "" {
 		t.Fatalf("unexpected fast path result: %+v", res)
 	}
-	if len(ingested) != 1 || ingested[0].Scope.UserID != "11111111-1111-4111-8111-111111111111" {
-		t.Fatalf("ingest did not preserve user_id: %+v", ingested)
-	}
-	if len(extracted) != 1 || extracted[0].ExpectedModelDigest != wantDigest ||
-		extracted[0].Mode != engine.ExtractModeDocuments || !slices.Equal(extracted[0].DocIDs, []string{"doc-fast-1"}) ||
-		len(extracted[0].SessionIDs) != 0 || extracted[0].Scope.UserID != "11111111-1111-4111-8111-111111111111" {
-		t.Fatalf("extract mismatch: got %+v want digest %q", extracted, wantDigest)
-	}
-	if syncCalls != 1 {
-		t.Fatalf("expected SyncCatalog called once, got %d", syncCalls)
-	}
+	func() {
+		mu.Lock()
+		defer mu.Unlock()
+		if len(ingested) != 1 || ingested[0].Scope.UserID != "11111111-1111-4111-8111-111111111111" {
+			t.Fatalf("ingest did not preserve user_id: %+v", ingested)
+		}
+		if len(extracted) != 1 || extracted[0].ExpectedModelDigest != wantDigest ||
+			extracted[0].Mode != engine.ExtractModeDocuments || !slices.Equal(extracted[0].DocIDs, []string{"doc-fast-1"}) ||
+			len(extracted[0].SessionIDs) != 0 || extracted[0].Scope.UserID != "11111111-1111-4111-8111-111111111111" {
+			t.Fatalf("extract mismatch: got %+v want digest %q", extracted, wantDigest)
+		}
+		if syncCalls != 1 {
+			t.Fatalf("expected SyncCatalog called once, got %d", syncCalls)
+		}
+
+	}()
 
 	// Immediately recallable.
 	recallRes, errMsg := callMCPTool(t, h, token, "recall", map[string]any{"project_id": "p", "query": "fast path"})
@@ -242,6 +300,8 @@ func TestMCPRememberFastPathSyncAndRecallable(t *testing.T) {
 	}); !strings.Contains(msg, "conflicts") {
 		t.Fatalf("changed replay should conflict: %q", msg)
 	}
+	mu.Lock()
+	defer mu.Unlock()
 	if len(ingested) != 1 || len(extracted) != 1 {
 		t.Fatalf("replay should not re-invoke engine: ingested=%d extracted=%d", len(ingested), len(extracted))
 	}
@@ -372,13 +432,13 @@ func TestMCPRememberFallbackQueueWhenModelUnverifiedPreservesUserID(t *testing.T
 
 func TestMCPRememberFallbackOnEngineFailureAndResumeWithoutDoubleIngest(t *testing.T) {
 	ctx := context.Background()
-	ingestCalls := 0
-	extractCalls := 0
-	failExtract := true
+	var ingestCalls, extractCalls atomic.Int32
+	var failExtract atomic.Bool
+	failExtract.Store(true)
 
 	eng := &mcpFastPathEngine{fakeEngine: &fakeEngine{}}
 	eng.ingestFn = func(_ context.Context, req engine.IngestRequest) (engine.IngestResult, error) {
-		ingestCalls++
+		ingestCalls.Add(1)
 		if req.IdempotencyKey == "bad-4xx" {
 			return engine.IngestResult{}, engine.ErrInvalidArgument
 		}
@@ -388,8 +448,8 @@ func TestMCPRememberFallbackOnEngineFailureAndResumeWithoutDoubleIngest(t *testi
 		return engine.IngestResult{OK: true, EntryID: "entry-resume-1", DocumentID: "entry-resume-1"}, nil
 	}
 	eng.extractFn = func(_ context.Context, req engine.ExtractRequest) (engine.ExtractResult, error) {
-		extractCalls++
-		if failExtract {
+		extractCalls.Add(1)
+		if failExtract.Load() {
 			return engine.ExtractResult{}, &engine.EngineError{Code: "official_extract_failed", StatusCode: 503, Err: engine.ErrUnavailable}
 		}
 		return engine.ExtractResult{OK: true, TouchedDocIDs: req.DocIDs}, nil
@@ -429,29 +489,29 @@ func TestMCPRememberFallbackOnEngineFailureAndResumeWithoutDoubleIngest(t *testi
 	}
 
 	// 3. Ingest succeeds, Extract reports failure -> receipt saved, inbox pending; worker resumes Extract without re-ingesting.
-	ingestCalls = 0
-	extractCalls = 0
-	res, errMsg := callMCPTool(t, h, token, "remember", map[string]any{
-		"project_id":      "p",
-		"content":         "resume extract note",
-		"idempotency_key": "resume-extract",
-	})
-	if errMsg != "" || res["status"] != "queued" || res["saved"] != false || res["entry_id"] != "entry-resume-1" {
-		t.Fatalf("expected queued after extract failure, got %+v (%q)", res, errMsg)
+	ingestCalls.Store(0)
+	startMCPWorker(t, srv)
+	svc := &mcpRememberService{server: srv, fastPathTimeout: 350 * time.Millisecond}
+	res, err := svc.Remember(ctx, mcpDocumentRequest(t, store, "resume-extract"))
+	must(t, err)
+	if res.Status != "queued" || res.Saved || res.EntryID != "entry-resume-1" {
+		t.Fatalf("expected queued after extract failure, got %+v", res)
 	}
-	if ingestCalls != 1 || extractCalls != 1 {
-		t.Fatalf("expected 1 ingest and 1 failed extract, got %d/%d", ingestCalls, extractCalls)
+	if ingestCalls.Load() != 1 || extractCalls.Load() != 1 {
+		t.Fatalf("expected 1 ingest and 1 failed extract, got %d/%d", ingestCalls.Load(), extractCalls.Load())
 	}
-	failExtract = false
+	must(t, srv.Inbox().Stop(ctx))
+	srv.Inbox().resetExtractBackoff()
+	failExtract.Store(false)
 	worked, err := srv.Inbox().ProcessOnce(ctx)
 	must(t, err)
 	if !worked {
 		t.Fatal("expected inbox worker to process queued item")
 	}
-	if ingestCalls != 1 || extractCalls != 2 {
-		t.Fatalf("worker should skip duplicate Ingest and resume Extract: ingest=%d extract=%d", ingestCalls, extractCalls)
+	if ingestCalls.Load() != 1 || extractCalls.Load() != 2 {
+		t.Fatalf("worker should skip duplicate Ingest and resume Extract: ingest=%d extract=%d", ingestCalls.Load(), extractCalls.Load())
 	}
-	taskID := res["task_id"].(string)
+	taskID := res.TaskID
 	statusRes, errMsg := callMCPTool(t, h, token, "remember_status", map[string]any{"task_id": taskID})
 	if errMsg != "" || statusRes["status"] != "succeeded" || statusRes["saved"] != true || statusRes["entry_id"] != "entry-resume-1" {
 		t.Fatalf("expected succeeded after worker resume, got %+v (%q)", statusRes, errMsg)
@@ -583,6 +643,7 @@ func TestMCPRememberR1Fixes(t *testing.T) {
 			return engine.ExtractResult{OK: true, TouchedDocIDs: req.DocIDs}, nil
 		}
 		srv, store, _, _ := setupMCPGateway(t, true, eng)
+		startMCPWorker(t, srv)
 		svc := &mcpRememberService{server: srv, fastPathTimeout: time.Second, finalizeTimeout: 40 * time.Millisecond}
 		proj, err := store.GetProject(ctx, "p")
 		must(t, err)
@@ -681,52 +742,81 @@ func TestMCPRememberR1Fixes(t *testing.T) {
 
 	t.Run("R1-06_fast_path_timeout_budget_degrades_to_queued", func(t *testing.T) {
 		eng := &mcpFastPathEngine{fakeEngine: &fakeEngine{}}
+		var ingestCalls, extractCalls atomic.Int32
+		extractEntered := make(chan context.Context, 1)
+		releaseExtract := make(chan struct{})
+		release := sync.OnceFunc(func() { close(releaseExtract) })
+		releasedContextErr := make(chan error, 1)
 		eng.ingestFn = func(_ context.Context, _ engine.IngestRequest) (engine.IngestResult, error) {
+			ingestCalls.Add(1)
 			return engine.IngestResult{OK: true, EntryID: "entry-timeout-1", DocumentID: "entry-timeout-1"}, nil
 		}
-		eng.extractFn = func(ctx context.Context, _ engine.ExtractRequest) (engine.ExtractResult, error) {
-			select {
-			case <-ctx.Done():
-				return engine.ExtractResult{}, ctx.Err()
-			case <-time.After(500 * time.Millisecond):
-				return engine.ExtractResult{OK: true}, nil
-			}
+		eng.extractFn = func(ctx context.Context, req engine.ExtractRequest) (engine.ExtractResult, error) {
+			extractCalls.Add(1)
+			extractEntered <- ctx
+			<-releaseExtract
+			releasedContextErr <- ctx.Err()
+			return engine.ExtractResult{OK: true, TouchedDocIDs: req.DocIDs}, nil
 		}
 		srv, store, _, _ := setupMCPGateway(t, true, eng)
-		svc := &mcpRememberService{server: srv, fastPathTimeout: 60 * time.Millisecond, finalizeTimeout: time.Second}
-		proj, err := store.GetProject(ctx, "p")
-		must(t, err)
-		agent, err := store.GetAgent(ctx, "agent-a")
-		must(t, err)
+		startMCPWorker(t, srv)
+		t.Cleanup(release)
+		svc := &mcpRememberService{server: srv, fastPathTimeout: 120 * time.Millisecond, finalizeTimeout: time.Second}
+		req := mcpDocumentRequest(t, store, "r1-06-key")
 		start := time.Now()
-		res, err := svc.Remember(ctx, mcp.RememberRequest{
-			Agent: agent, Project: proj, UserID: agent.PrincipalID, ReceiptUser: agent.PrincipalID,
-			Kind: engine.IngestKindDocument, Content: "budget test", IdempotencyKey: "r1-06-key",
-		})
+		res, err := svc.Remember(ctx, req)
 		must(t, err)
-		if elapsed := time.Since(start); elapsed > 300*time.Millisecond {
+		if elapsed := time.Since(start); elapsed > 400*time.Millisecond {
 			t.Fatalf("fast path did not respect server timeout budget: took %v", elapsed)
 		}
-		if res.Status != "unconfirmed" || res.Saved || res.TaskID == "" {
-			t.Fatalf("expected unconfirmed result on budget timeout: %+v", res)
+		if res.Status != "queued" || res.Saved || res.TaskID == "" || res.EntryID != "entry-timeout-1" {
+			t.Fatalf("expected queued with confirmed entry: %+v", res)
+		}
+		select {
+		case extractCtx := <-extractEntered:
+			must(t, extractCtx.Err())
+		case <-time.After(3 * time.Second):
+			t.Fatal("worker did not start extraction")
+		}
+		release()
+		must(t, <-releasedContextErr)
+		waitMCPTask(t, store, res.TaskID, "succeeded")
+		status, err := svc.LookupTask(ctx, req.Agent, res.TaskID)
+		must(t, err)
+		if status.Status != "succeeded" || !status.Saved {
+			t.Fatalf("worker did not finish: %+v", status)
+		}
+		replay, err := svc.Remember(ctx, req)
+		must(t, err)
+		if replay.Status != "saved" || !replay.Saved || !replay.Deduplicated || replay.TaskID != res.TaskID ||
+			ingestCalls.Load() != 1 || extractCalls.Load() != 1 {
+			t.Fatalf("replay = %+v, ingest/extract = %d/%d", replay, ingestCalls.Load(), extractCalls.Load())
 		}
 	})
 
 	t.Run("R1-07_sync_catalog_err_not_exist_requeues_and_P2_qa_doc_id", func(t *testing.T) {
+		var extractCalls atomic.Int32
+		var failSnapshot atomic.Bool
+		failSnapshot.Store(true)
 		eng := &mcpFastPathEngine{fakeEngine: &fakeEngine{}}
 		eng.ingestFn = func(_ context.Context, _ engine.IngestRequest) (engine.IngestResult, error) {
 			return engine.IngestResult{OK: true, EntryID: "qa-entry-1"}, nil
 		}
 		eng.extractFn = func(_ context.Context, req engine.ExtractRequest) (engine.ExtractResult, error) {
+			extractCalls.Add(1)
 			if req.Mode != engine.ExtractModeSessions || len(req.DocIDs) != 0 || !slices.Equal(req.SessionIDs, []string{"r1-07-key"}) {
 				t.Fatalf("capture QA extraction must use the persisted session: %+v", req)
 			}
 			return engine.ExtractResult{OK: true, TouchedDocIDs: req.SessionIDs, CoveredEntryIDs: req.ExpectedEntryIDs}, nil
 		}
 		eng.snapshotCatalogFn = func(_ context.Context, _ []engine.CatalogDatasetTarget, _ engine.CatalogSnapshotOptions) (*engine.CatalogSnapshot, error) {
-			return nil, fmt.Errorf("official db missing: %w", os.ErrNotExist)
+			if failSnapshot.Load() {
+				return nil, fmt.Errorf("official db missing: %w", os.ErrNotExist)
+			}
+			return &engine.CatalogSnapshot{}, nil
 		}
-		_, store, h, token := setupMCPGateway(t, true, eng)
+		srv, store, h, token := setupMCPGateway(t, true, eng)
+		startMCPWorker(t, srv)
 		res, errMsg := callMCPTool(t, h, token, "remember", map[string]any{
 			"project_id": "p", "kind": "capture_qa", "content": `{"question":"q","answer":"a"}`, "idempotency_key": "r1-07-key",
 		})
@@ -743,8 +833,15 @@ func TestMCPRememberR1Fixes(t *testing.T) {
 		}
 		pubSt, err := store.GetCatalogPublishState(ctx, "ds")
 		must(t, err)
-		if pubSt.Status != "pending" {
-			t.Fatalf("expected catalog_publish_state pending after SyncCatalog failure, got %+v", pubSt)
+		if pubSt.Status != "failed" {
+			t.Fatalf("expected catalog_publish_state failed after SyncCatalog failure, got %+v", pubSt)
+		}
+		failSnapshot.Store(false)
+		retried, err := srv.Inbox().RetryFailed(ctx, "p")
+		must(t, err)
+		status, errMsg := callMCPTool(t, h, token, "remember_status", map[string]any{"task_id": item.ID})
+		if !slices.Contains(retried, "catalog:ds") || extractCalls.Load() != 1 || errMsg != "" || status["saved"] != true {
+			t.Fatalf("catalog retry = %v, extract calls = %d, status = %v (%s)", retried, extractCalls.Load(), status, errMsg)
 		}
 	})
 
@@ -849,9 +946,10 @@ func TestMCPRememberR1Fixes(t *testing.T) {
 			<-releaseSync
 			return &engine.CatalogSnapshot{}, nil
 		}
-		t.Cleanup(func() { close(releaseSync) })
 
 		srv, store, _, _ := setupMCPGateway(t, true, eng)
+		startMCPWorker(t, srv)
+		t.Cleanup(func() { close(releaseSync) })
 		svc := &mcpRememberService{server: srv, fastPathTimeout: 60 * time.Millisecond, finalizeTimeout: time.Second}
 		proj, err := store.GetProject(ctx, "p")
 		must(t, err)
@@ -893,23 +991,25 @@ func TestMCPRememberR1Fixes(t *testing.T) {
 func TestMCPRememberUncoveredDocumentStaysUnconfirmedAcrossReplay(t *testing.T) {
 	ctx := context.Background()
 	eng := &mcpFastPathEngine{fakeEngine: &fakeEngine{}}
-	var ingests, extracts int
+	var ingests, extracts atomic.Int32
 	eng.ingestFn = func(context.Context, engine.IngestRequest) (engine.IngestResult, error) {
-		ingests++
+		ingests.Add(1)
 		return engine.IngestResult{OK: true, EntryID: "raw-entry", DocumentID: "doc-a"}, nil
 	}
 	eng.extractFn = func(_ context.Context, req engine.ExtractRequest) (engine.ExtractResult, error) {
-		extracts++
+		extracts.Add(1)
 		must(t, req.OnDispatched())
 		return engine.ExtractResult{OK: true, TouchedDocIDs: []string{"unrelated-doc"}}, nil
 	}
 	srv, store, h, token := setupMCPGateway(t, true, eng)
+	startMCPWorker(t, srv)
 	args := map[string]any{"project_id": "p", "content": "document", "idempotency_key": "uncovered"}
 	result, msg := callMCPTool(t, h, token, "remember", args)
 	if msg != "" || result["status"] != "unconfirmed" || result["saved"] != false || result["entry_id"] != "raw-entry" || result["document_id"] != "doc-a" {
 		t.Fatalf("remember = %+v, %q", result, msg)
 	}
 	taskID := result["task_id"].(string)
+	must(t, srv.Inbox().Stop(ctx))
 	_, _, err := store.RecoverStaleProcessing(ctx)
 	must(t, err)
 	replay, msg := callMCPTool(t, h, token, "remember", args)
@@ -922,8 +1022,8 @@ func TestMCPRememberUncoveredDocumentStaysUnconfirmedAcrossReplay(t *testing.T) 
 	}
 	worked, err := srv.Inbox().ProcessOnce(ctx)
 	must(t, err)
-	if worked || extracts != 1 || ingests != 1 {
-		t.Fatalf("unknown result reran work: worked=%t ingests=%d extracts=%d", worked, ingests, extracts)
+	if worked || extracts.Load() != 1 || ingests.Load() != 1 {
+		t.Fatalf("unknown result reran work: worked=%t ingests=%d extracts=%d", worked, ingests.Load(), extracts.Load())
 	}
 }
 
@@ -1078,4 +1178,674 @@ func TestMCPUnassociatedWorkspacesReachGatewayDiscovery(t *testing.T) {
 			t.Fatalf("%s with unknown project ID and path %q changed discovered workspaces: %+v", tool.name, unknownPath, got)
 		}
 	}
+}
+
+func TestRememberArchiveInlineAndQueuedUseTheSameProjection(t *testing.T) {
+	for _, kind := range []engine.IngestKind{engine.IngestKindCaptureQA, engine.IngestKindCaptureTrace} {
+		t.Run(string(kind), func(t *testing.T) {
+			var inlineProjection string
+			for _, inline := range []bool{true, false} {
+				t.Run(fmt.Sprint("inline=", inline), func(t *testing.T) {
+					var mu sync.Mutex
+					var requests []engine.IngestRequest
+					fake := &mcpFastPathEngine{fakeEngine: newFakeEngine()}
+					fake.ingestFn = func(_ context.Context, req engine.IngestRequest) (engine.IngestResult, error) {
+						mu.Lock()
+						requests = append(requests, req)
+						mu.Unlock()
+						return engine.IngestResult{OK: true, EntryID: "archived-entry", DocumentID: "archived-entry"}, nil
+					}
+					server, store, h, token := setupMCPGateway(t, true, fake)
+					ctx := t.Context()
+					if inline {
+						startMCPWorker(t, server)
+					} else {
+						server.generationMu.Lock()
+					}
+					fields := map[string]any{"question": "  archived question  ", "answer": "answer", "time": "2026-12-01T09:00:00.000123+08:00", "extension": 12}
+					if kind == engine.IngestKindCaptureTrace {
+						fields["status"] = "unknown"
+						fields["origin_function"] = "memlane.read_archive"
+						fields["method_params"] = map[string]any{"path": "readme.md"}
+						fields["method_return_value"] = strings.Repeat("h", 2500) + "middle-original" + strings.Repeat("t", 2500)
+					}
+					raw, err := json.Marshal(fields)
+					must(t, err)
+					args := map[string]any{"project_id": "p", "kind": string(kind), "content": string(raw), "idempotency_key": "key"}
+					reply, msg := callMCPTool(t, h, token, "remember", args)
+					if !inline {
+						server.generationMu.Unlock()
+					}
+					if msg != "" || reply["task_id"] == nil {
+						t.Fatalf("remember: %v / %s", reply, msg)
+					}
+					taskID := reply["task_id"].(string)
+					var archive, origin, title, event, purpose, version, manual, engineUser, session, message string
+					must(t, store.DB().QueryRowContext(ctx, `SELECT archive_state,json_extract(payload_json,'$.capture_origin'),
+						archive_title,event_at,delivery_purpose,delivery_policy_version,archive_manual_requested_at,
+						json_extract(payload_json,'$.engine_user_id'),session_id,message_id FROM capture_messages WHERE id=?`, taskID).
+						Scan(&archive, &origin, &title, &event, &purpose, &version, &manual, &engineUser, &session, &message))
+					if archive != "available" || origin != "mcp_remember" || event != "2026-12-01T01:00:00.000123+00:00" ||
+						purpose != "" || version != "" || manual != "" || engineUser != "11111111-1111-4111-8111-111111111111" ||
+						session != "key" || message != "key" || kind == engine.IngestKindCaptureTrace && title != "" ||
+						kind == engine.IngestKindCaptureQA && title != "archived question" {
+						t.Fatalf("wrong scope or archive policy: %q %q %q %q %q %q %q %q %q %q", archive, origin, title, event, purpose, version, manual, engineUser, session, message)
+					}
+					if !inline {
+						if reply["status"] != "queued" || len(requests) != 0 {
+							t.Fatalf("queued path called Engine inline: %v", reply)
+						}
+						disable := false
+						must(t, store.UpdateToolGraphSettings(ctx, "p", &disable, domain.NowUTCMicro()))
+						worked, err := server.inbox.ProcessOnce(ctx)
+						must(t, err)
+						if !worked {
+							t.Fatal("explicit save did not reach worker")
+						}
+					}
+					mu.Lock()
+					defer mu.Unlock()
+					if len(requests) != 1 {
+						t.Fatalf("engine calls = %d", len(requests))
+					}
+					stored, err := json.Marshal(requests[0].Content)
+					must(t, err)
+					item, err := store.GetInboxItem(ctx, taskID)
+					must(t, err)
+					var payload inboxPayload
+					must(t, json.Unmarshal([]byte(item.PayloadJSON), &payload))
+					if string(stored) != string(payload.Content) || strings.Contains(string(stored), "capture_origin") {
+						t.Fatal("Native received a different projection from the persisted one")
+					}
+					if inline {
+						inlineProjection = digest(stored)
+					} else if digest(stored) != inlineProjection {
+						t.Fatal("inline and queued projection hashes differ")
+					}
+					if kind == engine.IngestKindCaptureTrace {
+						if strings.Contains(string(stored), "middle-original") || !strings.Contains(string(stored), "⟦omitted") {
+							t.Fatal("explicit Trace projection kept its middle")
+						}
+						conflict := strings.Replace(string(raw), "middle-original", "middle-changed", 1)
+						changed := map[string]any{"project_id": "p", "kind": string(kind), "content": conflict, "idempotency_key": "key"}
+						if _, msg := callMCPTool(t, h, token, "remember", changed); msg == "" {
+							t.Fatal("changed omitted bytes reused the receipt")
+						}
+					}
+					replay, msg := callMCPTool(t, h, token, "remember", args)
+					if msg != "" || replay["task_id"] != taskID || replay["deduplicated"] != true || len(requests) != 1 {
+						t.Fatalf("replay did not keep the original task: %v / %s", replay, msg)
+					}
+					_, err = store.PruneSucceededInboxPayloads(ctx, domain.FormatUTCMicro(time.Now().Add(8*24*time.Hour)))
+					must(t, err)
+					var rows int
+					reads := countRetiredFileReadRows(t, store)
+					must(t, store.DB().QueryRowContext(ctx, `SELECT count(*) FROM capture_messages WHERE id=? AND archive_state='available' AND payload_json<>'{}'`, taskID).Scan(&rows))
+					if reads != 0 || rows != 1 {
+						t.Fatalf("explicit archive pruned or indexed as a read: archive=%d reads=%d", rows, reads)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestRememberArchiveRejectsInvalidAndRepairsSummaryOnAbort(t *testing.T) {
+	ctx := t.Context()
+	calls := 0
+	fake := &mcpFastPathEngine{fakeEngine: newFakeEngine()}
+	fake.ingestFn = func(context.Context, engine.IngestRequest) (engine.IngestResult, error) {
+		calls++
+		return engine.IngestResult{}, engine.ErrInvalidArgument
+	}
+	server, store, _, _ := setupMCPGateway(t, true, fake)
+	project, err := store.GetProject(ctx, "p")
+	must(t, err)
+	agent, err := store.GetAgent(ctx, "agent-a")
+	must(t, err)
+	for i, content := range []string{`"plain text"`, `[1,2]`, `{"question":3}`, `{"question":"good","answer":"good"}`} {
+		_, err := server.MCPRememberService().Remember(ctx, mcp.RememberRequest{
+			Agent: agent, Project: project, ReceiptUser: agent.ID, Kind: engine.IngestKindCaptureQA,
+			IdempotencyKey: fmt.Sprint(i), Content: json.RawMessage(content),
+		})
+		expected := domain.ErrInvalidArgument
+		if i == 3 {
+			expected = engine.ErrInvalidArgument
+		}
+		if !errors.Is(err, expected) {
+			t.Fatalf("remember(%s) error = %v, want %v", content, err, expected)
+		}
+	}
+	var count int
+	must(t, store.DB().QueryRowContext(ctx, `SELECT count(*) FROM conversation WHERE record_kind IN ('message','archive_session')`).Scan(&count))
+	if count != 0 || calls != 1 {
+		t.Fatalf("abort left %d messages or summaries, ingest called %d times", count, calls)
+	}
+}
+
+func TestRememberArchiveRejectsOriginalKnownFieldTypesBeforeRetention(t *testing.T) {
+	fake := &mcpFastPathEngine{fakeEngine: newFakeEngine()}
+	_, store, handler, token := setupMCPGateway(t, true, fake)
+	for _, c := range []struct {
+		kind    engine.IngestKind
+		content string
+	}{
+		{engine.IngestKindCaptureTrace, `{"status":"error","error_message":7,"result":{"stderr":"failure"}}`},
+		{engine.IngestKindCaptureQA, `{"question":null,"answer":null}`},
+	} {
+		body := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"remember",
+			"arguments":{"project_id":"p","kind":%q,"idempotency_key":%q,"content":%q}}}`, c.kind, c.kind, c.content)
+		req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
+		req.Header.Set("X-Api-Key", token)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		reply := decodeResponse[struct {
+			Result json.RawMessage
+			Error  struct{ Code int }
+		}](t, rec)
+		if rec.Code != 200 || reply.Error.Code != -32602 || reply.Result != nil {
+			t.Fatalf("%s must return JSON-RPC invalid params, got HTTP %d: %s", c.kind, rec.Code, rec.Body.String())
+		}
+	}
+	if countRows(t, store, "capture_messages") != 0 || len(fake.ingest) != 0 {
+		t.Fatal("invalid content reached the archive or engine")
+	}
+}
+
+func TestRememberArchivePublishTimeoutHoldsBothDatasetSlots(t *testing.T) {
+	for _, kind := range []engine.IngestKind{engine.IngestKindCaptureQA, engine.IngestKindCaptureTrace} {
+		t.Run(string(kind), func(t *testing.T) {
+			ctx := t.Context()
+			fake := &mcpFastPathEngine{fakeEngine: newFakeEngine()}
+			server, store, _, _ := setupMCPGateway(t, true, fake)
+			cleaner := &rememberArchiveCleaner{mcpFastPathEngine: fake}
+			server.cfg.Engine = cleaner
+			entered := make(chan engine.CatalogSnapshotOptions, 1)
+			release := make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			var publishes, ingests atomic.Int32
+			fake.snapshotCatalogFn = func(_ context.Context, _ []engine.CatalogDatasetTarget, opts engine.CatalogSnapshotOptions) (*engine.CatalogSnapshot, error) {
+				if publishes.Add(1) == 1 {
+					entered <- opts
+					<-release
+				}
+				return nil, engine.ErrUnavailable
+			}
+			fake.ingestFn = func(context.Context, engine.IngestRequest) (engine.IngestResult, error) {
+				id := fmt.Sprintf("entry-%d", ingests.Add(1))
+				return engine.IngestResult{OK: true, EntryID: id, DocumentID: id}, nil
+			}
+			startMCPWorker(t, server)
+			t.Cleanup(unblock)
+			project, err := store.GetProject(ctx, "p")
+			must(t, err)
+			agent, err := store.GetAgent(ctx, "agent-a")
+			must(t, err)
+			svc := &mcpRememberService{server: server, fastPathTimeout: 300 * time.Millisecond, finalizeTimeout: time.Second}
+			req := mcp.RememberRequest{
+				Agent: agent, Project: project, ReceiptUser: agent.ID, Kind: kind,
+				SessionID: "timed-out", IdempotencyKey: "first",
+				Content: map[string]any{"question": "a question", "answer": "an answer"},
+			}
+			if kind == engine.IngestKindCaptureTrace {
+				req.Content = map[string]any{"origin_function": "read", "result": "tool output"}
+			}
+			finished := make(chan error, 1)
+			go func() {
+				reply, err := svc.Remember(ctx, req)
+				if err == nil && (reply.Status != "queued" || reply.EntryID == "" || reply.Saved) {
+					err = fmt.Errorf("expected saved entry waiting for publication, got %+v", reply)
+				}
+				finished <- err
+			}()
+			select {
+			case opts := <-entered:
+				if opts.SessionsOnly != (kind == engine.IngestKindCaptureTrace) {
+					t.Fatalf("wrong projection for %s: %+v", kind, opts)
+				}
+			case err := <-finished:
+				t.Fatalf("remember returned before the projector entered: %v", err)
+			case <-time.After(3 * time.Second):
+				t.Fatal("projector never entered")
+			}
+			select {
+			case err := <-finished:
+				must(t, err)
+			case <-time.After(3 * time.Second):
+				t.Fatal("remember waited for the blocked publisher after its deadline")
+			}
+			if server.inbox.ActiveWorkCount() < 1 || !slices.Contains(server.inbox.allActiveDatasetsSnapshot(), "ds") {
+				t.Fatal("RPC return released dataset slots before the publisher exited")
+			}
+			sibling := req
+			sibling.IdempotencyKey, sibling.SessionID = "sibling", "other"
+			reply, err := svc.Remember(ctx, sibling)
+			must(t, err)
+			if reply.Status != "queued" || ingests.Load() != 1 || publishes.Load() != 1 {
+				t.Fatalf("concurrent remember entered the occupied dataset: %+v", reply)
+			}
+			path := "/api/projects/p/raw-records/sessions/timed-out?dataset_id=ds&agent_id=agent-a&user_id=agent-a"
+			deleted := decodeResponse[map[string]any](t, request(t, server, "DELETE", path, "", map[string]string{
+				"Authorization": "Bearer " + server.cfg.ManagementToken,
+			}, 202))
+			worked, err := server.retryDueRawSessionCleanup(ctx, time.Now().Add(time.Hour))
+			must(t, err)
+			if deleted["cache_cleanup"] != "pending" || worked || cleaner.cleanupCalls != 0 {
+				t.Fatal("cleanup overlapped a blocked projector")
+			}
+			// Start draining before releasing the projector so the queued sibling
+			// and cleanup cannot be picked up by the background loop.
+			stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			drain := server.inbox.runningDrain()
+			stopped := make(chan error, 1)
+			go func() { stopped <- server.inbox.Stop(stopCtx) }()
+			select {
+			case <-drain:
+			case <-stopCtx.Done():
+				t.Fatal("worker did not begin draining")
+			}
+			unblock()
+			must(t, <-stopped)
+			if server.inbox.ActiveWorkCount() != 0 {
+				t.Fatal("projector exit leaked dataset slots")
+			}
+			worked, err = server.retryDueRawSessionCleanup(ctx, time.Now().Add(time.Hour))
+			must(t, err)
+			if !worked || cleaner.cleanupCalls != 1 {
+				t.Fatal("cleanup did not acquire the dataset after the projector exited")
+			}
+			next := req
+			next.SessionID, next.IdempotencyKey = "next", "next"
+			reply, err = svc.Remember(ctx, next)
+			must(t, err)
+			if reply.EntryID == "" || ingests.Load() != 2 || publishes.Load() != 1 {
+				t.Fatalf("next inline save could not acquire the released slots: %+v", reply)
+			}
+		})
+	}
+}
+
+type mcpRememberOutcome struct {
+	reply mcp.RememberResult
+	err   error
+}
+
+func rememberAsync(t *testing.T, svc *mcpRememberService, req mcp.RememberRequest) <-chan mcpRememberOutcome {
+	t.Helper()
+	ctx := t.Context()
+	done := make(chan mcpRememberOutcome, 1)
+	go func() {
+		reply, err := svc.Remember(ctx, req)
+		done <- mcpRememberOutcome{reply, err}
+	}()
+	return done
+}
+
+func awaitMCPBarrier[T any](t *testing.T, ch <-chan T) T {
+	t.Helper()
+	select {
+	case value := <-ch:
+		return value
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting at MCP test barrier")
+		var zero T
+		return zero
+	}
+}
+
+func requireMCPRememberDenied(t *testing.T, got mcpRememberOutcome, want error) {
+	t.Helper()
+	if !errors.Is(got.err, want) || got.reply != (mcp.RememberResult{}) {
+		t.Fatalf("remember returned %+v / %v, want empty result and %v", got.reply, got.err, want)
+	}
+}
+
+func setMCPRememberAccess(t *testing.T, store *domain.Store, access domain.AccessLevel) {
+	t.Helper()
+	must(t, store.SetACLOverride(t.Context(), domain.ACLOverride{
+		TargetKind: "project", TargetID: "p", AgentID: "agent-a", Access: &access,
+	}))
+}
+
+func TestMCPRememberDocumentRevokeBeforeDispatchPreventsEgress(t *testing.T) {
+	var calls atomic.Int32
+	eng := &mcpFastPathEngine{fakeEngine: newFakeEngine()}
+	eng.extractFn = func(context.Context, engine.ExtractRequest) (engine.ExtractResult, error) {
+		calls.Add(1)
+		return engine.ExtractResult{}, errors.New("unexpected extraction of a revoked document")
+	}
+	srv, store, _, _ := setupMCPGateway(t, true, eng)
+	svc := &mcpRememberService{server: srv}
+	req := mcpDocumentRequest(t, store, "revoke-before-dispatch")
+	handedOff, err := svc.Remember(t.Context(), req)
+	must(t, err)
+	if handedOff.Status != "queued" || handedOff.EntryID == "" {
+		t.Fatalf("expected confirmed handoff before starting the worker: %+v", handedOff)
+	}
+	setMCPRememberAccess(t, store, domain.AccessNone)
+	startMCPWorker(t, srv)
+	detail := waitMCPTask(t, store, handedOff.TaskID, "failed")
+	if calls.Load() != 0 || detail.ExtractEngineResultAt != "" || detail.ExtractResultUnknown {
+		t.Fatalf("revoked work entered extraction: calls=%d detail=%+v", calls.Load(), detail)
+	}
+	reply, err := svc.Remember(t.Context(), req)
+	requireMCPRememberDenied(t, mcpRememberOutcome{reply, err}, domain.ErrForbidden)
+}
+
+func TestMCPRememberDocumentRevokeBeforePublicationPreventsCommitAndIDLeak(t *testing.T) {
+	eng := &mcpFastPathEngine{fakeEngine: newFakeEngine()}
+	entered, unblock := make(chan error, 1), make(chan struct{})
+	release := sync.OnceFunc(func() { close(unblock) })
+	guardResult := make(chan error, 1)
+	var writes atomic.Int32
+	eng.extractFn = func(ctx context.Context, req engine.ExtractRequest) (engine.ExtractResult, error) {
+		err := req.OnDispatched()
+		entered <- err
+		<-unblock
+		if err != nil {
+			return engine.ExtractResult{}, err
+		}
+		err = req.GuardPublication(ctx, func() error {
+			writes.Add(1)
+			return nil
+		})
+		guardResult <- err
+		return engine.ExtractResult{ModelCalls: 1}, err
+	}
+	srv, store, _, _ := setupMCPGateway(t, true, eng)
+	startMCPWorker(t, srv)
+	t.Cleanup(release)
+	req := mcpDocumentRequest(t, store, "revoke-before-publication")
+	svc := &mcpRememberService{server: srv, fastPathTimeout: 2 * time.Second}
+	done := rememberAsync(t, svc, req)
+	must(t, awaitMCPBarrier(t, entered))
+	setMCPRememberAccess(t, store, domain.AccessRead)
+	release()
+	if err := awaitMCPBarrier(t, guardResult); !errors.Is(err, domain.ErrForbidden) {
+		t.Fatalf("publication authorization = %v", err)
+	}
+	requireMCPRememberDenied(t, awaitMCPBarrier(t, done), domain.ErrForbidden)
+	detail := waitMCPTask(t, store, tupleDigest("mcp", req.Agent.ID, req.Project.DatasetID, req.IdempotencyKey), "failed")
+	if writes.Load() != 0 || detail.ExtractEngineResultAt != "" {
+		t.Fatalf("publication committed after revocation: writes=%d detail=%+v", writes.Load(), detail)
+	}
+}
+
+func TestMCPRememberArchiveDeletedWhileObservingReturnsConflict(t *testing.T) {
+	eng := &mcpFastPathEngine{fakeEngine: newFakeEngine()}
+	entered, unblock := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(unblock) })
+	eng.snapshotCatalogFn = func(context.Context, []engine.CatalogDatasetTarget, engine.CatalogSnapshotOptions) (*engine.CatalogSnapshot, error) {
+		close(entered)
+		<-unblock
+		return &engine.CatalogSnapshot{}, nil
+	}
+	srv, store, _, _ := setupMCPGateway(t, true, eng)
+	startMCPWorker(t, srv)
+	t.Cleanup(release)
+	req := mcpDocumentRequest(t, store, "deleted-while-observing")
+	req.Kind = engine.IngestKindCaptureTrace
+	req.SessionID = "observed-session"
+	req.UserID, req.ReceiptUser = "", req.Agent.ID
+	req.Content = map[string]any{"origin_function": "read", "result": "tool output"}
+	svc := &mcpRememberService{server: srv, fastPathTimeout: 2 * time.Second}
+	done := rememberAsync(t, svc, req)
+	awaitMCPBarrier(t, entered)
+	path := "/api/projects/p/raw-records/sessions/observed-session?dataset_id=ds&agent_id=agent-a&user_id=agent-a"
+	request(t, srv, "DELETE", path, "", map[string]string{"Authorization": "Bearer " + srv.cfg.ManagementToken}, 202)
+	requireMCPRememberDenied(t, awaitMCPBarrier(t, done), domain.ErrConflict)
+	release()
+}
+
+func TestMCPRememberDuplicateClientsShareTaskWithoutDoubleWork(t *testing.T) {
+	eng := &mcpFastPathEngine{fakeEngine: newFakeEngine()}
+	var ingests, extracts atomic.Int32
+	ingestEntered, unblock := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(unblock) })
+	eng.ingestFn = func(context.Context, engine.IngestRequest) (engine.IngestResult, error) {
+		if ingests.Add(1) == 1 {
+			close(ingestEntered)
+			<-unblock
+		}
+		return engine.IngestResult{OK: true, EntryID: "shared-entry", DocumentID: "shared-doc"}, nil
+	}
+	eng.extractFn = func(_ context.Context, req engine.ExtractRequest) (engine.ExtractResult, error) {
+		extracts.Add(1)
+		return engine.ExtractResult{OK: true, TouchedDocIDs: req.DocIDs}, nil
+	}
+	srv, store, _, _ := setupMCPGateway(t, true, eng)
+	startMCPWorker(t, srv)
+	t.Cleanup(release)
+	req := mcpDocumentRequest(t, store, "concurrent-duplicate")
+	svc := &mcpRememberService{server: srv}
+	first := rememberAsync(t, svc, req)
+	awaitMCPBarrier(t, ingestEntered)
+	duplicate, err := svc.Remember(t.Context(), req)
+	must(t, err)
+	if duplicate.Status != "queued" || !duplicate.Deduplicated || duplicate.EntryID != "" || duplicate.DocumentID != "" {
+		t.Fatalf("duplicate during inline ingest = %+v", duplicate)
+	}
+	release()
+	original := awaitMCPBarrier(t, first)
+	must(t, original.err)
+	if !original.reply.Saved || original.reply.TaskID != duplicate.TaskID || ingests.Load() != 1 || extracts.Load() != 1 {
+		t.Fatalf("original = %+v, duplicate = %+v, ingest/extract = %d/%d", original.reply, duplicate, ingests.Load(), extracts.Load())
+	}
+}
+
+func TestMCPRememberObserverRejectsUnrelatedDatasetPublishAndRespectsLimit(t *testing.T) {
+	eng := &mcpFastPathEngine{fakeEngine: newFakeEngine()}
+	entered, unblock := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(unblock) })
+	eng.snapshotCatalogFn = func(_ context.Context, targets []engine.CatalogDatasetTarget, _ engine.CatalogSnapshotOptions) (*engine.CatalogSnapshot, error) {
+		if targets[0].DatasetID == "ds" {
+			close(entered)
+			<-unblock
+		}
+		return &engine.CatalogSnapshot{}, nil
+	}
+	srv, store, _, _ := setupMCPGateway(t, true, eng)
+	startMCPWorker(t, srv)
+	t.Cleanup(release)
+	req := mcpDocumentRequest(t, store, "observe-limited")
+	svc := &mcpRememberService{server: srv, fastPathTimeout: 2 * time.Second, maxObservers: 1}
+	first := rememberAsync(t, svc, req)
+	awaitMCPBarrier(t, entered)
+	limitCtx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	for svc.activeObservers.Load() != 1 {
+		select {
+		case <-limitCtx.Done():
+			t.Fatal("first request never entered observer")
+		case <-time.After(time.Millisecond):
+		}
+	}
+
+	must(t, store.UpsertProject(t.Context(), domain.Project{ID: "other", Name: "Other", DatasetID: "other-ds"}))
+	other := mcpDocumentRequest(t, store, "observer-overflow")
+	var err error
+	other.Project, err = store.GetProject(t.Context(), "other")
+	must(t, err)
+	maintain := domain.AccessMaintain
+	must(t, store.SetACLOverride(t.Context(), domain.ACLOverride{
+		TargetKind: "project", TargetID: "other", AgentID: req.Agent.ID, Access: &maintain,
+	}))
+	overflow, err := svc.Remember(t.Context(), other)
+	must(t, err)
+	if overflow.Status != "queued" || overflow.Saved || overflow.EntryID == "" || svc.activeObservers.Load() != 1 {
+		t.Fatalf("overflow consumed observer slot: %+v, active=%d", overflow, svc.activeObservers.Load())
+	}
+	// A real catalog commit on another dataset cannot satisfy the first observer.
+	_, err = srv.SyncDatasetCatalog(t.Context(), "other-ds")
+	must(t, err)
+	srv.Inbox().recordDatasetPublished("other-ds", domain.NowUTCMicro())
+	taskID := tupleDigest("mcp", req.Agent.ID, req.Project.DatasetID, req.IdempotencyKey)
+	status, err := svc.LookupTask(t.Context(), req.Agent, taskID)
+	must(t, err)
+	if status.Saved {
+		t.Fatalf("unrelated publication completed task: %+v", status)
+	}
+	select {
+	case got := <-first:
+		t.Fatalf("unrelated publication returned the first observer: %+v", got)
+	default:
+	}
+	release()
+	final := awaitMCPBarrier(t, first)
+	must(t, final.err)
+	if !final.reply.Saved || svc.activeObservers.Load() != 0 {
+		t.Fatalf("first observer did not finish after its own publish: %+v, active=%d", final.reply, svc.activeObservers.Load())
+	}
+}
+
+func TestMCPRememberRestartBeforeAndAfterAtomicHandoff(t *testing.T) {
+	for _, handedOff := range []bool{false, true} {
+		t.Run(fmt.Sprintf("handed_off=%t", handedOff), func(t *testing.T) {
+			var ingests, extracts atomic.Int32
+			eng := &mcpFastPathEngine{fakeEngine: newFakeEngine()}
+			eng.ingestFn = func(context.Context, engine.IngestRequest) (engine.IngestResult, error) {
+				ingests.Add(1)
+				return engine.IngestResult{OK: true, EntryID: "restart-entry", DocumentID: "restart-doc"}, nil
+			}
+			eng.extractFn = func(_ context.Context, req engine.ExtractRequest) (engine.ExtractResult, error) {
+				extracts.Add(1)
+				return engine.ExtractResult{OK: true, TouchedDocIDs: req.DocIDs}, nil
+			}
+			srv, store, _, _ := setupMCPGateway(t, true, eng)
+			ctx := t.Context()
+			req := mcpDocumentRequest(t, store, "restart-atomic-handoff")
+			taskID := tupleDigest("mcp", req.Agent.ID, req.Project.DatasetID, req.IdempotencyKey)
+			if handedOff {
+				reply, err := srv.MCPRememberService().Remember(ctx, req)
+				must(t, err)
+				if reply.TaskID != taskID || reply.Status != "queued" || reply.EntryID != "restart-entry" {
+					t.Fatalf("expected confirmed handoff before shutdown: %+v", reply)
+				}
+			} else {
+				claimed, err := store.SubmitRememberCapture(ctx, domain.EnqueueCaptureInput{
+					Receipt: domain.CaptureReceipt{CaptureKey: req.IdempotencyKey, UserID: req.ReceiptUser,
+						DatasetID: req.Project.DatasetID, MessageID: req.IdempotencyKey, PayloadSHA256: "before-confirm", EntryType: string(req.Kind)},
+					Inbox: domain.CaptureInboxItem{ID: taskID, ProjectID: req.Project.ID, DatasetID: req.Project.DatasetID,
+						AgentID: req.Agent.ID, CaptureKey: req.IdempotencyKey, Kind: string(req.Kind), PayloadJSON: `{"content":"crash recovery document"}`},
+				}, nil, true)
+				must(t, err)
+				if !claimed.ClaimedInline || claimed.InboxItem.Status != "processing" {
+					t.Fatalf("expected interrupted inline claim, got %+v", claimed)
+				}
+			}
+			must(t, srv.Shutdown(ctx))
+			path := store.Path()
+			must(t, store.Close())
+			reopened, err := domain.OpenStore(path)
+			must(t, err)
+			t.Cleanup(func() { must(t, reopened.Close()) })
+			cfg := srv.cfg
+			cfg.Store = reopened
+			restarted, err := NewServer(cfg)
+			must(t, err)
+			startMCPWorker(t, restarted)
+			waitMCPTask(t, reopened, taskID, "succeeded")
+			got, err := restarted.MCPRememberService().LookupTask(ctx, req.Agent, taskID)
+			must(t, err)
+			if !got.Saved || got.EntryID != "restart-entry" || ingests.Load() != 1 || extracts.Load() != 1 {
+				t.Fatalf("recovered task = %+v, ingest/extract = %d/%d", got, ingests.Load(), extracts.Load())
+			}
+		})
+	}
+}
+
+func TestMCPRememberWorkerStopDuringModelAndProjectionAndWedgedBarrier(t *testing.T) {
+	for _, phase := range []string{"model", "projection", "wedged"} {
+		t.Run(phase, func(t *testing.T) {
+			eng := &mcpFastPathEngine{fakeEngine: newFakeEngine()}
+			entered := make(chan error, 1)
+			unblock := make(chan struct{})
+			release := sync.OnceFunc(func() { close(unblock) })
+			eng.extractFn = func(ctx context.Context, req engine.ExtractRequest) (engine.ExtractResult, error) {
+				if phase == "model" {
+					err := req.OnDispatched()
+					entered <- err
+					<-ctx.Done()
+					return engine.ExtractResult{}, ctx.Err()
+				}
+				return engine.ExtractResult{OK: true, TouchedDocIDs: req.DocIDs}, nil
+			}
+			eng.snapshotCatalogFn = func(ctx context.Context, _ []engine.CatalogDatasetTarget, _ engine.CatalogSnapshotOptions) (*engine.CatalogSnapshot, error) {
+				entered <- nil
+				if phase == "wedged" {
+					<-unblock
+				} else {
+					<-ctx.Done()
+				}
+				return nil, ctx.Err()
+			}
+			srv, store, _, _ := setupMCPGateway(t, true, eng)
+			srv.Inbox().stopBarrierTimeout = 50 * time.Millisecond
+			startMCPWorker(t, srv)
+			t.Cleanup(release)
+			req := mcpDocumentRequest(t, store, "stop-"+phase)
+			taskID := tupleDigest("mcp", req.Agent.ID, req.Project.DatasetID, req.IdempotencyKey)
+			svc := &mcpRememberService{server: srv, fastPathTimeout: 2 * time.Second}
+			observing := rememberAsync(t, svc, req)
+			must(t, awaitMCPBarrier(t, entered))
+			stop, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+			defer cancel()
+			if phase == "wedged" {
+				start := time.Now()
+				if err := srv.Inbox().Stop(stop); !errors.Is(err, ErrWorkersStillActive) {
+					t.Fatalf("Stop = %v, want live-worker sentinel", err)
+				}
+				if err := srv.Shutdown(stop); !errors.Is(err, ErrWorkersStillActive) {
+					t.Fatalf("Shutdown = %v, want live-worker sentinel", err)
+				}
+				if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+					t.Fatalf("shutdown barrier took %v", elapsed)
+				}
+				got := awaitMCPBarrier(t, observing)
+				must(t, got.err)
+				if got.reply.Status != "queued" || got.reply.EntryID == "" {
+					t.Fatalf("observer did not leave on drain: %+v", got.reply)
+				}
+				release()
+				return
+			}
+			if err := srv.Shutdown(stop); !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrWorkersStillActive) {
+				t.Fatalf("Shutdown = %v, want cancellation with successful join", err)
+			}
+			got := awaitMCPBarrier(t, observing)
+			must(t, got.err)
+			if phase == "model" {
+				detail := waitMCPTask(t, store, taskID, "unconfirmed")
+				if !detail.ExtractResultUnknown {
+					t.Fatalf("cancelled model lost uncertainty: %+v", detail)
+				}
+				return
+			}
+			waitMCPTask(t, store, taskID, "succeeded")
+			pub, err := store.GetCatalogPublishState(t.Context(), "ds")
+			must(t, err)
+			if pub.Status != "pending" {
+				t.Fatalf("cancelled projection state = %+v", pub)
+			}
+		})
+	}
+}
+
+func TestMCPRememberTerminalExtractionFailureReturnsSafeResultWithTaskID(t *testing.T) {
+	eng := &mcpFastPathEngine{fakeEngine: newFakeEngine()}
+	eng.extractFn = func(context.Context, engine.ExtractRequest) (engine.ExtractResult, error) {
+		return engine.ExtractResult{}, fmt.Errorf("terminal extraction validation: %s: %w", extractionTestSecret, engine.ErrInvalidArgument)
+	}
+	srv, store, _, _ := setupMCPGateway(t, true, eng)
+	startMCPWorker(t, srv)
+	reply, err := srv.MCPRememberService().Remember(t.Context(), mcpDocumentRequest(t, store, "terminal-extraction"))
+	must(t, err)
+	if reply.OK || reply.Status != "failed" || reply.Saved || reply.TaskID == "" || reply.Message == "" {
+		t.Fatalf("terminal remember result = %+v", reply)
+	}
+	requireSecretFree(t, reply.Message)
+	detail := waitMCPTask(t, store, reply.TaskID, "failed")
+	requireSecretFree(t, detail.Item.LastError)
 }

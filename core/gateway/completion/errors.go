@@ -1,5 +1,44 @@
 package completion
 
+import (
+	"context"
+	"errors"
+
+	"github.com/zwhu/memlane/kit/agents"
+	"github.com/zwhu/memlane/kit/agents/bridge"
+)
+
+func SafeCode(code string) bool { return safeCode(code) }
+
+// SanitizeBridgeError projects an in-process error onto the completion contract.
+func SanitizeBridgeError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var be *bridge.BridgeError
+	if errors.As(err, &be) && be != nil && safeCode(be.Code) && validErrorStatus(be.Status) {
+		location := be.SchemaLocation
+		if !bridge.ValidOutputSchemaLocation(location) {
+			location = ""
+		}
+		return bridge.NewBridgeErrorWithSchema(be.Code, be.Status, be.Phase, be.Unwrap(), location)
+	}
+	var ae *agents.AgentError
+	if errors.As(err, &ae) && ae != nil && safeCode(ae.Code) && validErrorStatus(ae.Status) {
+		return gatewayError(ae.Code, ae.Status)
+	}
+	var cause error
+	switch {
+	case errors.Is(err, context.Canceled):
+		cause = context.Canceled
+	case errors.Is(err, context.DeadlineExceeded):
+		cause = context.DeadlineExceeded
+	}
+	return bridge.NewBridgeError("bridge_execution_failed", 502, bridge.DispatchPhaseUnknown, cause)
+}
+
+func validErrorStatus(status int) bool { return status >= 400 && status <= 599 }
+
 func safeCode(code string) bool {
 	switch code {
 	case "agent_default_model_unavailable",
@@ -31,6 +70,8 @@ func safeCode(code string) bool {
 		"antigravity_transport_closed_or_limit",
 		"antigravity_transport_invalid",
 		"bridge_idle_timeout_invalid",
+		"bridge_turn_timeout_invalid",
+		"bridge_execution_failed",
 		"bridge_busy",
 		"bridge_inactive",
 		"bridge_options_invalid",
@@ -95,6 +136,7 @@ func safeCode(code string) bool {
 		"pi_timeout",
 		"pi_tool_or_retry_rejected",
 		"pi_tool_rejected",
+		"pi_thinking_level_changed",
 		"pi_transport_closed",
 		"pi_transport_closed_or_limit",
 		"pi_transport_invalid",

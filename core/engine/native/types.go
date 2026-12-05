@@ -14,11 +14,14 @@ import (
 //go:embed schema.sql
 var SchemaSQL string
 
+//go:embed session_work.sql
+var sessionWorkSQL string
+
 const (
 	EngineName               = "native"
 	EngineVersion            = "0.1.0"
 	NativeDBFilename         = "memory.sqlite3"
-	NativeSchemaVersion      = 6
+	NativeSchemaVersion      = 8
 	RawQADocPrefix           = "rawqa:"
 	ReservedProfileDatasetID = "ml-user-profiles"
 	ReservedCommonDatasetID  = "common"
@@ -140,13 +143,15 @@ const (
 // Config configures a native engine instance bound to an isolated store root.
 // Construction and io.Closer lifecycle ownership belong to cmd/memlane.
 type Config struct {
-	StorePath         string
-	DBPath            string
-	Location          *time.Location
-	Completer         Completer
-	OutputLanguage    string
-	ModelDrainTimeout time.Duration
-	MaxReadConns      int
+	UnifiedHandles              engine.SQLiteHandles
+	StorePath                   string
+	DBPath                      string
+	Location                    *time.Location
+	Completer                   Completer
+	OutputLanguage              string
+	ModelDrainTimeout           time.Duration
+	BridgeResponseHeaderTimeout time.Duration
+	MaxReadConns                int
 }
 
 type CompletionMessage struct {
@@ -209,6 +214,7 @@ type ChunkRecord struct {
 	ExactTokens       string
 	FTSTokens         string
 	SourcePhrases     []string
+	SearchTerms       []string
 	PhraseExactTokens string
 	PhraseFTSTokens   string
 	ContentHash       string

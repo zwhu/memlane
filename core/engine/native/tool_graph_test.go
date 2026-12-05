@@ -86,8 +86,7 @@ func TestNativeSessionExtractionRechecksScopeAfterDatasetLock(t *testing.T) {
 		}
 		prompt := req.Messages[1].Content
 		prompts = append(prompts, prompt)
-		_, claimed, _ := strings.Cut(prompt, "\nCLAIMED ENTRY IDS\n")
-		return fmt.Sprintf(`{"lessons":[{"title":"Storage","statement":"Use SQLite WAL","why_learned":"Session evidence","lesson_type":"convention","state_key":"","source_entry_ids":%s,"source_phrases":[]}],"entities":[],"edges":[]}`, claimed), nil
+		return `{"lessons":[{"title":"Storage","statement":"Use SQLite WAL","why_learned":"Session evidence","lesson_type":"convention","state_key":"","source_indices":[1],"source_phrases":[]}],"entities":[],"edges":[]}`, nil
 	})
 	scope := engine.Scope{DatasetID: "ds"}
 	trace := ingestToolGraphTrace(t, e, scope, "s", "revoked-before-start.go")
@@ -208,8 +207,7 @@ func TestNativeToolGraphBatchLifecycleAndIndependentCoverage(t *testing.T) {
 	e, digest := openToolGraphTest(t, func(_ context.Context, req CompletionRequest) (string, error) {
 		switch req.SchemaName {
 		case "CodingDistillAndGraph":
-			_, claimed, _ := strings.Cut(req.Messages[1].Content, "\nCLAIMED ENTRY IDS\n")
-			return fmt.Sprintf(`{"lessons":[{"title":"Storage","statement":"Use WAL for writes","why_learned":"Tool evidence","lesson_type":"convention","state_key":"","source_entry_ids":%s,"source_phrases":[]}],"entities":[],"edges":[]}`, claimed), nil
+			return `{"lessons":[{"title":"Storage","statement":"Use WAL for writes","why_learned":"Tool evidence","lesson_type":"convention","state_key":"","source_indices":[2],"source_phrases":[]}],"entities":[],"edges":[]}`, nil
 		case "GraphExtraction":
 			calls.Add(1)
 			return "{" + graphJSON("") + "}", nil

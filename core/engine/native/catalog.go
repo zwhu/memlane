@@ -310,10 +310,14 @@ func (e *Engine) ListPipelineRuns(ctx context.Context, q engine.PipelineRunsQuer
 	defer end()
 	var runs []engine.PipelineRun
 	err = e.store.WithReadTx(ctx, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, `SELECT * FROM (
+		source := `
     SELECT attempt_id AS id,pipeline_run_id,dataset_id,mode AS kind,'extract' AS pipeline,phase AS status,error_class,started_at,finished_at FROM extract_attempts WHERE attempt_id NOT LIKE 'internal:split_schema:%'
     UNION ALL SELECT scan_id,scan_id,dataset_id,scan_kind,scan_kind,phase,'',started_at,finished_at FROM file_scan_runs
-   ) WHERE (?='' OR dataset_id=?) AND (? OR dataset_id IN (SELECT value FROM json_each(?)))
+   `
+		if e.unified {
+			source = `SELECT id,coalesce(nullif(subject_id,''),id) AS pipeline_run_id,scope_id AS dataset_id,kind,kind AS pipeline,status,error_code AS error_class,created_at AS started_at,updated_at AS finished_at FROM ops_records WHERE kind IN ('extract_attempt','extract_group_run','tool_graph_job','file_scan_run')`
+		}
+		rows, err := tx.QueryContext(ctx, "SELECT * FROM ("+source+") AS activity "+` WHERE (?='' OR dataset_id=?) AND (? OR dataset_id IN (SELECT value FROM json_each(?)))
    ORDER BY started_at DESC,id,kind LIMIT ? OFFSET ?`, q.DatasetID, q.DatasetID, q.AllowedDatasetIDs == nil, jsonList(q.AllowedDatasetIDs), pageLimit(q.Limit, 20), max(0, q.Offset))
 		if err != nil {
 			return err

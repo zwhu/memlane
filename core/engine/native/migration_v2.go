@@ -36,7 +36,9 @@ func readStoreSchema(ctx context.Context, tx *sql.Tx) (version int, empty bool, 
 		return 0, false, err
 	}
 	switch version {
-	case NativeSchemaVersion:
+	case NativeSchemaVersion, 7:
+		return version, false, requireMigrationTables(ctx, tx, version, "datasets", "graph_lexical", "graph_fts", "session_extract_work")
+	case 6:
 		return version, false, requireMigrationTables(ctx, tx, version, "datasets", "graph_lexical", "graph_fts")
 	case 5, 4, 3:
 		return version, false, requireMigrationTables(ctx, tx, version, "datasets", "graph_vectors", "graph_fts")
@@ -121,6 +123,10 @@ func (s *sqliteStore) upgradeSchema(ctx context.Context) (err error) {
 			return err
 		}
 		switch {
+		case version == 7:
+			return migrateV7ToV8(ctx, tx)
+		case version == 6:
+			// The only change is the private session work journal applied below.
 		case version == 5:
 			err = migrateV5ToV6(ctx, tx)
 		case version == 4:
@@ -143,9 +149,30 @@ func (s *sqliteStore) upgradeSchema(ctx context.Context) (err error) {
 		if err != nil {
 			return err
 		}
+		if _, err := tx.ExecContext(ctx, sessionWorkSQL); err != nil {
+			return fmt.Errorf("install native session work journal: %w", err)
+		}
 		_, err = tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", NativeSchemaVersion))
 		return err
 	})
+}
+
+func migrateV7ToV8(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, `
+DROP TRIGGER IF EXISTS delete_session_extract_work_doc;
+CREATE TRIGGER delete_session_extract_work_doc AFTER UPDATE OF lifecycle_state ON documents
+WHEN NEW.lifecycle_state <> 'active' AND NEW.lifecycle_state <> OLD.lifecycle_state BEGIN
+    DELETE FROM session_extract_work WHERE dataset_id = OLD.dataset_id
+    AND EXISTS (SELECT 1 FROM json_each(session_extract_work.references_json) WHERE value = 'document:' || OLD.id);
+END;
+DELETE FROM session_extract_work
+WHERE EXISTS (
+    SELECT 1 FROM json_each(session_extract_work.references_json) AS ref
+    JOIN documents AS d ON ref.value = 'document:' || d.id AND d.dataset_id = session_extract_work.dataset_id
+    WHERE d.lifecycle_state <> 'active'
+);
+PRAGMA user_version = 8;`)
+	return err
 }
 
 func restoreMigrationForeignKeys(ctx context.Context, conn *sql.Conn) error {

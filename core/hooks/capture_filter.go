@@ -35,22 +35,40 @@ func EvaluateCaptureFilter(in CaptureFilterInput) CaptureFilterResult {
 	if tool == "" {
 		tool = alternate
 	}
-	params := fields
-	for _, key := range []string{"method_params", "tool_input", "params", "arguments"} {
-		if value, ok := fields[key]; ok && value != nil {
-			if structured, ok := value.(map[string]any); ok {
-				params = structured
-			} else {
-				params = map[string]any{"input": value}
+	var inputs []map[string]any
+	var topLevelPatchInput []string
+	for _, key := range slices.Sorted(maps.Keys(fields)) {
+		alias := normalizedFilterKey(key)
+		value := fields[key]
+		switch alias {
+		case "methodparams", "toolinput", "params", "arguments", "args", "input":
+			switch v := value.(type) {
+			case map[string]any:
+				inputs = append(inputs, v)
+			case string:
+				if alias == "input" {
+					topLevelPatchInput = append(topLevelPatchInput, v)
+				} else {
+					inputs = append(inputs, map[string]any{"input": v})
+				}
 			}
-			break
+		case "command", "cmd", "commandline", "patch", "diff":
+			if v, ok := value.(string); ok {
+				topLevelPatchInput = append(topLevelPatchInput, v)
+			}
 		}
 	}
 	explicitPatch := isPatchTool(tool) || isPatchTool(alternate)
-	var patch bool
-	var paths []string
+	patch := in.Kind != "capture_qa" && explicitPatch
+	var paths, topLevelPaths []string
 	if in.Kind != "capture_qa" {
-		patch, paths = patchTargets(params, explicitPatch)
+		matched, targets := patchTargets(topLevelPatchInput, explicitPatch)
+		patch, topLevelPaths = patch || matched, targets
+		for _, params := range inputs {
+			matched, targets := patchTargets(params, explicitPatch)
+			patch = patch || matched
+			paths = append(paths, targets...)
+		}
 	}
 	host, label := filterHost(in.Host)
 	result := CaptureFilterResult{HostKind: host}
@@ -71,10 +89,31 @@ func EvaluateCaptureFilter(in CaptureFilterInput) CaptureFilterResult {
 	}
 	target, object := "工具路径", "文件"
 	if patch {
-		result.Rule, result.Source = sensitiveRule(paths), "apply_patch"
-		target, object = "补丁路径", "补丁"
-	} else {
-		result.Rule, result.Source = toolPathRule(params)
+		if rule := sensitiveRule(paths); rule != "" {
+			result.Rule, result.Source = rule, "apply_patch"
+			target, object = "补丁路径", "补丁"
+		}
+	}
+	if result.Rule == "" {
+		if rule := sensitiveRule(topLevelPaths); rule != "" {
+			result.Rule, result.Source = rule, "tool_path"
+			target, object = "补丁路径", "补丁"
+		}
+	}
+	if result.Rule == "" {
+		for _, params := range append(inputs, fields) {
+			if result.Rule = explicitToolPathRule(params); result.Rule != "" {
+				result.Source = "tool_path"
+				break
+			}
+		}
+	}
+	if result.Rule == "" {
+		for _, params := range append(inputs, fields) {
+			if result.Rule, result.Source = shellToolPathRule(params, explicitPatch); result.Rule != "" {
+				break
+			}
+		}
 	}
 	if result.Rule == "" {
 		result.Source = ""
@@ -252,12 +291,6 @@ func secretRule(value string) string {
 	return ""
 }
 
-// SensitivePathRule returns the first matching sensitive path rule for paths,
-// or "" if none match. Single source of truth shared with gateway file_read extraction.
-func SensitivePathRule(paths ...string) string {
-	return sensitiveRule(paths)
-}
-
 func sensitiveRule(paths []string) string {
 	for _, value := range paths {
 		name := strings.ToLower(path.Base(strings.ReplaceAll(strings.TrimSpace(value), "\\", "/")))
@@ -276,16 +309,36 @@ func sensitiveRule(paths []string) string {
 	return ""
 }
 
-func toolPathRule(params map[string]any) (string, string) {
-	for _, key := range []string{"path", "file_path", "target_file", "filename", "file", "paths", "old_path", "new_path"} {
+func normalizedFilterKey(key string) string {
+	return strings.ReplaceAll(strings.ReplaceAll(traceCommandKey(key), "_", ""), "-", "")
+}
+
+func explicitToolPathRule(params map[string]any) string {
+	for _, key := range slices.Sorted(maps.Keys(params)) {
+		switch normalizedFilterKey(key) {
+		case "path", "filepath", "filename", "file", "files", "target", "targetfile",
+			"paths", "absolutepath", "notebookpath", "oldpath", "newpath":
+		default:
+			continue
+		}
 		var paths []string
 		visitStrings(params[key], func(value string) { paths = append(paths, value) })
 		if rule := sensitiveRule(paths); rule != "" {
-			return rule, "tool_path"
+			return rule
 		}
 	}
-	for _, key := range []string{"cmd", "command"} {
-		if command, ok := params[key].(string); ok {
+	return ""
+}
+
+func shellToolPathRule(params map[string]any, explicitPatch bool) (string, string) {
+	for _, key := range slices.Sorted(maps.Keys(params)) {
+		switch traceCommandKey(key) {
+		case "cmd", "command", "commandline", "command_line", "input":
+			command, _ := params[key].(string)
+			// A patch tool also accepts a raw diff in a command field.
+			if explicitPatch && rawPatchInput(command) {
+				continue
+			}
 			if rule := sensitiveRule(shellPaths(command)); rule != "" {
 				return rule, "shell_command"
 			}

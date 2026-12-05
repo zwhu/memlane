@@ -32,14 +32,18 @@ type Result struct {
 	Code   string
 }
 
+type AgentLister interface {
+	ListAgents(context.Context, bool) ([]domain.Agent, error)
+}
+
 type Config struct {
-	Store        *domain.Store
+	Store        AgentLister
 	AgentTokens  map[string]string
 	SecretReader func(path string) ([]byte, error)
 }
 
 type Authenticator struct {
-	store        *domain.Store
+	store        AgentLister
 	tokens       map[string]string
 	secretReader func(path string) ([]byte, error)
 	cache        SecretFileCache

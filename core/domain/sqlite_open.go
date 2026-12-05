@@ -51,7 +51,7 @@ func sqliteAbsolutePath(path string) (string, error) {
 	return absPath, nil
 }
 
-func openPrivateSQLite(path string, immediate bool) (*sql.DB, error) {
+func openPrivateSQLite(path string, immediate bool, additionalPragmas ...string) (*sql.DB, error) {
 	absPath, err := sqliteAbsolutePath(path)
 	if err != nil {
 		return nil, err
@@ -72,6 +72,9 @@ func openPrivateSQLite(path string, immediate bool) (*sql.DB, error) {
 		"journal_size_limit=" + strconv.Itoa(DefaultSQLiteJournalSizeLimit),
 		"synchronous=NORMAL",
 	}}
+	for _, pragma := range additionalPragmas {
+		q.Add("_pragma", pragma)
+	}
 	if immediate {
 		q.Set("_txlock", "immediate")
 	}

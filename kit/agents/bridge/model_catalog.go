@@ -61,7 +61,7 @@ func ListModelOptions(ctx context.Context, kind, executable, home string) (optio
 		args = []string{"app-server", "--stdio"}
 		env = codexEnvironment(w, opts)
 	}
-	t, err := startTransport(ctx, opts, w, kind, args, env, 8<<20, 32<<20)
+	t, err := startTransport(ctx, NewActivityClock(opts.IdleTimeout), true, opts, w, kind, args, env, 8<<20, 32<<20)
 	if err != nil {
 		return nil, err
 	}
@@ -81,17 +81,17 @@ func catalogText(v any) string {
 }
 
 func listAppServerModels(ctx context.Context, r *rpc) ([]ModelOption, error) {
-	if _, err := r.call(ctx, "initialize", map[string]any{"clientInfo": map[string]string{"name": "agent_model_catalog", "version": "1"}}); err != nil {
+	if _, err := r.call(ctx, r.process.Clock, "initialize", map[string]any{"clientInfo": map[string]string{"name": "agent_model_catalog", "version": "1"}}); err != nil {
 		return nil, err
 	}
-	if err := r.notify(ctx, "initialized", map[string]any{}); err != nil {
+	if err := r.notify(ctx, r.process.Clock, "initialized", map[string]any{}); err != nil {
 		return nil, err
 	}
 	params := map[string]any{"limit": 100}
 	options := []ModelOption{}
 	seen := map[string]bool{}
 	for {
-		page, err := r.call(ctx, "model/list", params)
+		page, err := r.call(ctx, r.process.Clock, "model/list", params)
 		if err != nil {
 			return nil, err
 		}

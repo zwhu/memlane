@@ -108,6 +108,9 @@ func (e *Engine) admitExtraction(ctx context.Context, expected string) (context.
 
 func extractionDigest(req engine.ExtractRequest) string {
 	fields := []any{req.Scope.DatasetID, req.Mode}
+	if req.Mode == engine.ExtractModeSessions && req.SessionWorkID != "" {
+		fields = append(fields, req.Scope.UserID, req.SessionWorkID)
+	}
 	for _, ids := range [][]string{req.ExpectedEntryIDs, req.DocIDs, req.SessionIDs} {
 		sorted := append([]string{}, ids...)
 		slices.Sort(sorted)
@@ -117,9 +120,9 @@ func extractionDigest(req engine.ExtractRequest) string {
 }
 
 func (e *Engine) replayExtraction(ctx context.Context, id, digest string) (out engine.ExtractResult, err error) {
-	var phase, previous, covered, touched string
-	err = e.store.Reader().QueryRowContext(ctx, `SELECT phase,input_digest,covered_entry_ids_json,touched_doc_ids_json,model_digest,pipeline_run_id
- FROM extract_attempts WHERE attempt_id=?`, id).Scan(&phase, &previous, &covered, &touched, &out.ModelDigest, &out.PipelineRunID)
+	var phase, previous, covered, touched, sessionRun string
+	err = e.store.Reader().QueryRowContext(ctx, `SELECT phase,input_digest,covered_entry_ids_json,touched_doc_ids_json,model_digest,pipeline_run_id,session_run_json
+ FROM extract_attempts WHERE attempt_id=?`, id).Scan(&phase, &previous, &covered, &touched, &out.ModelDigest, &out.PipelineRunID, &sessionRun)
 	if isMissing(err) {
 		return out, nil
 	}
@@ -133,11 +136,17 @@ func (e *Engine) replayExtraction(ctx context.Context, id, digest string) (out e
 		return engine.ExtractResult{}, nil
 	}
 	out.OK = true
-	err = errors.Join(json.Unmarshal([]byte(covered), &out.CoveredEntryIDs), json.Unmarshal([]byte(touched), &out.TouchedDocIDs))
+	var stats engine.ExtractResult
+	err = errors.Join(json.Unmarshal([]byte(covered), &out.CoveredEntryIDs), json.Unmarshal([]byte(touched), &out.TouchedDocIDs), json.Unmarshal([]byte(sessionRun), &stats))
+	out.ModelCalls, out.ReusedGroups, out.PendingGroups, out.Diagnostics = stats.ModelCalls, stats.ReusedGroups, stats.PendingGroups, stats.Diagnostics
+	out.Failure = stats.Failure
 	return out, err
 }
 
 func (e *Engine) Extract(ctx context.Context, req engine.ExtractRequest) (out engine.ExtractResult, err error) {
+	if e.unified && req.Mode != engine.ExtractModeToolGraph {
+		return e.v30Extract(ctx, req)
+	}
 	switch req.Mode {
 	case engine.ExtractModeToolGraph:
 		return e.extractToolGraph(ctx, req)
@@ -166,12 +175,29 @@ func (e *Engine) Extract(ctx context.Context, req engine.ExtractRequest) (out en
 		id = uuid.NewString()
 	}
 	digest := extractionDigest(req)
+	workKey := ""
+	if req.Mode == engine.ExtractModeSessions {
+		workKey = sessionWorkKey(req)
+	}
 	unlockAttempt, err := e.attemptLocks.acquire(ctx, id)
 	if err != nil {
 		return out, err
 	}
 	defer unlockAttempt()
 	if out, err = e.replayExtraction(ctx, id, digest); err != nil || out.OK {
+		if err == nil && out.OK && (workKey != "" || req.Mode == engine.ExtractModeDocuments) {
+			if err = authorizeExtractWork(ctx, req); err != nil {
+				return engine.ExtractResult{}, err
+			}
+		}
+		if err == nil && workKey != "" {
+			if err = e.verifySessionReceiptMembers(ctx, req, id, len(out.CoveredEntryIDs)); err != nil {
+				return engine.ExtractResult{}, err
+			}
+		}
+		if out.OK {
+			out.ModelCalls, out.ReusedGroups, out.PendingGroups = 0, 0, 0
+		}
 		return out, err
 	}
 	// Load the persisted preference before a retry can reset its own receipt.
@@ -192,10 +218,10 @@ func (e *Engine) Extract(ctx context.Context, req engine.ExtractRequest) (out en
 			}
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `INSERT INTO extract_attempts(attempt_id,dataset_id,mode,input_digest,claimed_ids_json,phase,model_digest,started_at)
-  VALUES(?,?,?,?,?,'engine_waiting',?,?) ON CONFLICT(attempt_id) DO UPDATE SET phase='engine_waiting',started_at=excluded.started_at,
-  model_digest=excluded.model_digest,pipeline_run_id='',finished_at='',error_class='',error_message='',llm_calls=0`,
-			id, ds, req.Mode, digest, jsonList(req.ExpectedEntryIDs), model.ModelDigest, nowText())
+		_, err := tx.ExecContext(ctx, `INSERT INTO extract_attempts(attempt_id,dataset_id,mode,input_digest,claimed_ids_json,phase,model_digest,started_at,session_work_key)
+  VALUES(?,?,?,?,?,'engine_waiting',?,?,?) ON CONFLICT(attempt_id) DO UPDATE SET phase='engine_waiting',started_at=excluded.started_at,
+  model_digest=excluded.model_digest,pipeline_run_id='',finished_at='',error_class='',error_message='',llm_calls=0,session_run_json='{}',session_work_key=excluded.session_work_key`,
+			id, ds, req.Mode, digest, jsonList(req.ExpectedEntryIDs), model.ModelDigest, nowText(), workKey)
 		return err
 	})
 	if err != nil {
@@ -203,6 +229,7 @@ func (e *Engine) Extract(ctx context.Context, req engine.ExtractRequest) (out en
 	}
 	calls := 0
 	var discoveredSplit bool
+	var failedEvidenceEntries []string
 	defer func() {
 		if err == nil {
 			return
@@ -210,7 +237,8 @@ func (e *Engine) Extract(ctx context.Context, req engine.ExtractRequest) (out en
 		persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		class := extractErrorClass(req.Mode, err)
-		_, persistErr := e.store.Writer().ExecContext(persist, `UPDATE extract_attempts SET phase='failed',error_class=?,error_message=?,llm_calls=?,finished_at=? WHERE attempt_id=? AND phase IN ('engine_waiting','engine_started')`, class, class, calls, nowText(), id)
+		out.ModelCalls = calls
+		persistErr := e.recordExtractFailure(persist, id, class, calls, out, failedEvidenceEntries)
 		if discoveredSplit {
 			persistErr = errors.Join(persistErr, persistSplitSchema(persist, e.store.Writer(), ds, model.ModelDigest))
 		}
@@ -231,6 +259,11 @@ func (e *Engine) Extract(ctx context.Context, req engine.ExtractRequest) (out en
 	}
 	defer unlockDataset()
 	if out, err = e.replayExtraction(ctx, id, digest); err != nil || out.OK {
+		if err == nil && out.OK && req.Mode == engine.ExtractModeDocuments {
+			if err = authorizeExtractWork(ctx, req); err != nil {
+				return engine.ExtractResult{}, err
+			}
+		}
 		return out, err
 	}
 	out = engine.ExtractResult{ModelDigest: model.ModelDigest, PipelineRunID: uuid.NewString(), TouchedDocIDs: []string{}}
@@ -244,16 +277,44 @@ func (e *Engine) Extract(ctx context.Context, req engine.ExtractRequest) (out en
 	run := structuredRun{engine: e, model: model, calls: &calls}
 	var modelErr error
 	var sessions []sessionOutput
+	var sessionWork sessionWork
 	var docs []documentOutput
 	var review conflictReviewPlan
 	switch req.Mode {
 	case engine.ExtractModeSessions:
-		sessions, discoveredSplit, modelErr, err = e.distillSessions(ctx, req, run)
+		replayed, replayErr := e.replaySessionWork(ctx, req, id, workKey)
+		if replayErr != nil || replayed.OK {
+			return replayed, replayErr
+		}
+		sessions, sessionWork, discoveredSplit, modelErr, err = e.distillSessions(ctx, req, run, &out)
+		if modelErr != nil {
+			for _, group := range sessionWork.groups {
+				if group.Result == nil && group.LastFailure == "evidence_rejected" {
+					failedEvidenceEntries = append(failedEvidenceEntries, group.Window.ClaimedEntryIDs...)
+				}
+			}
+		}
+		if err == nil && modelErr != nil {
+			return out, modelErr
+		}
 	case engine.ExtractModeDocuments:
+		if err = authorizeExtractWork(ctx, req); err != nil {
+			return out, err
+		}
+		run.beforeCall = func(check context.Context) error { return authorizeExtractWork(check, req) }
 		docs, err = e.extractDocuments(ctx, req, run)
 	case engine.ExtractModeConflictReview:
-		review, err = e.planConflictReview(ctx, ds, run)
-		modelErr = review.err
+		due := true
+		if req.AutomaticConflictReview {
+			due, err = e.conflictReviewAutoDue(ctx, ds)
+			if err != nil {
+				return out, err
+			}
+		}
+		if due {
+			review, err = e.planConflictReview(ctx, ds, run)
+			modelErr = review.err
+		}
 	}
 	if err != nil {
 		return out, err
@@ -262,13 +323,19 @@ func (e *Engine) Extract(ctx context.Context, req engine.ExtractRequest) (out en
 		return out, err
 	}
 
+	out.ModelCalls = calls
 	var nextRetries int
 	var exhausted bool
-	err = e.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
+	writeResults := func(tx *sql.Tx) error {
 		if review.write {
 			var err error
 			nextRetries, exhausted, err = applyConflictReviewTx(ctx, tx, ds, review)
 			if err != nil {
+				return err
+			}
+		}
+		if req.Mode == engine.ExtractModeSessions {
+			if err := finishSessionWork(ctx, tx, req, sessionWork); err != nil {
 				return err
 			}
 		}
@@ -314,12 +381,19 @@ func (e *Engine) Extract(ctx context.Context, req engine.ExtractRequest) (out en
 			return err
 		}
 		slices.Sort(out.CoveredEntryIDs)
-		_, err := tx.ExecContext(ctx, `UPDATE extract_attempts SET phase='committed',covered_entry_ids_json=?,touched_doc_ids_json=?,llm_calls=?,finished_at=? WHERE attempt_id=?`,
-			jsonList(out.CoveredEntryIDs), jsonList(out.TouchedDocIDs), calls, nowText(), id)
+		_, err := tx.ExecContext(ctx, `UPDATE extract_attempts SET phase='committed',covered_entry_ids_json=?,touched_doc_ids_json=?,llm_calls=?,session_run_json=?,finished_at=? WHERE attempt_id=?`,
+			jsonList(out.CoveredEntryIDs), jsonList(out.TouchedDocIDs), calls, sessionRunJSON(out), nowText(), id)
 		return err
-	})
+	}
+	publish := func() error { return e.store.WithWriteTx(ctx, writeResults) }
+	if req.Mode == engine.ExtractModeSessions || req.Mode == engine.ExtractModeDocuments {
+		err = publishExtractWork(ctx, req, publish)
+	} else {
+		err = publish()
+	}
 	if err != nil {
-		return engine.ExtractResult{}, err
+		out.CoveredEntryIDs, out.TouchedDocIDs = nil, nil
+		return out, err
 	}
 	discoveredSplit = false // The transaction persisted the marker.
 	if review.write {
@@ -341,6 +415,8 @@ func extractErrorClass(mode engine.ExtractMode, err error) string {
 	switch {
 	case errors.As(err, &schema):
 		return schema.code
+	case isDefiniteSessionOutputError(err):
+		return completionErrorCode(err)
 	case errors.Is(err, context.Canceled):
 		return "cancelled"
 	case errors.Is(err, context.DeadlineExceeded):
@@ -363,6 +439,14 @@ func (e *Engine) ConfirmSessionEntryCoverage(ctx context.Context, req engine.Ext
 		return nil, err
 	}
 	defer end()
+	if e.unified {
+		rows, err := e.store.Reader().QueryContext(ctx, "SELECT DISTINCT entry_id FROM messages WHERE dataset_id=? AND (?='' OR coalesce(nullif(json_extract(meta_json,'$.engine_user_id'),''),user_id)=?) AND extract_phase IN ('succeeded','reviewed_empty') AND archive_state='available' AND entry_id IN (SELECT value FROM json_each(?)) ORDER BY entry_id", req.Scope.DatasetID, req.Scope.UserID, req.Scope.UserID, jsonList(req.ExpectedEntryIDs))
+		if err != nil {
+			return nil, err
+		}
+		return collectRows(rows, func(r *sql.Rows) (id string, err error) { err = r.Scan(&id); return })
+	}
+
 	ds := req.Scope.DatasetID
 	rows, err := e.store.Reader().QueryContext(ctx, `SELECT raw_entry_id FROM extract_attempt_entries ee JOIN extract_attempts a USING(attempt_id)
  WHERE a.dataset_id=? AND ee.dataset_id=a.dataset_id AND a.phase='committed' AND ee.outcome IN ('accepted','reviewed_empty')
@@ -376,9 +460,10 @@ func (e *Engine) ConfirmSessionEntryCoverage(ctx context.Context, req engine.Ext
 }
 
 type structuredRun struct {
-	engine *Engine
-	model  modelSnapshot
-	calls  *int
+	engine     *Engine
+	model      modelSnapshot
+	calls      *int
+	beforeCall func(context.Context) error
 }
 
 func (r structuredRun) call(ctx context.Context, prompt, input, name string, schema json.RawMessage, target any) error {
@@ -389,10 +474,22 @@ func (r structuredRun) call(ctx context.Context, prompt, input, name string, sch
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if r.beforeCall != nil {
+		if err := r.beforeCall(ctx); err != nil {
+			return err
+		}
+	}
 	(*r.calls)++
 	res, err := r.engine.complete(ctx, req)
 	if err != nil {
+		var located interface{ OutputSchemaLocation() string }
+		if errors.As(err, &located) && isDefiniteSessionOutputCode(completionErrorCode(err)) {
+			return bridgeOutputError(completionErrorCode(err), located.OutputSchemaLocation())
+		}
 		return err
+	}
+	if _, session := target.(*distillOutput); session || name == "GraphExtraction" && slices.Equal(schema, sessionGraphSchema) {
+		return decodeSessionOutput(res.Content, target)
 	}
 	return decodeStructured(res.Content, schema, target)
 }
@@ -400,7 +497,13 @@ func (r structuredRun) call(ctx context.Context, prompt, input, name string, sch
 func decodeStructured(raw string, schema json.RawMessage, target any) error {
 	var data any
 	var shape schemaShape
-	if json.Unmarshal([]byte(raw), &data) != nil || json.Unmarshal(schema, &shape) != nil || !shape.valid(data) || json.Unmarshal([]byte(raw), target) != nil {
+	if json.Unmarshal([]byte(raw), &data) != nil || json.Unmarshal(schema, &shape) != nil {
+		return &schemaError{"completion_schema_invalid"}
+	}
+	if path, invalid := shape.invalidPath(data, ""); invalid {
+		return sourceDiagnostic(schemaFailureCode(path), path, 0, 0)
+	}
+	if json.Unmarshal([]byte(raw), target) != nil {
 		return &schemaError{"completion_schema_invalid"}
 	}
 	return nil
@@ -414,39 +517,46 @@ type schemaShape struct {
 	Enum       []string
 }
 
-func (s schemaShape) valid(value any) bool {
+func (s schemaShape) invalidPath(value any, path string) (string, bool) {
 	switch s.Type {
 	case "object":
 		fields, ok := value.(map[string]any)
-		if !ok || len(fields) != len(s.Required) {
-			return false
+		if !ok {
+			return path, true
 		}
 		for _, key := range s.Required {
+			fieldPath := key
+			if path != "" {
+				fieldPath = path + "." + key
+			}
 			field, found := fields[key]
-			if !found || !s.Properties[key].valid(field) {
-				return false
+			if !found {
+				return fieldPath, true
+			}
+			if invalidPath, invalid := s.Properties[key].invalidPath(field, fieldPath); invalid {
+				return invalidPath, true
 			}
 		}
-		return true
+		return path, len(fields) != len(s.Required)
 	case "array":
 		list, ok := value.([]any)
-		if !ok {
-			return false
+		if !ok || s.Items == nil {
+			return path, true
 		}
-		for _, item := range list {
-			if !s.Items.valid(item) {
-				return false
+		for i, item := range list {
+			if invalidPath, invalid := s.Items.invalidPath(item, fmt.Sprintf("%s[%d]", path, i)); invalid {
+				return invalidPath, true
 			}
 		}
-		return true
+		return "", false
 	case "string":
 		text, ok := value.(string)
-		return ok && (len(s.Enum) == 0 || slices.Contains(s.Enum, text))
+		return path, !ok || len(s.Enum) > 0 && !slices.Contains(s.Enum, text)
 	case "number", "integer":
 		_, ok := value.(float64)
-		return ok // Typed unmarshalling enforces integer ranges and rejects fractions.
+		return path, !ok // Typed unmarshalling enforces integer ranges and rejects fractions.
 	}
-	return false
+	return path, true
 }
 
 func getPrompt(name string) string {
@@ -458,11 +568,14 @@ func getPrompt(name string) string {
 }
 
 type lessonOutput struct {
+	AgentID       string         `json:"-"`
 	Title         string         `json:"title"`
 	Statement     string         `json:"statement"`
 	WhyLearned    string         `json:"why_learned"`
 	Type          string         `json:"lesson_type"`
 	StateKey      string         `json:"state_key"`
+	SourceIndices []int          `json:"source_indices,omitempty"`
+	SearchTerms   []string       `json:"search_terms,omitempty"`
 	Sources       []string       `json:"source_entry_ids"`
 	SourcePhrases []SourcePhrase `json:"source_phrases,omitempty"`
 }
@@ -549,33 +662,34 @@ func scanRawEntry(rows *sql.Rows) (RawEntryRow, error) {
 	var payload string
 	err := rows.Scan(&row.ID, &row.DatasetID, &row.SessionID, &row.UserID, &row.AgentID, &row.Kind, &row.ContentHash, &payload, &row.ContextDate, &row.DistillState, &row.CreatedAt)
 	if err == nil {
-		row.Payload, err = parsePayload(payload)
+		if row.Kind == RawEntryKindTrace {
+			row.Payload, err = parseTracePayload(payload)
+		} else {
+			row.Payload, err = parsePayload(payload)
+		}
 	}
 	return row, err
 }
 
-func (e *Engine) distillSessions(ctx context.Context, req engine.ExtractRequest, run structuredRun) ([]sessionOutput, bool, error, error) {
-	var discoveredSplit bool
-	claimed, qa, err := e.readSessionEntries(ctx, req)
-	if err != nil {
-		return nil, discoveredSplit, nil, err
-	}
+func (e *Engine) planSessionWork(ctx context.Context, req engine.ExtractRequest, claimed, qa []RawEntryRow, work *sessionWork) error {
 	bySession := map[string][]RawEntryRow{}
+	versions := make(map[string]sessionRawVersion, len(claimed))
 	var sessionIDs []string
 	for _, row := range sortedEntries(claimed) {
 		if len(bySession[row.SessionID]) == 0 {
 			sessionIDs = append(sessionIDs, row.SessionID)
 		}
 		bySession[row.SessionID] = append(bySession[row.SessionID], row)
+		versions[row.ID] = rawVersion(row)
 	}
-	var results []sessionOutput
-	var lastFailure error
-	windowsRun := 0
 	ds := req.Scope.DatasetID
-	glossary, err := e.glossaryText(ctx, ds)
+	var err error
+	work.glossary, work.references, err = e.glossarySnapshot(ctx, ds)
 	if err != nil {
-		return nil, discoveredSplit, nil, err
+		return err
 	}
+	windowsRun := 0
+	qa = sortedEntries(qa)
 	for _, session := range sessionIDs {
 		rows := bySession[session]
 		var ids []string
@@ -586,12 +700,13 @@ func (e *Engine) distillSessions(ctx context.Context, req engine.ExtractRequest,
 		}
 		first := eventTime(rows[0])
 		var leadIn *RawEntryRow
-		for _, entry := range sortedEntries(qa) {
+		for _, entry := range qa {
 			if entry.SessionID != session {
 				continue
 			}
 			if !hasQA {
 				rows = append(rows, entry)
+				versions[entry.ID] = rawVersion(entry)
 				continue
 			}
 			if (entry.DistillState == DistillAccepted || entry.DistillState == DistillReviewedEmpty) && eventTime(entry).Before(first) && !slices.Contains(ids, entry.ID) {
@@ -600,13 +715,14 @@ func (e *Engine) distillSessions(ctx context.Context, req engine.ExtractRequest,
 		}
 		turns := BuildTurns(rows)
 		if leadIn != nil {
+			versions[leadIn.ID] = rawVersion(*leadIn)
 			turns = append(BuildTurns([]RawEntryRow{*leadIn}), turns...)
 		}
 		maxWindows := 0
 		if len(req.ExpectedEntryIDs) == 0 {
 			maxWindows = maxWindowsPerRun - windowsRun
 			if maxWindows == 0 {
-				results = append(results, sessionOutput{session: session, window: BudgetWindow{ClaimedEntryIDs: ids}, outcome: DistillDeferredOverflow})
+				work.groups = append(work.groups, sessionWorkGroup{Session: session, Window: BudgetWindow{ClaimedEntryIDs: ids}, Outcome: DistillDeferredOverflow})
 				continue
 			}
 		}
@@ -618,57 +734,62 @@ func (e *Engine) distillSessions(ctx context.Context, req engine.ExtractRequest,
 				qaIDs[trace.ID] = turn.QAID
 			}
 		}
-		sourceTexts := buildSourceEntryTexts(rows)
 		for _, window := range windows {
 			windowsRun++
-			similar, err := e.similarLessons(ctx, ds, window.FormattedText)
-			if err != nil {
-				return nil, discoveredSplit, nil, err
+			query := window.QueryText
+			if query == "" {
+				query = window.FormattedText
 			}
-			result := sessionOutput{session: session, window: window, qaIDs: qaIDs}
-			var discovered bool
-			result.result, discovered, err = e.distillWindow(ctx, run, ds, glossary, similar, window, sourceTexts)
-			discoveredSplit = discoveredSplit || discovered
+			similar, references, err := e.similarLessons(ctx, ds, query)
 			if err != nil {
-				if ctx.Err() != nil {
-					return nil, discoveredSplit, nil, ctx.Err()
-				}
-				if lastFailure == nil {
-					lastFailure = err
-				}
-				continue
+				return err
 			}
-			results = append(results, result)
+			work.references = append(work.references, references...)
+			sourceQA := make(map[string]string, len(window.ClaimedEntryIDs))
+			for _, id := range window.ClaimedEntryIDs {
+				sourceQA[id] = qaIDs[id]
+			}
+			work.groups = append(work.groups, sessionWorkGroup{Session: session, Window: window, Similar: similar, QAIDs: sourceQA})
 		}
 		if len(deferred) > 0 {
-			results = append(results, sessionOutput{session: session, window: BudgetWindow{ClaimedEntryIDs: deferred}, outcome: DistillDeferredOverflow})
+			work.groups = append(work.groups, sessionWorkGroup{Session: session, Window: BudgetWindow{ClaimedEntryIDs: deferred}, Outcome: DistillDeferredOverflow})
 		}
 	}
-	if lastFailure != nil {
-		return nil, discoveredSplit, lastFailure, nil
+	work.raw = make([]sessionRawVersion, 0, len(versions))
+	for _, entry := range versions {
+		work.raw = append(work.raw, entry)
 	}
-	return results, discoveredSplit, lastFailure, nil
+	slices.SortFunc(work.raw, func(a, b sessionRawVersion) int { return strings.Compare(a.ID, b.ID) })
+	work.references = sortedStrings(work.references)
+	return nil
 }
 
 func (e *Engine) glossaryText(ctx context.Context, ds string) (string, error) {
+	text, _, err := e.glossarySnapshot(ctx, ds)
+	return text, err
+}
+
+func (e *Engine) glossarySnapshot(ctx context.Context, ds string) (string, []string, error) {
 	var text strings.Builder
+	var references []string
 	err := e.store.WithReadTx(ctx, func(tx *sql.Tx) error {
 		entries, err := queryGlossary(ctx, tx, ds, "", 20)
 		if err != nil {
 			return err
 		}
 		for _, entry := range entries {
+			references = append(references, "entity:"+entry.ID)
 			fmt.Fprintf(&text, "[%s] %s (%s)\n", entry.ID, entry.Name, entry.Type)
 		}
 		return nil
 	})
-	return text.String(), err
+	return text.String(), references, err
 }
 
-func (e *Engine) similarLessons(ctx context.Context, ds, text string) (string, error) {
+func (e *Engine) similarLessons(ctx context.Context, ds, text string) (string, []string, error) {
 	query := CompileFTSQuery(clipped(text, 2000))
 	if query.Match == "" {
-		return "", nil
+		return "", nil, nil
 	}
 	rows, err := e.store.Reader().QueryContext(ctx, `WITH matches AS MATERIALIZED (
  SELECT d.id,d.lesson_type,d.state_key,substr(d.content,1,800) AS body,rank
@@ -676,34 +797,32 @@ func (e *Engine) similarLessons(ctx context.Context, ds, text string) (string, e
  WHERE chunks_fts MATCH ? AND c.dataset_id=? AND d.kind='memory' AND d.lifecycle_state='active'
  ) SELECT id,lesson_type,state_key,body FROM matches GROUP BY id ORDER BY MIN(rank),id LIMIT 5`, query.Match, ds)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	defer rows.Close()
 	var result strings.Builder
+	var references []string
 	for rows.Next() {
 		var id, kind, key, body string
 		if err := rows.Scan(&id, &kind, &key, &body); err != nil {
-			return "", err
+			return "", nil, err
 		}
+		references = append(references, "document:"+id)
 		fmt.Fprintf(&result, "[%s] %s %s %s\n", id, kind, key, body)
 	}
-	return result.String(), rows.Err()
+	return result.String(), references, rows.Err()
 }
 
 const schemaSplitFallbackClass = "schema_split_fallback"
 
-const splitSchemaAttemptPrefix = "internal:split_schema:"
+const splitSchemaAttemptPrefix = "internal:split_schema:v2:"
 
 func isCombinedSchemaRejection(err error) bool {
-	var schema *schemaError
-	if errors.As(err, &schema) {
-		switch schema.code {
-		case "completion_schema_unsupported", "completion_schema_invalid", "completion_response_invalid":
-			return true
-		}
-		return false
+	switch completionErrorCode(err) {
+	case "completion_schema_unsupported", "codex_schema_unsupported", "codex_response_format_unsupported", "pi_provider_schema_unsupported":
+		return true
 	}
-	return isSchemaRejection(completionErrorCode(err))
+	return false
 }
 
 func persistSplitSchema(ctx context.Context, exec interface {
@@ -718,31 +837,43 @@ func persistSplitSchema(ctx context.Context, exec interface {
 }
 
 func (e *Engine) prefersSplitSchema(ctx context.Context, modelDigest string) (bool, error) {
+	if e.unified {
+		return e.useSplitSchema(modelDigest), nil
+	}
 	if e.useSplitSchema(modelDigest) {
 		return true, nil
 	}
 	var split bool
-	err := e.store.Reader().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM extract_attempts WHERE attempt_id=? OR (model_digest=? AND error_class=?))", splitSchemaAttemptPrefix+modelDigest, modelDigest, schemaSplitFallbackClass).Scan(&split)
+	err := e.store.Reader().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM extract_attempts WHERE attempt_id=?)", splitSchemaAttemptPrefix+modelDigest).Scan(&split)
 	if err == nil && split {
 		e.markSplitSchema(modelDigest)
 	}
 	return split, err
 }
 
-func (e *Engine) distillWindow(ctx context.Context, run structuredRun, ds, glossary, similar string, window BudgetWindow, sourceTexts map[string]sourceEntryTexts) (distillOutput, bool, error) {
+func (e *Engine) distillWindow(ctx context.Context, run structuredRun, ds, glossary, similar string, window BudgetWindow, sourceTexts map[string]sourceEntryTexts, correctionNote string, diagnostics *[]engine.ExtractionDiagnostic, cachedLessons []lessonOutput, onSplitLessons func([]lessonOutput) error) (distillOutput, bool, error) {
 	prompt := strings.ReplaceAll(getPrompt("coding_distill_and_graph"), "{{OUTPUT_LANGUAGE}}", run.model.OutputLanguage)
-	input := fmt.Sprintf("ENTITY GLOSSARY\n%s\nSIMILAR EXISTING LESSONS\n%s\nLEAD-IN CONTEXT (READ-ONLY)\n%s\nSESSION WINDOW\n%s\nCLAIMED ENTRY IDS\n%s",
-		glossary, similar, window.LeadInContext, window.FormattedText, jsonList(window.ClaimedEntryIDs))
+	if correctionNote != "" {
+		prompt += "\n" + correctionNote
+	}
+	input := fmt.Sprintf("ENTITY GLOSSARY\n%s\nSIMILAR EXISTING LESSONS\n%s\n<background_context>\n%s</background_context>\nSESSION WINDOW\n%s",
+		glossary, similar, window.LeadInContext, window.FormattedText)
 	var result distillOutput
 	var discoveredSplit bool
-	split, err := e.prefersSplitSchema(ctx, run.model.ModelDigest)
-	if err != nil {
-		return distillOutput{}, discoveredSplit, err
+	combinedSchema, lessonSchema := CodingDistillAndGraphSchema, CodingDistillOnlySchema
+	// The checkpoint can survive an interruption before the split preference is written.
+	split := len(cachedLessons) > 0
+	if !split {
+		var err error
+		split, err = e.prefersSplitSchema(ctx, run.model.ModelDigest)
+		if err != nil {
+			return distillOutput{}, false, err
+		}
 	}
 	if !split {
-		err := run.call(ctx, prompt, input, "CodingDistillAndGraph", CodingDistillAndGraphSchema, &result)
+		err := run.call(ctx, prompt, input, "CodingDistillAndGraph", combinedSchema, &result)
 		if err == nil {
-			err = e.validateDistillation(ctx, ds, &result, window, sourceTexts)
+			err = e.validateDistillationWithDiagnostics(ctx, ds, &result, window, sourceTexts, diagnostics)
 			return result, false, err
 		}
 		if !isCombinedSchemaRejection(err) {
@@ -752,27 +883,32 @@ func (e *Engine) distillWindow(ctx context.Context, run structuredRun, ds, gloss
 		discoveredSplit = true
 		result = distillOutput{}
 	}
-	if err := run.call(ctx, prompt+"\n本次只输出 lessons。", input, "CodingDistillOnly", CodingDistillOnlySchema, &result); err != nil {
-		return distillOutput{}, discoveredSplit, err
-	}
-	if err := validateLessons(result.Lessons, window.ClaimedEntryIDs, sourceTexts); err != nil {
-		return distillOutput{}, discoveredSplit, err
-	}
-	if len(result.Lessons) == 0 {
-		return result, discoveredSplit, nil
+	if len(cachedLessons) > 0 {
+		result.Lessons = slices.Clone(cachedLessons)
+	} else {
+		if err := run.call(ctx, prompt+"\n本次只输出 lessons。", input, "CodingDistillOnly", lessonSchema, &result); err != nil {
+			return distillOutput{}, discoveredSplit, err
+		}
+		filtered, _, err := filterSessionLessons(result.Lessons, window, sourceTexts, diagnostics)
+		if err != nil {
+			return distillOutput{}, discoveredSplit, err
+		}
+		result.Lessons = filtered
+		if len(result.Lessons) == 0 {
+			return result, discoveredSplit, nil
+		}
+		if onSplitLessons != nil {
+			if err := onSplitLessons(result.Lessons); err != nil {
+				return distillOutput{}, discoveredSplit, err
+			}
+		}
 	}
 	graphInput := "ENTITY GLOSSARY\n" + glossary + "\nLESSONS (zero-based)\n" + jsonList(result.Lessons)
-	err = run.call(ctx, prompt+"\n本次只根据已提炼的 lessons 输出 entities 和 edges。", graphInput, "GraphExtraction", sessionGraphSchema, &result.graphOutput)
+	err := run.call(ctx, prompt+"\n本次只根据已提炼的 lessons 输出 entities 和 edges。", graphInput, "GraphExtraction", sessionGraphSchema, &result.graphOutput)
 	if err == nil {
-		err = e.validateDistillation(ctx, ds, &result, window, sourceTexts)
+		err = e.filterSessionGraph(ctx, ds, &result.graphOutput, nil, len(result.Lessons), diagnostics)
 	}
 	return result, discoveredSplit, err
-}
-
-func isSchemaRejection(code string) bool {
-	return strings.HasSuffix(code, "_schema_failed") ||
-		strings.HasSuffix(code, "_schema_invalid") ||
-		strings.HasSuffix(code, "_schema_unsupported")
 }
 
 func completionErrorCode(err error) string {
@@ -782,37 +918,17 @@ func completionErrorCode(err error) string {
 	}
 	return err.Error()
 }
-func validateLessons(lessons []lessonOutput, claimed []string, sourceTexts map[string]sourceEntryTexts) error {
-	for i := range lessons {
-		l := &lessons[i]
-		if strings.TrimSpace(l.Title) == "" || strings.TrimSpace(l.Statement) == "" || len(l.Sources) == 0 {
-			return &schemaError{"lesson_invalid"}
-		}
-		for _, id := range l.Sources {
-			if !slices.Contains(claimed, id) {
-				return &schemaError{"lesson_source_invalid"}
-			}
-		}
-		switch l.Type {
-		case "state", "pitfall":
-			l.StateKey = strings.ToLower(strings.TrimSpace(l.StateKey))
-			if l.Type == "state" && l.StateKey == "" {
-				return &schemaError{"lesson_state_key_required"}
-			}
-		case "convention", "location", "change", "constraint", "other":
-			l.StateKey = ""
-		default:
-			return &schemaError{"lesson_type_invalid"}
-		}
-		l.SourcePhrases, _ = verifySourcePhrases(l.SourcePhrases, claimed, l.Sources, sourceTexts)
-	}
-	return nil
-}
 func (e *Engine) validateDistillation(ctx context.Context, ds string, result *distillOutput, window BudgetWindow, sourceTexts map[string]sourceEntryTexts) error {
-	if err := validateLessons(result.Lessons, window.ClaimedEntryIDs, sourceTexts); err != nil {
+	return e.validateDistillationWithDiagnostics(ctx, ds, result, window, sourceTexts, nil)
+}
+
+func (e *Engine) validateDistillationWithDiagnostics(ctx context.Context, ds string, result *distillOutput, window BudgetWindow, sourceTexts map[string]sourceEntryTexts, diagnostics *[]engine.ExtractionDiagnostic) error {
+	lessons, remap, err := filterSessionLessons(result.Lessons, window, sourceTexts, diagnostics)
+	if err != nil {
 		return err
 	}
-	return e.validateGraph(ctx, ds, result.graphOutput, len(result.Lessons))
+	result.Lessons = lessons
+	return e.filterSessionGraph(ctx, ds, &result.graphOutput, remap, len(lessons), diagnostics)
 }
 func entityKey(name, kind string) [2]string { return [2]string{NormalizeText(name), kind} }
 
@@ -825,12 +941,12 @@ func (e *Engine) validateGraph(ctx context.Context, ds string, g graphOutput, le
 		}
 		emitted[key] = true
 	}
-	for _, edge := range g.Edges {
+	for i, edge := range g.Edges {
 		src, dst := entityKey(edge.SrcName, edge.SrcType), entityKey(edge.DstName, edge.DstType)
 		if edge.LessonIndex < 0 || edge.LessonIndex >= lessonCount || src == dst || strings.TrimSpace(edge.Rel) == "" || strings.TrimSpace(edge.Fact) == "" {
-			return &schemaError{"graph_edge_invalid"}
+			return sourceDiagnostic("graph_edge_invalid", fmt.Sprintf("edges[%d]", i), 0, 0)
 		}
-		for _, key := range [][2]string{src, dst} {
+		for side, key := range [][2]string{src, dst} {
 			if emitted[key] {
 				continue
 			}
@@ -839,7 +955,22 @@ func (e *Engine) validateGraph(ctx context.Context, ds string, g graphOutput, le
 				return err
 			}
 			if !present {
-				return &schemaError{"graph_endpoint_invalid"}
+				var sameName bool
+				if err := e.store.Reader().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM entities WHERE dataset_id=? AND norm_name=?)", ds, key[0]).Scan(&sameName); err != nil {
+					return err
+				}
+				for emittedKey := range emitted {
+					sameName = sameName || emittedKey[0] == key[0]
+				}
+				reason := "graph_endpoint_name_missing"
+				if sameName {
+					reason = "graph_endpoint_type_mismatch"
+				}
+				endpoint := [2]string{"src_name", "dst_name"}[side]
+				return &outputDiagnosticError{
+					schemaError: &schemaError{"graph_endpoint_invalid"},
+					diagnostic:  engine.ExtractionDiagnostic{Code: reason, Field: fmt.Sprintf("edges[%d].%s", i, endpoint)},
+				}
 			}
 			emitted[key] = true
 		}
@@ -935,6 +1066,9 @@ func (e *Engine) commitSessionWindow(ctx context.Context, tx *sql.Tx, ds, attemp
 		if len(lesson.SourcePhrases) > 0 {
 			metaMap["source_phrases"] = lesson.SourcePhrases
 		}
+		if len(lesson.SearchTerms) > 0 {
+			metaMap["search_terms"] = lesson.SearchTerms
+		}
 		meta, err := marshalJSON(metaMap)
 		if err != nil {
 			return err
@@ -946,8 +1080,9 @@ func (e *Engine) commitSessionWindow(ctx context.Context, tx *sql.Tx, ds, attemp
 		phraseStrings := extractPhraseStrings(lesson.SourcePhrases)
 		for _, chunk := range SplitChunks(body) {
 			chunk.DatasetID, chunk.DocumentID, chunk.Kind, chunk.Title = ds, doc, ChunkKindMemory, lesson.Title
-			if chunk.ChunkIndex == 0 && len(phraseStrings) > 0 {
+			if chunk.ChunkIndex == 0 {
 				chunk.SourcePhrases = phraseStrings
+				chunk.SearchTerms = lesson.SearchTerms
 			}
 			if _, err := e.chunks.InsertTx(ctx, tx, chunk); err != nil {
 				return err

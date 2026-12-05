@@ -33,28 +33,48 @@ func (a *App) handleKnowledgeCatalogVersionChanged(projectID, datasetID, newVers
 		return
 	}
 	cur, ok := a.current()
-	if !ok || (cur.ID != projectID && cur.Dataset != datasetID) {
+	if !ok || cur.ID != projectID || cur.Dataset != datasetID {
 		return
 	}
 	s := a.state()
-	if s == nil || !s.Loaded {
+	if s == nil || !s.Loaded || s.Loading || s.Knowledge.Appending || s.Knowledge.Prepending ||
+		newVersion == "" || newVersion == s.Knowledge.CheckedVersion {
 		return
 	}
-	if s.Knowledge.CatalogVersion != "" && s.Knowledge.CatalogVersion == newVersion {
-		return
+	a.verifySelectedKnowledgeVersion(s)
+	a.requestKnowledgeFeed(s, knowledgeCheckForChanges)
+}
+
+// Both timestamps come from the gateway's normalized UTC catalog projection.
+// When the newest row is deleted, the cursor moves backwards.
+func newerKnowledgeChange(next, previous api.KnowledgeChange) bool {
+	if next.DocID == "" || next == previous {
+		return false
 	}
+	if previous.DocID == "" || next.ChangedAt != previous.ChangedAt {
+		return previous.DocID == "" || next.ChangedAt > previous.ChangedAt
+	}
+	if next.DocID == previous.DocID {
+		return next.ContentHash != previous.ContentHash
+	}
+	return next.DocID > previous.DocID
+}
+
+func (a *App) applyCatalogChangeNow(s *pane, page v2ProjectKnowledgeResponse) bool {
+	pending := api.KnowledgeChange{}
+	if newerKnowledgeChange(page.LatestChange, s.Knowledge.LatestChange) {
+		pending = page.LatestChange
+	}
+	s.Knowledge.PendingChange = pending
 	detailScrolled := false
 	if s.Selected != nil {
 		if sc := s.DetailScroll[s.Selected.Key()]; sc != nil && sc.Y > 2 {
 			detailScrolled = true
 		}
 	}
-	if reading.ShouldSilentRefreshOnCatalogChange(s.ListScroll.Y, s.Knowledge.Detail || detailScrolled, s.Loading || s.Knowledge.Appending) {
-		a.loadKnowledgeFeed(s)
-		return
-	}
-	s.Knowledge.NewCatalogAvailable = true
-	a.verifySelectedKnowledgeVersion(s)
+	// A backdated addition may be several pages down even in a list at the top.
+	return reading.ShouldSilentRefreshOnCatalogChange(s.ListScroll.Y, s.Knowledge.Detail || detailScrolled, false) &&
+		(pending.DocID == "" || len(page.Items) > 0 && page.Items[0].DocID == pending.DocID)
 }
 
 func (a *App) verifySelectedKnowledgeVersion(s *pane) {

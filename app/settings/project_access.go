@@ -46,10 +46,7 @@ func (o ProjectOverride) EffectiveForAgent(defaults ProjectPolicy, agentDefault 
 	return defaults
 }
 
-type AccessApplied struct {
-	Status   string `json:"status"`
-	Revision int64  `json:"revision"`
-}
+type AccessApplied = api.AppliedACL
 
 type AccessProject struct {
 	AutoCaptureReason    string                     `json:"auto_capture_reason,omitempty"`

@@ -427,16 +427,18 @@ func (s *Store) DeleteProject(ctx context.Context, id string) error {
 		if err := execSQL(ctx, tx, `DELETE FROM conversation WHERE record_kind='binding' AND project_id=?`, id); err != nil {
 			return err
 		}
-		if err := execSQL(ctx, tx, `DELETE FROM conversation WHERE record_kind='file_read' AND (project_id=? OR dataset_id=memlane_catalog_identity(?))`, id, p.DatasetID); err != nil {
-			return err
-		}
 		if err := execSQL(ctx, tx, `UPDATE conversation AS capture_messages SET status='cancelled_project_removed',updated_at=?,
-			capture_phase=CASE WHEN capture_phase='saved' THEN 'saved' ELSE 'cancelled_project_removed' END,
-			capture_phase_at=CASE WHEN capture_phase='saved' THEN capture_phase_at ELSE ? END
+			capture_phase=CASE WHEN (`+captureArchiveDispatchSQL+`)='never_dispatched' THEN 'pending'
+				WHEN capture_phase IN ('claimed','saved','failed') THEN capture_phase
+				WHEN (`+captureArchiveDispatchSQL+`)='dispatched' THEN 'claimed'
+				ELSE 'cancelled_project_removed' END,
+			capture_phase_at=CASE WHEN capture_phase IN ('claimed','saved','failed') OR (`+captureArchiveDispatchSQL+`)='never_dispatched' THEN capture_phase_at ELSE ? END
 			WHERE capture_messages.record_kind='message' AND project_id=? AND status IN ('pending','failed')`, now, now, id); err != nil {
 			return err
 		}
 		if err := execSQL(ctx, tx, `UPDATE conversation AS capture_messages SET extract_work_phase='cancelled_project_removed',
+			capture_phase=CASE WHEN capture_phase NOT IN ('claimed','saved','failed') AND (`+captureArchiveDispatchSQL+`)='dispatched'
+				THEN 'claimed' ELSE capture_phase END,
 			extract_work_phase_at=?,extract_result_unknown=0 WHERE capture_messages.record_kind='message' AND project_id=?
 			AND extract_work_phase IN ('awaiting_capture','queued','debouncing','claimed','dispatched','engine_waiting','engine_started','failed')`, now, id); err != nil {
 			return err

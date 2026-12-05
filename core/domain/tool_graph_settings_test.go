@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -535,5 +536,109 @@ func TestSkipInboxToolGraphExtractionLeavesDeletedTraceUntouched(t *testing.T) {
 	 FROM capture_messages WHERE id='deleted-trace'`).Scan(&archive, &purpose, &extractPhase, &capturePhase))
 	if archive != "deleted" || purpose != "tool_evidence" || extractPhase != "awaiting_capture" || capturePhase != "claimed" {
 		t.Fatalf("deleted trace changed: archive=%q purpose=%q extraction=%q capture=%q", archive, purpose, extractPhase, capturePhase)
+	}
+}
+
+func TestMessageExtractionTransientBackoffAfterTraceDetaches(t *testing.T) {
+	s := newTestStore(t)
+	ctx := t.Context()
+	must(t, s.UpsertProject(ctx, Project{ID: "p", Name: "Project", DatasetID: "ds"}))
+	trace := seedToolGraphGuardTrace(t, s, "trace", "mixed", "succeeded", "not_required", "")
+	qa := seedCaptureQA(t, s, "p", "ds", "mixed", "qa")
+	must(t, execSQL(ctx, s.DB(), `UPDATE conversation SET archive_state='available',payload_json='{"content":{"answer":"a"}}' WHERE id=?`, qa.ID))
+	must(t, execSQL(ctx, s.DB(), `UPDATE conversation SET payload_json='{"extract_mode":"default"}' WHERE id=?`, trace.ID))
+	job, err := s.ClaimMessageExtraction(ctx, []CaptureInboxItem{qa})
+	must(t, err)
+	if !slices.Equal(job.ToolEvidenceIDs, []string{"trace-entry"}) {
+		t.Fatal(job)
+	}
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	for i, delay := range []time.Duration{30 * time.Second, 2 * time.Minute, 10 * time.Minute} {
+		ok, err := s.BeginSessionExtractionAttempt(ctx, &job)
+		must(t, err)
+		if !ok {
+			t.Fatal(job)
+		}
+		must(t, s.MarkSessionExtractionDispatched(ctx, job))
+		if i == 0 {
+			off := false
+			must(t, s.UpdateToolGraphSettings(ctx, "", &off, "off"))
+		}
+		deferred, err := s.DeferTransientSessionExtraction(ctx, job, now, "502", "")
+		must(t, err)
+		if !deferred {
+			t.Fatal(job)
+		}
+		assertArchivedToolTrace(t, s, trace.ID)
+		var ready string
+		must(t, s.DB().QueryRowContext(ctx, `SELECT extract_ready_at FROM conversation WHERE id=?`, qa.ID).Scan(&ready))
+		if ready != FormatUTCMicro(now.Add(delay)) {
+			t.Fatalf("retry %d ready at %s, expected %s", i+1, ready, FormatUTCMicro(now.Add(delay)))
+		}
+		must(t, execSQL(ctx, s.DB(), `UPDATE conversation SET extract_ready_at=? WHERE id=?`, FormatUTCMicro(now.Add(-time.Minute)), qa.ID))
+		qa, err = s.ClaimNextInboxItem(ctx)
+		must(t, err)
+		prior := job
+		job, err = s.ClaimMessageExtraction(ctx, []CaptureInboxItem{qa})
+		must(t, err)
+		if job.ID != prior.ID || job.PreviousAttemptID != prior.AttemptID || job.LastError != fmt.Sprintf("transient_retry_%d: 502", i+1) ||
+			len(job.ToolEvidenceIDs) != 0 || !slices.Equal(job.EntryIDs, []string{"entry-qa"}) {
+			t.Fatal(job)
+		}
+	}
+	deferred, err := s.DeferTransientSessionExtraction(ctx, job, now, "502", "")
+	must(t, err)
+	if deferred {
+		t.Fatal("retry budget was extended")
+	}
+}
+
+func TestMessageExtractionTransientBackoffCancelsRemovedProject(t *testing.T) {
+	s := newTestStore(t)
+	ctx := t.Context()
+	must(t, s.UpsertProject(ctx, Project{ID: "p", Name: "Project", DatasetID: "ds"}))
+	qa := seedCaptureQA(t, s, "p", "ds", "mixed", "qa")
+	job, err := s.ClaimMessageExtraction(ctx, []CaptureInboxItem{qa})
+	must(t, err)
+	must(t, s.BeginSessionExtractionRequest(ctx, job))
+	must(t, s.MarkSessionExtractionDispatched(ctx, job))
+	must(t, s.DeleteProject(ctx, "p"))
+	deferred, err := s.DeferTransientSessionExtraction(ctx, job, time.Now(), "502", "")
+	must(t, err)
+	var status, phase, ready string
+	must(t, s.DB().QueryRowContext(ctx, `SELECT status,extract_work_phase,extract_ready_at FROM conversation WHERE id=?`, qa.ID).
+		Scan(&status, &phase, &ready))
+	if !deferred || status != "cancelled_project_removed" || phase != status || ready != "" {
+		t.Fatal(deferred, status, phase, ready)
+	}
+}
+
+func TestSessionBatchTransientBackoffCancelsRemovedProject(t *testing.T) {
+	s, base := openSchedulerRegressionStore(t)
+	ctx := t.Context()
+	qa := seedSchedulerQA(t, s, base, "qa", "answer")
+	now := base.Add(25 * time.Hour)
+	job, err := s.ClaimNextSessionFlushExcludingDatasetsAt(ctx, nil, now)
+	must(t, err)
+	must(t, s.BeginSessionExtractionRequest(ctx, job))
+	must(t, s.MarkSessionExtractionDispatched(ctx, job))
+
+	readState := func() (target, status, phase, ready string) {
+		t.Helper()
+		must(t, s.DB().QueryRowContext(ctx, `SELECT extract_target,status,extract_work_phase,extract_ready_at
+			FROM conversation WHERE id=?`, qa.ID).Scan(&target, &status, &phase, &ready))
+		return
+	}
+	target, status, phase, ready := readState()
+	if target != "session" || status != "succeeded" || phase != "dispatched" || ready == "" {
+		t.Fatalf("before removal: target=%q status=%q phase=%q ready=%q", target, status, phase, ready)
+	}
+
+	must(t, s.DeleteProject(ctx, qa.ProjectID))
+	deferred, err := s.DeferTransientSessionExtraction(ctx, job, now, "502", "")
+	must(t, err)
+	_, status, phase, ready = readState()
+	if !deferred || status != "succeeded" || phase != "cancelled_project_removed" || ready != "" {
+		t.Fatalf("after removal: deferred=%t status=%q phase=%q ready=%q", deferred, status, phase, ready)
 	}
 }

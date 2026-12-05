@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"sync"
 	"time"
@@ -12,7 +13,7 @@ import (
 	"modernc.org/sqlite"
 )
 
-const SchemaVersion = 27
+const SchemaVersion = 29
 const utcNSLayout = "2006-01-02T15:04:05.000000000Z"
 const utcMicroLayout = "2006-01-02T15:04:05.000000+00:00"
 
@@ -55,6 +56,8 @@ func OpenStore(path string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
+	var repaired rememberArchiveMigration
+	var migratedRememberArchive bool
 	err = (&Store{db: migrationDB}).WithTx(ctx, func(tx *sql.Tx) error {
 		version, published, err := inspectStoreVersion(ctx, tx)
 		if err != nil {
@@ -88,6 +91,18 @@ func OpenStore(path string) (*Store, error) {
 			if version < 27 {
 				if err := migrateFileReadIndex(ctx, tx); err != nil {
 					return fmt.Errorf("migrate file read index: %w", err)
+				}
+			}
+			if version < 28 {
+				migratedRememberArchive = true
+				repaired, err = migrateRememberArchive(ctx, tx)
+				if err != nil {
+					return fmt.Errorf("migrate remember archive: %w", err)
+				}
+			}
+			if version < 29 {
+				if err := migrateRetireFileReads(ctx, tx); err != nil {
+					return err
 				}
 			}
 			if err := publishStoreVersion(ctx, tx, SchemaVersion, NowUTCNS()); err != nil {
@@ -230,6 +245,14 @@ func OpenStore(path string) (*Store, error) {
 		if err := migrateFileReadIndex(ctx, tx); err != nil {
 			return fmt.Errorf("migrate file read index: %w", err)
 		}
+		migratedRememberArchive = true
+		repaired, err = migrateRememberArchive(ctx, tx)
+		if err != nil {
+			return fmt.Errorf("migrate remember archive: %w", err)
+		}
+		if err := migrateRetireFileReads(ctx, tx); err != nil {
+			return err
+		}
 		if err := migrateStoreVersionMarker(ctx, tx, now); err != nil {
 			return err
 		}
@@ -237,6 +260,9 @@ func OpenStore(path string) (*Store, error) {
 	})
 	if err := errors.Join(err, migrationDB.Close()); err != nil {
 		return nil, fmt.Errorf("initialize domain store: %w", err)
+	}
+	if migratedRememberArchive {
+		log.Printf("remember archive migration v28: available=%d legacy_missing=%d deleted=%d skipped=%d", repaired.available, repaired.missing, repaired.deleted, repaired.skipped)
 	}
 	db, err := OpenPrivateSQLite(absPath)
 	if err != nil {

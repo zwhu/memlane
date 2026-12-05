@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -85,14 +86,14 @@ func (p *piRPC) request(ctx context.Context, command string, fields map[string]a
 		fields = map[string]any{}
 	}
 	fields["id"], fields["type"] = id, command
-	return id, p.send(ctx, fields)
+	return id, p.send(ctx, p.process.Clock, fields, command == "prompt")
 }
 func (p *piRPC) call(ctx context.Context, command string, fields map[string]any) (map[string]any, error) {
 	id, err := p.request(ctx, command, fields)
 	if err != nil {
 		return nil, err
 	}
-	row, err := p.read(ctx)
+	row, err := p.read(ctx, p.process.Clock)
 	if err != nil {
 		return nil, err
 	}
@@ -173,7 +174,7 @@ func ExecutePi(ctx context.Context, opts ExecOptions, req *ParsedRequest) (out s
 	if opts.BridgeKind != "pi" {
 		return "", fault("unsupported_generation_bridge", 400)
 	}
-	opts, err = prepareOptions(opts, req)
+	opts, reqClock, err := prepareExecution(ctx, opts, req, "pi")
 	if err != nil {
 		return "", err
 	}
@@ -200,7 +201,7 @@ func ExecutePi(ctx context.Context, opts ExecOptions, req *ParsedRequest) (out s
 	args := []string{"--mode", "rpc", "--no-session", "--offline", "--no-extensions", "--no-context-files", "--no-skills",
 		"--no-prompt-templates", "--no-themes", "--no-builtin-tools", "--no-tools", "--provider", opts.BridgeProvider, "--model", opts.Model,
 		"--system-prompt", req.System, "--extension", extension}
-	t, err := startTransport(ctx, opts, w, "pi", args, w.environment(opts, "PI_CODING_AGENT_DIR="+w.private, "PI_TELEMETRY=0", "PI_OFFLINE=1"), 1<<20, 8<<20)
+	t, err := startTransport(ctx, reqClock, true, opts, w, "pi", args, w.environment(opts, "PI_CODING_AGENT_DIR="+w.private, "PI_TELEMETRY=0", "PI_OFFLINE=1"), 1<<20, 8<<20)
 	if err != nil {
 		return "", err
 	}
@@ -214,7 +215,7 @@ func ExecutePi(ctx context.Context, opts ExecOptions, req *ParsedRequest) (out s
 			out = ""
 		}
 		if err == nil && !piSchemaEvidence(p.process.diagnostics(), opts.SchemaEventPrefix, digest) {
-			out, err = "", fault("pi_native_schema_unconfirmed")
+			out, err = "", NewBridgeError("pi_native_schema_unconfirmed", 502, DispatchPhaseTerminal, nil)
 		}
 	}()
 	if _, err = p.call(ctx, "set_auto_retry", map[string]any{"enabled": false}); err != nil {
@@ -235,11 +236,18 @@ func ExecutePi(ctx context.Context, opts ExecOptions, req *ParsedRequest) (out s
 		return "", err
 	}
 	if err = p.checkState(ctx, opts); err != nil {
+		var failure *BridgeError
+		if errors.As(err, &failure) && failure.Phase == DispatchPhasePreDispatch {
+			err = withPhase(err, DispatchPhaseTerminal)
+		}
 		return "", err
 	}
 	out, err = ValidateOutput(final, req.OriginalSchema, req.TransportSchema, MaxBodyBytes)
+	if budgetErr := p.check(ctx, reqClock); budgetErr != nil {
+		return "", budgetErr
+	}
 	if err != nil {
-		return "", fault("pi_schema_failed")
+		return "", outputSchemaFault("pi_schema_failed", err)
 	}
 	return out, nil
 }
@@ -248,7 +256,7 @@ func (p *piRPC) finish(ctx context.Context, id string) (string, error) {
 	accepted, ended, hasFinal := false, false, false
 	var final string
 	for {
-		row, err := p.read(ctx)
+		row, err := p.read(ctx, p.process.Clock)
 		if err != nil {
 			return "", err
 		}
@@ -256,7 +264,7 @@ func (p *piRPC) finish(ctx context.Context, id string) (string, error) {
 		switch kind {
 		case "response":
 			if accepted || row["id"] != id || row["command"] != "prompt" || row["success"] != true {
-				return "", fault("pi_prompt_rejected")
+				return "", piTerminalFault("pi_prompt_rejected")
 			}
 			accepted = true
 		case "message_end":
@@ -265,7 +273,7 @@ func (p *piRPC) finish(ctx context.Context, id string) (string, error) {
 				continue
 			}
 			if hasFinal || ended || msg["stopReason"] != "stop" {
-				return "", fault("pi_model_failed")
+				return "", piTerminalFault("pi_model_failed")
 			}
 			var body strings.Builder
 			for _, item := range array(msg["content"]) {
@@ -274,36 +282,40 @@ func (p *piRPC) finish(ctx context.Context, id string) (string, error) {
 				case "text":
 					value, ok := part["text"].(string)
 					if !ok {
-						return "", fault("pi_model_failed")
+						return "", piTerminalFault("pi_model_failed")
 					}
 					body.WriteString(value)
 				case "thinking":
 				default:
-					return "", fault("pi_tool_rejected")
+					return "", piTerminalFault("pi_tool_rejected")
 				}
 			}
 			final, hasFinal = body.String(), true
 		case "agent_end":
 			if ended || row["willRetry"] != false {
-				return "", fault("pi_retry_or_terminal_invalid")
+				return "", piTerminalFault("pi_retry_or_terminal_invalid")
 			}
 			ended = true
 		case "agent_settled":
 			if !accepted || !ended || final == "" {
-				return "", fault("pi_terminal_incomplete")
+				return "", piTerminalFault("pi_terminal_incomplete")
 			}
 			return final, nil
 		case "agent_start", "turn_start", "turn_end", "message_start", "message_update":
 		case "compaction_start", "compaction_end":
-			return "", fault("pi_auto_compaction_unexpected")
+			return "", piTerminalFault("pi_auto_compaction_unexpected")
 		default:
 			if kind == "extension_ui_request" || kind == "error" || strings.HasPrefix(kind, "tool_") ||
 				strings.HasPrefix(kind, "auto_") || strings.HasPrefix(kind, "summarization_") {
-				return "", fault("pi_tool_or_retry_rejected")
+				return "", piTerminalFault("pi_tool_or_retry_rejected")
 			}
-			return "", fault("pi_event_unrecognized")
+			return "", piTerminalFault("pi_event_unrecognized")
 		}
 	}
+}
+
+func piTerminalFault(code string) *BridgeError {
+	return NewBridgeError(code, 502, DispatchPhaseTerminal, nil)
 }
 
 func piSchemaEvidence(stderr []byte, prefix, digest string) bool {

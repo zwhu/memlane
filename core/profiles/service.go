@@ -61,8 +61,17 @@ func canGenerate(source string) bool {
 	return false
 }
 
+type ProfileStore interface {
+	ListUserProfiles(context.Context) ([]domain.UserProfile, error)
+	GetUserProfile(context.Context, string) (domain.UserProfile, error)
+	GetUserProfileAttempt(context.Context, string) (domain.UserProfileAttempt, error)
+	UpsertUserProfile(context.Context, domain.UserProfile) error
+	UpsertUserProfileAttempt(context.Context, domain.UserProfileAttempt) error
+	DeleteUserProfile(context.Context, string) error
+}
+
 type Config struct {
-	Store           *domain.Store
+	Store           ProfileStore
 	Engine          engine.MemoryEngine
 	DatasetID       string
 	DatasetResolver func(context.Context) (string, error)

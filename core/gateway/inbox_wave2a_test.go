@@ -28,7 +28,7 @@ func TestIngestPromptPeekAckAndNoFakeInboxID(t *testing.T) {
 	// Fill the single allowed inbox slot.
 	agentRequest(t, s, "/ingest", `{
 		"project_id":"p","session_id":"s-cap","message_id":"m-1","kind":"capture_trace",
-		"content":{"origin_function":"Read"}
+		"content":{"origin_function":"apply_patch"}
 	}`, http.StatusAccepted)
 
 	// Record a pending prompt via /recall, then send /ingest with empty question while inbox is full (507).
@@ -291,7 +291,7 @@ func TestInboxCrossProjectParallelSameProjectSerial(t *testing.T) {
 
 	// Two items in project p (ds) and one item in project p-b (ds-b).
 	for _, req := range []string{
-		`{"project_id":"p","session_id":"s-a","message_id":"a1","kind":"capture_trace","content":{"origin_function":"Read"}}`,
+		`{"project_id":"p","session_id":"s-a","message_id":"a1","kind":"capture_trace","content":{"origin_function":"apply_patch"}}`,
 		`{"project_id":"p","session_id":"s-a","message_id":"a2","kind":"capture_trace","content":{"origin_function":"Edit"}}`,
 		`{"project_id":"p-b","session_id":"s-b","message_id":"b1","kind":"capture_trace","content":{"origin_function":"Bash"}}`,
 	} {
@@ -488,7 +488,7 @@ func TestSessionFlushFairnessAndInFlightRerun(t *testing.T) {
 	for i := range 5 {
 		agentRequest(t, s, "/ingest", fmt.Sprintf(`{
 			"project_id":"p","session_id":"sess-b","message_id":"mb-%d","kind":"capture_trace",
-			"content":{"origin_function":"Read"}
+			"content":{"origin_function":"apply_patch"}
 		}`, i), http.StatusAccepted)
 	}
 
@@ -630,7 +630,7 @@ func TestPerDatasetPreferFlushAndFailedRerunRecovery(t *testing.T) {
 	for i := range 3 {
 		agentRequest(t, s, "/ingest", fmt.Sprintf(`{
 			"project_id":"p","session_id":"sess-a-other","message_id":"mo-%d","kind":"capture_trace",
-			"content":{"origin_function":"Read"}
+			"content":{"origin_function":"apply_patch"}
 		}`, i), http.StatusAccepted)
 	}
 
@@ -695,7 +695,7 @@ func TestPerDatasetPreferFlushAndFailedRerunRecovery(t *testing.T) {
 		t.Fatal("timed out waiting for first flush")
 	}
 	// A later trace belongs to the next batch even when the active flush fails.
-	agentRequest(t, s, "/ingest", `{"project_id":"p","session_id":"sess-a-other","message_id":"later-trace","kind":"capture_trace","content":{"origin_function":"Read"}}`, http.StatusAccepted)
+	agentRequest(t, s, "/ingest", `{"project_id":"p","session_id":"sess-a-other","message_id":"later-trace","kind":"capture_trace","content":{"origin_function":"apply_patch"}}`, http.StatusAccepted)
 	captureCompletedQA(t, s, "p", "sess-a-other", "second-final")
 	agentRequest(t, s, "/session-end", `{"project_id":"p","session_id":"sess-a-other"}`, http.StatusAccepted)
 	close(releaseFirst)
@@ -989,7 +989,7 @@ func TestInboxFastIngestDrainsDuringSlowSessionFlush(t *testing.T) {
 	for i := range 5 {
 		res := agentRequest(t, s, "/ingest", fmt.Sprintf(`{
 			"project_id":"p","session_id":"sess-live","message_id":"tr-%d","kind":"capture_trace",
-			"content":{"origin_function":"Read"}
+			"content":{"origin_function":"apply_patch"}
 		}`, i), http.StatusAccepted)
 		fastIDs = append(fastIDs, res["inbox_id"].(string))
 	}
@@ -1157,7 +1157,7 @@ func TestInboxFastIngestNeverStarvesWhenAllExtractSlotsSaturated(t *testing.T) {
 	for _, pr := range projects {
 		res := agentRequest(t, s, "/ingest", fmt.Sprintf(`{
 			"project_id":%q,"session_id":"live-%s","message_id":"tr-sat","kind":"capture_trace",
-			"content":{"origin_function":"Read"}
+			"content":{"origin_function":"apply_patch"}
 		}`, pr.id, pr.ds), http.StatusAccepted)
 		fastIDs = append(fastIDs, res["inbox_id"].(string))
 		resQA := agentRequest(t, s, "/ingest", fmt.Sprintf(`{
@@ -1244,7 +1244,7 @@ func TestInboxFastIngestNeverStarvesWhenAllExtractSlotsSaturated(t *testing.T) {
 	}
 	traceRes := agentRequest(t, s, "/ingest", `{
 		"project_id":"p","session_id":"live-ds","message_id":"tr-during-doc","kind":"capture_trace",
-		"content":{"origin_function":"Read"}
+		"content":{"origin_function":"apply_patch"}
 	}`, http.StatusAccepted)
 	traceID := traceRes["inbox_id"].(string)
 	deadline = time.Now().Add(2 * time.Second)
@@ -1291,7 +1291,7 @@ func TestInboxFastPathDecoupledFromModelGateAndExtractBackoff(t *testing.T) {
 	docID := docRes["inbox_id"].(string)
 	traceRes := agentRequest(t, s, "/ingest", `{
 		"project_id":"p","session_id":"s-gate","message_id":"tr-1","kind":"capture_trace",
-		"content":{"origin_function":"Read"}
+		"content":{"origin_function":"apply_patch"}
 	}`, http.StatusAccepted)
 	traceID := traceRes["inbox_id"].(string)
 	qaRes := agentRequest(t, s, "/ingest", `{
@@ -1533,7 +1533,7 @@ func TestInbox409IdempotencyConflictFailsTerminallyWhileHandoff409Requeues(t *te
 	// 1. Permanent 409 idempotency_key_conflict must mark failed immediately (no infinite retry loop).
 	permID := agentRequest(t, s, "/ingest", `{
 		"project_id":"p","session_id":"s-409","message_id":"m-perm","kind":"capture_trace",
-		"content":{"origin_function":"Read"}
+		"content":{"origin_function":"apply_patch"}
 	}`, http.StatusAccepted)["inbox_id"].(string)
 	fake.mu.Lock()
 	fake.ingestErr = &engine.EngineError{
@@ -1600,7 +1600,7 @@ func TestInboxFastPathUnblockedDuringModelApplyLockAndNoIngest503Spin(t *testing
 	s.generationMu.Lock()
 	traceID := agentRequest(t, s, "/ingest", `{
 		"project_id":"p","session_id":"s-apply","message_id":"tr-apply","kind":"capture_trace",
-		"content":{"origin_function":"Read"}
+		"content":{"origin_function":"apply_patch"}
 	}`, http.StatusAccepted)["inbox_id"].(string)
 	qaID := agentRequest(t, s, "/ingest", `{
 		"project_id":"p","session_id":"s-apply","message_id":"qa-apply","kind":"capture_qa",
@@ -1767,7 +1767,7 @@ func TestInboxReservedFastWorkerNeverStallsInExpectedDigestDuringModelApply(t *t
 	// reserved fast worker MUST ingest it immediately without waiting for release!
 	traceID := agentRequest(t, s, "/ingest", `{
 		"project_id":"p","session_id":"s-reserve","message_id":"tr-reserve","kind":"capture_trace",
-		"content":{"origin_function":"Read"}
+		"content":{"origin_function":"apply_patch"}
 	}`, http.StatusAccepted)["inbox_id"].(string)
 
 	deadline := time.Now().Add(2 * time.Second)
@@ -1915,7 +1915,7 @@ func TestInboxIdleConflictReviewLowPriorityAndIsolation(t *testing.T) {
 	advance(2 * time.Minute)
 	traceDuringIdle := agentRequest(t, s, "/ingest", `{
 		"project_id":"p","session_id":"s-cr-2","message_id":"tr-pri","kind":"capture_trace",
-		"content":{"origin_function":"Read"}
+		"content":{"origin_function":"apply_patch"}
 	}`, http.StatusAccepted)["inbox_id"].(string)
 	worked, err := s.Inbox().ProcessOnce(ctx)
 	must(t, err)
@@ -2051,7 +2051,7 @@ func TestInboxIdleConflictReviewLowPriorityAndIsolation(t *testing.T) {
 	// Regular capture still processes immediately right after conflict_review 500.
 	afterErrTrace := agentRequest(t, s, "/ingest", `{
 		"project_id":"p","session_id":"s-after-500","message_id":"tr-ok","kind":"capture_trace",
-		"content":{"origin_function":"Read"}
+		"content":{"origin_function":"apply_patch"}
 	}`, http.StatusAccepted)["inbox_id"].(string)
 	worked, err = s.Inbox().ProcessOnce(ctx)
 	must(t, err)
@@ -2386,7 +2386,7 @@ func TestInboxGate1And2MultiSessionBurstAndRestartConvergence(t *testing.T) {
 		}
 		trRes := agentRequest(t, s, "/ingest", fmt.Sprintf(`{
 			"project_id":"p","session_id":%q,"message_id":"tr-%02d","kind":"capture_trace",
-			"content":{"origin_function":"Read"}
+			"content":{"origin_function":"apply_patch"}
 		}`, sid, i), http.StatusAccepted)
 		allInboxIDs = append(allInboxIDs, trRes["inbox_id"].(string))
 		agentRequest(t, s, "/session-end", fmt.Sprintf(`{"project_id":"p","session_id":%q}`, sid), http.StatusAccepted)
@@ -2564,9 +2564,9 @@ func TestSessionImproveThresholdCountsSavedToolsAndAnswers(t *testing.T) {
 	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
 	now := time.Now().UTC()
 	s.Inbox().now = func() time.Time { return now }
-	trace := func(id int) string {
+	trace := func(id int, tool string) string {
 		return fmt.Sprintf(`{"project_id":"p","session_id":"threshold","message_id":"tool-%d","kind":"capture_trace",
-			"content":{"origin_function":"read","time":"2026-01-01T10:00:00Z"}}`, id)
+			"content":{"origin_function":%q,"time":"2026-01-01T10:00:00Z"}}`, id, tool)
 	}
 	process := func() {
 		t.Helper()
@@ -2577,13 +2577,15 @@ func TestSessionImproveThresholdCountsSavedToolsAndAnswers(t *testing.T) {
 		}
 	}
 	manage(t, s, "PUT", "/api/tool-graph/settings", `{"enabled":false}`, 200)
-	archived := agentRequest(t, s, "/ingest", trace(0), 202)
+	checkTraceSkip(t, s, trace(0, "apply_patch"), traceSkipPolicy)
+	manual := strings.Replace(trace(0, "Read"), `"kind":`, `"mode":"manual","kind":`, 1)
+	archived := agentRequest(t, s, "/ingest", manual, 202)
 	if archived["status"] != "archived_only" {
 		t.Fatal(archived)
 	}
 	enableToolEvidence(t, store)
 	for i := 1; i <= 148; i++ {
-		agentRequest(t, s, "/ingest", trace(i), 202)
+		agentRequest(t, s, "/ingest", trace(i, "apply_patch"), 202)
 		process()
 	}
 	_, err := store.GetSessionFlushJob(ctx, "ds", "threshold")
@@ -2591,15 +2593,22 @@ func TestSessionImproveThresholdCountsSavedToolsAndAnswers(t *testing.T) {
 		t.Fatalf("tools with no completed turn created a batch: %v", err)
 	}
 	agentRequest(t, s, "/ingest", `{"project_id":"p","session_id":"threshold","message_id":"qa","kind":"capture_qa",
-		"content":{"question":"why","answer":"because","time":"2026-01-01T10:01:00Z"}}`, 202)
+		"content":{"question":"why","answer":"because","prompt_time":"2026-01-01T09:59:00Z","time":"2026-01-01T10:01:00Z"}}`, 202)
 	process()
 	now = now.Add(5 * time.Minute)
-	agentRequest(t, s, "/ingest", trace(1), 200)
+	checkTraceSkip(t, s, trace(149, "Read"), traceSkipLowSignal)
+	var eligible int
+	must(t, store.DB().QueryRowContext(ctx, `SELECT count(*) FROM capture_messages WHERE session_id='threshold'
+		AND delivery_purpose IN ('tool_evidence','qa')`).Scan(&eligible))
+	if eligible != 149 {
+		t.Fatalf("eligible records after skipped read = %d, want 149", eligible)
+	}
+	agentRequest(t, s, "/ingest", trace(1, "apply_patch"), 200)
 	if worked, err := s.Inbox().ProcessOnce(ctx); err != nil || worked || len(fake.extract) != 0 {
 		t.Fatalf("149 entries, a duplicate and an archived-only tool: worked=%t err=%v extracts=%d", worked, err, len(fake.extract))
 	}
 	// The final tool arrived after the answer, but belongs to that completed turn.
-	agentRequest(t, s, "/ingest", trace(149), 202)
+	agentRequest(t, s, "/ingest", trace(149, "apply_patch"), 202)
 	process()
 	// A restart before dispatch must preserve the automatic deadline for all
 	// members. Otherwise recovery silently turns the batch into a manual flush.

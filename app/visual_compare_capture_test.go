@@ -129,6 +129,40 @@ func TestCaptureVisualCompareScreenshots(t *testing.T) {
 		ttPr := ui.NewTester(pr.View, 1200, 820)
 		save("project", ttPr, dark)
 
+		// 2a. Project Forgotten Box (populated + restore dialog + empty state)
+		fg := projectUIFixture()
+		fg.SetAppearancePreferenceForTest(dark)
+		fg.Config.ProjectControl = &ProjectControlConfig{URL: "http://127.0.0.1:18777"}
+		fg.page = "知识"
+		fg.kind = "遗忘盒子"
+		fgPane := fg.state()
+		fgPane.Loaded = true
+		fgPane.Items = []Item{
+			{
+				ID: "mem-old-model", Dataset: "ds", Kind: "遗忘盒子",
+				Title:          "项目默认提炼模型使用 A（已由 B 替代）",
+				SourceDocument: "mem-new-model",
+				BodyLoaded:     true,
+				Body:           "早期约定在后台提炼时默认使用模型 A。\n\n后续团队切换为模型 B 并确认全量生效，因此本结论已自动收纳进遗忘盒子，停止参与普通快查与自动召回。",
+				ReadingState:   "ready",
+			},
+			{
+				ID: "mem-old-port", Dataset: "ds", Kind: "遗忘盒子",
+				Title:          "旧版网关监听固定端口 18080",
+				SourceDocument: "mem-new-port",
+				ReadingState:   "summary_only",
+			},
+		}
+		fgPane.Selected = &fgPane.Items[0]
+		ttFg := ui.NewTester(fg.View, 1200, 820)
+		save("project-forgotten", ttFg, dark)
+		fg.projectUI.RestoreTarget = &fgPane.Items[0]
+		save("project-forgotten-restore-dialog", ttFg, dark)
+		fg.projectUI.RestoreTarget = nil
+		fgPane.Items = nil
+		fgPane.Selected = nil
+		save("project-forgotten-empty", ttFg, dark)
+
 		// 2b. New Project dialog with discovered workspace candidates
 		pc := settingsFixture()
 		pc.SetAppearancePreferenceForTest(dark)
@@ -197,6 +231,28 @@ func TestCaptureVisualCompareScreenshots(t *testing.T) {
 		st.access.SettingsSection = "通用"
 		ttSt := ui.NewTester(st.View, 1200, 820)
 		save("settings-general", ttSt, dark)
+
+		// Show the recording policy in both settings surfaces.
+		const toolGraphOff = "关闭后，新的自动工具记录不再保存。已归档记录仍可查看。"
+		st.access.SettingsSection = "记忆提炼"
+		ttSt.SetDark(dark)
+		ttSt.Frame()
+		ttSt.Scroll(900, 650, 0, 2000)
+		save("settings-global-tool-graph", ttSt, dark)
+		if !ttSt.HasText(toolGraphOff) {
+			t.Fatal("global tool settings are missing the recording policy")
+		}
+
+		projectSettings, _ := projectQueueFixture()
+		projectSettings.SetAppearancePreferenceForTest(dark)
+		ttProject := ui.NewTester(projectSettings.View, 1200, 820)
+		ttProject.SetDark(dark)
+		ttProject.Frame()
+		ttProject.Scroll(900, 650, 0, 580)
+		save("settings-project-tool-graph", ttProject, dark)
+		if !ttProject.HasText(toolGraphOff) {
+			t.Fatal("project tool settings are missing the recording policy")
+		}
 
 		st.access.SettingsSection = "服务"
 		tokenDir, err := filepath.EvalSymlinks(t.TempDir())

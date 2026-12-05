@@ -49,11 +49,11 @@ func (c *toolGraphGuardCompleter) Complete(ctx context.Context, req native.Compl
 		if c.fail {
 			return res, errors.New("test completion failed")
 		}
-		_, ids, _ := strings.Cut(req.Messages[1].Content, "\nCLAIMED ENTRY IDS\n")
-		if !json.Valid([]byte(ids)) {
-			return res, errors.New("missing claimed entry IDs")
+		indices, err := mockSessionSourceIndices(req)
+		if err != nil {
+			return res, err
 		}
-		res.Content = fmt.Sprintf(`{"lessons":[{"title":"Storage","statement":"Use SQLite WAL for durable writes.","why_learned":"Verified in the session","lesson_type":"convention","state_key":"","source_entry_ids":%s,"source_phrases":[]}],"entities":[],"edges":[]}`, ids)
+		res.Content = fmt.Sprintf(`{"lessons":[{"title":"Storage","statement":"Use SQLite WAL for durable writes.","why_learned":"Verified in the session","lesson_type":"convention","state_key":"","source_indices":%s,"source_phrases":[]}],"entities":[],"edges":[]}`, indices)
 	case "ConflictReview":
 		res.Content = `{"reviewed_entity_ids":[],"supersessions":[]}`
 	case "GraphExtraction":
@@ -142,13 +142,18 @@ func (h toolGraphGuardHarness) setting(t *testing.T, project, value string) {
 
 func (h toolGraphGuardHarness) capture(t *testing.T, project, session, marker string, trace bool) string {
 	t.Helper()
+	return h.captureWithMode(t, project, session, marker, trace, "")
+}
+
+func (h toolGraphGuardHarness) captureWithMode(t *testing.T, project, session, marker string, trace bool, mode string) string {
+	t.Helper()
 	kind := "capture_qa"
 	content := fmt.Sprintf(`{"question":%q,"answer":"Use SQLite WAL for durable writes."}`, marker)
 	if trace {
 		kind = "capture_trace"
-		content = fmt.Sprintf(`{"origin_function":"Read","method_params":{"path":%q}}`, marker+".go")
+		content = fmt.Sprintf(`{"origin_function":"apply_patch","method_params":{"path":%q}}`, marker+".go")
 	}
-	out := h.agentRequest(t, "/ingest", fmt.Sprintf(`{"project_id":%q,"session_id":%q,"message_id":%q,"kind":%q,"content":%s}`, project, session, marker, kind, content))
+	out := h.agentRequest(t, "/ingest", fmt.Sprintf(`{"project_id":%q,"session_id":%q,"message_id":%q,"kind":%q,"mode":%q,"content":%s}`, project, session, marker, kind, mode, content))
 	key, _ := out["capture_key"].(string)
 	if key == "" {
 		t.Fatalf("missing capture key: %v", out)
@@ -236,6 +241,49 @@ func (h toolGraphGuardHarness) checkDistillation(t *testing.T, project, session,
 	h.model.requests = nil
 }
 
+func TestPreIngestTraceNativeSkipsNeverWriteRawEntries(t *testing.T) {
+	h := newToolGraphGuardHarness(t)
+	const project = "trace-admission-native"
+	h.project(t, project)
+	agent, err := h.store.GetAgent(t.Context(), toolGraphTestAgent)
+	require(t, err)
+	agent.Kind = agents.HostCodex
+	require(t, h.store.UpsertAgent(t.Context(), agent))
+	count := func() int {
+		t.Helper()
+		var rows int
+		require(t, h.raw.QueryRowContext(t.Context(), "SELECT count(*) FROM raw_entries").Scan(&rows))
+		return rows
+	}
+	for _, tc := range []struct{ setting, tool, status string }{
+		{"false", "apply_patch", "skipped_tool_policy"},
+		{"true", "view_image", "skipped_low_signal_trace"},
+	} {
+		h.setting(t, "", tc.setting)
+		before := count()
+		body := fmt.Sprintf(`{"project_id":%q,"session_id":%q,"kind":"capture_trace",
+			"content":{"origin_function":%q,"method_params":{"path":"safe.go"}}}`, project, tc.status, tc.tool)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/ingest", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+toolGraphTestToken)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.server.Handler().ServeHTTP(rec, req)
+		if want := fmt.Sprintf(`{"ok":true,"accepted":false,"status":%q}`, tc.status); rec.Code != 200 || rec.Body.String() != want {
+			t.Fatalf("skip = %d %s, want 200 %s", rec.Code, rec.Body, want)
+		}
+		worked, err := h.server.Inbox().ProcessOnce(t.Context())
+		require(t, err)
+		if after := count(); worked || after != before {
+			t.Fatalf("%s wrote to Native: work=%t, rows %d -> %d", tc.status, worked, before, after)
+		}
+	}
+	before := count()
+	h.capture(t, project, "accepted", "PATCH_AFTER_SKIP", true)
+	if after := count(); after != before+1 {
+		t.Fatalf("accepted trace row count %d -> %d", before, after)
+	}
+}
+
 func TestToolGraphGuardGlobalDisableAndRetry(t *testing.T) {
 	for _, retry := range []bool{false, true} {
 		t.Run(fmt.Sprintf("retry=%t", retry), func(t *testing.T) {
@@ -292,7 +340,7 @@ func TestToolGraphGuardProjectOverrides(t *testing.T) {
 	}
 	oldA := h.capture(t, a, "sa", "TRACE_A_BEFORE", true)
 	h.setting(t, a, "false")
-	newA := h.capture(t, a, "sa", "TRACE_A_AFTER", true)
+	newA := h.captureWithMode(t, a, "sa", "TRACE_A_AFTER", true, "manual")
 	h.capture(t, a, "sa", "QA_A_WAL", false)
 	h.queue(t, a, "sa")
 	h.process(t)

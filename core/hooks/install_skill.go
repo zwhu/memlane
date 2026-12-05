@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	MemlaneRecallSkillVersion = 1
+	MemlaneRecallSkillVersion = 3
 	MemlaneRecallSkillName    = "memlane-recall"
 	memlaneRecallSkillMarker  = "managed-by: memlane"
 )
@@ -141,7 +141,9 @@ func UninstallHostSkill(opts SkillInstallOptions) (SkillInstallResult, error) {
 }
 
 var officialSkillDigests = map[string]bool{
+	"d76393e11474f65294909eac9f01bcedd8e4fea08920d47611ec480780ae6902": true,
 	"618db4852583297343559125734ca759958f0670702866356aba34ad98c5fb1b": true,
+	"09ff06575c2e83b53d289bd5a5ea663a79fcc7c1883672cf8ca10f1c5abbdd2d": true,
 }
 
 func isOfficialSkillContent(existing []byte) bool {

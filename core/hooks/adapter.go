@@ -123,7 +123,11 @@ func Handle(ctx context.Context, host, event string, rawInput []byte, cfg Config
 		return []byte(neutral), nil
 	}
 	var in object
-	if json.Unmarshal(rawInput, &in) != nil || in == nil {
+	decoder := json.NewDecoder(bytes.NewReader(rawInput))
+	if event == PostToolUse || event == PostToolUseFailure || host == HostPi && event == "capture" {
+		decoder.UseNumber()
+	}
+	if !json.Valid(rawInput) || decoder.Decode(&in) != nil || in == nil {
 		return nil, ErrInput
 	}
 	if event == SessionStart && stringField(in, "source") != "compact" {
@@ -227,6 +231,13 @@ func Handle(ctx context.Context, host, event string, rawInput []byte, cfg Config
 				payload = nil
 			} else {
 				payload = normalized
+				if event == PostToolUse || event == PostToolUseFailure {
+					if call, ok := in["toolCall"].(object); ok && stringField(in, "tool_name", "origin_function") == "" {
+						if name, ok := call["name"].(string); ok {
+							payload["tool_name"] = name
+						}
+					}
+				}
 			}
 		} else if event == Stop {
 			normalized, ok, err := normalizeStopCapture(in, sessionID)
@@ -242,7 +253,7 @@ func Handle(ctx context.Context, host, event string, rawInput []byte, cfg Config
 		}
 		var ingestErr error
 		if payload != nil {
-			kind, id, content := captureWithOptions(payload, event, allowEmptyQuestion)
+			kind, id, content, observation := captureWithOptions(host, payload, event, allowEmptyQuestion)
 			if content != nil {
 				ingestScope := object{"workspace": workspace, "session_id": sessionID}
 				if projectID != "" {
@@ -250,6 +261,9 @@ func Handle(ctx context.Context, host, event string, rawInput []byte, cfg Config
 				}
 				ingestScope["kind"], ingestScope["message_id"], ingestScope["content"] = kind, id, content
 				ingestScope["host"] = host
+				if observation != nil {
+					ingestScope["trace_observation"] = observation
+				}
 				if host == HostCodex {
 					if event == Stop {
 						ingestScope["capture_provenance"] = codexCaptureProvenance(in)
@@ -307,10 +321,11 @@ func Handle(ctx context.Context, host, event string, rawInput []byte, cfg Config
 }
 
 func capture(in object, event string) (kind, id string, content object) {
-	return captureWithOptions(in, event, false)
+	kind, id, content, _ = captureWithOptions("", in, event, false)
+	return
 }
 
-func captureWithOptions(in object, event string, allowEmptyQuestion bool) (kind, id string, content object) {
+func captureWithOptions(host string, in object, event string, allowEmptyQuestion bool) (kind, id string, content object, observation *TraceObservation) {
 	fields := in
 	if entry, ok := in["entry"].(object); ok {
 		fields = maps.Clone(in)
@@ -321,8 +336,14 @@ func captureWithOptions(in object, event string, allowEmptyQuestion bool) (kind,
 	id = stringField(fields, "turn_id", "turnId", "event_id", "message_id")
 	if event == PostToolUse || event == PostToolUseFailure || event == "capture" && stringField(fields, "type") == "trace" {
 		name := stringField(fields, "tool_name", "origin_function")
-		if name == "" || strings.HasPrefix(name, "cognee_") || strings.HasPrefix(name, "memlane_") {
-			return "", "", nil
+		if name == "" || IsSelfCaptureTool(name) {
+			return "", "", nil, nil
+		}
+		for _, key := range []string{"tool_name", "origin_function"} {
+			if value, ok := fields[key].(string); ok && strings.TrimSpace(value) != "" {
+				name = value
+				break
+			}
 		}
 		callID := stringField(fields, "tool_use_id", "call_id")
 		if callID != "" {
@@ -337,10 +358,34 @@ func captureWithOptions(in object, event string, allowEmptyQuestion bool) (kind,
 		} else if _, ok := params.(object); !ok {
 			params = object{"input": params}
 		}
-		response, ok := fields["tool_response"]
-		if !ok {
-			response = fields["method_return_value"]
+		responseKey := "tool_response"
+		if _, ok := fields[responseKey]; !ok {
+			responseKey = "method_return_value"
 		}
+		if _, ok := fields[responseKey]; !ok && host == HostAntigravity {
+			responseKey = "result"
+		}
+		response := fields[responseKey]
+		responses := []any{response}
+		for _, key := range []string{"method_return_value", "result"} {
+			if key != responseKey && fields[key] != nil {
+				responses = append(responses, fields[key])
+			}
+		}
+		o := ObserveTrace(host, event, name, fields, responses...)
+		toolCall, _ := fields["toolCall"].(object)
+		o.Ambiguous = projectedTraceCommandAmbiguous(fields, toolCall["args"], params)
+		for _, alias := range []string{stringField(fields, "tool_name"), stringField(fields, "origin_function"),
+			stringField(fields, "tool"), stringField(toolCall, "name")} {
+			o.Ambiguous = o.Ambiguous || traceName(alias) != "" && traceName(alias) != traceName(name)
+		}
+		o.CallID = callID
+		hostTime := stringField(fields, "time", "timestamp", "event_at")
+		o.GeneratedTime = hostTime == ""
+		if hostTime != "" {
+			timestamp = hostTime
+		}
+		// Record the old status and error projection so old receipts can be proved.
 		errorMessage := stringField(fields, "error_message", "errorMessage")
 		failure := event == PostToolUseFailure || fields["is_error"] == true || stringField(fields, "status") == "error" || errorMessage != ""
 		if detail := fields["error"]; detail != nil && detail != false && detail != "" {
@@ -357,19 +402,26 @@ func captureWithOptions(in object, event string, allowEmptyQuestion bool) (kind,
 				}
 			}
 		}
-		status := "success"
-		if failure {
-			status = "error"
+		o.LegacyFailed, o.LegacyErrorMessage = failure, errorMessage
+		if host == HostAntigravity && len(responses) > 1 && IsShellTraceTool(name) {
+			primary := ObserveTrace(host, event, name, fields, responses[0])
+			primary.Ambiguous, primary.CallID, primary.GeneratedTime = o.Ambiguous, o.CallID, o.GeneratedTime
+			primary.LegacyFailed, primary.LegacyErrorMessage = o.LegacyFailed, o.LegacyErrorMessage
+			if primary.ExitCode == nil && len(primary.ExitEvidence) == 0 && !primary.Failed &&
+				(o.ExitCode != nil || o.Failed) {
+				o.PrimaryResult = &primary
+			}
 		}
+		status := TraceStatus(host, name, params, o, "success")
 		content = object{"origin_function": name, "method_params": params, "method_return_value": response, "status": status, "time": timestamp}
-		if errorMessage != "" {
-			content["error_message"] = errorMessage
+		if o.ErrorMessage != "" {
+			content["error_message"] = o.ErrorMessage
 		}
-		return "capture_trace", id, content
+		return "capture_trace", id, content, &o
 	}
 	question, answer := stringField(fields, "question", "prompt"), stringField(fields, "answer", "last_assistant_message")
 	if answer == "" || (!allowEmptyQuestion && question == "") {
-		return "", "", nil
+		return "", "", nil, nil
 	}
 	var ctxMap object
 	switch incoming := fields["context"].(type) {
@@ -399,7 +451,7 @@ func captureWithOptions(in object, event string, allowEmptyQuestion bool) (kind,
 	if len(ctxMap) > 0 {
 		content["context"] = ctxMap
 	}
-	return "capture_qa", id, content
+	return "capture_qa", id, content, nil
 }
 
 func recall(ctx context.Context, host, hookEventName string, scope object, cfg Config) ([]byte, error) {

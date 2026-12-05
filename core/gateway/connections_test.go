@@ -119,7 +119,7 @@ func TestDesktopConnectionLifecycle(t *testing.T) {
 			must(t, err)
 			key, err := hex.DecodeString(token)
 			must(t, err)
-			if len(key) != 32 || !strings.Contains(readConnectionFile(t, skill), "\nversion: 1\n") {
+			if len(key) != 32 || !strings.Contains(readConnectionFile(t, skill), fmt.Sprintf("\nversion: %d\n", hooks.MemlaneRecallSkillVersion)) {
 				t.Fatal("token or skill version missing")
 			}
 			if kind == agents.HostPi {

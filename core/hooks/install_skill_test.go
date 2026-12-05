@@ -2,6 +2,8 @@ package hooks
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -31,7 +33,18 @@ func TestInstallAndUninstallHostSkillProtectsUserEdits(t *testing.T) {
 	checkAction(InstallHostSkill, "unchanged")
 	v0, err := os.ReadFile("testdata/memlane-recall-v0.md")
 	syncMust(t, err)
-	v1 := skills.MemlaneRecallSkillMD
+	v1, err := os.ReadFile("testdata/memlane-recall-v1.md")
+	syncMust(t, err)
+	v2, err := os.ReadFile("testdata/memlane-recall-v2.md")
+	syncMust(t, err)
+	const v2SHA256 = "d76393e11474f65294909eac9f01bcedd8e4fea08920d47611ec480780ae6902"
+	if got := fmt.Sprintf("%x", sha256.Sum256(v2)); got != v2SHA256 {
+		t.Fatalf("frozen v2 skill digest = %s, want %s", got, v2SHA256)
+	}
+	current := skills.MemlaneRecallSkillMD
+	if _, version := parseSkillFrontmatter(current); version != 3 {
+		t.Fatalf("embedded skill version = %d, want 3", version)
+	}
 	assertContent := func(want []byte) {
 		t.Helper()
 		got, err := os.ReadFile(res.Path)
@@ -39,16 +52,21 @@ func TestInstallAndUninstallHostSkillProtectsUserEdits(t *testing.T) {
 			t.Fatalf("skill content changed: %v", err)
 		}
 	}
-	syncMust(t, os.WriteFile(res.Path, v0, 0o644))
-	updated := checkAction(InstallHostSkill, "updated")
-	if updated.PreviousVersion != 0 || updated.Version != MemlaneRecallSkillVersion {
-		t.Fatalf("unexpected upgrade: %+v", updated)
+	for version, original := range [][]byte{v0, v1, v2} {
+		syncMust(t, os.WriteFile(res.Path, original, 0o644))
+		updated := checkAction(InstallHostSkill, "updated")
+		if updated.PreviousVersion != version || updated.Version != MemlaneRecallSkillVersion {
+			t.Fatalf("unexpected upgrade: %+v", updated)
+		}
+		assertContent(current)
+		checkAction(InstallHostSkill, "unchanged")
 	}
-	assertContent(v1)
 	for name, content := range map[string][]byte{
-		"v0 with user notes": append(bytes.Clone(v0), []byte("\n## Local rules\n")...),
-		"v1 with user notes": append(bytes.Clone(v1), []byte("\n## Local rules\n")...),
-		"marker in body":     []byte("---\nname: memlane-recall\n---\nmanaged-by: memlane\n"),
+		"v0 with user notes":      append(bytes.Clone(v0), []byte("\n## Local rules\n")...),
+		"v1 with user notes":      append(bytes.Clone(v1), []byte("\n## Local rules\n")...),
+		"v2 with user notes":      append(bytes.Clone(v2), []byte("\n## Local rules\n")...),
+		"current with user notes": append(bytes.Clone(current), []byte("\n## Local rules\n")...),
+		"marker in body":          []byte("---\nname: memlane-recall\n---\nmanaged-by: memlane\n"),
 	} {
 		t.Run(name, func(t *testing.T) {
 			syncMust(t, os.WriteFile(res.Path, content, 0o644))
@@ -61,7 +79,7 @@ func TestInstallAndUninstallHostSkillProtectsUserEdits(t *testing.T) {
 			}
 		})
 	}
-	for _, original := range [][]byte{v0, v1} {
+	for _, original := range [][]byte{v0, v1, v2, current} {
 		syncMust(t, os.WriteFile(res.Path, original, 0o644))
 		checkAction(UninstallHostSkill, "removed")
 		if _, err := os.Stat(res.Path); !os.IsNotExist(err) {

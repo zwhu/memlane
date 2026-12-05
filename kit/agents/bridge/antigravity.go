@@ -44,7 +44,7 @@ func ExecuteAntigravity(ctx context.Context, opts ExecOptions, req *ParsedReques
 	if opts.BridgeKind != "antigravity" {
 		return "", fault("unsupported_generation_bridge", 400)
 	}
-	opts, err = prepareOptions(opts, req)
+	opts, reqClock, err := prepareExecution(ctx, opts, req, "antigravity")
 	if err != nil {
 		return "", err
 	}
@@ -72,7 +72,7 @@ func ExecuteAntigravity(ctx context.Context, opts ExecOptions, req *ParsedReques
 	}
 	args := []string{"--input-format", "stream-json", "--output-format", "stream-json", "--model", opts.Model, "--agent", opts.AgentName,
 		"--json-schema", schema, "--disable-slash-commands"}
-	t, err := startTransport(ctx, opts, w, "antigravity", args, w.environment(opts), MaxBodyBytes, 8*MaxBodyBytes)
+	t, err := startTransport(ctx, reqClock, true, opts, w, "antigravity", args, w.environment(opts), MaxBodyBytes, 8*MaxBodyBytes)
 	if err != nil {
 		return "", err
 	}
@@ -92,7 +92,7 @@ func ExecuteAntigravity(ctx context.Context, opts ExecOptions, req *ParsedReques
 			out = ""
 		}
 	}()
-	first, err := t.read(ctx)
+	first, err := t.read(ctx, reqClock)
 	if err != nil {
 		return "", err
 	}
@@ -100,53 +100,59 @@ func ExecuteAntigravity(ctx context.Context, opts ExecOptions, req *ParsedReques
 	if err != nil {
 		return "", err
 	}
-	if err = t.send(ctx, map[string]any{"event": "user", "message": map[string]any{"content": req.Prompt}}); err != nil {
+	if err = t.send(ctx, reqClock, map[string]any{"event": "user", "message": map[string]any{"content": req.Prompt}}, true); err != nil {
 		return "", err
 	}
 	for {
-		row, e := t.read(ctx)
+		row, e := t.read(ctx, reqClock)
 		if e != nil {
 			return "", e
 		}
 		event := text(row["event"])
 		switch event {
 		case "init":
-			return "", fault("antigravity_duplicate_initialization")
+			return "", NewBridgeError("antigravity_duplicate_initialization", 502, DispatchPhaseTerminal, nil)
 		case "step_update", "result":
 		default:
-			return "", fault("antigravity_transport_invalid")
+			return "", t.fault("antigravity_transport_invalid")
 		}
 		eventData := object(row[event])
 		if eventData == nil {
-			return "", fault("antigravity_transport_invalid")
+			return "", t.fault("antigravity_transport_invalid")
 		}
 		if text(eventData["conversation_id"]) == "" {
-			return "", fault("antigravity_conversation_unconfirmed")
+			return "", NewBridgeError("antigravity_conversation_unconfirmed", 502, DispatchPhaseTerminal, nil)
 		}
 		if eventData["conversation_id"] != id {
-			return "", fault("antigravity_conversation_changed")
+			return "", NewBridgeError("antigravity_conversation_changed", 502, DispatchPhaseTerminal, nil)
 		}
 		if event == "step_update" {
 			step := strings.ToUpper(text(eventData["step_type"]))
 			if truth(eventData["tool_name"]) || truth(eventData["tool_info"]) || truth(eventData["subagent_info"]) ||
 				strings.Contains(step, "TOOL") || strings.Contains(step, "SUBAGENT") {
-				return "", fault("antigravity_tool_rejected", 409)
+				return "", NewBridgeError("antigravity_tool_rejected", 409, DispatchPhaseTerminal, nil)
 			}
 			continue
 		}
 		out, err = agyResult(eventData, req)
+		if budgetErr := t.check(ctx, reqClock); budgetErr != nil {
+			return "", budgetErr
+		}
 		if err != nil {
-			return "", err
+			return "", withPhase(err, DispatchPhaseTerminal)
 		}
 		if e := t.process.Stdin.Close(); e != nil {
-			return "", fault("antigravity_process_failed")
+			return "", t.fault("antigravity_process_failed")
 		}
-		_, e = withIdle(ctx, t.process.Clock, func() (struct{}, error) { <-t.process.done; return struct{}{}, nil })
+		e = waitForDone(ctx, reqClock, t.process.done)
 		if e != nil {
 			return "", t.ioError(e)
 		}
 		if t.process.waitErr != nil {
-			return "", fault("antigravity_process_failed")
+			return "", t.fault("antigravity_process_failed")
+		}
+		if err := t.check(ctx, reqClock); err != nil {
+			return "", err
 		}
 		return out, nil
 	}
@@ -175,7 +181,8 @@ func outsideGitWorkspace(path string) bool {
 
 func agyInitialized(row map[string]any, opts ExecOptions, work string, transport map[string]any) (string, error) {
 	if row["event"] == "result" {
-		return "", agyFailure(object(row["result"]))
+		failure := agyFailure(object(row["result"]))
+		return "", NewBridgeError(failure.Code, failure.Status, DispatchPhasePreDispatch, nil)
 	}
 	init := object(row["init"])
 	if row["event"] != "init" || init == nil {
@@ -211,15 +218,15 @@ func agyFailure(result map[string]any) *BridgeError {
 	if result == nil {
 		return fault("antigravity_terminal_invalid")
 	}
+	if result["status"] == "CANCELED" || result["status"] == "INTERRUPTED" {
+		return NewBridgeError("antigravity_cancelled", 499, DispatchPhaseTerminal, ErrRemoteInterrupted)
+	}
 	reason := strings.ToLower(text(result["error"]))
 	if strings.Contains(reason, "not currently available in your location") {
 		return fault("antigravity_account_location_unavailable", 403)
 	}
 	if strings.Contains(reason, "authentication required") || strings.Contains(reason, "authentication failed") {
 		return fault("antigravity_authentication_required", 409)
-	}
-	if result["status"] == "CANCELED" || result["status"] == "INTERRUPTED" {
-		return fault("antigravity_cancelled", 499)
 	}
 	return fault("antigravity_model_failed")
 }
@@ -238,7 +245,7 @@ func agyResult(result map[string]any, req *ParsedRequest) (string, error) {
 	}
 	out, err := ValidateOutput(raw, req.OriginalSchema, req.TransportSchema, MaxBodyBytes)
 	if err != nil {
-		return "", fault("antigravity_schema_failed")
+		return "", outputSchemaFault("antigravity_schema_failed", err)
 	}
 	return out, nil
 }

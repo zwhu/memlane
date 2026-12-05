@@ -280,6 +280,18 @@ func (a *App) renderDetailRowList(c *ui.Context, s *pane, i Item, scrollKey stri
 	})
 }
 
+func traceStatusColor(trace Trace, tokens *kitui.Tokens) ui.Color {
+	status := strings.ToLower(trace.Status)
+	switch {
+	case status == "unknown":
+		return tokens.Text3
+	case strings.Contains(status, "err"), strings.Contains(status, "fail"), trace.Error != "":
+		return tokens.Danger
+	default:
+		return tokens.OK
+	}
+}
+
 func (a *App) renderDetailRow(c *ui.Context, s *pane, i Item, r detailRow, mdOpts *markdown.Options) {
 	switch r.kind {
 	case detailRowDocChunk:
@@ -382,10 +394,7 @@ func (a *App) renderDetailRow(c *ui.Context, s *pane, i Item, r detailRow, mdOpt
 		})
 	case detailRowTraceHeader:
 		t := r.trace
-		statusCol := tok.OK
-		if strings.Contains(strings.ToLower(t.Status), "err") || strings.Contains(strings.ToLower(t.Status), "fail") || t.Error != "" {
-			statusCol = tok.Danger
-		}
+		statusCol := traceStatusColor(t, &tok.Tokens)
 		padOut := sp2
 		bwBot := float32(1)
 		if r.expanded {

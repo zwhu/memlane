@@ -127,12 +127,20 @@ func TestCodexAndTraeProtocol(t *testing.T) {
 	} {
 		t.Run(test.kind+"/"+test.scenario, func(t *testing.T) {
 			opts, _ := cliOptions(t, test.kind, test.scenario)
-			if test.scenario == "retry-silence" || test.scenario == "compaction-timeout" {
-				opts.IdleTimeout = 300 * time.Millisecond
+			ctx := context.Background()
+			var elapsed fakeElapsed
+			timeoutScenario := test.scenario == "retry-silence" || test.scenario == "compaction-timeout"
+			if timeoutScenario {
+				ctx = WithExecutionClock(ctx, elapsed.clock(opts.IdleTimeout, DefaultTurnTimeout))
 			}
 			var traces []TraceEvent
-			opts.OnTrace = func(event TraceEvent) { traces = append(traces, event) }
-			value, err := executeCodexWithPool(context.Background(), opts, makeRequest(t, test.structured), defaultCodexPool)
+			opts.OnTrace = func(event TraceEvent) {
+				traces = append(traces, event)
+				if timeoutScenario {
+					elapsed.set(opts.IdleTimeout)
+				}
+			}
+			value, err := executeCodexWithPool(ctx, opts, makeRequest(t, test.structured), defaultCodexPool)
 			if test.code != "" {
 				requireBridgeError(t, err, test.code)
 			} else {
@@ -242,7 +250,7 @@ func TestCancellationReapsProcessGroup(t *testing.T) {
 				if kind == "traex" {
 					expected = "codex"
 				}
-				requireBridgeError(t, err, expected+"_cancelled")
+				requireBridgeContract(t, err, expected+"_cancelled", 499, DispatchPhaseIssued, context.Canceled)
 			case <-time.After(9 * time.Second):
 				t.Fatal("bridge did not return after cancellation")
 			}
@@ -371,6 +379,9 @@ func (h cliHarness) spawnGrandchild() {
 
 func (h cliHarness) codex() {
 	if h.args[0] == "features" {
+		if h.scenario == "features-gated" {
+			h.deadlineGate("features")
+		}
 		fmt.Println("shell_tool stable true")
 		fmt.Println("plugins stable false")
 		return
@@ -384,12 +395,18 @@ func (h cliHarness) codex() {
 	}
 	raw, err := os.ReadFile(config)
 	cliRequire(err == nil && strings.Contains(string(raw), `service_tier = "fast"`) && strings.Contains(string(raw), `model_reasoning_effort = "high"`))
-	if h.scenario == "unknown-feature" && strings.Contains(string(raw), "plugins = false") {
+	if (h.scenario == "unknown-feature" || h.scenario == "hard-feature-fallback") && strings.Contains(string(raw), "plugins = false") {
+		if h.scenario == "hard-feature-fallback" {
+			h.deadlineGate("first-spawn")
+		}
 		fmt.Fprintln(os.Stderr, `unknown field "features.plugins"`)
 		os.Exit(2)
 	}
 	init := h.read()
 	cliRequire(init["method"] == "initialize")
+	if h.scenario == "hard-feature-fallback" {
+		h.deadlineGate("second-spawn")
+	}
 	cliReply(init, map[string]any{})
 	cliRequire(h.read()["method"] == "initialized")
 	thread := h.read()
@@ -448,6 +465,43 @@ func (h cliHarness) codex() {
 		cliNotify("item/completed", map[string]any{"threadId": "thread", "turnId": "turn", "item": map[string]any{"id": "compact", "type": "contextCompaction"}})
 	}
 	switch h.scenario {
+	case "hard-progress":
+		h.deadlineGate("progress")
+		cliNotify("item/reasoning/textDelta", map[string]any{"threadId": "thread", "turnId": "turn", "delta": "thinking"})
+		h.deadlineGate("end")
+	case "five-retries":
+		for range 5 {
+			turnError("turn", true)
+		}
+	case "retry-chatter", "ignored-chatter", "duplicate-chatter", "foreign-telemetry":
+		for range 3 {
+			for range 32 {
+				switch h.scenario {
+				case "retry-chatter":
+					turnError("turn", true)
+				case "ignored-chatter":
+					cliNotify("thread/status/changed", map[string]any{"threadId": "thread", "status": "active"})
+				case "duplicate-chatter":
+					announce()
+				case "foreign-telemetry":
+					cliNotify("thread/tokenUsage/updated", map[string]any{"threadId": "other", "turnId": "other"})
+				}
+			}
+			cliNotify("thread/tokenUsage/updated", map[string]any{"threadId": "thread", "turnId": "turn"})
+		}
+		cliRequire(h.read()["method"] == "turn/interrupt")
+		return
+	case "fragmented-frame":
+		frame := encodeJSON(map[string]any{"method": "item/completed", "params": map[string]any{
+			"threadId": "thread", "turnId": "turn", "item": map[string]any{"type": "agentMessage", "text": encodeJSON(map[string]any{"text": strings.Repeat("x", 64<<10)})},
+		}})
+		for offset := 0; offset < len(frame); offset += 1024 {
+			_, err := fmt.Fprint(os.Stdout, frame[offset:min(offset+1024, len(frame))])
+			cliRequire(err == nil)
+		}
+		fmt.Fprintln(os.Stdout)
+		terminal("completed", nil)
+		return
 	case "cancel":
 		h.spawnGrandchild()
 	case "tool":
@@ -521,6 +575,10 @@ func (h cliHarness) pi() {
 	cliRequire(prompt["type"] == "prompt")
 	cliEmit(map[string]any{"type": "response", "command": "prompt", "id": prompt["id"], "success": true})
 	switch h.scenario {
+	case "hard-progress":
+		h.deadlineGate("progress")
+		cliEmit(map[string]any{"type": "message_update"})
+		h.deadlineGate("end")
 	case "cancel":
 		h.spawnGrandchild()
 	case "tool":
@@ -575,6 +633,13 @@ func (h cliHarness) agy() {
 	}
 	cliRequire(h.read()["event"] == "user")
 	switch h.scenario {
+	case "hard-progress":
+		h.deadlineGate("progress")
+		cliEmit(map[string]any{"event": "step_update", "step_update": map[string]any{"conversation_id": "conversation"}})
+		h.deadlineGate("end")
+	case "remote-interrupted":
+		cliEmit(map[string]any{"event": "result", "result": map[string]any{"conversation_id": "conversation", "status": "INTERRUPTED"}})
+		return
 	case "cancel":
 		h.spawnGrandchild()
 	case "tool":

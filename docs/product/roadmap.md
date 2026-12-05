@@ -6,13 +6,13 @@
 
 ## 业务数据库
 
-- [x] 日常库在 v23 收敛为四张物理表，当前 Domain Schema 为 **v27**。v26 增加四个调度诊断字段，v27 增加会话文件读取索引。 [收敛与验收记录](../engineering/database-consolidation-todo.md) · [当前 DDL](../engineering/database-four-table-design.sql)
+- [x] 日常库在 v23 收敛为四张物理表，当前 Domain Schema 为 **v29**。v26 增加四个调度诊断字段，v28 回填历史显式归档，v29 退役文件读取派生索引。 [收敛与验收记录](../engineering/database-consolidation-todo.md) · [当前 DDL](../engineering/database-four-table-design.sql)
 
 - [x] 原生新库默认 `~/.memlane/library-native`，开发与桌面按运行配置共用同一库。历史 `~/.memlane/library` 只读保护。 [迁移与回滚](../engineering/database-location-todo.md)
 
 ## 原生记忆引擎
 
-- [x] **Native Schema v6**。v4 退役静态代码图谱，v5 将核验过的来源短语纳入 FTS5，v6 退役向量检索和 `graph_vec`，保留词法检索、普通知识图谱与工具补图。 [v4](../../core/engine/native/migration_v4.go) · [v5](../../core/engine/native/migration_v5.go) · [v6](../../core/engine/native/migration_v6.go)
+- [x] **Native Schema v7**。v4 退役静态代码图谱，v5 将核验过的来源短语纳入 FTS5，v6 退役向量检索和 `graph_vec`，保留词法检索、普通知识图谱与工具补图。v7 增加会话提炼暂存。 [v4](../../core/engine/native/migration_v4.go) · [v5](../../core/engine/native/migration_v5.go) · [v6](../../core/engine/native/migration_v6.go) · [v7 暂存结构](../../core/engine/native/session_work.sql)
 
 ### 本期检索精简待办（2026-12-03）
 
@@ -23,12 +23,16 @@
 - [x] 移除向量生成、回填、持久化及运行配置，原生 v6 卸载历史派生向量数据。 [v6 迁移](../../core/engine/native/migration_v6.go)
 - [x] 退役静态代码图谱设置、任务、图谱入口及 `mode=code`。 [桌面图谱](../../app/graph/view.go) · [MCP 工具定义](../../core/gateway/mcp/tools.go)
 - [x] 迁移历史静态代码图谱派生数据与项目绑定，保留普通知识与会话。 [原生 v4 迁移回归](../../core/engine/native/migration_v4_test.go)
-- [x] 为已获准归档的成功文件读取维护双向路径索引，按会话查文件或按路径查会话，使用归档 ID 回读。 [索引](../../core/domain/file_read_index.go) · [MCP 回归](../../core/gateway/mcp/archive_tools_test.go)
+- [x] 退役 `query_file_reads` 与文件读取派生索引，保留原始 Trace 和 `read_archive`。自动 Trace 入库前检查工具设置、自动处理权限及信号强度。 [迁移](../../core/domain/migration_v29.go) · [MCP 回归](../../core/gateway/mcp/archive_tools_test.go)
 - [x] 受管 `memlane-recall` Skill 指导 Agent 改词、追查组件依赖及通过 `read_archive` 核对原话。 [Skill](../../engine/skills/memlane-recall/SKILL.md)
+
+### 写入时去重
+
+- [ ] 同一次提炼拆成多个窗口时，后续窗口在原有模型调用中参考前面窗口已经提炼出的相关结论，发现相同事实就跳过。只有旧记忆的正文被截断且可能整条被取代时，才按旧记忆 ID 取回全文和来源，把本轮这类候选合批复核。验收覆盖跨窗口重复，以及旧正文尾部含有仍然有效的限定条件两种情况。[当前分窗与相似记忆输入](../../core/engine/native/extract.go#L622)
 
 ### 自动遗忘与遗忘盒子
 
-- [ ] 后台空闲整理时，按原始证据识别被新结论完整取代的项目记忆并自动标记；覆盖不同 `state_key` 的替代、分支实验与仅部分内容过期三种情况。
+- [ ] 后台空闲整理的扩展暂缓，待评估模型调用成本。产品规则已定：同一项目和适用范围内，原始证据证明新结论已完整取代旧结论时可自动标记。验收覆盖跨键替代、分支实验和仅部分内容过期三种情况。
 - [ ] 用同一条已遗忘记忆贯通验证：普通 Hook 与 MCP 快查排除旧结论，桌面遗忘盒子可读旧正文，归档慢查仍能按权限读到原始依据。[产品设计](product.md#遗忘盒子)
 
 ## P1 · 近期缺陷与体验

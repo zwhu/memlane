@@ -122,6 +122,10 @@ func (e *Engine) Search(ctx context.Context, req engine.SearchRequest) (engine.S
 		return out, err
 	}
 	defer end()
+	if e.unified {
+		return e.v30Search(ctx, req)
+	}
+
 	mode := req.Mode
 	if mode == "" {
 		mode = engine.SearchModeHybrid

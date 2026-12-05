@@ -20,6 +20,7 @@ import (
 )
 
 type Engine struct {
+	unified                bool
 	completer              Completer
 	httpCompleter          HTTPCompleter
 	modelMu                sync.Mutex
@@ -95,6 +96,31 @@ func objectJSON(text string) (map[string]any, error) {
 	}
 	return result, err
 }
+
+func parseTracePayload(payload string) (map[string]any, error) {
+	if strings.HasPrefix(payload, `"`) {
+		var nested string
+		if err := json.Unmarshal([]byte(payload), &nested); err != nil {
+			return nil, err
+		}
+		payload = nested
+	}
+	dec := json.NewDecoder(strings.NewReader(payload))
+	dec.UseNumber()
+	var result map[string]any
+	if err := dec.Decode(&result); err != nil {
+		return nil, err
+	}
+	var extra json.RawMessage
+	if dec.Decode(&extra) != io.EOF {
+		return nil, fmt.Errorf("invalid Trace payload: trailing JSON")
+	}
+	if result == nil {
+		result = map[string]any{}
+	}
+	return result, nil
+}
+
 func field(meta map[string]any, key string) string {
 	value, _ := meta[key].(string)
 	return value
@@ -118,6 +144,9 @@ func pageLimit(limit, defaultLimit int) int {
 	return limit
 }
 func Open(ctx context.Context, cfg Config) (*Engine, error) {
+	if cfg.UnifiedHandles != nil {
+		return OpenWithHandles(ctx, cfg, cfg.UnifiedHandles)
+	}
 	path := cfg.DBPath
 	if path == "" {
 		if cfg.StorePath == "" {
@@ -139,6 +168,7 @@ func Open(ctx context.Context, cfg Config) (*Engine, error) {
 	e := &Engine{store: store, chunks: NewChunkRepo(), location: cfg.Location, path: filepath.Dir(path)}
 	e.completer = cfg.Completer
 	e.httpCompleter = NewHTTPCompleter()
+	e.httpCompleter.BridgeResponseHeaderTimeout = cfg.BridgeResponseHeaderTimeout
 	e.model.Mode, e.model.OutputLanguage = "setup_ready", cfg.OutputLanguage
 	e.drainTimeout = cfg.ModelDrainTimeout
 	if e.drainTimeout <= 0 {
@@ -196,6 +226,20 @@ func (e *Engine) Health(ctx context.Context) (engine.HealthStatus, error) {
 		return status, err
 	}
 	defer end()
+	if e.unified {
+		status.Version = "30"
+		status.Capabilities = engine.Capabilities{HybridRecall: true, ModelHandoff: true, FileSync: true, ToolGraph: true, SearchModes: []string{"chunks", "hybrid", "graph"}}
+		err = e.store.VerifyExtensions(ctx)
+		status.OK = err == nil
+		e.modelMu.Lock()
+		status.ModelDigest = e.model.ModelDigest
+		e.modelMu.Unlock()
+		if status.ModelDigest != "" {
+			status.Mode = engine.HealthModeReady
+		}
+		return status, err
+	}
+
 	if err := e.store.VerifyExtensions(ctx); err != nil {
 		return status, err
 	}
@@ -260,7 +304,8 @@ func (e *Engine) Ingest(ctx context.Context, req engine.IngestRequest) (engine.I
 	}
 	meta := req.SourceMeta.ExternalMetadata
 	session := req.SourceMeta.SessionID
-	var kind, body, payload, title string
+	agent := field(meta, "agent_id")
+	var kind, body, payload, title, originalTrace string
 	switch req.Kind {
 	case engine.IngestKindDocument:
 		switch content := req.Content.(type) {
@@ -297,9 +342,17 @@ func (e *Engine) Ingest(ctx context.Context, req engine.IngestRequest) (engine.I
 		if err != nil {
 			return out, err
 		}
-		raw, err := parsePayload(payload)
+		parse := parsePayload
+		if kind == "trace" {
+			parse = parseTracePayload
+			originalTrace = payload
+		}
+		raw, err := parse(payload)
 		if err != nil {
 			return out, err
+		}
+		if agent == "" {
+			agent = field(raw, "agent_id")
 		}
 		if len(req.SourceMeta.NodeSet) > 0 {
 			raw["node_set"] = req.SourceMeta.NodeSet
@@ -325,8 +378,18 @@ func (e *Engine) Ingest(ctx context.Context, req engine.IngestRequest) (engine.I
 	if err != nil {
 		return out, err
 	}
+
+	if e.unified {
+		return e.v30Ingest(ctx, req, kind, body, payload, title, session, agent, out.ContentHash)
+	}
 	key := req.IdempotencyKey
-	id := uuid.NewString()
+	var id string
+	if kind == "trace" {
+		// Version 7 distinguishes these exact writes from legacy version 4 IDs.
+		id = uuid.Must(uuid.NewV7()).String()
+	} else {
+		id = uuid.NewString()
+	}
 	if key == "" && req.Kind != engine.IngestKindDocument {
 		key = id
 	}
@@ -351,7 +414,14 @@ func (e *Engine) Ingest(ctx context.Context, req engine.IngestRequest) (engine.I
 			err := tx.QueryRowContext(ctx, query, ds, kind, key).Scan(&previous, &hash)
 			if err == nil {
 				if hash != out.ContentHash {
-					return engine.ErrConflict
+					matched, err := matchLegacyTraceReplay(ctx, tx, req, previous, session, agent, originalTrace, hash)
+					if err != nil {
+						return err
+					}
+					if !matched {
+						return engine.ErrConflict
+					}
+					out.ContentHash = hash
 				}
 				id = previous
 				out.Deduplicated = true
@@ -369,13 +439,6 @@ func (e *Engine) Ingest(ctx context.Context, req engine.IngestRequest) (engine.I
 				return err
 			}
 		} else {
-			agent := field(meta, "agent_id")
-			if agent == "" {
-				agent, err = agentFromPayload(payload)
-				if err != nil {
-					return err
-				}
-			}
 			_, err := tx.ExecContext(ctx, `INSERT INTO raw_entries(id,dataset_id,session_id,user_id,agent_id,kind,idempotency_key,content_hash,payload_json,context_date,created_at)
     VALUES(?,?,?,?,?,?,?,?,?,?,?)`, id, ds, session, req.Scope.UserID, agent, kind, key, out.ContentHash, payload, req.SourceMeta.ContextDate, stamp)
 			if err != nil {
@@ -410,6 +473,48 @@ func (e *Engine) Ingest(ctx context.Context, req engine.IngestRequest) (engine.I
 	out.OK = true
 	return out, nil
 }
+
+func matchLegacyTraceReplay(ctx context.Context, tx *sql.Tx, req engine.IngestRequest, id, session, agent, original, storedHash string) (bool, error) {
+	proof, ok := ctx.(interface {
+		LegacyTraceReplay(engine.IngestRequest, string) (string, bool)
+	})
+	if !ok || req.Kind != engine.IngestKindCaptureTrace || len(req.SourceMeta.NodeSet) == 0 || req.IdempotencyKey == "" {
+		return false, nil
+	}
+	createdAt, ok := proof.LegacyTraceReplay(req, session)
+	if !ok {
+		return false, nil
+	}
+	previous, err := uuid.Parse(id)
+	if err != nil || previous.Version() != 4 {
+		return false, nil
+	}
+	legacy, err := parsePayload(original)
+	if err != nil {
+		return false, nil
+	}
+	legacy["node_set"] = req.SourceMeta.NodeSet
+	reencoded, err := marshalJSON(legacy)
+	if err != nil || contentHash(reencoded) != storedHash {
+		return false, nil
+	}
+	// The worker has matched the exact persisted request. The historical
+	// writer may have rounded numbers, so compare its actual stored bytes.
+	var writtenAt string
+	err = tx.QueryRowContext(ctx, `SELECT created_at FROM raw_entries WHERE id=? AND dataset_id=? AND kind='trace'
+		AND idempotency_key=? AND session_id=? AND user_id=? AND agent_id=? AND payload_json=? AND content_hash=?`,
+		id, req.Scope.DatasetID, req.IdempotencyKey, session, req.Scope.UserID, agent, reencoded, storedHash).Scan(&writtenAt)
+	if isMissing(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	accepted, acceptedErr := time.Parse(time.RFC3339Nano, createdAt)
+	written, writtenErr := time.Parse(time.RFC3339Nano, writtenAt)
+	return acceptedErr == nil && writtenErr == nil && !written.Before(accepted), nil
+}
+
 func dateSource(day string) string {
 	if day != "" {
 		return "session_date"
@@ -463,6 +568,12 @@ func (e *Engine) GetItem(ctx context.Context, scope engine.Scope, id string) (en
 		return engine.Item{}, err
 	}
 	defer end()
+	if e.unified {
+		var item engine.Item
+		err = e.store.WithReadTx(ctx, func(tx *sql.Tx) error { item, err = v30GetItem(ctx, tx, scope, id); return err })
+		return item, err
+	}
+
 	var item engine.Item
 	err = e.store.WithReadTx(ctx, func(tx *sql.Tx) error {
 		if err := requireDataset(ctx, tx, scope.DatasetID); err != nil {
@@ -523,6 +634,10 @@ func (e *Engine) ListItems(ctx context.Context, req engine.ListRequest) (engine.
 		return out, err
 	}
 	defer end()
+	if e.unified {
+		return e.v30List(ctx, req)
+	}
+
 	limit := min(pageLimit(req.Limit, 20), 1000)
 	var cursor itemCursor
 	if req.Cursor != "" {
@@ -561,6 +676,10 @@ func (e *Engine) DeleteItem(ctx context.Context, scope engine.Scope, id string) 
 		return err
 	}
 	defer end()
+	if e.unified {
+		return e.v30Delete(ctx, scope, id)
+	}
+
 	return e.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
 		ds := scope.DatasetID
 		if err := requireDataset(ctx, tx, ds); err != nil {

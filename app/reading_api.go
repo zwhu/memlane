@@ -48,7 +48,7 @@ func (c ProjectControlClient) knowledgePage(ctx context.Context, opts api.Knowle
 				})
 		}
 		return v2ProjectKnowledgeResponse{
-			ProjectID: page.ProjectID, DatasetID: page.DatasetID, CatalogVersion: page.CatalogVersion,
+			ProjectID: page.ProjectID, DatasetID: page.DatasetID, CatalogVersion: page.CatalogVersion, LatestChange: page.LatestChange,
 			TotalFiltered:  page.TotalFiltered,
 			CategoryCounts: page.CategoryCounts, Items: catalogRowsFromAPI(page.Items),
 			NextCursor: page.NextCursor, HasMore: page.HasMore, PrevCursor: page.PrevCursor, HasPrev: page.HasPrev,

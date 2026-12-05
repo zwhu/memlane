@@ -4,6 +4,8 @@ import (
 	"context"
 	"net/url"
 	"strconv"
+
+	"github.com/zwhu/memlane/app/api"
 )
 
 type v2KnowledgePageOpts struct {
@@ -14,6 +16,7 @@ type v2KnowledgePageOpts struct {
 }
 
 type v2ProjectKnowledgeResponse struct {
+	LatestChange api.KnowledgeChange `json:"latest_change"`
 	ProjectID      string            `json:"project_id"`
 	DatasetID      string            `json:"dataset_id"`
 	Generation     int64             `json:"generation"`

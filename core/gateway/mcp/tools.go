@@ -40,13 +40,20 @@ func (s *Server) memoryTools() []tool {
 	remember := schema(map[string]any{
 		"project_id": text, "project_path": text, "content": text, "session_id": text, "message_id": text,
 		"idempotency_key": text, "context_date": text, "metadata": map[string]string{"type": "object"},
-		"kind":         map[string]any{"type": "string", "enum": []string{"document", "capture_qa", "capture_trace"}, "default": "document"},
+		"scope": text, "title": text, "statement": text, "why_learned": text, "lesson_type": text, "state_key": text,
+		"source_message_ids": map[string]any{"type": "array", "items": text, "minItems": 1, "maxItems": 100,
+			"description": "Source entry_id values from read_archive in this session."},
+		"search_terms": map[string]any{"type": "array", "items": text},
+		"kind":         map[string]any{"type": "string", "enum": []string{"document", "capture_qa", "capture_trace", "memory"}, "default": "document"},
 		"auto_capture": map[string]any{"type": "boolean", "default": false},
-	}, "content")
+	})
 	remember["anyOf"] = []map[string][]string{{"required": {"project_id"}}, {"required": {"project_path"}}}
+	remember["if"] = map[string]any{"required": []string{"kind"}, "properties": map[string]any{"kind": map[string]any{"const": "memory"}}}
+	remember["then"] = map[string]any{"required": []string{"session_id", "title", "statement", "why_learned", "lesson_type", "source_message_ids"}}
+	remember["else"] = map[string]any{"required": []string{"content"}}
 	return []tool{
 		{toolDefinition{"remember", "Save content to an authorized project.", remember}, s.remember},
-		{toolDefinition{"recall", `Search authorized project and common distilled memories (fast query). Use when you need prior decisions, conventions, bug pitfalls, or component relationships beyond auto-recalled items. Always supply 1–4 queries (synonyms, bilingual terms, exact symbols/paths) when wording may vary. Use mode="graph" for component dependencies or impact analysis. Results include document_id, session_id, and source_entry_ids; call read_archive when you need exact original wording/context, or query_file_reads to check which files a session read (or which sessions read a file).`, schema(map[string]any{
+		{toolDefinition{"recall", `Search authorized project and common distilled memories (fast query). Use when you need prior decisions, conventions, bug pitfalls, or component relationships beyond auto-recalled items. Always supply 1–4 queries (synonyms, bilingual terms, exact symbols/paths) when wording may vary. Use mode="graph" for component dependencies or impact analysis. Results include document_id, session_id, and source_entry_ids; call read_archive when you need exact original wording/context.`, schema(map[string]any{
 			"project_id": text, "project_path": text, "query": text, "kind": text,
 			"queries": map[string]any{
 				"type":        "array",
@@ -62,7 +69,6 @@ func (s *Server) memoryTools() []tool {
 			"task_id": text,
 		}, "task_id")}, s.rememberStatus},
 		{s.readArchiveToolDef(), s.readArchive},
-		{s.queryFileReadsToolDef(), s.queryFileReads},
 	}
 }
 
@@ -89,10 +95,16 @@ func agentUserID(agent domain.Agent) string {
 }
 
 func (s *Server) selectedProject(ctx context.Context, sel projectSelector) (domain.Project, error) {
+	if s.cfg.Unified != nil {
+		return selectProject(ctx, s.cfg.Unified, sel)
+	}
 	return selectProject(ctx, s.cfg.Store, sel)
 }
 
-func selectProject(ctx context.Context, store *domain.Store, sel projectSelector) (domain.Project, error) {
+func selectProject(ctx context.Context, store interface {
+	GetProject(context.Context, string) (domain.Project, error)
+	MatchProjectByPath(context.Context, string) (domain.Project, error)
+}, sel projectSelector) (domain.Project, error) {
 	if sel.empty() {
 		return domain.Project{}, domain.ErrInvalidArgument
 	}
@@ -120,7 +132,12 @@ func (s *Server) writableProject(ctx context.Context, sel projectSelector, agent
 	if protected(project) {
 		return project, domain.ErrForbidden
 	}
-	acl, err := s.cfg.Store.EvaluateProjectACL(ctx, project.ID, agent.ID)
+	var acl domain.EffectiveACL
+	if s.cfg.Unified != nil {
+		acl, _, err = s.cfg.Unified.GatewayAccess(ctx, project.ID, project.DatasetID, agent.ID)
+	} else {
+		acl, err = s.cfg.Store.EvaluateProjectACL(ctx, project.ID, agent.ID)
+	}
 	if err != nil {
 		return project, err
 	}
@@ -135,6 +152,8 @@ func (s *Server) writableProject(ctx context.Context, sel projectSelector, agent
 
 type rememberArgs struct {
 	projectSelector
+	engine.SessionMemory
+	Scope          string            `json:"scope"`
 	Content        string            `json:"content"`
 	Kind           engine.IngestKind `json:"kind"`
 	AutoCapture    bool              `json:"auto_capture"`
@@ -199,18 +218,42 @@ func deterministicRememberKey(agentID, receiptUser, datasetID string, args remem
 
 func (s *Server) remember(ctx context.Context, agent domain.Agent, raw json.RawMessage) (any, error) {
 	var args rememberArgs
-	if json.Unmarshal(raw, &args) != nil || strings.TrimSpace(args.Content) == "" {
+	if json.Unmarshal(raw, &args) != nil {
 		return nil, domain.ErrInvalidArgument
 	}
 	if args.Kind == "" {
 		args.Kind = engine.IngestKindDocument
 	}
 	switch args.Kind {
+	case engine.IngestKindMemory:
+		if args.Scope == "common" || args.ProjectID == "common" || args.AutoCapture {
+			return nil, domain.ErrForbidden
+		}
+		if args.Scope != "" && args.Scope != "project" || strings.TrimSpace(args.SessionID) == "" ||
+			strings.TrimSpace(args.Title) == "" || strings.TrimSpace(args.Statement) == "" ||
+			strings.TrimSpace(args.WhyLearned) == "" || len(args.SourceMessageIDs) == 0 {
+			return nil, domain.ErrInvalidArgument
+		}
 	case engine.IngestKindDocument, engine.IngestKindCaptureQA, engine.IngestKindCaptureTrace:
+		if strings.TrimSpace(args.Content) == "" {
+			return nil, domain.ErrInvalidArgument
+		}
 	default:
 		return nil, domain.ErrInvalidArgument
 	}
-	project, err := s.writableProject(ctx, args.projectSelector, agent, args.AutoCapture)
+	var project domain.Project
+	var err error
+	if args.Kind == engine.IngestKindMemory {
+		if s.cfg.Unified == nil {
+			return nil, engine.ErrUnsupportedCapability
+		}
+		project, err = s.selectedProject(ctx, args.projectSelector)
+		if err == nil && protected(project) {
+			err = domain.ErrForbidden
+		}
+	} else {
+		project, err = s.writableProject(ctx, args.projectSelector, agent, args.AutoCapture)
+	}
 	if err != nil {
 		s.observeUnassociatedWorkspace(ctx, agent, args.projectSelector, err, "mcp_remember")
 		return nil, err
@@ -225,6 +268,9 @@ func (s *Server) remember(ctx context.Context, agent domain.Agent, raw json.RawM
 	if args.Kind != engine.IngestKindDocument && object(json.RawMessage(args.Content)) && json.Valid([]byte(args.Content)) {
 		rawContent = json.RawMessage(args.Content)
 	}
+	if args.Kind == engine.IngestKindMemory {
+		canonicalForKey, content = args.SessionMemory, args.SessionMemory
+	}
 	key := deterministicRememberKey(agent.ID, receiptUser, project.DatasetID, args, canonicalForKey)
 	svc := s.rememberService()
 	if svc == nil {
@@ -236,6 +282,7 @@ func (s *Server) remember(ctx context.Context, agent domain.Agent, raw json.RawM
 		UserID:         userID,
 		ReceiptUser:    receiptUser,
 		Kind:           args.Kind,
+		Automatic:      args.AutoCapture,
 		Content:        content,
 		RawContent:     rawContent,
 		SessionID:      args.SessionID,

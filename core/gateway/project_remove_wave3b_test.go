@@ -632,7 +632,7 @@ func claimCatalogTrace(t *testing.T, s *Server, store *domain.Store) domain.Capt
 	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, http.StatusOK)
 	reply := agentRequest(t, s, "/ingest", `{
 		"project_id":"p","session_id":"s-trace-fence","message_id":"m-trace","kind":"capture_trace",
-		"content":{"origin_function":"read_file"}
+		"content":{"origin_function":"apply_patch"}
 	}`, http.StatusAccepted)
 	item, err := store.ClaimNextInboxItem(context.Background())
 	must(t, err)
@@ -841,7 +841,7 @@ func TestCaptureTraceSessionsOnlyDoesNotRewriteCatalogDocs(t *testing.T) {
 
 	agentRequest(t, s, "/ingest", `{
 		"project_id":"p","session_id":"s-trace","message_id":"m-t1","kind":"capture_trace",
-		"content":{"origin_function":"read_file"}
+		"content":{"origin_function":"apply_patch"}
 	}`, http.StatusAccepted)
 	worked, err := s.Inbox().ProcessOnce(ctx)
 	must(t, err)
@@ -1029,10 +1029,11 @@ func TestR10304PendingCatalogPublishDrainsWithZeroLLMCallsAndShutdownCancel(t *t
 	}
 
 	srv, store, _, _ := setupMCPGateway(t, true, eng)
+	startMCPWorker(t, srv)
 	proj, _ := store.GetProject(ctx, "p")
 	agent, _ := store.GetAgent(ctx, "agent-a")
 
-	// 1. MCP fast-path Extract succeeds, SnapshotCatalog fails -> inbox=succeeded, catalog_publish_state=pending.
+	// 1. Worker Extract succeeds, SnapshotCatalog fails, and the catalog remains independently retryable.
 	res, err := srv.MCPRememberService().Remember(ctx, mcp.RememberRequest{
 		Agent: agent, Project: proj, UserID: agent.PrincipalID, ReceiptUser: agent.PrincipalID,
 		Kind: engine.IngestKindDocument, Content: "hello", IdempotencyKey: "r1-03-key",
@@ -1048,12 +1049,19 @@ func TestR10304PendingCatalogPublishDrainsWithZeroLLMCallsAndShutdownCancel(t *t
 	}
 	pubBefore, err := store.GetCatalogPublishState(ctx, "ds")
 	must(t, err)
-	if pubBefore.Status != "pending" {
-		t.Fatalf("catalog_publish_state = %+v, want pending", pubBefore)
+	if pubBefore.Status != "failed" {
+		t.Fatalf("catalog_publish_state = %+v, want failed", pubBefore)
 	}
 
 	// 2. Background ProcessOnce drains pending catalog publish with ZERO additional Extract calls!
+	must(t, srv.Inbox().Stop(ctx))
 	failSnapshot.Store(false)
+	retried, err := srv.Inbox().RetryFailed(ctx, "p")
+	must(t, err)
+	if len(retried) != 1 || retried[0] != "catalog:ds" || extractCalls.Load() != 1 {
+		t.Fatalf("catalog retry = %v, extract calls = %d", retried, extractCalls.Load())
+	}
+	must(t, store.MarkCatalogPublishPending(ctx, "ds", "p"))
 	worked, err := srv.Inbox().ProcessOnce(ctx)
 	must(t, err)
 	if !worked {

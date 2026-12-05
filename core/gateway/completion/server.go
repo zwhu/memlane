@@ -22,7 +22,7 @@ type Config struct {
 	Token                       string
 	MaxConcurrency, MaxInflight int
 	MaxBodyBytes                int64
-	IdleTimeout                 time.Duration
+	IdleTimeout, TurnTimeout    time.Duration
 	Gate                        ActiveProfileGate
 	Executor                    func(context.Context, bridge.ExecOptions, *bridge.ParsedRequest) (string, error)
 	BridgeOptionsCustomizer     func(*bridge.ExecOptions)
@@ -53,7 +53,7 @@ func NewServer(cfg Config) (*Server, error) {
 		var err error
 		exec, err = NewExecutor(ExecutorConfig{
 			MaxConcurrency: cfg.MaxConcurrency, MaxInflight: cfg.MaxInflight,
-			MaxBodyBytes: cfg.MaxBodyBytes, IdleTimeout: cfg.IdleTimeout,
+			MaxBodyBytes: cfg.MaxBodyBytes, IdleTimeout: cfg.IdleTimeout, TurnTimeout: cfg.TurnTimeout,
 			Gate: cfg.Gate, Executor: cfg.Executor,
 			BridgeOptionsCustomizer: cfg.BridgeOptionsCustomizer, OnTrace: cfg.OnTrace,
 		})
@@ -121,6 +121,9 @@ func (s *Server) complete(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		status, code = failureStatusAndCode(err)
 	}
+	if err != nil {
+		writeFailureHeaders(w, err)
+	}
 	receipt := writeReceipt(w, res.RequestID, code)
 	if err != nil {
 		if receipt == "" {
@@ -160,7 +163,21 @@ func writeError(w http.ResponseWriter, code string, status int) {
 	writeJSON(w, status, map[string]any{"error": map[string]string{"code": code, "message": code, "type": "completion_error"}})
 }
 
+func writeFailureHeaders(w http.ResponseWriter, err error) {
+	var fault *bridge.BridgeError
+	if !errors.As(err, &fault) || fault == nil {
+		return
+	}
+	if bridge.ValidOutputSchemaLocation(fault.SchemaLocation) {
+		w.Header().Set("X-Memlane-Output-Schema-Location", fault.SchemaLocation)
+	}
+	if bridge.ValidDispatchPhase(string(fault.Phase)) {
+		w.Header().Set("X-Memlane-Bridge-Phase", string(fault.Phase))
+	}
+}
+
 func writeFailure(w http.ResponseWriter, err error) {
+	writeFailureHeaders(w, err)
 	status, code := failureStatusAndCode(err)
 	writeError(w, code, status)
 }

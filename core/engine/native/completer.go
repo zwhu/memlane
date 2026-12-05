@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,15 +23,19 @@ import (
 	"github.com/zwhu/memlane/core/engine"
 )
 
-// HTTPCompleter implements the OpenAI-compatible completion wire protocol.
+// HTTPCompleter sends OpenAI-compatible and Anthropic Messages requests.
 type HTTPCompleter struct {
-	Client          *http.Client
-	IdleReadTimeout time.Duration
+	Client                      *http.Client
+	IdleReadTimeout             time.Duration
+	BridgeResponseHeaderTimeout time.Duration
 }
 
 var _ Completer = HTTPCompleter{}
 
-const defaultCompletionIdleReadTimeout = 90 * time.Second
+const (
+	defaultCompletionIdleReadTimeout   = 90 * time.Second
+	defaultBridgeResponseHeaderTimeout = 6 * time.Minute
+)
 
 type completionBody struct {
 	io.Reader
@@ -84,6 +89,49 @@ var defaultCompletionClient = func() *http.Client {
 	transport.IdleConnTimeout = 90 * time.Second
 	return &http.Client{Transport: transport}
 }()
+
+var defaultBridgeCompletionClient = func() *http.Client {
+	transport := defaultCompletionClient.Transport.(*http.Transport).Clone()
+	transport.ResponseHeaderTimeout = defaultBridgeResponseHeaderTimeout
+	return &http.Client{Transport: transport}
+}()
+
+func (h HTTPCompleter) completionClient(bridge bool) http.Client {
+	client := h.Client
+	if client == nil {
+		client = defaultCompletionClient
+	}
+	if !bridge {
+		return *client
+	}
+	if client == defaultCompletionClient {
+		client = defaultBridgeCompletionClient
+	}
+	copy := *client
+	if transport, ok := client.Transport.(*http.Transport); ok && h.BridgeResponseHeaderTimeout > 0 {
+		clone := transport.Clone()
+		clone.ResponseHeaderTimeout = h.BridgeResponseHeaderTimeout
+		copy.Transport = clone
+	}
+	return copy
+}
+
+var bridgeRequestIDPattern = regexp.MustCompile(`^[a-f0-9]{32}$`)
+
+func isAllowedBridgeHTTPCode(code string) bool {
+	if engine.IsBridgeExtractionFailure(code) || isDefiniteSessionOutputCode(code) {
+		return true
+	}
+	switch code {
+	case "bridge_busy", "bridge_inactive", "codex_model_unavailable", "codex_process_unavailable",
+		"antigravity_process_unavailable", "pi_process_unavailable", "generation_not_configured", "generation_handoff_in_progress",
+		"bridge_execution_failed", "codex_model_failed", "pi_model_failed", "antigravity_model_failed", "traex_model_failed", "traex_timeout",
+		"codex_cancelled", "pi_cancelled", "antigravity_cancelled", "codex_cli_unavailable", "pi_cli_unavailable",
+		"antigravity_cli_unavailable", "traex_cli_unavailable":
+		return true
+	}
+	return false
+}
 
 type completionChoice struct {
 	FinishReason string `json:"finish_reason"`
@@ -170,11 +218,15 @@ func (h HTTPCompleter) complete(ctx context.Context, req CompletionRequest) (Com
 	if err != nil || model == "" {
 		return out, choice, ErrCompleterUnavailable
 	}
-	if field(cfg, "mode") == "agent_bridge" && (!loopbackHost(u.Hostname()) || key == "") {
+	bridge := field(cfg, "mode") == "agent_bridge"
+	if bridge && (!loopbackHost(u.Hostname()) || key == "") {
 		return out, choice, ErrCompleterUnavailable
 	}
 	u.Path = strings.TrimRight(u.Path, "/")
 	u.RawPath = ""
+	if !bridge && anthropicEndpoint(field(cfg, "provider"), u.Path) {
+		return h.completeAnthropic(ctx, req, u, model, key)
+	}
 	if (field(cfg, "provider") == "ollama" || field(cfg, "mode") == "ollama") && u.Path == "" {
 		u.Path = "/v1"
 	}
@@ -189,8 +241,13 @@ func (h HTTPCompleter) complete(ctx context.Context, req CompletionRequest) (Com
 	if req.MaxTokens != nil {
 		payload["max_tokens"] = *req.MaxTokens
 	}
+	sessionSchema := req.SchemaName == "CodingDistillAndGraph" || req.SchemaName == "CodingDistillOnly" || bytes.Equal(req.JSONSchema, sessionGraphSchema)
 	if len(req.JSONSchema) > 0 {
-		payload["response_format"] = map[string]any{"type": "json_schema", "json_schema": map[string]any{"name": req.SchemaName, "strict": true, "schema": req.JSONSchema}}
+		schema := req.JSONSchema
+		if !bridge && sessionSchema {
+			schema = strictSessionSchema(schema)
+		}
+		payload["response_format"] = map[string]any{"type": "json_schema", "json_schema": map[string]any{"name": req.SchemaName, "strict": true, "schema": schema}}
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -206,10 +263,7 @@ func (h HTTPCompleter) complete(ctx context.Context, req CompletionRequest) (Com
 	if key != "" {
 		call.Header.Set("Authorization", "Bearer "+key)
 	}
-	client := *defaultCompletionClient
-	if h.Client != nil {
-		client = *h.Client
-	}
+	client := h.completionClient(bridge)
 	// A redirect must not change the destination proved by the Ollama nonce or
 	// forward credentials to a different provider.
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
@@ -228,20 +282,50 @@ func (h HTTPCompleter) complete(ctx context.Context, req CompletionRequest) (Com
 	})}
 	defer body.Close()
 	if res.StatusCode != http.StatusOK {
-		if res.StatusCode == http.StatusBadGateway && len(req.JSONSchema) > 0 && field(cfg, "mode") == "agent_bridge" {
+		var providerCode string
+		if bridge || len(req.JSONSchema) > 0 {
+			var rejected struct {
+				Error struct{ Code, Param string }
+			}
 			data, readErr := readBodyWithIdleTimeout(ctx, body, 16384, h.IdleReadTimeout)
 			if readErr != nil {
 				return out, choice, readErr
 			}
-			var rejected struct {
-				Error struct{ Code string }
-			}
-			if json.Unmarshal(data, &rejected) == nil && rejected.Error.Code == "codex_model_unavailable" {
-				return out, choice, &engine.EngineError{StatusCode: res.StatusCode, Code: rejected.Error.Code}
+			if json.Unmarshal(data, &rejected) == nil {
+				code := rejected.Error.Code
+				providerCode = code
+				if bridge {
+					if len(req.JSONSchema) > 0 && isDefiniteSessionOutputCode(code) {
+						path := res.Header.Get("X-Memlane-Output-Schema-Location")
+						return out, choice, bridgeOutputError(code, path)
+					}
+					switch code {
+					case "codex_schema_unsupported", "codex_response_format_unsupported", "pi_provider_schema_unsupported":
+						return out, choice, &schemaError{"completion_schema_unsupported"}
+					}
+					if isAllowedBridgeHTTPCode(code) {
+						var message string
+						id := res.Header.Get("X-Memlane-Bridge-Request-Id")
+						if engine.IsBridgeExtractionFailure(code) && bridgeRequestIDPattern.MatchString(id) {
+							message = "bridge_request_id=" + id
+						}
+						return out, choice, &engine.EngineError{StatusCode: res.StatusCode, Code: code, Message: message}
+					}
+				}
+				if len(req.JSONSchema) > 0 && (res.StatusCode == 400 || res.StatusCode == 422) {
+					switch code {
+					case "invalid_json_schema", "json_schema_unsupported", "response_format_unsupported":
+						return out, choice, &schemaError{"completion_schema_unsupported"}
+					case "unsupported_value", "unsupported_parameter":
+						if rejected.Error.Param == "response_format" {
+							return out, choice, &schemaError{"completion_schema_unsupported"}
+						}
+					}
+				}
 			}
 		}
-		if len(req.JSONSchema) > 0 && (res.StatusCode == 400 || res.StatusCode == 422) {
-			return out, choice, &schemaError{"completion_schema_unsupported"}
+		if code, _ := engine.ExtractionCompletionClass(providerCode, res.StatusCode); sessionSchema && code != "" {
+			return out, choice, &engine.EngineError{StatusCode: res.StatusCode, Code: code}
 		}
 		return out, choice, fmt.Errorf("completion HTTP status %d", res.StatusCode)
 	}
@@ -340,6 +424,11 @@ func (h HTTPCompleter) Probe(ctx context.Context, req engine.ProbeRequest) (engi
 		out.ErrorCode = "invalid_generation_config"
 		return out, nil
 	}
+	if endpointURL, err := completionURL(endpoint); err == nil && req.GenerationMode != "agent_bridge" &&
+		anthropicEndpoint(provider, endpointURL.Path) && (call.MaxTokens == nil || *call.MaxTokens < 0) {
+		out.ErrorCode = "invalid_generation_config"
+		return out, nil
+	}
 	if provider == "ollama" && !localOllama(envModel, endpoint) {
 		out.ErrorCode = "ollama_native_schema_unconfirmed"
 		return out, nil
@@ -430,4 +519,13 @@ func validProbeQuality(raw, language string) bool {
 		return !hasHan(summary) && strings.Contains(summary, "port") && strings.Contains(summary, "catalog")
 	}
 	return true
+}
+
+func knownTransientCompletion(err error) bool {
+	var remote *engine.EngineError
+	if !errors.As(err, &remote) {
+		return false
+	}
+	_, transient := engine.ExtractionCompletionClass(remote.Code, remote.StatusCode)
+	return transient
 }

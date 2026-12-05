@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -70,14 +71,8 @@ func TestGatewayWireParityOverviewRawQARecallHits(t *testing.T) {
 	for _, doc := range []string{docID, "rawqa:literal"} {
 		check(store.UpsertCatalogDoc(ctx, domain.CatalogDoc{DatasetID: dataset, DocID: doc, Kind: "knowledge", IsKnowledge: true}))
 	}
-	_, err = store.DB().ExecContext(ctx, `INSERT INTO conversation
-		(id,dataset_id,entry_id,session_id,message_id,user_id,agent_id,kind,archive_state,event_at,payload_json)
-		VALUES('archive-row',?,'entry','session','message','user','archive-agent','capture_qa','available','2026-12-03T01:00:00Z','{"content":{"question":"private prompt","answer":"target answer"}}'),
-		('duplicate',?,'duplicate','session','message','user','archive-agent','capture_qa','available','2026-12-03T01:00:00Z','{"content":{"question":"duplicate prompt","answer":"duplicate answer"}}'),
-		('other-agent',?,'other','session','message','user','other-agent','capture_qa','available','2026-12-03T01:00:00Z','{"content":{"question":"other prompt","answer":"other answer"}}')`, dataset, dataset, dataset)
+	archiveID, err := domain.SeedArchivedMessagesForTest(ctx, store, dataset)
 	check(err)
-	var archiveID string
-	check(store.DB().QueryRowContext(ctx, "SELECT CAST(message_row_id AS TEXT) FROM conversation WHERE id='archive-row'").Scan(&archiveID))
 	_, err = store.RecordRecallEvent(ctx, domain.RecallEventInput{
 		AgentID: "search-agent", EventID: "mixed", Channel: "explicit",
 		Hits: []domain.RecallHit{{DatasetID: compact, DocumentID: compactDoc}, {DatasetID: compact, DocumentID: "rawqa:entry"}},
@@ -1066,12 +1061,7 @@ func TestGatewayWireParityInboxTimeoutAndRetryRecovery(t *testing.T) {
 	if stillUnknown.Inbox.ExtractionUnconfirmed != 1 || eng.extractCalls.Load() != 1 {
 		t.Fatalf("timeout changed the unconfirmed extraction or sent another request: %+v", stillUnknown.Inbox)
 	}
-	_, err = store.DB().ExecContext(ctx, `INSERT INTO conversation
-		(id,kind,project_id,dataset_id,session_id,message_id,created_at,updated_at,entry_id,receipt_updated_at,extract_result_unknown,
-		 extract_batch_id,extract_attempt_id,extract_target,extract_work_phase_at)
-		VALUES('next-unknown','capture_trace',?,'memlane-ds','another-session','next-message',?,?,'next-entry','',1,
-		       'next-batch','next-attempt','session','9999-01-01')`, projectID, domain.NowUTCMicro(), domain.NowUTCMicro())
-	check(err)
+	check(domain.SeedUnconfirmedAttemptForTest(ctx, store, projectID))
 	retryResp, err := apiClient.ReconcileProjectExtractions(ctx, projectID)
 	check(err)
 	if retryResp.RetriedCount != 1 || !retryResp.Partial {
@@ -1897,24 +1887,7 @@ func TestGatewayWireParityRuntimeMonitorQueueWork(t *testing.T) {
 	if err := store.UpsertProject(ctx, domain.Project{ID: "p2", Name: "Second Project", DatasetID: "ds2"}); err != nil {
 		t.Fatal(err)
 	}
-	_, err = store.DB().ExecContext(ctx, `WITH RECURSIVE members(i) AS (
-		SELECT 1 UNION ALL SELECT i+1 FROM members WHERE i<464
-	), work(project_id,dataset_id,session_id,status,capture_phase,extract_target,extract_work_phase,extract_batch_id,extract_result_unknown) AS (
-	SELECT 'p','ds','session','succeeded','saved','session',
-		CASE i%4 WHEN 0 THEN 'claimed' WHEN 1 THEN 'dispatched' WHEN 2 THEN 'engine_waiting' ELSE 'engine_started' END,
-		'batch',0 FROM members
-	UNION ALL SELECT 'p','ds','session','succeeded','saved','session','engine_started','batch',1
-	UNION ALL SELECT 'p','ds','session','succeeded','saved','session','claimed','',0
-	UNION ALL SELECT 'p','ds','session','succeeded','saved','session','debouncing','waiting',0
-	UNION ALL SELECT 'p','ds','session','pending','saved','message','queued','',0
-	UNION ALL SELECT 'p','ds','session','processing','saved','message','engine_started','immediate',0
-	UNION ALL SELECT 'p','ds','session','pending','pending','','awaiting_capture','',0
-	UNION ALL SELECT 'p','ds','session','processing','claimed','','awaiting_capture','',0
-	UNION ALL SELECT 'p2','ds2','session','succeeded','saved','session','engine_waiting','second-project-batch',0
-	UNION ALL SELECT 'removed','ds','session','succeeded','saved','session','engine_started','removed-batch',0
-	)
-	INSERT INTO conversation (id,project_id,dataset_id,session_id,status,capture_phase,extract_target,extract_work_phase,extract_batch_id,extract_result_unknown)
-	SELECT 'record-' || row_number() OVER (), work.* FROM work`)
+	err = domain.SeedQueueWorkMatrixForTest(ctx, store)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2813,13 +2786,7 @@ func TestGatewayWireParityRawRecordsShowsCodexTypeBeforeOpeningSession(t *testin
 	check(names.Close())
 	wantLabel := map[string]string{"summary": "Codex 摘要", "ordinary": ""}
 	kindBySession := map[string]string{"title": "codex_title", "summary": "codex_summary", "ordinary": ""}
-	for id, kind := range kindBySession {
-		_, err := store.DB().ExecContext(ctx, `INSERT INTO conversation(id,capture_key,project_id,dataset_id,agent_id,user_id,session_id,message_id,
-			kind,created_at,updated_at,event_at,archive_title,archive_state,archive_auxiliary_kind)
-			VALUES(?,?,'project','dataset','agent','user',?,?,'capture_qa',?,?,?,?,'available',?)`,
-			id, id, id, id, domain.NowUTCMicro(), domain.NowUTCMicro(), domain.NowUTCMicro(), "Original "+id, kind)
-		check(err)
-	}
+	check(domain.SeedCodexAuxiliarySessionsForTest(ctx, store, kindBySession))
 	const token = "wire-parity-auxiliary-management-token"
 	tokenFile := filepath.Join(dir, "management.token")
 	check(os.WriteFile(tokenFile, []byte(token), 0o600))
@@ -3906,4 +3873,222 @@ func TestGatewayWireParityCompactRestoreAndFollowupRecall(t *testing.T) {
 	if got := summaries["evt-1mem-2qa"]; !strings.Contains(got, "1 条记忆 · 2 条原始问答") {
 		t.Fatalf("evt-1mem-2qa summary = %q, want containing '1 条记忆 · 2 条原始问答'", got)
 	}
+}
+
+type forgottenWireEngine struct {
+	wireEngine
+	synced atomic.Int32
+}
+
+func (e *forgottenWireEngine) SyncForgottenIndex(_ context.Context, _ *sql.Tx, _ string, _ string, _ []string) error {
+	e.synced.Add(1)
+	return nil
+}
+
+func TestGatewayWireParityEventsSSEClient(t *testing.T) {
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	store, err := domain.OpenUnifiedStore(filepath.Join(t.TempDir(), "memlane.sqlite3"))
+	check(err)
+	t.Cleanup(func() { check(store.Close()) })
+
+	const token = "wire-parity-sse-management-token-32"
+	server, err := gateway.NewServer(gateway.Config{
+		Unified:         store,
+		Engine:          &forgottenWireEngine{},
+		ManagementToken: token,
+	})
+	check(err)
+	ts := httptest.NewServer(server.Handler())
+	t.Cleanup(func() {
+		check(server.Shutdown(context.Background()))
+		ts.Close()
+	})
+
+	streamCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	connectedCh := make(chan api.EventConnected, 4)
+	eventCh := make(chan api.GatewayEvent, 8)
+	resyncCh := make(chan api.EventResync, 4)
+
+	sseClient, err := api.NewEventStreamClient(api.EventStreamConfig{
+		BaseURL:         ts.URL,
+		ManagementToken: token,
+		InitialBackoff:  10 * time.Millisecond,
+		OnConnected: func(c api.EventConnected) {
+			connectedCh <- c
+		},
+		OnEvent: func(ev api.GatewayEvent) {
+			eventCh <- ev
+		},
+		OnResync: func(r api.EventResync) {
+			resyncCh <- r
+		},
+	})
+	check(err)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sseClient.Run(streamCtx)
+	}()
+
+	var epoch string
+	select {
+	case conn := <-connectedCh:
+		epoch = conn.DaemonEpoch
+		if epoch == "" {
+			t.Fatal("empty daemon_epoch from real gateway /v1/events")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for connected frame from real gateway")
+	}
+
+	server.PublishEvent("memory_updated", "proj-sse", "ds-sse")
+	select {
+	case ev := <-eventCh:
+		if ev.Kind != "memory_updated" || ev.ProjectID != "proj-sse" || ev.DatasetID != "ds-sse" || ev.DaemonEpoch != epoch || ev.Seq == 0 {
+			t.Fatalf("unexpected real gateway SSE event: %+v", ev)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for real gateway SSE event")
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("SSE client did not exit cleanly on cancel")
+	}
+
+	// Verify reconnect with stale daemon_epoch triggers real gateway resync_required.
+	resyncCtx, resyncCancel := context.WithCancel(ctx)
+	defer resyncCancel()
+	req, err := http.NewRequestWithContext(resyncCtx, http.MethodGet, ts.URL+"/v1/events", nil)
+	check(err)
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Last-Event-ID", "stale-previous-daemon-epoch:1")
+	resp, err := http.DefaultClient.Do(req)
+	check(err)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("resync check status = %d, want 200", resp.StatusCode)
+	}
+	buf := make([]byte, 2048)
+	n, _ := resp.Body.Read(buf)
+	if !strings.Contains(string(buf[:n]), "event: resync_required") || !strings.Contains(string(buf[:n]), "daemon_epoch_changed") {
+		t.Fatalf("expected resync_required on stale epoch, got %q", string(buf[:n]))
+	}
+}
+
+func TestGatewayWireParityForgottenBox(t *testing.T) {
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir := t.TempDir()
+	store, err := domain.OpenUnifiedStore(filepath.Join(dir, "memlane.sqlite3"))
+	check(err)
+	t.Cleanup(func() { check(store.Close()) })
+
+	check(store.UpsertProject(ctx, domain.Project{ID: "proj-fg", Name: "ForgottenProj", DatasetID: "ds-fg"}, 0))
+	check(store.WriteTx(ctx, func(tx *sql.Tx) error {
+		_, execErr := tx.ExecContext(ctx, `INSERT INTO memories(id,dataset_id,kind,lifecycle_state,superseded_by_id,lesson_type,state_key,title,content,content_hash,recall_total,created_at,updated_at)
+ VALUES('mem-new','ds-fg','memory','active',NULL,'state','default-model','默认模型改为 B','现在使用 B','hash-b',2,'2026-12-05T00:00:00Z','2026-12-05T00:00:00Z'),
+ ('mem-old','ds-fg','memory','superseded','mem-new','state','default-model','旧默认模型 A','原先使用 A','hash-a',1,'2026-12-04T00:00:00Z','2026-12-04T00:00:00Z')`)
+		return execErr
+	}))
+
+	const token = "wire-parity-forgotten-mgmt-token-32"
+	tokenFile := filepath.Join(dir, "management.token")
+	check(os.WriteFile(tokenFile, []byte(token), 0o600))
+
+	eng := &forgottenWireEngine{}
+	server, err := gateway.NewServer(gateway.Config{
+		Unified:         store,
+		Engine:          eng,
+		ManagementToken: token,
+	})
+	check(err)
+	ts := httptest.NewServer(server.Handler())
+	t.Cleanup(func() {
+		check(server.Shutdown(context.Background()))
+		ts.Close()
+	})
+
+	// Subscribe SSE to assert restore broadcasts forgotten_updated and memory_updated.
+	streamCtx, cancelStream := context.WithCancel(ctx)
+	defer cancelStream()
+	connectedCh := make(chan struct{}, 1)
+	sseKinds := make(chan string, 8)
+	sseClient, err := api.NewEventStreamClient(api.EventStreamConfig{
+		BaseURL:         ts.URL,
+		ManagementToken: token,
+		OnConnected: func(api.EventConnected) {
+			select {
+			case connectedCh <- struct{}{}:
+			default:
+			}
+		},
+		OnEvent: func(ev api.GatewayEvent) {
+			sseKinds <- ev.Kind
+		},
+	})
+	check(err)
+	sseDone := make(chan struct{})
+	go func() {
+		defer close(sseDone)
+		sseClient.Run(streamCtx)
+	}()
+	select {
+	case <-connectedCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("SSE client did not connect before forgotten restore")
+	}
+
+	client, err := api.NewClient(api.Config{BaseURL: ts.URL, ManagementToken: token})
+	check(err)
+
+	// 1. ListForgottenMemories aligns wire fields with core/gateway/unified_forgotten.go.
+	page, err := client.ListForgottenMemories(ctx, "proj-fg", api.ForgottenMemoriesOptions{Limit: 10})
+	check(err)
+	if len(page.Items) != 1 || page.Items[0].ID != "mem-old" || page.Items[0].Title != "旧默认模型 A" || page.Items[0].SupersededBy != "mem-new" {
+		t.Fatalf("unexpected forgotten page from real gateway: %+v", page)
+	}
+
+	// 2. RestoreForgottenMemory restores mem-old, moves mem-new into forgotten box, syncs index, and broadcasts SSE events.
+	res, err := client.RestoreForgottenMemory(ctx, "proj-fg", "mem-old")
+	check(err)
+	if !res.OK || res.MemoryID != "mem-old" || eng.synced.Load() != 1 {
+		t.Fatalf("unexpected restore result: %+v synced=%d", res, eng.synced.Load())
+	}
+
+	after, err := client.ListForgottenMemories(ctx, "proj-fg", api.ForgottenMemoriesOptions{Limit: 10})
+	check(err)
+	if len(after.Items) != 1 || after.Items[0].ID != "mem-new" || after.Items[0].SupersededBy != "mem-old" {
+		t.Fatalf("unexpected forgotten list after restore: %+v", after)
+	}
+
+	gotKinds := map[string]bool{}
+	deadline := time.After(3 * time.Second)
+	for !(gotKinds["forgotten_updated"] && gotKinds["memory_updated"]) {
+		select {
+		case k := <-sseKinds:
+			gotKinds[k] = true
+		case <-deadline:
+			t.Fatalf("missing SSE broadcast after restore, got=%v", gotKinds)
+		}
+	}
+
+	cancelStream()
+	<-sseDone
 }

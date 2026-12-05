@@ -320,7 +320,7 @@ func TestNativeOpenRejectsUnsupportedSchemaInLiveWAL(t *testing.T) {
 	must(t, err)
 	must(t, store.Close())
 	db := openMigrationTestDB(t, path)
-	_, err = db.ExecContext(ctx, "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA user_version=7")
+	_, err = db.ExecContext(ctx, "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA user_version="+fmt.Sprint(NativeSchemaVersion+1))
 	must(t, err)
 	wal, err := os.Stat(path + "-wal")
 	must(t, err)
@@ -360,9 +360,9 @@ func TestNativeOpenRejectsFutureWALCreatedAfterSidecarCheck(t *testing.T) {
 
 	store, err = openStore(ctx, path, 1, func() {
 		concurrent := openMigrationTestDB(t, path)
-		_, err := concurrent.ExecContext(ctx, "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA user_version=7")
+		_, err := concurrent.ExecContext(ctx, "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA user_version="+fmt.Sprint(NativeSchemaVersion+1))
 		must(t, err)
-		assertMigrationValue(t, concurrent, "PRAGMA user_version", 7)
+		assertMigrationValue(t, concurrent, "PRAGMA user_version", NativeSchemaVersion+1)
 		wal, err := os.Stat(path + "-wal")
 		must(t, err)
 		if wal.Size() == 0 {
@@ -389,7 +389,7 @@ func assertNativeV3Schema(t *testing.T, s Store) {
 	t.Helper()
 	reader := s.Reader()
 	assertMigrationValue(t, reader, "PRAGMA user_version", NativeSchemaVersion)
-	assertMigrationValue(t, reader, nativeBusinessTableCountSQL, 14)
+	assertMigrationValue(t, reader, nativeBusinessTableCountSQL, 15)
 	assertMigrationValue(t, reader, "SELECT count(*) FROM pragma_table_list WHERE name='graph_fts' AND type='virtual'", 1)
 	assertMigrationValue(t, reader, `SELECT count(*) FROM sqlite_schema WHERE name IN
  ('dataset_embedding_state','chunk_embeddings','idx_chunk_emb_ds','conflict_watermarks','model_runtime_state')`, 0)

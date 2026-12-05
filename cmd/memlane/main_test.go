@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -221,7 +222,7 @@ func TestDevSyncHooksDryRunApplyAndIdempotent(t *testing.T) {
 	skill, err := os.ReadFile(applied.Skill.Path)
 	require(t, err)
 	if applied.Skill.Action != "created" || applied.Skill.Version != hooks.MemlaneRecallSkillVersion ||
-		!strings.Contains(string(skill), "\nversion: 1\n") {
+		!strings.Contains(string(skill), fmt.Sprintf("\nversion: %d\n", hooks.MemlaneRecallSkillVersion)) {
 		t.Fatalf("skill not installed: %+v", applied.Skill)
 	}
 	bindingPath, err := hooks.ResolveBindingFilePath(home, os.Getenv)

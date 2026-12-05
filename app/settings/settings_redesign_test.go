@@ -585,8 +585,8 @@ func TestToolGraphGlobalProjectSettingsAndCostConfirmation(t *testing.T) {
 	a := projectUIFixture()
 	a.access.Loaded = true
 	p := AccessProject{ID: "p", Name: "项目", ToolGraph: ToolGraphSettings{Source: "global"}}
-	const projectDisabled = "当前关闭 · 工具记录仅本地归档，未提炼记录不再送入会话提炼；开启会消耗较多 LLM Token、成本较高。"
-	const projectEnabled = "当前开启 · 提炼工具记忆会消耗较多 LLM Token、成本较高；关闭后仅本地归档，未提炼记录不再送入提炼。"
+	const projectDisabled = "关闭后，新的自动工具记录不再保存。已归档记录仍可查看。"
+	const projectEnabled = "开启后，仅保存可参与提炼的工具记录。提炼会消耗较多 LLM Token。"
 	tt := ui.NewTester(func(c *ui.Context) {
 		ui.Column(c).Fill().Padding(24).Gap(20).Children(func() { a.globalToolGraphSettings(c); a.projectToolGraphSettings(c, p) })
 	}, 1200, 820)
@@ -595,10 +595,10 @@ func TestToolGraphGlobalProjectSettingsAndCostConfirmation(t *testing.T) {
 			t.Fatal("missing setting", text)
 		}
 	}
-	const enabled = "当前开启，新收到的工具记录会参与会话提炼（消耗较多 LLM Token、成本较高）。项目可单独设置。"
-	const disabled = "当前关闭，工具记录仅本地归档，未提炼的工具记录不会再送入会话提炼。项目可单独设置。"
+	const enabled = "开启后，仅保存可参与提炼的工具记录。提炼会消耗较多 LLM Token。项目可单独设置。"
+	const disabled = "关闭后，新的自动工具记录不再保存。已归档记录仍可查看。"
 	if !tt.HasText(disabled) {
-		t.Fatal("global policy does not explain archive-only tools")
+		t.Fatal("global policy does not explain automatic tool recording when disabled")
 	}
 	a.access.Directory.ToolGraph.GlobalEnabled = true
 	p.ToolGraph.Effective = true

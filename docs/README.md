@@ -17,7 +17,7 @@
 | --- | --- |
 | [overview.md](architecture/overview.md) | 现行系统分层、Go 单二进制与内嵌原生引擎的源码映射、五条核心数据流与架构全景图 |
 | [boundaries.md](architecture/boundaries.md) | 现行生效架构边界契约（Go 单二进制收口、内嵌原生引擎与全仓零 `.py`、方案 C `memlane hook` 与三级冲突策略、6 原语 `MemoryEngine`、`kit/*` 跨 App 复用边界与机械门禁） |
-| [mcp.md](architecture/mcp.md) | Hook 快查、MCP 六项工具、原文回读、文件路径追查与权限边界 |
+| [mcp.md](architecture/mcp.md) | Hook 快查、MCP 五项工具、原文回读与权限边界 |
 | [development.md](architecture/development.md) | 日常开发入口 `cmd/memlane dev`、统一门禁（`devtool.sh check` / `lint` / `diff-guard`）、运行配置与凭据隔离、多 Agent/Provider 调试及国内镜像源手工终端兜底 |
 | [agent-effective-model-contract-20261118.md](architecture/agent-effective-model-contract-20261118.md) | 多 Agent 有效模型读取、Bridge 与 Provider 互斥激活及调用契约 |
 | [Agent 会话采集规则设计](architecture/agent-capture-policy.md) | Codex 标题与摘要在原始会话中的标识、归档和提炼策略，以及其他宿主的接入规则。 |
@@ -60,7 +60,7 @@
 | [工具补图阻塞采集](engineering/tool-graph-capture-timeout-20261130.md) | 会话锁冲突的引入与漏检原因、日常实例并发验收、7 条超时问答恢复结果，以及取消状态提前完成的待办 |
 | [个人库位置与迁移](engineering/database-location-todo.md) | 历史迁移与回滚、原生默认库及旧库保护 |
 | [四表收敛记录](engineering/database-consolidation-todo.md) | v23 收敛分批记录与验收 |
-| [四表 DDL](engineering/database-four-table-design.sql) | Domain v27 表、索引、视图及触发器 |
+| [四表 DDL](engineering/database-four-table-design.sql) | Domain v29 表、索引、视图及触发器 |
 | [agent-workflow-efficiency-retrospective-20261125.md](engineering/agent-workflow-efficiency-retrospective-20261125.md) | `v0.1.0-beta.3` 多 Agent 研发、双审与 UTM 验收耗时复盘及提速改进方案 |
 | [beta-install-issues.md](engineering/beta-install-issues.md) | Beta 安装问题、根因、修复与 UTM 复验边界 |
 | [defect-postmortems.md](engineering/defect-postmortems.md) | 近期关键缺陷复盘汇总（登录启动窗、画像文档误入项目队列、Codex 重试通知） |

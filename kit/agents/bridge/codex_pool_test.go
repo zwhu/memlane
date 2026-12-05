@@ -74,7 +74,7 @@ func poolCLIOptions(t *testing.T, kind, mode string) (opts ExecOptions, logPath,
 		AuthHome:          authHome,
 		Defaults:          defaults,
 		Model:             "model-1",
-		IdleTimeout:       3 * time.Second,
+		IdleTimeout:       DefaultIdleTimeout,
 		RequestID:         "req-1",
 		WorkspaceRoot:     workRoot,
 		ClientName:        "pool_client",
@@ -272,6 +272,9 @@ func TestCodexPoolCLIHelper(t *testing.T) {
 		HTTPSProxy:  os.Getenv("HTTPS_PROXY"),
 		ServiceTier: cfgTier,
 	})
+	if mode == "hard-stale-recovery" && !pathGone(readyPath+".stale") {
+		(cliHarness{ready: readyPath}).deadlineGate("fresh-init")
+	}
 	cliReply(initReq, map[string]any{})
 
 	inited, ok := readMsg()
@@ -290,7 +293,10 @@ func TestCodexPoolCLIHelper(t *testing.T) {
 			os.Exit(99)
 		}
 		turnIndex++
-		if mode == "die-on-second-thread-start" && turnIndex == 2 {
+		if (mode == "die-on-second-thread-start" || mode == "hard-stale-recovery") && turnIndex == 2 {
+			if mode == "hard-stale-recovery" {
+				(cliHarness{ready: readyPath}).deadlineGate("stale")
+			}
 			appendEvent(poolHelperEvent{Event: "die_before_turn", TurnIndex: turnIndex, Workspace: workspaceRoot})
 			os.Exit(0)
 		}

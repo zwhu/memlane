@@ -1,0 +1,209 @@
+package gateway
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"testing"
+	"time"
+
+	"github.com/zwhu/memlane/core/engine"
+)
+
+const nativeValidationRetryAction = "请点击「一键重试」，或展开技术详情查看具体出错位置。"
+const bridgeValidationRetryAction = "请检查提炼配置后重试，技术详情包含桥接请求 ID。"
+const validationReceiptSuffix = ": bridge_request_id=0123abcd1234abcd0123abcd1234abcd"
+
+var providerValidationLocations = []struct {
+	code, location string
+}{
+	{"codex_schema_failed", "lessons[0].title"},
+	{"pi_schema_failed", "edges[0]"},
+	{"antigravity_schema_failed", "lessons[1].statement"},
+	{"antigravity_structured_output_missing", "lessons[0]"},
+}
+
+func TestDescribeInboxFailureNativeOutputValidation(t *testing.T) {
+	const sourceSummary = "模型输出的来源引用未通过校验"
+	const schemaSummary = "模型返回的提炼内容未通过格式校验"
+	type validationCase struct {
+		raw, wantCode, wantSummary string
+	}
+	cases := []validationCase{
+		{"group 1 lessons[1].source_phrases[2].entry_id source 1 lesson_source_invalid (1 pending, 0 reused, 2 model calls): lesson_source_invalid", "lesson_source_invalid", sourceSummary},
+		{"group 5 lessons[0].source_phrases[1].phrase source 24 matched source 32 source_phrase_wrong_entry (1 pending, 0 reused, 2 model calls): source_phrase_wrong_entry", "source_phrase_wrong_entry", sourceSummary},
+		{"group 2 lessons[0].source_phrases[0].entry_id source 401 lesson_source_invalid (1 pending, 0 reused, 2 model calls): lesson_source_invalid", "lesson_source_invalid", sourceSummary},
+		{"group 3 lessons[0].source_phrases[1].phrase source 429 matched source 503 source_phrase_wrong_entry (1 pending, 0 reused, 2 model calls): source_phrase_wrong_entry", "source_phrase_wrong_entry", sourceSummary},
+		{"group 4 lessons[0].source_phrases[0].entry_id source 403 lesson_source_invalid (1 pending, 0 reused, 2 model calls): lesson_source_invalid", "lesson_source_invalid", sourceSummary},
+		{"group 2 edges[0] graph_endpoint_invalid (1 pending, 0 reused, 1 model calls): graph_endpoint_invalid", "graph_endpoint_invalid", schemaSummary},
+		{"extract inbox: graph_edge_invalid", "graph_edge_invalid", schemaSummary},
+		{"graph_entity_invalid", "graph_entity_invalid", schemaSummary},
+		{"extract inbox: (lesson_invalid)", "lesson_invalid", schemaSummary},
+		{"lesson_state_key_required", "lesson_state_key_required", schemaSummary},
+		{"extract inbox: lesson_type_invalid", "lesson_type_invalid", schemaSummary},
+		{"completion_schema_invalid", "completion_schema_invalid", schemaSummary},
+		{"extract inbox: completion_response_invalid", "completion_response_invalid", schemaSummary},
+		{"conflict_review_incomplete", "conflict_review_incomplete", schemaSummary},
+		{"extract inbox: (GRAPH_EDGE_INVALID)", "graph_edge_invalid", schemaSummary},
+		{"extract inbox: graph_edge_invalid: lesson_source_invalid", "lesson_source_invalid", sourceSummary},
+		{"extract inbox: codex_schema_failed: lesson_source_invalid", "lesson_source_invalid", sourceSummary},
+		{"extract inbox: pi_schema_failed", "pi_schema_failed", schemaSummary},
+		{"group 1 lessons[0] source 401 codex_schema_failed", "codex_schema_failed", schemaSummary},
+		{"group 2 edges[0] source 429 codex_schema_failed", "codex_schema_failed", schemaSummary},
+		{"group 3 lessons[0] source 503 antigravity_structured_output_missing", "antigravity_structured_output_missing", schemaSummary},
+	}
+	for i, provider := range providerValidationLocations {
+		cases = append(cases,
+			validationCase{provider.code, provider.code, schemaSummary},
+			validationCase{
+				fmt.Sprintf("group %d %s %s (1 pending, 0 reused, 2 model calls): %s", i%3+1, provider.location, provider.code, provider.code),
+				provider.code, schemaSummary,
+			})
+	}
+	for _, tc := range cases {
+		code, summary, action := describeInboxFailure(tc.raw)
+		if code != tc.wantCode || summary != tc.wantSummary || action != nativeValidationRetryAction {
+			t.Errorf("describeInboxFailure(%q) = (%q, %q, %q), want (%q, %q, %q)",
+				tc.raw, code, summary, action, tc.wantCode, tc.wantSummary, nativeValidationRetryAction)
+		}
+	}
+}
+
+func TestDescribeInboxFailureNativeValidationBoundariesAndPrecedence(t *testing.T) {
+	for _, raw := range []string{
+		"lesson_invalid_extra",
+		"custom_graph_edge_invalid",
+		"my_lesson_source_invalid",
+		"1lesson_invalid",
+		"lesson_invalid2",
+		"extract inbox: unknown failure",
+		"codex_schema_failed_detail",
+		"my_pi_schema_failed",
+		"antigravity_structured_output_missing_extra",
+		"codex_schema_unsupported",
+		"codex_response_format_unsupported",
+		"pi_provider_schema_unsupported",
+		"codex_schema_not_bound",
+		"pi_schema_not_bound",
+		"antigravity_schema_not_bound",
+		"codex_native_schema_unconfirmed",
+		"pi_native_schema_unconfirmed",
+		"antigravity_native_schema_unconfirmed",
+	} {
+		code, summary, _ := describeInboxFailure(raw)
+		if code != "processing_failed" || summary != "采集记录暂未处理完成" {
+			t.Errorf("describeInboxFailure(%q) = (%q, %q), want processing_failed and its default summary", raw, code, summary)
+		}
+	}
+
+	for _, provider := range providerValidationLocations {
+		raw := "extract inbox: HTTP 502: " + provider.code + validationReceiptSuffix
+		code, summary, action := describeInboxFailure(raw)
+		if code != provider.code || summary != "宿主返回的内容未通过提炼格式校验" || action != bridgeValidationRetryAction {
+			t.Errorf("valid receipt %q = (%q, %q, %q)", raw, code, summary, action)
+		}
+	}
+	for _, tc := range []struct{ raw, code string }{
+		{"HTTP 502: codex_schema_failed: bridge_request_id=short", "codex_schema_failed"},
+		{"HTTP 502: pi_schema_failed: bridge_request_id=zzzzabcd1234abcd0123abcd1234abcd", "pi_schema_failed"},
+		{"HTTP 500: antigravity_structured_output_missing" + validationReceiptSuffix, "antigravity_structured_output_missing"},
+	} {
+		code, summary, action := describeInboxFailure(tc.raw)
+		if code != tc.code || summary != "模型返回的提炼内容未通过格式校验" || action != nativeValidationRetryAction {
+			t.Errorf("malformed receipt %q = (%q, %q, %q)", tc.raw, code, summary, action)
+		}
+	}
+
+	for _, tc := range []struct {
+		raw, wantCode string
+	}{
+		{"extract inbox: HTTP 502: codex_model_unavailable" + validationReceiptSuffix, "codex_model_unavailable"},
+		{"extract inbox: HTTP 502: codex_context_exceeded" + validationReceiptSuffix, "codex_context_exceeded"},
+		{"extract inbox: schema_validation_failed", "schema_validation_failed"},
+		{"extract inbox: extract_timeout: engine request timed out", "extract_timeout"},
+		{"engine request timed out", "engine_timeout"},
+		{"extract inbox: official_extract_failed", "official_extract_failed"},
+		{"extract inbox: model_context_window_exceeded", "model_context_window_exceeded"},
+		{"ingest inbox: engine_timeout: engine request timed out", "engine_timeout"},
+	} {
+		for _, raw := range []string{tc.raw, "lesson_invalid: " + tc.raw} {
+			if code, _, _ := describeInboxFailure(raw); code != tc.wantCode {
+				t.Errorf("describeInboxFailure(%q) code = %q, want %q", raw, code, tc.wantCode)
+			}
+		}
+	}
+}
+
+type nativeValidationFailingEngine struct {
+	*fakeEngine
+	diagnostic *engine.ExtractionDiagnostic
+	err        error
+}
+
+func (e *nativeValidationFailingEngine) Extract(context.Context, engine.ExtractRequest) (engine.ExtractResult, error) {
+	return engine.ExtractResult{
+		PendingGroups: 1,
+		ModelCalls:    2,
+		Failure:       e.diagnostic,
+	}, e.err
+}
+
+func TestInboxSummaryFormatsNativeValidationFailure(t *testing.T) {
+	for _, tc := range []struct {
+		code, raw, summary, action, lastError string
+		diagnostic                            *engine.ExtractionDiagnostic
+	}{
+		{
+			code: "lesson_source_invalid", raw: "lesson_source_invalid", summary: "模型输出的来源引用未通过校验", action: nativeValidationRetryAction,
+			diagnostic: &engine.ExtractionDiagnostic{Group: 1, Field: "lessons[1].source_phrases[2].entry_id", Code: "lesson_source_invalid", SourcePosition: 1},
+			lastError:  "group 1 lessons[1].source_phrases[2].entry_id source 1 lesson_source_invalid (1 pending, 0 reused, 2 model calls): lesson_source_invalid",
+		},
+		{
+			code: "codex_schema_failed", raw: "codex_schema_failed", summary: "模型返回的提炼内容未通过格式校验", action: nativeValidationRetryAction,
+			diagnostic: &engine.ExtractionDiagnostic{Group: 1, Field: "lessons[0].title", Code: "codex_schema_failed"},
+			lastError:  "group 1 lessons[0].title codex_schema_failed (1 pending, 0 reused, 2 model calls): codex_schema_failed",
+		},
+		{
+			code: "antigravity_structured_output_missing", raw: "antigravity_structured_output_missing",
+			summary: "模型返回的提炼内容未通过格式校验", action: nativeValidationRetryAction, lastError: "antigravity_structured_output_missing",
+		},
+		{
+			code: "antigravity_structured_output_missing", raw: "HTTP 502: antigravity_structured_output_missing" + validationReceiptSuffix,
+			summary: "宿主返回的内容未通过提炼格式校验", action: bridgeValidationRetryAction,
+			lastError: "HTTP 502: antigravity_structured_output_missing" + validationReceiptSuffix,
+		},
+	} {
+		t.Run(tc.raw, func(t *testing.T) {
+			checkInboxSummaryValidationFailure(t, tc.code, tc.raw, tc.summary, tc.action, tc.lastError, tc.diagnostic)
+		})
+	}
+}
+
+func checkInboxSummaryValidationFailure(t *testing.T, code, raw, summary, action, lastError string, diagnostic *engine.ExtractionDiagnostic) {
+	t.Helper()
+	s, _, _ := testServer(t, func(cfg *Config) {
+		cfg.Engine = &nativeValidationFailingEngine{fakeEngine: cfg.Engine.(*fakeEngine), diagnostic: diagnostic, err: errors.New(raw)}
+		cfg.SessionExtractFallback = time.Hour
+	})
+	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, http.StatusOK)
+	captureCompletedQA(t, s, "p", "s", "m")
+	processExpectedInboxWork(t, s)
+	end := agentRequest(t, s, "/session-end", `{"project_id":"p","session_id":"s"}`, http.StatusAccepted)
+	if end["queued"] != true {
+		t.Fatalf("session-end did not queue extraction: %+v", end)
+	}
+	processExpectedInboxWork(t, s)
+	stats, err := s.Inbox().Summary(t.Context(), "p")
+	must(t, err)
+	if stats.Failed != 1 || len(stats.RecentFailures) != 1 {
+		t.Fatalf("failed count = %d, recent failures = %+v, want one failure", stats.Failed, stats.RecentFailures)
+	}
+	failure := stats.RecentFailures[0]
+	if failure.ErrorCode != code || failure.Summary != summary+"。原文已保存在本机" || failure.NextAction != action {
+		t.Errorf("unexpected failure presentation: %+v", failure)
+	}
+	if failure.LastError != lastError {
+		t.Errorf("LastError = %q, want %q", failure.LastError, lastError)
+	}
+}

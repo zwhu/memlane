@@ -383,19 +383,19 @@ func TestMigrateV5ToV6DropsAllVecTablesPreservesDataAndGraph1Hop(t *testing.T) {
 		t.Fatalf("close raw v5 db: %v", err)
 	}
 
-	// Open with native engine to trigger v5 -> v6 migration.
+	// Open with native engine to migrate the v5 store to the current schema.
 	eng, err := Open(ctx, Config{DBPath: dbPath, Location: time.UTC})
 	if err != nil {
-		t.Fatalf("open upgraded v6 engine: %v", err)
+		t.Fatalf("open upgraded engine: %v", err)
 	}
 	defer eng.Close()
 
 	reader := eng.store.Reader()
 
-	// 1. Verify user_version == 6, integrity_check == ok, foreign_keys == 1, foreign_key_check == 0 rows.
+	// 1. Verify the current user_version, integrity_check == ok, foreign_keys == 1, foreign_key_check == 0 rows.
 	var version int
-	if err := reader.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil || version != 6 {
-		t.Fatalf("user_version = %d, err = %v; want 6", version, err)
+	if err := reader.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil || version != NativeSchemaVersion {
+		t.Fatalf("user_version = %d, err = %v; want %d", version, err, NativeSchemaVersion)
 	}
 	var integrity string
 	if err := reader.QueryRowContext(ctx, "PRAGMA integrity_check").Scan(&integrity); err != nil || integrity != "ok" {

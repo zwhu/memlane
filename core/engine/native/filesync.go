@@ -110,7 +110,7 @@ func (e *Engine) SyncFiles(ctx context.Context, req engine.FileSyncRequest) (eng
 	}
 	// Even a pre-cancelled caller receives a terminal scan receipt.
 	startCtx, cancelStart := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	err = e.store.WithWriteTx(startCtx, func(tx *sql.Tx) error { return startFileScan(startCtx, tx, req, &out) })
+	err = e.store.WithWriteTx(startCtx, func(tx *sql.Tx) error { return e.startFileScan(startCtx, tx, req, &out) })
 	cancelStart()
 	if err != nil {
 		return engine.FileSyncResult{}, err
@@ -120,7 +120,7 @@ func (e *Engine) SyncFiles(ctx context.Context, req engine.FileSyncRequest) (eng
 	var previous map[string]indexedFile
 	err = e.store.WithReadTx(workCtx, func(tx *sql.Tx) error {
 		var err error
-		previous, err = activeIndexedFiles(workCtx, tx, ds, req.RootID, "file")
+		previous, err = e.activeIndexedFiles(workCtx, tx, ds, req.RootID, "file")
 		return err
 	})
 	walk := fileWalk{ctx: workCtx, req: req, out: &out, previous: previous, readFile: readScanFile, exclusions: scanExclusions(req, opened, resolved)}
@@ -134,7 +134,7 @@ func (e *Engine) SyncFiles(ctx context.Context, req engine.FileSyncRequest) (eng
 		out.Phase, out.FinishedAt = string(phase), nowText()
 		finishCtx, cancelFinish := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancelFinish()
-		return e.store.WithWriteTx(finishCtx, func(tx *sql.Tx) error { return finishFileScan(finishCtx, tx, out) })
+		return e.store.WithWriteTx(finishCtx, func(tx *sql.Tx) error { return e.finishFileScan(finishCtx, tx, out) })
 	}
 	cancelled := func() (engine.FileSyncResult, error) {
 		err := finish(FileScanCancelled)
@@ -182,7 +182,7 @@ func (e *Engine) SyncFiles(ctx context.Context, req engine.FileSyncRequest) (eng
 			return err
 		}
 		out.FinishedAt = nowText()
-		return finishFileScan(workCtx, tx, out)
+		return e.finishFileScan(workCtx, tx, out)
 	})
 	if err != nil {
 		out = base
@@ -244,7 +244,10 @@ func verifyScanRoot(path string, opened os.FileInfo) error {
 	return nil
 }
 
-func startFileScan(ctx context.Context, tx *sql.Tx, req engine.FileSyncRequest, out *engine.FileSyncResult) error {
+func (e *Engine) startFileScan(ctx context.Context, tx *sql.Tx, req engine.FileSyncRequest, out *engine.FileSyncResult) error {
+	if e.unified {
+		return v30StartFileScan(ctx, tx, req, out)
+	}
 	ds := out.DatasetID
 	if _, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO datasets(id,name,kind,protected,created_at) VALUES(?,?,'project',0,?)", ds, ds, out.StartedAt); err != nil {
 		return err
@@ -264,7 +267,10 @@ func startFileScan(ctx context.Context, tx *sql.Tx, req engine.FileSyncRequest, 
 		out.ScanID, ds, out.RootID, out.StartedAt, ds, out.RootID).Scan(&out.Generation)
 }
 
-func finishFileScan(ctx context.Context, tx *sql.Tx, out engine.FileSyncResult) error {
+func (e *Engine) finishFileScan(ctx context.Context, tx *sql.Tx, out engine.FileSyncResult) error {
+	if e.unified {
+		return v30FinishFileScan(ctx, tx, out)
+	}
 	dirs := out.ErrorDirs
 	if dirs == nil {
 		dirs = []string{}
@@ -288,7 +294,10 @@ func finishFileScan(ctx context.Context, tx *sql.Tx, out engine.FileSyncResult) 
 	return nil
 }
 
-func activeIndexedFiles(ctx context.Context, tx *sql.Tx, ds, rootID, kind string) (map[string]indexedFile, error) {
+func (e *Engine) activeIndexedFiles(ctx context.Context, tx *sql.Tx, ds, rootID, kind string) (map[string]indexedFile, error) {
+	if e.unified {
+		return v30IndexedFiles(ctx, tx, ds, rootID, kind)
+	}
 	rows, err := tx.QueryContext(ctx, `SELECT source_path,id,content_hash,source_mtime_ns FROM documents
 		WHERE dataset_id=? AND root_id=? AND kind=? AND lifecycle_state='active'`, ds, rootID, kind)
 	if err != nil {
@@ -640,8 +649,11 @@ func splitFileChunks(path, body string) []ChunkRecord {
 }
 
 func (e *Engine) commitFileScan(ctx context.Context, tx *sql.Tx, files []scannedFile, exclusions []scanExclusion, canonicalRoot string, rootInfo os.FileInfo, out *engine.FileSyncResult, insertedChunks, revived *bool) error {
+	if e.unified {
+		return e.v30CommitFileScan(ctx, tx, files, exclusions, canonicalRoot, rootInfo, out)
+	}
 	ds := out.DatasetID
-	existing, err := activeIndexedFiles(ctx, tx, ds, out.RootID, "file")
+	existing, err := e.activeIndexedFiles(ctx, tx, ds, out.RootID, "file")
 	if err != nil {
 		return err
 	}
@@ -858,6 +870,15 @@ func (e *Engine) LookupFileRootID(ctx context.Context, scope engine.Scope, canon
 	}
 	defer end()
 	var id string
+	if e.unified {
+		err = e.store.Reader().QueryRowContext(ctx, `SELECT json_extract(root.value,'$.root_id') FROM projects p JOIN json_each(p.config_json,'$.content_roots') root
+ WHERE p.dataset_id=? AND p.status='active' AND json_extract(root.value,'$.canonical_path')=? AND json_extract(root.value,'$.state')='active'`, scope.DatasetID, canonicalPath).Scan(&id)
+		if isMissing(err) {
+			return "", engine.ErrNotFound
+		}
+		return id, err
+	}
+
 	err = e.store.Reader().QueryRowContext(ctx, `SELECT root_id FROM project_content_roots WHERE dataset_id=? AND canonical_path=?`,
 		scope.DatasetID, canonicalPath).Scan(&id)
 	if isMissing(err) {
@@ -892,7 +913,14 @@ func (e *Engine) ListFiles(ctx context.Context, req engine.FileListRequest) (eng
 			where += " AND root_id=?"
 			args = append(args, req.RootID)
 		}
-		rows, err := tx.QueryContext(ctx, `SELECT d.id,d.dataset_id,d.root_id,d.source_path,d.title,d.content_hash,d.source_mtime_ns,d.last_seen_gen,
+		prefix := ""
+		if e.unified {
+			prefix = `WITH documents AS (SELECT id,dataset_id,title,content_hash,effective_date,updated_at,kind,lifecycle_state,
+            coalesce(json_extract(meta_json,'$.root_id'),'') AS root_id,coalesce(json_extract(meta_json,'$.source_path'),'') AS source_path,
+            coalesce(json_extract(meta_json,'$.source_mtime_ns'),0) AS source_mtime_ns,coalesce(json_extract(meta_json,'$.last_seen_gen'),0) AS last_seen_gen,
+            coalesce(json_extract(meta_json,'$.extract_state'),'pending') AS extract_state FROM memories) `
+		}
+		rows, err := tx.QueryContext(ctx, prefix+`SELECT d.id,d.dataset_id,d.root_id,d.source_path,d.title,d.content_hash,d.source_mtime_ns,d.last_seen_gen,
 			'',
 			d.extract_state,d.effective_date,d.updated_at FROM documents d WHERE `+where+
 			` AND kind='file' AND lifecycle_state='active' AND (source_path,id)>(?,?) ORDER BY source_path,id LIMIT ?`,
@@ -908,6 +936,36 @@ func (e *Engine) ListFiles(ctx context.Context, req engine.FileListRequest) (eng
 		})
 		if err != nil {
 			return err
+		}
+		if e.unified {
+			var raw, scanID, rootID, status, started string
+			err := tx.QueryRowContext(ctx, `SELECT payload_json,ref_id,subject_id,status,created_at FROM ops_records WHERE kind='file_scan_run' AND scope_id=? AND (?='' OR subject_id=?) ORDER BY created_at DESC,id DESC LIMIT 1`, req.Scope.DatasetID, req.RootID, req.RootID).Scan(&raw, &scanID, &rootID, &status, &started)
+			if isMissing(err) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			scan := new(engine.FileScanRunSummary)
+			if err := json.Unmarshal([]byte(raw), scan); err != nil {
+				return err
+			}
+			if scanID != "" {
+				scan.ScanID = scanID
+			}
+			scan.RootID = rootID
+			if scan.StartedAt == "" {
+				scan.StartedAt = started
+			}
+			switch status {
+			case "succeeded":
+				status = string(FileScanCompleted)
+			case "partial_failed":
+				status = string(FileScanPartialError)
+			}
+			scan.Phase = status
+			out.LatestScan = scan
+			return nil
 		}
 		out.LatestScan, err = latestFileScan(ctx, tx, where, args)
 		return err

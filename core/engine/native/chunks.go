@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
 	"strings"
 
 	"github.com/zwhu/memlane/core/engine"
@@ -17,8 +18,8 @@ func NewChunkRepo() ChunkRepo { return chunkRepo{} }
 
 func prepareChunk(c *ChunkRecord) {
 	c.ExactTokens, c.FTSTokens = TokenizeForIndex(c.Text, c.Title, c.HeadingPath)
-	if len(c.SourcePhrases) > 0 {
-		c.PhraseExactTokens, c.PhraseFTSTokens = TokenizeForIndex(strings.Join(c.SourcePhrases, "\n"), "", "")
+	if phrases := slices.Concat(c.SourcePhrases, c.SearchTerms); len(phrases) > 0 {
+		c.PhraseExactTokens, c.PhraseFTSTokens = TokenizeForIndex(strings.Join(phrases, "\n"), "", "")
 	} else {
 		c.PhraseExactTokens, c.PhraseFTSTokens = "", ""
 	}

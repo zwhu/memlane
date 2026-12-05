@@ -586,6 +586,10 @@ func (e *Engine) Graph(ctx context.Context, req engine.GraphRequest) (engine.Gra
 		return out, err
 	}
 	defer end()
+	if e.unified {
+		return e.v30Graph(ctx, req)
+	}
+
 	ds := req.Scope.DatasetID
 	err = e.store.WithReadTx(ctx, func(tx *sql.Tx) error {
 		if err := requireDataset(ctx, tx, ds); err != nil {

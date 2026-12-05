@@ -37,6 +37,10 @@ func (h cliHarness) traeExec() {
 	cliEmit(map[string]any{"type": "item.completed", "item": map[string]any{"type": "error", "message": "Code Mode is unavailable because code-mode host is disabled."}})
 	cliEmit(map[string]any{"type": "turn.started"})
 	switch h.scenario {
+	case "hard-progress":
+		h.deadlineGate("progress")
+		cliEmit(map[string]any{"type": "item.updated", "item": map[string]any{"type": "reasoning", "id": "r1", "text": "thinking"}})
+		h.deadlineGate("end")
 	case "cancel", "exec-timeout":
 		h.spawnGrandchild()
 	case "exec-other-thread":

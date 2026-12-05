@@ -114,7 +114,9 @@ func (a *App) navigateKind(page string, index int, kind string) {
 	if page != "总览" && page != "设置" && page != "图谱" && page != "用户画像" && !(page == "知识" && a.kind == "管理") {
 		s := a.state()
 		if page == "知识" && a.kind == "知识" {
-			a.requestKnowledgeFeed(s, true)
+			a.requestKnowledgeFeed(s, knowledgeKeepRange)
+		} else if page == "知识" && a.kind == "遗忘盒子" {
+			a.loadForgottenMemories(s, false)
 		} else {
 			if page == "知识" && a.kind != "知识" && a.kind != "管理" {
 				if s.Loaded && len(s.Items) > 0 {

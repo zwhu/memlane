@@ -658,13 +658,13 @@ func TestKnowledgeCatalogVersionWithdrawsOnlyChangedBody(t *testing.T) {
 			t.Fatal("catalog version check did not publish")
 		}
 	}
-	a.handleKnowledgeCatalogVersionChanged("p1", doc.Dataset, "v2")
+	a.verifySelectedKnowledgeVersion(s)
 	apply()
-	if !s.Knowledge.NewCatalogAvailable || s.Selected == nil || !s.Selected.BodyLoaded || s.Selected.Body != "旧正文" {
+	if s.Selected == nil || !s.Selected.BodyLoaded || s.Selected.Body != "旧正文" {
 		t.Fatal("catalog-only change unmounted the valid selected body")
 	}
 	hash, content = "new", "新正文"
-	a.handleKnowledgeCatalogVersionChanged("p1", doc.Dataset, "v3")
+	a.verifySelectedKnowledgeVersion(s)
 	apply()
 	select {
 	case <-bodyStarted:

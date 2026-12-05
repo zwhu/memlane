@@ -2,20 +2,22 @@ package gateway
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/engine"
+	"github.com/zwhu/memlane/kit/agents/bridge"
 )
 
 var errExtractionPausedModelUnverified = errors.New("extraction paused: active model unverified")
@@ -62,7 +64,25 @@ type conflictReviewState struct {
 	retryBackoffDur      time.Duration
 }
 
+var ErrWorkersStillActive = errors.New("inbox workers still active after shutdown barrier")
+
+const maxTaskPublishRecords = 1024
+
+type taskPublishRecord struct {
+	datasetKey string
+	published  bool
+	recordedAt string
+}
+
 type InboxWorker struct {
+	unifiedMu          sync.Mutex
+	stopBarrierTimeout time.Duration
+	taskNotifyMu       sync.Mutex
+	taskWaiters        map[string]map[chan struct{}]struct{}
+	datasetWaiters     map[string]map[chan struct{}]struct{}
+	taskPublishStates  map[string]taskPublishRecord
+	taskPublishOrder   []string
+
 	cfg                    Config
 	server                 *Server
 	now                    func() time.Time
@@ -166,6 +186,129 @@ func (w *InboxWorker) Notify() {
 	}
 }
 
+func (w *InboxWorker) runningDrain() <-chan struct{} {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.run == nil || w.run.stopping {
+		return nil
+	}
+	select {
+	case <-w.run.done:
+		return nil
+	default:
+		return w.run.drain
+	}
+}
+
+func (w *InboxWorker) IsRunning() bool {
+	return w.runningDrain() != nil
+}
+
+func (w *InboxWorker) SubscribeTask(taskID, datasetID string) (<-chan struct{}, <-chan struct{}, func()) {
+	ch := make(chan struct{}, 1)
+	datasetKey := domain.CatalogIdentityKey(datasetID)
+	w.taskNotifyMu.Lock()
+	if w.taskWaiters == nil {
+		w.taskWaiters = make(map[string]map[chan struct{}]struct{})
+		w.datasetWaiters = make(map[string]map[chan struct{}]struct{})
+	}
+	if w.taskWaiters[taskID] == nil {
+		w.taskWaiters[taskID] = make(map[chan struct{}]struct{})
+	}
+	if w.datasetWaiters[datasetKey] == nil {
+		w.datasetWaiters[datasetKey] = make(map[chan struct{}]struct{})
+	}
+	w.taskWaiters[taskID][ch] = struct{}{}
+	w.datasetWaiters[datasetKey][ch] = struct{}{}
+	w.taskNotifyMu.Unlock()
+	return ch, w.runningDrain(), func() {
+		w.taskNotifyMu.Lock()
+		defer w.taskNotifyMu.Unlock()
+		delete(w.taskWaiters[taskID], ch)
+		if len(w.taskWaiters[taskID]) == 0 {
+			delete(w.taskWaiters, taskID)
+		}
+		delete(w.datasetWaiters[datasetKey], ch)
+		if len(w.datasetWaiters[datasetKey]) == 0 {
+			delete(w.datasetWaiters, datasetKey)
+		}
+	}
+}
+
+func signalWaiters(waiters map[chan struct{}]struct{}) {
+	for ch := range waiters {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (w *InboxWorker) signalTaskWaitersLocked(taskID string) {
+	signalWaiters(w.taskWaiters[taskID])
+}
+
+func (w *InboxWorker) signalDatasetWaitersLocked(datasetKey string) {
+	signalWaiters(w.datasetWaiters[datasetKey])
+}
+
+func (w *InboxWorker) recordTaskPublished(taskID, datasetID string) {
+	w.recordTaskPublish(taskID, datasetID, true)
+}
+
+func (w *InboxWorker) recordTaskPublishDeferred(taskID, datasetID string) {
+	w.recordTaskPublish(taskID, datasetID, false)
+}
+
+func (w *InboxWorker) recordTaskPublish(taskID, datasetID string, published bool) {
+	w.taskNotifyMu.Lock()
+	defer w.taskNotifyMu.Unlock()
+	if w.taskPublishStates == nil {
+		w.taskPublishStates = make(map[string]taskPublishRecord)
+	}
+	if _, exists := w.taskPublishStates[taskID]; !exists {
+		if len(w.taskPublishOrder) == maxTaskPublishRecords {
+			delete(w.taskPublishStates, w.taskPublishOrder[0])
+			w.taskPublishOrder = slices.Delete(w.taskPublishOrder, 0, 1)
+		}
+		w.taskPublishOrder = append(w.taskPublishOrder, taskID)
+	}
+	w.taskPublishStates[taskID] = taskPublishRecord{domain.CatalogIdentityKey(datasetID), published, domain.NowUTCMicro()}
+	w.signalTaskWaitersLocked(taskID)
+}
+
+func (w *InboxWorker) recordTaskStateChanged(taskID string) {
+	w.taskNotifyMu.Lock()
+	defer w.taskNotifyMu.Unlock()
+	if _, exists := w.taskPublishStates[taskID]; exists {
+		delete(w.taskPublishStates, taskID)
+		i := slices.Index(w.taskPublishOrder, taskID)
+		w.taskPublishOrder = slices.Delete(w.taskPublishOrder, i, i+1)
+	}
+	w.signalTaskWaitersLocked(taskID)
+}
+
+func (w *InboxWorker) recordDatasetPublished(datasetID, snapshotStartedAt string) {
+	key := domain.CatalogIdentityKey(datasetID)
+	w.taskNotifyMu.Lock()
+	defer w.taskNotifyMu.Unlock()
+	for id, record := range w.taskPublishStates {
+		if record.datasetKey == key && !record.published && record.recordedAt <= snapshotStartedAt {
+			record.published = true
+			w.taskPublishStates[id] = record
+			w.signalTaskWaitersLocked(id)
+		}
+	}
+	w.signalDatasetWaitersLocked(key)
+}
+
+func (w *InboxWorker) taskPublicationState(taskID string) (published, known bool) {
+	w.taskNotifyMu.Lock()
+	defer w.taskNotifyMu.Unlock()
+	record, known := w.taskPublishStates[taskID]
+	return record.published, known
+}
+
 func (w *InboxWorker) isStopping() bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -200,19 +343,21 @@ func (w *InboxWorker) Start(ctx context.Context) {
 	w.startedAt = startedAt
 	w.mu.Unlock()
 
-	if inboxRec, flushRec, err := w.cfg.Store.RecoverStaleProcessingBefore(context.Background(), startedAt); err != nil {
-		w.needsRecovery.Store(true)
-		log.Printf("gateway inbox recover stale processing: %s", sanitizeError(err))
-	} else {
-		w.needsRecovery.Store(false)
-		if inboxRec > 0 || flushRec > 0 {
-			log.Printf("gateway inbox recovered stale processing items: inbox=%d session_flush=%d", inboxRec, flushRec)
+	if w.cfg.Unified == nil {
+		if inboxRec, flushRec, err := w.cfg.Store.RecoverStaleProcessingBefore(context.Background(), startedAt); err != nil {
+			w.needsRecovery.Store(true)
+			log.Printf("gateway inbox recover stale processing: %s", sanitizeError(err))
+		} else {
+			w.needsRecovery.Store(false)
+			if inboxRec > 0 || flushRec > 0 {
+				log.Printf("gateway inbox recovered stale processing items: inbox=%d session_flush=%d", inboxRec, flushRec)
+			}
 		}
-	}
-	if pruned, err := w.PruneSucceededPayloads(context.Background(), w.pruneRetention()); err != nil {
-		log.Printf("gateway inbox prune succeeded payloads: %s", sanitizeError(err))
-	} else if pruned > 0 {
-		log.Printf("gateway inbox pruned succeeded payloads: count=%d", pruned)
+		if pruned, err := w.PruneSucceededPayloads(context.Background(), w.pruneRetention()); err != nil {
+			log.Printf("gateway inbox prune succeeded payloads: %s", sanitizeError(err))
+		} else if pruned > 0 {
+			log.Printf("gateway inbox pruned succeeded payloads: count=%d", pruned)
+		}
 	}
 
 	w.mu.Lock()
@@ -242,6 +387,11 @@ func (w *InboxWorker) runLoop(ctx context.Context, drain <-chan struct{}) {
 	timer := time.NewTicker(w.cfg.InboxPollInterval)
 	defer timer.Stop()
 	for ctx.Err() == nil {
+		select {
+		case <-drain:
+			return
+		default:
+		}
 		worked, err := w.ProcessOnce(ctx)
 		if err != nil {
 			log.Printf("gateway inbox: %s", sanitizeError(err))
@@ -276,38 +426,39 @@ func (w *InboxWorker) Stop(ctx context.Context) error {
 		return nil
 	default:
 	}
+	barrierTimeout := w.stopBarrierTimeout
+	if barrierTimeout <= 0 {
+		barrierTimeout = stopCancelBarrierTimeout
+	}
 	var drainC <-chan time.Time
 	if deadline, ok := ctx.Deadline(); ok {
-		if rem := time.Until(deadline); rem > stopCancelBarrierTimeout+time.Second {
-			drainTimer := time.NewTimer(rem - stopCancelBarrierTimeout)
+		if rem := time.Until(deadline); rem > barrierTimeout+time.Second {
+			drainTimer := time.NewTimer(rem - barrierTimeout)
 			defer drainTimer.Stop()
 			drainC = drainTimer.C
 		}
 	}
+	var joinErr error
 	select {
 	case <-run.done:
 		return nil
 	case <-drainC:
-		// Cancel in-flight RPCs early enough so workers complete SQLite requeues
-		// before Shutdown returns and before store.Close() executes.
-		run.cancel()
-		barrier := time.NewTimer(stopCancelBarrierTimeout)
-		defer barrier.Stop()
-		select {
-		case <-run.done:
-			return nil
-		case <-barrier.C:
-			return context.DeadlineExceeded
-		}
 	case <-ctx.Done():
-		run.cancel()
-		barrier := time.NewTimer(stopCancelBarrierTimeout)
-		defer barrier.Stop()
+		joinErr = ctx.Err()
+	}
+	run.cancel()
+	barrier := time.NewTimer(barrierTimeout)
+	defer barrier.Stop()
+	select {
+	case <-run.done:
+		return joinErr
+	case <-barrier.C:
 		select {
 		case <-run.done:
-		case <-barrier.C:
+			return joinErr
+		default:
+			return errors.Join(ErrWorkersStillActive, context.DeadlineExceeded, joinErr)
 		}
-		return ctx.Err()
 	}
 }
 
@@ -543,9 +694,16 @@ func (w *InboxWorker) releaseDatasetAll(datasetID string) {
 	}
 }
 
+func isExplicitRememberPayload(payloadJSON string) bool {
+	var payload struct {
+		Origin string `json:"capture_origin"`
+	}
+	return json.Unmarshal([]byte(payloadJSON), &payload) == nil && payload.Origin == domain.RememberCaptureOrigin
+}
+
 func classifyFastIngestInboxItem(item domain.CaptureInboxItem, allowDeferredQA bool) (fast bool, decodeErr error) {
 	var payload inboxPayload
-	if err := json.Unmarshal([]byte(item.PayloadJSON), &payload); err != nil {
+	if err := decodeJSONWithNumbers([]byte(item.PayloadJSON), &payload); err != nil {
 		return false, err
 	}
 	mode := payload.ExtractMode
@@ -558,7 +716,8 @@ func classifyFastIngestInboxItem(item domain.CaptureInboxItem, allowDeferredQA b
 	if item.Kind == string(engine.IngestKindCaptureTrace) {
 		return true, nil
 	}
-	return allowDeferredQA && item.Kind == string(engine.IngestKindCaptureQA) && item.SessionID != "" && payload.EngineUserID == "", nil
+	return allowDeferredQA && item.Kind == string(engine.IngestKindCaptureQA) && item.SessionID != "" &&
+		payload.EngineUserID == "" && !isExplicitRememberPayload(item.PayloadJSON), nil
 }
 
 func isFastIngestInboxItem(item domain.CaptureInboxItem, allowDeferredQA bool) bool {
@@ -567,22 +726,11 @@ func isFastIngestInboxItem(item domain.CaptureInboxItem, allowDeferredQA bool) b
 }
 
 func (w *InboxWorker) sessionHasInFlightInbox(ctx context.Context, datasetID, sessionID string) (bool, error) {
-	var exists bool
-	err := w.cfg.Store.DB().QueryRowContext(ctx,
-		`SELECT EXISTS(SELECT 1 FROM capture_messages WHERE dataset_id=? AND session_id=? AND status IN ('pending','processing','failed'))`,
-		datasetID, sessionID).Scan(&exists)
-	return exists, err
+	return w.cfg.Store.SessionHasInFlightInbox(ctx, datasetID, sessionID)
 }
 
 func (w *InboxWorker) sessionNeedsConsolidation(ctx context.Context, datasetID, sessionID, agentID string) (bool, error) {
-	var exists bool
-	err := w.cfg.Store.DB().QueryRowContext(ctx,
-		`SELECT EXISTS(SELECT 1 FROM capture_work_messages WHERE dataset_id=? AND session_id=?
-			AND (agent_id='' OR agent_id=?) AND archive_state<>'deleted'
-			AND (delivery_purpose<>'archive_only' OR archive_manual_requested_at<>'')
-			AND (receipt_status<>'' OR status IN ('pending','processing','succeeded')))`,
-		datasetID, sessionID, agentID).Scan(&exists)
-	return exists, err
+	return w.cfg.Store.SessionNeedsConsolidation(ctx, datasetID, sessionID, agentID)
 }
 
 func (w *InboxWorker) flushSession(ctx context.Context, job domain.SessionFlushJob) (engine.ExtractResult, time.Duration, error) {
@@ -604,21 +752,14 @@ func (w *InboxWorker) flushSession(ctx context.Context, job domain.SessionFlushJ
 
 var errExtractionResultUnconfirmed = errors.New("extraction result unconfirmed")
 var errExtractionNotStarted = errors.New("extraction request not started")
+var errSessionExtractionBackoff = errors.New("session extraction retry scheduled")
 var errExtractionSkippedNoEntries = errors.New("extraction skipped: no entries")
+var errTraceArchivedBeforeDispatch = errors.New("capture trace archived before dispatch")
+
 var errArchiveDeliveryUnconfirmed = errors.New("capture delivery result unconfirmed")
 
 func authorizeArchivedExtraction(ctx context.Context, store *domain.Store, job domain.SessionFlushJob) error {
-	type actor struct {
-		ID     string
-		Manual bool
-	}
-	actors, err := readRows(ctx, store.DB(), `SELECT DISTINCT agent_id,archive_manual_requested_at<>''
-		FROM capture_messages WHERE extract_batch_id=? AND extract_attempt_id=? AND delivery_policy_version<>''
-		AND archive_state='available'`, []any{job.ID, job.AttemptID}, func(row rowScanner) (actor, error) {
-		var item actor
-		err := row.Scan(&item.ID, &item.Manual)
-		return item, err
-	})
+	actors, err := store.ArchivedExtractionActors(ctx, job.ID, job.AttemptID)
 	if err != nil {
 		return err
 	}
@@ -653,11 +794,44 @@ func runCaptureExtraction(ctx context.Context, store *domain.Store, runner engin
 			return engine.ExtractResult{}, errExtractionSkippedNoEntries
 		}
 		req.ExpectedEntryIDs = job.EntryIDs
-	} else if err := store.BeginSessionExtractionRequest(ctx, job); err != nil {
-		if errors.Is(err, domain.ErrToolGraphExtractionSkipped) {
-			return engine.ExtractResult{}, errExtractionSkippedNoEntries
+		req.SessionWorkID = job.ProjectID + "/" + job.ID
+		req.PreviousSessionAttemptID = job.PreviousAttemptID
+
+		if job.TriggerReason == "retry" {
+			req.SessionRetryID = job.QueuedAt
 		}
-		return engine.ExtractResult{}, extractionBeforeRequest(err)
+		req.AuthorizeSessionWork = func(check context.Context) error {
+			return store.CheckSessionExtractionWork(check, job)
+		}
+		req.AuthorizeSessionResult = func(check context.Context) error {
+			return store.CheckSessionExtractionResult(check, job)
+		}
+		req.GuardSessionPublication = func(check context.Context, publish func() error) error {
+			return store.WithSessionPublicationAuthorization(check, job, publish)
+		}
+		req.AuthorizeWork = req.AuthorizeSessionWork
+		req.AuthorizeResult = req.AuthorizeSessionResult
+		req.GuardPublication = req.GuardSessionPublication
+	} else {
+		if req.Mode == engine.ExtractModeDocuments {
+			docIDs := slices.Clone(req.DocIDs)
+			if err := store.CheckDocumentExtractionWork(ctx, job, docIDs); err != nil {
+				return engine.ExtractResult{}, extractionBeforeRequest(err)
+			}
+			req.AuthorizeWork = func(check context.Context) error {
+				return store.CheckDocumentExtractionWork(check, job, docIDs)
+			}
+			req.AuthorizeResult = req.AuthorizeWork
+			req.GuardPublication = func(check context.Context, publish func() error) error {
+				return store.WithDocumentPublicationAuthorization(check, job, docIDs, publish)
+			}
+		}
+		if err := store.BeginSessionExtractionRequest(ctx, job); err != nil {
+			if errors.Is(err, domain.ErrToolGraphExtractionSkipped) {
+				return engine.ExtractResult{}, errExtractionSkippedNoEntries
+			}
+			return engine.ExtractResult{}, extractionBeforeRequest(err)
+		}
 	}
 	req.AttemptID = job.AttemptID
 	req.OnEnginePhase = func(phase string) error {
@@ -699,9 +873,13 @@ func runCaptureExtraction(ctx context.Context, store *domain.Store, runner engin
 			}
 		}
 	}
-	var failure *engine.EngineError
-	if dispatched.Load() && errors.As(err, &failure) && failure.StatusCode == 0 && failure.Code == "unavailable" {
-		err = errors.Join(errExtractionResultUnconfirmed, err)
+	if dispatched.Load() && err != nil && !isPreDispatchError(err) {
+		var failure *engine.EngineError
+		transportUnavailable := errors.As(err, &failure) && failure.StatusCode == 0 && failure.Code == "unavailable"
+		lostModelResult := result.ModelCalls > 0 && result.Failure != nil && result.Failure.Code == "model_unavailable"
+		if transportUnavailable || lostModelResult {
+			err = errors.Join(errExtractionResultUnconfirmed, err)
+		}
 	}
 	return result, err
 }
@@ -788,6 +966,20 @@ func runImmediateCaptureExtractionAttempt(ctx context.Context, store *domain.Sto
 		}
 		return nil, false, err
 	}
+	if req.Mode == engine.ExtractModeSessions {
+		var deferred bool
+		var deferErr error
+		state, message, deferred, deferErr = settleSessionExtractionRetry(finish, store, job, time.Now(), state, message, result, covered, err)
+		if deferErr != nil {
+			return nil, false, errors.Join(err, deferErr)
+		}
+		if deferred {
+			return nil, false, errSessionExtractionBackoff
+		}
+		if code, _ := sessionExtractionRetryClass(err); state == "failed" && code != "" {
+			err = &engine.EngineError{Code: code}
+		}
+	}
 	allConfirmed, persistErr := store.CompleteExtractionWithCatalog(finish, job, state, message, result.PipelineRunID, covered, effectivePublish)
 	if persistErr != nil {
 		return nil, false, errors.Join(err, persistErr)
@@ -867,28 +1059,13 @@ func (w *InboxWorker) heavySlotsAvailableLocked() bool {
 // Claim and fail in one statement so an interrupted sweep cannot leave a
 // locally rejected item in processing or alter its capture payload.
 func (w *InboxWorker) failPendingUnsupportedToolGraph(ctx context.Context) (bool, error) {
-	now := domain.NowUTCMicro()
-	res, err := w.cfg.Store.DB().ExecContext(ctx, `UPDATE conversation SET status='failed',
-		attempts=attempts+1,last_error='unsupported_capability',last_error_at=?,updated_at=?,
-		capture_phase=CASE WHEN capture_phase='saved' THEN 'saved' ELSE 'failed' END,
-		capture_phase_at=CASE WHEN capture_phase='saved' THEN capture_phase_at ELSE ? END
-		WHERE record_kind='message' AND id=(
-			SELECT ci.id FROM capture_work_messages ci
-			WHERE ci.status='pending'
-			  AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(ci.payload_json)
-			    THEN ci.payload_json ELSE '{}' END) WHERE LOWER(key)='extract_mode' AND value='tool_graph')
-			  AND EXISTS (SELECT 1 FROM registered_projects p WHERE p.id=ci.project_id
-			    AND memlane_catalog_identity(p.dataset_id)=memlane_catalog_identity(ci.dataset_id))
-			ORDER BY ci.created_at,ci.message_row_id LIMIT 1
-		)`, now, now, now)
-	if err != nil {
-		return false, err
-	}
-	count, err := res.RowsAffected()
-	return count != 0, err
+	return w.cfg.Store.FailPendingUnsupportedToolGraph(ctx)
 }
 
 func (w *InboxWorker) ProcessOnce(ctx context.Context) (bool, error) {
+	if w.cfg.Unified != nil {
+		return w.processUnifiedOnce(ctx)
+	}
 	if err := w.cfg.Store.PromoteDueSessionExtractions(ctx, w.clock()); err != nil {
 		return false, err
 	}
@@ -1306,11 +1483,7 @@ func (w *InboxWorker) dropConflictReview(datasetID string) {
 }
 
 func (w *InboxWorker) isManagedProjectDataset(ctx context.Context, datasetID string) (bool, error) {
-	var exists bool
-	err := w.cfg.Store.DB().QueryRowContext(ctx,
-		`SELECT EXISTS(SELECT 1 FROM registered_projects WHERE memlane_catalog_identity(dataset_id)=memlane_catalog_identity(?))`,
-		datasetID).Scan(&exists)
-	return exists, err
+	return w.cfg.Store.IsManagedProjectDataset(ctx, datasetID)
 }
 
 func (w *InboxWorker) completeConflictReview(datasetID string, gen uint64) {
@@ -1356,44 +1529,7 @@ func (w *InboxWorker) advanceConflictReviewBackoff(datasetID string) {
 }
 
 func (w *InboxWorker) hasClaimableRegularWork(ctx context.Context, now time.Time) (bool, error) {
-	if now.IsZero() {
-		now = time.Now()
-	}
-	nowStr := domain.FormatUTCMicro(now)
-	var exists bool
-	err := w.cfg.Store.DB().QueryRowContext(ctx, `SELECT (
-		EXISTS (
-			SELECT 1 FROM capture_messages ci
-			WHERE ci.status='pending'
-			  AND EXISTS (
-				  SELECT 1 FROM registered_projects p
-				  WHERE p.id=ci.project_id AND memlane_catalog_identity(p.dataset_id)=memlane_catalog_identity(ci.dataset_id)
-			  )
-		)
-		OR EXISTS (
-			SELECT 1 FROM capture_messages sf
-			WHERE sf.extract_target IN ('session','session_end') AND sf.extract_work_phase IN ('queued','debouncing')
-			  AND (sf.extract_ready_at='' OR sf.extract_ready_at<=?)
-			  AND EXISTS (
-				  SELECT 1 FROM registered_projects p
-				  WHERE p.id=sf.project_id AND memlane_catalog_identity(p.dataset_id)=memlane_catalog_identity(sf.dataset_id)
-			  )
-			  AND NOT EXISTS (
-				  SELECT 1 FROM capture_messages ci
-				  WHERE ci.dataset_id=sf.dataset_id AND ci.session_id=sf.session_id
-					AND ci.status IN ('pending','processing','failed') AND ci.receipt_status<>'saved'
-					AND EXISTS (SELECT 1 FROM registered_projects p2 WHERE p2.id=ci.project_id AND memlane_catalog_identity(p2.dataset_id)=memlane_catalog_identity(ci.dataset_id))
-			  )
-		)
-		OR EXISTS (
-			SELECT 1 FROM catalog_dataset_states cps
-			WHERE cps.publish_phase='pending' AND (
-				memlane_catalog_identity(cps.dataset_id) IN (SELECT memlane_catalog_identity(dataset_id) FROM registered_projects WHERE dataset_id<>'')
-				OR memlane_catalog_identity(cps.dataset_id) IN (SELECT memlane_catalog_identity(dataset_id) FROM common_config WHERE dataset_id<>'')
-			)
-		)
-	)`, nowStr).Scan(&exists)
-	return exists, err
+	return w.cfg.Store.HasClaimableRegularWork(ctx, now)
 }
 
 func (w *InboxWorker) runConflictReview(ctx context.Context, datasetID string, dirtyGen uint64) (bool, error) {
@@ -1424,11 +1560,12 @@ func (w *InboxWorker) runConflictReview(ctx context.Context, datasetID string, d
 	}
 	started := w.clock()
 	extracted, err := w.cfg.Engine.Extract(ctx, engine.ExtractRequest{
-		Scope:               engine.Scope{DatasetID: datasetID},
-		DocIDs:              nil,
-		ExpectedModelDigest: model,
-		OutputLanguage:      w.cfg.OutputLanguage,
-		Mode:                engine.ExtractModeConflictReview,
+		Scope:                   engine.Scope{DatasetID: datasetID},
+		DocIDs:                  nil,
+		ExpectedModelDigest:     model,
+		OutputLanguage:          w.cfg.OutputLanguage,
+		Mode:                    engine.ExtractModeConflictReview,
+		AutomaticConflictReview: true,
 	})
 	dur := w.clock().Sub(started)
 	if err != nil {
@@ -1468,8 +1605,10 @@ func (w *InboxWorker) runConflictReview(ctx context.Context, datasetID string, d
 }
 
 func (w *InboxWorker) finishPendingCatalogPublish(ctx context.Context, st domain.CatalogPublishState) (bool, error) {
+	started := domain.NowUTCMicro()
 	err := w.syncDatasetCatalog(ctx, st.DatasetID)
 	if err == nil {
+		w.recordDatasetPublished(st.DatasetID, started)
 		return true, nil
 	}
 	if errors.Is(err, context.Canceled) && w.isStopping() {
@@ -1506,19 +1645,23 @@ func (w *InboxWorker) finishInboxItem(ctx context.Context, item domain.CaptureIn
 	if w.cfg.SessionExtractFallback <= 0 &&
 		item.Kind == string(engine.IngestKindCaptureQA) && item.SessionID != "" {
 		var primary inboxPayload
-		if json.Unmarshal([]byte(item.PayloadJSON), &primary) == nil &&
+		if decodeJSONWithNumbers([]byte(item.PayloadJSON), &primary) == nil &&
 			(primary.ExtractMode == "" || primary.ExtractMode == captureExtractDefault) {
-			if siblings, claimErr := w.cfg.Store.ClaimPendingSessionQAItems(ctx, item.DatasetID, item.SessionID, maxDirectSessionQABatch-1); claimErr == nil && len(siblings) > 0 {
+			explicit := isExplicitRememberPayload(item.PayloadJSON)
+			if siblings, claimErr := w.cfg.Store.ClaimPendingSessionQAItems(ctx, item, maxDirectSessionQABatch-1); claimErr == nil && len(siblings) > 0 {
 				var matching []domain.CaptureInboxItem
 				for _, sib := range siblings {
 					var p inboxPayload
-					if json.Unmarshal([]byte(sib.PayloadJSON), &p) == nil &&
+					if sib.AgentID == item.AgentID && isExplicitRememberPayload(sib.PayloadJSON) == explicit &&
+						decodeJSONWithNumbers([]byte(sib.PayloadJSON), &p) == nil &&
 						(p.ExtractMode == "" || p.ExtractMode == captureExtractDefault) &&
 						p.EngineUserID == primary.EngineUserID {
 						matching = append(matching, sib)
 					} else {
 						requeueCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-						_ = w.cfg.Store.RequeueInboxItem(requeueCtx, sib.ID)
+						if _, err := w.cfg.Store.RequeueInboxItemAttemptWithStatus(requeueCtx, sib); err == nil {
+							w.recordTaskStateChanged(sib.ID)
+						}
 						cancel()
 					}
 				}
@@ -1532,6 +1675,7 @@ func (w *InboxWorker) finishInboxItem(ctx context.Context, item domain.CaptureIn
 	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	if errors.Is(err, errExtractionResultUnconfirmed) || errors.Is(err, errArchiveDeliveryUnconfirmed) {
+		w.recordTaskStateChanged(item.ID)
 		return true, nil
 	}
 	var pubErr *catalogPublishError
@@ -1545,6 +1689,7 @@ func (w *InboxWorker) finishInboxItem(ctx context.Context, item domain.CaptureIn
 		if persistErr := w.cfg.Store.CompleteInboxAfterCatalogAttempt(finish, item.ID, pubErr.datasetID, pubErr.projectID, status, errText, catalogAttemptFromError(pubErr.err)); persistErr != nil {
 			return true, errors.Join(pubErr, persistErr)
 		}
+		w.recordTaskPublishDeferred(item.ID, item.DatasetID)
 		log.Printf("gateway inbox finish item=%s lane=%s kind=%s dataset=%s session=%s status=catalog_%s elapsed_ms=%d cooldown_ms=%d",
 			item.ID, lane, item.Kind, item.DatasetID, item.SessionID, status, time.Since(started).Milliseconds(), cooldownDur.Milliseconds())
 		if status == "pending" {
@@ -1556,17 +1701,27 @@ func (w *InboxWorker) finishInboxItem(ctx context.Context, item domain.CaptureIn
 		return true, nil
 	}
 	if isToolGraphCleanupPending(err) {
-		return false, w.cfg.Store.DeferToolGraphBlockedInboxItem(finish, item.ID)
+		err := w.cfg.Store.DeferToolGraphBlockedInboxItem(finish, item.ID)
+		if err == nil {
+			w.recordTaskStateChanged(item.ID)
+		}
+		return false, err
+	}
+	if errors.Is(err, errSessionExtractionBackoff) {
+		w.recordTaskStateChanged(item.ID)
+		return true, nil
 	}
 	if errors.Is(err, errExtractionPausedModelUnverified) || (errors.Is(err, context.Canceled) && w.isStopping()) {
 		if requeueErr := w.cfg.Store.RequeueInboxItem(finish, item.ID); requeueErr != nil {
 			return true, requeueErr
 		}
+		w.recordTaskStateChanged(item.ID)
 		log.Printf("gateway inbox finish item=%s lane=%s kind=%s dataset=%s session=%s status=requeued elapsed_ms=%d",
 			item.ID, lane, item.Kind, item.DatasetID, item.SessionID, time.Since(started).Milliseconds())
 		return false, nil
 	}
-	if err != nil {
+	archivedBeforeDispatch := errors.Is(err, errTraceArchivedBeforeDispatch)
+	if err != nil && !archivedBeforeDispatch {
 		sanitized := sanitizeError(err)
 		if errors.Is(err, engine.ErrUnsupportedCapability) {
 			sanitized = "unsupported_capability"
@@ -1574,6 +1729,7 @@ func (w *InboxWorker) finishInboxItem(ctx context.Context, item domain.CaptureIn
 		if persistErr := w.cfg.Store.MarkInboxFailed(finish, item.ID, sanitized); persistErr != nil {
 			return true, errors.Join(err, persistErr)
 		}
+		w.recordTaskStateChanged(item.ID)
 		log.Printf("gateway inbox finish item=%s lane=%s kind=%s dataset=%s session=%s status=failed elapsed_ms=%d err=%s",
 			item.ID, lane, item.Kind, item.DatasetID, item.SessionID, time.Since(started).Milliseconds(), sanitized)
 		if w.hasQueuedSessionFlushes() {
@@ -1581,8 +1737,13 @@ func (w *InboxWorker) finishInboxItem(ctx context.Context, item domain.CaptureIn
 		}
 		return true, nil
 	}
-	if err := w.cfg.Store.MarkInboxSucceeded(finish, item.ID); err != nil {
-		return true, err
+	if !archivedBeforeDispatch {
+		if err := w.cfg.Store.MarkInboxSucceeded(finish, item.ID); err != nil {
+			return true, err
+		}
+		w.recordTaskPublished(item.ID, item.DatasetID)
+	} else {
+		w.recordTaskStateChanged(item.ID)
 	}
 	if !fastLane {
 		log.Printf("gateway inbox finish item=%s lane=%s kind=%s dataset=%s session=%s status=succeeded elapsed_ms=%d cooldown_ms=%d",
@@ -1609,7 +1770,11 @@ func (w *InboxWorker) finishCoalescedSessionQABatch(ctx context.Context, batch [
 		defer cancel()
 		var combined error
 		for _, it := range items {
-			combined = errors.Join(combined, w.cfg.Store.RequeueInboxItem(finish, it.ID))
+			if err := w.cfg.Store.RequeueInboxItem(finish, it.ID); err != nil {
+				combined = errors.Join(combined, err)
+			} else {
+				w.recordTaskStateChanged(it.ID)
+			}
 		}
 		return combined != nil, combined
 	}
@@ -1618,20 +1783,26 @@ func (w *InboxWorker) finishCoalescedSessionQABatch(ctx context.Context, batch [
 		defer cancel()
 		var combined error
 		for _, it := range items {
-			combined = errors.Join(combined, w.cfg.Store.DeferToolGraphBlockedInboxItem(finish, it.ID))
+			if err := w.cfg.Store.DeferToolGraphBlockedInboxItem(finish, it.ID); err != nil {
+				combined = errors.Join(combined, err)
+			} else {
+				w.recordTaskStateChanged(it.ID)
+			}
 		}
 		return false, combined
 	}
 	markFailedOne := func(id, reason string) {
 		finish, cancel := newFinish()
 		defer cancel()
-		_ = w.cfg.Store.MarkInboxFailed(finish, id, reason)
+		if err := w.cfg.Store.MarkInboxFailed(finish, id, reason); err == nil {
+			w.recordTaskStateChanged(id)
+		}
 	}
 
 	ingested := make([]domain.CaptureInboxItem, 0, len(batch))
 	for i, it := range batch {
 		var payload inboxPayload
-		if err := json.Unmarshal([]byte(it.PayloadJSON), &payload); err != nil {
+		if err := decodeJSONWithNumbers([]byte(it.PayloadJSON), &payload); err != nil {
 			markFailedOne(it.ID, sanitizeError(fmt.Errorf("decode inbox: %w", err)))
 			continue
 		}
@@ -1648,6 +1819,8 @@ func (w *InboxWorker) finishCoalescedSessionQABatch(ctx context.Context, batch [
 			}
 			if !errors.Is(err, errArchiveDeliveryUnconfirmed) {
 				markFailedOne(it.ID, sanitizeError(err))
+			} else {
+				w.recordTaskStateChanged(it.ID)
 			}
 			continue
 		}
@@ -1668,7 +1841,11 @@ func (w *InboxWorker) finishCoalescedSessionQABatch(ctx context.Context, batch [
 		defer cancel()
 		var combined error
 		for _, it := range ingested {
-			combined = errors.Join(combined, w.cfg.Store.MarkInboxFailed(finish, it.ID, sanitizeError(err)))
+			if err := w.cfg.Store.MarkInboxFailed(finish, it.ID, sanitizeError(err)); err != nil {
+				combined = errors.Join(combined, err)
+			} else {
+				w.recordTaskStateChanged(it.ID)
+			}
 		}
 		return true, combined
 	}
@@ -1682,7 +1859,10 @@ func (w *InboxWorker) finishCoalescedSessionQABatch(ctx context.Context, batch [
 		Mode:                engine.ExtractModeSessions,
 	}, w.cfg.Projector != nil)
 	extractDur := w.clock().Sub(extractStart)
-	if errors.Is(err, errExtractionResultUnconfirmed) {
+	if errors.Is(err, errExtractionResultUnconfirmed) || errors.Is(err, errSessionExtractionBackoff) {
+		for _, it := range ingested {
+			w.recordTaskStateChanged(it.ID)
+		}
 		return true, nil
 	}
 	if err != nil {
@@ -1705,7 +1885,11 @@ func (w *InboxWorker) finishCoalescedSessionQABatch(ctx context.Context, batch [
 		errText := sanitizeError(fmt.Errorf("extract inbox: %w", err))
 		var combined error
 		for _, it := range ingested {
-			combined = errors.Join(combined, w.cfg.Store.MarkInboxFailed(finish, it.ID, errText))
+			if err := w.cfg.Store.MarkInboxFailed(finish, it.ID, errText); err != nil {
+				combined = errors.Join(combined, err)
+			} else {
+				w.recordTaskStateChanged(it.ID)
+			}
 		}
 		log.Printf("gateway inbox batch dataset=%s session=%s batch_size=%d status=failed extract_ms=%d total_ms=%d err=%s",
 			head.DatasetID, head.SessionID, len(ingested), extractDur.Milliseconds(), time.Since(started).Milliseconds(), errText)
@@ -1731,10 +1915,12 @@ func (w *InboxWorker) finishCoalescedSessionQABatch(ctx context.Context, batch [
 		if persistErr := w.cfg.Store.CompleteInboxAfterCatalogAttempt(finish, head.ID, head.DatasetID, head.ProjectID, status, errText, catalogAttemptFromError(pubErr)); persistErr != nil {
 			return true, errors.Join(pubErr, persistErr)
 		}
+		w.recordTaskPublishDeferred(head.ID, head.DatasetID)
 		for _, it := range ingested[1:] {
 			if markErr := w.cfg.Store.MarkInboxSucceeded(finish, it.ID); markErr != nil {
 				return true, markErr
 			}
+			w.recordTaskPublishDeferred(it.ID, it.DatasetID)
 		}
 		log.Printf("gateway inbox batch dataset=%s session=%s batch_size=%d status=catalog_%s extract_ms=%d cooldown_ms=%d total_ms=%d",
 			head.DatasetID, head.SessionID, len(ingested), status, extractDur.Milliseconds(), cooldownDur.Milliseconds(), time.Since(started).Milliseconds())
@@ -1752,6 +1938,7 @@ func (w *InboxWorker) finishCoalescedSessionQABatch(ctx context.Context, batch [
 		if err := w.cfg.Store.MarkInboxSucceeded(finish, it.ID); err != nil {
 			return true, err
 		}
+		w.recordTaskPublished(it.ID, it.DatasetID)
 		if n := w.completedSincePrune.Add(1); n%int64(w.pruneInterval()) == 0 {
 			if _, pruneErr := w.PruneSucceededPayloads(finish, w.pruneRetention()); pruneErr != nil {
 				log.Printf("gateway inbox auto prune succeeded payloads: %s", sanitizeError(pruneErr))
@@ -1793,6 +1980,10 @@ func (w *InboxWorker) finishSessionFlushJob(ctx context.Context, job domain.Sess
 		covered = extracted.CoveredEntryIDs
 	}
 	result, message := extractionCompletion(extracted, err, covered)
+	result, message, deferred, deferErr := settleSessionExtractionRetry(finish, w.cfg.Store, job, w.clock(), result, message, extracted, covered, err)
+	if deferErr != nil || deferred {
+		return true, deferErr
+	}
 	if result == "queued" {
 		w.advanceExtractBackoff()
 	}
@@ -1815,6 +2006,48 @@ func (w *InboxWorker) finishSessionFlushJob(ctx context.Context, job domain.Sess
 	return true, nil
 }
 
+func settleSessionExtractionRetry(ctx context.Context, store *domain.Store, job domain.SessionFlushJob, now time.Time, state, message string,
+	result engine.ExtractResult, covered []string, err error) (string, string, bool, error) {
+	if state != "failed" || len(covered) > 0 || isRetryableEnginePause(err) {
+		return state, message, false, nil
+	}
+	code, transient := sessionExtractionRetryClass(err)
+	if code == "" {
+		return state, message, false, nil
+	}
+	if !transient {
+		return "failed", code, false, nil
+	}
+	deferred, persistErr := store.DeferTransientSessionExtraction(ctx, job, now, code, result.PipelineRunID)
+	return "failed", code, deferred, persistErr
+}
+
+// sessionExtractionRetryClass is used after the unknown-result check.
+func sessionExtractionRetryClass(err error) (code string, transient bool) {
+	if err == nil || errors.Is(err, errExtractionNotStarted) || errors.Is(err, context.Canceled) {
+		return "", false
+	}
+	var status int
+	var remote *engine.EngineError
+	var bridged *bridge.BridgeError
+	if errors.As(err, &remote) {
+		status = remote.StatusCode
+	} else if errors.As(err, &bridged) {
+		status = bridged.HTTPStatus()
+	}
+	structuredCode := extractionErrorCode(err)
+	if code, transient := engine.ExtractionCompletionClass(structuredCode, status); code != "" || structuredCode != "" {
+		return code, transient
+	}
+	switch {
+	case errors.Is(err, bridge.ErrRemoteInterrupted):
+		return "temporary_disconnect", true
+	case errors.Is(err, context.DeadlineExceeded) && isPreDispatchError(err):
+		return "deadline_exceeded", true
+	}
+	return "", false
+}
+
 func extractionCompletion(result engine.ExtractResult, err error, covered []string) (state, message string) {
 	switch {
 	case err == nil && result.OK:
@@ -1823,10 +2056,12 @@ func extractionCompletion(result engine.ExtractResult, err error, covered []stri
 		return "queued", ""
 	case err != nil && (extractionTransportUnconfirmed(err) || len(covered) > 0):
 		return "unknown", sanitizeError(err)
+	case isPreDispatchCancellation(err):
+		return "queued", ""
 	case errors.Is(err, errExtractionPausedModelUnverified) || isRetryableEnginePause(err):
 		return "queued", sanitizeError(err)
 	case err != nil:
-		return "failed", sanitizeError(err)
+		return "failed", sessionExtractionFailureDetails(result, err)
 	case len(covered) > 0:
 		return "unknown", "engine coverage unconfirmed"
 	default:
@@ -1834,16 +2069,75 @@ func extractionCompletion(result engine.ExtractResult, err error, covered []stri
 	}
 }
 
+func sessionExtractionFailureDetails(result engine.ExtractResult, err error) string {
+	message := sanitizeError(err)
+	detail := result.Failure
+	if detail == nil || detail.Group <= 0 {
+		return message
+	}
+	location := fmt.Sprintf("group %d", detail.Group)
+	if detail.Field != "" {
+		location += " " + detail.Field
+	}
+	if detail.SourcePosition > 0 {
+		location += fmt.Sprintf(" source %d", detail.SourcePosition)
+	}
+	if detail.OtherPosition > 0 {
+		location += fmt.Sprintf(" matched source %d", detail.OtherPosition)
+	}
+	return sanitizeError(fmt.Errorf("%s %s (%d pending, %d reused, %d model calls): %s",
+		location, detail.Code, result.PendingGroups, result.ReusedGroups, result.ModelCalls, message))
+}
+
+type completionPhaseError interface {
+	CompletionPhase() string
+}
+
+func errorCompletionPhase(err error) string {
+	var phased completionPhaseError
+	if errors.As(err, &phased) {
+		return phased.CompletionPhase()
+	}
+	return ""
+}
+
+func extractionErrorCode(err error) string {
+	var engineErr *engine.EngineError
+	if errors.As(err, &engineErr) && engineErr.Code != "" {
+		return engineErr.Code
+	}
+	var bridgeErr *bridge.BridgeError
+	if errors.As(err, &bridgeErr) {
+		return bridgeErr.Code
+	}
+	return ""
+}
+
+func isCleanupUnknownError(err error) bool {
+	return errors.Is(err, bridge.ErrCleanupUnknown) || strings.HasSuffix(extractionErrorCode(err), "_process_cleanup_unknown")
+}
+
+func isPreDispatchError(err error) bool {
+	return !isCleanupUnknownError(err) && errorCompletionPhase(err) == string(bridge.DispatchPhasePreDispatch)
+}
+
+func isPreDispatchCancellation(err error) bool {
+	return isPreDispatchError(err) && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded))
+}
+
 func extractionTransportUnconfirmed(err error) bool {
-	if errors.Is(err, errExtractionResultUnconfirmed) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if isCleanupUnknownError(err) || errors.Is(err, errExtractionResultUnconfirmed) {
 		return true
 	}
-	var failure *engine.EngineError
-	if errors.As(err, &failure) {
-		switch failure.Code {
-		case "engine_timeout", "extract_timeout", "provider_timeout", "session_materials_expired", "codex_process_cleanup_unknown":
-			return true
-		}
+	if isPreDispatchError(err) {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	switch extractionErrorCode(err) {
+	case "engine_timeout", "extract_timeout", "provider_timeout", "session_materials_expired":
+		return true
 	}
 	return false
 }
@@ -1859,6 +2153,7 @@ func (w *InboxWorker) ingestInboxItem(ctx context.Context, item domain.CaptureIn
 	if key == "" {
 		key = item.ID
 	}
+	var replayCandidate bool
 	if item.CaptureKey != "" {
 		receipt, rErr := w.cfg.Store.GetCaptureReceipt(ctx, item.CaptureKey)
 		if rErr == nil && receipt.Status == "saved" && receipt.EntryID != "" {
@@ -1868,6 +2163,19 @@ func (w *InboxWorker) ingestInboxItem(ctx context.Context, item domain.CaptureIn
 			return receipt.EntryID, nil
 		} else if rErr != nil && !errors.Is(rErr, domain.ErrNotFound) {
 			return "", fmt.Errorf("lookup capture receipt: %w", rErr)
+		}
+		replayCandidate = rErr == nil && receipt.Status == "pending" && receipt.EntryID == "" &&
+			receipt.DatasetID == item.DatasetID && receipt.SessionID == item.SessionID &&
+			receipt.MessageID == item.MessageID && receipt.EntryType == item.Kind
+	}
+	if item.Kind == string(engine.IngestKindDocument) && item.AgentID != "" &&
+		(payload.ExtractMode == "" || payload.ExtractMode == captureExtractDefault) {
+		acl, err := w.cfg.Store.EvaluateProjectACL(ctx, item.ProjectID, item.AgentID)
+		if err != nil {
+			return "", err
+		}
+		if acl.Access != domain.AccessMaintain {
+			return "", domain.ErrForbidden
 		}
 	}
 	if item.Kind == string(engine.IngestKindCaptureQA) || item.Kind == string(engine.IngestKindCaptureTrace) {
@@ -1883,9 +2191,8 @@ func (w *InboxWorker) ingestInboxItem(ctx context.Context, item domain.CaptureIn
 		if err != nil {
 			return "", err
 		}
-		var archived, manual bool
-		if err := w.cfg.Store.DB().QueryRowContext(ctx, `SELECT delivery_policy_version<>'',archive_manual_requested_at<>''
-			FROM capture_messages WHERE id=?`, item.ID).Scan(&archived, &manual); err != nil {
+		archived, manual, err := w.cfg.Store.ArchiveDeliveryFlags(ctx, item.ID)
+		if err != nil {
 			return "", err
 		}
 		if acl.Access != domain.AccessMaintain || archived && !manual && !acl.CanAutoProcess {
@@ -1899,6 +2206,30 @@ func (w *InboxWorker) ingestInboxItem(ctx context.Context, item domain.CaptureIn
 				return "", err
 			}
 			return "", errArchiveDeliveryUnconfirmed
+		}
+	}
+	if replayCandidate && item.Kind == string(engine.IngestKindCaptureTrace) && item.Status == "processing" &&
+		item.Attempts > 1 && len(payload.SourceMeta.NodeSet) > 0 {
+		persisted, err := w.cfg.Store.GetInboxItem(ctx, item.ID)
+		if err != nil {
+			return "", fmt.Errorf("verify trace replay claim: %w", err)
+		}
+		// This capability is minted only for a persisted retry. Native must
+		// independently prove a matching pre-upgrade UUIDv4 write.
+		_, stampErr := time.Parse(time.RFC3339Nano, persisted.CreatedAt)
+		if persisted == item && stampErr == nil {
+			var original inboxPayload
+			if err := decodeJSONWithNumbers([]byte(persisted.PayloadJSON), &original); err != nil {
+				return "", fmt.Errorf("verify trace replay payload: %w", err)
+			}
+			originalKey := original.IdempotencyKey
+			if originalKey == "" {
+				originalKey = persisted.CaptureKey
+			}
+			ctx = legacyTraceReplayContext{Context: ctx, item: persisted, request: engine.IngestRequest{
+				Scope: engine.Scope{DatasetID: persisted.DatasetID, UserID: original.EngineUserID},
+				Kind:  engine.IngestKindCaptureTrace, IdempotencyKey: originalKey, Content: original.Content, SourceMeta: original.SourceMeta,
+			}}
 		}
 	}
 	result, err := w.cfg.Engine.Ingest(ctx, engine.IngestRequest{Scope: scope, Kind: engine.IngestKind(item.Kind),
@@ -1938,6 +2269,18 @@ func (w *InboxWorker) ingestInboxItem(ctx context.Context, item domain.CaptureIn
 	return docID, nil
 }
 
+// legacyTraceReplayContext is an in-process capability bound to the original
+// persisted inbox request. HTTP payloads cannot attach it to an ingest.
+type legacyTraceReplayContext struct {
+	context.Context
+	item    domain.CaptureInboxItem
+	request engine.IngestRequest
+}
+
+func (c legacyTraceReplayContext) LegacyTraceReplay(req engine.IngestRequest, session string) (createdAt string, ok bool) {
+	return c.item.CreatedAt, session == c.item.SessionID && reflect.DeepEqual(req, c.request)
+}
+
 func targetCaptureExtraction(req *engine.ExtractRequest, kind engine.IngestKind, sessionID, docID string) {
 	if kind == engine.IngestKindDocument {
 		req.Mode, req.DocIDs = engine.ExtractModeDocuments, []string{docID}
@@ -1948,7 +2291,7 @@ func targetCaptureExtraction(req *engine.ExtractRequest, kind engine.IngestKind,
 
 func (w *InboxWorker) process(ctx context.Context, item domain.CaptureInboxItem, fastLane bool) (cooldownDur time.Duration, err error) {
 	var payload inboxPayload
-	if err := json.Unmarshal([]byte(item.PayloadJSON), &payload); err != nil {
+	if err := decodeJSONWithNumbers([]byte(item.PayloadJSON), &payload); err != nil {
 		return 0, fmt.Errorf("decode inbox: %w", err)
 	}
 	if len(payload.Content) == 0 || string(payload.Content) == "null" {
@@ -1971,6 +2314,15 @@ func (w *InboxWorker) process(ctx context.Context, item domain.CaptureInboxItem,
 			return 0, err
 		}
 		skipToolGraph = !allowed
+		if skipToolGraph && isTrace {
+			archived, err := w.cfg.Store.ArchiveDisabledClaimedTrace(ctx, item)
+			if err != nil {
+				return 0, err
+			}
+			if archived {
+				return 0, errTraceArchivedBeforeDispatch
+			}
+		}
 		if skipToolGraph && item.Kind != string(engine.IngestKindDocument) {
 			return 0, w.cfg.Store.SkipInboxToolGraphExtraction(ctx, item)
 		}
@@ -1980,6 +2332,15 @@ func (w *InboxWorker) process(ctx context.Context, item domain.CaptureInboxItem,
 	}
 	scope := engine.Scope{DatasetID: item.DatasetID, UserID: payload.EngineUserID}
 	docID, err := w.ingestInboxItem(ctx, item, payload, fastLane)
+	if err == nil && docID == "" && isTrace {
+		current, lookupErr := w.cfg.Store.GetInboxItem(ctx, item.ID)
+		if lookupErr != nil {
+			return 0, lookupErr
+		}
+		if current.Status == "succeeded" {
+			return 0, errTraceArchivedBeforeDispatch
+		}
+	}
 	if err != nil || docID == "" {
 		return 0, err
 	}
@@ -1997,7 +2358,7 @@ func (w *InboxWorker) process(ctx context.Context, item domain.CaptureInboxItem,
 	// Tools count toward the next closed Q&A turn. Trace-only sessions wait for an answer.
 	sessionMaterial := item.Kind == string(engine.IngestKindCaptureQA) || isTraceOnly
 	if w.cfg.SessionExtractFallback > 0 && sessionMaterial && mode == captureExtractDefault &&
-		item.SessionID != "" && payload.EngineUserID == "" {
+		item.SessionID != "" && payload.EngineUserID == "" && !isExplicitRememberPayload(item.PayloadJSON) {
 		ready, err := w.cfg.Store.ScheduleSessionMaterial(ctx, item, w.clock(), w.cfg.SessionExtractFallback, w.cfg.SessionExtractBatchSize)
 		if err != nil {
 			return 0, fmt.Errorf("schedule session material: %w", err)
@@ -2070,7 +2431,7 @@ func (w *InboxWorker) probeModelGateNonBlocking(ctx context.Context) (busy bool,
 		return true, true
 	}
 	w.server.generationMu.Unlock()
-	if w.server.startupModelError() != "" {
+	if w.server != nil && w.server.startupModelError() != "" {
 		return false, true
 	}
 	if hasPending, err := w.server.hasPendingGenerationHandoffs(ctx); err == nil && hasPending {
@@ -2102,30 +2463,39 @@ func isRetryableModelConflict(err error) bool {
 }
 
 func isRetryableEnginePause(err error) bool {
-	if err == nil || errors.Is(err, engine.ErrUnsupportedCapability) {
+	if err == nil || isCleanupUnknownError(err) || errors.Is(err, engine.ErrUnsupportedCapability) {
 		return false
 	}
 	if errors.Is(err, errExtractionNotStarted) {
 		return true
 	}
 	// A dispatched extraction with no confirmed result goes through read-only reconciliation.
-	if errors.Is(err, errExtractionResultUnconfirmed) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, errExtractionResultUnconfirmed) || (errors.Is(err, context.DeadlineExceeded) && !isPreDispatchError(err)) {
 		return false
 	}
-	if isRetryableModelConflict(err) {
+	if errors.Is(err, bridge.ErrPoolClosing) {
+		return isPreDispatchError(err)
+	}
+	if errors.Is(err, bridge.ErrRemoteInterrupted) || errors.Is(err, bridge.ErrIdleTimeout) || errors.Is(err, bridge.ErrTurnTimeout) {
+		return false
+	}
+	switch extractionErrorCode(err) {
+	case "bridge_busy", "bridge_inactive", "generation_not_configured", "generation_handoff_in_progress",
+		"codex_process_unavailable", "pi_process_unavailable", "antigravity_process_unavailable", "tool_graph_cleanup_pending":
+		return true
+	case "codex_model_unavailable", "official_extract_failed", "bridge_turn_timeout_invalid", "codex_authentication_required",
+		"traex_tools_not_isolated", "codex_timeout", "pi_timeout", "antigravity_timeout", "traex_timeout", "codex_schema_failed":
+		return false
+	}
+	if isPreDispatchCancellation(err) || isRetryableModelConflict(err) {
 		return true
 	}
 	var engErr *engine.EngineError
 	if errors.As(err, &engErr) && engErr != nil {
-		if engErr.Code == "official_extract_failed" {
-			return false
-		}
 		if engErr.StatusCode == http.StatusTooManyRequests && engErr.Code == "rate_or_quota_limit" {
 			return true
 		}
-		if engErr.StatusCode == http.StatusServiceUnavailable ||
-			engErr.Code == "generation_not_configured" ||
-			engErr.Code == "engine_unavailable" {
+		if engErr.Code == "engine_unavailable" {
 			return true
 		}
 		// HTTP 500 (e.g. CogneeSystemError during extraction) and other non-503 HTTP errors
@@ -2211,6 +2581,61 @@ func (w *InboxWorker) expectedDigest(ctx context.Context) (string, error) {
 
 var errRetryEngine = errors.New("project retry engine operation")
 
+type interruptedSessionExtractionReader interface {
+	CanResumeInterruptedSessionExtraction(context.Context, engine.ExtractRequest) (bool, error)
+}
+
+func (w *InboxWorker) confirmInterruptedSessionExtractions(ctx context.Context, items []domain.UnknownExtraction) (map[string]bool, []string, error) {
+	reader, ok := w.cfg.Engine.(interruptedSessionExtractionReader)
+	if !ok {
+		return nil, nil, nil
+	}
+	byAttempt := make(map[string][]domain.UnknownExtraction)
+	var order []string
+	for _, item := range items {
+		if _, exists := byAttempt[item.AttemptID]; !exists {
+			order = append(order, item.AttemptID)
+		}
+		byAttempt[item.AttemptID] = append(byAttempt[item.AttemptID], item)
+	}
+	confirmed := make(map[string]bool)
+	var batchIDs []string
+	var combined error
+	for _, attempt := range order {
+		members := byAttempt[attempt]
+		head := members[0]
+		req := engine.ExtractRequest{
+			Mode: engine.ExtractModeSessions, Scope: engine.Scope{DatasetID: head.DatasetID},
+			AttemptID: attempt, SessionWorkID: head.ProjectID + "/" + head.BatchID, SessionIDs: []string{head.SessionID},
+		}
+		rows := make([]int64, 0, len(members))
+		for _, item := range members {
+			if item.EntryID != "" {
+				req.ExpectedEntryIDs = append(req.ExpectedEntryIDs, item.EntryID)
+			}
+			if item.Target == "message" && item.Kind == string(engine.IngestKindCaptureQA) {
+				req.Scope.UserID = item.UserID
+			}
+			rows = append(rows, item.RowID)
+		}
+		proven, err := reader.CanResumeInterruptedSessionExtraction(ctx, req)
+		if err != nil {
+			combined = errors.Join(combined, fmt.Errorf("%w: %w", errRetryEngine, err))
+			continue
+		}
+		if !proven {
+			continue
+		}
+		if err := w.cfg.Store.ConfirmInterruptedSessionExtraction(ctx, head, rows); err != nil {
+			combined = errors.Join(combined, err)
+			continue
+		}
+		confirmed[attempt] = true
+		batchIDs = append(batchIDs, head.BatchID)
+	}
+	return confirmed, batchIDs, combined
+}
+
 func (w *InboxWorker) reconcileUnknownExtractions(ctx context.Context, projectID string) ([]string, error) {
 	reader, ok := w.cfg.Engine.(interface {
 		ConfirmSessionEntryCoverage(context.Context, engine.ExtractRequest) ([]string, error)
@@ -2221,9 +2646,11 @@ func (w *InboxWorker) reconcileUnknownExtractions(ctx context.Context, projectID
 		return nil, err
 	}
 	defer w.Notify()
-	var confirmed []string
-	var resultErr error
+	interrupted, confirmed, resultErr := w.confirmInterruptedSessionExtractions(ctx, items)
 	for _, item := range items {
+		if interrupted[item.AttemptID] {
+			continue
+		}
 		covered := false
 		if item.EntryID != "" && item.Kind == string(engine.IngestKindCaptureTrace) && item.Mode == string(captureExtractToolGraph) {
 			if !canPreview {
@@ -2268,7 +2695,13 @@ func (w *InboxWorker) reconcileUnknownExtractions(ctx context.Context, projectID
 func (w *InboxWorker) RetryFailed(ctx context.Context, projectID string) ([]string, error) {
 	checked, checkErr := w.reconcileUnknownExtractions(ctx, projectID)
 	retried, retryErr := w.retryKnownFailures(ctx, projectID)
-	return append(checked, retried...), errors.Join(checkErr, retryErr)
+	ids := checked
+	for _, id := range retried {
+		if !slices.Contains(checked, id) {
+			ids = append(ids, id)
+		}
+	}
+	return ids, errors.Join(checkErr, retryErr)
 }
 
 func (w *InboxWorker) retryKnownFailures(ctx context.Context, projectID string) ([]string, error) {
@@ -2280,43 +2713,17 @@ func (w *InboxWorker) retryKnownFailures(ctx context.Context, projectID string) 
 	var retried []string
 	var publishRetryErr error
 	for _, st := range failedPubs {
+		started := domain.NowUTCMicro()
 		if err := w.syncDatasetCatalog(ctx, st.DatasetID); err != nil {
 			_ = w.cfg.Store.FinishCatalogPublishAttempt(ctx, st.DatasetID, st.ProjectID, "failed", sanitizeError(err), catalogAttemptFromError(err))
 			publishRetryErr = errors.Join(publishRetryErr, fmt.Errorf("%w: %w", errRetryEngine, err))
 			continue
 		}
+		w.recordDatasetPublished(st.DatasetID, started)
 		retried = append(retried, "catalog:"+st.DatasetID)
 	}
 
-	// 2. Retry failed capture_messages and session_flush_jobs entries.
-	query := `SELECT id FROM capture_work_messages m WHERE status='failed' AND extract_result_unknown=0
-	 AND last_error <> 'unsupported_capability'
-	 AND last_error NOT LIKE '%engine_session_scope_requires_review%' AND ` + activeCaptureProject
-	var args []any
-	if projectID != "" {
-		query += ` AND project_id=?`
-		args = append(args, projectID)
-	}
-	ids, err := readRows(ctx, w.cfg.Store.DB(), query+` ORDER BY created_at,id`, args, func(row rowScanner) (string, error) {
-		var id string
-		err := row.Scan(&id)
-		return id, err
-	})
-	if err != nil {
-		return retried, err
-	}
-	flushQuery := `SELECT DISTINCT extract_batch_id FROM capture_work_messages m WHERE extract_work_phase='failed' AND extract_result_unknown=0
-	 AND extract_batch_id<>'' AND extract_target IN ('session','session_end') AND ` + activeCaptureProject
-	var flushArgs []any
-	if projectID != "" {
-		flushQuery += ` AND project_id=?`
-		flushArgs = append(flushArgs, projectID)
-	}
-	flushIDs, err := readRows(ctx, w.cfg.Store.DB(), flushQuery+` ORDER BY extract_batch_id`, flushArgs, func(row rowScanner) (string, error) {
-		var id string
-		err := row.Scan(&id)
-		return id, err
-	})
+	ids, flushIDs, err := w.cfg.Store.RetryableInboxWork(ctx, projectID)
 	if err != nil {
 		return retried, err
 	}
@@ -2333,6 +2740,7 @@ func (w *InboxWorker) retryKnownFailures(ctx context.Context, projectID string) 
 			}
 			return retried, err
 		}
+		w.recordTaskStateChanged(id)
 		retried = append(retried, id)
 	}
 	for _, id := range flushIDs {
@@ -2358,10 +2766,40 @@ func (w *InboxWorker) PruneSucceededPayloads(ctx context.Context, retention time
 	return w.cfg.Store.PruneSucceededInboxPayloads(ctx, olderThan)
 }
 
-const activeCaptureProject = `EXISTS (SELECT 1 FROM registered_projects p WHERE p.id=m.project_id
-	AND memlane_catalog_identity(p.dataset_id)=memlane_catalog_identity(m.dataset_id))`
-
 func (w *InboxWorker) Summary(ctx context.Context, projectID string) (InboxSummary, error) {
+	if store := w.cfg.Unified; store != nil {
+		counts, err := store.ReadInboxWorkSnapshot(ctx, projectID)
+		if err != nil {
+			return InboxSummary{}, err
+		}
+		failures, err := store.ReadInboxFailures(ctx, projectID)
+		if err != nil {
+			return InboxSummary{}, err
+		}
+		out := InboxSummary{
+			Pending: counts.Pending, Processing: counts.Processing, Succeeded: counts.Succeeded, Failed: counts.Failed,
+			ExtractionUnconfirmed: counts.Unconfirmed, ExtractionChecked: counts.Checked, ExtractionCheckedArchived: counts.CheckedArchived,
+			RecentFailures: inboxFailureViews(failures),
+			Work: &InboxWorkCounts{CapturePending: counts.CapturePending, CaptureProcessing: counts.CaptureProcessing,
+				ExtractionPending: counts.ExtractionPending, ExtractionUnknown: counts.Unconfirmed, ExtractionBatches: counts.ExtractionBatches,
+				ExtractionRecords: counts.ExtractionRecords, ExtractionUnbatched: counts.ExtractionUnbatched},
+		}
+		w.mu.Lock()
+		run := w.run
+		w.mu.Unlock()
+		if run != nil {
+			select {
+			case <-run.done:
+			default:
+				out.Running = true
+			}
+		}
+		out.FilteredCount, err = store.CountCaptureFilterEvents(ctx, projectID)
+		if err == nil && out.FilteredCount > 0 {
+			out.RecentFiltered, err = store.ListCaptureFilterEvents(ctx, projectID, 10)
+		}
+		return out, err
+	}
 	out, err := w.summary(ctx, w.cfg.Store.DB(), projectID)
 	if err == nil && projectID != "" {
 		if out.ExtractionUnconfirmed > 0 {
@@ -2386,105 +2824,39 @@ func (w *InboxWorker) summary(ctx context.Context, db sqlRead, projectID string)
 		default:
 		}
 	}
-	where := " AND " + activeCaptureProject
-	var args []any
-	if projectID != "" {
-		where += " AND project_id=?"
-		args = append(args, projectID)
-	}
-	var flushPending, flushProcessing, flushFailed int
-	work := &InboxWorkCounts{}
-	out.Work = work
-	// Keep the old counters for clients that consume the aggregate work totals.
-	// Derive the additional counters in the same pass and read snapshot.
-	err := db.QueryRowContext(ctx, `WITH work AS (
-		SELECT m.*,
-			extract_result_unknown=0 AND extract_work_phase IN ('claimed','dispatched','engine_waiting','engine_started') AS extracting,
-			extract_result_unknown=0 AND capture_phase='saved' AND (
-				extract_work_phase IN ('queued','debouncing') OR
-				(status IN ('pending','processing') AND extract_work_phase IN ('awaiting_capture','historical_unknown')
-				 AND delivery_purpose<>'tool_evidence')
-			) AS waiting_extract
-		FROM capture_work_messages m WHERE 1=1`+where+`
-	)
-	SELECT COUNT(*) FILTER(WHERE status='pending'),
-		COUNT(*) FILTER(WHERE status='processing'),
-		COUNT(*) FILTER(WHERE status='succeeded'),
-		COUNT(*) FILTER(WHERE status='failed' AND extract_result_unknown=0),
-		COUNT(*) FILTER(WHERE extract_target IN ('session','session_end') AND extract_work_phase IN ('queued','debouncing') AND extract_result_unknown=0),
-		COUNT(*) FILTER(WHERE extract_target IN ('session','session_end') AND extracting),
-		COUNT(*) FILTER(WHERE extract_work_phase='failed' AND status<>'failed' AND extract_result_unknown=0),
-		COUNT(*) FILTER(WHERE extract_result_unknown<>0),
-		COUNT(*) FILTER(WHERE extract_result_unknown<>0 AND extract_checked_at<>''),
-		COUNT(*) FILTER(WHERE extract_result_unknown<>0 AND extract_checked_at<>'' AND archive_state='available'),
-		COUNT(*) FILTER(WHERE status='pending' AND capture_phase<>'saved' AND extract_result_unknown=0 AND NOT extracting),
-		COUNT(*) FILTER(WHERE status='processing' AND capture_phase<>'saved' AND extract_result_unknown=0 AND NOT extracting),
-		COUNT(*) FILTER(WHERE waiting_extract),
-		COUNT(DISTINCT extract_batch_id) FILTER(WHERE extracting AND extract_batch_id<>''),
-		COUNT(*) FILTER(WHERE extracting AND extract_batch_id<>''),
-		COUNT(*) FILTER(WHERE extracting AND extract_batch_id='')
-	FROM work`, args...).Scan(&out.Pending, &out.Processing, &out.Succeeded, &out.Failed,
-		&flushPending, &flushProcessing, &flushFailed, &out.ExtractionUnconfirmed, &out.ExtractionChecked,
-		&out.ExtractionCheckedArchived, &work.CapturePending, &work.CaptureProcessing, &work.ExtractionPending,
-		&work.ExtractionBatches, &work.ExtractionRecords, &work.ExtractionUnbatched)
+	counts, err := domain.ReadInboxWorkSnapshot(ctx, db, projectID)
 	if err != nil {
 		return out, err
 	}
-	work.ExtractionUnknown = out.ExtractionUnconfirmed
-	out.Pending += flushPending
-	out.Processing += flushProcessing
-	out.Failed += flushFailed
-
-	var pubWhere string
-	var pubArgs []any
-	if projectID != "" {
-		pubWhere = " WHERE (project_id=? OR dataset_id IN (SELECT dataset_id FROM registered_projects WHERE id=? AND dataset_id<>''))"
-		pubArgs = []any{projectID, projectID}
-	} else {
-		pubWhere = " WHERE (dataset_id IN (SELECT dataset_id FROM registered_projects WHERE dataset_id<>''))"
-	}
-	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FILTER(WHERE publish_phase='pending'),COUNT(*) FILTER(WHERE publish_phase='failed')
-		FROM catalog_dataset_states`+pubWhere, pubArgs...).Scan(&out.CatalogPublishPending, &out.CatalogPublishFailed); err != nil {
-		return out, err
-	}
-	if out.CatalogPublishFailed > 0 {
-		var pubErr, pubErrAt string
-		q := `SELECT publish_error,publish_error_at FROM catalog_dataset_states` + pubWhere + ` AND publish_phase='failed' ORDER BY publish_updated_at DESC,dataset_id LIMIT 1`
-		if err := db.QueryRowContext(ctx, q, pubArgs...).Scan(&pubErr, &pubErrAt); err == nil {
-			if pubErr != "" {
-				out.CatalogPublishError = sanitizeError(errors.New(pubErr))
-			}
-			out.CatalogPublishErrorAt = pubErrAt
-		} else if !errors.Is(err, sql.ErrNoRows) {
-			return out, err
-		}
+	out.Pending = counts.Pending + counts.FlushPending
+	out.Processing = counts.Processing + counts.FlushProcessing
+	out.Succeeded = counts.Succeeded
+	out.Failed = counts.Failed + counts.FlushFailed
+	out.ExtractionUnconfirmed = counts.Unconfirmed
+	out.ExtractionChecked = counts.Checked
+	out.ExtractionCheckedArchived = counts.CheckedArchived
+	out.Work = &InboxWorkCounts{
+		CapturePending: counts.CapturePending, CaptureProcessing: counts.CaptureProcessing,
+		ExtractionPending: counts.ExtractionPending, ExtractionUnknown: counts.Unconfirmed,
+		ExtractionBatches: counts.ExtractionBatches, ExtractionRecords: counts.ExtractionRecords,
+		ExtractionUnbatched: counts.ExtractionUnbatched,
 	}
 
-	unionArgs := make([]any, 0, len(args)*2)
-	unionArgs = append(unionArgs, args...)
-	unionArgs = append(unionArgs, args...)
-	out.RecentFailures, err = readRows(ctx, db, `SELECT id,project_id,last_error,attempts,updated_at,last_error_at,archive_available,saved,extract_attempt_id,extract_failed_phase FROM (
-		SELECT id,project_id,last_error,attempts,updated_at,last_error_at,archive_state='available' AS archive_available, capture_phase='saved' AND archive_state<>'deleted' AND COALESCE(entry_id,'')<>'' AS saved,extract_attempt_id,extract_failed_phase
-		 FROM capture_work_messages m WHERE status='failed' AND extract_result_unknown=0`+where+`
-		UNION ALL
-		SELECT extract_batch_id,project_id,extract_error,extract_attempts,extract_work_phase_at,extract_error_at,archive_state='available',capture_phase='saved' AND archive_state<>'deleted' AND COALESCE(entry_id,'')<>'',extract_attempt_id,extract_failed_phase
-		 FROM capture_work_messages m WHERE extract_work_phase='failed' AND status<>'failed' AND extract_result_unknown=0`+where+`
-	) ORDER BY updated_at DESC,id LIMIT 20`, unionArgs, func(row rowScanner) (InboxFailure, error) {
-		var f InboxFailure
-		var archiveAvailable, saved bool
-		err := row.Scan(&f.ID, &f.ProjectID, &f.LastError, &f.Attempts, &f.UpdatedAt, &f.LastErrorAt, &archiveAvailable, &saved, &f.ExtractAttemptID, &f.ExtractFailedPhase)
-		if f.LastError != "" {
-			f.LastError = sanitizeError(errors.New(f.LastError))
-			f.ErrorCode, f.Summary, f.NextAction = describeInboxFailure(f.LastError)
-			if archiveAvailable && isInboxDeliveryTimeout(f.LastError) || f.ExtractAttemptID != "" && (saved || archiveAvailable) {
-				f.Summary += "。原文已保存在本机"
-			}
-		}
-		return f, err
-	})
+	pub, err := domain.ReadInboxCatalogPublication(ctx, db, projectID)
 	if err != nil {
 		return out, err
 	}
+	out.CatalogPublishPending, out.CatalogPublishFailed = pub.Pending, pub.Failed
+	if pub.Error != "" {
+		out.CatalogPublishError = sanitizeError(errors.New(pub.Error))
+	}
+	out.CatalogPublishErrorAt = pub.ErrorAt
+
+	failures, err := domain.ReadInboxFailures(ctx, db, projectID)
+	if err != nil {
+		return out, err
+	}
+	out.RecentFailures = inboxFailureViews(failures)
 	out.FilteredCount, err = domain.ReadCaptureFilterCount(ctx, db, projectID)
 	if err != nil {
 		return out, err
@@ -2493,4 +2865,157 @@ func (w *InboxWorker) summary(ctx context.Context, db sqlRead, projectID string)
 		out.RecentFiltered, err = domain.ReadCaptureFilterEvents(ctx, db, projectID, 10)
 	}
 	return out, err
+}
+
+func (w *InboxWorker) processUnifiedOnce(ctx context.Context) (bool, error) {
+	if !w.unifiedMu.TryLock() {
+		return false, nil
+	}
+	defer w.unifiedMu.Unlock()
+	store := w.cfg.Unified
+	work, err := store.NextGatewayWork(ctx)
+	if err != nil || len(work) == 0 {
+		return false, err
+	}
+	item := work[0]
+	scope := engine.Scope{DatasetID: item.DatasetID, UserID: item.EngineUserID}
+	if item.CapturePhase == "pending" {
+		var payload inboxPayload
+		if err := json.Unmarshal([]byte(item.PayloadJSON), &payload); err != nil {
+			return true, errors.Join(err, store.FailGatewayDelivery(ctx, item))
+		}
+		acl, _, err := store.GatewayAccess(ctx, item.ProjectID, item.DatasetID, item.AgentID)
+		if err == nil && (acl.Access != domain.AccessMaintain || item.Automatic && !acl.CanCapture) {
+			err = domain.ErrForbidden
+		}
+		if errors.Is(err, domain.ErrForbidden) {
+			return true, store.FailGatewayDelivery(ctx, item)
+		}
+		if err != nil {
+			return false, err
+		}
+		result, err := w.cfg.Engine.Ingest(ctx, engine.IngestRequest{Scope: scope, Kind: engine.IngestKind(item.Kind),
+			IdempotencyKey: item.NativeIdempotencyKey, Content: payload.Content, SourceMeta: payload.SourceMeta})
+		if errors.Is(err, engine.ErrInvalidArgument) || errors.Is(err, engine.ErrConflict) {
+			return true, errors.Join(err, store.FailGatewayDelivery(ctx, item))
+		}
+		if err != nil {
+			return false, err
+		}
+		if item.Kind == string(engine.IngestKindDocument) {
+			return true, store.FinishGatewayDelivery(ctx, item, result.DocumentID, result.ContentHash)
+		}
+		return true, nil
+	}
+	if w.server.startupModelError() != "" {
+		return false, nil
+	}
+	attempt := uuid.NewString()
+	lease, err := store.ClaimGatewayExtraction(ctx, work, attempt)
+	if errors.Is(err, domain.ErrForbidden) {
+		return true, store.SettleGatewayExtraction(ctx, work, "", "failed_permanent", "forbidden")
+	}
+	if errors.Is(err, domain.ErrConflict) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	req := engine.ExtractRequest{Scope: scope, AttemptID: attempt, OutputLanguage: w.cfg.OutputLanguage}
+	targetCaptureExtraction(&req, engine.IngestKind(item.Kind), item.SessionID, item.DocumentID)
+	if item.Kind == string(engine.IngestKindDocument) {
+		req.OnDocCommitTx = domain.BuildDocCommitHook(lease, map[string]domain.UnifiedDocCommit{
+			item.DocumentID: {ContentHash: item.ContentHash, Member: work[0].UnifiedMessageVersion},
+		})
+	} else {
+		req.Mode = engine.ExtractModeSessions
+		req.CaptureAgentID, req.CaptureArchiveUserID = item.AgentID, item.UserID
+		req.SessionIDs = []string{item.SessionID}
+		members := make(map[string]domain.UnifiedMessageVersion, len(work))
+		for _, entry := range work {
+			req.ExpectedEntryIDs = append(req.ExpectedEntryIDs, entry.EntryID)
+			members[entry.EntryID] = entry.UnifiedMessageVersion
+		}
+		groups := map[string]domain.UnifiedGroupCommit{}
+		req.PrepareGroupCommit = func(key string, ids []string) error {
+			group := domain.UnifiedGroupCommit{}
+			for _, id := range ids {
+				member, ok := members[id]
+				if !ok {
+					return domain.ErrConflict
+				}
+				group.Members = append(group.Members, member)
+			}
+			groups[key] = group
+			return nil
+		}
+		req.OnGroupCommitTx = domain.BuildGroupCommitHook(lease, groups)
+	}
+	req.AuthorizeWork = func(ctx context.Context) error {
+		acl, revision, err := store.GatewayAccess(ctx, item.ProjectID, item.DatasetID, item.AgentID)
+		if err == nil && (acl.Access != domain.AccessMaintain || item.Automatic && !acl.CanAutoProcess) {
+			return domain.ErrForbidden
+		}
+		if err == nil && (revision != lease.RegistryRevision || acl.AutoCaptureVersion != lease.AutoCaptureVersion) {
+			return domain.ErrConflict
+		}
+		return err
+	}
+	req.OnDispatched = func() error { return store.AdvanceGatewayExtraction(ctx, attempt, "dispatched") }
+	req.OnEnginePhase = func(phase string) error { return store.AdvanceGatewayExtraction(ctx, attempt, phase) }
+	result, err := w.cfg.Engine.Extract(ctx, req)
+	if err == nil && !result.OK {
+		err = engine.ErrUnavailable
+	}
+	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	phase, code := unifiedExtractionOutcome(ctx, result, err)
+	persistErr := store.SettleGatewayExtraction(finish, work, attempt, phase, code)
+	return true, errors.Join(err, persistErr)
+}
+
+func unifiedExtractionOutcome(ctx context.Context, result engine.ExtractResult, err error) (phase, code string) {
+	if err == nil {
+		if result.PendingGroups == 0 {
+			return "reviewed_empty", ""
+		}
+		return "queued", ""
+	}
+	code = extractionErrorCode(err)
+	switch {
+	case ctx.Err() != nil || extractionTransportUnconfirmed(err) || errors.Is(err, context.Canceled):
+		return "unknown", "result_unconfirmed"
+	case code == "evidence_rejected":
+		return "failed_permanent", code
+	}
+	if retryCode, transient := sessionExtractionRetryClass(err); transient {
+		return "retry_backoff", retryCode
+	}
+	switch code {
+	case "generation_not_configured", "bridge_inactive", "model_not_found", "codex_model_unavailable", "unauthorized", "auth_failed",
+		"codex_authentication_required", "antigravity_authentication_required", "pi_authentication_required", "traex_authentication_required":
+	default:
+		code = "processing_failed"
+		if errors.Is(err, domain.ErrForbidden) || errors.Is(err, engine.ErrForbidden) || errors.Is(err, engine.ErrUnauthorized) {
+			code = "authorization_failed"
+		}
+	}
+	return "failed_permanent", code
+}
+
+func inboxFailureViews(failures []domain.InboxFailureRow) []InboxFailure {
+	out := make([]InboxFailure, 0, len(failures))
+	for _, row := range failures {
+		f := InboxFailure{ID: row.ID, ProjectID: row.ProjectID, LastError: row.LastError, Attempts: row.Attempts, UpdatedAt: row.UpdatedAt, LastErrorAt: row.LastErrorAt, ExtractAttemptID: row.ExtractAttemptID, ExtractFailedPhase: row.ExtractFailedPhase}
+		archiveAvailable, saved := row.ArchiveAvailable, row.Saved
+		if f.LastError != "" {
+			f.LastError = sanitizeError(errors.New(f.LastError))
+			f.ErrorCode, f.Summary, f.NextAction = describeInboxFailure(f.LastError)
+			if archiveAvailable && isInboxDeliveryTimeout(f.LastError) || f.ExtractAttemptID != "" && (saved || archiveAvailable) {
+				f.Summary += "。原文已保存在本机"
+			}
+		}
+		out = append(out, f)
+	}
+	return out
 }

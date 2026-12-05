@@ -800,43 +800,18 @@ func (s *Server) monitor(w http.ResponseWriter, r *http.Request) {
 	if owner == nil {
 		owner = os.Getpid()
 	}
-	var projects int
-	if err := s.cfg.Store.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM registered_projects").Scan(&projects); err != nil {
+	projects, err := s.cfg.Store.CountRegisteredProjects(ctx)
+	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
 	today := checked.Format(time.DateOnly)
-	var todayKnowledge int
-	if err := s.cfg.Store.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM catalog_docs d WHERE d.is_knowledge=1
-		AND d.effective_date=? AND d.dataset_id IN (
-			SELECT dataset_id FROM registered_projects WHERE dataset_id<>'' UNION SELECT dataset_id FROM common_config WHERE dataset_id<>'')`,
-		today).Scan(&todayKnowledge); err != nil {
+	todayKnowledge, err := s.cfg.Store.CountDatedKnowledge(ctx, today)
+	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
-	type monitorProjectQueue struct {
-		ProjectID      string `json:"project_id"`
-		DatasetID      string `json:"dataset_id"`
-		Pending        int    `json:"pending"`
-		Processing     int    `json:"processing"`
-		Failed         int    `json:"failed"`
-		PublishPending int    `json:"publish_pending"`
-		PublishFailed  int    `json:"publish_failed"`
-	}
-	projectQueues, err := readRows(ctx, s.cfg.Store.DB(), `SELECT p.id,p.dataset_id,
-		(SELECT count(*) FROM capture_work_messages i WHERE i.project_id=p.id AND memlane_catalog_identity(i.dataset_id)=memlane_catalog_identity(p.dataset_id) AND i.status='pending') +
-		(SELECT count(*) FROM capture_work_messages f WHERE f.project_id=p.id AND memlane_catalog_identity(f.dataset_id)=memlane_catalog_identity(p.dataset_id) AND f.extract_target IN ('session','session_end') AND f.extract_work_phase IN ('queued','debouncing')),
-		(SELECT count(*) FROM capture_work_messages i WHERE i.project_id=p.id AND memlane_catalog_identity(i.dataset_id)=memlane_catalog_identity(p.dataset_id) AND i.status='processing') +
-		(SELECT count(*) FROM capture_work_messages f WHERE f.project_id=p.id AND memlane_catalog_identity(f.dataset_id)=memlane_catalog_identity(p.dataset_id) AND f.extract_target IN ('session','session_end') AND f.extract_work_phase IN ('claimed','dispatched','engine_waiting','engine_started') AND f.extract_result_unknown=0),
-		(SELECT count(*) FROM capture_work_messages i WHERE i.project_id=p.id AND memlane_catalog_identity(i.dataset_id)=memlane_catalog_identity(p.dataset_id) AND i.status='failed' AND i.extract_result_unknown=0) +
-		(SELECT count(*) FROM capture_work_messages f WHERE f.project_id=p.id AND memlane_catalog_identity(f.dataset_id)=memlane_catalog_identity(p.dataset_id) AND f.extract_target IN ('session','session_end') AND f.extract_work_phase='failed'),
-		(SELECT count(*) FROM catalog_dataset_states c WHERE c.project_id=p.id AND c.publish_phase='pending'),
-		(SELECT count(*) FROM catalog_dataset_states c WHERE c.project_id=p.id AND c.publish_phase='failed')
-		FROM registered_projects p ORDER BY p.name,p.id`, nil, func(row rowScanner) (monitorProjectQueue, error) {
-		var pq monitorProjectQueue
-		err := row.Scan(&pq.ProjectID, &pq.DatasetID, &pq.Pending, &pq.Processing, &pq.Failed, &pq.PublishPending, &pq.PublishFailed)
-		return pq, err
-	})
+	projectQueues, err := s.cfg.Store.MonitorProjectQueues(ctx)
 	if err != nil {
 		writeDomainError(w, err)
 		return

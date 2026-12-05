@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"strings"
 
@@ -25,6 +26,28 @@ func (s *Server) scopes(ctx context.Context, agent domain.Agent, selected projec
 			return nil, err
 		}
 		projects = []domain.Project{project}
+	}
+	if s.cfg.Unified != nil {
+		if !explicit {
+			var err error
+			projects, err = s.cfg.Unified.ListProjects(ctx)
+			if err != nil {
+				return nil, err
+			}
+		}
+		out := make([]authorizedScope, 0, len(projects))
+		for _, project := range projects {
+			acl, _, err := s.cfg.Unified.GatewayAccess(ctx, project.ID, project.DatasetID, agent.ID)
+			if err == nil && (acl.Access == domain.AccessRead || acl.Access == domain.AccessMaintain) {
+				out = append(out, authorizedScope{Scope: engine.Scope{DatasetID: project.DatasetID}, ProjectID: project.ID, Kind: recall.ScopeKindProject})
+			} else if err != nil && !errors.Is(err, domain.ErrForbidden) {
+				return nil, err
+			}
+		}
+		if len(out) == 0 && !health {
+			return nil, domain.ErrForbidden
+		}
+		return out, nil
 	}
 	out, err := recall.ResolveScopes(ctx, recall.ResolveInput{
 		Store:      s.cfg.Store,
@@ -106,7 +129,11 @@ func (s *Server) recall(ctx context.Context, agent domain.Agent, raw json.RawMes
 		recorded = append(recorded, domain.RecallHit{DatasetID: hit.DatasetID, DocumentID: hit.DocumentID})
 	}
 	at, id := domain.NowUTCNS(), "mcp:"+randomID()
-	if _, err := s.cfg.Store.RecordRecallQuery(ctx, domain.RecallEventInput{
+	recorder := s.cfg.Store.RecordRecallQuery
+	if s.cfg.Unified != nil {
+		recorder = s.cfg.Unified.RecordRecallQuery
+	}
+	if _, err := recorder(ctx, domain.RecallEventInput{
 		AgentID:    agent.ID,
 		EventID:    id,
 		Channel:    "explicit",

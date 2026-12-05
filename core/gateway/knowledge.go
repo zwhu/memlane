@@ -205,7 +205,19 @@ func (s *Server) queryKnowledge(ctx context.Context, db sqlRead, r *http.Request
 			return nil, err
 		}
 	}
-	return map[string]any{"generation": catalogGeneration, "common_category": in.category, "project_id": in.project, "dataset_id": dataset, "sort": in.sort, "day": in.day,
+	// The display order follows the source day. A newly saved memory can belong
+	// to an older day, so expose its identity independently of page position.
+	var latest map[string]string
+	if in.project != "" && in.kind == "knowledge" && in.day == "" && opts.cursor == "" && total > 0 {
+		var id, changedAt, hash string
+		err := db.QueryRowContext(ctx, "SELECT d.doc_id,COALESCE(NULLIF(d.updated_at_ns,''),d.created_at_ns),d.content_hash"+
+			from+" ORDER BY d.sort_ts_desc_key,d.doc_id DESC LIMIT 1", args...).Scan(&id, &changedAt, &hash)
+		if err != nil {
+			return nil, err
+		}
+		latest = map[string]string{"doc_id": id, "changed_at": changedAt, "content_hash": hash}
+	}
+	return map[string]any{"latest_change": latest, "generation": catalogGeneration, "common_category": in.category, "project_id": in.project, "dataset_id": dataset, "sort": in.sort, "day": in.day,
 		"items": result.Items, "next_cursor": result.NextCursor, "prev_cursor": result.PrevCursor,
 		"has_more": result.HasMore, "has_prev": result.HasPrev, "total_filtered": total, "total_count": total,
 		"category_counts": counts, "catalog_version": version}, nil

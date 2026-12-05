@@ -14,13 +14,13 @@ type rpc struct {
 	seq int
 }
 
-func (r *rpc) notify(ctx context.Context, method string, params map[string]any) error {
-	return r.send(ctx, map[string]any{"method": method, "params": params})
+func (r *rpc) notify(ctx context.Context, clock *ActivityClock, method string, params map[string]any) error {
+	return r.send(ctx, clock, map[string]any{"method": method, "params": params}, false)
 }
 
-func (r *rpc) request(ctx context.Context, method string, params map[string]any) (int, error) {
+func (r *rpc) request(ctx context.Context, clock *ActivityClock, method string, params map[string]any) (int, error) {
 	r.seq++
-	return r.seq, r.send(ctx, map[string]any{"id": r.seq, "method": method, "params": params})
+	return r.seq, r.send(ctx, clock, map[string]any{"id": r.seq, "method": method, "params": params}, method == "turn/start")
 }
 
 func sameRPCID(actual any, expected int) bool {
@@ -32,19 +32,23 @@ func sameRPCID(actual any, expected int) bool {
 	return err == nil && i == int64(expected)
 }
 
-func (r *rpc) call(ctx context.Context, method string, params map[string]any) (map[string]any, error) {
-	id, err := r.request(ctx, method, params)
+func (r *rpc) call(ctx context.Context, clock *ActivityClock, method string, params map[string]any) (map[string]any, error) {
+	id, err := r.request(ctx, clock, method, params)
 	if err != nil {
 		return nil, err
 	}
 	for {
-		row, err := r.read(ctx)
+		row, err := r.read(ctx, clock)
 		if err != nil {
 			return nil, err
 		}
 		if value, ok := row["id"]; ok {
 			if !sameRPCID(value, id) || truth(row["method"]) || truth(row["error"]) {
 				return nil, fault("codex_rpc_rejected")
+			}
+			clock.Touch()
+			if err := r.check(ctx, clock); err != nil {
+				return nil, err
 			}
 			return object(row["result"]), nil
 		}
@@ -58,18 +62,18 @@ func (r *rpc) call(ctx context.Context, method string, params map[string]any) (m
 }
 
 var codexRemoteCodes = map[string]BridgeError{
-	"unauthorized":                  {"codex_authentication_failed", 502},
-	"usageLimitExceeded":            {"codex_quota_exceeded", 429},
-	"sessionBudgetExceeded":         {"codex_quota_exceeded", 429},
-	"rateLimitExceeded":             {"codex_rate_limited", 429},
-	"modelNotFound":                 {"codex_model_unavailable", 502},
-	"contextWindowExceeded":         {"codex_context_exceeded", 400},
-	"badRequest":                    {"codex_request_invalid", 400},
-	"sandboxError":                  {"codex_isolation_failed", 502},
-	"httpConnectionFailed":          {"codex_connection_failed", 502},
-	"responseStreamDisconnected":    {"codex_stream_disconnected", 502},
-	"responseTooManyFailedAttempts": {"codex_connection_failed", 502},
-	"internalServerError":           {"codex_upstream_error", 502},
+	"unauthorized":                  {Code: "codex_authentication_failed", Status: 502},
+	"usageLimitExceeded":            {Code: "codex_quota_exceeded", Status: 429},
+	"sessionBudgetExceeded":         {Code: "codex_quota_exceeded", Status: 429},
+	"rateLimitExceeded":             {Code: "codex_rate_limited", Status: 429},
+	"modelNotFound":                 {Code: "codex_model_unavailable", Status: 502},
+	"contextWindowExceeded":         {Code: "codex_context_exceeded", Status: 400},
+	"badRequest":                    {Code: "codex_request_invalid", Status: 400},
+	"sandboxError":                  {Code: "codex_isolation_failed", Status: 502},
+	"httpConnectionFailed":          {Code: "codex_connection_failed", Status: 502},
+	"responseStreamDisconnected":    {Code: "codex_stream_disconnected", Status: 502},
+	"responseTooManyFailedAttempts": {Code: "codex_connection_failed", Status: 502},
+	"internalServerError":           {Code: "codex_upstream_error", Status: 502},
 }
 
 func remoteError(raw any) *BridgeError {
@@ -97,7 +101,7 @@ func remoteError(raw any) *BridgeError {
 		}
 	}
 	if code, ok := codexRemoteCodes[tag]; ok {
-		return &code
+		return fault(code.Code, code.Status)
 	}
 	return fault("codex_model_failed")
 }
@@ -137,7 +141,7 @@ func executeCodexWithPool(ctx context.Context, opts ExecOptions, req *ParsedRequ
 	if opts.BridgeKind != "codex" && opts.BridgeKind != "traex" {
 		return "", fault("unsupported_generation_bridge", 400)
 	}
-	opts, err = prepareOptions(opts, req)
+	opts, reqClock, err := prepareExecution(ctx, opts, req, "codex")
 	if err != nil {
 		return "", err
 	}
@@ -152,10 +156,7 @@ func executeCodexWithPool(ctx context.Context, opts ExecOptions, req *ParsedRequ
 	if e != nil {
 		return "", fault("codex_process_unavailable", 503)
 	}
-	supported, e := getFeatures(ctx, opts, key)
-	if ctx.Err() != nil {
-		return "", fault("codex_cancelled", 499)
-	}
+	supported, e := getFeatures(ctx, opts, key, reqClock)
 	if e != nil {
 		return "", e
 	}
@@ -171,15 +172,18 @@ func executeCodexWithPool(ctx context.Context, opts ExecOptions, req *ParsedRequ
 	}
 	excluded := map[string]bool{}
 	for attempt := 0; attempt < 3; attempt++ {
+		if err := preflightFailure(ctx, reqClock, "codex"); err != nil {
+			return "", err
+		}
 		features := selectedFeatures(key, supported, excluded)
 		poolKey := buildCodexPoolKey(opts, key, authSHA256, provider, features, envSHA256)
 		worker, gen, ok := pool.acquire(scope, poolKey)
 		if !ok {
-			return "", fault("codex_cancelled", 499)
+			return "", codexPoolClosing(ctx, reqClock)
 		}
 		if worker != nil {
 			var turnSent bool
-			out, turnSent, err = worker.runTurn(ctx, opts, req, provider)
+			out, turnSent, err = worker.runTurn(ctx, opts, req, provider, reqClock)
 			if err == nil {
 				worker.uses++
 				pool.release(worker)
@@ -198,12 +202,15 @@ func executeCodexWithPool(ctx context.Context, opts ExecOptions, req *ParsedRequ
 				return "", err
 			}
 		}
+		if err := preflightFailure(ctx, reqClock, "codex"); err != nil {
+			return "", err
+		}
 		gen, ok = pool.beginSpawn()
 		if !ok {
-			return "", fault("codex_cancelled", 499)
+			return "", codexPoolClosing(ctx, reqClock)
 		}
 		var unsupported string
-		worker, unsupported, err = spawnCodexWorker(ctx, opts, poolKey, scope, gen, provider, config, features, authBytes)
+		worker, unsupported, err = spawnCodexWorker(ctx, reqClock, opts, poolKey, scope, gen, provider, config, features, authBytes)
 		if unsupported != "" {
 			pool.finishActive()
 			excluded[unsupported] = true
@@ -214,7 +221,7 @@ func executeCodexWithPool(ctx context.Context, opts ExecOptions, req *ParsedRequ
 			pool.finishActive()
 			return "", err
 		}
-		out, _, err = worker.runTurn(ctx, opts, req, provider)
+		out, _, err = worker.runTurn(ctx, opts, req, provider, reqClock)
 		if err != nil {
 			if !pool.destroyActive(worker, &err) {
 				out = ""
@@ -226,6 +233,13 @@ func executeCodexWithPool(ctx context.Context, opts ExecOptions, req *ParsedRequ
 		return out, nil
 	}
 	return "", err
+}
+
+func codexPoolClosing(ctx context.Context, clock *ActivityClock) error {
+	if err := preflightFailure(ctx, clock, "codex"); err != nil {
+		return err
+	}
+	return NewBridgeError("codex_cancelled", 499, DispatchPhasePreDispatch, ErrPoolClosing)
 }
 
 func isCodexTransportClosed(err error) bool {
@@ -244,7 +258,7 @@ func stageCodexAuth(opts ExecOptions, w workspace, authBytes []byte) error {
 	return writePrivate(filepath.Join(w.private, "auth.json"), authBytes, 0o600)
 }
 
-func spawnCodexWorker(ctx context.Context, opts ExecOptions, poolKey codexPoolKey, scope codexPoolScope, poolGen uint64, provider, config string, features []string, authBytes []byte) (worker *codexWorker, unsupported string, err error) {
+func spawnCodexWorker(ctx context.Context, clock *ActivityClock, opts ExecOptions, poolKey codexPoolKey, scope codexPoolScope, poolGen uint64, provider, config string, features []string, authBytes []byte) (worker *codexWorker, unsupported string, err error) {
 	w, e := createWorkspace(opts, "codex")
 	if e != nil {
 		return nil, "", fault("codex_process_unavailable", 503)
@@ -261,7 +275,7 @@ func spawnCodexWorker(ctx context.Context, opts ExecOptions, poolKey codexPoolKe
 	if e := writePrivate(filepath.Join(w.private, config), codexConfig(opts, provider, w.task, features), 0o600); e != nil {
 		return nil, "", fault("codex_process_unavailable", 503)
 	}
-	t, e := startTransport(ctx, opts, w, "codex", []string{"app-server", "--strict-config", "--stdio"}, codexEnvironment(w, opts), 8<<20, 64<<20)
+	t, e := startTransport(ctx, clock, false, opts, w, "codex", []string{"app-server", "--strict-config", "--stdio"}, codexEnvironment(w, opts), 8<<20, 64<<20)
 	if e != nil {
 		return nil, "", e
 	}
@@ -278,7 +292,7 @@ func spawnCodexWorker(ctx context.Context, opts ExecOptions, poolKey codexPoolKe
 			unsupported = unknownStartupFeature(r.process.diagnostics(), features)
 		}
 	}()
-	_, err = r.call(ctx, "initialize", map[string]any{
+	_, err = r.call(ctx, clock, "initialize", map[string]any{
 		"clientInfo":   map[string]any{"name": opts.ClientName, "version": "1"},
 		"capabilities": map[string]any{"experimentalApi": true},
 	})
@@ -286,7 +300,7 @@ func spawnCodexWorker(ctx context.Context, opts ExecOptions, poolKey codexPoolKe
 		return nil, "", err
 	}
 	initialized = true
-	if err = r.notify(ctx, "initialized", map[string]any{}); err != nil {
+	if err = r.notify(ctx, clock, "initialized", map[string]any{}); err != nil {
 		return nil, "", err
 	}
 	remove = false
@@ -303,6 +317,9 @@ func spawnCodexWorker(ctx context.Context, opts ExecOptions, poolKey codexPoolKe
 type codexTurn struct {
 	thread, id, announced, final string
 	hasFinal                     bool
+	compacted                    bool
+	anonymousCompactionStarted   bool
+	seenItems                    map[codexProgressKey]struct{}
 }
 
 func (t codexTurn) active() string {
@@ -312,7 +329,7 @@ func (t codexTurn) active() string {
 	return t.announced
 }
 
-func (t *codexTurn) consume(row map[string]any, id int, opts ExecOptions) (bool, error) {
+func (t *codexTurn) consume(row map[string]any, id int, opts ExecOptions) (bool, bool, error) {
 	identity := fault("codex_event_identity_invalid")
 	method := text(row["method"])
 	params := object(row["params"])
@@ -325,35 +342,35 @@ func (t *codexTurn) consume(row map[string]any, id int, opts ExecOptions) (bool,
 		case "item/commandExecution/requestApproval", "item/fileChange/requestApproval",
 			"item/tool/requestUserInput", "item/permissions/requestApproval", "item/tool/call":
 			if !matchesTurn() {
-				return false, identity
+				return false, false, identity
 			}
-			return false, traceRejectedCodexItem(method, nil, fault("codex_unexpected_tool_execution"), opts)
+			return false, false, traceRejectedCodexItem(method, nil, fault("codex_unexpected_tool_execution"), opts)
 		case "mcpServer/elicitation/request":
 			turn := params["turnId"]
 			if params["threadId"] != t.thread || turn != nil && !matchesTurn() {
-				return false, identity
+				return false, false, identity
 			}
-			return false, traceRejectedCodexItem(method, nil, fault("codex_unexpected_tool_execution"), opts)
+			return false, false, traceRejectedCodexItem(method, nil, fault("codex_unexpected_tool_execution"), opts)
 		case "applyPatchApproval", "execCommandApproval":
 			if params["conversationId"] != t.thread {
-				return false, identity
+				return false, false, identity
 			}
-			return false, traceRejectedCodexItem(method, nil, fault("codex_unexpected_tool_execution"), opts)
+			return false, false, traceRejectedCodexItem(method, nil, fault("codex_unexpected_tool_execution"), opts)
 		}
 		if strings.HasPrefix(method, "item/") {
 			if !matchesTurn() {
-				return false, identity
+				return false, false, identity
 			}
-			return false, traceRejectedCodexItem(method, nil, fault("codex_event_unrecognized"), opts)
+			return false, false, traceRejectedCodexItem(method, nil, fault("codex_event_unrecognized"), opts)
 		}
-		if method != "" || !sameRPCID(value, id) || truth(row["error"]) || t.id != "" {
-			return false, fault("codex_tool_or_rpc_rejected")
+		if truth(row["method"]) || !sameRPCID(value, id) || truth(row["error"]) || t.id != "" {
+			return false, false, fault("codex_tool_or_rpc_rejected")
 		}
 		t.id = text(object(object(row["result"])["turn"])["id"])
 		if t.id == "" || t.announced != "" && t.id != t.announced {
-			return false, identity
+			return false, false, identity
 		}
-		return false, nil
+		return false, true, nil
 	}
 	switch {
 	case method == "error":
@@ -362,14 +379,14 @@ func (t *codexTurn) consume(row map[string]any, id int, opts ExecOptions) (bool,
 		active := t.active()
 		if retry {
 			if active == "" || params["threadId"] != t.thread || params["turnId"] != active {
-				return false, identity
+				return false, false, identity
 			}
 		} else {
 			if thread, present := params["threadId"]; present && thread != t.thread {
-				return false, identity
+				return false, false, identity
 			}
 			if turn, present := params["turnId"]; present && active != "" && turn != active {
-				return false, identity
+				return false, false, identity
 			}
 		}
 		if opts.OnTrace != nil {
@@ -377,21 +394,26 @@ func (t *codexTurn) consume(row map[string]any, id int, opts ExecOptions) (bool,
 		}
 		if retry {
 			t.final, t.hasFinal = "", false
-			return false, nil
+			return false, false, nil
 		}
-		return false, remote
+		return false, false, remote
 	case method == "turn/started":
 		announced := text(object(params["turn"])["id"])
 		if announced == "" || params["threadId"] != t.thread || t.active() != "" && t.active() != announced {
-			return false, identity
+			return false, false, identity
 		}
+		first := t.announced == ""
 		t.announced = announced
+		return false, first, nil
 	case method == "thread/compacted":
 		// Both hosts can emit this legacy notification alongside the item lifecycle.
 		if !matchesTurn() {
-			return false, identity
+			return false, false, identity
 		}
 		traceCompaction(opts, method)
+		first := !t.compacted
+		t.compacted = true
+		return false, first, nil
 	case method == "thread/tokenUsage/updated":
 		// A pooled worker may still emit telemetry for a previous thread.
 		if opts.OnTrace != nil && matchesTurn() {
@@ -401,38 +423,98 @@ func (t *codexTurn) consume(row map[string]any, id int, opts ExecOptions) (bool,
 				ModelContextWindow: traceTokenCount(usage["modelContextWindow"]), AutoCompactTokenLimit: traceTokenCount(usage["autoCompactTokenLimit"])})
 		}
 	case method == "command/exec/outputDelta":
-		return false, traceRejectedCodexItem(method, nil, fault("codex_unexpected_tool_execution"), opts)
+		return false, false, traceRejectedCodexItem(method, nil, fault("codex_unexpected_tool_execution"), opts)
 	case strings.HasPrefix(method, "item/"):
 		if !matchesTurn() {
-			return false, identity
+			return false, false, identity
 		}
 		item := object(params["item"])
 		if failure := t.item(method, item); failure != nil {
-			return false, traceRejectedCodexItem(method, item, failure, opts)
+			return false, false, traceRejectedCodexItem(method, item, failure, opts)
 		}
-		if item["type"] == "contextCompaction" && (method == "item/started" || method == "item/completed") {
+		key := codexProgressKey{method: method, kind: text(item["type"]), id: text(item["id"])}
+		progressed := t.itemProgress(key, item, params)
+		if key.kind == "contextCompaction" && (key.id == "" || progressed) && (method == "item/started" || method == "item/completed") {
 			traceCompaction(opts, method)
 		}
+		return false, progressed, nil
 	case method == "turn/completed":
 		turn := object(params["turn"])
 		if params["threadId"] != t.thread || t.id == "" || turn["id"] != t.id {
-			return false, identity
+			return false, false, identity
+		}
+		if turn["status"] == "interrupted" {
+			return false, false, NewBridgeError("codex_cancelled", 499, DispatchPhaseTerminal, ErrRemoteInterrupted)
 		}
 		if turn["error"] != nil {
-			return false, remoteError(turn["error"])
+			return false, false, remoteError(turn["error"])
 		}
 		switch turn["status"] {
 		case "completed":
-			return true, nil
-		case "interrupted":
-			return false, fault("codex_cancelled", 499)
+			return true, true, nil
 		case "failed":
-			return false, fault("codex_model_failed")
+			return false, false, fault("codex_model_failed")
 		default:
-			return false, fault("codex_event_unrecognized")
+			return false, false, fault("codex_event_unrecognized")
 		}
 	}
-	return false, nil
+	return false, false, nil
+}
+
+type codexProgressKey struct {
+	method, kind, id, detail string
+}
+
+func codexFinalItem(method string, item map[string]any) bool {
+	return method == "item/completed" && item["type"] == "agentMessage" && item["phase"] != "commentary"
+}
+
+func (t *codexTurn) creditOnce(key codexProgressKey) bool {
+	if _, seen := t.seenItems[key]; seen {
+		return false
+	}
+	if t.seenItems == nil {
+		t.seenItems = make(map[codexProgressKey]struct{})
+	}
+	t.seenItems[key] = struct{}{}
+	return true
+}
+
+func (t *codexTurn) itemProgress(key codexProgressKey, item, params map[string]any) bool {
+	switch key.method {
+	case "item/agentMessage/delta", "item/reasoning/summaryTextDelta", "item/reasoning/textDelta":
+		return text(params["delta"]) != "" || text(params["text"]) != ""
+	case "item/reasoning/summaryPartAdded":
+		key.id = text(params["itemId"])
+		key.detail = traceTokenCount(params["summaryIndex"])
+		return t.creditOnce(key)
+	}
+	if codexFinalItem(key.method, item) {
+		return true
+	}
+	if key.id != "" {
+		return t.creditOnce(key)
+	}
+	switch key.kind {
+	case "contextCompaction":
+		if key.method == "item/started" {
+			first := t.creditOnce(key)
+			if first {
+				t.anonymousCompactionStarted = true
+			}
+			return first
+		}
+		if t.anonymousCompactionStarted {
+			return t.creditOnce(key)
+		}
+	case "userMessage":
+		return t.creditOnce(key)
+	case "reasoning":
+		if key.method == "item/completed" && (text(item["text"]) != "" || truth(item["summary"]) || truth(item["content"])) {
+			return t.creditOnce(key)
+		}
+	}
+	return false
 }
 
 func traceCompaction(opts ExecOptions, method string) {

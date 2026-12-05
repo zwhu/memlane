@@ -3,6 +3,7 @@ package bridge
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math/big"
 	"net/url"
 	"regexp"
@@ -454,12 +455,15 @@ func ValidateOutput(rawJSON string, originalSchema, transportSchema map[string]a
 		return "", errSchema
 	}
 	var value any
-	if decode([]byte(rawJSON), &value) != nil || ValidateJSON(transportSchema, value) != nil {
+	if decode([]byte(rawJSON), &value) != nil {
 		return "", errSchema
+	}
+	if ValidateJSON(transportSchema, value) != nil {
+		return "", validatedOutputError(value, transportSchema)
 	}
 	if originalSchema != nil {
 		if ValidateJSON(originalSchema, value) != nil {
-			return "", errSchema
+			return "", validatedOutputError(value, originalSchema)
 		}
 		return rawJSON, nil
 	}
@@ -468,4 +472,80 @@ func ValidateOutput(rawJSON string, originalSchema, transportSchema map[string]a
 		return "", errSchema
 	}
 	return result, nil
+}
+
+type outputSchemaError struct{ location string }
+
+func (e outputSchemaError) Error() string { return errSchema.Error() }
+func (e outputSchemaError) Unwrap() error { return errSchema }
+
+// Report schema-declared field names and array indexes. Model values and
+// undeclared object keys never become part of the location.
+func validatedOutputError(value any, schema map[string]any) error {
+	v := validator{root: schema, budget: 100000}
+	if location := invalidOutputLocation(&v, schema, value, "", 0); ValidOutputSchemaLocation(location) {
+		return outputSchemaError{location: location}
+	}
+	return errSchema
+}
+
+var schemaPropertyName = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]{0,47}$`)
+
+func invalidOutputLocation(v *validator, schema map[string]any, value any, path string, depth int) string {
+	if depth > 8 || len(path) > 120 || v.exhausted {
+		return path
+	}
+	if properties := object(schema["properties"]); len(properties) > 0 {
+		if fields, ok := value.(map[string]any); ok {
+			keys := make([]string, 0, len(properties))
+			for key := range properties {
+				if schemaPropertyName.MatchString(key) {
+					keys = append(keys, key)
+				}
+			}
+			slices.Sort(keys)
+			required := array(schema["required"])
+			for _, key := range keys {
+				nested := key
+				if path != "" {
+					nested = path + "." + key
+				}
+				child, present := fields[key]
+				if !present {
+					if slices.Contains(required, any(key)) {
+						return nested
+					}
+					continue
+				}
+				shape := object(properties[key])
+				if !v.matches(shape, child, depth+1) {
+					return invalidOutputLocation(v, shape, child, nested, depth+1)
+				}
+			}
+		}
+	}
+	if shape := object(schema["items"]); len(shape) > 0 {
+		for i, child := range array(value) {
+			if !v.matches(shape, child, depth+1) {
+				return invalidOutputLocation(v, shape, child, fmt.Sprintf("%s[%d]", path, i), depth+1)
+			}
+		}
+	}
+	return path
+}
+
+func outputSchemaFault(code string, err error) *BridgeError {
+	out := NewBridgeError(code, 502, DispatchPhaseTerminal, nil)
+	var located outputSchemaError
+	if errors.As(err, &located) {
+		out.SchemaLocation = located.location
+	}
+	return out
+}
+
+var outputSchemaLocation = regexp.MustCompile(`^([a-zA-Z_][a-zA-Z0-9_]{0,47})?(\[[0-9]{1,7}\])*(\.[a-zA-Z_][a-zA-Z0-9_]{0,47}(\[[0-9]{1,7}\])*)*$`)
+
+// ValidOutputSchemaLocation limits egress to schema field names and array indexes.
+func ValidOutputSchemaLocation(location string) bool {
+	return len(location) > 0 && len(location) <= 120 && outputSchemaLocation.MatchString(location)
 }

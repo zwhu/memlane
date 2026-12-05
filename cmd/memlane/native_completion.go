@@ -43,7 +43,10 @@ func bridgeCompletionRequest(model string, req native.CompletionRequest) (comple
 		}
 	}
 	raw, err := json.Marshal(payload)
-	return completion.ExecuteRequest{RawBody: raw}, err
+	if err != nil {
+		return completion.ExecuteRequest{}, bridge.NewBridgeError("invalid_request", 400, bridge.DispatchPhasePreDispatch, nil)
+	}
+	return completion.ExecuteRequest{RawBody: raw}, nil
 }
 
 func (b bridgeCompleter) Complete(ctx context.Context, req native.CompletionRequest) (native.CompletionResponse, error) {
@@ -59,7 +62,7 @@ func (b bridgeCompleter) Complete(ctx context.Context, req native.CompletionRequ
 	}
 	res, err := b.executor.Execute(ctx, call)
 	if err != nil {
-		return native.CompletionResponse{}, err
+		return native.CompletionResponse{}, completion.SanitizeBridgeError(err)
 	}
 	return native.CompletionResponse{
 		Content: res.Content, Model: res.Model, RequestID: res.RequestID,
@@ -142,6 +145,9 @@ func (b bridgeCompleter) Probe(ctx context.Context, req engine.ProbeRequest) (en
 		}
 		out.AdapterCalls++
 		res, err := b.executor.ExecuteWithProfile(ctx, candidate, input)
+		if err == nil {
+			err = ctx.Err()
+		}
 		return res.Content, err
 	}
 
@@ -178,11 +184,9 @@ func (b bridgeCompleter) Probe(ctx context.Context, req engine.ProbeRequest) (en
 func probeStageFailure(ctx context.Context, out engine.ProbeResult, err error) (engine.ProbeResult, error) {
 	if err != nil {
 		var be *bridge.BridgeError
-		if errors.As(err, &be) && strings.HasSuffix(be.Code, "_process_cleanup_unknown") ||
+		if errors.Is(err, bridge.ErrCleanupUnknown) ||
+			errors.As(err, &be) && be != nil && strings.HasSuffix(be.Code, "_process_cleanup_unknown") ||
 			strings.Contains(err.Error(), "_process_cleanup_unknown") {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return out, errors.Join(err, ctxErr)
-			}
 			return out, err
 		}
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {

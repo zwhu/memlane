@@ -15,8 +15,10 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1507,6 +1509,36 @@ func (c *splitSchemaInboxCompleter) recordedSchemas() []string {
 	return slices.Clone(c.schemas)
 }
 
+var sessionSourceMarker = regexp.MustCompile(`(?m)^\[#([1-9][0-9]*)\](?:–\[#([1-9][0-9]*)\])? `)
+
+func mockSessionSourceIndices(req native.CompletionRequest) ([]byte, error) {
+	if len(req.Messages) < 2 {
+		return nil, errors.New("missing session prompt")
+	}
+	_, window, ok := strings.Cut(req.Messages[1].Content, "\n</background_context>\nSESSION WINDOW\n")
+	if !ok {
+		return nil, errors.New("missing session window")
+	}
+	var indices []int
+	for _, marker := range sessionSourceMarker.FindAllStringSubmatch(window, -1) {
+		first, _ := strconv.Atoi(marker[1])
+		last := first
+		if marker[2] != "" {
+			last, _ = strconv.Atoi(marker[2])
+		}
+		if first < 1 || last < first || last > native.MaxEntriesPerWindow || first > len(indices)+1 {
+			return nil, fmt.Errorf("invalid session source marker %q", marker[0])
+		}
+		for len(indices) < last {
+			indices = append(indices, len(indices)+1)
+		}
+	}
+	if len(indices) == 0 {
+		return nil, errors.New("missing session source indices")
+	}
+	return json.Marshal(indices)
+}
+
 func (c *splitSchemaInboxCompleter) Complete(_ context.Context, req native.CompletionRequest) (native.CompletionResponse, error) {
 	switch req.SchemaName {
 	case "ConflictReview":
@@ -1519,11 +1551,11 @@ func (c *splitSchemaInboxCompleter) Complete(_ context.Context, req native.Compl
 	case "CodingDistillAndGraph":
 		return native.CompletionResponse{}, &engine.EngineError{Code: "codex_schema_unsupported"}
 	case "CodingDistillOnly":
-		_, claimed, ok := strings.Cut(req.Messages[1].Content, "\nCLAIMED ENTRY IDS\n")
-		if !ok || !json.Valid([]byte(claimed)) {
-			return native.CompletionResponse{}, fmt.Errorf("missing claimed entry IDs")
+		indices, err := mockSessionSourceIndices(req)
+		if err != nil {
+			return native.CompletionResponse{}, err
 		}
-		return native.CompletionResponse{Content: fmt.Sprintf(`{"lessons":[{"title":"Storage rule","statement":"Store uses SQLite.","why_learned":"Confirmed","lesson_type":"convention","state_key":"","source_entry_ids":%s,"source_phrases":[]}]}`, claimed)}, nil
+		return native.CompletionResponse{Content: fmt.Sprintf(`{"lessons":[{"title":"Storage rule","statement":"Store uses SQLite.","why_learned":"Confirmed","lesson_type":"convention","state_key":"","source_indices":%s,"source_phrases":[]}]}`, indices)}, nil
 	case "GraphExtraction":
 		return native.CompletionResponse{Content: `{"entities":[{"name":"Store","entity_type":"component","summary":"","aliases":[]},{"name":"SQLite","entity_type":"technology","summary":"","aliases":[]}],"edges":[{"lesson_index":0,"src_name":"Store","src_type":"component","dst_name":"SQLite","dst_type":"technology","rel":"uses","fact_text":"Store uses SQLite."}]}`}, nil
 	default:
@@ -1710,12 +1742,14 @@ func (archiveProvenanceCompleter) Complete(_ context.Context, req native.Complet
 	if req.SchemaName != "CodingDistillAndGraph" {
 		return native.CompletionResponse{}, fmt.Errorf("unexpected schema %q", req.SchemaName)
 	}
-	_, rawIDs, ok := strings.Cut(req.Messages[1].Content, "\nCLAIMED ENTRY IDS\n")
-	var ids []string
-	if !ok || json.Unmarshal([]byte(rawIDs), &ids) != nil || len(ids) != 2 {
-		return native.CompletionResponse{}, fmt.Errorf("expected QA and trace in the same claimed window: %q", rawIDs)
+	indices, err := mockSessionSourceIndices(req)
+	if err != nil {
+		return native.CompletionResponse{}, err
 	}
-	return native.CompletionResponse{Content: fmt.Sprintf(`{"lessons":[{"title":"Checkpoint policy","statement":"Use the checkpoint semaphore for background writes.","why_learned":"Verified in the session","lesson_type":"convention","state_key":"","source_entry_ids":%s,"source_phrases":[]}],"entities":[],"edges":[]}`, rawIDs)}, nil
+	if string(indices) != "[1,2]" {
+		return native.CompletionResponse{}, fmt.Errorf("expected QA and trace in the same claimed window, got source indices %s", indices)
+	}
+	return native.CompletionResponse{Content: fmt.Sprintf(`{"lessons":[{"title":"Checkpoint policy","statement":"Use the checkpoint semaphore for background writes.","why_learned":"Verified in the session","lesson_type":"convention","state_key":"","source_indices":%s,"source_phrases":[]}],"entities":[],"edges":[]}`, indices)}, nil
 }
 
 func TestNativeHookMemorySearchAndArchivePreserveQAAndTraceEntryIDs(t *testing.T) {
@@ -1990,5 +2024,80 @@ func TestLegacyQAProvenanceForTwoMemories(t *testing.T) {
 		if !msg.IsAnchor || msg.ArchiveID != archived.ArchiveID || msg.EntryID != qa.EntryID || msg.Question != question || msg.Answer != answer {
 			t.Fatalf("read_archive %+v returned the wrong anchor: %+v", req, msg)
 		}
+	}
+}
+
+type inboxTraceResultEngine struct {
+	*native.Engine
+	result engine.IngestResult
+	err    error
+}
+
+func (e *inboxTraceResultEngine) Ingest(ctx context.Context, req engine.IngestRequest) (engine.IngestResult, error) {
+	e.result, e.err = e.Engine.Ingest(ctx, req)
+	return e.result, e.err
+}
+
+func TestNativeInboxRetryConfirmsLegacyTraceWrite(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	store, err := domain.OpenStore(filepath.Join(dir, "memlane.sqlite3"))
+	require(t, err)
+	t.Cleanup(func() { require(t, store.Close()) })
+	mem, err := native.Open(ctx, native.Config{DBPath: filepath.Join(dir, native.NativeDBFilename)})
+	require(t, err)
+	t.Cleanup(func() { require(t, mem.Close()) })
+	eng := &inboxTraceResultEngine{Engine: mem}
+	const ds, session, key, agentID = "ds", "legacy-trace-session", "trace-key", "legacy-agent"
+	require(t, store.UpsertProject(ctx, domain.Project{ID: "p", Name: "Project", DatasetID: ds}))
+	require(t, store.ConnectAgent(ctx, domain.Agent{ID: agentID, Name: agentID, Kind: "codex"}))
+	access := domain.AccessMaintain
+	require(t, store.SetACLOverride(ctx, domain.ACLOverride{TargetKind: "project", TargetID: "p", AgentID: agentID, Access: &access}))
+	const payload = `{"idempotency_key":"trace-key","source_meta":{"session_id":"legacy-trace-session","node_set":["legacy"],"external_metadata":{"agent_id":"legacy-agent"}},"content":{"origin_function":"Read","result":9007199254740993}}`
+	_, err = store.ReserveAndEnqueueCapture(ctx, domain.EnqueueCaptureInput{
+		Receipt: domain.CaptureReceipt{CaptureKey: key, UserID: agentID, DatasetID: ds, SessionID: session, MessageID: "trace", PayloadSHA256: "original-request-digest", EntryType: "capture_trace"},
+		Inbox: domain.CaptureInboxItem{ID: "trace-task", ProjectID: "p", DatasetID: ds, SessionID: session, AgentID: agentID,
+			MessageID: "trace", CaptureKey: key, Kind: "capture_trace", PayloadJSON: payload},
+	})
+	require(t, err)
+	first, err := store.ClaimNextInboxItem(ctx)
+	require(t, err)
+	if first.Attempts != 1 {
+		t.Fatalf("interrupted claim = %+v", first)
+	}
+	// The old float64 writer rounded the large integer after adding the node set.
+	legacy, err := mem.Ingest(ctx, engine.IngestRequest{Kind: engine.IngestKindCaptureTrace, Scope: engine.Scope{DatasetID: ds},
+		IdempotencyKey: key, Content: json.RawMessage(`{"origin_function":"Read","result":9007199254740992}`),
+		SourceMeta: engine.SourceMeta{SessionID: session, NodeSet: []string{"legacy"}, ExternalMetadata: map[string]any{"agent_id": agentID}}})
+	require(t, err)
+	db, err := sql.Open("sqlite", filepath.Join(dir, native.NativeDBFilename))
+	require(t, err)
+	const legacyID = "e88962f3-96b8-4cbc-9bc6-65a9bb96eed9"
+	_, err = db.ExecContext(ctx, "UPDATE raw_entries SET id=? WHERE id=?", legacyID, legacy.EntryID)
+	require(t, err)
+	require(t, db.Close())
+	legacy.EntryID = legacyID
+	const legacyHash = "13d0213e52a6731a1c025ab93d2d861aabbecb1fe3e69f13d05554e4d46d6239"
+	if legacy.ContentHash != legacyHash {
+		t.Fatalf("legacy fixture has the wrong hash: %+v", legacy)
+	}
+	require(t, store.RequeueInboxItem(ctx, first.ID))
+	before, err := store.GetCaptureReceipt(ctx, key)
+	require(t, err)
+	if before.Status != "pending" || before.EntryID != "" {
+		t.Fatalf("test setup confirmed the interrupted receipt: %+v", before)
+	}
+	s, err := gateway.NewServer(gateway.Config{Store: store, Engine: eng, ManagementToken: nativeTestManagement})
+	require(t, err)
+	t.Cleanup(func() { require(t, s.Shutdown(context.Background())) })
+	s.SetManagedEngineGate(true)
+	worked, err := s.Inbox().ProcessOnce(ctx)
+	require(t, err)
+	after, err := store.GetCaptureReceipt(ctx, key)
+	require(t, err)
+	if !worked || eng.err != nil || !eng.result.Deduplicated || eng.result.EntryID != legacy.EntryID ||
+		eng.result.ContentHash != legacy.ContentHash || after.Status != "saved" || after.EntryID != legacy.EntryID {
+		t.Fatalf("retry did not recover the existing Native receipt: worked=%t ingest=%+v err=%v domain=%+v legacy=%+v",
+			worked, eng.result, eng.err, after, legacy)
 	}
 }

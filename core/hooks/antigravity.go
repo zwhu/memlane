@@ -555,13 +555,6 @@ func normalizeAntigravityToolCapture(in object) object {
 			out["tool_use_id"] = "step:" + strconv.Itoa(stepIdx)
 		}
 	}
-	if _, hasResp := out["tool_response"]; !hasResp {
-		if _, hasRet := out["method_return_value"]; !hasRet {
-			if res, exists := in["result"]; exists {
-				out["tool_response"] = res
-			}
-		}
-	}
 	return out
 }
 

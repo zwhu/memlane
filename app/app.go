@@ -7,6 +7,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
+	"github.com/zwhu/memlane/app/api"
 	"github.com/zwhu/memlane/app/settings"
 )
 
@@ -30,6 +31,10 @@ type pane struct {
 	RawNextCursor                  string
 	RawAppending                   bool
 	RawRecall                      *rawRecallContext
+	ForgottenNextCursor            string
+	ForgottenAppending             bool
+	ForgottenUnsupported           bool
+	ForgottenMeta                  map[string]api.ForgottenMemory
 	CommonV2Mode                   bool
 	CommonNav                      []v2KnowledgePageOpts
 	CommonCursors                  []string
@@ -122,6 +127,8 @@ type App struct {
 	trayPoll                *trayBackgroundPoller
 	foregroundPoll          *foregroundPoller
 	foregroundSilent        atomic.Bool
+	eventStream             *eventStreamRunner
+	eventStreamActive       atomic.Bool
 	settingsController      *settings.Controller
 	settingsCodeBusy        bool
 	trayCache               trayFlyoutCache

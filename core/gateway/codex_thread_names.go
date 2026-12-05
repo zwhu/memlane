@@ -24,7 +24,7 @@ func codexThreadNames(ctx context.Context, db sqlRead, ids map[string][]string, 
 	if len(ids) == 0 && search == "" {
 		return names
 	}
-	profiles, err := readRows(ctx, db, "SELECT id,host_profile FROM registered_agents WHERE kind='codex' AND host_profile<>''", nil, scanStringPair)
+	profiles, err := domain.CodexTitleProfiles(ctx, db)
 	if err != nil || len(profiles) == 0 {
 		return names
 	}
@@ -38,7 +38,7 @@ func codexThreadNames(ctx context.Context, db sqlRead, ids map[string][]string, 
 			continue
 		}
 		if projects == nil {
-			aliases, err := readRows(ctx, db, "SELECT a.alias_path,p.dataset_id FROM project_aliases a JOIN registered_projects p ON p.id=a.project_id ORDER BY a.project_id DESC", nil, scanStringPair)
+			aliases, err := domain.CodexTitleAliases(ctx, db)
 			if err != nil {
 				return names
 			}
@@ -63,12 +63,6 @@ func codexThreadNames(ctx context.Context, db sqlRead, ids map[string][]string, 
 		}
 	}
 	return names
-}
-
-func scanStringPair(row rowScanner) ([2]string, error) {
-	var pair [2]string
-	err := row.Scan(&pair[0], &pair[1])
-	return pair, err
 }
 
 func applyCodexThreadNames(ctx context.Context, db sqlRead, items []rawItem) {
@@ -114,16 +108,13 @@ func codexSearchIdentities(ctx context.Context, db sqlRead, names map[codexThrea
 	if err != nil {
 		return "", err
 	}
-	candidates, err := readRows(ctx, db, `WITH wanted(id) AS (SELECT value FROM json_each(?))
-		SELECT dataset_id,session_id,user_id FROM conversation WHERE record_kind='session' AND agent_id='' AND session_id IN wanted
-		UNION SELECT memlane_catalog_identity(dataset_id),session_id,user_id FROM conversation
-		WHERE record_kind='message' AND archive_state IN ('available','legacy_missing') AND agent_id='' AND session_id IN wanted`, []any{string(idJSON)}, func(row rowScanner) (rawItem, error) {
-		item := rawItem{Kind: "session"}
-		err := row.Scan(&item.DatasetID, &item.SessionID, &item.UserID)
-		return item, err
-	})
+	rows, err := domain.UntaggedSessionsForTitles(ctx, db, string(idJSON))
 	if err != nil {
 		return "", err
+	}
+	candidates := make([]rawItem, 0, len(rows))
+	for _, row := range rows {
+		candidates = append(candidates, rawItem{Kind: "session", DatasetID: row.DatasetID, SessionID: row.SessionID, UserID: row.UserID})
 	}
 	if err := backfillRawSessionAgents(ctx, db, candidates); err != nil {
 		return "", err

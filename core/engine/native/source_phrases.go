@@ -2,9 +2,12 @@ package native
 
 import (
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/zwhu/memlane/core/engine"
 )
 
 const (
@@ -16,17 +19,152 @@ const (
 // SourcePhrase is a short verbatim snippet from a claimed raw entry that is
 // verified against the original entry text before being indexed in chunks_fts.
 type SourcePhrase struct {
-	EntryID string `json:"entry_id"`
-	Role    string `json:"role"`
-	Phrase  string `json:"phrase"`
+	SourceIndex int    `json:"source_index,omitempty"`
+	EntryID     string `json:"entry_id"`
+	Role        string `json:"role"`
+	Phrase      string `json:"phrase"`
 }
 
 type sourceEntryTexts struct {
 	Kind       RawEntryKind
 	User       string
 	Assistant  string
-	Tool       string
 	ToolValues []string
+}
+
+func (p *SourcePhrase) UnmarshalJSON(raw []byte) error {
+	type phrase SourcePhrase
+	var fields struct {
+		*phrase
+		Index json.RawMessage `json:"source_index"`
+	}
+	fields.phrase = (*phrase)(p)
+	if json.Unmarshal(raw, &fields) != nil {
+		*p = SourcePhrase{SourceIndex: -1}
+		return nil
+	}
+	if fields.Index != nil {
+		p.SourceIndex = parseSourceIndex(fields.Index)
+		if p.SourceIndex == 0 {
+			p.SourceIndex = -1
+		}
+	}
+	return nil
+}
+
+func resolveLessonSourcePhrases(lesson *lessonOutput, index int, claimed []string, texts map[string]sourceEntryTexts, readOnlyQA []string, diagnostics *[]engine.ExtractionDiagnostic) error {
+	field := fmt.Sprintf("lessons[%d].source_phrases", index)
+	if len(lesson.SourcePhrases) == 0 {
+		recordExtractionDiagnostic(diagnostics, engine.ExtractionDiagnostic{Code: "source_phrase_omitted", Field: field})
+		lesson.SourcePhrases = nil
+		return nil
+	}
+	seen := make(map[SourcePhrase]bool)
+	var verified []SourcePhrase
+	for i, candidate := range lesson.SourcePhrases {
+		path := fmt.Sprintf("%s[%d]", field, i)
+		role := strings.ToLower(strings.TrimSpace(candidate.Role))
+		rawPhrase := strings.TrimSpace(candidate.Phrase)
+		phrase := normalizeForPhraseMatch(rawPhrase)
+		position := candidate.SourceIndex
+		if position == 0 {
+			position = slices.Index(claimed, candidate.EntryID) + 1
+		}
+		if position <= 0 || position > len(claimed) {
+			recordExtractionDiagnostic(diagnostics, engine.ExtractionDiagnostic{Code: "source_index_stripped", Field: path + ".source_index"})
+			continue
+		}
+		id := claimed[position-1]
+		entry := texts[id]
+		canonicalRole := matchedSourceRole(entry, role, phrase)
+		listed := slices.Contains(lesson.Sources, id)
+		diagnostic := engine.ExtractionDiagnostic{Role: role, SourcePosition: position}
+		if canonicalRole == "" {
+			diagnostic = unmatchedSourcePhrase(diagnostic, path, id, phrase, listed, claimed, texts, readOnlyQA)
+			recordExtractionDiagnostic(diagnostics, diagnostic)
+			continue
+		}
+		key := SourcePhrase{EntryID: id, Role: canonicalRole, Phrase: phrase}
+		if seen[key] || len(verified) >= maxSourcePhrases {
+			continue
+		}
+		diagnostic.Role = canonicalRole
+		if !listed && !sufficientSourceWideningEvidence(phrase) {
+			diagnostic.Code, diagnostic.Field = "source_phrase_entry_unlisted", path+".entry_id"
+			recordExtractionDiagnostic(diagnostics, diagnostic)
+			continue
+		}
+		seen[key] = true
+		verified = append(verified, SourcePhrase{EntryID: id, Role: canonicalRole, Phrase: rawPhrase})
+		if canonicalRole != role {
+			diagnostic.Code, diagnostic.Field = "source_phrase_role_repaired", path+".role"
+			recordExtractionDiagnostic(diagnostics, diagnostic)
+		}
+		if !listed {
+			lesson.Sources = append(slices.Clip(lesson.Sources), id)
+			diagnostic.Code, diagnostic.Field = "lesson_source_repaired", path+".entry_id"
+			recordExtractionDiagnostic(diagnostics, diagnostic)
+		}
+	}
+	if len(verified) == 0 {
+		return sourceDiagnostic("lesson_rejected_falsified_evidence", field, 0, 0)
+	}
+	lesson.SourcePhrases = verified
+	return nil
+}
+
+func matchedSourceRole(entry sourceEntryTexts, role, phrase string) string {
+	if matchesSourcePhrase(entry, role, phrase) {
+		return role
+	}
+	if entry.Kind == RawEntryKindQA && (role == "user" || role == "assistant") {
+		opposite := "user"
+		if role == "user" {
+			opposite = "assistant"
+		}
+		if matchesSourcePhrase(entry, opposite, phrase) {
+			return opposite
+		}
+	}
+	return ""
+}
+
+func unmatchedSourcePhrase(d engine.ExtractionDiagnostic, path, entryID, phrase string, listed bool, claimed []string, texts map[string]sourceEntryTexts, readOnlyQA []string) engine.ExtractionDiagnostic {
+	d.Code, d.Field = "source_phrase_entry_unlisted", path+".entry_id"
+	if listed {
+		d.Code, d.Field = "source_phrase_unmatched", path+".phrase"
+		for i, other := range claimed {
+			if other == entryID || !matchesSourcePhrase(texts[other], d.Role, phrase) {
+				continue
+			}
+			if d.OtherPosition > 0 {
+				d.Code, d.OtherPosition = "source_phrase_ambiguous", 0
+				return d
+			}
+			d.Code, d.OtherPosition = "source_phrase_wrong_entry", i+1
+		}
+	}
+	if d.OtherPosition == 0 && texts[entryID].Kind == RawEntryKindTrace && matchesReadOnlyQATexts(readOnlyQA, phrase) {
+		d.Reason = "qa_header_match"
+	}
+	return d
+}
+
+func matchesReadOnlyQATexts(texts []string, phrase string) bool {
+	if n := utf8.RuneCountInString(phrase); n < minSourcePhraseRunes || n > maxSourcePhraseRunes {
+		return false
+	}
+	return slices.ContainsFunc(texts, func(text string) bool {
+		return strings.Contains(normalizeForPhraseMatch(text), phrase)
+	})
+}
+
+func sufficientSourceWideningEvidence(phrase string) bool {
+	minRunes := 8
+	if hasHan(phrase) {
+		minRunes = 4
+	}
+	return utf8.RuneCountInString(phrase) >= minRunes
 }
 
 func normalizeForPhraseMatch(s string) string {
@@ -49,41 +187,47 @@ func normalizeForPhraseMatch(s string) string {
 	return b.String()
 }
 
-func traceSourceText(payload map[string]any) (string, []string) {
-	if len(payload) == 0 {
-		return "", nil
-	}
-	var parts, values []string
-	for _, key := range []string{"origin_function", "tool_name", "error_message", "status"} {
-		if v := field(payload, key); v != "" {
-			parts = append(parts, v)
-		}
-	}
-	for _, key := range []string{"method_params", "method_return_value", "params", "result"} {
-		raw, ok := payload[key]
-		if !ok || raw == nil {
+func traceSourceValues(payload map[string]any) []string {
+	var values []string
+	retained := retainedTraceFields(payload)
+	for _, key := range append([]string{"origin_function", "tool_name", "tool", "status"}, traceSnippetKeys[:]...) {
+		if retained[key] {
+			values = appendRetainedTraceValues(values, payload[key], true)
 			continue
 		}
-		switch v := raw.(type) {
-		case string:
-			if strings.TrimSpace(v) != "" {
-				parts = append(parts, v)
-				var decoded any
-				if json.Unmarshal([]byte(v), &decoded) == nil {
-					values = appendSourceJSONValues(values, decoded)
-				}
-			}
-		default:
-			if data, err := json.Marshal(v); err == nil && len(data) > 0 {
-				parts = append(parts, string(data))
-				var decoded any
-				if json.Unmarshal(data, &decoded) == nil {
-					values = appendSourceJSONValues(values, decoded)
-				}
-			}
+		if value := field(payload, key); value != "" {
+			values = append(values, normalizeForPhraseMatch(value))
 		}
 	}
-	return normalizeForPhraseMatch(strings.Join(parts, "\n")), values
+	for _, key := range []string{"method_params", "method_return_value", "tool_input", "params", "result"} {
+		raw := payload[key]
+		if retained[key] {
+			values = appendRetainedTraceValues(values, raw, true)
+			continue
+		}
+		if raw == nil {
+			continue
+		}
+		value, ok := raw.(string)
+		if !ok {
+			data, err := json.Marshal(raw)
+			if err != nil {
+				continue
+			}
+			value = string(data)
+		}
+		values = append(values, normalizeForPhraseMatch(value))
+		var decoded any
+		if json.Unmarshal([]byte(value), &decoded) == nil {
+			values = appendSourceJSONValues(values, decoded)
+		}
+	}
+	for _, key := range []string{"output", "tool_output"} {
+		if retained[key] {
+			values = appendRetainedTraceValues(values, payload[key], true)
+		}
+	}
+	return values
 }
 
 func appendSourceJSONValues(out []string, value any) []string {
@@ -113,11 +257,9 @@ func buildSourceEntryTexts(rows []RawEntryRow) map[string]sourceEntryTexts {
 				Assistant: normalizeForPhraseMatch(field(row.Payload, "answer")),
 			}
 		case RawEntryKindTrace:
-			text, values := traceSourceText(row.Payload)
 			out[row.ID] = sourceEntryTexts{
 				Kind:       RawEntryKindTrace,
-				Tool:       text,
-				ToolValues: values,
+				ToolValues: traceSourceValues(row.Payload),
 			}
 		}
 	}
@@ -155,25 +297,7 @@ func verifySourcePhrases(candidates []SourcePhrase, claimedIDs, lessonSourceIDs 
 			dropped++
 			continue
 		}
-		var sourceText string
-		switch {
-		case entry.Kind == RawEntryKindQA && role == "user":
-			sourceText = entry.User
-		case entry.Kind == RawEntryKindQA && role == "assistant":
-			sourceText = entry.Assistant
-		case entry.Kind == RawEntryKindTrace && role == "tool":
-			sourceText = entry.Tool
-		default:
-			dropped++
-			continue
-		}
-		matched := strings.Contains(sourceText, normPhrase)
-		if !matched && role == "tool" {
-			matched = slices.ContainsFunc(entry.ToolValues, func(value string) bool {
-				return strings.Contains(value, normPhrase)
-			})
-		}
-		if !matched {
+		if !matchesSourcePhrase(entry, role, normPhrase) {
 			dropped++
 			continue
 		}
@@ -193,6 +317,25 @@ func verifySourcePhrases(candidates []SourcePhrase, claimedIDs, lessonSourceIDs 
 		})
 	}
 	return verified, dropped
+}
+
+func matchesSourcePhrase(entry sourceEntryTexts, role, phrase string) bool {
+	normalized := normalizeForPhraseMatch(phrase)
+	if n := utf8.RuneCountInString(normalized); n < minSourcePhraseRunes || n > maxSourcePhraseRunes {
+		return false
+	}
+	switch {
+	case entry.Kind == RawEntryKindQA && role == "user":
+		return strings.Contains(entry.User, normalized)
+	case entry.Kind == RawEntryKindQA && role == "assistant":
+		return strings.Contains(entry.Assistant, normalized)
+	case entry.Kind == RawEntryKindTrace && role == "tool":
+		return slices.ContainsFunc(entry.ToolValues, func(value string) bool {
+			return strings.Contains(value, normalized)
+		})
+	default:
+		return false
+	}
 }
 
 func extractPhraseStrings(phrases []SourcePhrase) []string {

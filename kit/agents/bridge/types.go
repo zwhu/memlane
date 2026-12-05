@@ -19,20 +19,88 @@ import (
 	"github.com/zwhu/memlane/kit/agents"
 )
 
-const MaxBodyBytes = 2 << 20
+const (
+	MaxBodyBytes       = 2 << 20
+	DefaultIdleTimeout = 90 * time.Second
+	DefaultTurnTimeout = 5 * time.Minute
+	MaxTurnTimeout     = 30 * time.Minute
+)
 
-type BridgeError struct {
-	Code   string
-	Status int
+type DispatchPhase string
+
+const (
+	DispatchPhaseUnknown     DispatchPhase = ""
+	DispatchPhasePreDispatch DispatchPhase = "pre_dispatch"
+	DispatchPhaseIssued      DispatchPhase = "issued"
+	DispatchPhaseTerminal    DispatchPhase = "terminal"
+)
+
+var (
+	ErrIdleTimeout       = errors.New("process idle timeout")
+	ErrTurnTimeout       = errors.New("process turn timeout")
+	ErrPoolClosing       = errors.New("codex worker pool closing")
+	ErrRemoteInterrupted = errors.New("provider turn interrupted")
+	ErrCleanupUnknown    = errors.New("process group cleanup unconfirmed")
+)
+
+func ValidDispatchPhase(phase string) bool {
+	switch DispatchPhase(phase) {
+	case DispatchPhasePreDispatch, DispatchPhaseIssued, DispatchPhaseTerminal:
+		return true
+	}
+	return false
 }
 
-func (e *BridgeError) Error() string { return e.Code }
+func recognizedCause(err error) error {
+	for _, sentinel := range []error{context.Canceled, context.DeadlineExceeded, ErrIdleTimeout, ErrTurnTimeout, ErrPoolClosing, ErrRemoteInterrupted, ErrCleanupUnknown} {
+		if errors.Is(err, sentinel) {
+			return sentinel
+		}
+	}
+	return nil
+}
+
+func IsRecognizedCause(err error) bool { return recognizedCause(err) != nil }
+
+func NewBridgeError(code string, status int, phase DispatchPhase, cause error) *BridgeError {
+	return NewBridgeErrorWithSchema(code, status, phase, cause, "")
+}
+
+func NewBridgeErrorWithSchema(code string, status int, phase DispatchPhase, cause error, schemaLocation string) *BridgeError {
+	if !ValidDispatchPhase(string(phase)) {
+		phase = DispatchPhaseUnknown
+	}
+	return &BridgeError{Code: code, Status: status, Phase: phase, cause: recognizedCause(cause), SchemaLocation: schemaLocation}
+}
+
+func withPhase(err error, phase DispatchPhase) error {
+	var be *BridgeError
+	if errors.As(err, &be) {
+		return NewBridgeErrorWithSchema(be.Code, be.Status, phase, be.cause, be.SchemaLocation)
+	}
+	return err
+}
+
+type BridgeError struct {
+	Code           string
+	Status         int
+	SchemaLocation string
+	Phase          DispatchPhase
+	cause          error
+}
+
+func (e *BridgeError) Unwrap() error                { return e.cause }
+func (e *BridgeError) CompletionPhase() string      { return string(e.Phase) }
+func (e *BridgeError) HTTPStatus() int              { return e.Status }
+func (e *BridgeError) Error() string                { return e.Code }
+func (e *BridgeError) OutputSchemaLocation() string { return e.SchemaLocation }
+
 func fault(code string, status ...int) *BridgeError {
 	n := 502
 	if len(status) > 0 {
 		n = status[0]
 	}
-	return &BridgeError{Code: code, Status: n}
+	return NewBridgeError(code, n, DispatchPhasePreDispatch, nil)
 }
 
 type SamplingParams struct {
@@ -66,7 +134,7 @@ type TraceEvent struct {
 type ExecOptions struct {
 	RequestID, BridgeKind, Executable, LauncherDir, AuthHome, Model, BridgeProvider string
 	Defaults                                                                        *agents.ModelDefaults
-	IdleTimeout                                                                     time.Duration
+	IdleTimeout, TurnTimeout                                                        time.Duration
 	WorkspaceRoot, ClientName, PermissionProfile, AgentName, ProcessingEnvKey       string
 	SchemaEventPrefix, SchemaName, TempPrefix                                       string
 	Environ                                                                         func(string) string
@@ -237,10 +305,16 @@ func prepareOptions(opts ExecOptions, req *ParsedRequest) (ExecOptions, error) {
 		return opts, fault("bridge_sampling_unsupported", 400)
 	}
 	if opts.IdleTimeout == 0 {
-		opts.IdleTimeout = 90 * time.Second
+		opts.IdleTimeout = DefaultIdleTimeout
 	}
 	if opts.IdleTimeout < 0 {
 		return opts, fault("bridge_idle_timeout_invalid", 400)
+	}
+	if opts.TurnTimeout == 0 {
+		opts.TurnTimeout = DefaultTurnTimeout
+	}
+	if opts.TurnTimeout < 0 || opts.TurnTimeout > MaxTurnTimeout {
+		return opts, fault("bridge_turn_timeout_invalid", 400)
 	}
 	for _, setting := range []struct {
 		target   *string
@@ -270,12 +344,12 @@ func prepareOptions(opts ExecOptions, req *ParsedRequest) (ExecOptions, error) {
 	}
 	runtime, err := agents.CheckBridgeRuntime(opts.BridgeKind, opts.Executable, opts.AuthHome, agents.ModelDefaultsOptions{Environ: opts.Environ})
 	if err != nil {
-		return opts, err
+		return opts, preflightAgentError(err)
 	}
 	if opts.Defaults == nil {
 		defaults, err := agents.ReadModelDefaults(opts.BridgeKind, runtime.Home, agents.ModelDefaultsOptions{Environ: opts.Environ})
 		if err != nil {
-			return opts, err
+			return opts, preflightAgentError(err)
 		}
 		opts.Defaults = &defaults
 	} else {
@@ -297,6 +371,14 @@ func prepareOptions(opts ExecOptions, req *ParsedRequest) (ExecOptions, error) {
 	}
 	opts.Executable, opts.AuthHome = runtime.Executable, runtime.Home
 	return opts, nil
+}
+
+func preflightAgentError(err error) error {
+	var agentErr *agents.AgentError
+	if errors.As(err, &agentErr) {
+		return fault(agentErr.Code, agentErr.Status)
+	}
+	return fault("bridge_execution_failed", 502)
 }
 
 func Execute(ctx context.Context, opts ExecOptions, req *ParsedRequest) (string, error) {

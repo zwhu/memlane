@@ -2,10 +2,12 @@ package gateway
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -13,6 +15,7 @@ import (
 
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/engine"
+	"github.com/zwhu/memlane/core/gateway/mcp"
 )
 
 func TestArchivedSessionToolPolicyAndFixedHistorySnapshot(t *testing.T) {
@@ -22,7 +25,7 @@ func TestArchivedSessionToolPolicyAndFixedHistorySnapshot(t *testing.T) {
 	ctx := t.Context()
 	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
 	manage(t, s, http.MethodPut, "/api/tool-graph/settings", `{"enabled":false}`, http.StatusOK)
-	const offTrace = `{"project_id":"p","session_id":"archive","message_id":"off","kind":"capture_trace","extract_mode":"tool_graph",
+	const offTrace = `{"project_id":"p","session_id":"archive","message_id":"off","kind":"capture_trace","mode":"manual","extract_mode":"tool_graph",
 		"content":{"origin_function":"read","method_return_value":"archived while off","time":"2026-11-29T01:00:00Z"}}`
 	off := agentRequest(t, s, "/ingest", offTrace, http.StatusAccepted)
 	if off["status"] != "archived_only" || off["archived"] != true {
@@ -45,7 +48,7 @@ func TestArchivedSessionToolPolicyAndFixedHistorySnapshot(t *testing.T) {
 	}
 	blob := strings.Repeat("k", 3<<20)
 	on := agentRequest(t, s, "/ingest", fmt.Sprintf(`{"project_id":"p","session_id":"archive","message_id":"on",
-		"kind":"capture_trace","extract_mode":"tool_graph","content":{"origin_function":"read",
+		"kind":"capture_trace","mode":"manual","extract_mode":"tool_graph","content":{"origin_function":"read",
 		"method_return_value":%q,"time":"2026-11-28T01:00:00Z"}}`, blob), http.StatusAccepted)
 	if on["delivery_purpose"] != "tool_evidence" {
 		t.Fatal(on)
@@ -59,6 +62,11 @@ func TestArchivedSessionToolPolicyAndFixedHistorySnapshot(t *testing.T) {
 	if fixed.ToolCalls != 1 || len(fixed.Traces) != 1 || fixed.Traces[0].ID != "off" {
 		t.Fatalf("late-arriving event shifted fixed page: %+v", fixed)
 	}
+	// Model a record persisted by the old client before retention was introduced.
+	_, err = store.DB().ExecContext(ctx, `UPDATE conversation
+		SET payload_json=json_set(json_remove(payload_json,'$.content.trace_retention'),'$.content.method_return_value',?)
+		WHERE capture_key=?`, blob, on["capture_key"])
+	must(t, err)
 	fresh := decodeResponse[archivedHistoryPage](t, manage(t, s, "GET", endpoint, "", 200))
 	if fresh.ToolCalls != 2 || len(fresh.Traces) != 1 || fresh.Traces[0].ID != "on" || !fresh.Traces[0].Truncated {
 		t.Fatalf("fresh chronological page = %+v", fresh)
@@ -88,7 +96,7 @@ func TestArchivedSessionDeletionRetriesAfterLocalCommit(t *testing.T) {
 	enableToolEvidence(t, store)
 	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
 	const trace = `{"project_id":"p","session_id":"erase","message_id":"trace","kind":"capture_trace",
-		"content":{"origin_function":"read","method_return_value":"secret-to-erase"}}`
+		"content":{"origin_function":"apply_patch","method_return_value":"secret-to-erase"}}`
 	out := agentRequest(t, s, "/ingest", trace, http.StatusAccepted)
 	worked, err := s.Inbox().ProcessOnce(ctx)
 	must(t, err)
@@ -276,7 +284,7 @@ func TestArchivedSessionPendingCleanupRecoversAfterWorkerRestart(t *testing.T) {
 	enableToolEvidence(t, store)
 	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
 	agentRequest(t, s, "/ingest", `{"project_id":"p","session_id":"pending","message_id":"tr",
-		"kind":"capture_trace","content":{"origin_function":"read"}}`, 202)
+		"kind":"capture_trace","content":{"origin_function":"apply_patch"}}`, 202)
 	worked, err := s.Inbox().ProcessOnce(ctx)
 	must(t, err)
 	if !worked {
@@ -356,7 +364,7 @@ func TestArchivedSessionSlowCleanupDoesNotOverlapAndStopsWithWorker(t *testing.T
 	enableToolEvidence(t, store)
 	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
 	agentRequest(t, s, "/ingest", `{"project_id":"p","session_id":"slow","message_id":"tr",
-		"kind":"capture_trace","content":{"origin_function":"read"}}`, 202)
+		"kind":"capture_trace","content":{"origin_function":"apply_patch"}}`, 202)
 	worked, err := s.Inbox().ProcessOnce(ctx)
 	must(t, err)
 	if !worked {
@@ -413,7 +421,7 @@ func TestArchivedSessionPendingCleanupRechecksOwnership(t *testing.T) {
 	enableToolEvidence(t, store)
 	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
 	agentRequest(t, s, "/ingest", `{"project_id":"p","session_id":"shared","message_id":"tr",
-		"kind":"capture_trace","content":{"origin_function":"read"}}`, 202)
+		"kind":"capture_trace","content":{"origin_function":"apply_patch"}}`, 202)
 	worked, err := s.Inbox().ProcessOnce(ctx)
 	must(t, err)
 	if !worked {
@@ -497,7 +505,7 @@ func exerciseIncompleteToolEvidenceBatch(t *testing.T, omitSeal bool, reason str
 	enableToolEvidence(t, store)
 	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
 	trace := agentRequest(t, s, "/ingest", `{"project_id":"p","session_id":"expiry","message_id":"trace-day-zero","kind":"capture_trace",
-		"content":{"origin_function":"read","time":"2026-11-01T00:00:00Z"}}`, 202)
+		"content":{"origin_function":"apply_patch","time":"2026-11-01T00:00:00Z"}}`, 202)
 	worked, err := s.Inbox().ProcessOnce(ctx)
 	must(t, err)
 	if !worked {
@@ -548,8 +556,8 @@ func TestArchivedToolEvidenceCoverageLeavesLaterTraceForNextTurn(t *testing.T) {
 		must(t, err)
 		return r.EntryID
 	}
-	early := capture("early", "capture_trace", `{"origin_function":"read","time":"2026-11-01T00:00:00Z"}`)
-	late := capture("late", "capture_trace", `{"origin_function":"read","time":"2026-11-08T00:00:00Z"}`)
+	early := capture("early", "capture_trace", `{"origin_function":"apply_patch","time":"2026-11-01T00:00:00Z"}`)
+	late := capture("late", "capture_trace", `{"origin_function":"apply_patch","time":"2026-11-08T00:00:00Z"}`)
 	firstQA := capture("first", "capture_qa", `{"question":"first","answer":"done","time":"2026-11-07T00:00:00Z"}`)
 	flush := func() {
 		t.Helper()
@@ -635,4 +643,503 @@ func TestArchivedRawRecordsChildPreviewsMatchParentIdentity(t *testing.T) {
 		result := decodeResponse[pageResult[rawItem]](t, manage(t, s, "GET", path, "", http.StatusOK))
 		checkChild(t, result.Items, "agent", "two", "Second child")
 	})
+}
+
+type rememberArchiveCleaner struct {
+	*mcpFastPathEngine
+	cleanupCalls int
+}
+
+func (e *rememberArchiveCleaner) DeleteSessionCache(context.Context, engine.Scope, string) error {
+	e.cleanupCalls++
+	return nil
+}
+
+func TestRememberArchiveCleanupWaitsForInlineAndRejectsReplay(t *testing.T) {
+	for _, engineUser := range []string{"", "separate-engine-user"} {
+		t.Run("engine_user="+engineUser, func(t *testing.T) {
+			ctx := t.Context()
+			fake := &mcpFastPathEngine{fakeEngine: newFakeEngine()}
+			server, store, _, _ := setupMCPGateway(t, true, fake)
+			cleaner := &rememberArchiveCleaner{mcpFastPathEngine: fake}
+			server.cfg.Engine = cleaner
+			server.cfg.Projector = nil
+			project, err := store.GetProject(ctx, "p")
+			must(t, err)
+			agent, err := store.GetAgent(ctx, "agent-a")
+			must(t, err)
+			entered, release := make(chan struct{}), make(chan struct{})
+			fake.ingestFn = func(ctx context.Context, _ engine.IngestRequest) (engine.IngestResult, error) {
+				close(entered)
+				select {
+				case <-release:
+					return engine.IngestResult{OK: true, EntryID: "after-delete"}, nil
+				case <-ctx.Done():
+					return engine.IngestResult{}, ctx.Err()
+				}
+			}
+			service := server.MCPRememberService()
+			req := mcp.RememberRequest{
+				Project: project, Agent: agent, ReceiptUser: agent.ID, UserID: engineUser,
+				SessionID: "race", IdempotencyKey: "race-key", Kind: engine.IngestKindCaptureTrace,
+				Content: map[string]any{"origin_function": "read", "status": "success", "method_return_value": "clear this"},
+			}
+			type result struct {
+				reply mcp.RememberResult
+				err   error
+			}
+			resultCh := make(chan result, 1)
+			go func() {
+				reply, err := service.Remember(ctx, req)
+				resultCh <- result{reply, err}
+			}()
+			select {
+			case <-entered:
+			case r := <-resultCh:
+				t.Fatalf("expected paused inline ingest, got %+v", r)
+			case <-time.After(2 * time.Second):
+				t.Fatal("inline ingest never started")
+			}
+			var taskID string
+			must(t, store.DB().QueryRowContext(ctx, `SELECT id FROM capture_messages WHERE capture_key='race-key' AND archive_state='available'`).Scan(&taskID))
+			// The active-slot check must queue this sibling without entering Ingest.
+			other := req
+			other.SessionID, other.IdempotencyKey = "different-session", "sibling"
+			queued, err := service.Remember(ctx, other)
+			must(t, err)
+			if queued.Status != "queued" {
+				t.Fatalf("active dataset accepted overlapping inline work: %+v", queued)
+			}
+			remove := "/api/projects/p/raw-records/sessions/race?dataset_id=ds&agent_id=agent-a&user_id=agent-a"
+			deleted := decodeResponse[map[string]any](t, request(t, server, "DELETE", remove, "", map[string]string{"Authorization": "Bearer " + server.cfg.ManagementToken}, 202))
+			want := "pending"
+			if engineUser != "" {
+				want = "needs_review"
+			}
+			if deleted["cache_cleanup"] != want {
+				t.Fatalf("delete state: %v", deleted)
+			}
+			worked, err := server.retryDueRawSessionCleanup(ctx, time.Now().Add(time.Hour))
+			must(t, err)
+			if worked || cleaner.cleanupCalls != 0 {
+				t.Fatal("cleanup raced the inline write")
+			}
+			close(release)
+			got := <-resultCh
+			if got.reply.Saved || !errors.Is(got.err, domain.ErrConflict) {
+				t.Fatalf("late Ingest returned saved: %+v / %v", got.reply, got.err)
+			}
+			status, err := service.LookupTask(ctx, agent, taskID)
+			must(t, err)
+			if status.Status != "deleted" || status.Saved || status.EntryID != "" || status.DocumentID != "" {
+				t.Fatalf("deleted task disclosed a usable receipt: %+v", status)
+			}
+			if replay, err := service.Remember(ctx, req); replay.Saved || !errors.Is(err, domain.ErrConflict) {
+				t.Fatalf("deleted body replay: %+v / %v", replay, err)
+			}
+			item, err := store.GetInboxItem(ctx, taskID)
+			must(t, err)
+			if item.PayloadJSON != "{}" {
+				t.Fatal("late completion recreated body")
+			}
+			worked, err = server.retryDueRawSessionCleanup(ctx, time.Now().Add(time.Hour))
+			must(t, err)
+			state, err := store.CaptureArchiveCleanupState(ctx, domain.CaptureArchiveScope{DatasetID: "ds", SessionID: "race", AgentID: agent.ID, UserID: agent.ID})
+			must(t, err)
+			if engineUser == "" {
+				if !worked || cleaner.cleanupCalls != 1 || state != "complete" {
+					t.Fatalf("cleanup didn't run after release: %t, %d, %s", worked, cleaner.cleanupCalls, state)
+				}
+			} else if worked || cleaner.cleanupCalls != 0 || state != "needs_review" {
+				t.Fatalf("ambiguous cleanup changed state: %t, %d, %s", worked, cleaner.cleanupCalls, state)
+			}
+		})
+	}
+}
+
+func reopenV27RememberArchive(t *testing.T, s *Server, store *domain.Store) (*Server, *domain.Store) {
+	t.Helper()
+	ddl, err := os.ReadFile("../domain/testdata/v27_file_read_objects.sql")
+	must(t, err)
+	must(t, store.WithTx(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.Exec(string(ddl) + `DROP VIEW schema_meta;
+			CREATE VIEW schema_meta AS SELECT 1 singleton,27 schema_version,
+				schema_created_at created_at,schema_updated_at updated_at FROM registry WHERE record_kind='global';
+			PRAGMA user_version=27;`)
+		return err
+	}))
+	must(t, store.Close())
+	upgraded, err := domain.OpenStore(store.Path())
+	must(t, err)
+	t.Cleanup(func() { must(t, upgraded.Close()) })
+	version, err := upgraded.SchemaVersion()
+	must(t, err)
+	if version != domain.SchemaVersion {
+		t.Fatalf("store version = %d", version)
+	}
+	cfg := s.cfg
+	cfg.Store = upgraded
+	restarted, err := NewServer(cfg)
+	must(t, err)
+	return restarted, upgraded
+}
+
+func queueV27RememberQA(t *testing.T, store *domain.Store, user, receiptUser, session, key string) domain.CaptureInboxItem {
+	t.Helper()
+	payload := fmt.Sprintf(`{"content":{"question":"quartzghost","answer":"do not deliver after deletion"},"source_meta":{"session_id":%q},"engine_user_id":%q,"extract_mode":"default","idempotency_key":%q}`, session, user, key)
+	result, err := store.ReserveAndEnqueueCapture(t.Context(), domain.EnqueueCaptureInput{
+		Receipt: domain.CaptureReceipt{CaptureKey: key, UserID: receiptUser, DatasetID: "ds", SessionID: session,
+			MessageID: key, PayloadSHA256: digest([]byte(payload)), EntryType: "capture_qa"},
+		Inbox: domain.CaptureInboxItem{ID: tupleDigest("mcp", "agent-a", "ds", key), ProjectID: "p",
+			DatasetID: "ds", AgentID: "agent-a", SessionID: session, MessageID: key, CaptureKey: key, Kind: "capture_qa", PayloadJSON: payload},
+	})
+	must(t, err)
+	return result.InboxItem
+}
+
+func TestRememberArchiveV28TombstoneCancelsLegacyQABeforeWorkerDelivery(t *testing.T) {
+	ctx := t.Context()
+	eng := &mcpFastPathEngine{fakeEngine: newFakeEngine()}
+	server, store, _, _ := setupMCPGateway(t, true, eng)
+	item := queueV27RememberQA(t, store, "", "agent-a", "erased", "old-mcp-task")
+	if item.Status != "pending" {
+		t.Fatalf("expected a queued v27 task: %+v", item)
+	}
+	_, err := store.ReserveAndEnqueueCapture(ctx, domain.EnqueueCaptureInput{
+		Receipt: domain.CaptureReceipt{CaptureKey: "hook-trace", UserID: "agent-a", DatasetID: "ds", SessionID: "erased",
+			MessageID: "hook-trace", PayloadSHA256: "hook-hash", EntryType: "capture_trace"},
+		Inbox: domain.CaptureInboxItem{ID: "hook-row", ProjectID: "p", DatasetID: "ds", AgentID: "agent-a",
+			SessionID: "erased", MessageID: "hook-trace", CaptureKey: "hook-trace", Kind: "capture_trace",
+			PayloadJSON: `{"content":{"origin_function":"Read","result":"hook output"}}`},
+		Archive: &domain.CaptureArchiveInput{DeliveryPurpose: "archive_only"},
+	})
+	must(t, err)
+	scope := domain.CaptureArchiveScope{DatasetID: "ds", AgentID: "agent-a", UserID: "agent-a", SessionID: "erased"}
+	state, err := store.EraseCaptureArchive(ctx, scope)
+	must(t, err)
+	if state != "complete" {
+		t.Fatalf("unexpected Hook cleanup state: %s", state)
+	}
+	stillQueued, err := store.GetInboxItem(ctx, item.ID)
+	must(t, err)
+	if stillQueued.Status != "pending" || stillQueued.PayloadJSON == "{}" {
+		t.Fatal("v27 erase did not reproduce a surviving pending task")
+	}
+	server, store = reopenV27RememberArchive(t, server, store)
+	worked, err := server.Inbox().ProcessOnce(ctx)
+	must(t, err)
+	if worked || len(eng.ingest) != 0 {
+		t.Fatal("worker delivered the old QA after upgrade")
+	}
+	if _, err := store.ClaimNextInboxItem(ctx); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("tombstoned task remained claimable: %v", err)
+	}
+	agent, err := store.GetAgent(ctx, "agent-a")
+	must(t, err)
+	reply, err := server.MCPRememberService().LookupTask(ctx, agent, item.ID)
+	must(t, err)
+	if reply.Status != "deleted" || reply.Saved || reply.EntryID != "" || reply.DocumentID != "" {
+		t.Fatalf("deleted receipt exposed task data: %+v", reply)
+	}
+	deleted, err := store.GetInboxItem(ctx, item.ID)
+	must(t, err)
+	var cleanup string
+	must(t, store.DB().QueryRowContext(ctx, `SELECT archive_cleanup_state FROM capture_messages WHERE id='hook-row'`).Scan(&cleanup))
+	var sessions int
+	must(t, store.DB().QueryRowContext(ctx, `SELECT count(*) FROM conversation WHERE record_kind='archive_session' AND session_id='erased'`).Scan(&sessions))
+	if deleted.PayloadJSON != "{}" || cleanup != state || sessions != 0 {
+		t.Fatalf("migration changed original tombstone or left data: cleanup=%s summaries=%d", cleanup, sessions)
+	}
+}
+
+func TestRememberArchiveV28PrunedEngineOwnerRequiresReview(t *testing.T) {
+	ctx := t.Context()
+	fake := &mcpFastPathEngine{fakeEngine: newFakeEngine()}
+	s, store, _, _ := setupMCPGateway(t, true, fake)
+	cleaner := &rememberArchiveCleaner{mcpFastPathEngine: fake}
+	s.cfg.Engine = cleaner
+	item := queueV27RememberQA(t, store, "original-native-user", "agent-a", "shared", "old-pruned")
+	claimed, err := store.ClaimNextInboxItem(ctx)
+	must(t, err)
+	must(t, store.ConfirmCaptureStored(ctx, claimed, "original-entry", "original-document"))
+	must(t, store.MarkInboxSucceeded(ctx, item.ID))
+	n, err := store.PruneSucceededInboxPayloads(ctx, domain.FormatUTCMicro(time.Now().Add(time.Hour)))
+	must(t, err)
+	if n != 1 {
+		t.Fatalf("expected one pruned v27 QA, got %d", n)
+	}
+
+	s, store = reopenV27RememberArchive(t, s, store)
+	var archive, body, cleanup string
+	must(t, store.DB().QueryRowContext(ctx, `SELECT archive_state,payload_json,archive_cleanup_state FROM capture_messages WHERE id=?`, item.ID).
+		Scan(&archive, &body, &cleanup))
+	if archive != "legacy_missing" || body != "{}" || cleanup != "needs_review" {
+		t.Fatalf("migration exposed pruned content or lost ownership uncertainty: %s %s %s", archive, body, cleanup)
+	}
+	path := "/api/projects/p/raw-records/sessions/shared?dataset_id=ds&agent_id=agent-a&user_id=agent-a"
+	out := decodeResponse[map[string]any](t, request(t, s, "DELETE", path, "", map[string]string{
+		"Authorization": "Bearer " + s.cfg.ManagementToken,
+	}, 202))
+	worked, err := s.retryDueRawSessionCleanup(ctx, time.Now().Add(time.Hour))
+	must(t, err)
+	if out["cache_cleanup"] != "needs_review" || worked || cleaner.cleanupCalls != 0 {
+		t.Fatalf("cleanup dispatched an unscoped Native delete: %+v worked=%t calls=%d", out, worked, cleaner.cleanupCalls)
+	}
+}
+
+func TestRememberArchiveV28SavedLegacyQAReopensSubjectCleanup(t *testing.T) {
+	for _, tc := range []struct {
+		name, engineUser, want  string
+		pruned, pending, shared bool
+	}{
+		{name: "scoped Native user", engineUser: "separate-user", want: "needs_review"},
+		{name: "pruned Native owner evidence", pruned: true, want: "needs_review"},
+		{name: "ambiguous subject", shared: true, want: "needs_review"},
+		{name: "confirmed unscoped Native user", want: "pending"},
+		{name: "original cleanup pending", engineUser: "separate-user", pending: true, want: "needs_review"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			fake := &mcpFastPathEngine{fakeEngine: newFakeEngine()}
+			s, store, _, _ := setupMCPGateway(t, true, fake)
+			cleaner := &archiveCleaningEngine{fakeEngine: fake.fakeEngine,
+				delete: func(_ context.Context, scope engine.Scope, session string) error {
+					if scope != (engine.Scope{DatasetID: "ds"}) || session != "erased" {
+						t.Fatalf("unexpected Native cleanup scope: %+v, session %q", scope, session)
+					}
+					return nil
+				},
+			}
+			s.cfg.Engine = cleaner
+			item := queueV27RememberQA(t, store, tc.engineUser, "agent-a", "erased", "saved-qa")
+			claimed, err := store.ClaimNextInboxItem(ctx)
+			must(t, err)
+			must(t, store.ConfirmCaptureStored(ctx, claimed, "saved-native-entry", "saved-native-doc"))
+			must(t, store.MarkInboxSucceeded(ctx, item.ID))
+			// Simulate a historical save with accounting that does not prove an attempt.
+			_, err = store.DB().ExecContext(ctx, `UPDATE conversation SET attempts=0 WHERE id=?`, item.ID)
+			must(t, err)
+			if tc.pruned {
+				pruned, err := store.PruneSucceededInboxPayloads(ctx, domain.FormatUTCMicro(time.Now().Add(time.Hour)))
+				must(t, err)
+				if pruned != 1 {
+					t.Fatalf("expected one pruned QA, got %d", pruned)
+				}
+			}
+			_, err = store.ReserveAndEnqueueCapture(ctx, domain.EnqueueCaptureInput{
+				Receipt: domain.CaptureReceipt{CaptureKey: "hook-trace", UserID: "agent-a", DatasetID: "ds", SessionID: "erased",
+					MessageID: "hook-trace", PayloadSHA256: "hook-hash", EntryType: "capture_trace"},
+				Inbox: domain.CaptureInboxItem{ID: "hook-row", ProjectID: "p", DatasetID: "ds", AgentID: "agent-a",
+					SessionID: "erased", MessageID: "hook-trace", CaptureKey: "hook-trace", Kind: "capture_trace",
+					PayloadJSON: `{"content":{"origin_function":"Read","result":"hook output"}}`},
+				Archive: &domain.CaptureArchiveInput{DeliveryPurpose: "archive_only"},
+			})
+			must(t, err)
+			scope := domain.CaptureArchiveScope{DatasetID: "ds", SessionID: "erased", AgentID: "agent-a", UserID: "agent-a"}
+			before, err := store.EraseCaptureArchive(ctx, scope)
+			must(t, err)
+			if before != "complete" {
+				t.Fatalf("v27 cleanup must reproduce false complete, got %q", before)
+			}
+			if tc.pending {
+				_, err = store.DB().ExecContext(ctx, `UPDATE conversation SET archive_cleanup_state='pending' WHERE id='hook-row'`)
+				must(t, err)
+			}
+			if tc.shared {
+				other := queueV27RememberQA(t, store, "", "other-user", "erased", "other-qa")
+				_, err = store.DB().ExecContext(ctx, `UPDATE conversation SET status='unconfirmed',extract_result_unknown=1 WHERE id=?`, other.ID)
+				must(t, err)
+			}
+			s, store = reopenV27RememberArchive(t, s, store)
+			for _, id := range []string{"hook-row", item.ID} {
+				var state, archive, payload string
+				must(t, store.DB().QueryRowContext(ctx, `SELECT archive_cleanup_state,archive_state,payload_json FROM capture_messages WHERE id=?`, id).Scan(&state, &archive, &payload))
+				if state != tc.want || archive != "deleted" || payload != "{}" {
+					t.Fatalf("upgraded row %s = %q %q %q, want %q deleted tombstone", id, state, archive, payload, tc.want)
+				}
+			}
+			worked, err := s.retryDueRawSessionCleanup(ctx, time.Now().Add(time.Hour))
+			must(t, err)
+			wantWorked := tc.want == "pending"
+			if worked != wantWorked || (cleaner.calls == 1) != wantWorked || cleaner.calls > 1 {
+				t.Fatalf("state %q yielded worked=%t and %d cleanup calls", tc.want, worked, cleaner.calls)
+			}
+			wantFinal := tc.want
+			if wantWorked {
+				wantFinal = "complete"
+			}
+			final, err := store.CaptureArchiveCleanupState(ctx, scope)
+			must(t, err)
+			if final != wantFinal {
+				t.Fatalf("cleanup ended in %q, want %q", final, wantFinal)
+			}
+		})
+	}
+}
+
+func TestArchiveCleanupDistinguishesNeverDispatchedAndUnknownPeers(t *testing.T) {
+	for _, mode := range []string{"tombstoned", "project-removed", "dispatched", "pruned"} {
+		for _, peerFirst := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/peer-first=%t", mode, peerFirst), func(t *testing.T) {
+				var cleaner *archiveCleaningEngine
+				s, store, _ := testServer(t, func(cfg *Config) {
+					cleaner = &archiveCleaningEngine{fakeEngine: cfg.Engine.(*fakeEngine), delete: func(_ context.Context, scope engine.Scope, session string) error {
+						if scope != (engine.Scope{DatasetID: "ds"}) || session != "shared-dispatch" {
+							t.Fatalf("wrong Native cleanup target: %+v %q", scope, session)
+						}
+						return nil
+					}}
+					cfg.Engine = cleaner
+				})
+				ctx := t.Context()
+				const session = "shared-dispatch"
+				subject := domain.CaptureArchiveScope{DatasetID: "ds", SessionID: session, AgentID: "agent", UserID: "agent"}
+				peer := domain.CaptureArchiveScope{DatasetID: "ds", SessionID: session, AgentID: "another-agent", UserID: "another-user"}
+				peerProject := "p"
+				if mode == "project-removed" {
+					peerProject, peer.DatasetID = "peer-project", "peer-ds"
+					must(t, store.UpsertProject(ctx, domain.Project{ID: peerProject, Name: "Peer", DatasetID: peer.DatasetID}))
+				}
+				enqueue := func(scope domain.CaptureArchiveScope, projectID, key, payload string) {
+					t.Helper()
+					_, err := store.ReserveAndEnqueueCapture(ctx, domain.EnqueueCaptureInput{
+						Receipt: domain.CaptureReceipt{CaptureKey: key, UserID: scope.UserID, DatasetID: scope.DatasetID, SessionID: session,
+							MessageID: key, PayloadSHA256: "digest-" + key, EntryType: "capture_qa"},
+						Inbox: domain.CaptureInboxItem{ID: key, ProjectID: projectID, DatasetID: scope.DatasetID, AgentID: scope.AgentID,
+							SessionID: session, MessageID: key, CaptureKey: key, Kind: "capture_qa", PayloadJSON: payload},
+						Archive: &domain.CaptureArchiveInput{DeliveryPurpose: "qa"},
+					})
+					must(t, err)
+				}
+				const body = `{"content":{"question":"question","answer":"answer"}}`
+				addSubject := func() {
+					enqueue(subject, "p", "subject", body)
+					must(t, store.MarkCaptureReceiptSaved(ctx, "subject", "unscoped-native-qa"))
+					_, err := store.DB().ExecContext(ctx, "UPDATE conversation SET status='succeeded' WHERE id='subject'")
+					must(t, err)
+				}
+				addPeer := func() {
+					payload := body
+					if mode == "dispatched" {
+						payload = `{"engine_user_id":"other-native-scope","content":{"question":"question","answer":"answer"}}`
+					}
+					enqueue(peer, peerProject, "peer", payload)
+					switch mode {
+					case "dispatched":
+						_, err := store.DB().ExecContext(ctx, "UPDATE conversation SET extract_result_unknown=1 WHERE id='peer'")
+						must(t, err)
+					case "pruned":
+						_, err := store.DB().ExecContext(ctx, "UPDATE conversation SET status='succeeded',payload_json='{}',capture_phase='historical_unknown' WHERE id='peer'")
+						must(t, err)
+					}
+				}
+				if peerFirst {
+					addPeer()
+					addSubject()
+				} else {
+					addSubject()
+					addPeer()
+				}
+				terminatePeer := func() {
+					t.Helper()
+					if mode == "project-removed" {
+						must(t, store.DeleteProject(ctx, peerProject))
+						return
+					}
+					state, err := store.EraseCaptureArchive(ctx, peer)
+					must(t, err)
+					if mode == "tombstoned" && state != "complete" {
+						t.Fatalf("never-dispatched peer cleanup = %s", state)
+					}
+					item, err := store.GetInboxItem(ctx, "peer")
+					must(t, err)
+					if item.PayloadJSON != "{}" {
+						t.Fatal("tombstone retained the message body")
+					}
+				}
+				blocked := mode == "dispatched" || mode == "pruned"
+				if peerFirst {
+					terminatePeer()
+				}
+				state, err := store.EraseCaptureArchive(ctx, subject)
+				must(t, err)
+				want := "pending"
+				if blocked {
+					want = "needs_review"
+				}
+				if state != want {
+					t.Fatalf("subject cleanup = %s, want %s", state, want)
+				}
+				if !peerFirst {
+					terminatePeer()
+				}
+				_, err = store.PruneSucceededInboxPayloads(ctx, "")
+				must(t, err)
+				s.Inbox().now = func() time.Time { return time.Now().Add(2 * time.Minute) }
+				for range 2 {
+					_, err := s.Inbox().ProcessOnce(ctx)
+					must(t, err)
+				}
+				state, err = store.EraseCaptureArchive(ctx, subject)
+				must(t, err)
+				if blocked {
+					if state != "needs_review" || cleaner.calls != 0 {
+						t.Fatalf("unsafe cleanup: state=%s Native deletes=%d", state, cleaner.calls)
+					}
+				} else if state != "complete" || cleaner.calls != 1 {
+					t.Fatalf("expected exactly one Native cleanup: state=%s Native deletes=%d", state, cleaner.calls)
+				}
+			})
+		}
+	}
+}
+
+func TestRememberArchiveV28ReadableUnprovedOwnerRequiresReviewInEitherOrder(t *testing.T) {
+	for _, eraseFirst := range []bool{true, false} {
+		t.Run(fmt.Sprintf("erase-first=%t", eraseFirst), func(t *testing.T) {
+			ctx := t.Context()
+			fake := &mcpFastPathEngine{fakeEngine: newFakeEngine()}
+			s, store, _, _ := setupMCPGateway(t, true, fake)
+			cleaner := &rememberArchiveCleaner{mcpFastPathEngine: fake}
+			s.cfg.Engine = cleaner
+			item := queueV27RememberQA(t, store, "", "agent-a", "unproved", "legacy-qa")
+			claimed, err := store.ClaimNextInboxItem(ctx)
+			must(t, err)
+			must(t, store.ConfirmCaptureStored(ctx, claimed, "saved-entry", "saved-document"))
+			must(t, store.MarkInboxSucceeded(ctx, item.ID))
+			_, err = store.DB().ExecContext(ctx, `UPDATE conversation SET payload_sha256='unproved',
+				payload_json=json_remove(payload_json,'$.engine_user_id') WHERE id=?`, item.ID)
+			must(t, err)
+			scope := domain.CaptureArchiveScope{DatasetID: "ds", AgentID: "agent-a", UserID: "agent-a", SessionID: "unproved"}
+			if eraseFirst {
+				_, err := store.ReserveAndEnqueueCapture(ctx, domain.EnqueueCaptureInput{
+					Receipt: domain.CaptureReceipt{CaptureKey: "hook", UserID: scope.UserID, DatasetID: scope.DatasetID, SessionID: scope.SessionID,
+						MessageID: "hook", PayloadSHA256: "hook-hash", EntryType: "capture_trace"},
+					Inbox: domain.CaptureInboxItem{ID: "hook", ProjectID: "p", DatasetID: scope.DatasetID, SessionID: scope.SessionID, AgentID: scope.AgentID,
+						MessageID: "hook", CaptureKey: "hook", Kind: "capture_trace", PayloadJSON: `{"content":{"origin_function":"Read"}}`},
+					Archive: &domain.CaptureArchiveInput{DeliveryPurpose: "archive_only"},
+				})
+				must(t, err)
+				_, err = store.EraseCaptureArchive(ctx, scope)
+				must(t, err)
+			}
+			s, store = reopenV27RememberArchive(t, s, store)
+			if !eraseFirst {
+				var archive string
+				must(t, store.DB().QueryRowContext(ctx, "SELECT archive_state FROM capture_messages WHERE id=?", item.ID).Scan(&archive))
+				if archive != "available" {
+					t.Fatalf("readable QA archive = %q", archive)
+				}
+				_, err := store.EraseCaptureArchive(ctx, scope)
+				must(t, err)
+			}
+			state, err := store.CaptureArchiveCleanupState(ctx, scope)
+			must(t, err)
+			worked, err := s.retryDueRawSessionCleanup(ctx, time.Now().Add(time.Hour))
+			must(t, err)
+			if state != "needs_review" || worked || cleaner.cleanupCalls != 0 {
+				t.Fatalf("cleanup = %q worked=%t Native deletes=%d", state, worked, cleaner.cleanupCalls)
+			}
+		})
+	}
 }

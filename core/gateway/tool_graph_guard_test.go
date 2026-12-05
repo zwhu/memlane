@@ -59,7 +59,7 @@ func assertRetainedArchiveOnlyTrace(t *testing.T, s *Server, store *domain.Store
 	 capture_phase,capture_phase_at,archived_at,event_at,payload_json FROM capture_messages WHERE id=?`, id).
 		Scan(&status, &workPhase, &purpose, &archive, &phase, &phaseAt, &archivedAt, &eventAt, &payload))
 	if status != "succeeded" || workPhase != "not_required" || purpose != "archive_only" || archive != "available" ||
-		phase != "historical_unknown" || phaseAt == "" || archivedAt == "" || eventAt == "" || payload != original {
+		(phase != "historical_unknown" && phase != "pending") || phaseAt == "" || archivedAt == "" || eventAt == "" || payload != original {
 		t.Fatalf("trace archive after pruning: status=%s extraction=%s purpose=%s archive=%s capture=%s times=%q/%q/%q payload=%s",
 			status, workPhase, purpose, archive, phase, phaseAt, archivedAt, eventAt, payload)
 	}
@@ -72,7 +72,7 @@ func TestToolGraphGuardArchivesClaimedFirstToolTrace(t *testing.T) {
 			ctx := t.Context()
 			manage(t, s, http.MethodPut, "/api/projects/p/acl/agent", `{"access":"maintain"}`, http.StatusOK)
 			out := agentRequest(t, s, "/ingest", `{"project_id":"p","session_id":"first-tool","message_id":"read-1",
-			 "kind":"capture_trace","content":{"origin_function":"Read","method_params":{"path":"first.go"}}}`, http.StatusAccepted)
+			 "kind":"capture_trace","content":{"origin_function":"apply_patch","method_params":{"path":"first.go"}}}`, http.StatusAccepted)
 			if out["delivery_purpose"] != "tool_evidence" {
 				t.Fatalf("expected first tool evidence before Stop: %v", out)
 			}
@@ -299,10 +299,19 @@ func TestToolGraphGuardQueuedMCPTraceGetsSavedReceipt(t *testing.T) {
 	pruned, err := s.Inbox().PruneSucceededPayloads(ctx, 0)
 	must(t, err)
 	if after.Status != "succeeded" || !after.Saved || after.EntryID != "raw-engine-entry" ||
-		receipt.Status != "saved" || receipt.EntryID != after.EntryID || pruned != 1 ||
+		receipt.Status != "saved" || receipt.EntryID != after.EntryID || pruned != 0 ||
 		len(copies) != 1 || copies[after.EntryID] != original || len(eng.extract) != 0 {
 		t.Fatalf("remember delivery: status=%+v receipt=%+v pruned=%d copies=%v extracts=%d",
 			after, receipt, pruned, copies, len(eng.extract))
+	}
+	var archiveState, payloadJSON string
+	must(t, store.DB().QueryRowContext(ctx, `SELECT archive_state,payload_json FROM capture_messages WHERE id=?`, taskID).
+		Scan(&archiveState, &payloadJSON))
+	var payload mcpInboxPayload
+	must(t, json.Unmarshal([]byte(payloadJSON), &payload))
+	if archiveState != "available" || string(payload.Content) != original {
+		t.Fatalf("remember archive after pruning: state=%q content=%s, want state=available content=%s",
+			archiveState, payload.Content, original)
 	}
 }
 
@@ -325,7 +334,7 @@ func seedToolGraphGuardQA(t *testing.T, s *Server, store *domain.Store) (traceEn
 	ctx := t.Context()
 	manage(t, s, http.MethodPut, "/api/projects/p/acl/agent", `{"access":"maintain"}`, http.StatusOK)
 	trace := agentRequest(t, s, "/ingest", `{"project_id":"p","session_id":"mixed","message_id":"trace",
-	 "kind":"capture_trace","content":{"origin_function":"Read","method_params":{"path":"tool.go"}}}`, http.StatusAccepted)
+	 "kind":"capture_trace","content":{"origin_function":"apply_patch","method_params":{"path":"tool.go"}}}`, http.StatusAccepted)
 	processExpectedInboxWork(t, s)
 	receipt, err := store.GetCaptureReceipt(ctx, trace["capture_key"].(string))
 	must(t, err)
@@ -612,7 +621,7 @@ func TestToolGraphGuardArchivesFirstTraceRevokedBeforeOwnerSelection(t *testing.
 			ctx := t.Context()
 			manage(t, s, http.MethodPut, "/api/projects/p/acl/agent", `{"access":"maintain"}`, http.StatusOK)
 			out := agentRequest(t, s, "/ingest", `{"project_id":"p","session_id":"first-tool","message_id":"read",
-			 "kind":"capture_trace","content":{"origin_function":"Read","method_params":{"path":"first.go"}}}`, http.StatusAccepted)
+			 "kind":"capture_trace","content":{"origin_function":"apply_patch","method_params":{"path":"first.go"}}}`, http.StatusAccepted)
 			if out["delivery_purpose"] != "tool_evidence" {
 				t.Fatalf("expected first tool evidence: %v", out)
 			}
@@ -632,12 +641,10 @@ func TestToolGraphGuardArchivesFirstTraceRevokedBeforeOwnerSelection(t *testing.
 			manage(t, s, http.MethodPut, "/api/tool-graph/settings", `{"enabled":false}`, http.StatusOK)
 			docID, err := s.Inbox().ingestInboxItem(ctx, item, payload, false)
 			if err != nil || docID != "" {
-				t.Errorf("revoked first trace returned document=%q error=%v", docID, err)
+				t.Fatalf("revoked first trace returned document=%q error=%v", docID, err)
 			}
-			worked, err := s.Inbox().finishInboxItem(ctx, item, false)
-			must(t, err)
-			if !worked || len(fake.ingest) != 0 || len(fake.extract) != 0 {
-				t.Fatalf("revoked trace did engine work: worked=%t ingest=%d extract=%d", worked, len(fake.ingest), len(fake.extract))
+			if len(fake.ingest) != 0 || len(fake.extract) != 0 {
+				t.Fatalf("revoked trace did engine work: ingest=%d extract=%d", len(fake.ingest), len(fake.extract))
 			}
 			assertRetainedArchiveOnlyTrace(t, s, store, item.ID, item.PayloadJSON)
 			var lastError string
@@ -660,7 +667,7 @@ func TestToolGraphGuardPreservesEnabledCrossHostOwnerConflict(t *testing.T) {
 	 VALUES ('owner','ds','p','shared','capture_trace','other-host','other-user','succeeded','saved','saved','owner-entry')`)
 	must(t, err)
 	out := agentRequest(t, s, "/ingest", `{"project_id":"p","session_id":"shared","message_id":"read",
-	 "kind":"capture_trace","content":{"origin_function":"Read","method_params":{"path":"first.go"}}}`, http.StatusAccepted)
+	 "kind":"capture_trace","content":{"origin_function":"apply_patch","method_params":{"path":"first.go"}}}`, http.StatusAccepted)
 	_, err = store.DB().ExecContext(ctx, `UPDATE conversation SET payload_json=json_set(payload_json,'$.extract_mode','tool_graph') WHERE capture_key=?`, out["capture_key"])
 	must(t, err)
 	processExpectedInboxWork(t, s)
@@ -916,7 +923,7 @@ func TestToolGraphGuardSkipsSavedLegacyTraceWithoutModelOrCapability(t *testing.
 	ctx := t.Context()
 	manage(t, s, http.MethodPut, "/api/projects/p/acl/agent", `{"access":"maintain"}`, http.StatusOK)
 	out := agentRequest(t, s, "/ingest", `{"project_id":"p","session_id":"legacy","message_id":"saved-tool",
-	 "kind":"capture_trace","content":{"origin_function":"Read","method_params":{"path":"first.go"}}}`, http.StatusAccepted)
+	 "kind":"capture_trace","content":{"origin_function":"apply_patch","method_params":{"path":"first.go"}}}`, http.StatusAccepted)
 	key, _ := out["capture_key"].(string)
 	_, err := store.DB().ExecContext(ctx, `UPDATE conversation SET payload_json=json_set(payload_json,'$.extract_mode','tool_graph')
 	 WHERE capture_key=?`, key)
@@ -941,5 +948,90 @@ func TestToolGraphGuardSkipsSavedLegacyTraceWithoutModelOrCapability(t *testing.
 		len(fake.ingest) != 0 || len(fake.extract) != 0 || receipt.Status != "saved" || receipt.EntryID != "existing-entry" {
 		t.Fatalf("legacy trace: worked=%t status=%s phase=%s purpose=%s lastError=%q ingests=%d extracts=%d receipt=%+v",
 			worked, status, phase, purpose, lastError, len(fake.ingest), len(fake.extract), receipt)
+	}
+}
+
+func TestToolGraphRevokedClaimDispatchEvidenceControlsPeerCleanup(t *testing.T) {
+	for _, mode := range []string{"first-claim", "legacy-first-claim", "crash-after-revoke", "old-processing-revoke", "retry", "prior-failure"} {
+		t.Run(mode, func(t *testing.T) {
+			var cleaner *archiveCleaningEngine
+			s, store, _ := testServer(t, func(cfg *Config) {
+				cleaner = &archiveCleaningEngine{fakeEngine: cfg.Engine.(*fakeEngine), delete: func(context.Context, engine.Scope, string) error { return nil }}
+				cfg.Engine = cleaner
+			})
+			ctx := t.Context()
+			enableToolEvidence(t, store)
+			manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+			out := agentRequest(t, s, "/ingest", `{"project_id":"p","session_id":"shared","message_id":"revoked",
+				"kind":"capture_trace","content":{"origin_function":"apply_patch"}}`, 202)
+			if mode == "legacy-first-claim" {
+				_, err := store.DB().ExecContext(ctx, `UPDATE conversation SET delivery_purpose='',payload_json=json_set(payload_json,'$.extract_mode','tool_graph') WHERE id=?`, out["inbox_id"])
+				must(t, err)
+			}
+			if mode == "prior-failure" {
+				_, err := store.DB().ExecContext(ctx, `UPDATE conversation SET capture_phase='failed' WHERE id=?`, out["inbox_id"])
+				must(t, err)
+			}
+			claim, err := store.ClaimNextInboxItem(ctx)
+			must(t, err)
+			if mode == "retry" {
+				must(t, store.RequeueInboxItem(ctx, claim.ID))
+				claim, err = store.ClaimNextInboxItem(ctx)
+				must(t, err)
+			}
+			manage(t, s, "PUT", "/api/tool-graph/settings", `{"enabled":false}`, 200)
+			var worked bool
+			if mode == "crash-after-revoke" || mode == "old-processing-revoke" {
+				worked, err = store.AuthorizeOrArchiveClaimedCapture(ctx, claim)
+				must(t, err)
+				finalized, err := store.GetInboxItem(ctx, claim.ID)
+				must(t, err)
+				if finalized.Status != "succeeded" {
+					t.Fatalf("revoke did not finalize the claim before recovery: %s", finalized.Status)
+				}
+				if mode == "old-processing-revoke" {
+					_, err = store.DB().ExecContext(ctx, `UPDATE conversation SET status='processing' WHERE id=?`, claim.ID)
+					must(t, err)
+				}
+				_, _, err = store.RecoverStaleProcessing(ctx)
+				must(t, err)
+			} else {
+				worked, err = s.Inbox().finishInboxItem(ctx, claim, false)
+				must(t, err)
+			}
+			var status, phase, purpose string
+			must(t, store.DB().QueryRowContext(ctx, `SELECT status,capture_phase,delivery_purpose FROM capture_messages WHERE id=?`, claim.ID).Scan(&status, &phase, &purpose))
+			wantPhase := "pending"
+			if mode == "retry" || mode == "prior-failure" {
+				wantPhase = "historical_unknown"
+			}
+			if status != "succeeded" || phase != wantPhase || purpose != "archive_only" {
+				t.Fatalf("revoked claim status=%s phase=%s purpose=%s", status, phase, purpose)
+			}
+			if !worked || len(cleaner.ingest) != 0 {
+				t.Fatal("revoked trace reached Native")
+			}
+			peer := domain.CaptureArchiveScope{DatasetID: "ds", SessionID: "shared", AgentID: "peer-agent", UserID: "peer-user"}
+			_, err = store.ReserveAndEnqueueCapture(ctx, domain.EnqueueCaptureInput{
+				Receipt: domain.CaptureReceipt{CaptureKey: "peer-key", UserID: peer.UserID, DatasetID: "ds", SessionID: "shared",
+					MessageID: "peer", PayloadSHA256: "digest", EntryType: "capture_qa"},
+				Inbox: domain.CaptureInboxItem{ID: "peer", ProjectID: "p", DatasetID: "ds", SessionID: "shared", AgentID: peer.AgentID,
+					MessageID: "peer", CaptureKey: "peer-key", Kind: "capture_qa", PayloadJSON: `{"content":{"question":"q","answer":"a"}}`},
+				Archive: &domain.CaptureArchiveInput{DeliveryPurpose: "qa"},
+			})
+			must(t, err)
+			must(t, store.MarkCaptureReceiptSaved(ctx, "peer-key", "native-peer-entry"))
+			state, err := store.EraseCaptureArchive(ctx, peer)
+			must(t, err)
+			worked, err = s.retryDueRawSessionCleanup(ctx, time.Now().Add(time.Hour))
+			must(t, err)
+			want, calls := "pending", 1
+			if mode == "retry" || mode == "prior-failure" {
+				want, calls = "needs_review", 0
+			}
+			if state != want || cleaner.calls != calls || worked != (calls != 0) {
+				t.Fatalf("cleanup = %q worked=%t Native deletes=%d", state, worked, cleaner.calls)
+			}
+		})
 	}
 }

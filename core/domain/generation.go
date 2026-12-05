@@ -109,13 +109,13 @@ type GenerationHandoff struct {
 var generationIdentifier = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
 
 func ValidateGenerationProfile(p GenerationProfile) error {
-	if strings.TrimSpace(p.Model) == "" || utf8.RuneCountInString(p.Model) > 200 || strings.ContainsFunc(p.Model, func(r rune) bool { return r < 32 }) {
+	if (p.Mode != "in_session" || p.Provider != "") && strings.TrimSpace(p.Model) == "" || utf8.RuneCountInString(p.Model) > 200 || strings.ContainsFunc(p.Model, func(r rune) bool { return r < 32 }) {
 		return fmt.Errorf("invalid generation model: %w", ErrInvalidArgument)
 	}
 	if p.Temperature != nil && (math.IsNaN(*p.Temperature) || *p.Temperature < 0 || *p.Temperature > 2) {
 		return fmt.Errorf("invalid generation temperature: %w", ErrInvalidArgument)
 	}
-	if p.MaxOutputTokens != nil && (*p.MaxOutputTokens < 1 || *p.MaxOutputTokens > 131072) {
+	if p.MaxOutputTokens != nil && (*p.MaxOutputTokens < 0 || *p.MaxOutputTokens > 131072) {
 		return fmt.Errorf("invalid generation output limit: %w", ErrInvalidArgument)
 	}
 	maxCapacity := 256
@@ -136,6 +136,21 @@ func ValidateGenerationProfile(p GenerationProfile) error {
 		return validateBridgeProfile(p)
 	case "provider":
 		return validateProviderProfile(p)
+	case "local":
+		if p.Provider != "ollama" {
+			return fmt.Errorf("unsupported local provider: %w", ErrInvalidArgument)
+		}
+		return validateProviderProfile(p)
+	case "in_session":
+		if p.Provider != "" {
+			return validateProviderProfile(p)
+		}
+		if p.Endpoint != "" || p.BridgeKind != "" || p.BridgeProvider != "" ||
+			p.CredentialRef != "" || p.CredentialVersion != "" || p.Temperature != nil ||
+			p.MaxOutputTokens != nil || p.MaxConcurrentRequests != nil {
+			return fmt.Errorf("invalid host reflection fields: %w", ErrInvalidArgument)
+		}
+		return nil
 	default:
 		return fmt.Errorf("unsupported generation mode: %w", ErrInvalidArgument)
 	}
@@ -194,11 +209,11 @@ func validateProviderProfile(p GenerationProfile) error {
 	return nil
 }
 
-func (s *Store) checkGenerationCredential(p GenerationProfile) error {
+func checkGenerationCredential(path string, p GenerationProfile) error {
 	if p.CredentialRef == "" {
 		return nil
 	}
-	dir := filepath.Join(filepath.Dir(strings.TrimSpace(s.path)), "generation-credentials")
+	dir := filepath.Join(filepath.Dir(strings.TrimSpace(path)), "generation-credentials")
 	info, err := os.Lstat(dir)
 	if err != nil || !info.IsDir() {
 		return fmt.Errorf("generation credential directory unavailable: %w", ErrForbidden)
@@ -225,27 +240,11 @@ func (s *Store) PutGenerationProfile(ctx context.Context, p GenerationProfile) (
 
 // SaveGenerationProfile records the save receipt with its immutable revision.
 func (s *Store) SaveGenerationProfile(ctx context.Context, p GenerationProfile, operation string) (GenerationProfile, error) {
-	if !generationIdentifier.MatchString(p.ProfileID) || p.Revision < 0 {
-		return GenerationProfile{}, fmt.Errorf("invalid generation profile identity: %w", ErrInvalidArgument)
-	}
-	if err := ValidateGenerationProfile(p); err != nil {
+	p, err := prepareGenerationProfile(s.path, p)
+	if err != nil {
 		return GenerationProfile{}, err
 	}
-	if err := s.checkGenerationCredential(p); err != nil {
-		return GenerationProfile{}, err
-	}
-	if p.Digest == "" {
-		config := p
-		config.ProfileID, config.Revision, config.Removed, config.CreatedAt = "", 0, false, ""
-		encoded, err := json.Marshal(config)
-		if err != nil {
-			return GenerationProfile{}, err
-		}
-		sum := sha256.Sum256(encoded)
-		p.Digest = hex.EncodeToString(sum[:])
-	}
-	p.CreatedAt = defaultText(p.CreatedAt, NowUTCMicro())
-	err := s.WithTx(ctx, func(tx *sql.Tx) error {
+	err = s.WithTx(ctx, func(tx *sql.Tx) error {
 		if p.Revision == 0 {
 			if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(revision),0)+1 FROM generation_profiles WHERE profile_id=?`, p.ProfileID).
 				Scan(&p.Revision); err != nil {
@@ -557,4 +556,28 @@ func (s *Store) GetGenerationHandoff(ctx context.Context, op string) (Generation
 
 func (s *Store) ListGenerationHandoffs(ctx context.Context) ([]GenerationHandoff, error) {
 	return queryList(ctx, s.db, scanGenerationHandoff, `SELECT `+generationHandoffColumns+` FROM generation_handoffs WHERE operation_id IS NOT NULL ORDER BY started_at,operation_id`)
+}
+
+func prepareGenerationProfile(path string, p GenerationProfile) (GenerationProfile, error) {
+	if !generationIdentifier.MatchString(p.ProfileID) || p.Revision < 0 {
+		return GenerationProfile{}, fmt.Errorf("invalid generation profile identity: %w", ErrInvalidArgument)
+	}
+	if err := ValidateGenerationProfile(p); err != nil {
+		return GenerationProfile{}, err
+	}
+	if err := checkGenerationCredential(path, p); err != nil {
+		return GenerationProfile{}, err
+	}
+	if p.Digest == "" {
+		config := p
+		config.ProfileID, config.Revision, config.Removed, config.CreatedAt = "", 0, false, ""
+		encoded, err := json.Marshal(config)
+		if err != nil {
+			return GenerationProfile{}, err
+		}
+		sum := sha256.Sum256(encoded)
+		p.Digest = hex.EncodeToString(sum[:])
+	}
+	p.CreatedAt = defaultText(p.CreatedAt, NowUTCMicro())
+	return p, nil
 }
