@@ -182,15 +182,7 @@ func (s *Server) authorizeManagementSSE(r *http.Request) bool {
 	if auth := strings.TrimSpace(r.Header.Get("Authorization")); len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
 		provided = strings.TrimSpace(auth[7:])
 	}
-	if provided == "" {
-		provided = strings.TrimSpace(r.Header.Get("X-Memlane-Management"))
-	}
-	if provided == "" {
-		provided = strings.TrimSpace(r.Header.Get("X-Memlane-Token"))
-	}
-	if provided == "" {
-		return false
-	}
+	provided = firstNonEmptyString(provided, r.Header.Get("X-Memlane-Management"), r.Header.Get("X-Memlane-Token"))
 	return subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) == 1
 }
 
@@ -221,11 +213,7 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
 		"head_seq":     headSeq,
 	})
 	if resyncReason != "" {
-		writeSSEFrame(w, "", "resync_required", map[string]any{
-			"daemon_epoch": epoch,
-			"head_seq":     headSeq,
-			"reason":       resyncReason,
-		})
+		writeSSEResync(w, epoch, headSeq, resyncReason)
 	} else {
 		for _, ev := range replay {
 			writeSSEEvent(w, ev)
@@ -260,11 +248,7 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
 			s.events.mu.Lock()
 			curSeq := s.events.seq
 			s.events.mu.Unlock()
-			writeSSEFrame(w, "", "resync_required", map[string]any{
-				"daemon_epoch": epoch,
-				"head_seq":     curSeq,
-				"reason":       "slow_consumer",
-			})
+			writeSSEResync(w, epoch, curSeq, "slow_consumer")
 			flusher.Flush()
 		case ev := <-sub.ch:
 			writeSSEEvent(w, ev)
@@ -274,6 +258,10 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
 			flusher.Flush()
 		}
 	}
+}
+
+func writeSSEResync(w http.ResponseWriter, epoch string, seq uint64, reason string) {
+	writeSSEFrame(w, "", "resync_required", map[string]any{"daemon_epoch": epoch, "head_seq": seq, "reason": reason})
 }
 
 func writeSSEEvent(w http.ResponseWriter, ev GatewayEvent) {

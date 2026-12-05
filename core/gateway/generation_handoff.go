@@ -4,9 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
-
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,7 +15,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/engine"
@@ -77,9 +73,7 @@ func (s *Server) applyConfigWithEvidence(ctx context.Context, p domain.Generatio
 }
 
 func (s *Server) latestOllamaSchemaEvidence(ctx context.Context, digest string) (map[string]string, error) {
-
 	return s.store.OllamaSchemaEvidence(ctx, digest)
-
 }
 
 type handoffStoredPayload struct {
@@ -89,36 +83,26 @@ type handoffStoredPayload struct {
 
 func decodeHandoffPayload(raw string) handoffStoredPayload {
 	var out handoffStoredPayload
-	if strings.TrimSpace(raw) != "" {
-		_ = json.Unmarshal([]byte(raw), &out)
-	}
+	_ = json.Unmarshal([]byte(raw), &out)
 	return out
 }
 
 func encodeHandoffPayload(p handoffStoredPayload) string {
-	if len(p.OllamaSchemaEvidence) == 0 && p.AppliedModelDigest == "" {
-		return "{}"
-	}
-	raw, err := json.Marshal(p)
-	if err != nil {
-		return "{}"
-	}
+	raw, _ := json.Marshal(p)
 	return string(raw)
 }
 
 func (s *Server) serveHandoffs(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	inbox, err := s.inbox.Summary(ctx, "")
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
 	var result any
 	if op := r.PathValue("op"); op != "" {
 		var row domain.GenerationHandoff
 		row, err = s.store.GetGenerationHandoff(ctx, op)
-		if err != nil {
-			writeDomainError(w, err)
+		if writeDomainError(w, err) {
 			return
 		}
 		if isPendingGenerationHandoff(row) {
@@ -146,43 +130,29 @@ func publicHandoff(v domain.GenerationHandoff) map[string]any {
 		reason = v.Reason
 	}
 	return map[string]any{"operation_id": safeModelDigest(v.OperationID), "status": status, "reason": reason,
-		"reference": map[string]any{"id": safeModelDigest(v.ProfileID), "revision": v.ProfileRevision}, "cancelled_sessions": v.CancelledSessions}
+		"reference": generationRef{safeModelDigest(v.ProfileID), v.ProfileRevision}, "cancelled_sessions": v.CancelledSessions}
 }
 
 func (s *Server) selectNextGeneration(w http.ResponseWriter, r *http.Request, in profileSelection) {
 	ctx := r.Context()
 	s.generationMu.Lock()
 	defer s.generationMu.Unlock()
-	state, err := s.store.GetGenerationConfiguration(ctx)
-	if err == nil {
-		err = checkGenerationRevision(state, in.ExpectedRevision)
-	}
-	if err != nil {
-		writeDomainError(w, err)
+	_, err := s.generationStateAt(ctx, in.ExpectedRevision)
+	if writeDomainError(w, err) {
 		return
 	}
 	p, err := s.selectedProfile(ctx, in)
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
-	if (p.Mode != "agent_bridge" || p.AgentModelMode == "custom") && !(p.Mode == "in_session" && p.Provider == "") {
-		valid, err := s.store.IsGenerationDigestValidated(ctx, p.Digest)
-		if err != nil {
-			writeDomainError(w, err)
-			return
-		}
-		if !valid {
-			writeError(w, 409, "validation_required", "validate this revision before selecting it")
-			return
-		}
+	if !s.requireGenerationValidation(w, ctx, p, "validate this revision before selecting it") {
+		return
 	}
 	receipt := map[string]any{"next": generationRef{p.ProfileID, p.Revision}}
 
 	err = s.store.SelectNextGeneration(ctx, p.ProfileID, p.Revision, in.OperationID, receipt)
 
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"result": receipt})
@@ -214,20 +184,11 @@ func (s *Server) activateProfile(w http.ResponseWriter, r *http.Request) {
 	s.generationMu.Lock()
 	defer s.generationMu.Unlock()
 	p, err := s.selectedProfile(ctx, in)
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
-	if (p.Mode != "agent_bridge" || p.AgentModelMode == "custom") && !(p.Mode == "in_session" && p.Provider == "") {
-		valid, err := s.store.IsGenerationDigestValidated(ctx, p.Digest)
-		if err != nil {
-			writeDomainError(w, err)
-			return
-		}
-		if !valid {
-			writeError(w, 409, "validation_required", "validate this revision before activation")
-			return
-		}
+	if !s.requireGenerationValidation(w, ctx, p, "validate this revision before activation") {
+		return
 	}
 	cfg, key, err := s.applyConfig(ctx, p)
 	if err != nil {
@@ -235,8 +196,7 @@ func (s *Server) activateProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	prior, err := s.store.GetGenerationConfiguration(ctx)
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
 	op := in.OperationID
@@ -257,29 +217,15 @@ func (s *Server) activateProfile(w http.ResponseWriter, r *http.Request) {
 				existing = refreshed
 			}
 		}
-		if r.Pattern == "POST /v1/generation/handoffs" {
-			writeJSON(w, 200, map[string]any{"handoff": publicHandoff(existing)})
-			return
-		}
-		if !existing.ActiveCommitted {
-			if existing.Status == "result_unknown" || existing.Status == "applying" {
-				writeError(w, 502, "result_unknown", "model activation outcome unconfirmed")
-				return
-			}
-			writeError(w, 502, "model_apply_failed", "engine did not confirm activation")
-			return
-		}
 		frozen := decodeHandoffPayload(existing.PayloadJSON).AppliedModelDigest
-		writeJSON(w, 200, map[string]any{"ok": true, "applied": true, "active_committed": true, "operation_id": op,
-			"profile_id": p.ProfileID, "revision": p.Revision, "model_digest": safeModelDigest(frozen, key)})
+		writeActivationOutcome(w, r, existing, frozen, key)
 		return
 	} else if !errors.Is(err, domain.ErrNotFound) {
 		writeDomainError(w, err)
 		return
 	}
 
-	if err := checkGenerationRevision(prior, in.ExpectedRevision); err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, checkGenerationRevision(prior, in.ExpectedRevision)) {
 		return
 	}
 
@@ -290,8 +236,7 @@ func (s *Server) activateProfile(w http.ResponseWriter, r *http.Request) {
 	} else if hasPending {
 		s.reconcileHandoffsLocked(ctx, true)
 		stillPending, err := s.hasPendingGenerationHandoffs(ctx)
-		if err != nil {
-			writeDomainError(w, err)
+		if writeDomainError(w, err) {
 			return
 		}
 		if stillPending {
@@ -300,31 +245,26 @@ func (s *Server) activateProfile(w http.ResponseWriter, r *http.Request) {
 		}
 		// Reload prior state if reconciliation just committed a different active profile.
 		prior, err = s.store.GetGenerationConfiguration(ctx)
-		if err != nil {
-			writeDomainError(w, err)
+		if writeDomainError(w, err) {
 			return
 		}
-		if err := checkGenerationRevision(prior, in.ExpectedRevision); err != nil {
-			writeDomainError(w, err)
+		if writeDomainError(w, checkGenerationRevision(prior, in.ExpectedRevision)) {
 			return
 		}
 	}
 
-	storedPayload := handoffStoredPayload{}
-	if ev, ok := cfg["ollama_schema_evidence"].(map[string]string); ok && len(ev) > 0 {
-		storedPayload.OllamaSchemaEvidence = maps.Clone(ev)
-	}
+	evidence, _ := cfg["ollama_schema_evidence"].(map[string]string)
+	storedPayload := handoffStoredPayload{OllamaSchemaEvidence: maps.Clone(evidence)}
 	receipt := domain.GenerationHandoff{OperationID: op, ProfileID: p.ProfileID, ProfileRevision: p.Revision, Digest: p.Digest,
 		PreviousProfileID: prior.ActiveProfileID, PreviousRevision: prior.ActiveRevision, Status: "applying",
-		StartedAt: float64(time.Now().UnixMilli()) / 1000, PayloadJSON: encodeHandoffPayload(storedPayload)}
-	if err := s.store.UpsertGenerationHandoff(ctx, receipt); err != nil {
-		writeDomainError(w, err)
+		StartedAt: monitorUnix(time.Now()), PayloadJSON: encodeHandoffPayload(storedPayload)}
+	if writeDomainError(w, s.store.UpsertGenerationHandoff(ctx, receipt)) {
 		return
 	}
 	res, applyErr := s.applyRegisteredHandoff(ctx, engine.ApplyModelRequest{GenerationConfig: cfg, OutputLanguage: s.cfg.OutputLanguage, OperationID: op})
 	persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	receipt.EndedAt = float64(time.Now().UnixMilli()) / 1000
+	receipt.EndedAt = monitorUnix(time.Now())
 	switch {
 	case applyErr != nil && isExplicitEngineRejection(applyErr):
 		receipt.Status, receipt.Reason = "failed", handoffRejectionReason(applyErr)
@@ -353,8 +293,7 @@ func (s *Server) activateProfile(w http.ResponseWriter, r *http.Request) {
 			receipt.Status, receipt.Reason = "result_unknown", "active_commit_failed"
 		}
 	}
-	if err := errors.Join(err, s.store.UpsertGenerationHandoff(persist, receipt)); err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, errors.Join(err, s.store.UpsertGenerationHandoff(persist, receipt))) {
 		return
 	}
 	if receipt.Status == "result_unknown" {
@@ -362,20 +301,35 @@ func (s *Server) activateProfile(w http.ResponseWriter, r *http.Request) {
 	} else if receipt.ActiveCommitted && s.inbox != nil {
 		s.inbox.Notify()
 	}
-	if r.Pattern == "POST /v1/generation/handoffs" {
+	writeActivationOutcome(w, r, receipt, res.ModelDigest, key)
+}
+
+func (s *Server) requireGenerationValidation(w http.ResponseWriter, ctx context.Context, p domain.GenerationProfile, message string) bool {
+	if p.Mode == "agent_bridge" && p.AgentModelMode != "custom" || p.Mode == "in_session" && p.Provider == "" {
+		return true
+	}
+	valid, err := s.store.IsGenerationDigestValidated(ctx, p.Digest)
+	if writeDomainError(w, err) {
+		return false
+	}
+	if !valid {
+		writeError(w, 409, "validation_required", message)
+	}
+	return valid
+}
+
+func writeActivationOutcome(w http.ResponseWriter, r *http.Request, receipt domain.GenerationHandoff, modelDigest, key string) {
+	switch {
+	case r.Pattern == "POST /v1/generation/handoffs":
 		writeJSON(w, 200, map[string]any{"handoff": publicHandoff(receipt)})
-		return
-	}
-	if !receipt.ActiveCommitted {
-		if receipt.Status == "result_unknown" {
-			writeError(w, 502, "result_unknown", "model activation outcome unconfirmed")
-			return
-		}
+	case receipt.ActiveCommitted:
+		writeJSON(w, 200, map[string]any{"ok": true, "applied": true, "active_committed": true, "operation_id": receipt.OperationID,
+			"profile_id": receipt.ProfileID, "revision": receipt.ProfileRevision, "model_digest": safeModelDigest(modelDigest, key)})
+	case receipt.Status == "result_unknown" || receipt.Status == "applying":
+		writeError(w, 502, "result_unknown", "model activation outcome unconfirmed")
+	default:
 		writeError(w, 502, "model_apply_failed", "engine did not confirm activation")
-		return
 	}
-	writeJSON(w, 200, map[string]any{"ok": true, "applied": true, "active_committed": true, "operation_id": op,
-		"profile_id": p.ProfileID, "revision": p.Revision, "model_digest": safeModelDigest(res.ModelDigest, key)})
 }
 
 // ApplyActiveGeneration restores the selected profile without changing its selection.
@@ -411,7 +365,7 @@ func (s *Server) ApplyActiveGeneration(ctx context.Context) error {
 	case s.cfg.Models == nil:
 		reason = "startup_model_controller_unavailable"
 	default:
-		frozenEv := s.latestAppliedEvidenceForProfile(ctx, p.ProfileID, p.Revision)
+		frozenEv := s.latestAppliedPayloadForProfile(ctx, p.ProfileID, p.Revision).OllamaSchemaEvidence
 		config, key, configErr := s.applyConfigWithEvidence(ctx, p, frozenEv)
 		if configErr != nil {
 			reason = "startup_model_configuration_unavailable"
@@ -515,10 +469,6 @@ func (s *Server) latestAppliedPayloadForProfile(ctx context.Context, profileID s
 	return handoffStoredPayload{}
 }
 
-func (s *Server) latestAppliedEvidenceForProfile(ctx context.Context, profileID string, revision int) map[string]string {
-	return s.latestAppliedPayloadForProfile(ctx, profileID, revision).OllamaSchemaEvidence
-}
-
 func isExplicitEngineRejection(err error) bool {
 	if err == nil {
 		return false
@@ -550,185 +500,108 @@ func isExplicitEngineRejection(err error) bool {
 		errors.Is(err, engine.ErrNotFound)
 }
 
+// The native engine uses Python-compatible canonical JSON for persisted digests.
 func computeApplyModelDigest(cfg map[string]any) (string, error) {
-	raw, err := encodePythonCanonicalJSON(cfg)
-	if err != nil {
+	var buf bytes.Buffer
+	if err := writeModelJSON(&buf, cfg); err != nil {
 		return "", err
 	}
-	sum := sha256.Sum256(raw)
-	return hex.EncodeToString(sum[:]), nil
+	return digest(buf.Bytes()), nil
 }
 
-// encodePythonCanonicalJSON mirrors Python's
-// json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
-// for objects transmitted from Go over HTTP JSON.
-func encodePythonCanonicalJSON(v any) ([]byte, error) {
-	var buf bytes.Buffer
-	if err := writePythonJSONValue(&buf, v); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
-}
+var modelJSONEscape = regexp.MustCompile("\\\\(?:u202[89]|u003[ce]|u0026|.)")
 
-func writePythonJSONValue(buf *bytes.Buffer, v any) error {
-	switch val := v.(type) {
-	case nil:
-		buf.WriteString("null")
-		return nil
-	case bool:
-		if val {
-			buf.WriteString("true")
-		} else {
-			buf.WriteString("false")
+func writeModelJSONString(buf *bytes.Buffer, value string) {
+	quoted, _ := json.Marshal(value)
+	// Match entire escapes, including escaped backslashes, so a literal \u2028
+	// in a model name remains a literal.
+	buf.Write(modelJSONEscape.ReplaceAllFunc(quoted, func(escape []byte) []byte {
+		switch string(escape) {
+		case "\\u2028":
+			return []byte("\u2028")
+		case "\\u2029":
+			return []byte("\u2029")
+		case "\\u003c":
+			return []byte("<")
+		case "\\u003e":
+			return []byte(">")
+		case "\\u0026":
+			return []byte("&")
+		default:
+			return escape
 		}
-		return nil
+	}))
+}
+
+func writeModelJSON(buf *bytes.Buffer, value any) error {
+	switch value := value.(type) {
 	case string:
-		writePythonJSONString(buf, val)
-		return nil
-	case int:
-		buf.WriteString(strconv.Itoa(val))
-		return nil
-	case int64:
-		buf.WriteString(strconv.FormatInt(val, 10))
-		return nil
-	case float64:
-		s, err := formatPythonJSONFloat(val)
-		if err != nil {
-			return err
-		}
-		buf.WriteString(s)
-		return nil
+		writeModelJSONString(buf, value)
 	case map[string]string:
-		keys := make([]string, 0, len(val))
-		for k := range val {
-			keys = append(keys, k)
+		object := make(map[string]any, len(value))
+		for key, item := range value {
+			object[key] = item
 		}
-		slices.Sort(keys)
-		buf.WriteByte('{')
-		for i, k := range keys {
-			if i > 0 {
-				buf.WriteByte(',')
-			}
-			writePythonJSONString(buf, k)
-			buf.WriteByte(':')
-			writePythonJSONString(buf, val[k])
-		}
-		buf.WriteByte('}')
-		return nil
+		return writeModelJSON(buf, object)
 	case map[string]any:
-		keys := make([]string, 0, len(val))
-		for k := range val {
-			keys = append(keys, k)
-		}
-		slices.Sort(keys)
 		buf.WriteByte('{')
-		for i, k := range keys {
+		for i, key := range slices.Sorted(maps.Keys(value)) {
 			if i > 0 {
 				buf.WriteByte(',')
 			}
-			writePythonJSONString(buf, k)
+			writeModelJSONString(buf, key)
 			buf.WriteByte(':')
-			if err := writePythonJSONValue(buf, val[k]); err != nil {
+			if err := writeModelJSON(buf, value[key]); err != nil {
 				return err
 			}
 		}
 		buf.WriteByte('}')
-		return nil
 	case []any:
 		buf.WriteByte('[')
-		for i, item := range val {
+		for i, item := range value {
 			if i > 0 {
 				buf.WriteByte(',')
 			}
-			if err := writePythonJSONValue(buf, item); err != nil {
+			if err := writeModelJSON(buf, item); err != nil {
 				return err
 			}
 		}
 		buf.WriteByte(']')
-		return nil
 	default:
-		var tmp bytes.Buffer
-		enc := json.NewEncoder(&tmp)
-		enc.SetEscapeHTML(false)
-		if err := enc.Encode(val); err != nil {
+		raw, err := json.Marshal(value)
+		if err != nil {
 			return err
 		}
 		var normalized any
-		dec := json.NewDecoder(bytes.NewReader(tmp.Bytes()))
-		dec.UseNumber()
-		if err := dec.Decode(&normalized); err != nil {
+		if err := decodeJSONWithNumbers(raw, &normalized); err != nil {
 			return err
 		}
-		return writePythonJSONValue(buf, normalized)
-	}
-}
-
-func writePythonJSONString(buf *bytes.Buffer, s string) {
-	buf.WriteByte('"')
-	for i := 0; i < len(s); {
-		b := s[i]
-		if b < utf8.RuneSelf {
-			switch b {
-			case '"':
-				buf.WriteString(`\"`)
-			case '\\':
-				buf.WriteString(`\\`)
-			case '\b':
-				buf.WriteString(`\b`)
-			case '\f':
-				buf.WriteString(`\f`)
-			case '\n':
-				buf.WriteString(`\n`)
-			case '\r':
-				buf.WriteString(`\r`)
-			case '\t':
-				buf.WriteString(`\t`)
-			default:
-				if b < 0x20 {
-					fmt.Fprintf(buf, `\u%04x`, b)
-				} else {
-					buf.WriteByte(b)
+		switch number := normalized.(type) {
+		case nil, bool:
+			buf.Write(raw)
+		case json.Number:
+			if !strings.ContainsAny(string(number), ".eE") {
+				buf.Write(raw)
+				return nil
+			}
+			f, err := number.Float64()
+			if err != nil {
+				return err
+			}
+			if abs := math.Abs(f); abs != 0 && (abs < 1e-4 || abs >= 1e16) {
+				buf.WriteString(strconv.FormatFloat(f, 'e', -1, 64))
+			} else {
+				fixed := strconv.FormatFloat(f, 'f', -1, 64)
+				buf.WriteString(fixed)
+				if !strings.ContainsRune(fixed, '.') {
+					buf.WriteString(".0")
 				}
 			}
-			i++
-			continue
+		default:
+			return writeModelJSON(buf, normalized)
 		}
-		r, size := utf8.DecodeRuneInString(s[i:])
-		if r == utf8.RuneError && size == 1 {
-			buf.WriteString(`\ufffd`)
-		} else {
-			buf.WriteString(s[i : i+size])
-		}
-		i += size
 	}
-	buf.WriteByte('"')
-}
-
-func formatPythonJSONFloat(f float64) (string, error) {
-	if math.IsNaN(f) || math.IsInf(f, 0) {
-		return "", errors.New("non-finite float in generation config")
-	}
-	// Go's encoding/json sends integral floats in [1e-6, 1e21) (e.g. 0, 1, 2) without a
-	// decimal point, which Python's json.loads parses as int and re-dumps without ".0".
-	goWire, err := json.Marshal(f)
-	if err != nil {
-		return "", err
-	}
-	wireStr := string(goWire)
-	if !strings.ContainsAny(wireStr, ".eE") {
-		return wireStr, nil
-	}
-	// Otherwise Python parses it as float and json.dumps formats via Python repr(float):
-	// scientific notation when abs < 1e-4 or abs >= 1e16, fixed decimal otherwise.
-	abs := math.Abs(f)
-	if abs != 0 && (abs < 1e-4 || abs >= 1e16) {
-		return strconv.FormatFloat(f, 'e', -1, 64), nil
-	}
-	out := strconv.FormatFloat(f, 'f', -1, 64)
-	if !strings.ContainsRune(out, '.') {
-		out += ".0"
-	}
-	return out, nil
+	return nil
 }
 
 func (s *Server) expectedProfileDigestWithEvidence(ctx context.Context, profileID string, revision int, frozenEvidence map[string]string) (string, error) {
@@ -750,13 +623,7 @@ func (s *Server) expectedProfileDigestWithEvidence(ctx context.Context, profileI
 }
 
 func (s *Server) hasPendingGenerationHandoffs(ctx context.Context) (bool, error) {
-	return s.hasPendingGenerationHandoffsForProfile(ctx, "")
-}
-
-func (s *Server) hasPendingGenerationHandoffsForProfile(ctx context.Context, profileID string) (bool, error) {
-
-	return s.store.HasPendingGenerationHandoffs(ctx, profileID)
-
+	return s.store.HasPendingGenerationHandoffs(ctx, "")
 }
 
 func isPendingGenerationHandoff(row domain.GenerationHandoff) bool {
@@ -794,17 +661,15 @@ func (s *Server) advanceReconcileBackoff() {
 	s.reconcileNext = time.Now().Add(s.reconcileBackoff)
 }
 
+func (s *Server) handoffReconcileDeferred() bool {
+	s.reconcileMu.Lock()
+	defer s.reconcileMu.Unlock()
+	return time.Now().Before(s.reconcileNext)
+}
+
 func (s *Server) maybeReconcileHandoffs(ctx context.Context, force bool) {
-	if s.cfg.Models == nil {
+	if s.cfg.Models == nil || !force && s.handoffReconcileDeferred() {
 		return
-	}
-	if !force {
-		s.reconcileMu.Lock()
-		wait := !s.reconcileNext.IsZero() && time.Now().Before(s.reconcileNext)
-		s.reconcileMu.Unlock()
-		if wait {
-			return
-		}
 	}
 	if !s.generationMu.TryLock() {
 		return
@@ -814,34 +679,19 @@ func (s *Server) maybeReconcileHandoffs(ctx context.Context, force bool) {
 }
 
 func (s *Server) reconcileHandoffsLocked(ctx context.Context, force bool) {
-	if s.cfg.Models == nil {
+	if s.cfg.Models == nil || !force && s.handoffReconcileDeferred() {
 		return
-	}
-	if !force {
-		s.reconcileMu.Lock()
-		wait := !s.reconcileNext.IsZero() && time.Now().Before(s.reconcileNext)
-		s.reconcileMu.Unlock()
-		if wait {
-			return
-		}
 	}
 	rows, err := s.store.ListGenerationHandoffs(ctx)
 	if err != nil {
 		s.advanceReconcileBackoff()
 		return
 	}
-	var pending []domain.GenerationHandoff
-	for _, row := range rows {
-		if isPendingGenerationHandoff(row) {
-			pending = append(pending, row)
-		}
-	}
-	if len(pending) == 0 {
-		s.resetReconcileBackoff()
-		return
-	}
 	resolvedAny, stillPending := false, false
-	for _, row := range pending {
+	for _, row := range rows {
+		if !isPendingGenerationHandoff(row) {
+			continue
+		}
 		if s.reconcileRegisteredHandoff(ctx, row) {
 			resolvedAny = true
 		} else {
@@ -869,7 +719,7 @@ func (s *Server) reconcileRegisteredHandoff(caller context.Context, row domain.G
 	}
 	reject := func(reason string) bool {
 		row.Status, row.Reason, row.ActiveCommitted = "failed", reason, false
-		row.EndedAt = float64(time.Now().UnixMilli()) / 1000
+		row.EndedAt = monitorUnix(time.Now())
 		return s.store.UpsertGenerationHandoff(ctx, row) == nil
 	}
 	stored := decodeHandoffPayload(row.PayloadJSON)
@@ -905,7 +755,7 @@ func (s *Server) reconcileRegisteredHandoff(caller context.Context, row domain.G
 				return false
 			}
 		}
-		return s.commitReconciledApplied(ctx, &row, stored, targetDigest, float64(time.Now().UnixMilli())/1000)
+		return s.commitReconciledApplied(ctx, &row, stored, targetDigest, monitorUnix(time.Now()))
 	}
 	// An old digest can also mean the engine is still draining. Reuse the exact operation.
 	res, err := s.applyRegisteredHandoff(ctx, engine.ApplyModelRequest{
@@ -926,7 +776,7 @@ func (s *Server) reconcileRegisteredHandoff(caller context.Context, row domain.G
 	if err != nil || !status.OK || status.ModelDigest != appliedDigest {
 		return false
 	}
-	return s.commitReconciledApplied(ctx, &row, stored, appliedDigest, float64(time.Now().UnixMilli())/1000)
+	return s.commitReconciledApplied(ctx, &row, stored, appliedDigest, monitorUnix(time.Now()))
 }
 
 func handoffRejectionReason(err error) string {

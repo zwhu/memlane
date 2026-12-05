@@ -96,7 +96,7 @@ type Server struct {
 	inbox        *InboxWorker
 	cursors      cursorCodec
 	auth         *agentauth.Authenticator
-	secrets      secretFileCache
+	secrets      agentauth.SecretFileCache
 	searches     userSearchHistory
 	prompts      pendingPromptStore
 	since        time.Time
@@ -104,6 +104,7 @@ type Server struct {
 	listener     *loopback
 	registryMu   registryMutex
 	generationMu sync.Mutex
+	commonMu     sync.Mutex
 
 	hookErrorsMu   sync.Mutex
 	lastHookErrors map[string]agentHookErrorSlots
@@ -174,6 +175,9 @@ func (s *Server) clearHookErrorForAgent(agentID string) {
 }
 
 func (s *Server) clearHookErrorIfSame(agentID string, target *agentHookErrorRecord) {
+	if target == nil {
+		return
+	}
 	s.hookErrorsMu.Lock()
 	defer s.hookErrorsMu.Unlock()
 	slots := s.lastHookErrors[agentID]
@@ -366,7 +370,7 @@ func (s *Server) routes() http.Handler {
 	both("POST", "/projects/{id}/files/sync", unsupportedRoute)
 	both("GET", "/projects/{id}/files", unsupportedRoute)
 	both("POST", "/projects/{id}/files/{doc_id}/extract", unsupportedRoute)
-	both("GET", "/activity/pipeline-runs", unsupportedRoute)
+	both("GET", "/activity/pipeline-runs", s.listPipelineRuns)
 	handle("PUT /api/projects/{id}/acl", s.projectACL)
 	handle("PUT /api/projects/{id}/acl/{agent_id}", s.projectACL)
 	handle("PUT /v1/projects/{id}/overrides", s.projectACL)
@@ -392,12 +396,12 @@ func (s *Server) routes() http.Handler {
 	both("GET", "/datasets/{ds}/sessions/{sid}", s.session)
 	handle("GET /api/common", s.commonList)
 	handle("GET /v1/common/knowledge", s.commonList)
-	handle("GET /api/common/{doc}", unsupportedRoute)
-	handle("POST /api/common", unsupportedRoute)
-	handle("PATCH /api/common/{doc}", unsupportedRoute)
-	handle("PUT /api/common/{doc}", unsupportedRoute)
-	handle("DELETE /api/common/{doc}", unsupportedRoute)
-	handle("PUT /api/common/acl/{agent_id}", unsupportedRoute)
+	handle("GET /api/common/{doc}", s.commonDocument)
+	handle("POST /api/common", s.saveCommon)
+	handle("PATCH /api/common/{doc}", s.saveCommon)
+	handle("PUT /api/common/{doc}", s.saveCommon)
+	handle("DELETE /api/common/{doc}", s.deleteCommon)
+	handle("PUT /api/common/acl/{agent_id}", s.commonACL)
 	handle("GET /api/search", s.search)
 	handle("POST /api/search", s.search)
 	handle("GET /v1/search/metadata", s.search)
@@ -407,8 +411,8 @@ func (s *Server) routes() http.Handler {
 	both("PUT", "/projects/{id}/tool-graph/settings", s.updateToolGraphSettings)
 	both("GET", "/projects/{id}/tool-graph/preview", s.previewToolGraph)
 	both("POST", "/projects/{id}/tool-graph", s.startToolGraph)
-	both("GET", "/projects/{id}/tool-graph/{operation}", s.getToolGraphJob)
-	both("DELETE", "/projects/{id}/tool-graph/{operation}", s.cancelToolGraphJob)
+	both("GET", "/projects/{id}/tool-graph/{operation}", s.toolGraphJob)
+	both("DELETE", "/projects/{id}/tool-graph/{operation}", s.toolGraphJob)
 	both("GET", "/generation", s.generation)
 	both("GET", "/generation/state", s.generation)
 	both("GET", "/projects/{id}/graph", s.graph)
@@ -432,10 +436,10 @@ func (s *Server) routes() http.Handler {
 	both("GET", "/agents", s.listAgents)
 	both("GET", "/connections", s.listConnections)
 	both("GET", "/connections/{id}/preview", s.previewConnection)
-	both("POST", "/connections/{id}/prepare", s.prepareConnection)
-	both("POST", "/connections/{id}/activate", s.activateConnection)
+	both("POST", "/connections/{id}/prepare", s.connectionAction("prepare"))
+	both("POST", "/connections/{id}/activate", s.connectionAction("activate"))
 	both("POST", "/connections/{id}/review", s.reviewConnection)
-	both("POST", "/connections/{id}/repair-trae-hooks", s.repairTraeHooks)
+	both("POST", "/connections/{id}/repair-trae-hooks", s.connectionAction("repair-trae-hooks"))
 	// Keep operation IDs in their own route namespace, including "preview".
 	operations := http.NewServeMux()
 	for _, version := range []string{"/api", "/v1"} {
@@ -506,52 +510,49 @@ func (s *Server) matchingAgent(ctx context.Context, tokens ...string) (domain.Ag
 	return domain.Agent{}, res.Code, nil
 }
 
+func managementTokenHeaders(header http.Header) ([3]string, bool) {
+	var tokens [3]string
+	for i, name := range [...]string{"Authorization", "X-Memlane-Management", "X-Api-Key"} {
+		values := header.Values(name)
+		if len(values) == 0 {
+			continue
+		}
+		if len(values) != 1 {
+			return tokens, false
+		}
+		tokens[i] = strings.TrimSpace(values[0])
+		if i == 0 {
+			fields := strings.Fields(tokens[i])
+			if len(fields) != 2 || !strings.EqualFold(fields[0], "Bearer") {
+				return tokens, false
+			}
+			tokens[i] = fields[1]
+		}
+		if tokens[i] == "" {
+			return tokens, false
+		}
+	}
+	reference := firstNonEmptyString(tokens[:]...)
+	for _, token := range tokens {
+		if token != "" && !secretMatch(token, reference) {
+			return tokens, false
+		}
+	}
+	return tokens, true
+}
+
 func (s *Server) management(w http.ResponseWriter, r *http.Request) bool {
-	authVals := r.Header.Values("Authorization")
-	mgmtVals := r.Header.Values("X-Memlane-Management")
-	apiKeyVals := r.Header.Values("X-Api-Key")
-	if len(authVals) > 1 || len(mgmtVals) > 1 || len(apiKeyVals) > 1 {
+	tokens, valid := managementTokenHeaders(r.Header)
+	if !valid {
 		writeError(w, 401, "unauthorized", "management credentials required")
 		return false
 	}
-	var token string
-	if len(authVals) == 1 {
-		fields := strings.Fields(authVals[0])
-		if len(fields) != 2 || !strings.EqualFold(fields[0], "Bearer") {
-			writeError(w, 401, "unauthorized", "management credentials required")
-			return false
-		}
-		token = fields[1]
-	}
-	header := ""
-	if len(mgmtVals) == 1 {
-		header = strings.TrimSpace(mgmtVals[0])
-		if header == "" {
-			writeError(w, 401, "unauthorized", "management credentials required")
-			return false
-		}
-	}
-	agentKey := ""
-	if len(apiKeyVals) == 1 {
-		agentKey = strings.TrimSpace(apiKeyVals[0])
-		if agentKey == "" {
-			writeError(w, 401, "unauthorized", "management credentials required")
-			return false
-		}
-	}
-	if token != "" && header != "" && !secretMatch(token, header) {
-		writeError(w, 401, "unauthorized", "management credentials required")
-		return false
-	}
-	if agentKey != "" && ((token != "" && !secretMatch(agentKey, token)) || (header != "" && !secretMatch(agentKey, header))) {
-		writeError(w, 401, "unauthorized", "management credentials required")
-		return false
-	}
+	token, header, agentKey := tokens[0], tokens[1], tokens[2]
 	if secretMatch(token, s.cfg.ManagementToken) || secretMatch(header, s.cfg.ManagementToken) {
 		return true
 	}
 	if token != "" || header != "" || agentKey != "" {
-		if _, code, err := s.matchingAgent(r.Context(), token, header, agentKey); err != nil {
+		if _, code, err := s.matchingAgent(r.Context(), tokens[:]...); err != nil {
 			writeDomainError(w, err)
 			return false
 		} else if code != "agent_not_registered" {
@@ -571,8 +572,7 @@ func (s *Server) agentOnly(f func(http.ResponseWriter, *http.Request, domain.Age
 			return
 		}
 		a, code, err := s.matchingAgent(r.Context(), token)
-		if err != nil {
-			writeDomainError(w, err)
+		if writeDomainError(w, err) {
 			return
 		}
 		if code != "" {

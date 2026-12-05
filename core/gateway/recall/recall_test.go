@@ -33,116 +33,58 @@ func TestExecuteFaultToleranceMatrix(t *testing.T) {
 	projB := AuthorizedScope{Scope: engine.Scope{DatasetID: "ds-b"}, ProjectID: "p-b", Kind: ScopeKindProject}
 	common := AuthorizedScope{Scope: engine.Scope{DatasetID: "ds-common"}, Kind: ScopeKindCommon}
 
-	t.Run("project hits + common real failure returns partial with scope_errors", func(t *testing.T) {
-		eng := &stubSearchEngine{search: func(_ context.Context, req engine.SearchRequest) (engine.SearchResult, error) {
-			if req.Scopes[0].DatasetID == "ds-common" {
-				return engine.SearchResult{}, engine.ErrUnavailable
+	for _, tc := range []struct {
+		name, query            string
+		scopes                 []AuthorizedScope
+		failed                 AuthorizedScope
+		searchError, wantError error
+		partial                bool
+		documents              []string
+	}{
+		{"common failure returns partial project hits", "rule", []AuthorizedScope{projA, common}, common, engine.ErrUnavailable, nil, true, []string{"doc-a"}},
+		{"sole project failure rejects common-only fallback", "rule", []AuthorizedScope{projA, common}, projA, engine.ErrUnavailable, engine.ErrUnavailable, false, nil},
+		{"unprovisioned project permits common hits without partial", "pref", []AuthorizedScope{projA, common}, projA,
+			errors.Join(engine.ErrDatasetNotProvisioned, engine.ErrNotFound), nil, false, []string{"doc-common"}},
+		{"multi-project timeout keeps other project and common hits", "multi", []AuthorizedScope{projA, projB, common}, projB,
+			context.DeadlineExceeded, nil, true, []string{"doc-a", "doc-common"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eng := &stubSearchEngine{search: func(_ context.Context, req engine.SearchRequest) (engine.SearchResult, error) {
+				ds := req.Scopes[0].DatasetID
+				if ds == tc.failed.DatasetID {
+					return engine.SearchResult{}, tc.searchError
+				}
+				id := "doc-" + strings.TrimPrefix(ds, "ds-")
+				return engine.SearchResult{OK: true, Hits: []engine.SearchHit{{DatasetID: ds, DocumentID: id, Snippet: "rule A"}}}, nil
+			}}
+			out, err := Execute(t.Context(), SearchOptions{
+				Engine: eng, Scopes: tc.scopes, Query: tc.query, Mode: engine.SearchModeHybrid, Limit: 10,
+			})
+			if !errors.Is(err, tc.wantError) {
+				t.Fatalf("error = %v, want %v", err, tc.wantError)
 			}
-			return engine.SearchResult{
-				OK:   true,
-				Hits: []engine.SearchHit{{DatasetID: "ds-a", DocumentID: "doc-a", Snippet: "rule A"}},
-			}, nil
-		}}
-		out, err := Execute(t.Context(), SearchOptions{
-			Engine: eng,
-			Scopes: []AuthorizedScope{projA, common},
-			Query:  "rule",
-			Mode:   engine.SearchModeHybrid,
-			Limit:  10,
-		})
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if !out.Partial || len(out.ScopeErrors) != 1 || out.ScopeErrors[0].ScopeKind != ScopeKindCommon || out.ScopeErrors[0].DatasetID != "ds-common" {
-			t.Fatalf("unexpected partial/scope_errors: %+v", out)
-		}
-		if len(out.Hits) != 1 || out.Hits[0].DocumentID != "doc-a" {
-			t.Fatalf("unexpected hits: %+v", out.Hits)
-		}
-	})
-
-	t.Run("sole project real failure fails closed and never degrades to common-only", func(t *testing.T) {
-		eng := &stubSearchEngine{search: func(_ context.Context, req engine.SearchRequest) (engine.SearchResult, error) {
-			if req.Scopes[0].DatasetID == "ds-a" {
-				return engine.SearchResult{}, engine.ErrUnavailable
+			if tc.wantError != nil {
+				return
 			}
-			return engine.SearchResult{
-				OK:   true,
-				Hits: []engine.SearchHit{{DatasetID: "ds-common", DocumentID: "doc-common"}},
-			}, nil
-		}}
-		_, err := Execute(t.Context(), SearchOptions{
-			Engine: eng,
-			Scopes: []AuthorizedScope{projA, common},
-			Query:  "rule",
-			Mode:   engine.SearchModeHybrid,
-			Limit:  10,
-		})
-		if !errors.Is(err, engine.ErrUnavailable) {
-			t.Fatalf("expected fail-closed ErrUnavailable, got %v", err)
-		}
-	})
-
-	t.Run("new unprovisioned project + common hits succeeds cleanly without partial", func(t *testing.T) {
-		eng := &stubSearchEngine{search: func(_ context.Context, req engine.SearchRequest) (engine.SearchResult, error) {
-			if req.Scopes[0].DatasetID == "ds-a" {
-				return engine.SearchResult{}, errors.Join(engine.ErrDatasetNotProvisioned, engine.ErrNotFound)
+			if out.Partial != tc.partial {
+				t.Fatalf("unexpected partial state: %+v", out)
 			}
-			return engine.SearchResult{
-				OK:   true,
-				Hits: []engine.SearchHit{{DatasetID: "ds-common", DocumentID: "doc-common"}},
-			}, nil
-		}}
-		out, err := Execute(t.Context(), SearchOptions{
-			Engine: eng,
-			Scopes: []AuthorizedScope{projA, common},
-			Query:  "pref",
-			Mode:   engine.SearchModeHybrid,
-			Limit:  10,
-		})
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if out.Partial || len(out.ScopeErrors) != 0 {
-			t.Fatalf("unprovisioned project must not set partial or scope_errors: %+v", out)
-		}
-		if len(out.Hits) != 1 || out.Hits[0].DocumentID != "doc-common" {
-			t.Fatalf("expected common hit, got %+v", out.Hits)
-		}
-	})
-
-	t.Run("multi-project partial failure returns healthy project and common with partial=true", func(t *testing.T) {
-		eng := &stubSearchEngine{search: func(_ context.Context, req engine.SearchRequest) (engine.SearchResult, error) {
-			switch req.Scopes[0].DatasetID {
-			case "ds-a":
-				return engine.SearchResult{OK: true, Hits: []engine.SearchHit{{DatasetID: "ds-a", DocumentID: "doc-a"}}}, nil
-			case "ds-b":
-				return engine.SearchResult{}, context.DeadlineExceeded
-			default:
-				return engine.SearchResult{OK: true, Hits: []engine.SearchHit{{DatasetID: "ds-common", DocumentID: "doc-common"}}}, nil
+			if tc.partial {
+				if len(out.ScopeErrors) != 1 || out.ScopeErrors[0].DatasetID != tc.failed.DatasetID || out.ScopeErrors[0].ScopeKind != tc.failed.Kind {
+					t.Fatalf("unexpected scope errors: %+v", out.ScopeErrors)
+				}
+			} else if len(out.ScopeErrors) != 0 {
+				t.Fatalf("unprovisioned project reported scope errors: %+v", out.ScopeErrors)
 			}
-		}}
-		out, err := Execute(t.Context(), SearchOptions{
-			Engine: eng,
-			Scopes: []AuthorizedScope{projA, projB, common},
-			Query:  "multi",
-			Mode:   engine.SearchModeHybrid,
-			Limit:  10,
+			var gotIDs []string
+			for _, hit := range out.Hits {
+				gotIDs = append(gotIDs, hit.DocumentID)
+			}
+			if !slices.Equal(gotIDs, tc.documents) {
+				t.Fatalf("hits = %v, want %v", gotIDs, tc.documents)
+			}
 		})
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if !out.Partial || len(out.ScopeErrors) != 1 || out.ScopeErrors[0].DatasetID != "ds-b" || out.ScopeErrors[0].ScopeKind != ScopeKindProject {
-			t.Fatalf("unexpected partial state: %+v", out)
-		}
-		var gotIDs []string
-		for _, h := range out.Hits {
-			gotIDs = append(gotIDs, h.DocumentID)
-		}
-		if !slices.Equal(gotIDs, []string{"doc-a", "doc-common"}) {
-			t.Fatalf("hits = %v, want [doc-a doc-common]", gotIDs)
-		}
-	})
+	}
 }
 
 func TestProjectPriorityQuotaPreventsCommonCrowding(t *testing.T) {

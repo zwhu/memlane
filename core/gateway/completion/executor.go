@@ -379,18 +379,14 @@ func (e *Executor) execute(ctx context.Context, input ExecuteRequest, readBody f
 	var waitDur time.Duration
 	var queuedLimit int
 	for {
-		if !e.acquireSlot(ctx) {
-			curLimit := e.currentLimit()
-			log.Printf("completion bridge status=429 code=bridge_busy bridge=%s model=%s wait_ms=%d exec_ms=0 total_ms=%d inflight=%d/%d",
-				active.BridgeKind, active.Model, time.Since(admittedAt).Milliseconds(), time.Since(admittedAt).Milliseconds(), e.admitted.Load(), curLimit)
-			return ExecuteResult{}, admissionCancelled(ctx)
-		}
+		acquired := e.acquireSlot(ctx)
 		waitDur = time.Since(admittedAt)
-		if ctx.Err() != nil {
-			e.releaseSlot()
-			curLimit := e.currentLimit()
+		if !acquired || ctx.Err() != nil {
+			if acquired {
+				e.releaseSlot()
+			}
 			log.Printf("completion bridge status=429 code=bridge_busy bridge=%s model=%s wait_ms=%d exec_ms=0 total_ms=%d inflight=%d/%d",
-				active.BridgeKind, active.Model, waitDur.Milliseconds(), time.Since(admittedAt).Milliseconds(), e.admitted.Load(), curLimit)
+				active.BridgeKind, active.Model, waitDur.Milliseconds(), time.Since(admittedAt).Milliseconds(), e.admitted.Load(), e.currentLimit())
 			return ExecuteResult{}, admissionCancelled(ctx)
 		}
 		queued, queuedStamp, queuedLimit, err = e.resolveAndSyncLimit(ctx)
@@ -500,10 +496,7 @@ func (e *Executor) run(ctx context.Context, active *ActiveProfile, req *bridge.P
 	content, err := e.cfg.Executor(bridge.WithExecutionClock(ctx, reqClock), opts, req)
 	execDur := time.Since(execStart)
 	totalDur := time.Since(admittedAt)
-	status, code := 200, "ok"
-	if err != nil {
-		status, code = failureStatusAndCode(err)
-	}
+	status, code := failureStatusAndCode(err)
 	inflight := int32(1)
 	if admitted != nil {
 		inflight = admitted.Load()
@@ -519,16 +512,4 @@ func randomID() string {
 		return strconv.FormatInt(time.Now().UnixNano(), 16)
 	}
 	return hex.EncodeToString(data[:])
-}
-
-func failureStatusAndCode(err error) (int, string) {
-	var be *bridge.BridgeError
-	var ae *agents.AgentError
-	if errors.As(err, &be) && be != nil && safeCode(be.Code) && validErrorStatus(be.Status) {
-		return be.Status, be.Code
-	}
-	if errors.As(err, &ae) && ae != nil && safeCode(ae.Code) && validErrorStatus(ae.Status) {
-		return ae.Status, ae.Code
-	}
-	return 502, "bridge_execution_failed"
 }

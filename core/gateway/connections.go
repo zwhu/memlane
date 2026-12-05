@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -154,10 +153,7 @@ func (s *Server) planConnection(ctx context.Context, id string, revision int) (c
 			p.view.Blockers = []string{"hook_binding_update_failed"}
 			return p, nil
 		}
-		p.view.Target = filepath.Join(host.ProfileDir, "hooks.json")
-		if kind == agents.HostTraeX {
-			p.view.Target = filepath.Join(host.ProfileDir, "cli", "hooks.json")
-		}
+		p.view.Target = managedHooksPath(kind, host.ProfileDir)
 	}
 	status := inspectManagedHookStatus(kind, host.ProfileDir, binary, s.cfg.GatewayURL, keyFile, bindingPath)
 	if kind == agents.HostPi {
@@ -214,7 +210,7 @@ func (p connectionPlan) digest(proposed bool) string {
 	if proposed {
 		data = append(data, p.view.BaselineSHA...)
 	}
-	return fmt.Sprintf("%x", sha256.Sum256(data))
+	return digest(data)
 }
 
 func hookConnectionStatus(registered, configured bool) string {
@@ -238,28 +234,14 @@ func (s *Server) previewConnection(w http.ResponseWriter, r *http.Request) {
 	s.registryMu.Lock()
 	defer s.registryMu.Unlock()
 	defaults, err := s.store.GetRegistryDefaults(r.Context())
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
 	plan, err := s.planConnection(r.Context(), r.PathValue("id"), defaults.Revision)
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
 	writeJSON(w, http.StatusOK, plan.view)
-}
-
-func (s *Server) prepareConnection(w http.ResponseWriter, r *http.Request) {
-	s.mutateConnection(w, r, "prepare")
-}
-
-func (s *Server) activateConnection(w http.ResponseWriter, r *http.Request) {
-	s.mutateConnection(w, r, "activate")
-}
-
-func (s *Server) repairTraeHooks(w http.ResponseWriter, r *http.Request) {
-	s.mutateConnection(w, r, "repair-trae-hooks")
 }
 
 func (s *Server) reviewConnection(w http.ResponseWriter, r *http.Request) {
@@ -274,8 +256,7 @@ func (s *Server) reviewConnection(w http.ResponseWriter, r *http.Request) {
 	s.registryMu.Lock()
 	defer s.registryMu.Unlock()
 	rows, revision, err := s.connectionRows(r.Context(), false)
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
 	if in.Revision == nil || *in.Revision != revision {
@@ -298,6 +279,12 @@ type connectionRequest struct {
 	ProposedSHA string `json:"proposed_sha256"`
 	ReviewedSHA string `json:"reviewed_sha"`
 	DryRun      bool   `json:"dry_run"`
+}
+
+func (s *Server) connectionAction(action string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		s.mutateConnection(w, r, action)
+	}
 }
 
 func (s *Server) mutateConnection(w http.ResponseWriter, r *http.Request, action string) {
@@ -323,18 +310,16 @@ func (s *Server) mutateConnection(w http.ResponseWriter, r *http.Request, action
 	s.registryMu.Lock()
 	defer s.registryMu.Unlock()
 	defaults, err := s.store.GetRegistryDefaults(ctx)
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
 	op := storedConnectionOperation{connectionOperation: connectionOperation{Recorded: true, OperationID: in.OperationID,
 		InstanceID: id, Action: action, Revision: defaults.Revision, Status: "in_progress", Phase: "pre_mutation"}}
 	request, _ := json.Marshal(in)
-	op.RequestSHA = fmt.Sprintf("%x", sha256.Sum256(request))
+	op.RequestSHA = digest(request)
 	if !in.DryRun {
 		previous, _, err := s.connectionReceipt(in.OperationID)
-		if err != nil {
-			writeDomainError(w, err)
+		if writeDomainError(w, err) {
 			return
 		}
 		if previous.Recorded {
@@ -361,8 +346,7 @@ func (s *Server) mutateConnection(w http.ResponseWriter, r *http.Request, action
 	finish := func(status int, body any) {
 		op.HTTPStatus = status
 		op.Reply, _ = json.Marshal(body)
-		if err := s.saveConnectionOperation(op); err != nil {
-			writeDomainError(w, err)
+		if writeDomainError(w, s.saveConnectionOperation(op)) {
 			return
 		}
 		writeJSON(w, status, body)
@@ -376,8 +360,7 @@ func (s *Server) mutateConnection(w http.ResponseWriter, r *http.Request, action
 		return
 	}
 	plan, err := s.planConnection(ctx, id, defaults.Revision)
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
 	if repair && plan.view.Kind != agents.HostTraeIDE {
@@ -416,8 +399,7 @@ func (s *Server) mutateConnection(w http.ResponseWriter, r *http.Request, action
 		}
 		// A restart during the write cannot prove that activation had no effects.
 		op.Phase = "mutation_unconfirmed"
-		if err := s.saveConnectionOperation(op); err != nil {
-			writeDomainError(w, err)
+		if writeDomainError(w, s.saveConnectionOperation(op)) {
 			return
 		}
 		if err := s.applyConnection(ctx, plan, &op); err != nil {

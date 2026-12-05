@@ -46,10 +46,7 @@ func TestExecutorSharesHTTPAdmissionAndDynamicSlots(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := NewServer(Config{Token: testToken, SharedExecutor: e, MaxConcurrency: -1, MaxBodyBytes: 1})
-	if err != nil {
-		t.Fatal(err)
-	}
+	s := newTestServer(t, Config{Token: testToken, SharedExecutor: e, MaxConcurrency: -1, MaxBodyBytes: 1})
 
 	direct := make(chan error, 1)
 	go func() {
@@ -185,10 +182,7 @@ func TestExecutorFailureReceipt(t *testing.T) {
 	if !errors.Is(err, execErr) || res.RequestID == "" || res.RequestID != id || res.Model != profile.Model || res.TotalDur < res.ExecDur {
 		t.Fatalf("failure result: %+v, %v", res, err)
 	}
-	s, err := NewServer(Config{Token: testToken, SharedExecutor: e})
-	if err != nil {
-		t.Fatal(err)
-	}
+	s := newTestServer(t, Config{Token: testToken, SharedExecutor: e})
 	assertReceipt := func(w *httptest.ResponseRecorder, code string) string {
 		t.Helper()
 		receipt := w.Header().Get("X-Memlane-Bridge-Receipt")

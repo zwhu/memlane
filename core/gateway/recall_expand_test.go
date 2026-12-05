@@ -117,11 +117,11 @@ func TestHTTPRecallExpandedQueriesFuseAndAuditOnce(t *testing.T) {
 		totalHits += len(out.Hits)
 		stats, err := store.GetRecallQueryStats(t.Context())
 		must(t, err)
-		if countRows(t, store, "recall_events") != i+1 || len(stats) != 1 || stats[0].TotalQueries != i+1 || stats[0].TotalHits != totalHits {
+		if countTestOperations(t, store, "recall_event") != i+1 || len(stats) != 1 || stats[0].TotalQueries != i+1 || stats[0].TotalHits != totalHits {
 			t.Fatalf("after %s, stats = %+v", tc.args, stats)
 		}
 		var payloadHash string
-		must(t, store.DB().QueryRow("SELECT payload_hash FROM recall_events WHERE event_id=?", out.EventID).Scan(&payloadHash))
+		must(t, store.DB().QueryRow("SELECT json_extract(payload_json,'$.request_hash') FROM ops_records WHERE kind='recall_event' AND ref_id=?", out.EventID).Scan(&payloadHash))
 		hashes = append(hashes, payloadHash)
 	}
 	legacy := digest([]byte(`["automatic", [["ds", "both"], ["ds", "main"]]]`))
@@ -140,7 +140,7 @@ func TestHTTPRecallRejectsInvalidExpandedQueries(t *testing.T) {
 			t.Fatalf("queries %s: message = %v", raw, got)
 		}
 	}
-	if len(eng.queries) != 0 || countRows(t, store, "recall_events") != 0 {
+	if len(eng.queries) != 0 || countTestOperations(t, store, "recall_event") != 0 {
 		t.Fatalf("invalid queries reached search or audit: %v", eng.queries)
 	}
 }
@@ -163,7 +163,7 @@ func TestHTTPRecallRejectsOversizedExpandedQueries(t *testing.T) {
 			}
 		})
 	}
-	if len(eng.queries) != 0 || countRows(t, store, "recall_events") != 0 {
+	if len(eng.queries) != 0 || countTestOperations(t, store, "recall_event") != 0 {
 		t.Fatalf("oversized queries reached search or audit: %d searches", len(eng.queries))
 	}
 }
@@ -174,11 +174,11 @@ func TestHTTPRecallCompactNormalizesAgainstRecoveredPrimary(t *testing.T) {
 	out := agentRequest(t, s, "/recall", `{"project_id":"p","session_id":"session","purpose":"compact_restore","queries":[" MANAGER ","pnpm"]}`, http.StatusOK)
 	got := slices.Clone(eng.queries[1:])
 	slices.Sort(got)
-	if !slices.Equal(got, []string{"manager", "pnpm"}) || len(out["hits"].([]any)) != 3 || countRows(t, store, "recall_events") != 2 {
+	if !slices.Equal(got, []string{"manager", "pnpm"}) || len(out["hits"].([]any)) != 3 || countTestOperations(t, store, "recall_event") != 2 {
 		t.Fatalf("compact recall queries=%v response=%+v", got, out)
 	}
 	out = agentRequest(t, s, "/recall", `{"project_id":"p","session_id":"missing","purpose":"compact_restore","queries":["pnpm"]}`, http.StatusOK)
-	if out["event_id"] != "" || len(out["hits"].([]any)) != 0 || len(eng.queries) != 3 || countRows(t, store, "recall_events") != 2 {
+	if out["event_id"] != "" || len(out["hits"].([]any)) != 0 || len(eng.queries) != 3 || countTestOperations(t, store, "recall_event") != 2 {
 		t.Fatalf("compact without a primary query used expansion: %+v, queries: %v", out, eng.queries)
 	}
 }

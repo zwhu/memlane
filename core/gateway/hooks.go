@@ -40,14 +40,14 @@ type sessionPromptKey struct {
 }
 
 type sessionPromptState struct {
-	lastPrompt *pendingPrompt
-	updatedAt  time.Time
+	prompt    pendingPrompt
+	updatedAt time.Time
 }
 
 type pendingPromptStore struct {
 	mu      sync.Mutex
 	now     func() time.Time
-	entries map[sessionPromptKey]*sessionPromptState
+	entries map[sessionPromptKey]sessionPromptState
 	order   []sessionPromptKey
 }
 
@@ -68,11 +68,7 @@ func (p *pendingPromptStore) pruneLocked(now time.Time) {
 		if !ok {
 			continue
 		}
-		if now.Sub(state.updatedAt) > pendingPromptTTL {
-			delete(p.entries, key)
-			continue
-		}
-		if now.Sub(state.lastPrompt.RecordedAt) > pendingPromptTTL {
+		if now.Sub(state.updatedAt) > pendingPromptTTL || now.Sub(state.prompt.RecordedAt) > pendingPromptTTL {
 			delete(p.entries, key)
 			continue
 		}
@@ -82,12 +78,7 @@ func (p *pendingPromptStore) pruneLocked(now time.Time) {
 }
 
 func (p *pendingPromptStore) touchLocked(key sessionPromptKey) {
-	for i, existing := range p.order {
-		if existing == key {
-			p.order = append(p.order[:i], p.order[i+1:]...)
-			break
-		}
-	}
+	p.removeFromOrderLocked(key)
 	p.order = append(p.order, key)
 }
 
@@ -111,21 +102,17 @@ func (p *pendingPromptStore) record(agentID, sessionID string, item pendingPromp
 	}
 	p.pruneLocked(now)
 	if p.entries == nil {
-		p.entries = make(map[sessionPromptKey]*sessionPromptState)
+		p.entries = make(map[sessionPromptKey]sessionPromptState)
 	}
 	key := sessionPromptKey{agentID: agentID, sessionID: sessionID}
-	state, ok := p.entries[key]
-	if !ok {
+	if _, exists := p.entries[key]; !exists {
 		for len(p.order) >= maxPendingPromptSessions {
 			oldest := p.order[0]
 			p.order = p.order[1:]
 			delete(p.entries, oldest)
 		}
-		state = &sessionPromptState{}
-		p.entries[key] = state
 	}
-	state.lastPrompt = &item
-	state.updatedAt = now
+	p.entries[key] = sessionPromptState{prompt: item, updatedAt: now}
 	p.touchLocked(key)
 }
 
@@ -142,11 +129,11 @@ func (p *pendingPromptStore) last(agentID, sessionID string) (pendingPrompt, boo
 	p.pruneLocked(now)
 	key := sessionPromptKey{agentID: agentID, sessionID: sessionID}
 	state, ok := p.entries[key]
-	if !ok || state.lastPrompt == nil {
+	if !ok {
 		return pendingPrompt{}, false
 	}
 	p.touchLocked(key)
-	out := *state.lastPrompt
+	out := state.prompt
 	out.DatasetIDs = slices.Clone(out.DatasetIDs)
 	return out, true
 }
@@ -156,11 +143,12 @@ func (p *pendingPromptStore) clear(agentID, sessionID string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	delete(p.entries, key)
-	for i, existing := range p.order {
-		if existing == key {
-			p.order = slices.Delete(p.order, i, i+1)
-			break
-		}
+	p.removeFromOrderLocked(key)
+}
+
+func (p *pendingPromptStore) removeFromOrderLocked(key sessionPromptKey) {
+	if i := slices.Index(p.order, key); i >= 0 {
+		p.order = slices.Delete(p.order, i, i+1)
 	}
 }
 
@@ -171,27 +159,7 @@ type hookScope struct {
 }
 
 func (s *Server) hookProject(ctx context.Context, scope hookScope, agentID string) (domain.Project, error) {
-	switch {
-	case scope.ProjectID != "":
-		return s.store.GetProject(ctx, scope.ProjectID)
-	case scope.Workspace != "":
-		p, err := s.store.MatchProjectByPath(ctx, scope.Workspace)
-		if err == nil || !errors.Is(err, domain.ErrNotFound) || scope.SessionID == "" {
-			return p, err
-		}
-		fallthrough
-	case scope.SessionID != "":
-		binding, err := s.store.GetSessionBinding(ctx, sessionBindingKey(agentID, scope.SessionID))
-		if errors.Is(err, domain.ErrNotFound) {
-			binding, err = s.store.GetSessionBinding(ctx, scope.SessionID)
-		}
-		if err != nil {
-			return domain.Project{}, err
-		}
-		return s.store.GetProject(ctx, binding.ProjectID)
-	default:
-		return domain.Project{}, domain.ErrNotFound
-	}
+	return s.store.ResolveGatewayProject(ctx, scope.ProjectID, scope.Workspace, sessionBindingKey(agentID, scope.SessionID), scope.SessionID)
 }
 
 // captureExtractMode is the persisted inbox policy. Default tasks resolve
@@ -234,7 +202,7 @@ func validArchiveContent(kind engine.IngestKind, fields map[string]any) bool {
 		names = []string{"origin_function", "status", "error_message"}
 	}
 	for _, name := range names {
-		if field, present := fields[name]; present && field != nil {
+		if field := fields[name]; field != nil {
 			if _, ok := field.(string); !ok {
 				return false
 			}
@@ -278,22 +246,13 @@ func (s *Server) captureLimits() domain.CaptureLimits {
 
 func sessionBindingKey(agentID, sessionID string) string {
 	// Preserve the composite key used by the legacy registry.
-	agent, err := json.Marshal(agentID)
-	if err != nil {
-		panic(err)
-	}
-	session, err := json.Marshal(sessionID)
-	if err != nil {
-		panic(err)
-	}
+	agent, _ := json.Marshal(agentID)
+	session, _ := json.Marshal(sessionID)
 	return "[" + string(agent) + ", " + string(session) + "]"
 }
 
 func tupleDigest(parts ...string) string {
-	raw, err := json.Marshal(parts)
-	if err != nil {
-		panic(err)
-	}
+	raw, _ := json.Marshal(parts)
 	return digest(raw)
 }
 
@@ -495,11 +454,7 @@ func (s *Server) verifyAuthorizedSession(ctx context.Context, agent domain.Agent
 		hasRemovedProjectResidual = true
 	}
 
-	encodedSession, err := json.Marshal(sid)
-	if err != nil {
-		log.Printf("gateway recall session encode: %s", sanitizeError(err))
-		return sessionOwnershipConflict, ""
-	}
+	encodedSession, _ := json.Marshal(sid)
 	bindingSuffix := string(encodedSession) + "]"
 	bindings, err := s.store.SessionBindingReferences(ctx, sid, bindingSuffix)
 	if err != nil {
@@ -611,10 +566,6 @@ func formatOversizedLatestTurn(qa engine.SessionQA, maxChars int) string {
 		aText = truncateRunes(qa.Answer, aKeep) + suffix
 	}
 	return userPrefix + qText + agentPrefix + aText
-}
-
-func formatRecentArchive(history []archivedSessionQA) string {
-	return formatRecentArchiveWithBudget(history, defaultRecentArchiveMaxChars)
 }
 
 func formatRecentArchiveWithBudget(history []archivedSessionQA, maxChars int) string {
@@ -757,18 +708,16 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 		writeError(w, 403, "dataset_read_denied", "dataset read access required")
 		return
 	}
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
-	}
-	clearReadDenial := func() {
-		if staleReadDenial != nil {
-			s.clearHookErrorIfSame(agent.ID, staleReadDenial)
-		}
 	}
 	scopes := make([]engine.Scope, 0, len(authScopes))
 	for _, sc := range authScopes {
 		scopes = append(scopes, sc.Scope)
+	}
+	resp := map[string]any{
+		"ok": true, "event_id": "", "channel": req.Channel,
+		"scopes": scopes, "common_included": include, "mode": mode,
 	}
 	ownership, sessionUserID := s.verifyAuthorizedSession(ctx, agent, req.SessionID, scopes, commonDatasetID)
 	var archivedHistory []archivedSessionQA
@@ -779,18 +728,9 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 	if query == "" {
 		query = s.resolveCompactQuery(ctx, agent, req.SessionID, scopes, commonDatasetID, ownership, sessionUserID, archivedHistory, archivePresent)
 		if query == "" {
-			clearReadDenial()
-			writeJSON(w, 200, map[string]any{
-				"ok":              true,
-				"event_id":        "",
-				"channel":         req.Channel,
-				"scopes":          scopes,
-				"common_included": include,
-				"hits":            []engine.SearchHit{},
-				"context":         "",
-				"mode":            mode,
-				"partial":         false,
-			})
+			s.clearHookErrorIfSame(agent.ID, staleReadDenial)
+			resp["hits"], resp["context"], resp["partial"] = []engine.SearchHit{}, "", false
+			writeJSON(w, 200, resp)
 			return
 		}
 		// The length was already validated before resolving scopes.
@@ -802,18 +742,15 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 		})
 	}
 	isOrdinaryHook := req.Channel == "automatic" && req.Purpose == ""
-	limit := req.Limit
+	defaultLimit, maxLimit := 30, 50
 	if isOrdinaryHook {
-		if limit < 1 {
-			limit = 5
-		}
-		limit = min(limit, 5)
-	} else {
-		if limit < 1 {
-			limit = 30
-		}
-		limit = min(limit, 50)
+		defaultLimit, maxLimit = 5, 5
 	}
+	limit := req.Limit
+	if limit < 1 {
+		limit = defaultLimit
+	}
+	limit = min(limit, maxLimit)
 	searchCtx, cancel := context.WithTimeout(ctx, s.cfg.SearchTimeout)
 	defer cancel()
 	kind := req.Kind
@@ -857,8 +794,7 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 			return filterRecallHitsForSession(raw, req.SessionID, req.Purpose, suppressCurrentSessionRaw, suppressedEntryIDs)
 		},
 	})
-	if err != nil {
-		writeEngineError(w, err)
+	if writeEngineError(w, err) {
 		return
 	}
 	// Access and dataset bindings can change while the engine is searching.
@@ -882,7 +818,7 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 		Purpose:         req.Purpose,
 	})
 	if attachRecentArchive {
-		if localContext := formatRecentArchive(archivedHistory); localContext != "" {
+		if localContext := formatRecentArchiveWithBudget(archivedHistory, defaultRecentArchiveMaxChars); localContext != "" {
 			contextText = strings.TrimSpace(contextText + "\n\nRecent session history\n" + localContext)
 		}
 	}
@@ -895,31 +831,20 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 	for _, hit := range hits {
 		event.Hits = append(event.Hits, domain.RecallHit{DatasetID: hit.DatasetID, DocumentID: hit.DocumentID})
 	}
-	eventID := ""
 	if _, err := s.store.RecordRecallQuery(ctx, event); err != nil {
 		log.Printf("gateway recall record query: %s", sanitizeError(err))
 	} else if len(hits) > 0 {
-		eventID = event.EventID
+		resp["event_id"] = event.EventID
 	}
-	resp := map[string]any{
-		"ok":                 true,
-		"event_id":           eventID,
-		"channel":            req.Channel,
-		"scopes":             scopes,
-		"common_included":    include,
-		"hits":               hits,
-		"context":            contextText,
-		"mode":               mode,
-		"degraded_to_chunks": degraded,
-		"partial":            out.Partial,
-	}
+	resp["hits"], resp["context"] = hits, contextText
+	resp["degraded_to_chunks"], resp["partial"] = degraded, out.Partial
 	if len(out.ScopeErrors) > 0 {
 		resp["scope_errors"] = out.ScopeErrors
 	}
 	if graphContext != nil {
 		resp["graph_context"] = graphContext
 	}
-	clearReadDenial()
+	s.clearHookErrorIfSame(agent.ID, staleReadDenial)
 	writeJSON(w, 200, resp)
 }
 
@@ -961,7 +886,7 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Age
 	if req.SessionID == "" {
 		req.SessionID = req.SourceMeta.SessionID
 	}
-	p, err := store.ResolveGatewayProject(ctx, req.ProjectID, req.Workspace, sessionBindingKey(agent.ID, req.SessionID), req.SessionID)
+	p, err := s.hookProject(ctx, req.hookScope, agent.ID)
 	if err != nil {
 		if errors.Is(err, domain.ErrNotFound) && req.ProjectID == "" && req.Workspace != "" {
 			s.ObserveUnassociatedWorkspace(ctx, agent, req.Workspace, "hook_ingest")
@@ -970,23 +895,17 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Age
 		writeDomainError(w, err)
 		return
 	}
-	if domain.IsProtectedProject(p.Name, p.DatasetName) || domain.IsProtectedProject(p.ID, p.DatasetID) {
+	if recall.IsProtectedProject(p) {
 		writeProjectACLError(w, domain.ErrProjectProtected)
 		return
 	}
-	acl, _, err := store.GatewayAccess(ctx, p.ID, p.DatasetID, agent.ID)
-	automatic := req.Mode != "manual" && !strings.EqualFold(r.Header.Get("X-Memlane-Capture-Mode"), "manual")
-	if errors.Is(err, domain.ErrForbidden) || err == nil && acl.Access != domain.AccessMaintain {
-		s.recordHookError(agent.ID, "ingest", "project_write_denied", "dataset_write_denied", p.ID)
-		writeError(w, 403, "dataset_write_denied", "project maintain access required")
+	acl, ok := s.requireHookMaintainAccess(w, r, p, agent, "ingest")
+	if !ok {
 		return
 	}
-	if err == nil && automatic && !acl.CanCapture {
-		s.recordHookError(agent.ID, "ingest", "project_disabled", "capture_paused", p.ID)
-		err = domain.ErrForbidden
-	}
-	if err != nil {
-		writeDomainError(w, err)
+	automatic := !manualCapture(r, req.Mode)
+	if !s.allowAutomaticCapture(acl, agent.ID, p.ID, "ingest", !automatic) {
+		writeDomainError(w, domain.ErrForbidden)
 		return
 	}
 	if req.Kind == "" {
@@ -996,9 +915,7 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Age
 		req.SessionID = agent.ID
 	}
 	var content any
-	decoder := json.NewDecoder(strings.NewReader(string(req.Content)))
-	decoder.UseNumber()
-	if strings.TrimSpace(req.SessionID) == "" || decoder.Decode(&content) != nil {
+	if strings.TrimSpace(req.SessionID) == "" || decodeJSONWithNumbers(req.Content, &content) != nil {
 		writeDomainError(w, domain.ErrInvalidArgument)
 		return
 	}
@@ -1025,6 +942,8 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Age
 		writeEngineError(w, engine.ErrUnsupportedCapability)
 		return
 	}
+	credentials := req
+	credentials.Kind = engine.IngestKindCaptureQA
 	if req.Kind == engine.IngestKindCaptureTrace {
 		if automatic && hooks.IsSelfCaptureTool(traceTool(fields)) {
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accepted": false, "status": "skipped_self_tool"})
@@ -1032,8 +951,7 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Age
 		}
 		if automatic {
 			defaults, err := store.GetRegistryDefaults(ctx)
-			if err != nil {
-				writeDomainError(w, err)
+			if writeDomainError(w, err) {
 				return
 			}
 			if !acl.CanAutoProcess || !computeToolGraphSettings(defaults.ToolGraphJSON, &p.ToolGraphJSON).Effective {
@@ -1048,8 +966,6 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Age
 			writeTraceSkip(w, traceSkipLowSignal)
 			return
 		}
-		credentials := req
-		credentials.Kind = engine.IngestKindCaptureQA
 		if s.filterCapture(w, ctx, credentials, agent, p, tracePrivacySupplements(normalized, hookTraceObservation(req, agent.Kind), command)) {
 			return
 		}
@@ -1058,20 +974,16 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Age
 	if s.filterCapture(w, ctx, req, agent, p, content) {
 		return
 	}
-	credentials := req
-	credentials.Kind = engine.IngestKindCaptureQA
 	if s.filterCapture(w, ctx, credentials, agent, p, []any{req.SourceMeta.ExternalMetadata, req.SourceMeta.ContextDate, req.SourceMeta.NodeSet, req.UserID, req.ParentSessionID, req.SubagentRole, req.SessionID, req.MessageID}) {
 		return
 	}
 	req.Content, err = json.Marshal(content)
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
 	req.EngineUserID = req.UserID
 	task, key, purpose, deduplicated, err := s.enqueueCapture(ctx, req, agent, p, fields, automatic, false)
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
 	s.clearHookErrorForProjectAgent(p.ID, agent.ID)
@@ -1082,19 +994,18 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Age
 		s.PublishEvent("session_updated", p.ID, p.DatasetID)
 		s.PublishEvent("queue_updated", p.ID, p.DatasetID)
 	}
+	reply := map[string]any{"ok": true, "accepted": true, "archived": true, "task_id": task,
+		"capture_key": key, "dataset_id": p.DatasetID, "project_id": p.ID, "delivery_purpose": purpose, "deduplicated": deduplicated}
 	if purpose == "archive_only" {
 		archiveID, err := store.CaptureArchiveID(ctx, task, agent.ID)
-		if err != nil {
-			writeDomainError(w, err)
+		if writeDomainError(w, err) {
 			return
 		}
-		writeJSON(w, status, map[string]any{"ok": true, "accepted": true, "archived": true, "archive_id": archiveID,
-			"status": "archived_only", "task_id": task, "capture_key": key, "dataset_id": p.DatasetID, "project_id": p.ID,
-			"delivery_purpose": purpose, "deduplicated": deduplicated})
-		return
+		reply["archive_id"], reply["status"] = archiveID, "archived_only"
+	} else {
+		reply["inbox_id"] = task
 	}
-	writeJSON(w, status, map[string]any{"ok": true, "accepted": true, "archived": true, "task_id": task, "inbox_id": task,
-		"capture_key": key, "dataset_id": p.DatasetID, "project_id": p.ID, "delivery_purpose": purpose, "deduplicated": deduplicated})
+	writeJSON(w, status, reply)
 }
 
 func (s *Server) enqueueCapture(ctx context.Context, req captureRequest, agent domain.Agent, p domain.Project,
@@ -1191,8 +1102,7 @@ func (s *Server) sessionEnd(w http.ResponseWriter, r *http.Request, agent domain
 		writeError(w, http.StatusForbidden, "project_access_denied", "managed project required")
 		return
 	}
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
 	if recall.IsProtectedProject(p) {
@@ -1204,19 +1114,12 @@ func (s *Server) sessionEnd(w http.ResponseWriter, r *http.Request, agent domain
 		writeError(w, http.StatusForbidden, "project_access_denied", "managed project required")
 		return
 	}
-	acl, _, err := s.store.GatewayAccess(ctx, p.ID, p.DatasetID, agent.ID)
-	if errors.Is(err, domain.ErrForbidden) || err == nil && acl.Access != domain.AccessMaintain {
-		s.recordHookError(agent.ID, "session_end", "project_write_denied", "dataset_write_denied", p.ID)
-		writeError(w, http.StatusForbidden, "dataset_write_denied", "project maintain access required")
+	acl, ok := s.requireHookMaintainAccess(w, r, p, agent, "session_end")
+	if !ok {
 		return
 	}
-	if err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	manual := req.Mode == "manual" || strings.EqualFold(r.Header.Get("X-Memlane-Capture-Mode"), "manual")
-	if !manual && !acl.CanCapture {
-		s.recordHookError(agent.ID, "session_end", "project_disabled", "capture_paused", p.ID)
+	manual := manualCapture(r, req.Mode)
+	if !s.allowAutomaticCapture(acl, agent.ID, p.ID, "session_end", manual) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "capture_paused", "message": "automatic capture is paused",
 			"capture_scope": acl.CaptureScope, "project_auto_capture": acl.ProjectAutoCapture, "auto_capture_version": acl.AutoCaptureVersion})
 		return
@@ -1229,17 +1132,11 @@ func (s *Server) sessionEnd(w http.ResponseWriter, r *http.Request, agent domain
 			return
 		}
 		scope := domain.CaptureArchiveScope{DatasetID: p.DatasetID, SessionID: req.SessionID, AgentID: agent.ID, UserID: userID}
-		queued, err := s.store.QueueArchivedQA(ctx, p.ID, scope, dedupeTrimmedStrings(req.ArchiveIDs), s.captureLimits())
-		if errors.Is(err, domain.ErrInboxCapacityExceeded) {
-			writeError(w, http.StatusInsufficientStorage, "inbox_capacity_exceeded", "capture inbox capacity limit reached")
-			return
-		}
-		if err != nil {
-			writeDomainError(w, err)
+		queued, ok := s.queueArchivedQA(w, ctx, p.ID, scope, dedupeTrimmedStrings(req.ArchiveIDs))
+		if !ok {
 			return
 		}
 		resp["queued"], resp["archive_qa_queued"] = queued > 0, queued
-		s.inbox.Notify()
 		writeJSON(w, http.StatusAccepted, resp)
 		return
 	}
@@ -1256,13 +1153,11 @@ func (s *Server) sessionEnd(w http.ResponseWriter, r *http.Request, agent domain
 			AND extract_phase IN ('awaiting_capture','queued') AND extract_result_unknown=0
 			AND coalesce(json_extract(meta_json,'$.session_end_result_unknown'),0)=0`,
 			p.ID, p.DatasetID, req.SessionID, agent.ID, userID).Scan(&flushStatus)
-		if err != nil {
-			writeDomainError(w, err)
+		if writeDomainError(w, err) {
 			return
 		}
 	}
-	if err := s.store.EndGatewaySession(ctx, p, agent.ID, userID, req.SessionID, !manual); err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, s.store.EndGatewaySession(ctx, p, agent.ID, userID, req.SessionID, !manual)) {
 		return
 	}
 	s.inbox.Notify()

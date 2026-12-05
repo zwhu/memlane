@@ -146,19 +146,17 @@ func (s *Server) updateToolGraphSettings(w http.ResponseWriter, r *http.Request)
 
 	s.registryMu.Lock()
 	defer s.registryMu.Unlock()
-	if err := s.checkRegistryRevision(ctx, in.ExpectedRevision); err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, s.checkRegistryRevision(ctx, in.ExpectedRevision)) {
 		return
 	}
-	if err := s.store.UpdateToolGraphSettings(ctx, projectID, in.Enabled, toolGraphNowUTC()); err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, s.store.UpdateToolGraphSettings(ctx, projectID, in.Enabled, toolGraphNowUTC())) {
 		return
 	}
 	s.listProjects(w, r)
 }
 
 func (s *Server) projectTraceSessionIDs(ctx context.Context, projectID, datasetID string) ([]string, error) {
-	rows, err := s.store.Reader().QueryContext(ctx, `
+	ids, err := readRows(ctx, s.store.Reader(), `
 		SELECT DISTINCT t.session_id FROM (
 			SELECT session_id FROM sessions WHERE status<>'deleted' AND dataset_id=? AND session_id<>''
 			UNION
@@ -175,22 +173,21 @@ func (s *Server) projectTraceSessionIDs(ctx context.Context, projectID, datasetI
 			AND aux.archive_state='available' AND aux.delivery_purpose='archive_only' AND coalesce(json_extract(aux.meta_json,'$.manual_requested_at'),'')='' AND NOT EXISTS (SELECT 1 FROM messages normal
 				WHERE normal.dataset_id=aux.dataset_id AND normal.session_id=aux.session_id AND normal.auxiliary_kind=''
 				AND normal.archive_state='available'))
-		ORDER BY t.session_id`, datasetID, projectID, datasetID, datasetID, datasetID)
+		ORDER BY t.session_id`, []any{datasetID, projectID, datasetID, datasetID, datasetID}, scanString)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []string
-	for rows.Next() {
-		var sid string
-		if err := rows.Scan(&sid); err != nil {
-			return nil, err
-		}
-		if sid = strings.TrimSpace(sid); sid != "" {
-			out = append(out, sid)
+	n := 0
+	for _, id := range ids {
+		if id = strings.TrimSpace(id); id != "" {
+			ids[n] = id
+			n++
 		}
 	}
-	return out, rows.Err()
+	if n == 0 {
+		return nil, nil
+	}
+	return ids[:n], nil
 }
 
 func (s *Server) projectToolGraphJobs(ctx context.Context, projectID, datasetID string) ([]domain.ToolGraphJob, error) {
@@ -286,12 +283,10 @@ func (s *Server) previewToolGraph(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	projectID := strings.TrimSpace(r.PathValue("id"))
 	proj, err := s.store.GetProject(ctx, projectID)
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
-	if err := s.managedDataset(ctx, proj.DatasetID); err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, s.managedDataset(ctx, proj.DatasetID)) {
 		return
 	}
 
@@ -304,13 +299,11 @@ func (s *Server) previewToolGraph(w http.ResponseWriter, r *http.Request) {
 	}
 
 	sessionIDs, err := s.projectTraceSessionIDs(ctx, proj.ID, proj.DatasetID)
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
 	jobs, err := s.projectToolGraphJobs(ctx, proj.ID, proj.DatasetID)
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
 	var reviewed []engine.ToolGraphSessionPreview
@@ -327,8 +320,7 @@ func (s *Server) previewToolGraph(w http.ResponseWriter, r *http.Request) {
 		previewRes, err = previewer.PreviewToolGraph(ctx, engine.ToolGraphPreviewRequest{
 			Scope: engine.Scope{DatasetID: proj.DatasetID}, SessionIDs: sessionIDs, ReviewedScope: reviewed,
 		})
-		if err != nil {
-			writeEngineError(w, err)
+		if writeEngineError(w, err) {
 			return
 		}
 	}
@@ -343,8 +335,7 @@ func (s *Server) previewToolGraph(w http.ResponseWriter, r *http.Request) {
 	s.toolGraph.mu.Lock()
 	defer s.toolGraph.mu.Unlock()
 	jobs, err = s.projectToolGraphJobs(ctx, proj.ID, proj.DatasetID)
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
 	for i := range jobs {
@@ -363,8 +354,7 @@ func (s *Server) previewToolGraph(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		job.Status, job.ErrorCode, job.EndedAt = "completed", "", toolGraphNowUTC()
-		if err := s.store.UpsertToolGraphJob(ctx, *job); err != nil {
-			writeDomainError(w, err)
+		if writeDomainError(w, s.store.UpsertToolGraphJob(ctx, *job)) {
 			return
 		}
 		if s.inbox != nil {
@@ -407,8 +397,7 @@ func (s *Server) startToolGraph(w http.ResponseWriter, r *http.Request) {
 	defer s.registryMu.Unlock()
 	projectID := strings.TrimSpace(r.PathValue("id"))
 	proj, err := s.store.GetProject(ctx, projectID)
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
 	if !supportsToolGraphExtraction(s.cfg.Engine) {
@@ -460,8 +449,7 @@ func (s *Server) startToolGraph(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	jobs, err := s.projectToolGraphJobs(ctx, proj.ID, proj.DatasetID)
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
 	for _, job := range jobs {
@@ -508,8 +496,7 @@ func (s *Server) startToolGraph(w http.ResponseWriter, r *http.Request) {
 		StartedAt:   now,
 		PayloadJSON: string(payloadRaw),
 	}
-	if err := s.store.UpsertToolGraphJob(ctx, job); err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, s.store.UpsertToolGraphJob(ctx, job)) {
 		return
 	}
 	jobCtx, cancel := context.WithTimeout(dispatchCtx, toolGraphMaxActiveJobTTL)
@@ -582,56 +569,34 @@ func (s *Server) runToolGraphJob(ctx context.Context, cancel context.CancelFunc,
 	_ = s.store.UpsertToolGraphJob(updateCtx, current)
 }
 
-func (s *Server) getToolGraphJob(w http.ResponseWriter, r *http.Request) {
+func (s *Server) toolGraphJob(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	projectID := strings.TrimSpace(r.PathValue("id"))
 	opID := strings.TrimSpace(r.PathValue("operation"))
 	proj, err := s.store.GetProject(ctx, projectID)
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
+	cancelJob := r.Method == http.MethodDelete
+	if cancelJob {
+		s.toolGraph.mu.Lock()
+		defer s.toolGraph.mu.Unlock()
+	}
 	job, err := s.store.GetToolGraphJob(ctx, toolGraphJobScopeControl, opID)
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
 	if !toolGraphJobBelongsToProject(job, proj.ID, proj.DatasetID) {
 		writeError(w, http.StatusNotFound, "tool_graph_job_not_found", "tool graph job not found")
 		return
 	}
-	writeJSON(w, http.StatusOK, graphJobView(job))
-}
-
-func (s *Server) cancelToolGraphJob(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	projectID := strings.TrimSpace(r.PathValue("id"))
-	opID := strings.TrimSpace(r.PathValue("operation"))
-	proj, err := s.store.GetProject(ctx, projectID)
-	if err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	s.toolGraph.mu.Lock()
-	defer s.toolGraph.mu.Unlock()
-	job, err := s.store.GetToolGraphJob(ctx, toolGraphJobScopeControl, opID)
-	if err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	if !toolGraphJobBelongsToProject(job, proj.ID, proj.DatasetID) {
-		writeError(w, http.StatusNotFound, "tool_graph_job_not_found", "tool graph job not found")
-		return
-	}
-	if job.Status == "queued" || job.Status == "running" {
+	if cancelJob && (job.Status == "queued" || job.Status == "running") {
 		var payload toolGraphJobPayload
-		if err := json.Unmarshal([]byte(job.PayloadJSON), &payload); err != nil {
-			writeDomainError(w, err)
+		if writeDomainError(w, json.Unmarshal([]byte(job.PayloadJSON), &payload)) {
 			return
 		}
 		job.Status, payload.StopOutcome = "stopping", "cancelled"
-		if err := s.persistToolGraphPayload(ctx, job, payload); err != nil {
-			writeDomainError(w, err)
+		if writeDomainError(w, s.persistToolGraphPayload(ctx, job, payload)) {
 			return
 		}
 		if cancel := s.toolGraph.cancels[opID]; cancel != nil {

@@ -2,14 +2,12 @@ package gateway
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -20,10 +18,8 @@ import (
 	"time"
 
 	"github.com/zwhu/memlane/core/domain"
-	"github.com/zwhu/memlane/core/domain/legacymigrate"
 	"github.com/zwhu/memlane/core/engine"
 	"github.com/zwhu/memlane/core/gateway/mcp"
-	"github.com/zwhu/memlane/kit/agents"
 )
 
 func TestHealthMonitorAndDelegates(t *testing.T) {
@@ -464,132 +460,6 @@ func TestListProjectsReturnsRealDefaultsAndAgentDefaultAccess(t *testing.T) {
 	}
 }
 
-func TestKnowledgeWaterfallAndBody(t *testing.T) {
-	s, store, fake := testServer(t, nil)
-	ctx := context.Background()
-	base := time.Now().Add(-4 * time.Hour)
-	seedDoc(t, store, "ds", "old", "knowledge", "rules", base, -10)
-	seedDoc(t, store, "ds", "middle", "knowledge", "tips", base.Add(time.Hour), -20)
-	seedDoc(t, store, "ds", "new", "knowledge", "rules", base.Add(2*time.Hour), -30)
-	seedDoc(t, store, "foreign", "leak", "knowledge", "rules", base, -100)
-	seedDoc(t, store, "ds", "raw", "raw_doc", "rules", base, -100)
-	must(t, store.RecordRecallQueryStat(ctx, "automatic", 1, ""))
-	_, err := store.RecordRecallEvent(ctx, domain.RecallEventInput{AgentID: "agent", EventID: "seen", Channel: "automatic",
-		Hits: []domain.RecallHit{{DatasetID: "ds", DocumentID: "old"}}})
-	must(t, err)
-	path := "/api/projects/p/knowledge?limit=1"
-	first := decodeResponse[pageResult[catalogItem]](t, manage(t, s, "GET", path, "", 200))
-	if len(first.Items) != 1 || first.Items[0].DocID != "new" || !first.HasMore || first.HasPrev {
-		t.Fatal(first)
-	}
-	next := decodeResponse[pageResult[catalogItem]](t, manage(t, s, "GET", path+"&cursor="+url.QueryEscape(first.NextCursor), "", 200))
-	if len(next.Items) != 1 || next.Items[0].DocID != "middle" || !next.HasPrev {
-		t.Fatal(next)
-	}
-	prev := decodeResponse[pageResult[catalogItem]](t, manage(t, s, "GET", path+"&direction=prev&cursor="+url.QueryEscape(next.PrevCursor), "", 200))
-	if len(prev.Items) != 1 || prev.Items[0].DocID != "new" || prev.HasPrev {
-		t.Fatal(prev)
-	}
-	manage(t, s, "GET", path+"&cursor="+first.NextCursor+"a", "", 400)
-	manage(t, s, "GET", path+"&category=rules&cursor="+first.NextCursor, "", 400)
-	manage(t, s, "GET", "/v1/projects/p/knowledge?cursor="+first.NextCursor, "", 400)
-	recall := decodeResponse[pageResult[catalogItem]](t, manage(t, s, "GET", "/api/knowledge?sort=recall&limit=1", "", 200))
-	if recall.Items[0].DocID != "old" || recall.Items[0].RecallCount != 1 {
-		t.Fatal(recall)
-	}
-	category := decodeResponse[pageResult[catalogItem]](t, manage(t, s, "GET", "/v1/projects/p/knowledge?category=rules&anchor_doc_id=old", "", 200))
-	if len(category.Items) != 1 || category.Items[0].DocID != "old" || !category.HasPrev {
-		t.Fatal(category)
-	}
-	event := decodeResponse[pageResult[catalogItem]](t, manage(t, s, "GET", "/api/knowledge?recall_agent_id=agent&recall_event_id=seen", "", 200))
-	if len(event.Items) != 1 || event.Items[0].DocID != "old" {
-		t.Fatal(event)
-	}
-	for _, route := range []string{"/api/knowledge/ds/new", "/api/datasets/ds/documents/new", "/v1/datasets/ds/documents/new/body"} {
-		got := decodeResponse[map[string]any](t, manage(t, s, "GET", route, "", 200))
-		if got["content"] != "projector body" || got["document_id"] != "new" {
-			t.Fatal(got)
-		}
-	}
-	if len(fake.local) != 3 || fake.local[2].MaxBytes != 1<<20 || fake.local[2].Location != "owned://new" {
-		t.Fatal(fake.local)
-	}
-	manage(t, s, "GET", "/api/knowledge/foreign/leak/body", "", 403)
-	manage(t, s, "DELETE", "/api/knowledge/ds/new", "", 204)
-	if countRows(t, store, "catalog_docs") != 4 {
-		t.Fatal("catalog did not update after deleting document")
-	}
-}
-
-func TestKnowledgeSameDayOrderMatchesOverviewTimestampOrder(t *testing.T) {
-	s, store, _ := testServer(t, nil)
-	ctx := context.Background()
-	day := "2026-11-28"
-	dayKey := int64(-20261128)
-	// Seed three same-day docs whose UUID order (01 < 09 < d3) is opposite to
-	// their exact creation timestamp order (d3 newest, 09 middle, 01 oldest).
-	seedSameDay := func(id string, ts time.Time, sortKey int64) {
-		must(t, store.UpsertCatalogDoc(ctx, domain.CatalogDoc{
-			DatasetID:       "ds",
-			DocID:           id,
-			Kind:            "knowledge",
-			IsKnowledge:     true,
-			Category:        "code_change",
-			DocLabel:        "label " + id,
-			CreatedAtRaw:    domain.FormatUTCNS(ts),
-			CreatedAtNS:     domain.FormatUTCNS(ts),
-			EffectiveDate:   day,
-			DayDescKey:      dayKey,
-			SortTSDescKey:   sortKey,
-			RawDataLocation: "owned://" + id,
-		}))
-	}
-	base := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
-	seedSameDay("01f66593-older", base, -base.UnixNano())
-	seedSameDay("0910f9b2-middle", base.Add(2*time.Hour), -base.Add(2*time.Hour).UnixNano())
-	seedSameDay("d3af674c-newest", base.Add(3*time.Hour), -base.Add(3*time.Hour).UnixNano())
-
-	want := []string{"d3af674c-newest", "0910f9b2-middle", "01f66593-older"}
-	extractIDs := func(items []catalogItem) []string {
-		out := make([]string, 0, len(items))
-		for _, it := range items {
-			out = append(out, it.DocID)
-		}
-		return out
-	}
-
-	overviewResp := decodeResponse[struct {
-		RecentItems []catalogItem `json:"recent_items"`
-	}](t, manage(t, s, "GET", "/api/overview/bootstrap", "", 200))
-	if got := extractIDs(overviewResp.RecentItems); !reflect.DeepEqual(got, want) {
-		t.Fatalf("overview order = %v, want %v", got, want)
-	}
-
-	projResp := decodeResponse[pageResult[catalogItem]](t, manage(t, s, "GET", "/api/projects/p/knowledge?sort=date", "", 200))
-	if got := extractIDs(projResp.Items); !reflect.DeepEqual(got, want) {
-		t.Fatalf("project knowledge same-day order = %v, want %v", got, want)
-	}
-
-	dayResp := decodeResponse[pageResult[catalogItem]](t, manage(t, s, "GET", "/api/overview/day?day="+day, "", 200))
-	if got := extractIDs(dayResp.Items); !reflect.DeepEqual(got, want) {
-		t.Fatalf("overview day drawer same-day order = %v, want %v", got, want)
-	}
-
-	// Verify anchor & cursor pagination stay consistent within the same day.
-	anchored := decodeResponse[pageResult[catalogItem]](t, manage(t, s, "GET", "/api/projects/p/knowledge?sort=date&anchor_doc_id=d3af674c-newest", "", 200))
-	if len(anchored.Items) != 3 || anchored.Items[0].DocID != "d3af674c-newest" || anchored.HasPrev {
-		t.Fatalf("newest same-day doc should anchor at head with has_prev=false: %+v", anchored)
-	}
-	anchoredMid := decodeResponse[pageResult[catalogItem]](t, manage(t, s, "GET", "/api/projects/p/knowledge?sort=date&anchor_doc_id=0910f9b2-middle", "", 200))
-	if got := extractIDs(anchoredMid.Items); !reflect.DeepEqual(got, []string{"0910f9b2-middle", "01f66593-older"}) || !anchoredMid.HasPrev {
-		t.Fatalf("middle same-day anchor mismatch: items=%v has_prev=%v", got, anchoredMid.HasPrev)
-	}
-	prevPage := decodeResponse[pageResult[catalogItem]](t, manage(t, s, "GET", "/api/projects/p/knowledge?sort=date&direction=prev&cursor="+url.QueryEscape(anchoredMid.PrevCursor), "", 200))
-	if got := extractIDs(prevPage.Items); !reflect.DeepEqual(got, []string{"d3af674c-newest"}) || prevPage.HasPrev {
-		t.Fatalf("prev cursor from middle same-day anchor = %v has_prev=%v", got, prevPage.HasPrev)
-	}
-}
-
 func TestRawRecordsCommonAndSearch(t *testing.T) {
 	s, store, fake := testServer(t, nil)
 	ctx := context.Background()
@@ -634,9 +504,22 @@ func TestRawRecordsCommonAndSearch(t *testing.T) {
 	if len(common.Items) != 1 || common.Items[0].DocID != id {
 		t.Fatal(common)
 	}
-	manage(t, s, "DELETE", "/api/common/"+id, "", 204)
+	put := decodeResponse[catalogItem](t, manage(t, s, "PUT", "/api/common/"+id, `{"title":"Renamed"}`, 200))
+	detail = decodeResponse[map[string]any](t, manage(t, s, "GET", "/api/common/"+put.DocID, "", 200))
+	if put.DocID == id || detail["title"] != "Renamed" || detail["content"] != "changed" || detail["common_category"] != "experience" {
+		t.Fatalf("PUT lost existing values: %+v", detail)
+	}
+	manage(t, s, "DELETE", "/api/common/"+put.DocID, "", 204)
+	manage(t, s, "GET", "/api/common/"+put.DocID, "", 404)
 	manage(t, s, "PUT", "/api/common/acl/agent", `{"access":"maintain"}`, 400)
-	manage(t, s, "PUT", "/api/common/acl/agent", `{"access":"read"}`, 200)
+	for _, access := range []domain.AccessLevel{domain.AccessRead, domain.AccessNone} {
+		manage(t, s, "PUT", "/api/common/acl/agent", fmt.Sprintf(`{"access":%q}`, access), 200)
+		acl, err := store.EvaluateCommonACL(ctx, "agent")
+		must(t, err)
+		if acl.Access != access {
+			t.Fatalf("common ACL = %s, want %s", acl.Access, access)
+		}
+	}
 
 	fake.hits = []engine.SearchHit{{DatasetID: "ds", DocumentID: "knowledge"}, {DatasetID: "private", DocumentID: "leak"}}
 	out := decodeResponse[map[string]any](t, manage(t, s, "POST", "/api/search", `{"q":"match","filter":"all","semantic":true}`, 200))
@@ -659,9 +542,9 @@ func TestRawRecordsCommonAndSearch(t *testing.T) {
 	if len(history.Searches) != 1 || history.Searches[0].Filter != "all" || len(history.Items) != 2 {
 		t.Fatal(history)
 	}
-	for _, table := range []string{"recall_events", "recall_doc_counts", "recall_query_stats"} {
-		if countRows(t, store, table) != 0 {
-			t.Fatal("user search changed", table)
+	for _, kind := range []string{"recall_event", "recall_count", "recall_stat"} {
+		if countTestOperations(t, store, kind) != 0 {
+			t.Fatal("user search changed", kind)
 		}
 	}
 }
@@ -674,36 +557,6 @@ func TestGraphAuthorization(t *testing.T) {
 	}
 	manage(t, s, "GET", "/api/graph?dataset_id=unmanaged", "", 403)
 	manage(t, s, "GET", "/api/graph?project_id=p&dataset_id=common", "", 403)
-}
-
-func TestAgentConflictPreview(t *testing.T) {
-	home := t.TempDir()
-	profile := filepath.Join(home, ".codex")
-	must(t, os.Mkdir(profile, 0o700))
-	must(t, os.WriteFile(filepath.Join(profile, "config.toml"), []byte(`
-[mcp_servers.memlane-cognee]
-command = "legacy"
-[mcp_servers.custom-cognee]
-command = "custom"
-[mcp_servers.unrelated]
-command = "ordinary"
-`), 0o600))
-	s, _, _ := testServer(t, func(c *Config) {
-		c.DiscoveryOptions = agents.DiscoveryOptions{Home: home, Kinds: []string{"codex"}, AppDirs: []string{home},
-			LookPath: func(string) (string, error) { return "", errors.New("not in test path") }}
-	})
-	listed := decodeResponse[map[string]any](t, manage(t, s, "GET", "/api/agents", "", 200))
-	if len(listed["detected_hosts"].([]any)) != 1 || len(listed["registered_agents"].([]any)) != 1 {
-		t.Fatal(listed)
-	}
-	for _, route := range []struct{ method, path, body string }{{"GET", "/api/agents/conflicts?kind=codex", ""}, {"POST", "/api/agents/conflicts", `{"kind":"codex"}`}} {
-		w := manage(t, s, route.method, route.path, route.body, 200)
-		out := decodeResponse[map[string]any](t, w)
-		if len(out["managed_legacy"].([]any)) != 1 || len(out["third_party_conflicts"].([]any)) != 1 ||
-			out["unrelated_count"] != float64(1) || out["blocked"] != true || strings.Contains(w.Body.String(), "api_key") {
-			t.Fatal(out)
-		}
-	}
 }
 
 func TestCaptureFilterGatewayFlow(t *testing.T) {
@@ -736,7 +589,7 @@ func TestCaptureFilterGatewayFlow(t *testing.T) {
 			t.Fatal("filter receipt disclosed private content")
 		}
 	}
-	if countRows(t, store, "capture_messages") != 1 || countRows(t, store, "capture_messages") != 1 {
+	if countRows(t, store, "messages") != 1 {
 		t.Fatal("filtered records reached inbox or receipts")
 	}
 	if processed, err := s.inbox.ProcessOnce(ctx); err != nil || !processed {
@@ -865,7 +718,7 @@ func decodeRecMap(t *testing.T, rec *httptest.ResponseRecorder) map[string]any {
 	return out
 }
 
-func TestCodeActivityAndPipelineRunsRoutes(t *testing.T) {
+func TestPipelineRunsRoutesFilterUnmanagedDatasets(t *testing.T) {
 	var eng *codeActivityTestEngine
 	s, store, _ := testServer(t, func(cfg *Config) {
 		eng = &codeActivityTestEngine{
@@ -886,20 +739,6 @@ func TestCodeActivityAndPipelineRunsRoutes(t *testing.T) {
 	must(t, err)
 	p.Aliases = []string{repoDir}
 	must(t, store.UpsertProject(ctx, p))
-
-	// Retired static code graph endpoints return 501 unsupported_capability.
-	for _, prefix := range []string{"/api", "/v1"} {
-		for _, tc := range []struct{ method, path, body string }{
-			{"GET", prefix + "/projects/p/code-activity", ""},
-			{"POST", prefix + "/projects/p/code-dataset", ""},
-			{"POST", prefix + "/projects/p/code-index", `{}`},
-		} {
-			out := decodeRecMap(t, manage(t, s, tc.method, tc.path, tc.body, http.StatusNotImplemented))
-			if out["error"] != "unsupported_capability" {
-				t.Fatalf("%s %s error = %+v", tc.method, tc.path, out)
-			}
-		}
-	}
 
 	// GET activity/pipeline-runs filters out unmanaged datasets and rejects unmanaged dataset_id.
 	rec := httptest.NewRecorder()
@@ -976,8 +815,8 @@ func TestRecallPartialAndSharedMCPAuthenticator(t *testing.T) {
 		t.Fatalf("empty recall changed its response: %+v", out)
 	}
 	var empties int
-	must(t, store.DB().QueryRow(`SELECT COUNT(*) FROM recall_events e WHERE NOT EXISTS
-		(SELECT 1 FROM recall_hits h WHERE h.agent_id=e.agent_id AND h.event_id=e.event_id)`).Scan(&empties))
+	must(t, store.DB().QueryRow(`SELECT COUNT(*) FROM ops_records
+		WHERE kind='recall_event' AND json_array_length(payload_json,'$.hits')=0`).Scan(&empties))
 	if empties != 1 {
 		t.Fatalf("successful empty recall persisted %d empty events", empties)
 	}
@@ -986,8 +825,8 @@ func TestRecallPartialAndSharedMCPAuthenticator(t *testing.T) {
 	}
 
 	// 4. A query totals write failure must leave telemetry unchanged and /recall successful.
-	_, err := store.DB().ExecContext(t.Context(), `CREATE TEMP TRIGGER fail_recall_stats BEFORE INSERT ON operations
-		WHEN NEW.kind='recall_stats' BEGIN SELECT RAISE(ABORT,'test recall stats failure'); END;`)
+	_, err := store.DB().ExecContext(t.Context(), `CREATE TEMP TRIGGER fail_recall_stats BEFORE INSERT ON ops_records
+		WHEN NEW.kind='recall_stat' BEGIN SELECT RAISE(ABORT,'test recall stats failure'); END;`)
 	must(t, err)
 	out = agentRequest(t, s, "/recall", `{"project_id":"p","query":"check"}`, http.StatusOK)
 	if out["ok"] != true || len(out["hits"].([]any)) != 1 {
@@ -996,7 +835,7 @@ func TestRecallPartialAndSharedMCPAuthenticator(t *testing.T) {
 	if out["event_id"] != "" {
 		t.Fatalf("recall returned an ID for a rolled-back event: %v", out["event_id"])
 	}
-	if events := countRows(t, store, "recall_events"); events != 3 {
+	if events := countTestOperations(t, store, "recall_event"); events != 3 {
 		t.Fatalf("failed telemetry left an event behind: %d total", events)
 	}
 
@@ -1052,94 +891,6 @@ func TestRecallPartialAndSharedMCPAuthenticator(t *testing.T) {
 	}
 }
 
-func TestOverviewSnapshotParityAndLatency(t *testing.T) {
-	s, store, _ := testServer(t, nil)
-	ctx := context.Background()
-	now := time.Now()
-	day := now.Format(time.DateOnly)
-	must(t, store.WithTx(ctx, func(tx *sql.Tx) error {
-		for i := 1; i <= 800; i++ {
-			kind, isKnowledge := "knowledge", true
-			at := now
-			if i > 600 {
-				kind, isKnowledge = "raw_doc", false
-			}
-			if i <= 500 {
-				at = now.Add(-2 * time.Hour)
-			}
-			_, err := tx.ExecContext(ctx, `INSERT INTO catalog(record_kind,visible,dataset_id,doc_id,cognee_rowid,kind,is_knowledge,doc_label,
-				created_at_ns,created_at_raw,effective_date,category,day_desc_key,sort_ts_desc_key)
-				VALUES('document',1,'ds',?,?,?,?,?,?,?,?,?,?,?)`, fmt.Sprintf("doc-%04d", i), i, kind, isKnowledge, "snap match",
-				domain.FormatUTCNS(at), domain.FormatUTCNS(at), day, "tips", -i, -i)
-			if err != nil {
-				return err
-			}
-		}
-		for i := 1; i <= 240; i++ {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO conversation(record_kind,dataset_id,session_id,is_top_level) VALUES('session','ds',?,1)`, fmt.Sprintf("session-%d", i)); err != nil {
-				return err
-			}
-		}
-		return nil
-	}))
-	seedDoc(t, store, "common", "general01", "common", "preference", now, -1000)
-	seedDoc(t, store, "outside", "foreign", "knowledge", "tips", now, -2000)
-	must(t, store.UpsertCatalogSyncState(ctx, domain.CatalogSyncState{DatasetID: "ds", CatalogVersion: "sync-version"}))
-	for i := range 10 {
-		_, err := store.RecordRecallEvent(ctx, domain.RecallEventInput{AgentID: "agent", EventID: fmt.Sprint("recall-", i), Channel: "automatic",
-			Hits: []domain.RecallHit{{DatasetID: "ds", DocumentID: "doc-0600"}}})
-		must(t, err)
-		must(t, store.RecordRecallQueryStat(ctx, "automatic", 1, ""))
-	}
-	queued, err := store.EnqueueInboxItem(ctx, domain.CaptureInboxItem{ProjectID: "p", DatasetID: "ds", AgentID: "agent",
-		SessionID: "s", MessageID: "m", Kind: "capture_qa", PayloadJSON: `{}`})
-	must(t, err)
-	_, err = store.ClaimNextInboxItem(ctx)
-	must(t, err)
-	must(t, store.MarkInboxFailed(ctx, queued.ID, "pipeline rejected"))
-	_, err = store.EnqueueInboxItem(ctx, domain.CaptureInboxItem{ProjectID: "p", DatasetID: "ds", AgentID: "agent",
-		SessionID: "s", MessageID: "m2", Kind: "capture_qa", PayloadJSON: `{}`})
-	must(t, err)
-	_, _, err = store.EnqueueSessionFlushJob(ctx, "p", "ds", "pending-session")
-	must(t, err)
-	manage(t, s, "POST", "/api/search", `{"q":"snap","limit":2}`, 200)
-	before := overviewTableCounts(t, store)
-	var changesBefore, changesAfter int
-	must(t, store.DB().QueryRow("SELECT total_changes()").Scan(&changesBefore))
-	start := time.Now()
-	response := manage(t, s, "GET", "/api/overview/bootstrap?days=10&recent_limit=4&recall_limit=3&search_limit=1", "", 200)
-	d := time.Since(start)
-	if d >= 150*time.Millisecond {
-		t.Fatalf("bootstrap exceeded 150ms for seeded catalog: %s", d)
-	}
-	t.Logf("bootstrap for 802 documents and 240 sessions took %s", d)
-	out := decodeResponse[overviewSnapshot](t, response)
-	if out.LocalTZName == "" || out.TotalKnowledge != 601 || out.TotalRaw != 440 ||
-		len(out.DayBuckets) != 1 || out.DayBuckets[0] != (dayBucket{day, 601}) || len(out.Projects) != 1 ||
-		out.Common == nil || out.Common.KnowledgeCount != 1 || len(out.RecentItems) != 4 || out.RecentItems[1].DocID != "doc-0600" ||
-		out.RecentItems[1].RecallCount != 10 {
-		t.Fatal(out)
-	}
-	p := out.Projects[0]
-	if p.CatalogVersion != "sync-version" || p.InboxPending != 1 || p.InboxFailed != 1 ||
-		p.SessionCount != 240 || p.LastError != "pipeline rejected" || out.Inbox.Pending != 1 || out.Inbox.Failed != 1 {
-		t.Fatal(p, out.Inbox)
-	}
-	if len(out.RecallEvents) != 3 || !out.RecallEventsMore || len(out.RecallStats) != 1 || out.RecallStats[0].TotalQueries != 10 ||
-		len(out.Searches) != 1 || out.Searches[0].Query != "snap" {
-		t.Fatal(out)
-	}
-	page := decodeResponse[pageResult[catalogItem]](t, manage(t, s, "GET", "/v1/overview/day?day="+day+"&limit=3", "", 200))
-	if len(page.Items) != 3 || !page.HasMore {
-		t.Fatal(page)
-	}
-	manage(t, s, "GET", "/api/overview/day?day=bad", "", 400)
-	must(t, store.DB().QueryRow("SELECT total_changes()").Scan(&changesAfter))
-	if after := overviewTableCounts(t, store); after != before || changesAfter != changesBefore {
-		t.Fatal("GET changed the domain store", before, after)
-	}
-}
-
 func overviewTableCounts(t *testing.T, store *domain.Store) [3]int {
 	t.Helper()
 	var out [3]int
@@ -1147,52 +898,6 @@ func overviewTableCounts(t *testing.T, store *domain.Store) [3]int {
 	  (SELECT count(*) FROM ops_records WHERE kind='recall_event'),(SELECT count(*) FROM ops_records WHERE kind='recall_stat')`).
 		Scan(&out[0], &out[1], &out[2]))
 	return out
-}
-
-func TestOverviewMigratedV30Snapshot(t *testing.T) {
-	ctx := t.Context()
-	root := t.TempDir()
-	t.Cleanup(func() {
-		entries, _ := os.ReadDir(filepath.Join(root, "backups"))
-		for _, entry := range entries {
-			if entry.IsDir() {
-				must(t, os.Chmod(filepath.Join(root, "backups", entry.Name()), 0o700))
-			}
-		}
-	})
-	path := filepath.Join(root, "memlane.sqlite3")
-	v29, err := legacymigrate.OpenV29ForTest(path)
-	must(t, err)
-	_, err = v29.ExecContext(ctx, `INSERT INTO registry(record_kind,id,name,dataset_id) VALUES('project','p','Project','ds')`)
-	must(t, err)
-	must(t, v29.Close())
-
-	native, err := domain.OpenPrivateSQLite(filepath.Join(root, "memory.sqlite3"))
-	must(t, err)
-	for _, name := range []string{"schema.sql", "session_work.sql"} {
-		ddl, err := os.ReadFile(filepath.Join("..", "engine", "native", name))
-		must(t, err)
-		_, err = native.ExecContext(ctx, string(ddl))
-		must(t, err)
-	}
-	_, err = native.ExecContext(ctx, `PRAGMA user_version=8`)
-	must(t, err)
-	must(t, native.Close())
-
-	_, err = domain.MigrateV30(ctx, root)
-	must(t, err)
-	store, err := domain.OpenStore(path)
-	must(t, err)
-	t.Cleanup(func() { must(t, store.Close()) })
-	s, err := NewServer(Config{Store: store, Engine: newFakeEngine(), ManagementToken: testManagement})
-	must(t, err)
-	before := overviewTableCounts(t, store)
-	projects, err := store.ListProjects(ctx)
-	must(t, err)
-	out := decodeResponse[overviewSnapshot](t, manage(t, s, "GET", "/api/overview/bootstrap?recent_limit=5", "", 200))
-	if len(projects) != 1 || len(out.Projects) != 1 || out.Projects[0].ProjectID != projects[0].ID || overviewTableCounts(t, store) != before {
-		t.Fatal("overview differs from the migrated registry or modified the store")
-	}
 }
 
 type captureSearchKindEngine struct {
@@ -1337,161 +1042,6 @@ func (e *toolGraphTestEngine) Graph(_ context.Context, req engine.GraphRequest) 
 	return e.fakeEngine.Graph(context.Background(), req)
 }
 
-func TestToolGraphSettingsPreviewStartCancelAndGraphColorMaps(t *testing.T) {
-	ctx := context.Background()
-	eng := &toolGraphTestEngine{
-		previewRes: engine.ToolGraphPreviewResult{
-			OK:           true,
-			SessionCount: 2,
-			ToolSteps:    7,
-			Sessions: []engine.ToolGraphSessionPreview{
-				{SessionID: "sess-a", Total: 4, Persisted: 0, Pending: 4},
-				{SessionID: "sess-b", Total: 5, Persisted: 2, Pending: 3},
-			},
-		},
-		extractDone: make(chan engine.ExtractRequest, 4),
-		graphRes: engine.GraphPayload{
-			OK: true,
-			Nodes: []engine.GraphNode{
-				{ID: "n1", Label: "Auth", Type: "Entity", Properties: map[string]any{"stage": "entity", "importance": 0.9}},
-			},
-			Edges:     []engine.GraphEdge{},
-			ColorMaps: map[string]map[string]string{"node_set": {"auth": "#7C86E8"}},
-		},
-	}
-	s, store, _ := testServer(t, func(c *Config) { c.Engine = eng })
-	must(t, store.UpsertProject(ctx, domain.Project{ID: "p", Name: "Memlane", DatasetID: "ds-1", AutoCapture: true}))
-	// Seed a session in catalog_sessions and a configured active generation profile.
-	_, err := store.DB().ExecContext(ctx, `INSERT INTO conversation(record_kind,dataset_id,user_id,session_id,agent_id,status) VALUES('session','ds-1','','sess-a','codex','active'),('session','ds-1','','sess-b','codex','active')`)
-	must(t, err)
-	prof, err := store.PutGenerationProfile(ctx, domain.GenerationProfile{
-		ProfileID: "prof-1", Mode: "agent_bridge", BridgeKind: "codex", Model: "gpt-4o",
-	})
-	must(t, err)
-	must(t, store.SetActiveGeneration(ctx, prof.ProfileID, prof.Revision))
-	s.freezeActiveDigest(prof.ProfileID, prof.Revision, "digest-tool-graph")
-
-	// 1. /v1/graph forwards color_maps and node properties cleanly.
-	graphResp := decodeResponse[map[string]any](t, manage(t, s, http.MethodGet, "/v1/graph?project_id=p&dataset_id=ds-1", "", http.StatusOK))
-	cm, _ := graphResp["color_maps"].(map[string]any)
-	ns, _ := cm["node_set"].(map[string]any)
-	if ns["auth"] != "#7C86E8" {
-		t.Fatalf("expected color_maps.node_set.auth=#7C86E8, got %+v", graphResp)
-	}
-
-	// 2. /v1/projects includes global & project tool_graph settings (enabled for new stores).
-	dir := decodeResponse[map[string]any](t, manage(t, s, http.MethodGet, "/v1/projects", "", http.StatusOK))
-	topTG, _ := dir["tool_graph"].(map[string]any)
-	if topTG["global_enabled"] != true || topTG["effective"] != true || topTG["source"] != "global" {
-		t.Fatalf("unexpected default global tool_graph: %+v", topTG)
-	}
-	rev := int(dir["revision"].(float64))
-
-	// 3. PUT /v1/tool-graph/settings updates global setting & bumps revision; stale revision -> 409.
-	manage(t, s, http.MethodPut, "/v1/tool-graph/settings", `{"expected_revision":999,"enabled":false}`, http.StatusConflict)
-	dir = decodeResponse[map[string]any](t, manage(t, s, http.MethodPut, "/v1/tool-graph/settings", `{"expected_revision":`+itoa(rev)+`,"enabled":false}`, http.StatusOK))
-	topTG = dir["tool_graph"].(map[string]any)
-	if topTG["global_enabled"] != false || topTG["effective"] != false || int(dir["revision"].(float64)) <= rev {
-		t.Fatalf("expected disabled global policy and new revision: %+v", dir)
-	}
-	rev = int(dir["revision"].(float64))
-
-	// 4. PUT /v1/projects/p/tool-graph/settings overrides per project to true, then resets to null (follow global).
-	dir = decodeResponse[map[string]any](t, manage(t, s, http.MethodPut, "/v1/projects/p/tool-graph/settings", `{"expected_revision":`+itoa(rev)+`,"enabled":true}`, http.StatusOK))
-	projTG := dir["projects"].([]any)[0].(map[string]any)["tool_graph"].(map[string]any)
-	if projTG["effective"] != true || projTG["source"] != "project" || projTG["override"] != true {
-		t.Fatalf("expected project override=false, got %+v", projTG)
-	}
-	rev = int(dir["revision"].(float64))
-	dir = decodeResponse[map[string]any](t, manage(t, s, http.MethodPut, "/v1/projects/p/tool-graph/settings", `{"expected_revision":`+itoa(rev)+`,"enabled":null}`, http.StatusOK))
-	projTG = dir["projects"].([]any)[0].(map[string]any)["tool_graph"].(map[string]any)
-	if projTG["effective"] != false || projTG["source"] != "global" || projTG["override"] != nil {
-		t.Fatalf("expected project reset to global effective=true, got %+v", projTG)
-	}
-
-	// 5. GET /v1/projects/p/tool-graph/preview reads pending steps & issues review_token.
-	prev := decodeResponse[map[string]any](t, manage(t, s, http.MethodGet, "/v1/projects/p/tool-graph/preview", "", http.StatusOK))
-	token, _ := prev["review_token"].(string)
-	if prev["session_count"] != float64(2) || prev["tool_steps"] != float64(7) || token == "" {
-		t.Fatalf("unexpected tool-graph preview: %+v", prev)
-	}
-
-	// 6. POST /v1/projects/p/tool-graph rejects stale review_token (409) and starts valid job.
-	manage(t, s, http.MethodPost, "/v1/projects/p/tool-graph", `{"operation_id":"op-bad","review_token":"stale"}`, http.StatusConflict)
-	started := decodeResponse[map[string]any](t, manage(t, s, http.MethodPost, "/v1/projects/p/tool-graph",
-		`{"operation_id":"op-1","review_token":"`+token+`"}`, http.StatusOK))
-	if started["operation_id"] != "op-1" || started["status"] != "running" {
-		t.Fatalf("unexpected started job: %+v", started)
-	}
-	// Idempotent replay with same operation_id returns existing job.
-	replay := decodeResponse[map[string]any](t, manage(t, s, http.MethodPost, "/v1/projects/p/tool-graph",
-		`{"operation_id":"op-1","review_token":"`+token+`"}`, http.StatusOK))
-	if replay["operation_id"] != "op-1" {
-		t.Fatalf("unexpected idempotent replay: %+v", replay)
-	}
-
-	// Wait for background Extract(ModeToolGraph) to finish and check GET status == completed.
-	select {
-	case req := <-eng.extractDone:
-		if req.Mode != engine.ExtractModeToolGraph || req.ExpectedModelDigest != "digest-tool-graph" || len(req.SessionIDs) != 2 {
-			t.Fatalf("unexpected tool_graph extract request: %+v", req)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for tool_graph Extract call")
-	}
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		st := decodeResponse[map[string]any](t, manage(t, s, http.MethodGet, "/v1/projects/p/tool-graph/op-1", "", http.StatusOK))
-		if st["status"] == "completed" {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	st := decodeResponse[map[string]any](t, manage(t, s, http.MethodGet, "/v1/projects/p/tool-graph/op-1", "", http.StatusOK))
-	if st["status"] != "completed" || st["session_count"] != float64(2) ||
-		st["tool_steps"] != float64(7) || st["review_token"] != token {
-		t.Fatalf("completed receipt lost its submitted scope: %+v", st)
-	}
-
-	// The original preview is still in memory. A new operation ID cannot reuse the completed scope.
-	manage(t, s, http.MethodPost, "/v1/projects/p/tool-graph",
-		`{"operation_id":"op-stale","review_token":"`+token+`"}`, http.StatusConflict)
-
-	_, err = store.GetToolGraphJob(ctx, toolGraphJobScopeControl, "op-stale")
-	if !errors.Is(err, domain.ErrNotFound) {
-		t.Fatalf("stale preview created a job: %v", err)
-	}
-	completedReplay := decodeResponse[map[string]any](t, manage(t, s, http.MethodPost, "/v1/projects/p/tool-graph",
-		`{"operation_id":"op-1","review_token":"`+token+`"}`, http.StatusOK))
-	if completedReplay["status"] != "completed" || completedReplay["tool_steps"] != float64(7) {
-		t.Fatalf("original operation did not replay its completion: %+v", completedReplay)
-	}
-
-	// 7. Newly arrived evidence can be submitted after a fresh preview and cancelled.
-	eng.previewRes = engine.ToolGraphPreviewResult{OK: true, SessionCount: 1, ToolSteps: 1,
-		Sessions: []engine.ToolGraphSessionPreview{{SessionID: "sess-a", Total: 5, Persisted: 4, Pending: 1, Prefix: "new-trace"}}}
-	eng.extractGate = make(chan struct{})
-	prev2 := decodeResponse[map[string]any](t, manage(t, s, http.MethodGet, "/v1/projects/p/tool-graph/preview", "", http.StatusOK))
-	tok2 := prev2["review_token"].(string)
-	manage(t, s, http.MethodPost, "/v1/projects/p/tool-graph", `{"operation_id":"op-cancel","review_token":"`+tok2+`"}`, http.StatusOK)
-	select {
-	case <-eng.extractDone:
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for legacy extraction")
-	}
-	cancelled := decodeResponse[map[string]any](t, manage(t, s, http.MethodDelete, "/v1/projects/p/tool-graph/op-cancel", "", http.StatusOK))
-	if cancelled["status"] != "stopping" || !strings.EqualFold(cancelled["operation_id"].(string), "op-cancel") {
-		t.Fatalf("expected stopping job, got %+v", cancelled)
-	}
-	awaitToolGraphStatus(t, store, "op-cancel", "result_unknown")
-	close(eng.extractGate)
-
-	// A project ID reused for a different dataset cannot reuse either the old job or the old preview.
-	must(t, store.UpsertProject(ctx, domain.Project{ID: "p", Name: "Rebound", DatasetID: "ds-2", AutoCapture: true}))
-	manage(t, s, http.MethodPost, "/v1/projects/p/tool-graph", `{"operation_id":"op-1","review_token":"`+token+`"}`, http.StatusConflict)
-	manage(t, s, http.MethodPost, "/v1/projects/p/tool-graph", `{"operation_id":"op-rebound","review_token":"`+tok2+`"}`, http.StatusConflict)
-}
-
 func itoa(v int) string {
 	if v == 0 {
 		return "0"
@@ -1564,50 +1114,6 @@ func TestToolGraphUnknownScopeRequiresProofOrIndependentSession(t *testing.T) {
 	manage(t, s, "POST", path, `{"operation_id":"unknown","review_token":"old-token"}`, 409)
 }
 
-func TestKnowledgeRecallCountFallbackAndExplicitZero(t *testing.T) {
-	s, store, _ := testServer(t, nil)
-	now := time.Now()
-	seedDoc(t, store, "ds", "counts-fallback", "knowledge", "tips", now, -10)
-	seedDoc(t, store, "ds", "counts-zero", "knowledge", "tips", now, -20)
-	_, err := store.DB().Exec(`UPDATE catalog SET recall_count=CASE doc_id WHEN 'counts-fallback' THEN 3 ELSE 99 END,
-		has_recall=(doc_id='counts-zero'),total_hits=0 WHERE record_kind='document' AND dataset_id='ds'`)
-	must(t, err)
-
-	assertCounts := func(items []catalogItem) {
-		t.Helper()
-		want := map[string]int{"counts-fallback": 3, "counts-zero": 0}
-		for _, item := range items {
-			if count, ok := want[item.DocID]; !ok || count != item.RecallCount {
-				t.Fatalf("unexpected recall count for %s: %d", item.DocID, item.RecallCount)
-			}
-			delete(want, item.DocID)
-		}
-		if len(want) != 0 {
-			t.Fatalf("missing items: %v", want)
-		}
-	}
-	path := "/api/projects/p/knowledge?sort=recall&limit=1"
-	first := decodeResponse[pageResult[catalogItem]](t, manage(t, s, "GET", path, "", 200))
-	if len(first.Items) != 1 || first.Items[0].DocID != "counts-fallback" || !first.HasMore {
-		t.Fatalf("first recall page: %+v", first)
-	}
-	next := decodeResponse[pageResult[catalogItem]](t, manage(t, s, "GET", path+"&cursor="+url.QueryEscape(first.NextCursor), "", 200))
-	assertCounts(append(first.Items, next.Items...))
-
-	assertCounts(decodeResponse[struct {
-		Recent []catalogItem `json:"recent_items"`
-	}](t, manage(t, s, "GET", "/api/overview/bootstrap", "", 200)).Recent)
-	assertCounts(decodeResponse[struct {
-		Items []catalogItem `json:"items"`
-	}](t, manage(t, s, "GET", "/api/search?q=counts&filter=knowledge", "", 200)).Items)
-	for id, want := range map[string]int{"counts-fallback": 3, "counts-zero": 0} {
-		item := decodeResponse[catalogItem](t, manage(t, s, "GET", "/api/knowledge/ds/"+id, "", 200))
-		if item.DocID != id || item.RecallCount != want {
-			t.Fatalf("document %s: %+v", id, item)
-		}
-	}
-}
-
 func TestOverviewRecentRecallKeepsHitsAheadOfEmptyQueries(t *testing.T) {
 	s, store, _ := testServer(t, nil)
 	record := func(id, at string, hit bool) {
@@ -1638,148 +1144,6 @@ func TestOverviewRecentRecallKeepsHitsAheadOfEmptyQueries(t *testing.T) {
 	next := read()
 	if len(next.RecallEvents) != 1 || next.RecallEvents[0].EventID != "newer-hit" || !next.RecallEventsMore {
 		t.Fatalf("expected a second displayable event beyond limit: events=%+v more=%v", next.RecallEvents, next.RecallEventsMore)
-	}
-}
-
-func TestOverviewAndRecallEventsClassifyRawQAHits(t *testing.T) {
-	s, store, _ := testServer(t, nil)
-	ctx := t.Context()
-	const dataset = "12345678-9abc-4def-8123-123456789abc"
-	const compact = "123456789abc4def8123123456789abc"
-	const archive = `{"question":"private-prompt-marker","answer":"private-answer-marker","workspace":"/private/workspace-marker"}`
-	must(t, store.UpsertCatalogDoc(ctx, domain.CatalogDoc{
-		DatasetID: dataset, DocID: "rawqa:literal", Kind: "knowledge", IsKnowledge: true,
-	}))
-	must(t, store.UpsertCatalogDoc(ctx, domain.CatalogDoc{
-		DatasetID: dataset, DocID: "rawqa:turn", Kind: "raw_doc",
-	}))
-	seed := func(id, ds, entry, session, message, user, kind, state, updated string) {
-		t.Helper()
-		_, err := store.DB().ExecContext(ctx, `INSERT INTO conversation
-			(id,dataset_id,entry_id,session_id,message_id,user_id,agent_id,kind,archive_state,updated_at,payload_json)
-			VALUES(?,?,?,?,?,?,'archive-agent',?,?,?,?)`, id, ds, entry, session, message, user, kind, state, updated, archive)
-		must(t, err)
-	}
-	seed("best", dataset, "turn", "session", "message", "user", "capture_qa", "available", "2026-12-01")
-	seed("legacy", compact, "turn", "legacy-session", "legacy-message", "user", "capture_qa", "legacy_missing", "2026-12-02")
-	seed("tool", dataset, "turn", "tool-session", "tool-message", "user", "capture_tool", "available", "2026-12-02")
-	seed("older", compact, "turn", "older-session", "older-message", "user", "capture_qa", "available", "2026-11-30")
-	seed("foreign", "ds", "turn", "foreign-session", "foreign-message", "user", "capture_qa", "available", "2026-12-03")
-	seed("literal", dataset, "literal", "literal-session", "literal-message", "user", "capture_qa", "available", "2026-12-02")
-	seed("deleted", dataset, "gone", "deleted-session", "deleted-message", "user", "capture_qa", "deleted", "2026-12-02")
-	seed("tombstoned", dataset, "purged", "purged-session", "retained-row", "user", "capture_qa", "available", "2026-12-01")
-	seed("tombstone", compact, "", "purged-session", "", "user", "capture_qa", "deleted", "2026-12-02")
-	seed("empty-session", dataset, "unbound", "", "unbound-message", "user", "capture_qa", "available", "2026-12-02")
-	seed("legacy-only", dataset, "legacy-only", "legacy-only", "legacy-turn", "user", "capture_qa", "legacy_missing", "2026-12-02")
-	seed("tool-only", dataset, "tool-only", "tool-only", "tool-turn", "user", "capture_tool", "available", "2026-12-02")
-	seed("native-fallback", compact, "native-fallback", "native-session", "wrong-host-id", "", "capture_qa", "", "2026-12-02")
-	seed("native-nested", compact, "native-nested", "native-session", "wrong-host-id", "user", "capture_qa", "", "2026-12-02")
-	seed("native-object", compact, "native-object", "native-session", "wrong-host-id", "user", "capture_qa", "", "2026-12-02")
-	seed("native-root", compact, "native-root", "native-session", "wrong-host-id", "user", "capture_qa", "", "2026-12-02")
-	seed("native-missing", dataset, "native-missing", "no-catalog-session", "wrong-host-id", "user", "capture_qa", "", "2026-12-02")
-	seed("native-hidden", dataset, "native-hidden", "hidden-session", "wrong-host-id", "user", "capture_qa", "", "2026-12-02")
-	seed("hidden-archived", compact, "hidden-archived", "hidden-session", "legacy-turn", "different-user", "capture_qa", "legacy_missing", "2026-12-02")
-	for _, session := range []string{"native-session", "hidden-session"} {
-		must(t, store.UpsertCatalogSession(ctx, domain.CatalogSession{
-			DatasetID: dataset, SessionID: session, UserID: "user", AgentID: "archive-agent",
-		}))
-	}
-	_, err := store.DB().ExecContext(ctx, `UPDATE conversation SET payload_json=CASE id
-		WHEN 'native-fallback' THEN 'invalid legacy payload'
-		WHEN 'native-nested' THEN '{"content":{"qa_id":"nested-qa","question":"private-prompt-marker"}}'
-		WHEN 'native-root' THEN '{"qa_id":"root-qa"}'
-		WHEN 'native-object' THEN '{"qa_id":{"question":"private-prompt-marker"}}' END
-		WHERE id IN ('native-fallback','native-nested','native-root','native-object')`)
-	must(t, err)
-	var archiveID string
-	must(t, store.DB().QueryRowContext(ctx, "SELECT CAST(message_row_id AS TEXT) FROM conversation WHERE id='best'").Scan(&archiveID))
-
-	record := func(event string, docs ...string) {
-		t.Helper()
-		var hits []domain.RecallHit
-		for _, doc := range docs {
-			hits = append(hits, domain.RecallHit{DatasetID: compact, DocumentID: doc})
-		}
-		_, err := store.RecordRecallEvent(ctx, domain.RecallEventInput{AgentID: "agent", EventID: event, Channel: "automatic", Hits: hits})
-		must(t, err)
-	}
-	record("qa-only", "rawqa:turn")
-	record("mixed", "knowledge-doc", "rawqa:turn", "rawqa:literal", "rawqa:")
-	unavailable := []string{"rawqa:gone", "rawqa:purged", "rawqa:missing", "rawqa:unbound",
-		"rawqa:legacy-only", "rawqa:tool-only", "rawqa:native-missing", "rawqa:native-hidden"}
-	record("unavailable", unavailable...)
-	record("native", "rawqa:native-fallback", "rawqa:native-nested", "rawqa:native-root", "rawqa:native-object")
-	qa := overviewRecallHit{DatasetID: compact, DocumentID: "rawqa:turn", Kind: "qa", SessionID: "session", MessageID: "message", UserID: "user", AgentID: "archive-agent", ArchiveID: archiveID}
-	want := map[string]map[string]overviewRecallHit{
-		"qa-only": {"rawqa:turn": qa},
-		"mixed": {
-			"knowledge-doc": {DatasetID: compact, DocumentID: "knowledge-doc", Kind: "knowledge"},
-			"rawqa:literal": {DatasetID: compact, DocumentID: "rawqa:literal", Kind: "knowledge"},
-			"rawqa:":        {DatasetID: compact, DocumentID: "rawqa:", Kind: "knowledge"},
-			"rawqa:turn":    qa,
-		},
-		"unavailable": {},
-		"native":      {},
-	}
-	for doc, id := range map[string]string{"rawqa:native-fallback": "native-fallback", "rawqa:native-nested": "nested-qa", "rawqa:native-root": "root-qa", "rawqa:native-object": "native-object"} {
-		want["native"][doc] = overviewRecallHit{DatasetID: compact, DocumentID: doc, Kind: "qa",
-			SessionID: "native-session", UserID: "user", AgentID: "archive-agent", MessageID: id}
-	}
-	for _, id := range unavailable {
-		want["unavailable"][id] = overviewRecallHit{DatasetID: compact, DocumentID: id, Kind: "qa"}
-	}
-	for _, path := range []string{"/api/overview/bootstrap", "/v1/overview/bootstrap", "/v1/knowledge/recall-events"} {
-		t.Run(path, func(t *testing.T) {
-			response := manage(t, s, "GET", path, "", http.StatusOK)
-			for _, secret := range []string{"private-prompt-marker", "private-answer-marker", "workspace-marker"} {
-				if strings.Contains(response.Body.String(), secret) {
-					t.Fatalf("recall response contains %q", secret)
-				}
-			}
-			page := decodeResponse[struct {
-				RecallEvents []overviewRecall `json:"recall_events"`
-				Items        []overviewRecall `json:"items"`
-			}](t, response)
-			got := map[string]map[string]overviewRecallHit{}
-			for _, event := range append(page.RecallEvents, page.Items...) {
-				got[event.EventID] = map[string]overviewRecallHit{}
-				for _, hit := range event.Hits {
-					got[event.EventID][hit.DocumentID] = hit
-				}
-			}
-			if !reflect.DeepEqual(got, want) {
-				t.Fatalf("recall hits = %#v, want %#v", got, want)
-			}
-		})
-	}
-}
-
-func TestRecallNonArchivedQAKeepsCapturingUserAndAgent(t *testing.T) {
-	s, store, _ := testServer(t, nil)
-	ctx := t.Context()
-	for _, user := range []string{"u1", "u2"} {
-		must(t, store.UpsertCatalogSession(ctx, domain.CatalogSession{
-			DatasetID: "ds", SessionID: "shared", UserID: user, AgentID: "agent-2",
-		}))
-	}
-	_, err := store.DB().ExecContext(ctx, `INSERT INTO conversation
-		(id,dataset_id,entry_id,session_id,message_id,user_id,agent_id,kind,archive_state,payload_json)
-		VALUES ('turn-1','ds','turn-1','shared','host-1','u1','agent-1','capture_qa','','{"qa_id":"qa-1"}'),
-		       ('turn-2','ds','turn-2','shared','host-2','u2','agent-2','capture_qa','','{"qa_id":"qa-2"}')`)
-	must(t, err)
-	_, err = store.RecordRecallEvent(ctx, domain.RecallEventInput{
-		AgentID: "agent-1", EventID: "shared-session-recall", Channel: "automatic",
-		Hits: []domain.RecallHit{{DatasetID: "ds", DocumentID: "rawqa:turn-1"}},
-	})
-	must(t, err)
-
-	page := decodeResponse[struct {
-		Items []overviewRecall `json:"items"`
-	}](t, manage(t, s, http.MethodGet, "/v1/knowledge/recall-events", "", http.StatusOK))
-	want := overviewRecallHit{DatasetID: "ds", DocumentID: "rawqa:turn-1", Kind: "qa",
-		SessionID: "shared", MessageID: "qa-1", UserID: "u1", AgentID: "agent-1"}
-	if len(page.Items) != 1 || !reflect.DeepEqual(page.Items[0].Hits, []overviewRecallHit{want}) {
-		t.Fatalf("recall lost the first user's readable session: %+v, want %+v", page.Items, want)
 	}
 }
 

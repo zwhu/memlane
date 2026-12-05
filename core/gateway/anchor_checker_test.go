@@ -56,7 +56,7 @@ func TestAnchorCheckerCommittedChanges(t *testing.T) {
 			return err
 		}))
 	}
-	s := &Server{cfg: Config{Unified: store}}
+	s := &Server{store: store}
 	check(s.CheckProjectAnchors(ctx, "p"))
 	check(os.WriteFile(filepath.Join(root, "changed.go"), []byte("after"), 0600))
 	check(os.Remove(filepath.Join(root, "removed.go")))

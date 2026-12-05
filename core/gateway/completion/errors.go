@@ -13,16 +13,15 @@ func SanitizeBridgeError(err error) error {
 	if err == nil {
 		return nil
 	}
-	var be *bridge.BridgeError
-	if errors.As(err, &be) && be != nil && safeCode(be.Code) && validErrorStatus(be.Status) {
+	be, ae := classifiedError(err)
+	if be != nil {
 		location := be.SchemaLocation
 		if !bridge.ValidOutputSchemaLocation(location) {
 			location = ""
 		}
 		return bridge.NewBridgeErrorWithSchema(be.Code, be.Status, be.Phase, be.Unwrap(), location)
 	}
-	var ae *agents.AgentError
-	if errors.As(err, &ae) && ae != nil && safeCode(ae.Code) && validErrorStatus(ae.Status) {
+	if ae != nil {
 		return gatewayError(ae.Code, ae.Status)
 	}
 	var cause error
@@ -145,5 +144,32 @@ func safeCode(code string) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+func classifiedError(err error) (*bridge.BridgeError, *agents.AgentError) {
+	var be *bridge.BridgeError
+	if errors.As(err, &be) && be != nil && safeCode(be.Code) && validErrorStatus(be.Status) {
+		return be, nil
+	}
+	var ae *agents.AgentError
+	if errors.As(err, &ae) && ae != nil && safeCode(ae.Code) && validErrorStatus(ae.Status) {
+		return nil, ae
+	}
+	return nil, nil
+}
+
+func failureStatusAndCode(err error) (int, string) {
+	if err == nil {
+		return 200, "ok"
+	}
+	be, ae := classifiedError(err)
+	switch {
+	case be != nil:
+		return be.Status, be.Code
+	case ae != nil:
+		return ae.Status, ae.Code
+	default:
+		return 502, "bridge_execution_failed"
 	}
 }

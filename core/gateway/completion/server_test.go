@@ -26,6 +26,15 @@ import (
 const testToken = "sample-bearer-token-must-be-long"
 const testRequest = `{"model":"test","messages":[{"role":"user","content":"hi"}]}`
 
+func newTestServer(t *testing.T, cfg Config) *Server {
+	t.Helper()
+	s, err := NewServer(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
 func setupProfile(t *testing.T, script string) *ActiveProfile {
 	t.Helper()
 	home := t.TempDir()
@@ -82,10 +91,7 @@ IFS= read -r line || exit 3
 printf '%s\n' '{"id":3,"result":{"turn":{"id":"turn"}}}'
 printf '%s\n' '{"method":"item/commandExecution/outputDelta","params":{"threadId":"t","turnId":"turn","delta":"private-output-marker"}}'
 `)
-	s, err := NewServer(Config{Token: testToken, Gate: StaticProfileGate{profile}})
-	if err != nil {
-		t.Fatal(err)
-	}
+	s := newTestServer(t, Config{Token: testToken, Gate: StaticProfileGate{profile}})
 	var output bytes.Buffer
 	previous := log.Writer()
 	log.SetOutput(&output)
@@ -101,10 +107,7 @@ printf '%s\n' '{"method":"item/commandExecution/outputDelta","params":{"threadId
 func TestAuthAndProfileFailures(t *testing.T) {
 	profile := setupProfile(t, "#!/bin/sh\nexit 1\n")
 	ok := func(context.Context, bridge.ExecOptions, *bridge.ParsedRequest) (string, error) { return "reply", nil }
-	s, err := NewServer(Config{Token: testToken, Gate: StaticProfileGate{profile}, Executor: ok})
-	if err != nil {
-		t.Fatal(err)
-	}
+	s := newTestServer(t, Config{Token: testToken, Gate: StaticProfileGate{profile}, Executor: ok})
 	ctx := context.Background()
 	complete := "/v1/chat/completions"
 	for _, token := range []string{"", "wrong", testToken + " "} {
@@ -130,10 +133,7 @@ func TestAuthAndProfileFailures(t *testing.T) {
 		{StaticProfileGate{&changed}, 409, "generation_bridge_changed_revalidate"},
 		{gateFunc(func(context.Context) (*ActiveProfile, error) { return &mismatch, nil }), 409, "bridge_profile_mismatch"},
 	} {
-		s, err := NewServer(Config{Token: testToken, Gate: item.gate, Executor: ok})
-		if err != nil {
-			t.Fatal(err)
-		}
+		s := newTestServer(t, Config{Token: testToken, Gate: item.gate, Executor: ok})
 		failCode(t, request(s, ctx, "GET", "/health", "", ""), item.status, item.code)
 		failCode(t, request(s, ctx, "POST", complete, testToken, testRequest), item.status, item.code)
 	}
@@ -314,10 +314,7 @@ esac
 `
 	profile := setupProfile(t, script)
 	trace := make(chan bridge.TraceEvent, 1)
-	s, err := NewServer(Config{Token: testToken, Gate: StaticProfileGate{profile}, OnTrace: func(event bridge.TraceEvent) { trace <- event }})
-	if err != nil {
-		t.Fatal(err)
-	}
+	s := newTestServer(t, Config{Token: testToken, Gate: StaticProfileGate{profile}, OnTrace: func(event bridge.TraceEvent) { trace <- event }})
 	for _, address := range []string{"localhost:0", "0.0.0.0:0", "[::1]:0"} {
 		if _, err := s.StartLoopback(address); err == nil {
 			t.Errorf("accepted %s", address)

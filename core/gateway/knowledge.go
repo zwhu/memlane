@@ -123,8 +123,7 @@ func (s *Server) knowledgePage(w http.ResponseWriter, r *http.Request, kind, day
 		result, err = s.queryKnowledge(ctx, tx, r, in, refs)
 		return err
 	})
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
 	writeJSON(w, 200, result)
@@ -228,14 +227,9 @@ func (s *Server) queryKnowledge(ctx context.Context, db sqlRead, r *http.Request
 const maxDocumentBody = 1 << 20
 
 func (s *Server) loadDocument(ctx context.Context, ds, doc string) (catalogItem, string, string, error) {
-	item := catalogItem{DatasetID: ds, DocID: doc, DocumentID: doc}
-	err := s.store.Reader().QueryRowContext(ctx, `SELECT p.id,m.kind,m.title,coalesce(json_extract(m.meta_json,'$.doc_name'),''),
-		coalesce(nullif(json_extract(m.meta_json,'$.doc_label'),''),m.title),m.created_at,m.updated_at,m.content_hash,m.session_id,m.agent_id,
-		coalesce(a.kind,''),coalesce(json_extract(m.meta_json,'$.raw_data_location'),'')
-		FROM memories m JOIN projects p ON m.dataset_id=p.dataset_id LEFT JOIN agents a ON a.id=m.agent_id
-		WHERE m.dataset_id=? AND m.id=? AND m.lifecycle_state IN ('active','stale') AND p.status='active'`, ds, doc).
-		Scan(&item.ProjectID, &item.Kind, &item.Title, &item.DocName, &item.DocLabel, &item.CreatedAt, &item.UpdatedAt, &item.ContentHash,
-			&item.SessionID, &item.AgentID, &item.AgentKind, &item.location)
+	item, err := scanCatalog(s.store.Reader().QueryRowContext(ctx, `SELECT `+docFields+`,p.id
+		FROM memories d JOIN projects p ON d.dataset_id=p.dataset_id
+		WHERE d.dataset_id=? AND d.id=? AND `+visibleDocument+` AND p.status='active'`, ds, doc))
 	missing := errors.Is(err, sql.ErrNoRows)
 	if err != nil && !missing {
 		return item, "", "", err
@@ -273,8 +267,7 @@ func (s *Server) loadDocument(ctx context.Context, ds, doc string) (catalogItem,
 
 func (s *Server) serveDocument(w http.ResponseWriter, r *http.Request, ds, doc string) {
 	item, content, mime, err := s.loadDocument(r.Context(), ds, doc)
-	if err != nil {
-		writeEngineError(w, err)
+	if writeEngineError(w, err) {
 		return
 	}
 	if strings.HasSuffix(r.Pattern, "/body") {
@@ -298,137 +291,10 @@ func (s *Server) serveDocument(w http.ResponseWriter, r *http.Request, ds, doc s
 
 func (s *Server) document(w http.ResponseWriter, r *http.Request) {
 	ds, doc := r.PathValue("ds"), r.PathValue("doc")
-	if err := s.managedDataset(r.Context(), ds); err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, s.managedDataset(r.Context(), ds)) {
 		return
 	}
 	s.serveDocument(w, r, ds, doc)
-}
-
-type pageOptions struct {
-	binding        cursorBinding
-	cursor, anchor string
-	previous       bool
-	limit          int
-}
-
-func newPageOptions(r *http.Request, binding cursorBinding) (pageOptions, error) {
-	q := r.URL.Query()
-	direction := q.Get("direction")
-	if direction != "" && direction != "next" && direction != "prev" {
-		return pageOptions{}, domain.ErrInvalidArgument
-	}
-	p := pageOptions{binding: binding, cursor: q.Get("cursor"), anchor: q.Get("anchor_doc_id"),
-		previous: direction == "prev", limit: parseLimit(q.Get("limit"), 30, 50)}
-	if p.anchor != "" && p.cursor != "" {
-		return p, domain.ErrInvalidArgument
-	}
-	return p, nil
-}
-
-type pageKey struct {
-	first, second int64
-	dataset, id   string
-}
-
-const keyColumns = "k1,k2,k3,k4"
-
-func (k pageKey) args() []any { return []any{k.first, k.second, k.dataset, k.id} }
-
-func (k pageKey) strings() []string {
-	return []string{strconv.FormatInt(k.first, 10), strconv.FormatInt(k.second, 10), k.dataset, k.id}
-}
-func (k *pageKey) scan(row rowScanner) error { return row.Scan(&k.first, &k.second, &k.dataset, &k.id) }
-
-type pageRow[T any] struct {
-	item T
-	key  pageKey
-}
-type pageResult[T any] struct {
-	Items      []T    `json:"items"`
-	NextCursor string `json:"next_cursor"`
-	PrevCursor string `json:"prev_cursor"`
-	HasMore    bool   `json:"has_more"`
-	HasPrev    bool   `json:"has_prev"`
-}
-
-func page[T any](ctx context.Context, db sqlRead, codec cursorCodec, options pageOptions,
-	source string, args []any, scan func(rowScanner) (pageRow[T], error)) (pageResult[T], error) {
-	out := pageResult[T]{Items: []T{}}
-	var boundary pageKey
-	op := ""
-	switch {
-	case options.cursor != "":
-		values, err := codec.decode(options.binding, options.cursor, 4)
-		if err != nil {
-			return out, err
-		}
-		first, e1 := strconv.ParseInt(values[0], 10, 64)
-		second, e2 := strconv.ParseInt(values[1], 10, 64)
-		if errors.Join(e1, e2) != nil {
-			return out, domain.ErrInvalidArgument
-		}
-		boundary = pageKey{first, second, values[2], values[3]}
-		op = ">"
-		if options.previous {
-			op = "<"
-		}
-	case options.anchor != "":
-		err := boundary.scan(db.QueryRowContext(ctx, "SELECT "+keyColumns+" FROM ("+source+") WHERE k4=? ORDER BY "+keyColumns+" LIMIT 1",
-			append(slices.Clone(args), options.anchor)...))
-		if err != nil {
-			return out, err
-		}
-		op = ">="
-		if options.previous {
-			op = "<="
-		}
-	}
-	query := "SELECT * FROM (" + source + ")"
-	pageArgs := slices.Clone(args)
-	if op != "" {
-		query += " WHERE (" + keyColumns + ") " + op + " (?,?,?,?)"
-		pageArgs = append(pageArgs, boundary.args()...)
-	}
-	order := keyColumns
-	if options.previous {
-		order = "k1 DESC,k2 DESC,k3 DESC,k4 DESC"
-	}
-	rows, err := readRows(ctx, db, query+" ORDER BY "+order+" LIMIT ?", append(pageArgs, options.limit+1), scan)
-	if err != nil || len(rows) == 0 {
-		return out, err
-	}
-	more := len(rows) > options.limit
-	rows = rows[:min(len(rows), options.limit)]
-	if options.previous {
-		slices.Reverse(rows)
-	}
-	first, last := rows[0].key, rows[len(rows)-1].key
-	out.HasMore = more
-	if options.previous {
-		out.HasPrev, out.HasMore = more, false
-	}
-	if op != "" || options.previous {
-		probe, cmp, dst := first, "<", &out.HasPrev
-		if options.previous {
-			probe, cmp, dst = last, ">", &out.HasMore
-		}
-		err = db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM ("+source+") WHERE ("+keyColumns+") "+cmp+" (?,?,?,?))",
-			append(slices.Clone(args), probe.args()...)...).Scan(dst)
-		if err != nil {
-			return out, err
-		}
-	}
-	if out.HasMore {
-		out.NextCursor = codec.encode(options.binding, last.strings())
-	}
-	if out.HasPrev {
-		out.PrevCursor = codec.encode(options.binding, first.strings())
-	}
-	for _, row := range rows {
-		out.Items = append(out.Items, row.item)
-	}
-	return out, nil
 }
 
 func (s *Server) knowledge(w http.ResponseWriter, r *http.Request) {
@@ -454,8 +320,7 @@ func (s *Server) recalledKnowledge(w http.ResponseWriter, r *http.Request) {
 	var sortKey int64
 	if token := params.Get("cursor"); token != "" {
 		parts, err := s.cursors.decode(binding, token, 3)
-		if err != nil {
-			writeDomainError(w, err)
+		if writeDomainError(w, err) {
 			return
 		}
 		date, doc = parts[0], parts[2]
@@ -481,7 +346,7 @@ func (s *Server) recalledKnowledge(w http.ResponseWriter, r *http.Request) {
 	)`
 	var total int
 	var rows []result
-	err := snapshotDB(ctx, s.store.Reader(), func(tx *sql.Tx) error {
+	err := snapshot(ctx, s.store, func(tx *sql.Tx) error {
 		if err := tx.QueryRowContext(ctx, base+` SELECT count(*) FROM docs`, agent, event, project).Scan(&total); err != nil {
 			return err
 		}
@@ -497,8 +362,7 @@ func (s *Server) recalledKnowledge(w http.ResponseWriter, r *http.Request) {
 			})
 		return err
 	})
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
 	out := struct {
@@ -525,4 +389,79 @@ func catalogItemFromMemory(project string, row domain.UnifiedMemoryPageRow) cata
 		Kind: kind, EffectiveDate: row.EffectiveDate, RecallCount: row.RecallTotal, Category: row.Category, CommonCategory: row.CommonCategory,
 		ContentHash: row.ContentHash, SessionID: row.SessionID, AgentID: row.AgentID, AgentKind: row.AgentKind, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
 		LessonType: row.LessonType, StateKey: row.StateKey}
+}
+
+func validCommonCategory(category string) bool {
+	return category == "preference" || category == "experience"
+}
+
+func (s *Server) commonList(w http.ResponseWriter, r *http.Request) {
+	s.knowledgePage(w, r, "common", "")
+}
+
+func (s *Server) commonConfig(ctx context.Context) (domain.CommonConfig, error) {
+	c, err := s.store.GetCommonConfig(ctx)
+	if err == nil && c.DatasetID == "" {
+		err = domain.ErrNotFound
+	}
+	return c, err
+}
+
+func (s *Server) listForgotten(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	p, err := s.store.GetProject(ctx, r.PathValue("id"))
+	if writeDomainError(w, err) {
+		return
+	}
+	query := r.URL.Query()
+	binding := cursorBinding{Endpoint: "forgotten", Dataset: p.DatasetID, Sort: "updated"}
+	var cursor *domain.ForgottenCursor
+	if encoded := query.Get("cursor"); encoded != "" {
+		values, err := s.cursors.decode(binding, encoded, 2)
+		if err != nil {
+			writeDomainError(w, domain.ErrInvalidArgument)
+			return
+		}
+		sortKey, err := strconv.ParseInt(values[0], 10, 64)
+		if err != nil || values[1] == "" {
+			writeDomainError(w, domain.ErrInvalidArgument)
+			return
+		}
+		cursor = &domain.ForgottenCursor{SortKey: sortKey, ID: values[1]}
+	}
+	limit := parseLimit(query.Get("limit"), 30, 100)
+	items, err := s.store.ListForgottenMemories(ctx, p.DatasetID, limit+1, cursor)
+	if writeDomainError(w, err) {
+		return
+	}
+	next := ""
+	if len(items) > limit {
+		items = items[:limit]
+		last := items[limit-1]
+		next = s.cursors.encode(binding, []string{strconv.FormatInt(last.SortKey, 10), last.ID})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items, "next_cursor": next})
+}
+
+func (s *Server) restoreForgotten(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	p, err := s.store.GetProject(ctx, r.PathValue("id"))
+	if writeDomainError(w, err) {
+		return
+	}
+	index, ok := s.cfg.Engine.(interface {
+		SyncForgottenIndex(context.Context, *sql.Tx, string, string, []string) error
+	})
+	if !ok {
+		writeEngineError(w, engine.ErrUnsupportedCapability)
+		return
+	}
+	id := r.PathValue("memory_id")
+	err = s.store.RestoreForgottenMemory(ctx, p.DatasetID, id, index.SyncForgottenIndex)
+	if writeDomainError(w, err) {
+		return
+	}
+	s.PublishEvent("forgotten_updated", p.ID, p.DatasetID)
+	s.PublishEvent("memory_updated", p.ID, p.DatasetID)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "memory_id": id})
 }

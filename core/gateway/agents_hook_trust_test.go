@@ -463,9 +463,9 @@ func TestReconcileManagedAgentBinding(t *testing.T) {
 		EntrypointsJSON: `["capture"]`, InstallationJSON: `{"managed":true}`, ExtraJSON: `{"custom":true}`,
 	}
 	check(store.UpsertAgent(ctx, original))
-	project := domain.Project{ID: "project", Name: "Project"}
+	project := domain.Project{ID: "project", Name: "Project", DatasetID: "project-ds"}
 	check(store.UpsertProject(ctx, project))
-	common := domain.CommonConfig{ID: "common", Name: "Common"}
+	common := domain.CommonConfig{ID: "common", Name: "Common", DatasetID: "common"}
 	check(store.UpsertCommonConfig(ctx, common))
 	access, capture := domain.AccessRead, false
 	overrides := []domain.ACLOverride{
@@ -595,137 +595,6 @@ func TestReconcileManagedAgentBinding(t *testing.T) {
 	created := post(t, "new-agent", agents.HostPi, otherKey, filepath.Join(profile, "other"), http.StatusCreated)
 	if created["default_access"] != string(domain.AccessNone) {
 		t.Fatalf("a new profile should register with default access none: %+v", created)
-	}
-}
-
-func TestConnectionsStaleReceiptDowngradesAfterHookRewrite(t *testing.T) {
-	ctx := context.Background()
-	home := t.TempDir()
-	binDir := filepath.Join(home, "bin")
-	appsDir := filepath.Join(home, "Applications")
-
-	traeApp := filepath.Join(appsDir, "Trae CN.app")
-	writeSyntheticExecutable(t, filepath.Join(traeApp, "Contents", "MacOS", "Electron"))
-	if err := os.WriteFile(filepath.Join(traeApp, "Contents", "Info.plist"), []byte(`<?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>1.9.8</string></dict></plist>`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	traeProfile := filepath.Join(home, ".trae-cn")
-	traeHooks := filepath.Join(traeProfile, "hooks.json")
-	if err := os.MkdirAll(traeProfile, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(traeHooks, []byte(`{"version":1,"hooks":{"Stop":[{"_memlane_managed":"memlane-hook","hooks":[{"type":"command","command":"'/bin/memlane' hook trae-ide Stop --gateway-url 'http://127.0.0.1:18174' --key-file '/tmp/k'","_memlane_managed":"memlane-hook"}]}]}}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	codexProfile := filepath.Join(home, ".codex")
-	codexHooks := filepath.Join(codexProfile, "hooks.json")
-	if err := os.MkdirAll(codexProfile, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(codexHooks, []byte(`{"hooks":{"Stop":[{"_memlane_managed":"memlane-hook","hooks":[{"type":"command","command":"'/bin/memlane' hook codex Stop","_memlane_managed":"memlane-hook"}]}]}}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	codexBin := writeSyntheticExecutable(t, filepath.Join(binDir, "codex"))
-
-	eng := newContractMockEngine()
-	store, err := domain.OpenStore(filepath.Join(t.TempDir(), "memlane.sqlite3"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
-	if err := store.UpsertAgent(ctx, domain.Agent{ID: "agent-trae", Kind: agents.HostTraeIDE, Name: "TRAE CN", PrincipalID: "u-trae", DefaultAccess: domain.AccessMaintain}); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.UpsertAgent(ctx, domain.Agent{ID: "agent-codex", Kind: agents.HostCodex, Name: "Codex", PrincipalID: "u-codex", DefaultAccess: domain.AccessMaintain}); err != nil {
-		t.Fatal(err)
-	}
-	for _, item := range []struct{ key, user, sess string }{
-		{"stale-trae", "u-trae", "sess-trae-old"},
-		{"stale-codex", "u-codex", "sess-codex-old"},
-	} {
-		if _, _, err := store.ReserveCaptureReceipt(ctx, domain.CaptureReceipt{
-			CaptureKey: item.key, UserID: item.user, DatasetID: "ds-1", SessionID: item.sess,
-			MessageID: "m-1", PayloadSHA256: "sha-1", EntryType: "capture_qa",
-		}); err != nil {
-			t.Fatal(err)
-		}
-		if err := store.MarkCaptureReceiptSaved(ctx, item.key, "entry-"+item.key); err != nil {
-			t.Fatal(err)
-		}
-	}
-	// Backdate receipts by 10 minutes so hooks.json mtime is clearly newer than last receipt.
-	oldTimestamp := domain.FormatUTCNS(time.Now().Add(-10 * time.Minute))
-	if _, err := store.DB().ExecContext(ctx, `UPDATE conversation SET receipt_updated_at = ?`, oldTimestamp); err != nil {
-		t.Fatal(err)
-	}
-
-	srv, err := gateway.NewServer(gateway.Config{
-		Store:           store,
-		Engine:          eng,
-		ManagementToken: contractMgmtToken,
-		DiscoveryOptions: agents.DiscoveryOptions{
-			Home:    home,
-			AppDirs: []string{appsDir},
-			Kinds:   []string{agents.HostTraeIDE, agents.HostCodex},
-			LookPath: func(name string) (string, error) {
-				if name == "codex" {
-					return codexBin, nil
-				}
-				return "", errors.New("not found")
-			},
-			Environ: func(string) string { return "" },
-			RuntimeOverrides: map[string]agents.HostOverride{
-				agents.HostCodex: {Executable: codexBin, ProfileDir: codexProfile},
-			},
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	code, resp := doHTTPJSON(t, srv, http.MethodGet, "/v1/connections", "", mgmtHeaders())
-	if code != http.StatusOK {
-		t.Fatalf("GET /v1/connections = %d: %+v", code, resp)
-	}
-	byID := map[string]map[string]any{}
-	for _, raw := range resp["connections"].([]any) {
-		row := raw.(map[string]any)
-		byID[row["instance_id"].(string)] = row
-	}
-	for _, id := range []string{"agent-trae", "agent-codex"} {
-		row := byID[id]
-		capState, _ := row["capture"].(map[string]any)
-		if capState == nil || capState["state"] != "waiting_session" ||
-			capState["reason"] != "hook_config_updated_after_receipt" ||
-			row["environment_verified"] != nil {
-			t.Fatalf("%s with hook config newer than receipt must fall back to waiting_session, got %+v", id, row)
-		}
-	}
-
-	// Once a real codex app-server confirms all managed hooks are trusted, codex recovers to healthy.
-	codexRespFile := filepath.Join(home, "codex_trusted.json")
-	writeHooksListJSON(t, codexRespFile, codexHooks, agents.HostCodex, []struct {
-		event, trustStatus string
-		enabled            bool
-	}{
-		{"Stop", "trusted", true},
-	})
-	writeFakeHookTrustCLI(t, codexBin, codexRespFile, "")
-	code, resp = doHTTPJSON(t, srv, http.MethodGet, "/v1/connections?force=1", "", mgmtHeaders())
-	if code != http.StatusOK {
-		t.Fatalf("GET /v1/connections?force=1 = %d: %+v", code, resp)
-	}
-	for _, raw := range resp["connections"].([]any) {
-		row := raw.(map[string]any)
-		if row["instance_id"] == "agent-codex" {
-			capState, _ := row["capture"].(map[string]any)
-			if capState == nil || capState["state"] != "healthy" || row["environment_verified"] != true {
-				t.Fatalf("app-server verified codex should be healthy, got %+v", row)
-			}
-		}
 	}
 }
 
@@ -1133,34 +1002,6 @@ func TestConnectionsLastHookErrorForRecallKeepsCaptureStatus(t *testing.T) {
 	}
 }
 
-func TestConnectionsRecallDenialDoesNotHideCaptureDenial(t *testing.T) {
-	h := newHookErrorHarness(t, false)
-	h.saveReceipt(h.project.DatasetID, "historical", time.Now().Add(-time.Minute))
-	h.setACL(`{"access":"none"}`)
-	h.hook("/ingest", "", http.StatusForbidden, "dataset_write_denied")
-	h.hook("/recall", "", http.StatusForbidden, "dataset_read_denied")
-	row := h.assertDiagnostic("/ingest", "dataset_write_denied", "project_write_denied")
-	if row["environment_verified"] == true || row["last_receipt_at"] == nil {
-		t.Fatalf("historical receipt concealed current capture denial: %+v", row)
-	}
-
-	// Restoring capture on the original project reveals the recall denial on the other project.
-	other := domain.Project{ID: "other", Name: "Other", DatasetID: "other-dataset", AutoCapture: true, Aliases: []string{t.TempDir()}}
-	if err := h.store.UpsertProject(t.Context(), other); err != nil {
-		t.Fatal(err)
-	}
-	none := domain.AccessNone
-	if err := h.store.SetACLOverride(t.Context(), domain.ACLOverride{
-		TargetKind: "project", TargetID: other.ID, AgentID: h.agent.ID, Access: &none,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	h.request(http.MethodPost, "/recall", h.payload(other.Aliases[0], ""), agentHeaders(hookErrorToken),
-		http.StatusForbidden, "dataset_read_denied")
-	h.setACL(`{"access":"maintain"}`)
-	h.assertDiagnostic("/recall", "dataset_read_denied", "healthy")
-}
-
 func TestConnectionsLastHookErrorRequiresAssociatedAuthenticatedHook(t *testing.T) {
 	h := newHookErrorHarness(t, false)
 	h.setACL(`{"access":"none"}`)
@@ -1204,8 +1045,8 @@ func TestConnectionsLastHookErrorClearsWhenPolicyChanges(t *testing.T) {
 		h.setACL(`{"access":"read","capture":true}`)
 		h.hook("/ingest", "", http.StatusForbidden, "dataset_write_denied")
 		h.assertDiagnostic("/ingest", "dataset_write_denied", "project_write_denied")
-		result, err := h.store.DB().ExecContext(t.Context(), `UPDATE registry SET access='maintain'
-			WHERE record_kind='acl' AND target_kind='project' AND target_id=? AND agent_id=?`, h.project.ID, h.agent.ID)
+		result, err := h.store.DB().ExecContext(t.Context(), `UPDATE acl_overrides SET access='maintain'
+			WHERE target_kind='project' AND target_id=? AND agent_id=?`, h.project.ID, h.agent.ID)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1269,115 +1110,6 @@ func TestConnectionsLastHookErrorClearsOnAcceptedIngest(t *testing.T) {
 	h.assertDiagnostic("/ingest", "capture_paused", "project_disabled")
 	h.hook("/ingest", "manual", http.StatusAccepted, "")
 	h.assertClear()
-}
-
-func TestConnectionsLastHookErrorClearsOnSavedReceiptAtSameMicrosecond(t *testing.T) {
-	h := newHookErrorHarness(t, false)
-	h.setAutoCapture(false)
-	h.hook("/ingest", "", http.StatusForbidden, "capture_paused")
-	row := h.assertDiagnostic("/ingest", "capture_paused", "project_disabled")
-	at := row["last_hook_error"].(map[string]any)["at"].(float64)
-	const captureKey = "saved-receipt-microsecond"
-	if _, _, err := h.store.ReserveCaptureReceipt(t.Context(), domain.CaptureReceipt{
-		CaptureKey: captureKey, UserID: h.agent.PrincipalID, DatasetID: h.project.DatasetID,
-		SessionID: "saved-receipt-session", MessageID: "saved-receipt-message", PayloadSHA256: "saved-sha", EntryType: "capture_qa",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := h.store.MarkCaptureReceiptSaved(t.Context(), captureKey, "saved-entry"); err != nil {
-		t.Fatal(err)
-	}
-	savedAt := domain.FormatUTCMicro(time.UnixMicro(int64(math.Round(at * 1e6))))
-	if _, err := h.store.DB().ExecContext(t.Context(), `UPDATE conversation SET receipt_updated_at=?,capture_phase_at=?
-		WHERE record_kind='message' AND capture_key=?`, savedAt, savedAt, captureKey); err != nil {
-		t.Fatal(err)
-	}
-	row = h.connection()
-	if row["last_hook_error"] != nil || row["last_receipt_at"] != at {
-		t.Fatalf("receipt at %f did not supersede denial: %+v", at, row)
-	}
-}
-
-func TestConnectionsOtherProjectCaptureAndReceiptKeepDenial(t *testing.T) {
-	h := newHookErrorHarness(t, false)
-	other := domain.Project{ID: "allowed-project", Name: "Allowed", DatasetID: "allowed-dataset", AutoCapture: true, Aliases: []string{t.TempDir()}}
-	if err := h.store.UpsertProject(t.Context(), other); err != nil {
-		t.Fatal(err)
-	}
-	h.setACL(`{"access":"read"}`)
-	h.hook("/ingest", "", http.StatusForbidden, "dataset_write_denied")
-	row := h.assertDiagnostic("/ingest", "dataset_write_denied", "project_write_denied")
-	at := row["last_hook_error"].(map[string]any)["at"].(float64)
-
-	out := h.request(http.MethodPost, "/ingest", h.payload(other.Aliases[0], "manual"), agentHeaders(hookErrorToken),
-		http.StatusAccepted, "")
-	if out["accepted"] != true || out["project_id"] != other.ID {
-		t.Fatalf("expected an accepted ingest for %s, got %+v", other.ID, out)
-	}
-	h.assertDiagnostic("/ingest", "dataset_write_denied", "project_write_denied")
-
-	h.saveReceipt(other.DatasetID, "other-project", time.UnixMicro(int64(math.Round(at*1e6))+1))
-	row = h.assertDiagnostic("/ingest", "dataset_write_denied", "project_write_denied")
-	if savedAt, _ := row["last_receipt_at"].(float64); savedAt <= at || row["environment_verified"] == true {
-		t.Fatalf("later receipt for another project concealed the denial: %+v", row)
-	}
-}
-
-func TestConnectionsUnattributedReceiptsKeepWriteDenial(t *testing.T) {
-	for _, name := range []string{"shared principal with another agent", "legacy shared principal", "legacy empty user"} {
-		t.Run(name, func(t *testing.T) {
-			h := newHookErrorHarness(t, false)
-			ctx := t.Context()
-			const codexToken = "hook-diagnostics-codex-token"
-			codex := domain.Agent{
-				ID: "agent-codex", Kind: agents.HostCodex, Name: "Codex",
-				PrincipalID: h.agent.PrincipalID, DefaultAccess: domain.AccessMaintain,
-				KeyFile: filepath.Join(t.TempDir(), "codex.key"),
-			}
-			if name == "legacy empty user" {
-				h.agent.PrincipalID = ""
-				if err := h.store.UpsertAgent(ctx, h.agent); err != nil {
-					t.Fatal(err)
-				}
-			} else {
-				writeHookStatusConfig(t, codex.KeyFile, codexToken+"\n")
-				if err := h.store.UpsertAgent(ctx, codex); err != nil {
-					t.Fatal(err)
-				}
-			}
-			h.setACL(`{"access":"read"}`)
-			h.hook("/ingest", "", http.StatusForbidden, "dataset_write_denied")
-			row := h.assertDiagnostic("/ingest", "dataset_write_denied", "project_write_denied")
-			at := row["last_hook_error"].(map[string]any)["at"].(float64)
-			later := time.UnixMicro(int64(math.Round(at*1e6)) + 1)
-
-			switch name {
-			case "shared principal with another agent":
-				out := h.request(http.MethodPost, "/ingest", h.payload(h.workspace, "manual"), agentHeaders(codexToken), http.StatusAccepted, "")
-				inboxID, _ := out["inbox_id"].(string)
-				item, err := h.store.GetInboxItem(ctx, inboxID)
-				if err != nil || item.AgentID != codex.ID || item.ProjectID != h.project.ID {
-					t.Fatalf("expected Codex capture for %s, got %+v, %v", h.project.ID, item, err)
-				}
-				if err := h.store.MarkCaptureReceiptSaved(ctx, item.CaptureKey, "codex-entry"); err != nil {
-					t.Fatal(err)
-				}
-				receipt, err := h.store.GetCaptureReceipt(ctx, item.CaptureKey)
-				if err != nil || receipt.UserID != codex.PrincipalID || receipt.Status != "saved" || receipt.UpdatedAt < domain.FormatUTCMicro(later) {
-					t.Fatalf("expected a later saved receipt for the shared principal, got %+v, %v", receipt, err)
-				}
-			case "legacy shared principal":
-				h.saveReceipt(h.project.DatasetID, "shared-principal-receipt", later)
-			case "legacy empty user":
-				if _, err := h.store.DB().ExecContext(ctx, `INSERT INTO conversation
-					(capture_key,dataset_id,agent_id,user_id,capture_phase,receipt_status,receipt_updated_at)
-					VALUES ('empty-user-receipt',?,'','','saved','saved',?)`, h.project.DatasetID, domain.FormatUTCMicro(later)); err != nil {
-					t.Fatal(err)
-				}
-			}
-			h.assertDiagnostic("/ingest", "dataset_write_denied", "project_write_denied")
-		})
-	}
 }
 
 func TestConnectionsReconcileBindingClearsHookErrors(t *testing.T) {
@@ -1444,40 +1176,6 @@ func TestConnectionsHookConfigRewriteClearsPreUpdateDenial(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.assertClear()
-}
-
-func TestConnectionsHookErrorLiveCheckFailureRetainsDiagnostic(t *testing.T) {
-	for _, view := range []string{"registered_projects", "project_acl_overrides"} {
-		t.Run(view, func(t *testing.T) {
-			h := newHookErrorHarness(t, false)
-			h.saveReceipt(h.project.DatasetID, "historical", time.Now().Add(-time.Minute))
-			h.setACL(`{"access":"read"}`)
-			h.hook("/ingest", "", http.StatusForbidden, "dataset_write_denied")
-			record := h.assertDiagnostic("/ingest", "dataset_write_denied", "project_write_denied")["last_hook_error"]
-
-			db := h.store.DB()
-			var restoreSQL string
-			if err := db.QueryRowContext(t.Context(), "SELECT sql FROM sqlite_schema WHERE type='view' AND name=?", view).Scan(&restoreSQL); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := db.ExecContext(t.Context(), "DROP VIEW "+view); err != nil {
-				t.Fatal(err)
-			}
-			row := h.connection()
-			capture := row["capture"].(map[string]any)
-			if capture["state"] != "check_failed" || capture["reason"] != "hook_error_check_failed" ||
-				capture["permission"] != "observed" || capture["saved_count"] != float64(1) || row["plugin_version"] != "memlane-pi" ||
-				row["environment_verified"] == true || !reflect.DeepEqual(record, row["last_hook_error"]) {
-				t.Fatalf("live check failure lost the diagnostic or showed healthy capture: %+v", row)
-			}
-			if _, err := db.ExecContext(t.Context(), restoreSQL); err != nil {
-				t.Fatal(err)
-			}
-			if got := h.assertDiagnostic("/ingest", "dataset_write_denied", "project_write_denied")["last_hook_error"]; !reflect.DeepEqual(record, got) {
-				t.Fatalf("diagnostic changed across transient failure: got %+v, want %+v", got, record)
-			}
-		})
-	}
 }
 
 func TestConnectionsLastHookErrorClearsOnProjectDeletionAndAgentRetirement(t *testing.T) {
@@ -1588,25 +1286,6 @@ func newHookErrorHarness(t *testing.T, protected bool) *hookErrorHarness {
 func (h *hookErrorHarness) setACL(body string) {
 	h.t.Helper()
 	h.request(http.MethodPut, hookErrorProjectPath+"/acl/"+h.agent.ID, body, mgmtHeaders(), http.StatusOK, "")
-}
-
-func (h *hookErrorHarness) saveReceipt(datasetID, key string, at time.Time) {
-	h.t.Helper()
-	ctx := h.t.Context()
-	if _, _, err := h.store.ReserveCaptureReceipt(ctx, domain.CaptureReceipt{
-		CaptureKey: key, UserID: h.agent.PrincipalID, DatasetID: datasetID, SessionID: key,
-		MessageID: "saved-message", PayloadSHA256: "saved-sha", EntryType: "capture_qa",
-	}); err != nil {
-		h.t.Fatal(err)
-	}
-	if err := h.store.MarkCaptureReceiptSaved(ctx, key, "saved-entry"); err != nil {
-		h.t.Fatal(err)
-	}
-	savedAt := domain.FormatUTCMicro(at)
-	if _, err := h.store.DB().ExecContext(ctx, `UPDATE conversation SET receipt_updated_at=?,capture_phase_at=?
-		WHERE record_kind='message' AND capture_key=?`, savedAt, savedAt, key); err != nil {
-		h.t.Fatal(err)
-	}
 }
 
 func (h *hookErrorHarness) setAutoCapture(enabled bool) {

@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -85,6 +84,10 @@ func readHostModelDefaults(host agents.DetectedHost, opts agents.DiscoveryOption
 	if err != nil || defaults.Model == "" {
 		return agentModelDefaultsView{}, false
 	}
+	return publicAgentDefaults(defaults, credentials)
+}
+
+func publicAgentDefaults(defaults agents.ModelDefaults, credentials []string) (agentModelDefaultsView, bool) {
 	return sanitizeAgentDefaults(agentModelDefaultsView{
 		Model:               defaults.Model,
 		Provider:            defaults.Provider,
@@ -153,8 +156,8 @@ func detectBridgeDefaultsForKind(opts agents.DiscoveryOptions, kind string, cred
 
 func (s *Server) startEphemeralProbeBridge(p domain.GenerationProfile) (*completion.Server, string, string, *atomic.Bool, error) {
 	var secret [32]byte
-	if _, randErr := rand.Read(secret[:]); randErr != nil {
-		return nil, "", "", nil, randErr
+	if _, err := rand.Read(secret[:]); err != nil {
+		return nil, "", "", nil, err
 	}
 	probeToken := hex.EncodeToString(secret[:])
 	candidate := AgentCompletionProfile(p, s.cfg.DiscoveryOptions, false)
@@ -168,8 +171,7 @@ func (s *Server) startEphemeralProbeBridge(p domain.GenerationProfile) (*complet
 		Gate:  completion.StaticProfileGate{Profile: candidate},
 		Executor: func(ctx context.Context, opts bridge.ExecOptions, req *bridge.ParsedRequest) (string, error) {
 			out, err := baseExecutor(ctx, opts, req)
-			var be *bridge.BridgeError
-			if errors.As(err, &be) && be != nil && strings.HasSuffix(be.Code, "_process_cleanup_unknown") {
+			if isCleanupUnknownError(err) {
 				cleanupUnknown.Store(true)
 			}
 			return out, err
@@ -185,13 +187,21 @@ func (s *Server) startEphemeralProbeBridge(p domain.GenerationProfile) (*complet
 	return probeSrv, probeToken, addr, &cleanupUnknown, nil
 }
 
+func stopProbeBridge(server *completion.Server) error {
+	if server == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), ephemeralBridgeStopTimeout)
+	defer cancel()
+	return server.Shutdown(ctx)
+}
+
 func isSubprocessGroupCleanupFailure(err error) bool {
 	if err == nil {
 		return false
 	}
 	msg := err.Error()
-	var be *bridge.BridgeError
-	return errors.As(err, &be) && strings.HasSuffix(be.Code, "_process_cleanup_unknown") ||
+	return isCleanupUnknownError(err) ||
 		strings.Contains(msg, "_process_cleanup_unknown") ||
 		strings.Contains(msg, "did not exit") || strings.Contains(msg, "signal Cognee subprocess group")
 }

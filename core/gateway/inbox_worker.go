@@ -215,15 +215,7 @@ func sessionExtractionRetryClass(err error) (code string, transient bool) {
 	if err == nil || errors.Is(err, errExtractionNotStarted) || errors.Is(err, context.Canceled) {
 		return "", false
 	}
-	var status int
-	var remote *engine.EngineError
-	var bridged *bridge.BridgeError
-	if errors.As(err, &remote) {
-		status = remote.StatusCode
-	} else if errors.As(err, &bridged) {
-		status = bridged.HTTPStatus()
-	}
-	structuredCode := extractionErrorCode(err)
+	structuredCode, status := extractionErrorDetails(err)
 	if code, transient := engine.ExtractionCompletionClass(structuredCode, status); code != "" || structuredCode != "" {
 		return code, transient
 	}
@@ -249,15 +241,24 @@ func errorCompletionPhase(err error) string {
 }
 
 func extractionErrorCode(err error) string {
+	code, _ := extractionErrorDetails(err)
+	return code
+}
+
+func extractionErrorDetails(err error) (code string, status int) {
 	var engineErr *engine.EngineError
-	if errors.As(err, &engineErr) && engineErr.Code != "" {
-		return engineErr.Code
+	hasEngineStatus := errors.As(err, &engineErr) && engineErr != nil
+	if hasEngineStatus {
+		code, status = engineErr.Code, engineErr.StatusCode
 	}
 	var bridgeErr *bridge.BridgeError
-	if errors.As(err, &bridgeErr) {
-		return bridgeErr.Code
+	if code == "" && errors.As(err, &bridgeErr) && bridgeErr != nil {
+		code = bridgeErr.Code
+		if !hasEngineStatus {
+			status = bridgeErr.HTTPStatus()
+		}
 	}
-	return ""
+	return code, status
 }
 
 func isCleanupUnknownError(err error) bool {
@@ -287,14 +288,6 @@ func extractionTransportUnconfirmed(err error) bool {
 		return true
 	}
 	return false
-}
-
-func targetCaptureExtraction(req *engine.ExtractRequest, kind engine.IngestKind, sessionID, docID string) {
-	if kind == engine.IngestKindDocument {
-		req.Mode, req.DocIDs = engine.ExtractModeDocuments, []string{docID}
-	} else {
-		req.Mode, req.SessionIDs = engine.ExtractModeSessions, []string{sessionID}
-	}
 }
 
 func (w *InboxWorker) reconcileUnknownExtractions(ctx context.Context, projectID string) ([]string, error) {
@@ -370,33 +363,27 @@ func (w *InboxWorker) retryKnownFailures(ctx context.Context, projectID string) 
 		return retried, err
 	}
 	defer w.Notify()
-	for _, id := range ids {
-		if _, err := w.store.RetryInboxItem(ctx, id); err != nil {
-			if errors.Is(err, domain.ErrConflict) || errors.Is(err, domain.ErrNotFound) {
-				continue
+	for _, batch := range []struct {
+		ids   []string
+		retry func(context.Context, string) error
+	}{
+		{ids, func(ctx context.Context, id string) error { _, err := w.store.RetryInboxItem(ctx, id); return err }},
+		{flushIDs, func(ctx context.Context, id string) error {
+			_, err := w.store.RetrySessionFlushJob(ctx, id)
+			return err
+		}},
+	} {
+		for _, id := range batch.ids {
+			err := batch.retry(ctx, id)
+			switch {
+			case err == nil:
+				retried = append(retried, id)
+			case !errors.Is(err, domain.ErrConflict) && !errors.Is(err, domain.ErrNotFound):
+				return retried, err
 			}
-			return retried, err
 		}
-		retried = append(retried, id)
-	}
-	for _, id := range flushIDs {
-		if _, err := w.store.RetrySessionFlushJob(ctx, id); err != nil {
-			if errors.Is(err, domain.ErrConflict) || errors.Is(err, domain.ErrNotFound) {
-				continue
-			}
-			return retried, err
-		}
-		retried = append(retried, id)
 	}
 	return retried, nil
-}
-
-func (w *InboxWorker) PruneSucceededPayloads(ctx context.Context, retention time.Duration) (int64, error) {
-	olderThan := ""
-	if retention > 0 {
-		olderThan = time.Now().UTC().Add(-retention).Format("2006-01-02T15:04:05.000000+00:00")
-	}
-	return w.store.PruneSucceededInboxPayloads(ctx, olderThan)
 }
 
 func (w *InboxWorker) Summary(ctx context.Context, projectID string) (InboxSummary, error) {
@@ -531,8 +518,8 @@ func (w *InboxWorker) ProcessOnce(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	req := engine.ExtractRequest{Scope: scope, AttemptID: attempt, OutputLanguage: w.cfg.OutputLanguage}
-	targetCaptureExtraction(&req, engine.IngestKind(item.Kind), item.SessionID, item.DocumentID)
 	if item.Kind == string(engine.IngestKindDocument) {
+		req.Mode, req.DocIDs = engine.ExtractModeDocuments, []string{item.DocumentID}
 		req.OnDocCommitTx = domain.BuildDocCommitHook(lease, map[string]domain.UnifiedDocCommit{
 			item.DocumentID: {ContentHash: item.ContentHash, Member: work[0].UnifiedMessageVersion},
 		})
@@ -625,7 +612,7 @@ func unifiedExtractionOutcome(ctx context.Context, result engine.ExtractResult, 
 		return "failed_permanent", code
 	case isPreDispatchCancellation(err):
 		return "queued", ""
-	case ctx.Err() != nil || extractionTransportUnconfirmed(err) || errors.Is(err, context.Canceled):
+	case ctx.Err() != nil || extractionTransportUnconfirmed(err):
 		return "unknown", "result_unconfirmed"
 	}
 	if validationCode := extractionValidationCode(result, err, code); validationCode != "" {
@@ -791,7 +778,6 @@ func (w *InboxWorker) deliver(ctx context.Context, item domain.UnifiedGatewayWor
 	if err := store.FinishGatewayDelivery(finish, item, result.EntryID, result.DocumentID, result.ContentHash); err != nil {
 		return true, err
 	}
-
 	return true, nil
 }
 

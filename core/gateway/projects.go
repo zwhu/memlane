@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"crypto/rand"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -155,27 +154,15 @@ func catalogCounts(ctx context.Context, db sqlRead, ds string, out *projectSumma
 func (s *Server) listProjects(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	defaults, err := s.store.GetRegistryDefaults(ctx)
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
-	projects, err := s.store.ListProjects(ctx)
-	if err != nil {
-		writeDomainError(w, err)
+	views, err := s.projectViews(ctx)
+	if writeDomainError(w, err) {
 		return
-	}
-	views := make([]projectView, 0, len(projects))
-	for _, p := range projects {
-		view, err := s.projectView(ctx, p)
-		if err != nil {
-			writeDomainError(w, err)
-			return
-		}
-		views = append(views, view)
 	}
 	agents, err := s.activeAgents(ctx)
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
 	var common *projectView
@@ -190,8 +177,7 @@ func (s *Server) listProjects(w http.ResponseWriter, r *http.Request) {
 	} else if errors.Is(err, domain.ErrNotFound) {
 		err = nil
 	}
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"projects": views, "agents": agents, "common": common,
@@ -209,8 +195,7 @@ func (s *Server) updateDefaults(w http.ResponseWriter, r *http.Request) {
 	}
 	s.registryMu.Lock()
 	defer s.registryMu.Unlock()
-	if err := s.checkRegistryRevision(r.Context(), in.ExpectedRevision); err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, s.checkRegistryRevision(r.Context(), in.ExpectedRevision)) {
 		return
 	}
 	// The Go gateway only supports explicit, per-agent grants.
@@ -235,8 +220,7 @@ func (s *Server) checkRegistryRevision(ctx context.Context, expected *int) error
 
 func (s *Server) respondProject(w http.ResponseWriter, r *http.Request, p domain.Project, status int) {
 	view, err := s.projectView(r.Context(), p)
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
 	writeJSON(w, status, view)
@@ -244,8 +228,7 @@ func (s *Server) respondProject(w http.ResponseWriter, r *http.Request, p domain
 
 func (s *Server) getProject(w http.ResponseWriter, r *http.Request) {
 	p, err := s.store.GetProject(r.Context(), r.PathValue("id"))
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
 	s.respondProject(w, r, p, 200)
@@ -307,11 +290,7 @@ func (s *Server) validProject(ctx context.Context, p domain.Project) error {
 	existingRows, err := readRows(ctx, s.store.Reader(), `SELECT dataset_id FROM projects WHERE id<>? AND status<>'unbound' AND kind='project'
 		UNION ALL SELECT code_dataset_id FROM projects WHERE id<>? AND status<>'unbound' AND kind='project' AND code_dataset_id<>''
 		UNION ALL SELECT dataset_id FROM projects WHERE kind='common' AND status='active'`,
-		[]any{p.ID, p.ID}, func(row rowScanner) (string, error) {
-			var ds string
-			err := row.Scan(&ds)
-			return ds, err
-		})
+		[]any{p.ID, p.ID}, scanString)
 	if err != nil {
 		return err
 	}
@@ -408,8 +387,7 @@ func writeProjectACLError(w http.ResponseWriter, err error) {
 
 func (s *Server) getCreatedProject(w http.ResponseWriter, r *http.Request, id string) {
 	p, err := s.store.GetProject(r.Context(), id)
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
 	s.respondProject(w, r, p, 201)
@@ -420,18 +398,15 @@ func (s *Server) changeProject(w http.ResponseWriter, r *http.Request, change fu
 	s.registryMu.Lock()
 	defer s.registryMu.Unlock()
 	p, err := s.store.GetProject(ctx, r.PathValue("id"))
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
 	wasAutoCapture := p.AutoCapture
 	change(&p)
-	if err := s.validProject(ctx, p); err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, s.validProject(ctx, p)) {
 		return
 	}
-	if err := s.store.UpsertProject(ctx, p); err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, s.store.UpsertProject(ctx, p)) {
 		return
 	}
 	if !wasAutoCapture && p.AutoCapture {
@@ -457,9 +432,6 @@ func (s *Server) updateProject(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		in = projectInput{Name: in.Name}
-	} else if in.CodeEnabled != nil && *in.CodeEnabled {
-		writeError(w, http.StatusNotImplemented, "unsupported_capability", "静态代码图谱已退役")
-		return
 	}
 	s.changeProject(w, r, in.apply)
 }
@@ -483,8 +455,7 @@ func (s *Server) toggleCapture(w http.ResponseWriter, r *http.Request) {
 	defer s.registryMu.Unlock()
 	p, err := s.store.SetProjectAutoCaptureWithMeta(r.Context(), r.PathValue("id"), *enabled,
 		sanitizeError(errors.New(in.Actor)), sanitizeError(errors.New(in.Reason)))
-	if err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, err) {
 		return
 	}
 	if *enabled {
@@ -514,8 +485,7 @@ func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
 	defer s.registryMu.Unlock()
 	if expectedDS != "" {
 		p, err := s.store.GetProject(r.Context(), id)
-		if err != nil {
-			writeDomainError(w, err)
+		if writeDomainError(w, err) {
 			return
 		}
 		if domain.CanonicalUUID(p.DatasetID) != domain.CanonicalUUID(expectedDS) {
@@ -523,8 +493,7 @@ func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := s.store.DeleteProject(r.Context(), id); err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, s.store.DeleteProject(r.Context(), id)) {
 		return
 	}
 	s.clearHookErrorsForProject(id)
@@ -569,16 +538,14 @@ func (s *Server) projectACL(w http.ResponseWriter, r *http.Request) {
 		if err == nil && common.ID != id {
 			err = domain.ErrNotFound
 		}
-		if err != nil {
-			writeDomainError(w, err)
+		if writeDomainError(w, err) {
 			return
 		}
 		targetKind = "common"
 	}
 	agentID := r.PathValue("agent_id")
 	if r.Method == http.MethodDelete {
-		if err := s.store.DeleteACLOverride(ctx, "project", id, agentID); err != nil {
-			writeDomainError(w, err)
+		if writeDomainError(w, s.store.DeleteACLOverride(ctx, "project", id, agentID)) {
 			return
 		}
 		s.reconcileHookErrorForProjectAgent(ctx, id, agentID)
@@ -588,13 +555,11 @@ func (s *Server) projectACL(w http.ResponseWriter, r *http.Request) {
 	if agentID != "" {
 		in.AgentID = agentID
 	}
-	if err := s.activeAgent(ctx, in.AgentID); err != nil {
-		writeDomainError(w, err)
+	if writeDomainError(w, s.activeAgent(ctx, in.AgentID)) {
 		return
 	}
 	if request.Fields != nil {
-		if err := s.checkRegistryRevision(ctx, request.ExpectedRevision); err != nil {
-			writeDomainError(w, err)
+		if writeDomainError(w, s.checkRegistryRevision(ctx, request.ExpectedRevision)) {
 			return
 		}
 		previous, err := s.store.GetACLOverride(ctx, targetKind, id, in.AgentID)
@@ -740,33 +705,11 @@ func (s *Server) managedDataset(ctx context.Context, ds string) error {
 	if ds == "" {
 		return domain.ErrForbidden
 	}
-
 	found, err := s.store.IsManagedProjectDataset(ctx, ds)
 	if err == nil && !found {
 		err = domain.ErrForbidden
 	}
 	return err
-
-}
-
-func snapshot(ctx context.Context, store *domain.Store, read func(*sql.Tx) error) error {
-	return snapshotDB(ctx, store.Reader(), read)
-}
-
-func snapshotDB(ctx context.Context, db *sql.DB, read func(*sql.Tx) error) error {
-	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if err := read(tx); err != nil {
-		return err
-	}
-	return tx.Commit()
-}
-
-func canonicalDatasetID(raw string) string {
-	return domain.CanonicalUUID(raw)
 }
 
 func (s *Server) listLinkableDatasets(w http.ResponseWriter, _ *http.Request) {

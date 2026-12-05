@@ -228,6 +228,18 @@ func enableToolEvidence(t *testing.T, store *domain.Store) {
 	must(t, store.UpsertRegistryDefaults(ctx, defaults))
 }
 
+func newTestGateway(t *testing.T, cfg Config) *Server {
+	t.Helper()
+	s, err := NewServer(cfg)
+	must(t, err)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		must(t, s.Shutdown(ctx))
+	})
+	return s
+}
+
 func testServer(t *testing.T, configure func(*Config)) (*Server, *domain.Store, *fakeEngine) {
 	t.Helper()
 	ctx := context.Background()
@@ -241,14 +253,7 @@ func testServer(t *testing.T, configure func(*Config)) (*Server, *domain.Store, 
 	if configure != nil {
 		configure(&cfg)
 	}
-	s, err := NewServer(cfg)
-	must(t, err)
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		must(t, s.Shutdown(ctx))
-	})
-	return s, store, fake
+	return newTestGateway(t, cfg), store, fake
 }
 
 func must(t *testing.T, err error) {
@@ -312,9 +317,20 @@ func countRows(t *testing.T, store *domain.Store, table string) int {
 	return n
 }
 
-func countRetiredFileReadRows(t *testing.T, store *domain.Store) int {
+func countTestQuery(t *testing.T, store *domain.Store, query string, args ...any) int {
 	t.Helper()
 	var count int
-	must(t, store.DB().QueryRowContext(t.Context(), `SELECT count(*) FROM conversation WHERE record_kind='file_read'`).Scan(&count))
+	must(t, store.Reader().QueryRowContext(t.Context(), query, args...).Scan(&count))
 	return count
+}
+
+func countTestOperations(t *testing.T, store *domain.Store, kind string) int {
+	t.Helper()
+	return countTestQuery(t, store, "SELECT COUNT(*) FROM ops_records WHERE kind=?", kind)
+}
+
+func countTestRecallHits(t *testing.T, store *domain.Store) int {
+	t.Helper()
+	return countTestQuery(t, store, `SELECT COALESCE(SUM(json_array_length(payload_json,'$.hits')),0)
+		FROM ops_records WHERE kind='recall_event'`)
 }

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -42,11 +41,7 @@ func setTestACL(t *testing.T, store *domain.Store, projectID, agentID string, ac
 
 func TestMCPReadArchiveByArchiveIDEntryIDDocumentIDAndSession(t *testing.T) {
 	ctx := context.Background()
-	store, err := domain.OpenStore(filepath.Join(t.TempDir(), "mcp-archive.sqlite3"))
-	if err != nil {
-		t.Fatalf("OpenStore: %v", err)
-	}
-	defer store.Close()
+	store := openTestStore(t)
 
 	ds := "11111111-2222-3333-4444-555555555555"
 	if err := store.UpsertProject(ctx, domain.Project{
@@ -357,11 +352,7 @@ func TestMCPReadArchiveByArchiveIDEntryIDDocumentIDAndSession(t *testing.T) {
 
 func TestMCPReadArchiveACLProtectedCrossProjectAndAntiProbing(t *testing.T) {
 	ctx := context.Background()
-	store, err := domain.OpenStore(filepath.Join(t.TempDir(), "mcp-acl.sqlite3"))
-	if err != nil {
-		t.Fatalf("OpenStore: %v", err)
-	}
-	defer store.Close()
+	store := openTestStore(t)
 
 	dsAuth := "11111111-1111-1111-1111-111111111111"
 	dsDenied := "22222222-2222-2222-2222-222222222222"
@@ -441,11 +432,7 @@ func TestMCPReadArchiveACLProtectedCrossProjectAndAntiProbing(t *testing.T) {
 
 func TestRetireFileReadsPreservesArchiveReadbackAndACL(t *testing.T) {
 	ctx := context.Background()
-	store, err := domain.OpenStore(filepath.Join(t.TempDir(), "mcp-filereads.sqlite3"))
-	if err != nil {
-		t.Fatalf("OpenStore: %v", err)
-	}
-	defer store.Close()
+	store := openTestStore(t)
 
 	ds := "44444444-4444-4444-4444-444444444444"
 	if err := store.UpsertProject(ctx, domain.Project{
@@ -460,7 +447,7 @@ func TestRetireFileReadsPreservesArchiveReadbackAndACL(t *testing.T) {
 	setTestACL(t, store, "proj-1", agentRead.ID, domain.AccessRead)
 	setTestACL(t, store, "proj-1", agentNone.ID, domain.AccessNone)
 
-	_, err = store.ReserveAndEnqueueCapture(ctx, domain.EnqueueCaptureInput{
+	_, err := store.ReserveAndEnqueueCapture(ctx, domain.EnqueueCaptureInput{
 		Receipt: domain.CaptureReceipt{
 			CaptureKey: "k-fr", UserID: agentRead.PrincipalID, DatasetID: ds, SessionID: "sess-1",
 			MessageID: "m-fr", PayloadSHA256: "sha-fr", EntryType: "capture_trace", Status: "pending",
@@ -496,11 +483,7 @@ func TestRetireFileReadsPreservesArchiveReadbackAndACL(t *testing.T) {
 
 func TestMCPReadArchiveEnvelopeDecodingAndMethodReturnValue(t *testing.T) {
 	ctx := context.Background()
-	store, err := domain.OpenStore(filepath.Join(t.TempDir(), "mcp-envelope.sqlite3"))
-	if err != nil {
-		t.Fatalf("OpenStore: %v", err)
-	}
-	defer store.Close()
+	store := openTestStore(t)
 
 	ds := "55555555-5555-5555-5555-555555555555"
 	requireOK(t, store.UpsertProject(ctx, domain.Project{ID: "proj-env", Name: "Env", DatasetID: ds, Aliases: []string{"/tmp/env"}}))
@@ -582,9 +565,7 @@ func TestMCPReadArchiveEnvelopeDecodingAndMethodReturnValue(t *testing.T) {
 
 func TestMCPReadArchiveContextTurnsSkipsFilteredTraces(t *testing.T) {
 	ctx := context.Background()
-	store, err := domain.OpenStore(filepath.Join(t.TempDir(), "mcp-turns.sqlite3"))
-	requireOK(t, err)
-	defer store.Close()
+	store := openTestStore(t)
 
 	ds := "66666666-6666-6666-6666-666666666666"
 	requireOK(t, store.UpsertProject(ctx, domain.Project{ID: "proj-t", Name: "Turns", DatasetID: ds, Aliases: []string{"/tmp/t"}}))
@@ -643,11 +624,7 @@ func TestMCPReadArchiveContextTurnsSkipsFilteredTraces(t *testing.T) {
 
 func TestRememberArchiveReadUsesStoredRecordsThroughDeletion(t *testing.T) {
 	ctx := t.Context()
-	store, err := domain.OpenStore(filepath.Join(t.TempDir(), "archive.sqlite3"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
+	store := openTestStore(t)
 	agent := domain.Agent{ID: "a", Name: "Agent", Kind: "codex", PrincipalID: "u"}
 	for _, err := range []error{
 		store.UpsertProject(ctx, domain.Project{ID: "p", DatasetID: "ds", Name: "P"}),

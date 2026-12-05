@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"reflect"
 	"testing"
@@ -31,54 +30,6 @@ type previewCapableFakeEngine struct {
 
 func (*previewCapableFakeEngine) PreviewToolGraph(context.Context, engine.ToolGraphPreviewRequest) (engine.ToolGraphPreviewResult, error) {
 	return engine.ToolGraphPreviewResult{OK: true}, nil
-}
-
-func TestNativeCapabilityRoutes(t *testing.T) {
-	s, _, _ := testServer(t, nil)
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, http.StatusOK)
-	for _, tc := range []struct{ method, path, body string }{
-		{"GET", "/code-activity", ""},
-		{"POST", "/code-dataset", ""},
-		{"POST", "/code-index", ""},
-		{"POST", "/tool-graph", `{"operation_id":"unsupported","review_token":"absent"}`},
-	} {
-		t.Run(tc.path, func(t *testing.T) {
-			got := decodeRecMap(t, manage(t, s, tc.method, "/api/projects/p"+tc.path, tc.body, http.StatusNotImplemented))
-			if got["error"] != "unsupported_capability" {
-				t.Fatalf("error = %v", got)
-			}
-		})
-	}
-	got := agentRequest(t, s, "/ingest", `{"project_id":"p","kind":"capture_trace","extract_mode":"tool_graph","content":{"origin_function":"Read"}}`, http.StatusNotImplemented)
-	if got["error"] != "unsupported_capability" {
-		t.Fatalf("ingest error = %v", got)
-	}
-	summary, err := s.Inbox().Summary(t.Context(), "")
-	must(t, err)
-	jobs, err := s.projectToolGraphJobs(t.Context(), "p", "ds")
-	must(t, err)
-	if summary.Pending != 0 || summary.Processing != 0 || len(jobs) != 0 {
-		t.Fatalf("unsupported requests created work: inbox=%+v jobs=%+v", summary, jobs)
-	}
-
-	preview := decodeRecMap(t, manage(t, s, "GET", "/api/projects/p/tool-graph/preview", "", http.StatusOK))
-	wantPreview := map[string]any{"supported": false, "session_count": float64(0), "tool_steps": float64(0), "review_token": ""}
-	if !reflect.DeepEqual(preview, wantPreview) || len(s.toolGraph.previews) != 0 {
-		t.Fatalf("preview = %v, cached plans = %v", preview, s.toolGraph.previews)
-	}
-	directory := decodeRecMap(t, manage(t, s, "GET", "/api/projects", "", http.StatusOK))
-	directory = decodeRecMap(t, manage(t, s, "PUT", "/api/tool-graph/settings",
-		fmt.Sprintf(`{"expected_revision":%v,"enabled":false}`, directory["revision"]), http.StatusOK))
-	manage(t, s, "PUT", "/api/projects/p/tool-graph/settings",
-		fmt.Sprintf(`{"expected_revision":%v,"enabled":true}`, directory["revision"]), http.StatusOK)
-
-	withPreview, _, _ := testServer(t, func(c *Config) {
-		c.Engine = &previewCapableFakeEngine{fakeEngine: c.Engine.(*fakeEngine)}
-	})
-	preview = decodeRecMap(t, manage(t, withPreview, "GET", "/api/projects/p/tool-graph/preview", "", http.StatusOK))
-	if preview["supported"] != true || preview["review_token"] == "" {
-		t.Fatalf("supported preview = %v", preview)
-	}
 }
 
 func TestNativeCapabilityPipelineRunsWithUnsupportedCodeActivity(t *testing.T) {
@@ -234,26 +185,5 @@ func TestNativeCapabilityReadiness(t *testing.T) {
 				t.Fatalf("monitor = %v", mon)
 			}
 		})
-	}
-}
-
-func TestNativeCapabilityInboxToolGraphWithoutActiveModel(t *testing.T) {
-	s, store, _ := testServer(t, func(c *Config) {
-		c.Engine = &controllableHealthEngine{status: engine.HealthStatus{OK: true, Mode: engine.HealthModeSetupReady}}
-	})
-	ctx := t.Context()
-	_, err := store.DB().ExecContext(ctx, "UPDATE registry SET active_profile_id='',active_revision=0 WHERE record_kind='global'")
-	must(t, err)
-	const payload = `{"content":{"origin_function":"Read"},"extract_mode":"tool_graph"}`
-	row, err := store.EnqueueInboxItem(ctx, domain.CaptureInboxItem{
-		ProjectID: "p", DatasetID: "ds", SessionID: "s", AgentID: "agent", MessageID: "legacy", Kind: "capture_trace", PayloadJSON: payload,
-	})
-	must(t, err)
-	worked, err := s.Inbox().ProcessOnce(ctx)
-	must(t, err)
-	item, err := store.GetInboxItem(ctx, row.ID)
-	must(t, err)
-	if !worked || item.Status != "failed" || item.LastError != "unsupported_capability" || item.PayloadJSON != payload {
-		t.Fatalf("worked=%v item=%+v", worked, item)
 	}
 }

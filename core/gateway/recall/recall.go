@@ -180,8 +180,7 @@ func ResolveScopes(ctx context.Context, in ResolveInput) (ResolveOutput, error) 
 	}
 
 	includeCommon := false
-	commonEligible := true
-	if commonDatasetID != "" && (commonRequested || commonEligible) {
+	if commonDatasetID != "" {
 		acl, err := in.Store.EvaluateCommonACL(ctx, in.Agent.ID)
 		if err != nil && !errors.Is(err, domain.ErrNotFound) {
 			return ResolveOutput{}, err
@@ -190,7 +189,7 @@ func ResolveScopes(ctx context.Context, in ResolveInput) (ResolveOutput, error) 
 		if commonRequested && !commonAllowed {
 			return ResolveOutput{}, domain.ErrForbidden
 		}
-		if commonEligible && commonAllowed && !seen[commonDatasetID] {
+		if commonAllowed && !seen[commonDatasetID] {
 			seen[commonDatasetID] = true
 			scopes = append(scopes, AuthorizedScope{
 				Scope: engine.Scope{DatasetID: commonDatasetID, UserID: userID},
@@ -322,14 +321,14 @@ func Execute(ctx context.Context, opts SearchOptions) (SearchOutput, error) {
 
 	if len(expanded) == 0 {
 		outcomes := searchQueries(ctx, opts, []string{opts.Query}, limit)
-		return mergeSingleQuery(opts, outcomes[0], limit)
+		return mergeQueryOutcomes(opts, outcomes, limit)
 	}
 	primary := strings.TrimSpace(opts.Query)
 	if primary == "" {
 		primary = opts.Query
 	}
 	queries := append([]string{primary}, expanded...)
-	return mergeExpandedQueries(opts, queries, searchQueries(ctx, opts, queries, limit), limit)
+	return mergeQueryOutcomes(opts, searchQueries(ctx, opts, queries, limit), limit)
 }
 
 func searchQueries(ctx context.Context, opts SearchOptions, queries []string, limit int) [][]scopeOutcome {
@@ -401,182 +400,99 @@ func searchQueries(ctx context.Context, opts SearchOptions, queries []string, li
 	return outcomes
 }
 
-func mergeSingleQuery(opts SearchOptions, outcomes []scopeOutcome, limit int) (SearchOutput, error) {
-	var (
-		primaryTotal   int
-		primaryFailed  int
-		commonFailed   int
-		firstPrimaryEr error
-		firstCommonEr  error
-		scopeErrors    []ScopeError
-		authorizedSet  = make(map[string]bool, len(opts.Scopes))
-		primaryHits    []engine.SearchHit
-		commonHits     []engine.SearchHit
-		seenPrimary    = make(map[[2]string]bool)
-		seenCommon     = make(map[[2]string]bool)
-		graphParts     []scopedGraphPart
-	)
-
-	for _, sc := range opts.Scopes {
-		authorizedSet[sc.DatasetID] = true
-	}
-
-	for _, out := range outcomes {
-		isPrimary := out.scope.Kind != ScopeKindCommon
-		if isPrimary {
-			primaryTotal++
-		}
-		if out.err != nil {
-			if errors.Is(out.err, engine.ErrDatasetNotProvisioned) {
-				// New project dataset has not been provisioned yet: treat as healthy 0-hit result.
-				continue
-			}
-			if isPrimary {
-				primaryFailed++
-				if firstPrimaryEr == nil {
-					firstPrimaryEr = out.err
-				}
-			} else {
-				commonFailed++
-				if firstCommonEr == nil {
-					firstCommonEr = out.err
-				}
-			}
-			scopeErrors = append(scopeErrors, classifyScopeError(out.scope, out.err))
-			continue
-		}
-
-		hits := out.res.Hits
-		if opts.HitFilter != nil {
-			hits = opts.HitFilter(hits)
-		}
-		for _, hit := range hits {
-			if hit.DatasetID != out.scope.DatasetID || !authorizedSet[hit.DatasetID] || strings.TrimSpace(hit.DocumentID) == "" {
-				continue
-			}
-			key := [2]string{hit.DatasetID, hit.DocumentID}
-			if isPrimary {
-				if !seenPrimary[key] {
-					seenPrimary[key] = true
-					primaryHits = append(primaryHits, hit)
-				}
-			} else {
-				if !seenCommon[key] {
-					seenCommon[key] = true
-					commonHits = append(commonHits, hit)
-				}
-			}
-		}
-		if out.res.GraphContext != nil {
-			graphParts = append(graphParts, scopedGraphPart{datasetID: out.scope.DatasetID, gc: out.res.GraphContext})
-		}
-	}
-
-	// Fail closed when all requested primary scopes failed (never silently degrade to common-only),
-	// or when only common was requested and it failed.
-	if primaryTotal > 0 && primaryFailed == primaryTotal {
-		return SearchOutput{}, firstPrimaryEr
-	}
-	if primaryTotal == 0 && commonFailed > 0 {
-		return SearchOutput{}, firstCommonEr
-	}
-
-	slices.SortStableFunc(primaryHits, compareSearchHits)
-	slices.SortStableFunc(commonHits, compareSearchHits)
-
-	mergedHits := mergeHitsWithQuota(primaryHits, commonHits, limit)
-	mergedGC, degraded := mergeGraphContexts(graphParts, authorizedSet, false)
-
-	return SearchOutput{
-		Hits:             mergedHits,
-		GraphContext:     mergedGC,
-		DegradedToChunks: degraded,
-		Partial:          len(scopeErrors) > 0,
-		ScopeErrors:      scopeErrors,
-	}, nil
+type scopeFailures struct {
+	total, failed int
+	first         error
 }
 
-func mergeExpandedQueries(opts SearchOptions, queries []string, outcomes [][]scopeOutcome, limit int) (SearchOutput, error) {
-	var (
-		primaryTotal, primaryFailed, commonTotal, commonFailed int
-		firstPrimaryEr, firstCommonEr                          error
-		output                                                 SearchOutput
-		graphParts                                             []scopedGraphPart
-	)
+func mergeQueryOutcomes(opts SearchOptions, outcomes [][]scopeOutcome, limit int) (SearchOutput, error) {
+	expanded := len(outcomes) > 1
 	authorized := make(map[string]bool, len(opts.Scopes))
 	for _, scope := range opts.Scopes {
 		authorized[scope.DatasetID] = true
 	}
+
+	var output SearchOutput
+	var graphParts []scopedGraphPart
+	var primary, common scopeFailures
+	var primaryHits, commonHits []engine.SearchHit
+	fusedPrimary, fusedCommon := make(map[[2]string]fusedHit), make(map[[2]string]fusedHit)
 	seenErrors := make(map[[3]string]bool)
-	primary := make(map[[2]string]fusedHit)
-	common := make(map[[2]string]fusedHit)
-	for qIdx, row := range outcomes {
-		var primaryHits, commonHits []engine.SearchHit
+	for queryIndex, row := range outcomes {
+		primaryHits, commonHits = primaryHits[:0], commonHits[:0]
 		for _, out := range row {
-			isPrimary := out.scope.Kind != ScopeKindCommon
-			if isPrimary {
-				primaryTotal++
-			} else {
-				commonTotal++
+			failures, hits := &primary, &primaryHits
+			if out.scope.Kind == ScopeKindCommon {
+				failures, hits = &common, &commonHits
 			}
+			failures.total++
 			if errors.Is(out.err, engine.ErrDatasetNotProvisioned) {
 				continue
 			}
 			if out.err != nil {
-				if isPrimary {
-					primaryFailed++
-					if firstPrimaryEr == nil {
-						firstPrimaryEr = out.err
-					}
-				} else {
-					commonFailed++
-					if firstCommonEr == nil {
-						firstCommonEr = out.err
-					}
+				failures.failed++
+				if failures.first == nil {
+					failures.first = out.err
 				}
 				scopeErr := classifyScopeError(out.scope, out.err)
 				key := [3]string{scopeErr.DatasetID, string(scopeErr.ScopeKind), scopeErr.Code}
-				if !seenErrors[key] {
+				if !expanded || !seenErrors[key] {
 					seenErrors[key] = true
 					output.ScopeErrors = append(output.ScopeErrors, scopeErr)
 				}
 				continue
 			}
-			hits := out.res.Hits
+			resultHits := out.res.Hits
 			if opts.HitFilter != nil {
-				hits = opts.HitFilter(hits)
+				resultHits = opts.HitFilter(resultHits)
 			}
-			for _, hit := range hits {
-				if hit.DatasetID != out.scope.DatasetID || !authorized[hit.DatasetID] || strings.TrimSpace(hit.DocumentID) == "" {
-					continue
-				}
-				if isPrimary {
-					primaryHits = append(primaryHits, hit)
-				} else {
-					commonHits = append(commonHits, hit)
+			for _, hit := range resultHits {
+				if hit.DatasetID == out.scope.DatasetID && authorized[hit.DatasetID] && strings.TrimSpace(hit.DocumentID) != "" {
+					*hits = append(*hits, hit)
 				}
 			}
 			if out.res.GraphContext != nil {
 				graphParts = append(graphParts, scopedGraphPart{datasetID: out.scope.DatasetID, gc: out.res.GraphContext})
 			}
 		}
-		weight := 1.0
-		if qIdx > 0 {
-			weight = 0.6
+		if expanded {
+			weight := 1.0
+			if queryIndex > 0 {
+				weight = 0.6
+			}
+			accumulateRRF(fusedPrimary, primaryHits, weight)
+			accumulateRRF(fusedCommon, commonHits, weight)
 		}
-		accumulateRRF(primary, primaryHits, weight)
-		accumulateRRF(common, commonHits, weight)
 	}
-	if primaryTotal > 0 && primaryFailed == primaryTotal {
-		return SearchOutput{}, firstPrimaryEr
+	// A failed primary search must not silently degrade to common-only results.
+	if primary.first != nil && primary.failed == primary.total {
+		return SearchOutput{}, primary.first
 	}
-	if primaryTotal == 0 && commonTotal > 0 && commonFailed == commonTotal {
-		return SearchOutput{}, firstCommonEr
+	if primary.total == 0 && common.first != nil && (!expanded || common.failed == common.total) {
+		return SearchOutput{}, common.first
 	}
-	output.Hits = mergeHitsWithQuota(rankedFusedHits(primary), rankedFusedHits(common), limit)
-	output.GraphContext, output.DegradedToChunks = mergeGraphContexts(graphParts, authorized, true)
+
+	if expanded {
+		primaryHits, commonHits = rankedFusedHits(fusedPrimary), rankedFusedHits(fusedCommon)
+	} else {
+		primaryHits, commonHits = sortUniqueHits(primaryHits), sortUniqueHits(commonHits)
+	}
+	output.Hits = mergeHitsWithQuota(primaryHits, commonHits, limit)
+	output.GraphContext, output.DegradedToChunks = mergeGraphContexts(graphParts, authorized, expanded)
 	output.Partial = len(output.ScopeErrors) > 0
 	return output, nil
+}
+
+func sortUniqueHits(hits []engine.SearchHit) []engine.SearchHit {
+	seen := make(map[[2]string]bool, len(hits))
+	unique := slices.DeleteFunc(hits, func(hit engine.SearchHit) bool {
+		key := [2]string{hit.DatasetID, hit.DocumentID}
+		duplicate := seen[key]
+		seen[key] = true
+		return duplicate
+	})
+	slices.SortStableFunc(unique, compareSearchHits)
+	return unique
 }
 
 const rrfRankConstant = 60.0

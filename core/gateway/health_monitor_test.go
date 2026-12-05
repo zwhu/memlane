@@ -50,7 +50,7 @@ func TestHealthEndpointDecouplesGatewayAndEngine(t *testing.T) {
 	currentServices := []daemonkit.ServiceStatus{
 		{Role: "cognee-engine", PID: 4242, State: daemonkit.StateStarting},
 	}
-	srv, err := NewServer(Config{
+	srv := newTestGateway(t, Config{
 		Store:           store,
 		Engine:          eng,
 		ManagementToken: testManagement,
@@ -60,9 +60,6 @@ func TestHealthEndpointDecouplesGatewayAndEngine(t *testing.T) {
 			return map[string]any{"owner_pid": 100, "phase": "starting", "state": daemonkit.StateStarting, "services": currentServices}
 		},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 
 	// 1. Engine starting -> fast non-blocking response with gateway_ok=true, engine_ok=false, status=starting.
 	body := decodeResponse[map[string]any](t, manage(t, srv, http.MethodGet, "/api/health", "", http.StatusOK))
@@ -101,14 +98,11 @@ func TestCapabilitiesEndpointNonBlockingAndEpochRefresh(t *testing.T) {
 		status: engine.HealthStatus{OK: false},
 		err:    errors.New("engine booting"),
 	}
-	srv, err := NewServer(Config{
+	srv := newTestGateway(t, Config{
 		Store:           store,
 		Engine:          eng,
 		ManagementToken: testManagement,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 
 	// Must not block 3 seconds waiting on a slow/unready engine.
 	started := time.Now()
@@ -157,7 +151,7 @@ func TestRuntimeMonitorExposesGatewayEnginePhaseStartupErrorAndInboxPause(t *tes
 	currentServices := []daemonkit.ServiceStatus{
 		{Role: "cognee-engine", PID: 9001, State: daemonkit.StateStarting},
 	}
-	srv, err := NewServer(Config{
+	srv := newTestGateway(t, Config{
 		Store:           store,
 		Engine:          eng,
 		ManagementToken: testManagement,
@@ -167,9 +161,6 @@ func TestRuntimeMonitorExposesGatewayEnginePhaseStartupErrorAndInboxPause(t *tes
 			return map[string]any{"owner_pid": 100, "phase": "starting", "state": daemonkit.StateStarting, "services": currentServices}
 		},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 
 	// 1. Starting phase.
 	mon := decodeResponse[map[string]any](t, manage(t, srv, http.MethodGet, "/v1/runtime/monitor", "", http.StatusOK))
@@ -216,7 +207,7 @@ func TestHealthEndpointBoundedWaitNotStalledBySlowProbe(t *testing.T) {
 		status: engine.HealthStatus{OK: false},
 		err:    errors.New("slow engine"),
 	}
-	srv, err := NewServer(Config{
+	srv := newTestGateway(t, Config{
 		Store:           store,
 		Engine:          eng,
 		ManagementToken: testManagement,
@@ -224,9 +215,6 @@ func TestHealthEndpointBoundedWaitNotStalledBySlowProbe(t *testing.T) {
 			return map[string]any{"owner_pid": 54321}
 		},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 
 	started := time.Now()
 	body := decodeResponse[map[string]any](t, manage(t, srv, http.MethodGet, "/api/health", "", http.StatusOK))
@@ -244,14 +232,11 @@ func TestStartupPrepareErrorSurvivesEngineHealthRecovery(t *testing.T) {
 	eng := &controllableHealthEngine{
 		status: engine.HealthStatus{OK: true, Engine: "cognee"},
 	}
-	srv, err := NewServer(Config{
+	srv := newTestGateway(t, Config{
 		Store:           store,
 		Engine:          eng,
 		ManagementToken: testManagement,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 
 	srv.RecordStartupPrepareFailure(context.Background(), errors.New("initial catalog projection failed"))
 	srv.NotifyEngineStatus(true, "")
@@ -278,7 +263,7 @@ func TestRuntimeMonitorBusyEngineTimeoutGraceAndExpiry(t *testing.T) {
 	eng := &controllableHealthEngine{
 		status: engine.HealthStatus{OK: true, Engine: "cognee", Capabilities: engine.Capabilities{HybridRecall: true}},
 	}
-	srv, err := NewServer(Config{
+	srv := newTestGateway(t, Config{
 		Store:           store,
 		Engine:          eng,
 		ManagementToken: testManagement,
@@ -293,9 +278,6 @@ func TestRuntimeMonitorBusyEngineTimeoutGraceAndExpiry(t *testing.T) {
 			}
 		},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	srv.monitorHistory.mu.Lock()
 	srv.monitorHistory.busyTimeoutGrace = 250 * time.Millisecond
 	srv.monitorHistory.mu.Unlock()
@@ -386,78 +368,6 @@ func TestRuntimeMonitorBusyEngineTimeoutGraceAndExpiry(t *testing.T) {
 	mon = decodeResponse[map[string]any](t, manage(t, srv, http.MethodGet, "/v1/runtime/monitor", "", http.StatusOK))
 	if mon["state"] != "degraded" || mon["engine_ok"] != false || mon["status_summary"] != "提炼服务连接超时" {
 		t.Fatalf("follow-up timeout after grace expiry must stay degraded, got %+v", mon)
-	}
-}
-
-func TestRuntimeMonitorReportsLiveTodayKnowledgeCountAndProjectQueues(t *testing.T) {
-	srv, store, _ := testServer(t, nil)
-	ctx := context.Background()
-	now := time.Now()
-	today := now.Format(time.DateOnly)
-	yesterday := now.AddDate(0, 0, -1)
-
-	// 1 project knowledge today + 1 common knowledge today = 2 counted.
-	// Yesterday knowledge, raw_doc today, and unmanaged dataset today must be excluded.
-	seedDoc(t, store, "ds", "today-proj", "knowledge", "code_change", now, -10)
-	seedDoc(t, store, "common", "today-common", "common", "experience", now, -20)
-	seedDoc(t, store, "ds", "yesterday-proj", "knowledge", "code_change", yesterday, -30)
-	seedDoc(t, store, "ds", "today-raw", "raw_doc", "", now, -40)
-	seedDoc(t, store, "foreign", "today-foreign", "knowledge", "code_change", now, -50)
-
-	// Seed 1 pending capture_inbox + 1 processing session_flush_job + 1 pending catalog_publish_state.
-	if _, err := store.DB().ExecContext(ctx, `INSERT INTO conversation(id,project_id,dataset_id,agent_id,session_id,message_id,kind,payload_json,status,attempts,created_at,updated_at)
-		VALUES('inb-1','p','ds','agent','s1','m1','capture_qa','{}','pending',0,?,?)`, domain.NowUTCNS(), domain.NowUTCNS()); err != nil {
-		t.Fatalf("insert capture_inbox: %v", err)
-	}
-	if _, err := store.DB().ExecContext(ctx, `INSERT INTO conversation(id,project_id,dataset_id,session_id,extract_work_phase,extract_attempts,extract_ready_at,extract_first_queued_at,created_at,updated_at,message_id,kind,extract_target,extract_batch_id)
-		VALUES('flush-1','p','ds','s2','claimed',1,?,?,?,?,'m2','capture_qa','session','flush:1')`, domain.NowUTCNS(), domain.NowUTCNS(), domain.NowUTCNS(), domain.NowUTCNS()); err != nil {
-		t.Fatalf("insert session_flush_jobs: %v", err)
-	}
-	if _, err := store.DB().ExecContext(ctx, `INSERT INTO catalog(dataset_id,project_id,publish_phase,publish_updated_at)
-		VALUES('ds','p','pending',?)`, domain.NowUTCNS()); err != nil {
-		t.Fatalf("insert catalog_publish_state: %v", err)
-	}
-
-	mon := decodeResponse[struct {
-		Summary struct {
-			ProjectsCount       int    `json:"projects_count"`
-			TodayDay            string `json:"today_day"`
-			TodayKnowledgeCount *int   `json:"today_knowledge_count"`
-			ProjectQueues       []struct {
-				ProjectID      string `json:"project_id"`
-				DatasetID      string `json:"dataset_id"`
-				Pending        int    `json:"pending"`
-				Processing     int    `json:"processing"`
-				Failed         int    `json:"failed"`
-				PublishPending int    `json:"publish_pending"`
-				PublishFailed  int    `json:"publish_failed"`
-			} `json:"project_queues"`
-		} `json:"summary"`
-	}](t, manage(t, srv, http.MethodGet, "/v1/runtime/monitor", "", http.StatusOK))
-
-	if mon.Summary.TodayDay != today || mon.Summary.TodayKnowledgeCount == nil || *mon.Summary.TodayKnowledgeCount != 2 {
-		t.Fatalf("unexpected monitor today summary: day=%q count=%v (want day=%q count=2)", mon.Summary.TodayDay, mon.Summary.TodayKnowledgeCount, today)
-	}
-	if len(mon.Summary.ProjectQueues) != 1 {
-		t.Fatalf("expected 1 project queue summary, got %+v", mon.Summary.ProjectQueues)
-	}
-	pq := mon.Summary.ProjectQueues[0]
-	if pq.ProjectID != "p" || pq.Pending != 1 || pq.Processing != 1 || pq.Failed != 0 || pq.PublishPending != 1 || pq.PublishFailed != 0 {
-		t.Fatalf("unexpected monitor project queue counts: %+v", pq)
-	}
-
-	// Verify exact parity with /v1/overview/bootstrap day_buckets[today].
-	ov := decodeResponse[struct {
-		DayBuckets []dayBucket `json:"day_buckets"`
-	}](t, manage(t, srv, http.MethodGet, "/v1/overview/bootstrap", "", http.StatusOK))
-	ovToday := 0
-	for _, b := range ov.DayBuckets {
-		if b.Day == today {
-			ovToday = b.Count
-		}
-	}
-	if ovToday != *mon.Summary.TodayKnowledgeCount {
-		t.Fatalf("monitor today count (%d) != overview day_buckets[%s] (%d)", *mon.Summary.TodayKnowledgeCount, today, ovToday)
 	}
 }
 

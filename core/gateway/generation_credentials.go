@@ -13,9 +13,7 @@ import (
 )
 
 func (s *Server) credentialDir() string {
-
 	return filepath.Join(filepath.Dir(s.store.Path()), "generation-credentials")
-
 }
 
 func (s *Server) generationCredential(p domain.GenerationProfile) (string, error) {
@@ -26,14 +24,21 @@ func (s *Server) generationCredential(p domain.GenerationProfile) (string, error
 		return "", domain.ErrInvalidArgument
 	}
 	dir := s.credentialDir()
-	info, err := os.Lstat(dir)
-	if err != nil {
+	if err := checkCredentialDir(dir); err != nil {
 		return "", err
 	}
-	if !info.IsDir() || info.Mode().Perm()&0o077 != 0 {
-		return "", domain.ErrForbidden
+	return s.secrets.Read(filepath.Join(dir, p.CredentialRef+"-"+p.CredentialVersion))
+}
+
+func checkCredentialDir(dir string) error {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return err
 	}
-	return s.secrets.read(filepath.Join(dir, p.CredentialRef+"-"+p.CredentialVersion))
+	if !info.IsDir() || info.Mode().Perm()&0o077 != 0 {
+		return domain.ErrForbidden
+	}
+	return nil
 }
 
 func (s *Server) saveCredential(p domain.GenerationProfile, key string) (err error) {
@@ -41,12 +46,8 @@ func (s *Server) saveCredential(p domain.GenerationProfile, key string) (err err
 	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
 		return err
 	}
-	info, err := os.Lstat(dir)
-	if err != nil {
+	if err := checkCredentialDir(dir); err != nil {
 		return err
-	}
-	if !info.IsDir() || info.Mode().Perm()&0o077 != 0 {
-		return domain.ErrForbidden
 	}
 	f, err := os.CreateTemp(dir, ".credential-*")
 	if err != nil {
@@ -94,7 +95,7 @@ func (s *Server) modelConnection(p domain.GenerationProfile) (provider, endpoint
 		if parseErr != nil || u.Scheme != "http" || u.Hostname() != "127.0.0.1" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 			return "", "", "", domain.ErrInvalidArgument
 		}
-		key, err = s.secrets.read(s.cfg.BridgeTokenFile)
+		key, err = s.secrets.Read(s.cfg.BridgeTokenFile)
 	} else {
 		key, err = s.generationCredential(p)
 	}

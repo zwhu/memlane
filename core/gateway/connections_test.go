@@ -147,7 +147,7 @@ func TestDesktopConnectionLifecycle(t *testing.T) {
 					t.Fatalf("Codex MCP config missing: %s", raw)
 				}
 				must(t, os.Rename(profile, profile+"-removed"))
-				withoutHost := Server{cfg: s.cfg}
+				withoutHost := Server{cfg: s.cfg, store: s.store}
 				withoutHost.cfg.DiscoveryOptions.Kinds = []string{agents.HostPi}
 				plan, err := withoutHost.planConnection(t.Context(), kind, 8)
 				must(t, err)
@@ -454,7 +454,7 @@ func TestDesktopBatchReconcileAndRestart(t *testing.T) {
 }
 
 func TestConnectionOperationByteLimit(t *testing.T) {
-	s := Server{cfg: Config{Store: openTestStore(t)}}
+	s := Server{store: openTestStore(t)}
 	for i := range 3 {
 		op := storedConnectionOperation{connectionOperation: connectionOperation{
 			OperationID: fmt.Sprint(i), Recorded: true, Status: "complete", Result: strings.Repeat("x", 100<<10),
