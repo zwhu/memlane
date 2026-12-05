@@ -1,6 +1,7 @@
 package setupcli
 
 import (
+	"cmp"
 	"errors"
 	"path/filepath"
 	"slices"
@@ -9,20 +10,13 @@ import (
 	"github.com/zwhu/memlane/internal/bootstrap"
 	"github.com/zwhu/memlane/internal/controlplane"
 	"github.com/zwhu/memlane/internal/supervisor"
+	"github.com/zwhu/memlane/kit/aiinstaller/cli"
 )
 
 func (s *session) checkDisk() bool {
 	free, err := s.DiskFreeFn(s.root)
 	s.Environment.DiskFreeBytes = free
-	if err != nil {
-		s.block(ExitFatal, "disk_space_unavailable")
-		return false
-	}
-	if free < diskMinimum {
-		s.block(ExitFatal, "insufficient_disk_space")
-		return false
-	}
-	return true
+	return !s.reject(err != nil, ExitFatal, "disk_space_unavailable") && !s.reject(free < diskMinimum, ExitFatal, "insufficient_disk_space")
 }
 
 func (s *session) localOptions() (bootstrap.EnvironmentOptions, error) {
@@ -56,13 +50,10 @@ func (s *session) showPlan(plan bootstrap.Plan) {
 		if !slices.Contains(componentIDs, item.Requirement.ID) {
 			continue
 		}
-		status := known(string(item.Observation.Status), "available", "missing", "incompatible", "failed", "ready")
-		reason := known(item.Observation.Reason, "missing", "incompatible", "digest_mismatch", "verification_failed", "policy_updated")
+		status := cli.Known(string(item.Observation.Status), "available", "missing", "incompatible", "failed", "ready")
+		reason := cli.Known(item.Observation.Reason, "missing", "incompatible", "digest_mismatch", "verification_failed", "policy_updated")
 		if reason == "" && status != "available" && status != "ready" {
-			reason = known(status, "missing", "incompatible")
-			if reason == "" {
-				reason = "verification_failed"
-			}
+			reason = cmp.Or(cli.Known(status, "missing", "incompatible"), "verification_failed")
 		}
 		downloads := item.Requirement.DownloadBytes
 		if status == "available" {
@@ -83,26 +74,19 @@ func (s *session) inspectOwner() (bootstrap.OwnerRuntimeStatus, bool) {
 	}
 	owner, err := s.InspectOwnerStatusFn(s.ctx, s.configPath, s.root, s.runtimeAssets)
 	if err != nil {
-		s.block(ExitFatal, "owner_status_unavailable")
+		s.Block(ExitFatal, "owner_status_unavailable")
 		return owner, false
 	}
 	// Upgrade receipt errors affect verification evidence only. Keep reporting live owner state.
-	s.Daemon.State = known(owner.State, "stopped", "starting", "ready", "stale_runtime", "stale_owner", "mismatch", "unknown")
-	if s.Daemon.State == "" {
-		s.Daemon.State = "unknown"
-	}
+	s.Daemon.State = cmp.Or(cli.Known(owner.State, "stopped", "starting", "ready", "stale_runtime", "stale_owner", "mismatch", "unknown"), "unknown")
 	s.Daemon.OwnerLocked = owner.OwnerLocked
-	s.Daemon.OwnerFingerprint = safeHash(owner.OwnerFingerprint, false)
-	s.Daemon.RunningRuntimeHash = safeHash(owner.RunningRuntimeHash, true)
+	s.Daemon.OwnerFingerprint = cli.SafeHash(owner.OwnerFingerprint, false)
+	s.Daemon.RunningRuntimeHash = cli.SafeHash(owner.RunningRuntimeHash, true)
 	s.Daemon.StaleVersionDetected = owner.StaleVersionDetected
 	s.Daemon.GraphAssetsStale = owner.GraphAssetsStale
 	s.Daemon.DeveloperCheckout = owner.DeveloperCheckout
-	gateway := s.config.GatewayURL
-	if gateway == "" {
-		gateway = s.config.Control.URL
-	}
 	for name, value := range map[string]string{
-		"gateway_url": gateway, "project_control_url": s.config.Control.URL, "completion_url": s.config.CompletionURL,
+		"gateway_url": cmp.Or(s.config.GatewayURL, s.config.Control.URL), "project_control_url": s.config.Control.URL, "completion_url": s.config.CompletionURL,
 	} {
 		if origin, err := supervisor.ValidateLoopbackURL(value); err == nil {
 			s.Daemon.Endpoints[name] = origin
@@ -140,16 +124,29 @@ func (s *session) requireClient() *controlplane.Client {
 	}
 	switch {
 	case owner.State == "starting" || owner.OwnerPhase == "starting":
-		s.busy("daemon_starting")
+		s.Busy("daemon_starting")
 	case owner.State == "mismatch":
-		s.block(ExitNeedsReview, "owner_mismatch")
+		s.Block(ExitNeedsReview, "owner_mismatch")
 	case owner.OwnerLocked:
-		s.block(ExitNeedsReview, "control_origin_unavailable")
+		s.Block(ExitNeedsReview, "control_origin_unavailable")
 	default:
-		s.block(ExitActionRequired, "daemon_stopped")
-		s.action(confirmation, "start")
+		s.startAdvice("daemon_stopped")
 	}
 	return nil
+}
+
+func (s *session) requireConnectionDirectory() (*controlplane.Client, controlplane.ConnectionsDirectory, bool) {
+	client := s.requireClient()
+	if client == nil {
+		return nil, controlplane.ConnectionsDirectory{}, false
+	}
+	directory, ok := s.readConnectionDirectory(client, false)
+	return client, directory, ok
+}
+
+func (s *session) readConnectionDirectory(client *controlplane.Client, force bool) (controlplane.ConnectionsDirectory, bool) {
+	dir, err := client.Connections(s.ctx, force)
+	return dir, s.controlOK(err)
 }
 
 func (s *session) showLogs(owner bootstrap.OwnerRuntimeStatus, client *controlplane.Client) {
@@ -173,25 +170,39 @@ func (s *session) showLogs(owner bootstrap.OwnerRuntimeStatus, client *controlpl
 	}
 }
 
-func preMutation(err error) bool {
-	var controlErr *controlplane.ControlError
-	return errors.As(err, &controlErr) && controlErr.IsPreMutationRejected()
+func controlError(err error) *controlplane.ControlError {
+	var detail *controlplane.ControlError
+	errors.As(err, &detail)
+	return detail
 }
 
-func (s *session) controlFailure(err error) {
-	var controlErr *controlplane.ControlError
-	if errors.As(err, &controlErr) {
-		switch {
-		case controlErr.IsCode(409, "revision_conflict"):
-			s.block(ExitPreflightBlocked, "revision_conflict")
-			return
-		case controlErr.IsPreMutationRejected():
-			s.block(ExitPreflightBlocked, "control_preflight_rejected")
-			return
-		case controlErr.IsAuthDenied():
-			s.block(ExitFatal, "control_access_denied")
-			return
-		}
+func preMutation(err error) bool {
+	detail := controlError(err)
+	return detail != nil && detail.IsPreMutationRejected()
+}
+
+func revisionConflict(err error) bool {
+	return controlCode(err, 409, "revision_conflict")
+}
+
+func controlCode(err error, status int, code string) bool {
+	detail := controlError(err)
+	return detail != nil && detail.IsCode(status, code)
+}
+
+func (s *session) controlOK(err error) bool {
+	detail := controlError(err)
+	switch {
+	case err == nil:
+		return true
+	case revisionConflict(err):
+		s.Block(ExitPreflightBlocked, "revision_conflict")
+	case detail != nil && detail.IsPreMutationRejected():
+		s.Block(ExitPreflightBlocked, "control_preflight_rejected")
+	case detail != nil && detail.IsAuthDenied():
+		s.Block(ExitFatal, "control_access_denied")
+	default:
+		s.Block(ExitPreflightBlocked, "control_request_failed")
 	}
-	s.block(ExitPreflightBlocked, "control_request_failed")
+	return false
 }

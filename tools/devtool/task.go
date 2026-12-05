@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -33,28 +34,16 @@ func envValue(env []string, key string) string {
 }
 
 func setEnv(env []string, key, value string) []string {
-	updated := make([]string, 0, len(env)+1)
-	for _, entry := range env {
-		if !strings.HasPrefix(entry, key+"=") {
-			updated = append(updated, entry)
-		}
-	}
+	updated := slices.DeleteFunc(slices.Clone(env), func(entry string) bool {
+		return strings.HasPrefix(entry, key+"=")
+	})
 	return append(updated, key+"="+value)
 }
 
 func (r taskRunner) exitCode(err error) int {
-	if err == nil {
-		return 0
-	}
-	var exit *exec.ExitError
-	if errors.As(err, &exit) {
-		if status, ok := exit.Sys().(syscall.WaitStatus); ok && status.Signaled() {
-			return 128 + int(status.Signal())
-		}
-		return exit.ExitCode()
-	}
-	fmt.Fprintln(r.guard.stderr, err)
-	return 1
+	code, err := commandExit(err, 128)
+	reportError(r.guard.stderr, err)
+	return code
 }
 
 func (r taskRunner) run(args, env []string) int {
@@ -63,8 +52,7 @@ func (r taskRunner) run(args, env []string) int {
 		fmt.Fprintln(r.guard.stderr, "usage: devtool task -- command [args...]")
 		return 2
 	}
-	cmd := exec.Command(args[0], args[1:]...)
-	cmd.Dir = r.guard.root
+	cmd := commandIn(r.guard.root, args[0], args[1:]...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = r.stdin, r.guard.stdout, r.guard.stderr
 	cmd.Env = env
 	if envValue(env, "MEMLANE_DISK_TASK") == "1" {
@@ -89,10 +77,9 @@ func (r taskRunner) run(args, env []string) int {
 		return r.exitCode(err)
 	}
 	defer os.RemoveAll(scratch)
-	cmd.Env = setEnv(cmd.Env, "TMPDIR", scratch+"/")
-	cmd.Env = setEnv(cmd.Env, "TMP", scratch)
-	cmd.Env = setEnv(cmd.Env, "TEMP", scratch)
-	cmd.Env = setEnv(cmd.Env, "MEMLANE_DISK_TASK", "1")
+	for _, entry := range [][2]string{{"TMPDIR", scratch + "/"}, {"TMP", scratch}, {"TEMP", scratch}, {"MEMLANE_DISK_TASK", "1"}} {
+		cmd.Env = setEnv(cmd.Env, entry[0], entry[1])
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	// Bound Wait when descendants inherit pipes from a caller-supplied writer.
 	cmd.WaitDelay = r.pollInterval
@@ -172,10 +159,5 @@ func terminateGroup(group int, grace time.Duration) {
 }
 
 func runTask(args []string) int {
-	root, err := repoRoot()
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
-	return newTaskRunner(root).run(args, os.Environ())
+	return inRepo(func(root string) int { return newTaskRunner(root).run(args, os.Environ()) })
 }

@@ -1,7 +1,8 @@
-package release
+package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -11,21 +12,18 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 	"unicode/utf8"
 )
-
-// PrepareSDKFunc optionally supplies the patched SDK modfile for the CLI.
-var PrepareSDKFunc func(root, manifestPath string) (string, error)
 
 const graphDist = "web/official-graph/dist"
 
@@ -64,66 +62,58 @@ func jsonValue(decoder *json.Decoder, depth int) (any, error) {
 		return nil, errors.New("JSON nesting limit exceeded")
 	}
 	token, err := decoder.Token()
-	if err != nil {
-		return nil, err
+	if err != nil || (token != json.Delim('{') && token != json.Delim('[')) {
+		return token, err
 	}
-	switch token {
-	case json.Delim('{'):
-		object := make(map[string]any)
-		for decoder.More() {
+	var array []any
+	var object map[string]any
+	if token == json.Delim('{') {
+		object = make(map[string]any)
+	} else {
+		array = []any{}
+	}
+	for decoder.More() {
+		var name string
+		if object != nil {
 			key, err := decoder.Token()
 			if err != nil {
 				return nil, err
 			}
-			name, ok := key.(string)
-			if !ok {
-				return nil, errors.New("invalid JSON key")
-			}
+			name = key.(string) // Decoder.Token requires a string key at this position.
 			if _, exists := object[name]; exists {
 				return nil, errors.New("duplicate JSON key")
 			}
-			value, err := jsonValue(decoder, depth+1)
-			if err != nil {
-				return nil, err
-			}
-			object[name] = value
 		}
-		_, err := decoder.Token()
-		return object, err
-	case json.Delim('['):
-		array := []any{}
-		for decoder.More() {
-			value, err := jsonValue(decoder, depth+1)
-			if err != nil {
-				return nil, err
-			}
+		value, err := jsonValue(decoder, depth+1)
+		if err != nil {
+			return nil, err
+		}
+		if object != nil {
+			object[name] = value
+		} else {
 			array = append(array, value)
 		}
-		_, err := decoder.Token()
-		return array, err
-	default:
-		return token, nil
 	}
+	_, err = decoder.Token()
+	if object != nil {
+		return object, err
+	}
+	return array, err
 }
 
 func checkOutputPrivacy(raw string, payload map[string]any, extraMarkers []string) error {
 	var encoded bytes.Buffer
-	encoder := json.NewEncoder(&encoded)
-	encoder.SetEscapeHTML(false)
-	if err := encoder.Encode(payload); err != nil {
+	if err := encodeJSON(&encoded, payload, "", false); err != nil {
 		return err
 	}
 	private := errors.New("JSON output contains a private value or path")
-	markers := append(append([]string(nil), SecretMarkers...), extraMarkers...)
+	markers := slices.Concat(SecretMarkers, extraMarkers)
 	for _, output := range []string{raw, encoded.String()} {
-		if secretPrefix.MatchString(output) {
-			return private
-		}
 		folded := strings.ToLower(output)
-		for _, marker := range markers {
-			if marker != "" && strings.Contains(folded, strings.ToLower(marker)) {
-				return private
-			}
+		if secretPrefix.MatchString(output) || slices.ContainsFunc(markers, func(marker string) bool {
+			return marker != "" && strings.Contains(folded, strings.ToLower(marker))
+		}) {
+			return private
 		}
 	}
 	return nil
@@ -137,12 +127,10 @@ func readJSONObject(path string) (map[string]any, error) {
 	return jsonObject(raw)
 }
 
-func regularFile(path string, nonEmpty bool) bool {
+func validAsset(path string) bool {
 	info, err := os.Lstat(path)
-	return err == nil && info.Mode().IsRegular() && (!nonEmpty || info.Size() > 0)
+	return err == nil && info.Mode().IsRegular() && info.Size() > 0
 }
-
-func validAsset(path string) bool { return regularFile(path, true) }
 
 func sha256File(path string) (string, error) {
 	file, err := os.Open(path)
@@ -181,68 +169,54 @@ func pythonString(value any) string {
 	}
 }
 
-func loadReleaseManifest(root string) (map[string]string, error) {
+func readReleaseManifest(root string) (map[string]any, error) {
 	path := filepath.Join(root, "mygo.json")
-	if !regularFile(path, false) {
+	if !isRegular(path, false) {
 		return nil, fmt.Errorf("missing mygo.json: %s", path)
 	}
-	cfg, err := readJSONObject(path)
+	return readJSONObject(path)
+}
+
+func loadReleaseManifest(root string) (map[string]string, error) {
+	cfg, err := readReleaseManifest(root)
 	if err != nil {
 		return nil, err
 	}
 	macOS, _ := cfg["macos"].(map[string]any)
 	version, slug, name := manifestString(cfg, "version"), manifestString(cfg, "slug"), manifestString(cfg, "name")
 	minimum, signing := manifestString(macOS, "minimumSystemVersion"), manifestString(macOS, "signingIdentity")
-	if version == "" || version == "0.0.1" {
+	switch {
+	case version == "" || version == "0.0.1":
 		return nil, fmt.Errorf("mygo.json version must be set to release version, got %q", version)
-	}
-	if slug == "" {
+	case slug == "":
 		return nil, errors.New("mygo.json slug is required")
-	}
-	if minimum != "26.0" {
+	case minimum != "26.0":
 		return nil, fmt.Errorf("mygo.json macos.minimumSystemVersion expected %q, got %q", "26.0", minimum)
 	}
-	if name == "" {
-		name = "Memlane"
-	}
-	if signing == "" {
-		signing = "-"
-	}
-	return map[string]string{"name": name, "slug": slug, "version": version, "minimum_system_version": minimum, "signing_identity": signing}, nil
+	return map[string]string{
+		"name": cmp.Or(name, "Memlane"), "slug": slug, "version": version,
+		"minimum_system_version": minimum, "signing_identity": cmp.Or(signing, "-"),
+	}, nil
 }
 
 func verifyLicenseSources(root string) ([]string, error) {
-	path := filepath.Join(root, "mygo.json")
-	if !regularFile(path, false) {
-		return nil, fmt.Errorf("missing mygo.json: %s", path)
-	}
-	cfg, err := readJSONObject(path)
+	cfg, err := readReleaseManifest(root)
 	if err != nil {
 		return nil, err
 	}
 	resources, _ := cfg["resources"].([]any)
-	declared := make(map[string]bool)
-	for _, resource := range resources {
-		if name, ok := resource.(string); ok {
-			declared[name] = true
+	for _, check := range []struct {
+		diagnostic string
+		valid      func(string) bool
+	}{
+		{"mygo.json resources must declare license files", func(name string) bool { return slices.Contains(resources, any(name)) }},
+		{"missing or invalid license files", func(name string) bool { return validAsset(filepath.Join(root, name)) }},
+	} {
+		if missing := failingItems(RequiredLicenseFiles, check.valid); len(missing) != 0 {
+			return nil, fmt.Errorf("%s: %s", check.diagnostic, strings.Join(missing, ", "))
 		}
 	}
-	var missing, invalid []string
-	for _, name := range RequiredLicenseFiles {
-		if !declared[name] {
-			missing = append(missing, name)
-		}
-		if !validAsset(filepath.Join(root, name)) {
-			invalid = append(invalid, name)
-		}
-	}
-	if len(missing) > 0 {
-		return nil, fmt.Errorf("mygo.json resources must declare license files: %s", strings.Join(missing, ", "))
-	}
-	if len(invalid) > 0 {
-		return nil, fmt.Errorf("missing or invalid license files: %s", strings.Join(invalid, ", "))
-	}
-	return append([]string(nil), RequiredLicenseFiles...), nil
+	return slices.Clone(RequiredLicenseFiles), nil
 }
 
 func verifyBundledLicenses(appPath, sourceRoot string) (map[string]string, error) {
@@ -250,7 +224,7 @@ func verifyBundledLicenses(appPath, sourceRoot string) (map[string]string, error
 	for _, name := range RequiredLicenseFiles {
 		rel := filepath.Join("Contents", "Resources", name)
 		bundled := filepath.Join(appPath, rel)
-		if !regularFile(bundled, false) {
+		if !isRegular(bundled, false) {
 			return nil, fmt.Errorf("license file not bundled in app: %s", rel)
 		}
 		digest, err := sha256File(bundled)
@@ -269,6 +243,10 @@ func verifyBundledLicenses(appPath, sourceRoot string) (map[string]string, error
 	return digests, nil
 }
 
+func failingItems(items []string, valid func(string) bool) []string {
+	return slices.DeleteFunc(slices.Clone(items), valid)
+}
+
 func graphManifest(path string) (map[string]any, error) {
 	manifest, err := readJSONObject(path)
 	if err != nil {
@@ -283,13 +261,7 @@ func verifyGraphAssets(root string) ([]string, error) {
 	if err != nil || !info.IsDir() {
 		return nil, fmt.Errorf("missing or invalid embedded graph assets directory: %s", dir)
 	}
-	var missing []string
-	for _, rel := range RequiredGraphFiles {
-		if !validAsset(filepath.Join(root, rel)) {
-			missing = append(missing, rel)
-		}
-	}
-	if len(missing) > 0 {
+	if missing := failingItems(RequiredGraphFiles, func(rel string) bool { return validAsset(filepath.Join(root, rel)) }); len(missing) != 0 {
 		return nil, fmt.Errorf("missing or invalid embedded graph assets: %s", strings.Join(missing, ", "))
 	}
 	manifest, err := graphManifest(filepath.Join(dir, "assets.json"))
@@ -303,21 +275,11 @@ func verifyGraphAssets(root string) ([]string, error) {
 	if len(files) == 0 {
 		return nil, errors.New("graph assets.json missing files digest map")
 	}
-	for _, name := range RequiredGraphDistFiles {
-		if _, ok := files[name]; !ok {
-			missing = append(missing, name)
-		}
-	}
-	if len(missing) > 0 {
-		sort.Strings(missing)
+	if missing := failingItems(RequiredGraphDistFiles, func(name string) bool { _, ok := files[name]; return ok }); len(missing) != 0 {
+		slices.Sort(missing)
 		return nil, fmt.Errorf("graph assets.json missing required entries: %s", strings.Join(missing, ", "))
 	}
-	names := make([]string, 0, len(files))
-	for name := range files {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	for _, name := range names {
+	for _, name := range slices.Sorted(maps.Keys(files)) {
 		if name == "" || name == "." || filepath.Base(name) != name || strings.ContainsAny(name, "/\\") {
 			return nil, fmt.Errorf("invalid graph asset filename in assets.json: %q", name)
 		}
@@ -345,7 +307,7 @@ func verifyGraphAssets(root string) ([]string, error) {
 	if !ok || len(missingLicenses) > 0 {
 		return nil, fmt.Errorf("graph build.json has unresolved missingLicenseTexts: %v", build["missingLicenseTexts"])
 	}
-	return append([]string(nil), RequiredGraphFiles...), nil
+	return slices.Clone(RequiredGraphFiles), nil
 }
 
 func plistElement(decoder *xml.Decoder) (xml.Token, error) {
@@ -421,20 +383,30 @@ func plistStrings(raw []byte) (map[string]string, error) {
 	return values, nil
 }
 
-func verifyInfoPlist(appPath, expectedVersion, expectedMinMacOS string) (map[string]string, error) {
+func readPlist(appPath string, release bool) ([]byte, error) {
 	path := filepath.Join(appPath, "Contents", "Info.plist")
-	if !regularFile(path, false) {
+	if release && !isRegular(path, false) {
 		return nil, fmt.Errorf("missing bundle Info.plist: %s", path)
 	}
 	raw, err := os.ReadFile(path)
+	if err != nil || !bytes.HasPrefix(raw, []byte("bplist")) {
+		return raw, err
+	}
+	plutil, label := "plutil", path
+	if release {
+		plutil, label = "/usr/bin/plutil", "bundle Info.plist"
+	}
+	raw, err = exec.Command(plutil, "-convert", "xml1", "-o", "-", path).Output()
+	if err != nil {
+		return nil, fmt.Errorf("convert %s: %w", label, err)
+	}
+	return raw, nil
+}
+
+func verifyInfoPlist(appPath, expectedVersion, expectedMinMacOS string) (map[string]string, error) {
+	raw, err := readPlist(appPath, true)
 	if err != nil {
 		return nil, err
-	}
-	if bytes.HasPrefix(raw, []byte("bplist")) {
-		raw, err = exec.Command("/usr/bin/plutil", "-convert", "xml1", "-o", "-", path).Output()
-		if err != nil {
-			return nil, fmt.Errorf("convert bundle Info.plist: %w", err)
-		}
 	}
 	info, err := plistStrings(raw)
 	if err != nil {
@@ -442,10 +414,10 @@ func verifyInfoPlist(appPath, expectedVersion, expectedMinMacOS string) (map[str
 	}
 	version := strings.TrimSpace(info["CFBundleShortVersionString"])
 	minimum := strings.TrimSpace(info["LSMinimumSystemVersion"])
-	if version != expectedVersion {
+	switch {
+	case version != expectedVersion:
 		return nil, fmt.Errorf("CFBundleShortVersionString=%q != expected %q", version, expectedVersion)
-	}
-	if minimum != expectedMinMacOS {
+	case minimum != expectedMinMacOS:
 		return nil, fmt.Errorf("LSMinimumSystemVersion=%q != expected %q", minimum, expectedMinMacOS)
 	}
 	return map[string]string{"bundle_identifier": info["CFBundleIdentifier"], "short_version": version, "minimum_system_version": minimum, "executable": info["CFBundleExecutable"]}, nil
@@ -460,22 +432,8 @@ type doctorDeps struct {
 func captureCommand(cmd *exec.Cmd) (string, string, int, error) {
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	code, err := commandExit(cmd.Run())
+	code, err := commandExit(cmd.Run(), 0)
 	return stdout.String(), stderr.String(), code, err
-}
-
-func commandExit(err error) (int, error) {
-	if err == nil {
-		return 0, nil
-	}
-	var exit *exec.ExitError
-	if errors.As(err, &exit) {
-		if status, ok := exit.Sys().(syscall.WaitStatus); ok && status.Signaled() {
-			return -int(status.Signal()), nil
-		}
-		return exit.ExitCode(), nil
-	}
-	return 1, err
 }
 
 func verifyPackagedCLIDoctor(executable, expectedVersion string) (map[string]any, error) {
@@ -507,19 +465,16 @@ func probeDoctor(executable, expectedVersion string, deps doctorDeps) (map[strin
 	cmd.WaitDelay = 100 * time.Millisecond
 	stdout, stderr, code, err := deps.run(ctx, cmd)
 	elapsed := deps.now().Sub(started)
-	if ctx.Err() == context.DeadlineExceeded || errors.Is(err, context.DeadlineExceeded) {
+	switch {
+	case ctx.Err() == context.DeadlineExceeded || errors.Is(err, context.DeadlineExceeded):
 		return nil, errors.New("packaged doctor timed out")
-	}
-	if err != nil || !utf8.ValidString(stdout) || !utf8.ValidString(stderr) {
+	case err != nil || !utf8.ValidString(stdout) || !utf8.ValidString(stderr):
 		return nil, errors.New("could not execute packaged doctor or decode its output")
-	}
-	if elapsed >= 5*time.Second {
+	case elapsed >= 5*time.Second:
 		return nil, errors.New("packaged doctor took at least 5 seconds")
-	}
-	if stderr != "" {
+	case stderr != "":
 		return nil, errors.New("packaged doctor stderr must be empty")
-	}
-	if code != 10 {
+	case code != 10:
 		return nil, fmt.Errorf("packaged doctor exited %d, expected 10", code)
 	}
 	payload, err := jsonObject([]byte(stdout))
@@ -550,45 +505,35 @@ func probeDoctor(executable, expectedVersion string, deps doctorDeps) (map[strin
 
 type commandRunner func(*exec.Cmd) (int, error)
 
-func runStreamingCommand(cmd *exec.Cmd) (int, error) {
-	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-	return commandExit(cmd.Run())
+func streamCommand(stdout io.Writer) commandRunner {
+	return func(cmd *exec.Cmd) (int, error) {
+		cmd.Stdout, cmd.Stderr = stdout, os.Stderr
+		return commandExit(cmd.Run(), 0)
+	}
 }
 
-func runLocalContractSmoke(executable, expectedVersion, repoRoot string) (int, map[string]any, error) {
-	return contractSmoke(executable, expectedVersion, repoRoot, os.Environ(), runStreamingCommand)
-}
+var releaseSmokeArgs = []string{"test", "-count=1", "-run", "TestReleaseContractSmoke", "./cmd/memlane"}
 
 func contractSmoke(executable, expectedVersion, repoRoot string, environ []string, run commandRunner) (int, map[string]any, error) {
-	if executable == "~" || strings.HasPrefix(executable, "~/") {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return 1, nil, err
-		}
-		executable = filepath.Join(home, strings.TrimPrefix(strings.TrimPrefix(executable, "~"), "/"))
+	executable, err := expandUserHome(executable)
+	if err != nil {
+		return 1, nil, err
 	}
 	absolute, err := filepath.Abs(executable)
 	if err != nil {
 		return 1, nil, err
 	}
-	cmd := exec.Command("sh", filepath.Join(repoRoot, "scripts/go.sh"), "test", "-count=1", "-run", "TestReleaseContractSmoke", "./cmd/memlane")
-	cmd.Dir = repoRoot
-	for _, value := range environ {
-		key, _, _ := strings.Cut(value, "=")
-		if key != "MEMLANE_RELEASE_SMOKE_BIN" && key != "MEMLANE_RELEASE_SMOKE_VERSION" {
-			cmd.Env = append(cmd.Env, value)
-		}
-	}
+	cmd := commandIn(repoRoot, "sh", append([]string{filepath.Join(repoRoot, "scripts/go.sh")}, releaseSmokeArgs...)...)
+	cmd.Env = slices.DeleteFunc(slices.Clone(environ), func(entry string) bool {
+		key, _, _ := strings.Cut(entry, "=")
+		return key == "MEMLANE_RELEASE_SMOKE_BIN" || key == "MEMLANE_RELEASE_SMOKE_VERSION"
+	})
 	cmd.Env = append(cmd.Env, "MEMLANE_RELEASE_SMOKE_BIN="+absolute)
 	if expectedVersion != "" {
 		cmd.Env = append(cmd.Env, "MEMLANE_RELEASE_SMOKE_VERSION="+expectedVersion)
 	}
 	code, err := run(cmd)
-	status := "passed"
-	if code != 0 || err != nil {
-		status = "failed"
-	}
-	return code, map[string]any{"status": status, "returncode": code}, err
+	return code, map[string]any{"status": executionStatus(code == 0 && err == nil), "returncode": code}, err
 }
 
 func normalizeDMGFilename(platformDir, slug, name, version, arch string) (string, error) {
@@ -599,14 +544,13 @@ func normalizeDMGFilename(platformDir, slug, name, version, arch string) (string
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return "", err
 	}
-	foundRaw := false
-	for _, entry := range entries {
-		if entry.Name() == canonical {
-			return target, nil
-		}
-		foundRaw = foundRaw || entry.Name() == raw
+	hasName := func(name string) bool {
+		return slices.ContainsFunc(entries, func(entry os.DirEntry) bool { return entry.Name() == name })
 	}
-	if !foundRaw {
+	if hasName(canonical) {
+		return target, nil
+	}
+	if !hasName(raw) {
 		return "", fmt.Errorf("expected DMG not found in %s: tried %q and %q: %w", platformDir, canonical, raw, fs.ErrNotExist)
 	}
 	source := filepath.Join(platformDir, raw)
@@ -647,24 +591,16 @@ func writeSHA256Sums(platformDir string, targets []string) (string, map[string]s
 	if err := errors.Join(writeErr, syncErr, file.Close()); err != nil {
 		return "", nil, err
 	}
-	path := filepath.Join(platformDir, "SHA256SUMS.txt")
+	path := filepath.Join(platformDir, checksumName)
 	if err := os.Rename(temporary, path); err != nil {
 		return "", nil, err
 	}
 	return path, sums, nil
 }
 
-func gitCommand(root string, args ...string) *exec.Cmd {
-	cmd := exec.Command("git", args...)
-	cmd.Dir = root
-	return cmd
-}
-
 func commandDetail(stdout, stderr string, code int, err error) string {
-	for _, output := range []string{stderr, stdout} {
-		if detail := strings.TrimSpace(output); detail != "" {
-			return detail
-		}
+	if detail := cmp.Or(strings.TrimSpace(stderr), strings.TrimSpace(stdout)); detail != "" {
+		return detail
 	}
 	if err != nil {
 		return err.Error()
@@ -673,11 +609,8 @@ func commandDetail(stdout, stderr string, code int, err error) string {
 }
 
 func resolveGitCommit(repoRoot, gitRef string) (string, error) {
-	stdout, stderr, code, err := captureCommand(gitCommand(repoRoot, "rev-parse", "--verify", "--end-of-options", gitRef+"^{commit}"))
-	if err != nil || code != 0 {
-		return "", fmt.Errorf("cannot resolve git ref %q: %s", gitRef, commandDetail(stdout, stderr, code, err))
-	}
-	return strings.TrimSpace(stdout), nil
+	stdout, err := verifiedOutput(commandIn(repoRoot, "git", "rev-parse", "--verify", "--end-of-options", gitRef+"^{commit}"), fmt.Sprintf("cannot resolve git ref %q", gitRef))
+	return strings.TrimSpace(stdout), err
 }
 
 func withWorktreeForRef(repoRoot, commit string, use func(string) error) (err error) {
@@ -691,19 +624,20 @@ func withWorktreeForRef(repoRoot, commit string, use func(string) error) (err er
 		return err
 	}
 	wt := filepath.Join(resolved, "repo")
-	stdout, stderr, code, err := captureCommand(gitCommand(repoRoot, "worktree", "add", "--detach", wt, commit))
-	if err != nil || code != 0 {
-		return fmt.Errorf("git worktree add failed: %s", commandDetail(stdout, stderr, code, err))
+	worktree := func(action string, args ...string) error {
+		cmd := commandIn(repoRoot, "git", append([]string{"worktree", action}, args...)...)
+		_, err := verifiedOutput(cmd, "git worktree "+action+" failed")
+		return err
+	}
+	if err := worktree("add", "--detach", wt, commit); err != nil {
+		return err
 	}
 	var linked []string
 	defer func() {
 		for _, link := range linked {
 			err = errors.Join(err, os.Remove(link))
 		}
-		stdout, stderr, code, removeErr := captureCommand(gitCommand(repoRoot, "worktree", "remove", "--force", wt))
-		if removeErr != nil || code != 0 {
-			err = errors.Join(err, fmt.Errorf("git worktree remove failed: %s", commandDetail(stdout, stderr, code, removeErr)))
-		}
+		err = errors.Join(err, worktree("remove", "--force", wt))
 	}()
 	root, err := filepath.Abs(repoRoot)
 	if err != nil {
@@ -740,11 +674,8 @@ func withWorktreeForRef(repoRoot, commit string, use func(string) error) (err er
 }
 
 func verifyCommand(args []string) error {
-	stdout, stderr, code, err := captureCommand(exec.Command(args[0], args[1:]...))
-	if err != nil || code != 0 {
-		return fmt.Errorf("%s verify failed: %s", args[0], commandDetail(stdout, stderr, code, err))
-	}
-	return nil
+	_, err := verifiedOutput(exec.Command(args[0], args[1:]...), args[0]+" verify failed")
+	return err
 }
 
 type buildOptions struct {
@@ -782,18 +713,17 @@ type buildDeps struct {
 }
 
 func runBuild(repoRoot string, opts buildOptions, deps buildDeps) (code int, receipt map[string]any, err error) {
-	code = 1
 	if opts.gitRef == "" {
 		return executeBuild(repoRoot, repoRoot, "", opts, deps)
 	}
+	code = 1
 	commit, err := resolveGitCommit(repoRoot, opts.gitRef)
 	if err != nil {
-		return 1, nil, err
+		return code, nil, err
 	}
 	err = withWorktreeForRef(repoRoot, commit, func(buildRoot string) error {
-		var buildErr error
-		code, receipt, buildErr = executeBuild(repoRoot, buildRoot, commit, opts, deps)
-		return buildErr
+		code, receipt, err = executeBuild(repoRoot, buildRoot, commit, opts, deps)
+		return err
 	})
 	return code, receipt, err
 }
@@ -811,11 +741,10 @@ func executeBuild(repoRoot, buildRoot, commit string, opts buildOptions, deps bu
 	if err != nil {
 		return 1, nil, err
 	}
-	prepare := deps.prepareSDK
-	if prepare == nil {
-		prepare = prepareMyGoSDK
+	if deps.prepareSDK == nil {
+		deps.prepareSDK = prepareMyGoSDK
 	}
-	modfile, err := prepare(buildRoot, filepath.Join(buildRoot, "scripts/patches/mygo-antialiased.json"))
+	modfile, err := deps.prepareSDK(buildRoot, filepath.Join(buildRoot, sdkManifestPath))
 	if err != nil {
 		return 1, nil, err
 	}
@@ -823,7 +752,7 @@ func executeBuild(repoRoot, buildRoot, commit string, opts buildOptions, deps bu
 	if outDir == "" {
 		outDir = filepath.Join(repoRoot, "build", "release-v"+manifest["version"])
 	} else if !filepath.IsAbs(outDir) {
-		outDir, err = resolveOutputDir(filepath.Join(repoRoot, outDir))
+		outDir, err = resolvePath(filepath.Join(repoRoot, outDir), false)
 		if err != nil {
 			return 1, nil, err
 		}
@@ -850,9 +779,7 @@ func executeBuild(repoRoot, buildRoot, commit string, opts buildOptions, deps bu
 		if err := os.MkdirAll(outDir, 0755); err != nil {
 			return 1, nil, err
 		}
-		cmd := exec.Command(args[0], args[1:]...)
-		cmd.Dir = buildRoot
-		code, err := deps.build(cmd)
+		code, err := deps.build(commandIn(buildRoot, args[0], args[1:]...))
 		if err != nil {
 			return 1, nil, err
 		}
@@ -861,11 +788,12 @@ func executeBuild(repoRoot, buildRoot, commit string, opts buildOptions, deps bu
 			return code, receipt, nil
 		}
 	}
-	receipt["manifest"], receipt["modfile"], receipt["out_dir"], receipt["platform_dir"] = manifest, modfile, outDir, platformDir
+	maps.Copy(receipt, map[string]any{"manifest": manifest, "modfile": modfile, "out_dir": outDir, "platform_dir": platformDir})
 	if opts.dryRun {
-		receipt["status"], receipt["graph_assets"], receipt["license_files"] = "dry_run", graphFiles, licenses
-		receipt["command"], receipt["planned_app"], receipt["planned_dmg"] = args, appPath, dmgPath
-		receipt["planned_checksums"] = filepath.Join(platformDir, "SHA256SUMS.txt")
+		maps.Copy(receipt, map[string]any{
+			"status": "dry_run", "graph_assets": graphFiles, "license_files": licenses,
+			"command": args, "planned_app": appPath, "planned_dmg": dmgPath, "planned_checksums": filepath.Join(platformDir, checksumName),
+		})
 		return 0, receipt, nil
 	}
 	plist, err := verifyInfoPlist(appPath, manifest["version"], manifest["minimum_system_version"])
@@ -880,7 +808,7 @@ func executeBuild(repoRoot, buildRoot, commit string, opts buildOptions, deps bu
 		return 1, nil, err
 	}
 	executableName := plist["executable"]
-	if executableName == "" || executableName == "." || executableName == ".." || strings.Contains(executableName, "/") {
+	if !validExecutableName(executableName) {
 		return 1, nil, errors.New("invalid CFBundleExecutable")
 	}
 	executable := filepath.Join(appPath, "Contents", "MacOS", executableName)
@@ -914,319 +842,58 @@ func executeBuild(repoRoot, buildRoot, commit string, opts buildOptions, deps bu
 	if err != nil {
 		return 1, nil, err
 	}
-	receipt["status"], receipt["app_path"], receipt["dmg_path"] = "ok", appPath, dmgPath
-	receipt["checksums_path"], receipt["sha256sums"], receipt["info_plist"] = sumsPath, sums, plist
-	receipt["bundled_licenses"], receipt["packaged_cli_doctor"], receipt["contract_smoke"] = bundledLicenses, doctor, smoke
+	maps.Copy(receipt, map[string]any{
+		"status": "ok", "app_path": appPath, "dmg_path": dmgPath, "checksums_path": sumsPath,
+		"sha256sums": sums, "info_plist": plist, "bundled_licenses": bundledLicenses,
+		"packaged_cli_doctor": doctor, "contract_smoke": smoke,
+	})
 	return 0, receipt, nil
 }
 
-func resolveOutputDir(path string) (string, error) {
-	path, err := filepath.Abs(path)
-	if err != nil {
-		return "", err
-	}
-	var suffix []string
-	for {
-		resolved, err := filepath.EvalSymlinks(path)
-		if err == nil {
-			return filepath.Join(append([]string{resolved}, suffix...)...), nil
-		}
-		parent := filepath.Dir(path)
-		if !errors.Is(err, fs.ErrNotExist) || parent == path {
-			return "", err
-		}
-		suffix = append([]string{filepath.Base(path)}, suffix...)
-		path = parent
-	}
-}
-
 func findRepoRoot() (string, error) {
-	cwd, _ := os.Getwd()
-	exe, err := os.Executable()
-	var executableDir string
-	if err == nil {
-		if resolved, err := filepath.EvalSymlinks(exe); err == nil {
-			exe = resolved
-		}
-		executableDir = filepath.Dir(exe)
+	root := findReleaseRoot(false, true)
+	if root == "" {
+		return "", errors.New("could not locate the Memlane repository (go.mod and mygo.json)")
 	}
-	for _, start := range []string{cwd, executableDir} {
-		for dir := start; dir != ""; dir = filepath.Dir(dir) {
-			if regularFile(filepath.Join(dir, "go.mod"), false) && regularFile(filepath.Join(dir, "mygo.json"), false) {
-				return dir, nil
-			}
-			if filepath.Dir(dir) == dir {
-				break
-			}
-		}
-	}
-	return "", errors.New("could not locate the Memlane repository (go.mod and mygo.json)")
+	return root, nil
 }
 
-// RunBuildRelease runs the release build command and prints its receipt.
-func RunBuildRelease(args []string) int {
+func runBuildRelease(args []string) int {
 	opts, err := parseBuildOptions(args, os.Stderr)
-	if errors.Is(err, flag.ErrHelp) {
+	switch err {
+	case flag.ErrHelp:
 		return 0
-	}
-	if err != nil {
+	case nil:
+	default:
 		fmt.Fprintln(os.Stderr, err)
 		return 2
 	}
 	root, err := findRepoRoot()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
+		return reportError(os.Stderr, err)
 	}
-	stream := runStreamingCommand
-	smoke := runLocalContractSmoke
+	stdout := os.Stdout
 	if opts.json {
-		stream = func(cmd *exec.Cmd) (int, error) {
-			cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
-			return commandExit(cmd.Run())
-		}
-		smoke = func(executable, version, repo string) (int, map[string]any, error) {
-			return contractSmoke(executable, version, repo, os.Environ(), stream)
-		}
+		stdout = os.Stderr
 	}
-	deps := buildDeps{PrepareSDKFunc, stream, verifyCommand, verifyPackagedCLIDoctor, smoke}
+	stream := streamCommand(stdout)
+	smoke := func(executable, version, repo string) (int, map[string]any, error) {
+		return contractSmoke(executable, version, repo, os.Environ(), stream)
+	}
+	deps := buildDeps{prepareMyGoSDK, stream, verifyCommand, verifyPackagedCLIDoctor, smoke}
 	code, result, err := runBuild(root, opts, deps)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
+		return reportError(os.Stderr, err)
 	}
 	if opts.json {
-		encoder := json.NewEncoder(os.Stdout)
-		encoder.SetIndent("", "  ")
-		encoder.SetEscapeHTML(false)
-		if err := encoder.Encode(result); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			return 1
-		}
-	} else {
-		manifest, _ := result["manifest"].(map[string]string)
-		fmt.Printf("Memlane release build [%s]: version=%s\n", result["status"], manifest["version"])
-		if path, _ := result["dmg_path"].(string); path != "" {
-			fmt.Printf("  DMG: %s\n", path)
-		}
-		if path, _ := result["checksums_path"].(string); path != "" {
-			fmt.Printf("  SHA256SUMS: %s\n", path)
+		return writeCommandReport(os.Stdout, os.Stderr, result, false, code)
+	}
+	manifest, _ := result["manifest"].(map[string]string)
+	fmt.Printf("Memlane release build [%s]: version=%s\n", result["status"], manifest["version"])
+	for _, item := range []struct{ key, label string }{{"dmg_path", "DMG"}, {"checksums_path", "SHA256SUMS"}} {
+		if path, _ := result[item.key].(string); path != "" {
+			fmt.Printf("  %s: %s\n", item.label, path)
 		}
 	}
 	return code
-}
-
-type sdkPatch struct {
-	Module, Version string
-	Files           map[string]struct {
-		SHA256       string
-		Replacements []struct{ Old, New string }
-	}
-}
-
-func prepareMyGoSDK(root, manifestPath string) (string, error) {
-	manifestBytes, err := os.ReadFile(manifestPath)
-	if err != nil {
-		return "", err
-	}
-	var manifest sdkPatch
-	if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
-		return "", err
-	}
-	if !filepath.IsLocal(manifest.Module) || !filepath.IsLocal(manifest.Version) ||
-		strings.Contains(manifest.Version, "/") || manifest.Files == nil {
-		return "", errors.New("invalid MyGo SDK patch manifest")
-	}
-	projectMod, err := os.ReadFile(filepath.Join(root, "go.mod"))
-	if err != nil {
-		return "", err
-	}
-	requirement := regexp.MustCompile(`(?m)^\s*(?:require\s+)?` + regexp.QuoteMeta(manifest.Module) + `\s+` + regexp.QuoteMeta(manifest.Version) + `(?:\s|$)`)
-	if !requirement.Match(projectMod) {
-		return "", errors.New("Project MyGo version changed; review the pinned SDK patch before building")
-	}
-	sdk := filepath.Join(root, ".local/gopath/pkg/mod", manifest.Module+"@"+manifest.Version)
-	parent := filepath.Join(root, ".local/mygo-sdk")
-	hash := fmt.Sprintf("%x", sha256.Sum256(manifestBytes))
-	target := filepath.Join(parent, manifest.Version+"-"+hash[:12])
-	patched := make(map[string][]byte, len(manifest.Files))
-	for name, patch := range manifest.Files {
-		if !filepath.IsLocal(name) || filepath.Clean(name) != name || name == "." || name == ".prepared" {
-			return "", fmt.Errorf("invalid MyGo overlay filename: %q", name)
-		}
-		source := filepath.Join(sdk, name)
-		info, err := os.Stat(source)
-		if err != nil || !info.Mode().IsRegular() {
-			return "", errors.New("MyGo SDK missing; run the documented bootstrap first")
-		}
-		data, err := os.ReadFile(source)
-		if err != nil {
-			return "", err
-		}
-		if fmt.Sprintf("%x", sha256.Sum256(data)) != patch.SHA256 {
-			return "", fmt.Errorf("MyGo overlay input changed: %s; review the pinned patch before building", name)
-		}
-		if !utf8.Valid(data) {
-			return "", fmt.Errorf("invalid UTF-8 in MyGo overlay input: %s", name)
-		}
-		body := string(data)
-		for _, change := range patch.Replacements {
-			if strings.Count(body, change.Old) != 1 {
-				return "", fmt.Errorf("MyGo overlay context is not unique: %s", name)
-			}
-			body = strings.Replace(body, change.Old, change.New, 1)
-		}
-		patched[name] = []byte(body)
-	}
-	if err := os.MkdirAll(parent, 0755); err != nil {
-		return "", err
-	}
-	lock, err := os.OpenFile(filepath.Join(parent, ".prepare.lock"), os.O_CREATE|os.O_APPEND|os.O_RDWR, 0666)
-	if err != nil {
-		return "", err
-	}
-	defer lock.Close()
-	for {
-		err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX)
-		if errors.Is(err, syscall.EINTR) {
-			continue
-		}
-		if err != nil {
-			return "", err
-		}
-		break
-	}
-	prepared := filepath.Join(target, ".prepared")
-	if _, err := os.Stat(prepared); errors.Is(err, fs.ErrNotExist) {
-		if _, err := os.Lstat(target); !errors.Is(err, fs.ErrNotExist) {
-			return "", errors.New("Incomplete private MyGo SDK; preserve it and inspect before cleanup")
-		}
-		if err := stageSDK(sdk, target, manifestBytes, patched); err != nil {
-			return "", err
-		}
-	} else if err != nil {
-		return "", err
-	}
-	patched[".prepared"] = manifestBytes
-	for name, expected := range patched {
-		actual, err := os.ReadFile(filepath.Join(target, name))
-		if err != nil || !bytes.Equal(actual, expected) {
-			return "", errors.New("Private MyGo SDK changed after preparation; do not build an unverified copy")
-		}
-	}
-	resolved, err := filepath.EvalSymlinks(target)
-	if err != nil {
-		return "", err
-	}
-	resolved, err = filepath.Abs(resolved)
-	if err != nil {
-		return "", err
-	}
-	var quoted bytes.Buffer
-	encoder := json.NewEncoder(&quoted)
-	encoder.SetEscapeHTML(false)
-	if err := encoder.Encode(resolved); err != nil {
-		return "", err
-	}
-	body := string(projectMod) + "\nreplace " + manifest.Module + " => " + quoted.String()
-	modfile := filepath.Join(parent, "project-"+filepath.Base(target)+".mod")
-	sum, err := os.ReadFile(filepath.Join(root, "go.sum"))
-	if err != nil {
-		return "", err
-	}
-	if err := writeChanged(modfile, []byte(body)); err != nil {
-		return "", err
-	}
-	if err := writeChanged(strings.TrimSuffix(modfile, ".mod")+".sum", sum); err != nil {
-		return "", err
-	}
-	return modfile, nil
-}
-
-func stageSDK(source, target string, manifest []byte, patched map[string][]byte) error {
-	staging, err := os.MkdirTemp(filepath.Dir(target), ".prepare-")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(staging)
-	copyDir := filepath.Join(staging, "sdk")
-	if err := copySDK(source, copyDir, make(map[string]bool)); err != nil {
-		return err
-	}
-	for name, body := range patched {
-		if err := writeChanged(filepath.Join(copyDir, name), body); err != nil {
-			return err
-		}
-	}
-	if err := writeChanged(filepath.Join(copyDir, ".prepared"), manifest); err != nil {
-		return err
-	}
-	return os.Rename(copyDir, target)
-}
-
-func copySDK(source, target string, ancestors map[string]bool) error {
-	resolved, err := filepath.EvalSymlinks(source)
-	if err != nil {
-		return err
-	}
-	info, err := os.Stat(resolved)
-	if err != nil {
-		return err
-	}
-	if info.IsDir() {
-		if ancestors[resolved] {
-			return fmt.Errorf("symlink cycle in MyGo SDK: %s", source)
-		}
-		ancestors[resolved] = true
-		defer delete(ancestors, resolved)
-		if err := os.Mkdir(target, 0755); err != nil {
-			return err
-		}
-		if err := os.Chmod(target, 0755); err != nil {
-			return err
-		}
-		entries, err := os.ReadDir(resolved)
-		if err != nil {
-			return err
-		}
-		for _, entry := range entries {
-			if err := copySDK(filepath.Join(resolved, entry.Name()), filepath.Join(target, entry.Name()), ancestors); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("unsupported MyGo SDK file: %s", source)
-	}
-	in, err := os.Open(resolved)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	out, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, info.Mode().Perm())
-	if err != nil {
-		return err
-	}
-	_, copyErr := io.Copy(out, in)
-	return errors.Join(copyErr, out.Chmod(info.Mode().Perm()), out.Close())
-}
-
-func writeChanged(path string, data []byte) error {
-	if old, err := os.ReadFile(path); err == nil && bytes.Equal(old, data) {
-		return nil
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-		return err
-	}
-	file, err := os.CreateTemp(filepath.Dir(path), ".write-")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(file.Name())
-	_, writeErr := file.Write(data)
-	if err := errors.Join(writeErr, file.Close()); err != nil {
-		return err
-	}
-	return os.Rename(file.Name(), path)
 }

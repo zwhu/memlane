@@ -46,7 +46,7 @@ func (e *environment) InitializeStore(ctx context.Context, root string, assets f
 	if !filepath.IsAbs(root) {
 		return result, errors.New("首次存储位置必须为绝对路径")
 	}
-	if err := validateComponentLocation(EnvironmentOptions{Root: e.Options.Root, ProtectedStore: root}); err != nil {
+	if err := validateComponentLocation(e.Options.Root, root); err != nil {
 		return result, err
 	}
 	installer := e.installer()
@@ -60,7 +60,7 @@ func (e *environment) InitializeStore(ctx context.Context, root string, assets f
 		if !e.plan.Complete() {
 			return errors.New("环境组件尚未准备完成，未创建内容库")
 		}
-		resources, err := prepareRuntimeResources(ctx, installer.Root, assets)
+		resources, err := prepareRuntimeResources(ctx, installer.Root, assets, true)
 		if err != nil {
 			return err
 		}
@@ -69,19 +69,16 @@ func (e *environment) InitializeStore(ctx context.Context, root string, assets f
 			return err
 		}
 		marker := filepath.Join(root, ".memlane-first-store.json")
-		b, err := privateRead(marker)
-		if err == nil {
-			var existing StoreIdentity
-			if err := json.Unmarshal(b, &existing); err != nil {
-				return err
-			}
+		existing, found, err := readOptionalJSON[StoreIdentity](marker)
+		if err != nil {
+			return err
+		}
+		if found {
 			id, decodeErr := hex.DecodeString(existing.StoreID)
 			if decodeErr != nil || len(id) != 16 || existing.Schema != 1 || existing.SourceCommit != identity.SourceCommit || existing.ModelDigest != identity.ModelDigest {
 				return errors.New("首次存储归属或固定组件已变化，保留原目录")
 			}
 			identity = existing
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return err
 		} else {
 			var id [16]byte
 			if _, err := rand.Read(id[:]); err != nil {
@@ -89,7 +86,7 @@ func (e *environment) InitializeStore(ctx context.Context, root string, assets f
 			}
 			identity.StoreID = hex.EncodeToString(id[:])
 		}
-		b, err = json.Marshal(identity)
+		b, err := json.Marshal(identity)
 		if err != nil {
 			return err
 		}
@@ -102,19 +99,17 @@ func (e *environment) InitializeStore(ctx context.Context, root string, assets f
 		}
 		receipt := StoreReceipt{Schema: 1, StoreID: identity.StoreID, OwnerID: "native-local", KeyID: "native-local", SourceCommit: "native", StorageInitialized: true}
 		receiptPath := filepath.Join(root, "store-identity.json")
-		raw, err := privateRead(receiptPath)
-		switch {
-		case errors.Is(err, os.ErrNotExist):
-			if err := writeFirstRuntimeJSON(receiptPath, receipt); err != nil {
-				return err
-			}
-		case err != nil:
-			return err
-		default:
+		raw, err := aiinstaller.PrivateRead(receiptPath)
+		if errors.Is(err, os.ErrNotExist) {
+			err = writeFirstRuntimeJSON(receiptPath, receipt)
+		} else if err == nil {
 			var existing StoreReceipt
-			if err := json.Unmarshal(raw, &existing); err != nil || existing != receipt {
+			if json.Unmarshal(raw, &existing) != nil || existing != receipt {
 				return errors.New("原生存储初始化回执与内容库身份不同")
 			}
+		}
+		if err != nil {
+			return err
 		}
 		result = StoreResult{Receipt: receipt, Root: root, TokenFile: tokenFile, Resources: resources}
 		return nil
@@ -129,10 +124,14 @@ func checkNativeStoreLocation(root string) error {
 	}
 	if home, err := os.UserHomeDir(); err == nil {
 		legacy := filepath.Join(home, ".memlane", "library")
-		resolvedLegacy, err := prospectivePath(legacy)
-		if nativePathsOverlap(root, legacy) || nativePathsOverlap(resolved, legacy) ||
-			(err == nil && (nativePathsOverlap(root, resolvedLegacy) || nativePathsOverlap(resolved, resolvedLegacy))) {
-			return errors.New("原生日常库必须与旧版内容库分开")
+		aliases := []string{legacy}
+		if canonical, err := prospectivePath(legacy); err == nil && canonical != legacy {
+			aliases = append(aliases, canonical)
+		}
+		for _, path := range aliases {
+			if nativePathsOverlap(root, path) || nativePathsOverlap(resolved, path) {
+				return errors.New("原生日常库必须与旧版内容库分开")
+			}
 		}
 	}
 	for _, marker := range []string{"cognee_db", "cache.db", filepath.Join("system", "databases", "cognee_db"), filepath.Join("system", "databases", "cache.db"), "cognee.lancedb", "cognee_graph_kuzu"} {

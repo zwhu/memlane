@@ -4,13 +4,13 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
-	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -59,7 +59,7 @@ func newDiskGuard(root string) diskGuard {
 		worktrees: func() ([]string, error) {
 			out, err := exec.Command("git", "-C", root, "worktree", "list", "--porcelain").Output()
 			var paths []string
-			for _, line := range strings.Split(string(out), "\n") {
+			for line := range strings.SplitSeq(string(out), "\n") {
 				if path, ok := strings.CutPrefix(line, "worktree "); ok && canonicalPath(path) != canonicalPath(root) {
 					paths = append(paths, path)
 				}
@@ -81,7 +81,7 @@ func newDiskGuard(root string) diskGuard {
 func directorySize(path string) (uint64, error) {
 	out, err := exec.Command("du", "-sk", path).Output()
 	if err != nil {
-		if _, statErr := os.Lstat(path); errors.Is(statErr, os.ErrNotExist) {
+		if missingPath(path) {
 			return 0, nil
 		}
 		return 0, err
@@ -95,33 +95,19 @@ func directorySize(path string) (uint64, error) {
 }
 
 func expandHome(path string) string {
-	if path == "~" || strings.HasPrefix(path, "~/") {
-		if home, err := os.UserHomeDir(); err == nil {
-			return filepath.Join(home, strings.TrimPrefix(path, "~"))
-		}
+	if expanded, err := expandUserHome(path); err == nil {
+		return expanded
 	}
 	return path
 }
 
 // Resolve the deepest existing prefix so missing leaves still match symlink aliases.
 func canonicalPath(path string) string {
-	absolute, err := filepath.Abs(path)
+	resolved, err := resolvePath(path, true)
 	if err != nil {
 		return filepath.Clean(path)
 	}
-	prefix := absolute
-	var suffix string
-	for {
-		if resolved, err := filepath.EvalSymlinks(prefix); err == nil {
-			return filepath.Join(resolved, suffix)
-		}
-		parent := filepath.Dir(prefix)
-		if parent == prefix {
-			return absolute
-		}
-		suffix = filepath.Join(filepath.Base(prefix), suffix)
-		prefix = parent
-	}
+	return resolved
 }
 
 func pathContains(parent, path string) bool {
@@ -140,20 +126,20 @@ func protectedPath(path string, deps []string) bool {
 	return false
 }
 
-func readJSONObject(data []byte) (map[string]json.RawMessage, error) {
-	var object map[string]json.RawMessage
-	if err := json.Unmarshal(data, &object); err != nil || object == nil {
+func dependencyObject(raw []byte, optional bool) (map[string]json.RawMessage, error) {
+	var fields map[string]json.RawMessage
+	if optional && (len(raw) == 0 || string(raw) == "null") {
+		return nil, nil
+	}
+	if json.Unmarshal(raw, &fields) != nil || fields == nil {
 		return nil, errRuntimeDependencies
 	}
-	return object, nil
+	return fields, nil
 }
 
-func dependencyPath(value json.RawMessage) (string, error) {
-	if len(value) == 0 {
-		return "", nil
-	}
+func dependencyPath(raw json.RawMessage) (string, error) {
 	var path string
-	if err := json.Unmarshal(value, &path); err != nil {
+	if len(raw) != 0 && json.Unmarshal(raw, &path) != nil {
 		return "", errRuntimeDependencies
 	}
 	path = expandHome(path)
@@ -169,63 +155,52 @@ func (g diskGuard) retainedDependencies() ([]string, error) {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	for _, line := range strings.Split(string(data), "\n") {
+	for line := range strings.SplitSeq(string(data), "\n") {
 		if path := strings.TrimSpace(line); path != "" {
-			path = expandHome(path)
-			if !filepath.IsAbs(path) {
-				path = filepath.Join(g.root, path)
-			}
-			protected = append(protected, canonicalPath(path))
+			protected = append(protected, canonicalPath(relativeTo(g.root, expandHome(path))))
 		}
 	}
 	configPath := filepath.Join(g.root, ".local/daily/runtime.json")
 	data, err = os.ReadFile(configPath)
-	if errors.Is(err, os.ErrNotExist) {
-		if _, statErr := os.Lstat(configPath); errors.Is(statErr, os.ErrNotExist) {
-			return protected, nil
-		}
+	if errors.Is(err, os.ErrNotExist) && missingPath(configPath) {
+		return protected, nil
 	}
 	if err != nil {
 		return nil, errRuntimeDependencies
 	}
-	config, err := readJSONObject(data)
+	config, err := dependencyObject(data, false)
 	if err != nil {
 		return nil, err
 	}
 	protected = append(protected, canonicalPath(configPath))
-	add := func(object map[string]json.RawMessage, keys ...string) error {
-		for _, key := range keys {
-			path, err := dependencyPath(object[key])
-			if err != nil {
-				return err
-			}
-			if path != "" {
-				protected = append(protected, canonicalPath(path))
+	add := func(raw json.RawMessage) error {
+		path, err := dependencyPath(raw)
+		if path != "" {
+			protected = append(protected, canonicalPath(path))
+		}
+		return err
+	}
+	configKeys := []string{"store_root", "official_data", "official_source", "official_archive", "python", "graph_assets",
+		"service_environment_file", "token_file", "completion_token_file", "codex_executable", "auth_home", "opencode_plugin_dir"}
+	projectKeys := []string{"plugin_dir", "registry_file", "management_token_file"}
+	fields := config
+	for _, scope := range []struct {
+		keys  []string
+		child string
+	}{{configKeys, "project_control"}, {projectKeys, "agent_control_token_files"}} {
+		for _, key := range scope.keys {
+			if err := add(fields[key]); err != nil {
+				return nil, err
 			}
 		}
-		return nil
-	}
-	if err := add(config, "store_root", "official_data", "official_source", "official_archive", "python", "graph_assets", "service_environment_file", "token_file", "completion_token_file", "codex_executable", "auth_home", "opencode_plugin_dir"); err != nil {
-		return nil, err
-	}
-	if raw := config["project_control"]; len(raw) != 0 && string(raw) != "null" {
-		project, err := readJSONObject(raw)
+		fields, err = dependencyObject(fields[scope.child], true)
 		if err != nil {
 			return nil, err
 		}
-		if err := add(project, "plugin_dir", "registry_file", "management_token_file"); err != nil {
+	}
+	for _, raw := range fields {
+		if err := add(raw); err != nil {
 			return nil, err
-		}
-		if raw := project["agent_control_token_files"]; len(raw) != 0 && string(raw) != "null" {
-			tokens, err := readJSONObject(raw)
-			if err != nil {
-				return nil, err
-			}
-			for key := range tokens {
-				if err := add(tokens, key); err != nil {
-					return nil, err
-				}
-			}
 		}
 	}
 	if path, _ := dependencyPath(config["service_environment_file"]); path != "" {
@@ -233,12 +208,14 @@ func (g diskGuard) retainedDependencies() ([]string, error) {
 		if err != nil {
 			return nil, errRuntimeDependencies
 		}
-		environment, err := readJSONObject(data)
+		fields, err := dependencyObject(data, false)
 		if err != nil {
 			return nil, err
 		}
-		if err := add(environment, "HF_HOME", "ENOLA_PATH", "TIKTOKEN_CACHE_DIR"); err != nil {
-			return nil, err
+		for _, key := range []string{"HF_HOME", "ENOLA_PATH", "TIKTOKEN_CACHE_DIR"} {
+			if err := add(fields[key]); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return protected, nil
@@ -266,15 +243,10 @@ func longLivedDev(args []string) bool {
 	if len(args) == 0 || !isScript(args[0], "dev.py") {
 		return false
 	}
-	skipValue := false
-	for _, arg := range args[1:] {
-		if skipValue {
-			skipValue = false
-			continue
-		}
-		switch arg {
+	for i := 1; i < len(args); i++ {
+		switch arg := args[i]; arg {
 		case "--config", "--component-root", "--uv":
-			skipValue = true
+			i++
 		default:
 			if !strings.HasPrefix(arg, "-") {
 				return arg == "start" || arg == "setup"
@@ -282,6 +254,11 @@ func longLivedDev(args []string) bool {
 		}
 	}
 	return true
+}
+
+func shellName(name string) bool { return name == "sh" || name == "bash" || name == "zsh" }
+func devtoolName(path string) bool {
+	return filepath.Base(path) == "devtool" || isScript(path, "devtool.sh")
 }
 
 func (g diskGuard) otherTasks(processes []string) bool {
@@ -296,23 +273,25 @@ func (g diskGuard) otherTasks(processes []string) bool {
 		}
 		args := tokens[1:]
 		name := filepath.Base(args[0])
-		if strings.Contains(name, "python") && isScript(args[1], "task.py") {
+		switch {
+		case strings.Contains(name, "python") && isScript(args[1], "task.py"):
 			if !longLivedDev(args[2:]) {
 				return true
 			}
 			continue
-		}
-		if (name == "sh" || name == "bash" || name == "zsh") && isScript(args[1], "devtool.sh") {
+		case shellName(name) && isScript(args[1], "devtool.sh"):
 			args = args[1:]
 		}
-		if len(args) < 2 || (filepath.Base(args[0]) != "devtool" && !isScript(args[0], "devtool.sh")) {
-			continue
-		}
-		if args[1] == "go-exec" || (args[1] == "task" && !longLivedDev(args[2:])) {
+		if len(args) >= 2 && devtoolName(args[0]) &&
+			(args[1] == "go-exec" || args[1] == "task" && !longLivedDev(args[2:])) {
 			return true
 		}
 	}
 	return false
+}
+
+func (g diskGuard) inUse(path string, protected, processes []string) bool {
+	return protectedPath(path, protected) || g.busy(path, processes)
 }
 
 func (g diskGuard) busy(path string, processes []string) bool {
@@ -327,18 +306,11 @@ func (g diskGuard) busy(path string, processes []string) bool {
 		if strings.Contains(line, "disk-space") || strings.Contains(line, "python3 -") || strings.Contains(line, "/bin/zsh -lc") {
 			continue
 		}
-		// Identify wrappers by executable, so an unrelated path containing devtool
-		// does not hide a process actually using an artifact.
+		// Match executables, so unrelated artifact paths containing devtool stay protected.
 		fields := strings.Fields(line)
-		if len(fields) >= 2 {
-			switch filepath.Base(fields[1]) {
-			case "devtool", "devtool.sh":
-				continue
-			case "sh", "bash", "zsh":
-				if len(fields) >= 3 && isScript(fields[2], "devtool.sh") {
-					continue
-				}
-			}
+		if len(fields) >= 2 && (filepath.Base(fields[1]) == "devtool" || filepath.Base(fields[1]) == "devtool.sh" ||
+			len(fields) >= 3 && shellName(filepath.Base(fields[1])) && isScript(fields[2], "devtool.sh")) {
+			continue
 		}
 		return true
 	}
@@ -347,17 +319,7 @@ func (g diskGuard) busy(path string, processes []string) bool {
 
 func pruneCleanupReceipts(logDir string, keep int) ([]string, error) {
 	removed := []string{}
-	info, err := os.Lstat(logDir)
-	if errors.Is(err, os.ErrNotExist) {
-		return removed, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	if !info.IsDir() {
-		return removed, nil
-	}
-	entries, err := os.ReadDir(logDir)
+	entries, err := readOptionalDir(logDir)
 	if err != nil {
 		return nil, err
 	}
@@ -390,6 +352,20 @@ type historyCleanup struct {
 	LogicalBytes   uint64   `json:"logical_bytes"`
 }
 
+func (g diskGuard) retainedPackage(build string) (string, error) {
+	data, err := os.ReadFile(g.retained)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	if path := strings.TrimSpace(string(data)); err == nil && path != "" {
+		path = canonicalPath(relativeTo(g.root, path))
+		if info, err := os.Stat(path); err == nil && info.IsDir() && path != build && pathContains(build, path) {
+			return path, nil
+		}
+	}
+	return g.keep, nil
+}
+
 func (g diskGuard) pruneHistory() (historyCleanup, error) {
 	report := historyCleanup{RemovedFiles: []string{}, RemovedBundles: []string{}, SkippedActive: []string{}}
 	processes, err := g.activeArgs()
@@ -406,19 +382,9 @@ func (g diskGuard) pruneHistory() (historyCleanup, error) {
 	}
 	protected = append(protected, trees...)
 	build := filepath.Join(g.root, "build")
-	keep := g.keep
-	data, err := os.ReadFile(g.retained)
-	if err == nil && strings.TrimSpace(string(data)) != "" {
-		candidate := strings.TrimSpace(string(data))
-		if !filepath.IsAbs(candidate) {
-			candidate = filepath.Join(g.root, candidate)
-		}
-		candidate = canonicalPath(candidate)
-		if info, err := os.Stat(candidate); err == nil && info.IsDir() &&
-			candidate != canonicalPath(build) && pathContains(canonicalPath(build), candidate) {
-			keep = candidate
-		}
-	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+	resolvedBuild := canonicalPath(build)
+	keep, err := g.retainedPackage(resolvedBuild)
+	if err != nil {
 		return report, err
 	}
 	protected = append(protected, keep)
@@ -426,7 +392,6 @@ func (g diskGuard) pruneHistory() (historyCleanup, error) {
 	if err != nil {
 		return report, err
 	}
-	resolvedBuild := canonicalPath(build)
 	for _, line := range mapped {
 		path, ok := strings.CutPrefix(line, "n")
 		if !ok || !filepath.IsAbs(path) {
@@ -440,29 +405,19 @@ func (g diskGuard) pruneHistory() (historyCleanup, error) {
 		}
 	}
 	var targets []string
-	for _, dir := range []string{build, g.tempDir} {
-		info, err := os.Lstat(dir)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return report, err
-		}
-		if !info.IsDir() {
-			continue
-		}
-		entries, err := os.ReadDir(dir)
+	for _, location := range []struct{ dir, prefix string }{{build, ""}, {g.tempDir, "memlane-"}} {
+		entries, err := readOptionalDir(location.dir)
 		if err != nil {
 			return report, err
 		}
 		for _, entry := range entries {
-			if entry.IsDir() && (dir == build || strings.HasPrefix(entry.Name(), "memlane-")) {
-				targets = append(targets, filepath.Join(dir, entry.Name()))
+			if entry.IsDir() && (location.dir == build || strings.HasPrefix(entry.Name(), location.prefix)) {
+				targets = append(targets, filepath.Join(location.dir, entry.Name()))
 			}
 		}
 	}
 	for _, target := range targets {
-		if protectedPath(target, protected) || g.busy(target, processes) {
+		if g.inUse(target, protected, processes) {
 			report.SkippedActive = append(report.SkippedActive, target)
 			continue
 		}
@@ -470,24 +425,12 @@ func (g diskGuard) pruneHistory() (historyCleanup, error) {
 			if err != nil {
 				return err
 			}
-			if entry.IsDir() {
-				if entry.Name() == ".git" {
-					return filepath.SkipDir
-				}
-				if strings.HasPrefix(entry.Name(), "Memlane") && strings.HasSuffix(entry.Name(), ".app") {
-					if g.busy(path, processes) {
-						report.SkippedActive = append(report.SkippedActive, path)
-					} else {
-						if err := os.RemoveAll(path); err != nil {
-							return err
-						}
-						report.RemovedBundles = append(report.RemovedBundles, path)
-					}
-					return filepath.SkipDir
-				}
-				return nil
-			}
-			if entry.Type()&os.ModeSymlink != 0 {
+			switch name := entry.Name(); {
+			case entry.IsDir() && name == ".git":
+				return filepath.SkipDir
+			case entry.IsDir() && strings.HasPrefix(name, "Memlane") && strings.HasSuffix(name, ".app"):
+				return report.pruneBundle(path, g.busy(path, processes))
+			case entry.IsDir(), entry.Type()&os.ModeSymlink != 0:
 				return nil
 			}
 			switch strings.ToLower(filepath.Ext(path)) {
@@ -514,6 +457,17 @@ func (g diskGuard) pruneHistory() (historyCleanup, error) {
 	return report, nil
 }
 
+func (r *historyCleanup) pruneBundle(path string, busy bool) error {
+	if busy {
+		r.SkippedActive = append(r.SkippedActive, path)
+	} else if err := os.RemoveAll(path); err != nil {
+		return err
+	} else {
+		r.RemovedBundles = append(r.RemovedBundles, path)
+	}
+	return filepath.SkipDir
+}
+
 func (g diskGuard) trimCaches(limit uint64) ([]string, error) {
 	protected, err := g.retainedDependencies()
 	if err != nil {
@@ -523,15 +477,12 @@ func (g diskGuard) trimCaches(limit uint64) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	for _, line := range processes {
+	if slices.ContainsFunc(processes, func(line string) bool {
 		fields := strings.Fields(line)
-		if len(fields) < 2 || !pathContains(g.root, fields[1]) {
-			continue
-		}
-		switch filepath.Base(fields[1]) {
-		case "go", "rustc", "cargo", "uv":
-			return []string{compilerDeferred}, nil
-		}
+		return len(fields) >= 2 && pathContains(g.root, fields[1]) &&
+			slices.Contains([]string{"go", "rustc", "cargo", "uv"}, filepath.Base(fields[1]))
+	}) {
+		return []string{compilerDeferred}, nil
 	}
 	removed := []string{}
 	cache := filepath.Join(g.root, ".cache")
@@ -542,14 +493,11 @@ func (g diskGuard) trimCaches(limit uint64) ([]string, error) {
 	}
 	for _, name := range []string{"go-build", "cognee-target", "cognee-service-build", "python-worker-build", "uv", "swift-icon"} {
 		path := filepath.Join(cache, name)
-		info, err := os.Lstat(path)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
+		directory, err := optionalDirectory(path)
 		if err != nil {
 			return removed, err
 		}
-		if !info.IsDir() || protectedPath(path, protected) || g.busy(path, processes) {
+		if !directory || g.inUse(path, protected, processes) {
 			continue
 		}
 		size, err := g.dirSize(cache)
@@ -580,11 +528,11 @@ func lockExclusive(path string) (*os.File, error) {
 		return nil, err
 	}
 	for {
-		err = syscall.Flock(int(file.Fd()), syscall.LOCK_EX)
-		if err == nil {
+		switch err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX); err {
+		case nil:
 			return file, nil
-		}
-		if !errors.Is(err, syscall.EINTR) {
+		case syscall.EINTR:
+		default:
 			file.Close()
 			return nil, err
 		}
@@ -592,11 +540,7 @@ func lockExclusive(path string) (*os.File, error) {
 }
 
 func (g diskGuard) run(prune, finish bool) int {
-	if err := g.check(prune, finish); err != nil {
-		fmt.Fprintln(g.stderr, err)
-		return 1
-	}
-	return 0
+	return reportError(g.stderr, g.check(prune, finish))
 }
 
 func (g diskGuard) check(prune, finish bool) error {
@@ -615,9 +559,8 @@ func (g diskGuard) check(prune, finish bool) error {
 		return err
 	}
 	deferred := g.otherTasks(processes)
-	if deferred {
-		report["cache_cleanup"] = []string{cleanupDeferred}
-	} else {
+	report["cache_cleanup"] = []string{cleanupDeferred}
+	if !deferred {
 		if prune {
 			history, err := g.pruneHistory()
 			if err != nil {
@@ -627,7 +570,7 @@ func (g diskGuard) check(prune, finish bool) error {
 		}
 		limit := 10 * gib
 		if finish {
-			limit = 8 * gib
+			limit -= 2 * gib
 		}
 		removed, err := g.trimCaches(limit)
 		if err != nil {
@@ -643,11 +586,8 @@ func (g diskGuard) check(prune, finish bool) error {
 	if prune || finish {
 		logDir := filepath.Join(g.root, "build/disk-cleanup")
 		if prune || !deferred {
-			data, err := json.MarshalIndent(report, "", "  ")
-			if err != nil {
-				return err
-			}
-			if err := writeChanged(filepath.Join(logDir, g.now().Format("20060102-150405")+".json"), append(data, '\n')); err != nil {
+			receipt := filepath.Join(logDir, g.now().Format("20060102-150405")+".json")
+			if err := writeReceipt(receipt, report); err != nil {
 				return err
 			}
 		}
@@ -669,19 +609,12 @@ func runDiskSpace(args []string) int {
 	flags := flag.NewFlagSet("disk-space", flag.ContinueOnError)
 	prune := flags.Bool("prune-history", false, "prune unused historical build artifacts")
 	finish := flags.Bool("finish", false, "trim caches after a managed task")
-	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
-		return 0
-	} else if err != nil {
-		return 2
+	if code, ok := parseFlags(flags, args); !ok {
+		return code
 	}
 	if flags.NArg() != 0 {
 		flags.Usage()
 		return 2
 	}
-	root, err := repoRoot()
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
-	return newDiskGuard(root).run(*prune, *finish)
+	return inRepo(func(root string) int { return newDiskGuard(root).run(*prune, *finish) })
 }

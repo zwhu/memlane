@@ -1,6 +1,7 @@
 package setupcli
 
 import (
+	"cmp"
 	"errors"
 	"path/filepath"
 	"slices"
@@ -8,21 +9,11 @@ import (
 	"github.com/zwhu/memlane/internal/bootstrap"
 	"github.com/zwhu/memlane/internal/controlplane"
 	"github.com/zwhu/memlane/internal/supervisor"
+	"github.com/zwhu/memlane/kit/aiinstaller/cli"
 )
 
 func (s *session) repair() {
-	switch s.options.target {
-	case "stale-daemon":
-		s.repairStaleDaemon()
-	case "stale-owner":
-		s.repairStaleOwner()
-	case "pending-ops":
-		s.repairPending()
-	case "trae-hooks":
-		s.repairHooks()
-	case "upgrade":
-		s.repairUpgrade()
-	}
+	s.options.repair.run(s)
 }
 
 func (s *session) upgradeCleanupOptions(owner bootstrap.OwnerRuntimeStatus) bootstrap.UpgradeCleanupOptions {
@@ -56,31 +47,27 @@ func upgradeCleanupSummaryFromPlan(plan bootstrap.UpgradeCleanupPlan) *upgradeCl
 
 func (s *session) repairUpgrade() {
 	owner, ok := s.inspectOwner()
-	if !ok {
-		return
-	}
-	if !s.upgradeOwnerReady(owner) {
+	if !ok || !s.upgradeOwnerReady(owner) {
 		return
 	}
 	opts := s.upgradeCleanupOptions(owner)
 	plan, err := s.PlanUpgradeCleanupFn(opts)
 	if err != nil {
-		s.block(ExitFatal, "upgrade_cleanup_inspection_failed")
+		s.Block(ExitFatal, "upgrade_cleanup_inspection_failed")
 		return
 	}
 	s.Artifacts.ReviewedSHA = plan.PlanSHA
 	s.Artifacts.UpgradeCleanup = upgradeCleanupSummaryFromPlan(plan)
-	if !s.has("apply") {
+	if !s.applying() {
 		if plan.NeedsCleanup {
-			s.block(ExitActionRequired, "legacy_upgrade_artifacts_present")
+			s.Block(ExitActionRequired, "legacy_upgrade_artifacts_present")
 			if s.Environment.StoreMode != "external_readonly" {
 				s.action(confirmation, "repair", "upgrade", "--reviewed-sha", plan.PlanSHA, "--apply")
 			}
 		}
 		return
 	}
-	if s.get("reviewed-sha") != plan.PlanSHA {
-		s.block(ExitPreflightBlocked, "reviewed_sha_mismatch")
+	if !s.matchReviewedSHA(plan.PlanSHA) {
 		return
 	}
 	if !plan.NeedsCleanup {
@@ -90,13 +77,13 @@ func (s *session) repairUpgrade() {
 	res, err := s.ApplyUpgradeCleanupFn(s.ctx, opts, s.get("reviewed-sha"))
 	switch {
 	case errors.Is(err, bootstrap.ErrUpgradeCleanupPlanChanged):
-		s.block(ExitPreflightBlocked, "reviewed_sha_mismatch")
+		s.Block(ExitPreflightBlocked, "reviewed_sha_mismatch")
 		return
-	case errors.Is(err, supervisor.ErrUpgradeLocked), errors.Is(err, supervisor.ErrOwnerBusy), errors.Is(err, supervisor.ErrOwnerLocked):
+	case ownerBusy(err):
 		s.runtimeBusy("owner_busy")
 		return
 	case err != nil:
-		s.block(ExitFatal, "upgrade_cleanup_failed")
+		s.Block(ExitFatal, "upgrade_cleanup_failed")
 		return
 	}
 	s.Artifacts.UpgradeCleanup.Applied = res.Applied
@@ -113,24 +100,18 @@ func (s *session) repairStaleDaemon() {
 	if !s.upgradeOwnerReady(owner) {
 		return
 	}
-	if !s.has("apply") {
+	if !s.applying() {
 		if owner.StaleVersionDetected {
 			s.ownerAdvice(owner)
 		}
 		return
 	}
-	if !s.matchFingerprint() {
-		return
-	}
-	if !owner.StaleVersionDetected {
-		return
-	}
-	if !s.loadSelections() {
+	if !s.matchFingerprint() || !owner.StaleVersionDetected || !s.loadSelections() {
 		return
 	}
 	opts, err := s.localOptions()
 	if err != nil {
-		s.block(ExitFatal, "component_environment_unavailable")
+		s.Block(ExitFatal, "component_environment_unavailable")
 		return
 	}
 	prepared, err := s.PrepareRuntimeForUpgradeFn(s.ctx, s.configPath, s.Executable, s.runtimeAssets, opts)
@@ -138,38 +119,38 @@ func (s *session) repairStaleDaemon() {
 	case errors.Is(err, bootstrap.ErrPreparationBusy):
 		s.runtimeBusy("runtime_preparation_busy")
 		return
-	case errors.Is(err, supervisor.ErrUpgradeLocked), errors.Is(err, supervisor.ErrOwnerBusy), errors.Is(err, supervisor.ErrOwnerLocked):
+	case ownerBusy(err):
 		s.runtimeBusy("owner_busy")
 		return
 	case err != nil:
-		s.block(ExitFatal, "runtime_preparation_failed")
+		s.Block(ExitFatal, "runtime_preparation_failed")
 		return
 	}
 	s.ownerMutationError(s.RestartStaleOwnerFn(s.ctx, prepared, owner.OwnerFingerprint, s.runtimeAssets))
 }
 
 func (s *session) matchFingerprint() bool {
-	if s.Daemon.OwnerFingerprint == "" || s.get("owner-fingerprint") != s.Daemon.OwnerFingerprint {
-		s.block(ExitPreflightBlocked, "owner_fingerprint_mismatch")
-		return false
-	}
-	return true
+	return !s.reject(s.Daemon.OwnerFingerprint == "" || s.get("owner-fingerprint") != s.Daemon.OwnerFingerprint, ExitPreflightBlocked, "owner_fingerprint_mismatch")
 }
 
 func (s *session) ownerMutationError(err error) {
 	switch {
 	case err == nil:
 	case errors.Is(err, supervisor.ErrOwnerFingerprintMismatch), errors.Is(err, supervisor.ErrOwnerProcessChanged):
-		s.block(ExitPreflightBlocked, "owner_fingerprint_mismatch")
-	case errors.Is(err, supervisor.ErrOwnerLocked), errors.Is(err, supervisor.ErrOwnerBusy), errors.Is(err, supervisor.ErrUpgradeLocked):
+		s.Block(ExitPreflightBlocked, "owner_fingerprint_mismatch")
+	case ownerBusy(err):
 		s.runtimeBusy("owner_busy")
 	case errors.Is(err, supervisor.ErrRecoveryRefused):
-		s.block(ExitNeedsReview, "owner_recovery_refused")
+		s.Block(ExitNeedsReview, "owner_recovery_refused")
 	case errors.Is(err, supervisor.ErrOwnerMismatch):
-		s.block(ExitFatal, "owner_mismatch")
+		s.Block(ExitFatal, "owner_mismatch")
 	default:
-		s.block(ExitFatal, "owner_operation_failed")
+		s.Block(ExitFatal, "owner_operation_failed")
 	}
+}
+
+func ownerBusy(err error) bool {
+	return errors.Is(err, supervisor.ErrUpgradeLocked) || errors.Is(err, supervisor.ErrOwnerBusy) || errors.Is(err, supervisor.ErrOwnerLocked)
 }
 
 func (s *session) repairStaleOwner() {
@@ -181,8 +162,8 @@ func (s *session) repairStaleOwner() {
 	case owner.OwnerLocked:
 		s.runtimeBusy("owner_locked")
 	case !owner.HasReceipt:
-	case !s.has("apply"):
-		s.block(ExitActionRequired, "stale_owner_receipt")
+	case !s.applying():
+		s.Block(ExitActionRequired, "stale_owner_receipt")
 		s.action(confirmation, "repair", "stale-owner", "--apply")
 	default:
 		_, err := s.RecoverStaleOwnerFn(s.ctx, s.configPath)
@@ -200,8 +181,8 @@ func (s *session) repairPending() {
 		return !op.IsConnection() || id != "" && op.Operation != id
 	})
 	if len(ops) == 0 {
-		if s.has("apply") {
-			s.block(ExitInvalidArguments, "unknown_pending_operation")
+		if s.applying() {
+			s.Block(ExitInvalidArguments, "unknown_pending_operation")
 		}
 		return
 	}
@@ -209,18 +190,16 @@ func (s *session) repairPending() {
 	if client == nil {
 		return
 	}
-	if !s.has("apply") {
+	if !s.applying() {
 		reconcilable := false
 		var reviewOps []controlplane.UIOperation
 		for _, op := range ops {
 			res, err := client.PreviewReconcilePendingOperationFor(s.ctx, op.Operation, op.Profile, op.ConnectionAction())
 			if err == nil && previewReconcilable(res) {
 				reconcilable = true
-				if s.Environment.StoreMode != "external_readonly" {
-					s.action(confirmation, "repair", "pending-ops", "--operation-id", op.Operation, "--apply")
-				}
+				s.pendingApplyAdvice(op.Operation)
 			} else {
-				s.Blockers = append(s.Blockers, blocker{Code: "pending_connection_operation_ambiguous", Status: statuses[ExitNeedsReview]})
+				s.Blockers = append(s.Blockers, cli.Blocker{Code: "pending_connection_operation_ambiguous", Status: statuses[ExitNeedsReview]})
 				reviewOps = append(reviewOps, op)
 			}
 			if id != "" {
@@ -237,7 +216,7 @@ func (s *session) repairPending() {
 			}
 		}
 		if reconcilable {
-			s.block(ExitActionRequired, "pending_connection_operation")
+			s.Block(ExitActionRequired, "pending_connection_operation")
 		} else {
 			s.ExitCode = ExitNeedsReview
 		}
@@ -245,34 +224,25 @@ func (s *session) repairPending() {
 	}
 
 	s.operation(id)
-	dir, err := client.Connections(s.ctx, false)
-	if err != nil {
-		s.controlFailure(err)
+	dir, ok := s.readConnectionDirectory(client, false)
+	if !ok {
 		return
 	}
 	op := ops[0]
 	res, err := client.ReconcilePendingOperationFor(s.ctx, op.Operation, dir.Revision, op.Profile, op.ConnectionAction())
-	switch {
-	case revisionConflict(err):
-		s.block(ExitPreflightBlocked, "revision_conflict")
-	case err != nil:
-		s.block(ExitNeedsReview, "pending_connection_operation_ambiguous")
-		s.pendingReviewAdvice(op, dir)
-	default:
-		s.Artifacts.ConnectionOperation = receiptSummary(id, res)
-		if !terminalReceiptMatches(res, op) || !(res.SafeToUnlock || res.Reconciled || res.AlreadyComplete) {
-			s.block(ExitNeedsReview, "pending_connection_operation_ambiguous")
-			s.pendingReviewAdvice(op, dir)
-			return
-		}
-		if err := controlplane.FinishUIOperation(s.opsDir, id); err != nil {
-			s.block(ExitNeedsReview, "connection_operation_cleanup_failed")
-			return
-		}
-		s.Connections.Pending = slices.DeleteFunc(s.Connections.Pending, func(summary operationSummary) bool {
-			return summary.ID == id
-		})
+	if revisionConflict(err) {
+		s.Block(ExitPreflightBlocked, "revision_conflict")
+		return
 	}
+	if err == nil {
+		s.Artifacts.ConnectionOperation = receiptSummary(id, res)
+	}
+	if s.reject(err != nil || !terminalReceiptMatches(res, op) || !(res.SafeToUnlock || res.Reconciled || res.AlreadyComplete),
+		ExitNeedsReview, "pending_connection_operation_ambiguous") {
+		s.pendingReviewAdvice(op, dir)
+		return
+	}
+	s.finishPendingConnection(id, "connection_operation_cleanup_failed")
 }
 
 func safeHookEvents(events []string) []string {
@@ -310,13 +280,8 @@ func (s *session) repairHooks() {
 		s.configureHostHooks("trae_ide", true)
 		return
 	}
-	client := s.requireClient()
-	if client == nil {
-		return
-	}
-	dir, err := client.Connections(s.ctx, false)
-	if err != nil {
-		s.controlFailure(err)
+	client, dir, ok := s.requireConnectionDirectory()
+	if !ok {
 		return
 	}
 	row, ok := s.target(dir, "trae_ide")
@@ -324,39 +289,32 @@ func (s *session) repairHooks() {
 		return
 	}
 	res, err := client.PreviewRepairTraeHooks(s.ctx, row.ID)
-	if err != nil {
-		s.controlFailure(err)
+	if !s.controlOK(err) {
 		return
 	}
-	sha := res.ReviewedSHA
-	if sha == "" {
-		sha = res.ProposedSHA256
-	}
-	s.Artifacts.ReviewedSHA = safeHash(sha, false)
+	sha := cmp.Or(res.ReviewedSHA, res.ProposedSHA256)
+	s.Artifacts.ReviewedSHA = cli.SafeHash(sha, false)
 	s.showHookRepair(res)
 	switch {
 	case !res.NeedsHookRepair:
-		if s.has("apply") && sha != s.get("reviewed-sha") {
-			s.block(ExitPreflightBlocked, "reviewed_sha_mismatch")
+		if s.applying() && sha != s.get("reviewed-sha") {
+			s.Block(ExitPreflightBlocked, "reviewed_sha_mismatch")
 		}
 	case !res.Repairable:
-		s.block(ExitNeedsReview, "trae_hooks_not_repairable")
+		s.Block(ExitNeedsReview, "trae_hooks_not_repairable")
 	case len(res.Blockers) != 0:
 		for _, item := range res.Blockers {
-			s.block(ExitPreflightBlocked, knownBlocker(item.Code))
+			s.Block(ExitPreflightBlocked, knownBlocker(item.Code))
 		}
-	case !s.has("apply"):
-		s.block(ExitActionRequired, "trae_hooks_repair_required")
+	case !s.applying():
+		s.Block(ExitActionRequired, "trae_hooks_repair_required")
 		if s.Artifacts.ReviewedSHA != "" {
 			s.action(confirmation, "repair", "trae-hooks", "--apply", "--instance-id", row.ID, "--reviewed-sha", s.Artifacts.ReviewedSHA)
 		}
 	case sha == "" || sha != s.get("reviewed-sha"):
-		s.block(ExitPreflightBlocked, "reviewed_sha_mismatch")
+		s.Block(ExitPreflightBlocked, "reviewed_sha_mismatch")
 	default:
-		revision := res.Revision
-		if revision == 0 {
-			revision = dir.Revision
-		}
+		revision := cmp.Or(res.Revision, dir.Revision)
 		if !s.recordMutation(client, row.ID, "connection_repair_trae_hooks", revision, func(opID string) error {
 			var err error
 			res, err = client.RepairTraeHooks(s.ctx, row.ID, revision, opID, sha)
@@ -382,8 +340,8 @@ func (s *session) stop() {
 	switch {
 	case owner.State == "stopped":
 		return
-	case s.has("apply") && owner.DeveloperCheckout:
-		s.block(ExitFatal, "developer_checkout")
+	case s.applying() && owner.DeveloperCheckout:
+		s.Block(ExitFatal, "developer_checkout")
 		return
 	case owner.State == "starting" || owner.OwnerPhase == "starting":
 		s.runtimeBusy("daemon_starting")
@@ -391,8 +349,8 @@ func (s *session) stop() {
 	case owner.State == "stale_owner" || owner.State == "mismatch":
 		s.ownerAdvice(owner)
 		return
-	case !s.has("apply"):
-		s.block(ExitActionRequired, "daemon_stop_confirmation_required")
+	case !s.applying():
+		s.Block(ExitActionRequired, "daemon_stop_confirmation_required")
 		if s.Daemon.OwnerFingerprint != "" && !owner.DeveloperCheckout {
 			s.action(confirmation, "stop", "--apply", "--owner-fingerprint", s.Daemon.OwnerFingerprint)
 		}
@@ -409,20 +367,20 @@ func (s *session) stop() {
 		return
 	}
 	if owner, ok := s.inspectOwner(); ok && (owner.OwnerLocked || owner.State != "stopped") {
-		s.block(ExitNeedsReview, "daemon_stop_unconfirmed")
+		s.Block(ExitNeedsReview, "daemon_stop_unconfirmed")
 	}
 }
 
 func (s *session) upgradeOwnerReady(owner bootstrap.OwnerRuntimeStatus) bool {
 	switch {
 	case owner.DeveloperCheckout:
-		s.block(ExitFatal, "developer_checkout")
+		s.Block(ExitFatal, "developer_checkout")
 		return false
 	case owner.OwnerPhase == "starting" || owner.State == "starting":
 		s.runtimeBusy("daemon_starting")
 		return false
 	case owner.State == "mismatch":
-		s.block(ExitNeedsReview, "owner_mismatch")
+		s.Block(ExitNeedsReview, "owner_mismatch")
 		return false
 	}
 	return true

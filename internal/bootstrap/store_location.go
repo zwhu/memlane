@@ -61,7 +61,7 @@ func CheckProspectiveStoreLocation(componentRoot, configPath string) error {
 	if err != nil {
 		return err
 	}
-	return validateComponentLocation(EnvironmentOptions{Root: root, ProtectedStore: store})
+	return validateComponentLocation(root, store)
 }
 
 // PrepareDefaultStoreParent creates only the private parent, so the desktop can

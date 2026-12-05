@@ -12,6 +12,7 @@ import (
 
 	"github.com/zwhu/memlane/internal/bootstrap"
 	"github.com/zwhu/memlane/internal/controlplane"
+	"github.com/zwhu/memlane/kit/aiinstaller/cli"
 )
 
 var (
@@ -30,10 +31,10 @@ func (s *session) configureGeneration() {
 	ctx, cancel := context.WithTimeout(s.ctx, 8*time.Minute)
 	defer cancel()
 	configurator := generationConfigurator{session: s, ctx: ctx}
-	if s.has("apply") && s.config.First != nil {
+	if s.applying() && s.config.First != nil {
 		pending, err := bootstrap.PendingFirstActivation(s.configPath)
 		if err != nil {
-			s.block(ExitNeedsReview, "generation_activation_unconfirmed")
+			s.Block(ExitNeedsReview, "generation_activation_unconfirmed")
 			return
 		}
 		if pending != nil {
@@ -42,10 +43,7 @@ func (s *session) configureGeneration() {
 		}
 	}
 	configurator.client = s.requireClient()
-	if configurator.client == nil {
-		return
-	}
-	if !configurator.read() {
+	if configurator.client == nil || !configurator.read() {
 		return
 	}
 	if s.config.First != nil {
@@ -53,7 +51,7 @@ func (s *session) configureGeneration() {
 			s.Generation.InitializationComplete = complete
 		}
 	}
-	if !s.has("apply") {
+	if !s.applying() {
 		s.HumanSteps = append(s.HumanSteps, "新增直连 API 配置或录入凭据请在 Memlane 的「记忆提炼」设置中操作。")
 		return
 	}
@@ -63,15 +61,15 @@ func (s *session) configureGeneration() {
 		return
 	}
 	row, ok := configurator.row(ref)
-	if !ok || safeHash(row.Digest, false) == "" {
-		s.block(ExitNeedsReview, "generation_profile_unconfirmed")
+	if !ok || cli.SafeHash(row.Digest, false) == "" {
+		s.Block(ExitNeedsReview, "generation_profile_unconfirmed")
 		return
 	}
 	initial := s.config.First != nil && s.config.First.Setup
 	if !initial && configurator.reconcileHandoffs(ref, row.Digest) {
 		return
 	}
-	if configurator.isActive(ref) {
+	if matchesGenerationRef(configurator.directory.Active, ref) {
 		if s.Generation.InitializationComplete {
 			s.clearDeferredReceipt()
 		}
@@ -86,17 +84,14 @@ func (s *session) configureGeneration() {
 		if !ok {
 			return
 		}
-		matchingNext := configurator.directory.Next != nil && *configurator.directory.Next == ref
+		matchingNext := matchesGenerationRef(configurator.directory.Next, ref)
 		alreadyValidated = (matchingNext || pendingNext != "") && configurator.confirmValidation(ref, row)
 		if pendingNext != "" && !alreadyValidated {
-			s.block(ExitNeedsReview, "generation_validation_superseded")
+			s.Block(ExitNeedsReview, "generation_validation_superseded")
 			return
 		}
 	}
-	if !alreadyValidated && !configurator.validate(ref, row.Digest) {
-		return
-	}
-	if !configurator.selectionStillCurrent(ref) {
+	if (!alreadyValidated && !configurator.validate(ref, row.Digest)) || !configurator.selectionStillCurrent(ref) {
 		return
 	}
 	if initial {
@@ -108,7 +103,7 @@ func (s *session) configureGeneration() {
 
 func (s *session) clearDeferredReceipt() {
 	if err := bootstrap.ClearFirstSetupDeferred(s.configPath); err != nil {
-		s.block(ExitNeedsReview, "generation_deferred_receipt_cleanup_failed")
+		s.Block(ExitNeedsReview, "generation_deferred_receipt_cleanup_failed")
 	}
 }
 
@@ -122,8 +117,7 @@ type generationConfigurator struct {
 
 func (g *generationConfigurator) read() bool {
 	directory, err := g.client.GenerationState(g.ctx)
-	if err != nil {
-		g.block(ExitNeedsReview, "generation_directory_unavailable")
+	if g.reject(err != nil, ExitNeedsReview, "generation_directory_unavailable") {
 		return false
 	}
 	g.directory = directory
@@ -140,10 +134,9 @@ func (g *generationConfigurator) read() bool {
 			g.Generation.BridgeOptions = append(g.Generation.BridgeOptions, g.choice(kind, 0, bridge))
 		}
 	}
-	for id := range directory.Profiles {
+	for id, rows := range directory.Profiles {
 		if safeGenerationID(id) != "" {
-			row, ok := latestGenerationProfile(directory.Profiles[id])
-			if ok {
+			if row, ok := latestGenerationProfile(rows); ok {
 				g.Generation.SavedProfiles = append(g.Generation.SavedProfiles, g.choice(id, row.Revision, row.Profile))
 			}
 		}
@@ -196,15 +189,11 @@ func (g *generationConfigurator) row(ref controlplane.GenerationRef) (controlpla
 	return controlplane.GenerationRow{}, false
 }
 
-func (g *generationConfigurator) isActive(ref controlplane.GenerationRef) bool {
-	return g.directory.Active != nil && *g.directory.Active == ref
-}
-
 func (g *generationConfigurator) target() (controlplane.GenerationRef, bool) {
 	if id := g.get("saved-profile"); id != "" {
 		row, ok := latestGenerationProfile(g.directory.Profiles[id])
 		if !ok || safeGenerationID(id) == "" {
-			g.block(ExitActionRequired, "generation_saved_profile_unavailable")
+			g.Block(ExitActionRequired, "generation_saved_profile_unavailable")
 			return controlplane.GenerationRef{}, false
 		}
 		return controlplane.GenerationRef{ID: id, Revision: row.Revision}, true
@@ -213,7 +202,7 @@ func (g *generationConfigurator) target() (controlplane.GenerationRef, bool) {
 	kind := g.get("bridge")
 	profile, found := g.directory.AgentBridges[kind]
 	if !isAgent(kind) || !found || profile.Model == "" {
-		g.block(ExitActionRequired, "generation_bridge_unavailable")
+		g.Block(ExitActionRequired, "generation_bridge_unavailable")
 		return controlplane.GenerationRef{}, false
 	}
 	id := "agent-" + kind
@@ -228,25 +217,20 @@ func (g *generationConfigurator) target() (controlplane.GenerationRef, bool) {
 		return ref, g.reconcileSelection("save", ref, row.Digest)
 	}
 	if !g.activeUnchanged() {
-		g.block(ExitNeedsReview, "generation_active_changed")
+		g.Block(ExitNeedsReview, "generation_active_changed")
 		return controlplane.GenerationRef{}, false
 	}
-	payload := map[string]any{"profile": controlplane.GenerationProfile{
+	selected := controlplane.GenerationProfile{
 		Mode: "agent_bridge", BridgeKind: kind, Model: profile.Model, BridgeProvider: profile.BridgeProvider,
-	}}
-	var receipt generationSelectionReceipt
-	pending, ok := g.unregisteredSelection("save", ref)
-	if !ok {
-		return controlplane.GenerationRef{}, false
 	}
-	op, ok := g.mutate("save", pending, http.MethodPut, "/v1/generation/profiles/"+url.PathEscape(id), ref, payload, &receipt)
-	if !ok || !g.read() {
+	receipt, op, ok := g.writeSelection("save", "/v1/generation/profiles/"+url.PathEscape(id), ref, selected)
+	if !ok {
 		return controlplane.GenerationRef{}, false
 	}
 	ref = receipt.Result.GenerationRef
 	row, exists := g.row(ref)
 	if ref.ID != id || !exists || row.Digest == "" || row.Digest != receipt.Result.Digest {
-		g.block(ExitNeedsReview, "generation_save_receipt_unconfirmed")
+		g.Block(ExitNeedsReview, "generation_save_receipt_unconfirmed")
 		return controlplane.GenerationRef{}, false
 	}
 	return ref, g.finish(op)
@@ -267,17 +251,13 @@ func (g *generationConfigurator) activeUnchanged() bool {
 
 func (g *generationConfigurator) selectionStillCurrent(ref controlplane.GenerationRef) bool {
 	latest, ok := latestGenerationProfile(g.directory.Profiles[ref.ID])
-	if !ok || latest.Revision != ref.Revision || !g.activeUnchanged() {
-		g.block(ExitNeedsReview, "generation_selection_changed")
-		return false
-	}
-	return true
+	return !g.reject(!ok || latest.Revision != ref.Revision || !g.activeUnchanged(), ExitNeedsReview, "generation_selection_changed")
 }
 
 func (g *generationConfigurator) confirmValidation(ref controlplane.GenerationRef, row controlplane.GenerationRow) bool {
 	var mostRecent controlplane.GenerationValidation
 	for _, validation := range g.directory.Validations {
-		if validation.Reference != nil && *validation.Reference == ref && validation.Digest == row.Digest &&
+		if matchesGenerationRef(validation.Reference, ref) && validation.Digest == row.Digest &&
 			validation.RegisteredRevision > mostRecent.RegisteredRevision {
 			mostRecent = validation
 		}
@@ -287,42 +267,44 @@ func (g *generationConfigurator) confirmValidation(ref controlplane.GenerationRe
 		(mostRecent.AgentDefaults == nil || *mostRecent.AgentDefaults != actual) {
 		return false
 	}
-	return mostRecent.Status == "passed" && mostRecent.Plain && mostRecent.Schema && mostRecent.Quality
+	return mostRecent.Status == "passed" && passedGenerationChecks(mostRecent)
 }
 
-func (g *generationConfigurator) mutate(kind, op, method, path string, ref controlplane.GenerationRef, payload map[string]any, result any) (string, bool) {
+func passedGenerationChecks(validation controlplane.GenerationValidation) bool {
+	return validation.Plain && validation.Schema && validation.Quality
+}
+
+func matchesGenerationRef(actual *controlplane.GenerationRef, expected controlplane.GenerationRef) bool {
+	return actual != nil && *actual == expected
+}
+
+func (g *generationConfigurator) mutate(kind, op, method, path string, ref controlplane.GenerationRef, profile any, result any) (string, bool) {
 	newOperation := op == ""
 	if newOperation {
 		op = controlplane.NewCLIOperationID()
-		if _, err := controlplane.RecordUIOperation(g.opsDir, controlplane.UIOperation{
-			Operation: op, Kind: kind, Profile: ref.ID, Revision: ref.Revision,
-		}); err != nil {
-			g.block(ExitNeedsReview, "generation_operation_record_failed")
+		entry := controlplane.UIOperation{Operation: op, Kind: kind, Profile: ref.ID, Revision: ref.Revision}
+		if !g.recordOperation(entry, "generation_operation_record_failed") {
 			return "", false
 		}
 	}
 	g.operation(op)
-	payload["operation_id"], payload["expected_revision"] = op, g.directory.Revision
+	payload := map[string]any{"operation_id": op, "expected_revision": g.directory.Revision, "profile": profile}
 	err := g.client.Request(g.ctx, method, path, payload, result)
 	if err != nil {
-		var rejected *controlplane.ControlError
-		if newOperation && errors.As(err, &rejected) && rejected.Status >= 400 && rejected.Status < 500 &&
+		rejected := controlError(err)
+		if newOperation && rejected != nil && rejected.Status >= 400 && rejected.Status < 500 &&
 			rejected.Phase != "post_mutation" && rejected.Code != "operation_id_conflict" {
 			g.finish(op)
-			g.block(ExitActionRequired, "generation_operation_rejected")
+			g.Block(ExitActionRequired, "generation_operation_rejected")
 		} else {
-			g.block(ExitNeedsReview, "generation_operation_unconfirmed")
+			g.Block(ExitNeedsReview, "generation_operation_unconfirmed")
 		}
 	}
 	return op, err == nil
 }
 
 func (g *generationConfigurator) finish(op string) bool {
-	if err := controlplane.FinishUIOperation(g.opsDir, op); err != nil {
-		g.block(ExitNeedsReview, "generation_operation_cleanup_failed")
-		return false
-	}
-	return true
+	return g.finishOperation(op, "generation_operation_cleanup_failed")
 }
 
 func (g *generationConfigurator) validate(ref controlplane.GenerationRef, digest string) bool {
@@ -334,14 +316,13 @@ func (g *generationConfigurator) validate(ref controlplane.GenerationRef, digest
 		g.operation(pending)
 		var validation controlplane.GenerationValidation
 		err := g.client.Request(g.ctx, http.MethodGet, "/v1/generation/validations/"+pending, nil, &validation)
-		var response *controlplane.ControlError
 		switch {
 		case err == nil:
 			return g.confirmValidationOperation(ref, digest, pending)
-		case errors.As(err, &response) && response.IsCode(http.StatusNotFound, "generation_validation_not_found"):
+		case controlCode(err, http.StatusNotFound, "generation_validation_not_found"):
 			// Reuse the persisted ID so a delayed original request cannot register a second validation.
 		default:
-			g.block(ExitNeedsReview, "generation_validation_unconfirmed")
+			g.Block(ExitNeedsReview, "generation_validation_unconfirmed")
 			return false
 		}
 	}
@@ -350,12 +331,8 @@ func (g *generationConfigurator) validate(ref controlplane.GenerationRef, digest
 			Operation string `json:"operation_id"`
 		} `json:"result"`
 	}
-	op, ok := g.mutate("validations", pending, http.MethodPost, "/v1/generation/validations", ref, map[string]any{"profile": ref}, &receipt)
-	if !ok {
-		return false
-	}
-	if receipt.Result.Operation != op {
-		g.block(ExitNeedsReview, "generation_validation_unconfirmed")
+	op, ok := g.mutate("validations", pending, http.MethodPost, "/v1/generation/validations", ref, ref, &receipt)
+	if !ok || g.reject(receipt.Result.Operation != op, ExitNeedsReview, "generation_validation_unconfirmed") {
 		return false
 	}
 	return g.confirmValidationOperation(ref, digest, op)
@@ -364,15 +341,14 @@ func (g *generationConfigurator) validate(ref controlplane.GenerationRef, digest
 func (g *generationConfigurator) confirmValidationOperation(ref controlplane.GenerationRef, digest, op string) bool {
 	var validation controlplane.GenerationValidation
 	for {
-		if err := g.client.Request(g.ctx, http.MethodGet, "/v1/generation/validations/"+op, nil, &validation); err != nil {
-			g.block(ExitNeedsReview, "generation_validation_unconfirmed")
+		if err := g.client.Request(g.ctx, http.MethodGet, "/v1/generation/validations/"+op, nil, &validation); g.reject(err != nil, ExitNeedsReview, "generation_validation_unconfirmed") {
 			return false
 		}
 		if !oneOf(validation.Status, "running", "queued") {
 			break
 		}
 		if g.SleepFn(g.ctx, time.Second) != nil {
-			g.busy("generation_validation_in_progress")
+			g.Busy("generation_validation_in_progress")
 			return false
 		}
 	}
@@ -380,43 +356,34 @@ func (g *generationConfigurator) confirmValidationOperation(ref controlplane.Gen
 		return false
 	}
 	recorded, persisted := g.directory.Validations[op]
-	if validation.Reference == nil || *validation.Reference != ref || validation.Digest != digest ||
-		!persisted || recorded.Digest != digest || recorded.Status != validation.Status {
-		g.block(ExitNeedsReview, "generation_validation_unconfirmed")
+	if g.reject(!matchesGenerationRef(validation.Reference, ref) || validation.Digest != digest ||
+		!persisted || recorded.Digest != digest || recorded.Status != validation.Status ||
+		!oneOf(validation.Status, "passed", "failed"), ExitNeedsReview, "generation_validation_unconfirmed") || !g.finish(op) {
 		return false
 	}
-	if !oneOf(validation.Status, "passed", "failed") {
-		g.block(ExitNeedsReview, "generation_validation_unconfirmed")
-		return false
-	}
-	if !g.finish(op) {
-		return false
-	}
-	if validation.Status != "passed" || !validation.Plain || !validation.Schema || !validation.Quality ||
-		!recorded.Plain || !recorded.Schema || !recorded.Quality {
-		g.block(ExitActionRequired, "generation_validation_failed")
+	if g.reject(validation.Status != "passed" || !passedGenerationChecks(validation) || !passedGenerationChecks(recorded), ExitActionRequired, "generation_validation_failed") {
 		return false
 	}
 	row, ok := g.row(ref)
-	if !ok || !g.confirmValidation(ref, row) {
-		g.block(ExitNeedsReview, "generation_validation_superseded")
-		return false
-	}
-	return true
+	return !g.reject(!ok || !g.confirmValidation(ref, row), ExitNeedsReview, "generation_validation_superseded")
 }
 
 func (g *generationConfigurator) pendingOperation(kind string, ref controlplane.GenerationRef) (string, bool) {
-	operations, err := controlplane.LoadUIOperations(g.opsDir)
-	if err != nil {
-		g.block(ExitNeedsReview, "generation_operation_journal_unavailable")
-		return "", false
+	operations, ok := g.pendingGenerationOperations(kind, ref)
+	if len(operations) == 0 {
+		return "", ok
 	}
-	for _, op := range operations {
-		if op.Kind == kind && op.Profile == ref.ID && (kind == "save" || op.Revision == ref.Revision) {
-			return op.Operation, true
-		}
+	return operations[0].Operation, true
+}
+
+func (g *generationConfigurator) pendingGenerationOperations(kind string, ref controlplane.GenerationRef) ([]controlplane.UIOperation, bool) {
+	operations, ok := g.loadOperations("generation_operation_journal_unavailable")
+	if !ok {
+		return nil, false
 	}
-	return "", true
+	return slices.DeleteFunc(operations, func(op controlplane.UIOperation) bool {
+		return op.Kind != kind || op.Profile != ref.ID || kind != "save" && op.Revision != ref.Revision
+	}), true
 }
 
 type generationSelectionReceipt struct {
@@ -428,75 +395,44 @@ type generationSelectionReceipt struct {
 	} `json:"result"`
 }
 
-func (g *generationConfigurator) readSelectionReceipt(op string) (generationSelectionReceipt, bool) {
-	g.operation(op)
-	var receipt generationSelectionReceipt
-	if err := g.client.Request(g.ctx, http.MethodGet, "/v1/generation/operations/"+op, nil, &receipt); err != nil {
-		g.block(ExitNeedsReview, "generation_operation_unconfirmed")
-		return receipt, false
-	}
-	return receipt, true
-}
-
-func (g *generationConfigurator) unregisteredSelection(kind string, ref controlplane.GenerationRef) (string, bool) {
+func (g *generationConfigurator) pendingSelection(kind string, ref controlplane.GenerationRef) (string, generationSelectionReceipt, bool) {
 	op, ok := g.pendingOperation(kind, ref)
+	var receipt generationSelectionReceipt
 	if !ok || op == "" {
-		return op, ok
+		return op, receipt, ok
 	}
-	receipt, ok := g.readSelectionReceipt(op)
-	if !ok {
-		return "", false
-	}
-	if receipt.Recorded {
-		g.block(ExitNeedsReview, "generation_selection_changed")
-		return "", false
-	}
-	return op, true
+	g.operation(op)
+	err := g.client.Request(g.ctx, http.MethodGet, "/v1/generation/operations/"+op, nil, &receipt)
+	return op, receipt, !g.reject(err != nil, ExitNeedsReview, "generation_operation_unconfirmed")
 }
 
 func (g *generationConfigurator) reconcileSelection(kind string, ref controlplane.GenerationRef, digest string) bool {
-	op, ok := g.pendingOperation(kind, ref)
+	op, receipt, ok := g.pendingSelection(kind, ref)
 	if !ok || op == "" {
 		return ok
 	}
-	receipt, ok := g.readSelectionReceipt(op)
-	if !ok {
-		return false
-	}
 	confirmed := kind == "save" && receipt.Result.GenerationRef == ref && receipt.Result.Digest == digest ||
-		kind == "next" && receipt.Result.Next != nil && *receipt.Result.Next == ref
-	if receipt.Recorded && !confirmed {
-		g.block(ExitNeedsReview, "generation_operation_unconfirmed")
-		return false
-	}
-	return g.finish(op)
+		kind == "next" && matchesGenerationRef(receipt.Result.Next, ref)
+	return !g.reject(receipt.Recorded && !confirmed, ExitNeedsReview, "generation_operation_unconfirmed") && g.finish(op)
 }
 
 func (g *generationConfigurator) resumeFirstActivation(request bootstrap.FirstActivationRequest) {
 	ref := controlplane.GenerationRef(request.Reference)
 	if g.get("saved-profile") != ref.ID && ("agent-"+g.get("bridge") != ref.ID || !isAgent(g.get("bridge"))) {
-		g.block(ExitNeedsReview, "generation_first_activation_pending")
+		g.Block(ExitNeedsReview, "generation_first_activation_pending")
 		return
 	}
 	g.finishFirstActivation(ref, request.Digest, request.Revision)
 }
 
 func (g *generationConfigurator) activateFirst(ref controlplane.GenerationRef, digest string) {
-	if g.directory.Next == nil || *g.directory.Next != ref {
-		var receipt generationSelectionReceipt
-		pending, ok := g.unregisteredSelection("next", ref)
+	if !matchesGenerationRef(g.directory.Next, ref) {
+		receipt, op, ok := g.writeSelection("next", "/v1/generation/next", ref, ref)
 		if !ok {
 			return
 		}
-		op, ok := g.mutate("next", pending, http.MethodPut, "/v1/generation/next", ref, map[string]any{"profile": ref}, &receipt)
-		if !ok || !g.read() {
-			return
-		}
-		if receipt.Result.Next == nil || *receipt.Result.Next != ref || g.directory.Next == nil || *g.directory.Next != ref {
-			g.block(ExitNeedsReview, "generation_next_unconfirmed")
-			return
-		}
-		if !g.finish(op) {
+		if g.reject(!matchesGenerationRef(receipt.Result.Next, ref) || !matchesGenerationRef(g.directory.Next, ref),
+			ExitNeedsReview, "generation_next_unconfirmed") || !g.finish(op) {
 			return
 		}
 	} else if !g.reconcileSelection("next", ref, digest) {
@@ -505,32 +441,38 @@ func (g *generationConfigurator) activateFirst(ref controlplane.GenerationRef, d
 	g.finishFirstActivation(ref, digest, g.directory.Revision)
 }
 
+func (g *generationConfigurator) writeSelection(kind, path string, ref controlplane.GenerationRef, profile any) (generationSelectionReceipt, string, bool) {
+	var receipt generationSelectionReceipt
+	pending, prior, ok := g.pendingSelection(kind, ref)
+	if !ok || g.reject(prior.Recorded, ExitNeedsReview, "generation_selection_changed") {
+		return receipt, "", false
+	}
+	op, ok := g.mutate(kind, pending, http.MethodPut, path, ref, profile, &receipt)
+	return receipt, op, ok && g.read()
+}
+
 func (g *generationConfigurator) finishFirstActivation(ref controlplane.GenerationRef, digest string, revision int64) {
 	prepared, err := bootstrap.OpenLocalRuntime(g.configPath, g.Executable)
 	if err != nil {
-		g.block(ExitNeedsReview, "generation_runtime_unavailable")
+		g.Block(ExitNeedsReview, "generation_runtime_unavailable")
 		return
 	}
 	if err := bootstrap.ActivateFirstRuntime(g.ctx, prepared, bootstrap.FirstGenerationReference(ref), digest, revision); err != nil {
 		if errors.Is(err, bootstrap.ErrFirstActivationRejected) {
-			g.block(ExitActionRequired, "generation_activation_rejected")
+			g.Block(ExitActionRequired, "generation_activation_rejected")
 			g.HumanSteps = append(g.HumanSteps, "请用 doctor --json 检查服务和现有配置。若服务已停止，请先运行 start --json，服务就绪后再核对提炼配置。")
 			return
 		}
-		g.block(ExitNeedsReview, "generation_activation_unconfirmed")
+		g.Block(ExitNeedsReview, "generation_activation_unconfirmed")
 		return
 	}
 	complete, err := bootstrap.FirstInitializationComplete(g.configPath)
 	if err != nil || !complete || !g.loadPaths() {
-		g.block(ExitNeedsReview, "generation_activation_unconfirmed")
+		g.Block(ExitNeedsReview, "generation_activation_unconfirmed")
 		return
 	}
-	client := g.requireClient()
-	if client == nil {
-		return
-	}
-	g.client = client
-	if g.confirmActive(ref, digest) {
+	g.client = g.requireClient()
+	if g.client != nil && g.confirmActive(ref, digest) {
 		g.Generation.InitializationComplete = true
 		g.clearDeferredReceipt()
 	}
@@ -546,34 +488,29 @@ type generationHandoffResponse struct {
 
 func (g *generationConfigurator) activate(ref controlplane.GenerationRef, digest string) {
 	var receipt generationHandoffResponse
-	op, ok := g.mutate("handoffs", "", http.MethodPost, "/v1/generation/handoffs", ref, map[string]any{"profile": ref}, &receipt)
+	op, ok := g.mutate("handoffs", "", http.MethodPost, "/v1/generation/handoffs", ref, ref, &receipt)
 	if ok {
 		g.confirmHandoff(receipt, op, ref, digest)
 	}
 }
 
-func (g *generationConfigurator) reconcileHandoffs(ref controlplane.GenerationRef, digest string) (handled bool) {
-	operations, err := controlplane.LoadUIOperations(g.opsDir)
-	if err != nil {
-		g.block(ExitNeedsReview, "generation_operation_journal_unavailable")
+func (g *generationConfigurator) reconcileHandoffs(ref controlplane.GenerationRef, digest string) bool {
+	operations, ok := g.pendingGenerationOperations("handoffs", ref)
+	if !ok {
 		return true
 	}
 	for _, pending := range operations {
-		if pending.Kind != "handoffs" || pending.Profile != ref.ID || pending.Revision != ref.Revision {
-			continue
-		}
 		g.operation(pending.Operation)
 		var receipt generationHandoffResponse
 		err := g.client.Request(g.ctx, http.MethodGet, "/v1/generation/handoffs/"+pending.Operation, nil, &receipt)
-		var response *controlplane.ControlError
-		if errors.As(err, &response) && response.IsCode(http.StatusNotFound, "not_found") {
+		if controlCode(err, http.StatusNotFound, "not_found") {
 			if !g.finish(pending.Operation) {
 				return true
 			}
 			continue
 		}
 		if err != nil {
-			g.block(ExitNeedsReview, "generation_activation_unconfirmed")
+			g.Block(ExitNeedsReview, "generation_activation_unconfirmed")
 			return true
 		}
 		g.confirmHandoff(receipt, pending.Operation, ref, digest)
@@ -584,7 +521,7 @@ func (g *generationConfigurator) reconcileHandoffs(ref controlplane.GenerationRe
 
 func (g *generationConfigurator) confirmHandoff(receipt generationHandoffResponse, op string, ref controlplane.GenerationRef, digest string) {
 	if receipt.Handoff == nil || receipt.Handoff.Operation != op || receipt.Handoff.Reference != ref {
-		g.block(ExitNeedsReview, "generation_activation_unconfirmed")
+		g.Block(ExitNeedsReview, "generation_activation_unconfirmed")
 		return
 	}
 	switch receipt.Handoff.Status {
@@ -594,12 +531,12 @@ func (g *generationConfigurator) confirmHandoff(receipt generationHandoffRespons
 		}
 	case "not_applied":
 		if g.finish(op) {
-			g.block(ExitActionRequired, "generation_activation_rejected")
+			g.Block(ExitActionRequired, "generation_activation_rejected")
 		}
 	case "applying":
-		g.busy("generation_activation_in_progress")
+		g.Busy("generation_activation_in_progress")
 	default:
-		g.block(ExitNeedsReview, "generation_activation_unconfirmed")
+		g.Block(ExitNeedsReview, "generation_activation_unconfirmed")
 	}
 }
 
@@ -608,9 +545,5 @@ func (g *generationConfigurator) confirmActive(ref controlplane.GenerationRef, d
 		return false
 	}
 	row, ok := g.row(ref)
-	if !ok || row.Digest != digest || !g.isActive(ref) {
-		g.block(ExitNeedsReview, "generation_activation_unconfirmed")
-		return false
-	}
-	return true
+	return !g.reject(!ok || row.Digest != digest || !matchesGenerationRef(g.directory.Active, ref), ExitNeedsReview, "generation_activation_unconfirmed")
 }

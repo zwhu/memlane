@@ -2,7 +2,7 @@ package main
 
 import (
 	"bytes"
-	"encoding/json"
+	"cmp"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -19,15 +19,19 @@ import (
 )
 
 type checkOptions struct {
-	Mode, BaseRef, App                               string
-	RacePkgs, Lock, Allow, AllowNewPy, AllowContract []string
-	Jobs                                             int
-	DryRun, JSON                                     bool
+	guardOptions
+	Mode, App    string
+	RacePkgs     []string
+	Jobs         int
+	DryRun, JSON bool
 }
 
 func parseCheckArgs(args []string) (checkOptions, error) {
 	opts := checkOptions{Jobs: 3}
 	appSet := false
+	toggles := map[string]*bool{"--dry-run": &opts.DryRun, "--json": &opts.JSON}
+	repeated := opts.guardPatterns()
+	repeated["--race-pkg"] = &opts.RacePkgs
 	for i := 0; i < len(args); i++ {
 		arg, value, assigned := strings.Cut(args[i], "=")
 		switch arg {
@@ -39,25 +43,23 @@ func parseCheckArgs(args []string) (checkOptions, error) {
 				return opts, fmt.Errorf("verification mode flags are mutually exclusive")
 			}
 			opts.Mode = arg[2:]
-			if arg == "--changed" {
-				if !assigned && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
-					i++
-					value = args[i]
-				}
-				opts.BaseRef = value
+			if arg == "--changed" && !assigned && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+				i++
+				value = args[i]
 			}
+			opts.BaseRef = value
 		case "--dry-run", "--json":
 			if assigned {
 				return opts, fmt.Errorf("unknown check argument %q", args[i])
 			}
-			if arg == "--dry-run" {
-				opts.DryRun = true
-			} else {
-				opts.JSON = true
+			*toggles[arg] = true
+		default:
+			option := repeated[arg]
+			if option == nil && arg != "--app" && arg != "--jobs" {
+				return opts, fmt.Errorf("unknown check argument %q", args[i])
 			}
-		case "--app", "--race-pkg", "--lock", "--allow", "--allow-new-py", "--allow-contract", "--jobs":
 			if !assigned {
-				if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
+				if i+1 == len(args) || strings.HasPrefix(args[i+1], "-") {
 					return opts, fmt.Errorf("%s requires a value", arg)
 				}
 				i++
@@ -66,30 +68,18 @@ func parseCheckArgs(args []string) (checkOptions, error) {
 			switch arg {
 			case "--app":
 				opts.App, appSet = value, true
-			case "--race-pkg":
-				opts.RacePkgs = append(opts.RacePkgs, value)
-			case "--lock":
-				opts.Lock = append(opts.Lock, value)
-			case "--allow":
-				opts.Allow = append(opts.Allow, value)
-			case "--allow-new-py":
-				opts.AllowNewPy = append(opts.AllowNewPy, value)
-			case "--allow-contract":
-				opts.AllowContract = append(opts.AllowContract, value)
 			case "--jobs":
 				n, err := strconv.Atoi(value)
 				if err != nil || n < 1 {
 					return opts, fmt.Errorf("--jobs must be >= 1")
 				}
 				opts.Jobs = n
+			default:
+				*option = append(*option, value)
 			}
-		default:
-			return opts, fmt.Errorf("unknown check argument %q", args[i])
 		}
 	}
-	if opts.Mode == "" {
-		opts.Mode = "changed"
-	}
+	opts.Mode = cmp.Or(opts.Mode, "changed")
 	if appSet && opts.Mode != "release" {
 		return opts, fmt.Errorf("--app requires --release")
 	}
@@ -140,8 +130,7 @@ func newCheckRunner(root, selfExe string) checkRunner {
 		root: root, selfExe: selfExe, getenv: os.Getenv, lookPath: exec.LookPath,
 		collectGitChanges: collectGitChanges, stdout: os.Stdout, stderr: os.Stderr,
 		execStep: func(step checkStep) (int, string) {
-			cmd := exec.Command(step.Command[0], step.Command[1:]...)
-			cmd.Dir = root
+			cmd := commandIn(root, step.Command[0], step.Command[1:]...)
 			env := os.Environ()
 			for key, value := range step.Env {
 				env = setEnv(env, key, value)
@@ -180,14 +169,11 @@ func (r checkRunner) piExtensionStep() checkStep {
 	pi, piErr := r.lookPath("pi")
 	if nodeErr == nil && piErr == nil {
 		if resolved, err := filepath.EvalSymlinks(pi); err == nil {
-			for dir := filepath.Dir(resolved); ; dir = filepath.Dir(dir) {
-				loader := filepath.Join(dir, "dist/core/extensions/loader.js")
-				if info, err := os.Stat(loader); err == nil && info.Mode().IsRegular() {
-					return verification("pi_extension", node, "scripts/test_pi_extension.mjs", dir)
-				}
-				if dir == filepath.Dir(dir) {
-					break
-				}
+			dir := findAncestor(filepath.Dir(resolved), func(dir string) bool {
+				return isRegular(filepath.Join(dir, "dist/core/extensions/loader.js"), true)
+			})
+			if dir != "" {
+				return verification("pi_extension", node, "scripts/test_pi_extension.mjs", dir)
 			}
 		}
 	}
@@ -195,17 +181,12 @@ func (r checkRunner) piExtensionStep() checkStep {
 }
 
 func (r checkRunner) appExecutable(value string) (string, error) {
-	if value == "~" || strings.HasPrefix(value, "~/") {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return "", err
-		}
-		value = filepath.Join(home, strings.TrimPrefix(value, "~"))
+	value, err := expandUserHome(value)
+	if err != nil {
+		return "", err
 	}
-	if !filepath.IsAbs(value) {
-		value = filepath.Join(r.root, value)
-	}
-	value, err := filepath.Abs(value)
+	value = relativeTo(r.root, value)
+	value, err = filepath.Abs(value)
 	if err != nil {
 		return "", err
 	}
@@ -221,16 +202,9 @@ func (r checkRunner) appExecutable(value string) (string, error) {
 	if filepath.Ext(value) != ".app" || info == nil || !info.IsDir() {
 		return value, nil
 	}
-	plistPath := filepath.Join(value, "Contents", "Info.plist")
-	data, err := os.ReadFile(plistPath)
+	data, err := readPlist(value, false)
 	if err != nil {
 		return "", err
-	}
-	if bytes.HasPrefix(data, []byte("bplist")) {
-		data, err = exec.Command("plutil", "-convert", "xml1", "-o", "-", plistPath).Output()
-		if err != nil {
-			return "", fmt.Errorf("convert %s: %w", plistPath, err)
-		}
 	}
 	decoder := xml.NewDecoder(bytes.NewReader(data))
 	var plist struct {
@@ -244,16 +218,13 @@ func (r checkRunner) appExecutable(value string) (string, error) {
 	if err := decoder.Decode(&plist); err != nil {
 		return "", err
 	}
-	for i, entry := range plist.Dict.Entries {
+	entries := plist.Dict.Entries
+	for i, entry := range entries {
 		if entry.XMLName.Local != "key" || entry.Text != "CFBundleExecutable" {
 			continue
 		}
-		if i+1 < len(plist.Dict.Entries) {
-			next := plist.Dict.Entries[i+1]
-			name := next.Text
-			if next.XMLName.Local == "string" && name != "" && name != "." && name != ".." && filepath.Base(name) == name {
-				return filepath.Join(value, "Contents", "MacOS", name), nil
-			}
+		if i+1 < len(entries) && entries[i+1].XMLName.Local == "string" && validExecutableName(entries[i+1].Text) {
+			return filepath.Join(value, "Contents", "MacOS", entries[i+1].Text), nil
 		}
 		break
 	}
@@ -263,7 +234,7 @@ func (r checkRunner) appExecutable(value string) (string, error) {
 func (r checkRunner) buildPlan(opts checkOptions) (checkReceipt, error) {
 	plan := checkReceipt{Mode: opts.Mode, DryRun: opts.DryRun, ChangedFiles: []string{}, DeletedFiles: []string{},
 		EscalationReasons: []string{}, ForbiddenPaths: []string{}, Stages: []checkStage{}}
-	changes := map[string]string{}
+	var changes map[string]string
 	if opts.Mode == "changed" || opts.Mode == "staged" {
 		var err error
 		changes, err = r.collectGitChanges(r.root, opts.Mode == "staged", opts.BaseRef)
@@ -299,14 +270,10 @@ func (r checkRunner) buildPlan(opts checkOptions) (checkReceipt, error) {
 		} else if opts.BaseRef != "" {
 			args = append(args, "--base", opts.BaseRef)
 		}
-		for _, option := range []struct {
-			flag   string
-			values []string
-		}{
-			{"--lock", opts.Lock}, {"--allow", opts.Allow}, {"--allow-new-py", opts.AllowNewPy}, {"--allow-contract", opts.AllowContract},
-		} {
-			for _, value := range option.values {
-				args = append(args, option.flag, value)
+		patterns := opts.guardPatterns()
+		for _, flag := range guardPatternOrder {
+			for _, value := range *patterns[flag] {
+				args = append(args, flag, value)
 			}
 		}
 		static.Checks = append(static.Checks, verification("diff_guard", args...))
@@ -343,8 +310,7 @@ func (r checkRunner) buildPlan(opts checkOptions) (checkReceipt, error) {
 				goVerification("go_test", append([]string{"test", "-count=1"}, packages...)...))
 		}
 		if len(opts.RacePkgs) > 0 {
-			race := slices.Clone(opts.RacePkgs)
-			slices.Sort(race)
+			race := slices.Sorted(slices.Values(opts.RacePkgs))
 			step := goVerification("go_race", append([]string{"test", "-race", "-count=1"}, slices.Compact(race)...)...)
 			step.Env = map[string]string{"CGO_ENABLED": "1"}
 			goChecks = append(goChecks, step)
@@ -357,7 +323,7 @@ func (r checkRunner) buildPlan(opts checkOptions) (checkReceipt, error) {
 		plan.Stages = append(plan.Stages, checkStage{3, "suites", []checkStep{r.piExtensionStep()}})
 	}
 	if opts.Mode == "release" {
-		smoke := goVerification("release_contract_smoke", "test", "-count=1", "-run", "TestReleaseContractSmoke", "./cmd/memlane")
+		smoke := goVerification("release_contract_smoke", releaseSmokeArgs...)
 		if opts.App != "" {
 			bin, err := r.appExecutable(opts.App)
 			if err != nil {
@@ -393,10 +359,7 @@ func (r checkRunner) executeStages(stages []checkStage, jobs int) int {
 				status, output := r.execStep(*step)
 				elapsed := time.Since(start).Round(time.Millisecond).Seconds()
 				step.ReturnCode, step.Output, step.ElapsedSeconds = &status, output, &elapsed
-				step.Status = "passed"
-				if status != 0 {
-					step.Status = "failed"
-				}
+				step.Status = executionStatus(status == 0)
 			})
 		}
 		group.Wait()
@@ -428,13 +391,9 @@ func (r checkRunner) run(args []string) int {
 	}
 	receipt.OK = code == 0
 	if opts.JSON {
-		encoder := json.NewEncoder(r.stdout)
-		encoder.SetIndent("", "  ")
-		if err := encoder.Encode(receipt); err != nil {
-			fmt.Fprintln(r.stderr, err)
-			return 1
-		}
-	} else if err != nil {
+		return writeCommandReport(r.stdout, r.stderr, receipt, true, code)
+	}
+	if err != nil {
 		fmt.Fprintln(r.stderr, err)
 	} else {
 		for _, stage := range receipt.Stages {
@@ -460,15 +419,11 @@ func runCheck(args []string) int {
 		fmt.Println("usage: devtool check [--changed [BASE_REF] | --staged | --pre-push | --full | --release [--app PATH]] [--race-pkg PKG] [--lock PAT] [--allow PAT] [--allow-new-py PAT] [--allow-contract PAT] [--jobs N] [--dry-run] [--json]")
 		return 0
 	}
-	root, err := repoRoot()
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
-	selfExe, err := os.Executable()
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
-	return newCheckRunner(root, selfExe).run(args)
+	return inRepo(func(root string) int {
+		exe, err := os.Executable()
+		if err != nil {
+			return reportError(os.Stderr, err)
+		}
+		return newCheckRunner(root, exe).run(args)
+	})
 }

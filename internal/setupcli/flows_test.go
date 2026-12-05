@@ -36,44 +36,32 @@ import (
 func TestExternalSetupDiagnosesPrerequisitesAndReusesReadyService(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
-	f.doc.First.Setup = false
-	f.writeConfig()
-	f.row.Status = "configured_pending_new_session"
-	f.row.Capture = &controlplane.AgentCaptureState{State: "healthy"}
+	f.leaveFirstSetup()
+	f.markCaptureHealthy()
 	f.owner.State, f.owner.OwnerLocked = "stopped", false
 	f.plan.Items[0].Observation.Status = bootstrap.Missing
 	f.plan.Items[0].Observation.Reason = "原生运行资源未通过验证"
 	for _, command := range []string{"doctor", "start"} {
 		e := f.command(ExitNeedsReview, command, "--json")
-		if e.Daemon.State != "error" || e.Components.Complete || len(e.Components.Items) != 1 ||
-			e.Components.Items[0].Status != "missing" || !slices.Contains(e.HumanSteps, f.plan.Items[0].Observation.Reason) {
-			t.Fatalf("%s did not report its missing prerequisite: %+v", command, e)
-		}
+		failIf(t, e.Daemon.State != "error" || e.Components.Complete || len(e.Components.Items) != 1 ||
+			e.Components.Items[0].Status != "missing" || !slices.Contains(e.HumanSteps, f.plan.Items[0].Observation.Reason), "%s did not report its missing prerequisite: %+v", command, e)
 	}
 	f.plan.Items[0].Observation.Status = bootstrap.Available
 	e := f.command(ExitActionRequired, "doctor", "--json")
-	if e.Daemon.State != "stopped" || !hasAction(e, "start", "--json") {
-		t.Fatalf("doctor did not distinguish stopped services from missing prerequisites: %+v", e)
-	}
+	failIf(t, e.Daemon.State != "stopped" || !hasAction(e, "start", "--json"), "doctor did not distinguish stopped services from missing prerequisites: %+v", e)
 	starts := 0
 	f.r.StartLocalRuntimeFn = func(_ context.Context, config, executable string, _ fs.FS, _ bootstrap.EnvironmentOptions) error {
 		starts++
-		if config != f.config || executable != f.r.Executable {
-			t.Fatal("start abandoned the existing runtime configuration")
-		}
+		failIf(t, config != f.config || executable != f.r.Executable, "start abandoned the existing runtime configuration")
 		f.owner.State, f.owner.OwnerLocked = "ready", true
 		return nil
 	}
 	before := readTestFile(t, f.config)
 	for _, command := range []string{"start", "doctor", "start"} {
 		e := f.command(ExitOK, command, "--json")
-		if e.Daemon.State != "ready" || !e.Daemon.OwnerLocked || e.Daemon.OwnerFingerprint != f.owner.OwnerFingerprint {
-			t.Fatalf("%s did not confirm readiness: %+v", command, e)
-		}
+		failIf(t, e.Daemon.State != "ready" || !e.Daemon.OwnerLocked || e.Daemon.OwnerFingerprint != f.owner.OwnerFingerprint, "%s did not confirm readiness: %+v", command, e)
 	}
-	if starts != 1 || !bytes.Equal(before, readTestFile(t, f.config)) || f.writes != 0 {
-		t.Fatalf("expected one launch and unchanged configuration and host connections, got starts=%d writes=%d", starts, f.writes)
-	}
+	failIf(t, starts != 1 || !bytes.Equal(before, readTestFile(t, f.config)) || f.writes != 0, "expected one launch and unchanged configuration and host connections, got starts=%d writes=%d", starts, f.writes)
 }
 
 func TestDoctorDistinguishesStartingFromUnhealthyService(t *testing.T) {
@@ -81,26 +69,21 @@ func TestDoctorDistinguishesStartingFromUnhealthyService(t *testing.T) {
 	f := newFixture(t)
 	f.owner = bootstrap.OwnerRuntimeStatus{State: "starting", OwnerLocked: true, OwnerPhase: "starting"}
 	e := f.command(ExitInProgressOrBusy, "doctor", "--json")
-	if e.Daemon.State != "starting" || !hasAction(e, "doctor", "--json") || hasAction(e, "start", "--json") {
-		t.Fatalf("doctor did not offer read-only polling for the starting service: %+v", e)
-	}
+	failIf(t, e.Daemon.State != "starting" || !hasAction(e, "doctor", "--json") || hasAction(e, "start", "--json"), "doctor did not offer read-only polling for the starting service: %+v", e)
 	f.owner.State, f.owner.OwnerPhase = "ready", "ready"
 	f.r.InspectLocalRuntimeFn = func(context.Context, string, string, fs.FS, bootstrap.EnvironmentOptions) (bootstrap.LocalRuntimeStatus, error) {
 		return bootstrap.LocalRuntimeStatus{State: "error", Detail: "记忆引擎健康检查未通过"}, nil
 	}
 	for _, command := range []string{"doctor", "start"} {
 		e = f.command(ExitNeedsReview, command, "--json")
-		if e.Daemon.State != "error" || !slices.Contains(e.HumanSteps, "记忆引擎健康检查未通过") {
-			t.Fatalf("%s did not report the unhealthy engine: %+v", command, e)
-		}
+		failIf(t, e.Daemon.State != "error" || !slices.Contains(e.HumanSteps, "记忆引擎健康检查未通过"), "%s did not report the unhealthy engine: %+v", command, e)
 	}
 }
 
 func TestVerifyConnectionRequiresPostActivationEvidence(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
-	f.row.Status = "configured_pending_new_session"
-	f.row.Capture = &controlplane.AgentCaptureState{State: "healthy"}
+	f.markCaptureHealthy()
 	args := []string{"verify", "--stage", "connection", "--agent", testAgent}
 	f.handler = func(req *http.Request, _ requestBody) (*http.Response, error) {
 		if req.URL.Path == "/v1/connections" && req.URL.Query().Get("force") != "1" {
@@ -112,17 +95,14 @@ func TestVerifyConnectionRequiresPostActivationEvidence(t *testing.T) {
 		t.Helper()
 		e := f.command(ExitHumanRequired, args...)
 		copy := strings.Join(e.HumanSteps, " ")
-		if !strings.Contains(copy, "全局开关") || !strings.Contains(copy, "记忆") || !strings.Contains(copy, "⌘Q") ||
-			strings.Contains(copy, "xattr") || strings.Contains(copy, "知识") || strings.Contains(copy, "提炼模型配置并启用") {
-			t.Fatalf("incomplete human steps: %q", copy)
-		}
+		failIf(t, !strings.Contains(copy, "全局开关") || !strings.Contains(copy, "记忆") || !strings.Contains(copy, "⌘Q") ||
+			strings.Contains(copy, "xattr") || strings.Contains(copy, "知识") || strings.Contains(copy, "提炼模型配置并启用"), "incomplete human steps: %q", copy)
 	}
 	f.command(ExitOK, args...)
 	f.row.Capture.State = "waiting_session"
 	checkHuman()
 	f.row.Capture.State = "healthy"
-	f.doc.First.Setup = false
-	f.writeConfig()
+	f.leaveFirstSetup()
 	f.command(ExitOK, args...)
 	f.row.AwaitingPostUpgradeReceipt = true
 	checkHuman()
@@ -143,9 +123,7 @@ func TestVerifyConnectionRequiresPostActivationEvidence(t *testing.T) {
 	f.command(ExitActionRequired, args...)
 	f.row.Kind, f.row.ID = agents.HostTraeX, "agent-traex"
 	traexRepair := f.command(ExitActionRequired, "verify", "--stage", "connection", "--agent", agents.HostTraeX)
-	if !hasBlocker(traexRepair, "hook_repair_required") || !hasAction(traexRepair, "connect", "--agent", agents.HostTraeX, "--dry-run", "--json") {
-		t.Fatalf("traex NeedsHookRepair did not recommend connect --agent traex --dry-run: %+v", traexRepair)
-	}
+	failIf(t, !hasBlocker(traexRepair, "hook_repair_required") || !hasAction(traexRepair, "connect", "--agent", agents.HostTraeX, "--dry-run", "--json"), "traex NeedsHookRepair did not recommend connect --agent traex --dry-run: %+v", traexRepair)
 	f.row.Kind, f.row.ID = testAgent, testInstance
 	f.row.Status, f.row.NeedsHookRepair = "not_connected", false
 	f.row.Capture = nil
@@ -157,9 +135,7 @@ func TestDoctorGenerationAndOperationReceipt(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
 	e := f.command(ExitActionRequired, "doctor", "--operation-id", testOperation)
-	if e.Artifacts.ConnectionOperation == nil || !e.Artifacts.ConnectionOperation.Recorded {
-		t.Fatalf("doctor missed the requested receipt: %+v", e)
-	}
+	failIf(t, e.Artifacts.ConnectionOperation == nil || !e.Artifacts.ConnectionOperation.Recorded, "doctor missed the requested receipt: %+v", e)
 	f.handler = func(req *http.Request, _ requestBody) (*http.Response, error) {
 		if req.URL.Path == "/v1/generation/snapshot" {
 			return response(200, controlplane.GenerationDirectory{
@@ -169,22 +145,16 @@ func TestDoctorGenerationAndOperationReceipt(t *testing.T) {
 		}
 		return nil, nil
 	}
-	f.doc.First.Setup = false
-	f.writeConfig()
-	f.row.Status = "configured_pending_new_session"
-	f.row.Capture = &controlplane.AgentCaptureState{State: "healthy"}
+	f.leaveFirstSetup()
+	f.markCaptureHealthy()
 	e = f.command(ExitOK, "doctor", "--agent", testAgent)
-	if e.Generation.Active == nil || e.Generation.Active.Revision != 2 || !slices.Equal(e.Generation.AvailableBridges, []string{"pi"}) ||
-		len(e.Generation.RecommendedProcessingCLIs) != 0 || e.Generation.MissingProcessingCLIHint != "" {
-		t.Fatalf("unexpected processing configuration: %+v", e.Generation)
-	}
+	failIf(t, e.Generation.Active == nil || e.Generation.Active.Revision != 2 || !slices.Equal(e.Generation.AvailableBridges, []string{"pi"}) ||
+		len(e.Generation.RecommendedProcessingCLIs) != 0 || e.Generation.MissingProcessingCLIHint != "", "unexpected processing configuration: %+v", e.Generation)
 	f.doc.GatewayURL = "http://127.0.0.1:12346/?token=secret"
 	f.doc.CompletionURL = "https://example.com"
 	f.writeConfig()
 	e = f.command(ExitOK, "doctor")
-	if len(e.Daemon.Endpoints) != 1 || e.Daemon.Endpoints["project_control_url"] == "" {
-		t.Fatalf("unsafe daemon endpoints: %v", e.Daemon.Endpoints)
-	}
+	failIf(t, len(e.Daemon.Endpoints) != 1 || e.Daemon.Endpoints["project_control_url"] == "", "unsafe daemon endpoints: %v", e.Daemon.Endpoints)
 }
 
 func TestOnlineDoctorProcessingCLIGuidance(t *testing.T) {
@@ -208,10 +178,8 @@ func TestOnlineDoctorProcessingCLIGuidance(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			f := newFixture(t)
-			f.doc.First.Setup = false
-			f.writeConfig()
-			f.row.Status = "configured_pending_new_session"
-			f.row.Capture = &controlplane.AgentCaptureState{State: "healthy"}
+			f.leaveFirstSetup()
+			f.markCaptureHealthy()
 			f.r.DetectAgentsFn = func(agents.DiscoveryOptions) []agents.DetectedHost {
 				hosts := []agents.DetectedHost{
 					{Kind: "codex", Detected: true, SupportsProcessingCLI: true},
@@ -249,28 +217,20 @@ func TestOnlineDoctorProcessingCLIGuidance(t *testing.T) {
 			}
 			out := f.rawCommand(exit, []string{"doctor"})
 			got := out.Generation
-			if !slices.Equal(got.AvailableBridges, tc.configured) || !slices.Equal(got.DetectedUnconfiguredCLIs, tc.wantDetected) ||
-				strings.Contains(out.raw, untrusted) || (got.Active != nil) != tc.active {
-				t.Fatalf("unexpected generation detection: %+v", got)
-			}
+			failIf(t, !slices.Equal(got.AvailableBridges, tc.configured) || !slices.Equal(got.DetectedUnconfiguredCLIs, tc.wantDetected) ||
+				strings.Contains(out.raw, untrusted) || (got.Active != nil) != tc.active, "unexpected generation detection: %+v", got)
 			hint := got.MissingProcessingCLIHint
 			want := bootstrap.RecommendedProcessingCLIs()
 			switch {
 			case tc.unavailable:
-				if hint != "" || len(got.RecommendedProcessingCLIs) != 0 || len(got.DetectedUnconfiguredCLIs) != 0 ||
-					strings.Contains(out.raw, "detected_unconfigured_clis") {
-					t.Fatalf("generation failure supplied processing CLI guidance: %+v", got)
-				}
+				failIf(t, hint != "" || len(got.RecommendedProcessingCLIs) != 0 || len(got.DetectedUnconfiguredCLIs) != 0 ||
+					strings.Contains(out.raw, "detected_unconfigured_clis"), "generation failure supplied processing CLI guidance: %+v", got)
 				want = nil
 			case tc.active || len(tc.configured) > 0:
 				want = nil
-				if hint != "" {
-					t.Fatalf("unexpected guidance for configured generation: %q", hint)
-				}
+				failIf(t, hint != "", "unexpected guidance for configured generation: %q", hint)
 			case len(tc.wantDetected) == 0:
-				if hint != processingHint {
-					t.Fatalf("unexpected installation guidance: %q", hint)
-				}
+				failIf(t, hint != processingHint, "unexpected installation guidance: %q", hint)
 				if !slices.ContainsFunc(got.RecommendedProcessingCLIs, func(rec bootstrap.RecommendedProcessingCLI) bool {
 					return rec.InstallCommand != ""
 				}) {
@@ -280,24 +240,18 @@ func TestOnlineDoctorProcessingCLIGuidance(t *testing.T) {
 				want = slices.DeleteFunc(want, func(rec bootstrap.RecommendedProcessingCLI) bool {
 					return !slices.Contains(tc.wantDetected, rec.Kind)
 				})
-				if !strings.Contains(hint, "本机已检测到") || !strings.Contains(hint, "记忆") ||
+				failIf(t, !strings.Contains(hint, "本机已检测到") || !strings.Contains(hint, "记忆") ||
 					!strings.Contains(hint, "尚未完成登录或未配置默认模型") ||
 					!strings.Contains(hint, strings.Join(tc.wantDetected, "、")) ||
-					strings.Contains(hint, "本机尚未检测到") || strings.Contains(hint, "知识") {
-					t.Fatalf("unexpected login guidance: %q", hint)
-				}
+					strings.Contains(hint, "本机尚未检测到") || strings.Contains(hint, "知识"), "unexpected login guidance: %q", hint)
 				for _, rec := range got.RecommendedProcessingCLIs {
-					if rec.LoginHint == "" || rec.InstallCommand != "" {
-						t.Fatalf("expected login-only guidance for %s: %+v", rec.Kind, rec)
-					}
+					failIf(t, rec.LoginHint == "" || rec.InstallCommand != "", "expected login-only guidance for %s: %+v", rec.Kind, rec)
 				}
 				for i := range want {
 					want[i].InstallCommand = ""
 				}
 			}
-			if !slices.Equal(got.RecommendedProcessingCLIs, want) {
-				t.Fatalf("recommendations = %+v, want %+v", got.RecommendedProcessingCLIs, want)
-			}
+			failIf(t, !slices.Equal(got.RecommendedProcessingCLIs, want), "recommendations = %+v, want %+v", got.RecommendedProcessingCLIs, want)
 		})
 	}
 }
@@ -320,14 +274,10 @@ func TestOfflineDoctorAvailableBridges(t *testing.T) {
 			f.owner = bootstrap.OwnerRuntimeStatus{State: "stopped"}
 			f.r.DetectAgentsFn = func(agents.DiscoveryOptions) []agents.DetectedHost { return tc.hosts }
 			generation := f.command(ExitActionRequired, "doctor", "--json").Generation
-			if !slices.Equal(generation.AvailableBridges, tc.bridges) || len(generation.DetectedUnconfiguredCLIs) != 0 {
-				t.Fatalf("available bridges: %v, want %v", generation.AvailableBridges, tc.bridges)
-			}
+			failIf(t, !slices.Equal(generation.AvailableBridges, tc.bridges) || len(generation.DetectedUnconfiguredCLIs) != 0, "available bridges: %v, want %v", generation.AvailableBridges, tc.bridges)
 			missing := len(tc.bridges) == 0
-			if (len(generation.RecommendedProcessingCLIs) > 0) != missing ||
-				(generation.MissingProcessingCLIHint != "") != missing {
-				t.Fatalf("unexpected processing CLI guidance: %+v", generation)
-			}
+			failIf(t, (len(generation.RecommendedProcessingCLIs) > 0) != missing ||
+				(generation.MissingProcessingCLIHint != "") != missing, "unexpected processing CLI guidance: %+v", generation)
 		})
 	}
 }
@@ -340,32 +290,22 @@ func TestOwnerRepairAndStop(t *testing.T) {
 	preparations := 0
 	f.r.PrepareRuntimeForUpgradeFn = func(_ context.Context, config, executable string, assets fs.FS, opts bootstrap.EnvironmentOptions) (bootstrap.FirstRuntime, error) {
 		preparations++
-		if opts.ProtectedStore != f.store || config != f.config || executable != f.r.Executable || assets == nil {
-			t.Fatal("upgrade preparation target mismatch")
-		}
+		failIf(t, opts.ProtectedStore != f.store || config != f.config || executable != f.r.Executable || assets == nil, "upgrade preparation target mismatch")
 		return bootstrap.FirstRuntime{ConfigPath: f.config}, nil
 	}
 	var restartErr error
 	calls := 0
 	f.r.RestartStaleOwnerFn = func(_ context.Context, rt bootstrap.FirstRuntime, fingerprint string, _ fs.FS) error {
 		calls++
-		if rt.ConfigPath != f.config || fingerprint != testFingerprint || preparations != calls {
-			t.Fatal("restart did not bind reviewed owner")
-		}
-		if !bytes.Equal(configBefore, readTestFile(t, f.config)) {
-			t.Fatal("upgrade preparation changed runtime.json before restart")
-		}
+		failIf(t, rt.ConfigPath != f.config || fingerprint != testFingerprint || preparations != calls, "restart did not bind reviewed owner")
+		failIf(t, !bytes.Equal(configBefore, readTestFile(t, f.config)), "upgrade preparation changed runtime.json before restart")
 		return restartErr
 	}
 	e := f.command(ExitActionRequired, "repair", "--json", "stale-daemon")
-	if e.Artifacts.OwnerFingerprint != testFingerprint {
-		t.Fatal("stale daemon preview did not expose the owner fingerprint")
-	}
+	failIf(t, e.Artifacts.OwnerFingerprint != testFingerprint, "stale daemon preview did not expose the owner fingerprint")
 	args := []string{"repair", "stale-daemon", "--apply", "--owner-fingerprint"}
 	f.command(ExitPreflightBlocked, append(slices.Clone(args), "changed")...)
-	if calls != 0 {
-		t.Fatal("stale fingerprint attempted a restart")
-	}
+	failIf(t, calls != 0, "stale fingerprint attempted a restart")
 	for _, tc := range []struct {
 		err  error
 		code int
@@ -383,9 +323,7 @@ func TestOwnerRepairAndStop(t *testing.T) {
 	f.command(ExitActionRequired, "repair", "stale-owner")
 	var recoverErr error
 	f.r.RecoverStaleOwnerFn = func(_ context.Context, config string) (supervisor.RecoverResult, error) {
-		if config != f.config {
-			t.Fatal("recovery config mismatch")
-		}
+		failIf(t, config != f.config, "recovery config mismatch")
 		return supervisor.RecoverResult{}, recoverErr
 	}
 	for _, tc := range []struct {
@@ -399,9 +337,7 @@ func TestOwnerRepairAndStop(t *testing.T) {
 
 	f.owner = bootstrap.OwnerRuntimeStatus{State: "ready", OwnerLocked: true, OwnerPID: 99, OwnerStarted: "bound-start", OwnerFingerprint: testFingerprint}
 	f.r.StopOwnerBoundFn = func(_ context.Context, opts supervisor.StopOwnerOptions, pid int, started string) error {
-		if opts.ConfigPath != f.config || opts.StoreRoot != f.store || opts.ExpectedFingerprint != testFingerprint || pid != 99 || started != "bound-start" {
-			t.Fatalf("stop did not bind reviewed owner: %+v pid=%d started=%q", opts, pid, started)
-		}
+		failIf(t, opts.ConfigPath != f.config || opts.StoreRoot != f.store || opts.ExpectedFingerprint != testFingerprint || pid != 99 || started != "bound-start", "stop did not bind reviewed owner: %+v pid=%d started=%q", opts, pid, started)
 		f.owner = bootstrap.OwnerRuntimeStatus{State: "stopped"}
 		return nil
 	}
@@ -461,9 +397,7 @@ func TestConnectionActionsJournalAndConflicts(t *testing.T) {
 				}
 				opID = body.OperationID
 				assertAtomicOperation(t, f, body, "connection_"+phase)
-				if !strings.HasSuffix(req.URL.Path, "/"+phase) || phase != "prepare" && body.ProposedSHA != testSHA {
-					t.Fatalf("wrong mutation %s %+v", req.URL.Path, body)
-				}
+				failIf(t, !strings.HasSuffix(req.URL.Path, "/"+phase) || phase != "prepare" && body.ProposedSHA != testSHA, "wrong mutation %s %+v", req.URL.Path, body)
 				switch tc.errorCode {
 				case "transport":
 					return nil, errors.New("disconnected")
@@ -480,17 +414,11 @@ func TestConnectionActionsJournalAndConflicts(t *testing.T) {
 				args = append(args, "--reviewed-sha", testSHA)
 			}
 			e := f.command(tc.code, args...)
-			if f.writes != 1 || !strings.HasPrefix(e.OperationID, "ui-cli-") {
-				t.Fatalf("missing operation execution: %+v", e)
-			}
+			failIf(t, f.writes != 1 || !strings.HasPrefix(e.OperationID, "ui-cli-"), "missing operation execution: %+v", e)
 			f.assertRetained(e.OperationID, tc.retain)
-			if queried != (tc.errorPhase == "pre_mutation") {
-				t.Fatalf("looked up terminal rejection=%v for %q", queried, tc.errorPhase)
-			}
-			if tc.retain && (!hasBlocker(e, "connection_operation_unconfirmed") ||
-				!hasAction(e, "repair", "pending-ops", "--operation-id", e.OperationID, "--dry-run", "--json")) {
-				t.Fatalf("missing pending repair instructions: %+v", e)
-			}
+			failIf(t, queried != (tc.errorPhase == "pre_mutation"), "looked up terminal rejection=%v for %q", queried, tc.errorPhase)
+			failIf(t, tc.retain && (!hasBlocker(e, "connection_operation_unconfirmed") ||
+				!hasAction(e, "repair", "pending-ops", "--operation-id", e.OperationID, "--dry-run", "--json")), "missing pending repair instructions: %+v", e)
 		})
 	}
 }
@@ -498,18 +426,14 @@ func TestConnectionActionsJournalAndConflicts(t *testing.T) {
 func assertAtomicOperation(t *testing.T, f *fixture, body requestBody, kind string) {
 	t.Helper()
 	journal, err := controlplane.LoadUIOperations(f.ops)
-	if err != nil || len(journal) != 1 || journal[0].Operation != body.OperationID || journal[0].Kind != kind ||
-		journal[0].Profile != f.row.ID || journal[0].Revision != body.Revision || body.Revision != f.revision {
-		t.Fatalf("missing atomic operation before request: %v %v %+v", journal, err, body)
-	}
+	failIf(t, err != nil || len(journal) != 1 || journal[0].Operation != body.OperationID || journal[0].Kind != kind ||
+		journal[0].Profile != f.row.ID || journal[0].Revision != body.Revision || body.Revision != f.revision, "missing atomic operation before request: %v %v %+v", journal, err, body)
 }
 
 func (f *fixture) assertRetained(id string, retained bool) {
 	f.t.Helper()
 	ops, err := controlplane.LoadUIOperations(f.ops)
-	if err != nil || (len(ops) != 0) != retained || retained && (len(ops) != 1 || ops[0].Operation != id) {
-		f.t.Fatalf("journal retention = %v; wanted %v for %q (err=%v)", ops, retained, id, err)
-	}
+	failIf(f.t, err != nil || (len(ops) != 0) != retained || retained && (len(ops) != 1 || ops[0].Operation != id), "journal retention = %v; wanted %v for %q (err=%v)", ops, retained, id, err)
 }
 
 func TestConnectionAutoConnect(t *testing.T) {
@@ -538,123 +462,91 @@ func TestConnectionAutoConnect(t *testing.T) {
 				return nil, nil
 			}
 			dry := f.command(ExitActionRequired, "connect", "--agent", testAgent)
-			if len(dry.NextActions) != 1 || !slices.Contains(dry.NextActions[0].Args, "prepare") {
-				t.Fatal("unprepared connection did not offer the prepare phase")
-			}
+			failIf(t, len(dry.NextActions) != 1 || !slices.Contains(dry.NextActions[0].Args, "prepare"), "unprepared connection did not offer the prepare phase")
 			code, writes := ExitHumanRequired, 2
 			if changed {
 				code, writes = ExitPreflightBlocked, 1
 			}
 			f.command(code, "connect", "--agent", testAgent, "--apply", "--reviewed-sha", testSHA)
 			f.assertRetained("", false)
-			if f.writes != writes {
-				t.Fatalf("auto-connect writes=%d want %d", f.writes, writes)
-			}
+			failIf(t, f.writes != writes, "auto-connect writes=%d want %d", f.writes, writes)
 		})
 	}
 }
 
-func TestRepairPendingOperationsAndSetupIsolation(t *testing.T) {
+func TestRepairPendingReconciliation(t *testing.T) {
 	t.Parallel()
+	type receipt = controlplane.ConnectionOperationReceipt
 	for _, tc := range []struct {
-		code      int
-		errorCode string
+		name             string
+		code             int
+		errorCode        string
+		ambiguousPreview bool
+		alter            func(*receipt)
 	}{
-		{ExitOK, ""}, {ExitNeedsReview, "connection_operation_ambiguous_requires_review"}, {ExitPreflightBlocked, "revision_conflict"},
-	} {
-		t.Run(statuses[tc.code], func(t *testing.T) {
-			t.Parallel()
-			f := newFixture(t)
-			f.pending()
-			f.handler = func(req *http.Request, body requestBody) (*http.Response, error) {
-				if !strings.HasSuffix(req.URL.Path, "/reconcile") {
-					return nil, nil
-				}
-				if body.DryRun {
-					safe := tc.code != ExitNeedsReview
-					phase := "post_mutation"
-					if safe {
-						phase = "pre_mutation"
-					}
-					return response(200, map[string]any{"recorded": true, "status": "unknown", "phase": phase,
-						"reconcilable": safe, "reconciled": false, "safe_to_unlock": false})
-				}
-				if body.Revision != f.revision {
-					t.Fatalf("mismatched reconciliation revision: %+v", body)
-				}
-				f.assertRetained(testOperation, true)
-				if tc.errorCode != "" {
-					return response(409, map[string]string{"code": tc.errorCode})
-				}
-				return response(200, controlplane.ConnectionOperationReceipt{
-					Recorded: true, Status: "complete", Outcome: "rejected", Phase: "pre_mutation", Reconciled: true, SafeToUnlock: true,
-					OperationID: testOperation, InstanceID: f.row.ID, Action: "activate",
-				})
-			}
-			dryCode := ExitActionRequired
-			if tc.code == ExitNeedsReview {
-				dryCode = ExitNeedsReview
-				f.command(ExitOK, "verify", "--stage", "setup", "--expect-runtime-current")
-			}
-			dry := f.command(dryCode, "repair", "pending-ops", "--dry-run", "--operation-id", testOperation)
-			receipt := dry.Artifacts.ConnectionOperation
-			if receipt == nil || !receipt.Recorded || receipt.Status != "unknown" || receipt.SafeToUnlock ||
-				receipt.Reconcilable != (dryCode == ExitActionRequired) || (receipt.Phase == "pre_mutation") != receipt.Reconcilable {
-				t.Fatalf("incorrect reconciliation evidence: %+v", receipt)
-			}
-			f.command(dryCode, "doctor")
-			f.command(dryCode, "connect", "--agent", testAgent, "--apply", "--reviewed-sha", testSHA)
-			if f.writes != 0 {
-				t.Fatal("pending operation did not block a new connection mutation")
-			}
-			applied := f.command(tc.code, "repair", "pending-ops", "--apply", "--operation-id", testOperation)
-			if tc.code == ExitOK && len(applied.Connections.Pending) != 0 {
-				t.Fatalf("cleaned operation still shown as pending: %+v", applied.Connections.Pending)
-			}
-			f.assertRetained(testOperation, tc.code != ExitOK)
-		})
-	}
-}
-
-func TestRepairPendingApplyRequiresTerminalEvidence(t *testing.T) {
-	t.Parallel()
-	for _, tc := range []struct {
-		name   string
-		mutate func(*controlplane.ConnectionOperationReceipt)
-	}{
-		{"unrecorded", func(r *controlplane.ConnectionOperationReceipt) { r.Recorded = false }},
-		{"unknown", func(r *controlplane.ConnectionOperationReceipt) { r.Status = "unknown" }},
-		{"wrong operation", func(r *controlplane.ConnectionOperationReceipt) { r.OperationID = "ui-other" }},
-		{"wrong instance", func(r *controlplane.ConnectionOperationReceipt) { r.InstanceID = "other-instance" }},
-		{"wrong action", func(r *controlplane.ConnectionOperationReceipt) { r.Action = "prepare" }},
-		{"empty operation", func(r *controlplane.ConnectionOperationReceipt) { r.OperationID = "" }},
-		{"empty instance", func(r *controlplane.ConnectionOperationReceipt) { r.InstanceID = "" }},
-		{"empty action", func(r *controlplane.ConnectionOperationReceipt) { r.Action = "" }},
-		{"no unlock evidence", func(r *controlplane.ConnectionOperationReceipt) { r.SafeToUnlock, r.Reconciled = false, false }},
+		{name: "complete", code: ExitOK},
+		{name: "ambiguous", code: ExitNeedsReview, errorCode: "connection_operation_ambiguous_requires_review", ambiguousPreview: true},
+		{name: "revision conflict", code: ExitPreflightBlocked, errorCode: "revision_conflict"},
+		{name: "unrecorded", alter: func(r *receipt) { r.Recorded = false }},
+		{name: "unknown", alter: func(r *receipt) { r.Status = "unknown" }},
+		{name: "wrong operation", alter: func(r *receipt) { r.OperationID = "ui-other" }},
+		{name: "wrong instance", alter: func(r *receipt) { r.InstanceID = "other-instance" }},
+		{name: "wrong action", alter: func(r *receipt) { r.Action = "prepare" }},
+		{name: "empty operation", alter: func(r *receipt) { r.OperationID = "" }},
+		{name: "empty instance", alter: func(r *receipt) { r.InstanceID = "" }},
+		{name: "empty action", alter: func(r *receipt) { r.Action = "" }},
+		{name: "no unlock evidence", alter: func(r *receipt) { r.SafeToUnlock, r.Reconciled = false, false }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			f := newFixture(t)
 			f.pending()
+			dryCode, phase := ExitActionRequired, "pre_mutation"
+			if tc.ambiguousPreview {
+				dryCode, phase = ExitNeedsReview, "post_mutation"
+				f.command(ExitOK, "verify", "--stage", "setup", "--expect-runtime-current")
+			}
 			f.handler = func(req *http.Request, body requestBody) (*http.Response, error) {
-				if strings.HasSuffix(req.URL.Path, "/reconcile") && !body.DryRun {
-					receipt := controlplane.ConnectionOperationReceipt{
-						Recorded: true, Status: "complete", OperationID: testOperation, InstanceID: f.row.ID,
-						Action: "activate", SafeToUnlock: true, Reconciled: true,
-					}
-					tc.mutate(&receipt)
-					return response(200, receipt)
+				if !strings.HasSuffix(req.URL.Path, "/reconcile") {
+					return nil, nil
 				}
-				return nil, nil
+				if body.DryRun {
+					return response(200, receipt{Recorded: true, Status: "unknown", Phase: phase, Reconcilable: !tc.ambiguousPreview})
+				}
+				failIf(t, body.Revision != f.revision, "mismatched reconciliation revision: %+v", body)
+				f.assertRetained(testOperation, true)
+				if tc.errorCode != "" {
+					return response(409, map[string]string{"code": tc.errorCode})
+				}
+				res := receipt{Recorded: true, Status: "complete", Outcome: "rejected", Phase: "pre_mutation", Reconciled: true, SafeToUnlock: true,
+					OperationID: testOperation, InstanceID: f.row.ID, Action: "activate"}
+				if tc.alter != nil {
+					tc.alter(&res)
+				}
+				return response(200, res)
 			}
-			f.command(ExitActionRequired, "repair", "pending-ops", "--dry-run", "--operation-id", testOperation)
-			e := f.command(ExitNeedsReview, "repair", "pending-ops", "--apply", "--operation-id", testOperation)
-			if !hasBlocker(e, "pending_connection_operation_ambiguous") || len(e.Connections.Pending) != 1 {
-				t.Fatalf("pending operation was not preserved in response: %+v", e)
+			preview := f.pendingRepair(dryCode, "--dry-run").Artifacts.ConnectionOperation
+			failIf(t, preview == nil || !preview.Recorded || preview.Status != "unknown" || preview.SafeToUnlock ||
+				preview.Reconcilable != !tc.ambiguousPreview || preview.Phase != phase, "incorrect reconciliation evidence: %+v", preview)
+			f.command(dryCode, "doctor")
+			f.command(dryCode, "connect", "--agent", testAgent, "--apply", "--reviewed-sha", testSHA)
+			failIf(t, f.writes != 0, "pending operation did not block a new connection mutation")
+			want := tc.code
+			if tc.alter != nil {
+				want = ExitNeedsReview
 			}
-			f.assertRetained(testOperation, true)
+			applied := f.pendingRepair(want, "--apply")
+			failIf(t, want == ExitOK && len(applied.Connections.Pending) != 0, "cleaned operation still shown as pending: %+v", applied.Connections.Pending)
+			failIf(t, tc.alter != nil && (!hasBlocker(applied, "pending_connection_operation_ambiguous") ||
+				len(applied.Connections.Pending) != 1), "pending operation was not preserved: %+v", applied)
+			f.assertRetained(testOperation, want != ExitOK)
 		})
 	}
+}
+
+func (f *fixture) pendingRepair(want int, mode string) envelope {
+	f.t.Helper()
+	return f.command(want, "repair", "pending-ops", mode, "--operation-id", testOperation)
 }
 
 func TestRepairTraeHooksReviewedAndJournaled(t *testing.T) {
@@ -684,23 +576,17 @@ func TestRepairTraeHooksReviewedAndJournaled(t *testing.T) {
 					})
 				}
 				assertAtomicOperation(t, f, body, "connection_repair_trae_hooks")
-				if body.ReviewedSHA != testSHA {
-					t.Fatal("repair sent a different reviewed digest")
-				}
+				failIf(t, body.ReviewedSHA != testSHA, "repair sent a different reviewed digest")
 				if tc.phase != "" {
 					return response(409, map[string]string{"code": "revision_conflict", "phase": tc.phase})
 				}
 				return response(200, controlplane.TraeHooksRepairResult{Repaired: true, Mode: "active_migration", PreservedThirdPartyGroups: 2, RemovedEvents: []string{"SessionStart", "untrusted"}})
 			}
 			dry := f.command(ExitActionRequired, "repair", "trae-hooks", "--dry-run")
-			if dry.Artifacts.HookRepair == nil || dry.Artifacts.HookRepair.PreservedThirdPartyGroups != 2 {
-				t.Fatalf("dry-run lost preserved group count: %+v", dry.Artifacts)
-			}
+			failIf(t, dry.Artifacts.HookRepair == nil || dry.Artifacts.HookRepair.PreservedThirdPartyGroups != 2, "dry-run lost preserved group count: %+v", dry.Artifacts)
 			args := []string{"repair", "trae-hooks", "--apply", "--instance-id", testInstance, "--reviewed-sha"}
 			f.command(ExitPreflightBlocked, append(slices.Clone(args), "wrong")...)
-			if f.writes != 0 {
-				t.Fatal("mismatched repair SHA wrote state")
-			}
+			failIf(t, f.writes != 0, "mismatched repair SHA wrote state")
 			e := f.command(tc.code, append(slices.Clone(args), testSHA)...)
 			f.assertRetained(e.OperationID, tc.code == ExitNeedsReview)
 			if tc.code == 0 && (len(e.HumanSteps) == 0 || e.Artifacts.HookRepair == nil || !e.Artifacts.HookRepair.Repaired ||
@@ -714,9 +600,7 @@ func TestRepairTraeHooksReviewedAndJournaled(t *testing.T) {
 func TestMalformedFirstInstallIdentityRemainsReadOnly(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
-	if err := os.Remove(filepath.Join(f.store, "store-identity.json")); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, os.Remove(filepath.Join(f.store, "store-identity.json")))
 	f.command(ExitOK, "doctor")
 	f.command(ExitFatal, "start", "--json")
 }
@@ -729,9 +613,7 @@ func TestUnavailableConnectionTargets(t *testing.T) {
 	t.Parallel()
 	checkNoWrites := func(t *testing.T, f *fixture) {
 		t.Helper()
-		if f.writes != 0 {
-			t.Fatalf("unavailable host caused %d writes", f.writes)
-		}
+		failIf(t, f.writes != 0, "unavailable host caused %d writes", f.writes)
 		if _, err := os.Lstat(f.ops); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected no operation journal directory, got %v", err)
 		}
@@ -741,19 +623,15 @@ func TestUnavailableConnectionTargets(t *testing.T) {
 		f := newFixture(t)
 		f.row = row
 		f.handler = func(req *http.Request, _ requestBody) (*http.Response, error) {
-			if req.Method != http.MethodGet || !oneOf(req.URL.Path, "/v1/connections", "/v1/generation/snapshot") {
-				t.Fatalf("unavailable host triggered %s %s", req.Method, req.URL.Path)
-			}
+			failIf(t, req.Method != http.MethodGet || !oneOf(req.URL.Path, "/v1/connections", "/v1/generation/snapshot"), "unavailable host triggered %s %s", req.Method, req.URL.Path)
 			return nil, nil
 		}
 		return f
 	}
 	checkOutcome := func(t *testing.T, e envelope, wantText ...string) {
 		t.Helper()
-		if !hasBlocker(e, "connection_target_unavailable") || hasBlocker(e, "control_request_failed") ||
-			e.Artifacts.ReviewedSHA != "" || len(e.NextActions) != 0 {
-			t.Fatalf("unexpected unavailable-host result: %+v", e)
-		}
+		failIf(t, !hasBlocker(e, "connection_target_unavailable") || hasBlocker(e, "control_request_failed") ||
+			e.Artifacts.ReviewedSHA != "" || len(e.NextActions) != 0, "unexpected unavailable-host result: %+v", e)
 		steps := strings.Join(e.HumanSteps, " ")
 		for _, part := range wantText {
 			if !strings.Contains(steps, part) {
@@ -802,38 +680,31 @@ func TestUnavailableConnectionTargets(t *testing.T) {
 		})
 		e := f.command(ExitActionRequired, "connect", "--agent", "trae_ide", "--dry-run")
 		checkOutcome(t, e, "TRAE CN", "记忆")
-		if len(e.Connections.Hosts) != 1 || e.Connections.Hosts[0].Status != "unavailable" {
-			t.Fatalf("unavailable status missing from host summary: %+v", e.Connections.Hosts)
-		}
+		failIf(t, len(e.Connections.Hosts) != 1 || e.Connections.Hosts[0].Status != "unavailable", "unavailable status missing from host summary: %+v", e.Connections.Hosts)
 		checkNoWrites(t, f)
 	})
 	t.Run("unknown explicit instance", func(t *testing.T) {
 		t.Parallel()
 		f := newUnavailableFixture(t, codex)
 		e := f.command(ExitInvalidArguments, "connect", "--agent", "codex", "--instance-id", "codex-0123456789abcdef01234567", "--dry-run")
-		if !hasBlocker(e, "unknown_connection_target") || hasBlocker(e, "connection_target_unavailable") {
-			t.Fatalf("unexpected unknown-target result: %+v", e)
-		}
+		failIf(t, !hasBlocker(e, "unknown_connection_target") || hasBlocker(e, "connection_target_unavailable"), "unexpected unknown-target result: %+v", e)
 		checkNoWrites(t, f)
 	})
+}
+
+func (f *fixture) selectAgents(kinds ...string) {
+	f.t.Helper()
+	requireNoError(f.t, bootstrap.SaveSelections(bootstrap.EnvironmentOptions{Root: f.root, SelectedAgents: kinds}, f.config))
 }
 
 func TestVerifyConnectionRequestedAgentAndNonCaptureReceipts(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
-	f.doc.First.Setup = false
-	f.writeConfig()
-	if err := bootstrap.SaveSelections(bootstrap.EnvironmentOptions{
-		Root: f.root, SelectedAgents: []string{"codex", "trae_ide"},
-	}, f.config); err != nil {
-		t.Fatal(err)
-	}
-	f.row.Status = "configured_pending_new_session"
-	f.row.Capture = &controlplane.AgentCaptureState{State: "healthy"}
+	f.leaveFirstSetup()
+	f.selectAgents("codex", "trae_ide")
+	f.markCaptureHealthy()
 	e := f.command(ExitOK, "verify", "--stage", "connection", "--agent", "trae_ide")
-	if !slices.Equal(e.Environment.SelectedAgents, []string{"trae_ide"}) || len(e.Connections.Hosts) != 1 {
-		t.Fatalf("unexpected verification scope: %+v", e)
-	}
+	failIf(t, !slices.Equal(e.Environment.SelectedAgents, []string{"trae_ide"}) || len(e.Connections.Hosts) != 1, "unexpected verification scope: %+v", e)
 	f.command(ExitActionRequired, "verify", "--stage", "connection")
 	f.command(ExitActionRequired, "verify", "--stage", "connection", "--agent", "codex")
 
@@ -872,11 +743,7 @@ func TestDoctorOffersConnectionForTemplateAAndC(t *testing.T) {
 			f.doc.First.Setup = tc.setup
 			f.writeConfig()
 			if tc.selected {
-				if err := bootstrap.SaveSelections(bootstrap.EnvironmentOptions{
-					Root: f.root, SelectedAgents: []string{tc.kind},
-				}, f.config); err != nil {
-					t.Fatal(err)
-				}
+				f.selectAgents(tc.kind)
 			}
 			f.row.Kind, f.row.Status = tc.kind, tc.status
 			f.row.ID = tc.kind + "-0123456789abcdef01234567"
@@ -886,9 +753,7 @@ func TestDoctorOffersConnectionForTemplateAAndC(t *testing.T) {
 				args = append(args, "--agent", tc.kind)
 			}
 			e := f.command(ExitActionRequired, args...)
-			if !hasBlocker(e, "connection_not_activated") || !hasAction(e, "connect", "--agent", tc.kind, "--dry-run", "--json") {
-				t.Fatalf("doctor did not offer a connection preview: %+v", e)
-			}
+			failIf(t, !hasBlocker(e, "connection_not_activated") || !hasAction(e, "connect", "--agent", tc.kind, "--dry-run", "--json"), "doctor did not offer a connection preview: %+v", e)
 		})
 	}
 }
@@ -913,10 +778,8 @@ func TestRepairOrphanTraeHooksOffersFreshConnection(t *testing.T) {
 		return nil, nil
 	}
 	e := f.command(ExitOK, "repair", "trae-hooks", "--apply", "--instance-id", testInstance, "--reviewed-sha", testSHA)
-	if len(e.HumanSteps) != 0 || len(e.NextActions) != 1 || !hasAction(e, "connect", "--agent", "trae_ide", "--dry-run", "--json") ||
-		e.Artifacts.HookRepair == nil || e.Artifacts.HookRepair.PreservedThirdPartyGroups != 2 {
-		t.Fatalf("orphan cleanup did not offer fresh connection: %+v", e)
-	}
+	failIf(t, len(e.HumanSteps) != 0 || len(e.NextActions) != 1 || !hasAction(e, "connect", "--agent", "trae_ide", "--dry-run", "--json") ||
+		e.Artifacts.HookRepair == nil || e.Artifacts.HookRepair.PreservedThirdPartyGroups != 2, "orphan cleanup did not offer fresh connection: %+v", e)
 	e = f.command(ExitActionRequired, "doctor", "--operation-id", e.OperationID)
 	if receipt := e.Artifacts.ConnectionOperation; receipt == nil || receipt.Kind != "repair-trae-hooks" ||
 		receipt.Status != "complete" || receipt.PreservedThirdPartyGroups != 2 {
@@ -955,46 +818,30 @@ func TestRepairStaleDaemonStagesNativeResourcesWithoutChangingConfig(t *testing.
 			python := filepath.Join(f.root, "test-python")
 			probe := filepath.Join(f.root, "runtime-probe-called")
 			writeFile(t, python, []byte("#!/bin/sh\n: > \"$(/usr/bin/dirname \"$0\")/runtime-probe-called\"\nexit 1\n"))
-			if err := os.Chmod(python, 0700); err != nil {
-				t.Fatal(err)
-			}
-			if err := bootstrap.SaveSelections(bootstrap.EnvironmentOptions{Root: f.root}, f.config); err != nil {
-				t.Fatal(err)
-			}
+			requireNoError(t, os.Chmod(python, 0700))
+			requireNoError(t, bootstrap.SaveSelections(bootstrap.EnvironmentOptions{Root: f.root}, f.config))
 			matches, err := filepath.Glob(filepath.Join(f.root, "installation", "selection-*.json"))
-			if err != nil || len(matches) != 1 {
-				t.Fatalf("selection file glob = %v, %v", matches, err)
-			}
+			failIf(t, err != nil || len(matches) != 1, "selection file glob = %v, %v", matches, err)
 			var selDoc map[string]any
-			if err := json.Unmarshal(readTestFile(t, matches[0]), &selDoc); err != nil {
-				t.Fatal(err)
-			}
+			requireNoError(t, json.Unmarshal(readTestFile(t, matches[0]), &selDoc))
 			selDoc["python"] = python
 			selDoc["uv"] = "/legacy/uv"
 			selBytes, err := json.MarshalIndent(selDoc, "", "  ")
-			if err != nil {
-				t.Fatal(err)
-			}
+			requireNoError(t, err)
 			writeFile(t, matches[0], selBytes)
 			restarted := false
 			f.r.RestartStaleOwnerFn = func(_ context.Context, prepared bootstrap.FirstRuntime, fingerprint string, assets fs.FS) error {
 				restarted = true
 				hash, err := bootstrap.BundledRuntimeHash(assets)
-				if err != nil || prepared.StoreRoot != f.store || filepath.Base(prepared.Resources) != "runtime-"+hash || fingerprint != testFingerprint {
-					t.Fatalf("unexpected upgrade preparation: %+v, %q, %v", prepared, fingerprint, err)
-				}
+				failIf(t, err != nil || prepared.StoreRoot != f.store || filepath.Base(prepared.Resources) != "runtime-"+hash || fingerprint != testFingerprint, "unexpected upgrade preparation: %+v, %q, %v", prepared, fingerprint, err)
 				return nil
 			}
 			f.command(ExitOK, "repair", "stale-daemon", "--apply", "--owner-fingerprint", testFingerprint)
-			if !restarted {
-				t.Fatal("repair did not request a native restart")
-			}
+			failIf(t, !restarted, "repair did not request a native restart")
 			if _, err := os.Stat(probe); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("upgrade preparation ran the legacy interpreter: %v", err)
 			}
-			if !bytes.Equal(before, readTestFile(t, f.config)) {
-				t.Fatal("real upgrade preparation changed runtime.json")
-			}
+			failIf(t, !bytes.Equal(before, readTestFile(t, f.config)), "real upgrade preparation changed runtime.json")
 		})
 	}
 }
@@ -1002,9 +849,7 @@ func TestRepairStaleDaemonStagesNativeResourcesWithoutChangingConfig(t *testing.
 func readTestFile(t *testing.T, path string) []byte {
 	t.Helper()
 	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	return data
 }
 
@@ -1012,31 +857,22 @@ func TestRepairPendingUnrecordedBeta2RevisionConflict(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
 	const id = "ui-beta2-conflict"
-	_, err := controlplane.RecordUIOperation(f.ops, controlplane.UIOperation{
+	f.recordOperation(controlplane.UIOperation{
 		Operation: id, Profile: f.row.ID, Kind: "connection_activate", Revision: f.revision - 1,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	f.handler = func(req *http.Request, body requestBody) (*http.Response, error) {
 		if req.URL.Path != "/v1/connections/operations/"+id+"/reconcile" {
 			return nil, nil
 		}
-		if req.Method != http.MethodPost || body.InstanceID != f.row.ID || body.Action != "activate" {
-			t.Fatalf("reconciliation lost the beta.2 target: %s %+v", req.Method, body)
-		}
+		failIf(t, req.Method != http.MethodPost || body.InstanceID != f.row.ID || body.Action != "activate", "reconciliation lost the beta.2 target: %s %+v", req.Method, body)
 		f.assertRetained(id, true)
 		if body.DryRun {
-			if body.Revision != 0 {
-				t.Fatalf("unexpected preview revision: %d", body.Revision)
-			}
+			failIf(t, body.Revision != 0, "unexpected preview revision: %d", body.Revision)
 			return response(200, controlplane.ConnectionOperationReceipt{
 				InstanceID: f.row.ID, Action: "activate", Status: "unrecorded", Reconcilable: true, Phase: "pre_mutation",
 			})
 		}
-		if body.Revision != f.revision {
-			t.Fatalf("reconciliation used revision %d, want %d", body.Revision, f.revision)
-		}
+		failIf(t, body.Revision != f.revision, "reconciliation used revision %d, want %d", body.Revision, f.revision)
 		return response(200, controlplane.ConnectionOperationReceipt{
 			Recorded: true, Status: "complete", Reconciled: true, SafeToUnlock: true,
 			OperationID: id, InstanceID: f.row.ID, Action: "activate",
@@ -1046,10 +882,8 @@ func TestRepairPendingUnrecordedBeta2RevisionConflict(t *testing.T) {
 	args := []string{"repair", "pending-ops", "--operation-id", id}
 	preview := f.command(ExitActionRequired, append(slices.Clone(args), "--dry-run")...)
 	receipt := preview.Artifacts.ConnectionOperation
-	if receipt == nil || receipt.Recorded || receipt.Status != "unrecorded" || receipt.Kind != "activate" ||
-		!receipt.Reconcilable || receipt.SafeToUnlock || receipt.Phase != "pre_mutation" || f.writes != 0 {
-		t.Fatalf("incorrect unrecorded preview: %+v", preview)
-	}
+	failIf(t, receipt == nil || receipt.Recorded || receipt.Status != "unrecorded" || receipt.Kind != "activate" ||
+		!receipt.Reconcilable || receipt.SafeToUnlock || receipt.Phase != "pre_mutation" || f.writes != 0, "incorrect unrecorded preview: %+v", preview)
 	applied := f.command(ExitOK, append(slices.Clone(args), "--apply")...)
 	if receipt := applied.Artifacts.ConnectionOperation; receipt == nil || !receipt.Recorded || !receipt.Reconciled || f.writes != 1 {
 		t.Fatalf("missing completed reconciliation: %+v", applied)
@@ -1078,33 +912,24 @@ func TestReviewRecoversInterruptedTraeHookRepair(t *testing.T) {
 			args := []string{"connect", "--agent", testAgent, "--phase", "review"}
 			f.command(ExitOK, append(slices.Clone(args), "--dry-run")...)
 			f.row.Status = "activation_unknown"
-			_, err := controlplane.RecordUIOperation(f.ops, controlplane.UIOperation{
+			f.recordOperation(controlplane.UIOperation{
 				Operation: testOperation, Profile: f.row.ID, Kind: "connection_repair_trae_hooks", Revision: f.revision,
 			})
-			if err != nil {
-				t.Fatal(err)
-			}
 			reviewed, queried := false, false
 			f.handler = func(req *http.Request, body requestBody) (*http.Response, error) {
 				switch req.URL.Path {
 				case "/v1/connections/operations/" + testOperation + "/reconcile":
-					if !body.DryRun || body.InstanceID != f.row.ID || body.Action != "repair-trae-hooks" {
-						t.Fatalf("wrong hook repair preview: %+v", body)
-					}
+					failIf(t, !body.DryRun || body.InstanceID != f.row.ID || body.Action != "repair-trae-hooks", "wrong hook repair preview: %+v", body)
 					return response(200, controlplane.ConnectionOperationReceipt{Recorded: true, Status: "unknown", Phase: "post_mutation"})
 				case "/v1/connections/" + f.row.ID + "/review":
-					if req.Method != http.MethodPost || body.Revision != f.revision || !strings.HasPrefix(body.OperationID, "ui-cli-") ||
-						body.ProposedSHA != "" || body.ReviewedSHA != "" {
-						t.Fatalf("wrong host review request: %+v", body)
-					}
+					failIf(t, req.Method != http.MethodPost || body.Revision != f.revision || !strings.HasPrefix(body.OperationID, "ui-cli-") ||
+						body.ProposedSHA != "" || body.ReviewedSHA != "", "wrong host review request: %+v", body)
 					f.assertRetained(testOperation, true)
 					reviewed = true
 					f.row.Status = "prepared"
 					return response(200, controlplane.ConnectionActionResult{Revision: f.revision + 1, Connection: f.row})
 				case "/v1/connections/operations/" + testOperation:
-					if req.Method != http.MethodGet || !reviewed {
-						t.Fatal("queried pending receipt before review")
-					}
+					failIf(t, req.Method != http.MethodGet || !reviewed, "queried pending receipt before review")
 					queried = true
 					f.assertRetained(testOperation, true)
 					receipt := controlplane.ConnectionOperationReceipt{
@@ -1133,18 +958,14 @@ func TestReviewRecoversInterruptedTraeHookRepair(t *testing.T) {
 				}
 			}
 			e := f.command(ExitActionRequired, append(slices.Clone(args), "--dry-run")...)
-			if !hasBlocker(e, "connection_review_required") || !hasAction(e, applyAdvice...) || f.writes != 0 || reviewed || queried {
-				t.Fatalf("host review preview was not read-only: %+v", e)
-			}
+			failIf(t, !hasBlocker(e, "connection_review_required") || !hasAction(e, applyAdvice...) || f.writes != 0 || reviewed || queried, "host review preview was not read-only: %+v", e)
 			want := ExitOK
 			if tc.mutate != nil {
 				want = ExitNeedsReview
 			}
 			e = f.command(want, append(slices.Clone(args), "--apply")...)
-			if !reviewed || !queried || f.writes != 1 || e.Connections.Hosts[0].Status != "prepared" ||
-				hasBlocker(e, "connection_operation_unconfirmed") != (want == ExitNeedsReview) {
-				t.Fatalf("unexpected review outcome: %+v", e)
-			}
+			failIf(t, !reviewed || !queried || f.writes != 1 || e.Connections.Hosts[0].Status != "prepared" ||
+				hasBlocker(e, "connection_operation_unconfirmed") != (want == ExitNeedsReview), "unexpected review outcome: %+v", e)
 			f.assertRetained(testOperation, want == ExitNeedsReview)
 			if want == ExitOK {
 				assertRecoveredHookRepair(t, e)
@@ -1180,10 +1001,8 @@ func TestSingleConfirmationBlocksBaselineDrift(t *testing.T) {
 		return nil, nil
 	}
 	e := f.command(ExitPreflightBlocked, "connect", "--agent", f.row.Kind, "--apply", "--reviewed-sha", testSHA)
-	if !hasBlocker(e, "host_configuration_changed") || f.writes != 1 ||
-		!hasAction(e, "connect", "--agent", f.row.Kind, "--apply", "--instance-id", f.row.ID, "--phase", "activate", "--reviewed-sha", testSHA, "--json") {
-		t.Fatalf("missing baseline drift blocker or updated advice: %+v", e)
-	}
+	failIf(t, !hasBlocker(e, "host_configuration_changed") || f.writes != 1 ||
+		!hasAction(e, "connect", "--agent", f.row.Kind, "--apply", "--instance-id", f.row.ID, "--phase", "activate", "--reviewed-sha", testSHA, "--json"), "missing baseline drift blocker or updated advice: %+v", e)
 }
 
 func TestRepairRespectsRuntimePreparationLocks(t *testing.T) {
@@ -1201,9 +1020,7 @@ func TestRepairRespectsRuntimePreparationLocks(t *testing.T) {
 				return nil
 			}
 			e := f.command(ExitInProgressOrBusy, "repair", "stale-daemon", "--apply", "--owner-fingerprint", testFingerprint)
-			if e.RetryAfterMS != 10000 || !hasBlocker(e, "owner_busy") {
-				t.Fatalf("missing lock retry advice: %+v", e)
-			}
+			failIf(t, e.RetryAfterMS != 10000 || !hasBlocker(e, "owner_busy"), "missing lock retry advice: %+v", e)
 		})
 	}
 }
@@ -1211,49 +1028,34 @@ func TestRepairRespectsRuntimePreparationLocks(t *testing.T) {
 func TestHealthyAntigravityConnectionSkipsDefaultPreview(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
-	f.doc.First.Setup = false
-	f.writeConfig()
+	f.leaveFirstSetup()
 	f.row.Kind, f.row.ID = "antigravity", "antigravity-0123456789abcdef01234567"
-	f.row.Status = "configured_pending_new_session"
-	f.row.Capture = &controlplane.AgentCaptureState{State: "healthy"}
+	f.markCaptureHealthy()
 	const blocker = "active_antigravity_upgrade_requires_review"
 	previews := 0
 	f.handler = func(req *http.Request, _ requestBody) (*http.Response, error) {
 		if strings.HasSuffix(req.URL.Path, "/preview") {
-			if req.Method != http.MethodGet {
-				t.Fatal("connection preview did not use GET")
-			}
+			failIf(t, req.Method != http.MethodGet, "connection preview did not use GET")
 			previews++
 			return response(200, controlplane.ConnectionPreview{Blockers: []string{blocker}})
 		}
 		return nil, nil
 	}
 	f.command(ExitOK, "connect", "--agent", "antigravity", "--dry-run")
-	if previews != 0 || f.writes != 0 {
-		t.Fatalf("default healthy connection requests: previews=%d writes=%d", previews, f.writes)
-	}
+	failIf(t, previews != 0 || f.writes != 0, "default healthy connection requests: previews=%d writes=%d", previews, f.writes)
 	for _, mode := range []string{"--dry-run", "--apply"} {
 		e := f.command(ExitPreflightBlocked, "connect", "--agent", "antigravity", mode, "--reviewed-sha", testSHA)
-		if !hasBlocker(e, blocker) {
-			t.Fatalf("%s did not honor preview blocker: %+v", mode, e)
-		}
+		failIf(t, !hasBlocker(e, blocker), "%s did not honor preview blocker: %+v", mode, e)
 	}
 	for _, phase := range []string{"prepare", "activate"} {
 		e := f.command(ExitPreflightBlocked, "connect", "--agent", "antigravity", "--phase", phase, "--dry-run")
-		if !hasBlocker(e, blocker) {
-			t.Fatalf("explicit phase did not honor preview blocker: %+v", e)
-		}
+		failIf(t, !hasBlocker(e, blocker), "explicit phase did not honor preview blocker: %+v", e)
 	}
-	if previews != 4 || f.writes != 0 {
-		t.Fatalf("unexpected explicit phase requests: previews=%d writes=%d", previews, f.writes)
-	}
+	failIf(t, previews != 4 || f.writes != 0, "unexpected explicit phase requests: previews=%d writes=%d", previews, f.writes)
 
-	_, err := controlplane.RecordUIOperation(f.ops, controlplane.UIOperation{
+	f.recordOperation(controlplane.UIOperation{
 		Operation: testOperation, Profile: f.row.ID, Kind: "connection_activate", Revision: f.revision,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	path := filepath.Join(f.ops, testOperation+".json")
 	before := readTestFile(t, path)
 	for _, args := range [][]string{
@@ -1261,26 +1063,20 @@ func TestHealthyAntigravityConnectionSkipsDefaultPreview(t *testing.T) {
 		{"connect", "--agent", "antigravity", "--apply", "--reviewed-sha", testSHA},
 	} {
 		e := f.command(ExitActionRequired, args...)
-		if !hasBlocker(e, "pending_connection_operation") || e.OperationID != testOperation || previews != 4 || f.writes != 0 ||
-			!bytes.Equal(before, readTestFile(t, path)) {
-			t.Fatalf("%v bypassed or changed the pending operation: %+v", args, e)
-		}
+		failIf(t, !hasBlocker(e, "pending_connection_operation") || e.OperationID != testOperation || previews != 4 || f.writes != 0 ||
+			!bytes.Equal(before, readTestFile(t, path)), "%v bypassed or changed the pending operation: %+v", args, e)
 	}
 }
 
 func TestHealthyConnectionValidatesExplicitReviewedSHA(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
-	f.doc.First.Setup = false
-	f.writeConfig()
-	f.row.Status = "configured_pending_new_session"
-	f.row.Capture = &controlplane.AgentCaptureState{State: "healthy"}
+	f.leaveFirstSetup()
+	f.markCaptureHealthy()
 	previews := 0
 	f.handler = func(req *http.Request, _ requestBody) (*http.Response, error) {
 		if strings.HasSuffix(req.URL.Path, "/preview") {
-			if req.Method != http.MethodGet {
-				t.Fatal("connection preview did not use GET")
-			}
+			failIf(t, req.Method != http.MethodGet, "connection preview did not use GET")
 			previews++
 		}
 		return nil, nil
@@ -1288,14 +1084,10 @@ func TestHealthyConnectionValidatesExplicitReviewedSHA(t *testing.T) {
 	for _, mode := range []string{"--dry-run", "--apply"} {
 		args := []string{"connect", "--agent", testAgent, mode, "--reviewed-sha"}
 		e := f.command(ExitPreflightBlocked, append(slices.Clone(args), strings.Repeat("b", 64))...)
-		if !hasBlocker(e, "reviewed_sha_mismatch") {
-			t.Fatalf("%s accepted the stale review: %+v", mode, e)
-		}
+		failIf(t, !hasBlocker(e, "reviewed_sha_mismatch"), "%s accepted the stale review: %+v", mode, e)
 		f.command(ExitOK, append(args, testSHA)...)
 	}
-	if previews != 4 || f.writes != 0 {
-		t.Fatalf("unexpected reviewed connection requests: previews=%d writes=%d", previews, f.writes)
-	}
+	failIf(t, previews != 4 || f.writes != 0, "unexpected reviewed connection requests: previews=%d writes=%d", previews, f.writes)
 	if _, err := os.Lstat(f.ops); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("healthy connection created an operation journal: %v", err)
 	}
@@ -1308,9 +1100,7 @@ func TestCorruptUpgradeReceiptDoesNotHideOwnerStatus(t *testing.T) {
 			t.Parallel()
 			f := newFixture(t)
 			receiptPath, err := bootstrap.RuntimeUpgradeReceiptPath(f.root, f.config)
-			if err != nil {
-				t.Fatal(err)
-			}
+			requireNoError(t, err)
 			corrupt := []byte(`{"token":"corrupt-receipt-canary",`)
 			writeFile(t, receiptPath, corrupt)
 			f.owner.UpgradeReceiptError = "fixture-receipt-canary"
@@ -1326,9 +1116,7 @@ func TestCorruptUpgradeReceiptDoesNotHideOwnerStatus(t *testing.T) {
 					{[]string{"repair", "stale-daemon", "--dry-run"}, ExitOK},
 				} {
 					e := f.command(tc.exit, tc.args...)
-					if e.Daemon.State != "stopped" || hasBlocker(e, "upgrade_receipt_unreadable") {
-						t.Fatalf("%v did not report the stopped owner: %+v", tc.args, e)
-					}
+					failIf(t, e.Daemon.State != "stopped" || hasBlocker(e, "upgrade_receipt_unreadable"), "%v did not report the stopped owner: %+v", tc.args, e)
 				}
 			}
 			t.Run("live owner", func(t *testing.T) {
@@ -1343,17 +1131,11 @@ func TestCorruptUpgradeReceiptDoesNotHideOwnerStatus(t *testing.T) {
 					if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
 						t.Skipf("process inspection unavailable in sandbox: %v", err)
 					}
-					if err != nil {
-						t.Fatal(err)
-					}
+					requireNoError(t, err)
 					oldRuntime := filepath.Join(filepath.Dir(receiptPath), "runtime-"+oldHash)
-					if err := os.MkdirAll(oldRuntime, 0700); err != nil {
-						t.Fatal(err)
-					}
+					requireNoError(t, os.MkdirAll(oldRuntime, 0700))
 					lock, err := supervisor.AcquireOwner(f.store)
-					if err != nil {
-						t.Fatal(err)
-					}
+					requireNoError(t, err)
 					defer lock.Release()
 					defer lock.RemoveRecord()
 					record := supervisor.OwnerRecord{
@@ -1361,9 +1143,7 @@ func TestCorruptUpgradeReceiptDoesNotHideOwnerStatus(t *testing.T) {
 						OfficialData: f.store, ResourcesDir: oldRuntime, ResourcesHash: oldHash,
 						ProjectControlURL: f.doc.Control.URL,
 					}
-					if err := lock.WriteRecord(record); err != nil {
-						t.Fatal(err)
-					}
+					requireNoError(t, lock.WriteRecord(record))
 					fingerprint = supervisor.OwnerFingerprint(record)
 				}
 				for _, tc := range []struct {
@@ -1375,77 +1155,63 @@ func TestCorruptUpgradeReceiptDoesNotHideOwnerStatus(t *testing.T) {
 					{[]string{"repair", "stale-daemon", "--dry-run"}, "stale_daemon_runtime"},
 				} {
 					e := f.command(ExitActionRequired, tc.args...)
-					if !hasBlocker(e, tc.blocker) || hasBlocker(e, "owner_status_unavailable") ||
+					failIf(t, !hasBlocker(e, tc.blocker) || hasBlocker(e, "owner_status_unavailable") ||
 						e.Daemon.State != "stale_runtime" || !e.Daemon.OwnerLocked || e.Daemon.OwnerFingerprint != fingerprint ||
-						e.Daemon.RunningRuntimeHash != oldHash || !e.Daemon.StaleVersionDetected {
-						t.Fatalf("%v lost live status: %+v", tc.args, e)
-					}
+						e.Daemon.RunningRuntimeHash != oldHash || !e.Daemon.StaleVersionDetected, "%v lost live status: %+v", tc.args, e)
 				}
-				if f.writes != 0 || !bytes.Equal(corrupt, readTestFile(t, receiptPath)) {
-					t.Fatal("inspection mutated the corrupt receipt or sent a mutating request")
-				}
+				failIf(t, f.writes != 0 || !bytes.Equal(corrupt, readTestFile(t, receiptPath)), "inspection mutated the corrupt receipt or sent a mutating request")
 			})
 		})
 	}
+}
+
+func hasHostHookRepair(e envelope, kind string) bool {
+	return slices.ContainsFunc(e.Connections.Hosts, func(h hostSummary) bool { return h.Kind == kind && h.NeedsHookRepair })
+}
+
+func (f *fixture) assertHookRepairNeeded(kind string) {
+	f.t.Helper()
+	e := f.command(ExitActionRequired, "doctor")
+	failIf(f.t, !hasBlocker(e, "hook_repair_required") || !hasHostHookRepair(e, kind) ||
+		kind == agents.HostAntigravity && hasBlocker(e, "connection_config_unreadable"), "missing legacy repair guidance for %s: %+v", kind, e)
+}
+
+func (f *fixture) assertHookRepairComplete(kind string) {
+	f.t.Helper()
+	e := f.command(ExitOK, "doctor")
+	failIf(f.t, hasBlocker(e, "hook_repair_required") || hasHostHookRepair(e, kind), "%s still needs hook repair: %+v", kind, e)
 }
 
 func TestOptionCHostConfiguration(t *testing.T) {
 	for _, kind := range []string{agents.HostCodex, agents.HostTraeX, agents.HostPi, agents.HostTraeIDE, agents.HostAntigravity} {
 		t.Run(kind, func(t *testing.T) {
 			f := newFixture(t)
-			f.doc.Control.PluginDir = ""
-			f.writeConfig()
+			f.useLocalConnections()
 			profile := filepath.Join(f.base, "host-profile")
-			f.r.DetectAgentsFn = func(agents.DiscoveryOptions) []agents.DetectedHost {
-				return []agents.DetectedHost{{Kind: kind, Detected: true, ProfileDir: profile}}
-			}
-			f.handler = func(req *http.Request, _ requestBody) (*http.Response, error) {
-				switch req.URL.Path {
-				case "/api/generation/snapshot":
-					return response(200, map[string]any{"state": map[string]int{"active_revision": 1}})
-				case "/api/agents":
-					return response(200, map[string]any{"registered_agents": []any{}})
-				}
-				return nil, nil
-			}
+			f.detectHosts(agents.DetectedHost{Kind: kind, Detected: true, ProfileDir: profile})
+			f.handler = localConnectionResponses
 			args := []string{"connect", "--agent", kind}
 			var config string
 			switch kind {
-			case agents.HostCodex:
-				config = filepath.Join(profile, "config.toml")
-				original := "[mcp_servers.memlane-cognee]\ncommand = \"legacy helper\"\n[mcp_servers.user]\nurl = \"http://localhost:9910\"\n"
-				conflicting := original + "[mcp_servers.third-party-cognee]\ncommand = \"external-cognee --token raw-test-canary\"\n"
-				writeFile(t, config, []byte(conflicting))
-				f.command(ExitPreflightBlocked, append(slices.Clone(args), "--dry-run")...)
-				out := f.rawCommand(ExitPreflightBlocked, []string{"doctor", "--json"})
-				if !strings.Contains(out.raw, "third_party_cognee_conflict") || strings.Contains(out.raw, "raw-test-canary") {
-					t.Fatalf("unsafe or missing conflict information: %s", out.raw)
-				}
-				if raw, err := os.ReadFile(config); err != nil || string(raw) != conflicting {
-					t.Fatal("third-party integration was changed", err)
-				}
-				writeFile(t, config, []byte(original))
-				if e := f.command(ExitActionRequired, "doctor"); !hasBlocker(e, "hook_repair_required") || !slices.ContainsFunc(e.Connections.Hosts, func(h hostSummary) bool { return h.Kind == kind && h.NeedsHookRepair }) {
-					t.Fatal("legacy entry did not get migration guidance")
-				}
-			case agents.HostTraeX:
-				config = filepath.Join(profile, "traecli.toml")
-				legacyHooks := filepath.Join(profile, "hooks.json")
-				cliHooks := filepath.Join(profile, "cli", "hooks.json")
+			case agents.HostCodex, agents.HostTraeX:
+				file, canary := "config.toml", "raw-test-canary"
 				original := "[mcp_servers.user]\nurl = \"http://localhost:9910\"\n"
-				conflicting := original + "[mcp_servers.third-party-cognee]\ncommand = \"external-cognee --token raw-traex-canary\"\n"
+				if kind == agents.HostCodex {
+					original = "[mcp_servers.memlane-cognee]\ncommand = \"legacy helper\"\n" + original
+				} else {
+					file, canary = "traecli.toml", "raw-traex-canary"
+					writeFile(t, filepath.Join(profile, "hooks.json"), []byte(`{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo keep-legacy-traex"}]},{"_memlane_managed":"memlane-hook","hooks":[{"type":"command","command":"'/old/memlane' hook traex Stop --gateway-url 'http://127.0.0.1:18790' --key-file '/tmp/old.key'","_memlane_managed":"memlane-hook"}]}]}}`))
+					writeFile(t, filepath.Join(profile, "cli", "hooks.json"), []byte(`{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"/opt/flux/flux-hook session-start"}]}]}}`))
+				}
+				config = filepath.Join(profile, file)
+				conflicting := original + "[mcp_servers.third-party-cognee]\ncommand = \"external-cognee --token " + canary + "\"\n"
 				writeFile(t, config, []byte(conflicting))
-				writeFile(t, legacyHooks, []byte(`{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo keep-legacy-traex"}]},{"_memlane_managed":"memlane-hook","hooks":[{"type":"command","command":"'/old/memlane' hook traex Stop --gateway-url 'http://127.0.0.1:18790' --key-file '/tmp/old.key'","_memlane_managed":"memlane-hook"}]}]}}`))
-				writeFile(t, cliHooks, []byte(`{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"/opt/flux/flux-hook session-start"}]}]}}`))
 				f.command(ExitPreflightBlocked, append(slices.Clone(args), "--dry-run")...)
 				out := f.rawCommand(ExitPreflightBlocked, []string{"doctor", "--json"})
-				if !strings.Contains(out.raw, "third_party_cognee_conflict") || strings.Contains(out.raw, "raw-traex-canary") {
-					t.Fatalf("unsafe or missing traex conflict information: %s", out.raw)
-				}
+				assertText(t, out.raw, []string{"third_party_cognee_conflict"}, []string{canary})
+				failIf(t, string(readTestFile(t, config)) != conflicting, "%s third-party integration was changed", kind)
 				writeFile(t, config, []byte(original))
-				if e := f.command(ExitActionRequired, "doctor"); !hasBlocker(e, "hook_repair_required") || !slices.ContainsFunc(e.Connections.Hosts, func(h hostSummary) bool { return h.Kind == kind && h.NeedsHookRepair }) {
-					t.Fatalf("deprecated traex hooks.json did not trigger migration guidance: %+v", e)
-				}
+				f.assertHookRepairNeeded(kind)
 			case agents.HostTraeIDE:
 				args = []string{"repair", "trae-hooks"}
 				config = filepath.Join(profile, "hooks.json")
@@ -1463,22 +1229,13 @@ func TestOptionCHostConfiguration(t *testing.T) {
 				thirdPartyDir := filepath.Join(profile, "plugins", "third-party-cognee")
 				writeFile(t, filepath.Join(thirdPartyDir, "plugin.json"), []byte(`{"name":"third-party-cognee"}`))
 				f.command(ExitPreflightBlocked, append(slices.Clone(args), "--dry-run")...)
-				if err := os.RemoveAll(thirdPartyDir); err != nil {
-					t.Fatal(err)
-				}
-				if e := f.command(ExitActionRequired, "doctor"); !hasBlocker(e, "hook_repair_required") || hasBlocker(e, "connection_config_unreadable") ||
-					!slices.ContainsFunc(e.Connections.Hosts, func(h hostSummary) bool { return h.Kind == kind && h.NeedsHookRepair }) {
-					t.Fatalf("antigravity legacy plugin did not trigger hook_repair_required: %+v", e)
-				}
+				requireNoError(t, os.RemoveAll(thirdPartyDir))
+				f.assertHookRepairNeeded(kind)
 			}
 			preview := f.command(ExitActionRequired, append(slices.Clone(args), "--dry-run")...)
-			if len(preview.Artifacts.ReviewedSHA) != 64 || f.writes != 0 {
-				t.Fatal("dry-run did not return a digest or issued a write")
-			}
+			failIf(t, len(preview.Artifacts.ReviewedSHA) != 64 || f.writes != 0, "dry-run did not return a digest or issued a write")
 			// Both user commands survive, including the custom script inside the old namespace.
-			if kind == agents.HostTraeIDE && (preview.Artifacts.HookRepair == nil || preview.Artifacts.HookRepair.PreservedThirdPartyGroups != 2) {
-				t.Fatal("repair did not account for the user hook")
-			}
+			failIf(t, kind == agents.HostTraeIDE && (preview.Artifacts.HookRepair == nil || preview.Artifacts.HookRepair.PreservedThirdPartyGroups != 2), "repair did not account for the user hook")
 			keyDir := filepath.Join(f.store, "agent-keys")
 			f.command(ExitPreflightBlocked, append(slices.Clone(args), "--apply", "--reviewed-sha", strings.Repeat("0", 64))...)
 			if _, err := os.Stat(keyDir); !errors.Is(err, os.ErrNotExist) {
@@ -1486,85 +1243,37 @@ func TestOptionCHostConfiguration(t *testing.T) {
 			}
 			f.command(ExitHumanRequired, append(slices.Clone(args), "--apply", "--reviewed-sha", preview.Artifacts.ReviewedSHA)...)
 			keys, err := os.ReadDir(keyDir)
-			if err != nil || len(keys) != 1 {
-				t.Fatalf("managed agent key missing: %v", err)
-			}
+			failIf(t, err != nil || len(keys) != 1, "managed agent key missing: %v", err)
 			if info, err := keys[0].Info(); err != nil || info.Mode().Perm() != 0600 {
 				t.Fatalf("managed agent key mode: %v, %v", info, err)
 			}
-			raw, err := os.ReadFile(config)
-			if err != nil {
-				t.Fatal(err)
-			}
+			raw := readTestFile(t, config)
 			switch kind {
-			case agents.HostCodex:
-				hooks, err := os.ReadFile(filepath.Join(profile, "hooks.json"))
-				if err != nil || !strings.Contains(string(hooks), " hook codex ") || !bytes.Contains(raw, []byte(`"mcp"`)) ||
-					!bytes.Contains(raw, []byte(`"--host"`)) || bytes.Contains(raw, []byte(`"--key-file"`)) || bytes.Contains(raw, []byte("bearer_token_file")) ||
-					!bytes.Contains(raw, []byte("mcp_servers.user")) || bytes.Contains(raw, []byte("memlane-cognee")) {
-					t.Fatal("Codex hook/MCP migration was not applied")
+			case agents.HostCodex, agents.HostTraeX:
+				required := []string{`"mcp"`, `"--host"`, "mcp_servers.user"}
+				forbidden := []string{`"--key-file"`}
+				if kind == agents.HostCodex {
+					assertText(t, string(readTestFile(t, filepath.Join(profile, "hooks.json"))), []string{" hook codex "}, nil)
+					forbidden = append(forbidden, "bearer_token_file", "memlane-cognee")
+				} else {
+					assertText(t, string(readTestFile(t, filepath.Join(profile, "cli", "hooks.json"))), []string{" hook traex ", "/opt/flux/flux-hook session-start"}, nil)
+					assertText(t, string(readTestFile(t, filepath.Join(profile, "hooks.json"))), []string{"echo keep-legacy-traex"}, []string{"memlane-hook", " hook traex "})
 				}
-			case agents.HostTraeX:
-				cliHooks, err := os.ReadFile(filepath.Join(profile, "cli", "hooks.json"))
-				if err != nil {
-					t.Fatal(err)
-				}
-				legacyHooks, err := os.ReadFile(filepath.Join(profile, "hooks.json"))
-				if err != nil {
-					t.Fatal(err)
-				}
-				if !strings.Contains(string(cliHooks), " hook traex ") ||
-					!strings.Contains(string(cliHooks), "/opt/flux/flux-hook session-start") ||
-					!strings.Contains(string(legacyHooks), "echo keep-legacy-traex") ||
-					strings.Contains(string(legacyHooks), "memlane-hook") ||
-					strings.Contains(string(legacyHooks), " hook traex ") ||
-					!bytes.Contains(raw, []byte(`"mcp"`)) ||
-					!bytes.Contains(raw, []byte(`"--host"`)) ||
-					bytes.Contains(raw, []byte(`"--key-file"`)) ||
-					!bytes.Contains(raw, []byte("mcp_servers.user")) {
-					t.Fatalf("TRAE CLI hook/MCP migration incomplete:\ncli=%s\nlegacy=%s\ntoml=%s", cliHooks, legacyHooks, raw)
-				}
-				if e := f.command(ExitOK, "doctor"); hasBlocker(e, "hook_repair_required") ||
-					slices.ContainsFunc(e.Connections.Hosts, func(h hostSummary) bool { return h.Kind == kind && h.NeedsHookRepair }) {
-					t.Fatalf("traex still needs hook repair after migration: %+v", e)
+				assertText(t, string(raw), required, forbidden)
+				if kind == agents.HostTraeX {
+					f.assertHookRepairComplete(kind)
 				}
 			case agents.HostTraeIDE:
-				if !bytes.Contains(raw, []byte(" hook trae-ide ")) || !bytes.Contains(raw, []byte("keep-user-command")) ||
-					!bytes.Contains(raw, []byte("memlane-cognee/custom-review")) ||
-					bytes.Contains(raw, []byte("scripts/trae_ide_hook.py")) {
-					t.Fatal("TRAE migration altered the wrong hook or omitted the new hook")
-				}
+				assertText(t, string(raw), []string{" hook trae-ide ", "keep-user-command", "memlane-cognee/custom-review"}, []string{"scripts/trae_ide_hook.py"})
 			case agents.HostPi:
-				if !bytes.Contains(raw, []byte("managed_by")) || !bytes.Contains(raw, []byte("token_file")) {
-					t.Fatal("Pi binding was not applied")
-				}
+				assertText(t, string(raw), []string{"managed_by", "token_file"}, nil)
 			case agents.HostAntigravity:
-				hooksRaw, err := os.ReadFile(filepath.Join(profile, "hooks.json"))
-				if err != nil {
-					t.Fatal(err)
-				}
-				mcpRaw, err := os.ReadFile(filepath.Join(profile, "mcp_config.json"))
-				if err != nil {
-					t.Fatal(err)
-				}
-				if !strings.Contains(string(hooksRaw), "hook antigravity PreInvocation") ||
-					!strings.Contains(string(hooksRaw), `"matcher"`) ||
-					strings.Contains(string(hooksRaw), `"UserPromptSubmit"`) ||
-					!strings.Contains(string(mcpRaw), `"command"`) ||
-					!strings.Contains(string(mcpRaw), `"--host"`) ||
-					strings.Contains(string(mcpRaw), `"--key-file"`) ||
-					strings.Contains(string(mcpRaw), `"serverUrl"`) ||
-					!bytes.Contains(raw, []byte(`"swarm"`)) {
-					t.Fatalf("Antigravity migration incomplete:\nhooks=%s\nmcp=%s\ncfg=%s", hooksRaw, mcpRaw, raw)
-				}
+				assertText(t, string(readTestFile(t, filepath.Join(profile, "hooks.json"))), []string{"hook antigravity PreInvocation", `"matcher"`}, []string{`"UserPromptSubmit"`})
+				assertText(t, string(readTestFile(t, filepath.Join(profile, "mcp_config.json"))), []string{`"command"`, `"--host"`}, []string{`"--key-file"`, `"serverUrl"`})
+				assertText(t, string(raw), []string{`"swarm"`}, nil)
 				cfgDoc, err := agents.ParseJSONC(raw)
-				if err != nil || cfgDoc["plugins"].(map[string]any)["memlane-cognee"].(map[string]any)["enabled"] != false {
-					t.Fatalf("Antigravity legacy plugin not disabled: %s %v", raw, err)
-				}
-				if e := f.command(ExitOK, "doctor"); hasBlocker(e, "hook_repair_required") ||
-					slices.ContainsFunc(e.Connections.Hosts, func(h hostSummary) bool { return h.Kind == kind && h.NeedsHookRepair }) {
-					t.Fatalf("antigravity still needs hook repair after migration: %+v", e)
-				}
+				failIf(t, err != nil || cfgDoc["plugins"].(map[string]any)["memlane-cognee"].(map[string]any)["enabled"] != false, "Antigravity legacy plugin not disabled: %s %v", raw, err)
+				f.assertHookRepairComplete(kind)
 			}
 			f.command(ExitOK, append(slices.Clone(args), "--dry-run")...)
 			verify := []string{"verify", "--stage", "connection", "--agent", kind}
@@ -1574,27 +1283,19 @@ func TestOptionCHostConfiguration(t *testing.T) {
 			f.command(ExitHumanRequired, verify...)
 			f.row.Capture.State = "healthy"
 			out := f.command(ExitOK, verify...)
-			if len(out.Connections.Hosts) != 1 || out.Connections.Hosts[0].Status != "connected" {
-				t.Fatal("healthy capture missing from connection result")
-			}
+			failIf(t, len(out.Connections.Hosts) != 1 || out.Connections.Hosts[0].Status != "connected", "healthy capture missing from connection result")
 		})
 	}
 }
 
 func TestConnectApplyReconcilesRegisteredHookAgentKey(t *testing.T) {
 	f := newFixture(t)
-	f.doc.Control.PluginDir = ""
-	f.writeConfig()
+	f.useLocalConnections()
 	const kind = agents.HostPi
 	profile := filepath.Join(f.base, "pi-profile")
 	executable := filepath.Join(f.base, "bin", "pi")
-	writeFile(t, executable, []byte("#!/bin/sh\nexit 0\n"))
-	if err := os.Chmod(executable, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	f.r.DetectAgentsFn = func(agents.DiscoveryOptions) []agents.DetectedHost {
-		return []agents.DetectedHost{{Kind: kind, Detected: true, ProfileDir: profile, Executable: executable}}
-	}
+	writeExecutable(t, executable, "#!/bin/sh\nexit 0\n")
+	f.detectHosts(agents.DetectedHost{Kind: kind, Detected: true, ProfileDir: profile, Executable: executable})
 	hash := sha256.Sum256([]byte(profile))
 	id := kind + "-" + hex.EncodeToString(hash[:12])
 	oldKey := filepath.Join(f.base, "previous-store", "agent-keys", id+".token")
@@ -1607,25 +1308,17 @@ func TestConnectApplyReconcilesRegisteredHookAgentKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	store, err := domain.OpenStore(filepath.Join(f.base, "gateway.sqlite3"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	t.Cleanup(func() { _ = store.Close() })
 	original := domain.Agent{
 		ID: id, Name: "Pi", Kind: kind, HostProfile: profile, KeyFile: oldKey, PrincipalID: "u-pi", DefaultAccess: domain.AccessRead,
 	}
-	if err := store.UpsertAgent(t.Context(), original); err != nil {
-		t.Fatal(err)
-	}
-	project := domain.Project{ID: "project", Name: "Project"}
-	if err := store.UpsertProject(t.Context(), project); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, store.UpsertAgent(t.Context(), original))
+	project := domain.Project{ID: "project", DatasetID: "project-ds", Name: "Project"}
+	requireNoError(t, store.UpsertProject(t.Context(), project))
 	access, capture := domain.AccessMaintain, false
 	override := domain.ACLOverride{TargetKind: "project", TargetID: project.ID, AgentID: id, Access: &access, Capture: &capture}
-	if err := store.SetACLOverride(t.Context(), override); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, store.SetACLOverride(t.Context(), override))
 	server, err := gateway.NewServer(gateway.Config{
 		Store: store, Engine: generationTestEngine{}, ManagementToken: testToken, GatewayURL: f.doc.Control.URL,
 		DiscoveryOptions: agents.DiscoveryOptions{
@@ -1637,9 +1330,7 @@ func TestConnectApplyReconcilesRegisteredHookAgentKey(t *testing.T) {
 			},
 		},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	var posted struct {
 		ID          string `json:"id"`
 		Kind        string `json:"kind"`
@@ -1648,56 +1339,44 @@ func TestConnectApplyReconcilesRegisteredHookAgentKey(t *testing.T) {
 		Reconcile   bool   `json:"reconcile"`
 	}
 	var posts int
-	f.r.ControlClientFn = func(config controlplane.Config) *controlplane.Client {
-		return &controlplane.Client{Config: config, HTTP: &http.Client{Transport: transportFunc(func(req *http.Request) (*http.Response, error) {
-			if req.Method == http.MethodPost && req.URL.Path == "/api/agents" {
-				posts++
-				body, err := req.GetBody()
-				if err != nil {
-					return nil, err
-				}
-				defer body.Close()
-				if err := json.NewDecoder(body).Decode(&posted); err != nil {
-					return nil, err
-				}
+	f.transport(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodPost && req.URL.Path == "/api/agents" {
+			posts++
+			body, err := req.GetBody()
+			if err != nil {
+				return nil, err
 			}
-			w := httptest.NewRecorder()
-			server.Handler().ServeHTTP(w, req)
-			return w.Result(), nil
-		})}}
-	}
+			defer body.Close()
+			if err := json.NewDecoder(body).Decode(&posted); err != nil {
+				return nil, err
+			}
+		}
+		w := httptest.NewRecorder()
+		server.Handler().ServeHTTP(w, req)
+		return w.Result(), nil
+	})
 	client := f.r.ControlClientFn(f.doc.Control)
 	connection := func() controlplane.AgentConnection {
 		t.Helper()
 		var dir controlplane.ConnectionsDirectory
 		err := client.Request(t.Context(), http.MethodGet, "/api/connections", nil, &dir)
-		if err != nil || len(dir.Connections) != 1 || dir.Connections[0].ID != id {
-			t.Fatalf("expected Pi connection %q: %+v, %v", id, dir, err)
-		}
+		failIf(t, err != nil || len(dir.Connections) != 1 || dir.Connections[0].ID != id, "expected Pi connection %q: %+v, %v", id, dir, err)
 		return dir.Connections[0]
 	}
 	if row := connection(); !row.NeedsHookRepair || row.Capture == nil || row.Capture.Reason != "hook_binding_mismatch" {
 		t.Fatalf("expected stale key mismatch before reconnect: %+v", row)
 	}
 	preview := f.command(ExitActionRequired, "connect", "--agent", kind, "--dry-run")
-	if !hasBlocker(preview, "connection_confirmation_required") || preview.Artifacts.ReviewedSHA != hookPreviewSHA(nil) || posts != 0 {
-		t.Fatalf("expected read-only registration confirmation with no hook edits: %+v (posts=%d)", preview, posts)
-	}
+	failIf(t, !hasBlocker(preview, "connection_confirmation_required") || preview.Artifacts.ReviewedSHA != hookPreviewSHA(nil) || posts != 0, "expected read-only registration confirmation with no hook edits: %+v (posts=%d)", preview, posts)
 	wantArgs := []string{"connect", "--agent", kind, "--apply", "--reviewed-sha", preview.Artifacts.ReviewedSHA, "--json"}
 	action := slices.IndexFunc(preview.NextActions, func(action nextAction) bool {
 		return action.Requires == confirmation && slices.Equal(action.Args, wantArgs)
 	})
-	if action == -1 {
-		t.Fatalf("expected confirmation command %v, got %+v", wantArgs, preview.NextActions)
-	}
+	failIf(t, action == -1, "expected confirmation command %v, got %+v", wantArgs, preview.NextActions)
 	f.command(ExitOK, preview.NextActions[action].Args...)
-	if posts != 1 || !posted.Reconcile || posted.ID != id || posted.Kind != kind || posted.KeyFile != newKey || posted.HostProfile != profile {
-		t.Fatalf("expected one reconciliation with the current key and profile, got %d: %+v", posts, posted)
-	}
+	failIf(t, posts != 1 || !posted.Reconcile || posted.ID != id || posted.Kind != kind || posted.KeyFile != newKey || posted.HostProfile != profile, "expected one reconciliation with the current key and profile, got %d: %+v", posts, posted)
 	got, err := store.GetAgent(t.Context(), id)
-	if err != nil || got.KeyFile != newKey || got.PrincipalID != original.PrincipalID || got.DefaultAccess != original.DefaultAccess {
-		t.Fatalf("expected reconciled key and preserved agent identity and access: %+v, %v", got, err)
-	}
+	failIf(t, err != nil || got.KeyFile != newKey || got.PrincipalID != original.PrincipalID || got.DefaultAccess != original.DefaultAccess, "expected reconciled key and preserved agent identity and access: %+v, %v", got, err)
 	if got, err := store.GetACLOverride(t.Context(), override.TargetKind, override.TargetID, id); err != nil || !reflect.DeepEqual(got, override) {
 		t.Fatalf("expected preserved project ACL override: %+v, %v", got, err)
 	}
@@ -1709,48 +1388,20 @@ func TestConnectApplyReconcilesRegisteredHookAgentKey(t *testing.T) {
 func TestHookTrustDetectionInDoctorVerifyAndConnect(t *testing.T) {
 	t.Parallel()
 
-	// 1. Control-plane mode: verify & doctor report host_hooks_untrusted + /hooks -> Trust all guidance.
 	f := newFixture(t)
-	f.doc.First.Setup = false
-	f.writeConfig()
+	f.leaveFirstSetup()
 	f.row = controlplane.AgentConnection{
-		ID:                 "agent-codex",
-		Kind:               agents.HostCodex,
-		Detected:           true,
-		AgentRegistered:    true,
-		Status:             "configured_pending_new_session",
-		NewSessions:        2,
-		NeedsHookTrust:     true,
-		UntrustedHookCount: 3,
-		ModifiedHookCount:  3,
-		Capture: &controlplane.AgentCaptureState{
-			State:      "needs_hook_trust",
-			Permission: "observed",
-			Reason:     "host_hooks_untrusted",
-		},
+		ID: "agent-codex", Kind: agents.HostCodex, Detected: true, AgentRegistered: true,
+		Status: "configured_pending_new_session", NewSessions: 2, NeedsHookTrust: true,
+		UntrustedHookCount: 3, ModifiedHookCount: 3,
+		Capture: &controlplane.AgentCaptureState{State: "needs_hook_trust", Permission: "observed", Reason: "host_hooks_untrusted"},
 	}
-
-	ver := f.command(ExitHumanRequired, "verify", "--stage", "connection", "--agent", agents.HostCodex)
-	if !hasBlocker(ver, "host_hooks_untrusted") {
-		t.Fatalf("verify missing host_hooks_untrusted blocker: %+v", ver.Blockers)
-	}
-	if !slices.ContainsFunc(ver.Connections.Hosts, func(h hostSummary) bool {
-		return h.Kind == agents.HostCodex && h.NeedsHookTrust && h.UntrustedHookCount == 3 && h.ModifiedHookCount == 3
-	}) {
-		t.Fatalf("verify host summary missing trust counts: %+v", ver.Connections.Hosts)
-	}
-	verSteps := strings.Join(ver.HumanSteps, "\n")
-	if !strings.Contains(verSteps, "/hooks") || !strings.Contains(verSteps, "Trust all") {
-		t.Fatalf("verify human_steps missing /hooks -> Trust all guidance: %q", verSteps)
-	}
-
-	doc := f.command(ExitHumanRequired, "doctor", "--agent", agents.HostCodex)
-	if !hasBlocker(doc, "host_hooks_untrusted") {
-		t.Fatalf("doctor missing host_hooks_untrusted blocker: %+v", doc.Blockers)
-	}
-	docSteps := strings.Join(doc.HumanSteps, "\n")
-	if !strings.Contains(docSteps, "/hooks") || !strings.Contains(docSteps, "Trust all") {
-		t.Fatalf("doctor human_steps missing /hooks -> Trust all guidance: %q", docSteps)
+	for _, args := range [][]string{{"verify", "--stage", "connection"}, {"doctor"}} {
+		t.Run(args[0], func(t *testing.T) {
+			out := f.command(ExitHumanRequired, append(args, "--agent", agents.HostCodex)...)
+			assertHookTrust(t, out, agents.HostCodex, 3, 3)
+			assertText(t, strings.Join(out.HumanSteps, "\n"), []string{"/hooks", "Trust all"}, nil)
+		})
 	}
 
 	// 2. Option C local mode: connect --apply guides user to confirm trust, and doctor/verify catch untrusted hooks via fake app-server.
@@ -1758,8 +1409,7 @@ func TestHookTrustDetectionInDoctorVerifyAndConnect(t *testing.T) {
 		t.Run("option_c_"+kind, func(t *testing.T) {
 			lf := newFixture(t)
 			lf.r.Executable = "/opt/memlane-beta"
-			lf.doc.Control.PluginDir = ""
-			lf.writeConfig()
+			lf.useLocalConnections()
 			profile := filepath.Join(lf.base, "profile-"+kind)
 			binPath := filepath.Join(lf.base, "bin", kind)
 			respPath := filepath.Join(lf.base, kind+"_hooks_list.json")
@@ -1773,66 +1423,25 @@ func TestHookTrustDetectionInDoctorVerifyAndConnect(t *testing.T) {
 			}
 			stopCommand := fmt.Sprintf("'%s' hook %s Stop --profile '%s'", stableBin, kind, profile)
 			writeResp := func(trustStatus string) {
-				raw, err := json.Marshal(map[string]any{
-					"id": 2,
-					"result": map[string]any{
-						"data": []any{
-							map[string]any{
-								"hooks": []any{
-									map[string]any{
-										"key":         hooksPath + ":stop:0:0",
-										"eventName":   "stop",
-										"command":     stopCommand,
-										"sourcePath":  hooksPath,
-										"enabled":     true,
-										"trustStatus": trustStatus,
-									},
-								},
-							},
-						},
-					},
-				})
-				if err != nil {
-					t.Fatal(err)
+				hook := map[string]any{
+					"key": hooksPath + ":stop:0:0", "eventName": "stop", "command": stopCommand,
+					"sourcePath": hooksPath, "enabled": true, "trustStatus": trustStatus,
 				}
-				writeFile(t, respPath, raw)
+				data := []any{map[string]any{"hooks": []any{hook}}}
+				writeJSON(t, respPath, map[string]any{"id": 2, "result": map[string]any{"data": data}})
 			}
 			writeResp("untrusted")
 			script := fmt.Sprintf("#!/bin/sh\nif [ \"$1\" != \"app-server\" ]; then exit 0; fi\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *'\"method\":\"initialize\"'*) printf '%%s\\n' '{\"id\":1,\"result\":{}}' ;;\n    *'\"method\":\"hooks/list\"'*) IFS= read -r resp < %q; printf '%%s\\n' \"$resp\" ;;\n  esac\ndone\n", respPath)
-			writeFile(t, binPath, []byte(script))
-			if err := os.Chmod(binPath, 0o700); err != nil {
-				t.Fatal(err)
-			}
-			lf.r.DetectAgentsFn = func(agents.DiscoveryOptions) []agents.DetectedHost {
-				return []agents.DetectedHost{{Kind: kind, Detected: true, Executable: binPath, ProfileDir: profile}}
-			}
-			lf.handler = func(req *http.Request, _ requestBody) (*http.Response, error) {
-				switch req.URL.Path {
-				case "/api/generation/snapshot":
-					return response(200, map[string]any{"state": map[string]int{"active_revision": 1}})
-				case "/api/agents":
-					return response(200, map[string]any{"registered_agents": []any{}})
-				}
-				return nil, nil
-			}
+			writeExecutable(t, binPath, script)
+			lf.detectHosts(agents.DetectedHost{Kind: kind, Detected: true, Executable: binPath, ProfileDir: profile})
+			lf.handler = localConnectionResponses
 
 			preview := lf.command(ExitActionRequired, "connect", "--agent", kind, "--dry-run")
 			applied := lf.command(ExitHumanRequired, "connect", "--agent", kind, "--apply", "--reviewed-sha", preview.Artifacts.ReviewedSHA)
-			appliedSteps := strings.Join(applied.HumanSteps, "\n")
-			if !strings.Contains(appliedSteps, "/hooks") || !strings.Contains(appliedSteps, "Trust all") {
-				t.Fatalf("connect --apply for %s missing /hooks -> Trust all step: %q", kind, appliedSteps)
-			}
-
-			localDoc := lf.command(ExitHumanRequired, "doctor", "--agent", kind)
-			if !hasBlocker(localDoc, "host_hooks_untrusted") || !slices.ContainsFunc(localDoc.Connections.Hosts, func(h hostSummary) bool {
-				return h.Kind == kind && h.NeedsHookTrust && h.UntrustedHookCount == 1
-			}) {
-				t.Fatalf("local doctor for %s did not flag host_hooks_untrusted: %+v", kind, localDoc)
-			}
+			assertText(t, strings.Join(applied.HumanSteps, "\n"), []string{"/hooks", "Trust all"}, nil)
+			assertHookTrust(t, lf.command(ExitHumanRequired, "doctor", "--agent", kind), kind, 1, -1)
 			localVer := lf.command(ExitHumanRequired, "verify", "--stage", "connection", "--agent", kind)
-			if !hasBlocker(localVer, "host_hooks_untrusted") || !strings.Contains(strings.Join(localVer.HumanSteps, "\n"), "/hooks") {
-				t.Fatalf("local verify for %s did not flag host_hooks_untrusted: %+v", kind, localVer)
-			}
+			failIf(t, !hasBlocker(localVer, "host_hooks_untrusted") || !strings.Contains(strings.Join(localVer.HumanSteps, "\n"), "/hooks"), "local verify for %s did not flag host_hooks_untrusted: %+v", kind, localVer)
 
 			// After user trusts hooks in CLI, both doctor and verify turn green.
 			writeResp("trusted")
@@ -1840,6 +1449,19 @@ func TestHookTrustDetectionInDoctorVerifyAndConnect(t *testing.T) {
 			lf.command(ExitHumanRequired, "verify", "--stage", "connection", "--agent", kind)
 		})
 	}
+}
+
+func assertHookTrust(t *testing.T, out envelope, kind string, untrusted, modified int) {
+	t.Helper()
+	failIf(t, !hasBlocker(out, "host_hooks_untrusted"), "missing trust blocker: %+v", out.Blockers)
+	failIf(t, !slices.ContainsFunc(out.Connections.Hosts, func(h hostSummary) bool {
+		return h.Kind == kind && h.NeedsHookTrust && h.UntrustedHookCount == untrusted && (modified < 0 || h.ModifiedHookCount == modified)
+	}), "missing trust counts for %s: %+v", kind, out.Connections.Hosts)
+}
+
+func writeLegacyManagedHook(t *testing.T, path, kind string) {
+	t.Helper()
+	writeFile(t, path, []byte(fmt.Sprintf(`{"hooks":{"Stop":[{"_memlane_managed":"memlane-hook","hooks":[{"type":"command","command":"'/bin/memlane' hook %s Stop --gateway-url 'http://127.0.0.1:18174' --key-file '/tmp/k'","_memlane_managed":"memlane-hook"}]}]}}`, kind)))
 }
 
 func TestDoctorHookTrustSkipsControlCoveredThirdPartyAndProbesConcurrently(t *testing.T) {
@@ -1853,10 +1475,9 @@ func TestDoctorHookTrustSkipsControlCoveredThirdPartyAndProbesConcurrently(t *te
 	t.Run("control_plane_healthy_host_not_reprobed", func(t *testing.T) {
 		t.Parallel()
 		f := newFixture(t)
-		f.doc.First.Setup = false
-		f.writeConfig()
+		f.leaveFirstSetup()
 		codexProfile := filepath.Join(f.base, ".codex")
-		writeFile(t, filepath.Join(codexProfile, "hooks.json"), []byte(`{"hooks":{"Stop":[{"_memlane_managed":"memlane-hook","hooks":[{"type":"command","command":"'/bin/memlane' hook codex Stop --gateway-url 'http://127.0.0.1:18174' --key-file '/tmp/k'","_memlane_managed":"memlane-hook"}]}]}}`))
+		writeLegacyManagedHook(t, filepath.Join(codexProfile, "hooks.json"), "codex")
 		f.row = controlplane.AgentConnection{
 			ID:                  "agent-codex",
 			Kind:                agents.HostCodex,
@@ -1867,9 +1488,7 @@ func TestDoctorHookTrustSkipsControlCoveredThirdPartyAndProbesConcurrently(t *te
 			EnvironmentVerified: true,
 			Capture:             &controlplane.AgentCaptureState{State: "healthy", Permission: "observed"},
 		}
-		f.r.DetectAgentsFn = func(agents.DiscoveryOptions) []agents.DetectedHost {
-			return []agents.DetectedHost{{Kind: agents.HostCodex, Detected: true, Executable: "/usr/local/bin/codex", ProfileDir: codexProfile}}
-		}
+		f.detectHosts(agents.DetectedHost{Kind: agents.HostCodex, Detected: true, Executable: "/usr/local/bin/codex", ProfileDir: codexProfile})
 		f.r.ScanConflictsFn = cleanConflicts
 		var probeCalls atomic.Int32
 		f.r.ProbeHookTrustFn = func(_ context.Context, kind, _, _ string, _ []string) agents.HostHookTrustReport {
@@ -1879,9 +1498,7 @@ func TestDoctorHookTrustSkipsControlCoveredThirdPartyAndProbesConcurrently(t *te
 		}
 
 		doc := f.command(ExitOK, "doctor", "--agent", agents.HostCodex)
-		if slices.ContainsFunc(doc.Connections.Hosts, func(h hostSummary) bool { return h.NeedsHookRepair }) {
-			t.Fatalf("test fixture unexpectedly triggered hook repair: %+v", doc.Connections.Hosts)
-		}
+		failIf(t, slices.ContainsFunc(doc.Connections.Hosts, func(h hostSummary) bool { return h.NeedsHookRepair }), "test fixture unexpectedly triggered hook repair: %+v", doc.Connections.Hosts)
 		if got := probeCalls.Load(); got != 0 {
 			t.Fatalf("local ProbeHookTrustFn calls = %d, want 0", got)
 		}
@@ -1892,27 +1509,16 @@ func TestDoctorHookTrustSkipsControlCoveredThirdPartyAndProbesConcurrently(t *te
 	t.Run("third_party_only_hooks_skipped_with_zero_false_positive", func(t *testing.T) {
 		t.Parallel()
 		lf := newFixture(t)
-		lf.doc.Control.PluginDir = ""
-		lf.writeConfig()
+		lf.useLocalConnections()
 		codexProfile := filepath.Join(lf.base, ".codex")
 		hooksPath := filepath.Join(codexProfile, "hooks.json")
 		writeFile(t, hooksPath, []byte(`{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"/opt/flux/flux-hook stop"}]}]}}`))
 		writeFile(t, filepath.Join(codexProfile, "config.toml"), []byte(fmt.Sprintf("[hooks.state.%q]\nenabled = false\n", hooksPath+":stop:0:0")))
 		stubBin := filepath.Join(lf.base, "bin", "codex")
-		writeFile(t, stubBin, []byte("#!/bin/sh\nexit 0\n"))
-		if err := os.Chmod(stubBin, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		lf.r.DetectAgentsFn = func(agents.DiscoveryOptions) []agents.DetectedHost {
-			return []agents.DetectedHost{{Kind: agents.HostCodex, Detected: true, Executable: stubBin, ProfileDir: codexProfile}}
-		}
+		writeExecutable(t, stubBin, "#!/bin/sh\nexit 0\n")
+		lf.detectHosts(agents.DetectedHost{Kind: agents.HostCodex, Detected: true, Executable: stubBin, ProfileDir: codexProfile})
 		lf.r.ScanConflictsFn = cleanConflicts
-		lf.handler = func(req *http.Request, _ requestBody) (*http.Response, error) {
-			if req.URL.Path == "/api/generation/snapshot" {
-				return response(200, map[string]any{"state": map[string]int{"active_revision": 1}})
-			}
-			return nil, nil
-		}
+		lf.handler = localGenerationResponse
 
 		var probeCalls atomic.Int32
 		lf.r.ProbeHookTrustFn = func(ctx context.Context, kind, exe, profile string, paths []string) agents.HostHookTrustReport {
@@ -1923,16 +1529,12 @@ func TestDoctorHookTrustSkipsControlCoveredThirdPartyAndProbesConcurrently(t *te
 		if got := probeCalls.Load(); got != 0 {
 			t.Fatalf("doctor probed third-party-only host %d times, want 0", got)
 		}
-		if hasBlocker(doc, "host_hooks_untrusted") {
-			t.Fatalf("doctor falsely reported host_hooks_untrusted: %+v", doc.Blockers)
-		}
+		failIf(t, hasBlocker(doc, "host_hooks_untrusted"), "doctor falsely reported host_hooks_untrusted: %+v", doc.Blockers)
 
 		// Even with production ProbeHostHookTrust directly, zero false positives.
 		lf.r.ProbeHookTrustFn = nil
 		docReal := lf.command(ExitOK, "doctor")
-		if hasBlocker(docReal, "host_hooks_untrusted") {
-			t.Fatalf("real probe doctor falsely reported host_hooks_untrusted: %+v", docReal.Blockers)
-		}
+		failIf(t, hasBlocker(docReal, "host_hooks_untrusted"), "real probe doctor falsely reported host_hooks_untrusted: %+v", docReal.Blockers)
 	})
 
 	// 3. Multi-host local Option C mode: Codex and TRAE CLI with Memlane hooks are probed concurrently
@@ -1940,13 +1542,12 @@ func TestDoctorHookTrustSkipsControlCoveredThirdPartyAndProbesConcurrently(t *te
 	t.Run("multi_host_local_concurrent_probes_with_independent_budgets", func(t *testing.T) {
 		t.Parallel()
 		lf := newFixture(t)
-		lf.doc.Control.PluginDir = ""
-		lf.writeConfig()
+		lf.useLocalConnections()
 
 		codexProfile := filepath.Join(lf.base, ".codex")
 		traexProfile := filepath.Join(lf.base, ".trae")
-		writeFile(t, filepath.Join(codexProfile, "hooks.json"), []byte(`{"hooks":{"Stop":[{"_memlane_managed":"memlane-hook","hooks":[{"type":"command","command":"'/bin/memlane' hook codex Stop --gateway-url 'http://127.0.0.1:18174' --key-file '/tmp/k'","_memlane_managed":"memlane-hook"}]}]}}`))
-		writeFile(t, filepath.Join(traexProfile, "cli", "hooks.json"), []byte(`{"hooks":{"Stop":[{"_memlane_managed":"memlane-hook","hooks":[{"type":"command","command":"'/bin/memlane' hook traex Stop --gateway-url 'http://127.0.0.1:18174' --key-file '/tmp/k'","_memlane_managed":"memlane-hook"}]}]}}`))
+		writeLegacyManagedHook(t, filepath.Join(codexProfile, "hooks.json"), "codex")
+		writeLegacyManagedHook(t, filepath.Join(traexProfile, "cli", "hooks.json"), "traex")
 
 		lf.r.DetectAgentsFn = func(agents.DiscoveryOptions) []agents.DetectedHost {
 			return []agents.DetectedHost{
@@ -1955,12 +1556,7 @@ func TestDoctorHookTrustSkipsControlCoveredThirdPartyAndProbesConcurrently(t *te
 			}
 		}
 		lf.r.ScanConflictsFn = cleanConflicts
-		lf.handler = func(req *http.Request, _ requestBody) (*http.Response, error) {
-			if req.URL.Path == "/api/generation/snapshot" {
-				return response(200, map[string]any{"state": map[string]int{"active_revision": 1}})
-			}
-			return nil, nil
-		}
+		lf.handler = localGenerationResponse
 
 		// Barrier proves both host probes run concurrently: serial execution would deadlock until timeout.
 		var entered atomic.Int32
@@ -1991,18 +1587,9 @@ func TestDoctorHookTrustSkipsControlCoveredThirdPartyAndProbesConcurrently(t *te
 		}
 
 		doc := lf.command(ExitHumanRequired, "doctor")
-		if entered.Load() != 2 || !concurrentOK.Load() {
-			t.Fatalf("expected 2 concurrent host probes, entered=%d concurrent=%v", entered.Load(), concurrentOK.Load())
-		}
-		if !hasBlocker(doc, "host_hooks_untrusted") {
-			t.Fatalf("expected host_hooks_untrusted blocker: %+v", doc.Blockers)
-		}
+		failIf(t, entered.Load() != 2 || !concurrentOK.Load(), "expected 2 concurrent host probes, entered=%d concurrent=%v", entered.Load(), concurrentOK.Load())
 		for _, kind := range []string{agents.HostCodex, agents.HostTraeX} {
-			if !slices.ContainsFunc(doc.Connections.Hosts, func(h hostSummary) bool {
-				return h.Kind == kind && h.NeedsHookTrust && h.UntrustedHookCount == 1
-			}) {
-				t.Fatalf("missing untrusted hook summary for %s: %+v", kind, doc.Connections.Hosts)
-			}
+			assertHookTrust(t, doc, kind, 1, -1)
 		}
 	})
 }
@@ -2027,26 +1614,13 @@ func TestDoctorRecognizesSyncedCustomCodexBinary(t *testing.T) {
 		"codex": {profile: binary},
 	})
 	cli := filepath.Join(f.base, "bin", "codex")
-	writeFile(t, cli, []byte("#!/bin/sh\nexit 0\n"))
-	if err := os.Chmod(cli, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	f.r.DetectAgentsFn = func(agents.DiscoveryOptions) []agents.DetectedHost {
-		return []agents.DetectedHost{{Kind: agents.HostCodex, Detected: true, Executable: cli, ProfileDir: profile}}
-	}
+	writeExecutable(t, cli, "#!/bin/sh\nexit 0\n")
+	f.detectHosts(agents.DetectedHost{Kind: agents.HostCodex, Detected: true, Executable: cli, ProfileDir: profile})
 	f.r.ScanConflictsFn = agents.ScanHostConflicts
-	f.handler = func(req *http.Request, _ requestBody) (*http.Response, error) {
-		if req.URL.Path == "/api/generation/snapshot" {
-			return response(200, map[string]any{"state": map[string]int{"active_revision": 1}})
-		}
-		return nil, nil
-	}
+	f.handler = localGenerationResponse
 	path := filepath.Join(profile, "hooks.json")
 	toml := filepath.Join(profile, "config.toml")
-	installedConfig, err := os.ReadFile(toml)
-	if err != nil {
-		t.Fatal(err)
-	}
+	installedConfig := readTestFile(t, toml)
 	events := []string{"session_start", "user_prompt_submit", "post_tool_use", "post_tool_use_failure", "stop", "pre_compact", "session_end"}
 	seedTrust := func(trusted bool) {
 		var state strings.Builder

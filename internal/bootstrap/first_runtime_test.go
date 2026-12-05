@@ -1,20 +1,16 @@
 package bootstrap
 
 import (
-	"testing/fstest"
-
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
-	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -25,30 +21,19 @@ import (
 	"time"
 
 	"github.com/zwhu/memlane/internal/supervisor"
-
-	"github.com/zwhu/memlane/kit/aiinstaller"
 )
 
 func TestFirstRuntimeReadyRequiresGatewayAndEngine(t *testing.T) {
 	t.Parallel()
-	parent, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	parent := privateTestRoot(t)
 	root := filepath.Join(parent, "library")
-	if err := os.Mkdir(root, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, os.Mkdir(root, 0o700))
 	var healthOwnerPID atomic.Int64
 	var monitorOwnerPID atomic.Int64
 	var engineReady atomic.Bool
 	var engineExited atomic.Bool
 	healthOwnerPID.Store(int64(os.Getpid()))
-	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer synthetic-management-token" {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
-		}
+	control := httptest.NewServer(managementHandler(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/health":
 			resp := map[string]any{
@@ -82,21 +67,12 @@ func TestFirstRuntimeReadyRequiresGatewayAndEngine(t *testing.T) {
 
 	token := filepath.Join(root, "owner.token")
 	management := filepath.Join(root, "management.token")
-	for name, value := range map[string]string{token: "synthetic-owner-token", management: "synthetic-management-token"} {
-		if err := os.WriteFile(name, []byte(value), 0o600); err != nil {
-			t.Fatal(err)
-		}
+	for name, value := range map[string]string{token: "synthetic-owner-token", management: testManagementToken} {
+		writeTestText(t, name, value)
 	}
-	writeJSON := func(name string, value any) {
-		t.Helper()
-		b, _ := json.Marshal(value)
-		if err := os.WriteFile(name, b, 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	writeJSON(filepath.Join(root, "store-identity.json"), StoreReceipt{Schema: 1, StoreID: strings.Repeat("b", 32), SourceCommit: "fixed", OwnerID: "synthetic-owner", KeyID: "synthetic-key", StorageInitialized: true})
+	writeTestStoreReceipt(t, root, strings.Repeat("b", 32), "synthetic-owner", "synthetic-key")
 	configPath := filepath.Join(parent, "runtime.json")
-	writeJSON(configPath, map[string]any{
+	writeBootstrapTestJSON(t, configPath, map[string]any{
 		"first_install":   FirstInstallation{Schema: 1, StoreID: strings.Repeat("b", 32), Setup: true},
 		"official_data":   root,
 		"service_commit":  "fixed",
@@ -105,69 +81,53 @@ func TestFirstRuntimeReadyRequiresGatewayAndEngine(t *testing.T) {
 		"project_control": map[string]string{"url": control.URL, "management_token_file": management},
 	})
 	started, err := exec.Command("/bin/ps", "-p", strconv.Itoa(os.Getpid()), "-o", "lstart=").Output()
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	ownerPath := filepath.Join(root, ".memlane-dev-owner.json")
 	for _, phase := range []string{"starting", "first_install_setup", "ready"} {
-		writeJSON(ownerPath, map[string]any{
-			"pid":           os.Getpid(),
-			"started":       strings.TrimSpace(string(started)),
-			"config":        configPath,
-			"official_data": root,
-			"phase":         phase,
+		writeBootstrapTestJSON(t, ownerPath, supervisor.OwnerRecord{
+			PID: os.Getpid(), Started: strings.TrimSpace(string(started)),
+			Config: configPath, OfficialData: root, Phase: phase,
 		})
-		engineReady.Store(false)
-		if ready, err := FirstRuntimeReady(context.Background(), configPath); err != nil || ready {
-			t.Fatalf("phase=%s: gateway readiness alone must not pass, got ready=%v err=%v", phase, ready, err)
+		for _, tc := range []struct {
+			name            string
+			engine          bool
+			health, monitor int
+			want            bool
+		}{
+			{"gateway only", false, os.Getpid(), 0, false},
+			{"both ready", true, os.Getpid(), 0, true},
+			{"stale gateway", true, os.Getpid() + 99999, 0, false},
+			{"no owner pid", true, 0, 0, false},
+			{"legacy health with monitor pid", true, 0, os.Getpid(), true},
+		} {
+			t.Run(phase+"/"+tc.name, func(t *testing.T) {
+				engineReady.Store(tc.engine)
+				healthOwnerPID.Store(int64(tc.health))
+				monitorOwnerPID.Store(int64(tc.monitor))
+				ready, err := FirstRuntimeReady(t.Context(), configPath)
+				requireNoError(t, err)
+				requireEqual(t, ready, tc.want)
+			})
 		}
-		engineReady.Store(true)
-		if ready, err := FirstRuntimeReady(context.Background(), configPath); err != nil || !ready {
-			t.Fatalf("phase=%s: ready gateway and engine must pass, got ready=%v err=%v", phase, ready, err)
-		}
-	}
-	// Mismatched owner_pid in /api/health must be rejected so a stale gateway on the same port cannot pass readiness.
-	healthOwnerPID.Store(int64(os.Getpid() + 99999))
-	if ready, err := FirstRuntimeReady(context.Background(), configPath); err != nil || ready {
-		t.Fatalf("expected FirstRuntimeReady=false on mismatched owner_pid, got ready=%v err=%v", ready, err)
-	}
-	// Legacy /api/health omitting owner_pid must fall back to /v1/runtime/monitor and reject if missing.
-	healthOwnerPID.Store(0)
-	monitorOwnerPID.Store(0)
-	if ready, err := FirstRuntimeReady(context.Background(), configPath); err != nil || ready {
-		t.Fatalf("expected FirstRuntimeReady=false when both health and monitor lack owner_pid, got ready=%v err=%v", ready, err)
-	}
-	monitorOwnerPID.Store(int64(os.Getpid()))
-	if ready, err := FirstRuntimeReady(context.Background(), configPath); err != nil || !ready {
-		t.Fatalf("expected FirstRuntimeReady=true when fallback monitor owner_pid matches, got ready=%v err=%v", ready, err)
 	}
 	engineReady.Store(false)
 	engineExited.Store(true)
 	ready, err := FirstRuntimeReady(context.Background(), configPath)
 	var fatal fatalFirstRuntimeReadiness
-	if ready || !errors.As(err, &fatal) || strings.Contains(err.Error(), "private-synthetic-value") {
-		t.Fatalf("terminal engine error was absent or leaked private detail: ready=%t err=%v", ready, err)
-	}
+	requireTestf(t, !ready && errors.As(err, &fatal) && !strings.Contains(err.Error(), "private-synthetic-value"), "terminal engine error was absent or leaked private detail: ready=%t err=%v", ready, err)
 }
 
 func TestFirstRuntimeDoesNotReplaceExistingOrBrokenConfigurations(t *testing.T) {
 	t.Parallel()
-	parent, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	parent := privateTestRoot(t)
 	config := filepath.Join(parent, "runtime.json")
 	environment := &environment{}
 	for _, content := range []string{`{"official_data":"/synthetic/daily"}`, `{"first_install":{"schema":1,"store_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","setup":true},"official_data":"/synthetic/missing-store"}`} {
-		if err := os.WriteFile(config, []byte(content), 0600); err != nil {
-			t.Fatal(err)
-		}
+		writeTestText(t, config, content)
 		if _, err := environment.prepareFirstRuntime(context.Background(), config, nil, false); err == nil {
 			t.Fatal("existing configuration accepted as new")
 		}
-		if b, _ := os.ReadFile(config); string(b) != content {
-			t.Fatal("existing configuration modified")
-		}
+		requireFileContent(t, config, []byte(content))
 		if _, err := os.Stat(filepath.Join(parent, "library")); !os.IsNotExist(err) {
 			t.Fatal("replacement library created", err)
 		}
@@ -179,369 +139,13 @@ func TestFirstRuntimeRefusesRemoteOriginsBeforeReadingCredentials(t *testing.T) 
 	if _, err := loopbackJSON(context.Background(), "https://example.invalid:443", "/api/health", "/nonexistent/private-key"); err == nil || strings.Contains(err.Error(), "no such file") {
 		t.Fatal("remote origin not rejected first", err)
 	}
-	if err := StartFirstRuntime(context.Background(), FirstRuntime{}); err == nil {
-		t.Fatal("incomplete runtime accepted")
-	}
-}
-
-// TestFirstRuntimeHelperProcess acts as a deterministic synthetic launcher or service
-// child process for bootstrap-supervisor lifecycle tests.
-func TestFirstRuntimeHelperProcess(t *testing.T) {
-	if os.Getenv("MEMLANE_BOOTSTRAP_HELPER") != "1" {
-		return
-	}
-	mode := os.Getenv("MEMLANE_BOOTSTRAP_MODE")
-	if mode == "grandchild" {
-		for {
-			time.Sleep(time.Second)
-		}
-	}
-
-	if mode == "crash" {
-		fmt.Fprintln(os.Stderr, "Authorization: Bearer leak-me-never-token")
-		fmt.Fprintln(os.Stderr, "api_key=super-secret-value")
-		fmt.Fprintln(os.Stderr, "fatal: synthetic launcher crash")
-		os.Exit(17)
-	}
-
-	// Launcher modes exercise the daemon lifecycle and activation contract.
-	storeRoot := os.Getenv("MEMLANE_BOOTSTRAP_STORE")
-	configPath := os.Getenv("MEMLANE_BOOTSTRAP_CONFIG")
-	serviceAddr := os.Getenv("MEMLANE_BOOTSTRAP_SERVICE_ADDR")
-	controlAddr := os.Getenv("MEMLANE_BOOTSTRAP_CONTROL_ADDR")
-	triggerFile := os.Getenv("MEMLANE_BOOTSTRAP_TRIGGER_FILE")
-	grandchildFile := os.Getenv("MEMLANE_BOOTSTRAP_GRANDCHILD_FILE")
-	spawnLogFile := os.Getenv("MEMLANE_BOOTSTRAP_SPAWN_COUNT_FILE")
-	logNoiseBytes, _ := strconv.Atoi(os.Getenv("MEMLANE_BOOTSTRAP_NOISE_BYTES"))
-
-	if spawnLogFile != "" {
-		if f, err := os.OpenFile(spawnLogFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
-			_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
-			_ = f.Close()
-		}
-	}
-
-	lock, err := supervisor.AcquireOwner(storeRoot)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "acquire owner failed: %v\n", err)
-		os.Exit(3)
-	}
-	defer func() { _ = lock.Release() }()
-
-	started, err := supervisor.ProcessStartTime(context.Background(), os.Getpid())
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "lstart failed: %v\n", err)
-		os.Exit(4)
-	}
-
-	if grandchildFile != "" {
-		exe, err := os.Executable()
-		if err == nil {
-			child := exec.Command(exe, "-test.run=^TestFirstRuntimeHelperProcess$")
-			child.Env = []string{"MEMLANE_BOOTSTRAP_HELPER=1", "MEMLANE_BOOTSTRAP_MODE=grandchild"}
-			if child.Start() == nil {
-				_ = os.WriteFile(grandchildFile, []byte(strconv.Itoa(child.Process.Pid)), 0o600)
-			}
-		}
-	}
-
-	rec := supervisor.OwnerRecord{
-		PID:               os.Getpid(),
-		Started:           started,
-		Phase:             "starting",
-		Config:            configPath,
-		OfficialData:      storeRoot,
-		ServiceURL:        "http://" + serviceAddr,
-		ProjectControlURL: "http://" + controlAddr,
-		Children:          []int{},
-		ServiceChildren:   map[string]int{},
-	}
-	if resources, err := os.Getwd(); err == nil {
-		if hash, managed := RuntimeHashFromDir(resources); managed {
-			rec.ResourcesDir, rec.ResourcesHash = resources, hash
-		}
-	}
-	if err := lock.WriteRecord(rec); err != nil {
-		fmt.Fprintf(os.Stderr, "write starting owner failed: %v\n", err)
-		os.Exit(5)
-	}
-
-	svcLn, err := net.Listen("tcp4", serviceAddr)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "service listen error: %v\n", err)
-		os.Exit(6)
-	}
-	ctlLn, err := net.Listen("tcp4", controlAddr)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "control listen error: %v\n", err)
-		os.Exit(7)
-	}
-
-	ctlMux := http.NewServeMux()
-	if mode == "launcher_native" {
-		ctlMux.HandleFunc("/api/health", func(w http.ResponseWriter, r *http.Request) {
-			if r.Header.Get("Authorization") != "Bearer synthetic-management-token" {
-				http.Error(w, "unauthorized", http.StatusUnauthorized)
-				return
-			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"gateway_ok": true, "engine_ok": true, "owner_pid": os.Getpid()})
-		})
-	}
-	ctlMux.HandleFunc("/v1/projects", func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer synthetic-management-token" {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"revision": 1})
-	})
-
-	svcSrv := &http.Server{Handler: http.NewServeMux()}
-	ctlSrv := &http.Server{Handler: ctlMux}
-	go func() { _ = svcSrv.Serve(svcLn) }()
-	go func() { _ = ctlSrv.Serve(ctlLn) }()
-
-	sigCh := make(chan os.Signal, 4)
-	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
-
-	if triggerFile != "" {
-		for {
-			if b, readErr := os.ReadFile(triggerFile); readErr == nil {
-				switch strings.TrimSpace(string(b)) {
-				case "crash":
-					// Simulate an abrupt failure. The kernel releases the owner's lock and sockets on exit.
-					os.Exit(23)
-				case "ok":
-					break
-				default:
-					continue
-				}
-				break
-			}
-			select {
-			case <-sigCh:
-				_ = svcSrv.Close()
-				_ = ctlSrv.Close()
-				_ = lock.RemoveRecord()
-				_ = lock.Release()
-				os.Exit(0)
-			case <-time.After(20 * time.Millisecond):
-			}
-		}
-	}
-
-	if mode == "launcher_activate" {
-		// Flip setup=false, write applied generation.json & client-state.json so FirstInitializationComplete passes.
-		rawCfg, err := os.ReadFile(configPath)
-		if err != nil {
-			os.Exit(8)
-		}
-		var cfgMap map[string]any
-		if err := json.Unmarshal(rawCfg, &cfgMap); err != nil {
-			os.Exit(9)
-		}
-		firstMap := cfgMap["first_install"].(map[string]any)
-		firstMap["setup"] = false
-		cfgMap["generation_mode"] = "provider"
-		cfgMap["model"] = "synthetic-model"
-		cfgMap["generation_file"] = filepath.Join(storeRoot, "generation.json")
-		if err := writeFirstRuntimeJSON(configPath, cfgMap); err != nil {
-			os.Exit(9)
-		}
-
-		generationPath := filepath.Join(storeRoot, "generation.json")
-		if _, err := os.Stat(generationPath); err == nil {
-			if err := updateActivationJSON(generationPath, map[string]any{"active": FirstGenerationReference{ID: "cand", Revision: 1}}); err != nil {
-				os.Exit(9)
-			}
-		} else {
-			gen := map[string]any{
-				"schema_version": 2, "active": FirstGenerationReference{ID: "cand", Revision: 1},
-				"profiles": map[string]any{"cand": []any{map[string]any{
-					"revision": 1, "profile": map[string]string{"mode": "provider", "model": "synthetic-model"},
-				}}},
-			}
-			if err := writeFirstRuntimeJSON(generationPath, gen); err != nil {
-				os.Exit(9)
-			}
-		}
-
-		clientState := map[string]any{
-			"schema_version":              1,
-			"initialization_completed_at": "2026-11-20T05:00:00Z",
-			"first_used_date":             "2026-11-20",
-			"first_used_timezone":         "UTC",
-		}
-		if err := writeFirstRuntimeJSON(filepath.Join(storeRoot, "client-state.json"), clientState); err != nil {
-			os.Exit(9)
-		}
-		rec.Phase = "ready"
-	} else {
-		rec.Phase = "first_install_setup"
-	}
-
-	if err := lock.WriteRecord(rec); err != nil {
-		fmt.Fprintf(os.Stderr, "write ready owner failed: %v\n", err)
-		os.Exit(10)
-	}
-
-	if logNoiseBytes > 0 {
-		fmt.Fprintln(os.Stderr, "Authorization: Bearer super-secret-runtime-token")
-		fmt.Fprintln(os.Stderr, strings.Repeat("L", logNoiseBytes))
-	}
-
-	<-sigCh
-	_ = svcSrv.Close()
-	_ = ctlSrv.Close()
-	_ = lock.RemoveRecord()
-	_ = lock.Release()
-	os.Exit(0)
-}
-
-type syntheticFirstRuntimeFixture struct {
-	parent       string
-	storeRoot    string
-	resourcesDir string
-	hostHome     string
-	configPath   string
-	wrapperPath  string
-	serviceAddr  string
-	controlAddr  string
-	storeID      string
-}
-
-func reserveTestLoopback(t *testing.T) (addr, origin string) {
-	t.Helper()
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr = ln.Addr().String()
-	_ = ln.Close()
-	return addr, "http://" + addr
-}
-
-func newSyntheticFirstRuntimeFixture(t *testing.T, mode string, extraEnv map[string]string) (syntheticFirstRuntimeFixture, FirstRuntime) {
-	t.Helper()
-	parent, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(parent, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	storeRoot := filepath.Join(parent, "library")
-	resourcesDir := filepath.Join(parent, "resources")
-	hostHome := filepath.Join(parent, "home")
-	for _, dir := range []string{storeRoot, resourcesDir, hostHome} {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	serviceAddr, serviceOrigin := reserveTestLoopback(t)
-	controlAddr, controlOrigin := reserveTestLoopback(t)
-
-	ownerToken := filepath.Join(storeRoot, "owner.token")
-	mgmtToken := filepath.Join(storeRoot, "management.token")
-	if err := os.WriteFile(ownerToken, []byte("synthetic-owner-token"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(mgmtToken, []byte("synthetic-management-token"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	storeID := strings.Repeat("b", 32)
-	receiptBytes, _ := json.Marshal(StoreReceipt{
-		Schema:             1,
-		StoreID:            storeID,
-		SourceCommit:       "fixed",
-		OwnerID:            "synthetic-owner",
-		KeyID:              "synthetic-key",
-		StorageInitialized: true,
-	})
-	if err := os.WriteFile(filepath.Join(storeRoot, "store-identity.json"), receiptBytes, 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	configPath := filepath.Join(parent, "runtime.json")
-	wrapperPath := filepath.Join(parent, "daemon-launcher.sh")
-
-	var envLines strings.Builder
-	envLines.WriteString("export MEMLANE_BOOTSTRAP_HELPER=1\n")
-	fmt.Fprintf(&envLines, "export MEMLANE_BOOTSTRAP_MODE=%q\n", mode)
-	fmt.Fprintf(&envLines, "export MEMLANE_BOOTSTRAP_STORE=%q\n", storeRoot)
-	fmt.Fprintf(&envLines, "export MEMLANE_BOOTSTRAP_CONFIG=%q\n", configPath)
-	fmt.Fprintf(&envLines, "export MEMLANE_BOOTSTRAP_SERVICE_ADDR=%q\n", serviceAddr)
-	fmt.Fprintf(&envLines, "export MEMLANE_BOOTSTRAP_CONTROL_ADDR=%q\n", controlAddr)
-	for k, v := range extraEnv {
-		fmt.Fprintf(&envLines, "export %s=%q\n", k, v)
-	}
-	fmt.Fprintf(&envLines, "exec %q -test.run=^TestFirstRuntimeHelperProcess$", exe)
-	writeWarmBootstrapScript(t, wrapperPath, envLines.String())
-
-	cfgBytes, _ := json.Marshal(map[string]any{
-		"first_install":   FirstInstallation{Schema: 1, StoreID: storeID, Setup: true},
-		"official_data":   storeRoot,
-		"service_commit":  "fixed",
-		"token_file":      ownerToken,
-		"service_url":     serviceOrigin,
-		"generation_file": filepath.Join(storeRoot, "generation.json"),
-		"generation_mode": "unconfigured",
-		"project_control": map[string]string{
-			"url":                   controlOrigin,
-			"registry_file":         filepath.Join(storeRoot, "projects.json"),
-			"management_token_file": mgmtToken,
-			"plugin_dir":            filepath.Join(parent, "plugin"),
-		},
-	})
-	if err := os.WriteFile(configPath, cfgBytes, 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	fix := syntheticFirstRuntimeFixture{
-		parent:       parent,
-		storeRoot:    storeRoot,
-		resourcesDir: resourcesDir,
-		hostHome:     hostHome,
-		configPath:   configPath,
-		wrapperPath:  wrapperPath,
-		serviceAddr:  serviceAddr,
-		controlAddr:  controlAddr,
-		storeID:      storeID,
-	}
-	prepared := FirstRuntime{
-		ConfigPath: configPath,
-		StoreRoot:  storeRoot,
-		Resources:  resourcesDir,
-		Executable: wrapperPath,
-		HostHome:   hostHome,
-	}
-	return fix, prepared
-}
-
-func waitPIDDead(t *testing.T, pid int) {
-	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
-			return
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	t.Fatalf("process %d still alive after shutdown", pid)
+	requireTest(t, StartFirstRuntime(context.Background(), FirstRuntime{}) != nil, "incomplete runtime accepted")
 }
 
 func TestStartFirstRuntimeDelegatesLifecycleLogRotationAndGracefulShutdown(t *testing.T) {
 	t.Parallel()
 
-	tempMeta, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	tempMeta := privateTestRoot(t)
 	grandchildFile := filepath.Join(tempMeta, "grandchild.pid")
 	spawnCountFile := filepath.Join(tempMeta, "spawns.log")
 
@@ -550,166 +154,90 @@ func TestStartFirstRuntimeDelegatesLifecycleLogRotationAndGracefulShutdown(t *te
 		"MEMLANE_BOOTSTRAP_SPAWN_COUNT_FILE": spawnCountFile,
 		"MEMLANE_BOOTSTRAP_NOISE_BYTES":      "600",
 	})
-	t.Cleanup(func() { _ = shutdownRuntimeForTest(context.Background(), fix.configPath) })
+	fix.cleanup(t)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	handle, err := StartFirstRuntimeHandle(
-		ctx,
-		prepared,
-		withFirstRuntimeLogLimit(256),
-		withFirstRuntimeMonitorInterval(40*time.Millisecond),
-		withFirstRuntimeReadyPollInterval(25*time.Millisecond),
-		withFirstRuntimeStopTimeouts(2*time.Second, 2*time.Second),
-	)
-	if err != nil {
-		t.Fatalf("StartFirstRuntimeHandle failed: %v", err)
-	}
-	if !handle.Owned() || handle.sup == nil {
-		t.Fatalf("expected owned handle with backing supervisor")
-	}
-	if got, ok := runtimeHandleForTest(fix.configPath); !ok || got != handle {
-		t.Fatalf("expected FirstRuntimeSupervisor to return active handle")
-	}
-	if ready, err := FirstRuntimeReady(ctx, fix.configPath); err != nil || !ready {
-		t.Fatalf("expected FirstRuntimeReady=true, got ready=%v err=%v", ready, err)
-	}
+	ctx := testContext(t, 10*time.Second)
+	handle, err := startTestRuntime(ctx, prepared, func(opts *firstRuntimeOptions) {
+		opts.logLimitBytes, opts.monitorInterval = 256, 40*time.Millisecond
+	})
+	requireTestf(t, err == nil, "StartFirstRuntimeHandle failed: %v", err)
+	requireTestf(t, handle.Owned() && handle.sup != nil, "expected owned handle with backing supervisor")
+	got, registered := runtimeHandleForTest(fix.configPath)
+	requireTest(t, registered && got == handle, "expected active owned handle", got)
+	requireRuntimeReady(t, ctx, fix.configPath)
 
 	launcherPID := handle.Snapshot().Services[0].PID
-	if launcherPID <= 1 {
-		t.Fatalf("unexpected launcher PID %d", launcherPID)
-	}
+	requireTestf(t, launcherPID > 1, "unexpected launcher PID %d", launcherPID)
 
 	// Second StartFirstRuntimeHandle while running must reuse the live handle without spawning another process.
-	handle2, err := StartFirstRuntimeHandle(ctx, prepared, withFirstRuntimeReadyPollInterval(25*time.Millisecond))
-	if err != nil {
-		t.Fatalf("second StartFirstRuntimeHandle failed: %v", err)
-	}
-	if handle2 != handle {
-		t.Fatalf("expected second start to reuse live owned handle")
-	}
-	spawns, err := os.ReadFile(spawnCountFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if lines := strings.Split(strings.TrimSpace(string(spawns)), "\n"); len(lines) != 1 {
-		t.Fatalf("expected exactly 1 launcher spawn, got %v", lines)
-	}
+	handle2, err := StartFirstRuntimeHandle(ctx, prepared, func(opts *firstRuntimeOptions) { opts.readyPollInterval = 25 * time.Millisecond })
+	requireTestf(t, err == nil, "second StartFirstRuntimeHandle failed: %v", err)
+	requireTestf(t, handle2 == handle, "expected second start to reuse live owned handle")
+	requireSingleSpawn(t, spawnCountFile)
 
 	// Wait for background supervisor monitor to rotate launcher.log while preserving live inode.
 	logPath := filepath.Join(fix.parent, "runtime-logs", "launcher.log")
 	prevPath := logPath + ".previous"
 	infoBefore, err := os.Stat(logPath)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	inodeBefore := infoBefore.Sys().(*syscall.Stat_t).Ino
 
 	deadline := time.Now().Add(3 * time.Second)
 	rotated := false
 	for time.Now().Before(deadline) {
 		if prevInfo, statErr := os.Lstat(prevPath); statErr == nil {
-			if prevInfo.Mode().Perm() != 0o600 {
-				t.Fatalf("expected 0600 previous log, got %v", prevInfo.Mode().Perm())
-			}
+			requireEqual(t, prevInfo.Mode().Perm(), os.FileMode(0600))
 			rotated = true
 			break
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-	if !rotated {
-		t.Fatal("expected supervisor monitor to rotate launcher.log into .previous")
-	}
+	requireTest(t, rotated, "expected supervisor monitor to rotate launcher.log into .previous")
 	infoAfter, err := os.Stat(logPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if infoAfter.Sys().(*syscall.Stat_t).Ino != inodeBefore {
-		t.Fatal("expected launcher.log rotation to preserve live inode")
-	}
+	requireNoError(t, err)
+	requireEqual(t, infoAfter.Sys().(*syscall.Stat_t).Ino, inodeBefore)
 
 	// Verify grandchild was spawned in the same Setsid process group.
-	var grandchildPID int
-	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if b, readErr := os.ReadFile(grandchildFile); readErr == nil && len(bytes.TrimSpace(b)) > 0 {
-			grandchildPID, _ = strconv.Atoi(strings.TrimSpace(string(b)))
-			if grandchildPID > 1 {
-				break
-			}
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	if grandchildPID <= 1 {
-		t.Fatal("expected grandchild PID recorded")
-	}
+	grandchildPID := waitTestPID(grandchildFile)
+	requireTest(t, grandchildPID > 1, "expected grandchild PID recorded")
 
 	// Explicit graceful shutdown hook must stop launcher + grandchild cleanly and release .service-owner.
-	if err := shutdownRuntimeForTest(context.Background(), fix.configPath); err != nil {
-		t.Fatalf("ShutdownFirstRuntime failed: %v", err)
-	}
-	// Second shutdown call must be a clean idempotent no-op.
-	if err := handle.Shutdown(context.Background()); err != nil {
-		t.Fatalf("idempotent handle.Shutdown failed: %v", err)
-	}
-	if _, ok := runtimeHandleForTest(fix.configPath); ok {
-		t.Fatal("expected handle unregistered after shutdown")
-	}
+	requireNoError(t, shutdownRuntimeForTest(context.Background(), fix.configPath))
+	requireNoError(t, handle.Shutdown(context.Background())) // Idempotent after shutdown.
+	requireNoRuntimeHandle(t, fix.configPath)
 	waitPIDDead(t, launcherPID)
 	waitPIDDead(t, grandchildPID)
 
-	lock, err := supervisor.AcquireOwner(fix.storeRoot)
-	if err != nil {
-		t.Fatalf("expected .service-owner cleanly released after shutdown, got %v", err)
-	}
-	_ = lock.Release()
+	requireReleasedOwner(t, fix.storeRoot)
 }
 
 func TestStartFirstRuntimeRecoversStaleOwnerAndRefusesForeignOrLiveReceipt(t *testing.T) {
 	t.Parallel()
 
 	fix, prepared := newSyntheticFirstRuntimeFixture(t, "launcher", nil)
-	t.Cleanup(func() { _ = shutdownRuntimeForTest(context.Background(), fix.configPath) })
+	fix.cleanup(t)
 	receiptPath := filepath.Join(fix.storeRoot, ".memlane-dev-owner.json")
 
-	// Case A: foreign config receipt must be refused and preserved untouched.
-	foreign, _ := json.Marshal(supervisor.OwnerRecord{
-		PID:          999991,
-		Started:      "synthetic-dead",
-		Phase:        "ready",
-		Config:       filepath.Join(fix.parent, "other-runtime.json"),
-		OfficialData: fix.storeRoot,
-	})
-	if err := os.WriteFile(receiptPath, foreign, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := StartFirstRuntimeHandle(context.Background(), prepared); err == nil {
-		t.Fatal("expected foreign owner receipt to refuse startup")
-	}
-	if got, err := os.ReadFile(receiptPath); err != nil || !bytes.Equal(got, foreign) {
-		t.Fatalf("foreign owner receipt must remain untouched (err=%v)", err)
-	}
-
-	// Case B: receipt pointing to a still-live process (current PID) without flock must refuse recovery.
-	started, err := supervisor.ProcessStartTime(context.Background(), os.Getpid())
-	if err != nil {
-		t.Fatal(err)
-	}
-	liveUnowned, _ := json.Marshal(supervisor.OwnerRecord{
-		PID:          os.Getpid(),
-		Started:      started,
-		Phase:        "ready",
-		Config:       fix.configPath,
-		OfficialData: fix.storeRoot,
-	})
-	if err := os.WriteFile(receiptPath, liveUnowned, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := StartFirstRuntimeHandle(context.Background(), prepared); !errors.Is(err, supervisor.ErrRecoveryRefused) {
-		t.Fatalf("expected ErrRecoveryRefused for live unowned PID, got %v", err)
-	}
-	if got, err := os.ReadFile(receiptPath); err != nil || !bytes.Equal(got, liveUnowned) {
-		t.Fatalf("live unowned receipt must remain untouched (err=%v)", err)
+	started, err := supervisor.ProcessStartTime(t.Context(), os.Getpid())
+	requireNoError(t, err)
+	for _, tc := range []struct {
+		name, config, started string
+		pid                   int
+		want                  error
+	}{
+		{"foreign", filepath.Join(fix.parent, "other-runtime.json"), "synthetic-dead", 999991, nil},
+		{"live without flock", fix.configPath, started, os.Getpid(), supervisor.ErrRecoveryRefused},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writeBootstrapTestJSON(t, receiptPath, supervisor.OwnerRecord{
+				PID: tc.pid, Started: tc.started, Phase: "ready", Config: tc.config, OfficialData: fix.storeRoot,
+			})
+			before := readTestFile(t, receiptPath)
+			if _, err := StartFirstRuntimeHandle(t.Context(), prepared); err == nil || tc.want != nil && !errors.Is(err, tc.want) {
+				t.Fatalf("startup did not refuse receipt: %v", err)
+			}
+			requireTest(t, bytes.Equal(readTestFile(t, receiptPath), before), "refused receipt changed")
+		})
 	}
 
 	// Case C: stale dead-PID receipt with matching config/store and free ports is archived and recovered automatically.
@@ -722,134 +250,94 @@ func TestStartFirstRuntimeRecoversStaleOwnerAndRefusesForeignOrLiveReceipt(t *te
 		ServiceURL:        "http://" + fix.serviceAddr,
 		ProjectControlURL: "http://" + fix.controlAddr,
 	})
-	if err := os.WriteFile(receiptPath, stale, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, os.WriteFile(receiptPath, stale, 0o600))
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	handle, err := StartFirstRuntimeHandle(
-		ctx,
-		prepared,
-		withFirstRuntimeReadyPollInterval(25*time.Millisecond),
-		withFirstRuntimeStopTimeouts(2*time.Second, 2*time.Second),
-	)
-	if err != nil {
-		t.Fatalf("expected stale receipt to auto-recover and start cleanly, got %v", err)
-	}
+	ctx := testContext(t, 10*time.Second)
+	handle, err := startTestRuntime(ctx, prepared)
+	requireTestf(t, err == nil, "expected stale receipt to auto-recover and start cleanly, got %v", err)
 	defer func() { _ = handle.Shutdown(context.Background()) }()
 
 	// Verify exact archived stale receipt exists.
 	archives, err := filepath.Glob(filepath.Join(fix.storeRoot, ".memlane-dev-owner-recovered-*.json"))
-	if err != nil || len(archives) != 1 {
-		t.Fatalf("expected 1 archived stale receipt, got %v (err=%v)", archives, err)
-	}
+	requireTestf(t, err == nil && len(archives) == 1, "expected 1 archived stale receipt, got %v (err=%v)", archives, err)
 	archivedBytes, err := os.ReadFile(archives[0])
-	if err != nil || !bytes.Equal(archivedBytes, stale) {
-		t.Fatalf("archived receipt content mismatch (err=%v)", err)
-	}
+	requireTestf(t, err == nil && bytes.Equal(archivedBytes, stale), "archived receipt content mismatch (err=%v)", err)
 }
 
-func TestStartFirstRuntimeTimeoutPreservesInFlightOwnerAndRetryAdoptsHandle(t *testing.T) {
+func TestStartFirstRuntimeAdoptsInFlightLauncher(t *testing.T) {
 	t.Parallel()
+	for _, outcome := range []string{"ok", "crash"} {
+		t.Run(outcome, func(t *testing.T) {
+			meta := privateTestRoot(t)
+			trigger, spawns := filepath.Join(meta, "trigger"), filepath.Join(meta, "spawns.log")
+			fix, prepared := newSyntheticFirstRuntimeFixture(t, "launcher", map[string]string{
+				"MEMLANE_BOOTSTRAP_TRIGGER_FILE": trigger, "MEMLANE_BOOTSTRAP_SPAWN_COUNT_FILE": spawns,
+			})
+			fix.cleanup(t)
+			short := testContext(t, 140*time.Millisecond)
+			inFlight, err := startTestRuntime(short, prepared, func(opts *firstRuntimeOptions) {
+				opts.monitorInterval = 30 * time.Millisecond
+			})
+			requireTest(t, err != nil && inFlight != nil, "expected timeout with preserved handle", inFlight, err)
+			pid := inFlight.Snapshot().Services[0].PID
+			requireNoError(t, syscall.Kill(pid, 0))
 
-	metaDir, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
+			if outcome == "crash" {
+				// Trigger the exit while the second caller waits using the existing handle.
+				go func() {
+					time.Sleep(60 * time.Millisecond)
+					_ = os.WriteFile(trigger, []byte(outcome), 0600)
+				}()
+			} else {
+				writeTestText(t, trigger, outcome)
+			}
+			timeout := 10 * time.Second
+			if outcome == "crash" {
+				timeout = 5 * time.Second
+			}
+			adopted, err := startTestRuntime(testContext(t, timeout), prepared)
+			if outcome == "crash" {
+				requireTest(t, adopted == nil && err != nil, "expected retry crash", adopted, err)
+				requireErrorContains(t, err, "首次运行入口退出")
+				requireNoRuntimeHandle(t, fix.configPath)
+				requireEqual(t, inFlight.Snapshot().State, supervisor.StateStopped)
+			} else {
+				requireNoError(t, err)
+				requireEqual(t, adopted, inFlight)
+				requireSingleSpawn(t, spawns)
+				requireNoError(t, adopted.Shutdown(context.Background()))
+			}
+			waitPIDDead(t, pid)
+		})
 	}
-	triggerFile := filepath.Join(metaDir, "go-ready")
-	spawnCountFile := filepath.Join(metaDir, "spawns.log")
-
-	fix, prepared := newSyntheticFirstRuntimeFixture(t, "launcher", map[string]string{
-		"MEMLANE_BOOTSTRAP_TRIGGER_FILE":     triggerFile,
-		"MEMLANE_BOOTSTRAP_SPAWN_COUNT_FILE": spawnCountFile,
-	})
-	t.Cleanup(func() { _ = shutdownRuntimeForTest(context.Background(), fix.configPath) })
-
-	shortCtx, shortCancel := context.WithTimeout(context.Background(), 140*time.Millisecond)
-	defer shortCancel()
-	inFlight, err := StartFirstRuntimeHandle(
-		shortCtx,
-		prepared,
-		withFirstRuntimeReadyPollInterval(25*time.Millisecond),
-		withFirstRuntimeStopTimeouts(2*time.Second, 2*time.Second),
-	)
-	if err == nil || inFlight == nil {
-		t.Fatalf("expected timeout error with preserved in-flight handle, got handle=%v err=%v", inFlight, err)
-	}
-	inFlightPID := inFlight.Snapshot().Services[0].PID
-	if err := syscall.Kill(inFlightPID, 0); err != nil {
-		t.Fatalf("expected in-flight launcher %d preserved after timeout, got %v", inFlightPID, err)
-	}
-
-	// Release the in-flight launcher to ready phase and retry StartFirstRuntimeHandle.
-	if err := os.WriteFile(triggerFile, []byte("ok"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	retryCtx, retryCancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer retryCancel()
-	adopted, err := StartFirstRuntimeHandle(retryCtx, prepared, withFirstRuntimeReadyPollInterval(25*time.Millisecond))
-	if err != nil {
-		t.Fatalf("retry after timeout failed: %v", err)
-	}
-	if adopted != inFlight {
-		t.Fatal("expected retry to adopt the same in-flight handle without duplicating launcher")
-	}
-	spawns, err := os.ReadFile(spawnCountFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if lines := strings.Split(strings.TrimSpace(string(spawns)), "\n"); len(lines) != 1 {
-		t.Fatalf("expected exactly 1 spawn across timeout + retry, got %v", lines)
-	}
-	if err := adopted.Shutdown(context.Background()); err != nil {
-		t.Fatalf("shutdown adopted handle failed: %v", err)
-	}
-	waitPIDDead(t, inFlightPID)
 }
 
 func TestStartFirstRuntimeCrashRedactsSecretsAndLeavesNoLiveHandle(t *testing.T) {
 	t.Parallel()
 
 	fix, prepared := newSyntheticFirstRuntimeFixture(t, "crash", nil)
-	t.Cleanup(func() { _ = shutdownRuntimeForTest(context.Background(), fix.configPath) })
+	fix.cleanup(t)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	handle, err := StartFirstRuntimeHandle(ctx, prepared, withFirstRuntimeReadyPollInterval(20*time.Millisecond))
-	if err == nil || handle != nil {
-		t.Fatalf("expected crash failure, got handle=%v err=%v", handle, err)
-	}
-	if !strings.Contains(err.Error(), "首次运行入口退出") {
-		t.Fatalf("unexpected crash error: %v", err)
-	}
-	if _, ok := runtimeHandleForTest(fix.configPath); ok {
-		t.Fatal("crashed launcher must not remain registered")
-	}
+	ctx := testContext(t, 5*time.Second)
+	handle, err := StartFirstRuntimeHandle(ctx, prepared, func(opts *firstRuntimeOptions) { opts.readyPollInterval = 20 * time.Millisecond })
+	requireTestf(t, err != nil && handle == nil, "expected crash failure, got handle=%v err=%v", handle, err)
+	requireErrorContains(t, err, "首次运行入口退出")
+	requireNoRuntimeHandle(t, fix.configPath)
 
 	logPath := filepath.Join(fix.parent, "runtime-logs", "launcher.log")
 	tail, err := supervisor.ReadLogTail(logPath, 50, 64*1024)
-	if err != nil {
-		t.Fatalf("ReadLogTail failed: %v", err)
-	}
+	requireTestf(t, err == nil, "ReadLogTail failed: %v", err)
 	joined := strings.Join(tail, "\n")
-	if strings.Contains(joined, "leak-me-never-token") || strings.Contains(joined, "super-secret-value") {
-		t.Fatalf("secrets leaked in redacted tail: %q", joined)
-	}
-	if !strings.Contains(joined, "Bearer [REDACTED]") || !strings.Contains(joined, "api_key=[REDACTED]") {
-		t.Fatalf("expected redacted credentials in tail, got %q", joined)
-	}
+	requireTestf(t, !strings.Contains(joined, "leak-me-never-token") && !strings.Contains(joined, "super-secret-value"), "secrets leaked in redacted tail: %q", joined)
+	requireTestf(t, strings.Contains(joined, "Bearer [REDACTED]") && strings.Contains(joined, "api_key=[REDACTED]"), "expected redacted credentials in tail, got %q", joined)
 }
 
 func TestStartFirstRuntimeCompletedActivationReplay(t *testing.T) {
-	t.Parallel()
 	requireRuntimeOwnerTestSupport(t)
 	for _, running := range []bool{false, true} {
 		t.Run(fmt.Sprintf("owner running=%t", running), func(t *testing.T) {
-			t.Parallel()
 			fix, prepared := newSyntheticFirstRuntimeFixture(t, "launcher_activate", nil)
-			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
-			defer cancel()
+			ctx := testContext(t, 15*time.Second)
 			t.Cleanup(func() {
 				cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
@@ -857,96 +345,30 @@ func TestStartFirstRuntimeCompletedActivationReplay(t *testing.T) {
 					t.Error(err)
 				}
 			})
-			if err := StartFirstRuntimeDetached(ctx, prepared); err != nil {
-				t.Fatal(err)
-			}
+			requireNoError(t, StartFirstRuntimeDetached(ctx, prepared))
 			owner, err := supervisor.VerifyOwnerRecord(ctx, fix.storeRoot, fix.configPath)
-			if err != nil {
-				t.Fatal(err)
-			}
+			requireNoError(t, err)
 			if !running {
-				if err := shutdownRuntimeForTest(ctx, fix.configPath); err != nil {
-					t.Fatal(err)
-				}
+				requireNoError(t, shutdownRuntimeForTest(ctx, fix.configPath))
 				waitPIDDead(t, owner.PID)
 			}
 			prepared.ActivationFile = filepath.Join(fix.storeRoot, "first-install-activation.json")
 			writeBootstrapTestJSON(t, prepared.ActivationFile, FirstActivationRequest{
 				Schema: 1, StoreID: fix.storeID, Operation: "first-replay", Status: "completed",
 			})
-			handle, err := StartFirstRuntimeHandle(ctx, prepared, withFirstRuntimeReadyPollInterval(25*time.Millisecond))
-			if err != nil || handle == nil || handle.attached != running || handle.Owned() == running {
-				t.Fatalf("completed replay handle = %+v, %v", handle, err)
-			}
+			handle, err := StartFirstRuntimeHandle(ctx, prepared, func(opts *firstRuntimeOptions) { opts.readyPollInterval = 25 * time.Millisecond })
+			requireTestf(t, err == nil && handle != nil && handle.attached == running && handle.Owned() != running, "completed replay handle = %+v, %v", handle, err)
 			post, err := supervisor.VerifyOwnerRecord(ctx, fix.storeRoot, fix.configPath)
-			if err != nil || (supervisor.OwnerFingerprint(post) == supervisor.OwnerFingerprint(owner)) != running {
-				t.Fatalf("owner after completed replay = %+v, %v", post, err)
-			}
-			if ready, err := FirstRuntimeReady(ctx, fix.configPath); err != nil || !ready {
-				t.Fatalf("runtime after completed replay ready = %t, %v", ready, err)
-			}
+			requireTestf(t, err == nil && (supervisor.OwnerFingerprint(post) == supervisor.OwnerFingerprint(owner)) == running, "owner after completed replay = %+v, %v", post, err)
+			requireRuntimeReady(t, ctx, fix.configPath)
 		})
 	}
-}
-
-func TestStartFirstRuntimeRetryCrashCleansUpHandleAndMonitor(t *testing.T) {
-	t.Parallel()
-
-	metaDir, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	triggerFile := filepath.Join(metaDir, "trigger")
-	fix, prepared := newSyntheticFirstRuntimeFixture(t, "launcher", map[string]string{
-		"MEMLANE_BOOTSTRAP_TRIGGER_FILE": triggerFile,
-	})
-	t.Cleanup(func() { _ = shutdownRuntimeForTest(context.Background(), fix.configPath) })
-
-	shortCtx, shortCancel := context.WithTimeout(context.Background(), 140*time.Millisecond)
-	defer shortCancel()
-	inFlight, err := StartFirstRuntimeHandle(
-		shortCtx,
-		prepared,
-		withFirstRuntimeMonitorInterval(30*time.Millisecond),
-		withFirstRuntimeReadyPollInterval(25*time.Millisecond),
-		withFirstRuntimeStopTimeouts(2*time.Second, 2*time.Second),
-	)
-	if err == nil || inFlight == nil {
-		t.Fatalf("expected timeout with preserved in-flight handle, got handle=%v err=%v", inFlight, err)
-	}
-	inFlightPID := inFlight.Snapshot().Services[0].PID
-
-	// Trigger crash during retry adoption.
-	go func() {
-		time.Sleep(60 * time.Millisecond)
-		_ = os.WriteFile(triggerFile, []byte("crash"), 0o600)
-	}()
-
-	retryCtx, retryCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer retryCancel()
-	handle, err := StartFirstRuntimeHandle(retryCtx, prepared, withFirstRuntimeReadyPollInterval(25*time.Millisecond))
-	if err == nil || handle != nil {
-		t.Fatalf("expected retry crash error, got handle=%v err=%v", handle, err)
-	}
-	if !strings.Contains(err.Error(), "首次运行入口退出") {
-		t.Fatalf("unexpected retry crash error: %v", err)
-	}
-	if _, ok := runtimeHandleForTest(fix.configPath); ok {
-		t.Fatal("crashed in-flight handle must be unregistered immediately")
-	}
-	if inFlight.Snapshot().State != supervisor.StateStopped {
-		t.Fatalf("expected crashed handle monitor stopped cleanly, got %+v", inFlight.Snapshot())
-	}
-	waitPIDDead(t, inFlightPID)
 }
 
 func TestAttachedExternalOwnerShutdownStopsVerifiedOwnerAndRefusesForeign(t *testing.T) {
 	t.Cleanup(func() { _ = ShutdownAllFirstRuntimes(context.Background()) })
 
-	metaDir, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	metaDir := privateTestRoot(t)
 	grandchildFile := filepath.Join(metaDir, "grandchild.pid")
 	fix, prepared := newSyntheticFirstRuntimeFixture(t, "launcher", map[string]string{
 		"MEMLANE_BOOTSTRAP_GRANDCHILD_FILE": grandchildFile,
@@ -971,48 +393,24 @@ func TestAttachedExternalOwnerShutdownStopsVerifiedOwnerAndRefusesForeign(t *tes
 	})
 
 	// Wait until the external owner acquires .service-owner and reaches ready state.
-	waitCtx, waitCancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer waitCancel()
+	waitCtx := testContext(t, 10*time.Second)
 	for {
 		insp, inspErr := supervisor.InspectOwner(fix.storeRoot)
 		ready, _ := FirstRuntimeReady(waitCtx, fix.configPath)
 		if inspErr == nil && insp.Locked && ready {
 			break
 		}
-		if waitCtx.Err() != nil {
-			t.Fatalf("external owner did not become ready: insp=%+v err=%v", insp, inspErr)
-		}
+		requireTestf(t, waitCtx.Err() == nil, "external owner did not become ready: insp=%+v err=%v", insp, inspErr)
 		time.Sleep(30 * time.Millisecond)
 	}
 
-	var grandchildPID int
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if b, readErr := os.ReadFile(grandchildFile); readErr == nil && len(bytes.TrimSpace(b)) > 0 {
-			grandchildPID, _ = strconv.Atoi(strings.TrimSpace(string(b)))
-			if grandchildPID > 1 {
-				break
-			}
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
+	grandchildPID := waitTestPID(grandchildFile)
 
 	// Re-opening Memlane attaches to the locked external owner (owned=false, attached=true).
-	handle, err := StartFirstRuntimeHandle(
-		waitCtx,
-		prepared,
-		withFirstRuntimeReadyPollInterval(25*time.Millisecond),
-		withFirstRuntimeStopTimeouts(2*time.Second, 2*time.Second),
-	)
-	if err != nil {
-		t.Fatalf("StartFirstRuntimeHandle attach failed: %v", err)
-	}
-	if handle.Owned() {
-		t.Fatal("expected attached handle to report Owned()=false")
-	}
-	if !handle.attached {
-		t.Fatal("expected attached handle to report Attached()=true")
-	}
+	handle, err := startTestRuntime(waitCtx, prepared)
+	requireTestf(t, err == nil, "StartFirstRuntimeHandle attach failed: %v", err)
+	requireTest(t, !handle.Owned(), "expected attached handle to report Owned()=false")
+	requireTest(t, handle.attached, "expected attached handle to report Attached()=true")
 	if got, ok := runtimeHandleForTest(fix.configPath); !ok || got != handle {
 		t.Fatalf("expected attached handle registered in FirstRuntimeSupervisor, got %v %v", got, ok)
 	}
@@ -1027,8 +425,7 @@ func TestAttachedExternalOwnerShutdownStopsVerifiedOwnerAndRefusesForeign(t *tes
 	}
 
 	// Explicit quit (ShutdownAllFirstRuntimes) must genuinely stop the attached external owner.
-	stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer stopCancel()
+	stopCtx := testContext(t, 5*time.Second)
 	if err := ShutdownAllFirstRuntimes(stopCtx); err != nil {
 		t.Fatalf("ShutdownAllFirstRuntimes failed on attached handle: %v", err)
 	}
@@ -1043,22 +440,15 @@ func TestAttachedExternalOwnerShutdownStopsVerifiedOwnerAndRefusesForeign(t *tes
 	}
 
 	lock, err := supervisor.AcquireOwner(fix.storeRoot)
-	if err != nil {
-		t.Fatalf("expected .service-owner cleanly released after attached shutdown, got %v", err)
-	}
+	requireTestf(t, err == nil, "expected .service-owner cleanly released after attached shutdown, got %v", err)
 	_ = lock.Release()
-	if _, ok := runtimeHandleForTest(fix.configPath); ok {
-		t.Fatal("expected attached handle unregistered after shutdown")
-	}
+	requireNoRuntimeHandle(t, fix.configPath)
 }
 
 func TestShutdownAllFirstRuntimesCancelsInFlightStartupWithoutOrphan(t *testing.T) {
 	t.Cleanup(func() { _ = ShutdownAllFirstRuntimes(context.Background()) })
 
-	metaDir, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	metaDir := privateTestRoot(t)
 	triggerFile := filepath.Join(metaDir, "never-ready")
 	grandchildFile := filepath.Join(metaDir, "grandchild.pid")
 	fix, prepared := newSyntheticFirstRuntimeFixture(t, "launcher", map[string]string{
@@ -1072,14 +462,8 @@ func TestShutdownAllFirstRuntimesCancelsInFlightStartupWithoutOrphan(t *testing.
 
 	startDone := make(chan error, 1)
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		_, err := StartFirstRuntimeHandle(
-			ctx,
-			prepared,
-			withFirstRuntimeReadyPollInterval(25*time.Millisecond),
-			withFirstRuntimeStopTimeouts(2*time.Second, 2*time.Second),
-		)
+		ctx := testContext(t, 30*time.Second)
+		_, err := startTestRuntime(ctx, prepared)
 		startDone <- err
 	}()
 
@@ -1099,25 +483,18 @@ func TestShutdownAllFirstRuntimesCancelsInFlightStartupWithoutOrphan(t *testing.
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-	if launcherPID <= 1 || grandchildPID <= 1 {
-		t.Fatalf("expected in-flight launcher (%d) and grandchild (%d) to spawn before readiness", launcherPID, grandchildPID)
-	}
+	requireTestf(t, launcherPID > 1 && grandchildPID > 1, "expected in-flight launcher (%d) and grandchild (%d) to spawn before readiness", launcherPID, grandchildPID)
 
 	// Simulate keep-alive-disabled quit during the first-startup window.
-	stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer stopCancel()
+	stopCtx := testContext(t, 5*time.Second)
 	if err := ShutdownAllFirstRuntimes(stopCtx); err != nil {
 		t.Fatalf("ShutdownAllFirstRuntimes during in-flight startup failed: %v", err)
 	}
 
-	if trackedCtx.Err() == nil {
-		t.Fatal("expected TrackStartupContext to be canceled by ShutdownAllFirstRuntimes")
-	}
+	requireTest(t, trackedCtx.Err() != nil, "expected TrackStartupContext to be canceled by ShutdownAllFirstRuntimes")
 	select {
 	case err := <-startDone:
-		if err == nil {
-			t.Fatal("expected canceled StartFirstRuntimeHandle to return error")
-		}
+		requireTest(t, err != nil, "expected canceled StartFirstRuntimeHandle to return error")
 	case <-time.After(5 * time.Second):
 		t.Fatal("StartFirstRuntimeHandle hung after ShutdownAllFirstRuntimes")
 	}
@@ -1125,42 +502,27 @@ func TestShutdownAllFirstRuntimesCancelsInFlightStartupWithoutOrphan(t *testing.
 	waitPIDDead(t, launcherPID)
 	waitPIDDead(t, grandchildPID)
 
-	if _, ok := runtimeHandleForTest(fix.configPath); ok {
-		t.Fatal("in-flight handle must not remain registered after shutdown")
-	}
+	requireNoRuntimeHandle(t, fix.configPath)
 	lock, err := supervisor.AcquireOwner(fix.storeRoot)
-	if err != nil {
-		t.Fatalf("expected .service-owner released after in-flight startup shutdown, got %v", err)
-	}
+	requireTestf(t, err == nil, "expected .service-owner released after in-flight startup shutdown, got %v", err)
 	_ = lock.Release()
 }
 
 func writeBootstrapTestJSON(t *testing.T, path string, value any) {
 	t.Helper()
 	data, err := json.Marshal(value)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, data, 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
+	requireNoError(t, os.WriteFile(path, data, 0600))
 }
 
 func newReadOnlyRuntimeFixture(t *testing.T) FirstRuntime {
 	t.Helper()
-	home, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	home := privateTestRoot(t)
 	store := filepath.Join(home, "library")
-	if err := os.Mkdir(store, 0700); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, os.Mkdir(store, 0700))
 	storeID := strings.Repeat("c", 32)
 	configPath := filepath.Join(home, "runtime.json")
-	writeBootstrapTestJSON(t, filepath.Join(store, "store-identity.json"), StoreReceipt{
-		Schema: 1, StoreID: storeID, SourceCommit: "fixed", OwnerID: "owner", KeyID: "key", StorageInitialized: true,
-	})
+	writeTestStoreReceipt(t, store, storeID, "owner", "key")
 	writeBootstrapTestJSON(t, configPath, firstRuntimeConfig{
 		StoreRoot: store, Engine: "native", TokenFile: filepath.Join(store, "owner.token"),
 		First: &FirstInstallation{Schema: 1, StoreID: storeID, Setup: true},
@@ -1171,356 +533,20 @@ func newReadOnlyRuntimeFixture(t *testing.T) FirstRuntime {
 	}
 }
 
-func newRuntimePreparationFixture(t *testing.T) (FirstRuntime, *environment, fstest.MapFS) {
-	t.Helper()
-	prepared := newReadOnlyRuntimeFixture(t)
-	root := filepath.Join(prepared.HostHome, "components")
-	config, err := loadFirstRuntimeConfig(prepared.ConfigPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	config.GenerationFile = filepath.Join(prepared.StoreRoot, "generation.json")
-	writeBootstrapTestJSON(t, prepared.ConfigPath, config)
-
-	env := environment{
-		Options: EnvironmentOptions{Root: root, ProtectedStore: prepared.StoreRoot},
-		plan:    Plan{Items: []Item{{Observation: Observation{Status: Available}}}},
-	}
-	assets := fstest.MapFS{
-		"engine/prompts/runtime.txt": {Data: []byte("# upgraded runtime")},
-	}
-	return prepared, &env, assets
-}
-
-func TestPrepareFirstRuntimeForUpgradePreservesConfig(t *testing.T) {
-	t.Parallel()
-	prepared, env, assets := newRuntimePreparationFixture(t)
-	wantConfig, err := os.ReadFile(prepared.ConfigPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, err := env.prepareFirstRuntime(t.Context(), prepared.ConfigPath, assets, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	hash, err := BundledRuntimeHash(assets)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.Resources != filepath.Join(env.installer().Root, "runtime-"+hash) || !verifyPreparedRuntimeResources(got.Resources, assets) ||
-		got.ConfigPath != prepared.ConfigPath || got.StoreRoot != prepared.StoreRoot || got.HostHome == "" || !got.Plan.Complete() {
-		t.Fatalf("unexpected upgrade preparation: %+v", got)
-	}
-	assertConfig := func(t *testing.T) {
-		t.Helper()
-		if data, err := os.ReadFile(prepared.ConfigPath); err != nil || !bytes.Equal(data, wantConfig) {
-			t.Fatalf("upgrade preparation changed runtime.json: %v", err)
-		}
-	}
-	assertConfig(t)
-	if err := env.installer().WithLock(func() error {
-		reused, err := env.prepareFirstRuntime(t.Context(), prepared.ConfigPath, assets, true)
-		if err != nil || reused.Resources != got.Resources {
-			t.Fatalf("upgrade preflight with installation.lock held = %+v, %v", reused, err)
-		}
-		assertConfig(t)
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	t.Run("missing store identity", func(t *testing.T) {
-		if err := os.Remove(filepath.Join(prepared.StoreRoot, "store-identity.json")); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := env.prepareFirstRuntime(t.Context(), prepared.ConfigPath, assets, true); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("upgrade accepted a store without its identity: %v", err)
-		}
-		assertConfig(t)
-	})
-	if err := os.WriteFile(filepath.Join(got.Resources, "unexpected.py"), nil, 0600); err != nil {
-		t.Fatal(err)
-	}
-	if verifyPreparedRuntimeResources(got.Resources, assets) {
-		t.Fatal("verified runtime generation with an unexpected module")
-	}
-}
-
-func TestInspectOwnerRuntimeStatusReadOnly(t *testing.T) {
-	t.Parallel()
-	prepared := newReadOnlyRuntimeFixture(t)
-	assets := fstest.MapFS{"engine/prompts/runtime.txt": {Data: []byte("new runtime")}}
-	config, err := loadFirstRuntimeConfig(prepared.ConfigPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	component := filepath.Join(prepared.HostHome, "missing components")
-	old := filepath.Join(component, "installation", "runtime-1111111111111111")
-	config.GraphAssets, _ = json.Marshal(filepath.Join(old, graphAssetsSuffix))
-	writeBootstrapTestJSON(t, prepared.ConfigPath, config)
-	before, err := os.ReadFile(prepared.ConfigPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	status, err := InspectOwnerRuntimeStatus(context.Background(), prepared.ConfigPath, component, assets)
-	if err != nil || status.State != "stopped" || !status.GraphAssetsStale || status.OwnerLocked || status.HasReceipt {
-		t.Fatal(status, err)
-	}
-	if _, err := os.Stat(component); !os.IsNotExist(err) {
-		t.Fatal(err)
-	}
-	if after, err := os.ReadFile(prepared.ConfigPath); !bytes.Equal(before, after) || err != nil {
-		t.Fatal(err)
-	}
-	if entries, err := os.ReadDir(prepared.StoreRoot); err != nil || len(entries) != 1 || entries[0].Name() != "store-identity.json" {
-		t.Fatal(entries, err)
-	}
-	lock, err := supervisor.AcquireOwner(prepared.StoreRoot)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer lock.Release()
-	status, err = InspectOwnerRuntimeStatus(context.Background(), prepared.ConfigPath, component, assets)
-	if err != nil || status.State != "starting" || !status.OwnerLocked || status.HasReceipt {
-		t.Fatal(status, err)
-	}
-}
-
-func TestInspectOwnerRuntimeStatusFiltersUpgradeReceipt(t *testing.T) {
-	t.Parallel()
-	prepared := newReadOnlyRuntimeFixture(t)
-	root := filepath.Join(prepared.HostHome, "components")
-	config, err := loadFirstRuntimeConfig(prepared.ConfigPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	path, err := RuntimeUpgradeReceiptPath(root, prepared.ConfigPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := aiinstaller.PreparePrivateDir(filepath.Dir(path)); err != nil {
-		t.Fatal(err)
-	}
-	assets := fstest.MapFS{"engine/prompts/runtime.txt": {Data: []byte("new runtime")}}
-	hash, err := BundledRuntimeHash(assets)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, tc := range []struct {
-		name, storeID, hash string
-		assets              fs.FS
-		attached            bool
-	}{
-		{"matching generation and store", config.First.StoreID, hash, assets, true},
-		{"unknown bundled generation", config.First.StoreID, hash, nil, true},
-		{"different generation", config.First.StoreID, "previous", assets, false},
-		{"different store", "another-store", hash, assets, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			receipt := RuntimeUpgradeReceipt{
-				Schema: 1, StoreID: tc.storeID, ToRuntimeHash: tc.hash, OwnerFingerprint: "verified-owner",
-			}
-			writeBootstrapTestJSON(t, path, receipt)
-			status, err := InspectOwnerRuntimeStatus(t.Context(), prepared.ConfigPath, root, tc.assets)
-			if err != nil || (status.UpgradeReceipt != nil) != tc.attached ||
-				(tc.attached && *status.UpgradeReceipt != receipt) {
-				t.Fatalf("attached upgrade receipt = %+v, %v; want attached=%t", status.UpgradeReceipt, err, tc.attached)
-			}
-			got, err := readUpgradeReceiptForTest(root, prepared.ConfigPath)
-			if err != nil || got != receipt {
-				t.Fatalf("retained upgrade receipt = %+v, %v; want %+v", got, err, receipt)
-			}
-		})
-	}
-}
-
-func TestInspectOwnerRuntimeStatusSurvivesCorruptUpgradeReceipt(t *testing.T) {
-	t.Parallel()
-	const token = "sk-upgrade-receipt-fixture"
-	const oldHash = "1111111111111111"
-	assets := fstest.MapFS{"engine/prompts/runtime.txt": {Data: []byte("new runtime")}}
-	for _, mode := range []string{"corrupt JSON", "symlink"} {
-		t.Run(mode, func(t *testing.T) {
-			t.Parallel()
-			prepared := newReadOnlyRuntimeFixture(t)
-			component := filepath.Join(prepared.HostHome, "components-"+token)
-			path, err := RuntimeUpgradeReceiptPath(component, prepared.ConfigPath)
-			if err != nil {
-				t.Fatal(err)
-			}
-			oldRuntime := filepath.Join(filepath.Dir(path), "runtime-"+oldHash)
-			if err := os.MkdirAll(oldRuntime, 0700); err != nil {
-				t.Fatal(err)
-			}
-			config, err := loadFirstRuntimeConfig(prepared.ConfigPath)
-			if err != nil {
-				t.Fatal(err)
-			}
-			graphAssets := filepath.Join(oldRuntime, graphAssetsSuffix)
-			config.GraphAssets, _ = json.Marshal(graphAssets)
-			writeBootstrapTestJSON(t, prepared.ConfigPath, config)
-			if mode == "corrupt JSON" {
-				if err := os.WriteFile(path, []byte(`{"token":"`+token+`",`), 0600); err != nil {
-					t.Fatal(err)
-				}
-			} else if err := os.Symlink(filepath.Join(prepared.HostHome, "missing-receipt"), path); err != nil {
-				t.Fatal(err)
-			}
-			readStatus := func(t *testing.T) OwnerRuntimeStatus {
-				t.Helper()
-				status, err := InspectOwnerRuntimeStatus(t.Context(), prepared.ConfigPath, component, assets)
-				if err != nil {
-					t.Fatalf("inspect owner status: %v", err)
-				}
-				if status.UpgradeReceipt != nil || status.UpgradeReceiptError == "" || strings.Contains(status.UpgradeReceiptError, token) {
-					t.Fatalf("unexpected upgrade receipt diagnostics: receipt=%+v error=%q", status.UpgradeReceipt, status.UpgradeReceiptError)
-				}
-				if status.GraphAssetsPath != graphAssets || !status.GraphAssetsStale {
-					t.Fatal("graph assets status was not populated")
-				}
-				return status
-			}
-			status := readStatus(t)
-			if status.State != "stopped" || status.OwnerLocked || status.HasReceipt || status.OwnerPID != 0 ||
-				status.OwnerFingerprint != "" || status.RunningRuntimeHash != "" || status.StaleVersionDetected {
-				t.Fatalf("unexpected stopped owner status: %+v", status)
-			}
-			t.Run("live owner", func(t *testing.T) {
-				pid := os.Getpid()
-				started, err := supervisor.ProcessStartTime(t.Context(), pid)
-				if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
-					t.Skipf("ps unavailable in sandbox: %v", err)
-				}
-				if err != nil {
-					t.Fatal(err)
-				}
-				lock, err := supervisor.AcquireOwner(prepared.StoreRoot)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer lock.Release()
-				defer lock.RemoveRecord()
-				record := supervisor.OwnerRecord{
-					PID: pid, Started: started, Phase: "ready", Config: prepared.ConfigPath,
-					OfficialData: prepared.StoreRoot, ResourcesDir: oldRuntime, ResourcesHash: oldHash,
-				}
-				if err := lock.WriteRecord(record); err != nil {
-					t.Fatal(err)
-				}
-				status := readStatus(t)
-				if status.State != "stale_runtime" || !status.OwnerLocked || !status.HasReceipt || status.OwnerPID != pid ||
-					status.OwnerFingerprint != supervisor.OwnerFingerprint(record) || status.RunningRuntimeHash != oldHash || !status.StaleVersionDetected {
-					t.Fatalf("unexpected live owner status: %+v", status)
-				}
-			})
-		})
-	}
-}
-
-func TestDetectOwnerRuntimeUsesNativeResourceRecord(t *testing.T) {
-	root := privateTestRoot(t)
-	install := filepath.Join(root, "installation")
-	managed := filepath.Join(install, "runtime-1111111111111111")
-	checkout := filepath.Join(root, "developer checkout")
-	for _, dir := range []string{managed, checkout} {
-		if err := os.MkdirAll(dir, 0700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	rec := supervisor.OwnerRecord{ResourcesDir: managed, ResourcesHash: strings.Repeat("1", 64)}
-	var status OwnerRuntimeStatus
-	detectOwnerRuntime(&status, install, rec)
-	if status.RunningRuntimeDir != managed || status.RunningRuntimeHash != "1111111111111111" || status.DeveloperCheckout {
-		t.Fatal(status)
-	}
-	rec.ResourcesHash = strings.Repeat("2", 64)
-	status = OwnerRuntimeStatus{}
-	detectOwnerRuntime(&status, install, rec)
-	if status.RunningRuntimeDir != "" || status.RunningRuntimeHash != "" {
-		t.Fatal("accepted a mismatched resource hash", status)
-	}
-	rec.ResourcesDir = checkout
-	status = OwnerRuntimeStatus{}
-	detectOwnerRuntime(&status, install, rec)
-	if !status.DeveloperCheckout || status.RunningRuntimeDir != "" {
-		t.Fatal(status)
-	}
-}
-
-func TestRestartStaleRuntimeOwnerRejectsUnboundOwner(t *testing.T) {
-	t.Parallel()
-	prepared := newReadOnlyRuntimeFixture(t)
-	install := filepath.Join(prepared.HostHome, "installation")
-	prepared.Resources = filepath.Join(install, "runtime-1111111111111111")
-	if err := os.Mkdir(install, 0700); err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	if _, err := RestartStaleRuntimeOwner(ctx, prepared, "", nil); err == nil {
-		t.Fatal("empty fingerprint accepted")
-	}
-	lock, err := supervisor.AcquireUpgradeLock(prepared.StoreRoot)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := RestartStaleRuntimeOwnerDetached(ctx, prepared, "fingerprint", nil); !errors.Is(err, supervisor.ErrUpgradeLocked) {
-		t.Fatal(err)
-	}
-	if err := lock.Release(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := RestartStaleRuntimeOwner(ctx, prepared, "fingerprint", nil); !errors.Is(err, supervisor.ErrOwnerFingerprintMismatch) {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(prepared.Resources); !os.IsNotExist(err) {
-		t.Fatal("resources unexpectedly changed", err)
-	}
-}
-
 func TestStartFirstRuntimeRefusesHeldUpgradeLock(t *testing.T) {
 	t.Parallel()
 	prepared := newReadOnlyRuntimeFixture(t)
 	lock, err := supervisor.AcquireUpgradeLock(prepared.StoreRoot)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	defer lock.Release()
 	ctx := t.Context()
-	if _, err := StartFirstRuntimeHandle(ctx, prepared); !errors.Is(err, supervisor.ErrUpgradeLocked) {
-		t.Fatalf("handle startup returned %v", err)
-	}
-	if err := StartFirstRuntimeDetached(ctx, prepared); !errors.Is(err, supervisor.ErrUpgradeLocked) {
-		t.Fatalf("detached startup returned %v", err)
-	}
-}
-
-func TestVerifyRestartedRuntimeGeneration(t *testing.T) {
-	t.Parallel()
-	const bundledHash = "2222222222222222"
-	for _, tc := range []struct {
-		name string
-		post OwnerRuntimeStatus
-		ok   bool
-	}{
-		{name: "matching hash", post: OwnerRuntimeStatus{OwnerLocked: true, HasReceipt: true, State: "ready", RunningRuntimeHash: bundledHash}, ok: true},
-		{name: "starting", post: OwnerRuntimeStatus{OwnerLocked: true, HasReceipt: true, State: "starting", RunningRuntimeHash: bundledHash}},
-		{name: "stale graph assets", post: OwnerRuntimeStatus{OwnerLocked: true, HasReceipt: true, State: "ready", GraphAssetsStale: true, RunningRuntimeHash: bundledHash}},
-		{name: "wrong hash", post: OwnerRuntimeStatus{OwnerLocked: true, HasReceipt: true, State: "ready", RunningRuntimeHash: "1111111111111111"}},
-		{name: "missing hash", post: OwnerRuntimeStatus{OwnerLocked: true, HasReceipt: true, State: "ready"}},
-		{name: "unlocked", post: OwnerRuntimeStatus{HasReceipt: true, State: "ready", RunningRuntimeHash: bundledHash}},
-		{name: "missing receipt", post: OwnerRuntimeStatus{OwnerLocked: true, State: "ready", RunningRuntimeHash: bundledHash}},
-		{name: "developer checkout", post: OwnerRuntimeStatus{OwnerLocked: true, HasReceipt: true, State: "ready", DeveloperCheckout: true, RunningRuntimeHash: bundledHash}},
-		{name: "stale generation", post: OwnerRuntimeStatus{OwnerLocked: true, HasReceipt: true, State: "ready", StaleVersionDetected: true, RunningRuntimeHash: bundledHash}},
+	for name, start := range map[string]func() error{
+		"handle":   func() error { _, err := StartFirstRuntimeHandle(ctx, prepared); return err },
+		"detached": func() error { return StartFirstRuntimeDetached(ctx, prepared) },
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			err := verifyRestartedRuntimeGeneration(tc.post, bundledHash)
-			if tc.ok {
-				if err != nil {
-					t.Fatal(err)
-				}
-			} else if err == nil || !strings.Contains(err.Error(), "restarted runtime generation mismatch") {
-				t.Fatalf("expected generation mismatch, got %v", err)
-			}
-		})
+		if err := start(); !errors.Is(err, supervisor.ErrUpgradeLocked) {
+			t.Errorf("%s startup returned %v", name, err)
+		}
 	}
 }
 
@@ -1531,20 +557,12 @@ func TestStartFirstRuntimeDetachedKeepsLauncherOnTimeout(t *testing.T) {
 	childPID := filepath.Join(prepared.HostHome, "launcher.pid")
 	writeWarmBootstrapScript(t, script, "echo $$ > \"$HOME/launcher.pid\"\necho launcher-ready-to-wait\nexec /bin/sleep 30\n")
 	prepared.Executable = script
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-	defer cancel()
+	ctx := testContext(t, 200*time.Millisecond)
 	err := StartFirstRuntimeDetached(ctx, prepared)
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatal(err)
-	}
-	raw, err := os.ReadFile(childPID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireTest(t, errors.Is(err, context.DeadlineExceeded), err)
+	raw := readTestFile(t, childPID)
 	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
-	if err != nil || pid <= 1 {
-		t.Fatal(pid, err)
-	}
+	requireTest(t, err == nil && pid > 1, pid, err)
 	defer syscall.Kill(pid, syscall.SIGKILL)
 	if err := syscall.Kill(pid, 0); err != nil {
 		t.Fatal("launcher stopped on timeout", err)
@@ -1567,8 +585,7 @@ func TestStartFirstRuntimeDetachedReportsEarlyExit(t *testing.T) {
 	script := filepath.Join(prepared.HostHome, "launcher.sh")
 	writeWarmBootstrapScript(t, script, "exit 7\n")
 	prepared.Executable = script
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
+	ctx := testContext(t, 2*time.Second)
 	var exitErr *exec.ExitError
 	if err := StartFirstRuntimeDetached(ctx, prepared); !errors.As(err, &exitErr) || exitErr.ExitCode() != 7 {
 		t.Fatal(err)
@@ -1581,47 +598,33 @@ func TestStartFirstRuntimeDetachedObservesOwnerAfterLauncherExit(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
 			// FIFO rendezvous uses wall time while the launcher is blocked in a syscall.
-			signalCtx, stopSignal := context.WithTimeout(t.Context(), 3*time.Second)
-			defer stopSignal()
+			signalCtx := testContext(t, 3*time.Second)
 			signalDeadline := signalCtx.Done()
 			ticker := time.NewTicker(time.Millisecond)
 			defer ticker.Stop()
 			synctest.Test(t, func(t *testing.T) {
 				prepared := newReadOnlyRuntimeFixture(t)
 				fifo := filepath.Join(prepared.HostHome, "launcher-exit")
-				if err := syscall.Mkfifo(fifo, 0600); err != nil {
-					t.Fatal(err)
-				}
+				requireNoError(t, syscall.Mkfifo(fifo, 0600))
 				script := filepath.Join(prepared.HostHome, "launcher.sh")
 				writeWarmBootstrapScript(t, script, "exec 3<> \"$HOME/launcher-exit\"\nread -r -t 5 line <&3\nexit 1\n")
 				prepared.Executable = script
-				ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-				defer cancel()
+				ctx := testContext(t, 3*time.Second)
 				done := make(chan error, 1)
 				go func() { done <- StartFirstRuntimeDetached(ctx, prepared) }()
 				signal := openDetachedTestSignal(t, signalDeadline, fifo, done, ticker.C)
 				owner, err := supervisor.AcquireOwner(prepared.StoreRoot)
-				if err != nil {
-					t.Fatal(err)
-				}
+				requireNoError(t, err)
 				defer owner.Release()
 				if _, err := signal.WriteString("\n"); err != nil {
 					t.Fatal(err)
 				}
-				if err := signal.Close(); err != nil {
-					t.Fatal(err)
-				}
+				requireNoError(t, signal.Close())
 				// The launcher has exited and readiness is waiting on the next tick.
 				synctest.Wait()
-				select {
-				case err := <-done:
-					t.Fatalf("launcher exit ended observation of the competing owner: %v", err)
-				default:
-				}
+				requireStartupPending(t, done)
 				if mode == "releases lock" {
-					if err := owner.Release(); err != nil {
-						t.Fatal(err)
-					}
+					requireNoError(t, owner.Release())
 					if err := <-done; err == nil || err.Error() != "competing runtime owner exited before readiness" {
 						t.Fatalf("detached startup = %v, want competing owner exit", err)
 					}
@@ -1635,9 +638,7 @@ func TestStartFirstRuntimeDetachedObservesOwnerAfterLauncherExit(t *testing.T) {
 					}
 				}
 				upgrade, err := supervisor.AcquireUpgradeLock(prepared.StoreRoot)
-				if err != nil {
-					t.Fatalf("upgrade lock retained: %v", err)
-				}
+				requireTestf(t, err == nil, "upgrade lock retained: %v", err)
 				upgrade.Release()
 			})
 		})
@@ -1646,97 +647,80 @@ func TestStartFirstRuntimeDetachedObservesOwnerAfterLauncherExit(t *testing.T) {
 
 func TestStartFirstRuntimeDetachedCompetingOwner(t *testing.T) {
 	t.Parallel()
-	for _, mode := range []string{"releases lock", "different config", "different process", "invalid receipt", "unexpected phase"} {
-		verify := func(t *testing.T) {
-			t.Helper()
-			prepared := newReadOnlyRuntimeFixture(t)
-			lock, err := supervisor.AcquireOwner(prepared.StoreRoot)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { lock.Release() })
-			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-			defer cancel()
-
-			receiptPath := filepath.Join(prepared.StoreRoot, ".memlane-dev-owner.json")
-			var want string
-			switch mode {
-			case "different config":
-				writeBootstrapTestJSON(t, receiptPath, supervisor.OwnerRecord{
-					PID: os.Getpid(), Config: filepath.Join(prepared.HostHome, "foreign.json"),
-					OfficialData: prepared.StoreRoot, Phase: "starting",
-				})
-				want = supervisor.ErrOwnerMismatch.Error()
-			case "different process":
-				writeBootstrapTestJSON(t, receiptPath, supervisor.OwnerRecord{
-					PID: os.Getpid(), Started: "different kernel identity", Config: prepared.ConfigPath,
-					OfficialData: prepared.StoreRoot, Phase: "starting",
-				})
-				want = supervisor.ErrOwnerProcessChanged.Error()
-			case "invalid receipt":
-				if err := os.WriteFile(receiptPath, []byte("{"), 0600); err != nil {
-					t.Fatal(err)
+	for _, tc := range []struct{ name, want string }{
+		{"releases lock", "competing runtime owner exited before readiness"},
+		{"different config", supervisor.ErrOwnerMismatch.Error()},
+		{"different process", supervisor.ErrOwnerProcessChanged.Error()},
+		{"invalid receipt", "unexpected end of JSON input"},
+		{"unexpected phase", `competing runtime owner entered unexpected phase "stopping" before readiness`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			verify := func(t *testing.T) {
+				t.Helper()
+				prepared := newReadOnlyRuntimeFixture(t)
+				lock, err := supervisor.AcquireOwner(prepared.StoreRoot)
+				requireNoError(t, err)
+				t.Cleanup(func() { lock.Release() })
+				path := filepath.Join(prepared.StoreRoot, ".memlane-dev-owner.json")
+				rec := supervisor.OwnerRecord{PID: os.Getpid(), Config: prepared.ConfigPath, OfficialData: prepared.StoreRoot, Phase: "starting"}
+				switch tc.name {
+				case "different config":
+					rec.Config = filepath.Join(prepared.HostHome, "foreign.json")
+				case "different process":
+					rec.Started = "different kernel identity"
+				case "unexpected phase":
+					rec.Phase = "stopping"
 				}
-				want = "unexpected end of JSON input"
-			case "unexpected phase":
-				writeBootstrapTestJSON(t, receiptPath, supervisor.OwnerRecord{
-					PID: os.Getpid(), Config: prepared.ConfigPath,
-					OfficialData: prepared.StoreRoot, Phase: "stopping",
-				})
-				want = `competing runtime owner entered unexpected phase "stopping" before readiness`
-			default:
-				want = "competing runtime owner exited before readiness"
-			}
-			done := make(chan error, 1)
-			go func() { done <- StartFirstRuntimeDetached(ctx, prepared) }()
-			if mode == "releases lock" {
-				// Let startup observe the existing owner and block at the readiness poll before releasing it.
-				synctest.Wait()
+				switch tc.name {
+				case "invalid receipt":
+					writeTestText(t, path, "{")
+				case "releases lock":
+				default:
+					writeBootstrapTestJSON(t, path, rec)
+				}
+				ctx := testContext(t, 3*time.Second)
+				done := make(chan error, 1)
+				go func() { done <- StartFirstRuntimeDetached(ctx, prepared) }()
+				if tc.name == "releases lock" {
+					synctest.Wait()
+					requireStartupPending(t, done)
+					lock.Release()
+				}
 				select {
 				case err := <-done:
-					t.Fatalf("detached startup exited before observing the competing owner: %v", err)
-				default:
+					requireErrorContains(t, err, tc.want)
+				case <-ctx.Done():
+					t.Fatal("detached startup did not return promptly")
 				}
-				lock.Release()
+				requireReleasedUpgradeLock(t, prepared.StoreRoot)
 			}
-			select {
-			case err := <-done:
-				if err == nil || !strings.Contains(err.Error(), want) {
-					t.Fatalf("detached startup = %v, want %q", err, want)
-				}
-			case <-ctx.Done():
-				t.Fatal("detached startup did not return promptly")
-			}
-			upgrade, err := supervisor.AcquireUpgradeLock(prepared.StoreRoot)
-			if err != nil {
-				t.Fatalf("upgrade lock retained: %v", err)
-			}
-			upgrade.Release()
-		}
-		t.Run(mode, func(t *testing.T) {
-			t.Parallel()
-			if mode == "releases lock" {
+			if tc.name == "releases lock" {
 				synctest.Test(t, verify)
-				return
+			} else {
+				verify(t)
 			}
-			verify(t)
 		})
+	}
+}
+
+func requireStartupPending(t *testing.T, done <-chan error) {
+	t.Helper()
+	select {
+	case err := <-done:
+		t.Fatalf("detached startup exited before observing the competing owner: %v", err)
+	default:
 	}
 }
 
 func TestWaitFirstRuntimeDetachedRejectsInvalidConfig(t *testing.T) {
 	t.Parallel()
 	prepared := newReadOnlyRuntimeFixture(t)
-	if err := os.WriteFile(prepared.ConfigPath, []byte("{"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-	defer cancel()
+	writeTestText(t, prepared.ConfigPath, "{")
+	ctx := testContext(t, 3*time.Second)
 	err := waitFirstRuntimeDetached(ctx, prepared.StoreRoot, prepared.ConfigPath, make(chan error))
 	var syntaxErr *json.SyntaxError
-	if !errors.As(err, &syntaxErr) {
-		t.Fatalf("detached readiness = %v, want invalid configuration error", err)
-	}
+	requireTestf(t, errors.As(err, &syntaxErr), "detached readiness = %v, want invalid configuration error", err)
 }
 
 func requireRuntimeOwnerTestSupport(t *testing.T) {
@@ -1745,103 +729,13 @@ func requireRuntimeOwnerTestSupport(t *testing.T) {
 	if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
 		t.Skipf("loopback listen unavailable in sandbox: %v", err)
 	}
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	listener.Close()
 	if _, err := supervisor.ProcessStartTime(context.Background(), os.Getpid()); errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
 		t.Skipf("ps unavailable in sandbox: %v", err)
 	} else if err != nil {
 		t.Fatal(err)
 	}
-}
-
-func TestRestartStaleRuntimeOwnerReplacesVerifiedOwner(t *testing.T) {
-	requireRuntimeOwnerTestSupport(t)
-	_, prepared := newSyntheticFirstRuntimeFixture(t, "launcher", nil)
-	install := filepath.Join(prepared.HostHome, "components", "installation")
-	oldAssets := fstest.MapFS{"engine/prompts/runtime.txt": {Data: []byte("# old runtime")}}
-	newAssets := fstest.MapFS{"engine/prompts/runtime.txt": {Data: []byte("# new runtime")}}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	oldResources, err := PrepareRuntimeResources(ctx, install, oldAssets)
-	if err != nil {
-		t.Fatal(err)
-	}
-	oldHash, err := BundledRuntimeHash(oldAssets)
-	if err != nil {
-		t.Fatal(err)
-	}
-	prepared.Resources = oldResources
-	if _, err := RefreshManagedGraphAssets(prepared.ConfigPath, install, prepared.Resources); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = shutdownRuntimeForTest(cleanup, prepared.ConfigPath)
-	})
-	if err := StartFirstRuntimeDetached(ctx, prepared); err != nil {
-		t.Fatal(err)
-	}
-	oldOwner, err := supervisor.VerifyOwnerRecord(ctx, prepared.StoreRoot, prepared.ConfigPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fingerprint := supervisor.OwnerFingerprint(oldOwner)
-	installer := aiinstaller.Installer{Root: install}
-	bundledHash, err := BundledRuntimeHash(newAssets)
-	if err != nil {
-		t.Fatal(err)
-	}
-	prepared.Resources = filepath.Join(install, "runtime-"+bundledHash)
-	if err := installer.WithLock(func() error {
-		handle, err := RestartStaleRuntimeOwner(ctx, prepared, fingerprint, newAssets)
-		if handle != nil || !errors.Is(err, ErrPreparationBusy) {
-			t.Fatalf("restart without staging while installation.lock held = %v, %v", handle, err)
-		}
-		owner, err := supervisor.VerifyOwnerRecord(ctx, prepared.StoreRoot, prepared.ConfigPath)
-		if err != nil || supervisor.OwnerFingerprint(owner) != fingerprint {
-			t.Fatalf("unstaged restart disturbed existing owner: %+v, %v", owner, err)
-		}
-		if ready, err := FirstRuntimeReady(ctx, prepared.ConfigPath); err != nil || !ready {
-			t.Fatalf("old owner readiness after blocked restart = %t, %v", ready, err)
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := PrepareRuntimeResources(ctx, install, newAssets); err != nil {
-		t.Fatal(err)
-	}
-	if err := installer.WithLock(func() error {
-		handle, err := RestartStaleRuntimeOwner(ctx, prepared, fingerprint, newAssets,
-			withFirstRuntimeStopTimeouts(2*time.Second, 2*time.Second))
-		if err != nil || handle == nil || !handle.Owned() {
-			t.Fatalf("restart with staged resources while installation.lock held = %v, %v", handle, err)
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	newOwner, err := supervisor.VerifyOwnerRecord(ctx, prepared.StoreRoot, prepared.ConfigPath)
-	if err != nil || supervisor.OwnerFingerprint(newOwner) == supervisor.OwnerFingerprint(oldOwner) {
-		t.Fatal(newOwner, err)
-	}
-	status, err := InspectOwnerRuntimeStatus(ctx, prepared.ConfigPath, filepath.Dir(install), newAssets)
-	if err != nil || status.RunningRuntimeHash != status.BundledRuntimeHash || status.GraphAssetsStale ||
-		status.GraphAssetsPath != filepath.Join(install, "runtime-"+status.BundledRuntimeHash, graphAssetsSuffix) {
-		t.Fatal(status, err)
-	}
-	receipt, err := readUpgradeReceiptForTest(filepath.Dir(install), prepared.ConfigPath)
-	if err != nil || !receipt.ZeroDownloads || receipt.FromRuntimeHash != oldHash || receipt.ToRuntimeHash != bundledHash ||
-		receipt.OwnerFingerprint != supervisor.OwnerFingerprint(newOwner) || receipt.CompletedAt == "" {
-		t.Fatalf("upgrade receipt = %+v, %v", receipt, err)
-	}
-	if status.UpgradeReceipt == nil || *status.UpgradeReceipt != receipt {
-		t.Fatalf("status upgrade receipt = %+v, want %+v", status.UpgradeReceipt, receipt)
-	}
-
 }
 
 func openDetachedTestSignal(t *testing.T, deadline <-chan struct{}, fifo string, done <-chan error, ticks <-chan time.Time) *os.File {
@@ -1852,58 +746,13 @@ func openDetachedTestSignal(t *testing.T, deadline <-chan struct{}, fifo string,
 			t.Cleanup(func() { signal.Close() })
 			return signal
 		}
-		if !errors.Is(err, syscall.ENXIO) {
-			t.Fatal(err)
-		}
+		requireTest(t, errors.Is(err, syscall.ENXIO), err)
 		select {
 		case err := <-done:
 			t.Fatalf("launcher exited before opening the test FIFO: %v", err)
 		case <-deadline:
 			t.Fatal("launcher did not open the test FIFO")
 		case <-ticks:
-		}
-	}
-}
-
-func readUpgradeReceiptForTest(componentRoot, configPath string) (RuntimeUpgradeReceipt, error) {
-	path, err := RuntimeUpgradeReceiptPath(componentRoot, configPath)
-	if err != nil {
-		return RuntimeUpgradeReceipt{}, err
-	}
-	return readRuntimeUpgradeReceipt(path)
-}
-
-func withFirstRuntimeLogLimit(limit int64) firstRuntimeOption {
-	return func(o *firstRuntimeOptions) {
-		if limit > 0 {
-			o.logLimitBytes = limit
-		}
-	}
-}
-
-func withFirstRuntimeMonitorInterval(interval time.Duration) firstRuntimeOption {
-	return func(o *firstRuntimeOptions) {
-		if interval > 0 {
-			o.monitorInterval = interval
-		}
-	}
-}
-
-func withFirstRuntimeReadyPollInterval(interval time.Duration) firstRuntimeOption {
-	return func(o *firstRuntimeOptions) {
-		if interval > 0 {
-			o.readyPollInterval = interval
-		}
-	}
-}
-
-func withFirstRuntimeStopTimeouts(grace, killWait time.Duration) firstRuntimeOption {
-	return func(o *firstRuntimeOptions) {
-		if grace > 0 {
-			o.stopGrace = grace
-		}
-		if killWait > 0 {
-			o.killWait = killWait
 		}
 	}
 }

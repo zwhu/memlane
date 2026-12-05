@@ -1,23 +1,23 @@
 package bootstrap
 
 import (
+	"cmp"
 	"context"
-	"crypto/rand"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
-	"net"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
 	"github.com/zwhu/memlane/internal/supervisor"
+	"github.com/zwhu/memlane/kit/aiinstaller"
 )
 
 type FirstInstallation struct {
@@ -31,30 +31,6 @@ type FirstRuntime struct {
 	Plan                                       Plan
 	ActivationFile                             string
 	Executable                                 string
-}
-
-type firstRuntimeConfig struct {
-	First          *FirstInstallation `json:"first_install"`
-	Root           string             `json:"official_data"`
-	Commit         string             `json:"service_commit"`
-	StoreRoot      string             `json:"store_root"`
-	ResourcesDir   string             `json:"resources_dir"`
-	Engine         string             `json:"engine"`
-	GatewayURL     string             `json:"gateway_url"`
-	EngineWorkDir  string             `json:"engine_work_dir"`
-	GraphAssets    json.RawMessage    `json:"graph_assets"`
-	CompletionURL  string             `json:"completion_url"`
-	TokenFile      string             `json:"token_file"`
-	GenerationFile string             `json:"generation_file"`
-	GenerationMode string             `json:"generation_mode"`
-	Model          string             `json:"model"`
-	Control        struct {
-		URL          string `json:"url"`
-		RegistryFile string `json:"registry_file"`
-		TokenFile    string `json:"management_token_file"`
-	} `json:"project_control"`
-
-	receipt StoreReceipt
 }
 
 // firstRuntimeOption customizes supervisor parameters used for a first-runtime lifecycle.
@@ -88,7 +64,6 @@ func defaultFirstRuntimeOptions() firstRuntimeOptions {
 type FirstRuntimeHandle struct {
 	configPath string
 	storeRoot  string
-	owned      bool
 	attached   bool
 	stopGrace  time.Duration
 	killWait   time.Duration
@@ -101,25 +76,7 @@ type FirstRuntimeHandle struct {
 
 // Owned reports whether this process launched and owns the supervised process group(s).
 func (h *FirstRuntimeHandle) Owned() bool {
-	return h != nil && h.owned && h.sup != nil
-}
-
-func (h *FirstRuntimeHandle) clearCancelStart() {
-	if h == nil {
-		return
-	}
-	h.mu.Lock()
-	h.cancelStart = nil
-	h.mu.Unlock()
-}
-
-func (h *FirstRuntimeHandle) isShutdownRequested() bool {
-	if h == nil {
-		return false
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.shutdownRequested
+	return h != nil && h.sup != nil
 }
 
 // Snapshot returns the current aggregate supervisor and child service state.
@@ -153,7 +110,7 @@ func (h *FirstRuntimeHandle) Shutdown(ctx context.Context) error {
 	if cancel != nil {
 		cancel()
 	}
-	if h.owned && h.sup != nil {
+	if h.Owned() {
 		return h.sup.Stop(ctx)
 	}
 	if h.attached && h.storeRoot != "" && h.configPath != "" {
@@ -195,26 +152,16 @@ func (r *runtimeHandleRegistry) get(canonicalStore string) *FirstRuntimeHandle {
 	return r.handles[canonicalStore]
 }
 
-func (r *runtimeHandleRegistry) registerInFlight(h *FirstRuntimeHandle) {
+func (r *runtimeHandleRegistry) register(h *FirstRuntimeHandle, replace bool) {
 	if h == nil || h.storeRoot == "" {
 		return
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.active[h] = struct{}{}
-	if r.handles[h.storeRoot] == nil {
+	if replace || r.handles[h.storeRoot] == nil {
 		r.handles[h.storeRoot] = h
 	}
-}
-
-func (r *runtimeHandleRegistry) set(h *FirstRuntimeHandle) {
-	if h == nil || h.storeRoot == "" {
-		return
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.active[h] = struct{}{}
-	r.handles[h.storeRoot] = h
 }
 
 func (r *runtimeHandleRegistry) unregister(h *FirstRuntimeHandle) {
@@ -232,41 +179,13 @@ func (r *runtimeHandleRegistry) unregister(h *FirstRuntimeHandle) {
 func (r *runtimeHandleRegistry) all() []*FirstRuntimeHandle {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	seen := make(map[*FirstRuntimeHandle]struct{}, len(r.active)+len(r.handles))
-	out := make([]*FirstRuntimeHandle, 0, len(r.active)+len(r.handles))
-	for h := range r.active {
-		seen[h] = struct{}{}
-		out = append(out, h)
-	}
-	for _, h := range r.handles {
-		if _, ok := seen[h]; !ok {
-			out = append(out, h)
-		}
-	}
-	return out
-}
-
-func (r *runtimeHandleRegistry) registerStartup(cancel context.CancelFunc) uint64 {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.nextStartupID++
-	id := r.nextStartupID
-	r.startupCancels[id] = cancel
-	return id
-}
-
-func (r *runtimeHandleRegistry) unregisterStartup(id uint64) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	delete(r.startupCancels, id)
+	// Every preferred handle is also registered as active.
+	return slices.Collect(maps.Keys(r.active))
 }
 
 func (r *runtimeHandleRegistry) cancelAllStartups() {
 	r.mu.Lock()
-	cancels := make([]context.CancelFunc, 0, len(r.startupCancels))
-	for _, fn := range r.startupCancels {
-		cancels = append(cancels, fn)
-	}
+	cancels := slices.Collect(maps.Values(r.startupCancels))
 	r.mu.Unlock()
 	for _, fn := range cancels {
 		fn()
@@ -281,13 +200,17 @@ func TrackStartupContext(parent context.Context) (context.Context, func()) {
 		parent = context.Background()
 	}
 	ctx, cancel := context.WithCancel(parent)
-	id := firstRuntimeHandles.registerStartup(cancel)
-	var once sync.Once
+	registry := firstRuntimeHandles
+	registry.mu.Lock()
+	registry.nextStartupID++
+	id := registry.nextStartupID
+	registry.startupCancels[id] = cancel
+	registry.mu.Unlock()
 	return ctx, func() {
-		once.Do(func() {
-			firstRuntimeHandles.unregisterStartup(id)
-			cancel()
-		})
+		registry.mu.Lock()
+		delete(registry.startupCancels, id)
+		registry.mu.Unlock()
+		cancel()
 	}
 }
 
@@ -296,10 +219,7 @@ func canonicalRuntimePath(path string) string {
 		return ""
 	}
 	if resolved, err := filepath.EvalSymlinks(path); err == nil {
-		if abs, absErr := filepath.Abs(resolved); absErr == nil {
-			return abs
-		}
-		return resolved
+		path = resolved
 	}
 	if abs, err := filepath.Abs(path); err == nil {
 		return abs
@@ -315,9 +235,7 @@ func ShutdownAllFirstRuntimes(ctx context.Context) error {
 	handles := firstRuntimeHandles.all()
 	var errs []error
 	for _, h := range handles {
-		if err := h.Shutdown(ctx); err != nil {
-			errs = append(errs, err)
-		}
+		errs = append(errs, h.Shutdown(ctx))
 	}
 	return errors.Join(errs...)
 }
@@ -325,7 +243,7 @@ func ShutdownAllFirstRuntimes(ctx context.Context) error {
 // ShutdownExternalRuntime stops a verified external owner holding the store referenced by
 // configPath (for example, after keep-alive quit + reopen or a pre-existing dev launcher).
 func ShutdownExternalRuntime(ctx context.Context, configPath string) error {
-	if configPath == "" || !filepath.IsAbs(configPath) {
+	if !filepath.IsAbs(configPath) {
 		return nil
 	}
 	f, err := os.OpenFile(configPath, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
@@ -348,7 +266,7 @@ func ShutdownExternalRuntime(ctx context.Context, configPath string) error {
 	if json.Unmarshal(raw, &cfg) != nil {
 		return nil
 	}
-	cfg.Root = firstNonempty(cfg.StoreRoot, cfg.Root)
+	cfg.Root = cmp.Or(cfg.StoreRoot, cfg.Root)
 	if !filepath.IsAbs(cfg.Root) {
 		return nil
 	}
@@ -359,70 +277,22 @@ func ShutdownExternalRuntime(ctx context.Context, configPath string) error {
 	return supervisor.StopVerifiedOwner(ctx, cfg.Root, configPath, opts.stopGrace, opts.killWait)
 }
 
-const defaultRuntimeConfigRelativePath = "Library/Application Support/Memlane/runtime.json"
-
-func DefaultRuntimeConfig() (string, error) {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(home, defaultRuntimeConfigRelativePath), nil
-}
-
-func loadFirstRuntimeConfig(path string) (firstRuntimeConfig, error) {
-	var config firstRuntimeConfig
-	b, err := privateRead(path)
-	if err != nil {
-		return config, err
-	}
-	if err := json.Unmarshal(b, &config); err != nil {
-		return config, err
-	}
-	config.Root = firstNonempty(config.StoreRoot, config.Root)
-	config.ResourcesDir = firstNonempty(config.ResourcesDir, config.EngineWorkDir)
-	config.Control.URL = firstNonempty(config.Control.URL, config.GatewayURL)
-	if config.First == nil || config.First.Schema != 1 || len(config.First.StoreID) != 32 || !filepath.IsAbs(config.Root) {
-		return config, errors.New("已有配置不属于首次安装，保留原配置与内容库")
-	}
-	b, err = privateRead(filepath.Join(config.Root, "store-identity.json"))
-	if err != nil {
-		return config, err
-	}
-	var receipt StoreReceipt
-	if err := json.Unmarshal(b, &receipt); err != nil {
-		return config, err
-	}
-	if receipt.Schema != 1 || !receipt.StorageInitialized || receipt.StoreID != config.First.StoreID ||
-		(config.Commit != "" && receipt.SourceCommit != "" && receipt.SourceCommit != config.Commit) ||
-		(config.TokenFile != "" && config.TokenFile != filepath.Join(config.Root, "owner.token")) {
-		return config, errors.New("首次运行配置与内容库身份不同，保留原配置")
-	}
-	config.receipt = receipt
-	return config, nil
-}
-
 func buildRecoverOptions(config firstRuntimeConfig, configPath string) supervisor.RecoverOptions {
-	var checkURLs []string
+	options := supervisor.RecoverOptions{StoreRoot: config.Root, ConfigPath: configPath}
 	for _, raw := range []string{config.CompletionURL, config.Control.URL} {
 		if trimmed := strings.TrimSpace(raw); trimmed != "" {
-			checkURLs = append(checkURLs, trimmed)
+			options.CheckURLs = append(options.CheckURLs, trimmed)
 		}
 	}
-	var lockFiles []string
 	for _, target := range []string{config.GenerationFile, config.Control.RegistryFile} {
 		if target == "" || !filepath.IsAbs(target) {
 			continue
 		}
 		if info, err := os.Stat(filepath.Dir(target)); err == nil && info.IsDir() {
-			lockFiles = append(lockFiles, target+".lock")
+			options.LockFiles = append(options.LockFiles, target+".lock")
 		}
 	}
-	return supervisor.RecoverOptions{
-		StoreRoot:  config.Root,
-		ConfigPath: configPath,
-		CheckURLs:  checkURLs,
-		LockFiles:  lockFiles,
-	}
+	return options
 }
 
 // RecoverFirstRuntimeOwner safely archives a stale .memlane-dev-owner.json receipt
@@ -433,248 +303,6 @@ func RecoverFirstRuntimeOwner(ctx context.Context, configPath string) (superviso
 		return supervisor.RecoverResult{}, err
 	}
 	return supervisor.RecoverStaleOwner(ctx, buildRecoverOptions(config, configPath))
-}
-
-type concurrentRuntimeBinding struct {
-	root    string
-	receipt StoreReceipt
-}
-
-func (concurrentRuntimeBinding) Error() string { return "first runtime was bound concurrently" }
-
-func (binding concurrentRuntimeBinding) verify(config firstRuntimeConfig) error {
-	if config.Root != binding.root || config.receipt != binding.receipt {
-		return errors.New("已有内容库绑定不同，不能切换或新建另一套库")
-	}
-	return nil
-}
-
-func (e *environment) concurrentBinding(config firstRuntimeConfig) error {
-	if config.Root != e.prospectiveStore ||
-		config.GenerationFile != filepath.Join(config.Root, "generation.json") {
-		return errors.New("已有内容库绑定不同，不能切换或新建另一套库")
-	}
-	return concurrentRuntimeBinding{root: config.Root, receipt: config.receipt}
-}
-
-func (e *environment) prepareFirstRuntime(ctx context.Context, configPath string, assets fs.FS, upgrade bool) (FirstRuntime, error) {
-	var prepared FirstRuntime
-	config, existing, err := localRuntimeConfig(configPath)
-	if err != nil {
-		return prepared, err
-	}
-	if upgrade && !existing {
-		return prepared, os.ErrNotExist
-	}
-	var root string
-	if existing {
-		if !upgrade && e.prospectiveStore != "" {
-			return prepared, e.concurrentBinding(config)
-		}
-		root = config.Root
-		if e.Options.ProtectedStore != root {
-			return prepared, errors.New("已有内容库绑定不同，不能切换或新建另一套库")
-		}
-	} else if e.Options.ProtectedStore != "" {
-		return prepared, errors.New("已有内容库缺少原运行配置，请恢复配置后继续")
-	} else {
-		root = e.prospectiveStore
-		if root == "" {
-			root, err = ProspectiveStoreRoot(configPath)
-			if err != nil {
-				return prepared, err
-			}
-		}
-		if err := validateComponentLocation(EnvironmentOptions{Root: e.Options.Root, ProtectedStore: root}); err != nil {
-			return prepared, err
-		}
-	}
-	prepared.Plan = e.plan
-	if err := ctx.Err(); err != nil {
-		return prepared, err
-	}
-	if !e.plan.Complete() {
-		return prepared, errors.New("环境组件尚未全部准备完成")
-	}
-	executable, err := os.Executable()
-	if err != nil {
-		return prepared, err
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return prepared, err
-	}
-	var resources string
-	if existing {
-		if err := checkNativeStoreLocation(root); err != nil {
-			return prepared, err
-		}
-		if config.GenerationFile != filepath.Join(root, "generation.json") {
-			return prepared, errors.New("首次运行的提炼配置位置不同")
-		}
-		resources, err = PrepareRuntimeResources(ctx, e.installer().Root, assets)
-		if err != nil {
-			return prepared, err
-		}
-		if !upgrade {
-			if _, err := RefreshManagedGraphAssets(configPath, e.installer().Root, resources); err != nil {
-				return prepared, err
-			}
-		}
-	} else {
-		store, err := e.initializeRuntimeBinding(ctx, configPath, root, assets)
-		if err != nil {
-			return prepared, err
-		}
-		resources = store.Resources
-	}
-	return FirstRuntime{ConfigPath: configPath, StoreRoot: root, Resources: resources, HostHome: home, Executable: executable, Plan: e.plan}, nil
-}
-
-// Serialize cold initialization and publication across callers that may use
-// different component directories. The parent inode survives the config rename.
-func (e *environment) initializeRuntimeBinding(ctx context.Context, configPath, root string, assets fs.FS) (StoreResult, error) {
-	parentPath := filepath.Dir(configPath)
-	if err := validateManagedResourcePath(parentPath); err != nil {
-		return StoreResult{}, err
-	}
-	if err := os.MkdirAll(parentPath, 0700); err != nil {
-		return StoreResult{}, err
-	}
-	unlock, err := lockRuntimeConfigDir(configPath, syscall.LOCK_EX|syscall.LOCK_NB)
-	if errors.Is(err, syscall.EWOULDBLOCK) {
-		err = ErrPreparationBusy
-	}
-	if err != nil {
-		return StoreResult{}, err
-	}
-	defer unlock()
-	if config, existing, err := localRuntimeConfig(configPath); err != nil {
-		return StoreResult{}, err
-	} else if existing {
-		return StoreResult{}, e.concurrentBinding(config)
-	}
-	store, err := e.InitializeStore(ctx, root, assets)
-	if err != nil {
-		return StoreResult{}, err
-	}
-	return store, writeFirstRuntimeConfig(configPath, store)
-}
-
-func writeFirstRuntimeConfig(configPath string, store StoreResult) error {
-	root := store.Root
-	owner, err := supervisor.AcquireOwner(root)
-	if err != nil {
-		return err
-	}
-	defer owner.Release()
-	if _, err := os.Lstat(configPath); err == nil {
-		config, err := loadFirstRuntimeConfig(configPath)
-		if err != nil {
-			return err
-		}
-		if config.Root != root || config.First.StoreID != store.Receipt.StoreID || config.GenerationFile != filepath.Join(root, "generation.json") {
-			return errors.New("首次运行配置已绑定到不同的内容库")
-		}
-		return nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	raw, err := privateRead(filepath.Join(root, "store-identity.json"))
-	if err != nil {
-		return err
-	}
-	var receipt StoreReceipt
-	if err := json.Unmarshal(raw, &receipt); err != nil {
-		return err
-	}
-	if receipt != store.Receipt || !receipt.StorageInitialized {
-		return errors.New("首次安装内容库身份已变化")
-	}
-	if err := validatePrivateToken(store.TokenFile); err != nil {
-		return err
-	}
-	completionToken, managementToken := filepath.Join(root, "completion.token"), filepath.Join(root, "management.token")
-	for _, name := range []string{completionToken, managementToken} {
-		if err := ensurePrivateToken(name); err != nil {
-			return err
-		}
-	}
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		return err
-	}
-	defer listener.Close()
-	gateway := "http://" + listener.Addr().String()
-	return writeFirstRuntimeJSON(configPath, map[string]any{
-		"engine":        "native",
-		"first_install": FirstInstallation{Schema: 1, StoreID: store.Receipt.StoreID, Setup: true},
-		"store_root":    root, "resources_dir": store.Resources,
-		"completion_url": gateway, "completion_token_file": completionToken, "management_token_file": managementToken, "gateway_url": gateway,
-		"generation_file": filepath.Join(root, "generation.json"), "generation_mode": "unconfigured", "model": "",
-		"client_state_file": filepath.Join(root, "client-state.json"), "graph_assets": filepath.Join(store.Resources, "web/official-graph/dist"),
-		"projects": []any{}, "common_datasets": []any{},
-		"project_control": map[string]any{
-			"url": gateway, "registry_file": filepath.Join(root, "projects.json"), "management_token_file": managementToken,
-			"agent_control_token_files": map[string]string{},
-		},
-	})
-}
-
-func readFirstRuntimeSecretFile(path string) ([]byte, error) {
-	info, err := os.Lstat(path)
-	if err != nil {
-		return nil, err
-	}
-	if info.Mode() != 0600 {
-		return nil, errors.New("首次运行凭据文件需要权限 0600")
-	}
-	return privateRead(path)
-}
-
-func validatePrivateToken(path string) error {
-	raw, err := readFirstRuntimeSecretFile(path)
-	if err != nil {
-		return err
-	}
-	if strings.TrimSpace(string(raw)) == "" {
-		return errors.New("首次运行凭据为空")
-	}
-	return nil
-}
-
-func firstNonempty(value, fallback string) string {
-	if value != "" {
-		return value
-	}
-	return fallback
-}
-
-func ensurePrivateToken(path string) error {
-	if err := validatePrivateToken(path); !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	token, err := firstRuntimeSecret()
-	if err != nil {
-		return err
-	}
-	return atomicPrivateFile(path, []byte(token))
-}
-
-func firstRuntimeSecret() (string, error) {
-	var secret [48]byte
-	if _, err := rand.Read(secret[:]); err != nil {
-		return "", err
-	}
-	return base64.RawURLEncoding.EncodeToString(secret[:]), nil
-}
-
-func writeFirstRuntimeJSON(path string, doc any) error {
-	raw, err := json.MarshalIndent(doc, "", "  ")
-	if err != nil {
-		return err
-	}
-	return atomicPrivateFile(path, raw)
 }
 
 func firstRuntimeLaunchCommand(prepared FirstRuntime) (command string, args []string, err error) {
@@ -688,30 +316,27 @@ func firstRuntimeLaunchCommand(prepared FirstRuntime) (command string, args []st
 	return command, []string{"daemon", "--config", prepared.ConfigPath}, err
 }
 
+func (config firstRuntimeConfig) checkControl(ctx context.Context, endpoint string) (map[string]any, error) {
+	return loopbackJSON(ctx, config.Control.URL, endpoint, config.Control.TokenFile)
+}
+
 func loopbackJSON(ctx context.Context, origin, endpoint, tokenFile string) (map[string]any, error) {
 	validOrigin, err := supervisor.ValidateLoopbackURL(origin)
 	if err != nil {
 		return nil, fatalFirstRuntimeReadiness{errors.New("首次服务地址必须为明确的本机端口")}
 	}
-	token, err := privateRead(tokenFile)
+	token, err := aiinstaller.PrivateRead(tokenFile)
 	if err != nil {
 		return nil, err
 	}
 	result, err := supervisor.LoopbackGetJSON(
-		ctx,
-		validOrigin,
-		endpoint,
-		map[string]string{"Authorization": "Bearer " + strings.TrimSpace(string(token))},
-		3*time.Second,
+		ctx, validOrigin, endpoint, map[string]string{"Authorization": "Bearer " + strings.TrimSpace(string(token))}, 3*time.Second,
 	)
-	if err != nil {
-		var statusErr *supervisor.HTTPStatusError
-		if errors.As(err, &statusErr) {
-			return nil, fmt.Errorf("首次服务身份核对返回 %d: %w", statusErr.StatusCode, err)
-		}
-		return nil, err
+	var statusErr *supervisor.HTTPStatusError
+	if errors.As(err, &statusErr) {
+		err = fmt.Errorf("首次服务身份核对返回 %d: %w", statusErr.StatusCode, err)
 	}
-	return result, nil
+	return result, err
 }
 
 // Configuration and identity errors cannot be resolved by waiting for the APIs.
@@ -719,38 +344,37 @@ type fatalFirstRuntimeReadiness struct{ error }
 
 func (err fatalFirstRuntimeReadiness) Unwrap() error { return err.error }
 
+func runtimeOwnerPID(receipt map[string]any) int {
+	if pid, ok := receipt["owner_pid"].(float64); ok && pid > 0 {
+		return int(pid)
+	}
+	return 0
+}
+
 func FirstRuntimeReady(ctx context.Context, configPath string) (bool, error) {
 	config, err := loadFirstRuntimeConfig(configPath)
 	if err != nil {
 		return false, fatalFirstRuntimeReadiness{err}
 	}
 	owner, err := supervisor.VerifyOwnerRecord(ctx, config.Root, configPath)
-	if errors.Is(err, os.ErrNotExist) {
+	switch {
+	case errors.Is(err, os.ErrNotExist):
 		return false, nil
-	}
-	if errors.Is(err, supervisor.ErrOwnerMismatch) {
+	case errors.Is(err, supervisor.ErrOwnerMismatch):
 		return false, fatalFirstRuntimeReadiness{fmt.Errorf("首次服务所有权记录不同，保留现场: %w", err)}
-	}
-	if errors.Is(err, supervisor.ErrOwnerProcessChanged) {
+	case errors.Is(err, supervisor.ErrOwnerProcessChanged):
 		return false, fatalFirstRuntimeReadiness{fmt.Errorf("首次服务所有者已变化，保留原记录等待核对: %w", err)}
-	}
-	if err != nil {
+	case err != nil:
 		return false, err
-	}
-	if owner.Phase != "starting" && owner.Phase != "first_install_setup" && owner.Phase != "ready" {
+	case owner.Phase == "" || !awaitingOwner(owner.Phase):
 		return false, nil
 	}
-	health, err := loopbackJSON(ctx, config.Control.URL, "/api/health", config.Control.TokenFile)
+	health, err := config.checkControl(ctx, "/api/health")
 	if err == nil {
-		var healthOwnerPID int
-		if rawPID, ok := health["owner_pid"].(float64); ok && rawPID > 0 {
-			healthOwnerPID = int(rawPID)
-		}
+		healthOwnerPID := runtimeOwnerPID(health)
 		if healthOwnerPID == 0 {
-			if mon, monErr := loopbackJSON(ctx, config.Control.URL, "/v1/runtime/monitor", config.Control.TokenFile); monErr == nil {
-				if rawPID, ok := mon["owner_pid"].(float64); ok && rawPID > 0 {
-					healthOwnerPID = int(rawPID)
-				}
+			if mon, monErr := config.checkControl(ctx, "/v1/runtime/monitor"); monErr == nil {
+				healthOwnerPID = runtimeOwnerPID(mon)
 			}
 		}
 		if healthOwnerPID != owner.PID {
@@ -765,9 +389,7 @@ func FirstRuntimeReady(ctx context.Context, configPath string) (bool, error) {
 		}
 		if health["status"] == "exited" {
 			detail, _ := health["engine_error"].(string)
-			if detail == "" {
-				detail = "记忆引擎在就绪前退出"
-			}
+			detail = cmp.Or(detail, "记忆引擎在就绪前退出")
 			return false, fatalFirstRuntimeReadiness{errors.New(RedactInstallerText(detail))}
 		}
 		return false, nil
@@ -783,7 +405,7 @@ func FirstRuntimeReady(ctx context.Context, configPath string) (bool, error) {
 	if !errors.As(err, &statusErr) || statusErr.StatusCode != 404 {
 		return false, err
 	}
-	projects, err := loopbackJSON(ctx, config.Control.URL, "/v1/projects", config.Control.TokenFile)
+	projects, err := config.checkControl(ctx, "/v1/projects")
 	if err != nil {
 		return false, err
 	}
@@ -817,20 +439,48 @@ func StartFirstRuntimeHandle(ctx context.Context, prepared FirstRuntime, opts ..
 	}
 
 	cfgOpts := resolveFirstRuntimeOptions(opts)
-
-	canonicalStore := canonicalRuntimePath(prepared.StoreRoot)
-	storeMu := firstRuntimeHandles.storeMutex(canonicalStore)
-	storeMu.Lock()
-	defer storeMu.Unlock()
-	upgradeLock, err := supervisor.AcquireUpgradeLock(prepared.StoreRoot)
+	canonicalStore, unlock, err := lockFirstRuntimeStore(prepared.StoreRoot)
 	if err != nil {
 		return nil, err
 	}
-	defer upgradeLock.Release()
+	defer unlock()
 	return startFirstRuntimeHandleLocked(ctx, prepared, config, cfgOpts, canonicalStore)
 }
 
+func lockFirstRuntimeStore(storeRoot string) (string, func(), error) {
+	canonicalStore := canonicalRuntimePath(storeRoot)
+	storeMu := firstRuntimeHandles.storeMutex(canonicalStore)
+	storeMu.Lock()
+	upgradeLock, err := supervisor.AcquireUpgradeLock(storeRoot)
+	if err != nil {
+		storeMu.Unlock()
+		return "", nil, err
+	}
+	return canonicalStore, func() {
+		_ = upgradeLock.Release()
+		storeMu.Unlock()
+	}, nil
+}
+
 // startFirstRuntimeHandleLocked requires both the store mutex and upgrade lock.
+var errFirstRuntimePending = errors.New("首次服务就绪尚未确认，进度及所有权记录已保留")
+
+func interruptedStartup(err error) bool {
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
+}
+
+func launcherExitError(err error) error {
+	var exited *supervisor.ExitedBeforeReadyError
+	if errors.As(err, &exited) {
+		return fmt.Errorf("首次运行入口退出，保留日志与原库：%v", exited)
+	}
+	return err
+}
+
+func awaitingOwner(phase string) bool {
+	return phase == "" || phase == "starting" || phase == "first_install_setup" || phase == "ready"
+}
+
 func startFirstRuntimeHandleLocked(ctx context.Context, prepared FirstRuntime, config firstRuntimeConfig, cfgOpts firstRuntimeOptions, canonicalStore string) (*FirstRuntimeHandle, error) {
 	if prepared.ActivationFile != "" {
 		return startFirstRuntimeActivation(ctx, prepared, config, cfgOpts, canonicalStore)
@@ -839,7 +489,7 @@ func startFirstRuntimeHandleLocked(ctx context.Context, prepared FirstRuntime, c
 		return FirstRuntimeReady(checkCtx, prepared.ConfigPath)
 	}
 	healthCheck := func(checkCtx context.Context) error {
-		ready, readyErr := FirstRuntimeReady(checkCtx, prepared.ConfigPath)
+		ready, readyErr := readyCheck(checkCtx)
 		if readyErr != nil {
 			return readyErr
 		}
@@ -874,13 +524,13 @@ func startFirstRuntimeHandleLocked(ctx context.Context, prepared FirstRuntime, c
 				return ready, err
 			}
 			if err := existing.sup.WaitReady(ctx, waitOwnedReady); err != nil {
-				if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-					return existing, errors.New("首次服务就绪尚未确认，进度及所有权记录已保留")
+				if interruptedStartup(err) {
+					return existing, errFirstRuntimePending
 				}
 				var exitErr *supervisor.ExitedBeforeReadyError
 				if errors.As(err, &exitErr) {
 					_ = existing.Shutdown(context.Background())
-					return nil, fmt.Errorf("首次运行入口退出，保留日志与原库：%v", exitErr)
+					return nil, launcherExitError(err)
 				}
 				return nil, err
 			}
@@ -890,39 +540,18 @@ func startFirstRuntimeHandleLocked(ctx context.Context, prepared FirstRuntime, c
 		_ = existing.Shutdown(context.Background())
 		existing = nil
 	}
+	handle := &FirstRuntimeHandle{
+		configPath: prepared.ConfigPath, storeRoot: canonicalStore,
+		stopGrace: cfgOpts.stopGrace, killWait: cfgOpts.killWait,
+	}
 	if inspection.Locked {
-		// An active external owner already holds .service-owner; never duplicate it,
-		// but register an attached handle so explicit stop-and-quit can cleanly stop it.
-		waitCtx, waitCancel := context.WithCancel(ctx)
-		attached := &FirstRuntimeHandle{
-			configPath:  prepared.ConfigPath,
-			storeRoot:   canonicalStore,
-			owned:       false,
-			attached:    true,
-			stopGrace:   cfgOpts.stopGrace,
-			killWait:    cfgOpts.killWait,
-			cancelStart: waitCancel,
-		}
-		firstRuntimeHandles.set(attached)
-		waitErr := supervisor.WaitReady(waitCtx, nil, readyCheck, 0, cfgOpts.readyPollInterval, false)
-		attached.clearCancelStart()
-		waitCancel()
-		if waitErr != nil {
-			if attached.isShutdownRequested() {
-				firstRuntimeHandles.unregister(attached)
-				return nil, context.Canceled
-			}
-			if errors.Is(waitErr, context.DeadlineExceeded) || errors.Is(waitErr, context.Canceled) {
-				return attached, errors.New("首次服务就绪尚未确认，进度及所有权记录已保留")
-			}
-			firstRuntimeHandles.unregister(attached)
-			return nil, waitErr
-		}
-		return attached, nil
+		handle.attached = true
+		return handle.start(ctx, func(waitCtx context.Context) error {
+			return supervisor.WaitReady(waitCtx, nil, readyCheck, 0, cfgOpts.readyPollInterval, false)
+		})
 	}
 	if existing != nil && !existing.Owned() {
 		firstRuntimeHandles.unregister(existing)
-		existing = nil
 	}
 	if inspection.HasReceipt {
 		if _, recErr := supervisor.RecoverStaleOwner(ctx, buildRecoverOptions(config, prepared.ConfigPath)); recErr != nil {
@@ -930,8 +559,7 @@ func startFirstRuntimeHandleLocked(ctx context.Context, prepared FirstRuntime, c
 		}
 	}
 
-	logsDir := filepath.Join(filepath.Dir(prepared.ConfigPath), "runtime-logs")
-	logPath := filepath.Join(logsDir, "launcher.log")
+	logPath := launcherLogPath(prepared.ConfigPath)
 
 	command, arguments, err := firstRuntimeLaunchCommand(prepared)
 	if err != nil {
@@ -949,7 +577,7 @@ func startFirstRuntimeHandleLocked(ctx context.Context, prepared FirstRuntime, c
 		CompletionURL:     config.CompletionURL,
 		ControlURL:        config.Control.URL,
 		GenerationMode:    config.GenerationMode,
-		LogDir:            logsDir,
+		LogDir:            filepath.Dir(logPath),
 		LogLimitBytes:     cfgOpts.logLimitBytes,
 		MonitorInterval:   cfgOpts.monitorInterval,
 		ReadyPollInterval: cfgOpts.readyPollInterval,
@@ -973,45 +601,40 @@ func startFirstRuntimeHandleLocked(ctx context.Context, prepared FirstRuntime, c
 		KillWait:      cfgOpts.killWait,
 	}
 
-	startCtx, startCancel := context.WithCancel(ctx)
-	handle := &FirstRuntimeHandle{
-		configPath:  prepared.ConfigPath,
-		storeRoot:   canonicalStore,
-		owned:       true,
-		stopGrace:   cfgOpts.stopGrace,
-		killWait:    cfgOpts.killWait,
-		sup:         sup,
-		cancelStart: startCancel,
-	}
-	// Register immediately before sup.Start spawns the Setsid child so explicit quit
-	// during the first-startup window cancels and terminates it cleanly without orphans.
-	firstRuntimeHandles.registerInFlight(handle)
+	handle.sup = sup
+	return handle.start(ctx, func(startCtx context.Context) error {
+		return sup.Start(startCtx, []supervisor.ServiceSpec{spec})
+	})
+}
 
-	startErr := sup.Start(startCtx, []supervisor.ServiceSpec{spec})
-	handle.clearCancelStart()
-	startCancel()
+// Register before waiting or spawning so explicit shutdown can cancel startup.
+func (h *FirstRuntimeHandle) start(ctx context.Context, wait func(context.Context) error) (*FirstRuntimeHandle, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	h.cancelStart = cancel
+	firstRuntimeHandles.register(h, h.attached)
+	err := wait(ctx)
+	cancel()
 
-	if handle.isShutdownRequested() {
-		firstRuntimeHandles.unregister(handle)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.cancelStart = nil
+	if h.shutdownRequested && (!h.attached || err != nil) {
+		firstRuntimeHandles.unregister(h)
 		return nil, context.Canceled
 	}
-	if startErr != nil {
-		snap := sup.Snapshot()
-		if (errors.Is(startErr, context.DeadlineExceeded) || errors.Is(startErr, context.Canceled)) && snap.State != supervisor.StateStopped {
-			// Startup remains in flight; preserve child, ownership record, and handle for retry or explicit quit.
-			firstRuntimeHandles.set(handle)
-			return handle, errors.New("首次服务就绪尚未确认，进度及所有权记录已保留")
+	if interruptedStartup(err) && (h.attached || h.Snapshot().State != supervisor.StateStopped) {
+		err = errFirstRuntimePending
+	} else if err != nil {
+		firstRuntimeHandles.unregister(h)
+		if !h.attached {
+			err = launcherExitError(err)
 		}
-		firstRuntimeHandles.unregister(handle)
-		var exitErr *supervisor.ExitedBeforeReadyError
-		if errors.As(startErr, &exitErr) {
-			return nil, fmt.Errorf("首次运行入口退出，保留日志与原库：%v", exitErr)
-		}
-		return nil, startErr
+		return nil, err
 	}
-
-	firstRuntimeHandles.set(handle)
-	return handle, nil
+	if !h.attached {
+		firstRuntimeHandles.register(h, true)
+	}
+	return h, err
 }
 
 func validateFirstRuntimeLaunch(prepared FirstRuntime) (firstRuntimeConfig, error) {
@@ -1040,309 +663,18 @@ func resolveFirstRuntimeOptions(opts []firstRuntimeOption) firstRuntimeOptions {
 	return cfgOpts
 }
 
+func launcherLogPath(configPath string) string {
+	return filepath.Join(filepath.Dir(configPath), "runtime-logs", "launcher.log")
+}
+
 func firstRuntimeLauncherEnv(home string) []string {
-	envPath := os.Getenv("PATH")
-	if envPath == "" {
-		envPath = "/usr/bin:/bin:/usr/sbin:/sbin"
-	}
+	envPath := cmp.Or(os.Getenv("PATH"), "/usr/bin:/bin:/usr/sbin:/sbin")
 	return []string{
 		"HOME=" + home,
 		"PATH=" + filepath.Join(home, ".local/bin") + ":" + envPath,
 		"LANG=en_US.UTF-8",
 	}
 
-}
-
-// RuntimeUpgradeReceipt records a verified owner replacement and its download evidence.
-type RuntimeUpgradeReceipt struct {
-	Schema           int    `json:"schema"`
-	StoreID          string `json:"store_id"`
-	FromRuntimeHash  string `json:"from_runtime_hash,omitempty"`
-	ToRuntimeHash    string `json:"to_runtime_hash"`
-	OwnerFingerprint string `json:"owner_fingerprint"`
-	CompletedAt      string `json:"completed_at"`
-	ZeroDownloads    bool   `json:"zero_downloads"`
-}
-
-// RuntimeUpgradeReceiptPath returns the receipt location for this runtime configuration.
-func RuntimeUpgradeReceiptPath(componentRoot, configPath string) (string, error) {
-	root, err := ComponentRoot(componentRoot)
-	if err != nil {
-		return "", err
-	}
-	return runtimeUpgradeReceiptPath(filepath.Join(root, "installation"), configPath), nil
-}
-
-func runtimeUpgradeReceiptPath(installationRoot, configPath string) string {
-	return filepath.Join(installationRoot, "upgrade-receipt-"+selectionBinding(configPath)[:16]+".json")
-}
-
-func readRuntimeUpgradeReceipt(path string) (RuntimeUpgradeReceipt, error) {
-	data, err := privateRead(path)
-	if err != nil {
-		return RuntimeUpgradeReceipt{}, err
-	}
-	var receipt RuntimeUpgradeReceipt
-	if err := json.Unmarshal(data, &receipt); err != nil {
-		return RuntimeUpgradeReceipt{}, err
-	}
-	if receipt.Schema != 1 || receipt.StoreID == "" || receipt.ToRuntimeHash == "" || receipt.OwnerFingerprint == "" {
-		return RuntimeUpgradeReceipt{}, errors.New("invalid runtime upgrade receipt")
-	}
-	return receipt, nil
-}
-
-type OwnerRuntimeStatus struct {
-	State                string                  `json:"state"`
-	OwnerLocked          bool                    `json:"owner_locked"`
-	HasReceipt           bool                    `json:"has_receipt"`
-	OwnerPID             int                     `json:"owner_pid,omitempty"`
-	OwnerStarted         string                  `json:"owner_started,omitempty"`
-	OwnerPhase           string                  `json:"owner_phase,omitempty"`
-	OwnerFingerprint     string                  `json:"owner_fingerprint,omitempty"`
-	RunningRuntimeDir    string                  `json:"running_runtime_dir,omitempty"`
-	RunningRuntimeHash   string                  `json:"running_runtime_hash,omitempty"`
-	BundledRuntimeHash   string                  `json:"bundled_runtime_hash,omitempty"`
-	StaleVersionDetected bool                    `json:"stale_version_detected"`
-	GraphAssetsPath      string                  `json:"graph_assets_path,omitempty"`
-	GraphAssetsStale     bool                    `json:"graph_assets_stale"`
-	DeveloperCheckout    bool                    `json:"developer_checkout,omitempty"`
-	UpgradeReceipt       *RuntimeUpgradeReceipt  `json:"upgrade_receipt,omitempty"`
-	UpgradeReceiptError  string                  `json:"upgrade_receipt_error,omitempty"`
-	Record               *supervisor.OwnerRecord `json:"-"`
-}
-
-// InspectOwnerRuntimeStatus compares the verified owner with bundled assets without writing files.
-func InspectOwnerRuntimeStatus(ctx context.Context, configPath, componentRoot string, assets fs.FS) (OwnerRuntimeStatus, error) {
-	root, err := ComponentRoot(componentRoot)
-	if err != nil {
-		return OwnerRuntimeStatus{}, err
-	}
-	var bundledHash string
-	if assets != nil {
-		bundledHash, err = BundledRuntimeHash(assets)
-		if err != nil {
-			return OwnerRuntimeStatus{}, err
-		}
-	}
-	return inspectOwnerRuntimeStatus(ctx, configPath, filepath.Join(root, "installation"), bundledHash)
-}
-
-func inspectOwnerRuntimeStatus(ctx context.Context, configPath, installationRoot, bundledHash string) (OwnerRuntimeStatus, error) {
-	status := OwnerRuntimeStatus{BundledRuntimeHash: bundledHash}
-	config, err := loadFirstRuntimeConfig(configPath)
-	if err != nil {
-		return status, err
-	}
-	installationRoot, err = prospectivePath(installationRoot)
-	if err != nil {
-		return status, err
-	}
-	receipt, err := readRuntimeUpgradeReceipt(runtimeUpgradeReceiptPath(installationRoot, configPath))
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		status.UpgradeReceiptError = RedactInstallerText(err.Error())
-	}
-	if err == nil && receipt.StoreID == config.First.StoreID && (bundledHash == "" || receipt.ToRuntimeHash == bundledHash) {
-		status.UpgradeReceipt = &receipt
-	}
-	_ = json.Unmarshal(config.GraphAssets, &status.GraphAssetsPath)
-	if graphHash, ok := managedGraphAssetsHash(installationRoot, status.GraphAssetsPath); ok {
-		status.GraphAssetsStale = bundledHash != "" && graphHash != bundledHash
-	}
-	inspection, err := supervisor.InspectOwnerReadOnly(config.Root)
-	if err != nil {
-		return status, err
-	}
-	status.OwnerLocked, status.HasReceipt = inspection.Locked, inspection.HasReceipt
-	switch {
-	case !inspection.Locked && !inspection.HasReceipt:
-		status.State = "stopped"
-	case !inspection.Locked:
-		status.State = "stale_owner"
-	case !inspection.HasReceipt:
-		status.State = "starting"
-	default:
-		rec, err := supervisor.VerifyOwnerRecord(ctx, config.Root, configPath)
-		if ctx.Err() != nil {
-			return status, ctx.Err()
-		}
-		fingerprint := supervisor.OwnerFingerprint(rec)
-		if err != nil || fingerprint != supervisor.OwnerFingerprint(inspection.Record) {
-			status.State = "mismatch"
-			return status, nil
-		}
-		status.OwnerPID, status.OwnerStarted, status.OwnerPhase = rec.PID, rec.Started, rec.Phase
-		status.OwnerFingerprint, status.Record = fingerprint, &rec
-		detectOwnerRuntime(&status, installationRoot, rec)
-		status.StaleVersionDetected = !status.DeveloperCheckout && bundledHash != "" &&
-			status.RunningRuntimeHash != "" && status.RunningRuntimeHash != bundledHash
-		switch {
-		case status.StaleVersionDetected:
-			status.State = "stale_runtime"
-		case rec.Phase == "starting":
-			status.State = "starting"
-		default:
-			status.State = "ready"
-		}
-	}
-	return status, nil
-}
-
-func detectOwnerRuntime(status *OwnerRuntimeStatus, root string, rec supervisor.OwnerRecord) {
-	if !filepath.IsAbs(rec.ResourcesDir) {
-		return
-	}
-	resolved, err := filepath.EvalSymlinks(rec.ResourcesDir)
-	if err != nil {
-		return
-	}
-	if filepath.Dir(resolved) != root {
-		status.DeveloperCheckout = true
-		return
-	}
-	info, err := os.Stat(resolved)
-	if err != nil || !info.IsDir() {
-		return
-	}
-	hash, ok := RuntimeHashFromDir(resolved)
-	if ok && (rec.ResourcesHash == "" || rec.ResourcesHash == hash ||
-		(len(rec.ResourcesHash) == 64 && strings.HasPrefix(rec.ResourcesHash, hash))) {
-		status.RunningRuntimeDir, status.RunningRuntimeHash = resolved, hash
-	}
-}
-
-func RestartStaleRuntimeOwner(ctx context.Context, prepared FirstRuntime, expectedFingerprint string, assets fs.FS, opts ...firstRuntimeOption) (handle *FirstRuntimeHandle, err error) {
-	options := resolveFirstRuntimeOptions(opts)
-	err = restartStaleRuntimeOwner(ctx, prepared, expectedFingerprint, assets, options, func(prepared FirstRuntime, config firstRuntimeConfig, canonicalStore string) error {
-		var startErr error
-		handle, startErr = startFirstRuntimeHandleLocked(ctx, prepared, config, options, canonicalStore)
-		return startErr
-	})
-	return handle, err
-}
-
-func RestartStaleRuntimeOwnerDetached(ctx context.Context, prepared FirstRuntime, expectedFingerprint string, assets fs.FS) error {
-	return restartStaleRuntimeOwner(ctx, prepared, expectedFingerprint, assets, defaultFirstRuntimeOptions(), func(prepared FirstRuntime, config firstRuntimeConfig, _ string) error {
-		return startFirstRuntimeDetachedLocked(ctx, prepared, config)
-	})
-}
-
-func restartStaleRuntimeOwner(ctx context.Context, prepared FirstRuntime, fingerprint string, assets fs.FS, options firstRuntimeOptions, start func(FirstRuntime, firstRuntimeConfig, string) error) error {
-	if strings.TrimSpace(fingerprint) == "" {
-		return errors.New("restart requires an owner fingerprint")
-	}
-	if _, err := validateFirstRuntimeLaunch(prepared); err != nil {
-		return err
-	}
-	if prepared.ActivationFile != "" {
-		return errors.New("runtime restart cannot perform activation")
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	canonicalStore := canonicalRuntimePath(prepared.StoreRoot)
-	storeMu := firstRuntimeHandles.storeMutex(canonicalStore)
-	storeMu.Lock()
-	defer storeMu.Unlock()
-	lock, err := supervisor.AcquireUpgradeLock(prepared.StoreRoot)
-	if err != nil {
-		return err
-	}
-	defer lock.Release()
-
-	installationRoot := filepath.Dir(filepath.Clean(prepared.Resources))
-	if err := validateManagedResourcePath(installationRoot); err != nil {
-		return err
-	}
-	bundledHash, managed := RuntimeHashFromDir(prepared.Resources)
-	if assets != nil {
-		bundledHash, err = BundledRuntimeHash(assets)
-		if err != nil {
-			return err
-		}
-	} else if !managed {
-		return errors.New("restart requires a prepared managed runtime generation")
-	}
-	target := filepath.Join(installationRoot, "runtime-"+bundledHash)
-	if err := validateManagedResourcePath(target); err != nil {
-		return err
-	}
-	status, err := inspectOwnerRuntimeStatus(ctx, prepared.ConfigPath, installationRoot, bundledHash)
-	if err != nil {
-		return err
-	}
-	if status.OwnerFingerprint != fingerprint {
-		return supervisor.ErrOwnerFingerprintMismatch
-	}
-	if !status.StaleVersionDetected || status.DeveloperCheckout || status.OwnerPhase == "starting" {
-		return errors.New("restart requires a stale managed runtime owner that has finished starting")
-	}
-	if assets == nil {
-		marker, err := os.Lstat(filepath.Join(prepared.Resources, ".memlane-runtime.json"))
-		if err != nil || !marker.Mode().IsRegular() {
-			return errors.New("prepared runtime marker is missing or invalid")
-		}
-	} else if filepath.Clean(prepared.Resources) != target || !verifyPreparedRuntimeResources(target, assets) {
-		prepared.Resources, err = PrepareRuntimeResources(ctx, installationRoot, assets)
-		if err != nil {
-			return err
-		}
-	} else {
-		prepared.Resources = target
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	h := firstRuntimeHandles.get(canonicalStore)
-	opts := supervisor.StopOwnerOptions{
-		StoreRoot: prepared.StoreRoot, ConfigPath: prepared.ConfigPath,
-		Grace: options.stopGrace, KillWait: options.killWait, ExpectedFingerprint: fingerprint,
-	}
-	if err := supervisor.StopVerifiedOwnerBound(ctx, opts, status.OwnerPID, status.OwnerStarted); err != nil {
-		return err
-	}
-	if h != nil && h.Owned() {
-		if err := h.Shutdown(ctx); err != nil {
-			return err
-		}
-	} else if h != nil {
-		firstRuntimeHandles.unregister(h)
-	}
-	if _, err := RefreshManagedGraphAssets(prepared.ConfigPath, installationRoot, prepared.Resources); err != nil {
-		return err
-	}
-	config, err := validateFirstRuntimeLaunch(prepared)
-	if err != nil {
-		return err
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := start(prepared, config, canonicalStore); err != nil {
-		return err
-	}
-	post, err := inspectOwnerRuntimeStatus(ctx, prepared.ConfigPath, installationRoot, bundledHash)
-	if err != nil {
-		return fmt.Errorf("verify restarted runtime generation: %w", err)
-	}
-	if err := verifyRestartedRuntimeGeneration(post, bundledHash); err != nil {
-		return err
-	}
-	receipt := RuntimeUpgradeReceipt{
-		Schema: 1, StoreID: config.First.StoreID, FromRuntimeHash: status.RunningRuntimeHash,
-		ToRuntimeHash: bundledHash, OwnerFingerprint: post.OwnerFingerprint,
-		CompletedAt:   time.Now().UTC().Format(time.RFC3339Nano),
-		ZeroDownloads: true,
-	}
-	return writeFirstRuntimeJSON(runtimeUpgradeReceiptPath(installationRoot, prepared.ConfigPath), receipt)
-}
-
-func verifyRestartedRuntimeGeneration(post OwnerRuntimeStatus, bundledHash string) error {
-	if !post.OwnerLocked || !post.HasReceipt || post.State != "ready" || post.StaleVersionDetected ||
-		post.GraphAssetsStale || post.DeveloperCheckout || post.RunningRuntimeHash != bundledHash {
-		return fmt.Errorf("restarted runtime generation mismatch: state=%s running=%q want=%q", post.State, post.RunningRuntimeHash, bundledHash)
-	}
-	return nil
 }
 
 // StartFirstRuntimeDetached leaves the launcher running if readiness outlasts ctx.
@@ -1357,14 +689,11 @@ func StartFirstRuntimeDetached(ctx context.Context, prepared FirstRuntime) error
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	storeMu := firstRuntimeHandles.storeMutex(canonicalRuntimePath(prepared.StoreRoot))
-	storeMu.Lock()
-	defer storeMu.Unlock()
-	upgradeLock, err := supervisor.AcquireUpgradeLock(prepared.StoreRoot)
+	_, unlock, err := lockFirstRuntimeStore(prepared.StoreRoot)
 	if err != nil {
 		return err
 	}
-	defer upgradeLock.Release()
+	defer unlock()
 	return startFirstRuntimeDetachedLocked(ctx, prepared, config)
 }
 
@@ -1382,7 +711,7 @@ func startFirstRuntimeDetachedLocked(ctx context.Context, prepared FirstRuntime,
 			return err
 		}
 	}
-	logPath := filepath.Join(filepath.Dir(prepared.ConfigPath), "runtime-logs", "launcher.log")
+	logPath := launcherLogPath(prepared.ConfigPath)
 	if err := validateManagedResourcePath(filepath.Dir(logPath)); err != nil {
 		return err
 	}
@@ -1390,14 +719,12 @@ func startFirstRuntimeDetachedLocked(ctx context.Context, prepared FirstRuntime,
 	if err != nil {
 		return err
 	}
+	defer logFile.Close()
 	if err := supervisor.TrimServiceLog(logPath, supervisor.DefaultLogLimitBytes); err != nil {
-		logFile.Close()
 		return err
 	}
-
 	command, args, err := firstRuntimeLaunchCommand(prepared)
 	if err != nil {
-		logFile.Close()
 		return err
 	}
 	cmd := exec.Command(command, args...)
@@ -1434,12 +761,8 @@ func waitFirstRuntimeDetached(ctx context.Context, storeRoot, configPath string,
 				return errors.New("competing runtime owner exited before readiness")
 			case insp.ReceiptErr != nil:
 				return insp.ReceiptErr
-			case insp.HasReceipt:
-				switch insp.Record.Phase {
-				case "", "starting", "first_install_setup", "ready":
-				default:
-					return fmt.Errorf("competing runtime owner entered unexpected phase %q before readiness", insp.Record.Phase)
-				}
+			case insp.HasReceipt && !awaitingOwner(insp.Record.Phase):
+				return fmt.Errorf("competing runtime owner entered unexpected phase %q before readiness", insp.Record.Phase)
 			}
 		}
 		ready, readyErr := FirstRuntimeReady(ctx, configPath)
@@ -1461,12 +784,9 @@ func waitFirstRuntimeDetached(ctx context.Context, storeRoot, configPath string,
 				return nil
 			}
 			insp, inspErr := supervisor.InspectOwnerReadOnly(storeRoot)
-			if inspErr == nil && insp.Locked && (!insp.HasReceipt || insp.ReceiptErr == nil) {
-				switch insp.Record.Phase {
-				case "", "starting", "first_install_setup", "ready":
-					exited = nil
-					continue
-				}
+			if inspErr == nil && insp.Locked && (!insp.HasReceipt || insp.ReceiptErr == nil) && awaitingOwner(insp.Record.Phase) {
+				exited = nil
+				continue
 			}
 			if err != nil {
 				return fmt.Errorf("detached runtime launcher exited before readiness: %w", err)

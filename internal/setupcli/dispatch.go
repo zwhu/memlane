@@ -1,10 +1,10 @@
 package setupcli
 
 import (
+	"cmp"
 	"context"
 	"io"
 	"io/fs"
-	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -25,46 +25,54 @@ func DispatchIO(ctx context.Context, args []string, runtimeAssets fs.FS, version
 type commandSpec struct {
 	switches []string
 	values   []string
+	run      func(*session)
 }
 
 var specs = map[string]commandSpec{
-	"doctor": {[]string{"include-logs"}, []string{"agent", "operation-id"}},
-
-	"start":      {nil, nil},
-	"generation": {[]string{"apply"}, []string{"bridge", "saved-profile"}},
-	"connect":    {[]string{"dry-run", "apply"}, []string{"agent", "phase", "instance-id", "profile", "reviewed-sha"}},
-	"repair":     {[]string{"dry-run", "apply"}, []string{"owner-fingerprint", "operation-id", "instance-id", "profile", "reviewed-sha"}},
-	"verify":     {[]string{"expect-runtime-current"}, []string{"stage", "agent"}},
-	"stop":       {[]string{"dry-run", "apply"}, []string{"owner-fingerprint"}},
-
-	"version": {},
-	"help":    {},
+	"doctor":     {[]string{"include-logs"}, []string{"agent", "operation-id"}, (*session).doctor},
+	"start":      {run: (*session).startLocal},
+	"generation": {[]string{"apply"}, []string{"bridge", "saved-profile"}, (*session).configureGeneration},
+	"connect":    {[]string{"dry-run", "apply"}, []string{"agent", "phase", "instance-id", "profile", "reviewed-sha"}, (*session).connect},
+	"repair":     {[]string{"dry-run", "apply"}, []string{"owner-fingerprint", "operation-id", "instance-id", "profile", "reviewed-sha"}, (*session).repair},
+	"verify":     {[]string{"expect-runtime-current"}, []string{"stage", "agent"}, (*session).verify},
+	"stop":       {[]string{"dry-run", "apply"}, []string{"owner-fingerprint"}, (*session).stop},
+	"version":    {},
+	"help":       {},
 }
 
-type manifest = cli.CommandManifest
+type repairSpec struct {
+	target        string
+	applyRequires string
+	run           func(*session)
+}
 
-func commandManifest() *manifest {
-	m := &manifest{
-		SchemaVersion: 1,
-		Commands:      map[string][]string{},
-		RepairTargets: slices.Clone(repairTargets),
-		ExitCodes:     cli.StatusMap(),
-	}
+var repairs = []repairSpec{
+	{"stale-daemon", "owner-fingerprint", (*session).repairStaleDaemon},
+	{"pending-ops", "operation-id", (*session).repairPending},
+	{"trae-hooks", "reviewed-sha", (*session).repairHooks},
+	{"stale-owner", "", (*session).repairStaleOwner},
+	{"upgrade", "reviewed-sha", (*session).repairUpgrade},
+}
+
+var commandAliases = map[string]string{"--help": "help", "-h": "help", "--version": "version"}
+
+func commandManifest() *cli.CommandManifest {
+	m := &cli.CommandManifest{SchemaVersion: 1, Commands: map[string][]string{"--cli": {}}, ExitCodes: cli.StatusMap()}
 	for name := range specs {
 		spec := flagsFor(name)
-		m.Commands[name] = []string{}
 		for _, flag := range append(spec.switches, spec.values...) {
 			m.Commands[name] = append(m.Commands[name], "--"+flag)
 		}
 	}
-	m.Commands["--cli"] = []string{}
-	m.Commands["--help"] = m.Commands["help"]
-	m.Commands["-h"] = m.Commands["help"]
-	m.Commands["--version"] = m.Commands["version"]
+	for _, repair := range repairs {
+		m.RepairTargets = append(m.RepairTargets, repair.target)
+	}
+	for alias, command := range commandAliases {
+		m.Commands[alias] = m.Commands[command]
+	}
 	return m
 }
 
-var repairTargets = []string{"stale-daemon", "pending-ops", "trae-hooks", "stale-owner", "upgrade"}
 var componentIDs = setup.ComponentIDs()
 
 func flagsFor(command string) commandSpec {
@@ -78,12 +86,16 @@ func flagsFor(command string) commandSpec {
 
 type options struct {
 	values map[string]string
-
-	target string
+	repair *repairSpec
 }
 
 func (o options) get(name string) string { return o.values[name] }
 func (o options) has(name string) bool   { return o.values[name] != "" }
+
+func (o options) applying() bool { return o.has("apply") }
+
+func (o options) wantsAgent(kind string) bool { return !o.has("agent") || o.get("agent") == kind }
+func (o options) hasExplicitPaths() bool      { return o.has("config") || o.has("component-root") }
 
 func parse(command string, args []string) (options, bool) {
 	o := options{values: map[string]string{}}
@@ -91,10 +103,14 @@ func parse(command string, args []string) (options, bool) {
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if !strings.HasPrefix(arg, "--") {
-			if command != "repair" || o.target != "" || !slices.Contains(repairTargets, arg) {
+			if command != "repair" || o.repair != nil {
 				return o, false
 			}
-			o.target = arg
+			index := slices.IndexFunc(repairs, func(spec repairSpec) bool { return spec.target == arg })
+			if index < 0 {
+				return o, false
+			}
+			o.repair = &repairs[index]
 			continue
 		}
 		name, value, inline := strings.Cut(arg[2:], "=")
@@ -112,10 +128,7 @@ func parse(command string, args []string) (options, bool) {
 				}
 				value = args[i]
 			}
-			if value == "" {
-				return o, false
-			}
-			if old := o.get(name); old != "" && old != value {
+			if old := o.get(name); value == "" || old != "" && old != value {
 				return o, false
 			}
 			o.values[name] = value
@@ -132,39 +145,29 @@ func (o *options) valid(command string) bool {
 			return false
 		}
 	}
-	if o.has("agent") && !isAgent(o.get("agent")) ||
-		o.has("apply") && o.has("dry-run") {
+	if o.has("agent") && !isAgent(o.get("agent")) || o.applying() && o.has("dry-run") {
 		return false
 	}
-	if o.has("instance-id") && safeInstanceID(o.get("instance-id")) == "" ||
-		o.has("operation-id") && safeOperationID(o.get("operation-id")) == "" {
+	if o.has("instance-id") && cli.SafeInstanceID(o.get("instance-id")) == "" ||
+		o.has("operation-id") && cli.SafeOperationID(o.get("operation-id")) == "" {
 		return false
 	}
 	// Digests supplied by users are compared to fresh values. A stale value
 	// is a preflight conflict even if a former version used a different format.
 	switch command {
 	case "generation":
-		return !(o.has("bridge") && o.has("saved-profile")) && o.has("apply") == (o.has("bridge") || o.has("saved-profile"))
+		return !(o.has("bridge") && o.has("saved-profile")) && o.applying() == (o.has("bridge") || o.has("saved-profile"))
 	case "connect":
 		phase := o.get("phase")
 		return o.has("agent") && oneOf(phase, "", "prepare", "activate", "review") &&
-			(!o.has("apply") || oneOf(phase, "prepare", "review") || o.has("reviewed-sha"))
+			(!o.applying() || oneOf(phase, "prepare", "review") || o.has("reviewed-sha"))
 	case "repair":
-		if o.target == "" || o.has("operation-id") && !controlplane.ValidOperationID(o.get("operation-id")) {
-			return false
-		}
-		switch o.target {
-		case "stale-daemon":
-			return !o.has("apply") || o.has("owner-fingerprint")
-		case "pending-ops":
-			return !o.has("apply") || o.has("operation-id")
-		case "trae-hooks", "upgrade":
-			return !o.has("apply") || o.has("reviewed-sha")
-		}
+		return o.repair != nil && (!o.has("operation-id") || controlplane.ValidOperationID(o.get("operation-id"))) &&
+			(!o.applying() || o.repair.applyRequires == "" || o.has(o.repair.applyRequires))
 	case "verify":
 		return oneOf(o.get("stage"), "", "components", "setup", "connection")
 	case "stop":
-		return !o.has("apply") || o.has("owner-fingerprint")
+		return !o.applying() || o.has("owner-fingerprint")
 	}
 	return true
 }
@@ -173,7 +176,7 @@ func oneOf(s string, options ...string) bool { return slices.Contains(options, s
 func isAgent(s string) bool                  { return slices.Contains(bootstrap.AllowedAgentKinds(), s) }
 
 func commandMode(command string, o options) string {
-	if o.has("apply") || command == "start" {
+	if o.applying() || command == "start" {
 		return "apply"
 	}
 	switch command {
@@ -196,12 +199,7 @@ func (r Runner) DispatchIO(ctx context.Context, args []string, runtimeAssets fs.
 	if len(args) > 0 {
 		command = args[0]
 		args = args[1:]
-		switch command {
-		case "--help", "-h":
-			command = "help"
-		case "--version":
-			command = "version"
-		}
+		command = cmp.Or(commandAliases[command], command)
 	}
 	if _, known := specs[command]; !known {
 		if !explicit {
@@ -215,17 +213,17 @@ func (r Runner) DispatchIO(ctx context.Context, args []string, runtimeAssets fs.
 	o, valid := parse(command, args)
 	e := newEnvelope(command, commandMode(command, o))
 	e.App = appSummary{Version: DefaultVersion, Platform: runtime.GOOS + "/" + runtime.GOARCH}
-	forbidden := secretInput(args, r.Environ)
-	if forbidden {
-		e.block(ExitFatal, "secret_input_forbidden")
-	} else if !valid || command == "cli" {
-		e.block(ExitInvalidArguments, "invalid_arguments")
-	} else {
+	switch {
+	case secretInput(args, r.Environ):
+		e.Block(ExitFatal, "secret_input_forbidden")
+	case !valid || command == "cli":
+		e.Block(ExitInvalidArguments, "invalid_arguments")
+	default:
 		e.App = r.app(version, runtimeAssets)
 		s := session{Runner: r, ctx: ctx, runtimeAssets: runtimeAssets, options: o, envelope: &e}
 		s.run()
 	}
-	e.finalize()
+	e.Finalize()
 	if err := cli.EncodeJSON(stdout, e); err != nil {
 		return true, ExitFatal
 	}
@@ -242,13 +240,10 @@ func (r Runner) app(version string, assets fs.FS) appSummary {
 				version = bundleVersion
 			}
 		}
-		if version == "" {
-			version = DefaultVersion
-		}
 	}
 	hash, _ := bootstrap.BundledRuntimeHash(assets)
 	return appSummary{
-		Version:            SanitizeString(version, ""),
+		Version:            SanitizeString(cmp.Or(version, DefaultVersion), ""),
 		Executable:         SanitizeString(r.Executable, r.HomeDir),
 		BundledRuntimeHash: hash,
 		Platform:           runtime.GOOS + "/" + runtime.GOARCH,
@@ -256,32 +251,12 @@ func (r Runner) app(version string, assets fs.FS) appSummary {
 }
 
 func (s *session) run() {
-	if oneOf(s.Command, "help", "version") {
+	run := specs[s.Command].run
+	if run == nil {
 		s.Capabilities = commandManifest()
 		return
 	}
-	if !s.loadPaths() {
-		return
+	if s.loadPaths() {
+		run(s)
 	}
-	switch s.Command {
-	case "doctor":
-		s.doctor()
-	case "start":
-		s.startLocal()
-	case "generation":
-		s.configureGeneration()
-	case "connect":
-		s.connect()
-	case "repair":
-		s.repair()
-	case "verify":
-		s.verify()
-	case "stop":
-		s.stop()
-	}
-}
-
-func executable() string {
-	path, _ := os.Executable()
-	return path
 }

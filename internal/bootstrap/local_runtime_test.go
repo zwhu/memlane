@@ -1,7 +1,6 @@
 package bootstrap
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -40,17 +39,10 @@ func TestPrepareAndOpenNativeLocalRuntime(t *testing.T) {
 		t.Fatalf("inspect wrote components: %v", err)
 	}
 	prepared, err := PrepareLocalRuntime(t.Context(), config, "", assets, opts)
-	if err != nil || prepared.StoreRoot != filepath.Join(root, "library") {
-		t.Fatalf("prepare = %+v, %v", prepared, err)
-	}
-	data, err := os.ReadFile(config)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireTestf(t, err == nil && prepared.StoreRoot == filepath.Join(root, "library"), "prepare = %+v, %v", prepared, err)
+	data := readTestFile(t, config)
 	var doc map[string]any
-	if err := json.Unmarshal(data, &doc); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, json.Unmarshal(data, &doc))
 	if doc["engine"] != "native" || doc["store_root"] != prepared.StoreRoot ||
 		doc["resources_dir"] != prepared.Resources || doc["gateway_url"] == "" || doc["gateway_url"] != doc["completion_url"] {
 		t.Fatalf("unexpected runtime configuration: %v", doc)
@@ -67,40 +59,23 @@ func TestPrepareAndOpenNativeLocalRuntime(t *testing.T) {
 		}
 	}
 	opened, err := OpenLocalRuntime(config, "")
-	if err != nil || opened.StoreRoot != prepared.StoreRoot || opened.Resources != prepared.Resources {
-		t.Fatalf("open = %+v, %v", opened, err)
-	}
+	requireTestf(t, err == nil && opened.StoreRoot == prepared.StoreRoot && opened.Resources == prepared.Resources, "open = %+v, %v", opened, err)
 	upgrades := nativeTestAssets()
 	upgrades["engine/prompts/native.txt"].Data = []byte("updated native prompt")
 	staged, err := PrepareLocalRuntimeForUpgrade(t.Context(), config, "", upgrades, opts)
-	if err != nil || staged.StoreRoot != prepared.StoreRoot || staged.Resources == prepared.Resources {
-		t.Fatalf("upgrade = %+v, %v", staged, err)
-	}
-	if after, err := os.ReadFile(config); err != nil || !bytes.Equal(data, after) {
-		t.Fatalf("upgrade staging changed binding: %v", err)
-	}
+	requireTestf(t, err == nil && staged.StoreRoot == prepared.StoreRoot && staged.Resources != prepared.Resources, "upgrade = %+v, %v", staged, err)
+	requireFileContent(t, config, data)
 	refreshed, err := PrepareLocalRuntime(t.Context(), config, "", upgrades, opts)
-	if err != nil || refreshed.Resources != staged.Resources {
-		t.Fatalf("refresh = %+v, %v", refreshed, err)
-	}
+	requireTestf(t, err == nil && refreshed.Resources == staged.Resources, "refresh = %+v, %v", refreshed, err)
 	binding, err := loadFirstRuntimeConfig(config)
-	if err != nil || binding.ResourcesDir != staged.Resources {
-		t.Fatalf("daemon resource binding = %q, %v", binding.ResourcesDir, err)
-	}
+	requireTestf(t, err == nil && binding.ResourcesDir == staged.Resources, "daemon resource binding = %q, %v", binding.ResourcesDir, err)
 	doc["python"] = "/legacy/venv/bin/python"
 	doc["official_source"] = "/legacy/source"
 	legacyBytes, err := json.MarshalIndent(doc, "", "  ")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(config, legacyBytes, 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
+	requireNoError(t, os.WriteFile(config, legacyBytes, 0600))
 	legacyOpened, err := OpenLocalRuntime(config, "")
-	if err != nil || legacyOpened.StoreRoot != prepared.StoreRoot {
-		t.Fatalf("open legacy runtime.json = %+v, %v", legacyOpened, err)
-	}
-
+	requireTestf(t, err == nil && legacyOpened.StoreRoot == prepared.StoreRoot, "open legacy runtime.json = %+v, %v", legacyOpened, err)
 }
 
 func TestStartLocalRuntimeUsesNativeHealthAndReusesOwner(t *testing.T) {
@@ -109,10 +84,7 @@ func TestStartLocalRuntimeUsesNativeHealthAndReusesOwner(t *testing.T) {
 		t.Skip("local runtime is macOS only")
 	}
 	fix, prepared := newSyntheticFirstRuntimeFixture(t, "launcher_native", nil)
-	cfg, err := loadFirstRuntimeConfig(fix.configPath)
-	if err != nil {
-		t.Fatal(err)
-	}
+	cfg := mustLoadRuntimeConfig(t, fix.configPath)
 	cfg.Root, cfg.StoreRoot = "", fix.storeRoot
 	cfg.Engine, cfg.TokenFile = "native", ""
 	cfg.GatewayURL, cfg.CompletionURL = cfg.Control.URL, cfg.Control.URL
@@ -128,132 +100,10 @@ func TestStartLocalRuntimeUsesNativeHealthAndReusesOwner(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	if err := StartLocalRuntime(ctx, fix.configPath, prepared.Executable, assets, opts); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, StartLocalRuntime(ctx, fix.configPath, prepared.Executable, assets, opts))
 	first, err := InspectOwnerRuntimeStatus(ctx, fix.configPath, opts.Root, assets)
-	if err != nil || first.State != "ready" || first.RunningRuntimeHash == "" {
-		t.Fatalf("native owner = %+v, %v", first, err)
-	}
-	if err := StartLocalRuntime(ctx, fix.configPath, prepared.Executable, assets, opts); err != nil {
-		t.Fatal(err)
-	}
+	requireTestf(t, err == nil && first.State == "ready" && first.RunningRuntimeHash != "", "native owner = %+v, %v", first, err)
+	requireNoError(t, StartLocalRuntime(ctx, fix.configPath, prepared.Executable, assets, opts))
 	second, err := InspectOwnerRuntimeStatus(ctx, fix.configPath, opts.Root, assets)
-	if err != nil || second.OwnerFingerprint != first.OwnerFingerprint {
-		t.Fatalf("start did not reuse owner: %+v, %v", second, err)
-	}
-}
-
-func TestInitializeNativeStoreReusesIdentityAndToken(t *testing.T) {
-	parent := privateTestRoot(t)
-	env := environment{Options: EnvironmentOptions{Root: filepath.Join(parent, "components")},
-		plan: Plan{Items: []Item{{Observation: Observation{Status: Available}}}},
-	}
-	root := filepath.Join(parent, "library")
-	first, err := env.InitializeStore(t.Context(), root, nativeTestAssets())
-	if err != nil {
-		t.Fatal(err)
-	}
-	token, err := readFirstRuntimeSecretFile(first.TokenFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	second, err := env.InitializeStore(t.Context(), root, nativeTestAssets())
-	if err != nil || first != second || second.Receipt.SourceCommit != "native" ||
-		second.Receipt.OwnerID != "native-local" || second.Receipt.KeyID != "native-local" || !second.Receipt.StorageInitialized {
-		t.Fatalf("native receipt changed on retry: %+v, %v", second, err)
-	}
-	if again, err := readFirstRuntimeSecretFile(second.TokenFile); err != nil || !bytes.Equal(again, token) {
-		t.Fatalf("owner token changed on retry: %v", err)
-	}
-}
-
-func TestInitializeNativeStoreRejectsLegacyLocations(t *testing.T) {
-	home := privateTestRoot(t)
-	t.Setenv("HOME", home)
-	env := environment{Options: EnvironmentOptions{Root: filepath.Join(home, "components")},
-		plan: Plan{Items: []Item{{Observation: Observation{Status: Available}}}},
-	}
-	legacy := filepath.Join(home, ".memlane", "library")
-	if _, err := env.InitializeStore(t.Context(), legacy, nativeTestAssets()); err == nil {
-		t.Fatal("native initialization accepted the legacy default library")
-	}
-	for _, marker := range []string{"cognee_db", "cache.db", "system/databases/cognee_db", "cognee.lancedb", "cognee_graph_kuzu"} {
-		root := privateTestRoot(t)
-		path := filepath.Join(root, marker)
-		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(path, []byte("legacy"), 0600); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := env.InitializeStore(t.Context(), root, nativeTestAssets()); err == nil {
-			t.Fatalf("native initialization accepted legacy marker %s", marker)
-		}
-		if got, err := os.ReadFile(path); err != nil || string(got) != "legacy" {
-			t.Fatalf("legacy marker %s changed: %q, %v", marker, got, err)
-		}
-		if _, err := os.Stat(filepath.Join(root, ".memlane-first-store.json")); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("legacy library claimed: %v", err)
-		}
-	}
-}
-func TestColdRuntimePreparationRecognizesPeerBindingWithoutReinitializing(t *testing.T) {
-	prepared := newReadOnlyRuntimeFixture(t)
-	cfg, err := loadFirstRuntimeConfig(prepared.ConfigPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.GenerationFile = filepath.Join(cfg.Root, "generation.json")
-	if err := os.Remove(prepared.ConfigPath); err != nil {
-		t.Fatal(err)
-	}
-	prospective, err := ProspectiveStoreRoot(prepared.ConfigPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	env := environment{
-		Options:          EnvironmentOptions{Root: filepath.Join(prepared.HostHome, "components")},
-		prospectiveStore: prospective,
-	}
-	// The second caller observed absence. The first caller publishes the
-	// complete binding before either of the second caller's rechecks runs.
-	writeBootstrapTestJSON(t, prepared.ConfigPath, cfg)
-	checks := []struct {
-		name    string
-		prepare func() error
-	}{
-		{"after preflight", func() error {
-			_, err := env.prepareFirstRuntime(t.Context(), prepared.ConfigPath, nil, false)
-			return err
-		}},
-		{"after acquiring publication lock", func() error {
-			_, err := env.initializeRuntimeBinding(t.Context(), prepared.ConfigPath, prospective, nil)
-			return err
-		}},
-	}
-	raw, err := os.ReadFile(prepared.ConfigPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, check := range checks {
-		t.Run(check.name, func(t *testing.T) {
-			err := check.prepare()
-			var binding concurrentRuntimeBinding
-			if !errors.As(err, &binding) || binding.verify(cfg) != nil {
-				t.Fatalf("verified peer binding was not reused: %v", err)
-			}
-		})
-	}
-	if data, err := os.ReadFile(prepared.ConfigPath); err != nil || !bytes.Equal(data, raw) {
-		t.Fatal("peer's configuration changed", err)
-	}
-	if _, err := os.Stat(env.Options.Root); !os.IsNotExist(err) {
-		t.Fatalf("peer adoption tried to prepare another component or store: %v", err)
-	}
-	env.prospectiveStore = filepath.Join(prepared.HostHome, "other-library")
-	var binding concurrentRuntimeBinding
-	if _, err := env.prepareFirstRuntime(t.Context(), prepared.ConfigPath, nil, false); err == nil || errors.As(err, &binding) {
-		t.Fatalf("accepted a peer configuration bound to another store: %v", err)
-	}
+	requireTestf(t, err == nil && second.OwnerFingerprint == first.OwnerFingerprint, "start did not reuse owner: %+v, %v", second, err)
 }

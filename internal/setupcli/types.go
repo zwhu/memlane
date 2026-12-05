@@ -16,7 +16,6 @@ const (
 	ExitInvalidArguments = cli.ExitInvalidArguments
 
 	diskMinimum = 2 << 30
-	retryMillis = cli.DefaultRetryMillis
 )
 
 var statuses = cli.StatusMap()
@@ -28,26 +27,13 @@ const unconfiguredProcessingHintFormat = "本机已检测到可用于后台记�
 const processingHint = "本机尚未检测到可用于后台记忆提炼的 CLI（如 codex、traex、pi、agy），也未配置直连模型 API。对话自动采集仍可先接入，但把对话自动整理成记忆需要安装提炼 CLI 或在桌面端设置中配置直连模型 API。"
 
 type envelope struct {
-	SchemaVersion int                `json:"schema_version"`
-	Command       string             `json:"command"`
-	Mode          string             `json:"mode"`
-	OK            bool               `json:"ok"`
-	Status        string             `json:"status"`
-	ExitCode      int                `json:"exit_code"`
-	OperationID   string             `json:"operation_id"`
-	RetryAfterMS  int                `json:"retry_after_ms"`
-	App           appSummary         `json:"app"`
-	Environment   environmentSummary `json:"environment"`
-	Components    componentSummary   `json:"components"`
-	Daemon        daemonSummary      `json:"daemon"`
-	Connections   connectionSummary  `json:"connections"`
-	Generation    generationSummary  `json:"generation"`
-	Blockers      []blocker          `json:"blockers"`
-	NextActions   []nextAction       `json:"next_actions"`
-	HumanSteps    []string           `json:"human_steps"`
-	Artifacts     artifacts          `json:"artifacts"`
-	Capabilities  *manifest          `json:"capabilities"`
-	AgentGuidance string             `json:"agent_guidance"`
+	cli.Envelope
+	Environment environmentSummary `json:"environment"`
+	Components  componentSummary   `json:"components"`
+	Daemon      daemonSummary      `json:"daemon"`
+	Connections connectionSummary  `json:"connections"`
+	Generation  generationSummary  `json:"generation"`
+	Artifacts   artifacts          `json:"artifacts"`
 }
 
 type appSummary = cli.AppSummary
@@ -145,7 +131,6 @@ type generationReference struct {
 	Revision int64  `json:"revision"`
 }
 
-type blocker = cli.Blocker
 type nextAction = cli.NextAction
 
 type artifacts struct {
@@ -179,44 +164,28 @@ type hookRepairSummary struct {
 }
 
 func newEnvelope(command, mode string) envelope {
-	common := cli.NewEnvelope(command, mode, agentGuidance)
 	return envelope{
-		SchemaVersion: common.SchemaVersion,
-		Command:       common.Command,
-		Mode:          common.Mode,
-		AgentGuidance: common.AgentGuidance,
-		Environment:   environmentSummary{StoreMode: "uninitialized", DiskMinBytes: diskMinimum, SelectedAgents: []string{}},
-		Components:    componentSummary{Items: []componentItem{}},
-		Daemon:        daemonSummary{State: "unknown", Endpoints: map[string]string{}},
-		Connections:   connectionSummary{Pending: []operationSummary{}, Hosts: []hostSummary{}},
-		Generation:    generationSummary{AvailableBridges: []string{}, RecommendedProcessingCLIs: []bootstrap.RecommendedProcessingCLI{}},
-		Blockers:      common.Blockers,
-		NextActions:   common.NextActions,
-		HumanSteps:    common.HumanSteps,
+		Envelope:    cli.NewEnvelope(command, mode, agentGuidance),
+		Environment: environmentSummary{StoreMode: "uninitialized", DiskMinBytes: diskMinimum, SelectedAgents: []string{}},
+		Components:  componentSummary{Items: []componentItem{}},
+		Daemon:      daemonSummary{State: "unknown", Endpoints: map[string]string{}},
+		Connections: connectionSummary{Pending: []operationSummary{}, Hosts: []hostSummary{}},
+		Generation:  generationSummary{AvailableBridges: []string{}, RecommendedProcessingCLIs: []bootstrap.RecommendedProcessingCLI{}},
 	}
 }
 
-func (e *envelope) block(code int, reason string) {
-	common := cli.Envelope{Blockers: e.Blockers, ExitCode: e.ExitCode}
-	common.Block(code, reason)
-	e.Blockers, e.ExitCode = common.Blockers, common.ExitCode
-}
-
-func (e *envelope) busy(reason string) {
-	common := cli.Envelope{Blockers: e.Blockers, ExitCode: e.ExitCode}
-	common.Busy(reason)
-	e.Blockers, e.ExitCode, e.RetryAfterMS = common.Blockers, common.ExitCode, common.RetryAfterMS
+func (e *envelope) reject(blocked bool, code int, reason string) bool {
+	if blocked {
+		e.Block(code, reason)
+	}
+	return blocked
 }
 
 func (e *envelope) operation(id string) {
-	common := cli.Envelope{}
-	common.SetOperation(id)
-	e.OperationID = common.OperationID
+	e.SetOperation(id)
 	e.Artifacts.OperationID = id
 }
 
-func (e *envelope) finalize() {
-	common := cli.Envelope{ExitCode: e.ExitCode}
-	common.Finalize()
-	e.OK, e.Status = common.OK, common.Status
+func (s *session) matchReviewedSHA(expected string) bool {
+	return !s.reject(s.get("reviewed-sha") != expected, ExitPreflightBlocked, "reviewed_sha_mismatch")
 }

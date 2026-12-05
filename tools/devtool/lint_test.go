@@ -1,15 +1,9 @@
 package main
 
 import (
-	"path/filepath"
-	"slices"
+	"cmp"
 	"testing"
 )
-
-func writeDevtoolFixture(t *testing.T, root, rel, source string) {
-	t.Helper()
-	putTest(t, filepath.Join(root, rel), source)
-}
 
 func TestLintGoRules(t *testing.T) {
 	const motion = "kit/ui/motion_tokens.go"
@@ -46,17 +40,7 @@ func TestLintGoRules(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			rel := tc.rel
-			if rel == "" {
-				rel = "app/surface.go"
-			}
-			got := checkGoSource(tc.source, rel)
-			if tc.want == "" && len(got) == 0 {
-				return
-			}
-			if len(got) != 1 || got[0].Code != tc.want {
-				t.Fatalf("got %+v, want %q", got, tc.want)
-			}
+			requireLintRule(t, checkGoSource(tc.source, cmp.Or(tc.rel, "app/surface.go")), tc.want)
 		})
 	}
 }
@@ -74,10 +58,7 @@ func TestLintDrawAndViewBlockingCalls(t *testing.T) {
 				{"c.DrawOver(func(p Painter) {", "})", "ML010"},
 				{"func (a *App) View(c Context) {", "}", "ML011"},
 			} {
-				issues := checkGoSource(rule.prefix+call+"(arg)"+rule.suffix, "app/surface.go")
-				if len(issues) != 1 || issues[0].Code != rule.code {
-					t.Fatalf("got %+v, want %s", issues, rule.code)
-				}
+				requireLintRule(t, checkGoSource(rule.prefix+call+"(arg)"+rule.suffix, "app/surface.go"), rule.code)
 			}
 		})
 	}
@@ -91,28 +72,22 @@ func TestStripGoCommentsPreservesByteOffsets(t *testing.T) {
 		"raw := `c.After(time.Millisecond)\n  os.Open(file)`\n" +
 		"c.After(time.Millisecond)\n"
 	masked := stripGoComments(source)
-	if len(masked) != len(source) {
-		t.Fatalf("length %d, want %d", len(masked), len(source))
-	}
+	require(t, len(masked) == len(source), "length %d, want %d", len(masked), len(source))
 	for i := range len(source) {
-		if (source[i] == '\n') != (masked[i] == '\n') {
-			t.Fatalf("newline moved at byte %d", i)
-		}
+		require(t, !((source[i] == '\n') != (masked[i] == '\n')), "newline moved at byte %d", i)
 	}
 	got := checkGoSource(source, "app/x.go")
-	if len(got) != 1 || got[0].Line != 8 || got[0].Code != "ML009" {
-		t.Fatalf("unexpected violations %+v", got)
-	}
+	require(t, !(len(got) != 1 || got[0].Line != 8 || got[0].Code != "ML009"), "unexpected violations %+v", got)
 }
 
 func TestLintMarkdownLinks(t *testing.T) {
 	for _, link := range []string{"docs/process/note.md", "[draft](../process/note.md)", "[draft](./process/note.md)", "[draft](process/note.md)", "[draft](../../process/note.md)"} {
-		if got := checkMarkdownDoc("Heading\n" + link); len(got) != 1 || got[0].Code != "ML018" || got[0].Line != 2 {
+		if got := lintMarkdown("", "Heading\n"+link); len(got) != 1 || got[0].Code != "ML018" || got[0].Line != 2 {
 			t.Errorf("%q: %+v", link, got)
 		}
 	}
 	for _, link := range []string{"[design](docs/design/ui.md)", "vendor/docs/process/note.md", "docs/procession/note.md"} {
-		if got := checkMarkdownDoc(link); len(got) != 0 {
+		if got := lintMarkdown("", link); len(got) != 0 {
 			t.Errorf("%q: %+v", link, got)
 		}
 	}
@@ -120,10 +95,8 @@ func TestLintMarkdownLinks(t *testing.T) {
 
 func TestLintScanRootsAndExclusions(t *testing.T) {
 	root := t.TempDir()
-	if got, err := lintRepo(root); err != nil || len(got) != 0 {
-		t.Fatalf("missing roots: %+v %v", got, err)
-	}
-	for rel, source := range map[string]string{
+	requireLintClean(t, root)
+	putFiles(t, root, map[string]string{
 		"scripts/test_unrelated.py":  "anything",
 		"kit/ui/test_motion_test.go": "c.AnimationFrame()",
 		"app/test_model_test.go":     "c.AnimationFrame()",
@@ -132,24 +105,31 @@ func TestLintScanRootsAndExclusions(t *testing.T) {
 		"docs/README.md":             "docs/process/notes.md",
 		"docs/process/notes.md":      "docs/process/notes.md",
 		"docs/archive/notes.md":      "docs/process/notes.md",
-	} {
-		writeDevtoolFixture(t, root, rel, source)
-	}
-	if got, err := lintRepo(root); err != nil || len(got) != 0 {
-		t.Fatalf("exclusions: %+v %v", got, err)
-	}
-	writeDevtoolFixture(t, root, "kit/ui/untested.go", "c.AnimationFrame()")
-	writeDevtoolFixture(t, root, "app/untested.go", "c.AnimationFrame()")
-	writeDevtoolFixture(t, root, "docs/design/guide.md", "docs/process/notes.md")
-	got, err := lintRepo(root)
-	if err != nil {
-		t.Fatal(err)
-	}
+	})
+	requireLintClean(t, root)
+	putFiles(t, root, map[string]string{
+		"kit/ui/untested.go": "c.AnimationFrame()", "app/untested.go": "c.AnimationFrame()",
+		"docs/design/guide.md": "docs/process/notes.md",
+	})
+	got := result(lintRepo(root)).must(t)
 	var paths []string
 	for _, issue := range got {
 		paths = append(paths, issue.Path+":"+issue.Code)
 	}
-	if want := []string{"app/untested.go:ML008", "docs/design/guide.md:ML018", "kit/ui/untested.go:ML008"}; !slices.Equal(paths, want) {
-		t.Fatalf("got %v, want %v", paths, want)
+	requireEqual(t, paths, []string{"app/untested.go:ML008", "docs/design/guide.md:ML018", "kit/ui/untested.go:ML008"})
+}
+
+func requireLintClean(t *testing.T, root string) {
+	t.Helper()
+	got := result(lintRepo(root)).must(t)
+	require(t, len(got) == 0, "unexpected lint issues: %+v", got)
+}
+
+func requireLintRule(t *testing.T, got []lintViolation, code string) {
+	t.Helper()
+	if code == "" {
+		require(t, len(got) == 0, "unexpected violations: %+v", got)
+		return
 	}
+	require(t, len(got) == 1 && got[0].Code == code, "got %+v, want %s", got, code)
 }
