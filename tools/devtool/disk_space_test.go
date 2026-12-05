@@ -7,10 +7,8 @@ import (
 	"iter"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
-	"time"
 )
 
 func testGuard(t *testing.T) diskGuard {
@@ -18,11 +16,10 @@ func testGuard(t *testing.T) diskGuard {
 	g := newDiskGuard(canonicalPath(t.TempDir()))
 	g.tempDir = filepath.Join(g.root, "temp")
 	mkdirTest(t, g.tempDir)
-	g.activeArgs, g.worktrees, g.mappedFiles = linesFixture(), linesFixture(), linesFixture()
+	g.activeArgs = linesFixture()
 	g.diskFree = func(string) (uint64, error) { return 150 * gib, nil }
 	g.dirSize = func(string) (uint64, error) { return 100 * gib, nil }
 	g.getenv = func(string) string { return "" }
-	g.now = func() time.Time { return time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC) }
 	g.stdout, g.stderr = io.Discard, io.Discard
 	return g
 }
@@ -49,12 +46,6 @@ func jsonTest(t *testing.T, path string, value any) {
 	putTest(t, path, string(data))
 }
 
-func payloadTest(t *testing.T, path string) {
-	t.Helper()
-	putTest(t, path, "")
-	must(t, os.Truncate(path, 8*1024*1024))
-}
-
 func existsTest(t *testing.T, path string, want bool) {
 	t.Helper()
 	_, err := os.Lstat(path)
@@ -65,94 +56,14 @@ func existsTest(t *testing.T, path string, want bool) {
 	}
 }
 
-func TestDailyOfficialDataAndModelSurvive(t *testing.T) {
-	t.Parallel()
-	g := testGuard(t)
-	original := filepath.Join(g.tempDir, "memlane-original")
-	runtime := atPath(filepath.Join(original, "initialization/client/official"))
-	data, model := runtime("cognee"), runtime("components/embedding")
-	database, weights := runtime("cognee/system/cognee_db"), runtime("components/embedding/model.onnx")
-	old := filepath.Join(g.tempDir, "memlane-unused/model.onnx")
-	for _, path := range []string{database, weights, old} {
-		payloadTest(t, path)
-	}
-	root := atPath(g.root)
-	alias, environment, config := root("official-alias"), root(".local/daily/environment.json"), root(".local/daily/runtime.json")
-	must(t, os.Symlink(data, alias))
-	jsonTest(t, environment, map[string]string{"HF_HOME": model, "DEFAULT_USER_PASSWORD": "synthetic-private"})
-	jsonTest(t, config, map[string]string{"official_data": alias, "service_environment_file": environment})
-	g.activeArgs = linesFixture("123 python official_service_dev.py --config " + config)
-	receipt := result(g.pruneHistory()).must(t)
-	require(t, slices.Contains(receipt.SkippedActive, original), "%+v", receipt)
-	checkPaths(t, []string{database, weights}, []string{old})
-}
-
-func TestCacheDependencyAndInvalidConfigFailClosed(t *testing.T) {
-	t.Parallel()
-	g := testGuard(t)
-	library := filepath.Join(g.root, ".cache/cognee-service-build/runtime/libpython.dylib")
-	putTest(t, library, "preserved")
-	config := filepath.Join(g.root, ".local/daily/runtime.json")
-	jsonTest(t, config, map[string]string{"python": library})
-	removed := result(g.trimCaches(0)).must(t)
-	require(t, len(removed) == 0, "%+v", removed)
-	putTest(t, config, "{broken-private-config")
-	_, err := g.trimCaches(0)
-	requireEqual(t, err, errRuntimeDependencies)
-	existsTest(t, library, true)
-}
-
-func TestHistoryProtectsMappedDaemonAndExplicitDependencies(t *testing.T) {
-	t.Parallel()
-	g := testGuard(t)
-	owner := filepath.Join(g.root, "build/owner/MemlaneOwner.app")
-	dependency := filepath.Join(g.root, "build/dependency/MemlaneDependency.app")
-	temporary := filepath.Join(g.tempDir, "memlane-owned/MemlaneRuntime.app")
-	old := filepath.Join(g.root, "build/old/MemlaneOld.app")
-	for _, path := range []string{owner, dependency, temporary, old} {
-		mkdirTest(t, path)
-	}
-	putTest(t, g.dependencies, dependency+"\n"+filepath.Join(temporary, "Contents/bin/helper")+"\n")
-	g.activeArgs = linesFixture("123 memlaned")
-	g.mappedFiles = linesFixture("p123", "n"+filepath.Join(owner, "Contents/Resources/bin/memlaned"))
-	result(g.pruneHistory()).must(t)
-	checkPaths(t, []string{owner, dependency, temporary}, []string{old})
-}
-
-func TestPruningProtectsWorktreeLatestEvidenceAndActiveRoots(t *testing.T) {
-	t.Parallel()
-	g := testGuard(t)
-	build := atPath(filepath.Join(g.root, "build"))
-	for _, name := range []string{"old", "prototype", "latest", "active"} {
-		payloadTest(t, build(name+"/model.onnx"))
-		payloadTest(t, build(name+"/image.png"))
-		putTest(t, build(name+"/report.json"), "{}")
-	}
-	app, outside, link := build("old/MemlaneP1.app"), filepath.Join(g.root, "outside"), build("old/link")
-	writeTestFile(t, app, "tiny", "synthetic")
-	payloadTest(t, outside)
-	must(t, os.Symlink(outside, link))
-	putTest(t, g.retained, build("latest")+"\n")
-	g.worktrees, g.activeArgs = linesFixture(build("prototype")), linesFixture("123 "+build("active/daemon"))
-	receipt := result(g.pruneHistory()).must(t)
-	requireEqual(t, receipt.RemovedFiles, []string{build("old/model.onnx")})
-	requireEqual(t, receipt.RemovedBundles, []string{app})
-	requireEqual(t, receipt.LogicalBytes, uint64(8*1024*1024))
-	checkPaths(t, []string{outside, link}, []string{app})
-	for _, name := range []string{"old", "prototype", "latest", "active"} {
-		checkPaths(t, []string{build(name + "/report.json"), build(name + "/image.png")}, nil)
-		existsTest(t, build(name+"/model.onnx"), name != "old")
-	}
-}
-
 func TestRelativeActivePathAndConcurrentTasks(t *testing.T) {
 	t.Parallel()
 	g := testGuard(t)
-	path := filepath.Join(g.root, "build/new-output")
-	require(t, g.busy(path, []string{"123 python3 scripts/build-client.py --out build/new-output"}), "relative active path missed")
-	line := "123 /usr/bin/python3 " + filepath.Join(g.root, "scripts/task.py") + " -- command"
+	path := filepath.Join(g.root, ".cache/go-build")
+	require(t, g.busy(path, []string{"123 tool --out .cache/go-build"}), "relative active path missed")
+	line := "123 /tmp/devtool task -- command"
 	g.getenv = func(string) string { return "124" }
-	for _, process := range []string{line, "123 /usr/bin/python3 scripts/task.py -- command", "123 /tmp/devtool task -- command", "123 devtool go-exec go build", "123 /bin/sh scripts/devtool.sh go-exec go build", "123 scripts/devtool.sh task -- command"} {
+	for _, process := range []string{line, "123 devtool go-exec go build", "123 /bin/sh scripts/devtool.sh go-exec go build", "123 scripts/devtool.sh task -- command"} {
 		require(t, g.otherTasks([]string{process}), "competing task missed: %s", process)
 	}
 	g.getenv = func(string) string { return "123" }
@@ -171,7 +82,7 @@ func TestDiskSpacePreflightThreshold(t *testing.T) {
 		var stdout, stderr bytes.Buffer
 		g.stdout, g.stderr = &stdout, &stderr
 		g.diskFree = func(string) (uint64, error) { return tc.free, nil }
-		requireEqual(t, g.run(false, false), tc.exit)
+		requireEqual(t, g.run(false), tc.exit)
 		if tc.exit != 0 {
 			require(t, strings.Contains(stderr.String(), "磁盘不足50 GiB"), "%s", &stderr)
 			continue
@@ -182,26 +93,34 @@ func TestDiskSpacePreflightThreshold(t *testing.T) {
 	}
 }
 
+func TestCacheCleanupSkipsBusyAndSymlinkedPaths(t *testing.T) {
+	t.Parallel()
+	g := testGuard(t)
+	root := atPath(g.root)
+	protected := root("build/candidate/keep")
+	putTest(t, protected, "artifact")
+	putTest(t, root(".cache/go-build/entry"), "busy")
+	must(t, os.Symlink(root("build/candidate"), root(".cache/swift-icon")))
+	g.activeArgs = linesFixture("123 tool --out .cache/go-build")
+	requireEqual(t, g.run(true), 0)
+	for _, path := range []string{protected, root(".cache/go-build/entry"), root(".cache/swift-icon")} {
+		existsTest(t, path, true)
+	}
+}
+
 func TestFinishPreservesOutputForVerification(t *testing.T) {
 	t.Parallel()
 	g := testGuard(t)
 	root := atPath(g.root)
-	output := []string{root("build/candidate/runtime/memlane-cognee-service"), root("build/candidate/runtime/libpython.dylib")}
-	for _, path := range output {
-		payloadTest(t, path)
+	for _, rel := range []string{"build/candidate/Memlane.app/Contents/MacOS/memlane", "build/disk-cleanup/20261120-120000.json", ".cache/go-build/entry", ".cache/swift-icon/entry", ".cache/other/entry"} {
+		putTest(t, root(rel), "fixture")
 	}
-	requireEqual(t, g.run(false, true), 0)
-	checkPaths(t, append(output, root("build/disk-cleanup/20261120-120000.json")), nil)
-}
-
-func checkPaths(t *testing.T, retained, removed []string) {
-	t.Helper()
-	for _, path := range retained {
-		existsTest(t, path, true)
+	requireEqual(t, g.run(true), 0)
+	for _, rel := range []string{"build/candidate/Memlane.app/Contents/MacOS/memlane", "build/disk-cleanup/20261120-120000.json", ".cache/other/entry"} {
+		existsTest(t, root(rel), true)
 	}
-	for _, path := range removed {
-		existsTest(t, path, false)
-	}
+	existsTest(t, root(".cache/go-build"), false)
+	existsTest(t, root(".cache/swift-icon"), false)
 }
 
 func atPath(root string) func(string) string {

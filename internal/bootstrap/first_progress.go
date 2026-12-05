@@ -5,66 +5,11 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
+
+	"github.com/zwhu/memlane/core/domain"
 )
-
-type clientInitializationReceipt struct {
-	Schema    int    `json:"schema_version"`
-	Completed string `json:"initialization_completed_at"`
-	Date      string `json:"first_used_date"`
-	Zone      string `json:"first_used_timezone"`
-}
-
-func FirstInitializationComplete(configPath string) (bool, error) {
-	config, err := loadFirstRuntimeConfig(configPath)
-	if err != nil {
-		return false, err
-	}
-	if config.First.Setup || config.GenerationMode == "unconfigured" {
-		return false, nil
-	}
-	if !validGenerationMode(config.GenerationMode) || config.Model == "" || config.GenerationFile != filepath.Join(config.Root, "generation.json") {
-		return false, errors.New("首次提炼配置尚未确认，保留原回执")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	generation, err := readActivationGeneration(ctx, config)
-	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	if !generation.supportedSchema() {
-		return false, errors.New("首次提炼配置格式不同")
-	}
-	if generation.Active == nil {
-		return false, nil
-	}
-	applied := false
-	for _, row := range generation.Profiles[generation.Active.ID] {
-		if row.Revision == generation.Active.Revision &&
-			(generation.sqlite || row.Profile.Mode == config.GenerationMode && row.Profile.Model == config.Model) {
-			applied = true
-			break
-		}
-	}
-	if !applied {
-		return false, errors.New("首次实际启用配置与客户端不同")
-	}
-	state, found, err := readOptionalJSON[clientInitializationReceipt](filepath.Join(config.Root, "client-state.json"))
-	if !found {
-		return false, err
-	}
-	if state.Schema != 1 || state.Zone == "" {
-		return false, errors.New("初始化回执格式不同，保留原文件")
-	}
-	if _, err := time.Parse(time.RFC3339Nano, state.Completed); err != nil {
-		return false, err
-	}
-	_, err = time.Parse("2006-01-02", state.Date)
-	return err == nil, err
-}
 
 const (
 	WizardStageSelectAgent      = "select_agent"
@@ -77,55 +22,207 @@ type FirstWizardState struct {
 	Stage string `json:"stage"`
 }
 
-type firstWizardProgress struct {
-	Schema         int    `json:"schema"`
+type clientInitializationReceipt struct {
+	Schema    int    `json:"schema_version"`
+	Completed string `json:"initialization_completed_at"`
+	Date      string `json:"first_used_date"`
+	Zone      string `json:"first_used_timezone"`
+}
+
+type appState struct {
+	clientInitializationReceipt
+	FirstWizardState
 	StoreID        string `json:"store_id"`
-	Step           int    `json:"step"`
-	Stage          string `json:"stage,omitempty"`
 	GuideSince     string `json:"first_memory_since,omitempty"`
 	GuideDismissed bool   `json:"first_memory_dismissed,omitempty"`
+	Deferred       bool   `json:"deferred,omitempty"`
+}
+
+func (config firstRuntimeConfig) appStatePath() string {
+	return filepath.Join(config.Root, "app-state.json")
+}
+
+func (config firstRuntimeConfig) readAppState() (appState, error) {
+	state, found, err := readOptionalJSON[appState](config.appStatePath())
+	if err == nil && !found {
+		return config.readLegacySetupProgress()
+	}
+	if found && (state.Schema != 1 || state.StoreID != config.First.StoreID ||
+		state.Step < 0 || state.Step > 3 || (state.Stage != "" && !validWizardStage(state.Stage))) {
+		err = errors.New("首次配置状态无效或归属不同，保留原文件")
+	}
+	return state, err
+}
+
+func (config firstRuntimeConfig) readLegacySetupProgress() (appState, error) {
+	type legacyProgress struct {
+		appState
+		Schema int `json:"schema"`
+	}
+	var state appState
+	for _, name := range []string{"first-install-wizard.json", "first-install-deferred.json"} {
+		old, found, err := readOptionalJSON[legacyProgress](filepath.Join(config.Root, name))
+		if err != nil {
+			return state, err
+		}
+		if !found {
+			continue
+		}
+		if old.Schema != 1 || old.StoreID != config.First.StoreID {
+			return state, errors.New("首次配置状态无效或归属不同，保留原文件")
+		}
+		if name == "first-install-deferred.json" {
+			state.Deferred = old.Deferred
+		} else {
+			state.FirstWizardState = old.FirstWizardState
+			state.GuideSince, state.GuideDismissed = old.GuideSince, old.GuideDismissed
+			if old.Stage == "" && old.Step == 1 {
+				state.FirstWizardState = FirstWizardState{Step: 2, Stage: WizardStagePrepareEnv}
+			}
+		}
+	}
+	return state, nil
+}
+
+func (config firstRuntimeConfig) updateAppState(change func(*appState) error) error {
+	unlock, err := lockDirectory(config.Root, syscall.LOCK_EX)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	state, err := config.readAppState()
+	if err != nil {
+		return err
+	}
+	before := state
+	if err := change(&state); err != nil {
+		return err
+	}
+	if state == before {
+		return nil
+	}
+	state.Schema, state.StoreID = 1, config.First.StoreID
+	return writeFirstRuntimeJSON(config.appStatePath(), state)
+}
+
+func updateAppState(configPath string, change func(*appState) error) error {
+	config, err := loadWritableRuntimeConfig(configPath)
+	if err != nil {
+		return err
+	}
+	return config.updateAppState(change)
+}
+
+func readAppState(configPath string) (appState, error) {
+	config, err := loadFirstRuntimeConfig(configPath)
+	if err != nil {
+		return appState{}, err
+	}
+	return config.readAppState()
+}
+
+func (config firstRuntimeConfig) initializationReceipt() (clientInitializationReceipt, error) {
+	state, err := config.readAppState()
+	if err != nil || state.Completed != "" {
+		return state.clientInitializationReceipt, err
+	}
+	legacy, _, err := readOptionalJSON[clientInitializationReceipt](filepath.Join(config.Root, "client-state.json"))
+	return legacy, err
+}
+
+func FirstInitializationComplete(configPath string) (bool, error) {
+	cfg, err := loadFirstRuntimeConfig(configPath)
+	if err != nil || cfg.First.Setup || cfg.GenerationMode == "unconfigured" {
+		return false, err
+	}
+	if !validGenerationMode(cfg.GenerationMode) || cfg.Model == "" {
+		return false, errors.New("首次提炼配置尚未确认")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	state, profiles, _, err := domain.ReadGenerationSnapshot(ctx, filepath.Join(cfg.Root, "memlane.sqlite3"))
+	if errors.Is(err, os.ErrNotExist) {
+		return cfg.generationFileComplete()
+	}
+	if err != nil || state.ActiveProfileID == "" {
+		return false, err
+	}
+	for _, profile := range profiles {
+		if profile.ProfileID == state.ActiveProfileID && profile.Revision == state.ActiveRevision && !profile.Removed {
+			return validInitializationReceipt(cfg.initializationReceipt())
+		}
+	}
+	return false, errors.New("首次实际启用配置与客户端不同")
+}
+
+func (cfg firstRuntimeConfig) generationFileComplete() (bool, error) {
+	if cfg.GenerationFile != filepath.Join(cfg.Root, "generation.json") {
+		return false, nil
+	}
+	var file struct {
+		Schema   int                       `json:"schema_version"`
+		Active   *FirstGenerationReference `json:"active"`
+		Profiles map[string][]struct {
+			Revision int64 `json:"revision"`
+			Profile  struct {
+				Mode  string `json:"mode"`
+				Model string `json:"model"`
+			} `json:"profile"`
+		} `json:"profiles"`
+	}
+	raw, found, err := readOptionalJSON[struct {
+		Schema   int                       `json:"schema_version"`
+		Active   *FirstGenerationReference `json:"active"`
+		Profiles map[string][]struct {
+			Revision int64 `json:"revision"`
+			Profile  struct {
+				Mode  string `json:"mode"`
+				Model string `json:"model"`
+			} `json:"profile"`
+		} `json:"profiles"`
+	}](cfg.GenerationFile)
+	if !found || err != nil {
+		return false, err
+	}
+	file = raw
+	if file.Schema != 2 {
+		return false, errors.New("首次提炼配置格式不同")
+	}
+	if file.Active == nil {
+		return false, nil
+	}
+	for _, row := range file.Profiles[file.Active.ID] {
+		if row.Revision == file.Active.Revision && row.Profile.Mode == cfg.GenerationMode && row.Profile.Model == cfg.Model {
+			return validInitializationReceipt(cfg.initializationReceipt())
+		}
+	}
+	return false, errors.New("首次实际启用配置与客户端不同")
+}
+
+func validInitializationReceipt(state clientInitializationReceipt, err error) (bool, error) {
+	if err != nil || state == (clientInitializationReceipt{}) {
+		return false, err
+	}
+	if state.Schema != 1 || state.Zone == "" {
+		return false, errors.New("初始化回执格式不同，保留原文件")
+	}
+	if _, err := time.Parse(time.RFC3339Nano, state.Completed); err != nil {
+		return false, err
+	}
+	_, err = time.Parse("2006-01-02", state.Date)
+	return err == nil, err
 }
 
 func validWizardStage(stage string) bool {
 	return stage == WizardStageSelectAgent || stage == WizardStagePrepareEnv || stage == WizardStageConnectAndEnable
 }
 
-func readFirstWizardProgress(configPath string) (firstWizardProgress, bool, error) {
-	config, err := loadFirstRuntimeConfig(configPath)
-	if err != nil {
-		return firstWizardProgress{}, false, err
-	}
-	return config.readWizardProgress()
-}
-
-func (config firstRuntimeConfig) readWizardProgress() (firstWizardProgress, bool, error) {
-	progress, found, err := readOptionalJSON[firstWizardProgress](config.wizardPath())
-	if !found {
-		return progress, false, err
-	}
-	if progress.Schema != 1 || progress.StoreID != config.First.StoreID || progress.Step < 1 || progress.Step > 3 ||
-		(progress.Stage != "" && !validWizardStage(progress.Stage)) {
-		return progress, false, errors.New("首次配置进度无效或归属不同，保留原文件")
-	}
-	return progress, true, nil
-}
-
-func (config firstRuntimeConfig) wizardPath() string {
-	return filepath.Join(config.Root, "first-install-wizard.json")
-}
-
 func ReadFirstWizardState(configPath string) (FirstWizardState, error) {
-	progress, found, err := readFirstWizardProgress(configPath)
-	if err != nil {
-		return FirstWizardState{}, err
+	state, err := readAppState(configPath)
+	if err != nil || state.Stage != "" {
+		return state.FirstWizardState, err
 	}
-	if !found || (progress.Stage == "" && progress.Step >= 2) {
-		return FirstWizardState{Step: 3, Stage: WizardStageConnectAndEnable}, nil
-	}
-	if progress.Stage == "" {
-		return FirstWizardState{Step: 2, Stage: WizardStagePrepareEnv}, nil
-	}
-	return FirstWizardState{Step: progress.Step, Stage: progress.Stage}, nil
+	return FirstWizardState{Step: 3, Stage: WizardStageConnectAndEnable}, nil
 }
 
 func SaveFirstWizardState(configPath string, step int, stage string) error {
@@ -138,91 +235,43 @@ func SaveFirstWizardState(configPath string, step int, stage string) error {
 	if !validWizardStage(stage) {
 		return errors.New("无效的首次配置阶段")
 	}
-	config, err := loadWritableRuntimeConfig(configPath)
-	if err != nil {
-		return err
-	}
-	progress, _, err := config.readWizardProgress()
-	if err != nil {
-		return err
-	}
-	progress.Schema, progress.StoreID, progress.Step, progress.Stage = 1, config.First.StoreID, step, stage
-	if progress.GuideSince == "" {
-		progress.GuideSince = time.Now().UTC().Format(time.RFC3339Nano)
-	}
-	return writeFirstRuntimeJSON(config.wizardPath(), progress)
+	return updateAppState(configPath, func(state *appState) error {
+		state.FirstWizardState = FirstWizardState{Step: step, Stage: stage}
+		if state.GuideSince == "" {
+			state.GuideSince = time.Now().UTC().Format(time.RFC3339Nano)
+		}
+		return nil
+	})
 }
 
-// FirstMemoryGuideSince is zero for existing installations that never entered
-// this guide and for a guide the user has already dismissed.
 func FirstMemoryGuideSince(configPath string) (time.Time, error) {
-	progress, _, err := readFirstWizardProgress(configPath)
-	if err != nil || progress.GuideDismissed || progress.GuideSince == "" {
+	state, err := readAppState(configPath)
+	if err != nil || state.GuideDismissed || state.GuideSince == "" {
 		return time.Time{}, err
 	}
-	return time.Parse(time.RFC3339Nano, progress.GuideSince)
+	return time.Parse(time.RFC3339Nano, state.GuideSince)
 }
 
 func DismissFirstMemoryGuide(configPath string, since time.Time) error {
-	config, err := loadWritableRuntimeConfig(configPath)
-	if err != nil {
-		return err
-	}
-	progress, found, err := config.readWizardProgress()
-	if err != nil {
-		return err
-	}
-	if !found || progress.GuideSince != since.UTC().Format(time.RFC3339Nano) {
-		return errors.New("首装引导已变更，请重新打开")
-	}
-	progress.GuideDismissed = true
-	return writeFirstRuntimeJSON(config.wizardPath(), progress)
+	return updateAppState(configPath, func(state *appState) error {
+		if state.GuideSince != since.UTC().Format(time.RFC3339Nano) {
+			return errors.New("首装引导已变更，请重新打开")
+		}
+		state.GuideDismissed = true
+		return nil
+	})
 }
 
-const firstSetupDeferredFilename = "first-install-deferred.json"
-
-type firstSetupDeferredReceipt struct {
-	Schema     int    `json:"schema"`
-	StoreID    string `json:"store_id"`
-	Deferred   bool   `json:"deferred"`
-	DeferredAt string `json:"deferred_at"`
+func SaveFirstSetupDeferred(configPath string) error { return setFirstSetupDeferred(configPath, true) }
+func ClearFirstSetupDeferred(configPath string) error {
+	return setFirstSetupDeferred(configPath, false)
 }
 
-func SaveFirstSetupDeferred(configPath string) error {
-	config, err := loadWritableRuntimeConfig(configPath)
-	if err != nil {
-		return err
-	}
-	receipt := firstSetupDeferredReceipt{
-		Schema: 1, StoreID: config.First.StoreID, Deferred: true,
-		DeferredAt: time.Now().UTC().Format(time.RFC3339),
-	}
-	return writeFirstRuntimeJSON(filepath.Join(config.Root, firstSetupDeferredFilename), receipt)
+func setFirstSetupDeferred(configPath string, deferred bool) error {
+	return updateAppState(configPath, func(state *appState) error { state.Deferred = deferred; return nil })
 }
 
 func FirstSetupDeferred(configPath string) (bool, error) {
-	config, err := loadFirstRuntimeConfig(configPath)
-	if err != nil {
-		return false, err
-	}
-	receipt, found, err := readOptionalJSON[firstSetupDeferredReceipt](filepath.Join(config.Root, firstSetupDeferredFilename))
-	if !found {
-		return false, err
-	}
-	if receipt.Schema != 1 || receipt.StoreID != config.First.StoreID {
-		return false, errors.New("延后配置回执格式或归属不同")
-	}
-	return receipt.Deferred, nil
-}
-
-func ClearFirstSetupDeferred(configPath string) error {
-	config, err := loadWritableRuntimeConfig(configPath)
-	if err != nil {
-		return err
-	}
-	err = os.Remove(filepath.Join(config.Root, firstSetupDeferredFilename))
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	return err
+	state, err := readAppState(configPath)
+	return state.Deferred, err
 }

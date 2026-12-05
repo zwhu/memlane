@@ -33,15 +33,19 @@ func envValue(env []string, key string) string {
 }
 
 func setEnv(env []string, key, value string) []string {
-	updated := slices.DeleteFunc(slices.Clone(env), func(entry string) bool {
-		return strings.HasPrefix(entry, key+"=")
+	return append(removeEnv(env, key), key+"="+value)
+}
+
+func removeEnv(env []string, key string) []string {
+	return slices.DeleteFunc(slices.Clone(env), func(entry string) bool {
+		name, _, _ := strings.Cut(entry, "=")
+		return name == key
 	})
-	return append(updated, key+"="+value)
 }
 
 func (r taskRunner) exitCode(err error) int {
 	code, err := commandExit(err, 128)
-	reportError(r.guard.stderr, err)
+	printError(r.guard.stderr, 1, err)
 	return code
 }
 
@@ -66,10 +70,10 @@ func (r taskRunner) run(args, env []string) int {
 		}
 		return getenv(key)
 	}
-	if code := r.guard.run(false, false); code != 0 {
+	if code := r.guard.run(false); code != 0 {
 		return code
 	}
-	defer r.guard.run(false, true)
+	defer r.guard.run(true)
 	scratch, err := os.MkdirTemp(r.guard.tempDir, "memlane-task-")
 	if err != nil {
 		return r.exitCode(err)
@@ -127,7 +131,7 @@ func (r taskRunner) run(args, env []string) int {
 				return r.exitCode(err)
 			}
 			if free < minRuntimeBytes {
-				return reportError(r.guard.stderr, errors.New("磁盘余量低于55 GiB，停止任务以保护50 GiB安全空间。"))
+				return printError(r.guard.stderr, 1, errors.New("磁盘余量低于55 GiB，停止任务以保护50 GiB安全空间。"))
 			}
 			timer.Reset(r.pollInterval)
 		}

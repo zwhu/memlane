@@ -57,9 +57,6 @@ func inspectOwnerRuntimeStatus(ctx context.Context, configPath, installationRoot
 		return status, err
 	}
 	status.GraphAssetsPath, _ = jsonString(config.GraphAssets)
-	if graphHash, ok := managedGraphAssetsHash(installationRoot, status.GraphAssetsPath); ok {
-		status.GraphAssetsStale = bundledHash != "" && graphHash != bundledHash
-	}
 	inspection, err := supervisor.InspectOwnerReadOnly(config.Root)
 	if err != nil {
 		return status, err
@@ -122,123 +119,101 @@ func detectOwnerRuntime(status *OwnerRuntimeStatus, root string, rec supervisor.
 	}
 }
 
-func RestartStaleRuntimeOwner(ctx context.Context, prepared FirstRuntime, expectedFingerprint string, assets fs.FS, opts ...firstRuntimeOption) (handle *FirstRuntimeHandle, err error) {
-	options := resolveFirstRuntimeOptions(opts)
-	err = restartStaleRuntimeOwner(ctx, prepared, expectedFingerprint, assets, options, func(prepared FirstRuntime, config firstRuntimeConfig, canonicalStore string) error {
-		var startErr error
-		handle, startErr = startFirstRuntimeHandleLocked(ctx, prepared, config, options, canonicalStore)
-		return startErr
-	})
-	return handle, err
+func RestartStaleRuntimeOwner(ctx context.Context, prepared FirstRuntime, fingerprint string, assets fs.FS, opts ...firstRuntimeOption) (*FirstRuntimeHandle, error) {
+	return restartStaleRuntimeOwner(ctx, prepared, fingerprint, assets, false, resolveFirstRuntimeOptions(opts))
 }
 
-func RestartStaleRuntimeOwnerDetached(ctx context.Context, prepared FirstRuntime, expectedFingerprint string, assets fs.FS) error {
-	return restartStaleRuntimeOwner(ctx, prepared, expectedFingerprint, assets, defaultFirstRuntimeOptions(), func(prepared FirstRuntime, config firstRuntimeConfig, _ string) error {
-		return startFirstRuntimeDetachedLocked(ctx, prepared, config)
-	})
+func RestartStaleRuntimeOwnerDetached(ctx context.Context, prepared FirstRuntime, fingerprint string, assets fs.FS) error {
+	_, err := restartStaleRuntimeOwner(ctx, prepared, fingerprint, assets, true, defaultFirstRuntimeOptions())
+	return err
 }
 
-func restartStaleRuntimeOwner(ctx context.Context, prepared FirstRuntime, fingerprint string, assets fs.FS, options firstRuntimeOptions, start func(FirstRuntime, firstRuntimeConfig, string) error) error {
+func restartStaleRuntimeOwner(ctx context.Context, prepared FirstRuntime, fingerprint string, assets fs.FS, detached bool, options firstRuntimeOptions) (*FirstRuntimeHandle, error) {
 	if strings.TrimSpace(fingerprint) == "" {
-		return errors.New("restart requires an owner fingerprint")
+		return nil, errors.New("restart requires an owner fingerprint")
 	}
-	if _, err := validateFirstRuntimeLaunch(prepared); err != nil {
-		return err
-	}
-	if prepared.ActivationFile != "" {
-		return errors.New("runtime restart cannot perform activation")
-	}
-	if err := ctx.Err(); err != nil {
-		return err
+	config, err := validateFirstRuntimeLaunch(prepared)
+	if err != nil {
+		return nil, err
 	}
 	canonicalStore, unlock, err := lockFirstRuntimeStore(prepared.StoreRoot)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer unlock()
 
 	installationRoot := filepath.Dir(filepath.Clean(prepared.Resources))
 	if err := validateManagedResourcePath(installationRoot); err != nil {
-		return err
+		return nil, err
 	}
 	bundledHash, managed := RuntimeHashFromDir(prepared.Resources)
 	var bundle runtimeAssets
 	if assets != nil {
 		bundle, err = readRuntimeAssets(ctx, assets)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		bundledHash = bundle.id[:16]
 	} else if !managed {
-		return errors.New("restart requires a prepared managed runtime generation")
-	}
-	target := filepath.Join(installationRoot, "runtime-"+bundledHash)
-	if err := validateManagedResourcePath(target); err != nil {
-		return err
+		return nil, errors.New("restart requires a prepared managed runtime generation")
 	}
 	status, err := inspectOwnerRuntimeStatus(ctx, prepared.ConfigPath, installationRoot, bundledHash)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	switch {
 	case status.OwnerFingerprint != fingerprint:
-		return supervisor.ErrOwnerFingerprintMismatch
+		return nil, supervisor.ErrOwnerFingerprintMismatch
 	case !status.StaleVersionDetected || status.DeveloperCheckout || status.OwnerPhase == "starting":
-		return errors.New("restart requires a stale managed runtime owner that has finished starting")
-	case assets == nil:
-		marker, err := os.Lstat(filepath.Join(prepared.Resources, runtimeResourceMarker))
-		if err != nil || !marker.Mode().IsRegular() {
-			return errors.New("prepared runtime marker is missing or invalid")
-		}
-	case filepath.Clean(prepared.Resources) != target || !bundle.verify(ctx, target):
+		return nil, errors.New("restart requires a stale managed runtime owner that has finished starting")
+	}
+	if assets != nil {
 		prepared.Resources, err = bundle.prepare(ctx, installationRoot, false)
-		if err != nil {
-			return err
-		}
-	default:
-		prepared.Resources = target
+	} else {
+		_, err = privateRead(filepath.Join(prepared.Resources, runtimeResourceMarker))
+	}
+	if err != nil {
+		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
-	h := firstRuntimeHandles.get(canonicalStore)
-	opts := supervisor.StopOwnerOptions{
+	stop := supervisor.StopOwnerOptions{
 		StoreRoot: prepared.StoreRoot, ConfigPath: prepared.ConfigPath,
 		Grace: options.stopGrace, KillWait: options.killWait, ExpectedFingerprint: fingerprint,
 	}
-	if err := supervisor.StopVerifiedOwnerBound(ctx, opts, status.OwnerPID, status.OwnerStarted); err != nil {
-		return err
+	if err := supervisor.StopVerifiedOwnerBound(ctx, stop, status.OwnerPID, status.OwnerStarted); err != nil {
+		return nil, err
 	}
-	if h.Owned() {
-		if err := h.Shutdown(ctx); err != nil {
-			return err
+	if handle := firstRuntimeHandles.get(canonicalStore); handle.Owned() {
+		if err := handle.Shutdown(ctx); err != nil {
+			return nil, err
 		}
 	} else {
-		firstRuntimeHandles.unregister(h)
+		firstRuntimeHandles.unregister(handle)
 	}
-	if _, err := RefreshManagedGraphAssets(prepared.ConfigPath, installationRoot, prepared.Resources); err != nil {
-		return err
+	if err := updateRuntimeResources(prepared.ConfigPath, config, prepared.Resources); err != nil {
+		return nil, err
 	}
-	config, err := validateFirstRuntimeLaunch(prepared)
+	var handle *FirstRuntimeHandle
+	if detached {
+		err = startFirstRuntimeDetachedLocked(ctx, prepared, config)
+	} else {
+		handle, err = startFirstRuntimeHandleLocked(ctx, prepared, config, options, canonicalStore)
+	}
 	if err != nil {
-		return err
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := start(prepared, config, canonicalStore); err != nil {
-		return err
+		return handle, err
 	}
 	post, err := inspectOwnerRuntimeStatus(ctx, prepared.ConfigPath, installationRoot, bundledHash)
 	if err != nil {
-		return fmt.Errorf("verify restarted runtime generation: %w", err)
+		return handle, fmt.Errorf("verify restarted runtime generation: %w", err)
 	}
-	return verifyRestartedRuntimeGeneration(post, bundledHash)
+	return handle, verifyRestartedRuntimeGeneration(post, bundledHash)
 }
 
 func verifyRestartedRuntimeGeneration(post OwnerRuntimeStatus, bundledHash string) error {
 	if !post.OwnerLocked || !post.HasReceipt || post.State != "ready" || post.StaleVersionDetected ||
-		post.GraphAssetsStale || post.DeveloperCheckout || post.RunningRuntimeHash != bundledHash {
+		post.DeveloperCheckout || post.RunningRuntimeHash != bundledHash {
 		return fmt.Errorf("restarted runtime generation mismatch: state=%s running=%q want=%q", post.State, post.RunningRuntimeHash, bundledHash)
 	}
 	return nil

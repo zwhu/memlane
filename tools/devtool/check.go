@@ -2,10 +2,8 @@ package main
 
 import (
 	"cmp"
-	"encoding/xml"
 	"fmt"
 	"io"
-	"maps"
 	"os"
 	"os/exec"
 	"path"
@@ -29,36 +27,30 @@ func parseCheckArgs(args []string) (checkOptions, error) {
 	opts := checkOptions{Jobs: 3}
 	appSet := false
 	toggles := map[string]*bool{"--dry-run": &opts.DryRun, "--json": &opts.JSON}
-	repeated := opts.guardPatterns()
-	repeated["--race-pkg"] = &opts.RacePkgs
+	repeated := map[string]*[]string{"--race-pkg": &opts.RacePkgs}
+	for _, option := range opts.guardPatterns() {
+		repeated[option.flag] = option.values
+	}
 	for i := 0; i < len(args); i++ {
 		arg, value, assigned := strings.Cut(args[i], "=")
-		switch arg {
-		case "--changed", "--staged", "--pre-push", "--full", "--release":
-			if assigned && arg != "--changed" {
-				return opts, fmt.Errorf("unknown check argument %q", args[i])
-			}
+		next := i+1 < len(args) && !strings.HasPrefix(args[i+1], "-")
+		option := repeated[arg]
+		switch {
+		case arg == "--changed" || !assigned && slices.Contains([]string{"--staged", "--pre-push", "--full", "--release"}, arg):
 			if opts.Mode != "" {
 				return opts, fmt.Errorf("verification mode flags are mutually exclusive")
 			}
 			opts.Mode = arg[2:]
-			if arg == "--changed" && !assigned && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+			if arg == "--changed" && !assigned && next {
 				i++
 				value = args[i]
 			}
 			opts.BaseRef = value
-		case "--dry-run", "--json":
-			if assigned {
-				return opts, fmt.Errorf("unknown check argument %q", args[i])
-			}
+		case !assigned && toggles[arg] != nil:
 			*toggles[arg] = true
-		default:
-			option := repeated[arg]
-			if option == nil && arg != "--app" && arg != "--jobs" {
-				return opts, fmt.Errorf("unknown check argument %q", args[i])
-			}
+		case option != nil || arg == "--app" || arg == "--jobs":
 			if !assigned {
-				if i+1 == len(args) || strings.HasPrefix(args[i+1], "-") {
+				if !next {
 					return opts, fmt.Errorf("%s requires a value", arg)
 				}
 				i++
@@ -76,6 +68,8 @@ func parseCheckArgs(args []string) (checkOptions, error) {
 			default:
 				*option = append(*option, value)
 			}
+		default:
+			return opts, fmt.Errorf("unknown check argument %q", args[i])
 		}
 	}
 	opts.Mode = cmp.Or(opts.Mode, "changed")
@@ -136,13 +130,11 @@ func newCheckRunner(root, selfExe string) checkRunner {
 			}
 			cmd.Env = env
 			output, err := cmd.CombinedOutput()
-			if err == nil {
-				return 0, string(output)
+			code, runErr := commandExit(err, 0)
+			if runErr != nil || code < 0 {
+				return 1, string(output) + err.Error()
 			}
-			if failure, ok := err.(*exec.ExitError); ok && failure.ExitCode() > 0 {
-				return failure.ExitCode(), string(output)
-			}
-			return 1, string(output) + err.Error()
+			return code, string(output)
 		},
 		runWrapped: func(args []string) int {
 			return newTaskRunner(root).run(append([]string{"--", selfExe, "check"}, args...), os.Environ())
@@ -166,13 +158,12 @@ func goVerification(name string, args ...string) checkStep {
 func (r checkRunner) piExtensionStep() checkStep {
 	node, nodeErr := r.lookPath("node")
 	pi, piErr := r.lookPath("pi")
-	if nodeErr == nil && piErr == nil {
-		if resolved, err := filepath.EvalSymlinks(pi); err == nil {
-			if dir := findAncestor(func(dir string) bool {
-				return isRegular(filepath.Join(dir, "dist/core/extensions/loader.js"), true)
-			}, filepath.Dir(resolved)); dir != "" {
-				return verification("pi_extension", node, "scripts/test_pi_extension.mjs", dir)
-			}
+	if resolved, err := filepath.EvalSymlinks(pi); nodeErr == nil && piErr == nil && err == nil {
+		dir := findAncestor(func(dir string) bool {
+			return isRegular(filepath.Join(dir, "dist/core/extensions/loader.js"), true)
+		}, filepath.Dir(resolved))
+		if dir != "" {
+			return verification("pi_extension", node, "scripts/test_pi_extension.mjs", dir)
 		}
 	}
 	return checkStep{Name: "pi_extension", Command: []string{}, Status: "skipped", Reason: "node or installed pi extension loader unavailable"}
@@ -183,16 +174,18 @@ func (r checkRunner) appExecutable(value string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	value = relativeTo(r.root, value)
+	if !filepath.IsAbs(value) {
+		value = filepath.Join(r.root, value)
+	}
 	value, err = filepath.Abs(value)
 	if err != nil {
 		return "", err
 	}
-	if resolved, resolveErr := filepath.EvalSymlinks(value); resolveErr == nil {
-		value = resolved
-	} else if !os.IsNotExist(resolveErr) {
-		return "", resolveErr
+	resolved, err := filepath.EvalSymlinks(value)
+	if err != nil && !os.IsNotExist(err) {
+		return "", err
 	}
+	value = cmp.Or(resolved, value)
 	info, err := os.Stat(value)
 	switch {
 	case err != nil && !os.IsNotExist(err):
@@ -200,30 +193,12 @@ func (r checkRunner) appExecutable(value string) (string, error) {
 	case filepath.Ext(value) != ".app" || info == nil || !info.IsDir():
 		return value, nil
 	}
-	data, err := readPlist(value, false)
+	infoStrings, err := readPlist(value, false)
 	if err != nil {
 		return "", err
 	}
-	var plist struct {
-		Dict struct {
-			Entries []struct {
-				XMLName xml.Name
-				Text    string `xml:",chardata"`
-			} `xml:",any"`
-		} `xml:"dict"`
-	}
-	if err := xml.Unmarshal(data, &plist); err != nil {
-		return "", err
-	}
-	entries := plist.Dict.Entries
-	for i, entry := range entries {
-		if entry.XMLName.Local != "key" || entry.Text != "CFBundleExecutable" {
-			continue
-		}
-		if i+1 < len(entries) && entries[i+1].XMLName.Local == "string" && validExecutableName(entries[i+1].Text) {
-			return filepath.Join(value, "Contents", "MacOS", entries[i+1].Text), nil
-		}
-		break
+	if name := infoStrings["CFBundleExecutable"]; validExecutableName(name) {
+		return filepath.Join(value, "Contents", "MacOS", name), nil
 	}
 	return "", fmt.Errorf("invalid CFBundleExecutable in %s", value)
 }
@@ -239,14 +214,13 @@ func (r checkRunner) buildPlan(opts checkOptions) (checkReceipt, error) {
 			return plan, err
 		}
 	}
-	plan.ChangedFiles = append(plan.ChangedFiles, slices.Sorted(maps.Keys(changes))...)
+	plan.ChangedFiles = sortedKeys(changes)
 	dirs := map[string]bool{}
 	piChanged := false
 	for _, rel := range plan.ChangedFiles {
-		switch {
-		case changes[rel] == "D":
+		if changes[rel] == "D" {
 			plan.DeletedFiles = append(plan.DeletedFiles, rel)
-		case strings.HasPrefix(rel, "docs/process/") && rel != "docs/process/README.md":
+		} else if strings.HasPrefix(rel, "docs/process/") && rel != "docs/process/README.md" {
 			plan.ForbiddenPaths = append(plan.ForbiddenPaths, rel)
 		}
 		if slices.Contains(goAllFiles, rel) || strings.HasPrefix(rel, "engine/") {
@@ -260,7 +234,7 @@ func (r checkRunner) buildPlan(opts checkOptions) (checkReceipt, error) {
 	if len(plan.ForbiddenPaths) > 0 {
 		return plan, fmt.Errorf("forbidden process artifact paths: %s", strings.Join(plan.ForbiddenPaths, ", "))
 	}
-	static := checkStage{Stage: 1, Name: "static", Checks: []checkStep{verification("lint", r.selfExe, "lint")}}
+	static := checkStage{1, "static", []checkStep{verification("lint", r.selfExe, "lint")}}
 	if opts.Mode != "pre-push" {
 		args := []string{r.selfExe, "diff-guard"}
 		if opts.Mode == "staged" {
@@ -268,10 +242,9 @@ func (r checkRunner) buildPlan(opts checkOptions) (checkReceipt, error) {
 		} else if opts.BaseRef != "" {
 			args = append(args, "--base", opts.BaseRef)
 		}
-		patterns := opts.guardPatterns()
-		for _, flag := range guardPatternOrder {
-			for _, value := range *patterns[flag] {
-				args = append(args, flag, value)
+		for _, pattern := range opts.guardPatterns() {
+			for _, value := range *pattern.values {
+				args = append(args, pattern.flag, value)
 			}
 		}
 		static.Checks = append(static.Checks, verification("diff_guard", args...))
@@ -280,25 +253,23 @@ func (r checkRunner) buildPlan(opts checkOptions) (checkReceipt, error) {
 	full := opts.Mode == "full" || opts.Mode == "release"
 	var goChecks []checkStep
 	if opts.Mode == "pre-push" {
-		goChecks = append(goChecks, goVerification("go_test", "test", "-count=1", "./tools/devtool/..."))
+		goChecks = []checkStep{goVerification("go_test", "test", "-count=1", "./tools/devtool/...")}
 	} else {
-		var packages []string
-		if full || len(plan.EscalationReasons) > 0 {
-			packages = []string{"./..."}
-		} else {
-			for _, dir := range slices.Sorted(maps.Keys(dirs)) {
+		packages := []string{"./..."}
+		if !full && len(plan.EscalationReasons) == 0 {
+			packages = nil
+			for _, dir := range sortedKeys(dirs) {
 				entries, err := os.ReadDir(filepath.Join(r.root, dir))
-				switch {
-				case os.IsNotExist(err):
-					continue
-				case err != nil:
+				if err != nil && !os.IsNotExist(err) {
 					return plan, err
-				case slices.ContainsFunc(entries, func(e os.DirEntry) bool { return !e.IsDir() && strings.HasSuffix(e.Name(), ".go") }):
-					pkg := dir
+				}
+				if slices.ContainsFunc(entries, func(e os.DirEntry) bool {
+					return !e.IsDir() && strings.HasSuffix(e.Name(), ".go")
+				}) {
 					if dir != "." {
-						pkg = "./" + dir
+						dir = "./" + dir
 					}
-					packages = append(packages, pkg)
+					packages = append(packages, dir)
 				}
 			}
 		}
@@ -306,9 +277,8 @@ func (r checkRunner) buildPlan(opts checkOptions) (checkReceipt, error) {
 			goChecks = append(goChecks, goVerification("go_vet", append([]string{"vet"}, packages...)...),
 				goVerification("go_test", append([]string{"test", "-count=1"}, packages...)...))
 		}
-		if len(opts.RacePkgs) > 0 {
-			race := slices.Sorted(slices.Values(opts.RacePkgs))
-			step := goVerification("go_race", append([]string{"test", "-race", "-count=1"}, slices.Compact(race)...)...)
+		if race := slices.Compact(slices.Sorted(slices.Values(opts.RacePkgs))); len(race) > 0 {
+			step := goVerification("go_race", append([]string{"test", "-race", "-count=1"}, race...)...)
 			step.Env = map[string]string{"CGO_ENABLED": "1"}
 			goChecks = append(goChecks, step)
 		}
@@ -360,11 +330,11 @@ func (r checkRunner) executeStages(stages []checkStage, jobs int) int {
 			})
 		}
 		group.Wait()
-		for _, step := range stage.Checks {
-			if step.ReturnCode != nil && *step.ReturnCode != 0 {
-				code = *step.ReturnCode
-				break
-			}
+		firstFailure := slices.IndexFunc(stage.Checks, func(step checkStep) bool {
+			return step.ReturnCode != nil && *step.ReturnCode != 0
+		})
+		if firstFailure >= 0 {
+			code = *stage.Checks[firstFailure].ReturnCode
 		}
 	}
 	return code
@@ -391,14 +361,15 @@ func (r checkRunner) run(args []string) int {
 		return writeCommandReport(r.stdout, r.stderr, receipt, true, code)
 	}
 	if err != nil {
-		return reportError(r.stderr, err)
+		return printError(r.stderr, 1, err)
 	}
 	for _, stage := range receipt.Stages {
 		for _, step := range stage.Checks {
 			detail := step.Status
-			if step.Reason != "" {
+			switch {
+			case step.Reason != "":
 				detail += " " + step.Reason
-			} else if opts.DryRun {
+			case opts.DryRun:
 				detail = strings.Join(step.Command, " ")
 			}
 			fmt.Fprintf(r.stdout, "Stage %d %s %s\n", stage.Stage, step.Name, detail)
@@ -418,7 +389,7 @@ func runCheck(args []string) int {
 	return inRepo(func(root string) int {
 		exe, err := os.Executable()
 		if err != nil {
-			return reportError(os.Stderr, err)
+			return printError(os.Stderr, 1, err)
 		}
 		return newCheckRunner(root, exe).run(args)
 	})

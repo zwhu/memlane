@@ -28,38 +28,32 @@ func parseReleaseOptions(args []string) (releaseOptions, error) {
 	opts := releaseOptions{repository: "zwhu/memlane"}
 	outputError := fmt.Errorf("expected exactly one output path")
 	targets := map[string]*string{"--tag": &opts.tag, "--assets": &opts.assets, "--repository": &opts.repository}
-	parseFlags := true
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		if parseFlags {
-			switch arg {
-			case "-h", "--help":
-				opts.help = true
-				return opts, nil
-			case "--":
-				parseFlags = false
-				continue
-			}
-			name, value, assigned := strings.Cut(arg, "=")
-			if target := targets[name]; target != nil {
-				if !assigned {
-					if i+1 == len(args) || strings.HasPrefix(args[i+1], "--") || args[i+1] == "-h" {
-						return opts, fmt.Errorf("%s requires a value", name)
-					}
-					i++
-					value = args[i]
+	options := true
+	for len(args) > 0 {
+		arg, rest := args[0], args[1:]
+		name, value, assigned := strings.Cut(arg, "=")
+		args = rest
+		switch {
+		case options && (arg == "-h" || arg == "--help"):
+			opts.help = true
+			return opts, nil
+		case options && arg == "--":
+			options = false
+		case options && targets[name] != nil:
+			if !assigned {
+				if len(args) == 0 || strings.HasPrefix(args[0], "--") || args[0] == "-h" {
+					return opts, fmt.Errorf("%s requires a value", name)
 				}
-				*target = value
-				continue
+				value, args = args[0], args[1:]
 			}
-			if strings.HasPrefix(arg, "-") && arg != "-" {
-				return opts, fmt.Errorf("unknown option %q", arg)
-			}
-		}
-		if opts.output != "" || arg == "" {
+			*targets[name] = value
+		case options && strings.HasPrefix(arg, "-") && arg != "-":
+			return opts, fmt.Errorf("unknown option %q", arg)
+		case opts.output != "" || arg == "":
 			return opts, outputError
+		default:
+			opts.output = arg
 		}
-		opts.output = arg
 	}
 	if opts.output == "" {
 		return opts, outputError
@@ -76,6 +70,9 @@ func prepareReleaseSite(args []string) int {
 
 func runPrepareReleaseSite(root string, args []string, stderr io.Writer) int {
 	report := func(code int, err error) int {
+		if err == nil {
+			return 0
+		}
 		return printError(stderr, code, fmt.Errorf("prepare-release-site: %v", err))
 	}
 	opts, err := parseReleaseOptions(args)
@@ -136,10 +133,7 @@ func runPrepareReleaseSite(root string, args []string, stderr io.Writer) int {
 	if err := prepareOutputParent(source, opts.output); err != nil {
 		return report(1, err)
 	}
-	if err := copyReleaseSite(source, opts.output, html, true); err != nil {
-		return report(1, err)
-	}
-	return 0
+	return report(1, copyReleaseSite(source, opts.output, html))
 }
 
 func prepareOutputParent(source, output string) error {
@@ -147,11 +141,8 @@ func prepareOutputParent(source, output string) error {
 	if err != nil {
 		return err
 	}
-	parent, err := filepath.Abs(filepath.Dir(output))
-	if err != nil {
-		return err
-	}
-	resolved, _, err := resolvePrefix(parent, false)
+	parent := filepath.Dir(output)
+	resolved, err := resolvePrefix(parent, false)
 	if err != nil {
 		return err
 	}
@@ -161,59 +152,11 @@ func prepareOutputParent(source, output string) error {
 	return os.MkdirAll(parent, 0755)
 }
 
-func copyReleaseSite(source, output, html string, root bool) error {
-	info, err := os.Lstat(source)
-	if err != nil {
+func copyReleaseSite(source, output, html string) error {
+	if info, err := os.Lstat(source); err != nil {
 		return err
-	}
-	mode := info.Mode()
-	if !mode.IsDir() {
+	} else if !info.IsDir() {
 		return fmt.Errorf("expected a website directory: %s", source)
 	}
-	entries, err := os.ReadDir(source)
-	if err != nil {
-		return err
-	}
-	if err := os.Mkdir(output, 0700); err != nil {
-		return err
-	}
-	for _, entry := range entries {
-		name := entry.Name()
-		from, to := filepath.Join(source, name), filepath.Join(output, name)
-		if entry.IsDir() {
-			err = copyReleaseSite(from, to, html, false)
-		} else {
-			var content io.Reader
-			if root && name == "index.html" && entry.Type().IsRegular() {
-				content = strings.NewReader(html)
-			}
-			err = copyReleaseFile(from, to, entry, content)
-		}
-		if err != nil {
-			return err
-		}
-	}
-	return os.Chmod(output, mode)
-}
-
-func copyReleaseFile(from, to string, entry os.DirEntry, content io.Reader) error {
-	if !entry.Type().IsRegular() {
-		return fmt.Errorf("unsupported website entry: %s", from)
-	}
-	if content == nil {
-		file, err := os.Open(from)
-		if err != nil {
-			return err
-		}
-		defer file.Close()
-		content = file
-	}
-	info, err := entry.Info()
-	if err != nil {
-		return err
-	}
-	if err := copyExclusive(to, 0600, content, false); err != nil {
-		return err
-	}
-	return os.Chmod(to, info.Mode())
+	return (treeCopy{preserveMode: true, replace: filepath.Join(source, "index.html"), content: strings.NewReader(html)}).copy(source, output)
 }

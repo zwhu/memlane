@@ -2,16 +2,15 @@ package bootstrap
 
 import (
 	"context"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
 	"testing/fstest"
-
-	"github.com/zwhu/memlane/kit/aiinstaller"
 )
 
 func TestPrepareRuntimeResourcesLockFreeWhenStaged(t *testing.T) {
-	installer := aiinstaller.Installer{Root: filepath.Join(privateTestRoot(t), "installation")}
+	installer := installerLock{Root: filepath.Join(privateTestRoot(t), "installation")}
 	assets := testRuntimeAssets("# bundled launcher")
 	prepare := func() (string, error) { return PrepareRuntimeResources(t.Context(), installer.Root, assets) }
 	wantBusy := func() {
@@ -27,19 +26,15 @@ func TestPrepareRuntimeResourcesLockFreeWhenStaged(t *testing.T) {
 		reused, err := prepare()
 		requireEqual(t, reused, staged)
 		requireNoError(t, err)
-		for _, name := range []string{".cache", "build/disk-cleanup"} {
-			dir := filepath.Join(staged, name)
-			requireNoError(t, os.Remove(dir))
-			wantBusy()
-			requireNoError(t, os.Mkdir(dir, 0700))
+		for _, name := range []string{".cache", "build"} {
+			requireMissing(t, filepath.Join(staged, name))
 		}
 	})
-	cleanup := filepath.Join(staged, "build/disk-cleanup")
-	requireNoError(t, os.Remove(cleanup))
-	requireNoError(t, os.Symlink(t.TempDir(), cleanup))
-	requireTest(t, !verifyPreparedRuntimeResources(staged, assets), "verified a symlinked runtime workspace")
+	target := filepath.Join(staged, "engine/prompts/runtime.txt")
+	requireNoError(t, os.Remove(target))
+	requireNoError(t, os.Symlink(t.TempDir(), target))
 	_, err = prepare()
-	requireTest(t, err != nil, "staging accepted a symlinked runtime workspace")
+	requireTest(t, err != nil, "staging accepted a symlinked resource")
 }
 
 func TestRuntimeResourcesRejectChangedAndExtraModules(t *testing.T) {
@@ -92,10 +87,10 @@ func TestBundledRuntimeHashReadOnly(t *testing.T) {
 	assets := os.DirFS(source)
 	before, err := os.ReadDir(source)
 	requireNoError(t, err)
-	full, err := bundledRuntimeSHA256(assets)
-	requireTest(t, err == nil && len(full) == 64, full, err)
+	bundle, err := readRuntimeAssets(context.Background(), assets)
+	requireTest(t, err == nil && len(bundle.id) == 64, bundle.id, err)
 	hash, err := BundledRuntimeHash(assets)
-	requireTest(t, err == nil && hash == full[:16], hash, err)
+	requireTest(t, err == nil && hash == bundle.id[:16], hash, err)
 	if after, err := os.ReadDir(source); err != nil || len(after) != len(before) || after[0].Name() != before[0].Name() {
 		t.Fatal(after, err)
 	}
@@ -124,4 +119,10 @@ func TestPrepareRuntimeResourcesStagesNativeAssetsAndRejectsPython(t *testing.T)
 			t.Fatalf("accepted Python asset %s: %v", name, err)
 		}
 	}
+}
+
+func verifyPreparedRuntimeResources(destination string, assets fs.FS) bool {
+	ctx := context.Background()
+	bundle, err := readRuntimeAssets(ctx, assets)
+	return err == nil && bundle.verify(ctx, destination)
 }

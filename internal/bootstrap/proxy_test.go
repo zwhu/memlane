@@ -1,4 +1,4 @@
-package aiinstaller
+package bootstrap
 
 import (
 	"net/http"
@@ -32,12 +32,14 @@ func TestParseScutilProxyAndMatching(t *testing.T) {
 	if !reflect.DeepEqual(cfg, want) {
 		t.Fatalf("proxy config = %+v, want %+v", cfg, want)
 	}
+	proxyFor := cfg.proxyFunc("bypass.test")
 	for _, tc := range []struct{ target, proxy string }{
 		{"https://example.test/simple/", want.HTTPSProxy},
 		{"https://127.0.0.1:8080/health", ""},
 		{"https://myhost.local/test", ""},
+		{"https://bypass.test/test", ""},
 	} {
-		u, err := cfg.ProxyURLFor(httptest.NewRequest(http.MethodGet, tc.target, nil))
+		u, err := proxyFor(httptest.NewRequest(http.MethodGet, tc.target, nil).URL)
 		var proxy string
 		if u != nil {
 			proxy = u.String()

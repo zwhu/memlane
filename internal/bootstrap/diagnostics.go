@@ -1,0 +1,164 @@
+package bootstrap
+
+import (
+	"archive/zip"
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/url"
+	"path/filepath"
+	"regexp"
+	"strings"
+)
+
+var diagnosticSecrets = regexp.MustCompile(`(?im)(authorization\s*[:=]\s*|(?:api[_-]?key|token|password|passwd|secret|credential|cookie)\s*["']?\s*[:=]\s*["']?)([^\r\n,;}]+)`)
+var diagnosticBearer = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[^\s"'<>]+`)
+var diagnosticTokens = regexp.MustCompile(`\b(?:sk-[A-Za-z0-9_-]{8,}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)\b`)
+var diagnosticProxyKV = regexp.MustCompile(`(?im)(\b(?:https?|all|ftp|socks)_proxy\b\s*[:=]\s*|\bproxy(?:[_-]?url|\s+url)?\s*[:=]\s*)(["']?)(?:(https?|socks(?:4a?|5h?))://[^\s"'<>,;]+|[^\s"'<>,;]+)(["']?)`)
+var diagnosticProxyConnect = regexp.MustCompile(`(?i)(\bproxyconnect\s+\w+\s*:\s*dial\s+\w+\s+)(?:\[[^\]]+\]:\d+|[^\s"'<>:;]+:\d+)`)
+var diagnosticProxyPhrase = regexp.MustCompile(`(?i)(\b(?:via|using|connecting\s+to|through)\s+proxy\s+)(["']?)(?:(https?|socks(?:4a?|5h?))://[^\s"'<>,;]+|[^\s"'<>,;]+)(["']?)`)
+var diagnosticSocksURLs = regexp.MustCompile(`(?i)\b(socks(?:4a?|5h?))://[^\s"'<>]+`)
+var diagnosticURLs = regexp.MustCompile(`(?i)https?://[^\s"'<>]+`)
+var diagnosticHomes = regexp.MustCompile(`/(?:Users|home)/[^\s"'<>]+`)
+
+func redactProxyAddress(re *regexp.Regexp, s string) string {
+	return re.ReplaceAllStringFunc(s, func(match string) string {
+		parts := re.FindStringSubmatch(match)
+		prefix, openQuote, scheme, closeQuote := parts[1], parts[2], parts[3], parts[4]
+		if scheme != "" {
+			openQuote += strings.ToLower(scheme) + "://"
+		}
+		return prefix + openQuote + "[代理已脱敏]" + closeQuote
+	})
+}
+
+// RedactInstallerText accepts installer output only. It is deliberately not a
+// collector: callers must never pass chat, memory, login files or environment
+// dumps. Proxy URLs (including socks5/socks5h/http/https userinfo and host:port)
+// and URL query/fragment/userinfo are removed even with unfamiliar key names.
+func RedactInstallerText(s string) string {
+	s = redactProxyAddress(diagnosticProxyKV, s)
+	s = diagnosticProxyConnect.ReplaceAllString(s, "${1}[代理已脱敏]")
+	s = redactProxyAddress(diagnosticProxyPhrase, s)
+	s = diagnosticSocksURLs.ReplaceAllStringFunc(s, func(raw string) string {
+		scheme, _, _ := strings.Cut(raw, "://")
+		return strings.ToLower(scheme) + "://[代理已脱敏]"
+	})
+	s = diagnosticURLs.ReplaceAllStringFunc(s, func(raw string) string {
+		u, err := url.Parse(raw)
+		if err != nil {
+			return "[URL已脱敏]"
+		}
+		scheme := strings.ToLower(u.Scheme)
+		switch {
+		case strings.Contains(strings.ToLower(u.Hostname()), "proxy"):
+			return scheme + "://[代理已脱敏]"
+		case u.User != nil:
+			return scheme + "://[已脱敏主机]" + u.Path
+		}
+		u.RawQuery, u.Fragment = "", ""
+		return u.String()
+	})
+	s = diagnosticSecrets.ReplaceAllString(s, "${1}[已脱敏]")
+	s = diagnosticBearer.ReplaceAllString(s, "${1} [已脱敏]")
+	s = diagnosticTokens.ReplaceAllString(s, "[已脱敏]")
+	return diagnosticHomes.ReplaceAllString(s, "[用户目录]")
+}
+
+type DiagnosticInput struct {
+	Operation    string   `json:"operation"`
+	Issue        string   `json:"issue"`
+	Stage        string   `json:"stage"`
+	Platform     string   `json:"platform"`
+	ExitCode     *int     `json:"exit_code"`
+	Error        string   `json:"error"`
+	InstallerLog string   `json:"installer_log"`
+	Actions      []string `json:"attempted_actions"`
+	Plan         *Plan    `json:"detection,omitempty"`
+}
+
+func ExportDiagnostic(path string, input DiagnosticInput) error {
+	if !filepath.IsAbs(path) {
+		return errors.New("absolute diagnostic export path required")
+	}
+	report, prompt, err := Diagnostics(input)
+	if err != nil {
+		return err
+	}
+	var out bytes.Buffer
+	bundle := zip.NewWriter(&out)
+	for _, file := range []struct{ name, body string }{
+		{"diagnostic.json", report}, {"agent-prompt.md", prompt},
+		{"README.txt", "仅包含脱敏安装上下文。修复后请在 Memlane 重新检测。\n"},
+	} {
+		header := &zip.FileHeader{Name: file.name, Method: zip.Deflate}
+		header.SetMode(0600)
+		stream, err := bundle.CreateHeader(header)
+		if err != nil {
+			return err
+		}
+		if _, err := io.WriteString(stream, file.body); err != nil {
+			return err
+		}
+	}
+	if err := bundle.Close(); err != nil {
+		return err
+	}
+	parent, err := filepath.EvalSymlinks(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	return atomicPrivateFile(filepath.Join(parent, filepath.Base(path)), out.Bytes())
+}
+
+func Diagnostics(input DiagnosticInput) (report, prompt string, err error) {
+	// Bound output size but retain the last failure lines. Caller may explicitly
+	// select more installer output in a future details view.
+	const limit = 32 * 1024
+	if len(input.InstallerLog) > limit {
+		input.InstallerLog = "[仅末尾32KiB]\n" + input.InstallerLog[len(input.InstallerLog)-limit:]
+	}
+	b, err := json.Marshal(input)
+	if err != nil {
+		return "", "", err
+	}
+	// Redact strings individually so replacing sensitive text cannot break JSON.
+	var tree any
+	decoder := json.NewDecoder(bytes.NewReader(b))
+	decoder.UseNumber()
+	if err := decoder.Decode(&tree); err != nil {
+		return "", "", err
+	}
+	b, err = json.MarshalIndent(redactJSON(tree), "", "  ")
+	if err != nil {
+		return "", "", err
+	}
+	report = string(b)
+	prompt = fmt.Sprintf(`请帮助排查 Memlane 首次安装失败。以下是应用生成的脱敏诊断；缺失字段表示尚未获得，不能推断成功。
+
+优先运行 /Applications/Memlane.app/Contents/MacOS/Memlane doctor --json 获取只读诊断。先只读核对失败步骤、依赖兼容性、来源与路径，列出已证事实、假设和未知。优先复用已有兼容依赖，不擅自升级、替换或新装。涉及新增下载、安装、升级、配置或进程变更时，先说明用途、版本、来源、大小、位置及影响，并取得用户确认。
+不要读取或复制凭证、登录文件、聊天记录、真实记忆内容，不创建替代日常库。保留已完成进度、原操作 ID 和累计失败次数。
+完成操作后用上面的诊断命令复查环境和服务。报告可复核的原因、操作结果和待验证项。
+
+诊断材料：
+%s`, report)
+	return report, prompt, nil
+}
+
+func redactJSON(value any) any {
+	switch v := value.(type) {
+	case string:
+		return RedactInstallerText(v)
+	case []any:
+		for i, item := range v {
+			v[i] = redactJSON(item)
+		}
+	case map[string]any:
+		for key, item := range v {
+			v[key] = redactJSON(item)
+		}
+	}
+	return value
+}

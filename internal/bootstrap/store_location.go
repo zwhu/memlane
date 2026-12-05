@@ -5,8 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
-
-	"github.com/zwhu/memlane/kit/aiinstaller"
 )
 
 // ProspectiveStoreRoot resolves the store for a runtime configuration that has
@@ -86,7 +84,7 @@ func PrepareDefaultStoreParent(root string) (string, error) {
 	if err := checkDefaultStoreParent(parent); err != nil {
 		return "", err
 	}
-	if err := aiinstaller.PreparePrivateDir(parent); err != nil {
+	if err := preparePrivateDir(parent); err != nil {
 		return "", err
 	}
 	return parent, checkDefaultStoreParent(parent)

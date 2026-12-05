@@ -28,7 +28,7 @@ func TestConnectSwitchStoreBinding(t *testing.T) {
 	host := agents.DetectedHost{Kind: agents.HostCodex, ProfileDir: profile, Detected: true}
 	env := onlyEnv("MEMLANE_STATE_DIR", state)
 	hostWrites := 0
-	connect := func(port int, reviewedSHA string) envelope {
+	connect := func(port int, reviewedSHA string) Envelope {
 		flags := map[string]string{}
 		if reviewedSHA != "" {
 			flags["apply"], flags["reviewed-sha"] = "true", reviewedSHA
@@ -45,11 +45,11 @@ func TestConnectSwitchStoreBinding(t *testing.T) {
 					return hooks.InstallHostConfig(opts)
 				},
 			},
-			envelope: &envelope{}, options: options{values: flags}, ctx: t.Context(),
+			Envelope: &Envelope{}, options: options{values: flags}, ctx: t.Context(),
 			config: runtimeConfig{Root: stores[port], Control: controlplane.Config{URL: "http://127.0.0.1:" + strconv.Itoa(port)}},
 		}
 		s.configureHostHooks(host.Kind, false)
-		return *s.envelope
+		return *s.Envelope
 	}
 	previewA := connect(18791, "")
 	failIf(t, previewA.Artifacts.ReviewedSHA == "", "expected Store A reviewed SHA")

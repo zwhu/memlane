@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -45,51 +44,19 @@ func writeChanged(path string, data []byte) error {
 	if err != nil {
 		return err
 	}
+	return publishTempFile(temp, path, data, false)
+}
+
+func publishTempFile(temp *os.File, path string, data []byte, sync bool) error {
 	defer os.Remove(temp.Name())
-	_, writeErr := temp.Write(data)
-	if err := errors.Join(writeErr, temp.Close()); err != nil {
+	_, err := temp.Write(data)
+	if sync {
+		err = errors.Join(err, temp.Sync())
+	}
+	if err := errors.Join(err, temp.Close()); err != nil {
 		return err
 	}
 	return os.Rename(temp.Name(), path)
-}
-
-func copySDK(source, target string) error {
-	return filepath.WalkDir(source, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		rel, err := filepath.Rel(source, path)
-		if err != nil {
-			return err
-		}
-		dest := filepath.Join(target, rel)
-		if entry.IsDir() {
-			if err := os.Mkdir(dest, 0755); err != nil {
-				return err
-			}
-			return os.Chmod(dest, 0755)
-		}
-		if entry.Type()&os.ModeSymlink != 0 {
-			link, err := os.Readlink(path)
-			if err != nil {
-				return err
-			}
-			return os.Symlink(link, dest)
-		}
-		info, err := entry.Info()
-		if err != nil {
-			return err
-		}
-		if !info.Mode().IsRegular() {
-			return fmt.Errorf("unsupported SDK file: %s", rel)
-		}
-		in, err := os.Open(path)
-		if err != nil {
-			return err
-		}
-		defer in.Close()
-		return copyExclusive(dest, info.Mode().Perm(), in, true)
-	})
 }
 
 func prepareMyGoSDK(root, manifestPath string) (string, error) {
@@ -117,8 +84,8 @@ func prepareMyGoSDK(root, manifestPath string) (string, error) {
 	}
 	sdk := filepath.Join(root, ".local/gopath/pkg/mod", manifest.Module+"@"+manifest.Version)
 	sdkDir := filepath.Join(root, ".local/mygo-sdk")
-	hash := fmt.Sprintf("%x", sha256.Sum256(manifestBytes))
-	name := manifest.Version + "-" + hash[:12]
+	hash := sha256.Sum256(manifestBytes)
+	name := fmt.Sprintf("%s-%x", manifest.Version, hash[:6])
 	target := filepath.Join(sdkDir, name)
 	patched := make(map[string][]byte, len(manifest.Files)+1)
 	for name, patch := range manifest.Files {
@@ -127,10 +94,10 @@ func prepareMyGoSDK(root, manifestPath string) (string, error) {
 		}
 		source := filepath.Join(sdk, name)
 		info, err := os.Stat(source)
-		if errors.Is(err, os.ErrNotExist) || (err == nil && !info.Mode().IsRegular()) {
+		switch {
+		case errors.Is(err, os.ErrNotExist), err == nil && !info.Mode().IsRegular():
 			return "", errors.New("MyGo SDK missing; run the documented bootstrap first")
-		}
-		if err != nil {
+		case err != nil:
 			return "", err
 		}
 		data, err := os.ReadFile(source)
@@ -165,13 +132,14 @@ func prepareMyGoSDK(root, manifestPath string) (string, error) {
 		}
 		defer os.RemoveAll(staging)
 		staged := filepath.Join(staging, "sdk")
-		if err := copySDK(sdk, staged); err != nil {
+		if err := (treeCopy{}).copy(sdk, staged); err != nil {
 			return "", err
 		}
+		stagedRoot := canonicalPath(staged)
 		for path, data := range patched {
 			dest := filepath.Join(staged, path)
 			// Never follow a module-cache symlink while applying the patch.
-			if !pathContains(canonicalPath(staged), canonicalPath(dest)) {
+			if !pathContains(stagedRoot, canonicalPath(dest)) {
 				return "", fmt.Errorf("MyGo overlay path escapes private SDK: %s", path)
 			}
 			if err := writeChanged(dest, data); err != nil {
@@ -184,13 +152,14 @@ func prepareMyGoSDK(root, manifestPath string) (string, error) {
 	} else if err != nil {
 		return "", err
 	}
+	invalidCopy := errors.New("Private MyGo SDK changed after preparation; do not build an unverified copy")
+	targetRoot := canonicalPath(target)
 	if _, err := os.Lstat(filepath.Join(target, ".prepared")); errors.Is(err, os.ErrNotExist) {
 		return "", errors.New("Incomplete private MyGo SDK; preserve it and inspect before cleanup")
 	}
-	invalidCopy := errors.New("Private MyGo SDK changed after preparation; do not build an unverified copy")
 	for path, expected := range patched {
 		file := filepath.Join(target, path)
-		if !isRegular(file, false) || !pathContains(canonicalPath(target), canonicalPath(file)) {
+		if !isRegular(file, false) || !pathContains(targetRoot, canonicalPath(file)) {
 			return "", invalidCopy
 		}
 		if actual, err := os.ReadFile(file); err != nil || !bytes.Equal(actual, expected) {
@@ -198,13 +167,13 @@ func prepareMyGoSDK(root, manifestPath string) (string, error) {
 		}
 	}
 	prefix := filepath.Join(sdkDir, "project-"+name)
-	replacement, _ := json.Marshal(canonicalPath(target))
+	replacement, _ := json.Marshal(targetRoot)
 	body := fmt.Appendf(projectMod, "\nreplace %s => %s\n", manifest.Module, replacement)
-	for _, file := range []struct {
-		ext  string
+	for _, project := range []struct {
+		path string
 		data []byte
-	}{{".mod", body}, {".sum", projectSum}} {
-		if err := writeChanged(prefix+file.ext, file.data); err != nil {
+	}{{prefix + ".mod", body}, {prefix + ".sum", projectSum}} {
+		if err := writeChanged(project.path, project.data); err != nil {
 			return "", err
 		}
 	}
@@ -227,11 +196,11 @@ func shellWords(input string) ([]string, error) {
 		case r == '\\' && quote != '\'':
 			escaped, started = true, true
 		case quote != 0:
-			if r == quote {
-				quote = 0
-			} else {
+			if r != quote {
 				word.WriteRune(r)
+				continue
 			}
+			quote = 0
 		case r == '\'' || r == '"':
 			quote, started = r, true
 		case unicode.IsSpace(r):
@@ -293,7 +262,7 @@ func withSDK(run func(string, []string) int) int {
 	return inRepo(func(root string) int {
 		env, err := withPatchedSDK(os.Environ(), root, filepath.Join(root, sdkManifestPath))
 		if err != nil {
-			return reportError(os.Stderr, err)
+			return printError(os.Stderr, 1, err)
 		}
 		return run(root, env)
 	})
@@ -308,7 +277,7 @@ func runMyGoSDK(args []string) int {
 		if err == nil {
 			err = syscall.Exec(bin, args[1:], env)
 		}
-		return reportError(os.Stderr, err)
+		return printError(os.Stderr, 1, err)
 	})
 }
 

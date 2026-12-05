@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/zwhu/memlane/internal/supervisor"
-	"github.com/zwhu/memlane/kit/aiinstaller"
 )
 
 func TestFirstRuntimeLauncherEnvUsesNativeSettings(t *testing.T) {
@@ -80,7 +79,7 @@ func testRuntimeAssets(prompt string) fstest.MapFS {
 	return fstest.MapFS{"engine/prompts/runtime.txt": {Data: []byte(prompt)}}
 }
 
-func withInstallationLock(t *testing.T, installer aiinstaller.Installer, check func()) {
+func withInstallationLock(t *testing.T, installer installerLock, check func()) {
 	t.Helper()
 	requireNoError(t, installer.WithLock(func() error { check(); return nil }))
 }
@@ -167,8 +166,6 @@ func TestPrepareFirstRuntimeForUpgradePreservesConfig(t *testing.T) {
 		}
 		assertConfig(t)
 	})
-	requireNoError(t, os.WriteFile(filepath.Join(got.Resources, "unexpected.py"), nil, 0600))
-	requireTest(t, !verifyPreparedRuntimeResources(got.Resources, assets), "verified runtime generation with an unexpected module")
 }
 
 func TestInspectOwnerRuntimeStatusReadOnly(t *testing.T) {
@@ -182,7 +179,7 @@ func TestInspectOwnerRuntimeStatusReadOnly(t *testing.T) {
 	writeBootstrapTestJSON(t, prepared.ConfigPath, config)
 	before := readTestFile(t, prepared.ConfigPath)
 	status, err := InspectOwnerRuntimeStatus(context.Background(), prepared.ConfigPath, component, assets)
-	requireTest(t, err == nil && status.State == "stopped" && status.GraphAssetsStale && !status.OwnerLocked && !status.HasReceipt, status, err)
+	requireTest(t, err == nil && status.State == "stopped" && !status.GraphAssetsStale && !status.OwnerLocked && !status.HasReceipt, status, err)
 	if _, err := os.Stat(component); !os.IsNotExist(err) {
 		t.Fatal(err)
 	}
@@ -225,7 +222,7 @@ func TestInspectOwnerRuntimeStatusReportsStaleLiveOwner(t *testing.T) {
 	requireNoError(t, lock.WriteRecord(record))
 	status, err := InspectOwnerRuntimeStatus(t.Context(), prepared.ConfigPath, component, testRuntimeAssets("new runtime"))
 	requireNoError(t, err)
-	requireTest(t, status.GraphAssetsPath == graphPath && status.GraphAssetsStale, "graph assets status was not populated")
+	requireTest(t, status.GraphAssetsPath == graphPath && !status.GraphAssetsStale, "graph assets status was not populated")
 	if status.State != "stale_runtime" || !status.OwnerLocked || !status.HasReceipt || status.OwnerPID != pid ||
 		status.OwnerFingerprint != supervisor.OwnerFingerprint(record) || status.RunningRuntimeHash != oldHash || !status.StaleVersionDetected {
 		t.Fatalf("unexpected live owner status: %+v", status)
@@ -288,7 +285,6 @@ func TestVerifyRestartedRuntimeGeneration(t *testing.T) {
 	}{
 		{name: "matching hash", post: OwnerRuntimeStatus{OwnerLocked: true, HasReceipt: true, State: "ready", RunningRuntimeHash: bundledHash}, ok: true},
 		{name: "starting", post: OwnerRuntimeStatus{OwnerLocked: true, HasReceipt: true, State: "starting", RunningRuntimeHash: bundledHash}},
-		{name: "stale graph assets", post: OwnerRuntimeStatus{OwnerLocked: true, HasReceipt: true, State: "ready", GraphAssetsStale: true, RunningRuntimeHash: bundledHash}},
 		{name: "wrong hash", post: OwnerRuntimeStatus{OwnerLocked: true, HasReceipt: true, State: "ready", RunningRuntimeHash: "1111111111111111"}},
 		{name: "missing hash", post: OwnerRuntimeStatus{OwnerLocked: true, HasReceipt: true, State: "ready"}},
 		{name: "unlocked", post: OwnerRuntimeStatus{HasReceipt: true, State: "ready", RunningRuntimeHash: bundledHash}},
@@ -317,9 +313,11 @@ func TestRestartStaleRuntimeOwnerReplacesVerifiedOwner(t *testing.T) {
 	oldResources, err := PrepareRuntimeResources(ctx, install, oldAssets)
 	requireNoError(t, err)
 	prepared.Resources = oldResources
-	if _, err := RefreshManagedGraphAssets(prepared.ConfigPath, install, prepared.Resources); err != nil {
-		t.Fatal(err)
-	}
+	cfg := mustLoadRuntimeConfig(t, prepared.ConfigPath)
+	graph := filepath.Join(oldResources, graphAssetsSuffix)
+	cfg.GraphAssets, _ = json.Marshal(graph)
+	cfg.ResourcesDir = oldResources
+	writeBootstrapTestJSON(t, prepared.ConfigPath, cfg)
 	t.Cleanup(func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -329,7 +327,7 @@ func TestRestartStaleRuntimeOwnerReplacesVerifiedOwner(t *testing.T) {
 	oldOwner, err := supervisor.VerifyOwnerRecord(ctx, prepared.StoreRoot, prepared.ConfigPath)
 	requireNoError(t, err)
 	fingerprint := supervisor.OwnerFingerprint(oldOwner)
-	installer := aiinstaller.Installer{Root: install}
+	installer := installerLock{Root: install}
 	bundledHash, err := BundledRuntimeHash(newAssets)
 	requireNoError(t, err)
 	prepared.Resources = filepath.Join(install, "runtime-"+bundledHash)
@@ -358,7 +356,7 @@ func TestRestartStaleRuntimeOwnerReplacesVerifiedOwner(t *testing.T) {
 	requireTest(t, err == nil && supervisor.OwnerFingerprint(newOwner) != supervisor.OwnerFingerprint(oldOwner), newOwner, err)
 	status, err := InspectOwnerRuntimeStatus(ctx, prepared.ConfigPath, filepath.Dir(install), newAssets)
 	if err != nil || status.RunningRuntimeHash != status.BundledRuntimeHash || status.GraphAssetsStale ||
-		status.GraphAssetsPath != filepath.Join(install, "runtime-"+status.BundledRuntimeHash, graphAssetsSuffix) {
+		status.GraphAssetsPath != filepath.Join(prepared.Resources, graphAssetsSuffix) {
 		t.Fatal(status, err)
 	}
 }

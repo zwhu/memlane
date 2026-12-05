@@ -17,12 +17,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/internal/supervisor"
 )
 
 const (
 	helperRunFlag       = "-test.run=^TestFirstRuntimeHelperProcess$"
-	testManagementToken = "synthetic-management-token"
+	testManagementToken = "synthetic-management-token-for-bootstrap-tests"
 )
 
 func managementHandler(next http.HandlerFunc) http.HandlerFunc {
@@ -127,12 +128,38 @@ func TestFirstRuntimeHelperProcess(t *testing.T) {
 	helperCheck(err, 7, "control listen error")
 
 	ctlMux := http.NewServeMux()
-	if mode == "launcher_native" {
+	if mode == "launcher_native" || mode == "launcher_hot_activation" {
 		ctlMux.HandleFunc("/api/health", managementHandler(testJSONResponse(map[string]any{
 			"gateway_ok": true, "engine_ok": true, "owner_pid": os.Getpid(),
 		})))
 	}
 	ctlMux.HandleFunc("/v1/projects", managementHandler(testJSONResponse(map[string]any{"revision": 1})))
+
+	if mode == "launcher_hot_activation" {
+		db, err := domain.OpenStore(filepath.Join(storeRoot, "memlane.sqlite3"))
+		helperCheck(err, 8, "open fixture generation store")
+		ctlMux.HandleFunc("POST /api/generation/activate", managementHandler(func(w http.ResponseWriter, r *http.Request) {
+			var request struct {
+				ID        string `json:"profile_id"`
+				Revision  int    `json:"revision"`
+				Expected  int    `json:"expected_revision"`
+				Operation string `json:"operation_id"`
+			}
+			cfg, cfgErr := loadFirstRuntimeConfig(configPath)
+			state, stateErr := db.GetGenerationConfiguration(r.Context())
+			if json.NewDecoder(r.Body).Decode(&request) != nil || cfgErr != nil || !cfg.First.Setup ||
+				stateErr != nil || state.Revision != request.Expected || request.Operation == "" ||
+				request.ID != state.NextProfileID || request.Revision != state.NextRevision {
+				http.Error(w, "invalid activation request", http.StatusBadRequest)
+				return
+			}
+			if err := db.SetActiveGeneration(r.Context(), request.ID, request.Revision); err != nil {
+				http.Error(w, "could not commit activation", http.StatusInternalServerError)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]bool{"active_committed": true})
+		}))
+	}
 
 	svcSrv := &http.Server{Handler: http.NewServeMux()}
 	ctlSrv := &http.Server{Handler: ctlMux}
@@ -172,55 +199,7 @@ func TestFirstRuntimeHelperProcess(t *testing.T) {
 		}
 	}
 
-	if mode == "launcher_activate" {
-		// Flip setup=false, write applied generation.json & client-state.json so FirstInitializationComplete passes.
-		rawCfg, err := os.ReadFile(configPath)
-		if err != nil {
-			os.Exit(8)
-		}
-		var cfgMap map[string]any
-		if err := json.Unmarshal(rawCfg, &cfgMap); err != nil {
-			os.Exit(9)
-		}
-		firstMap := cfgMap["first_install"].(map[string]any)
-		firstMap["setup"] = false
-		cfgMap["generation_mode"] = "provider"
-		cfgMap["model"] = "synthetic-model"
-		cfgMap["generation_file"] = filepath.Join(storeRoot, "generation.json")
-		if err := writeFirstRuntimeJSON(configPath, cfgMap); err != nil {
-			os.Exit(9)
-		}
-
-		generationPath := filepath.Join(storeRoot, "generation.json")
-		if _, err := os.Stat(generationPath); err == nil {
-			if err := updateActivationJSON(generationPath, map[string]any{"active": FirstGenerationReference{ID: "cand", Revision: 1}}); err != nil {
-				os.Exit(9)
-			}
-		} else {
-			gen := map[string]any{
-				"schema_version": 2, "active": FirstGenerationReference{ID: "cand", Revision: 1},
-				"profiles": map[string]any{"cand": []any{map[string]any{
-					"revision": 1, "profile": map[string]string{"mode": "provider", "model": "synthetic-model"},
-				}}},
-			}
-			if err := writeFirstRuntimeJSON(generationPath, gen); err != nil {
-				os.Exit(9)
-			}
-		}
-
-		clientState := map[string]any{
-			"schema_version":              1,
-			"initialization_completed_at": "2026-11-20T05:00:00Z",
-			"first_used_date":             "2026-11-20",
-			"first_used_timezone":         "UTC",
-		}
-		if err := writeFirstRuntimeJSON(filepath.Join(storeRoot, "client-state.json"), clientState); err != nil {
-			os.Exit(9)
-		}
-		rec.Phase = "ready"
-	} else {
-		rec.Phase = "first_install_setup"
-	}
+	rec.Phase = "first_install_setup"
 
 	helperCheck(lock.WriteRecord(rec), 10, "write ready owner failed")
 
