@@ -279,7 +279,7 @@ func (s *Server) knowledgeRecalls(w http.ResponseWriter, r *http.Request) {
 	if writeDomainError(w, err) {
 		return
 	}
-	if r.Pattern == "GET /v1/knowledge/recall-counts" {
+	if strings.HasSuffix(r.Pattern, "/recall-counts") {
 		writeJSON(w, 200, map[string]any{"started_at": since, "items": items})
 		return
 	}

@@ -171,7 +171,7 @@ func (s *Server) activateProfile(w http.ResponseWriter, r *http.Request) {
 	if !s.decodeBody(w, r, &in) {
 		return
 	}
-	if in.Profile != nil && r.Pattern == "PUT /v1/generation/next" {
+	if in.Profile != nil && strings.HasSuffix(r.Pattern, "/generation/next") {
 		s.selectNextGeneration(w, r, in)
 		return
 	}
@@ -305,7 +305,7 @@ func (s *Server) requireGenerationValidation(w http.ResponseWriter, ctx context.
 
 func writeActivationOutcome(w http.ResponseWriter, r *http.Request, receipt domain.GenerationHandoff, modelDigest, key string) {
 	switch {
-	case r.Pattern == "POST /v1/generation/handoffs":
+	case strings.HasSuffix(r.Pattern, "/handoffs"):
 		writeJSON(w, 200, map[string]any{"handoff": publicHandoff(receipt)})
 	case receipt.ActiveCommitted:
 		writeJSON(w, 200, map[string]any{"ok": true, "applied": true, "active_committed": true, "operation_id": receipt.OperationID,

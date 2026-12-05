@@ -22,6 +22,160 @@ import (
 	"github.com/zwhu/memlane/core/gateway/mcp"
 )
 
+type step1EventRecorder struct {
+	*httptest.ResponseRecorder
+	cancel context.CancelFunc
+}
+
+func (w step1EventRecorder) Flush() {
+	w.ResponseRecorder.Flush()
+	w.cancel()
+}
+
+func TestStep1APIRouteCompleteness(t *testing.T) {
+	probe := &controllableProbeEngine{
+		fakeEngine: newFakeEngine(),
+		probeFn: func(ctx context.Context, _ engine.ProbeRequest) (engine.ProbeResult, error) {
+			<-ctx.Done()
+			return engine.ProbeResult{}, ctx.Err()
+		},
+	}
+	s, store, _ := testServer(t, probe.configure)
+
+	t.Run("events", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/events", nil)
+		req.Header.Set("Authorization", "Bearer "+testManagement)
+		w := step1EventRecorder{ResponseRecorder: httptest.NewRecorder(), cancel: cancel}
+		s.Handler().ServeHTTP(w, req)
+		if w.Code != http.StatusOK || w.Header().Get("Content-Type") != "text/event-stream" ||
+			!w.Flushed || !strings.Contains(w.Body.String(), "event: connected\n") {
+			t.Fatalf("GET /api/events: status=%d headers=%v body=%s", w.Code, w.Header(), w.Body)
+		}
+	})
+
+	t.Run("project and common overrides", func(t *testing.T) {
+		type directory struct {
+			Projects []projectView `json:"projects"`
+			Common   projectView   `json:"common"`
+		}
+		const body = `{"agent_id":"agent","fields":{"access":"read"}}`
+		project := manageJSON[directory](t, s, http.MethodPut, "/api/projects/p/overrides", body, http.StatusOK)
+		if len(project.Projects) != 1 || project.Projects[0].ID != "p" {
+			t.Fatalf("project override did not return the project directory: %+v", project)
+		}
+		access := project.Projects[0].Overrides["agent"].Access
+		if access == nil || *access != domain.AccessRead {
+			t.Fatalf("project directory missing read override: %+v", project.Projects[0].Overrides)
+		}
+		common := manageJSON[directory](t, s, http.MethodPut, "/api/projects/general/overrides", body, http.StatusOK)
+		access = common.Common.Overrides["agent"].Access
+		if common.Common.ID != "general" || access == nil || *access != domain.AccessRead {
+			t.Fatalf("common directory missing read override: %+v", common.Common)
+		}
+	})
+
+	t.Run("knowledge recalls", func(t *testing.T) {
+		_, err := store.RecordRecallEvent(t.Context(), domain.RecallEventInput{
+			AgentID: "agent", EventID: "step1-recall", Channel: "explicit",
+			Hits: []domain.RecallHit{{DatasetID: "ds", DocumentID: "doc"}},
+		})
+		must(t, err)
+		events := manageJSON[struct {
+			Items []overviewRecall `json:"items"`
+		}](t, s, http.MethodGet, "/api/knowledge/recall-events", "", http.StatusOK)
+		if len(events.Items) != 1 || events.Items[0].EventID != "step1-recall" {
+			t.Fatalf("unexpected recall events: %+v", events.Items)
+		}
+		type recallCount struct {
+			DocumentID string `json:"document_id"`
+			Count      int64  `json:"count"`
+		}
+		want := recallCount{DocumentID: "doc", Count: 1}
+		const query = "?dataset_id=ds&document_id=doc"
+		if got := manageJSON[recallCount](t, s, http.MethodGet, "/api/knowledge/recalls"+query, "", http.StatusOK); got != want {
+			t.Fatalf("unexpected recall count: %+v", got)
+		}
+		counts := manageJSON[struct {
+			Items []recallCount `json:"items"`
+		}](t, s, http.MethodGet, "/api/knowledge/recall-counts"+query, "", http.StatusOK)
+		if len(counts.Items) != 1 || counts.Items[0] != want {
+			t.Fatalf("unexpected recall counts wrapper: %+v", counts)
+		}
+	})
+
+	t.Run("generation", func(t *testing.T) {
+		next, err := store.PutGenerationProfile(t.Context(), domain.GenerationProfile{
+			ProfileID: "step1-next", Mode: "agent_bridge", BridgeKind: "codex", Model: "test-next",
+		})
+		must(t, err)
+		draft, err := store.PutGenerationProfile(t.Context(), domain.GenerationProfile{
+			ProfileID: "step1-draft", Mode: "agent_bridge", BridgeKind: "codex", Model: "test-draft",
+		})
+		must(t, err)
+		selection := fmt.Sprintf(`"profile":{"id":%q,"revision":%d}`, next.ProfileID, next.Revision)
+		const generation = "/api/generation"
+		type selectionReceipt struct {
+			Recorded bool `json:"recorded"`
+			Result   struct {
+				Next generationRef `json:"next"`
+			} `json:"result"`
+		}
+		want := generationRef{ID: next.ProfileID, Revision: next.Revision}
+		selected := manageJSON[selectionReceipt](t, s, http.MethodPut, generation+"/next", "{"+selection+`,"operation_id":"step1-select"}`, http.StatusOK)
+		if selected.Result.Next != want {
+			t.Fatalf("unexpected next selection receipt: %+v", selected)
+		}
+		recorded := manageJSON[selectionReceipt](t, s, http.MethodGet, generation+"/operations/step1-select", "", http.StatusOK)
+		if !recorded.Recorded || recorded.Result.Next != want {
+			t.Fatalf("unexpected generation operation receipt: %+v", recorded)
+		}
+		deleted := manageJSON[struct {
+			Result struct {
+				ID      string `json:"id"`
+				Deleted bool   `json:"deleted"`
+			} `json:"result"`
+		}](t, s, http.MethodPost, generation+"/profiles/"+draft.ProfileID+"/delete",
+			fmt.Sprintf(`{"operation_id":"step1-delete","profile_revision":%d}`, draft.Revision), http.StatusOK)
+		if deleted.Result.ID != draft.ProfileID || !deleted.Result.Deleted {
+			t.Fatalf("unexpected profile deletion receipt: %+v", deleted)
+		}
+
+		const validations = generation + "/validations"
+		const validationID = "step1-validate"
+		started := manageJSON[struct {
+			OperationID string `json:"operation_id"`
+		}](t, s, http.MethodPost, validations, "{"+selection+`,"operation_id":"step1-validate"}`, http.StatusAccepted)
+		status := manageJSON[validationView](t, s, http.MethodGet, validations+"/"+validationID, "", http.StatusOK)
+		if started.OperationID != validationID || status.Reference != want || status.Status != "running" {
+			t.Fatalf("unexpected validation receipts: started=%+v status=%+v", started, status)
+		}
+		cancelled := manageJSON[testValidationCancellation](t, s, http.MethodDelete, validations+"/"+validationID, "", http.StatusOK)
+		if cancelled.Result.OperationID != validationID || !cancelled.Result.LocalProcessExited {
+			t.Fatalf("unexpected validation cancellation receipt: %+v", cancelled)
+		}
+
+		const handoffs = generation + "/handoffs"
+		listed := manageJSON[map[string]any](t, s, http.MethodGet, handoffs, "", http.StatusOK)
+		requireJSONFields(t, listed, map[string]any{"handoff": nil, "pending_sessions": float64(0), "running_sessions": float64(0)})
+		type handoffEnvelope struct {
+			Handoff struct {
+				OperationID string        `json:"operation_id"`
+				Status      string        `json:"status"`
+				Reference   generationRef `json:"reference"`
+			} `json:"handoff"`
+		}
+		applied := manageJSON[handoffEnvelope](t, s, http.MethodPost, handoffs, "{"+selection+`,"operation_id":"step1-handoff"}`, http.StatusOK)
+		if applied.Handoff.OperationID != "step1-handoff" || applied.Handoff.Status != "applied" || applied.Handoff.Reference != want {
+			t.Fatalf("unexpected handoff receipt: %+v", applied)
+		}
+		if got := manageJSON[handoffEnvelope](t, s, http.MethodGet, handoffs+"/step1-handoff", "", http.StatusOK); got != applied {
+			t.Fatalf("handoff lookup returned %+v, want %+v", got, applied)
+		}
+	})
+}
+
 func TestHealthMonitorAndDelegates(t *testing.T) {
 	delegate := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]string{"path": r.URL.Path})

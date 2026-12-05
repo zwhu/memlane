@@ -546,7 +546,7 @@ func (s *Server) projectACL(w http.ResponseWriter, r *http.Request) {
 	defer s.registryMu.Unlock()
 	id := r.PathValue("id")
 	targetKind := "project"
-	directory := r.Pattern == "PUT /v1/projects/{id}/overrides"
+	directory := strings.HasSuffix(r.Pattern, "/overrides")
 	p, err := s.store.GetProject(ctx, id)
 	if err != nil {
 		if !directory || !errors.Is(err, domain.ErrNotFound) {
