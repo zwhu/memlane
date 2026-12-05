@@ -21,11 +21,50 @@ import (
 	"github.com/zwhu/memlane/kit/agents"
 )
 
-func writeFakeHookTrustCLI(t *testing.T, path, respFile, counterFile string) string {
+func requireHookOK(t *testing.T, err error) {
 	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	if err != nil {
 		t.Fatal(err)
 	}
+}
+
+func openTestHookStore(t *testing.T) *domain.Store {
+	t.Helper()
+	store, err := domain.OpenStore(filepath.Join(t.TempDir(), "memlane.sqlite3"))
+	requireHookOK(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	return store
+}
+
+func newTestHookServer(t *testing.T, cfg gateway.Config) *gateway.Server {
+	t.Helper()
+	srv, err := gateway.NewServer(cfg)
+	requireHookOK(t, err)
+	return srv
+}
+
+func getTestHookJSON(t *testing.T, srv *gateway.Server, path string) map[string]any {
+	t.Helper()
+	code, body := doHTTPJSON(t, srv, http.MethodGet, path, "", mgmtHeaders())
+	if code != http.StatusOK {
+		t.Fatalf("GET %s = %d: %+v", path, code, body)
+	}
+	return body
+}
+
+func seedSavedHookReceipt(t *testing.T, store *domain.Store, key, user, session, entry string) {
+	t.Helper()
+	_, _, err := store.ReserveCaptureReceipt(t.Context(), domain.CaptureReceipt{
+		CaptureKey: key, UserID: user, DatasetID: "ds-1", SessionID: session,
+		MessageID: "m-1", PayloadSHA256: "sha-1", EntryType: "capture_qa",
+	})
+	requireHookOK(t, err)
+	requireHookOK(t, store.MarkCaptureReceiptSaved(t.Context(), key, entry))
+}
+
+func writeFakeHookTrustCLI(t *testing.T, path, respFile, counterFile string) string {
+	t.Helper()
+	requireHookOK(t, os.MkdirAll(filepath.Dir(path), 0o700))
 	counterLine := ""
 	if counterFile != "" {
 		counterLine = fmt.Sprintf("echo 1 >> %q\n", counterFile)
@@ -39,17 +78,11 @@ if [ "$1" != "app-server" ]; then exit 0; fi
   esac
 done
 `, counterLine, respFile)
-	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	requireHookOK(t, os.WriteFile(path, []byte(script), 0o700))
 	return path
 }
 
-func writeHooksListJSON(t *testing.T, path, hooksPath, hostKind string, specs []struct {
-	event       string
-	trustStatus string
-	enabled     bool
-}) {
+func writeHooksListJSON(t *testing.T, path, hooksPath, hostKind string, specs []hookTrustSpec) {
 	t.Helper()
 	items := make([]map[string]any, 0, len(specs))
 	for _, sp := range specs {
@@ -66,11 +99,20 @@ func writeHooksListJSON(t *testing.T, path, hooksPath, hostKind string, specs []
 		"id":     2,
 		"result": map[string]any{"data": []any{map[string]any{"hooks": items}}},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, raw, 0o600); err != nil {
-		t.Fatal(err)
+	requireHookOK(t, err)
+	requireHookOK(t, os.WriteFile(path, raw, 0o600))
+}
+
+type hookTrustSpec struct {
+	event, trustStatus string
+	enabled            bool
+}
+
+func enabledHookTrustSpecs(sessionStart, promptSubmit, postTool, postToolFailure, stop, compact, sessionEnd string) []hookTrustSpec {
+	return []hookTrustSpec{
+		{"SessionStart", sessionStart, true}, {"UserPromptSubmit", promptSubmit, true},
+		{"PostToolUse", postTool, true}, {"PostToolUseFailure", postToolFailure, true},
+		{"Stop", stop, true}, {"PreCompact", compact, true}, {"SessionEnd", sessionEnd, true},
 	}
 }
 
@@ -92,70 +134,30 @@ func TestConnectionsNeedsHookTrustOverridesHistoricalReceiptAndCaches(t *testing
 			t.Fatal(err)
 		}
 	}
-	if err := os.WriteFile(codexTOML, []byte("model = \"gpt-5.4\"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	requireHookOK(t, os.WriteFile(codexTOML, []byte("model = \"gpt-5.4\"\n"), 0o600))
 
 	codexRespFile := filepath.Join(home, "codex_hooks_list.json")
 	codexCountFile := filepath.Join(home, "codex_calls.log")
-	writeHooksListJSON(t, codexRespFile, codexHooks, agents.HostCodex, []struct {
-		event, trustStatus string
-		enabled            bool
-	}{
-		{"SessionStart", "untrusted", true},
-		{"UserPromptSubmit", "untrusted", true},
-		{"PostToolUse", "untrusted", true},
-		{"PostToolUseFailure", "modified", true},
-		{"Stop", "modified", true},
-		{"PreCompact", "modified", true},
-		{"SessionEnd", "trusted", true},
-	})
+	writeHooksListJSON(t, codexRespFile, codexHooks, agents.HostCodex, enabledHookTrustSpecs("untrusted", "untrusted", "untrusted", "modified", "modified", "modified", "trusted"))
 	codexBin := writeFakeHookTrustCLI(t, filepath.Join(binDir, "codex"), codexRespFile, codexCountFile)
 
 	traexRespFile := filepath.Join(home, "traex_hooks_list.json")
-	writeHooksListJSON(t, traexRespFile, traexHooks, agents.HostTraeX, []struct {
-		event, trustStatus string
-		enabled            bool
-	}{
-		{"SessionStart", "untrusted", true},
-		{"UserPromptSubmit", "untrusted", true},
-		{"PostToolUse", "untrusted", true},
-		{"PostToolUseFailure", "untrusted", true},
-		{"Stop", "untrusted", true},
-		{"PreCompact", "untrusted", true},
-		{"SessionEnd", "untrusted", true},
-	})
+	writeHooksListJSON(t, traexRespFile, traexHooks, agents.HostTraeX, enabledHookTrustSpecs("untrusted", "untrusted", "untrusted", "untrusted", "untrusted", "untrusted", "untrusted"))
 	traexBin := writeFakeHookTrustCLI(t, filepath.Join(binDir, "traecli"), traexRespFile, "")
 
 	eng := newContractMockEngine()
-	store, err := domain.OpenStore(filepath.Join(t.TempDir(), "memlane.sqlite3"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
-	if err := store.UpsertAgent(ctx, domain.Agent{ID: "agent-codex", Kind: agents.HostCodex, Name: "Codex", PrincipalID: "u-codex", DefaultAccess: domain.AccessMaintain}); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.UpsertAgent(ctx, domain.Agent{ID: "agent-traex", Kind: agents.HostTraeX, Name: "TRAE CLI", PrincipalID: "u-traex", DefaultAccess: domain.AccessMaintain}); err != nil {
-		t.Fatal(err)
-	}
+	store := openTestHookStore(t)
+	requireHookOK(t, store.UpsertAgent(ctx, domain.Agent{ID: "agent-codex", Kind: agents.HostCodex, Name: "Codex", PrincipalID: "u-codex", DefaultAccess: domain.AccessMaintain}))
+	requireHookOK(t, store.UpsertAgent(ctx, domain.Agent{ID: "agent-traex", Kind: agents.HostTraeX, Name: "TRAE CLI", PrincipalID: "u-traex", DefaultAccess: domain.AccessMaintain}))
 	// Seed historical saved receipts for BOTH hosts to prove needs_hook_trust never masks as healthy.
 	for _, item := range []struct{ key, user, sess string }{
 		{"hist-codex", "u-codex", "sess-codex-old"},
 		{"hist-traex", "u-traex", "sess-traex-old"},
 	} {
-		if _, _, err := store.ReserveCaptureReceipt(ctx, domain.CaptureReceipt{
-			CaptureKey: item.key, UserID: item.user, DatasetID: "ds-1", SessionID: item.sess,
-			MessageID: "m-1", PayloadSHA256: "sha-1", EntryType: "capture_qa",
-		}); err != nil {
-			t.Fatal(err)
-		}
-		if err := store.MarkCaptureReceiptSaved(ctx, item.key, "entry-"+item.key); err != nil {
-			t.Fatal(err)
-		}
+		seedSavedHookReceipt(t, store, item.key, item.user, item.sess, "entry-"+item.key)
 	}
 
-	srv, err := gateway.NewServer(gateway.Config{
+	srv := newTestHookServer(t, gateway.Config{
 		Store:           store,
 		Engine:          eng,
 		ManagementToken: contractMgmtToken,
@@ -176,16 +178,10 @@ func TestConnectionsNeedsHookTrustOverridesHistoricalReceiptAndCaches(t *testing
 			},
 		},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 
 	fetch := func(path string) map[string]map[string]any {
 		t.Helper()
-		code, resp := doHTTPJSON(t, srv, http.MethodGet, path, "", mgmtHeaders())
-		if code != http.StatusOK {
-			t.Fatalf("GET %s = %d: %+v", path, code, resp)
-		}
+		resp := getTestHookJSON(t, srv, path)
 		byID := map[string]map[string]any{}
 		for _, raw := range resp["connections"].([]any) {
 			row := raw.(map[string]any)
@@ -237,21 +233,8 @@ func TestConnectionsNeedsHookTrustOverridesHistoricalReceiptAndCaches(t *testing
 	}
 
 	// 4. Updating config.toml (simulating user running /hooks -> trust all) invalidates cache automatically without force=1.
-	writeHooksListJSON(t, codexRespFile, codexHooks, agents.HostCodex, []struct {
-		event, trustStatus string
-		enabled            bool
-	}{
-		{"SessionStart", "trusted", true},
-		{"UserPromptSubmit", "trusted", true},
-		{"PostToolUse", "trusted", true},
-		{"PostToolUseFailure", "trusted", true},
-		{"Stop", "trusted", true},
-		{"PreCompact", "trusted", true},
-		{"SessionEnd", "trusted", true},
-	})
-	if err := os.WriteFile(codexTOML, []byte("model = \"gpt-5.4\"\n# trusted in CLI\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeHooksListJSON(t, codexRespFile, codexHooks, agents.HostCodex, enabledHookTrustSpecs("trusted", "trusted", "trusted", "trusted", "trusted", "trusted", "trusted"))
+	requireHookOK(t, os.WriteFile(codexTOML, []byte("model = \"gpt-5.4\"\n# trusted in CLI\n"), 0o600))
 	byID = fetch("/v1/connections")
 	if calls := countCodexCalls(); calls != 3 {
 		t.Fatalf("config.toml change did not invalidate hook trust cache: calls = %d, want 3", calls)
@@ -320,9 +303,7 @@ func TestConnectionsHookBindingAgainstHistoricalReceipt(t *testing.T) {
 				}
 				extensionDir := filepath.Join(profile, "extensions", "memlane-cognee")
 				if tc.missingAsset {
-					if err := os.Remove(filepath.Join(extensionDir, "index.ts")); err != nil {
-						t.Fatal(err)
-					}
+					requireHookOK(t, os.Remove(filepath.Join(extensionDir, "index.ts")))
 				}
 				if tc.modifiedAsset {
 					writeHookStatusConfig(t, filepath.Join(extensionDir, "tools.ts"), "// modified extension")
@@ -371,17 +352,9 @@ func TestConnectionsHookBindingAgainstHistoricalReceipt(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if _, _, err := store.ReserveCaptureReceipt(ctx, domain.CaptureReceipt{
-				CaptureKey: "historical-binding", UserID: "u-binding", DatasetID: "ds-1", SessionID: "old-session",
-				MessageID: "m-1", PayloadSHA256: "sha-1", EntryType: "capture_qa",
-			}); err != nil {
-				t.Fatal(err)
-			}
-			if err := store.MarkCaptureReceiptSaved(ctx, "historical-binding", "entry-1"); err != nil {
-				t.Fatal(err)
-			}
+			seedSavedHookReceipt(t, store, "historical-binding", "u-binding", "old-session", "entry-1")
 			eng := newContractMockEngine()
-			srv, err := gateway.NewServer(gateway.Config{
+			srv := newTestHookServer(t, gateway.Config{
 				Store: store, Engine: eng, ManagementToken: contractMgmtToken, GatewayURL: gatewayExpectation,
 				DiscoveryOptions: agents.DiscoveryOptions{
 					Home: home, Kinds: []string{tc.host}, AppDirs: []string{home},
@@ -392,13 +365,7 @@ func TestConnectionsHookBindingAgainstHistoricalReceipt(t *testing.T) {
 					},
 				},
 			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			code, body := doHTTPJSON(t, srv, http.MethodGet, "/v1/connections?force=1", "", mgmtHeaders())
-			if code != http.StatusOK {
-				t.Fatalf("GET /v1/connections = %d: %+v", code, body)
-			}
+			body := getTestHookJSON(t, srv, "/v1/connections?force=1")
 			var row map[string]any
 			for _, item := range body["connections"].([]any) {
 				candidate := item.(map[string]any)
@@ -447,9 +414,7 @@ func TestReconcileManagedAgentBinding(t *testing.T) {
 	writeHookStatusConfig(t, newKey, "new-test-key")
 	check := func(err error) {
 		t.Helper()
-		if err != nil {
-			t.Fatal(err)
-		}
+		requireHookOK(t, err)
 	}
 	_, err := hooks.InstallHostConfig(hooks.InstallOptions{
 		Host: agents.HostPi, ProfileDir: profile, GatewayURL: gatewayURL, KeyFile: newKey, Apply: true,
@@ -475,7 +440,7 @@ func TestReconcileManagedAgentBinding(t *testing.T) {
 	for _, override := range overrides {
 		check(store.SetACLOverride(ctx, override))
 	}
-	srv, err := gateway.NewServer(gateway.Config{
+	srv := newTestHookServer(t, gateway.Config{
 		Store: store, Engine: newContractMockEngine(), ManagementToken: contractMgmtToken, GatewayURL: gatewayURL,
 		DiscoveryOptions: agents.DiscoveryOptions{
 			Home: home, Kinds: []string{agents.HostPi}, AppDirs: []string{home},
@@ -486,13 +451,9 @@ func TestReconcileManagedAgentBinding(t *testing.T) {
 			},
 		},
 	})
-	check(err)
 	connection := func() map[string]any {
 		t.Helper()
-		code, body := doHTTPJSON(t, srv, http.MethodGet, "/api/connections", "", mgmtHeaders())
-		if code != http.StatusOK {
-			t.Fatalf("GET /api/connections = %d: %+v", code, body)
-		}
+		body := getTestHookJSON(t, srv, "/api/connections")
 		for _, item := range body["connections"].([]any) {
 			if row := item.(map[string]any); row["instance_id"] == original.ID {
 				return row
@@ -577,9 +538,7 @@ func TestReconcileManagedAgentBinding(t *testing.T) {
 			agent := original
 			agent.ID = "agent-conflict"
 			agent.Kind, agent.RetiredAt, agent.Archived = tc.kind, tc.retiredAt, tc.archived
-			if err := store.UpsertAgent(ctx, agent); err != nil {
-				t.Fatal(err)
-			}
+			requireHookOK(t, store.UpsertAgent(ctx, agent))
 			post(t, agent.ID, agents.HostPi, newKey, profile, http.StatusConflict)
 			if got, err := store.GetAgent(ctx, agent.ID); err != nil || got != agent {
 				t.Fatalf("conflicting agent changed: %+v, %v", got, err)
@@ -606,15 +565,9 @@ func TestConnectionsHookTrustDoesNotCacheCanceledOrUnevaluatedProbe(t *testing.T
 	codexProfile := filepath.Join(home, ".codex")
 	codexHooks := filepath.Join(codexProfile, "hooks.json")
 	codexTOML := filepath.Join(codexProfile, "config.toml")
-	if err := os.MkdirAll(codexProfile, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(codexHooks, []byte(`{"hooks":{"Stop":[{"_memlane_managed":"memlane-hook","hooks":[{"type":"command","command":"'/bin/memlane' hook codex Stop","_memlane_managed":"memlane-hook"}]}]}}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(codexTOML, []byte("model = \"gpt-5.4\"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	requireHookOK(t, os.MkdirAll(codexProfile, 0o700))
+	requireHookOK(t, os.WriteFile(codexHooks, []byte(`{"hooks":{"Stop":[{"_memlane_managed":"memlane-hook","hooks":[{"type":"command","command":"'/bin/memlane' hook codex Stop","_memlane_managed":"memlane-hook"}]}]}}`), 0o600))
+	requireHookOK(t, os.WriteFile(codexTOML, []byte("model = \"gpt-5.4\"\n"), 0o600))
 
 	// External mode/response/marker files outside hookTrustFilesStamp so the cache key stays
 	// byte-for-byte identical between requests without force=1.
@@ -622,16 +575,11 @@ func TestConnectionsHookTrustDoesNotCacheCanceledOrUnevaluatedProbe(t *testing.T
 	startedFile := filepath.Join(home, "slow_started.txt")
 	respFile := filepath.Join(home, "codex_untrusted.json")
 	countFile := filepath.Join(home, "codex_calls.log")
-	writeHooksListJSON(t, respFile, codexHooks, agents.HostCodex, []struct {
-		event, trustStatus string
-		enabled            bool
-	}{
+	writeHooksListJSON(t, respFile, codexHooks, agents.HostCodex, []hookTrustSpec{
 		{"Stop", "untrusted", true},
 	})
 	codexBin := filepath.Join(binDir, "codex")
-	if err := os.MkdirAll(binDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	requireHookOK(t, os.MkdirAll(binDir, 0o700))
 	script := fmt.Sprintf(`#!/bin/sh
 if [ "$1" != "app-server" ]; then exit 0; fi
 echo 1 >> %q
@@ -656,30 +604,14 @@ while IFS= read -r line; do
   esac
 done
 `, countFile, modeFile, modeFile, startedFile, respFile)
-	if err := os.WriteFile(codexBin, []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	requireHookOK(t, os.WriteFile(codexBin, []byte(script), 0o700))
 
 	eng := newContractMockEngine()
-	store, err := domain.OpenStore(filepath.Join(t.TempDir(), "memlane.sqlite3"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
-	if err := store.UpsertAgent(ctx, domain.Agent{ID: "agent-codex", Kind: agents.HostCodex, Name: "Codex", PrincipalID: "u-codex", DefaultAccess: domain.AccessMaintain}); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := store.ReserveCaptureReceipt(ctx, domain.CaptureReceipt{
-		CaptureKey: "hist-codex-cache", UserID: "u-codex", DatasetID: "ds-1", SessionID: "sess-old",
-		MessageID: "m-1", PayloadSHA256: "sha-1", EntryType: "capture_qa",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.MarkCaptureReceiptSaved(ctx, "hist-codex-cache", "entry-1"); err != nil {
-		t.Fatal(err)
-	}
+	store := openTestHookStore(t)
+	requireHookOK(t, store.UpsertAgent(ctx, domain.Agent{ID: "agent-codex", Kind: agents.HostCodex, Name: "Codex", PrincipalID: "u-codex", DefaultAccess: domain.AccessMaintain}))
+	seedSavedHookReceipt(t, store, "hist-codex-cache", "u-codex", "sess-old", "entry-1")
 
-	srv, err := gateway.NewServer(gateway.Config{
+	srv := newTestHookServer(t, gateway.Config{
 		Store:           store,
 		Engine:          eng,
 		ManagementToken: contractMgmtToken,
@@ -698,9 +630,6 @@ done
 			},
 		},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 
 	countCalls := func() int {
 		raw, err := os.ReadFile(countFile)
@@ -721,9 +650,7 @@ done
 			t.Fatalf("GET /v1/connections = %d: %s", rec.Code, rec.Body.String())
 		}
 		var body map[string]any
-		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-			t.Fatal(err)
-		}
+		requireHookOK(t, json.Unmarshal(rec.Body.Bytes(), &body))
 		for _, raw := range body["connections"].([]any) {
 			row := raw.(map[string]any)
 			if row["instance_id"] == "agent-codex" {
@@ -735,9 +662,7 @@ done
 	}
 
 	// 1. Canceled request aborts mid-probe (Source:"none", ctx.Err()!=nil) -> must NOT pollute cache.
-	if err := os.WriteFile(modeFile, []byte("slow\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	requireHookOK(t, os.WriteFile(modeFile, []byte("slow\n"), 0o600))
 	cancelCtx, cancel := context.WithCancel(ctx)
 	rowCh := make(chan map[string]any, 1)
 	go func() {
@@ -764,9 +689,7 @@ done
 	}
 
 	// 2. Non-canceled probe that exits without response (Evaluated:false, Source:"none") -> must NOT pollute cache.
-	if err := os.WriteFile(modeFile, []byte("fail\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	requireHookOK(t, os.WriteFile(modeFile, []byte("fail\n"), 0o600))
 	row = getCodexRow(ctx)
 	if row["needs_hook_trust"] != nil {
 		t.Fatalf("unevaluated probe should not flag needs_hook_trust, got %+v", row)
@@ -776,9 +699,7 @@ done
 	}
 
 	// 3. Immediate next normal request (no force=1, identical file stamp) MUST re-probe and return real untrusted state.
-	if err := os.WriteFile(modeFile, []byte("untrusted\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	requireHookOK(t, os.WriteFile(modeFile, []byte("untrusted\n"), 0o600))
 	row = getCodexRow(ctx)
 	capState, _ := row["capture"].(map[string]any)
 	if row["needs_hook_trust"] != true || row["untrusted_hook_count"] != float64(1) || capState == nil || capState["state"] != "needs_hook_trust" {
@@ -866,14 +787,10 @@ func TestConnectionsHookOwnershipThroughInstallAndUninstall(t *testing.T) {
 				t.Fatal(err)
 			}
 			raw, err := os.ReadFile(active)
-			if err != nil {
-				t.Fatal(err)
-			}
+			requireHookOK(t, err)
 			// The separate user-only group and its stale marker survive the round trip.
 			got, err := agents.ParseJSONC(raw)
-			if err != nil {
-				t.Fatal(err)
-			}
+			requireHookOK(t, err)
 			want, err := agents.ParseJSONC([]byte(userOnly))
 			if err != nil || !reflect.DeepEqual(got, want) {
 				t.Fatalf("user config changed: %s, error %v", raw, err)
@@ -976,9 +893,7 @@ func TestConnectionsLastHookErrorForRecallKeepsCaptureStatus(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.store.MarkCaptureReceiptSaved(t.Context(), "saved-hook-diagnostics", "saved-entry"); err != nil {
-		t.Fatal(err)
-	}
+	requireHookOK(t, h.store.MarkCaptureReceiptSaved(t.Context(), "saved-hook-diagnostics", "saved-entry"))
 	h.setACL(`{"access":"none"}`)
 	h.hook("/recall", "", http.StatusForbidden, "dataset_read_denied")
 	row := h.assertDiagnostic("/recall", "dataset_read_denied", "healthy")
@@ -989,14 +904,10 @@ func TestConnectionsLastHookErrorForRecallKeepsCaptureStatus(t *testing.T) {
 	// Grant read directly so the successful recall itself has to clear the record.
 	access := domain.AccessRead
 	override := domain.ACLOverride{TargetKind: "project", TargetID: h.project.ID, AgentID: h.agent.ID, Access: &access}
-	if err := h.store.SetACLOverride(t.Context(), override); err != nil {
-		t.Fatal(err)
-	}
+	requireHookOK(t, h.store.SetACLOverride(t.Context(), override))
 	h.hook("/recall", "", http.StatusOK, "")
 	access = domain.AccessNone
-	if err := h.store.SetACLOverride(t.Context(), override); err != nil {
-		t.Fatal(err)
-	}
+	requireHookOK(t, h.store.SetACLOverride(t.Context(), override))
 	if rec := h.connection()["last_hook_error"]; rec != nil {
 		t.Fatalf("successful recall did not clear read denial: %+v", rec)
 	}
@@ -1010,9 +921,7 @@ func TestConnectionsLastHookErrorRequiresAssociatedAuthenticatedHook(t *testing.
 	h.assertClear()
 
 	unlinked := filepath.Join(filepath.Dir(h.workspace), hookErrorUnlinked)
-	if err := os.Mkdir(unlinked, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	requireHookOK(t, os.Mkdir(unlinked, 0o700))
 	for _, tc := range []struct{ path, reason string }{
 		{"/ingest", "project_access_denied"},
 		{"/recall", "dataset_read_denied"},
@@ -1047,9 +956,7 @@ func TestConnectionsLastHookErrorClearsWhenPolicyChanges(t *testing.T) {
 		h.assertDiagnostic("/ingest", "dataset_write_denied", "project_write_denied")
 		result, err := h.store.DB().ExecContext(t.Context(), `UPDATE acl_overrides SET access='maintain'
 			WHERE target_kind='project' AND target_id=? AND agent_id=?`, h.project.ID, h.agent.ID)
-		if err != nil {
-			t.Fatal(err)
-		}
+		requireHookOK(t, err)
 		if changed, err := result.RowsAffected(); err != nil || changed != 1 {
 			t.Fatalf("live ACL update changed %d rows: %v", changed, err)
 		}
@@ -1121,15 +1028,11 @@ func TestConnectionsReconcileBindingClearsHookErrors(t *testing.T) {
 			h.hook("/recall", "", http.StatusForbidden, "dataset_read_denied")
 			originalBinding := piHookErrorBindingPath(h.agent.HostProfile)
 			info, err := os.Stat(originalBinding)
-			if err != nil {
-				t.Fatal(err)
-			}
+			requireHookOK(t, err)
 			request := map[string]any{"id": h.agent.ID, "kind": h.agent.Kind, "reconcile": true}
 			reconcile := func() {
 				body, err := json.Marshal(request)
-				if err != nil {
-					t.Fatal(err)
-				}
+				requireHookOK(t, err)
 				h.request(http.MethodPost, "/api/agents", string(body), mgmtHeaders(), http.StatusOK, "")
 			}
 			reconcile()
@@ -1150,9 +1053,7 @@ func TestConnectionsReconcileBindingClearsHookErrors(t *testing.T) {
 				t.Fatal(err)
 			}
 			// Keep the original mtime so config inspection cannot clear the slots on its own.
-			if err := os.Chtimes(piHookErrorBindingPath(profile), info.ModTime(), info.ModTime()); err != nil {
-				t.Fatal(err)
-			}
+			requireHookOK(t, os.Chtimes(piHookErrorBindingPath(profile), info.ModTime(), info.ModTime()))
 			reconcile()
 			h.assertClear()
 		})
@@ -1168,13 +1069,9 @@ func TestConnectionsHookConfigRewriteClearsPreUpdateDenial(t *testing.T) {
 	changed := time.UnixMicro(int64(math.Round(at*1e6)) + 1)
 	binding := piHookErrorBindingPath(h.agent.HostProfile)
 	data, err := os.ReadFile(binding)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireHookOK(t, err)
 	writeHookStatusConfig(t, binding, string(data)+"\n")
-	if err := os.Chtimes(binding, changed, changed); err != nil {
-		t.Fatal(err)
-	}
+	requireHookOK(t, os.Chtimes(binding, changed, changed))
 	h.assertClear()
 }
 
@@ -1185,9 +1082,7 @@ func TestConnectionsLastHookErrorClearsOnProjectDeletionAndAgentRetirement(t *te
 		h.hook("/ingest", "", http.StatusForbidden, "dataset_write_denied")
 		h.assertDiagnostic("/ingest", "dataset_write_denied", "project_write_denied")
 		h.request(http.MethodDelete, hookErrorProjectPath, "", mgmtHeaders(), http.StatusNoContent, "")
-		if err := h.store.UpsertProject(t.Context(), h.project); err != nil {
-			t.Fatal(err)
-		}
+		requireHookOK(t, h.store.UpsertProject(t.Context(), h.project))
 		access := domain.AccessRead
 		if err := h.store.SetACLOverride(t.Context(), domain.ACLOverride{
 			TargetKind: "project", TargetID: h.project.ID, AgentID: h.agent.ID, Access: &access,
@@ -1206,9 +1101,7 @@ func TestConnectionsLastHookErrorClearsOnProjectDeletionAndAgentRetirement(t *te
 			t.Fatalf("retired agent still returned in connections: %+v", row)
 		}
 		h.hook("/ingest", "", http.StatusForbidden, "agent_retired")
-		if err := h.store.UpsertAgent(t.Context(), h.agent); err != nil {
-			t.Fatal(err)
-		}
+		requireHookOK(t, h.store.UpsertAgent(t.Context(), h.agent))
 		h.assertClear()
 	})
 }
@@ -1233,9 +1126,7 @@ func newHookErrorHarness(t *testing.T, protected bool) *hookErrorHarness {
 	home := t.TempDir()
 	profile := filepath.Join(home, "pi-profile")
 	workspace := filepath.Join(home, hookErrorWorkspace)
-	if err := os.Mkdir(workspace, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	requireHookOK(t, os.Mkdir(workspace, 0o700))
 	executable := writeSyntheticExecutable(t, filepath.Join(home, "bin", "pi"))
 	keyFile := filepath.Join(home, "pi.key")
 	writeHookStatusConfig(t, keyFile, hookErrorToken+"\n")
@@ -1249,9 +1140,7 @@ func newHookErrorHarness(t *testing.T, protected bool) *hookErrorHarness {
 		ID: hookErrorAgentID, Kind: agents.HostPi, Name: "Pi", PrincipalID: "u-diagnostic",
 		DefaultAccess: domain.AccessMaintain, KeyFile: keyFile, HostProfile: profile,
 	}
-	if err := store.UpsertAgent(t.Context(), agent); err != nil {
-		t.Fatal(err)
-	}
+	requireHookOK(t, store.UpsertAgent(t.Context(), agent))
 	project := domain.Project{
 		ID: hookErrorProjectID, Name: "Hook diagnostics", DatasetID: "hook-diagnostics-dataset",
 		AutoCapture: true, Aliases: []string{workspace},
@@ -1259,11 +1148,9 @@ func newHookErrorHarness(t *testing.T, protected bool) *hookErrorHarness {
 	if protected {
 		project.DatasetName = "ml-user-profiles"
 	}
-	if err := store.UpsertProject(t.Context(), project); err != nil {
-		t.Fatal(err)
-	}
+	requireHookOK(t, store.UpsertProject(t.Context(), project))
 	eng := newContractMockEngine()
-	srv, err := gateway.NewServer(gateway.Config{
+	srv := newTestHookServer(t, gateway.Config{
 		Store: store, Engine: eng, ManagementToken: contractMgmtToken, GatewayURL: hookErrorGatewayURL,
 		DiscoveryOptions: agents.DiscoveryOptions{
 			Home: home, Kinds: []string{agents.HostPi}, AppDirs: []string{home},
@@ -1274,9 +1161,6 @@ func newHookErrorHarness(t *testing.T, protected bool) *hookErrorHarness {
 			},
 		},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
 	h := &hookErrorHarness{t: t, srv: srv, store: store, agent: agent, project: project, workspace: workspace}
 	assertHookConnection(t, h.connection(), agents.HostPi, "configured_pending_new_session", false)
@@ -1370,11 +1254,7 @@ func (h *hookErrorHarness) assertClear() {
 
 func openHookConnectionStore(t *testing.T) *domain.Store {
 	t.Helper()
-	store, err := domain.OpenStore(filepath.Join(t.TempDir(), "memlane.sqlite3"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
+	store := openTestHookStore(t)
 	for _, host := range []string{agents.HostCodex, agents.HostTraeX, agents.HostTraeIDE, agents.HostAntigravity} {
 		if err := store.UpsertAgent(context.Background(), domain.Agent{
 			ID: "agent-" + host, Kind: host, Name: host, PrincipalID: "u-hook", DefaultAccess: domain.AccessMaintain,
@@ -1389,7 +1269,7 @@ func hookConnectionHarness(t *testing.T, host string, store *domain.Store, eng *
 	t.Helper()
 	profile := t.TempDir()
 	executable := writeSyntheticExecutable(t, filepath.Join(profile, "bin", "host"))
-	srv, err := gateway.NewServer(gateway.Config{
+	srv := newTestHookServer(t, gateway.Config{
 		Store: store, Engine: eng, ManagementToken: contractMgmtToken,
 		DiscoveryOptions: agents.DiscoveryOptions{
 			Home: profile, Kinds: []string{host}, AppDirs: []string{profile},
@@ -1400,15 +1280,9 @@ func hookConnectionHarness(t *testing.T, host string, store *domain.Store, eng *
 			},
 		},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	return func() map[string]any {
 		t.Helper()
-		code, body := doHTTPJSON(t, srv, http.MethodGet, "/v1/connections?force=1", "", mgmtHeaders())
-		if code != http.StatusOK {
-			t.Fatalf("GET /v1/connections = %d: %+v", code, body)
-		}
+		body := getTestHookJSON(t, srv, "/v1/connections?force=1")
 		for _, item := range body["connections"].([]any) {
 			row := item.(map[string]any)
 			if row["instance_id"] == "agent-"+host {
@@ -1422,12 +1296,8 @@ func hookConnectionHarness(t *testing.T, host string, store *domain.Store, eng *
 
 func writeHookStatusConfig(t *testing.T, path, content string) {
 	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	requireHookOK(t, os.MkdirAll(filepath.Dir(path), 0o700))
+	requireHookOK(t, os.WriteFile(path, []byte(content), 0o600))
 }
 
 func assertHookConnection(t *testing.T, row map[string]any, host, status string, repair bool) {
@@ -1456,9 +1326,7 @@ func TestCustomHookBinaryInConnectionAndConflictDiagnostics(t *testing.T) {
 			rows = append(rows, map[string]string{"type": "command", "command": command})
 		}
 		raw, err := json.Marshal(map[string]any{"hooks": map[string]any{"Stop": []any{map[string]any{"hooks": rows}}}})
-		if err != nil {
-			t.Fatal(err)
-		}
+		requireHookOK(t, err)
 		writeHookStatusConfig(t, hookPath, string(raw))
 	}
 	writeHooks(current, thirdParty)
@@ -1475,26 +1343,16 @@ func TestCustomHookBinaryInConnectionAndConflictDiagnostics(t *testing.T) {
 			})
 		}
 		raw, err := json.Marshal(map[string]any{"id": 2, "result": map[string]any{"hooks": items}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(responsePath, append(raw, '\n'), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		requireHookOK(t, err)
+		requireHookOK(t, os.WriteFile(responsePath, append(raw, '\n'), 0o600))
 	}
 	writeRPC(false)
 	codexBin := writeFakeHookTrustCLI(t, filepath.Join(home, "bin", "codex"), responsePath, "")
-	store, err := domain.OpenStore(filepath.Join(t.TempDir(), "memlane.sqlite3"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
-	if err := store.UpsertAgent(ctx, domain.Agent{ID: "codex-beta", Kind: agents.HostCodex, Name: "Codex", HostProfile: profile}); err != nil {
-		t.Fatal(err)
-	}
+	store := openTestHookStore(t)
+	requireHookOK(t, store.UpsertAgent(ctx, domain.Agent{ID: "codex-beta", Kind: agents.HostCodex, Name: "Codex", HostProfile: profile}))
 	eng := newContractMockEngine()
 	selectedBinary := " "
-	server, err := gateway.NewServer(gateway.Config{
+	server := newTestHookServer(t, gateway.Config{
 		Store: store, Engine: eng, ManagementToken: contractMgmtToken,
 		HookBinaryPath: binary, HookBinaryPathFn: func(_, _ string) string { return selectedBinary },
 		DiscoveryOptions: agents.DiscoveryOptions{
@@ -1502,15 +1360,9 @@ func TestCustomHookBinaryInConnectionAndConflictDiagnostics(t *testing.T) {
 			RuntimeOverrides: map[string]agents.HostOverride{agents.HostCodex: {Executable: codexBin, ProfileDir: profile}},
 		},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	fetch := func(path string) map[string]any {
 		t.Helper()
-		code, body := doHTTPJSON(t, server, http.MethodGet, path, "", mgmtHeaders())
-		if code != http.StatusOK {
-			t.Fatalf("GET %s = %d: %+v", path, code, body)
-		}
+		body := getTestHookJSON(t, server, path)
 		return body
 	}
 	connection := func() map[string]any {
@@ -1554,11 +1406,7 @@ func TestCustomHookBinaryInConnectionAndConflictDiagnostics(t *testing.T) {
 func TestConnectionAndConflictDiagnosticsUseEachSyncedBinary(t *testing.T) {
 	ctx := context.Background()
 	home, cacheRoot := t.TempDir(), t.TempDir()
-	store, err := domain.OpenStore(filepath.Join(t.TempDir(), "memlane.sqlite3"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
+	store := openTestHookStore(t)
 	hostKinds := []string{agents.HostCodex, agents.HostTraeX}
 	binaries := []string{"/opt/cognee-codex-hook", "/opt/cognee-trae-hook"}
 	overrides := make(map[string]agents.HostOverride)
@@ -1580,23 +1428,15 @@ func TestConnectionAndConflictDiagnosticsUseEachSyncedBinary(t *testing.T) {
 			{"key": path + ":stop:0:0", "command": own, "trustStatus": "untrusted"},
 			{"key": path + ":stop:0:1", "command": other, "trustStatus": "modified"},
 		}}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(resp, append(raw, '\n'), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		requireHookOK(t, err)
+		requireHookOK(t, os.WriteFile(resp, append(raw, '\n'), 0o600))
 		bin := writeFakeHookTrustCLI(t, filepath.Join(home, "bin", kind), resp, "")
 		overrides[kind] = agents.HostOverride{Executable: bin, ProfileDir: profile}
-		if err := store.UpsertAgent(ctx, domain.Agent{ID: "agent-" + kind, Kind: kind, Name: kind, HostProfile: profile}); err != nil {
-			t.Fatal(err)
-		}
+		requireHookOK(t, store.UpsertAgent(ctx, domain.Agent{ID: "agent-" + kind, Kind: kind, Name: kind, HostProfile: profile}))
 	}
-	if err := hooks.RecordSyncedHookBinaries(cacheRoot, synced); err != nil {
-		t.Fatal(err)
-	}
+	requireHookOK(t, hooks.RecordSyncedHookBinaries(cacheRoot, synced))
 	eng := newContractMockEngine()
-	server, err := gateway.NewServer(gateway.Config{
+	server := newTestHookServer(t, gateway.Config{
 		Store: store, Engine: eng, ManagementToken: contractMgmtToken,
 		HookBinaryPath: "/usr/local/bin/memlane",
 		HookBinaryPathFn: func(kind, profile string) string {
@@ -1606,13 +1446,7 @@ func TestConnectionAndConflictDiagnosticsUseEachSyncedBinary(t *testing.T) {
 			Home: home, Kinds: hostKinds, Environ: func(string) string { return "" }, RuntimeOverrides: overrides,
 		},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	code, body := doHTTPJSON(t, server, http.MethodGet, "/api/connections", "", mgmtHeaders())
-	if code != http.StatusOK {
-		t.Fatalf("connections HTTP %d: %+v", code, body)
-	}
+	body := getTestHookJSON(t, server, "/api/connections")
 	rows := body["connections"].([]any)
 	if len(rows) != 2 {
 		t.Fatalf("expected two connections, got %+v", rows)
@@ -1624,10 +1458,7 @@ func TestConnectionAndConflictDiagnosticsUseEachSyncedBinary(t *testing.T) {
 			t.Errorf("only this host's own binary should require trust: %+v", row)
 		}
 	}
-	code, body = doHTTPJSON(t, server, http.MethodGet, "/api/agents/conflicts", "", mgmtHeaders())
-	if code != http.StatusOK {
-		t.Fatalf("conflicts HTTP %d: %+v", code, body)
-	}
+	body = getTestHookJSON(t, server, "/api/agents/conflicts")
 	for key, use := range map[string]func(expected) string{
 		"managed_legacy":        func(c expected) string { return c.own },
 		"third_party_conflicts": func(c expected) string { return c.other },

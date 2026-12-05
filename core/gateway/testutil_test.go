@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -263,6 +264,12 @@ func must(t *testing.T, err error) {
 	}
 }
 
+func recordTestRequest(handler http.Handler, req *http.Request) *httptest.ResponseRecorder {
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	return w
+}
+
 func request(t *testing.T, s *Server, method, path, body string, headers map[string]string, want int) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
@@ -272,8 +279,7 @@ func request(t *testing.T, s *Server, method, path, body string, headers map[str
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
-	w := httptest.NewRecorder()
-	s.Handler().ServeHTTP(w, req)
+	w := recordTestRequest(s.Handler(), req)
 	if w.Code != want {
 		t.Fatalf("%s %s: got %d want %d (%s)", method, path, w.Code, want, w.Body)
 	}
@@ -285,11 +291,35 @@ func manage(t *testing.T, s *Server, method, path, body string, want int) *httpt
 	return request(t, s, method, path, body, map[string]string{"Authorization": "Bearer " + testManagement}, want)
 }
 
+func grantTestProject(t *testing.T, s *Server, access domain.AccessLevel) {
+	t.Helper()
+	manage(t, s, http.MethodPut, "/api/projects/p/acl/agent", fmt.Sprintf(`{"access":%q}`, access), http.StatusOK)
+}
+
+func manageJSON[T any](t *testing.T, s *Server, method, path, body string, want int) T {
+	t.Helper()
+	return decodeResponse[T](t, manage(t, s, method, path, body, want))
+}
+
 func decodeResponse[T any](t *testing.T, w *httptest.ResponseRecorder) T {
 	t.Helper()
+	return decodeTestJSON[T](t, w.Body.Bytes())
+}
+
+func decodeTestJSON[T any](t *testing.T, data []byte) T {
+	t.Helper()
 	var out T
-	must(t, json.Unmarshal(w.Body.Bytes(), &out))
+	must(t, json.Unmarshal(data, &out))
 	return out
+}
+
+func requireJSONFields(t *testing.T, got, want map[string]any) {
+	t.Helper()
+	for key, value := range want {
+		if !reflect.DeepEqual(got[key], value) {
+			t.Fatalf("response field %q = %#v, want %#v (response: %+v)", key, got[key], value, got)
+		}
+	}
 }
 
 func requireCode(t *testing.T, w *httptest.ResponseRecorder, code string) {

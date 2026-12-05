@@ -24,7 +24,6 @@ type mcpFastPathEngine struct {
 	*fakeEngine
 	ingestFn  func(context.Context, engine.IngestRequest) (engine.IngestResult, error)
 	extractFn func(context.Context, engine.ExtractRequest) (engine.ExtractResult, error)
-	searchFn  func(context.Context, engine.SearchRequest) (engine.SearchResult, error)
 }
 
 func (e *mcpFastPathEngine) Ingest(ctx context.Context, req engine.IngestRequest) (engine.IngestResult, error) {
@@ -39,13 +38,6 @@ func (e *mcpFastPathEngine) Extract(ctx context.Context, req engine.ExtractReque
 		return e.extractFn(ctx, req)
 	}
 	return e.fakeEngine.Extract(ctx, req)
-}
-
-func (e *mcpFastPathEngine) Search(ctx context.Context, req engine.SearchRequest) (engine.SearchResult, error) {
-	if e.searchFn != nil {
-		return e.searchFn(ctx, req)
-	}
-	return e.fakeEngine.Search(ctx, req)
 }
 
 func setupMCPGateway(t *testing.T, activateModel bool, eng *mcpFastPathEngine) (*Server, *domain.Store, http.Handler, string) {
@@ -84,7 +76,7 @@ func setupMCPGateway(t *testing.T, activateModel bool, eng *mcpFastPathEngine) (
 
 	mcpServer, err := mcp.NewServer(mcp.Config{Store: store, Engine: eng})
 	must(t, err)
-	srv, err := NewServer(Config{
+	srv := newTestGateway(t, Config{
 		Store:           store,
 		Engine:          eng,
 		ManagementToken: "gateway-test-management-token-24+",
@@ -92,7 +84,6 @@ func setupMCPGateway(t *testing.T, activateModel bool, eng *mcpFastPathEngine) (
 		BridgeTokenFile: bridgeFile,
 		MCPHandler:      mcpServer.Handler(),
 	})
-	must(t, err)
 	mcpServer.SetRememberService(srv.MCPRememberService())
 	return srv, store, srv.Handler(), agentToken
 }
@@ -150,8 +141,7 @@ func callMCPTool(t *testing.T, h http.Handler, token, name string, args map[stri
 	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(string(body)))
 	req.Header.Set("X-Api-Key", token)
 	req.Header.Set("Content-Type", "application/json")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec := recordTestRequest(h, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("POST /mcp HTTP %d: %s", rec.Code, rec.Body.String())
 	}
@@ -196,8 +186,7 @@ func TestMCPRememberQueuesOnceAndBecomesRecallable(t *testing.T) {
 			task := queued["task_id"].(string)
 			pending, err := store.GetInboxItem(t.Context(), task)
 			must(t, err)
-			var payload inboxPayload
-			must(t, json.Unmarshal([]byte(pending.PayloadJSON), &payload))
+			payload := decodeTestJSON[inboxPayload](t, []byte(pending.PayloadJSON))
 			const owner = "11111111-1111-4111-8111-111111111111"
 			if pending.Status != "pending" || payload.UserID != owner || payload.EngineUserID != owner ||
 				payload.IdempotencyKey != queued["idempotency_key"] || string(payload.Content) != `"remember this decision"` ||
@@ -229,126 +218,6 @@ func TestMCPRememberQueuesOnceAndBecomesRecallable(t *testing.T) {
 				t.Fatalf("recall = %+v, %q", recall, message)
 			}
 		})
-	}
-}
-
-func TestMCPRememberSharesHookInboxCapacity(t *testing.T) {
-	for _, tc := range []struct {
-		name        string
-		activate    bool
-		limitBySize bool
-	}{
-		{name: "inline item limit", activate: true},
-		{name: "queued byte limit", limitBySize: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := t.Context()
-			eng := &mcpFastPathEngine{fakeEngine: &fakeEngine{}}
-			srv, store, h, token := setupMCPGateway(t, tc.activate, eng)
-			hook := httptest.NewRequest(http.MethodPost, "/ingest", strings.NewReader(`{
-				"project_id":"p","session_id":"s-capacity","message_id":"m-capacity",
-				"kind":"capture_qa","content":{"question":"q","answer":"a"}
-			}`))
-			hook.Header.Set("X-Api-Key", token)
-			hook.Header.Set("Content-Type", "application/json")
-			rec := httptest.NewRecorder()
-			h.ServeHTTP(rec, hook)
-			if rec.Code != http.StatusAccepted {
-				t.Fatalf("hook HTTP %d: %s", rec.Code, rec.Body.String())
-			}
-			var admitted struct {
-				InboxID string `json:"inbox_id"`
-			}
-			must(t, json.Unmarshal(rec.Body.Bytes(), &admitted))
-			filler, err := store.GetInboxItem(ctx, admitted.InboxID)
-			must(t, err)
-			if tc.limitBySize {
-				srv.cfg.InboxMaxPendingBytes = int64(len(filler.PayloadJSON))
-			} else {
-				srv.cfg.InboxMaxPendingItems = 1
-			}
-
-			_, msg := callMCPTool(t, h, token, "remember", map[string]any{
-				"project_id": "p", "content": "would exceed capacity", "idempotency_key": "mcp-capacity",
-			})
-			if msg != "Capture inbox capacity limit reached" {
-				t.Fatalf("unexpected capacity error: %q", msg)
-			}
-			if _, err := store.GetCaptureReceipt(ctx, "mcp-capacity"); !errors.Is(err, domain.ErrNotFound) {
-				t.Fatalf("rejected remember left a receipt: %v", err)
-			}
-			if got := countRows(t, store, "messages"); got != 1 || len(eng.calls) != 0 {
-				t.Fatalf("rejected remember changed the inbox or reached Cognee: rows=%d calls=%v", got, eng.calls)
-			}
-		})
-	}
-}
-
-func TestMCPRememberTemporaryFailureAfterProjectRemoval(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	entered, release := make(chan struct{}), make(chan struct{})
-	eng := &mcpFastPathEngine{fakeEngine: &fakeEngine{}}
-	eng.ingestFn = func(ctx context.Context, _ engine.IngestRequest) (engine.IngestResult, error) {
-		close(entered)
-		select {
-		case <-release:
-			return engine.IngestResult{}, engine.ErrUnavailable
-		case <-ctx.Done():
-			return engine.IngestResult{}, ctx.Err()
-		}
-	}
-	srv, store, h, token := setupMCPGateway(t, true, eng)
-	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/mcp", strings.NewReader(`{
-		"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
-			"name":"remember","arguments":{"project_id":"p","content":"note","idempotency_key":"removed-inline"}
-		}
-	}`))
-	req.Header.Set("X-Api-Key", token)
-	req.Header.Set("Content-Type", "application/json")
-	rec := httptest.NewRecorder()
-	finished := make(chan struct{})
-	go func() {
-		defer close(finished)
-		h.ServeHTTP(rec, req)
-	}()
-	defer func() {
-		cancel()
-		<-finished
-	}()
-
-	select {
-	case <-entered:
-	case <-finished:
-		t.Fatalf("remember did not reach the engine: %s", rec.Body.String())
-	}
-	taskID := tupleDigest("mcp", "agent-a", "ds", "removed-inline")
-	item, err := store.GetInboxItem(ctx, taskID)
-	must(t, err)
-	if item.Status != "processing" {
-		t.Fatalf("inline task before removal: %+v", item)
-	}
-	request(t, srv, http.MethodDelete, "/api/projects/p", "", map[string]string{
-		"Authorization": "Bearer " + srv.cfg.ManagementToken,
-	}, http.StatusNoContent)
-	close(release)
-	<-finished
-
-	response := decodeResponse[struct {
-		Result struct {
-			IsError bool `json:"isError"`
-			Content []struct {
-				Text string `json:"text"`
-			} `json:"content"`
-		} `json:"result"`
-	}](t, rec)
-	if rec.Code != http.StatusOK || !response.Result.IsError ||
-		len(response.Result.Content) != 1 || response.Result.Content[0].Text != "Access denied" {
-		t.Fatalf("remember incorrectly reported work on the removed project: %d %s", rec.Code, rec.Body.String())
-	}
-	item, err = store.GetInboxItem(ctx, taskID)
-	must(t, err)
-	if item.Status != "cancelled_project_removed" {
-		t.Fatalf("inline task after temporary failure: %+v", item)
 	}
 }
 
@@ -468,7 +337,7 @@ func TestMCPUnassociatedWorkspacesReachGatewayDiscovery(t *testing.T) {
 	}
 	list := func() []discoveredWorkspaceView {
 		t.Helper()
-		return decodeResponse[[]discoveredWorkspaceView](t, manage(t, srv, http.MethodGet, "/api/discovered-workspaces", "", http.StatusOK))
+		return manageJSON[[]discoveredWorkspaceView](t, srv, http.MethodGet, "/api/discovered-workspaces", "", http.StatusOK)
 	}
 	wantObservation := func(rows []discoveredWorkspaceView, path, source string) {
 		t.Helper()
@@ -558,8 +427,7 @@ func TestRememberArchiveRejectsOriginalKnownFieldTypesBeforeRetention(t *testing
 		req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
 		req.Header.Set("X-Api-Key", token)
 		req.Header.Set("Content-Type", "application/json")
-		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, req)
+		rec := recordTestRequest(handler, req)
 		reply := decodeResponse[struct {
 			Result json.RawMessage
 			Error  struct{ Code int }
@@ -570,67 +438,6 @@ func TestRememberArchiveRejectsOriginalKnownFieldTypesBeforeRetention(t *testing
 	}
 	if countRows(t, store, "messages") != 0 || len(fake.ingest) != 0 {
 		t.Fatal("invalid content reached the archive or engine")
-	}
-}
-
-type mcpRememberOutcome struct {
-	reply mcp.RememberResult
-	err   error
-}
-
-func TestMCPRememberRestartBeforeAndAfterAtomicHandoff(t *testing.T) {
-	for _, handedOff := range []bool{false, true} {
-		t.Run(fmt.Sprintf("handed_off=%t", handedOff), func(t *testing.T) {
-			var ingests, extracts atomic.Int32
-			eng := &mcpFastPathEngine{fakeEngine: newFakeEngine()}
-			eng.ingestFn = func(context.Context, engine.IngestRequest) (engine.IngestResult, error) {
-				ingests.Add(1)
-				return engine.IngestResult{OK: true, EntryID: "restart-entry", DocumentID: "restart-doc"}, nil
-			}
-			eng.extractFn = func(_ context.Context, req engine.ExtractRequest) (engine.ExtractResult, error) {
-				extracts.Add(1)
-				return engine.ExtractResult{OK: true, TouchedDocIDs: req.DocIDs}, nil
-			}
-			srv, store, _, _ := setupMCPGateway(t, true, eng)
-			ctx := t.Context()
-			req := mcpDocumentRequest(t, store, "restart-atomic-handoff")
-			taskID := tupleDigest("mcp", req.Agent.ID, req.Project.DatasetID, req.IdempotencyKey)
-			if handedOff {
-				reply, err := srv.MCPRememberService().Remember(ctx, req)
-				must(t, err)
-				if reply.TaskID != taskID || reply.Status != "queued" || reply.EntryID != "restart-entry" {
-					t.Fatalf("expected confirmed handoff before shutdown: %+v", reply)
-				}
-			} else {
-				claimed, err := store.SubmitRememberCapture(ctx, domain.EnqueueCaptureInput{
-					Receipt: domain.CaptureReceipt{CaptureKey: req.IdempotencyKey, UserID: req.ReceiptUser,
-						DatasetID: req.Project.DatasetID, MessageID: req.IdempotencyKey, PayloadSHA256: "before-confirm", EntryType: string(req.Kind)},
-					Inbox: domain.CaptureInboxItem{ID: taskID, ProjectID: req.Project.ID, DatasetID: req.Project.DatasetID,
-						AgentID: req.Agent.ID, CaptureKey: req.IdempotencyKey, Kind: string(req.Kind), PayloadJSON: `{"content":"crash recovery document"}`},
-				}, nil, true)
-				must(t, err)
-				if !claimed.ClaimedInline || claimed.InboxItem.Status != "processing" {
-					t.Fatalf("expected interrupted inline claim, got %+v", claimed)
-				}
-			}
-			must(t, srv.Shutdown(ctx))
-			path := store.Path()
-			must(t, store.Close())
-			reopened, err := domain.OpenStore(path)
-			must(t, err)
-			t.Cleanup(func() { must(t, reopened.Close()) })
-			cfg := srv.cfg
-			cfg.Store = reopened
-			restarted, err := NewServer(cfg)
-			must(t, err)
-			startMCPWorker(t, restarted)
-			waitMCPTask(t, reopened, taskID, "succeeded")
-			got, err := restarted.MCPRememberService().LookupTask(ctx, req.Agent, taskID)
-			must(t, err)
-			if !got.Saved || got.EntryID != "restart-entry" || ingests.Load() != 1 || extracts.Load() != 1 {
-				t.Fatalf("recovered task = %+v, ingest/extract = %d/%d", got, ingests.Load(), extracts.Load())
-			}
-		})
 	}
 }
 

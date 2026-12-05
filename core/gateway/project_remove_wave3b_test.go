@@ -30,7 +30,7 @@ func TestVerifyAuthorizedSessionIgnoresRemovedProjectResidualsAndStillBlocksActi
 	manage(t, s, "DELETE", "/api/projects/p", "", http.StatusNoContent)
 
 	// Recreate project with the same name and a brand-new dataset_id.
-	created := decodeResponse[projectView](t, manage(t, s, "POST", "/api/projects", `{"id":"p-new","name":"Project","dataset_id":"ds-new"}`, http.StatusCreated))
+	created := manageJSON[projectView](t, s, "POST", "/api/projects", `{"id":"p-new","name":"Project","dataset_id":"ds-new"}`, http.StatusCreated)
 	if created.DatasetID != "ds-new" {
 		t.Fatalf("unexpected recreated dataset_id: %+v", created)
 	}
@@ -68,24 +68,19 @@ func TestVerifyAuthorizedSessionIgnoresRemovedProjectResidualsAndStillBlocksActi
 
 	// Active unauthorized project's dataset_id AND code_dataset_id must both trigger sessionOwnershipConflict.
 	must(t, store.UpsertProject(ctx, domain.Project{ID: "p-other", Name: "Other", DatasetID: "ds-other", CodeDatasetID: "ds-other-code"}))
-	_, _, err = store.ReserveCaptureReceipt(ctx, domain.CaptureReceipt{
-		CaptureKey: "ck-other", UserID: "agent", DatasetID: "ds-other", SessionID: "sess-conflict",
-		MessageID: "m-other", PayloadSHA256: "sha-other", EntryType: "capture_qa",
-	})
-	must(t, err)
-	_, _, err = store.ReserveCaptureReceipt(ctx, domain.CaptureReceipt{
-		CaptureKey: "ck-other-code", UserID: "agent", DatasetID: "ds-other-code", SessionID: "sess-code-conflict",
-		MessageID: "m-code", PayloadSHA256: "sha-code", EntryType: "capture_qa",
-	})
-	must(t, err)
-
-	conflictOwnership, _ := s.verifyAuthorizedSession(ctx, domain.Agent{ID: "agent"}, "sess-conflict", []engine.Scope{{DatasetID: "ds-new"}}, "common")
-	if conflictOwnership != sessionOwnershipConflict {
-		t.Fatalf("active unauthorized project session must still return sessionOwnershipConflict; got %v", conflictOwnership)
-	}
-	codeConflictOwnership, _ := s.verifyAuthorizedSession(ctx, domain.Agent{ID: "agent"}, "sess-code-conflict", []engine.Scope{{DatasetID: "ds-new"}}, "common")
-	if codeConflictOwnership != sessionOwnershipConflict {
-		t.Fatalf("active unauthorized project code_dataset_id session must return sessionOwnershipConflict; got %v", codeConflictOwnership)
+	for _, tc := range []struct{ key, dataset, session, message, sha string }{
+		{"ck-other", "ds-other", "sess-conflict", "m-other", "sha-other"},
+		{"ck-other-code", "ds-other-code", "sess-code-conflict", "m-code", "sha-code"},
+	} {
+		_, _, err := store.ReserveCaptureReceipt(ctx, domain.CaptureReceipt{
+			CaptureKey: tc.key, UserID: "agent", DatasetID: tc.dataset, SessionID: tc.session,
+			MessageID: tc.message, PayloadSHA256: tc.sha, EntryType: "capture_qa",
+		})
+		must(t, err)
+		ownership, _ := s.verifyAuthorizedSession(ctx, domain.Agent{ID: "agent"}, tc.session, []engine.Scope{{DatasetID: "ds-new"}}, "common")
+		if ownership != sessionOwnershipConflict {
+			t.Fatalf("active unauthorized dataset %s ownership = %v, want conflict", tc.dataset, ownership)
+		}
 	}
 }
 
@@ -210,8 +205,7 @@ func TestConcurrentSessionEndAndDeleteProjectNoOrphanFlush(t *testing.T) {
 		req := httptest.NewRequest(http.MethodPost, "/session-end", strings.NewReader(`{"project_id":"p","session_id":"sess-race"}`))
 		req.Header.Set("Authorization", "Bearer "+testAgent)
 		req.Header.Set("Content-Type", "application/json")
-		rec := httptest.NewRecorder()
-		s.Handler().ServeHTTP(rec, req)
+		rec := recordTestRequest(s.Handler(), req)
 		if rec.Code != http.StatusAccepted && rec.Code != http.StatusForbidden && rec.Code != http.StatusNotFound {
 			t.Errorf("unexpected /session-end status %d: %s", rec.Code, rec.Body.String())
 		}

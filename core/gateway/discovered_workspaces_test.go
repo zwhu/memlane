@@ -37,9 +37,7 @@ func TestDiscoveredWorkspacesFromHooksAndProjectLink(t *testing.T) {
 	plainProj := filepath.Join(root, "beta-notes")
 	goneProj := filepath.Join(root, "temp-gone")
 	for _, dir := range []string{filepath.Join(gitRepo, ".git"), gitSubdir, plainProj, goneProj} {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			t.Fatal(err)
-		}
+		must(t, os.MkdirAll(dir, 0o755))
 	}
 
 	headers := map[string]string{"Authorization": "Bearer " + customToken}
@@ -62,9 +60,7 @@ func TestDiscoveredWorkspacesFromHooksAndProjectLink(t *testing.T) {
 		"workspace": goneProj, "session_id": "sess-3",
 	})
 	requireCode(t, request(t, s, "POST", "/session-end", string(endBody), headers, 403), "project_access_denied")
-	if err := os.RemoveAll(goneProj); err != nil {
-		t.Fatal(err)
-	}
+	must(t, os.RemoveAll(goneProj))
 
 	// 4. Trivial root "/" and explicit unknown project_id must NOT be recorded.
 	rootRecall, _ := json.Marshal(map[string]any{"workspace": "/", "query": "x", "channel": "automatic"})
@@ -74,7 +70,7 @@ func TestDiscoveredWorkspacesFromHooksAndProjectLink(t *testing.T) {
 
 	// 5. Management GET /api/discovered-workspaces and /v1/discovered-workspaces return alpha-service & beta-notes.
 	for _, route := range []string{"/api/discovered-workspaces", "/v1/discovered-workspaces"} {
-		rows := decodeResponse[[]discoveredWorkspaceView](t, manage(t, s, "GET", route, "", 200))
+		rows := manageJSON[[]discoveredWorkspaceView](t, s, "GET", route, "", 200)
 		if len(rows) != 2 {
 			t.Fatalf("%s returned %d rows, want 2: %+v", route, len(rows), rows)
 		}
@@ -99,7 +95,7 @@ func TestDiscoveredWorkspacesFromHooksAndProjectLink(t *testing.T) {
 	createBody, _ := json.Marshal(map[string]any{"name": "Alpha", "workspace": gitRepo})
 	manage(t, s, "POST", "/v1/projects", string(createBody), 201)
 
-	afterCreate := decodeResponse[[]discoveredWorkspaceView](t, manage(t, s, "GET", "/v1/discovered-workspaces", "", 200))
+	afterCreate := manageJSON[[]discoveredWorkspaceView](t, s, "GET", "/v1/discovered-workspaces", "", 200)
 	if len(afterCreate) != 1 || afterCreate[0].Path != filepath.Clean(plainProj) {
 		t.Fatalf("after create expected only beta-notes, got %+v", afterCreate)
 	}
@@ -108,7 +104,7 @@ func TestDiscoveredWorkspacesFromHooksAndProjectLink(t *testing.T) {
 	aliasBody, _ := json.Marshal(map[string]any{"workspace": plainProj})
 	manage(t, s, "POST", "/v1/projects/p/aliases", string(aliasBody), 200)
 
-	afterAlias := decodeResponse[[]discoveredWorkspaceView](t, manage(t, s, "GET", "/v1/discovered-workspaces", "", 200))
+	afterAlias := manageJSON[[]discoveredWorkspaceView](t, s, "GET", "/v1/discovered-workspaces", "", 200)
 	if len(afterAlias) != 0 {
 		t.Fatalf("after alias expected empty discovered workspaces, got %+v", afterAlias)
 	}
@@ -245,7 +241,7 @@ func TestDiscoveredWorkspacesMergeHostHistory(t *testing.T) {
 			headers := map[string]string{"Authorization": "Bearer " + testAgent}
 			requireCode(t, request(t, s, http.MethodPost, "/recall", body, headers, http.StatusForbidden), "dataset_read_denied")
 
-			rows := decodeResponse[[]discoveredWorkspaceView](t, manage(t, s, http.MethodGet, "/api/discovered-workspaces", "", http.StatusOK))
+			rows := manageJSON[[]discoveredWorkspaceView](t, s, http.MethodGet, "/api/discovered-workspaces", "", http.StatusOK)
 			wantLen := 1
 			if enabled {
 				wantLen = 3
@@ -306,7 +302,7 @@ func TestDiscoveredWorkspacesHostHistoryLimits(t *testing.T) {
 					WorkspacePath: path, Source: "hook_recall",
 				}))
 			}
-			rows := decodeResponse[[]discoveredWorkspaceView](t, manage(t, s, http.MethodGet, "/api/discovered-workspaces", "", http.StatusOK))
+			rows := manageJSON[[]discoveredWorkspaceView](t, s, http.MethodGet, "/api/discovered-workspaces", "", http.StatusOK)
 			if want := tc.pending + tc.wantHost; len(rows) != want {
 				t.Fatalf("got %d discovered workspaces, want %d", len(rows), want)
 			}
@@ -368,7 +364,7 @@ func TestDiscoveredWorkspacesScansActiveRegisteredProfiles(t *testing.T) {
 		seed(agent.HostProfile, agent.Kind, "workspace-"+agent.ID)
 		must(t, store.UpsertAgent(t.Context(), agent))
 	}
-	rows := decodeResponse[[]discoveredWorkspaceView](t, manage(t, s, http.MethodGet, "/api/discovered-workspaces", "", http.StatusOK))
+	rows := manageJSON[[]discoveredWorkspaceView](t, s, http.MethodGet, "/api/discovered-workspaces", "", http.StatusOK)
 	if len(rows) != len(want) {
 		t.Fatalf("got %+v, want host-history paths %+v", rows, want)
 	}
@@ -412,7 +408,7 @@ func TestDiscoveredWorkspacesManagedAliasesAndSeenUseDirectoryIdentity(t *testin
 			config, err := json.Marshal(map[string]any{"projects": map[string]any{child: nil, freeVariant: nil}})
 			must(t, err)
 			must(t, os.WriteFile(filepath.Join(home, ".claude.json"), config, 0o600))
-			rows := decodeResponse[[]discoveredWorkspaceView](t, manage(t, s, http.MethodGet, "/api/discovered-workspaces", "", http.StatusOK))
+			rows := manageJSON[[]discoveredWorkspaceView](t, s, http.MethodGet, "/api/discovered-workspaces", "", http.StatusOK)
 
 			managedInfo, err := os.Stat(managed)
 			must(t, err)
@@ -460,7 +456,7 @@ func TestDiscoveredWorkspacesFiltersManagedProjectsBeforeHostLimit(t *testing.T)
 	config, err := json.Marshal(map[string]any{"projects": projects})
 	must(t, err)
 	must(t, os.WriteFile(filepath.Join(home, ".claude.json"), config, 0o600))
-	rows := decodeResponse[[]discoveredWorkspaceView](t, manage(t, s, http.MethodGet, "/api/discovered-workspaces", "", http.StatusOK))
+	rows := manageJSON[[]discoveredWorkspaceView](t, s, http.MethodGet, "/api/discovered-workspaces", "", http.StatusOK)
 	var got []string
 	for _, row := range rows {
 		got = append(got, row.Path)

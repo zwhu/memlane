@@ -76,13 +76,7 @@ func TestExecuteFaultToleranceMatrix(t *testing.T) {
 			} else if len(out.ScopeErrors) != 0 {
 				t.Fatalf("unprovisioned project reported scope errors: %+v", out.ScopeErrors)
 			}
-			var gotIDs []string
-			for _, hit := range out.Hits {
-				gotIDs = append(gotIDs, hit.DocumentID)
-			}
-			if !slices.Equal(gotIDs, tc.documents) {
-				t.Fatalf("hits = %v, want %v", gotIDs, tc.documents)
-			}
+			requireHitIDs(t, out.Hits, tc.documents)
 		})
 	}
 }
@@ -104,68 +98,35 @@ func TestProjectPriorityQuotaPreventsCommonCrowding(t *testing.T) {
 		return engine.SearchResult{OK: true, Hits: hits}, nil
 	}}
 
-	// limit=5: commonReserve = max(1, 5/5) = 1, primaryTake = 4, commonTake = 1.
-	out, err := Execute(t.Context(), SearchOptions{
-		Engine: eng,
-		Scopes: []AuthorizedScope{proj, common},
-		Query:  "quota",
-		Mode:   engine.SearchModeHybrid,
-		Limit:  5,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var ids []string
-	for _, h := range out.Hits {
-		ids = append(ids, h.DocumentID)
-	}
-	want := []string{"ds-p-1", "ds-p-2", "ds-p-3", "ds-p-4", "ds-c-1"}
-	if !slices.Equal(ids, want) {
-		t.Fatalf("limit=5 hits = %v, want %v", ids, want)
-	}
-
-	// limit=2 (<3): project strictly first.
-	out2, err := Execute(t.Context(), SearchOptions{
-		Engine: eng,
-		Scopes: []AuthorizedScope{proj, common},
-		Query:  "quota",
-		Mode:   engine.SearchModeHybrid,
-		Limit:  2,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var ids2 []string
-	for _, h := range out2.Hits {
-		ids2 = append(ids2, h.DocumentID)
-	}
-	if !slices.Equal(ids2, []string{"ds-p-1", "ds-p-2"}) {
-		t.Fatalf("limit=2 hits = %v, want [ds-p-1 ds-p-2]", ids2)
+	for _, tc := range []struct {
+		name      string
+		limit     int
+		documents []string
+	}{
+		{"reserved common slot", 5, []string{"ds-p-1", "ds-p-2", "ds-p-3", "ds-p-4", "ds-c-1"}},
+		{"project first below three", 2, []string{"ds-p-1", "ds-p-2"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := Execute(t.Context(), SearchOptions{Engine: eng, Scopes: []AuthorizedScope{proj, common},
+				Query: "quota", Mode: engine.SearchModeHybrid, Limit: tc.limit})
+			requireTestOK(t, err)
+			requireHitIDs(t, out.Hits, tc.documents)
+		})
 	}
 }
 
 func TestExplicitProjectACLCannotBeBypassedByCommonDataset(t *testing.T) {
 	store, err := domain.OpenStore(filepath.Join(t.TempDir(), "acl.sqlite3"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireTestOK(t, err)
 	t.Cleanup(func() { _ = store.Close() })
 	ctx := t.Context()
 	proj := domain.Project{ID: "p-denied", Name: "Denied", DatasetID: "ds-denied"}
-	if err := store.UpsertProject(ctx, proj); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.UpsertCommonConfig(ctx, domain.CommonConfig{ID: "common", Name: "Common", DatasetID: "ds-common"}); err != nil {
-		t.Fatal(err)
-	}
+	requireTestOK(t, store.UpsertProject(ctx, proj))
+	requireTestOK(t, store.UpsertCommonConfig(ctx, domain.CommonConfig{ID: "common", Name: "Common", DatasetID: "ds-common"}))
 	ag := domain.Agent{ID: "a1", Name: "A1", DefaultAccess: domain.AccessNone}
-	if err := store.UpsertAgent(ctx, ag); err != nil {
-		t.Fatal(err)
-	}
+	requireTestOK(t, store.UpsertAgent(ctx, ag))
 	read := domain.AccessRead
-	if err := store.SetACLOverride(ctx, domain.ACLOverride{TargetKind: "common", TargetID: "common", AgentID: "a1", Access: &read}); err != nil {
-		t.Fatal(err)
-	}
+	requireTestOK(t, store.SetACLOverride(ctx, domain.ACLOverride{TargetKind: "common", TargetID: "common", AgentID: "a1", Access: &read}))
 
 	_, err = ResolveScopes(ctx, ResolveInput{
 		Store:      store,
@@ -201,9 +162,7 @@ func TestMultiProjectScoreSort(t *testing.T) {
 		Mode:   engine.SearchModeHybrid,
 		Limit:  2,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireTestOK(t, err)
 	if len(out.Hits) != 2 || out.Hits[0].DocumentID != "b-near" || out.Hits[1].DocumentID != "a-far" {
 		t.Fatalf("expected ascending distance sort [b-near a-far], got %+v", out.Hits)
 	}
@@ -216,9 +175,7 @@ func TestNullScoreRanksAfterExplicitZeroAndPositiveScores(t *testing.T) {
 		{"dataset_id":"ds-a","document_id":"positive-score","score":0.4},
 		{"dataset_id":"ds-a","document_id":"zero-score","score":0.0}
 	]`
-	if err := json.Unmarshal([]byte(raw), &hits); err != nil {
-		t.Fatal(err)
-	}
+	requireTestOK(t, json.Unmarshal([]byte(raw), &hits))
 	if !hits[0].ScoreMissing || hits[1].ScoreMissing || hits[2].ScoreMissing {
 		t.Fatalf("unexpected ScoreMissing flags: %+v", hits)
 	}
@@ -233,17 +190,8 @@ func TestNullScoreRanksAfterExplicitZeroAndPositiveScores(t *testing.T) {
 		Mode:   engine.SearchModeHybrid,
 		Limit:  5,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var got []string
-	for _, h := range out.Hits {
-		got = append(got, h.DocumentID)
-	}
-	want := []string{"zero-score", "positive-score", "null-score"}
-	if !slices.Equal(got, want) {
-		t.Fatalf("hit order = %v, want %v", got, want)
-	}
+	requireTestOK(t, err)
+	requireHitIDs(t, out.Hits, []string{"zero-score", "positive-score", "null-score"})
 }
 
 func TestParseExpandedQueries(t *testing.T) {
@@ -291,9 +239,7 @@ func TestExpandedQueryRuneLimit(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			queries := []string{tc.query}
 			raw, err := json.Marshal(queries)
-			if err != nil {
-				t.Fatal(err)
-			}
+			requireTestOK(t, err)
 			got, err := ParseExpandedQueries("primary", raw)
 			if !errors.Is(err, tc.wantErr) || (tc.wantErr == nil && !slices.Equal(got, queries)) || (tc.wantErr != nil && got != nil) {
 				t.Fatalf("parse returned %d queries, error = %v, want %v", len(got), err, tc.wantErr)

@@ -29,9 +29,7 @@ const testRequest = `{"model":"test","messages":[{"role":"user","content":"hi"}]
 func newTestServer(t *testing.T, cfg Config) *Server {
 	t.Helper()
 	s, err := NewServer(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireTestOK(t, err)
 	return s
 }
 
@@ -44,9 +42,7 @@ func setupProfile(t *testing.T, script string) *ActiveProfile {
 		if file == path {
 			mode = 0o700
 		}
-		if err := os.WriteFile(file, []byte(data), mode); err != nil {
-			t.Fatal(err)
-		}
+		requireTestOK(t, os.WriteFile(file, []byte(data), mode))
 	}
 	return &ActiveProfile{Mode: "agent_bridge", BridgeKind: "codex", Model: "test", Executable: path, AuthHome: home,
 		Defaults: &agents.ModelDefaults{Model: "test", Provider: "openai", Source: "agent_config"}}
@@ -96,7 +92,7 @@ printf '%s\n' '{"method":"item/commandExecution/outputDelta","params":{"threadId
 	previous := log.Writer()
 	log.SetOutput(&output)
 	t.Cleanup(func() { log.SetOutput(previous) })
-	response := request(s, context.Background(), "POST", "/v1/chat/completions", testToken, testRequest)
+	response := completeRequest(s, context.Background())
 	failCode(t, response, 502, "codex_unexpected_tool_execution")
 	id := response.Header().Get("X-Memlane-Bridge-Request-Id")
 	if got := output.String(); id == "" || !strings.Contains(got, "request_id="+id+" ") || !strings.Contains(got, "event=codex_item_rejected code=codex_unexpected_tool_execution method=item/commandExecution/outputDelta item_type=none") || strings.Contains(got, "private-output-marker") {
@@ -105,7 +101,7 @@ printf '%s\n' '{"method":"item/commandExecution/outputDelta","params":{"threadId
 }
 
 func TestAuthAndProfileFailures(t *testing.T) {
-	profile := setupProfile(t, "#!/bin/sh\nexit 1\n")
+	profile := exitProfile(t, 1)
 	ok := func(context.Context, bridge.ExecOptions, *bridge.ParsedRequest) (string, error) { return "reply", nil }
 	s := newTestServer(t, Config{Token: testToken, Gate: StaticProfileGate{profile}, Executor: ok})
 	ctx := context.Background()
@@ -140,15 +136,12 @@ func TestAuthAndProfileFailures(t *testing.T) {
 }
 
 func TestBoundsAndSafeErrors(t *testing.T) {
-	profile := setupProfile(t, "#!/bin/sh\nexit 1\n")
+	profile := exitProfile(t, 1)
 	ctx := context.Background()
 	complete := "/v1/chat/completions"
 	for _, testErr := range []error{errors.New("Bearer sk-private"), &bridge.BridgeError{Code: "provider_secret", Status: 400}} {
-		s, err := NewServer(Config{Token: testToken, Gate: StaticProfileGate{profile}, MaxBodyBytes: 128,
+		s := newTestServer(t, Config{Token: testToken, Gate: StaticProfileGate{profile}, MaxBodyBytes: 128,
 			Executor: func(context.Context, bridge.ExecOptions, *bridge.ParsedRequest) (string, error) { return "", testErr }})
-		if err != nil {
-			t.Fatal(err)
-		}
 		failCode(t, request(s, ctx, "POST", complete, testToken, testRequest), 502, "bridge_execution_failed")
 		failCode(t, request(s, ctx, "POST", complete, testToken, strings.Repeat("x", 129)), 413, "request_body_too_large")
 		failCode(t, request(s, ctx, "GET", complete, testToken, ""), 405, "method_not_allowed")
@@ -165,7 +158,7 @@ func TestBoundsAndSafeErrors(t *testing.T) {
 func TestConcurrencyAndProfileRecheck(t *testing.T) {
 	for _, scenario := range []string{"waiter-cancel", "profile-switch", "fingerprint-drift", "success"} {
 		t.Run(scenario, func(t *testing.T) {
-			profile := setupProfile(t, "#!/bin/sh\nexit 1\n")
+			profile := exitProfile(t, 1)
 			var active atomic.Pointer[ActiveProfile]
 			active.Store(profile)
 			checked := make(chan struct{}, 8)
@@ -177,7 +170,7 @@ func TestConcurrencyAndProfileRecheck(t *testing.T) {
 			entered := make(chan struct{}, 2)
 			release := make(chan struct{})
 			var calls atomic.Int32
-			s, err := NewServer(Config{Token: testToken, Gate: gate, MaxConcurrency: 1, MaxInflight: 2, Executor: func(ctx context.Context, opts bridge.ExecOptions, req *bridge.ParsedRequest) (string, error) {
+			s := newTestServer(t, Config{Token: testToken, Gate: gate, MaxConcurrency: 1, MaxInflight: 2, Executor: func(ctx context.Context, opts bridge.ExecOptions, req *bridge.ParsedRequest) (string, error) {
 				if calls.Add(1) == 1 {
 					entered <- struct{}{}
 					select {
@@ -189,15 +182,12 @@ func TestConcurrencyAndProfileRecheck(t *testing.T) {
 				}
 				return "next", nil
 			}})
-			if err != nil {
-				t.Fatal(err)
-			}
 			var first, second = make(chan *httptest.ResponseRecorder, 1), make(chan *httptest.ResponseRecorder, 1)
 			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 			defer cancel()
 			wait, cancelWait := context.WithCancel(ctx)
 			defer cancelWait()
-			go func() { first <- request(s, ctx, "POST", "/v1/chat/completions", testToken, testRequest) }()
+			go func() { first <- completeRequest(s, ctx) }()
 			select {
 			case <-entered:
 			case <-ctx.Done():
@@ -219,49 +209,36 @@ func TestConcurrencyAndProfileRecheck(t *testing.T) {
 			case <-ctx.Done():
 				t.Fatal("waiter did not finish its initial profile check")
 			}
-			failCode(t, request(s, ctx, "POST", "/v1/chat/completions", testToken, testRequest), 429, "bridge_busy")
+			failCode(t, completeRequest(s, ctx), 429, "bridge_busy")
 			switch scenario {
 			case "waiter-cancel":
 				cancelWait()
-				failCode(t, takeResponse(t, ctx, second), 429, "bridge_busy")
+				failCode(t, awaitCompletion(t, ctx, second), 429, "bridge_busy")
 			case "profile-switch":
 				newProfile := *profile
 				newProfile.Mode = "provider"
 				active.Store(&newProfile)
 			case "fingerprint-drift":
-				if err := os.Chtimes(profile.Executable, time.Unix(100, 0), time.Unix(100, 0)); err != nil {
-					t.Fatal(err)
-				}
+				requireTestOK(t, os.Chtimes(profile.Executable, time.Unix(100, 0), time.Unix(100, 0)))
 			}
 			close(release)
-			failCode(t, takeResponse(t, ctx, first), 502, "bridge_execution_failed")
+			failCode(t, awaitCompletion(t, ctx, first), 502, "bridge_execution_failed")
 			switch scenario {
 			case "profile-switch":
-				failCode(t, takeResponse(t, ctx, second), 503, "bridge_inactive")
+				failCode(t, awaitCompletion(t, ctx, second), 503, "bridge_inactive")
 				active.Store(profile)
 			case "fingerprint-drift":
-				failCode(t, takeResponse(t, ctx, second), 409, "generation_bridge_changed_revalidate")
+				failCode(t, awaitCompletion(t, ctx, second), 409, "generation_bridge_changed_revalidate")
 			case "success":
-				if w := takeResponse(t, ctx, second); w.Code != 200 {
+				if w := awaitCompletion(t, ctx, second); w.Code != 200 {
 					t.Fatalf("waiter: %d %s", w.Code, w.Body)
 				}
 			}
-			if w := request(s, ctx, "POST", "/v1/chat/completions", testToken, testRequest); w.Code != 200 {
+			if w := completeRequest(s, ctx); w.Code != 200 {
 				t.Fatalf("slot leaked: %d %s", w.Code, w.Body)
 			}
 		})
 	}
-}
-
-func takeResponse(t *testing.T, ctx context.Context, result <-chan *httptest.ResponseRecorder) *httptest.ResponseRecorder {
-	t.Helper()
-	select {
-	case w := <-result:
-		return w
-	case <-ctx.Done():
-		t.Fatal("request did not finish")
-	}
-	return nil
 }
 
 type readNotice struct{ ready chan<- struct{} }
@@ -342,9 +319,7 @@ esac
 	}
 	defer client.CloseIdleConnections()
 	health, err := client.Get(base + "/health")
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireTestOK(t, err)
 	health.Body.Close()
 	if health.StatusCode != 200 {
 		t.Fatalf("health: %s", health.Status)
@@ -358,9 +333,7 @@ esac
 		return client.Do(r)
 	}
 	response, err := send(ctx, testRequest)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireTestOK(t, err)
 	data, err := io.ReadAll(response.Body)
 	response.Body.Close()
 	if err != nil || response.StatusCode != 200 || !strings.Contains(string(data), `"content":"ok"`) || strings.Contains(string(data), "partial") {
@@ -422,21 +395,16 @@ func TestDefaultConcurrencyAlignedToFour(t *testing.T) {
 	if DefaultBridgeMaxConcurrency != 4 {
 		t.Fatalf("DefaultBridgeMaxConcurrency = %d, want 4", DefaultBridgeMaxConcurrency)
 	}
-	profile := setupProfile(t, "#!/bin/sh\nexit 0\n")
+	profile := exitProfile(t, 0)
 	entered := make(chan struct{}, 4)
 	release := make(chan struct{})
 	var inflight, peak atomic.Int32
-	s, err := NewServer(Config{
+	s := newTestServer(t, Config{
 		Token: testToken,
 		Gate:  StaticProfileGate{profile},
 		Executor: func(ctx context.Context, _ bridge.ExecOptions, _ *bridge.ParsedRequest) (string, error) {
 			cur := inflight.Add(1)
-			for {
-				prev := peak.Load()
-				if cur <= prev || peak.CompareAndSwap(prev, cur) {
-					break
-				}
-			}
+			recordTestPeak(&peak, cur)
 			if cur <= 4 {
 				entered <- struct{}{}
 			}
@@ -450,9 +418,6 @@ func TestDefaultConcurrencyAlignedToFour(t *testing.T) {
 			return "ok", nil
 		},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	if s.exec.effectiveLimitFor(nil) != 4 {
 		t.Fatalf("default effective limit = %d, want 4", s.exec.effectiveLimitFor(nil))
 	}
@@ -460,7 +425,7 @@ func TestDefaultConcurrencyAlignedToFour(t *testing.T) {
 	defer cancel()
 	results := make(chan *httptest.ResponseRecorder, 5)
 	for range 5 {
-		go func() { results <- request(s, ctx, "POST", "/v1/chat/completions", testToken, testRequest) }()
+		go func() { results <- completeRequest(s, ctx) }()
 	}
 	for range 4 {
 		select {
@@ -477,14 +442,14 @@ func TestDefaultConcurrencyAlignedToFour(t *testing.T) {
 	}
 	close(release)
 	for range 5 {
-		if w := takeResponse(t, ctx, results); w.Code != 200 {
+		if w := awaitCompletion(t, ctx, results); w.Code != 200 {
 			t.Fatalf("unexpected completion response: %d %s", w.Code, w.Body)
 		}
 	}
 }
 
 func TestDynamicConcurrencyFollowsActiveProfile(t *testing.T) {
-	base := setupProfile(t, "#!/bin/sh\nexit 0\n")
+	base := exitProfile(t, 0)
 	var current atomic.Pointer[ActiveProfile]
 	current.Store(base)
 	gate := gateFunc(func(context.Context) (*ActiveProfile, error) { return current.Load(), nil })
@@ -493,17 +458,11 @@ func TestDynamicConcurrencyFollowsActiveProfile(t *testing.T) {
 	entered := make(chan struct{}, 16)
 	var releaseMu sync.Mutex
 	release := make(chan struct{})
-	s, err := NewServer(Config{
+	s := newTestServer(t, Config{
 		Token: testToken,
 		Gate:  gate,
 		Executor: func(ctx context.Context, _ bridge.ExecOptions, _ *bridge.ParsedRequest) (string, error) {
-			cur := inflight.Add(1)
-			for {
-				prev := peak.Load()
-				if cur <= prev || peak.CompareAndSwap(prev, cur) {
-					break
-				}
-			}
+			recordTestPeak(&peak, inflight.Add(1))
 			entered <- struct{}{}
 			releaseMu.Lock()
 			ch := release
@@ -518,9 +477,6 @@ func TestDynamicConcurrencyFollowsActiveProfile(t *testing.T) {
 			return "ok", nil
 		},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -541,7 +497,7 @@ func TestDynamicConcurrencyFollowsActiveProfile(t *testing.T) {
 		total := want + 1
 		res := make(chan *httptest.ResponseRecorder, total)
 		for range total {
-			go func() { res <- request(s, ctx, "POST", "/v1/chat/completions", testToken, testRequest) }()
+			go func() { res <- completeRequest(s, ctx) }()
 		}
 		for range want {
 			select {
@@ -558,7 +514,7 @@ func TestDynamicConcurrencyFollowsActiveProfile(t *testing.T) {
 		}
 		close(release)
 		for range total {
-			if w := takeResponse(t, ctx, res); w.Code != 200 {
+			if w := awaitCompletion(t, ctx, res); w.Code != 200 {
 				t.Fatalf("completion failed: %d %s", w.Code, w.Body)
 			}
 		}
@@ -597,7 +553,7 @@ func (b *blockingReader) Read(p []byte) (int, error) {
 }
 
 func TestDynamicConcurrencyStaleRequestCannotOverwriteShrunkLimit(t *testing.T) {
-	base := setupProfile(t, "#!/bin/sh\nexit 0\n")
+	base := exitProfile(t, 0)
 	p6 := *base
 	p6.MaxConcurrency = 6
 	var current atomic.Pointer[ActiveProfile]
@@ -629,17 +585,11 @@ func TestDynamicConcurrencyStaleRequestCannotOverwriteShrunkLimit(t *testing.T) 
 	var inflight, peak atomic.Int32
 	entered := make(chan struct{}, 16)
 	releaseExec := make(chan struct{})
-	s, err := NewServer(Config{
+	s := newTestServer(t, Config{
 		Token: testToken,
 		Gate:  gate,
 		Executor: func(ctx context.Context, _ bridge.ExecOptions, _ *bridge.ParsedRequest) (string, error) {
-			cur := inflight.Add(1)
-			for {
-				prev := peak.Load()
-				if cur <= prev || peak.CompareAndSwap(prev, cur) {
-					break
-				}
-			}
+			recordTestPeak(&peak, inflight.Add(1))
 			entered <- struct{}{}
 			select {
 			case <-releaseExec:
@@ -651,9 +601,6 @@ func TestDynamicConcurrencyStaleRequestCannotOverwriteShrunkLimit(t *testing.T) 
 			return "ok", nil
 		},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -683,7 +630,7 @@ func TestDynamicConcurrencyStaleRequestCannotOverwriteShrunkLimit(t *testing.T) 
 	current.Store(base)
 	resB := make(chan *httptest.ResponseRecorder, 5)
 	for range 5 {
-		go func() { resB <- request(s, ctx, "POST", "/v1/chat/completions", testToken, testRequest) }()
+		go func() { resB <- completeRequest(s, ctx) }()
 	}
 	for range 4 {
 		select {
@@ -712,11 +659,11 @@ func TestDynamicConcurrencyStaleRequestCannotOverwriteShrunkLimit(t *testing.T) 
 		t.Fatalf("concurrency exceeded shrunk limit 4: peak=%d", got)
 	}
 	close(releaseExec)
-	if w := takeResponse(t, ctx, resA); w.Code != 200 {
+	if w := awaitCompletion(t, ctx, resA); w.Code != 200 {
 		t.Fatalf("request A failed: %d %s", w.Code, w.Body)
 	}
 	for range 5 {
-		if w := takeResponse(t, ctx, resB); w.Code != 200 {
+		if w := awaitCompletion(t, ctx, resB); w.Code != 200 {
 			t.Fatalf("request B failed: %d %s", w.Code, w.Body)
 		}
 	}
@@ -743,7 +690,7 @@ func TestDynamicConcurrencyStaleRequestCannotOverwriteShrunkLimit(t *testing.T) 
 		t.Fatalf("newer health failed or limit != 4: code=%d limit=%d", hw.Code, s.exec.currentLimit())
 	}
 	close(resolveARelease)
-	if w := takeResponse(t, ctx, resStaleResolve); w.Code != 200 {
+	if w := awaitCompletion(t, ctx, resStaleResolve); w.Code != 200 {
 		t.Fatalf("stale health failed: %d %s", w.Code, w.Body)
 	}
 	if got := s.exec.currentLimit(); got != 4 {

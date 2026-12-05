@@ -31,15 +31,15 @@ func TestHealthMonitorAndDelegates(t *testing.T) {
 		c.DaemonStatus = func(context.Context) map[string]any { return map[string]any{"owner": "test-daemon"} }
 	})
 	for _, prefix := range []string{"/api", "/v1"} {
-		health := decodeResponse[map[string]any](t, manage(t, s, "GET", prefix+"/health", "", 200))
+		health := manageJSON[map[string]any](t, s, "GET", prefix+"/health", "", 200)
 		if health["ok"] != true || health["engine_ok"] != true || health["inbox"] == nil {
 			t.Fatal(health)
 		}
-		caps := decodeResponse[map[string]any](t, manage(t, s, "GET", prefix+"/capabilities", "", 200))
+		caps := manageJSON[map[string]any](t, s, "GET", prefix+"/capabilities", "", 200)
 		if caps["reading_contract"] != "catalog-cursor-v1" || len(caps["api_versions"].([]any)) != 2 {
 			t.Fatal(caps)
 		}
-		monitor := decodeResponse[map[string]any](t, manage(t, s, "GET", prefix+"/runtime/monitor", "", 200))
+		monitor := manageJSON[map[string]any](t, s, "GET", prefix+"/runtime/monitor", "", 200)
 		if monitor["daemon"].(map[string]any)["owner"] != "test-daemon" ||
 			monitor["engine"].(map[string]any)["engine"] != "fake" || monitor["inbox"].(map[string]any)["running"] != false {
 			t.Fatal(monitor)
@@ -163,11 +163,11 @@ func TestJSONRequestBounds(t *testing.T) {
 func TestProjectsAndZeroDefaultGrant(t *testing.T) {
 	s, store, _ := testServer(t, nil)
 	ctx := context.Background()
-	if got := decodeResponse[projectView](t, manage(t, s, "POST", "/api/projects", `{"name":"Generated"}`, 201)); got.ProjectID == "" || !got.AutoCapture {
+	if got := manageJSON[projectView](t, s, "POST", "/api/projects", `{"name":"Generated"}`, 201); got.ProjectID == "" || !got.AutoCapture {
 		t.Fatal(got)
 	}
 	requireCode(t, manage(t, s, "POST", "/api/projects", `{"name":"Malformed","aliases":["relative"]}`, 400), "invalid_argument")
-	created := decodeResponse[projectView](t, manage(t, s, "POST", "/v1/projects", `{"project_id":"test","name":"Example","dataset_id":"example","aliases":["/work/example"],"auto_capture":false}`, 201))
+	created := manageJSON[projectView](t, s, "POST", "/v1/projects", `{"project_id":"test","name":"Example","dataset_id":"example","aliases":["/work/example"],"auto_capture":false}`, 201)
 	if created.ProjectID != "test" || created.AutoCapture || !reflect.DeepEqual(created.Aliases, []string{"/work/example"}) {
 		t.Fatal(created)
 	}
@@ -176,19 +176,19 @@ func TestProjectsAndZeroDefaultGrant(t *testing.T) {
 	manage(t, s, "POST", "/v1/projects/test/aliases", `{"alias_path":"/work/other"}`, 200)
 	manage(t, s, "PATCH", "/api/projects/test", `{"status":"ready","code_enabled":true}`, 501)
 	manage(t, s, "PATCH", "/api/projects/test", `{"status":"ready"}`, 200)
-	changed := decodeResponse[projectView](t, manage(t, s, "PUT", "/v1/projects/test/auto-capture", `{"auto_capture":true}`, 200))
+	changed := manageJSON[projectView](t, s, "PUT", "/v1/projects/test/auto-capture", `{"auto_capture":true}`, 200)
 	if changed.Name != "Renamed" || !changed.AutoCapture || changed.AutoCaptureVersion != 2 || changed.CodeEnabled || len(changed.Aliases) != 2 {
 		t.Fatal(changed)
 	}
 	toggle := "/v1/projects/test/auto-capture"
 	for _, body := range []string{`{"enabled":false}`, `{"auto_capture":false,"enabled":false}`} {
-		got := decodeResponse[projectView](t, manage(t, s, "PUT", toggle, body, 200))
+		got := manageJSON[projectView](t, s, "PUT", toggle, body, 200)
 		if got.AutoCapture || got.AutoCaptureVersion != 3 {
 			t.Fatal(got)
 		}
 	}
 	requireCode(t, manage(t, s, "PUT", toggle, `{"auto_capture":true,"enabled":false}`, 400), "invalid_argument")
-	withWorkspace := decodeResponse[projectView](t, manage(t, s, "POST", "/v1/projects/test/aliases", `{"workspace":"/work/workspace"}`, 200))
+	withWorkspace := manageJSON[projectView](t, s, "POST", "/v1/projects/test/aliases", `{"workspace":"/work/workspace"}`, 200)
 	if withWorkspace.AutoCapture || !reflect.DeepEqual(withWorkspace.Aliases, []string{"/work/example", "/work/other", "/work/workspace"}) {
 		t.Fatal(withWorkspace)
 	}
@@ -215,7 +215,7 @@ func TestProjectsAndZeroDefaultGrant(t *testing.T) {
 	manage(t, s, "DELETE", "/api/projects/test/acl/agent", "", 204)
 	manage(t, s, "PUT", "/api/projects/test/acl/unknown", `{"access":"read"}`, 404)
 	manage(t, s, "POST", "/api/projects", `{"id":"protected","name":"ml-user-profiles","dataset_id":"profiles"}`, 201)
-	a := decodeResponse[agentView](t, manage(t, s, "POST", "/v1/agents", `{"id":"new","kind":"pi","default_access":"maintain"}`, 201))
+	a := manageJSON[agentView](t, s, "POST", "/v1/agents", `{"id":"new","kind":"pi","default_access":"maintain"}`, 201)
 	if a.DefaultAccess != domain.AccessNone {
 		t.Fatal(a)
 	}
@@ -257,56 +257,27 @@ func TestCreateProjectInitialAgentAccess(t *testing.T) {
 				must(t, store.UpsertAgent(ctx, agent))
 			}
 
+			maintainBoth := map[string]domain.AccessLevel{"agent": domain.AccessMaintain, "legacy": domain.AccessMaintain}
+			noneBoth := map[string]domain.AccessLevel{"agent": domain.AccessNone, "legacy": domain.AccessNone}
+			readAgent := map[string]domain.AccessLevel{"agent": domain.AccessRead, "legacy": domain.AccessNone}
 			for _, tc := range []struct {
 				id, fields string
-				protected  bool
 				overrides  map[string]domain.AccessLevel
 				legacy     domain.AccessLevel
+				protected  bool
 			}{
-				{
-					id: "default", fields: `"name":"Default"`,
-					overrides: map[string]domain.AccessLevel{"agent": domain.AccessMaintain, "legacy": domain.AccessMaintain},
-					legacy:    domain.AccessMaintain,
-				},
-				{
-					id: "null", fields: `"name":"Null","agent_access":null`,
-					overrides: map[string]domain.AccessLevel{"agent": domain.AccessMaintain, "legacy": domain.AccessMaintain},
-					legacy:    domain.AccessMaintain,
-				},
-				{
-					id: "subset", fields: `"name":"Subset","agent_access":{"agent":"read"}`,
-					overrides: map[string]domain.AccessLevel{"agent": domain.AccessRead, "legacy": domain.AccessNone},
-					legacy:    domain.AccessNone,
-				},
-				{
-					id: "empty", fields: `"name":"Empty","agent_access":{}`,
-					overrides: map[string]domain.AccessLevel{"agent": domain.AccessNone, "legacy": domain.AccessNone},
-					legacy:    domain.AccessNone,
-				},
-				{
-					id: "reconnect", fields: `"name":"Reconnect","dataset_id":"old-dataset"`,
-					overrides: map[string]domain.AccessLevel{"agent": domain.AccessNone},
-					legacy:    domain.AccessMaintain,
-				},
-				{
-					id: "reconnect-explicit", fields: `"name":"Reconnect explicit","dataset_id":"other-dataset","agent_access":{"agent":"read","legacy":"none"}`,
-					overrides: map[string]domain.AccessLevel{"agent": domain.AccessRead, "legacy": domain.AccessNone},
-					legacy:    domain.AccessNone,
-				},
-				{
-					id: "protected-name", fields: `"name":"ml-user-profiles"`, protected: true,
-					overrides: map[string]domain.AccessLevel{"agent": domain.AccessNone, "legacy": domain.AccessNone},
-					legacy:    domain.AccessNone,
-				},
-				{
-					id: "protected-dataset", fields: `"name":"Profiles","dataset_id":"ml-user-profiles","agent_access":{"agent":"none"}`, protected: true,
-					overrides: map[string]domain.AccessLevel{"agent": domain.AccessNone, "legacy": domain.AccessNone},
-					legacy:    domain.AccessNone,
-				},
+				{"default", `"name":"Default"`, maintainBoth, domain.AccessMaintain, false},
+				{"null", `"name":"Null","agent_access":null`, maintainBoth, domain.AccessMaintain, false},
+				{"subset", `"name":"Subset","agent_access":{"agent":"read"}`, readAgent, domain.AccessNone, false},
+				{"empty", `"name":"Empty","agent_access":{}`, noneBoth, domain.AccessNone, false},
+				{"reconnect", `"name":"Reconnect","dataset_id":"old-dataset"`, map[string]domain.AccessLevel{"agent": domain.AccessNone}, domain.AccessMaintain, false},
+				{"reconnect-explicit", `"name":"Reconnect explicit","dataset_id":"other-dataset","agent_access":{"agent":"read","legacy":"none"}`, readAgent, domain.AccessNone, false},
+				{"protected-name", `"name":"ml-user-profiles"`, noneBoth, domain.AccessNone, true},
+				{"protected-dataset", `"name":"Profiles","dataset_id":"ml-user-profiles","agent_access":{"agent":"none"}`, noneBoth, domain.AccessNone, true},
 			} {
 				t.Run(tc.id, func(t *testing.T) {
 					body := fmt.Sprintf(`{"id":%q,%s}`, tc.id, tc.fields)
-					view := decodeResponse[projectView](t, manage(t, s, http.MethodPost, path, body, http.StatusCreated))
+					view := manageJSON[projectView](t, s, http.MethodPost, path, body, http.StatusCreated)
 					if view.ID != tc.id || view.ProjectID != tc.id || view.Protected != tc.protected {
 						t.Fatalf("created project ID=%q project_id=%q protected=%t", view.ID, view.ProjectID, view.Protected)
 					}
@@ -349,14 +320,14 @@ func TestCreateProjectInitialAgentAccess(t *testing.T) {
 			}
 
 			requireCode(t, manage(t, s, http.MethodPost, path, `{"id":"subset","name":"Duplicate"}`, http.StatusConflict), "conflict")
-			subset := decodeResponse[projectView](t, manage(t, s, http.MethodGet, path+"/subset", "", http.StatusOK))
+			subset := manageJSON[projectView](t, s, http.MethodGet, path+"/subset", "", http.StatusOK)
 			agentAccess := subset.Overrides["agent"].Access
 			if subset.Name != "Subset" || agentAccess == nil || *agentAccess != domain.AccessRead {
 				t.Fatalf("duplicate creation changed existing project: %+v", subset)
 			}
 
 			agentPath := strings.TrimSuffix(path, "/projects") + "/agents"
-			later := decodeResponse[agentView](t, manage(t, s, http.MethodPost, agentPath, `{"id":"later","kind":"pi","default_access":"maintain"}`, http.StatusCreated))
+			later := manageJSON[agentView](t, s, http.MethodPost, agentPath, `{"id":"later","kind":"pi","default_access":"maintain"}`, http.StatusCreated)
 			if later.DefaultAccess != domain.AccessNone {
 				t.Fatalf("connected agent default access = %s, want none", later.DefaultAccess)
 			}
@@ -387,7 +358,7 @@ func TestProtectedProjectRejectsACLUpdatesByEveryIdentifier(t *testing.T) {
 	} {
 		t.Run(tc.id, func(t *testing.T) {
 			body := fmt.Sprintf(`{"id":%q,%s}`, tc.id, tc.fields)
-			p := decodeResponse[projectView](t, manage(t, s, http.MethodPost, "/api/projects", body, http.StatusCreated))
+			p := manageJSON[projectView](t, s, http.MethodPost, "/api/projects", body, http.StatusCreated)
 			if !p.Protected {
 				t.Fatal("project should be protected")
 			}
@@ -430,7 +401,7 @@ func TestListProjectsReturnsRealDefaultsAndAgentDefaultAccess(t *testing.T) {
 		Agents   []accessAgent `json:"agents"`
 		Revision int           `json:"revision"`
 	}
-	got := decodeResponse[projectsPayload](t, manage(t, s, "GET", "/api/projects", "", 200))
+	got := manageJSON[projectsPayload](t, s, "GET", "/api/projects", "", 200)
 	if got.Defaults.Access != domain.AccessMaintain || !got.Defaults.Capture || !got.Defaults.AutoProcess || got.Revision != 5 {
 		t.Fatalf("GET /api/projects returned wrong defaults: %+v", got)
 	}
@@ -454,7 +425,7 @@ func TestListProjectsReturnsRealDefaultsAndAgentDefaultAccess(t *testing.T) {
 		AutoProcess: true,
 		Revision:    6,
 	}))
-	gotRead := decodeResponse[projectsPayload](t, manage(t, s, "GET", "/v1/projects", "", 200))
+	gotRead := manageJSON[projectsPayload](t, s, "GET", "/v1/projects", "", 200)
 	if gotRead.Defaults.Access != domain.AccessRead || gotRead.Defaults.Capture || !gotRead.Defaults.AutoProcess || gotRead.Revision != 6 {
 		t.Fatalf("GET /v1/projects did not reflect updated defaults: %+v", gotRead)
 	}
@@ -470,42 +441,42 @@ func TestRawRecordsCommonAndSearch(t *testing.T) {
 	must(t, store.UpsertCatalogSession(ctx, domain.CatalogSession{DatasetID: "ds", SessionID: "match-session", UserID: "u", IsTopLevel: true, SortTSDescKey: -40}))
 	must(t, store.UpsertCatalogSession(ctx, domain.CatalogSession{DatasetID: "ds", SessionID: "child", UserID: "u", ParentSessionID: "match-session", SortTSDescKey: -50}))
 	path := "/api/raw-records?limit=1"
-	raw := decodeResponse[pageResult[rawItem]](t, manage(t, s, "GET", path, "", 200))
+	raw := manageJSON[pageResult[rawItem]](t, s, "GET", path, "", 200)
 	if len(raw.Items) != 1 || raw.Items[0].Kind != "session" || !raw.HasMore {
 		t.Fatal(raw)
 	}
-	second := decodeResponse[pageResult[rawItem]](t, manage(t, s, "GET", path+"&cursor="+raw.NextCursor, "", 200))
+	second := manageJSON[pageResult[rawItem]](t, s, "GET", path+"&cursor="+raw.NextCursor, "", 200)
 	if len(second.Items) != 1 || second.Items[0].DocID != "raw" || second.HasMore {
 		t.Fatal(second)
 	}
-	children := decodeResponse[pageResult[rawItem]](t, manage(t, s, "GET", "/v1/projects/p/raw-records/sessions/match-session/children", "", 200))
+	children := manageJSON[pageResult[rawItem]](t, s, "GET", "/v1/projects/p/raw-records/sessions/match-session/children", "", 200)
 	if len(children.Items) != 1 || children.Items[0].SessionID != "child" {
 		t.Fatal(children)
 	}
 	manage(t, s, "GET", "/v1/datasets/ds/sessions/child", "", 200)
 	manage(t, s, "GET", "/api/datasets/unmanaged/sessions/child", "", 403)
 
-	created := decodeResponse[map[string]any](t, manage(t, s, "POST", "/api/common", `{"common_category":"experience","label":"label","content":"hello"}`, 201))
+	created := manageJSON[map[string]any](t, s, "POST", "/api/common", `{"common_category":"experience","label":"label","content":"hello"}`, 201)
 	doc, _ := created["document_id"].(string)
 	if doc == "" {
 		t.Fatal(created)
 	}
-	detail := decodeResponse[map[string]any](t, manage(t, s, "GET", "/api/common/"+doc, "", 200))
+	detail := manageJSON[map[string]any](t, s, "GET", "/api/common/"+doc, "", 200)
 	if detail["content"] != "hello" || detail["common_category"] != "experience" {
 		t.Fatal(detail)
 	}
-	updated := decodeResponse[map[string]any](t, manage(t, s, "PATCH", "/api/common/"+doc, `{"content":"changed"}`, 200))
+	updated := manageJSON[map[string]any](t, s, "PATCH", "/api/common/"+doc, `{"content":"changed"}`, 200)
 	id := updated["document_id"].(string)
 	if id == doc || fake.deleted[doc] != "common" {
 		t.Fatal(updated)
 	}
 	manage(t, s, "GET", "/api/common/"+doc, "", 404)
-	common := decodeResponse[pageResult[catalogItem]](t, manage(t, s, "GET", "/v1/common/knowledge?common_category=experience", "", 200))
+	common := manageJSON[pageResult[catalogItem]](t, s, "GET", "/v1/common/knowledge?common_category=experience", "", 200)
 	if len(common.Items) != 1 || common.Items[0].DocID != id {
 		t.Fatal(common)
 	}
-	put := decodeResponse[catalogItem](t, manage(t, s, "PUT", "/api/common/"+id, `{"title":"Renamed"}`, 200))
-	detail = decodeResponse[map[string]any](t, manage(t, s, "GET", "/api/common/"+put.DocID, "", 200))
+	put := manageJSON[catalogItem](t, s, "PUT", "/api/common/"+id, `{"title":"Renamed"}`, 200)
+	detail = manageJSON[map[string]any](t, s, "GET", "/api/common/"+put.DocID, "", 200)
 	if put.DocID == id || detail["title"] != "Renamed" || detail["content"] != "changed" || detail["common_category"] != "experience" {
 		t.Fatalf("PUT lost existing values: %+v", detail)
 	}
@@ -522,15 +493,15 @@ func TestRawRecordsCommonAndSearch(t *testing.T) {
 	}
 
 	fake.hits = []engine.SearchHit{{DatasetID: "ds", DocumentID: "knowledge"}, {DatasetID: "private", DocumentID: "leak"}}
-	out := decodeResponse[map[string]any](t, manage(t, s, "POST", "/api/search", `{"q":"match","filter":"all","semantic":true}`, 200))
+	out := manageJSON[map[string]any](t, s, "POST", "/api/search", `{"q":"match","filter":"all","semantic":true}`, 200)
 	if len(out["items"].([]any)) != 4 || len(out["semantic_hits"].([]any)) != 1 {
 		t.Fatal(out)
 	}
-	semantic := decodeResponse[map[string]any](t, manage(t, s, "GET", "/api/search?q=match&filter=raw&semantic=true", "", 200))
+	semantic := manageJSON[map[string]any](t, s, "GET", "/api/search?q=match&filter=raw&semantic=true", "", 200)
 	if len(semantic["semantic_hits"].([]any)) != 0 {
 		t.Fatal("raw search returned a knowledge hit")
 	}
-	filtered := decodeResponse[map[string]any](t, manage(t, s, "GET", "/v1/search/metadata?q=match&filter=raw", "", 200))
+	filtered := manageJSON[map[string]any](t, s, "GET", "/v1/search/metadata?q=match&filter=raw", "", 200)
 	if len(filtered["items"].([]any)) != 2 {
 		t.Fatal(filtered)
 	}
@@ -551,7 +522,7 @@ func TestRawRecordsCommonAndSearch(t *testing.T) {
 
 func TestGraphAuthorization(t *testing.T) {
 	s, _, fake := testServer(t, nil)
-	graph := decodeResponse[engine.GraphPayload](t, manage(t, s, "GET", "/v1/graph?project_id=p&filter=topic", "", 200))
+	graph := manageJSON[engine.GraphPayload](t, s, "GET", "/v1/graph?project_id=p&filter=topic", "", 200)
 	if !graph.OK || len(graph.Nodes) != 1 || graph.Edges == nil || fake.graph[0].Filter != "topic" {
 		t.Fatal(graph)
 	}
@@ -563,7 +534,7 @@ func TestCaptureFilterGatewayFlow(t *testing.T) {
 	ctx := context.Background()
 	s, store, fake := testServer(t, nil)
 	enableToolEvidence(t, store)
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+	grantTestProject(t, s, domain.AccessMaintain)
 	patchRequest := func(id, target, line string) string {
 		return fmt.Sprintf(`{"project_id":"p","host":"traex","kind":"capture_trace","session_id":"session","message_id":%q,"content":{"origin_function":"apply_patch","method_params":{"command":%q}}}`,
 			id, "*** Begin Patch\n*** Update File: "+target+"\n@@\n+"+line+"\n*** End Patch")
@@ -631,7 +602,7 @@ func TestCaptureFilterGatewayFlow(t *testing.T) {
 			t.Fatalf("%s omitted filter evidence: %s", route, response)
 		}
 	}
-	project := decodeResponse[projectView](t, manage(t, s, "GET", "/api/projects/p", "", 200))
+	project := manageJSON[projectView](t, s, "GET", "/api/projects/p", "", 200)
 	if len(project.Inbox.RecentFailures) != 1 || project.LastErrorAt == "" {
 		t.Fatal(project.Inbox)
 	}
@@ -641,7 +612,7 @@ func TestCaptureFilterGatewayFlow(t *testing.T) {
 	}
 	request(t, s, "GET", "/api/projects/p/filtered-captures", "", map[string]string{"X-Api-Key": testAgent}, 403)
 	manage(t, s, "POST", "/api/projects/p/retry", "", 200)
-	project = decodeResponse[projectView](t, manage(t, s, "GET", "/api/projects/p", "", 200))
+	project = manageJSON[projectView](t, s, "GET", "/api/projects/p", "", 200)
 	if project.LastErrorAt != "" || project.Inbox.Failed != 0 || project.FilteredCount != 2 {
 		t.Fatal(project)
 	}
@@ -713,8 +684,7 @@ func (e *codeActivityTestEngine) ListPipelineRuns(_ context.Context, q engine.Pi
 
 func decodeRecMap(t *testing.T, rec *httptest.ResponseRecorder) map[string]any {
 	t.Helper()
-	var out map[string]any
-	must(t, json.Unmarshal(rec.Body.Bytes(), &out))
+	out := decodeTestJSON[map[string]any](t, rec.Body.Bytes())
 	return out
 }
 
@@ -748,8 +718,7 @@ func TestPipelineRunsRoutesFilterUnmanagedDatasets(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /api/activity/pipeline-runs = %d: %s", rec.Code, rec.Body.String())
 	}
-	var runs []engine.PipelineRun
-	must(t, json.Unmarshal(rec.Body.Bytes(), &runs))
+	runs := decodeTestJSON[[]engine.PipelineRun](t, rec.Body.Bytes())
 	if len(runs) != 2 {
 		t.Fatalf("expected only 2 managed runs (excluding unmanaged-ds), got %+v", runs)
 	}
@@ -767,7 +736,7 @@ func TestRecallPartialAndSharedMCPAuthenticator(t *testing.T) {
 		must(t, err)
 		cfg.MCPHandler = mcpSrv.Handler()
 	})
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"read"}`, 200)
+	grantTestProject(t, s, domain.AccessRead)
 	manage(t, s, "PUT", "/api/common/acl/agent", `{"access":"read"}`, 200)
 
 	// 1. Gateway injects shared authenticator into MCPHandler, so in-memory AgentTokens work on /mcp too.
@@ -916,9 +885,7 @@ func (e *captureSearchKindEngine) Search(_ context.Context, req engine.SearchReq
 func TestSearchDoesNotForwardDesktopFilterAsEngineKind(t *testing.T) {
 	ctx := context.Background()
 	store, err := domain.OpenStore(filepath.Join(t.TempDir(), "memlane.sqlite3"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	must(t, err)
 	t.Cleanup(func() { _ = store.Close() })
 
 	const ds = "aaaaaaaa-1111-2222-3333-444444444444"
@@ -932,9 +899,7 @@ func TestSearchDoesNotForwardDesktopFilterAsEngineKind(t *testing.T) {
 		{DatasetID: ds, DocID: "k-doc", Kind: "knowledge", DocName: "K", IsKnowledge: true, CreatedAtNS: now, CreatedAtRaw: now},
 		{DatasetID: ds, DocID: "r-doc", Kind: "raw_doc", DocName: "R", IsKnowledge: false, CreatedAtNS: now, CreatedAtRaw: now},
 	} {
-		if err := store.UpsertCatalogDoc(ctx, doc); err != nil {
-			t.Fatal(err)
-		}
+		must(t, store.UpsertCatalogDoc(ctx, doc))
 	}
 
 	eng := &captureSearchKindEngine{
@@ -944,9 +909,7 @@ func TestSearchDoesNotForwardDesktopFilterAsEngineKind(t *testing.T) {
 		},
 	}
 	s, err := NewServer(Config{Store: store, Engine: eng, ManagementToken: testManagement})
-	if err != nil {
-		t.Fatal(err)
-	}
+	must(t, err)
 
 	cases := []struct {
 		filter   string
@@ -1078,7 +1041,7 @@ func TestToolGraphUnknownScopeRequiresProofOrIndependentSession(t *testing.T) {
 		Scope: []engine.ToolGraphSessionPreview{old}, CreatedAt: time.Now(),
 	}}
 	manage(t, s, http.MethodPost, path, `{"operation_id":"force-unknown","review_token":"old-token"}`, 409)
-	preview := decodeResponse[map[string]any](t, manage(t, s, "GET", path+"/preview", "", 200))
+	preview := manageJSON[map[string]any](t, s, "GET", path+"/preview", "", 200)
 	if preview["independent_scope"] != true || preview["session_count"] != float64(1) || preview["tool_steps"] != float64(1) {
 		t.Fatalf("a changed prefix allowed overlap or hid independent evidence: %+v", preview)
 	}
@@ -1101,7 +1064,7 @@ func TestToolGraphUnknownScopeRequiresProofOrIndependentSession(t *testing.T) {
 	tail.Persisted, tail.Pending = 1, 1
 	eng.previewRes = engine.ToolGraphPreviewResult{OK: true, Sessions: []engine.ToolGraphSessionPreview{tail},
 		CoveredReviewed: []engine.ToolGraphSessionPreview{old}}
-	preview = decodeResponse[map[string]any](t, manage(t, s, "GET", path+"/preview", "", 200))
+	preview = manageJSON[map[string]any](t, s, "GET", path+"/preview", "", 200)
 	if preview["session_count"] != float64(1) || preview["tool_steps"] != float64(1) {
 		t.Fatalf("verified new tail was not offered: %+v", preview)
 	}
@@ -1131,7 +1094,7 @@ func TestOverviewRecentRecallKeepsHitsAheadOfEmptyQueries(t *testing.T) {
 	}
 	path := "/api/overview/bootstrap?recall_limit=1"
 	read := func() overviewSnapshot {
-		return decodeResponse[overviewSnapshot](t, manage(t, s, "GET", path, "", 200))
+		return manageJSON[overviewSnapshot](t, s, "GET", path, "", 200)
 	}
 	first := read()
 	if len(first.RecallEvents) != 1 || first.RecallEvents[0].EventID != "first-hit" || first.RecallEventsMore ||

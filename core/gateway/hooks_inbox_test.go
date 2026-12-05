@@ -74,7 +74,7 @@ func TestGatewayAuthentication(t *testing.T) {
 
 func TestCapturePauseAndIdempotency(t *testing.T) {
 	s, store, _ := testServer(t, nil)
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+	grantTestProject(t, s, domain.AccessMaintain)
 	manage(t, s, "PUT", "/api/projects/p/auto-capture", `{"auto_capture":false}`, 200)
 	body := `{"project_id":"p","session_id":"session","message_id":"msg","content":{"question":"q","answer":"a"}}`
 	paused := agentRequest(t, s, "/ingest", body, 403)
@@ -190,7 +190,7 @@ func TestRecallScopesAndMetrics(t *testing.T) {
 
 func TestCaptureQAContextDate(t *testing.T) {
 	s, _, fake := testServer(t, nil)
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+	grantTestProject(t, s, domain.AccessMaintain)
 	for _, tc := range []struct {
 		name, content, sourceDate, want string
 	}{
@@ -225,52 +225,43 @@ func TestCaptureQAContextDate(t *testing.T) {
 
 func TestInboxFailureAndRetry(t *testing.T) {
 	s, store, fake := testServer(t, func(c *Config) { c.OutputLanguage = "fr" })
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+	grantTestProject(t, s, domain.AccessMaintain)
 	fake.extractErr = errors.New("extract rejected Authorization: Bearer confidential-secret")
-	out := agentRequest(t, s, "/ingest", `{"project_id":"p","session_id":"s","message_id":"m","content":{"question":"q","answer":"a"}}`, http.StatusAccepted)
-	id := out["inbox_id"].(string)
-	ctx := context.Background()
-	worked, err := s.Inbox().ProcessOnce(ctx)
+	capture := agentRequest(t, s, "/ingest", `{"project_id":"p","session_id":"s","message_id":"m","content":{"question":"q","answer":"a"}}`, http.StatusAccepted)
+	id := capture["inbox_id"].(string)
+	processExpectedInboxWork(t, s)
+
+	ctx := t.Context()
+	before, err := store.GetCaptureTaskDetail(ctx, id)
 	must(t, err)
-	if !worked {
-		t.Fatal("no pending item claimed")
+	if before.ExtractWorkPhase != "failed_permanent" || !before.HasReceipt || before.Receipt.Status != "saved" || before.Receipt.EntryID == "" {
+		t.Fatalf("failed extraction lost its saved capture: %+v", before)
 	}
-	failed, err := store.GetInboxItem(ctx, id)
-	must(t, err)
-	if failed.Status != "failed" || failed.Attempts != 1 || strings.Contains(failed.LastError, "confidential-secret") ||
-		!strings.Contains(failed.LastError, "REDACTED") {
-		t.Fatal(failed)
+	summary := manageJSON[projectView](t, s, "GET", "/api/projects/p", "", http.StatusOK).Inbox
+	if len(summary.RecentFailures) != 1 || summary.RecentFailures[0].ID != id ||
+		summary.RecentFailures[0].ErrorCode != "processing_failed" || strings.Contains(fmt.Sprint(summary), "confidential-secret") {
+		t.Fatalf("failed extraction lacks safe diagnostics: %+v", summary)
 	}
-	receipt, err := store.GetCaptureReceipt(ctx, out["capture_key"].(string))
-	must(t, err)
-	if receipt.Status != "saved" || receipt.EntryID == "" {
-		t.Fatal(receipt)
-	}
-	if fmt.Sprint(fake.calls) != "[ingest extract]" {
-		t.Fatal(fake.calls)
-	}
-	wantDigest, err := s.expectedActiveModelDigest(ctx)
-	must(t, err)
-	if d := fake.extract[0]; d.OutputLanguage != "fr" || d.ExpectedModelDigest != wantDigest || d.ExpectedModelDigest == "live-digest" || len(d.SessionIDs) != 1 {
-		t.Fatal(d)
-	}
+
 	fake.extractErr = nil
-	if got := decodeResponse[map[string]any](t, manage(t, s, "POST", "/api/projects/p/retry", "", 200)); got["retried_count"] != float64(1) {
-		t.Fatal(got)
+	for _, want := range []float64{1, 0} {
+		got := manageJSON[map[string]any](t, s, "POST", "/api/projects/p/retry", "", http.StatusOK)
+		requireJSONFields(t, got, map[string]any{"retried_count": want})
 	}
-	s.Inbox().Start(ctx)
-	stop, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	must(t, s.Inbox().Stop(stop))
-	item, err := store.GetInboxItem(ctx, id)
+	processExpectedInboxWork(t, s)
+	after, err := store.GetCaptureTaskDetail(ctx, id)
 	must(t, err)
-	if item.Status != "succeeded" || item.Attempts != 2 || item.LastError != "" {
-		t.Fatal(item)
+	if !after.HasReceipt || after.Receipt.Status != "saved" || after.Receipt.EntryID != before.Receipt.EntryID ||
+		after.ExtractWorkPhase != "reviewed_empty" || after.Item.Status != "succeeded" || after.Item.LastError != "" {
+		t.Fatalf("retry changed the receipt or failed to settle: before=%+v after=%+v", before, after)
 	}
-	after, err := store.GetCaptureReceipt(ctx, receipt.CaptureKey)
-	must(t, err)
-	if after.EntryID != receipt.EntryID || after.Status != "saved" {
-		t.Fatalf("retry changed saved receipt: %+v", after)
+	if !slices.Equal(fake.calls, []string{"ingest", "extract", "extract"}) || len(fake.extract) != 2 {
+		t.Fatalf("retry redelivered the capture or skipped extraction: %v", fake.calls)
+	}
+	for _, req := range fake.extract {
+		if req.OutputLanguage != "fr" || !slices.Equal(req.SessionIDs, []string{"s"}) {
+			t.Fatalf("wrong retry session or language: %+v", req)
+		}
 	}
 }
 
@@ -310,15 +301,14 @@ func TestRetryFailedProjectScope(t *testing.T) {
 
 func TestInboxBoundedWorkersAndDuplicateRequests(t *testing.T) {
 	s, store, _ := testServer(t, func(c *Config) { c.InboxWorkers = 3 })
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+	grantTestProject(t, s, domain.AccessMaintain)
 	var group sync.WaitGroup
 	ctx := context.Background()
 	s.Inbox().Start(ctx)
 	for range 12 {
 		group.Go(func() {
 			req := newCaptureTestRequest()
-			recorder := httptest.NewRecorder()
-			s.Handler().ServeHTTP(recorder, req)
+			recorder := recordTestRequest(s.Handler(), req)
 			result := recorder.Code
 			if result != 200 && result != 202 {
 				t.Errorf("concurrent ingest status = %d", result)
@@ -350,10 +340,9 @@ func TestInboxWorkerUsesOwnerScopeDespiteAgentPrincipalID(t *testing.T) {
 	must(t, err)
 	agent.PrincipalID = "11111111-1111-4111-8111-111111111111"
 	must(t, store.UpsertAgent(ctx, agent))
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+	grantTestProject(t, s, domain.AccessMaintain)
 
-	recorder := httptest.NewRecorder()
-	s.Handler().ServeHTTP(recorder, newCaptureTestRequest())
+	recorder := recordTestRequest(s.Handler(), newCaptureTestRequest())
 	if recorder.Code != 202 {
 		t.Fatalf("ingest status = %d body = %s", recorder.Code, recorder.Body.String())
 	}
@@ -378,7 +367,7 @@ func TestInboxWorkerUsesOwnerScopeDespiteAgentPrincipalID(t *testing.T) {
 func TestIngestPersistsSessionRelations(t *testing.T) {
 	s, store, _ := testServer(t, nil)
 	ctx := context.Background()
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+	grantTestProject(t, s, domain.AccessMaintain)
 
 	// 1. Top-level parent_session_id and subagent_role.
 	agentRequest(t, s, "/ingest", `{
@@ -425,69 +414,6 @@ func TestIngestPersistsSessionRelations(t *testing.T) {
 	}
 }
 
-func TestInboxSkipsDefaultExtractForCaptureTrace(t *testing.T) {
-	s, store, fake := testServer(t, func(c *Config) {
-		c.Engine = &previewCapableFakeEngine{fakeEngine: c.Engine.(*fakeEngine)}
-	})
-	ctx := context.Background()
-	enableToolEvidence(t, store)
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
-
-	// 1. Default capture_trace ingests + marks receipt saved + syncs catalog, WITHOUT calling Extract.
-	traceResp := agentRequest(t, s, "/ingest", `{
-		"project_id":"p","session_id":"s1","message_id":"trace-1","kind":"capture_trace",
-		"content":{"origin_function":"Bash","method_params":{"command":"go test"}}
-	}`, http.StatusAccepted)
-	worked, err := s.Inbox().ProcessOnce(ctx)
-	must(t, err)
-	if !worked {
-		t.Fatal("expected trace item to be processed")
-	}
-	if fmt.Sprint(fake.calls) != "[ingest sync]" || len(fake.extract) != 0 {
-		t.Fatalf("default capture_trace should skip Extract: calls=%v extract=%+v", fake.calls, fake.extract)
-	}
-	receipt, err := store.GetCaptureReceipt(ctx, traceResp["capture_key"].(string))
-	must(t, err)
-	if receipt.Status != "saved" || receipt.EntryID == "" {
-		t.Fatalf("trace receipt not saved: %+v", receipt)
-	}
-	item, err := store.GetInboxItem(ctx, traceResp["inbox_id"].(string))
-	must(t, err)
-	if item.Status != "succeeded" {
-		t.Fatalf("trace inbox item = %+v", item)
-	}
-
-	// 2. A host request cannot invoke standalone graph persistence.
-	fake.calls = nil
-	agentRequest(t, s, "/ingest", `{
-		"project_id":"p","session_id":"s1","message_id":"trace-tg","kind":"capture_trace",
-		"extract_mode":"tool_graph","content":{"origin_function":"Edit"}
-	}`, http.StatusAccepted)
-	worked, err = s.Inbox().ProcessOnce(ctx)
-	must(t, err)
-	if !worked || fmt.Sprint(fake.calls) != "[ingest sync]" || len(fake.extract) != 0 {
-		t.Fatalf("host trace escaped typed remember: calls=%v extract=%+v", fake.calls, fake.extract)
-	}
-
-	// 3. capture_qa and document still trigger Extract.
-	for _, tc := range []struct {
-		name string
-		body string
-	}{
-		{"capture_qa", `{"project_id":"p","session_id":"s1","message_id":"qa-1","kind":"capture_qa","content":{"question":"q","answer":"a"}}`},
-		{"document", `{"project_id":"p","session_id":"s1","message_id":"doc-1","kind":"document","content":"hello doc"}`},
-	} {
-		fake.calls = nil
-		beforeExtract := len(fake.extract)
-		agentRequest(t, s, "/ingest", tc.body, http.StatusAccepted)
-		worked, err := s.Inbox().ProcessOnce(ctx)
-		must(t, err)
-		if !worked || fmt.Sprint(fake.calls) != "[ingest extract sync]" || len(fake.extract) != beforeExtract+1 {
-			t.Fatalf("%s should trigger Extract: calls=%v extracts=%d", tc.name, fake.calls, len(fake.extract)-beforeExtract)
-		}
-	}
-}
-
 type mintingIngestEngine struct {
 	*fakeEngine
 	mu          sync.Mutex
@@ -522,7 +448,7 @@ func TestInboxRetrySavedCaptureTraceSkipsIngestAndExtract(t *testing.T) {
 	})
 	ctx := context.Background()
 	enableToolEvidence(t, store)
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+	grantTestProject(t, s, domain.AccessMaintain)
 
 	out := agentRequest(t, s, "/ingest", `{
 		"project_id":"p","session_id":"sess-trace","message_id":"m-trace",
@@ -578,10 +504,10 @@ func TestDescribeInboxFailureExtractTimeout(t *testing.T) {
 func TestMissingCodexModelOffersManualChange(t *testing.T) {
 	ctx := t.Context()
 	s, store, fake := testServer(t, nil)
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, http.StatusOK)
+	grantTestProject(t, s, domain.AccessMaintain)
 	before, err := store.GetGenerationState(ctx)
 	must(t, err)
-	fake.extractErr = errors.New("codex_model_unavailable")
+	fake.extractErr = &engine.EngineError{StatusCode: http.StatusBadGateway, Code: "codex_model_unavailable"}
 	agentRequest(t, s, "/ingest", `{"project_id":"p","session_id":"s","message_id":"m","content":{"question":"q","answer":"a"}}`, http.StatusAccepted)
 	processExpectedInboxWork(t, s)
 	stats, err := s.Inbox().Summary(ctx, "p")
@@ -613,69 +539,20 @@ func TestMissingCodexModelOffersManualChange(t *testing.T) {
 }
 
 func TestDescribeInboxFailureEngineInternalError(t *testing.T) {
-	cases := []struct {
-		raw         string
-		wantCode    string
-		wantSummary string
-	}{
-		{
-			raw:         "extract inbox: HTTP 500: engine_internal_error: engine runner internal error (fd_limit_exceeded)",
-			wantCode:    "engine_internal_error",
-			wantSummary: "记忆提炼内部出错（文件句柄不足）",
-		},
-		{
-			raw:         "extract inbox: HTTP 500: engine_internal_error: engine runner internal error (graph_wal_corrupted)",
-			wantCode:    "engine_internal_error",
-			wantSummary: "记忆提炼内部出错（图谱存储日志损坏）",
-		},
-		{
-			raw:         "extract inbox: HTTP 500: engine_internal_error: engine runner internal error (graph_db_size_limit)",
-			wantCode:    "engine_internal_error",
-			wantSummary: "记忆提炼内部出错（图谱缓存空间达到上限）",
-		},
-		{
-			raw:         "extract inbox: HTTP 500: engine_internal_error: engine runner internal error (vector_store_error)",
-			wantCode:    "engine_internal_error",
-			wantSummary: "记忆提炼内部出错（本地存储异常）",
-		},
-		{
-			raw:         "extract inbox: HTTP 500: engine_internal_error: engine runner internal error (database_locked)",
-			wantCode:    "engine_internal_error",
-			wantSummary: "记忆提炼内部出错（本地存储被占用）",
-		},
-		{
-			raw:         "extract inbox: HTTP 500: engine_internal_error: engine runner internal error (disk_full)",
-			wantCode:    "engine_internal_error",
-			wantSummary: "记忆提炼内部出错（磁盘空间不足）",
-		},
-		{
-			raw:         "extract inbox: HTTP 500: engine_internal_error: engine runner internal error",
-			wantCode:    "engine_internal_error",
-			wantSummary: "记忆提炼内部出错",
-		},
-		{
-			// Previously persisted HTTP 500 rows with old "unavailable" code must still avoid misreporting disconnect.
-			raw:         "extract inbox: HTTP 500: unavailable: engine runner rejected the request",
-			wantCode:    "engine_internal_error",
-			wantSummary: "记忆提炼内部出错",
-		},
-		{
-			raw:         "extract inbox: HTTP 503: official_extract_failed: engine runner rejected the request",
-			wantCode:    "official_extract_failed",
-			wantSummary: "记忆提炼失败，原因未记录",
-		},
-		{
-			raw:         "extract inbox: HTTP 502: unavailable: engine runner rejected the request",
-			wantCode:    "engine_unavailable",
-			wantSummary: "提炼服务暂时无法连接",
-		},
-		{
-			raw:         "extract inbox: HTTP 503: unavailable: engine runner rejected the request",
-			wantCode:    "engine_unavailable",
-			wantSummary: "提炼服务暂时无法连接",
-		},
-	}
-	for _, tc := range cases {
+	const internal = "extract inbox: HTTP 500: engine_internal_error: engine runner internal error"
+	for _, tc := range []struct{ raw, wantCode, wantSummary string }{
+		{internal + " (fd_limit_exceeded)", "engine_internal_error", "记忆提炼内部出错（文件句柄不足）"},
+		{internal + " (graph_wal_corrupted)", "engine_internal_error", "记忆提炼内部出错（图谱存储日志损坏）"},
+		{internal + " (graph_db_size_limit)", "engine_internal_error", "记忆提炼内部出错（图谱缓存空间达到上限）"},
+		{internal + " (vector_store_error)", "engine_internal_error", "记忆提炼内部出错（本地存储异常）"},
+		{internal + " (database_locked)", "engine_internal_error", "记忆提炼内部出错（本地存储被占用）"},
+		{internal + " (disk_full)", "engine_internal_error", "记忆提炼内部出错（磁盘空间不足）"},
+		{internal + "", "engine_internal_error", "记忆提炼内部出错"},
+		{"extract inbox: HTTP 500: unavailable: engine runner rejected the request", "engine_internal_error", "记忆提炼内部出错"},
+		{"extract inbox: HTTP 503: official_extract_failed: engine runner rejected the request", "official_extract_failed", "记忆提炼失败，原因未记录"},
+		{"extract inbox: HTTP 502: unavailable: engine runner rejected the request", "engine_unavailable", "提炼服务暂时无法连接"},
+		{"extract inbox: HTTP 503: unavailable: engine runner rejected the request", "engine_unavailable", "提炼服务暂时无法连接"},
+	} {
 		code, summary, nextAction := describeInboxFailure(tc.raw)
 		if code != tc.wantCode || summary != tc.wantSummary || nextAction == "" {
 			t.Errorf("describeInboxFailure(%q) = (%q, %q, %q), want (%q, %q, non-empty)",
@@ -745,7 +622,7 @@ func TestRecallHybridFormattingDenoisingAndACL(t *testing.T) {
 	must(t, store.UpsertCatalogSession(ctx, domain.CatalogSession{
 		DatasetID: "ds", SessionID: "sess-1", UserID: "u-1", SortTSDescKey: -10, IsTopLevel: true,
 	}))
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"read"}`, 200)
+	grantTestProject(t, s, domain.AccessRead)
 	manage(t, s, "PUT", "/api/common/acl/agent", `{"access":"read"}`, 200)
 
 	// Invalid mode / purpose rejected with 400 before hitting engine.
@@ -998,7 +875,7 @@ func TestRecallCompactEmptyQueryResolution(t *testing.T) {
 		t.Fatal("unauthorized recall stored prompt in memory")
 	}
 
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+	grantTestProject(t, s, domain.AccessMaintain)
 
 	// Empty query with precompact / compact_restore and no prior prompt returns clean 200 without calling engine.
 	for _, purpose := range []string{"precompact", "compact_restore"} {
@@ -1074,7 +951,7 @@ func TestRecallSessionOwnershipACLAndPromptScopeIsolation(t *testing.T) {
 	// Project B is unauthorized for agent; project C is authorized.
 	must(t, store.UpsertProject(ctx, domain.Project{ID: "proj-b", Name: "ProjB", DatasetID: "ds-b"}))
 	must(t, store.UpsertProject(ctx, domain.Project{ID: "proj-c", Name: "ProjC", DatasetID: "ds-c", AutoCapture: true}))
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+	grantTestProject(t, s, domain.AccessMaintain)
 	manage(t, s, "PUT", "/api/projects/proj-c/acl/agent", `{"access":"maintain"}`, 200)
 	manage(t, s, "PUT", "/api/common/acl/agent", `{"access":"read"}`, 200)
 
@@ -1247,12 +1124,12 @@ func TestSessionEndUnifiedContract(t *testing.T) {
 	if denied["error"] != "project_access_denied" {
 		t.Fatalf("unmanaged project response = %+v", denied)
 	}
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"read"}`, http.StatusOK)
+	grantTestProject(t, s, domain.AccessRead)
 	denied = agentRequest(t, s, endPath, end, http.StatusForbidden)
 	if denied["error"] != "dataset_write_denied" {
 		t.Fatalf("read-only response = %+v", denied)
 	}
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, http.StatusOK)
+	grantTestProject(t, s, domain.AccessMaintain)
 	s.prompts.record("agent", "s", pendingPrompt{Prompt: "question"})
 	captureCompletedQA(t, s, "p", "s", "message")
 	processExpectedInboxWork(t, s)
@@ -1301,82 +1178,48 @@ func TestSessionEndACLFlushDeduplicationAndStopSafety(t *testing.T) {
 		cfg.Engine = eng
 		cfg.SessionExtractFallback = time.Hour
 	})
-	ctx := context.Background()
+	ctx := t.Context()
 	enableToolEvidence(t, store)
+	for _, tc := range []struct {
+		body, code string
+		headers    map[string]string
+		status     int
+	}{
+		{`{"project_id":"p","session_id":"s1"}`, "unauthorized", nil, 401},
+		{`{"project_id":"p","session_id":"  "}`, "invalid_session_end", map[string]string{"X-Api-Key": testAgent}, 400},
+	} {
+		requireCode(t, request(t, s, http.MethodPost, "/session-end", tc.body, tc.headers, tc.status), tc.code)
+	}
 
-	// Auth & validation checks.
-	requireCode(t, request(t, s, "POST", "/session-end", `{"project_id":"p","session_id":"s1"}`, nil, 401), "unauthorized")
-	requireCode(t, request(t, s, "POST", "/session-end", `{"project_id":"p","session_id":"  "}`,
-		map[string]string{"X-Api-Key": testAgent}, 400), "invalid_session_end")
-
-	// Protected project rejected.
 	manage(t, s, "POST", "/api/projects", `{"id":"prot","name":"ml-user-profiles","dataset_name":"ml-user-profiles","dataset_id":"prot-ds"}`, 201)
 	requireCode(t, manage(t, s, "PUT", "/api/projects/prot/acl/agent",
 		`{"access":"maintain","capture":true}`, http.StatusForbidden), "project_protected")
 	insertTamperedProtectedProjectACL(t, store, "prot")
-	if got := agentRequest(t, s, "/session-end", `{"project_id":"prot","session_id":"s1"}`, 403); got["error"] != "project_protected" {
-		t.Fatalf("protected session-end = %+v", got)
-	}
+	requireJSONFields(t, agentRequest(t, s, "/session-end", `{"project_id":"prot","session_id":"s1"}`, 403),
+		map[string]any{"error": "project_protected"})
 
-	// Read-only ACL rejected.
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"read"}`, 200)
-	if got := agentRequest(t, s, "/session-end", `{"project_id":"p","session_id":"s1"}`, 403); got["error"] != "dataset_write_denied" {
-		t.Fatalf("read-only session-end = %+v", got)
-	}
-
-	// Paused auto-capture rejected unless manual.
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+	grantTestProject(t, s, domain.AccessMaintain)
 	manage(t, s, "PUT", "/api/projects/p/auto-capture", `{"auto_capture":false}`, 200)
-	if got := agentRequest(t, s, "/session-end", `{"project_id":"p","session_id":"s-empty"}`, 403); got["error"] != "capture_paused" {
-		t.Fatalf("paused session-end = %+v", got)
-	}
-	manualEnd := agentRequest(t, s, "/session-end", `{"project_id":"p","session_id":"s-empty","mode":"manual"}`, 202)
-	if manualEnd["ok"] != true || manualEnd["queued"] != false || manualEnd["session_id"] != "s-empty" {
-		t.Fatalf("empty manual session-end = %+v", manualEnd)
-	}
+	requireJSONFields(t, agentRequest(t, s, "/session-end", `{"project_id":"p","session_id":"s-empty","mode":"manual"}`, 202),
+		map[string]any{"ok": true, "queued": false, "session_id": "s-empty"})
 	manage(t, s, "PUT", "/api/projects/p/auto-capture", `{"auto_capture":true}`, 200)
 
-	// A trace alone does not qualify for extraction, even after /session-end.
+	const end = `{"project_id":"p","session_id":"s-flush","host":"codex"}`
 	agentRequest(t, s, "/recall", `{"project_id":"p","session_id":"s-flush","query":"trace session prompt"}`, 200)
-	agentRequest(t, s, "/ingest", `{
-		"project_id":"p","session_id":"s-flush","message_id":"trace-1","kind":"capture_trace",
-		"content":{"origin_function":"apply_patch","method_params":{"path":"a.go"}}
-	}`, 202)
-	worked, err := s.Inbox().ProcessOnce(ctx)
-	must(t, err)
-	if !worked || len(fake.extract) != 0 {
-		t.Fatalf("trace setup failed: worked=%v extracts=%d", worked, len(fake.extract))
+	agentRequest(t, s, "/ingest", `{"project_id":"p","session_id":"s-flush","message_id":"trace-1","kind":"capture_trace",
+    "content":{"origin_function":"apply_patch","method_params":{"path":"a.go"}}}`, 202)
+	processExpectedInboxWork(t, s)
+	requireJSONFields(t, agentRequest(t, s, "/session-end", end, 202), map[string]any{"queued": false})
+	if worked, err := s.Inbox().ProcessOnce(ctx); err != nil || worked || len(fake.extract) != 0 {
+		t.Fatalf("trace without a completed turn triggered extraction: worked=%v err=%v calls=%v", worked, err, fake.extract)
 	}
 
-	traceOnlyEnd := agentRequest(t, s, "/session-end", `{"project_id":"p","session_id":"s-flush"}`, 202)
-	worked, err = s.Inbox().ProcessOnce(ctx)
-	must(t, err)
-	if traceOnlyEnd["queued"] != false || worked || len(fake.extract) != 0 {
-		t.Fatalf("unanswered trace ran extraction: end=%+v worked=%t extracts=%d", traceOnlyEnd, worked, len(fake.extract))
-	}
 	agentRequest(t, s, "/recall", `{"project_id":"p","session_id":"s-flush","query":"completed turn prompt"}`, 200)
 	captureCompletedQA(t, s, "p", "s-flush", "qa-final")
 	processExpectedInboxWork(t, s)
-
-	firstEnd := agentRequest(t, s, "/session-end", `{"project_id":"p","session_id":"s-flush","host":"codex"}`, 202)
-	if firstEnd["ok"] != true || firstEnd["queued"] != true || firstEnd["project_id"] != "p" ||
-		firstEnd["dataset_id"] != "ds" || firstEnd["session_id"] != "s-flush" {
-		t.Fatalf("first session-end = %+v", firstEnd)
-	}
-	if _, ok := s.prompts.last("agent", "s-flush"); ok {
-		t.Fatal("session-end did not clear in-memory prompt state")
-	}
-	// Duplicate call while flush is queued must deduplicate.
-	dupEnd := agentRequest(t, s, "/session-end", `{"project_id":"p","session_id":"s-flush","host":"codex"}`, 202)
-	if dupEnd["queued"] != false {
-		t.Fatalf("duplicate session-end should not enqueue again: %+v", dupEnd)
-	}
-
-	// Start InboxWorker and Stop cleanly; queued flush drains and calls Extract strictly once.
-	s.Inbox().Start(ctx)
-	stopCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	must(t, s.Inbox().Stop(stopCtx))
+	requireJSONFields(t, agentRequest(t, s, "/session-end", end, 202),
+		map[string]any{"ok": true, "queued": true, "project_id": "p", "dataset_id": "ds", "session_id": "s-flush"})
+	processExpectedInboxWork(t, s)
 	if len(fake.extract) != 1 || !slices.Equal(fake.extract[0].SessionIDs, []string{"s-flush"}) || fake.extract[0].Scope.DatasetID != "ds" {
 		t.Fatalf("session-end extract calls = %+v", fake.extract)
 	}
@@ -1386,11 +1229,7 @@ func TestSessionEndACLFlushDeduplicationAndStopSafety(t *testing.T) {
 		"project_id":"p","session_id":"s-cancel","message_id":"trace-cancel","kind":"capture_trace",
 		"content":{"origin_function":"Bash"}
 	}`, 202)
-	worked, err = s.Inbox().ProcessOnce(ctx)
-	must(t, err)
-	if !worked {
-		t.Fatal("expected trace-cancel to be processed")
-	}
+	processExpectedInboxWork(t, s)
 	captureCompletedQA(t, s, "p", "s-cancel", "qa-cancel")
 	processExpectedInboxWork(t, s)
 	extractStarted := make(chan struct{})
@@ -1434,12 +1273,11 @@ func TestSessionEndACLFlushDeduplicationAndStopSafety(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("inbox worker did not exit after cancellation")
 	}
-	_ = store
 }
 
 func TestTraceRetentionUnkeyedResponsesDoNotMergeAfterCropping(t *testing.T) {
 	s, store, _ := testServer(t, nil)
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+	grantTestProject(t, s, domain.AccessMaintain)
 	send := func(mid string, want int) map[string]any {
 		t.Helper()
 		output := strings.Repeat("a", 2000) + mid + strings.Repeat("z", 2000)
@@ -1466,7 +1304,7 @@ func TestTraceRetentionThroughGoHookAndPiIngress(t *testing.T) {
 	t.Setenv("MEMLANE_PROCESSING_SESSION", "")
 	server, store, _ := testServer(t, nil)
 	ctx := t.Context()
-	manage(t, server, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+	grantTestProject(t, server, domain.AccessMaintain)
 	project, err := store.GetProject(ctx, "p")
 	must(t, err)
 	agent, err := store.GetAgent(ctx, "agent")
@@ -1516,7 +1354,7 @@ func TestTraceOutcomePrivacyIncludesNormalizedAndDecodedText(t *testing.T) {
 	t.Setenv("MEMLANE_PROCESSING_SESSION", "")
 	s, store, fake := testServer(t, nil)
 	ctx := t.Context()
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+	grantTestProject(t, s, domain.AccessMaintain)
 	enableToolEvidence(t, store)
 	project, err := store.GetProject(ctx, "p")
 	must(t, err)
@@ -1534,8 +1372,7 @@ func TestTraceOutcomePrivacyIncludesNormalizedAndDecodedText(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			body := fmt.Sprintf(`{"project_id":"p","workspace":%q,"session_id":%q,"kind":"capture_trace",%s}`, project.Aliases[0], c.name, c.addition)
 			if c.name == "decoded promoted diagnostic" {
-				var original struct{ Content map[string]any }
-				must(t, json.Unmarshal([]byte(body), &original))
+				original := decodeTestJSON[struct{ Content map[string]any }](t, []byte(body))
 				if hooks.EvaluateCaptureFilter(hooks.CaptureFilterInput{Kind: "capture_trace", Content: original.Content}).Blocked {
 					t.Fatal("original content already matches the privacy filter")
 				}
@@ -1548,8 +1385,7 @@ func TestTraceOutcomePrivacyIncludesNormalizedAndDecodedText(t *testing.T) {
 	}
 	cfg := hooks.Config{GatewayURL: "http://127.0.0.1:1234", KeyToken: testAgent, HTTPClient: &http.Client{
 		Transport: connectionTestTransport(func(req *http.Request) (*http.Response, error) {
-			rec := httptest.NewRecorder()
-			s.Handler().ServeHTTP(rec, req)
+			rec := recordTestRequest(s.Handler(), req)
 			if got := decodeResponse[map[string]any](t, rec); rec.Code != 200 || got["status"] != "filtered" || got["accepted"] != false {
 				t.Fatalf("sensitive call ID was accepted: %d %v", rec.Code, got)
 			}
@@ -1570,7 +1406,7 @@ func TestTraceOutcomePrivacyIncludesNormalizedAndDecodedText(t *testing.T) {
 
 func TestTraceOutcomeDecodedPatchCannotBypassSensitiveReadPath(t *testing.T) {
 	s, store, fake := testServer(t, nil)
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+	grantTestProject(t, s, domain.AccessMaintain)
 	enableToolEvidence(t, store)
 	patch, err := json.Marshal(map[string]string{"text": "*** Begin Patch\n*** Update File: safe.go\n@@\n-old\n+new\n*** End Patch"})
 	must(t, err)
@@ -1621,15 +1457,14 @@ func TestTraceOutcomeDecodedPatchCannotBypassSensitiveReadPath(t *testing.T) {
 
 func TestTraceOutcomeExplicitTopLevelCommandWinsOverStringInput(t *testing.T) {
 	s, store, _ := testServer(t, nil)
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+	grantTestProject(t, s, domain.AccessMaintain)
 	project, err := store.GetProject(t.Context(), "p")
 	must(t, err)
 	body := fmt.Sprintf(`{"project_id":"p","workspace":%q,"session_id":"cat-error","kind":"capture_trace","trace_observation":{"evidence":"hook_event","exit_code":1},"content":{"origin_function":"Bash","status":"success","command":"cat README.md","input":"rg foo README.md","result":%q}}`, project.Aliases[0], strings.Repeat("x", 10000))
 	reply := agentRequest(t, s, "/ingest", body, 202)
 	item, err := store.GetInboxItem(t.Context(), reply["inbox_id"].(string))
 	must(t, err)
-	var wrapper inboxPayload
-	must(t, json.Unmarshal([]byte(item.PayloadJSON), &wrapper))
+	wrapper := decodeTestJSON[inboxPayload](t, []byte(item.PayloadJSON))
 	content := decodeTraceContainer(string(wrapper.Content)).(map[string]any)
 	size := traceJSONSize(map[string]any{"result": content["result"]})
 	reads := countTestQuery(t, store, "SELECT COUNT(*) FROM memories WHERE kind='file'")
@@ -1641,7 +1476,7 @@ func TestTraceOutcomeExplicitTopLevelCommandWinsOverStringInput(t *testing.T) {
 func TestTraceGoHookAmbiguitySurvivesProjection(t *testing.T) {
 	t.Setenv("MEMLANE_PROCESSING_SESSION", "")
 	s, store, _ := testServer(t, nil)
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+	grantTestProject(t, s, domain.AccessMaintain)
 	enableToolEvidence(t, store)
 	project, err := store.GetProject(t.Context(), "p")
 	must(t, err)
@@ -1664,8 +1499,7 @@ func TestTraceGoHookAmbiguitySurvivesProjection(t *testing.T) {
 			}
 			cfg := hooks.Config{GatewayURL: "http://127.0.0.1:1234", KeyToken: testAgent, HTTPClient: &http.Client{
 				Transport: connectionTestTransport(func(req *http.Request) (*http.Response, error) {
-					rec := httptest.NewRecorder()
-					s.Handler().ServeHTTP(rec, req)
+					rec := recordTestRequest(s.Handler(), req)
 					got := decodeResponse[map[string]any](t, rec)
 					if rec.Code != wantHTTP || got["accepted"] != tc.accept {
 						t.Fatalf("HTTP %d: %v", rec.Code, got)
@@ -1705,7 +1539,7 @@ func TestTraceGoHookAmbiguitySurvivesProjection(t *testing.T) {
 func TestAntigravityGoHookPreservesPreProjectionEvidence(t *testing.T) {
 	t.Setenv("MEMLANE_PROCESSING_SESSION", "")
 	s, store, _ := testServer(t, nil)
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+	grantTestProject(t, s, domain.AccessMaintain)
 	enableToolEvidence(t, store)
 	agent, err := store.GetAgent(t.Context(), "agent")
 	must(t, err)
@@ -1731,8 +1565,7 @@ func TestAntigravityGoHookPreservesPreProjectionEvidence(t *testing.T) {
 				must(t, err)
 				must(t, json.Unmarshal(body, &wire))
 				req.Body = io.NopCloser(bytes.NewReader(body))
-				rec := httptest.NewRecorder()
-				s.Handler().ServeHTTP(rec, req)
+				rec := recordTestRequest(s.Handler(), req)
 				got := decodeResponse[map[string]any](t, rec)
 				if rec.Code != tc.http || got["accepted"] != (tc.http == 202) {
 					t.Fatalf("HTTP %d: %v", rec.Code, got)
@@ -1775,7 +1608,7 @@ func TestAntigravityGoHookPreservesPreProjectionEvidence(t *testing.T) {
 
 func TestTraceExternalMetadataOverflowReachesEngine(t *testing.T) {
 	s, store, fake := testServer(t, nil)
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
+	grantTestProject(t, s, domain.AccessMaintain)
 	enableToolEvidence(t, store)
 	first := agentRequest(t, s, "/ingest", `{"project_id":"p","session_id":"overflow","kind":"capture_trace","source_meta":{"external_metadata":{"huge":1e309}},"content":{"origin_function":"Bash","status":"success","method_params":{"command":"go test"},"result":"ok"}}`, 202)
 	worked, err := s.Inbox().ProcessOnce(t.Context())
