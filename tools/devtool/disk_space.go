@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -94,20 +95,13 @@ func directorySize(path string) (uint64, error) {
 	return blocks * 1024, err
 }
 
-func expandHome(path string) string {
-	if expanded, err := expandUserHome(path); err == nil {
-		return expanded
-	}
-	return path
-}
-
 // Resolve the deepest existing prefix so missing leaves still match symlink aliases.
 func canonicalPath(path string) string {
-	resolved, err := resolvePath(path, true)
+	prefix, suffix, err := resolvePrefix(path, true)
 	if err != nil {
 		return filepath.Clean(path)
 	}
-	return resolved
+	return filepath.Join(prefix, suffix)
 }
 
 func pathContains(parent, path string) bool {
@@ -117,13 +111,10 @@ func pathContains(parent, path string) bool {
 
 func protectedPath(path string, deps []string) bool {
 	path = canonicalPath(path)
-	for _, dep := range deps {
+	return slices.ContainsFunc(deps, func(dep string) bool {
 		dep = canonicalPath(dep)
-		if pathContains(path, dep) || pathContains(dep, path) {
-			return true
-		}
-	}
-	return false
+		return pathContains(path, dep) || pathContains(dep, path)
+	})
 }
 
 func dependencyObject(raw []byte, optional bool) (map[string]json.RawMessage, error) {
@@ -142,8 +133,8 @@ func dependencyPath(raw json.RawMessage) (string, error) {
 	if len(raw) != 0 && json.Unmarshal(raw, &path) != nil {
 		return "", errRuntimeDependencies
 	}
-	path = expandHome(path)
-	if path != "" && (!filepath.IsAbs(path) || strings.ContainsRune(path, 0)) {
+	path, err := expandUserHome(path)
+	if err != nil || path != "" && (!filepath.IsAbs(path) || strings.ContainsRune(path, 0)) {
 		return "", errRuntimeDependencies
 	}
 	return path, nil
@@ -157,7 +148,8 @@ func (g diskGuard) retainedDependencies() ([]string, error) {
 	}
 	for line := range strings.SplitSeq(string(data), "\n") {
 		if path := strings.TrimSpace(line); path != "" {
-			protected = append(protected, canonicalPath(relativeTo(g.root, expandHome(path))))
+			expanded, _ := expandUserHome(path)
+			protected = append(protected, canonicalPath(relativeTo(g.root, cmp.Or(expanded, path))))
 		}
 	}
 	configPath := filepath.Join(g.root, ".local/daily/runtime.json")
@@ -290,10 +282,6 @@ func (g diskGuard) otherTasks(processes []string) bool {
 	return false
 }
 
-func (g diskGuard) inUse(path string, protected, processes []string) bool {
-	return protectedPath(path, protected) || g.busy(path, processes)
-}
-
 func (g diskGuard) busy(path string, processes []string) bool {
 	relative := path
 	if path != g.root && pathContains(g.root, path) {
@@ -411,13 +399,13 @@ func (g diskGuard) pruneHistory() (historyCleanup, error) {
 			return report, err
 		}
 		for _, entry := range entries {
-			if entry.IsDir() && (location.dir == build || strings.HasPrefix(entry.Name(), location.prefix)) {
+			if entry.IsDir() && strings.HasPrefix(entry.Name(), location.prefix) {
 				targets = append(targets, filepath.Join(location.dir, entry.Name()))
 			}
 		}
 	}
 	for _, target := range targets {
-		if g.inUse(target, protected, processes) {
+		if protectedPath(target, protected) || g.busy(target, processes) {
 			report.SkippedActive = append(report.SkippedActive, target)
 			continue
 		}
@@ -486,9 +474,11 @@ func (g diskGuard) trimCaches(limit uint64) ([]string, error) {
 	}
 	removed := []string{}
 	cache := filepath.Join(g.root, ".cache")
-	if info, err := os.Lstat(cache); err == nil && !info.IsDir() {
+	info, err := os.Lstat(cache)
+	switch {
+	case err == nil && !info.IsDir():
 		return removed, nil
-	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+	case err != nil && !errors.Is(err, os.ErrNotExist):
 		return removed, err
 	}
 	for _, name := range []string{"go-build", "cognee-target", "cognee-service-build", "python-worker-build", "uv", "swift-icon"} {
@@ -497,7 +487,7 @@ func (g diskGuard) trimCaches(limit uint64) ([]string, error) {
 		if err != nil {
 			return removed, err
 		}
-		if !directory || g.inUse(path, protected, processes) {
+		if !directory || protectedPath(path, protected) || g.busy(path, processes) {
 			continue
 		}
 		size, err := g.dirSize(cache)
@@ -553,13 +543,12 @@ func (g diskGuard) check(prune, finish bool) error {
 	if err != nil {
 		return err
 	}
-	report := map[string]any{"free_before": before, "minimum_free_bytes": minPreFlightBytes}
+	report := map[string]any{"free_before": before, "minimum_free_bytes": minPreFlightBytes, "cache_cleanup": []string{cleanupDeferred}}
 	processes, err := g.activeArgs()
 	if err != nil {
 		return err
 	}
 	deferred := g.otherTasks(processes)
-	report["cache_cleanup"] = []string{cleanupDeferred}
 	if !deferred {
 		if prune {
 			history, err := g.pruneHistory()
@@ -583,14 +572,14 @@ func (g diskGuard) check(prune, finish bool) error {
 		return err
 	}
 	report["free_after"] = after
-	if prune || finish {
-		logDir := filepath.Join(g.root, "build/disk-cleanup")
-		if prune || !deferred {
-			receipt := filepath.Join(logDir, g.now().Format("20060102-150405")+".json")
-			if err := writeReceipt(receipt, report); err != nil {
-				return err
-			}
+	logDir := filepath.Join(g.root, "build/disk-cleanup")
+	if prune || finish && !deferred {
+		receipt := filepath.Join(logDir, g.now().Format("20060102-150405")+".json")
+		if err := writeReceipt(receipt, report); err != nil {
+			return err
 		}
+	}
+	if prune || finish {
 		if _, err := pruneCleanupReceipts(logDir, defaultReceiptRetention); err != nil {
 			return err
 		}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -260,17 +261,13 @@ func lintGo(path, source string) []lintViolation { return checkGoSource(source, 
 
 func runLint(args []string) int {
 	if len(args) > 1 {
-		fmt.Fprintln(os.Stderr, "usage: devtool lint [ROOT]")
-		return 2
+		return printError(os.Stderr, 2, errors.New("usage: devtool lint [ROOT]"))
 	}
 	var root string
 	var err error
 	if len(args) == 1 {
 		root = args[0]
-	} else {
-		root, err = repoRoot()
-	}
-	if err != nil {
+	} else if root, err = repoRoot(); err != nil {
 		return reportError(os.Stderr, err)
 	}
 	issues, err := lintRepo(root)
