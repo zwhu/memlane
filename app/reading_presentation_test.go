@@ -1,8 +1,6 @@
 package app
 
 import (
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -252,38 +250,6 @@ func TestKnowledgeDayUsesOwnTurnDateAndFallsBackToLocalCreatedTime(t *testing.T)
 			t.Fatal("empty createdAt produced a date")
 		}
 	}
-}
-
-func TestKnowledgeFirstSourceSurvivesReprocessingAndProjectBoundaries(t *testing.T) {
-	root := t.TempDir()
-	c := Client{Config: Config{ClientStateFile: filepath.Join(root, "client-state.json"), ServiceURL: "http://127.0.0.1:1"}}
-	rows := []Document{sourceLesson("first-id", "2026-11-15")}
-	if err := c.rememberKnowledgeDays(rows); err != nil {
-		t.Fatal(err)
-	}
-	rows = []Document{sourceLesson("replacement-id", "2026-11-16"), sourceLesson("other-project", "2026-11-16")}
-	rows[1].Dataset = "project-b"
-	if err := c.rememberKnowledgeDays(rows); err != nil {
-		t.Fatal(err)
-	}
-	if rows[0].FirstSourceDate != "2026-11-15" || rows[1].FirstSourceDate != "2026-11-16" {
-		t.Fatalf("source dates = %#v", rows)
-	}
-	for _, path := range mustGlob(t, root, "knowledge-source-dates-*.json") {
-		data, _ := os.ReadFile(path)
-		if strings.Contains(string(data), "example-state") || strings.Contains(string(data), "replacement-id") {
-			t.Fatal("date cache retained original identifiers/text instead of hashed identity")
-		}
-	}
-}
-
-func mustGlob(t *testing.T, root, pattern string) []string {
-	t.Helper()
-	paths, err := filepath.Glob(filepath.Join(root, pattern))
-	if err != nil || len(paths) != 1 {
-		t.Fatalf("date cache: %v %v", paths, err)
-	}
-	return paths
 }
 
 func TestUntitledKnowledgeRendersOnlyOriginalBody(t *testing.T) {

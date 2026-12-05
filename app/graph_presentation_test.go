@@ -80,7 +80,7 @@ func TestProjectHeaderDividerAndFilterInsets(t *testing.T) {
 	}
 	img := tt.Image()
 	x := int(divider.X + divider.W/2)
-	top, body := img.At(x, int(homeHeaderHeight+6)), img.At(x, 300)
+	top, body := img.At(x, int(titlebarH+6)), img.At(x, 300)
 	if top != body {
 		t.Fatalf("divider stops below project tabs: x=%d header=%v body=%v", x, top, body)
 	}

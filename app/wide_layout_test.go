@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
+	kitui "github.com/zwhu/memlane/kit/ui"
 )
 
 func TestHeatmapUsesAvailableWidth(t *testing.T) {
@@ -224,7 +225,7 @@ func TestInlineCopyHoverFocusGeometryAndClipboard(t *testing.T) {
 		ui.Column(c).Padding(20).Children(func() {
 			row := ui.Row(c).MinWidth(0).AlignItems(ui.Center).Gap(4)
 			row.Children(func() {
-				homeText(c, raw, homePath).SingleLine().MinWidth(0)
+				homeText(c, raw, kitui.RolePath).SingleLine().MinWidth(0)
 				hoverCopyAction(c, row, "复制项目路径", func() { c.WriteClipboard(raw) }).Disabled(disabled)
 			})
 		})
@@ -248,7 +249,7 @@ func TestInlineCopyHoverFocusGeometryAndClipboard(t *testing.T) {
 	}
 	// A fresh tester gives keyboard focus without pointer hover.
 	tt = ui.NewTester(func(c *ui.Context) {
-		copyableText(c, "短显示", raw, "复制字段", homeMeta, func() { c.WriteClipboard(raw) })
+		kitui.CopyableText(c, &tok.Tokens, "短显示", raw, "复制字段", homeMeta, readingCopy, func() { c.WriteClipboard(raw) })
 	}, 300, 80)
 	button, _ = tt.Find("复制字段")
 	hidden = tt.Image()

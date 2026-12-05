@@ -682,7 +682,6 @@ func TestScale50kDesktopSLABudgets(t *testing.T) {
 					Label:   "50k 原始会话详情",
 				},
 			})
-			_ = json.NewEncoder(w).Encode(v2ProvenanceBackfillResponse{Status: "absent"})
 		case strings.HasPrefix(r.URL.Path, "/v1/projects/") && strings.HasSuffix(r.URL.Path, "/message-summary"):
 			_ = json.NewEncoder(w).Encode(v2MessageSummaryResponse{
 				ProjectID:               "p-50k-0",

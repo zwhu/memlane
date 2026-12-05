@@ -111,7 +111,6 @@ func (a *App) finishDeferredStartup(settingsRefreshed bool) {
 	if a.Config.FirstInstall != nil {
 		a.settingsController.InspectOwnerRuntimeStatusAsync()
 	}
-	a.triggerProvenanceBackfillOnce()
 	if !settingsRefreshed {
 		a.RefreshIntegrations()
 	}

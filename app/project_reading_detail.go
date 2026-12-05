@@ -528,7 +528,7 @@ func (a *App) contentInformation(c *ui.Context, anchor ui.Element, i Item) {
 						}
 						row := ui.Row(c).MinWidth(0).AlignItems(ui.Center).Gap(4)
 						row.Children(func() {
-							homeText(c, value, homeBody).FontSize(11).MinWidth(0).SingleLine().TextColor(homeInk).Tooltip(f.Value)
+							homeText(c, value, homeBody).FontSize(11).MinWidth(0).SingleLine().TextColor(tok.Text1).Tooltip(f.Value)
 							hoverCopyAction(c, row, "复制"+f.Name, func() { c.WriteClipboard(f.Value); a.copyFeedback(f.Name) })
 						})
 					})
