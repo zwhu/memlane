@@ -78,17 +78,17 @@ func TestProjectQueueBothTypesAndCompactPermissionFeedback(t *testing.T) {
 			tt := ui.NewTester(a.View, wh[0], wh[1])
 			assertHasText(t, tt, "Agent 访问权限", "消息与采集状态", "采集队列有 1 项失败", "有 2 条原始记录等待处理", "一键重试")
 			fixtureImage(t, tt, fmt.Sprintf("project-settings-%dx%d-both", wh[0], wh[1]))
-			a.access.CheckboxPending = map[string]*ProjectCheckboxPending{"p/agent": {Project: "p", Agent: "agent", Field: "access", Value: "read", Revision: 4}}
+			a.access.SavingAccess = map[string]string{"p/agent": "read"}
 			a.access.Busy = true
 			tt.Frame()
-			require(t, !(!tt.HasText("保存中…") || tt.HasText("重新核对") || tt.HasText("修改结果待确认")), "normal saving looks like unknown failure")
+			require(t, tt.HasText("保存中…"), "normal saving indicator missing")
 			fixtureImage(t, tt, fmt.Sprintf("project-settings-%dx%d-saving", wh[0], wh[1]))
 			a.access.Busy = false
+			a.access.SavingAccess = nil
+			a.access.AccessErrors = map[string]string{"p/agent": "保存失败"}
 			tt.Frame()
-			require(t, !(!tt.HasText("尚未确认保存") || !tt.HasText("重新核对")), "unknown save has no compact recovery")
-			link, ok := tt.Find("重新核对")
-			require(t, !(!ok || link.W > 120), "recovery expanded into a full-width button")
-			a.access.CheckboxPending = nil
+			require(t, tt.HasText("保存失败"), "inline save error missing")
+			a.access.AccessErrors = nil
 			q.InboxPending, q.InboxFailed = 0, 0
 			tt.Frame()
 			require(t, tt.HasText("自动采集已开启 · 正常"), "successful healthy collapsed row missing")

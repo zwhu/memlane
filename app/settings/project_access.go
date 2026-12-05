@@ -13,7 +13,6 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/zwhu/memlane/app/api"
-	"github.com/zwhu/memlane/internal/controlplane"
 	kitui "github.com/zwhu/memlane/kit/ui"
 )
 
@@ -198,19 +197,6 @@ type ProjectControlClient struct {
 	HTTP   *http.Client
 }
 
-func (c ProjectControlClient) controlPlaneClient() *controlplane.Client {
-	return &controlplane.Client{Config: controlplane.Config{
-		URL: c.Config.URL, RegistryFile: c.Config.RegistryFile,
-		ManagementTokenFile: c.Config.ManagementTokenFile, PluginDir: c.Config.PluginDir,
-	}, HTTP: c.HTTP}
-}
-
-type ProjectCheckboxPending struct {
-	Project, Agent, Field string
-	Value                 any
-	Revision              int64
-}
-
 type ProjectAccessState struct {
 	Directory                    AccessDirectory
 	Loaded, Loading, Busy        bool
@@ -224,8 +210,9 @@ type ProjectAccessState struct {
 	OpenProject, SettingsSection string
 	RevealQueueProject           string
 	PermissionSaved              map[string]time.Time
+	SavingAccess                 map[string]string
+	AccessErrors                 map[string]string
 	Queues                       map[string]*ProjectQueueState
-	CheckboxPending              map[string]*ProjectCheckboxPending
 	SidebarQueueIndex            int
 	RemoveTarget                 *AccessProject
 	RemoveOpen, RemoveBusy       bool
@@ -284,7 +271,6 @@ func (a *Controller) ApplyAccessDirectory(directory AccessDirectory) {
 	data, _ := json.Marshal(directory)
 	sig := fmt.Sprintf("%x", sha256.Sum256(data))
 	changed := !a.access.Loaded || accessPolicyChanged(a.access.Directory, directory)
-	a.confirmProjectCheckboxes(directory)
 	a.access.Directory, a.access.Signature, a.access.Loaded = directory, sig, true
 	if a.access.RemoveTarget != nil && !a.access.RemoveBusy && !directoryHasExactProject(directory.Projects, a.access.RemoveTarget.ID, a.access.RemoveTarget.Dataset) {
 		a.clearProjectRemoveDialog()
@@ -390,82 +376,50 @@ func (a *Controller) mutateAccess(operation func(context.Context, ProjectControl
 
 // --- Project & common agent access overrides ---
 
-func (a *Controller) saveAccessOverride(projectID, agentID, field string, value any, clearOnClientErr bool) {
+func (a *Controller) saveAccessOverride(projectID, agentID, value string) {
 	client, ok := a.accessClient()
 	key := projectID + "/" + agentID
-	if !ok || projectID == "" || agentID == "" || !a.access.Loaded || a.access.Busy || a.access.CheckboxPending[key] != nil || !a.canDispatch() {
+	if !ok || projectID == "" || agentID == "" || !a.access.Loaded || a.access.Busy || !a.canDispatch() {
 		return
 	}
-	pending := &ProjectCheckboxPending{Project: projectID, Agent: agentID, Field: field, Value: value, Revision: a.access.Directory.Revision}
-	setMap(&a.access.CheckboxPending, key, pending)
+	rev := a.access.Directory.Revision
+	delete(a.access.AccessErrors, key)
+	setMap(&a.access.SavingAccess, key, value)
 	a.access.Busy, a.access.Loading, a.access.Message = true, false, ""
 	a.access.Request++
 	req := a.access.Request
 	a.goTimeout(125*time.Second, func(ctx context.Context) func() {
-		dir, err := client.overrides(ctx, pending.Revision, projectID, agentID, map[string]any{"access": value})
+		dir, err := client.overrides(ctx, rev, projectID, agentID, map[string]any{"access": value})
 		return func() {
 			if req != a.access.Request {
 				return
 			}
 			a.access.Busy = false
+			delete(a.access.SavingAccess, key)
 			if err != nil {
-				a.access.Message = "未能确认修改，请核对后再操作：" + err.Error()
-				if status, ok := HTTPStatusCode(err); clearOnClientErr && ok {
-					switch status {
-					case 409:
-						delete(a.access.CheckboxPending, key)
-						a.RefreshProjectDirectory()
-					case 400, 403, 404:
-						delete(a.access.CheckboxPending, key)
-					}
-				} else if strings.Contains(err.Error(), "设置已变化") {
-					delete(a.access.CheckboxPending, key)
+				setMap(&a.access.AccessErrors, key, firstNonEmptyText(ControlUserError(err), err.Error()))
+				if status, ok := HTTPStatusCode(err); (ok && status == http.StatusConflict) || strings.Contains(err.Error(), "设置已变化") {
 					a.RefreshProjectDirectory()
 				}
 				return
 			}
 			a.ApplyAccessDirectory(dir)
+			setMap(&a.access.PermissionSaved, key, time.Now().Add(2*time.Second))
 		}
 	})
 }
 
 func (a *Controller) saveProjectCheckbox(project, agent, field string, value any) {
 	if field == "access" {
-		a.saveAccessOverride(project, agent, field, value, false)
+		if v, ok := value.(string); ok {
+			a.saveAccessOverride(project, agent, v)
+		}
 	}
 }
 
 func (a *Controller) SaveCommonAgentAccess(commonID, agentID, access string) {
 	if access == "none" || access == "read" {
-		a.saveAccessOverride(commonID, agentID, "common_access", access, true)
-	}
-}
-
-func (a *Controller) confirmProjectCheckboxes(directory AccessDirectory) {
-	confirm := func(key string, pending *ProjectCheckboxPending, actual any) {
-		delete(a.access.CheckboxPending, key)
-		if actual != pending.Value {
-			a.access.Message = "设置已由其他操作更新，已显示最新值。"
-		} else if len(a.access.CheckboxPending) == 0 {
-			a.access.Message = ""
-			setMap(&a.access.PermissionSaved, key, time.Now().Add(2*time.Second))
-		}
-	}
-	for key, pending := range a.access.CheckboxPending {
-		if directory.Revision <= pending.Revision {
-			continue
-		}
-		if pending.Field == "common_access" {
-			if directory.Common != nil && directory.Common.ID == pending.Project && directory.Common.PermissionsReady(directory.Agents...) {
-				confirm(key, pending, CommonAgentAccessForAgent(*directory.Common, directory.Defaults, directory.AgentByID(pending.Agent)))
-			}
-			continue
-		}
-		for _, p := range directory.Projects {
-			if p.ID == pending.Project && p.PermissionsReady(directory.Agents...) {
-				confirm(key, pending, p.EffectivePolicy(directory.Defaults, directory.AgentByID(pending.Agent)).Access)
-			}
-		}
+		a.saveAccessOverride(commonID, agentID, access)
 	}
 }
 
@@ -508,49 +462,31 @@ func accessTierDesc(access string) string {
 
 var v4TriAccessOptions = []kitui.SelectOption{{Value: "none", Label: "不可访问"}, {Value: "read", Label: "只读"}, {Value: "maintain", Label: "读写"}}
 
-func (a *Controller) pendingAccessError() string {
-	if a.access.Message != "" {
-		return "尚未确认保存：" + a.access.Message
-	}
-	return "尚未确认保存，已保留原权限"
-}
-
 func (a *Controller) agentPolicyEditor(c *ui.Context, p AccessProject, agent AccessAgent) {
 	tok, key := a.tokens(), p.ID+"/"+agent.ID
 	currentVal := p.EffectivePolicy(a.access.Directory.Defaults, agent).Access
 	if currentVal != "read" && currentVal != "maintain" {
 		currentVal = "none"
 	}
-	pending := a.access.CheckboxPending[key]
-	saving, errText, displayVal := pending != nil && a.access.Busy, "", currentVal
-	if saving {
-		if pv, ok := pending.Value.(string); ok {
-			displayVal = pv
-		}
-	} else if pending != nil {
-		errText = a.pendingAccessError()
-	}
+	savingVal, saving := a.access.SavingAccess[key]
+	displayVal := ternary(saving && a.access.Busy, savingVal, currentVal)
+	errText := a.access.AccessErrors[key]
 	agentName := AgentDisplayName(agent.Name)
-	ui.Row(c.Key("agent-policy-" + key)).AlignItems(ui.Center).Gap(kitui.Sp2).Children(func() {
-		ui.Column(c.Key("project-access-" + key + "-wrap")).AlignItems(ui.End).Gap(4).Shrink(0).Children(func() {
-			ui.Row(c).AlignItems(ui.Center).Gap(kitui.Sp2).Shrink(0).Children(func() {
-				if saving {
-					ui.Row(c).AlignItems(ui.Center).Gap(4).Shrink(0).Children(func() {
-						kitui.Spinner(c, tok)
-						kitui.Text(c, tok, "保存中…", kitui.RoleMeta).SingleLine()
-					})
-				}
-				label := ternary(agentName != "", agentName+" 访问权限", "访问权限")
-				kitui.Select(c, tok, "project-access-"+key, label, displayVal, v4TriAccessOptions, a.access.Busy || pending != nil || saving, errText != "", func(next string) {
-					a.saveProjectCheckbox(p.ID, agent.ID, "access", next)
+	ui.Column(c.Key("project-access-" + key + "-wrap")).AlignItems(ui.End).Gap(4).Shrink(0).Children(func() {
+		ui.Row(c.Key("agent-policy-" + key)).AlignItems(ui.Center).Gap(kitui.Sp2).Shrink(0).Children(func() {
+			if saving && a.access.Busy {
+				ui.Row(c).AlignItems(ui.Center).Gap(4).Shrink(0).Children(func() {
+					kitui.Spinner(c, tok)
+					kitui.Text(c, tok, "保存中…", kitui.RoleMeta).SingleLine()
 				})
-			})
-			if errText != "" {
-				kitui.Text(c, tok, errText, kitui.RoleMeta).TextColor(tok.Danger).LineHeight(1.35)
 			}
+			label := ternary(agentName != "", agentName+" 访问权限", "访问权限")
+			kitui.Select(c, tok, "project-access-"+key, label, displayVal, v4TriAccessOptions, a.access.Busy, errText != "", func(next string) {
+				a.saveProjectCheckbox(p.ID, agent.ID, "access", next)
+			})
 		})
-		if pending != nil && !a.access.Busy {
-			kitui.SmallButton(c, tok, "重新核对", kitui.IconRefresh, a.RefreshProjectDirectory).Disabled(a.access.Loading).Tooltip(a.access.Message)
+		if errText != "" {
+			kitui.Text(c, tok, errText, kitui.RoleMeta).TextColor(tok.Danger).LineHeight(1.35)
 		}
 	})
 }
@@ -586,14 +522,12 @@ func (a *Controller) commonDatasetSettings(c *ui.Context) {
 		renderRows := func() {
 			for _, ag := range dir.Agents {
 				agent, current, key := ag, CommonAgentAccessForAgent(common, dir.Defaults, ag), common.ID+"/"+ag.ID
-				pending := a.access.CheckboxPending[key]
-				saving, savedRecently, displayVal := pending != nil && a.access.Busy, pending == nil && time.Now().Before(a.access.PermissionSaved[key]), current
-				if saving {
-					if pv, ok := pending.Value.(string); ok {
-						displayVal = pv
-					}
-				}
-				selected, disabled := ternary(displayVal == "read", 1, 0), a.access.Busy || pending != nil
+				savingVal, isSaving := a.access.SavingAccess[key]
+				saving := isSaving && a.access.Busy
+				errText := a.access.AccessErrors[key]
+				savedRecently := !saving && errText == "" && time.Now().Before(a.access.PermissionSaved[key])
+				displayVal := ternary(saving, savingVal, current)
+				selected, disabled := ternary(displayVal == "read", 1, 0), a.access.Busy
 				ui.Column(c.Key("common-access-row-" + key)).FillWidth().Gap(4).Children(func() {
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(kitui.Sp2).Children(func() {
 						agentLogo(tok, c, accessAgentIcon(agent), 18)
@@ -607,8 +541,6 @@ func (a *Controller) commonDatasetSettings(c *ui.Context) {
 								})
 							case savedRecently:
 								kitui.Text(c, tok, "已保存", kitui.RoleMeta).TextColor(tok.OK).SingleLine()
-							case pending != nil:
-								kitui.Text(c, tok, "待核对", kitui.RoleMeta).TextColor(tok.Danger).SingleLine()
 							case common.AgentPolicyUnconfirmed(agent.ID):
 								kitui.Text(c, tok, "权限未确认", kitui.RoleMeta).TextColor(tok.Danger).SingleLine()
 							}
@@ -625,11 +557,8 @@ func (a *Controller) commonDatasetSettings(c *ui.Context) {
 							seg.Disabled(true).Opacity(0.55)
 						}
 					})
-					if pending != nil && !a.access.Busy {
-						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(kitui.Sp2).Children(func() {
-							kitui.Text(c, tok, a.pendingAccessError(), kitui.RoleMeta).TextColor(tok.Danger).Grow(1).MinWidth(0).MaxLines(2)
-							kitui.SmallButton(c, tok, "重新核对", kitui.IconRefresh, a.RefreshProjectDirectory).Disabled(a.access.Loading)
-						})
+					if errText != "" {
+						kitui.Text(c, tok, errText, kitui.RoleMeta).TextColor(tok.Danger).MaxLines(2)
 					}
 				})
 			}
@@ -639,7 +568,7 @@ func (a *Controller) commonDatasetSettings(c *ui.Context) {
 		} else {
 			ui.Column(c).FillWidth().Gap(kitui.Sp2).Children(renderRows)
 		}
-		if a.access.Message != "" && len(a.access.CheckboxPending) == 0 {
+		if a.access.Message != "" {
 			kitui.Text(c, tok, a.access.Message, kitui.RoleMeta).LineHeight(1.45)
 		}
 	})

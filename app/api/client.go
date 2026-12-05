@@ -131,29 +131,42 @@ func readToken(path string) (string, error) {
 	return token, nil
 }
 
-func (c *Client) request(ctx context.Context, method, endpoint string, query url.Values, input, output any) error {
-	target := c.baseURL + endpoint
-	if len(query) != 0 {
-		target += "?" + query.Encode()
-	}
+func (c *Client) newRequest(ctx context.Context, method, target string, headers map[string]string, input any, alwaysJSON bool) (*http.Request, error) {
 	var body io.Reader
 	if input != nil {
 		raw, err := json.Marshal(input)
 		if err != nil {
-			return fmt.Errorf("%s: encode request: %w", endpoint, err)
+			return nil, err
 		}
 		body = bytes.NewReader(raw)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, target, body)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
 		req.Header.Set("X-Memlane-Management", c.token)
 	}
-	if body != nil {
+	if body != nil || alwaysJSON {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	for k, v := range headers {
+		if k != "" && v != "" {
+			req.Header.Set(k, v)
+		}
+	}
+	return req, nil
+}
+
+func (c *Client) request(ctx context.Context, method, endpoint string, query url.Values, input, output any) error {
+	target := c.baseURL + endpoint
+	if len(query) != 0 {
+		target += "?" + query.Encode()
+	}
+	req, err := c.newRequest(ctx, method, target, nil, input, false)
+	if err != nil {
+		return fmt.Errorf("%s: encode request: %w", endpoint, err)
 	}
 	res, err := c.http.Do(req)
 	if err != nil {
@@ -203,27 +216,9 @@ func requestValue[T any](ctx context.Context, c *Client, method, path string, qu
 
 // RequestWithHeaders executes a control-plane JSON request with optional extra headers and response size cap.
 func (c *Client) RequestWithHeaders(ctx context.Context, method, path string, headers map[string]string, input, output any, maxBytes int64) error {
-	var body io.Reader
-	if input != nil {
-		raw, err := json.Marshal(input)
-		if err != nil {
-			return err
-		}
-		body = bytes.NewReader(raw)
-	}
-	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, body)
+	req, err := c.newRequest(ctx, method, c.baseURL+path, headers, input, true)
 	if err != nil {
 		return err
-	}
-	if c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.token)
-		req.Header.Set("X-Memlane-Management", c.token)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	for k, v := range headers {
-		if k != "" && v != "" {
-			req.Header.Set(k, v)
-		}
 	}
 	res, err := c.http.Do(req)
 	if err != nil {

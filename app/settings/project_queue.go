@@ -643,7 +643,7 @@ func (a *Controller) queueActionDisabled(busy bool) bool {
 func (a *Controller) projectPermissionCard(c *ui.Context, p AccessProject, agent AccessAgent) {
 	tok, key := a.tokens(), p.ID+"/"+agent.ID
 	actual := p.EffectivePolicy(a.access.Directory.Defaults, agent)
-	savedRecently := a.access.CheckboxPending[key] == nil && time.Now().Before(a.access.PermissionSaved[key])
+	savedRecently := a.access.AccessErrors[key] == "" && time.Now().Before(a.access.PermissionSaved[key])
 	kitui.Row(c, tok, kitui.RowOptions{
 		Key: "permission-row-" + key, Title: AgentDisplayName(agent.Name), Desc: accessTierDesc(actual.Access),
 		Leading: func() { agentLogo(tok, c, accessAgentIcon(agent), 20) },

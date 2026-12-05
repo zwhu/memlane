@@ -414,7 +414,7 @@ func TestCommonKnowledgePerAgentReadAccessToggleAndUnconfirmedRollback(t *testin
 	mu.Unlock()
 	requiref(t, !(writes.Load() != 1 || gotAgent != "codex" || gotAccess != "read"), "grant read sent unexpected request: writes=%d agent=%q access=%q", writes.Load(), gotAgent, gotAccess)
 	require(t, settings.CommonAgentAccess(*a.access.Directory.Common, "codex") == "read", "directory state did not update codex common access to read")
-	require(t, a.access.CheckboxPending["common-1/codex"] == nil, "verified common access grant stayed pending")
+	require(t, a.access.AccessErrors["common-1/codex"] == "", "verified common access grant left error")
 	requiref(t, !(!tt.HasText("Agent 权限 · 2/2 只读") || !tt.HasText("已保存")), "UI did not reflect 2/2 readable after grant; texts=%v", tt.Texts())
 
 	// 2. Revoke Claude Code common access (read -> none) via UI segmented control.
@@ -433,37 +433,21 @@ func TestCommonKnowledgePerAgentReadAccessToggleAndUnconfirmedRollback(t *testin
 	a.settingsController.SaveCommonAgentAccess("common-1", "codex", "maintain")
 	requiref(t, writes.Load() == 2, "maintain tier unexpectedly triggered write: writes=%d", writes.Load())
 
-	// 4. Definitive 400/403/404 rejection releases pending lock immediately (nothing mutated).
-	failStatus.Store(404)
-	a.settingsController.SaveCommonAgentAccess("common-1", "claude", "read")
-	drainReading(t, updates, func() bool { return !a.access.Busy })
-	requiref(t, !(writes.Load() != 3 || a.access.CheckboxPending["common-1/claude"] != nil), "definite 404 rejection kept pending locked: writes=%d pending=%v", writes.Load(), a.access.CheckboxPending["common-1/claude"])
-
-	// 5. Failed/unconfirmed 500 write must lock control, preserve server-confirmed value, and never auto-retry.
+	// 4. Failed 500 write shows inline error, preserves server-confirmed value, and lets user retry directly.
 	failStatus.Store(500)
 	claudeSeg, _ = tt.Find("Claude Code 通用记忆访问权限")
 	tt.ClickAt(claudeSeg.X+claudeSeg.W*0.75, claudeSeg.Y+claudeSeg.H/2)
 	drainReading(t, updates, func() bool { return !a.access.Busy })
 	tt.Frame()
-	requiref(t, !(writes.Load() != 4 || a.access.CheckboxPending["common-1/claude"] == nil), "failed write did not stay locked pending verification: writes=%d pending=%v", writes.Load(), a.access.CheckboxPending["common-1/claude"])
+	requiref(t, !(writes.Load() != 3 || a.access.AccessErrors["common-1/claude"] == ""), "failed write did not record inline error: writes=%d err=%q", writes.Load(), a.access.AccessErrors["common-1/claude"])
 	require(t, settings.CommonAgentAccess(*a.access.Directory.Common, "claude") == "none", "failed write falsely mutated displayed common access")
-	requiref(t, !(!tt.HasText("待核对") || !tt.HasText("重新核对")), "failed write missing unconfirmed rollback hint or verify action; texts=%v", tt.Texts())
-	// Clicking again while unconfirmed must not send a duplicate PUT.
-	a.settingsController.SaveCommonAgentAccess("common-1", "claude", "read")
-	requiref(t, writes.Load() == 4, "unconfirmed common access write was retried: writes=%d", writes.Load())
 
-	// 6. Explicit GET verification resolves pending state once backend revision advances.
+	// 5. Direct retry succeeds and clears inline error immediately.
 	failStatus.Store(0)
-	mu.Lock()
-	directory.Revision++
-	directory.Common.DesiredRevision = directory.Revision
-	for _, ag := range directory.Agents {
-		directory.Common.Applied[ag.ID] = AccessApplied{Status: "verified", Revision: directory.Revision}
-	}
-	mu.Unlock()
-	clickProjectUI(t, tt, "重新核对")
-	drainReading(t, updates, func() bool { return !a.access.Loading })
-	requiref(t, !(a.access.CheckboxPending["common-1/claude"] != nil || writes.Load() != 4), "explicit GET verification did not clear pending without extra write: pending=%v writes=%d", a.access.CheckboxPending["common-1/claude"], writes.Load())
+	a.settingsController.SaveCommonAgentAccess("common-1", "claude", "read")
+	drainReading(t, updates, func() bool { return !a.access.Busy })
+	requiref(t, !(writes.Load() != 4 || a.access.AccessErrors["common-1/claude"] != "" || settings.CommonAgentAccess(*a.access.Directory.Common, "claude") != "read"),
+		"retry did not apply and clear error: writes=%d err=%q", writes.Load(), a.access.AccessErrors["common-1/claude"])
 }
 
 func TestCommonKnowledgePermissionsHonorDefaultsAndAgentDefaultAccess(t *testing.T) {

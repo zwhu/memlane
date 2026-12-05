@@ -72,6 +72,15 @@ func doControlJSON[T any](c ProjectControlClient, ctx context.Context, method, p
 	return out, settings.ProjectControlClient(c).RequestWithHeaders(ctx, method, path, nil, input, &out, maxBytes)
 }
 
+func withAPIClient[T any](c ProjectControlClient, fn func(*api.Client) (T, error)) (T, error) {
+	client, err := newAppAPIClient(c)
+	if err != nil {
+		var zero T
+		return zero, err
+	}
+	return fn(client)
+}
+
 func (c ProjectControlClient) directory(ctx context.Context) (AccessDirectory, error) {
 	return doControlJSON[AccessDirectory](c, ctx, http.MethodGet, "/api/projects", nil, 0)
 }
@@ -91,7 +100,7 @@ func (c ProjectControlClient) create(ctx context.Context, revision int64, name, 
 }
 
 func (c ProjectControlClient) discoveredWorkspaces(ctx context.Context) ([]DiscoveredWorkspace, error) {
-	return doControlJSON[[]DiscoveredWorkspace](c, ctx, http.MethodGet, "/api/discovered-workspaces", nil, 0)
+	return withAPIClient(c, func(cl *api.Client) ([]DiscoveredWorkspace, error) { return cl.DiscoveredWorkspaces(ctx) })
 }
 
 func (c ProjectControlClient) rename(ctx context.Context, revision int64, project, name string) (AccessProject, error) {
@@ -103,55 +112,43 @@ func (c ProjectControlClient) listKnowledgePage(ctx context.Context, project, so
 		ProjectID: project, Sort: sort, Category: category, RecallAgentID: agent, RecallEventID: event,
 		Limit: limit, Cursor: opts.Cursor, Direction: opts.Direction, AnchorDocID: opts.AnchorDocID,
 	}, func(ctx context.Context, o api.KnowledgePageOptions) (api.KnowledgePage, error) {
-		client, err := newAppAPIClient(c)
-		if err != nil {
-			return api.KnowledgePage{}, err
-		}
-		return (reading.KnowledgeController{KnowledgeDeps: reading.KnowledgeDeps{Client: client}}).List(ctx, o)
+		return withAPIClient(c, func(cl *api.Client) (api.KnowledgePage, error) {
+			return (reading.KnowledgeController{KnowledgeDeps: reading.KnowledgeDeps{Client: cl}}).List(ctx, o)
+		})
 	})
 }
 
 func (c ProjectControlClient) commonPage(ctx context.Context, _, category string, limit int, opts api.KnowledgePageOptions) (api.KnowledgePage, error) {
-	client, err := newAppAPIClient(c)
-	if err != nil {
-		return api.KnowledgePage{}, err
-	}
-	return (reading.CommonController{Client: client}).List(ctx, api.KnowledgePageOptions{
-		CommonCategory: category, Limit: limit, Cursor: opts.Cursor, Direction: opts.Direction,
-		AnchorDocID: opts.AnchorDocID, RecallAgentID: opts.RecallAgentID, RecallEventID: opts.RecallEventID,
+	return withAPIClient(c, func(cl *api.Client) (api.KnowledgePage, error) {
+		return (reading.CommonController{Client: cl}).List(ctx, api.KnowledgePageOptions{
+			CommonCategory: category, Limit: limit, Cursor: opts.Cursor, Direction: opts.Direction,
+			AnchorDocID: opts.AnchorDocID, RecallAgentID: opts.RecallAgentID, RecallEventID: opts.RecallEventID,
+		})
 	})
 }
 
 func (c ProjectControlClient) readingBody(ctx context.Context, dataset, id string) (api.DocumentBody, error) {
-	client, err := newAppAPIClient(c)
-	if err != nil {
-		return api.DocumentBody{}, err
-	}
-	return (reading.KnowledgeController{KnowledgeDeps: reading.KnowledgeDeps{Client: client}}).Body(ctx, dataset, id)
+	return withAPIClient(c, func(cl *api.Client) (api.DocumentBody, error) {
+		return (reading.KnowledgeController{KnowledgeDeps: reading.KnowledgeDeps{Client: cl}}).Body(ctx, dataset, id)
+	})
 }
 
 func (c ProjectControlClient) rawPage(ctx context.Context, project, kind, cursor string) (api.RawRecordsPage, error) {
-	client, err := newAppAPIClient(c)
-	if err != nil {
-		return api.RawRecordsPage{}, err
-	}
-	return (reading.RawRecordsController{Client: client}).Page(ctx, "", api.RawRecordsOptions{ProjectID: project, Kind: kind, Cursor: cursor})
+	return withAPIClient(c, func(cl *api.Client) (api.RawRecordsPage, error) {
+		return (reading.RawRecordsController{Client: cl}).Page(ctx, "", api.RawRecordsOptions{ProjectID: project, Kind: kind, Cursor: cursor})
+	})
 }
 
 func (c ProjectControlClient) rawChildren(ctx context.Context, project, _, session, user, agent, cursor string) (api.RawRecordsPage, error) {
-	client, err := newAppAPIClient(c)
-	if err != nil {
-		return api.RawRecordsPage{}, err
-	}
-	return (reading.RawRecordsController{Client: client}).Page(ctx, session, api.RawRecordsOptions{ProjectID: project, UserID: user, AgentID: agent, Cursor: cursor})
+	return withAPIClient(c, func(cl *api.Client) (api.RawRecordsPage, error) {
+		return (reading.RawRecordsController{Client: cl}).Page(ctx, session, api.RawRecordsOptions{ProjectID: project, UserID: user, AgentID: agent, Cursor: cursor})
+	})
 }
 
 func (c ProjectControlClient) readingSourceSession(ctx context.Context, dataset, session, user string) (Session, error) {
-	client, err := newAppAPIClient(c)
-	if err != nil {
-		return Session{}, err
-	}
-	row, err := (reading.KnowledgeController{KnowledgeDeps: reading.KnowledgeDeps{Client: client}}).SourceSession(ctx, dataset, session, user)
+	row, err := withAPIClient(c, func(cl *api.Client) (api.RawItem, error) {
+		return (reading.KnowledgeController{KnowledgeDeps: reading.KnowledgeDeps{Client: cl}}).SourceSession(ctx, dataset, session, user)
+	})
 	return rawSessionFromAPI(row).Session, err
 }
 
@@ -181,44 +178,28 @@ func (c ProjectControlClient) rawSessionHistory(ctx context.Context, item Item, 
 }
 
 func (c ProjectControlClient) extractRawSessionQA(ctx context.Context, projectID string, item Item, archiveID string) error {
-	path := "/api/projects/" + url.PathEscape(projectID) + "/raw-records/sessions/" + url.PathEscape(item.ID) + "/extract-qa"
-	return c.request(ctx, http.MethodPost, path, map[string]string{
-		"agent_id": item.Session.Agent, "user_id": item.Session.User, "archive_id": archiveID,
-	}, nil)
+	_, err := withAPIClient(c, func(cl *api.Client) (struct{}, error) {
+		return struct{}{}, cl.ExtractRawSessionQA(ctx, projectID, item.ID, item.Session.Agent, item.Session.User, archiveID)
+	})
+	return err
 }
 
 func (c ProjectControlClient) deleteRawSession(ctx context.Context, projectID string, item Item) (string, error) {
-	return c.rawSessionCleanup(ctx, http.MethodDelete, projectID, item)
+	return withAPIClient(c, func(cl *api.Client) (string, error) {
+		return cl.RawSessionCleanup(ctx, http.MethodDelete, projectID, item.ID, item.Dataset, item.Session.Agent, item.Session.User)
+	})
 }
 
 func (c ProjectControlClient) rawSessionCleanupStatus(ctx context.Context, projectID string, item Item) (string, error) {
-	return c.rawSessionCleanup(ctx, http.MethodGet, projectID, item)
-}
-
-func (c ProjectControlClient) rawSessionCleanup(ctx context.Context, method, projectID string, item Item) (string, error) {
-	path := queryPath("/api/projects/"+url.PathEscape(projectID)+"/raw-records/sessions/"+url.PathEscape(item.ID),
-		"dataset_id", item.Dataset, "agent_id", item.Session.Agent, "user_id", item.Session.User)
-	res, err := doControlJSON[struct {
-		Deleted bool   `json:"archive_deleted"`
-		Cleanup string `json:"cache_cleanup"`
-	}](c, ctx, method, path, nil, 0)
-	if err != nil {
-		return "", err
-	}
-	if !res.Deleted {
-		return "", fmt.Errorf("会话清除回执未确认")
-	}
-	return res.Cleanup, nil
+	return withAPIClient(c, func(cl *api.Client) (string, error) {
+		return cl.RawSessionCleanup(ctx, http.MethodGet, projectID, item.ID, item.Dataset, item.Session.Agent, item.Session.User)
+	})
 }
 
 func (c ProjectControlClient) fullSessionMessage(ctx context.Context, item Item, id, kind string) (json.RawMessage, error) {
-	path := queryPath("/api/raw-records/session-message",
-		"dataset_id", item.Dataset, "session_id", item.ID, "user_id", item.Session.User,
-		"agent_id", item.Session.Agent, "kind", kind, "archive_id", id)
-	res, err := doControlJSON[struct {
-		Content json.RawMessage `json:"content"`
-	}](c, ctx, http.MethodGet, path, nil, 32*1024*1024)
-	return res.Content, err
+	return withAPIClient(c, func(cl *api.Client) (json.RawMessage, error) {
+		return cl.FullSessionMessage(ctx, item.Dataset, item.ID, item.Session.User, item.Session.Agent, kind, id)
+	})
 }
 
 type rawSessionEntry struct {

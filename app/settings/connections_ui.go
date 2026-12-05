@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
-	"github.com/zwhu/memlane/internal/bootstrap"
 	"github.com/zwhu/memlane/internal/controlplane"
 	kitui "github.com/zwhu/memlane/kit/ui"
 )
@@ -272,44 +271,18 @@ func (a *Controller) refreshConnectionsControl(c *ui.Context, hostName string) {
 	}
 }
 
-func renderConnectionPreviewSummary(c *ui.Context, tok *kitui.Tokens, preview controlplane.ConnectionPreview, detailed bool) {
-	redact := func(s string) string {
-		if detailed {
-			return bootstrap.RedactInstallerText(s)
-		}
-		return s
-	}
-	if preview.Target != "" {
-		if detailed {
-			kitui.Text(c, tok, redact(preview.Target), kitui.RoleMeta).Font(kitui.FontMono)
-		} else {
-			kitui.Text(c, tok, "配置文件 "+preview.Target, kitui.RoleMeta)
-		}
-	}
-	if detailed {
-		kitui.Text(c, tok, redact(firstNonEmptyText(preview.DiffSummary, preview.Summary, "加入 Memlane 的记忆采集与召回入口")), kitui.RoleMeta)
-		if preview.EnabledPlugin != "" {
-			kitui.Text(c, tok, "启用 "+redact(preview.EnabledPlugin), kitui.RoleMeta)
-		}
-		for _, plugin := range preview.DisabledPlugins {
-			kitui.Text(c, tok, "将停用旧插件："+redact(plugin), kitui.RoleMeta).TextColor(tok.Warning)
-		}
-		if preview.RepairSummary != "" {
-			kitui.Text(c, tok, redact(preview.RepairSummary), kitui.RoleMeta)
-		}
-		kitui.Text(c, tok, ternary(preview.BackupPlan != "", "备份位置 "+redact(preview.BackupPlan), "写入前自动备份原配置文件"), kitui.RoleMeta)
-	} else if len(preview.DisabledPlugins) > 0 {
-		kitui.Text(c, tok, fmt.Sprintf("将替换 %d 个旧连接绑定。", len(preview.DisabledPlugins)), kitui.RoleMeta)
-	}
-	renderPreviewBlockers(c, tok, preview.BlockerDetails, preview.Blockers)
-}
-
 func (a *Controller) connectionPreviewDetails(c *ui.Context, row AgentConnection, preview controlplane.ConnectionPreview, repair bool) {
 	tok, s := a.tokens(), &a.integrations
 	insetCard(c, tok, "connection-preview-"+row.ID, kitui.Sp1, func() {
 		heading := ternary(repair, "将修复 "+connectionName(row.Kind)+" 的 Memlane Hooks 配置，原配置会自动备份。", "将为 "+connectionName(row.Kind)+" 添加 Memlane 连接。")
 		kitui.Text(c, tok, heading, kitui.RoleBody).FontWeight(500)
-		renderConnectionPreviewSummary(c, tok, preview, false)
+		if preview.Target != "" {
+			kitui.Text(c, tok, "配置文件 "+preview.Target, kitui.RoleMeta)
+		}
+		if len(preview.DisabledPlugins) > 0 {
+			kitui.Text(c, tok, fmt.Sprintf("将替换 %d 个旧连接绑定。", len(preview.DisabledPlugins)), kitui.RoleMeta)
+		}
+		renderPreviewBlockers(c, tok, preview.BlockerDetails, preview.Blockers)
 		action, label := "connect", "确认连接"
 		if repair {
 			action, label = "repair", "确认修复"

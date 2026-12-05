@@ -430,6 +430,10 @@ func TestProjectCheckboxPreservesCaptureAndConfirmsUnknownWithoutRetry(t *testin
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
+			if fail.Load() {
+				w.WriteHeader(500)
+				return
+			}
 			lastFields = input.Fields
 			o := directory.Projects[0].Overrides["agent"]
 			o.Access = &value
@@ -437,10 +441,6 @@ func TestProjectCheckboxPreservesCaptureAndConfirmsUnknownWithoutRetry(t *testin
 			directory.Revision++
 			directory.Projects[0].DesiredRevision = directory.Revision
 			directory.Projects[0].Applied["agent"] = AccessApplied{Status: "verified", Revision: directory.Revision}
-			if fail.Load() {
-				w.WriteHeader(500)
-				return
-			}
 		}
 		writeJSON(w, directory)
 	})
@@ -457,7 +457,7 @@ func TestProjectCheckboxPreservesCaptureAndConfirmsUnknownWithoutRetry(t *testin
 	for _, nextVal := range []string{"none", "read", "maintain"} {
 		a.saveProjectCheckbox("p", "agent", "access", nextVal)
 		drainAndFrame(t, tt, updates, func() bool { return !a.access.Busy })
-		require(t, a.access.CheckboxPending["p/agent"] == nil, "confirmed change stayed locked")
+		require(t, a.access.AccessErrors["p/agent"] == "", "confirmed change left error")
 	}
 	fixtureLock.Lock()
 	policy := directory.Projects[0].Overrides["agent"].Effective(directory.Defaults)
@@ -467,12 +467,11 @@ func TestProjectCheckboxPreservesCaptureAndConfirmsUnknownWithoutRetry(t *testin
 	fail.Store(true)
 	a.saveProjectCheckbox("p", "agent", "access", "read")
 	drainAndFrame(t, tt, updates, func() bool { return !a.access.Busy })
-	require(t, a.access.CheckboxPending["p/agent"] != nil, "unknown modification unlocked controls")
-	a.saveProjectCheckbox("p", "agent", "access", "none")
-	require(t, writes.Load() == 4, "unknown operation resent")
-	clickProjectUI(t, tt, "重新核对")
-	drainReading(t, updates, func() bool { return !a.access.Loading })
-	require(t, !(a.access.CheckboxPending["p/agent"] != nil || writes.Load() != 4), "GET confirmation did not resolve original operation")
+	require(t, a.access.AccessErrors["p/agent"] != "", "failed write did not record inline error")
+	fail.Store(false)
+	a.saveProjectCheckbox("p", "agent", "access", "read")
+	drainAndFrame(t, tt, updates, func() bool { return !a.access.Busy })
+	require(t, a.access.AccessErrors["p/agent"] == "" && writes.Load() == 5, "direct retry did not succeed and clear inline error")
 }
 
 func TestSameNameProjectsHaveDistinctChoicesAndNeverShareSearchScope(t *testing.T) {

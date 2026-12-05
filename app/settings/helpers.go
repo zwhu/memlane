@@ -3,7 +3,6 @@ package settings
 import (
 	"context"
 	"errors"
-	"net/http"
 	"time"
 
 	"github.com/egoist/mygo/ui"
@@ -21,17 +20,6 @@ func ternary[T any](cond bool, a, b T) T {
 func controlDo[T any](ctx context.Context, c ProjectControlClient, method, path string, input any) (T, error) {
 	var out T
 	return out, c.request(ctx, method, path, input, &out)
-}
-
-func (c ProjectControlClient) requestWithTimeout(timeout time.Duration, method, path string, input, output any) error {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	return c.request(ctx, method, path, input, output)
-}
-
-func (c ProjectControlClient) getGenerationDirectory(timeout time.Duration) (GenerationDirectory, error) {
-	var dir GenerationDirectory
-	return dir, c.requestWithTimeout(timeout, http.MethodGet, "/api/generation", nil, &dir)
 }
 
 func (a *Controller) goTimeout(timeout time.Duration, work func(context.Context) func()) {
@@ -53,14 +41,6 @@ func isClientRejection(err error) (*ControlResponseError, bool) {
 	return nil, false
 }
 
-func isPreMutationClientRejection(err error) (*ControlResponseError, bool) {
-	rejected, ok := isClientRejection(err)
-	if ok && rejected.Phase != "post_mutation" && rejected.Code != "operation_id_conflict" {
-		return rejected, true
-	}
-	return nil, false
-}
-
 func setMap[K comparable, V any](m *map[K]V, k K, v V) {
 	if *m == nil {
 		*m = make(map[K]V)
@@ -73,11 +53,6 @@ func toggleMap[K comparable](m *map[K]bool, k K) {
 		*m = make(map[K]bool)
 	}
 	(*m)[k] = !(*m)[k]
-}
-
-func (s *IntegrationState) needsConnectionAttention(row AgentConnection) bool {
-	return connectionNeedsReview(row) ||
-		needsHookRepair(row) || needsHookTrust(row) || s.ConnectionPreviews[row.ID].NeedsHookRepair
 }
 
 func renderPreviewBlockers(c *ui.Context, tok *kitui.Tokens, details []controlplane.BlockerDetail, codes []string) {

@@ -30,12 +30,6 @@ func settingsTabs(tok *kitui.Tokens, c *ui.Context, current *string, labels []st
 	})
 }
 
-func settingsCard(tok *kitui.Tokens, c *ui.Context, title, description string, content func()) {
-	kitui.Group(c, tok, title, description, nil, func() {
-		ui.Column(c).FillWidth().Gap(kitui.Sp2).Padding(kitui.Sp3, kitui.Sp4).Children(content)
-	})
-}
-
 func (a *Controller) globalSettingsPage(c *ui.Context) {
 	tok := a.tokens()
 	if alias := map[string]string{"服务与连接": "服务", "知识处理": "记忆提炼", "记忆处理": "记忆提炼", "Agent 与模型": "Agent 连接"}[a.access.SettingsSection]; alias != "" {
@@ -181,7 +175,7 @@ func (a *Controller) projectSettingsPage(c *ui.Context) {
 				for _, row := range a.access.Directory.Agents {
 					a.projectPermissionCard(c, p, row)
 				}
-				if len(a.access.CheckboxPending) == 0 && a.access.Message != "" && a.access.Message != "设置已保存；生效状态以官方核对结果为准" {
+				if a.access.Message != "" && a.access.Message != "设置已保存；生效状态以官方核对结果为准" {
 					paddedMetaRow(c, tok, a.access.Message, tok.Text3)
 				}
 				if a.access.DirectoryError != "" {

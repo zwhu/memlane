@@ -156,7 +156,7 @@ func (a *App) serviceDualStateBanner(c *ui.Context) {
 			})
 		return
 	}
-	if (a.page == "设置" && a.settingsController.ShowsHandoffPauseInline(summary)) || (!summary.ExtractionPaused && !summary.EngineFault) {
+	if !summary.ExtractionPaused && !summary.EngineFault {
 		return
 	}
 	key, dotState, headline := "service-engine-fault", "fail", "记忆引擎连接异常，历史浏览与对话采集仍可继续。"

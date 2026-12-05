@@ -173,11 +173,11 @@ func invalidateReadingPane(s *pane, dataset string) {
 	if s.SourcePage != nil && matchesDS(s.SourcePage.Dataset) {
 		s.SourcePage = nil
 	}
-	if dataset == "" || (s.Selected != nil && api.SameDataset(s.Selected.Dataset, dataset)) {
+	if s.Selected != nil && matchesDS(s.Selected.Dataset) {
 		s.readRequest++
-		if s.Selected != nil {
-			s.Selected, s.Error = nil, "内容已失效或无权读取，请刷新"
-		}
+		s.Selected, s.Error = nil, "内容已失效或无权读取，请刷新"
+	} else if dataset == "" {
+		s.readRequest++
 	}
 	s.History = filterOutDataset(s.History, dataset)
 	for n, i := range s.Items {
@@ -278,13 +278,14 @@ func (a *App) unavailableReadingItem(i Item) {
 				spellings[ds] = true
 			}
 		})
-		for key := range s.DetailLists {
-			if matchItemKey(key) {
-				ds, _, _ := strings.Cut(key, "/")
-				spellings[ds] = true
-				delete(s.DetailLists, key)
+		deleteMatchingKeys(s.DetailLists, func(key string) bool {
+			if !matchItemKey(key) {
+				return false
 			}
-		}
+			ds, _, _ := strings.Cut(key, "/")
+			spellings[ds] = true
+			return true
+		})
 		deleteMatchingKeys(s.Knowledge.Measurements, matchItemKey)
 		if s.SourcePage != nil && s.SourcePage.ID == i.ID && api.SameDataset(s.SourcePage.Dataset, i.Dataset) {
 			s.SourcePage = nil

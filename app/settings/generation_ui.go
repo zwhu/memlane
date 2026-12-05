@@ -420,12 +420,8 @@ func v4SelectionIndicator(tok *kitui.Tokens, c *ui.Context, selected bool) {
 	ui.Box(c).Size(18, 18).Radius(9).Border(1, tok.BorderStrong).Background(ui.Transparent).Shrink(0)
 }
 
-func (a *Controller) generationSettings(c *ui.Context) { a.generationConfigurationFor(c, true, true) }
 func (a *Controller) generationWorkspaceFor(c *ui.Context, e, b bool) {
 	a.generationWorkspaceContent(c, e, b)
-}
-func (a *Controller) generationValidationStatus(c *ui.Context) {
-	a.generationValidationStatusFor(c, true)
 }
 
 func (a *Controller) generationSetupPage(c *ui.Context) {

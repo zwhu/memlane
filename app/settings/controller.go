@@ -156,7 +156,6 @@ func (a *Controller) UseTransport(config Config, http *http.Client) {
 func (a *Controller) ProjectAccessState() *ProjectAccessState   { return &a.access }
 func (a *Controller) ServiceMonitorState() *ServiceMonitorState { return &a.monitor }
 func (a *Controller) IntegrationState() *IntegrationState       { return &a.integrations }
-func (a *Controller) EnvironmentState() *EnvironmentSetupState  { return &a.environment }
 func (a *Controller) SetupDeferred() bool                       { return a.setupDeferredMode }
 func (a *Controller) ToolGraphOpen() bool                       { return a.toolGraph.Open }
 func (a *Controller) TraySummaryComputations() uint64           { return a.trayCache.summaryComputations }
@@ -220,14 +219,6 @@ func (a *Controller) setConfig(config Config) {
 	}
 	if a.host.ConfigChanged != nil {
 		a.host.ConfigChanged(config)
-	}
-}
-
-func (a *Controller) loadRuntimeConfig(config Config) {
-	a.setConfig(config)
-	a.restoreFirstMemoryGuide()
-	if a.host.RuntimeConfigLoaded != nil {
-		a.host.RuntimeConfigLoaded(config)
 	}
 }
 

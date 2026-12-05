@@ -14,21 +14,11 @@ type detailContentKey = kitui.ContentKey
 type detailChunkCache = kitui.ChunkCache
 
 func newDetailChunkCache() *detailChunkCache { return kitui.NewChunkCache() }
-
 func markdownContentKey(src string) detailContentKey { return kitui.MarkdownContentKey(src) }
-
-func shouldVirtualizeMarkdown(src string) bool { return kitui.ShouldVirtualizeMarkdown(src) }
-
-func splitMarkdownChunks(src string) []string { return kitui.SplitMarkdownChunks(src) }
-
-func isFenceSplitBoundary(prev, next string) bool { return kitui.IsFenceSplitBoundary(prev, next) }
-
+func shouldVirtualizeMarkdown(src string) bool       { return kitui.ShouldVirtualizeMarkdown(src) }
+func splitMarkdownChunks(src string) []string        { return kitui.SplitMarkdownChunks(src) }
 func projectDetailScroll(s *pane, key string) *ui.ScrollState {
 	return kitui.ScrollStateFor(&s.DetailScroll, key)
-}
-
-func projectDetailList(s *pane, key string) *ui.ListState {
-	return kitui.ListStateFor(&s.DetailLists, key)
 }
 
 type detailRowKind uint8
@@ -49,22 +39,13 @@ const (
 )
 
 type detailRow struct {
-	kind               detailRowKind
-	key                string
-	text               string
-	roleLabel          string
-	toolKey            string
-	messageID          string
-	manualExtractState string
-	trace              Trace
-	child              Item
-	expanded           bool
-	first              bool
-	last               bool
-	truncated          bool
-	showLoadFull       bool
-	codeSplit          bool
-	recalled           bool
+	kind                                         detailRowKind
+	key, text, roleLabel, toolKey, messageID     string
+	manualExtractState                           string
+	trace                                        Trace
+	child                                        Item
+	expanded, first, last, truncated             bool
+	showLoadFull, codeSplit, recalled            bool
 }
 
 func hasDetailTail(i Item) bool {
@@ -75,17 +56,12 @@ func buildDocumentDetailRows(a *App, i Item, pres Presentation) []detailRow {
 	chunks := kitui.ResolveMarkdownChunks(pres.VisibleBody, kitui.VirtualizedMarkdownOptions{
 		Cache: a.detailChunks, Dataset: i.Dataset, ID: i.ID, Slot: "doc",
 	})
-	rows := make([]detailRow, 0, len(chunks)+2)
-	keyPrefix := i.Key()
+	rows, keyPrefix := make([]detailRow, 0, len(chunks)+2), i.Key()
 	for idx, ch := range chunks {
-		codeSplit := idx+1 < len(chunks) && isFenceSplitBoundary(ch, chunks[idx+1])
 		rows = append(rows, detailRow{
-			kind:      detailRowDocChunk,
-			key:       fmt.Sprintf("doc:%s:%d", keyPrefix, idx),
-			text:      ch,
-			first:     idx == 0,
-			last:      idx == len(chunks)-1,
-			codeSplit: codeSplit,
+			kind: detailRowDocChunk, key: fmt.Sprintf("doc:%s:%d", keyPrefix, idx), text: ch,
+			first: idx == 0, last: idx == len(chunks)-1,
+			codeSplit: idx+1 < len(chunks) && kitui.IsFenceSplitBoundary(ch, chunks[idx+1]),
 		})
 	}
 	if pres.Unrecognized {
@@ -98,8 +74,7 @@ func buildDocumentDetailRows(a *App, i Item, pres Presentation) []detailRow {
 }
 
 func appendTraceRows(rows []detailRow, a *App, s *pane, i Item, traces []Trace, uniqueKey func(string) string) []detailRow {
-	for _, trace := range traces {
-		t := trace
+	for _, t := range traces {
 		toolID := t.ID
 		if t.ArchiveID != "" {
 			toolID = t.ArchiveID
@@ -107,23 +82,11 @@ func appendTraceRows(rows []detailRow, a *App, s *pane, i Item, traces []Trace, 
 		toolKey := i.Key() + "/" + toolID
 		expanded := s.Tools != nil && s.Tools[toolKey]
 		headKey := uniqueKey("th:" + t.ID)
-		rows = append(rows, detailRow{
-			kind:     detailRowTraceHeader,
-			key:      headKey,
-			toolKey:  toolKey,
-			trace:    t,
-			expanded: expanded,
-		})
+		rows = append(rows, detailRow{kind: detailRowTraceHeader, key: headKey, toolKey: toolKey, trace: t, expanded: expanded})
 		if expanded {
 			chunks := a.detailChunks.GetOrSplitJSONTrace(i.Dataset, i.ID, "tr:"+headKey, t.Params, t.Result, t.Error)
 			for idx, ch := range chunks {
-				rows = append(rows, detailRow{
-					kind:  detailRowTraceBody,
-					key:   fmt.Sprintf("%s:b:%d", headKey, idx),
-					text:  ch,
-					first: idx == 0,
-					last:  idx == len(chunks)-1,
-				})
+				rows = append(rows, detailRow{kind: detailRowTraceBody, key: fmt.Sprintf("%s:b:%d", headKey, idx), text: ch, first: idx == 0, last: idx == len(chunks)-1})
 			}
 		}
 	}
@@ -140,60 +103,43 @@ func buildSessionDetailRows(a *App, s *pane, i Item, paged bool) []detailRow {
 		}
 		return fmt.Sprintf("%s#%d", base, n)
 	}
-
+	appendTail := func(rows []detailRow) []detailRow {
+		if hasDetailTail(i) {
+			rows = append(rows, detailRow{kind: detailRowTail, key: "tail:" + i.Key()})
+		}
+		return rows
+	}
 	if paged && s.SessionSubagents && len(i.Subagents) > 0 {
 		rows := make([]detailRow, 0, len(i.Subagents)+2)
 		rows = append(rows, detailRow{kind: detailRowSubagentIntro, key: "sub-intro:" + i.Key()})
 		for _, child := range i.Subagents {
-			rows = append(rows, detailRow{
-				kind:  detailRowSubagentCard,
-				key:   uniqueKey("sub:" + child.Key()),
-				child: child,
-			})
+			rows = append(rows, detailRow{kind: detailRowSubagentCard, key: uniqueKey("sub:" + child.Key()), child: child})
 		}
-		if hasDetailTail(i) {
-			rows = append(rows, detailRow{kind: detailRowTail, key: "tail:" + i.Key()})
-		}
-		return rows
+		return appendTail(rows)
 	}
-
 	if paged && s.SessionTools {
 		rows := make([]detailRow, 0, len(i.Detail.Traces)+3)
 		if i.Detail.ToolCount == 0 && len(i.Detail.Traces) == 0 {
-			rows = append(rows, detailRow{
-				kind: detailRowSessionEmpty,
-				key:  "empty-tools:" + i.Key(),
-				text: "此会话尚无已保存的工具记录。",
-			})
+			rows = append(rows, detailRow{kind: detailRowSessionEmpty, key: "empty-tools:" + i.Key(), text: "此会话尚无已保存的工具记录。"})
 		} else {
 			rows = appendTraceRows(rows, a, s, i, i.Detail.Traces, uniqueKey)
 		}
-		rows = append(rows, detailRow{kind: detailRowSessionFooter, key: "footer-tools:" + i.Key()})
-		if hasDetailTail(i) {
-			rows = append(rows, detailRow{kind: detailRowTail, key: "tail:" + i.Key()})
-		}
-		return rows
+		return appendTail(append(rows, detailRow{kind: detailRowSessionFooter, key: "footer-tools:" + i.Key()}))
 	}
 
 	rows := make([]detailRow, 0, len(i.Detail.QAs)*2+4)
 	if !paged {
-		showLoadFull := len(i.Detail.QAs) < i.Detail.Count || len(i.Detail.Traces) < i.Detail.ToolCount
 		rows = append(rows, detailRow{
-			kind:         detailRowSessionCoverage,
-			key:          "coverage:" + i.Key(),
-			showLoadFull: showLoadFull,
+			kind: detailRowSessionCoverage, key: "coverage:" + i.Key(),
+			showLoadFull: len(i.Detail.QAs) < i.Detail.Count || len(i.Detail.Traces) < i.Detail.ToolCount,
 		})
 	}
 	if len(i.Detail.QAs) == 0 {
-		message := "此会话尚无已保存的问答；下方仅为已保存的工具记录。"
+		msg := "此会话尚无已保存的问答；下方仅为已保存的工具记录。"
 		if paged {
-			message = "此会话尚无已保存的问答，可切换到工具记录查看。"
+			msg = "此会话尚无已保存的问答，可切换到工具记录查看。"
 		}
-		rows = append(rows, detailRow{
-			kind: detailRowSessionEmpty,
-			key:  "empty-qas:" + i.Key(),
-			text: message,
-		})
+		rows = append(rows, detailRow{kind: detailRowSessionEmpty, key: "empty-qas:" + i.Key(), text: msg})
 	}
 	promptRole := "用户"
 	if i.Session != nil && i.Session.IsSubagent && subagentRoleLabel(i.Session) != "btw" {
@@ -202,18 +148,17 @@ func buildSessionDetailRows(a *App, s *pane, i Item, paged bool) []detailRow {
 	recall := s.RawRecall
 	showRecall := sessionMatchesRawRecall(recall, &i)
 	splitQA := func(slot, text string) []string {
-		if shouldVirtualizeMarkdown(text) {
-			return a.detailChunks.GetOrSplitMarkdown(i.Dataset, i.ID, slot, text)
-		}
-		return []string{text}
+		return kitui.ResolveMarkdownChunks(text, kitui.VirtualizedMarkdownOptions{
+			Cache: a.detailChunks, Dataset: i.Dataset, ID: i.ID, Slot: slot,
+		})
 	}
 	for _, q := range i.Detail.QAs {
-		qBase := uniqueKey("q:" + q.ID)
-		qChunks := splitQA(qBase, q.Question)
+		qBase, aBase := uniqueKey("q:"+q.ID), uniqueKey("a:"+q.ID)
 		role := promptRole
 		if label := codexAuxiliaryLabel(q.AuxiliaryKind); label != "" && (i.Session == nil || i.Session.AuxiliaryKind == "") {
 			role = label
 		}
+		qChunks := splitQA(qBase, q.Question)
 		for idx, ch := range qChunks {
 			rows = append(rows, detailRow{
 				kind: detailRowQAPrompt, key: fmt.Sprintf("%s:%d", qBase, idx), text: ch, roleLabel: role,
@@ -221,7 +166,6 @@ func buildSessionDetailRows(a *App, s *pane, i Item, paged bool) []detailRow {
 				messageID: q.ArchiveID, recalled: showRecall && qaMatchesRawRecall(recall, q),
 			})
 		}
-		aBase := uniqueKey("a:" + q.ID)
 		aChunks := splitQA(aBase, q.Answer)
 		for idx, ch := range aChunks {
 			rows = append(rows, detailRow{
@@ -231,20 +175,16 @@ func buildSessionDetailRows(a *App, s *pane, i Item, paged bool) []detailRow {
 			})
 		}
 	}
-	if !paged {
-		rows = appendTraceRows(rows, a, s, i, i.Detail.Traces, uniqueKey)
-	}
 	if paged {
 		rows = append(rows, detailRow{kind: detailRowSessionFooter, key: "footer-qa:" + i.Key()})
+	} else {
+		rows = appendTraceRows(rows, a, s, i, i.Detail.Traces, uniqueKey)
 	}
-	if hasDetailTail(i) {
-		rows = append(rows, detailRow{kind: detailRowTail, key: "tail:" + i.Key()})
-	}
-	return rows
+	return appendTail(rows)
 }
 
 func (a *App) renderDetailRowList(c *ui.Context, s *pane, i Item, scrollKey string, scroll *ui.ScrollState, rows []detailRow) {
-	listState := projectDetailList(s, scrollKey)
+	listState := kitui.ListStateFor(&s.DetailLists, scrollKey)
 	if recall := s.RawRecall; sessionMatchesRawRecall(recall, &i) && recall.RevealMessage {
 		for idx, row := range rows {
 			if row.recalled {
@@ -258,11 +198,9 @@ func (a *App) renderDetailRowList(c *ui.Context, s *pane, i Item, scrollKey stri
 		}
 	}
 	mdOpts := a.v4MarkdownOptions(fsReading)
-	kitui.VirtualizedList(c, "detail-list-"+scrollKey, listState, scroll, len(rows), func(n int) any {
-		return rows[n].key
-	}, func(row ui.ListRow) {
-		a.renderDetailRow(row.Context, s, i, rows[row.Index], mdOpts)
-	})
+	kitui.VirtualizedList(c, "detail-list-"+scrollKey, listState, scroll, len(rows),
+		func(n int) any { return rows[n].key },
+		func(row ui.ListRow) { a.renderDetailRow(row.Context, s, i, rows[row.Index], mdOpts) })
 }
 
 func (a *App) renderQATruncatedNotice(c *ui.Context, s *pane, i Item, messageID string) {
@@ -285,6 +223,10 @@ func traceStatusColor(trace Trace, tokens *kitui.Tokens) ui.Color {
 	}
 }
 
+func detailWrap(c *ui.Context, padTop, padBot float32, fn func()) ui.Element {
+	return ui.Column(c).FillWidth().MaxWidth(readerMaxW).Padding(padTop, 0, padBot, 0).Children(fn)
+}
+
 func (a *App) renderDetailRow(c *ui.Context, s *pane, i Item, r detailRow, mdOpts *markdown.Options) {
 	switch r.kind {
 	case detailRowDocChunk:
@@ -296,43 +238,32 @@ func (a *App) renderDetailRow(c *ui.Context, s *pane, i Item, r detailRow, mdOpt
 		}
 		kitui.MarkdownChunkRow(c, r.key, r.text, mdOpts, readerMaxW, padBot)
 	case detailRowUnrecognized:
-		ui.Column(c).FillWidth().MaxWidth(readerMaxW).Padding(sp2, 0, 0, 0).Children(func() {
-			ui.Text(c, "原文格式未识别，保留原文").FontSize(fsCaption).TextColor(tok.Text3)
-		})
+		detailWrap(c, sp2, 0, func() { ui.Text(c, "原文格式未识别，保留原文").FontSize(fsCaption).TextColor(tok.Text3) })
 	case detailRowTail:
-		ui.Column(c).FillWidth().MaxWidth(readerMaxW).Children(func() {
-			a.projectDetailTail(c, s, &i)
-		})
+		detailWrap(c, 0, 0, func() { a.projectDetailTail(c, s, &i) })
 	case detailRowSessionCoverage:
-		ui.Column(c).FillWidth().MaxWidth(readerMaxW).Gap(sp2).Padding(0, 0, sp3, 0).Children(func() {
+		detailWrap(c, 0, sp3, func() {
 			homeText(c, sessionCoverage(*i.Detail), homeBody).FontSize(fsFootnote)
 			if r.showLoadFull {
 				homeText(c, "当前是最近记录，可读取按时间排列的完整会话。", homeMeta)
 				projectLink(c, "读取完整会话", func() { a.loadSessionPage(s, 0, 0) }).Disabled(s.Reading)
 			}
-		})
+		}).Gap(sp2)
 	case detailRowSessionEmpty:
-		ui.Column(c).FillWidth().MaxWidth(readerMaxW).Padding(0, 0, sp3, 0).Children(func() {
-			homeText(c, r.text, homeMeta)
-		})
+		detailWrap(c, 0, sp3, func() { homeText(c, r.text, homeMeta) })
 	case detailRowQAPrompt:
-		padOut := float32(0)
-		if r.last {
-			padOut = sp3
-		}
-		padTop, padBot := float32(2), float32(2)
-		bwTop, bwBot := float32(0), float32(0)
+		padOut, padTop, padBot, bwTop, bwBot := float32(0), float32(2), float32(2), float32(0), float32(0)
 		if r.first {
 			padTop, bwTop = 11, 1
 		}
 		if r.last {
-			padBot, bwBot = 11, 1
+			padBot, bwBot, padOut = 11, 1, sp3
 		}
 		bg, outline := tok.Fill1, tok.Border
 		if r.recalled {
 			bg, outline = tok.AccentSofter, tok.AccentSoft
 		}
-		ui.Column(c).FillWidth().MaxWidth(readerMaxW).Padding(0, 0, padOut, 0).Children(func() {
+		detailWrap(c, 0, padOut, func() {
 			card := ui.Column(c).FillWidth().Padding(padTop, 16, padBot, 16).Background(bg).
 				BorderWidth(bwTop, 1, bwBot, 1).BorderColor(outline).Gap(8)
 			if r.first && r.last {
@@ -358,7 +289,7 @@ func (a *App) renderDetailRow(c *ui.Context, s *pane, i Item, r detailRow, mdOpt
 		if r.last {
 			padBot = sp4
 		}
-		ui.Column(c).FillWidth().MaxWidth(readerMaxW).Padding(0, 0, padBot, 0).Gap(sp2).Children(func() {
+		detailWrap(c, 0, padBot, func() {
 			if r.first {
 				sourceAgentLabel(c, i)
 			}
@@ -376,17 +307,13 @@ func (a *App) renderDetailRow(c *ui.Context, s *pane, i Item, r detailRow, mdOpt
 					homeText(c, "已提交提炼", homeMeta)
 				}
 			}
-		})
+		}).Gap(sp2)
 	case detailRowTraceHeader:
-		t := r.trace
-		statusCol := traceStatusColor(t, &tok.Tokens)
-		padOut := sp2
-		bwBot := float32(1)
+		t, padOut, bwBot := r.trace, sp2, float32(1)
 		if r.expanded {
-			padOut = 0
-			bwBot = 0
+			padOut, bwBot = 0, 0
 		}
-		ui.Column(c).FillWidth().MaxWidth(readerMaxW).Padding(0, 0, padOut, 0).Children(func() {
+		detailWrap(c, 0, padOut, func() {
 			card := ui.Column(c).FillWidth().BorderWidth(1, 1, bwBot, 1).BorderColor(tok.Border).Background(tok.BgElevated)
 			if !r.expanded {
 				card.Radius(radius)
@@ -409,7 +336,7 @@ func (a *App) renderDetailRow(c *ui.Context, s *pane, i Item, r detailRow, mdOpt
 						ico = kitui.IconDown
 					}
 					ui.Icon(c, ico).FontSize(12).TextColor(tok.Text3).Shrink(0)
-					ui.Box(c).Size(6, 6).Radius(3).Background(statusCol).Shrink(0)
+					ui.Box(c).Size(6, 6).Radius(3).Background(traceStatusColor(t, &tok.Tokens)).Shrink(0)
 					ui.Text(c, t.Name).Font(fontMono).FontSize(fsFootnote).TextColor(tok.Text1).SingleLine().Grow(1).MinWidth(0)
 					if t.Status != "" {
 						homeText(c, t.Status, homeMeta).SingleLine().Shrink(0)
@@ -426,33 +353,25 @@ func (a *App) renderDetailRow(c *ui.Context, s *pane, i Item, r detailRow, mdOpt
 			})
 		})
 	case detailRowTraceBody:
-		padOut := float32(0)
-		padTop, padBot := sp1, sp1
-		bwTop, bwBot := float32(0), float32(0)
+		padOut, padTop, padBot, bwTop, bwBot := float32(0), sp1, sp1, float32(0), float32(0)
 		if r.first {
 			padTop, bwTop = sp2, 1
 		}
 		if r.last {
 			padBot, bwBot, padOut = sp3, 1, sp2
 		}
-		ui.Column(c).FillWidth().MaxWidth(readerMaxW).Padding(0, 0, padOut, 0).Children(func() {
+		detailWrap(c, 0, padOut, func() {
 			ui.Column(c).FillWidth().Padding(padTop, sp3, padBot, sp3).
 				BorderWidth(bwTop, 1, bwBot, 1).BorderColor(tok.Border).Background(tok.BgElevated).
-				Children(func() {
-					markdown.View(c.Key(r.key), r.text, mdOpts)
-				})
+				Children(func() { markdown.View(c.Key(r.key), r.text, mdOpts) })
 		})
 	case detailRowSubagentIntro:
-		ui.Column(c).FillWidth().MaxWidth(readerMaxW).Padding(0, 0, sp3, 0).Children(func() {
+		detailWrap(c, 0, sp3, func() {
 			homeText(c, "以下子会话由当前主会话派生，可能包含 Agent 之间的问答对话与工具调用，点击查看完整记录。", homeMeta)
 		})
 	case detailRowSubagentCard:
-		ui.Column(c).FillWidth().MaxWidth(readerMaxW).Padding(0, 0, sp3, 0).Children(func() {
-			a.renderSubagentCard(c, s, i, r.child)
-		})
+		detailWrap(c, 0, sp3, func() { a.renderSubagentCard(c, s, i, r.child) })
 	case detailRowSessionFooter:
-		ui.Column(c).FillWidth().MaxWidth(readerMaxW).Padding(sp1, 0, sp3, 0).Children(func() {
-			a.sessionLoadMore(c, s, i)
-		})
+		detailWrap(c, sp1, sp3, func() { a.sessionLoadMore(c, s, i) })
 	}
 }

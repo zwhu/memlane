@@ -258,10 +258,6 @@ func (a *Controller) DualStateSummary() DualStateSummary {
 	return summary
 }
 
-func (a *Controller) ShowsHandoffPauseInline(DualStateSummary) bool {
-	return false
-}
-
 func humanDualStateReason(startupErr, statusSummary, snapLastErr, monitorLastErr, pauseReason string) string {
 	if startupErr != "" {
 		return controlplane.RedactSecretText(startupErr)
