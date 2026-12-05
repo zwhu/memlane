@@ -10,7 +10,6 @@ import (
 	"github.com/egoist/mygo/ui/markdown"
 	"github.com/zwhu/memlane/app/api"
 	"github.com/zwhu/memlane/app/reading"
-	"github.com/zwhu/memlane/app/settings"
 )
 
 func projectDeleteTitle(i Item) string {
@@ -112,11 +111,7 @@ func (a *App) projectDetail(c *ui.Context, s *pane) {
 		bodyHost.Children(func() {
 			switch {
 			case bodyLoading:
-				ui.Column(c).Grow(1).FillWidth().Padding(sp3, sp10, sp8, sp10).Children(func() {
-					ui.Column(c).FillWidth().MaxWidth(readerMaxW).Children(func() {
-						v4SkeletonGroup(c, 3, 2, false, false)
-					})
-				})
+				renderDetailSkeleton(c)
 			case sessionHistoryMissing(*i) && !(paged && s.SessionSubagents && len(i.Subagents) > 0):
 				a.renderMissingSessionHistory(c, s, *i, scrollKey, scroll)
 			case i.Detail != nil:
@@ -142,25 +137,19 @@ func (a *App) projectDetail(c *ui.Context, s *pane) {
 		})
 
 		_, canCopy := reading.CopyBody(i.Body, !sessionHistoryMissing(*i) && (i.BodyLoaded || i.Detail != nil || (i.Document == nil && i.Preview != "")), i.ReadingState == "unavailable")
-		appFooter(c, "项目阅读栏").Padding(0, sp6).Gap(sp2).Children(func() {
-			if i.Kind != "知识" {
-				if i.Session != nil && i.Session.ArchiveBacked {
-					homeText(c, "Memlane 本地归档", homeMeta)
-				} else {
-					homeText(c, "只读", homeMeta)
-				}
+		leftText := ""
+		if i.Kind != "知识" {
+			leftText = "只读"
+			if i.Session != nil && i.Session.ArchiveBacked {
+				leftText = "Memlane 本地归档"
 			}
-			ui.Spacer(c)
-			if time.Now().Before(a.projectUI.CopyUntil) {
-				homeText(c, a.projectUI.Copied+"已复制", homeMeta)
+		}
+		a.renderDetailCopyFooter(c, "项目阅读栏", leftText, canCopy, false, func() {
+			if s.Selected == nil || s.Selected.Key() != i.Key() || s.Selected.ReadingState == "unavailable" {
+				return
 			}
-			v4OutlineButton(c, "复制正文", v4IconCopy, func() {
-				if s.Selected == nil || s.Selected.Key() != i.Key() || s.Selected.ReadingState == "unavailable" {
-					return
-				}
-				c.WriteClipboard(sessionCopyBody(s, *s.Selected))
-				a.copyFeedback("正文")
-			}).Disabled(!canCopy)
+			c.WriteClipboard(sessionCopyBody(s, *s.Selected))
+			a.copyFeedback("正文")
 		})
 		a.projectDeleteDialog(c, s, *i)
 	})
@@ -262,10 +251,7 @@ func (a *App) deleteProjectKnowledge(s *pane, target Item) {
 				return
 			}
 			if err != nil {
-				msg := settings.ControlUserError(err)
-				if msg == "" {
-					msg = err.Error()
-				}
+				msg := formatControlError(err)
 				if readingUnavailable(err) {
 					a.InvalidateReading(target.Dataset)
 					if s != nil {
@@ -315,10 +301,7 @@ func (a *App) deleteProjectRawSession(s *pane, target Item) {
 				return
 			}
 			if err != nil {
-				a.projectUI.DeleteError = settings.ControlUserError(err)
-				if a.projectUI.DeleteError == "" {
-					a.projectUI.DeleteError = err.Error()
-				}
+				a.projectUI.DeleteError = formatControlError(err)
 				return
 			}
 			a.InvalidateReading(target.Dataset)

@@ -6,6 +6,18 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
+func accentContextBackButton(c *ui.Context, key, bgKey, label string, onClick func()) {
+	back := ui.ButtonBase(c.Key(key)).Role(ui.RoleButton).Label(label).
+		Cursor(ui.CursorPointer).Height(24).Padding(0, sp2).Gap(4).Radius(radiusSmall).BorderWidth(0).AlignItems(ui.Center).Shrink(0)
+	back.Background(homeHoverColor(back, bgKey, ui.Transparent, tok.AccentSoft))
+	v4ButtonPress(back, 0.96)
+	back.Children(func() {
+		ui.Icon(c, readingBack).FontSize(12).TextColor(tok.Accent).Shrink(0)
+		ui.Text(c, label).Font(fontUI).FontSize(fsFootnote).FontWeight(500).TextColor(tok.Accent).SingleLine()
+	}).OnClick(onClick)
+	ui.Box(c).Size(1, 12).Background(tok.Border).Shrink(0)
+}
+
 func (a *App) sourceContext(c *ui.Context, s *pane) {
 	origin := s.History[len(s.History)-1]
 	summary := stripInlineBackticks(knowledgePreview(overviewReadingTitle(origin)))
@@ -14,23 +26,12 @@ func (a *App) sourceContext(c *ui.Context, s *pane) {
 	}
 	ui.Column(c).FillWidth().Padding(sp3, sp3).Gap(8).Radius(radius).Background(tok.AccentSofter).Border(1, tok.AccentSoft).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
-			back := ui.ButtonBase(c.Key("source-return-btn")).Role(ui.RoleButton).Label("返回来源记忆").
-				Cursor(ui.CursorPointer).Height(24).Padding(0, sp2).Gap(4).Radius(radiusSmall).BorderWidth(0).AlignItems(ui.Center).Shrink(0)
-			back.Background(homeHoverColor(back, "src-back-bg", ui.Transparent, tok.AccentSoft))
-			v4ButtonPress(back, 0.96)
-			back.Children(func() {
-				ui.Icon(c, readingBack).FontSize(12).TextColor(tok.Accent).Shrink(0)
-				ui.Text(c, "返回来源记忆").Font(fontUI).FontSize(fsFootnote).FontWeight(500).TextColor(tok.Accent).SingleLine()
-			}).OnClick(func() { a.returnFromSource(s) })
-			ui.Box(c).Size(1, 12).Background(tok.Border).Shrink(0)
+			accentContextBackButton(c, "source-return-btn", "src-back-bg", "返回来源记忆", func() { a.returnFromSource(s) })
 			homeText(c, "来源记忆", homeMeta).Shrink(0)
 			ui.Spacer(c)
 			if a.page == "知识" && a.kind == "知识" && s.Selected != nil && s.Selected.Session != nil {
-				selectedCopy := *s.Selected
-				pageCopy := s.SourcePage
-				homeLink(c, "在原始记录中打开", func() {
-					a.openSourceRecord(s, origin, selectedCopy, pageCopy)
-				}).FontSize(fsCaption).Shrink(0)
+				selectedCopy, pageCopy := *s.Selected, s.SourcePage
+				homeLink(c, "在原始记录中打开", func() { a.openSourceRecord(s, origin, selectedCopy, pageCopy) }).FontSize(fsCaption).Shrink(0)
 			}
 		})
 		if summary != "" {

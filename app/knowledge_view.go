@@ -268,10 +268,7 @@ func (a *App) knowledgePage(c *ui.Context, s *pane) {
 	}
 	readingSplit(c, "project-reading-split", &a.layout.ProjectListWidth, func() {
 		ui.Column(c.Key("knowledge-list-pane")).Fill().Background(tok.Bg).Children(func() {
-			ui.Row(c.Key("project-view-navigation")).Label("项目列表头部").Height(listHeaderH).Shrink(0).Padding(0, sp4).BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).AlignItems(ui.Center).Children(func() {
-				a.projectTabs(c)
-				ui.Spacer(c)
-			})
+			a.projectNavigation(c)
 			ui.Column(c.Key("knowledge-list-body")).Grow(1).MinHeight(0).FillWidth().Children(func() {
 				a.knowledgeFilterBar(c, s)
 				if s.Knowledge.PendingChange.DocID != "" {
@@ -290,100 +287,73 @@ func (a *App) knowledgePage(c *ui.Context, s *pane) {
 						}
 					})
 				}
-				if s.Error != "" {
-					ui.Row(c).Padding(sp1, sp4).Gap(sp2).AlignItems(ui.Center).Shrink(0).Children(func() {
-						homeText(c, "读取未完成 · "+s.Error, homeMeta).MaxLines(2)
-						projectLink(c, "重试读取记忆", func() { a.loadKnowledgeFeed(s) })
-					})
-				}
+				renderReadingErrorRow(c, s.Error, "重试读取记忆", func() { a.loadKnowledgeFeed(s) })
 				ui.Column(c.Key("knowledge-list-viewport")).Grow(1).MinHeight(0).FillWidth().Clip().Children(func() { a.knowledgeList(c, s) })
 			})
 			totalFiltered := s.Knowledge.TotalFiltered
 			if !s.Knowledge.V2Mode {
 				totalFiltered = len(a.filteredKnowledgeCatalog(s))
 			}
-			appFooter(c, "记忆加载状态").Padding(0, sp4).Children(func() {
-				if s.Loaded || len(s.Items) > 0 {
-					homeText(c, fmt.Sprintf("已载入 %d 项", len(s.Items)), homeMeta)
-				}
-				ui.Spacer(c)
-				switch {
-				case !s.Loaded:
-				case s.More:
-					homeText(c, fmt.Sprintf("共 %d 条 · 向下滚动加载", totalFiltered), homeMeta)
-				case totalFiltered > 0:
-					homeText(c, fmt.Sprintf("共 %d 条", totalFiltered), homeMeta)
-				}
-			})
+			renderReadingCountFooter(c, "记忆加载状态", len(s.Items), totalFiltered, s.Loaded, s.More, false, false)
 		})
 	}, func() { a.projectDetail(c, s) })
 }
 
 func (a *App) knowledgeList(c *ui.Context, s *pane) {
-	if !s.Loaded && s.Loading && len(s.Items) == 0 {
-		ui.Column(c).Grow(1).MinHeight(0).Padding(sp1, sp2, sp3, sp2).Gap(sp1).Label("正在读取记忆…").Children(func() {
-			for range 5 {
-				ui.Column(c).FillWidth().Padding(sp3).Gap(sp2).Children(func() {
-					ui.Column(c).FillWidth().MinHeight(knowledgePreviewHeight).Gap(sp2).Children(func() {
-						ui.Box(c).FillWidth().Height(fsFootnote).Radius(radiusSmall).Background(tok.Fill2)
-						ui.Box(c).FillWidth().MaxWidth(240).Height(fsFootnote).Radius(radiusSmall).Background(tok.Fill2)
-					})
-					ui.Box(c).Width(140).Height(fsHeading).Radius(radiusSmall).Background(tok.Fill1)
-				})
-			}
-		})
-		return
-	}
-	if s.Loaded && s.Error == "" && len(s.Items) == 0 {
-		label := "此项目暂无记忆"
-		if len(s.Knowledge.RecallFilter) > 0 {
-			label = "本次召回的记忆暂不可用"
-		} else if s.Knowledge.CategoryFilter != "" {
-			label = "没有符合筛选条件的记忆"
-		}
-		v4EmptyState(c, "knowledge-empty", label, "")
-		return
-	}
-	s.ListSelection = -1
-	listSelected := s.Selected
-	if sourceSession(s) && len(s.History) > 0 {
-		listSelected = &s.History[len(s.History)-1]
-	}
-	for n, item := range s.Items {
-		if listSelected != nil && listSelected.Key() == item.Key() {
-			s.ListSelection = n
-			break
-		}
-	}
-	s.WidgetList.Key = func(n int) any { return s.Items[n].Key() }
-	s.WidgetList.KeepOffset = true
-	s.WidgetList.Label = func(n int) string {
-		if body := knowledgeCardBody(s.Items[n]); body != "" {
-			return body
-		}
-		if preview := strings.TrimSpace(s.Items[n].Preview); preview != "" {
-			return preview
-		}
-		return s.Items[n].Title
-	}
-	s.WidgetList.Selected = &s.ListSelection
-	if s.Selected != nil && s.RevealItem == s.Selected.Key() && s.ListSelection >= 0 {
-		s.WidgetList.ScrollTo(s.ListSelection, ui.Center)
-		s.RevealItem = ""
+	emptyLabel := "此项目暂无记忆"
+	if len(s.Knowledge.RecallFilter) > 0 {
+		emptyLabel = "本次召回的记忆暂不可用"
+	} else if s.Knowledge.CategoryFilter != "" {
+		emptyLabel = "没有符合筛选条件的记忆"
 	}
 	run := s.Knowledge.ListEnter
-	list := ui.Themed(c.Key(fmt.Sprintf("knowledge-list-content-%d", run)), listTheme).Grow(1).MinHeight(0).FillWidth().Background(ui.Transparent)
-	a.v4ColdStartPageEnter(c, list, "knowledge-list-content", run)
-	list.Children(func() {
-		ui.List(c.Key("knowledge-list-"+a.routeKey()), &s.WidgetList, len(s.Items), func(n int) {
-			a.knowledgeListItem(c, s, s.Items[n], n, n == s.ListSelection)
-		}).Label("记忆列表").Grow(1).MinHeight(0).TrackScroll(&s.ListScroll).Padding(sp1, sp2, sp3, sp2).Gap(4).OnChange(func() {
-			if s.ListSelection < 0 || s.ListSelection >= len(s.Items) {
-				return
+	a.renderReadingList(c, s, readingListSpec{
+		ListKey:      "knowledge-list-" + a.routeKey(),
+		ThemeKey:     fmt.Sprintf("knowledge-list-content-%d", run),
+		ListLabel:    "记忆列表",
+		EmptyKey:     "knowledge-empty",
+		EmptyTitle:   emptyLabel,
+		EnterRun:     run,
+		UseColdStart: true,
+		RenderSkeleton: func() {
+			ui.Column(c).Grow(1).MinHeight(0).Padding(sp1, sp2, sp3, sp2).Gap(sp1).Label("正在读取记忆…").Children(func() {
+				for range 5 {
+					ui.Column(c).FillWidth().Padding(sp3).Gap(sp2).Children(func() {
+						ui.Column(c).FillWidth().MinHeight(knowledgePreviewHeight).Gap(sp2).Children(func() {
+							ui.Box(c).FillWidth().Height(fsFootnote).Radius(radiusSmall).Background(tok.Fill2)
+							ui.Box(c).FillWidth().MaxWidth(240).Height(fsFootnote).Radius(radiusSmall).Background(tok.Fill2)
+						})
+						ui.Box(c).Width(140).Height(fsHeading).Radius(radiusSmall).Background(tok.Fill1)
+					})
+				}
+			})
+		},
+		SelectedIndex: func() int {
+			listSelected := s.Selected
+			if sourceSession(s) && len(s.History) > 0 {
+				listSelected = &s.History[len(s.History)-1]
 			}
+			for n, item := range s.Items {
+				if listSelected != nil && listSelected.Key() == item.Key() {
+					return n
+				}
+			}
+			return -1
+		},
+		RowLabel: func(n int) string {
+			if body := knowledgeCardBody(s.Items[n]); body != "" {
+				return body
+			}
+			if preview := strings.TrimSpace(s.Items[n].Preview); preview != "" {
+				return preview
+			}
+			return s.Items[n].Title
+		},
+		RenderRow: func(n int) { a.knowledgeListItem(c, s, s.Items[n], n, n == s.ListSelection) },
+		OnSelect: func(n int) {
 			a.projectUI.InfoOpen, s.History = false, nil
-			a.selectItem(s, s.Items[s.ListSelection])
-		})
+			a.selectItem(s, s.Items[n])
+		},
 	})
 }
 
