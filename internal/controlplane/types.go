@@ -31,7 +31,6 @@ type AgentConnection struct {
 	AgentRegistered            bool                            `json:"agent_registered"`
 	NewSessions                int                             `json:"new_sessions"`
 	ErrorCode                  string                          `json:"error_code"`
-	Preview                    *CodexConnectionPreview         `json:"preview"`
 	Capabilities               map[string]ConnectionCapability `json:"capabilities"`
 	Profile                    string                          `json:"profile"`
 	EnvironmentIssue           string                          `json:"environment_issue"`
@@ -133,13 +132,6 @@ type GenerationDirectory struct {
 	StartupError           string                          `json:"startup_error"`
 }
 
-type CodexConnectionPreview struct {
-	BaselineSHA256  string   `json:"baseline_sha256,omitempty"`
-	ProposedSHA     string   `json:"proposed_sha256"`
-	DisabledPlugins []string `json:"disabled_plugins"`
-	EnabledPlugin   string   `json:"enabled_plugin"`
-}
-
 type MonitoredProcess struct {
 	PID          int      `json:"pid"`
 	Alive        *bool    `json:"alive"`
@@ -203,17 +195,13 @@ type ServiceMonitorSnapshot struct {
 }
 
 type ConnectionActionResult struct {
-	BackupPath                string          `json:"backup_path,omitempty"`
-	Revision                  int64           `json:"revision"`
-	Connection                AgentConnection `json:"connection"`
-	OperationID               string          `json:"operation_id,omitempty"`
-	Outcome                   string          `json:"outcome,omitempty"`
-	Phase                     string          `json:"phase,omitempty"`
-	Repaired                  bool            `json:"repaired,omitempty"`
-	Mode                      string          `json:"mode,omitempty"`
-	RemovedEvents             []string        `json:"removed_events,omitempty"`
-	RetainedEvents            []string        `json:"retained_events,omitempty"`
-	PreservedThirdPartyGroups int             `json:"preserved_third_party_groups,omitempty"`
+	Revision        int64           `json:"revision"`
+	Action          string          `json:"action,omitempty"`
+	Applied         bool            `json:"applied,omitempty"`
+	Repaired        bool            `json:"repaired,omitempty"`
+	NeedsHookRepair bool            `json:"needs_hook_repair,omitempty"`
+	BackupPath      string          `json:"backup_path,omitempty"`
+	Connection      AgentConnection `json:"connection"`
 }
 
 type BlockerDetail struct {
@@ -223,86 +211,23 @@ type BlockerDetail struct {
 }
 
 type ConnectionPreview struct {
-	Revision             int64                   `json:"revision"`
-	PlanDigest           string                  `json:"plan_digest,omitempty"`
-	OK                   bool                    `json:"ok,omitempty"`
-	InstanceID           string                  `json:"instance_id,omitempty"`
-	Kind                 string                  `json:"kind,omitempty"`
-	Status               string                  `json:"status,omitempty"`
-	Target               string                  `json:"target,omitempty"`
-	BaselineSHA256       string                  `json:"baseline_sha256,omitempty"`
-	ReviewedSHA          string                  `json:"reviewed_sha,omitempty"`
-	ProposedSHA256       string                  `json:"proposed_sha256,omitempty"`
-	DisabledPlugins      []string                `json:"disabled_plugins,omitempty"`
-	EnabledPlugin        string                  `json:"enabled_plugin,omitempty"`
-	Summary              string                  `json:"summary,omitempty"`
-	DiffSummary          string                  `json:"diff_summary,omitempty"`
-	Blockers             []string                `json:"blockers,omitempty"`
-	BlockerDetails       []BlockerDetail         `json:"blocker_details,omitempty"`
-	PreserveOtherPlugins *bool                   `json:"preserve_other_plugins,omitempty"`
-	RequiresReload       *bool                   `json:"requires_reload,omitempty"`
-	RequiresHostTrust    *bool                   `json:"requires_host_trust,omitempty"`
-	NeedsHookRepair      bool                    `json:"needs_hook_repair,omitempty"`
-	RepairReason         string                  `json:"repair_reason,omitempty"`
-	RepairSummary        string                  `json:"repair_summary,omitempty"`
-	BackupPlan           string                  `json:"backup_plan,omitempty"`
-	Preview              *CodexConnectionPreview `json:"preview,omitempty"`
-	Connection           *AgentConnection        `json:"connection,omitempty"`
-}
-
-func (p ConnectionPreview) EffectiveProposedSHA() string {
-	if p.ProposedSHA256 != "" {
-		return p.ProposedSHA256
-	}
-	if p.Preview != nil && p.Preview.ProposedSHA != "" {
-		return p.Preview.ProposedSHA
-	}
-	if p.Connection != nil && p.Connection.Preview != nil && p.Connection.Preview.ProposedSHA != "" {
-		return p.Connection.Preview.ProposedSHA
-	}
-	return p.ReviewedSHA
-}
-
-type ConnectionOperationReceipt struct {
-	BackupPath      string                  `json:"backup_path,omitempty"`
-	Recorded        bool                    `json:"recorded"`
-	OperationID     string                  `json:"operation_id,omitempty"`
-	Revision        int64                   `json:"revision,omitempty"`
-	InstanceID      string                  `json:"instance_id,omitempty"`
-	Action          string                  `json:"action,omitempty"`
-	Status          string                  `json:"status,omitempty"`
-	Outcome         string                  `json:"outcome,omitempty"`
-	Phase           string                  `json:"phase,omitempty"`
-	ErrorCode       string                  `json:"error_code,omitempty"`
-	Reconciled      bool                    `json:"reconciled,omitempty"`
-	Reconcilable    bool                    `json:"reconcilable,omitempty"`
-	AlreadyComplete bool                    `json:"already_complete,omitempty"`
-	SafeToUnlock    bool                    `json:"safe_to_unlock,omitempty"`
-	Reason          string                  `json:"reason,omitempty"`
-	Result          *ConnectionActionResult `json:"result,omitempty"`
-}
-
-type TraeHooksRepairResult struct {
-	Revision                  int64            `json:"revision"`
-	OperationID               string           `json:"operation_id,omitempty"`
-	Repaired                  bool             `json:"repaired"`
-	Mode                      string           `json:"mode,omitempty"`
-	BackupPath                string           `json:"backup_path,omitempty"`
-	RemovedEvents             []string         `json:"removed_events,omitempty"`
-	RetainedEvents            []string         `json:"retained_events,omitempty"`
-	UpdatedEvents             []string         `json:"updated_events,omitempty"`
-	PreservedThirdPartyGroups int              `json:"preserved_third_party_groups,omitempty"`
-	BackupPlan                string           `json:"backup_plan,omitempty"`
-	RollForwardArtifact       bool             `json:"roll_forward_artifact,omitempty"`
-	NeedsHookRepair           bool             `json:"needs_hook_repair,omitempty"`
-	Repairable                bool             `json:"repairable,omitempty"`
-	RepairReason              string           `json:"repair_reason,omitempty"`
-	RepairSummary             string           `json:"repair_summary,omitempty"`
-	BaselineSHA256            string           `json:"baseline_sha256,omitempty"`
-	Blockers                  []BlockerDetail  `json:"blockers,omitempty"`
-	ReviewedSHA               string           `json:"reviewed_sha,omitempty"`
-	ProposedSHA256            string           `json:"proposed_sha256,omitempty"`
-	Summary                   string           `json:"summary,omitempty"`
-	DiffSummary               string           `json:"diff_summary,omitempty"`
-	Connection                *AgentConnection `json:"connection,omitempty"`
+	Revision             int64           `json:"revision"`
+	OK                   bool            `json:"ok,omitempty"`
+	InstanceID           string          `json:"instance_id,omitempty"`
+	Kind                 string          `json:"kind,omitempty"`
+	Status               string          `json:"status,omitempty"`
+	Target               string          `json:"target,omitempty"`
+	DisabledPlugins      []string        `json:"disabled_plugins,omitempty"`
+	EnabledPlugin        string          `json:"enabled_plugin,omitempty"`
+	Summary              string          `json:"summary,omitempty"`
+	DiffSummary          string          `json:"diff_summary,omitempty"`
+	Blockers             []string        `json:"blockers,omitempty"`
+	BlockerDetails       []BlockerDetail `json:"blocker_details,omitempty"`
+	PreserveOtherPlugins *bool           `json:"preserve_other_plugins,omitempty"`
+	RequiresReload       *bool           `json:"requires_reload,omitempty"`
+	RequiresHostTrust    *bool           `json:"requires_host_trust,omitempty"`
+	NeedsHookRepair      bool            `json:"needs_hook_repair,omitempty"`
+	RepairReason         string          `json:"repair_reason,omitempty"`
+	RepairSummary        string          `json:"repair_summary,omitempty"`
+	BackupPlan           string          `json:"backup_plan,omitempty"`
 }

@@ -186,11 +186,9 @@ func (a *Controller) agentConnectionRow(c *ui.Context, row AgentConnection) {
 	name := connectionName(row.Kind)
 	repair, traeIDERepair := needsHookRepair(row), needsTraeIDEHooksRepair(row)
 	preview, previewOpen := s.ConnectionPreviews[row.ID]
-	repairPreview, repairPreviewOpen := s.TraeRepairPreview[row.ID]
-	repairPreviewOpen = repairPreviewOpen && traeIDERepair
 	review := connectionNeedsReview(row)
 	unknownReview := review && row.Status != "requires_review"
-	allowed := connectionActionAllowed(row, "prepare") || row.Status == "prepared"
+	allowed := connectionCanConnect(row)
 	version := firstNonEmptyText(row.HostVersion, s.HostVersions[row.Kind], "—")
 	status := connectionStatus(row)
 	badgeTone := agentConnectionBadgeTone(row, repair, review)
@@ -219,44 +217,32 @@ func (a *Controller) agentConnectionRow(c *ui.Context, row AgentConnection) {
 				if shouldExpandChecklist(row) || captureConnection(row) {
 					a.captureConnectionAction(c, row)
 				}
-				if review && !unknownReview && traeIDERepair && (!repairPreviewOpen || repairPreview.Repairable && len(repairPreview.Blockers) == 0) {
-					kitui.SmallButton(c, tok, "核对连接状态", nil, func() { a.connectAgents("review", []string{row.ID}) }).Disabled(s.Busy || s.Loading)
-				}
 				switch {
 				case unknownReview || (review && !traeIDERepair):
-					kitui.SmallButton(c, tok, "核对连接", nil, func() { a.connectAgents("review", []string{row.ID}) }).Label("核对连接：" + name).Disabled(s.Busy || s.Loading)
-				case traeIDERepair && !repairPreviewOpen:
-					kitui.SmallPrimaryButton(c, tok, "一键修复 TRAE Hooks", func() { a.previewTraeHooksRepair(row.ID) }).Disabled(s.Busy || s.Loading)
-				case repair:
+					kitui.SmallButton(c, tok, "核对连接", nil, a.RefreshConnections).Label("核对连接：" + name).Disabled(s.Busy || s.Loading)
+				case traeIDERepair && !previewOpen:
+					kitui.SmallPrimaryButton(c, tok, "一键修复 TRAE Hooks", func() { a.previewConnection(row.ID) }).Disabled(s.Busy || s.Loading)
+				case repair && !previewOpen:
+					kitui.SmallPrimaryButton(c, tok, "修复连接", func() { a.previewConnection(row.ID) }).Disabled(s.Busy || s.Loading)
 				case allowed && !previewOpen:
 					label := ternary(row.Status == "prepared", "确认连接", "连接")
 					kitui.SmallPrimaryButton(c, tok, label, func() { a.previewConnection(row.ID) }).Label(label + " " + name).Disabled(s.Busy || s.Loading)
 				}
 			},
 		})
-		if row.Status == "prepared" && row.Preview != nil && !previewOpen && !repair {
-			ui.Column(c).FillWidth().Padding(0, kitui.Sp4, kitui.Sp3, kitui.Sp4+36).Gap(4).Children(func() {
-				kitui.Text(c, tok, "将为 "+name+" 添加 Memlane 连接，确认后生效。", kitui.RoleMeta)
-				if len(row.Preview.DisabledPlugins) > 0 {
-					kitui.Text(c, tok, fmt.Sprintf("将替换 %d 个旧 Cognee 连接。", len(row.Preview.DisabledPlugins)), kitui.RoleMeta)
-				}
-			})
-		}
 		if shouldExpandChecklist(row) || captureConnection(row) {
 			a.captureConnectionDetails(c, row)
 		}
 		if notice := connectionReviewNotice(name, row); notice != "" {
 			insetMeta(c, tok, notice, ui.Color{}, 1.5)
 		}
-		if repair && !unknownReview {
-			if traeIDERepair && repairPreviewOpen {
-				a.traeHooksRepairDetails(c, row.ID, repairPreview, review)
-			} else if summary := hookRepairNotice(row); summary != "" {
+		if repair && !unknownReview && !previewOpen {
+			if summary := hookRepairNotice(row); summary != "" {
 				insetMeta(c, tok, summary, tok.Warning, 1.5)
 			}
 		}
-		if previewOpen && !repair && allowed {
-			a.connectionPreviewDetails(c, row, preview)
+		if previewOpen && (allowed || repair) {
+			a.connectionPreviewDetails(c, row, preview, repair)
 		}
 		if repair || review || row.ErrorCode != "" || s.ItemMessages[row.ID] != "" || row.Status == "check_failed" ||
 			(row.Capture != nil && row.Capture.State == "check_failed") || row.LastHookError != nil && !captureVerifiedHealthy(row) {
@@ -276,33 +262,6 @@ func (a *Controller) agentConnectionRow(c *ui.Context, row AgentConnection) {
 
 func copyConnectionTroubleshooting(tok *kitui.Tokens, c *ui.Context, kind string) {
 	kitui.TextButton(c, tok, "复制排障指令交给 Agent", func() { c.WriteClipboard(agentTakeoverConnectionTroubleshootPrompt(kind)) })
-}
-
-func (a *Controller) traeHooksRepairDetails(c *ui.Context, id string, preview controlplane.TraeHooksRepairResult, review bool) {
-	tok, s := a.tokens(), &a.integrations
-	insetCard(c, tok, "repair-preview-"+id, kitui.Sp1, func() {
-		if summary := firstNonEmptyText(preview.Summary, preview.RepairSummary); summary != "" {
-			kitui.Text(c, tok, summary, kitui.RoleBody).FontWeight(500)
-		}
-		if len(preview.RemovedEvents) != 0 {
-			kitui.Text(c, tok, "移除事件 "+strings.Join(preview.RemovedEvents, "、"), kitui.RoleMeta)
-		}
-		if len(preview.RetainedEvents) != 0 {
-			kitui.Text(c, tok, "保留事件 "+strings.Join(preview.RetainedEvents, "、"), kitui.RoleMeta)
-		}
-		kitui.Text(c, tok, fmt.Sprintf("保留 %d 组第三方 Hooks", preview.PreservedThirdPartyGroups), kitui.RoleMeta)
-		if preview.BackupPlan != "" {
-			kitui.Text(c, tok, "备份原配置为 "+preview.BackupPlan, kitui.RoleMeta)
-		}
-		renderPreviewBlockers(c, tok, preview.Blockers, nil)
-		ui.Row(c).Gap(kitui.Sp2).AlignItems(ui.Center).Children(func() {
-			kitui.SmallPrimaryButton(c, tok, "确认修复", func() { a.applyTraeHooksRepair(id) }).Disabled(s.Busy || s.Loading || !preview.Repairable || preview.ReviewedSHA == "" || len(preview.Blockers) != 0)
-			if review && (!preview.Repairable || len(preview.Blockers) != 0) {
-				kitui.SmallButton(c, tok, "核对连接状态", nil, func() { a.connectAgents("review", []string{id}) }).Disabled(s.Busy || s.Loading)
-			}
-			kitui.TextButton(c, tok, "取消", func() { s.clearTraeRepairPreview(id) })
-		})
-	})
 }
 
 func (a *Controller) refreshConnectionsControl(c *ui.Context, hostName string) {
@@ -340,38 +299,24 @@ func renderConnectionPreviewSummary(c *ui.Context, tok *kitui.Tokens, preview co
 		}
 		kitui.Text(c, tok, ternary(preview.BackupPlan != "", "备份位置 "+redact(preview.BackupPlan), "写入前自动备份原配置文件"), kitui.RoleMeta)
 	} else if len(preview.DisabledPlugins) > 0 {
-		kitui.Text(c, tok, fmt.Sprintf("将替换 %d 个旧 Cognee 连接。", len(preview.DisabledPlugins)), kitui.RoleMeta)
+		kitui.Text(c, tok, fmt.Sprintf("将替换 %d 个旧连接绑定。", len(preview.DisabledPlugins)), kitui.RoleMeta)
 	}
 	renderPreviewBlockers(c, tok, preview.BlockerDetails, preview.Blockers)
 }
 
-func (a *Controller) connectionPreviewDetails(c *ui.Context, row AgentConnection, preview controlplane.ConnectionPreview) {
+func (a *Controller) connectionPreviewDetails(c *ui.Context, row AgentConnection, preview controlplane.ConnectionPreview, repair bool) {
 	tok, s := a.tokens(), &a.integrations
-	sha := preview.EffectiveProposedSHA()
 	insetCard(c, tok, "connection-preview-"+row.ID, kitui.Sp1, func() {
-		kitui.Text(c, tok, "将为 "+connectionName(row.Kind)+" 添加 Memlane 连接。", kitui.RoleBody).FontWeight(500)
-		if preview.NeedsHookRepair {
-			msg := "请重新检测连接，然后打开「一键修复 TRAE Hooks」预览。"
-			if effectiveKind := firstNonEmptyText(row.Kind, preview.Kind); effectiveKind != "trae_ide" {
-				r := row
-				r.Kind = effectiveKind
-				msg = hookRepairNotice(r)
-			}
-			if msg != "" {
-				kitui.Text(c, tok, msg, kitui.RoleMeta).TextColor(tok.Warning)
-			}
-		}
+		heading := ternary(repair, "将修复 "+connectionName(row.Kind)+" 的 Memlane Hooks 配置，原配置会自动备份。", "将为 "+connectionName(row.Kind)+" 添加 Memlane 连接。")
+		kitui.Text(c, tok, heading, kitui.RoleBody).FontWeight(500)
 		renderConnectionPreviewSummary(c, tok, preview, false)
-		label, prepared := "确认连接", preview.Status == "prepared"
-		if prepared && preview.OK && sha == "" {
-			kitui.Text(c, tok, "接入预览缺少确认信息，请重新预览。", kitui.RoleMeta).TextColor(tok.Warning)
-		}
-		if !prepared && (sha == "" || preview.Kind == "opencode") {
-			label = "准备连接"
+		action, label := "connect", "确认连接"
+		if repair {
+			action, label = "repair", "确认修复"
 		}
 		ui.Row(c).Gap(kitui.Sp2).AlignItems(ui.Center).Children(func() {
-			kitui.SmallPrimaryButton(c, tok, label, func() { a.confirmPrepareAndActivateConnection(row.ID, sha) }).
-				Disabled(s.Busy || s.Loading || !preview.OK || preview.NeedsHookRepair || (prepared && sha == ""))
+			kitui.SmallPrimaryButton(c, tok, label, func() { a.applyConnection(row.ID, action) }).
+				Disabled(s.Busy || s.Loading || !preview.OK)
 			kitui.TextButton(c, tok, "取消", func() { delete(s.ConnectionPreviews, row.ID) })
 		})
 	})
@@ -435,34 +380,10 @@ func (a *Controller) captureConnectionAction(c *ui.Context, row AgentConnection)
 		label := ternary(s.CaptureHelpCollapsed[row.ID], "查看步骤", "收起步骤")
 		kitui.SmallButton(c, tok, label, nil, func() { toggleMap(&s.CaptureHelpCollapsed, row.ID) }).Label(label + "：" + connectionName(row.Kind))
 	}
-	if row.Capture != nil && row.Capture.State == "deferred" {
-		a.capturePermissionButton(c, row, "开启")
-	}
-}
-
-func (a *Controller) capturePermissionButton(c *ui.Context, row AgentConnection, label string) {
-	tok, s := a.tokens(), &a.integrations
-	kitui.TextButton(c, tok, label, func() { setMap(&s.CaptureReview, row.ID, row.Capture.ReviewSHA) }).
-		Label(label + "：" + connectionName(row.Kind)).Disabled(s.Busy || s.Loading || row.Capture.ReviewSHA == "")
 }
 
 func (a *Controller) captureConnectionDetails(c *ui.Context, row AgentConnection) {
 	tok, s := a.tokens(), &a.integrations
-	reviewed, consentOpen := s.CaptureReview[row.ID]
-	canConsent := connectionActionAllowed(row, "allow_capture")
-	if consentOpen && canConsent {
-		insetCard(c, tok, "capture-consent-"+row.ID, 12, func() {
-			kitui.Text(c, tok, "允许 Codex 自动采集已授权项目中的会话到 Memlane。", kitui.RoleBody).FontSize(12)
-			ui.Row(c).Gap(16).AlignItems(ui.Center).Children(func() {
-				ui.Button(c, "确认允许").Label("确认允许自动采集："+connectionName(row.Kind)).Padding(4, 12).Disabled(s.Busy || s.Loading).OnClick(func() {
-					a.connectAgentsReviewed("allow_capture", []string{row.ID}, reviewed)
-				})
-				kitui.TextButton(c, tok, "取消", func() { delete(s.CaptureReview, row.ID) }).Disabled(s.Busy)
-				kitui.TextButton(c, tok, "暂不开启", func() { a.connectAgentsReviewed("defer_capture", []string{row.ID}, reviewed) }).
-					Label("暂不开启自动采集：" + connectionName(row.Kind)).Disabled(s.Busy || s.Loading)
-			})
-		})
-	}
 	if row.Capture != nil && row.Capture.State == "check_failed" {
 		insetMeta(c, tok, "暂时无法读取采集结果，请重新检测。", ui.Color{}, 0)
 	}
@@ -505,9 +426,6 @@ func (a *Controller) captureConnectionDetails(c *ui.Context, row AgentConnection
 			kitui.Text(c, tok, "2. "+newSessionStep, kitui.RoleMeta)
 		}
 		ui.Row(c).Gap(kitui.Sp2).AlignItems(ui.Center).AlignSelf(ui.Start).Children(func() {
-			if canConsent && !consentOpen && row.Capture.State == "needs_permission" {
-				a.capturePermissionButton(c, row, "允许自动采集")
-			}
 			a.refreshConnectionsControl(c, connectionName(row.Kind))
 		})
 	})

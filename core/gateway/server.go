@@ -57,8 +57,7 @@ type Config struct {
 }
 
 type Server struct {
-	anchors             anchorChecker
-	preparedConnections map[string]*codexConnectionPreviewView // guarded by registryMu
+	anchors anchorChecker
 
 	store        *domain.Store
 	cfg          Config
@@ -247,8 +246,6 @@ func NewServer(cfg Config) (*Server, error) {
 		setter.SetAuthenticator(auth)
 	}
 	s := &Server{
-		preparedConnections: make(map[string]*codexConnectionPreviewView),
-
 		store:             store,
 		cfg:               cfg,
 		cursors:           cursorCodec{secret},
@@ -330,10 +327,7 @@ func (s *Server) routes() http.Handler {
 		{"GET /api/agents", s.listAgents},
 		{"GET /api/connections", s.listConnections},
 		{"GET /api/connections/{id}/preview", s.previewConnection},
-		{"POST /api/connections/{id}/prepare", s.connectionAction("prepare")},
-		{"POST /api/connections/{id}/activate", s.connectionAction("activate")},
-		{"POST /api/connections/{id}/review", s.reviewConnection},
-		{"POST /api/connections/{id}/repair-trae-hooks", s.connectionAction("repair-trae-hooks")},
+		{"POST /api/connections/{id}/apply", s.applyConnectionHandler},
 		{"POST /api/agents", s.connectAgent},
 		{"POST /api/agents/{id}/retire", s.retireAgent},
 		{"GET /api/raw-records", s.rawRecords},
@@ -376,12 +370,6 @@ func (s *Server) routes() http.Handler {
 		{"POST /session-end", s.agentOnly(s.sessionEnd)},
 	})
 
-	// Keep operation IDs in their own namespace, including "preview".
-	operations := http.NewServeMux()
-	registerRoutes(operations, []gatewayRoute{
-		{"GET /api/connections/operations/{op}", s.getConnectionOperation},
-		{"POST /api/connections/operations/{op}/reconcile", s.reconcileConnectionOperation},
-	})
 	if s.cfg.CompletionHandler != nil {
 		mux.Handle(completionPath, s.cfg.CompletionHandler)
 	}
@@ -408,10 +396,6 @@ func (s *Server) routes() http.Handler {
 		alternateCompletion := muxPath == completionPath && escapedPath != completionPath
 		if (alternateCompletion || isManagementPath(r.URL.Path) || isManagementPath(cleanPath) || isManagementPath(muxPath)) &&
 			!s.management(w, r) {
-			return
-		}
-		if strings.HasPrefix(muxPath, "/api/connections/operations/") {
-			operations.ServeHTTP(w, r)
 			return
 		}
 		mux.ServeHTTP(w, r)

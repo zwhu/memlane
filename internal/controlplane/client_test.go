@@ -313,7 +313,7 @@ func TestPreMutationControlError(t *testing.T) {
 	})
 	client := testClient(t, origin)
 	configureTransport(client)
-	err := client.Request(t.Context(), http.MethodPost, "/api/connections/codex/activate", nil, nil)
+	err := client.Request(t.Context(), http.MethodPost, "/api/connections/codex/apply", nil, nil)
 	var ce *ControlError
 	if !errors.As(err, &ce) || !ce.IsConflict() || !ce.IsPreMutationRejected() ||
 		!ce.IsCode(http.StatusConflict, "revision_conflict") || strings.Contains(ce.Error(), "canary") {
@@ -323,30 +323,4 @@ func TestPreMutationControlError(t *testing.T) {
 	if ce.IsPreMutationRejected() || !ce.IsCode(http.StatusConflict, "revision_conflict") {
 		t.Fatalf("unexpected legacy conflict: %#v", ce)
 	}
-}
-
-func TestConnectionPreviewProposedSHA(t *testing.T) {
-	var decoded ConnectionPreview
-	if err := json.Unmarshal([]byte(`{"revision":4,"plan_digest":"reviewed-plan"}`), &decoded); err != nil || decoded.PlanDigest != "reviewed-plan" {
-		t.Fatalf("decoded preview = %+v, %v", decoded, err)
-	}
-	preview := ConnectionPreview{
-		ProposedSHA256: "top", ReviewedSHA: "reviewed",
-		Preview:    &CodexConnectionPreview{ProposedSHA: "preview"},
-		Connection: &AgentConnection{Preview: &CodexConnectionPreview{ProposedSHA: "connection"}},
-	}
-	for _, want := range []string{"top", "preview", "connection", "reviewed"} {
-		if got := preview.EffectiveProposedSHA(); got != want {
-			t.Fatalf("effective SHA = %q, want %q", got, want)
-		}
-		switch want {
-		case "top":
-			preview.ProposedSHA256 = ""
-		case "preview":
-			preview.Preview = nil
-		case "connection":
-			preview.Connection = nil
-		}
-	}
-
 }

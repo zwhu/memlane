@@ -21,9 +21,8 @@ type (
 	AccessAgent            = settings.AccessAgent
 	AgentInstallation      = settings.AgentInstallation
 	ProjectBinding         = settings.ProjectBinding
-	AccessDirectory        = settings.AccessDirectory
-	CodexConnection        = settings.CodexConnection
-	CodexConnectionPreview = settings.CodexConnectionPreview
+	AccessDirectory   = settings.AccessDirectory
+	CodexConnection   = settings.CodexConnection
 )
 
 type ProjectControlClient struct {

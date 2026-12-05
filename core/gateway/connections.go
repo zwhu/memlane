@@ -3,14 +3,12 @@ package gateway
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 
 	"github.com/zwhu/memlane/core/domain"
@@ -20,13 +18,7 @@ import (
 
 const connectionBackupPlan = "写入前自动备份原配置文件"
 
-type codexConnectionPreviewView struct {
-	BaselineSHA string `json:"baseline_sha256"`
-	ProposedSHA string `json:"proposed_sha256"`
-}
-
 type connectionPreview struct {
-	codexConnectionPreviewView
 	Revision        int      `json:"revision"`
 	OK              bool     `json:"ok"`
 	ID              string   `json:"instance_id"`
@@ -41,6 +33,11 @@ type connectionPreview struct {
 	Blockers        []string `json:"blockers,omitempty"`
 	DisabledPlugins []string `json:"disabled_plugins,omitempty"`
 	DiffSummary     string   `json:"diff_summary,omitempty"`
+}
+
+type connectionApplyRequest struct {
+	Action   string `json:"action"`
+	Revision *int   `json:"expected_revision,omitempty"`
 }
 
 type connectionPlan struct {
@@ -75,10 +72,7 @@ func (s *Server) planConnection(ctx context.Context, id string, revision int) (c
 	if discovery.Environ == nil {
 		discovery.Environ = os.Getenv
 	}
-	kind := a.Kind
-	if a.ID == "" {
-		kind = id
-	}
+	kind := cmp.Or(a.Kind, id)
 	host := agents.DetectedHost{Kind: kind, ProfileDir: a.HostProfile}
 	for _, detected := range agents.DetectHosts(discovery) {
 		if detected.Kind == kind {
@@ -117,9 +111,11 @@ func (s *Server) planConnection(ctx context.Context, id string, revision int) (c
 	if kind != agents.HostPi && binary == "" {
 		return p.blocked("binary_unavailable"), nil
 	}
-	p.opts = hooks.InstallOptions{Host: kind, ProfileDir: host.ProfileDir, HomeDir: discovery.Home,
+	p.opts = hooks.InstallOptions{
+		Host: kind, ProfileDir: host.ProfileDir, HomeDir: discovery.Home,
 		BinaryPath: binary, GatewayURL: s.cfg.GatewayURL, KeyFile: keyFile,
-		MCPConfigPath: hooks.DefaultHostMCPConfigPath(kind, discovery.Home)}
+		MCPConfigPath: hooks.DefaultHostMCPConfigPath(kind, discovery.Home),
+	}
 	p.edit, err = hooks.InstallHostConfig(p.opts)
 	if err != nil {
 		return p.blocked("connection_config_unreadable"), nil
@@ -143,8 +139,7 @@ func (s *Server) planConnection(ctx context.Context, id string, revision int) (c
 	if len(p.edit.Previews) > 0 {
 		p.view.Target = p.edit.Previews[0].Path
 	}
-	baseline, replaced := p.binding.ReviewedBinding(false, kind, host.ProfileDir)
-	if baseline.StoreRoot != "" {
+	if replaced := p.binding.StoreSwitchHosts(); len(replaced) > 0 || (p.binding.Baseline.StoreRoot != "" && p.binding.Baseline.StoreRoot != p.binding.Target.StoreRoot) {
 		if len(replaced) == 0 {
 			replaced = []string{"记忆库绑定"}
 		}
@@ -154,45 +149,15 @@ func (s *Server) planConnection(ctx context.Context, id string, revision int) (c
 	}
 	p.row.Status = hookConnectionStatus(registered, status.installed || status.bindingMismatch)
 	p.row.NeedsHookRepair = status.needsRepair || status.bindingMismatch
-	p.view.NeedsRepair = kind == agents.HostTraeIDE && p.row.NeedsHookRepair
-	p.view.OK = true
-	p.view.BaselineSHA = p.digest(false)
-	p.view.ProposedSHA = p.digest(true)
-	if prepared := s.preparedConnections[p.agent.ID]; prepared != nil && prepared.ProposedSHA == p.view.ProposedSHA {
-		p.row.Status, p.row.Preview = "prepared", prepared
-	} else {
-		delete(s.preparedConnections, p.agent.ID)
-	}
+	p.view.NeedsRepair = p.row.NeedsHookRepair
 	p.view.Status = p.row.Status
+	p.view.OK = true
 	return p, nil
 }
 
 func (p connectionPlan) blocked(code string) connectionPlan {
 	p.view.OK, p.view.Blockers = false, []string{code}
 	return p
-}
-
-// Both digests cover file paths, their reviewed contents, and the binding target.
-// Target identity also makes a registration-only plan reviewable.
-func (p connectionPlan) digest(proposed bool) string {
-	type fileDigest struct{ Path, SHA string }
-	files := make([]fileDigest, 0, len(p.edit.Previews))
-	for _, edit := range p.edit.ReviewedFiles() {
-		sha := edit.BeforeSHA256
-		if proposed {
-			sha = edit.AfterSHA256
-		}
-		files = append(files, fileDigest{edit.Path, sha})
-	}
-	binding, replaced := p.binding.ReviewedBinding(proposed, p.opts.Host, p.opts.ProfileDir)
-	data, _ := json.Marshal([]any{p.agent.ID, p.opts.Host, p.opts.ProfileDir, p.opts.BinaryPath, p.opts.KeyFile,
-		p.legacyKey, p.opts.GatewayURL, p.row.Registered, files, p.binding.Path, binding, replaced})
-	// Bind the proposed digest to the exact baseline, even if different edits
-	// to the original files would produce the same proposed bytes.
-	if proposed {
-		data = append(data, p.view.BaselineSHA...)
-	}
-	return digest(data)
 }
 
 func hookConnectionStatus(registered, configured bool) string {
@@ -206,10 +171,8 @@ func hookConnectionStatus(registered, configured bool) string {
 	}
 }
 
-func (s *Server) showPreparedConnection(row *connectionView) {
-	if preview := s.preparedConnections[row.ID]; preview != nil {
-		row.Status, row.Preview = "prepared", preview
-	}
+func writeConnectionConflict(w http.ResponseWriter, code string) {
+	writeJSON(w, http.StatusConflict, map[string]string{"code": code, "error": code})
 }
 
 func (s *Server) previewConnection(w http.ResponseWriter, r *http.Request) {
@@ -226,67 +189,17 @@ func (s *Server) previewConnection(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, plan.view)
 }
 
-func (s *Server) reviewConnection(w http.ResponseWriter, r *http.Request) {
-	var in connectionRequest
+func (s *Server) applyConnectionHandler(w http.ResponseWriter, r *http.Request) {
+	var in connectionApplyRequest
 	if !decodeJSON(w, r, s.cfg.MaxBodyBytes, &in) {
 		return
 	}
-	if in.DryRun || len(in.OperationID) == 0 || len(in.OperationID) > connectionOperationIDLimit {
-		writeError(w, http.StatusBadRequest, "invalid_argument", "review requires operation_id and expected_revision")
-		return
-	}
-	s.registryMu.Lock()
-	defer s.registryMu.Unlock()
-	rows, revision, err := s.connectionRows(r.Context(), false)
-	if writeDomainError(w, err) {
-		return
-	}
-	if in.Revision == nil || *in.Revision != revision {
-		writeConnectionConflict(w, "revision_conflict", "pre_mutation")
-		return
-	}
-	targetID := r.PathValue("id")
-	index := slices.IndexFunc(rows, func(row connectionView) bool { return row.ID == targetID || row.Kind == targetID })
-	if index < 0 {
-		writeDomainError(w, domain.ErrNotFound)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"revision": revision, "operation_id": in.OperationID, "connection": rows[index]})
-}
-
-type connectionRequest struct {
-	Revision    *int   `json:"expected_revision"`
-	OperationID string `json:"operation_id"`
-	ProposedSHA string `json:"proposed_sha256"`
-	ReviewedSHA string `json:"reviewed_sha"`
-	DryRun      bool   `json:"dry_run"`
-}
-
-func (s *Server) connectionAction(action string) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		s.mutateConnection(w, r, action)
-	}
-}
-
-func (s *Server) mutateConnection(w http.ResponseWriter, r *http.Request, action string) {
-	var in connectionRequest
-	if !decodeJSON(w, r, s.cfg.MaxBodyBytes, &in) {
+	action := cmp.Or(strings.TrimSpace(in.Action), "connect")
+	if action != "connect" && action != "repair" && action != "disconnect" {
+		writeError(w, http.StatusBadRequest, "invalid_argument", "action must be connect, repair, or disconnect")
 		return
 	}
 	id := r.PathValue("id")
-	repair := action == "repair-trae-hooks"
-	if in.DryRun && !repair {
-		writeError(w, http.StatusBadRequest, "invalid_argument", "dry_run is only supported for repair and reconcile")
-		return
-	}
-	if !in.DryRun && in.OperationID == "" {
-		writeError(w, http.StatusBadRequest, "operation_id_required", "operation_id is required")
-		return
-	}
-	if len(in.OperationID) > connectionOperationIDLimit {
-		writeError(w, http.StatusBadRequest, "invalid_argument", "operation_id exceeds 128 bytes")
-		return
-	}
 	ctx := r.Context()
 	s.registryMu.Lock()
 	defer s.registryMu.Unlock()
@@ -294,191 +207,128 @@ func (s *Server) mutateConnection(w http.ResponseWriter, r *http.Request, action
 	if writeDomainError(w, err) {
 		return
 	}
-	op := storedConnectionOperation{connectionOperation: connectionOperation{Recorded: true, OperationID: in.OperationID,
-		InstanceID: id, Action: action, Revision: defaults.Revision, Status: "in_progress", Phase: "pre_mutation"}}
-	request, _ := json.Marshal(in)
-	op.RequestSHA = digest(request)
-	if !in.DryRun {
-		previous, _, err := s.connectionReceipt(in.OperationID)
-		if writeDomainError(w, err) {
-			return
-		}
-		if previous.Recorded {
-			if previous.InstanceID != id || previous.Action != action || previous.RequestSHA != op.RequestSHA {
-				writeConnectionConflict(w, "operation_id_conflict", "pre_mutation")
-			} else if len(previous.Reply) == 0 {
-				writeConnectionConflict(w, "connection_operation_ambiguous_requires_review", previous.Phase)
-			} else {
-				if action == "prepare" && previous.Outcome == "applied" {
-					s.restorePreparedConnection(ctx, id, defaults.Revision, previous.Reply)
-				}
-				writeJSON(w, previous.HTTPStatus, previous.Reply)
-			}
-			return
-		}
-	}
-	finish := func(status int, body any) {
-		op.HTTPStatus = status
-		op.Reply, _ = json.Marshal(body)
-		if writeDomainError(w, s.saveConnectionOperation(op)) {
-			return
-		}
-		writeJSON(w, status, body)
-	}
-	reject := func(code string) {
-		op.Status, op.Outcome, op.ErrorCode = "complete", "rejected", code
-		finish(http.StatusConflict, connectionConflict(code, op.Phase))
-	}
-	if !in.DryRun && (in.Revision == nil || *in.Revision != defaults.Revision) {
-		reject("revision_conflict")
+	if in.Revision != nil && *in.Revision != defaults.Revision {
+		writeConnectionConflict(w, "revision_conflict")
 		return
 	}
 	plan, err := s.planConnection(ctx, id, defaults.Revision)
 	if writeDomainError(w, err) {
 		return
 	}
-	if repair && plan.view.Kind != agents.HostTraeIDE {
-		plan = plan.blocked("connection_target_unavailable")
-	}
-	if in.DryRun {
-		writeJSON(w, http.StatusOK, plan.repairView())
-		return
-	}
 	if !plan.view.OK {
-		reject(plan.view.Blockers[0])
+		writeConnectionConflict(w, plan.view.Blockers[0])
 		return
 	}
-	if action == "prepare" {
-		s.preparedConnections[plan.agent.ID] = &plan.view.codexConnectionPreviewView
-		plan.row.Status, plan.row.Preview = "prepared", &plan.view.codexConnectionPreviewView
-	} else {
-		reviewed := in.ProposedSHA
-		if repair {
-			reviewed = in.ReviewedSHA
-		}
-		prepared := s.preparedConnections[plan.agent.ID]
-		if reviewed != plan.view.ProposedSHA || !repair && (prepared == nil || reviewed != prepared.ProposedSHA) {
-			reject("reviewed_preview_required")
+	if action == "disconnect" {
+		backupPath, err := s.disconnectConnection(ctx, plan)
+		if err != nil {
+			log.Printf("disconnect agent connection: %s", sanitizeError(err))
+			writeError(w, http.StatusInternalServerError, "connection_apply_failed", "disconnect failed")
 			return
 		}
-		storeRoot := filepath.Dir(s.store.Path())
-		if err := hooks.ValidateAgentKeyProvision(storeRoot, plan.opts.KeyFile, plan.legacyKey); err != nil {
-			reject("agent_key_unavailable")
-			return
-		}
-		if err := plan.binding.Validate(filepath.Clean(plan.opts.KeyFile)); plan.binding.Path != "" && err != nil {
-			reject("hook_binding_update_failed")
-			return
-		}
-		// A restart during the write cannot prove that activation had no effects.
-		op.Phase = "mutation_unconfirmed"
-		if writeDomainError(w, s.saveConnectionOperation(op)) {
-			return
-		}
-		if err := s.applyConnection(ctx, plan, &op); err != nil {
-			log.Printf("apply agent connection: %s", sanitizeError(err))
-			op.Status, op.Outcome, op.ErrorCode = "unknown", "unknown", "connection_apply_failed"
-			finish(http.StatusInternalServerError, connectionConflict(op.ErrorCode, op.Phase))
-			return
-		}
-		op.Phase = "post_mutation"
-		delete(s.preparedConnections, plan.agent.ID)
 		s.clearHookErrorForAgent(plan.agent.ID)
-		op.Revision++
-		plan.row.Preview = nil
-		plan.row.Status, plan.row.Registered = "configured_pending_new_session", true
-		plan.row.Capture = &connectionCaptureState{State: "waiting_session", Permission: "observed"}
-		status := inspectManagedHookStatus(plan.view.Kind, plan.opts.ProfileDir, plan.opts.BinaryPath,
-			plan.opts.GatewayURL, plan.opts.KeyFile, plan.binding.Path)
-		plan.row.NeedsHookRepair = status.needsRepair || status.bindingMismatch || repair && !status.installed
-		plan.view.NeedsRepair = plan.row.NeedsHookRepair
-	}
-	op.Status, op.Outcome = "complete", "applied"
-	result := map[string]any{"revision": op.Revision, "operation_id": op.OperationID, "outcome": op.Outcome, "connection": plan.row}
-	op.Result = result
-	if op.BackupPath != "" {
-		result["backup_path"] = op.BackupPath
-	}
-	if repair {
-		repaired := !plan.view.NeedsRepair
-		result["repaired"] = repaired
-		reply := plan.repairView()
-		reply["revision"], reply["repaired"], reply["needs_hook_repair"] = op.Revision, repaired, plan.view.NeedsRepair
-		reply["operation_id"], reply["connection"], reply["backup_path"] = op.OperationID, plan.row, op.BackupPath
-		finish(http.StatusOK, reply)
+		plan.row.Status = "not_connected"
+		plan.row.NeedsHookRepair = false
+		plan.row.Capture = nil
+		writeJSON(w, http.StatusOK, map[string]any{
+			"revision":    defaults.Revision,
+			"action":      action,
+			"applied":     true,
+			"backup_path": backupPath,
+			"connection":  plan.row,
+		})
 		return
 	}
-	finish(http.StatusOK, result)
-}
 
-func (s *Server) restorePreparedConnection(ctx context.Context, id string, revision int, raw json.RawMessage) {
-	var reply struct{ Connection connectionView }
-	if json.Unmarshal(raw, &reply) != nil || reply.Connection.Preview == nil {
-		return
-	}
-	key := reply.Connection.ID
-	if plan, err := s.planConnection(ctx, id, revision); err == nil {
-		key = cmp.Or(plan.agent.ID, key)
-	}
-	s.preparedConnections[key] = reply.Connection.Preview
-}
-
-func (p connectionPlan) repairView() map[string]any {
-	blockers := make([]map[string]string, 0, len(p.view.Blockers))
-	for _, blocker := range p.view.Blockers {
-		blockers = append(blockers, map[string]string{"code": blocker, "phase": "pre_mutation"})
-	}
-	return map[string]any{
-		"revision": p.view.Revision, "repaired": false, "repairable": p.view.OK, "blockers": blockers,
-		"needs_hook_repair": p.view.NeedsRepair || len(p.edit.Previews) > 0 || p.binding.Changed,
-		"reviewed_sha":      p.view.ProposedSHA, "baseline_sha256": p.view.BaselineSHA, "proposed_sha256": p.view.ProposedSHA,
-		"backup_plan":  p.view.BackupPlan,
-		"diff_summary": p.view.DiffSummary,
-	}
-}
-
-func (s *Server) applyConnection(ctx context.Context, p connectionPlan, op *storedConnectionOperation) error {
 	storeRoot := filepath.Dir(s.store.Path())
-	created, err := hooks.EnsureBoundAgentKey(storeRoot, p.opts.KeyFile, p.legacyKey)
-	if created {
-		op.Phase = "post_mutation"
+	if err := hooks.ValidateAgentKeyProvision(storeRoot, plan.opts.KeyFile, plan.legacyKey); err != nil {
+		writeConnectionConflict(w, "agent_key_unavailable")
+		return
 	}
+	if err := plan.binding.Validate(filepath.Clean(plan.opts.KeyFile)); plan.binding.Path != "" && err != nil {
+		writeConnectionConflict(w, "hook_binding_update_failed")
+		return
+	}
+	backupPath, err := s.applyConnection(ctx, plan, defaults.Revision)
 	if err != nil {
-		return err
+		log.Printf("apply agent connection: %s", sanitizeError(err))
+		writeError(w, http.StatusInternalServerError, "connection_apply_failed", "connection apply failed")
+		return
 	}
+	s.clearHookErrorForAgent(plan.agent.ID)
+	plan.row.Status, plan.row.Registered = "configured_pending_new_session", true
+	plan.row.Capture = &connectionCaptureState{State: "waiting_session", Permission: "observed"}
+	status := inspectManagedHookStatus(plan.view.Kind, plan.opts.ProfileDir, plan.opts.BinaryPath,
+		plan.opts.GatewayURL, plan.opts.KeyFile, plan.binding.Path)
+	plan.row.NeedsHookRepair = status.needsRepair || status.bindingMismatch || (action == "repair" && !status.installed)
+	res := map[string]any{
+		"revision":          defaults.Revision + 1,
+		"action":            action,
+		"applied":           true,
+		"needs_hook_repair": plan.row.NeedsHookRepair,
+		"connection":        plan.row,
+	}
+	if action == "repair" {
+		res["repaired"] = !plan.row.NeedsHookRepair
+	}
+	if backupPath != "" {
+		res["backup_path"] = backupPath
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) applyConnection(ctx context.Context, p connectionPlan, revision int) (string, error) {
+	storeRoot := filepath.Dir(s.store.Path())
+	if _, err := hooks.EnsureBoundAgentKey(storeRoot, p.opts.KeyFile, p.legacyKey); err != nil {
+		return "", err
+	}
+	var backupPath string
 	edit := func(binding []byte) error {
 		previews := p.edit.Previews
 		if binding != nil {
 			previews = append(previews, agents.EditPreview{Path: p.binding.Path, Before: binding})
 		}
-		backup, err := backupConnectionFiles(storeRoot, previews)
-		if backup != "" {
-			op.BackupPath, op.Phase = backup, "post_mutation"
-			err = errors.Join(err, s.saveConnectionOperation(*op))
-		}
+		var err error
+		backupPath, err = backupConnectionFiles(storeRoot, previews)
 		if err != nil {
 			return err
 		}
-		if err := hooks.ApplyHostInstallResult(p.edit); err != nil {
-			return err
-		}
-		if len(p.edit.Previews) > 0 {
-			op.Phase = "post_mutation"
-		}
-		return nil
+		return hooks.ApplyHostInstallResult(p.edit)
 	}
+	var err error
 	if p.binding.Path == "" {
 		err = edit(nil)
 	} else {
-		_, err = p.binding.ApplyMerged(hooks.NewHookBindingUpdate(p.opts, p.agent.ID, hooks.ManagedHooksVersion), edit)
+		_, err = hooks.UpsertHookBindingAtomic(p.binding.Path, storeRoot, p.opts.GatewayURL,
+			hooks.NewHookBindingUpdate(p.opts, p.agent.ID, hooks.ManagedHooksVersion), edit)
 	}
 	if err != nil {
-		return err
+		return backupPath, err
 	}
 	if _, err := hooks.InstallHostSkill(hooks.SkillInstallOptions{HomeDir: p.opts.HomeDir}); err != nil {
 		log.Printf("install memlane-recall skill: %s", sanitizeError(err))
 	}
-	return s.store.SaveConnectionAgent(ctx, p.agent, p.row.Registered, op.Revision)
+	return backupPath, s.store.SaveConnectionAgent(ctx, p.agent, p.row.Registered, revision)
+}
+
+func (s *Server) disconnectConnection(_ context.Context, p connectionPlan) (string, error) {
+	uninstall, err := hooks.UninstallHostConfig(p.opts)
+	if err != nil {
+		return "", err
+	}
+	backupPath, err := backupConnectionFiles(filepath.Dir(s.store.Path()), uninstall.Previews)
+	if err != nil {
+		return backupPath, err
+	}
+	if err := hooks.ApplyHostInstallResult(uninstall); err != nil {
+		return backupPath, err
+	}
+	if p.binding.Path != "" {
+		if _, err := hooks.RemoveHookBinding(p.binding.Path, p.opts.Host, p.opts.ProfileDir); err != nil {
+			return backupPath, err
+		}
+	}
+	return backupPath, nil
 }
 
 func backupConnectionFiles(storeRoot string, previews []agents.EditPreview) (string, error) {

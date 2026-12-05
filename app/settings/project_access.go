@@ -191,10 +191,7 @@ type CodexConnection struct {
 		PID    int    `json:"pid"`
 		Script string `json:"script"`
 	} `json:"legacy_consumers"`
-	Preview *CodexConnectionPreview `json:"preview"`
 }
-
-type CodexConnectionPreview = controlplane.CodexConnectionPreview
 
 type ProjectControlClient struct {
 	Config ProjectControlConfig

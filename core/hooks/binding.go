@@ -345,37 +345,14 @@ func PlanHookBindingUpsert(bindingPath, storeRoot, gatewayURL string, updates []
 	return HookBindingPlan{Path: filepath.Clean(bindingPath), Baseline: existing, Target: next, Changed: changed}, nil
 }
 
-type ReviewedHookBinding struct {
-	StoreRoot, GatewayURL string
-	Entry                 HookHostBinding
-}
-
-// ReviewedBinding excludes unrelated profiles from a same-store review.
-func (p HookBindingPlan) ReviewedBinding(proposed bool, host, profile string) (ReviewedHookBinding, []string) {
+// StoreSwitchHosts reports sorted host names from the existing binding when
+// applying this plan switches to a different store root.
+func (p HookBindingPlan) StoreSwitchHosts() []string {
 	baseline := canonicalProfile(p.Baseline.StoreRoot)
-	store := p.Target.StoreRoot
-	gateway := p.Baseline.GatewayURL
-	file := p.Baseline
-	var replaced []string
-	if baseline != "" && baseline != store {
-		replaced = slices.Sorted(maps.Keys(file.Hosts))
+	if baseline == "" || baseline == p.Target.StoreRoot {
+		return nil
 	}
-	if proposed {
-		file, gateway = p.Target, p.Target.GatewayURL
-	} else {
-		// An initially absent binding and an equivalent shared binding
-		// created by another host give this profile the same baseline.
-		if baseline == store || baseline == "" {
-			baseline = ""
-		}
-		if gateway == p.Target.GatewayURL {
-			gateway = ""
-		}
-		store = baseline
-	}
-	cleaned, canonical := CanonicalHookProfileKey(profile)
-	entry, _ := lookupHookHostBinding(file.Hosts[CanonicalHost(host)], cleaned, canonical)
-	return ReviewedHookBinding{store, gateway, entry}, replaced
+	return slices.Sorted(maps.Keys(p.Baseline.Hosts))
 }
 
 // Validate checks the complete proposed binding. Provisioned keys may still be
@@ -395,57 +372,54 @@ var ErrHookBindingChanged = errors.New("hook binding changed since preview")
 // Apply verifies the reviewed baseline while holding the exclusive binding
 // lock. Host edits run only after the complete target passes credential checks.
 func (p HookBindingPlan) Apply(editHost func() error) (bool, error) {
-	if editHost == nil {
-		return p.apply(nil, nil)
-	}
-	return p.apply(nil, func([]byte) error { return editHost() })
-}
-
-// ApplyMerged preserves other profiles added after this profile was reviewed.
-// For a store switch, editHost receives the exact binding bytes to back up.
-func (p HookBindingPlan) ApplyMerged(update HookBindingUpdate, editHost func([]byte) error) (bool, error) {
-	return p.apply(&update, editHost)
-}
-
-func (p HookBindingPlan) apply(update *HookBindingUpdate, editHost func([]byte) error) (bool, error) {
-	return editLockedBinding(p.Path, true, func(existing HookBindingFile, raw []byte) (HookBindingFile, bool, error) {
-		var backup []byte
-		if update == nil {
-			if !hookBindingContentEqual(existing, p.Baseline) {
-				return HookBindingFile{}, false, ErrHookBindingChanged
-			}
-		} else {
-			before, names := p.ReviewedBinding(false, update.Host, update.ProfileDir)
-			review := p
-			review.Baseline = existing
-			current, currentNames := review.ReviewedBinding(false, update.Host, update.ProfileDir)
-			if before != current || !slices.Equal(names, currentNames) {
-				return HookBindingFile{}, false, ErrHookBindingChanged
-			}
-			var err error
-			p.Target, p.Changed, err = computeNextHookBinding(existing, raw != nil, p.Target.StoreRoot, p.Target.GatewayURL, []HookBindingUpdate{*update}, false)
-			if err != nil {
-				return HookBindingFile{}, false, err
-			}
-			if current.StoreRoot != "" {
-				backup = raw
-			}
+	return editLockedBinding(p.Path, true, func(existing HookBindingFile, _ []byte) (HookBindingFile, bool, error) {
+		if !hookBindingContentEqual(existing, p.Baseline) {
+			return HookBindingFile{}, false, ErrHookBindingChanged
 		}
 		if err := p.Validate(); err != nil {
 			return HookBindingFile{}, false, err
 		}
 		if editHost != nil {
-			if err := editHost(backup); err != nil {
+			if err := editHost(); err != nil {
 				return HookBindingFile{}, false, err
 			}
 		}
-		// A host edit may change a credential after preflight.
 		if p.Changed {
 			if err := validateHookBindingEntries(p.Target); err != nil {
 				return HookBindingFile{}, false, err
 			}
 		}
 		return p.Target, p.Changed, nil
+	})
+}
+
+// UpsertHookBindingAtomic validates, runs editHost (passing the previous raw
+// binding bytes when switching stores), and atomically writes hook-binding.json
+// under a single exclusive directory lock.
+func UpsertHookBindingAtomic(bindingPath, storeRoot, gatewayURL string, update HookBindingUpdate, editHost func(backup []byte) error) (bool, error) {
+	return editLockedBinding(bindingPath, true, func(existing HookBindingFile, raw []byte) (HookBindingFile, bool, error) {
+		next, changed, err := computeNextHookBinding(existing, raw != nil, storeRoot, gatewayURL, []HookBindingUpdate{update}, false)
+		if err != nil {
+			return HookBindingFile{}, false, err
+		}
+		if err := validateHookBindingEntries(next); err != nil {
+			return HookBindingFile{}, false, err
+		}
+		var backup []byte
+		if baseline := canonicalProfile(existing.StoreRoot); baseline != "" && baseline != next.StoreRoot {
+			backup = raw
+		}
+		if editHost != nil {
+			if err := editHost(backup); err != nil {
+				return HookBindingFile{}, false, err
+			}
+		}
+		if changed {
+			if err := validateHookBindingEntries(next); err != nil {
+				return HookBindingFile{}, false, err
+			}
+		}
+		return next, changed, nil
 	})
 }
 

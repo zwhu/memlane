@@ -12,7 +12,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/zwhu/memlane/internal/bootstrap"
@@ -21,7 +20,6 @@ import (
 
 const (
 	agentReceiptCheckError          = "接入状态暂时无法核对，保留上次结果。"
-	ambiguousConnectionOperation    = "connection_operation_ambiguous_requires_review"
 	hookCommandCopyFeedbackDuration = 3 * time.Second
 )
 
@@ -43,13 +41,10 @@ type IntegrationState struct {
 	HostVersions                                                                                                map[string]string
 	Connections                                                                                                 ConnectionsDirectory
 	Generation                                                                                                  GenerationDirectory
-	ShowUnavailable, ConnectionBulk                                                                             bool
+	ShowUnavailable                                                                                             bool
 	EnvironmentOpen, CaptureHelpCollapsed                                                                       map[string]bool
 	HookCommandCopiedAt                                                                                         map[string]time.Time
-	TraeRepairPreview                                                                                           map[string]controlplane.TraeHooksRepairResult
-	TraeRepairHasRevision                                                                                       map[string]bool
 	ConnectionPreviews                                                                                          map[string]controlplane.ConnectionPreview
-	CaptureReview                                                                                               map[string]string
 	ReceiptCheckLoading                                                                                         bool
 	NextReceiptCheck                                                                                            time.Time
 	Loaded, Loading, Busy                                                                                       bool
@@ -59,7 +54,6 @@ type IntegrationState struct {
 	Error, Message, MessageScope                                                                                string
 	Selected                                                                                                    map[string]bool
 	ItemMessages                                                                                                map[string]string
-	BatchStop                                                                                                   *atomic.Bool
 	Editor, DeleteOpen                                                                                          bool
 	DeleteProfile                                                                                               *GenerationRef
 	DeleteError                                                                                                 string
@@ -79,11 +73,6 @@ type IntegrationState struct {
 	Validation                                                                                                  GenerationValidation
 	ValidationCancel                                                                                            context.CancelFunc
 	KeyEpoch                                                                                                    uint64
-}
-
-type pinnedPreviewVersion struct {
-	status   string
-	revision int64
 }
 
 func (s *IntegrationState) generationReady() bool {
@@ -110,15 +99,7 @@ func (s *IntegrationState) syncHostVersions(rows []AgentConnection) {
 	}
 }
 
-func (s *IntegrationState) clearTraeRepairPreview(id string) {
-	delete(s.TraeRepairPreview, id)
-	delete(s.TraeRepairHasRevision, id)
-}
-
 func integrationOperation() string { return controlplane.NewUIOperationID() }
-func connectionOperationPath(op string) string {
-	return "/api/connections/operations/" + url.PathEscape(op)
-}
 func connectionActionPath(id, a string) string {
 	return "/api/connections/" + url.PathEscape(id) + "/" + a
 }
@@ -361,21 +342,11 @@ func (a *Controller) captureReadFailed() {
 	}
 }
 
-func connectionActionAllowed(row AgentConnection, action string) bool {
-	if action == "allow_capture" || action == "defer_capture" {
-		return row.Kind == "codex" && captureConnection(row) && row.Capture != nil && row.Capture.ReviewSHA != "" &&
-			(row.Capture.State == "needs_permission" || row.Capture.State == "deferred")
-	}
-	if action == "review" {
-		return row.ID != ""
-	}
+func connectionCanConnect(row AgentConnection) bool {
 	if !row.Detected {
 		return false
 	}
-	if action == "prepare" {
-		return row.Status == "" || row.Status == "not_connected" || row.Status == "staging_not_complete" || (row.Kind == "opencode" && row.Status == "prepared")
-	}
-	return action == "activate" && row.Status == "prepared" && row.Preview != nil && row.Preview.ProposedSHA != ""
+	return row.Status == "" || row.Status == "not_connected" || row.Status == "staging_not_complete" || row.Status == "prepared"
 }
 
 // --- Refresh & Environment Selection ---
@@ -651,87 +622,7 @@ func readTraeBundleVersion(executable string) string {
 	return ""
 }
 
-// --- Connection Actions & Trae Hooks Repair ---
-
-func (a *Controller) connectAgents(action string, identifiers []string) {
-	a.connectAgentsReviewed(action, identifiers, "")
-}
-
-func (a *Controller) connectAgentsReviewed(action string, identifiers []string, reviewedSHA string) {
-	client, ok := a.accessClient()
-	s := &a.integrations
-	if !ok || s.Busy || s.Loading || len(identifiers) == 0 || !a.canDispatch() {
-		return
-	}
-	s.Busy, s.Error, s.Message, s.MessageScope = true, "", "", ""
-	stop := &atomic.Bool{}
-	s.BatchStop = stop
-	if s.ItemMessages == nil {
-		s.ItemMessages = map[string]string{}
-	}
-	go func() {
-		for _, id := range identifiers {
-			if stop.Load() {
-				break
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-			current, err := controlDo[ConnectionsDirectory](ctx, client, "GET", "/api/connections", nil)
-			var target *AgentConnection
-			if idx := slices.IndexFunc(current.Connections, func(r AgentConnection) bool { return r.ID == id }); idx >= 0 {
-				v := current.Connections[idx]
-				target = &v
-			}
-			if err == nil && target == nil {
-				err = fmt.Errorf("Agent 接入配置已变化，请重新读取")
-			}
-			isCapture := action == "allow_capture" || action == "defer_capture"
-			if err == nil && !connectionActionAllowed(*target, action) {
-				if isCapture {
-					err = fmt.Errorf("自动采集状态已变化，请重新检测")
-				} else {
-					cancel()
-					continue
-				}
-			}
-			if err == nil {
-				payload := map[string]any{"expected_revision": current.Revision, "operation_id": integrationOperation()}
-				if action == "activate" && target.Preview != nil {
-					payload["proposed_sha256"] = firstNonEmptyText(reviewedSHA, target.Preview.ProposedSHA)
-				}
-				if isCapture {
-					payload["proposed_sha256"] = reviewedSHA
-				}
-				var result struct {
-					Revision   int64           `json:"revision"`
-					Connection AgentConnection `json:"connection"`
-				}
-				err = client.request(ctx, "POST", connectionActionPath(id, action), payload, &result)
-			}
-			directory, readErr := controlDo[ConnectionsDirectory](ctx, client, "GET", "/api/connections", nil)
-			cancel()
-			a.dispatch(func() {
-				if readErr == nil {
-					s.Connections = directory
-				}
-				if err != nil {
-					s.ItemMessages[id] = ControlUserError(err)
-				} else {
-					s.ItemMessages[id] = ""
-					if action == "activate" {
-						delete(s.Selected, id)
-					}
-					if isCapture {
-						delete(s.CaptureReview, id)
-					}
-				}
-			})
-		}
-		a.dispatch(func() {
-			s.Busy, s.BatchStop = false, nil
-			a.RefreshProjectDirectory()
-		})
-	}()
-}
+// --- 2-Step Connection Preview & Apply ---
 
 func (a *Controller) previewConnection(id string) {
 	client, ok := a.accessClient()
@@ -741,7 +632,7 @@ func (a *Controller) previewConnection(id string) {
 	}
 	s.Busy, s.Error = true, ""
 	a.goTimeout(30*time.Second, func(ctx context.Context) func() {
-		preview, err := controlDo[controlplane.ConnectionPreview](ctx, client, "GET", connectionActionPath(id, "preview"), nil)
+		preview, err := controlDo[controlplane.ConnectionPreview](ctx, client, http.MethodGet, connectionActionPath(id, "preview"), nil)
 		return func() {
 			s.Busy = false
 			if err != nil {
@@ -753,36 +644,28 @@ func (a *Controller) previewConnection(id string) {
 	})
 }
 
-func (a *Controller) confirmPrepareAndActivateConnection(id, previewSHA string) {
+func (a *Controller) applyConnection(id, action string) {
 	client, ok := a.accessClient()
 	s := &a.integrations
 	if !ok || s.Busy || s.Loading || !a.canDispatch() {
 		return
 	}
+	if action == "" {
+		action = "connect"
+	}
+	revision := s.Connections.Revision
+	if preview, ok := s.ConnectionPreviews[id]; ok && preview.Revision > 0 {
+		revision = preview.Revision
+	}
 	s.Busy, s.Error, s.Message, s.MessageScope = true, "", "", ""
 	a.goTimeout(60*time.Second, func(ctx context.Context) func() {
-		current, err := controlDo[ConnectionsDirectory](ctx, client, "GET", "/api/connections", nil)
-		var out struct {
-			Revision   int64           `json:"revision"`
-			Connection AgentConnection `json:"connection"`
+		payload := map[string]any{"action": action}
+		if revision > 0 {
+			payload["expected_revision"] = revision
 		}
-		if err == nil {
-			err = client.request(ctx, "POST", connectionActionPath(id, "prepare"), map[string]any{
-				"expected_revision": current.Revision, "operation_id": integrationOperation(),
-			}, &out)
-		}
-		if err == nil {
-			sha := firstNonEmptyText(previewSHA, func() string {
-				if out.Connection.Preview != nil {
-					return out.Connection.Preview.ProposedSHA
-				}
-				return ""
-			}())
-			err = client.request(ctx, "POST", connectionActionPath(id, "activate"), map[string]any{
-				"expected_revision": out.Revision, "operation_id": integrationOperation(), "proposed_sha256": sha,
-			}, &out)
-		}
-		directory, readErr := controlDo[ConnectionsDirectory](ctx, client, "GET", "/api/connections", nil)
+		var out controlplane.ConnectionActionResult
+		err := client.request(ctx, http.MethodPost, connectionActionPath(id, "apply"), payload, &out)
+		directory, readErr := controlDo[ConnectionsDirectory](ctx, client, http.MethodGet, "/api/connections", nil)
 		return func() {
 			s.Busy = false
 			if readErr == nil {
@@ -794,59 +677,9 @@ func (a *Controller) confirmPrepareAndActivateConnection(id, previewSHA string) 
 			}
 			delete(s.ConnectionPreviews, id)
 			setMap(&s.ItemMessages, id, "")
-			a.RefreshProjectDirectory()
-		}
-	})
-}
-
-func (a *Controller) previewTraeHooksRepair(id string) {
-	client, ok := a.accessClient()
-	s := &a.integrations
-	if !ok || s.Busy || s.Loading || !a.canDispatch() {
-		return
-	}
-	s.Busy, s.Error = true, ""
-	a.goTimeout(30*time.Second, func(ctx context.Context) func() {
-		preview, err := controlDo[controlplane.TraeHooksRepairResult](ctx, client, "GET", connectionActionPath(id, "repair-trae-hooks"), nil)
-		return func() {
-			s.Busy = false
-			if err != nil {
-				setMap(&s.ItemMessages, id, ControlUserError(err))
-				return
+			if action == "repair" {
+				s.Message, s.MessageScope = "Hooks 已修复，原配置已备份。", "connections"
 			}
-			setMap(&s.TraeRepairPreview, id, preview)
-		}
-	})
-}
-
-func (a *Controller) applyTraeHooksRepair(id string) {
-	s := &a.integrations
-	client, ok := a.accessClient()
-	preview, present := s.TraeRepairPreview[id]
-	if !ok || !present || !preview.Repairable || len(preview.Blockers) != 0 || preview.ReviewedSHA == "" ||
-		s.Busy || s.Loading || !a.canDispatch() {
-		return
-	}
-	rev := preview.Revision
-	if rev == 0 {
-		rev = s.Connections.Revision
-	}
-	s.clearTraeRepairPreview(id)
-	s.Busy, s.Error, s.Message = true, "", ""
-	a.goTimeout(60*time.Second, func(ctx context.Context) func() {
-		payload := map[string]any{"expected_revision": rev, "operation_id": integrationOperation(), "reviewed_sha": preview.ReviewedSHA}
-		_, err := controlDo[controlplane.TraeHooksRepairResult](ctx, client, http.MethodPost, connectionActionPath(id, "repair-trae-hooks"), payload)
-		directory, readErr := controlDo[ConnectionsDirectory](ctx, client, "GET", "/api/connections", nil)
-		return func() {
-			s.Busy = false
-			if readErr == nil {
-				s.Connections = directory
-			}
-			if err != nil {
-				setMap(&s.ItemMessages, id, ControlUserError(err))
-				return
-			}
-			s.Message, s.MessageScope = "TRAE Hooks 已修复，原配置已备份。", "connections"
 			a.RefreshProjectDirectory()
 		}
 	})

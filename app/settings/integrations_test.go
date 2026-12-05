@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/zwhu/memlane/internal/controlplane"
 )
 
 func generationUpdate(t *testing.T, updates <-chan func()) {
@@ -154,7 +155,7 @@ func TestIntegrationAgentListShowsDirectActionsAndHostLimits(t *testing.T) {
 	a.access.SettingsSection = "Agent 连接"
 	a.integrations = IntegrationState{Loaded: true, Connections: ConnectionsDirectory{Connections: []AgentConnection{
 		{ID: "codex", Kind: "codex", Status: "configured_pending_new_session", NewSessions: 1},
-		{ID: "pi", Kind: "pi", Detected: true, Status: "prepared", Preview: &CodexConnectionPreview{ProposedSHA: "reviewed"}},
+		{ID: "pi", Kind: "pi", Detected: true, Status: "prepared"},
 		{ID: "traex", Kind: "traex", Detected: true, Status: "activation_unknown"},
 		{ID: "trae-ide", Kind: "trae_ide", Detected: true},
 		{ID: "antigravity", Kind: "antigravity", Detected: true},
@@ -254,122 +255,72 @@ func TestAgentRefreshUsesForceAndKeepsLayoutStableWhileSpinning(t *testing.T) {
 	require(t, tt.HasText("自动采集正常"), "forced refresh did not update capture status")
 }
 
-func TestConnectionBatchCancellationPreservesFirstSuccessAndSkipsRemaining(t *testing.T) {
+func TestConnectionPreviewAndApplyTwoStepFlow(t *testing.T) {
 	root := t.TempDir()
 	token := filepath.Join(root, "manager.token")
 	requireNoErr(t, os.WriteFile(token, []byte(strings.Repeat("x", 40)), 0600))
-	started, release := make(chan struct{}), make(chan struct{})
-	var released atomic.Bool
-	defer func() {
-		if released.CompareAndSwap(false, true) {
-			close(release)
-		}
-	}()
-	var mutations atomic.Int32
-	var prepared atomic.Bool
+	var previewCalls, applyCalls atomic.Int32
+	var gotAction string
+	connected := false
 	server := newTestHTTP(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == "POST" {
-			check(t, mutations.Add(1) == 1, "second batch item started after cancellation")
-			close(started)
-			<-release
-			prepared.Store(true)
-			w.Write([]byte(`{"revision":2,"connection":{"instance_id":"pi-first","kind":"pi","detected":true,"status":"prepared","preview":{"proposed_sha256":"reviewed"}}}`))
-			return
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/connections/pi/preview":
+			previewCalls.Add(1)
+			writeJSON(w, controlplane.ConnectionPreview{
+				Revision: 3, OK: true, InstanceID: "pi", Kind: "pi", Target: "~/.pi/agent/extensions/memlane",
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/connections/pi/apply":
+			applyCalls.Add(1)
+			var req struct {
+				Action   string `json:"action"`
+				Revision int64  `json:"expected_revision"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			gotAction = req.Action
+			connected = true
+			writeJSON(w, controlplane.ConnectionActionResult{
+				Revision: 4, Action: req.Action, Applied: true,
+				Connection: AgentConnection{ID: "pi", Kind: "pi", Detected: true, Status: "configured_pending_new_session"},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/connections":
+			status := "not_connected"
+			if connected {
+				status = "configured_pending_new_session"
+			}
+			writeJSON(w, ConnectionsDirectory{Revision: 4, Connections: []AgentConnection{
+				{ID: "pi", Kind: "pi", Detected: true, Status: status},
+			}})
+		default:
+			w.WriteHeader(404)
 		}
-		status := "not_connected"
-		if prepared.Load() {
-			status = "prepared"
-		}
-		json.NewEncoder(w).Encode(ConnectionsDirectory{Revision: 2, Connections: []AgentConnection{
-			{ID: "pi-first", Kind: "pi", Detected: true, Status: status, Preview: &CodexConnectionPreview{ProposedSHA: "reviewed"}},
-			{ID: "traex-second", Kind: "traex", Detected: true, Status: "not_connected"},
-		}})
-	})
-	// Release the synthetic installer even if an assertion fails.
-	defer func() {
-		if released.CompareAndSwap(false, true) {
-			close(release)
-		}
-
-	}()
-	a := newTestHost(Config{ProjectControl: &ProjectControlConfig{URL: server.URL, ManagementTokenFile: token}}, nil)
-	a.client.HTTP = server.client
-	updates := make(chan func(), 16)
-	a.dispatch = func(fn func()) { updates <- fn }
-	a.connectAgents("prepare", []string{"pi-first", "traex-second"})
-	deadline := time.After(5 * time.Second)
-	waiting := true
-	for waiting {
-		select {
-		case fn := <-updates:
-			fn()
-		case <-started:
-			waiting = false
-		case <-deadline:
-			t.Fatal("first installer did not start")
-		}
-	}
-	a.integrations.BatchStop.Store(true)
-	released.Store(true)
-	close(release)
-	for a.integrations.Busy {
-		select {
-		case fn := <-updates:
-			fn()
-		case <-deadline:
-			t.Fatal("cancelled batch did not finish")
-		}
-	}
-	require(t, !(mutations.Load() != 1 || len(a.integrations.Connections.Connections) != 2 || a.integrations.Connections.Connections[0].Status != "prepared"), "cancellation lost successful item or started remaining item")
-}
-
-func TestConnectionBatchRechecksEligibilityFromServerBeforeMutation(t *testing.T) {
-	root := t.TempDir()
-	token := filepath.Join(root, "manager.token")
-	requireNoErr(t, os.WriteFile(token, []byte(strings.Repeat("x", 40)), 0600))
-	var mutations atomic.Int32
-	rows := []AgentConnection{
-		{ID: "missing", Kind: "cursor", Status: "not_connected"},
-		{ID: "connected", Kind: "pi", Detected: true, Status: "configured_pending_new_session"},
-		{ID: "conflict", Kind: "traex", Detected: true, Status: "requires_review"},
-		{ID: "staging", Kind: "codex", Detected: true, Status: "staging_unknown"},
-		{ID: "identity", Kind: "claude_code", Detected: true, Status: "agent_creation_unconfirmed"},
-		{ID: "prepared", Kind: "pi", Detected: true, Status: "prepared", Preview: &CodexConnectionPreview{ProposedSHA: "reviewed"}},
-	}
-	server := newTestHTTP(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == "POST" {
-			mutations.Add(1)
-			t.Error("stale ineligible batch selection mutated host")
-		}
-		writeJSON(w, ConnectionsDirectory{Revision: 1, Connections: rows})
 	})
 
 	a := newTestHost(Config{ProjectControl: &ProjectControlConfig{URL: server.URL, ManagementTokenFile: token}}, nil)
 	a.client.HTTP = server.client
 	updates := make(chan func(), 16)
 	a.dispatch = func(fn func()) { updates <- fn }
-	var ids []string
-	for _, row := range rows {
-		ids = append(ids, row.ID)
-	}
-	a.connectAgents("prepare", ids)
-	deadline := time.After(5 * time.Second)
+	a.integrations = IntegrationState{Loaded: true, Connections: ConnectionsDirectory{Revision: 3, Connections: []AgentConnection{
+		{ID: "pi", Kind: "pi", Detected: true, Status: "not_connected"},
+	}}}
+
+	a.previewConnection("pi")
 	for a.integrations.Busy {
-		select {
-		case fn := <-updates:
-			fn()
-		case <-deadline:
-			t.Fatal("batch did not finish")
-		}
+		generationUpdate(t, updates)
 	}
-	require(t, mutations.Load() == 0, "ineligible item submitted")
-	require(t, connectionActionAllowed(rows[5], "activate"), "prepared item cannot be explicitly activated")
+	require(t, previewCalls.Load() == 1 && a.integrations.ConnectionPreviews["pi"].OK, "preview failed")
+
+	a.applyConnection("pi", "connect")
+	for a.integrations.Busy {
+		generationUpdate(t, updates)
+	}
+	require(t, applyCalls.Load() == 1 && gotAction == "connect", "apply did not send connect action")
+	require(t, len(a.integrations.ConnectionPreviews) == 0 && a.integrations.Connections.Connections[0].Status == "configured_pending_new_session", "apply did not refresh connection state")
 }
 
-func TestConnectionMissingComponentCannotPrepare(t *testing.T) {
+func TestConnectionMissingComponentCannotConnect(t *testing.T) {
 	for _, detected := range []bool{true, false} {
 		row := AgentConnection{ID: "pi-fixture", Kind: "pi", Status: "component_unavailable", Detected: detected}
-		require(t, !(connectionActionAllowed(row, "prepare") || connectionActionAllowed(row, "activate")), "missing component must not allow preparation or activation")
+		require(t, !connectionCanConnect(row), "missing component must not allow connecting")
 		expected := "暂时无法连接"
 		if !detected {
 			expected = "未安装"

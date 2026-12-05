@@ -230,9 +230,8 @@ type connectionView struct {
 	LastReceiptAt       float64                     `json:"last_receipt_at,omitempty"`
 	PluginVersion       string                      `json:"plugin_version,omitempty"`
 	EnvironmentVerified bool                        `json:"environment_verified,omitempty"`
-	Capture             *connectionCaptureState     `json:"capture,omitempty"`
-	LastHookError       *hookErrorView              `json:"last_hook_error,omitempty"`
-	Preview             *codexConnectionPreviewView `json:"preview,omitempty"`
+	Capture             *connectionCaptureState `json:"capture,omitempty"`
+	LastHookError       *hookErrorView          `json:"last_hook_error,omitempty"`
 }
 
 type managedHookStatus struct {
@@ -730,9 +729,6 @@ func (s *Server) connectionRows(ctx context.Context, force bool) ([]connectionVi
 			}
 			out = append(out, newConnectionRow(host.Kind, host.Kind, profile, host, false))
 		}
-	}
-	for i := range out {
-		s.showPreparedConnection(&out[i])
 	}
 	return out, defaults.Revision, nil
 }
