@@ -15,18 +15,15 @@ func (s *Store) ClaimNextInboxItem(ctx context.Context) (CaptureInboxItem, error
 }
 
 func (s *Store) ClaimNextInboxItemExcludingDatasets(ctx context.Context, excluded []string) (CaptureInboxItem, error) {
-	ids, err := json.Marshal(excluded)
-	if err != nil {
-		return CaptureInboxItem{}, err
-	}
+	ids := stringListJSON(excluded)
 	return writeValue(ctx, s, func(tx *sql.Tx) (CaptureInboxItem, error) {
 		now := NowUTCMicro()
 		return queryRow(ctx, tx, scanUnifiedInboxItem, `UPDATE messages SET capture_phase='claimed',updated_at=?,
 			meta_json=json_set(meta_json,'$.capture_attempts',coalesce(json_extract(meta_json,'$.capture_attempts'),0)+1)
 			WHERE row_id=(SELECT row_id FROM messages WHERE task_id IS NOT NULL AND capture_phase='pending'
 			AND archive_state<>'deleted' AND extract_result_unknown=0 AND `+unifiedInboxActiveProject+`
-			AND NOT EXISTS(SELECT 1 FROM json_each(?) WHERE memlane_catalog_identity(value)=memlane_catalog_identity(messages.dataset_id))
-			ORDER BY event_at,row_id LIMIT 1) RETURNING `+unifiedInboxCols, now, string(ids))
+			AND NOT `+messageInDatasets+`
+			ORDER BY event_at,row_id LIMIT 1) RETURNING `+unifiedInboxCols, now, ids)
 	})
 }
 
@@ -41,32 +38,19 @@ func (s *Store) RetryInboxItem(ctx context.Context, id string) (CaptureInboxItem
 	})
 }
 
-func (s *Store) MarkInboxSucceeded(ctx context.Context, id string) error {
-	return s.settleInbox(ctx, id, "succeeded", "")
-}
-
 func (s *Store) MarkInboxFailed(ctx context.Context, id, lastError string) error {
-	return s.settleInbox(ctx, id, "failed", lastError)
-}
-
-func (s *Store) settleInbox(ctx context.Context, id, status, lastError string) error {
 	return s.WriteTx(ctx, func(tx *sql.Tx) error {
-		capture, extract := "saved", "succeeded"
-		errorAt := ""
 		stamp := NowUTCMicro()
-		if status == "failed" {
-			capture, extract, errorAt = "failed", "failed_permanent", stamp
-		}
-		return affectedOne(tx.ExecContext(ctx, `UPDATE messages SET updated_at=?,
+		return execOne(ctx, tx, `UPDATE messages SET updated_at=?,
 			capture_phase=CASE WHEN NOT `+unifiedInboxActiveProject+` THEN 'cancelled_project_removed'
-				WHEN capture_phase='saved' THEN 'saved' ELSE ? END,
+				WHEN capture_phase='saved' THEN 'saved' ELSE 'failed' END,
 			extract_phase=CASE WHEN NOT `+unifiedInboxActiveProject+` THEN 'cancelled_project_removed'
-				WHEN extract_phase IN ('not_required','awaiting_capture','claimed','dispatched','engine_waiting','engine_started') THEN ?
+				WHEN extract_phase IN ('not_required','awaiting_capture','claimed','dispatched','engine_waiting','engine_started') THEN 'failed_permanent'
 				ELSE extract_phase END,
 			meta_json=json_set(meta_json,'$.extract_error',?,'$.extract_error_at',?)
 			WHERE task_id=? AND archive_state<>'deleted' AND extract_result_unknown=0
 			AND (capture_phase IN ('claimed','saved') OR extract_phase IN ('claimed','dispatched','engine_waiting','engine_started'))`,
-			stamp, capture, extract, lastError, errorAt, id))
+			stamp, lastError, stamp, id)
 	})
 }
 
@@ -79,12 +63,12 @@ func (s *Store) ConfirmCaptureStored(ctx context.Context, item CaptureInboxItem,
 		return err
 	}
 	return s.WriteTx(ctx, func(tx *sql.Tx) error {
-		return affectedOne(tx.ExecContext(ctx, `UPDATE messages SET capture_phase='saved',entry_id=?,updated_at=?,
+		return execOne(ctx, tx, `UPDATE messages SET capture_phase='saved',entry_id=?,updated_at=?,
 			meta_json=json_set(meta_json,'$.document_id',?)
 			WHERE task_id=? AND project_id=? AND dataset_id=? AND agent_id=? AND capture_phase='claimed'
 			AND coalesce(json_extract(meta_json,'$.capture_attempts'),0)=? AND archive_state<>'deleted'
 			AND (entry_id='' OR entry_id=?) AND `+unifiedInboxActiveProject,
-			entry, NowUTCMicro(), doc, item.ID, item.ProjectID, item.DatasetID, item.AgentID, item.Attempts, entry))
+			entry, NowUTCMicro(), doc, item.ID, item.ProjectID, item.DatasetID, item.AgentID, item.Attempts, entry)
 	})
 }
 
@@ -154,7 +138,7 @@ func (s *Store) RecoverStaleProcessingBefore(ctx context.Context, cutoff string)
 				ELSE extract_phase END,
 			extract_result_unknown=(extract_phase<>'claimed' OR coalesce(json_extract(meta_json,'$.extract_request_started_at'),'')<>''),
 			updated_at=? WHERE extract_phase IN ('claimed','dispatched','engine_waiting','engine_started') AND extract_result_unknown=0
-			AND (?='' OR coalesce(json_extract(meta_json,'$.extract_phase_at'),updated_at)<=?)`, stamp, cutoff, cutoff)
+			AND (?='' OR `+extractionReminderTime+`<=?)`, stamp, cutoff, cutoff)
 		extract = int(n)
 		return err
 	})

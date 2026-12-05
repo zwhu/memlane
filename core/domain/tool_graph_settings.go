@@ -62,8 +62,8 @@ func (s *Store) UpdateToolGraphSettings(ctx context.Context, project string, ena
 			if err := execSQL(ctx, tx, `UPDATE ops_records SET payload_json=json_set(payload_json,'$.tool_graph',json(?)) WHERE `+unifiedDefaults, string(raw)); err != nil {
 				return err
 			}
-		} else if err := requireAffected(tx.ExecContext(ctx, `UPDATE projects SET tool_graph_json=?,updated_at=?
-			WHERE kind='project' AND id=? AND status='active'`, string(raw), stamp, project)); err != nil {
+		} else if err := execRequired(ctx, tx, `UPDATE projects SET tool_graph_json=?,updated_at=?
+			WHERE kind='project' AND id=? AND status='active'`, string(raw), stamp, project); err != nil {
 			return err
 		}
 		return execSQL(ctx, tx, `UPDATE messages SET delivery_purpose='archive_only',extract_phase='not_required',

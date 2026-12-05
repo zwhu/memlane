@@ -41,21 +41,15 @@ func recallPayloadHash(channel string, hits []RecallHit) (string, error) {
 	var payload strings.Builder
 	payload.WriteString(`["` + channel + `", [`)
 	for i, hit := range hits {
-		dataset, err := json.Marshal(hit.DatasetID)
-		if err != nil {
-			return "", err
-		}
-		doc, err := json.Marshal(hit.DocumentID)
-		if err != nil {
-			return "", err
-		}
+		dataset, _ := json.Marshal(hit.DatasetID)
+		document, _ := json.Marshal(hit.DocumentID)
 		if i > 0 {
 			payload.WriteString(", ")
 		}
 		payload.WriteByte('[')
 		payload.Write(dataset)
 		payload.WriteString(", ")
-		payload.Write(doc)
+		payload.Write(document)
 		payload.WriteByte(']')
 	}
 	payload.WriteString("]]")
@@ -94,15 +88,6 @@ func (s *Store) GetRecallQueryStats(ctx context.Context) ([]RecallQueryStat, err
 		coalesce(json_extract(payload_json,'$.hit_queries'),0),coalesce(json_extract(payload_json,'$.empty_queries'),0),
 		coalesce(json_extract(payload_json,'$.total_hits'),0),coalesce(json_extract(payload_json,'$.last_query_at'),'')
 		FROM ops_records WHERE kind='recall_stat' AND scope_id='global' AND subject_id='channel' ORDER BY ref_id`)
-}
-
-func (s *Store) RecordRecallQueryStat(ctx context.Context, channel string, hits int, at string) error {
-	if !validRecallChannel(channel) || hits < 0 {
-		return ErrInvalidArgument
-	}
-	return s.WriteTx(ctx, func(tx *sql.Tx) error {
-		return recordUnifiedRecallStat(ctx, tx, channel, hits, defaultText(at, NowUTCMicro()))
-	})
 }
 
 func (s *UnifiedStore) RecordRecallQuery(ctx context.Context, in RecallEventInput) (bool, error) {
@@ -145,10 +130,7 @@ func (s *UnifiedStore) recordUnifiedRecall(ctx context.Context, in RecallEventIn
 	if err != nil {
 		return false, err
 	}
-	now := in.ReceivedAt
-	if now == "" {
-		now = NowUTCMicro()
-	}
+	now := defaultText(in.ReceivedAt, NowUTCMicro())
 	inserted := false
 	err = s.WriteTx(ctx, func(tx *sql.Tx) error {
 		existing, err := queryScalar[string](ctx, tx, `SELECT coalesce(json_extract(payload_json,'$.request_hash'),'') FROM ops_records
@@ -171,12 +153,10 @@ func (s *UnifiedStore) recordUnifiedRecall(ctx context.Context, in RecallEventIn
 				return err
 			}
 		}
-		if countQuery {
-			if err := recordUnifiedRecallStat(ctx, tx, in.Channel, len(hits), now); err != nil {
-				return err
-			}
-		}
 		inserted = true
+		if countQuery {
+			return recordUnifiedRecallStat(ctx, tx, in.Channel, len(hits), now)
+		}
 		return nil
 	})
 	return inserted && err == nil, err
@@ -195,9 +175,7 @@ func incrementUnifiedRecall(ctx context.Context, tx *sql.Tx, h RecallHit, channe
 	}
 	return execSQL(ctx, tx, `INSERT INTO ops_records(id,kind,scope_id,subject_id,ref_id,status,payload_json,created_at,updated_at)
 		VALUES('recall:count:'||json_array(?,?),'recall_count',?,?,'count','active',
-			json_object('total_hits',1,'auto_hits',?,'explicit_hits',?,'rev',1,'last_recalled_at',?),?,?)
-		ON CONFLICT(kind,scope_id,subject_id,ref_id) WHERE ref_id<>'' DO UPDATE SET
-			payload_json=json_set(ops_records.payload_json,
+			json_object('total_hits',1,'auto_hits',?,'explicit_hits',?,'rev',1,'last_recalled_at',?),?,?)`+opsRecordConflict+`payload_json=json_set(ops_records.payload_json,
 			'$.total_hits',coalesce(json_extract(ops_records.payload_json,'$.total_hits'),0)+1,
 			'$.auto_hits',coalesce(json_extract(ops_records.payload_json,'$.auto_hits'),0)+?,
 			'$.explicit_hits',coalesce(json_extract(ops_records.payload_json,'$.explicit_hits'),0)+?,
@@ -224,9 +202,7 @@ func (s *UnifiedStore) RecallCount(ctx context.Context, dataset, id string) (Rec
 func recordUnifiedRecallStat(ctx context.Context, tx *sql.Tx, channel string, hits int, now string) error {
 	return execSQL(ctx, tx, `INSERT INTO ops_records(id,kind,scope_id,subject_id,ref_id,status,payload_json,created_at,updated_at)
 				VALUES('recall:stat:'||?,'recall_stat','global','channel',?,'active',
-					json_object('total_queries',1,'hit_queries',?>0,'empty_queries',?=0,'total_hits',?,'last_query_at',?),?,?)
-				ON CONFLICT(kind,scope_id,subject_id,ref_id) WHERE ref_id<>'' DO UPDATE SET
-					payload_json=json_set(ops_records.payload_json,
+					json_object('total_queries',1,'hit_queries',?>0,'empty_queries',?=0,'total_hits',?,'last_query_at',?),?,?)`+opsRecordConflict+`payload_json=json_set(ops_records.payload_json,
 					'$.total_queries',coalesce(json_extract(ops_records.payload_json,'$.total_queries'),0)+1,
 					'$.hit_queries',coalesce(json_extract(ops_records.payload_json,'$.hit_queries'),0)+(? > 0),
 					'$.empty_queries',coalesce(json_extract(ops_records.payload_json,'$.empty_queries'),0)+(? = 0),

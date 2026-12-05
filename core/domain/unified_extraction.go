@@ -4,27 +4,26 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
-	"encoding/json"
 	"errors"
-
 	"time"
 )
 
-const unifiedExtractionClaimed = `extract_phase IN ('claimed','dispatched','engine_waiting','engine_started')`
+const unifiedExtractionClaimed = `extract_phase IN ` + unifiedWorkRunning
 const unifiedExtractionBatch = `extract_batch_id=?1 AND extract_attempt_id=?2 AND project_id=?3 AND dataset_id=?4
 	AND archive_state<>'deleted' AND extract_result_unknown=0 AND ` + unifiedExtractionClaimed
-const unifiedFlushPending = `extract_batch_id<>'' AND capture_phase='saved' AND archive_state<>'deleted' AND extract_result_unknown=0
-	AND extract_phase IN ('queued','debouncing','retry_backoff')
-	AND coalesce(json_extract(meta_json,'$.extract_target'),'session') IN ('session','session_end')`
+const sessionFlushBatch = `extract_batch_id<>'' AND coalesce(json_extract(meta_json,'$.extract_target'),'session') IN ('session','session_end')`
+const unifiedFlushPending = sessionFlushBatch + ` AND capture_phase='saved' AND archive_state<>'deleted' AND extract_result_unknown=0
+	AND extract_phase IN ` + unifiedWorkQueued
 
 func (s *Store) EnqueueSessionFlushJob(ctx context.Context, project, dataset, session string) (p SessionFlushJob, queued bool, err error) {
 	if err = requireIDs(dataset, session); err != nil {
 		return
 	}
 	err = s.WriteTx(ctx, func(tx *sql.Tx) error {
-		if e := tx.QueryRowContext(ctx, `SELECT id FROM projects WHERE dataset_id=?1 AND status='active' AND kind='project'
-			AND is_protected=0 AND (?2='' OR id=?2)`, dataset, project).Scan(&project); e != nil {
-			return rowError(e)
+		project, err := queryRequiredScalar[string](ctx, tx, `SELECT id FROM projects WHERE dataset_id=?1 AND status='active' AND kind='project'
+			AND is_protected=0 AND (?2='' OR id=?2)`, dataset, project)
+		if err != nil {
+			return err
 		}
 		stamp := NowUTCMicro()
 		batch, e := queryScalar[string](ctx, tx, `SELECT extract_batch_id FROM messages WHERE project_id=? AND dataset_id=? AND session_id=?
@@ -59,43 +58,22 @@ func (s *Store) ClaimNextSessionFlushInDatasets(ctx context.Context, datasets []
 }
 
 func (s *Store) ClaimNextSessionFlushInDatasetsWithQuantum(ctx context.Context, datasets []string, now time.Time, q SessionFlushQuantum) (SessionFlushJob, error) {
-	return s.claimUnifiedSessionFlush(ctx, datasets, true, now, q)
-}
-
-func (s *Store) ClaimNextSessionFlushExcludingDatasetsWithQuantum(ctx context.Context, datasets []string, now time.Time, q SessionFlushQuantum) (SessionFlushJob, error) {
-	return s.claimUnifiedSessionFlush(ctx, datasets, false, now, q)
-}
-
-func (s *Store) claimUnifiedSessionFlush(ctx context.Context, datasets []string, include bool, now time.Time, q SessionFlushQuantum) (p SessionFlushJob, err error) {
-	ids, err := json.Marshal(datasets)
-	if err != nil {
-		return p, err
-	}
+	var p SessionFlushJob
+	ids := stringListJSON(datasets)
 	stamp := FormatUTCMicro(now)
-	err = s.WriteTx(ctx, func(tx *sql.Tx) error {
+	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
 		if err := tx.QueryRowContext(ctx, `SELECT extract_batch_id,project_id,dataset_id,session_id,extract_attempt_id,
 			coalesce(json_extract(meta_json,'$.trigger_reason'),''),coalesce(json_extract(meta_json,'$.queued_at'),''),
 			coalesce(json_extract(meta_json,'$.extract_error'),''),coalesce(json_extract(meta_json,'$.extract_attempts'),0)
 			FROM messages WHERE `+unifiedFlushPending+` AND extract_ready_at<=? AND `+unifiedInboxActiveProject+`
-			AND ?=EXISTS(SELECT 1 FROM json_each(?) WHERE memlane_catalog_identity(value)=memlane_catalog_identity(messages.dataset_id))
-			ORDER BY extract_ready_at,event_at,row_id LIMIT 1`, stamp, include, string(ids)).
+			AND `+messageInDatasets+`
+			ORDER BY extract_ready_at,event_at,row_id LIMIT 1`, stamp, ids).
 			Scan(&p.ID, &p.ProjectID, &p.DatasetID, &p.SessionID, &p.PreviousAttemptID, &p.TriggerReason, &p.QueuedAt, &p.LastError, &p.Attempts); err != nil {
 			return rowError(err)
 		}
 		p.AttemptID, p.Status, p.UpdatedAt = rand.Text(), "processing", stamp
 		p.Attempts++
-		limit := q.MaxEntries
-		if limit <= 0 {
-			limit = -1
-		}
-		qaLimit, sizeLimit := q.MaxQAs, q.MaxBytes
-		if qaLimit <= 0 {
-			qaLimit = 1 << 30
-		}
-		if sizeLimit <= 0 {
-			sizeLimit = 1 << 30
-		}
-		if err := requireAffected(tx.ExecContext(ctx, `WITH ordered AS (
+		if err := execRequired(ctx, tx, `WITH ordered AS (
 			SELECT row_id,row_number() OVER candidates AS n,sum(kind='capture_qa') OVER candidates AS qa_count,
 				sum(length(cast(payload_json AS BLOB))) OVER candidates AS bytes
 			FROM messages WHERE extract_batch_id=? AND project_id=? AND dataset_id=? AND session_id=? AND extract_ready_at<=?
@@ -105,12 +83,12 @@ func (s *Store) claimUnifiedSessionFlush(ctx context.Context, datasets []string,
 			meta_json=json_set(json_remove(meta_json,'$.extract_request_started_at'),'$.extract_phase_at',?,
 				'$.extract_attempts',coalesce(json_extract(meta_json,'$.extract_attempts'),0)+1)
 			WHERE row_id IN (SELECT row_id FROM ordered WHERE n=1 OR (qa_count<=? AND bytes<=?) ORDER BY n LIMIT ?)`,
-			p.ID, p.ProjectID, p.DatasetID, p.SessionID, stamp, p.AttemptID, stamp, stamp, qaLimit, sizeLimit, limit)); err != nil {
+			p.ID, p.ProjectID, p.DatasetID, p.SessionID, stamp, p.AttemptID, stamp, stamp, positiveOr(q.MaxQAs, 1<<30), positiveOr(q.MaxBytes, 1<<30), positiveOr(q.MaxEntries, -1)); err != nil {
 			return err
 		}
 		return loadUnifiedExtractionMembers(ctx, tx, &p)
 	})
-	return
+	return p, err
 }
 
 func loadUnifiedExtractionMembers(ctx context.Context, db sqlReader, p *SessionFlushJob) error {
@@ -140,13 +118,13 @@ func (s *Store) ClaimMessageExtraction(ctx context.Context, items []CaptureInbox
 			if item.ProjectID != p.ProjectID || item.DatasetID != p.DatasetID || item.SessionID != p.SessionID {
 				return ErrInvalidArgument
 			}
-			if err := affectedOne(tx.ExecContext(ctx, `UPDATE messages SET extract_batch_id=?,extract_attempt_id=?,extract_phase='claimed',
+			if err := execOne(ctx, tx, `UPDATE messages SET extract_batch_id=?,extract_attempt_id=?,extract_phase='claimed',
 				meta_json=json_set(json_remove(meta_json,'$.extract_request_started_at'),'$.extract_target','message','$.extract_phase_at',?),
 				updated_at=? WHERE task_id=? AND project_id=? AND dataset_id=? AND session_id=? AND agent_id=? AND capture_phase='saved'
 				AND extract_phase IN ('awaiting_capture','not_required','queued','retry_backoff')
 				AND extract_result_unknown=0 AND archive_state<>'deleted' AND `+unifiedInboxActiveProject+`
 				AND coalesce(json_extract(meta_json,'$.capture_attempts'),0)=?`,
-				p.ID, p.AttemptID, now, now, item.ID, item.ProjectID, item.DatasetID, item.SessionID, item.AgentID, item.Attempts)); err != nil {
+				p.ID, p.AttemptID, now, now, item.ID, item.ProjectID, item.DatasetID, item.SessionID, item.AgentID, item.Attempts); err != nil {
 				return err
 			}
 		}
@@ -160,8 +138,8 @@ func (s *Store) BeginSessionExtractionRequest(ctx context.Context, p SessionFlus
 		if err := checkUnifiedExtraction(ctx, tx, p, true); err != nil {
 			return err
 		}
-		return requireAffected(tx.ExecContext(ctx, `UPDATE messages SET meta_json=json_set(meta_json,'$.extract_request_started_at',?5)
-			WHERE `+unifiedExtractionBatch+` AND extract_phase='claimed'`, p.ID, p.AttemptID, p.ProjectID, p.DatasetID, NowUTCMicro()))
+		return execRequired(ctx, tx, `UPDATE messages SET meta_json=json_set(meta_json,'$.extract_request_started_at',?5)
+			WHERE `+unifiedExtractionBatch+` AND extract_phase='claimed'`, p.ID, p.AttemptID, p.ProjectID, p.DatasetID, NowUTCMicro())
 	})
 }
 
@@ -230,40 +208,10 @@ func (s *Store) MarkSessionExtractionDispatched(ctx context.Context, p SessionFl
 			return err
 		}
 		stamp := NowUTCMicro()
-		return requireAffected(tx.ExecContext(ctx, `UPDATE messages SET extract_phase='dispatched',
+		return execRequired(ctx, tx, `UPDATE messages SET extract_phase='dispatched',
 			meta_json=json_set(meta_json,'$.extract_dispatched_at',?5,'$.extract_phase_at',?5) WHERE `+unifiedExtractionBatch+
 			` AND extract_phase='claimed'`,
-			p.ID, p.AttemptID, p.ProjectID, p.DatasetID, stamp))
-	})
-}
-
-func (s *Store) CompleteSessionExtraction(ctx context.Context, p SessionFlushJob, result, message, run string, covered []string) error {
-	phase := result
-	switch result {
-	case "succeeded", "queued", "not_required":
-	case "failed":
-		phase = "failed_permanent"
-	case "unknown":
-		phase = "engine_started"
-	default:
-		return ErrInvalidArgument
-	}
-	raw, err := json.Marshal(covered)
-	if err != nil {
-		return err
-	}
-	return s.WriteTx(ctx, func(tx *sql.Tx) error {
-		stamp := NowUTCMicro()
-		return requireAffected(tx.ExecContext(ctx, `UPDATE messages SET
-			extract_phase=CASE WHEN NOT `+unifiedInboxActiveProject+` THEN 'cancelled_project_removed'
-				WHEN ?5='succeeded' OR (?5='unknown' AND entry_id IN (SELECT value FROM json_each(?6))) THEN 'succeeded'
-				WHEN ?5='unknown' THEN extract_phase ELSE ?7 END,
-			extract_result_unknown=(?5='unknown' AND entry_id NOT IN (SELECT value FROM json_each(?6) WHERE value IS NOT NULL)
-				AND `+unifiedInboxActiveProject+`),updated_at=?8,
-			meta_json=json_set(meta_json,'$.extract_phase_at',?8,'$.extract_error',?9,
-				'$.extract_error_at',CASE WHEN ?9<>'' THEN ?8 ELSE '' END,'$.extract_engine_run_id',?10,
-				'$.extract_engine_result_at',CASE WHEN ?5='succeeded' OR entry_id IN (SELECT value FROM json_each(?6)) THEN ?8 ELSE '' END)
-			WHERE `+unifiedExtractionBatch, p.ID, p.AttemptID, p.ProjectID, p.DatasetID, result, string(raw), phase, stamp, message, run))
+			p.ID, p.AttemptID, p.ProjectID, p.DatasetID, stamp)
 	})
 }
 
@@ -282,10 +230,10 @@ func (s *Store) RetrySessionFlushJob(ctx context.Context, id string) (p SessionF
 			return rowError(err)
 		}
 		p.QueuedAt, p.Status, p.TriggerReason = NowUTCMicro(), "pending", "retry"
-		return requireAffected(tx.ExecContext(ctx, `UPDATE messages SET extract_phase='queued',extract_ready_at='',updated_at=?,
+		return execRequired(ctx, tx, `UPDATE messages SET extract_phase='queued',extract_ready_at='',updated_at=?,
 			meta_json=json_set(meta_json,'$.queued_at',?,'$.trigger_reason','retry','$.extract_error','','$.extract_error_at','')
 			WHERE extract_batch_id=? AND extract_attempt_id=? AND extract_result_unknown=0 AND archive_state<>'deleted'
-			AND extract_phase='failed_permanent' AND `+unifiedInboxActiveProject, p.QueuedAt, p.QueuedAt, p.ID, p.PreviousAttemptID))
+			AND extract_phase='failed_permanent' AND `+unifiedInboxActiveProject, p.QueuedAt, p.QueuedAt, p.ID, p.PreviousAttemptID)
 	})
 	return
 }
@@ -305,26 +253,18 @@ func (s *Store) ListUnknownSessionExtractions(ctx context.Context, project strin
 func (s *Store) ReconcileUnknownSessionExtraction(ctx context.Context, item UnknownExtraction, covered bool) error {
 	return s.WriteTx(ctx, func(tx *sql.Tx) error {
 		stamp := NowUTCMicro()
-		return requireAffected(tx.ExecContext(ctx, `UPDATE messages SET
+		return execRequired(ctx, tx, `UPDATE messages SET
 			extract_phase=CASE WHEN ?1 THEN 'succeeded' ELSE extract_phase END,extract_result_unknown=NOT ?1,
 			meta_json=json_set(meta_json,'$.extract_checked_at',?2),updated_at=?2
 			WHERE row_id=?3 AND extract_batch_id=?4 AND extract_attempt_id=?5 AND project_id=?6 AND dataset_id=?7
 			AND archive_state<>'deleted' AND extract_result_unknown=1 AND `+unifiedInboxActiveProject,
-			covered, stamp, item.RowID, item.BatchID, item.AttemptID, item.ProjectID, item.DatasetID))
+			covered, stamp, item.RowID, item.BatchID, item.AttemptID, item.ProjectID, item.DatasetID)
 	})
 }
 
-func (s *Store) ClaimNextSessionFlushExcludingDatasets(ctx context.Context, excluded []string) (SessionFlushJob, error) {
-	return s.ClaimNextSessionFlushExcludingDatasetsAt(ctx, excluded, time.Now())
-}
-
-func (s *Store) ClaimNextSessionFlushExcludingDatasetsAt(ctx context.Context, excluded []string, now time.Time) (SessionFlushJob, error) {
-	return s.ClaimNextSessionFlushExcludingDatasetsWithQuantum(ctx, excluded, now, SessionFlushQuantum{})
-}
-
 const sessionFlushStatus = `CASE WHEN extract_result_unknown=1 THEN 'unknown'
-			WHEN extract_phase IN ('claimed','dispatched','engine_waiting','engine_started') THEN 'processing'
-			WHEN extract_phase IN ('queued','debouncing','retry_backoff') THEN 'pending'
+			WHEN ` + unifiedExtractionClaimed + ` THEN 'processing'
+			WHEN extract_phase IN ` + unifiedWorkQueued + ` THEN 'pending'
 			WHEN extract_phase='failed_permanent' THEN 'failed' ELSE extract_phase END`
 
 func (s *Store) GetSessionFlushJob(ctx context.Context, dataset, session string) (p SessionFlushJob, err error) {
@@ -333,8 +273,7 @@ func (s *Store) GetSessionFlushJob(ctx context.Context, dataset, session string)
 		coalesce(json_extract(meta_json,'$.extract_error'),''),coalesce(json_extract(meta_json,'$.extract_error_at'),''),
 		coalesce(json_extract(meta_json,'$.extract_attempts'),0),extract_ready_at,
 		coalesce(json_extract(meta_json,'$.queued_at'),''),coalesce(json_extract(meta_json,'$.trigger_reason'),''),updated_at
-		FROM messages WHERE dataset_id=? AND session_id=? AND extract_batch_id<>'' AND
-		coalesce(json_extract(meta_json,'$.extract_target'),'session') IN ('session','session_end')
+		FROM messages WHERE dataset_id=? AND session_id=? AND `+sessionFlushBatch+`
 		ORDER BY updated_at DESC,row_id LIMIT 1`, dataset, session).
 		Scan(&p.ID, &p.AttemptID, &p.ProjectID, &p.DatasetID, &p.SessionID, &p.Status, &p.LastError, &p.LastErrorAt,
 			&p.Attempts, &p.ReadyAt, &p.QueuedAt, &p.TriggerReason, &p.UpdatedAt)
@@ -348,7 +287,7 @@ func (s *Store) ListSessionFlushJobs(ctx context.Context, project, status string
 	}, `WITH batches AS (
 		SELECT *,row_number() OVER (PARTITION BY extract_batch_id ORDER BY updated_at DESC,row_id DESC) AS rank,
 		`+sessionFlushStatus+` AS job_status
-		FROM messages WHERE extract_batch_id<>'' AND coalesce(json_extract(meta_json,'$.extract_target'),'session') IN ('session','session_end')
+		FROM messages WHERE `+sessionFlushBatch+`
 		AND (?1='' OR project_id=?1))
 		SELECT extract_batch_id,extract_attempt_id,project_id,dataset_id,session_id,job_status,updated_at FROM batches
 		WHERE rank=1 AND (?2='' OR job_status=?2) ORDER BY updated_at DESC,extract_batch_id LIMIT ?3`, project, status, pageLimit(limit))
@@ -371,11 +310,8 @@ func (s *UnifiedStore) ReconcileUnknownAttempt(ctx context.Context, dataset stri
 			archive_state='deleted',delivery_purpose='in_session_pending'
 			FROM messages WHERE dataset_id=? AND row_id=?`, dataset, rowID).Scan(&entry, &session, &extractAttempt, &endAttempt,
 			&extractUnknown, &endUnknown, &extractPhase, &endPhase, &deleted, &fallback)
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrNotFound
-		}
 		if err != nil {
-			return err
+			return rowError(err)
 		}
 		if deleted {
 			return ErrConflict
@@ -436,8 +372,7 @@ func resolveUnifiedAttempt(ctx context.Context, tx *sql.Tx, dataset, session, en
 	if attempt == "" || entry == "" {
 		return "unknown", nil
 	}
-	var state string
-	err := tx.QueryRowContext(ctx, `WITH receipts AS (
+	return queryScalar[string](ctx, tx, `WITH receipts AS (
 		SELECT json_extract(j.value,'$.outcome') AS outcome
 		FROM ops_records a,json_each(a.payload_json,'$.entries') j
 		WHERE a.kind='extract_attempt' AND a.scope_id=?1 AND a.ref_id=?4 AND a.subject_id IN ('',?2)
@@ -459,6 +394,5 @@ func resolveUnifiedAttempt(ctx context.Context, tx *sql.Tx, dataset, session, en
 		WHEN EXISTS(SELECT 1 FROM ops_records a WHERE a.kind='extract_attempt' AND a.scope_id=?1 AND a.ref_id=?4 AND a.subject_id IN ('',?2)
 			AND (a.status='failed' OR (a.status='committed' AND json_type(a.payload_json,'$.entries')='array'))
 			AND coalesce(json_extract(a.payload_json,'$.terminated_at'),'')<>'') THEN 'queued'
-		ELSE 'unknown' END`, dataset, session, entry, attempt, end).Scan(&state)
-	return state, err
+		ELSE 'unknown' END`, dataset, session, entry, attempt, end)
 }

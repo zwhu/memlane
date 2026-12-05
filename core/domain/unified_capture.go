@@ -78,8 +78,8 @@ func (s *Store) MarkCaptureReceiptSaved(ctx context.Context, key, entry string) 
 			}
 			return nil
 		}
-		return affectedOne(tx.ExecContext(ctx, `UPDATE messages SET capture_phase='saved',entry_id=?,updated_at=?
-			WHERE capture_key=? AND archive_state<>'deleted' AND capture_phase<>'cancelled_project_removed'`, entry, NowUTCMicro(), key))
+		return execOne(ctx, tx, `UPDATE messages SET capture_phase='saved',entry_id=?,updated_at=?
+			WHERE capture_key=? AND archive_state<>'deleted' AND capture_phase<>'cancelled_project_removed'`, entry, NowUTCMicro(), key)
 	})
 }
 
@@ -156,8 +156,8 @@ func enqueueUnifiedInboxItem(ctx context.Context, tx *sql.Tx, in EnqueueCaptureI
 		return 0, CaptureInboxItem{}, err
 	}
 	m.MetaJSON = string(raw)
-	var rowID int64
-	if err := insertUnifiedMessage(ctx, tx, m, &rowID); err != nil {
+	rowID, err := insertUnifiedMessage(ctx, tx, m)
+	if err != nil {
 		return 0, CaptureInboxItem{}, insertError(err)
 	}
 	p, err := queryRow(ctx, tx, scanUnifiedInboxItem, `SELECT `+unifiedInboxCols+` FROM messages WHERE row_id=?`, rowID)
@@ -216,8 +216,7 @@ func (s *Store) reserveAndEnqueueUnifiedCapture(ctx context.Context, in EnqueueC
 			}
 			out.ClaimedInline = true
 		}
-		if in.SessionBinding != nil {
-			b := in.SessionBinding
+		if b := in.SessionBinding; b != nil {
 			if b.ProjectID != item.ProjectID {
 				return ErrConflict
 			}
@@ -228,7 +227,8 @@ func (s *Store) reserveAndEnqueueUnifiedCapture(ctx context.Context, in EnqueueC
 		if in.Archive != nil {
 			out.ArchiveID = strconv.FormatInt(rowID, 10)
 		}
-		if err := tx.QueryRowContext(ctx, `SELECT delivery_purpose FROM messages WHERE row_id=?`, rowID).Scan(&out.DeliveryPurpose); err != nil {
+		out.DeliveryPurpose, err = queryScalar[string](ctx, tx, `SELECT delivery_purpose FROM messages WHERE row_id=?`, rowID)
+		if err != nil {
 			return err
 		}
 		out.InboxItem, out.HasInboxItem, out.NeedsInboxWake = p, p.ID != "", p.Status == "pending" && p.ID != ""
@@ -264,9 +264,7 @@ func upsertUnifiedBinding(ctx context.Context, tx *sql.Tx, key, project string, 
 	}
 	now := NowUTCMicro()
 	return execSQL(ctx, tx, `INSERT INTO ops_records(id,kind,ref_id,status,payload_json,created_at,updated_at)
-		VALUES('binding:'||?,'session_binding',?,'active',json_object('project_id',?,'session_id',?,'binding_updated_at',?),?,?)
-		ON CONFLICT(kind,scope_id,subject_id,ref_id) WHERE ref_id<>'' DO UPDATE SET
-		payload_json=excluded.payload_json,updated_at=excluded.updated_at`, key, key, project, SessionIDForBindingKey(key), updated, now, now)
+		VALUES('binding:'||?,'session_binding',?,'active',json_object('project_id',?,'session_id',?,'binding_updated_at',?),?,?)`+upsertOpPayload, key, key, project, SessionIDForBindingKey(key), updated, now, now)
 }
 
 func (s *Store) UpsertSessionBinding(ctx context.Context, key, project string, updated float64) error {

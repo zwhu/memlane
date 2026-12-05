@@ -36,13 +36,13 @@ func (s *Store) UpsertCommonConfig(ctx context.Context, p CommonConfig) error {
 			WHERE kind='common' AND status<>'unbound' AND dataset_id<>?`, now, now, p.DatasetID); err != nil {
 			return err
 		}
-		return affectedOne(tx.ExecContext(ctx, `INSERT INTO projects(dataset_id,id,kind,name,dataset_name,status,config_json,created_at,updated_at)
+		return execOne(ctx, tx, `INSERT INTO projects(dataset_id,id,kind,name,dataset_name,status,config_json,created_at,updated_at)
 			VALUES(?,?,'common',?,?,?,json_object('code_enabled',?,'desired_revision',?,'operation_id',?,
 				'applied',json(?),'extra',json(?)),?,?)
 			ON CONFLICT(dataset_id) DO UPDATE SET id=excluded.id,name=excluded.name,dataset_name=excluded.dataset_name,
 			status=excluded.status,config_json=json_patch(projects.config_json,excluded.config_json),updated_at=excluded.updated_at,deleted_at=''
 			WHERE projects.kind='common'`, p.DatasetID, p.ID, p.Name, p.DatasetName, unifiedProjectStatus(p.Status),
-			p.CodeEnabled, p.DesiredRevision, p.OperationID, defaultText(p.AppliedJSON, "{}"), defaultText(p.ExtraJSON, "{}"), now, now))
+			p.CodeEnabled, p.DesiredRevision, p.OperationID, defaultText(p.AppliedJSON, "{}"), defaultText(p.ExtraJSON, "{}"), now, now)
 	})
 }
 
@@ -183,7 +183,7 @@ func ListStoredAgents(ctx context.Context, path string) ([]Agent, error) {
 		return nil, err
 	}
 	defer db.Close()
-	if err := unifiedVersion(ctx, db, false); err != nil {
+	if _, err := unifiedVersion(ctx, db, false); err != nil {
 		return nil, err
 	}
 	return listUnifiedAgents(ctx, db, true)
@@ -336,13 +336,4 @@ func (s *Store) ListACLOverrides(ctx context.Context, kind, id string) ([]ACLOve
 
 func (s *Store) ClearRemovedSessionOwners(ctx context.Context, dataset string) error {
 	return s.write(ctx, `DELETE FROM ops_records WHERE kind='removed_owner' AND scope_id=?`, dataset)
-}
-
-func (s *Store) GetSessionBinding(ctx context.Context, key string) (SessionBinding, error) {
-	var out SessionBinding
-	out.SessionKey = key
-	err := s.Reader().QueryRowContext(ctx, `SELECT json_extract(payload_json,'$.project_id'),
-		coalesce(json_extract(payload_json,'$.binding_updated_at'),0) FROM ops_records WHERE kind='session_binding' AND ref_id=?`, key).
-		Scan(&out.ProjectID, &out.UpdatedAt)
-	return out, rowError(err)
 }

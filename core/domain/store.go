@@ -3,6 +3,7 @@ package domain
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -42,13 +43,6 @@ func ParseUTCMicro(s string) (time.Time, bool) {
 	return t.UTC(), true
 }
 
-func boolToInt(b bool) int {
-	if b {
-		return 1
-	}
-	return 0
-}
-
 type scanner = privatesqlite.Scanner
 type sqlReader interface{ privatesqlite.Reader }
 type sqlExecer interface{ privatesqlite.Execer }
@@ -74,13 +68,18 @@ func insertError(err error) error {
 var execSQL = privatesqlite.Exec
 var queryEach = privatesqlite.QueryEach
 
-func requireAffected(result sql.Result, err error) error {
-	if err != nil {
-		return err
-	}
-	rows, err := result.RowsAffected()
+func execRequired(ctx context.Context, db sqlExecer, query string, args ...any) error {
+	rows, err := execAffected(ctx, db, query, args...)
 	if err == nil && rows == 0 {
 		return ErrNotFound
+	}
+	return err
+}
+
+func execOne(ctx context.Context, db sqlExecer, query string, args ...any) error {
+	rows, err := execAffected(ctx, db, query, args...)
+	if err == nil && rows != 1 {
+		return ErrConflict
 	}
 	return err
 }
@@ -140,7 +139,7 @@ func writeValue[T any](ctx context.Context, s *Store, fn func(*sql.Tx) (T, error
 
 func (s *Store) writeRequired(ctx context.Context, query string, args ...any) error {
 	return s.WriteTx(ctx, func(tx *sql.Tx) error {
-		return requireAffected(tx.ExecContext(ctx, query, args...))
+		return execRequired(ctx, tx, query, args...)
 	})
 }
 
@@ -165,11 +164,21 @@ func requireIDs(values ...string) error {
 	return nil
 }
 
-func pageLimit(limit int) int {
-	if limit <= 0 {
-		return 100
+func pageLimit(limit int) int { return positiveOr(limit, 100) }
+
+func positiveOr(value, fallback int) int {
+	if value > 0 {
+		return value
 	}
-	return limit
+	return fallback
+}
+
+const messageInDatasets = `EXISTS(SELECT 1 FROM json_each(?)
+	WHERE memlane_catalog_identity(value)=memlane_catalog_identity(messages.dataset_id))`
+
+func stringListJSON(values []string) string {
+	raw, _ := json.Marshal(values) // A slice of strings always encodes as JSON.
+	return string(raw)
 }
 
 const SchemaVersion = UnifiedSchemaVersion
@@ -178,15 +187,11 @@ func OpenStore(path string) (*Store, error) { return OpenUnifiedStore(path) }
 
 func (s *Store) DB() *sql.DB { return s.Writer() }
 
-func (s *Store) WithTx(ctx context.Context, fn func(*sql.Tx) error) error { return s.WriteTx(ctx, fn) }
-
 var transact = privatesqlite.Transact
 
 func OpenPrivateSQLite(path string) (*sql.DB, error) {
 	return privatesqlite.Open(path, false)
 }
-
-func sqliteAbsolutePath(path string) (string, error) { return privatesqlite.AbsolutePath(path) }
 
 func verifySQLiteFiles(path string, dir, main *unix.Stat_t) error {
 	return privatesqlite.VerifyFiles(path, dir, main)
@@ -217,8 +222,4 @@ func (c *WriteCoordinator) WriteTx(ctx context.Context, fn func(*sql.Tx) error) 
 		return fmt.Errorf("wait for unified write transaction: %w", err)
 	}
 	return transact(ctx, c.writer, nil, fn)
-}
-
-func openPrivateSQLite(path string, immediate bool, pragmas ...string) (*sql.DB, error) {
-	return privatesqlite.Open(path, immediate, pragmas...)
 }

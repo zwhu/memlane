@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
-	"encoding/json"
 )
 
 type CaptureArchiveScope struct {
@@ -102,15 +101,12 @@ func setUnifiedCleanupOutcome(ctx context.Context, tx *sql.Tx, a CaptureArchiveS
 }
 
 func (s *Store) ClaimDueCaptureArchiveCleanup(ctx context.Context, before, stamp string, excluded []string) (a CaptureArchiveScope, ready bool, err error) {
-	ids, err := json.Marshal(excluded)
-	if err != nil {
-		return a, false, err
-	}
+	ids := stringListJSON(excluded)
 	err = s.WriteTx(ctx, func(tx *sql.Tx) error {
 		if err := tx.QueryRowContext(ctx, `SELECT dataset_id,session_id,agent_id,user_id FROM messages WHERE archive_state='deleted'
 			AND `+unifiedArchiveCleanupState+`='pending' AND updated_at<=? AND `+unifiedInboxActiveProject+`
-			AND NOT EXISTS(SELECT 1 FROM json_each(?) WHERE memlane_catalog_identity(value)=memlane_catalog_identity(messages.dataset_id))
-			ORDER BY updated_at,row_id LIMIT 1`, before, string(ids)).Scan(&a.DatasetID, &a.SessionID, &a.AgentID, &a.UserID); err != nil {
+			AND NOT `+messageInDatasets+`
+			ORDER BY updated_at,row_id LIMIT 1`, before, ids).Scan(&a.DatasetID, &a.SessionID, &a.AgentID, &a.UserID); err != nil {
 			return rowError(err)
 		}
 		ambiguous, err := unifiedArchiveCleanupAmbiguous(ctx, tx, a)
@@ -130,9 +126,9 @@ func (s *Store) ClaimDueCaptureArchiveCleanup(ctx context.Context, before, stamp
 func (s *Store) QueueArchivedQA(ctx context.Context, project string, a CaptureArchiveScope, ids []string, limits CaptureLimits) (int, error) {
 	queued := 0
 	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
-		var active bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM projects WHERE id=? AND memlane_catalog_identity(dataset_id)=?
-			AND kind='project' AND status='active')`, project, CatalogIdentityKey(a.DatasetID)).Scan(&active); err != nil {
+		active, err := queryScalar[bool](ctx, tx, `SELECT EXISTS(SELECT 1 FROM projects WHERE id=? AND memlane_catalog_identity(dataset_id)=?
+			AND kind='project' AND status='active')`, project, CatalogIdentityKey(a.DatasetID))
+		if err != nil {
 			return err
 		}
 		if !active {
@@ -154,9 +150,9 @@ func (s *Store) QueueArchivedQA(ctx context.Context, project string, a CaptureAr
 				return err
 			}
 			stamp := NowUTCMicro()
-			if err := affectedOne(tx.ExecContext(ctx, `UPDATE messages SET task_id=coalesce(task_id,?),capture_phase='pending',
+			if err := execOne(ctx, tx, `UPDATE messages SET task_id=coalesce(task_id,?),capture_phase='pending',
 				extract_phase='awaiting_capture',delivery_purpose='qa',updated_at=?,
-				meta_json=json_set(meta_json,'$.manual_requested_at',?) WHERE row_id=?`, rand.Text(), stamp, stamp, id)); err != nil {
+				meta_json=json_set(meta_json,'$.manual_requested_at',?) WHERE row_id=?`, rand.Text(), stamp, stamp, id); err != nil {
 				return err
 			}
 			queued++
@@ -183,9 +179,8 @@ func (s *UnifiedStore) ArchivedSessionUpper(ctx context.Context, scope CaptureAr
 }
 
 func ArchivedSessionUpper(ctx context.Context, db sqlReader, scope CaptureArchiveScope) (upper int64, err error) {
-	err = db.QueryRowContext(ctx, `SELECT coalesce(max(row_id),0)`+unifiedArchiveRows,
-		scope.DatasetID, scope.SessionID, scope.AgentID, scope.UserID).Scan(&upper)
-	return
+	return queryScalar[int64](ctx, db, `SELECT coalesce(max(row_id),0)`+unifiedArchiveRows,
+		scope.DatasetID, scope.SessionID, scope.AgentID, scope.UserID)
 }
 
 func (s *UnifiedStore) ArchivedSessionCounts(ctx context.Context, scope CaptureArchiveScope, upper int64) (messages, tools int, err error) {

@@ -47,19 +47,16 @@ func ValidateGenerationProfile(p GenerationProfile) error {
 	if p.MaxConcurrentRequests != nil && (*p.MaxConcurrentRequests < 1 || *p.MaxConcurrentRequests > maxCapacity) {
 		return fmt.Errorf("invalid generation capacity: %w", ErrInvalidArgument)
 	}
-	if p.AgentModelMode != "" || p.ReasoningEffort != "" {
-		if p.AgentModelMode != "custom" || p.Mode != "agent_bridge" || p.BridgeKind == "antigravity" ||
-			(p.ReasoningEffort != "" && !generationIdentifier.MatchString(p.ReasoningEffort)) {
-			return fmt.Errorf("invalid extraction model selection: %w", ErrInvalidArgument)
-		}
+	if (p.AgentModelMode != "" || p.ReasoningEffort != "") &&
+		(p.AgentModelMode != "custom" || p.Mode != "agent_bridge" || p.BridgeKind == "antigravity" ||
+			(p.ReasoningEffort != "" && !generationIdentifier.MatchString(p.ReasoningEffort))) {
+		return fmt.Errorf("invalid extraction model selection: %w", ErrInvalidArgument)
 	}
 	switch p.Mode {
 	case "agent_bridge":
 		return validateBridgeProfile(p)
-	case "provider":
-		return validateProviderProfile(p)
-	case "local":
-		if p.Provider != "ollama" {
+	case "provider", "local":
+		if p.Mode == "local" && p.Provider != "ollama" {
 			return fmt.Errorf("unsupported local provider: %w", ErrInvalidArgument)
 		}
 		return validateProviderProfile(p)
