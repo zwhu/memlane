@@ -199,10 +199,6 @@ func (a *App) overviewActivityFetcher() func(context.Context) (appoverview.Activ
 	}
 }
 
-func firstUseKey(cfg Config, now time.Time) overviewFirstUseKey {
-	return appoverview.NewFirstUseKey(cfg.ClientStateFile, cfg.ConfigFile, now)
-}
-
 func (a *App) startOverviewFirstUseDaysLoad(now time.Time) {
 	a.overviewPageController().StartFirstUseDaysLoad(now)
 }
@@ -211,9 +207,7 @@ func (a *App) overviewFirstUseDays(now time.Time) (int, error, bool) {
 	return a.overviewPageController().FirstUseDays(now)
 }
 
-func (a *App) overviewScope() string  { return a.overviewPageController().Scope() }
-func (a *App) withdrawOverviewScope() { a.overviewPageController().WithdrawScope() }
-func (a *App) loadOverviewActivity()  { a.startOverviewActivity() }
+func (a *App) overviewScope() string { return a.overviewPageController().Scope() }
 func (a *App) startOverviewActivity() <-chan struct{} {
 	return a.overviewPageController().LoadActivity()
 }
@@ -224,9 +218,6 @@ func (a *App) selectOverviewDay(day string) { a.overviewPageController().SelectD
 func (a *App) overviewDisplayedRows(now time.Time) []Item {
 	return a.overviewPageController().DisplayedRows(now)
 }
-func (a *App) overviewKnowledgeRows(now time.Time) []Item {
-	return a.overviewPageController().KnowledgeRows(now)
-}
 func (a *App) overviewCachedBuckets(now time.Time) map[string]int {
 	return a.overviewPageController().CachedBuckets(now)
 }
@@ -235,17 +226,12 @@ func (a *App) overviewHome(c *ui.Context) { a.overviewPageController().RenderHom
 func (a *App) overviewHeatmap(c *ui.Context, now time.Time) {
 	a.overviewPageController().RenderHeatmap(c, now)
 }
-func (a *App) overviewKnowledge(c *ui.Context, now time.Time) {
-	a.overviewPageController().RenderKnowledge(c, now)
-}
 func (a *App) overviewActivities(c *ui.Context, now time.Time) {
 	a.overviewPageController().RenderActivities(c, now)
 }
-func (a *App) overviewFailureDialog(c *ui.Context) { a.overviewPageController().RenderFailureDialog(c) }
 func (a *App) openOverviewFailureDetail(ev overviewEvent, loc *time.Location) {
 	a.overviewPageController().OpenFailureDetail(ev, loc)
 }
-func (a *App) closeOverviewFailureDetail() { a.overviewPageController().CloseFailureDetail() }
 
 func (a *App) overviewActivityProject(event overviewEvent) (int, bool) {
 	project, ok := a.overviewPageController().ActivityProject(event)

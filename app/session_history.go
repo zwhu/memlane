@@ -298,13 +298,7 @@ func (a *App) readSessionBatch(s *pane, qa, trace int, appendRows bool) {
 		return
 	}
 	item := *s.Selected
-	if s.readCancel != nil {
-		s.readCancel()
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-	s.readCancel = cancel
-	s.readRequest++
-	request, epoch, authEpoch := s.readRequest, a.epoch, a.authEpoch
+	ctx, cancel, request, epoch, authEpoch := a.beginPaneRead(s, 45*time.Second)
 	s.Reading, s.Error = true, ""
 	control, hasControl := a.accessClient()
 	var historyCursor string

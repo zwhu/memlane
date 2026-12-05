@@ -1,7 +1,6 @@
 package app
 
 import (
-	"context"
 	"fmt"
 	"strings"
 	"time"
@@ -46,10 +45,7 @@ func (a *App) openSubagentSession(s *pane, parent, child Item) {
 		s.Reading, s.Error = false, ""
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-	s.readCancel = cancel
-	s.readRequest++
-	request, epoch, authEpoch := s.readRequest, a.epoch, a.authEpoch
+	ctx, cancel, request, epoch, authEpoch := a.beginPaneRead(s, 45*time.Second)
 	s.Reading, s.Error = true, ""
 	s.Selected = &child
 	revision := a.readingRevisions[child.Key()]

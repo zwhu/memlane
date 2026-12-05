@@ -706,33 +706,18 @@ func onboardingPrimary(tok *kitui.Tokens, c *ui.Context, label string, disabled 
 	return kitui.PrimaryButton(c, tok, caption, run).Label(label).Height(32).Padding(0, 16).Disabled(disabled)
 }
 
-func environmentDotState(status bootstrap.Status) string {
+func environmentStatusMeta(tok *kitui.Tokens, status bootstrap.Status) (dot string, color ui.Color) {
 	switch status {
 	case bootstrap.Available, bootstrap.Ready:
-		return "ok"
+		return "ok", tok.OK
 	case bootstrap.Installing:
-		return "run"
+		return "run", tok.Accent
 	case bootstrap.Failed:
-		return "fail"
+		return "fail", tok.Danger
 	case bootstrap.Missing, bootstrap.Incompatible, "unconfirmed":
-		return "warn"
+		return "warn", tok.Warning
 	default:
-		return ""
-	}
-}
-
-func environmentStatusColor(tok *kitui.Tokens, status bootstrap.Status) ui.Color {
-	switch status {
-	case bootstrap.Available, bootstrap.Ready:
-		return tok.OK
-	case bootstrap.Installing:
-		return tok.Accent
-	case bootstrap.Failed:
-		return tok.Danger
-	case bootstrap.Missing, bootstrap.Incompatible, "unconfirmed":
-		return tok.Warning
-	default:
-		return tok.Text3
+		return "", tok.Text3
 	}
 }
 
@@ -1207,12 +1192,13 @@ func (a *Controller) initialEnvironmentDetails(c *ui.Context) {
 							desc = reason
 						}
 					}
+					dot, color := environmentStatusMeta(tok, status)
 					kitui.Row(c, tok, kitui.RowOptions{
 						Key: "details-" + row.Requirement.ID, Title: dependencyDisplayName(row.Requirement) + " · " + dependencyDisplayVersion(row),
 						Desc: desc, DescMono: true,
-						Leading:    func() { kitui.StatusDot(c, tok, environmentDotState(status)) },
+						Leading:    func() { kitui.StatusDot(c, tok, dot) },
 						Value:      environmentLabel(status),
-						ValueColor: environmentStatusColor(tok, status),
+						ValueColor: color,
 					})
 				}
 			})

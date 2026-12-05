@@ -262,33 +262,10 @@ func itemPresentation(i Item) Presentation {
 }
 
 func readingUnavailable(err error) bool {
-	if err == nil {
-		return false
-	}
-	if status, ok := httpStatusCode(err); ok && (status == 401 || status == 403 || status == 404 || status == 413) {
-		return true
-	}
-	return errors.Is(err, reading.ErrInvalidBody) || readingAuthDenied(err) || settings.IsControlErrorCode(err, 503, "reading_contract_mismatch")
+	return errors.Is(err, reading.ErrInvalidBody) || settings.ReadingUnavailable(err)
 }
 
-func readingAuthDenied(err error) bool {
-	if err == nil {
-		return false
-	}
-	if settings.IsControlAuthDenied(err) {
-		return true
-	}
-	if status, ok := httpStatusCode(err); ok && (status == 401 || status == 403) {
-		return true
-	}
-	s := err.Error()
-	for _, reason := range []string{"identity changed", "dataset changed", "credential unavailable"} {
-		if strings.Contains(s, reason) {
-			return true
-		}
-	}
-	return false
-}
+func readingAuthDenied(err error) bool { return settings.ReadingAuthDenied(err) }
 
 // memoryKindLabel changes system labels only; stored content and route keys stay intact.
 func memoryKindLabel(kind string) string {

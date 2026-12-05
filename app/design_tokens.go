@@ -213,7 +213,6 @@ func v4EmptyState(c *ui.Context, key, message, hint string) {
 	kitui.EmptyState(c, &tok.Tokens, key, message, hint)
 }
 func v4IconSVG(paths string) *ui.SVG       { return kitui.IconSVG(paths) }
-func monoIcon(paths string) *ui.SVG        { return kitui.MonoIcon(paths) }
 func homeSVG(paths string) *ui.SVG         { return kitui.HomeSVG(paths) }
 func stripInlineBackticks(s string) string { return kitui.StripInlineBackticks(s) }
 func v4BuildMenu(m *ui.Menu, items []v4MenuItem) {

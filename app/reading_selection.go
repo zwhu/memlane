@@ -40,13 +40,7 @@ func (a *App) selectReadingItem(s *pane, i Item, human bool) {
 	}
 	s.SourcePage, s.SessionTools, s.SessionSubagents, s.SessionLoadMaxY = nil, false, false, 0
 	s.SubagentParent, s.SubagentParentPage = nil, nil
-	if s.readCancel != nil {
-		s.readCancel()
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-	s.readCancel = cancel
-	s.readRequest++
-	request, epoch, authEpoch := s.readRequest, a.epoch, a.authEpoch
+	ctx, cancel, request, epoch, authEpoch := a.beginPaneRead(s, 45*time.Second)
 	generation := a.readingGeneration(s)
 	s.Reading = true
 	s.History = nil
@@ -190,13 +184,7 @@ func (a *App) source(s *pane) {
 		return
 	}
 	original := *s.Selected
-	if s.readCancel != nil {
-		s.readCancel()
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-	s.readCancel = cancel
-	s.readRequest++
-	request, epoch, authEpoch := s.readRequest, a.epoch, a.authEpoch
+	ctx, cancel, request, epoch, authEpoch := a.beginPaneRead(s, 45*time.Second)
 	s.Reading = true
 	s.ReadingSource = true
 	client := a.Client

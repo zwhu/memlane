@@ -273,7 +273,7 @@ func (a *Controller) RefreshProjectDirectory() {
 			a.access.Loading = false
 			if err != nil {
 				a.access.DirectoryError = err.Error()
-				if IsControlAuthDenied(err) || readingUnavailable(err) {
+				if IsControlAuthDenied(err) || ReadingUnavailable(err) {
 					a.invalidateReading("")
 				}
 				return
@@ -428,7 +428,7 @@ func (a *Controller) saveAccessOverride(projectID, agentID, field string, value 
 			a.access.Busy = false
 			if err != nil {
 				a.access.Message = "未能确认修改，请核对后再操作：" + err.Error()
-				if status, ok := httpStatusCode(err); clearOnClientErr && ok {
+				if status, ok := HTTPStatusCode(err); clearOnClientErr && ok {
 					switch status {
 					case 409:
 						delete(a.access.CheckboxPending, key)

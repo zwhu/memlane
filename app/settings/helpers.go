@@ -79,3 +79,34 @@ func renderPreviewBlockers(c *ui.Context, tok *kitui.Tokens, details []controlpl
 		}
 	}
 }
+
+func statusDotRow(c *ui.Context, tok *kitui.Tokens, key, title, desc, dot string, control func()) ui.Element {
+	return kitui.Row(c, tok, kitui.RowOptions{
+		Key: key, Title: title, Desc: desc,
+		Leading: func() { kitui.StatusDot(c, tok, dot) },
+		Control: control,
+	})
+}
+
+func runGenerationOpReview[R any](a *Controller, op string, fetchDir bool, onDone func(s *IntegrationState, recorded bool, result R, dir GenerationDirectory, err error)) {
+	client, ok := a.accessClient()
+	s := &a.integrations
+	if !ok || s.Busy || op == "" || !a.canDispatch() {
+		return
+	}
+	s.Busy = true
+	go func() {
+		var receipt struct {
+			Recorded bool `json:"recorded"`
+			Result   R    `json:"result"`
+		}
+		dir, err := client.getGenerationOperation(op, &receipt, false)
+		if err == nil && fetchDir && receipt.Recorded {
+			dir, err = client.getGenerationDirectory(20 * time.Second)
+		}
+		a.dispatch(func() {
+			s.Busy = false
+			onDone(s, receipt.Recorded, receipt.Result, dir, err)
+		})
+	}()
+}

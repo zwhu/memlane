@@ -48,13 +48,7 @@ func (a *App) loadForgottenMemories(s *pane, silent bool) {
 		s.Loading, s.Loaded, s.ForgottenUnsupported, s.Items, s.Selected, s.Error = false, true, true, nil, nil, ""
 		return
 	}
-	if s.cancel != nil {
-		s.cancel()
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	s.cancel = cancel
-	s.request++
-	request, epoch, authEpoch := s.request, a.epoch, a.authEpoch
+	ctx, cancel, request, epoch, authEpoch := a.beginPaneLoad(s, 30*time.Second)
 	if !silent || !s.Loaded {
 		s.Loading = true
 	}

@@ -599,41 +599,23 @@ func (a *Controller) saveGenerationCandidate(agentApply bool) {
 }
 
 func (a *Controller) reviewGenerationSave() {
-	client, ok := a.accessClient()
-	s := &a.integrations
-	if !ok || s.Busy || s.SaveOperation == "" {
-		return
-	}
-	s.Busy = true
-	op := s.SaveOperation
-	go func() {
-		var receipt struct {
-			Recorded bool          `json:"recorded"`
-			Result   GenerationRef `json:"result"`
+	op := a.integrations.SaveOperation
+	runGenerationOpReview(a, op, true, func(s *IntegrationState, recorded bool, result GenerationRef, dir GenerationDirectory, err error) {
+		if err != nil || !recorded {
+			s.Error = "尚无可确认的原操作回执，不会重复提交"
+			return
 		}
-		dir, err := client.getGenerationOperation(op, &receipt, false)
-		if err == nil && receipt.Recorded {
-			dir, err = client.getGenerationDirectory(20 * time.Second)
+		row, found := dir.row(&result)
+		if !found {
+			s.Error = "原保存配置尚未找到"
+			return
 		}
-		a.dispatch(func() {
-			s.Busy = false
-			if err != nil || !receipt.Recorded {
-				s.Error = "尚无可确认的原操作回执，不会重复提交"
-				return
-			}
-			row, found := dir.row(&receipt.Result)
-			if !found {
-				s.Error = "原保存配置尚未找到"
-				return
-			}
-			s.Generation = dir
-			if !a.finishGenerationOperation(op) {
-				return
-			}
-			s.editProfile(receipt.Result.ID, row)
+		s.Generation = dir
+		if a.finishGenerationOperation(op) {
+			s.editProfile(result.ID, row)
 			s.Error, s.Message, s.MessageScope = "", "原保存结果已核对，当前使用未改变", "generation"
-		})
-	}()
+		}
+	})
 }
 
 func (a *Controller) generationAction(action string) {
@@ -714,36 +696,17 @@ func (a *Controller) generationAction(action string) {
 }
 
 func (a *Controller) reviewGenerationNext() {
-	client, ok := a.accessClient()
-	s := &a.integrations
-	if !ok || s.Busy || s.NextOperation == "" {
-		return
-	}
-	s.Busy = true
-	op := s.NextOperation
-	go func() {
-		var receipt struct {
-			Recorded bool `json:"recorded"`
-			Result   struct {
-				Next *GenerationRef `json:"next"`
-			} `json:"result"`
+	op := a.integrations.NextOperation
+	runGenerationOpReview(a, op, true, func(s *IntegrationState, recorded bool, result struct{ Next *GenerationRef `json:"next"` }, dir GenerationDirectory, err error) {
+		if err != nil || !recorded || result.Next == nil {
+			s.Error = "待应用设置尚无确认回执，不会重复提交"
+			return
 		}
-		dir, err := client.getGenerationOperation(op, &receipt, false)
-		if err == nil && receipt.Recorded {
-			dir, err = client.getGenerationDirectory(20 * time.Second)
+		s.Generation = dir
+		if a.finishGenerationOperation(op) {
+			s.NextOperation, s.Error, s.Message, s.MessageScope = "", "", "原待应用设置已核对", "generation"
 		}
-		a.dispatch(func() {
-			s.Busy = false
-			if err != nil || !receipt.Recorded || receipt.Result.Next == nil {
-				s.Error = "待应用设置尚无确认回执，不会重复提交"
-				return
-			}
-			s.Generation = dir
-			if a.finishGenerationOperation(op) {
-				s.NextOperation, s.Error, s.Message, s.MessageScope = "", "", "原待应用设置已核对", "generation"
-			}
-		})
-	}()
+	})
 }
 
 // --- Validation polling & cancellation ---
@@ -1004,30 +967,14 @@ func (a *Controller) applyGenerationDeletion(o generationUIOperation) {
 }
 
 func (a *Controller) reviewGenerationDelete(o generationUIOperation) {
-	s := &a.integrations
-	client, ok := a.accessClient()
-	if !ok || s.Busy || !a.canDispatch() {
-		return
-	}
-	s.Busy = true
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
-		var receipt struct {
-			Recorded bool                      `json:"recorded"`
-			Result   generationDeletionReceipt `json:"result"`
+	runGenerationOpReview(a, o.Operation, false, func(s *IntegrationState, recorded bool, result generationDeletionReceipt, _ GenerationDirectory, err error) {
+		if err != nil || !recorded || !result.Deleted || result.ID != o.Profile {
+			s.Error = "删除结果仍未确认，保留原操作；未重新发送。"
+			return
 		}
-		err := client.request(ctx, "GET", "/v1/generation/operations/"+url.PathEscape(o.Operation), nil, &receipt)
-		a.dispatch(func() {
-			s.Busy = false
-			if err != nil || !receipt.Recorded || !receipt.Result.Deleted || receipt.Result.ID != o.Profile {
-				s.Error = "删除结果仍未确认，保留原操作；未重新发送。"
-				return
-			}
-			a.applyGenerationDeletion(o)
-			s.Message, s.MessageScope = "模型配置已删除", "generation"
-		})
-	}()
+		a.applyGenerationDeletion(o)
+		s.Message, s.MessageScope = "模型配置已删除", "generation"
+	})
 }
 
 // --- Handoff state & polling ---

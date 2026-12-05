@@ -908,7 +908,7 @@ func (a *Controller) projectQueueSection(c *ui.Context, p AccessProject) {
 			} else if q.InboxProcessing > 0 {
 				pendingTitle = fmt.Sprintf("有 %d 条原始记录正在处理", q.InboxProcessing)
 			}
-			kitui.Row(c, tok, kitui.RowOptions{Key: "proj-inbox-pending-" + p.ID, Title: pendingTitle, Leading: func() { kitui.StatusDot(c, tok, "run") }})
+			statusDotRow(c, tok, "proj-inbox-pending-"+p.ID, pendingTitle, "", "run", nil)
 		}
 		if reminder := q.ExtractionReminder; reminder != nil && reminder.Count > 0 {
 			description := "后台没有留下可确认的提炼结果。"

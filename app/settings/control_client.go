@@ -362,7 +362,7 @@ func formatControlConflictMessage(code, phase string) string {
 	return msg + "（" + code + "）"
 }
 
-func httpStatusCode(err error) (int, bool) {
+func HTTPStatusCode(err error) (int, bool) {
 	if err == nil {
 		return 0, false
 	}
@@ -420,24 +420,24 @@ func isControlStatus(err error, status int) bool {
 
 func isControlNotFound(err error) bool { return isControlStatus(err, http.StatusNotFound) }
 
-func readingUnavailable(err error) bool {
+func ReadingUnavailable(err error) bool {
 	if err == nil {
 		return false
 	}
-	if status, ok := httpStatusCode(err); ok && (status == 401 || status == 403 || status == 404 || status == 413) {
+	if status, ok := HTTPStatusCode(err); ok && (status == 401 || status == 403 || status == 404 || status == 413) {
 		return true
 	}
-	return readingAuthDenied(err) || IsControlErrorCode(err, 503, "reading_contract_mismatch")
+	return ReadingAuthDenied(err) || IsControlErrorCode(err, 503, "reading_contract_mismatch")
 }
 
-func readingAuthDenied(err error) bool {
+func ReadingAuthDenied(err error) bool {
 	if err == nil {
 		return false
 	}
 	if IsControlAuthDenied(err) {
 		return true
 	}
-	if status, ok := httpStatusCode(err); ok && (status == 401 || status == 403) {
+	if status, ok := HTTPStatusCode(err); ok && (status == 401 || status == 403) {
 		return true
 	}
 	s := err.Error()
@@ -448,6 +448,8 @@ func readingAuthDenied(err error) bool {
 	}
 	return false
 }
+
+func readingAuthDenied(err error) bool { return ReadingAuthDenied(err) }
 
 var controlUserErrors = map[string]string{
 	"project_unconfirmed":       "项目尚未确认，无法读取内容",

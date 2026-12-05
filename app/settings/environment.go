@@ -431,7 +431,8 @@ func (a *Controller) environmentSetup(c *ui.Context, initial bool) {
 				return
 			}
 			for _, row := range s.Plan.Items {
-				status, dotState, desc := row.Observation.Status, environmentDotState(row.Observation.Status), dependencyDisplayVersion(row)
+				status, desc := row.Observation.Status, dependencyDisplayVersion(row)
+				dotState, _ := environmentStatusMeta(tok, status)
 				if row.Observation.Reason != "" && (s.Details || (status != bootstrap.Available && status != bootstrap.Ready)) {
 					desc += "\n" + bootstrap.RedactInstallerText(row.Observation.Reason)
 				}
