@@ -59,22 +59,18 @@ func (p *pendingPromptStore) clock() time.Time {
 }
 
 func (p *pendingPromptStore) pruneLocked(now time.Time) {
-	if len(p.entries) == 0 {
-		return
-	}
-	keptOrder := p.order[:0]
-	for _, key := range p.order {
+	p.order = slices.DeleteFunc(p.order, func(key sessionPromptKey) bool {
 		state, ok := p.entries[key]
-		if !ok {
-			continue
-		}
-		if now.Sub(state.updatedAt) > pendingPromptTTL || now.Sub(state.prompt.RecordedAt) > pendingPromptTTL {
+		expired := !ok || now.Sub(state.updatedAt) > pendingPromptTTL || now.Sub(state.prompt.RecordedAt) > pendingPromptTTL
+		if expired {
 			delete(p.entries, key)
-			continue
 		}
-		keptOrder = append(keptOrder, key)
-	}
-	p.order = keptOrder
+		return expired
+	})
+}
+
+func promptKey(agentID, sessionID string) sessionPromptKey {
+	return sessionPromptKey{agentID: strings.TrimSpace(agentID), sessionID: strings.TrimSpace(sessionID)}
 }
 
 func (p *pendingPromptStore) touchLocked(key sessionPromptKey) {
@@ -83,11 +79,10 @@ func (p *pendingPromptStore) touchLocked(key sessionPromptKey) {
 }
 
 func (p *pendingPromptStore) record(agentID, sessionID string, item pendingPrompt) {
-	agentID = strings.TrimSpace(agentID)
-	sessionID = strings.TrimSpace(sessionID)
+	key := promptKey(agentID, sessionID)
 	item.Prompt = strings.TrimSpace(item.Prompt)
 	item.DatasetIDs = dedupeTrimmedStrings(item.DatasetIDs)
-	if agentID == "" || sessionID == "" || item.Prompt == "" {
+	if key.agentID == "" || key.sessionID == "" || item.Prompt == "" {
 		return
 	}
 	if utf8.RuneCountInString(item.Prompt) > maxPendingPromptRunes {
@@ -104,22 +99,18 @@ func (p *pendingPromptStore) record(agentID, sessionID string, item pendingPromp
 	if p.entries == nil {
 		p.entries = make(map[sessionPromptKey]sessionPromptState)
 	}
-	key := sessionPromptKey{agentID: agentID, sessionID: sessionID}
-	if _, exists := p.entries[key]; !exists {
-		for len(p.order) >= maxPendingPromptSessions {
-			oldest := p.order[0]
-			p.order = p.order[1:]
-			delete(p.entries, oldest)
-		}
-	}
 	p.entries[key] = sessionPromptState{prompt: item, updatedAt: now}
 	p.touchLocked(key)
+	if len(p.order) > maxPendingPromptSessions {
+		delete(p.entries, p.order[0])
+		p.order[0] = sessionPromptKey{}
+		p.order = p.order[1:]
+	}
 }
 
 func (p *pendingPromptStore) last(agentID, sessionID string) (pendingPrompt, bool) {
-	agentID = strings.TrimSpace(agentID)
-	sessionID = strings.TrimSpace(sessionID)
-	if agentID == "" || sessionID == "" {
+	key := promptKey(agentID, sessionID)
+	if key.agentID == "" || key.sessionID == "" {
 		return pendingPrompt{}, false
 	}
 
@@ -127,7 +118,6 @@ func (p *pendingPromptStore) last(agentID, sessionID string) (pendingPrompt, boo
 	defer p.mu.Unlock()
 	now := p.clock()
 	p.pruneLocked(now)
-	key := sessionPromptKey{agentID: agentID, sessionID: sessionID}
 	state, ok := p.entries[key]
 	if !ok {
 		return pendingPrompt{}, false
@@ -139,7 +129,7 @@ func (p *pendingPromptStore) last(agentID, sessionID string) (pendingPrompt, boo
 }
 
 func (p *pendingPromptStore) clear(agentID, sessionID string) {
-	key := sessionPromptKey{agentID: strings.TrimSpace(agentID), sessionID: strings.TrimSpace(sessionID)}
+	key := promptKey(agentID, sessionID)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	delete(p.entries, key)
@@ -301,43 +291,37 @@ func validRecallPurpose(purpose string) bool {
 	}
 }
 
-func (s *Server) recallScopes(ctx context.Context, req recallRequest, agent domain.Agent) ([]recall.AuthorizedScope, bool, string, string, error) {
-	explicit := req.ProjectID != "" || req.Workspace != "" || req.SessionID != ""
-	var projects []domain.Project
-	var resolvedProjectID string
-	if explicit {
+func (s *Server) recallScopes(ctx context.Context, req recallRequest, agent domain.Agent) (recall.ResolveOutput, string, error) {
+	in := recall.ResolveInput{
+		Store: s.store, Agent: agent, DatasetIDs: req.DatasetIDs,
+		Explicit: req.hookScope != (hookScope{}),
+	}
+	var projectID string
+	if in.Explicit {
 		p, err := s.hookProject(ctx, req.hookScope, agent.ID)
 		if err != nil {
-			return nil, false, "", "", err
+			return recall.ResolveOutput{}, "", err
 		}
-		projects = []domain.Project{p}
-		resolvedProjectID = p.ID
+		in.Projects, projectID = []domain.Project{p}, p.ID
 	}
-	resolved, err := recall.ResolveScopes(ctx, recall.ResolveInput{
-		Store:      s.store,
-		Agent:      agent,
-		UserID:     "",
-		Projects:   projects,
-		Explicit:   explicit,
-		DatasetIDs: req.DatasetIDs,
-	})
-	return resolved.Scopes, resolved.CommonIncluded, resolved.CommonDatasetID, resolvedProjectID, err
+	resolved, err := recall.ResolveScopes(ctx, in)
+	return resolved, projectID, err
 }
 
 func projectScopeDatasets(scopes []engine.Scope, commonDatasetID string) []string {
 	datasets := make([]string, 0, len(scopes))
+	common := false
 	for _, scope := range scopes {
-		if scope.DatasetID != "" && scope.DatasetID != commonDatasetID {
+		switch scope.DatasetID {
+		case "":
+		case commonDatasetID:
+			common = true
+		default:
 			datasets = append(datasets, scope.DatasetID)
 		}
 	}
-	if len(datasets) > 0 {
-		return dedupeTrimmedStrings(datasets)
-	}
-	for _, scope := range scopes {
-		if scope.DatasetID != "" {
-			datasets = append(datasets, scope.DatasetID)
-		}
+	if len(datasets) == 0 && common {
+		return dedupeTrimmedStrings([]string{commonDatasetID})
 	}
 	return dedupeTrimmedStrings(datasets)
 }
@@ -350,12 +334,7 @@ func promptMatchesScopes(promptDatasets []string, scopes []engine.Scope, commonD
 	for _, ds := range projectScopeDatasets(scopes, commonDatasetID) {
 		allowed[ds] = true
 	}
-	for _, ds := range promptDatasets {
-		if allowed[ds] {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(promptDatasets, func(ds string) bool { return allowed[ds] })
 }
 
 type sessionOwnership uint8
@@ -394,13 +373,13 @@ func (s *Server) verifyAuthorizedSession(ctx context.Context, agent domain.Agent
 		log.Printf("gateway recall session ownership lookup: %s", sanitizeError(err))
 		return sessionOwnershipConflict, ""
 	}
-	catalogAuthorized := false
+	authorized := false
 	catalogUserID := ""
 	for _, owner := range owners {
 		if !allowed[domain.CatalogIdentityKey(owner.DatasetID)] {
 			return sessionOwnershipConflict, ""
 		}
-		catalogAuthorized = true
+		authorized = true
 		if catalogUserID == "" && strings.TrimSpace(owner.UserID) != "" &&
 			(owner.AgentID == agent.ID || owner.AgentID == "" && owner.UserID == agent.PrincipalID) {
 			catalogUserID = strings.TrimSpace(owner.UserID)
@@ -424,7 +403,6 @@ func (s *Server) verifyAuthorizedSession(ctx context.Context, agent domain.Agent
 		log.Printf("gateway recall session capture lookup: %s", sanitizeError(err))
 		return sessionOwnershipConflict, ""
 	}
-	captureAuthorized := false
 	hasRemovedProjectResidual := false
 	for _, rawDataset := range captureDatasets {
 		norm := domain.CatalogIdentityKey(rawDataset)
@@ -432,7 +410,7 @@ func (s *Server) verifyAuthorizedSession(ctx context.Context, agent domain.Agent
 			continue
 		}
 		if allowed[norm] {
-			captureAuthorized = true
+			authorized = true
 			continue
 		}
 		if activeProjectDatasets[norm] {
@@ -461,7 +439,6 @@ func (s *Server) verifyAuthorizedSession(ctx context.Context, agent domain.Agent
 		log.Printf("gateway recall session binding lookup: %s", sanitizeError(err))
 		return sessionOwnershipConflict, ""
 	}
-	bindingAuthorized := false
 	for _, b := range bindings {
 		if !sessionBindingMatchesSession(b.SessionKey, sid) {
 			continue
@@ -476,7 +453,7 @@ func (s *Server) verifyAuthorizedSession(ctx context.Context, agent domain.Agent
 		if !allowed[domain.CatalogIdentityKey(project.DatasetID)] {
 			return sessionOwnershipConflict, ""
 		}
-		bindingAuthorized = true
+		authorized = true
 	}
 
 	if hasRemovedProjectResidual {
@@ -485,11 +462,8 @@ func (s *Server) verifyAuthorizedSession(ctx context.Context, agent domain.Agent
 		// cache.db reads that could otherwise pull context from the removed dataset.
 		return sessionOwnershipUnknown, ""
 	}
-	if catalogAuthorized {
+	if authorized {
 		return sessionOwnershipAuthorized, catalogUserID
-	}
-	if captureAuthorized || bindingAuthorized {
-		return sessionOwnershipAuthorized, ""
 	}
 	return sessionOwnershipUnknown, ""
 }
@@ -539,33 +513,21 @@ func formatArchivedTurn(qa engine.SessionQA) string {
 }
 
 func formatOversizedLatestTurn(qa engine.SessionQA, maxChars int) string {
+	const userPrefix, agentPrefix = "User: ", "\nAgent: "
 	const suffix = "… [truncated]"
+	const overhead = len(userPrefix) + len(agentPrefix)
 	suffixRunes := utf8.RuneCountInString(suffix)
-	userPrefix := "User: "
-	agentPrefix := "\nAgent: "
-	overhead := utf8.RuneCountInString(userPrefix) + utf8.RuneCountInString(agentPrefix)
 	if maxChars <= overhead+suffixRunes {
 		return truncateRunes(userPrefix+qa.Question+agentPrefix+qa.Answer, maxChars)
 	}
-	qRunes := utf8.RuneCountInString(qa.Question)
-	qLimit := min(qRunes, 800)
-	maxQBudget := maxChars - overhead - suffixRunes
-	if qLimit > maxQBudget {
-		qLimit = maxQBudget
+	withSuffix := func(value string, limit int) string {
+		if utf8.RuneCountInString(value) <= limit {
+			return value
+		}
+		return truncateRunes(value, max(limit-suffixRunes, 0)) + suffix
 	}
-	qText := qa.Question
-	if qRunes > qLimit {
-		qKeep := max(qLimit-suffixRunes, 0)
-		qText = truncateRunes(qa.Question, qKeep) + suffix
-	}
-	used := overhead + utf8.RuneCountInString(qText)
-	remForAgent := maxChars - used
-	aText := qa.Answer
-	if utf8.RuneCountInString(aText) > remForAgent {
-		aKeep := max(remForAgent-suffixRunes, 0)
-		aText = truncateRunes(qa.Answer, aKeep) + suffix
-	}
-	return userPrefix + qText + agentPrefix + aText
+	question := withSuffix(qa.Question, min(800, maxChars-overhead-suffixRunes))
+	return userPrefix + question + agentPrefix + withSuffix(qa.Answer, maxChars-overhead-utf8.RuneCountInString(question))
 }
 
 func formatRecentArchiveWithBudget(history []archivedSessionQA, maxChars int) string {
@@ -590,14 +552,8 @@ func formatRecentArchiveWithBudget(history []archivedSessionQA, maxChars int) st
 		selected = append(selected, block)
 		used += sepRunes + blockRunes
 	}
-	var content strings.Builder
-	for i := len(selected) - 1; i >= 0; i-- {
-		if content.Len() > 0 {
-			content.WriteByte('\n')
-		}
-		content.WriteString(selected[i])
-	}
-	return strings.TrimSpace(content.String())
+	slices.Reverse(selected)
+	return strings.TrimSpace(strings.Join(selected, "\n"))
 }
 
 func (s *Server) resolveCompactQuery(ctx context.Context, agent domain.Agent, sessionID string, scopes []engine.Scope, commonDatasetID string, ownership sessionOwnership, sessionUserID string, archivedHistory []archivedSessionQA, archivePresent bool) string {
@@ -624,7 +580,7 @@ func (s *Server) resolveCompactQuery(ctx context.Context, agent domain.Agent, se
 	if reader == nil {
 		return ""
 	}
-	var datasetID string
+	datasetID := ""
 	if datasets := projectScopeDatasets(scopes, commonDatasetID); len(datasets) == 1 {
 		datasetID = datasets[0]
 	}
@@ -641,8 +597,8 @@ func (s *Server) resolveCompactQuery(ctx context.Context, agent domain.Agent, se
 		}
 		return ""
 	}
-	for i := len(history.QAs) - 1; i >= 0; i-- {
-		if q := strings.TrimSpace(history.QAs[i].Question); q != "" {
+	for _, qa := range slices.Backward(history.QAs) {
+		if q := strings.TrimSpace(qa.Question); q != "" {
 			return truncateRunes(q, 1000)
 		}
 	}
@@ -674,7 +630,6 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 		writeError(w, 400, "invalid_recall", "unsupported recall mode")
 		return
 	}
-	req.Mode = mode
 	query := strings.TrimSpace(req.Query)
 	expandedQueries, err := recall.ParseExpandedQueries(query, req.Queries)
 	if err != nil {
@@ -687,7 +642,7 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 	}
 	ctx := r.Context()
 	s.registryMu.Lock()
-	authScopes, include, commonDatasetID, resolvedProjectID, err := s.recallScopes(ctx, req, agent)
+	resolved, resolvedProjectID, err := s.recallScopes(ctx, req, agent)
 	var staleReadDenial *agentHookErrorRecord
 	if errors.Is(err, domain.ErrNotFound) {
 		s.observeUnassociatedWorkspace(ctx, req.hookScope, agent, "hook_recall")
@@ -711,13 +666,14 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 	if writeDomainError(w, err) {
 		return
 	}
+	authScopes, commonDatasetID := resolved.Scopes, resolved.CommonDatasetID
 	scopes := make([]engine.Scope, 0, len(authScopes))
 	for _, sc := range authScopes {
 		scopes = append(scopes, sc.Scope)
 	}
 	resp := map[string]any{
 		"ok": true, "event_id": "", "channel": req.Channel,
-		"scopes": scopes, "common_included": include, "mode": mode,
+		"scopes": scopes, "common_included": resolved.CommonIncluded, "mode": mode,
 	}
 	ownership, sessionUserID := s.verifyAuthorizedSession(ctx, agent, req.SessionID, scopes, commonDatasetID)
 	var archivedHistory []archivedSessionQA
@@ -756,8 +712,6 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 	kind := req.Kind
 	if isOrdinaryHook {
 		kind = "distilled"
-	} else if kind == "" && strings.EqualFold(req.Scope, "code") {
-		kind = "code"
 	}
 	nodeSets := dedupeTrimmedStrings(req.NodeSets)
 	sessionContextAllowed := req.IncludeSessionContext && isCompactionRecallPurpose(req.Purpose)
@@ -798,13 +752,13 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 		return
 	}
 	// Access and dataset bindings can change while the engine is searching.
-	currentScopes, _, _, _, err := s.recallScopes(ctx, req, agent)
+	current, _, err := s.recallScopes(ctx, req, agent)
 	if err != nil && !errors.Is(err, domain.ErrForbidden) && !errors.Is(err, domain.ErrNotFound) {
 		writeDomainError(w, err)
 		return
 	}
 	for _, scope := range authScopes {
-		if !slices.Contains(currentScopes, scope) {
+		if !slices.Contains(current.Scopes, scope) {
 			writeError(w, 403, "dataset_read_denied", "dataset read access required")
 			return
 		}
@@ -876,6 +830,45 @@ func authorizedHits(hits []engine.SearchHit, scopes []engine.Scope, limit int) [
 	return result
 }
 
+func (req *captureRequest) decodeContent(agentID string) (any, map[string]any, error) {
+	if req.Kind == "" {
+		req.Kind = engine.IngestKindCaptureQA
+	}
+	if req.Kind == engine.IngestKindDocument && strings.TrimSpace(req.SessionID) == "" {
+		req.SessionID = agentID
+	}
+	var content any
+	if strings.TrimSpace(req.SessionID) == "" || decodeJSONWithNumbers(req.Content, &content) != nil {
+		return nil, nil, domain.ErrInvalidArgument
+	}
+	fields, _ := content.(map[string]any)
+	switch req.Kind {
+	case engine.IngestKindDocument:
+		if body, ok := content.(string); ok && strings.TrimSpace(body) != "" {
+			return content, nil, nil
+		}
+	case engine.IngestKindCaptureQA, engine.IngestKindCaptureTrace:
+		if fields != nil && validArchiveContent(req.Kind, fields) {
+			return content, fields, nil
+		}
+	}
+	return nil, nil, domain.ErrInvalidArgument
+}
+
+func (s *Server) authorizeHookCapture(w http.ResponseWriter, r *http.Request, p domain.Project, agent domain.Agent, script string, manual bool) (domain.EffectiveACL, bool) {
+	acl, ok := s.requireHookMaintainAccess(w, r, p, agent, script)
+	if !ok || s.allowAutomaticCapture(acl, agent.ID, p.ID, script, manual) {
+		return acl, ok
+	}
+	if script == "session_end" {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "capture_paused", "message": "automatic capture is paused",
+			"capture_scope": acl.CaptureScope, "project_auto_capture": acl.ProjectAutoCapture, "auto_capture_version": acl.AutoCaptureVersion})
+	} else {
+		writeDomainError(w, domain.ErrForbidden)
+	}
+	return acl, false
+}
+
 func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Agent) {
 	var req captureRequest
 	if !decodeJSONObject(w, r, s.cfg.MaxBodyBytes, &req, decodeIngestJSON) {
@@ -899,41 +892,13 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Age
 		writeProjectACLError(w, domain.ErrProjectProtected)
 		return
 	}
-	acl, ok := s.requireHookMaintainAccess(w, r, p, agent, "ingest")
+	automatic := !manualCapture(r, req.Mode)
+	acl, ok := s.authorizeHookCapture(w, r, p, agent, "ingest", !automatic)
 	if !ok {
 		return
 	}
-	automatic := !manualCapture(r, req.Mode)
-	if !s.allowAutomaticCapture(acl, agent.ID, p.ID, "ingest", !automatic) {
-		writeDomainError(w, domain.ErrForbidden)
-		return
-	}
-	if req.Kind == "" {
-		req.Kind = engine.IngestKindCaptureQA
-	}
-	if req.Kind == engine.IngestKindDocument && strings.TrimSpace(req.SessionID) == "" {
-		req.SessionID = agent.ID
-	}
-	var content any
-	if strings.TrimSpace(req.SessionID) == "" || decodeJSONWithNumbers(req.Content, &content) != nil {
-		writeDomainError(w, domain.ErrInvalidArgument)
-		return
-	}
-	fields, _ := content.(map[string]any)
-	switch req.Kind {
-	case engine.IngestKindDocument:
-		body, ok := content.(string)
-		if !ok || strings.TrimSpace(body) == "" {
-			writeDomainError(w, domain.ErrInvalidArgument)
-			return
-		}
-	case engine.IngestKindCaptureQA, engine.IngestKindCaptureTrace:
-		if fields == nil || !validArchiveContent(req.Kind, fields) {
-			writeDomainError(w, domain.ErrInvalidArgument)
-			return
-		}
-	default:
-		writeDomainError(w, domain.ErrInvalidArgument)
+	content, fields, err := req.decodeContent(agent.ID)
+	if writeDomainError(w, err) {
 		return
 	}
 	if req.ExtractMode != "" && req.ExtractMode != captureExtractDefault &&
@@ -945,11 +910,11 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Age
 	credentials := req
 	credentials.Kind = engine.IngestKindCaptureQA
 	if req.Kind == engine.IngestKindCaptureTrace {
-		if automatic && hooks.IsSelfCaptureTool(traceTool(fields)) {
-			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accepted": false, "status": "skipped_self_tool"})
-			return
-		}
 		if automatic {
+			if hooks.IsSelfCaptureTool(traceTool(fields)) {
+				writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accepted": false, "status": "skipped_self_tool"})
+				return
+			}
 			defaults, err := store.GetRegistryDefaults(ctx)
 			if writeDomainError(w, err) {
 				return
@@ -1012,18 +977,15 @@ func (s *Server) enqueueCapture(ctx context.Context, req captureRequest, agent d
 	fields map[string]any, automatic, explicit bool) (task, key, purpose string, deduplicated bool, err error) {
 	req.SourceMeta.SessionID = req.SessionID
 	req.UserID = firstNonEmptyString(agent.PrincipalID, agent.ID)
-	req.IdempotencyKey = firstNonEmptyString(req.CaptureKey, req.IdempotencyKey, req.MessageID)
 	if req.SourceMeta.ExternalMetadata == nil {
 		req.SourceMeta.ExternalMetadata = map[string]any{}
 	}
 	req.SourceMeta.ExternalMetadata["agent_id"] = agent.ID
 	newTask := rand.Text()
-	key = tupleDigest(agent.ID, p.DatasetID, req.SessionID, string(req.Kind), firstNonEmptyString(req.IdempotencyKey, newTask))
+	key = tupleDigest(agent.ID, p.DatasetID, req.SessionID, string(req.Kind), firstNonEmptyString(req.CaptureKey, req.IdempotencyKey, req.MessageID, newTask))
 	req.IdempotencyKey = key
 	if req.Kind == engine.IngestKindCaptureTrace {
-		retained := retainTrace(fields)
-		var err error
-		req.Content, err = json.Marshal(retained)
+		req.Content, err = json.Marshal(retainTrace(fields))
 		if err != nil {
 			return "", "", "", false, err
 		}
@@ -1057,8 +1019,7 @@ func (s *Server) enqueueCapture(ctx context.Context, req captureRequest, agent d
 	auxiliary := ""
 	if req.Kind == engine.IngestKindCaptureQA && traceAdmissionHost(agent.Kind) == hooks.HostCodex &&
 		req.ParentSessionID == "" && req.SubagentRole == "" {
-		auxiliary = codexAuxiliaryRule(stringField(fields, "question"), stringField(fields, "answer"))
-		if auxiliary != "" {
+		if auxiliary = codexAuxiliaryRule(stringField(fields, "question"), stringField(fields, "answer")); auxiliary != "" {
 			known, err := s.store.KnownCaptureSource(ctx, p.DatasetID, req.SessionID)
 			if err != nil {
 				return "", "", "", false, err
@@ -1114,14 +1075,9 @@ func (s *Server) sessionEnd(w http.ResponseWriter, r *http.Request, agent domain
 		writeError(w, http.StatusForbidden, "project_access_denied", "managed project required")
 		return
 	}
-	acl, ok := s.requireHookMaintainAccess(w, r, p, agent, "session_end")
-	if !ok {
-		return
-	}
 	manual := manualCapture(r, req.Mode)
-	if !s.allowAutomaticCapture(acl, agent.ID, p.ID, "session_end", manual) {
-		writeJSON(w, http.StatusForbidden, map[string]any{"error": "capture_paused", "message": "automatic capture is paused",
-			"capture_scope": acl.CaptureScope, "project_auto_capture": acl.ProjectAutoCapture, "auto_capture_version": acl.AutoCaptureVersion})
+	acl, ok := s.authorizeHookCapture(w, r, p, agent, "session_end", manual)
+	if !ok {
 		return
 	}
 	userID := firstNonEmptyString(agent.PrincipalID, agent.ID)

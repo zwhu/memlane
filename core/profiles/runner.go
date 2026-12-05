@@ -258,73 +258,71 @@ func runProcess(ctx context.Context, cmd *exec.Cmd, idle, grace time.Duration, r
 		readers.Go(func() { _, outputs[i].err = io.Copy(&outputs[i], r) })
 	}
 	drained := make(chan struct{})
-	go func() { readers.Wait(); close(drained) }()
+	go func() {
+		readers.Wait()
+		close(drained)
+	}()
 	exited := make(chan error, 1)
 	go func() { exited <- cmd.Wait() }()
 	kill := func() { _ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
-	stopReading := func() {
+	defer func() {
 		for _, r := range reads {
 			r.Close()
 		}
 		<-drained
-	}
+	}()
 	if idle <= 0 {
 		idle = defaultIdleThreshold
 	}
 	ticker := time.NewTicker(idle)
 	defer ticker.Stop()
 	var reported int64
-	var waitErr error
-	publish := func(state string) {
+	publish := func(state string, code *int) {
 		now := time.Now()
 		ns := last.Load()
-		p := Progress{State: state, ElapsedSeconds: now.Sub(start).Seconds(), IdleSeconds: now.Sub(start).Seconds()}
+		elapsed := now.Sub(start).Seconds()
+		p := Progress{State: state, ExitCode: code, ElapsedSeconds: elapsed, IdleSeconds: elapsed}
 		if ns != 0 {
 			p.LastActivityAt = float64(ns) / float64(time.Second)
 			p.IdleSeconds = max(0, now.Sub(time.Unix(0, ns)).Seconds())
 		}
-		if state == "exited" {
-			p.ExitCode = exitCode(waitErr)
-		}
 		reported = ns
 		report(p)
 	}
-	publish("waiting")
+	publish("waiting", nil)
+	var waitErr error
 running:
 	for {
 		select {
 		case <-ctx.Done():
 			kill()
 			<-exited
-			stopReading()
 			return nil, nil, ctx.Err()
 		case <-activity:
 			if last.Load() != reported {
-				publish("activity")
+				publish("activity", nil)
 			}
 		case <-ticker.C:
 			ns := last.Load()
 			if ns == 0 || time.Since(time.Unix(0, ns)) >= idle {
-				publish("waiting")
+				publish("waiting", nil)
 			}
 		case waitErr = <-exited:
 			break running
 		}
 	}
 	if last.Load() != reported {
-		publish("activity")
+		publish("activity", nil)
 	}
-	publish("exited")
+	publish("exited", exitCode(waitErr))
 	timer := time.NewTimer(grace)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
 		kill()
-		stopReading()
 		return nil, nil, ctx.Err()
 	case <-timer.C:
 		kill()
-		stopReading()
 		return nil, nil, &AgentFailure{Reason: ErrOutputPipeOpen.Error(), ExitCode: exitCode(waitErr)}
 	case <-drained:
 	}

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/zwhu/memlane/core/domain/internal/privatesqlite"
+	"golang.org/x/sys/unix"
 	"modernc.org/sqlite"
 )
 
@@ -71,6 +72,7 @@ func insertError(err error) error {
 }
 
 var execSQL = privatesqlite.Exec
+var queryEach = privatesqlite.QueryEach
 
 func requireAffected(result sql.Result, err error) error {
 	if err != nil {
@@ -83,8 +85,68 @@ func requireAffected(result sql.Result, err error) error {
 	return err
 }
 
+func queryRow[T any](ctx context.Context, db sqlReader, scan func(scanner) (T, error), query string, args ...any) (T, error) {
+	return scan(db.QueryRowContext(ctx, query, args...))
+}
+
+func scanScalar[T any](row scanner) (value T, err error) {
+	err = row.Scan(&value)
+	return
+}
+
+func queryScalar[T any](ctx context.Context, db sqlReader, query string, args ...any) (T, error) {
+	return queryRow(ctx, db, scanScalar[T], query, args...)
+}
+
+// queryOptionalList preserves nil for readers whose empty result is exposed as null.
+func queryOptionalList[T any](ctx context.Context, db sqlReader, query string, scan func(scanner) (T, error), args ...any) ([]T, error) {
+	return privatesqlite.QueryList(ctx, db, scan, nil, query, args...)
+}
+
 func queryList[T any](ctx context.Context, db sqlReader, scan func(scanner) (T, error), query string, args ...any) ([]T, error) {
 	return privatesqlite.QueryList(ctx, db, scan, []T{}, query, args...)
+}
+
+func queryRequiredScalar[T any](ctx context.Context, db sqlReader, query string, args ...any) (T, error) {
+	value, err := queryScalar[T](ctx, db, query, args...)
+	return value, rowError(err)
+}
+
+func queryStrings(ctx context.Context, db sqlReader, query string, args ...any) ([]string, error) {
+	return queryOptionalList(ctx, db, query, scanScalar[string], args...)
+}
+
+func execAffected(ctx context.Context, db sqlExecer, query string, args ...any) (int64, error) {
+	result, err := db.ExecContext(ctx, query, args...)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+func (s *Store) write(ctx context.Context, query string, args ...any) error {
+	return s.WriteTx(ctx, func(tx *sql.Tx) error {
+		return execSQL(ctx, tx, query, args...)
+	})
+}
+
+func writeValue[T any](ctx context.Context, s *Store, fn func(*sql.Tx) (T, error)) (value T, err error) {
+	err = s.WriteTx(ctx, func(tx *sql.Tx) error {
+		value, err = fn(tx)
+		return err
+	})
+	return
+}
+
+func (s *Store) writeRequired(ctx context.Context, query string, args ...any) error {
+	return s.WriteTx(ctx, func(tx *sql.Tx) error {
+		return requireAffected(tx.ExecContext(ctx, query, args...))
+	})
+}
+
+func ensureAppConfig(ctx context.Context, tx *sql.Tx, id, ref, payload, stamp string) error {
+	return execSQL(ctx, tx, `INSERT INTO ops_records(id,kind,scope_id,ref_id,status,payload_json,created_at,updated_at)
+		VALUES(?,'app_config','global',?,'active',?,?,?) ON CONFLICT DO NOTHING`, id, ref, payload, stamp, stamp)
 }
 
 func defaultText(value, otherwise string) string {
@@ -119,3 +181,44 @@ func (s *Store) DB() *sql.DB { return s.Writer() }
 func (s *Store) WithTx(ctx context.Context, fn func(*sql.Tx) error) error { return s.WriteTx(ctx, fn) }
 
 var transact = privatesqlite.Transact
+
+func OpenPrivateSQLite(path string) (*sql.DB, error) {
+	return privatesqlite.Open(path, false)
+}
+
+func sqliteAbsolutePath(path string) (string, error) { return privatesqlite.AbsolutePath(path) }
+
+func verifySQLiteFiles(path string, dir, main *unix.Stat_t) error {
+	return privatesqlite.VerifyFiles(path, dir, main)
+}
+
+// WriteCoordinator borrows both pools. The owner closes them after all
+// consumers have stopped.
+type WriteCoordinator struct {
+	writer, reader *sql.DB
+	token          chan struct{}
+}
+
+func NewWriteCoordinator(writer, reader *sql.DB) *WriteCoordinator {
+	return &WriteCoordinator{writer: writer, reader: reader, token: make(chan struct{}, 1)}
+}
+
+func (c *WriteCoordinator) Writer() *sql.DB { return c.writer }
+func (c *WriteCoordinator) Reader() *sql.DB { return c.reader }
+
+func (c *WriteCoordinator) WriteTx(ctx context.Context, fn func(*sql.Tx) error) error {
+	select {
+	case c.token <- struct{}{}:
+		defer func() { <-c.token }()
+	case <-ctx.Done():
+		return fmt.Errorf("wait for unified write transaction: %w", ctx.Err())
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("wait for unified write transaction: %w", err)
+	}
+	return transact(ctx, c.writer, nil, fn)
+}
+
+func openPrivateSQLite(path string, immediate bool, pragmas ...string) (*sql.DB, error) {
+	return privatesqlite.Open(path, immediate, pragmas...)
+}

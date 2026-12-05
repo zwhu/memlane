@@ -45,8 +45,8 @@ func (s *Store) UpsertToolGraphJob(ctx context.Context, p ToolGraphJob) error {
 }
 
 func (s *Store) GetToolGraphJob(ctx context.Context, scope, operation string) (ToolGraphJob, error) {
-	return scanUnifiedToolGraphJob(s.Reader().QueryRowContext(ctx, `SELECT `+unifiedToolGraphColumns+
-		` FROM ops_records WHERE kind='tool_graph_job' AND subject_id=? AND ref_id=? ORDER BY updated_at DESC LIMIT 1`, scope, operation))
+	return queryRow(ctx, s.Reader(), scanUnifiedToolGraphJob, `SELECT `+unifiedToolGraphColumns+
+		` FROM ops_records WHERE kind='tool_graph_job' AND subject_id=? AND ref_id=? ORDER BY updated_at DESC LIMIT 1`, scope, operation)
 }
 
 func (s *Store) ListToolGraphJobs(ctx context.Context, scope string) ([]ToolGraphJob, error) {
@@ -58,8 +58,21 @@ const unresolvedUnifiedToolGraphBatches = `kind='tool_graph_job' AND subject_id=
 	AND coalesce(json_extract(payload_json,'$.legacy_status'),status) IN ('running','stopping')
 	AND json_type(payload_json,'$.payload.current_batch')='object'`
 
-func (s *Store) ToolGraphCleanupPending(ctx context.Context, dataset string) (pending bool, err error) {
-	err = s.Reader().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM ops_records WHERE scope_id=? AND `+
-		unresolvedUnifiedToolGraphBatches+`)`, dataset).Scan(&pending)
-	return
+func (s *Store) ToolGraphCleanupPending(ctx context.Context, dataset string) (bool, error) {
+	return queryScalar[bool](ctx, s.Reader(), `SELECT EXISTS(SELECT 1 FROM ops_records WHERE scope_id=? AND `+
+		unresolvedUnifiedToolGraphBatches+`)`, dataset)
+}
+
+type ToolGraphJob struct {
+	Scope       string
+	OperationID string
+	DatasetID   string
+	UserID      string
+	Status      string
+	Signature   string
+	ErrorCode   string
+	CreatedAt   string
+	StartedAt   string
+	EndedAt     string
+	PayloadJSON string
 }

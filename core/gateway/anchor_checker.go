@@ -30,6 +30,19 @@ type anchorChecker struct {
 	next map[string]time.Time
 }
 
+func (c *anchorChecker) claim(projectID string, now time.Time) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if now.Before(c.next[projectID]) {
+		return false
+	}
+	if c.next == nil {
+		c.next = make(map[string]time.Time)
+	}
+	c.next[projectID] = now.Add(anchorInterval)
+	return true
+}
+
 var anchorPathPattern = regexp.MustCompile(`^(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*\.[A-Za-z0-9_-]+$`)
 var anchorLineSuffix = regexp.MustCompile(`:[0-9]+(?:-[0-9]+)?$`)
 var anchorSHAPattern = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
@@ -106,10 +119,12 @@ func readAnchorTree(ctx context.Context, root string) (map[string]string, error)
 	for record := range strings.SplitSeq(string(raw), "\x00") {
 		info, name, ok := strings.Cut(record, "\t")
 		fields := strings.Fields(info)
-		if ok && len(fields) == 3 && fields[1] == "blob" && validAnchorPath(name) && anchorSHAPattern.MatchString(fields[2]) {
+		if !ok || len(fields) != 3 || !validAnchorPath(name) {
+			continue
+		}
+		blobs[name] = ""
+		if fields[1] == "blob" && anchorSHAPattern.MatchString(fields[2]) {
 			blobs[name] = fields[2]
-		} else if ok && len(fields) == 3 && validAnchorPath(name) {
-			blobs[name] = ""
 		}
 	}
 	return blobs, nil
@@ -125,17 +140,9 @@ func (s *Server) CheckProjectAnchors(ctx context.Context, projectID string) erro
 	if err != nil || project.Status != "active" || len(project.Aliases) == 0 {
 		return err
 	}
-	checker := &s.anchors
-	checker.mu.Lock()
-	if time.Now().Before(checker.next[projectID]) {
-		checker.mu.Unlock()
+	if !s.anchors.claim(projectID, time.Now()) {
 		return nil
 	}
-	if checker.next == nil {
-		checker.next = make(map[string]time.Time)
-	}
-	checker.next[projectID] = time.Now().Add(anchorInterval)
-	checker.mu.Unlock()
 
 	root, err := anchorProjectRoot(ctx, project.Aliases)
 	if err != nil || root == "" {

@@ -61,8 +61,8 @@ func mcpEndpoint(gatewayURL string) (string, error) {
 
 func runMCP(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	flags := commandFlags("mcp", stderr)
-	gatewayURL := flags.String("gateway-url", os.Getenv("MEMLANE_GATEWAY_URL"), "loopback gateway URL")
-	keyFile := flags.String("key-file", os.Getenv("MEMLANE_AGENT_KEY_FILE"), "private agent key file")
+	var cfg mcpBridgeConfig
+	gatewayFlags(flags, &cfg.GatewayURL, &cfg.KeyFile)
 	configPath := flags.String("config", "", "runtime configuration fallback")
 	host := flags.String("host", "", "host name when resolving binding or runtime config")
 	profile := flags.String("profile", "", "explicit host profile directory")
@@ -70,16 +70,11 @@ func runMCP(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 	if ok, code := parseFlags(flags, args, true); !ok {
 		return code
 	}
-	processing := os.Getenv("MEMLANE_PROCESSING_SESSION") == "1"
-	cfg := mcpBridgeConfig{
-		GatewayURL: strings.TrimSpace(*gatewayURL),
-		KeyFile:    strings.TrimSpace(*keyFile),
-		Host:       hooks.CanonicalHost(*host),
-		Timeout:    *timeout,
-		Processing: processing,
-	}
+	cfg.Processing = os.Getenv("MEMLANE_PROCESSING_SESSION") == "1"
+	cfg.Host, cfg.Timeout = hooks.CanonicalHost(*host), *timeout
+	cfg.GatewayURL, cfg.KeyFile = strings.TrimSpace(cfg.GatewayURL), strings.TrimSpace(cfg.KeyFile)
 	explicitConfig := strings.TrimSpace(*configPath)
-	if !processing && (cfg.GatewayURL == "" || cfg.KeyFile == "") {
+	if !cfg.Processing && (cfg.GatewayURL == "" || cfg.KeyFile == "") {
 		if explicitConfig == "" && cfg.Host != "" {
 			bindingPath, err := hooks.ResolveBindingFilePath("", os.Getenv)
 			if err != nil {
@@ -94,7 +89,7 @@ func runMCP(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 			}
 		}
 	}
-	if !processing && !cfg.Dynamic {
+	if !cfg.Processing && !cfg.Dynamic {
 		if err := hooks.ValidateGatewayURL(cfg.GatewayURL); err != nil {
 			return reportError(stderr, fmt.Errorf("invalid gateway URL: %w", err))
 		}
@@ -171,12 +166,8 @@ func serveMCPStdio(ctx context.Context, stdin io.Reader, stdout io.Writer, cfg m
 		trimmed := bytes.TrimSpace(line)
 		if tooLong {
 			writeLine(mcpErrorJSON(nil, -32600, "Request too large"))
-			if eof {
-				break
-			}
-			continue
 		}
-		if len(trimmed) == 0 {
+		if tooLong || len(trimmed) == 0 {
 			if eof {
 				break
 			}
@@ -293,7 +284,7 @@ func handleProcessingMCP(raw []byte) []byte {
 	if !utf8.Valid(raw) || !json.Valid(raw) {
 		return mcpErrorJSON(nil, -32700, "Parse error")
 	}
-	return mcpFrameReply(raw, handleProcessingSingle)
+	return mcpFrameReply(raw, handleProcessingRequest)
 }
 
 func validMCPID(raw json.RawMessage) bool {
@@ -312,19 +303,19 @@ type mcpRequest struct {
 	Params  json.RawMessage `json:"params"`
 }
 
-func parseMCPRequest(raw []byte) (req mcpRequest, ok bool) {
-	invalid := len(raw) == 0 || raw[0] != '{' || json.Unmarshal(raw, &req) != nil || req.JSONRPC != "2.0" || req.Method == "" || !validMCPID(req.ID)
-	return req, !invalid
-}
-
-func handleProcessingSingle(raw []byte) []byte {
-	req, ok := parseMCPRequest(raw)
-	if !ok {
+func mcpReply(raw []byte, respond func(mcpRequest) []byte) []byte {
+	var req mcpRequest
+	if len(raw) == 0 || raw[0] != '{' || json.Unmarshal(raw, &req) != nil ||
+		req.JSONRPC != "2.0" || req.Method == "" || !validMCPID(req.ID) {
 		return mcpErrorJSON(nil, -32600, "Invalid Request")
 	}
 	if req.ID == nil {
 		return nil
 	}
+	return respond(req)
+}
+
+func handleProcessingRequest(req mcpRequest) []byte {
 	switch req.Method {
 	case "initialize":
 		version := "2025-03-26"
@@ -356,25 +347,18 @@ func handleProcessingSingle(raw []byte) []byte {
 }
 
 func mcpErrorForFrame(raw []byte, code int, message string) []byte {
-	return mcpFrameReply(raw, func(item []byte) []byte {
-		req, ok := parseMCPRequest(item)
-		if !ok {
-			return mcpErrorJSON(nil, -32600, "Invalid Request")
-		}
-		if req.ID == nil {
-			return nil
-		}
+	return mcpFrameReply(raw, func(req mcpRequest) []byte {
 		return mcpErrorJSON(req.ID, code, message)
 	})
 }
 
-func mcpFrameReply(raw []byte, reply func([]byte) []byte) []byte {
+func mcpFrameReply(raw []byte, reply func(mcpRequest) []byte) []byte {
 	raw = bytes.TrimSpace(raw)
 	if len(raw) == 0 {
 		return nil
 	}
 	if raw[0] != '[' {
-		return reply(raw)
+		return mcpReply(raw, reply)
 	}
 	var batch []json.RawMessage
 	if json.Unmarshal(raw, &batch) != nil || len(batch) == 0 {
@@ -382,7 +366,7 @@ func mcpFrameReply(raw []byte, reply func([]byte) []byte) []byte {
 	}
 	replies := make([]json.RawMessage, 0, len(batch))
 	for _, item := range batch {
-		if response := reply(bytes.TrimSpace(item)); len(response) > 0 {
+		if response := mcpReply(bytes.TrimSpace(item), reply); len(response) > 0 {
 			replies = append(replies, response)
 		}
 	}

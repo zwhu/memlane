@@ -11,7 +11,7 @@ import (
 
 func TestForgottenCoveringPageAndRestore(t *testing.T) {
 	ctx := t.Context()
-	store, err := OpenUnifiedStore(filepath.Join(t.TempDir(), v30DomainName))
+	store, err := OpenUnifiedStore(filepath.Join(t.TempDir(), "memlane.sqlite3"))
 	must(t, err)
 	defer store.Close()
 	must(t, store.UpsertProject(ctx, Project{ID: "project", DatasetID: "ds", Name: "Project"}, 0))

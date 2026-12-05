@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/zwhu/memlane/core/domain"
-	"github.com/zwhu/memlane/core/domain/legacymigrate"
 	"github.com/zwhu/memlane/core/engine"
 	"github.com/zwhu/memlane/core/engine/native"
 	"github.com/zwhu/memlane/core/gateway"
@@ -192,13 +191,17 @@ func TestUnifiedGatewayEndToEndSingleDB(t *testing.T) {
 		}
 	}
 	legacyPath := filepath.Join(t.TempDir(), "memlane.sqlite3")
-	legacy, err := legacymigrate.OpenV29ForTest(legacyPath)
+	legacy, err := sql.Open("sqlite", legacyPath)
 	check(err)
-	check(legacy.Close())
+	_, err = legacy.ExecContext(ctx, "PRAGMA user_version=29")
+	check(errors.Join(err, legacy.Close()))
 	useUnified, err := domain.IsUnifiedDatabase(ctx, legacyPath)
 	check(err)
 	if useUnified {
 		t.Fatal("daemon probe selected unified mode for v29")
+	}
+	if err := refuseLegacyRuntimeStore(ctx, filepath.Dir(legacyPath)); !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("runtime accepted v29: %v", err)
 	}
 	root := t.TempDir()
 	dbPath := filepath.Join(root, "memlane.sqlite3")

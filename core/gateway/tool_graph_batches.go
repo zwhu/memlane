@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-
 	"log"
 	"slices"
 	"time"
@@ -14,6 +13,8 @@ import (
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/engine"
 )
+
+var errToolGraphInterrupted = errors.New("tool_graph_interrupted")
 
 type toolGraphBatchReceipt struct {
 	Intent       engine.ToolGraphBatchRequest `json:"intent"`
@@ -42,18 +43,13 @@ func checkedToolGraphBatch(ctx context.Context, runner engine.ToolGraphBatchEngi
 	return res, nil
 }
 
-func (s *Server) runBatchedToolGraph(ctx context.Context, job domain.ToolGraphJob, plan toolGraphPreviewPlan, digest string, runner engine.ToolGraphBatchEngine, beforeStart func(context.Context) error) error {
+func (s *Server) runBatchedToolGraph(ctx context.Context, job domain.ToolGraphJob, plan toolGraphPreviewPlan, digest string, runner engine.ToolGraphBatchEngine) error {
 	for _, reviewed := range plan.Scope {
 		start, offset := reviewed.Persisted, 0
 		for ctx.Err() == nil {
-			if beforeStart != nil {
-				if err := beforeStart(ctx); err != nil {
-					return err
-				}
-			}
 			req := engine.ToolGraphBatchRequest{
 				Scope: engine.Scope{DatasetID: job.DatasetID, UserID: job.UserID}, OperationID: job.OperationID, Token: uuid.NewString(),
-				Review: reviewed, ExcludedEntryIDs: plan.ExcludedEntryIDs, Start: start, Offset: offset, Action: "prepare",
+				Review: reviewed, Start: start, Offset: offset, Action: "prepare",
 			}
 			prepared, err := checkedToolGraphBatch(ctx, runner, req)
 			if err != nil {
@@ -73,15 +69,9 @@ func (s *Server) runBatchedToolGraph(ctx context.Context, job domain.ToolGraphJo
 			req.Action, req.Batch = "run", batch
 			req.Text, req.NodeSet = prepared.Text, prepared.NodeSet
 			req.ExpectedModelDigest, req.OutputLanguage = digest, s.cfg.OutputLanguage
-			if beforeStart != nil {
-				if err := beforeStart(ctx); err != nil {
-					return err
-				}
-			}
 			if err := s.updateToolGraphBatch(ctx, job.OperationID, req, nil); err != nil {
 				return err
 			}
-			req.BeforeStart = beforeStart
 			batchCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Minute)
 			receipt, err := checkedToolGraphBatch(batchCtx, runner, req)
 			stop()
@@ -116,15 +106,13 @@ func (s *Server) updateToolGraphBatch(ctx context.Context, operationID string, r
 	if job.Status != "running" && (job.Status != "stopping" || receipt == nil) {
 		return context.Canceled
 	}
-	var payload toolGraphJobPayload
-	if err := json.Unmarshal([]byte(job.PayloadJSON), &payload); err != nil {
+	payload, err := decodeToolGraphJob(job)
+	if err != nil {
 		return err
 	}
 	if receipt == nil {
 		payload.CurrentBatch = &req
-		return s.persistToolGraphPayload(ctx, job, payload)
-	}
-	if err := payload.recordBatchReceipt(&req, *receipt); err != nil {
+	} else if err := payload.recordBatchReceipt(&req, *receipt); err != nil {
 		return err
 	}
 	return s.persistToolGraphPayload(ctx, job, payload)
@@ -160,8 +148,8 @@ func (s *Server) finishToolGraphBatch(ctx context.Context, operationID string, r
 	if err != nil {
 		return err
 	}
-	var payload toolGraphJobPayload
-	if err := json.Unmarshal([]byte(job.PayloadJSON), &payload); err != nil {
+	payload, err := decodeToolGraphJob(job)
+	if err != nil {
 		return err
 	}
 	revoked := errors.Is(runErr, domain.ErrToolGraphScopeRevoked)
@@ -192,8 +180,8 @@ func (s *Server) cleanupToolGraphBatch(ctx context.Context, operationID string, 
 	if err != nil || job.Status != "stopping" {
 		return err
 	}
-	var payload toolGraphJobPayload
-	if err := json.Unmarshal([]byte(job.PayloadJSON), &payload); err != nil {
+	payload, err := decodeToolGraphJob(job)
+	if err != nil {
 		return err
 	}
 	req := payload.CurrentBatch
@@ -221,8 +209,8 @@ func (s *Server) cleanupToolGraphBatch(ctx context.Context, operationID string, 
 	if err != nil || job.Status != "stopping" {
 		return err
 	}
-	payload = toolGraphJobPayload{}
-	if err := json.Unmarshal([]byte(job.PayloadJSON), &payload); err != nil {
+	payload, err = decodeToolGraphJob(job)
+	if err != nil {
 		return err
 	}
 	if err := payload.recordBatchReceipt(req, receipt); err != nil {
@@ -242,6 +230,13 @@ func (s *Server) cleanupToolGraphBatch(ctx context.Context, operationID string, 
 		s.inbox.Notify()
 	}
 	return nil
+}
+
+func (s *Server) settleAndCleanupToolGraphBatch(ctx context.Context, operationID string, runner engine.ToolGraphBatchEngine, runErr error) error {
+	if err := s.finishToolGraphBatch(ctx, operationID, runErr); err != nil || runErr == nil {
+		return err
+	}
+	return s.cleanupToolGraphBatch(ctx, operationID, runner)
 }
 
 func (s *Server) recoverToolGraphBatches(ctx context.Context) {
@@ -267,11 +262,10 @@ func (s *Server) retryToolGraphCleanup(ctx context.Context, runner engine.ToolGr
 		return
 	}
 	for _, job := range jobs {
-		if job.Status != "queued" && job.Status != "stopping" && job.Status != "running" {
+		if !activeGraphJob(job.Status) {
 			continue
 		}
-		var payload toolGraphJobPayload
-		if json.Unmarshal([]byte(job.PayloadJSON), &payload) != nil || !payload.Batched {
+		if payload, err := decodeToolGraphJob(job); err != nil || !payload.Batched {
 			continue
 		}
 		s.toolGraph.mu.Lock()
@@ -279,20 +273,10 @@ func (s *Server) retryToolGraphCleanup(ctx context.Context, runner engine.ToolGr
 			s.toolGraph.mu.Unlock()
 			continue
 		}
-		cleanupCtx, cancel := context.WithTimeout(ctx, time.Minute)
-		if s.toolGraph.cancels == nil {
-			s.toolGraph.cancels = map[string]context.CancelFunc{}
-		}
-		s.toolGraph.cancels[job.OperationID] = cancel
+		cleanupCtx, cancel := s.toolGraph.trackJob(ctx, job.OperationID, time.Minute)
 		s.toolGraph.mu.Unlock()
-		err := s.finishToolGraphBatch(cleanupCtx, job.OperationID, errors.New("tool_graph_interrupted"))
-		if err == nil {
-			err = s.cleanupToolGraphBatch(cleanupCtx, job.OperationID, runner)
-		}
-		cancel()
-		s.toolGraph.mu.Lock()
-		delete(s.toolGraph.cancels, job.OperationID)
-		s.toolGraph.mu.Unlock()
+		err := s.settleAndCleanupToolGraphBatch(cleanupCtx, job.OperationID, runner, errToolGraphInterrupted)
+		s.toolGraph.untrackJob(job.OperationID, cancel)
 		if err != nil && ctx.Err() == nil {
 			log.Printf("gateway tool graph cleanup: operation=%s err=%s", job.OperationID, sanitizeError(err))
 		}

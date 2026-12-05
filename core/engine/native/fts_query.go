@@ -17,27 +17,16 @@ type CompiledFTSQuery struct {
 
 func ftsLiteral(term string) string { return `"` + strings.ReplaceAll(term, `"`, `""`) + `"` }
 
-var ftsStopwords = map[string]bool{
-	// Chinese high-frequency stopwords.
-	"我们": true, "你们": true, "这个": true, "那个": true, "的是": true,
-	"可以": true, "一个": true, "什么": true, "如何": true, "进行": true,
-	"以及": true, "时候": true, "今天": true, "明天": true, "中午": true,
-	"晚上": true, "怎么": true, "为什么": true, "请问": true, "帮我": true,
-	"一下": true, "有没有": true, "是不是": true, "需要": true, "应该": true,
-	"已经": true, "还是": true, "或者": true, "因为": true, "所以": true,
-	"但是": true, "如果": true, "问题": true, "方法": true, "东西": true,
-	"吃什么": true, "好吗": true, "你好": true, "谢谢": true,
-	// English high-frequency stopwords.
-	"the": true, "is": true, "are": true, "was": true, "were": true,
-	"what": true, "how": true, "why": true, "when": true, "where": true,
-	"who": true, "can": true, "could": true, "should": true, "would": true,
-	"please": true, "help": true, "me": true, "with": true, "this": true,
-	"that": true, "for": true, "from": true, "have": true, "has": true,
-	"had": true, "about": true, "just": true, "need": true, "want": true,
-	"check": true, "works": true, "work": true, "you": true, "your": true,
-	"and": true, "but": true, "not": true, "all": true, "any": true,
-	"some": true, "there": true, "here": true,
-}
+var ftsStopwords = wordSet(`我们 你们 这个 那个 的是 可以 一个 什么 如何 进行
+以及 时候 今天 明天 中午 晚上 怎么 为什么 请问 帮我
+一下 有没有 是不是 需要 应该 已经 还是 或者 因为 所以
+但是 如果 问题 方法 东西 吃什么 好吗 你好 谢谢
+
+the is are was were what how why when where
+who can could should would please help me with this
+that for from have has had about just need want
+check works work you your and but not all any
+some there here`)
 
 func CompileFTSQuery(rawQuery string) CompiledFTSQuery {
 	exact, words := tokenize(rawQuery)
@@ -68,24 +57,26 @@ func CompileFTSQuery(rawQuery string) CompiledFTSQuery {
 	}
 	exact = uniqueStrings(exact)
 	exact = exact[:min(64, len(exact))]
-	clauses := make([]string, 0, len(terms)+len(exact))
-	chunkClauses := make([]string, 0, len(terms)+len(exact))
-	for _, term := range exact {
-		lit := ftsLiteral(term)
-		clauses = append(clauses, "exact_tokens:"+lit)
-		chunkClauses = append(chunkClauses, "{exact_tokens phrase_exact_tokens}:"+lit)
-	}
-	clauses = appendFTSTerms(clauses, terms)
-	chunkClauses = appendChunkFTSTerms(chunkClauses, terms)
 	return CompiledFTSQuery{
-		Match:              strings.Join(clauses, " OR "),
-		ChunkMatch:         strings.Join(chunkClauses, " OR "),
+		Match:              ftsMatch("exact_tokens", "fts_tokens", exact, terms),
+		ChunkMatch:         ftsMatch("{exact_tokens phrase_exact_tokens}", "{fts_tokens phrase_fts_tokens}", exact, terms),
 		Terms:              terms,
 		ExactTerms:         exact,
-		FallbackMatch:      strings.Join(appendFTSTerms(nil, fallbackTerms), " OR "),
-		ChunkFallbackMatch: strings.Join(appendChunkFTSTerms(nil, fallbackTerms), " OR "),
+		FallbackMatch:      ftsMatch("", "fts_tokens", nil, fallbackTerms),
+		ChunkFallbackMatch: ftsMatch("", "{fts_tokens phrase_fts_tokens}", nil, fallbackTerms),
 		FallbackTerms:      fallbackTerms,
 	}
+}
+
+func ftsMatch(exactColumn, wordColumn string, exact, words []string) string {
+	clauses := make([]string, 0, len(exact)+len(words))
+	for _, term := range exact {
+		clauses = append(clauses, exactColumn+":"+ftsLiteral(term))
+	}
+	for _, term := range words {
+		clauses = append(clauses, wordColumn+":"+ftsLiteral(term))
+	}
+	return strings.Join(clauses, " OR ")
 }
 
 func sampleFTSTerms(terms []string) []string {
@@ -98,20 +89,6 @@ func sampleFTSTerms(terms []string) []string {
 		sampled[i] = terms[i*(len(terms)-1)/(len(sampled)-1)]
 	}
 	return sampled
-}
-
-func appendFTSTerms(clauses, terms []string) []string {
-	for _, term := range terms {
-		clauses = append(clauses, "fts_tokens:"+ftsLiteral(term))
-	}
-	return clauses
-}
-
-func appendChunkFTSTerms(clauses, terms []string) []string {
-	for _, term := range terms {
-		clauses = append(clauses, "{fts_tokens phrase_fts_tokens}:"+ftsLiteral(term))
-	}
-	return clauses
 }
 
 func uniqueStrings(values []string) []string {

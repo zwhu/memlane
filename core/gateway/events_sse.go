@@ -123,24 +123,23 @@ func (b *eventBus) subscribe(lastEventID string) (sub *sseSubscriber, epoch stri
 	}
 	b.subs[sub] = struct{}{}
 
-	if trimmed := strings.TrimSpace(lastEventID); trimmed != "" {
-		reqEpoch, reqSeq, ok := parseLastEventID(trimmed)
-		if !ok {
-			resyncReason = "invalid_last_event_id"
-		} else if reqEpoch != "" && reqEpoch != b.epoch {
-			resyncReason = "daemon_epoch_changed"
-		} else if reqSeq > b.seq {
-			resyncReason = "sequence_ahead_of_head"
-		} else if reqSeq < b.seq {
-			if len(b.ring) == 0 || reqSeq+1 < b.ring[0].Seq {
-				resyncReason = "ring_buffer_overflow"
-			} else {
-				for _, ev := range b.ring {
-					if ev.Seq > reqSeq {
-						replay = append(replay, ev)
-					}
-				}
-			}
+	lastEventID = strings.TrimSpace(lastEventID)
+	if lastEventID == "" {
+		return sub, epoch, headSeq, nil, "", false
+	}
+	reqEpoch, reqSeq, ok := parseLastEventID(lastEventID)
+	switch {
+	case !ok:
+		resyncReason = "invalid_last_event_id"
+	case reqEpoch != "" && reqEpoch != epoch:
+		resyncReason = "daemon_epoch_changed"
+	case reqSeq > headSeq:
+		resyncReason = "sequence_ahead_of_head"
+	case reqSeq < headSeq:
+		if len(b.ring) == 0 || reqSeq+1 < b.ring[0].Seq {
+			resyncReason = "ring_buffer_overflow"
+		} else {
+			replay = append(replay, b.ring[reqSeq+1-b.ring[0].Seq:]...)
 		}
 	}
 	return sub, epoch, headSeq, replay, resyncReason, false
@@ -249,14 +248,12 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
 			curSeq := s.events.seq
 			s.events.mu.Unlock()
 			writeSSEResync(w, epoch, curSeq, "slow_consumer")
-			flusher.Flush()
 		case ev := <-sub.ch:
 			writeSSEEvent(w, ev)
-			flusher.Flush()
 		case <-ticker.C:
 			_, _ = fmt.Fprint(w, ": keepalive\n\n")
-			flusher.Flush()
 		}
+		flusher.Flush()
 	}
 }
 

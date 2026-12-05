@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -134,7 +136,7 @@ func (s *Server) saveProfile(w http.ResponseWriter, r *http.Request) {
 		ExpectedRevision *int                      `json:"expected_revision"`
 		OperationID      string                    `json:"operation_id"`
 	}
-	if !decodeJSON(w, r, s.cfg.MaxBodyBytes, &in) {
+	if !s.decodeBody(w, r, &in) {
 		return
 	}
 	p := in.GenerationProfile
@@ -233,7 +235,7 @@ func (s *Server) removeProfile(w http.ResponseWriter, r *http.Request) {
 		ProfileRevision  int    `json:"profile_revision"`
 	}
 	settingsRequest := r.Method == http.MethodPost && r.ContentLength != 0
-	if settingsRequest && !decodeJSON(w, r, s.cfg.MaxBodyBytes, &in) {
+	if settingsRequest && !s.decodeBody(w, r, &in) {
 		return
 	}
 	s.generationMu.Lock()
@@ -346,7 +348,7 @@ func agentCLI(opts agents.DiscoveryOptions, kind string) (executable, home strin
 }
 
 // AgentCompletionProfile builds the same selected model for the probe and daemon.
-// Follows host changes only at runtime and only for legacy/follow selections.
+// Follows host defaults at runtime when no custom model is selected.
 func AgentCompletionProfile(p domain.GenerationProfile, discovery agents.DiscoveryOptions, running bool) *completion.ActiveProfile {
 	executable, home := agentCLI(discovery, p.BridgeKind)
 	profile := &completion.ActiveProfile{Mode: p.Mode, BridgeKind: p.BridgeKind, BridgeProvider: p.BridgeProvider,
@@ -378,7 +380,7 @@ func customAgentDefaults(p domain.GenerationProfile) *agents.ModelDefaults {
 }
 
 func (s *Server) agentModelOptions(ctx context.Context, kind string) ([]bridge.ModelOption, error) {
-	if kind != agents.HostCodex && kind != agents.HostTraeX && kind != agents.HostPi {
+	if !hasAgentModelCatalog(kind) {
 		return nil, domain.ErrInvalidArgument
 	}
 	executable, home := agentCLI(s.cfg.DiscoveryOptions, kind)
@@ -407,4 +409,148 @@ func hasModelOption(options []bridge.ModelOption, p domain.GenerationProfile) bo
 		}
 	}
 	return false
+}
+
+type agentModelDefaultsView struct {
+	Model               string `json:"model"`
+	Provider            string `json:"provider"`
+	Source              string `json:"source,omitempty"`
+	ConfigurationSource string `json:"configuration_source,omitempty"`
+	ReasoningEffort     string `json:"reasoning_effort,omitempty"`
+	ThinkingLevel       string `json:"thinking_level,omitempty"`
+	ServiceTier         string `json:"service_tier,omitempty"`
+}
+
+type agentBridgeProfileView struct {
+	Mode           string `json:"mode"`
+	BridgeKind     string `json:"bridge_kind"`
+	BridgeProvider string `json:"bridge_provider,omitempty"`
+	Model          string `json:"model"`
+}
+
+func sanitizeAgentDefaults(in agentModelDefaultsView, secrets []string) (agentModelDefaultsView, bool) {
+	if strings.TrimSpace(in.Model) == "" {
+		return agentModelDefaultsView{}, false
+	}
+	for _, value := range []string{
+		in.Model, in.Provider, in.Source, in.ConfigurationSource,
+		in.ReasoningEffort, in.ThinkingLevel, in.ServiceTier,
+	} {
+		if value == "" {
+			continue
+		}
+		if containsCredential(value, secrets) || daemon.RedactLogLine(value) != value {
+			return agentModelDefaultsView{}, false
+		}
+	}
+	return in, true
+}
+
+func readHostModelDefaults(host agents.DetectedHost, opts agents.DiscoveryOptions, modelOpts agents.ModelDefaultsOptions, credentials []string) (agentModelDefaultsView, bool) {
+	profileDir := host.ProfileDir
+	if profileDir == "" {
+		profileDir = agents.DefaultProfileDir(host.Kind, opts)
+	}
+	var defaults agents.ModelDefaults
+	var err error
+	if host.Kind == agents.HostAntigravity {
+		if !filepath.IsAbs(host.Executable) || !filepath.IsAbs(profileDir) {
+			return agentModelDefaultsView{}, false
+		}
+		if _, err = filepath.EvalSymlinks(host.Executable); err != nil {
+			return agentModelDefaultsView{}, false
+		}
+		resolvedHome, resolveErr := filepath.EvalSymlinks(profileDir)
+		if resolveErr != nil {
+			return agentModelDefaultsView{}, false
+		}
+		st, statErr := os.Stat(resolvedHome)
+		if statErr != nil || !st.IsDir() {
+			return agentModelDefaultsView{}, false
+		}
+		defaults, err = agents.ReadModelDefaults(host.Kind, resolvedHome, modelOpts)
+	} else {
+		runtime, runtimeErr := agents.CheckBridgeRuntime(host.Kind, host.Executable, profileDir, modelOpts)
+		if runtimeErr != nil {
+			return agentModelDefaultsView{}, false
+		}
+		defaults, err = agents.ReadModelDefaults(host.Kind, runtime.Home, modelOpts)
+	}
+	if err != nil || defaults.Model == "" {
+		return agentModelDefaultsView{}, false
+	}
+	return publicAgentDefaults(defaults, credentials)
+}
+
+func publicAgentDefaults(defaults agents.ModelDefaults, credentials []string) (agentModelDefaultsView, bool) {
+	return sanitizeAgentDefaults(agentModelDefaultsView{
+		Model:               defaults.Model,
+		Provider:            defaults.Provider,
+		Source:              defaults.Source,
+		ConfigurationSource: defaults.ConfigurationSource,
+		ReasoningEffort:     defaults.ReasoningEffort,
+		ThinkingLevel:       defaults.ThinkingLevel,
+		ServiceTier:         defaults.ServiceTier,
+	}, credentials)
+}
+
+var isolatedModelDefaults = agents.ModelDefaultsOptions{Environ: func(string) string { return "" }}
+
+func detectGenerationBridges(opts agents.DiscoveryOptions, credentials []string) ([]string, map[string]agentModelDefaultsView, map[string]agentBridgeProfileView, []string) {
+	processing := []string{}
+	catalogKinds := []string{}
+	agentDefaults := map[string]agentModelDefaultsView{}
+	agentBridges := map[string]agentBridgeProfileView{}
+	// Always isolate session environment variables so GET /api/generation reads
+	// stable CLI defaults without copying session state_*.sqlite databases.
+	for _, host := range agents.DetectHosts(opts) {
+		if !host.Detected || !host.SupportsProcessingCLI || host.Executable == "" {
+			continue
+		}
+		processing = append(processing, host.Kind)
+		defaults, ok := readHostModelDefaults(host, opts, isolatedModelDefaults, credentials)
+		if hasAgentModelCatalog(host.Kind) {
+			// A usable login can enumerate its catalogue even without a usable default model.
+			authenticated := ok
+			if !authenticated {
+				_, err := agents.CheckBridgeRuntime(host.Kind, host.Executable, host.ProfileDir, isolatedModelDefaults)
+				authenticated = err == nil
+			}
+			if authenticated {
+				catalogKinds = append(catalogKinds, host.Kind)
+			}
+		}
+		if !ok {
+			continue
+		}
+		agentDefaults[host.Kind] = defaults
+		bridge := agentBridgeProfileView{
+			Mode:       "agent_bridge",
+			BridgeKind: host.Kind,
+			Model:      defaults.Model,
+		}
+		// domain.ValidateGenerationProfile requires bridge_provider only for pi
+		// and rejects non-empty bridge_provider for fixed-provider CLIs.
+		if host.Kind == agents.HostPi {
+			bridge.BridgeProvider = defaults.Provider
+		}
+		agentBridges[host.Kind] = bridge
+	}
+	return processing, agentDefaults, agentBridges, catalogKinds
+}
+
+func detectBridgeDefaultsForKind(opts agents.DiscoveryOptions, kind string, credentials []string) (agentModelDefaultsView, bool) {
+	if kind != "" {
+		opts.Kinds = []string{kind}
+		for _, host := range agents.DetectHosts(opts) {
+			if host.Detected && host.SupportsProcessingCLI && host.Executable != "" {
+				return readHostModelDefaults(host, opts, isolatedModelDefaults, credentials)
+			}
+		}
+	}
+	return agentModelDefaultsView{}, false
+}
+
+func hasAgentModelCatalog(kind string) bool {
+	return kind == agents.HostCodex || kind == agents.HostTraeX || kind == agents.HostPi
 }

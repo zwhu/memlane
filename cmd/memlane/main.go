@@ -64,6 +64,11 @@ func commandFlags(name string, stderr io.Writer) *flag.FlagSet {
 	return flags
 }
 
+func gatewayFlags(flags *flag.FlagSet, gatewayURL, keyFile *string) {
+	flags.StringVar(gatewayURL, "gateway-url", os.Getenv("MEMLANE_GATEWAY_URL"), "loopback gateway URL")
+	flags.StringVar(keyFile, "key-file", os.Getenv("MEMLANE_AGENT_KEY_FILE"), "private agent key file")
+}
+
 func parseFlags(flags *flag.FlagSet, args []string, helpOK bool) (bool, int) {
 	if err := flags.Parse(args); err != nil {
 		if helpOK && errors.Is(err, flag.ErrHelp) {

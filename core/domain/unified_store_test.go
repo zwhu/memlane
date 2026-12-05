@@ -4,6 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"io/fs"
+	"maps"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -17,6 +20,132 @@ func openTestUnified(t *testing.T) *UnifiedStore {
 	must(t, err)
 	t.Cleanup(func() { must(t, s.Close()) })
 	return s
+}
+
+func TestUnifiedStoreRejectsHistoricalDatabasesWithoutWrites(t *testing.T) {
+	type fileState struct {
+		mode    fs.FileMode
+		mtime   time.Time
+		content string
+	}
+	snapshot := func(t *testing.T, root string) map[string]fileState {
+		t.Helper()
+		files := make(map[string]fileState)
+		must(t, filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			info, err := entry.Info()
+			if err != nil {
+				return err
+			}
+			state := fileState{mode: info.Mode(), mtime: info.ModTime()}
+			if !entry.IsDir() {
+				data, err := os.ReadFile(path)
+				if err != nil {
+					return err
+				}
+				state.content = string(data)
+			}
+			files[path] = state
+			return nil
+		}))
+		return files
+	}
+	assertRejected := func(t *testing.T, root, path string) {
+		t.Helper()
+		before := snapshot(t, root)
+		unified, err := IsUnifiedDatabase(t.Context(), path)
+		if unified || err != nil && !errors.Is(err, ErrConflict) {
+			t.Errorf("unexpected version probe result: unified=%v err=%v", unified, err)
+		}
+		store, err := OpenUnifiedStore(path)
+		if store != nil {
+			must(t, store.Close())
+		}
+		if !errors.Is(err, ErrConflict) {
+			t.Errorf("OpenUnifiedStore error = %v, want ErrConflict", err)
+		}
+		if after := snapshot(t, root); !maps.Equal(before, after) {
+			t.Error("store contents, permissions, or modification times changed after rejected probes")
+		}
+	}
+	t.Run("historical roots", func(t *testing.T) {
+		root := t.TempDir()
+		t.Setenv("HOME", root)
+		for _, location := range []string{".memlane/library", ".local/daily/official-store"} {
+			historical := filepath.Join(root, location)
+			must(t, os.MkdirAll(historical, 0o700))
+			assertRejected(t, root, filepath.Join(historical, "child", "memlane.sqlite3"))
+		}
+	})
+	for _, marker := range []string{
+		"cognee_db", "cache.db", "system/databases/cognee_db", "system/databases/cache.db",
+		"cognee.lancedb", "cognee_graph_kuzu",
+	} {
+		t.Run(marker, func(t *testing.T) {
+			root := t.TempDir()
+			path := filepath.Join(root, marker)
+			must(t, os.MkdirAll(filepath.Dir(path), 0o700))
+			must(t, os.WriteFile(path, []byte("historical content"), 0o644))
+			assertRejected(t, root, filepath.Join(root, "memlane.sqlite3"))
+		})
+	}
+	for name, ddl := range map[string]string{
+		"unversioned": "CREATE TABLE historical (id INTEGER)",
+		"v29":         "PRAGMA user_version=29",
+		"v31":         "PRAGMA user_version=31",
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			path := filepath.Join(root, "memlane.sqlite3")
+			db, err := sql.Open("sqlite", path)
+			must(t, err)
+			retirementExec(t, db, ddl)
+			must(t, db.Close())
+			assertRejected(t, root, path)
+		})
+	}
+	t.Run("version in a WAL without shared memory", func(t *testing.T) {
+		source := filepath.Join(t.TempDir(), "memlane.sqlite3")
+		db, err := sql.Open("sqlite", source)
+		must(t, err)
+		t.Cleanup(func() { must(t, db.Close()) })
+		retirementExec(t, db, "PRAGMA journal_mode=WAL; PRAGMA user_version=29")
+		root := t.TempDir()
+		path := filepath.Join(root, "memlane.sqlite3")
+		for _, suffix := range []string{"", "-wal"} {
+			data, err := os.ReadFile(source + suffix)
+			must(t, err)
+			must(t, os.WriteFile(path+suffix, data, 0o644))
+		}
+		assertRejected(t, root, path)
+	})
+}
+
+func TestUnifiedStoreReopensV30WithHistoricalCapturePhase(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "memlane.sqlite3")
+	must(t, os.WriteFile(path, nil, 0o600))
+	store, err := OpenUnifiedStore(path)
+	must(t, err)
+	must(t, store.UpsertProject(t.Context(), Project{ID: "p", DatasetID: "d", Name: "Project"}, 0))
+	_, err = store.InsertMessage(t.Context(), UnifiedMessage{
+		DatasetID: "d", ProjectID: "p", SessionID: "s", Kind: "capture_qa",
+		CapturePhase: "historical_unknown", ArchiveState: "available",
+		EventAt: NowUTCMicro(), PayloadJSON: "{}",
+	})
+	must(t, err)
+	must(t, store.Close())
+
+	store, err = OpenUnifiedStore(path)
+	must(t, err)
+	t.Cleanup(func() { must(t, store.Close()) })
+	var phase string
+	must(t, store.Reader().QueryRowContext(t.Context(),
+		"SELECT capture_phase FROM messages WHERE session_id='s'").Scan(&phase))
+	if phase != "historical_unknown" {
+		t.Fatalf("reopened capture phase = %q", phase)
+	}
 }
 
 func TestUnifiedDDL(t *testing.T) {
@@ -82,18 +211,12 @@ INSERT INTO model_profiles(profile_id,revision,digest,mode,is_active,created_at)
 	}
 	retirementExec(t, db, "DELETE FROM graph_edges")
 	retirementExec(t, db, `INSERT INTO search_chunks(dataset_id,source_kind,memory_id,exact_tokens,updated_at) VALUES('a','memory','m','needle','')`)
-	if err := checkV30FTS(t.Context(), db); err == nil {
+	const checkFTS = "INSERT INTO search_fts(search_fts, rank) VALUES('integrity-check', 1)"
+	if _, err := db.ExecContext(t.Context(), checkFTS); err == nil {
 		t.Fatal("missing FTS row passed integrity check")
 	}
-	digests, err := unifiedDigests(t.Context(), db)
-	must(t, err)
-	var filename string
-	must(t, db.QueryRow("SELECT file FROM pragma_database_list WHERE name='main'").Scan(&filename))
-	if err := VerifyUnifiedMigration(t.Context(), filename, UnifiedMigrationReport{Tables: digests}); err == nil || !strings.Contains(err.Error(), "search_fts integrity") {
-		t.Fatalf("read-only verification did not detect missing FTS row: %v", err)
-	}
 	retirementExec(t, db, "INSERT INTO search_fts(search_fts) VALUES('rebuild')")
-	must(t, checkV30FTS(t.Context(), db))
+	retirementExec(t, db, checkFTS)
 }
 
 func TestUnifiedPagination(t *testing.T) {

@@ -3,7 +3,6 @@ package domain
 import (
 	"context"
 	"database/sql"
-	"os"
 	"path/filepath"
 	"strings"
 )
@@ -31,47 +30,37 @@ type DiscoveredWorkspaceInput struct {
 	SessionID     string
 }
 
+func workspacePaths(path string) []string {
+	if !filepath.IsAbs(path) {
+		return nil
+	}
+	clean := filepath.Clean(path)
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil && filepath.IsAbs(resolved) {
+		if resolved = filepath.Clean(resolved); resolved != clean {
+			return []string{clean, resolved}
+		}
+	}
+	return []string{clean}
+}
+
 func canonicalAliasRoots(paths []string) []string {
-	seen := make(map[string]struct{}, len(paths)*2)
-	out := make([]string, 0, len(paths)*2)
-	add := func(p string) {
-		p = strings.TrimSpace(p)
-		if p == "" || !filepath.IsAbs(p) {
-			return
-		}
-		clean := filepath.Clean(p)
-		if _, ok := seen[clean]; !ok {
-			seen[clean] = struct{}{}
-			out = append(out, clean)
-		}
-		if resolved, err := filepath.EvalSymlinks(clean); err == nil && filepath.IsAbs(resolved) {
-			resolved = filepath.Clean(resolved)
-			if _, ok := seen[resolved]; !ok {
-				seen[resolved] = struct{}{}
-				out = append(out, resolved)
+	seen := make(map[string]bool, len(paths))
+	roots := make([]string, 0, len(paths))
+	for _, path := range paths {
+		for _, root := range workspacePaths(strings.TrimSpace(path)) {
+			if !seen[root] {
+				seen[root] = true
+				roots = append(roots, root)
 			}
 		}
 	}
-	for _, p := range paths {
-		add(p)
-	}
-	return out
+	return roots
 }
 
 func workspaceCoveredByRoots(candidate string, roots []string) bool {
-	if candidate == "" || !filepath.IsAbs(candidate) {
-		return false
-	}
-	variants := []string{filepath.Clean(candidate)}
-	if resolved, err := filepath.EvalSymlinks(variants[0]); err == nil && filepath.IsAbs(resolved) {
-		resolved = filepath.Clean(resolved)
-		if resolved != variants[0] {
-			variants = append(variants, resolved)
-		}
-	}
-	for _, c := range variants {
+	for _, path := range workspacePaths(candidate) {
 		for _, root := range roots {
-			if pathEqualOrDescendant(c, root) {
+			if pathEqualOrDescendant(path, root) {
 				return true
 			}
 		}
@@ -80,15 +69,12 @@ func workspaceCoveredByRoots(candidate string, roots []string) bool {
 }
 
 func pathEqualOrDescendant(candidate, root string) bool {
-	candidate = filepath.Clean(candidate)
-	root = filepath.Clean(root)
-	if candidate == root {
-		return true
+	candidate, root = filepath.Clean(candidate), filepath.Clean(root)
+	prefix := root
+	if !strings.HasSuffix(root, string(filepath.Separator)) {
+		prefix += string(filepath.Separator)
 	}
-	if root == string(os.PathSeparator) {
-		return strings.HasPrefix(candidate, root)
-	}
-	return strings.HasPrefix(candidate, root+string(os.PathSeparator))
+	return candidate == root || strings.HasPrefix(candidate, prefix)
 }
 
 const (
@@ -159,7 +145,7 @@ func (s *Store) MarkDiscoveredWorkspacesLinked(ctx context.Context, projectID st
 		return nil
 	}
 	return s.WriteTx(ctx, func(tx *sql.Tx) error {
-		pending, err := readStringGatewayRows(ctx, tx, `SELECT ref_id `+pendingDiscoveredWorkspaceRows)
+		pending, err := queryStrings(ctx, tx, `SELECT ref_id `+pendingDiscoveredWorkspaceRows)
 		if err != nil {
 			return err
 		}

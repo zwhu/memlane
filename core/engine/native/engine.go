@@ -12,7 +12,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/zwhu/memlane/core/engine"
+	"github.com/zwhu/memlane/core/engine/native/internal/sqliteutil"
+	_ "modernc.org/sqlite"
 )
 
 type Engine struct {
@@ -28,7 +31,7 @@ type Engine struct {
 	activeTasks            map[*extractTask]struct{}
 	datasetLocks           keyedLocks
 
-	store     unifiedStore
+	store     engine.SQLiteHandles
 	location  *time.Location
 	path      string
 	lifecycle sync.RWMutex
@@ -39,6 +42,74 @@ var (
 	_ engine.MemoryEngine = (*Engine)(nil)
 	_ io.Closer           = (*Engine)(nil)
 )
+
+const messageUserSQL = `coalesce(nullif(json_extract(meta_json,'$.engine_user_id'),''),user_id)`
+
+const messageContentSQL = `CASE WHEN json_type(payload_json,'$.content')='object' AND json_type(payload_json,'$.source_meta')='object' THEN json_extract(payload_json,'$.content') ELSE payload_json END`
+
+func v30SortTSDescKey(stamp string) int64 {
+	ts, err := time.Parse(time.RFC3339Nano, stamp)
+	if err != nil {
+		return 0
+	}
+	return -ts.UnixNano()
+}
+
+func (e *Engine) readTx(ctx context.Context, fn func(*sql.Tx) error) error {
+	tx, err := e.store.Reader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	return sqliteutil.FinishTx(tx, fn)
+}
+func (e *Engine) verifyFTS(ctx context.Context) error {
+	return e.store.Reader().QueryRowContext(ctx, "SELECT count(*) FROM search_fts WHERE search_fts MATCH 'memlane_health'").Scan(new(int))
+}
+
+// OpenWithHandles starts the native engine on a caller-owned Unified v30 store.
+// Closing the engine drains its work and leaves the shared handles available.
+func OpenWithHandles(ctx context.Context, cfg Config, handles engine.SQLiteHandles) (*Engine, error) {
+	if handles == nil || handles.Reader() == nil || handles.Writer() == nil {
+		return nil, engine.ErrInvalidArgument
+	}
+	if cfg.Location == nil {
+		cfg.Location = time.Local
+	}
+	e := &Engine{
+		store:         handles,
+		location:      cfg.Location,
+		path:          cfg.StorePath,
+		completer:     cfg.Completer,
+		httpCompleter: NewHTTPCompleter(),
+		activeTasks:   make(map[*extractTask]struct{}),
+		drainTimeout:  cfg.ModelDrainTimeout,
+	}
+	if e.drainTimeout <= 0 {
+		e.drainTimeout = DefaultModelDrainTimeout
+	}
+	e.httpCompleter.BridgeResponseHeaderTimeout = cfg.BridgeResponseHeaderTimeout
+	e.model.Mode, e.model.OutputLanguage = "setup_ready", cfg.OutputLanguage
+	e.drainCond = sync.NewCond(&e.modelMu)
+	if err := e.verifyFTS(ctx); err != nil {
+		return nil, err
+	}
+	state, err := e.LoadRuntimeState(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if state.Mode == "ready" {
+		e.model.ModelRuntimeSnapshot = state
+	}
+	return e, nil
+}
+func (e *Engine) VerifySearchIndexIntegrity(ctx context.Context) error {
+	end, err := e.begin()
+	if err != nil {
+		return err
+	}
+	defer end()
+	return e.store.WriteTx(ctx, func(tx *sql.Tx) error { return (SearchIndexRepo{}).VerifyIntegrityTx(ctx, tx) })
+}
 
 const timestampLayout = "2006-01-02T15:04:05.000000000Z"
 
@@ -137,7 +208,7 @@ func (e *Engine) Health(ctx context.Context) (engine.HealthStatus, error) {
 	}
 	defer end()
 
-	err = e.store.VerifyExtensions(ctx)
+	err = e.verifyFTS(ctx)
 	status.OK = err == nil
 	e.modelMu.Lock()
 	status.ModelDigest = e.model.ModelDigest
@@ -263,7 +334,7 @@ func (e *Engine) Ingest(ctx context.Context, req engine.IngestRequest) (engine.I
 		return out, err
 	}
 
-	return e.v30Ingest(ctx, req, kind, body, payload, title, session, agent, out.ContentHash)
+	return e.persistIngest(ctx, req, kind, body, payload, title, session, agent, out.ContentHash)
 }
 
 type rowScanner interface{ Scan(...any) error }
@@ -298,18 +369,12 @@ func (e *Engine) GetItem(ctx context.Context, scope engine.Scope, id string) (en
 	defer end()
 
 	var item engine.Item
-	err = e.store.WithReadTx(ctx, func(tx *sql.Tx) error { item, err = v30GetItem(ctx, tx, scope, id); return err })
-	return item, err
-}
-
-func (e *Engine) DeleteItem(ctx context.Context, scope engine.Scope, id string) error {
-	end, err := e.begin()
-	if err != nil {
+	err = e.readTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		item, err = getItemTx(ctx, tx, scope, id)
 		return err
-	}
-	defer end()
-
-	return e.v30Delete(ctx, scope, id)
+	})
+	return item, err
 }
 
 func isoText(raw string) string {
@@ -351,4 +416,178 @@ func listField(meta map[string]any, key string) []string {
 		}
 	}
 	return []string{}
+}
+
+const memoryItemColumns = "id,dataset_id,kind,title,content,content_hash,created_at,updated_at,coalesce(json_extract(meta_json,'$.extract_state'),'pending'),meta_json,session_id,coalesce(json_extract(meta_json,'$.source_path'),'')"
+
+func getItemTx(ctx context.Context, tx *sql.Tx, scope engine.Scope, id string) (engine.Item, error) {
+	if entry, ok := strings.CutPrefix(id, RawQADocPrefix); ok {
+		var payload, session string
+		item := engine.Item{ID: id, DatasetID: scope.DatasetID, Kind: "raw_doc", MimeType: "text/markdown"}
+		err := tx.QueryRowContext(ctx, `SELECT `+messageContentSQL+`,session_id,event_at,coalesce(json_extract(meta_json,'$.content_hash'),json_extract(meta_json,'$.payload_sha256'),'')
+ FROM messages WHERE dataset_id=? AND kind='capture_qa' AND archive_state='available' AND entry_id=? AND (?='' OR coalesce(nullif(json_extract(meta_json,'$.engine_user_id'),''),user_id)=?)`, scope.DatasetID, entry, scope.UserID, scope.UserID).Scan(&payload, &session, &item.CreatedAt, &item.ContentHash)
+		if isMissing(err) {
+			return item, engine.ErrNotFound
+		}
+		if err != nil {
+			return item, err
+		}
+		item.Metadata, err = parsePayload(payload)
+		if err != nil {
+			return item, err
+		}
+		item.Metadata["native_kind"] = "qa"
+		setSessionMetadata(item.Metadata, session)
+		item.Content = formatQA(item.Metadata)
+		item.Label = cleanSessionLabel(field(item.Metadata, "question"))
+		item.Name, item.UpdatedAt = item.Label, item.CreatedAt
+		return item, nil
+	}
+
+	item, err := scanItem(tx.QueryRowContext(ctx, "SELECT "+memoryItemColumns+" FROM memories WHERE dataset_id=? AND id=? AND lifecycle_state IN ('active','stale')", scope.DatasetID, id))
+	if isMissing(err) {
+		return item, engine.ErrNotFound
+	}
+	return item, err
+}
+func removeMemoryIndexes(ctx context.Context, tx *sql.Tx, ds, id string) error {
+	if err := (SearchIndexRepo{}).deleteTx(ctx, tx, "dataset_id=? AND memory_id=?", ds, id); err != nil {
+		return err
+	}
+	return (GraphEdgeRepo{}).PruneDocumentTx(ctx, tx, ds, id)
+}
+func indexMemory(ctx context.Context, tx *sql.Tx, ds, id, kind, title, body string, terms []string, phrases []string) error {
+	if kind == "profile" {
+		return nil
+	}
+	return indexText(ctx, tx, SearchIndexChunk{ChunkRecord: ChunkRecord{
+		DatasetID: ds, DocumentID: id, Kind: ChunkKind(kind), Title: title,
+		SearchTerms: terms, SourcePhrases: phrases,
+	}}, body)
+}
+
+func activeProjectID(ctx context.Context, tx *sql.Tx, dataset string) (string, error) {
+	var id string
+	err := tx.QueryRowContext(ctx, "SELECT id FROM projects WHERE dataset_id=? AND status='active'", dataset).Scan(&id)
+	if isMissing(err) {
+		return "", engine.ErrDatasetNotProvisioned
+	}
+	return id, err
+}
+func (e *Engine) persistIngest(ctx context.Context, req engine.IngestRequest, kind, body, payload, title, session, agent, hash string) (out engine.IngestResult, err error) {
+	ds, key, id, stamp := req.Scope.DatasetID, req.IdempotencyKey, uuid.NewString(), nowText()
+	out.ContentHash = hash
+	err = e.store.WriteTx(ctx, func(tx *sql.Tx) error {
+		project, err := activeProjectID(ctx, tx, ds)
+		if err != nil {
+			return err
+		}
+		var previous, previousHash string
+		if key != "" {
+			query := "SELECT id,content_hash FROM memories WHERE dataset_id=? AND kind=? AND idempotency_key=? AND lifecycle_state<>'deleted'"
+			k := kind
+			if req.Kind != engine.IngestKindDocument {
+				query = "SELECT entry_id," + messageContentSQL + " FROM messages WHERE dataset_id=? AND kind=? AND native_idem_key=? AND entry_id<>'' AND archive_state='available'"
+				k = string(req.Kind)
+			}
+			args := []any{ds, k, key}
+			if req.Kind != engine.IngestKindDocument {
+				query += " AND coalesce(json_extract(meta_json,'$.engine_user_id'),user_id)=?"
+				args = append(args, req.Scope.UserID)
+			}
+			err := tx.QueryRowContext(ctx, query, args...).Scan(&previous, &previousHash)
+			if err == nil {
+				if req.Kind != engine.IngestKindDocument {
+					var previousContent, incomingContent any
+					if json.Unmarshal([]byte(previousHash), &previousContent) != nil || json.Unmarshal([]byte(payload), &incomingContent) != nil || jsonList(previousContent) != jsonList(incomingContent) {
+						return engine.ErrConflict
+					}
+				} else if previousHash != hash {
+					return engine.ErrConflict
+				}
+				id, out.Deduplicated = previous, true
+				return nil
+			}
+			if !isMissing(err) {
+				return err
+			}
+		}
+		if req.Kind == engine.IngestKindDocument {
+			meta := req.SourceMeta.ExternalMetadata
+			_, err := tx.ExecContext(ctx, "INSERT INTO memories(id,dataset_id,kind,idempotency_key,title,content,content_hash,session_id,agent_id,effective_date,lesson_type,state_key,category,meta_json,created_at,updated_at,sort_ts_desc_key) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", id, ds, kind, key, title, body, hash, session, agent, req.SourceMeta.ContextDate, field(meta, "lesson_type"), field(meta, "state_key"), field(meta, "common_category"), payload, stamp, stamp, v30SortTSDescKey(stamp))
+			if err != nil {
+				return err
+			}
+			return indexMemory(ctx, tx, ds, id, kind, title, body, nil, nil)
+		}
+		purpose := "qa"
+		if kind == "trace" {
+			purpose = "tool_evidence"
+		}
+		var row int64
+		var eligible bool
+		err = tx.QueryRowContext(ctx, `INSERT INTO messages(entry_id,native_idem_key,dataset_id,project_id,session_id,agent_id,user_id,kind,delivery_purpose,capture_phase,payload_json,meta_json,event_at,updated_at)
+ VALUES(?,?,?,?,?,?,?,?,?,'saved',?,json_object('content_hash',?,'context_date',?),?,?)
+ ON CONFLICT(dataset_id,kind,native_idem_key) WHERE native_idem_key<>'' DO UPDATE SET
+ entry_id=excluded.entry_id,capture_phase='saved',extract_phase=CASE WHEN messages.extract_phase='awaiting_capture' AND messages.delivery_purpose='in_session_pending' THEN 'in_session_waiting' WHEN messages.extract_phase='awaiting_capture' AND messages.kind='capture_trace' AND coalesce(json_extract(messages.meta_json,'$.extract_mode'),json_extract(messages.payload_json,'$.extract_mode'),'')<>'tool_graph' THEN 'reviewed_empty' WHEN messages.extract_phase='awaiting_capture' THEN 'queued' ELSE messages.extract_phase END,payload_json=CASE WHEN json_type(messages.payload_json,'$.content')='object' AND json_type(messages.payload_json,'$.source_meta')='object' THEN json_set(messages.payload_json,'$.content',json(excluded.payload_json)) ELSE excluded.payload_json END,
+ meta_json=json_patch(messages.meta_json,excluded.meta_json),updated_at=excluded.updated_at
+ WHERE messages.entry_id='' AND messages.archive_state='available' AND messages.session_id=excluded.session_id
+ AND messages.agent_id=excluded.agent_id AND coalesce(json_extract(messages.meta_json,'$.engine_user_id'),messages.user_id)=excluded.user_id
+ RETURNING row_id, delivery_purpose IN ('qa','in_session_pending') AND extract_result_unknown=0 AND coalesce(json_extract(meta_json,'$.session_end_result_unknown'),0)=0`, id, key, ds, project, session, agent, req.Scope.UserID, req.Kind, purpose, payload, hash, req.SourceMeta.ContextDate, stamp, stamp).Scan(&row, &eligible)
+		if isMissing(err) {
+			return engine.ErrConflict
+		}
+		if err != nil || !eligible {
+			return err
+		}
+
+		return indexText(ctx, tx, SearchIndexChunk{
+			ChunkRecord:  ChunkRecord{DatasetID: ds, Kind: "qa", Title: title},
+			MessageRowID: row,
+		}, body)
+	})
+	if err != nil {
+		return engine.IngestResult{}, err
+	}
+	out.OK = true
+	if req.Kind == engine.IngestKindDocument {
+		out.DocumentID = id
+	} else {
+		out.EntryID = id
+	}
+	return out, nil
+}
+func (e *Engine) DeleteItem(ctx context.Context, scope engine.Scope, id string) error {
+	end, err := e.begin()
+	if err != nil {
+		return err
+	}
+	defer end()
+
+	return e.store.WriteTx(ctx, func(tx *sql.Tx) error {
+		if entry, ok := strings.CutPrefix(id, RawQADocPrefix); ok {
+			var row int64
+			err := tx.QueryRowContext(ctx, "SELECT row_id FROM messages WHERE dataset_id=? AND entry_id=? AND kind='capture_qa' AND archive_state='available' AND (?='' OR coalesce(nullif(json_extract(meta_json,'$.engine_user_id'),''),user_id)=?)", scope.DatasetID, entry, scope.UserID, scope.UserID).Scan(&row)
+			if isMissing(err) {
+				return engine.ErrNotFound
+			}
+			if err != nil {
+				return err
+			}
+			if err := (SearchIndexRepo{}).DeleteSourceTx(ctx, tx, scope.DatasetID, "qa", row); err != nil {
+				return err
+			}
+			_, err = tx.ExecContext(ctx, "UPDATE messages SET archive_state='deleted',payload_json='{}',meta_json=json_set(meta_json,'$.archive_title',''),updated_at=? WHERE row_id=?", nowText(), row)
+			return err
+		}
+		if _, err := getItemTx(ctx, tx, scope, id); err != nil {
+			return err
+		}
+		if err := removeMemoryIndexes(ctx, tx, scope.DatasetID, id); err != nil {
+			return err
+		}
+		stamp := nowText()
+		_, err := tx.ExecContext(ctx, "UPDATE memories SET lifecycle_state='deleted',updated_at=?,sort_ts_desc_key=? WHERE dataset_id=? AND id=?", stamp, v30SortTSDescKey(stamp), scope.DatasetID, id)
+		return err
+	})
 }

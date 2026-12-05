@@ -98,42 +98,53 @@ func (s *Server) populateProjectAccess(ctx context.Context, view *projectView, k
 	if err != nil {
 		return err
 	}
+	current := projectApplied{view.Status, view.DesiredRevision}
 	for _, a := range agents {
-		if view.Status == "verified" {
-			view.Applied[a.ID] = projectApplied{view.Status, view.DesiredRevision}
-		} else if value, ok := previous[a.ID]; ok {
-			view.Applied[a.ID] = value
-		} else {
-			view.Applied[a.ID] = projectApplied{view.Status, view.DesiredRevision}
+		applied := current
+		if view.Status != "verified" {
+			if prior, ok := previous[a.ID]; ok {
+				applied = prior
+			}
 		}
+		view.Applied[a.ID] = applied
 	}
 	return nil
 }
 
-func (s *Server) projectView(ctx context.Context, p domain.Project) (projectView, error) {
-	view := projectView{projectSummary: projectSummary{ProjectID: p.ID, Name: p.Name, DatasetID: p.DatasetID,
-		Protected:   recall.IsProtectedProject(p),
+func (s *Server) summarizeProject(ctx context.Context, p domain.Project) (projectSummary, InboxSummary, error) {
+	summary := projectSummary{
+		ProjectID: p.ID, Name: p.Name, DatasetID: p.DatasetID, Protected: recall.IsProtectedProject(p),
 		AutoCapture: p.AutoCapture, AutoCaptureVersion: p.AutoCaptureVersion, AutoCaptureUpdatedAt: p.AutoCaptureUpdatedAt,
-		AutoCaptureReason: p.AutoCaptureReason, AutoCaptureActor: p.AutoCaptureActor}, ID: p.ID, DatasetName: p.DatasetName,
-		CodeDatasetID: "", CodeEnabled: false, Status: p.Status, Aliases: append([]string{}, p.Aliases...),
-		DesiredRevision: int64(p.DesiredRevision), CodeConfigured: p.CodeConfigured}
-	err := catalogCounts(ctx, s.store.Reader(), p.DatasetID, &view.projectSummary)
+		AutoCaptureReason: p.AutoCaptureReason, AutoCaptureActor: p.AutoCaptureActor,
+	}
+	if err := catalogCounts(ctx, s.store.Reader(), p.DatasetID, &summary); err != nil {
+		return summary, InboxSummary{}, err
+	}
+	inbox, err := s.inbox.Summary(ctx, p.ID)
 	if err != nil {
-		return view, err
+		return summary, inbox, err
 	}
-	view.Inbox, err = s.inbox.Summary(ctx, p.ID)
+	summary.InboxPending, summary.InboxProcessing, summary.InboxFailed = inbox.Pending, inbox.Processing, inbox.Failed
+	summary.FilteredCount = inbox.FilteredCount
+	if len(inbox.RecentFailures) > 0 {
+		summary.LastError = inbox.RecentFailures[0].LastError
+		summary.LastErrorAt = inbox.RecentFailures[0].LastErrorAt
+	}
+	return summary, inbox, nil
+}
+
+func (s *Server) projectView(ctx context.Context, p domain.Project) (projectView, error) {
+	summary, inbox, err := s.summarizeProject(ctx, p)
 	if err != nil {
-		return view, err
+		return projectView{}, err
 	}
-	view.InboxPending, view.InboxProcessing, view.InboxFailed = view.Inbox.Pending, view.Inbox.Processing, view.Inbox.Failed
-	view.FilteredCount, view.RecentFiltered = view.Inbox.FilteredCount, view.Inbox.RecentFiltered
-	if len(view.Inbox.RecentFailures) > 0 {
-		view.LastError = view.Inbox.RecentFailures[0].LastError
-		view.LastErrorAt = view.Inbox.RecentFailures[0].LastErrorAt
+	view := projectView{
+		projectSummary: summary, Inbox: inbox, RecentFiltered: inbox.RecentFiltered,
+		ID: p.ID, DatasetName: p.DatasetName, Status: p.Status, Aliases: append([]string{}, p.Aliases...),
+		DesiredRevision: int64(p.DesiredRevision), CodeConfigured: p.CodeConfigured,
 	}
-	if defaults, derr := s.store.GetRegistryDefaults(ctx); derr == nil {
-		tg := p.ToolGraphJSON
-		view.ToolGraph = computeToolGraphSettings(defaults.ToolGraphJSON, &tg)
+	if defaults, err := s.store.GetRegistryDefaults(ctx); err == nil {
+		view.ToolGraph = computeToolGraphSettings(defaults.ToolGraphJSON, &p.ToolGraphJSON)
 	}
 	err = s.populateProjectAccess(ctx, &view, "project", p.AppliedJSON)
 	return view, err
@@ -149,6 +160,22 @@ func catalogCounts(ctx context.Context, db sqlRead, ds string, out *projectSumma
 		(SELECT count(*) FROM sessions WHERE dataset_id=?1 AND status<>'deleted' AND is_top_level=1 AND auxiliary_kind<>'codex_title'),
 		COALESCE((SELECT catalog_version FROM projects WHERE dataset_id=?1),'')`, ds).
 		Scan(&out.KnowledgeCount, &out.RawDocCount, &out.SessionCount, &out.CatalogVersion)
+}
+
+func (s *Server) projectViews(ctx context.Context) ([]projectView, error) {
+	projects, err := s.store.ListProjects(ctx)
+	if err != nil {
+		return nil, err
+	}
+	views := make([]projectView, 0, len(projects))
+	for _, project := range projects {
+		view, err := s.projectView(ctx, project)
+		if err != nil {
+			return nil, err
+		}
+		views = append(views, view)
+	}
+	return views, nil
 }
 
 func (s *Server) listProjects(w http.ResponseWriter, r *http.Request) {
@@ -190,7 +217,7 @@ func (s *Server) updateDefaults(w http.ResponseWriter, r *http.Request) {
 		ExpectedRevision *int    `json:"expected_revision"`
 		Fields           aclBody `json:"fields"`
 	}
-	if !decodeJSON(w, r, s.cfg.MaxBodyBytes, &in) {
+	if !s.decodeBody(w, r, &in) {
 		return
 	}
 	s.registryMu.Lock()
@@ -308,17 +335,14 @@ func (s *Server) validProject(ctx context.Context, p domain.Project) error {
 
 func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 	var in projectInput
-	if !decodeJSON(w, r, s.cfg.MaxBodyBytes, &in) {
+	if !s.decodeBody(w, r, &in) {
 		return
 	}
 	if in.CodeEnabled != nil && *in.CodeEnabled {
 		writeError(w, http.StatusNotImplemented, "unsupported_capability", "静态代码图谱已退役")
 		return
 	}
-	id := strings.TrimSpace(in.ID)
-	if id == "" {
-		id = strings.TrimSpace(in.ProjectID)
-	}
+	id := cmp.Or(strings.TrimSpace(in.ID), strings.TrimSpace(in.ProjectID))
 	if id == "" {
 		id = rand.Text()
 	}
@@ -374,7 +398,10 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.registryMu.Unlock()
-	s.getCreatedProject(w, r, id)
+	created, err := s.store.GetProject(ctx, id)
+	if !writeDomainError(w, err) {
+		s.respondProject(w, r, created, http.StatusCreated)
+	}
 }
 
 func writeProjectACLError(w http.ResponseWriter, err error) {
@@ -383,14 +410,6 @@ func writeProjectACLError(w http.ResponseWriter, err error) {
 		return
 	}
 	writeDomainError(w, err)
-}
-
-func (s *Server) getCreatedProject(w http.ResponseWriter, r *http.Request, id string) {
-	p, err := s.store.GetProject(r.Context(), id)
-	if writeDomainError(w, err) {
-		return
-	}
-	s.respondProject(w, r, p, 201)
 }
 
 func (s *Server) changeProject(w http.ResponseWriter, r *http.Request, change func(*domain.Project)) {
@@ -419,7 +438,7 @@ func (s *Server) changeProject(w http.ResponseWriter, r *http.Request, change fu
 
 func (s *Server) updateProject(w http.ResponseWriter, r *http.Request) {
 	var in projectInput
-	if !decodeJSON(w, r, s.cfg.MaxBodyBytes, &in) {
+	if !s.decodeBody(w, r, &in) {
 		return
 	}
 	if in.CodeEnabled != nil && *in.CodeEnabled {
@@ -443,7 +462,7 @@ func (s *Server) toggleCapture(w http.ResponseWriter, r *http.Request) {
 		Reason      string `json:"reason"`
 		Actor       string `json:"actor"`
 	}
-	if !decodeJSON(w, r, s.cfg.MaxBodyBytes, &in) {
+	if !s.decodeBody(w, r, &in) {
 		return
 	}
 	enabled := cmp.Or(in.AutoCapture, in.Enabled)
@@ -471,7 +490,7 @@ func (s *Server) addAlias(w http.ResponseWriter, r *http.Request) {
 		AliasPath string `json:"alias_path"`
 		Workspace string `json:"workspace"`
 	}
-	if !decodeJSON(w, r, s.cfg.MaxBodyBytes, &in) {
+	if !s.decodeBody(w, r, &in) {
 		return
 	}
 	alias := cmp.Or(in.Path, in.AliasPath, in.Alias, in.Workspace)
@@ -518,7 +537,7 @@ func (s *Server) projectACL(w http.ResponseWriter, r *http.Request) {
 		ExpectedRevision *int     `json:"expected_revision"`
 		Fields           *aclBody `json:"fields"`
 	}
-	if r.Method != http.MethodDelete && !decodeJSON(w, r, s.cfg.MaxBodyBytes, &request) {
+	if r.Method != http.MethodDelete && !s.decodeBody(w, r, &request) {
 		return
 	}
 	in := request.aclBody
@@ -651,15 +670,14 @@ func (s *Server) dismissProjectExtractionReminder(w http.ResponseWriter, r *http
 		writeDomainError(w, err)
 		return
 	}
-	if err := s.store.DismissExtractionReminder(ctx, id, request.Fingerprint); err != nil {
-		if errors.Is(err, domain.ErrConflict) {
-			writeError(w, http.StatusConflict, "extraction_reminder_changed", "refresh the extraction reminder")
-		} else {
-			writeDomainError(w, err)
-		}
+	err := s.store.DismissExtractionReminder(ctx, id, request.Fingerprint)
+	if errors.Is(err, domain.ErrConflict) {
+		writeError(w, http.StatusConflict, "extraction_reminder_changed", "refresh the extraction reminder")
 		return
 	}
-	w.WriteHeader(http.StatusNoContent)
+	if !writeDomainError(w, err) {
+		w.WriteHeader(http.StatusNoContent)
+	}
 }
 
 func (s *Server) projectRetryHandler(action func(context.Context, string) ([]string, error), reportPartial bool) http.HandlerFunc {

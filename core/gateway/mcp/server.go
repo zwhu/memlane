@@ -82,17 +82,11 @@ type Config struct {
 }
 
 type Server struct {
-	store          *domain.Store
-	cfg            Config
-	tools          []tool
-	rememberMu     sync.RWMutex
-	rememberSvc    RememberService
-	registryLocker sync.Locker
-	authMu         sync.RWMutex
-	auth           *agentauth.Authenticator
-
-	observerMu              sync.RWMutex
-	onUnassociatedWorkspace func(ctx context.Context, agent domain.Agent, workspacePath, source string)
+	store *domain.Store
+	cfg   Config
+	tools []tool
+	mu    sync.RWMutex
+	auth  *agentauth.Authenticator
 }
 
 func NewServer(cfg Config) (*Server, error) {
@@ -107,17 +101,12 @@ func NewServer(cfg Config) (*Server, error) {
 	if cfg.SearchTimeout <= 0 {
 		cfg.SearchTimeout = 15 * time.Second
 	}
-	auth := agentauth.New(agentauth.Config{
-		Store:        store,
-		SecretReader: cfg.SecretReader,
-	})
+	if cfg.Archive == nil {
+		cfg.Archive = NewDefaultArchiveService(store, cfg.Engine)
+	}
 	s := &Server{
-		cfg:                     cfg,
-		store:                   store,
-		rememberSvc:             cfg.RememberService,
-		registryLocker:          cfg.RegistryLocker,
-		auth:                    auth,
-		onUnassociatedWorkspace: cfg.OnUnassociatedWorkspace,
+		cfg: cfg, store: store,
+		auth: agentauth.New(agentauth.Config{Store: store, SecretReader: cfg.SecretReader}),
 	}
 	s.tools = s.memoryTools()
 	return s, nil
@@ -127,28 +116,21 @@ func (s *Server) SetAuthenticator(auth *agentauth.Authenticator) {
 	if auth == nil {
 		return
 	}
-	s.authMu.Lock()
+	s.mu.Lock()
 	s.auth = auth
-	s.authMu.Unlock()
-}
-
-func (s *Server) authenticator() *agentauth.Authenticator {
-	s.authMu.RLock()
-	auth := s.auth
-	s.authMu.RUnlock()
-	return auth
+	s.mu.Unlock()
 }
 
 func (s *Server) SetRememberService(svc RememberService) {
-	s.rememberMu.Lock()
-	s.rememberSvc = svc
-	s.rememberMu.Unlock()
+	s.mu.Lock()
+	s.cfg.RememberService = svc
+	s.mu.Unlock()
 }
 
 func (s *Server) SetRegistryLocker(locker sync.Locker) {
-	s.rememberMu.Lock()
-	s.registryLocker = locker
-	s.rememberMu.Unlock()
+	s.mu.Lock()
+	s.cfg.RegistryLocker = locker
+	s.mu.Unlock()
 }
 
 func (s *Server) observeUnassociatedWorkspace(ctx context.Context, agent domain.Agent, sel projectSelector, err error, source string) {
@@ -159,18 +141,18 @@ func (s *Server) observeUnassociatedWorkspace(ctx context.Context, agent domain.
 	if workspacePath == "" {
 		return
 	}
-	s.observerMu.RLock()
-	fn := s.onUnassociatedWorkspace
-	s.observerMu.RUnlock()
+	s.mu.RLock()
+	fn := s.cfg.OnUnassociatedWorkspace
+	s.mu.RUnlock()
 	if fn != nil {
 		fn(ctx, agent, workspacePath, source)
 	}
 }
 
 func (s *Server) lockRegistry() func() {
-	s.rememberMu.RLock()
-	locker := s.registryLocker
-	s.rememberMu.RUnlock()
+	s.mu.RLock()
+	locker := s.cfg.RegistryLocker
+	s.mu.RUnlock()
 	if locker == nil {
 		return func() {}
 	}
@@ -179,10 +161,9 @@ func (s *Server) lockRegistry() func() {
 }
 
 func (s *Server) rememberService() RememberService {
-	s.rememberMu.RLock()
-	svc := s.rememberSvc
-	s.rememberMu.RUnlock()
-	return svc
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.cfg.RememberService
 }
 
 type rpcRequest struct {
@@ -213,9 +194,6 @@ func archiveToolResultFits(id json.RawMessage, result any) bool {
 }
 
 func rpcFailure(id json.RawMessage, code int, message string) *rpcResponse {
-	if id == nil {
-		id = json.RawMessage("null")
-	}
 	return &rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{code, message}}
 }
 
@@ -300,7 +278,12 @@ func (s *Server) serveRPC(w http.ResponseWriter, r *http.Request, agent domain.A
 		return
 	}
 	ctx := r.Context()
-	if bytes.TrimSpace(raw)[0] == '[' {
+	if bytes.TrimSpace(raw)[0] != '[' {
+		if response := s.handleRPC(ctx, agent, raw); response != nil {
+			writeJSON(w, response)
+			return
+		}
+	} else {
 		var batch []json.RawMessage
 		_ = json.Unmarshal(raw, &batch)
 		if len(batch) == 0 {
@@ -313,16 +296,10 @@ func (s *Server) serveRPC(w http.ResponseWriter, r *http.Request, agent domain.A
 				results = append(results, response)
 			}
 		}
-		if len(results) == 0 {
-			w.WriteHeader(http.StatusAccepted)
+		if len(results) > 0 {
+			writeJSON(w, results)
 			return
 		}
-		writeJSON(w, results)
-		return
-	}
-	if response := s.handleRPC(ctx, agent, raw); response != nil {
-		writeJSON(w, response)
-		return
 	}
 	w.WriteHeader(http.StatusAccepted)
 }
@@ -336,10 +313,7 @@ func (s *Server) handleRPC(ctx context.Context, agent domain.Agent, raw json.Raw
 	if req.ID == nil {
 		return nil
 	}
-	if err != nil {
-		return rpcFailure(req.ID, err.Code, err.Message)
-	}
-	return &rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: result}
+	return &rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: result, Error: err}
 }
 
 func capabilities(version string) map[string]any {
@@ -391,33 +365,30 @@ func (s *Server) dispatch(ctx context.Context, agent domain.Agent, req rpcReques
 			return nil, invalid
 		}
 		for _, t := range s.tools {
-			if t.Name != call.Name {
-				continue
+			if t.Name == call.Name {
+				return callToolRPC(ctx, agent, t, call.Arguments, req.ID)
 			}
-			if call.Name == "read_archive" {
-				ctx = context.WithValue(ctx, archiveRPCIDKey{}, req.ID)
-			}
-			result, err := t.call(ctx, agent, call.Arguments)
-			if errors.Is(err, domain.ErrInvalidArgument) || errors.Is(err, engine.ErrInvalidArgument) ||
-				errors.Is(err, engine.ErrNotUTF8Text) || errors.Is(err, engine.ErrContentTooLarge) {
-				return nil, invalid
-			}
-			if err != nil {
-				if msg := toolErrorMessage(err); msg != "" {
-					return toolResult(nil, msg), nil
-				}
-				return nil, &rpcError{-32603, "Internal error"}
-			}
-			reply := toolResult(result, "")
-			if call.Name == "read_archive" && !archiveToolResultFits(req.ID, reply) {
-				return nil, &rpcError{-32603, "Archive response exceeds size limit"}
-			}
-			return reply, nil
 		}
 		return nil, invalid
 	default:
 		return nil, &rpcError{-32601, "Method not found"}
 	}
+}
+
+func callToolRPC(ctx context.Context, agent domain.Agent, t tool, args, id json.RawMessage) (any, *rpcError) {
+	archive := t.Name == "read_archive"
+	if archive {
+		ctx = context.WithValue(ctx, archiveRPCIDKey{}, id)
+	}
+	result, err := t.call(ctx, agent, args)
+	if err != nil {
+		return toolFailure(err)
+	}
+	reply := toolResult(result, "")
+	if archive && !archiveToolResultFits(id, reply) {
+		return nil, &rpcError{-32603, "Archive response exceeds size limit"}
+	}
+	return reply, nil
 }
 
 func toolResult(data any, message string) map[string]any {
@@ -433,35 +404,41 @@ func toolResult(data any, message string) map[string]any {
 	return result
 }
 
-func toolErrorMessage(err error) string {
+func toolFailure(err error) (any, *rpcError) {
 	switch {
+	case errors.Is(err, domain.ErrInvalidArgument), errors.Is(err, engine.ErrInvalidArgument),
+		errors.Is(err, engine.ErrNotUTF8Text), errors.Is(err, engine.ErrContentTooLarge):
+		return nil, &rpcError{-32602, "Invalid params"}
 	case errors.Is(err, domain.ErrForbidden), errors.Is(err, domain.ErrNotFound), errors.Is(err, engine.ErrForbidden), errors.Is(err, engine.ErrUnauthorized):
-		return "Access denied"
+		return toolResult(nil, "Access denied"), nil
 	case errors.Is(err, domain.ErrConflict), errors.Is(err, engine.ErrConflict):
-		return "Operation conflicts with an existing request"
+		return toolResult(nil, "Operation conflicts with an existing request"), nil
 	case errors.Is(err, errRememberUnavailable):
-		return "Remember service unavailable"
+		return toolResult(nil, "Remember service unavailable"), nil
 	case errors.Is(err, domain.ErrInboxCapacityExceeded):
-		return "Capture inbox capacity limit reached"
+		return toolResult(nil, "Capture inbox capacity limit reached"), nil
 	case errors.Is(err, context.DeadlineExceeded):
-		return "Operation timed out"
+		return toolResult(nil, "Operation timed out"), nil
 	case errors.Is(err, engine.ErrUnavailable):
-		return "Engine unavailable"
+		return toolResult(nil, "Engine unavailable"), nil
 	case errors.Is(err, engine.ErrNotFound):
-		return "Item not found"
+		return toolResult(nil, "Item not found"), nil
 	default:
-		return ""
+		return nil, &rpcError{-32603, "Internal error"}
 	}
 }
 
 func (s *Server) SetUnassociatedWorkspaceObserver(fn func(ctx context.Context, agent domain.Agent, workspacePath, source string)) {
-	s.observerMu.Lock()
-	s.onUnassociatedWorkspace = fn
-	s.observerMu.Unlock()
+	s.mu.Lock()
+	s.cfg.OnUnassociatedWorkspace = fn
+	s.mu.Unlock()
 }
 
 func (s *Server) authenticate(r *http.Request) (domain.Agent, int, string) {
-	res, err := s.authenticator().Authenticate(r.Context(), agentauth.RequestToken(r))
+	s.mu.RLock()
+	auth := s.auth
+	s.mu.RUnlock()
+	res, err := auth.Authenticate(r.Context(), agentauth.RequestToken(r))
 	if err != nil {
 		return domain.Agent{}, http.StatusServiceUnavailable, ""
 	}

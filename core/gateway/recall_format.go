@@ -42,36 +42,28 @@ func filterCurrentSessionHits(hits []engine.SearchHit, sessionID, purpose string
 }
 
 func filterRecallHitsForSession(hits []engine.SearchHit, sessionID, purpose string, suppressCurrentSessionRaw bool, suppressedEntryIDs map[string]struct{}) []engine.SearchHit {
-	if len(hits) == 0 {
+	sid := strings.TrimSpace(sessionID)
+	ordinary := purpose == ""
+	if len(hits) == 0 || ordinary && sid == "" ||
+		!ordinary && (!suppressCurrentSessionRaw || !isCompactionRecallPurpose(purpose)) {
 		return hits
 	}
-	sid := strings.TrimSpace(sessionID)
-	if purpose == "" {
-		if sid == "" {
-			return hits
-		}
-		filtered := make([]engine.SearchHit, 0, len(hits))
-		for _, hit := range hits {
+
+	filtered := make([]engine.SearchHit, 0, len(hits))
+	for _, hit := range hits {
+		if ordinary {
 			if isCurrentSessionHit(hit, sid) {
 				continue
 			}
-			filtered = append(filtered, hit)
-		}
-		return filtered
-	}
-	if !suppressCurrentSessionRaw || !isCompactionRecallPurpose(purpose) {
-		return hits
-	}
-	filtered := make([]engine.SearchHit, 0, len(hits))
-	for _, hit := range hits {
-		if len(suppressedEntryIDs) > 0 && strings.HasPrefix(hit.DocumentID, "rawqa:") {
-			entryID := strings.TrimSpace(strings.TrimPrefix(hit.DocumentID, "rawqa:"))
-			if _, ok := suppressedEntryIDs[entryID]; ok {
+		} else {
+			if entryID, rawQA := strings.CutPrefix(hit.DocumentID, "rawqa:"); rawQA && len(suppressedEntryIDs) > 0 {
+				if _, suppressed := suppressedEntryIDs[strings.TrimSpace(entryID)]; suppressed {
+					continue
+				}
+			}
+			if sid != "" && isCurrentSessionHit(hit, sid) && isRawTranscriptHit(hit) {
 				continue
 			}
-		}
-		if sid != "" && isCurrentSessionHit(hit, sid) && isRawTranscriptHit(hit) {
-			continue
 		}
 		filtered = append(filtered, hit)
 	}
@@ -130,11 +122,7 @@ func leadingToken(s string) string {
 }
 
 func snippetHead(text string, maxRunes int) string {
-	trimmed := strings.TrimSpace(text)
-	if utf8.RuneCountInString(trimmed) <= maxRunes {
-		return trimmed
-	}
-	return truncateRunes(trimmed, maxRunes)
+	return truncateRunes(strings.TrimSpace(text), maxRunes)
 }
 
 func isRawTranscriptHit(hit engine.SearchHit) bool {
@@ -169,10 +157,7 @@ func isRawTranscriptHit(hit engine.SearchHit) bool {
 	if strings.Contains(lowerHead, "lesson-type:") || strings.Contains(lowerHead, "# session learning") {
 		return false
 	}
-	if strings.Contains(lowerHead, "session id:") {
-		return true
-	}
-	return false
+	return strings.Contains(lowerHead, "session id:")
 }
 
 func extractStringSlice(raw any) []string {
@@ -239,10 +224,6 @@ type budgetedMarkdown struct {
 	maxRunes  int
 }
 
-func newBudgetedMarkdown(maxRunes int) *budgetedMarkdown {
-	return &budgetedMarkdown{maxRunes: maxRunes}
-}
-
 func (b *budgetedMarkdown) remaining() int {
 	return b.maxRunes - b.usedRunes
 }
@@ -252,7 +233,7 @@ func (b *budgetedMarkdown) writeRaw(text string) {
 	b.usedRunes += utf8.RuneCountInString(text)
 }
 
-func (b *budgetedMarkdown) addSection(header string, items []string, allowTruncateLast bool) {
+func (b *budgetedMarkdown) addSection(header string, items []string) {
 	if len(items) == 0 || b.remaining() <= 0 {
 		return
 	}
@@ -265,47 +246,25 @@ func (b *budgetedMarkdown) addSection(header string, items []string, allowTrunca
 		return
 	}
 
-	wroteHeader := false
 	for _, rawItem := range items {
 		item := strings.TrimSpace(rawItem)
 		if item == "" {
 			continue
 		}
-		sep := ""
-		if wroteHeader {
-			sep = "\n"
-		}
-		needPrefix := 0
-		if !wroteHeader {
-			needPrefix = prefixRunes
-		}
-		avail := b.remaining() - needPrefix - utf8.RuneCountInString(sep)
-		if avail <= 0 {
+		available := b.remaining() - prefixRunes
+		if available <= 0 {
 			return
 		}
-		itemRunes := utf8.RuneCountInString(item)
-		if itemRunes <= avail {
-			if !wroteHeader {
+		if utf8.RuneCountInString(item) > available {
+			if available >= minTruncatedPassageChars {
 				b.writeRaw(prefix)
-				wroteHeader = true
-			} else {
-				b.writeRaw(sep)
+				b.writeRaw(truncateWithEllipsis(item, available))
 			}
-			b.writeRaw(item)
-			continue
+			return
 		}
-		if allowTruncateLast && avail >= minTruncatedPassageChars {
-			clipped := truncateWithEllipsis(item, avail)
-			if clipped != "" {
-				if !wroteHeader {
-					b.writeRaw(prefix)
-				} else {
-					b.writeRaw(sep)
-				}
-				b.writeRaw(clipped)
-			}
-		}
-		return
+		b.writeRaw(prefix)
+		b.writeRaw(item)
+		prefix, prefixRunes = "\n", 1
 	}
 }
 
@@ -324,31 +283,24 @@ func formatRecallContext(hits []engine.SearchHit, gc *engine.GraphSearchContext,
 	if ordinaryHook && len(filteredHits) == 0 {
 		return ""
 	}
-	doc := newBudgetedMarkdown(maxChars)
+	doc := budgetedMarkdown{maxRunes: maxChars}
 
-	// 1. Conflicts / Updates (highest priority, deduplicated, project dataset ahead of common).
 	if gc != nil && !ordinaryHook {
+		orderedEntities := orderProjectFirst(gc.Entities, opts.CommonDatasetID, func(item engine.GraphSearchEntity) string { return item.DatasetID })
 		var rawConflicts []string
 		for _, conflict := range orderProjectFirst(gc.Conflicts, opts.CommonDatasetID, func(item engine.GraphSearchConflict) string { return item.DatasetID }) {
 			rawConflicts = append(rawConflicts, conflict.Text)
 		}
-		for _, entity := range orderProjectFirst(gc.Entities, opts.CommonDatasetID, func(item engine.GraphSearchEntity) string { return item.DatasetID }) {
+		for _, entity := range orderedEntities {
 			rawConflicts = append(rawConflicts, entity.Conflicts...)
 		}
 		conflicts := dedupeTrimmedStrings(rawConflicts)
-		if len(conflicts) > 0 {
-			lines := make([]string, 0, len(conflicts))
-			for _, conflict := range conflicts {
-				lines = append(lines, "- "+truncateWithEllipsis(conflict, maxPassage))
-			}
-			doc.addSection("## Conflicts & Updates", lines, true)
+		for i, conflict := range conflicts {
+			conflicts[i] = "- " + truncateWithEllipsis(conflict, maxPassage)
 		}
-	}
+		doc.addSection("## Conflicts & Updates", conflicts)
 
-	// 2. Relevant entities & Related facts (denoised; project dataset ordered ahead of common).
-	if gc != nil && !ordinaryHook {
 		renderedEdges := make(map[string]bool)
-		orderedEntities := orderProjectFirst(gc.Entities, opts.CommonDatasetID, func(item engine.GraphSearchEntity) string { return item.DatasetID })
 		entityBlocks := make([]string, 0, len(orderedEntities))
 		for _, entity := range orderedEntities {
 			name := strings.TrimSpace(entity.Name)
@@ -385,7 +337,7 @@ func formatRecallContext(hits []engine.SearchHit, gc *engine.GraphSearchContext,
 			}
 			entityBlocks = append(entityBlocks, header+"\n"+strings.Join(edgeLines, "\n"))
 		}
-		doc.addSection("## Relevant Entities", entityBlocks, true)
+		doc.addSection("## Relevant Entities", entityBlocks)
 
 		orderedFacts := orderProjectFirst(gc.Facts, opts.CommonDatasetID, func(item engine.GraphSearchFact) string { return item.DatasetID })
 		factLines := make([]string, 0, len(orderedFacts))
@@ -398,17 +350,12 @@ func formatRecallContext(hits []engine.SearchHit, gc *engine.GraphSearchContext,
 			seenFacts[text] = true
 			factLines = append(factLines, "- "+truncateWithEllipsis(text, maxPassage))
 		}
-		doc.addSection("## Related Facts", factLines, true)
-	}
-
-	// 3. Active session guidance.
-	if gc != nil && !ordinaryHook {
+		doc.addSection("## Related Facts", factLines)
 		if guidance := stripLeadingHeading(gc.SessionGuidance, "## Active Session Guidance"); guidance != "" {
-			doc.addSection("## Active Session Guidance", []string{truncateWithEllipsis(guidance, maxPassage)}, true)
+			doc.addSection("## Active Session Guidance", []string{truncateWithEllipsis(guidance, maxPassage)})
 		}
 	}
 
-	// 4. Project distilled memories before raw transcripts; 5. Cross-project common reference.
 	var distilledProject, rawProject, commonHits []engine.SearchHit
 	for _, hit := range filteredHits {
 		if opts.CommonDatasetID != "" && hit.DatasetID == opts.CommonDatasetID {
@@ -422,18 +369,12 @@ func formatRecallContext(hits []engine.SearchHit, gc *engine.GraphSearchContext,
 		}
 	}
 
-	if lines := formatHitPassages(distilledProject, maxPassage); len(lines) > 0 {
-		doc.addSection("## Project Memories", lines, true)
-	}
+	doc.addSection("## Project Memories", formatHitPassages(distilledProject, maxPassage))
 	if !ordinaryHook {
-		if lines := formatHitPassages(rawProject, maxPassage); len(lines) > 0 {
-			doc.addSection("## Project Transcripts", lines, true)
-		}
+		doc.addSection("## Project Transcripts", formatHitPassages(rawProject, maxPassage))
 	}
-	if lines := formatHitPassages(commonHits, maxPassage); len(lines) > 0 {
-		header := "## Common Reference\n> Project conventions take precedence over common reference."
-		doc.addSection(header, lines, true)
-	}
+	const commonHeading = "## Common Reference\n> Project conventions take precedence over common reference."
+	doc.addSection(commonHeading, formatHitPassages(commonHits, maxPassage))
 
 	return strings.TrimSpace(doc.buf.String())
 }

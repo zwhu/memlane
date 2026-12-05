@@ -162,7 +162,7 @@ func validateProjectInitialACL(ctx context.Context, db sqlReader, projectID stri
 }
 
 func (s *Store) GetAgent(ctx context.Context, id string) (Agent, error) {
-	return scanAgent(s.Reader().QueryRowContext(ctx, `SELECT `+agentColumns+` FROM agents WHERE id=?`, id))
+	return queryRow(ctx, s.Reader(), scanAgent, `SELECT `+agentColumns+` FROM agents WHERE id=?`, id)
 }
 
 func (s *Store) ListAgents(ctx context.Context, includeArchived bool) ([]Agent, error) {
@@ -254,8 +254,8 @@ func (s *Store) CreateProjectWithACL(ctx context.Context, p Project, initialACL 
 		if err := validateProjectInitialACL(ctx, tx, p.ID, protected, initialACL); err != nil {
 			return err
 		}
-		var existing bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM projects WHERE id=? AND status<>'unbound')`, p.ID).Scan(&existing); err != nil {
+		existing, err := queryScalar[bool](ctx, tx, `SELECT EXISTS(SELECT 1 FROM projects WHERE id=? AND status<>'unbound')`, p.ID)
+		if err != nil {
 			return err
 		}
 		if existing {
@@ -296,25 +296,20 @@ func (s *Store) CreateProjectWithACL(ctx context.Context, p Project, initialACL 
 
 func (s *Store) SetProjectAutoCaptureWithMeta(ctx context.Context, id string, enabled bool, actor, reason string) (Project, error) {
 	actor = defaultText(actor, "user")
-	if reason == "" {
-		reason = "user_disabled"
-		if enabled {
-			reason = "user_enabled"
-		}
+	if enabled {
+		reason = defaultText(reason, "user_enabled")
+	} else {
+		reason = defaultText(reason, "user_disabled")
 	}
-	var p Project
-	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
+	return writeValue(ctx, s, func(tx *sql.Tx) (Project, error) {
 		now := NowUTCMicro()
 		if err := execSQL(ctx, tx, `UPDATE projects SET auto_capture=?,auto_capture_version=auto_capture_version+1,
 			auto_capture_updated_at=?,auto_capture_actor=?,auto_capture_reason=?,updated_at=?
 			WHERE id=? AND kind='project' AND status='active' AND auto_capture<>?`, enabled, now, actor, reason, now, id, enabled); err != nil {
-			return err
+			return Project{}, err
 		}
-		var err error
-		p, err = getUnifiedProject(ctx, tx, id)
-		return err
+		return getUnifiedProject(ctx, tx, id)
 	})
-	return p, err
 }
 
 func (s *Store) SetProjectAutoCapture(ctx context.Context, id string, enabled bool) (Project, error) {
@@ -340,9 +335,7 @@ func (s *Store) ListACLOverrides(ctx context.Context, kind, id string) ([]ACLOve
 }
 
 func (s *Store) ClearRemovedSessionOwners(ctx context.Context, dataset string) error {
-	return s.WriteTx(ctx, func(tx *sql.Tx) error {
-		return execSQL(ctx, tx, `DELETE FROM ops_records WHERE kind='removed_owner' AND scope_id=?`, dataset)
-	})
+	return s.write(ctx, `DELETE FROM ops_records WHERE kind='removed_owner' AND scope_id=?`, dataset)
 }
 
 func (s *Store) GetSessionBinding(ctx context.Context, key string) (SessionBinding, error) {

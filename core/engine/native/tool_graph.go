@@ -39,19 +39,24 @@ func (t toolGraphTrace) persisted() bool {
 	return t.state == ToolGraphStateIndexed || t.state == ToolGraphStateSkipped
 }
 
+const toolGraphReadPrefix = `WITH tool_traces AS (
+SELECT entry_id AS id,dataset_id,` + messageUserSQL + ` AS user_id,session_id,'trace' AS kind,` + messageContentSQL + ` AS payload_json,event_at AS created_at,
+coalesce(json_extract(meta_json,'$.content_hash'),json_extract(meta_json,'$.payload_sha256'),'') AS content_hash,
+coalesce(json_extract(meta_json,'$.context_date'),'') AS context_date,
+coalesce(json_extract(meta_json,'$.tool_graph.state'),'pending') AS tool_graph_state,
+coalesce(json_extract(meta_json,'$.tool_graph.doc_id'),'') AS tool_graph_doc_id
+FROM messages WHERE kind='capture_trace' AND archive_state='available' AND capture_phase='saved' AND entry_id<>''
+) `
+
 func (e *Engine) readToolGraphTraces(ctx context.Context, tx *sql.Tx, scope engine.Scope, sessions, excluded []string) ([]toolGraphTrace, error) {
-	rows, err := tx.QueryContext(ctx, e.toolGraphReadPrefix()+`SELECT id,content_hash,tool_graph_state,tool_graph_doc_id,session_id
+	return sqliteutil.Query(ctx, tx, func(rows *sql.Rows) (t toolGraphTrace, err error) {
+		err = rows.Scan(&t.id, &t.hash, &t.state, &t.documentID, &t.sessionID)
+		return
+	}, toolGraphReadPrefix+`SELECT id,content_hash,tool_graph_state,tool_graph_doc_id,session_id
  FROM tool_traces WHERE dataset_id=? AND kind='trace' AND (?='' OR user_id=?)
  AND (? OR session_id IN (SELECT value FROM json_each(?)))
  AND (? OR id NOT IN (SELECT value FROM json_each(?)))
  ORDER BY session_id,created_at,id`, scope.DatasetID, scope.UserID, scope.UserID, len(sessions) == 0, jsonList(sessions), len(excluded) == 0, jsonList(excluded))
-	if err != nil {
-		return nil, err
-	}
-	return sqliteutil.CollectRows(rows, func(rows *sql.Rows) (t toolGraphTrace, err error) {
-		err = rows.Scan(&t.id, &t.hash, &t.state, &t.documentID, &t.sessionID)
-		return
-	})
 }
 
 func contiguousPersistedPrefix(traces []toolGraphTrace) int {
@@ -102,7 +107,7 @@ func (e *Engine) PreviewToolGraph(ctx context.Context, req engine.ToolGraphPrevi
 		return out, engine.ErrInvalidArgument
 	}
 	out.Sessions = []engine.ToolGraphSessionPreview{}
-	err = e.store.WithReadTx(ctx, func(tx *sql.Tx) error {
+	err = e.readTx(ctx, func(tx *sql.Tx) error {
 		traces, err := e.readToolGraphTraces(ctx, tx, req.Scope, req.SessionIDs, req.ExcludedEntryIDs)
 		if err != nil {
 			return err
@@ -151,7 +156,7 @@ func (e *Engine) PreviewToolGraph(ctx context.Context, req engine.ToolGraphPrevi
 }
 
 func (e *Engine) readToolGraphEntryCoverage(ctx context.Context, tx *sql.Tx, req engine.ToolGraphPreviewRequest) (map[string]bool, error) {
-	rows, err := tx.QueryContext(ctx, e.toolGraphReadPrefix()+`SELECT id,tool_graph_state IN ('indexed','skipped') FROM tool_traces
+	rows, err := tx.QueryContext(ctx, toolGraphReadPrefix+`SELECT id,tool_graph_state IN ('indexed','skipped') FROM tool_traces
  WHERE dataset_id=? AND kind='trace' AND (?='' OR user_id=?)
  AND (? OR session_id IN (SELECT value FROM json_each(?))) AND id IN (SELECT value FROM json_each(?))
  AND (? OR id NOT IN (SELECT value FROM json_each(?)))`,
@@ -200,12 +205,14 @@ func (e *Engine) ToolGraphBatch(ctx context.Context, req engine.ToolGraphBatchRe
 	if strings.TrimSpace(req.Scope.DatasetID) == "" {
 		return out, engine.ErrInvalidArgument
 	}
+	var model modelSnapshot
 	switch req.Action {
 	case "prepare":
 		err = e.prepareToolGraphBatch(ctx, req, &out)
 		return out, err
 	case "run":
-		ctx, model, done, err := e.admitExtraction(ctx, req.ExpectedModelDigest)
+		var done func()
+		ctx, model, done, err = e.admitExtraction(ctx, req.ExpectedModelDigest)
 		if err != nil {
 			return out, err
 		}
@@ -213,32 +220,29 @@ func (e *Engine) ToolGraphBatch(ctx context.Context, req engine.ToolGraphBatchRe
 		if err := validateToolGraphBatchRequest(req); err != nil {
 			return out, err
 		}
-		unlock, err := e.datasetLocks.acquire(ctx, req.Scope.DatasetID)
-		if err != nil {
-			return out, err
-		}
-		defer unlock()
-		if req.BeforeStart != nil {
-			if err := req.BeforeStart(ctx); err != nil {
-				return out, err
-			}
-		}
-		_, err = e.v30RunToolGraphBatch(ctx, req, extractionLanguage(model, req.OutputLanguage), &out)
-		return out, err
 	case "cleanup":
 		if req.Batch == nil || strings.TrimSpace(req.Batch.DocumentID) == "" {
 			return out, engine.ErrInvalidArgument
 		}
-		unlock, err := e.datasetLocks.acquire(ctx, req.Scope.DatasetID)
-		if err != nil {
-			return out, err
-		}
-		defer unlock()
-		err = e.v30CleanupToolGraph(ctx, req, &out)
-		return out, err
 	default:
 		return out, engine.ErrInvalidArgument
 	}
+	unlock, err := e.datasetLocks.acquire(ctx, req.Scope.DatasetID)
+	if err != nil {
+		return out, err
+	}
+	defer unlock()
+	if req.Action == "cleanup" {
+		err = e.cleanupToolGraph(ctx, req, &out)
+		return out, err
+	}
+	if req.BeforeStart != nil {
+		if err := req.BeforeStart(ctx); err != nil {
+			return out, err
+		}
+	}
+	_, err = e.runToolGraphBatch(ctx, req, extractionLanguage(model, req.OutputLanguage), &out)
+	return out, err
 }
 
 func extractionLanguage(model modelSnapshot, language string) modelSnapshot {
@@ -260,13 +264,7 @@ func toolGraphTraceIDs(traces []toolGraphTrace) []string {
 }
 
 func (e *Engine) loadToolGraphBodies(ctx context.Context, tx *sql.Tx, ds string, traces []toolGraphTrace) ([]RawEntryRow, error) {
-	rows, err := tx.QueryContext(ctx, e.toolGraphReadPrefix()+`SELECT id,payload_json,context_date,created_at FROM tool_traces
- WHERE dataset_id=? AND kind='trace' AND id IN (SELECT value FROM json_each(?)) ORDER BY created_at,id`,
-		ds, jsonList(toolGraphTraceIDs(traces)))
-	if err != nil {
-		return nil, err
-	}
-	return sqliteutil.CollectRows(rows, func(rows *sql.Rows) (r RawEntryRow, err error) {
+	return sqliteutil.Query(ctx, tx, func(rows *sql.Rows) (r RawEntryRow, err error) {
 		var payload string
 		if err = rows.Scan(&r.ID, &payload, &r.ContextDate, &r.CreatedAt); err != nil {
 			return r, err
@@ -274,7 +272,9 @@ func (e *Engine) loadToolGraphBodies(ctx context.Context, tx *sql.Tx, ds string,
 		r.Kind = RawEntryKindTrace
 		r.Payload, err = parseTracePayload(payload)
 		return
-	})
+	}, toolGraphReadPrefix+`SELECT id,payload_json,context_date,created_at FROM tool_traces
+ WHERE dataset_id=? AND kind='trace' AND id IN (SELECT value FROM json_each(?)) ORDER BY created_at,id`,
+		ds, jsonList(toolGraphTraceIDs(traces)))
 }
 
 func formatToolGraphBatchText(session string, start int, traces []RawEntryRow) string {
@@ -302,7 +302,7 @@ func (e *Engine) prepareToolGraphBatch(ctx context.Context, req engine.ToolGraph
 	if review.SessionID == "" || review.Total <= 0 || review.Prefix == "" || req.Start < 0 || req.Offset < 0 {
 		return engine.ErrInvalidArgument
 	}
-	return e.store.WithReadTx(ctx, func(tx *sql.Tx) error {
+	return e.readTx(ctx, func(tx *sql.Tx) error {
 		traces, err := e.readToolGraphTraces(ctx, tx, req.Scope, []string{review.SessionID}, req.ExcludedEntryIDs)
 		if err != nil {
 			return err
@@ -340,14 +340,18 @@ func (e *Engine) prepareToolGraphBatch(ctx context.Context, req engine.ToolGraph
 	})
 }
 
-func validateToolGraphBatchPrefix(traces []toolGraphTrace, req engine.ToolGraphBatchRequest) error {
+func (e *Engine) readReviewedToolGraphBatch(ctx context.Context, tx *sql.Tx, req engine.ToolGraphBatchRequest) ([]toolGraphTrace, error) {
 	batch, review := req.Batch, req.Review
+	traces, err := e.readToolGraphTraces(ctx, tx, req.Scope, []string{batch.SessionID}, req.ExcludedEntryIDs)
+	if err != nil {
+		return nil, err
+	}
 	if batch.End > len(traces) ||
 		batch.Prefix != "" && tracePrefixDigest(traces[:batch.End]) != batch.Prefix ||
 		review.Prefix != "" && !reviewedToolGraphPrefix(traces, review) {
-		return toolGraphScopeChanged()
+		return nil, toolGraphScopeChanged()
 	}
-	return nil
+	return traces[batch.Start:batch.End], nil
 }
 
 type toolGraphBatchInput struct {
@@ -359,15 +363,11 @@ type toolGraphBatchInput struct {
 
 func (e *Engine) readToolGraphBatch(ctx context.Context, req engine.ToolGraphBatchRequest, out *engine.ToolGraphBatchResult) (input toolGraphBatchInput, err error) {
 	batch, ds := req.Batch, req.Scope.DatasetID
-	err = e.store.WithReadTx(ctx, func(tx *sql.Tx) error {
-		traces, err := e.readToolGraphTraces(ctx, tx, req.Scope, []string{batch.SessionID}, req.ExcludedEntryIDs)
+	err = e.readTx(ctx, func(tx *sql.Tx) error {
+		traces, err := e.readReviewedToolGraphBatch(ctx, tx, req)
 		if err != nil {
 			return err
 		}
-		if err := validateToolGraphBatchPrefix(traces, req); err != nil {
-			return err
-		}
-		traces = traces[batch.Start:batch.End]
 		input.ids = toolGraphTraceIDs(traces)
 		bodies, err := e.loadToolGraphBodies(ctx, tx, ds, traces)
 		if err != nil {
@@ -434,9 +434,9 @@ func requireAffectedRows(res sql.Result, err error, want int, mismatch error) er
 	return err
 }
 
-func setToolGraphCleanupReceipt(out *engine.ToolGraphBatchResult, reverted int64, deleted, dataRemaining bool) error {
+func setToolGraphCleanupReceipt(out *engine.ToolGraphBatchResult, dataRemaining bool) error {
 	data, err := json.Marshal(map[string]any{"status": out.Outcome, "data_id": out.DocumentID, "dataset_id": out.DatasetID,
-		"data_remaining": dataRemaining, "reverted_traces": reverted, "deleted_document": deleted})
+		"data_remaining": dataRemaining, "reverted_traces": 0, "deleted_document": false})
 	out.CleanupReceipt = data
 	return err
 }
@@ -458,21 +458,17 @@ func (e *Engine) extractToolGraph(ctx context.Context, req engine.ExtractRequest
 	defer done()
 	model = extractionLanguage(model, req.OutputLanguage)
 
-	if err := e.store.WithReadTx(ctx, func(tx *sql.Tx) error { return e.requireToolGraphDataset(ctx, tx, ds) }); err != nil {
+	if err := e.readTx(ctx, func(tx *sql.Tx) error {
+		_, err := activeProjectID(ctx, tx, ds)
+		return err
+	}); err != nil {
 		return out, err
 	}
 	if err := authorizeExtractWork(ctx, req); err != nil {
 		return out, err
 	}
-	if req.OnDispatched != nil {
-		if err := req.OnDispatched(); err != nil {
-			return out, err
-		}
-	}
-	if req.OnEnginePhase != nil {
-		if err := req.OnEnginePhase("engine_waiting"); err != nil {
-			return out, err
-		}
+	if err := dispatchExtraction(req, "engine_waiting"); err != nil {
+		return out, err
 	}
 	unlock, err := e.datasetLocks.acquire(ctx, ds)
 	if err != nil {
@@ -486,10 +482,8 @@ func (e *Engine) extractToolGraph(ctx context.Context, req engine.ExtractRequest
 	if err != nil {
 		return out, err
 	}
-	if req.OnEnginePhase != nil {
-		if err := req.OnEnginePhase("engine_started"); err != nil {
-			return out, err
-		}
+	if err := reportExtractionPhase(req, "engine_started"); err != nil {
+		return out, err
 	}
 
 	out = engine.ExtractResult{ModelDigest: model.ModelDigest, TouchedDocIDs: []string{}}
@@ -506,8 +500,8 @@ func (e *Engine) extractToolGraph(ctx context.Context, req engine.ExtractRequest
 }
 
 func (e *Engine) planToolGraphExtraction(ctx context.Context, req engine.ExtractRequest) (reviews []engine.ToolGraphSessionPreview, covered []string, err error) {
-	err = e.store.WithReadTx(ctx, func(tx *sql.Tx) error {
-		if err := e.requireToolGraphDataset(ctx, tx, req.Scope.DatasetID); err != nil {
+	err = e.readTx(ctx, func(tx *sql.Tx) error {
+		if _, err := activeProjectID(ctx, tx, req.Scope.DatasetID); err != nil {
 			return err
 		}
 		sessions := req.SessionIDs
@@ -574,7 +568,7 @@ func (e *Engine) extractToolGraphSession(ctx context.Context, scope engine.Scope
 			run.OperationID = "direct:" + run.Batch.DocumentID
 		}
 		receipt := toolGraphBatchResult(run)
-		input, err := e.v30RunToolGraphBatch(ctx, run, model, &receipt)
+		input, err := e.runToolGraphBatch(ctx, run, model, &receipt)
 		if err != nil {
 			return err
 		}
@@ -585,4 +579,83 @@ func (e *Engine) extractToolGraphSession(ctx context.Context, scope engine.Scope
 		req.Start = prepared.Batch.End
 	}
 	return nil
+}
+
+func (e *Engine) runToolGraphBatch(ctx context.Context, req engine.ToolGraphBatchRequest, model modelSnapshot, out *engine.ToolGraphBatchResult) (toolGraphBatchInput, error) {
+	input, err := e.readToolGraphBatch(ctx, req, out)
+	if err != nil {
+		return input, err
+	}
+	if input.alreadyCompleted {
+		out.Outcome, out.WatermarkConfirmed, out.Skipped = "completed", true, !input.indexed
+		return input, nil
+	}
+	ds, doc := req.Scope.DatasetID, req.Batch.DocumentID
+	runID, stamp := uuid.NewString(), nowText()
+	calls := 0
+	run := structuredRun{engine: e, model: model, calls: &calls}
+	var graph graphOutput
+	if err := run.call(ctx, getPrompt("document_distill_and_graph"), input.text, "GraphExtraction", GraphExtractionSchema, &graph); err != nil {
+		return input, err
+	}
+	var diagnostics []engine.ExtractionDiagnostic
+	if err := e.filterSessionGraph(ctx, ds, &graph, nil, 1, &diagnostics); err != nil {
+		return input, err
+	}
+	input.indexed = len(graph.Edges) > 0
+	err = e.store.WriteTx(ctx, func(tx *sql.Tx) error {
+		selected, err := e.readReviewedToolGraphBatch(ctx, tx, req)
+		if err != nil {
+			return err
+		}
+		if !slices.Equal(toolGraphTraceIDs(selected), input.ids) || slices.ContainsFunc(selected, toolGraphTrace.persisted) {
+			return toolGraphScopeChanged()
+		}
+		state := ToolGraphStateSkipped
+		if input.indexed {
+			state = ToolGraphStateIndexed
+			hash := contentHash(input.text)
+			meta := jsonList(map[string]any{"node_set": input.nodeSet, "extract_state": "extracted", "origin_channel": "tool_graph"})
+			_, err := tx.ExecContext(ctx, `INSERT INTO memories(id,dataset_id,kind,title,content,content_hash,session_id,effective_date,source_message_ids_json,meta_json,created_at,updated_at,sort_ts_desc_key)
+VALUES(?,?,'memory','Tool graph',?,?,?,?,?,?,?,?,?)`, doc, ds, input.text, hash, req.Batch.SessionID, input.date, jsonList(input.ids), meta, stamp, stamp, v30SortTSDescKey(stamp))
+			if err != nil {
+				return err
+			}
+			if err := indexMemory(ctx, tx, ds, doc, "memory", "Tool graph", input.text, nil, nil); err != nil {
+				return err
+			}
+			if err := storeGraph(ctx, tx, ds, doc, hash, input.date, graph, 0); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO ops_records(id,kind,scope_id,subject_id,ref_id,status,payload_json,created_at,updated_at)
+VALUES(?,'tool_graph_job',?,?,?,'committed',json_object('indexed',?,'model_calls',?),?,?)`, runID, ds, req.Batch.SessionID, doc, input.indexed, calls, stamp, stamp); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, `UPDATE messages SET meta_json=json_set(meta_json,'$.tool_graph',json_object('state',?,'doc_id',?,'op_id',?,'updated_at',?)),updated_at=?
+WHERE dataset_id=? AND session_id=? AND kind='capture_trace' AND archive_state='available' AND (?='' OR coalesce(nullif(json_extract(meta_json,'$.engine_user_id'),''),user_id)=?) AND entry_id IN (SELECT value FROM json_each(?))`,
+			state, doc, req.OperationID, stamp, stamp, ds, req.Batch.SessionID, req.Scope.UserID, req.Scope.UserID, jsonList(input.ids))
+		return requireAffectedRows(res, err, len(input.ids), toolGraphScopeChanged())
+	})
+	if err != nil {
+		return input, err
+	}
+	out.Outcome, out.WatermarkConfirmed, out.PipelineRunID, out.Skipped = "completed", true, runID, !input.indexed
+	return input, nil
+}
+
+func (e *Engine) cleanupToolGraph(ctx context.Context, req engine.ToolGraphBatchRequest, out *engine.ToolGraphBatchResult) error {
+	var run string
+	var indexed bool
+	err := e.store.Reader().QueryRowContext(ctx, `SELECT id,coalesce(json_extract(payload_json,'$.indexed'),0) FROM ops_records
+WHERE kind='tool_graph_job' AND scope_id=? AND ref_id=? AND status='committed'`, req.Scope.DatasetID, req.Batch.DocumentID).Scan(&run, &indexed)
+	if isMissing(err) {
+		out.Outcome = "absent"
+		return setToolGraphCleanupReceipt(out, false)
+	}
+	if err != nil {
+		return err
+	}
+	out.Outcome, out.WatermarkConfirmed, out.PipelineRunID, out.Skipped = "completed", true, run, !indexed
+	return setToolGraphCleanupReceipt(out, indexed)
 }

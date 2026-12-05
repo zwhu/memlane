@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/zwhu/memlane/core/domain"
@@ -62,8 +64,7 @@ func (s *Server) planConnection(ctx context.Context, id string, revision int) (c
 		RequiresReload: true, PreserveOthers: true,
 	}}
 	if a.Archived || a.RetiredAt != "" {
-		p.view.Blockers = []string{"connection_target_unavailable"}
-		return p, nil
+		return p.blocked("connection_target_unavailable"), nil
 	}
 	discovery := s.cfg.DiscoveryOptions
 	if discovery.Home == "" {
@@ -83,16 +84,13 @@ func (s *Server) planConnection(ctx context.Context, id string, revision int) (c
 	for _, detected := range agents.DetectHosts(discovery) {
 		if detected.Kind == kind {
 			host = detected
-			if a.HostProfile != "" {
-				host.ProfileDir = a.HostProfile
-			}
+			host.ProfileDir = cmp.Or(a.HostProfile, detected.ProfileDir)
 			break
 		}
 	}
 	p.view.Kind = kind
 	if hooks.CanonicalHost(kind) == "" || host.ProfileDir == "" {
-		p.view.Blockers = []string{"connection_target_unavailable"}
-		return p, nil
+		return p.blocked("connection_target_unavailable"), nil
 	}
 	if a.ID == "" {
 		a, err = s.findConnectionAgent(ctx, domain.Agent{Kind: kind, HostProfile: host.ProfileDir})
@@ -102,26 +100,23 @@ func (s *Server) planConnection(ctx context.Context, id string, revision int) (c
 	}
 	if !host.Detected {
 		if _, err := os.Stat(host.ProfileDir); a.ID == "" || errors.Is(err, os.ErrNotExist) {
-			p.view.Blockers = []string{"connection_target_unavailable"}
-			return p, nil
+			return p.blocked("connection_target_unavailable"), nil
 		}
 	}
 	storeRoot := filepath.Dir(s.store.Path())
 	keyFile, legacyKey := hooks.BoundAgentKeyPath(storeRoot, kind, host.ProfileDir, a.KeyFile)
 	p.legacyKey = legacyKey
 	registered := a.ID != ""
-	p.row = connectionView{ID: id, Kind: kind, Detected: host.Detected, Version: host.Version,
-		Registered: registered, Profile: host.ProfileDir}
+	p.row = newConnectionRow(id, kind, host.ProfileDir, host, registered)
 	if !registered {
 		a = domain.Agent{ID: id, Kind: kind, Name: kind, DefaultAccess: domain.AccessNone}
 	}
 	a.KeyFile, a.HostProfile = keyFile, host.ProfileDir
 	p.agent = a
-	p.view.RequiresTrust = kind == agents.HostCodex || kind == agents.HostTraeX
+	p.view.RequiresTrust = managedHookLayouts[kind].requiresTrust
 	binary := s.hookBinaryPath(kind, host.ProfileDir)
 	if kind != agents.HostPi && binary == "" {
-		p.view.Blockers = []string{"binary_unavailable"}
-		return p, nil
+		return p.blocked("binary_unavailable"), nil
 	}
 	p.opts = hooks.InstallOptions{Host: kind, ProfileDir: host.ProfileDir, HomeDir: discovery.Home,
 		BinaryPath: binary, GatewayURL: s.cfg.GatewayURL, KeyFile: keyFile,
@@ -131,16 +126,14 @@ func (s *Server) planConnection(ctx context.Context, id string, revision int) (c
 	p.edit, err = hooks.InstallHostConfig(p.opts)
 	switch {
 	case errors.Is(err, hooks.ErrConflictBlocked):
-		p.view.Blockers = []string{"third_party_conflict"}
 		var details []string
 		for _, conflict := range p.edit.Conflicts.ThirdPartyConflicts {
 			details = append(details, fmt.Sprintf("%s（%s）", conflict.EntryName, conflict.ConfigPath))
 		}
 		p.view.Summary = strings.Join(details, "、")
-		return p, nil
+		return p.blocked("third_party_conflict"), nil
 	case err != nil:
-		p.view.Blockers = []string{"connection_config_unreadable"}
-		return p, nil
+		return p.blocked("connection_config_unreadable"), nil
 	}
 	bindingPath := ""
 	if kind != agents.HostPi {
@@ -150,8 +143,7 @@ func (s *Server) planConnection(ctx context.Context, id string, revision int) (c
 			p.binding, err = hooks.PlanHookBindingUpsert(bindingPath, storeRoot, p.opts.GatewayURL, []hooks.HookBindingUpdate{update}, false)
 		}
 		if err != nil {
-			p.view.Blockers = []string{"hook_binding_update_failed"}
-			return p, nil
+			return p.blocked("hook_binding_update_failed"), nil
 		}
 		p.view.Target = managedHooksPath(kind, host.ProfileDir)
 	}
@@ -188,6 +180,11 @@ func (s *Server) planConnection(ctx context.Context, id string, revision int) (c
 	}
 	p.view.Status = p.row.Status
 	return p, nil
+}
+
+func (p connectionPlan) blocked(code string) connectionPlan {
+	p.view.OK, p.view.Blockers = false, []string{code}
+	return p
 }
 
 // Both digests cover file paths, their reviewed contents, and the binding target.
@@ -264,13 +261,12 @@ func (s *Server) reviewConnection(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	targetID := r.PathValue("id")
-	for _, row := range rows {
-		if row.ID == targetID || row.Kind == targetID {
-			writeJSON(w, http.StatusOK, map[string]any{"revision": revision, "operation_id": in.OperationID, "connection": row})
-			return
-		}
+	index := slices.IndexFunc(rows, func(row connectionView) bool { return row.ID == targetID || row.Kind == targetID })
+	if index < 0 {
+		writeDomainError(w, domain.ErrNotFound)
+		return
 	}
-	writeDomainError(w, domain.ErrNotFound)
+	writeJSON(w, http.StatusOK, map[string]any{"revision": revision, "operation_id": in.OperationID, "connection": rows[index]})
 }
 
 type connectionRequest struct {
@@ -329,14 +325,7 @@ func (s *Server) mutateConnection(w http.ResponseWriter, r *http.Request, action
 				writeConnectionConflict(w, "connection_operation_ambiguous_requires_review", previous.Phase)
 			} else {
 				if action == "prepare" && previous.Outcome == "applied" {
-					var reply struct{ Connection connectionView }
-					if json.Unmarshal(previous.Reply, &reply) == nil && reply.Connection.Preview != nil {
-						key := reply.Connection.ID
-						if plan, planErr := s.planConnection(ctx, id, defaults.Revision); planErr == nil && plan.agent.ID != "" {
-							key = plan.agent.ID
-						}
-						s.preparedConnections[key] = reply.Connection.Preview
-					}
+					s.restorePreparedConnection(ctx, id, defaults.Revision, previous.Reply)
 				}
 				writeJSON(w, previous.HTTPStatus, previous.Reply)
 			}
@@ -364,8 +353,7 @@ func (s *Server) mutateConnection(w http.ResponseWriter, r *http.Request, action
 		return
 	}
 	if repair && plan.view.Kind != agents.HostTraeIDE {
-		plan.view.OK = false
-		plan.view.Blockers = []string{"connection_target_unavailable"}
+		plan = plan.blocked("connection_target_unavailable")
 	}
 	if in.DryRun {
 		writeJSON(w, http.StatusOK, plan.repairView())
@@ -377,7 +365,7 @@ func (s *Server) mutateConnection(w http.ResponseWriter, r *http.Request, action
 	}
 	if action == "prepare" {
 		s.preparedConnections[plan.agent.ID] = &plan.view.codexConnectionPreviewView
-		plan.row.Status, plan.row.Preview = "prepared", s.preparedConnections[plan.agent.ID]
+		plan.row.Status, plan.row.Preview = "prepared", &plan.view.codexConnectionPreviewView
 	} else {
 		reviewed := in.ProposedSHA
 		if repair {
@@ -438,6 +426,18 @@ func (s *Server) mutateConnection(w http.ResponseWriter, r *http.Request, action
 	finish(http.StatusOK, result)
 }
 
+func (s *Server) restorePreparedConnection(ctx context.Context, id string, revision int, raw json.RawMessage) {
+	var reply struct{ Connection connectionView }
+	if json.Unmarshal(raw, &reply) != nil || reply.Connection.Preview == nil {
+		return
+	}
+	key := reply.Connection.ID
+	if plan, err := s.planConnection(ctx, id, revision); err == nil {
+		key = cmp.Or(plan.agent.ID, key)
+	}
+	s.preparedConnections[key] = reply.Connection.Preview
+}
+
 func (p connectionPlan) repairView() map[string]any {
 	blockers := make([]map[string]string, 0, len(p.view.Blockers))
 	for _, blocker := range p.view.Blockers {
@@ -487,10 +487,11 @@ func (s *Server) applyConnection(ctx context.Context, p connectionPlan, op *stor
 		return nil
 	}
 	if p.binding.Path == "" {
-		if err := edit(nil); err != nil {
-			return err
-		}
-	} else if _, err := p.binding.ApplyMerged(hooks.NewHookBindingUpdate(p.opts, p.agent.ID, hooks.ManagedHooksVersion), edit); err != nil {
+		err = edit(nil)
+	} else {
+		_, err = p.binding.ApplyMerged(hooks.NewHookBindingUpdate(p.opts, p.agent.ID, hooks.ManagedHooksVersion), edit)
+	}
+	if err != nil {
 		return err
 	}
 	if _, err := hooks.InstallHostSkill(hooks.SkillInstallOptions{HomeDir: p.opts.HomeDir}); err != nil {

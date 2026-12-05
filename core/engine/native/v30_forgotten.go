@@ -4,13 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-
-	"github.com/google/uuid"
 )
 
 func (e *Engine) SyncForgottenIndex(ctx context.Context, tx *sql.Tx, dataset, restored string, superseded []string) error {
 	index := SearchIndexRepo{}
-	if err := v30ForgetMemoryIndexes(ctx, tx, dataset, superseded); err != nil {
+	if err := forgetMemoryIndexes(ctx, tx, dataset, superseded); err != nil {
 		return err
 	}
 	if err := index.deleteTx(ctx, tx, "dataset_id=? AND memory_id=?", dataset, restored); err != nil {
@@ -34,7 +32,7 @@ func (e *Engine) SyncForgottenIndex(ctx context.Context, tx *sql.Tx, dataset, re
 		}
 	}
 	texts := extractPhraseStrings(phrases)
-	if err := v30IndexMemory(ctx, tx, dataset, restored, kind, title, content, terms, texts); err != nil {
+	if err := indexMemory(ctx, tx, dataset, restored, kind, title, content, terms, texts); err != nil {
 		return err
 	}
 	for _, edge := range edges {
@@ -50,7 +48,7 @@ type forgottenEdge struct {
 	From, To entityOutput
 }
 
-func v30ForgetMemoryIndexes(ctx context.Context, tx *sql.Tx, dataset string, ids []string) error {
+func forgetMemoryIndexes(ctx context.Context, tx *sql.Tx, dataset string, ids []string) error {
 	if len(ids) == 0 {
 		return nil
 	}
@@ -86,19 +84,8 @@ func restoreForgottenEdge(ctx context.Context, tx *sql.Tx, edge forgottenEdge, d
 	if err != nil || edge.SourceID == edge.TargetID {
 		return err
 	}
-	var id, sources string
-	err = tx.QueryRowContext(ctx, `SELECT id,sources_json FROM graph_edges WHERE dataset_id=? AND src_id=? AND dst_id=?
- AND rel=? AND fact_text=? AND superseded_by IS NULL`, dataset, edge.SourceID, edge.TargetID, edge.Relation, edge.Fact).Scan(&id, &sources)
-	if err == nil {
-		edge.ID = id
-		if err := json.Unmarshal([]byte(sources), &edge.Sources); err != nil {
-			return err
-		}
-	} else {
-		if !isMissing(err) {
-			return err
-		}
-		edge.ID = uuid.NewString()
+	if err := loadActiveEdge(ctx, tx, &edge.GraphEdgeRecord); err != nil {
+		return err
 	}
 	edge.Sources = append(edge.Sources, source)
 	return repo.UpsertEdgeSourcesTx(ctx, tx, edge.GraphEdgeRecord)

@@ -67,19 +67,14 @@ func (h HTTPCompleter) completeAnthropic(ctx context.Context, req CompletionRequ
 			switch res.StatusCode {
 			case http.StatusBadRequest:
 				code = "invalid_request"
-				var rejected struct {
-					Error struct{ Type, Message string }
+				var rejected struct{ Type, Message string }
+				if err := readCompletionError(ctx, res, h.IdleReadTimeout, &rejected); err != nil {
+					return out, choice, err
 				}
-				data, readErr := readBodyWithIdleTimeout(ctx, body, 16384, h.IdleReadTimeout)
-				if readErr != nil {
-					return out, choice, readErr
-				}
-				if json.Unmarshal(data, &rejected) == nil {
-					message := strings.ToLower(rejected.Error.Message)
-					if rejected.Error.Type == "context_length_exceeded" || strings.Contains(message, "prompt is too long") ||
-						strings.Contains(message, "context window") {
-						code = "completion_input_limit"
-					}
+				message := strings.ToLower(rejected.Message)
+				if rejected.Type == "context_length_exceeded" || strings.Contains(message, "prompt is too long") ||
+					strings.Contains(message, "context window") {
+					code = "completion_input_limit"
 				}
 			case http.StatusRequestEntityTooLarge:
 				code = "completion_input_limit"

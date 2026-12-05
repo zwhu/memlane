@@ -69,6 +69,18 @@ func IsProtectedProject(project domain.Project) bool {
 		domain.IsProtectedProject(project.ID, project.DatasetID)
 }
 
+func canRead(access domain.AccessLevel) bool {
+	return access == domain.AccessRead || access == domain.AccessMaintain
+}
+
+func (in ResolveInput) canReadProject(ctx context.Context, project domain.Project) (bool, error) {
+	if IsProtectedProject(project) {
+		return false, nil
+	}
+	acl, err := in.Store.EvaluateProjectACL(ctx, project.ID, in.Agent.ID)
+	return canRead(acl.Access), err
+}
+
 func ResolveScopes(ctx context.Context, in ResolveInput) (ResolveOutput, error) {
 	projects := in.Projects
 	if !in.Explicit && projects == nil {
@@ -83,28 +95,26 @@ func ResolveScopes(ctx context.Context, in ResolveInput) (ResolveOutput, error) 
 			return ResolveOutput{}, domain.ErrForbidden
 		}
 		for _, p := range projects {
-			if IsProtectedProject(p) {
-				return ResolveOutput{}, domain.ErrForbidden
-			}
-			acl, err := in.Store.EvaluateProjectACL(ctx, p.ID, in.Agent.ID)
+			allowed, err := in.canReadProject(ctx, p)
 			if err != nil {
 				return ResolveOutput{}, err
 			}
-			if acl.Access != domain.AccessRead && acl.Access != domain.AccessMaintain {
+			if !allowed {
 				return ResolveOutput{}, domain.ErrForbidden
 			}
 		}
 	}
 
-	type target struct {
-		project   domain.Project
-		protected bool
-	}
-	targets := make(map[string][]target)
+	ids := in.DatasetIDs
+	useProjectDatasets := len(ids) == 0
+	rejectDenied := in.Explicit || !useProjectDatasets
+	targets := make(map[string][]domain.Project)
 	for _, p := range projects {
-		prot := IsProtectedProject(p)
 		if ds := strings.TrimSpace(p.DatasetID); ds != "" {
-			targets[ds] = append(targets[ds], target{project: p, protected: prot || domain.IsProtectedProject("", ds)})
+			targets[ds] = append(targets[ds], p)
+			if useProjectDatasets {
+				ids = append(ids, ds)
+			}
 		}
 	}
 
@@ -115,15 +125,6 @@ func ResolveScopes(ctx context.Context, in ResolveInput) (ResolveOutput, error) 
 	commonDatasetID := strings.TrimSpace(common.DatasetID)
 	if commonDatasetID != "" && (domain.IsProtectedProject(common.Name, common.DatasetName) || domain.IsProtectedProject("", commonDatasetID)) {
 		commonDatasetID = ""
-	}
-
-	ids := in.DatasetIDs
-	if len(ids) == 0 {
-		for _, p := range projects {
-			if strings.TrimSpace(p.DatasetID) != "" {
-				ids = append(ids, strings.TrimSpace(p.DatasetID))
-			}
-		}
 	}
 
 	userID := strings.TrimSpace(in.UserID)
@@ -141,28 +142,22 @@ func ResolveScopes(ctx context.Context, in ResolveInput) (ResolveOutput, error) 
 			continue
 		}
 		if domain.IsProtectedProject("", id) {
-			if in.Explicit || len(in.DatasetIDs) > 0 {
+			if rejectDenied {
 				return ResolveOutput{}, domain.ErrForbidden
 			}
 			continue
 		}
-		matchedTargets := targets[id]
-		if len(matchedTargets) != 1 {
+		matches := targets[id]
+		if len(matches) != 1 {
 			return ResolveOutput{}, domain.ErrForbidden
 		}
-		t := matchedTargets[0]
-		if t.protected {
-			if in.Explicit || len(in.DatasetIDs) > 0 {
-				return ResolveOutput{}, domain.ErrForbidden
-			}
-			continue
-		}
-		acl, err := in.Store.EvaluateProjectACL(ctx, t.project.ID, in.Agent.ID)
+		project := matches[0]
+		allowed, err := in.canReadProject(ctx, project)
 		if err != nil {
 			return ResolveOutput{}, err
 		}
-		if acl.Access != domain.AccessRead && acl.Access != domain.AccessMaintain {
-			if in.Explicit || len(in.DatasetIDs) > 0 {
+		if !allowed {
+			if rejectDenied {
 				return ResolveOutput{}, domain.ErrForbidden
 			}
 			continue
@@ -170,7 +165,7 @@ func ResolveScopes(ctx context.Context, in ResolveInput) (ResolveOutput, error) 
 		seen[id] = true
 		scopes = append(scopes, AuthorizedScope{
 			Scope:     engine.Scope{DatasetID: id, UserID: userID},
-			ProjectID: t.project.ID,
+			ProjectID: project.ID,
 			Kind:      ScopeKindProject,
 		})
 	}
@@ -185,12 +180,11 @@ func ResolveScopes(ctx context.Context, in ResolveInput) (ResolveOutput, error) 
 		if err != nil && !errors.Is(err, domain.ErrNotFound) {
 			return ResolveOutput{}, err
 		}
-		commonAllowed := err == nil && (acl.Access == domain.AccessRead || acl.Access == domain.AccessMaintain)
+		commonAllowed := err == nil && canRead(acl.Access)
 		if commonRequested && !commonAllowed {
 			return ResolveOutput{}, domain.ErrForbidden
 		}
-		if commonAllowed && !seen[commonDatasetID] {
-			seen[commonDatasetID] = true
+		if commonAllowed {
 			scopes = append(scopes, AuthorizedScope{
 				Scope: engine.Scope{DatasetID: commonDatasetID, UserID: userID},
 				Kind:  ScopeKindCommon,
@@ -319,13 +313,9 @@ func Execute(ctx context.Context, opts SearchOptions) (SearchOutput, error) {
 		limit = 10
 	}
 
-	if len(expanded) == 0 {
-		outcomes := searchQueries(ctx, opts, []string{opts.Query}, limit)
-		return mergeQueryOutcomes(opts, outcomes, limit)
-	}
-	primary := strings.TrimSpace(opts.Query)
-	if primary == "" {
-		primary = opts.Query
+	primary := opts.Query
+	if trimmed := strings.TrimSpace(primary); len(expanded) > 0 && trimmed != "" {
+		primary = trimmed
 	}
 	queries := append([]string{primary}, expanded...)
 	return mergeQueryOutcomes(opts, searchQueries(ctx, opts, queries, limit), limit)
@@ -335,12 +325,7 @@ func searchQueries(ctx context.Context, opts SearchOptions, queries []string, li
 	// Only attach session context to the first primary scope so we don't fetch it redundantly.
 	sessionCtxIdx := -1
 	if opts.IncludeSessionContext && strings.TrimSpace(opts.SessionID) != "" {
-		for i, sc := range opts.Scopes {
-			if sc.Kind != ScopeKindCommon {
-				sessionCtxIdx = i
-				break
-			}
-		}
+		sessionCtxIdx = slices.IndexFunc(opts.Scopes, func(scope AuthorizedScope) bool { return scope.Kind != ScopeKindCommon })
 	}
 
 	filters := engine.SearchFilters{
@@ -358,13 +343,14 @@ func searchQueries(ctx context.Context, opts SearchOptions, queries []string, li
 		outcomes[qIdx] = row
 		for scopeIdx, scope := range opts.Scopes {
 			wg.Go(func() {
-				if err := ctx.Err(); err != nil {
-					row[scopeIdx] = scopeOutcome{scope: scope, err: err}
+				out := &row[scopeIdx]
+				out.scope = scope
+				if out.err = ctx.Err(); out.err != nil {
 					return
 				}
 				select {
 				case <-ctx.Done():
-					row[scopeIdx] = scopeOutcome{scope: scope, err: ctx.Err()}
+					out.err = ctx.Err()
 					return
 				case sem <- struct{}{}:
 				}
@@ -381,18 +367,16 @@ func searchQueries(ctx context.Context, opts SearchOptions, queries []string, li
 					req.Filters.SessionID = opts.SessionID
 					req.Filters.IncludeSessionContext = true
 				}
-				if err := ctx.Err(); err != nil {
-					row[scopeIdx] = scopeOutcome{scope: scope, err: err}
+				if out.err = ctx.Err(); out.err != nil {
 					return
 				}
-				res, err := opts.Engine.Search(ctx, req)
-				if err == nil && ctx.Err() != nil {
-					err = ctx.Err()
+				out.res, out.err = opts.Engine.Search(ctx, req)
+				if out.err == nil {
+					out.err = ctx.Err()
 				}
-				if err == nil && !res.OK {
-					err = engine.ErrUnavailable
+				if out.err == nil && !out.res.OK {
+					out.err = engine.ErrUnavailable
 				}
-				row[scopeIdx] = scopeOutcome{scope: scope, res: res, err: err}
 			})
 		}
 	}
@@ -400,9 +384,18 @@ func searchQueries(ctx context.Context, opts SearchOptions, queries []string, li
 	return outcomes
 }
 
-type scopeFailures struct {
+type scopeResults struct {
 	total, failed int
 	first         error
+	hits          []engine.SearchHit
+	fused         map[[2]string]fusedHit
+}
+
+func (r *scopeResults) ranked(expanded bool) []engine.SearchHit {
+	if expanded {
+		return rankedFusedHits(r.fused)
+	}
+	return sortUniqueHits(r.hits)
 }
 
 func mergeQueryOutcomes(opts SearchOptions, outcomes [][]scopeOutcome, limit int) (SearchOutput, error) {
@@ -414,25 +407,27 @@ func mergeQueryOutcomes(opts SearchOptions, outcomes [][]scopeOutcome, limit int
 
 	var output SearchOutput
 	var graphParts []scopedGraphPart
-	var primary, common scopeFailures
-	var primaryHits, commonHits []engine.SearchHit
-	fusedPrimary, fusedCommon := make(map[[2]string]fusedHit), make(map[[2]string]fusedHit)
+	var primary, common scopeResults
+	if expanded {
+		primary.fused = make(map[[2]string]fusedHit)
+		common.fused = make(map[[2]string]fusedHit)
+	}
 	seenErrors := make(map[[3]string]bool)
 	for queryIndex, row := range outcomes {
-		primaryHits, commonHits = primaryHits[:0], commonHits[:0]
+		primary.hits, common.hits = primary.hits[:0], common.hits[:0]
 		for _, out := range row {
-			failures, hits := &primary, &primaryHits
+			results := &primary
 			if out.scope.Kind == ScopeKindCommon {
-				failures, hits = &common, &commonHits
+				results = &common
 			}
-			failures.total++
+			results.total++
 			if errors.Is(out.err, engine.ErrDatasetNotProvisioned) {
 				continue
 			}
 			if out.err != nil {
-				failures.failed++
-				if failures.first == nil {
-					failures.first = out.err
+				results.failed++
+				if results.first == nil {
+					results.first = out.err
 				}
 				scopeErr := classifyScopeError(out.scope, out.err)
 				key := [3]string{scopeErr.DatasetID, string(scopeErr.ScopeKind), scopeErr.Code}
@@ -448,7 +443,7 @@ func mergeQueryOutcomes(opts SearchOptions, outcomes [][]scopeOutcome, limit int
 			}
 			for _, hit := range resultHits {
 				if hit.DatasetID == out.scope.DatasetID && authorized[hit.DatasetID] && strings.TrimSpace(hit.DocumentID) != "" {
-					*hits = append(*hits, hit)
+					results.hits = append(results.hits, hit)
 				}
 			}
 			if out.res.GraphContext != nil {
@@ -460,8 +455,8 @@ func mergeQueryOutcomes(opts SearchOptions, outcomes [][]scopeOutcome, limit int
 			if queryIndex > 0 {
 				weight = 0.6
 			}
-			accumulateRRF(fusedPrimary, primaryHits, weight)
-			accumulateRRF(fusedCommon, commonHits, weight)
+			accumulateRRF(primary.fused, primary.hits, weight)
+			accumulateRRF(common.fused, common.hits, weight)
 		}
 	}
 	// A failed primary search must not silently degrade to common-only results.
@@ -472,12 +467,7 @@ func mergeQueryOutcomes(opts SearchOptions, outcomes [][]scopeOutcome, limit int
 		return SearchOutput{}, common.first
 	}
 
-	if expanded {
-		primaryHits, commonHits = rankedFusedHits(fusedPrimary), rankedFusedHits(fusedCommon)
-	} else {
-		primaryHits, commonHits = sortUniqueHits(primaryHits), sortUniqueHits(commonHits)
-	}
-	output.Hits = mergeHitsWithQuota(primaryHits, commonHits, limit)
+	output.Hits = mergeHitsWithQuota(primary.ranked(expanded), common.ranked(expanded), limit)
 	output.GraphContext, output.DegradedToChunks = mergeGraphContexts(graphParts, authorized, expanded)
 	output.Partial = len(output.ScopeErrors) > 0
 	return output, nil
@@ -573,32 +563,12 @@ func mergeHitsWithQuota(primaryHits, commonHits []engine.SearchHit, limit int) [
 	if limit <= 0 {
 		return []engine.SearchHit{}
 	}
-	if len(primaryHits) == 0 {
-		n := min(len(commonHits), limit)
-		out := make([]engine.SearchHit, n)
-		copy(out, commonHits[:n])
-		return out
+	commonReserve := 0
+	if limit >= 3 {
+		commonReserve = min(len(commonHits), max(1, limit/5))
 	}
-	if len(commonHits) == 0 {
-		n := min(len(primaryHits), limit)
-		out := make([]engine.SearchHit, n)
-		copy(out, primaryHits[:n])
-		return out
-	}
-
-	var primaryTake, commonTake int
-	if limit < 3 {
-		primaryTake = min(len(primaryHits), limit)
-		commonTake = min(len(commonHits), limit-primaryTake)
-	} else {
-		commonReserve := min(len(commonHits), max(1, limit/5))
-		primaryTake = min(len(primaryHits), limit-commonReserve)
-		commonTake = min(len(commonHits), limit-primaryTake)
-		if primaryTake+commonTake < limit && primaryTake < len(primaryHits) {
-			primaryTake = min(len(primaryHits), limit-commonTake)
-		}
-	}
-
+	primaryTake := min(len(primaryHits), limit-commonReserve)
+	commonTake := min(len(commonHits), limit-primaryTake)
 	out := make([]engine.SearchHit, 0, primaryTake+commonTake)
 	out = append(out, primaryHits[:primaryTake]...)
 	out = append(out, commonHits[:commonTake]...)
@@ -606,18 +576,8 @@ func mergeHitsWithQuota(primaryHits, commonHits []engine.SearchHit, limit int) [
 }
 
 func mergeGraphContexts(parts []scopedGraphPart, authorized map[string]bool, mergeEntities bool) (*engine.GraphSearchContext, bool) {
-	if len(parts) == 0 {
-		return nil, false
-	}
-	var (
-		entities      []engine.GraphSearchEntity
-		facts         []engine.GraphSearchFact
-		conflicts     []engine.GraphSearchConflict
-		guidance      string
-		degraded      bool
-		seenFacts     = make(map[[2]string]bool)
-		seenConflicts = make(map[[2]string]bool)
-	)
+	var graph engine.GraphSearchContext
+	seenFacts, seenConflicts := make(map[[2]string]bool), make(map[[2]string]bool)
 	var entityIndices map[[3]string]int
 	if mergeEntities {
 		entityIndices = make(map[[3]string]int)
@@ -628,73 +588,54 @@ func mergeGraphContexts(parts []scopedGraphPart, authorized map[string]bool, mer
 		if gc == nil {
 			continue
 		}
-		if gc.DegradedToChunks {
-			degraded = true
+		graph.DegradedToChunks = graph.DegradedToChunks || gc.DegradedToChunks
+		if graph.SessionGuidance == "" {
+			graph.SessionGuidance = strings.TrimSpace(gc.SessionGuidance)
+		}
+		if !authorized[part.datasetID] {
+			continue
 		}
 		for _, entity := range gc.Entities {
-			if entity.DatasetID != part.datasetID || !authorized[entity.DatasetID] {
+			if entity.DatasetID != part.datasetID {
 				continue
 			}
 			if mergeEntities {
-				entities = mergeGraphEntity(entities, entityIndices, entity)
+				graph.Entities = mergeGraphEntity(graph.Entities, entityIndices, entity)
 				continue
 			}
-			cloned := entity
-			if len(entity.Edges) > 0 {
-				cloned.Edges = append([]engine.GraphSearchEdge(nil), entity.Edges...)
-			}
+			entity.Edges = slices.Clone(entity.Edges)
 			if len(entity.Conflicts) > 0 {
-				seen := make(map[string]bool, len(entity.Conflicts))
-				cleaned := make([]string, 0, len(entity.Conflicts))
-				for _, c := range entity.Conflicts {
-					if trimmed := strings.TrimSpace(c); trimmed != "" && !seen[trimmed] {
-						seen[trimmed] = true
-						cleaned = append(cleaned, trimmed)
-					}
-				}
-				cloned.Conflicts = cleaned
+				entity.Conflicts = appendGraphConflicts(make([]string, 0, len(entity.Conflicts)), entity.Conflicts)
 			}
-			entities = append(entities, cloned)
+			graph.Entities = append(graph.Entities, entity)
 		}
 		for _, fact := range gc.Facts {
-			text := strings.TrimSpace(fact.Text)
-			if fact.DatasetID != part.datasetID || !authorized[fact.DatasetID] || text == "" {
-				continue
-			}
-			key := [2]string{fact.DatasetID, text}
-			if !seenFacts[key] {
-				seenFacts[key] = true
-				facts = append(facts, engine.GraphSearchFact{DatasetID: fact.DatasetID, Text: text})
+			fact.Text = strings.TrimSpace(fact.Text)
+			if fact.DatasetID == part.datasetID && newGraphStatement(seenFacts, fact.DatasetID, fact.Text) {
+				graph.Facts = append(graph.Facts, fact)
 			}
 		}
-		for _, raw := range gc.Conflicts {
-			text := strings.TrimSpace(raw.Text)
-			if raw.DatasetID != part.datasetID || !authorized[raw.DatasetID] || text == "" {
-				continue
-			}
-			key := [2]string{raw.DatasetID, text}
-			if !seenConflicts[key] {
-				seenConflicts[key] = true
-				conflicts = append(conflicts, engine.GraphSearchConflict{DatasetID: raw.DatasetID, Text: text})
-			}
-		}
-		if guidance == "" {
-			if trimmed := strings.TrimSpace(gc.SessionGuidance); trimmed != "" {
-				guidance = trimmed
+		for _, conflict := range gc.Conflicts {
+			conflict.Text = strings.TrimSpace(conflict.Text)
+			if conflict.DatasetID == part.datasetID && newGraphStatement(seenConflicts, conflict.DatasetID, conflict.Text) {
+				graph.Conflicts = append(graph.Conflicts, conflict)
 			}
 		}
 	}
 
-	if len(entities) == 0 && len(facts) == 0 && len(conflicts) == 0 && guidance == "" {
-		return nil, degraded
+	if len(graph.Entities) == 0 && len(graph.Facts) == 0 && len(graph.Conflicts) == 0 && graph.SessionGuidance == "" {
+		return nil, graph.DegradedToChunks
 	}
-	return &engine.GraphSearchContext{
-		Entities:         entities,
-		Facts:            facts,
-		Conflicts:        conflicts,
-		SessionGuidance:  guidance,
-		DegradedToChunks: degraded,
-	}, degraded
+	return &graph, graph.DegradedToChunks
+}
+
+func newGraphStatement(seen map[[2]string]bool, dataset, text string) bool {
+	key := [2]string{dataset, text}
+	if text == "" || seen[key] {
+		return false
+	}
+	seen[key] = true
+	return true
 }
 
 func mergeGraphEntity(entities []engine.GraphSearchEntity, indices map[[3]string]int, entity engine.GraphSearchEntity) []engine.GraphSearchEntity {
@@ -711,42 +652,44 @@ func mergeGraphEntity(entities []engine.GraphSearchEntity, indices map[[3]string
 			merged.Edges = append(merged.Edges, edge)
 		}
 	}
-	for _, conflict := range entity.Conflicts {
-		if conflict = strings.TrimSpace(conflict); conflict != "" && !slices.Contains(merged.Conflicts, conflict) {
-			merged.Conflicts = append(merged.Conflicts, conflict)
+	merged.Conflicts = appendGraphConflicts(merged.Conflicts, entity.Conflicts)
+	return entities
+}
+
+func appendGraphConflicts(dst, conflicts []string) []string {
+	if len(conflicts) == 0 {
+		return dst
+	}
+	seen := make(map[string]bool, len(dst)+len(conflicts))
+	for _, conflict := range dst {
+		seen[conflict] = true
+	}
+	for _, conflict := range conflicts {
+		if conflict = strings.TrimSpace(conflict); conflict != "" && !seen[conflict] {
+			seen[conflict] = true
+			dst = append(dst, conflict)
 		}
 	}
-	return entities
+	return dst
 }
 
 func classifyScopeError(scope AuthorizedScope, err error) ScopeError {
 	code := "engine_error"
 	message := "scope search failed"
 	var ee *engine.EngineError
-	if errors.As(err, &ee) && ee.Code != "" {
-		code = ee.Code
-	}
+	hasEngineCode := errors.As(err, &ee) && ee.Code != "" && ee.Code != "engine_error"
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
-		if code == "engine_error" {
-			code = "engine_timeout"
-		}
-		message = "scope search timed out"
+		code, message = "engine_timeout", "scope search timed out"
 	case errors.Is(err, engine.ErrUnauthorized), errors.Is(err, engine.ErrForbidden):
-		if code == "engine_error" {
-			code = "forbidden"
-		}
-		message = "scope access denied"
+		code, message = "forbidden", "scope access denied"
 	case errors.Is(err, engine.ErrUnavailable):
-		if code == "engine_error" {
-			code = "engine_unavailable"
-		}
-		message = "engine unavailable for scope"
+		code, message = "engine_unavailable", "engine unavailable for scope"
 	case errors.Is(err, engine.ErrNotFound):
-		if code == "engine_error" {
-			code = "not_found"
-		}
-		message = "scope dataset not found"
+		code, message = "not_found", "scope dataset not found"
+	}
+	if hasEngineCode {
+		code = ee.Code
 	}
 	return ScopeError{
 		DatasetID: scope.DatasetID,

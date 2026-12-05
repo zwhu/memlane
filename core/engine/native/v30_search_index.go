@@ -22,6 +22,16 @@ type SearchIndexChunk struct {
 
 const searchIndexColumns = "exact_tokens,fts_tokens,title,heading_path,phrase_exact_tokens,phrase_fts_tokens,synonym_tokens"
 
+func indexText(ctx context.Context, tx *sql.Tx, source SearchIndexChunk, body string) error {
+	for _, chunk := range SplitChunks(body) {
+		source.ChunkIndex, source.HeadingPath, source.Text = chunk.ChunkIndex, chunk.HeadingPath, chunk.Text
+		if _, err := (SearchIndexRepo{}).InsertTx(ctx, tx, source); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (SearchIndexRepo) InsertTx(ctx context.Context, tx *sql.Tx, c SearchIndexChunk) (int64, error) {
 	prepareChunk(&c.ChunkRecord)
 	if c.State == "" {
@@ -73,6 +83,18 @@ func (SearchIndexRepo) deleteTx(ctx context.Context, tx *sql.Tx, predicate strin
 		return err
 	}
 	_, err := tx.ExecContext(ctx, "DELETE FROM search_chunks WHERE "+predicate, args...)
+	return err
+}
+
+func indexGraphEdge(ctx context.Context, tx *sql.Tx, dataset string, edge GraphEdgeRecord) error {
+	index := SearchIndexRepo{}
+	if err := index.DeleteSourceTx(ctx, tx, dataset, "edge", edge.ID); err != nil {
+		return err
+	}
+	_, err := index.InsertTx(ctx, tx, SearchIndexChunk{
+		EdgeID:      edge.ID,
+		ChunkRecord: ChunkRecord{DatasetID: dataset, Kind: "edge", Title: edge.Relation, Text: edge.Fact},
+	})
 	return err
 }
 

@@ -1,6 +1,7 @@
 package native
 
 import (
+	"context"
 	"errors"
 	"regexp"
 	"strings"
@@ -32,14 +33,6 @@ func recordExtractionDiagnostic(dst *[]engine.ExtractionDiagnostic, diagnostic e
 	}
 }
 
-func isAllowedDiagnosticRole(role string) bool {
-	return role == "user" || role == "assistant" || role == "tool"
-}
-
-func isAllowedDiagnosticReason(reason string) bool {
-	return reason == "qa_header_match"
-}
-
 func isAllowedDiagnosticCode(code string) bool {
 	switch code {
 	case "source_index_stripped", "lesson_rejected_no_valid_source", "lesson_rejected_falsified_evidence",
@@ -61,10 +54,10 @@ func sanitizeExtractionDiagnostic(d engine.ExtractionDiagnostic) engine.Extracti
 	if !sessionOutputPosition.MatchString(d.Field) {
 		d.Field = ""
 	}
-	if !isAllowedDiagnosticRole(d.Role) {
+	if d.Role != "user" && d.Role != "assistant" && d.Role != "tool" {
 		d.Role = ""
 	}
-	if !isAllowedDiagnosticReason(d.Reason) {
+	if d.Reason != "qa_header_match" {
 		d.Reason = ""
 	}
 	d.Group = max(0, d.Group)
@@ -104,18 +97,30 @@ func isDefiniteSessionOutputCode(code string) bool {
 	}
 	return false
 }
-func isDefiniteSessionOutputError(err error) bool {
-	var schema *schemaError
-	if errors.As(err, &schema) {
-		return isDefiniteSessionOutputCode(schema.code)
-	}
-	return isDefiniteSessionOutputCode(completionErrorCode(err))
-}
-
 func sessionErrorDiagnostic(err error) engine.ExtractionDiagnostic {
 	var detail *outputDiagnosticError
 	if errors.As(err, &detail) {
 		return sanitizeExtractionDiagnostic(detail.diagnostic)
 	}
-	return sanitizeExtractionDiagnostic(engine.ExtractionDiagnostic{Code: extractErrorClass(engine.ExtractModeSessions, err)})
+	return sanitizeExtractionDiagnostic(engine.ExtractionDiagnostic{Code: sessionErrorCode(err)})
+}
+
+func sessionErrorCode(err error) string {
+	var schema *schemaError
+	switch {
+	case errors.As(err, &schema):
+		return schema.code
+	case isDefiniteSessionOutputCode(completionErrorCode(err)):
+		return completionErrorCode(err)
+	case errors.Is(err, context.Canceled):
+		return "cancelled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, engine.ErrNotFound):
+		return "missing_raw_entries"
+	case errors.Is(err, ErrCompleterUnavailable):
+		return "model_unavailable"
+	default:
+		return "extract_failed"
+	}
 }

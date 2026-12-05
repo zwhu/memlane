@@ -724,8 +724,8 @@ func TestMCPUnassociatedWorkspaceObservation(t *testing.T) {
 		name, field, source, forbiddenPath string
 		call                               func(context.Context, domain.Agent, json.RawMessage) (any, error)
 	}{
-		{"remember", "content", "mcp_remember", "/tmp/mcp/read", srv.remember},
-		{"recall", "query", "mcp_recall", "/tmp/mcp/denied", srv.recall},
+		{"remember", "content", "mcp_remember", "/tmp/mcp/read", bindTool(toolDefinition{}, srv.remember).call},
+		{"recall", "query", "mcp_recall", "/tmp/mcp/denied", bindTool(toolDefinition{}, srv.recall).call},
 	} {
 		for _, tc := range []struct {
 			name, selector string

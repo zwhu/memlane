@@ -39,44 +39,32 @@ func resolveDiscoverableWorkspace(rawPath string) (string, bool) {
 		return "", false
 	}
 	homeDir, _ := os.UserHomeDir()
-	homeClean := ""
-	homeResolved := ""
+	var homeClean, homeResolved string
 	if homeDir != "" {
 		homeClean = filepath.Clean(homeDir)
-		if r, err := filepath.EvalSymlinks(homeClean); err == nil {
-			homeResolved = filepath.Clean(r)
+		if resolved, err := filepath.EvalSymlinks(homeClean); err == nil {
+			homeResolved = filepath.Clean(resolved)
 		}
 	}
-	isTrivialRoot := func(dir string) bool {
-		dir = filepath.Clean(dir)
-		if dir == string(os.PathSeparator) || filepath.Dir(dir) == dir {
-			return true
-		}
-		if homeClean != "" && dir == homeClean {
-			return true
-		}
-		if r, err := filepath.EvalSymlinks(dir); err == nil {
-			r = filepath.Clean(r)
-			if r == string(os.PathSeparator) || filepath.Dir(r) == r {
-				return true
-			}
-			if homeResolved != "" && r == homeResolved {
-				return true
+	isRoot := func(path, home string) bool {
+		return path == home || path == string(os.PathSeparator) || filepath.Dir(path) == path
+	}
+	// Prefer the enclosing repository or worktree. Stop before home or a filesystem root.
+	for dir := clean; ; dir = filepath.Dir(dir) {
+		trivial := isRoot(dir, homeClean)
+		if !trivial {
+			if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+				trivial = isRoot(filepath.Clean(resolved), homeResolved)
 			}
 		}
-		return false
-	}
-	if isTrivialRoot(clean) {
-		return "", false
-	}
-	// Prefer the enclosing git repository or worktree root (stopping before $HOME and /).
-	for dir := clean; !isTrivialRoot(dir); dir = filepath.Dir(dir) {
+		if trivial {
+			if dir == clean {
+				return "", false
+			}
+			break
+		}
 		if _, err := os.Lstat(filepath.Join(dir, ".git")); err == nil {
 			return dir, true
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			break
 		}
 	}
 	return clean, true
@@ -99,19 +87,19 @@ func (s *Server) observeUnassociatedWorkspace(ctx context.Context, scope hookSco
 	}
 	// If resolving up to the git root lands on an already-managed project, do not record it.
 	// Fail closed on any unexpected DB error rather than recording a potentially managed path.
-	if _, err := s.store.MatchProjectByPath(ctx, workspace); err == nil {
-		return
-	} else if !errors.Is(err, domain.ErrNotFound) {
-		log.Printf("gateway check discovered workspace: %s", sanitizeError(err))
+	isUnassociated := func(path, stage string) bool {
+		_, err := s.store.MatchProjectByPath(ctx, path)
+		if err != nil && !errors.Is(err, domain.ErrNotFound) {
+			log.Printf("gateway check %s: %s", stage, sanitizeError(err))
+		}
+		return errors.Is(err, domain.ErrNotFound)
+	}
+	if !isUnassociated(workspace, "discovered workspace") {
 		return
 	}
-	if resolved, err := filepath.EvalSymlinks(workspace); err == nil && resolved != workspace {
-		if _, err := s.store.MatchProjectByPath(ctx, resolved); err == nil {
-			return
-		} else if !errors.Is(err, domain.ErrNotFound) {
-			log.Printf("gateway check resolved discovered workspace: %s", sanitizeError(err))
-			return
-		}
+	if resolved, err := filepath.EvalSymlinks(workspace); err == nil && resolved != workspace &&
+		!isUnassociated(resolved, "resolved discovered workspace") {
+		return
 	}
 	err := s.store.RecordDiscoveredWorkspace(ctx, domain.DiscoveredWorkspaceInput{
 		WorkspacePath: workspace,
@@ -272,9 +260,9 @@ func (s *Server) scanHostWorkspaceHistory(ctx context.Context, extraProfiles map
 				}
 				profiles[kind] = append(profiles[kind], filepath.Clean(dir))
 			}
-			slices.Sort(profiles[kind])
-			if len(profiles[kind]) != 0 {
-				profiles[kind] = slices.Compact(profiles[kind])
+			if dirs := profiles[kind]; len(dirs) > 0 {
+				slices.Sort(dirs)
+				profiles[kind] = slices.Compact(dirs)
 			}
 		}
 	}
@@ -345,24 +333,23 @@ func (s *Server) listDiscoveredWorkspaces(w http.ResponseWriter, r *http.Request
 		return true
 	}
 	out := make([]discoveredWorkspaceView, 0, len(rows))
-	for _, row := range rows {
-		cleanPath := filepath.Clean(row.WorkspacePath)
-		if !include(cleanPath) {
-			continue
+	add := func(view discoveredWorkspaceView) bool {
+		view.Path = filepath.Clean(view.Path)
+		if !include(view.Path) {
+			return false
 		}
+		view.Name = discoveredWorkspaceName(view.Name, view.Path)
+		out = append(out, view)
+		return true
+	}
+	for _, row := range rows {
 		kind := strings.TrimSpace(row.AgentKind)
 		if kind == "" && row.AgentID != "" {
 			kind = agentKinds[row.AgentID]
 		}
-		name := discoveredWorkspaceName(row.Name, cleanPath)
-		out = append(out, discoveredWorkspaceView{
-			Path:       cleanPath,
-			Name:       name,
-			AgentID:    row.AgentID,
-			AgentKind:  kind,
-			LastSource: row.LastSource,
-			LastSeenAt: row.LastSeenAt,
-			SeenCount:  row.SeenCount,
+		add(discoveredWorkspaceView{
+			Path: row.WorkspacePath, Name: row.Name, AgentID: row.AgentID, AgentKind: kind,
+			LastSource: row.LastSource, LastSeenAt: row.LastSeenAt, SeenCount: row.SeenCount,
 		})
 	}
 	if s.cfg.DiscoverHostWorkspaces && len(out) < 50 {
@@ -371,20 +358,12 @@ func (s *Server) listDiscoveredWorkspaces(w http.ResponseWriter, r *http.Request
 			if hostAdded >= 20 || len(out) >= 50 || ctx.Err() != nil {
 				break
 			}
-			cleanPath := filepath.Clean(strings.TrimSpace(hw.Path))
-			if !include(cleanPath) {
-				continue
+			if add(discoveredWorkspaceView{
+				Path: strings.TrimSpace(hw.Path), Name: hw.Name, AgentKind: strings.TrimSpace(hw.HostKind),
+				LastSource: hw.Source, LastSeenAt: hw.LastSeenAt,
+			}) {
+				hostAdded++
 			}
-			name := discoveredWorkspaceName(hw.Name, cleanPath)
-			out = append(out, discoveredWorkspaceView{
-				Path:       cleanPath,
-				Name:       name,
-				AgentKind:  strings.TrimSpace(hw.HostKind),
-				LastSource: hw.Source,
-				LastSeenAt: hw.LastSeenAt,
-				SeenCount:  0,
-			})
-			hostAdded++
 		}
 	}
 	writeJSON(w, http.StatusOK, out)

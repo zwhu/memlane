@@ -27,26 +27,21 @@ func (s *Store) EnqueueSessionFlushJob(ctx context.Context, project, dataset, se
 			return rowError(e)
 		}
 		stamp := NowUTCMicro()
-		var batch string
-		e := tx.QueryRowContext(ctx, `SELECT extract_batch_id FROM messages WHERE project_id=? AND dataset_id=? AND session_id=?
-			AND `+unifiedFlushPending+` ORDER BY event_at,row_id LIMIT 1`, project, dataset, session).Scan(&batch)
+		batch, e := queryScalar[string](ctx, tx, `SELECT extract_batch_id FROM messages WHERE project_id=? AND dataset_id=? AND session_id=?
+			AND `+unifiedFlushPending+` ORDER BY event_at,row_id LIMIT 1`, project, dataset, session)
 		if e != nil && !errors.Is(e, sql.ErrNoRows) {
 			return e
 		}
 		if batch == "" {
 			batch = rand.Text()
 		}
-		res, e := tx.ExecContext(ctx, `UPDATE messages SET extract_batch_id=?,extract_phase='queued',extract_ready_at='',
+		n, e := execAffected(ctx, tx, `UPDATE messages SET extract_batch_id=?,extract_phase='queued',extract_ready_at='',
 			meta_json=json_set(meta_json,'$.extract_target','session_end','$.extract_phase_at',?,'$.queued_at',?,'$.trigger_reason','session_end')
 			WHERE project_id=? AND dataset_id=? AND session_id=? AND capture_phase='saved' AND archive_state<>'deleted'
 			AND extract_result_unknown=0 AND entry_id<>'' AND kind IN ('capture_trace','capture_qa')
 			AND (delivery_purpose<>'archive_only' OR archive_state='')
 			AND ((extract_phase IN ('not_required','awaiting_capture') AND extract_batch_id='') OR (`+unifiedFlushPending+` AND extract_batch_id=?))`,
 			batch, stamp, stamp, project, dataset, session, batch)
-		if e != nil {
-			return e
-		}
-		n, e := res.RowsAffected()
 		if e != nil {
 			return e
 		}
@@ -119,24 +114,18 @@ func (s *Store) claimUnifiedSessionFlush(ctx context.Context, datasets []string,
 }
 
 func loadUnifiedExtractionMembers(ctx context.Context, db sqlReader, p *SessionFlushJob) error {
-	rows, err := db.QueryContext(ctx, `SELECT entry_id,kind FROM messages WHERE `+unifiedExtractionBatch+
-		` AND entry_id<>'' ORDER BY event_at,row_id`, p.ID, p.AttemptID, p.ProjectID, p.DatasetID)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	p.EntryIDs, p.ToolEvidenceIDs = nil, nil
-	for rows.Next() {
+	return queryEach(ctx, db, func(row scanner) error {
 		var id, kind string
-		if err := rows.Scan(&id, &kind); err != nil {
+		if err := row.Scan(&id, &kind); err != nil {
 			return err
 		}
 		p.EntryIDs = append(p.EntryIDs, id)
 		if kind == "capture_trace" {
 			p.ToolEvidenceIDs = append(p.ToolEvidenceIDs, id)
 		}
-	}
-	return rows.Err()
+		return nil
+	}, `SELECT entry_id,kind FROM messages WHERE `+unifiedExtractionBatch+
+		` AND entry_id<>'' ORDER BY event_at,row_id`, p.ID, p.AttemptID, p.ProjectID, p.DatasetID)
 }
 
 func (s *Store) ClaimMessageExtraction(ctx context.Context, items []CaptureInboxItem) (p SessionFlushJob, err error) {
@@ -168,22 +157,18 @@ func (s *Store) ClaimMessageExtraction(ctx context.Context, items []CaptureInbox
 
 func (s *Store) BeginSessionExtractionRequest(ctx context.Context, p SessionFlushJob) error {
 	return s.WriteTx(ctx, func(tx *sql.Tx) error {
-		return beginUnifiedExtractionRequest(ctx, tx, p)
+		if err := checkUnifiedExtraction(ctx, tx, p, true); err != nil {
+			return err
+		}
+		return requireAffected(tx.ExecContext(ctx, `UPDATE messages SET meta_json=json_set(meta_json,'$.extract_request_started_at',?5)
+			WHERE `+unifiedExtractionBatch+` AND extract_phase='claimed'`, p.ID, p.AttemptID, p.ProjectID, p.DatasetID, NowUTCMicro()))
 	})
 }
 
-func beginUnifiedExtractionRequest(ctx context.Context, tx *sql.Tx, p SessionFlushJob) error {
-	if err := checkUnifiedExtraction(ctx, tx, p, true); err != nil {
-		return err
-	}
-	return requireAffected(tx.ExecContext(ctx, `UPDATE messages SET meta_json=json_set(meta_json,'$.extract_request_started_at',?5)
-		WHERE `+unifiedExtractionBatch+` AND extract_phase='claimed'`, p.ID, p.AttemptID, p.ProjectID, p.DatasetID, NowUTCMicro()))
-}
-
 func checkUnifiedExtraction(ctx context.Context, db sqlReader, p SessionFlushJob, checkTool bool) error {
-	var active bool
-	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM projects WHERE id=? AND dataset_id=? AND kind='project'
-		AND status='active' AND is_protected=0)`, p.ProjectID, p.DatasetID).Scan(&active); err != nil {
+	active, err := queryScalar[bool](ctx, db, `SELECT EXISTS(SELECT 1 FROM projects WHERE id=? AND dataset_id=? AND kind='project'
+		AND status='active' AND is_protected=0)`, p.ProjectID, p.DatasetID)
+	if err != nil {
 		return err
 	}
 	if !active {
@@ -282,11 +267,10 @@ func (s *Store) CompleteSessionExtraction(ctx context.Context, p SessionFlushJob
 	})
 }
 
-func (s *Store) MessageExtractionOutcome(ctx context.Context, item CaptureInboxItem) (phase string, err error) {
-	err = s.Reader().QueryRowContext(ctx, `SELECT CASE WHEN extract_result_unknown=1 THEN 'unknown'
+func (s *Store) MessageExtractionOutcome(ctx context.Context, item CaptureInboxItem) (string, error) {
+	return queryRequiredScalar[string](ctx, s.Reader(), `SELECT CASE WHEN extract_result_unknown=1 THEN 'unknown'
 		WHEN extract_phase='failed_permanent' THEN 'failed' ELSE extract_phase END FROM messages
-		WHERE task_id=? AND coalesce(json_extract(meta_json,'$.capture_attempts'),0)=?`, item.ID, item.Attempts).Scan(&phase)
-	return phase, rowError(err)
+		WHERE task_id=? AND coalesce(json_extract(meta_json,'$.capture_attempts'),0)=?`, item.ID, item.Attempts)
 }
 
 func (s *Store) RetrySessionFlushJob(ctx context.Context, id string) (p SessionFlushJob, err error) {
@@ -338,12 +322,14 @@ func (s *Store) ClaimNextSessionFlushExcludingDatasetsAt(ctx context.Context, ex
 	return s.ClaimNextSessionFlushExcludingDatasetsWithQuantum(ctx, excluded, now, SessionFlushQuantum{})
 }
 
-func (s *Store) GetSessionFlushJob(ctx context.Context, dataset, session string) (p SessionFlushJob, err error) {
-	err = s.Reader().QueryRowContext(ctx, `SELECT extract_batch_id,extract_attempt_id,project_id,dataset_id,session_id,
-		CASE WHEN extract_result_unknown=1 THEN 'unknown'
+const sessionFlushStatus = `CASE WHEN extract_result_unknown=1 THEN 'unknown'
 			WHEN extract_phase IN ('claimed','dispatched','engine_waiting','engine_started') THEN 'processing'
 			WHEN extract_phase IN ('queued','debouncing','retry_backoff') THEN 'pending'
-			WHEN extract_phase='failed_permanent' THEN 'failed' ELSE extract_phase END,
+			WHEN extract_phase='failed_permanent' THEN 'failed' ELSE extract_phase END`
+
+func (s *Store) GetSessionFlushJob(ctx context.Context, dataset, session string) (p SessionFlushJob, err error) {
+	err = s.Reader().QueryRowContext(ctx, `SELECT extract_batch_id,extract_attempt_id,project_id,dataset_id,session_id,
+		`+sessionFlushStatus+`,
 		coalesce(json_extract(meta_json,'$.extract_error'),''),coalesce(json_extract(meta_json,'$.extract_error_at'),''),
 		coalesce(json_extract(meta_json,'$.extract_attempts'),0),extract_ready_at,
 		coalesce(json_extract(meta_json,'$.queued_at'),''),coalesce(json_extract(meta_json,'$.trigger_reason'),''),updated_at
@@ -361,12 +347,118 @@ func (s *Store) ListSessionFlushJobs(ctx context.Context, project, status string
 		return
 	}, `WITH batches AS (
 		SELECT *,row_number() OVER (PARTITION BY extract_batch_id ORDER BY updated_at DESC,row_id DESC) AS rank,
-		CASE WHEN extract_result_unknown=1 THEN 'unknown'
-			WHEN extract_phase IN ('claimed','dispatched','engine_waiting','engine_started') THEN 'processing'
-			WHEN extract_phase IN ('queued','debouncing','retry_backoff') THEN 'pending'
-			WHEN extract_phase='failed_permanent' THEN 'failed' ELSE extract_phase END AS job_status
+		`+sessionFlushStatus+` AS job_status
 		FROM messages WHERE extract_batch_id<>'' AND coalesce(json_extract(meta_json,'$.extract_target'),'session') IN ('session','session_end')
 		AND (?1='' OR project_id=?1))
 		SELECT extract_batch_id,extract_attempt_id,project_id,dataset_id,session_id,job_status,updated_at FROM batches
 		WHERE rank=1 AND (?2='' OR job_status=?2) ORDER BY updated_at DESC,extract_batch_id LIMIT ?3`, project, status, pageLimit(limit))
+}
+
+type UnifiedUnknownResolution struct {
+	Extraction, SessionEnd string
+}
+
+// ReconcileUnknownAttempt resolves each lease from its own receipts and only
+// requeues uncommitted work after positively establishing termination.
+func (s *UnifiedStore) ReconcileUnknownAttempt(ctx context.Context, dataset string, rowID int64) (UnifiedUnknownResolution, error) {
+	var out UnifiedUnknownResolution
+	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
+		var extractUnknown, endUnknown, deleted, fallback bool
+		var entry, session, extractAttempt, endAttempt string
+		var extractPhase, endPhase string
+		err := tx.QueryRowContext(ctx, `SELECT entry_id,session_id,extract_attempt_id,coalesce(json_extract(meta_json,'$.session_end_attempt_id'),''),
+			extract_result_unknown,coalesce(json_extract(meta_json,'$.session_end_result_unknown'),0),extract_phase,session_end_phase,
+			archive_state='deleted',delivery_purpose='in_session_pending'
+			FROM messages WHERE dataset_id=? AND row_id=?`, dataset, rowID).Scan(&entry, &session, &extractAttempt, &endAttempt,
+			&extractUnknown, &endUnknown, &extractPhase, &endPhase, &deleted, &fallback)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if deleted {
+			return ErrConflict
+		}
+		if extractUnknown {
+			out.Extraction, err = resolveUnifiedAttempt(ctx, tx, dataset, session, entry, extractAttempt, extractPhase, false)
+			if err != nil {
+				return err
+			}
+		}
+		if endUnknown {
+			out.SessionEnd, err = resolveUnifiedAttempt(ctx, tx, dataset, session, entry, endAttempt, endPhase, true)
+			if err != nil {
+				return err
+			}
+		}
+		// Either unresolved stage can still be in flight on this same row.
+		if out.Extraction == "queued" && out.SessionEnd == "unknown" {
+			out.Extraction = "unknown"
+		}
+		if out.SessionEnd == "queued" && out.Extraction == "unknown" {
+			out.SessionEnd = "unknown"
+		}
+		now := NowUTCMicro()
+		if out.Extraction != "" && out.Extraction != "unknown" {
+			requeue := out.Extraction == "queued"
+			if fallback && (requeue || out.Extraction == "evidence_rejected") {
+				out.Extraction = "in_session_failed"
+			}
+			if err := execSQL(ctx, tx, `UPDATE messages SET extract_phase=?,extract_result_unknown=0,updated_at=?,
+				extract_ready_at=CASE WHEN ? THEN CASE WHEN ? THEN ? ELSE '' END ELSE extract_ready_at END,
+				extract_attempt_id=CASE WHEN ? THEN '' ELSE extract_attempt_id END,
+				extract_batch_id=CASE WHEN ? AND session_end_phase='' THEN '' ELSE extract_batch_id END,
+				meta_json=json_set(meta_json,'$.extract_checked_at',?) WHERE row_id=?`, out.Extraction, now,
+				out.Extraction == "in_session_failed", requeue, now, requeue, requeue, now, rowID); err != nil {
+				return err
+			}
+		}
+		if out.SessionEnd != "" && out.SessionEnd != "unknown" {
+			return execSQL(ctx, tx, `UPDATE messages SET session_end_phase=?,updated_at=?,
+				meta_json=json_set(meta_json,'$.session_end_result_unknown',0,'$.session_end_checked_at',?,
+					'$.session_end_attempt_id',CASE WHEN ?='queued' THEN '' ELSE json_extract(meta_json,'$.session_end_attempt_id') END)
+				WHERE row_id=?`, out.SessionEnd, now, now, out.SessionEnd, rowID)
+		}
+		return nil
+	})
+	if err != nil {
+		return UnifiedUnknownResolution{}, err
+	}
+	return out, nil
+}
+
+func resolveUnifiedAttempt(ctx context.Context, tx *sql.Tx, dataset, session, entry, attempt, phase string, end bool) (string, error) {
+	switch phase {
+	case "succeeded", "reviewed_empty", "in_session_committed", "cancelled_project_removed":
+		return phase, nil
+	}
+	if attempt == "" || entry == "" {
+		return "unknown", nil
+	}
+	var state string
+	err := tx.QueryRowContext(ctx, `WITH receipts AS (
+		SELECT json_extract(j.value,'$.outcome') AS outcome
+		FROM ops_records a,json_each(a.payload_json,'$.entries') j
+		WHERE a.kind='extract_attempt' AND a.scope_id=?1 AND a.ref_id=?4 AND a.subject_id IN ('',?2)
+		AND a.status='committed' AND json_extract(j.value,'$.entry_id')=?3
+	) SELECT CASE
+		WHEN EXISTS(SELECT 1 FROM receipts WHERE outcome IN ('reviewed_empty','processed_no_lesson')) THEN 'reviewed_empty'
+		WHEN EXISTS(SELECT 1 FROM receipts WHERE outcome IN ('succeeded','lesson_committed','accepted')) THEN 'succeeded'
+		WHEN EXISTS(SELECT 1 FROM ops_records g,json_each(g.payload_json,'$.entry_ids') j
+			WHERE NOT ?5 AND g.kind='extract_group_run' AND g.scope_id=?1 AND g.status='committed' AND j.value=?3
+			AND json_array_length(g.payload_json,'$.document_ids')>0) THEN 'succeeded'
+		WHEN EXISTS(SELECT 1 FROM ops_records g,json_each(g.payload_json,'$.entry_ids') j
+			WHERE NOT ?5 AND g.kind='extract_group_run' AND g.scope_id=?1 AND g.status='committed' AND j.value=?3
+			AND (json_type(g.payload_json,'$.document_ids')='null' OR
+				(json_type(g.payload_json,'$.document_ids')='array' AND json_array_length(g.payload_json,'$.document_ids')=0)))
+			THEN 'reviewed_empty'
+		WHEN EXISTS(SELECT 1 FROM ops_records g WHERE NOT ?5 AND g.kind='extract_group_run' AND g.scope_id=?1
+			AND g.subject_id=?4 AND g.status='failed' AND g.error_code='evidence_rejected'
+			AND coalesce(json_extract(g.payload_json,'$.terminated_at'),'')<>'') THEN 'evidence_rejected'
+		WHEN EXISTS(SELECT 1 FROM ops_records a WHERE a.kind='extract_attempt' AND a.scope_id=?1 AND a.ref_id=?4 AND a.subject_id IN ('',?2)
+			AND (a.status='failed' OR (a.status='committed' AND json_type(a.payload_json,'$.entries')='array'))
+			AND coalesce(json_extract(a.payload_json,'$.terminated_at'),'')<>'') THEN 'queued'
+		ELSE 'unknown' END`, dataset, session, entry, attempt, end).Scan(&state)
+	return state, err
 }

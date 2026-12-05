@@ -7,16 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
-	"slices"
 	"strings"
 )
 
 const unifiedDefaults = "kind='app_config' AND scope_id='global' AND subject_id='' AND ref_id='global_defaults'"
 
 func (s *UnifiedStore) RegistryRevision(ctx context.Context) (int, error) {
-	var revision int
-	err := s.Reader().QueryRowContext(ctx, `SELECT coalesce((SELECT json_extract(payload_json,'$.registry_revision') FROM ops_records WHERE `+unifiedDefaults+`),0)`).Scan(&revision)
-	return revision, err
+	return queryScalar[int](ctx, s.Reader(), `SELECT coalesce((SELECT json_extract(payload_json,'$.registry_revision') FROM ops_records WHERE `+unifiedDefaults+`),0)`)
 }
 
 func (s *UnifiedStore) UpsertRegistryDefaults(ctx context.Context, p RegistryDefaults) error {
@@ -24,18 +21,16 @@ func (s *UnifiedStore) UpsertRegistryDefaults(ctx context.Context, p RegistryDef
 		return err
 	}
 	now := NowUTCMicro()
-	return s.WriteTx(ctx, func(tx *sql.Tx) error {
-		return execSQL(ctx, tx, `INSERT INTO ops_records(id,kind,scope_id,ref_id,status,payload_json,created_at,updated_at)
-			VALUES('config:defaults','app_config','global','global_defaults','active',
-			json_object('access',?,'capture',?,'auto_process',?,'registry_revision',?,
-				'service_namespace',?,'runtime_catalog_imported',?,'reserved_datasets',json(?),
-				'tool_graph',json(?),'host_targets',json(?),'extra',json(?)),?,?)
-			ON CONFLICT(kind,scope_id,subject_id,ref_id) WHERE ref_id<>'' DO UPDATE SET
-			payload_json=excluded.payload_json,updated_at=excluded.updated_at`,
-			p.Access, boolToInt(p.Capture), boolToInt(p.AutoProcess), p.Revision, p.ServiceNamespace,
-			boolToInt(p.RuntimeCatalogImported), defaultText(p.ReservedDatasetsJSON, "[]"),
-			defaultText(p.ToolGraphJSON, "{}"), defaultText(p.HostTargetsJSON, "{}"), defaultText(p.ExtraJSON, "{}"), now, now)
-	})
+	return s.write(ctx, `INSERT INTO ops_records(id,kind,scope_id,ref_id,status,payload_json,created_at,updated_at)
+		VALUES('config:defaults','app_config','global','global_defaults','active',
+		json_object('access',?,'capture',?,'auto_process',?,'registry_revision',?,
+			'service_namespace',?,'runtime_catalog_imported',?,'reserved_datasets',json(?),
+			'tool_graph',json(?),'host_targets',json(?),'extra',json(?)),?,?)
+		ON CONFLICT(kind,scope_id,subject_id,ref_id) WHERE ref_id<>'' DO UPDATE SET
+		payload_json=excluded.payload_json,updated_at=excluded.updated_at`,
+		p.Access, boolToInt(p.Capture), boolToInt(p.AutoProcess), p.Revision, p.ServiceNamespace,
+		boolToInt(p.RuntimeCatalogImported), defaultText(p.ReservedDatasetsJSON, "[]"),
+		defaultText(p.ToolGraphJSON, "{}"), defaultText(p.HostTargetsJSON, "{}"), defaultText(p.ExtraJSON, "{}"), now, now)
 }
 
 func affectedOne(result sql.Result, err error) error {
@@ -56,8 +51,7 @@ func advanceUnifiedRevision(ctx context.Context, tx *sql.Tx, now string, revisio
 	if len(revision) > 1 {
 		return ErrInvalidArgument
 	}
-	if err := execSQL(ctx, tx, `INSERT INTO ops_records(id,kind,scope_id,ref_id,status,payload_json,created_at,updated_at)
-		VALUES('config:defaults','app_config','global','global_defaults','active','{"registry_revision":0}',?,?) ON CONFLICT DO NOTHING`, now, now); err != nil {
+	if err := ensureAppConfig(ctx, tx, "config:defaults", "global_defaults", `{"registry_revision":0}`, now); err != nil {
 		return err
 	}
 	var expected *int
@@ -74,8 +68,8 @@ func (s *UnifiedStore) GetProject(ctx context.Context, id string) (Project, erro
 }
 
 func getUnifiedProject(ctx context.Context, db sqlReader, id string) (Project, error) {
-	return scanUnifiedProject(db.QueryRowContext(ctx, `SELECT `+unifiedProjectColumns+`
-		FROM projects WHERE id=? AND kind='project' AND status<>'unbound'`, id))
+	return queryRow(ctx, db, scanUnifiedProject, `SELECT `+unifiedProjectColumns+`
+		FROM projects WHERE id=? AND kind='project' AND status<>'unbound'`, id)
 }
 
 const unifiedProjectColumns = `id,dataset_id,name,dataset_name,code_dataset_id,aliases_json,status,
@@ -273,7 +267,7 @@ func unbindUnifiedProject(ctx context.Context, tx *sql.Tx, id, dataset, now stri
 }
 
 func removeUnifiedBindings(ctx context.Context, tx *sql.Tx, id, dataset, now string) error {
-	bindings, err := readGatewayRows(ctx, tx, `SELECT ref_id,coalesce(json_extract(payload_json,'$.session_id'),'') FROM ops_records
+	bindings, err := queryOptionalList(ctx, tx, `SELECT ref_id,coalesce(json_extract(payload_json,'$.session_id'),'') FROM ops_records
   WHERE kind='session_binding' AND json_extract(payload_json,'$.project_id')=?`, readGatewayPair, id)
 	if err != nil {
 		return err
@@ -345,7 +339,7 @@ func insertUnifiedMessage(ctx context.Context, tx *sql.Tx, m UnifiedMessage, row
 	if err != nil {
 		return err
 	}
-	if m.ArchiveState == "available" || m.ArchiveState == "legacy_missing" {
+	if m.ArchiveState == "available" {
 		return RecomputeSessionSummaryTx(ctx, tx, m.DatasetID, m.SessionID)
 	}
 	return nil
@@ -453,405 +447,23 @@ func BuildDocCommitHook(l UnifiedCommitLease, docs map[string]UnifiedDocCommit) 
 	}
 }
 
-type UnifiedPageCursor struct {
-	EffectiveDate, DatasetID, ID, UserID, AgentID string
-	SortKey                                       int64
-	RecallTotal                                   int
-}
-
-type UnifiedMemoryPageRow struct {
-	UnifiedPageCursor
-	Kind, Title, LifecycleState                 string
-	DocName, DocLabel, Category, CommonCategory string
-	ContentHash, SessionID, AgentID, AgentKind  string
-	CreatedAt, UpdatedAt, LessonType, StateKey  string
-}
-
-func (s *UnifiedStore) ListMemoryPage(ctx context.Context, view, dataset string, after *UnifiedPageCursor, limit int) ([]UnifiedMemoryPageRow, error) {
-	query, args, err := unifiedMemoryPageSQL(view, dataset, after, limit)
-	if err != nil {
-		return nil, err
-	}
-	return readGatewayRows(ctx, s.Reader(), query, func(row scanner) (UnifiedMemoryPageRow, error) {
-		var r UnifiedMemoryPageRow
-		err := row.Scan(&r.DatasetID, &r.ID, &r.Kind, &r.Title, &r.LifecycleState, &r.EffectiveDate, &r.SortKey, &r.RecallTotal,
-			&r.DocName, &r.DocLabel, &r.Category, &r.CommonCategory, &r.ContentHash, &r.SessionID, &r.AgentID, &r.AgentKind, &r.CreatedAt,
-			&r.UpdatedAt, &r.LessonType, &r.StateKey)
-		return r, err
-	}, args...)
-}
-
-func unifiedMemoryPageSQL(view, dataset string, after *UnifiedPageCursor, limit int) (string, []any, error) {
-	predicate := "dataset_id=? AND lifecycle_state IN ('active','stale') AND kind IN ('memory','direct')"
-	var args []any
-	order := "effective_date DESC,sort_ts_desc_key,id"
-	var seek string
-	var keys []any
-	switch view {
-	case "project_date":
-		seek = "(effective_date<? OR (effective_date=? AND (sort_ts_desc_key,id)>(?,?)))"
-		if after != nil {
-			keys = []any{after.EffectiveDate, after.EffectiveDate, after.SortKey, after.ID}
-		}
-	case "project_recall":
-		order = "recall_total DESC,effective_date DESC,id"
-		seek = "((recall_total,effective_date)<(?,?) OR ((recall_total,effective_date)=(?,?) AND id>?))"
-		if after != nil {
-			keys = []any{after.RecallTotal, after.EffectiveDate, after.RecallTotal, after.EffectiveDate, after.ID}
-		}
-	case "recent":
-		predicate = "lifecycle_state IN ('active','stale') AND kind IN ('memory','direct','common')"
-		order = "effective_date DESC,sort_ts_desc_key,dataset_id,id"
-		seek = "(effective_date<? OR (effective_date=? AND (sort_ts_desc_key,dataset_id,id)>(?,?,?)))"
-		if after != nil {
-			keys = []any{after.EffectiveDate, after.EffectiveDate, after.SortKey, after.DatasetID, after.ID}
-		}
-	case "common", "superseded":
-		predicate = "dataset_id=? AND lifecycle_state='superseded'"
-		if view == "common" {
-			predicate = "dataset_id=? AND lifecycle_state IN ('active','stale') AND kind='common'"
-		}
-		order = "sort_ts_desc_key,id"
-		seek = "(sort_ts_desc_key,id)>(?,?)"
-		if after != nil {
-			keys = []any{after.SortKey, after.ID}
-		}
-	default:
-		return "", nil, ErrInvalidArgument
-	}
-	if limit <= 0 || limit > 1000 {
-		return "", nil, ErrInvalidArgument
-	}
-	if view != "recent" {
-		if err := requireIDs(dataset); err != nil {
-			return "", nil, err
-		}
-		args = append(args, dataset)
-	}
-	if after != nil {
-		predicate += " AND " + seek
-		args = append(args, keys...)
-	}
-	return `SELECT dataset_id,id,kind,title,lifecycle_state,effective_date,sort_ts_desc_key,recall_total,
-		coalesce(json_extract(meta_json,'$.doc_name'),''),coalesce(json_extract(meta_json,'$.doc_label'),''),
-		category,coalesce(json_extract(meta_json,'$.common_category'),''),content_hash,session_id,agent_id,
-		coalesce((SELECT kind FROM agents WHERE id=memories.agent_id),''),
-		created_at,updated_at,lesson_type,state_key FROM memories WHERE ` + predicate + " ORDER BY " + order + " LIMIT ?", append(args, limit), nil
-}
-
-type UnifiedSessionPageRow struct {
-	UnifiedPageCursor
-	Title, ParentID, RootID string
-	Depth, ChildCount       int
-}
-
-func (s *UnifiedStore) ListSessionPage(ctx context.Context, dataset, parent string, after *UnifiedPageCursor, limit int) ([]UnifiedSessionPageRow, error) {
-	query, args, err := unifiedSessionPageSQL(dataset, parent, after, limit)
-	if err != nil {
-		return nil, err
-	}
-	return readGatewayRows(ctx, s.Reader(), query, func(row scanner) (UnifiedSessionPageRow, error) {
-		r := UnifiedSessionPageRow{UnifiedPageCursor: UnifiedPageCursor{DatasetID: dataset}}
-		err := row.Scan(&r.ID, &r.UserID, &r.AgentID, &r.SortKey, &r.Title, &r.ParentID, &r.RootID, &r.Depth, &r.ChildCount)
-		return r, err
-	}, args...)
-}
-
-func unifiedSessionPageSQL(dataset, parent string, after *UnifiedPageCursor, limit int) (string, []any, error) {
-	if dataset == "" || limit <= 0 || limit > 1000 {
-		return "", nil, ErrInvalidArgument
-	}
-	where := "dataset_id=? AND status<>'deleted' AND auxiliary_kind<>'codex_title'"
-	args := []any{dataset}
-	if parent == "" {
-		where += " AND is_top_level=1"
-	} else {
-		where += " AND is_top_level=0 AND parent_session_id=?"
-		args = append(args, parent)
-	}
-	if after != nil {
-		where += " AND (sort_ts_desc_key,user_id,agent_id,session_id)>(?,?,?,?)"
-		args = append(args, after.SortKey, after.UserID, after.AgentID, after.ID)
-	}
-	return "SELECT session_id,user_id,agent_id,sort_ts_desc_key,title,parent_session_id,root_session_id,nesting_depth,child_count FROM sessions WHERE " + where + " ORDER BY sort_ts_desc_key,user_id,agent_id,session_id LIMIT ?", append(args, limit), nil
-}
-
-const unifiedHeatmapSQL = `SELECT effective_date,count(*) FROM memories
-	WHERE lifecycle_state IN ('active','stale') AND kind IN ('memory','direct','common')
-	AND effective_date>=? AND effective_date<? GROUP BY effective_date ORDER BY effective_date DESC`
-
-func (s *UnifiedStore) MemoryHeatmap(ctx context.Context, from, to string) (map[string]int, error) {
-	if from == "" || to <= from {
-		return nil, ErrInvalidArgument
-	}
-	rows, err := s.Reader().QueryContext(ctx, unifiedHeatmapSQL, from, to)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := map[string]int{}
-	for rows.Next() {
-		var date string
-		var n int
-		if err := rows.Scan(&date, &n); err != nil {
-			return nil, err
-		}
-		out[date] = n
-	}
-	return out, rows.Err()
-}
-
-func (s *UnifiedStore) RecordRecallQuery(ctx context.Context, in RecallEventInput) (bool, error) {
-	return s.recordUnifiedRecall(ctx, in, true)
-}
-
-func (s *UnifiedStore) RecordRecallEvent(ctx context.Context, in RecallEventInput) (bool, error) {
-	return s.recordUnifiedRecall(ctx, in, false)
-}
-
-func (s *UnifiedStore) recordUnifiedRecall(ctx context.Context, in RecallEventInput, countQuery bool) (bool, error) {
-	if err := requireIDs(in.AgentID, in.EventID); err != nil {
-		return false, err
-	}
-	if !validRecallChannel(in.Channel) || len(in.Hits) > 100 || (!countQuery && len(in.Hits) == 0) {
-		return false, ErrInvalidArgument
-	}
-	hits := slices.Clone(in.Hits)
-	for _, hit := range hits {
-		if err := requireIDs(hit.DatasetID, hit.DocumentID); err != nil {
-			return false, err
-		}
-	}
-	slices.SortFunc(hits, func(a, b RecallHit) int {
-		if cmp := strings.Compare(a.DatasetID, b.DatasetID); cmp != 0 {
-			return cmp
-		}
-		return strings.Compare(a.DocumentID, b.DocumentID)
-	})
-	hits = slices.Compact(hits)
-	hash, err := recallEventRequestHash(in.Channel, hits, in.Queries)
-	if err != nil {
-		return false, err
-	}
-	eventHits := make([]map[string]string, 0, len(hits))
-	for _, h := range hits {
-		eventHits = append(eventHits, map[string]string{"dataset_id": h.DatasetID, "document_id": h.DocumentID})
-	}
-	payload, err := json.Marshal(map[string]any{"channel": in.Channel, "request_hash": hash, "query_hit_count": len(hits), "queries": in.Queries, "hits": eventHits})
-	if err != nil {
-		return false, err
-	}
-	now := in.ReceivedAt
-	if now == "" {
-		now = NowUTCMicro()
-	}
-	inserted := false
-	err = s.WriteTx(ctx, func(tx *sql.Tx) error {
-		var existing string
-		err := tx.QueryRowContext(ctx, `SELECT coalesce(json_extract(payload_json,'$.request_hash'),'') FROM ops_records
-			WHERE kind='recall_event' AND scope_id='' AND subject_id=? AND ref_id=?`, in.AgentID, in.EventID).Scan(&existing)
-		if err == nil {
-			if existing != hash {
-				return ErrConflict
-			}
-			return nil
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
-			return err
-		}
-		if err := execSQL(ctx, tx, `INSERT INTO ops_records(id,kind,subject_id,ref_id,status,payload_json,created_at,updated_at)
-			VALUES('recall:event:'||json_array(?,?),'recall_event',?,?,'committed',?,?,?)`, in.AgentID, in.EventID, in.AgentID, in.EventID, string(payload), now, now); err != nil {
-			return err
-		}
-		for _, hit := range hits {
-			if err := incrementUnifiedRecall(ctx, tx, hit, in.Channel, now); err != nil {
-				return err
-			}
-		}
-		if countQuery {
-			if err := recordUnifiedRecallStat(ctx, tx, in.Channel, len(hits), now); err != nil {
-				return err
-			}
-		}
-		inserted = true
-		return nil
-	})
-	return inserted && err == nil, err
-}
-
-func incrementUnifiedRecall(ctx context.Context, tx *sql.Tx, h RecallHit, channel, now string) error {
-	automatic, explicit := channel == "automatic", channel == "explicit"
-	res, err := tx.ExecContext(ctx, `UPDATE memories SET recall_total=recall_total+1,meta_json=json_set(meta_json,
-		'$.recall_auto',coalesce(json_extract(meta_json,'$.recall_auto'),0)+?,
-		'$.recall_explicit',coalesce(json_extract(meta_json,'$.recall_explicit'),0)+?,
-		'$.recall_rev',coalesce(json_extract(meta_json,'$.recall_rev'),0)+1,
-		'$.last_recalled_at',max(coalesce(json_extract(meta_json,'$.last_recalled_at'),''),?)) WHERE dataset_id=? AND id=?`,
-		automatic, explicit, now, h.DatasetID, h.DocumentID)
-	if err != nil {
-		return err
-	}
-	n, err := res.RowsAffected()
-	if err != nil || n > 0 {
-		return err
-	}
-	return execSQL(ctx, tx, `INSERT INTO ops_records(id,kind,scope_id,subject_id,ref_id,status,payload_json,created_at,updated_at)
-		VALUES('recall:count:'||json_array(?,?),'recall_count',?,?,'count','active',
-			json_object('total_hits',1,'auto_hits',?,'explicit_hits',?,'rev',1,'last_recalled_at',?),?,?)
-		ON CONFLICT(kind,scope_id,subject_id,ref_id) WHERE ref_id<>'' DO UPDATE SET
-			payload_json=json_set(ops_records.payload_json,
-			'$.total_hits',coalesce(json_extract(ops_records.payload_json,'$.total_hits'),0)+1,
-			'$.auto_hits',coalesce(json_extract(ops_records.payload_json,'$.auto_hits'),0)+?,
-			'$.explicit_hits',coalesce(json_extract(ops_records.payload_json,'$.explicit_hits'),0)+?,
-			'$.rev',coalesce(json_extract(ops_records.payload_json,'$.rev'),0)+1,
-			'$.last_recalled_at',max(coalesce(json_extract(ops_records.payload_json,'$.last_recalled_at'),''),?)),updated_at=?`,
-		h.DatasetID, h.DocumentID, h.DatasetID, h.DocumentID, automatic, explicit, now, now, now, automatic, explicit, now, now)
-}
-
-func (s *UnifiedStore) RecallCount(ctx context.Context, dataset, id string) (RecallDocCount, error) {
-	out := RecallDocCount{DatasetID: dataset, DocumentID: id}
-	err := s.Reader().QueryRowContext(ctx, `SELECT recall_total,coalesce(json_extract(meta_json,'$.recall_auto'),0),
-		coalesce(json_extract(meta_json,'$.recall_explicit'),0),coalesce(json_extract(meta_json,'$.last_recalled_at'),''),
-		coalesce(json_extract(meta_json,'$.recall_rev'),0) FROM memories WHERE dataset_id=? AND id=?
-		UNION ALL SELECT json_extract(payload_json,'$.total_hits'),json_extract(payload_json,'$.auto_hits'),
-		json_extract(payload_json,'$.explicit_hits'),json_extract(payload_json,'$.last_recalled_at'),json_extract(payload_json,'$.rev')
-		FROM ops_records WHERE kind='recall_count' AND scope_id=? AND subject_id=? AND ref_id='count' LIMIT 1`,
-		dataset, id, dataset, id).Scan(&out.TotalHits, &out.AutoHits, &out.ExplicitHits, &out.LastRecalledAt, &out.Rev)
-	if errors.Is(err, sql.ErrNoRows) {
-		return out, nil
-	}
-	return out, err
-}
-
-type UnifiedUnknownResolution struct {
-	Extraction, SessionEnd string
-}
-
-// ReconcileUnknownAttempt resolves each lease from its own receipts and only
-// requeues uncommitted work after positively establishing termination.
-func (s *UnifiedStore) ReconcileUnknownAttempt(ctx context.Context, dataset string, rowID int64) (UnifiedUnknownResolution, error) {
-	var out UnifiedUnknownResolution
-	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
-		var extractUnknown, endUnknown, deleted, fallback bool
-		var entry, session, extractAttempt, endAttempt string
-		var extractPhase, endPhase string
-		err := tx.QueryRowContext(ctx, `SELECT entry_id,session_id,extract_attempt_id,coalesce(json_extract(meta_json,'$.session_end_attempt_id'),''),
-			extract_result_unknown,coalesce(json_extract(meta_json,'$.session_end_result_unknown'),0),extract_phase,session_end_phase,
-			archive_state='deleted',delivery_purpose='in_session_pending'
-			FROM messages WHERE dataset_id=? AND row_id=?`, dataset, rowID).Scan(&entry, &session, &extractAttempt, &endAttempt,
-			&extractUnknown, &endUnknown, &extractPhase, &endPhase, &deleted, &fallback)
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrNotFound
-		}
-		if err != nil {
-			return err
-		}
-		if deleted {
-			return ErrConflict
-		}
-		if extractUnknown {
-			out.Extraction, err = resolveUnifiedAttempt(ctx, tx, dataset, session, entry, extractAttempt, extractPhase, false)
-			if err != nil {
-				return err
-			}
-		}
-		if endUnknown {
-			out.SessionEnd, err = resolveUnifiedAttempt(ctx, tx, dataset, session, entry, endAttempt, endPhase, true)
-			if err != nil {
-				return err
-			}
-		}
-		// Either unresolved stage can still be in flight on this same row.
-		if out.Extraction == "queued" && out.SessionEnd == "unknown" {
-			out.Extraction = "unknown"
-		}
-		if out.SessionEnd == "queued" && out.Extraction == "unknown" {
-			out.SessionEnd = "unknown"
-		}
-		now := NowUTCMicro()
-		if out.Extraction != "" && out.Extraction != "unknown" {
-			requeue := out.Extraction == "queued"
-			if fallback && (requeue || out.Extraction == "evidence_rejected") {
-				out.Extraction = "in_session_failed"
-			}
-			if err := execSQL(ctx, tx, `UPDATE messages SET extract_phase=?,extract_result_unknown=0,updated_at=?,
-				extract_ready_at=CASE WHEN ? THEN CASE WHEN ? THEN ? ELSE '' END ELSE extract_ready_at END,
-				extract_attempt_id=CASE WHEN ? THEN '' ELSE extract_attempt_id END,
-				extract_batch_id=CASE WHEN ? AND session_end_phase='' THEN '' ELSE extract_batch_id END,
-				meta_json=json_set(meta_json,'$.extract_checked_at',?) WHERE row_id=?`, out.Extraction, now,
-				out.Extraction == "in_session_failed", requeue, now, requeue, requeue, now, rowID); err != nil {
-				return err
-			}
-		}
-		if out.SessionEnd != "" && out.SessionEnd != "unknown" {
-			return execSQL(ctx, tx, `UPDATE messages SET session_end_phase=?,updated_at=?,
-				meta_json=json_set(meta_json,'$.session_end_result_unknown',0,'$.session_end_checked_at',?,
-					'$.session_end_attempt_id',CASE WHEN ?='queued' THEN '' ELSE json_extract(meta_json,'$.session_end_attempt_id') END)
-				WHERE row_id=?`, out.SessionEnd, now, now, out.SessionEnd, rowID)
-		}
-		return nil
-	})
-	if err != nil {
-		return UnifiedUnknownResolution{}, err
-	}
-	return out, nil
-}
-
-func resolveUnifiedAttempt(ctx context.Context, tx *sql.Tx, dataset, session, entry, attempt, phase string, end bool) (string, error) {
-	switch phase {
-	case "succeeded", "reviewed_empty", "in_session_committed", "cancelled_project_removed":
-		return phase, nil
-	}
-	if attempt == "" || entry == "" {
-		return "unknown", nil
-	}
-	var state string
-	err := tx.QueryRowContext(ctx, `WITH receipts AS (
-		SELECT json_extract(j.value,'$.outcome') AS outcome
-		FROM ops_records a,json_each(a.payload_json,'$.entries') j
-		WHERE a.kind='extract_attempt' AND a.scope_id=?1 AND a.ref_id=?4 AND a.subject_id IN ('',?2)
-		AND a.status='committed' AND json_extract(j.value,'$.entry_id')=?3
-	) SELECT CASE
-		WHEN EXISTS(SELECT 1 FROM receipts WHERE outcome IN ('reviewed_empty','processed_no_lesson')) THEN 'reviewed_empty'
-		WHEN EXISTS(SELECT 1 FROM receipts WHERE outcome IN ('succeeded','lesson_committed','accepted')) THEN 'succeeded'
-		WHEN EXISTS(SELECT 1 FROM ops_records g,json_each(g.payload_json,'$.entry_ids') j
-			WHERE NOT ?5 AND g.kind='extract_group_run' AND g.scope_id=?1 AND g.status='committed' AND j.value=?3
-			AND json_array_length(g.payload_json,'$.document_ids')>0) THEN 'succeeded'
-		WHEN EXISTS(SELECT 1 FROM ops_records g,json_each(g.payload_json,'$.entry_ids') j
-			WHERE NOT ?5 AND g.kind='extract_group_run' AND g.scope_id=?1 AND g.status='committed' AND j.value=?3
-			AND (json_type(g.payload_json,'$.document_ids')='null' OR
-				(json_type(g.payload_json,'$.document_ids')='array' AND json_array_length(g.payload_json,'$.document_ids')=0)))
-			THEN 'reviewed_empty'
-		WHEN EXISTS(SELECT 1 FROM ops_records g WHERE NOT ?5 AND g.kind='extract_group_run' AND g.scope_id=?1
-			AND g.subject_id=?4 AND g.status='failed' AND g.error_code='evidence_rejected'
-			AND coalesce(json_extract(g.payload_json,'$.terminated_at'),'')<>'') THEN 'evidence_rejected'
-		WHEN EXISTS(SELECT 1 FROM ops_records a WHERE a.kind='extract_attempt' AND a.scope_id=?1 AND a.ref_id=?4 AND a.subject_id IN ('',?2)
-			AND (a.status='failed' OR (a.status='committed' AND json_type(a.payload_json,'$.entries')='array'))
-			AND coalesce(json_extract(a.payload_json,'$.terminated_at'),'')<>'') THEN 'queued'
-		ELSE 'unknown' END`, dataset, session, entry, attempt, end).Scan(&state)
-	return state, err
-}
-
 // CheckHotQueryPlans checks the same SQL used by the paging and heatmap readers.
 func (s *UnifiedStore) CheckHotQueryPlans(ctx context.Context, dataset, parent string) error {
 	explain := func(index, query string, args ...any) error {
-		rows, err := s.Reader().QueryContext(ctx, "EXPLAIN QUERY PLAN "+query, args...)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
 		found := false
-		for rows.Next() {
+		err := queryEach(ctx, s.Reader(), func(row scanner) error {
 			var id, parent, unused int
 			var detail string
-			if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+			if err := row.Scan(&id, &parent, &unused, &detail); err != nil {
 				return err
 			}
 			if strings.Contains(detail, "USE TEMP B-TREE") {
 				return fmt.Errorf("%s uses a temporary B-tree", index)
 			}
 			found = found || strings.Contains(detail, index)
-		}
-		if err := rows.Err(); err != nil {
+			return nil
+		}, "EXPLAIN QUERY PLAN "+query, args...)
+		if err != nil {
 			return err
 		}
 		if !found {
@@ -882,18 +494,4 @@ func (s *UnifiedStore) CheckHotQueryPlans(ctx context.Context, dataset, parent s
 		}
 	}
 	return explain("idx_memories_recent_all", unifiedHeatmapSQL, "2025-12-05", "2026-12-05")
-}
-
-func recordUnifiedRecallStat(ctx context.Context, tx *sql.Tx, channel string, hits int, now string) error {
-	return execSQL(ctx, tx, `INSERT INTO ops_records(id,kind,scope_id,subject_id,ref_id,status,payload_json,created_at,updated_at)
-				VALUES('recall:stat:'||?,'recall_stat','global','channel',?,'active',
-					json_object('total_queries',1,'hit_queries',?>0,'empty_queries',?=0,'total_hits',?,'last_query_at',?),?,?)
-				ON CONFLICT(kind,scope_id,subject_id,ref_id) WHERE ref_id<>'' DO UPDATE SET
-					payload_json=json_set(ops_records.payload_json,
-					'$.total_queries',coalesce(json_extract(ops_records.payload_json,'$.total_queries'),0)+1,
-					'$.hit_queries',coalesce(json_extract(ops_records.payload_json,'$.hit_queries'),0)+(? > 0),
-					'$.empty_queries',coalesce(json_extract(ops_records.payload_json,'$.empty_queries'),0)+(? = 0),
-					'$.total_hits',coalesce(json_extract(ops_records.payload_json,'$.total_hits'),0)+?,
-					'$.last_query_at',max(coalesce(json_extract(ops_records.payload_json,'$.last_query_at'),''),?)),updated_at=?`,
-		channel, channel, hits, hits, hits, now, now, now, hits, hits, hits, now, now)
 }

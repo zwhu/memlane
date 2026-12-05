@@ -60,41 +60,12 @@ func runDev(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		err = startDev(ctx, cfg, ownerConfig.LockConfig, *noUI)
 		message = "ready"
 	case "status":
-		var inspection daemon.OwnerInspection
-		inspection, err = ownerConfig.LockConfig.InspectOwnerReadOnly(cfg.StoreRoot)
-		if err == nil {
-			var gatewayOK, engineOK bool
-			var healthStatus string
-			var healthOwnerPID int
-			if inspection.Locked {
-				gatewayOK, engineOK, healthStatus, healthOwnerPID = gatewayHealth(ctx, cfg)
-				if inspection.HasReceipt && inspection.Record.PID > 0 && healthOwnerPID != inspection.Record.PID {
-					gatewayOK = false
-					engineOK = false
-					healthStatus = ""
-				}
-			}
-			ready := inspection.Locked && gatewayOK
-			status := "stopped"
-			if ready {
-				if healthStatus != "" {
-					status = healthStatus
-				} else {
-					status = "ready"
-				}
-			} else if inspection.Locked {
-				status = "unavailable"
-			} else if inspection.HasReceipt {
-				status = "stale"
-			}
-			return printResult(stdout, stderr, *jsonOut, status, map[string]any{
-				"status":       status,
-				"healthy":      ready,
-				"gateway_ok":   gatewayOK,
-				"engine_ok":    engineOK,
-				"owner_locked": inspection.Locked,
-			})
+		inspection, err := ownerConfig.LockConfig.InspectOwnerReadOnly(cfg.StoreRoot)
+		if err != nil {
+			return reportError(stderr, err)
 		}
+		status := devStatus(ctx, cfg, inspection)
+		return printResult(stdout, stderr, *jsonOut, status.Status, status)
 	case "open":
 		err, message = openDev(cfg), "opened"
 	case "stop":
@@ -112,6 +83,34 @@ func runDev(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return reportError(stderr, err)
 	}
 	return printResult(stdout, stderr, *jsonOut, message, map[string]string{"status": message})
+}
+
+type devRuntimeStatus struct {
+	EngineOK    bool   `json:"engine_ok"`
+	GatewayOK   bool   `json:"gateway_ok"`
+	Healthy     bool   `json:"healthy"`
+	OwnerLocked bool   `json:"owner_locked"`
+	Status      string `json:"status"`
+}
+
+func devStatus(ctx context.Context, cfg runtimeConfig, owner daemon.OwnerInspection) devRuntimeStatus {
+	if !owner.Locked {
+		if owner.HasReceipt {
+			return devRuntimeStatus{Status: "stale"}
+		}
+		return devRuntimeStatus{Status: "stopped"}
+	}
+	gatewayOK, engineOK, status, pid := gatewayHealth(ctx, cfg)
+	if owner.HasReceipt && owner.Record.PID > 0 && pid != owner.Record.PID {
+		return devRuntimeStatus{Status: "unavailable", OwnerLocked: true}
+	}
+	if !gatewayOK {
+		status = "unavailable"
+	}
+	return devRuntimeStatus{
+		Status: firstNonempty(status, "ready"), Healthy: gatewayOK,
+		GatewayOK: gatewayOK, EngineOK: engineOK, OwnerLocked: true,
+	}
 }
 
 func stopOwner(ctx context.Context, cfg runtimeConfig) error {
@@ -200,7 +199,7 @@ func startDev(ctx context.Context, cfg runtimeConfig, lockConfig daemon.LockConf
 		if err := refuseLegacyRuntimeStore(ctx, cfg.StoreRoot); err != nil {
 			return err
 		}
-		cmd, err := launchDetached(cfg, "daemon", "--config", cfg.Path)
+		cmd, err := launchDetached(cfg, "daemon")
 		if err != nil {
 			return err
 		}
@@ -235,14 +234,14 @@ func startDev(ctx context.Context, cfg runtimeConfig, lockConfig daemon.LockConf
 }
 
 func openDev(cfg runtimeConfig) error {
-	cmd, err := launchDetached(cfg, "app", "--config", cfg.Path)
+	cmd, err := launchDetached(cfg, "app")
 	if err != nil {
 		return err
 	}
 	return cmd.Process.Release()
 }
 
-func launchDetached(cfg runtimeConfig, command string, args ...string) (*exec.Cmd, error) {
+func launchDetached(cfg runtimeConfig, command string) (*exec.Cmd, error) {
 	executable, err := os.Executable()
 	if err != nil {
 		return nil, err
@@ -256,7 +255,7 @@ func launchDetached(cfg runtimeConfig, command string, args ...string) (*exec.Cm
 	if err != nil {
 		return nil, err
 	}
-	cmd := exec.Command(executable, append([]string{command}, args...)...)
+	cmd := exec.Command(executable, command, "--config", cfg.Path)
 	cmd.Env = detachedEnv(os.Environ())
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	cmd.Stdout, cmd.Stderr = log, log
@@ -305,11 +304,7 @@ func resolveDetachedExecutable(_ string, executable string) (string, error) {
 	if !isEphemeralExecutable(executable) {
 		return executable, nil
 	}
-	stateDir, err := hooks.UserStateDir("", os.Getenv)
-	if err != nil {
-		return "", err
-	}
-	return stageDevExecutable(stateDir, executable)
+	return resolveStagedDevExecutable(executable, true)
 }
 
 func isEphemeralExecutable(executable string) bool {
@@ -324,15 +319,10 @@ func isEphemeralExecutable(executable string) bool {
 	if tmp != "" && strings.HasPrefix(cleaned, tmp+string(filepath.Separator)) {
 		return true
 	}
-	if resolvedTmp, err := filepath.EvalSymlinks(tmp); err == nil {
-		resolvedTmp = filepath.Clean(resolvedTmp)
-		if resolvedExe, err := filepath.EvalSymlinks(cleaned); err == nil {
-			if strings.HasPrefix(filepath.Clean(resolvedExe), resolvedTmp+string(filepath.Separator)) {
-				return true
-			}
-		}
-	}
-	return false
+	resolvedTmp, tmpErr := filepath.EvalSymlinks(tmp)
+	resolvedExe, exeErr := filepath.EvalSymlinks(cleaned)
+	return tmpErr == nil && exeErr == nil &&
+		strings.HasPrefix(filepath.Clean(resolvedExe), filepath.Clean(resolvedTmp)+string(filepath.Separator))
 }
 
 type syncedHost struct {
@@ -391,17 +381,22 @@ func runDevSyncHooks(args []string, stdout, stderr io.Writer) int {
 		return reportError(stderr, err)
 	}
 	bindingUpdates := make([]hooks.HookBindingUpdate, 0, len(targets))
-	previews := make([]hooks.InstallResult, len(targets))
-	for i, opts := range targets {
+	type hookEdit struct {
+		preview hooks.InstallResult
+		binary  hooks.SyncedHookBinary
+	}
+	edits := make([]hookEdit, 0, len(targets))
+	for _, opts := range targets {
 		opts.BinaryPath = binaryPath
 		policy := hooks.DefaultConflictPolicy(hooks.ReadSyncedHookBinary(cfg.StoreRoot, opts.Host, opts.ProfileDir))
 		opts.ConflictPolicy = &policy
-		targets[i] = opts
 		res, err := hooks.InstallHostConfig(opts)
 		if err != nil {
 			return reportError(stderr, fmt.Errorf("%s: %w", opts.Host, err))
 		}
-		previews[i] = res
+		edits = append(edits, hookEdit{preview: res, binary: hooks.SyncedHookBinary{
+			Host: opts.Host, ConfigDir: opts.ProfileDir, BinaryPath: binaryPath,
+		}})
 		bindingUpdates = append(bindingUpdates, hooks.NewHookBindingUpdate(opts, "", hooks.ManagedHooksVersion))
 	}
 	plan, err := hooks.PlanHookBindingUpsert(bindingPath, cfg.StoreRoot, cfg.GatewayURL, bindingUpdates, false)
@@ -412,31 +407,21 @@ func runDevSyncHooks(args []string, stdout, stderr io.Writer) int {
 	var synced []hooks.SyncedHookBinary
 	affected := 0
 	editHosts := func() error {
-		for i, opts := range targets {
-			res := previews[i]
-			changed := len(res.Previews) != 0
-			applied := false
-			if *apply && changed {
-				if err := hooks.ApplyHostInstallResult(res); err != nil {
-					return errors.Join(fmt.Errorf("%s: %w", opts.Host, err),
+		for _, edit := range edits {
+			files := previewPaths(edit.preview.Previews)
+			changed := len(files) != 0
+			applied := *apply && changed
+			if applied {
+				if err := hooks.ApplyHostInstallResult(edit.preview); err != nil {
+					return errors.Join(fmt.Errorf("%s: %w", edit.binary.Host, err),
 						hooks.RecordSyncedHookBinaries(cfg.StoreRoot, synced))
 				}
-				applied = true
 			}
 			if *apply {
-				synced = append(synced, hooks.SyncedHookBinary{Host: opts.Host, ConfigDir: opts.ProfileDir, BinaryPath: binaryPath})
-			}
-			files := make([]string, 0, len(res.Previews))
-			for _, p := range res.Previews {
-				files = append(files, p.Path)
+				synced = append(synced, edit.binary)
 			}
 			affected += len(files)
-			results = append(results, syncedHost{
-				Host:    res.Host,
-				Changed: changed,
-				Applied: applied,
-				Files:   files,
-			})
+			results = append(results, syncedHost{Host: edit.preview.Host, Changed: changed, Applied: applied, Files: files})
 		}
 		return hooks.RecordSyncedHookBinaries(cfg.StoreRoot, synced)
 	}
@@ -466,6 +451,14 @@ func runDevSyncHooks(args []string, stdout, stderr io.Writer) int {
 		})
 }
 
+func previewPaths(previews []agents.EditPreview) []string {
+	files := make([]string, len(previews))
+	for i, preview := range previews {
+		files[i] = preview.Path
+	}
+	return files
+}
+
 func resolveSyncHooksBinary(explicit string, apply bool) (string, error) {
 	if explicit = strings.TrimSpace(explicit); explicit != "" {
 		if !filepath.IsAbs(explicit) {
@@ -488,6 +481,10 @@ func resolveSyncHooksBinary(explicit string, apply bool) (string, error) {
 	if !isEphemeralExecutable(exe) {
 		return filepath.Clean(exe), nil
 	}
+	return resolveStagedDevExecutable(exe, apply)
+}
+
+func resolveStagedDevExecutable(executable string, apply bool) (string, error) {
 	stateDir, err := hooks.UserStateDir("", os.Getenv)
 	if err != nil {
 		return "", err
@@ -495,7 +492,7 @@ func resolveSyncHooksBinary(explicit string, apply bool) (string, error) {
 	if !apply {
 		return hooks.DevStagedExecutablePath(stateDir), nil
 	}
-	return stageDevExecutable(stateDir, exe)
+	return stageDevExecutable(stateDir, executable)
 }
 
 func resolveSyncHookTargets(cfg runtimeConfig, selectedHost string) ([]hooks.InstallOptions, error) {
@@ -538,15 +535,15 @@ func resolveSyncHookTargets(cfg runtimeConfig, selectedHost string) ([]hooks.Ins
 }
 
 func existingHostKeyFile(cfg runtimeConfig, canonicalHost, agentKind, profileDir string) string {
+	var profileKey string
 	if profileDir != "" {
-		candidate := hooks.AgentKeyPath(cfg.StoreRoot, agentKind, profileDir)
-		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
-			return candidate
-		}
+		profileKey = hooks.AgentKeyPath(cfg.StoreRoot, agentKind, profileDir)
 	}
-	if candidate := cfg.agentKeyFile(canonicalHost); candidate != "" {
-		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
-			return candidate
+	for _, candidate := range []string{profileKey, cfg.agentKeyFile(canonicalHost)} {
+		if candidate != "" {
+			if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+				return candidate
+			}
 		}
 	}
 	return ""
@@ -691,22 +688,19 @@ func fileSHA256(path string) (string, error) {
 func detachedEnv(environ []string) []string {
 	out := make([]string, 0, len(environ))
 	for _, entry := range environ {
-		key, val, ok := strings.Cut(entry, "=")
-		if !ok {
-			out = append(out, entry)
-			continue
-		}
-		if key == "MEMLANE_DISK_TASK" || key == "MEMLANE_TASK_OWNER_PID" {
-			continue
-		}
-		if key == "TMPDIR" || key == "TMP" || key == "TEMP" {
-			cleaned := filepath.Clean(val)
-			if strings.HasPrefix(filepath.Base(cleaned), "memlane-task-") {
-				parent := filepath.Dir(cleaned)
-				if key == "TMPDIR" && parent != "" && parent != "." {
-					out = append(out, key+"="+parent+string(filepath.Separator))
-				}
+		key, value, ok := strings.Cut(entry, "=")
+		if ok {
+			switch key {
+			case "MEMLANE_DISK_TASK", "MEMLANE_TASK_OWNER_PID":
 				continue
+			case "TMPDIR", "TMP", "TEMP":
+				clean := filepath.Clean(value)
+				if strings.HasPrefix(filepath.Base(clean), "memlane-task-") {
+					if parent := filepath.Dir(clean); key == "TMPDIR" && parent != "." {
+						out = append(out, "TMPDIR="+parent+string(filepath.Separator))
+					}
+					continue
+				}
 			}
 		}
 		out = append(out, entry)

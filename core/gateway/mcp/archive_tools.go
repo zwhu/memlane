@@ -116,18 +116,6 @@ func readArchiveToolDef() toolDefinition {
 	}
 }
 
-func (s *Server) readArchive(ctx context.Context, agent domain.Agent, raw json.RawMessage) (any, error) {
-	var req ReadArchiveRequest
-	if json.Unmarshal(raw, &req) != nil {
-		return nil, domain.ErrInvalidArgument
-	}
-	reader := s.cfg.Archive
-	if reader == nil {
-		reader = NewDefaultArchiveService(s.store, s.cfg.Engine)
-	}
-	return reader.ReadArchive(ctx, agent, req)
-}
-
 func (svc *DefaultArchiveService) authorizedProjects(ctx context.Context, agent domain.Agent, projectID, projectPath string) ([]domain.Project, error) {
 	projectID = strings.TrimSpace(projectID)
 	projectPath = strings.TrimSpace(projectPath)
@@ -171,6 +159,21 @@ type archiveRow struct {
 	kind        string
 	eventAt     string
 	payloadJSON string
+	payload     map[string]any
+}
+
+func (r *archiveRow) content() map[string]any {
+	if r.payload == nil {
+		r.payload = unpackArchivePayloadContent(r.payloadJSON)
+	}
+	return r.payload
+}
+
+func archiveCount(value *int, fallback, low, high int) int {
+	if value == nil {
+		return fallback
+	}
+	return min(max(*value, low), high)
 }
 
 func (svc *DefaultArchiveService) ReadArchive(ctx context.Context, agent domain.Agent, req ReadArchiveRequest) (ReadArchiveResponse, error) {
@@ -189,15 +192,8 @@ func (svc *DefaultArchiveService) ReadArchive(ctx context.Context, agent domain.
 	default:
 		return ReadArchiveResponse{}, domain.ErrInvalidArgument
 	}
-	if beforeStr != "" && afterStr != "" {
-		return ReadArchiveResponse{}, domain.ErrInvalidArgument
-	}
-	if utf8.RuneCountInString(req.Contains) > 200 {
-		return ReadArchiveResponse{}, domain.ErrInvalidArgument
-	}
-
-	// Explicitly reject blank entry_id if caller passed empty string with no other anchor.
-	if archiveIDStr == "" && entryID == "" && docID == "" && sessionID == "" {
+	if beforeStr != "" && afterStr != "" || utf8.RuneCountInString(req.Contains) > 200 ||
+		archiveIDStr == "" && entryID == "" && docID == "" && sessionID == "" {
 		return ReadArchiveResponse{}, domain.ErrInvalidArgument
 	}
 
@@ -227,55 +223,25 @@ func (svc *DefaultArchiveService) ReadArchive(ctx context.Context, agent domain.
 		return ReadArchiveResponse{}, err
 	}
 	defer transaction.Rollback()
-	tx := archiveReadTx{Tx: transaction, source: domain.GatewayArchiveSource()}
-
-	turns := 2
-	if req.ContextTurns != nil {
-		turns = min(max(*req.ContextTurns, 0), 5)
+	tx := archiveReadTx{
+		Tx: transaction, source: domain.GatewayArchiveSource(), traces: includeTraces,
+		contains: strings.ToLower(req.Contains), agentKinds: agentKinds,
 	}
 
 	switch {
-	case archiveIDStr != "":
-		rowID, err := strconv.ParseInt(archiveIDStr, 10, 64)
-		if err != nil || rowID <= 0 {
-			return ReadArchiveResponse{}, domain.ErrInvalidArgument
-		}
-		anchor, project, err := lookupArchiveByRowID(ctx, tx, rowID, byDataset)
+	case archiveIDStr != "" || entryID != "":
+		anchor, project, anchorType, err := tx.lookupAnchor(ctx, archiveIDStr, entryID, byDataset)
 		if err != nil {
 			return ReadArchiveResponse{}, err
 		}
-		return expandAroundAnchor(ctx, tx, project, anchor, "archive_id", turns, includeTraces, req.Contains, agentKinds)
-
-	case entryID != "":
-		cleanEntryID := strings.TrimPrefix(entryID, "rawqa:")
-		if strings.TrimSpace(cleanEntryID) == "" {
-			return ReadArchiveResponse{}, domain.ErrInvalidArgument
-		}
-		anchor, project, err := lookupArchiveByEntryID(ctx, tx, entryID, "", byDataset)
-		if cleanEntryID != entryID && errors.Is(err, domain.ErrNotFound) {
-			anchor, project, err = lookupArchiveByEntryID(ctx, tx, cleanEntryID, "", byDataset)
-		}
-		if err != nil {
-			return ReadArchiveResponse{}, err
-		}
-		return expandAroundAnchor(ctx, tx, project, anchor, "entry_id", turns, includeTraces, req.Contains, agentKinds)
+		return tx.expandAroundAnchor(ctx, project, anchor, anchorType, archiveCount(req.ContextTurns, 2, 0, 5))
 
 	case docID != "":
 		project := sourceProject
-		if len(sourceEntryIDs) > maxDocumentSourceEntries {
-			sourceEntryIDs = sourceEntryIDs[:maxDocumentSourceEntries]
-		}
-		turns := 1
-		if req.ContextTurns != nil {
-			turns = min(max(*req.ContextTurns, 0), 3)
-		}
-		var firstAnchor archiveRow
-		foundFirst := false
 		anchorIDs := make(map[int64]bool)
-		allRows := make([]archiveRow, 0)
-		seenRow := make(map[int64]bool)
+		var allRows []archiveRow
 		singleMap := map[string]domain.Project{domain.CatalogIdentityKey(project.DatasetID): project}
-		for _, eid := range sourceEntryIDs {
+		for _, eid := range sourceEntryIDs[:min(len(sourceEntryIDs), maxDocumentSourceEntries)] {
 			row, _, lookupErr := lookupArchiveByEntryID(ctx, tx, eid, sourceSessionID, singleMap)
 			if errors.Is(lookupErr, domain.ErrNotFound) {
 				continue
@@ -283,21 +249,16 @@ func (svc *DefaultArchiveService) ReadArchive(ctx context.Context, agent domain.
 			if lookupErr != nil {
 				return ReadArchiveResponse{}, lookupErr
 			}
-			if !foundFirst {
-				firstAnchor = row
-				foundFirst = true
-			}
-			anchorIDs[row.rowID] = true
-			if !seenRow[row.rowID] {
-				seenRow[row.rowID] = true
+			if !anchorIDs[row.rowID] {
+				anchorIDs[row.rowID] = true
 				allRows = append(allRows, row)
 			}
 		}
-		if !foundFirst {
+		if len(allRows) == 0 {
 			return ReadArchiveResponse{}, domain.ErrNotFound
 		}
-		if len(allRows) == 1 && turns > 0 {
-			return expandAroundAnchor(ctx, tx, project, firstAnchor, "document_id", turns, includeTraces, req.Contains, agentKinds)
+		if turns := archiveCount(req.ContextTurns, 1, 0, 3); len(allRows) == 1 && turns > 0 {
+			return tx.expandAroundAnchor(ctx, project, allRows[0], "document_id", turns)
 		}
 		sort.Slice(allRows, func(i, j int) bool {
 			if allRows[i].eventAt != allRows[j].eventAt {
@@ -305,23 +266,19 @@ func (svc *DefaultArchiveService) ReadArchive(ctx context.Context, agent domain.
 			}
 			return allRows[i].rowID < allRows[j].rowID
 		})
-		return buildBudgetedArchiveResponse(ctx, project, "document_id", allRows, anchorIDs, includeTraces, agentKinds, false, false, false)
+		return tx.response(ctx, project, "document_id", allRows, 0, len(allRows), false, false, false)
 
 	default:
-		// Session paging mode.
-		limit := 6
-		if req.Limit != nil {
-			limit = min(max(*req.Limit, 1), maxArchiveMessagesPerCall)
+		reverse := beforeStr != ""
+		cursor := afterStr
+		if reverse {
+			cursor = beforeStr
 		}
-		beforeID, err := parseArchiveCursor(beforeStr)
+		cursorID, err := parseArchiveCursor(cursor)
 		if err != nil {
 			return ReadArchiveResponse{}, err
 		}
-		afterID, err := parseArchiveCursor(afterStr)
-		if err != nil {
-			return ReadArchiveResponse{}, err
-		}
-		return readSessionPage(ctx, tx, projects, sessionID, beforeID, afterID, limit, includeTraces, req.Contains, agentKinds)
+		return tx.readSessionPage(ctx, projects, sessionID, cursorID, reverse, archiveCount(req.Limit, 6, 1, maxArchiveMessagesPerCall))
 	}
 }
 
@@ -347,7 +304,8 @@ func (svc *DefaultArchiveService) resolveDocumentSourceEntries(ctx context.Conte
 
 type archiveReadTx struct {
 	*sql.Tx
-	source string
+	source, traces, contains string
+	agentKinds               map[string]string
 }
 
 const archiveSelect = `SELECT message_row_id, dataset_id, COALESCE(entry_id,''), session_id, agent_id, user_id, kind, event_at, payload_json`
@@ -358,8 +316,24 @@ func scanArchiveRow(row interface{ Scan(...any) error }) (archiveRow, error) {
 	return r, err
 }
 
-func lookupArchiveByRowID(ctx context.Context, tx archiveReadTx, rowID int64, byDataset map[string]domain.Project) (archiveRow, domain.Project, error) {
-	return lookupArchiveEntry(ctx, tx, byDataset, "message_row_id=?", rowID)
+func (tx archiveReadTx) lookupAnchor(ctx context.Context, archiveID, entryID string, byDataset map[string]domain.Project) (archiveRow, domain.Project, string, error) {
+	if archiveID != "" {
+		rowID, err := parseArchiveCursor(archiveID)
+		if err != nil {
+			return archiveRow{}, domain.Project{}, "", err
+		}
+		row, project, err := lookupArchiveEntry(ctx, tx, byDataset, "message_row_id=?", rowID)
+		return row, project, "archive_id", err
+	}
+	cleanEntryID := strings.TrimPrefix(entryID, "rawqa:")
+	if strings.TrimSpace(cleanEntryID) == "" {
+		return archiveRow{}, domain.Project{}, "", domain.ErrInvalidArgument
+	}
+	row, project, err := lookupArchiveByEntryID(ctx, tx, entryID, "", byDataset)
+	if cleanEntryID != entryID && errors.Is(err, domain.ErrNotFound) {
+		row, project, err = lookupArchiveByEntryID(ctx, tx, cleanEntryID, "", byDataset)
+	}
+	return row, project, "entry_id", err
 }
 
 func lookupArchiveByEntryID(ctx context.Context, tx archiveReadTx, entryID, sessionID string, byDataset map[string]domain.Project) (archiveRow, domain.Project, error) {
@@ -398,48 +372,24 @@ func lookupArchiveEntry(ctx context.Context, tx archiveReadTx, byDataset map[str
 	return archiveRow{}, domain.Project{}, domain.ErrNotFound
 }
 
-func expandAroundAnchor(
-	ctx context.Context,
-	tx archiveReadTx,
-	project domain.Project,
-	anchor archiveRow,
-	anchorType string,
-	contextTurns int,
-	includeTraces string,
-	contains string,
-	agentKinds map[string]string,
-) (ReadArchiveResponse, error) {
+func (tx archiveReadTx) expandAroundAnchor(ctx context.Context, project domain.Project, anchor archiveRow, anchorType string, turns int) (ReadArchiveResponse, error) {
 	scope := archiveSessionFilter(tx.source, anchor.datasetID, anchor.sessionID)
 	scope.where += " AND agent_id=? AND user_id=?"
 	scope.args = append(scope.args, anchor.agentID, anchor.userID)
-	prev, err := scope.page(ctx, tx, anchor, true, contextTurns+1, includeTraces, contains)
+	prev, hasPrev, err := tx.page(ctx, scope, anchor, true, turns)
 	if err != nil {
 		return ReadArchiveResponse{}, err
 	}
-	next, err := scope.page(ctx, tx, anchor, false, contextTurns+1, includeTraces, contains)
+	next, hasNext, err := tx.page(ctx, scope, anchor, false, turns)
 	if err != nil {
 		return ReadArchiveResponse{}, err
 	}
-	hasPrev, hasNext := len(prev) > contextTurns, len(next) > contextTurns
-	prev = prev[:min(len(prev), contextTurns)]
-	slices.Reverse(prev)
-	selected := append(prev, anchor)
-	selected = append(selected, next[:min(len(next), contextTurns)]...)
-	return buildBudgetedArchiveResponse(ctx, project, anchorType, selected, map[int64]bool{anchor.rowID: true},
-		includeTraces, agentKinds, hasPrev, hasNext, false)
+	rows := append(prev, anchor)
+	rows = append(rows, next...)
+	return tx.response(ctx, project, anchorType, rows, len(prev), len(prev)+1, hasPrev, hasNext, false)
 }
 
-func readSessionPage(
-	ctx context.Context,
-	tx archiveReadTx,
-	projects []domain.Project,
-	sessionID string,
-	beforeID, afterID int64,
-	limit int,
-	includeTraces string,
-	contains string,
-	agentKinds map[string]string,
-) (ReadArchiveResponse, error) {
+func (tx archiveReadTx) readSessionPage(ctx context.Context, projects []domain.Project, sessionID string, cursorID int64, reverse bool, limit int) (ReadArchiveResponse, error) {
 	var project domain.Project
 	var scope archiveFilter
 	for _, p := range projects {
@@ -459,32 +409,27 @@ func readSessionPage(
 		return ReadArchiveResponse{}, domain.ErrNotFound
 	}
 
-	var cursor archiveRow
-	if rowID := max(beforeID, afterID); rowID > 0 {
-		cursor.rowID = rowID
-		args := append(slices.Clone(scope.args), rowID)
+	cursor := archiveRow{rowID: cursorID}
+	if cursorID > 0 {
+		args := append(slices.Clone(scope.args), cursorID)
 		err := tx.QueryRowContext(ctx, "SELECT event_at"+scope.where+" AND message_row_id=?", args...).Scan(&cursor.eventAt)
-		if errors.Is(err, sql.ErrNoRows) {
-			return ReadArchiveResponse{}, domain.ErrNotFound
-		}
 		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				err = domain.ErrNotFound
+			}
 			return ReadArchiveResponse{}, err
 		}
 	}
 
-	reverse := beforeID > 0
-	rows, err := scope.page(ctx, tx, cursor, reverse, limit+1, includeTraces, contains)
+	rows, hasMore, err := tx.page(ctx, scope, cursor, reverse, limit)
 	if err != nil {
 		return ReadArchiveResponse{}, err
 	}
-	hasMore := len(rows) > limit
-	rows = rows[:min(len(rows), limit)]
-	hasPrev, hasNext := afterID > 0, hasMore
+	hasPrev, hasNext := cursorID > 0, hasMore
 	if reverse {
 		hasPrev, hasNext = hasMore, true
-		slices.Reverse(rows)
 	}
-	return buildBudgetedArchiveResponse(ctx, project, "session_id", rows, nil, includeTraces, agentKinds, hasPrev, hasNext, reverse)
+	return tx.response(ctx, project, "session_id", rows, 0, 0, hasPrev, hasNext, reverse)
 }
 
 type archiveFilter struct {
@@ -499,35 +444,43 @@ func archiveSessionFilter(source, datasetID, sessionID string) archiveFilter {
 	}
 }
 
-func (f archiveFilter) page(ctx context.Context, tx archiveReadTx, cursor archiveRow, reverse bool, limit int, traces, contains string) ([]archiveRow, error) {
+func (tx archiveReadTx) page(ctx context.Context, f archiveFilter, cursor archiveRow, reverse bool, limit int) ([]archiveRow, bool, error) {
 	op, order := ">", " ORDER BY event_at ASC, message_row_id ASC"
 	if reverse {
 		op, order = "<", " ORDER BY event_at DESC, message_row_id DESC"
 	}
-	if traces == "none" {
+	if tx.traces == "none" {
 		f.where += " AND kind<>'capture_trace'"
 	}
-	result := make([]archiveRow, 0, limit)
-	for len(result) < limit {
+	want := limit + 1
+	result := make([]archiveRow, 0, want)
+	for len(result) < want {
 		where, args := f.where, slices.Clone(f.args)
 		if cursor.rowID > 0 {
 			where += " AND (event_at, message_row_id) " + op + " (?, ?)"
 			args = append(args, cursor.eventAt, cursor.rowID)
 		}
-		batchSize := limit - len(result)
-		if traces == "errors" || contains != "" {
+		batchSize := want - len(result)
+		if tx.traces == "errors" || tx.contains != "" {
 			batchSize = max(32, batchSize)
 		}
-		scanned, err := scanArchivePage(ctx, tx, archiveSelect+where+order+" LIMIT ?", append(args, batchSize),
-			traces, contains, limit, &cursor, &result)
-		if err != nil || scanned < batchSize {
-			return result, err
+		scanned, err := tx.scanPage(ctx, archiveSelect+where+order+" LIMIT ?", append(args, batchSize), want, &cursor, &result)
+		if err != nil {
+			return nil, false, err
+		}
+		if scanned < batchSize {
+			break
 		}
 	}
-	return result, nil
+	hasMore := len(result) > limit
+	result = result[:min(len(result), limit)]
+	if reverse {
+		slices.Reverse(result)
+	}
+	return result, hasMore, nil
 }
 
-func scanArchivePage(ctx context.Context, tx archiveReadTx, query string, args []any, traces, contains string, limit int, cursor *archiveRow, result *[]archiveRow) (int, error) {
+func (tx archiveReadTx) scanPage(ctx context.Context, query string, args []any, limit int, cursor *archiveRow, result *[]archiveRow) (int, error) {
 	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return 0, err
@@ -541,7 +494,7 @@ func scanArchivePage(ctx context.Context, tx archiveReadTx, query string, args [
 		}
 		cursor.eventAt, cursor.rowID = r.eventAt, r.rowID
 		scanned++
-		if matchesTraceFilter(r, traces) && (contains == "" || rowContainsText(r, contains)) {
+		if tx.matches(&r) {
 			*result = append(*result, r)
 			if len(*result) == limit {
 				break
@@ -563,19 +516,10 @@ func (svc *DefaultArchiveService) loadAgentKinds(ctx context.Context) map[string
 	return out
 }
 
-func buildBudgetedArchiveResponse(
-	ctx context.Context,
-	project domain.Project,
-	anchorType string,
-	rows []archiveRow,
-	anchorIDs map[int64]bool,
-	includeTraces string,
-	agentKinds map[string]string,
-	hasPrev, hasNext, reverse bool,
-) (ReadArchiveResponse, error) {
+func (tx archiveReadTx) response(ctx context.Context, project domain.Project, anchorType string, rows []archiveRow, lo, hi int, hasPrev, hasNext, reverse bool) (ReadArchiveResponse, error) {
 	messages := make([]ArchiveMessage, len(rows))
 	for i, r := range rows {
-		messages[i] = decodeArchiveMessage(r, anchorIDs[r.rowID], includeTraces, agentKinds[r.agentID])
+		messages[i] = decodeArchiveMessage(r, lo <= i && i < hi, tx.traces, tx.agentKinds[r.agentID])
 	}
 	response := func(lo, hi int, truncated bool) ReadArchiveResponse {
 		resp := ReadArchiveResponse{
@@ -601,13 +545,7 @@ func buildBudgetedArchiveResponse(
 
 	// Explicit anchors take priority. Session pages start from the row nearest
 	// the cursor so a budget-limited page still advances in its requested direction.
-	lo, hi := len(messages), 0
-	for i, msg := range messages {
-		if msg.IsAnchor {
-			lo, hi = min(lo, i), i+1
-		}
-	}
-	if hi == 0 {
+	if lo == hi {
 		lo, hi = 0, 1
 		if reverse {
 			lo, hi = len(messages)-1, len(messages)
@@ -673,15 +611,9 @@ func clipArchiveMessage(msg ArchiveMessage, limit int) ArchiveMessage {
 		{&msg.Status, &msg.StatusTruncated},
 	}
 	for _, field := range fields {
-		remaining := limit
-		for i := range *field.value {
-			if remaining == 0 {
-				*field.value = (*field.value)[:i]
-				*field.truncated = true
-				break
-			}
-			remaining--
-		}
+		value, clipped := clipRunes(*field.value, limit)
+		*field.value = value
+		*field.truncated = *field.truncated || clipped
 	}
 	return msg
 }
@@ -691,15 +623,13 @@ func unpackArchivePayloadContent(payloadJSON string) map[string]any {
 	if err := json.Unmarshal([]byte(payloadJSON), &top); err != nil || top == nil {
 		return nil
 	}
-	if rawContent, ok := top["content"]; ok && rawContent != nil {
-		switch typed := rawContent.(type) {
-		case map[string]any:
-			return typed
-		case string:
-			var nested map[string]any
-			if err := json.Unmarshal([]byte(typed), &nested); err == nil && nested != nil {
-				return nested
-			}
+	switch content := top["content"].(type) {
+	case map[string]any:
+		return content
+	case string:
+		var nested map[string]any
+		if json.Unmarshal([]byte(content), &nested) == nil && nested != nil {
+			return nested
 		}
 	}
 	return top
@@ -716,28 +646,22 @@ func decodeArchiveMessage(r archiveRow, isAnchor bool, includeTraces, agentKind 
 		EventAt:   r.eventAt,
 		IsAnchor:  isAnchor,
 	}
-	payload := unpackArchivePayloadContent(r.payloadJSON)
-	if payload == nil {
-		return msg
-	}
-	if r.kind == "capture_qa" {
+	payload := r.content()
+	switch r.kind {
+	case "capture_qa":
 		q, _ := payload["question"].(string)
 		a, _ := payload["answer"].(string)
 		msg.Question, msg.QuestionTruncated = truncateRunes(q, maxQuestionRunes)
 		msg.Answer, msg.AnswerTruncated = truncateRunes(a, maxAnswerRunes)
-		return msg
-	}
-	if r.kind == "capture_trace" {
-		if v, ok := payload["origin_function"].(string); ok && v != "" {
-			msg.ToolName = v
-		} else if v, ok := payload["tool_name"].(string); ok {
-			msg.ToolName = v
+	case "capture_trace":
+		msg.ToolName, _ = payload["origin_function"].(string)
+		if msg.ToolName == "" {
+			msg.ToolName, _ = payload["tool_name"].(string)
 		}
 		msg.Status, _ = payload["status"].(string)
-		if errMsg, ok := payload["error_message"].(string); ok && errMsg != "" {
-			msg.ErrorMessage, msg.ErrorTruncated = truncateRunes(errMsg, maxTraceErrorRunes)
-		}
-		if includeTraces == "full" || isAnchor {
+		errMsg, _ := payload["error_message"].(string)
+		msg.ErrorMessage, msg.ErrorTruncated = truncateRunes(errMsg, maxTraceErrorRunes)
+		if payload != nil && (includeTraces == "full" || isAnchor) {
 			msg.Params, msg.ParamsTruncated = archiveTraceField(payload, maxTraceParamsRunes, false, "method_params", "tool_input", "params", "arguments")
 			msg.Result, msg.ResultTruncated = archiveTraceField(payload, maxTraceResultRunes, true, "method_return_value", "result", "output", "tool_output")
 		}
@@ -762,44 +686,51 @@ func archiveTraceField(payload map[string]any, limit int, plainString bool, keys
 	return "", false
 }
 
-func matchesTraceFilter(r archiveRow, includeTraces string) bool {
-	if r.kind != "capture_trace" {
-		return true
-	}
-	switch includeTraces {
-	case "none":
-		return false
-	case "errors":
-		payload := unpackArchivePayloadContent(r.payloadJSON)
-		if payload == nil {
+func (tx archiveReadTx) matches(r *archiveRow) bool {
+	if r.kind == "capture_trace" {
+		switch tx.traces {
+		case "errors":
+			payload := r.content()
+			status := strings.ToLower(strings.TrimSpace(fmt.Sprint(payload["status"])))
+			errMsg, _ := payload["error_message"].(string)
+			if status != "error" && status != "failed" && strings.TrimSpace(errMsg) == "" {
+				return false
+			}
+		case "summary", "full":
+		default:
 			return false
 		}
-		status := strings.ToLower(strings.TrimSpace(fmt.Sprint(payload["status"])))
-		errMsg, _ := payload["error_message"].(string)
-		return status == "error" || status == "failed" || strings.TrimSpace(errMsg) != ""
-	case "summary", "full":
-		return true
-	default:
-		return false
 	}
-}
-
-func rowContainsText(r archiveRow, needle string) bool {
-	lowerNeedle := strings.ToLower(needle)
-	if payload := unpackArchivePayloadContent(r.payloadJSON); payload != nil {
+	if tx.contains == "" {
+		return true
+	}
+	if payload := r.content(); payload != nil {
 		if b, err := json.Marshal(payload); err == nil {
-			return strings.Contains(strings.ToLower(string(b)), lowerNeedle)
+			return strings.Contains(strings.ToLower(string(b)), tx.contains)
 		}
 	}
-	return strings.Contains(strings.ToLower(r.payloadJSON), lowerNeedle)
+	return strings.Contains(strings.ToLower(r.payloadJSON), tx.contains)
 }
 
 func truncateRunes(s string, maxRunes int) (string, bool) {
-	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
+	if maxRunes <= 0 {
 		return s, false
 	}
-	runes := []rune(s)
-	return string(runes[:maxRunes]), true
+	prefix, clipped := clipRunes(s, maxRunes)
+	if clipped && !utf8.ValidString(prefix) {
+		prefix = string([]rune(prefix))
+	}
+	return prefix, clipped
+}
+
+func clipRunes(s string, limit int) (string, bool) {
+	for i := range s {
+		if limit == 0 {
+			return s[:i], true
+		}
+		limit--
+	}
+	return s, false
 }
 
 func parseArchiveCursor(raw string) (int64, error) {

@@ -24,23 +24,20 @@ var _ engine.ModelController = (*Engine)(nil)
 var _ ModelStateStore = (*Engine)(nil)
 
 func ComputeModelDigest(cfg map[string]any) (string, error) {
-	raw, err := encodePythonCanonicalJSON(cfg)
-	if err != nil {
+	// Match Python json.dumps with sorted keys, compact separators, UTF-8,
+	// and non-finite values disabled.
+	var canonical bytes.Buffer
+	if err := writePythonJSONValue(&canonical, cfg); err != nil {
 		return "", err
 	}
-	sum := sha256.Sum256(raw)
+	sum := sha256.Sum256(canonical.Bytes())
 	return hex.EncodeToString(sum[:]), nil
 }
 
-// encodePythonCanonicalJSON mirrors Python's
-// json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
-// for objects transmitted from Go over HTTP JSON.
-func encodePythonCanonicalJSON(v any) ([]byte, error) {
-	var buf bytes.Buffer
-	if err := writePythonJSONValue(&buf, v); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
+func decodeJSONNumbers(raw []byte, target any) error {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	return decoder.Decode(target)
 }
 
 func writePythonJSONValue(buf *bytes.Buffer, v any) error {
@@ -49,11 +46,7 @@ func writePythonJSONValue(buf *bytes.Buffer, v any) error {
 		buf.WriteString("null")
 		return nil
 	case bool:
-		if val {
-			buf.WriteString("true")
-		} else {
-			buf.WriteString("false")
-		}
+		buf.WriteString(strconv.FormatBool(val))
 		return nil
 	case string:
 		writePythonJSONString(buf, val)
@@ -108,16 +101,12 @@ func writePythonJSONValue(buf *bytes.Buffer, v any) error {
 		buf.WriteByte(']')
 		return nil
 	default:
-		var tmp bytes.Buffer
-		enc := json.NewEncoder(&tmp)
-		enc.SetEscapeHTML(false)
-		if err := enc.Encode(val); err != nil {
+		raw, err := json.Marshal(val)
+		if err != nil {
 			return err
 		}
 		var normalized any
-		dec := json.NewDecoder(bytes.NewReader(tmp.Bytes()))
-		dec.UseNumber()
-		if err := dec.Decode(&normalized); err != nil {
+		if err := decodeJSONNumbers(raw, &normalized); err != nil {
 			return err
 		}
 		return writePythonJSONValue(buf, normalized)
@@ -182,14 +171,11 @@ func writePythonJSONString(buf *bytes.Buffer, s string) {
 }
 
 func formatPythonJSONFloat(f float64) (string, error) {
-	if math.IsNaN(f) || math.IsInf(f, 0) {
-		return "", errors.New("non-finite float in generation config")
-	}
 	// Go's encoding/json sends integral floats in [1e-6, 1e21) (e.g. 0, 1, 2) without a
 	// decimal point, which Python's json.loads parses as int and re-dumps without ".0".
 	goWire, err := json.Marshal(f)
 	if err != nil {
-		return "", err
+		return "", errors.New("non-finite float in generation config")
 	}
 	wireStr := string(goWire)
 	if !strings.ContainsAny(wireStr, ".eE") {
@@ -280,9 +266,7 @@ func (e *Engine) ApplyModel(ctx context.Context, req engine.ApplyModelRequest) (
 		return out, err
 	}
 	var config map[string]any
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.UseNumber()
-	if err = decoder.Decode(&config); err != nil {
+	if err = decodeJSONNumbers(raw, &config); err != nil {
 		return out, err
 	}
 	digest, err := ComputeModelDigest(config)
@@ -352,7 +336,6 @@ func (e *Engine) ApplyModel(ctx context.Context, req engine.ApplyModelRequest) (
 			return err
 		})
 		err = errors.Join(err, failure)
-		return
 	}()
 
 	drain, cancel := context.WithTimeout(ctx, e.drainTimeout)
