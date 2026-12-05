@@ -420,8 +420,6 @@ func TestConnectionActionsJournalAndConflicts(t *testing.T) {
 	}{
 		{"prepare", "prepare", "", "", "", ExitOK, false},
 		{"activate", "activate", "", "", "", ExitHumanRequired, false},
-		{"allow", "allow-capture", "", "", "", ExitHumanRequired, false},
-		{"defer", "defer-capture", "", "", "", ExitOK, false},
 		{"pre-rejection", "activate", "revision_conflict", "pre_mutation", "rejected", ExitPreflightBlocked, false},
 		{"pre-rejection-without-action", "activate", "revision_conflict", "pre_mutation", "rejected_without_action", ExitNeedsReview, true},
 		{"pre-unknown", "activate", "revision_conflict", "pre_mutation", "unknown", ExitNeedsReview, true},
@@ -434,10 +432,6 @@ func TestConnectionActionsJournalAndConflicts(t *testing.T) {
 			t.Parallel()
 			f := newFixture(t)
 			phase := strings.ReplaceAll(tc.phase, "-", "_")
-			if oneOf(tc.phase, "allow-capture", "defer-capture") {
-				f.row.Status = "configured_pending_new_session"
-				f.row.Capture = &controlplane.AgentCaptureState{ReviewSHA: testSHA}
-			}
 			var opID string
 			var queried bool
 			f.handler = func(req *http.Request, body requestBody) (*http.Response, error) {
@@ -518,7 +512,7 @@ func (f *fixture) assertRetained(id string, retained bool) {
 	}
 }
 
-func TestConnectionAutoConnectAndEnvironmentSelection(t *testing.T) {
+func TestConnectionAutoConnect(t *testing.T) {
 	t.Parallel()
 	for _, changed := range []bool{false, true} {
 		t.Run(map[bool]string{false: "matching", true: "changed"}[changed], func(t *testing.T) {
@@ -558,33 +552,6 @@ func TestConnectionAutoConnectAndEnvironmentSelection(t *testing.T) {
 			}
 		})
 	}
-	f := newFixture(t)
-	f.row.Kind, f.row.ID, f.row.Status = "codex", "codex-0123456789abcdef01234567", "environment_ambiguous"
-	profile := filepath.Join(f.base, "profiles", "test")
-	f.handler = func(req *http.Request, body requestBody) (*http.Response, error) {
-		if strings.HasSuffix(req.URL.Path, "/preview") {
-			t.Error("environment selection attempted a connection preview")
-			return response(409, map[string]string{"code": "connection_environment_required", "phase": "pre_mutation"})
-		}
-		if req.Method == http.MethodPost {
-			if req.URL.Path != "/v1/connections/environment" || body.Profile != profile || body.Kind != "codex" || body.Revision != f.revision {
-				t.Fatalf("wrong profile selection: %s %+v", req.URL.Path, body)
-			}
-			return response(200, controlplane.ConnectionsDirectory{Revision: f.revision + 1})
-		}
-		return nil, nil
-	}
-	args := []string{"connect", "--agent", "codex", "--phase", "select-env"}
-	dry := f.command(ExitActionRequired, append(slices.Clone(args), "--profile", profile, "--dry-run")...)
-	if !hasBlocker(dry, "connection_confirmation_required") ||
-		!hasAction(dry, "connect", "--agent", "codex", "--apply", "--phase", "select-env", "--profile", profile, "--json") {
-		t.Fatalf("missing environment selection advice: %+v", dry)
-	}
-	e := f.command(ExitActionRequired, append(slices.Clone(args), "--dry-run")...)
-	if !strings.Contains(strings.Join(e.HumanSteps, " "), "--profile") || len(e.NextActions) != 0 {
-		t.Fatalf("missing profile guidance: %+v", e)
-	}
-	f.command(ExitOK, append(slices.Clone(args), "--profile", profile, "--apply")...)
 }
 
 func TestRepairPendingOperationsAndSetupIsolation(t *testing.T) {
@@ -811,8 +778,6 @@ func TestUnavailableConnectionTargets(t *testing.T) {
 		{"connect", "--agent", "codex", "--phase", "activate", "--apply", "--reviewed-sha", testSHA},
 		{"connect", "--agent", "codex", "--phase", "review", "--dry-run"},
 		{"connect", "--agent", "codex", "--phase", "review", "--apply"},
-		{"connect", "--agent", "codex", "--phase", "allow-capture", "--apply", "--reviewed-sha", testSHA},
-		{"connect", "--agent", "codex", "--phase", "defer-capture", "--apply", "--reviewed-sha", testSHA},
 		{"doctor", "--agent", "codex"},
 		{"verify", "--stage", "connection", "--agent", "codex"},
 	} {
@@ -924,66 +889,6 @@ func TestDoctorOffersConnectionForTemplateAAndC(t *testing.T) {
 			if !hasBlocker(e, "connection_not_activated") || !hasAction(e, "connect", "--agent", tc.kind, "--dry-run", "--json") {
 				t.Fatalf("doctor did not offer a connection preview: %+v", e)
 			}
-		})
-	}
-}
-
-func TestCaptureReviewUsesFreshCaptureSHA(t *testing.T) {
-	t.Parallel()
-	for _, phase := range []string{"allow-capture", "defer-capture"} {
-		t.Run(phase, func(t *testing.T) {
-			t.Parallel()
-			f := newFixture(t)
-			f.row.Status = "configured_pending_new_session"
-			args := []string{"connect", "--agent", testAgent, "--phase", phase}
-			captureSHA := strings.Repeat("b", 64)
-			f.handler = func(req *http.Request, body requestBody) (*http.Response, error) {
-				switch {
-				case req.URL.Path == "/v1/connections":
-					if req.URL.Query().Get("force") != "1" {
-						t.Error("capture review did not request fresh evidence")
-					}
-				case strings.HasSuffix(req.URL.Path, "/preview"):
-					t.Error("capture review requested the configuration preview")
-					return response(200, controlplane.ConnectionPreview{ProposedSHA256: testSHA})
-				case req.Method == http.MethodPost:
-					action := strings.ReplaceAll(phase, "-", "_")
-					assertAtomicOperation(t, f, body, "connection_"+action)
-					if body.ProposedSHA != captureSHA || !strings.HasSuffix(req.URL.Path, "/"+action) {
-						t.Fatalf("invalid capture mutation: %s %+v", req.URL.Path, body)
-					}
-					row := f.row
-					row.Capture = nil // The Python mutation reply omits the live capture view.
-					return response(200, controlplane.ConnectionActionResult{Revision: f.revision + 1, Connection: row})
-				}
-				return nil, nil
-			}
-			dry := func() envelope {
-				return f.command(ExitPreflightBlocked, append(slices.Clone(args), "--dry-run")...)
-			}
-			f.row.Capture = &controlplane.AgentCaptureState{State: "needs_permission", ReviewSHA: "invalid"}
-			if e := dry(); !hasBlocker(e, "capture_review_unavailable") || e.Artifacts.ReviewedSHA != "" {
-				t.Fatalf("invalid capture SHA accepted: %+v", e)
-			}
-			f.row.Capture.ReviewSHA = captureSHA
-			e := f.command(ExitActionRequired, append(slices.Clone(args), "--dry-run")...)
-			if e.Artifacts.ReviewedSHA != captureSHA || !hasAction(e, "connect", "--agent", testAgent, "--apply", "--instance-id", testInstance, "--phase", phase, "--reviewed-sha", captureSHA, "--json") {
-				t.Fatalf("capture SHA missing from advice: %+v", e)
-			}
-			apply := append(slices.Clone(args), "--apply", "--reviewed-sha")
-			e = f.command(ExitPreflightBlocked, append(slices.Clone(apply), testSHA)...)
-			if !hasBlocker(e, "reviewed_sha_mismatch") || e.Artifacts.ReviewedSHA != captureSHA || f.writes != 0 {
-				t.Fatalf("configuration SHA accepted for capture: %+v", e)
-			}
-			exit := ExitOK
-			if phase == "allow-capture" {
-				exit = ExitHumanRequired
-			}
-			e = f.command(exit, append(apply, captureSHA)...)
-			if f.writes != 1 {
-				t.Fatal("reviewed capture action did not run")
-			}
-			f.assertRetained(e.OperationID, false)
 		})
 	}
 }
@@ -1798,43 +1703,6 @@ func TestConnectApplyReconcilesRegisteredHookAgentKey(t *testing.T) {
 	}
 	if row := connection(); row.NeedsHookRepair || row.Capture == nil || row.Capture.State != "waiting_session" || row.Capture.Reason != "" {
 		t.Fatalf("expected binding mismatch to clear after reconnect: %+v", row)
-	}
-}
-
-func TestEnsureAgentKeyPreservesVerifiedLegacyOfficialToken(t *testing.T) {
-	base := t.TempDir()
-	keyPath := filepath.Join(base, "official-store", "agent-keys", "antigravity-0123456789abcdef01234567.token")
-	legacyPath := filepath.Join(base, "agent-credentials", "antigravity-0123456789abcdef01234567.official")
-	if err := os.MkdirAll(filepath.Dir(legacyPath), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	const wantToken = "legacy-verified-official-token-value"
-	if err := os.WriteFile(legacyPath, []byte(wantToken+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := ensureAgentKey(keyPath, legacyPath); err != nil {
-		t.Fatalf("ensureAgentKey with legacy token: %v", err)
-	}
-	got, err := os.ReadFile(keyPath)
-	if err != nil || string(got) != wantToken {
-		t.Fatalf("expected legacy token preserved, got %q err %v", string(got), err)
-	}
-	info, err := os.Stat(keyPath)
-	if err != nil || info.Mode().Perm() != 0o600 {
-		t.Fatalf("expected 0600 key mode, got %v %v", info, err)
-	}
-
-	// Unsafe permissions on a legacy credential must be rejected rather than silently rotated.
-	badKeyPath := filepath.Join(base, "official-store", "agent-keys", "codex-0123456789abcdef01234567.token")
-	badLegacy := filepath.Join(base, "agent-credentials", "codex-0123456789abcdef01234567.official")
-	if err := os.WriteFile(badLegacy, []byte(wantToken), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := ensureAgentKey(badKeyPath, badLegacy); err == nil {
-		t.Fatal("expected unsafe 0644 legacy credential to be rejected")
-	}
-	if _, err := os.Stat(badKeyPath); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("rejected legacy credential created target key: %v", err)
 	}
 }
 

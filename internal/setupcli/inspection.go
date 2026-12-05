@@ -26,22 +26,8 @@ func (s *session) checkDisk() bool {
 }
 
 func (s *session) localOptions() (bootstrap.EnvironmentOptions, error) {
-	sel := s.selections
-	opts := bootstrap.EnvironmentOptions{
-		Root:           s.root,
-		SelectedAgents: sel.SelectedAgents,
-	}
-	protected := s.config.Root
-	if protected != "" {
-		if !filepath.IsAbs(protected) {
-			protected = filepath.Join(filepath.Dir(s.configPath), protected)
-		}
-		opts.ProtectedStore = protected
-	} else if s.configPath != "" && s.Environment.StoreMode == "uninitialized" {
-		root, err := resolveSafePath(s.root)
-		if err != nil {
-			return opts, err
-		}
+	opts := bootstrap.EnvironmentOptions{Root: s.root, ProtectedStore: s.storeRoot()}
+	if opts.ProtectedStore == "" && s.Environment.StoreMode == "uninitialized" {
 		prospective, err := bootstrap.ProspectiveStoreRoot(s.configPath)
 		if err != nil {
 			return opts, err
@@ -54,7 +40,7 @@ func (s *session) localOptions() (bootstrap.EnvironmentOptions, error) {
 			rel, err := filepath.Rel(parent, path)
 			return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 		}
-		if within(root, store) || within(store, root) {
+		if within(s.root, store) || within(store, s.root) {
 			return opts, errUnsafePath
 		}
 	}

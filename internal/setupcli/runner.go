@@ -134,7 +134,6 @@ type session struct {
 	root          string
 	config        runtimeConfig
 	opsDir        string
-	selections    bootstrap.Selections
 }
 
 func (s *session) storeRoot() string {

@@ -162,11 +162,7 @@ type artifacts struct {
 type upgradeCleanupSummary struct {
 	NeedsCleanup       bool     `json:"needs_cleanup"`
 	Applied            bool     `json:"applied"`
-	LegacyPycCount     int      `json:"legacy_pyc_count"`
-	LegacyPycacheDirs  int      `json:"legacy_pycache_dirs"`
 	RetiredRuntimeDirs []string `json:"retired_runtime_dirs"`
-	RemovedPycCount    int      `json:"removed_pyc_count,omitempty"`
-	RemovedPycacheDirs int      `json:"removed_pycache_dirs,omitempty"`
 	RemovedRuntimeDirs []string `json:"removed_runtime_dirs,omitempty"`
 	InstallItems       []string `json:"install_items,omitempty"`
 	CleanupItems       []string `json:"cleanup_items,omitempty"`

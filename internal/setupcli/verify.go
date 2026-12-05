@@ -9,7 +9,12 @@ import (
 func (s *session) verify() {
 	stage := s.get("stage")
 	if stage == "connection" {
-		s.verifyConnections()
+		if s.config.Control.PluginDir == "" || s.has("agent") && s.useHostHooks(s.get("agent")) {
+			s.verifyHostHooks()
+		} else {
+			s.verifyConnections()
+		}
+
 		return
 	}
 	if !s.loadSelections() {

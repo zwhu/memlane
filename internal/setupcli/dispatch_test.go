@@ -13,7 +13,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
-	"slices"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -284,7 +283,10 @@ func TestDispatchAllowlistAndExitCodes(t *testing.T) {
 		{"--cli", "install", "--plan"}, {"--cli", "__install-worker"}, {"start", "--plan"}, {"start", "--python", "/usr/bin/python3"}, {"start", "--config", "relative"},
 		{"repair", "bogus"}, {"repair"}, {"repair", "stale-owner", "stale-daemon"}, {"repair", "pending-ops", "--apply"},
 		{"connect", "--agent", "bogus"}, {"connect"}, {"connect", "--agent", "pi", "--phase", "bogus"},
-		{"connect", "--agent", "pi", "--phase", "select-env", "--apply"}, {"connect", "--agent", "pi", "--apply"},
+		{"connect", "--agent", "pi", "--phase", "select-env", "--profile", "/synthetic/profile", "--apply"},
+		{"connect", "--agent", "pi", "--phase", "allow-capture", "--reviewed-sha", testSHA, "--apply"},
+		{"connect", "--agent", "pi", "--phase", "defer-capture", "--reviewed-sha", testSHA, "--apply"},
+		{"connect", "--agent", "pi", "--apply"},
 		{"doctor", "--config", "relative"}, {"doctor", "--component-root=relative"}, {"doctor", "--check-network"},
 		{"verify", "--stage=all"}, {"verify", "--expect-zero-downloads"}, {"stop", "--apply"}, {"stop", "--apply", "--dry-run"}, {"version", "garbage"},
 	} {
@@ -506,25 +508,11 @@ func TestSafePathCanonicalizesMacOSSystemAliases(t *testing.T) {
 		}
 	}
 	f.r.DefaultConfigFn = func() (string, error) { return filepath.Join(temp, "runtime.json"), nil }
-	readyOwner := f.owner
 	f.owner = bootstrap.OwnerRuntimeStatus{State: "stopped"}
 	e := f.command(ExitActionRequired, "doctor", "--component-root", filepath.Join(temp, "components"))
 	if e.Environment.ConfigPath != filepath.Join(canonical, "runtime.json") || e.Environment.ComponentRoot != filepath.Join(canonical, "components") {
 		t.Fatalf("loadPaths retained system aliases: %+v", e.Environment)
 	}
-	f.owner = readyOwner
-	f.r.DefaultConfigFn = func() (string, error) { return f.config, nil }
-	f.handler = func(req *http.Request, body requestBody) (*http.Response, error) {
-		if req.URL.Path == "/v1/connections/environment" {
-			if body.Profile != filepath.Join(canonical, "profile") {
-				t.Fatalf("open profile path retained a system alias: %q", body.Profile)
-			}
-			return response(200, controlplane.ConnectionsDirectory{Revision: f.revision + 1})
-		}
-		return nil, nil
-	}
-	connect := []string{"connect", "--agent", testAgent, "--phase", "select-env", "--profile"}
-	f.command(ExitOK, append(slices.Clone(connect), filepath.Join(temp, "profile"), "--apply")...)
 	link := filepath.Join(temp, "user-link")
 	if err := os.Symlink(f.base, link); err != nil {
 		t.Fatal(err)
@@ -534,10 +522,6 @@ func TestSafePathCanonicalizesMacOSSystemAliases(t *testing.T) {
 		if !hasBlocker(e, "unsafe_local_path") {
 			t.Fatalf("missing unsafe path blocker: %+v", e)
 		}
-	}
-	e = f.command(ExitFatal, append(slices.Clone(connect), link+"/profile", "--apply")...)
-	if !hasBlocker(e, "unsafe_local_path") || f.writes != 1 {
-		t.Fatalf("environment selection accepted a nested symlink: %+v", e)
 	}
 	if _, err := resolveSafePath(temp + "/nul\x00"); !errors.Is(err, errUnsafePath) {
 		t.Fatalf("NUL was not rejected: %v", err)
@@ -558,7 +542,7 @@ func TestDoctorAndRepairUpgradeDryRunApply(t *testing.T) {
 	if !hasBlocker(doc, "legacy_upgrade_artifacts_present") {
 		t.Fatalf("expected legacy_upgrade_artifacts_present blocker, got %+v", doc.Blockers)
 	}
-	if doc.Artifacts.UpgradeCleanup == nil || doc.Artifacts.UpgradeCleanup.LegacyPycCount != 0 || len(doc.Artifacts.UpgradeCleanup.RetiredRuntimeDirs) != 1 {
+	if doc.Artifacts.UpgradeCleanup == nil || len(doc.Artifacts.UpgradeCleanup.RetiredRuntimeDirs) != 1 {
 		t.Fatalf("unexpected doctor upgrade summary: %+v", doc.Artifacts.UpgradeCleanup)
 	}
 
@@ -583,7 +567,7 @@ func TestDoctorAndRepairUpgradeDryRunApply(t *testing.T) {
 
 	// 4. Matching SHA applies cleanly and clears artifacts.
 	applied := f.command(ExitOK, "repair", "upgrade", "--apply", "--reviewed-sha", dry.Artifacts.ReviewedSHA)
-	if applied.Artifacts.UpgradeCleanup == nil || !applied.Artifacts.UpgradeCleanup.Applied || applied.Artifacts.UpgradeCleanup.RemovedPycCount != 0 || len(applied.Artifacts.UpgradeCleanup.RemovedRuntimeDirs) != 1 {
+	if applied.Artifacts.UpgradeCleanup == nil || !applied.Artifacts.UpgradeCleanup.Applied || len(applied.Artifacts.UpgradeCleanup.RemovedRuntimeDirs) != 1 {
 		t.Fatalf("unexpected apply summary: %+v", applied.Artifacts.UpgradeCleanup)
 	}
 	if _, err := os.Stat(retiredDir); !os.IsNotExist(err) {

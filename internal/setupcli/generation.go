@@ -73,9 +73,7 @@ func (s *session) configureGeneration() {
 	}
 	if configurator.isActive(ref) {
 		if s.Generation.InitializationComplete {
-			if err := bootstrap.ClearFirstSetupDeferred(s.configPath); err != nil {
-				s.block(ExitNeedsReview, "generation_deferred_receipt_cleanup_failed")
-			}
+			s.clearDeferredReceipt()
 		}
 		return
 	}
@@ -105,6 +103,12 @@ func (s *session) configureGeneration() {
 		configurator.activateFirst(ref, row.Digest)
 	} else {
 		configurator.activate(ref, row.Digest)
+	}
+}
+
+func (s *session) clearDeferredReceipt() {
+	if err := bootstrap.ClearFirstSetupDeferred(s.configPath); err != nil {
+		s.block(ExitNeedsReview, "generation_deferred_receipt_cleanup_failed")
 	}
 }
 
@@ -230,12 +234,7 @@ func (g *generationConfigurator) target() (controlplane.GenerationRef, bool) {
 	payload := map[string]any{"profile": controlplane.GenerationProfile{
 		Mode: "agent_bridge", BridgeKind: kind, Model: profile.Model, BridgeProvider: profile.BridgeProvider,
 	}}
-	var receipt struct {
-		Result struct {
-			controlplane.GenerationRef
-			Digest string `json:"digest"`
-		} `json:"result"`
-	}
+	var receipt generationSelectionReceipt
 	pending, ok := g.unregisteredSelection("save", ref)
 	if !ok {
 		return controlplane.GenerationRef{}, false
@@ -484,11 +483,7 @@ func (g *generationConfigurator) resumeFirstActivation(request bootstrap.FirstAc
 
 func (g *generationConfigurator) activateFirst(ref controlplane.GenerationRef, digest string) {
 	if g.directory.Next == nil || *g.directory.Next != ref {
-		var receipt struct {
-			Result struct {
-				Next *controlplane.GenerationRef `json:"next"`
-			} `json:"result"`
-		}
+		var receipt generationSelectionReceipt
 		pending, ok := g.unregisteredSelection("next", ref)
 		if !ok {
 			return
@@ -537,9 +532,7 @@ func (g *generationConfigurator) finishFirstActivation(ref controlplane.Generati
 	g.client = client
 	if g.confirmActive(ref, digest) {
 		g.Generation.InitializationComplete = true
-		if err := bootstrap.ClearFirstSetupDeferred(g.configPath); err != nil {
-			g.block(ExitNeedsReview, "generation_deferred_receipt_cleanup_failed")
-		}
+		g.clearDeferredReceipt()
 	}
 }
 

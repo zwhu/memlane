@@ -114,7 +114,7 @@ func TestStartLocalRuntimeUsesNativeHealthAndReusesOwner(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg.Root, cfg.StoreRoot = "", fix.storeRoot
-	cfg.Engine, cfg.ServiceURL, cfg.TokenFile = "native", "", ""
+	cfg.Engine, cfg.TokenFile = "native", ""
 	cfg.GatewayURL, cfg.CompletionURL = cfg.Control.URL, cfg.Control.URL
 	writeBootstrapTestJSON(t, fix.configPath, cfg)
 	assets := nativeTestAssets()
@@ -224,7 +224,7 @@ func TestColdRuntimePreparationRecognizesPeerBindingWithoutReinitializing(t *tes
 		prepare func() error
 	}{
 		{"after preflight", func() error {
-			_, err := env.PrepareFirstRuntime(t.Context(), prepared.ConfigPath, nil)
+			_, err := env.prepareFirstRuntime(t.Context(), prepared.ConfigPath, nil, false)
 			return err
 		}},
 		{"after acquiring publication lock", func() error {
@@ -253,7 +253,7 @@ func TestColdRuntimePreparationRecognizesPeerBindingWithoutReinitializing(t *tes
 	}
 	env.prospectiveStore = filepath.Join(prepared.HostHome, "other-library")
 	var binding concurrentRuntimeBinding
-	if _, err := env.PrepareFirstRuntime(t.Context(), prepared.ConfigPath, nil); err == nil || errors.As(err, &binding) {
+	if _, err := env.prepareFirstRuntime(t.Context(), prepared.ConfigPath, nil, false); err == nil || errors.As(err, &binding) {
 		t.Fatalf("accepted a peer configuration bound to another store: %v", err)
 	}
 }

@@ -1,16 +1,13 @@
 package setupcli
 
 import (
-	"crypto/rand"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"maps"
-	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -200,17 +197,7 @@ func (s *session) unavailableConnectionTarget(kind string) {
 			steps = append(steps, hint)
 		}
 	} else {
-		name := kind
-		switch kind {
-		case "trae_ide":
-			name = "TRAE CN"
-		case "claude_code":
-			name = "Claude Code"
-		case "cursor":
-			name = "Cursor"
-		case "opencode":
-			name = "OpenCode"
-		}
+		name := hostDisplayName(kind)
 		steps = append(steps, "本机未检测到 "+name+"。请先安装，再重新接入 Memlane 记忆采集。")
 	}
 	if isAgent(kind) && !s.has("config") && !s.has("component-root") {
@@ -224,11 +211,12 @@ func (s *session) unavailableConnectionTarget(kind string) {
 }
 
 func (s *session) target(dir controlplane.ConnectionsDirectory, kind string) (controlplane.AgentConnection, bool) {
-	var matches, unavailable []controlplane.AgentConnection
+	var matches []controlplane.AgentConnection
+	unavailable := false
 	for _, row := range dir.Connections {
 		if row.Kind == kind && safeInstanceID(row.ID) != "" && (!s.has("instance-id") || s.get("instance-id") == row.ID) {
 			if unavailableConnection(row) {
-				unavailable = append(unavailable, row)
+				unavailable = true
 			} else {
 				matches = append(matches, row)
 			}
@@ -238,7 +226,7 @@ func (s *session) target(dir controlplane.ConnectionsDirectory, kind string) (co
 	case 1:
 		return matches[0], true
 	case 0:
-		if len(unavailable) > 0 || !s.has("instance-id") {
+		if unavailable || !s.has("instance-id") {
 			s.unavailableConnectionTarget(kind)
 		} else {
 			s.block(ExitInvalidArguments, "unknown_connection_target")
@@ -252,12 +240,7 @@ func (s *session) target(dir controlplane.ConnectionsDirectory, kind string) (co
 func (s *session) connect() {
 	kind, phase := s.get("agent"), s.get("phase")
 	if hooks.CanonicalHost(kind) != "" && s.useHostHooks(kind) && (phase == "" || s.config.Control.PluginDir == "") {
-		if oneOf(phase, "", "prepare", "activate", "review") {
-			s.configureHostHooks(kind, false)
-		} else {
-			s.block(ExitInvalidArguments, "unsupported_connection_phase")
-			s.action(readOnly, "connect", "--agent", kind, "--dry-run")
-		}
+		s.configureHostHooks(kind, false)
 		return
 	}
 	if s.config.Control.PluginDir == "" {
@@ -268,17 +251,12 @@ func (s *session) connect() {
 	if client == nil {
 		return
 	}
-	captureReview := oneOf(phase, "allow-capture", "defer-capture")
-	dir, err := client.Connections(s.ctx, captureReview)
+	dir, err := client.Connections(s.ctx, false)
 	if err != nil {
 		s.controlFailure(err)
 		return
 	}
 	s.showConnections(dir)
-	if phase == "select-env" {
-		s.selectEnvironment(client, dir, kind)
-		return
-	}
 
 	row, ok := s.target(dir, kind)
 	if !ok {
@@ -298,10 +276,6 @@ func (s *session) connect() {
 			s.pendingAdvice(client, op, dir)
 			return
 		}
-	}
-	if captureReview {
-		s.connectCapture(client, dir, row, phase)
-		return
 	}
 	if phase == "" && !s.has("reviewed-sha") && s.connectionVerified(row) {
 		return
@@ -425,68 +399,6 @@ func (s *session) reviewApplyAdvice(row controlplane.AgentConnection) {
 	}
 }
 
-func (s *session) selectEnvironment(client *controlplane.Client, dir controlplane.ConnectionsDirectory, kind string) {
-	row := controlplane.AgentConnection{Kind: kind}
-	if s.has("instance-id") {
-		var ok bool
-		row, ok = s.target(dir, kind)
-		if !ok {
-			return
-		}
-	}
-	profile := s.get("profile")
-	if profile != "" {
-		var err error
-		profile, err = resolveSafePath(profile)
-		if err != nil {
-			s.block(ExitFatal, "unsafe_local_path")
-			return
-		}
-	}
-	if !s.has("apply") {
-		s.block(ExitActionRequired, "connection_confirmation_required")
-		s.connectAdvice(row, "select-env", profile)
-		return
-	}
-	res, err := client.SelectEnvironment(s.ctx, kind, profile, dir.Revision)
-	if err != nil {
-		if preMutation(err) || revisionConflict(err) {
-			s.controlFailure(err)
-		} else {
-			s.block(ExitNeedsReview, "environment_selection_unconfirmed")
-		}
-		return
-	}
-	s.Connections.Hosts = s.Connections.Hosts[:0]
-	s.showConnections(res)
-}
-
-func (s *session) connectCapture(client *controlplane.Client, dir controlplane.ConnectionsDirectory, row controlplane.AgentConnection, phase string) {
-	var captureSHA string
-	if row.Capture != nil {
-		captureSHA = safeHash(row.Capture.ReviewSHA, false)
-	}
-	s.Artifacts.ReviewedSHA = captureSHA
-	if !s.has("apply") {
-		if captureSHA == "" {
-			s.block(ExitPreflightBlocked, "capture_review_unavailable")
-			return
-		}
-		s.block(ExitActionRequired, "connection_confirmation_required")
-		s.connectAdvice(row, phase, captureSHA)
-		return
-	}
-	if captureSHA == "" || s.get("reviewed-sha") != captureSHA {
-		s.block(ExitPreflightBlocked, "reviewed_sha_mismatch")
-		return
-	}
-	result, ok := s.connectionMutation(client, row.ID, phase, dir.Revision, captureSHA)
-	if !ok {
-		return
-	}
-	s.showConnectionResult(row, result, phase == "allow-capture")
-}
-
 func (s *session) showConnectionResult(row controlplane.AgentConnection, result controlplane.ConnectionActionResult, reportOutcome bool) {
 	s.Connections.Hosts = s.Connections.Hosts[:0]
 	if result.Connection.Kind == "" {
@@ -534,12 +446,6 @@ func (s *session) connectAdvice(row controlplane.AgentConnection, phase, value s
 		args = append(args, "--phase", phase)
 	}
 	switch {
-	case phase == "select-env":
-		if value == "" || SanitizeString(value, "") != value {
-			s.HumanSteps = append(s.HumanSteps, "选择要接入记忆采集的宿主配置目录，再将其绝对路径传给 --profile。")
-			return
-		}
-		args = append(args, "--profile", value)
 	case value != "":
 		args = append(args, "--reviewed-sha", value)
 	case phase != "prepare":
@@ -558,10 +464,7 @@ func (s *session) connectionMutation(client *controlplane.Client, id, phase stri
 			res, err = client.PrepareConnection(s.ctx, id, rev, opID)
 		case "activate":
 			res, err = client.ActivateConnection(s.ctx, id, rev, opID, sha)
-		case "allow-capture":
-			res, err = client.AllowCapture(s.ctx, id, rev, opID, sha)
-		case "defer-capture":
-			res, err = client.DeferCapture(s.ctx, id, rev, opID, sha)
+
 		}
 		return err
 	})
@@ -628,18 +531,10 @@ func rowNeedsHookTrust(row controlplane.AgentConnection) bool {
 }
 
 func hostDisplayName(kind string) string {
-	switch kind {
-	case agents.HostCodex:
-		return "Codex"
-	case agents.HostTraeX:
-		return "TRAE CLI"
-	case agents.HostTraeIDE:
-		return "TRAE CN"
-	case agents.HostAntigravity:
-		return "Antigravity"
-	default:
-		return kind
+	if spec, ok := agents.HostSpecification(kind); ok {
+		return spec.DisplayName
 	}
+	return kind
 }
 
 func (s *session) activationPending(row controlplane.AgentConnection) bool {
@@ -970,7 +865,7 @@ func (s *session) configureHostHooks(kind string, repair bool) {
 		}
 		return
 	}
-	if err := ensureAgentKey(opts.KeyFile, s.legacyAgentKeyPaths(opts.KeyFile)...); err != nil {
+	if _, err := hooks.EnsureBoundAgentKey(s.storeRoot(), opts.KeyFile, ""); err != nil {
 		s.block(ExitFatal, "agent_key_unavailable")
 		return
 	}
@@ -1109,80 +1004,6 @@ func (s *session) registerHookAgent(host agents.DetectedHost, keyFile string) bo
 		return false
 	}
 	return reconcile
-}
-
-func (s *session) legacyAgentKeyPaths(keyFile string) []string {
-	id := strings.TrimSuffix(filepath.Base(keyFile), ".token")
-	if id == "" || id == filepath.Base(keyFile) {
-		return nil
-	}
-	var paths []string
-	for _, base := range []string{filepath.Dir(s.configPath), filepath.Dir(s.config.Root)} {
-		if base == "" || !filepath.IsAbs(base) {
-			continue
-		}
-		candidate := filepath.Join(base, "agent-credentials", id+".official")
-		if !slices.Contains(paths, candidate) {
-			paths = append(paths, candidate)
-		}
-	}
-	return paths
-}
-
-func ensureAgentKey(path string, legacyPaths ...string) error {
-	if err := checkPath(path); err != nil {
-		return err
-	}
-	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
-		_, readErr := hooks.ReadPrivateKey(path)
-		return readErr
-	}
-	var token string
-	for _, legacy := range legacyPaths {
-		if _, err := os.Lstat(legacy); errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err := checkPath(legacy); err != nil {
-			return err
-		}
-		existing, err := hooks.ReadPrivateKey(legacy)
-		if err != nil {
-			return err
-		}
-		token = existing
-		break
-	}
-	if token == "" {
-		var secret [48]byte
-		if _, err := rand.Read(secret[:]); err != nil {
-			return err
-		}
-		token = base64.RawURLEncoding.EncodeToString(secret[:])
-	}
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return err
-	}
-	file, err := os.CreateTemp(dir, ".agent-key-")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(file.Name())
-	defer file.Close()
-	if _, err := file.WriteString(token); err != nil {
-		return err
-	}
-	if err := file.Sync(); err != nil {
-		return err
-	}
-	if err := file.Close(); err != nil {
-		return err
-	}
-	if err := os.Link(file.Name(), path); err != nil && !errors.Is(err, os.ErrExist) {
-		return err
-	}
-	_, err = hooks.ReadPrivateKey(path)
-	return err
 }
 
 func (s *session) verifyHostHooks() {

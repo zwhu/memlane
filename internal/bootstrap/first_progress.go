@@ -138,20 +138,6 @@ func ReadFirstWizardState(configPath string) (FirstWizardState, error) {
 	return FirstWizardState{Step: progress.Step, Stage: progress.Stage}, nil
 }
 
-func FirstWizardStep(configPath string) (int, error) {
-	progress, found, err := readFirstWizardProgress(configPath)
-	if err != nil {
-		return 1, err
-	}
-	if !found {
-		return 2, nil
-	}
-	if progress.Stage == "" && progress.Step >= 2 {
-		return 3, nil
-	}
-	return progress.Step, nil
-}
-
 func SaveFirstWizardState(configPath string, step int, stage string) error {
 	if step < 1 || step > 3 {
 		return errors.New("无效的首次配置步骤")
@@ -174,15 +160,7 @@ func SaveFirstWizardState(configPath string, step int, stage string) error {
 	if progress.GuideSince == "" {
 		progress.GuideSince = time.Now().UTC().Format(time.RFC3339Nano)
 	}
-	return config.writeWizardProgress(progress)
-}
-
-func (config firstRuntimeConfig) writeWizardProgress(progress firstWizardProgress) error {
-	b, err := json.Marshal(progress)
-	if err != nil {
-		return err
-	}
-	return atomicPrivateFile(filepath.Join(config.Root, "first-install-wizard.json"), b)
+	return writeFirstRuntimeJSON(filepath.Join(config.Root, "first-install-wizard.json"), progress)
 }
 
 // FirstMemoryGuideSince is zero for existing installations that never entered
@@ -208,11 +186,7 @@ func DismissFirstMemoryGuide(configPath string, since time.Time) error {
 		return errors.New("首装引导已变更，请重新打开")
 	}
 	progress.GuideDismissed = true
-	return config.writeWizardProgress(progress)
-}
-
-func SaveFirstWizardStep(configPath string, step int) error {
-	return SaveFirstWizardState(configPath, step, "")
+	return writeFirstRuntimeJSON(filepath.Join(config.Root, "first-install-wizard.json"), progress)
 }
 
 const firstSetupDeferredFilename = "first-install-deferred.json"
@@ -233,11 +207,7 @@ func SaveFirstSetupDeferred(configPath string) error {
 		Schema: 1, StoreID: config.First.StoreID, Deferred: true,
 		DeferredAt: time.Now().UTC().Format(time.RFC3339),
 	}
-	b, err := json.Marshal(receipt)
-	if err != nil {
-		return err
-	}
-	return atomicPrivateFile(filepath.Join(config.Root, firstSetupDeferredFilename), b)
+	return writeFirstRuntimeJSON(filepath.Join(config.Root, firstSetupDeferredFilename), receipt)
 }
 
 func FirstSetupDeferred(configPath string) (bool, error) {

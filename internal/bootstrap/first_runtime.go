@@ -43,7 +43,6 @@ type firstRuntimeConfig struct {
 	GatewayURL     string             `json:"gateway_url"`
 	EngineWorkDir  string             `json:"engine_work_dir"`
 	GraphAssets    json.RawMessage    `json:"graph_assets"`
-	ServiceURL     string             `json:"service_url"`
 	CompletionURL  string             `json:"completion_url"`
 	TokenFile      string             `json:"token_file"`
 	GenerationFile string             `json:"generation_file"`
@@ -58,8 +57,8 @@ type firstRuntimeConfig struct {
 	receipt StoreReceipt
 }
 
-// FirstRuntimeOption customizes supervisor parameters used for a first-runtime lifecycle.
-type FirstRuntimeOption func(*firstRuntimeOptions)
+// firstRuntimeOption customizes supervisor parameters used for a first-runtime lifecycle.
+type firstRuntimeOption func(*firstRuntimeOptions)
 
 type firstRuntimeOptions struct {
 	logLimitBytes     int64
@@ -69,7 +68,6 @@ type firstRuntimeOptions struct {
 	healthTimeout     time.Duration
 	stopGrace         time.Duration
 	killWait          time.Duration
-	onCrash           func(supervisor.ServiceStatus)
 }
 
 func defaultFirstRuntimeOptions() firstRuntimeOptions {
@@ -81,64 +79,6 @@ func defaultFirstRuntimeOptions() firstRuntimeOptions {
 		healthTimeout:     3 * time.Second,
 		stopGrace:         10 * time.Second,
 		killWait:          3 * time.Second,
-	}
-}
-
-// WithFirstRuntimeLogLimit overrides the live-inode log truncation threshold (default 20 MiB).
-func WithFirstRuntimeLogLimit(limit int64) FirstRuntimeOption {
-	return func(o *firstRuntimeOptions) {
-		if limit > 0 {
-			o.logLimitBytes = limit
-		}
-	}
-}
-
-// WithFirstRuntimeMonitorInterval overrides the background log-trim and health monitor tick.
-func WithFirstRuntimeMonitorInterval(interval time.Duration) FirstRuntimeOption {
-	return func(o *firstRuntimeOptions) {
-		if interval > 0 {
-			o.monitorInterval = interval
-		}
-	}
-}
-
-// WithFirstRuntimeReadyPollInterval overrides the readiness check polling interval.
-func WithFirstRuntimeReadyPollInterval(interval time.Duration) FirstRuntimeOption {
-	return func(o *firstRuntimeOptions) {
-		if interval > 0 {
-			o.readyPollInterval = interval
-		}
-	}
-}
-
-// WithFirstRuntimeHealthPolicy overrides debounced health failure count and per-probe timeout.
-func WithFirstRuntimeHealthPolicy(failureMax int, timeout time.Duration) FirstRuntimeOption {
-	return func(o *firstRuntimeOptions) {
-		if failureMax > 0 {
-			o.healthFailureMax = failureMax
-		}
-		if timeout > 0 {
-			o.healthTimeout = timeout
-		}
-	}
-}
-
-// WithFirstRuntimeStopTimeouts overrides SIGTERM grace and SIGKILL wait periods during shutdown.
-func WithFirstRuntimeStopTimeouts(grace, killWait time.Duration) FirstRuntimeOption {
-	return func(o *firstRuntimeOptions) {
-		if grace > 0 {
-			o.stopGrace = grace
-		}
-		if killWait > 0 {
-			o.killWait = killWait
-		}
-	}
-}
-
-// WithFirstRuntimeOnCrash registers a callback invoked on unexpected child exit.
-func WithFirstRuntimeOnCrash(fn func(supervisor.ServiceStatus)) FirstRuntimeOption {
-	return func(o *firstRuntimeOptions) {
-		o.onCrash = fn
 	}
 }
 
@@ -159,22 +99,9 @@ type FirstRuntimeHandle struct {
 	shutdownRequested bool
 }
 
-// Supervisor returns the backing supervisor when this handle owns the launched process(es).
-func (h *FirstRuntimeHandle) Supervisor() *supervisor.Supervisor {
-	if h == nil {
-		return nil
-	}
-	return h.sup
-}
-
 // Owned reports whether this process launched and owns the supervised process group(s).
 func (h *FirstRuntimeHandle) Owned() bool {
 	return h != nil && h.owned && h.sup != nil
-}
-
-// Attached reports whether this handle tracks an externally locked owner for the same store/config.
-func (h *FirstRuntimeHandle) Attached() bool {
-	return h != nil && h.attached
 }
 
 func (h *FirstRuntimeHandle) clearCancelStart() {
@@ -195,36 +122,12 @@ func (h *FirstRuntimeHandle) isShutdownRequested() bool {
 	return h.shutdownRequested
 }
 
-// ConfigPath returns the runtime configuration path bound to this handle.
-func (h *FirstRuntimeHandle) ConfigPath() string {
-	if h == nil {
-		return ""
-	}
-	return h.configPath
-}
-
-// StoreRoot returns the canonical store root bound to this handle.
-func (h *FirstRuntimeHandle) StoreRoot() string {
-	if h == nil {
-		return ""
-	}
-	return h.storeRoot
-}
-
 // Snapshot returns the current aggregate supervisor and child service state.
 func (h *FirstRuntimeHandle) Snapshot() supervisor.SupervisorSnapshot {
 	if h == nil || h.sup == nil {
 		return supervisor.SupervisorSnapshot{State: supervisor.StatePending}
 	}
 	return h.sup.Snapshot()
-}
-
-// Exited returns a notification channel for unexpected child exits (nil if not owned).
-func (h *FirstRuntimeHandle) Exited() <-chan supervisor.ServiceStatus {
-	if h == nil || h.sup == nil {
-		return nil
-	}
-	return h.sup.Exited()
 }
 
 // Shutdown performs an idempotent explicit graceful shutdown (reverse-order SIGTERM -> SIGKILL
@@ -326,23 +229,6 @@ func (r *runtimeHandleRegistry) unregister(h *FirstRuntimeHandle) {
 	}
 }
 
-func (r *runtimeHandleRegistry) findByConfig(configPath string) *FirstRuntimeHandle {
-	canonicalCfg := canonicalRuntimePath(configPath)
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	for _, h := range r.handles {
-		if canonicalRuntimePath(h.configPath) == canonicalCfg {
-			return h
-		}
-	}
-	for h := range r.active {
-		if canonicalRuntimePath(h.configPath) == canonicalCfg {
-			return h
-		}
-	}
-	return nil
-}
-
 func (r *runtimeHandleRegistry) all() []*FirstRuntimeHandle {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -421,28 +307,6 @@ func canonicalRuntimePath(path string) string {
 	return filepath.Clean(path)
 }
 
-// FirstRuntimeSupervisor returns the active supervised runtime handle associated with configPath, if any.
-func FirstRuntimeSupervisor(configPath string) (*FirstRuntimeHandle, bool) {
-	if config, err := loadFirstRuntimeConfig(configPath); err == nil {
-		if h := firstRuntimeHandles.get(canonicalRuntimePath(config.Root)); h != nil {
-			return h, true
-		}
-	}
-	if h := firstRuntimeHandles.findByConfig(configPath); h != nil {
-		return h, true
-	}
-	return nil, false
-}
-
-// ShutdownFirstRuntime cleanly shuts down the owned or attached runtime bound to configPath.
-func ShutdownFirstRuntime(ctx context.Context, configPath string) error {
-	h, ok := FirstRuntimeSupervisor(configPath)
-	if !ok {
-		return ShutdownExternalRuntime(ctx, configPath)
-	}
-	return h.Shutdown(ctx)
-}
-
 // ShutdownAllFirstRuntimes cancels any in-flight runtime startups and cleanly shuts down
 // every owned or attached supervised runtime tracked by this process.
 // Intended as the explicit-quit shutdown hook for desktop callers.
@@ -465,9 +329,6 @@ func ShutdownExternalRuntime(ctx context.Context, configPath string) error {
 		return nil
 	}
 	f, err := os.OpenFile(configPath, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
 	if err != nil {
 		return nil
 	}
@@ -534,7 +395,7 @@ func loadFirstRuntimeConfig(path string) (firstRuntimeConfig, error) {
 	if receipt.Schema != 1 || !receipt.StorageInitialized || receipt.StoreID != config.First.StoreID ||
 		(config.Commit != "" && receipt.SourceCommit != "" && receipt.SourceCommit != config.Commit) ||
 		(config.TokenFile != "" && config.TokenFile != filepath.Join(config.Root, "owner.token")) {
-		return config, errors.New("首次运行配置与官方库身份不同，保留原配置")
+		return config, errors.New("首次运行配置与内容库身份不同，保留原配置")
 	}
 	config.receipt = receipt
 	return config, nil
@@ -542,7 +403,7 @@ func loadFirstRuntimeConfig(path string) (firstRuntimeConfig, error) {
 
 func buildRecoverOptions(config firstRuntimeConfig, configPath string) supervisor.RecoverOptions {
 	var checkURLs []string
-	for _, raw := range []string{config.ServiceURL, config.CompletionURL, config.Control.URL} {
+	for _, raw := range []string{config.CompletionURL, config.Control.URL} {
 		if trimmed := strings.TrimSpace(raw); trimmed != "" {
 			checkURLs = append(checkURLs, trimmed)
 		}
@@ -574,18 +435,6 @@ func RecoverFirstRuntimeOwner(ctx context.Context, configPath string) (superviso
 	return supervisor.RecoverStaleOwner(ctx, buildRecoverOptions(config, configPath))
 }
 
-// PrepareFirstRuntime never treats a broken existing daily configuration as a
-// fresh install. The only SDK initialization path is the explicitly new store.
-func (e *environment) PrepareFirstRuntime(ctx context.Context, configPath string, assets fs.FS) (FirstRuntime, error) {
-	return e.prepareFirstRuntime(ctx, configPath, assets, false)
-}
-
-// PrepareFirstRuntimeForUpgrade stages bundled resources for an existing store
-// without rewriting its runtime configuration.
-func (e *environment) PrepareFirstRuntimeForUpgrade(ctx context.Context, configPath string, assets fs.FS) (FirstRuntime, error) {
-	return e.prepareFirstRuntime(ctx, configPath, assets, true)
-}
-
 type concurrentRuntimeBinding struct {
 	root    string
 	receipt StoreReceipt
@@ -610,17 +459,12 @@ func (e *environment) concurrentBinding(config firstRuntimeConfig) error {
 
 func (e *environment) prepareFirstRuntime(ctx context.Context, configPath string, assets fs.FS, upgrade bool) (FirstRuntime, error) {
 	var prepared FirstRuntime
-	if !filepath.IsAbs(configPath) {
-		return prepared, errors.New("首次运行配置需要绝对路径")
-	}
-	_, statErr := os.Lstat(configPath)
-	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
-		return prepared, statErr
-	}
-	config, err := loadFirstRuntimeConfig(configPath)
-	existing := err == nil
-	if err != nil && (upgrade || statErr == nil || !errors.Is(err, os.ErrNotExist)) {
+	config, existing, err := localRuntimeConfig(configPath)
+	if err != nil {
 		return prepared, err
+	}
+	if upgrade && !existing {
+		return prepared, os.ErrNotExist
 	}
 	var root string
 	if existing {
@@ -668,12 +512,12 @@ func (e *environment) prepareFirstRuntime(ctx context.Context, configPath string
 		if config.GenerationFile != filepath.Join(root, "generation.json") {
 			return prepared, errors.New("首次运行的提炼配置位置不同")
 		}
-		resources, err = PrepareRuntimeResources(ctx, e.Installer().Root, assets)
+		resources, err = PrepareRuntimeResources(ctx, e.installer().Root, assets)
 		if err != nil {
 			return prepared, err
 		}
 		if !upgrade {
-			if _, err := RefreshManagedGraphAssets(configPath, e.Installer().Root, resources); err != nil {
+			if _, err := RefreshManagedGraphAssets(configPath, e.installer().Root, resources); err != nil {
 				return prepared, err
 			}
 		}
@@ -697,17 +541,14 @@ func (e *environment) initializeRuntimeBinding(ctx context.Context, configPath, 
 	if err := os.MkdirAll(parentPath, 0700); err != nil {
 		return StoreResult{}, err
 	}
-	parent, err := os.OpenFile(parentPath, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	unlock, err := lockRuntimeConfigDir(configPath, syscall.LOCK_EX|syscall.LOCK_NB)
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		err = ErrPreparationBusy
+	}
 	if err != nil {
 		return StoreResult{}, err
 	}
-	defer parent.Close()
-	if err := syscall.Flock(int(parent.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		if errors.Is(err, syscall.EWOULDBLOCK) {
-			err = ErrPreparationBusy
-		}
-		return StoreResult{}, err
-	}
+	defer unlock()
 	if config, existing, err := localRuntimeConfig(configPath); err != nil {
 		return StoreResult{}, err
 	} else if existing {
@@ -847,7 +688,7 @@ func firstRuntimeLaunchCommand(prepared FirstRuntime) (command string, args []st
 	return command, []string{"daemon", "--config", prepared.ConfigPath}, err
 }
 
-func loopbackJSON(ctx context.Context, origin, endpoint, tokenFile, header, prefix string) (map[string]any, error) {
+func loopbackJSON(ctx context.Context, origin, endpoint, tokenFile string) (map[string]any, error) {
 	validOrigin, err := supervisor.ValidateLoopbackURL(origin)
 	if err != nil {
 		return nil, fatalFirstRuntimeReadiness{errors.New("首次服务地址必须为明确的本机端口")}
@@ -860,7 +701,7 @@ func loopbackJSON(ctx context.Context, origin, endpoint, tokenFile, header, pref
 		ctx,
 		validOrigin,
 		endpoint,
-		map[string]string{header: prefix + strings.TrimSpace(string(token))},
+		map[string]string{"Authorization": "Bearer " + strings.TrimSpace(string(token))},
 		3*time.Second,
 	)
 	if err != nil {
@@ -899,14 +740,14 @@ func FirstRuntimeReady(ctx context.Context, configPath string) (bool, error) {
 	if owner.Phase != "starting" && owner.Phase != "first_install_setup" && owner.Phase != "ready" {
 		return false, nil
 	}
-	health, err := loopbackJSON(ctx, config.Control.URL, "/api/health", config.Control.TokenFile, "Authorization", "Bearer ")
+	health, err := loopbackJSON(ctx, config.Control.URL, "/api/health", config.Control.TokenFile)
 	if err == nil {
 		var healthOwnerPID int
 		if rawPID, ok := health["owner_pid"].(float64); ok && rawPID > 0 {
 			healthOwnerPID = int(rawPID)
 		}
 		if healthOwnerPID == 0 {
-			if mon, monErr := loopbackJSON(ctx, config.Control.URL, "/v1/runtime/monitor", config.Control.TokenFile, "Authorization", "Bearer "); monErr == nil {
+			if mon, monErr := loopbackJSON(ctx, config.Control.URL, "/v1/runtime/monitor", config.Control.TokenFile); monErr == nil {
 				if rawPID, ok := mon["owner_pid"].(float64); ok && rawPID > 0 {
 					healthOwnerPID = int(rawPID)
 				}
@@ -942,16 +783,7 @@ func FirstRuntimeReady(ctx context.Context, configPath string) (bool, error) {
 	if !errors.As(err, &statusErr) || statusErr.StatusCode != 404 {
 		return false, err
 	}
-	if config.ServiceURL != "" {
-		me, err := loopbackJSON(ctx, config.ServiceURL, "/api/v1/users/me", config.TokenFile, "X-Api-Key", "")
-		if err != nil {
-			return false, err
-		}
-		if me["id"] != config.receipt.OwnerID {
-			return false, fatalFirstRuntimeReadiness{errors.New("首次官方服务 owner 身份不同")}
-		}
-	}
-	projects, err := loopbackJSON(ctx, config.Control.URL, "/v1/projects", config.Control.TokenFile, "Authorization", "Bearer ")
+	projects, err := loopbackJSON(ctx, config.Control.URL, "/v1/projects", config.Control.TokenFile)
 	if err != nil {
 		return false, err
 	}
@@ -972,7 +804,7 @@ func StartFirstRuntime(ctx context.Context, prepared FirstRuntime) error {
 
 // StartFirstRuntimeHandle starts (or attaches to) the first-runtime service stack
 // via internal/supervisor and returns a handle supporting status inspection and explicit graceful shutdown.
-func StartFirstRuntimeHandle(ctx context.Context, prepared FirstRuntime, opts ...FirstRuntimeOption) (*FirstRuntimeHandle, error) {
+func StartFirstRuntimeHandle(ctx context.Context, prepared FirstRuntime, opts ...firstRuntimeOption) (*FirstRuntimeHandle, error) {
 	config, err := validateFirstRuntimeLaunch(prepared)
 	if err != nil {
 		return nil, err
@@ -980,7 +812,7 @@ func StartFirstRuntimeHandle(ctx context.Context, prepared FirstRuntime, opts ..
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if prepared.ActivationFile != "" && prepared.ActivationFile != filepath.Join(prepared.StoreRoot, "first-install-activation.json") {
+	if prepared.ActivationFile != "" && prepared.ActivationFile != filepath.Join(prepared.StoreRoot, firstActivationFilename) {
 		return nil, errors.New("首次启用回执位置不同")
 	}
 
@@ -1114,7 +946,6 @@ func startFirstRuntimeHandleLocked(ctx context.Context, prepared FirstRuntime, c
 		StoreRoot:         prepared.StoreRoot,
 		ConfigPath:        prepared.ConfigPath,
 		PhaseOnReady:      phaseOnReady,
-		ServiceURL:        config.ServiceURL,
 		CompletionURL:     config.CompletionURL,
 		ControlURL:        config.Control.URL,
 		GenerationMode:    config.GenerationMode,
@@ -1126,7 +957,6 @@ func startFirstRuntimeHandleLocked(ctx context.Context, prepared FirstRuntime, c
 		HealthTimeout:     cfgOpts.healthTimeout,
 		ExternalOwner:     true,
 		KeepOnTimeout:     true,
-		OnCrash:           cfgOpts.onCrash,
 	})
 
 	spec := supervisor.ServiceSpec{
@@ -1184,110 +1014,6 @@ func startFirstRuntimeHandleLocked(ctx context.Context, prepared FirstRuntime, c
 	return handle, nil
 }
 
-// StartFirstRuntimeSupervised directly supervises an ordered set of service specs under
-// Go-owned .service-owner flock, compatible .memlane-dev-owner.json, live-inode 20 MiB log
-// trimming, debounced health checks, and reverse-order SIGTERM -> SIGKILL shutdown.
-func StartFirstRuntimeSupervised(ctx context.Context, configPath string, specs []supervisor.ServiceSpec, opts ...FirstRuntimeOption) (*FirstRuntimeHandle, error) {
-	config, err := loadFirstRuntimeConfig(configPath)
-	if err != nil {
-		return nil, err
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-
-	cfgOpts := resolveFirstRuntimeOptions(opts)
-
-	canonicalStore := canonicalRuntimePath(config.Root)
-	storeMu := firstRuntimeHandles.storeMutex(canonicalStore)
-	storeMu.Lock()
-	defer storeMu.Unlock()
-	upgradeLock, err := supervisor.AcquireUpgradeLock(config.Root)
-	if err != nil {
-		return nil, err
-	}
-	defer upgradeLock.Release()
-	return startFirstRuntimeSupervisedLocked(ctx, configPath, config, specs, cfgOpts, canonicalStore)
-}
-
-// startFirstRuntimeSupervisedLocked requires both the store mutex and upgrade lock.
-func startFirstRuntimeSupervisedLocked(ctx context.Context, configPath string, config firstRuntimeConfig, specs []supervisor.ServiceSpec, cfgOpts firstRuntimeOptions, canonicalStore string) (*FirstRuntimeHandle, error) {
-	inspection, err := supervisor.InspectOwner(config.Root)
-	if err != nil {
-		return nil, err
-	}
-	if inspection.Locked {
-		return nil, supervisor.ErrOwnerLocked
-	}
-	if inspection.HasReceipt {
-		if _, recErr := supervisor.RecoverStaleOwner(ctx, buildRecoverOptions(config, configPath)); recErr != nil {
-			return nil, fmt.Errorf("首次服务所有权恢复未通过，保留现场：%w", recErr)
-		}
-	}
-
-	phaseOnReady := "ready"
-	if config.First != nil && config.First.Setup {
-		phaseOnReady = "first_install_setup"
-	}
-	logsDir := filepath.Join(filepath.Dir(configPath), "runtime-logs")
-	sup := supervisor.New(supervisor.Config{
-		StoreRoot:         config.Root,
-		ConfigPath:        configPath,
-		PhaseOnReady:      phaseOnReady,
-		ServiceURL:        config.ServiceURL,
-		CompletionURL:     config.CompletionURL,
-		ControlURL:        config.Control.URL,
-		GenerationMode:    config.GenerationMode,
-		LogDir:            logsDir,
-		LogLimitBytes:     cfgOpts.logLimitBytes,
-		MonitorInterval:   cfgOpts.monitorInterval,
-		ReadyPollInterval: cfgOpts.readyPollInterval,
-		HealthFailureMax:  cfgOpts.healthFailureMax,
-		HealthTimeout:     cfgOpts.healthTimeout,
-		ExternalOwner:     false,
-		OnCrash:           cfgOpts.onCrash,
-	})
-
-	effectiveSpecs := make([]supervisor.ServiceSpec, len(specs))
-	for i, s := range specs {
-		if s.StopGrace <= 0 {
-			s.StopGrace = cfgOpts.stopGrace
-		}
-		if s.KillWait <= 0 {
-			s.KillWait = cfgOpts.killWait
-		}
-		if s.LogLimitBytes <= 0 {
-			s.LogLimitBytes = cfgOpts.logLimitBytes
-		}
-		effectiveSpecs[i] = s
-	}
-
-	startCtx, startCancel := context.WithCancel(ctx)
-	handle := &FirstRuntimeHandle{
-		configPath:  configPath,
-		storeRoot:   canonicalStore,
-		owned:       true,
-		stopGrace:   cfgOpts.stopGrace,
-		killWait:    cfgOpts.killWait,
-		sup:         sup,
-		cancelStart: startCancel,
-	}
-	firstRuntimeHandles.registerInFlight(handle)
-	err = sup.Start(startCtx, effectiveSpecs)
-	handle.clearCancelStart()
-	startCancel()
-	if handle.isShutdownRequested() {
-		firstRuntimeHandles.unregister(handle)
-		return nil, context.Canceled
-	}
-	if err != nil {
-		firstRuntimeHandles.unregister(handle)
-		return nil, err
-	}
-	firstRuntimeHandles.set(handle)
-	return handle, nil
-}
-
 func validateFirstRuntimeLaunch(prepared FirstRuntime) (firstRuntimeConfig, error) {
 	for _, path := range []string{prepared.ConfigPath, prepared.StoreRoot, prepared.Resources, prepared.HostHome} {
 		if !filepath.IsAbs(path) {
@@ -1304,7 +1030,7 @@ func validateFirstRuntimeLaunch(prepared FirstRuntime) (firstRuntimeConfig, erro
 	return config, nil
 }
 
-func resolveFirstRuntimeOptions(opts []FirstRuntimeOption) firstRuntimeOptions {
+func resolveFirstRuntimeOptions(opts []firstRuntimeOption) firstRuntimeOptions {
 	cfgOpts := defaultFirstRuntimeOptions()
 	for _, opt := range opts {
 		if opt != nil {
@@ -1349,15 +1075,6 @@ func RuntimeUpgradeReceiptPath(componentRoot, configPath string) (string, error)
 
 func runtimeUpgradeReceiptPath(installationRoot, configPath string) string {
 	return filepath.Join(installationRoot, "upgrade-receipt-"+selectionBinding(configPath)[:16]+".json")
-}
-
-// ReadRuntimeUpgradeReceipt reads and validates the retained upgrade receipt.
-func ReadRuntimeUpgradeReceipt(componentRoot, configPath string) (RuntimeUpgradeReceipt, error) {
-	path, err := RuntimeUpgradeReceiptPath(componentRoot, configPath)
-	if err != nil {
-		return RuntimeUpgradeReceipt{}, err
-	}
-	return readRuntimeUpgradeReceipt(path)
 }
 
 func readRuntimeUpgradeReceipt(path string) (RuntimeUpgradeReceipt, error) {
@@ -1411,37 +1128,13 @@ func InspectOwnerRuntimeStatus(ctx context.Context, configPath, componentRoot st
 	return inspectOwnerRuntimeStatus(ctx, configPath, filepath.Join(root, "installation"), bundledHash)
 }
 
-// resolveRuntimePath resolves existing prefixes, including when installation
-// has yet to be created or an old generation has been removed.
-func resolveRuntimePath(path string) (string, error) {
-	resolved, err := filepath.EvalSymlinks(path)
-	if err == nil {
-		return resolved, nil
-	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return "", err
-	}
-	if _, statErr := os.Lstat(path); !errors.Is(statErr, os.ErrNotExist) {
-		return "", err
-	}
-	parent := filepath.Dir(path)
-	if parent == path {
-		return "", err
-	}
-	resolved, err = resolveRuntimePath(parent)
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(resolved, filepath.Base(path)), nil
-}
-
 func inspectOwnerRuntimeStatus(ctx context.Context, configPath, installationRoot, bundledHash string) (OwnerRuntimeStatus, error) {
 	status := OwnerRuntimeStatus{BundledRuntimeHash: bundledHash}
 	config, err := loadFirstRuntimeConfig(configPath)
 	if err != nil {
 		return status, err
 	}
-	installationRoot, err = resolveRuntimePath(installationRoot)
+	installationRoot, err = prospectivePath(installationRoot)
 	if err != nil {
 		return status, err
 	}
@@ -1518,7 +1211,7 @@ func detectOwnerRuntime(status *OwnerRuntimeStatus, root string, rec supervisor.
 	}
 }
 
-func RestartStaleRuntimeOwner(ctx context.Context, prepared FirstRuntime, expectedFingerprint string, assets fs.FS, opts ...FirstRuntimeOption) (handle *FirstRuntimeHandle, err error) {
+func RestartStaleRuntimeOwner(ctx context.Context, prepared FirstRuntime, expectedFingerprint string, assets fs.FS, opts ...firstRuntimeOption) (handle *FirstRuntimeHandle, err error) {
 	options := resolveFirstRuntimeOptions(opts)
 	err = restartStaleRuntimeOwner(ctx, prepared, expectedFingerprint, assets, options, func(prepared FirstRuntime, config firstRuntimeConfig, canonicalStore string) error {
 		var startErr error
@@ -1601,27 +1294,19 @@ func restartStaleRuntimeOwner(ctx context.Context, prepared FirstRuntime, finger
 		return err
 	}
 	h := firstRuntimeHandles.get(canonicalStore)
-	if h != nil && h.Owned() && h.sup != nil && !h.sup.ExternalOwner() && status.OwnerPID == os.Getpid() {
+	opts := supervisor.StopOwnerOptions{
+		StoreRoot: prepared.StoreRoot, ConfigPath: prepared.ConfigPath,
+		Grace: options.stopGrace, KillWait: options.killWait, ExpectedFingerprint: fingerprint,
+	}
+	if err := supervisor.StopVerifiedOwnerBound(ctx, opts, status.OwnerPID, status.OwnerStarted); err != nil {
+		return err
+	}
+	if h != nil && h.Owned() {
 		if err := h.Shutdown(ctx); err != nil {
 			return err
 		}
-	} else {
-		opts := supervisor.StopOwnerOptions{
-			StoreRoot: prepared.StoreRoot, ConfigPath: prepared.ConfigPath,
-			Grace: options.stopGrace, KillWait: options.killWait, ExpectedFingerprint: fingerprint,
-		}
-		if err := supervisor.StopVerifiedOwnerBound(ctx, opts, status.OwnerPID, status.OwnerStarted); err != nil {
-			return err
-		}
-		if h != nil {
-			if h.Owned() {
-				if err := h.Shutdown(ctx); err != nil {
-					return err
-				}
-			} else {
-				firstRuntimeHandles.unregister(h)
-			}
-		}
+	} else if h != nil {
+		firstRuntimeHandles.unregister(h)
 	}
 	if _, err := RefreshManagedGraphAssets(prepared.ConfigPath, installationRoot, prepared.Resources); err != nil {
 		return err
@@ -1649,11 +1334,7 @@ func restartStaleRuntimeOwner(ctx context.Context, prepared FirstRuntime, finger
 		CompletedAt:   time.Now().UTC().Format(time.RFC3339Nano),
 		ZeroDownloads: true,
 	}
-	data, err := json.Marshal(receipt)
-	if err != nil {
-		return err
-	}
-	return atomicPrivateFile(runtimeUpgradeReceiptPath(installationRoot, prepared.ConfigPath), data)
+	return writeFirstRuntimeJSON(runtimeUpgradeReceiptPath(installationRoot, prepared.ConfigPath), receipt)
 }
 
 func verifyRestartedRuntimeGeneration(post OwnerRuntimeStatus, bundledHash string) error {

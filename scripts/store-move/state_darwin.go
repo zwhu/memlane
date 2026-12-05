@@ -76,10 +76,7 @@ func (m migration) ensureBackup(state, root string) error {
 	}
 	defer os.RemoveAll(staged)
 	snapshot := filepath.Join(staged, "store")
-	if err := validateStoreSQLite(root, "memlane.sqlite3", true); err != nil {
-		return err
-	}
-	if err := validateStoreSQLite(root, "memory.sqlite3", false); err != nil {
+	if err := validateStoreSQLite(root); err != nil {
 		return err
 	}
 	if err := unix.Clonefile(root, snapshot, 0); err != nil {
@@ -89,10 +86,7 @@ func (m migration) ensureBackup(state, root string) error {
 	if err := os.Mkdir(probe, 0o700); err != nil {
 		return err
 	}
-	if err := verifyClonedSQLite(snapshot, probe, "memlane.sqlite3", true); err != nil {
-		return err
-	}
-	if err := verifyClonedSQLite(snapshot, probe, "memory.sqlite3", false); err != nil {
+	if err := verifyClonedSQLite(snapshot, probe); err != nil {
 		return err
 	}
 	if err := os.RemoveAll(probe); err != nil {
@@ -122,25 +116,15 @@ func (m migration) ensureBackup(state, root string) error {
 	return syncDir(filepath.Dir(state))
 }
 
-func validateStoreSQLite(dir, dbName string, required bool) error {
-	database := filepath.Join(dir, dbName)
-	_, err := private(database, false)
-	missing := !required && errors.Is(err, fs.ErrNotExist)
-	if err != nil && !missing {
+const storeDatabase = "memlane.sqlite3"
+
+func validateStoreSQLite(dir string) error {
+	database := filepath.Join(dir, storeDatabase)
+	if _, err := private(database, false); err != nil {
 		return err
 	}
 	for _, suffix := range []string{"-wal", "-shm"} {
 		sidecar := database + suffix
-		if missing {
-			_, err := os.Lstat(sidecar)
-			if err == nil {
-				return fmt.Errorf("orphan SQLite sidecar %s exists without its database %s", sidecar, dbName)
-			}
-			if !errors.Is(err, fs.ErrNotExist) {
-				return err
-			}
-			continue
-		}
 		if _, err := private(sidecar, false); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
@@ -148,39 +132,32 @@ func validateStoreSQLite(dir, dbName string, required bool) error {
 	return nil
 }
 
-func verifyClonedSQLite(snapshot, probe, dbName string, required bool) error {
-	if err := validateStoreSQLite(snapshot, dbName, required); err != nil {
+func verifyClonedSQLite(snapshot, probe string) error {
+	if err := validateStoreSQLite(snapshot); err != nil {
 		return err
 	}
-	source := filepath.Join(snapshot, dbName)
-	if !required {
-		if _, err := os.Lstat(source); errors.Is(err, fs.ErrNotExist) {
-			return nil
-		} else if err != nil {
-			return err
-		}
-	}
-	target := filepath.Join(probe, dbName)
+	source := filepath.Join(snapshot, storeDatabase)
+	target := filepath.Join(probe, storeDatabase)
 	if err := unix.Clonefile(source, target, 0); err != nil {
-		return fmt.Errorf("clone %s for SQLite quick_check: %w", dbName, err)
+		return fmt.Errorf("clone %s for SQLite quick_check: %w", storeDatabase, err)
 	}
 	if err := unix.Clonefile(source+"-wal", target+"-wal", 0); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("clone %s WAL for SQLite quick_check: %w", dbName, err)
+		return fmt.Errorf("clone %s WAL for SQLite quick_check: %w", storeDatabase, err)
 	}
 	// A closed WAL database can lack both sidecars. SQLite can recreate them
 	// in this disposable clone while query_only protects its database contents.
-	cmd := exec.Command("/usr/bin/sqlite3", "-batch", "-bail", filepath.Join(probe, dbName),
+	cmd := exec.Command("/usr/bin/sqlite3", "-batch", "-bail", target,
 		"PRAGMA query_only=ON; PRAGMA quick_check(1);")
 	output, err := cmd.Output()
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) {
-		return fmt.Errorf("SQLite quick_check of cloned %s failed: %w: %.1024s", dbName, err, bytes.TrimSpace(exitErr.Stderr))
+		return fmt.Errorf("SQLite quick_check of cloned %s failed: %w: %.1024s", storeDatabase, err, bytes.TrimSpace(exitErr.Stderr))
 	}
 	if err != nil {
-		return fmt.Errorf("run SQLite quick_check of cloned %s: %w", dbName, err)
+		return fmt.Errorf("run SQLite quick_check of cloned %s: %w", storeDatabase, err)
 	}
 	if result := bytes.TrimSpace(output); !bytes.Equal(result, []byte("ok")) {
-		return fmt.Errorf("SQLite quick_check of cloned %s failed: %.1024s", dbName, result)
+		return fmt.Errorf("SQLite quick_check of cloned %s failed: %.1024s", storeDatabase, result)
 	}
 	return nil
 }
@@ -288,7 +265,10 @@ func (m migration) finishExchange(alias, physical string) error {
 
 // The alias follows a relative name present in both parents. When swapped into
 // the other parent, that name resolves to the new location of the same inode.
-func (m migration) exchangeStore(physical, alias string) error {
+func (m migration) placeStore(physical, alias string, alreadyPlaced bool) error {
+	if alreadyPlaced {
+		return m.finishExchange(physical, alias)
+	}
 	if err := m.prepareExchange(physical, alias); err != nil {
 		return err
 	}

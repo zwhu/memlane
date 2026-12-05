@@ -120,10 +120,10 @@ func (s *session) loadSelections() bool {
 		s.block(ExitFatal, "component_selections_unreadable")
 		return false
 	}
-	s.selections = sel
-	s.Environment.SelectedAgents = append([]string{}, slices.DeleteFunc(slices.Clone(sel.SelectedAgents), func(kind string) bool {
-		return s.has("agent") && kind != s.get("agent")
-	})...)
+	filter := s.get("agent")
+	s.Environment.SelectedAgents = slices.DeleteFunc(append([]string{}, sel.SelectedAgents...), func(kind string) bool {
+		return filter != "" && kind != filter
+	})
 	return true
 }
 

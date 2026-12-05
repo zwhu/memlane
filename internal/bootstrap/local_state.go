@@ -87,8 +87,8 @@ func SaveSelections(options EnvironmentOptions, configPath string) error {
 		return err
 	}
 	s := Selections{Schema: 1, Binding: selectionBinding(configPath)}
-	i := Installer{Root: filepath.Join(root, "installation")}
-	return i.withLock(func() error {
+	i := aiinstaller.Installer{Root: filepath.Join(root, "installation")}
+	return i.WithLock(func() error {
 		existing, err := LoadSelections(root, configPath)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
@@ -100,11 +100,7 @@ func SaveSelections(options EnvironmentOptions, configPath string) error {
 			s.SelectedAgents = NormalizeSelectedAgents(options.SelectedAgents)
 			s.SelectedAgentsConfigured = true
 		}
-		b, err := json.MarshalIndent(s, "", "  ")
-		if err != nil {
-			return err
-		}
-		return atomicPrivateFile(selectionPath(root, configPath), b)
+		return writeFirstRuntimeJSON(selectionPath(root, configPath), s)
 	})
 }
 
@@ -114,8 +110,8 @@ func SaveSelectedAgents(root, configPath string, agents []string) error {
 	if err != nil {
 		return err
 	}
-	i := Installer{Root: filepath.Join(root, "installation")}
-	return i.withLock(func() error {
+	i := aiinstaller.Installer{Root: filepath.Join(root, "installation")}
+	return i.WithLock(func() error {
 		path := selectionPath(root, configPath)
 		raw, err := privateRead(path)
 		doc := map[string]json.RawMessage{}
@@ -144,10 +140,6 @@ func SaveSelectedAgents(root, configPath string, agents []string) error {
 				return err
 			}
 		}
-		updated, err := json.MarshalIndent(doc, "", "  ")
-		if err != nil {
-			return err
-		}
-		return atomicPrivateFile(path, updated)
+		return writeFirstRuntimeJSON(path, doc)
 	})
 }

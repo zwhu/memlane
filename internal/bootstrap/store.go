@@ -49,8 +49,8 @@ func (e *environment) InitializeStore(ctx context.Context, root string, assets f
 	if err := validateComponentLocation(EnvironmentOptions{Root: e.Options.Root, ProtectedStore: root}); err != nil {
 		return result, err
 	}
-	installer := e.Installer()
-	err := installer.withLock(func() error {
+	installer := e.installer()
+	err := installer.WithLock(func() error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}

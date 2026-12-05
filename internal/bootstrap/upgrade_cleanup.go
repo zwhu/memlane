@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 
 	"github.com/zwhu/memlane/internal/supervisor"
@@ -26,22 +25,16 @@ type UpgradeCleanupOptions struct {
 }
 
 type UpgradeCleanupPlan struct {
-	LegacyPycCount     int      `json:"legacy_pyc_count"`
-	LegacyPycacheDirs  int      `json:"legacy_pycache_dirs"`
 	RetiredRuntimeDirs []string `json:"retired_runtime_dirs"`
 	InstallItems       []string `json:"install_items"`
 	CleanupItems       []string `json:"cleanup_items"`
 	PreservedItems     []string `json:"preserved_items"`
 	NeedsCleanup       bool     `json:"needs_cleanup"`
 	PlanSHA            string   `json:"plan_sha"`
-
-	retiredPaths []string
 }
 
 type UpgradeCleanupResult struct {
 	Applied            bool     `json:"applied"`
-	RemovedPycCount    int      `json:"removed_pyc_count"`
-	RemovedPycacheDirs int      `json:"removed_pycache_dirs"`
 	RemovedRuntimeDirs []string `json:"removed_runtime_dirs"`
 	PlanSHA            string   `json:"plan_sha"`
 }
@@ -81,12 +74,11 @@ func PlanUpgradeCleanup(opts UpgradeCleanupOptions) (UpgradeCleanupPlan, error) 
 	}
 
 	if opts.ComponentRoot != "" {
-		names, paths, err := scanRetiredRuntimes(opts.ComponentRoot, keep)
+		names, err := scanRetiredRuntimes(opts.ComponentRoot, keep)
 		if err != nil {
 			return plan, err
 		}
 		plan.RetiredRuntimeDirs = names
-		plan.retiredPaths = paths
 	}
 
 	plan.NeedsCleanup = len(plan.RetiredRuntimeDirs) > 0
@@ -127,7 +119,8 @@ func ApplyUpgradeCleanup(ctx context.Context, opts UpgradeCleanupOptions, review
 	}
 
 	installRoot := filepath.Join(opts.ComponentRoot, "installation")
-	for i, dirPath := range plan.retiredPaths {
+	for _, name := range plan.RetiredRuntimeDirs {
+		dirPath := filepath.Join(installRoot, name)
 		if err := ctx.Err(); err != nil {
 			return result, err
 		}
@@ -150,30 +143,29 @@ func ApplyUpgradeCleanup(ctx context.Context, opts UpgradeCleanupOptions, review
 		if err := os.RemoveAll(dirPath); err != nil {
 			return result, err
 		}
-		result.RemovedRuntimeDirs = append(result.RemovedRuntimeDirs, plan.RetiredRuntimeDirs[i])
+		result.RemovedRuntimeDirs = append(result.RemovedRuntimeDirs, name)
 	}
 	result.Applied = true
 	return result, nil
 }
 
-func scanRetiredRuntimes(componentRoot string, keep map[string]bool) ([]string, []string, error) {
+func scanRetiredRuntimes(componentRoot string, keep map[string]bool) ([]string, error) {
 	installRoot := filepath.Join(componentRoot, "installation")
 	info, err := os.Lstat(installRoot)
 	if errors.Is(err, os.ErrNotExist) {
-		return []string{}, nil, nil
+		return []string{}, nil
 	}
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return nil, nil, errors.New("managed installation directory must not be a symlink")
+		return nil, errors.New("managed installation directory must not be a symlink")
 	}
 	entries, err := os.ReadDir(installRoot)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	names := []string{}
-	var paths []string
 	for _, entry := range entries {
 		candidate := filepath.Join(installRoot, entry.Name())
 		hash, ok := RuntimeHashFromDir(candidate)
@@ -186,11 +178,7 @@ func scanRetiredRuntimes(componentRoot string, keep map[string]bool) ([]string, 
 		}
 		names = append(names, entry.Name())
 	}
-	slices.Sort(names)
-	for _, name := range names {
-		paths = append(paths, filepath.Join(installRoot, name))
-	}
-	return names, paths, nil
+	return names, nil
 }
 
 func isStrictChild(root, target string) bool {

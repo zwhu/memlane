@@ -47,8 +47,6 @@ func (s *session) upgradeCleanupOptions(owner bootstrap.OwnerRuntimeStatus) boot
 func upgradeCleanupSummaryFromPlan(plan bootstrap.UpgradeCleanupPlan) *upgradeCleanupSummary {
 	return &upgradeCleanupSummary{
 		NeedsCleanup:       plan.NeedsCleanup,
-		LegacyPycCount:     plan.LegacyPycCount,
-		LegacyPycacheDirs:  plan.LegacyPycacheDirs,
 		RetiredRuntimeDirs: slices.Clone(plan.RetiredRuntimeDirs),
 		InstallItems:       slices.Clone(plan.InstallItems),
 		CleanupItems:       slices.Clone(plan.CleanupItems),
@@ -61,15 +59,7 @@ func (s *session) repairUpgrade() {
 	if !ok {
 		return
 	}
-	switch {
-	case owner.DeveloperCheckout:
-		s.block(ExitFatal, "developer_checkout")
-		return
-	case owner.OwnerPhase == "starting" || owner.State == "starting":
-		s.runtimeBusy("daemon_starting")
-		return
-	case owner.State == "mismatch":
-		s.block(ExitNeedsReview, "owner_mismatch")
+	if !s.upgradeOwnerReady(owner) {
 		return
 	}
 	opts := s.upgradeCleanupOptions(owner)
@@ -111,8 +101,6 @@ func (s *session) repairUpgrade() {
 	}
 	s.Artifacts.UpgradeCleanup.Applied = res.Applied
 	s.Artifacts.UpgradeCleanup.NeedsCleanup = false
-	s.Artifacts.UpgradeCleanup.RemovedPycCount = res.RemovedPycCount
-	s.Artifacts.UpgradeCleanup.RemovedPycacheDirs = res.RemovedPycacheDirs
 	s.Artifacts.UpgradeCleanup.RemovedRuntimeDirs = slices.Clone(res.RemovedRuntimeDirs)
 }
 
@@ -122,15 +110,7 @@ func (s *session) repairStaleDaemon() {
 		return
 	}
 	s.Artifacts.OwnerFingerprint = s.Daemon.OwnerFingerprint
-	switch {
-	case owner.DeveloperCheckout:
-		s.block(ExitFatal, "developer_checkout")
-		return
-	case owner.OwnerPhase == "starting" || owner.State == "starting":
-		s.runtimeBusy("daemon_starting")
-		return
-	case owner.State == "mismatch":
-		s.block(ExitNeedsReview, "owner_mismatch")
+	if !s.upgradeOwnerReady(owner) {
 		return
 	}
 	if !s.has("apply") {
@@ -431,4 +411,19 @@ func (s *session) stop() {
 	if owner, ok := s.inspectOwner(); ok && (owner.OwnerLocked || owner.State != "stopped") {
 		s.block(ExitNeedsReview, "daemon_stop_unconfirmed")
 	}
+}
+
+func (s *session) upgradeOwnerReady(owner bootstrap.OwnerRuntimeStatus) bool {
+	switch {
+	case owner.DeveloperCheckout:
+		s.block(ExitFatal, "developer_checkout")
+		return false
+	case owner.OwnerPhase == "starting" || owner.State == "starting":
+		s.runtimeBusy("daemon_starting")
+		return false
+	case owner.State == "mismatch":
+		s.block(ExitNeedsReview, "owner_mismatch")
+		return false
+	}
+	return true
 }

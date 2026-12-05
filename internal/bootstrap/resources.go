@@ -8,11 +8,12 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -34,7 +35,7 @@ func PrepareRuntimeResources(ctx context.Context, root string, assets fs.FS) (st
 		verifyPreparedRuntimeResourcesData(destination, id, data, names) {
 		return destination, nil
 	}
-	if err := (&Installer{Root: root}).withLock(func() error {
+	if err := (aiinstaller.Installer{Root: root}).WithLock(func() error {
 		return materializeRuntimeResources(ctx, destination, id, data, names)
 	}); err != nil {
 		return "", err
@@ -42,15 +43,15 @@ func PrepareRuntimeResources(ctx context.Context, root string, assets fs.FS) (st
 	return destination, nil
 }
 
-// BundledRuntimeSHA256 returns the digest used to name bundled runtime generations.
-func BundledRuntimeSHA256(assets fs.FS) (string, error) {
+// bundledRuntimeSHA256 returns the digest used to name bundled runtime generations.
+func bundledRuntimeSHA256(assets fs.FS) (string, error) {
 	id, _, _, err := readRuntimeAssets(context.Background(), assets)
 	return id, err
 }
 
 // BundledRuntimeHash returns the short generation hash without materializing assets.
 func BundledRuntimeHash(assets fs.FS) (string, error) {
-	id, err := BundledRuntimeSHA256(assets)
+	id, err := bundledRuntimeSHA256(assets)
 	if err != nil {
 		return "", err
 	}
@@ -88,11 +89,7 @@ func readRuntimeAssets(ctx context.Context, assets fs.FS) (string, map[string][]
 	if len(data) == 0 {
 		return "", nil, nil, errors.New("runtime assets missing")
 	}
-	names := make([]string, 0, len(data))
-	for name := range data {
-		names = append(names, name)
-	}
-	sort.Strings(names)
+	names := slices.Sorted(maps.Keys(data))
 	hash := sha256.New()
 	for _, name := range names {
 		hash.Write([]byte(name + "\x00"))
@@ -134,7 +131,7 @@ func materializeRuntimeResources(ctx context.Context, destination, id string, da
 			return err
 		}
 		if b, err := privateReadBounded(target, 8<<20); err == nil {
-			if string(b) != string(data[name]) {
+			if !bytes.Equal(b, data[name]) {
 				return errors.New("runtime resource modified: " + path.Base(name))
 			}
 		} else if errors.Is(err, os.ErrNotExist) {
@@ -291,14 +288,11 @@ func RefreshManagedGraphAssets(configPath, installationRoot, newResourcesDir str
 	}
 	// The parent directory inode stays stable across the atomic config rename.
 	// Locking it serializes concurrent refreshes without creating a lock file.
-	parent, err := os.OpenFile(filepath.Dir(configPath), os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	unlock, err := lockRuntimeConfigDir(configPath, syscall.LOCK_EX)
 	if err != nil {
 		return false, err
 	}
-	defer parent.Close()
-	if err := syscall.Flock(int(parent.Fd()), syscall.LOCK_EX); err != nil {
-		return false, err
-	}
+	defer unlock()
 	original, err := privateRead(configPath)
 	if err != nil {
 		return false, err
@@ -351,4 +345,16 @@ func RefreshManagedGraphAssets(configPath, installationRoot, newResourcesDir str
 		return false, err
 	}
 	return true, nil
+}
+
+func lockRuntimeConfigDir(configPath string, flags int) (func(), error) {
+	parent, err := os.OpenFile(filepath.Dir(configPath), os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(parent.Fd()), flags); err != nil {
+		parent.Close()
+		return nil, err
+	}
+	return func() { parent.Close() }, nil
 }

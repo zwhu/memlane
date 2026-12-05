@@ -60,7 +60,7 @@ func inspectLiveLocalRuntime(ctx context.Context, configPath string, config firs
 	}
 	switch inspection.Record.Phase {
 	case "", "starting", "first_install_setup", "ready":
-		health, err := loopbackJSON(ctx, config.Control.URL, "/api/health", config.Control.TokenFile, "Authorization", "Bearer ")
+		health, err := loopbackJSON(ctx, config.Control.URL, "/api/health", config.Control.TokenFile)
 		if err == nil {
 			switch health["status"] {
 			case "starting", "pending", "initializing":
@@ -123,7 +123,7 @@ func PrepareLocalRuntime(ctx context.Context, configPath, executable string, ass
 	if err != nil {
 		return FirstRuntime{}, err
 	}
-	prepared, err := prepareLocalRuntime(ctx, configPath, executable, assets, options, config, existing)
+	prepared, err := prepareLocalRuntime(ctx, configPath, executable, assets, options, config, existing, false)
 	var binding concurrentRuntimeBinding
 	if !errors.As(err, &binding) {
 		return prepared, err
@@ -136,15 +136,15 @@ func PrepareLocalRuntime(ctx context.Context, configPath, executable string, ass
 		return FirstRuntime{}, err
 	}
 	options.ProtectedStore = binding.root
-	return prepareLocalRuntime(ctx, configPath, executable, assets, options, config, true)
+	return prepareLocalRuntime(ctx, configPath, executable, assets, options, config, true, false)
 }
 
-func prepareLocalRuntime(ctx context.Context, configPath, executable string, assets fs.FS, options EnvironmentOptions, config firstRuntimeConfig, existing bool) (FirstRuntime, error) {
+func prepareLocalRuntime(ctx context.Context, configPath, executable string, assets fs.FS, options EnvironmentOptions, config firstRuntimeConfig, existing, upgrade bool) (FirstRuntime, error) {
 	env, err := localRuntimeEnvironment(ctx, configPath, assets, options, config, existing)
 	if err != nil {
 		return FirstRuntime{}, err
 	}
-	result, err := env.PrepareFirstRuntime(ctx, configPath, assets)
+	result, err := env.prepareFirstRuntime(ctx, configPath, assets, upgrade)
 	if executable != "" {
 		result.Executable = executable
 	}
@@ -161,15 +161,7 @@ func PrepareLocalRuntimeForUpgrade(ctx context.Context, configPath, executable s
 	if !existing {
 		return FirstRuntime{}, os.ErrNotExist
 	}
-	env, err := localRuntimeEnvironment(ctx, configPath, assets, options, config, true)
-	if err != nil {
-		return FirstRuntime{}, err
-	}
-	prepared, err := env.PrepareFirstRuntimeForUpgrade(ctx, configPath, assets)
-	if executable != "" {
-		prepared.Executable = executable
-	}
-	return prepared, err
+	return prepareLocalRuntime(ctx, configPath, executable, assets, options, config, true, true)
 }
 
 // StartLocalRuntime joins a concurrent startup or launches the stopped service.
@@ -224,7 +216,7 @@ func startLocalRuntime(ctx context.Context, configPath, executable string, asset
 			return errors.New(state.Detail)
 		}
 	}
-	prepared, err := prepareLocalRuntime(ctx, configPath, executable, assets, options, config, existing)
+	prepared, err := prepareLocalRuntime(ctx, configPath, executable, assets, options, config, existing, false)
 	if err != nil {
 		return err
 	}

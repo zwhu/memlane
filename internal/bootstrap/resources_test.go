@@ -9,10 +9,12 @@ import (
 	"strings"
 	"testing"
 	"testing/fstest"
+
+	"github.com/zwhu/memlane/kit/aiinstaller"
 )
 
 func TestPrepareRuntimeResourcesLockFreeWhenStaged(t *testing.T) {
-	installer := Installer{Root: filepath.Join(privateTestRoot(t), "installation")}
+	installer := aiinstaller.Installer{Root: filepath.Join(privateTestRoot(t), "installation")}
 	ctx := t.Context()
 	assets := fstest.MapFS{"engine/prompts/runtime.txt": {Data: []byte("# bundled launcher")}}
 	wantBusy := func() {
@@ -21,7 +23,7 @@ func TestPrepareRuntimeResourcesLockFreeWhenStaged(t *testing.T) {
 			t.Fatalf("prepare with lock held = %q, %v", dir, err)
 		}
 	}
-	if err := installer.withLock(func() error {
+	if err := installer.WithLock(func() error {
 		wantBusy()
 		return nil
 	}); err != nil {
@@ -31,7 +33,7 @@ func TestPrepareRuntimeResourcesLockFreeWhenStaged(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := installer.withLock(func() error {
+	if err := installer.WithLock(func() error {
 		if dir, err := PrepareRuntimeResources(ctx, installer.Root, assets); err != nil || dir != staged {
 			t.Fatalf("reuse with lock held = %q, %v; want %q", dir, err, staged)
 		}
@@ -149,7 +151,7 @@ func TestBundledRuntimeHashReadOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	full, err := BundledRuntimeSHA256(assets)
+	full, err := bundledRuntimeSHA256(assets)
 	if err != nil || len(full) != 64 {
 		t.Fatal(full, err)
 	}
@@ -317,7 +319,7 @@ func TestUpgradeCleanupPlansAndAppliesSafely(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !plan.NeedsCleanup || plan.LegacyPycCount != 0 || plan.LegacyPycacheDirs != 0 || len(plan.RetiredRuntimeDirs) != 1 || plan.RetiredRuntimeDirs[0] != "runtime-fedcba9876543210" {
+	if !plan.NeedsCleanup || len(plan.RetiredRuntimeDirs) != 1 || plan.RetiredRuntimeDirs[0] != "runtime-fedcba9876543210" {
 		t.Fatalf("unexpected plan: %+v", plan)
 	}
 	if plan.PlanSHA == "" || len(plan.InstallItems) == 0 || len(plan.CleanupItems) == 0 || len(plan.PreservedItems) == 0 {
@@ -333,7 +335,7 @@ func TestUpgradeCleanupPlansAndAppliesSafely(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !res.Applied || res.RemovedPycCount != 0 || res.RemovedPycacheDirs != 0 || len(res.RemovedRuntimeDirs) != 1 {
+	if !res.Applied || len(res.RemovedRuntimeDirs) != 1 {
 		t.Fatalf("unexpected apply result: %+v", res)
 	}
 
@@ -356,8 +358,8 @@ func TestUpgradeCleanupPlansAndAppliesSafely(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if after.LegacyPycCount != 0 || len(after.RetiredRuntimeDirs) != 0 {
-		t.Fatalf("expected 0 pyc and 0 retired runtimes after cleanup, got %+v", after)
+	if len(after.RetiredRuntimeDirs) != 0 {
+		t.Fatalf("expected no retired runtimes after cleanup, got %+v", after)
 	}
 }
 

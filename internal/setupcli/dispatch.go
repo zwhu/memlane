@@ -18,10 +18,6 @@ import (
 
 const DefaultVersion = setup.DefaultVersion
 
-func Dispatch(args []string, runtimeAssets fs.FS, version string) (bool, int) {
-	return DispatchIO(context.Background(), args, runtimeAssets, version, os.Stdout, os.Stderr)
-}
-
 func DispatchIO(ctx context.Context, args []string, runtimeAssets fs.FS, version string, stdout, stderr io.Writer) (bool, int) {
 	return (Runner{}).DispatchIO(ctx, args, runtimeAssets, version, stdout, stderr)
 }
@@ -137,7 +133,7 @@ func (o *options) valid(command string) bool {
 		}
 	}
 	if o.has("agent") && !isAgent(o.get("agent")) ||
-		o.has("apply") && (o.has("plan") || o.has("dry-run")) {
+		o.has("apply") && o.has("dry-run") {
 		return false
 	}
 	if o.has("instance-id") && safeInstanceID(o.get("instance-id")) == "" ||
@@ -151,8 +147,8 @@ func (o *options) valid(command string) bool {
 		return !(o.has("bridge") && o.has("saved-profile")) && o.has("apply") == (o.has("bridge") || o.has("saved-profile"))
 	case "connect":
 		phase := o.get("phase")
-		return o.has("agent") && oneOf(phase, "", "prepare", "activate", "allow-capture", "defer-capture", "select-env", "review") &&
-			(!o.has("apply") || oneOf(phase, "prepare", "review") || phase == "select-env" && o.has("profile") || phase != "select-env" && o.has("reviewed-sha"))
+		return o.has("agent") && oneOf(phase, "", "prepare", "activate", "review") &&
+			(!o.has("apply") || oneOf(phase, "prepare", "review") || o.has("reviewed-sha"))
 	case "repair":
 		if o.target == "" || o.has("operation-id") && !controlplane.ValidOperationID(o.get("operation-id")) {
 			return false
@@ -279,11 +275,7 @@ func (s *session) run() {
 	case "repair":
 		s.repair()
 	case "verify":
-		if s.get("stage") == "connection" && (s.config.Control.PluginDir == "" || s.has("agent") && s.useHostHooks(s.get("agent"))) {
-			s.verifyHostHooks()
-		} else {
-			s.verify()
-		}
+		s.verify()
 	case "stop":
 		s.stop()
 	}

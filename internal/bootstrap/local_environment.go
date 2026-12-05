@@ -11,13 +11,13 @@ import (
 )
 
 // NativeEnginePlan returns the canonical local environment plan for the
-// built-in Go native memory engine (zero Python / Cognee dependencies).
+// built-in Go native memory engine .
 func NativeEnginePlan(storeRoot string, status Status, reason string) Plan {
 	return Plan{Items: []Item{{
 		Requirement: Requirement{
 			ID:      "native-engine",
 			Name:    "Memlane 原生记忆引擎",
-			Purpose: "内置 Go SQLite + FTS5 + 向量检索引擎（零 Python 依赖）",
+			Purpose: "内置 Go SQLite + FTS5 + 向量检索引擎",
 			Version: setup.DefaultVersion,
 		},
 		Observation: Observation{
@@ -38,39 +38,31 @@ func localRuntimeEnvironment(ctx context.Context, configPath string, assets fs.F
 		return nil, err
 	}
 	options.Root = root
+	storeRoot := config.Root
 	var prospectiveStore string
-	if existing {
-		if options.ProtectedStore != "" && options.ProtectedStore != config.Root {
+	switch {
+	case existing:
+		if options.ProtectedStore != "" && options.ProtectedStore != storeRoot {
 			return nil, errors.New("已有内容库绑定不同")
 		}
-		options.ProtectedStore = config.Root
-		if err := validateComponentLocation(options); err != nil {
-			return nil, err
-		}
-	} else {
-		if options.ProtectedStore != "" {
-			return nil, errors.New("已有内容库缺少原运行配置，请恢复配置后继续")
-		}
+		options.ProtectedStore = storeRoot
+	case options.ProtectedStore != "":
+		return nil, errors.New("已有内容库缺少原运行配置，请恢复配置后继续")
+	default:
 		prospectiveStore, err = ProspectiveStoreRoot(configPath)
 		if err != nil {
 			return nil, err
 		}
-		if err := validateComponentLocation(EnvironmentOptions{Root: root, ProtectedStore: prospectiveStore}); err != nil {
-			return nil, err
-		}
+		storeRoot = prospectiveStore
+	}
+	if err := validateComponentLocation(EnvironmentOptions{Root: root, ProtectedStore: storeRoot}); err != nil {
+		return nil, err
 	}
 	if assets == nil {
 		return nil, errors.New("随包运行资源缺失")
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
-	}
-	storeRoot := config.Root
-	if !existing {
-		storeRoot = prospectiveStore
-	}
-	if storeRoot == "" {
-		storeRoot = options.ProtectedStore
 	}
 	return &environment{
 		Options:          options,

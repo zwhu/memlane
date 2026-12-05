@@ -14,7 +14,10 @@ import (
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/internal/controlplane"
 	"github.com/zwhu/memlane/internal/supervisor"
+	"github.com/zwhu/memlane/kit/aiinstaller"
 )
+
+const firstActivationFilename = "first-install-activation.json"
 
 type FirstGenerationReference = supervisor.GenerationReference
 type FirstActivationRequest struct {
@@ -42,7 +45,7 @@ func PendingFirstActivation(configPath string) (*FirstActivationRequest, error) 
 	if err != nil {
 		return nil, err
 	}
-	raw, err := privateRead(filepath.Join(config.Root, "first-install-activation.json"))
+	raw, err := privateRead(filepath.Join(config.Root, firstActivationFilename))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
@@ -75,9 +78,10 @@ func ActivateFirstRuntime(ctx context.Context, prepared FirstRuntime, reference 
 	if err != nil {
 		return err
 	}
-	requestPath := filepath.Join(config.Root, "first-install-activation.json")
+	requestPath := filepath.Join(config.Root, firstActivationFilename)
 	var attempted FirstActivationRequest
-	err = (&Installer{Root: filepath.Dir(prepared.Resources)}).withLock(func() error {
+	installer := aiinstaller.Installer{Root: filepath.Dir(prepared.Resources)}
+	err = installer.WithLock(func() error {
 		b, err := privateRead(requestPath)
 		if err == nil {
 			var existing FirstActivationRequest
@@ -126,7 +130,7 @@ func ActivateFirstRuntime(ctx context.Context, prepared FirstRuntime, reference 
 		if readErr == nil && json.Unmarshal(b, &receipt) == nil && receipt.rejectedBeforeMutation() &&
 			receipt.Schema == attempted.Schema && receipt.StoreID == attempted.StoreID && receipt.Operation == attempted.Operation &&
 			receipt.Reference == attempted.Reference && receipt.Digest == attempted.Digest && receipt.Revision == attempted.Revision {
-			_ = (&Installer{Root: filepath.Dir(prepared.Resources)}).withLock(func() error {
+			_ = installer.WithLock(func() error {
 				curBytes, curErr := privateRead(requestPath)
 				if curErr != nil {
 					return nil
@@ -146,7 +150,7 @@ func ActivateFirstRuntime(ctx context.Context, prepared FirstRuntime, reference 
 // startFirstRuntimeActivation serializes the handoff until its receipt is durable.
 func startFirstRuntimeActivation(ctx context.Context, prepared FirstRuntime, config firstRuntimeConfig, opts firstRuntimeOptions, canonicalStore string) (*FirstRuntimeHandle, error) {
 	path := prepared.ActivationFile
-	if path != filepath.Join(config.Root, "first-install-activation.json") ||
+	if path != filepath.Join(config.Root, firstActivationFilename) ||
 		config.GenerationFile != filepath.Join(config.Root, "generation.json") {
 		return nil, errors.New("首次启用回执不属于当前内容库")
 	}
@@ -271,20 +275,13 @@ func flipFirstRuntimeSetup(config firstRuntimeConfig, configPath, receiptPath st
 	if _, err := check(); err != nil {
 		return err
 	}
-	parent, err := os.OpenFile(filepath.Dir(configPath), os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	unlock, err := lockRuntimeConfigDir(configPath, syscall.LOCK_EX)
 	if err != nil {
 		return err
 	}
-	defer parent.Close()
-	if err := syscall.Flock(int(parent.Fd()), syscall.LOCK_EX); err != nil {
-		return err
-	}
-	raw, err := privateRead(configPath)
+	defer unlock()
+	doc, err := readActivationJSON(configPath)
 	if err != nil {
-		return err
-	}
-	var doc map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &doc); err != nil {
 		return err
 	}
 	latest.First.Setup = false
@@ -456,17 +453,24 @@ func applyFirstGeneration(ctx context.Context, configPath string, config firstRu
 	return updateActivationJSON(config.GenerationFile, map[string]any{"active": request.Reference})
 }
 
-func updateActivationJSON(path string, fields map[string]any) error {
+func readActivationJSON(path string) (map[string]json.RawMessage, error) {
 	doc := map[string]json.RawMessage{}
 	raw, err := privateRead(path)
-	if err == nil {
-		if err := json.Unmarshal(raw, &doc); err != nil {
-			return err
-		}
-		if doc == nil {
-			return errors.New("首次启用状态文件必须为 JSON 对象")
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+	if err != nil {
+		return doc, err
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return nil, err
+	}
+	if doc == nil {
+		return nil, errors.New("首次启用状态文件必须为 JSON 对象")
+	}
+	return doc, nil
+}
+
+func updateActivationJSON(path string, fields map[string]any) error {
+	doc, err := readActivationJSON(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	for key, value := range fields {

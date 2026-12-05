@@ -72,8 +72,8 @@ func rewriteConfig(data []byte, configDir, from, to string) ([]byte, error) {
 	if root == "" && store == "" {
 		return nil, errors.New("runtime configuration requires official_data or store_root")
 	}
-	changed := rebaseFields(fields, from, to, "official_data", "token_file", "generation_file",
-		"service_environment_file", "graph_assets", "client_state_file")
+	changed := rebaseRuntimeFields(fields, "", from, to, "official_data", "token_file", "generation_file",
+		"graph_assets", "client_state_file")
 	if store != "" {
 		store = localRuntimePath(configDir, store)
 		if root == "" {
@@ -101,7 +101,7 @@ func rewriteConfig(data []byte, configDir, from, to string) ([]byte, error) {
 		}
 	}
 	if rebaseRuntimeFields(fields, configDir, from, to, "management_token_file", "engine_token_file", "engine_config",
-		"engine_work_dir", "completion_token_file", "internal_token_file", "python") {
+		"engine_work_dir", "completion_token_file", "internal_token_file") {
 		changed = true
 	}
 	agentKeysChanged, err := rebaseTokenFiles(fields, "agent_key_files", configDir, from, to)
@@ -114,7 +114,7 @@ func rewriteConfig(data []byte, configDir, from, to string) ([]byte, error) {
 		if err := json.Unmarshal(control, &project); err != nil {
 			return nil, errors.New("invalid project_control object")
 		}
-		projectChanged := rebaseFields(project, from, to, "registry_file", "plugin_dir")
+		projectChanged := rebaseRuntimeFields(project, "", from, to, "registry_file")
 		if rebaseRuntimeFields(project, configDir, from, to, "management_token_file") {
 			projectChanged = true
 		}
@@ -132,10 +132,6 @@ func rewriteConfig(data []byte, configDir, from, to string) ([]byte, error) {
 	}
 	result, err := json.MarshalIndent(fields, "", "  ")
 	return append(result, '\n'), err
-}
-
-func rebaseFields(fields map[string]json.RawMessage, from, to string, keys ...string) bool {
-	return rebaseRuntimeFields(fields, "", from, to, keys...)
 }
 
 func localRuntimePath(configDir, path string) string {

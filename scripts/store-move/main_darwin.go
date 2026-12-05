@@ -40,7 +40,8 @@ func main() {
 }
 
 func migrate(action string, m migration) error {
-	for _, path := range []string{m.Old, m.New, m.Configs[0], m.Configs[1]} {
+	paths := [4]string{m.Old, m.New, m.Configs[0], m.Configs[1]}
+	for _, path := range paths {
 		if !filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/" {
 			return errors.New("store and configuration paths must be clean absolute paths")
 		}
@@ -56,7 +57,7 @@ func migrate(action string, m migration) error {
 	if filepath.Dir(m.Old) == filepath.Dir(m.New) {
 		return errors.New("source and destination require distinct parents for a continuous store exchange")
 	}
-	for _, path := range []string{m.Old, m.New, m.Configs[0], m.Configs[1]} {
+	for _, path := range paths {
 		parent := filepath.Dir(path)
 		if path == m.New && action == "move" {
 			if err := createPrivateParent(parent); err != nil {
@@ -89,16 +90,13 @@ func migrate(action string, m migration) error {
 	if err := localAPFS(parent); err != nil {
 		return err
 	}
-	lock, err := acquire(filepath.Join(parent, stateName+".lock"))
-	if err != nil {
-		return err
+	for _, name := range []string{stateName + ".lock", ".app-instance.lock"} {
+		lock, err := acquire(filepath.Join(parent, name))
+		if err != nil {
+			return err
+		}
+		defer lock.Close()
 	}
-	defer lock.Close()
-	appAnchor, err := acquire(filepath.Join(parent, ".app-instance.lock"))
-	if err != nil {
-		return err
-	}
-	defer appAnchor.Close()
 	state := filepath.Join(parent, stateName)
 
 	moved, err := m.identify(state, action)
@@ -151,11 +149,7 @@ func migrate(action string, m migration) error {
 		if err := m.ensureBackup(state, root); err != nil {
 			return err
 		}
-		if !moved {
-			if err := m.exchangeStore(m.Old, m.New); err != nil {
-				return err
-			}
-		} else if err := m.finishExchange(m.Old, m.New); err != nil {
+		if err := m.placeStore(m.Old, m.New, moved); err != nil {
 			return err
 		}
 	}
@@ -168,11 +162,7 @@ func migrate(action string, m migration) error {
 		if err := recordRollback(state); err != nil {
 			return err
 		}
-		if moved {
-			if err := m.exchangeStore(m.New, m.Old); err != nil {
-				return err
-			}
-		} else if err := m.finishExchange(m.New, m.Old); err != nil {
+		if err := m.placeStore(m.New, m.Old, !moved); err != nil {
 			return err
 		}
 	}

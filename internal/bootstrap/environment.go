@@ -4,8 +4,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"runtime"
-	"strings"
+
+	"github.com/zwhu/memlane/kit/aiinstaller"
 )
 
 type EnvironmentOptions struct {
@@ -21,30 +21,24 @@ type environment struct {
 	prospectiveStore string
 }
 
-func (e *environment) Installer() Installer {
-	return Installer{Root: filepath.Join(e.Options.Root, "installation")}
+func (e *environment) installer() aiinstaller.Installer {
+	return aiinstaller.Installer{Root: filepath.Join(e.Options.Root, "installation")}
 }
 
 func validateComponentLocation(options EnvironmentOptions) error {
-	if options.ProtectedStore != "" {
-		root, err := prospectivePath(options.Root)
-		if err != nil {
-			return err
-		}
-		store, err := prospectivePath(options.ProtectedStore)
-		if err != nil {
-			return err
-		}
-		within := func(a, b string) bool {
-			if runtime.GOOS == "darwin" {
-				a, b = strings.ToLower(a), strings.ToLower(b)
-			}
-			rel, err := filepath.Rel(a, b)
-			return err == nil && (rel == "." || rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
-		}
-		if within(root, store) || within(store, root) {
-			return errors.New("组件目录必须与现有日常库分开，保留原目录不变")
-		}
+	if options.ProtectedStore == "" {
+		return nil
+	}
+	root, err := prospectivePath(options.Root)
+	if err != nil {
+		return err
+	}
+	store, err := prospectivePath(options.ProtectedStore)
+	if err != nil {
+		return err
+	}
+	if nativePathsOverlap(root, store) {
+		return errors.New("组件目录必须与现有日常库分开，保留原目录不变")
 	}
 	return nil
 }
@@ -64,6 +58,9 @@ func prospectivePath(p string) (string, error) {
 			return resolved, nil
 		}
 		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		if _, statErr := os.Lstat(p); !errors.Is(statErr, os.ErrNotExist) {
 			return "", err
 		}
 		parent := filepath.Dir(p)

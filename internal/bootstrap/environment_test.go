@@ -43,8 +43,7 @@ func TestDetectTraeCLIAlias(t *testing.T) {
 				},
 			})
 			index := slices.IndexFunc(hosts, func(host DetectedHost) bool { return host.Kind == "traex" })
-			if !slices.Equal(lookups, wantOrder) || index < 0 || hosts[index].Executable != executable ||
-				!HasDetectedProcessingCLI(hosts[index:index+1]) {
+			if !slices.Equal(lookups, wantOrder) || index < 0 || hosts[index].Executable != executable {
 				t.Fatalf("Trae CLI discovery = %+v, looked up %v", hosts, lookups)
 			}
 		})
@@ -107,16 +106,6 @@ func TestHostDetectFixesTraeCN(t *testing.T) {
 			executable(bunCodex)
 			if got := DetectLocalHosts(opts)[1]; got.Executable != bunCodex || got.Application != filepath.Join(apps, variant.codex) {
 				t.Fatal(got)
-			}
-			diagnoses := map[string]DiagnosticAgent{}
-			for _, agent := range ExistingDiagnosticAgents(opts.AppDirs, lookup) {
-				diagnoses[agent.Name] = agent
-			}
-			if !sameHostFile(diagnoses["TRAE CN"].Application, filepath.Join(apps, variant.trae)) || diagnoses["Antigravity"].Executable != agy {
-				t.Fatal(diagnoses)
-			}
-			if _, found := diagnoses["TraeX"]; found {
-				t.Fatal(diagnoses)
 			}
 			if _, err := os.Stat(marker); !os.IsNotExist(err) {
 				t.Fatal("host executable ran", err)
@@ -356,34 +345,6 @@ func TestDiagnosticExportWorksWithoutRuntimeAndContainsOnlyRedactedContext(t *te
 				t.Fatal("original context lost", report)
 			}
 		}
-	}
-}
-
-func TestExistingDiagnosticAgentsNeverTreatMissingHostAsInstalled(t *testing.T) {
-	root := t.TempDir()
-	lookup := func(name string) (string, error) {
-		if name == "pi" {
-			return "/existing/bin/pi", nil
-		}
-		return "", os.ErrNotExist
-	}
-	if err := os.Mkdir(filepath.Join(root, "Codex.app"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	agents := ExistingDiagnosticAgents([]string{root}, lookup)
-	if len(agents) != 1 || agents[0].Name != "pi" || agents[0].Application != "" {
-		t.Fatal(agents)
-	}
-	contents := filepath.Join(root, "Codex.app/Contents")
-	if err := os.Mkdir(contents, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(contents, "Info.plist"), []byte("synthetic installed host"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	agents = ExistingDiagnosticAgents([]string{root}, lookup)
-	if len(agents) != 2 || agents[0].Name != "Codex" || agents[0].Application != filepath.Join(root, "Codex.app") {
-		t.Fatal(agents)
 	}
 }
 
