@@ -15,7 +15,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/zwhu/memlane/app/api"
@@ -75,8 +74,7 @@ func LoadConfig(path string) (Config, error) {
 		hasControl = err == nil
 	}
 	u, uErr := url.Parse(strings.TrimSpace(c.ServiceURL))
-	validService := uErr == nil && u.Host != "" && (u.Scheme == "http" || u.Scheme == "https")
-	if !hasControl && !validService {
+	if !hasControl && !(uErr == nil && u.Host != "" && (u.Scheme == "http" || u.Scheme == "https")) {
 		return c, fmt.Errorf("project_control.url or service_url required")
 	}
 	return c, nil
@@ -96,10 +94,7 @@ func (c Client) controlClient() (ProjectControlClient, bool) {
 }
 
 func newAppAPIClient(control ProjectControlClient) (*api.Client, error) {
-	return api.NewClient(api.Config{
-		BaseURL: control.Config.URL, ManagementTokenFile: control.Config.ManagementTokenFile,
-		HTTPClient: control.HTTP,
-	})
+	return api.NewClient(api.Config{BaseURL: control.Config.URL, ManagementTokenFile: control.Config.ManagementTokenFile, HTTPClient: control.HTTP})
 }
 
 type OfficialHTTPError struct {
@@ -122,39 +117,20 @@ type ControlResponseError struct {
 
 func (e *ControlResponseError) Error() string { return e.Message }
 
-const maxCachedTokenBytes = 64 << 10
-
 // ReadCredential reads a bounded credential file with the requested privacy rules.
 func ReadCredential(path string, minLen int, requirePrivate bool) (string, error) {
-	flags, unavailable := os.O_RDONLY|syscall.O_NONBLOCK, "credential unavailable"
-	if requirePrivate {
-		flags |= syscall.O_NOFOLLOW
-		unavailable = "private credential unavailable"
+	token, err := controlplane.ReadPrivateToken(path, minLen, requirePrivate)
+	if err == nil {
+		return token, nil
 	}
-	f, err := os.OpenFile(path, flags, 0)
-	if err != nil {
-		return "", errors.New(unavailable)
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || (requirePrivate && info.Mode().Perm()&0077 != 0) {
-		return "", errors.New(unavailable)
-	}
-	if info.Size() > maxCachedTokenBytes {
+	switch err.Error() {
+	case "连接凭据超过大小限制":
 		return "", errors.New("credential too large")
-	}
-	raw, err := io.ReadAll(io.LimitReader(f, maxCachedTokenBytes+1))
-	if err != nil {
-		return "", err
-	}
-	if int64(len(raw)) > maxCachedTokenBytes {
-		return "", errors.New("credential too large")
-	}
-	token := strings.TrimSpace(string(raw))
-	if len(token) < minLen {
+	case "连接凭据长度不足":
 		return "", errors.New("credential too short")
+	default:
+		return "", errors.New(ternary(requirePrivate, "private credential unavailable", "credential unavailable"))
 	}
-	return token, nil
 }
 
 func (c Client) request(ctx context.Context, method, path string, input any) ([]byte, error) {
@@ -352,12 +328,10 @@ func formatControlConflictMessage(code, phase string) string {
 	if code == "host_configuration_changed" && phase == "post_mutation" {
 		msg = "写入后检测到宿主配置文件变化，需人工核对"
 	} else if !ok {
-		msg = "操作存在冲突，请刷新核对原操作"
-		if phase == "pre_mutation" {
-			msg = "操作在写入前已拦截，请刷新核对原操作"
-		} else if phase == "post_mutation" {
-			msg = "写入后状态待核对，请人工核对原操作"
-		}
+		msg = firstNonEmptyText(map[string]string{
+			"pre_mutation":  "操作在写入前已拦截，请刷新核对原操作",
+			"post_mutation": "写入后状态待核对，请人工核对原操作",
+		}[phase], "操作存在冲突，请刷新核对原操作")
 	}
 	return msg + "（" + code + "）"
 }
@@ -367,50 +341,40 @@ func HTTPStatusCode(err error) (int, bool) {
 		return 0, false
 	}
 	var gateway *api.APIError
-	if errors.As(err, &gateway) {
-		return gateway.Status, true
-	}
 	var official *OfficialHTTPError
-	if errors.As(err, &official) {
-		return official.Status, true
-	}
 	var control *ControlResponseError
-	if errors.As(err, &control) {
-		return control.Status, true
-	}
 	var shared *controlplane.ControlError
-	if errors.As(err, &shared) {
+	switch {
+	case errors.As(err, &gateway):
+		return gateway.Status, true
+	case errors.As(err, &official):
+		return official.Status, true
+	case errors.As(err, &control):
+		return control.Status, true
+	case errors.As(err, &shared):
 		return shared.Status, true
 	}
-	msg := err.Error()
 	for _, code := range []int{400, 401, 403, 404, 409, 500, 503} {
-		if strings.Contains(msg, fmt.Sprintf("HTTP %d", code)) {
+		if strings.Contains(err.Error(), fmt.Sprintf("HTTP %d", code)) {
 			return code, true
 		}
 	}
 	return 0, false
 }
 
-func apiStatus(err error, codes ...int) bool {
-	var e *api.APIError
-	return errors.As(err, &e) && slices.Contains(codes, e.Status)
-}
-
 func IsControlAuthDenied(err error) bool {
-	if apiStatus(err, http.StatusUnauthorized, http.StatusForbidden) {
+	var e *api.APIError
+	if errors.As(err, &e) && (e.Status == http.StatusUnauthorized || e.Status == http.StatusForbidden) {
 		return true
 	}
-	var ce *ControlResponseError
-	return errors.As(err, &ce) && (ce.Status == http.StatusUnauthorized || ce.Status == http.StatusForbidden)
+	return isControlStatus(err, http.StatusUnauthorized) || isControlStatus(err, http.StatusForbidden)
 }
 
 func IsControlErrorCode(err error, status int, code string) bool {
 	var ce *ControlResponseError
-	if errors.As(err, &ce) && ce.Status == status && ce.Code == code {
-		return true
-	}
 	var shared *controlplane.ControlError
-	return errors.As(err, &shared) && shared.Status == status && shared.Code == code
+	return (errors.As(err, &ce) && ce.Status == status && ce.Code == code) ||
+		(errors.As(err, &shared) && shared.Status == status && shared.Code == code)
 }
 
 func isControlStatus(err error, status int) bool {
@@ -424,7 +388,7 @@ func ReadingUnavailable(err error) bool {
 	if err == nil {
 		return false
 	}
-	if status, ok := HTTPStatusCode(err); ok && (status == 401 || status == 403 || status == 404 || status == 413) {
+	if status, ok := HTTPStatusCode(err); ok && slices.Contains([]int{401, 403, 404, 413}, status) {
 		return true
 	}
 	return ReadingAuthDenied(err) || IsControlErrorCode(err, 503, "reading_contract_mismatch")
@@ -441,12 +405,7 @@ func ReadingAuthDenied(err error) bool {
 		return true
 	}
 	s := err.Error()
-	for _, reason := range []string{"identity changed", "dataset changed", "credential unavailable"} {
-		if strings.Contains(s, reason) {
-			return true
-		}
-	}
-	return false
+	return strings.Contains(s, "identity changed") || strings.Contains(s, "dataset changed") || strings.Contains(s, "credential unavailable")
 }
 
 func readingAuthDenied(err error) bool { return ReadingAuthDenied(err) }
@@ -578,11 +537,10 @@ type cachedCapabilitiesEntry struct {
 }
 
 var controlCapabilitiesCache = struct {
-	mu        sync.Mutex
-	globalGen uint64
-	writeSeq  uint64
-	urlGen    map[string]uint64
-	entries   map[string]cachedCapabilitiesEntry
+	mu                       sync.Mutex
+	globalGen, writeSeq      uint64
+	urlGen                   map[string]uint64
+	entries                  map[string]cachedCapabilitiesEntry
 }{
 	urlGen:  map[string]uint64{},
 	entries: map[string]cachedCapabilitiesEntry{},
@@ -630,12 +588,6 @@ func InvalidateControlCapabilitiesCache(controlURL string) {
 	}
 }
 
-func (c ProjectControlClient) capabilities(ctx context.Context) (ControlCapabilities, error) {
-	var result ControlCapabilities
-	err := c.request(ctx, "GET", "/v1/capabilities", nil, &result)
-	return result, err
-}
-
 func (c ProjectControlClient) ProbeFeature(ctx context.Context, feature string) (bool, error) {
 	cacheKey, normURL, tokErr := c.capabilityCacheKey()
 	if tokErr != nil {
@@ -651,7 +603,7 @@ func (c ProjectControlClient) ProbeFeature(ctx context.Context, feature string) 
 			return entry.supported && entry.caps.HasFeature(feature), nil
 		}
 		probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		caps, err := c.capabilities(probeCtx)
+		caps, err := controlDo[ControlCapabilities](probeCtx, c, "GET", "/v1/capabilities", nil)
 		cancel()
 		supported := err == nil
 		if err != nil && !isControlNotFound(err) {
@@ -687,10 +639,7 @@ func (c ProjectControlClient) ProbeFeature(ctx context.Context, feature string) 
 			clear(controlCapabilitiesCache.entries)
 			controlCapabilitiesCache.globalGen++
 		}
-		ttl := controlCapabilitiesReadyTTL
-		if supported && !caps.EngineReady {
-			ttl = controlCapabilitiesNotReadyTTL
-		}
+		ttl := ternary(supported && !caps.EngineReady, controlCapabilitiesNotReadyTTL, controlCapabilitiesReadyTTL)
 		controlCapabilitiesCache.writeSeq++
 		controlCapabilitiesCache.entries[cacheKey] = cachedCapabilitiesEntry{
 			caps: caps, supported: supported, expiresAt: writeNow.Add(ttl), updatedAtSeq: controlCapabilitiesCache.writeSeq,
@@ -712,10 +661,7 @@ var (
 
 func cachedReadingPrefix(serviceURL, tokenFile, token string) string {
 	normalizedURL := strings.TrimRight(serviceURL, "/")
-	cacheKey := tokenFile
-	if cacheKey == "" {
-		cacheKey = "\x00" + normalizedURL
-	}
+	cacheKey := ternary(tokenFile != "", tokenFile, "\x00"+normalizedURL)
 	readingPrefixMu.RLock()
 	entry, ok := readingPrefixCache[cacheKey]
 	readingPrefixMu.RUnlock()
@@ -727,7 +673,7 @@ func cachedReadingPrefix(serviceURL, tokenFile, token string) string {
 	if len(readingPrefixCache) >= 64 {
 		clear(readingPrefixCache)
 	}
-	readingPrefixCache[cacheKey] = readingPrefixCacheEntry{serviceURL: normalizedURL, token: token, prefix: prefix}
+	readingPrefixCache[cacheKey] = readingPrefixCacheEntry{normalizedURL, token, prefix}
 	readingPrefixMu.Unlock()
 	return prefix
 }
@@ -750,21 +696,11 @@ func ReadingIdentityPair(cfg Config, policyRevision string) (full, base string, 
 	}
 	var token string
 	if tokenFile != "" {
-		minLen := 0
-		if usingControl {
-			minLen = 32
-		}
-		if token, err = ReadCredential(tokenFile, minLen, usingControl); err != nil {
-			if usingControl {
-				return "", "", fmt.Errorf("local gateway credential unavailable")
-			}
-			return "", "", fmt.Errorf("official credential unavailable")
+		if token, err = ReadCredential(tokenFile, ternary(usingControl, 32, 0), usingControl); err != nil {
+			return "", "", errors.New(ternary(usingControl, "local gateway credential unavailable", "official credential unavailable"))
 		}
 	}
 	prefix := cachedReadingPrefix(serviceURL, tokenFile, token)
-	if policyRevision == "" {
-		return prefix, prefix, nil
-	}
 	return prefix + policyRevision, prefix, nil
 }
 
@@ -789,23 +725,19 @@ type ProjectMessageSummary struct {
 }
 
 func (c ProjectControlClient) directory(ctx context.Context) (AccessDirectory, error) {
-	var result AccessDirectory
-	return result, c.request(ctx, "GET", "/v1/projects", nil, &result)
+	return controlDo[AccessDirectory](ctx, c, "GET", "/v1/projects", nil)
 }
 
 func (c ProjectControlClient) defaults(ctx context.Context, revision int64, policy ProjectPolicy) (AccessDirectory, error) {
-	var result AccessDirectory
-	return result, c.request(ctx, "PUT", "/v1/defaults", map[string]any{"expected_revision": revision, "fields": policy}, &result)
+	return controlDo[AccessDirectory](ctx, c, "PUT", "/v1/defaults", map[string]any{"expected_revision": revision, "fields": policy})
 }
 
 func (c ProjectControlClient) overrides(ctx context.Context, revision int64, project, agent string, fields map[string]any) (AccessDirectory, error) {
-	var result AccessDirectory
-	return result, c.request(ctx, "PUT", "/v1/projects/"+url.PathEscape(project)+"/overrides", map[string]any{"expected_revision": revision, "agent_id": agent, "fields": fields}, &result)
+	return controlDo[AccessDirectory](ctx, c, "PUT", "/v1/projects/"+url.PathEscape(project)+"/overrides", map[string]any{"expected_revision": revision, "agent_id": agent, "fields": fields})
 }
 
 func (c ProjectControlClient) SetProjectAutoCapture(ctx context.Context, projectID string, enabled bool) (AccessProject, error) {
-	var result AccessProject
-	err := c.request(ctx, "PUT", "/v1/projects/"+url.PathEscape(projectID)+"/auto-capture", map[string]bool{"enabled": enabled}, &result)
+	result, err := controlDo[AccessProject](ctx, c, "PUT", "/v1/projects/"+url.PathEscape(projectID)+"/auto-capture", map[string]bool{"enabled": enabled})
 	if err == nil && (result.ID != projectID || result.AutoCapture == nil || *result.AutoCapture != enabled || result.AutoCaptureVersion < 1) {
 		err = fmt.Errorf("自动采集设置回执不完整")
 	}
@@ -813,8 +745,7 @@ func (c ProjectControlClient) SetProjectAutoCapture(ctx context.Context, project
 }
 
 func (c ProjectControlClient) reconcile(ctx context.Context, revision int64, project string) (AccessDirectory, error) {
-	var result AccessDirectory
-	return result, c.request(ctx, "POST", "/v1/projects/"+url.PathEscape(project)+"/reconcile", map[string]any{"expected_revision": revision}, &result)
+	return controlDo[AccessDirectory](ctx, c, "POST", "/v1/projects/"+url.PathEscape(project)+"/reconcile", map[string]any{"expected_revision": revision})
 }
 
 func (c ProjectControlClient) deleteProject(ctx context.Context, projectID, datasetID string) error {

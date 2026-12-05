@@ -45,19 +45,16 @@ type (
 
 type IntegrationState struct {
 	HostVersions                                                                                                map[string]string
-	HandoffOpen, HandoffLoading                                                                                 bool
+	HandoffOpen, HandoffLoading, HandoffReady                                                                   bool
 	HandoffRef                                                                                                  *GenerationRef
 	HandoffOperation                                                                                            string
-	HandoffReady                                                                                                bool
 	HandoffRequest                                                                                              uint64
 	Handoff                                                                                                     GenerationHandoffDirectory
 	PendingOperations                                                                                           []generationUIOperation
 	Connections                                                                                                 ConnectionsDirectory
 	Generation                                                                                                  GenerationDirectory
-	ShowUnavailable                                                                                             bool
-	ConnectionBulk                                                                                              bool
-	EnvironmentOpen                                                                                             map[string]bool
-	CaptureHelpCollapsed                                                                                        map[string]bool
+	ShowUnavailable, ConnectionBulk                                                                             bool
+	EnvironmentOpen, CaptureHelpCollapsed                                                                       map[string]bool
 	HookCommandCopiedAt                                                                                         map[string]time.Time
 	PendingReconcile                                                                                            map[string]controlplane.ConnectionOperationReceipt
 	PendingReconcileHasRevision                                                                                 map[string]bool
@@ -76,26 +73,21 @@ type IntegrationState struct {
 	Selected                                                                                                    map[string]bool
 	ItemMessages                                                                                                map[string]string
 	BatchStop                                                                                                   *atomic.Bool
-	Editor                                                                                                      bool
+	Editor, DeleteOpen                                                                                          bool
 	DeleteProfile                                                                                               *GenerationRef
-	DeleteOpen                                                                                                  bool
 	DeleteError                                                                                                 string
 	ProfileID, ProviderLabel, DraftMode, BridgeKind, BridgeProvider, Model, Endpoint, APIKey, CredentialVersion string
 	GenerationDrafts                                                                                            map[string]generationEditorDraft
 	GenerationModeSelection                                                                                     map[string]string
-	GenerationDraftMode                                                                                         string
-	AgentModelMode, ReasoningEffort                                                                             string
+	GenerationDraftMode, AgentModelMode, ReasoningEffort                                                        string
 	AgentChoiceID, ProviderChoiceID                                                                             string
 	AgentModelPicker                                                                                            agentModelPicker
-	GenerationAgentApply                                                                                        bool
-	GenerationProviderDialog                                                                                    bool
+	GenerationAgentApply, GenerationProviderDialog                                                              bool
 	MaxConcurrentRequests                                                                                       *int
 	Temperature, MaxOutputTokens                                                                                string
 	CredentialConfigured                                                                                        bool
 	Saved                                                                                                       *GenerationRef
-	SavedSignature                                                                                              string
-	SaveOperation, ValidationOperation                                                                          string
-	NextOperation                                                                                               string
+	SavedSignature, SaveOperation, ValidationOperation, NextOperation                                           string
 	ValidationStartedAt                                                                                         time.Time
 	Validation                                                                                                  GenerationValidation
 	ValidationCancel                                                                                            context.CancelFunc
@@ -131,9 +123,9 @@ func (s *IntegrationState) syncHostVersions(rows []AgentConnection) {
 	}
 }
 
-func (s *IntegrationState) clearPendingReconcile(operation string) {
-	delete(s.PendingReconcile, operation)
-	delete(s.PendingReconcileHasRevision, operation)
+func (s *IntegrationState) clearPendingReconcile(op string) {
+	delete(s.PendingReconcile, op)
+	delete(s.PendingReconcileHasRevision, op)
 }
 
 func (s *IntegrationState) clearTraeRepairPreview(id string) {
@@ -141,150 +133,84 @@ func (s *IntegrationState) clearTraeRepairPreview(id string) {
 	delete(s.TraeRepairHasRevision, id)
 }
 
-func integrationOperation() string { return controlplane.NewUIOperationID() }
-func connectionOperationPath(op string) string {
-	return "/v1/connections/operations/" + url.PathEscape(op)
-}
-func connectionActionPath(id, a string) string {
-	return "/v1/connections/" + url.PathEscape(id) + "/" + a
-}
+func integrationOperation() string               { return controlplane.NewUIOperationID() }
+func connectionOperationPath(op string) string   { return "/v1/connections/operations/" + url.PathEscape(op) }
+func connectionActionPath(id, a string) string   { return "/v1/connections/" + url.PathEscape(id) + "/" + a }
 
 var connectionDisplayNames = map[string]string{
-	"antigravity": "Gemini App",
-	"codex":       "Codex",
-	"pi":          "pi",
-	"traex":       "TRAE CLI",
-	"trae_ide":    "TRAE CN",
-	"trae-ide":    "TRAE CN",
-	"claude_code": "Claude Code",
-	"cursor":      "Cursor",
-	"opencode":    "OpenCode",
+	"antigravity": "Gemini App", "codex": "Codex", "pi": "pi", "traex": "TRAE CLI",
+	"trae_ide": "TRAE CN", "trae-ide": "TRAE CN", "claude_code": "Claude Code", "cursor": "Cursor", "opencode": "OpenCode",
 }
 
-func connectionName(kind string) string {
-	if name, ok := connectionDisplayNames[kind]; ok {
-		return name
-	}
-	return kind
-}
+func connectionName(kind string) string { return firstNonEmptyText(connectionDisplayNames[kind], kind) }
 
 func isBetaSupportedAgentKind(kind string) bool {
-	switch kind {
-	case "codex", "antigravity", "pi", "traex", "trae_ide":
-		return true
-	}
-	return false
+	return slices.Contains([]string{"codex", "antigravity", "pi", "traex", "trae_ide"}, kind)
+}
+
+var reviewConnectionStatuses = []string{"requires_review", "activation_unknown", "preparation_unknown", "staging_unknown", "agent_creation_unconfirmed"}
+var activeConnectionStatuses = append([]string{"configured_pending_new_session", "prepared"}, reviewConnectionStatuses...)
+
+func connectionNeedsReview(row AgentConnection) bool {
+	return slices.Contains(reviewConnectionStatuses, row.Status)
 }
 
 func isAgentVisibleInBeta(row AgentConnection, pending *generationUIOperation) bool {
-	if isBetaSupportedAgentKind(row.Kind) || pending != nil {
-		return true
-	}
-	switch row.Status {
-	case "configured_pending_new_session", "prepared", "requires_review",
-		"activation_unknown", "preparation_unknown", "staging_unknown", "agent_creation_unconfirmed":
-		return true
-	}
-	return false
+	return isBetaSupportedAgentKind(row.Kind) || pending != nil || slices.Contains(activeConnectionStatuses, row.Status)
 }
 
 func connectionUnavailable(row AgentConnection) bool {
-	if needsHookRepair(row) || needsHookTrust(row) {
+	if needsHookRepair(row) || needsHookTrust(row) || slices.Contains(activeConnectionStatuses, row.Status) {
 		return false
 	}
-	switch row.Status {
-	case "configured_pending_new_session", "prepared", "requires_review",
-		"activation_unknown", "preparation_unknown", "staging_unknown", "agent_creation_unconfirmed":
-		return false
-	case "integration_pending", "component_unavailable":
-		return true
-	}
-	return !row.Detected
+	return row.Status == "integration_pending" || row.Status == "component_unavailable" || !row.Detected
 }
 
 var captureStatusLabels = map[string]string{
-	"needs_hook_trust":     "待信任 Hooks",
-	"needs_permission":     "需要允许自动采集",
-	"deferred":             "自动采集未开启",
-	"waiting_session":      "等待新会话验证",
-	"waiting_message":      "等待消息采集",
-	"healthy":              "自动采集正常",
-	"check_failed":         "采集状态读取失败",
-	"project_disabled":     "项目未开启自动采集",
-	"project_write_denied": "Agent 无项目写入权限",
-	"project_pending":      "项目设置待确认",
+	"needs_hook_trust": "待信任 Hooks", "needs_permission": "需要允许自动采集", "deferred": "自动采集未开启",
+	"waiting_session": "等待新会话验证", "waiting_message": "等待消息采集", "healthy": "自动采集正常",
+	"check_failed": "采集状态读取失败", "project_disabled": "项目未开启自动采集",
+	"project_write_denied": "Agent 无项目写入权限", "project_pending": "项目设置待确认",
+}
+
+var connectionStatusLabels = map[string]string{
+	"registered": "已登记", "verification_environment": "需要更换配置目录", "environment_ambiguous": "请选择配置目录",
+	"environment_missing": "配置目录不可用", "environment_unavailable": "配置目录不可用",
+	"environment_receipt_unconfirmed": "配置目录待核对", "staging_not_complete": "上次准备未完成", "prepared": "等待确认",
 }
 
 func connectionStatus(row AgentConnection) string {
-	if needsHookTrust(row) {
+	switch {
+	case needsHookTrust(row):
 		return "待信任 Hooks"
-	}
-	if needsHookRepair(row) {
+	case needsHookRepair(row):
 		return "Hooks 需修复"
-	}
-	if row.Capture != nil && row.Capture.State == "awaiting_generation_activation" {
+	case row.Capture != nil && row.Capture.State == "awaiting_generation_activation":
 		return "等待启用提炼后验证保存"
-	}
-	if captureConnection(row) {
+	case captureConnection(row):
 		if row.Capture == nil {
 			return "等待采集验证"
 		}
-		if label, ok := captureStatusLabels[row.Capture.State]; ok {
-			return label
-		}
-		return "正在检查自动采集…"
+		return firstNonEmptyText(captureStatusLabels[row.Capture.State], "正在检查自动采集…")
+	}
+	if label, ok := connectionStatusLabels[row.Status]; ok {
+		return label
 	}
 	switch row.Status {
-	case "registered":
-		return "已登记"
-	case "verification_environment":
-		return "需要更换配置目录"
-	case "environment_ambiguous":
-		return "请选择配置目录"
-	case "environment_missing", "environment_unavailable":
-		return "配置目录不可用"
-	case "environment_receipt_unconfirmed":
-		return "配置目录待核对"
 	case "component_unavailable":
-		if !row.Detected {
-			return "未安装"
-		}
-		return "暂时无法连接"
+		return ternary(row.Detected, "暂时无法连接", "未安装")
 	case "integration_pending":
-		if row.Detected {
-			return "暂不支持连接"
-		}
-		return "未安装 · 暂不支持连接"
-	case "staging_not_complete":
-		return "上次准备未完成"
-	case "prepared":
-		return "等待确认"
+		return ternary(row.Detected, "暂不支持连接", "未安装 · 暂不支持连接")
 	case "configured_pending_new_session":
 		if row.NewSessions > 0 {
 			return "已连接"
 		}
-		if row.ReceiptOverdue {
-			return "尚未确认连接"
-		}
-		return "等待新会话"
-	case "requires_review", "activation_unknown", "preparation_unknown", "staging_unknown", "agent_creation_unconfirmed":
-		if row.Status == "requires_review" && row.ErrorCode == "host_executable_changed" {
-			return "应用已更新，待核对"
-		}
-		return "连接结果待确认"
+		return ternary(row.ReceiptOverdue, "尚未确认连接", "等待新会话")
 	}
-	if !row.Detected {
-		return "未安装"
+	if connectionNeedsReview(row) {
+		return ternary(row.Status == "requires_review" && row.ErrorCode == "host_executable_changed", "应用已更新，待核对", "连接结果待确认")
 	}
-	return "未连接"
-}
-
-func connectionNeedsReview(row AgentConnection) bool {
-	switch row.Status {
-	case "requires_review", "activation_unknown", "preparation_unknown", "staging_unknown", "agent_creation_unconfirmed":
-		return true
-	}
-	return false
+	return ternary(row.Detected, "未连接", "未安装")
 }
 
 func isTraeIDEHookRepairErrorCode(code string) bool {
@@ -296,30 +222,24 @@ func needsHookRepair(row AgentConnection) bool {
 }
 
 func needsHookTrust(row AgentConnection) bool {
-	if row.Capture != nil && row.Capture.Reason == "hook_binding_mismatch" {
-		return false
-	}
-	return row.NeedsHookTrust || (row.Capture != nil && row.Capture.State == "needs_hook_trust")
+	return (row.Capture == nil || row.Capture.Reason != "hook_binding_mismatch") &&
+		(row.NeedsHookTrust || (row.Capture != nil && row.Capture.State == "needs_hook_trust"))
 }
 
 func hookTrustSummary(row AgentConnection) string {
-	name := connectionName(row.Kind)
-	if name == "" {
-		name = "宿主 CLI"
-	}
+	name := firstNonEmptyText(connectionName(row.Kind), "宿主 CLI")
 	total := row.UntrustedHookCount + row.ModifiedHookCount + row.DisabledHookCount
 	if total <= 0 {
 		return name + " 中有 Memlane Hook 待信任，当前不会触发采集"
 	}
 	var parts []string
-	if row.UntrustedHookCount > 0 {
-		parts = append(parts, fmt.Sprintf("%d 条新增", row.UntrustedHookCount))
-	}
-	if row.ModifiedHookCount > 0 {
-		parts = append(parts, fmt.Sprintf("%d 条已变更", row.ModifiedHookCount))
-	}
-	if row.DisabledHookCount > 0 {
-		parts = append(parts, fmt.Sprintf("%d 条已禁用", row.DisabledHookCount))
+	for _, item := range []struct {
+		n     int
+		label string
+	}{{row.UntrustedHookCount, "新增"}, {row.ModifiedHookCount, "已变更"}, {row.DisabledHookCount, "已禁用"}} {
+		if item.n > 0 {
+			parts = append(parts, fmt.Sprintf("%d 条%s", item.n, item.label))
+		}
 	}
 	return fmt.Sprintf("%s 中有 %d 条 Memlane Hook 待信任（%s），当前不会触发采集", name, total, strings.Join(parts, "、"))
 }
@@ -335,19 +255,18 @@ func needsTraeIDEHooksRepair(row AgentConnection) bool {
 }
 
 func hookRepairNotice(row AgentConnection) string {
-	if row.RepairSummary != "" {
+	switch {
+	case row.RepairSummary != "":
 		return row.RepairSummary
-	}
-	if row.Capture != nil && row.Capture.Reason == "hook_binding_mismatch" {
+	case row.Capture != nil && row.Capture.Reason == "hook_binding_mismatch":
 		return "当前记忆库的 Hook 动态绑定与宿主配置不一致（或绑定文件缺失），请运行修复/同步命令更新绑定；更新后切换记忆库不会再触发宿主重新信任。"
-	}
-	if row.Kind == "traex" {
+	case row.Kind == "traex":
 		return "检测到旧版 TRAE CLI Hooks 配置，请复制下方排障指令交给 Agent，或运行 connect --agent traex 将 Hook 迁移到 ~/.trae/cli/hooks.json。"
-	}
-	if !needsTraeIDEHooksRepair(row) {
+	case !needsTraeIDEHooksRepair(row):
 		return "检测到旧版 Hook 配置（命令内嵌网关与密钥路径），建议执行一次迁移升级；升级后切换记忆库或重新构建将不再触发宿主重新信任。"
+	default:
+		return ""
 	}
-	return ""
 }
 
 func connectionReviewNotice(name string, row AgentConnection) string {
@@ -367,10 +286,7 @@ func connectionReviewNotice(name string, row AgentConnection) string {
 	case "antigravity_installation_requires_review", "traex_installation_requires_review", "claude_installation_requires_review", "cursor_loader_changed_requires_review":
 		return name + " 的插件安装状态与记录不一致，请点击右侧「核对连接」检查。"
 	case "":
-		if row.Status != "requires_review" {
-			return "上一次连接操作结果尚未确认，请点击右侧「核对连接」。"
-		}
-		return ""
+		return ternary(row.Status != "requires_review", "上一次连接操作结果尚未确认，请点击右侧「核对连接」。", "")
 	default:
 		return "连接状态需要核对（" + row.ErrorCode + "），请点击右侧「核对连接」。"
 	}
@@ -398,49 +314,37 @@ func shouldExpandChecklist(row AgentConnection) bool {
 	if (needsHookRepair(row) && !needsTraeIDEHooksRepair(row)) || captureVerifiedHealthy(row) {
 		return false
 	}
-	if row.Capture != nil {
-		switch row.Capture.State {
-		case "waiting_session", "waiting_message", "awaiting_generation_activation", "needs_permission",
-			"needs_hook_trust", "check_failed", "project_disabled", "project_write_denied", "project_pending", "needs_hook_repair":
-			return true
-		}
-	}
-	if needsTraeIDEHooksRepair(row) {
+	if row.Capture != nil && slices.Contains([]string{
+		"waiting_session", "waiting_message", "awaiting_generation_activation", "needs_permission",
+		"needs_hook_trust", "check_failed", "project_disabled", "project_write_denied", "project_pending", "needs_hook_repair",
+	}, row.Capture.State) {
 		return true
 	}
-	switch row.Status {
-	case "configured_pending_new_session":
-		return captureConnection(row) || row.NewSessions == 0
-	case "environment_receipt_unconfirmed", "requires_review", "activation_unknown",
-		"preparation_unknown", "staging_unknown", "agent_creation_unconfirmed", "check_failed":
+	if needsTraeIDEHooksRepair(row) || connectionNeedsReview(row) || row.Status == "environment_receipt_unconfirmed" || row.Status == "check_failed" {
 		return true
 	}
-	return false
+	return row.Status == "configured_pending_new_session" && (captureConnection(row) || row.NewSessions == 0)
 }
 
 var hookErrorReasonLabels = map[string]string{
-	"dataset_write_denied": "当前 Agent 没有该项目的读写权限",
-	"capture_paused":       "当前 Agent 在该项目中的自动采集已暂停",
-	"project_protected":    "受保护项目禁止 Agent 采集",
-	"dataset_read_denied":  "当前 Agent 没有该项目的读取权限",
+	"dataset_write_denied": "当前 Agent 没有该项目的读写权限", "capture_paused": "当前 Agent 在该项目中的自动采集已暂停",
+	"project_protected": "受保护项目禁止 Agent 采集", "dataset_read_denied": "当前 Agent 没有该项目的读取权限",
 }
 
 var hookErrorCodedLabels = map[string]string{
-	"installation_not_activated":          "插件尚未完成激活",
-	"native_transcript_identity_required": "会话文件路径未通过校验",
-	"existing_conversation_not_captured":  "当前仍是安装前的旧会话（仅记录新会话）",
-	"host_workspace_required":             "未收到当前项目工作目录",
-	"project_policy_unconfirmed":          "无法确认项目权限或控制服务未响应",
+	"installation_not_activated": "插件尚未完成激活", "native_transcript_identity_required": "会话文件路径未通过校验",
+	"existing_conversation_not_captured": "当前仍是安装前的旧会话（仅记录新会话）",
+	"host_workspace_required": "未收到当前项目工作目录", "project_policy_unconfirmed": "无法确认项目权限或控制服务未响应",
 }
 
 func hookErrorSummary(e *AgentHookError) string {
 	if e == nil {
 		return ""
 	}
-	if e.Reason == "apply_patch_key_rule" || e.ErrorType == "apply_patch_key_rule" {
+	switch {
+	case e.Reason == "apply_patch_key_rule" || e.ErrorType == "apply_patch_key_rule":
 		return "补丁路径命中 `*.key` 规则，记录保留在本机（规则命中本身不足以确认补丁包含密钥）"
-	}
-	if e.Reason == "capture_rule_filtered" || e.ErrorType == "capture_rule_filtered" {
+	case e.Reason == "capture_rule_filtered" || e.ErrorType == "capture_rule_filtered":
 		return "记录因采集规则保留在本机，可在项目的采集状态中查看原因"
 	}
 	if label, ok := hookErrorReasonLabels[e.Reason]; ok {
@@ -449,10 +353,7 @@ func hookErrorSummary(e *AgentHookError) string {
 	if label, ok := hookErrorCodedLabels[e.Reason]; ok {
 		return label + "（" + e.Reason + "）"
 	}
-	if e.Reason != "" {
-		return e.Reason
-	}
-	return e.ErrorType
+	return firstNonEmptyText(e.Reason, e.ErrorType)
 }
 
 func captureSavedTip(row AgentConnection) string {
@@ -493,7 +394,10 @@ func connectionActionAllowed(row AgentConnection, action string) bool {
 
 // --- Refresh & Environment Selection ---
 
-func (a *Controller) RefreshIntegrations() {
+func (a *Controller) RefreshIntegrations() { a.refreshIntegrations(true) }
+func (a *Controller) RefreshConnections()  { a.refreshIntegrations(false) }
+
+func (a *Controller) refreshIntegrations(includeGeneration bool) {
 	client, ok := a.accessClient()
 	s := &a.integrations
 	if !ok || s.Loading || s.Busy || !a.canDispatch() {
@@ -504,18 +408,14 @@ func (a *Controller) RefreshIntegrations() {
 	s.Request++
 	s.NextReceiptCheck = time.Now().Add(10 * time.Second)
 	request, config := s.Request, a.config
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-		defer cancel()
+	a.goTimeout(25*time.Second, func(ctx context.Context) func() {
 		pending, err := loadGenerationOperationsFromDir(opsDir)
 		if err != nil {
-			a.dispatch(func() {
+			return func() {
 				if request == s.Request {
-					s.Loading = false
-					s.Error = "无法读取待核对操作，已停止发送新配置请求"
+					s.Loading, s.Error = false, "无法读取待核对操作，已停止发送新配置请求"
 				}
-			})
-			return
+			}
 		}
 		var connections ConnectionsDirectory
 		var generation GenerationDirectory
@@ -528,17 +428,19 @@ func (a *Controller) RefreshIntegrations() {
 				connErr = client.request(ctx, "GET", "/v1/connections?force=1", nil, &connections)
 			}()
 		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			genErr = client.request(ctx, "GET", "/v1/generation", nil, &generation)
-		}()
+		if includeGeneration {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				genErr = client.request(ctx, "GET", "/v1/generation", nil, &generation)
+			}()
+		}
 		wg.Wait()
 		connectionsLoaded := !config.GenerationSetupOnly && connErr == nil
 		if connectionsLoaded {
 			loadAgentVersionsFn(ctx, config, connections.Connections)
 		}
-		a.dispatch(func() {
+		return func() {
 			if request != s.Request {
 				return
 			}
@@ -547,23 +449,22 @@ func (a *Controller) RefreshIntegrations() {
 				a.config.GenerationSetupOnly != config.GenerationSetupOnly {
 				return
 			}
-			s.PendingOperations = pending
-			s.ConnectionsError = ControlUserError(connErr)
-			s.GenerationError = ControlUserError(genErr)
-			s.Error = s.GenerationError
-			if s.Error == "" {
-				s.Error = s.ConnectionsError
-			}
-			if genErr == nil {
-				s.Generation = generation
-				s.GenerationLoaded, s.Loaded = true, true
-				for _, op := range append([]generationUIOperation(nil), s.PendingOperations...) {
-					if op.Kind == "validations" {
-						if v, ok := generation.Validations[op.Operation]; ok && generationValidationCanFinish(v) {
-							a.finishGenerationOperation(op.Operation)
+			s.PendingOperations, s.ConnectionsError = pending, ControlUserError(connErr)
+			if includeGeneration {
+				s.GenerationError = ControlUserError(genErr)
+				s.Error = firstNonEmptyText(s.GenerationError, s.ConnectionsError)
+				if genErr == nil {
+					s.Generation, s.GenerationLoaded, s.Loaded = generation, true, true
+					for _, op := range append([]generationUIOperation(nil), s.PendingOperations...) {
+						if op.Kind == "validations" {
+							if v, ok := generation.Validations[op.Operation]; ok && generationValidationCanFinish(v) {
+								a.finishGenerationOperation(op.Operation)
+							}
 						}
 					}
 				}
+			} else {
+				s.Error = s.ConnectionsError
 			}
 			if connErr != nil {
 				a.captureReadFailed()
@@ -573,7 +474,7 @@ func (a *Controller) RefreshIntegrations() {
 				s.ConnectionsLoaded, s.Loaded = true, true
 				s.syncHostVersions(connections.Connections)
 			}
-			if genErr == nil || connectionsLoaded {
+			if (includeGeneration && genErr == nil) || connectionsLoaded {
 				if s.Selected == nil {
 					s.Selected = map[string]bool{}
 				}
@@ -584,95 +485,32 @@ func (a *Controller) RefreshIntegrations() {
 			if connectionsLoaded {
 				a.preloadPinnedConnectionPreviews()
 			}
-		})
-	}()
-}
-
-func (a *Controller) RefreshConnections() {
-	client, ok := a.accessClient()
-	s := &a.integrations
-	if !ok || s.Loading || s.Busy || !a.canDispatch() {
-		return
-	}
-	pending, err := a.loadGenerationOperations()
-	if err != nil {
-		s.Error = "无法读取待核对操作，已停止发送新配置请求"
-		return
-	}
-	s.PendingOperations = pending
-	s.Loading = true
-	s.Request++
-	s.NextReceiptCheck = time.Now().Add(10 * time.Second)
-	request, config := s.Request, a.config
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-		defer cancel()
-		var connections ConnectionsDirectory
-		var err error
-		if !config.GenerationSetupOnly {
-			err = client.request(ctx, "GET", "/v1/connections?force=1", nil, &connections)
 		}
-		if err == nil {
-			loadAgentVersionsFn(ctx, config, connections.Connections)
-		}
-		a.dispatch(func() {
-			if request != s.Request {
-				return
-			}
-			s.Loading = false
-			if err != nil {
-				s.ConnectionsError = ControlUserError(err)
-				s.Error = s.ConnectionsError
-				a.captureReadFailed()
-				return
-			}
-			s.ConnectionsError, s.Error = "", ""
-			s.Loaded, s.ConnectionsLoaded = true, true
-			a.acceptConnectionsDirectory(connections)
-			s.syncHostVersions(connections.Connections)
-			if s.Selected == nil {
-				s.Selected = map[string]bool{}
-			}
-			if s.ItemMessages == nil {
-				s.ItemMessages = map[string]string{}
-			}
-			a.preloadPinnedConnectionPreviews()
-		})
-	}()
+	})
 }
 
 func (s *IntegrationState) hasPendingAgentReceipts() bool {
 	if !s.Loaded || s.Loading || s.Busy || s.ReceiptCheckLoading {
 		return false
 	}
-	for _, row := range s.Connections.Connections {
-		if (captureConnection(row) && !captureVerifiedHealthy(row)) ||
+	return slices.ContainsFunc(s.Connections.Connections, func(row AgentConnection) bool {
+		return (captureConnection(row) && !captureVerifiedHealthy(row)) ||
 			(row.Status == "configured_pending_new_session" && row.NewSessions == 0) ||
-			row.Status == "environment_receipt_unconfirmed" {
-			return true
-		}
-	}
-	return false
+			row.Status == "environment_receipt_unconfirmed"
+	})
 }
 
 func (a *Controller) refreshAgentReceiptsIfDue(now time.Time) {
 	s := &a.integrations
-	if a.windowIsHidden() || a.windowIsInactive() || !s.hasPendingAgentReceipts() || now.Before(s.NextReceiptCheck) || !a.canDispatch() {
-		return
-	}
 	client, ok := a.accessClient()
-	if !ok {
+	if !ok || a.windowIsHidden() || a.windowIsInactive() || !s.hasPendingAgentReceipts() || now.Before(s.NextReceiptCheck) || !a.canDispatch() {
 		return
 	}
-	s.NextReceiptCheck = now.Add(10 * time.Second)
-	s.ReceiptCheckLoading = true
+	s.NextReceiptCheck, s.ReceiptCheckLoading = now.Add(10*time.Second), true
 	request := s.Request
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		var result ConnectionsDirectory
-		err := client.request(ctx, "GET", "/v1/connections", nil, &result)
-		a.dispatch(func() {
+	a.goTimeout(15*time.Second, func(ctx context.Context) func() {
+		result, err := controlDo[ConnectionsDirectory](ctx, client, "GET", "/v1/connections", nil)
+		return func() {
 			s.ReceiptCheckLoading = false
 			if request != s.Request || s.Busy || a.config.ProjectControl == nil || *a.config.ProjectControl != client.Config {
 				return
@@ -686,8 +524,8 @@ func (a *Controller) refreshAgentReceiptsIfDue(now time.Time) {
 				s.Error = ""
 			}
 			a.acceptConnectionsDirectory(result)
-		})
-	}()
+		}
+	})
 }
 
 func (a *Controller) selectAgentEnvironment(row AgentConnection, profile string) {
@@ -699,14 +537,11 @@ func (a *Controller) selectAgentEnvironment(row AgentConnection, profile string)
 	s.Busy, s.Error = true, ""
 	s.Request++
 	request, revision := s.Request, s.Connections.Revision
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-		defer cancel()
-		var result ConnectionsDirectory
-		err := client.request(ctx, "POST", "/v1/connections/environment", map[string]any{
+	a.goTimeout(25*time.Second, func(ctx context.Context) func() {
+		result, err := controlDo[ConnectionsDirectory](ctx, client, "POST", "/v1/connections/environment", map[string]any{
 			"expected_revision": revision, "kind": row.Kind, "profile": profile,
-		}, &result)
-		a.dispatch(func() {
+		})
+		return func() {
 			if s.Request != request {
 				return
 			}
@@ -722,8 +557,8 @@ func (a *Controller) selectAgentEnvironment(row AgentConnection, profile string)
 				a.environment.pinnedPreviewRequested = nil
 				a.preloadPinnedConnectionPreviews()
 			}
-		})
-	}()
+		}
+	})
 }
 
 // --- Agent Version Detection ---
@@ -769,14 +604,11 @@ func resolveAgentExecutable(kind string, names ...string) string {
 		}
 	}
 	if kind == "antigravity" {
-		const bundleExecutable = "Applications/Gemini.app/Contents/Helpers/agy"
-		if home != "" {
-			if candidate := filepath.Join(home, bundleExecutable); isExec(candidate) {
-				return candidate
+		const bundle = "Applications/Gemini.app/Contents/Helpers/agy"
+		for _, p := range []string{filepath.Join(home, bundle), "/" + bundle} {
+			if home != "" && isExec(p) || p[0] == '/' && isExec(p) {
+				return p
 			}
-		}
-		if candidate := "/" + bundleExecutable; isExec(candidate) {
-			return candidate
 		}
 	}
 	return ""
@@ -788,41 +620,41 @@ func loadAgentVersions(ctx context.Context, config Config, rows []AgentConnectio
 		if !rows[n].Detected || strings.TrimSpace(rows[n].HostVersion) != "" {
 			continue
 		}
-		executable := config.AgentHosts[rows[n].Kind].Executable
+		exe := config.AgentHosts[rows[n].Kind].Executable
 		if rows[n].Kind == "trae_ide" {
 			workers.Add(1)
-			go func(n int, executable string) {
+			go func(n int, exe string) {
 				defer workers.Done()
 				if ctx.Err() == nil {
-					if v := readTraeBundleVersion(executable); v != "" {
+					if v := readTraeBundleVersion(exe); v != "" {
 						rows[n].HostVersion = v
 					}
 				}
-			}(n, executable)
+			}(n, exe)
 			continue
 		}
-		if executable == "" && rows[n].Kind == "codex" {
-			executable = config.CodexExecutable
+		if exe == "" && rows[n].Kind == "codex" {
+			exe = config.CodexExecutable
 		}
-		if executable == "" {
-			executable = resolveAgentExecutable(rows[n].Kind, agentExecutableNames(rows[n].Kind)...)
+		if exe == "" {
+			exe = resolveAgentExecutable(rows[n].Kind, agentExecutableNames(rows[n].Kind)...)
 		}
-		if executable == "" {
+		if exe == "" {
 			continue
 		}
 		workers.Add(1)
-		go func(n int, executable string) {
+		go func(n int, exe string) {
 			defer workers.Done()
 			probe, cancel := context.WithTimeout(ctx, 3*time.Second)
 			defer cancel()
-			command := exec.CommandContext(probe, executable, "--version")
-			command.WaitDelay = 250 * time.Millisecond
-			if output, err := command.Output(); err == nil && len(output) <= 4096 {
+			cmd := exec.CommandContext(probe, exe, "--version")
+			cmd.WaitDelay = 250 * time.Millisecond
+			if output, err := cmd.Output(); err == nil && len(output) <= 4096 {
 				if v := agentVersionPattern.FindString(strings.TrimSpace(string(output))); v != "" {
 					rows[n].HostVersion = v
 				}
 			}
-		}(n, executable)
+		}(n, exe)
 	}
 	workers.Wait()
 }
@@ -878,9 +710,7 @@ func (a *Controller) connectAgentsReviewed(action string, identifiers []string, 
 		s.Message, s.MessageScope = "请先核对 Agent 原操作；未重新提交", "connections"
 		return
 	}
-	identifiers = eligible
-	s.Busy = true
-	s.Error, s.Message, s.MessageScope = "", "", ""
+	s.Busy, s.Error, s.Message, s.MessageScope = true, "", "", ""
 	stop := &atomic.Bool{}
 	s.BatchStop = stop
 	if s.ItemMessages == nil {
@@ -888,13 +718,12 @@ func (a *Controller) connectAgentsReviewed(action string, identifiers []string, 
 	}
 	opsDir := a.generationOperationsDir()
 	go func() {
-		for _, id := range identifiers {
+		for _, id := range eligible {
 			if stop.Load() {
 				break
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
-			var current ConnectionsDirectory
-			err := client.request(ctx, "GET", "/v1/connections", nil, &current)
+			current, err := controlDo[ConnectionsDirectory](ctx, client, "GET", "/v1/connections", nil)
 			var target *AgentConnection
 			if idx := slices.IndexFunc(current.Connections, func(r AgentConnection) bool { return r.ID == id }); idx >= 0 {
 				v := current.Connections[idx]
@@ -903,20 +732,19 @@ func (a *Controller) connectAgentsReviewed(action string, identifiers []string, 
 			if err == nil && target == nil {
 				err = fmt.Errorf("Agent 接入配置已变化，请重新读取")
 			}
+			isCapture := action == "allow_capture" || action == "defer_capture"
 			if err == nil && !connectionActionAllowed(*target, action) {
-				if action == "allow_capture" || action == "defer_capture" {
+				if isCapture {
 					err = fmt.Errorf("自动采集状态已变化，请重新检测")
 				} else {
 					cancel()
 					continue
 				}
 			}
-			if err == nil && (action == "allow_capture" || action == "defer_capture") &&
-				(target.Capture == nil || target.Capture.ReviewSHA != reviewedSHA) {
+			if err == nil && isCapture && (target.Capture == nil || target.Capture.ReviewSHA != reviewedSHA) {
 				err = fmt.Errorf("接入配置已变化，请重新检测后再操作")
 			}
-			o := generationUIOperation{}
-			rejected := false
+			o, rejected := generationUIOperation{}, false
 			if err == nil {
 				o = generationUIOperation{Operation: integrationOperation(), Kind: "connection_" + action, Profile: id}
 				payload := map[string]any{"expected_revision": current.Revision, "operation_id": o.Operation}
@@ -932,7 +760,7 @@ func (a *Controller) connectAgentsReviewed(action string, identifiers []string, 
 					}
 					payload["proposed_sha256"] = target.Preview.ProposedSHA
 				}
-				if action == "allow_capture" || action == "defer_capture" {
+				if isCapture {
 					payload["proposed_sha256"] = reviewedSHA
 				}
 				if action != "review" {
@@ -956,8 +784,7 @@ func (a *Controller) connectAgentsReviewed(action string, identifiers []string, 
 					}
 				}
 			}
-			var directory ConnectionsDirectory
-			readErr := client.request(ctx, "GET", "/v1/connections", nil, &directory)
+			directory, readErr := controlDo[ConnectionsDirectory](ctx, client, "GET", "/v1/connections", nil)
 			cancel()
 			a.dispatch(func() {
 				if readErr == nil {
@@ -976,7 +803,7 @@ func (a *Controller) connectAgentsReviewed(action string, identifiers []string, 
 					if action == "activate" {
 						delete(s.Selected, id)
 					}
-					if action == "allow_capture" || action == "defer_capture" {
+					if isCapture {
 						delete(s.CaptureReview, id)
 					}
 				}
@@ -999,9 +826,6 @@ func (a *Controller) preloadPinnedConnectionPreviews() {
 	if _, ok := a.accessClient(); !ok {
 		return
 	}
-	if wizard.pinnedPreviewRequested == nil {
-		wizard.pinnedPreviewRequested = make(map[string]pinnedPreviewVersion)
-	}
 	var ids []string
 	for _, row := range s.Connections.Connections {
 		if row.ID == "" || !slices.Contains(s.PinnedAgentKinds, row.Kind) {
@@ -1009,7 +833,7 @@ func (a *Controller) preloadPinnedConnectionPreviews() {
 		}
 		version := pinnedPreviewVersion{status: row.Status, revision: s.Connections.Revision}
 		if previous, ok := wizard.pinnedPreviewRequested[row.ID]; !ok || previous != version {
-			wizard.pinnedPreviewRequested[row.ID] = version
+			setMap(&wizard.pinnedPreviewRequested, row.ID, version)
 			ids = append(ids, row.ID)
 		}
 	}
@@ -1022,19 +846,16 @@ func (a *Controller) preloadConnectionPreviews(ids []string) {
 	if !ok || s.Busy || s.Loading || !a.canDispatch() || len(ids) == 0 {
 		return
 	}
-	ids = append([]string(nil), ids...)
+	ids = slices.Clone(ids)
 	s.Busy, s.Error, s.Message = true, "", ""
 	for _, id := range ids {
 		delete(s.ConnectionPreviews, id)
 	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
+	a.goTimeout(20*time.Second, func(ctx context.Context) func() {
 		previews := make(map[string]controlplane.ConnectionPreview, len(ids))
 		var firstErr error
 		for _, id := range ids {
-			var preview controlplane.ConnectionPreview
-			err := client.request(ctx, http.MethodGet, connectionActionPath(id, "preview"), nil, &preview)
+			preview, err := controlDo[controlplane.ConnectionPreview](ctx, client, http.MethodGet, connectionActionPath(id, "preview"), nil)
 			if err == nil && preview.InstanceID != id {
 				err = fmt.Errorf("接入预览未确认，请重新预览")
 			}
@@ -1046,14 +867,14 @@ func (a *Controller) preloadConnectionPreviews(ids []string) {
 			}
 			previews[id] = preview
 		}
-		a.dispatch(func() {
+		return func() {
 			s.Busy = false
 			for id, preview := range previews {
 				setMap(&s.ConnectionPreviews, id, preview)
 			}
 			s.Error = ControlUserError(firstErr)
-		})
-	}()
+		}
+	})
 }
 
 func previewEligibleForConfirm(preview controlplane.ConnectionPreview) bool {
@@ -1125,7 +946,7 @@ func applyReviewedConnection(ctx context.Context, client ProjectControlClient, r
 		err := client.request(ctx, http.MethodPost, connectionActionPath(id, action), payload, &result)
 		complete := err == nil && result.Connection.ID == id
 		if complete || client.confirmedConnectionRejection(ctx, o, err) {
-			if finishErr := controlplane.FinishUIOperation(root, o.Operation); finishErr != nil {
+			if controlplane.FinishUIOperation(root, o.Operation) != nil {
 				return result, fmt.Errorf("原回执已确认，但操作记录尚未清理，请重新核对")
 			}
 		} else if err == nil {
@@ -1144,8 +965,7 @@ func applyReviewedConnection(ctx context.Context, client ProjectControlClient, r
 		}
 	} else {
 		var prepared actionResult
-		prepared, err = run("prepare", preview.Revision, "")
-		if err == nil {
+		if prepared, err = run("prepare", preview.Revision, ""); err == nil {
 			switch {
 			case previewSHA == "" || preview.Kind == "opencode":
 				nextPreviewID = id
@@ -1178,8 +998,7 @@ func (a *Controller) updateConnectionMutation(client ProjectControlClient, root,
 			a.acceptConnectionsDirectory(directory)
 		}
 		if journalErr == nil {
-			s.PendingOperations = pending
-			s.Error = firstNonEmptyText(ControlUserError(mutationErr), ControlUserError(readErr))
+			s.PendingOperations, s.Error = pending, firstNonEmptyText(ControlUserError(mutationErr), ControlUserError(readErr))
 		} else {
 			s.Error = "无法读取待核对操作，请重新检测连接"
 		}
@@ -1208,17 +1027,16 @@ func (a *Controller) previewTraeHooksRepair(id string) {
 	s.clearTraeRepairPreview(id)
 	s.Busy, s.Error, s.Message = true, "", ""
 	revision := s.Connections.Revision
-	go func() {
-		var raw json.RawMessage
+	a.goTimeout(20*time.Second, func(ctx context.Context) func() {
+		raw, err := controlDo[json.RawMessage](ctx, client, http.MethodPost, connectionActionPath(id, "repair-trae-hooks"), map[string]bool{"dry_run": true})
 		var preview controlplane.TraeHooksRepairResult
 		var fields struct {
 			Revision *int64 `json:"revision"`
 		}
-		err := client.requestWithTimeout(20*time.Second, http.MethodPost, connectionActionPath(id, "repair-trae-hooks"), map[string]bool{"dry_run": true}, &raw)
 		if err == nil && (json.Unmarshal(raw, &preview) != nil || json.Unmarshal(raw, &fields) != nil) {
 			err = fmt.Errorf("TRAE Hooks 修复预览未确认，请重新检查")
 		}
-		a.dispatch(func() {
+		return func() {
 			s.Busy = false
 			if err != nil {
 				s.Error = ControlUserError(err)
@@ -1230,8 +1048,8 @@ func (a *Controller) previewTraeHooksRepair(id string) {
 			}
 			setMap(&s.TraeRepairPreview, id, preview)
 			setMap(&s.TraeRepairHasRevision, id, hasRevision)
-		})
-	}()
+		}
+	})
 }
 
 func (a *Controller) applyTraeHooksRepair(id string) {
@@ -1255,13 +1073,12 @@ func (a *Controller) applyTraeHooksRepair(id string) {
 		_, err := recordGenerationOperationAt(root, o)
 		message := ""
 		if err == nil {
-			var result controlplane.TraeHooksRepairResult
 			payload := map[string]any{"expected_revision": preview.Revision, "operation_id": o.Operation, "reviewed_sha": preview.ReviewedSHA}
-			err = client.request(ctx, http.MethodPost, connectionActionPath(id, "repair-trae-hooks"), payload, &result)
-			repaired := err == nil && result.Repaired && result.OperationID == o.Operation &&
-				(result.Connection == nil || result.Connection.ID == id)
+			result, reqErr := controlDo[controlplane.TraeHooksRepairResult](ctx, client, http.MethodPost, connectionActionPath(id, "repair-trae-hooks"), payload)
+			err = reqErr
+			repaired := err == nil && result.Repaired && result.OperationID == o.Operation && (result.Connection == nil || result.Connection.ID == id)
 			if repaired || client.confirmedConnectionRejection(ctx, o, err) {
-				if finishErr := controlplane.FinishUIOperation(root, o.Operation); finishErr != nil {
+				if controlplane.FinishUIOperation(root, o.Operation) != nil {
 					err = fmt.Errorf("修复回执已确认，但操作记录尚未清理，请重新核对")
 				}
 			} else if err == nil {
@@ -1277,23 +1094,17 @@ func (a *Controller) applyTraeHooksRepair(id string) {
 
 func normalizeConnectionAction(action string) string {
 	action = strings.TrimSpace(action)
-	if action == "repair_trae_hooks" {
-		return "repair-trae-hooks"
-	}
-	return action
+	return ternary(action == "repair_trae_hooks", "repair-trae-hooks", action)
 }
 
 func connectionReceiptMatches(o generationUIOperation, receipt controlplane.ConnectionOperationReceipt) bool {
-	wantAction := normalizeConnectionAction(controlplane.UIOperation(o).ConnectionAction())
-	action := normalizeConnectionAction(receipt.Action)
+	wantAction, action := normalizeConnectionAction(controlplane.UIOperation(o).ConnectionAction()), normalizeConnectionAction(receipt.Action)
 	if receipt.Recorded {
-		return receipt.OperationID != "" && receipt.OperationID == o.Operation &&
-			receipt.InstanceID != "" && receipt.InstanceID == o.Profile &&
-			(wantAction == "" || action == wantAction)
+		return receipt.OperationID == o.Operation && receipt.OperationID != "" &&
+			receipt.InstanceID == o.Profile && receipt.InstanceID != "" && (wantAction == "" || action == wantAction)
 	}
 	return (receipt.OperationID == "" || receipt.OperationID == o.Operation) &&
-		(receipt.InstanceID == "" || receipt.InstanceID == o.Profile) &&
-		(receipt.Action == "" || action == wantAction)
+		(receipt.InstanceID == "" || receipt.InstanceID == o.Profile) && (receipt.Action == "" || action == wantAction)
 }
 
 type reconcilePreviewTransport struct {
@@ -1335,9 +1146,8 @@ func (c ProjectControlClient) confirmedConnectionRejection(ctx context.Context, 
 	if !errors.As(err, &response) || response.Status != http.StatusConflict || response.Phase != "pre_mutation" {
 		return false
 	}
-	var receipt controlplane.ConnectionOperationReceipt
-	return c.request(ctx, http.MethodGet, connectionOperationPath(o.Operation), nil, &receipt) == nil &&
-		connectionReceiptMatches(o, receipt) && receipt.Recorded && receipt.Status == "complete" && receipt.Outcome == "rejected"
+	receipt, reqErr := controlDo[controlplane.ConnectionOperationReceipt](ctx, c, http.MethodGet, connectionOperationPath(o.Operation), nil)
+	return reqErr == nil && connectionReceiptMatches(o, receipt) && receipt.Recorded && receipt.Status == "complete" && receipt.Outcome == "rejected"
 }
 
 func canSafelyUnlockPreview(p controlplane.ConnectionOperationReceipt) bool {
@@ -1352,14 +1162,11 @@ func (a *Controller) reviewConnectionOperation(o generationUIOperation) {
 	}
 	s.Busy, s.Error, s.Message = true, "", ""
 	s.clearPendingReconcile(o.Operation)
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
+	a.goTimeout(20*time.Second, func(ctx context.Context) func() {
 		cp := client.controlPlaneClient()
 		receipt, err := cp.ConnectionOperation(ctx, o.Operation)
 		var preview controlplane.ConnectionOperationReceipt
-		complete := err == nil && receipt.Recorded && receipt.Status == "complete" &&
-			connectionReceiptMatches(o, receipt) &&
+		complete := err == nil && receipt.Recorded && receipt.Status == "complete" && connectionReceiptMatches(o, receipt) &&
 			(receipt.Outcome == "rejected" || receipt.Result == nil || receipt.Result.Connection.ID == "" || receipt.Result.Connection.ID == o.Profile)
 		var previewErr error
 		var hasRevision bool
@@ -1369,8 +1176,7 @@ func (a *Controller) reviewConnectionOperation(o generationUIOperation) {
 		if !connectionReceiptMatches(o, receipt) || !connectionReceiptMatches(o, preview) || previewErr != nil || preview.Status == "" && !preview.Recorded {
 			preview, hasRevision = controlplane.ConnectionOperationReceipt{}, false
 			if receipt.Recorded && connectionReceiptMatches(o, receipt) {
-				preview = receipt
-				preview.Reconcilable = false
+				preview, preview.Reconcilable = receipt, false
 			}
 		}
 		if receipt.Recorded && connectionReceiptMatches(o, receipt) {
@@ -1382,18 +1188,15 @@ func (a *Controller) reviewConnectionOperation(o generationUIOperation) {
 				preview.Status = receipt.Status
 			}
 		}
-		a.dispatch(func() {
+		return func() {
 			s.Busy = false
 			if err != nil {
 				s.Error = "无法读取 Agent 原操作回执，请重新核对。"
 				return
 			}
 			if complete {
-				message := "Agent 原操作回执已核对。"
-				if receipt.Outcome == "rejected" {
-					message = "原接入操作已确认拒绝。" + formatControlConflictMessage(receipt.ErrorCode, receipt.Phase)
-				}
-				a.finishPendingConnection(o.Operation, message)
+				msg := ternary(receipt.Outcome == "rejected", "原接入操作已确认拒绝。"+formatControlConflictMessage(receipt.ErrorCode, receipt.Phase), "Agent 原操作回执已核对。")
+				a.finishPendingConnection(o.Operation, msg)
 				return
 			}
 			setMap(&s.PendingReconcile, o.Operation, preview)
@@ -1406,28 +1209,22 @@ func (a *Controller) reviewConnectionOperation(o generationUIOperation) {
 					s.Error = ControlUserError(previewErr)
 				}
 			}
-		})
-	}()
+		}
+	})
 }
 
 func (a *Controller) reconcilePendingConnectionOperation(o generationUIOperation) {
 	s := &a.integrations
 	client, ok := a.accessClient()
 	preview, pending := s.PendingReconcile[o.Operation], s.pendingConnection(o.Profile)
-	if !ok || s.Busy || s.Loading || !a.canDispatch() || pending == nil || *pending != o ||
-		!o.Valid() || !canSafelyUnlockPreview(preview) {
+	if !ok || s.Busy || s.Loading || !a.canDispatch() || pending == nil || *pending != o || !o.Valid() || !canSafelyUnlockPreview(preview) {
 		return
 	}
 	s.Busy, s.Error, s.Message = true, "", ""
-	revision := preview.Revision
-	if !s.PendingReconcileHasRevision[o.Operation] {
-		revision = s.Connections.Revision
-	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
+	revision := ternary(s.PendingReconcileHasRevision[o.Operation], preview.Revision, s.Connections.Revision)
+	a.goTimeout(20*time.Second, func(ctx context.Context) func() {
 		receipt, err := client.controlPlaneClient().ReconcilePendingOperationFor(ctx, o.Operation, revision, o.Profile, controlplane.UIOperation(o).ConnectionAction())
-		a.dispatch(func() {
+		return func() {
 			s.Busy = false
 			if err != nil {
 				s.clearPendingReconcile(o.Operation)
@@ -1445,8 +1242,8 @@ func (a *Controller) reconcilePendingConnectionOperation(o generationUIOperation
 				return
 			}
 			a.finishPendingConnection(o.Operation, "已安全解锁该连接操作。")
-		})
-	}()
+		}
+	})
 }
 
 func (a *Controller) reviewHostStateForPendingOperation(o generationUIOperation) {
@@ -1456,12 +1253,9 @@ func (a *Controller) reviewHostStateForPendingOperation(o generationUIOperation)
 		return
 	}
 	s.Busy, s.Error, s.Message = true, "", ""
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
+	a.goTimeout(20*time.Second, func(ctx context.Context) func() {
 		cp := client.controlPlaneClient()
-		var directory ConnectionsDirectory
-		reviewErr := client.request(ctx, http.MethodGet, "/v1/connections", nil, &directory)
+		directory, reviewErr := controlDo[ConnectionsDirectory](ctx, client, http.MethodGet, "/v1/connections", nil)
 		if reviewErr == nil {
 			_, reviewErr = cp.ReviewConnection(ctx, o.Profile, directory.Revision, integrationOperation())
 		}
@@ -1472,13 +1266,12 @@ func (a *Controller) reviewHostStateForPendingOperation(o generationUIOperation)
 			receipt, err = cp.ConnectionOperation(ctx, o.Operation)
 			receiptRead = err == nil && connectionReceiptMatches(o, receipt)
 		}
-		terminal := receiptRead && receipt.Recorded &&
-			(receipt.Status == "complete" || receipt.Reconciled || receipt.AlreadyComplete || receipt.SafeToUnlock)
+		terminal := receiptRead && receipt.Recorded && (receipt.Status == "complete" || receipt.Reconciled || receipt.AlreadyComplete || receipt.SafeToUnlock)
 		var refreshErr error
 		if !terminal {
-			refreshErr = client.request(ctx, http.MethodGet, "/v1/connections", nil, &directory)
+			directory, refreshErr = controlDo[ConnectionsDirectory](ctx, client, http.MethodGet, "/v1/connections", nil)
 		}
-		a.dispatch(func() {
+		return func() {
 			s.Busy = false
 			if terminal {
 				a.finishPendingConnection(o.Operation, "已核对连接状态并确认原操作回执。")
@@ -1499,8 +1292,8 @@ func (a *Controller) reviewHostStateForPendingOperation(o generationUIOperation)
 			} else {
 				s.Message = "已核对连接状态，原操作回执仍待确认，请重新核对。"
 			}
-		})
-	}()
+		}
+	})
 }
 
 func (a *Controller) finishPendingConnection(operation, message string) {
@@ -1550,16 +1343,12 @@ func agentTakeoverConnectionTroubleshootPrompt(kind string) string {
 }
 
 func agentTakeoverInstallCLIPrompt(hostName string) string {
-	hostName = strings.TrimSpace(hostName)
-	if hostName == "" {
-		hostName = "当前 Agent"
-	}
+	hostName = firstNonEmptyText(hostName, "当前 Agent")
 	return "我正在使用 " + hostName + "。可以帮我检查本机是否已有 Codex CLI 或 TRAE CLI 吗？Memlane 需要一个可用的 CLI，把会话整理成记忆。如果需要安装，请先提供官方安装来源和预计改动，等我确认后再执行。请勿读取或输出密钥。安装后告诉我如何在 Memlane 中重新检测并完成提炼设置。"
 }
 
 func takeoverAgentName(kind string) string {
-	switch kind {
-	case "trae_ide", "codex", "pi", "antigravity", "traex", "claude_code", "cursor", "opencode":
+	if slices.Contains([]string{"trae_ide", "codex", "pi", "antigravity", "traex", "claude_code", "cursor", "opencode"}, kind) {
 		return connectionName(kind)
 	}
 	return ""

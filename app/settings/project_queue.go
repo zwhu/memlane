@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"slices"
 	"strings"
 	"time"
 
@@ -34,14 +35,7 @@ type BacklogJob struct {
 }
 
 func (j *BacklogJob) active() bool {
-	if j == nil {
-		return false
-	}
-	switch j.Status {
-	case "queued", "reviewing", "running", "waiting", "stopping", "processing":
-		return true
-	}
-	return false
+	return j != nil && slices.Contains([]string{"queued", "reviewing", "running", "waiting", "stopping", "processing"}, j.Status)
 }
 
 type ProjectQueueState struct {
@@ -136,37 +130,32 @@ func (q *ProjectQueueState) clearInboxStatus() {
 }
 
 func resetProjectQueue(q *ProjectQueueState) {
-	if q == nil {
-		return
+	if q != nil {
+		q.Request++
+		q.Loading, q.Activity, q.Documents, q.PendingDocumentsCount = false, nil, nil, 0
+		q.StateVersion++
 	}
-	q.Request++
-	q.Loading, q.Activity, q.Documents, q.PendingDocumentsCount = false, nil, nil, 0
-	q.StateVersion++
+}
+
+func (a *Controller) queueKey(p AccessProject) string {
+	return a.cachedBaseReadingIdentity() + "/" + p.ID + "/" + p.Dataset
 }
 
 func (a *Controller) ExistingProjectQueue(p AccessProject) *ProjectQueueState {
-	if a.access.Queues == nil {
-		return nil
-	}
-	return a.access.Queues[a.cachedBaseReadingIdentity()+"/"+p.ID+"/"+p.Dataset]
+	return a.access.Queues[a.queueKey(p)]
 }
 
 func (a *Controller) ProjectQueue(p AccessProject) *ProjectQueueState {
-	if a.access.Queues == nil {
-		a.access.Queues = map[string]*ProjectQueueState{}
-	}
-	key := a.cachedBaseReadingIdentity() + "/" + p.ID + "/" + p.Dataset
+	key := a.queueKey(p)
 	if q := a.access.Queues[key]; q != nil {
 		return q
 	}
 	q := &ProjectQueueState{}
-	a.access.Queues[key] = q
+	setMap(&a.access.Queues, key, q)
 	return q
 }
 
-func (a *Controller) projectQueueStateFor(p AccessProject) *ProjectQueueState {
-	return a.ProjectQueue(p)
-}
+func (a *Controller) projectQueueStateFor(p AccessProject) *ProjectQueueState { return a.ProjectQueue(p) }
 
 const (
 	projectQueueIdleInterval   = 30 * time.Second
@@ -219,26 +208,19 @@ func (a *Controller) LoadProjectQueue(q *ProjectQueueState, p AccessProject) {
 	q.Loading = true
 	q.Request++
 	req, authEpoch := q.Request, a.authEpoch()
-	q.Next = time.Now().Add(projectQueueIdleInterval)
-	if q.InboxPending > 0 || q.InboxProcessing > 0 || q.CatalogPublishPending > 0 || q.Backlog.active() {
-		q.Next = time.Now().Add(projectQueueActiveInterval)
-	}
-	baseIdentity := a.cachedBaseReadingIdentity()
+	q.Next = time.Now().Add(ternary(q.InboxPending > 0 || q.InboxProcessing > 0 || q.CatalogPublishPending > 0 || q.Backlog.active(), projectQueueActiveInterval, projectQueueIdleInterval))
 	var control *ProjectControlConfig
 	if ctrl, ok := a.accessClient(); ok {
 		cfg := ctrl.Config
 		control = &cfg
 	}
 	in := projectQueueFetchInput{project: p, client: a.client, control: control, setupOnly: a.isSetupOnlyRuntime(), refreshInbox: q.inboxRevision > 0}
-	meta := projectQueueApplyMeta{request: req, authEpoch: authEpoch, inboxRevision: q.inboxRevision, baseIdentity: baseIdentity}
-	update := a.dispatch
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-		defer cancel()
+	meta := projectQueueApplyMeta{request: req, authEpoch: authEpoch, inboxRevision: q.inboxRevision, baseIdentity: a.cachedBaseReadingIdentity()}
+	a.goTimeout(45*time.Second, func(ctx context.Context) func() {
 		snap := a.fetchProjectQueueSnapshot(ctx, in)
 		rec := reconcileProjectQueueState(p, snap)
-		update(func() { a.applyProjectQueueResult(q, p, meta, snap, rec) })
-	}()
+		return func() { a.applyProjectQueueResult(q, p, meta, snap, rec) }
+	})
 }
 
 func (a *Controller) fetchProjectQueueSnapshot(ctx context.Context, in projectQueueFetchInput) projectQueueSnapshot {
@@ -351,7 +333,7 @@ func reconcileProjectQueueState(p AccessProject, snap projectQueueSnapshot) proj
 			}
 		}
 		for _, ev := range aggregateActivity(rows, []Project{{ID: p.ID, Name: p.Name, Dataset: p.Dataset}}) {
-			if ev.Title == "提炼记忆" || ev.Title == "处理记忆" || ev.Title == "整理知识" || ev.Title == "整理记忆" {
+			if slices.Contains([]string{"提炼记忆", "处理记忆", "整理知识", "整理记忆"}, ev.Title) {
 				rec.Activity = append(rec.Activity, ev)
 			}
 		}
@@ -493,10 +475,8 @@ func (a *Controller) runProjectInboxAction(q *ProjectQueueState, p AccessProject
 		return
 	}
 	q.InboxRetryBusy, *message = true, ""
-	authEpoch, update := a.authEpoch(), a.dispatch
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
+	authEpoch := a.authEpoch()
+	a.goTimeout(15*time.Second, func(ctx context.Context) func() {
 		client, err := newAppAPIClient(control)
 		var resp api.RetryProjectResponse
 		if err == nil {
@@ -509,7 +489,7 @@ func (a *Controller) runProjectInboxAction(q *ProjectQueueState, p AccessProject
 				resp, err = client.RetryProjectFailures(ctx, p.ID)
 			}
 		}
-		update(func() {
+		return func() {
 			q.InboxRetryBusy = false
 			cur, ok := a.accessClient()
 			curID, curBase, idErr := readingIdentityPair(a.client)
@@ -529,32 +509,26 @@ func (a *Controller) runProjectInboxAction(q *ProjectQueueState, p AccessProject
 			if !q.Loading && !a.access.Busy {
 				a.LoadProjectQueue(q, p)
 			}
-		})
-	}()
+		}
+	})
 }
 
 func projectInboxActionError(action projectInboxAction, err error) string {
 	var rejected *api.APIError
-	errors.As(err, &rejected)
+	code := ""
+	if errors.As(err, &rejected) && rejected != nil {
+		code = rejected.Code
+	}
 	switch action {
 	case dismissExtractionReminder:
-		if rejected != nil && rejected.Code == "extraction_reminder_changed" {
-			return "提醒内容已变化，请查看刷新后的提醒。"
-		}
-		return "暂时无法忽略这次提醒，请稍后再试。"
+		return ternary(code == "extraction_reminder_changed", "提醒内容已变化，请查看刷新后的提醒。", "暂时无法忽略这次提醒，请稍后再试。")
 	case reconcileInboxExtractions:
-		if rejected != nil && rejected.Code == "engine_timeout" {
-			return "读取引擎回执超时，原结果仍待核对。"
-		}
-		return "暂时无法核对提炼结果，请稍后再核对。"
+		return ternary(code == "engine_timeout", "读取引擎回执超时，原结果仍待核对。", "暂时无法核对提炼结果，请稍后再核对。")
 	default:
-		if rejected != nil && rejected.Code == "engine_timeout" {
-			return "请求引擎超时，请稍后重试。"
-		}
-		if rejected != nil && rejected.Code == "engine_unavailable" {
-			return "采集服务暂不可用，请稍后重试。"
-		}
-		return "重试未确认，请刷新后查看队列。"
+		return firstNonEmptyText(map[string]string{
+			"engine_timeout":     "请求引擎超时，请稍后重试。",
+			"engine_unavailable": "采集服务暂不可用，请稍后重试。",
+		}[code], "重试未确认，请刷新后查看队列。")
 	}
 }
 
@@ -564,12 +538,10 @@ func (a *Controller) changeProjectAutoCapture(q *ProjectQueueState, p AccessProj
 		return
 	}
 	q.AutoCaptureBusy, q.AutoCaptureError = true, ""
-	identity, update := a.cachedBaseReadingIdentity(), a.dispatch
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
+	identity := a.cachedBaseReadingIdentity()
+	a.goTimeout(15*time.Second, func(ctx context.Context) func() {
 		result, err := client.SetProjectAutoCapture(ctx, p.ID, enabled)
-		update(func() {
+		return func() {
 			q.AutoCaptureBusy = false
 			if cur, ok := a.accessClient(); !ok || cur.Config != client.Config || a.cachedBaseReadingIdentity() != identity {
 				return
@@ -585,8 +557,8 @@ func (a *Controller) changeProjectAutoCapture(q *ProjectQueueState, p AccessProj
 			}
 			q.Next, q.BacklogNext = time.Time{}, time.Time{}
 			a.RefreshProjectDirectory()
-		})
-	}()
+		}
+	})
 }
 
 func (a *Controller) reconcileProjectPolicy(q *ProjectQueueState, p AccessProject) {
@@ -656,13 +628,7 @@ func (a *Controller) traySummaryFingerprint() uint64 {
 	var buf [8]byte
 	mixU64 := func(v uint64) { binary.LittleEndian.PutUint64(buf[:], v); _, _ = h.Write(buf[:]) }
 	mixStr := func(s string) { mixU64(uint64(len(s))); _, _ = h.Write([]byte(s)) }
-	mixBool := func(b bool) {
-		if b {
-			mixU64(1)
-		} else {
-			mixU64(0)
-		}
-	}
+	mixBool := func(b bool) { mixU64(ternary[uint64](b, 1, 0)) }
 	for _, p := range a.config.Projects {
 		mixStr(p.ID)
 		mixStr(p.Dataset)
@@ -676,16 +642,12 @@ func (a *Controller) traySummaryFingerprint() uint64 {
 		q := a.ExistingProjectQueue(p)
 		mixBool(q != nil)
 		if q != nil {
-			mixBool(q.Loaded)
-			mixBool(q.inboxLoaded)
-			mixBool(q.LastError != "")
-			mixBool(q.DocumentError != "")
-			mixU64(uint64(q.InboxFailed))
-			mixU64(uint64(q.InboxPending))
-			mixU64(uint64(q.InboxProcessing))
-			mixU64(uint64(q.CatalogPublishPending))
-			mixU64(uint64(q.CatalogPublishFailed))
-			mixU64(uint64(max(q.PendingDocumentsCount, len(q.Documents))))
+			for _, b := range []bool{q.Loaded, q.inboxLoaded, q.LastError != "", q.DocumentError != ""} {
+				mixBool(b)
+			}
+			for _, n := range []int{q.InboxFailed, q.InboxPending, q.InboxProcessing, q.CatalogPublishPending, q.CatalogPublishFailed, max(q.PendingDocumentsCount, len(q.Documents))} {
+				mixU64(uint64(n))
+			}
 		}
 	}
 	return h.Sum64()
@@ -726,19 +688,13 @@ func (a *Controller) TrayQueueSummary() ProjectQueueSummary {
 		if !ok {
 			index = -1
 		}
-		name := p.Name
-		if name == "" && ok {
-			name = a.config.Projects[index].Name
+		cfgName := ""
+		if ok {
+			cfgName = a.config.Projects[index].Name
 		}
-		if name == "" {
-			name = p.ID
-		}
+		name := firstNonEmptyText(p.Name, cfgName, p.ID)
 		if syncUnconfirmed || errs > 0 {
-			actions := 0
-			if syncUnconfirmed {
-				actions = 1
-			}
-			out.Alerts = append(out.Alerts, ProjectQueueAlert{p.ID, name, index, actions, errs})
+			out.Alerts = append(out.Alerts, ProjectQueueAlert{p.ID, name, index, ternary(syncUnconfirmed, 1, 0), errs})
 			out.HasErrorAlert = out.HasErrorAlert || errs > 0
 		}
 		if prog > 0 {
@@ -828,20 +784,12 @@ func (a *Controller) projectQueueSection(c *ui.Context, p AccessProject) {
 			return
 		}
 		title, desc, tone := q.autoCaptureStatus(p)
-		kitui.Row(c, tok, kitui.RowOptions{Key: "proj-capture-status-" + p.ID, Title: title, Desc: desc, Leading: func() { kitui.StatusDot(c, tok, tone) }, Control: controls})
+		statusDotRow(c, tok, "proj-capture-status-"+p.ID, title, desc, tone, controls)
 		if filteredCount > 0 || len(filtered) > 0 {
-			kitui.Row(c, tok, kitui.RowOptions{
-				Key: "proj-filtered-" + p.ID, Title: "因采集规则未采集", Desc: filteredCaptureDescription(filtered),
-				Leading: func() { kitui.StatusDot(c, tok, "warn") },
-				Control: func() {
-					if len(filtered) > 1 {
-						label := "查看近期记录"
-						if q.ShowFilteredDetails {
-							label = "收起近期记录"
-						}
-						kitui.SmallButton(c, tok, label, nil, func() { q.ShowFilteredDetails = !q.ShowFilteredDetails })
-					}
-				},
+			statusDotRow(c, tok, "proj-filtered-"+p.ID, "因采集规则未采集", filteredCaptureDescription(filtered), "warn", func() {
+				if len(filtered) > 1 {
+					kitui.SmallButton(c, tok, ternary(q.ShowFilteredDetails, "收起近期记录", "查看近期记录"), nil, func() { q.ShowFilteredDetails = !q.ShowFilteredDetails })
+				}
 			})
 			if q.ShowFilteredDetails {
 				for _, event := range filtered {
@@ -856,18 +804,12 @@ func (a *Controller) projectQueueSection(c *ui.Context, p AccessProject) {
 			return
 		}
 		if p.PolicySyncUnconfirmed() {
-			kitui.Row(c, tok, kitui.RowOptions{
-				Key: "proj-policy-sync-" + p.ID, Title: "项目权限同步待确认", Leading: func() { kitui.StatusDot(c, tok, "warn") },
-				Control: func() {
-					kitui.SmallButton(c, tok, "重新同步", nil, func() { a.reconcileProjectPolicy(q, p) }).Disabled(a.access.Busy)
-				},
+			statusDotRow(c, tok, "proj-policy-sync-"+p.ID, "项目权限同步待确认", "", "warn", func() {
+				kitui.SmallButton(c, tok, "重新同步", nil, func() { a.reconcileProjectPolicy(q, p) }).Disabled(a.access.Busy)
 			})
 		}
 		if failed {
-			title := "最近采集失败"
-			if q.InboxFailed > 0 {
-				title = fmt.Sprintf("采集队列有 %d 项失败", q.InboxFailed)
-			}
+			title := ternary(q.InboxFailed > 0, fmt.Sprintf("采集队列有 %d 项失败", q.InboxFailed), "最近采集失败")
 			headline, detail, tech := formatInboxFailureUI(q.LastError, q.LastErrorAt, q.RecentFailures)
 			ui.Column(c.Key("proj-inbox-failure-item-" + p.ID)).FillWidth().Gap(0).Children(func() {
 				kitui.Row(c, tok, kitui.RowOptions{
@@ -879,11 +821,7 @@ func (a *Controller) projectQueueSection(c *ui.Context, p AccessProject) {
 							kitui.SmallButton(c, tok, "打开提炼设置", nil, a.openSettingsFromDeferredBanner)
 						}
 						if tech != "" {
-							label := "查看技术详情"
-							if q.ShowFailureTech {
-								label = "收起技术详情"
-							}
-							kitui.SmallButton(c, tok, label, nil, func() { q.ShowFailureTech = !q.ShowFailureTech })
+							kitui.SmallButton(c, tok, ternary(q.ShowFailureTech, "收起技术详情", "查看技术详情"), nil, func() { q.ShowFailureTech = !q.ShowFailureTech })
 						}
 						kitui.SmallPrimaryButton(c, tok, "一键重试", func() { a.RetryProjectInbox(q, p) }).Disabled(retryDisabled)
 					},
@@ -910,54 +848,9 @@ func (a *Controller) projectQueueSection(c *ui.Context, p AccessProject) {
 			}
 			statusDotRow(c, tok, "proj-inbox-pending-"+p.ID, pendingTitle, "", "run", nil)
 		}
-		if reminder := q.ExtractionReminder; reminder != nil && reminder.Count > 0 {
-			description := "后台没有留下可确认的提炼结果。"
-			if reminder.Interrupted == reminder.Count {
-				description = "整理记忆时与后台的连接中断了，可能是服务退出或电脑重启所致。"
-			} else if reminder.Interrupted > 0 {
-				description = fmt.Sprintf("其中 %d 条在整理记忆时与后台服务的连接中断，其余消息的提炼结果也暂未确认。", reminder.Interrupted)
-			}
-			if reminder.Archived == reminder.Count {
-				description += "原文已保存。"
-			} else if reminder.Archived > 0 {
-				description += fmt.Sprintf("其中 %d 条原文已保存。", reminder.Archived)
-			}
-			kitui.Row(c, tok, kitui.RowOptions{
-				Key: "proj-extract-unconfirmed-" + p.ID, Title: fmt.Sprintf("有 %d 条消息的提炼结果未确认", reminder.Count),
-				DescExtra: func() { kitui.Text(c, tok, description, kitui.RoleBody).FillWidth().MinWidth(0) },
-				Error:     q.ExtractionDismissError, Leading: func() { kitui.StatusDot(c, tok, "warn") },
-				Control: func() {
-					kitui.SmallButton(c, tok, "忽略本次提醒", nil, func() { a.runProjectInboxAction(q, p, dismissExtractionReminder, reminder.Fingerprint) }).Disabled(retryDisabled)
-				},
-			})
-		} else if reminder == nil && q.ExtractionUnconfirmed > 0 {
-			title := fmt.Sprintf("有 %d 条消息的提炼结果待核对", q.ExtractionUnconfirmed)
-			if q.ExtractionChecked == q.ExtractionUnconfirmed {
-				title = fmt.Sprintf("有 %d 条消息缺少提炼回执", q.ExtractionUnconfirmed)
-			}
-			description := ""
-			if q.ExtractionChecked > 0 {
-				description = fmt.Sprintf("已核对 %d 条，未找到对应的提炼回执。", q.ExtractionChecked)
-				if q.ExtractionUnconfirmed == 1 && q.ExtractionChecked == 1 && q.ExtractionCheckedArchived == 1 {
-					description = "已核对，原文已保存，未找到这条记录的提炼回执。"
-				} else if q.ExtractionCheckedArchived == q.ExtractionChecked {
-					description = fmt.Sprintf("已核对 %d 条，原文均已保存，未找到对应的提炼回执。", q.ExtractionChecked)
-				}
-			}
-			kitui.Row(c, tok, kitui.RowOptions{
-				Key: "proj-extract-unconfirmed-" + p.ID, Title: title, Desc: description, Error: q.ExtractionCheckError,
-				Control: func() {
-					if q.ExtractionChecked < q.ExtractionUnconfirmed || q.ExtractionCheckError != "" {
-						kitui.SmallPrimaryButton(c, tok, "核对提炼结果", func() { a.ReconcileProjectInbox(q, p) }).Disabled(retryDisabled)
-					}
-				},
-			})
-		}
+		a.projectExtractionReminderRow(c, tok, q, p, retryDisabled)
 		if publishPending {
-			kitui.Row(c, tok, kitui.RowOptions{
-				Key: "proj-catalog-publish-pending-" + p.ID, Title: "记忆已生成，目录待更新",
-				Desc: fmt.Sprintf("有 %d 项目录更新正在等待同步。", q.CatalogPublishPending), Leading: func() { kitui.StatusDot(c, tok, "run") },
-			})
+			statusDotRow(c, tok, "proj-catalog-publish-pending-"+p.ID, "记忆已生成，目录待更新", fmt.Sprintf("有 %d 项目录更新正在等待同步。", q.CatalogPublishPending), "run", nil)
 		}
 		if publishFailed {
 			desc := firstNonEmptyText(q.CatalogPublishError, "记忆已写入引擎，但本地列表索引尚未同步完成。")
@@ -967,13 +860,11 @@ func (a *Controller) projectQueueSection(c *ui.Context, p AccessProject) {
 			kitui.Row(c, tok, kitui.RowOptions{
 				Key: "proj-catalog-publish-failed-" + p.ID, Title: "记忆已保存，列表更新失败", Desc: desc, Error: q.InboxRetryError,
 				Leading: func() { kitui.StatusDot(c, tok, "warn") },
-				Control: func() {
-					kitui.SmallPrimaryButton(c, tok, "重试更新列表", func() { a.RetryProjectInbox(q, p) }).Disabled(retryDisabled)
-				},
+				Control: func() { kitui.SmallPrimaryButton(c, tok, "重试更新列表", func() { a.RetryProjectInbox(q, p) }).Disabled(retryDisabled) },
 			})
 		}
 		if count := max(q.PendingDocumentsCount, len(q.Documents)); q.Loaded && q.DocumentError == "" && count > 0 {
-			kitui.Row(c, tok, kitui.RowOptions{Key: "proj-doc-pending-" + p.ID, Title: fmt.Sprintf("有 %d 份文档等待提炼", count), Leading: func() { kitui.StatusDot(c, tok, "run") }})
+			statusDotRow(c, tok, "proj-doc-pending-"+p.ID, fmt.Sprintf("有 %d 份文档等待提炼", count), "", "run", nil)
 		}
 		for _, message := range []string{q.DocumentError, q.AutoCaptureError} {
 			if message != "" {
@@ -987,5 +878,48 @@ func (a *Controller) projectQueueSection(c *ui.Context, p AccessProject) {
 	if a.access.RevealQueueProject == p.ID {
 		section.ScrollIntoView()
 		a.access.RevealQueueProject = ""
+	}
+}
+
+func (a *Controller) projectExtractionReminderRow(c *ui.Context, tok *kitui.Tokens, q *ProjectQueueState, p AccessProject, retryDisabled bool) {
+	if reminder := q.ExtractionReminder; reminder != nil && reminder.Count > 0 {
+		description := "后台没有留下可确认的提炼结果。"
+		if reminder.Interrupted == reminder.Count {
+			description = "整理记忆时与后台的连接中断了，可能是服务退出或电脑重启所致。"
+		} else if reminder.Interrupted > 0 {
+			description = fmt.Sprintf("其中 %d 条在整理记忆时与后台服务的连接中断，其余消息的提炼结果也暂未确认。", reminder.Interrupted)
+		}
+		if reminder.Archived == reminder.Count {
+			description += "原文已保存。"
+		} else if reminder.Archived > 0 {
+			description += fmt.Sprintf("其中 %d 条原文已保存。", reminder.Archived)
+		}
+		kitui.Row(c, tok, kitui.RowOptions{
+			Key: "proj-extract-unconfirmed-" + p.ID, Title: fmt.Sprintf("有 %d 条消息的提炼结果未确认", reminder.Count),
+			DescExtra: func() { kitui.Text(c, tok, description, kitui.RoleBody).FillWidth().MinWidth(0) },
+			Error:     q.ExtractionDismissError, Leading: func() { kitui.StatusDot(c, tok, "warn") },
+			Control: func() {
+				kitui.SmallButton(c, tok, "忽略本次提醒", nil, func() { a.runProjectInboxAction(q, p, dismissExtractionReminder, reminder.Fingerprint) }).Disabled(retryDisabled)
+			},
+		})
+	} else if reminder == nil && q.ExtractionUnconfirmed > 0 {
+		title := ternary(q.ExtractionChecked == q.ExtractionUnconfirmed, fmt.Sprintf("有 %d 条消息缺少提炼回执", q.ExtractionUnconfirmed), fmt.Sprintf("有 %d 条消息的提炼结果待核对", q.ExtractionUnconfirmed))
+		description := ""
+		if q.ExtractionChecked > 0 {
+			description = fmt.Sprintf("已核对 %d 条，未找到对应的提炼回执。", q.ExtractionChecked)
+			if q.ExtractionUnconfirmed == 1 && q.ExtractionChecked == 1 && q.ExtractionCheckedArchived == 1 {
+				description = "已核对，原文已保存，未找到这条记录的提炼回执。"
+			} else if q.ExtractionCheckedArchived == q.ExtractionChecked {
+				description = fmt.Sprintf("已核对 %d 条，原文均已保存，未找到对应的提炼回执。", q.ExtractionChecked)
+			}
+		}
+		kitui.Row(c, tok, kitui.RowOptions{
+			Key: "proj-extract-unconfirmed-" + p.ID, Title: title, Desc: description, Error: q.ExtractionCheckError,
+			Control: func() {
+				if q.ExtractionChecked < q.ExtractionUnconfirmed || q.ExtractionCheckError != "" {
+					kitui.SmallPrimaryButton(c, tok, "核对提炼结果", func() { a.ReconcileProjectInbox(q, p) }).Disabled(retryDisabled)
+				}
+			},
+		})
 	}
 }

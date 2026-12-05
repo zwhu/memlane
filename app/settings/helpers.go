@@ -12,6 +12,18 @@ import (
 	kitui "github.com/zwhu/memlane/kit/ui"
 )
 
+func ternary[T any](cond bool, a, b T) T {
+	if cond {
+		return a
+	}
+	return b
+}
+
+func controlDo[T any](ctx context.Context, c ProjectControlClient, method, path string, input any) (T, error) {
+	var out T
+	return out, c.request(ctx, method, path, input, &out)
+}
+
 func (c ProjectControlClient) requestWithTimeout(timeout time.Duration, method, path string, input, output any) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -32,6 +44,17 @@ func (c ProjectControlClient) getGenerationOperation(op string, out any, fetchDi
 		err = c.request(ctx, http.MethodGet, "/v1/generation", nil, &dir)
 	}
 	return dir, err
+}
+
+func (a *Controller) goTimeout(timeout time.Duration, work func(context.Context) func()) {
+	update := a.dispatch
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		if apply := work(ctx); apply != nil {
+			update(apply)
+		}
+	}()
 }
 
 func isClientRejection(err error) (*ControlResponseError, bool) {
@@ -85,6 +108,12 @@ func statusDotRow(c *ui.Context, tok *kitui.Tokens, key, title, desc, dot string
 		Key: key, Title: title, Desc: desc,
 		Leading: func() { kitui.StatusDot(c, tok, dot) },
 		Control: control,
+	})
+}
+
+func paddedMetaRow(c *ui.Context, tok *kitui.Tokens, text string, color ui.Color) {
+	ui.Row(c).FillWidth().Padding(sp2, sp4).Children(func() {
+		kitui.Text(c, tok, text, kitui.RoleMeta).TextColor(color).LineHeight(1.5)
 	})
 }
 

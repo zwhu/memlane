@@ -74,10 +74,7 @@ func (a *Controller) onboardingPage() onboardingPage {
 	if a.onboarding.page != onboardingWelcome {
 		return a.onboarding.page
 	}
-	if a.environment.InitialStep == 3 && a.environment.RuntimeStarted {
-		return onboardingConnect
-	}
-	return onboardingEnv
+	return ternary(a.environment.InitialStep == 3 && a.environment.RuntimeStarted, onboardingConnect, onboardingEnv)
 }
 
 func (a *Controller) skipsOnboardingConnections() bool {
@@ -94,8 +91,7 @@ func (a *Controller) canEnterConnectionStep() bool {
 }
 
 func (a *Controller) isSetupOnlyRuntime() bool {
-	return a.setupDeferredMode || a.config.GenerationMode == "unconfigured" ||
-		(a.config.FirstInstall != nil && a.config.FirstInstall.Setup)
+	return a.setupDeferredMode || a.config.GenerationMode == "unconfigured" || (a.config.FirstInstall != nil && a.config.FirstInstall.Setup)
 }
 
 func (a *Controller) canActivateFirstRuntimeFromSettings() bool {
@@ -125,8 +121,7 @@ func (a *Controller) setInitialStep(step int) {
 	if step != s.InitialStep {
 		s.pinnedPreviewRequested = nil
 	}
-	s.InitialStep = step
-	a.onboarding.page = onboardingAgents + onboardingPage(step-1)
+	s.InitialStep, a.onboarding.page = step, onboardingAgents+onboardingPage(step-1)
 	if step == 3 && s.RuntimeStarted {
 		a.refreshWizardIntegrations()
 	}
@@ -210,10 +205,8 @@ func (a *Controller) shouldInspectDailyRuntimeOwner() bool {
 	return !a.initialSetup && a.config.FirstInstall != nil && (!s.RuntimeStarted || !s.OwnerStatusChecked || s.staleRuntimeOwner())
 }
 
-func (a *Controller) InspectOwnerRuntimeStatusAsync() { a.inspectOwnerRuntimeStatus(ownerInspectAuto) }
-func (a *Controller) inspectOwnerRuntimeStatusOnlyAsync() {
-	a.inspectOwnerRuntimeStatus(ownerInspectStatusOnly)
-}
+func (a *Controller) InspectOwnerRuntimeStatusAsync()     { a.inspectOwnerRuntimeStatus(ownerInspectAuto) }
+func (a *Controller) inspectOwnerRuntimeStatusOnlyAsync() { a.inspectOwnerRuntimeStatus(ownerInspectStatusOnly) }
 
 func (a *Controller) ownerRuntimeInspector() func(context.Context, string, string) (bootstrap.OwnerRuntimeStatus, error) {
 	if a.inspectOwnerRuntimeStatusHook != nil {
@@ -232,11 +225,9 @@ func (a *Controller) inspectOwnerRuntimeStatus(mode ownerInspectMode) {
 	resumeStartup := !s.OwnerStatusChecked && !s.RuntimeStarted
 	s.ownerInspecting = true
 	path, root, inspect := a.config.ConfigFile, os.Getenv("MEMLANE_BOOTSTRAP_ROOT"), a.ownerRuntimeInspector()
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
+	a.goTimeout(15*time.Second, func(ctx context.Context) func() {
 		status, err := inspect(ctx, path, root)
-		a.dispatch(func() {
+		return func() {
 			s.ownerInspecting = false
 			if path != a.config.ConfigFile || s.RestartingStaleDaemon {
 				s.onboardingStartRequested = false
@@ -293,8 +284,8 @@ func (a *Controller) inspectOwnerRuntimeStatus(mode ownerInspectMode) {
 			if mode != ownerInspectStatusOnly && resumeStartup && !s.Busy && (!s.AutoRuntimeAttempted || s.RuntimeStarted || s.staleRuntimeOwner()) {
 				a.Start()
 			}
-		})
-	}()
+		}
+	})
 }
 
 func (a *Controller) canRetryDailyRuntimeStartup() bool {
@@ -319,10 +310,7 @@ func (s *EnvironmentSetupState) dailyRuntimeRecoveryAction() string {
 	if s.RuntimeState == "error" || s.OwnerStatus != nil && s.OwnerStatus.OwnerLocked {
 		return "重新检测"
 	}
-	if !s.OwnerStatusChecked && !s.AutoRuntimeAttempted {
-		return "重新检查"
-	}
-	return "重试启动"
+	return ternary(!s.OwnerStatusChecked && !s.AutoRuntimeAttempted, "重新检查", "重试启动")
 }
 
 func (a *Controller) advanceFirstRuntimeStartup() {
@@ -376,11 +364,10 @@ func (a *Controller) beginFirstRuntime(step int) {
 			if prepareAndStart != nil {
 				prepared, err = prepareAndStart(ctx, config, selection)
 			} else if options, err = loadEnvironmentOptions(config, selection); err == nil {
-				var executable string
-				if executable, err = os.Executable(); err == nil {
-					if err = bootstrap.StartLocalRuntime(ctx, configuration, executable, a.host.RuntimeAssets, options); err == nil {
-						prepared, err = bootstrap.OpenLocalRuntime(configuration, executable)
-					}
+				if exe, e := os.Executable(); e != nil {
+					err = e
+				} else if err = bootstrap.StartLocalRuntime(ctx, configuration, exe, a.host.RuntimeAssets, options); err == nil {
+					prepared, err = bootstrap.OpenLocalRuntime(configuration, exe)
 				}
 			}
 		}
@@ -398,14 +385,13 @@ func (a *Controller) beginFirstRuntime(step int) {
 		}
 		var lines []onboardingLogLine
 		if wizard {
-			switch {
-			case errors.Is(err, context.Canceled):
-				lines = makeOnboardingLogLines("[service] "+runtimeStartupStopped, false)
-			case err != nil:
-				lines = makeOnboardingLogLines("[service] "+err.Error(), startFailed)
-			default:
-				lines = makeOnboardingLogLines("[service] 本地记忆服务已通过健康检查", false)
+			msg := "本地记忆服务已通过健康检查"
+			if errors.Is(err, context.Canceled) {
+				msg = runtimeStartupStopped
+			} else if err != nil {
+				msg = err.Error()
 			}
+			lines = makeOnboardingLogLines("[service] "+msg, startFailed)
 		}
 		a.dispatch(func() {
 			s.Busy, s.RuntimeStage, s.FastLaneChecked = false, "", false
@@ -472,26 +458,21 @@ func (a *Controller) restartStaleRuntimeOwner() {
 			return err
 		}
 	}
-	go func() {
+	a.goTimeout(4*time.Minute, func(baseCtx context.Context) func() {
 		if wizard {
 			lines := makeOnboardingLogLines("[service] 校验组件并切换至新版后台服务", false)
 			a.dispatch(func() { s.appendOnboardingLog(lines) })
 		}
-		baseCtx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
-		defer cancel()
 		ctx, releaseStartup := bootstrap.TrackStartupContext(baseCtx)
 		defer releaseStartup()
 		root, err := os.Getenv("MEMLANE_BOOTSTRAP_ROOT"), error(nil)
 		if prepared.ConfigPath == "" {
-			var options bootstrap.EnvironmentOptions
-			var executable string
-			if options, err = loadEnvironmentOptions(config, selection); err == nil {
-				if executable, err = os.Executable(); err == nil {
-					prepared, err = bootstrap.PrepareLocalRuntimeForUpgrade(ctx, config.ConfigFile, executable, a.host.RuntimeAssets, options)
-					if errors.Is(err, os.ErrNotExist) {
-						err = errors.New("找不到既有运行配置，无法切换旧版本地服务")
-					}
-				}
+			if options, e := loadEnvironmentOptions(config, selection); e != nil {
+				err = e
+			} else if exe, e := os.Executable(); e != nil {
+				err = e
+			} else if prepared, err = bootstrap.PrepareLocalRuntimeForUpgrade(ctx, config.ConfigFile, exe, a.host.RuntimeAssets, options); errors.Is(err, os.ErrNotExist) {
+				err = errors.New("找不到既有运行配置，无法切换旧版本地服务")
 			}
 		}
 		if err == nil {
@@ -509,13 +490,13 @@ func (a *Controller) restartStaleRuntimeOwner() {
 		}
 		var lines []onboardingLogLine
 		if wizard {
+			msg := "新版后台服务已启动"
 			if err != nil {
-				lines = makeOnboardingLogLines("[service] "+err.Error(), true)
-			} else {
-				lines = makeOnboardingLogLines("[service] 新版后台服务已启动", false)
+				msg = err.Error()
 			}
+			lines = makeOnboardingLogLines("[service] "+msg, err != nil)
 		}
-		a.dispatch(func() {
+		return func() {
 			s.RestartingStaleDaemon = false
 			s.appendOnboardingLog(lines)
 			if err != nil {
@@ -535,8 +516,8 @@ func (a *Controller) restartStaleRuntimeOwner() {
 				a.RefreshIntegrations()
 				a.health()
 			}
-		})
-	}()
+		}
+	})
 }
 
 func (a *Controller) settingsFirstActivationBlocker() string {
@@ -571,9 +552,7 @@ func (a *Controller) activateFirstRuntimeFromSettings() {
 	s.Busy, s.Error, s.RuntimeStage = true, "", "启用记忆提炼"
 	a.integrations.Busy, a.integrations.Loading = true, false
 	a.integrations.Request++
-	go func() {
-		baseCtx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
-		defer cancel()
+	a.goTimeout(4*time.Minute, func(baseCtx context.Context) func() {
 		ctx, releaseStartup := bootstrap.TrackStartupContext(baseCtx)
 		defer releaseStartup()
 		var err error
@@ -599,7 +578,7 @@ func (a *Controller) activateFirstRuntimeFromSettings() {
 		if err == nil && complete {
 			clearErr = bootstrap.ClearFirstSetupDeferred(prepared.ConfigPath)
 		}
-		a.dispatch(func() {
+		return func() {
 			s.Busy, s.RuntimeStage, a.integrations.Busy = false, "", false
 			if err != nil {
 				s.Error = bootstrap.RedactInstallerText(err.Error())
@@ -610,8 +589,8 @@ func (a *Controller) activateFirstRuntimeFromSettings() {
 				return
 			}
 			a.acceptFirstRuntimeActivation(loaded, prepared, clearErr, true)
-		})
-	}()
+		}
+	})
 }
 
 func (a *Controller) acceptFirstRuntimeActivation(loaded Config, prepared bootstrap.FirstRuntime, clearErr error, fromSettings bool) {
@@ -664,11 +643,8 @@ func (s *EnvironmentSetupState) appendOnboardingLog(lines []onboardingLogLine) {
 		s.OnboardingLog = s.OnboardingLog[:len(s.OnboardingLog)-excess]
 	}
 	s.OnboardingLog = append(s.OnboardingLog, lines...)
-	for _, line := range lines {
-		if line.failed {
-			s.OnboardingLogOpen = true
-			break
-		}
+	if slices.ContainsFunc(lines, func(l onboardingLogLine) bool { return l.failed }) {
+		s.OnboardingLogOpen = true
 	}
 	s.onboardingLogScroll.Y = math.MaxFloat32
 }
@@ -699,11 +675,7 @@ func onboardingHeading(tok *kitui.Tokens, c *ui.Context, title, description stri
 }
 
 func onboardingPrimary(tok *kitui.Tokens, c *ui.Context, label string, disabled bool, run func()) ui.Element {
-	caption := label
-	if !disabled {
-		caption += "  ↵"
-	}
-	return kitui.PrimaryButton(c, tok, caption, run).Label(label).Height(32).Padding(0, 16).Disabled(disabled)
+	return kitui.PrimaryButton(c, tok, label+ternary(!disabled, "  ↵", ""), run).Label(label).Height(32).Padding(0, 16).Disabled(disabled)
 }
 
 func environmentStatusMeta(tok *kitui.Tokens, status bootstrap.Status) (dot string, color ui.Color) {
@@ -738,8 +710,7 @@ func (a *Controller) setupStageBanner(c *ui.Context, title, subtitle string, sto
 }
 
 func (a *Controller) initialSetupShell(c *ui.Context) {
-	tok := a.tokens()
-	s, o := &a.environment, &a.onboarding
+	tok, s, o := a.tokens(), &a.environment, &a.onboarding
 	page := a.onboardingPage()
 	centered := page == onboardingEnv || page == onboardingDone
 	if o.run == 0 || o.lastPage != page {
@@ -826,18 +797,10 @@ func (a *Controller) onboardingPrimaryAction(page onboardingPage) (string, bool,
 		selected := slices.DeleteFunc(slices.Clone(s.SelectedAgents), func(kind string) bool {
 			return !slices.ContainsFunc(s.Hosts, func(h bootstrap.DetectedHost) bool { return h.Kind == kind && h.BetaPrimary && h.Detected })
 		})
-		label := "查看接入配置"
-		if s.HostsLoaded && len(selected) == 0 {
-			label = "返回首页"
-		}
-		return label, !s.HostsLoaded || !s.RuntimeStarted, func() {
+		return ternary(s.HostsLoaded && len(selected) == 0, "返回首页", "查看接入配置"), !s.HostsLoaded || !s.RuntimeStarted, func() {
 			s.SelectedAgents = selected
 			a.saveSelectedAgentsAsync()
-			if len(selected) == 0 {
-				a.navigateOnboarding(onboardingEnv)
-			} else {
-				a.navigateOnboarding(onboardingConnect)
-			}
+			a.navigateOnboarding(ternary(len(selected) == 0, onboardingEnv, onboardingConnect))
 		}
 	case onboardingConnect:
 		if !s.RuntimeStarted || s.staleRuntimeOwner() {
@@ -924,10 +887,7 @@ func (a *Controller) onboardingFooter(c *ui.Context, page onboardingPage, label 
 		} else {
 			ui.Text(c, hint).FontSize(fsFootnote).TextColor(tok.Text3).Grow(1).MinWidth(0).SingleLine().TextAlign(ui.Center)
 		}
-		backPage, backLabel := onboardingEnv, "返回首页"
-		if page == onboardingConnect {
-			backPage, backLabel = onboardingAgents, "返回选择 Agent"
-		}
+		backPage, backLabel := ternary(page == onboardingConnect, onboardingAgents, onboardingEnv), ternary(page == onboardingConnect, "返回选择 Agent", "返回首页")
 		kitui.OutlineButton(c, tok, backLabel, nil, func() { a.navigateOnboarding(backPage) }).Height(32).Padding(0, 16).Disabled(a.onboardingBusy())
 		if page == onboardingProcess {
 			if edit := a.onboardingProcessEditAction(); edit != nil {
@@ -968,31 +928,27 @@ func (a *Controller) copyOnboardingDiagnostic(c *ui.Context) {
 	a.showOnboardingToast("已复制诊断，请在 Agent 的新会话中粘贴")
 }
 
+var onboardingEnvCopy = map[string][2]string{
+	"needs_install": {"准备本地记忆服务", "原生记忆引擎随应用内置，无需安装 Python 或 uv。处理后回到这里，Memlane 会自动检查结果。"},
+	"stopped":       {"Memlane 服务已停止", "原生记忆引擎已内置就绪。启动服务后，可以连接 Agent 或配置记忆提炼。"},
+	"starting":      {"正在启动 Memlane 服务", "正在等待记忆引擎与接入网关就绪"},
+	"ready":         {"本地记忆服务已就绪", "可以先连接 Agent，也可以先选择提炼模型。"},
+	"error":         {"Memlane 服务需要处理", "查看诊断，处理报告的问题后重新检测。"},
+}
+
 func (a *Controller) onboardingEnvironment(c *ui.Context) {
 	tok, s := a.tokens(), &a.environment
 	state := s.localRuntimeState()
-	title, detail := "正在检查本机环境", ""
-	switch state {
-	case "needs_install":
-		title, detail = "准备本地记忆服务", "原生记忆引擎随应用内置，无需安装 Python 或 uv。处理后回到这里，Memlane 会自动检查结果。"
-	case "stopped":
-		title, detail = "Memlane 服务已停止", "原生记忆引擎已内置就绪。启动服务后，可以连接 Agent 或配置记忆提炼。"
-	case "starting":
-		title, detail = "正在启动 Memlane 服务", "正在等待记忆引擎与接入网关就绪"
-		if !a.windowIsHidden() && !a.windowIsInactive() {
-			if !s.Busy && !c.Now().Before(s.nextRuntimeCheck) {
-				s.nextRuntimeCheck = c.Now().Add(2 * time.Second)
-				a.refreshEnvironment()
-			}
-			c.After(2 * time.Second)
+	copyPair := onboardingEnvCopy[state]
+	title, detail := firstNonEmptyText(copyPair[0], "正在检查本机环境"), copyPair[1]
+	if state == "starting" && !a.windowIsHidden() && !a.windowIsInactive() {
+		if !s.Busy && !c.Now().Before(s.nextRuntimeCheck) {
+			s.nextRuntimeCheck = c.Now().Add(2 * time.Second)
+			a.refreshEnvironment()
 		}
-	case "ready":
-		title, detail = "本地记忆服务已就绪", "可以先连接 Agent，也可以先选择提炼模型。"
-	case "error":
-		title, detail = "Memlane 服务需要处理", "查看诊断，处理报告的问题后重新检测。"
-		if s.recoverableLockedRuntime() {
-			detail = "后台仍在运行。可复制恢复步骤，先检查并停止原进程，再启动服务。"
-		}
+		c.After(2 * time.Second)
+	} else if state == "error" && s.recoverableLockedRuntime() {
+		detail = "后台仍在运行。可复制恢复步骤，先检查并停止原进程，再启动服务。"
 	}
 	ui.Column(c).FillWidth().Gap(sp2).AlignItems(ui.Center).Children(func() {
 		setupHeading(tok, c, title)
@@ -1013,8 +969,7 @@ func (a *Controller) onboardingEnvironment(c *ui.Context) {
 		kitui.Group(c, tok, "", "", nil, func() {
 			kitui.Row(c, tok, kitui.RowOptions{Key: "runtime-issue", Title: "查看诊断", Clickable: true,
 				DescExtra: func() { kitui.Text(c, tok, s.Error, kitui.RoleMeta).TextColor(tok.Text2) },
-				OnClick:   func() { s.Details = true },
-				Leading:   func() { kitui.StatusDot(c, tok, "warn") }})
+				OnClick:   func() { s.Details = true }, Leading: func() { kitui.StatusDot(c, tok, "warn") }})
 		})
 	case "starting", "":
 		ui.Row(c).FillWidth().Justify(ui.Center).Children(func() { kitui.Spinner(c, tok) })
@@ -1054,15 +1009,11 @@ func (a *Controller) onboardingReadyActions(c *ui.Context) {
 	}
 	kitui.Group(c, tok, "", "", nil, func() {
 		kitui.Row(c, tok, kitui.RowOptions{Key: "ready-agents", Value: strings.Join(states, " · "), Title: "连接 Agent",
-			DescExtra: func() {
-				kitui.Text(c, tok, "选择要记录哪些 Agent 的对话。", kitui.RoleMeta).TextColor(tok.Text2)
-			},
+			DescExtra: func() { kitui.Text(c, tok, "选择要记录哪些 Agent 的对话。", kitui.RoleMeta).TextColor(tok.Text2) },
 			Clickable: true, Disabled: !s.RuntimeStarted, Leading: func() { ui.Icon(c, onboardingChatIcon).FontSize(fsHeading).TextColor(tok.Text2) },
 			OnClick: func() { a.navigateOnboarding(onboardingAgents); a.refreshLocalHosts() }})
 		kitui.Row(c, tok, kitui.RowOptions{Key: "ready-generation", Title: "配置记忆提炼",
-			DescExtra: func() {
-				kitui.Text(c, tok, "选择用于提炼记忆的模型。", kitui.RoleMeta).TextColor(tok.Text2)
-			},
+			DescExtra: func() { kitui.Text(c, tok, "选择用于提炼记忆的模型。", kitui.RoleMeta).TextColor(tok.Text2) },
 			Clickable: true, Disabled: !s.RuntimeStarted, Leading: func() { ui.Icon(c, onboardingSparkIcon).FontSize(fsHeading).TextColor(tok.Text2) },
 			OnClick: func() { a.setInitialStep(3); a.showOnboardingProcess() }})
 	})
@@ -1097,27 +1048,22 @@ func (a *Controller) onboardingDoneContent(c *ui.Context, primary string, disabl
 		if left := len(rows) - verified - pending; left > 0 {
 			connectionSummary += fmt.Sprintf(" · %d 个未接入", left)
 		}
-		if pending > 0 {
-			connectionDot = "run"
-		} else if verified > 0 {
-			connectionDot = "ok"
-		}
+		connectionDot = ternary(pending > 0, "run", ternary(verified > 0, "ok", ""))
 	}
 	kitui.Group(c, tok, "", "", nil, func() {
 		kitui.Row(c, tok, kitui.RowOptions{Title: "本地记忆服务", Desc: "记忆引擎与接入网关 · 仅本机访问",
 			Leading: func() { kitui.StatusDot(c, tok, "ok") }, Value: "运行中", ValueColor: tok.OK})
-		kitui.Row(c, tok, kitui.RowOptions{Title: "Agent 接入", Desc: connectionSummary, Leading: func() { kitui.StatusDot(c, tok, connectionDot) },
-			Control: func() {
-				ui.Row(c).Gap(4).Children(func() {
-					for _, row := range rows {
-						icon := ui.Image(c, agentOriginalIcon(row.Kind)).Size(18, 18).Fit(ui.Contain).Label(connectionName(row.Kind))
-						if label, _ := a.onboardingConnectionStatus(row); label != "已生效" && label != "待新会话" {
-							icon.Opacity(0.35)
-						}
+		statusDotRow(c, tok, "", "Agent 接入", connectionSummary, connectionDot, func() {
+			ui.Row(c).Gap(4).Children(func() {
+				for _, row := range rows {
+					icon := ui.Image(c, agentOriginalIcon(row.Kind)).Size(18, 18).Fit(ui.Contain).Label(connectionName(row.Kind))
+					if label, _ := a.onboardingConnectionStatus(row); label != "已生效" && label != "待新会话" {
+						icon.Opacity(0.35)
 					}
-				})
-			}})
-		kitui.Row(c, tok, kitui.RowOptions{Title: "记忆提炼", Desc: a.onboarding.method, Leading: func() { kitui.StatusDot(c, tok, "ok") }})
+				}
+			})
+		})
+		statusDotRow(c, tok, "", "记忆提炼", a.onboarding.method, "ok", nil)
 	})
 	a.ViewFirstMemoryGuide(c)
 	onboardingPrimary(tok, c, primary, disabled, run).Height(36).Padding(0, sp5).Margin(sp4, 0, 0, 0)
@@ -1125,11 +1071,7 @@ func (a *Controller) onboardingDoneContent(c *ui.Context, primary string, disabl
 
 func (a *Controller) onboardingInstallLog(c *ui.Context) {
 	tok, s := a.tokens(), &a.environment
-	icon := kitui.IconChev
-	if s.OnboardingLogOpen {
-		icon = kitui.IconDown
-	}
-	kitui.GhostButton(c, tok, fmt.Sprintf("服务日志（%d 行）", len(s.OnboardingLog)), icon, func() {
+	kitui.GhostButton(c, tok, fmt.Sprintf("服务日志（%d 行）", len(s.OnboardingLog)), ternary(s.OnboardingLogOpen, kitui.IconDown, kitui.IconChev), func() {
 		s.OnboardingLogOpen = !s.OnboardingLogOpen
 		if s.OnboardingLogOpen {
 			s.onboardingLogScroll.Y = math.MaxFloat32
@@ -1142,11 +1084,7 @@ func (a *Controller) onboardingInstallLog(c *ui.Context) {
 		Radius(8).Background(tok.Fill1).TrackScroll(&s.onboardingLogScroll).Children(func() {
 		ui.Column(c).FillWidth().Padding(sp2).Children(func() {
 			for _, entry := range s.OnboardingLog {
-				color := tok.Text2
-				if entry.failed {
-					color = tok.Danger
-				}
-				ui.Text(c, entry.text).Font("SF Mono").FontSize(fsCaption).LineHeight(1.65).TextColor(color)
+				ui.Text(c, entry.text).Font("SF Mono").FontSize(fsCaption).LineHeight(1.65).TextColor(ternary(entry.failed, tok.Danger, tok.Text2))
 			}
 		})
 	})
@@ -1186,19 +1124,12 @@ func (a *Controller) initialEnvironmentDetails(c *ui.Context) {
 				for _, row := range s.Plan.Items {
 					status, desc := row.Observation.Status, row.Observation.Path
 					if reason := bootstrap.RedactInstallerText(row.Observation.Reason); reason != "" {
-						if desc != "" {
-							desc += " · " + reason
-						} else {
-							desc = reason
-						}
+						desc = ternary(desc != "", desc+" · "+reason, reason)
 					}
 					dot, color := environmentStatusMeta(tok, status)
 					kitui.Row(c, tok, kitui.RowOptions{
 						Key: "details-" + row.Requirement.ID, Title: dependencyDisplayName(row.Requirement) + " · " + dependencyDisplayVersion(row),
-						Desc: desc, DescMono: true,
-						Leading:    func() { kitui.StatusDot(c, tok, dot) },
-						Value:      environmentLabel(status),
-						ValueColor: color,
+						Desc: desc, DescMono: true, Leading: func() { kitui.StatusDot(c, tok, dot) }, Value: environmentLabel(status), ValueColor: color,
 					})
 				}
 			})
@@ -1207,20 +1138,15 @@ func (a *Controller) initialEnvironmentDetails(c *ui.Context) {
 }
 
 func (a *Controller) dailyRuntimeStartupError(c *ui.Context) {
-	tok := a.tokens()
+	tok, s := a.tokens(), &a.environment
 	if !a.canRetryDailyRuntimeStartup() {
 		return
 	}
-	s := &a.environment
-	action, title, message := s.dailyRuntimeRecoveryAction(), "记忆服务启动失败", s.RuntimeStartError
-	if action == "重新检查" {
-		title = "无法核对后台服务状态"
-	}
-	if s.RuntimeState == "error" && s.Error != "" {
-		message = s.Error
-	}
+	action := s.dailyRuntimeRecoveryAction()
+	message := ternary(s.RuntimeState == "error" && s.Error != "", s.Error, s.RuntimeStartError)
 	kitui.Row(c, tok, kitui.RowOptions{
-		Key: "daily-runtime-startup-error", Title: title, Error: firstNonEmptyText(message, "后台服务尚未启动，请检测后查看状态。"),
+		Key: "daily-runtime-startup-error", Title: ternary(action == "重新检查", "无法核对后台服务状态", "记忆服务启动失败"),
+		Error: firstNonEmptyText(message, "后台服务尚未启动，请检测后查看状态。"),
 		Control: func() {
 			if s.recoverableLockedRuntime() {
 				a.copyRuntimeRecoveryAction(c)
@@ -1270,20 +1196,8 @@ func (a *Controller) installOptions(c *ui.Context) {
 		kitui.Row(c.Key(installAgent), tok, kitui.RowOptions{
 			Title: "让你的 Agent 帮忙检查与配置", Clickable: true, HideChevron: true,
 			Leading: func() { ui.Icon(c, onboardingChatIcon).FontSize(fsHeading).TextColor(tok.Text2) },
-			Control: func() {
-				chevron := kitui.IconChev
-				if open {
-					chevron = installDisclosureOpen
-				}
-				ui.Icon(c, chevron).FontSize(fsReading).TextColor(tok.Text3)
-			},
-			OnClick: func() {
-				if open {
-					s.installOption = 0
-				} else {
-					s.installOption = installAgent
-				}
-			},
+			Control: func() { ui.Icon(c, ternary(open, installDisclosureOpen, kitui.IconChev)).FontSize(fsReading).TextColor(tok.Text3) },
+			OnClick: func() { s.installOption = ternary(open, installOption(0), installAgent) },
 		})
 		if open {
 			ui.Column(c.Key("复制提示词")).FillWidth().Gap(sp2).Padding(sp3, sp4).Children(func() {
@@ -1303,19 +1217,13 @@ func (a *Controller) installOptions(c *ui.Context) {
 	})
 }
 
-func toastPrimaryButtonTextColor(tok *kitui.Tokens) ui.Color {
-	if tok.Dark {
-		return tok.Bg
-	}
-	return tok.OnAccent
-}
+func toastPrimaryButtonTextColor(tok *kitui.Tokens) ui.Color { return ternary(tok.Dark, tok.Bg, tok.OnAccent) }
 
 func (a *Controller) setupDeferredToast(c *ui.Context) {
 	tok, s := a.tokens(), &a.integrations
 	title, desc := "尚未配置记忆提炼", "已先进入主界面，新会话暂不自动整理成记忆。完成 CLI 登录或配置模型 API 后即可开启。"
 	if s.GenerationLoaded && s.GenerationError == "" && len(s.Generation.AgentBridges) == 0 && !a.hasDetectedProcessingCLI() {
-		title = "尚未安装记忆提炼 CLI"
-		desc = "已先进入主界面，对话采集可正常使用；如需自动整理成记忆，请安装本机 CLI 或配置模型 API。"
+		title, desc = "尚未安装记忆提炼 CLI", "已先进入主界面，对话采集可正常使用；如需自动整理成记忆，请安装本机 CLI 或配置模型 API。"
 	}
 	dismiss := func() { a.setupDeferredToastDismissed = true }
 	ui.Column(c.Key("setup-deferred-toast")).Absolute().Right(sp5).Bottom(sp5).Width(360).

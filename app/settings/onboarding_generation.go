@@ -126,9 +126,10 @@ func (a *Controller) onboardingProcess(c *ui.Context) {
 		if op.IsConnection() {
 			continue
 		}
-		ui.Row(c.Key("onboarding-generation-operation-" + op.Operation)).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
+		o := op
+		ui.Row(c.Key("onboarding-generation-operation-" + o.Operation)).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
 			kitui.Text(c, tok, "配置操作结果待确认", kitui.RoleMeta).Grow(1)
-			kitui.SmallButton(c, tok, s.pendingActionLabel(op), kitui.IconRefresh, func() { a.reviewPendingGeneration(op) }).Disabled(s.Busy)
+			kitui.SmallButton(c, tok, s.pendingActionLabel(o), kitui.IconRefresh, func() { a.reviewPendingGeneration(o) }).Disabled(s.Busy)
 		})
 	}
 	if s.hasPendingGeneration() && s.Error != "" {
@@ -139,17 +140,11 @@ func (a *Controller) onboardingProcess(c *ui.Context) {
 
 func (a *Controller) onboardingGenerationCard(c *ui.Context, title, desc string, icon *ui.SVG, selected, recommended, disabled bool, choose func()) {
 	tok := a.tokens()
-	bg, stroke, iconBg, iconColor := tok.Bg, tok.Border, tok.Fill2, tok.Text2
-	if selected {
-		bg, stroke, iconBg, iconColor = tok.AccentSofter, tok.Accent, tok.AccentSoft, tok.Accent
-	}
+	bg, stroke := ternary(selected, tok.AccentSofter, tok.Bg), ternary(selected, tok.Accent, tok.Border)
+	iconBg, iconColor := ternary(selected, tok.AccentSoft, tok.Fill2), ternary(selected, tok.Accent, tok.Text2)
 	b := ui.ButtonBase(c.Key(title)).Role(ui.RoleRadio).Label(title).Selected(selected).Disabled(disabled).
 		Grow(1).Basis(0).MinWidth(0).MinHeight(110).Padding(sp3).Border(1, stroke).Radius(8).Cursor(ui.CursorPointer).OnClick(choose)
-	if disabled {
-		b.Background(bg)
-	} else {
-		b.Background(kitui.HoverColor(b, "onboarding-generation-card-bg", bg, tok.Hover))
-	}
+	b.Background(ternary(disabled, bg, kitui.HoverColor(b, "onboarding-generation-card-bg", bg, tok.Hover)))
 	kitui.ButtonPress(b, 0.99)
 	b.Children(func() {
 		ui.Column(c).FillWidth().Gap(4).Children(func() {
@@ -172,11 +167,7 @@ func (a *Controller) onboardingGenerationCard(c *ui.Context, title, desc string,
 }
 
 func onboardingGenerationRadio(tok *kitui.Tokens, c *ui.Context, selected bool) {
-	bg, stroke := ui.Transparent, tok.BorderStrong
-	if selected {
-		bg, stroke = tok.Accent, tok.Accent
-	}
-	ui.Row(c).Size(16, 16).Shrink(0).Radius(8).Border(1, stroke).Background(bg).AlignItems(ui.Center).Justify(ui.Center).Children(func() {
+	ui.Row(c).Size(16, 16).Shrink(0).Radius(8).Border(1, ternary(selected, tok.Accent, tok.BorderStrong)).Background(ternary(selected, tok.Accent, ui.Transparent)).AlignItems(ui.Center).Justify(ui.Center).Children(func() {
 		if selected {
 			ui.Icon(c, kitui.IconCheck).FontSize(12).TextColor(tok.OnAccent)
 		}
@@ -232,11 +223,9 @@ func (a *Controller) selectOnboardingGeneration(mode, kind string) {
 	}
 	g.failure, g.phase, g.validation = "", onboardingGenerationIdle, GenerationValidation{}
 	if mode == "provider" {
-		if id := s.GenerationModeSelection[mode]; id != "" {
-			if d, found := s.GenerationDrafts[id]; found {
-				a.selectGenerationProfile(id, GenerationRow{Profile: d.Profile})
-				return
-			}
+		if d, found := s.GenerationDrafts[s.GenerationModeSelection[mode]]; found {
+			a.selectGenerationProfile(s.GenerationModeSelection[mode], GenerationRow{Profile: d.Profile})
+			return
 		}
 	}
 	for _, group := range generationWorkspaceGroups(s.Generation, mode) {
@@ -259,37 +248,31 @@ func (a *Controller) selectOnboardingGeneration(mode, kind string) {
 func (a *Controller) onboardingGenerationCLIs(c *ui.Context, locked bool) {
 	tok, s := a.tokens(), &a.integrations
 	hasReady := a.firstAvailableOnboardingCLI() != ""
-	title := "用哪个 Agent 提炼"
-	if !hasReady && !a.hasDetectedProcessingCLI() {
-		title = "未检测到可用于提炼的本机 CLI"
-	}
-	kitui.Group(c, tok, title, "", func() {
+	kitui.Group(c, tok, ternary(!hasReady && !a.hasDetectedProcessingCLI(), "未检测到可用于提炼的本机 CLI", "用哪个 Agent 提炼"), "", func() {
 		kitui.GhostButton(c, tok, "重新检测", kitui.IconRefresh, func() { a.refreshLocalHosts(); a.RefreshIntegrations() }).Disabled(locked || s.Loading)
 	}, func() {
 		for _, cli := range bootstrap.RecommendedProcessingCLIs() {
-			profile, ready := s.Generation.AgentBridges[cli.Kind]
+			cl := cli
+			profile, ready := s.Generation.AgentBridges[cl.Kind]
 			ready = ready && profile.Model != ""
-			if !ready && !a.isDetectedProcessingCLI(cli.Kind) {
+			if !ready && !a.isDetectedProcessingCLI(cl.Kind) {
 				continue
 			}
-			selected := ready && s.BridgeKind == cli.Kind
-			login := map[string]string{"codex": "codex login", "pi": "pi", "traex": "traecli login", "antigravity": "agy"}[cli.Kind]
-			desc, rowTitle := "尚未登录 · "+cli.LoginHint, cli.DisplayName
+			selected := ready && s.BridgeKind == cl.Kind
+			login := map[string]string{"codex": "codex login", "pi": "pi", "traex": "traecli login", "antigravity": "agy"}[cl.Kind]
+			desc, rowTitle := ternary(ready, generationDefaultModel(s.Generation, cl.Kind)+" · 已登录", "尚未登录 · "+cl.LoginHint), ternary(ready, cl.DisplayName, "")
 			var titleExtra func()
-			if ready {
-				desc = generationDefaultModel(s.Generation, cli.Kind) + " · 已登录"
-			} else {
-				rowTitle = ""
-				titleExtra = func() { ui.Text(c, cli.DisplayName).FontSize(fsBody).FontWeight(500).TextColor(tok.Text3) }
+			if !ready {
+				titleExtra = func() { ui.Text(c, cl.DisplayName).FontSize(fsBody).FontWeight(500).TextColor(tok.Text3) }
 			}
 			kitui.Row(c, tok, kitui.RowOptions{
-				Key: "onboarding-cli-" + cli.Kind, Title: rowTitle, TitleExtra: titleExtra, Desc: desc,
-				Clickable: ready && !locked, HideChevron: true, Label: "使用 " + cli.DisplayName + " 提炼",
-				OnClick: func() { a.chooseOnboardingGeneration("agent_bridge", cli.Kind) },
+				Key: "onboarding-cli-" + cl.Kind, Title: rowTitle, TitleExtra: titleExtra, Desc: desc,
+				Clickable: ready && !locked, HideChevron: true, Label: "使用 " + cl.DisplayName + " 提炼",
+				OnClick: func() { a.chooseOnboardingGeneration("agent_bridge", cl.Kind) },
 				Leading: func() {
 					ui.Row(c).Gap(sp2).AlignItems(ui.Center).Children(func() {
 						onboardingGenerationRadio(tok, c, selected)
-						icon := ui.Image(c, agentOriginalIcon(cli.Kind)).Size(24, 24).Fit(ui.Contain)
+						icon := ui.Image(c, agentOriginalIcon(cl.Kind)).Size(24, 24).Fit(ui.Contain)
 						if !ready {
 							icon.Opacity(0.45)
 						}
@@ -301,8 +284,8 @@ func (a *Controller) onboardingGenerationCLIs(c *ui.Context, locked bool) {
 					} else if !ready {
 						kitui.SmallButton(c, tok, "复制登录命令", kitui.IconCopy, func() {
 							c.WriteClipboard(login)
-							a.showOnboardingToast("已复制 " + cli.DisplayName + " 登录命令")
-						}).Label("复制 " + cli.DisplayName + " 登录命令")
+							a.showOnboardingToast("已复制 " + cl.DisplayName + " 登录命令")
+						}).Label("复制 " + cl.DisplayName + " 登录命令")
 					}
 				},
 			})
@@ -329,12 +312,8 @@ func (a *Controller) onboardingGenerationAPI(c *ui.Context, locked bool) {
 	field := func(width float32, label, key string, value *string, placeholder string, password bool) {
 		ui.Column(c.Key("onboarding-api-field-" + key)).Width(width).Gap(4).Children(func() {
 			ui.Text(c, label).FontSize(fsFootnote).TextColor(tok.Text2)
-			inputLabel := label
-			if key == "model" {
-				inputLabel = "模型 ID"
-			}
 			input := ui.TextInput(c.Key(fmt.Sprintf("%s-%d", key, s.KeyEpoch)), value).
-				Label(inputLabel).Placeholder(placeholder).FillWidth().Height(32).Font(kitui.FontMono).FontSize(fsFootnote).Disabled(locked).OnSubmit(func() {})
+				Label(ternary(key == "model", "模型 ID", label)).Placeholder(placeholder).FillWidth().Height(32).Font(kitui.FontMono).FontSize(fsFootnote).Disabled(locked).OnSubmit(func() {})
 			if key == "model" && g.focusModel {
 				input.Focus()
 				g.focusModel = false
@@ -362,18 +341,10 @@ func (a *Controller) onboardingGenerationAPI(c *ui.Context, locked bool) {
 		})
 		field(onboardingWidth, "接口地址", "endpoint", &s.Endpoint, "https://…", false)
 		if s.ProviderLabel != "Ollama" {
-			placeholder := "只保存在本机受管凭据中"
-			if s.CredentialConfigured {
-				placeholder = "已保存时留空保留"
-			}
-			field(onboardingWidth, "API Key", "key", &s.APIKey, placeholder, true)
+			field(onboardingWidth, "API Key", "key", &s.APIKey, ternary(s.CredentialConfigured, "已保存时留空保留", "只保存在本机受管凭据中"), true)
 		}
 		kitui.Text(c, tok, onboardingAPITransferHint(s.ProviderLabel, s.Endpoint), kitui.RoleMeta).TextColor(tok.Text2)
-		disclosure := kitui.IconChev
-		if g.advanced {
-			disclosure = kitui.IconDown
-		}
-		kitui.GhostButton(c, tok, "高级参数（采样温度、最大输出 Token，留空即不发送）", disclosure, func() { g.advanced = !g.advanced }).AlignSelf(ui.Start)
+		kitui.GhostButton(c, tok, "高级参数（采样温度、最大输出 Token，留空即不发送）", ternary(g.advanced, kitui.IconDown, kitui.IconChev), func() { g.advanced = !g.advanced }).AlignSelf(ui.Start)
 		if g.advanced {
 			ui.Row(c).FillWidth().Gap(sp3).Children(func() {
 				field(halfWidth, "采样温度", "temperature", &s.Temperature, "未设置", false)
@@ -405,12 +376,8 @@ func (a *Controller) onboardingProcessAction() (string, bool, func()) {
 	blocked := !a.environment.RuntimeStarted || a.environment.staleRuntimeOwner() || a.environment.Busy ||
 		s.Busy || s.Loading || !a.canDispatch() || !s.generationReady() ||
 		a.environment.RuntimePreparation.ConfigPath == "" || s.hasPendingGeneration() || generationValidationActive(s.Validation)
-	label := "验证并启用"
-	if g.failure != "" {
-		label = "重新验证"
-		if g.phase == onboardingActivating && g.activationRef != nil {
-			return "核对启用结果", blocked, a.runOnboardingGeneration
-		}
+	if g.failure != "" && g.phase == onboardingActivating && g.activationRef != nil {
+		return "核对启用结果", blocked, a.runOnboardingGeneration
 	}
 	profile := s.draftProfile()
 	eligible := profile.Mode == "agent_bridge" && s.availableProcessingBridge(profile.BridgeKind) && profile.Model != ""
@@ -418,7 +385,7 @@ func (a *Controller) onboardingProcessAction() (string, bool, func()) {
 		eligible = profile.Model != "" && profile.Endpoint != "" && s.generationParameterError() == nil &&
 			(profile.Provider == "ollama" || strings.TrimSpace(s.APIKey) != "" || s.CredentialConfigured)
 	}
-	return label, blocked || !eligible, a.runOnboardingGeneration
+	return ternary(g.failure != "", "重新验证", "验证并启用"), blocked || !eligible, a.runOnboardingGeneration
 }
 
 func (a *Controller) onboardingProcessEditAction() func() {
@@ -445,11 +412,7 @@ func (a *Controller) onboardingGenerationProgress(c *ui.Context) {
 	slow := g.phase == onboardingValidating && g.failure == "" && elapsed >= 15*time.Second
 	progress := ui.Column(c.Key("onboarding-generation-progress")).FillWidth().Radius(8).Background(tok.Fill1).Padding(sp4).Gap(sp1).Role(ui.RoleStatus).Children(func() {
 		a.onboardingGenerationProgressRow(c, onboardingSaving, "保存配置", "")
-		timing := ""
-		if g.phase >= onboardingValidating {
-			timing = fmt.Sprintf("%.1f 秒", elapsed.Seconds())
-		}
-		a.onboardingGenerationProgressRow(c, onboardingValidating, "发送一次简短测试请求", timing)
+		a.onboardingGenerationProgressRow(c, onboardingValidating, "发送一次简短测试请求", ternary(g.phase >= onboardingValidating, fmt.Sprintf("%.1f 秒", elapsed.Seconds()), ""))
 		if slow {
 			ui.Row(c).Gap(sp2).AlignItems(ui.Center).Children(func() {
 				kitui.Text(c, tok, "响应较慢… 模型或网络仍在处理。", kitui.RoleMeta).TextColor(tok.Warning)
@@ -464,15 +427,9 @@ func (a *Controller) onboardingGenerationProgress(c *ui.Context) {
 		if diagnostic := generationValidationDiagnosticLine(g.validation); diagnostic != "" {
 			kitui.Text(c, tok, diagnostic, kitui.RoleMeta)
 		}
-		if suggestion := generationValidationNextStep(g.validation); suggestion != "" {
-			kitui.Text(c, tok, suggestion, kitui.RoleMeta)
-		} else if g.phase > onboardingSaving && g.phase < onboardingActivating {
-			kitui.Text(c, tok, "已保留当前保存的配置，可以核对模型权限、凭据和服务状态后重试。", kitui.RoleMeta)
-		} else if g.phase == onboardingActivating {
-			kitui.Text(c, tok, "已保留配置与启用回执，可核对原启用结果。", kitui.RoleMeta)
-		} else {
-			kitui.Text(c, tok, "请检查填写的模型、接口地址和凭据。", kitui.RoleMeta)
-		}
+		fallback := ternary(g.phase == onboardingActivating, "已保留配置与启用回执，可核对原启用结果。",
+			ternary(g.phase > onboardingSaving, "已保留当前保存的配置，可以核对模型权限、凭据和服务状态后重试。", "请检查填写的模型、接口地址和凭据。"))
+		kitui.Text(c, tok, firstNonEmptyText(generationValidationNextStep(g.validation), fallback), kitui.RoleMeta)
 	})
 	if g.shownPhase != g.phase || g.shownFailure != g.failure || (slow && !g.shownSlow) {
 		g.shownPhase, g.shownFailure, g.shownSlow = g.phase, g.failure, slow
@@ -523,10 +480,8 @@ func (a *Controller) runOnboardingGeneration() {
 	}
 	update := a.dispatch
 	run := onboardingGenerationRun{client: client, directory: s.Generation, operations: a.generationOperationsDir()}
-	profile, id, key := s.draftProfile(), s.ProfileID, s.APIKey
-	if profile.Provider == "ollama" {
-		key = ""
-	}
+	profile, id := s.draftProfile(), s.ProfileID
+	key := ternary(profile.Provider == "ollama", "", s.APIKey)
 	if g.phase == onboardingActivating {
 		run.phase, run.ref, run.directory = onboardingActivating, g.activationRef, g.activationDirectory
 	} else if g.phase > onboardingSaving && s.cleanSaved() {
@@ -535,10 +490,8 @@ func (a *Controller) runOnboardingGeneration() {
 	}
 	s.Busy, s.Loading = true, false
 	s.Request++
-	g.phase, g.failure, g.validation, g.stopping = onboardingSaving, "", GenerationValidation{}, false
-	if run.phase == onboardingActivating {
-		g.phase = onboardingActivating
-	} else {
+	g.phase, g.failure, g.validation, g.stopping = ternary(run.phase == onboardingActivating, onboardingActivating, onboardingSaving), "", GenerationValidation{}, false
+	if run.phase != onboardingActivating {
 		g.validationElapsed = 0
 	}
 	validationCtx, cancel := context.WithCancel(context.Background())
@@ -919,21 +872,18 @@ func (a *Controller) firstGenerationEnableBlocker() string {
 		return "草稿已保存，请先进行真实验证。"
 	}
 	next := s.Generation.Next
-	if next == nil || (s.Editor && *next != *s.Saved) {
+	switch {
+	case next == nil || (s.Editor && *next != *s.Saved):
 		return "请先将当前配置设为待启用。"
-	}
-	if !s.Generation.validated(next) {
+	case !s.Generation.validated(next):
 		return "待启用配置尚未通过真实验证。"
-	}
-	if !a.generationCanUse(next) {
+	case !a.generationCanUse(next):
 		return "待启用配置的本机 CLI 当前不可用，请重新检测。"
 	}
 	return ""
 }
 
-func generationValidationActive(v GenerationValidation) bool {
-	return v.Status == "queued" || v.Status == "running"
-}
+func generationValidationActive(v GenerationValidation) bool { return v.Status == "queued" || v.Status == "running" }
 
 func generationValidationCanFinish(v GenerationValidation) bool {
 	return v.Status == "passed" || v.Status == "failed" ||
@@ -946,19 +896,10 @@ var generationPhaseLabels = map[string]string{
 }
 
 func generationValidationStageLabel(v GenerationValidation) string {
-	switch v.Status {
-	case "queued":
-		return "验证已登记，正在等待执行"
-	case "running":
+	if v.Status == "running" {
 		return firstNonEmptyText(generationPhaseLabels[v.Phase], "正在验证")
-	case "passed":
-		return "验证通过"
-	case "failed":
-		return "验证未通过"
-	case "result_unknown":
-		return "验证结果未确认"
 	}
-	return ""
+	return map[string]string{"queued": "验证已登记，正在等待执行", "passed": "验证通过", "failed": "验证未通过", "result_unknown": "验证结果未确认"}[v.Status]
 }
 
 func generationValidationElapsed(now, started time.Time, v GenerationValidation) time.Duration {
@@ -1070,15 +1011,14 @@ func (a *Controller) retryGenerationValidation() {
 	}
 	var cleared *generationUIOperation
 	if s.Validation.Status == "result_unknown" && s.ValidationOperation != "" {
-		for _, pending := range s.PendingOperations {
-			if pending.Kind == "validations" && pending.Operation == s.ValidationOperation && pending.Profile == s.Saved.ID {
-				cp := pending
-				if !a.finishGenerationOperation(pending.Operation) {
-					return
-				}
-				cleared = &cp
-				break
+		if i := slices.IndexFunc(s.PendingOperations, func(p generationUIOperation) bool {
+			return p.Kind == "validations" && p.Operation == s.ValidationOperation && p.Profile == s.Saved.ID
+		}); i >= 0 {
+			cp := s.PendingOperations[i]
+			if !a.finishGenerationOperation(cp.Operation) {
+				return
 			}
+			cleared = &cp
 		}
 	}
 	beforeOp := s.ValidationOperation
