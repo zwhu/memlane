@@ -2,9 +2,11 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/zwhu/memlane/core/domain"
 	"log"
 	"os"
 	"path/filepath"
@@ -22,18 +24,18 @@ var deprecatedEmbeddingWarnOnce sync.Once
 type runtimeConfig struct {
 	Engine              string            `json:"engine,omitempty"`
 	Embedding           json.RawMessage   `json:"embedding,omitempty"`
-	ExplicitStore       string                  `json:"-"`
-	ExplicitGateway     string                  `json:"-"`
-	Path                string                  `json:"-"`
-	StoreRoot           string                  `json:"store_root"`
-	OfficialData        string                  `json:"official_data"`
-	GatewayURL          string                  `json:"gateway_url"`
-	ControlURL          string                  `json:"control_url"`
-	ManagementTokenFile string                  `json:"management_token_file"`
-	EngineWorkDir       string                  `json:"engine_work_dir"`
-	CompletionTokenFile string                  `json:"completion_token_file"`
-	OutputLanguage      string                  `json:"output_language"`
-	AgentKeyFiles       map[string]string       `json:"agent_key_files"`
+	ExplicitStore       string            `json:"-"`
+	ExplicitGateway     string            `json:"-"`
+	Path                string            `json:"-"`
+	StoreRoot           string            `json:"store_root"`
+	OfficialData        string            `json:"official_data"`
+	GatewayURL          string            `json:"gateway_url"`
+	ControlURL          string            `json:"control_url"`
+	ManagementTokenFile string            `json:"management_token_file"`
+	EngineWorkDir       string            `json:"engine_work_dir"`
+	CompletionTokenFile string            `json:"completion_token_file"`
+	OutputLanguage      string            `json:"output_language"`
+	AgentKeyFiles       map[string]string `json:"agent_key_files"`
 	Control             struct {
 		URL                 string            `json:"url"`
 		ManagementTokenFile string            `json:"management_token_file"`
@@ -127,7 +129,6 @@ type resolvedRuntime struct {
 	Engine             string
 	CanonicalStoreRoot string
 	GovernanceDBPath   string
-	NativeDBPath       string
 	GatewayURL         string
 	OwnerLockDir       string
 }
@@ -183,7 +184,6 @@ func resolveRuntime(cfg runtimeConfig) (resolvedRuntime, error) {
 		}
 		result.Engine = "native"
 		result.CanonicalStoreRoot = root
-		result.NativeDBPath = filepath.Join(root, "memory.sqlite3")
 	case "cognee":
 		return resolvedRuntime{}, errors.New("cognee engine has been retired; Memlane now uses the built-in Go native engine")
 	default:
@@ -192,6 +192,23 @@ func resolveRuntime(cfg runtimeConfig) (resolvedRuntime, error) {
 	result.GovernanceDBPath = filepath.Join(result.CanonicalStoreRoot, "memlane.sqlite3")
 	result.OwnerLockDir = result.CanonicalStoreRoot
 	return result, nil
+}
+
+// refuseLegacyRuntimeStore checks the source before any runtime database is opened.
+func refuseLegacyRuntimeStore(ctx context.Context, root string) error {
+	current := filepath.Join(root, "memlane.sqlite3")
+	unified, err := domain.IsUnifiedDatabase(ctx, current)
+	if err != nil || unified {
+		return err
+	}
+	for _, path := range []string{current, filepath.Join(root, "memory.sqlite3")} {
+		if _, err := os.Lstat(path); err == nil {
+			return fmt.Errorf("pre-v30 database requires memlane setup migrate-v30 before startup: %w", domain.ErrConflict)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
 }
 
 func validateNativeAncestors(root string) error {

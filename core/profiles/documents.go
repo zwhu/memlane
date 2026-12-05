@@ -58,23 +58,12 @@ func (s *Service) save(ctx context.Context, row domain.UserProfile, body string)
 		!matches(item.ContentHash) {
 		return fail(err)
 	}
-	body, err = s.itemBody(ctx, scope, receipt.DocumentID, item)
-	if err != nil || body != "" && body != marked ||
+	body = item.Content
+	if body != "" && body != marked ||
 		body == "" && item.ContentHash == "" && (receipt.Deduplicated || receipt.ContentHash == "") {
-		return fail(err)
+		return fail(nil)
 	}
 	return domain.DocumentRef{DatasetID: scope.DatasetID, DataID: receipt.DocumentID}, digest, nil
-}
-
-func (s *Service) itemBody(ctx context.Context, scope engine.Scope, id string, item engine.Item) (string, error) {
-	if item.Content != "" || item.RawDataLocation == "" {
-		return item.Content, nil
-	}
-	if reader, ok := engine.AsCatalogProjector(s.cfg.Engine); ok {
-		return reader.ReadLocalBody(ctx, engine.LocalBodyRef{DatasetID: scope.DatasetID, DocumentID: id,
-			Location: item.RawDataLocation, MimeType: item.MimeType, MaxBytes: MaxDocumentBytes + 4096})
-	}
-	return "", nil
 }
 
 func stripMarker(body string) string {
@@ -113,10 +102,7 @@ func (s *Service) Get(ctx context.Context, source string) (domain.UserProfile, s
 	if err != nil {
 		return row, "", err
 	}
-	body, err := s.itemBody(ctx, scope, row.Document.DataID, item)
-	if err != nil {
-		return row, "", err
-	}
+	body := item.Content
 	body = stripMarker(body)
 	return row, body, validateBody(body)
 }

@@ -77,14 +77,21 @@ func requireExtractionCompletion(t *testing.T, err error, want string) {
 	if got := extractionTransportUnconfirmed(err); got != (want == "unknown") {
 		t.Errorf("unconfirmed(%v) = %t, want state %q", err, got, want)
 	}
-	state, message := extractionCompletion(engine.ExtractResult{}, err, nil)
+	phase, code := unifiedExtractionOutcome(t.Context(), engine.ExtractResult{}, err)
+	state := "failed"
+	switch phase {
+	case "queued", "retry_backoff":
+		state = "queued"
+	case "unknown":
+		state = "unknown"
+	}
 	if state != want {
-		t.Errorf("completion(%v) = (%q, %q), want %q", err, state, message, want)
+		t.Errorf("completion(%v) = (%q, %q), want %q", err, state, code, want)
 	}
 	if want == "unknown" && isRetryableEnginePause(err) {
 		t.Errorf("unconfirmed error is retryable: %v", err)
 	}
-	requireSecretFree(t, message, sanitizeError(err))
+	requireSecretFree(t, code, sanitizeError(err))
 }
 
 func requireSecretFree(t *testing.T, messages ...string) {
@@ -129,12 +136,13 @@ func twoGroupExtractionPersistsUnknown(t *testing.T, immediate bool, failureCode
 	calls := 0
 	var runner *extractionContractEngine
 	s, store, _ := testServer(t, func(cfg *Config) {
-		cfg.SessionExtractFallback = 24 * time.Hour
+		if !immediate {
+			cfg.SessionExtractFallback = 24 * time.Hour
+		}
 		runner = &extractionContractEngine{fakeEngine: cfg.Engine.(*fakeEngine), extract: func(callCtx context.Context, req engine.ExtractRequest) (engine.ExtractResult, error) {
 			calls++
 			must(t, callCtx.Err())
-			if req.AuthorizeWork == nil || req.AuthorizeResult == nil || req.GuardPublication == nil ||
-				req.AuthorizeSessionWork == nil || req.AuthorizeSessionResult == nil || req.GuardSessionPublication == nil {
+			if req.AuthorizeWork == nil || req.AuthorizeResult == nil || req.OnGroupCommitTx == nil || req.PrepareGroupCommit == nil {
 				t.Fatal("session request lacks authorization hooks")
 			}
 			must(t, req.AuthorizeWork(callCtx))
@@ -148,31 +156,18 @@ func twoGroupExtractionPersistsUnknown(t *testing.T, immediate bool, failureCode
 		cfg.Engine = runner
 	})
 	must(t, setExtractionContractAccess(ctx, store, domain.AccessMaintain))
-	if immediate {
-		item := enqueueExtractionContractRemember(t, store, "qa", "capture_qa", `{"content":{"question":"q","answer":"a"}}`, true)
-		must(t, store.ConfirmCaptureStored(ctx, item, "entry-qa", "doc-qa"))
-		confirmed, err := runImmediateCaptureExtraction(ctx, store, runner, []domain.CaptureInboxItem{item},
-			engine.ExtractRequest{Scope: engine.Scope{DatasetID: "ds"}, Mode: engine.ExtractModeSessions, SessionIDs: []string{item.SessionID}}, false)
-		if len(confirmed) != 0 || !errors.Is(err, errExtractionResultUnconfirmed) {
-			t.Fatalf("immediate extraction = (%+v, %v)", confirmed, err)
-		}
-	} else {
-		captureCompletedQA(t, s, "p", "session", "qa")
-		processExpectedInboxWork(t, s)
+	captureCompletedQA(t, s, "p", "session", "qa")
+	processExpectedInboxWork(t, s)
+	if !immediate {
 		agentRequest(t, s, "/session-end", `{"project_id":"p","session_id":"session"}`, http.StatusAccepted)
-		job, err := store.ClaimNextSessionFlushExcludingDatasets(ctx, nil)
-		must(t, err)
-		worked, err := s.Inbox().finishSessionFlushJob(ctx, job)
-		must(t, err)
-		if !worked {
-			t.Fatal("session flush did not settle the dispatched attempt")
-		}
+		processExpectedInboxWork(t, s)
 	}
 	must(t, ctx.Err())
 	var unknown bool
 	var phase, settledAt, extractError, lastError string
-	must(t, store.DB().QueryRowContext(ctx, `SELECT extract_result_unknown,extract_work_phase,extract_engine_result_at,extract_error,last_error
-		FROM capture_messages WHERE session_id='session' AND message_id='qa'`).Scan(&unknown, &phase, &settledAt, &extractError, &lastError))
+	must(t, store.DB().QueryRowContext(ctx, `SELECT extract_result_unknown,extract_phase,coalesce(json_extract(meta_json,'$.extract_engine_result_at'),''),
+ coalesce(json_extract(meta_json,'$.extract_error_code'),''),''
+ FROM messages WHERE session_id='session' AND json_extract(meta_json,'$.message_id')='qa'`).Scan(&unknown, &phase, &settledAt, &extractError, &lastError))
 	if calls != 1 || !unknown || phase != "dispatched" || settledAt != "" || extractError == "" {
 		t.Fatalf("calls=%d unknown=%t phase=%q result_at=%q extract_error=%q", calls, unknown, phase, settledAt, extractError)
 	}
@@ -183,19 +178,32 @@ func setExtractionContractAccess(ctx context.Context, store *domain.Store, acces
 	return store.SetACLOverride(ctx, domain.ACLOverride{TargetKind: "project", TargetID: "p", AgentID: "agent", Access: &access})
 }
 
-func enqueueExtractionContractRemember(t *testing.T, store *domain.Store, id, kind, payload string, inline bool) domain.CaptureInboxItem {
+func enqueueExtractionContractWork(t *testing.T, store *domain.Store, agent, id, kind, mode string, explicit bool) string {
 	t.Helper()
-	item := domain.CaptureInboxItem{
-		ID: id, ProjectID: "p", DatasetID: "ds", AgentID: "agent", SessionID: "session",
-		MessageID: id, CaptureKey: "key-" + id, Kind: kind, PayloadJSON: payload,
+	content := `"note"`
+	purpose := "document"
+	switch kind {
+	case "capture_qa":
+		content, purpose = `{"question":"q","answer":"a"}`, "qa"
+	case "capture_trace":
+		content, purpose = `{"tool_name":"read"}`, "tool_evidence"
 	}
-	out, err := store.SubmitRememberCapture(t.Context(), domain.EnqueueCaptureInput{
-		Inbox: item,
-		Receipt: domain.CaptureReceipt{CaptureKey: item.CaptureKey, UserID: "owner", DatasetID: item.DatasetID, SessionID: item.SessionID,
-			MessageID: item.MessageID, PayloadSHA256: "digest-" + id, EntryType: kind},
-	}, nil, inline)
+	task, _, err := store.EnqueueGatewayCaptureWithPurpose(t.Context(), domain.UnifiedMessage{
+		TaskID: id, CaptureKey: "key-" + id, NativeIdempotencyKey: "key-" + id,
+		DatasetID: "ds", ProjectID: "p", SessionID: "session", AgentID: agent, UserID: agent,
+		Kind: kind, DeliveryPurpose: purpose, ArchiveState: "available", ExtractPhase: "awaiting_capture",
+		PayloadJSON: fmt.Sprintf(`{"content":%s,"source_meta":{"session_id":"session"}}`, content),
+		MetaJSON:    fmt.Sprintf(`{"automatic":false,"explicit_remember":%t,"extract_mode":%q}`, explicit, mode),
+		EventAt:     domain.NowUTCMicro(),
+	}, false)
 	must(t, err)
-	return out.InboxItem
+	return task
+}
+
+func extractionContractPhase(t *testing.T, store *domain.Store, task string) (capture, phase string, unknown bool) {
+	t.Helper()
+	must(t, store.Reader().QueryRowContext(t.Context(), `SELECT capture_phase,extract_phase,extract_result_unknown FROM messages WHERE task_id=?`, task).Scan(&capture, &phase, &unknown))
+	return
 }
 
 func TestInboxConflictReviewAutomaticAndManualModes(t *testing.T) {
@@ -226,15 +234,14 @@ func TestInboxConflictReviewAutomaticAndManualModes(t *testing.T) {
 	if worked || len(requests) != 1 {
 		t.Fatalf("exhausted dirty dataset retriggered automatic review: worked=%t requests=%d", worked, len(requests))
 	}
-	item := enqueueExtractionContractRemember(t, store, "manual", "document", `{"content":"note","extract_mode":"conflict_review"}`, false)
+	task := enqueueExtractionContractWork(t, store, "agent", "manual", "document", "conflict_review", true)
 	processExpectedInboxWork(t, s)
 	if len(requests) != 2 || requests[1].Mode != engine.ExtractModeConflictReview || requests[1].AutomaticConflictReview {
 		t.Fatalf("manual conflict review requests: %+v", requests)
 	}
-	detail, err := store.GetCaptureTaskDetail(ctx, item.ID)
-	must(t, err)
-	if detail.Item.Status != "succeeded" {
-		t.Fatalf("manual review status: %+v", detail)
+	_, phase, unknown := extractionContractPhase(t, store, task)
+	if phase != "reviewed_empty" || unknown {
+		t.Fatalf("manual review phase=%s unknown=%t", phase, unknown)
 	}
 }
 
@@ -251,20 +258,20 @@ func TestInboxDocumentRevocationBlocksIngestOrExtraction(t *testing.T) {
 			s, store, fake := testServer(t, nil)
 			ctx := t.Context()
 			must(t, setExtractionContractAccess(ctx, store, domain.AccessMaintain))
-			item := enqueueExtractionContractRemember(t, store, "document", "document", `{"content":"note"}`, tc.saved)
+			task := enqueueExtractionContractWork(t, store, "agent", "document", "document", "", true)
 			if tc.saved {
-				must(t, store.ConfirmCaptureAndHandoff(ctx, item, "entry", "doc"))
+				work, err := store.NextGatewayWork(ctx)
+				must(t, err)
+				if len(work) != 1 {
+					t.Fatalf("expected one delivery: %v", work)
+				}
+				must(t, store.FinishGatewayDelivery(ctx, work[0], "entry", "doc", "hash"))
 			}
 			must(t, setExtractionContractAccess(ctx, store, tc.access))
 			processExpectedInboxWork(t, s)
-			detail, err := store.GetCaptureTaskDetail(ctx, item.ID)
-			must(t, err)
-			var startedAt string
-			must(t, store.DB().QueryRowContext(ctx, `SELECT extract_request_started_at FROM capture_messages WHERE id=?`, item.ID).Scan(&startedAt))
-			if len(fake.ingest) != 0 || len(fake.extract) != 0 || detail.Item.Status != "failed" ||
-				detail.ExtractResultUnknown || detail.ExtractEngineResultAt != "" || startedAt != "" {
-				t.Fatalf("revoked document crossed request boundary: ingest=%d extract=%d started=%q task=%+v",
-					len(fake.ingest), len(fake.extract), startedAt, detail)
+			capture, phase, unknown := extractionContractPhase(t, store, task)
+			if len(fake.ingest) != 0 || len(fake.extract) != 0 || phase != "failed_permanent" || unknown {
+				t.Fatalf("revoked document crossed request boundary: ingest=%d extract=%d capture=%s phase=%s unknown=%t", len(fake.ingest), len(fake.extract), capture, phase, unknown)
 			}
 		})
 	}
@@ -273,11 +280,11 @@ func TestInboxDocumentRevocationBlocksIngestOrExtraction(t *testing.T) {
 func TestInboxDocumentRevocationBlocksPublication(t *testing.T) {
 	for _, access := range []domain.AccessLevel{domain.AccessRead, domain.AccessNone} {
 		t.Run(string(access), func(t *testing.T) {
-			calls, publishes := 0, 0
+			calls := 0
 			var store *domain.Store
 			s, settings, _ := testServer(t, func(cfg *Config) {
 				cfg.Engine = &extractionContractEngine{fakeEngine: cfg.Engine.(*fakeEngine), extract: func(ctx context.Context, req engine.ExtractRequest) (engine.ExtractResult, error) {
-					if req.Mode != engine.ExtractModeDocuments || req.AuthorizeWork == nil || req.AuthorizeResult == nil || req.GuardPublication == nil {
+					if req.Mode != engine.ExtractModeDocuments || req.AuthorizeWork == nil || req.AuthorizeResult == nil || req.OnDocCommitTx == nil {
 						t.Fatalf("document request lacks live authorization: %+v", req)
 					}
 					must(t, req.AuthorizeWork(ctx))
@@ -287,23 +294,20 @@ func TestInboxDocumentRevocationBlocksPublication(t *testing.T) {
 					if err := req.AuthorizeResult(ctx); !errors.Is(err, domain.ErrForbidden) {
 						t.Fatalf("result recheck = %v, want forbidden", err)
 					}
-					err := req.GuardPublication(ctx, func() error { publishes++; return nil })
-					if !errors.Is(err, domain.ErrForbidden) {
-						t.Fatalf("publication guard = %v, want forbidden", err)
-					}
-					return engine.ExtractResult{ModelCalls: 1}, err
+					return engine.ExtractResult{ModelCalls: 1}, req.AuthorizeResult(ctx)
 				}}
 			})
 			store = settings
 			ctx := t.Context()
 			must(t, setExtractionContractAccess(ctx, store, domain.AccessMaintain))
-			item := enqueueExtractionContractRemember(t, store, "document", "document", `{"content":"note"}`, false)
-			processExpectedInboxWork(t, s)
-			detail, err := store.GetCaptureTaskDetail(ctx, item.ID)
-			must(t, err)
-			if calls != 1 || publishes != 0 || detail.Item.Status != "failed" || detail.ExtractWorkPhase != "failed" ||
-				detail.ExtractEngineResultAt != "" || detail.ExtractResultUnknown {
-				t.Fatalf("publication after revocation: calls=%d publishes=%d task=%+v", calls, publishes, detail)
+			task := enqueueExtractionContractWork(t, store, "agent", "document", "document", "", true)
+			worked, err := s.Inbox().ProcessOnce(ctx)
+			if !worked || !errors.Is(err, domain.ErrForbidden) {
+				t.Fatalf("publication after revocation: worked=%t err=%v", worked, err)
+			}
+			_, phase, unknown := extractionContractPhase(t, store, task)
+			if calls != 1 || phase != "failed_permanent" || unknown {
+				t.Fatalf("publication after revocation: calls=%d phase=%s unknown=%t", calls, phase, unknown)
 			}
 		})
 	}
@@ -317,30 +321,22 @@ func TestInboxExplicitRememberRoutingWithDeferredHookQA(t *testing.T) {
 	must(t, setExtractionContractAccess(ctx, store, domain.AccessMaintain))
 	captureCompletedQA(t, s, "p", "hook-session", "hook")
 	processExpectedInboxWork(t, s)
-	job, err := store.GetSessionFlushJob(ctx, "ds", "hook-session")
-	must(t, err)
-	if job.Status != "pending" || job.ReadyAt == "" || len(fake.extract) != 0 {
-		t.Fatalf("Hook QA did not defer: job=%+v extracts=%d", job, len(fake.extract))
+	var phase, readyAt string
+	must(t, store.Reader().QueryRowContext(ctx, `SELECT extract_phase,extract_ready_at FROM messages WHERE session_id='hook-session'`).Scan(&phase, &readyAt))
+	if phase != "queued" || readyAt == "" || len(fake.extract) != 0 {
+		t.Fatalf("hook QA did not defer: phase=%s ready=%q extracts=%d", phase, readyAt, len(fake.extract))
 	}
-
-	trace := enqueueExtractionContractRemember(t, store, "trace", "capture_trace", `{"content":{"tool_name":"read"},"engine_user_id":""}`, false)
+	trace := enqueueExtractionContractWork(t, store, "agent", "trace", "capture_trace", "", true)
 	processExpectedInboxWork(t, s)
-	traceDetail, err := store.GetCaptureTaskDetail(ctx, trace.ID)
-	must(t, err)
-	if traceDetail.Item.Status != "succeeded" || traceDetail.ExtractWorkPhase != "not_required" || len(fake.extract) != 0 {
-		t.Fatalf("explicit trace did not complete without extraction: task=%+v calls=%d", traceDetail, len(fake.extract))
+	capture, phase, unknown := extractionContractPhase(t, store, trace)
+	if capture != "saved" || phase != "reviewed_empty" || unknown || len(fake.extract) != 0 {
+		t.Fatalf("explicit trace called extraction: capture=%s phase=%s unknown=%t requests=%v", capture, phase, unknown, fake.extract)
 	}
-	if _, err := store.GetSessionFlushJob(ctx, "ds", trace.SessionID); !errors.Is(err, domain.ErrNotFound) {
-		t.Fatalf("explicit trace unexpectedly scheduled session extraction: %v", err)
-	}
-
-	qa := enqueueExtractionContractRemember(t, store, "explicit", "capture_qa", `{"content":{"question":"q","answer":"a"},"engine_user_id":""}`, false)
+	qa := enqueueExtractionContractWork(t, store, "agent", "explicit", "capture_qa", "", true)
 	processExpectedInboxWork(t, s)
-	qaDetail, err := store.GetCaptureTaskDetail(ctx, qa.ID)
-	must(t, err)
-	if len(fake.extract) != 1 || fake.extract[0].Mode != engine.ExtractModeSessions || fake.extract[0].Scope.UserID != "" ||
-		qaDetail.Item.Status != "succeeded" || qaDetail.ExtractWorkPhase != "succeeded" {
-		t.Fatalf("explicit QA did not extract immediately: task=%+v requests=%+v", qaDetail, fake.extract)
+	capture, phase, unknown = extractionContractPhase(t, store, qa)
+	if len(fake.extract) != 1 || fake.extract[0].Mode != engine.ExtractModeSessions || fake.extract[0].Scope.UserID != "" || capture != "saved" || phase != "reviewed_empty" || unknown {
+		t.Fatalf("explicit QA did not extract immediately: capture=%s phase=%s unknown=%t requests=%v", capture, phase, unknown, fake.extract)
 	}
 }
 
@@ -348,34 +344,26 @@ func TestInboxDirectSessionQACoalescingIsolatesActorAndOrigin(t *testing.T) {
 	s, store, fake := testServer(t, nil)
 	ctx := t.Context()
 	must(t, setExtractionContractAccess(ctx, store, domain.AccessMaintain))
-	const payload = `{"engine_user_id":"","content":{"question":"q","answer":"a"}}`
-	head := enqueueExtractionContractRemember(t, store, "head", "capture_qa", payload, true)
-	sameOrigin := enqueueExtractionContractRemember(t, store, "same-origin", "capture_qa", payload, false)
-	otherOrigin, err := store.EnqueueInboxItem(ctx, domain.CaptureInboxItem{
-		ID: "other-origin", ProjectID: head.ProjectID, DatasetID: head.DatasetID, AgentID: head.AgentID,
-		SessionID: head.SessionID, MessageID: "other-origin-message", Kind: head.Kind, PayloadJSON: payload,
-	})
-	must(t, err)
-	otherActor, err := store.EnqueueInboxItem(ctx, domain.CaptureInboxItem{
-		ID: "other-actor", ProjectID: head.ProjectID, DatasetID: head.DatasetID, AgentID: "different-agent",
-		SessionID: head.SessionID, MessageID: "other-actor-message", Kind: head.Kind, PayloadJSON: head.PayloadJSON,
-	})
-	must(t, err)
-
-	worked, err := s.Inbox().finishInboxItem(ctx, head, false)
-	must(t, err)
-	if !worked || len(fake.extract) != 1 || len(fake.extract[0].ExpectedEntryIDs) != 2 {
-		t.Fatalf("coalesced extraction: worked=%t requests=%+v", worked, fake.extract)
+	must(t, store.UpsertAgent(ctx, domain.Agent{ID: "other", Name: "Other", Kind: "codex"}))
+	must(t, store.SetACLOverride(ctx, domain.ACLOverride{TargetKind: "project", TargetID: "p", AgentID: "other", Access: new(domain.AccessMaintain)}))
+	head := enqueueExtractionContractWork(t, store, "agent", "head", "capture_qa", "", true)
+	same := enqueueExtractionContractWork(t, store, "agent", "same-origin", "capture_qa", "", true)
+	otherOrigin := enqueueExtractionContractWork(t, store, "agent", "other-origin", "capture_qa", "", false)
+	otherActor := enqueueExtractionContractWork(t, store, "other", "other-actor", "capture_qa", "", true)
+	for range 5 {
+		processExpectedInboxWork(t, s)
 	}
-	for _, item := range []domain.CaptureInboxItem{head, sameOrigin, otherOrigin, otherActor} {
-		current, err := store.GetInboxItem(ctx, item.ID)
-		must(t, err)
-		want := "pending"
-		if item.ID == head.ID || item.ID == sameOrigin.ID {
-			want = "succeeded"
+	if len(fake.extract) != 1 || len(fake.extract[0].ExpectedEntryIDs) != 2 {
+		t.Fatalf("coalesced extraction requests: %+v", fake.extract)
+	}
+	for _, task := range []string{head, same, otherOrigin, otherActor} {
+		_, phase, _ := extractionContractPhase(t, store, task)
+		want := "queued"
+		if task == head || task == same {
+			want = "reviewed_empty"
 		}
-		if current.Status != want {
-			t.Errorf("task %q status = %q, want %q", item.ID, current.Status, want)
+		if phase != want {
+			t.Errorf("task %q phase = %q, want %q", task, phase, want)
 		}
 	}
 }

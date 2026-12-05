@@ -3,7 +3,7 @@ package gateway
 import (
 	"context"
 	"crypto/rand"
-	"database/sql"
+
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -25,30 +25,6 @@ type generationView struct {
 	CredentialConfigured bool `json:"credential_configured"`
 }
 
-type generationStore interface {
-	GetGenerationConfiguration(context.Context) (domain.GenerationState, error)
-	ListGenerationProfiles(context.Context) ([]domain.GenerationProfile, error)
-	GetGenerationProfile(context.Context, string, int) (domain.GenerationProfile, error)
-	SaveGenerationProfile(context.Context, domain.GenerationProfile, string) (domain.GenerationProfile, error)
-	GetGenerationOperation(context.Context, string) (json.RawMessage, error)
-	ListGenerationValidations(context.Context) ([]domain.GenerationValidation, error)
-	GetGenerationValidation(context.Context, string) (domain.GenerationValidation, error)
-	RecordGenerationValidationAutoRevision(context.Context, domain.GenerationValidation, bool) (domain.GenerationValidation, error)
-	IsGenerationDigestValidated(context.Context, string) (bool, error)
-	ListGenerationHandoffs(context.Context) ([]domain.GenerationHandoff, error)
-	GetGenerationHandoff(context.Context, string) (domain.GenerationHandoff, error)
-	UpsertGenerationHandoff(context.Context, domain.GenerationHandoff) error
-	SetActiveGeneration(context.Context, string, int) error
-	SetGenerationStartupError(context.Context, string) error
-}
-
-func (s *Server) generationStore() generationStore {
-	if s.cfg.Unified != nil {
-		return s.cfg.Unified
-	}
-	return s.cfg.Store
-}
-
 func (s *Server) generation(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	if hasPending, err := s.hasPendingGenerationHandoffs(ctx); err == nil && hasPending {
@@ -59,12 +35,12 @@ func (s *Server) generation(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) generationSnapshot(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	state, err := s.generationStore().GetGenerationConfiguration(ctx)
+	state, err := s.store.GetGenerationConfiguration(ctx)
 	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
-	profiles, err := s.generationStore().ListGenerationProfiles(ctx)
+	profiles, err := s.store.ListGenerationProfiles(ctx)
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -125,7 +101,7 @@ func (s *Server) generationSnapshot(w http.ResponseWriter, r *http.Request) {
 		"revision": state.Revision, "startup_error": startup}, "profiles": out, "model_status": model, "validations": validations,
 		"handoff_available": s.cfg.Models != nil, "output_language": outputLanguage, "detected_processing_clis": processing,
 		"agent_defaults": agentDefaults, "agent_bridges": agentBridges, "agent_catalog_kinds": catalogKinds}
-	if s.cfg.Unified != nil && strings.HasSuffix(r.URL.Path, "/state") {
+	if strings.HasSuffix(r.URL.Path, "/state") {
 		resp["active_profile_id"], resp["active_revision"] = state.ActiveProfileID, state.ActiveRevision
 	}
 	if pending, ok, err := s.latestPendingHandoff(ctx); err == nil && ok {
@@ -170,7 +146,7 @@ func (s *Server) saveProfile(w http.ResponseWriter, r *http.Request) {
 	s.generationMu.Lock()
 	defer s.generationMu.Unlock()
 	if in.ExpectedRevision != nil {
-		state, err := s.generationStore().GetGenerationConfiguration(r.Context())
+		state, err := s.store.GetGenerationConfiguration(r.Context())
 		if err != nil {
 			writeDomainError(w, err)
 			return
@@ -181,7 +157,7 @@ func (s *Server) saveProfile(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if in.Profile != nil && in.APIKey == nil && p.CredentialVersion != "" {
-		prior, err := s.generationStore().ListGenerationProfiles(r.Context())
+		prior, err := s.store.ListGenerationProfiles(r.Context())
 		if err != nil {
 			writeDomainError(w, err)
 			return
@@ -193,10 +169,7 @@ func (s *Server) saveProfile(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if s.cfg.Unified == nil && (p.Mode == "in_session" || p.Mode == "local") {
-		writeDomainError(w, domain.ErrInvalidArgument)
-		return
-	}
+
 	var key string
 	if in.APIKey != nil {
 		key = strings.TrimSpace(*in.APIKey)
@@ -232,7 +205,7 @@ func (s *Server) saveProfile(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, domain.ErrInvalidArgument)
 		return
 	}
-	p, err := s.generationStore().SaveGenerationProfile(r.Context(), p, in.OperationID)
+	p, err := s.store.SaveGenerationProfile(r.Context(), p, in.OperationID)
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -266,7 +239,7 @@ func (s *Server) removeProfile(w http.ResponseWriter, r *http.Request) {
 	}
 	s.generationMu.Lock()
 	defer s.generationMu.Unlock()
-	state, err := s.generationStore().GetGenerationConfiguration(ctx)
+	state, err := s.store.GetGenerationConfiguration(ctx)
 	if err == nil {
 		err = checkGenerationRevision(state, in.ExpectedRevision)
 	}
@@ -288,33 +261,9 @@ func (s *Server) removeProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	receipt := map[string]any{"id": id, "deleted": true}
-	if s.cfg.Unified != nil {
-		err = s.cfg.Unified.RemoveGenerationProfile(ctx, id, in.ProfileRevision, in.OperationID, receipt)
-	} else {
-		err = s.cfg.Store.WithTx(ctx, func(tx *sql.Tx) error {
-			if in.ProfileRevision > 0 {
-				var latest int
-				if err := tx.QueryRowContext(ctx, "SELECT COALESCE(MAX(revision),0) FROM generation_profiles WHERE profile_id=? AND removed=0", id).Scan(&latest); err != nil {
-					return err
-				}
-				if latest != in.ProfileRevision {
-					return domain.ErrConflict
-				}
-			}
-			result, err := tx.ExecContext(ctx, "UPDATE registry SET removed=1 WHERE record_kind='model' AND profile_id=?", id)
-			if err != nil {
-				return err
-			}
-			count, err := result.RowsAffected()
-			if err != nil {
-				return err
-			}
-			if count == 0 {
-				return domain.ErrNotFound
-			}
-			return domain.RecordGenerationOperation(ctx, tx, in.OperationID, receipt)
-		})
-	}
+
+	err = s.store.RemoveGenerationProfile(ctx, id, in.ProfileRevision, in.OperationID, receipt)
+
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -329,7 +278,7 @@ func (s *Server) removeProfile(w http.ResponseWriter, r *http.Request) {
 func (s *Server) generationOperation(w http.ResponseWriter, r *http.Request) {
 	// Return only fields written by the Go gateway. Imported operation payloads
 	// can have backend diagnostics that are not part of this public receipt.
-	raw, err := s.generationStore().GetGenerationOperation(r.Context(), r.PathValue("op"))
+	raw, err := s.store.GetGenerationOperation(r.Context(), r.PathValue("op"))
 	if errors.Is(err, domain.ErrNotFound) {
 		writeJSON(w, 200, map[string]bool{"recorded": false})
 		return
@@ -379,17 +328,14 @@ func (s *Server) selectedProfile(ctx context.Context, in profileSelection) (doma
 	}
 	if in.Revision == 0 {
 		var err error
-		if s.cfg.Unified != nil {
-			in.Revision, err = s.cfg.Unified.LatestGenerationProfileRevision(ctx, in.ProfileID)
-		} else {
-			err = s.cfg.Store.DB().QueryRowContext(ctx, "SELECT revision FROM generation_profiles WHERE profile_id=? ORDER BY revision DESC LIMIT 1",
-				in.ProfileID).Scan(&in.Revision)
-		}
+
+		in.Revision, err = s.store.LatestGenerationProfileRevision(ctx, in.ProfileID)
+
 		if err != nil {
 			return domain.GenerationProfile{}, err
 		}
 	}
-	p, err := s.generationStore().GetGenerationProfile(ctx, in.ProfileID, in.Revision)
+	p, err := s.store.GetGenerationProfile(ctx, in.ProfileID, in.Revision)
 	if err == nil && p.Removed {
 		return p, domain.ErrForbidden
 	}

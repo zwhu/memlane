@@ -3,19 +3,9 @@ package domain
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
-	"errors"
 	"os"
 	"path/filepath"
 	"strings"
-)
-
-const (
-	DiscoveredWorkspacePending   = "pending"
-	DiscoveredWorkspaceLinked    = "linked"
-	DiscoveredWorkspaceDismissed = "dismissed"
-
-	maxPendingDiscoveredWorkspaces = 50
 )
 
 type DiscoveredWorkspace struct {
@@ -39,231 +29,6 @@ type DiscoveredWorkspaceInput struct {
 	AgentKind     string
 	Source        string
 	SessionID     string
-}
-
-type discoveredWorkspacePayload struct {
-	Name            string `json:"name,omitempty"`
-	AgentKind       string `json:"agent_kind,omitempty"`
-	SeenCount       int    `json:"seen_count,omitempty"`
-	LastSessionID   string `json:"last_session_id,omitempty"`
-	LinkedProjectID string `json:"linked_project_id,omitempty"`
-}
-
-const discoveredWorkspaceStatusCheck = `op_status IS NOT NULL AND op_status IN ('pending','linked','dismissed')`
-
-const operationsDiscoveredWorkspaceDDL = operationsTableStart + operationsWorkKinds + `,'model_receipt','discovered_workspace')),` +
-	operationsWorkFields + `, receipt_order INTEGER,` + operationsWorkConstraints + `,
- CHECK(kind<>'model_receipt' OR (
-  operation_id IS NOT NULL AND namespace IS NOT NULL AND op_status IS NOT NULL AND
-  ((namespace='generation' AND op_status IN ('legacy_object','legacy_other','recorded')) OR
-   (namespace='generation_source' AND operation_id='' AND op_status='source'))
- )),
- CHECK(kind<>'discovered_workspace' OR (
-  operation_id IS NOT NULL AND operation_id<>'' AND
-  ` + discoveredWorkspaceStatusCheck + `
- ))
-` + operationsWorkIndexes + `
-CREATE UNIQUE INDEX idx_operations_model_receipt ON operations(namespace,operation_id) WHERE kind='model_receipt';
-CREATE UNIQUE INDEX idx_operations_discovered_workspace ON operations(operation_id) WHERE kind='discovered_workspace';
-CREATE INDEX idx_operations_discovered_workspace_pending ON operations(updated_at DESC,operation_id) WHERE kind='discovered_workspace' AND op_status='pending';
-`
-
-const discoveredWorkspacesView = `
-CREATE VIEW discovered_workspaces AS
-SELECT operation_id AS workspace_path, op_status AS status, agent_id, reason AS last_source,
-       created_at AS first_seen_at, updated_at AS last_seen_at, payload_json
-FROM operations WHERE kind='discovered_workspace';
-`
-
-// migrateDiscoveredWorkspaces extends operations.kind with 'discovered_workspace'
-// while keeping the four-table invariant and parent-before-child recall FK order.
-func migrateDiscoveredWorkspaces(ctx context.Context, tx *sql.Tx) error {
-	opsColumns, err := storedMigrationColumns(ctx, tx, "operations", "")
-	if err != nil {
-		return err
-	}
-	selectColumns := strings.Split(opsColumns, ",")
-	for i, column := range selectColumns {
-		if column == `"op_status"` {
-			selectColumns[i] = `CASE WHEN kind='discovered_workspace' AND op_status IS NULL THEN 'pending' ELSE op_status END`
-			break
-		}
-	}
-	return execSQL(ctx, tx, `
-		DROP VIEW IF EXISTS discovered_workspaces;
-		DROP VIEW IF EXISTS recall_events;
-		DROP VIEW IF EXISTS recall_hits;
-		DROP VIEW IF EXISTS recall_query_stats;
-		DROP VIEW IF EXISTS generation_validations;
-		DROP VIEW IF EXISTS generation_handoffs;
-		DROP VIEW IF EXISTS user_profiles;
-		DROP VIEW IF EXISTS user_profile_attempts;
-		DROP VIEW IF EXISTS tool_graph_jobs;
-		CREATE TEMP TABLE saved_operations AS SELECT `+opsColumns+` FROM operations;
-		DROP TABLE operations;`+operationsDiscoveredWorkspaceDDL+`
-		INSERT INTO operations(`+opsColumns+`)
-		SELECT `+strings.Join(selectColumns, ",")+` FROM saved_operations
-		ORDER BY (kind='recall') DESC, rid ASC;
-		DROP TABLE saved_operations;`+recallViewsDDL+operationsWorkViews+discoveredWorkspacesView)
-}
-
-func (s *Store) RecordDiscoveredWorkspace(ctx context.Context, in DiscoveredWorkspaceInput) error {
-	rawPath := strings.TrimSpace(in.WorkspacePath)
-	if rawPath == "" || !filepath.IsAbs(rawPath) || strings.ContainsRune(rawPath, 0) {
-		return ErrInvalidArgument
-	}
-	cleanPath := filepath.Clean(rawPath)
-	name := strings.TrimSpace(in.Name)
-	if name == "" {
-		name = filepath.Base(cleanPath)
-	}
-	agentID := strings.TrimSpace(in.AgentID)
-	agentKind := strings.TrimSpace(in.AgentKind)
-	source := strings.TrimSpace(in.Source)
-	sessionID := strings.TrimSpace(in.SessionID)
-	now := NowUTCNS()
-
-	return s.WithTx(ctx, func(tx *sql.Tx) error {
-		var existingCreated, existingPayloadJSON, existingAgentID, existingSource string
-		err := tx.QueryRowContext(ctx, `SELECT created_at, payload_json, COALESCE(agent_id,''), reason
-			FROM operations WHERE kind='discovered_workspace' AND operation_id=?`, cleanPath).
-			Scan(&existingCreated, &existingPayloadJSON, &existingAgentID, &existingSource)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return err
-		}
-		var payload discoveredWorkspacePayload
-		if existingPayloadJSON != "" {
-			_ = json.Unmarshal([]byte(existingPayloadJSON), &payload)
-		}
-		firstSeen := existingCreated
-		if firstSeen == "" {
-			firstSeen = now
-		}
-		if name != "" {
-			payload.Name = name
-		}
-		if agentID != "" && agentID != existingAgentID {
-			payload.AgentKind = agentKind
-		} else if agentKind != "" {
-			payload.AgentKind = agentKind
-		}
-		if sessionID != "" {
-			payload.LastSessionID = sessionID
-		}
-		payload.LinkedProjectID = ""
-		payload.SeenCount++
-		if agentID == "" {
-			agentID = existingAgentID
-		}
-		if source == "" {
-			source = existingSource
-		}
-		encoded, err := json.Marshal(payload)
-		if err != nil {
-			return err
-		}
-		if err := execSQL(ctx, tx, `
-			INSERT INTO operations(kind,operation_id,op_status,agent_id,reason,event_at,created_at,updated_at,payload_json)
-			VALUES('discovered_workspace',?,'pending',?,?,?,?,?,?)
-			ON CONFLICT(operation_id) WHERE kind='discovered_workspace' DO UPDATE SET
-				op_status='pending',
-				agent_id=excluded.agent_id,
-				reason=excluded.reason,
-				event_at=excluded.event_at,
-				updated_at=excluded.updated_at,
-				payload_json=excluded.payload_json`,
-			cleanPath, agentID, source, now, firstSeen, now, string(encoded)); err != nil {
-			return err
-		}
-		return execSQL(ctx, tx, `
-			DELETE FROM operations
-			WHERE kind='discovered_workspace' AND op_status='pending'
-			  AND rid NOT IN (
-				SELECT rid FROM operations
-				WHERE kind='discovered_workspace' AND op_status='pending'
-				ORDER BY updated_at DESC, operation_id ASC
-				LIMIT ?
-			  )`, maxPendingDiscoveredWorkspaces)
-	})
-}
-
-func (s *Store) ListPendingDiscoveredWorkspaces(ctx context.Context, limit int) ([]DiscoveredWorkspace, error) {
-	if limit <= 0 || limit > maxPendingDiscoveredWorkspaces {
-		limit = maxPendingDiscoveredWorkspaces
-	}
-	return queryList(ctx, s.db, scanDiscoveredWorkspace, `
-		SELECT operation_id, op_status, COALESCE(agent_id,''), reason, created_at, updated_at, payload_json
-		FROM operations
-		WHERE kind='discovered_workspace' AND op_status='pending'
-		ORDER BY updated_at DESC, operation_id ASC
-		LIMIT ?`, limit)
-}
-
-func scanDiscoveredWorkspace(row scanner) (DiscoveredWorkspace, error) {
-	var item DiscoveredWorkspace
-	var rawPayload string
-	if err := row.Scan(&item.WorkspacePath, &item.Status, &item.AgentID, &item.LastSource,
-		&item.FirstSeenAt, &item.LastSeenAt, &rawPayload); err != nil {
-		return item, rowError(err)
-	}
-	var payload discoveredWorkspacePayload
-	if rawPayload != "" {
-		_ = json.Unmarshal([]byte(rawPayload), &payload)
-	}
-	item.Name = strings.TrimSpace(payload.Name)
-	if item.Name == "" {
-		item.Name = filepath.Base(item.WorkspacePath)
-	}
-	item.AgentKind = strings.TrimSpace(payload.AgentKind)
-	item.SeenCount = payload.SeenCount
-	item.LastSessionID = strings.TrimSpace(payload.LastSessionID)
-	item.LinkedProjectID = strings.TrimSpace(payload.LinkedProjectID)
-	return item, nil
-}
-
-// MarkDiscoveredWorkspacesLinked transitions any pending discovered workspace
-// covered by one of aliasPaths (equal or descendant, comparing both cleaned and
-// symlink-resolved paths) to op_status='linked'.
-func (s *Store) MarkDiscoveredWorkspacesLinked(ctx context.Context, projectID string, aliasPaths []string) error {
-	roots := canonicalAliasRoots(aliasPaths)
-	if len(roots) == 0 {
-		return nil
-	}
-	now := NowUTCNS()
-	projectID = strings.TrimSpace(projectID)
-	return s.WithTx(ctx, func(tx *sql.Tx) error {
-		pending, err := queryList(ctx, tx, scanDiscoveredWorkspace, `
-			SELECT operation_id, op_status, COALESCE(agent_id,''), reason, created_at, updated_at, payload_json
-			FROM operations
-			WHERE kind='discovered_workspace' AND op_status='pending'`)
-		if err != nil {
-			return err
-		}
-		for _, item := range pending {
-			if !workspaceCoveredByRoots(item.WorkspacePath, roots) {
-				continue
-			}
-			payload := discoveredWorkspacePayload{
-				Name:            item.Name,
-				AgentKind:       item.AgentKind,
-				SeenCount:       item.SeenCount,
-				LastSessionID:   item.LastSessionID,
-				LinkedProjectID: projectID,
-			}
-			encoded, err := json.Marshal(payload)
-			if err != nil {
-				return err
-			}
-			if err := execSQL(ctx, tx, `
-				UPDATE operations
-				SET op_status='linked', reason='project_linked', updated_at=?, event_at=?, payload_json=?
-				WHERE kind='discovered_workspace' AND operation_id=?`,
-				now, now, string(encoded), item.WorkspacePath); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
 }
 
 func canonicalAliasRoots(paths []string) []string {
@@ -324,4 +89,91 @@ func pathEqualOrDescendant(candidate, root string) bool {
 		return strings.HasPrefix(candidate, root)
 	}
 	return strings.HasPrefix(candidate, root+string(os.PathSeparator))
+}
+
+const (
+	DiscoveredWorkspaceLinked      = "linked"
+	maxPendingDiscoveredWorkspaces = 50
+)
+
+const pendingDiscoveredWorkspaceRows = `FROM ops_records WHERE kind='discovered_workspace' AND status='pending'`
+
+const discoveredWorkspaceData = `ref_id,status,coalesce(json_extract(payload_json,'$.agent_id'),''),
+	coalesce(json_extract(payload_json,'$.reason'),''),created_at,updated_at,
+	coalesce(nullif(json_extract(payload_json,'$.payload.name'),''),ref_id),
+	coalesce(json_extract(payload_json,'$.payload.agent_kind'),''),
+	coalesce(json_extract(payload_json,'$.payload.last_session_id'),''),
+	coalesce(json_extract(payload_json,'$.payload.linked_project_id'),''),
+	coalesce(json_extract(payload_json,'$.payload.seen_count'),0)`
+
+func (s *Store) RecordDiscoveredWorkspace(ctx context.Context, in DiscoveredWorkspaceInput) error {
+	path := strings.TrimSpace(in.WorkspacePath)
+	if !filepath.IsAbs(path) || strings.ContainsRune(path, 0) {
+		return ErrInvalidArgument
+	}
+	path = filepath.Clean(path)
+	in.Name = defaultText(strings.TrimSpace(in.Name), filepath.Base(path))
+	in.AgentID = strings.TrimSpace(in.AgentID)
+	in.AgentKind = strings.TrimSpace(in.AgentKind)
+	in.Source = strings.TrimSpace(in.Source)
+	in.SessionID = strings.TrimSpace(in.SessionID)
+	return s.WriteTx(ctx, func(tx *sql.Tx) error {
+		now := NowUTCMicro()
+		if err := execSQL(ctx, tx, `INSERT INTO ops_records(id,kind,ref_id,status,payload_json,created_at,updated_at)
+			VALUES('discovered:'||?,'discovered_workspace',?,'pending',
+				json_object('agent_id',?,'reason',?,'payload',json_object('name',?,'agent_kind',?,'last_session_id',?,'seen_count',1)),?,?)
+			ON CONFLICT(kind,scope_id,subject_id,ref_id) WHERE ref_id<>'' DO UPDATE SET status='pending',updated_at=excluded.updated_at,
+			payload_json=json_set(ops_records.payload_json,
+				'$.agent_id',coalesce(nullif(json_extract(excluded.payload_json,'$.agent_id'),''),json_extract(ops_records.payload_json,'$.agent_id'),''),
+				'$.reason',coalesce(nullif(json_extract(excluded.payload_json,'$.reason'),''),json_extract(ops_records.payload_json,'$.reason'),''),
+				'$.payload.name',json_extract(excluded.payload_json,'$.payload.name'),
+				'$.payload.agent_kind',CASE WHEN json_extract(excluded.payload_json,'$.agent_id')<>'' AND
+					json_extract(excluded.payload_json,'$.agent_id')<>coalesce(json_extract(ops_records.payload_json,'$.agent_id'),'')
+					THEN json_extract(excluded.payload_json,'$.payload.agent_kind')
+					ELSE coalesce(nullif(json_extract(excluded.payload_json,'$.payload.agent_kind'),''),json_extract(ops_records.payload_json,'$.payload.agent_kind'),'') END,
+				'$.payload.last_session_id',coalesce(nullif(json_extract(excluded.payload_json,'$.payload.last_session_id'),''),json_extract(ops_records.payload_json,'$.payload.last_session_id'),''),
+				'$.payload.linked_project_id','',
+				'$.payload.seen_count',coalesce(json_extract(ops_records.payload_json,'$.payload.seen_count'),0)+1)`,
+			path, path, in.AgentID, in.Source, in.Name, in.AgentKind, in.SessionID, now, now); err != nil {
+			return err
+		}
+		return execSQL(ctx, tx, `DELETE FROM ops_records WHERE id IN (SELECT id `+pendingDiscoveredWorkspaceRows+
+			` ORDER BY updated_at DESC,ref_id LIMIT -1 OFFSET ?)`, maxPendingDiscoveredWorkspaces)
+	})
+}
+
+func (s *Store) ListPendingDiscoveredWorkspaces(ctx context.Context, limit int) ([]DiscoveredWorkspace, error) {
+	if limit <= 0 || limit > maxPendingDiscoveredWorkspaces {
+		limit = maxPendingDiscoveredWorkspaces
+	}
+	return queryList(ctx, s.Reader(), func(row scanner) (w DiscoveredWorkspace, err error) {
+		err = row.Scan(&w.WorkspacePath, &w.Status, &w.AgentID, &w.LastSource, &w.FirstSeenAt, &w.LastSeenAt,
+			&w.Name, &w.AgentKind, &w.LastSessionID, &w.LinkedProjectID, &w.SeenCount)
+		return
+	}, `SELECT `+discoveredWorkspaceData+` `+pendingDiscoveredWorkspaceRows+` ORDER BY updated_at DESC,ref_id LIMIT ?`, limit)
+}
+
+func (s *Store) MarkDiscoveredWorkspacesLinked(ctx context.Context, projectID string, paths []string) error {
+	roots := canonicalAliasRoots(paths)
+	if len(roots) == 0 {
+		return nil
+	}
+	return s.WriteTx(ctx, func(tx *sql.Tx) error {
+		pending, err := readStringGatewayRows(ctx, tx, `SELECT ref_id `+pendingDiscoveredWorkspaceRows)
+		if err != nil {
+			return err
+		}
+		now := NowUTCMicro()
+		for _, path := range pending {
+			if !workspaceCoveredByRoots(path, roots) {
+				continue
+			}
+			if err := execSQL(ctx, tx, `UPDATE ops_records SET status='linked',updated_at=?,
+				payload_json=json_set(payload_json,'$.reason','project_linked','$.payload.linked_project_id',?)
+				WHERE kind='discovered_workspace' AND ref_id=? AND status='pending'`, now, projectID, path); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }

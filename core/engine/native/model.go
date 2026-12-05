@@ -235,63 +235,19 @@ type modelSnapshot struct {
 	config map[string]any
 }
 
-func (e *Engine) restoreModel(ctx context.Context) error {
-	state, err := e.LoadRuntimeState(ctx)
-	if err != nil {
-		return err
-	}
-	if state.Mode == "ready" {
-		e.model.ModelRuntimeSnapshot = state
-	} else {
-		e.model.Mode = state.Mode
-		if state.OutputLanguage != "" {
-			e.model.OutputLanguage = state.OutputLanguage
-		}
-	}
-	return e.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
-		stamp := nowText()
-		for _, query := range []string{
-			"UPDATE model_handoffs SET status='failed',error_message='interrupted_by_restart',finished_at=? WHERE status='applying'",
-			"UPDATE extract_attempts SET phase='failed',error_class='interrupted_by_restart',finished_at=? WHERE phase IN ('engine_waiting','engine_started')",
-			"UPDATE raw_entries SET tool_graph_state='pending',tool_graph_doc_id='',tool_graph_op_id='',tool_graph_updated_at=? WHERE kind='trace' AND tool_graph_state='staged'",
-		} {
-			if _, err := tx.ExecContext(ctx, query, stamp); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-}
-
 func (e *Engine) LoadRuntimeState(ctx context.Context) (ModelRuntimeSnapshot, error) {
-	if e.unified {
-		state := ModelRuntimeSnapshot{Mode: "ready"}
-		err := e.store.Reader().QueryRowContext(ctx, `SELECT ref_id,json_extract(payload_json,'$.model_digest'),json_extract(payload_json,'$.config_digest'),json_extract(payload_json,'$.output_language'),updated_at FROM ops_records WHERE kind='model_handoff' AND scope_id='native' AND status='applied' AND json_extract(payload_json,'$.is_current')=1 ORDER BY updated_at DESC LIMIT 1`).Scan(&state.LastOpID, &state.ModelDigest, &state.ConfigDigest, &state.OutputLanguage, &state.UpdatedAt)
-		if isMissing(err) {
-			return ModelRuntimeSnapshot{Mode: "setup_ready"}, nil
-		}
-		return state, err
-	}
-	s := ModelRuntimeSnapshot{Mode: "ready"}
-	err := e.store.Reader().QueryRowContext(ctx, "SELECT operation_id,model_digest,config_digest,output_language,finished_at FROM model_handoffs WHERE is_current=1").Scan(&s.LastOpID, &s.ModelDigest, &s.ConfigDigest, &s.OutputLanguage, &s.UpdatedAt)
+	state := ModelRuntimeSnapshot{Mode: "ready"}
+	err := e.store.Reader().QueryRowContext(ctx, `SELECT ref_id,json_extract(payload_json,'$.model_digest'),json_extract(payload_json,'$.config_digest'),json_extract(payload_json,'$.output_language'),updated_at FROM ops_records WHERE kind='model_handoff' AND scope_id='native' AND status='applied' AND json_extract(payload_json,'$.is_current')=1 ORDER BY updated_at DESC LIMIT 1`).Scan(&state.LastOpID, &state.ModelDigest, &state.ConfigDigest, &state.OutputLanguage, &state.UpdatedAt)
 	if isMissing(err) {
 		return ModelRuntimeSnapshot{Mode: "setup_ready"}, nil
 	}
-	return s, err
+	return state, err
 }
 
 func (e *Engine) GetHandoff(ctx context.Context, id string) (ModelHandoffRecord, bool, error) {
-	if e.unified {
-		var r ModelHandoffRecord
-		r.OperationID = id
-		err := e.store.Reader().QueryRowContext(ctx, `SELECT json_extract(payload_json,'$.config_digest'),json_extract(payload_json,'$.model_digest'),json_extract(payload_json,'$.output_language'),CASE status WHEN 'running' THEN 'applying' ELSE status END,coalesce(nullif(error_code,''),json_extract(payload_json,'$.error_message'),''),created_at,updated_at FROM ops_records WHERE kind='model_handoff' AND scope_id='native' AND ref_id=?`, id).Scan(&r.ConfigDigest, &r.ModelDigest, &r.OutputLanguage, &r.Status, &r.ErrorMessage, &r.StartedAt, &r.FinishedAt)
-		if isMissing(err) {
-			return r, false, nil
-		}
-		return r, err == nil, err
-	}
 	var r ModelHandoffRecord
-	err := e.store.Reader().QueryRowContext(ctx, "SELECT operation_id,config_digest,model_digest,output_language,status,error_message,started_at,finished_at FROM model_handoffs WHERE operation_id=?", id).Scan(&r.OperationID, &r.ConfigDigest, &r.ModelDigest, &r.OutputLanguage, &r.Status, &r.ErrorMessage, &r.StartedAt, &r.FinishedAt)
+	r.OperationID = id
+	err := e.store.Reader().QueryRowContext(ctx, `SELECT json_extract(payload_json,'$.config_digest'),json_extract(payload_json,'$.model_digest'),json_extract(payload_json,'$.output_language'),CASE status WHEN 'running' THEN 'applying' ELSE status END,coalesce(nullif(error_code,''),json_extract(payload_json,'$.error_message'),''),created_at,updated_at FROM ops_records WHERE kind='model_handoff' AND scope_id='native' AND ref_id=?`, id).Scan(&r.ConfigDigest, &r.ModelDigest, &r.OutputLanguage, &r.Status, &r.ErrorMessage, &r.StartedAt, &r.FinishedAt)
 	if isMissing(err) {
 		return r, false, nil
 	}
@@ -299,42 +255,20 @@ func (e *Engine) GetHandoff(ctx context.Context, id string) (ModelHandoffRecord,
 }
 
 func (e *Engine) BeginHandoff(ctx context.Context, r ModelHandoffRecord) error {
-	if e.unified {
-		return e.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
-			_, err := tx.ExecContext(ctx, `INSERT INTO ops_records(id,kind,scope_id,ref_id,status,payload_json,created_at,updated_at) VALUES(?,'model_handoff','native',?,'running',json_object('config_digest',?,'model_digest',?,'output_language',?,'is_current',0),?,?) ON CONFLICT(id) DO UPDATE SET status='running',error_code='',payload_json=excluded.payload_json,updated_at=excluded.updated_at`,
-				"native-handoff:"+r.OperationID, r.OperationID, r.ConfigDigest, r.ModelDigest, r.OutputLanguage, r.StartedAt, r.StartedAt)
-			return err
-		})
-	}
-	_, err := e.store.Writer().ExecContext(ctx, `INSERT INTO model_handoffs(operation_id,config_digest,model_digest,output_language,status,started_at,is_current) VALUES(?,?,?,?,'applying',?,0)
- ON CONFLICT(operation_id) DO UPDATE SET config_digest=excluded.config_digest,model_digest=excluded.model_digest,output_language=excluded.output_language,status='applying',started_at=excluded.started_at,finished_at='',error_message='',is_current=0`, r.OperationID, r.ConfigDigest, r.ModelDigest, r.OutputLanguage, r.StartedAt)
-	return err
+	return e.store.WriteTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO ops_records(id,kind,scope_id,ref_id,status,payload_json,created_at,updated_at) VALUES(?,'model_handoff','native',?,'running',json_object('config_digest',?,'model_digest',?,'output_language',?,'is_current',0),?,?) ON CONFLICT(id) DO UPDATE SET status='running',error_code='',payload_json=excluded.payload_json,updated_at=excluded.updated_at`,
+			"native-handoff:"+r.OperationID, r.OperationID, r.ConfigDigest, r.ModelDigest, r.OutputLanguage, r.StartedAt, r.StartedAt)
+		return err
+	})
 }
 
 func (e *Engine) FinishHandoffAndApply(ctx context.Context, r ModelHandoffRecord, s ModelRuntimeSnapshot) error {
-	if e.unified {
-		return e.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
-			if _, err := tx.ExecContext(ctx, `UPDATE ops_records SET payload_json=json_set(payload_json,'$.is_current',0) WHERE kind='model_handoff' AND scope_id='native' AND json_extract(payload_json,'$.is_current')=1`); err != nil {
-				return err
-			}
-			res, err := tx.ExecContext(ctx, `UPDATE ops_records SET status='applied',payload_json=json_set(payload_json,'$.is_current',1),updated_at=? WHERE kind='model_handoff' AND scope_id='native' AND ref_id=? AND status='running'`, s.UpdatedAt, r.OperationID)
-			return requireToolGraphRows(res, err, 1)
-		})
-	}
-	return e.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, "UPDATE model_handoffs SET is_current=0 WHERE is_current=1"); err != nil {
+	return e.store.WriteTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `UPDATE ops_records SET payload_json=json_set(payload_json,'$.is_current',0) WHERE kind='model_handoff' AND scope_id='native' AND json_extract(payload_json,'$.is_current')=1`); err != nil {
 			return err
 		}
-		result, err := tx.ExecContext(ctx, `UPDATE model_handoffs SET status='applied',is_current=1,model_digest=?,config_digest=?,output_language=?,finished_at=? WHERE operation_id=?`,
-			s.ModelDigest, s.ConfigDigest, s.OutputLanguage, s.UpdatedAt, r.OperationID)
-		if err != nil {
-			return err
-		}
-		n, err := result.RowsAffected()
-		if err == nil && n == 0 {
-			return engine.ErrNotFound
-		}
-		return err
+		res, err := tx.ExecContext(ctx, `UPDATE ops_records SET status='applied',payload_json=json_set(payload_json,'$.is_current',1),updated_at=? WHERE kind='model_handoff' AND scope_id='native' AND ref_id=? AND status='running'`, s.UpdatedAt, r.OperationID)
+		return requireToolGraphRows(res, err, 1)
 	})
 }
 
@@ -404,9 +338,6 @@ func (e *Engine) ApplyModel(ctx context.Context, req engine.ApplyModelRequest) (
 			(e.model.ModelDigest == digest && e.model.ConfigDigest == configDigest)) {
 			e.model.config = config
 		}
-		if e.model.Mode == "ready" && len(e.model.config) > 0 {
-			e.wakeConflictRecovery()
-		}
 		return out, nil
 	case HandoffApplying:
 		return engine.ApplyModelResult{}, handoffBusy()
@@ -430,16 +361,13 @@ func (e *Engine) ApplyModel(ctx context.Context, req engine.ApplyModelRequest) (
 		if failureClass == "" {
 			failureClass = handoffErrorClass(err)
 		}
-		if e.unified {
-			failure := e.store.WithWriteTx(persist, func(tx *sql.Tx) error {
-				_, err := tx.ExecContext(persist, `UPDATE ops_records SET status='failed',error_code=?,updated_at=? WHERE kind='model_handoff' AND scope_id='native' AND ref_id=? AND status='running'`, failureClass, nowText(), r.OperationID)
-				return err
-			})
-			err = errors.Join(err, failure)
-			return
-		}
-		_, failure := e.store.Writer().ExecContext(persist, "UPDATE model_handoffs SET status='failed',error_message=?,finished_at=? WHERE operation_id=? AND status='applying'", failureClass, nowText(), r.OperationID)
+
+		failure := e.store.WriteTx(persist, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(persist, `UPDATE ops_records SET status='failed',error_code=?,updated_at=? WHERE kind='model_handoff' AND scope_id='native' AND ref_id=? AND status='running'`, failureClass, nowText(), r.OperationID)
+			return err
+		})
 		err = errors.Join(err, failure)
+		return
 	}()
 
 	drain, cancel := context.WithTimeout(ctx, e.drainTimeout)
@@ -469,7 +397,6 @@ func (e *Engine) ApplyModel(ctx context.Context, req engine.ApplyModelRequest) (
 		return engine.ApplyModelResult{}, err
 	}
 	e.model = modelSnapshot{ModelRuntimeSnapshot: state, config: config}
-	e.wakeConflictRecovery()
 	return out, nil
 }
 

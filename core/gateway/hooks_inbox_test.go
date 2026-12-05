@@ -363,7 +363,7 @@ func TestInboxBoundedWorkersAndDuplicateRequests(t *testing.T) {
 	must(t, s.Inbox().Stop(stop))
 	summary, err := s.Inbox().Summary(ctx, "p")
 	must(t, err)
-	if summary.Succeeded != 1 || summary.Pending != 0 || summary.Processing != 0 || summary.Running || countRows(t, store, "capture_messages") != 1 {
+	if summary.Succeeded != 1 || summary.Pending != 0 || summary.Processing != 0 || summary.Running || countRows(t, store, "messages") != 1 {
 		t.Fatal(summary)
 	}
 }
@@ -454,51 +454,6 @@ func TestIngestPersistsSessionRelations(t *testing.T) {
 	}
 	if _, leaked := byID["self-loop"]; leaked {
 		t.Fatalf("self-parent leaked into session_relations: %+v", byID["self-loop"])
-	}
-}
-
-type relationCheckProjector struct {
-	store    *domain.Store
-	syncDone chan []domain.SessionRelation
-}
-
-func (p *relationCheckProjector) SnapshotCatalog(ctx context.Context, _ []engine.CatalogDatasetTarget, _ engine.CatalogSnapshotOptions) (*engine.CatalogSnapshot, error) {
-	rels, err := p.store.ListSessionRelations(ctx, "ds")
-	if err != nil {
-		return nil, err
-	}
-	select {
-	case p.syncDone <- rels:
-	default:
-	}
-	return &engine.CatalogSnapshot{}, nil
-}
-
-func (p *relationCheckProjector) ReadLocalBody(context.Context, engine.LocalBodyRef) (string, error) {
-	return "", nil
-}
-
-func TestIngestPersistsSessionRelationBeforeInboxWorkerSync(t *testing.T) {
-	proj := &relationCheckProjector{syncDone: make(chan []domain.SessionRelation, 1)}
-	s, store, _ := testServer(t, func(c *Config) {
-		c.Projector = proj
-	})
-	proj.store = store
-	ctx := context.Background()
-	enableToolEvidence(t, store)
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
-	s.Inbox().Start(ctx)
-	agentRequest(t, s, "/ingest", `{
-		"project_id":"p","session_id":"race-child","parent_session_id":"race-parent","subagent_role":"worker",
-		"message_id":"race-1","kind":"capture_trace","content":{"origin_function":"apply_patch"}
-	}`, http.StatusAccepted)
-	select {
-	case rels := <-proj.syncDone:
-		if len(rels) != 1 || rels[0].SessionID != "race-child" || rels[0].ParentSessionID != "race-parent" || rels[0].SubagentRole != "worker" {
-			t.Fatalf("SyncCatalog observed missing/incomplete session_relations: %+v", rels)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for InboxWorker SyncCatalog")
 	}
 }
 
@@ -601,9 +556,6 @@ func TestInboxRetrySavedCaptureTraceSkipsIngestAndExtract(t *testing.T) {
 	enableToolEvidence(t, store)
 	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, 200)
 
-	// Attempt 1: capture_trace ingests + saves receipt, skips Extract, then fails in catalog publish.
-	// Catalog publish failure is tracked independently in catalog_publish_state while inbox succeeds.
-	fake.syncErr = errors.New("temporary catalog sync error")
 	out := agentRequest(t, s, "/ingest", `{
 		"project_id":"p","session_id":"sess-trace","message_id":"m-trace",
 		"kind":"capture_trace","content":{"origin_function":"apply_patch"}
@@ -618,29 +570,12 @@ func TestInboxRetrySavedCaptureTraceSkipsIngestAndExtract(t *testing.T) {
 	item, err := store.GetInboxItem(ctx, inboxID)
 	must(t, err)
 	if item.Status != "succeeded" {
-		t.Fatalf("trace inbox item should succeed when only catalog publish fails: %+v", item)
+		t.Fatalf("trace delivery: %+v", item)
 	}
-	pubState, err := store.GetCatalogPublishState(ctx, "ds")
-	must(t, err)
-	if pubState.Status != "failed" || pubState.Attempts != 1 {
-		t.Fatalf("catalog_publish_state = %+v, want failed attempts=1", pubState)
-	}
-
-	// Attempt 2: RetryFailed retries catalog publish directly with zero Ingest and zero Extract calls.
-	fake.syncErr = nil
-	fake.calls = nil
 	retried, err := s.Inbox().RetryFailed(ctx, "p")
 	must(t, err)
-	if len(retried) != 1 || retried[0] != "catalog:ds" {
-		t.Fatalf("RetryFailed = %v, want [catalog:ds]", retried)
-	}
-	if eng.ingestCalls != 1 || len(fake.extract) != 0 || fmt.Sprint(fake.calls) != "[sync]" {
-		t.Fatalf("retried catalog publish should skip Ingest and Extract: ingest=%d extract=%d calls=%v", eng.ingestCalls, len(fake.extract), fake.calls)
-	}
-	pubStateAfter, err := store.GetCatalogPublishState(ctx, "ds")
-	must(t, err)
-	if pubStateAfter.Status != "ok" || pubStateAfter.LastError != "" {
-		t.Fatalf("catalog_publish_state after retry = %+v, want ok", pubStateAfter)
+	if len(retried) != 0 || eng.ingestCalls != 1 || len(fake.extract) != 0 {
+		t.Fatalf("saved trace was retried: tasks=%v ingest=%d extract=%d", retried, eng.ingestCalls, len(fake.extract))
 	}
 }
 
@@ -1269,9 +1204,6 @@ func TestIngestPendingPromptPairingAndCaptureFilter(t *testing.T) {
 	if _, ok := ps.last("agent", "sess-269"); ok {
 		t.Fatal("expired prompt survived TTL")
 	}
-	if _, ok := ps.popPending("agent", "sess-269", "ds", "", ""); ok {
-		t.Fatal("expired pending prompt survived TTL")
-	}
 }
 
 func TestRecallSessionOwnershipACLAndPromptScopeIsolation(t *testing.T) {
@@ -1464,6 +1396,61 @@ func (c *countingSessionHistoryEngine) ReadSessionHistory(ctx context.Context, r
 		c.onRead()
 	}
 	return c.hybridRecallTestEngine.ReadSessionHistory(ctx, req)
+}
+
+func TestSessionEndUnifiedContract(t *testing.T) {
+	s, _, fake := testServer(t, func(cfg *Config) { cfg.SessionExtractFallback = time.Hour })
+	const endPath = "/session-end"
+	const end = `{"project_id":"p","session_id":" s "}`
+	denied := agentRequest(t, s, endPath, `{"project_id":"missing","session_id":"s"}`, http.StatusForbidden)
+	if denied["error"] != "project_access_denied" {
+		t.Fatalf("unmanaged project response = %+v", denied)
+	}
+	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"read"}`, http.StatusOK)
+	denied = agentRequest(t, s, endPath, end, http.StatusForbidden)
+	if denied["error"] != "dataset_write_denied" {
+		t.Fatalf("read-only response = %+v", denied)
+	}
+	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, http.StatusOK)
+	s.prompts.record("agent", "s", pendingPrompt{Prompt: "question"})
+	captureCompletedQA(t, s, "p", "s", "message")
+	processExpectedInboxWork(t, s)
+	for _, want := range []string{"queued", "deduplicated"} {
+		got := agentRequest(t, s, endPath, end, http.StatusAccepted)
+		if got["queued"] != (want == "queued") || got["flush_status"] != want || got["session_id"] != "s" || got["archive_qa_queued"] != float64(0) {
+			t.Fatalf("session end = %+v, want %s", got, want)
+		}
+	}
+	if _, ok := s.prompts.last("agent", "s"); ok {
+		t.Fatal("session end did not clear the prompt")
+	}
+	processExpectedInboxWork(t, s)
+
+	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain","auto_process":false}`, http.StatusOK)
+	archived := agentRequest(t, s, "/ingest", `{"project_id":"p","session_id":"archive","message_id":"qa","kind":"capture_qa","content":{"question":"q","answer":"a"}}`, http.StatusAccepted)
+	id, ok := archived["archive_id"].(string)
+	if !ok || id == "" {
+		t.Fatalf("archive-only response = %+v", archived)
+	}
+	manage(t, s, "PUT", "/api/projects/p/auto-capture", `{"auto_capture":false}`, http.StatusOK)
+	paused := agentRequest(t, s, endPath, end, http.StatusForbidden)
+	if paused["error"] != "capture_paused" || paused["capture_scope"] != "project" || paused["project_auto_capture"] != false || paused["auto_capture_version"] == nil {
+		t.Fatalf("paused response = %+v", paused)
+	}
+	if got := s.lastHookErrors["agent"].capture; got == nil || got.Script != "session_end" || got.ErrorType != "project_disabled" || got.Reason != "capture_paused" || got.ProjectID != "p" {
+		t.Fatalf("paused diagnostic = %+v", got)
+	}
+	manual := fmt.Sprintf(`{"project_id":"p","session_id":"archive","mode":"manual","archive_ids":[%q,%q]}`, id, " "+id+" ")
+	for _, want := range []int{1, 0} {
+		got := agentRequest(t, s, endPath, manual, http.StatusAccepted)
+		if got["queued"] != (want > 0) || got["archive_qa_queued"] != float64(want) {
+			t.Fatalf("manual archive selection = %+v, want %d queued", got, want)
+		}
+	}
+	processExpectedInboxWork(t, s)
+	if len(fake.extract) != 2 || !slices.Equal(fake.extract[1].SessionIDs, []string{"archive"}) || len(fake.extract[1].ExpectedEntryIDs) != 1 {
+		t.Fatalf("manual archive extraction = %+v", fake.extract)
+	}
 }
 
 func TestSessionEndACLFlushDeduplicationAndStopSafety(t *testing.T) {

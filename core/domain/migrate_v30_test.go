@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"github.com/zwhu/memlane/core/domain/legacymigrate"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,22 +24,19 @@ func seedV30Sources(t *testing.T, domainVersion, nativeVersion int, populate boo
 			}
 		}
 	})
-	s, err := OpenStore(filepath.Join(root, v30DomainName))
+	s, err := legacymigrate.OpenV29ForTest(filepath.Join(root, v30DomainName))
 	must(t, err)
 	if domainVersion < 29 {
-		must(t, s.WithTx(t.Context(), func(tx *sql.Tx) error {
+		must(t, transact(t.Context(), s, nil, func(tx *sql.Tx) error {
 			if domainVersion >= 27 {
 				return restoreV27FileReadObjects(t, tx, domainVersion)
 			}
-			if err := migrateArchiveSessions(t.Context(), tx); err != nil {
-				return err
-			}
-			return publishStoreVersion(t.Context(), tx, domainVersion, NowUTCNS())
+			return legacymigrate.PublishVersion(t.Context(), tx, domainVersion, NowUTCNS())
 		}))
 	}
 	if populate {
-		must(t, s.UpsertProject(t.Context(), Project{ID: "p", Name: "Project", DatasetID: "ds"}))
-		retirementExec(t, s.DB(), `
+		retirementExec(t, s, "INSERT INTO registry(record_kind,id,name,dataset_id) VALUES('project','p','Project','ds')")
+		retirementExec(t, s, `
 INSERT INTO registry(record_kind,id,name,principal_id) VALUES('agent','agent','Agent','hook-user');
 INSERT INTO registry(record_kind,target_kind,target_id,agent_id,access,capture,auto_process) VALUES('acl','project','p','agent','read',NULL,0);
 INSERT INTO conversation(record_kind,id,capture_key,project_id,dataset_id,session_id,agent_id,user_id,kind,archive_state,event_at,entry_id,status,payload_json,archive_cleanup_state)
@@ -56,7 +54,7 @@ VALUES ('document','ds','p','doc','2026-12-02',7,5,2,1);
 	n, err := openPrivateSQLite(filepath.Join(root, v30NativeName), true)
 	must(t, err)
 	for _, name := range []string{"schema.sql", "session_work.sql"} {
-		data, err := os.ReadFile(filepath.Join("..", "engine", "native", name))
+		data, err := os.ReadFile(filepath.Join("..", "engine", "native", "legacyupgrade", name))
 		must(t, err)
 		retirementExec(t, n, string(data))
 	}
@@ -136,7 +134,7 @@ func TestMigrateV30Interrupted(t *testing.T) {
 				}
 				before, err := v30Identity(path)
 				must(t, err)
-				if old, err := OpenStore(path); err == nil {
+				if old, err := legacymigrate.OpenV29ForTest(path); err == nil {
 					old.Close()
 					t.Fatal("old domain opener accepted v30")
 				}
@@ -268,9 +266,9 @@ func TestMigrateV30FutureVersions(t *testing.T) {
 
 func TestMigrateV30LegacyRowShapes(t *testing.T) {
 	root := seedV30Sources(t, 29, 8, true)
-	s, err := OpenStore(filepath.Join(root, v30DomainName))
+	s, err := legacymigrate.OpenV29ForTest(filepath.Join(root, v30DomainName))
 	must(t, err)
-	retirementExec(t, s.DB(), `
+	retirementExec(t, s, `
 UPDATE conversation SET payload_json=json_set(payload_json,'$.idempotency_key','explicit-key') WHERE id='task';
 INSERT INTO registry(record_kind,target_kind,target_id,agent_id,access) VALUES ('acl','project','p','deleted-agent','read');
 INSERT INTO operations(kind,namespace,operation_id,dataset_id,op_status,op_details_json)

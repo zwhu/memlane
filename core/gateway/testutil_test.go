@@ -22,30 +22,28 @@ const testManagement = "management-token-for-gateway-tests"
 const testAgent = "registered-agent-key"
 
 type fakeEngine struct {
-	mu                                                  sync.Mutex
-	store                                               *domain.Store
-	calls                                               []string
-	ingest                                              []engine.IngestRequest
-	extract                                             []engine.ExtractRequest
-	search                                              []engine.SearchRequest
-	remaining                                           time.Duration
-	probe                                               []engine.ProbeRequest
-	apply                                               []engine.ApplyModelRequest
-	local                                               []engine.LocalBodyRef
-	graph                                               []engine.GraphRequest
-	hits                                                []engine.SearchHit
-	probeReply                                          engine.ProbeResult
-	ingestErr, extractErr, syncErr, applyErr, searchErr error
-	modelDigest, outputLanguage                         string
-	keepDigestOnApply                                   bool
-	documents                                           map[string]engine.Item
-	common                                              map[string]domain.CatalogDoc
-	deleted                                             map[string]string
+	mu                                         sync.Mutex
+	calls                                      []string
+	ingest                                     []engine.IngestRequest
+	extract                                    []engine.ExtractRequest
+	search                                     []engine.SearchRequest
+	remaining                                  time.Duration
+	probe                                      []engine.ProbeRequest
+	apply                                      []engine.ApplyModelRequest
+	local                                      []engine.LocalBodyRef
+	graph                                      []engine.GraphRequest
+	hits                                       []engine.SearchHit
+	probeReply                                 engine.ProbeResult
+	ingestErr, extractErr, applyErr, searchErr error
+	modelDigest, outputLanguage                string
+	keepDigestOnApply                          bool
+	documents                                  map[string]engine.Item
+	deleted                                    map[string]string
 }
 
 func newFakeEngine() *fakeEngine {
 	return &fakeEngine{modelDigest: "live-digest", documents: make(map[string]engine.Item),
-		common: make(map[string]domain.CatalogDoc), deleted: make(map[string]string),
+		deleted:    make(map[string]string),
 		probeReply: engine.ProbeResult{Status: "passed", PlainPassed: true, SchemaPassed: true, QualityPassed: true, StructuredMode: "json_schema"}}
 }
 
@@ -78,10 +76,7 @@ func (f *fakeEngine) Ingest(_ context.Context, in engine.IngestRequest) (engine.
 			return engine.IngestResult{}, errors.New("expected text document")
 		}
 		title, _ := in.SourceMeta.ExternalMetadata["title"].(string)
-		category, _ := in.SourceMeta.ExternalMetadata["category"].(string)
 		f.documents[id] = engine.Item{ID: id, DatasetID: in.Scope.DatasetID, Content: content, Label: title, MimeType: "text/plain"}
-		f.common[id] = domain.CatalogDoc{DatasetID: in.Scope.DatasetID, DocID: id, Kind: "common", IsKnowledge: true,
-			CommonCategory: category, DocLabel: title, EffectiveDate: time.Now().Format(time.DateOnly), SortTSDescKey: -time.Now().UnixNano()}
 	}
 	return engine.IngestResult{OK: true, EntryID: id, DocumentID: id}, nil
 }
@@ -123,7 +118,6 @@ func (f *fakeEngine) DeleteItem(_ context.Context, scope engine.Scope, id string
 	defer f.mu.Unlock()
 	f.deleted[id] = scope.DatasetID
 	delete(f.documents, id)
-	delete(f.common, id)
 	return nil
 }
 
@@ -164,127 +158,6 @@ func (f *fakeEngine) ProbeModel(_ context.Context, in engine.ProbeRequest) (engi
 	out.Details = map[string]any{"api_key": in.Environment["LLM_API_KEY"]}
 	out.ErrorCode = in.Environment["LLM_API_KEY"]
 	return out, nil
-}
-
-func (f *fakeEngine) SnapshotCatalog(ctx context.Context, targets []engine.CatalogDatasetTarget, opts engine.CatalogSnapshotOptions) (*engine.CatalogSnapshot, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.calls = append(f.calls, "sync")
-	if f.syncErr != nil {
-		return nil, f.syncErr
-	}
-	if opts.SessionsOnly {
-		return &engine.CatalogSnapshot{}, nil
-	}
-	snap := &engine.CatalogSnapshot{}
-	for _, target := range targets {
-		hasMutation := false
-		for _, d := range f.common {
-			if d.DatasetID == target.DatasetID {
-				hasMutation = true
-				break
-			}
-		}
-		if !hasMutation {
-			for _, ds := range f.deleted {
-				if ds == target.DatasetID {
-					hasMutation = true
-					break
-				}
-			}
-		}
-		if !hasMutation {
-			continue
-		}
-		byID := map[string]engine.CatalogSnapshotDoc{}
-		if f.store != nil {
-			for _, kind := range []string{"knowledge", "common", "raw_doc"} {
-				existing, err := f.store.ListCatalogDocs(ctx, target.DatasetID, kind, 200)
-				if err != nil {
-					return nil, err
-				}
-				for _, d := range existing {
-					if f.deleted[d.DocID] == target.DatasetID {
-						continue
-					}
-					byID[d.DocID] = engine.CatalogSnapshotDoc{
-						DatasetID:           d.DatasetID,
-						DocID:               d.DocID,
-						Kind:                d.Kind,
-						IsKnowledge:         d.IsKnowledge,
-						CommonCategory:      d.CommonCategory,
-						LessonType:          d.LessonType,
-						StateKey:            d.StateKey,
-						Category:            d.Category,
-						SessionID:           d.SessionID,
-						DocName:             d.DocName,
-						DocLabel:            d.DocLabel,
-						RawDataLocation:     d.RawDataLocation,
-						ContentHash:         d.ContentHash,
-						CreatedAtRaw:        d.CreatedAtRaw,
-						CreatedAtNS:         d.CreatedAtNS,
-						UpdatedAtNS:         d.UpdatedAtNS,
-						EffectiveDate:       d.EffectiveDate,
-						EffectiveDateSource: d.EffectiveDateSource,
-						DayDescKey:          d.DayDescKey,
-						SortTSDescKey:       d.SortTSDescKey,
-						PipelineStatus:      d.PipelineStatus,
-						SourceUpdatedAt:     d.SourceUpdatedAt,
-					}
-				}
-			}
-		}
-		for _, d := range f.common {
-			if d.DatasetID == target.DatasetID {
-				byID[d.DocID] = engine.CatalogSnapshotDoc{
-					DatasetID:      d.DatasetID,
-					DocID:          d.DocID,
-					Kind:           d.Kind,
-					IsKnowledge:    d.IsKnowledge,
-					CommonCategory: d.CommonCategory,
-					DocLabel:       d.DocLabel,
-					EffectiveDate:  d.EffectiveDate,
-					SortTSDescKey:  d.SortTSDescKey,
-				}
-			}
-		}
-		docs := make([]engine.CatalogSnapshotDoc, 0, len(byID))
-		for _, d := range byID {
-			docs = append(docs, d)
-		}
-		var sessions []engine.CatalogSnapshotSession
-		if f.store != nil {
-			existingSess, err := f.store.ListCatalogSessions(ctx, target.DatasetID, 200)
-			if err != nil {
-				return nil, err
-			}
-			for _, sess := range existingSess {
-				sessions = append(sessions, engine.CatalogSnapshotSession{
-					DatasetID:       sess.DatasetID,
-					UserID:          sess.UserID,
-					SessionID:       sess.SessionID,
-					AgentID:         sess.AgentID,
-					Status:          sess.Status,
-					StartedAt:       sess.StartedAt,
-					LastActivityAt:  sess.LastActivityAt,
-					SortTSDescKey:   sess.SortTSDescKey,
-					ParentSessionID: sess.ParentSessionID,
-					RootSessionID:   sess.RootSessionID,
-					SubagentRole:    sess.SubagentRole,
-					NestingDepth:    sess.NestingDepth,
-					IsTopLevel:      sess.IsTopLevel,
-					ChildCount:      sess.ChildCount,
-				})
-			}
-		}
-		snap.Datasets = append(snap.Datasets, engine.CatalogDatasetSnapshot{
-			DatasetID: target.DatasetID,
-			Exists:    true,
-			Docs:      docs,
-			Sessions:  sessions,
-		})
-	}
-	return snap, nil
 }
 
 func (f *fakeEngine) ReadLocalBody(_ context.Context, in engine.LocalBodyRef) (string, error) {
@@ -359,7 +232,6 @@ func testServer(t *testing.T, configure func(*Config)) (*Server, *domain.Store, 
 	t.Helper()
 	ctx := context.Background()
 	store, fake := openTestStore(t), newFakeEngine()
-	fake.store = store
 	must(t, store.UpsertProject(ctx, domain.Project{ID: "p", Name: "Project", DatasetID: "ds", AutoCapture: true, Aliases: []string{t.TempDir()}}))
 	must(t, store.UpsertCommonConfig(ctx, domain.CommonConfig{ID: "general", Name: "Common", DatasetID: "common"}))
 	must(t, store.ConnectAgent(ctx, domain.Agent{ID: "agent", Name: "agent", Kind: "codex"}))

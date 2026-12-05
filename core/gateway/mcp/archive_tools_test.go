@@ -213,8 +213,8 @@ func TestMCPReadArchiveByArchiveIDEntryIDDocumentIDAndSession(t *testing.T) {
 		t.Fatalf("encoded payload %d > %d", len(encoded), maxArchivePayloadBytes)
 	}
 	t.Run("orders both page directions by time then row ID", func(t *testing.T) {
-		if _, err := store.DB().ExecContext(ctx, `UPDATE conversation SET event_at='2026-12-03T09:59:00Z'
-        WHERE record_kind='message' AND message_row_id=?`, aid2); err != nil {
+		if _, err := store.DB().ExecContext(ctx, `UPDATE messages SET event_at='2026-12-03T09:59:00Z'
+        WHERE row_id=?`, aid2); err != nil {
 			t.Fatal(err)
 		}
 		req := ReadArchiveRequest{ProjectID: "proj-1", SessionID: "sess-1", Limit: &limit1}
@@ -317,8 +317,8 @@ func TestMCPReadArchiveByArchiveIDEntryIDDocumentIDAndSession(t *testing.T) {
 			}
 		}
 
-		if _, err := store.DB().ExecContext(ctx, `UPDATE conversation SET archive_state='deleted'
-        WHERE record_kind='message' AND message_row_id=?`, small); err != nil {
+		if _, err := store.DB().ExecContext(ctx, `UPDATE messages SET archive_state='deleted'
+        WHERE row_id=?`, small); err != nil {
 			t.Fatal(err)
 		}
 		for _, req := range []ReadArchiveRequest{

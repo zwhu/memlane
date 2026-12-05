@@ -520,12 +520,3 @@ func validProbeQuality(raw, language string) bool {
 	}
 	return true
 }
-
-func knownTransientCompletion(err error) bool {
-	var remote *engine.EngineError
-	if !errors.As(err, &remote) {
-		return false
-	}
-	_, transient := engine.ExtractionCompletionClass(remote.Code, remote.StatusCode)
-	return transient
-}

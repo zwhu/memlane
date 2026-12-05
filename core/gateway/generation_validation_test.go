@@ -777,7 +777,7 @@ func TestHotSwitchTransportErrorResultUnknownPausesAndReconciles(t *testing.T) {
 			Model:      "traex-v2",
 		})
 		must(t, err)
-		targetDigest, err := s.expectedProfileDigest(ctx, nextProfile.ProfileID, nextProfile.Revision)
+		targetDigest, err := s.expectedProfileDigestWithEvidence(ctx, nextProfile.ProfileID, nextProfile.Revision, nil)
 		must(t, err)
 
 		// Engine switches internally but gateway loses the HTTP reply (transport error).
@@ -1058,7 +1058,7 @@ func TestOllamaRevalidationFailureDoesNotMutateActiveDigest(t *testing.T) {
 		t.Fatalf("failed revalidation mutated active digest: before=%q after=%q", digestBefore, digestAfter)
 	}
 	s.freezeActiveDigest("", 0, "")
-	digestAfterRestart, err := s.expectedProfileDigest(ctx, ollama.ProfileID, ollama.Revision)
+	digestAfterRestart, err := s.expectedProfileDigestWithEvidence(ctx, ollama.ProfileID, ollama.Revision, nil)
 	must(t, err)
 	if digestAfterRestart != digestBefore {
 		t.Fatalf("failed revalidation mutated applyConfig digest: before=%q afterRestart=%q", digestBefore, digestAfterRestart)
@@ -1100,54 +1100,6 @@ func TestConcurrentSecondSwitchRejectedWhileHandoffUnconfirmed(t *testing.T) {
 	requireCode(t, resActivate, "generation_handoff_in_progress")
 }
 
-func TestExtractHandoff409RequeuesItemAndSessionFlushWithBackoff(t *testing.T) {
-	s, store, fake := testServer(t, nil)
-	ctx := context.Background()
-	manage(t, s, "PUT", "/api/projects/p/acl/agent", `{"access":"maintain"}`, http.StatusOK)
-
-	// Seed a saved capture receipt so session flush needs consolidation.
-	_, _, err := store.ReserveCaptureReceipt(ctx, domain.CaptureReceipt{
-		CaptureKey: "flush-key", UserID: "u", DatasetID: "ds", SessionID: "sess-flush",
-		MessageID: "m1", PayloadSHA256: "sha1", EntryType: "capture_trace",
-	})
-	must(t, err)
-	must(t, store.MarkCaptureReceiptSaved(ctx, "flush-key", "entry-1"))
-	if !s.Inbox().ScheduleSessionFlush("ds", "sess-flush") {
-		t.Fatal("failed to schedule session flush")
-	}
-
-	fake.mu.Lock()
-	fake.extractErr = &engine.EngineError{
-		StatusCode: http.StatusConflict,
-		Code:       "conflict",
-		Message:    "generation_handoff_in_progress",
-		Err:        engine.ErrConflict,
-	}
-	fake.mu.Unlock()
-
-	// Session flush hits 409 -> must NOT be dropped and must enter backoff.
-	worked, err := s.Inbox().ProcessOnce(ctx)
-	must(t, err)
-	if worked {
-		t.Fatal("expected 409 session flush to pause and return worked=false")
-	}
-	if !s.Inbox().hasQueuedSessionFlushes() {
-		t.Fatal("session flush was dropped on 409 generation_handoff_in_progress")
-	}
-
-	// Recover engine and reset backoff -> session flush succeeds.
-	fake.mu.Lock()
-	fake.extractErr = nil
-	fake.mu.Unlock()
-	s.Inbox().resetExtractBackoff()
-
-	worked, err = s.Inbox().ProcessOnce(ctx)
-	must(t, err)
-	if !worked || s.Inbox().hasQueuedSessionFlushes() {
-		t.Fatalf("expected session flush to complete after recovery: worked=%v stillQueued=%v", worked, s.Inbox().hasQueuedSessionFlushes())
-	}
-}
-
 func TestStartupErrorDoesNotBlockPendingHandoffReconcile(t *testing.T) {
 	s, store, fake := testServer(t, nil)
 	ctx := context.Background()
@@ -1162,7 +1114,7 @@ func TestStartupErrorDoesNotBlockPendingHandoffReconcile(t *testing.T) {
 		ProfileID: "agent-traex", Mode: "agent_bridge", BridgeKind: "traex", Model: "traex-recovered",
 	})
 	must(t, err)
-	targetDigest, err := s.expectedProfileDigest(ctx, profileB.ProfileID, profileB.Revision)
+	targetDigest, err := s.expectedProfileDigestWithEvidence(ctx, profileB.ProfileID, profileB.Revision, nil)
 	must(t, err)
 
 	fake.mu.Lock()
@@ -1319,7 +1271,7 @@ func TestStartupApplyReconcilesPendingHandoffBeforeRestoringOldActive(t *testing
 		ProfileID: "agent-traex", Mode: "agent_bridge", BridgeKind: "traex", Model: "traex-b",
 	})
 	must(t, err)
-	digestB, err := s.expectedProfileDigest(ctx, profileB.ProfileID, profileB.Revision)
+	digestB, err := s.expectedProfileDigestWithEvidence(ctx, profileB.ProfileID, profileB.Revision, nil)
 	must(t, err)
 
 	// Record a result_unknown handoff A -> B while live engine already switched to B.
@@ -1362,7 +1314,7 @@ func TestReconcileReplayRequiresLiveModelStatusMatch(t *testing.T) {
 		ProfileID: "agent-traex", Mode: "agent_bridge", BridgeKind: "traex", Model: "traex-cached",
 	})
 	must(t, err)
-	digestB, err := s.expectedProfileDigest(ctx, profileB.ProfileID, profileB.Revision)
+	digestB, err := s.expectedProfileDigestWithEvidence(ctx, profileB.ProfileID, profileB.Revision, nil)
 	must(t, err)
 
 	// Seed a result_unknown handoff for B. Engine's ApplyModel returns a stale cached receipt

@@ -111,38 +111,6 @@ func (e *unsupportedToolGraphWorkerStub) Extract(context.Context, engine.Extract
 	return engine.ExtractResult{}, errors.New("unexpected extraction")
 }
 
-func TestNativeCapabilityInboxToolGraphFailsWithoutRetry(t *testing.T) {
-	var eng *unsupportedToolGraphWorkerStub
-	s, store, _ := testServer(t, func(c *Config) {
-		eng = &unsupportedToolGraphWorkerStub{MemoryEngine: c.Engine}
-		c.Engine = eng
-	})
-	ctx := t.Context()
-	row, err := store.EnqueueInboxItem(ctx, domain.CaptureInboxItem{
-		ProjectID: "p", DatasetID: "ds", SessionID: "s", AgentID: "agent", MessageID: "old-tool-graph",
-		Kind: "capture_trace", PayloadJSON: `{"content":{"origin_function":"Read"},"extract_mode":"tool_graph"}`,
-	})
-	must(t, err)
-	worked, err := s.Inbox().ProcessOnce(ctx)
-	must(t, err)
-	if !worked {
-		t.Fatal("worker did not process the queued item")
-	}
-	retried, err := s.Inbox().RetryFailed(ctx, "p")
-	must(t, err)
-	if len(retried) != 0 {
-		t.Fatalf("retry picked a terminal failure: %v", retried)
-	}
-	worked, err = s.Inbox().ProcessOnce(ctx)
-	must(t, err)
-	item, err := store.GetInboxItem(ctx, row.ID)
-	must(t, err)
-	if worked || item.Status != "failed" || item.LastError != "unsupported_capability" ||
-		item.Attempts != 1 || eng.extractCalls != 0 || s.Inbox().inExtractBackoff() {
-		t.Fatalf("retried=%v, item=%+v, extract calls=%d", worked, item, eng.extractCalls)
-	}
-}
-
 type nativeCapabilityCacheStub struct {
 	engine.MemoryEngine
 	legacy  bool
@@ -207,38 +175,28 @@ func TestNativeCapabilitySessionDatasetRefs(t *testing.T) {
 	}
 }
 
-type nativeCapabilityFileSyncStub struct {
-	*controllableHealthEngine
-	engine.FileSyncer
-}
-
 func TestNativeCapabilityReadiness(t *testing.T) {
 	for _, tc := range []struct {
-		name, mode, status, healthError, monitorError, pause  string
-		ok, fileSync, handoff, startupFailure, publishFailure bool
+		name, mode, status, healthError, monitorError, pause string
+		ok, handoff, startupFailure                          bool
 	}{
-		{name: "setup", mode: engine.HealthModeSetupReady, status: "ready", ok: true, fileSync: true, pause: "no_active_profile"},
+		{name: "setup", mode: engine.HealthModeSetupReady, status: "ready", ok: true, pause: "no_active_profile"},
 		{name: "active", mode: engine.HealthModeReady, status: "ready", ok: true},
 		{name: "storage", status: "degraded", healthError: "storage failed", monitorError: "storage failed"},
 		{name: "handoff", mode: engine.HealthModeSetupReady, status: "degraded", ok: true, handoff: true, startupFailure: true,
 			healthError: "model_handoff_unknown", monitorError: "model_handoff_unknown", pause: "handoff_unconfirmed"},
 		{name: "startup preparation", mode: engine.HealthModeSetupReady, status: "degraded", ok: true, startupFailure: true,
 			healthError: "catalog_publish_failed", monitorError: "startup catalog failed", pause: "startup catalog failed"},
-		{name: "catalog publication", mode: engine.HealthModeReady, status: "degraded", ok: true, publishFailure: true,
-			healthError: "catalog_publish_failed", monitorError: "catalog write failed", pause: "catalog_publish_failed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			eng := &controllableHealthEngine{status: engine.HealthStatus{
-				OK: tc.ok, Mode: tc.mode, VectorMode: "fts_fallback", Capabilities: engine.Capabilities{FileSync: tc.fileSync},
+				OK: tc.ok, Mode: tc.mode, VectorMode: "fts_fallback",
 			}}
 			if !tc.ok {
 				eng.err = errors.New(tc.healthError)
 			}
 			s, store, _ := testServer(t, func(c *Config) {
 				c.Engine = eng
-				if tc.fileSync {
-					c.Engine = nativeCapabilityFileSyncStub{controllableHealthEngine: eng}
-				}
 			})
 			ctx := t.Context()
 			if tc.handoff {
@@ -246,9 +204,6 @@ func TestNativeCapabilityReadiness(t *testing.T) {
 			}
 			if tc.startupFailure {
 				s.RecordStartupPrepareFailure(ctx, errors.New("startup catalog failed"))
-			}
-			if tc.publishFailure {
-				must(t, store.MarkCatalogPublishFailed(ctx, "ds", "p", "catalog write failed"))
 			}
 			for _, prefix := range []string{"/api", "/v1"} {
 				health := decodeRecMap(t, manage(t, s, "GET", prefix+"/health", "", http.StatusOK))
@@ -264,7 +219,7 @@ func TestNativeCapabilityReadiness(t *testing.T) {
 					t.Fatalf("%s capabilities omitted explicit false: %s", prefix, rec.Body)
 				}
 				capabilities := decodeRecMap(t, rec)
-				if capabilities["features"].(map[string]any)["file_sync"] != tc.fileSync {
+				if capabilities["features"].(map[string]any)["file_sync"] != false {
 					t.Fatalf("%s capabilities = %v", prefix, capabilities)
 				}
 			}
@@ -275,7 +230,7 @@ func TestNativeCapabilityReadiness(t *testing.T) {
 			if mon["state"] != tc.status || mon["engine_ok"] != tc.ok || mon["last_error"] != tc.monitorError ||
 				pause != tc.pause || inbox["extraction_paused"] != (tc.pause != "") ||
 				mon["vector_mode"] != "fts_fallback" || engineState["vector_mode"] != "fts_fallback" ||
-				!tc.ok && mon["engine_phase"] != "degraded" || tc.publishFailure && inbox["publish_failed"] != float64(1) {
+				!tc.ok && mon["engine_phase"] != "degraded" {
 				t.Fatalf("monitor = %v", mon)
 			}
 		})

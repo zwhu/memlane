@@ -77,7 +77,7 @@ SELECT id,kind,title,content,score*CASE lifecycle_state WHEN 'stale' THEN 0.75 E
 FROM candidates WHERE (?='' OR session_id=?)
 AND (coalesce(json_array_length(?),0)=0 OR kind IN (SELECT value FROM json_each(?)))
 AND (coalesce(json_array_length(?),0)=0 OR EXISTS (
- SELECT 1 FROM (SELECT 1) WHERE 1=1 `+strings.ReplaceAll(recallNodeSets, "coalesce(d.metadata_json,r.payload_json)", "candidates.meta_json")+`
+ SELECT 1 FROM (SELECT 1) WHERE 1=1 `+recallNodeSets+`
 ))
 ORDER BY 5 DESC,id`, match, scope.DatasetID, req.Mode, scope.UserID, scope.UserID, req.Mode, scope.DatasetID, req.Mode,
 				recallSessionFilter(req.Filters), recallSessionFilter(req.Filters), jsonList(recallKinds(req.Filters.Kind)), jsonList(recallKinds(req.Filters.Kind)), jsonList(req.Filters.NodeSets), jsonList(req.Filters.NodeSets))
@@ -133,7 +133,12 @@ ORDER BY 5 DESC,id`, match, scope.DatasetID, req.Mode, scope.UserID, scope.UserI
 	out.OK = true
 	return out, nil
 }
-func (e *Engine) v30Graph(ctx context.Context, req engine.GraphRequest) (out engine.GraphPayload, err error) {
+func (e *Engine) Graph(ctx context.Context, req engine.GraphRequest) (out engine.GraphPayload, err error) {
+	end, err := e.begin()
+	if err != nil {
+		return out, err
+	}
+	defer end()
 	err = e.store.WithReadTx(ctx, func(tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, `SELECT e.id,e.src_id,e.dst_id,e.rel,e.fact_text,a.name,a.entity_type,b.name,b.entity_type
 FROM graph_edges e JOIN graph_entities a ON a.dataset_id=e.dataset_id AND a.id=e.src_id JOIN graph_entities b ON b.dataset_id=e.dataset_id AND b.id=e.dst_id

@@ -173,7 +173,6 @@ func openContractStoreAndServer(t *testing.T, eng *contractMockEngine, agentToke
 	srv, err := gateway.NewServer(gateway.Config{
 		Store:           store,
 		Engine:          eng,
-		Projector:       eng,
 		ManagementToken: contractMgmtToken,
 		AgentTokens:     agentTokens,
 	})
@@ -497,7 +496,7 @@ func TestContractBatchCaptureTraceFastPathAndQASessionExtract(t *testing.T) {
 		processed++
 	}
 	if processed != 11 {
-		t.Fatalf("processed %d inbox items, want 11", processed)
+		t.Fatalf("processed %d worker turns, want 11", processed)
 	}
 
 	eng.mu.Lock()
@@ -509,8 +508,8 @@ func TestContractBatchCaptureTraceFastPathAndQASessionExtract(t *testing.T) {
 	if ingestCalls != 11 {
 		t.Fatalf("ingestCalls = %d, want 11", ingestCalls)
 	}
-	if syncCalls != 11 || sessionSyncCalls != 10 || datasetSyncCalls != 1 || fullSyncCalls != 0 {
-		t.Fatalf("sync breakdown = total:%d session:%d dataset:%d full:%d, want 11/10/1/0",
+	if syncCalls != 0 || sessionSyncCalls != 0 || datasetSyncCalls != 0 || fullSyncCalls != 0 {
+		t.Fatalf("sync breakdown = total:%d session:%d dataset:%d full:%d, want 0/0/0/0",
 			syncCalls, sessionSyncCalls, datasetSyncCalls, fullSyncCalls)
 	}
 	if extractCalls != 1 {
@@ -692,7 +691,6 @@ func TestContractCompletionHealthEndpoint(t *testing.T) {
 	srv, err := gateway.NewServer(gateway.Config{
 		Store:             store,
 		Engine:            eng,
-		Projector:         eng,
 		CompletionHandler: compSrv.Handler(),
 		ManagementToken:   contractMgmtToken,
 		AgentTokens:       map[string]string{"agent-ch": agentToken},
@@ -862,7 +860,6 @@ func TestContractGenerationReturnsDetectedBridgesAndDefaults(t *testing.T) {
 		Store:            store,
 		Engine:           eng,
 		Models:           contractBridgeModels{},
-		Projector:        eng,
 		ManagementToken:  contractMgmtToken,
 		DiscoveryOptions: discovery,
 	})
@@ -996,7 +993,6 @@ func TestContractGenerationReturnsDetectedBridgesAndDefaults(t *testing.T) {
 	srvEmpty, err := gateway.NewServer(gateway.Config{
 		Store:           store,
 		Engine:          eng,
-		Projector:       eng,
 		ManagementToken: contractMgmtToken,
 		DiscoveryOptions: agents.DiscoveryOptions{
 			Home:     emptyHome,
@@ -1118,7 +1114,6 @@ func TestContractConnectionsReturnsRichCaptureAndProfileState(t *testing.T) {
 	srv, err := gateway.NewServer(gateway.Config{
 		Store:           store,
 		Engine:          eng,
-		Projector:       eng,
 		ManagementToken: contractMgmtToken,
 		AgentTokens:     map[string]string{"agent-codex": codexTok},
 		DiscoveryOptions: agents.DiscoveryOptions{
@@ -1292,7 +1287,6 @@ func TestContractConnectionsTraeXCLIHooksDetection(t *testing.T) {
 	srv, err := gateway.NewServer(gateway.Config{
 		Store:           store,
 		Engine:          eng,
-		Projector:       eng,
 		ManagementToken: contractMgmtToken,
 		DiscoveryOptions: agents.DiscoveryOptions{
 			Home:  home,

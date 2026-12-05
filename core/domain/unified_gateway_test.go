@@ -18,7 +18,7 @@ func TestUnifiedGatewayWorkBackoff(t *testing.T) {
 			return execSQL(ctx, tx, `UPDATE messages SET extract_phase='dispatched',extract_attempt_id='attempt'`)
 		}))
 		started := time.Now()
-		must(t, s.SettleGatewayExtraction(ctx, []UnifiedGatewayWork{{UnifiedMessageVersion: UnifiedMessageVersion{RowID: 1}}}, "attempt", "retry_backoff", "rate_limit"))
+		must(t, s.SettleGatewayExtraction(ctx, []UnifiedGatewayWork{{UnifiedMessageVersion: UnifiedMessageVersion{RowID: 1}}}, "attempt", "retry_backoff", "rate_limit", ""))
 		var phase, ready string
 		var tries int
 		must(t, s.Reader().QueryRowContext(ctx, `SELECT extract_phase,extract_ready_at,json_extract(meta_json,'$.extract_attempts') FROM messages`).Scan(&phase, &ready, &tries))
@@ -142,11 +142,6 @@ func TestUnifiedGatewayQueryDialects(t *testing.T) {
 	must(t, err)
 	if len(tasks)+len(batches) != 0 {
 		t.Fatal("queued work should not appear as a failed retry")
-	}
-	publication, err := s.ReadInboxCatalogPublication(ctx, "p")
-	must(t, err)
-	if publication.Pending+publication.Failed != 0 {
-		t.Fatal("unexpected legacy catalog publication")
 	}
 	work, err := s.ReadInboxWorkSnapshot(ctx, "p")
 	must(t, err)

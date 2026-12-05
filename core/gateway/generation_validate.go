@@ -178,18 +178,9 @@ func validationViewFromRecord(r domain.GenerationValidation, secrets []string) (
 func (s *Server) distinctGenerationSecrets(ctx context.Context) ([]string, error) {
 	var rows []domain.GenerationProfile
 	var err error
-	if s.cfg.Unified != nil {
-		rows, err = s.cfg.Unified.ListGenerationProfiles(ctx)
-	} else {
-		rows, err = readRows(ctx, s.cfg.Store.DB(),
-			`SELECT DISTINCT credential_ref, credential_version FROM generation_profiles WHERE credential_ref <> '' AND credential_version <> ''`,
-			nil,
-			func(row rowScanner) (domain.GenerationProfile, error) {
-				var p domain.GenerationProfile
-				err := row.Scan(&p.CredentialRef, &p.CredentialVersion)
-				return p, err
-			})
-	}
+
+	rows, err = s.store.ListGenerationProfiles(ctx)
+
 	if err != nil {
 		return nil, err
 	}
@@ -206,7 +197,7 @@ func (s *Server) distinctGenerationSecrets(ctx context.Context) ([]string, error
 }
 
 func (s *Server) generationValidations(ctx context.Context, secrets []string) (map[string]validationView, error) {
-	rows, err := s.generationStore().ListGenerationValidations(ctx)
+	rows, err := s.store.ListGenerationValidations(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -235,7 +226,7 @@ func (s *Server) generationValidation(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, av.view())
 		return
 	}
-	record, err := s.generationStore().GetGenerationValidation(ctx, op)
+	record, err := s.store.GetGenerationValidation(ctx, op)
 	if errors.Is(err, domain.ErrNotFound) {
 		writeError(w, 404, "generation_validation_not_found", "validation not found")
 		return
@@ -303,7 +294,7 @@ func (s *Server) prepareValidation(w http.ResponseWriter, r *http.Request, async
 	// Hold generationMu only for reading state, profile snapshot, and credentials.
 	// Release it before checking/registering validation execution or probing models.
 	s.generationMu.Lock()
-	state, err := s.generationStore().GetGenerationConfiguration(ctx)
+	state, err := s.store.GetGenerationConfiguration(ctx)
 	if err == nil {
 		err = checkGenerationRevision(state, in.ExpectedRevision)
 	}
@@ -370,7 +361,7 @@ func (s *Server) prepareValidation(w http.ResponseWriter, r *http.Request, async
 			return nil, false
 		}
 	}
-	if _, err := s.generationStore().GetGenerationValidation(ctx, op); err == nil {
+	if _, err := s.store.GetGenerationValidation(ctx, op); err == nil {
 		s.validationMu.Unlock()
 		writeError(w, 409, "operation_id_conflict", "validation operation already recorded")
 		return nil, false
@@ -617,7 +608,7 @@ func (s *Server) executeValidation(pv *preparedValidation) (engine.ProbeResult, 
 		ErrorCode:       res.ErrorCode,
 		PayloadJSON:     payload,
 	}
-	_, persistErr := s.generationStore().RecordGenerationValidationAutoRevision(persistCtx, record, preservePassed)
+	_, persistErr := s.store.RecordGenerationValidationAutoRevision(persistCtx, record, preservePassed)
 	persistCancel()
 
 	s.finishActiveValidation(av)
@@ -694,7 +685,7 @@ func (s *Server) cancelGenerationValidation(w http.ResponseWriter, r *http.Reque
 		})
 		return
 	}
-	record, err := s.generationStore().GetGenerationValidation(ctx, op)
+	record, err := s.store.GetGenerationValidation(ctx, op)
 	if errors.Is(err, domain.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "generation_validation_not_found", "validation not found")
 		return

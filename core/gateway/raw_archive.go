@@ -5,7 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"log"
+
 	"net/http"
 	"strconv"
 	"strings"
@@ -18,10 +18,9 @@ import (
 const rawSessionCleanupRetryInterval = time.Minute
 
 func (s *Server) rawDirectory() string {
-	if s.cfg.Unified != nil {
-		return s.cfg.Unified.RawSessionDirectory()
-	}
-	return domain.RawSessionDirectory(s.cfg.RawSessionsFromMessages)
+
+	return s.store.RawSessionDirectory()
+
 }
 
 func (s *Server) readArchivedSession(ctx context.Context, sess rawItem, qaOffset, traceOffset, limit int, cursor string) (engine.SessionHistoryResult, string, error) {
@@ -41,11 +40,9 @@ func (s *Server) readArchivedSession(ctx context.Context, sess rawItem, qaOffset
 	}
 	scope := domain.CaptureArchiveScope{DatasetID: sess.DatasetID, SessionID: sess.SessionID, AgentID: sess.AgentID, UserID: sess.UserID}
 	var db *sql.DB
-	if s.cfg.Unified != nil {
-		db = s.cfg.Unified.Reader()
-	} else {
-		db = s.cfg.Store.DB()
-	}
+
+	db = s.store.Reader()
+
 	err = snapshotDB(ctx, db, func(tx *sql.Tx) error {
 		if cursor == "" {
 			var err error
@@ -111,7 +108,7 @@ type archivedSessionQA struct {
 }
 
 func (s *Server) recentArchivedQA(ctx context.Context, datasetID, sessionID, agentID, userID string) ([]archivedSessionQA, error) {
-	rows, err := s.cfg.Store.RecentArchivedQA(ctx, datasetID, sessionID, agentID, userID)
+	rows, err := s.store.RecentArchivedQA(ctx, datasetID, sessionID, agentID, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -142,11 +139,9 @@ func (s *Server) rawSessionMessage(w http.ResponseWriter, r *http.Request) {
 	}
 	var id, content string
 	var err error
-	if s.cfg.Unified != nil {
-		id, content, err = s.cfg.Unified.ArchivedSessionMessage(ctx, ds, sid, agent, subject, kind, archiveID)
-	} else {
-		id, content, err = s.cfg.Store.ArchivedSessionMessage(ctx, ds, sid, agent, subject, kind, archiveID)
-	}
+
+	id, content, err = s.store.ArchivedSessionMessage(ctx, ds, sid, agent, subject, kind, archiveID)
+
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -165,7 +160,7 @@ func (s *Server) rawSessionCleanup(w http.ResponseWriter, r *http.Request) {
 	}
 	s.registryMu.Lock()
 	defer s.registryMu.Unlock()
-	project, err := s.cfg.Store.GetProject(ctx, r.PathValue("id"))
+	project, err := s.store.GetProject(ctx, r.PathValue("id"))
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -180,7 +175,7 @@ func (s *Server) rawSessionCleanup(w http.ResponseWriter, r *http.Request) {
 	}
 	scope.DatasetID = project.DatasetID
 	if r.Method != http.MethodDelete {
-		state, err := s.cfg.Store.CaptureArchiveCleanupState(ctx, scope)
+		state, err := s.store.CaptureArchiveCleanupState(ctx, scope)
 		if err != nil {
 			writeDomainError(w, err)
 			return
@@ -191,9 +186,9 @@ func (s *Server) rawSessionCleanup(w http.ResponseWriter, r *http.Request) {
 
 	// Serialize with claim handoff so a stale worker cannot send a new write
 	// after the cleanup has completed.
-	s.inbox.claimMu.Lock()
-	defer s.inbox.claimMu.Unlock()
-	state, err := s.cfg.Store.EraseCaptureArchive(ctx, scope)
+	s.inbox.deliveryMu.Lock()
+	defer s.inbox.deliveryMu.Unlock()
+	state, err := s.store.EraseCaptureArchive(ctx, scope)
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -207,57 +202,6 @@ func (s *Server) rawSessionCleanup(w http.ResponseWriter, r *http.Request) {
 		status = http.StatusOK
 	}
 	writeJSON(w, status, map[string]any{"archive_deleted": true, "cache_cleanup": state})
-}
-
-func (s *Server) finishRawSessionCleanup(ctx context.Context, cleaner engine.SessionCacheCleaner, scope domain.CaptureArchiveScope) error {
-	err := cleaner.DeleteSessionCache(ctx, engine.Scope{DatasetID: scope.DatasetID}, scope.SessionID)
-	var outcome string
-	switch {
-	case err == nil:
-		outcome = "complete"
-	case errors.Is(err, engine.ErrConflict):
-		outcome = "needs_review"
-	default:
-		if ctx.Err() == nil {
-			log.Printf("gateway archive cache cleanup pending: %s", sanitizeError(err))
-		}
-		return nil
-	}
-	finish, cancelFinish := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-	defer cancelFinish()
-	return s.cfg.Store.SetCaptureArchiveCleanupOutcome(finish, scope, outcome)
-}
-
-func (s *Server) retryDueRawSessionCleanup(ctx context.Context, now time.Time) (bool, error) {
-	cleaner, supported := s.cfg.Engine.(engine.SessionCacheCleaner)
-	if !supported {
-		return false, nil
-	}
-	s.registryMu.Lock()
-	s.inbox.claimMu.Lock()
-	if !s.inbox.heavySlotsAvailableLocked() {
-		s.inbox.claimMu.Unlock()
-		s.registryMu.Unlock()
-		return false, nil
-	}
-	scope, ready, err := s.cfg.Store.ClaimDueCaptureArchiveCleanup(ctx,
-		domain.FormatUTCMicro(now.Add(-rawSessionCleanupRetryInterval)), domain.FormatUTCMicro(now), s.inbox.allActiveDatasetsSnapshot())
-	if err == nil && ready {
-		s.inbox.markDatasetAllActive(scope.DatasetID)
-	}
-	s.inbox.claimMu.Unlock()
-	s.registryMu.Unlock()
-	if errors.Is(err, domain.ErrNotFound) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	if !ready {
-		return true, nil
-	}
-	defer s.inbox.releaseDatasetAll(scope.DatasetID)
-	return true, s.finishRawSessionCleanup(ctx, cleaner, scope)
 }
 
 func (s *Server) extractArchivedQA(w http.ResponseWriter, r *http.Request) {
@@ -276,7 +220,7 @@ func (s *Server) extractArchivedQA(w http.ResponseWriter, r *http.Request) {
 	}
 	s.registryMu.Lock()
 	defer s.registryMu.Unlock()
-	project, err := s.cfg.Store.GetProject(ctx, r.PathValue("id"))
+	project, err := s.store.GetProject(ctx, r.PathValue("id"))
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -285,13 +229,13 @@ func (s *Server) extractArchivedQA(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, domain.ErrForbidden)
 		return
 	}
-	acl, err := s.cfg.Store.EvaluateProjectACL(ctx, project.ID, input.AgentID)
+	acl, err := s.store.EvaluateProjectACL(ctx, project.ID, input.AgentID)
 	if err != nil || acl.Access != domain.AccessMaintain {
 		writeDomainError(w, domain.ErrForbidden)
 		return
 	}
 	scope := domain.CaptureArchiveScope{DatasetID: project.DatasetID, SessionID: r.PathValue("sid"), AgentID: input.AgentID, UserID: input.UserID}
-	queued, err := s.cfg.Store.QueueArchivedQA(ctx, project.ID, scope, []string{input.ArchiveID}, s.captureLimits())
+	queued, err := s.store.QueueArchivedQA(ctx, project.ID, scope, []string{input.ArchiveID}, s.captureLimits())
 	if errors.Is(err, domain.ErrInboxCapacityExceeded) {
 		writeError(w, http.StatusInsufficientStorage, "inbox_capacity_exceeded", "capture inbox capacity limit reached")
 		return
@@ -302,4 +246,26 @@ func (s *Server) extractArchivedQA(w http.ResponseWriter, r *http.Request) {
 	}
 	s.inbox.Notify()
 	writeJSON(w, http.StatusAccepted, map[string]any{"archive_qa_queued": queued})
+}
+
+func (s *Server) retryDueRawSessionCleanup(ctx context.Context, now time.Time) (bool, error) {
+	cleaner, ok := s.cfg.Engine.(engine.SessionCacheCleaner)
+	if !ok {
+		return false, nil
+	}
+	scope, ready, err := s.store.ClaimDueCaptureArchiveCleanup(ctx,
+		domain.FormatUTCMicro(now.Add(-rawSessionCleanupRetryInterval)), domain.FormatUTCMicro(now), nil)
+	if err != nil || !ready {
+		return false, err
+	}
+	outcome := "complete"
+	if err = cleaner.DeleteSessionCache(ctx, engine.Scope{DatasetID: scope.DatasetID}, scope.SessionID); err != nil {
+		if !errors.Is(err, engine.ErrConflict) {
+			return false, err
+		}
+		outcome = "needs_review"
+	}
+	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	return true, s.store.SetCaptureArchiveCleanupOutcome(finish, scope, outcome)
 }

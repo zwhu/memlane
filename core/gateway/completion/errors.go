@@ -8,8 +8,6 @@ import (
 	"github.com/zwhu/memlane/kit/agents/bridge"
 )
 
-func SafeCode(code string) bool { return safeCode(code) }
-
 // SanitizeBridgeError projects an in-process error onto the completion contract.
 func SanitizeBridgeError(err error) error {
 	if err == nil {

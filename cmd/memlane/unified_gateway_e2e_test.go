@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/zwhu/memlane/core/domain"
+	"github.com/zwhu/memlane/core/domain/legacymigrate"
 	"github.com/zwhu/memlane/core/engine"
 	"github.com/zwhu/memlane/core/engine/native"
 )
@@ -211,7 +212,7 @@ func TestUnifiedGatewayEndToEndSingleDB(t *testing.T) {
 		}
 	}
 	legacyPath := filepath.Join(t.TempDir(), "memlane.sqlite3")
-	legacy, err := domain.OpenStore(legacyPath)
+	legacy, err := legacymigrate.OpenV29ForTest(legacyPath)
 	check(err)
 	check(legacy.Close())
 	useUnified, err := domain.IsUnifiedDatabase(ctx, legacyPath)
@@ -262,7 +263,7 @@ func TestUnifiedGatewayEndToEndSingleDB(t *testing.T) {
 		}
 		return nil
 	})}
-	stack, err := MountGatewayStack(StackConfig{Unified: store, Native: &native.Config{StorePath: root, Completer: completer},
+	stack, err := MountGatewayStack(StackConfig{Store: store, Native: &native.Config{StorePath: root, Completer: completer},
 		ManagementToken: management, AgentTokens: map[string]string{"agent": agent}})
 	check(err)
 	srv := stack.Gateway
@@ -341,12 +342,10 @@ func TestUnifiedGatewayEndToEndSingleDB(t *testing.T) {
 			"kind": kind, "capture_key": key, "content": content}, 202, nil)
 	}
 	ingest("document", "document", "A reference document.")
-	for range 2 {
-		worked, err := srv.Inbox().ProcessOnce(ctx)
-		check(err)
-		if !worked {
-			t.Fatal("document work was not processed")
-		}
+	worked, err := srv.Inbox().ProcessOnce(ctx)
+	check(err)
+	if !worked {
+		t.Fatal("document work was not processed")
 	}
 	var docPhase string
 	check(store.Reader().QueryRowContext(ctx, `SELECT extract_phase FROM messages WHERE kind='document'`).Scan(&docPhase))

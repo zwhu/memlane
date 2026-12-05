@@ -86,9 +86,8 @@ type ArchiveReader interface {
 }
 
 type DefaultArchiveService struct {
-	store   *domain.Store
-	unified *domain.UnifiedStore
-	engine  engine.MemoryEngine
+	store  *domain.Store
+	engine engine.MemoryEngine
 }
 
 func NewDefaultArchiveService(store *domain.Store, eng engine.MemoryEngine) *DefaultArchiveService {
@@ -124,7 +123,7 @@ func (s *Server) readArchive(ctx context.Context, agent domain.Agent, raw json.R
 	}
 	reader := s.cfg.Archive
 	if reader == nil {
-		reader = &DefaultArchiveService{store: s.cfg.Store, unified: s.cfg.Unified, engine: s.cfg.Engine}
+		reader = NewDefaultArchiveService(s.store, s.cfg.Engine)
 	}
 	return reader.ReadArchive(ctx, agent, req)
 }
@@ -132,81 +131,34 @@ func (s *Server) readArchive(ctx context.Context, agent domain.Agent, raw json.R
 func (svc *DefaultArchiveService) authorizedProjects(ctx context.Context, agent domain.Agent, projectID, projectPath string) ([]domain.Project, error) {
 	projectID = strings.TrimSpace(projectID)
 	projectPath = strings.TrimSpace(projectPath)
-	if store := svc.unified; store != nil {
-		var projects []domain.Project
-		var err error
-		if projectID != "" || projectPath != "" {
-			project, selectErr := selectProject(ctx, store, projectSelector{ProjectID: projectID, ProjectPath: projectPath})
-			if selectErr != nil {
-				return nil, selectErr
-			}
-			projects = []domain.Project{project}
-		} else {
-			projects, err = store.ListProjects(ctx)
-			if err != nil {
-				return nil, err
-			}
-		}
-		allowed := make([]domain.Project, 0, len(projects))
-		for _, p := range projects {
-			acl, _, err := store.GatewayAccess(ctx, p.ID, p.DatasetID, agent.ID)
-			if err == nil && !protected(p) && (acl.Access == domain.AccessRead || acl.Access == domain.AccessMaintain) {
-				allowed = append(allowed, p)
-			} else if err != nil && !errors.Is(err, domain.ErrForbidden) {
-				return nil, err
-			}
-		}
-		if len(allowed) == 0 {
-			return nil, domain.ErrForbidden
-		}
-		return allowed, nil
-	}
+	store := svc.store
+	var projects []domain.Project
+	var err error
 	if projectID != "" || projectPath != "" {
-		p, err := selectProject(ctx, svc.store, projectSelector{ProjectID: projectID, ProjectPath: projectPath})
+		project, selectErr := selectProject(ctx, store, projectSelector{ProjectID: projectID, ProjectPath: projectPath})
+		if selectErr != nil {
+			return nil, selectErr
+		}
+		projects = []domain.Project{project}
+	} else {
+		projects, err = store.ListProjects(ctx)
 		if err != nil {
 			return nil, err
 		}
-		if protected(p) {
-			return nil, domain.ErrForbidden
-		}
-		acl, err := svc.store.EvaluateProjectACL(ctx, p.ID, agent.ID)
-		if err != nil {
+	}
+	allowed := make([]domain.Project, 0, len(projects))
+	for _, p := range projects {
+		acl, _, err := store.GatewayAccess(ctx, p.ID, p.DatasetID, agent.ID)
+		if err == nil && !protected(p) && (acl.Access == domain.AccessRead || acl.Access == domain.AccessMaintain) {
+			allowed = append(allowed, p)
+		} else if err != nil && !errors.Is(err, domain.ErrForbidden) {
 			return nil, err
 		}
-		if acl.Access == domain.AccessNone {
-			return nil, domain.ErrForbidden
-		}
-		return []domain.Project{p}, nil
 	}
-
-	resolved, err := recall.ResolveScopes(ctx, recall.ResolveInput{
-		Store:  svc.store,
-		Agent:  agent,
-		UserID: recall.AgentUserID(agent),
-	})
-	if err != nil {
-		return nil, err
-	}
-	seen := make(map[string]struct{})
-	out := make([]domain.Project, 0, len(resolved.Scopes))
-	for _, sc := range resolved.Scopes {
-		if sc.Kind != recall.ScopeKindProject || strings.TrimSpace(sc.ProjectID) == "" {
-			continue
-		}
-		p, err := svc.store.GetProject(ctx, sc.ProjectID)
-		if err != nil || protected(p) {
-			continue
-		}
-		if _, dup := seen[p.ID]; dup {
-			continue
-		}
-		seen[p.ID] = struct{}{}
-		out = append(out, p)
-	}
-	if len(out) == 0 {
+	if len(allowed) == 0 {
 		return nil, domain.ErrForbidden
 	}
-	return out, nil
+	return allowed, nil
 }
 
 type archiveRow struct {
@@ -271,18 +223,12 @@ func (svc *DefaultArchiveService) ReadArchive(ctx context.Context, agent domain.
 		}
 	}
 
-	var db *sql.DB
-	if svc.unified != nil {
-		db = svc.unified.Reader()
-	} else {
-		db = svc.store.DB()
-	}
-	transaction, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	transaction, err := svc.store.Reader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return ReadArchiveResponse{}, err
 	}
 	defer transaction.Rollback()
-	tx := archiveReadTx{Tx: transaction, source: domain.GatewayArchiveSource(svc.unified != nil)}
+	tx := archiveReadTx{Tx: transaction, source: domain.GatewayArchiveSource()}
 
 	switch {
 	case archiveIDStr != "":
@@ -624,13 +570,7 @@ func scanArchivePage(ctx context.Context, tx archiveReadTx, query string, args [
 
 func (svc *DefaultArchiveService) loadAgentKinds(ctx context.Context) map[string]string {
 	out := make(map[string]string)
-	var agents []domain.Agent
-	var err error
-	if svc.unified != nil {
-		agents, err = svc.unified.ListAgents(ctx, false)
-	} else {
-		agents, err = svc.store.ListAgents(ctx, false)
-	}
+	agents, err := svc.store.ListAgents(ctx, false)
 	if err != nil {
 		return out
 	}

@@ -267,50 +267,6 @@ func TestStartupPrepareErrorSurvivesEngineHealthRecovery(t *testing.T) {
 	}
 }
 
-func TestManagedEngineGateHoldsInboxPendingUntilReady(t *testing.T) {
-	store := openTestStore(t)
-	ctx := context.Background()
-	ws := t.TempDir()
-	proj := domain.Project{ID: "p-gate", Name: "Gate", DatasetID: "11111111-1111-4111-8111-111111111111", Aliases: []string{ws}, AutoCapture: true}
-	if err := store.UpsertProject(ctx, proj); err != nil {
-		t.Fatal(err)
-	}
-	item, err := store.EnqueueInboxItem(ctx, domain.CaptureInboxItem{
-		ID:          "gate-item-1",
-		ProjectID:   proj.ID,
-		DatasetID:   proj.DatasetID,
-		AgentID:     "codex",
-		SessionID:   "gate-s1",
-		MessageID:   "gate-m1",
-		Kind:        string(engine.IngestKindCaptureQA),
-		CaptureKey:  "gate-k1",
-		PayloadJSON: `{"question":"q","answer":"a"}`,
-	})
-	if err != nil {
-		t.Fatalf("enqueue: %v", err)
-	}
-
-	eng := &controllableHealthEngine{status: engine.HealthStatus{OK: true, Engine: "cognee"}}
-	srv, err := NewServer(Config{
-		Store:           store,
-		Engine:          eng,
-		ManagementToken: testManagement,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	srv.SetManagedEngineGate(false)
-	worked, err := srv.Inbox().ProcessOnce(ctx)
-	if err != nil || worked {
-		t.Fatalf("expected gated ProcessOnce to skip claim, worked=%v err=%v", worked, err)
-	}
-	got, err := store.GetInboxItem(ctx, item.ID)
-	if err != nil || got.Status != "pending" {
-		t.Fatalf("expected item to remain pending while gated, got %+v err=%v", got, err)
-	}
-}
-
 func TestRuntimeMonitorBusyEngineTimeoutGraceAndExpiry(t *testing.T) {
 	store := openTestStore(t)
 	ctx := context.Background()
@@ -370,8 +326,8 @@ func TestRuntimeMonitorBusyEngineTimeoutGraceAndExpiry(t *testing.T) {
 		t.Fatalf("expected recovery to ready, got %+v", mon)
 	}
 
-	srv.inbox.markExtractActive(proj.DatasetID)
-	defer srv.inbox.releaseExtract(proj.DatasetID)
+	srv.inbox.active.Store(true)
+	defer srv.inbox.active.Store(false)
 
 	// 4. Transient timeout while alive & actively extracting stays ready within grace window.
 	eng.mu.Lock()

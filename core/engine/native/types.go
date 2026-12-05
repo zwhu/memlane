@@ -2,8 +2,6 @@ package native
 
 import (
 	"context"
-	"database/sql"
-	_ "embed"
 	"encoding/json"
 	"errors"
 	"time"
@@ -11,48 +9,19 @@ import (
 	"github.com/zwhu/memlane/core/engine"
 )
 
-//go:embed schema.sql
-var SchemaSQL string
-
-//go:embed session_work.sql
-var sessionWorkSQL string
-
 const (
 	EngineName               = "native"
-	EngineVersion            = "0.1.0"
-	NativeDBFilename         = "memory.sqlite3"
-	NativeSchemaVersion      = 8
+	EngineVersion            = "30"
 	RawQADocPrefix           = "rawqa:"
 	ReservedProfileDatasetID = "ml-user-profiles"
 	ReservedCommonDatasetID  = "common"
 
-	DefaultMaxReadConns      = 4
 	DefaultModelDrainTimeout = 30 * time.Second
-	DefaultFileSyncMaxFiles  = 5000
-	DefaultFileSyncMaxFile   = 1 << 20   // 1 MiB
-	DefaultFileSyncMaxTotal  = 128 << 20 // 128 MiB
-	DefaultFileSyncTimeout   = 30 * time.Second
 )
 
 var (
 	ErrCompleterUnavailable = errors.New("native completer unavailable")
 	ErrEngineClosed         = errors.New("native engine closed")
-)
-
-type DatasetKind string
-
-const (
-	DatasetKindProject DatasetKind = "project"
-	DatasetKindCommon  DatasetKind = "common"
-	DatasetKindProfile DatasetKind = "profile"
-	DatasetKindCode    DatasetKind = "code"
-)
-
-type ContentRootState string
-
-const (
-	ContentRootActive   ContentRootState = "active"
-	ContentRootDisabled ContentRootState = "disabled"
 )
 
 type DocumentKind string
@@ -63,25 +32,6 @@ const (
 	DocumentKindDirect  DocumentKind = "direct"
 	DocumentKindFile    DocumentKind = "file"
 	DocumentKindProfile DocumentKind = "profile"
-	DocumentKindCode    DocumentKind = "code"
-)
-
-type ExtractState string
-
-const (
-	ExtractStateNotRequested ExtractState = "not_requested"
-	ExtractStateQueued       ExtractState = "queued"
-	ExtractStateExtracted    ExtractState = "extracted"
-	ExtractStateStale        ExtractState = "stale"
-	ExtractStateFailed       ExtractState = "failed"
-)
-
-type LifecycleState string
-
-const (
-	LifecycleActive     LifecycleState = "active"
-	LifecycleSuperseded LifecycleState = "superseded"
-	LifecycleDeleted    LifecycleState = "deleted"
 )
 
 type RawEntryKind string
@@ -91,35 +41,7 @@ const (
 	RawEntryKindTrace RawEntryKind = "trace"
 )
 
-type DistillState string
-
-const (
-	DistillPending          DistillState = "pending"
-	DistillAccepted         DistillState = "accepted"
-	DistillReviewedEmpty    DistillState = "reviewed_empty"
-	DistillDeferredOverflow DistillState = "deferred_overflow"
-	DistillModelFailed      DistillState = "model_failed"
-)
-
-type ExtractAttemptPhase string
-
-const (
-	AttemptPhaseEngineWaiting ExtractAttemptPhase = "engine_waiting"
-	AttemptPhaseEngineStarted ExtractAttemptPhase = "engine_started"
-	AttemptPhaseCommitted     ExtractAttemptPhase = "committed"
-	AttemptPhaseFailed        ExtractAttemptPhase = "failed"
-)
-
 type ChunkKind string
-
-const (
-	ChunkKindMemory ChunkKind = "memory"
-	ChunkKindCommon ChunkKind = "common"
-	ChunkKindDirect ChunkKind = "direct"
-	ChunkKindFile   ChunkKind = "file"
-	ChunkKindQA     ChunkKind = "qa"
-	ChunkKindCode   ChunkKind = "code"
-)
 
 type ModelHandoffStatus string
 
@@ -127,31 +49,17 @@ const (
 	HandoffApplying         ModelHandoffStatus = "applying"
 	HandoffApplied          ModelHandoffStatus = "applied"
 	HandoffRejectedConflict ModelHandoffStatus = "rejected_conflict"
-	HandoffFailed           ModelHandoffStatus = "failed"
-)
-
-type FileScanPhase string
-
-const (
-	FileScanRunning       FileScanPhase = "running"
-	FileScanCompleted     FileScanPhase = "completed"
-	FileScanPartialError  FileScanPhase = "partial_error"
-	FileScanCancelled     FileScanPhase = "cancelled"
-	FileScanAbortedUnbind FileScanPhase = "aborted_unbind"
 )
 
 // Config configures a native engine instance bound to an isolated store root.
 // Construction and io.Closer lifecycle ownership belong to cmd/memlane.
 type Config struct {
-	UnifiedHandles              engine.SQLiteHandles
 	StorePath                   string
-	DBPath                      string
 	Location                    *time.Location
 	Completer                   Completer
 	OutputLanguage              string
 	ModelDrainTimeout           time.Duration
 	BridgeResponseHeaderTimeout time.Duration
-	MaxReadConns                int
 }
 
 type CompletionMessage struct {
@@ -189,23 +97,11 @@ type Completer interface {
 	Probe(ctx context.Context, req engine.ProbeRequest) (engine.ProbeResult, error)
 }
 
-// Store owns the dual-pool SQLite connection lifecycle (1 writer + bounded WAL readers)
-// for memory.sqlite3. Callers MUST NOT run network or CLI I/O inside write transactions.
-type Store interface {
-	Writer() *sql.DB
-	Reader() *sql.DB
-	WithWriteTx(ctx context.Context, fn func(tx *sql.Tx) error) error
-	WithReadTx(ctx context.Context, fn func(tx *sql.Tx) error) error
-	VerifyExtensions(ctx context.Context) error
-	CheckpointPassive(ctx context.Context) error
-	Close() error
-}
-
 type ChunkRecord struct {
-	ID                int64
-	DatasetID         string
-	DocumentID        string
-	RawEntryID        string
+	ID         int64
+	DatasetID  string
+	DocumentID string
+
 	Kind              ChunkKind
 	ChunkIndex        int
 	Title             string
@@ -218,36 +114,6 @@ type ChunkRecord struct {
 	PhraseExactTokens string
 	PhraseFTSTokens   string
 	ContentHash       string
-	CreatedAt         string
-}
-
-// ChunkRepo is the single transactional mutation gateway for chunks and their
-// chunks_fts indexes.
-type ChunkRepo interface {
-	InsertTx(ctx context.Context, tx *sql.Tx, chunk ChunkRecord) (int64, error)
-	UpdateTx(ctx context.Context, tx *sql.Tx, chunk ChunkRecord) error
-	DeleteByIDsTx(ctx context.Context, tx *sql.Tx, datasetID string, chunkIDs []int64) error
-	DeleteByDocumentTx(ctx context.Context, tx *sql.Tx, datasetID, documentID string) ([]int64, error)
-	DeleteByRawEntriesTx(ctx context.Context, tx *sql.Tx, datasetID string, rawEntryIDs []string) ([]int64, error)
-	DeleteByDatasetTx(ctx context.Context, tx *sql.Tx, datasetID string) ([]int64, error)
-}
-
-// SessionEntryCoverageReader matches the gateway reconciliation contract in
-// core/gateway/inbox_worker.go for crash recovery Timeline #1.
-type SessionEntryCoverageReader interface {
-	ConfirmSessionEntryCoverage(ctx context.Context, req engine.ExtractRequest) ([]string, error)
-}
-
-// Extractor coordinates windowed session/document distillation and attempt receipts.
-type Extractor interface {
-	Extract(ctx context.Context, req engine.ExtractRequest) (engine.ExtractResult, error)
-	SessionEntryCoverageReader
-}
-
-// ConflictReviewer scans unreviewed edges anchored at review_start_seq and marks
-// superseded edges within the same dataset without modifying non-state documents.
-type ConflictReviewer interface {
-	ReviewDatasetConflicts(ctx context.Context, datasetID string) error
 }
 
 type ModelRuntimeSnapshot struct {

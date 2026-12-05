@@ -41,12 +41,18 @@ type catalogItem struct {
 	location       string
 }
 
-const documentRecallCount = `CASE WHEN d.has_recall=1 THEN d.total_hits ELSE d.recall_count END`
-const visibleDocument = `d.record_kind='document' AND d.visible=1`
-
-const docFields = `d.dataset_id,d.doc_id,d.kind,COALESCE(NULLIF(d.doc_label,''),d.doc_name),
-	d.doc_name,d.doc_label,d.effective_date,d.category,d.common_category,` + documentRecallCount + `,
-	d.created_at_raw,d.updated_at_ns,d.lesson_type,d.state_key,d.session_id,d.content_hash,d.raw_data_location,d.pipeline_status`
+const documentRecallCount = `d.recall_total`
+const visibleDocument = `d.lifecycle_state IN ('active','stale')`
+const knowledgeDocument = `d.kind IN ('memory','direct','common')`
+const documentKind = `CASE d.kind WHEN 'memory' THEN 'knowledge' WHEN 'direct' THEN 'knowledge' WHEN 'file' THEN 'raw_doc' ELSE d.kind END`
+const documentName = `coalesce(nullif(json_extract(d.meta_json,'$.doc_name'),''),d.title)`
+const documentLabel = `coalesce(nullif(json_extract(d.meta_json,'$.doc_label'),''),d.title)`
+const commonCategory = `coalesce(json_extract(d.meta_json,'$.common_category'),'')`
+const documentDay = `-coalesce(CAST(replace(d.effective_date,'-','') AS INTEGER),0)`
+const docFields = `d.dataset_id,d.id,` + documentKind + `,d.title,` + documentName + `,` + documentLabel + `,
+  d.effective_date,d.category,` + commonCategory + `,` + documentRecallCount + `,d.created_at,d.updated_at,
+  d.lesson_type,d.state_key,d.session_id,d.content_hash,coalesce(json_extract(d.meta_json,'$.raw_data_location'),''),
+  coalesce(json_extract(d.meta_json,'$.pipeline_status'),''),d.agent_id`
 
 const projectField = `CASE WHEN json_extract(ref.value,'$.kind')='common' THEN '' ELSE json_extract(ref.value,'$.project') END`
 
@@ -54,7 +60,7 @@ func scanCatalog(row rowScanner, tail ...any) (catalogItem, error) {
 	var item catalogItem
 	values := []any{&item.DatasetID, &item.DocID, &item.Kind, &item.Title, &item.DocName, &item.DocLabel,
 		&item.EffectiveDate, &item.Category, &item.CommonCategory, &item.RecallCount, &item.CreatedAt, &item.UpdatedAt,
-		&item.LessonType, &item.StateKey, &item.SessionID, &item.ContentHash, &item.location, &item.PipelineStatus, &item.ProjectID}
+		&item.LessonType, &item.StateKey, &item.SessionID, &item.ContentHash, &item.location, &item.PipelineStatus, &item.AgentID, &item.ProjectID}
 	err := row.Scan(append(values, tail...)...)
 	item.DocumentID = item.DocID
 	return item, err
@@ -68,10 +74,6 @@ func scanCatalogPage(row rowScanner) (pageRow[catalogItem], error) {
 
 type knowledgeOptions struct {
 	project, kind, sort, category, day, agent, event string
-}
-
-func (s *Server) knowledge(w http.ResponseWriter, r *http.Request) {
-	s.knowledgePage(w, r, "knowledge", "")
 }
 
 func (s *Server) knowledgePage(w http.ResponseWriter, r *http.Request, kind, day string) {
@@ -101,7 +103,7 @@ func (s *Server) knowledgePage(w http.ResponseWriter, r *http.Request, kind, day
 	}
 	ctx := r.Context()
 	var result map[string]any
-	err := snapshot(ctx, s.cfg.Store, func(tx *sql.Tx) error {
+	err := snapshot(ctx, s.store, func(tx *sql.Tx) error {
 		refs, err := datasetRefs(ctx, tx)
 		if err != nil {
 			return err
@@ -133,26 +135,26 @@ func (s *Server) queryKnowledge(ctx context.Context, db sqlRead, r *http.Request
 	if err != nil {
 		return nil, err
 	}
-	from := ` FROM json_each(?) ref JOIN catalog d ON d.dataset_id=json_extract(ref.value,'$.id') WHERE ` +
-		visibleDocument + ` AND d.is_knowledge=1`
+	from := ` FROM json_each(?) ref JOIN memories d ON d.dataset_id=json_extract(ref.value,'$.id') WHERE ` +
+		visibleDocument + " AND " + knowledgeDocument
 	args := []any{string(raw)}
 	category := "d.category"
-	first, second := "d.day_desc_key", "d.sort_ts_desc_key"
+	first, second := documentDay, "d.sort_ts_desc_key"
 	if in.kind == "common" {
 		from += " AND d.kind='common'"
-		category, first, second = "d.common_category", "d.sort_ts_desc_key", "0"
+		category, first, second = commonCategory, "d.sort_ts_desc_key", "0"
 	} else if in.day == "" {
 		from += " AND d.kind<>'common'"
 	}
 	if in.sort == "recall" {
-		first, second = "-("+documentRecallCount+")", "d.day_desc_key"
+		first, second = "-("+documentRecallCount+")", documentDay
 	}
 	if in.day != "" {
 		from += " AND d.effective_date=?"
 		args = append(args, in.day)
 	}
 	if in.agent != "" {
-		from += ` AND EXISTS(SELECT 1 FROM recall_hits h WHERE h.agent_id=? AND h.event_id=? AND memlane_catalog_identity(h.dataset_id)=memlane_catalog_identity(d.dataset_id) AND memlane_catalog_identity(h.document_id)=memlane_catalog_identity(d.doc_id))`
+		from += ` AND EXISTS(SELECT 1 FROM recall_hits h WHERE h.agent_id=? AND h.event_id=? AND memlane_catalog_identity(h.dataset_id)=memlane_catalog_identity(d.dataset_id) AND memlane_catalog_identity(h.document_id)=memlane_catalog_identity(d.id))`
 		args = append(args, in.agent, in.event)
 	}
 	type count struct {
@@ -188,7 +190,7 @@ func (s *Server) queryKnowledge(ctx context.Context, db sqlRead, r *http.Request
 	if err != nil {
 		return nil, err
 	}
-	query := "SELECT " + docFields + "," + projectField + "," + first + " AS k1," + second + " AS k2,d.dataset_id AS k3,d.doc_id AS k4" + from
+	query := "SELECT " + docFields + "," + projectField + "," + first + " AS k1," + second + " AS k2,d.dataset_id AS k3,d.id AS k4" + from
 	result, err := page(ctx, db, s.cursors, opts, query, args, scanCatalogPage)
 	if err != nil {
 		return nil, err
@@ -200,7 +202,7 @@ func (s *Server) queryKnowledge(ctx context.Context, db sqlRead, r *http.Request
 	dataset := ""
 	if len(refs) == 1 {
 		dataset = refs[0].ID
-		err := db.QueryRowContext(ctx, `SELECT catalog_version FROM catalog_dataset_states WHERE has_snapshot=1 AND dataset_id=?`, dataset).Scan(&version)
+		err := db.QueryRowContext(ctx, `SELECT catalog_version FROM projects WHERE dataset_id=?`, dataset).Scan(&version)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return nil, err
 		}
@@ -210,8 +212,8 @@ func (s *Server) queryKnowledge(ctx context.Context, db sqlRead, r *http.Request
 	var latest map[string]string
 	if in.project != "" && in.kind == "knowledge" && in.day == "" && opts.cursor == "" && total > 0 {
 		var id, changedAt, hash string
-		err := db.QueryRowContext(ctx, "SELECT d.doc_id,COALESCE(NULLIF(d.updated_at_ns,''),d.created_at_ns),d.content_hash"+
-			from+" ORDER BY d.sort_ts_desc_key,d.doc_id DESC LIMIT 1", args...).Scan(&id, &changedAt, &hash)
+		err := db.QueryRowContext(ctx, "SELECT d.id,COALESCE(NULLIF(d.updated_at,''),d.created_at),d.content_hash"+
+			from+" ORDER BY d.sort_ts_desc_key,d.id DESC LIMIT 1", args...).Scan(&id, &changedAt, &hash)
 		if err != nil {
 			return nil, err
 		}
@@ -226,41 +228,42 @@ func (s *Server) queryKnowledge(ctx context.Context, db sqlRead, r *http.Request
 const maxDocumentBody = 1 << 20
 
 func (s *Server) loadDocument(ctx context.Context, ds, doc string) (catalogItem, string, string, error) {
-	query := "SELECT " + docFields + ",COALESCE((SELECT id FROM registered_projects WHERE dataset_id=d.dataset_id ORDER BY id LIMIT 1),'') FROM catalog d WHERE " + visibleDocument + " AND d.dataset_id=? AND d.doc_id=?"
-	item, err := scanCatalog(s.cfg.Store.DB().QueryRowContext(ctx, query, ds, doc))
+	item := catalogItem{DatasetID: ds, DocID: doc, DocumentID: doc}
+	err := s.store.Reader().QueryRowContext(ctx, `SELECT p.id,m.kind,m.title,coalesce(json_extract(m.meta_json,'$.doc_name'),''),
+		coalesce(nullif(json_extract(m.meta_json,'$.doc_label'),''),m.title),m.created_at,m.updated_at,m.content_hash,m.session_id,m.agent_id,
+		coalesce(a.kind,''),coalesce(json_extract(m.meta_json,'$.raw_data_location'),'')
+		FROM memories m JOIN projects p ON m.dataset_id=p.dataset_id LEFT JOIN agents a ON a.id=m.agent_id
+		WHERE m.dataset_id=? AND m.id=? AND m.lifecycle_state IN ('active','stale') AND p.status='active'`, ds, doc).
+		Scan(&item.ProjectID, &item.Kind, &item.Title, &item.DocName, &item.DocLabel, &item.CreatedAt, &item.UpdatedAt, &item.ContentHash,
+			&item.SessionID, &item.AgentID, &item.AgentKind, &item.location)
 	missing := errors.Is(err, sql.ErrNoRows)
 	if err != nil && !missing {
 		return item, "", "", err
 	}
-	if !missing && (strings.TrimSpace(item.SessionID) != "" || strings.TrimSpace(item.AgentID) != "") && strings.TrimSpace(item.AgentKind) == "" {
-		single := []catalogItem{item}
-		if agentErr := backfillCatalogItemAgents(ctx, s.cfg.Store.DB(), single); agentErr != nil {
-			return item, "", "", agentErr
+	if !missing {
+		items := []catalogItem{item}
+		if err := backfillCatalogItemAgents(ctx, s.store.Reader(), items); err != nil {
+			return item, "", "", err
 		}
-		item = single[0]
+		item = items[0]
 	}
 	mime := "text/plain"
 	var content string
-	if s.cfg.Projector != nil && item.location != "" {
-		content, err = s.cfg.Projector.ReadLocalBody(ctx, engine.LocalBodyRef{DatasetID: ds, DocumentID: doc,
-			Location: item.location, MimeType: mime, MaxBytes: maxDocumentBody})
-	} else {
-		var record engine.Item
-		record, err = s.cfg.Engine.GetItem(ctx, engine.Scope{DatasetID: ds}, doc)
-		if err == nil && (record.DatasetID != "" && record.DatasetID != ds || record.ID != "" && record.ID != doc) {
-			return item, "", "", engine.ErrForbidden
+	var record engine.Item
+	record, err = s.cfg.Engine.GetItem(ctx, engine.Scope{DatasetID: ds}, doc)
+	if err == nil && (record.DatasetID != "" && record.DatasetID != ds || record.ID != "" && record.ID != doc) {
+		return item, "", "", engine.ErrForbidden
+	}
+	if missing {
+		item = catalogItem{DatasetID: ds, DocID: doc, DocumentID: doc, Kind: record.Kind, Title: record.Label,
+			DocLabel: record.Label, DocName: record.Name, CreatedAt: record.CreatedAt, UpdatedAt: record.UpdatedAt, ContentHash: record.ContentHash}
+		if item.Title == "" {
+			item.Title = record.Name
 		}
-		if missing {
-			item = catalogItem{DatasetID: ds, DocID: doc, DocumentID: doc, Kind: record.Kind, Title: record.Label,
-				DocLabel: record.Label, DocName: record.Name, CreatedAt: record.CreatedAt, UpdatedAt: record.UpdatedAt, ContentHash: record.ContentHash}
-			if item.Title == "" {
-				item.Title = record.Name
-			}
-		}
-		content = record.Content
-		if record.MimeType != "" {
-			mime = record.MimeType
-		}
+	}
+	content = record.Content
+	if record.MimeType != "" {
+		mime = record.MimeType
 	}
 	if err == nil && len(content) > maxDocumentBody {
 		err = engine.ErrContentTooLarge
@@ -300,36 +303,6 @@ func (s *Server) document(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.serveDocument(w, r, ds, doc)
-}
-
-func (s *Server) removeDocument(ctx context.Context, ds, doc string) error {
-	if err := s.cfg.Engine.DeleteItem(ctx, engine.Scope{DatasetID: ds}, doc); err != nil && !errors.Is(err, engine.ErrNotFound) {
-		return err
-	}
-	return s.syncDocumentDeletion(ctx, ds, doc)
-}
-
-func (s *Server) syncDocumentDeletion(ctx context.Context, ds, doc string) error {
-	if s.cfg.Projector != nil {
-		_, err := s.SyncDatasetCatalog(ctx, ds)
-		return err
-	}
-	return s.cfg.Store.DeleteCatalogDoc(ctx, ds, doc)
-}
-
-func (s *Server) deleteDocument(w http.ResponseWriter, r *http.Request) {
-	s.commonMu.Lock()
-	defer s.commonMu.Unlock()
-	ds := r.PathValue("ds")
-	if err := s.managedDataset(r.Context(), ds); err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	if err := s.removeDocument(r.Context(), ds, r.PathValue("doc")); err != nil {
-		writeEngineError(w, err)
-		return
-	}
-	w.WriteHeader(204)
 }
 
 type pageOptions struct {
@@ -456,4 +429,100 @@ func page[T any](ctx context.Context, db sqlRead, codec cursorCodec, options pag
 		out.Items = append(out.Items, row.item)
 	}
 	return out, nil
+}
+
+func (s *Server) knowledge(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Has("recall_agent_id") || r.URL.Query().Has("recall_event_id") {
+		s.recalledKnowledge(w, r)
+		return
+	}
+	s.knowledgePage(w, r, "knowledge", "")
+}
+
+func (s *Server) recalledKnowledge(w http.ResponseWriter, r *http.Request) {
+	ctx, params := r.Context(), r.URL.Query()
+	agent, event := params.Get("recall_agent_id"), params.Get("recall_event_id")
+	if agent == "" || event == "" {
+		writeDomainError(w, domain.ErrInvalidArgument)
+		return
+	}
+	project := r.PathValue("id")
+	limit := parseLimit(params.Get("limit"), 30, 100)
+	identity, _ := json.Marshal([2]string{agent, event})
+	binding := cursorBinding{Endpoint: "v30-recalled-knowledge", Dataset: project, Filter: string(identity)}
+	var date, doc string
+	var sortKey int64
+	if token := params.Get("cursor"); token != "" {
+		parts, err := s.cursors.decode(binding, token, 3)
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		date, doc = parts[0], parts[2]
+		sortKey, err = strconv.ParseInt(parts[1], 10, 64)
+		if err != nil {
+			writeDomainError(w, domain.ErrInvalidArgument)
+			return
+		}
+	}
+	type result struct {
+		item catalogItem
+		key  int64
+	}
+	const base = `WITH hits AS MATERIALIZED (SELECT DISTINCT memlane_catalog_identity(json_extract(h.value,'$.dataset_id')) ds,
+		memlane_catalog_identity(json_extract(h.value,'$.document_id')) doc
+		FROM ops_records o,json_each(o.payload_json,'$.hits') h
+		WHERE o.kind='recall_event' AND o.subject_id=?1 AND o.ref_id=?2), docs AS (
+		SELECT p.id project_id,m.dataset_id,m.id,m.title,m.effective_date,m.sort_ts_desc_key,m.recall_total
+		FROM memories m JOIN projects p ON p.dataset_id=m.dataset_id JOIN hits
+			ON hits.ds=memlane_catalog_identity(m.dataset_id) AND hits.doc=memlane_catalog_identity(m.id)
+		WHERE p.kind='project' AND p.status='active' AND (?3='' OR p.id=?3)
+		AND m.kind IN ('memory','direct') AND m.lifecycle_state IN ('active','stale')
+	)`
+	var total int
+	var rows []result
+	err := snapshotDB(ctx, s.store.Reader(), func(tx *sql.Tx) error {
+		if err := tx.QueryRowContext(ctx, base+` SELECT count(*) FROM docs`, agent, event, project).Scan(&total); err != nil {
+			return err
+		}
+		var err error
+		rows, err = readRows(ctx, tx, base+` SELECT project_id,dataset_id,id,title,effective_date,sort_ts_desc_key,recall_total
+			FROM docs WHERE ?4='' OR effective_date<?5 OR (effective_date=?5 AND (sort_ts_desc_key,id)>(?6,?4))
+			ORDER BY effective_date DESC,sort_ts_desc_key,id LIMIT ?7`, []any{agent, event, project, doc, date, sortKey, limit + 1},
+			func(row rowScanner) (p result, err error) {
+				i := &p.item
+				err = row.Scan(&i.ProjectID, &i.DatasetID, &i.DocID, &i.Title, &i.EffectiveDate, &p.key, &i.RecallCount)
+				i.DocumentID, i.DocName, i.DocLabel, i.Kind = i.DocID, i.Title, i.Title, "knowledge"
+				return
+			})
+		return err
+	})
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	out := struct {
+		pageResult[catalogItem]
+		TotalFiltered int `json:"total_filtered"`
+	}{pageResult[catalogItem]{Items: make([]catalogItem, 0, min(limit, len(rows))), HasMore: len(rows) > limit}, total}
+	for _, row := range rows[:min(limit, len(rows))] {
+		out.Items = append(out.Items, row.item)
+	}
+	if out.HasMore {
+		last := rows[limit-1]
+		out.NextCursor = s.cursors.encode(binding, []string{last.item.EffectiveDate, strconv.FormatInt(last.key, 10), last.item.DocID})
+	}
+	writeJSON(w, 200, out)
+}
+
+func catalogItemFromMemory(project string, row domain.UnifiedMemoryPageRow) catalogItem {
+	kind := "knowledge"
+	if row.Kind == "common" {
+		kind = "common"
+	}
+	return catalogItem{ProjectID: project, DatasetID: row.DatasetID, DocID: row.ID, DocumentID: row.ID,
+		Title: row.Title, DocName: firstNonEmptyString(row.DocName, row.Title), DocLabel: firstNonEmptyString(row.DocLabel, row.Title),
+		Kind: kind, EffectiveDate: row.EffectiveDate, RecallCount: row.RecallTotal, Category: row.Category, CommonCategory: row.CommonCategory,
+		ContentHash: row.ContentHash, SessionID: row.SessionID, AgentID: row.AgentID, AgentKind: row.AgentKind, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
+		LessonType: row.LessonType, StateKey: row.StateKey}
 }

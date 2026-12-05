@@ -7,14 +7,12 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/zwhu/memlane/core/engine"
 	"github.com/zwhu/memlane/core/hooks"
 )
 
 type traceGateStatus string
 
 const (
-	traceKeep          traceGateStatus = ""
 	traceSkipPolicy    traceGateStatus = "skipped_tool_policy"
 	traceSkipLowSignal traceGateStatus = "skipped_low_signal_trace"
 )
@@ -25,18 +23,6 @@ func writeTraceSkip(w http.ResponseWriter, status traceGateStatus) {
 		Accepted bool            `json:"accepted"`
 		Status   traceGateStatus `json:"status"`
 	}{OK: true, Status: status})
-}
-
-func captureDeliveryPurpose(kind engine.IngestKind, manual, canAutoProcess, toolGraphEffective bool) string {
-	if manual || canAutoProcess {
-		switch {
-		case kind == engine.IngestKindCaptureQA:
-			return "qa"
-		case kind == engine.IngestKindCaptureTrace && toolGraphEffective:
-			return "tool_evidence"
-		}
-	}
-	return "archive_only"
 }
 
 // Admission also receives compatible host names from externally provisioned
@@ -330,10 +316,9 @@ type traceArgRule struct {
 }
 
 var (
-	traceInteger         = regexp.MustCompile(`^[0-9]+$`)
-	tracePositiveInteger = regexp.MustCompile(`^0*[1-9][0-9]*$`)
-	traceSedPrint        = regexp.MustCompile(`^(0*[1-9][0-9]*(,(0*[1-9][0-9]*|\$))?|\$)?p$`)
-	traceLineRange       = regexp.MustCompile(`^[1-9][0-9]*,[1-9][0-9]*$`)
+	traceInteger   = regexp.MustCompile(`^[0-9]+$`)
+	traceSedPrint  = regexp.MustCompile(`^(0*[1-9][0-9]*(,(0*[1-9][0-9]*|\$))?|\$)?p$`)
+	traceLineRange = regexp.MustCompile(`^[1-9][0-9]*,[1-9][0-9]*$`)
 )
 
 // exact reports a standalone long or short flag. Short bundles consist solely

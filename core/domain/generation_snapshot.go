@@ -18,7 +18,7 @@ func ReadGenerationSnapshot(ctx context.Context, path string) (GenerationState, 
 	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
 		return state, nil, nil, fmt.Errorf("generation store must be a private regular file: %w", ErrConflict)
 	}
-	db, err := openMigrationSQLite(path, "ro")
+	db, err := openUnifiedReader(path, false)
 	if err != nil {
 		return state, nil, nil, err
 	}
@@ -28,15 +28,18 @@ func ReadGenerationSnapshot(ctx context.Context, path string) (GenerationState, 
 		return state, nil, nil, err
 	}
 	defer tx.Rollback()
-	state, err = readGenerationState(ctx, tx, false)
+	if err := unifiedVersion(ctx, tx, false); err != nil {
+		return state, nil, nil, err
+	}
+	state, err = readUnifiedGenerationConfiguration(ctx, tx)
 	if err != nil {
 		return state, nil, nil, err
 	}
-	profiles, err := listGenerationProfiles(ctx, tx)
+	profiles, err := listUnifiedGenerationProfiles(ctx, tx)
 	if err != nil {
 		return state, nil, nil, err
 	}
-	validations, err := listGenerationValidations(ctx, tx)
+	validations, err := listUnifiedGenerationValidations(ctx, tx)
 	if err != nil {
 		return state, nil, nil, err
 	}

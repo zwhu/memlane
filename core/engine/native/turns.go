@@ -25,15 +25,14 @@ type RawEntryRow struct {
 	ContentHash                               string
 	Payload                                   map[string]any
 	ContextDate                               string
-	DistillState                              DistillState
-	CreatedAt                                 string
+
+	CreatedAt string
 }
 
 type Turn struct {
-	QAEntryID, QAID, Request, FinalAnswer, Feedback, ContextDate string
-	QAContext                                                    map[string]any
-	Start, End                                                   time.Time
-	Traces                                                       []RawEntryRow
+	QAEntryID, Request, FinalAnswer, Feedback, ContextDate string
+	Start, End                                             time.Time
+	Traces                                                 []RawEntryRow
 }
 
 type TracePhase string
@@ -110,11 +109,7 @@ func BuildTurns(rows []RawEntryRow) []Turn {
 		if start.IsZero() && len(turns) > 0 {
 			start = turns[len(turns)-1].End
 		}
-		qaContext, _ := p["context"].(map[string]any)
-		if qaContext == nil {
-			qaContext, _ = objectJSON(field(p, "context"))
-		}
-		turns = append(turns, Turn{QAEntryID: row.ID, QAID: field(p, "qa_id"), Request: field(p, "question"), FinalAnswer: field(p, "answer"), Feedback: field(p, "feedback"), ContextDate: row.ContextDate, QAContext: qaContext, Start: start, End: eventTime(row)})
+		turns = append(turns, Turn{QAEntryID: row.ID, Request: field(p, "question"), FinalAnswer: field(p, "answer"), Feedback: field(p, "feedback"), ContextDate: row.ContextDate, Start: start, End: eventTime(row)})
 	}
 	return GroupByTurn(turns, traces)
 }
@@ -834,11 +829,6 @@ func verificationSummary(output string) string {
 		}
 	}
 	return summary
-}
-
-func distillTraceSnippet(trace RawEntryRow) string {
-	snippet, _ := distillTraceContent(trace)
-	return snippet
 }
 
 func distillTraceContent(trace RawEntryRow) (string, string) {

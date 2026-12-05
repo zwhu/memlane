@@ -12,7 +12,7 @@ import (
 
 func (s *Server) listForgotten(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	p, err := s.cfg.Unified.GetProject(ctx, r.PathValue("id"))
+	p, err := s.store.GetProject(ctx, r.PathValue("id"))
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -34,7 +34,7 @@ func (s *Server) listForgotten(w http.ResponseWriter, r *http.Request) {
 		cursor = &domain.ForgottenCursor{SortKey: sortKey, ID: values[1]}
 	}
 	limit := parseLimit(query.Get("limit"), 30, 100)
-	items, err := s.cfg.Unified.ListForgottenMemories(ctx, p.DatasetID, limit+1, cursor)
+	items, err := s.store.ListForgottenMemories(ctx, p.DatasetID, limit+1, cursor)
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -50,7 +50,7 @@ func (s *Server) listForgotten(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) restoreForgotten(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	p, err := s.cfg.Unified.GetProject(ctx, r.PathValue("id"))
+	p, err := s.store.GetProject(ctx, r.PathValue("id"))
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -63,7 +63,7 @@ func (s *Server) restoreForgotten(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("memory_id")
-	err = s.cfg.Unified.RestoreForgottenMemory(ctx, p.DatasetID, id, index.SyncForgottenIndex)
+	err = s.store.RestoreForgottenMemory(ctx, p.DatasetID, id, index.SyncForgottenIndex)
 	if err != nil {
 		writeDomainError(w, err)
 		return

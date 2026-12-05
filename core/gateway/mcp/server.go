@@ -70,7 +70,7 @@ type RememberService interface {
 
 type Config struct {
 	Store                   *domain.Store
-	Unified                 *domain.UnifiedStore
+	Unified                 *domain.Store
 	Engine                  engine.MemoryEngine
 	RememberService         RememberService
 	Archive                 ArchiveReader
@@ -82,6 +82,7 @@ type Config struct {
 }
 
 type Server struct {
+	store          *domain.Store
 	cfg            Config
 	tools          []tool
 	rememberMu     sync.RWMutex
@@ -95,15 +96,16 @@ type Server struct {
 }
 
 func NewServer(cfg Config) (*Server, error) {
-	if (cfg.Store == nil && cfg.Unified == nil) || cfg.Engine == nil {
+	store := cfg.Unified
+	if store == nil {
+		store = cfg.Store
+	}
+	if store == nil || cfg.Engine == nil {
 		return nil, domain.ErrInvalidArgument
 	}
+	cfg.Store, cfg.Unified = nil, nil
 	if cfg.SearchTimeout <= 0 {
 		cfg.SearchTimeout = 15 * time.Second
-	}
-	var store agentauth.AgentLister = cfg.Store
-	if cfg.Unified != nil {
-		store = cfg.Unified
 	}
 	auth := agentauth.New(agentauth.Config{
 		Store:        store,
@@ -111,6 +113,7 @@ func NewServer(cfg Config) (*Server, error) {
 	})
 	s := &Server{
 		cfg:                     cfg,
+		store:                   store,
 		rememberSvc:             cfg.RememberService,
 		registryLocker:          cfg.RegistryLocker,
 		auth:                    auth,
@@ -146,12 +149,6 @@ func (s *Server) SetRegistryLocker(locker sync.Locker) {
 	s.rememberMu.Lock()
 	s.registryLocker = locker
 	s.rememberMu.Unlock()
-}
-
-func (s *Server) SetUnassociatedWorkspaceObserver(fn func(ctx context.Context, agent domain.Agent, workspacePath, source string)) {
-	s.observerMu.Lock()
-	s.onUnassociatedWorkspace = fn
-	s.observerMu.Unlock()
 }
 
 func (s *Server) observeUnassociatedWorkspace(ctx context.Context, agent domain.Agent, sel projectSelector, err error, source string) {
@@ -454,4 +451,10 @@ func toolErrorMessage(err error) string {
 	default:
 		return ""
 	}
+}
+
+func (s *Server) SetUnassociatedWorkspaceObserver(fn func(ctx context.Context, agent domain.Agent, workspacePath, source string)) {
+	s.observerMu.Lock()
+	s.onUnassociatedWorkspace = fn
+	s.observerMu.Unlock()
 }

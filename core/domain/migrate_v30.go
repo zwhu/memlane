@@ -17,6 +17,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/zwhu/memlane/core/domain/internal/privatesqlite"
+	"github.com/zwhu/memlane/core/domain/legacymigrate"
 	"github.com/zwhu/memlane/kit/daemon"
 	"modernc.org/sqlite"
 )
@@ -266,7 +268,7 @@ func prepareV30(ctx context.Context, root string, boundary func(string) error, u
 
 func saveV30Backup(root string, j v30Journal) error {
 	backup := filepath.Join(root, j.Report.BackupDir)
-	fd, _, err := ensureSQLiteDir(backup)
+	fd, _, err := privatesqlite.EnsureDir(backup)
 	if err != nil {
 		return err
 	}
@@ -593,11 +595,7 @@ func v30Boundary(ctx context.Context, fn func(string) error, stage string) error
 func buildV30(ctx context.Context, src, target string, report *UnifiedMigrationReport, boundary func(string) error, upgrade ...V30NativeUpgrade) (err error) {
 	domainPath, nativePath := filepath.Join(src, v30DomainName), filepath.Join(src, v30NativeName)
 	if report.DomainVersion < 29 {
-		store, err := OpenStore(domainPath)
-		if err != nil {
-			return err
-		}
-		if err := store.Close(); err != nil {
+		if err := legacymigrate.UpgradeDomainToV29(ctx, domainPath); err != nil {
 			return err
 		}
 	}
@@ -670,7 +668,7 @@ func upgradeV30NativeCopy(ctx context.Context, path string) error {
 	defer db.Close()
 	// Compatibility projection of v7 → v8. The temporary checkpoint table
 	// is never copied into v30.
-	return (&Store{db: db}).transact(ctx, nil, func(tx *sql.Tx) error {
+	return transact(ctx, db, nil, func(tx *sql.Tx) error {
 		return execSQL(ctx, tx, `
 DROP TRIGGER IF EXISTS delete_session_extract_work_doc;
 CREATE TRIGGER delete_session_extract_work_doc AFTER UPDATE OF lifecycle_state ON documents

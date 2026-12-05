@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"slices"
 	"strings"
@@ -43,10 +42,6 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 		in.Limit = 30
 	}
 	in.Limit = min(in.Limit, 50)
-	if s.cfg.Unified != nil {
-		s.unifiedSearch(w, r, in)
-		return
-	}
 	metadata := r.URL.Path == "/v1/search/metadata"
 	ctx := r.Context()
 	var items []catalogItem
@@ -54,9 +49,9 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 	var refs []datasetRef
 	var matchedNames map[codexThreadKey]string
 	if in.Filter == "raw" || in.Filter == "all" {
-		matchedNames = codexThreadNames(ctx, s.cfg.Store.DB(), nil, in.Query)
+		matchedNames = codexThreadNames(ctx, s.store.Reader(), nil, in.Query)
 	}
-	err := snapshot(ctx, s.cfg.Store, func(tx *sql.Tx) error {
+	err := snapshot(ctx, s.store, func(tx *sql.Tx) error {
 		var err error
 		refs, err = datasetRefs(ctx, tx)
 		if err != nil {
@@ -89,7 +84,7 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, err)
 		return
 	}
-	applyCodexThreadNames(ctx, s.cfg.Store.DB(), sessions)
+	applyCodexThreadNames(ctx, s.store.Reader(), sessions)
 	hits := []engine.SearchHit{}
 	if in.Semantic && len(refs) > 0 {
 		scopes := make([]engine.Scope, 0, len(refs))
@@ -152,8 +147,8 @@ func (s *Server) filterSemanticHits(ctx context.Context, filter string, hits []e
 		return nil, err
 	}
 	// A search adapter can search whole datasets. Qualify each result using the catalog.
-	query := `SELECT CAST(ref.key AS INTEGER), d.kind FROM json_each(?) ref
-  JOIN catalog_docs d ON d.dataset_id=json_extract(ref.value,'$[0]') AND d.doc_id=json_extract(ref.value,'$[1]')`
+	query := `SELECT CAST(ref.key AS INTEGER), ` + documentKind + ` FROM json_each(?) ref
+  JOIN memories d ON d.dataset_id=json_extract(ref.value,'$[0]') AND d.id=json_extract(ref.value,'$[1]') WHERE ` + visibleDocument
 	kind := filter
 	if filter == "raw" {
 		kind = "raw_doc"
@@ -162,7 +157,7 @@ func (s *Server) filterSemanticHits(ctx context.Context, filter string, hits []e
 		index int
 		kind  string
 	}
-	rows, err := readRows(ctx, s.cfg.Store.DB(), query, []any{string(raw)}, func(row rowScanner) (catalogMatch, error) {
+	rows, err := readRows(ctx, s.store.Reader(), query, []any{string(raw)}, func(row rowScanner) (catalogMatch, error) {
 		var match catalogMatch
 		err := row.Scan(&match.index, &match.kind)
 		return match, err
@@ -195,19 +190,19 @@ func (s *Server) catalogSearch(ctx context.Context, db sqlRead, in searchInput, 
 	if err != nil {
 		return nil, nil, err
 	}
-	match := `(instr(lower(d.doc_name),lower(?2))>0 OR instr(lower(d.doc_label),lower(?2))>0 OR instr(lower(d.category),lower(?2))>0
-		OR instr(lower(d.common_category),lower(?2))>0 OR d.doc_id=?2 OR d.session_id=?2)`
-	query := "SELECT " + docFields + "," + projectField + ` FROM json_each(?1) ref JOIN catalog d ON d.dataset_id=json_extract(ref.value,'$.id') WHERE ` +
+	match := `(instr(lower(` + documentName + `),lower(?2))>0 OR instr(lower(` + documentLabel + `),lower(?2))>0
+    OR instr(lower(d.category),lower(?2))>0 OR instr(lower(` + commonCategory + `),lower(?2))>0 OR d.id=?2 OR d.session_id=?2)`
+	query := "SELECT " + docFields + "," + projectField + ` FROM json_each(?1) ref JOIN memories d ON d.dataset_id=json_extract(ref.value,'$.id') WHERE ` +
 		visibleDocument + " AND " + match
 	switch in.Filter {
 	case "knowledge":
-		query += " AND d.is_knowledge=1 AND d.kind<>'common'"
+		query += " AND d.kind IN ('memory','direct')"
 	case "common":
 		query += " AND d.kind='common'"
 	case "raw":
-		query += " AND d.kind='raw_doc'"
+		query += " AND d.kind='file'"
 	}
-	items, err := readRows(ctx, db, query+" ORDER BY d.sort_ts_desc_key,d.dataset_id,d.doc_id LIMIT ?3",
+	items, err := readRows(ctx, db, query+" ORDER BY d.sort_ts_desc_key,d.dataset_id,d.id LIMIT ?3",
 		[]any{string(raw), in.Query, in.Limit}, func(row rowScanner) (catalogItem, error) { return scanCatalog(row) })
 	if err != nil {
 		return nil, nil, err
@@ -234,14 +229,12 @@ func (s *Server) catalogSearch(ctx context.Context, db sqlRead, in searchInput, 
 					x.agent_id,x.session_id,CASE WHEN x.agent_id='' THEN x.user_id ELSE '' END
 				) IN (SELECT value->>'$[0]',value->>'$[1]',value->>'$[2]',value->>'$[3]' FROM json_each(?3))) OR EXISTS (
 				SELECT 1 FROM json_each(?4) ds
-				JOIN conversation m INDEXED BY idx_capture_messages_archive
+				JOIN messages m
 				  ON m.dataset_id=json_extract(ds.value,'$.raw')
 				 AND m.session_id=x.session_id
 				 AND m.agent_id=x.agent_id
 				 AND m.user_id=x.user_id
 				WHERE json_extract(ds.value,'$.id')=p.identity
-				  AND m.record_kind='message'
-				  AND m.archive_state IN ('available','legacy_missing')
 				  AND m.archive_state='available'
 				  AND instr(lower(json_extract(m.payload_json,'$.content')),lower(?2))>0))`
 		sessions, err = s.rawSessionSearch(ctx, db, scope, []any{string(raw), in.Query, matchJSON, datasetSpellingsJSON}, in.Limit-len(items))
@@ -260,12 +253,12 @@ func resolveArchiveDatasetSpellings(ctx context.Context, db sqlRead, refs []data
 		return "[]", nil
 	}
 	const q = `WITH RECURSIVE raw_ds(dataset_id) AS (
-		SELECT MIN(dataset_id) FROM conversation INDEXED BY idx_capture_messages_archive
-		WHERE record_kind='message' AND archive_state IN ('available','legacy_missing')
+		SELECT MIN(dataset_id) FROM messages
+		WHERE archive_state IN ('available','legacy_missing')
 		UNION ALL
 		SELECT (
-			SELECT MIN(m.dataset_id) FROM conversation m INDEXED BY idx_capture_messages_archive
-			WHERE m.record_kind='message' AND m.archive_state IN ('available','legacy_missing')
+			SELECT MIN(m.dataset_id) FROM messages m
+			WHERE m.archive_state IN ('available','legacy_missing')
 			  AND m.dataset_id > raw_ds.dataset_id
 		)
 		FROM raw_ds WHERE raw_ds.dataset_id IS NOT NULL
@@ -315,7 +308,7 @@ func (s *Server) searchRecent(w http.ResponseWriter, r *http.Request) {
 	limit := parseLimit(r.URL.Query().Get("limit"), 20, 50)
 	var items []catalogItem
 	var sessions []rawItem
-	err := snapshot(ctx, s.cfg.Store, func(tx *sql.Tx) error {
+	err := snapshot(ctx, s.store, func(tx *sql.Tx) error {
 		refs, err := datasetRefs(ctx, tx)
 		if err != nil {
 			return err
@@ -343,48 +336,41 @@ func (s *Server) searchRecent(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, err)
 		return
 	}
-	applyCodexThreadNames(ctx, s.cfg.Store.DB(), sessions)
+	applyCodexThreadNames(ctx, s.store.Reader(), sessions)
 	writeJSON(w, 200, map[string]any{"recent_searches": s.searches.recent(limit), "recent_items": items, "generation": catalogGeneration, "knowledge_items": items, "session_items": sessions})
 }
 
 func (s *Server) graph(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	ds := q.Get("dataset_id")
 	ctx := r.Context()
-	if id := q.Get("project_id"); id != "" {
-		p, err := s.cfg.Store.GetProject(ctx, id)
-		if err != nil && !errors.Is(err, domain.ErrNotFound) {
+	id := firstNonEmptyString(r.PathValue("id"), r.URL.Query().Get("project_id"))
+	ds := r.URL.Query().Get("dataset_id")
+	if id != "" {
+		p, err := s.store.GetProject(ctx, id)
+		if err != nil {
 			writeDomainError(w, err)
-			return
-		}
-		if err != nil || ds != "" && ds != p.DatasetID && (!p.CodeEnabled || ds != p.CodeDatasetID) {
-			writeDomainError(w, domain.ErrForbidden)
 			return
 		}
 		if ds == "" {
 			ds = p.DatasetID
+		} else if ds != p.DatasetID && ds != p.CodeDatasetID {
+			writeDomainError(w, domain.ErrForbidden)
+			return
 		}
 	}
-	if err := s.managedDataset(ctx, ds); err != nil {
+	managed, err := s.store.IsManagedProjectDataset(ctx, ds)
+	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
-	payload, err := s.cfg.Engine.Graph(ctx, engine.GraphRequest{Scope: engine.Scope{DatasetID: ds}, Filter: q.Get("filter")})
-	if err == nil && !payload.OK {
-		err = engine.ErrUnavailable
+	if !managed {
+		writeDomainError(w, domain.ErrForbidden)
+		return
 	}
+	out, err := s.cfg.Engine.Graph(ctx, engine.GraphRequest{Scope: engine.Scope{DatasetID: ds}, Filter: r.URL.Query().Get("filter")})
 	if err != nil {
 		writeEngineError(w, err)
 		return
 	}
-	resp := map[string]any{
-		"ok":         true,
-		"dataset_id": ds,
-		"nodes":      append([]engine.GraphNode{}, payload.Nodes...),
-		"edges":      append([]engine.GraphEdge{}, payload.Edges...),
-	}
-	if len(payload.ColorMaps) > 0 {
-		resp["color_maps"] = payload.ColorMaps
-	}
-	writeJSON(w, 200, resp)
+	writeJSON(w, 200, map[string]any{"ok": out.OK, "dataset_id": ds, "nodes": append([]engine.GraphNode{}, out.Nodes...),
+		"edges": append([]engine.GraphEdge{}, out.Edges...), "color_maps": out.ColorMaps})
 }

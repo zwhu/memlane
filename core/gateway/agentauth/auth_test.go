@@ -102,8 +102,9 @@ func TestAuthenticatorAndSecretCache(t *testing.T) {
 			t.Fatalf("rejected token %q = (%+v, %v), want StatusNotRegistered", token, res, err)
 		}
 	}
-	if _, err := ReadPrivateSecret(symlinkFile); err == nil {
-		t.Fatal("ReadPrivateSecret followed symlink")
+	var cache SecretFileCache
+	if _, err := cache.Read(symlinkFile); err == nil {
+		t.Fatal("secret cache followed symlink")
 	}
 
 	// 5. Stat cache picks up rotated secret file content.

@@ -9,10 +9,6 @@ import (
 
 const maxSecretBytes = 65536
 
-func readSecret(path string) ([]byte, error) {
-	return agentauth.ReadPrivateSecret(path)
-}
-
 func requestToken(r *http.Request) string {
 	return agentauth.RequestToken(r)
 }

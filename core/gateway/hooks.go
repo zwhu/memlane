@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"os"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -25,28 +24,14 @@ import (
 
 const (
 	maxPendingPromptSessions = 256
-	maxPendingTurnsPerSess   = 8
 	pendingPromptTTL         = 2 * time.Hour
 	maxPendingPromptRunes    = 32000
 )
 
 type pendingPrompt struct {
-	Provenance   hooks.CaptureProvenance
-	SearchPrompt string
-	ProjectID    string
-
 	Prompt     string
-	TurnID     string
-	PromptTime string
 	DatasetIDs []string
 	RecordedAt time.Time
-}
-
-func (p pendingPrompt) matchesDataset(datasetID string) bool {
-	if datasetID == "" {
-		return true
-	}
-	return slices.Contains(p.DatasetIDs, datasetID)
 }
 
 type sessionPromptKey struct {
@@ -55,7 +40,6 @@ type sessionPromptKey struct {
 }
 
 type sessionPromptState struct {
-	pending    []pendingPrompt
 	lastPrompt *pendingPrompt
 	updatedAt  time.Time
 }
@@ -88,19 +72,7 @@ func (p *pendingPromptStore) pruneLocked(now time.Time) {
 			delete(p.entries, key)
 			continue
 		}
-		if len(state.pending) > 0 {
-			live := state.pending[:0]
-			for _, item := range state.pending {
-				if now.Sub(item.RecordedAt) <= pendingPromptTTL {
-					live = append(live, item)
-				}
-			}
-			state.pending = live
-		}
-		if state.lastPrompt != nil && now.Sub(state.lastPrompt.RecordedAt) > pendingPromptTTL {
-			state.lastPrompt = nil
-		}
-		if len(state.pending) == 0 && state.lastPrompt == nil {
+		if now.Sub(state.lastPrompt.RecordedAt) > pendingPromptTTL {
 			delete(p.entries, key)
 			continue
 		}
@@ -123,8 +95,6 @@ func (p *pendingPromptStore) record(agentID, sessionID string, item pendingPromp
 	agentID = strings.TrimSpace(agentID)
 	sessionID = strings.TrimSpace(sessionID)
 	item.Prompt = strings.TrimSpace(item.Prompt)
-	item.TurnID = strings.TrimSpace(item.TurnID)
-	item.PromptTime = strings.TrimSpace(item.PromptTime)
 	item.DatasetIDs = dedupeTrimmedStrings(item.DatasetIDs)
 	if agentID == "" || sessionID == "" || item.Prompt == "" {
 		return
@@ -154,146 +124,9 @@ func (p *pendingPromptStore) record(agentID, sessionID string, item pendingPromp
 		state = &sessionPromptState{}
 		p.entries[key] = state
 	}
-	lastCopy := item
-	if item.SearchPrompt != "" && item.Provenance.Transcript == "null" {
-		lastCopy.Prompt = item.SearchPrompt
-	}
-	lastCopy.DatasetIDs = slices.Clone(item.DatasetIDs)
-	state.lastPrompt = &lastCopy
-	state.updatedAt = now
-
-	filtered := state.pending[:0]
-	for _, existing := range state.pending {
-		if existing.TurnID == item.TurnID {
-			if existing.Prompt != item.Prompt || existing.Provenance != item.Provenance || existing.ProjectID != item.ProjectID {
-				item.Provenance = hooks.CaptureProvenance{}
-			}
-			continue
-		}
-		filtered = append(filtered, existing)
-	}
-	state.pending = append(filtered, item)
-	if len(state.pending) > maxPendingTurnsPerSess {
-		state.pending = append([]pendingPrompt(nil), state.pending[len(state.pending)-maxPendingTurnsPerSess:]...)
-	}
-	p.touchLocked(key)
-}
-
-func findPendingIndexLocked(state *sessionPromptState, datasetID, turnID, messageID string) int {
-	if turnID != "" {
-		for i := len(state.pending) - 1; i >= 0; i-- {
-			if state.pending[i].TurnID == turnID && state.pending[i].matchesDataset(datasetID) {
-				return i
-			}
-		}
-	}
-	if messageID != "" && messageID != turnID {
-		for i := len(state.pending) - 1; i >= 0; i-- {
-			if state.pending[i].TurnID == messageID && state.pending[i].matchesDataset(datasetID) {
-				return i
-			}
-		}
-	}
-	if turnID != "" {
-		for i := len(state.pending) - 1; i >= 0; i-- {
-			if state.pending[i].TurnID == "" && state.pending[i].matchesDataset(datasetID) {
-				return i
-			}
-		}
-		return -1
-	}
-	for i := len(state.pending) - 1; i >= 0; i-- {
-		if state.pending[i].matchesDataset(datasetID) {
-			return i
-		}
-	}
-	return -1
-}
-
-func (p *pendingPromptStore) peekPending(agentID, sessionID, datasetID, turnID, messageID string) (pendingPrompt, bool) {
-	agentID = strings.TrimSpace(agentID)
-	sessionID = strings.TrimSpace(sessionID)
-	datasetID = strings.TrimSpace(datasetID)
-	turnID = strings.TrimSpace(turnID)
-	messageID = strings.TrimSpace(messageID)
-	if agentID == "" || sessionID == "" {
-		return pendingPrompt{}, false
-	}
-
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	now := p.clock()
-	p.pruneLocked(now)
-	key := sessionPromptKey{agentID: agentID, sessionID: sessionID}
-	state, ok := p.entries[key]
-	if !ok || len(state.pending) == 0 {
-		return pendingPrompt{}, false
-	}
-	idx := findPendingIndexLocked(state, datasetID, turnID, messageID)
-	if idx < 0 {
-		return pendingPrompt{}, false
-	}
-	chosen := state.pending[idx]
-	chosen.DatasetIDs = slices.Clone(chosen.DatasetIDs)
-	return chosen, true
-}
-
-func (p *pendingPromptStore) ackPending(agentID, sessionID string, matched pendingPrompt) {
-	agentID = strings.TrimSpace(agentID)
-	sessionID = strings.TrimSpace(sessionID)
-	if agentID == "" || sessionID == "" {
-		return
-	}
-
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	now := p.clock()
-	p.pruneLocked(now)
-	key := sessionPromptKey{agentID: agentID, sessionID: sessionID}
-	state, ok := p.entries[key]
-	if !ok || len(state.pending) == 0 {
-		return
-	}
-	for i := len(state.pending) - 1; i >= 0; i-- {
-		item := state.pending[i]
-		if item.TurnID == matched.TurnID && item.Prompt == matched.Prompt && item.RecordedAt.Equal(matched.RecordedAt) {
-			state.pending = append(state.pending[:i], state.pending[i+1:]...)
-			state.updatedAt = now
-			p.touchLocked(key)
-			return
-		}
-	}
-}
-
-func (p *pendingPromptStore) popPending(agentID, sessionID, datasetID, turnID, messageID string) (pendingPrompt, bool) {
-	agentID = strings.TrimSpace(agentID)
-	sessionID = strings.TrimSpace(sessionID)
-	datasetID = strings.TrimSpace(datasetID)
-	turnID = strings.TrimSpace(turnID)
-	messageID = strings.TrimSpace(messageID)
-	if agentID == "" || sessionID == "" {
-		return pendingPrompt{}, false
-	}
-
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	now := p.clock()
-	p.pruneLocked(now)
-	key := sessionPromptKey{agentID: agentID, sessionID: sessionID}
-	state, ok := p.entries[key]
-	if !ok || len(state.pending) == 0 {
-		return pendingPrompt{}, false
-	}
-	idx := findPendingIndexLocked(state, datasetID, turnID, messageID)
-	if idx < 0 {
-		return pendingPrompt{}, false
-	}
-	chosen := state.pending[idx]
-	chosen.DatasetIDs = slices.Clone(chosen.DatasetIDs)
-	state.pending = append(state.pending[:idx], state.pending[idx+1:]...)
+	state.lastPrompt = &item
 	state.updatedAt = now
 	p.touchLocked(key)
-	return chosen, true
 }
 
 func (p *pendingPromptStore) last(agentID, sessionID string) (pendingPrompt, bool) {
@@ -319,19 +152,13 @@ func (p *pendingPromptStore) last(agentID, sessionID string) (pendingPrompt, boo
 }
 
 func (p *pendingPromptStore) clear(agentID, sessionID string) {
-	agentID = strings.TrimSpace(agentID)
-	sessionID = strings.TrimSpace(sessionID)
-	if agentID == "" || sessionID == "" {
-		return
-	}
-
+	key := sessionPromptKey{agentID: strings.TrimSpace(agentID), sessionID: strings.TrimSpace(sessionID)}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	key := sessionPromptKey{agentID: agentID, sessionID: sessionID}
 	delete(p.entries, key)
 	for i, existing := range p.order {
 		if existing == key {
-			p.order = append(p.order[:i], p.order[i+1:]...)
+			p.order = slices.Delete(p.order, i, i+1)
 			break
 		}
 	}
@@ -346,22 +173,22 @@ type hookScope struct {
 func (s *Server) hookProject(ctx context.Context, scope hookScope, agentID string) (domain.Project, error) {
 	switch {
 	case scope.ProjectID != "":
-		return s.cfg.Store.GetProject(ctx, scope.ProjectID)
+		return s.store.GetProject(ctx, scope.ProjectID)
 	case scope.Workspace != "":
-		p, err := s.cfg.Store.MatchProjectByPath(ctx, scope.Workspace)
+		p, err := s.store.MatchProjectByPath(ctx, scope.Workspace)
 		if err == nil || !errors.Is(err, domain.ErrNotFound) || scope.SessionID == "" {
 			return p, err
 		}
 		fallthrough
 	case scope.SessionID != "":
-		binding, err := s.cfg.Store.GetSessionBinding(ctx, sessionBindingKey(agentID, scope.SessionID))
+		binding, err := s.store.GetSessionBinding(ctx, sessionBindingKey(agentID, scope.SessionID))
 		if errors.Is(err, domain.ErrNotFound) {
-			binding, err = s.cfg.Store.GetSessionBinding(ctx, scope.SessionID)
+			binding, err = s.store.GetSessionBinding(ctx, scope.SessionID)
 		}
 		if err != nil {
 			return domain.Project{}, err
 		}
-		return s.cfg.Store.GetProject(ctx, binding.ProjectID)
+		return s.store.GetProject(ctx, binding.ProjectID)
 	default:
 		return domain.Project{}, domain.ErrNotFound
 	}
@@ -401,24 +228,6 @@ type captureRequest struct {
 	SubagentRole    string            `json:"subagent_role,omitempty"`
 }
 
-func captureQAContextDate(content any) string {
-	fields, _ := content.(map[string]any)
-	contextFields, _ := fields["context"].(map[string]any)
-	if encoded, ok := fields["context"].(string); ok {
-		if err := json.Unmarshal([]byte(encoded), &contextFields); err != nil {
-			contextFields = nil
-		}
-	}
-	for _, value := range []any{contextFields["date"], fields["prompt_time"], fields["time"]} {
-		if raw, ok := value.(string); ok {
-			if day := domain.LocalCalendarDate(raw, time.Local); day != "" {
-				return day
-			}
-		}
-	}
-	return time.Now().Format(time.DateOnly)
-}
-
 func validArchiveContent(kind engine.IngestKind, fields map[string]any) bool {
 	names := []string{"question", "answer"}
 	if kind == engine.IngestKindCaptureTrace {
@@ -432,40 +241,6 @@ func validArchiveContent(kind engine.IngestKind, fields map[string]any) bool {
 		}
 	}
 	return true
-}
-
-func (s *Server) restoreCapturePrompt(ctx context.Context, req captureRequest, dataset string, agent domain.Agent, fields map[string]any) error {
-	subject := req.UserID
-	if subject == "" {
-		subject = agent.PrincipalID
-	}
-	if subject == "" {
-		subject = agent.ID
-	}
-	explicitKey := req.CaptureKey
-	if explicitKey == "" {
-		explicitKey = req.IdempotencyKey
-	}
-	key := ""
-	if explicitKey != "" {
-		key = tupleDigest(agent.ID, dataset, explicitKey)
-	} else if req.MessageID != "" {
-		key = tupleDigest(agent.ID, dataset, subject, req.SessionID, req.MessageID, string(req.Kind))
-	}
-	if key == "" {
-		return nil
-	}
-	question, promptTime, err := s.cfg.Store.ArchivedCapturePrompt(ctx, key, dataset, agent.ID, subject, req.SessionID)
-	if err != nil {
-		return err
-	}
-	if question != "" {
-		fields["question"] = question
-	}
-	if existing, _ := fields["prompt_time"].(string); strings.TrimSpace(existing) == "" && promptTime != "" {
-		fields["prompt_time"] = promptTime
-	}
-	return nil
 }
 
 func decodeIngestJSON(raw []byte, dst any) error {
@@ -492,437 +267,6 @@ func decodeJSONWithNumbers(raw []byte, dst any) error {
 		return errors.New("unexpected data after JSON value")
 	}
 	return nil
-}
-
-func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Agent) {
-	var req captureRequest
-	if !decodeJSONObject(w, r, s.cfg.MaxBodyBytes, &req, decodeIngestJSON) {
-		return
-	}
-	if req.SessionID == "" {
-		req.SessionID = req.SourceMeta.SessionID
-	}
-	ctx := r.Context()
-	s.registryMu.Lock()
-	defer s.registryMu.Unlock()
-	project, err := s.hookProject(ctx, req.hookScope, agent.ID)
-	if errors.Is(err, domain.ErrNotFound) {
-		s.observeUnassociatedWorkspace(ctx, req.hookScope, agent, "hook_ingest")
-		writeError(w, 403, "project_access_denied", "managed project required")
-		return
-	}
-	if err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	if recall.IsProtectedProject(project) {
-		s.recordHookError(agent.ID, "ingest", "project_write_denied", "project_protected", project.ID)
-		writeError(w, 403, "project_protected", "host capture is disabled for protected projects")
-		return
-	}
-	if project.DatasetID == "" {
-		writeError(w, 403, "project_access_denied", "managed project required")
-		return
-	}
-	acl, err := s.cfg.Store.EvaluateProjectACL(ctx, project.ID, agent.ID)
-	if errors.Is(err, domain.ErrForbidden) || err == nil && acl.Access != domain.AccessMaintain {
-		s.recordHookError(agent.ID, "ingest", "project_write_denied", "dataset_write_denied", project.ID)
-		writeError(w, 403, "dataset_write_denied", "project maintain access required")
-		return
-	}
-	if err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	manual := req.Mode == "manual" || strings.EqualFold(r.Header.Get("X-Memlane-Capture-Mode"), "manual")
-	if !manual && !acl.CanCapture {
-		s.recordHookError(agent.ID, "ingest", "project_disabled", "capture_paused", project.ID)
-		writeJSON(w, 403, map[string]any{"error": "capture_paused", "message": "automatic capture is paused",
-			"capture_scope": acl.CaptureScope, "project_auto_capture": acl.ProjectAutoCapture, "auto_capture_version": acl.AutoCaptureVersion})
-		return
-	}
-	if req.Kind == "" {
-		req.Kind = engine.IngestKindCaptureQA
-	}
-	if req.Kind != engine.IngestKindCaptureQA && req.Kind != engine.IngestKindCaptureTrace && req.Kind != engine.IngestKindDocument {
-		writeError(w, 400, "invalid_kind", "unsupported ingest kind")
-		return
-	}
-	if req.Kind == engine.IngestKindDocument && req.ExtractMode == captureExtractToolGraph {
-		writeError(w, 400, "invalid_extract_mode", "tool graph extraction requires explicit review")
-		return
-	}
-	var content any
-	decoder := json.NewDecoder(strings.NewReader(string(req.Content)))
-	decoder.UseNumber()
-	if err := decoder.Decode(&content); err != nil || content == nil {
-		writeError(w, 400, "invalid_content", "capture content required")
-		return
-	}
-	if req.Kind == engine.IngestKindCaptureQA || req.Kind == engine.IngestKindCaptureTrace {
-		fields, ok := content.(map[string]any)
-		if !ok || !validArchiveContent(req.Kind, fields) {
-			writeError(w, 400, "invalid_content", "capture content must be a message object")
-			return
-		}
-	}
-
-	autoTrace := req.Kind == engine.IngestKindCaptureTrace && !manual
-	if autoTrace && hooks.IsSelfCaptureTool(traceTool(content.(map[string]any))) {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accepted": false, "status": "skipped_self_tool"})
-		return
-	}
-
-	if req.ExtractMode == captureExtractToolGraph && !supportsToolGraphExtraction(s.cfg.Engine) {
-		writeEngineError(w, engine.ErrUnsupportedCapability)
-		return
-	}
-
-	var defaults domain.RegistryDefaults
-	var settings toolGraphSettingsView
-	if autoTrace {
-		defaults, err = s.cfg.Store.GetRegistryDefaults(ctx)
-		if err != nil {
-			writeDomainError(w, err)
-			return
-		}
-		settings = computeToolGraphSettings(defaults.ToolGraphJSON, &project.ToolGraphJSON)
-		if !acl.CanAutoProcess || !settings.Effective {
-			writeTraceSkip(w, traceSkipPolicy)
-			return
-		}
-	}
-
-	stopHash := ""
-	if req.Kind == engine.IngestKindCaptureQA && agent.Kind == hooks.HostCodex && req.Provenance.Transcript == "null" {
-		stopHash = captureStopHash(req, content.(map[string]any))
-	}
-	if req.Kind == engine.IngestKindCaptureQA && s.replayAuxiliaryCapture(w, ctx, req, agent, project, content, manual, stopHash) {
-		return
-	}
-
-	// A Stop hook can omit the question once the prompt has been acknowledged.
-	// Restore its original pair from the same authorized event on re-send.
-	if req.Kind == engine.IngestKindCaptureQA && req.SessionID != "" {
-		if fields, ok := content.(map[string]any); ok {
-			if question, _ := fields["question"].(string); strings.TrimSpace(question) == "" {
-				if err := s.restoreCapturePrompt(ctx, req, project.DatasetID, agent, fields); err != nil {
-					writeDomainError(w, err)
-					return
-				}
-			}
-		}
-	}
-
-	var pairedPrompt pendingPrompt
-	usedPendingPrompt := false
-	if req.Kind == engine.IngestKindCaptureQA && strings.TrimSpace(req.SessionID) != "" {
-		if fields, ok := content.(map[string]any); ok {
-			questionText, _ := fields["question"].(string)
-			answerText, _ := fields["answer"].(string)
-			if strings.TrimSpace(questionText) == "" && strings.TrimSpace(answerText) != "" {
-				explicitTurnID := strings.TrimSpace(req.TurnID)
-				if explicitTurnID == "" {
-					if rawTurnID, ok := fields["turn_id"].(string); ok {
-						explicitTurnID = strings.TrimSpace(rawTurnID)
-					}
-				}
-				pending, found := s.prompts.peekPending(agent.ID, req.SessionID, project.DatasetID, explicitTurnID, req.MessageID)
-				if !found {
-					writeJSON(w, http.StatusOK, map[string]any{
-						"ok": true, "accepted": false, "status": "skipped_missing_question",
-						"project_id": project.ID, "dataset_id": project.DatasetID,
-					})
-					return
-				}
-				pairedPrompt = pending
-				usedPendingPrompt = true
-				fields["question"] = pending.Prompt
-				existingPromptTime, _ := fields["prompt_time"].(string)
-				if strings.TrimSpace(existingPromptTime) == "" && pending.PromptTime != "" {
-					fields["prompt_time"] = pending.PromptTime
-				}
-			}
-		}
-	}
-	var normalizedTrace map[string]any
-	var command traceCommandInfo
-	if req.Kind == engine.IngestKindCaptureTrace {
-		fields := content.(map[string]any)
-		if req.MessageID == "" && req.CaptureKey == "" && req.IdempotencyKey == "" {
-			if observation := hookTraceObservation(req, agent.Kind); observation != nil {
-				callID := observation.CallID
-				if callID == "" {
-					callID = stringField(fields, "call_id")
-				}
-				if callID != "" {
-					req.MessageID = "tool:" + callID
-				}
-			}
-		}
-		normalizedTrace = maps.Clone(fields)
-		var uncertainExit bool
-		command, uncertainExit = normalizeTraceAdmission(req, normalizedTrace, agent.Kind)
-		hostMatches := req.Host == "" || traceAdmissionHost(req.Host) == traceAdmissionHost(agent.Kind)
-		if autoTrace && hostMatches && lowSignalAutoTrace(agent.Kind, normalizedTrace, command, uncertainExit) {
-			writeTraceSkip(w, traceSkipLowSignal)
-			return
-		}
-	}
-	if s.filterCapture(w, ctx, req, agent, project, content) {
-		if usedPendingPrompt {
-			s.prompts.ackPending(agent.ID, req.SessionID, pairedPrompt)
-		}
-		return
-	}
-	if normalizedTrace != nil {
-		// QA filtering applies credential rules without classifying tool paths.
-		credentials := req
-		credentials.Kind = engine.IngestKindCaptureQA
-		if s.filterCapture(w, ctx, credentials, agent, project, tracePrivacySupplements(normalizedTrace, hookTraceObservation(req, agent.Kind), command)) {
-			return
-		}
-	}
-	codexPair := usedPendingPrompt && exactCodexCapturePair(req, agent, project, pairedPrompt, manual)
-	if codexPair && pairedPrompt.Provenance.Incomplete && codexTemplatePrompt(pairedPrompt.Prompt) {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accepted": false, "status": "skipped_missing_question",
-			"project_id": project.ID, "dataset_id": project.DatasetID})
-		return
-	}
-	req.Content, err = json.Marshal(content)
-	if err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	req.EngineUserID = ""
-	if req.UserID == "" {
-		req.UserID = agent.PrincipalID
-	}
-	receiptUser := req.UserID
-	if receiptUser == "" {
-		receiptUser = agent.ID
-	}
-	explicitSession := req.SessionID
-	if req.SessionID == "" {
-		req.SessionID = agent.ID
-	}
-	req.SourceMeta.SessionID = req.SessionID
-	if req.ExtractMode == "" {
-		req.ExtractMode = captureExtractDefault
-	}
-	requestKey := req.CaptureKey
-	if requestKey == "" {
-		requestKey = req.IdempotencyKey
-	}
-	req.IdempotencyKey = ""
-	canonical, err := json.Marshal(req.inboxPayload)
-	if err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	payloadHash := digest(canonical)
-	var previousTraceDigests []string
-	var previousPrimaryTraceDigest string
-	var legacyTraceDigest func(string) string
-	if req.Kind == engine.IngestKindCaptureTrace {
-		fields := content.(map[string]any)
-		payloadHash, previousTraceDigests, previousPrimaryTraceDigest, legacyTraceDigest = traceRequestIdentity(req, fields, agent.Kind, payloadHash)
-		content = normalizedTrace
-		req.Content, err = json.Marshal(trimTraceContent(normalizedTrace, command))
-		if err != nil {
-			writeDomainError(w, err)
-			return
-		}
-	}
-	if req.MessageID == "" {
-		req.MessageID = requestKey
-	}
-	var traceFallbacks []domain.LegacyTraceFallback
-	if req.MessageID == "" {
-		req.MessageID = payloadHash
-		addFallback := func(oldDigest string) {
-			if oldDigest == "" || oldDigest == payloadHash {
-				return
-			}
-			oldKey := tupleDigest(agent.ID, project.DatasetID, receiptUser, req.SessionID, oldDigest, string(req.Kind))
-			traceFallbacks = append(traceFallbacks, domain.LegacyTraceFallback{
-				CaptureKey: oldKey, MessageID: oldDigest, InboxID: tupleDigest(agent.ID, project.DatasetID, oldKey), Digest: oldDigest,
-			})
-		}
-		for _, candidate := range previousTraceDigests {
-			addFallback(candidate)
-		}
-		addFallback(previousPrimaryTraceDigest)
-		if legacyTraceDigest != nil {
-			addFallback(legacyTraceDigest(""))
-		}
-	}
-	captureKey := tupleDigest(agent.ID, project.DatasetID, receiptUser, req.SessionID, req.MessageID, string(req.Kind))
-	if requestKey != "" {
-		captureKey = tupleDigest(agent.ID, project.DatasetID, requestKey)
-	}
-	if req.Kind == engine.IngestKindCaptureQA && strings.TrimSpace(req.SourceMeta.ContextDate) == "" {
-		req.SourceMeta.ContextDate = captureQAContextDate(content)
-	}
-	req.IdempotencyKey = tupleDigest(agent.ID, project.DatasetID, captureKey)
-	var archive *domain.CaptureArchiveInput
-	if req.Kind == engine.IngestKindCaptureQA || req.Kind == engine.IngestKindCaptureTrace {
-		policySeed := "1"
-		if autoTrace {
-			policySeed = "2"
-		} else {
-			defaults, err = s.cfg.Store.GetRegistryDefaults(ctx)
-			if err != nil {
-				writeDomainError(w, err)
-				return
-			}
-			settings = computeToolGraphSettings(defaults.ToolGraphJSON, &project.ToolGraphJSON)
-		}
-		purpose := captureDeliveryPurpose(req.Kind, manual, acl.CanAutoProcess, settings.Effective)
-		req.ExtractMode = captureExtractDefault
-		fields, _ := content.(map[string]any)
-		rawTime, _ := fields["time"].(string)
-		var eventAt string
-		if event, parseErr := time.Parse(time.RFC3339Nano, rawTime); parseErr == nil {
-			eventAt = domain.FormatUTCMicro(event)
-		}
-		title, _ := fields["question"].(string)
-		archive = &domain.CaptureArchiveInput{EventAt: eventAt, ExplicitManual: manual, Title: truncateRunes(strings.TrimSpace(title), 160), DeliveryPurpose: purpose,
-			PolicyVersion: tupleDigest(policySeed, strconv.Itoa(acl.AutoCaptureVersion), strconv.Itoa(defaults.Revision), defaults.ToolGraphJSON, project.ToolGraphJSON)}
-	}
-	encoded, err := json.Marshal(req.inboxPayload)
-	if err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	receipt := domain.CaptureReceipt{CaptureKey: captureKey, UserID: receiptUser, DatasetID: project.DatasetID,
-		SessionID: req.SessionID, MessageID: req.MessageID, PayloadSHA256: payloadHash, EntryType: string(req.Kind)}
-	itemID := tupleDigest(agent.ID, project.DatasetID, captureKey)
-	enqueueInput := domain.EnqueueCaptureInput{
-		Receipt: receipt,
-		Inbox: domain.CaptureInboxItem{
-			ID: itemID, ProjectID: project.ID, DatasetID: project.DatasetID, AgentID: agent.ID,
-			SessionID: req.SessionID, MessageID: req.MessageID, CaptureKey: captureKey,
-			Kind: string(req.Kind), PayloadJSON: string(encoded),
-		},
-		Limits:                     s.captureLimits(),
-		Archive:                    archive,
-		PreviousTraceDigests:       previousTraceDigests,
-		PreviousPrimaryTraceDigest: previousPrimaryTraceDigest,
-		LegacyTraceDigest:          legacyTraceDigest,
-		LegacyTraceFallbacks:       traceFallbacks,
-	}
-	if explicitSession != "" {
-		enqueueInput.SessionBinding = &domain.SessionBinding{
-			SessionKey: sessionBindingKey(agent.ID, explicitSession),
-			ProjectID:  project.ID,
-			UpdatedAt:  float64(time.Now().UnixMilli()) / 1000,
-		}
-		parentSessionID := strings.TrimSpace(req.ParentSessionID)
-		subagentRole := strings.TrimSpace(req.SubagentRole)
-		if ext := req.SourceMeta.ExternalMetadata; ext != nil {
-			if parentSessionID == "" {
-				if v, ok := ext["parent_session_id"].(string); ok {
-					parentSessionID = strings.TrimSpace(v)
-				}
-			}
-			if subagentRole == "" {
-				if v, ok := ext["subagent_role"].(string); ok {
-					subagentRole = strings.TrimSpace(v)
-				}
-			}
-		}
-		if parentSessionID != "" && parentSessionID == req.SessionID {
-			parentSessionID = ""
-			subagentRole = ""
-		}
-		if archive != nil {
-			archive.ParentSessionID, archive.SubagentRole = parentSessionID, subagentRole
-		}
-		if parentSessionID != "" || subagentRole != "" {
-			enqueueInput.SessionRelation = &domain.SessionRelation{
-				DatasetID:       project.DatasetID,
-				SessionID:       req.SessionID,
-				ParentSessionID: parentSessionID,
-				SubagentRole:    subagentRole,
-			}
-		}
-	}
-	if codexPair && !pairedPrompt.Provenance.Incomplete && enqueueInput.SessionRelation == nil {
-		knownSource, err := s.knownCaptureSource(ctx, project.DatasetID, req.SessionID)
-		if err != nil {
-			writeDomainError(w, err)
-			return
-		}
-		fields := content.(map[string]any)
-		answer, _ := fields["answer"].(string)
-		if rule := codexAuxiliaryRule(pairedPrompt.Prompt, answer); rule != "" && !knownSource {
-			archive.DeliveryPurpose = "archive_only"
-			archive.AuxiliaryKind = rule
-			archive.AuxiliaryTurnID = req.TurnID
-			archive.StopHash, archive.AnswerHash = stopHash, digest([]byte(answer))
-			archive.QuestionHash = digest([]byte(pairedPrompt.Prompt))
-
-		}
-	}
-	result, err := s.cfg.Store.ReserveAndEnqueueCapture(ctx, enqueueInput)
-	if errors.Is(err, domain.ErrConflict) {
-		writeError(w, http.StatusConflict, "capture_conflict", "capture key already has another payload or scope")
-		return
-	}
-	if errors.Is(err, domain.ErrInboxCapacityExceeded) {
-		writeError(w, http.StatusInsufficientStorage, "inbox_capacity_exceeded", "capture inbox capacity limit reached")
-		return
-	}
-	if err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	if usedPendingPrompt {
-		s.prompts.ackPending(agent.ID, explicitSession, pairedPrompt)
-	}
-	response := map[string]any{
-		"ok": true, "accepted": true,
-		"capture_key": result.Receipt.CaptureKey, "project_id": project.ID, "dataset_id": project.DatasetID,
-	}
-	status := http.StatusOK
-	if !result.Deduplicated {
-		if result.NeedsInboxWake {
-			s.inbox.Notify()
-		}
-		status = http.StatusAccepted
-		response["inbox_id"] = result.InboxItem.ID
-		response["status"] = result.InboxItem.Status
-		response["deduplicated"] = false
-	} else {
-		response["deduplicated"] = true
-		if result.HasInboxItem {
-			response["inbox_id"] = result.InboxItem.ID
-			response["status"] = result.InboxItem.Status
-		} else {
-			response["status"] = result.Receipt.Status
-		}
-	}
-	if archive != nil && archive.AuxiliaryKind != "" {
-		response["auxiliary_kind"] = archive.AuxiliaryKind
-		response["queued"] = false
-	}
-	if result.DeliveryPurpose != "" {
-		response["archived"] = true
-		response["archive_id"] = result.ArchiveID
-		response["delivery_purpose"] = result.DeliveryPurpose
-		if result.DeliveryPurpose == "archive_only" {
-			response["status"] = "archived_only"
-		}
-	}
-	if result.Deleted {
-		response["accepted"] = false
-		response["archived"] = false
-		response["status"] = "deleted"
-	} else {
-		s.clearHookErrorForProjectAgent(project.ID, agent.ID)
-	}
-	writeJSON(w, status, response)
 }
 
 func (s *Server) captureLimits() domain.CaptureLimits {
@@ -1011,7 +355,7 @@ func (s *Server) recallScopes(ctx context.Context, req recallRequest, agent doma
 		resolvedProjectID = p.ID
 	}
 	resolved, err := recall.ResolveScopes(ctx, recall.ResolveInput{
-		Store:      s.cfg.Store,
+		Store:      s.store,
 		Agent:      agent,
 		UserID:     "",
 		Projects:   projects,
@@ -1086,7 +430,7 @@ func (s *Server) verifyAuthorizedSession(ctx context.Context, agent domain.Agent
 		return sessionOwnershipUnknown, ""
 	}
 
-	owners, err := s.cfg.Store.SessionOwners(ctx, sid)
+	owners, err := s.store.SessionOwners(ctx, sid)
 	if err != nil {
 		log.Printf("gateway recall session ownership lookup: %s", sanitizeError(err))
 		return sessionOwnershipConflict, ""
@@ -1104,7 +448,7 @@ func (s *Server) verifyAuthorizedSession(ctx context.Context, agent domain.Agent
 		}
 	}
 
-	activeRows, err := s.cfg.Store.RegisteredProjectDatasets(ctx)
+	activeRows, err := s.store.RegisteredProjectDatasets(ctx)
 	if err != nil {
 		log.Printf("gateway recall active project datasets lookup: %s", sanitizeError(err))
 		return sessionOwnershipConflict, ""
@@ -1116,7 +460,7 @@ func (s *Server) verifyAuthorizedSession(ctx context.Context, agent domain.Agent
 		}
 	}
 
-	captureDatasets, err := s.cfg.Store.CaptureSessionDatasets(ctx, sid)
+	captureDatasets, err := s.store.CaptureSessionDatasets(ctx, sid)
 	if err != nil {
 		log.Printf("gateway recall session capture lookup: %s", sanitizeError(err))
 		return sessionOwnershipConflict, ""
@@ -1138,7 +482,7 @@ func (s *Server) verifyAuthorizedSession(ctx context.Context, agent domain.Agent
 		hasRemovedProjectResidual = true
 	}
 
-	removedOwnerDatasets, err := s.cfg.Store.RemovedSessionOwnerDatasets(ctx, sid)
+	removedOwnerDatasets, err := s.store.RemovedSessionOwnerDatasets(ctx, sid)
 	if err != nil {
 		log.Printf("gateway recall removed session owners lookup: %s", sanitizeError(err))
 		return sessionOwnershipConflict, ""
@@ -1157,7 +501,7 @@ func (s *Server) verifyAuthorizedSession(ctx context.Context, agent domain.Agent
 		return sessionOwnershipConflict, ""
 	}
 	bindingSuffix := string(encodedSession) + "]"
-	bindings, err := s.cfg.Store.SessionBindingReferences(ctx, sid, bindingSuffix)
+	bindings, err := s.store.SessionBindingReferences(ctx, sid, bindingSuffix)
 	if err != nil {
 		log.Printf("gateway recall session binding lookup: %s", sanitizeError(err))
 		return sessionOwnershipConflict, ""
@@ -1167,7 +511,7 @@ func (s *Server) verifyAuthorizedSession(ctx context.Context, agent domain.Agent
 		if !sessionBindingMatchesSession(b.SessionKey, sid) {
 			continue
 		}
-		project, pErr := s.cfg.Store.GetProject(ctx, b.ProjectID)
+		project, pErr := s.store.GetProject(ctx, b.ProjectID)
 		if pErr != nil {
 			if !errors.Is(pErr, domain.ErrNotFound) {
 				log.Printf("gateway recall session binding project: %s", sanitizeError(pErr))
@@ -1215,7 +559,7 @@ func (s *Server) authorizedRecentArchive(ctx context.Context, agent domain.Agent
 			continue
 		}
 		seen[ds] = true
-		exists, err := s.cfg.Store.HasManagedArchivedSession(ctx, ds, sid)
+		exists, err := s.store.HasManagedArchivedSession(ctx, ds, sid)
 		if err != nil {
 			return nil, true
 		}
@@ -1398,7 +742,7 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 		s.observeUnassociatedWorkspace(ctx, req.hookScope, agent, "hook_recall")
 	} else if resolvedProjectID != "" {
 		if errors.Is(err, domain.ErrForbidden) {
-			acl, aclErr := s.cfg.Store.EvaluateProjectACL(ctx, resolvedProjectID, agent.ID)
+			acl, aclErr := s.store.EvaluateProjectACL(ctx, resolvedProjectID, agent.ID)
 			if errors.Is(aclErr, domain.ErrForbidden) || (aclErr == nil && acl.Access != domain.AccessRead && acl.Access != domain.AccessMaintain) {
 				s.recordHookError(agent.ID, "recall", "dataset_read_denied", "dataset_read_denied", resolvedProjectID)
 			}
@@ -1452,35 +796,9 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 		// The length was already validated before resolving scopes.
 		expandedQueries, _ = recall.NormalizeExpandedQueries(query, expandedQueries)
 	} else if req.Purpose == "" && strings.TrimSpace(req.SessionID) != "" && (ownership != sessionOwnershipConflict || len(archivedHistory) > 0) {
-		provenance := req.Provenance
-		projectID := ""
-		prompt := query
-		if agent.Kind == hooks.HostCodex && req.Channel == "automatic" && provenance.Transcript == "null" {
-			if project, err := s.hookProject(ctx, req.hookScope, agent.ID); err == nil {
-				projectID = project.ID
-			}
-			if req.CapturePrompt != "" {
-				full := strings.TrimSpace(req.CapturePrompt)
-				if utf8.RuneCountInString(full) > maxPendingPromptRunes || strings.TrimSpace(truncateRunes(full, 16000)) != query {
-					provenance.Incomplete = true
-				} else {
-					prompt = full
-				}
-			}
-			if utf8.RuneCountInString(prompt) > maxPendingPromptRunes {
-				provenance.Incomplete = true
-			}
-		} else {
-			provenance = hooks.CaptureProvenance{}
-		}
 		s.prompts.record(agent.ID, req.SessionID, pendingPrompt{
-			Prompt:       prompt,
-			SearchPrompt: query,
-			Provenance:   provenance,
-			ProjectID:    projectID,
-			TurnID:       req.TurnID,
-			PromptTime:   req.PromptTime,
-			DatasetIDs:   projectScopeDatasets(scopes, commonDatasetID),
+			Prompt:     query,
+			DatasetIDs: projectScopeDatasets(scopes, commonDatasetID),
 		})
 	}
 	isOrdinaryHook := req.Channel == "automatic" && req.Purpose == ""
@@ -1543,6 +861,18 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 		writeEngineError(w, err)
 		return
 	}
+	// Access and dataset bindings can change while the engine is searching.
+	currentScopes, _, _, _, err := s.recallScopes(ctx, req, agent)
+	if err != nil && !errors.Is(err, domain.ErrForbidden) && !errors.Is(err, domain.ErrNotFound) {
+		writeDomainError(w, err)
+		return
+	}
+	for _, scope := range authScopes {
+		if !slices.Contains(currentScopes, scope) {
+			writeError(w, 403, "dataset_read_denied", "dataset read access required")
+			return
+		}
+	}
 	hits := out.Hits
 	graphContext, degraded := out.GraphContext, out.DegradedToChunks
 	contextText := formatRecallContext(hits, graphContext, recallFormatOptions{
@@ -1566,7 +896,7 @@ func (s *Server) recall(w http.ResponseWriter, r *http.Request, agent domain.Age
 		event.Hits = append(event.Hits, domain.RecallHit{DatasetID: hit.DatasetID, DocumentID: hit.DocumentID})
 	}
 	eventID := ""
-	if _, err := s.cfg.Store.RecordRecallQuery(ctx, event); err != nil {
+	if _, err := s.store.RecordRecallQuery(ctx, event); err != nil {
 		log.Printf("gateway recall record query: %s", sanitizeError(err))
 	} else if len(hits) > 0 {
 		eventID = event.EventID
@@ -1600,110 +930,6 @@ type sessionEndRequest struct {
 	ArchiveIDs []string `json:"archive_ids,omitempty"`
 }
 
-func (s *Server) sessionEnd(w http.ResponseWriter, r *http.Request, agent domain.Agent) {
-	var req sessionEndRequest
-	if !decodeJSON(w, r, s.cfg.MaxBodyBytes, &req) {
-		return
-	}
-	req.SessionID = strings.TrimSpace(req.SessionID)
-	if req.SessionID == "" {
-		writeError(w, http.StatusBadRequest, "invalid_session_end", "session_id required")
-		return
-	}
-	ctx := r.Context()
-	s.registryMu.Lock()
-	defer s.registryMu.Unlock()
-	project, err := s.hookProject(ctx, req.hookScope, agent.ID)
-	if errors.Is(err, domain.ErrNotFound) {
-		s.observeUnassociatedWorkspace(ctx, req.hookScope, agent, "hook_session_end")
-		writeError(w, 403, "project_access_denied", "managed project required")
-		return
-	}
-	if err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	if recall.IsProtectedProject(project) {
-		s.recordHookError(agent.ID, "session_end", "project_write_denied", "project_protected", project.ID)
-		writeError(w, 403, "project_protected", "host capture is disabled for protected projects")
-		return
-	}
-	if project.DatasetID == "" {
-		writeError(w, 403, "project_access_denied", "managed project required")
-		return
-	}
-	acl, err := s.cfg.Store.EvaluateProjectACL(ctx, project.ID, agent.ID)
-	if errors.Is(err, domain.ErrForbidden) || err == nil && acl.Access != domain.AccessMaintain {
-		s.recordHookError(agent.ID, "session_end", "project_write_denied", "dataset_write_denied", project.ID)
-		writeError(w, 403, "dataset_write_denied", "project maintain access required")
-		return
-	}
-	if err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	manual := req.Mode == "manual" || strings.EqualFold(r.Header.Get("X-Memlane-Capture-Mode"), "manual")
-	if !manual && !acl.CanCapture {
-		s.recordHookError(agent.ID, "session_end", "project_disabled", "capture_paused", project.ID)
-		writeJSON(w, 403, map[string]any{"error": "capture_paused", "message": "automatic capture is paused",
-			"capture_scope": acl.CaptureScope, "project_auto_capture": acl.ProjectAutoCapture, "auto_capture_version": acl.AutoCaptureVersion})
-		return
-	}
-
-	manualQueued := 0
-	if len(req.ArchiveIDs) > 0 {
-		if !manual || len(req.ArchiveIDs) > 50 {
-			writeDomainError(w, domain.ErrInvalidArgument)
-			return
-		}
-		userID := agent.PrincipalID
-		if userID == "" {
-			userID = agent.ID
-		}
-		scope := domain.CaptureArchiveScope{DatasetID: project.DatasetID, SessionID: req.SessionID, AgentID: agent.ID, UserID: userID}
-		manualQueued, err = s.cfg.Store.QueueArchivedQA(ctx, project.ID, scope, dedupeTrimmedStrings(req.ArchiveIDs), s.captureLimits())
-		if err != nil {
-			if errors.Is(err, domain.ErrInboxCapacityExceeded) {
-				writeError(w, http.StatusInsufficientStorage, "inbox_capacity_exceeded", "capture inbox capacity limit reached")
-			} else {
-				writeDomainError(w, err)
-			}
-			return
-		}
-		s.inbox.Notify()
-		writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "queued": manualQueued > 0, "archive_qa_queued": manualQueued,
-			"project_id": project.ID, "dataset_id": project.DatasetID, "session_id": req.SessionID})
-		return
-	}
-	s.prompts.clear(agent.ID, req.SessionID)
-	needsConsolidation, err := s.inbox.sessionNeedsConsolidation(ctx, project.DatasetID, req.SessionID, agent.ID)
-	if err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	s.inbox.Notify()
-	queued := false
-	flushStatus := "skipped"
-	if needsConsolidation && (manual || acl.CanAutoProcess) {
-		res, err := s.inbox.ScheduleSessionFlushJob(ctx, project.ID, project.DatasetID, req.SessionID)
-		if err != nil {
-			writeDomainError(w, err)
-			return
-		}
-		flushStatus = string(res)
-		queued = res == FlushScheduled
-	}
-	writeJSON(w, http.StatusAccepted, map[string]any{
-		"ok":                true,
-		"queued":            queued,
-		"flush_status":      flushStatus,
-		"archive_qa_queued": manualQueued,
-		"project_id":        project.ID,
-		"dataset_id":        project.DatasetID,
-		"session_id":        req.SessionID,
-	})
-}
-
 func authorizedHits(hits []engine.SearchHit, scopes []engine.Scope, limit int) []engine.SearchHit {
 	datasets := make(map[string]bool, len(scopes))
 	for _, scope := range scopes {
@@ -1723,4 +949,323 @@ func authorizedHits(hits []engine.SearchHit, scopes []engine.Scope, limit int) [
 		}
 	}
 	return result
+}
+
+func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Agent) {
+	var req captureRequest
+	if !decodeJSONObject(w, r, s.cfg.MaxBodyBytes, &req, decodeIngestJSON) {
+		return
+	}
+	ctx := r.Context()
+	store := s.store
+	if req.SessionID == "" {
+		req.SessionID = req.SourceMeta.SessionID
+	}
+	p, err := store.ResolveGatewayProject(ctx, req.ProjectID, req.Workspace, sessionBindingKey(agent.ID, req.SessionID), req.SessionID)
+	if err != nil {
+		if errors.Is(err, domain.ErrNotFound) && req.ProjectID == "" && req.Workspace != "" {
+			s.ObserveUnassociatedWorkspace(ctx, agent, req.Workspace, "hook_ingest")
+			err = domain.ErrForbidden
+		}
+		writeDomainError(w, err)
+		return
+	}
+	if domain.IsProtectedProject(p.Name, p.DatasetName) || domain.IsProtectedProject(p.ID, p.DatasetID) {
+		writeProjectACLError(w, domain.ErrProjectProtected)
+		return
+	}
+	acl, _, err := store.GatewayAccess(ctx, p.ID, p.DatasetID, agent.ID)
+	automatic := req.Mode != "manual" && !strings.EqualFold(r.Header.Get("X-Memlane-Capture-Mode"), "manual")
+	if errors.Is(err, domain.ErrForbidden) || err == nil && acl.Access != domain.AccessMaintain {
+		s.recordHookError(agent.ID, "ingest", "project_write_denied", "dataset_write_denied", p.ID)
+		writeError(w, 403, "dataset_write_denied", "project maintain access required")
+		return
+	}
+	if err == nil && automatic && !acl.CanCapture {
+		s.recordHookError(agent.ID, "ingest", "project_disabled", "capture_paused", p.ID)
+		err = domain.ErrForbidden
+	}
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	if req.Kind == "" {
+		req.Kind = engine.IngestKindCaptureQA
+	}
+	if req.Kind == engine.IngestKindDocument && strings.TrimSpace(req.SessionID) == "" {
+		req.SessionID = agent.ID
+	}
+	var content any
+	decoder := json.NewDecoder(strings.NewReader(string(req.Content)))
+	decoder.UseNumber()
+	if strings.TrimSpace(req.SessionID) == "" || decoder.Decode(&content) != nil {
+		writeDomainError(w, domain.ErrInvalidArgument)
+		return
+	}
+	fields, _ := content.(map[string]any)
+	switch req.Kind {
+	case engine.IngestKindDocument:
+		body, ok := content.(string)
+		if !ok || strings.TrimSpace(body) == "" {
+			writeDomainError(w, domain.ErrInvalidArgument)
+			return
+		}
+	case engine.IngestKindCaptureQA, engine.IngestKindCaptureTrace:
+		if fields == nil || !validArchiveContent(req.Kind, fields) {
+			writeDomainError(w, domain.ErrInvalidArgument)
+			return
+		}
+	default:
+		writeDomainError(w, domain.ErrInvalidArgument)
+		return
+	}
+	if req.ExtractMode != "" && req.ExtractMode != captureExtractDefault &&
+		!(req.ExtractMode == captureExtractConflictReview && req.Kind == engine.IngestKindDocument && !automatic) &&
+		!(req.ExtractMode == captureExtractToolGraph && req.Kind == engine.IngestKindCaptureTrace && !automatic) {
+		writeEngineError(w, engine.ErrUnsupportedCapability)
+		return
+	}
+	if req.Kind == engine.IngestKindCaptureTrace {
+		if automatic && hooks.IsSelfCaptureTool(traceTool(fields)) {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accepted": false, "status": "skipped_self_tool"})
+			return
+		}
+		if automatic {
+			defaults, err := store.GetRegistryDefaults(ctx)
+			if err != nil {
+				writeDomainError(w, err)
+				return
+			}
+			if !acl.CanAutoProcess || !computeToolGraphSettings(defaults.ToolGraphJSON, &p.ToolGraphJSON).Effective {
+				writeTraceSkip(w, traceSkipPolicy)
+				return
+			}
+		}
+		normalized := maps.Clone(fields)
+		command, uncertainExit := normalizeTraceAdmission(req, normalized, agent.Kind)
+		hostMatches := req.Host == "" || traceAdmissionHost(req.Host) == traceAdmissionHost(agent.Kind)
+		if automatic && hostMatches && lowSignalAutoTrace(agent.Kind, normalized, command, uncertainExit) {
+			writeTraceSkip(w, traceSkipLowSignal)
+			return
+		}
+		credentials := req
+		credentials.Kind = engine.IngestKindCaptureQA
+		if s.filterCapture(w, ctx, credentials, agent, p, tracePrivacySupplements(normalized, hookTraceObservation(req, agent.Kind), command)) {
+			return
+		}
+		fields = normalized
+	}
+	if s.filterCapture(w, ctx, req, agent, p, content) {
+		return
+	}
+	credentials := req
+	credentials.Kind = engine.IngestKindCaptureQA
+	if s.filterCapture(w, ctx, credentials, agent, p, []any{req.SourceMeta.ExternalMetadata, req.SourceMeta.ContextDate, req.SourceMeta.NodeSet, req.UserID, req.ParentSessionID, req.SubagentRole, req.SessionID, req.MessageID}) {
+		return
+	}
+	req.Content, err = json.Marshal(content)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	req.EngineUserID = req.UserID
+	task, key, purpose, deduplicated, err := s.enqueueCapture(ctx, req, agent, p, fields, automatic, false)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	s.clearHookErrorForProjectAgent(p.ID, agent.ID)
+	status := http.StatusAccepted
+	if deduplicated {
+		status = http.StatusOK
+	} else {
+		s.PublishEvent("session_updated", p.ID, p.DatasetID)
+		s.PublishEvent("queue_updated", p.ID, p.DatasetID)
+	}
+	if purpose == "archive_only" {
+		archiveID, err := store.CaptureArchiveID(ctx, task, agent.ID)
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		writeJSON(w, status, map[string]any{"ok": true, "accepted": true, "archived": true, "archive_id": archiveID,
+			"status": "archived_only", "task_id": task, "capture_key": key, "dataset_id": p.DatasetID, "project_id": p.ID,
+			"delivery_purpose": purpose, "deduplicated": deduplicated})
+		return
+	}
+	writeJSON(w, status, map[string]any{"ok": true, "accepted": true, "archived": true, "task_id": task, "inbox_id": task,
+		"capture_key": key, "dataset_id": p.DatasetID, "project_id": p.ID, "delivery_purpose": purpose, "deduplicated": deduplicated})
+}
+
+func (s *Server) enqueueCapture(ctx context.Context, req captureRequest, agent domain.Agent, p domain.Project,
+	fields map[string]any, automatic, explicit bool) (task, key, purpose string, deduplicated bool, err error) {
+	req.SourceMeta.SessionID = req.SessionID
+	req.UserID = firstNonEmptyString(agent.PrincipalID, agent.ID)
+	req.IdempotencyKey = firstNonEmptyString(req.CaptureKey, req.IdempotencyKey, req.MessageID)
+	if req.SourceMeta.ExternalMetadata == nil {
+		req.SourceMeta.ExternalMetadata = map[string]any{}
+	}
+	req.SourceMeta.ExternalMetadata["agent_id"] = agent.ID
+	newTask := rand.Text()
+	key = tupleDigest(agent.ID, p.DatasetID, req.SessionID, string(req.Kind), firstNonEmptyString(req.IdempotencyKey, newTask))
+	req.IdempotencyKey = key
+	if req.Kind == engine.IngestKindCaptureTrace {
+		retained := retainTrace(fields)
+		var err error
+		req.Content, err = json.Marshal(retained)
+		if err != nil {
+			return "", "", "", false, err
+		}
+	}
+	payload, err := json.Marshal(req.inboxPayload)
+	if err != nil {
+		return "", "", "", false, err
+	}
+	metadata := map[string]any{"automatic": automatic, "engine_user_id": req.EngineUserID, "message_id": req.MessageID,
+		"extract_mode": req.ExtractMode, "explicit_remember": explicit, "archive_parent_id": req.ParentSessionID, "archive_subagent_role": req.SubagentRole}
+	admitted := domain.NowUTCMicro()
+	metadata["capture_created_at"] = admitted
+	eventAt := admitted
+	if stamp, err := time.Parse(time.RFC3339Nano, stringField(fields, "time")); err == nil {
+		eventAt = domain.FormatUTCMicro(stamp)
+	}
+	if title, ok := fields["question"].(string); req.Kind == engine.IngestKindCaptureQA && ok && strings.TrimSpace(title) != "" {
+		metadata["archive_title"] = strings.TrimSpace(title)
+	}
+	meta, err := json.Marshal(metadata)
+	if err != nil {
+		return "", "", "", false, err
+	}
+	purpose = "qa"
+	switch req.Kind {
+	case engine.IngestKindCaptureTrace:
+		purpose = "tool_evidence"
+	case engine.IngestKindDocument:
+		purpose = "document"
+	}
+	auxiliary := ""
+	if req.Kind == engine.IngestKindCaptureQA && traceAdmissionHost(agent.Kind) == hooks.HostCodex &&
+		req.ParentSessionID == "" && req.SubagentRole == "" {
+		auxiliary = codexAuxiliaryRule(stringField(fields, "question"), stringField(fields, "answer"))
+		if auxiliary != "" {
+			known, err := s.store.KnownCaptureSource(ctx, p.DatasetID, req.SessionID)
+			if err != nil {
+				return "", "", "", false, err
+			}
+			if known {
+				auxiliary = ""
+			}
+		}
+	}
+	readyAt := ""
+	if automatic && !explicit && req.Kind == engine.IngestKindCaptureQA && s.cfg.SessionExtractFallback > 0 {
+		readyAt = domain.FormatUTCMicro(time.Now().Add(s.cfg.SessionExtractFallback))
+	}
+	m := domain.UnifiedMessage{ReadyAt: readyAt, AuxiliaryKind: auxiliary, TaskID: newTask, CaptureKey: key, NativeIdempotencyKey: key, DatasetID: p.DatasetID, ProjectID: p.ID,
+		SessionID: req.SessionID, AgentID: agent.ID, UserID: req.UserID, Kind: string(req.Kind), DeliveryPurpose: purpose,
+		ArchiveState: "available", ExtractPhase: "awaiting_capture", PayloadJSON: string(payload), MetaJSON: string(meta),
+		EventAt: eventAt}
+	task, purpose, err = s.store.EnqueueGatewayCaptureWithPurpose(ctx, m, automatic)
+	if err == nil {
+		s.inbox.Notify()
+	}
+	return task, key, purpose, task != newTask, err
+}
+
+func (s *Server) sessionEnd(w http.ResponseWriter, r *http.Request, agent domain.Agent) {
+	var req sessionEndRequest
+	if !decodeJSON(w, r, s.cfg.MaxBodyBytes, &req) {
+		return
+	}
+	req.SessionID = strings.TrimSpace(req.SessionID)
+	if req.SessionID == "" {
+		writeError(w, http.StatusBadRequest, "invalid_session_end", "session_id required")
+		return
+	}
+	ctx := r.Context()
+	s.registryMu.Lock()
+	defer s.registryMu.Unlock()
+	p, err := s.hookProject(ctx, req.hookScope, agent.ID)
+	if errors.Is(err, domain.ErrNotFound) {
+		s.observeUnassociatedWorkspace(ctx, req.hookScope, agent, "hook_session_end")
+		writeError(w, http.StatusForbidden, "project_access_denied", "managed project required")
+		return
+	}
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	if recall.IsProtectedProject(p) {
+		s.recordHookError(agent.ID, "session_end", "project_write_denied", "project_protected", p.ID)
+		writeError(w, http.StatusForbidden, "project_protected", "host capture is disabled for protected projects")
+		return
+	}
+	if p.DatasetID == "" {
+		writeError(w, http.StatusForbidden, "project_access_denied", "managed project required")
+		return
+	}
+	acl, _, err := s.store.GatewayAccess(ctx, p.ID, p.DatasetID, agent.ID)
+	if errors.Is(err, domain.ErrForbidden) || err == nil && acl.Access != domain.AccessMaintain {
+		s.recordHookError(agent.ID, "session_end", "project_write_denied", "dataset_write_denied", p.ID)
+		writeError(w, http.StatusForbidden, "dataset_write_denied", "project maintain access required")
+		return
+	}
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	manual := req.Mode == "manual" || strings.EqualFold(r.Header.Get("X-Memlane-Capture-Mode"), "manual")
+	if !manual && !acl.CanCapture {
+		s.recordHookError(agent.ID, "session_end", "project_disabled", "capture_paused", p.ID)
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "capture_paused", "message": "automatic capture is paused",
+			"capture_scope": acl.CaptureScope, "project_auto_capture": acl.ProjectAutoCapture, "auto_capture_version": acl.AutoCaptureVersion})
+		return
+	}
+	userID := firstNonEmptyString(agent.PrincipalID, agent.ID)
+	resp := map[string]any{"ok": true, "accepted": true, "project_id": p.ID, "dataset_id": p.DatasetID, "session_id": req.SessionID}
+	if len(req.ArchiveIDs) > 0 {
+		if !manual || len(req.ArchiveIDs) > 50 {
+			writeDomainError(w, domain.ErrInvalidArgument)
+			return
+		}
+		scope := domain.CaptureArchiveScope{DatasetID: p.DatasetID, SessionID: req.SessionID, AgentID: agent.ID, UserID: userID}
+		queued, err := s.store.QueueArchivedQA(ctx, p.ID, scope, dedupeTrimmedStrings(req.ArchiveIDs), s.captureLimits())
+		if errors.Is(err, domain.ErrInboxCapacityExceeded) {
+			writeError(w, http.StatusInsufficientStorage, "inbox_capacity_exceeded", "capture inbox capacity limit reached")
+			return
+		}
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		resp["queued"], resp["archive_qa_queued"] = queued > 0, queued
+		s.inbox.Notify()
+		writeJSON(w, http.StatusAccepted, resp)
+		return
+	}
+	s.prompts.clear(agent.ID, req.SessionID)
+	flushStatus := "skipped"
+	if manual || acl.CanAutoProcess {
+		// v30 releases deferred QA in place. Report whether this session end releases
+		// work or the actor's QA is already eligible for the worker.
+		err = s.store.Reader().QueryRowContext(ctx, `SELECT CASE
+			WHEN count(*) FILTER (WHERE extract_ready_at<>'') > 0 THEN 'queued'
+			WHEN count(*) > 0 THEN 'deduplicated' ELSE 'skipped' END
+			FROM messages WHERE project_id=? AND dataset_id=? AND session_id=? AND agent_id=? AND user_id=?
+			AND archive_state='available' AND kind='capture_qa' AND delivery_purpose='qa'
+			AND extract_phase IN ('awaiting_capture','queued') AND extract_result_unknown=0
+			AND coalesce(json_extract(meta_json,'$.session_end_result_unknown'),0)=0`,
+			p.ID, p.DatasetID, req.SessionID, agent.ID, userID).Scan(&flushStatus)
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+	}
+	if err := s.store.EndGatewaySession(ctx, p, agent.ID, userID, req.SessionID, !manual); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	s.inbox.Notify()
+	resp["queued"], resp["flush_status"], resp["archive_qa_queued"] = flushStatus == "queued", flushStatus, 0
+	writeJSON(w, http.StatusAccepted, resp)
 }

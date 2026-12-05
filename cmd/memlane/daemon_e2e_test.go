@@ -162,7 +162,7 @@ func TestLiveGoNativeGatewayE2E(t *testing.T) {
 	}
 }
 
-func TestStartupCatalogProjection(t *testing.T) {
+func TestUnifiedStartupReadsSharedStore(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	db, err := domain.OpenStore(filepath.Join(dir, "memlane.sqlite3"))
@@ -170,37 +170,50 @@ func TestStartupCatalogProjection(t *testing.T) {
 	defer func() { require(t, db.Close()) }()
 	const dataset = "11111111-1111-4111-8111-111111111111"
 	require(t, db.UpsertProject(ctx, domain.Project{ID: "project", Name: "Project", DatasetID: dataset}))
-	const management = "projector-startup-test-management-token"
-	stack, err := MountGatewayStack(StackConfig{Store: db, ManagementToken: management,
-		Native: &native.Config{StorePath: dir, DBPath: filepath.Join(dir, "memory.sqlite3")}})
+	const management = "shared-store-startup-test-management-token"
+	stack, err := MountGatewayStack(StackConfig{Store: db, ManagementToken: management, AgentTokens: map[string]string{"agent": "test-agent-secret"},
+		Native: &native.Config{StorePath: dir}})
 	require(t, err)
 	defer func() { require(t, stack.EngineCloser.Close()) }()
 	defer func() { require(t, stack.Profiles.Close(ctx)) }()
 	defer func() { require(t, stack.Gateway.Shutdown(ctx)) }()
 
 	// A managed dataset can be registered before native ingestion provisions it.
-	require(t, prepareGatewayStartup(ctx, stack.Gateway))
+	require(t, stack.Gateway.ApplyActiveGeneration(ctx))
 	adapter := stack.EngineCloser.(*native.Engine)
 	scope := engine.Scope{DatasetID: dataset}
 	_, err = adapter.Ingest(ctx, engine.IngestRequest{
 		Scope: scope, Kind: engine.IngestKindDocument, Content: "Imported knowledge",
-		SourceMeta: engine.SourceMeta{ExternalMetadata: map[string]any{
+		SourceMeta: engine.SourceMeta{ContextDate: "2025-01-01", ExternalMetadata: map[string]any{
 			"lesson_type": "state", "state_key": "initial", "first_source_date": "2025-01-01",
 		}},
 	})
 	require(t, err)
-	_, err = adapter.Ingest(ctx, engine.IngestRequest{
-		Scope: scope, Kind: engine.IngestKindCaptureQA, SourceMeta: engine.SourceMeta{SessionID: "imported-session"},
-		Content: map[string]string{"question": "What is imported?", "answer": "A session."},
-	})
+	require(t, db.ConnectAgent(ctx, domain.Agent{ID: "agent", Kind: "codex", Name: "Test Agent"}))
+	require(t, db.SetACLOverride(ctx, domain.ACLOverride{TargetKind: "project", TargetID: "project", AgentID: "agent", Access: new(domain.AccessMaintain)}))
+	request := httptest.NewRequestWithContext(ctx, http.MethodPost, "/ingest", strings.NewReader(`{"project_id":"project","session_id":"imported-session","mode":"manual","kind":"capture_qa","content":{"question":"What is imported?","answer":"A session."}}`))
+	request.Header.Set("Authorization", "Bearer test-agent-secret")
+	request.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	stack.Gateway.Handler().ServeHTTP(response, request)
+	if response.Code != http.StatusAccepted {
+		t.Fatalf("capture=%d %s", response.Code, response.Body)
+	}
+	worked, err := stack.Gateway.Inbox().ProcessOnce(ctx)
 	require(t, err)
-	require(t, prepareGatewayStartup(ctx, stack.Gateway))
+	if !worked {
+		t.Fatal("queued capture was not processed")
+	}
+
 	docs, err := db.ListCatalogDocs(ctx, dataset, "knowledge", 10)
 	require(t, err)
 	sessions, err := db.ListCatalogSessions(ctx, dataset, 10)
 	require(t, err)
 	if len(docs) != 1 || len(sessions) != 1 || sessions[0].SessionID != "imported-session" {
-		t.Fatalf("initial projection has %d knowledge documents and %d sessions", len(docs), len(sessions))
+		t.Fatalf("shared store has %d knowledge documents and %d sessions", len(docs), len(sessions))
+	}
+	if _, err := os.Stat(filepath.Join(dir, "memory.sqlite3")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("legacy database exists or could not be checked: %v", err)
 	}
 	require(t, db.UpsertProject(ctx, domain.Project{ID: "profiles", Name: "Profiles", DatasetID: uuid.NewString(), DatasetName: "ml-user-profiles"}))
 	get := func(path string, out any) {

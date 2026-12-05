@@ -10,49 +10,19 @@ import (
 	"time"
 )
 
-func (s *UnifiedStore) ListAgents(ctx context.Context, includeArchived bool) ([]Agent, error) {
-	rows, err := s.Reader().QueryContext(ctx, `SELECT id,kind,name,principal_id,default_access,key_file,control_token_file,archived,retired_at
-		FROM agents WHERE ? OR (archived=0 AND retired_at='') ORDER BY id`, includeArchived)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var agents []Agent
-	for rows.Next() {
-		var a Agent
-		if err := rows.Scan(&a.ID, &a.Kind, &a.Name, &a.PrincipalID, &a.DefaultAccess, &a.KeyFile, &a.ControlTokenFile, &a.Archived, &a.RetiredAt); err != nil {
-			return nil, err
-		}
-		agents = append(agents, a)
-	}
-	return agents, rows.Err()
-}
-
 func (s *UnifiedStore) GatewayAccess(ctx context.Context, project, dataset, agent string) (EffectiveACL, int, error) {
 	return unifiedGatewayAccess(ctx, s.Reader(), project, dataset, agent)
 }
 
 func unifiedGatewayAccess(ctx context.Context, db sqlReader, project, dataset, agent string) (acl EffectiveACL, revision int, err error) {
-	err = db.QueryRowContext(ctx, `SELECT
-		coalesce(o.access,CASE WHEN a.default_access<>'none' THEN json_extract(d.payload_json,'$.access') END,'none'),
-		p.auto_capture AND coalesce(o.capture,json_extract(d.payload_json,'$.capture'),0),
-		coalesce(o.auto_process,json_extract(d.payload_json,'$.auto_process'),0),
-		p.auto_capture_version, coalesce(json_extract(d.payload_json,'$.registry_revision'),0)
-		FROM projects p JOIN agents a ON a.id=? AND a.archived=0 AND a.retired_at=''
-		LEFT JOIN acl_overrides o ON o.target_kind='project' AND o.target_id=p.id AND o.agent_id=a.id
-		LEFT JOIN (SELECT payload_json FROM ops_records WHERE `+unifiedDefaults+`) d ON true
-		WHERE p.dataset_id=? AND p.id=? AND p.kind='project' AND p.is_protected=0 AND p.status='active'`,
-		agent, dataset, project).Scan(&acl.Access, &acl.CanCapture, &acl.CanAutoProcess, &acl.AutoCaptureVersion, &revision)
-	if errors.Is(err, sql.ErrNoRows) {
-		err = ErrForbidden
-	}
-	return
+	return evaluateUnifiedACL(ctx, db, "project", project, dataset, agent, true)
 }
 
 type UnifiedGatewayWork struct {
 	UnifiedMessage
 	UnifiedMessageVersion
 	DocumentID, ContentHash, EngineUserID string
+	ExtractMode                           string
 	Automatic                             bool
 }
 
@@ -64,28 +34,39 @@ const unifiedGatewayExtractable = `((extract_phase IN ('queued','retry_backoff')
 // NextGatewayWork returns either one delivery or the queued entries of one session
 // owned by the same capture actor. The worker serializes this selection.
 func (s *UnifiedStore) NextGatewayWork(ctx context.Context) ([]UnifiedGatewayWork, error) {
+	return s.nextGatewayWork(ctx, 0)
+}
+
+func (s *UnifiedStore) GatewayExtractionForDelivery(ctx context.Context, rowID int64) ([]UnifiedGatewayWork, error) {
+	return s.nextGatewayWork(ctx, rowID)
+}
+
+func (s *UnifiedStore) nextGatewayWork(ctx context.Context, deliveredRow int64) ([]UnifiedGatewayWork, error) {
 	rows, err := s.Reader().QueryContext(ctx, `WITH eligible AS NOT MATERIALIZED (
 		SELECT m.*, (`+unifiedGatewayExtractable+`) AS ready_to_extract FROM messages m WHERE `+unifiedWorkKnown+`
 		AND (m.capture_phase='pending' OR m.extract_ready_at='' OR m.extract_ready_at<=?)
-		AND NOT EXISTS (SELECT 1 FROM messages u WHERE u.dataset_id=m.dataset_id AND u.session_id=m.session_id AND u.archive_state<>'deleted'
+		AND NOT EXISTS (SELECT 1 FROM messages u WHERE u.dataset_id=m.dataset_id AND u.session_id=m.session_id AND u.agent_id=m.agent_id AND u.user_id=m.user_id AND u.archive_state<>'deleted'
 			AND (u.extract_result_unknown=1 OR coalesce(json_extract(u.meta_json,'$.session_end_result_unknown'),0)=1))
 	), first AS (
 		SELECT * FROM eligible WHERE archive_state='available' AND task_id IS NOT NULL
-		AND (capture_phase='pending' OR (capture_phase='saved' AND ready_to_extract))
+		AND ((?2=0 AND capture_phase='pending' AND entry_id='') OR (capture_phase='saved' AND ready_to_extract AND (?2=0 OR row_id=?2)))
 		ORDER BY (capture_phase='pending') DESC,row_id LIMIT 1)
 		SELECT m.row_id,m.updated_at,m.task_id,m.dataset_id,m.project_id,m.session_id,m.agent_id,m.user_id,
 		m.kind,m.native_idem_key,m.capture_phase,m.delivery_purpose,m.payload_json,m.entry_id,
 		coalesce(json_extract(m.meta_json,'$.document_id'),''),coalesce(json_extract(m.meta_json,'$.content_hash'),''),
-		coalesce(json_extract(m.meta_json,'$.automatic'),1),coalesce(json_extract(m.meta_json,'$.engine_user_id'),'')
+		coalesce(json_extract(m.meta_json,'$.automatic'),1),coalesce(json_extract(m.meta_json,'$.engine_user_id'),''),
+ coalesce(json_extract(m.meta_json,'$.extract_mode'),json_extract(m.payload_json,'$.extract_mode'),'')
 		FROM eligible m JOIN first f ON m.row_id=f.row_id OR
 		(f.capture_phase='saved' AND f.kind IN ('capture_qa','capture_trace') AND m.dataset_id=f.dataset_id
 		AND coalesce(json_extract(m.meta_json,'$.engine_user_id'),'')=coalesce(json_extract(f.meta_json,'$.engine_user_id'),'')
 		AND m.session_id=f.session_id AND m.agent_id=f.agent_id AND m.user_id=f.user_id
-		AND (m.delivery_purpose='in_session_pending')=(f.delivery_purpose='in_session_pending')
+		AND coalesce(json_extract(m.meta_json,'$.explicit_remember'),0)=coalesce(json_extract(f.meta_json,'$.explicit_remember'),0)
+ AND coalesce(json_extract(m.meta_json,'$.extract_mode'),json_extract(m.payload_json,'$.extract_mode'),'')=coalesce(json_extract(f.meta_json,'$.extract_mode'),json_extract(f.payload_json,'$.extract_mode'),'')
+ AND (m.delivery_purpose='in_session_pending')=(f.delivery_purpose='in_session_pending')
 		AND coalesce(json_extract(m.meta_json,'$.automatic'),1)=coalesce(json_extract(f.meta_json,'$.automatic'),1)
 		AND m.kind IN ('capture_qa','capture_trace') AND m.archive_state='available' AND m.task_id IS NOT NULL
 		AND m.capture_phase='saved' AND m.ready_to_extract)
-		ORDER BY m.event_at,m.row_id`, NowUTCMicro())
+		ORDER BY m.event_at,m.row_id`, NowUTCMicro(), deliveredRow)
 	if err != nil {
 		return nil, err
 	}
@@ -94,7 +75,7 @@ func (s *UnifiedStore) NextGatewayWork(ctx context.Context) ([]UnifiedGatewayWor
 	for rows.Next() {
 		var w UnifiedGatewayWork
 		if err := rows.Scan(&w.RowID, &w.UpdatedAt, &w.TaskID, &w.DatasetID, &w.ProjectID, &w.SessionID, &w.AgentID, &w.UserID,
-			&w.Kind, &w.NativeIdempotencyKey, &w.CapturePhase, &w.DeliveryPurpose, &w.PayloadJSON, &w.EntryID, &w.DocumentID, &w.ContentHash, &w.Automatic, &w.EngineUserID); err != nil {
+			&w.Kind, &w.NativeIdempotencyKey, &w.CapturePhase, &w.DeliveryPurpose, &w.PayloadJSON, &w.EntryID, &w.DocumentID, &w.ContentHash, &w.Automatic, &w.EngineUserID, &w.ExtractMode); err != nil {
 			return nil, err
 		}
 		out = append(out, w)
@@ -102,12 +83,26 @@ func (s *UnifiedStore) NextGatewayWork(ctx context.Context) ([]UnifiedGatewayWor
 	return out, rows.Err()
 }
 
-func (s *UnifiedStore) FinishGatewayDelivery(ctx context.Context, w UnifiedGatewayWork, doc, hash string) error {
+func (s *UnifiedStore) FinishGatewayDelivery(ctx context.Context, w UnifiedGatewayWork, entry, doc, hash string) error {
+	if w.Kind == "document" && doc == "" || w.Kind != "document" && entry == "" {
+		return ErrInvalidArgument
+	}
 	return s.WriteTx(ctx, func(tx *sql.Tx) error {
-		phase := "queued"
-		return affectedOne(tx.ExecContext(ctx, `UPDATE messages SET capture_phase='saved',extract_phase=?,
-			meta_json=json_patch(meta_json,json_object('document_id',?,'content_hash',?)),updated_at=?
-			WHERE row_id=? AND capture_phase IN ('pending','saved') AND extract_phase='awaiting_capture'`, phase, doc, hash, NowUTCMicro(), w.RowID))
+		var phase, savedEntry string
+		if err := tx.QueryRowContext(ctx, `SELECT capture_phase,entry_id FROM messages WHERE row_id=?`, w.RowID).Scan(&phase, &savedEntry); err != nil {
+			return rowError(err)
+		}
+		// Engines sharing this store can commit the receipt atomically with ingest.
+		if phase == "saved" && savedEntry != "" && savedEntry == entry {
+			return nil
+		}
+		stamp := NowUTCMicro()
+		return affectedOne(tx.ExecContext(ctx, `UPDATE messages SET capture_phase='saved',entry_id=?,
+      extract_phase=CASE WHEN delivery_purpose='in_session_pending' THEN 'in_session_waiting'
+ WHEN kind='capture_trace' AND coalesce(json_extract(meta_json,'$.extract_mode'),json_extract(payload_json,'$.extract_mode'),'')<>'tool_graph' THEN 'reviewed_empty' ELSE 'queued' END,
+      meta_json=json_patch(meta_json,json_object('document_id',?,'content_hash',?,'capture_phase_at',?)),updated_at=?
+      WHERE row_id=? AND capture_phase='pending' AND extract_phase='awaiting_capture' AND archive_state='available'
+      AND `+unifiedInboxActiveProject, entry, doc, hash, stamp, stamp, w.RowID))
 	})
 }
 
@@ -143,6 +138,8 @@ func (s *UnifiedStore) AdvanceGatewayExtraction(ctx context.Context, attempt, ph
 	switch phase {
 	case "dispatched":
 		previous, stampKey = "claimed", "$.extract_dispatched_at"
+	case "engine_waiting":
+		previous, stampKey = "dispatched", "$.extract_engine_waiting_at"
 	case "engine_started":
 		previous, stampKey = "dispatched", "$.extract_engine_started_at"
 	default:
@@ -151,11 +148,11 @@ func (s *UnifiedStore) AdvanceGatewayExtraction(ctx context.Context, attempt, ph
 	return s.WriteTx(ctx, func(tx *sql.Tx) error {
 		// updated_at is the lease version used by the engine commit hook.
 		return execSQL(ctx, tx, `UPDATE messages SET extract_phase=?,meta_json=json_set(meta_json,?,?)
-			WHERE extract_attempt_id=? AND extract_phase=? AND extract_result_unknown=0`, phase, stampKey, NowUTCMicro(), attempt, previous)
+			WHERE extract_attempt_id=? AND (extract_phase=? OR (?='engine_started' AND extract_phase='engine_waiting')) AND extract_result_unknown=0`, phase, stampKey, NowUTCMicro(), attempt, previous, phase)
 	})
 }
 
-func (s *UnifiedStore) SettleGatewayExtraction(ctx context.Context, work []UnifiedGatewayWork, attempt, phase, code string) error {
+func (s *UnifiedStore) SettleGatewayExtraction(ctx context.Context, work []UnifiedGatewayWork, attempt, phase, code, detail string) error {
 	return s.WriteTx(ctx, func(tx *sql.Tx) error {
 		now := time.Now().UTC()
 		stamp := FormatUTCMicro(now)
@@ -186,21 +183,16 @@ func (s *UnifiedStore) SettleGatewayExtraction(ctx context.Context, work []Unifi
 			}
 			if err := execSQL(ctx, tx, `UPDATE messages SET extract_phase=CASE WHEN ?='unknown' THEN extract_phase ELSE ? END,
 				extract_result_unknown=(?='unknown'), extract_ready_at=?, updated_at=?,
-				meta_json=json_patch(meta_json,json_object('extract_error_code',?,'extract_error_at',CASE WHEN ?<>'' THEN ? ELSE NULL END,
+				meta_json=json_patch(meta_json,json_object('extract_error_code',?,'extract_error',nullif(?,''),'extract_error_at',CASE WHEN ?<>'' THEN ? ELSE NULL END,
 					'extract_attempts', CASE WHEN ? THEN ? ELSE json_extract(meta_json,'$.extract_attempts') END))
 				WHERE row_id=? AND ((extract_phase IN ('claimed','dispatched','engine_waiting','engine_started') AND extract_attempt_id=?)
 					OR (?='' AND extract_phase IN ('queued','retry_backoff','in_session_waiting','in_session_failed') AND updated_at=?))`,
-				next, next, next, ready, stamp, code, code, stamp, phase == "retry_backoff", tries, w.RowID, attempt, attempt, w.UpdatedAt); err != nil {
+				next, next, next, ready, stamp, code, detail, code, stamp, phase == "retry_backoff", tries, w.RowID, attempt, attempt, w.UpdatedAt); err != nil {
 				return err
 			}
 		}
 		return nil
 	})
-}
-
-func (s *UnifiedStore) EnqueueGatewayCapture(ctx context.Context, m UnifiedMessage, automatic bool) (string, error) {
-	task, _, err := s.EnqueueGatewayCaptureWithPurpose(ctx, m, automatic)
-	return task, err
 }
 
 func (s *UnifiedStore) EnqueueGatewayCaptureWithPurpose(ctx context.Context, m UnifiedMessage, automatic bool) (string, string, error) {
@@ -214,10 +206,11 @@ func (s *UnifiedStore) EnqueueGatewayCaptureWithPurpose(ctx context.Context, m U
 			return ErrForbidden
 		}
 		var same bool
-		err = tx.QueryRowContext(ctx, `SELECT task_id, delivery_purpose, dataset_id=? AND kind=? AND json_extract(payload_json,'$.content')=json_extract(?,'$.content')
-			FROM messages WHERE capture_key=?`, m.DatasetID, m.Kind, m.PayloadJSON, m.CaptureKey).Scan(&task, &m.DeliveryPurpose, &same)
+		var archiveState string
+		err = tx.QueryRowContext(ctx, `SELECT task_id, delivery_purpose, archive_state, dataset_id=? AND kind=? AND json_extract(payload_json,'$.content')=json_extract(?,'$.content')
+			FROM messages WHERE capture_key=?`, m.DatasetID, m.Kind, m.PayloadJSON, m.CaptureKey).Scan(&task, &m.DeliveryPurpose, &archiveState, &same)
 		if err == nil {
-			if !same {
+			if !same || archiveState == "deleted" {
 				return ErrConflict
 			}
 			return nil
@@ -239,42 +232,25 @@ func (s *UnifiedStore) EnqueueGatewayCaptureWithPurpose(ctx context.Context, m U
 			}
 		}
 		m.CapturePhase = "pending"
+		if m.DeliveryPurpose == "archive_only" {
+			m.CapturePhase = "saved"
+		}
 		return insertUnifiedMessage(ctx, tx, m, new(int64))
 	})
 	return task, m.DeliveryPurpose, err
 }
 
-type UnifiedGatewaySession struct {
-	UnifiedSessionPageRow
-	ProjectID               string
-	MessageCount, ToolCount int
+func (s *Store) CaptureArchiveID(ctx context.Context, task, agent string) (id string, err error) {
+	err = s.Reader().QueryRowContext(ctx, `SELECT cast(row_id AS TEXT) FROM messages
+		WHERE task_id=? AND agent_id=? AND archive_state='available'`, task, agent).Scan(&id)
+	return id, rowError(err)
 }
 
-func (s *UnifiedStore) ListGatewaySessions(ctx context.Context, project string) ([]UnifiedGatewaySession, error) {
-	rows, err := s.Reader().QueryContext(ctx, `SELECT s.project_id,s.dataset_id,s.session_id,s.user_id,s.agent_id,
-		coalesce(nullif(s.title,''),s.session_id),s.qa_count,s.trace_count,s.child_count
-		FROM sessions s JOIN projects p ON p.dataset_id=s.dataset_id
-		WHERE p.status='active' AND (?='' OR p.id=?) AND s.status<>'deleted' AND s.is_top_level=1
-		AND s.auxiliary_kind<>'codex_title' ORDER BY s.sort_ts_desc_key,s.dataset_id,s.user_id,s.agent_id,s.session_id LIMIT 100`, project, project)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []UnifiedGatewaySession
-	for rows.Next() {
-		var s UnifiedGatewaySession
-		if err := rows.Scan(&s.ProjectID, &s.DatasetID, &s.ID, &s.UserID, &s.AgentID, &s.Title, &s.MessageCount, &s.ToolCount, &s.ChildCount); err != nil {
-			return nil, err
-		}
-		out = append(out, s)
-	}
-	return out, rows.Err()
-}
-
-func (s *UnifiedStore) FailGatewayDelivery(ctx context.Context, w UnifiedGatewayWork) error {
+func (s *UnifiedStore) FailGatewayDelivery(ctx context.Context, w UnifiedGatewayWork, code string) error {
 	return s.WriteTx(ctx, func(tx *sql.Tx) error {
-		return affectedOne(tx.ExecContext(ctx, `UPDATE messages SET capture_phase='failed',extract_phase='failed_permanent',updated_at=?
-			WHERE row_id=? AND capture_phase='pending'`, NowUTCMicro(), w.RowID))
+		return affectedOne(tx.ExecContext(ctx, `UPDATE messages SET capture_phase='failed',extract_phase='failed_permanent',updated_at=? ,
+ meta_json=json_set(meta_json,'$.extract_error_code',?,'$.extract_error_at',?)
+ WHERE row_id=? AND capture_phase='pending'`, NowUTCMicro(), code, NowUTCMicro(), w.RowID))
 	})
 }
 
@@ -365,27 +341,16 @@ func (s *UnifiedStore) OllamaSchemaEvidence(ctx context.Context, digest string) 
 	return evidence, err
 }
 
-type UnifiedGatewayInboxCounts struct {
-	Pending, Processing, Succeeded, Failed int
-}
-
-func (s *UnifiedStore) GatewayInboxCounts(ctx context.Context, project string) (out UnifiedGatewayInboxCounts, err error) {
-	err = s.Reader().QueryRowContext(ctx, `SELECT
-		count(*) FILTER (WHERE capture_phase='pending'),
-		count(*) FILTER (WHERE capture_phase='claimed'),
-		count(*) FILTER (WHERE capture_phase='saved'),
-		count(*) FILTER (WHERE capture_phase='failed')
-		FROM messages WHERE task_id IS NOT NULL AND (?='' OR project_id=?)`, project, project).
-		Scan(&out.Pending, &out.Processing, &out.Succeeded, &out.Failed)
-	return
-}
-
 func (s *UnifiedStore) GetRegistryDefaults(ctx context.Context) (p RegistryDefaults, err error) {
-	err = s.Reader().QueryRowContext(ctx, `SELECT coalesce(json_extract(payload_json,'$.access'),'none'),
-		coalesce(json_extract(payload_json,'$.capture'),0),coalesce(json_extract(payload_json,'$.auto_process'),0),
-		coalesce(json_extract(payload_json,'$.registry_revision'),0),coalesce(json_extract(payload_json,'$.tool_graph'),'{}')
+	err = s.Reader().QueryRowContext(ctx, `SELECT coalesce(json_extract(payload_json,'$.access'),'maintain'),
+		coalesce(json_extract(payload_json,'$.capture'),1),coalesce(json_extract(payload_json,'$.auto_process'),1),
+		coalesce(json_extract(payload_json,'$.registry_revision'),0),coalesce(json_extract(payload_json,'$.tool_graph'),'{}'),
+		coalesce(json_extract(payload_json,'$.service_namespace'),''),coalesce(json_extract(payload_json,'$.runtime_catalog_imported'),0),
+		coalesce(json_extract(payload_json,'$.reserved_datasets'),'[]'),
+		coalesce(json_extract(payload_json,'$.host_targets'),'{}'),coalesce(json_extract(payload_json,'$.extra'),'{}')
 		FROM (SELECT coalesce((SELECT payload_json FROM ops_records WHERE `+unifiedDefaults+`),'{}') payload_json)`).
-		Scan(&p.Access, &p.Capture, &p.AutoProcess, &p.Revision, &p.ToolGraphJSON)
+		Scan(&p.Access, &p.Capture, &p.AutoProcess, &p.Revision, &p.ToolGraphJSON, &p.ServiceNamespace,
+			&p.RuntimeCatalogImported, &p.ReservedDatasetsJSON, &p.HostTargetsJSON, &p.ExtraJSON)
 	return
 }
 
@@ -408,26 +373,8 @@ func (s *UnifiedStore) RecordCaptureFilterEvent(ctx context.Context, event Captu
 }
 
 func (s *UnifiedStore) ListProjects(ctx context.Context) ([]Project, error) {
-	return readGatewayRows(ctx, s.Reader(), `SELECT id,dataset_id,name,dataset_name,status,auto_capture,auto_capture_version,
-		tool_graph_json,aliases_json,code_dataset_id FROM projects WHERE kind='project' AND status='active' ORDER BY name,id`,
-		func(row scanner) (p Project, err error) {
-			var aliases string
-			err = row.Scan(&p.ID, &p.DatasetID, &p.Name, &p.DatasetName, &p.Status, &p.AutoCapture, &p.AutoCaptureVersion,
-				&p.ToolGraphJSON, &aliases, &p.CodeDatasetID)
-			if err == nil {
-				err = json.Unmarshal([]byte(aliases), &p.Aliases)
-			}
-			return
-		})
-}
-
-func (s *UnifiedStore) GatewayProjectCounts(ctx context.Context, dataset string) (knowledge, raw, sessions int, err error) {
-	err = s.Reader().QueryRowContext(ctx, `SELECT
-		(SELECT count(*) FROM memories WHERE dataset_id=?1 AND kind IN ('memory','direct') AND lifecycle_state IN ('active','stale')),
-		(SELECT count(*) FROM memories WHERE dataset_id=?1 AND kind='file' AND lifecycle_state='active'),
-		(SELECT count(*) FROM sessions WHERE dataset_id=?1 AND is_top_level=1 AND status<>'deleted' AND auxiliary_kind<>'codex_title')`,
-		dataset).Scan(&knowledge, &raw, &sessions)
-	return
+	return queryList(ctx, s.Reader(), scanUnifiedProject, `SELECT `+unifiedProjectColumns+
+		` FROM projects WHERE kind='project' AND status='active' ORDER BY id`)
 }
 
 func (s *UnifiedStore) ListUserProfiles(ctx context.Context) ([]UserProfile, error) {
@@ -523,8 +470,13 @@ func (s *UnifiedStore) EndGatewaySession(ctx context.Context, p Project, agent, 
 	AND extract_result_unknown=0`, stamp, stamp, p.DatasetID, session, agent, principal); err != nil {
 			return err
 		}
-		// The capture worker already queues extraction per message. Record
-		// session end without scheduling a second model call on the same source.
+		if err := execSQL(ctx, tx, `UPDATE messages SET extract_ready_at='',updated_at=?
+   WHERE dataset_id=? AND session_id=? AND agent_id=? AND user_id=? AND archive_state='available'
+   AND kind='capture_qa' AND delivery_purpose='qa' AND extract_phase IN ('awaiting_capture','queued')
+   AND extract_ready_at<>'' AND `+unifiedWorkKnown, stamp, p.DatasetID, session, agent, principal); err != nil {
+			return err
+		}
+		// Record session end once without scheduling a second extraction.
 		return execSQL(ctx, tx, `UPDATE messages SET session_end_phase='not_required',meta_json=json_set(meta_json,'$.session_ended_at',?),
 	updated_at=? WHERE row_id=(SELECT row_id FROM messages
 	WHERE dataset_id=? AND session_id=? AND agent_id=? AND user_id=? AND archive_state='available'
@@ -535,7 +487,11 @@ func (s *UnifiedStore) EndGatewaySession(ctx context.Context, p Project, agent, 
 }
 
 func (s *UnifiedStore) ListCaptureFilterEvents(ctx context.Context, project string, limit int) ([]CaptureFilterEvent, error) {
-	return readGatewayRows(ctx, s.Reader(), `SELECT id,created_at,payload_json FROM ops_records WHERE kind='filter_event'
+	return ReadCaptureFilterEvents(ctx, s.Reader(), project, limit)
+}
+
+func ReadCaptureFilterEvents(ctx context.Context, db sqlReader, project string, limit int) ([]CaptureFilterEvent, error) {
+	return readGatewayRows(ctx, db, `SELECT id,created_at,payload_json FROM ops_records WHERE kind='filter_event'
 		AND (?1='' OR json_extract(payload_json,'$.project_id')=?1) ORDER BY created_at DESC,id LIMIT ?2`, func(row scanner) (event CaptureFilterEvent, err error) {
 		var id, stamp, payload string
 		if err = row.Scan(&id, &stamp, &payload); err != nil {
@@ -548,7 +504,11 @@ func (s *UnifiedStore) ListCaptureFilterEvents(ctx context.Context, project stri
 }
 
 func (s *UnifiedStore) CountCaptureFilterEvents(ctx context.Context, project string) (count int, err error) {
-	err = s.Reader().QueryRowContext(ctx, `SELECT count(*) FROM ops_records WHERE kind='filter_event'
+	return ReadCaptureFilterCount(ctx, s.Reader(), project)
+}
+
+func ReadCaptureFilterCount(ctx context.Context, db sqlReader, project string) (count int, err error) {
+	err = db.QueryRowContext(ctx, `SELECT count(*) FROM ops_records WHERE kind='filter_event'
 		AND (?1='' OR json_extract(payload_json,'$.project_id')=?1)`, project).Scan(&count)
 	return
 }
@@ -572,21 +532,19 @@ func (s *UnifiedStore) GatewayTask(ctx context.Context, agent, task string) (out
 	return out, err
 }
 
-func (s *UnifiedStore) GatewaySession(ctx context.Context, dataset, session, agent, user string) (out UnifiedGatewaySession, err error) {
-	where := ` FROM sessions WHERE dataset_id=?1 AND session_id=?2 AND (?3='' OR agent_id=?3) AND (?4='' OR user_id=?4) AND status<>'deleted'`
-	rows, err := readGatewayRows(ctx, s.Reader(), `SELECT project_id,dataset_id,session_id,agent_id,user_id,title,qa_count,trace_count,child_count`+
-		where+` LIMIT 2`, func(row scanner) (session UnifiedGatewaySession, err error) {
-		err = row.Scan(&session.ProjectID, &session.DatasetID, &session.ID, &session.AgentID, &session.UserID, &session.Title, &session.MessageCount, &session.ToolCount, &session.ChildCount)
+func (s *Store) ListUserProfileAttempts(ctx context.Context, instance string) ([]UserProfileAttempt, error) {
+	return queryList(ctx, s.Reader(), func(row scanner) (p UserProfileAttempt, err error) {
+		err = row.Scan(&p.OperationID, &p.InstanceID, &p.Kind, &p.Method, &p.Status, &p.DatasetID, &p.Document.DatasetID, &p.Document.DataID,
+			&p.Previous.DatasetID, &p.Previous.DataID, &p.ContentHash, &p.ErrorCode, &p.ExitCode, &p.FailureReason,
+			&p.StartedAt, &p.UpdatedAt, &p.ProgressJSON, &p.ExtraJSON)
 		return
-	}, dataset, session, agent, user)
-	if err != nil {
-		return out, err
-	}
-	if len(rows) == 0 {
-		return out, ErrNotFound
-	}
-	if len(rows) > 1 {
-		return out, ErrConflict
-	}
-	return rows[0], nil
+	}, `SELECT ref_id,subject_id,coalesce(json_extract(payload_json,'$.profile_kind'),''),coalesce(json_extract(payload_json,'$.method'),''),
+		coalesce(json_extract(payload_json,'$.legacy_status'),status),scope_id,
+		coalesce(json_extract(payload_json,'$.document_dataset_id'),''),coalesce(json_extract(payload_json,'$.document_data_id'),''),
+		coalesce(json_extract(payload_json,'$.previous_dataset_id'),''),coalesce(json_extract(payload_json,'$.previous_data_id'),''),
+		coalesce(json_extract(payload_json,'$.content_hash'),''),coalesce(json_extract(payload_json,'$.error_code'),error_code),
+		json_extract(payload_json,'$.exit_code'),coalesce(json_extract(payload_json,'$.failure_reason'),''),
+		coalesce(json_extract(payload_json,'$.started_epoch'),0),coalesce(json_extract(payload_json,'$.updated_epoch'),0),
+		coalesce(json_extract(payload_json,'$.progress'),'{}'),coalesce(json_extract(payload_json,'$.extra'),'{}')
+		FROM ops_records WHERE kind='profile_attempt' AND (?1='' OR subject_id=?1) ORDER BY ref_id`, instance)
 }

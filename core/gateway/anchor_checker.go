@@ -117,7 +117,7 @@ func readAnchorTree(ctx context.Context, root string) (map[string]string, error)
 
 // CheckProjectAnchors compares committed blobs for a project at most once per window.
 func (s *Server) CheckProjectAnchors(ctx context.Context, projectID string) error {
-	store := s.cfg.Unified
+	store := s.store
 	if store == nil {
 		return domain.ErrInvalidArgument
 	}
@@ -228,7 +228,7 @@ func (s *Server) runAnchorChecks(ctx context.Context) {
 	ticker := time.NewTicker(anchorInterval)
 	defer ticker.Stop()
 	for {
-		projects, err := s.cfg.Unified.ListProjects(ctx)
+		projects, err := s.store.ListProjects(ctx)
 		if err == nil {
 			for _, project := range projects {
 				checkCtx, cancel := context.WithTimeout(ctx, 15*time.Second)

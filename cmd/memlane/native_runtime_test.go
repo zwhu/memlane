@@ -30,7 +30,7 @@ import (
 	"github.com/zwhu/memlane/core/engine/native"
 	"github.com/zwhu/memlane/core/gateway"
 	"github.com/zwhu/memlane/core/gateway/completion"
-	"github.com/zwhu/memlane/core/gateway/mcp"
+
 	"github.com/zwhu/memlane/kit/agents"
 	"github.com/zwhu/memlane/kit/agents/bridge"
 )
@@ -103,7 +103,7 @@ func TestResolveNativeRuntime(t *testing.T) {
 	require(t, err)
 	canonicalRoot := filepath.Join(canonicalBase, "native-store")
 	want := resolvedRuntime{Engine: "native", CanonicalStoreRoot: canonicalRoot, OwnerLockDir: canonicalRoot,
-		GatewayURL: url, NativeDBPath: filepath.Join(canonicalRoot, "memory.sqlite3"),
+		GatewayURL:       url,
 		GovernanceDBPath: filepath.Join(canonicalRoot, "memlane.sqlite3")}
 	if got != want {
 		t.Fatalf("resolved = %+v, want %+v", got, want)
@@ -201,12 +201,12 @@ func TestNativeAppRuntimeConfig(t *testing.T) {
 func TestNativeGatewayStack(t *testing.T) {
 	t.Setenv("MEMLANE_RUNTIME_RESOURCES", "")
 	root := t.TempDir()
-	dbPath := filepath.Join(root, "memory.sqlite3")
-	store, err := domain.OpenStore(filepath.Join(root, "memlane.sqlite3"))
+	dbPath := filepath.Join(root, "memlane.sqlite3")
+	store, err := domain.OpenStore(dbPath)
 	require(t, err)
 	t.Cleanup(func() { require(t, store.Close()) })
 	stack, err := MountGatewayStack(StackConfig{Store: store, ManagementToken: nativeTestManagement,
-		Native: &native.Config{DBPath: dbPath, StorePath: root}})
+		Native: &native.Config{StorePath: root}})
 	require(t, err)
 	eng, ok := stack.EngineCloser.(*native.Engine)
 	if !ok {
@@ -214,9 +214,7 @@ func TestNativeGatewayStack(t *testing.T) {
 	}
 	t.Cleanup(func() { require(t, eng.Close()) })
 	ctx := t.Context()
-	stack.Gateway.SetManagedEngineGate(false)
-	var settled atomic.Bool
-	runNativeStartup(ctx, stack.Gateway, &settled, time.Second)
+	require(t, stack.Gateway.ApplyActiveGeneration(ctx))
 	t.Cleanup(func() {
 		stop, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -229,7 +227,7 @@ func TestNativeGatewayStack(t *testing.T) {
 	if codeSearch, ok := caps["code_search"].(bool); ok && codeSearch {
 		t.Fatalf("capabilities.code_search = %#v (present=%v), want false", caps["code_search"], ok)
 	}
-	if caps["tool_graph"] != true || caps["file_sync"] != true ||
+	if caps["tool_graph"] != true || caps["file_sync"] != false ||
 		!reflect.DeepEqual(caps["search_modes"], []any{"chunks", "hybrid", "graph"}) {
 		t.Fatalf("capabilities = %v", caps)
 	}
@@ -278,7 +276,7 @@ func TestNativeGatewayStack(t *testing.T) {
 	info, err := os.Stat(dbPath)
 	require(t, err)
 	if info.Mode().Perm() != 0o600 {
-		t.Fatalf("memory DB permissions = %o", info.Mode().Perm())
+		t.Fatalf("unified DB permissions = %o", info.Mode().Perm())
 	}
 	stop, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -288,10 +286,10 @@ func TestNativeGatewayStack(t *testing.T) {
 	if _, err := eng.Health(ctx); !errors.Is(err, native.ErrEngineClosed) {
 		t.Fatalf("health after close = %v", err)
 	}
-	if _, err := os.Stat(dbPath + "-wal"); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("WAL remains after clean close: %v", err)
+	if _, err := os.Stat(filepath.Join(root, "memory.sqlite3")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("legacy native DB probe: %v", err)
 	}
-	reopened, err := native.Open(ctx, native.Config{DBPath: dbPath})
+	reopened, err := native.OpenWithHandles(ctx, native.Config{StorePath: root}, store.SQLiteHandles())
 	require(t, err)
 	defer func() { require(t, reopened.Close()) }()
 	status, err := reopened.ModelStatus(ctx)
@@ -359,7 +357,7 @@ func TestNativeDaemonLoopback(t *testing.T) {
 		case <-time.After(6 * time.Second):
 			t.Error("native daemon did not stop")
 		}
-		if _, err := os.Stat(resolved.NativeDBPath + "-wal"); !errors.Is(err, os.ErrNotExist) {
+		if _, err := os.Stat(filepath.Join(resolved.CanonicalStoreRoot, "memory.sqlite3") + "-wal"); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("native daemon left behind a WAL: %v", err)
 		}
 	})
@@ -436,7 +434,7 @@ func TestNativeBridgeSharesCompletionSlots(t *testing.T) {
 	completer := bridgeCompleter{executor: exec, discovery: discovery}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	eng, err := native.Open(ctx, native.Config{DBPath: filepath.Join(root, "memory.sqlite3"), Completer: completer})
+	eng, err := native.OpenWithHandles(ctx, native.Config{Completer: completer}, store.SQLiteHandles())
 	require(t, err)
 	defer func() { require(t, eng.Close()) }()
 	gw, err := gateway.NewServer(gateway.Config{
@@ -674,96 +672,6 @@ func TestDaemonIgnoresLegacyEmbeddingConfigGracefully(t *testing.T) {
 	}
 }
 
-type retryNativeEngine struct {
-	*native.Engine
-	reachable atomic.Bool
-	projected atomic.Bool
-}
-
-func (e *retryNativeEngine) Health(ctx context.Context) (engine.HealthStatus, error) {
-	if !e.reachable.Load() {
-		return engine.HealthStatus{}, errors.New("transient storage failure")
-	}
-	return e.Engine.Health(ctx)
-}
-
-func (e *retryNativeEngine) SnapshotCatalog(ctx context.Context, targets []engine.CatalogDatasetTarget, opts engine.CatalogSnapshotOptions) (*engine.CatalogSnapshot, error) {
-	snapshot, err := e.Engine.SnapshotCatalog(ctx, targets, opts)
-	e.projected.Store(err == nil)
-	return snapshot, err
-}
-
-func TestNativeStartupRetriesPreparation(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	dir := t.TempDir()
-	store, err := domain.OpenStore(filepath.Join(dir, "memlane.sqlite3"))
-	require(t, err)
-	defer store.Close()
-	opened, err := native.Open(ctx, native.Config{DBPath: filepath.Join(dir, "memory.sqlite3")})
-	require(t, err)
-	defer opened.Close()
-	eng := &retryNativeEngine{Engine: opened}
-	require(t, store.UpsertProject(ctx, domain.Project{ID: "p", Name: "Project", DatasetID: "ds"}))
-	require(t, store.ConnectAgent(ctx, domain.Agent{ID: "agent", Name: "Test Agent", Kind: "pi"}))
-	maintain := domain.AccessMaintain
-	require(t, store.SetACLOverride(ctx, domain.ACLOverride{TargetKind: "project", TargetID: "p", AgentID: "agent", Access: &maintain}))
-	row, err := store.EnqueueInboxItem(ctx, domain.CaptureInboxItem{
-		ProjectID: "p", DatasetID: "ds", MessageID: "legacy", AgentID: "agent", SessionID: "legacy-session", Kind: "capture_trace",
-		PayloadJSON: `{"content":{"origin_function":"Read"},"source_meta":{"session_id":"legacy-session"}}`,
-	})
-	require(t, err)
-
-	var settled atomic.Bool
-	server, err := gateway.NewServer(gateway.Config{Store: store, Engine: eng, Projector: eng,
-		InProcessBridge: true,
-		ManagementToken: nativeTestManagement, DaemonStatus: func(context.Context) map[string]any {
-			if !settled.Load() {
-				return map[string]any{"state": "starting"}
-			}
-			return map[string]any{"state": "ready"}
-		}})
-	require(t, err)
-	defer func() { require(t, server.Shutdown(context.Background())) }()
-	server.SetManagedEngineGate(false)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		runNativeStartup(ctx, server, &settled, 10*time.Millisecond)
-	}()
-	defer func() { cancel(); <-done }()
-	handler := server.Handler()
-	for {
-		health := nativeHandlerRequest(t, handler, "GET", "/api/health", "", 200)
-		if health["status"] == "degraded" && health["engine_error"] == "native engine is unreachable" {
-			break
-		}
-		if health["status"] == "ready" || ctx.Err() != nil {
-			t.Fatalf("health before engine recovery: %v", health)
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	worked, err := server.Inbox().ProcessOnce(ctx)
-	require(t, err)
-	if worked || eng.projected.Load() || settled.Load() {
-		t.Fatal("startup consumed work or prepared catalog before the engine recovered")
-	}
-	eng.reachable.Store(true)
-	select {
-	case <-done:
-	case <-ctx.Done():
-		t.Fatal("startup did not recover")
-	}
-	assertNativeSetupHealth(t, nativeHandlerRequest(t, handler, "GET", "/api/health", "", 200))
-	worked, err = server.Inbox().ProcessOnce(ctx)
-	require(t, err)
-	item, err := store.GetInboxItem(ctx, row.ID)
-	require(t, err)
-	if !eng.projected.Load() || !worked || item.Status != "succeeded" {
-		t.Fatalf("catalog prepared=%v consumed=%v inbox=%+v", eng.projected.Load(), worked, item)
-	}
-}
-
 func TestNativeDaemonAgentBridgeRestartReconcilesHandoff(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("HOME", dir)
@@ -821,10 +729,9 @@ func TestNativeDaemonAgentBridgeRestartReconcilesHandoff(t *testing.T) {
 			require(t, err)
 			stack, err := MountGatewayStack(StackConfig{Store: governance, ManagementToken: nativeTestManagement,
 				CompletionToken: token, BridgeTokenFile: tokenFile, BridgeEndpoint: cfg.GatewayURL + "/v1",
-				Native: &native.Config{DBPath: resolved.NativeDBPath, StorePath: resolved.CanonicalStoreRoot}})
+				Native: &native.Config{StorePath: resolved.CanonicalStoreRoot}})
 			require(t, err)
-			var settled atomic.Bool
-			runNativeStartup(ctx, stack.Gateway, &settled, time.Second)
+			require(t, stack.Gateway.ApplyActiveGeneration(ctx))
 			localHandler = stack.Gateway.Handler()
 			shutdown := sync.OnceFunc(func() {
 				require(t, stack.Gateway.Shutdown(context.Background()))
@@ -909,7 +816,7 @@ func TestNativeDaemonAgentBridgeRestartReconcilesHandoff(t *testing.T) {
 	}
 	readDigests := func(query string, args ...any) [2]string {
 		t.Helper()
-		db, err := sql.Open("sqlite", resolved.NativeDBPath)
+		db, err := sql.Open("sqlite", filepath.Join(resolved.CanonicalStoreRoot, "memory.sqlite3"))
 		require(t, err)
 		defer db.Close()
 		var digests [2]string
@@ -972,9 +879,9 @@ func TestNativeTimeline2ReconcileOutsideStartupHydratesModelConfig(t *testing.T)
 			}
 
 			cfg := native.Config{
-				DBPath: filepath.Join(root, "memory.sqlite3"), StorePath: root, Completer: nativeTimeline2Completer{},
+				StorePath: root, Completer: nativeTimeline2Completer{},
 			}
-			initial, err := native.Open(ctx, cfg)
+			initial, err := native.OpenWithHandles(ctx, cfg, store.SQLiteHandles())
 			require(t, err)
 			t.Cleanup(func() { require(t, initial.Close()) })
 			applied, err := initial.ApplyModel(ctx, engine.ApplyModelRequest{
@@ -989,7 +896,7 @@ func TestNativeTimeline2ReconcileOutsideStartupHydratesModelConfig(t *testing.T)
 			}
 			require(t, initial.Close())
 
-			eng, err := native.Open(ctx, cfg)
+			eng, err := native.OpenWithHandles(ctx, cfg, store.SQLiteHandles())
 			require(t, err)
 			t.Cleanup(func() { require(t, eng.Close()) })
 			srv, err := gateway.NewServer(gateway.Config{
@@ -1006,6 +913,7 @@ func TestNativeTimeline2ReconcileOutsideStartupHydratesModelConfig(t *testing.T)
 				t.Fatalf("reconciled handoff = %+v, active = %q", row, state.ActiveProfileID)
 			}
 
+			require(t, store.UpsertProject(ctx, domain.Project{ID: "ds", DatasetID: "ds", Name: "Project"}))
 			scope := engine.Scope{DatasetID: "ds"}
 			entry, err := eng.Ingest(ctx, engine.IngestRequest{
 				Scope: scope, Kind: engine.IngestKindCaptureQA,
@@ -1038,146 +946,6 @@ func (nativeTimeline2Completer) Complete(_ context.Context, req native.Completio
 
 func (nativeTimeline2Completer) Probe(context.Context, engine.ProbeRequest) (engine.ProbeResult, error) {
 	return engine.ProbeResult{}, errors.New("unexpected probe")
-}
-
-type nativeFileTestCompleter struct{}
-
-func (nativeFileTestCompleter) Complete(_ context.Context, req native.CompletionRequest) (native.CompletionResponse, error) {
-	if req.SchemaName != "GraphExtraction" {
-		return native.CompletionResponse{}, fmt.Errorf("unexpected completion schema: %s", req.SchemaName)
-	}
-	return native.CompletionResponse{
-		Content:     `{"entities":[{"name":"Store","entity_type":"component","summary":"","aliases":[]},{"name":"SQLite","entity_type":"technology","summary":"","aliases":[]}],"edges":[{"src_name":"Store","src_type":"component","dst_name":"SQLite","dst_type":"technology","rel":"uses","fact_text":"Store uses SQLite."}]}`,
-		ModelDigest: req.ExpectedModelDigest,
-	}, nil
-}
-
-func (nativeFileTestCompleter) Probe(context.Context, engine.ProbeRequest) (engine.ProbeResult, error) {
-	return engine.ProbeResult{}, errors.New("unexpected probe")
-}
-
-func TestNativeProjectFilesExtractAndReattach(t *testing.T) {
-	ctx := t.Context()
-	base := t.TempDir()
-	store, err := domain.OpenStore(filepath.Join(base, "gateway.sqlite3"))
-	require(t, err)
-	t.Cleanup(func() { require(t, store.Close()) })
-	eng, err := native.Open(ctx, native.Config{DBPath: filepath.Join(base, "memory.sqlite3"), Completer: nativeFileTestCompleter{}})
-	require(t, err)
-	t.Cleanup(func() { require(t, eng.Close()) })
-	const agentID, agentToken = "file-test-agent", "native-file-test-agent-token"
-	require(t, store.ConnectAgent(ctx, domain.Agent{ID: agentID, Name: agentID, Kind: "pi"}))
-	profile, err := store.SaveGenerationProfile(ctx, domain.GenerationProfile{
-		ProfileID: "file-test", Revision: 1, Mode: "agent_bridge", BridgeKind: agents.HostTraeX, Model: "test-model",
-	}, "")
-	require(t, err)
-	require(t, store.SetActiveGeneration(ctx, profile.ProfileID, profile.Revision))
-	server, err := gateway.NewServer(gateway.Config{
-		Store: store, Engine: eng, Models: eng, ManagementToken: nativeTestManagement,
-		AgentTokens: map[string]string{agentID: agentToken},
-	})
-	require(t, err)
-	t.Cleanup(func() { require(t, server.Shutdown(context.Background())) })
-	require(t, server.ApplyActiveGeneration(ctx))
-	h := server.Handler()
-	root := t.TempDir()
-	project := nativeHandlerRequest(t, h, "POST", "/api/projects",
-		fmt.Sprintf(`{"id":"files","name":"Files","aliases":[%q]}`, root), 201)
-	ds, ok := project["dataset_id"].(string)
-	if !ok || ds == "" {
-		t.Fatal(project)
-	}
-	access := domain.AccessMaintain
-	require(t, store.SetACLOverride(ctx, domain.ACLOverride{TargetKind: "project", TargetID: "files", AgentID: agentID, Access: &access}))
-
-	ingest := func(body string) string {
-		t.Helper()
-		req := httptest.NewRequest("POST", "/ingest", strings.NewReader(body))
-		req.Header.Set("Authorization", "Bearer "+agentToken)
-		req.Header.Set("Content-Type", "application/json")
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		if rec.Code != http.StatusAccepted {
-			t.Fatalf("ingest = %d %s", rec.Code, rec.Body)
-		}
-		var accepted struct {
-			CaptureKey string `json:"capture_key"`
-		}
-		require(t, json.Unmarshal(rec.Body.Bytes(), &accepted))
-		worked, err := server.Inbox().ProcessOnce(ctx)
-		require(t, err)
-		if !worked {
-			t.Fatalf("ingest not processed: %s", rec.Body)
-		}
-		receipt, err := store.GetCaptureReceipt(ctx, accepted.CaptureKey)
-		require(t, err)
-		if receipt.EntryID == "" {
-			t.Fatalf("ingest has no entry ID: %+v", receipt)
-		}
-		return receipt.EntryID
-	}
-	qa := native.RawQADocPrefix + ingest(`{"project_id":"files","kind":"capture_qa","mode":"manual","session_id":"s","content":{"question":"What stores the index?","answer":"SQLite."}}`)
-	ingest(`{"project_id":"files","kind":"document","mode":"manual","content":"Direct source for the test."}`)
-	scope := engine.Scope{DatasetID: ds}
-	items, err := eng.ListItems(ctx, engine.ListRequest{Scope: scope})
-	require(t, err)
-	if len(items.Items) != 1 || items.Items[0].Metadata["native_kind"] != "direct" {
-		t.Fatal(items)
-	}
-	for kind, id := range map[string]string{"qa": qa, "direct": items.Items[0].ID} {
-		item, err := eng.GetItem(ctx, scope, id)
-		require(t, err)
-		if item.Metadata["native_kind"] != kind || item.ContentHash == "" {
-			t.Fatal(item)
-		}
-		result := nativeHandlerRequest(t, h, "POST", "/api/projects/files/files/"+id+"/extract",
-			fmt.Sprintf(`{"expected_content_hash":%q}`, item.ContentHash), 404)
-		if result["error"] != "not_found" {
-			t.Fatal(result)
-		}
-	}
-	canonical, err := filepath.EvalSymlinks(root)
-	require(t, err)
-	legacy, err := eng.SyncFiles(ctx, engine.FileSyncRequest{Scope: scope, RootID: "legacy-root", CanonicalPath: canonical})
-	require(t, err)
-	if legacy.Generation != 1 || legacy.Phase != "completed" {
-		t.Fatal(legacy)
-	}
-	require(t, os.WriteFile(filepath.Join(root, "guide.txt"), []byte("Store uses SQLite."), 0600))
-	first := nativeHandlerRequest(t, h, "POST", "/api/projects/files/files/sync", "", 200)
-	files, err := eng.ListFiles(ctx, engine.FileListRequest{Scope: scope})
-	require(t, err)
-	if len(files.Items) != 1 || first["phase"] != "completed" || first["root_id"] != legacy.RootID || first["generation"] != float64(2) {
-		t.Fatal(files, first)
-	}
-	file := files.Items[0]
-	extractPath := "/api/projects/files/files/" + file.DocumentID + "/extract"
-	mismatch := nativeHandlerRequest(t, h, "POST", extractPath, `{"expected_content_hash":"wrong"}`, 409)
-	got := nativeHandlerRequest(t, h, "POST", extractPath, fmt.Sprintf(`{"expected_content_hash":%q}`, file.ContentHash), 200)
-	if mismatch["error"] != "content_hash_mismatch" || !reflect.DeepEqual(got["touched_doc_ids"], []any{file.DocumentID}) {
-		t.Fatal(mismatch, got)
-	}
-
-	remove := httptest.NewRequest("DELETE", "/api/projects/files", nil)
-	remove.Header.Set("Authorization", "Bearer "+nativeTestManagement)
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, remove)
-	if rec.Code != 204 {
-		t.Fatalf("unbind = %d %s", rec.Code, rec.Body)
-	}
-	reattached := nativeHandlerRequest(t, h, "POST", "/api/projects",
-		fmt.Sprintf(`{"id":"reattached","name":"Reattached","dataset_id":%q,"aliases":[%q]}`, ds, root), 201)
-	if reattached["dataset_id"] != ds {
-		t.Fatal(reattached)
-	}
-	second := nativeHandlerRequest(t, h, "POST", "/api/projects/reattached/files/sync",
-		fmt.Sprintf(`{"root_id":%q}`, file.RootID), 200)
-	files, err = eng.ListFiles(ctx, engine.FileListRequest{Scope: scope})
-	require(t, err)
-	if len(files.Items) != 1 || files.Items[0].DocumentID != file.DocumentID || files.Items[0].ExtractState != "extracted" ||
-		second["root_id"] != first["root_id"] || second["generation"] != float64(3) || second["scan_id"] == first["scan_id"] {
-		t.Fatal(first, second, files)
-	}
 }
 
 func TestNativeStoreRejectsConfiguredCogneeRoots(t *testing.T) {
@@ -1577,18 +1345,17 @@ func TestNativeInboxSplitSchemaDiscoverySucceedsWithoutFailedState(t *testing.T)
 	}, "")
 	require(t, err)
 	require(t, store.SetActiveGeneration(ctx, profile.ProfileID, profile.Revision))
-	path := t.TempDir()
-
+	completer := &splitSchemaInboxCompleter{}
+	e, err := native.OpenWithHandles(ctx, native.Config{Completer: completer}, store.SQLiteHandles())
+	require(t, err)
+	t.Cleanup(func() { require(t, e.Close()) })
 	for i, want := range [][]string{
 		{"CodingDistillAndGraph", "CodingDistillOnly", "GraphExtraction"},
 		{"CodingDistillOnly", "GraphExtraction"},
 	} {
 		t.Run(fmt.Sprintf("capture-%d", i+1), func(t *testing.T) {
 			ctx := t.Context()
-			completer := &splitSchemaInboxCompleter{}
-			e, err := native.Open(ctx, native.Config{StorePath: path, Completer: completer})
-			require(t, err)
-			t.Cleanup(func() { require(t, e.Close()) })
+			prior := len(completer.recordedSchemas())
 			s, err := gateway.NewServer(gateway.Config{
 				Store: store, Engine: e, Models: e, ManagementToken: nativeTestManagement, InProcessBridge: true,
 			})
@@ -1605,28 +1372,18 @@ func TestNativeInboxSplitSchemaDiscoverySucceedsWithoutFailedState(t *testing.T)
 			require(t, err)
 			item, err := store.GetInboxItem(ctx, row.ID)
 			require(t, err)
-			schemas := completer.recordedSchemas()
+			schemas := completer.recordedSchemas()[prior:]
 			if !worked || item.Status != "succeeded" || !slices.Equal(schemas, want) {
 				t.Fatalf("worked=%v item=%+v schemas=%v", worked, item, schemas)
 			}
-			snapshot, err := e.SnapshotCatalog(ctx, []engine.CatalogDatasetTarget{{DatasetID: "ds"}}, engine.CatalogSnapshotOptions{})
-			require(t, err)
-			if len(snapshot.Datasets) != 1 {
-				t.Fatal(snapshot)
-			}
-			docs := snapshot.Datasets[0].Docs
-			index := slices.IndexFunc(docs, func(doc engine.CatalogSnapshotDoc) bool {
-				return doc.Kind == "knowledge" && doc.SessionID == session
-			})
-			if index < 0 {
-				t.Fatal(snapshot)
+			var documents int
+			require(t, store.Reader().QueryRowContext(ctx, "SELECT count(*) FROM memories WHERE dataset_id='ds' AND kind='memory' AND session_id=?", session).Scan(&documents))
+			if documents != 1 {
+				t.Fatalf("published memories = %d", documents)
 			}
 			graph, err := e.Graph(ctx, engine.GraphRequest{Scope: engine.Scope{DatasetID: "ds"}})
 			require(t, err)
-			if !slices.ContainsFunc(graph.Edges, func(edge engine.GraphEdge) bool {
-				ids, _ := edge.Properties["document_ids"].([]string)
-				return edge.Relationship == "uses" && slices.Contains(ids, docs[index].DocID)
-			}) {
+			if !slices.ContainsFunc(graph.Edges, func(edge engine.GraphEdge) bool { return edge.Relationship == "uses" }) {
 				t.Fatal(graph)
 			}
 		})
@@ -1687,417 +1444,5 @@ func TestNativeDailyRuntimeConfigDoesNotSelfBlock(t *testing.T) {
 				t.Fatalf("native store = %q, want %q", got.CanonicalStoreRoot, tc.nativeStore)
 			}
 		})
-	}
-}
-
-func TestNativeGatewayReadsLiteralRawQAKnowledgeDocument(t *testing.T) {
-	ctx := t.Context()
-	dir := t.TempDir()
-	store, err := domain.OpenStore(filepath.Join(dir, "memlane.sqlite3"))
-	require(t, err)
-	t.Cleanup(func() { require(t, store.Close()) })
-	dbPath := filepath.Join(dir, "memory.sqlite3")
-	eng, err := native.Open(ctx, native.Config{DBPath: dbPath})
-	require(t, err)
-	t.Cleanup(func() { require(t, eng.Close()) })
-	const dsID = "rawqa-literal-ds"
-	require(t, store.UpsertProject(ctx, domain.Project{ID: "rawqa-literal", Name: "Literal raw QA", DatasetID: dsID}))
-	scope := engine.Scope{DatasetID: dsID, UserID: "reader"}
-	const knowledgeBody = "Literal rawqa knowledge body."
-	ordinary, err := eng.Ingest(ctx, engine.IngestRequest{Scope: scope, Kind: engine.IngestKindCaptureQA,
-		SourceMeta: engine.SourceMeta{SessionID: "session"},
-		Content:    map[string]any{"question": "Original question", "answer": "Unshadowed QA answer"}})
-	require(t, err)
-	db, err := sql.Open("sqlite", dbPath)
-	require(t, err)
-	t.Cleanup(func() { require(t, db.Close()) })
-	_, err = db.ExecContext(ctx, `INSERT INTO raw_entries (id,dataset_id,kind,session_id,user_id,idempotency_key,content_hash,payload_json,created_at)
-		VALUES ('literal',?,'qa','session','reader','literal','raw-hash','{"question":"Original question","answer":"Colliding QA answer"}','2026-12-01')`, dsID)
-	require(t, err)
-	_, err = db.ExecContext(ctx, `INSERT INTO documents (id,dataset_id,kind,content,content_hash,created_at,updated_at)
-		VALUES ('rawqa:literal',?,'memory',?,'doc-hash','2026-12-01','2026-12-01')`, dsID, knowledgeBody)
-	require(t, err)
-	require(t, store.UpsertCatalogDoc(ctx, domain.CatalogDoc{DatasetID: dsID, DocID: "rawqa:literal", Kind: "knowledge", IsKnowledge: true}))
-
-	s, err := gateway.NewServer(gateway.Config{Store: store, Engine: eng, ManagementToken: nativeTestManagement})
-	require(t, err)
-	t.Cleanup(func() { require(t, s.Shutdown(context.Background())) })
-	for _, tc := range []struct {
-		doc, want string
-		exact     bool
-	}{{"rawqa:literal", knowledgeBody, true}, {native.RawQADocPrefix + ordinary.EntryID, "Unshadowed QA answer", false}} {
-		body := nativeHandlerRequest(t, s.Handler(), "GET", "/api/knowledge/"+dsID+"/"+tc.doc+"/body", "", http.StatusOK)
-		content, _ := body["content"].(string)
-		if body["document_id"] != tc.doc || (tc.exact && content != tc.want) || !strings.Contains(content, tc.want) {
-			t.Fatalf("document %s returned %+v, want %q", tc.doc, body, tc.want)
-		}
-	}
-}
-
-type archiveProvenanceCompleter struct {
-	native.Completer
-}
-
-func (archiveProvenanceCompleter) Complete(_ context.Context, req native.CompletionRequest) (native.CompletionResponse, error) {
-	if req.SchemaName != "CodingDistillAndGraph" {
-		return native.CompletionResponse{}, fmt.Errorf("unexpected schema %q", req.SchemaName)
-	}
-	indices, err := mockSessionSourceIndices(req)
-	if err != nil {
-		return native.CompletionResponse{}, err
-	}
-	if string(indices) != "[1,2]" {
-		return native.CompletionResponse{}, fmt.Errorf("expected QA and trace in the same claimed window, got source indices %s", indices)
-	}
-	return native.CompletionResponse{Content: fmt.Sprintf(`{"lessons":[{"title":"Checkpoint policy","statement":"Use the checkpoint semaphore for background writes.","why_learned":"Verified in the session","lesson_type":"convention","state_key":"","source_indices":%s,"source_phrases":[]}],"entities":[],"edges":[]}`, indices)}, nil
-}
-
-func TestNativeHookMemorySearchAndArchivePreserveQAAndTraceEntryIDs(t *testing.T) {
-	ctx := t.Context()
-	dir := t.TempDir()
-	store, err := domain.OpenStore(filepath.Join(dir, "memlane.sqlite3"))
-	require(t, err)
-	t.Cleanup(func() { require(t, store.Close()) })
-	eng, err := native.Open(ctx, native.Config{StorePath: dir, Completer: archiveProvenanceCompleter{}})
-	require(t, err)
-	t.Cleanup(func() { require(t, eng.Close()) })
-
-	const projectID, sessionID = "project", "hook-session"
-	const principalID = "11111111-1111-1111-1111-111111111111"
-	scope := engine.Scope{DatasetID: "dataset", UserID: principalID}
-	agent := domain.Agent{ID: "agent", Name: "Codex", Kind: "codex", PrincipalID: principalID}
-	require(t, store.UpsertProject(ctx, domain.Project{ID: projectID, Name: "Project", DatasetID: scope.DatasetID}))
-	require(t, store.UpsertAgent(ctx, agent))
-	access := domain.AccessRead
-	require(t, store.SetACLOverride(ctx, domain.ACLOverride{TargetKind: "project", TargetID: projectID, AgentID: agent.ID, Access: &access}))
-
-	const question, answer, result = "How do writes behave?", "The test completed.", "checkpoint response: ok"
-	events := []struct {
-		kind    engine.IngestKind
-		eventAt string
-		content map[string]any
-	}{
-		{engine.IngestKindCaptureTrace, "2026-12-03T10:00:05Z", map[string]any{
-			"origin_function": "Bash", "status": "success",
-			"method_params":       map[string]any{"command": "go test ./..."},
-			"method_return_value": result, "time": "2026-12-03T10:00:05Z",
-		}},
-		{engine.IngestKindCaptureQA, "2026-12-03T10:00:10Z", map[string]any{
-			"question": question, "answer": answer, "time": "2026-12-03T10:00:10Z",
-			"prompt_time": "2026-12-03T10:00:00Z",
-		}},
-	}
-	var ids []string
-	for _, event := range events {
-		key := string(event.kind)
-		payload, err := json.Marshal(map[string]any{"content": event.content})
-		require(t, err)
-		_, err = store.ReserveAndEnqueueCapture(ctx, domain.EnqueueCaptureInput{
-			Receipt: domain.CaptureReceipt{
-				CaptureKey: key, UserID: principalID, DatasetID: scope.DatasetID,
-				SessionID: sessionID, MessageID: key, PayloadSHA256: "sha-" + key, EntryType: key, Status: "pending",
-			},
-			Inbox: domain.CaptureInboxItem{
-				ProjectID: projectID, DatasetID: scope.DatasetID, AgentID: agent.ID, SessionID: sessionID,
-				MessageID: key, CaptureKey: key, Kind: key, PayloadJSON: string(payload),
-			},
-			Archive: &domain.CaptureArchiveInput{EventAt: event.eventAt, DeliveryPurpose: "qa"},
-		})
-		require(t, err)
-		ingest, err := eng.Ingest(ctx, engine.IngestRequest{
-			Scope: scope, Kind: event.kind, IdempotencyKey: key, Content: event.content,
-			SourceMeta: engine.SourceMeta{SessionID: sessionID, ContextDate: "2026-12-03"},
-		})
-		require(t, err)
-		require(t, store.MarkCaptureReceiptSaved(ctx, key, ingest.EntryID))
-		ids = append(ids, ingest.EntryID)
-	}
-
-	distilled, err := eng.Extract(ctx, engine.ExtractRequest{
-		Scope: scope, Mode: engine.ExtractModeSessions, SessionIDs: []string{sessionID}, ExpectedEntryIDs: ids,
-	})
-	require(t, err)
-	if len(distilled.TouchedDocIDs) != 1 {
-		t.Fatalf("wanted one distilled document, got %+v", distilled)
-	}
-	recall, err := eng.Search(ctx, engine.SearchRequest{
-		Scopes: []engine.Scope{scope}, Mode: engine.SearchModeChunks, Query: "checkpoint semaphore",
-		Filters: engine.SearchFilters{Kind: "distilled"},
-	})
-	require(t, err)
-	if len(recall.Hits) != 1 || recall.Hits[0].DocumentID != distilled.TouchedDocIDs[0] {
-		t.Fatalf("search did not return distilled memory: %+v", recall.Hits)
-	}
-	hit := recall.Hits[0]
-	gotIDs, _ := hit.Metadata["source_entry_ids"].([]string)
-	if len(gotIDs) != 2 || !slices.Contains(gotIDs, ids[0]) || !slices.Contains(gotIDs, ids[1]) {
-		t.Fatalf("search source IDs = %v, want QA and trace IDs %v", gotIDs, ids)
-	}
-
-	reader := mcp.NewDefaultArchiveService(store, eng)
-	zero := 0
-	assertOriginal := func(message mcp.ArchiveMessage, id string) {
-		t.Helper()
-		if !message.IsAnchor || message.EntryID != id {
-			t.Fatalf("incorrect archive anchor: %+v, want %s", message, id)
-		}
-		switch id {
-		case ids[0]:
-			if message.Kind != "capture_trace" || message.ToolName != "Bash" || message.Result != result {
-				t.Fatalf("trace payload = %+v", message)
-			}
-		case ids[1]:
-			if message.Kind != "capture_qa" || message.Question != question || message.Answer != answer {
-				t.Fatalf("QA payload = %+v", message)
-			}
-		}
-	}
-	byDoc, err := reader.ReadArchive(ctx, agent, mcp.ReadArchiveRequest{
-		ProjectID: projectID, DocumentID: hit.DocumentID, ContextTurns: &zero,
-	})
-	require(t, err)
-	if len(byDoc.Messages) != len(ids) {
-		t.Fatalf("document archive omitted source entries: %+v", byDoc)
-	}
-	for i, id := range ids {
-		assertOriginal(byDoc.Messages[i], id)
-		byEntry, err := reader.ReadArchive(ctx, agent, mcp.ReadArchiveRequest{
-			ProjectID: projectID, EntryID: id, ContextTurns: &zero,
-		})
-		require(t, err)
-		if len(byEntry.Messages) != 1 {
-			t.Fatalf("entry archive = %+v", byEntry)
-		}
-		assertOriginal(byEntry.Messages[0], id)
-	}
-
-	t.Run("historical document with only extraction receipts", func(t *testing.T) {
-		db, err := sql.Open("sqlite", filepath.Join(dir, native.NativeDBFilename))
-		require(t, err)
-		t.Cleanup(func() { require(t, db.Close()) })
-		_, err = db.ExecContext(ctx, `UPDATE documents
-		SET metadata_json=json_remove(metadata_json,'$.source_entry_ids','$.source_qa_ids','$.qa_ids')
-		WHERE dataset_id=? AND id=?`, scope.DatasetID, hit.DocumentID)
-		require(t, err)
-		var receiptCount int
-		require(t, db.QueryRowContext(ctx, `SELECT COUNT(DISTINCT raw_entry_id) FROM extract_attempt_entries
-		WHERE dataset_id=? AND output_doc_id=? AND outcome='accepted'`, scope.DatasetID, hit.DocumentID).Scan(&receiptCount))
-		if receiptCount != len(ids) {
-			t.Fatalf("legacy harness has %d receipts, want %d", receiptCount, len(ids))
-		}
-
-		got, err := eng.Search(ctx, engine.SearchRequest{
-			Scopes: []engine.Scope{scope}, Mode: engine.SearchModeChunks, Query: "checkpoint semaphore",
-			Filters: engine.SearchFilters{Kind: "distilled"},
-		})
-		require(t, err)
-		if len(got.Hits) != 1 || got.Hits[0].DocumentID != hit.DocumentID {
-			t.Fatalf("search did not return the historical document: %+v", got.Hits)
-		}
-		recovered, ok := got.Hits[0].Metadata["source_entry_ids"].([]string)
-		if !ok || len(recovered) != len(ids) || !slices.Contains(recovered, ids[0]) || !slices.Contains(recovered, ids[1]) {
-			t.Fatalf("historical search source IDs = %v, want %v", recovered, ids)
-		}
-
-		archive, err := reader.ReadArchive(ctx, agent, mcp.ReadArchiveRequest{
-			ProjectID: projectID, DocumentID: hit.DocumentID, ContextTurns: &zero,
-		})
-		require(t, err)
-		if len(archive.Messages) != len(ids) {
-			t.Fatalf("historical archive omitted source entries: %+v", archive)
-		}
-		for i, id := range ids {
-			assertOriginal(archive.Messages[i], id)
-		}
-	})
-}
-
-func TestLegacyQAProvenanceForTwoMemories(t *testing.T) {
-	ctx := t.Context()
-	dir := t.TempDir()
-	store, err := domain.OpenStore(filepath.Join(dir, "memlane.sqlite3"))
-	require(t, err)
-	t.Cleanup(func() { require(t, store.Close()) })
-
-	const projectID, sessionID = "legacy-project", "legacy-session"
-	const ds, principalID = "legacy-dataset", "11111111-1111-1111-1111-111111111111"
-	agent := domain.Agent{ID: "agent", Name: "Codex", Kind: "codex", PrincipalID: principalID}
-	require(t, store.UpsertProject(ctx, domain.Project{ID: projectID, Name: "Legacy project", DatasetID: ds}))
-	require(t, store.UpsertAgent(ctx, agent))
-	access := domain.AccessRead
-	require(t, store.SetACLOverride(ctx, domain.ACLOverride{TargetKind: "project", TargetID: projectID, AgentID: agent.ID, Access: &access}))
-
-	dbPath := filepath.Join(dir, native.NativeDBFilename)
-	mem, err := native.Open(ctx, native.Config{DBPath: dbPath})
-	require(t, err)
-	t.Cleanup(func() { require(t, mem.Close()) })
-	scope := engine.Scope{DatasetID: ds, UserID: agent.PrincipalID}
-	const hostQAID = "legacy-host-qa"
-	const question, answer = "What was the original question?", "This is the original answer."
-	qa, err := mem.Ingest(ctx, engine.IngestRequest{
-		Scope: scope, Kind: engine.IngestKindCaptureQA,
-		Content:    map[string]any{"qa_id": hostQAID, "question": question, "answer": answer},
-		SourceMeta: engine.SourceMeta{SessionID: sessionID},
-	})
-	if err != nil || qa.EntryID == "" || qa.EntryID == hostQAID {
-		t.Fatalf("legacy QA ingest = %+v, err=%v", qa, err)
-	}
-	var docs []string
-	for _, key := range []string{"source_qa_ids", "qa_ids"} {
-		doc, err := mem.Ingest(ctx, engine.IngestRequest{
-			Scope: scope, Kind: engine.IngestKindDocument, Content: "moonvault legacy memory " + key,
-			SourceMeta: engine.SourceMeta{
-				SessionID:        sessionID,
-				ExternalMetadata: map[string]any{"kind": "memory", key: []string{hostQAID}},
-			},
-		})
-		if err != nil || doc.DocumentID == "" {
-			t.Fatalf("legacy memory ingest = %+v, err=%v", doc, err)
-		}
-		docs = append(docs, doc.DocumentID)
-	}
-
-	db, err := sql.Open("sqlite", dbPath)
-	require(t, err)
-	t.Cleanup(func() { require(t, db.Close()) })
-	// This duplicate sorts first in the legacy host-QA lookup.
-	_, err = db.ExecContext(ctx, `INSERT INTO raw_entries
-		(id,dataset_id,kind,session_id,user_id,idempotency_key,content_hash,payload_json,created_at)
-		SELECT '!other-qa',dataset_id,kind,'other-session',user_id,'other-key',content_hash,payload_json,created_at
-		FROM raw_entries WHERE id=?`, qa.EntryID)
-	require(t, err)
-	if _, err := db.ExecContext(ctx, `INSERT INTO extract_attempts
-		(attempt_id,dataset_id,mode,input_digest,claimed_ids_json,phase,started_at)
-		VALUES ('legacy-attempt',?,'sessions','digest','[]','committed','2026-12-03T13:00:00Z')`, ds); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.ExecContext(ctx, `INSERT INTO extract_attempt_entries
-		(attempt_id,dataset_id,raw_entry_id,outcome,output_doc_id) VALUES ('legacy-attempt',?,?,'accepted',?)`,
-		ds, qa.EntryID, docs[0]); err != nil {
-		t.Fatal(err)
-	}
-	hits, err := mem.Search(ctx, engine.SearchRequest{
-		Scopes: []engine.Scope{scope}, Query: "moonvault", Mode: engine.SearchModeChunks, Limit: 10,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, docID := range docs {
-		i := slices.IndexFunc(hits.Hits, func(hit engine.SearchHit) bool { return hit.DocumentID == docID })
-		if i < 0 {
-			t.Fatalf("Search missed %s: %+v", docID, hits.Hits)
-		}
-		ids, ok := hits.Hits[i].Metadata["source_entry_ids"].([]string)
-		if !ok || !slices.Equal(ids, []string{qa.EntryID}) {
-			t.Fatalf("Search source_entry_ids for %s = %v, want [%s]", docID, ids, qa.EntryID)
-		}
-	}
-	const captureKey = "legacy-qa"
-	payload, err := json.Marshal(map[string]any{"content": map[string]any{
-		"qa_id": hostQAID, "question": question, "answer": answer,
-	}})
-	require(t, err)
-	archived, err := store.ReserveAndEnqueueCapture(ctx, domain.EnqueueCaptureInput{
-		Receipt: domain.CaptureReceipt{
-			CaptureKey: captureKey, UserID: principalID, DatasetID: ds,
-			SessionID: sessionID, MessageID: captureKey, PayloadSHA256: "sha-legacy", EntryType: "capture_qa", Status: "pending",
-		},
-		Inbox: domain.CaptureInboxItem{
-			ProjectID: projectID, DatasetID: ds, AgentID: agent.ID, SessionID: sessionID,
-			MessageID: captureKey, CaptureKey: captureKey, Kind: "capture_qa", PayloadJSON: string(payload),
-		},
-		Archive: &domain.CaptureArchiveInput{EventAt: "2026-12-03T13:00:00Z", DeliveryPurpose: "qa"},
-	})
-	require(t, err)
-	require(t, store.MarkCaptureReceiptSaved(ctx, captureKey, qa.EntryID))
-	service := mcp.NewDefaultArchiveService(store, mem)
-	zero := 0
-	for _, req := range []mcp.ReadArchiveRequest{
-		{ProjectID: projectID, DocumentID: docs[1], ContextTurns: &zero},
-		{ProjectID: projectID, EntryID: hostQAID, ContextTurns: &zero},
-	} {
-		got, err := service.ReadArchive(ctx, agent, req)
-		if err != nil || len(got.Messages) != 1 {
-			t.Fatalf("read_archive %+v: messages=%+v err=%v", req, got.Messages, err)
-		}
-		msg := got.Messages[0]
-		if !msg.IsAnchor || msg.ArchiveID != archived.ArchiveID || msg.EntryID != qa.EntryID || msg.Question != question || msg.Answer != answer {
-			t.Fatalf("read_archive %+v returned the wrong anchor: %+v", req, msg)
-		}
-	}
-}
-
-type inboxTraceResultEngine struct {
-	*native.Engine
-	result engine.IngestResult
-	err    error
-}
-
-func (e *inboxTraceResultEngine) Ingest(ctx context.Context, req engine.IngestRequest) (engine.IngestResult, error) {
-	e.result, e.err = e.Engine.Ingest(ctx, req)
-	return e.result, e.err
-}
-
-func TestNativeInboxRetryConfirmsLegacyTraceWrite(t *testing.T) {
-	ctx := t.Context()
-	dir := t.TempDir()
-	store, err := domain.OpenStore(filepath.Join(dir, "memlane.sqlite3"))
-	require(t, err)
-	t.Cleanup(func() { require(t, store.Close()) })
-	mem, err := native.Open(ctx, native.Config{DBPath: filepath.Join(dir, native.NativeDBFilename)})
-	require(t, err)
-	t.Cleanup(func() { require(t, mem.Close()) })
-	eng := &inboxTraceResultEngine{Engine: mem}
-	const ds, session, key, agentID = "ds", "legacy-trace-session", "trace-key", "legacy-agent"
-	require(t, store.UpsertProject(ctx, domain.Project{ID: "p", Name: "Project", DatasetID: ds}))
-	require(t, store.ConnectAgent(ctx, domain.Agent{ID: agentID, Name: agentID, Kind: "codex"}))
-	access := domain.AccessMaintain
-	require(t, store.SetACLOverride(ctx, domain.ACLOverride{TargetKind: "project", TargetID: "p", AgentID: agentID, Access: &access}))
-	const payload = `{"idempotency_key":"trace-key","source_meta":{"session_id":"legacy-trace-session","node_set":["legacy"],"external_metadata":{"agent_id":"legacy-agent"}},"content":{"origin_function":"Read","result":9007199254740993}}`
-	_, err = store.ReserveAndEnqueueCapture(ctx, domain.EnqueueCaptureInput{
-		Receipt: domain.CaptureReceipt{CaptureKey: key, UserID: agentID, DatasetID: ds, SessionID: session, MessageID: "trace", PayloadSHA256: "original-request-digest", EntryType: "capture_trace"},
-		Inbox: domain.CaptureInboxItem{ID: "trace-task", ProjectID: "p", DatasetID: ds, SessionID: session, AgentID: agentID,
-			MessageID: "trace", CaptureKey: key, Kind: "capture_trace", PayloadJSON: payload},
-	})
-	require(t, err)
-	first, err := store.ClaimNextInboxItem(ctx)
-	require(t, err)
-	if first.Attempts != 1 {
-		t.Fatalf("interrupted claim = %+v", first)
-	}
-	// The old float64 writer rounded the large integer after adding the node set.
-	legacy, err := mem.Ingest(ctx, engine.IngestRequest{Kind: engine.IngestKindCaptureTrace, Scope: engine.Scope{DatasetID: ds},
-		IdempotencyKey: key, Content: json.RawMessage(`{"origin_function":"Read","result":9007199254740992}`),
-		SourceMeta: engine.SourceMeta{SessionID: session, NodeSet: []string{"legacy"}, ExternalMetadata: map[string]any{"agent_id": agentID}}})
-	require(t, err)
-	db, err := sql.Open("sqlite", filepath.Join(dir, native.NativeDBFilename))
-	require(t, err)
-	const legacyID = "e88962f3-96b8-4cbc-9bc6-65a9bb96eed9"
-	_, err = db.ExecContext(ctx, "UPDATE raw_entries SET id=? WHERE id=?", legacyID, legacy.EntryID)
-	require(t, err)
-	require(t, db.Close())
-	legacy.EntryID = legacyID
-	const legacyHash = "13d0213e52a6731a1c025ab93d2d861aabbecb1fe3e69f13d05554e4d46d6239"
-	if legacy.ContentHash != legacyHash {
-		t.Fatalf("legacy fixture has the wrong hash: %+v", legacy)
-	}
-	require(t, store.RequeueInboxItem(ctx, first.ID))
-	before, err := store.GetCaptureReceipt(ctx, key)
-	require(t, err)
-	if before.Status != "pending" || before.EntryID != "" {
-		t.Fatalf("test setup confirmed the interrupted receipt: %+v", before)
-	}
-	s, err := gateway.NewServer(gateway.Config{Store: store, Engine: eng, ManagementToken: nativeTestManagement})
-	require(t, err)
-	t.Cleanup(func() { require(t, s.Shutdown(context.Background())) })
-	s.SetManagedEngineGate(true)
-	worked, err := s.Inbox().ProcessOnce(ctx)
-	require(t, err)
-	after, err := store.GetCaptureReceipt(ctx, key)
-	require(t, err)
-	if !worked || eng.err != nil || !eng.result.Deduplicated || eng.result.EntryID != legacy.EntryID ||
-		eng.result.ContentHash != legacy.ContentHash || after.Status != "saved" || after.EntryID != legacy.EntryID {
-		t.Fatalf("retry did not recover the existing Native receipt: worked=%t ingest=%+v err=%v domain=%+v legacy=%+v",
-			worked, eng.result, eng.err, after, legacy)
 	}
 }

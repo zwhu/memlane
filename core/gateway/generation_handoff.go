@@ -5,7 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
-	"database/sql"
+
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -77,54 +77,9 @@ func (s *Server) applyConfigWithEvidence(ctx context.Context, p domain.Generatio
 }
 
 func (s *Server) latestOllamaSchemaEvidence(ctx context.Context, digest string) (map[string]string, error) {
-	if s.cfg.Unified != nil {
-		return s.cfg.Unified.OllamaSchemaEvidence(ctx, digest)
-	}
-	rows, err := readRows(ctx, s.cfg.Store.DB(), `SELECT status,schema_passed,payload_json FROM generation_validations
-		WHERE memlane_has_operation_id(operation_id) AND digest=? ORDER BY registered_revision DESC`, []any{digest},
-		func(row rowScanner) (struct {
-			status       string
-			schemaPassed bool
-			payloadJSON  string
-		}, error) {
-			var r struct {
-				status       string
-				schemaPassed bool
-				payloadJSON  string
-			}
-			err := row.Scan(&r.status, &r.schemaPassed, &r.payloadJSON)
-			return r, err
-		})
-	if err != nil {
-		return nil, err
-	}
-	if len(rows) == 0 {
-		return nil, sql.ErrNoRows
-	}
-	var fallback map[string]string
-	for _, r := range rows {
-		var payload struct {
-			Evidence       map[string]string `json:"ollama_schema_evidence"`
-			LegacyEvidence map[string]string `json:"native_schema_evidence"`
-		}
-		if err := json.Unmarshal([]byte(r.payloadJSON), &payload); err != nil {
-			continue
-		}
-		ev := payload.Evidence
-		if len(ev) == 0 {
-			ev = payload.LegacyEvidence
-		}
-		if len(ev) == 0 {
-			continue
-		}
-		if r.status == "passed" && r.schemaPassed {
-			return ev, nil
-		}
-		if r.status == "passed" && fallback == nil {
-			fallback = ev
-		}
-	}
-	return fallback, nil
+
+	return s.store.OllamaSchemaEvidence(ctx, digest)
+
 }
 
 type handoffStoredPayload struct {
@@ -161,14 +116,14 @@ func (s *Server) serveHandoffs(w http.ResponseWriter, r *http.Request) {
 	var result any
 	if op := r.PathValue("op"); op != "" {
 		var row domain.GenerationHandoff
-		row, err = s.generationStore().GetGenerationHandoff(ctx, op)
+		row, err = s.store.GetGenerationHandoff(ctx, op)
 		if err != nil {
 			writeDomainError(w, err)
 			return
 		}
 		if isPendingGenerationHandoff(row) {
 			s.maybeReconcileHandoffs(ctx, true)
-			if refreshed, refreshErr := s.generationStore().GetGenerationHandoff(ctx, op); refreshErr == nil {
+			if refreshed, refreshErr := s.store.GetGenerationHandoff(ctx, op); refreshErr == nil {
 				row = refreshed
 			}
 		}
@@ -198,7 +153,7 @@ func (s *Server) selectNextGeneration(w http.ResponseWriter, r *http.Request, in
 	ctx := r.Context()
 	s.generationMu.Lock()
 	defer s.generationMu.Unlock()
-	state, err := s.generationStore().GetGenerationConfiguration(ctx)
+	state, err := s.store.GetGenerationConfiguration(ctx)
 	if err == nil {
 		err = checkGenerationRevision(state, in.ExpectedRevision)
 	}
@@ -212,7 +167,7 @@ func (s *Server) selectNextGeneration(w http.ResponseWriter, r *http.Request, in
 		return
 	}
 	if (p.Mode != "agent_bridge" || p.AgentModelMode == "custom") && !(p.Mode == "in_session" && p.Provider == "") {
-		valid, err := s.generationStore().IsGenerationDigestValidated(ctx, p.Digest)
+		valid, err := s.store.IsGenerationDigestValidated(ctx, p.Digest)
 		if err != nil {
 			writeDomainError(w, err)
 			return
@@ -223,18 +178,9 @@ func (s *Server) selectNextGeneration(w http.ResponseWriter, r *http.Request, in
 		}
 	}
 	receipt := map[string]any{"next": generationRef{p.ProfileID, p.Revision}}
-	if s.cfg.Unified != nil {
-		err = s.cfg.Unified.SelectNextGeneration(ctx, p.ProfileID, p.Revision, in.OperationID, receipt)
-	} else {
-		err = s.cfg.Store.WithTx(ctx, func(tx *sql.Tx) error {
-			_, err := tx.ExecContext(ctx, `UPDATE registry SET next_profile_id=?,next_revision=?,generation_revision=generation_revision+1,updated_at=?
-   WHERE record_kind='global' AND generation_present=1 AND (next_profile_id<>? OR next_revision<>?)`, p.ProfileID, p.Revision, domain.NowUTCMicro(), p.ProfileID, p.Revision)
-			if err != nil {
-				return err
-			}
-			return domain.RecordGenerationOperation(ctx, tx, in.OperationID, receipt)
-		})
-	}
+
+	err = s.store.SelectNextGeneration(ctx, p.ProfileID, p.Revision, in.OperationID, receipt)
+
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -273,7 +219,7 @@ func (s *Server) activateProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if (p.Mode != "agent_bridge" || p.AgentModelMode == "custom") && !(p.Mode == "in_session" && p.Provider == "") {
-		valid, err := s.generationStore().IsGenerationDigestValidated(ctx, p.Digest)
+		valid, err := s.store.IsGenerationDigestValidated(ctx, p.Digest)
 		if err != nil {
 			writeDomainError(w, err)
 			return
@@ -288,7 +234,7 @@ func (s *Server) activateProfile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 503, "generation_credential_unavailable", "model configuration unavailable")
 		return
 	}
-	prior, err := s.generationStore().GetGenerationConfiguration(ctx)
+	prior, err := s.store.GetGenerationConfiguration(ctx)
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -300,14 +246,14 @@ func (s *Server) activateProfile(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, domain.ErrInvalidArgument)
 		return
 	}
-	if existing, err := s.generationStore().GetGenerationHandoff(ctx, op); err == nil {
+	if existing, err := s.store.GetGenerationHandoff(ctx, op); err == nil {
 		if existing.ProfileID != p.ProfileID || existing.ProfileRevision != p.Revision {
 			writeError(w, 409, "operation_id_conflict", "handoff operation already recorded")
 			return
 		}
 		if existing.Status == "result_unknown" || existing.Status == "applying" {
 			s.reconcileHandoffsLocked(ctx, true)
-			if refreshed, refreshErr := s.generationStore().GetGenerationHandoff(ctx, op); refreshErr == nil {
+			if refreshed, refreshErr := s.store.GetGenerationHandoff(ctx, op); refreshErr == nil {
 				existing = refreshed
 			}
 		}
@@ -353,7 +299,7 @@ func (s *Server) activateProfile(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// Reload prior state if reconciliation just committed a different active profile.
-		prior, err = s.generationStore().GetGenerationConfiguration(ctx)
+		prior, err = s.store.GetGenerationConfiguration(ctx)
 		if err != nil {
 			writeDomainError(w, err)
 			return
@@ -371,7 +317,7 @@ func (s *Server) activateProfile(w http.ResponseWriter, r *http.Request) {
 	receipt := domain.GenerationHandoff{OperationID: op, ProfileID: p.ProfileID, ProfileRevision: p.Revision, Digest: p.Digest,
 		PreviousProfileID: prior.ActiveProfileID, PreviousRevision: prior.ActiveRevision, Status: "applying",
 		StartedAt: float64(time.Now().UnixMilli()) / 1000, PayloadJSON: encodeHandoffPayload(storedPayload)}
-	if err := s.generationStore().UpsertGenerationHandoff(ctx, receipt); err != nil {
+	if err := s.store.UpsertGenerationHandoff(ctx, receipt); err != nil {
 		writeDomainError(w, err)
 		return
 	}
@@ -389,7 +335,7 @@ func (s *Server) activateProfile(w http.ResponseWriter, r *http.Request) {
 	case res.OperationID != "" && res.OperationID != op:
 		receipt.Status, receipt.Reason = "result_unknown", "operation_receipt_mismatch"
 	default:
-		err = s.generationStore().SetActiveGeneration(persist, p.ProfileID, p.Revision)
+		err = s.store.SetActiveGeneration(persist, p.ProfileID, p.Revision)
 		if err == nil {
 			err = s.clearStartupModelError(persist)
 		}
@@ -407,14 +353,13 @@ func (s *Server) activateProfile(w http.ResponseWriter, r *http.Request) {
 			receipt.Status, receipt.Reason = "result_unknown", "active_commit_failed"
 		}
 	}
-	if err := errors.Join(err, s.generationStore().UpsertGenerationHandoff(persist, receipt)); err != nil {
+	if err := errors.Join(err, s.store.UpsertGenerationHandoff(persist, receipt)); err != nil {
 		writeDomainError(w, err)
 		return
 	}
 	if receipt.Status == "result_unknown" {
 		s.resetReconcileBackoff()
 	} else if receipt.ActiveCommitted && s.inbox != nil {
-		s.inbox.resetExtractBackoff()
 		s.inbox.Notify()
 	}
 	if r.Pattern == "POST /v1/generation/handoffs" {
@@ -442,7 +387,7 @@ func (s *Server) ApplyActiveGeneration(ctx context.Context) error {
 	if hasPending, err := s.hasPendingGenerationHandoffs(ctx); err == nil && hasPending {
 		s.reconcileHandoffsLocked(ctx, true)
 	}
-	state, err := s.generationStore().GetGenerationConfiguration(ctx)
+	state, err := s.store.GetGenerationConfiguration(ctx)
 	if err != nil {
 		s.setStartupModelError("startup_state_unavailable")
 		return errors.New("could not read active generation selection")
@@ -453,11 +398,11 @@ func (s *Server) ApplyActiveGeneration(ctx context.Context) error {
 		if state.StartupError != "" {
 			persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
-			_ = s.generationStore().SetGenerationStartupError(persist, "")
+			_ = s.store.SetGenerationStartupError(persist, "")
 		}
 		return nil
 	}
-	p, err := s.generationStore().GetGenerationProfile(ctx, state.ActiveProfileID, state.ActiveRevision)
+	p, err := s.store.GetGenerationProfile(ctx, state.ActiveProfileID, state.ActiveRevision)
 	var reason string
 	var appliedDigest string
 	switch {
@@ -488,7 +433,7 @@ func (s *Server) ApplyActiveGeneration(ctx context.Context) error {
 	s.setStartupModelError(reason)
 	persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	if err := s.generationStore().SetGenerationStartupError(persist, reason); err != nil {
+	if err := s.store.SetGenerationStartupError(persist, reason); err != nil {
 		return fmt.Errorf("could not persist startup generation status (%s)", reason)
 	}
 	if reason != "" {
@@ -496,7 +441,6 @@ func (s *Server) ApplyActiveGeneration(ctx context.Context) error {
 	}
 	s.freezeActiveDigest(state.ActiveProfileID, state.ActiveRevision, appliedDigest)
 	if s.inbox != nil {
-		s.inbox.resetExtractBackoff()
 		s.inbox.Notify()
 	}
 	return nil
@@ -518,7 +462,7 @@ func (s *Server) RecordStartupGenerationFailure(ctx context.Context, err error) 
 	s.setStartupModelError(code)
 	persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	_ = s.generationStore().SetGenerationStartupError(persist, code)
+	_ = s.store.SetGenerationStartupError(persist, code)
 }
 
 func (s *Server) startupModelError() string {
@@ -534,7 +478,7 @@ func (s *Server) setStartupModelError(code string) {
 }
 
 func (s *Server) clearStartupModelError(ctx context.Context) error {
-	if err := s.generationStore().SetGenerationStartupError(ctx, ""); err != nil {
+	if err := s.store.SetGenerationStartupError(ctx, ""); err != nil {
 		return err
 	}
 	s.setStartupModelError("")
@@ -559,7 +503,7 @@ func (s *Server) frozenActiveDigest(profileID string, revision int) string {
 }
 
 func (s *Server) latestAppliedPayloadForProfile(ctx context.Context, profileID string, revision int) handoffStoredPayload {
-	rows, err := s.generationStore().ListGenerationHandoffs(ctx)
+	rows, err := s.store.ListGenerationHandoffs(ctx)
 	if err != nil {
 		return handoffStoredPayload{}
 	}
@@ -787,15 +731,11 @@ func formatPythonJSONFloat(f float64) (string, error) {
 	return out, nil
 }
 
-func (s *Server) expectedProfileDigest(ctx context.Context, profileID string, revision int) (string, error) {
-	return s.expectedProfileDigestWithEvidence(ctx, profileID, revision, nil)
-}
-
 func (s *Server) expectedProfileDigestWithEvidence(ctx context.Context, profileID string, revision int, frozenEvidence map[string]string) (string, error) {
 	if profileID == "" || revision <= 0 {
 		return "", domain.ErrNotFound
 	}
-	p, err := s.generationStore().GetGenerationProfile(ctx, profileID, revision)
+	p, err := s.store.GetGenerationProfile(ctx, profileID, revision)
 	if err != nil {
 		return "", err
 	}
@@ -814,25 +754,9 @@ func (s *Server) hasPendingGenerationHandoffs(ctx context.Context) (bool, error)
 }
 
 func (s *Server) hasPendingGenerationHandoffsForProfile(ctx context.Context, profileID string) (bool, error) {
-	if s.cfg.Unified != nil {
-		return s.cfg.Unified.HasPendingGenerationHandoffs(ctx, profileID)
-	}
-	rows, err := s.cfg.Store.DB().QueryContext(ctx, `SELECT operation_id FROM generation_handoffs
-		WHERE operation_id IS NOT NULL AND status IN ('applying','result_unknown') AND (?='' OR profile_id=?)`, profileID, profileID)
-	if err != nil {
-		return false, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var operationID string
-		if err := rows.Scan(&operationID); err != nil {
-			return false, err
-		}
-		if domain.HasOperationID(operationID) {
-			return true, nil
-		}
-	}
-	return false, rows.Err()
+
+	return s.store.HasPendingGenerationHandoffs(ctx, profileID)
+
 }
 
 func isPendingGenerationHandoff(row domain.GenerationHandoff) bool {
@@ -840,7 +764,7 @@ func isPendingGenerationHandoff(row domain.GenerationHandoff) bool {
 }
 
 func (s *Server) latestPendingHandoff(ctx context.Context) (domain.GenerationHandoff, bool, error) {
-	rows, err := s.generationStore().ListGenerationHandoffs(ctx)
+	rows, err := s.store.ListGenerationHandoffs(ctx)
 	if err != nil {
 		return domain.GenerationHandoff{}, false, err
 	}
@@ -901,7 +825,7 @@ func (s *Server) reconcileHandoffsLocked(ctx context.Context, force bool) {
 			return
 		}
 	}
-	rows, err := s.generationStore().ListGenerationHandoffs(ctx)
+	rows, err := s.store.ListGenerationHandoffs(ctx)
 	if err != nil {
 		s.advanceReconcileBackoff()
 		return
@@ -930,7 +854,6 @@ func (s *Server) reconcileHandoffsLocked(ctx context.Context, force bool) {
 		s.resetReconcileBackoff()
 	}
 	if resolvedAny && s.inbox != nil {
-		s.inbox.resetExtractBackoff()
 		s.inbox.Notify()
 	}
 }
@@ -947,11 +870,11 @@ func (s *Server) reconcileRegisteredHandoff(caller context.Context, row domain.G
 	reject := func(reason string) bool {
 		row.Status, row.Reason, row.ActiveCommitted = "failed", reason, false
 		row.EndedAt = float64(time.Now().UnixMilli()) / 1000
-		return s.generationStore().UpsertGenerationHandoff(ctx, row) == nil
+		return s.store.UpsertGenerationHandoff(ctx, row) == nil
 	}
 	stored := decodeHandoffPayload(row.PayloadJSON)
 	status, statusErr := readStatus()
-	p, err := s.generationStore().GetGenerationProfile(ctx, row.ProfileID, row.ProfileRevision)
+	p, err := s.store.GetGenerationProfile(ctx, row.ProfileID, row.ProfileRevision)
 	if errors.Is(err, domain.ErrNotFound) || (err == nil && p.Removed) {
 		if statusErr == nil && status.OK && status.ModelDigest != "" &&
 			status.ModelDigest != row.Digest && status.ModelDigest != stored.AppliedModelDigest {
@@ -1015,7 +938,7 @@ func handoffRejectionReason(err error) string {
 }
 
 func (s *Server) commitReconciledApplied(ctx context.Context, row *domain.GenerationHandoff, stored handoffStoredPayload, appliedDigest string, now float64) bool {
-	if err := s.generationStore().SetActiveGeneration(ctx, row.ProfileID, row.ProfileRevision); err != nil {
+	if err := s.store.SetActiveGeneration(ctx, row.ProfileID, row.ProfileRevision); err != nil {
 		return false
 	}
 	if err := s.clearStartupModelError(ctx); err != nil {
@@ -1027,7 +950,7 @@ func (s *Server) commitReconciledApplied(ctx context.Context, row *domain.Genera
 	row.Reason = ""
 	row.ActiveCommitted = true
 	row.EndedAt = now
-	if err := s.generationStore().UpsertGenerationHandoff(ctx, *row); err != nil {
+	if err := s.store.UpsertGenerationHandoff(ctx, *row); err != nil {
 		return false
 	}
 	s.freezeActiveDigest(row.ProfileID, row.ProfileRevision, appliedDigest)
@@ -1053,7 +976,7 @@ func (s *Server) expectedActiveModelDigest(ctx context.Context) (string, error) 
 	if code := s.startupModelError(); code != "" {
 		return "", fmt.Errorf("%w: %s", errExtractionPausedModelUnverified, code)
 	}
-	state, err := s.generationStore().GetGenerationConfiguration(ctx)
+	state, err := s.store.GetGenerationConfiguration(ctx)
 	if err != nil {
 		return "", err
 	}

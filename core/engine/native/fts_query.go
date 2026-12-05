@@ -11,12 +11,8 @@ type CompiledFTSQuery struct {
 	ChunkMatch         string
 	ChunkFallbackMatch string
 	FallbackTerms      []string
-	aliasTerms         []string
 	Terms              []string
 	ExactTerms         []string
-	HasInformative     bool
-	Phrase             string
-	Proximity          [][2]string
 }
 
 func ftsLiteral(term string) string { return `"` + strings.ReplaceAll(term, `"`, `""`) + `"` }
@@ -64,15 +60,11 @@ func CompileFTSQuery(rawQuery string) CompiledFTSQuery {
 	}
 	hasInformative := len(informative) > 0 || len(exact) > 0
 	terms := sampleFTSTerms(informative)
-	var fallbackTerms, aliasTerms []string
+	var fallbackTerms []string
 	if !hasInformative {
 		terms = sampleFTSTerms(single)
 	} else {
 		fallbackTerms = sampleFTSTerms(single)
-		if len(single) > 0 {
-			// Keep graph alias sampling independent of the lexical fallback.
-			aliasTerms = sampleFTSTerms(append(informative, single...))
-		}
 	}
 	exact = uniqueStrings(exact)
 	exact = exact[:min(64, len(exact))]
@@ -85,22 +77,14 @@ func CompileFTSQuery(rawQuery string) CompiledFTSQuery {
 	}
 	clauses = appendFTSTerms(clauses, terms)
 	chunkClauses = appendChunkFTSTerms(chunkClauses, terms)
-	var proximity [][2]string
-	for i := 1; i < len(terms); i++ {
-		proximity = append(proximity, [2]string{terms[i-1], terms[i]})
-	}
 	return CompiledFTSQuery{
 		Match:              strings.Join(clauses, " OR "),
 		ChunkMatch:         strings.Join(chunkClauses, " OR "),
 		Terms:              terms,
 		ExactTerms:         exact,
-		HasInformative:     hasInformative,
-		Phrase:             NormalizeText(rawQuery),
-		Proximity:          proximity,
 		FallbackMatch:      strings.Join(appendFTSTerms(nil, fallbackTerms), " OR "),
 		ChunkFallbackMatch: strings.Join(appendChunkFTSTerms(nil, fallbackTerms), " OR "),
 		FallbackTerms:      fallbackTerms,
-		aliasTerms:         aliasTerms,
 	}
 }
 

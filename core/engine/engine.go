@@ -11,7 +11,6 @@ type MemoryEngine interface {
 	Ingest(ctx context.Context, req IngestRequest) (IngestResult, error)
 	Extract(ctx context.Context, req ExtractRequest) (ExtractResult, error)
 	Search(ctx context.Context, req SearchRequest) (SearchResult, error)
-	ListItems(ctx context.Context, req ListRequest) (ListResult, error)
 	GetItem(ctx context.Context, scope Scope, itemID string) (Item, error)
 	DeleteItem(ctx context.Context, scope Scope, itemID string) error
 	Graph(ctx context.Context, req GraphRequest) (GraphPayload, error)
@@ -90,7 +89,6 @@ const (
 )
 
 type ExtractRequest struct {
-	SQLiteHandles   SQLiteHandles   `json:"-"`
 	OnGroupCommitTx OnGroupCommitTx `json:"-"`
 	// PrepareGroupCommit receives the engine's exact group membership before OnGroupCommitTx.
 	PrepareGroupCommit   func(groupKey string, entryIDs []string) error `json:"-"`
@@ -108,9 +106,8 @@ type ExtractRequest struct {
 	OnDispatched         func() error                                   `json:"-"`
 	AttemptID            string                                         `json:"attempt_id,omitempty"`
 	// Session work is identified independently of the transport attempt.
-	SessionWorkID            string `json:"session_work_id,omitempty"`
-	SessionRetryID           string `json:"session_retry_id,omitempty"`
-	PreviousSessionAttemptID string `json:"-"`
+	SessionWorkID  string `json:"session_work_id,omitempty"`
+	SessionRetryID string `json:"session_retry_id,omitempty"`
 	// Work authorization gates new model requests. Result authorization
 	// rechecks the lease, source access and actor ACL for issued requests.
 	AuthorizeSessionWork    func(context.Context) error               `json:"-"`

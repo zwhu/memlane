@@ -66,22 +66,6 @@ func (r SearchIndexRepo) DeleteSourceTx(ctx context.Context, tx *sql.Tx, dataset
 	return r.deleteTx(ctx, tx, "dataset_id=? AND source_kind=? AND "+column+"=?", dataset, kind, source)
 }
 
-// ReplaceTx replaces the indexed row and returns its new rowid.
-func (r SearchIndexRepo) ReplaceTx(ctx context.Context, tx *sql.Tx, c SearchIndexChunk) (int64, error) {
-	var id int64
-	err := tx.QueryRowContext(ctx, "SELECT chunk_rowid FROM search_chunks WHERE dataset_id=? AND chunk_rowid=?", c.DatasetID, c.ID).Scan(&id)
-	if isMissing(err) {
-		return 0, engine.ErrNotFound
-	}
-	if err != nil {
-		return 0, err
-	}
-	if err := r.deleteTx(ctx, tx, "dataset_id=? AND chunk_rowid=?", c.DatasetID, c.ID); err != nil {
-		return 0, err
-	}
-	return r.InsertTx(ctx, tx, c)
-}
-
 // predicate is built exclusively from repository-owned SQL identifiers.
 func (SearchIndexRepo) deleteTx(ctx context.Context, tx *sql.Tx, predicate string, args ...any) error {
 	if _, err := tx.ExecContext(ctx, `INSERT INTO search_fts(search_fts,rowid,`+searchIndexColumns+`)

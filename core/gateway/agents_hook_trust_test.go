@@ -158,7 +158,6 @@ func TestConnectionsNeedsHookTrustOverridesHistoricalReceiptAndCaches(t *testing
 	srv, err := gateway.NewServer(gateway.Config{
 		Store:           store,
 		Engine:          eng,
-		Projector:       eng,
 		ManagementToken: contractMgmtToken,
 		DiscoveryOptions: agents.DiscoveryOptions{
 			Home:  home,
@@ -383,7 +382,7 @@ func TestConnectionsHookBindingAgainstHistoricalReceipt(t *testing.T) {
 			}
 			eng := newContractMockEngine()
 			srv, err := gateway.NewServer(gateway.Config{
-				Store: store, Engine: eng, Projector: eng, ManagementToken: contractMgmtToken, GatewayURL: gatewayExpectation,
+				Store: store, Engine: eng, ManagementToken: contractMgmtToken, GatewayURL: gatewayExpectation,
 				DiscoveryOptions: agents.DiscoveryOptions{
 					Home: home, Kinds: []string{tc.host}, AppDirs: []string{home},
 					LookPath: func(string) (string, error) { return "", os.ErrNotExist },
@@ -666,7 +665,6 @@ func TestConnectionsStaleReceiptDowngradesAfterHookRewrite(t *testing.T) {
 	srv, err := gateway.NewServer(gateway.Config{
 		Store:           store,
 		Engine:          eng,
-		Projector:       eng,
 		ManagementToken: contractMgmtToken,
 		DiscoveryOptions: agents.DiscoveryOptions{
 			Home:    home,
@@ -815,7 +813,6 @@ done
 	srv, err := gateway.NewServer(gateway.Config{
 		Store:           store,
 		Engine:          eng,
-		Projector:       eng,
 		ManagementToken: contractMgmtToken,
 		DiscoveryOptions: agents.DiscoveryOptions{
 			Home:  home,
@@ -1714,7 +1711,7 @@ func hookConnectionHarness(t *testing.T, host string, store *domain.Store, eng *
 	profile := t.TempDir()
 	executable := writeSyntheticExecutable(t, filepath.Join(profile, "bin", "host"))
 	srv, err := gateway.NewServer(gateway.Config{
-		Store: store, Engine: eng, Projector: eng, ManagementToken: contractMgmtToken,
+		Store: store, Engine: eng, ManagementToken: contractMgmtToken,
 		DiscoveryOptions: agents.DiscoveryOptions{
 			Home: profile, Kinds: []string{host}, AppDirs: []string{profile},
 			LookPath: func(string) (string, error) { return "", os.ErrNotExist },
@@ -1819,7 +1816,7 @@ func TestCustomHookBinaryInConnectionAndConflictDiagnostics(t *testing.T) {
 	eng := newContractMockEngine()
 	selectedBinary := " "
 	server, err := gateway.NewServer(gateway.Config{
-		Store: store, Engine: eng, Projector: eng, ManagementToken: contractMgmtToken,
+		Store: store, Engine: eng, ManagementToken: contractMgmtToken,
 		HookBinaryPath: binary, HookBinaryPathFn: func(_, _ string) string { return selectedBinary },
 		DiscoveryOptions: agents.DiscoveryOptions{
 			Home: home, Kinds: []string{agents.HostCodex}, Environ: func(string) string { return "" },
@@ -1921,7 +1918,7 @@ func TestConnectionAndConflictDiagnosticsUseEachSyncedBinary(t *testing.T) {
 	}
 	eng := newContractMockEngine()
 	server, err := gateway.NewServer(gateway.Config{
-		Store: store, Engine: eng, Projector: eng, ManagementToken: contractMgmtToken,
+		Store: store, Engine: eng, ManagementToken: contractMgmtToken,
 		HookBinaryPath: "/usr/local/bin/memlane",
 		HookBinaryPathFn: func(kind, profile string) string {
 			return hooks.ReadSyncedHookBinary(cacheRoot, kind, profile)

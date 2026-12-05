@@ -11,7 +11,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/zwhu/memlane/kit/agents/bridge"
@@ -31,7 +30,6 @@ type Config struct {
 
 type Server struct {
 	exec     *Executor
-	admitted *atomic.Int32
 	auth     []byte
 	mu       sync.Mutex
 	listener *loopbackServer
@@ -61,14 +59,7 @@ func NewServer(cfg Config) (*Server, error) {
 			return nil, err
 		}
 	}
-	return &Server{exec: exec, admitted: &exec.admitted, auth: []byte("Bearer " + cfg.Token)}, nil
-}
-
-// These accessors expose the executor's state to the existing server tests.
-func (s *Server) currentLimit() int { return s.exec.currentLimit() }
-
-func (s *Server) effectiveLimitFor(active *ActiveProfile) int {
-	return s.exec.effectiveLimitFor(active)
+	return &Server{exec: exec, auth: []byte("Bearer " + cfg.Token)}, nil
 }
 
 func (s *Server) Handler() http.Handler {
@@ -217,24 +208,6 @@ func (s *Server) start(addr string) (string, *loopbackServer, error) {
 func (s *Server) StartLoopback(addr string) (string, error) {
 	actual, _, err := s.start(addr)
 	return actual, err
-}
-
-func (s *Server) ListenAndServeLoopback(ctx context.Context, addr string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	_, instance, err := s.start(addr)
-	if err != nil {
-		return err
-	}
-	select {
-	case <-ctx.Done():
-		timeout, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		return s.shutdownInstance(timeout, instance)
-	case <-instance.done:
-		return instance.serveErr
-	}
 }
 
 func (s *Server) Shutdown(ctx context.Context) error {

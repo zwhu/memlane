@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -45,7 +46,7 @@ func (c nativeToolGraphCompleter) Complete(_ context.Context, req native.Complet
 	if c.emptyGraph {
 		return native.CompletionResponse{Content: `{"entities":[],"edges":[]}`, ModelDigest: req.ExpectedModelDigest}, nil
 	}
-	return (nativeFileTestCompleter{}).Complete(context.Background(), req)
+	return (nativeGraphTestCompleter{}).Complete(context.Background(), req)
 }
 
 func newNativeToolGraphServer(t *testing.T, completer nativeToolGraphCompleter) (*gateway.Server, *domain.Store, *native.Engine) {
@@ -55,7 +56,7 @@ func newNativeToolGraphServer(t *testing.T, completer nativeToolGraphCompleter) 
 	store, err := domain.OpenStore(filepath.Join(dir, "memlane.sqlite3"))
 	require(t, err)
 	t.Cleanup(func() { require(t, store.Close()) })
-	eng, err := native.Open(ctx, native.Config{DBPath: filepath.Join(dir, "memory.sqlite3"), Completer: completer})
+	eng, err := native.OpenWithHandles(ctx, native.Config{Completer: completer}, store.SQLiteHandles())
 	require(t, err)
 	t.Cleanup(func() { require(t, eng.Close()) })
 	require(t, store.UpsertProject(ctx, domain.Project{ID: toolGraphTestProject, Name: "Tool Graph", DatasetID: toolGraphTestDataset}))
@@ -67,7 +68,7 @@ func newNativeToolGraphServer(t *testing.T, completer nativeToolGraphCompleter) 
 	}, "")
 	require(t, err)
 	require(t, store.SetActiveGeneration(ctx, profile.ProfileID, profile.Revision))
-	server, err := gateway.NewServer(gateway.Config{Store: store, Engine: eng, Models: eng, Projector: eng,
+	server, err := gateway.NewServer(gateway.Config{Store: store, Engine: eng, Models: eng,
 		ManagementToken: nativeTestManagement, AgentTokens: map[string]string{toolGraphTestAgent: toolGraphTestToken}})
 	require(t, err)
 	t.Cleanup(func() { require(t, server.Shutdown(context.Background())) })
@@ -208,18 +209,14 @@ func TestNativeToolGraphRestartLegacyEmptyGraphReceipt(t *testing.T) {
 		'$.batch_receipts[0].skipped_known', '$.batch_receipts[0].result.skipped')`, job.PayloadJSON).Scan(&job.PayloadJSON))
 	job.Status, job.EndedAt = "running", ""
 	require(t, store.UpsertToolGraphJob(ctx, job))
-	restarted, err := gateway.NewServer(gateway.Config{Store: store, Engine: eng, Projector: eng, ManagementToken: nativeTestManagement})
+	restarted, err := gateway.NewServer(gateway.Config{Store: store, Engine: eng, ManagementToken: nativeTestManagement})
 	require(t, err)
 	t.Cleanup(func() { require(t, restarted.Shutdown(context.Background())) })
 
 	after, err := store.GetToolGraphJob(ctx, "control", opID)
 	require(t, err)
-	state, err := store.GetCatalogPublishState(ctx, toolGraphTestDataset)
-	if err != nil && !errors.Is(err, domain.ErrNotFound) {
-		t.Fatal(err)
-	}
-	if after.Status != "completed" || state.Status == "pending" {
-		t.Fatalf("legacy empty graph recovery: job=%s catalog=%+v", after.Status, state)
+	if after.Status != "completed" {
+		t.Fatalf("empty graph recovery: job=%s", after.Status)
 	}
 	preview, err := eng.PreviewToolGraph(ctx, engine.ToolGraphPreviewRequest{Scope: engine.Scope{DatasetID: toolGraphTestDataset},
 		SessionIDs: []string{session}, ExpectedEntryIDs: []string{receipt.EntryID}, RequireSources: true})
@@ -227,4 +224,20 @@ func TestNativeToolGraphRestartLegacyEmptyGraphReceipt(t *testing.T) {
 	if !preview.OK || !preview.EntryCoverage[receipt.EntryID] || preview.ToolSteps != 0 {
 		t.Fatalf("recovered trace watermark = %+v", preview)
 	}
+}
+
+type nativeGraphTestCompleter struct{}
+
+func (nativeGraphTestCompleter) Complete(_ context.Context, req native.CompletionRequest) (native.CompletionResponse, error) {
+	if req.SchemaName != "GraphExtraction" {
+		return native.CompletionResponse{}, fmt.Errorf("unexpected completion schema: %s", req.SchemaName)
+	}
+	return native.CompletionResponse{
+		Content:     `{"entities":[{"name":"Store","entity_type":"component","summary":"","aliases":[]},{"name":"SQLite","entity_type":"technology","summary":"","aliases":[]}],"edges":[{"src_name":"Store","src_type":"component","dst_name":"SQLite","dst_type":"technology","rel":"uses","fact_text":"Store uses SQLite."}]}`,
+		ModelDigest: req.ExpectedModelDigest,
+	}, nil
+}
+
+func (nativeGraphTestCompleter) Probe(context.Context, engine.ProbeRequest) (engine.ProbeResult, error) {
+	return engine.ProbeResult{}, errors.New("unexpected probe")
 }

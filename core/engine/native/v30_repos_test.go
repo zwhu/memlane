@@ -43,7 +43,7 @@ func v30TestTx(t *testing.T) *sql.Tx {
 	return tx
 }
 
-func TestV30SearchIndexReplaceAndDelete(t *testing.T) {
+func TestV30SearchIndexInsertAndDelete(t *testing.T) {
 	tx := v30TestTx(t)
 	ctx := t.Context()
 	repo := SearchIndexRepo{}
@@ -51,16 +51,7 @@ func TestV30SearchIndexReplaceAndDelete(t *testing.T) {
 		DatasetID: "d", DocumentID: "a", Kind: "direct", Title: "title",
 		Text: "original", HeadingPath: "heading", SearchTerms: []string{"term"},
 	}, Synonyms: "synonym"}
-	id, err := repo.InsertTx(ctx, tx, chunk)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := repo.VerifyIntegrityTx(ctx, tx); err != nil {
-		t.Fatal(err)
-	}
-	chunk.ID, chunk.Text = id, "replacement"
-	chunk.Title, chunk.HeadingPath, chunk.Synonyms, chunk.SearchTerms = "", "", "", nil
-	if _, err := repo.ReplaceTx(ctx, tx, chunk); err != nil {
+	if _, err := repo.InsertTx(ctx, tx, chunk); err != nil {
 		t.Fatal(err)
 	}
 	if err := repo.VerifyIntegrityTx(ctx, tx); err != nil {
