@@ -61,7 +61,7 @@ echo '{"id":3,"result":{"data":[{"model":"fixed","displayName":"Fixed","supporte
 	}
 	first := save("low")
 	const target = `{"profile":{"id":"agent-codex","revision":1}}`
-	manage(t, s, "POST", "/api/generation/handoffs", target, http.StatusConflict)
+	manage(t, s, "POST", "/api/generation/activate", target, http.StatusConflict)
 	response := decodeResponse[map[string]any](t, manage(t, s, "POST", "/api/generation/validate", target, 200))
 	if response["status"] != "passed" {
 		t.Fatalf("probe: %+v", response)
@@ -75,7 +75,7 @@ echo '{"id":3,"result":{"data":[{"model":"fixed","displayName":"Fixed","supporte
 	if state.ActiveProfileID != before.ActiveProfileID || state.ActiveRevision != before.ActiveRevision {
 		t.Fatal("probe changed active")
 	}
-	manage(t, s, "POST", "/api/generation/handoffs", target, 200)
+	manage(t, s, "POST", "/api/generation/activate", target, 200)
 	state, err = store.GetGenerationState(t.Context())
 	must(t, err)
 	p, err := store.GetGenerationProfile(t.Context(), state.ActiveProfileID, state.ActiveRevision)
@@ -92,7 +92,7 @@ echo '{"id":3,"result":{"data":[{"model":"fixed","displayName":"Fixed","supporte
 	if rejected["error_code"] != "agent_model_option_unavailable" {
 		t.Fatalf("unlisted level: %+v", rejected)
 	}
-	manage(t, s, "POST", "/api/generation/handoffs", bad, 409)
+	manage(t, s, "POST", "/api/generation/activate", bad, 409)
 	state, err = store.GetGenerationState(t.Context())
 	must(t, err)
 	if state.ActiveRevision != first.Revision {

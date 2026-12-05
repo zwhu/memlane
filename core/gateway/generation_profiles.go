@@ -3,7 +3,6 @@ package gateway
 import (
 	"context"
 	"crypto/rand"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"os"
@@ -31,10 +30,6 @@ type generationView struct {
 }
 
 func (s *Server) generation(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	if hasPending, err := s.hasPendingGenerationHandoffs(ctx); err == nil && hasPending {
-		s.maybeReconcileHandoffs(ctx, false)
-	}
 	s.generationSnapshot(w, r)
 }
 
@@ -95,13 +90,10 @@ func (s *Server) generationSnapshot(w http.ResponseWriter, r *http.Request) {
 	resp := map[string]any{"state": map[string]any{"active_profile_id": state.ActiveProfileID,
 		"active_revision": state.ActiveRevision, "next_profile_id": state.NextProfileID, "next_revision": state.NextRevision,
 		"revision": state.Revision, "startup_error": startup}, "profiles": out, "model_status": model, "validations": validations,
-		"handoff_available": s.cfg.Models != nil, "output_language": outputLanguage, "detected_processing_clis": processing,
+		"output_language": outputLanguage, "detected_processing_clis": processing,
 		"agent_defaults": agentDefaults, "agent_bridges": agentBridges, "agent_catalog_kinds": catalogKinds}
 	if strings.HasSuffix(r.URL.Path, "/state") {
 		resp["active_profile_id"], resp["active_revision"] = state.ActiveProfileID, state.ActiveRevision
-	}
-	if pending, ok, err := s.latestPendingHandoff(ctx); err == nil && ok {
-		resp["active_handoff"] = publicHandoff(pending)
 	}
 	writeJSON(w, 200, resp)
 }
@@ -244,22 +236,12 @@ func (s *Server) removeProfile(w http.ResponseWriter, r *http.Request) {
 	if writeDomainError(w, err) {
 		return
 	}
-	if state.ActiveProfileID == id || state.NextProfileID == id {
+	if state.ActiveProfileID == id {
 		writeError(w, 409, "active_profile_cannot_be_removed", "selected generation profile cannot be removed")
 		return
 	}
-	pendingRef, err := s.store.HasPendingGenerationHandoffs(ctx, id)
-	if writeDomainError(w, err) {
-		return
-	}
-	if pendingRef {
-		writeError(w, 409, "pending_handoff_profile_cannot_be_removed", "profile referenced by a pending handoff cannot be removed")
-		return
-	}
 	receipt := map[string]any{"id": id, "deleted": true}
-
 	err = s.store.RemoveGenerationProfile(ctx, id, in.ProfileRevision, in.OperationID, receipt)
-
 	if writeDomainError(w, err) {
 		return
 	}
@@ -268,36 +250,6 @@ func (s *Server) removeProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(204)
-}
-
-func (s *Server) generationOperation(w http.ResponseWriter, r *http.Request) {
-	// Return only fields written by the Go gateway. Imported operation payloads
-	// can have backend diagnostics that are not part of this public receipt.
-	raw, err := s.store.GetGenerationOperation(r.Context(), r.PathValue("op"))
-	if errors.Is(err, domain.ErrNotFound) {
-		writeJSON(w, 200, map[string]bool{"recorded": false})
-		return
-	}
-	if writeDomainError(w, err) {
-		return
-	}
-	var record struct {
-		Recorded bool `json:"recorded"`
-		Result   struct {
-			ID       string         `json:"id,omitempty"`
-			Revision int            `json:"revision,omitempty"`
-			Digest   string         `json:"digest,omitempty"`
-			Deleted  bool           `json:"deleted,omitempty"`
-			Next     *generationRef `json:"next,omitempty"`
-		} `json:"result"`
-	}
-	if err := json.Unmarshal(raw, &record); err != nil || !record.Recorded ||
-		(!profileID.MatchString(record.Result.ID) && (record.Result.Next == nil || !profileID.MatchString(record.Result.Next.ID) || record.Result.Next.Revision <= 0)) {
-		writeJSON(w, 200, map[string]bool{"recorded": false})
-		return
-	}
-	record.Result.Digest = safeModelDigest(record.Result.Digest)
-	writeJSON(w, 200, record)
 }
 
 type generationRef struct {

@@ -137,13 +137,7 @@ func (s *Server) readiness(ctx context.Context, daemon map[string]any) (runtimeR
 		r.pauseReason = cmp.Or(r.pauseReason, "engine_"+r.phase)
 		return r, nil
 	}
-	pending, err := s.hasPendingGenerationHandoffs(ctx)
-	if err != nil {
-		return r, err
-	}
 	switch {
-	case pending:
-		r.status, r.engineError, r.lastError, r.pauseReason = "degraded", "model_handoff_unknown", "model_handoff_unknown", "handoff_unconfirmed"
 	case r.prepareError != "":
 		r.status, r.engineError, r.lastError, r.pauseReason = "degraded", "catalog_publish_failed", r.prepareError, r.prepareError
 	case !r.health.OK:

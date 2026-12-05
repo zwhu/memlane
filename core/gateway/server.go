@@ -90,9 +90,6 @@ type Server struct {
 	activeDigestProfileID string
 	activeDigestRevision  int
 	activeDigestValue     string
-	// Reconciliation backoff is guarded by generationMu.
-	reconcileNext    time.Time
-	reconcileBackoff time.Duration
 
 	toolGraph      toolGraphCoordinator
 	monitorHistory runtimeMonitorHistory
@@ -323,7 +320,6 @@ func (s *Server) routes() http.Handler {
 		{"GET /api/generation/snapshot", s.generationSnapshot},
 		{"GET /api/generation/agent-models", s.agentModels},
 		{"PUT /api/generation/profiles/{id}", s.saveProfile},
-		{"PUT /api/generation/next", s.activateProfile},
 		{"GET /api/agents", s.listAgents},
 		{"GET /api/connections", s.listConnections},
 		{"GET /api/connections/{id}/preview", s.previewConnection},
@@ -337,13 +333,6 @@ func (s *Server) routes() http.Handler {
 		{"GET /api/knowledge/recalls", s.knowledgeRecalls},
 		{"GET /api/knowledge/recall-counts", s.knowledgeRecalls},
 		{"POST /api/generation/profiles/{id}/delete", s.removeProfile},
-		{"POST /api/generation/validations", s.startValidation},
-		{"GET /api/generation/validations/{op}", s.generationValidation},
-		{"DELETE /api/generation/validations/{op}", s.cancelGenerationValidation},
-		{"GET /api/generation/operations/{op}", s.generationOperation},
-		{"GET /api/generation/handoffs", s.serveHandoffs},
-		{"GET /api/generation/handoffs/{op}", s.serveHandoffs},
-		{"POST /api/generation/handoffs", s.activateProfile},
 		{"GET /api/projects/{id}/forgotten", s.listForgotten},
 		{"POST /api/projects/{id}/forgotten/{memory_id}/restore", s.restoreForgotten},
 		{"PUT /api/projects/{id}/acl", s.projectACL},

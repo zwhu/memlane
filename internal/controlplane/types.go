@@ -122,7 +122,6 @@ type GenerationDirectory struct {
 	DetectedProcessingCLIs []string                        `json:"detected_processing_clis,omitempty"`
 	AgentDefaults          map[string]AgentModelDefaults   `json:"agent_defaults"`
 	AgentBridges           map[string]GenerationProfile    `json:"agent_bridges"`
-	HandoffAvailable       bool                            `json:"handoff_available"`
 	Revision               int64                           `json:"revision"`
 	Active                 *GenerationRef                  `json:"active"`
 	Next                   *GenerationRef                  `json:"next"`

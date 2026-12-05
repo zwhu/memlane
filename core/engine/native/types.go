@@ -43,14 +43,6 @@ const (
 
 type ChunkKind string
 
-type ModelHandoffStatus string
-
-const (
-	HandoffApplying         ModelHandoffStatus = "applying"
-	HandoffApplied          ModelHandoffStatus = "applied"
-	HandoffRejectedConflict ModelHandoffStatus = "rejected_conflict"
-)
-
 // Config configures a native engine instance bound to an isolated store root.
 // Construction and io.Closer lifecycle ownership belong to cmd/memlane.
 type Config struct {
@@ -123,15 +115,4 @@ type ModelRuntimeSnapshot struct {
 	OutputLanguage string
 	LastOpID       string
 	UpdatedAt      string
-}
-
-type ModelHandoffRecord struct {
-	OperationID    string
-	ConfigDigest   string
-	ModelDigest    string
-	OutputLanguage string
-	Status         ModelHandoffStatus
-	ErrorMessage   string
-	StartedAt      string
-	FinishedAt     string
 }

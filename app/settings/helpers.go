@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"net/url"
 	"time"
 
 	"github.com/egoist/mygo/ui"
@@ -33,17 +32,6 @@ func (c ProjectControlClient) requestWithTimeout(timeout time.Duration, method, 
 func (c ProjectControlClient) getGenerationDirectory(timeout time.Duration) (GenerationDirectory, error) {
 	var dir GenerationDirectory
 	return dir, c.requestWithTimeout(timeout, http.MethodGet, "/api/generation", nil, &dir)
-}
-
-func (c ProjectControlClient) getGenerationOperation(op string, out any, fetchDir bool) (GenerationDirectory, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	var dir GenerationDirectory
-	err := c.request(ctx, http.MethodGet, "/api/generation/operations/"+url.PathEscape(op), nil, out)
-	if err == nil && fetchDir {
-		err = c.request(ctx, http.MethodGet, "/api/generation", nil, &dir)
-	}
-	return dir, err
 }
 
 func (a *Controller) goTimeout(timeout time.Duration, work func(context.Context) func()) {
@@ -115,27 +103,4 @@ func paddedMetaRow(c *ui.Context, tok *kitui.Tokens, text string, color ui.Color
 	ui.Row(c).FillWidth().Padding(kitui.Sp2, kitui.Sp4).Children(func() {
 		kitui.Text(c, tok, text, kitui.RoleMeta).TextColor(color).LineHeight(1.5)
 	})
-}
-
-func runGenerationOpReview[R any](a *Controller, op string, fetchDir bool, onDone func(s *IntegrationState, recorded bool, result R, dir GenerationDirectory, err error)) {
-	client, ok := a.accessClient()
-	s := &a.integrations
-	if !ok || s.Busy || op == "" || !a.canDispatch() {
-		return
-	}
-	s.Busy = true
-	go func() {
-		var receipt struct {
-			Recorded bool `json:"recorded"`
-			Result   R    `json:"result"`
-		}
-		dir, err := client.getGenerationOperation(op, &receipt, false)
-		if err == nil && fetchDir && receipt.Recorded {
-			dir, err = client.getGenerationDirectory(20 * time.Second)
-		}
-		a.dispatch(func() {
-			s.Busy = false
-			onDone(s, receipt.Recorded, receipt.Result, dir, err)
-		})
-	}()
 }

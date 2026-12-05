@@ -14,12 +14,11 @@ import (
 
 func agentModelPickerFixture() GenerationDirectory {
 	g := GenerationDirectory{
-		Active:           &GenerationRef{ID: "agent-traex", Revision: 1},
-		Revision:         2,
-		HandoffAvailable: true,
-		AgentBridges:     map[string]GenerationProfile{},
-		AgentDefaults:    map[string]AgentModelDefaults{},
-		Profiles:         map[string][]GenerationRow{},
+		Active:        &GenerationRef{ID: "agent-traex", Revision: 1},
+		Revision:      2,
+		AgentBridges:  map[string]GenerationProfile{},
+		AgentDefaults: map[string]AgentModelDefaults{},
+		Profiles:      map[string][]GenerationRow{},
 	}
 	for kind, model := range map[string]string{"codex": "gpt-6.2-sol", "traex": "DeepSeek-V4.1-Flash", "pi": "deepseek-flash", "antigravity": "gemini-4-carbon-high"} {
 		g.AgentBridges[kind] = GenerationProfile{Mode: "agent_bridge", BridgeKind: kind, Model: model}
@@ -44,8 +43,6 @@ func TestAgentModelPickerSavesAndValidatesBeforeStandardHandoff(t *testing.T) {
 	a.dispatch = func(f func()) { updates <- f }
 	calls := make(chan string, 10)
 	ref := GenerationRef{ID: g.Active.ID, Revision: 2}
-	var handoff GenerationHandoffReceipt
-	var validationOperation string
 	a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method + " " + r.URL.Path {
 		case "GET /api/generation/agent-models":
@@ -67,7 +64,7 @@ func TestAgentModelPickerSavesAndValidatesBeforeStandardHandoff(t *testing.T) {
 			checkf(t, !(payload.Profile.MaxConcurrentRequests == nil || *payload.Profile.MaxConcurrentRequests != 3), "new revision lost its existing concurrency: %#v", payload.Profile)
 			service.Profiles[ref.ID] = append(service.Profiles[ref.ID], GenerationRow{Revision: ref.Revision, Digest: "candidate-digest", Profile: payload.Profile})
 			_ = writeJSON(w, map[string]any{"result": ref})
-		case "POST /api/generation/validations":
+		case "POST /api/generation/validate":
 			calls <- "validate"
 			var payload struct {
 				Operation string        `json:"operation_id"`
@@ -76,13 +73,8 @@ func TestAgentModelPickerSavesAndValidatesBeforeStandardHandoff(t *testing.T) {
 			_ = json.NewDecoder(r.Body).Decode(&payload)
 			checkf(t, payload.Profile == ref, "validated wrong profile: %#v", payload.Profile)
 			receipt := GenerationValidation{Status: "passed", Reference: &ref, Digest: "candidate-digest", Plain: true, Schema: true, Quality: true}
-			validationOperation = payload.Operation
 			service.Validations = map[string]GenerationValidation{payload.Operation: receipt}
-			w.WriteHeader(http.StatusAccepted)
-			_ = writeJSON(w, GenerationValidation{Status: "queued", Reference: &ref})
-		case "GET /api/generation/validations/" + validationOperation:
-			calls <- "receipt"
-			_ = writeJSON(w, service.Validations[validationOperation])
+			_ = writeJSON(w, receipt)
 		case "GET /api/generation":
 			_ = writeJSON(w, service)
 		case "POST /api/generation/activate":
@@ -94,8 +86,7 @@ func TestAgentModelPickerSavesAndValidatesBeforeStandardHandoff(t *testing.T) {
 			_ = json.NewDecoder(r.Body).Decode(&payload)
 			checkf(t, payload.Profile == ref, "activate used wrong profile: %#v", payload.Profile)
 			service.Active = &ref
-			handoff = GenerationHandoffReceipt{Operation: payload.Operation, Reference: ref, Status: "applied"}
-			_ = writeJSON(w, GenerationHandoffDirectory{Handoff: &handoff})
+			_ = writeJSON(w, map[string]any{"ok": true, "applied": true, "active_committed": true, "operation_id": payload.Operation})
 		default:
 			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(http.StatusNotFound)
@@ -127,7 +118,7 @@ func TestAgentModelPickerSavesAndValidatesBeforeStandardHandoff(t *testing.T) {
 	tt.Frame()
 	requiref(t, !(!tt.HasText("模型默认（high）") || s.AgentModelPicker.Draft.ReasoningEffort != ""), "new model did not reset current CLI effort: %v", tt.Texts())
 	clickAndDrain(t, tt, updates, "验证并启用", func() bool { return !s.Busy && s.Generation.Active != nil && *s.Generation.Active == ref })
-	require(t, !(len(calls) != 4 || <-calls != "save" || <-calls != "validate" || <-calls != "receipt" || <-calls != "apply"), "candidate was not saved, validated and activated")
+	require(t, !(len(calls) != 3 || <-calls != "save" || <-calls != "validate" || <-calls != "apply"), "candidate was not saved, validated and activated")
 	requiref(t, !(s.AgentModelPicker.ID != "" || *s.Generation.Active != ref), "activate did not activate validated candidate: state=%v", s.Generation.Active)
 	clickAndDrain(t, tt, updates, "配置模型：agent-traex", func() bool { return !s.AgentModelPicker.Loading })
 	requiref(t, !(s.AgentModelPicker.Draft.AgentModelMode != "custom" || s.AgentModelPicker.Draft.ReasoningEffort != "" || !tt.HasText("使用中 · V4 Pro · 模型默认")), "reopen did not show active custom model: %v", tt.Texts())
@@ -167,7 +158,6 @@ func TestAgentModelPickerCatalogOnlyBridgeCanUseCustomModel(t *testing.T) {
 	a := newTestHost(Config{}, nil)
 	g := GenerationDirectory{
 		AgentCatalogKinds: []string{"pi"},
-		HandoffAvailable:  true,
 	}
 	a.integrations = IntegrationState{Loaded: true, GenerationLoaded: true, Generation: g}
 	a.chooseGenerationSource("agent_bridge")

@@ -917,31 +917,15 @@ func TestContractGenerationReturnsDetectedBridgesAndDefaults(t *testing.T) {
 			t.Fatalf("PUT bridge profile %s = %d: %+v (payload=%s)", kind, saveCode, saveResp, string(profileBytes))
 		}
 	}
-	valCode, valResp := doHTTPJSON(t, srv, http.MethodPost, "/api/generation/validations",
+	valCode, valResp := doHTTPJSON(t, srv, http.MethodPost, "/api/generation/validate",
 		`{"profile":{"id":"agent-codex","revision":1},"operation_id":"op-codex-val"}`, mgmtHeaders())
-	if valCode != http.StatusAccepted || valResp["status"] != "running" || valResp["operation_id"] != "op-codex-val" {
-		t.Fatalf("POST /api/generation/validations = %d %+v", valCode, valResp)
+	if valCode != http.StatusOK || valResp["status"] != "passed" || valResp["operation_id"] != "op-codex-val" {
+		t.Fatalf("POST /api/generation/validate = %d %+v", valCode, valResp)
 	}
-	var getValCode int
-	var getValResp map[string]any
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		getValCode, getValResp = doHTTPJSON(t, srv, http.MethodGet, "/api/generation/validations/op-codex-val", "", mgmtHeaders())
-		if getValCode != http.StatusOK {
-			t.Fatalf("GET /api/generation/validations/op-codex-val = %d %+v", getValCode, getValResp)
-		}
-		if getValResp["status"] != "running" && getValResp["status"] != "queued" {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if getValResp["status"] != "passed" {
-		t.Fatalf("GET validation did not pass: %+v", getValResp)
-	}
-	getValDefaults, _ := getValResp["agent_defaults"].(map[string]any)
+	getValDefaults, _ := valResp["agent_defaults"].(map[string]any)
 	if getValDefaults["model"] != "gpt-5.4" || getValDefaults["provider"] != "openai" ||
 		getValDefaults["reasoning_effort"] != "high" || getValDefaults["service_tier"] != "fast" {
-		t.Fatalf("GET validation missing persisted agent_defaults: %+v", getValResp)
+		t.Fatalf("POST validation missing persisted agent_defaults: %+v", valResp)
 	}
 
 	// Verify GET /api/generation exposes validations["op-codex-val"].agent_defaults matching top-level agent_defaults["codex"].

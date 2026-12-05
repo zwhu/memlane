@@ -451,27 +451,12 @@ func TestNativeBridgeSharesCompletionSlots(t *testing.T) {
 
 	handler := gw.Handler()
 	const candidate = `{"profile_id":"candidate","revision":1}`
-	accepted := nativeHandlerRequest(t, handler, "POST", "/api/generation/validations", candidate, http.StatusAccepted)
-	op, _ := accepted["operation_id"].(string)
-	if op == "" {
-		t.Fatalf("missing validation operation: %v", accepted)
+	result := nativeHandlerRequest(t, handler, "POST", "/api/generation/validate", candidate, http.StatusOK)
+	if result["status"] != "passed" || result["plain_passed"] != true ||
+		result["schema_passed"] != true || result["quality_passed"] != true || probeCalls.Load() != 3 {
+		t.Fatalf("in-process candidate validation = %v, executor calls = %d", result, probeCalls.Load())
 	}
-	for {
-		result := nativeHandlerRequest(t, handler, "GET", "/api/generation/validations/"+op, "", http.StatusOK)
-		if result["status"] != "running" {
-			if result["status"] != "passed" || result["plain_passed"] != true ||
-				result["schema_passed"] != true || result["quality_passed"] != true || probeCalls.Load() != 3 {
-				t.Fatalf("in-process candidate validation = %v, executor calls = %d", result, probeCalls.Load())
-			}
-			break
-		}
-		select {
-		case <-ctx.Done():
-			t.Fatalf("candidate validation did not finish: %v", result)
-		case <-time.After(10 * time.Millisecond):
-		}
-	}
-	nativeHandlerRequest(t, handler, "POST", "/api/generation/handoffs", candidate, http.StatusOK)
+	nativeHandlerRequest(t, handler, "POST", "/api/generation/activate", candidate, http.StatusOK)
 	state, err := store.GetGenerationConfiguration(ctx)
 	require(t, err)
 	if state.ActiveProfileID != "candidate" || state.ActiveRevision != 1 {
@@ -678,7 +663,7 @@ func TestDaemonIgnoresLegacyEmbeddingConfigGracefully(t *testing.T) {
 	}
 }
 
-func TestNativeTimeline2ReconcileOutsideStartupHydratesModelConfig(t *testing.T) {
+func TestNativeTimeline2ActivateAndRestartHydratesModelConfig(t *testing.T) {
 	for _, language := range []string{"zh-CN", "en"} {
 		t.Run(language, func(t *testing.T) {
 			ctx := t.Context()
@@ -690,34 +675,11 @@ func TestNativeTimeline2ReconcileOutsideStartupHydratesModelConfig(t *testing.T)
 				ProfileID: "target", Revision: 1, Mode: "agent_bridge", BridgeKind: agents.HostTraeX, Model: "target-model",
 			}, "")
 			require(t, err)
-			require(t, store.UpsertGenerationHandoff(ctx, domain.GenerationHandoff{
-				OperationID: "op1", ProfileID: profile.ProfileID, ProfileRevision: profile.Revision,
-				Digest: profile.Digest, Status: "result_unknown",
-			}))
-			state, err := store.GetGenerationConfiguration(ctx)
-			require(t, err)
-			if state.ActiveProfileID != "" {
-				t.Fatalf("active profile before reconciliation = %q", state.ActiveProfileID)
-			}
+			require(t, store.SetActiveGeneration(ctx, profile.ProfileID, profile.Revision))
 
 			cfg := native.Config{
 				StorePath: root, Completer: nativeTimeline2Completer{},
 			}
-			initial, err := native.OpenWithHandles(ctx, cfg, store.SQLiteHandles())
-			require(t, err)
-			t.Cleanup(func() { require(t, initial.Close()) })
-			applied, err := initial.ApplyModel(ctx, engine.ApplyModelRequest{
-				OperationID: "op1", OutputLanguage: "zh-CN",
-				GenerationConfig: map[string]any{
-					"mode": "agent_bridge", "model": "target-model", "bridge_kind": agents.HostTraeX, "endpoint": gateway.InProcessBridgeEndpoint,
-				},
-			})
-			require(t, err)
-			if !applied.OK || !applied.Applied {
-				t.Fatalf("initial apply = %+v", applied)
-			}
-			require(t, initial.Close())
-
 			eng, err := native.OpenWithHandles(ctx, cfg, store.SQLiteHandles())
 			require(t, err)
 			t.Cleanup(func() { require(t, eng.Close()) })
@@ -726,14 +688,7 @@ func TestNativeTimeline2ReconcileOutsideStartupHydratesModelConfig(t *testing.T)
 			})
 			require(t, err)
 			t.Cleanup(func() { require(t, srv.Shutdown(context.Background())) })
-			nativeHandlerRequest(t, srv.Handler(), "GET", "/api/generation", "", 200)
-			row, err := store.GetGenerationHandoff(ctx, "op1")
-			require(t, err)
-			state, err = store.GetGenerationConfiguration(ctx)
-			require(t, err)
-			if row.Status != "applied" || !row.ActiveCommitted || state.ActiveProfileID != "target" {
-				t.Fatalf("reconciled handoff = %+v, active = %q", row, state.ActiveProfileID)
-			}
+			require(t, srv.ApplyActiveGeneration(ctx))
 
 			require(t, store.UpsertProject(ctx, domain.Project{ID: "ds", DatasetID: "ds", Name: "Project"}))
 			scope := engine.Scope{DatasetID: "ds"}
@@ -748,7 +703,7 @@ func TestNativeTimeline2ReconcileOutsideStartupHydratesModelConfig(t *testing.T)
 			})
 			require(t, err)
 			if !out.OK {
-				t.Fatalf("extraction after reconciliation = %+v", out)
+				t.Fatalf("extraction after startup hydration = %+v", out)
 			}
 		})
 	}

@@ -9,7 +9,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/zwhu/memlane/core/domain"
@@ -18,72 +18,14 @@ import (
 
 var receiptCode = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
 
-const (
-	defaultValidationBudget    = 360 * time.Second
-	cancelValidationWaitBudget = 15 * time.Second
-)
+const defaultValidationBudget = 360 * time.Second
 
 type activeValidation struct {
 	operationID string
-	reference   generationRef
-	digest      string
-	startedAt   float64
-
-	cancel context.CancelFunc
-	done   chan struct{}
-
-	mu                 sync.Mutex
-	phase              string
-	cancelReason       string
-	localProcessExited bool
-}
-
-func (av *activeValidation) setPhase(phase string) {
-	av.mu.Lock()
-	av.phase = phase
-	av.mu.Unlock()
-}
-
-func (av *activeValidation) requestCancel(reason string) {
-	av.mu.Lock()
-	if av.cancelReason == "" {
-		av.cancelReason = reason
-	}
-	av.mu.Unlock()
-	av.cancel()
-}
-
-func (av *activeValidation) getCancelReason() string {
-	av.mu.Lock()
-	defer av.mu.Unlock()
-	return av.cancelReason
-}
-
-func (av *activeValidation) setLocalProcessExited(exited bool) {
-	av.mu.Lock()
-	av.localProcessExited = exited
-	av.mu.Unlock()
-}
-
-func (av *activeValidation) isLocalProcessExited() bool {
-	av.mu.Lock()
-	defer av.mu.Unlock()
-	return av.localProcessExited
-}
-
-func (av *activeValidation) view() validationView {
-	av.mu.Lock()
-	phase := av.phase
-	av.mu.Unlock()
-	return validationView{
-		OperationID:     av.operationID,
-		Phase:           phase,
-		StartedAt:       av.startedAt,
-		DeadlineSeconds: int(defaultValidationBudget / time.Second),
-		Reference:       av.reference,
-		Digest:          av.digest,
-		Status:          "running",
-	}
+	profileID   string
+	cancel      context.CancelFunc
+	done        chan struct{}
+	shutdown    atomic.Bool
 }
 
 func (s *Server) beginValidationShutdown() []*activeValidation {
@@ -95,7 +37,8 @@ func (s *Server) beginValidationShutdown() []*activeValidation {
 	}
 	s.validationMu.Unlock()
 	for _, av := range active {
-		av.requestCancel("shutdown")
+		av.shutdown.Store(true)
+		av.cancel()
 	}
 	return active
 }
@@ -112,10 +55,7 @@ func waitActiveValidations(ctx context.Context, active []*activeValidation) erro
 }
 
 type validationView struct {
-	OperationID        string                  `json:"-"`
-	Phase              string                  `json:"phase,omitempty"`
-	StartedAt          float64                 `json:"started_at,omitempty"`
-	DeadlineSeconds    int                     `json:"deadline_seconds,omitempty"`
+	OperationID        string                  `json:"operation_id,omitempty"`
 	Digest             string                  `json:"digest"`
 	RegisteredRevision int                     `json:"registered_revision"`
 	Status             string                  `json:"status"`
@@ -189,53 +129,6 @@ func (s *Server) generationValidations(ctx context.Context, secrets []string) (m
 	return out, nil
 }
 
-func writeValidationNotFound(w http.ResponseWriter) {
-	writeError(w, http.StatusNotFound, "generation_validation_not_found", "validation not found")
-}
-
-func (s *Server) validationByOperation(op string) *activeValidation {
-	s.validationMu.Lock()
-	defer s.validationMu.Unlock()
-	return s.activeValidations[op]
-}
-
-func (s *Server) readValidationRecord(w http.ResponseWriter, ctx context.Context, op string) (domain.GenerationValidation, []string, bool) {
-	record, err := s.store.GetGenerationValidation(ctx, op)
-	if errors.Is(err, domain.ErrNotFound) {
-		writeValidationNotFound(w)
-		return record, nil, false
-	}
-	if writeDomainError(w, err) {
-		return record, nil, false
-	}
-	secrets, err := s.distinctGenerationSecrets(ctx)
-	return record, secrets, !writeDomainError(w, err)
-}
-
-func (s *Server) generationValidation(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	op := r.PathValue("op")
-	if !modelDigest.MatchString(op) {
-		writeValidationNotFound(w)
-		return
-	}
-	av := s.validationByOperation(op)
-	if av != nil {
-		writeJSON(w, 200, av.view())
-		return
-	}
-	record, secrets, ok := s.readValidationRecord(w, ctx, op)
-	if !ok {
-		return
-	}
-	view := validationViewFromRecord(record, secrets)
-	if view.OperationID != op {
-		writeValidationNotFound(w)
-		return
-	}
-	writeJSON(w, 200, view)
-}
-
 func cleanReceipt(value string, secrets ...string) string {
 	if !receiptCode.MatchString(value) {
 		return ""
@@ -259,50 +152,50 @@ func safeModelDigest(value string, secrets ...string) string {
 	return ""
 }
 
-type preparedValidation struct {
-	profile  domain.GenerationProfile
-	provider string
-	endpoint string
-	key      string
-	av       *activeValidation
-	probeCtx context.Context
+func (s *Server) finishActiveValidation(av *activeValidation) {
+	s.validationMu.Lock()
+	if s.activeValidations[av.operationID] == av {
+		delete(s.activeValidations, av.operationID)
+	}
+	close(av.done)
+	s.validationMu.Unlock()
 }
 
-func (s *Server) prepareValidation(w http.ResponseWriter, r *http.Request, async bool) (*preparedValidation, bool) {
+// validateProfileSync runs the 3-stage Prober (and 2A Agent CLI Bridge probe)
+// synchronously, honoring HTTP request context cancellation and server shutdown.
+func (s *Server) validateProfileSync(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.Models == nil {
 		writeError(w, 503, "generation_validation_unavailable", "model validation unavailable")
-		return nil, false
+		return
 	}
 	var in profileSelection
 	if !s.decodeBody(w, r, &in) {
-		return nil, false
+		return
 	}
 	ctx := r.Context()
 
-	// Hold generationMu only for reading state, profile snapshot, and credentials.
-	// Release it before checking/registering validation execution or probing models.
 	s.generationMu.Lock()
 	if _, err := s.generationStateAt(ctx, in.ExpectedRevision); err != nil {
 		s.generationMu.Unlock()
 		writeDomainError(w, err)
-		return nil, false
+		return
 	}
 	if in.OperationID != "" && !profileID.MatchString(in.OperationID) {
 		s.generationMu.Unlock()
 		writeDomainError(w, domain.ErrInvalidArgument)
-		return nil, false
+		return
 	}
 	p, err := s.selectedProfile(ctx, in)
 	if err != nil {
 		s.generationMu.Unlock()
 		writeDomainError(w, err)
-		return nil, false
+		return
 	}
 	provider, endpoint, key, err := s.modelConnection(p)
 	if err != nil {
 		s.generationMu.Unlock()
 		writeError(w, 503, "generation_credential_unavailable", "model credential unavailable")
-		return nil, false
+		return
 	}
 	s.generationMu.Unlock()
 
@@ -313,14 +206,14 @@ func (s *Server) prepareValidation(w http.ResponseWriter, r *http.Request, async
 		secrets, secErr := s.distinctGenerationSecrets(ctx)
 		if secErr != nil {
 			writeDomainError(w, secErr)
-			return nil, false
+			return
 		}
 		if key != "" {
 			secrets = append(secrets, key)
 		}
 		if !modelDigest.MatchString(op) || containsCredential(op, secrets) {
 			writeDomainError(w, domain.ErrInvalidArgument)
-			return nil, false
+			return
 		}
 	}
 
@@ -328,7 +221,7 @@ func (s *Server) prepareValidation(w http.ResponseWriter, r *http.Request, async
 	if s.validationClosing {
 		s.validationMu.Unlock()
 		writeError(w, 503, "generation_validation_unavailable", "model validation unavailable")
-		return nil, false
+		return
 	}
 	if s.activeValidations == nil {
 		s.activeValidations = make(map[string]*activeValidation)
@@ -336,76 +229,39 @@ func (s *Server) prepareValidation(w http.ResponseWriter, r *http.Request, async
 	if _, exists := s.activeValidations[op]; exists {
 		s.validationMu.Unlock()
 		writeError(w, 409, "operation_id_conflict", "validation operation already in progress")
-		return nil, false
+		return
 	}
 	for _, existing := range s.activeValidations {
-		if existing.reference.ID == p.ProfileID {
+		if existing.profileID == p.ProfileID {
 			s.validationMu.Unlock()
 			writeError(w, 409, "validation_in_progress", "validation already in progress for this profile")
-			return nil, false
+			return
 		}
 	}
 	if _, err := s.store.GetGenerationValidation(ctx, op); err == nil {
 		s.validationMu.Unlock()
 		writeError(w, 409, "operation_id_conflict", "validation operation already recorded")
-		return nil, false
+		return
 	} else if !errors.Is(err, domain.ErrNotFound) {
 		s.validationMu.Unlock()
 		writeDomainError(w, err)
-		return nil, false
+		return
 	}
-	parentCtx := context.Background()
-	if !async {
-		parentCtx = ctx
-	}
-	probeCtx, cancel := context.WithTimeout(parentCtx, defaultValidationBudget)
-	av := &activeValidation{
-		operationID: op,
-		reference:   generationRef{p.ProfileID, p.Revision},
-		digest:      p.Digest,
-		startedAt:   monitorUnix(time.Now()),
-		cancel:      cancel,
-		done:        make(chan struct{}),
-		phase:       "prepare",
-	}
+	probeCtx, cancel := context.WithTimeout(ctx, defaultValidationBudget)
+	av := &activeValidation{operationID: op, profileID: p.ProfileID, cancel: cancel, done: make(chan struct{})}
 	s.activeValidations[op] = av
 	s.validationMu.Unlock()
-
-	return &preparedValidation{
-		profile:  p,
-		provider: provider,
-		endpoint: endpoint,
-		key:      key,
-		av:       av,
-		probeCtx: probeCtx,
-	}, true
-}
-
-func (s *Server) finishActiveValidation(av *activeValidation) {
-	s.validationMu.Lock()
-	if s.activeValidations[av.operationID] == av {
-		delete(s.activeValidations, av.operationID)
-	}
-	close(av.done)
-	s.validationMu.Unlock()
-}
-
-func (s *Server) executeValidation(pv *preparedValidation) (engine.ProbeResult, *agentModelDefaultsView, error) {
-	p := pv.profile
-	av := pv.av
-	probeCtx := pv.probeCtx
-	defer av.cancel()
+	defer cancel()
 	defer s.finishActiveValidation(av)
 
 	capacity := 0
 	if p.MaxConcurrentRequests != nil {
 		capacity = *p.MaxConcurrentRequests
 	}
-	backend := pv.provider
+	backend := provider
 	if p.BridgeKind != "" {
 		backend = p.BridgeKind
 	}
-	probeEndpoint, probeKey := pv.endpoint, pv.key
 
 	probeExited := true
 	var selectionError string
@@ -429,7 +285,6 @@ func (s *Server) executeValidation(pv *preparedValidation) (engine.ProbeResult, 
 	} else if probeCtx.Err() != nil {
 		probeErr = probeCtx.Err()
 	} else {
-		av.setPhase("probe")
 		res, probeErr = s.cfg.Models.ProbeModel(probeCtx, engine.ProbeRequest{
 			Model:                 p.Model,
 			GenerationMode:        p.Mode,
@@ -438,7 +293,7 @@ func (s *Server) executeValidation(pv *preparedValidation) (engine.ProbeResult, 
 			ReasoningEffort:       p.ReasoningEffort,
 			SelectionDigest:       p.Digest,
 			BackendKind:           backend,
-			Environment:           probeEnvironment(p, pv.provider, probeEndpoint, probeKey),
+			Environment:           probeEnvironment(p, provider, endpoint, key),
 			Runtime:               maps.Clone(s.cfg.ProbeRuntime),
 			MaxConcurrentRequests: capacity,
 		})
@@ -446,24 +301,20 @@ func (s *Server) executeValidation(pv *preparedValidation) (engine.ProbeResult, 
 			(probeErr == nil || !strings.Contains(probeErr.Error(), "_process_cleanup_unknown"))
 	}
 
-	av.setPhase("cleanup")
-	exited := probeExited
-	av.setLocalProcessExited(exited)
-
-	secrets := []string{pv.key, probeKey}
+	secrets := []string{key}
 	res.Status = cleanReceipt(res.Status, secrets...)
 	res.ErrorCode = cleanReceipt(res.ErrorCode, secrets...)
 	res.StructuredMode = cleanReceipt(res.StructuredMode, secrets...)
 
 	status, code, preservePassed := "", "", true
-	switch reason := av.getCancelReason(); {
-	case reason == "shutdown":
+	switch {
+	case av.shutdown.Load():
 		if probeErr != nil || res.Status != "passed" {
 			status, code = "result_unknown", "validation_owner_interrupted"
 		}
-	case !exited:
+	case !probeExited:
 		status, code = "result_unknown", "validation_cleanup_unconfirmed"
-	case reason == "user" || errors.Is(probeErr, context.Canceled) || errors.Is(probeCtx.Err(), context.Canceled):
+	case errors.Is(probeErr, context.Canceled) || errors.Is(probeCtx.Err(), context.Canceled):
 		if probeErr != nil || res.Status != "passed" {
 			status, code = "failed", "validation_interrupted"
 		}
@@ -496,8 +347,8 @@ func (s *Server) executeValidation(pv *preparedValidation) (engine.ProbeResult, 
 		want := map[string]string{
 			"contract":        "ollama-native-nonce-v1",
 			"status":          "verified",
-			"model":           qualifiedModel(pv.provider, p.Model),
-			"endpoint_sha256": digest([]byte(probeEndpoint)),
+			"model":           qualifiedModel(provider, p.Model),
+			"endpoint_sha256": digest([]byte(endpoint)),
 		}
 		evidence, ok := res.Details["native_schema_evidence"].(map[string]any)
 		matches := ok && len(evidence) == len(want)
@@ -512,11 +363,9 @@ func (s *Server) executeValidation(pv *preparedValidation) (engine.ProbeResult, 
 	}
 	raw, _ := json.Marshal(payload)
 
-	// Persist terminal state with WithoutCancel BEFORE removing from activeValidations
-	// and closing av.done so GET never sees a transient 404 window.
 	persistCtx, persistCancel := context.WithTimeout(context.WithoutCancel(probeCtx), 5*time.Second)
-	record := domain.GenerationValidation{
-		OperationID:     av.operationID,
+	saved, persistErr := s.store.RecordGenerationValidationAutoRevision(persistCtx, domain.GenerationValidation{
+		OperationID:     op,
 		ProfileID:       p.ProfileID,
 		ProfileRevision: p.Revision,
 		Digest:          p.Digest,
@@ -527,85 +376,16 @@ func (s *Server) executeValidation(pv *preparedValidation) (engine.ProbeResult, 
 		StructuredMode:  res.StructuredMode,
 		ErrorCode:       res.ErrorCode,
 		PayloadJSON:     string(raw),
-	}
-	_, persistErr := s.store.RecordGenerationValidationAutoRevision(persistCtx, record, preservePassed)
+	}, preservePassed)
 	persistCancel()
-
-	return res, payload.AgentDefaults, persistErr
-}
-
-func (s *Server) validateProfileSync(w http.ResponseWriter, r *http.Request) {
-	pv, ok := s.prepareValidation(w, r, false)
-	if !ok {
-		return
-	}
-	res, validatedDefaults, persistErr := s.executeValidation(pv)
-	if persistErr != nil {
-		writeDomainError(w, persistErr)
+	if writeDomainError(w, persistErr) {
 		return
 	}
 	writeJSON(w, 200, struct {
-		engine.ProbeResult
-		AgentDefaults *agentModelDefaultsView `json:"agent_defaults,omitempty"`
-		OperationID   string                  `json:"operation_id"`
-		Result        map[string]string       `json:"result"`
-	}{res, validatedDefaults, pv.av.operationID, map[string]string{"operation_id": pv.av.operationID}})
-}
-
-func (s *Server) startValidation(w http.ResponseWriter, r *http.Request) {
-	pv, ok := s.prepareValidation(w, r, true)
-	if !ok {
-		return
-	}
-	view := pv.av.view()
-	go func() {
-		_, _, _ = s.executeValidation(pv)
-	}()
-	writeJSON(w, http.StatusAccepted, struct {
 		validationView
-		OperationID string            `json:"operation_id"`
-		Result      map[string]string `json:"result"`
+		Result map[string]string `json:"result"`
 	}{
-		validationView: view,
-		OperationID:    pv.av.operationID,
-		Result:         map[string]string{"operation_id": pv.av.operationID, "status": view.Status},
+		validationView: validationViewFromRecord(saved, secrets),
+		Result:         map[string]string{"operation_id": op},
 	})
-}
-
-func (s *Server) cancelGenerationValidation(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	op := r.PathValue("op")
-	if !modelDigest.MatchString(op) {
-		writeValidationNotFound(w)
-		return
-	}
-	av := s.validationByOperation(op)
-	if av != nil {
-		av.requestCancel("user")
-		waitTimer := time.NewTimer(cancelValidationWaitBudget)
-		defer waitTimer.Stop()
-		exited := false
-		select {
-		case <-av.done:
-			exited = av.isLocalProcessExited()
-		case <-waitTimer.C:
-		case <-ctx.Done():
-			return
-		}
-		writeValidationCancel(w, op, exited)
-		return
-	}
-	record, secrets, ok := s.readValidationRecord(w, ctx, op)
-	if !ok {
-		return
-	}
-	if safeModelDigest(record.OperationID, secrets...) != op {
-		writeValidationNotFound(w)
-		return
-	}
-	writeValidationCancel(w, op, record.ErrorCode != "validation_cleanup_unconfirmed")
-}
-
-func writeValidationCancel(w http.ResponseWriter, op string, exited bool) {
-	writeJSON(w, http.StatusOK, map[string]any{"result": map[string]any{"operation_id": op, "local_process_exited": exited}})
 }

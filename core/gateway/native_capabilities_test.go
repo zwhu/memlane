@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"testing"
 
-	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/engine"
 )
 
@@ -32,13 +31,11 @@ func (e *unsupportedToolGraphWorkerStub) Extract(context.Context, engine.Extract
 func TestNativeCapabilityReadiness(t *testing.T) {
 	for _, tc := range []struct {
 		name, mode, status, healthError, monitorError, pause string
-		ok, handoff, startupFailure                          bool
+		ok, startupFailure                                   bool
 	}{
 		{name: "setup", mode: engine.HealthModeSetupReady, status: "ready", ok: true, pause: "no_active_profile"},
 		{name: "active", mode: engine.HealthModeReady, status: "ready", ok: true},
 		{name: "storage", status: "degraded", healthError: "storage failed", monitorError: "storage failed"},
-		{name: "handoff", mode: engine.HealthModeSetupReady, status: "degraded", ok: true, handoff: true, startupFailure: true,
-			healthError: "model_handoff_unknown", monitorError: "model_handoff_unknown", pause: "handoff_unconfirmed"},
 		{name: "startup preparation", mode: engine.HealthModeSetupReady, status: "degraded", ok: true, startupFailure: true,
 			healthError: "catalog_publish_failed", monitorError: "startup catalog failed", pause: "startup catalog failed"},
 	} {
@@ -49,13 +46,10 @@ func TestNativeCapabilityReadiness(t *testing.T) {
 			if !tc.ok {
 				eng.err = errors.New(tc.healthError)
 			}
-			s, store, _ := testServer(t, func(c *Config) {
+			s, _, _ := testServer(t, func(c *Config) {
 				c.Engine = eng
 			})
 			ctx := t.Context()
-			if tc.handoff {
-				must(t, store.UpsertGenerationHandoff(ctx, domain.GenerationHandoff{OperationID: "pending", Status: "result_unknown"}))
-			}
 			if tc.startupFailure {
 				s.RecordStartupPrepareFailure(ctx, errors.New("startup catalog failed"))
 			}

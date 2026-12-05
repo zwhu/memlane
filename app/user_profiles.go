@@ -2,12 +2,12 @@ package app
 
 import (
 	"context"
-	kitui "github.com/zwhu/memlane/kit/ui"
+	"crypto/rand"
 	"time"
 
 	"github.com/zwhu/memlane/app/reading"
 	"github.com/zwhu/memlane/app/settings"
-	"github.com/zwhu/memlane/internal/controlplane"
+	kitui "github.com/zwhu/memlane/kit/ui"
 )
 
 type userProfileDocument = reading.ProfileDocument
@@ -171,7 +171,7 @@ func (a *App) userProfileAction(p userProfile, action, body string) {
 		a.refreshUserProfiles()
 		return
 	}
-	operation := controlplane.NewUIOperationID()
+	operation := "ui-" + rand.Text()
 	s.Busy, s.Message = true, ""
 	control := ProjectControlClient{Config: *a.Config.ProjectControl, HTTP: a.Client.HTTP}
 	if action == "generate" || action == "import" {

@@ -447,8 +447,6 @@ func TestUnifiedGatewayEndToEndSingleDB(t *testing.T) {
 	request("POST", "/api/generation/profiles", management, map[string]any{
 		"profile_id": "next", "mode": "agent_bridge", "bridge_kind": "codex", "model": "next-test-model", "operation_id": "save-next",
 	}, 201, nil)
-	request("GET", "/api/generation/operations/save-next", management, nil, 200, nil)
-	request("PUT", "/api/generation/next", management, map[string]any{"profile_id": "next", "revision": 1, "operation_id": "select-next"}, 200, nil)
 	request("POST", "/api/generation/activate", management, map[string]any{"profile_id": "next", "revision": 1, "operation_id": "activate-next"}, 200, nil)
 	request("GET", "/api/generation/state", management, nil, 200, &active)
 	if active.Profile != "next" {

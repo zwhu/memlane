@@ -387,9 +387,8 @@ func TestGenerationAgentApplyClearedOnErrorAndNavigation(t *testing.T) {
 			w.Write([]byte(`{"result":{"id":"prov-1","revision":1}}`))
 		case r.Method == "GET" && r.URL.Path == "/api/generation":
 			json.NewEncoder(w).Encode(GenerationDirectory{
-				Revision:         2,
-				HandoffAvailable: false,
-				Active:           &GenerationRef{ID: "existing-codex", Revision: 1},
+				Revision: 2,
+				Active:   &GenerationRef{ID: "existing-codex", Revision: 1},
 				Profiles: map[string][]GenerationRow{
 					"prov-1": {{
 						Revision: 1,
@@ -399,11 +398,7 @@ func TestGenerationAgentApplyClearedOnErrorAndNavigation(t *testing.T) {
 				},
 				Validations: map[string]GenerationValidation{},
 			})
-		case r.Method == "PUT" && r.URL.Path == "/api/generation/next":
-			nextRequests.Add(1)
-			w.WriteHeader(200)
-			w.Write([]byte(`{}`))
-		case strings.Contains(r.URL.Path, "/api/generation/handoffs"):
+		case r.Method == "POST" && r.URL.Path == "/api/generation/activate":
 			handoffRequests.Add(1)
 			w.WriteHeader(200)
 			w.Write([]byte(`{}`))

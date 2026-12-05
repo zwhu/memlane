@@ -136,7 +136,7 @@ func TestFirstRuntimeHelperProcess(t *testing.T) {
 			state, stateErr := db.GetGenerationConfiguration(r.Context())
 			if json.NewDecoder(r.Body).Decode(&request) != nil || cfgErr != nil || !cfg.First.Setup ||
 				stateErr != nil || state.Revision != request.Expected || request.Operation == "" ||
-				request.ID != state.NextProfileID || request.Revision != state.NextRevision {
+				request.ID == "" || request.Revision <= 0 {
 				http.Error(w, "invalid activation request", http.StatusBadRequest)
 				return
 			}

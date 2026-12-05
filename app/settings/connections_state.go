@@ -2,6 +2,7 @@ package settings
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -99,7 +100,7 @@ func (s *IntegrationState) syncHostVersions(rows []AgentConnection) {
 	}
 }
 
-func integrationOperation() string { return controlplane.NewUIOperationID() }
+func integrationOperation() string { return "ui-" + rand.Text() }
 func connectionActionPath(id, a string) string {
 	return "/api/connections/" + url.PathEscape(id) + "/" + a
 }

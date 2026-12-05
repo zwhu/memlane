@@ -34,143 +34,76 @@ func generationPollingApp(t *testing.T, handler http.HandlerFunc) (*testHost, ch
 	return a, updates
 }
 
-func TestGenerationPollingReceivesOriginalTerminalAfterNinetyRunningReads(t *testing.T) {
-	var reads, mutations atomic.Int32
-	a, updates := generationPollingApp(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != "GET" {
-			mutations.Add(1)
-			http.Error(w, "unexpected mutation", 500)
-			return
-		}
-		if r.URL.Path == "/api/generation" {
-			writeJSON(w, GenerationDirectory{})
-			return
-		}
-		status := "running"
-		if reads.Add(1) > 90 {
-			status = "passed"
-		}
-		writeJSON(w, GenerationValidation{Status: status, Plain: true, Schema: true, Quality: true})
-	})
-	a.pollGenerationValidationWithTiming("ui-long-validation", time.Nanosecond, 5*time.Second)
-	deadline := time.After(5 * time.Second)
-	for a.integrations.Validation.Status != "passed" {
-		select {
-		case fn := <-updates:
-			fn()
-		case <-deadline:
-			t.Fatal("observation ended before the original terminal receipt")
-		}
-	}
-	require(t, !(reads.Load() != 91 || mutations.Load() != 0 || a.integrations.Message != ""), "terminal reconciliation repeated a model operation")
-}
-
-func TestGenerationPollingDeadlineKeepsOriginalOperationWithoutCancellingModel(t *testing.T) {
-	var mutations atomic.Int32
-	a, updates := generationPollingApp(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != "GET" {
-			mutations.Add(1)
-		}
-		writeJSON(w, GenerationValidation{Status: "running"})
-	})
-	a.pollGenerationValidationWithTiming("ui-long-validation", time.Hour, 30*time.Millisecond)
-	deadline := time.After(3 * time.Second)
-	for !strings.Contains(a.integrations.Error, "核对原验证") {
-		select {
-		case fn := <-updates:
-			fn()
-		case <-deadline:
-			t.Fatal("observation expiry did not explain how to reconcile the original receipt")
-		}
-	}
-	require(t, !(mutations.Load() != 0 || a.integrations.Validation.Status != "running" || a.integrations.ValidationOperation != "ui-long-validation"), "observation expiry changed or cancelled the backend operation")
-}
-
-func TestCancelGenerationValidationHandlesExitUnconfirmedAnd404(t *testing.T) {
-	t.Run("local_process_exited true transitions to interrupted", func(t *testing.T) {
-		prevInterval := generationValidationPollInterval
-		generationValidationPollInterval = time.Millisecond
-		t.Cleanup(func() { generationValidationPollInterval = prevInterval })
-
-		var deleted atomic.Bool
+func TestValidateGenerationSynchronousSuccessAndClientCancel(t *testing.T) {
+	t.Run("synchronous validate completes and refreshes directory", func(t *testing.T) {
+		var postCount atomic.Int32
+		ref := GenerationRef{ID: "p1", Revision: 1}
+		row := GenerationRow{Revision: 1, Digest: "d1", Profile: GenerationProfile{Mode: "provider", Provider: "ollama", Model: "qwen3", Endpoint: "http://127.0.0.1:11434"}}
 		a, updates := generationPollingApp(t, func(w http.ResponseWriter, r *http.Request) {
-			switch {
-			case r.Method == http.MethodDelete && r.URL.Path == "/api/generation/validations/ui-long-validation":
-				deleted.Store(true)
-				json.NewEncoder(w).Encode(map[string]any{
-					"result": map[string]any{"operation_id": "ui-long-validation", "local_process_exited": true},
+			switch r.Method + " " + r.URL.Path {
+			case "POST /api/generation/validate":
+				postCount.Add(1)
+				writeJSON(w, GenerationValidation{Status: "passed", Reference: &ref, Digest: "d1", Plain: true, Schema: true, Quality: true})
+			case "GET /api/generation":
+				writeJSON(w, GenerationDirectory{
+					Profiles:    map[string][]GenerationRow{"p1": {row}},
+					Validations: map[string]GenerationValidation{"op": {Status: "passed", Digest: "d1", Plain: true, Schema: true, Quality: true}},
 				})
-			case r.Method == http.MethodGet && r.URL.Path == "/api/generation/validations/ui-long-validation":
-				if deleted.Load() {
-					writeJSON(w, GenerationValidation{Status: "failed", ErrorCode: "validation_interrupted"})
-					return
-				}
-				writeJSON(w, GenerationValidation{Status: "running"})
-			case r.Method == http.MethodGet && r.URL.Path == "/api/generation":
-				writeJSON(w, GenerationDirectory{})
 			default:
 				http.NotFound(w, r)
 			}
 		})
-
-		a.cancelGenerationValidation()
+		a.integrations.ValidationOperation = ""
+		a.integrations.Validation = GenerationValidation{}
+		a.integrations.editProfile("p1", row)
+		a.validateGeneration()
 		deadline := time.After(5 * time.Second)
-		for a.integrations.Busy || a.integrations.Validation.Status != "failed" {
+		for a.integrations.Validation.Status != "passed" {
 			select {
 			case fn := <-updates:
 				fn()
 			case <-deadline:
-				t.Fatalf("cancel did not reach terminal interrupted state: busy=%v val=%+v", a.integrations.Busy, a.integrations.Validation)
+				t.Fatalf("sync validate did not finish: %+v", a.integrations.Validation)
 			}
 		}
-		requiref(t, !(a.integrations.Validation.ErrorCode != "validation_interrupted" || a.integrations.Message != ""), "unexpected cancelled state: val=%+v msg=%q", a.integrations.Validation, a.integrations.Message)
+		require(t, postCount.Load() == 1 && a.integrations.Message == "" && a.integrations.Error == "", "unexpected sync validate state")
 	})
 
-	t.Run("local_process_exited false surfaces unconfirmed exit error", func(t *testing.T) {
-		prevInterval := generationValidationPollInterval
-		generationValidationPollInterval = time.Hour
-		t.Cleanup(func() { generationValidationPollInterval = prevInterval })
-
+	t.Run("cancelGenerationValidation cancels in-flight HTTP request", func(t *testing.T) {
+		started := make(chan struct{}, 1)
+		canceled := make(chan struct{}, 1)
+		row := GenerationRow{Revision: 1, Digest: "d1", Profile: GenerationProfile{Mode: "provider", Provider: "ollama", Model: "qwen3", Endpoint: "http://127.0.0.1:11434"}}
 		a, updates := generationPollingApp(t, func(w http.ResponseWriter, r *http.Request) {
-			switch r.Method {
-			case http.MethodDelete:
-				json.NewEncoder(w).Encode(map[string]any{
-					"result": map[string]any{"operation_id": "ui-long-validation", "local_process_exited": false},
-				})
-			case http.MethodGet:
-				writeJSON(w, GenerationValidation{Status: "running"})
-			}
-		})
-		a.cancelGenerationValidation()
-		deadline := time.After(5 * time.Second)
-		for a.integrations.Busy || !strings.Contains(a.integrations.Error, "尚未确认验证进程已退出") {
-			select {
-			case fn := <-updates:
-				fn()
-			case <-deadline:
-				t.Fatalf("expected unconfirmed exit error, got busy=%v err=%q", a.integrations.Busy, a.integrations.Error)
-			}
-		}
-	})
-
-	t.Run("delete 404 allows retry", func(t *testing.T) {
-		a, updates := generationPollingApp(t, func(w http.ResponseWriter, r *http.Request) {
-			if r.Method == http.MethodDelete {
-				w.WriteHeader(http.StatusNotFound)
-				w.Write([]byte(`{"error":"generation_validation_not_found"}`))
+			if r.Method == http.MethodPost && r.URL.Path == "/api/generation/validate" {
+				started <- struct{}{}
+				<-r.Context().Done()
+				canceled <- struct{}{}
 				return
 			}
 			writeJSON(w, GenerationDirectory{})
 		})
+		a.integrations.ValidationOperation = ""
+		a.integrations.Validation = GenerationValidation{}
+		a.integrations.editProfile("p1", row)
+		a.validateGeneration()
+		select {
+		case <-started:
+		case <-time.After(3 * time.Second):
+			t.Fatal("validate request did not start")
+		}
 		a.cancelGenerationValidation()
-		deadline := time.After(5 * time.Second)
-		for a.integrations.Busy || a.integrations.Validation.ErrorCode != "validation_not_recorded" {
-			select {
-			case fn := <-updates:
-				fn()
-			case <-deadline:
-				t.Fatalf("delete 404 did not transition to validation_not_recorded: busy=%v val=%+v", a.integrations.Busy, a.integrations.Validation)
-			}
+		select {
+		case <-canceled:
+		case <-time.After(3 * time.Second):
+			t.Fatal("cancelGenerationValidation did not cancel HTTP request context")
+		}
+		requiref(t, a.integrations.Validation.Status == "failed" && a.integrations.Validation.ErrorCode == "validation_interrupted",
+			"unexpected cancelled state: %+v", a.integrations.Validation)
+		// Drain background dispatch cleanly.
+		select {
+		case fn := <-updates:
+			fn()
+		case <-time.After(time.Second):
 		}
 	})
 }

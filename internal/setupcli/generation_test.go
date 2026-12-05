@@ -73,8 +73,7 @@ func TestGenerationProductionGateway(t *testing.T) {
 				failIf(t, !hasBlocker(result, "generation_validation_failed") || state.ActiveProfileID != old.ProfileID || state.NextProfileID != "", "failed validation changed generation: %+v", state)
 			} else if test.setup {
 				failIf(t, len(result.Blockers) != 1 || result.Blockers[0].Code != "generation_runtime_unavailable" ||
-					state.NextProfileID != candidate.ProfileID || state.NextRevision != candidate.Revision ||
-					state.ActiveProfileID != old.ProfileID || state.ActiveRevision != old.Revision, "first activation did not preserve the active model while recording next: result=%+v state=%+v", result.Generation, state)
+					state.ActiveProfileID != old.ProfileID || state.ActiveRevision != old.Revision, "first activation did not preserve the active model: result=%+v state=%+v", result.Generation, state)
 			} else if result.Generation.Active == nil || result.Generation.Active.ID != candidate.ProfileID ||
 				state.ActiveProfileID != candidate.ProfileID || state.ActiveRevision != candidate.Revision {
 				t.Fatalf("handoff not confirmed through real gateway: result=%+v, state=%+v", result.Generation.Active, state)

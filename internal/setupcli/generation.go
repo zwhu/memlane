@@ -149,13 +149,7 @@ func (s *session) configureGeneration() {
 		return
 	}
 	if s.config.First.Setup {
-		next := map[string]any{"profile": ref, "expected_revision": current.State.Revision, "operation_id": controlplane.NewCLIOperationID()}
-		if s.controlOK(client.Request(ctx, "PUT", "/api/generation/next", next, nil)) {
-			if current, ok = s.readGeneration(client); ok &&
-				!s.reject(current.State.NextID != id || current.State.NextRevision != ref.Revision, ExitNeedsReview, "generation_next_unconfirmed") {
-				s.activateFirst(ref, target.Digest, current.State.Revision)
-			}
-		}
+		s.activateFirst(ref, target.Digest, current.State.Revision)
 		return
 	}
 	selection["expected_revision"] = current.State.Revision

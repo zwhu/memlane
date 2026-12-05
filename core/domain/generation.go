@@ -16,18 +16,6 @@ import (
 	"unicode/utf8"
 )
 
-type GenerationHandoff struct {
-	OperationID, ProfileID                                  string
-	ProfileRevision                                         int
-	Digest, PreviousProfileID                               string
-	PreviousRevision                                        int
-	Status, Reason                                          string
-	StartedAt, EndedAt                                      float64
-	ActiveCommitted                                         bool
-	CancelledSessions, PendingSessions, UnconfirmedSessions int
-	PayloadJSON, RuntimePayloadJSON                         string
-}
-
 var generationIdentifier = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
 
 func ValidateGenerationProfile(p GenerationProfile) error {
@@ -196,14 +184,6 @@ func scanGenerationJSON(decoder *json.Decoder) error {
 	}
 	_, err = decoder.Token()
 	return err
-}
-
-func scanGenerationHandoff(row scanner) (GenerationHandoff, error) {
-	var p GenerationHandoff
-	err := row.Scan(&p.OperationID, &p.ProfileID, &p.ProfileRevision, &p.Digest, &p.PreviousProfileID, &p.PreviousRevision, &p.Status,
-		&p.Reason, &p.StartedAt, &p.EndedAt, &p.ActiveCommitted, &p.CancelledSessions, &p.PendingSessions, &p.UnconfirmedSessions,
-		&p.PayloadJSON, &p.RuntimePayloadJSON)
-	return p, rowError(err)
 }
 
 func prepareGenerationProfile(path string, p GenerationProfile) (GenerationProfile, error) {

@@ -127,9 +127,6 @@ func (a *Controller) selectGenerationProfile(id string, row GenerationRow) {
 	}
 	s.GenerationDraftMode = s.DraftMode
 	setMap(&s.GenerationModeSelection, s.DraftMode, id)
-	if s.ValidationOperation != "" && generationValidationActive(s.Validation) {
-		a.pollGenerationValidation(s.ValidationOperation)
-	}
 }
 
 func (a *Controller) chooseGenerationSource(mode string) {
@@ -172,16 +169,11 @@ func (a *Controller) discardGenerationDraft() {
 		return
 	}
 	s.GenerationAgentApply = false
-	id, activeVal := s.ProfileID, s.ValidationOperation != "" && generationValidationActive(s.Validation)
-	valOp, valState, valStarted := s.ValidationOperation, s.Validation, s.ValidationStartedAt
+	id := s.ProfileID
 	delete(s.GenerationDrafts, id)
 	if rows := s.Generation.Profiles[id]; len(rows) > 0 {
 		s.Editor = false
 		a.selectGenerationProfile(id, rows[len(rows)-1])
-		if activeVal {
-			s.ValidationOperation, s.Validation, s.ValidationStartedAt = valOp, valState, valStarted
-			a.pollGenerationValidation(valOp)
-		}
 		return
 	}
 	mode := s.DraftMode
@@ -394,8 +386,8 @@ func (a *Controller) applyAgentChoice(id string, profile GenerationProfile) {
 func (a *Controller) validateAgentModelCandidate() {
 	s := &a.integrations
 	s.GenerationAgentApply = s.AgentModelPicker.ID == s.ProfileID
-	a.generationAction("validations")
-	if !s.Busy {
+	a.validateGeneration()
+	if !generationValidationActive(s.Validation) {
 		s.GenerationAgentApply = false
 	}
 }
@@ -561,7 +553,7 @@ func (a *Controller) generationCandidateStatus(c *ui.Context) {
 			case bridge && !saved:
 				kitui.SmallPrimaryButton(c, tok, "保存配置", a.saveGeneration).Disabled(busy || !available)
 			case needsValidation:
-				kitui.SmallPrimaryButton(c, tok, "验证（会消耗额度）", func() { a.generationAction("validations") }).
+				kitui.SmallPrimaryButton(c, tok, "验证（会消耗额度）", a.validateGeneration).
 					Disabled(busy || !available || generationValidationActive(s.Validation))
 			default:
 				kitui.SmallPrimaryButton(c, tok, ternary(setup, "启用", "切换"), func() {
@@ -870,7 +862,7 @@ func (a *Controller) agentModelPickerContent(c *ui.Context, busy bool) {
 	if p.ID == "" {
 		return
 	}
-	locked := busy
+	locked := busy || generationValidationActive(s.Validation)
 	ui.Column(c.Key("agent-model-picker-"+p.ID)).FillWidth().Padding(kitui.Sp3, kitui.Sp4, kitui.Sp3, kitui.Sp4).Gap(kitui.Sp3).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(kitui.Sp2).Children(func() {
 			kitui.Text(c, tok, "模型设置", kitui.RoleBody).FontWeight(500)
@@ -964,7 +956,7 @@ func (a *Controller) generationEditorContent(c *ui.Context) {
 				_, defaultAvailable := s.Generation.AgentBridges[s.BridgeKind]
 				kitui.PrimaryButton(c, tok, ternary(a.initialSetup, "保存草稿", "保存配置"), a.saveGeneration).
 					Disabled(locked || (s.DraftMode == "agent_bridge" && !defaultAvailable))
-				kitui.OutlineButton(c, tok, ternary(s.draftProfile().Provider == "ollama", "验证（调用模型）", "验证（会消耗额度）"), nil, func() { a.generationAction("validations") }).
+				kitui.OutlineButton(c, tok, ternary(s.draftProfile().Provider == "ollama", "验证（调用模型）", "验证（会消耗额度）"), nil, a.validateGeneration).
 					Disabled(s.Busy || !s.cleanSaved() || generationValidationActive(s.Validation))
 				kitui.GhostButton(c, tok, "取消修改", nil, a.discardGenerationDraft).Disabled(s.Busy)
 			})

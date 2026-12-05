@@ -134,8 +134,7 @@ func TestSettingsFourTabsPartitioningAndMessageIsolation(t *testing.T) {
 				Message:          "已切换到 Codex CLI",
 				MessageScope:     "generation",
 				Generation: GenerationDirectory{
-					HandoffAvailable: true,
-					Active:           &active,
+					Active: &active,
 					AgentBridges: map[string]GenerationProfile{
 						"codex": {Mode: "agent_bridge", BridgeKind: "codex", Model: "gpt-6.2-sol"},
 						"pi":    {Mode: "agent_bridge", BridgeKind: "pi", Model: "deepseek-flash"},

@@ -60,7 +60,6 @@ func stageSQLiteGeneration(t *testing.T, root string) (stagedGeneration, *domain
 	}, false); err != nil {
 		t.Fatal(err)
 	}
-	requireNoError(t, store.SelectNextGeneration(t.Context(), profile.ProfileID, profile.Revision, "case-select", nil))
 	state, err := store.GetGenerationConfiguration(t.Context())
 	requireNoError(t, err)
 	return stagedGeneration{

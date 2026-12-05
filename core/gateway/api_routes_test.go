@@ -34,14 +34,7 @@ func (w step1EventRecorder) Flush() {
 }
 
 func TestStep1APIRouteCompleteness(t *testing.T) {
-	probe := &controllableProbeEngine{
-		fakeEngine: newFakeEngine(),
-		probeFn: func(ctx context.Context, _ engine.ProbeRequest) (engine.ProbeResult, error) {
-			<-ctx.Done()
-			return engine.ProbeResult{}, ctx.Err()
-		},
-	}
-	s, store, _ := testServer(t, probe.configure)
+	s, store, _ := testServer(t, nil)
 
 	t.Run("events", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
@@ -117,21 +110,7 @@ func TestStep1APIRouteCompleteness(t *testing.T) {
 		must(t, err)
 		selection := fmt.Sprintf(`"profile":{"id":%q,"revision":%d}`, next.ProfileID, next.Revision)
 		const generation = "/api/generation"
-		type selectionReceipt struct {
-			Recorded bool `json:"recorded"`
-			Result   struct {
-				Next generationRef `json:"next"`
-			} `json:"result"`
-		}
 		want := generationRef{ID: next.ProfileID, Revision: next.Revision}
-		selected := manageJSON[selectionReceipt](t, s, http.MethodPut, generation+"/next", "{"+selection+`,"operation_id":"step1-select"}`, http.StatusOK)
-		if selected.Result.Next != want {
-			t.Fatalf("unexpected next selection receipt: %+v", selected)
-		}
-		recorded := manageJSON[selectionReceipt](t, s, http.MethodGet, generation+"/operations/step1-select", "", http.StatusOK)
-		if !recorded.Recorded || recorded.Result.Next != want {
-			t.Fatalf("unexpected generation operation receipt: %+v", recorded)
-		}
 		deleted := manageJSON[struct {
 			Result struct {
 				ID      string `json:"id"`
@@ -143,36 +122,23 @@ func TestStep1APIRouteCompleteness(t *testing.T) {
 			t.Fatalf("unexpected profile deletion receipt: %+v", deleted)
 		}
 
-		const validations = generation + "/validations"
 		const validationID = "step1-validate"
-		started := manageJSON[struct {
-			OperationID string `json:"operation_id"`
-		}](t, s, http.MethodPost, validations, "{"+selection+`,"operation_id":"step1-validate"}`, http.StatusAccepted)
-		status := manageJSON[validationView](t, s, http.MethodGet, validations+"/"+validationID, "", http.StatusOK)
-		if started.OperationID != validationID || status.Reference != want || status.Status != "running" {
-			t.Fatalf("unexpected validation receipts: started=%+v status=%+v", started, status)
-		}
-		cancelled := manageJSON[testValidationCancellation](t, s, http.MethodDelete, validations+"/"+validationID, "", http.StatusOK)
-		if cancelled.Result.OperationID != validationID || !cancelled.Result.LocalProcessExited {
-			t.Fatalf("unexpected validation cancellation receipt: %+v", cancelled)
+		validated := manageJSON[validationView](t, s, http.MethodPost, generation+"/validate", "{"+selection+`,"operation_id":"step1-validate"}`, http.StatusOK)
+		if validated.OperationID != validationID || validated.Reference != want || validated.Status != "passed" {
+			t.Fatalf("unexpected validation receipt: %+v", validated)
 		}
 
-		const handoffs = generation + "/handoffs"
-		listed := manageJSON[map[string]any](t, s, http.MethodGet, handoffs, "", http.StatusOK)
-		requireJSONFields(t, listed, map[string]any{"handoff": nil, "pending_sessions": float64(0), "running_sessions": float64(0)})
-		type handoffEnvelope struct {
-			Handoff struct {
-				OperationID string        `json:"operation_id"`
-				Status      string        `json:"status"`
-				Reference   generationRef `json:"reference"`
-			} `json:"handoff"`
-		}
-		applied := manageJSON[handoffEnvelope](t, s, http.MethodPost, handoffs, "{"+selection+`,"operation_id":"step1-handoff"}`, http.StatusOK)
-		if applied.Handoff.OperationID != "step1-handoff" || applied.Handoff.Status != "applied" || applied.Handoff.Reference != want {
-			t.Fatalf("unexpected handoff receipt: %+v", applied)
-		}
-		if got := manageJSON[handoffEnvelope](t, s, http.MethodGet, handoffs+"/step1-handoff", "", http.StatusOK); got != applied {
-			t.Fatalf("handoff lookup returned %+v, want %+v", got, applied)
+		activated := manageJSON[struct {
+			OK              bool   `json:"ok"`
+			Applied         bool   `json:"applied"`
+			ActiveCommitted bool   `json:"active_committed"`
+			OperationID     string `json:"operation_id"`
+			ProfileID       string `json:"profile_id"`
+			Revision        int    `json:"revision"`
+		}](t, s, http.MethodPost, generation+"/activate", "{"+selection+`,"operation_id":"step1-activate"}`, http.StatusOK)
+		if !activated.OK || !activated.Applied || !activated.ActiveCommitted || activated.OperationID != "step1-activate" ||
+			activated.ProfileID != want.ID || activated.Revision != want.Revision {
+			t.Fatalf("unexpected activate receipt: %+v", activated)
 		}
 	})
 }

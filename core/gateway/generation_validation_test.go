@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -36,137 +35,8 @@ func (e *controllableProbeEngine) configure(c *Config) {
 	c.Engine, c.Models = e, e
 }
 
-type testValidationCancellation struct {
-	Result struct {
-		OperationID        string `json:"operation_id"`
-		LocalProcessExited bool   `json:"local_process_exited"`
-	} `json:"result"`
-}
-
-func cancelTestValidation(t *testing.T, s *Server, operation string) testValidationCancellation {
-	t.Helper()
-	return manageJSON[testValidationCancellation](t, s, http.MethodDelete, "/api/generation/validations/"+operation, "", http.StatusOK)
-}
-
-func startTestValidation(t *testing.T, s *Server, profile, operation string) *httptest.ResponseRecorder {
-	t.Helper()
-	return manage(t, s, http.MethodPost, "/api/generation/validations",
-		fmt.Sprintf(`{"profile":{"id":%q,"revision":1},"operation_id":%q}`, profile, operation), http.StatusAccepted)
-}
-
-func pollValidationUntilTerminal(t *testing.T, s *Server, op string) map[string]any {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		res := manage(t, s, "GET", "/api/generation/validations/"+op, "", http.StatusOK)
-		body := decodeResponse[map[string]any](t, res)
-		status, _ := body["status"].(string)
-		if status != "running" && status != "queued" {
-			return body
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatalf("validation %s did not reach terminal state in time", op)
-	return nil
-}
-
-func TestAsyncValidationDoesNotHoldGenerationMuOrWriteZombieSQLiteRows(t *testing.T) {
-	started := make(chan struct{}, 1)
-	release := make(chan struct{})
-	ctrl := &controllableProbeEngine{fakeEngine: newFakeEngine()}
-	ctrl.probeFn = func(ctx context.Context, req engine.ProbeRequest) (engine.ProbeResult, error) {
-		select {
-		case started <- struct{}{}:
-		default:
-		}
-		select {
-		case <-release:
-			return engine.ProbeResult{
-				Status:         "passed",
-				PlainPassed:    true,
-				SchemaPassed:   true,
-				QualityPassed:  true,
-				StructuredMode: "json_schema",
-			}, nil
-		case <-ctx.Done():
-			return engine.ProbeResult{}, ctx.Err()
-		}
-	}
-
-	s, store, _ := testServer(t, ctrl.configure)
-
-	manage(t, s, "PUT", "/api/generation/profiles/p1",
-		`{"mode":"provider","provider":"openai","model":"gpt-slow","endpoint":"https://provider.invalid/v1","api_key":"secret-key-p1"}`,
-		http.StatusOK)
-
-	// POST /api/generation/validations returns HTTP 202 immediately without blocking on ProbeModel.
-	accepted := startTestValidation(t, s, "p1", "op-slow-1")
-	acceptedBody := decodeResponse[map[string]any](t, accepted)
-	if acceptedBody["status"] != "running" || acceptedBody["operation_id"] != "op-slow-1" {
-		t.Fatalf("unexpected 202 response: %+v", acceptedBody)
-	}
-	if startedAt, _ := acceptedBody["started_at"].(float64); startedAt <= 0 {
-		t.Fatalf("missing started_at in 202 response: %+v", acceptedBody)
-	}
-	resultMap, _ := acceptedBody["result"].(map[string]any)
-	if resultMap["operation_id"] != "op-slow-1" || resultMap["status"] != "running" {
-		t.Fatalf("unexpected 202 result wrapper: %+v", acceptedBody)
-	}
-
-	select {
-	case <-started:
-	case <-time.After(3 * time.Second):
-		t.Fatal("background ProbeModel did not start")
-	}
-
-	// 1. Zero queued/running rows written to SQLite (no zombie rows on crash).
-	if n := countTestOperations(t, store, "model_validation"); n != 0 {
-		t.Fatalf("generation_validations rows while running = %d, want 0", n)
-	}
-
-	// 2. GET /api/generation/validations/{op} hits in-memory active state cleanly.
-	running := manageJSON[map[string]any](t, s, "GET", "/api/generation/validations/op-slow-1", "", http.StatusOK)
-	if running["status"] != "running" || running["phase"] != "probe" {
-		t.Fatalf("unexpected active validation view: %+v", running)
-	}
-
-	// 3. generationMu is NOT held during ProbeModel: concurrent writes and MCP TryLock succeed immediately!
-	if !s.generationMu.TryLock() {
-		t.Fatal("generationMu was held during slow ProbeModel (blocks MCP fast path)")
-	}
-	s.generationMu.Unlock()
-
-	manage(t, s, "PUT", "/api/generation/profiles/p2",
-		`{"mode":"provider","provider":"ollama","model":"qwen3","endpoint":"http://127.0.0.1:11434"}`,
-		http.StatusOK)
-
-	// 4. Conflict guards: same operation_id -> 409 operation_id_conflict; same profile -> 409 validation_in_progress.
-	requireCode(t, manage(t, s, "POST", "/api/generation/validations",
-		`{"profile":{"id":"p1","revision":1},"operation_id":"op-slow-1"}`, http.StatusConflict), "operation_id_conflict")
-	requireCode(t, manage(t, s, "POST", "/api/generation/validations",
-		`{"profile":{"id":"p1","revision":1},"operation_id":"op-slow-dup-profile"}`, http.StatusConflict), "validation_in_progress")
-
-	// 5. Different profile CAN validate concurrently without blocking.
-	startTestValidation(t, s, "p2", "op-other-profile")
-
-	// Release probes and observe clean terminal transition with zero 404 window.
-	close(release)
-	final := pollValidationUntilTerminal(t, s, "op-slow-1")
-	if final["status"] != "passed" || final["plain_passed"] != true || final["schema_passed"] != true || final["quality_passed"] != true {
-		t.Fatalf("unexpected terminal validation: %+v", final)
-	}
-	final2 := pollValidationUntilTerminal(t, s, "op-other-profile")
-	if final2["status"] != "passed" {
-		t.Fatalf("unexpected second profile terminal validation: %+v", final2)
-	}
-
-	// Reusing completed operation_id still returns 409 operation_id_conflict.
-	requireCode(t, manage(t, s, "POST", "/api/generation/validations",
-		`{"profile":{"id":"p1","revision":1},"operation_id":"op-slow-1"}`, http.StatusConflict), "operation_id_conflict")
-}
-
-func TestSyncValidateReleasesGenerationMuDuringProbe(t *testing.T) {
-	started := make(chan struct{}, 1)
+func TestSyncValidateReleasesGenerationMuAndGuardsConflicts(t *testing.T) {
+	started := make(chan struct{}, 2)
 	release := make(chan struct{})
 	ctrl := &controllableProbeEngine{fakeEngine: newFakeEngine()}
 	ctrl.probeFn = func(ctx context.Context, _ engine.ProbeRequest) (engine.ProbeResult, error) {
@@ -180,12 +50,14 @@ func TestSyncValidateReleasesGenerationMuDuringProbe(t *testing.T) {
 	}
 
 	s, _, _ := testServer(t, ctrl.configure)
-	manage(t, s, "PUT", "/api/generation/profiles/p-sync",
+	manage(t, s, "PUT", "/api/generation/profiles/p1",
+		`{"mode":"provider","provider":"openai","model":"gpt-slow","endpoint":"https://provider.invalid/v1","api_key":"secret-key-p1"}`, http.StatusOK)
+	manage(t, s, "PUT", "/api/generation/profiles/p2",
 		`{"mode":"provider","provider":"ollama","model":"qwen3","endpoint":"http://127.0.0.1:11434"}`, http.StatusOK)
 
-	done := make(chan *httptest.ResponseRecorder, 1)
+	done1 := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
-		done <- manage(t, s, "POST", "/api/generation/validate", `{"profile_id":"p-sync","operation_id":"op-sync-1"}`, http.StatusOK)
+		done1 <- manage(t, s, "POST", "/api/generation/validate", `{"profile":{"id":"p1","revision":1},"operation_id":"op-sync-1"}`, http.StatusOK)
 	}()
 
 	select {
@@ -198,401 +70,205 @@ func TestSyncValidateReleasesGenerationMuDuringProbe(t *testing.T) {
 	}
 	s.generationMu.Unlock()
 
-	close(release)
+	requireCode(t, manage(t, s, "POST", "/api/generation/validate",
+		`{"profile":{"id":"p1","revision":1},"operation_id":"op-sync-1"}`, http.StatusConflict), "operation_id_conflict")
+	requireCode(t, manage(t, s, "POST", "/api/generation/validate",
+		`{"profile":{"id":"p1","revision":1},"operation_id":"op-sync-dup-profile"}`, http.StatusConflict), "validation_in_progress")
+
+	// Different profile can validate concurrently without blocking.
+	done2 := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		done2 <- manage(t, s, "POST", "/api/generation/validate", `{"profile":{"id":"p2","revision":1},"operation_id":"op-sync-2"}`, http.StatusOK)
+	}()
 	select {
-	case w := <-done:
-		body := decodeResponse[map[string]any](t, w)
-		if body["status"] != "passed" || body["operation_id"] != "op-sync-1" {
-			t.Fatalf("unexpected sync validate response: %+v", body)
-		}
+	case <-started:
 	case <-time.After(3 * time.Second):
-		t.Fatal("sync validate did not finish")
+		t.Fatal("second profile ProbeModel did not start concurrently")
 	}
+
+	close(release)
+	for _, ch := range []chan *httptest.ResponseRecorder{done1, done2} {
+		select {
+		case w := <-ch:
+			body := decodeResponse[map[string]any](t, w)
+			if body["status"] != "passed" || body["plain_passed"] != true || body["schema_passed"] != true || body["quality_passed"] != true {
+				t.Fatalf("unexpected sync validate response: %+v", body)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("sync validate did not finish")
+		}
+	}
+
+	// Reusing completed operation_id still returns 409 operation_id_conflict.
+	requireCode(t, manage(t, s, "POST", "/api/generation/validate",
+		`{"profile":{"id":"p1","revision":1},"operation_id":"op-sync-1"}`, http.StatusConflict), "operation_id_conflict")
 }
 
-func TestDeleteCancelsSlowValidationWaitsForExitAndPreservesExistingPassed(t *testing.T) {
-	ctx := context.Background()
-	var probeExited atomic.Bool
+func TestSyncValidateClientCancelPreservesPriorPassed(t *testing.T) {
 	var mode atomic.Value
 	mode.Store("pass")
-	started := make(chan struct{}, 4)
+	started := make(chan struct{}, 2)
+	var probeCanceled atomic.Bool
 
 	ctrl := &controllableProbeEngine{fakeEngine: newFakeEngine()}
-	ctrl.probeFn = func(pCtx context.Context, _ engine.ProbeRequest) (engine.ProbeResult, error) {
+	ctrl.probeFn = func(ctx context.Context, _ engine.ProbeRequest) (engine.ProbeResult, error) {
 		if mode.Load().(string) == "pass" {
-			return engine.ProbeResult{
-				Status: "passed", PlainPassed: true, SchemaPassed: true, QualityPassed: true, StructuredMode: "json_schema",
-			}, nil
+			return engine.ProbeResult{Status: "passed", PlainPassed: true, SchemaPassed: true, QualityPassed: true, StructuredMode: "json_schema"}, nil
 		}
-		probeExited.Store(false)
 		started <- struct{}{}
-		<-pCtx.Done()
-		// Simulate stopSubprocessGroup cleanup latency before returning.
-		time.Sleep(60 * time.Millisecond)
-		probeExited.Store(true)
-		return engine.ProbeResult{}, pCtx.Err()
-	}
-
-	s, store, _ := testServer(t, ctrl.configure)
-
-	saved := decodeResponse[generationView](t, manage(t, s, "PUT", "/api/generation/profiles/p1",
-		`{"mode":"provider","provider":"openai","model":"gpt-test","endpoint":"https://provider.invalid/v1","api_key":"secret-cancel-key"}`,
-		http.StatusOK))
-	saved2 := decodeResponse[generationView](t, manage(t, s, "PUT", "/api/generation/profiles/p2",
-		`{"mode":"provider","provider":"ollama","model":"qwen-unval","endpoint":"http://127.0.0.1:11434"}`,
-		http.StatusOK))
-
-	// 1. Validate p1 first -> passed (registered_revision = 1).
-	startTestValidation(t, s, "p1", "op-p1-pass")
-	if got := pollValidationUntilTerminal(t, s, "op-p1-pass"); got["status"] != "passed" {
-		t.Fatalf("initial pass failed: %+v", got)
-	}
-	valid, err := store.IsGenerationDigestValidated(ctx, saved.Digest)
-	must(t, err)
-	if !valid {
-		t.Fatal("p1 should be validated")
-	}
-
-	// 2. Start slow re-validation on p1, advance generation_state.revision to make expected_revision stale,
-	//    then DELETE with stale expected_revision -> must wait for probeExited, confirm local_process_exited=true,
-	//    persist validation_interrupted with registered_revision=0, and NOT revoke existing passed!
-	mode.Store("slow")
-	startTestValidation(t, s, "p1", "op-p1-cancel-1")
-	<-started
-
-	// Advance state.revision while validation is in flight.
-	must(t, store.SetActiveGeneration(ctx, saved.ProfileID, saved.Revision))
-
-	delRes := decodeResponse[struct {
-		Result struct {
-			OperationID        string `json:"operation_id"`
-			LocalProcessExited bool   `json:"local_process_exited"`
-		} `json:"result"`
-	}](t, manage(t, s, "DELETE", "/api/generation/validations/op-p1-cancel-1",
-		`{"expected_revision":0,"operation_id":"cancel-req-1"}`, http.StatusOK))
-	if !probeExited.Load() {
-		t.Fatal("DELETE returned before ProbeModel finished cleanup")
-	}
-	if delRes.Result.OperationID != "op-p1-cancel-1" || !delRes.Result.LocalProcessExited {
-		t.Fatalf("unexpected DELETE receipt: %+v", delRes)
-	}
-
-	// Immediately query GET -> zero 404 gap, persisted terminal validation_interrupted at rev=0.
-	gotCancel := manageJSON[map[string]any](t, s, "GET", "/api/generation/validations/op-p1-cancel-1", "", http.StatusOK)
-	if gotCancel["status"] != "failed" || gotCancel["error_code"] != "validation_interrupted" || gotCancel["registered_revision"] != float64(0) {
-		t.Fatalf("unexpected cancelled revalidation receipt: %+v", gotCancel)
-	}
-
-	// Existing passed validation on p1 MUST remain intact (and activation still permitted).
-	valid, err = store.IsGenerationDigestValidated(ctx, saved.Digest)
-	must(t, err)
-	if !valid {
-		t.Fatal("cancelled revalidation revoked existing passed validation")
-	}
-	manage(t, s, "POST", "/api/generation/activate", `{"profile_id":"p1","revision":1}`, http.StatusOK)
-
-	// Idempotent DELETE on already-terminal op returns 200 local_process_exited=true.
-	idem := cancelTestValidation(t, s, "op-p1-cancel-1")
-	if idem.Result.OperationID != "op-p1-cancel-1" || !idem.Result.LocalProcessExited {
-		t.Fatalf("unexpected idempotent DELETE receipt: %+v", idem)
-	}
-
-	// DELETE on unknown op returns 404.
-	requireCode(t, manage(t, s, "DELETE", "/api/generation/validations/nonexistent-op", "", http.StatusNotFound), "generation_validation_not_found")
-
-	// 3. Unvalidated p2: two consecutive cancellations get rev=1 and rev=2 (no 0==0 tie).
-	for i, op := range []string{"op-p2-cancel-1", "op-p2-cancel-2"} {
-		manage(t, s, "POST", "/api/generation/validations",
-			fmt.Sprintf(`{"profile":{"id":"p2","revision":1},"operation_id":%q}`, op), http.StatusAccepted)
-		<-started
-		manage(t, s, "DELETE", "/api/generation/validations/"+op, "", http.StatusOK)
-		rec, err := store.GetGenerationValidation(ctx, op)
-		must(t, err)
-		if rec.RegisteredRevision != i+1 || rec.ErrorCode != "validation_interrupted" {
-			t.Fatalf("%s = %+v, want rev=%d validation_interrupted", op, rec, i+1)
-		}
-	}
-	valid2, err := store.IsGenerationDigestValidated(ctx, saved2.Digest)
-	must(t, err)
-	if valid2 {
-		t.Fatal("unvalidated p2 became validated after cancellations")
-	}
-}
-
-func TestDeleteCancelsInProcessAgentBridgeValidationBeforeReturning(t *testing.T) {
-	endpointCh := make(chan string, 1)
-	ctrl := &controllableProbeEngine{fakeEngine: newFakeEngine()}
-	ctrl.probeFn = func(ctx context.Context, req engine.ProbeRequest) (engine.ProbeResult, error) {
-		endpointCh <- req.Environment["LLM_ENDPOINT"]
 		<-ctx.Done()
+		probeCanceled.Store(true)
 		return engine.ProbeResult{}, ctx.Err()
 	}
 
-	s, _, _ := testServer(t, func(c *Config) {
-		c.Engine = ctrl
-		c.Models = ctrl
-		c.InProcessBridge = true
-	})
+	s, store, _ := testServer(t, ctrl.configure)
+	manage(t, s, "PUT", "/api/generation/profiles/p1",
+		`{"mode":"provider","provider":"openai","model":"gpt-4o","endpoint":"https://provider.invalid/v1","api_key":"secret-key"}`, http.StatusOK)
 
-	manage(t, s, "PUT", "/api/generation/profiles/agent-codex",
-		`{"mode":"agent_bridge","bridge_kind":"codex","model":"gpt-5.4"}`, http.StatusOK)
+	// 1. First validation passes.
+	first := decodeResponse[map[string]any](t, manage(t, s, "POST", "/api/generation/validate",
+		`{"profile":{"id":"p1","revision":1},"operation_id":"op-pass-1"}`, http.StatusOK))
+	if first["status"] != "passed" {
+		t.Fatalf("first validate = %+v", first)
+	}
 
-	startTestValidation(t, s, "agent-codex", "op-bridge-reap")
-
-	var ep string
+	// 2. Second validation cancelled via HTTP request context -> records validation_interrupted, preserves prior passed.
+	mode.Store("hang")
+	reqCtx, cancel := context.WithCancel(context.Background())
+	req := httptest.NewRequestWithContext(reqCtx, http.MethodPost, "/api/generation/validate",
+		strings.NewReader(`{"profile":{"id":"p1","revision":1},"operation_id":"op-cancel-2"}`))
+	req.Header.Set("Authorization", "Bearer "+testManagement)
+	req.Header.Set("Content-Type", "application/json")
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, req)
+		done <- w
+	}()
 	select {
-	case ep = <-endpointCh:
+	case <-started:
 	case <-time.After(3 * time.Second):
-		t.Fatal("bridge probe did not receive in-process endpoint")
+		t.Fatal("second probe did not start")
 	}
-	if ep != InProcessBridgeEndpoint {
-		t.Fatalf("expected in-process bridge endpoint %q, got %q", InProcessBridgeEndpoint, ep)
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("cancelled validate handler did not exit")
 	}
-
-	delRes := cancelTestValidation(t, s, "op-bridge-reap")
-	if !delRes.Result.LocalProcessExited {
-		t.Fatalf("expected local_process_exited=true, got %+v", delRes)
+	if !probeCanceled.Load() {
+		t.Fatal("probe did not observe request context cancellation")
 	}
+	rec, err := store.GetGenerationValidation(context.Background(), "op-cancel-2")
+	must(t, err)
+	if rec.Status != "failed" || rec.ErrorCode != "validation_interrupted" {
+		t.Fatalf("cancelled validation record = %+v", rec)
+	}
+	// Prior passed validation is still valid for activation!
+	manage(t, s, "POST", "/api/generation/activate", `{"profile":{"id":"p1","revision":1},"operation_id":"op-act-after-cancel"}`, http.StatusOK)
 }
 
 func TestServerShutdownCancelsInFlightValidationsAndPersistsOwnerInterrupted(t *testing.T) {
-	ctx := context.Background()
-	started := make(chan string, 2)
-	var mu sync.Mutex
-	exited := map[string]bool{}
-
-	ctrl := &controllableProbeEngine{fakeEngine: newFakeEngine()}
-	ctrl.probeFn = func(pCtx context.Context, req engine.ProbeRequest) (engine.ProbeResult, error) {
-		model := req.Environment["LLM_MODEL"]
-		if strings.HasSuffix(model, "fast-pass") {
-			return engine.ProbeResult{Status: "passed", PlainPassed: true, SchemaPassed: true, QualityPassed: true, StructuredMode: "json_schema"}, nil
-		}
-		started <- model
-		<-pCtx.Done()
-		time.Sleep(30 * time.Millisecond)
-		mu.Lock()
-		exited[model] = true
-		mu.Unlock()
-		return engine.ProbeResult{}, pCtx.Err()
-	}
-
-	s, store, _ := testServer(t, ctrl.configure)
-
-	p1 := decodeResponse[generationView](t, manage(t, s, "PUT", "/api/generation/profiles/p-unval",
-		`{"mode":"provider","provider":"ollama","model":"slow-unval","endpoint":"http://127.0.0.1:11434"}`, http.StatusOK))
-	p2 := decodeResponse[generationView](t, manage(t, s, "PUT", "/api/generation/profiles/p-passed",
-		`{"mode":"provider","provider":"ollama","model":"fast-pass","endpoint":"http://127.0.0.1:11434"}`, http.StatusOK))
-
-	// First pass p2, then switch model behavior via another slow probe on p2? Use same digest by revalidating p2 after changing probeFn!
-	startTestValidation(t, s, "p-passed", "op-p2-pass")
-	if got := pollValidationUntilTerminal(t, s, "op-p2-pass"); got["status"] != "passed" {
-		t.Fatalf("p2 initial pass failed: %+v", got)
-	}
-
-	// Switch probeFn so both p1 and p2 revalidation block until shutdown cancels them.
-	ctrl.probeFn = func(pCtx context.Context, req engine.ProbeRequest) (engine.ProbeResult, error) {
-		model := req.Environment["LLM_MODEL"]
-		started <- model
-		<-pCtx.Done()
-		time.Sleep(30 * time.Millisecond)
-		mu.Lock()
-		exited[model] = true
-		mu.Unlock()
-		return engine.ProbeResult{}, pCtx.Err()
-	}
-
-	startTestValidation(t, s, "p-unval", "op-shut-unval")
-	startTestValidation(t, s, "p-passed", "op-shut-passed")
-	<-started
-	<-started
-
-	shutCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	must(t, s.Shutdown(shutCtx))
-
-	mu.Lock()
-	exitedCount := len(exited)
-	mu.Unlock()
-	if exitedCount != 2 {
-		t.Fatalf("Shutdown returned before both probes exited: exited=%d", exitedCount)
-	}
-
-	rec1, err := store.GetGenerationValidation(ctx, "op-shut-unval")
-	must(t, err)
-	if rec1.Status != "result_unknown" || rec1.ErrorCode != "validation_owner_interrupted" || rec1.RegisteredRevision != 1 || rec1.Digest != p1.Digest {
-		t.Fatalf("unexpected shutdown record for unvalidated profile: %+v", rec1)
-	}
-
-	rec2, err := store.GetGenerationValidation(ctx, "op-shut-passed")
-	must(t, err)
-	if rec2.Status != "result_unknown" || rec2.ErrorCode != "validation_owner_interrupted" || rec2.RegisteredRevision != 0 || rec2.Digest != p2.Digest {
-		t.Fatalf("unexpected shutdown record for passed profile: %+v", rec2)
-	}
-	valid2, err := store.IsGenerationDigestValidated(ctx, p2.Digest)
-	must(t, err)
-	if !valid2 {
-		t.Fatal("Shutdown interrupted revalidation revoked existing passed state")
-	}
-
-	// New validation requests after shutdown are rejected cleanly.
-	requireCode(t, manage(t, s, "POST", "/api/generation/validations",
-		`{"profile":{"id":"p-unval","revision":1},"operation_id":"op-after-shutdown"}`, http.StatusServiceUnavailable),
-		"generation_validation_unavailable")
-}
-
-func TestGetGenerationValidationSinglePKAndSecretRedactionInvariants(t *testing.T) {
-	ctx := context.Background()
-	const secret1 = "secretalpha111222"
-	const secret2 = "secretbeta333444"
-	const bridgeSecret = "secretbridge555666"
-
-	bridgeFile := filepath.Join(t.TempDir(), "bridge.token")
-	must(t, os.WriteFile(bridgeFile, []byte(bridgeSecret), 0o600))
-	s, store, _ := testServer(t, func(c *Config) {
-		c.BridgeEndpoint = "http://127.0.0.1:18174/v1"
-		c.BridgeTokenFile = bridgeFile
-	})
-
-	p1 := decodeResponse[generationView](t, manage(t, s, "PUT", "/api/generation/profiles/p1",
-		fmt.Sprintf(`{"mode":"provider","provider":"openai","model":"m1","endpoint":"https://provider.invalid/v1","api_key":%q}`, secret1), http.StatusOK))
-	manage(t, s, "PUT", "/api/generation/profiles/p2",
-		fmt.Sprintf(`{"mode":"provider","provider":"openai","model":"m2","endpoint":"https://provider.invalid/v1","api_key":%q}`, secret2), http.StatusOK)
-
-	// 1. Validation whose operation_id embeds a secret MUST be hidden as 404 (safeModelDigest filter).
-	taintedOp := "op-" + secret1
-	must(t, store.RecordGenerationValidation(ctx, domain.GenerationValidation{
-		OperationID: taintedOp, ProfileID: "p1", ProfileRevision: 1, Digest: p1.Digest,
-		RegisteredRevision: 1, Status: "passed", PlainPassed: true, SchemaPassed: true, QualityPassed: true,
-	}))
-	requireCode(t, manage(t, s, "GET", "/api/generation/validations/"+taintedOp, "", http.StatusNotFound), "generation_validation_not_found")
-	requireCode(t, manage(t, s, "DELETE", "/api/generation/validations/"+taintedOp, "", http.StatusNotFound), "generation_validation_not_found")
-
-	// 2. Validation whose error_code / agent_defaults embeds another profile's secret or bridge token MUST be redacted.
-	must(t, store.RecordGenerationValidation(ctx, domain.GenerationValidation{
-		OperationID: "op-clean-id", ProfileID: "p1", ProfileRevision: 1, Digest: p1.Digest,
-		RegisteredRevision: 2, Status: "failed",
-		ErrorCode:   "err_" + secret2,
-		PayloadJSON: fmt.Sprintf(`{"agent_defaults":{"model":"gpt-%s","provider":"openai"}}`, bridgeSecret),
-	}))
-	w := manage(t, s, "GET", "/api/generation/validations/op-clean-id", "", http.StatusOK)
-	raw := w.Body.String()
-	for _, secret := range []string{secret1, secret2, bridgeSecret} {
-		if strings.Contains(raw, secret) {
-			t.Fatalf("GET /api/generation/validations leaked secret %q in %s", secret, raw)
-		}
-	}
-	got := decodeResponse[map[string]any](t, w)
-	if got["status"] != "failed" || got["error_code"] != "" || got["agent_defaults"] != nil {
-		t.Fatalf("unexpected redacted validation view: %+v", got)
-	}
-
-	// 3. Registering a validation with an operation_id containing another profile's secret is rejected.
-	requireCode(t, manage(t, s, "POST", "/api/generation/validations",
-		fmt.Sprintf(`{"profile":{"id":"p1","revision":1},"operation_id":"op-%s"}`, secret2), http.StatusBadRequest), "invalid_argument")
-
-	// 4. Non-existent or malformed op returns 404.
-	requireCode(t, manage(t, s, "GET", "/api/generation/validations/does-not-exist", "", http.StatusNotFound), "generation_validation_not_found")
-	requireCode(t, manage(t, s, "GET", "/api/generation/validations/bad.op$id", "", http.StatusNotFound), "generation_validation_not_found")
-}
-
-func TestDeleteReportsCleanupUnconfirmedWhenModelControllerReportsCleanupUnknown(t *testing.T) {
 	started := make(chan struct{}, 1)
 	ctrl := &controllableProbeEngine{fakeEngine: newFakeEngine()}
 	ctrl.probeFn = func(ctx context.Context, _ engine.ProbeRequest) (engine.ProbeResult, error) {
 		started <- struct{}{}
 		<-ctx.Done()
-		return engine.ProbeResult{}, errors.Join(ctx.Err(), bridge.ErrCleanupUnknown)
+		return engine.ProbeResult{}, ctx.Err()
 	}
 
-	s, _, _ := testServer(t, ctrl.configure)
-	manage(t, s, "PUT", "/api/generation/profiles/p-stuck",
+	s, store, _ := testServer(t, ctrl.configure)
+	manage(t, s, "PUT", "/api/generation/profiles/p1",
 		`{"mode":"provider","provider":"ollama","model":"qwen3","endpoint":"http://127.0.0.1:11434"}`, http.StatusOK)
-	startTestValidation(t, s, "p-stuck", "op-stuck")
-	<-started
 
-	delRes := cancelTestValidation(t, s, "op-stuck")
-	if delRes.Result.LocalProcessExited {
-		t.Fatalf("expected local_process_exited=false when cleanup is unknown: %+v", delRes)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		req := httptest.NewRequest(http.MethodPost, "/api/generation/validate",
+			strings.NewReader(`{"profile":{"id":"p1","revision":1},"operation_id":"op-shutdown-1"}`))
+		req.Header.Set("Authorization", "Bearer "+testManagement)
+		req.Header.Set("Content-Type", "application/json")
+		s.Handler().ServeHTTP(httptest.NewRecorder(), req)
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("probe did not start before shutdown")
 	}
-	got := manageJSON[map[string]any](t, s, "GET", "/api/generation/validations/op-stuck", "", http.StatusOK)
-	if got["status"] != "result_unknown" || got["error_code"] != "validation_cleanup_unconfirmed" {
-		t.Fatalf("unexpected cleanup_unconfirmed receipt: %+v", got)
+	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	must(t, s.Shutdown(shutCtx))
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("validate handler did not return on shutdown")
+	}
+	rec, err := store.GetGenerationValidation(context.Background(), "op-shutdown-1")
+	must(t, err)
+	if rec.Status != "result_unknown" || rec.ErrorCode != "validation_owner_interrupted" {
+		t.Fatalf("shutdown validation record = %+v", rec)
 	}
 }
 
-func TestDeleteReportsCleanupUnconfirmedWhenEphemeralBridgeCleanupFails(t *testing.T) {
+func TestSyncValidateSecretRedactionAndInvalidOpID(t *testing.T) {
+	const secret = "sk-super-secret-token-99999"
+	s, _, _ := testServer(t, nil)
+	manage(t, s, "PUT", "/api/generation/profiles/p1",
+		fmt.Sprintf(`{"mode":"provider","provider":"openai","model":"gpt-4o","endpoint":"https://provider.invalid/v1","api_key":%q}`, secret),
+		http.StatusOK)
+
+	// Operation ID containing secret is rejected.
+	manage(t, s, "POST", "/api/generation/validate",
+		fmt.Sprintf(`{"profile":{"id":"p1","revision":1},"operation_id":%q}`, "op-"+secret), http.StatusBadRequest)
+
+	w := manage(t, s, "POST", "/api/generation/validate",
+		`{"profile":{"id":"p1","revision":1},"operation_id":"op-clean-id"}`, http.StatusOK)
+	if strings.Contains(w.Body.String(), secret) {
+		t.Fatalf("POST /api/generation/validate leaked secret: %s", w.Body.String())
+	}
+	dir := manage(t, s, "GET", "/api/generation", "", http.StatusOK)
+	if strings.Contains(dir.Body.String(), secret) {
+		t.Fatalf("GET /api/generation leaked secret: %s", dir.Body.String())
+	}
+}
+
+func TestSyncActivateAppliesAtomicallyAndEngineFailurePreservesActive(t *testing.T) {
+	s, store, fake := testServer(t, nil)
 	ctx := context.Background()
-	root := t.TempDir()
-	home := filepath.Join(root, "home")
-	binDir := filepath.Join(root, "bin")
-	codexDir := filepath.Join(home, ".codex")
-	must(t, os.MkdirAll(binDir, 0o755))
-	must(t, os.MkdirAll(codexDir, 0o700))
-	codexBin := filepath.Join(binDir, "codex")
-	must(t, os.WriteFile(codexBin, []byte("#!/bin/sh\nexit 0\n"), 0o755))
-	must(t, os.WriteFile(filepath.Join(codexDir, "config.toml"), []byte("model = \"gpt-5.4\"\n"), 0o600))
-	must(t, os.WriteFile(filepath.Join(codexDir, "auth.json"), []byte(`{"tokens":{"access_token":"test-tok"}}`), 0o600))
 
-	execStarted := make(chan struct{}, 1)
-	ctrl := &controllableProbeEngine{fakeEngine: newFakeEngine()}
-	ctrl.probeFn = func(probeCtx context.Context, _ engine.ProbeRequest) (engine.ProbeResult, error) {
-		select {
-		case execStarted <- struct{}{}:
-		default:
-		}
-		<-probeCtx.Done()
-		time.Sleep(30 * time.Millisecond)
-		return engine.ProbeResult{}, &bridge.BridgeError{Code: "codex_process_cleanup_unknown", Status: http.StatusServiceUnavailable}
+	manage(t, s, "PUT", "/api/generation/profiles/p1",
+		`{"mode":"provider","provider":"openai","model":"gpt-4o","endpoint":"https://provider.invalid/v1","api_key":"secret-k"}`, http.StatusOK)
+
+	// Unvalidated provider profile cannot be activated.
+	manage(t, s, "POST", "/api/generation/activate", `{"profile":{"id":"p1","revision":1}}`, http.StatusConflict)
+
+	// Validate -> activate succeeds and commits active profile.
+	manage(t, s, "POST", "/api/generation/validate", `{"profile":{"id":"p1","revision":1},"operation_id":"op-v1"}`, http.StatusOK)
+	res := decodeResponse[map[string]any](t, manage(t, s, "POST", "/api/generation/activate",
+		`{"profile":{"id":"p1","revision":1},"operation_id":"op-a1"}`, http.StatusOK))
+	if res["active_committed"] != true || res["profile_id"] != "p1" {
+		t.Fatalf("activate response = %+v", res)
 	}
-
-	s, store, _ := testServer(t, func(c *Config) {
-		c.Engine = ctrl
-		c.Models = ctrl
-		c.InProcessBridge = true
-		c.DiscoveryOptions = agents.DiscoveryOptions{
-			Home:  home,
-			Kinds: []string{agents.HostCodex},
-			LookPath: func(name string) (string, error) {
-				if name == "codex" {
-					return codexBin, nil
-				}
-				return "", errors.New("not found")
-			},
-			RuntimeOverrides: map[string]agents.HostOverride{
-				agents.HostCodex: {Executable: codexBin, ProfileDir: codexDir},
-			},
-		}
-	})
-
-	manage(t, s, "PUT", "/api/generation/profiles/agent-codex",
-		`{"mode":"agent_bridge","bridge_kind":"codex","model":"gpt-5.4"}`, http.StatusOK)
-	startTestValidation(t, s, "agent-codex", "op-bridge-cleanup-unknown")
-
-	select {
-	case <-execStarted:
-	case <-time.After(3 * time.Second):
-		t.Fatal("ephemeral bridge executor was not invoked")
-	}
-
-	delRes := cancelTestValidation(t, s, "op-bridge-cleanup-unknown")
-	if delRes.Result.OperationID != "op-bridge-cleanup-unknown" || delRes.Result.LocalProcessExited {
-		t.Fatalf("expected local_process_exited=false when bridge reports process_cleanup_unknown: %+v", delRes)
-	}
-
-	got := manageJSON[map[string]any](t, s, "GET", "/api/generation/validations/op-bridge-cleanup-unknown", "", http.StatusOK)
-	if got["status"] != "result_unknown" || got["error_code"] != "validation_cleanup_unconfirmed" {
-		t.Fatalf("GET receipt = %+v, want result_unknown / validation_cleanup_unconfirmed", got)
-	}
-	rec, err := store.GetGenerationValidation(ctx, "op-bridge-cleanup-unknown")
+	state, err := store.GetGenerationState(ctx)
 	must(t, err)
-	if rec.Status != "result_unknown" || rec.ErrorCode != "validation_cleanup_unconfirmed" {
-		t.Fatalf("SQLite record = %+v, want result_unknown / validation_cleanup_unconfirmed", rec)
+	if state.ActiveProfileID != "p1" || state.ActiveRevision != 1 {
+		t.Fatalf("active state = %+v", state)
 	}
 
-	// Idempotent DELETE on persisted validation_cleanup_unconfirmed must continue reporting false.
-	idem := cancelTestValidation(t, s, "op-bridge-cleanup-unknown")
-	if idem.Result.LocalProcessExited {
-		t.Fatalf("idempotent DELETE reported local_process_exited=true for cleanup_unconfirmed: %+v", idem)
+	// Engine ApplyModel failure preserves previous active profile in SQLite.
+	manage(t, s, "PUT", "/api/generation/profiles/p2",
+		`{"mode":"provider","provider":"ollama","model":"qwen3","endpoint":"http://127.0.0.1:11434"}`, http.StatusOK)
+	manage(t, s, "POST", "/api/generation/validate", `{"profile":{"id":"p2","revision":1},"operation_id":"op-v2"}`, http.StatusOK)
+	fake.mu.Lock()
+	fake.applyErr = &engine.EngineError{StatusCode: 409, Code: "generation_stop_unconfirmed", Err: engine.ErrConflict}
+	fake.mu.Unlock()
+	requireCode(t, manage(t, s, "POST", "/api/generation/activate",
+		`{"profile":{"id":"p2","revision":1},"operation_id":"op-a2"}`, http.StatusConflict), "generation_stop_unconfirmed")
+	state, err = store.GetGenerationState(ctx)
+	must(t, err)
+	if state.ActiveProfileID != "p1" || state.ActiveRevision != 1 {
+		t.Fatalf("failed activate mutated active state: %+v", state)
 	}
 }
 
@@ -612,7 +288,6 @@ func TestStartupApplyFailurePausesExtractionUntilRecovered(t *testing.T) {
 
 	agentRequest(t, s, "/ingest", `{"project_id":"p","session_id":"s-start","message_id":"m-start","content":{"question":"q","answer":"a"}}`, http.StatusAccepted)
 
-	// Delivery is independent of the active model, and extraction stays queued.
 	processExpectedInboxWork(t, s)
 	worked, err := s.Inbox().ProcessOnce(ctx)
 	must(t, err)
@@ -628,7 +303,6 @@ func TestStartupApplyFailurePausesExtractionUntilRecovered(t *testing.T) {
 		t.Fatalf("expected saved capture with pending extraction, got %+v (work: %+v)", summary, summary.Work)
 	}
 
-	// Recover startup model apply: must generate a fresh unique operation_id and resume extraction.
 	fake.mu.Lock()
 	fake.applyErr = nil
 	fake.mu.Unlock()
@@ -649,177 +323,7 @@ func TestStartupApplyFailurePausesExtractionUntilRecovered(t *testing.T) {
 	}
 }
 
-func TestHotSwitchTransportErrorResultUnknownReconciles(t *testing.T) {
-	ctx := context.Background()
-
-	t.Run("transport error engine switched then reconciled to applied", func(t *testing.T) {
-		s, store, fake := testServer(t, nil)
-		grantTestProject(t, s, domain.AccessMaintain)
-
-		nextProfile, err := store.PutGenerationProfile(ctx, domain.GenerationProfile{
-			ProfileID:  "agent-traex",
-			Mode:       "agent_bridge",
-			BridgeKind: "traex",
-			Model:      "traex-v2",
-		})
-		must(t, err)
-		targetDigest, err := s.expectedProfileDigestWithEvidence(ctx, nextProfile.ProfileID, nextProfile.Revision, nil)
-		must(t, err)
-
-		// Engine switches internally but gateway loses the HTTP reply (transport error).
-		fake.mu.Lock()
-		fake.applyErr = &engine.EngineError{Code: "engine_timeout", Message: "connection reset", Err: errors.Join(engine.ErrUnavailable, context.DeadlineExceeded)}
-		fake.modelDigest = "" // Engine briefly unreachable for status too.
-		fake.mu.Unlock()
-
-		res := manage(t, s, "POST", "/api/generation/handoffs",
-			fmt.Sprintf(`{"profile":{"id":%q,"revision":%d},"operation_id":"op-switch-lost"}`, nextProfile.ProfileID, nextProfile.Revision),
-			http.StatusOK)
-		body := decodeResponse[map[string]any](t, res)
-		handoff := body["handoff"].(map[string]any)
-		if handoff["status"] != "unknown" || handoff["reason"] != "model_apply_unconfirmed" {
-			t.Fatalf("expected status=unknown reason=model_apply_unconfirmed, got %+v", handoff)
-		}
-
-		// Active profile must NOT be mutated while unconfirmed.
-		state, err := store.GetGenerationState(ctx)
-		must(t, err)
-		if state.ActiveProfileID != "default-bridge" {
-			t.Fatalf("active profile mutated during result_unknown: %+v", state)
-		}
-
-		// GET /api/generation must expose active_handoff so Settings shows "正在确认使用的模型".
-		genRes := manageJSON[map[string]any](t, s, "GET", "/api/generation", "", http.StatusOK)
-		activeHandoff, ok := genRes["active_handoff"].(map[string]any)
-		if !ok || activeHandoff["status"] != "unknown" || activeHandoff["operation_id"] != "op-switch-lost" {
-			t.Fatalf("GET /api/generation missing active_handoff: %+v", genRes["active_handoff"])
-		}
-
-		// Engine becomes reachable and reports targetDigest -> explicit poll reconciles and commits active!
-		fake.mu.Lock()
-		fake.modelDigest = targetDigest
-		fake.mu.Unlock()
-
-		pollRes := manageJSON[map[string]any](t, s, "GET", "/api/generation/handoffs/op-switch-lost", "", http.StatusOK)
-		pollHandoff := pollRes["handoff"].(map[string]any)
-		if pollHandoff["status"] != "applied" {
-			t.Fatalf("expected reconciled status=applied, got %+v", pollHandoff)
-		}
-		state, err = store.GetGenerationState(ctx)
-		must(t, err)
-		if state.ActiveProfileID != nextProfile.ProfileID || state.ActiveRevision != nextProfile.Revision {
-			t.Fatalf("reconcile did not commit new active profile: %+v", state)
-		}
-
-	})
-
-	t.Run("explicit 4xx rejection preserves active profile", func(t *testing.T) {
-		s, store, fake := testServer(t, nil)
-		grantTestProject(t, s, domain.AccessMaintain)
-
-		nextProfile, err := store.PutGenerationProfile(ctx, domain.GenerationProfile{
-			ProfileID:  "agent-traex",
-			Mode:       "agent_bridge",
-			BridgeKind: "traex",
-			Model:      "bad-model",
-		})
-		must(t, err)
-
-		fake.mu.Lock()
-		fake.applyErr = &engine.EngineError{
-			StatusCode: http.StatusUnprocessableEntity,
-			Code:       "invalid_argument",
-			Message:    "invalid generation config",
-			Err:        engine.ErrInvalidArgument,
-		}
-		fake.mu.Unlock()
-
-		res := manage(t, s, "POST", "/api/generation/handoffs",
-			fmt.Sprintf(`{"profile":{"id":%q,"revision":%d},"operation_id":"op-reject-422"}`, nextProfile.ProfileID, nextProfile.Revision),
-			http.StatusOK)
-		body := decodeResponse[map[string]any](t, res)
-		handoff := body["handoff"].(map[string]any)
-		if handoff["status"] != "not_applied" || handoff["reason"] != "model_apply_failed" {
-			t.Fatalf("expected explicit 4xx rejection -> not_applied, got %+v", handoff)
-		}
-
-		state, err := store.GetGenerationState(ctx)
-		must(t, err)
-		if state.ActiveProfileID != "default-bridge" || state.ActiveRevision != 1 {
-			t.Fatalf("explicit rejection changed active generation: %+v", state)
-		}
-	})
-
-	t.Run("draining old digest stays unknown until idempotent replay confirms rejection or applied", func(t *testing.T) {
-		s, store, fake := testServer(t, nil)
-		grantTestProject(t, s, domain.AccessMaintain)
-
-		prevDigest, err := s.expectedActiveModelDigest(ctx)
-		must(t, err)
-		nextProfile, err := store.PutGenerationProfile(ctx, domain.GenerationProfile{
-			ProfileID:  "agent-traex",
-			Mode:       "agent_bridge",
-			BridgeKind: "traex",
-			Model:      "traex-v2",
-		})
-		must(t, err)
-
-		// Initial apply loses reply while engine is still draining (ModelStatus still shows prevDigest).
-		fake.mu.Lock()
-		fake.applyErr = &engine.EngineError{Code: "unavailable", Message: "broken pipe", Err: engine.ErrUnavailable}
-		fake.modelDigest = prevDigest
-		fake.mu.Unlock()
-
-		res := manage(t, s, "POST", "/api/generation/handoffs",
-			fmt.Sprintf(`{"profile":{"id":%q,"revision":%d},"operation_id":"op-drain-busy"}`, nextProfile.ProfileID, nextProfile.Revision),
-			http.StatusOK)
-		body := decodeResponse[map[string]any](t, res)
-		if body["handoff"].(map[string]any)["status"] != "unknown" {
-			t.Fatalf("expected unknown before reconcile, got %+v", body)
-		}
-
-		// R1-03: During _drain(), ModelStatus still returns prevDigest and replay returns 409 generation_handoff_busy.
-		// Reconcile MUST keep status=unknown and NOT mark failed!
-		fake.mu.Lock()
-		fake.applyErr = &engine.EngineError{
-			StatusCode: http.StatusConflict,
-			Code:       "conflict",
-			Message:    "generation_handoff_busy",
-			Err:        engine.ErrConflict,
-		}
-		fake.mu.Unlock()
-
-		pollBusy := manageJSON[map[string]any](t, s, "GET", "/api/generation/handoffs/op-drain-busy", "", http.StatusOK)
-		if pollBusy["handoff"].(map[string]any)["status"] != "unknown" {
-			t.Fatalf("draining 409 busy with old ModelStatus must stay unknown, got %+v", pollBusy)
-		}
-
-		// Once engine finishes and returns explicit 422 rejection on replay, reconcile transitions to not_applied.
-		fake.mu.Lock()
-		fake.applyErr = &engine.EngineError{
-			StatusCode: http.StatusUnprocessableEntity,
-			Code:       "invalid_argument",
-			Message:    "invalid_generation_config",
-			Err:        engine.ErrInvalidArgument,
-		}
-		fake.mu.Unlock()
-
-		pollRejected := manageJSON[map[string]any](t, s, "GET", "/api/generation/handoffs/op-drain-busy", "", http.StatusOK)
-		if pollRejected["handoff"].(map[string]any)["status"] != "not_applied" {
-			t.Fatalf("expected explicit 422 replay rejection -> not_applied, got %+v", pollRejected)
-		}
-		state, err := store.GetGenerationState(ctx)
-		must(t, err)
-		if state.ActiveProfileID != "default-bridge" {
-			t.Fatalf("expected previous active profile preserved, got %+v", state)
-		}
-
-	})
-}
-
 func TestComputeApplyModelDigestMatchesPythonCanonicalJSON(t *testing.T) {
-	// Reference SHA-256 digests generated by Python's
-	// json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(',', ':'), allow_nan=False).
 	cases := []struct {
 		name string
 		cfg  map[string]any
@@ -863,7 +367,7 @@ func TestComputeApplyModelDigestMatchesPythonCanonicalJSON(t *testing.T) {
 			got, err := computeApplyModelDigest(tc.cfg)
 			must(t, err)
 			if got != tc.want {
-				t.Fatalf("computeApplyModelDigest(%s) = %q, want Python digest %q", tc.name, got, tc.want)
+				t.Fatalf("computeApplyModelDigest(%s) = %q, want %q", tc.name, got, tc.want)
 			}
 		})
 	}
@@ -894,15 +398,13 @@ func TestOllamaRevalidationFailureDoesNotMutateActiveDigest(t *testing.T) {
 		PayloadJSON:        `{"ollama_schema_evidence":{"contract":"ollama-native-nonce-v1","status":"verified","model":"ollama_chat/qwen3:8b","endpoint_sha256":"abc"}}`,
 	}))
 
-	// Activate Ollama profile -> freezes evidence & applied digest.
-	manage(t, s, "POST", "/api/generation/handoffs",
+	manage(t, s, "POST", "/api/generation/activate",
 		fmt.Sprintf(`{"profile":{"id":%q,"revision":%d},"operation_id":"op-ollama-activate"}`, ollama.ProfileID, ollama.Revision),
 		http.StatusOK)
 
 	digestBefore, err := s.expectedActiveModelDigest(ctx)
 	must(t, err)
 
-	// Re-validating the same revision times out / fails with empty payload_json.
 	must(t, store.RecordGenerationValidation(ctx, domain.GenerationValidation{
 		OperationID:        "val-timeout-2",
 		ProfileID:          ollama.ProfileID,
@@ -914,99 +416,16 @@ func TestOllamaRevalidationFailureDoesNotMutateActiveDigest(t *testing.T) {
 		PayloadJSON:        `{}`,
 	}))
 
-	// Both in-memory frozen digest and fresh Store-based applyConfig must keep the exact same digest.
 	digestAfter, err := s.expectedActiveModelDigest(ctx)
 	must(t, err)
 	if digestAfter != digestBefore {
 		t.Fatalf("failed revalidation mutated active digest: before=%q after=%q", digestBefore, digestAfter)
 	}
 	s.freezeActiveDigest("", 0, "")
-	digestAfterRestart, err := s.expectedProfileDigestWithEvidence(ctx, ollama.ProfileID, ollama.Revision, nil)
+	digestAfterRestart, err := s.expectedActiveModelDigest(ctx)
 	must(t, err)
 	if digestAfterRestart != digestBefore {
 		t.Fatalf("failed revalidation mutated applyConfig digest: before=%q afterRestart=%q", digestBefore, digestAfterRestart)
-	}
-}
-
-func TestConcurrentSecondSwitchRejectedWhileHandoffUnconfirmed(t *testing.T) {
-	s, store, fake := testServer(t, nil)
-	ctx := context.Background()
-
-	profileB, err := store.PutGenerationProfile(ctx, domain.GenerationProfile{
-		ProfileID: "agent-traex", Mode: "agent_bridge", BridgeKind: "traex", Model: "traex-b",
-	})
-	must(t, err)
-	profileC, err := store.PutGenerationProfile(ctx, domain.GenerationProfile{
-		ProfileID: "agent-pi", Mode: "agent_bridge", BridgeKind: "pi", BridgeProvider: "deepseek", Model: "deepseek-c",
-	})
-	must(t, err)
-
-	fake.mu.Lock()
-	fake.applyErr = &engine.EngineError{Code: "engine_timeout", Message: "timeout", Err: errors.Join(engine.ErrUnavailable, context.DeadlineExceeded)}
-	fake.modelDigest = ""
-	fake.mu.Unlock()
-
-	// First switch A -> B enters result_unknown.
-	manage(t, s, "POST", "/api/generation/handoffs",
-		fmt.Sprintf(`{"profile":{"id":%q,"revision":%d},"operation_id":"op-ab"}`, profileB.ProfileID, profileB.Revision),
-		http.StatusOK)
-
-	// Second concurrent switch A -> C must be rejected with 409 generation_handoff_in_progress on both routes.
-	resHandoff := manage(t, s, "POST", "/api/generation/handoffs",
-		fmt.Sprintf(`{"profile":{"id":%q,"revision":%d},"operation_id":"op-ac-1"}`, profileC.ProfileID, profileC.Revision),
-		http.StatusConflict)
-	requireCode(t, resHandoff, "generation_handoff_in_progress")
-
-	resActivate := manage(t, s, "POST", "/api/generation/activate",
-		fmt.Sprintf(`{"profile_id":%q,"revision":%d,"operation_id":"op-ac-2"}`, profileC.ProfileID, profileC.Revision),
-		http.StatusConflict)
-	requireCode(t, resActivate, "generation_handoff_in_progress")
-}
-
-func TestStartupErrorDoesNotBlockPendingHandoffReconcile(t *testing.T) {
-	s, store, fake := testServer(t, nil)
-	ctx := context.Background()
-	grantTestProject(t, s, domain.AccessMaintain)
-
-	// Simulate startup_error set from failed startup apply.
-	must(t, store.SetGenerationStartupError(ctx, "startup_model_apply_failed"))
-	s.setStartupModelError("startup_model_apply_failed")
-
-	// User initiates switch to profile B, transport drops -> result_unknown.
-	profileB, err := store.PutGenerationProfile(ctx, domain.GenerationProfile{
-		ProfileID: "agent-traex", Mode: "agent_bridge", BridgeKind: "traex", Model: "traex-recovered",
-	})
-	must(t, err)
-	targetDigest, err := s.expectedProfileDigestWithEvidence(ctx, profileB.ProfileID, profileB.Revision, nil)
-	must(t, err)
-
-	fake.mu.Lock()
-	fake.applyErr = &engine.EngineError{Code: "unavailable", Message: "eof", Err: engine.ErrUnavailable}
-	fake.modelDigest = ""
-	fake.mu.Unlock()
-
-	manage(t, s, "POST", "/api/generation/handoffs",
-		fmt.Sprintf(`{"profile":{"id":%q,"revision":%d},"operation_id":"op-recover-b"}`, profileB.ProfileID, profileB.Revision),
-		http.StatusOK)
-
-	// Engine now reports targetDigest (B actually applied!).
-	fake.mu.Lock()
-	fake.applyErr = nil
-	fake.modelDigest = targetDigest
-	fake.mu.Unlock()
-
-	// Polling reconciles the in-flight handoff even with a startup error.
-	manage(t, s, http.MethodGet, "/api/generation/handoffs/op-recover-b", "", http.StatusOK)
-	agentRequest(t, s, "/ingest", `{"project_id":"p","session_id":"s-rec","message_id":"m-rec","content":{"question":"q","answer":"a"}}`, http.StatusAccepted)
-	worked, err := s.Inbox().ProcessOnce(ctx)
-	must(t, err)
-	if !worked || len(fake.extract) != 1 {
-		t.Fatalf("expected startup_error cleared via background reconcile: worked=%v extracts=%+v", worked, fake.extract)
-	}
-	state, err := store.GetGenerationState(ctx)
-	must(t, err)
-	if state.StartupError != "" || state.ActiveProfileID != profileB.ProfileID {
-		t.Fatalf("expected active=%s startup_error='', got %+v", profileB.ProfileID, state)
 	}
 }
 
@@ -1048,7 +467,6 @@ func TestFollowAgentDefaultsDoesNotBlockExtraction(t *testing.T) {
 	digestBefore, err := s.expectedActiveModelDigest(ctx)
 	must(t, err)
 
-	// User switches live CLI default model on disk (FollowAgentDefaults: true).
 	must(t, os.WriteFile(filepath.Join(traeDir, "traecli.toml"), []byte("model = \"GPT-6.2-Astra\"\nmodel_provider = \"trae\"\n"), 0o600))
 
 	digestAfter, err := s.expectedActiveModelDigest(ctx)
@@ -1062,121 +480,6 @@ func TestFollowAgentDefaultsDoesNotBlockExtraction(t *testing.T) {
 	must(t, err)
 	if !worked || len(fake.extract) != 1 {
 		t.Fatalf("FollowAgentDefaults live CLI change blocked extraction: worked=%v extracts=%+v", worked, fake.extract)
-	}
-}
-
-func TestGenerationStopUnconfirmedMarksNotApplied(t *testing.T) {
-	s, store, fake := testServer(t, nil)
-	ctx := context.Background()
-
-	nextProfile, err := store.PutGenerationProfile(ctx, domain.GenerationProfile{
-		ProfileID: "agent-traex", Mode: "agent_bridge", BridgeKind: "traex", Model: "traex-stop",
-	})
-	must(t, err)
-
-	fake.mu.Lock()
-	fake.applyErr = &engine.EngineError{
-		StatusCode: http.StatusConflict,
-		Code:       "generation_stop_unconfirmed",
-		Message:    "generation_stop_unconfirmed",
-		Err:        engine.ErrConflict,
-	}
-	fake.mu.Unlock()
-
-	res := manage(t, s, "POST", "/api/generation/handoffs",
-		fmt.Sprintf(`{"profile":{"id":%q,"revision":%d},"operation_id":"op-stop-unconfirmed"}`, nextProfile.ProfileID, nextProfile.Revision),
-		http.StatusOK)
-	body := decodeResponse[map[string]any](t, res)
-	handoff := body["handoff"].(map[string]any)
-	if handoff["status"] != "not_applied" || handoff["reason"] != "generation_stop_unconfirmed" {
-		t.Fatalf("expected 409 generation_stop_unconfirmed -> not_applied, got %+v", handoff)
-	}
-}
-
-func TestStartupApplyReconcilesPendingHandoffBeforeRestoringOldActive(t *testing.T) {
-	s, store, fake := testServer(t, nil)
-	ctx := context.Background()
-
-	profileB, err := store.PutGenerationProfile(ctx, domain.GenerationProfile{
-		ProfileID: "agent-traex", Mode: "agent_bridge", BridgeKind: "traex", Model: "traex-b",
-	})
-	must(t, err)
-	digestB, err := s.expectedProfileDigestWithEvidence(ctx, profileB.ProfileID, profileB.Revision, nil)
-	must(t, err)
-
-	// Record a result_unknown handoff A -> B while live engine already switched to B.
-	must(t, store.UpsertGenerationHandoff(ctx, domain.GenerationHandoff{
-		OperationID: "op-restart-b", ProfileID: profileB.ProfileID, ProfileRevision: profileB.Revision,
-		Digest: profileB.Digest, PreviousProfileID: "default-bridge", PreviousRevision: 1,
-		Status: "result_unknown", Reason: "model_apply_unconfirmed",
-	}))
-	fake.mu.Lock()
-	fake.modelDigest = digestB
-	fake.mu.Unlock()
-
-	// An Agent can list candidate models without authorizing a pending switch.
-	manage(t, s, "GET", "/api/generation/snapshot", "", http.StatusOK)
-	before, err := store.GetGenerationState(ctx)
-	must(t, err)
-	if before.ActiveProfileID != "default-bridge" || len(fake.apply) != 0 {
-		t.Fatalf("listing models changed a pending handoff: active=%s applies=%d", before.ActiveProfileID, len(fake.apply))
-	}
-
-	// ApplyActiveGeneration must reconcile pending handoff first, committing B instead of overwriting B with old A.
-	must(t, s.ApplyActiveGeneration(ctx))
-	state, err := store.GetGenerationState(ctx)
-	must(t, err)
-	if state.ActiveProfileID != profileB.ProfileID || state.ActiveRevision != profileB.Revision {
-		t.Fatalf("ApplyActiveGeneration overwrote live B with old A: %+v", state)
-	}
-	if len(fake.apply) == 0 || fake.apply[len(fake.apply)-1].GenerationConfig["model"] != "traex-b" {
-		t.Fatalf("expected startup ApplyModel to apply reconciled B, got %+v", fake.apply)
-	}
-}
-
-func TestReconcileReplayRequiresLiveModelStatusMatch(t *testing.T) {
-	s, store, fake := testServer(t, nil)
-	ctx := context.Background()
-
-	digestA, err := s.expectedActiveModelDigest(ctx)
-	must(t, err)
-	profileB, err := store.PutGenerationProfile(ctx, domain.GenerationProfile{
-		ProfileID: "agent-traex", Mode: "agent_bridge", BridgeKind: "traex", Model: "traex-cached",
-	})
-	must(t, err)
-	digestB, err := s.expectedProfileDigestWithEvidence(ctx, profileB.ProfileID, profileB.Revision, nil)
-	must(t, err)
-
-	// Seed a result_unknown handoff for B. Engine's ApplyModel returns a stale cached receipt
-	// (applied: true), while live ModelStatus is still on digestA!
-	must(t, store.UpsertGenerationHandoff(ctx, domain.GenerationHandoff{
-		OperationID: "op-stale-cache", ProfileID: profileB.ProfileID, ProfileRevision: profileB.Revision,
-		Digest: profileB.Digest, PreviousProfileID: "default-bridge", PreviousRevision: 1,
-		Status: "result_unknown", Reason: "model_apply_unconfirmed",
-	}))
-	fake.mu.Lock()
-	fake.applyErr = nil
-	fake.keepDigestOnApply = true
-	fake.modelDigest = digestA // Engine is actually still on A!
-	fake.mu.Unlock()
-
-	poll := manageJSON[map[string]any](t, s, "GET", "/api/generation/handoffs/op-stale-cache", "", http.StatusOK)
-	if poll["handoff"].(map[string]any)["status"] != "unknown" {
-		t.Fatalf("stale cached replay receipt must not commit B when live ModelStatus is A: %+v", poll)
-	}
-	state, err := store.GetGenerationState(ctx)
-	must(t, err)
-	if state.ActiveProfileID != "default-bridge" {
-		t.Fatalf("active profile wrongly mutated to B despite live ModelStatus=A: %+v", state)
-	}
-
-	// Once live ModelStatus confirms digestB, reconcile commits B cleanly.
-	fake.mu.Lock()
-	fake.modelDigest = digestB
-	fake.mu.Unlock()
-	poll2 := manageJSON[map[string]any](t, s, "GET", "/api/generation/handoffs/op-stale-cache", "", http.StatusOK)
-	if poll2["handoff"].(map[string]any)["status"] != "applied" {
-		t.Fatalf("expected applied once live ModelStatus matches digestB: %+v", poll2)
 	}
 }
 
@@ -1253,8 +556,8 @@ echo '{"id":2,"result":{"data":[{"model":"model-b","supportedReasoningEfforts":[
 	profile, err := store.GetGenerationProfile(t.Context(), "custom-inprocess", 1)
 	must(t, err)
 	const op = "op-inprocess-cleanup-unknown"
-	startTestValidation(t, s, "custom-inprocess", op)
-	result := pollValidationUntilTerminal(t, s, op)
+	result := decodeResponse[map[string]any](t, manage(t, s, "POST", "/api/generation/validate",
+		fmt.Sprintf(`{"profile":{"id":"custom-inprocess","revision":1},"operation_id":%q}`, op), http.StatusOK))
 	select {
 	case req := <-received:
 		if req.AgentModelMode != "custom" || req.BridgeProvider != profile.BridgeProvider ||
@@ -1273,11 +576,5 @@ echo '{"id":2,"result":{"data":[{"model":"model-b","supportedReasoningEfforts":[
 	must(t, err)
 	if record.Status != "result_unknown" || record.ErrorCode != "validation_cleanup_unconfirmed" {
 		t.Fatalf("persisted validation = %+v", record)
-	}
-	deleted := decodeResponse[struct {
-		Result map[string]any `json:"result"`
-	}](t, manage(t, s, "DELETE", "/api/generation/validations/"+op, "", http.StatusOK))
-	if deleted.Result["local_process_exited"] != false {
-		t.Fatalf("cleanup receipt = %+v", deleted)
 	}
 }

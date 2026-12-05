@@ -40,14 +40,12 @@ func TestBeta3DiscoveredCLIRequiresExplicitSaveValidationAndActivate(t *testing.
 		case r.Method == "PUT" && r.URL.Path == "/api/generation/profiles/"+ref.ID:
 			saved.Add(1)
 			writeJSON(w, map[string]any{"result": ref})
-		case r.Method == "POST" && r.URL.Path == "/api/generation/validations":
+		case r.Method == "POST" && r.URL.Path == "/api/generation/validate":
 			validated.Add(1)
-			w.Write([]byte("{}"))
+			writeJSON(w, receipt)
 		case r.Method == "POST" && r.URL.Path == "/api/generation/activate":
 			activated.Add(1)
 			w.Write([]byte("{}"))
-		case r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/api/generation/validations/"):
-			writeJSON(w, receipt)
 		case r.Method == "GET" && r.URL.Path == "/api/generation":
 			result := directory
 			if saved.Load() > 0 {

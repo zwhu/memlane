@@ -2,11 +2,9 @@ package native
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"time"
 
 	"github.com/zwhu/memlane/core/engine"
@@ -47,29 +45,13 @@ func (e *Engine) LoadRuntimeState(ctx context.Context) (ModelRuntimeSnapshot, er
 	return state, err
 }
 
-func (e *Engine) GetHandoff(ctx context.Context, id string) (ModelHandoffRecord, bool, error) {
-	r := ModelHandoffRecord{OperationID: id}
-	err := e.store.Reader().QueryRowContext(ctx, `SELECT json_extract(payload_json,'$.config_digest'),json_extract(payload_json,'$.model_digest'),json_extract(payload_json,'$.output_language'),CASE status WHEN 'running' THEN 'applying' ELSE status END,coalesce(nullif(error_code,''),json_extract(payload_json,'$.error_message'),''),created_at,updated_at FROM ops_records WHERE `+handoffScope+` AND ref_id=?`, id).Scan(&r.ConfigDigest, &r.ModelDigest, &r.OutputLanguage, &r.Status, &r.ErrorMessage, &r.StartedAt, &r.FinishedAt)
-	if isMissing(err) {
-		return r, false, nil
-	}
-	return r, err == nil, err
-}
-
-func (e *Engine) BeginHandoff(ctx context.Context, r ModelHandoffRecord) error {
-	return e.store.WriteTx(ctx, func(tx *sql.Tx) error {
-		return sqliteutil.Exec(ctx, tx, `INSERT INTO ops_records(id,kind,scope_id,ref_id,status,payload_json,created_at,updated_at) VALUES(?,'model_handoff','native',?,'running',json_object('config_digest',?,'model_digest',?,'output_language',?,'is_current',0),?,?) ON CONFLICT(id) DO UPDATE SET status='running',error_code='',payload_json=excluded.payload_json,updated_at=excluded.updated_at`,
-			"native-handoff:"+r.OperationID, r.OperationID, r.ConfigDigest, r.ModelDigest, r.OutputLanguage, r.StartedAt, r.StartedAt)
-	})
-}
-
-func (e *Engine) FinishHandoffAndApply(ctx context.Context, r ModelHandoffRecord, s ModelRuntimeSnapshot) error {
+func (e *Engine) saveRuntimeState(ctx context.Context, s ModelRuntimeSnapshot) error {
 	return e.store.WriteTx(ctx, func(tx *sql.Tx) error {
 		if err := sqliteutil.Exec(ctx, tx, `UPDATE ops_records SET payload_json=json_set(payload_json,'$.is_current',0) WHERE `+handoffScope+` AND json_extract(payload_json,'$.is_current')=1`); err != nil {
 			return err
 		}
-		res, err := tx.ExecContext(ctx, `UPDATE ops_records SET status='applied',payload_json=json_set(payload_json,'$.is_current',1),updated_at=? WHERE `+handoffScope+` AND ref_id=? AND status='running'`, s.UpdatedAt, r.OperationID)
-		return requireAffectedRows(res, err, 1, toolGraphScopeChanged())
+		return sqliteutil.Exec(ctx, tx, `INSERT INTO ops_records(id,kind,scope_id,ref_id,status,payload_json,created_at,updated_at) VALUES(?,'model_handoff','native',?,'applied',json_object('config_digest',?,'model_digest',?,'output_language',?,'is_current',1),?,?) ON CONFLICT(id) DO UPDATE SET status='applied',error_code='',payload_json=excluded.payload_json,updated_at=excluded.updated_at`,
+			"native-handoff:"+s.LastOpID, s.LastOpID, s.ConfigDigest, s.ModelDigest, s.OutputLanguage, s.UpdatedAt, s.UpdatedAt)
 	})
 }
 
@@ -125,53 +107,13 @@ func (e *Engine) ApplyModel(ctx context.Context, req engine.ApplyModelRequest) (
 	if e.modelClosing {
 		return out, ErrEngineClosed
 	}
-	r, found, err := e.GetHandoff(ctx, req.OperationID)
-	if err != nil {
-		return out, err
-	}
-	if found && r.ConfigDigest != configDigest {
-		return out, engine.ErrConflict
-	}
 	if e.draining {
 		return out, handoffBusy()
 	}
 	out = engine.ApplyModelResult{OK: true, Applied: true, ModelDigest: digest, OperationID: req.OperationID}
-	switch r.Status {
-	case HandoffApplied:
-		// The locked schema stores receipts, not connection credentials. A replay of
-		// the active operation can restore its connection configuration after Open.
-		if e.model.config == nil && (e.model.LastOpID == req.OperationID ||
-			(e.model.ModelDigest == digest && e.model.ConfigDigest == configDigest)) {
-			e.model.config = config
-		}
-		return out, nil
-	case HandoffApplying:
-		return engine.ApplyModelResult{}, handoffBusy()
-	case HandoffRejectedConflict:
-		return engine.ApplyModelResult{}, engine.ErrConflict
-	}
 
 	e.draining = true
 	defer func() { e.draining = false; e.drainCond.Broadcast() }()
-	r = ModelHandoffRecord{OperationID: req.OperationID, ConfigDigest: configDigest, ModelDigest: digest, OutputLanguage: req.OutputLanguage, StartedAt: nowText()}
-	if err = e.BeginHandoff(ctx, r); err != nil {
-		return engine.ApplyModelResult{}, err
-	}
-	failureClass := ""
-	defer func() {
-		if err == nil {
-			return
-		}
-		persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
-		failureClass = cmp.Or(failureClass, handoffErrorClass(err))
-
-		failure := e.store.WriteTx(persist, func(tx *sql.Tx) error {
-			return sqliteutil.Exec(persist, tx, `UPDATE ops_records SET status='failed',error_code=?,updated_at=? WHERE `+handoffScope+` AND ref_id=? AND status='running'`, failureClass, nowText(), r.OperationID)
-		})
-		err = errors.Join(err, failure)
-	}()
-
 	drain, cancel := context.WithTimeout(ctx, e.drainTimeout)
 	waitErr := e.waitForExtracts(drain)
 	cancel()
@@ -184,7 +126,6 @@ func (e *Engine) ApplyModel(ctx context.Context, req engine.ApplyModelRequest) (
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return engine.ApplyModelResult{}, ctxErr
 			}
-			failureClass = "drain_timeout"
 			return engine.ApplyModelResult{}, handoffBusy()
 		}
 	}
@@ -195,24 +136,11 @@ func (e *Engine) ApplyModel(ctx context.Context, req engine.ApplyModelRequest) (
 		return engine.ApplyModelResult{}, ErrEngineClosed
 	}
 	state := ModelRuntimeSnapshot{Mode: "ready", ModelDigest: digest, ConfigDigest: configDigest, OutputLanguage: req.OutputLanguage, LastOpID: req.OperationID, UpdatedAt: nowText()}
-	if err = e.FinishHandoffAndApply(ctx, r, state); err != nil {
+	if err = e.saveRuntimeState(ctx, state); err != nil {
 		return engine.ApplyModelResult{}, err
 	}
 	e.model = modelSnapshot{ModelRuntimeSnapshot: state, config: config}
 	return out, nil
-}
-
-func handoffErrorClass(err error) string {
-	switch {
-	case errors.Is(err, context.Canceled):
-		return "cancelled"
-	case errors.Is(err, context.DeadlineExceeded):
-		return "drain_timeout"
-	case errors.Is(err, ErrEngineClosed):
-		return "engine_closed"
-	default:
-		return "model_apply_failed"
-	}
 }
 
 func (e *Engine) cancelActiveExtracts() {

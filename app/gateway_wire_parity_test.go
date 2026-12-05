@@ -275,14 +275,6 @@ func TestGatewayWireParity(t *testing.T) {
 	if save.Result.ID != "provider" || save.Result.Revision != 1 {
 		t.Fatal(save)
 	}
-	var receipt struct {
-		Recorded bool
-		Result   settings.GenerationRef
-	}
-	check(control.RequestWithHeaders(ctx, "GET", "/api/generation/operations/save-provider", nil, nil, &receipt, 0))
-	if !receipt.Recorded || receipt.Result != save.Result {
-		t.Fatal(receipt)
-	}
 	profile, err := store.GetGenerationProfile(ctx, "provider", 1)
 	check(err)
 	_, err = store.PutGenerationProfile(ctx, domain.GenerationProfile{ProfileID: "another", Mode: "provider", Provider: "ollama", Model: "local", Endpoint: "http://localhost:11434"})
@@ -295,7 +287,7 @@ func TestGatewayWireParity(t *testing.T) {
 	check(control.RequestWithHeaders(ctx, "GET", "/api/generation", nil, nil, &generation, 0))
 	p := generation.Profiles["provider"][0].Profile
 	if generation.Active == nil || *generation.Active != save.Result || len(generation.Profiles) != 2 || generation.OutputLanguage != "zh-CN" ||
-		generation.ModelStatus == nil || generation.ModelStatus.ModelDigest != "live-digest" || !generation.HandoffAvailable ||
+		generation.ModelStatus == nil || generation.ModelStatus.ModelDigest != "live-digest" ||
 		p.Temperature == nil || *p.Temperature != 0 || p.MaxConcurrentRequests == nil || *p.MaxConcurrentRequests != slots || p.MaxOutputTokens != nil ||
 		!p.CredentialConfigured || generation.Validations["passed"].Digest != profile.Digest {
 		t.Fatal("desktop generation receipt differs")
@@ -1428,29 +1420,12 @@ func TestGatewayWireParityGenerationBridgesAndConnections(t *testing.T) {
 	check(control.RequestWithHeaders(ctx, http.MethodPut, "/api/generation/profiles/agent-codex", nil, map[string]any{
 		"profile": genBefore.AgentBridges["codex"], "expected_revision": genBefore.Revision, "operation_id": "wire-save-codex",
 	}, &saved, 0))
-	var valReceipt struct {
-		Status string `json:"status"`
-		Result struct {
-			OperationID string `json:"operation_id"`
-		} `json:"result"`
-	}
-	check(control.RequestWithHeaders(ctx, http.MethodPost, "/api/generation/validations", nil, map[string]any{
-		"profile": saved.Result, "expected_revision": genBefore.Revision, "operation_id": "wire-val-codex",
-	}, &valReceipt, 0))
-	if valReceipt.Status != "running" || valReceipt.Result.OperationID != "wire-val-codex" {
-		t.Fatalf("POST /api/generation/validations accepted receipt mismatch: %+v", valReceipt)
-	}
 	var polledVal settings.GenerationValidation
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		check(control.RequestWithHeaders(ctx, http.MethodGet, "/api/generation/validations/wire-val-codex", nil, nil, &polledVal, 0))
-		if polledVal.Status != "running" && polledVal.Status != "queued" {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	check(control.RequestWithHeaders(ctx, http.MethodPost, "/api/generation/validate", nil, map[string]any{
+		"profile": saved.Result, "expected_revision": genBefore.Revision, "operation_id": "wire-val-codex",
+	}, &polledVal, 0))
 	if polledVal.Status != "passed" || polledVal.AgentDefaults == nil || *polledVal.AgentDefaults != wantCodexDef {
-		t.Fatalf("GET /api/generation/validations/wire-val-codex receipt mismatch: %+v", polledVal)
+		t.Fatalf("POST /api/generation/validate receipt mismatch: %+v", polledVal)
 	}
 
 	var genAfter settings.GenerationDirectory
@@ -1578,38 +1553,27 @@ func TestGatewayWireParityGenerationActiveHandoffAndStartupError(t *testing.T) {
 	apiClient, err := api.NewClient(api.Config{BaseURL: gatewayURL, ManagementToken: token, HTTPClient: httpClient})
 	check(err)
 
-	// Trigger real POST /api/generation/handoffs against transport-timeout engine -> result_unknown.
-	var handoffResp settings.GenerationHandoffDirectory
-	check(control.RequestWithHeaders(ctx, http.MethodPost, "/api/generation/handoffs", nil, map[string]any{
+	// Trigger real POST /api/generation/activate against transport-timeout engine -> error without mutating active profile.
+	var activateResp map[string]any
+	if err := control.RequestWithHeaders(ctx, http.MethodPost, "/api/generation/activate", nil, map[string]any{
 		"profile":      map[string]any{"id": p2.ProfileID, "revision": p2.Revision},
-		"operation_id": "wire-handoff-unknown",
-	}, &handoffResp, 0))
-	if handoffResp.Handoff == nil || handoffResp.Handoff.Status != "unknown" || handoffResp.Handoff.Reason != "model_apply_unconfirmed" {
-		t.Fatalf("POST /api/generation/handoffs = %+v", handoffResp.Handoff)
+		"operation_id": "wire-activate-timeout",
+	}, &activateResp, 0); err == nil {
+		t.Fatalf("expected POST /api/generation/activate timeout error, got %+v", activateResp)
 	}
 
-	// Verify real GET /api/generation -> app/api decoding parity.
+	// Verify real GET /api/generation -> app/api decoding parity (startup_error + unchanged active profile).
 	typedGen, err := apiClient.GetGeneration(ctx)
 	check(err)
-	if typedGen.State.StartupError != "startup_model_apply_failed" {
-		t.Fatalf("api.GetGeneration startup_error = %q", typedGen.State.StartupError)
-	}
-	if typedGen.ActiveHandoff == nil || typedGen.ActiveHandoff.OperationID != "wire-handoff-unknown" ||
-		typedGen.ActiveHandoff.Status != "unknown" || typedGen.ActiveHandoff.Reason != "model_apply_unconfirmed" ||
-		typedGen.ActiveHandoff.Reference.ID != p2.ProfileID || typedGen.ActiveHandoff.Reference.Revision != p2.Revision {
-		t.Fatalf("api.GetGeneration active_handoff mismatch: %+v", typedGen.ActiveHandoff)
+	if typedGen.State.StartupError != "startup_model_apply_failed" || typedGen.State.ActiveProfileID != p1.ProfileID {
+		t.Fatalf("api.GetGeneration state mismatch: %+v", typedGen.State)
 	}
 
 	// Verify real GET /api/generation -> app/settings GenerationDirectory decoding parity.
 	var settingsGen settings.GenerationDirectory
 	check(control.RequestWithHeaders(ctx, http.MethodGet, "/api/generation", nil, nil, &settingsGen, 0))
-	if settingsGen.StartupError != "startup_model_apply_failed" {
-		t.Fatalf("settings.GenerationDirectory startup_error = %q", settingsGen.StartupError)
-	}
-	if settingsGen.ActiveHandoff == nil || settingsGen.ActiveHandoff.Operation != "wire-handoff-unknown" ||
-		settingsGen.ActiveHandoff.Status != "unknown" || settingsGen.ActiveHandoff.Reason != "model_apply_unconfirmed" ||
-		settingsGen.ActiveHandoff.Reference.ID != p2.ProfileID || settingsGen.ActiveHandoff.Reference.Revision != int64(p2.Revision) {
-		t.Fatalf("settings.GenerationDirectory active_handoff mismatch: %+v", settingsGen.ActiveHandoff)
+	if settingsGen.StartupError != "startup_model_apply_failed" || settingsGen.Active == nil || settingsGen.Active.ID != p1.ProfileID {
+		t.Fatalf("settings.GenerationDirectory state mismatch: startup=%q active=%+v", settingsGen.StartupError, settingsGen.Active)
 	}
 }
 
@@ -2039,6 +2003,10 @@ func (e *wireSlowProbeEngine) ProbeModel(ctx context.Context, _ engine.ProbeRequ
 	return engine.ProbeResult{}, ctx.Err()
 }
 
+func (*wireSlowProbeEngine) ApplyModel(_ context.Context, req engine.ApplyModelRequest) (engine.ApplyModelResult, error) {
+	return engine.ApplyModelResult{OK: true, Applied: true, OperationID: req.OperationID}, nil
+}
+
 func TestGatewayWireParitySlowValidationSettingsAndOnboardingCancelAndRetry(t *testing.T) {
 	ctx := context.Background()
 	check := func(err error) {
@@ -2126,35 +2094,37 @@ func TestGatewayWireParitySlowValidationSettingsAndOnboardingCancelAndRetry(t *t
 		t.Fatalf("settings setup view missing validate button: %v", tt.Texts())
 	}
 
-	// Start slow validation via real button click -> POST /api/generation/validations returns 202.
+	// Start slow validation via real button click -> synchronous POST /api/generation/validate starts ProbeModel.
 	clickProjectUI(t, tt, "验证（调用模型）")
 	select {
 	case <-eng.started:
 	case <-time.After(3 * time.Second):
 		t.Fatal("real gateway ProbeModel did not start")
 	}
-	drainReading(t, updates, func() bool {
-		return !s.Busy && s.Validation.Status == "running"
-	})
 	tt.Frame()
 	if !tt.HasText("停止验证") {
-		t.Fatalf("settings view missing 停止验证 while async validation running: %v", tt.Texts())
+		t.Fatalf("settings view missing 停止验证 while validation running: %v", tt.Texts())
 	}
 
-	// Click "停止验证" -> real DELETE cancels slow probe, waits for exit, polls validation_interrupted, clears journal.
+	// Click "停止验证" -> client cancels HTTP request context -> real gateway ProbeModel observes ctx.Done() and exits.
+	eng.probeExited.Store(false)
 	clickProjectUI(t, tt, "停止验证")
+	deadline := time.Now().Add(3 * time.Second)
+	for !eng.probeExited.Load() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !eng.probeExited.Load() {
+		t.Fatal("cancelling validation did not exit slow ProbeModel")
+	}
 	drainReading(t, updates, func() bool {
 		return !s.Busy && !s.Loading && s.Validation.Status == "failed" && s.Validation.ErrorCode == "validation_interrupted"
 	})
-	if !eng.probeExited.Load() {
-		t.Fatal("DELETE completed before slow ProbeModel exited")
-	}
 	tt.Frame()
 	if !tt.HasText("验证已停止。") || !tt.HasText("重新验证") {
 		t.Fatalf("cancelled settings UI missing interrupted copy or retry button: %v", tt.Texts())
 	}
 
-	// Switch probe to pass -> click "重新验证" -> async 202 + GET poll reaches passed!
+	// Switch probe to pass -> click "重新验证" -> synchronous POST /api/generation/validate passes!
 	eng.mode.Store("pass")
 	clickProjectUI(t, tt, "重新验证")
 	drainReading(t, updates, func() bool {
@@ -2168,6 +2138,7 @@ func TestGatewayWireParitySlowValidationSettingsAndOnboardingCancelAndRetry(t *t
 
 	// Re-validate the already-passed profile with slow probe, click "停止验证" -> must NOT revoke existing passed!
 	eng.mode.Store("slow")
+	eng.probeExited.Store(false)
 	tt.Frame()
 	clickProjectUI(t, tt, "验证（调用模型）")
 	select {
@@ -2175,11 +2146,12 @@ func TestGatewayWireParitySlowValidationSettingsAndOnboardingCancelAndRetry(t *t
 	case <-time.After(3 * time.Second):
 		t.Fatal("re-validation ProbeModel did not start")
 	}
-	drainReading(t, updates, func() bool {
-		return !s.Busy && s.Validation.Status == "running"
-	})
 	tt.Frame()
 	clickProjectUI(t, tt, "停止验证")
+	deadline = time.Now().Add(3 * time.Second)
+	for !eng.probeExited.Load() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
 	drainReading(t, updates, func() bool {
 		return !s.Busy && !s.Loading && s.Validation.Status == "failed" && s.Validation.ErrorCode == "validation_interrupted"
 	})
@@ -2190,8 +2162,7 @@ func TestGatewayWireParitySlowValidationSettingsAndOnboardingCancelAndRetry(t *t
 	}
 
 	// 2. Onboarding request sequence parity against real Go gateway:
-	//    PUT profile -> POST /api/generation/validations (202) -> GET running -> DELETE cancel (local_process_exited=true)
-	//    -> retry POST (202) -> GET passed -> PUT /api/generation/next succeeds.
+	//    PUT profile -> cancellable POST /api/generation/validate -> retry POST /api/generation/validate -> POST /api/generation/activate.
 	var onboardSaved struct {
 		Result settings.GenerationRef `json:"result"`
 	}
@@ -2203,78 +2174,49 @@ func TestGatewayWireParitySlowValidationSettingsAndOnboardingCancelAndRetry(t *t
 		"operation_id":      "wire-save-onboard-prov",
 	}, &onboardSaved, 0))
 
-	var acceptResp struct {
-		Status    string  `json:"status"`
-		StartedAt float64 `json:"started_at"`
-		Result    struct {
-			OperationID string `json:"operation_id"`
-		} `json:"result"`
-	}
-	check(control.RequestWithHeaders(ctx, http.MethodPost, "/api/generation/validations", nil, map[string]any{
-		"profile": onboardSaved.Result, "expected_revision": 0, "operation_id": "wire-onboard-cancel",
-	}, &acceptResp, 0))
-	if acceptResp.Status != "running" || acceptResp.StartedAt <= 0 || acceptResp.Result.OperationID != "wire-onboard-cancel" {
-		t.Fatalf("unexpected onboarding 202 receipt: %+v", acceptResp)
-	}
+	eng.probeExited.Store(false)
+	cancelCtx, cancelReq := context.WithCancel(ctx)
+	cancelDone := make(chan error, 1)
+	go func() {
+		var ignored settings.GenerationValidation
+		cancelDone <- control.RequestWithHeaders(cancelCtx, http.MethodPost, "/api/generation/validate", nil, map[string]any{
+			"profile": onboardSaved.Result, "expected_revision": 0, "operation_id": "wire-onboard-cancel",
+		}, &ignored, 0)
+	}()
 	select {
 	case <-eng.started:
 	case <-time.After(3 * time.Second):
 		t.Fatal("onboarding slow probe did not start")
 	}
-
-	var runningPoll settings.GenerationValidation
-	check(control.RequestWithHeaders(ctx, http.MethodGet, "/api/generation/validations/wire-onboard-cancel", nil, nil, &runningPoll, 0))
-	if runningPoll.Status != "running" || runningPoll.StartedAt <= 0 {
-		t.Fatalf("unexpected onboarding running poll: %+v", runningPoll)
-	}
-
-	var deleteResp struct {
-		Result struct {
-			OperationID string `json:"operation_id"`
-			Exited      bool   `json:"local_process_exited"`
-		} `json:"result"`
-	}
-	check(control.RequestWithHeaders(ctx, http.MethodDelete, "/api/generation/validations/wire-onboard-cancel", nil, map[string]any{
-		"expected_revision": 999, // Stale revision must NOT block stopping validation.
-		"operation_id":      "wire-onboard-delete-req",
-	}, &deleteResp, 0))
-	if deleteResp.Result.OperationID != "wire-onboard-cancel" || !deleteResp.Result.Exited || !eng.probeExited.Load() {
-		t.Fatalf("onboarding DELETE did not confirm process exit: %+v exited=%v", deleteResp, eng.probeExited.Load())
-	}
-
-	var cancelledPoll settings.GenerationValidation
-	check(control.RequestWithHeaders(ctx, http.MethodGet, "/api/generation/validations/wire-onboard-cancel", nil, nil, &cancelledPoll, 0))
-	if cancelledPoll.Status != "failed" || cancelledPoll.ErrorCode != "validation_interrupted" {
-		t.Fatalf("unexpected onboarding cancelled poll: %+v", cancelledPoll)
-	}
-
-	// Retry onboarding validation with passing probe -> GET passed -> PUT /api/generation/next succeeds.
-	eng.mode.Store("pass")
-	check(control.RequestWithHeaders(ctx, http.MethodPost, "/api/generation/validations", nil, map[string]any{
-		"profile": onboardSaved.Result, "expected_revision": 0, "operation_id": "wire-onboard-pass",
-	}, &acceptResp, 0))
-	var passedPoll settings.GenerationValidation
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		check(control.RequestWithHeaders(ctx, http.MethodGet, "/api/generation/validations/wire-onboard-pass", nil, nil, &passedPoll, 0))
-		if passedPoll.Status != "running" && passedPoll.Status != "queued" {
-			break
-		}
+	cancelReq()
+	<-cancelDone
+	deadline = time.Now().Add(3 * time.Second)
+	for !eng.probeExited.Load() && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
-	if passedPoll.Status != "passed" || !passedPoll.Plain || !passedPoll.Schema || !passedPoll.Quality {
-		t.Fatalf("onboarding retry did not pass: %+v", passedPoll)
+	if !eng.probeExited.Load() {
+		t.Fatal("onboarding cancelled validation did not exit probe")
 	}
-	var nextResp struct {
-		Result struct {
-			Next *settings.GenerationRef `json:"next"`
-		} `json:"result"`
+
+	// Retry onboarding validation with passing probe -> POST /api/generation/activate succeeds.
+	eng.mode.Store("pass")
+	var passedVal settings.GenerationValidation
+	check(control.RequestWithHeaders(ctx, http.MethodPost, "/api/generation/validate", nil, map[string]any{
+		"profile": onboardSaved.Result, "expected_revision": 0, "operation_id": "wire-onboard-pass",
+	}, &passedVal, 0))
+	if passedVal.Status != "passed" || !passedVal.Plain || !passedVal.Schema || !passedVal.Quality {
+		t.Fatalf("onboarding retry did not pass: %+v", passedVal)
 	}
-	check(control.RequestWithHeaders(ctx, http.MethodPut, "/api/generation/next", nil, map[string]any{
-		"profile": onboardSaved.Result, "expected_revision": 0, "operation_id": "wire-onboard-next",
-	}, &nextResp, 0))
-	if nextResp.Result.Next == nil || *nextResp.Result.Next != onboardSaved.Result {
-		t.Fatalf("onboarding PUT /api/generation/next failed: %+v", nextResp)
+	var activateResp struct {
+		ActiveCommitted bool   `json:"active_committed"`
+		ProfileID       string `json:"profile_id"`
+		Revision        int    `json:"revision"`
+	}
+	check(control.RequestWithHeaders(ctx, http.MethodPost, "/api/generation/activate", nil, map[string]any{
+		"profile": onboardSaved.Result, "expected_revision": 0, "operation_id": "wire-onboard-activate",
+	}, &activateResp, 0))
+	if !activateResp.ActiveCommitted || activateResp.ProfileID != onboardSaved.Result.ID || activateResp.Revision != int(onboardSaved.Result.Revision) {
+		t.Fatalf("onboarding POST /api/generation/activate failed: %+v", activateResp)
 	}
 }
 

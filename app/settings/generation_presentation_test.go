@@ -50,7 +50,7 @@ func TestGenerationProviderEndpointsRemainDistinct(t *testing.T) {
 
 func providerChoiceFixture() GenerationDirectory {
 	return GenerationDirectory{
-		Active: &GenerationRef{ID: "current-api", Revision: 1}, HandoffAvailable: true,
+		Active: &GenerationRef{ID: "current-api", Revision: 1},
 		Profiles: map[string][]GenerationRow{
 			"current-api":   {{Revision: 1, Digest: "current", Profile: GenerationProfile{Mode: "provider", Provider: "ollama", Model: "current-model", Endpoint: "http://localhost:11434"}}},
 			"candidate-api": {{Revision: 2, Digest: "ready", Profile: GenerationProfile{Mode: "provider", Provider: "ollama", Model: "candidate-model", Endpoint: "http://localhost:11434"}}},
@@ -122,7 +122,7 @@ func TestProcessingSourcesKeepDraftsAndDoNotEnableWhileConfiguring(t *testing.T)
 		a := newTestHost(Config{}, nil)
 		active := &GenerationRef{ID: "codex", Revision: 1}
 		a.integrations.Loaded, a.integrations.GenerationLoaded = true, true
-		a.integrations.Generation = GenerationDirectory{HandoffAvailable: true, Active: active,
+		a.integrations.Generation = GenerationDirectory{Active: active,
 			Profiles: map[string][]GenerationRow{
 				"codex":    {{Revision: 1, Profile: GenerationProfile{Mode: "agent_bridge", BridgeKind: "codex", Model: "native"}}},
 				"provider": {{Revision: 1, Digest: "p", Profile: GenerationProfile{Mode: "provider", Provider: "ollama", Endpoint: "http://localhost:11434", Model: "target"}}},
@@ -188,10 +188,9 @@ func TestAgentPickerFollowSavesAndValidatesUpdatedDefaultBeforeHandoff(t *testin
 	candidate := GenerationRef{ID: "existing-codex", Revision: 3}
 	defaults := AgentModelDefaults{Model: "gpt-6.2-sol", ReasoningEffort: "low"}
 	directory := GenerationDirectory{
-		Revision:         4,
-		HandoffAvailable: true,
-		Active:           &active,
-		AgentDefaults:    map[string]AgentModelDefaults{"codex": defaults},
+		Revision:      4,
+		Active:        &active,
+		AgentDefaults: map[string]AgentModelDefaults{"codex": defaults},
 		AgentBridges: map[string]GenerationProfile{
 			"codex": {Mode: "agent_bridge", BridgeKind: "codex", Model: defaults.Model},
 			"traex": {Mode: "agent_bridge", BridgeKind: "traex", Model: "GPT-6.1-Sol"},
@@ -203,8 +202,7 @@ func TestAgentPickerFollowSavesAndValidatesUpdatedDefaultBeforeHandoff(t *testin
 	}
 	var saved GenerationProfile
 	var saves, validations, posts int
-	var validated GenerationRef
-	var handoff GenerationHandoffReceipt
+	var validated, activated GenerationRef
 	a.client.HTTP = &http.Client{Transport: queueTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method + " " + r.URL.Path {
 		case "GET /api/generation/agent-models":
@@ -222,7 +220,7 @@ func TestAgentPickerFollowSavesAndValidatesUpdatedDefaultBeforeHandoff(t *testin
 				Revision: candidate.Revision, Digest: "new-codex", Profile: saved,
 			})
 			_ = writeJSON(w, map[string]any{"result": candidate})
-		case "POST /api/generation/validations":
+		case "POST /api/generation/validate":
 			validations++
 			var body struct {
 				Operation string        `json:"operation_id"`
@@ -243,9 +241,9 @@ func TestAgentPickerFollowSavesAndValidatesUpdatedDefaultBeforeHandoff(t *testin
 				Profile   GenerationRef `json:"profile"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
-			handoff = GenerationHandoffReceipt{Operation: body.Operation, Reference: body.Profile, Status: "applied"}
-			directory.Active = &handoff.Reference
-			_ = writeJSON(w, GenerationHandoffDirectory{Handoff: &handoff})
+			activated = body.Profile
+			directory.Active = &activated
+			_ = writeJSON(w, map[string]any{"ok": true, "applied": true, "active_committed": true, "operation_id": body.Operation})
 		case "GET /api/generation":
 			_ = writeJSON(w, directory)
 		default:
@@ -291,7 +289,7 @@ func TestAgentPickerFollowSavesAndValidatesUpdatedDefaultBeforeHandoff(t *testin
 	requiref(t, !(saved.Model != defaults.Model || saved.AgentModelMode != "" || saved.ReasoningEffort != "" || validated != candidate), "expected latest CLI default saved and validated in follow mode: saved=%+v validated=%+v", saved, validated)
 	requiref(t, !(tt.HasText("模型设置")), "switching the selected row opened its configuration editor: %v", tt.Texts())
 	requiref(t, !(saves != 1 || validations != 1 || posts != 1), "choice repeated requests: saves=%d validations=%d activations=%d", saves, validations, posts)
-	requiref(t, !(handoff.Reference != candidate || s.Generation.Active == nil || *s.Generation.Active != candidate), "expected activation to revision 3, got handoff=%+v active=%+v", handoff.Reference, s.Generation.Active)
+	requiref(t, !(activated != candidate || s.Generation.Active == nil || *s.Generation.Active != candidate), "expected activation to revision 3, got activated=%+v active=%+v", activated, s.Generation.Active)
 }
 
 func TestGenerationAgentBridgeRoundTripKeepsKindProviderAndValidationIdentity(t *testing.T) {

@@ -34,8 +34,6 @@ type GenerationDirectory struct {
 	DetectedProcessingCLIs []string                        `json:"detected_processing_clis,omitempty"`
 	AgentDefaults          map[string]AgentModelDefaults   `json:"agent_defaults"`
 	AgentBridges           map[string]GenerationProfile    `json:"agent_bridges"`
-	HandoffAvailable       bool                            `json:"handoff_available"`
-	ActiveHandoff          *GenerationHandoffReceipt       `json:"active_handoff,omitempty"`
 	Revision               int64                           `json:"revision"`
 	Active                 *GenerationRef                  `json:"active"`
 	Next                   *GenerationRef                  `json:"next"`
@@ -43,21 +41,6 @@ type GenerationDirectory struct {
 	Validations            map[string]GenerationValidation `json:"validations"`
 	NextError              string                          `json:"next_error"`
 	StartupError           string                          `json:"startup_error"`
-}
-
-type GenerationHandoffReceipt struct {
-	Operation string        `json:"operation_id"`
-	Reference GenerationRef `json:"reference"`
-	Status    string        `json:"status"`
-	Reason    string        `json:"reason"`
-	Cancelled int           `json:"cancelled_sessions"`
-}
-
-type GenerationHandoffDirectory struct {
-	Handoff *GenerationHandoffReceipt `json:"handoff"`
-	Pending int                       `json:"pending_sessions"`
-	Running int                       `json:"running_sessions"`
-	Unknown int                       `json:"unconfirmed_sessions"`
 }
 
 type generationDeletionReceipt struct {
@@ -89,9 +72,6 @@ type generationEditorDraft struct {
 var (
 	providerToLabel = map[string]string{"openai": "OpenAI", "anthropic": "Anthropic", "gemini": "Gemini", "custom": "OpenAI 兼容", "ollama": "Ollama"}
 	labelToProvider = map[string]string{"OpenAI": "openai", "Anthropic": "anthropic", "Gemini": "gemini", "OpenAI 兼容": "custom", "Ollama": "ollama"}
-
-	generationValidationPollInterval       = 2 * time.Second
-	errGenerationValidationExitUnconfirmed = errors.New("尚未确认验证进程已退出")
 )
 
 func (g *GenerationDirectory) UnmarshalJSON(data []byte) error {
@@ -212,18 +192,6 @@ func (g GenerationDirectory) latestValidation(digest string) (string, Generation
 		op, res = id, v
 	}
 	return op, res
-}
-
-func (g GenerationDirectory) handoffTarget(ref GenerationRef) string {
-	if row, ok := g.row(&ref); ok {
-		if row.Profile.Mode == "agent_bridge" {
-			return generationBridgeLabel(row.Profile.BridgeKind)
-		}
-		if row.Profile.Model != "" {
-			return row.Profile.Model
-		}
-	}
-	return firstNonEmptyText(ref.ID, "新模型")
 }
 
 // --- Parameters & profile grouping ---
@@ -462,181 +430,88 @@ func (a *Controller) saveGenerationCandidate(agentApply bool) {
 	})
 }
 
-func (a *Controller) generationAction(action string) {
+func (a *Controller) validateGeneration() {
 	client, ok := a.accessClient()
 	s := &a.integrations
-	if !ok || s.Busy || !s.cleanSaved() || (action != "validations" && action != "next") ||
-		(s.DraftMode == "agent_bridge" && !s.Generation.agentProfileAvailable(s.draftProfile())) ||
-		(action == "next" && !a.generationCanUse(s.Saved)) {
+	if !ok || s.Busy || !s.cleanSaved() || generationValidationActive(s.Validation) ||
+		(s.DraftMode == "agent_bridge" && !s.Generation.agentProfileAvailable(s.draftProfile())) {
 		return
+	}
+	if s.ValidationCancel != nil {
+		s.ValidationCancel()
 	}
 	ref, revision, op := *s.Saved, s.Generation.Revision, integrationOperation()
-	s.Busy, s.Error = true, ""
-	if action == "validations" {
-		s.ValidationOperation, s.Validation, s.ValidationStartedAt = op, GenerationValidation{Status: "queued", Phase: "queued"}, time.Now()
-	}
-	a.goTimeout(20*time.Second, func(ctx context.Context) func() {
-		method, varReceipt, varResult := "POST", GenerationValidation{}, any(nil)
-		var target any = &varReceipt
-		if action == "next" {
-			method, target = "PUT", &varResult
+	ctx, cancel := context.WithTimeout(context.Background(), 7*time.Minute)
+	s.ValidationCancel = cancel
+	s.ValidationOperation = op
+	s.Validation = GenerationValidation{Status: "running", Phase: "probe"}
+	s.ValidationStartedAt = time.Now()
+	s.Error = ""
+	s.Message, s.MessageScope = "正在验证…", "generation"
+
+	validateClient := client
+	hc := controlplane.NewLoopbackHTTPClient(client.HTTP, 0)
+	hc.Timeout = 7 * time.Minute
+	validateClient.HTTP = hc
+
+	go func() {
+		defer cancel()
+		var receipt GenerationValidation
+		err := validateClient.request(ctx, http.MethodPost, "/api/generation/validate", map[string]any{
+			"expected_revision": revision, "operation_id": op, "profile": ref,
+		}, &receipt)
+		ctxErr := ctx.Err()
+		var dir GenerationDirectory
+		var readErr error
+		if ctxErr == nil {
+			readCtx, readCancel := context.WithTimeout(context.Background(), 15*time.Second)
+			dir, readErr = controlDo[GenerationDirectory](readCtx, client, http.MethodGet, "/api/generation", nil)
+			readCancel()
 		}
-		err := client.request(ctx, method, "/api/generation/"+action, map[string]any{"expected_revision": revision, "operation_id": op, "profile": ref}, target)
-		dir, readErr := controlDo[GenerationDirectory](ctx, client, "GET", "/api/generation", nil)
-		return func() {
-			s.Busy = false
-			if readErr == nil {
+		a.dispatch(func() {
+			if s.ValidationOperation != op {
+				return
+			}
+			s.ValidationCancel = nil
+			if readErr == nil && ctxErr == nil {
 				s.Generation = dir
 			}
+			if errors.Is(ctxErr, context.Canceled) {
+				s.GenerationAgentApply = false
+				if generationValidationActive(s.Validation) {
+					s.Validation = GenerationValidation{Status: "failed", ErrorCode: "validation_interrupted"}
+				}
+				s.Message = ""
+				a.RefreshIntegrations()
+				return
+			}
+			if errors.Is(ctxErr, context.DeadlineExceeded) {
+				s.GenerationAgentApply = false
+				s.Validation = GenerationValidation{Status: "result_unknown", ErrorCode: "validation_timeout"}
+				s.Message, s.Error = "", "等待验证超时，请重试。"
+				a.RefreshIntegrations()
+				return
+			}
+			s.Message = ""
 			if err != nil {
-				s.Error = err.Error()
-				if action == "next" {
-					return
-				}
-			} else if action == "next" {
-				s.Message, s.MessageScope = "已设为下次启动使用", "generation"
+				s.GenerationAgentApply = false
+				s.Validation = GenerationValidation{Status: "failed"}
+				s.Error = ControlUserError(err)
 				return
-			} else if varReceipt.Status == "passed" || varReceipt.Status == "failed" || varReceipt.Status == "result_unknown" {
-				s.Validation, s.Message, s.MessageScope = varReceipt, "", ""
-				if generationValidationCanFinish(varReceipt) {
-					a.finishAgentModelValidation(op, varReceipt)
-				} else {
-					s.GenerationAgentApply = false
-				}
-				return
+			}
+			s.Validation, s.Error = receipt, ""
+			if generationValidationCanFinish(receipt) {
+				a.finishAgentModelValidation(op, receipt)
 			} else {
-				if generationValidationActive(varReceipt) {
-					s.Validation = varReceipt
-				}
-				s.Message, s.MessageScope = "正在验证…", "generation"
+				s.GenerationAgentApply = false
 			}
-			if action == "validations" {
-				if rejected, ok := isClientRejection(err); ok && rejected.Code != "operation_id_conflict" {
-					s.Validation, s.GenerationAgentApply = GenerationValidation{Status: "failed"}, false
-					return
-				}
-				a.pollGenerationValidation(op)
-			}
-		}
-	})
-}
-
-// --- Validation polling & cancellation ---
-
-func generationValidationPath(operation string) string {
-	return "/api/generation/validations/" + url.PathEscape(operation)
-}
-
-func (c ProjectControlClient) readGenerationValidation(parent context.Context, operation string, out *GenerationValidation) error {
-	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
-	defer cancel()
-	return c.request(ctx, http.MethodGet, generationValidationPath(operation), nil, out)
-}
-
-func (c ProjectControlClient) stopGenerationValidation(operation string, revision int64) error {
-	var receipt struct {
-		Result struct {
-			Operation string `json:"operation_id"`
-			Exited    bool   `json:"local_process_exited"`
-		} `json:"result"`
-	}
-	if err := c.requestWithTimeout(25*time.Second, http.MethodDelete, generationValidationPath(operation), map[string]any{"expected_revision": revision, "operation_id": integrationOperation()}, &receipt); err != nil {
-		return err
-	}
-	if receipt.Result.Operation != operation || !receipt.Result.Exited {
-		return errGenerationValidationExitUnconfirmed
-	}
-	return nil
-}
-
-func (a *Controller) pollGenerationValidation(operation string) {
-	a.pollGenerationValidationWithTiming(operation, generationValidationPollInterval, 7*time.Minute)
-}
-
-func (a *Controller) pollGenerationValidationWithTiming(operation string, interval, budget time.Duration) {
-	client, ok := a.accessClient()
-	if !ok || operation == "" {
-		return
-	}
-	if a.integrations.ValidationCancel != nil {
-		a.integrations.ValidationCancel()
-	}
-	parent, stop := context.WithTimeout(context.Background(), budget)
-	a.integrations.ValidationCancel = stop
-	agentApply := a.integrations.GenerationAgentApply
-	go func() {
-		defer stop()
-		defer func() {
-			if errors.Is(parent.Err(), context.DeadlineExceeded) {
-				a.dispatch(func() {
-					if s := &a.integrations; s.ValidationOperation == operation && generationValidationActive(s.Validation) {
-						s.GenerationAgentApply, s.Error = false, "等待验证回执超时，请核对原验证；不会重新发起验证。"
-					}
-				})
-			}
-		}()
-		for {
-			var receipt GenerationValidation
-			err := client.readGenerationValidation(parent, operation, &receipt)
-			if parent.Err() != nil {
-				return
-			}
-			var refreshed *GenerationDirectory
-			if agentApply && err == nil && receipt.Status == "passed" {
-				ctx, cancel := context.WithTimeout(parent, 15*time.Second)
-				if dir, dirErr := controlDo[GenerationDirectory](ctx, client, "GET", "/api/generation", nil); dirErr == nil {
-					refreshed = &dir
-				}
-				cancel()
-			}
-			terminal := err != nil || !generationValidationActive(receipt)
-			a.dispatch(func() {
-				s := &a.integrations
-				if s.ValidationOperation != operation {
-					return
-				}
-				if terminal {
-					s.Message = ""
-				}
-				if err != nil {
-					s.GenerationAgentApply = false
-					if isControlNotFound(err) {
-						s.Validation = GenerationValidation{Status: "result_unknown", ErrorCode: "validation_not_recorded"}
-						s.Error = "未找到该次验证记录，可能尚未成功提交，可点击「重新验证」重新发起。"
-					} else {
-						s.Error = "验证回执暂时不可用，请核对原验证"
-					}
-				} else {
-					s.Validation = receipt
-					if generationValidationCanFinish(receipt) {
-						if refreshed != nil {
-							s.Generation = *refreshed
-						}
-						a.finishAgentModelValidation(operation, receipt)
-					} else if terminal {
-						s.GenerationAgentApply = false
-					}
-				}
-				if terminal && refreshed == nil {
-					a.RefreshIntegrations()
-				}
-			})
-			if terminal {
-				return
-			}
-			select {
-			case <-time.After(interval):
-			case <-parent.Done():
-				return
-			}
-		}
+		})
 	}()
 }
 
 func (a *Controller) cancelGenerationValidation() {
-	client, ok := a.accessClient()
 	s := &a.integrations
-	if !ok || s.Busy || s.ValidationOperation == "" {
+	if s.Busy || s.ValidationOperation == "" {
 		return
 	}
 	s.GenerationAgentApply = false
@@ -644,28 +519,8 @@ func (a *Controller) cancelGenerationValidation() {
 		s.ValidationCancel()
 		s.ValidationCancel = nil
 	}
-	s.Busy, s.Error = true, ""
-	op, revision := s.ValidationOperation, s.Generation.Revision
-	go func() {
-		err := client.stopGenerationValidation(op, revision)
-		a.dispatch(func() {
-			s.Busy = false
-			switch {
-			case IsControlErrorCode(err, http.StatusNotFound, "generation_validation_not_found"):
-				s.Validation, s.Message = GenerationValidation{Status: "result_unknown", ErrorCode: "validation_not_recorded"}, ""
-				s.Error = "未找到该次验证记录，可能尚未成功提交，可点击「重新验证」重新发起。"
-				a.RefreshIntegrations()
-				return
-			case errors.Is(err, errGenerationValidationExitUnconfirmed):
-				s.Error = "尚未确认验证进程已退出，请核对原验证"
-			case err != nil:
-				s.Error = "停止验证的结果未确认，请核对原验证"
-			default:
-				s.Error, s.Message, s.MessageScope = "", "已请求停止验证；远端请求结果仍以回执为准", "generation"
-			}
-			a.pollGenerationValidation(op)
-		})
-	}()
+	s.Validation = GenerationValidation{Status: "failed", ErrorCode: "validation_interrupted"}
+	s.Error, s.Message, s.MessageScope = "", "已停止验证", "generation"
 }
 
 // --- Delete ---
@@ -874,6 +729,6 @@ func (s *IntegrationState) canRetryGenerationValidation() bool {
 
 func (a *Controller) retryGenerationValidation() {
 	if a.integrations.canRetryGenerationValidation() {
-		a.generationAction("validations")
+		a.validateGeneration()
 	}
 }

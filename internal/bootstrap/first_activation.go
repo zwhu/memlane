@@ -28,7 +28,7 @@ func checkActivationGeneration(ctx context.Context, config firstRuntimeConfig, r
 		return profile, false, err
 	}
 	active := state.ActiveProfileID == ref.ID && int64(state.ActiveRevision) == ref.Revision
-	if !active && (state.ActiveProfileID != "" || state.NextProfileID != ref.ID || int64(state.NextRevision) != ref.Revision || int64(state.Revision) != revision) {
+	if !active && (state.ActiveProfileID != "" || int64(state.Revision) != revision) {
 		return profile, false, ErrFirstActivationRejected
 	}
 	for _, row := range profiles {
@@ -62,7 +62,7 @@ func checkActivationGeneration(ctx context.Context, config firstRuntimeConfig, r
 }
 
 func ActivateFirstRuntime(ctx context.Context, prepared FirstRuntime, ref FirstGenerationReference, digest string, revision int64) error {
-	if ref.ID == "" || ref.Revision < 1 || len(digest) != 64 || revision < 1 {
+	if ref.ID == "" || ref.Revision < 1 || len(digest) != 64 || revision < 0 {
 		return ErrFirstActivationRejected
 	}
 	ctx, release := TrackStartupContext(ctx)
