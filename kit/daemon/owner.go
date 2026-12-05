@@ -347,7 +347,11 @@ func VerifyOwnerRecord(ctx context.Context, root, path string) (OwnerRecord, err
 	if !ownerTargets(rec, root, path) {
 		return rec, ErrOwnerMismatch
 	}
-	if match, err := ProcessStartMatches(ctx, rec.PID, rec.Started); err != nil || !match {
+	match, err := ProcessStartMatches(ctx, rec.PID, rec.Started)
+	if err != nil && ctx != nil && ctx.Err() != nil {
+		return rec, ctx.Err()
+	}
+	if err != nil || !match {
 		return rec, ErrOwnerProcessChanged
 	}
 	return rec, nil

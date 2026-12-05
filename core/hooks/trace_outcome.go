@@ -15,8 +15,7 @@ import (
 // TraceObservation carries control evidence lost when the hook event is projected.
 type TraceObservation struct {
 	PrimaryResult      *TraceObservation `json:"primary_result,omitempty"`
-	noncanonicalExits  []string
-	LegacyFailed       bool           `json:"legacy_failed,omitempty"`
+	LegacyFailed       bool              `json:"legacy_failed,omitempty"`
 	LegacyErrorMessage string         `json:"legacy_error_message,omitempty"`
 	ExitEvidence       map[string]any `json:"exit_evidence,omitempty"`
 	Evidence           string         `json:"evidence,omitempty"`
@@ -249,18 +248,6 @@ func parseTraceCommand(command string, fullArgv bool) ([]string, bool) {
 	return argv, true
 }
 
-// TraceNumberPreserved compares the exact decimal value before and after a
-// legacy float64 JSON round trip, including exponent and trailing-zero aliases.
-func TraceNumberPreserved(exact json.Number, legacy any) bool {
-	encoded, err := json.Marshal(legacy)
-	if err != nil {
-		return false
-	}
-	inDigits, inExp := traceDecimalParts(string(exact))
-	outDigits, outExp := traceDecimalParts(string(encoded))
-	return inDigits != "" && inDigits == outDigits && inExp == outExp
-}
-
 func traceDecimalParts(number string) (string, int) {
 	mantissa, exponent := number, "0"
 	if i := strings.IndexAny(number, "eE"); i >= 0 {
@@ -418,10 +405,7 @@ func (o *TraceObservation) UnmarshalJSON(data []byte) error {
 	for _, key := range slices.Sorted(maps.Keys(o.ExitEvidence)) {
 		if value := o.ExitEvidence[key]; value != nil {
 			code, valid := mergeTraceExit(o, value)
-			if number, ok := value.(json.Number); ok && valid {
-				if _, err := number.Int64(); err != nil {
-					o.noncanonicalExits = append(o.noncanonicalExits, key)
-				}
+			if _, ok := value.(json.Number); ok && valid {
 				// Preserve the original wire identity for valid numeric
 				// evidence, which previously decoded as float64.
 				o.ExitEvidence[key] = float64(code)
@@ -429,30 +413,6 @@ func (o *TraceObservation) UnmarshalJSON(data []byte) error {
 		}
 	}
 	return nil
-}
-
-// BeforeIntegralExitAliases reconstructs the observation used before decimal
-// and exponent spellings of integral exits were recognized.
-func (o TraceObservation) BeforeIntegralExitAliases(aliases []string) (TraceObservation, bool) {
-	keys := slices.Clone(aliases)
-	for _, key := range o.noncanonicalExits {
-		if strings.HasPrefix(key, "event.") {
-			keys = append(keys, key)
-		}
-	}
-	if len(keys) == 0 {
-		return o, false
-	}
-	old := o
-	old.ExitEvidence = maps.Clone(o.ExitEvidence)
-	old.ExitCode = nil
-	for _, key := range keys {
-		delete(old.ExitEvidence, key)
-	}
-	for _, key := range slices.Sorted(maps.Keys(old.ExitEvidence)) {
-		mergeTraceExit(&old, old.ExitEvidence[key])
-	}
-	return old, true
 }
 
 // ObserveTrace only inspects control fields and structured execution results.

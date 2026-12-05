@@ -10,43 +10,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// ValidatePrivateDir verifies that dir is an existing, non-symlink directory
-// owned by the current effective user and not writable by group or others.
-func ValidatePrivateDir(dir string) (os.FileInfo, error) {
-	if !filepath.IsAbs(dir) {
-		return nil, fmt.Errorf("private directory path must be absolute: %q", dir)
-	}
-	clean := filepath.Clean(dir)
-	info, err := os.Lstat(clean)
-	if err != nil {
-		return nil, err
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("private directory must not be a symlink: %s", clean)
-	}
-	if !info.IsDir() {
-		return nil, fmt.Errorf("private directory is not a directory: %s", clean)
-	}
-	fd, err := syscall.Open(clean, directoryOpenFlags, 0)
-	if err != nil {
-		return nil, fmt.Errorf("open private directory %s: %w", clean, err)
-	}
-	f := os.NewFile(uintptr(fd), clean)
-	defer f.Close()
-
-	infoAfterOpen, err := f.Stat()
-	if err != nil {
-		return nil, fmt.Errorf("stat private directory %s: %w", clean, err)
-	}
-	if !os.SameFile(info, infoAfterOpen) || !infoAfterOpen.IsDir() {
-		return nil, fmt.Errorf("private directory changed during validation: %s", clean)
-	}
-	if err := verifyPrivateDirectory(infoAfterOpen, clean, false); err != nil {
-		return nil, err
-	}
-	return infoAfterOpen, nil
-}
-
 func verifyPrivateDirectory(info os.FileInfo, path string, ownerOnly bool) error {
 	st, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {

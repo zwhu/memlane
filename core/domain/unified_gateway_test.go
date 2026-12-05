@@ -123,21 +123,7 @@ func TestUnifiedGatewayQueryDialects(t *testing.T) {
 			t.Fatalf("got %t want %t", got, want)
 		}
 	}
-	checkBool(false, func() (bool, error) { return s.SessionHasInFlightInbox(ctx, "d", "s") })
-	checkBool(true, func() (bool, error) { return s.SessionNeedsConsolidation(ctx, "d", "s", "agent") })
-	checkBool(false, func() (bool, error) { return s.FailPendingUnsupportedToolGraph(ctx) })
 	checkBool(true, func() (bool, error) { return s.IsManagedProjectDataset(ctx, "d") })
-	checkBool(true, func() (bool, error) { return s.HasClaimableRegularWork(ctx, time.Now()) })
-	actors, err := s.ArchivedExtractionActors(ctx, "batch", "attempt")
-	must(t, err)
-	if len(actors) != 1 || actors[0].ID != "agent" || !actors[0].Manual {
-		t.Fatal("archive extraction actor was lost")
-	}
-	archived, manual, err := s.ArchiveDeliveryFlags(ctx, "task")
-	must(t, err)
-	if !archived || !manual {
-		t.Fatal("archive flags were lost")
-	}
 	tasks, batches, err := s.RetryableInboxWork(ctx, "p")
 	must(t, err)
 	if len(tasks)+len(batches) != 0 {

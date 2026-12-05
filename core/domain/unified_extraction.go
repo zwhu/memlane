@@ -99,12 +99,6 @@ func loadUnifiedExtractionMembers(ctx context.Context, db sqlReader, p *SessionF
 		` AND entry_id<>'' ORDER BY event_at,row_id`, p.ID, p.AttemptID, p.ProjectID, p.DatasetID)
 }
 
-func (s *Store) MessageExtractionOutcome(ctx context.Context, item CaptureInboxItem) (string, error) {
-	return queryRequiredScalar[string](ctx, s.Reader(), `SELECT CASE WHEN extract_result_unknown=1 THEN 'unknown'
-		WHEN extract_phase='failed_permanent' THEN 'failed' ELSE extract_phase END FROM messages
-		WHERE task_id=? AND coalesce(json_extract(meta_json,'$.capture_attempts'),0)=?`, item.ID, item.Attempts)
-}
-
 func (s *Store) ListUnknownSessionExtractions(ctx context.Context, project string) ([]UnknownExtraction, error) {
 	return queryList(ctx, s.Reader(), func(row scanner) (p UnknownExtraction, err error) {
 		err = row.Scan(&p.RowID, &p.BatchID, &p.AttemptID, &p.ProjectID, &p.DatasetID, &p.SessionID, &p.UserID,

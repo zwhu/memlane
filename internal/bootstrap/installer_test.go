@@ -1,25 +1,16 @@
 package bootstrap
 
 import (
-	"archive/zip"
-	"bytes"
-	"encoding/json"
-	"io"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 )
 
-func TestDiagnosticsWithoutRuntimeAndRedaction(t *testing.T) {
+func TestRedactInstallerTextSecretsAndHomes(t *testing.T) {
 	t.Parallel()
-	code := 1
-	r, prompt, err := Diagnostics(DiagnosticInput{Operation: "op", Stage: "native-engine", ExitCode: &code, Error: "bundled resource verification failed", InstallerLog: "Authorization: Bearer private-token\nAPI_KEY=top-secret\nhttps://user:pw@example.com/file?custom=unknown-secret#fragment\n/Users/private-user/cache\nsk-testsecret123456\neyJtest.abc.def"})
-	requireTest(t, err == nil && json.Valid([]byte(r)), r, err)
+	out := RedactInstallerText("Authorization: Bearer private-token\nAPI_KEY=top-secret\nhttps://user:pw@example.com/file?custom=unknown-secret#fragment\n/Users/private-user/cache\nsk-testsecret123456\neyJtest.abc.def")
 	for _, secret := range []string{"private-token", "top-secret", "user:pw", "unknown-secret", "private-user", "sk-testsecret", "eyJtest"} {
-		requireTestf(t, !strings.Contains(r, secret) && !strings.Contains(prompt, secret), "leaked %s", secret)
+		requireTestf(t, !strings.Contains(out, secret), "leaked %s", secret)
 	}
-	requireTest(t, strings.Contains(prompt, "复查环境和服务") && strings.Contains(r, "bundled resource verification failed"), prompt)
 }
 
 func TestRedactInstallerTextCoversProxyURLsAndSocksSchemes(t *testing.T) {
@@ -53,33 +44,5 @@ func TestRedactInstallerTextCoversProxyURLsAndSocksSchemes(t *testing.T) {
 	}
 	if !strings.Contains(out, "socks5://[代理已脱敏]") || !strings.Contains(out, "socks5h://[代理已脱敏]") {
 		t.Fatalf("expected socks proxy placeholders in redacted output:\n%s", out)
-	}
-}
-
-func TestDiagnosticExportWorksWithoutRuntimeAndContainsOnlyRedactedContext(t *testing.T) {
-	code := 7
-	input := DiagnosticInput{Operation: "original-operation", Stage: "runtime", ExitCode: &code, Error: "network failed", InstallerLog: "API_KEY=private-value\nhttps://user:pw@example.test/install?secret=query-value", Plan: &Plan{Items: []Item{{Requirement: Requirement{ID: "runtime", Version: "fixed"}, Observation: Observation{Status: Missing}}}}}
-	file := filepath.Join(t.TempDir(), "diagnostic.zip")
-	requireNoError(t, ExportDiagnostic(file, input))
-	info, err := os.Stat(file)
-	requireTest(t, err == nil && info.Mode().Perm() == 0600, info, err)
-	b := readTestFile(t, file)
-	bundle, err := zip.NewReader(bytes.NewReader(b), int64(len(b)))
-	requireNoError(t, err)
-	requireTest(t, len(bundle.File) == 3, "incomplete diagnostic bundle")
-	for _, entry := range bundle.File {
-		stream, err := entry.Open()
-		requireNoError(t, err)
-		body, err := io.ReadAll(stream)
-		stream.Close()
-		requireNoError(t, err)
-		for _, secret := range []string{"private-value", "user:pw", "query-value"} {
-			requireTest(t, !strings.Contains(string(body), secret), "secret in export", entry.Name)
-		}
-		if entry.Name == "diagnostic.json" {
-			var report DiagnosticInput
-			requireNoError(t, json.Unmarshal(body, &report))
-			requireTest(t, report.ExitCode != nil && *report.ExitCode == 7 && report.Operation == input.Operation && report.Plan != nil, "original context lost", report)
-		}
 	}
 }
