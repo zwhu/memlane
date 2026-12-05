@@ -247,9 +247,6 @@ func (s *Server) commonACL(w http.ResponseWriter, r *http.Request) {
 	if writeDomainError(w, err) {
 		return
 	}
-	if err := s.store.SetACLOverride(ctx, domain.ACLOverride{TargetKind: "common", TargetID: common.ID, AgentID: in.AgentID, Access: in.Access}); err != nil {
-		writeDomainError(w, err)
-		return
-	}
-	writeJSON(w, 200, in)
+	err = s.store.SetACLOverride(ctx, in.override("common", common.ID))
+	writeStoreResult(w, http.StatusOK, in, err)
 }

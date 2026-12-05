@@ -85,13 +85,9 @@ func isCurrentSessionHit(hit engine.SearchHit, sessionID string) bool {
 	if lineMatchesSessionID(hit.Title, sid) {
 		return true
 	}
-	head := snippetHead(hit.Snippet, 512)
-	for _, line := range strings.Split(head, "\n") {
-		if lineMatchesSessionID(line, sid) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(strings.Split(snippetHead(hit.Snippet, 512), "\n"), func(line string) bool {
+		return lineMatchesSessionID(line, sid)
+	})
 }
 
 func lineMatchesSessionID(line, sessionID string) bool {
@@ -107,10 +103,7 @@ func lineMatchesSessionID(line, sessionID string) bool {
 			return true
 		}
 	}
-	if strings.Contains(lower, "session learning") && strings.Contains(trimmed, "(session "+sessionID+")") {
-		return true
-	}
-	return false
+	return strings.Contains(lower, "session learning") && strings.Contains(trimmed, "(session "+sessionID+")")
 }
 
 func leadingToken(s string) string {
@@ -127,10 +120,7 @@ func snippetHead(text string, maxRunes int) string {
 
 func isRawTranscriptHit(hit engine.SearchHit) bool {
 	if hit.Metadata != nil {
-		if v, ok := hit.Metadata["lesson_type"].(string); ok && strings.TrimSpace(v) != "" {
-			return false
-		}
-		if v, ok := hit.Metadata["state_key"].(string); ok && strings.TrimSpace(v) != "" {
+		if firstNonEmptyString(stringField(hit.Metadata, "lesson_type"), stringField(hit.Metadata, "state_key")) != "" {
 			return false
 		}
 		if v, ok := hit.Metadata["kind"].(string); ok {
@@ -141,14 +131,12 @@ func isRawTranscriptHit(hit engine.SearchHit) bool {
 				return true
 			}
 		}
-		if tags := extractStringSlice(hit.Metadata["node_set"]); len(tags) > 0 {
-			for _, tag := range tags {
-				switch tag {
-				case "session_learnings", "user_context", "memory":
-					return false
-				case "user_sessions_from_cache", "agent_trace_feedbacks":
-					return true
-				}
+		for _, tag := range extractStringSlice(hit.Metadata["node_set"]) {
+			switch tag {
+			case "session_learnings", "user_context", "memory":
+				return false
+			case "user_sessions_from_cache", "agent_trace_feedbacks":
+				return true
 			}
 		}
 	}

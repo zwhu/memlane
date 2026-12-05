@@ -366,6 +366,7 @@ func TestInboxWorkerUsesOwnerScopeDespiteAgentPrincipalID(t *testing.T) {
 
 func TestIngestPersistsSessionRelations(t *testing.T) {
 	s, store, _ := testServer(t, nil)
+	enableToolEvidence(t, store)
 	ctx := context.Background()
 	grantTestProject(t, s, domain.AccessMaintain)
 
@@ -940,6 +941,7 @@ func TestRecallSessionOwnershipACLAndPromptScopeIsolation(t *testing.T) {
 			onRead:                 func() { historyCalls++ },
 		}
 	})
+	enableToolEvidence(t, store)
 	ctx := context.Background()
 
 	// Give agent a PrincipalID to prove unchecked principalID fallback is removed.
@@ -1457,6 +1459,7 @@ func TestTraceOutcomeDecodedPatchCannotBypassSensitiveReadPath(t *testing.T) {
 
 func TestTraceOutcomeExplicitTopLevelCommandWinsOverStringInput(t *testing.T) {
 	s, store, _ := testServer(t, nil)
+	enableToolEvidence(t, store)
 	grantTestProject(t, s, domain.AccessMaintain)
 	project, err := store.GetProject(t.Context(), "p")
 	must(t, err)

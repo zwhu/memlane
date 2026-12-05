@@ -209,8 +209,10 @@ func TestMCPRememberQueuesOnceAndBecomesRecallable(t *testing.T) {
 			if message != "" || status["status"] != "saved" || status["saved"] != true || doc == "" {
 				t.Fatalf("saved status = %+v, %q", status, message)
 			}
-			if replay := remember(); replay["deduplicated"] != true || replay["task_id"] != task || countRows(t, store, "messages") != 1 {
-				t.Fatalf("replay after delivery changed the queue: %+v", replay)
+			replay, message := callMCPTool(t, handler, token, "remember", args)
+			if message != "" || replay["status"] != "saved" || replay["saved"] != true ||
+				replay["deduplicated"] != true || replay["task_id"] != task || countRows(t, store, "messages") != 1 {
+				t.Fatalf("replay after delivery changed the queue: %+v (%q)", replay, message)
 			}
 			eng.hits = []engine.SearchHit{{DatasetID: "ds", DocumentID: doc, Snippet: "remember this decision"}}
 			recall, message := callMCPTool(t, handler, token, "recall", map[string]any{"project_id": "p", "query": "decision"})
@@ -406,7 +408,7 @@ func TestRememberArchiveRejectsInvalidAndRepairsSummaryOnAbort(t *testing.T) {
 		}
 	}
 	var count int
-	must(t, store.DB().QueryRowContext(ctx, `SELECT count(*) FROM conversation WHERE record_kind IN ('message','archive_session')`).Scan(&count))
+	must(t, store.DB().QueryRowContext(ctx, `SELECT (SELECT count(*) FROM messages) + (SELECT count(*) FROM sessions)`).Scan(&count))
 	if count != 0 || calls != 1 {
 		t.Fatalf("abort left %d messages or summaries, ingest called %d times", count, calls)
 	}

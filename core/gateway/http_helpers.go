@@ -40,6 +40,12 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 	}
 }
 
+func writeStoreResult(w http.ResponseWriter, status int, body any, err error) {
+	if !writeDomainError(w, err) {
+		writeJSON(w, status, body)
+	}
+}
+
 func writeError(w http.ResponseWriter, status int, code, message string) {
 	writeJSON(w, status, map[string]string{"error": code, "message": message})
 }
@@ -55,6 +61,8 @@ func writeDomainError(w http.ResponseWriter, err error) bool {
 		writeError(w, 409, "conflict", "record conflicts with existing state")
 	case errors.Is(err, domain.ErrInvalidArgument):
 		writeError(w, 400, "invalid_argument", "invalid request")
+	case errors.Is(err, domain.ErrProjectProtected):
+		writeError(w, 403, "project_protected", "protected projects cannot grant agent access")
 	case errors.Is(err, domain.ErrForbidden):
 		writeError(w, 403, "forbidden", "operation forbidden")
 	default:
@@ -269,14 +277,6 @@ func (s *Server) requireHookMaintainAccess(w http.ResponseWriter, r *http.Reques
 	return acl, !writeDomainError(w, err)
 }
 
-func (s *Server) allowAutomaticCapture(acl domain.EffectiveACL, agentID, projectID, script string, manual bool) bool {
-	if manual || acl.CanCapture {
-		return true
-	}
-	s.recordHookError(agentID, script, "project_disabled", "capture_paused", projectID)
-	return false
-}
-
 func snapshot(ctx context.Context, store *domain.Store, read func(*sql.Tx) error) error {
 	tx, err := store.Reader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -348,6 +348,10 @@ type pageResult[T any] struct {
 	HasPrev    bool   `json:"has_prev"`
 }
 
+func pageWindow[T any](rows []T, limit int) ([]T, bool) {
+	return rows[:min(len(rows), limit)], len(rows) > limit
+}
+
 func page[T any](ctx context.Context, db sqlRead, codec cursorCodec, options pageOptions,
 	source string, args []any, scan func(rowScanner) (pageRow[T], error)) (pageResult[T], error) {
 	out := pageResult[T]{Items: []T{}}
@@ -392,8 +396,7 @@ func page[T any](ctx context.Context, db sqlRead, codec cursorCodec, options pag
 	if err != nil || len(rows) == 0 {
 		return out, err
 	}
-	more := len(rows) > options.limit
-	rows = rows[:min(len(rows), options.limit)]
+	rows, more := pageWindow(rows, options.limit)
 	if options.previous {
 		slices.Reverse(rows)
 	}

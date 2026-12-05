@@ -91,6 +91,10 @@ func scanRawItem(row rowScanner) (rawItem, error) {
 	return pageRow.item, err
 }
 
+func (item rawItem) archiveScope() domain.CaptureArchiveScope {
+	return domain.CaptureArchiveScope{DatasetID: item.DatasetID, SessionID: item.SessionID, AgentID: item.AgentID, UserID: item.UserID}
+}
+
 func (item rawItem) sessionRef() engine.SessionRef {
 	return engine.SessionRef{DatasetID: item.DatasetID, UserID: item.UserID, SessionID: item.SessionID}
 }
@@ -169,11 +173,8 @@ func (s *Server) rawRecords(w http.ResponseWriter, r *http.Request) {
 			if err := tx.QueryRowContext(ctx, "SELECT dataset_id FROM projects WHERE id=? AND kind='project' AND status='active'", project).Scan(&dataset); err != nil {
 				return err
 			}
-			if dataset == "" {
-				return domain.ErrNotFound
-			}
-			scope += " AND id=? AND dataset_id=?"
-			args = append(args, project, dataset)
+			scope += " AND id=?"
+			args = append(args, project)
 			cursorDatasets = []string{project, dataset}
 		} else {
 			var err error

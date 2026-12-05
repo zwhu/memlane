@@ -23,21 +23,21 @@ type dayBucket struct {
 }
 
 type overviewSnapshot struct {
-	Generation       int64                `json:"generation"`
-	LocalTZName      string               `json:"local_tz_name"`
-	FirstUseDays     int                  `json:"first_use_days"`
-	TotalKnowledge   int                  `json:"total_knowledge_count"`
-	TotalRaw         int                  `json:"total_raw_count"`
-	DayBuckets       []dayBucket          `json:"day_buckets"`
-	Projects         []projectSummary     `json:"projects"`
-	Common           *projectSummary      `json:"common"`
-	RecentItems      []catalogItem        `json:"recent_items"`
-	RecallEvents     []overviewRecall     `json:"recall_events"`
-	RecallStats      []overviewRecallStat `json:"recall_query_stats"`
-	RecallEventsMore bool                 `json:"recall_events_more"`
-	RecallStartedAt  string               `json:"recall_started_at"`
-	Searches         []searchEntry        `json:"recent_searches"`
-	Inbox            InboxSummary         `json:"inbox"`
+	Generation       int64                    `json:"generation"`
+	LocalTZName      string                   `json:"local_tz_name"`
+	FirstUseDays     int                      `json:"first_use_days"`
+	TotalKnowledge   int                      `json:"total_knowledge_count"`
+	TotalRaw         int                      `json:"total_raw_count"`
+	DayBuckets       []dayBucket              `json:"day_buckets"`
+	Projects         []projectSummary         `json:"projects"`
+	Common           *projectSummary          `json:"common"`
+	RecentItems      []catalogItem            `json:"recent_items"`
+	RecallEvents     []overviewRecall         `json:"recall_events"`
+	RecallStats      []domain.RecallQueryStat `json:"recall_query_stats"`
+	RecallEventsMore bool                     `json:"recall_events_more"`
+	RecallStartedAt  string                   `json:"recall_started_at"`
+	Searches         []searchEntry            `json:"recent_searches"`
+	Inbox            InboxSummary             `json:"inbox"`
 }
 
 func localZone(now time.Time) string {
@@ -61,9 +61,7 @@ func recentKnowledge(ctx context.Context, db sqlRead, refs []datasetRef, limit i
 	if err != nil {
 		return nil, err
 	}
-	query := "SELECT " + docFields + "," + projectField +
-		` FROM json_each(?) ref JOIN memories d ON d.dataset_id=json_extract(ref.value,'$.id') WHERE ` + visibleDocument + " AND " + knowledgeDocument +
-		" ORDER BY " + documentDay + ",d.sort_ts_desc_key,d.dataset_id,d.id LIMIT ?"
+	query := "SELECT " + docFields + "," + projectField + catalogDatasetSource + " AND " + knowledgeDocument + " ORDER BY " + documentDay + ",d.sort_ts_desc_key,d.dataset_id,d.id LIMIT ?"
 	return readCatalogItems(ctx, db, query, []any{string(raw), limit})
 }
 
@@ -86,15 +84,6 @@ type overviewRecall struct {
 	Channel    string              `json:"channel"`
 	ReceivedAt string              `json:"received_at"`
 	Hits       []overviewRecallHit `json:"hits"`
-}
-
-type overviewRecallStat struct {
-	Channel      string `json:"channel"`
-	TotalQueries int    `json:"total_queries"`
-	HitQueries   int    `json:"hit_queries"`
-	EmptyQueries int    `json:"empty_queries"`
-	TotalHits    int    `json:"total_hits"`
-	LastQueryAt  string `json:"last_query_at"`
 }
 
 func (out *overviewSnapshot) loadRecallEvents(ctx context.Context, db sqlRead, limit int) error {
@@ -131,14 +120,7 @@ func (out *overviewSnapshot) loadRecall(ctx context.Context, db sqlRead, limit i
 	if err != nil {
 		return err
 	}
-	out.RecallStats, err = readRows(ctx, db, `SELECT ref_id,coalesce(json_extract(payload_json,'$.total_queries'),0),
-			coalesce(json_extract(payload_json,'$.hit_queries'),0),coalesce(json_extract(payload_json,'$.empty_queries'),0),
-			coalesce(json_extract(payload_json,'$.total_hits'),0),coalesce(json_extract(payload_json,'$.last_query_at'),'')
-			FROM ops_records WHERE kind='recall_stat' AND scope_id='global' AND subject_id='channel' ORDER BY ref_id`, nil, func(row rowScanner) (overviewRecallStat, error) {
-		var stat overviewRecallStat
-		err := row.Scan(&stat.Channel, &stat.TotalQueries, &stat.HitQueries, &stat.EmptyQueries, &stat.TotalHits, &stat.LastQueryAt)
-		return stat, err
-	})
+	out.RecallStats, err = domain.ReadRecallQueryStats(ctx, db)
 	return err
 }
 
@@ -168,44 +150,17 @@ func enrichRecallHits(ctx context.Context, db sqlRead, events []overviewRecall) 
 	if err != nil {
 		return err
 	}
-	knowledge, err := readRows(ctx, db, `WITH wanted AS (
-		SELECT json_extract(value,'$[0]') identity,json_extract(value,'$[1]') entry_id FROM json_each(?)
-	)
-	SELECT w.identity,w.entry_id FROM wanted w JOIN memories m ON m.id='rawqa:'||w.entry_id
-	WHERE memlane_catalog_identity(m.dataset_id)=w.identity AND m.kind IN ('memory','direct')
-	AND m.lifecycle_state IN ('active','stale')`, []any{string(encoded)}, func(row rowScanner) ([2]string, error) {
-		var key [2]string
-		err := row.Scan(&key[0], &key[1])
-		return key, err
-	})
-	if err != nil {
-		return err
-	}
-	for _, key := range knowledge {
-		for _, hit := range candidates[key] {
-			hit.Kind = "knowledge"
-		}
-		delete(candidates, key)
-	}
-	if len(candidates) == 0 {
-		return nil
-	}
-	if len(knowledge) > 0 {
-		wanted = wanted[:0]
-		for key := range candidates {
-			wanted = append(wanted, key)
-		}
-		encoded, err = json.Marshal(wanted)
-		if err != nil {
-			return err
-		}
-	}
 	type recallTarget struct {
 		key                                              [2]string
 		sessionID, messageID, userID, agentID, archiveID string
+		knowledge                                        bool
 	}
 	targets, err := readRows(ctx, db, `WITH wanted AS (
 		SELECT json_extract(value,'$[0]') identity,json_extract(value,'$[1]') entry_id FROM json_each(?)
+	), knowledge AS MATERIALIZED (
+		SELECT DISTINCT w.identity,w.entry_id FROM wanted w JOIN memories m ON m.id='rawqa:'||w.entry_id
+		WHERE memlane_catalog_identity(m.dataset_id)=w.identity AND m.kind IN ('memory','direct')
+		AND m.lifecycle_state IN ('active','stale')
 	), ranked AS (
 		SELECT w.identity,w.entry_id,m.session_id,coalesce(nullif(json_extract(m.meta_json,'$.message_id'),''),m.entry_id) message_id,
 			m.user_id,m.agent_id,cast(m.row_id AS TEXT) archive_id,
@@ -213,11 +168,13 @@ func enrichRecallHits(ctx context.Context, db sqlRead, events []overviewRecall) 
 		FROM wanted w JOIN messages m ON m.entry_id=w.entry_id AND memlane_catalog_identity(m.dataset_id)=w.identity
 		JOIN projects p ON p.dataset_id=m.dataset_id AND p.status='active'
 		WHERE m.kind='capture_qa' AND m.archive_state='available' AND m.session_id<>''
+		AND NOT EXISTS (SELECT 1 FROM knowledge k WHERE k.identity=w.identity AND k.entry_id=w.entry_id)
 	)
-	SELECT identity,entry_id,session_id,message_id,user_id,agent_id,archive_id FROM ranked WHERE rank=1`,
+	SELECT identity,entry_id,session_id,message_id,user_id,agent_id,archive_id,0 FROM ranked WHERE rank=1
+	UNION ALL SELECT identity,entry_id,'','','','','',1 FROM knowledge`,
 		[]any{string(encoded)}, func(row rowScanner) (recallTarget, error) {
 			var target recallTarget
-			err := row.Scan(&target.key[0], &target.key[1], &target.sessionID, &target.messageID, &target.userID, &target.agentID, &target.archiveID)
+			err := row.Scan(&target.key[0], &target.key[1], &target.sessionID, &target.messageID, &target.userID, &target.agentID, &target.archiveID, &target.knowledge)
 			return target, err
 		})
 	if err != nil {
@@ -225,6 +182,10 @@ func enrichRecallHits(ctx context.Context, db sqlRead, events []overviewRecall) 
 	}
 	for _, target := range targets {
 		for _, hit := range candidates[target.key] {
+			if target.knowledge {
+				hit.Kind = "knowledge"
+				continue
+			}
 			hit.SessionID, hit.MessageID, hit.UserID = target.sessionID, target.messageID, target.userID
 			hit.AgentID, hit.ArchiveID = target.agentID, target.archiveID
 		}
@@ -300,7 +261,7 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := overviewSnapshot{Generation: catalogGeneration, LocalTZName: localZone(time.Now()), Projects: make([]projectSummary, 0, len(projects)),
-		DayBuckets: []dayBucket{}, RecentItems: []catalogItem{}, RecallEvents: []overviewRecall{}, RecallStats: []overviewRecallStat{},
+		DayBuckets: []dayBucket{}, RecentItems: []catalogItem{}, RecallEvents: []overviewRecall{}, RecallStats: []domain.RecallQueryStat{},
 		Searches: s.searches.recent(20)}
 	projectByDataset := make(map[string]string, len(projects)+1)
 	for _, project := range projects {

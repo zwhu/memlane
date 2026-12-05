@@ -49,6 +49,11 @@ type aclBody struct {
 	AutoProcess *bool               `json:"auto_process,omitempty"`
 }
 
+func (in aclBody) override(kind, id string) domain.ACLOverride {
+	return domain.ACLOverride{TargetKind: kind, TargetID: id, AgentID: in.AgentID,
+		Access: in.Access, Capture: in.Capture, AutoProcess: in.AutoProcess}
+}
+
 type projectView struct {
 	projectSummary
 	ID              string                    `json:"id"`
@@ -72,7 +77,7 @@ type projectApplied struct {
 	Revision int64  `json:"revision"`
 }
 
-func (s *Server) populateProjectAccess(ctx context.Context, view *projectView, kind, appliedJSON string) error {
+func (s *Server) populateProjectAccess(ctx context.Context, view *projectView, kind, appliedJSON string, agents []accessAgent) error {
 	view.Overrides = map[string]aclBody{}
 	overrides, err := s.store.ListACLOverrides(ctx, kind, view.ID)
 	if err != nil {
@@ -93,10 +98,6 @@ func (s *Server) populateProjectAccess(ctx context.Context, view *projectView, k
 		if err := json.Unmarshal([]byte(appliedJSON), &previous); err != nil {
 			return err
 		}
-	}
-	agents, err := s.activeAgents(ctx)
-	if err != nil {
-		return err
 	}
 	current := projectApplied{view.Status, view.DesiredRevision}
 	for _, a := range agents {
@@ -133,7 +134,7 @@ func (s *Server) summarizeProject(ctx context.Context, p domain.Project) (projec
 	return summary, inbox, nil
 }
 
-func (s *Server) projectView(ctx context.Context, p domain.Project) (projectView, error) {
+func (s *Server) projectView(ctx context.Context, p domain.Project, toolGraphJSON string, agents []accessAgent) (projectView, error) {
 	summary, inbox, err := s.summarizeProject(ctx, p)
 	if err != nil {
 		return projectView{}, err
@@ -143,10 +144,8 @@ func (s *Server) projectView(ctx context.Context, p domain.Project) (projectView
 		ID: p.ID, DatasetName: p.DatasetName, Status: p.Status, Aliases: append([]string{}, p.Aliases...),
 		DesiredRevision: int64(p.DesiredRevision), CodeConfigured: p.CodeConfigured,
 	}
-	if defaults, err := s.store.GetRegistryDefaults(ctx); err == nil {
-		view.ToolGraph = computeToolGraphSettings(defaults.ToolGraphJSON, &p.ToolGraphJSON)
-	}
-	err = s.populateProjectAccess(ctx, &view, "project", p.AppliedJSON)
+	view.ToolGraph = computeToolGraphSettings(toolGraphJSON, &p.ToolGraphJSON)
+	err = s.populateProjectAccess(ctx, &view, "project", p.AppliedJSON, agents)
 	return view, err
 }
 
@@ -162,14 +161,14 @@ func catalogCounts(ctx context.Context, db sqlRead, ds string, out *projectSumma
 		Scan(&out.KnowledgeCount, &out.RawDocCount, &out.SessionCount, &out.CatalogVersion)
 }
 
-func (s *Server) projectViews(ctx context.Context) ([]projectView, error) {
+func (s *Server) projectViews(ctx context.Context, toolGraphJSON string, agents []accessAgent) ([]projectView, error) {
 	projects, err := s.store.ListProjects(ctx)
 	if err != nil {
 		return nil, err
 	}
 	views := make([]projectView, 0, len(projects))
 	for _, project := range projects {
-		view, err := s.projectView(ctx, project)
+		view, err := s.projectView(ctx, project, toolGraphJSON, agents)
 		if err != nil {
 			return nil, err
 		}
@@ -184,11 +183,11 @@ func (s *Server) listProjects(w http.ResponseWriter, r *http.Request) {
 	if writeDomainError(w, err) {
 		return
 	}
-	views, err := s.projectViews(ctx)
+	agents, err := s.activeAgents(ctx)
 	if writeDomainError(w, err) {
 		return
 	}
-	agents, err := s.activeAgents(ctx)
+	views, err := s.projectViews(ctx, defaults.ToolGraphJSON, agents)
 	if writeDomainError(w, err) {
 		return
 	}
@@ -199,7 +198,7 @@ func (s *Server) listProjects(w http.ResponseWriter, r *http.Request) {
 			ID: c.ID, DatasetName: c.DatasetName, Status: c.Status, Aliases: []string{}, DesiredRevision: int64(c.DesiredRevision)}
 		err = catalogCounts(ctx, s.store.Reader(), c.DatasetID, &common.projectSummary)
 		if err == nil {
-			err = s.populateProjectAccess(ctx, common, "common", c.AppliedJSON)
+			err = s.populateProjectAccess(ctx, common, "common", c.AppliedJSON, agents)
 		}
 	} else if errors.Is(err, domain.ErrNotFound) {
 		err = nil
@@ -246,11 +245,14 @@ func (s *Server) checkRegistryRevision(ctx context.Context, expected *int) error
 }
 
 func (s *Server) respondProject(w http.ResponseWriter, r *http.Request, p domain.Project, status int) {
-	view, err := s.projectView(r.Context(), p)
+	ctx := r.Context()
+	agents, err := s.activeAgents(ctx)
 	if writeDomainError(w, err) {
 		return
 	}
-	writeJSON(w, status, view)
+	defaults, _ := s.store.GetRegistryDefaults(ctx)
+	view, err := s.projectView(ctx, p, defaults.ToolGraphJSON, agents)
+	writeStoreResult(w, status, view, err)
 }
 
 func (s *Server) getProject(w http.ResponseWriter, r *http.Request) {
@@ -383,12 +385,12 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.store.ValidateProjectInitialACL(ctx, p, in.AgentAccess); err != nil {
 		s.registryMu.Unlock()
-		writeProjectACLError(w, err)
+		writeDomainError(w, err)
 		return
 	}
 	if err := s.store.CreateProjectWithACL(ctx, p, in.AgentAccess, !reconnected); err != nil {
 		s.registryMu.Unlock()
-		writeProjectACLError(w, err)
+		writeDomainError(w, err)
 		return
 	}
 	s.markProjectWorkspacesLinked(ctx, p.ID, p.Aliases)
@@ -402,14 +404,6 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 	if !writeDomainError(w, err) {
 		s.respondProject(w, r, created, http.StatusCreated)
 	}
-}
-
-func writeProjectACLError(w http.ResponseWriter, err error) {
-	if errors.Is(err, domain.ErrProjectProtected) {
-		writeError(w, http.StatusForbidden, "project_protected", "protected projects cannot grant agent access")
-		return
-	}
-	writeDomainError(w, err)
 }
 
 func (s *Server) changeProject(w http.ResponseWriter, r *http.Request, change func(*domain.Project)) {
@@ -592,7 +586,7 @@ func (s *Server) projectACL(w http.ResponseWriter, r *http.Request) {
 	}
 	if targetKind == "project" && recall.IsProtectedProject(p) && (in.Access != nil && *in.Access != domain.AccessNone ||
 		in.Capture != nil && *in.Capture || in.AutoProcess != nil && *in.AutoProcess) {
-		writeProjectACLError(w, domain.ErrProjectProtected)
+		writeDomainError(w, domain.ErrProjectProtected)
 		return
 	}
 	if request.Fields == nil && in.Access == nil {
@@ -604,9 +598,8 @@ func (s *Server) projectACL(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, domain.ErrInvalidArgument)
 		return
 	}
-	if err := s.store.UpdateACLOverride(ctx, domain.ACLOverride{TargetKind: targetKind, TargetID: id, AgentID: in.AgentID,
-		Access: in.Access, Capture: in.Capture, AutoProcess: in.AutoProcess}, request.ExpectedRevision); err != nil {
-		writeProjectACLError(w, err)
+	if err := s.store.UpdateACLOverride(ctx, in.override(targetKind, id), request.ExpectedRevision); err != nil {
+		writeDomainError(w, err)
 		return
 	}
 	if targetKind == "project" {

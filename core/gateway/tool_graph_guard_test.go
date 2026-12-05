@@ -33,6 +33,7 @@ func TestToolGraphGuardDeliversHistoricalDocumentWithoutExtraction(t *testing.T)
 		cfg.Engine = &previewCapableFakeEngine{fakeEngine: cfg.Engine.(*fakeEngine)}
 	})
 	ctx := t.Context()
+	grantTestProject(t, s, domain.AccessMaintain)
 	manage(t, s, http.MethodPut, "/api/tool-graph/settings", `{"enabled":false}`, http.StatusOK)
 	item, err := store.EnqueueInboxItem(ctx, domain.CaptureInboxItem{
 		ProjectID: "p", DatasetID: "ds", SessionID: "legacy", AgentID: "agent", MessageID: "queued-document",

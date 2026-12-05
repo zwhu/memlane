@@ -79,7 +79,7 @@ func lowSignalAutoTrace(host string, fields map[string]any, command traceCommand
 		return false
 	}
 	if hooks.IsShellTraceTool(name) {
-		argv, literal := hooks.LiteralTraceArgv(command.Text)
+		argv, literal := literalTraceArgv(command.Text)
 		return literal && traceAdmissionParams(fields, command.Text, "") && readOnlyTraceArgv(argv)
 	}
 	if command.Text != "" {
@@ -214,6 +214,19 @@ func traceNumberParam(value any) bool {
 		return true
 	}
 	return false
+}
+
+// literalTraceArgv rules out executable aliases and wrappers before classifying a trace.
+func literalTraceArgv(command string) ([]string, bool) {
+	argv, ok := hooks.LiteralTraceArgv(command)
+	if !ok || len(argv) == 0 {
+		return nil, false
+	}
+	switch traceExecutable(argv[0]) {
+	case "", "sh", "bash", "zsh", "env", "pwsh", "powershell", "powershell.exe", "functions.exec":
+		return nil, false
+	}
+	return argv, true
 }
 
 func traceExecutable(program string) string {

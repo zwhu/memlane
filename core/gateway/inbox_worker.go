@@ -3,7 +3,6 @@ package gateway
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -370,18 +369,21 @@ func (w *InboxWorker) Summary(ctx context.Context, projectID string) (InboxSumma
 	return out, err
 }
 
-func (w *InboxWorker) summary(ctx context.Context, db sqlRead, projectID string) (InboxSummary, error) {
+func (w *InboxWorker) currentRun() *inboxRun {
 	w.mu.Lock()
-	run := w.run
-	w.mu.Unlock()
-	out := InboxSummary{Running: run != nil}
-	if run != nil {
+	defer w.mu.Unlock()
+	if run := w.run; run != nil && !run.stopping {
 		select {
 		case <-run.done:
-			out.Running = false
 		default:
+			return run
 		}
 	}
+	return nil
+}
+
+func (w *InboxWorker) summary(ctx context.Context, db sqlRead, projectID string) (InboxSummary, error) {
+	out := InboxSummary{Running: w.currentRun() != nil}
 	counts, err := domain.ReadInboxWorkSnapshot(ctx, db, projectID)
 	if err != nil {
 		return out, err
@@ -422,15 +424,12 @@ func (w *InboxWorker) ProcessOnce(ctx context.Context) (bool, error) {
 	defer w.workMu.Unlock()
 	w.active.Store(true)
 	defer w.active.Store(false)
-	if cleaned, err := w.server.retryDueRawSessionCleanup(ctx, time.Now()); cleaned || err != nil {
-		return cleaned, err
-	}
 	store := w.store
 	w.deliveryMu.Lock()
 	work, err := store.NextGatewayWork(ctx)
 	var delivered bool
 	if err == nil && len(work) > 0 && work[0].CapturePhase == "pending" {
-		delivered, err = w.deliver(ctx, work[0])
+		delivered, err = w.deliver(ctx, work[0], false)
 	}
 	w.deliveryMu.Unlock()
 	if err != nil {
@@ -453,7 +452,7 @@ func (w *InboxWorker) ProcessOnce(ctx context.Context) (bool, error) {
 			// Keep the zero-fallback fast path for a lone capture. Let the queue
 			// finish pending deliveries and give session batches their own turn.
 			work, err = store.NextGatewayWork(ctx)
-			if err == nil && (len(work) != 1 || work[0].RowID != item.RowID) {
+			if err == nil && !inlineCaptureExtraction(work, item.RowID) {
 				return true, nil
 			}
 		}
@@ -529,7 +528,7 @@ func (w *InboxWorker) ProcessOnce(ctx context.Context) (bool, error) {
 	if err := guardToolGraphCleanup(ctx, w.store, item.DatasetID); err != nil {
 		return delivered, w.store.SettleGatewayExtraction(ctx, work, attempt, "retry_backoff", "tool_graph_cleanup_pending", "")
 	}
-	if item.ExtractMode == string(captureExtractToolGraph) {
+	if item.Kind != string(engine.IngestKindDocument) && item.ExtractMode == string(captureExtractToolGraph) {
 		req.Mode = engine.ExtractModeToolGraph
 	}
 	req.AuthorizeResult = req.AuthorizeWork
@@ -543,6 +542,9 @@ func (w *InboxWorker) ProcessOnce(ctx context.Context) (bool, error) {
 	defer cancel()
 	decision := DecideSettlement(ctx, result, err)
 	phase, code := decision.NextPhase, decision.ReasonCode
+	if req.Mode == engine.ExtractModeDocuments && err == nil && !slices.Contains(result.TouchedDocIDs, item.DocumentID) {
+		phase, code = "unknown", "result_unconfirmed"
+	}
 	if req.Mode == engine.ExtractModeToolGraph && err == nil {
 		if slices.ContainsFunc(req.ExpectedEntryIDs, func(id string) bool { return !slices.Contains(result.CoveredEntryIDs, id) }) {
 			phase, code = "unknown", "result_unconfirmed"
@@ -559,6 +561,18 @@ func (w *InboxWorker) ProcessOnce(ctx context.Context) (bool, error) {
 		return true, errors.Join(err, persistErr)
 	}
 	return true, persistErr
+}
+
+func inlineCaptureExtraction(work []domain.UnifiedGatewayWork, delivered int64) bool {
+	found := false
+	for _, entry := range work {
+		if entry.RowID == delivered {
+			found = true
+		} else if entry.Kind != string(engine.IngestKindCaptureTrace) || entry.CapturePhase != "saved" {
+			return false
+		}
+	}
+	return found
 }
 
 // SettlementDecision specifies the persisted state and safe diagnostic for a Pull attempt.
@@ -760,21 +774,41 @@ func inboxFailureViews(failures []domain.InboxFailureRow) []InboxFailure {
 	return out
 }
 
-func (w *InboxWorker) ActiveWorkCount() int {
-	if w.active.Load() {
-		return 1
+// deliverNewArchive uses the regular delivery lock for a synchronous admission
+// when no background worker has been started.
+func (w *InboxWorker) deliverNewArchive(ctx context.Context, task string) error {
+	if !w.workMu.TryLock() {
+		return nil
 	}
-	return 0
+	defer w.workMu.Unlock()
+	w.mu.Lock()
+	started := w.run != nil
+	w.mu.Unlock()
+	if started {
+		return nil
+	}
+	w.deliveryMu.Lock()
+	defer w.deliveryMu.Unlock()
+	work, err := w.store.GatewayDeliveryForTask(ctx, task)
+	if err != nil || len(work) == 0 {
+		return err
+	}
+	_, err = w.deliver(ctx, work[0], true)
+	if errors.Is(err, engine.ErrInvalidArgument) {
+		return err
+	}
+	// The durable task remains inspectable if delivery could not be confirmed.
+	return nil
 }
 
 func inboxEngineScope(item domain.UnifiedGatewayWork) engine.Scope {
 	return engine.Scope{DatasetID: item.DatasetID, UserID: item.EngineUserID}
 }
 
-func (w *InboxWorker) deliver(ctx context.Context, item domain.UnifiedGatewayWork) (bool, error) {
+func (w *InboxWorker) deliver(ctx context.Context, item domain.UnifiedGatewayWork, abortInvalid bool) (bool, error) {
 	store := w.store
 	var payload inboxPayload
-	if err := json.Unmarshal([]byte(item.PayloadJSON), &payload); err != nil {
+	if err := decodeJSONWithNumbers([]byte(item.PayloadJSON), &payload); err != nil {
 		return true, errors.Join(err, store.FailGatewayDelivery(ctx, item, "invalid_argument"))
 	}
 	if item.Automatic && item.Kind == string(engine.IngestKindCaptureQA) {
@@ -806,11 +840,18 @@ func (w *InboxWorker) deliver(ctx context.Context, item domain.UnifiedGatewayWor
 	if err != nil {
 		return false, err
 	}
+	if local, err := store.KeepGatewayDeliveryLocal(ctx, item, item.Automatic && !acl.CanAutoProcess); local || err != nil {
+		return local, err
+	}
 	result, err := w.cfg.Engine.Ingest(ctx, engine.IngestRequest{Scope: inboxEngineScope(item), Kind: engine.IngestKind(item.Kind),
-		IdempotencyKey: item.NativeIdempotencyKey, Content: payload.Content, SourceMeta: payload.SourceMeta})
+		IdempotencyKey: firstNonEmptyString(item.NativeIdempotencyKey, payload.IdempotencyKey, item.TaskID), Content: payload.Content, SourceMeta: payload.SourceMeta})
 	if err != nil {
 		code := extractionErrorCode(err)
 		switch {
+		case abortInvalid && errors.Is(err, engine.ErrInvalidArgument):
+			finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			return true, errors.Join(engine.ErrInvalidArgument, store.AbortGatewayDelivery(finish, item))
 		case errors.Is(err, engine.ErrInvalidArgument), errors.Is(err, engine.ErrConflict):
 			return true, store.FailGatewayDelivery(ctx, item, code)
 		case ctx.Err() != nil:
@@ -818,7 +859,7 @@ func (w *InboxWorker) deliver(ctx context.Context, item domain.UnifiedGatewayWor
 		case code == "" && errors.Is(err, context.DeadlineExceeded):
 			code = "engine_timeout"
 		case code == "":
-			return false, err
+			code, _, _ = describeInboxFailure(err.Error())
 		}
 		return true, store.FailGatewayDelivery(ctx, item, code)
 	}

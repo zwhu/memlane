@@ -27,9 +27,12 @@ type RecallDocCount struct {
 }
 
 type RecallQueryStat struct {
-	Channel                                           string
-	TotalQueries, HitQueries, EmptyQueries, TotalHits int
-	LastQueryAt                                       string
+	Channel      string `json:"channel"`
+	TotalQueries int    `json:"total_queries"`
+	HitQueries   int    `json:"hit_queries"`
+	EmptyQueries int    `json:"empty_queries"`
+	TotalHits    int    `json:"total_hits"`
+	LastQueryAt  string `json:"last_query_at"`
 }
 
 func validRecallChannel(channel string) bool {
@@ -81,7 +84,11 @@ func (s *Store) GetRecallDocCount(ctx context.Context, dataset, document string)
 }
 
 func (s *Store) GetRecallQueryStats(ctx context.Context) ([]RecallQueryStat, error) {
-	return queryList(ctx, s.Reader(), func(row scanner) (p RecallQueryStat, err error) {
+	return ReadRecallQueryStats(ctx, s.Reader())
+}
+
+func ReadRecallQueryStats(ctx context.Context, db sqlReader) ([]RecallQueryStat, error) {
+	return queryList(ctx, db, func(row scanner) (p RecallQueryStat, err error) {
 		err = row.Scan(&p.Channel, &p.TotalQueries, &p.HitQueries, &p.EmptyQueries, &p.TotalHits, &p.LastQueryAt)
 		return
 	}, `SELECT ref_id,coalesce(json_extract(payload_json,'$.total_queries'),0),

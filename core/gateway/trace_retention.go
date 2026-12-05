@@ -230,9 +230,13 @@ func traceObjectKeys(fields map[string]any) []string {
 }
 
 func retainTrace(fields map[string]any) map[string]any {
+	return retainTraceWithCommand(fields, hooks.ResolveTraceCommand(fields))
+}
+
+func retainTraceWithCommand(fields map[string]any, command traceCommandInfo) map[string]any {
 	out := maps.Clone(fields)
 	delete(out, "trace_retention")
-	budget, split := traceOutputBudget(fields, hooks.ResolveTraceCommand(fields))
+	budget, split := traceOutputBudget(fields, command)
 	sizes := make(map[string]int, len(traceReturnKeys))
 	var keys []string
 	available := budget - 2

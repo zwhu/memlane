@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/zwhu/memlane/core/domain"
 	"github.com/zwhu/memlane/core/engine"
@@ -30,7 +29,7 @@ func (s *Server) readArchivedSession(ctx context.Context, sess rawItem, qaOffset
 			return out, "", domain.ErrInvalidArgument
 		}
 	}
-	scope := domain.CaptureArchiveScope{DatasetID: sess.DatasetID, SessionID: sess.SessionID, AgentID: sess.AgentID, UserID: sess.UserID}
+	scope := sess.archiveScope()
 	err = snapshot(ctx, s.store, func(tx *sql.Tx) error {
 		if cursor == "" {
 			var err error
@@ -118,10 +117,7 @@ func (s *Server) rawSessionMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id, content, err := s.store.ArchivedSessionMessage(ctx, ds, sid, agent, subject, kind, archiveID)
-	if writeDomainError(w, err) {
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"archive_id": archiveID, "message_id": id, "kind": kind, "content": json.RawMessage(content)})
+	writeStoreResult(w, http.StatusOK, map[string]any{"archive_id": archiveID, "message_id": id, "kind": kind, "content": json.RawMessage(content)}, err)
 }
 
 func (s *Server) rawSessionCleanup(w http.ResponseWriter, r *http.Request) {
@@ -156,10 +152,7 @@ func (s *Server) rawSessionCleanup(w http.ResponseWriter, r *http.Request) {
 	} else {
 		state, err = s.store.CaptureArchiveCleanupState(ctx, scope)
 	}
-	if writeDomainError(w, err) {
-		return
-	}
-	writeJSON(w, status, map[string]any{"archive_deleted": true, "cache_cleanup": state})
+	writeStoreResult(w, status, map[string]any{"archive_deleted": true, "cache_cleanup": state}, err)
 }
 
 func (s *Server) extractArchivedQA(w http.ResponseWriter, r *http.Request) {
@@ -222,13 +215,6 @@ func (s *Server) queueArchivedQA(w http.ResponseWriter, ctx context.Context, pro
 	return queued, true
 }
 
-// The inbox worker still calls this entry point. Native archives have no session cache.
-func (s *Server) retryDueRawSessionCleanup(context.Context, time.Time) (bool, error) {
-	return false, nil
-}
-
-// ReadArchive exposes the gateway's read-only slow-query archive readback service
-// directly to in-process callers (such as MCP) without loopback HTTP.
 func (s *Server) ReadArchive(ctx context.Context, agent domain.Agent, req mcp.ReadArchiveRequest) (mcp.ReadArchiveResponse, error) {
 	return mcp.NewDefaultArchiveService(s.store, s.cfg.Engine).ReadArchive(ctx, agent, req)
 }

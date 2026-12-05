@@ -506,6 +506,10 @@ func inspectManagedHookStatus(kind, profileDir, binaryPath, expectedGatewayURL, 
 		bindingPath: bindingPath, profileDir: profileDir,
 	}
 	status := scanHooksFile(path, kind, binaryPath, exp)
+	if kind == agents.HostTraeX {
+		legacy := scanHooksFile(filepath.Join(profileDir, "hooks.json"), kind, binaryPath, exp)
+		status.needsRepair = status.needsRepair || legacy.installed || legacy.needsRepair || legacy.bindingMismatch
+	}
 	if status.installed {
 		status.configPath, status.pluginVersion, status.configModAt = path, "memlane-hook", fileModUnix(path)
 	}

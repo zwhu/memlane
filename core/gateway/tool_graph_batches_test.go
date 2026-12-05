@@ -235,6 +235,8 @@ func TestHistoricalToolGraphRestartReconcilesExactEntryWithoutExtracting(t *test
 	ctx := t.Context()
 	eng := &journalToolGraphTestEngine{}
 	s, store, _ := testServer(t, func(c *Config) { c.Engine = eng })
+	enableToolEvidence(t, store)
+	grantTestProject(t, s, domain.AccessMaintain)
 	_, err := store.EnqueueInboxItem(ctx, domain.CaptureInboxItem{ProjectID: "p", DatasetID: "ds", SessionID: "s",
 		AgentID: "agent", MessageID: "historical-X", Kind: "capture_trace",
 		PayloadJSON: `{"content":{"origin_function":"Read"},"extract_mode":"tool_graph","engine_user_id":"historical-user"}`})
@@ -246,6 +248,7 @@ func TestHistoricalToolGraphRestartReconcilesExactEntryWithoutExtracting(t *test
 	must(t, err)
 	must(t, store.BeginSessionExtractionRequest(ctx, job))
 	must(t, store.MarkSessionExtractionDispatched(ctx, job))
+	must(t, store.UpdateToolGraphSettings(ctx, "", new(false), domain.NowUTCMicro()))
 	_, _, err = store.RecoverStaleProcessing(ctx)
 	must(t, err)
 	covered := false
