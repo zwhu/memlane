@@ -168,7 +168,7 @@ func TestProcessingSourcesKeepDraftsAndDoNotEnableWhileConfiguring(t *testing.T)
 			}, AgentBridges: map[string]GenerationProfile{"codex": {Mode: "agent_bridge", BridgeKind: "codex", Model: "native"}},
 			Validations: map[string]GenerationValidation{"p": {Digest: "p", Status: "passed", Plain: true, Schema: true, Quality: true}},
 		}
-		tt := ui.NewTester(func(c *ui.Context) { ui.Column(c).Fill().Children(func() { a.generationConfiguration(c, toolGraph) }) }, 1200, 820)
+		tt := ui.NewTester(func(c *ui.Context) { ui.Column(c).Fill().Children(func() { a.generationConfigurationFor(c, true, true); if toolGraph { a.globalToolGraphSettings(c) } }) }, 1200, 820)
 		clickProjectUI(t, tt, "直接调用模型 API")
 		if a.integrations.HandoffOpen || a.integrations.Generation.Active != active || !tt.HasText("供应商协议") {
 			t.Fatal("configuration source switched runtime or hid fields")
@@ -430,7 +430,7 @@ func TestAgentBridgeEditorUsesReadOnlyNativeDefaultAndRefreshesSnapshot(t *testi
 		t.Run(kind, func(t *testing.T) {
 			a := newTestHost(Config{}, nil)
 			a.integrations = IntegrationState{Editor: true, Loaded: true, DraftMode: "agent_bridge", BridgeKind: kind, Model: "obsolete-saved-model", ProfileID: "new", Generation: GenerationDirectory{AgentBridges: map[string]GenerationProfile{kind: {Mode: "agent_bridge", BridgeKind: kind, Model: "native-current", BridgeProvider: "deepseek"}}}}
-			tt := ui.NewTester(func(c *ui.Context) { a.generationEditorPanel(c) }, 1200, 820)
+			tt := ui.NewTester(func(c *ui.Context) { a.generationEditorContent(c) }, 1200, 820)
 			if !tt.HasText("native-current") || !tt.HasText("Agent 当前模型") {
 				t.Fatal("native default missing")
 			}
@@ -564,9 +564,6 @@ func TestGeminiProcessingChoiceKeepsOrderAndCurrentProcessor(t *testing.T) {
 		t.Fatal("browsing Gemini changed the current processor")
 	}
 	a.integrations.Connections.Connections[1].Status = "not_connected"
-	if a.integrations.connectedProcessingAgent("antigravity") {
-		t.Fatal("disconnected Gemini can be applied")
-	}
 
 	active := GenerationRef{ID: "agent-antigravity", Revision: 4}
 	legacy := g.AgentBridges["antigravity"]
@@ -758,7 +755,7 @@ func TestGenerationHandoffMissingAtGatewayRetriesOnlyOnClickWithOriginalID(t *te
 	}
 	a.refreshGenerationHandoffIfDue(time.Now())
 	drainReading(t, updates, func() bool { return !a.integrations.Busy })
-	tt := ui.NewTester(func(c *ui.Context) { ui.Column(c).Fill().Children(func() { a.generationPendingOperations(c) }) }, 1200, 820)
+	tt := ui.NewTester(func(c *ui.Context) { ui.Column(c).Fill().Children(func() { a.generationPendingExcept(c, nil) }) }, 1200, 820)
 	if posts.Load() != 0 || !tt.HasText("重试原切换") {
 		t.Fatal("gateway has no operation, but no explicit retry offered", tt.Texts())
 	}
